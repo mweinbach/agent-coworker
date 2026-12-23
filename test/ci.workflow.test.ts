@@ -221,7 +221,7 @@ describe("main CI workflow", () => {
 
   test("checks the Blood port and the schema it generates", () => {
     const steps = jobs.blood?.steps.map((step) => step.run ?? "") ?? [];
-    expect(steps).toContain("bash vendor/psychoscript/blood/psychoscript/deps.sh");
+    expect(steps.join("\n")).toContain("./update.sh");
     expect(steps).toContain("blood check --all-errors");
     expect(steps).toContain(
       "blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/",

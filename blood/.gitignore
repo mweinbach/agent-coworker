@@ -1,6 +1,7 @@
 .blood/
 bin/
 pkg/
+vendor/
 *.o
 *.a
 *.so

@@ -2,7 +2,7 @@
 
 This is the order we'll move Cowork from Rust to [Blood](https://github.com/anomalyco/blood). The Blood code lives in `blood/`, next to `crates/`. We're porting all of it, desktop app included. It's a rewrite, so we improve things as we go. Rust keeps shipping until the Blood version is ready to replace it.
 
-It's a big bet. `crates/` holds about 658,000 lines of Rust including tests, and Blood is a pre-alpha language at 0.0.19 with no compatibility promise before 1.0. So each step below ends in something we can check.
+It's a big bet. `crates/` holds about 658,000 lines of Rust including tests, and Blood is a pre-alpha language with no compatibility promise before 1.0. So each step below ends in something we can check.
 
 ## Rules
 
@@ -11,7 +11,7 @@ It's a big bet. `crates/` holds about 658,000 lines of Rust including tests, and
 - If an improvement fixes a bug that users have today, fix it in Rust too when that's cheap.
 - Don't call Blood from Rust. There's no shared library and no half-and-half build. Each piece is a normal Blood package with its own tests, and nothing ships from `blood/` until the Blood server or desktop app can run on its own.
 - Port a crate only after the crates it depends on.
-- Pin the Blood version. Upgrade it in its own PR, with no other changes.
+- Don't pin Blood or psychoscript. `blood/update.sh` gets the latest of both, in CI too. If a new version breaks the port, fix the port.
 - Take more care with improvements to file formats, the database schema and the WebSocket protocol, because the Rust apps and the mobile app use them too. Until we retire Rust, a user must be able to go back to the Rust build without losing data.
 - Don't port durable Task mode. It's deprecated.
 - macOS arm64 and Linux come first. Windows comes later, but write for it now: no POSIX-only calls in shared code, and put anything that differs by platform behind a Blood service. Rust keeps shipping on every platform the port hasn't reached.
@@ -36,7 +36,7 @@ To compare the two versions, we save inputs and outputs from the Rust tests as f
 
 ### 1. Set up CI
 
-The `Blood` job in `.github/workflows/ci.yml` installs the pinned version and runs `blood check`, `blood lint` and `blood test` on macOS arm64, Linux x86-64 and Linux arm64.
+The `Blood` job in `.github/workflows/ci.yml` installs the latest version and runs `blood check`, `blood lint` and `blood test` on macOS arm64, Linux x86-64 and Linux arm64.
 
 On Linux x86-64 it also compiles for Windows with `blood build --emit ir --target x86_64-pc-windows-msvc`. That doesn't link or run anything, but it fails when code can't compile for Windows, so we find out the day we write it.
 
@@ -79,7 +79,7 @@ We don't need a general replacement for oxc. We need one parser for the JavaScri
 
 Done for the standalone packages:
 
-- `psychoscript` (`dev` branch, `0.10.3`, commit `02a95454`) is pinned unmodified as a git submodule at `blood/vendor/psychoscript`, with its `pkg/regex` and `pkg/verify` dependencies staged into `blood/pkg/` via `deps.sh` (`blood pkg add` rejects it directly because `package.blood` names bare workspace member `regex` while `workspace.blood` lives under `blood/`, and `Workspace.members` forbids `../`).
+- `psychoscript` is used unmodified from the tip of its `dev` branch. `blood/update.sh` checks it out at `blood/vendor/psychoscript` and stages its `pkg/regex` and `pkg/verify` dependencies into `blood/pkg/` (`blood pkg add` rejects it directly because `package.blood` names bare workspace member `regex` while `workspace.blood` lives under `blood/`, and `Workspace.members` forbids `../`).
 - `blood/js_compile` (`caps: []`) replaces oxc for both `crates/cowork-js-vm/src/transpile.rs` and `crates/cowork-visualization/src/compiler.rs`: a newline-preserving pre-pass lowers `enum` / `const enum`, class constructor parameter properties, and non-ambient `namespace` / `module` declarations (leaving decorators and `<T>value` casts rejected), lowers JSX/TSX to classic `__h` / `__Frag` calls, ports streaming GenUI repair, delegates type stripping and JS syntax checks to `psychoscript`, and reuses `protocol.genui.CompiledUiProgram` and `protocol.genui.MAX_GENUI_SOURCE_BYTES` directly. Because `psychoscript` 0.10.3 implements `Reflect`, `js_compile` allows `Reflect` while still refusing private fields (`#name`), `static {}` blocks, `new.target`, callable `Symbol(...)`, `Proxy`, `new f()` on plain/arrow functions, and `using` / `await using`.
 - `blood/js_vm` (`caps: [.Fs, .Clock]`, giving `psychoscript` `caps: []`) ports `journal`, `realm`, `code_mode` (reusing `protocol.code_mode`), and `workflow_vm` behind `CodeModeCatalog`, `CodeModeCallEventSink`, and `WorkflowVmBridge` services, with Windows-safe `std.sys.Fs` / `std.path` (no POSIX `libc` calls) and a self-contained JSON Schema validator over `pkg/regex`. Execution runs synchronously on the caller's thread via `ps.run_pure` with `HOST_FLAG_SYNC` (no `.Scheduler` or detached-thread preemption): `timeout_ms` and `max_steps` interrupt bytecode loops at VM fuel checks, cancellation is checked before start and cooperatively between host calls, unsettled promises fail fast, and `Promise.all` invokes host calls sequentially in call order. `psychoscript` 0.10.3 exposes `Reflect` (including `Reflect.setPrototypeOf`, not `Object.setPrototypeOf`; frozen when `freeze_intrinsics` is enabled) and `__ps_module` (stripped/shadowed), omits `compile_stack_bytes` and `translate` on `ps.RunSpec` (so console arguments and bridge payloads are formatted/serialized in JS with captured intrinsics and pre-checked against the 8 MiB `LBL_COPY_BYTES` copy-out limit), sets `PROP_WRIT | PROP_FIXED` (`configurable: false`) on native methods (so `code_mode` updates `Object.keys` via `{ value }` without `configurable: true` to cover the `tools` namespace, since `host_ns_keys` returns `[]` for Blood namespaces), and provides no built-in RNG/clock hook (`Seeded` mode wraps `std.sys.Clock.wall()` and patches `Math.random` to host-backed `Xorshift64Star`).
 - `blood/visualization` (`caps: []`) ports `svg` (pure-Blood XML 1.0 parser, `svgtypes`-compatible scanners, `std.SecureMap` keyed from a SHA-256 hash of the markup, conservative static paint-budget pre-check, `svg_markup_hash`, and the `SvgRasterizer` service with fail-closed `SvgRasterizer.Unavailable`) and `runtime` (GenUI harness plus explicit `RunawayGuard`, `evaluate*` needing `std.sys.Clock` and `SvgRasterizer`, synchronous `ps.run_pure`, stripping `__ps_module`, freezing `Reflect`, and deterministic FIFO SVG cache eviction). Two targeted `RUNTIME_JS` adjustments handle `psychoscript` 0.10.3: `__defineMethod` updates writable non-configurable (`PROP_WRIT | PROP_FIXED`) native methods in place with `{ value }` without `configurable: true`, and `__h(type, props, ...raw)` uses a rest parameter instead of `arguments` (which dropped trailing JSX child arguments in 0.10.3).

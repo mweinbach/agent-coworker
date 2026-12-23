@@ -110,14 +110,8 @@ sync_blood_skill() {
 }
 
 install_blood() {
-  # The version the port is pinned to. .github/actions/setup-blood has it too.
-  local target_ver="${BLOOD_VERSION:-0.0.19}"
-  echo "[remote-setup] ensuring Blood ($target_ver) in $BLOOD_ROOT..."
-  local tmp
-  tmp="$(mktemp -d)"
-  curl -fsSL "https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh" -o "$tmp/install.sh"
-  sh "$tmp/install.sh" --version "$target_ver" --root "$BLOOD_ROOT"
-  rm -rf "$tmp"
+  echo "[remote-setup] updating Blood in $BLOOD_ROOT and the port's dependencies..."
+  BLOOD_HOME="$BLOOD_ROOT" "$REPO_ROOT/blood/update.sh"
 
   run_privileged ln -sfn "$BLOOD_ROOT/bin/blood" /usr/local/bin/blood || true
   if [ -e "$BLOOD_ROOT/bin/blood-dev" ]; then
@@ -125,16 +119,6 @@ install_blood() {
   fi
 
   sync_blood_skill
-
-  if [ -e "$REPO_ROOT/.git" ] && [ -f "$REPO_ROOT/.gitmodules" ] && \
-     [ ! -f "$REPO_ROOT/blood/vendor/psychoscript/blood/psychoscript/deps.sh" ]; then
-    git -C "$REPO_ROOT" submodule update --init blood/vendor/psychoscript
-  fi
-  if [ -f "$REPO_ROOT/blood/vendor/psychoscript/blood/psychoscript/deps.sh" ]; then
-    (cd "$REPO_ROOT/blood" && bash vendor/psychoscript/blood/psychoscript/deps.sh)
-  fi
-
-  "$BLOOD_ROOT/bin/blood" --version
 }
 
 # Blood's native `ui` needs Clang 19+, matching lld major version (or optimized

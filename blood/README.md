@@ -6,16 +6,15 @@ This is a rewrite, not a line-by-line copy. If you find a better way to do somet
 
 ## Set up
 
-You need Blood 0.0.19 and Clang 16 or newer. Blood is pre-alpha and any release can break us, so everyone uses the same version. The [Blood README](https://github.com/anomalyco/blood#readme) has the install steps.
-
-On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
-
-Initialize the `psychoscript` submodule and stage its pinned `pkg/regex` and `pkg/verify` dependencies:
+You need Clang 16 or newer. Then run this from the repository root, and again whenever you start work on the port:
 
 ```sh
-git submodule update --init blood/vendor/psychoscript
-cd blood && bash vendor/psychoscript/blood/psychoscript/deps.sh
+blood/update.sh
 ```
+
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `regex` and `verify` packages from the same Blood release in `pkg/`. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+
+On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
 ## Check and test
 
@@ -29,7 +28,7 @@ blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aw
 
 `lint` and `test` are scoped to our packages so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. CI runs the same three (with `--all-reaching` on `blood test`) on macOS and Linux.
 
-`.blood/` is the compiler's local store and `pkg/` is staged by `deps.sh`. Git ignores both.
+`.blood/` is the compiler's local store. `vendor/` and `pkg/` come from `update.sh`. Git ignores all three.
 
 ## Packages
 
@@ -42,7 +41,7 @@ blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aw
 | `js_vm/` | `js_vm` | `crates/cowork-js-vm` runtime | Done (`journal`, `realm`, `code_mode`, `workflow_vm`; `caps: [.Fs, .Clock]`) |
 | `visualization/` | `visualization` | `crates/cowork-visualization` (SVG sanitizer + GenUI runtime) | Done (`caps: []`; rasterization behind `SvgRasterizer`) |
 | `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
-| `vendor/psychoscript/` | `psychoscript` | External git submodule (`dev` branch, `0.10.3`) | Pinned unmodified at `02a95454` |
+| `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
 

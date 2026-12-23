@@ -634,16 +634,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-        with:
-          submodules: true
 
-      - name: Setup Blood
-        uses: ./.github/actions/setup-blood
-        with:
-          host: ${{ matrix.host }}
-
-      - name: Stage vendored Blood dependencies
-        run: bash vendor/psychoscript/blood/psychoscript/deps.sh
+      - name: Install the latest Blood and psychoscript
+        run: |
+          ./update.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check
         run: blood check --all-errors

@@ -1,0 +1,357 @@
+namespace slide_files
+
+/// Points of one series beyond this are left out.
+const MAX_POINTS: u64 = 20000
+/// Series of one group beyond this are left out.
+const MAX_SERIES: u64 = 500
+/// Values in all series of a chart. Files state how many there are without having them, so this keeps memory small.
+const MAX_VALUES: u64 = 2000000
+
+@derive(Copy, Eq, Show)
+pub enum ChartKind { Column, Bar, Line, Area, Pie, Doughnut, Scatter, Bubble, Radar, Stock }
+
+pub fn ChartKind.name(k: ChartKind) -> str {
+    match k {
+        .Column => "column"
+        .Bar => "bar"
+        .Line => "line"
+        .Area => "area"
+        .Pie => "pie"
+        .Doughnut => "doughnut"
+        .Scatter => "scatter"
+        .Bubble => "bubble"
+        .Radar => "radar"
+        .Stock => "stock"
+    }
+}
+
+/// The kind of a `barChart` or another group in the plot area. None for what is no group, or one that can't be drawn.
+pub fn ChartKind.of(group: Element) -> Option<ChartKind> {
+    let kind: ChartKind = match group.local() {
+        "barChart" => bar_kind(group)
+        "bar3DChart" => bar_kind(group)
+        "lineChart" => .Line
+        "line3DChart" => .Line
+        "areaChart" => .Area
+        "area3DChart" => .Area
+        "pieChart" => .Pie
+        "pie3DChart" => .Pie
+        "ofPieChart" => .Pie
+        "doughnutChart" => .Doughnut
+        "scatterChart" => .Scatter
+        "bubbleChart" => .Bubble
+        "radarChart" => .Radar
+        "stockChart" => .Stock
+        _ => return .None
+    }
+    .Some(kind)
+}
+
+fn bar_kind(group: Element) -> ChartKind { if group.val("barDir") == .Some("bar") { .Bar } else { .Column } }
+
+/// Whether it's drawn as a circle of slices.
+pub fn ChartKind.is_round(k: ChartKind) -> bool { k == .Pie || k == .Doughnut }
+
+/// Whether numbers and not names say where a point is from left to right.
+pub fn ChartKind.has_number_x(k: ChartKind) -> bool { k == .Scatter || k == .Bubble }
+
+/// Whether the series are lines, which have markers.
+pub fn ChartKind.is_line(k: ChartKind) -> bool { k == .Line || k == .Scatter || k == .Stock || k == .Radar }
+
+/// The numbers of a chart with their format. A gap has None.
+@derive(Eq, Show)
+pub struct ChartNumbers { pub values: Vec<Option<f64>> = [], pub format: str = "" }
+
+@derive(Eq, Show)
+pub struct ChartSeries {
+    /// Which automatic color it gets.
+    pub index: u64,
+    pub name: str,
+    pub values: Vec<Option<f64>>,
+    /// Where the points are from left to right, in charts where numbers say so.
+    pub xs: Option<Vec<Option<f64>>>,
+    /// Of bubbles.
+    pub sizes: Vec<Option<f64>>,
+    /// The number format of the values, or empty.
+    pub format: str,
+    /// The `ser`, for [[Chart.at]].
+    pub id: office_files.NodeId,
+    /// The `dPt` and `dLbl` of single points.
+    priv points: std.BTreeMap<u64, office_files.NodeId>,
+    priv labels: std.BTreeMap<u64, office_files.NodeId>,
+}
+
+/// Series that are drawn in the same way.
+@derive(Eq, Show)
+pub struct ChartGroup {
+    pub kind: ChartKind,
+    /// `clustered`, `standard`, `stacked` or `percentStacked`.
+    pub grouping: str,
+    pub series: Vec<ChartSeries>,
+    /// The ids of its axes.
+    pub axes: Vec<str>,
+    /// The `barChart` or the like, for [[Chart.at]].
+    pub id: office_files.NodeId,
+}
+
+pub fn ChartGroup.is_stacked(g: ChartGroup) -> bool { g.grouping.contains("tacked") }
+
+pub fn ChartGroup.is_percent(g: ChartGroup) -> bool { g.grouping == "percentStacked" }
+
+/// The data of a chart and how it's put together. What it looks like is read from [[Chart.root]] when it's asked for.
+pub struct Chart {
+    /// The `chartSpace`.
+    pub root: Element,
+    pub groups: Vec<ChartGroup>,
+    /// At least as many as the longest series has values.
+    pub categories: Vec<str>,
+    /// The categories as numbers, when they are numbers or dates.
+    pub category_numbers: Option<ChartNumbers>,
+    priv chart: office_files.NodeId,
+    priv plot: office_files.NodeId,
+}
+
+/// An element of the chart by the place that a group, series or axis has.
+pub fn Chart.at(c: Chart, id: office_files.NodeId) -> Element { Element { tree: c.root.tree, id } }
+
+/// The `chart`, with the title, the legend and the plot area.
+pub fn Chart.body(c: Chart) -> Element { Element { tree: c.root.tree, id: c.chart } }
+
+pub fn Chart.plot_area(c: Chart) -> Element { Element { tree: c.root.tree, id: c.plot } }
+
+/// The values that a file keeps for a reference to cells.
+fn cache_of(e: Element) -> Option<Element> {
+    if e.path(["numRef", "numCache"]) is .Some(own) { return .Some(own) }
+    if e.path(["strRef", "strCache"]) is .Some(own) { return .Some(own) }
+    if e.path(["multiLvlStrRef", "multiLvlStrCache"]) is .Some(own) { return .Some(own) }
+    if e.child("numLit") is .Some(own) { return .Some(own) }
+    e.child("strLit")
+}
+
+/// How many points a cache says it has, as far as `room` for them is left.
+fn point_count(cache: Element, room: u64) -> u64 {
+    let .Some(stated) = cache.val("ptCount") else { return 0 }
+    std.num.min(whole_in(stated) ?? 0, std.num.min(MAX_POINTS, room))
+}
+
+fn format_in(cache: Element) -> str { if cache.child("formatCode") is .Some(own) { own.text() } else { "" } }
+
+/// The numbers in a child such as `val`.
+fn numbers_of(parent: Element, tag: str, room: u64) -> ChartNumbers {
+    let .Some(e) = parent.child(tag) else { return ChartNumbers {} }
+    let .Some(cache) = cache_of(e) else { return ChartNumbers {} }
+    let values: Vec<Option<f64>> = Vec.filled(point_count(cache, room), Option<f64>.None)
+    let next = cache.first()
+    while next is .Some(pt) {
+        if pt.is("pt") {
+            let index = pt.whole("idx") ?? values.len()
+            if index < values.len() { values[index] = if pt.child("v") is .Some(v) { number_in(v.text()) } else { .None } }
+        }
+        next = pt.next()
+    }
+    ChartNumbers { values, format: format_in(cache) }
+}
+
+fn is_numbers(cache: Element) -> bool { cache.local().starts_with("num") }
+
+/// The texts in an element with a reference to cells, such as `cat` or `tx`.
+fn labels_of(e: Element, room: u64) -> Vec<str> {
+    let .Some(cache) = cache_of(e) else { return [] }
+    let format = format_in(cache)
+    let out: Vec<str> = Vec.filled(point_count(cache, room), "")
+    // Nested categories list the innermost level first.
+    let next = (cache.child("lvl") ?? cache).first()
+    while next is .Some(pt) {
+        if pt.is("pt") {
+            let index = pt.whole("idx") ?? out.len()
+            if index < out.len() {
+                if pt.child("v") is .Some(v) {
+                    let text = v.text()
+                    let number: Option<f64> = if is_numbers(cache) { number_in(text) } else { .None }
+                    out[index] = if number is .Some(n) { if pt.attr("formatCode") is .Some(own) { format_number(n, own) } else { format_number(n, format) } } else { text }
+                }
+            }
+        }
+        next = pt.next()
+    }
+    out
+}
+
+/// The text that a `tx` with a reference to cells shows.
+fn linked_text(parent: Element) -> str {
+    let .Some(tx) = parent.child("tx") else { return "" }
+    std.text.join(labels_of(tx, MAX_POINTS), " ")
+}
+
+/// Reads a chart that shows on the slide, and says what of it can't be drawn. `r` is the reading of the slide.
+pub fn Chart.open(r: Reading, mut notes: Remarks, part: str) -> Option<Chart> {
+    let .Some(root) = r.tree_of(part) else {
+        notes.add("A chart could not be read.")
+        return .None
+    }
+    let made = Chart.read(root)
+    if made is .Some(chart) { note_kinds(chart, mut notes) } else { notes.add("A chart of an unusual type is not drawn.") }
+    made
+}
+
+fn note_kinds(c: Chart, mut notes: Remarks) {
+    let next = c.plot_area().first()
+    while next is .Some(e) {
+        let kind = e.local()
+        if kind == "bar3DChart" || kind == "line3DChart" || kind == "area3DChart" || kind == "pie3DChart" { notes.add("3-D charts are drawn flat.") }
+        else if kind == "surfaceChart" || kind == "surface3DChart" { notes.add("Surface charts are not drawn.") }
+        else if kind == "ofPieChart" { notes.add("A pie-of-pie chart is drawn as one pie.") }
+        next = e.next()
+    }
+}
+
+/// Reads the data of a chart from its top element. None when it has nothing that can be drawn.
+pub fn Chart.read(root: Element) -> Option<Chart> {
+    let chart = root.child("chart")?
+    let plot = chart.child("plotArea")?
+    let data = ChartData {}
+    let next = plot.first()
+    while next is .Some(e) {
+        if ChartKind.of(e) is .Some(kind) { data.add_group(e, kind) }
+        next = e.next()
+    }
+    if data.groups.is_empty() { return .None }
+    let longest: u64 = 0
+    for g in data.groups { for s in g.series { longest = std.num.max(longest, s.values.len()) } }
+    for i in data.categories.len()..longest { data.categories.push("${i + 1}") }
+    .Some(Chart {
+        root: Element { tree: root.tree, id: root.id }, chart: chart.id, plot: plot.id, groups: std.mem.take(mut data.groups),
+        categories: std.mem.take(mut data.categories), category_numbers: data.category_numbers.clone(),
+    })
+}
+
+/// What is read of a chart so far.
+struct ChartData {
+    groups: Vec<ChartGroup> = [],
+    categories: Vec<str> = [],
+    category_numbers: Option<ChartNumbers> = .None,
+    /// How many values there are.
+    count: u64 = 0,
+}
+
+fn ChartData.add_group(mut d: ChartData, e: Element, kind: ChartKind) {
+    let series: Vec<ChartSeries> = []
+    let axes: Vec<str> = []
+    let next = e.first()
+    while next is .Some(child) {
+        if child.is("ser") && series.len() < MAX_SERIES { series.push(d.read_series(child, series.len())) }
+        else if child.is("axId") { if child.attr("val") is .Some(id) { axes.push(id) } }
+        next = child.next()
+    }
+    d.groups.push(ChartGroup { kind, grouping: e.val("grouping") ?? "standard", series, axes, id: e.id })
+}
+
+fn ChartData.room(d: ChartData) -> u64 { MAX_VALUES - std.num.min(d.count, MAX_VALUES) }
+
+fn ChartData.read_series(mut d: ChartData, ser: Element, order: u64) -> ChartSeries {
+    let numbers = numbers_of(ser, if ser.child("val").is_some() { "val" } else { "yVal" }, d.room())
+    d.count += numbers.values.len()
+    if ser.child("cat") is .Some(cat) { d.take_categories(ser, cat) }
+    let xs: Option<Vec<Option<f64>>> = .None
+    if ser.child("xVal") is .Some(x) {
+        let own = numbers_of(ser, "xVal", d.room())
+        // Text in the place of numbers counts up from one.
+        if !(own.values.any { v => v.is_some() }) { own.values = counting(labels_of(x, d.room()).len()) }
+        d.count += own.values.len()
+        xs = .Some(own.values.clone())
+    }
+    let sizes = numbers_of(ser, "bubbleSize", d.room())
+    d.count += sizes.values.len()
+    let index: Option<u64> = if ser.val("idx") is .Some(v) { whole_in(v) } else { .None }
+    ChartSeries {
+        index: index ?? order, name: series_name(ser) ?? "Series ${order + 1}", values: numbers.values.clone(), xs, sizes: sizes.values.clone(),
+        format: numbers.format.clone(), id: ser.id, points: indexed(ser, "dPt"),
+        labels: if ser.child("dLbls") is .Some(own) { indexed(own, "dLbl") } else { std.BTreeMap.new() },
+    }
+}
+
+fn counting(count: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for i in 0..count { out.push(.Some(i.to_f64() + 1.0)) }
+    out
+}
+
+fn series_name(ser: Element) -> Option<str> {
+    let tx = ser.child("tx")?
+    let name = if tx.child("v") is .Some(v) { v.text() } else { linked_text(ser) }
+    if name == "" { .None } else { .Some(name) }
+}
+
+/// The longest list of categories counts.
+fn ChartData.take_categories(mut d: ChartData, ser: Element, cat: Element) {
+    let own = labels_of(cat, MAX_POINTS)
+    if own.len() <= d.categories.len() { return }
+    d.categories = own.clone()
+    d.category_numbers = .None
+    if cache_of(cat) is .Some(cache) { if is_numbers(cache) { d.category_numbers = .Some(numbers_of(ser, "cat", MAX_POINTS)) } }
+}
+
+/// The children for single points by their index, of which the first counts.
+fn indexed(parent: Element, tag: str) -> std.BTreeMap<u64, office_files.NodeId> {
+    let out = std.BTreeMap.new<u64, office_files.NodeId>()
+    let next = parent.first()
+    while next is .Some(e) {
+        if e.is(tag) { if e.val("idx") is .Some(v) { if whole_in(v) is .Some(index) { if !out.contains(index) { out.insert(index, e.id) } } } }
+        next = e.next()
+    }
+    out
+}
+
+/// The name of the only series, when there is one.
+fn Chart.only_name(c: Chart) -> Option<str> { if c.groups.len() == 1 && c.groups[0].series.len() == 1 { .Some(c.groups[0].series[0].name.clone()) } else { .None } }
+
+/// The title as it shows, or None when it has none.
+pub fn Chart.title(c: Chart) -> Option<str> {
+    let body = c.body()
+    let .Some(title) = body.child("title") else {
+        // PowerPoint gives a chart with one series a title unless it's told not to.
+        if body.child("autoTitleDeleted")?.flag("val") != .Some(false) { return .None }
+        return c.only_name()
+    }
+    let own = title_text(title)
+    if own.is_some() { return own }
+    .Some(c.only_name() ?? "Chart Title")
+}
+
+/// The text of a title of a chart or axis. None when it says to use the automatic one.
+fn title_text(title: Element) -> Option<str> {
+    if title.path(["tx", "rich"]) is .Some(rich) {
+        let lines: Vec<str> = []
+        for p in rich.all("p") { lines.push(p.text()) }
+        return .Some(std.text.join(lines, "\n"))
+    }
+    let linked = linked_text(title)
+    if linked == "" { .None } else { .Some(linked) }
+}
+
+fn value_at(values: Vec<Option<f64>>, i: u64) -> Option<f64> { if i < values.len() { values[i] } else { .None } }
+
+/// A table of numbers with more cells than this is cut.
+const MAX_TABLE_CELLS: u64 = 1000000
+
+/// The numbers of a chart as a table, for reading. The first row has the names of the series.
+pub fn data_table(c: Chart) -> Vec<Vec<str>> {
+    let head: Vec<str> = [""]
+    let is_by_number = true
+    for g in c.groups {
+        if !g.kind.has_number_x() { is_by_number = false }
+        for s in g.series { head.push(s.name.clone()) }
+    }
+    let most = MAX_TABLE_CELLS / head.len()
+    let rows: Vec<Vec<str>> = [head]
+    for i in 0..std.num.min(c.categories.len(), most) {
+        let first = c.categories[i].clone()
+        if is_by_number && !c.groups[0].series.is_empty() {
+            if c.groups[0].series[0].xs is .Some(xs) { if value_at(xs, i) is .Some(x) { first = general(x) } }
+        }
+        let row: Vec<str> = [first]
+        for g in c.groups { for s in g.series { row.push(if value_at(s.values, i) is .Some(v) { general(v) } else { "" }) } }
+        rows.push(row)
+    }
+    rows
+}

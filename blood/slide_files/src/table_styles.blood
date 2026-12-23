@@ -1,0 +1,184 @@
+namespace slide_files
+
+/// The style that new tables get.
+pub const MEDIUM_STYLE: str = "{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"
+/// Lines around every cell, and nothing else.
+pub const PLAIN_GRID: str = "{5940675A-B579-460E-94D1-54222C63F5DA}"
+
+/// The built-in styles that files use without having them, which only differ in their color.
+const MEDIUM_STYLES: [(str, str); 7] = [
+    ("{073A0DAA-6AF3-43AB-8588-CEC1D06C72B9}", "dk1"),
+    ("{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}", "accent1"),
+    ("{21E4AEA4-8DFA-4A89-87EB-49C32662AFE0}", "accent2"),
+    ("{F5AB1C69-6EDB-4FF4-983F-18BD219EF322}", "accent3"),
+    ("{00A15C55-8517-42AA-B614-E9B94910E393}", "accent4"),
+    ("{7DF18680-E054-41AD-8BC1-D1AEF772440D}", "accent5"),
+    ("{93296810-A885-4BE3-A3E7-6D5BEEA58F35}", "accent6"),
+]
+
+fn border_source(name: str, width: u64, color: str) -> str {
+    "<a:$name><a:ln w=\"$width\"><a:solidFill><a:schemeClr val=\"$color\"/></a:solidFill></a:ln></a:$name>"
+}
+
+fn all_borders(color: str) -> str {
+    let out = ""
+    for name in ["left", "right", "top", "bottom", "insideH", "insideV"] { out.push(border_source(name, 12700, color)) }
+    out
+}
+
+fn fill_source(accent: str, tint: str) -> str { "<a:fill><a:solidFill><a:schemeClr val=\"$accent\">$tint</a:schemeClr></a:solidFill></a:fill>" }
+
+fn strong_part(name: str, accent: str, edge: str) -> str {
+    "<a:$name><a:tcTxStyle b=\"on\"><a:schemeClr val=\"lt1\"/></a:tcTxStyle><a:tcStyle><a:tcBdr>$edge</a:tcBdr>${fill_source(accent, "")}</a:tcStyle></a:$name>"
+}
+
+/// The `tblStyle` of a style that PowerPoint knows by its id alone.
+pub fn built_in_table_style(id: str) -> Option<str> {
+    if id == PLAIN_GRID {
+        return .Some("<a:tblStyle><a:wholeTbl><a:tcTxStyle><a:schemeClr val=\"tx1\"/></a:tcTxStyle><a:tcStyle><a:tcBdr>${all_borders("tx1")}</a:tcBdr></a:tcStyle></a:wholeTbl></a:tblStyle>")
+    }
+    let accent = ""
+    for (own, color) in MEDIUM_STYLES { if own == id { accent = color.clone() } }
+    if accent == "" { return .None }
+    let band = fill_source(accent, "<a:tint val=\"40000\"/>")
+    let whole = "<a:wholeTbl><a:tcTxStyle><a:schemeClr val=\"dk1\"/></a:tcTxStyle><a:tcStyle><a:tcBdr>${all_borders("lt1")}</a:tcBdr>${fill_source(accent, "<a:tint val=\"20000\"/>")}</a:tcStyle></a:wholeTbl>"
+    let bands = "<a:band1H><a:tcStyle>$band</a:tcStyle></a:band1H><a:band1V><a:tcStyle>$band</a:tcStyle></a:band1V>"
+    let columns = "${strong_part("lastCol", accent, "")}${strong_part("firstCol", accent, "")}"
+    let rows = "${strong_part("lastRow", accent, border_source("top", 38100, "lt1"))}${strong_part("firstRow", accent, border_source("bottom", 38100, "lt1"))}"
+    .Some("<a:tblStyle>$whole$bands$columns$rows</a:tblStyle>")
+}
+
+/// The parts of a style, each stronger than those before it.
+const STYLE_PARTS: [str; 13] = [
+    "wholeTbl", "band1V", "band2V", "band1H", "band2H", "lastCol", "firstCol", "lastRow", "firstRow", "nwCell", "neCell", "swCell", "seCell",
+]
+
+/// Which parts of its style a table uses.
+@derive(Copy)
+struct TableFlags { first_row: bool, last_row: bool, first_column: bool, last_column: bool, row_bands: bool, column_bands: bool }
+
+fn TableFlags.read(properties: Option<Element>) -> TableFlags {
+    TableFlags {
+        first_row: is_set(properties, "firstRow"), last_row: is_set(properties, "lastRow"), first_column: is_set(properties, "firstCol"),
+        last_column: is_set(properties, "lastCol"), row_bands: is_set(properties, "bandRow"), column_bands: is_set(properties, "bandCol"),
+    }
+}
+
+fn is_set(properties: Option<Element>, name: str) -> bool {
+    let .Some(own) = properties else { return false }
+    own.flag(name) ?? false
+}
+
+/// Which of [[STYLE_PARTS]] a cell gets, one bit for each.
+fn TableFlags.parts_at(f: TableFlags, row: u64, column: u64, rows: u64, columns: u64) -> u64 {
+    let is_head = f.first_row && row == 0
+    let is_foot = f.last_row && row + 1 == rows
+    let is_left = f.first_column && column == 0
+    let is_right = f.last_column && column + 1 == columns
+    let bits: u64 = 1
+    if f.column_bands && !is_left && !is_right { bits += if (column - if f.first_column { 1 } else { 0 }) % 2 == 0 { 2 } else { 4 } }
+    if f.row_bands && !is_head && !is_foot { bits += if (row - if f.first_row { 1 } else { 0 }) % 2 == 0 { 8 } else { 16 } }
+    if is_right { bits += 32 }
+    if is_left { bits += 64 }
+    if is_foot { bits += 128 }
+    if is_head { bits += 256 }
+    if is_head && is_left { bits += 512 }
+    if is_head && is_right { bits += 1024 }
+    if is_foot && is_left { bits += 2048 }
+    if is_foot && is_right { bits += 4096 }
+    bits
+}
+
+/// What a style gives the cells that use the same parts of it.
+@derive(Eq, Show)
+pub struct CellLook {
+    pub levels: Levels,
+    pub fill: Option<Paint> = .None,
+    /// In the order of [[CellSide]], first where the side is at the edge of the table and then where it is inside.
+    priv lines: Vec<Option<StyleLine>> = [],
+}
+
+@derive(Eq, Show)
+struct StyleLine { line: Line, rank: u64 }
+
+@derive(Copy, Eq, Show)
+enum CellSide { Top, Bottom, Left, Right }
+
+/// The `tblStyle` with an id in the file.
+fn stored_style(r: Reading, id: str) -> Option<Element> {
+    let .Some(tree) = r.chain.table_styles else { return .None }
+    let next = root_of(r.deck.package.trees[tree]).first()
+    while next is .Some(e) {
+        if e.is("tblStyle") && e.attr_is("styleId", id) { return next }
+        next = e.next()
+    }
+    .None
+}
+
+/// Works out what the parts in `bits` give a cell.
+fn CellLook.of(r: Reading, mut notes: Remarks, style: Element, bits: u64, levels: Levels) -> CellLook {
+    let look = CellLook { levels: levels.clone() }
+    let parts: Vec<Element> = []
+    for i in 0..STYLE_PARTS.len() { if (bits >> i) % 2 == 1 { if style.child(STYLE_PARTS[i]) is .Some(own) { parts.push(own) } } }
+    for part in parts { if part.child("tcTxStyle") is .Some(text) { look.levels.use_cell_text(text, r.color_in(text)) } }
+    for i in 0..parts.len() {
+        let fill = part_fill(r, mut notes, parts[parts.len() - 1 - i])
+        if fill.is_some() {
+            look.fill = fill.clone()
+            break
+        }
+    }
+    for is_edge in [true, false] {
+        look.lines.push(style_line(r, mut notes, parts, StyleSide { outer: "top", inner: "insideH", is_edge }))
+        look.lines.push(style_line(r, mut notes, parts, StyleSide { outer: "bottom", inner: "insideH", is_edge }))
+        look.lines.push(style_line(r, mut notes, parts, StyleSide { outer: "left", inner: "insideV", is_edge }))
+        look.lines.push(style_line(r, mut notes, parts, StyleSide { outer: "right", inner: "insideV", is_edge }))
+    }
+    look
+}
+
+/// Bold, italic and the color that a part of a style gives to text.
+fn Levels.use_cell_text(mut l: Levels, text: Element, color: Option<drawing.Color>) {
+    let (bold, italic) = (on_or_off(text, "b"), on_or_off(text, "i"))
+    for i in 0..l.all.len() {
+        if bold is .Some(own) { l.all[i].run.bold = own }
+        if italic is .Some(own) { l.all[i].run.italic = own }
+    }
+    if color.is_some() { l.set_color(color) }
+}
+
+fn on_or_off(e: Element, name: str) -> Option<bool> { if e.attr_is(name, "on") { .Some(true) } else if e.attr_is(name, "off") { .Some(false) } else { .None } }
+
+fn part_fill(r: Reading, mut notes: Remarks, part: Element) -> Option<Paint> {
+    let style = part.child("tcStyle")?
+    if style.child("fill") is .Some(own) { return Paint.child(r, mut notes, own, .None) }
+    let reference = style.child("fillRef")?
+    let fill = r.theme_fill(reference.whole("idx")?)?
+    Paint.read(r, mut notes, fill, r.color_in(reference))
+}
+
+struct StyleSide { outer: str, inner: str, is_edge: bool }
+
+/// The line that the strongest part which has one gives to a side of a cell.
+fn style_line(r: Reading, mut notes: Remarks, parts: Vec<Element>, side: StyleSide) -> Option<StyleLine> {
+    for i in 0..parts.len() {
+        let line = part_line(r, mut notes, parts[parts.len() - 1 - i], side)
+        if line is .Some(own) { return .Some(own.clone()) }
+    }
+    .None
+}
+
+fn part_line(r: Reading, mut notes: Remarks, part: Element, side: StyleSide) -> Option<StyleLine> {
+    let borders = part.path(["tcStyle", "tcBdr"])?
+    // Lines inside a part end at its own edge, where its outer line applies.
+    let is_whole = part.is("wholeTbl")
+    let border = if side.is_edge { borders.child(side.outer)? } else if is_whole { borders.child(side.inner)? }
+        else if borders.child(side.outer) is .Some(outer) { outer } else { borders.child(side.inner)? }
+    let line = Line {}
+    if border.child("ln") is .Some(ln) { line.apply(r, mut notes, ln, .None) } else {
+        let reference = border.child("lnRef")?
+        let own = r.theme_line(reference.whole("idx")?)?
+        line.apply(r, mut notes, own, .Some(r.color_in(reference) ?? drawing.BLACK))
+    }
+    .Some(StyleLine { line, rank: if is_whole { 0 } else { 1 } })
+}

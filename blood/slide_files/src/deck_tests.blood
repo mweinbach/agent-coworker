@@ -1,0 +1,212 @@
+namespace slide_files
+
+const NOW: str = "2026-01-31T09:30:00Z"
+const SLIDE_TYPE: str = "application/vnd.openxmlformats-officedocument.presentationml.slide+xml"
+
+/// A new deck with slides that have these shapes.
+fn deck_with(slides: [str]) -> Deck fails { office_files.Error } {
+    let deck = blank(DESIGNS[0], "Test", NOW)?
+    let list = ""
+    for i in 0..slides.len() {
+        let part = "ppt/slides/slide${i + 1}.xml"
+        part_with(mut deck.package, part, SLIDE_TYPE, "<p:sld $XMLNS><p:cSld><p:spTree>$TREE_HEAD${slides[i]}</p:spTree></p:cSld></p:sld>")?
+        let _ = deck.package.relate(part, "slideLayout", .Part("ppt/slideLayouts/slideLayout2.xml"))?
+        let id = deck.package.relate(deck.main, "slide", .Part(part.clone()))?
+        list.push("<p:sldId id=\"${256 + i}\" r:id=\"$id\"/>")
+    }
+    let source = deck.package.text(deck.main)?.replace("<p:sldIdLst/>", "<p:sldIdLst>$list</p:sldIdLst>")
+    deck.package.set(deck.main, std.bytes.of_str(source))
+    Deck.open(deck.save()?)?
+}
+
+/// A shape with text, and a role on the slide unless `role` is empty.
+fn text_shape(id: str, role: str, text: str) -> str {
+    let ph = if role == "" { "" } else { "<p:ph type=\"$role\"/>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"x\"/><p:cNvSpPr/><p:nvPr>$ph</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>$text</a:t></a:r></a:p></p:txBody></p:sp>"
+}
+
+/// Reads everything that a slide says, as drawing will. It gives what it couldn't show.
+fn read_all(mut deck: Deck, part: str) -> Vec<str> fails { office_files.Error } {
+    let chain = deck.chain(part)?
+    let r = Reading.of(deck, chain)
+    let notes = Remarks.new()
+    let _ = read_background(r, mut notes)
+    if shape_tree(chain.slide_root(deck)) is .Some(tree) { read_shapes(r, mut notes, tree, Space.root()) }
+    notes.all.clone()
+}
+
+fn read_shapes(r: Reading, mut notes: Remarks, tree: Element, space: Space) {
+    for shape in shapes_in(tree) {
+        let _ = shape_link(r, mut notes, shape)
+        if shape.is("grpSp") {
+            if space.depth >= MAX_GROUP_DEPTH { continue }
+            let xfrm: Option<Xfrm> = if shape.path(["grpSpPr", "xfrm"]) is .Some(e) { read_xfrm(e) } else { .None }
+            let inner = Space { depth: space.depth + 1, matrix: space.matrix, scale: space.scale, rotation: space.rotation, flip: space.flip }
+            if xfrm is .Some(own) { inner = space.inside(own) }
+            read_shapes(r, mut notes, shape, inner)
+            continue
+        }
+        if shape.is("graphicFrame") {
+            let .Some(frame) = Frame.read(r, mut notes, shape, space) else { continue }
+            if frame.content is .Table(tbl) {
+                let table = Table.read(r, mut notes, tbl, frame.placed.rect.w)
+                let _ = table.merged()
+                for cell in table.cells { let _ = table.fill_of(cell) }
+            }
+            if frame.content is .Chart(.Some(name)) {
+                let .Some(chart) = Chart.open(r, mut notes, name) else { continue }
+                read_chart(r, mut notes, chart)
+            }
+            continue
+        }
+        if picture_of(r, mut notes, shape) is .Some(_) {}
+        let .Some(look) = ShapeLook.read(r, mut notes, shape, Surroundings { space: space.clone() }) else { continue }
+        if look.effects(r) is .Some(e) { let _ = read_effects(r, mut notes, e) }
+        let settings = text_settings(r, mut notes, look.layers, look.style(), .None)
+        let place = text_place(shape, look.geometry.text, look.placed, settings.body)
+        let words = Words.read(r, mut notes, shape.child("txBody"), settings, place.area)
+        assert words.paragraphs.len() > 0
+        let counter = ListCounter.new()
+        let .Some(body) = shape.child("txBody") else { continue }
+        for p in body.all("p") {
+            let props = paragraph_props(r, mut notes, settings.levels, p)
+            let _ = counter.next(props, level_of(p))
+            let _ = read_runs(r, mut notes, p, props.run, settings.body.font_scale, Fields { slide_number: .Some(1) })
+        }
+    }
+}
+
+fn read_chart(r: Reading, mut notes: Remarks, chart: Chart) {
+    let base = chart.base_text(r, mut notes)
+    let _ = chart.title_settings(r, mut notes, base)
+    let _ = chart.legend(r, mut notes, base)
+    let _ = data_table(chart)
+    let plot = chart.plot(drawing.Point.at(400.0, 300.0), base.size)
+    for i in 0..plot.axes.len() {
+        let axis = plot.axes[i].clone()
+        let _ = axis.tick_labels()
+        let _ = plot.crossing(chart, i)
+        let _ = chart.axis_title(r, mut notes, axis, base)
+        let _ = chart.axis_line(r, mut notes, axis)
+        assert axis.ticks().len() < 1000
+    }
+    for g in 0..chart.groups.len() {
+        let group = chart.groups[g].clone()
+        let _ = (chart.bars(group), chart.slices(group), chart.bubbles(group), chart.stock(r, mut notes, group), chart.radar_axis(group).ticks())
+        for s in 0..group.series.len() {
+            let at = SeriesPlace { group: g, series: s }
+            let _ = (chart.joints(at), chart.marker(r, mut notes, at))
+            for i in 0..std.num.min(group.series[s].values.len(), 50) {
+                let _ = chart.look(r, mut notes, at, .Some(i))
+                if chart.label_settings(r, mut notes, at, base) is .Some(common) { let _ = chart.point_label(r, mut notes, common, at, i, .None) }
+            }
+        }
+    }
+}
+
+test "a new deck has every layout and reads back" {
+    for design in DESIGNS {
+        let deck = Deck.open(blank(design, "A & <b>", NOW)?.save()?)?
+        assert deck.slides()?.is_empty()
+        assert deck.size() == Size { w: DESIGN_WIDTH, h: DESIGN_HEIGHT }
+        let layouts = deck.layouts()
+        assert layouts.len() == 13
+        for layout in layouts {
+            assert layout.name != "Untitled layout"
+            let chain = deck.chain(layout.part)?
+            assert chain.master.is_some() && chain.layout.is_none() && chain.theme.is_some()
+            assert read_all(mut deck, layout.part)? == []
+        }
+    }
+}
+
+fn slide_of(shapes: str) -> office_files.Xml fails { office_files.Error } { xml_of("<p:sld $XMLNS><p:cSld><p:spTree>$shapes</p:spTree></p:cSld></p:sld>")? }
+
+test "footers are not titles" {
+    let footers = "${text_shape("2", "sldNum", "‹#›")}${text_shape("2", "ftr", "Acme")}"
+    let slide = slide_of("$footers${text_shape("2", "", "Costs")}")?
+    assert slide_title(root_of(slide)) == .Some("Costs")
+    assert slide_text(root_of(slide)) == ["Acme", "Costs"]
+    let plain = slide_of(footers)?
+    assert slide_title(root_of(plain)).is_none()
+    let titled = slide_of("${text_shape("2", "", "Costs")}${text_shape("2", "title", "Plan")}")?
+    assert slide_title(root_of(titled)) == .Some("Plan")
+}
+
+test "shapes that share an id stay apart" {
+    let slide = slide_of("${text_shape("4", "", "one")}${text_shape("5", "", "")}${text_shape("4", "", "two")}${text_shape("4", "", "three")}<p:sp/>")?
+    let ids = ShapeIds.new()
+    let all: Vec<str> = []
+    if shape_tree(root_of(slide)) is .Some(tree) { for shape in shapes_in(tree) { all.push(ids.next(own_id(shape))) } }
+    assert all == ["4", "5", "4#2", "4#3", "0"]
+}
+
+fn failure_of(move r: Result<(), office_files.Error>) -> str { match r.err() { .Some(e) => e.message, .None => "" } }
+
+test "a file may allow macros and have none" {
+    let deck = deck_with([""])?
+    let refused = failure_of(try deck.set_file_kind("Deck.pptm"))
+    assert refused.contains("no macros")
+    let kind = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
+    deck.package.set_type(deck.main, kind)?
+    let again = Deck.open(deck.save()?)?
+    again.set_file_kind("Deck.PPTM")?
+    assert again.package.type_of(again.main)? == .Some(kind)
+    // Macros never go into a file whose name says there are none.
+    again.package.set(MACROS_PART, std.bytes.of_str("code"))
+    assert again.has_macros()
+    let kept = failure_of(try again.set_file_kind("Deck.pptx"))
+    assert kept.contains("has macros")
+}
+
+test "macros come out with their buttons and signatures" {
+    let button = "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"x\"><a:hlinkClick r:id=\"\" action=\"ppaction://macro?name=Run\"/></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>"
+    let deck = deck_with([button, text_shape("2", "", "plain")])?
+    deck.package.add_part(MACROS_PART, MACROS_TYPE, std.bytes.of_str("code"))?
+    let _ = deck.package.relate(deck.main, MACROS_LINK, .Part(MACROS_PART.clone()))?
+    deck.package.add_part("ppt/vbaProjectSignature.bin", "application/octet-stream", std.bytes.of_str("signed"))?
+    let _ = deck.package.relate(MACROS_PART, "http://schemas.microsoft.com/office/2006/relationships/vbaProjectSignature", .Part("ppt/vbaProjectSignature.bin"))?
+    deck.set_file_kind("Deck.potm")?
+    let other = deck.package.text("ppt/slides/slide2.xml")?
+    deck.fit_file_kind("Deck.pptx")?
+    let again = Deck.open(deck.save()?)?
+    assert !again.has_macros() && !again.package.has("ppt/vbaProjectSignature.bin")
+    assert again.package.text("ppt/slides/slide1.xml")?.contains("ppaction://noaction")
+    assert again.package.text("ppt/slides/slide2.xml")? == other
+    assert again.package.type_of(again.main)? == .Some(FILE_KINDS[0].1.clone())
+}
+
+test "old and unknown endings are explained" {
+    let deck = deck_with([""])?
+    assert failure_of(try deck.set_file_kind("a.ppt")).contains("ends in .pptx")
+    assert failure_of(try deck.set_file_kind("a.pdf")).contains("Presentations end in")
+    assert failure_of(try deck.set_file_kind("")).contains("Presentations end in")
+    deck.set_file_kind("a.b.POTX")?
+    assert new_extension("PPS") == .Some("ppsx") && new_extension("pptx").is_none()
+}
+
+test "part names may differ in case" {
+    let deck = deck_with([text_shape("2", "title", "T")])?
+    let parts: Vec<(str, str)> = []
+    for name in deck.package.names() { parts.push((name.replace("slides/slide1.xml", "slides/Slide1.xml"), deck.package.text(name)?)) }
+    let again = Deck.open(office_files.build_package(parts))?
+    let slides = again.slides()?
+    assert slides.len() == 1
+    let chain = again.chain(slides[0].part)?
+    assert slide_title(chain.slide_root(again)) == .Some("T")
+    assert chain.layout.is_some() && chain.master.is_some() && chain.theme.is_some()
+}
+
+test "notes, hidden slides and links are read" {
+    let deck = deck_with([text_shape("2", "", "one")])?
+    let part = "ppt/slides/slide1.xml"
+    let notes = "<p:notes $XMLNS><p:cSld><p:spTree>$TREE_HEAD${text_shape("2", "sldNum", "7")}${text_shape("3", "body", "Say this")}</p:spTree></p:cSld></p:notes>"
+    part_with(mut deck.package, "ppt/notesSlides/notesSlide1.xml", "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml", notes)?
+    let _ = deck.package.relate(part, "notesSlide", .Part("ppt/notesSlides/notesSlide1.xml"))?
+    assert deck.speaker_notes(part) == "Say this" && deck.speaker_notes("nope") == ""
+    let tree = deck.package.open_xml(part)?
+    assert !is_hidden(root_of(deck.package.trees[tree]))
+    let top = deck.package.trees[tree].root()
+    deck.package.trees[tree].set_attr(top, "show", "0")
+    assert is_hidden(root_of(deck.package.trees[tree]))
+}

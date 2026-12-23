@@ -1,0 +1,150 @@
+namespace slide_files
+
+test "list numbers follow the formats of Office" {
+    assert number_text("arabicPeriod", 3) == "3."
+    assert number_text("alphaLcParenR", 28) == "bb)"
+    assert number_text("romanUcPeriod", 1994) == "MCMXCIV."
+    assert number_text("arabicParenBoth", 2) == "(2)"
+    assert number_text("circleNumDbPlain", 1) == "①"
+    assert number_text("circleNumDbPlain", 21) == "(21)" && number_text("nope", 0) == "1."
+    assert number_text("alphaUcPlain", std.u64.MAX).len() == 20 && number_text("romanLcMinus", std.u64.MAX).ends_with("-")
+}
+
+/// Which markers paragraphs get, each with its level and the kind of its bullet.
+fn markers_of(paragraphs: [(u64, str)]) -> str {
+    let counter = ListCounter.new()
+    let out: Vec<str> = []
+    for (level, kind) in paragraphs {
+        let props = ParaProps.plain()
+        props.bullet = if kind == "" { .None } else if kind == "•" { .Char("•") } else { .Auto(AutoNumber { kind: "$kind", start: 3 }) }
+        out.push(match counter.next(props, level) { .Some(.Number(text)) => "$text", .Some(.Symbol(own)) => "${own.text}", .Some(.Picture) => "picture", .None => "-" })
+    }
+    std.text.join(out, " ")
+}
+
+test "numbers go on in their level and start again after a higher one" {
+    assert markers_of([(0, "arabicPeriod"), (0, "arabicPeriod"), (1, "alphaLcParenR"), (1, "alphaLcParenR"), (0, "arabicPeriod"), (1, "alphaLcParenR")]) == "3. 4. c) d) 5. c)"
+    // Another kind, a bullet or a plain paragraph starts the list again.
+    assert markers_of([(0, "arabicPeriod"), (0, "romanUcPeriod"), (0, "•"), (0, "romanUcPeriod"), (0, ""), (0, "romanUcPeriod")]) == "3. III. • III. - III."
+    assert markers_of([(99, "arabicPeriod"), (8, "arabicPeriod")]) == "3. 4."
+}
+
+test "the slide number shows where a field asks for it" {
+    let deck = deck_with(["<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"x\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Page</a:t></a:r><a:br/><a:fld type=\"slidenum\"><a:t>‹#›</a:t></a:fld></a:p></p:txBody></p:sp>"])?
+    let chain = deck.chain("ppt/slides/slide1.xml")?
+    let r = Reading.of(deck, chain)
+    let notes = Remarks.new()
+    let .Some(paragraph) = chain.slide_root(deck).find("p") else { return }
+    let texts: Vec<str> = []
+    for number in [Option<u64>.Some(12), Option<u64>.None] {
+        let text = ""
+        for run in read_runs(r, mut notes, paragraph, RunProps {}, 1.0, Fields { slide_number: number }) { text.push(run.text) }
+        texts.push(text)
+    }
+    assert texts[0].starts_with("Page") && texts[0].ends_with("12") && texts[1].ends_with("‹#›")
+}
+
+fn look_with(size: f64) -> Look { Look { size, bold: false, italic: false, underline: false, strike: false, color: drawing.BLACK, font: "Arial" } }
+
+test "the look of words is that of the first one, or of what is before the caret" {
+    let words = Words {
+        text: "abcd\n", runs: [RunLook { span: Span { from: 0, to: 2 }, look: look_with(1.0) }, RunLook { span: Span { from: 2, to: 4 }, look: look_with(2.0) }],
+        paragraphs: [
+            ParagraphLook { span: Span { from: 0, to: 4 }, align: .Left, level: 1, has_bullet: false, is_numbered: false, look: look_with(3.0) },
+            ParagraphLook { span: Span { from: 5, to: 5 }, align: .Left, level: 1, has_bullet: false, is_numbered: false, look: look_with(4.0) },
+        ],
+        area: drawing.Rect.new(0.0, 0.0, 1.0, 1.0), anchor: .Top, scale: 1.0, line: 1.2,
+    }
+    let sizes: Vec<f64> = []
+    for (from, to) in [(0u64, 0u64), (1, 3), (2, 2), (2, 4), (4, 4), (5, 5), (99, 99)] { sizes.push(words.look_at(Span { from, to }).size) }
+    assert sizes == [1.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0]
+}
+
+test "a shape keeps a point where it is when it moves" {
+    let from = Placed { rect: drawing.Rect.new(10.0, 10.0, 100.0, 50.0), rotation: 90.0, flip: Flip { across: true } }
+    let to = Placed { rect: drawing.Rect.new(200.0, 10.0, 200.0, 50.0) }
+    let corner = from.carry(from.start(), to)
+    assert std.f64.abs(corner.x - to.start().x) < 1e-9 && std.f64.abs(corner.y - to.start().y) < 1e-9
+    assert from.contains(drawing.Point.at(60.0, 35.0), 0.0) && from.contains(drawing.Point.at(60.0, 80.0), 0.0) && !from.contains(drawing.Point.at(105.0, 35.0), 0.0)
+    assert from.contains(drawing.Point.at(90.0, 35.0), 10.0)
+    let bounds = from.bounds()
+    assert std.f64.abs(bounds.w - 50.0) < 1e-9 && std.f64.abs(bounds.h - 100.0) < 1e-9
+}
+
+test "a shape out of its group stays where it was" {
+    let group = xml_of("<a:xfrm rot=\"1800000\"><a:off x=\"1270000\" y=\"1270000\"/><a:ext cx=\"2540000\" cy=\"1270000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"5080000\" cy=\"2540000\"/></a:xfrm>")?
+    let shape = xml_of("<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"5080000\" cy=\"2540000\"/></a:xfrm>")?
+    let (.Some(outer), .Some(inner)) = (read_xfrm(root_of(group)), read_xfrm(root_of(shape))) else { return }
+    assert outer.release(inner) == outer.placed
+}
+
+test "an edit opens and changes one slide of a large deck" {
+    let slides: Vec<str> = Vec.filled(200, text_shape("2", "title", "T"))
+    let deck = deck_with(slides)?
+    let trees = deck.package.trees.len()
+    let part = "ppt/slides/slide77.xml"
+    let chain = deck.chain(part)?
+    // The slide, its layout, its master and its theme.
+    assert deck.package.trees.len() == trees + 4
+    let before = deck.version()
+    let .Some(names) = chain.slide_root(deck).find("cNvPr") else { return }
+    let node = names.id
+    deck.package.trees[chain.slide.tree].set_attr(node, "name", "New")
+    assert deck.package.changed_parts(before) == .Some([part.clone()])
+    assert deck.chain(part)? == chain
+    assert deck.package.trees.len() == trees + 4
+    let changed = deck.save()?
+    assert Deck.open(changed)?.package.text(part)?.contains("New")
+    assert deck.restore(before) && deck.package.changed_parts(before) == .Some([])
+}
+
+test "what nobody knows survives an edit" {
+    let odd = "<p:sp><p:nvSpPr><p:cNvPr id=\"2\"  name='x'><z:own xmlns:z=\"urn:z\" z:a=\"&#x41;\"/></p:cNvPr></p:nvSpPr><!-- kept --><p:spPr/><z:more xmlns:z=\"urn:z\"><![CDATA[<raw>]]></z:more></p:sp>"
+    let deck = deck_with([odd.clone(), odd])?
+    let other = deck.package.read("ppt/slides/slide2.xml")?
+    let source = deck.package.text("ppt/slides/slide1.xml")?
+    let tree = deck.package.open_xml("ppt/slides/slide1.xml")?
+    let top = deck.package.trees[tree].root()
+    deck.package.trees[tree].set_attr(top, "show", "0")
+    let again = Deck.open(deck.save()?)?
+    assert again.package.read("ppt/slides/slide2.xml")? == other
+    assert again.package.text("ppt/slides/slide1.xml")?.replace(" show=\"0\"", "") == source
+}
+
+const DIAGRAM: str = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"2\" name=\"x\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"127000\" cy=\"127000\"/></p:xfrm><a:graphic><a:graphicData><dgm:relIds xmlns:dgm=\"d\" r:dm=\"rId2\"/></a:graphicData></a:graphic></p:graphicFrame>"
+
+test "a diagram shows the drawing that is stored with it" {
+    for has_drawing in [true, false] {
+        let deck = deck_with([DIAGRAM])?
+        let part = "ppt/slides/slide1.xml"
+        let data = "<dgm:dataModel xmlns:dgm=\"d\"><dgm:extLst><a:ext xmlns:a=\"a\"><dsp:dataModelExt xmlns:dsp=\"s\" relId=\"rId3\"/></a:ext></dgm:extLst></dgm:dataModel>"
+        part_with(mut deck.package, "ppt/diagrams/data1.xml", "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml", data)?
+        assert deck.package.relate(part, "diagramData", .Part("ppt/diagrams/data1.xml"))? == "rId2"
+        if has_drawing {
+            part_with(mut deck.package, "ppt/diagrams/drawing1.xml", "application/vnd.ms-office.drawingml.diagramDrawing+xml", "<dsp:drawing xmlns:dsp=\"s\"><dsp:spTree/></dsp:drawing>")?
+            assert deck.package.relate(part, "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing", .Part("ppt/diagrams/drawing1.xml"))? == "rId3"
+        }
+        let chain = deck.chain(part)?
+        let r = Reading.of(deck, chain)
+        let notes = Remarks.new()
+        let .Some(shape) = chain.slide_root(deck).find("graphicFrame") else { return }
+        let .Some(frame) = Frame.read(r, mut notes, shape, Space.root()) else { return }
+        assert frame.placed.rect == drawing.Rect.new(0.0, 0.0, 10.0, 10.0)
+        let drawn: Option<str> = if frame.content is .Diagram(own) { own.clone() } else { .Some("no diagram") }
+        assert drawn == if has_drawing { .Some("ppt/diagrams/drawing1.xml") } else { .None }
+        assert notes.all.is_empty() == has_drawing
+    }
+}
+
+test "a slide can have colors of its own" {
+    let deck = deck_with([""])?
+    let part = "ppt/slides/slide1.xml"
+    let plain = deck.chain(part)?
+    let map = "<p:clrMapOvr><a:overrideClrMapping bg1=\"dk1\" tx1=\"lt1\" bg2=\"dk2\" tx2=\"lt2\" accent1=\"accent2\" accent2=\"accent1\"/></p:clrMapOvr></p:sld>"
+    deck.package.set(part, std.bytes.of_str(deck.package.text(part)?.replace("</p:sld>", map)))
+    let own = deck.chain(part)?
+    assert own.scheme.named("bg1") == plain.scheme.named("tx1") && own.scheme.named("accent1") == plain.scheme.named("accent2")
+    part_with(mut deck.package, "ppt/theme/themeOverride1.xml", "application/vnd.openxmlformats-officedocument.themeOverride+xml", "<a:themeOverride xmlns:a=\"a\"><a:clrScheme name=\"x\"><a:dk1><a:srgbClr val=\"123456\"/></a:dk1></a:clrScheme></a:themeOverride>")?
+    let _ = deck.package.relate(part, "themeOverride", .Part("ppt/theme/themeOverride1.xml"))?
+    assert deck.chain(part)?.scheme.named("dk1") == .Some(drawing.Color.rgb(0x12, 0x34, 0x56))
+}

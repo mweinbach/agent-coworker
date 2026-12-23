@@ -1,4 +1,43 @@
 namespace windows_check
 
 /// The biggest entry points of `slide_files`, so that they are compiled.
-fn check_slide_files() {}
+fn check_slide_files() {
+    check_deck() catch { office_files.Error { .. } => return }
+}
+
+priv fn check_deck() fails { office_files.Error } {
+    let deck = slide_files.blank(slide_files.DESIGNS[0], "Title", "2026-01-01T00:00:00Z")?
+    let before = deck.version()
+    deck.fit_file_kind("deck.pptx")?
+    let _ = deck.layouts()
+    for slide in deck.slides()? {
+        let chain = deck.chain(slide.part)?
+        let notes = slide_files.Remarks.new()
+        let r = slide_files.Reading.of(deck, chain)
+        let root = chain.slide_root(deck)
+        let _ = (slide_files.slide_text(root), deck.speaker_notes(slide.part), slide_files.read_background(r, mut notes))
+        let .Some(tree) = slide_files.shape_tree(root) else { continue }
+        for shape in slide_files.shapes_in(tree) { check_shape(r, mut notes, shape) }
+    }
+    let _ = deck.restore(before)
+    let _ = deck.save()?
+    let _ = slide_files.format_number(1.0, "0.00")
+}
+
+priv fn check_shape(r: slide_files.Reading, mut notes: slide_files.Remarks, shape: slide_files.Element) {
+    let space = slide_files.Space.root()
+    if slide_files.Frame.read(r, mut notes, shape, space) is .Some(frame) {
+        if frame.content is .Table(tbl) { let _ = slide_files.Table.read(r, mut notes, tbl, frame.placed.rect.w).merged() }
+        if frame.content is .Chart(.Some(name)) { if slide_files.Chart.open(r, mut notes, name) is .Some(chart) { check_chart(r, mut notes, chart) } }
+    }
+    if slide_files.ShapeLook.read(r, mut notes, shape, slide_files.Surroundings { space: space.clone() }) is .Some(look) { let _ = look.effects(r) }
+    let settings = slide_files.text_settings(r, mut notes, slide_files.shape_layers(r, shape), .None, .None)
+    for p in shape.all("p") { let _ = slide_files.read_runs(r, mut notes, p, settings.levels.all[0].run, 1.0, slide_files.Fields {}) }
+}
+
+priv fn check_chart(r: slide_files.Reading, mut notes: slide_files.Remarks, chart: slide_files.Chart) {
+    let base = chart.base_text(r, mut notes)
+    let _ = (slide_files.data_table(chart), chart.legend(r, mut notes, base), chart.plot(drawing.Point.at(400.0, 300.0), 10.0))
+    if chart.groups.is_empty() || chart.groups[0].series.is_empty() { return }
+    let _ = chart.look(r, mut notes, slide_files.SeriesPlace { group: 0, series: 0 }, .None)
+}

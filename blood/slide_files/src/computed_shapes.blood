@@ -1,0 +1,288 @@
+namespace slide_files
+
+/// Presets that are drawn by code, as their formulas repeat.
+const COMPUTED_PRESETS: [str; 37] = [
+    "accentBorderCallout1", "accentBorderCallout2", "accentBorderCallout3", "accentCallout1", "accentCallout2", "accentCallout3",
+    "borderCallout1", "borderCallout2", "borderCallout3", "callout1", "callout2", "callout3", "circularArrow", "curvedDownArrow",
+    "curvedLeftArrow", "curvedUpArrow", "decagon", "ellipseRibbon", "ellipseRibbon2", "gear6", "gear9", "heptagon", "horizontalScroll",
+    "leftCircularArrow", "leftRightCircularArrow", "pentagon", "ribbon2", "star10", "star12", "star16", "star24", "star32", "star4",
+    "star5", "star6", "star7", "star8",
+]
+
+/// The value of `adj1` and so on, or the one that a preset starts with.
+fn adjusted(adjusts: Vec<Adjust>, index: u64, otherwise: f64) -> f64 {
+    let name = "adj$index"
+    for a in adjusts { if a.name == name || (index == 1 && a.name == "adj") { return a.value } }
+    otherwise
+}
+
+/// A shape with one path, when that draws anything.
+fn one_outline(outline: Option<Outline>) -> Option<Geometry> {
+    let .Some(own) = outline else { return .None }
+    .Some(Geometry { outlines: [own.clone()] })
+}
+
+fn turned(g: Geometry, t: drawing.Transform) -> Geometry {
+    let outlines: Vec<Outline> = []
+    for o in g.outlines { outlines.push(Outline { path: o.path.transformed(t), shade: o.shade, has_stroke: o.has_stroke }) }
+    Geometry { outlines, text: if g.text is .Some(r) { .Some(turned_rect(r, t)) } else { .None } }
+}
+
+/// The upright rectangle around a rectangle that is moved.
+fn turned_rect(r: drawing.Rect, t: drawing.Transform) -> drawing.Rect {
+    let corners = [
+        t.apply(drawing.Point.at(r.x, r.y)), t.apply(drawing.Point.at(r.x + r.w, r.y)),
+        t.apply(drawing.Point.at(r.x, r.y + r.h)), t.apply(drawing.Point.at(r.x + r.w, r.y + r.h)),
+    ]
+    let (left, top, right, bottom) = (corners[0].x, corners[0].y, corners[0].x, corners[0].y)
+    for c in corners {
+        left = at_most(left, c.x)
+        top = at_most(top, c.y)
+        right = at_least(right, c.x)
+        bottom = at_least(bottom, c.y)
+    }
+    drawing.Rect.new(left, top, right - left, bottom - top)
+}
+
+/// Lies a shape on its side: what goes right goes down.
+fn on_side(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
+    .Some(turned(table_preset(name, adjusts, h, w)?, drawing.Transform { sx: 0.0, ky: 1.0, kx: 1.0, sy: 0.0 }))
+}
+
+fn upside_down(h: f64) -> drawing.Transform { drawing.Transform { sy: -1.0, ty: h } }
+
+fn computed_preset(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
+    if name.starts_with("star") { return star_preset(name, adjusts, w, h) }
+    match name {
+        "pentagon" => return polygon(5, 1.05146, 1.10557, 0.0 - std.f64.PI / 2.0, w, h)
+        "heptagon" => return polygon(7, 1.02572, 1.05210, 0.0 - std.f64.PI / 2.0, w, h)
+        // The tall sides of a decagon sit evenly above and below its middle.
+        "decagon" => return .Some(turned(polygon(10, 1.0, 1.05146, 0.0, w, h)?, drawing.Transform.translate(0.0, h / 2.0 - h / 2.0 * 1.05146)))
+        "gear6" => return one_outline(gear(6, adjusted(adjusts, 1, 15000.0), adjusted(adjusts, 2, 3526.0), w, h))
+        "gear9" => return one_outline(gear(9, adjusted(adjusts, 1, 10000.0), adjusted(adjusts, 2, 1763.0), w, h))
+        "circularArrow" => return one_outline(ring_arrow(RingArrow.read(adjusts, .Clockwise, 1142319.0, 20457681.0, 10800000.0), w, h))
+        "leftCircularArrow" => return one_outline(ring_arrow(RingArrow.read(adjusts, .Counterclockwise, -1142319.0, 1142319.0, 10800000.0), w, h))
+        "leftRightCircularArrow" => return one_outline(ring_arrow(RingArrow.read(adjusts, .Both, 1142319.0, 20457681.0, 11942319.0), w, h))
+        "curvedLeftArrow" => return .Some(turned(table_preset("curvedRightArrow", adjusts, w, h)?, drawing.Transform { sx: -1.0, tx: w }))
+        "curvedDownArrow" => return on_side("curvedRightArrow", adjusts, w, h)
+        "curvedUpArrow" => return .Some(turned(on_side("curvedRightArrow", adjusts, w, h)?, upside_down(h)))
+        "horizontalScroll" => return on_side("verticalScroll", adjusts, w, h)
+        "ribbon2" => return .Some(turned(table_preset("ribbon", adjusts, w, h)?, upside_down(h)))
+        "ellipseRibbon" => return bent_ribbon(adjusts, w, h)
+        "ellipseRibbon2" => return .Some(turned(bent_ribbon(adjusts, w, h)?, upside_down(h)))
+        _ => {}
+    }
+    callout(name, adjusts, w, h)
+}
+
+/// A star with its inner radius, and how much wider and taller than the shape its circle is.
+@derive(Copy)
+struct Star { points: u64, inner: f64, wider: f64, taller: f64 }
+
+fn star_preset(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
+    let star = match name {
+        "star4" => Star { points: 4, inner: 12500.0, wider: 1.0, taller: 1.0 }
+        "star5" => Star { points: 5, inner: 19098.0, wider: 1.05146, taller: 1.10557 }
+        "star6" => Star { points: 6, inner: 28868.0, wider: 1.15470, taller: 1.0 }
+        "star7" => Star { points: 7, inner: 34601.0, wider: 1.02572, taller: 1.05210 }
+        "star8" => Star { points: 8, inner: 37500.0, wider: 1.0, taller: 1.0 }
+        "star10" => Star { points: 10, inner: 42533.0, wider: 1.05146, taller: 1.0 }
+        "star12" => Star { points: 12, inner: 37500.0, wider: 1.0, taller: 1.0 }
+        "star16" => Star { points: 16, inner: 37500.0, wider: 1.0, taller: 1.0 }
+        "star24" => Star { points: 24, inner: 37500.0, wider: 1.0, taller: 1.0 }
+        "star32" => Star { points: 32, inner: 37500.0, wider: 1.0, taller: 1.0 }
+        _ => return .None
+    }
+    let inner = std.f64.clamp(adjusted(adjusts, 1, star.inner), 0.0, 50000.0) / 50000.0
+    let (cx, cy) = (w / 2.0, h / 2.0 * star.taller)
+    let rx = w / 2.0 * star.wider
+    let corners: Vec<drawing.Point> = []
+    for i in 0..star.points * 2 {
+        let angle = std.f64.PI / star.points.to_f64() * i.to_f64() - std.f64.PI / 2.0
+        let r = if i % 2 == 0 { 1.0 } else { inner }
+        corners.push(drawing.Point.at(cx + rx * r * std.f64.cos(angle), cy + cy * r * std.f64.sin(angle)))
+    }
+    let side = inner * std.f64.sqrt(0.5)
+    with_text(corners, drawing.Rect.new(cx - rx * side, cy - cy * side, rx * side * 2.0, cy * side * 2.0))
+}
+
+fn with_text(corners: Vec<drawing.Point>, text: drawing.Rect) -> Option<Geometry> {
+    let pen = Pen.new()
+    pen.polygon(corners)
+    let outline = pen.finish(.Normal, true)?
+    .Some(Geometry { outlines: [outline], text: .Some(text) })
+}
+
+/// A shape with equal sides. `first` is the angle of its first corner.
+fn polygon(sides: u64, wider: f64, taller: f64, first: f64, w: f64, h: f64) -> Option<Geometry> {
+    let corners: Vec<drawing.Point> = []
+    let cy = h / 2.0 * taller
+    for i in 0..sides {
+        let angle = TURN / sides.to_f64() * i.to_f64() + first
+        corners.push(drawing.Point.at(w / 2.0 + w / 2.0 * wider * std.f64.cos(angle), cy + cy * std.f64.sin(angle)))
+    }
+    with_text(corners, drawing.Rect.new(w * 0.17, h * 0.2, w * 0.66, h * 0.7))
+}
+
+fn gear(teeth: u64, depth: f64, taper: f64, w: f64, h: f64) -> Option<Outline> {
+    let ss = at_most(w, h)
+    let th = ss * std.f64.clamp(depth, 0.0, 20000.0) / 100000.0
+    let narrow = ss * std.f64.clamp(taper, 0.0, 5358.0) / 100000.0
+    let (rx, ry) = (w / 2.0 - th, h / 2.0 - th)
+    let points: Vec<drawing.Point> = []
+    let root = TURN / teeth.to_f64() / 4.0
+    for i in 0..teeth {
+        let middle = TURN / teeth.to_f64() * (i.to_f64() + 0.5) - std.f64.PI / 2.0
+        let first = drawing.Point.at(w / 2.0 + rx * std.f64.cos(middle - root * 2.0), h / 2.0 + ry * std.f64.sin(middle - root * 2.0))
+        let p = drawing.Point.at(w / 2.0 + rx * std.f64.cos(middle - root), h / 2.0 + ry * std.f64.sin(middle - root))
+        let q = drawing.Point.at(w / 2.0 + rx * std.f64.cos(middle + root), h / 2.0 + ry * std.f64.sin(middle + root))
+        let (dx, dy) = (std.f64.cos(middle) * th, std.f64.sin(middle) * th)
+        let length = at_least(std.f64.sqrt((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y)), 1e-6)
+        let (tx, ty) = ((q.x - p.x) / length * narrow, (q.y - p.y) / length * narrow)
+        points.push(first)
+        points.push(p)
+        points.push(drawing.Point.at(p.x + dx + tx, p.y + dy + ty))
+        points.push(drawing.Point.at(q.x + dx - tx, q.y + dy - ty))
+        points.push(q)
+    }
+    let pen = Pen.new()
+    pen.polygon(points)
+    pen.finish(.Normal, true)
+}
+
+@derive(Copy, Eq)
+enum RingDirection { Clockwise, Counterclockwise, Both }
+
+/// An arrow that goes around a circle. The angles are in [[DEGREE]]s.
+@derive(Copy)
+struct RingArrow { direction: RingDirection, thickness: f64, head: f64, end: f64, start: f64, half: f64 }
+
+fn RingArrow.read(adjusts: Vec<Adjust>, direction: RingDirection, head: f64, end: f64, start: f64) -> RingArrow {
+    RingArrow {
+        direction, thickness: adjusted(adjusts, 1, 12500.0), head: adjusted(adjusts, 2, head), end: adjusted(adjusts, 3, end),
+        start: adjusted(adjusts, 4, start), half: adjusted(adjusts, 5, 12500.0),
+    }
+}
+
+/// The ellipse that an arrow follows.
+@derive(Copy)
+struct Ring { cx: f64, cy: f64, rx: f64, ry: f64 }
+
+fn Ring.at(r: Ring, angle: f64, offset: f64) -> drawing.Point {
+    let a = angle_of(angle)
+    drawing.Point.at(r.cx + (r.rx + offset) * std.f64.cos(a), r.cy + (r.ry + offset) * std.f64.sin(a))
+}
+
+fn ring_arrow(a: RingArrow, w: f64, h: f64) -> Option<Outline> {
+    let ss = at_most(w, h)
+    let half = std.f64.clamp(a.half, 0.0, 25000.0)
+    let th = ss * std.f64.clamp(a.thickness, 0.0, half * 2.0) / 100000.0
+    let thh = ss * half / 100000.0
+    let ring = Ring { cx: w / 2.0, cy: h / 2.0, rx: w / 2.0 - thh, ry: h / 2.0 - thh }
+    let head = std.f64.clamp(std.f64.abs(a.head), 0.0, 90.0 * DEGREE)
+    let sign: f64 = if a.direction == .Counterclockwise { -1.0 } else { 1.0 }
+    let full = 360.0 * DEGREE
+    // Whole turns don't matter, so angles that are far too large still give a number.
+    let sweep = std.f64.rem_euclid(sign * (std.f64.rem_euclid(a.end, full) - std.f64.rem_euclid(a.start, full)), full)
+    let steps = std.f64.clamp(std.f64.ceil(sweep / (3.0 * DEGREE)), 1.0, 120.0).to_u64()
+    let points: Vec<drawing.Point> = []
+    let is_both = a.direction == .Both
+    if is_both {
+        points.push(ring.at(a.start - sign * head, 0.0))
+        points.push(ring.at(a.start, thh))
+    }
+    for i in 0..=steps { points.push(ring.at(a.start + sign * sweep * i.to_f64() / steps.to_f64(), th / 2.0)) }
+    points.push(ring.at(a.end, thh))
+    points.push(ring.at(a.end + sign * head, 0.0))
+    points.push(ring.at(a.end, 0.0 - thh))
+    for i in 0..=steps { points.push(ring.at(a.start + sign * sweep * (steps - i).to_f64() / steps.to_f64(), 0.0 - th / 2.0)) }
+    if is_both { points.push(ring.at(a.start, 0.0 - thh)) }
+    let pen = Pen.new()
+    pen.polygon(points)
+    pen.finish(.Normal, true)
+}
+
+fn bent_ribbon(adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
+    let bow = std.f64.clamp(adjusted(adjusts, 3, 12500.0), 0.0, 40000.0) / 100000.0
+    let straight: Vec<Adjust> = [
+        Adjust { name: "adj1", value: adjusted(adjusts, 1, 25000.0) },
+        Adjust { name: "adj2", value: adjusted(adjusts, 2, 50000.0) },
+    ]
+    .Some(bend(table_preset("ribbon", straight, w, h * (1.0 - bow))?, w, h * bow))
+}
+
+/// How far a ribbon that is bent down in the middle drops.
+@derive(Copy)
+struct Bow { width: f64, depth: f64 }
+
+fn Bow.place(b: Bow, p: drawing.Point) -> drawing.Point {
+    let t = std.f64.clamp(p.x / at_least(b.width, 1e-6), 0.0, 1.0)
+    drawing.Point.at(p.x, p.y + b.depth * 4.0 * t * (1.0 - t))
+}
+
+fn bend(g: Geometry, w: f64, depth: f64) -> Geometry {
+    let bow = Bow { width: w, depth }
+    let outlines: Vec<Outline> = []
+    for outline in g.outlines {
+        let pen = Pen.new()
+        let at = drawing.Point {}
+        for segment in outline.path.segments {
+            match segment {
+                .Move(p) => {
+                    pen.move_to(bow.place(p))
+                    at = p
+                }
+                .Line(p) => {
+                    for i in 1u64..=16 {
+                        let t = i.to_f64() / 16.0
+                        pen.line_to(bow.place(drawing.Point.at(at.x + (p.x - at.x) * t, at.y + (p.y - at.y) * t)))
+                    }
+                    at = p
+                }
+                .Quad(c, p) => {
+                    pen.quad_to(bow.place(c), bow.place(p))
+                    at = p
+                }
+                .Cubic(a, b, p) => {
+                    pen.cubic_to(bow.place(a), bow.place(b), bow.place(p))
+                    at = p
+                }
+                .Close => pen.close()
+            }
+        }
+        if pen.finish(outline.shade, outline.has_stroke) is .Some(own) { outlines.push(own) }
+    }
+    let text: Option<drawing.Rect> = if g.text is .Some(r) { .Some(drawing.Rect.new(r.x, r.y + depth * 0.8, r.w, r.h)) } else { .None }
+    Geometry { outlines, text }
+}
+
+/// A box with a line to what it's about.
+fn callout(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
+    let has_border = name.starts_with("borderCallout") || name.starts_with("accentBorderCallout")
+    let has_accent = name.starts_with("accentCallout") || name.starts_with("accentBorderCallout")
+    if !has_border && !has_accent && !name.starts_with("callout") { return .None }
+    let places: Vec<f64> = if name.ends_with("Callout1") || name == "callout1" { [18750.0, -8333.0, 112500.0, -38333.0] }
+        else if name.ends_with("Callout2") || name == "callout2" { [18750.0, -8333.0, 18750.0, -16667.0, 112500.0, -46667.0] }
+        else if name.ends_with("Callout3") || name == "callout3" { [18750.0, -8333.0, 18750.0, -16667.0, 100000.0, -16667.0, 112963.0, -8333.0] }
+        else { return .None }
+    let frame = Pen.new()
+    frame.polygon([drawing.Point.at(0.0, 0.0), drawing.Point.at(w, 0.0), drawing.Point.at(w, h), drawing.Point.at(0.0, h)])
+    let line = Pen.new()
+    for i in 0..places.len() / 2 {
+        let y = h * adjusted(adjusts, i * 2 + 1, places[i * 2]) / 100000.0
+        let x = w * adjusted(adjusts, i * 2 + 2, places[i * 2 + 1]) / 100000.0
+        if i > 0 {
+            line.line_to(drawing.Point.at(x, y))
+            continue
+        }
+        if has_accent {
+            line.move_to(drawing.Point.at(x, 0.0))
+            line.line_to(drawing.Point.at(x, h))
+        }
+        line.move_to(drawing.Point.at(x, y))
+    }
+    let outlines: Vec<Outline> = []
+    if frame.finish(.Normal, has_border) is .Some(own) { outlines.push(own) }
+    if line.finish(.None, true) is .Some(own) { outlines.push(own) }
+    .Some(Geometry { outlines })
+}

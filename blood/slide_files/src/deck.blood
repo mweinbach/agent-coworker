@@ -1,0 +1,234 @@
+namespace slide_files
+
+/// More slides than this make a deck that isn't opened.
+pub const MAX_SLIDES: u64 = 10000
+
+/// A slide's place in the file. `id` stays the same when slides move.
+@derive(Eq, Show)
+pub struct SlideRef { pub id: str, pub part: str }
+
+/// An open presentation.
+///
+/// Its parts and trees are in [[Deck.package]], where a change to a tree is a change to the deck. An edit of a slide opens
+/// that slide and changes its tree, and never looks at the others:
+///
+///     let slide = deck.package.open_xml(part)?
+///     deck.package.trees[slide].set_attr(node, "x", "0")
+///
+/// To undo, mark a state with [[Deck.version]] and go back with [[Deck.restore]]. A copy of a deck copies the whole file.
+pub struct Deck {
+    pub package: office_files.Package,
+    /// The part with the list of slides, usually `ppt/presentation.xml`. Change it through its tree only.
+    pub main: str,
+    /// Where the tree of [[Deck.main]] is.
+    pub main_tree: u64,
+    /// The part with the table styles, if it had an unusual name when the deck was opened. The list of relations that names it
+    /// grows with the slides, so it is only looked through once.
+    priv styles_part: Option<str>,
+}
+
+const FILE_KINDS: [(str, str); 6] = [
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"),
+    ("ppsx", "application/vnd.openxmlformats-officedocument.presentationml.slideshow.main+xml"),
+    ("potx", "application/vnd.openxmlformats-officedocument.presentationml.template.main+xml"),
+    ("pptm", "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"),
+    ("ppsm", "application/vnd.ms-powerpoint.slideshow.macroEnabled.main+xml"),
+    ("potm", "application/vnd.ms-powerpoint.template.macroEnabled.main+xml"),
+]
+
+pub fn Deck.open(move bytes: Vec<u8>) -> Deck fails { office_files.Error } { Deck.of(office_files.Package.open(move bytes, .Slide)?)? }
+
+/// A deck in a package that is open already.
+pub fn Deck.of(move package: office_files.Package) -> Deck fails { office_files.Error } {
+    let main = linked_part(package, "", "officeDocument") ?? "ppt/presentation.xml"
+    let main_tree = package.open_xml(main)?
+    if !root_of(package.trees[main_tree]).is("presentation") { fail bad("This is not a PowerPoint file.") }
+    let styles_part = linked_part(package, main, "tableStyles")
+    Deck { package, main, main_tree, styles_part }
+}
+
+/// The relations of a part. A damaged list has none, so that a deck with one still opens.
+pub fn relations_of(package: office_files.Package, owner: str) -> Vec<office_files.Relation> {
+    package.relations(owner) catch { office_files.Error { .. } => [] }
+}
+
+/// The first part of a kind such as `slideLayout` that a part leads to. Damaged lists lead nowhere.
+pub fn linked_part(package: office_files.Package, owner: str, kind: str) -> Option<str> {
+    package.related(owner, kind) catch { office_files.Error { .. } => .None }
+}
+
+/// The top element of [[Deck.main]].
+pub fn Deck.root(d: Deck) -> Element { root_of(d.package.trees[d.main_tree]) }
+
+/// The deck as a file.
+pub fn Deck.save(d: Deck) -> Vec<u8> fails { office_files.Error } { d.package.save()? }
+
+/// Marks the present state, to go back to it with [[Deck.restore]].
+pub fn Deck.version(mut d: Deck) -> office_files.PackageVersion { d.package.version() }
+
+/// Goes to a state that [[Deck.version]] marked. False when it is gone.
+pub fn Deck.restore(mut d: Deck, version: office_files.PackageVersion) -> bool { d.package.restore(version) }
+
+/// The ending that a file with an old one, such as `ppt`, gets when it is saved in the new format.
+pub fn new_extension(old: str) -> Option<str> {
+    match std.text.ascii_lower_str(old) { "ppt" => .Some("pptx"), "pps" => .Some("ppsx"), "pot" => .Some("potx"), _ => .None }
+}
+
+/// What follows the last dot, in small letters, or the whole name when it has none.
+fn ending_of(name: str) -> str {
+    let end: view str = match std.bytes.rfind_byte(name, '.') { .Some(at) => name[at + 1..], .None => name[..] }
+    std.text.lower(end)
+}
+
+/// Marks the deck as the kind of file that `name` ends with, such as a template or a show.
+pub fn Deck.set_file_kind(mut d: Deck, name: str) fails { office_files.Error } {
+    let extension = ending_of(name)
+    if new_extension(extension) is .Some(new) {
+        fail bad("Presentations are not saved in the old .$extension format. Use a name that ends in .$new.")
+    }
+    let found: Option<str> = .None
+    for (own, kind) in FILE_KINDS { if own == extension { found = .Some("$kind") } }
+    let .Some(kind) = found else { fail bad("Presentations end in .pptx, .pptm, .ppsx, .ppsm, .potx, or .potm.") }
+    // A file may allow macros and have none. It stays what it is.
+    if (d.package.type_of(d.main)? ?? "") == kind { return }
+    let has_macros = d.has_macros()
+    if has_macros && !extension.ends_with("m") { fail bad("This deck has macros. Use a name that ends in .pptm, .ppsm, or .potm.") }
+    if !has_macros && extension.ends_with("m") { fail bad("This deck has no macros. Use a name that ends in .pptx, .ppsx, or .potx.") }
+    d.package.set_type(d.main, kind)?
+}
+
+/// The slides in their order. This reads the whole list, so keep what it gives until slides are added, removed or moved.
+pub fn Deck.slides(d: Deck) -> Vec<SlideRef> fails { office_files.Error } {
+    let out: Vec<SlideRef> = []
+    let .Some(list) = d.root().child("sldIdLst") else { return out }
+    let relations = Links.of(d.package, d.main)
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in list.all("sldId") {
+        let .Some(id) = e.rel_id("id") else { continue }
+        let .Some(part) = relations.part(id) else { continue }
+        if !d.package.has(part) || !seen.insert(part.to_owned()) { continue }
+        if out.len() >= MAX_SLIDES { fail bad("The presentation has more than $MAX_SLIDES slides.") }
+        let number = e.attr("id") ?? id.clone()
+        out.push(SlideRef { id: "s$number", part: part.to_owned() })
+    }
+    out
+}
+
+/// The relations of one part, to find them by their id.
+@derive(Eq, Show)
+pub struct Links { pub all: Vec<office_files.Relation>, priv places: std.BTreeMap<str, u64> }
+
+pub fn Links.of(package: office_files.Package, owner: str) -> Links {
+    let all = relations_of(package, owner)
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..all.len() { if !places.contains(all[i].id) { places.insert(all[i].id.clone(), i) } }
+    Links { all, places }
+}
+
+pub fn Links.get(l: Links, id: str) -> Option<view office_files.Relation> {
+    let at = l.places.get_cloned(id)?
+    l.all.get_view(at)
+}
+
+/// The part of this file that an id leads to, whether it is there or not.
+pub fn Links.part(l: Links, id: str) -> Option<view str> {
+    let at = l.places.get_cloned(id)?
+    if l.all[at].is_external || l.all[at].path == "" { .None } else { .Some(l.all[at].path[..]) }
+}
+
+/// The width and height of a slide in points.
+@derive(Copy, Eq, Show)
+pub struct Size { pub w: f64, pub h: f64 }
+
+/// The largest slide is 56 inches wide or high.
+const MAX_SIDE: f64 = 4032.0
+
+pub fn Deck.size(d: Deck) -> Size {
+    let plain = Size { w: 720.0, h: 540.0 }
+    let .Some(size) = d.root().child("sldSz") else { return plain }
+    let w = points_of(size.attr("cx") ?? "")
+    let h = points_of(size.attr("cy") ?? "")
+    if w < 1.0 || h < 1.0 { plain } else { Size { w: at_most(w, MAX_SIDE), h: at_most(h, MAX_SIDE) } }
+}
+
+/// The number that the first slide shows.
+pub fn Deck.first_number(d: Deck) -> u64 { std.num.min(d.root().whole("firstSlideNum") ?? 1, 1000000000) }
+
+/// The theme that a master, or another part, leads to.
+pub fn Deck.theme_of(d: Deck, part: str) -> Theme {
+    let .Some(name) = linked_part(d.package, part, "theme") else { return Theme.plain() }
+    let tree = d.package.read_xml(name) catch { office_files.Error { .. } => return Theme.plain() }
+    Theme.read(root_of(tree))
+}
+
+/// What the speaker says on a slide, a line for each paragraph.
+pub fn Deck.speaker_notes(d: Deck, part: str) -> str {
+    let .Some(name) = linked_part(d.package, part, "notesSlide") else { return "" }
+    let tree = d.package.read_xml(name) catch { office_files.Error { .. } => return "" }
+    notes_text(root_of(tree))
+}
+
+/// The text of a page of notes, without its number, date and the like.
+pub fn notes_text(root: Element) -> str {
+    let out = ""
+    let .Some(shapes) = shape_tree(root) else { return out }
+    for shape in shapes.all("sp") {
+        let .Some(role) = Placeholder.of(shape) else { continue }
+        if role.kind != "body" { continue }
+        if shape.child("txBody") is .Some(body) { out = body_text(body) }
+    }
+    out
+}
+
+/// Whether a slide is left out of a show.
+pub fn is_hidden(slide: Element) -> bool { slide.flag("show") == .Some(false) }
+
+/// A layout with the name that people see.
+@derive(Eq, Show)
+pub struct LayoutRef { pub part: str, pub name: str, pub master: str }
+
+/// Every layout, master by master.
+pub fn Deck.layouts(mut d: Deck) -> Vec<LayoutRef> {
+    let out: Vec<LayoutRef> = []
+    for master in d.listed(d.main_tree, d.main, "sldMasterIdLst") {
+        let tree = d.package.open_xml(master) catch { office_files.Error { .. } => continue }
+        for part in move d.listed(tree, master, "sldLayoutIdLst") {
+            let name = try { name_of_layout(root_of(d.package.trees[d.package.open_xml(part)?])) } catch { office_files.Error { .. } => .None }
+            out.push(LayoutRef { part, name: name ?? "Untitled layout", master: master.clone() })
+        }
+    }
+    out
+}
+
+/// The parts that a list such as `sldLayoutIdLst` names.
+fn Deck.listed(d: Deck, tree: u64, owner: str, list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(names) = root_of(d.package.trees[tree]).child(list) else { return out }
+    let relations = Links.of(d.package, owner)
+    for e in names.elements() {
+        let .Some(id) = e.rel_id("id") else { continue }
+        if relations.part(id) is .Some(part) { if d.package.has(part) { out.push(part.to_owned()) } }
+    }
+    out
+}
+
+/// The name of a layout, from its top element.
+pub fn name_of_layout(root: Element) -> Option<str> { root.child("cSld")?.attr("name") }
+
+/// Gives the shapes of one slide their ids: the shape's own number, with `#2` and up when it was there before.
+pub struct ShapeIds { priv seen: std.BTreeMap<str, u64> }
+
+pub fn ShapeIds.new() -> ShapeIds { ShapeIds { seen: std.BTreeMap.new() } }
+
+pub fn ShapeIds.next(mut ids: ShapeIds, own: str) -> str {
+    let count = (ids.seen.get_cloned(own) ?? 0) + 1
+    ids.seen.insert(own.clone(), count)
+    if count == 1 { "$own" } else { "$own#$count" }
+}
+
+/// The id of a shape from its element, for [[ShapeIds.next]].
+pub fn own_id(shape: Element) -> str {
+    let .Some(names) = non_visual(shape) else { return "0" }
+    let .Some(properties) = names.child("cNvPr") else { return "0" }
+    properties.attr("id") ?? "0"
+}

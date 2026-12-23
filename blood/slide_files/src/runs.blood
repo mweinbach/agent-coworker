@@ -1,0 +1,209 @@
+namespace slide_files
+
+/// How to draw characters: [[RunProps]] with the fonts and colors of the theme put in.
+@derive(Eq, Show)
+pub struct RunStyle {
+    pub family: str,
+    pub east_asian_family: Option<str>,
+    /// In points, smaller for raised and lowered text.
+    pub size: f64,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: drawing.Color,
+    /// See [[RunProps.picture]].
+    pub picture: Option<PictureFill>,
+    pub highlight: Option<drawing.Color>,
+    /// Points that the text is raised by.
+    pub baseline_shift: f64,
+    pub letter_spacing: f64,
+    /// A web address, or `#` and the part of a slide.
+    pub link: Option<str> = .None,
+}
+
+/// `scale` is [[BodyProps.font_scale]].
+pub fn RunProps.style(p: RunProps, scheme: Scheme, scale: f64) -> RunStyle {
+    let latin: view str = scheme.theme.font(p.latin)
+    let east_asian: view str = scheme.theme.font(p.east_asian)
+    let size = p.size * scale
+    RunStyle {
+        family: if latin.is_empty() { "Arial" } else { latin.to_owned() },
+        east_asian_family: if east_asian.is_empty() { .None } else { .Some(east_asian.to_owned()) },
+        size: if p.baseline == 0.0 { size } else { size * 2.0 / 3.0 },
+        bold: p.bold, italic: p.italic, underline: p.underline, strike: p.strike,
+        color: p.color ?? scheme.named("tx1") ?? drawing.BLACK,
+        picture: p.picture.clone(), highlight: p.highlight, baseline_shift: p.baseline * size, letter_spacing: p.spacing * scale,
+    }
+}
+
+/// Values that only the show knows, such as the number of the slide.
+@derive(Copy, Eq, Show)
+pub struct Fields { pub slide_number: Option<u64> = .None }
+
+/// A piece of text in one style. `\n` in it is a new line.
+@derive(Eq, Show)
+pub struct Run { pub text: str, pub style: RunStyle }
+
+/// The pieces of a paragraph as they show, with capitals, fields, links and equations as text.
+pub fn read_runs(r: Reading, mut notes: Remarks, paragraph: Element, base: RunProps, scale: f64, fields: Fields) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let next = paragraph.first()
+    while next is .Some(e) {
+        read_run(r, mut notes, e, base, scale, fields, mut out)
+        next = e.next()
+    }
+    out
+}
+
+fn read_run(r: Reading, mut notes: Remarks, e: Element, base: RunProps, scale: f64, fields: Fields, mut out: Vec<Run>) {
+    if e.is("AlternateContent") {
+        if e.find("oMath").is_none() && e.find("oMathPara").is_none() { return }
+        notes.add("Equations are drawn as plain text.")
+        out.push(Run { text: equation_text(e), style: base.style(r.chain.scheme, scale) })
+        return
+    }
+    let text = if e.is("br") { "\n" } else if e.is("fld") && fields.slide_number.is_some() && e.attr_is("type", "slidenum") {
+        "${fields.slide_number ?? 0}"
+    } else if e.is("r") || e.is("fld") { run_text(e) } else { "" }
+    if text == "" { return }
+    let props = base.clone()
+    let link: Option<str> = .None
+    if e.child("rPr") is .Some(own) {
+        props.apply(r, mut notes, own)
+        if own.child("hlinkClick") is .Some(click) {
+            if r.chain.scheme.named("hlink") is .Some(color) {
+                props.color = .Some(color)
+                props.picture = .None
+            }
+            props.underline = true
+            link = r.link(mut notes, click)
+        }
+        if own.child("effectLst") is .Some(effects) {
+            if !effects.is_empty() { notes.add("Shadows and glows on single words are not drawn.") }
+        }
+    }
+    let style = props.style(r.chain.scheme, scale)
+    style.link = link
+    match props.caps {
+        .None => out.push(Run { text, style })
+        .All => out.push(Run { text: capitals(text), style })
+        .Small => push_small_capitals(text, style, mut out)
+    }
+}
+
+fn run_text(e: Element) -> str {
+    let .Some(text) = e.child("t") else { return "" }
+    text.text()
+}
+
+/// The letters and signs of an equation in their order.
+fn equation_text(e: Element) -> str {
+    let out = ""
+    let .Some(choice) = e.child("Choice") else { return out }
+    for id in choice.tree.find_all(choice.id, "t") { if choice.tree.full_name(id) == "m:t" { out.push(choice.tree.all_text(id)) } }
+    out
+}
+
+fn capitals(text: str) -> str { std.text.upper(if text.contains("ß") { text.replace("ß", "SS") } else { text.clone() }) }
+
+/// Whether a character is a small letter.
+fn is_small(c: std.text.Char) -> bool { c == 0xdf || (std.text.is_alphabetic(c) && std.text.upper_char(c) != c) }
+
+/// Small letters become smaller capitals.
+fn push_small_capitals(text: str, style: RunStyle, mut out: Vec<Run>) {
+    let part = ""
+    let is_lower = false
+    for c in text.chars() {
+        if std.text.is_alphabetic(c) && is_small(c) != is_lower {
+            push_capitals(part, style, is_lower, mut out)
+            part = ""
+            is_lower = is_small(c)
+        }
+        part.push_char(c)
+    }
+    push_capitals(part, style, is_lower, mut out)
+}
+
+fn push_capitals(part: str, style: RunStyle, is_lower: bool, mut out: Vec<Run>) {
+    if part == "" { return }
+    let own = style.clone()
+    if is_lower { own.size *= 0.8 }
+    out.push(Run { text: capitals(part), style: own })
+}
+
+/// What stands before a paragraph of a list.
+@derive(Eq, Show)
+pub enum Marker {
+    /// A character of a font, which may be one with pictures in the place of letters.
+    Symbol(Symbol),
+    /// Text such as `3.`
+    Number(str),
+    /// A picture, for which a dot stands.
+    Picture,
+}
+
+@derive(Eq, Show)
+pub struct Symbol { pub text: str, pub font: Option<str> }
+
+/// Counts the numbered paragraphs of a text body, level by level.
+pub struct ListCounter { priv levels: Vec<Option<AutoNumber>> }
+
+pub fn ListCounter.new() -> ListCounter { ListCounter { levels: Vec.filled(LEVEL_NAMES.len(), Option<AutoNumber>.None) } }
+
+/// The marker of the next paragraph that has text. An empty paragraph shows none and doesn't count, so leave it out.
+pub fn ListCounter.next(mut c: ListCounter, props: ParaProps, level: u64) -> Option<Marker> {
+    let at = std.num.min(level, c.levels.len() - 1)
+    for i in at + 1..c.levels.len() { c.levels[i] = .None }
+    if props.bullet is .Auto(own) {
+        let number = own.start
+        if c.levels[at] is .Some(before) { if before.kind == own.kind { number = std.num.min(before.start + 1, std.u32.MAX.to_u64()) } }
+        c.levels[at] = .Some(AutoNumber { kind: own.kind.clone(), start: number })
+        return .Some(Marker.Number(number_text(own.kind, number)))
+    }
+    c.levels[at] = .None
+    match props.bullet {
+        .Char(text) => .Some(Marker.Symbol(Symbol { text: text.clone(), font: props.bullet_font.clone() }))
+        .Picture => .Some(Marker.Picture)
+        _ => .None
+    }
+}
+
+/// The number of a list in a format such as `arabicPeriod`.
+pub fn number_text(kind: str, number: u64) -> str {
+    let n = std.num.max(number, 1)
+    if kind.starts_with("circleNum") {
+        if n > 20 { return "($n)" }
+        let out = ""
+        out.push_scalar(0x245fu32 + n.to_u32())
+        return out
+    }
+    let text = if kind.starts_with("alphaLc") { list_letters(n) } else if kind.starts_with("alphaUc") { std.text.ascii_upper_str(list_letters(n)) }
+        else if kind.starts_with("romanLc") { std.text.ascii_lower_str(roman(n)) } else if kind.starts_with("romanUc") { roman(n) } else { "$n" }
+    if kind.ends_with("ParenBoth") { "($text)" } else if kind.ends_with("ParenR") { "$text)" } else if kind.ends_with("Plain") { text }
+        else if kind.ends_with("Minus") { "$text-" } else { "$text." }
+}
+
+/// `a` to `z`, then `aa` to `zz`, as Office counts.
+fn list_letters(n: u64) -> str {
+    let letter = ""
+    letter.push_scalar(97u32 + ((n - 1) % 26).to_u32())
+    letter.repeat(std.num.min((n - 1) / 26 + 1, 20))
+}
+
+const ROMAN: [(u64, str); 13] = [
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"),
+    (5, "V"), (4, "IV"), (1, "I"),
+]
+
+fn roman(number: u64) -> str {
+    let rest = std.num.min(number, 9999)
+    let out = ""
+    for (value, digits) in ROMAN {
+        while rest >= value {
+            out.push(digits)
+            rest -= value
+        }
+    }
+    out
+}

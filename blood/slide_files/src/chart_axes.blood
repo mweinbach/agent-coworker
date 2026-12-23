@@ -1,0 +1,373 @@
+namespace slide_files
+
+/// An axis with its range.
+@derive(Eq, Show)
+pub struct Axis {
+    /// The name that groups and other axes have for it.
+    pub key: str,
+    /// Its element, for [[Chart.at]].
+    pub id: office_files.NodeId,
+    /// Whether it's for the values, and not for the categories.
+    pub is_value: bool,
+    /// Whether it doesn't show. It still says where things are.
+    pub is_deleted: bool,
+    pub is_reversed: bool,
+    /// Whether it goes up and down.
+    pub is_vertical: bool,
+    /// Whether it's to the right or at the top.
+    pub is_far: bool,
+    pub is_log: bool = false,
+    pub min: f64 = 0.0,
+    pub max: f64 = 1.0,
+    /// The distance of its marks, or 0 for marks at its ends alone.
+    pub unit: f64 = 0.0,
+    pub format: str,
+}
+
+/// An axis as it's in the file, still without a range.
+pub fn Axis.read(e: Element) -> Axis {
+    let position = e.val("axPos") ?? "b"
+    let format = "General"
+    if e.child("numFmt") is .Some(own) { format = own.attr("formatCode") ?? "General" }
+    let is_reversed = if e.child("scaling") is .Some(own) { own.val("orientation") == .Some("maxMin") } else { false }
+    Axis {
+        key: e.val("axId") ?? "", id: e.id, is_value: e.is("valAx"), is_deleted: e.is_on("delete"), is_reversed,
+        is_vertical: position == "l" || position == "r", is_far: position == "r" || position == "t", format,
+    }
+}
+
+/// How far a value is along the axis, from 0 to 1. Values outside of its range are outside of that too.
+pub fn Axis.fraction(a: Axis, value: f64) -> f64 {
+    let (low, high) = (a.along(a.min), a.along(a.max))
+    if !(high > low) { return 0.0 }
+    let f = drawable((a.along(value) - low) / (high - low))
+    if a.is_reversed { 1.0 - f } else { f }
+}
+
+fn Axis.along(a: Axis, value: f64) -> f64 { if a.is_log { std.f64.log10(at_least(value, 1e-12)) } else { value } }
+
+const MAX_TICKS: f64 = 400.0
+
+/// The values that have a mark and a label.
+pub fn Axis.ticks(a: Axis) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if a.is_log {
+        let v = at_least(a.min, 1e-12)
+        while v <= a.max * 1.0001 && out.len() < 40 {
+            out.push(v)
+            v *= 10.0
+        }
+        return out
+    }
+    if !(a.unit > 0.0) { return [a.min, a.max] }
+    let count = at_least(at_most(std.f64.floor((a.max - a.min) / a.unit + 1e-6), MAX_TICKS), 0.0).to_u64()
+    for i in 0..=count {
+        let v = a.min + i.to_f64() * a.unit
+        out.push(if std.f64.abs(v) < a.unit * 1e-9 { 0.0 } else { v })
+    }
+    out
+}
+
+/// The texts of [[Axis.ticks]].
+pub fn Axis.tick_labels(a: Axis) -> Vec<str> {
+    let out: Vec<str> = []
+    for tick in a.ticks() { out.push(format_number(tick, a.format)) }
+    out
+}
+
+/// The value that bars start from.
+pub fn Axis.base(a: Axis) -> f64 { if a.is_log { a.min } else { at_most(at_least(0.0, a.min), a.max) } }
+
+/// The smallest of 1, 2, 5 and 10 times a power of ten that is at least `raw`.
+fn nice(raw: f64) -> f64 {
+    if !(raw > 0.0) || !drawing.is_finite(raw) { return 1.0 }
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+    // Numbers that are almost zero have no power of ten.
+    if !(power > 0.0) { return raw }
+    let part = raw / power
+    for step in [1.0f64, 2.0, 5.0] { if part <= step * 1.0001 { return step * power } }
+    10.0 * power
+}
+
+/// The lowest and the highest value on an axis.
+@derive(Copy)
+struct ValueRange { low: f64, high: f64, has_values: bool }
+
+fn ValueRange.empty() -> ValueRange { ValueRange { low: 0.0, high: 0.0, has_values: false } }
+
+fn ValueRange.add(mut r: ValueRange, value: f64) {
+    // Beyond this the distances of two values can't be told any more.
+    let v = std.f64.clamp(value, -1e300, 1e300)
+    r.low = if r.has_values { at_most(r.low, v) } else { v }
+    r.high = if r.has_values { at_least(r.high, v) } else { v }
+    r.has_values = true
+}
+
+/// A finite number in a child, such as the `max` of a `scaling`.
+fn fixed_value(e: Option<Element>, tag: str) -> Option<f64> {
+    let .Some(own) = e else { return .None }
+    let value = number_in(own.val(tag)?)?
+    .Some(std.f64.clamp(value, -1e300, 1e300))
+}
+
+/// Finds a range with round numbers in which all values are. `ticks` is how many marks there's room for.
+fn Axis.fit(mut a: Axis, e: Element, range: ValueRange, starts_at_zero: bool, ticks: f64) {
+    let scaling = e.child("scaling")
+    let (fixed_min, fixed_max) = (fixed_value(scaling, "min"), fixed_value(scaling, "max"))
+    a.is_log = if scaling is .Some(own) { own.child("logBase").is_some() } else { false }
+    let (low, high) = if range.has_values { (range.low, range.high) } else { (0.0f64, 1.0f64) }
+    if a.is_log {
+        a.min = at_least(fixed_min ?? std.f64.pow(10.0, std.f64.floor(std.f64.log10(at_least(low, 1e-9)))), 1e-12)
+        a.max = fixed_max ?? std.f64.pow(10.0, std.f64.ceil(std.f64.log10(at_least(high, 1e-9))))
+        if a.max <= a.min { a.max = a.min * 10.0 }
+        return
+    }
+    let size = high - low
+    if low >= 0.0 && (starts_at_zero || size > high / 6.0 || size == 0.0) { low = 0.0 }
+    else if high <= 0.0 && (starts_at_zero || size > (0.0 - low) / 6.0 || size == 0.0) { high = 0.0 }
+    if low == high { high = low + 1.0 }
+    let pad = (high - low) * 0.05
+    let top = fixed_max ?? if high > 0.0 { high + pad } else { high }
+    let bottom = fixed_min ?? if low < 0.0 { low - pad } else { low }
+    let own_unit = fixed_value(.Some(Element { tree: e.tree, id: e.id }), "majorUnit") ?? 0.0
+    a.unit = if own_unit > 0.0 { own_unit } else { nice(at_least(top - bottom, 1e-12) / std.f64.clamp(ticks, 2.0, 10.0)) }
+    a.min = fixed_min ?? whole_units(std.f64.floor(bottom / a.unit + 1e-9), a.unit, bottom)
+    a.max = fixed_max ?? whole_units(std.f64.ceil(top / a.unit - 1e-9), a.unit, top)
+    if a.max <= a.min { a.max = a.min + a.unit }
+}
+
+/// A number of units, or `otherwise` when the unit is far too small for that.
+fn whole_units(count: f64, unit: f64, otherwise: f64) -> f64 {
+    let value = count * unit
+    if drawing.is_finite(value) { value } else { otherwise }
+}
+
+/// From where to where a value goes along its axis.
+@derive(Copy, Eq, Show)
+pub struct Reach { pub from: f64, pub to: f64 }
+
+/// Values that are placed on each other in one group. More than this are left out.
+const MAX_REACHES: u64 = 2000000
+
+/// Where the values of each series of a group start and end, on those that they are stacked on. `count` is the number of
+/// categories. A list ends after its last value.
+pub fn stacks(group: ChartGroup, count: u64) -> Vec<Vec<Option<Reach>>> {
+    let is_stacked = group.is_stacked()
+    let is_percent = group.is_percent()
+    let totals: Vec<f64> = Vec.filled(count, 0.0)
+    if is_percent { for s in group.series { for i in 0..std.num.min(s.values.len(), count) { if s.values[i] is .Some(v) { totals[i] += std.f64.abs(v) } } } }
+    let positive: Vec<f64> = Vec.filled(count, 0.0)
+    let negative: Vec<f64> = Vec.filled(count, 0.0)
+    let out: Vec<Vec<Option<Reach>>> = []
+    let room = MAX_REACHES
+    for s in group.series {
+        // Gaps count as zero in stacked areas, so that they stay connected.
+        let fills_gaps = is_stacked && group.kind == .Area
+        let length = std.num.min(if fills_gaps { count } else { std.num.min(s.values.len(), count) }, room)
+        room -= length
+        let all: Vec<Option<Reach>> = Vec.with_capacity(length)
+        for i in 0..length {
+            let own = value_at(s.values, i)
+            if own.is_none() && !fills_gaps {
+                all.push(.None)
+                continue
+            }
+            let value = own ?? 0.0
+            if !is_stacked {
+                all.push(.Some(Reach { from: 0.0, to: value }))
+                continue
+            }
+            if is_percent { value = if totals[i] > 0.0 { value / totals[i] } else { 0.0 } }
+            let from = if value >= 0.0 { positive[i] } else { negative[i] }
+            if value >= 0.0 { positive[i] = from + value } else { negative[i] = from + value }
+            all.push(.Some(Reach { from, to: from + value }))
+        }
+        out.push(all)
+    }
+    out
+}
+
+/// A chart with a plot between axes, and where everything is on them.
+@derive(Eq, Show)
+pub struct Plot {
+    pub axes: Vec<Axis>,
+    /// Whether bars go from left to right, so that the categories go up.
+    pub is_transposed: bool,
+    /// Whether both axes are for numbers.
+    pub has_number_x: bool,
+    /// The number of categories, at least 1.
+    pub count: u64,
+    /// What [[stacks]] gives for each group.
+    pub stacks: Vec<Vec<Vec<Option<Reach>>>>,
+}
+
+const MAX_AXES: u64 = 8
+
+/// Reads the axes of a chart and works out their ranges, for a plot with room for `size` and labels of `text_size` points.
+pub fn Chart.plot(c: Chart, size: drawing.Point, text_size: f64) -> Plot {
+    let axes: Vec<Axis> = []
+    let next = c.plot_area().first()
+    while next is .Some(e) {
+        if axes.len() >= MAX_AXES { break }
+        if e.is("valAx") || e.is("catAx") || e.is("dateAx") || e.is("serAx") { axes.push(Axis.read(e)) }
+        next = e.next()
+    }
+    let plot = Plot { axes, is_transposed: false, has_number_x: true, count: std.num.max(c.categories.len(), 1), stacks: [] }
+    for g in c.groups {
+        if g.kind == .Bar { plot.is_transposed = true }
+        if !g.kind.has_number_x() { plot.has_number_x = false }
+        plot.stacks.push(stacks(g, plot.count))
+    }
+    for i in 0..plot.axes.len() { if plot.axes[i].is_value { plot.fit_axis(c, i, size, text_size) } }
+    plot
+}
+
+fn Plot.fit_axis(mut p: Plot, c: Chart, index: u64, size: drawing.Point, text_size: f64) {
+    let side = c.at(p.axes[index].id).val("axPos") ?? ""
+    let is_across = p.has_number_x && (side == "b" || side == "t")
+    let range = ValueRange.empty()
+    let starts_at_zero = false
+    let is_percent = false
+    let source = ""
+    for g in 0..c.groups.len() {
+        let group: view ChartGroup = c.groups[g]
+        if !group.axes.contains(p.axes[index].key) { continue }
+        if group.kind == .Column || group.kind == .Bar || group.kind == .Area { starts_at_zero = true }
+        if group.is_percent() { is_percent = true }
+        for s in group.series { if source == "" { source = s.format.clone() } }
+        if is_across { group.add_xs(mut range) } else { add_reaches(p.stacks[g], group.is_stacked(), mut range) }
+    }
+    let (across, along) = if p.is_transposed { (size.y, size.x) } else { (size.x, size.y) }
+    let per_tick = text_size * 2.6 * if is_across || p.is_transposed { 1.8 } else { 1.0 }
+    let ticks = (if is_across { across } else { along }) / at_least(per_tick, 0.01)
+    let e = c.at(p.axes[index].id)
+    p.axes[index].fit(e, range, starts_at_zero, ticks)
+    if is_percent {
+        if !has_fixed_max(e) {
+            p.axes[index].max = if range.has_values && range.high > 0.0 { 1.0 } else { 0.0 }
+            p.axes[index].min = if range.has_values && range.low < 0.0 { -1.0 } else { 0.0 }
+            p.axes[index].unit = nice((p.axes[index].max - p.axes[index].min) / std.f64.clamp(ticks, 2.0, 10.0))
+        }
+        if is_general(p.axes[index].format) { p.axes[index].format = "0%" }
+        return
+    }
+    let is_linked = if e.child("numFmt") is .Some(own) { own.flag("sourceLinked") == .Some(true) } else { true }
+    if is_linked && !is_across && source != "" { p.axes[index].format = source }
+}
+
+fn has_fixed_max(e: Element) -> bool {
+    let .Some(scaling) = e.child("scaling") else { return false }
+    scaling.child("max").is_some()
+}
+
+fn ChartGroup.add_xs(g: ChartGroup, mut range: ValueRange) {
+    for s in g.series { if s.xs is .Some(xs) { for x in xs { if x is .Some(v) { range.add(v) } } } }
+}
+
+fn add_reaches(all: Vec<Vec<Option<Reach>>>, is_stacked: bool, mut range: ValueRange) {
+    for series in all {
+        for reach in series {
+            if reach is .Some(own) {
+                if is_stacked { range.add(own.from) }
+                range.add(own.to)
+            }
+        }
+    }
+}
+
+/// The axis of a group for its values.
+pub fn Plot.value_axis(p: Plot, group: ChartGroup) -> Option<u64> { p.axis_of(group, true) }
+
+/// The axis of a group for its categories, or for the numbers from left to right.
+pub fn Plot.category_axis(p: Plot, group: ChartGroup) -> Option<u64> { p.axis_of(group, false) }
+
+fn Plot.axis_of(p: Plot, group: ChartGroup, for_values: bool) -> Option<u64> {
+    for i in 0..p.axes.len() {
+        if !group.axes.contains(p.axes[i].key) { continue }
+        if (if p.has_number_x { p.axes[i].is_vertical } else { p.axes[i].is_value }) == for_values { return .Some(i) }
+    }
+    .None
+}
+
+/// The other axis that one crosses.
+pub fn Plot.crossed_axis(p: Plot, c: Chart, axis: u64) -> Option<u64> {
+    let key = c.at(p.axes[axis].id).val("crossAx")?
+    p.axes.find_index { a => a.key == key }
+}
+
+/// Whether the first and last category are at the ends of the axis, and not in the middle of a slot.
+pub fn Plot.starts_on_edge(p: Plot, c: Chart, axis: u64) -> bool {
+    if p.count < 2 { return false }
+    for g in c.groups { if g.kind == .Column || g.kind == .Bar { return false } }
+    // The value axis says so.
+    let .Some(key) = c.at(p.axes[axis].id).val("crossAx") else { return false }
+    for a in p.axes { if a.is_value && a.key == key { return c.at(a.id).val("crossBetween") == .Some("midCat") } }
+    false
+}
+
+/// Where category `index` is along its axis, from 0 to 1. `on_edge` is [[Plot.starts_on_edge]].
+pub fn Plot.category_place(p: Plot, axis: Option<u64>, on_edge: bool, index: f64) -> f64 {
+    let f = if on_edge && p.count > 1 { index / (p.count - 1).to_f64() } else { (index + 0.5) / p.count.to_f64() }
+    if axis is .Some(i) { if p.axes[i].is_reversed { return 1.0 - f } }
+    f
+}
+
+/// Where an axis crosses the other one, from 0 to 1 along that.
+pub fn Plot.crossing(p: Plot, c: Chart, axis: u64) -> f64 {
+    let .Some(i) = p.crossed_axis(c, axis) else { return if p.axes[axis].is_far { 1.0 } else { 0.0 } }
+    let e = c.at(p.axes[axis].id)
+    let is_reversed = p.axes[i].is_reversed
+    let way = e.val("crosses") ?? ""
+    if p.axes[i].is_value {
+        if fixed_value(.Some(e), "crossesAt") is .Some(at) { return std.f64.clamp(p.axes[i].fraction(at), 0.0, 1.0) }
+        if way == "min" { return p.axes[i].fraction(p.axes[i].min) }
+        if way != "max" { return p.axes[i].fraction(p.axes[i].base()) }
+    }
+    if way == "max" { if is_reversed { 0.0 } else { 1.0 } } else if is_reversed { 1.0 } else { 0.0 }
+}
+
+/// Where the labels of an axis are: `nextTo` it, on the `low` or `high` side, or `none`.
+pub fn Chart.tick_label_position(c: Chart, axis: Axis) -> str { c.at(axis.id).val("tickLblPos") ?? "nextTo" }
+
+/// Every how many categories a label shows, when it's stated.
+pub fn Chart.label_step(c: Chart, axis: Axis) -> Option<u64> {
+    let step = whole_in(c.at(axis.id).val("tickLblSkip")?)?
+    if step > 0 { .Some(step) } else { .None }
+}
+
+/// The title of an axis with its settings.
+pub fn Chart.axis_title(c: Chart, r: Reading, mut notes: Remarks, axis: Axis, base: RunProps) -> Option<ChartTitle> {
+    let e = c.at(axis.id).child("title")?
+    let run = base.clone()
+    run.bold = true
+    .Some(read_title(r, mut notes, e, title_text(e) ?? "Axis Title", run))
+}
+
+/// The line of an axis itself.
+pub fn Chart.axis_line(c: Chart, r: Reading, mut notes: Remarks, axis: Axis) -> Line {
+    let line = Line.solid(drawing.Color.rgb(0xbf, 0xbf, 0xbf), 0.75)
+    if c.at(axis.id).path(["spPr", "ln"]) is .Some(ln) { line.apply(r, mut notes, ln, .None) }
+    line
+}
+
+/// The lines across the plot at the marks of an axis. None when it has none.
+pub fn Chart.grid_line(c: Chart, r: Reading, mut notes: Remarks, axis: Axis) -> Option<Line> { .Some(read_grid_line(r, mut notes, c.at(axis.id).child("majorGridlines")?)) }
+
+fn read_grid_line(r: Reading, mut notes: Remarks, grid: Element) -> Line {
+    let line = plain_grid_line()
+    if grid.path(["spPr", "ln"]) is .Some(ln) { line.apply(r, mut notes, ln, .None) }
+    line
+}
+
+/// The grid of a chart that says nothing about it.
+pub fn plain_grid_line() -> Line { Line.solid(drawing.Color.rgb(0xd9, 0xd9, 0xd9), 0.75) }
+
+/// The axis for the values of a radar chart, which all its series share.
+pub fn Chart.radar_axis(c: Chart, group: ChartGroup) -> Axis {
+    let e = c.plot_area().child("valAx") ?? c.at(group.id)
+    let axis = Axis.read(e)
+    let range = ValueRange.empty()
+    for s in group.series { for v in s.values { if v is .Some(own) { range.add(own) } } }
+    axis.fit(e, range, true, 5.0)
+    axis
+}

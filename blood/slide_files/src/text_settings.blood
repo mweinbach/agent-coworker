@@ -1,0 +1,362 @@
+namespace slide_files
+
+@derive(Copy, Eq, Show)
+pub enum Caps { None, Small, All }
+
+/// A distance between lines or paragraphs.
+@derive(Copy, Eq, Show)
+pub enum Spacing {
+    /// A share of the size of the text.
+    Percent(f64),
+    Points(f64),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right, Justify }
+
+@derive(Copy, Eq, Show)
+pub enum TabAlign { Left, Center, Right, Decimal }
+
+@derive(Copy, Eq, Show)
+pub struct TabStop { pub position: f64, pub align: TabAlign }
+
+/// How characters look, with everything they inherit.
+@derive(Eq, Show)
+pub struct RunProps {
+    /// In points.
+    pub size: f64 = 18.0,
+    pub bold: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub strike: bool = false,
+    /// None for the color of text in the theme.
+    pub color: Option<drawing.Color> = .None,
+    /// The picture that fills the letters. They are drawn in its average color, before [[RunProps.color]].
+    pub picture: Option<PictureFill> = .None,
+    /// Names of fonts, or of those of the theme, such as `+mn-lt`.
+    pub latin: str = "+mn-lt",
+    pub east_asian: str = "+mn-ea",
+    pub complex: str = "+mn-cs",
+    pub caps: Caps = .None,
+    /// Share of the size that the text is raised by.
+    pub baseline: f64 = 0.0,
+    /// Points between letters.
+    pub spacing: f64 = 0.0,
+    pub highlight: Option<drawing.Color> = .None,
+}
+
+@derive(Eq, Show)
+pub struct AutoNumber { pub kind: str, pub start: u64 }
+
+@derive(Eq, Show)
+pub enum Bullet {
+    None,
+    Char(str),
+    Auto(AutoNumber),
+    /// The part with the picture isn't read, as pictures as bullets are drawn as dots.
+    Picture,
+}
+
+/// The settings of a paragraph, with everything it inherits. Lengths are in points.
+@derive(Eq, Show)
+pub struct ParaProps {
+    pub align: Align = .Left,
+    pub rtl: bool = false,
+    pub left: f64 = 0.0,
+    pub right: f64 = 0.0,
+    /// Of the first line, on top of `left`. Negative for a hanging one.
+    pub indent: f64 = 0.0,
+    pub line: Spacing = .Percent(1.0),
+    pub before: Spacing = .Points(0.0),
+    pub after: Spacing = .Points(0.0),
+    pub bullet: Bullet = Bullet.None,
+    pub bullet_color: Option<drawing.Color> = .None,
+    /// A share of the size of the text, or points.
+    pub bullet_size: Spacing = .Percent(1.0),
+    pub bullet_font: Option<str> = .None,
+    /// From left to right.
+    pub tabs: Vec<TabStop> = [],
+    pub default_tab: f64 = 72.0,
+    pub run: RunProps,
+}
+
+pub fn ParaProps.plain() -> ParaProps { ParaProps { run: RunProps {} } }
+
+/// Adds what an `rPr` or `defRPr` says.
+pub fn RunProps.apply(mut p: RunProps, r: Reading, mut notes: Remarks, e: Element) {
+    if e.number("sz") is .Some(size) { p.size = std.f64.clamp(size / 100.0, 1.0, 4000.0) }
+    if e.flag("b") is .Some(bold) { p.bold = bold }
+    if e.flag("i") is .Some(italic) { p.italic = italic }
+    if e.attr("u") is .Some(underline) { p.underline = underline != "none" }
+    if e.attr("strike") is .Some(strike) { p.strike = strike != "noStrike" }
+    if e.attr("cap") is .Some(cap) { p.caps = if cap == "all" { .All } else if cap == "small" { .Small } else { .None } }
+    if percent_of(e.attr("baseline") ?? "") is .Some(baseline) { p.baseline = std.f64.clamp(baseline, -2.0, 2.0) }
+    if e.number("spc") is .Some(spacing) { p.spacing = std.f64.clamp(spacing / 100.0, -400.0, 400.0) }
+    let next = e.first()
+    while next is .Some(child) {
+        let kind = child.local()
+        if kind == "latin" || kind == "ea" || kind == "cs" {
+            let name = typeface(next)
+            if name != "" { if kind == "latin" { p.latin = name } else if kind == "ea" { p.east_asian = name } else { p.complex = name } }
+        } else if kind == "highlight" {
+            p.highlight = r.color_in(child)
+        } else if Paint.read(r, mut notes, child, .None) is .Some(paint) {
+            p.fill_with(r, mut notes, paint, e)
+        }
+        next = child.next()
+    }
+}
+
+/// Unfilled letters are outlines, which are drawn in the color of their line.
+fn RunProps.fill_with(mut p: RunProps, r: Reading, mut notes: Remarks, paint: Paint, e: Element) {
+    p.color = paint.color()
+    p.picture = .None
+    if paint is .Picture(picture) {
+        p.picture = .Some(picture.clone())
+        return
+    }
+    if p.color.is_some() { return }
+    let .Some(ln) = e.child("ln") else { return }
+    let .Some(outline) = Paint.child(r, mut notes, ln, .None) else { return }
+    p.color = outline.color()
+    if outline is .Picture(picture) { p.picture = .Some(picture.clone()) }
+}
+
+fn read_spacing(e: Element) -> Option<Spacing> {
+    if percent_of(e.val("spcPct") ?? "") is .Some(share) { return .Some(.Percent(std.f64.clamp(share, 0.0, 20.0))) }
+    let points = e.child("spcPts")?.number("val")? / 100.0
+    .Some(.Points(std.f64.clamp(points, 0.0, 1584.0)))
+}
+
+const MAX_TABS: u64 = 64
+
+/// Adds what a `pPr` or `lvl1pPr` says.
+pub fn ParaProps.apply(mut p: ParaProps, r: Reading, mut notes: Remarks, e: Element) {
+    if e.attr("algn") is .Some(align) {
+        p.align = match align {
+            "ctr" => .Center
+            "r" => .Right
+            "just" => .Justify
+            "justLow" => .Justify
+            "dist" => .Justify
+            "thaiDist" => .Justify
+            _ => .Left
+        }
+    }
+    if e.flag("rtl") is .Some(rtl) { p.rtl = rtl }
+    if e.attr("marL") is .Some(left) { p.left = points_of(left) }
+    if e.attr("marR") is .Some(right) { p.right = points_of(right) }
+    if e.attr("indent") is .Some(indent) { p.indent = points_of(indent) }
+    let tab = length_in(e, "defTabSz")
+    if tab > 1.0 { p.default_tab = tab }
+    let next = e.first()
+    while next is .Some(child) {
+        p.apply_part(r, child)
+        next = child.next()
+    }
+    if !e.is("pPr") { if e.child("defRPr") is .Some(run) { p.run.apply(r, mut notes, run) } }
+}
+
+fn ParaProps.apply_part(mut p: ParaProps, r: Reading, e: Element) {
+    match e.local() {
+        "lnSpc" => p.line = read_spacing(e) ?? p.line
+        "spcBef" => p.before = read_spacing(e) ?? p.before
+        "spcAft" => p.after = read_spacing(e) ?? p.after
+        "buNone" => p.bullet = Bullet.None
+        "buChar" => p.bullet = Bullet.Char(e.attr("char") ?? "•")
+        "buAutoNum" => p.bullet = Bullet.Auto(AutoNumber { kind: e.attr("type") ?? "arabicPeriod", start: start_at(e) })
+        "buBlip" => p.bullet = Bullet.Picture
+        "buClr" => p.bullet_color = r.color_in(e)
+        "buClrTx" => p.bullet_color = .None
+        "buSzPct" => p.bullet_size = .Percent(std.f64.clamp(share_in(e, "val", 1.0), 0.25, 4.0))
+        "buSzPts" => p.bullet_size = .Points((e.number("val") ?? 1800.0) / 100.0)
+        "buSzTx" => p.bullet_size = .Percent(1.0)
+        "buFont" => p.bullet_font = e.attr("typeface")
+        "buFontTx" => p.bullet_font = .None
+        "tabLst" => p.tabs = read_tabs(e)
+        _ => {}
+    }
+}
+
+/// The number that a list starts at. Numbers that don't fit into 32 bits aren't one.
+fn start_at(e: Element) -> u64 {
+    let start = e.whole("startAt") ?? 1
+    if start > std.u32.MAX.to_u64() { 1 } else { start }
+}
+
+fn read_tabs(list: Element) -> Vec<TabStop> {
+    let out: Vec<TabStop> = []
+    let seen: u64 = 0
+    for tab in list.all("tab") {
+        if seen >= MAX_TABS { break }
+        seen += 1
+        let .Some(position) = tab.attr("pos") else { continue }
+        let align: TabAlign = match tab.attr("algn") ?? "" { "ctr" => .Center, "r" => .Right, "dec" => .Decimal, _ => .Left }
+        out.push(TabStop { position: points_of(position), align })
+    }
+    out.sort_by { a, b => order_of(a.position, b.position) }
+    out
+}
+
+/// The settings for each of the nine levels of an outline.
+@derive(Eq, Show)
+pub struct Levels { pub all: Vec<ParaProps> }
+
+const LEVEL_NAMES: [str; 9] = ["lvl1pPr", "lvl2pPr", "lvl3pPr", "lvl4pPr", "lvl5pPr", "lvl6pPr", "lvl7pPr", "lvl8pPr", "lvl9pPr"]
+
+pub fn Levels.plain() -> Levels {
+    let all: Vec<ParaProps> = []
+    for _ in 0..LEVEL_NAMES.len() { all.push(ParaProps.plain()) }
+    Levels { all }
+}
+
+/// Adds a list style, such as `lstStyle` or `titleStyle`.
+pub fn Levels.apply(mut l: Levels, r: Reading, mut notes: Remarks, list: Element) {
+    if list.child("defPPr") is .Some(common) { for level in mut l.all { level.apply(r, mut notes, common) } }
+    for i in 0..l.all.len() { if list.child(LEVEL_NAMES[i]) is .Some(own) { l.all[i].apply(r, mut notes, own) } }
+}
+
+/// The level of a paragraph, from 0 to 8.
+pub fn level_of(paragraph: Element) -> u64 {
+    let .Some(own) = paragraph.child("pPr") else { return 0 }
+    std.f64.clamp(own.number("lvl") ?? 0.0, 0.0, 8.0).to_u64()
+}
+
+/// The settings of a paragraph.
+pub fn paragraph_props(r: Reading, mut notes: Remarks, levels: Levels, paragraph: Element) -> ParaProps {
+    let props = levels.all[level_of(paragraph)].clone()
+    if paragraph.child("pPr") is .Some(own) { props.apply(r, mut notes, own) }
+    props
+}
+
+@derive(Copy, Eq, Show)
+pub enum Anchor { Top, Middle, Bottom }
+
+/// How text and its shape get along.
+@derive(Copy, Eq, Show)
+pub enum Fit {
+    None,
+    /// Text shrinks to the shape.
+    Text,
+    /// The shape grows with the text.
+    Shape,
+}
+
+/// The settings of the box that text is in. Lengths are in points.
+@derive(Eq, Show)
+pub struct BodyProps {
+    pub left: f64 = 7.2,
+    pub top: f64 = 3.6,
+    pub right: f64 = 7.2,
+    pub bottom: f64 = 3.6,
+    pub anchor: Anchor = .Top,
+    /// Whether the text as a whole is in the middle from left to right.
+    pub anchor_center: bool = false,
+    pub wrap: bool = true,
+    /// `horz`, `vert`, `vert270`, `wordArtVert` and the like.
+    pub vertical: str = "horz",
+    /// Degrees clockwise, on top of the shape's own.
+    pub rotation: f64 = 0.0,
+    /// Whether the text stays upright when the shape is turned.
+    pub upright: bool = false,
+    pub columns: u64 = 1,
+    pub column_gap: f64 = 0.0,
+    pub font_scale: f64 = 1.0,
+    /// The share that is taken from the distance of lines, so that the text fits.
+    pub line_reduction: f64 = 0.0,
+    pub fit: Fit = .None,
+}
+
+/// Adds what a `bodyPr` says.
+pub fn BodyProps.apply(mut p: BodyProps, e: Element) {
+    if e.attr("lIns") is .Some(v) { p.left = points_of(v) }
+    if e.attr("tIns") is .Some(v) { p.top = points_of(v) }
+    if e.attr("rIns") is .Some(v) { p.right = points_of(v) }
+    if e.attr("bIns") is .Some(v) { p.bottom = points_of(v) }
+    if e.attr("spcCol") is .Some(v) { p.column_gap = points_of(v) }
+    if e.attr("anchor") is .Some(anchor) { p.anchor = anchor_of(anchor) }
+    if e.flag("anchorCtr") is .Some(center) { p.anchor_center = center }
+    if e.attr("wrap") is .Some(wrap) { p.wrap = wrap != "none" }
+    if e.attr("vert") is .Some(vertical) { p.vertical = vertical }
+    if e.number("rot") is .Some(rotation) { p.rotation = rotation / 60000.0 }
+    if e.flag("upright") is .Some(upright) { p.upright = upright }
+    if e.number("numCol") is .Some(columns) { p.columns = std.f64.clamp(columns, 1.0, 16.0).to_u64() }
+    let next = e.first()
+    while next is .Some(child) {
+        if child.is("noAutofit") { p.set_fit(.None) }
+        else if child.is("spAutoFit") { p.set_fit(.Shape) }
+        else if child.is("normAutofit") {
+            p.fit = .Text
+            p.font_scale = std.f64.clamp(share_in(child, "fontScale", 1.0), 0.05, 4.0)
+            p.line_reduction = std.f64.clamp(share_in(child, "lnSpcReduction", 0.0), 0.0, 0.8)
+        }
+        next = child.next()
+    }
+}
+
+fn anchor_of(name: str) -> Anchor { if name == "ctr" { .Middle } else if name == "b" { .Bottom } else { .Top } }
+
+fn BodyProps.set_fit(mut p: BodyProps, fit: Fit) {
+    p.fit = fit
+    p.font_scale = 1.0
+    p.line_reduction = 0.0
+}
+
+/// The angle that the lines are turned by: 0, 90 or 270.
+pub fn BodyProps.turn(p: BodyProps) -> f64 {
+    match p.vertical {
+        "vert" => 90.0
+        "eaVert" => 90.0
+        "mongolianVert" => 90.0
+        "vert270" => 270.0
+        _ => 0.0
+    }
+}
+
+/// Whether the letters stand on top of each other.
+pub fn BodyProps.is_stacked(p: BodyProps) -> bool { p.vertical.starts_with("wordArtVert") }
+
+/// The settings that all text starts from: those of the deck, and those of the master for the placeholder.
+pub fn base_levels(r: Reading, mut notes: Remarks, placeholder: Option<Placeholder>) -> Levels {
+    let levels = Levels.plain()
+    if root_of(r.deck.package.trees[r.chain.main]).child("defaultTextStyle") is .Some(defaults) { levels.apply(r, mut notes, defaults) }
+    if placeholder is .Some(own) { if r.chain.text_style(r.deck, own) is .Some(style) { levels.apply(r, mut notes, r.deck.at(style)) } }
+    levels
+}
+
+@derive(Eq, Show)
+pub struct TextSettings { pub levels: Levels, pub body: BodyProps }
+
+/// Everything that the text of a shape inherits. `layers` is the shape and then its [[Chain.parents]], and `style` the
+/// first `style` among them. A `color` wins over all others.
+pub fn text_settings(r: Reading, mut notes: Remarks, layers: Vec<Element>, style: Option<Element>, color: Option<drawing.Color>) -> TextSettings {
+    let levels = base_levels(r, mut notes, Placeholder.of(layers[0]))
+    let body = BodyProps {}
+    if style is .Some(own) { if own.child("fontRef") is .Some(font) { levels.use_font(font, r.color_in(font)) } }
+    for i in 0..layers.len() {
+        let .Some(text) = layers[layers.len() - 1 - i].child("txBody") else { continue }
+        if text.child("bodyPr") is .Some(own) { body.apply(own) }
+        if text.child("lstStyle") is .Some(list) { levels.apply(r, mut notes, list) }
+    }
+    if color.is_some() { levels.set_color(color) }
+    TextSettings { levels, body }
+}
+
+/// Gives all levels a color.
+pub fn Levels.set_color(mut l: Levels, color: Option<drawing.Color>) {
+    for level in mut l.all {
+        level.run.color = color
+        level.run.picture = .None
+    }
+}
+
+/// Takes the font of the theme and the color that the style of a shape names.
+fn Levels.use_font(mut l: Levels, font: Element, color: Option<drawing.Color>) {
+    if color.is_some() { l.set_color(color) }
+    if !font.attr_is("idx", "major") { return }
+    for level in mut l.all {
+        level.run.latin = "+mj-lt"
+        level.run.east_asian = "+mj-ea"
+        level.run.complex = "+mj-cs"
+    }
+}

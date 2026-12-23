@@ -1,0 +1,270 @@
+namespace slide_files
+
+/// More shapes than this on a slide are not drawn.
+pub const MAX_SHAPES: u64 = 20000
+
+/// Whether an element of a tree of shapes is one: a shape, picture, line, group or frame.
+pub fn is_shape(e: Element) -> bool { e.is("sp") || e.is("pic") || e.is("cxnSp") || e.is("grpSp") || e.is("graphicFrame") }
+
+/// Whether a branch of `mc:AlternateContent` has shapes that can be drawn.
+pub fn can_draw(branch: Element) -> bool {
+    let next = branch.first()
+    while next is .Some(e) {
+        if e.is("graphicFrame") {
+            if e.path(["graphic", "graphicData"]) is .Some(data) { if data.attr("uri") is .Some(uri) { if !uri.contains("chartex") { return true } } }
+        } else if is_shape(e) { return true }
+        next = e.next()
+    }
+    false
+}
+
+/// The part of `mc:AlternateContent` that can be drawn.
+fn alternative(e: Element) -> Option<Element> {
+    if e.child("Choice") is .Some(choice) { if can_draw(choice) { return .Some(choice) } }
+    e.child("Fallback")
+}
+
+/// The elements in a tree of shapes or in a group, from the lowest up, with the right branch of those that have several.
+pub fn shapes_in(tree: Element) -> Vec<Element> {
+    let out: Vec<Element> = []
+    let next = tree.first()
+    while next is .Some(e) {
+        if !e.is("AlternateContent") { out.push(e) } else if alternative(e) is .Some(branch) {
+            let inner = branch.first()
+            while inner is .Some(one) {
+                out.push(one)
+                inner = one.next()
+            }
+        }
+        next = e.next()
+    }
+    out
+}
+
+/// The fill behind everything: that of the slide, or else of its layout or master. White when none has one.
+pub fn read_background(r: Reading, mut notes: Remarks) -> Paint {
+    for layer in r.chain.layers() {
+        let root = root_of(r.deck.package.trees[layer.tree])
+        if root.path(["cSld", "bg"]) is .Some(bg) { if background_in(r.at(layer.part), mut notes, bg) is .Some(paint) { return paint } }
+    }
+    Paint.Solid(drawing.WHITE)
+}
+
+/// The fill in a `bg`, unless it is none.
+pub fn background_in(r: Reading, mut notes: Remarks, bg: Element) -> Option<Paint> {
+    if bg.child("bgPr") is .Some(own) { return visible_paint(Paint.child(r, mut notes, own, .None)) }
+    let reference = bg.child("bgRef")?
+    let color = r.color_in(reference)
+    visible_paint(Paint.read(r, mut notes, r.theme_fill(reference.whole("idx")?)?, color))
+}
+
+fn visible_paint(paint: Option<Paint>) -> Option<Paint> {
+    let .Some(own) = paint else { return .None }
+    if own.is_none() { .None } else { .Some(own.clone()) }
+}
+
+/// What a shape, picture or line looks like, with all that it inherits. The text in it is read with [[text_settings]].
+pub struct ShapeLook {
+    /// The shape, then the shapes of the layout and the master that it inherits from.
+    pub layers: Vec<Element>,
+    pub placed: Placed,
+    pub geometry: Geometry,
+    pub fill: Paint,
+    pub line: Line,
+}
+
+/// What shapes take from what is around them.
+pub struct Surroundings {
+    pub space: Space,
+    /// The fill of the group, for shapes that use it.
+    pub fill: Option<Paint> = .None,
+    /// The fill of the slide, for shapes that show it.
+    pub background: Paint = Paint.None,
+}
+
+/// The first of some shapes that has something in its properties.
+fn property_of(layers: Vec<Element>, tag: str) -> Option<Element> {
+    for layer in layers { if layer.child("spPr") is .Some(own) { if own.child(tag) is .Some(found) { return .Some(found) } } }
+    .None
+}
+
+/// Entry `tag` of a `style`, such as `fillRef`: which style of the theme, and the color for it.
+@derive(Copy)
+struct StyleRef { index: u64, color: Option<drawing.Color> }
+
+fn style_ref(r: Reading, style: Option<Element>, tag: str) -> Option<StyleRef> {
+    let .Some(own) = style else { return .None }
+    let e = own.child(tag)?
+    .Some(StyleRef { index: e.whole("idx")?, color: r.color_in(e) })
+}
+
+/// Reads an `sp`, `pic` or `cxnSp`. None when neither it nor what it inherits from says where it is.
+pub fn ShapeLook.read(r: Reading, mut notes: Remarks, shape: Element, around: Surroundings) -> Option<ShapeLook> {
+    let layers = shape_layers(r, shape)
+    let .Some(xfrm) = first_xfrm(layers) else { return .None }
+    let placed = around.space.place(xfrm)
+    note_flat_effects(shape, mut notes)
+    let geometry = geometry_of(shape, layers, placed.rect, mut notes)
+    let fill = fill_of(r, mut notes, layers, around)
+    let line = line_of(r, mut notes, layers)
+    .Some(ShapeLook { layers, placed, geometry, fill, line })
+}
+
+/// A shape, then the shapes of the layout and the master that it inherits from.
+pub fn shape_layers(r: Reading, shape: Element) -> Vec<Element> {
+    let layers: Vec<Element> = []
+    layers.push(Element { tree: shape.tree, id: shape.id })
+    let .Some(own) = Placeholder.of(shape) else { return layers }
+    for parent in r.chain.parents(r.deck, own) { layers.push(r.deck.at(parent)) }
+    layers
+}
+
+fn first_xfrm(layers: Vec<Element>) -> Option<Xfrm> {
+    for layer in layers { if own_xfrm(layer) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+fn first_child(layers: Vec<Element>, tag: str) -> Option<Element> {
+    for layer in layers { if layer.child(tag) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+fn note_flat_effects(shape: Element, mut notes: Remarks) {
+    if shape.path(["spPr", "sp3d"]) is .Some(own) { if own.child("bevelT").is_some() || own.has("extrusionH") { notes.add("3-D shape effects are drawn flat.") } }
+    if shape.path(["txBody", "bodyPr", "prstTxWarp"]) is .Some(own) {
+        if own.has("prst") && !own.attr_is("prst", "textNoShape") { notes.add("Curved WordArt text is drawn straight.") }
+    }
+}
+
+fn geometry_of(shape: Element, layers: Vec<Element>, rect: drawing.Rect, mut notes: Remarks) -> Geometry {
+    if property_of(layers, "custGeom") is .Some(own) { return custom_shape(own, rect.w, rect.h) }
+    let .Some(own) = property_of(layers, "prstGeom") else {
+        if shape.is("cxnSp") { return preset_shape("line", [], rect.w, rect.h) ?? Geometry {} }
+        return rectangle(rect.w, rect.h)
+    }
+    let name = own.attr("prst") ?? "rect"
+    if preset_shape(name, read_adjusts(own), rect.w, rect.h) is .Some(made) { return made }
+    notes.add("The shape type \"$name\" is drawn as a rectangle.")
+    rectangle(rect.w, rect.h)
+}
+
+fn fill_of(r: Reading, mut notes: Remarks, layers: Vec<Element>, around: Surroundings) -> Paint {
+    if layers[0].flag("useBgFill") == .Some(true) { return around.background.clone() }
+    let is_from_group = layers[0].path(["spPr", "grpFill"]).is_some()
+    for i in 0..if is_from_group { 0 } else { layers.len() } {
+        let .Some(own) = layers[i].child("spPr") else { continue }
+        // A picture in the layout has its relation there.
+        let paint = if i > 0 && own.child("blipFill").is_some() { picture_from_parent(r, mut notes, layers[0], i - 1, own) } else { Paint.child(r, mut notes, own, .None) }
+        if paint is .Some(found) { return found }
+    }
+    if is_from_group { if around.fill is .Some(own) { return own.clone() } }
+    let .Some(reference) = style_ref(r, first_child(layers, "style"), "fillRef") else { return Paint.None }
+    let .Some(fill) = r.theme_fill(reference.index) else { return Paint.None }
+    Paint.read(r, mut notes, fill, reference.color) ?? Paint.None
+}
+
+fn picture_from_parent(r: Reading, mut notes: Remarks, shape: Element, index: u64, properties: Element) -> Option<Paint> {
+    let .Some(own) = Placeholder.of(shape) else { return .None }
+    let parents = r.chain.parents(r.deck, own)
+    if index >= parents.len() { return .None }
+    Paint.child(r.at(r.chain.part_of(parents[index])), mut notes, properties, .None)
+}
+
+fn line_of(r: Reading, mut notes: Remarks, layers: Vec<Element>) -> Line {
+    let line = Line {}
+    if style_ref(r, first_child(layers, "style"), "lnRef") is .Some(reference) { if r.theme_line(reference.index) is .Some(own) { line.apply(r, mut notes, own, reference.color) } }
+    for i in 0..layers.len() {
+        if layers[layers.len() - 1 - i].path(["spPr", "ln"]) is .Some(own) { line.apply(r, mut notes, own, .None) }
+    }
+    line
+}
+
+/// The `style` that applies to the shape.
+pub fn ShapeLook.style(l: ShapeLook) -> Option<Element> { first_child(l.layers, "style") }
+
+/// The `effectLst` that applies, when it has any effects. See [[read_effects]].
+pub fn ShapeLook.effects(l: ShapeLook, r: Reading) -> Option<Element> {
+    if property_of(l.layers, "effectLst") is .Some(own) { return if own.is_empty() { .None } else { .Some(own) } }
+    let reference = style_ref(r, l.style(), "effectRef")?
+    let found = r.theme_effects(reference.index)?
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+/// `picture`, `line`, `text` or `shape`. Text is a shape of which only the text shows.
+pub fn ShapeLook.kind(l: ShapeLook) -> str {
+    let shape = l.layers[0]
+    if shape.is("pic") { "picture" } else if shape.is("cxnSp") { "line" }
+        else if l.fill.is_none() && !l.line.is_visible() && shape.child("txBody").is_some() { "text" } else { "shape" }
+}
+
+/// The picture of a `pic`, or None when it has none that can be drawn.
+pub fn picture_of(r: Reading, mut notes: Remarks, shape: Element) -> Option<Paint> { visible_paint(Paint.read(r, mut notes, shape.child("blipFill")?, .None)) }
+
+/// What a frame shows.
+pub enum FrameContent {
+    /// The `tbl`. See [[Table.read]].
+    Table(Element),
+    /// The part of the chart. None for the newer kinds of charts, which are not drawn.
+    Chart(Option<str>),
+    /// The part with the shapes of a diagram, in their own coordinates. None when the file has no drawing of it.
+    Diagram(Option<str>),
+    /// Something of another program, with its picture if it has one.
+    Object(Option<Paint>),
+}
+
+pub struct Frame { pub placed: Placed, pub content: FrameContent }
+
+/// Reads a `graphicFrame`. None when nothing says where it is, or when it has nothing in it.
+pub fn Frame.read(r: Reading, mut notes: Remarks, shape: Element, space: Space) -> Option<Frame> {
+    let .Some(xfrm) = frame_xfrm(r, shape) else { return .None }
+    let data = shape.path(["graphic", "graphicData"])?
+    .Some(Frame { placed: space.place(xfrm), content: read_content(r, mut notes, data) })
+}
+
+fn frame_xfrm(r: Reading, shape: Element) -> Option<Xfrm> {
+    if shape.child("xfrm") is .Some(e) { if read_xfrm(e) is .Some(own) { return .Some(own) } }
+    let own = Placeholder.of(shape)?
+    for parent in r.chain.parents(r.deck, own) { if own_xfrm(r.deck.at(parent)) is .Some(x) { return .Some(x) } }
+    .None
+}
+
+fn read_content(r: Reading, mut notes: Remarks, data: Element) -> FrameContent {
+    if data.child("tbl") is .Some(table) { return .Table(table) }
+    if data.child("chart") is .Some(chart) {
+        let part = linked_from(r, chart.rel_id("id"))
+        if part is .Some(name) { if r.deck.package.has(name) { return .Chart(.Some(name.clone())) } }
+        notes.add("A chart in a newer format is not drawn.")
+        return .Chart(.None)
+    }
+    if data.child("relIds") is .Some(ids) {
+        let drawing_part = diagram_part(r, ids)
+        if drawing_part.is_none() { notes.add("A SmartArt diagram without a stored drawing is not drawn.") }
+        return .Diagram(drawing_part)
+    }
+    let picture: Option<Paint> = if data.find("pic") is .Some(own) { picture_of(r, mut notes, own) } else { .None }
+    if picture.is_none() { notes.add("An embedded object without a preview picture is not drawn.") }
+    .Object(picture)
+}
+
+/// The part that a relation of the part in hand leads to.
+fn linked_from(r: Reading, id: Option<str>) -> Option<str> {
+    let .Some(own) = id else { return .None }
+    let .Some(part) = r.links.part(own) else { return .None }
+    .Some("$part")
+}
+
+/// The part with the shapes that PowerPoint keeps next to the data of a diagram.
+fn diagram_part(r: Reading, ids: Element) -> Option<str> {
+    let .Some(data) = linked_from(r, ids.rel_id("dm")) else { return .None }
+    let .Some(root) = r.tree_of(data) else { return .None }
+    let id = root.find("dataModelExt")?.attr("relId")
+    let .Some(part) = linked_from(r, id) else { return .None }
+    let .Some(shapes) = r.tree_of(part) else { return .None }
+    if shapes.child("spTree").is_some() { .Some(part) } else { .None }
+}
+
+/// Where a click on a shape, picture or group leads. See [[Reading.link]].
+pub fn shape_link(r: Reading, mut notes: Remarks, shape: Element) -> Option<str> {
+    let click = non_visual(shape)?.path(["cNvPr", "hlinkClick"])?
+    r.link(mut notes, click)
+}

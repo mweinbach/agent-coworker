@@ -1,0 +1,206 @@
+namespace slide_files
+
+/// Mirrored left to right (`across`) and top to bottom (`down`), before the shape is turned.
+@derive(Copy, Eq, Show)
+pub struct Flip { pub across: bool = false, pub down: bool = false }
+
+/// Where a shape is, in points: on the slide, or in the group it is in.
+@derive(Copy, Eq, Show)
+pub struct Placed {
+    /// Before the shape is turned.
+    pub rect: drawing.Rect,
+    /// In degrees, clockwise.
+    pub rotation: f64 = 0.0,
+    pub flip: Flip = Flip {},
+}
+
+/// The `xfrm` of a shape, or of a group with the coordinates that are used in it.
+@derive(Eq, Show)
+pub struct Xfrm { pub placed: Placed, pub child: drawing.Rect }
+
+fn pair_in(e: Element, tag: str, first: str, second: str) -> Option<drawing.Point> {
+    let own = e.child(tag)?
+    .Some(drawing.Point.at(points_of(own.attr(first)?), points_of(own.attr(second)?)))
+}
+
+/// A position from its element. None when it doesn't say both where and how large.
+pub fn read_xfrm(e: Element) -> Option<Xfrm> {
+    let at = pair_in(e, "off", "x", "y")?
+    let size = pair_in(e, "ext", "cx", "cy")?
+    let (w, h) = (at_least(size.x, 0.0), at_least(size.y, 0.0))
+    let from = pair_in(e, "chOff", "x", "y") ?? at
+    let inner = pair_in(e, "chExt", "cx", "cy") ?? drawing.Point.at(w, h)
+    .Some(Xfrm {
+        placed: Placed {
+            rect: drawing.Rect.new(at.x, at.y, w, h), rotation: (e.number("rot") ?? 0.0) / 60000.0,
+            flip: Flip { across: e.flag("flipH") ?? false, down: e.flag("flipV") ?? false },
+        },
+        child: drawing.Rect.new(from.x, from.y, inner.x, inner.y),
+    })
+}
+
+/// The `xfrm` in the properties of a shape.
+pub fn own_xfrm(shape: Element) -> Option<Xfrm> { read_xfrm(shape.path(["spPr", "xfrm"])?) }
+
+fn sign_of(is_flipped: bool) -> f64 { if is_flipped { -1.0 } else { 1.0 } }
+
+/// Whether a shape is turned so far that its width goes up and down.
+fn is_sideways(rotation: f64) -> bool { std.f64.abs(std.f64.rem_euclid(rotation, 180.0) - 90.0) < 45.0 }
+
+/// How much a group stretches what is in it.
+pub fn Xfrm.scale(x: Xfrm) -> drawing.Point {
+    let rect = x.placed.rect
+    drawing.Point.at(if x.child.w > 0.0 { rect.w / x.child.w } else { 1.0 }, if x.child.h > 0.0 { rect.h / x.child.h } else { 1.0 })
+}
+
+/// From the coordinates in a group to those around it.
+pub fn Xfrm.matrix(x: Xfrm) -> drawing.Transform {
+    let scale = x.scale()
+    let (rect, flip) = (x.placed.rect, x.placed.flip)
+    let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    drawing.Transform.translate(0.0 - x.child.x, 0.0 - x.child.y)
+        .then(drawing.Transform.scale(scale.x, scale.y))
+        .then(drawing.Transform.translate(rect.x - cx, rect.y - cy))
+        .then(drawing.Transform.scale(sign_of(flip.across), sign_of(flip.down)))
+        .then(drawing.Transform.rotate(x.placed.rotation))
+        .then(drawing.Transform.translate(cx, cy))
+}
+
+/// Where a shape in this group is once the group is gone.
+pub fn Xfrm.release(x: Xfrm, inner: Xfrm) -> Placed { Space.root().inside(x).place(inner) }
+
+/// Groups in groups beyond this are not drawn.
+pub const MAX_GROUP_DEPTH: u64 = 24
+
+/// Where the shapes of a group are on the slide.
+@derive(Eq, Show)
+pub struct Space {
+    pub matrix: drawing.Transform = drawing.Transform {},
+    pub scale: drawing.Point = drawing.Point { x: 1.0, y: 1.0 },
+    pub rotation: f64 = 0.0,
+    pub flip: Flip = Flip {},
+    /// How many groups this is in. See [[MAX_GROUP_DEPTH]].
+    pub depth: u64 = 0,
+}
+
+/// The slide itself.
+pub fn Space.root() -> Space { Space {} }
+
+/// Another place that shapes start from, such as that of a diagram.
+pub fn Space.moved(at: drawing.Point) -> Space { Space { matrix: drawing.Transform.translate(at.x, at.y) } }
+
+/// A length that can be counted with. Groups that each stretch what is in them soon give lengths beyond any number.
+fn sensible(v: f64) -> f64 { if drawing.is_finite(v) { std.f64.clamp(v, -1e9, 1e9) } else { 0.0 } }
+
+/// A shape's place on the slide.
+pub fn Space.place(s: Space, x: Xfrm) -> Placed {
+    let (rect, rotation) = (x.placed.rect, x.placed.rotation)
+    let center = s.matrix.apply(drawing.Point.at(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0))
+    let at = drawing.Point.at(sensible(center.x), sensible(center.y))
+    // A shape on its side stretches along the other axis of the group.
+    let is_turned = is_sideways(rotation)
+    let w = sensible(rect.w * if is_turned { s.scale.y } else { s.scale.x })
+    let h = sensible(rect.h * if is_turned { s.scale.x } else { s.scale.y })
+    let own = if s.flip.across != s.flip.down { 0.0 - rotation } else { rotation }
+    Placed {
+        rect: drawing.Rect.new(at.x - w / 2.0, at.y - h / 2.0, w, h),
+        rotation: std.f64.rem_euclid(s.rotation + own, 360.0),
+        flip: Flip { across: s.flip.across != x.placed.flip.across, down: s.flip.down != x.placed.flip.down },
+    }
+}
+
+/// The space in a group. A group without an `xfrm` only counts as deeper.
+pub fn Space.inside(s: Space, group: Xfrm) -> Space {
+    let placed = s.place(group)
+    let scale = group.scale()
+    Space {
+        matrix: group.matrix().then(s.matrix), scale: drawing.Point.at(sensible(s.scale.x * scale.x), sensible(s.scale.y * scale.y)),
+        rotation: placed.rotation, flip: placed.flip, depth: s.depth + 1,
+    }
+}
+
+/// From the shape's own coordinates to those of the slide.
+pub fn Placed.transform(p: Placed) -> drawing.Transform {
+    let r = p.rect
+    drawing.Transform.translate(0.0 - r.w / 2.0, 0.0 - r.h / 2.0)
+        .then(drawing.Transform.scale(sign_of(p.flip.across), sign_of(p.flip.down)))
+        .then(drawing.Transform.rotate(p.rotation))
+        .then(drawing.Transform.translate(r.x + r.w / 2.0, r.y + r.h / 2.0))
+}
+
+/// The same for text, which is never mirrored. `body` can turn it further, or keep it upright.
+pub fn Placed.text_transform(p: Placed, body: BodyProps) -> drawing.Transform {
+    let r = p.rect
+    let turn = if body.upright { 0.0 } else { p.rotation }
+    if p.flip.down { turn += 180.0 }
+    drawing.Transform.translate(0.0 - r.w / 2.0, 0.0 - r.h / 2.0)
+        .then(drawing.Transform.rotate(turn + body.rotation))
+        .then(drawing.Transform.translate(r.x + r.w / 2.0, r.y + r.h / 2.0))
+}
+
+/// The upright rectangle around one that is turned by an angle in degrees.
+pub fn around(rect: drawing.Rect, rotation: f64) -> drawing.Rect {
+    let a = degrees_to_radians(rotation)
+    let (s, c) = (std.f64.abs(std.f64.sin(a)), std.f64.abs(std.f64.cos(a)))
+    let (w, h) = (rect.w * c + rect.h * s, rect.w * s + rect.h * c)
+    drawing.Rect.new(rect.x + (rect.w - w) / 2.0, rect.y + (rect.h - h) / 2.0, w, h)
+}
+
+pub fn Placed.bounds(p: Placed) -> drawing.Rect { around(p.rect, p.rotation) }
+
+/// Where a line starts on the slide.
+pub fn Placed.start(p: Placed) -> drawing.Point { p.transform().apply(drawing.Point.at(0.0, 0.0)) }
+
+/// Where a line ends on the slide.
+pub fn Placed.end(p: Placed) -> drawing.Point { p.transform().apply(drawing.Point.at(p.rect.w, p.rect.h)) }
+
+/// Whether a point of the slide is on the shape as it is turned, or at most `slack` points beside it.
+pub fn Placed.contains(p: Placed, at: drawing.Point, slack: f64) -> bool {
+    let r = p.rect
+    let a = degrees_to_radians(0.0 - p.rotation)
+    let (s, c) = (std.f64.sin(a), std.f64.cos(a))
+    let (dx, dy) = (at.x - r.x - r.w / 2.0, at.y - r.y - r.h / 2.0)
+    std.f64.abs(dx * c - dy * s) <= r.w / 2.0 + slack && std.f64.abs(dx * s + dy * c) <= r.h / 2.0 + slack
+}
+
+/// Where a point of the slide ends up when it moves along with the shape to a new place.
+pub fn Placed.carry(p: Placed, at: drawing.Point, to: Placed) -> drawing.Point {
+    let .Some(back) = p.transform().inverse() else { return at }
+    let own = back.apply(at)
+    let (sx, sy) = (if p.rect.w > 0.0 { to.rect.w / p.rect.w } else { 1.0 }, if p.rect.h > 0.0 { to.rect.h / p.rect.h } else { 1.0 })
+    to.transform().apply(drawing.Point.at(own.x * sx, own.y * sy))
+}
+
+/// Where the text of a shape goes.
+@derive(Eq, Show)
+pub struct TextPlace {
+    /// The place of the box of the text, which can differ from that of the shape.
+    pub placed: Placed,
+    /// The room in that box, with the insets in it.
+    pub area: drawing.Rect,
+}
+
+/// Finds the room for text in a shape. `room` is that of its [[Geometry]].
+pub fn text_place(shape: Element, room: Option<drawing.Rect>, on_slide: Placed, body: BodyProps) -> TextPlace {
+    let placed = on_slide
+    let area = room ?? drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h)
+    if placed.flip.across != placed.flip.down { area.x = placed.rect.w - area.x - area.w }
+    // The drawings of diagrams give text its own frame.
+    if own_text_frame(shape) is .Some(own) {
+        let base = if own_xfrm(shape) is .Some(x) { x.placed.rect } else { own.rect }
+        placed = Placed {
+            rect: drawing.Rect.new(placed.rect.x + own.rect.x - base.x, placed.rect.y + own.rect.y - base.y, own.rect.w, own.rect.h),
+            rotation: own.rotation,
+        }
+        area = drawing.Rect.new(0.0, 0.0, own.rect.w, own.rect.h)
+    }
+    if body.upright && is_sideways(placed.rotation) {
+        // Upright text keeps to the box of the shape as the reader sees it.
+        let r = placed.rect
+        placed.rect = drawing.Rect.new(r.x + (r.w - r.h) / 2.0, r.y + (r.h - r.w) / 2.0, r.h, r.w)
+        area = drawing.Rect.new(0.0, 0.0, r.h, r.w)
+    }
+    TextPlace { placed, area }
+}
+
+fn own_text_frame(shape: Element) -> Option<Placed> { .Some(read_xfrm(shape.child("txXfrm")?)?.placed) }

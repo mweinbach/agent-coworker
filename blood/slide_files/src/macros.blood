@@ -1,0 +1,54 @@
+namespace slide_files
+
+/// The macros of a presentation. They are kept as they are and never run.
+pub const MACROS_PART: str = "ppt/vbaProject.bin"
+pub const MACROS_TYPE: str = "application/vnd.ms-office.vbaProject"
+pub const MACROS_LINK: str = "http://schemas.microsoft.com/office/2006/relationships/vbaProject"
+
+/// How a button names the macro that it runs.
+const RUNS_MACRO: str = "ppaction://macro"
+
+pub fn Deck.has_macros(d: Deck) -> bool {
+    d.package.has(MACROS_PART) || linked_part(d.package, d.main, "vbaProject").is_some()
+}
+
+/// Takes the macros out, and makes buttons that ran one do nothing, so that the deck can be saved as a `.pptx`.
+pub fn Deck.drop_macros(mut d: Deck) fails { office_files.Error } {
+    if !d.has_macros() { return }
+    let gone: Vec<str> = [MACROS_PART]
+    for link in relations_of(d.package, d.main) {
+        if !link.is("vbaProject") { continue }
+        d.package.remove_relation(d.main, link.id)?
+        if link.path != "" { gone.push(link.path.clone()) }
+    }
+    for part in gone {
+        // Signatures belong to the project.
+        for link in relations_of(d.package, part) { if link.path != "" && d.package.has(link.path) { d.package.remove(link.path)? } }
+        if d.package.has(part) { d.package.remove(part)? }
+    }
+    for part in d.package.names() {
+        if !part.starts_with("ppt/slide") || !part.ends_with(".xml") { continue }
+        // Most slides have no button at all, and don't need a tree.
+        if d.package.text(part)?.contains("action") { drop_buttons(mut d.package.trees[d.package.open_xml(part)?]) }
+    }
+    let kind = d.package.type_of(d.main)? ?? ""
+    let plain = if kind.contains("slideshow") { "slideshow" } else if kind.contains("template") { "template" } else { "presentation" }
+    d.package.set_type(d.main, "application/vnd.openxmlformats-officedocument.presentationml.$plain.main+xml")?
+}
+
+fn drop_buttons(mut tree: office_files.Xml) {
+    let at: Option<office_files.NodeId> = .Some(tree.root())
+    while at is .Some(node) {
+        if tree.is_element(node) {
+            if (tree.attr(node, "action") ?? "").starts_with(RUNS_MACRO) { tree.set_attr(node, "action", "ppaction://noaction") }
+        }
+        at = tree.next_inside(tree.root(), node)
+    }
+}
+
+/// Marks a deck that came from an old file as the kind that `name` ends with. Its macros stay behind when files of that kind
+/// have none.
+pub fn Deck.fit_file_kind(mut d: Deck, name: str) fails { office_files.Error } {
+    if ending_of(name).ends_with("x") { d.drop_macros()? }
+    d.set_file_kind(name)?
+}

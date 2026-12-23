@@ -1,0 +1,261 @@
+namespace slide_files
+
+/// A path of a shape.
+@derive(Eq, Show)
+pub struct Outline {
+    pub path: drawing.Path,
+    pub shade: Shade,
+    /// Whether the line of the shape follows this path.
+    pub has_stroke: bool,
+}
+
+/// The outline of a shape in points, with its top left corner at the origin.
+@derive(Eq, Show)
+pub struct Geometry {
+    pub outlines: Vec<Outline> = [],
+    /// Where text goes, or None for the whole shape.
+    pub text: Option<drawing.Rect> = .None,
+}
+
+/// A handle of a shape that is moved, such as `adj1`.
+@derive(Eq, Show)
+pub struct Adjust { pub name: str, pub value: f64 }
+
+const MAX_ADJUSTS: u64 = 64
+const MAX_GUIDES: u64 = 2000
+/// Steps in all paths of a custom shape.
+const MAX_STEPS: u64 = 200000
+
+/// The adjustments in the `avLst` of a `prstGeom`.
+pub fn read_adjusts(geometry: Element) -> Vec<Adjust> {
+    let out: Vec<Adjust> = []
+    let .Some(list) = geometry.child("avLst") else { return out }
+    let seen: u64 = 0
+    let next = list.first()
+    while next is .Some(e) {
+        if e.is("gd") {
+            if seen >= MAX_ADJUSTS { break }
+            seen += 1
+            if read_adjust(e) is .Some(own) { out.push(own) }
+        }
+        next = e.next()
+    }
+    out
+}
+
+fn read_adjust(e: Element) -> Option<Adjust> {
+    let formula = e.attr("fmla")?
+    if !formula.starts_with("val") { return .None }
+    .Some(Adjust { value: number_in(formula[3..])?, name: e.attr("name")? })
+}
+
+fn shade_of(name: str) -> Shade {
+    match name {
+        "none" => .None
+        "lighten" => .Lighten
+        "lightenLess" => .LightenLess
+        "darken" => .Darken
+        "darkenLess" => .DarkenLess
+        _ => .Normal
+    }
+}
+
+/// Finds a preset in the table by halves.
+fn preset_at(name: str) -> Option<u64> {
+    let (from, to) = (0u64, PRESETS.len())
+    while from < to {
+        let middle = (from + to) / 2
+        match std.text.cmp(PRESETS[middle].name, name) {
+            .Equal => return .Some(middle)
+            .Less => from = middle + 1
+            .Greater => to = middle
+        }
+    }
+    .None
+}
+
+pub fn is_preset(name: str) -> bool { preset_at(name).is_some() || is_computed(name) }
+
+fn is_computed(name: str) -> bool {
+    for own in COMPUTED_PRESETS { if own == name { return true } }
+    false
+}
+
+/// The names of all preset shapes, sorted.
+pub fn preset_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..PRESETS.len() { names.push(PRESETS[i].name.clone()) }
+    for name in COMPUTED_PRESETS { names.push(name.clone()) }
+    names.sort()
+    names
+}
+
+/// The outline of a preset shape such as `roundRect`, or None for a name that no preset has.
+pub fn preset_shape(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
+    let (width, height) = (drawable(at_least(w, 0.0)), drawable(at_least(h, 0.0)))
+    let own = table_preset(name, adjusts, width, height)
+    if own.is_some() { return own }
+    computed_preset(name, adjusts, width, height)
+}
+
+/// A rectangle, which stands for shapes that have no geometry.
+pub fn rectangle(w: f64, h: f64) -> Geometry { preset_shape("rect", [], w, h) ?? Geometry {} }
+
+fn table_preset(name: str, adjusts: Vec<Adjust>, w: f64, h: f64) -> Option<Geometry> {
+    let at = preset_at(name)?
+    let scope = Scope.new(w, h)
+    scope.first_adjusts(PRESETS[at].adjusts)
+    scope.adjust(adjusts)
+    if PRESETS[at].guides != "" {
+        for guide in std.text.split_views(PRESETS[at].guides, ";") {
+            if (guide.find_byte_from(0) { b => b == '=' }) is .Some(equals) { scope.set(guide[..equals], scope.short_formula(guide[equals + 1..])) }
+        }
+    }
+    let outlines: Vec<Outline> = []
+    for path in std.text.split_views(PRESETS[at].paths, " / ") { if read_path(scope, path) is .Some(outline) { outlines.push(outline) } }
+    .Some(Geometry { outlines, text: room_for_text(scope, PRESETS[at].text) })
+}
+
+/// Sets what the handles of a preset start with.
+fn Scope.first_adjusts(mut s: Scope, adjusts: str) {
+    if adjusts == "" { return }
+    let count: u64 = 0
+    for item in std.text.split_views(adjusts, ";") {
+        if (item.find_byte_from(0) { b => b == '=' }) is .Some(equals) {
+            s.set(item[..equals], s.get(item[equals + 1..]))
+            continue
+        }
+        count += 1
+        let value = s.get(item)
+        s.set("adj$count", value)
+        // A preset with one handle calls it `adj`.
+        if count == 1 { s.set("adj", value) }
+    }
+    if count > 1 { s.set("adj", 0.0) }
+}
+
+fn room_for_text(scope: Scope, sides: str) -> Option<drawing.Rect> {
+    if sides == "" { return .None }
+    let left = word_after(sides, 0)
+    let top = word_after(sides, left.to)
+    let right = word_after(sides, top.to)
+    let bottom = word_after(sides, right.to)
+    let (l, t) = (scope.get(sides[left.from..left.to]), scope.get(sides[top.from..top.to]))
+    let (r, b) = (scope.get(sides[right.from..right.to]), scope.get(sides[bottom.from..bottom.to]))
+    if r >= l && b >= t { .Some(drawing.Rect.new(l, t, r - l, b - t)) } else { .None }
+}
+
+/// A path of [[PRESETS]].
+fn read_path(scope: Scope, source: str) -> Option<Outline> {
+    let shade: Shade = .Normal
+    let has_stroke = true
+    let (sx, sy) = (1.0f64, 1.0f64)
+    let at: u64 = 0
+    loop {
+        let word = word_after(source, at)
+        let text: view str = source[word.from..word.to]
+        if !text.contains(":") { break }
+        at = word.to
+        let value: view str = text[2..]
+        if text.starts_with("F") { shade = shade_of(value) }
+        else if text.starts_with("S") { has_stroke = false }
+        else if text.starts_with("W") { sx = scope.w / at_least(scope.get(value), 1.0) }
+        else { sy = scope.h / at_least(scope.get(value), 1.0) }
+    }
+    let pen = Pen.scaled(sx, sy)
+    loop {
+        let word = word_after(source, at)
+        if word.is_empty() { break }
+        at = word.to
+        let command = source.byte(word.from)
+        let count: u64 = if command == 'M' || command == 'L' { 2 } else if command == 'Q' || command == 'A' { 4 } else if command == 'C' { 6 } else { 0 }
+        let n: Vec<f64> = []
+        for _ in 0..count {
+            let value = word_after(source, at)
+            n.push(scope.get(source[value.from..value.to]))
+            at = value.to
+        }
+        if command == 'M' { pen.move_to(drawing.Point.at(n[0], n[1])) }
+        else if command == 'L' { pen.line_to(drawing.Point.at(n[0], n[1])) }
+        else if command == 'Q' { pen.quad_to(drawing.Point.at(n[0], n[1]), drawing.Point.at(n[2], n[3])) }
+        else if command == 'C' { pen.cubic_to(drawing.Point.at(n[0], n[1]), drawing.Point.at(n[2], n[3]), drawing.Point.at(n[4], n[5])) }
+        else if command == 'A' { pen.arc_to(n[0], n[1], n[2], n[3]) }
+        else { pen.close() }
+    }
+    pen.finish(shade, has_stroke)
+}
+
+/// The outline that a shape has itself, from its `custGeom`.
+pub fn custom_shape(geometry: Element, w: f64, h: f64) -> Geometry {
+    let scope = Scope.new(drawable(at_least(w, 0.0)), drawable(at_least(h, 0.0)))
+    for list in ["avLst", "gdLst"] { if geometry.child(list) is .Some(e) { scope.read_guides(e) } }
+    let outlines: Vec<Outline> = []
+    let steps: u64 = 0
+    if geometry.child("pathLst") is .Some(paths) {
+        let next = paths.first()
+        while next is .Some(path) {
+            if steps >= MAX_STEPS { break }
+            if path.is("path") { if scope.custom_path(path, mut steps) is .Some(outline) { outlines.push(outline) } }
+            next = path.next()
+        }
+    }
+    let text: Option<drawing.Rect> = if geometry.child("rect") is .Some(e) { scope.custom_room(e) } else { .None }
+    Geometry { outlines, text }
+}
+
+fn Scope.read_guides(mut s: Scope, list: Element) {
+    let seen: u64 = 0
+    let next = list.first()
+    while next is .Some(e) {
+        if e.is("gd") {
+            if seen >= MAX_GUIDES { return }
+            seen += 1
+            if e.attr("name") is .Some(name) { if e.attr("fmla") is .Some(formula) { s.set(name, s.formula(formula)) } }
+        }
+        next = e.next()
+    }
+}
+
+/// The value of an attribute that is a number or a name.
+fn Scope.value_in(s: Scope, e: Element, name: str) -> f64 { s.get(e.attr(name) ?? "") }
+
+fn Scope.custom_room(s: Scope, e: Element) -> Option<drawing.Rect> {
+    for side in ["l", "t", "r", "b"] { if !e.has(side) { return .None } }
+    let (l, t, r, b) = (s.value_in(e, "l"), s.value_in(e, "t"), s.value_in(e, "r"), s.value_in(e, "b"))
+    if r > l && b > t { .Some(drawing.Rect.new(l, t, r - l, b - t)) } else { .None }
+}
+
+fn own_scale(path: Element, name: str, size: f64) -> f64 {
+    let own = path.number(name) ?? 0.0
+    if own > 0.0 { size / own } else { 1.0 }
+}
+
+fn Scope.custom_path(s: Scope, path: Element, mut steps: u64) -> Option<Outline> {
+    let pen = Pen.scaled(own_scale(path, "w", s.w), own_scale(path, "h", s.h))
+    let next = path.first()
+    while next is .Some(e) {
+        if steps >= MAX_STEPS { break }
+        steps += 1
+        s.custom_step(e, mut pen)
+        next = e.next()
+    }
+    pen.finish(shade_of(path.attr("fill") ?? ""), path.flag("stroke") ?? true)
+}
+
+fn Scope.custom_step(s: Scope, e: Element, mut pen: Pen) {
+    let points: Vec<drawing.Point> = []
+    let next = e.first()
+    while next is .Some(p) {
+        if p.is("pt") { points.push(drawing.Point.at(s.value_in(p, "x"), s.value_in(p, "y"))) }
+        if points.len() == 3 { break }
+        next = p.next()
+    }
+    let count = points.len()
+    let kind = e.local()
+    if kind == "moveTo" { if count > 0 { pen.move_to(points[0]) } }
+    else if kind == "lnTo" { if count > 0 { pen.line_to(points[0]) } }
+    else if kind == "quadBezTo" { if count > 1 { pen.quad_to(points[0], points[1]) } }
+    else if kind == "cubicBezTo" { if count > 2 { pen.cubic_to(points[0], points[1], points[2]) } }
+    else if kind == "arcTo" { pen.arc_to(s.value_in(e, "wR"), s.value_in(e, "hR"), s.value_in(e, "stAng"), s.value_in(e, "swAng")) }
+    else if kind == "close" { pen.close() }
+}

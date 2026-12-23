@@ -1,0 +1,278 @@
+/// Compares with what Rust makes, see `crates/cowork-office/src/blood_interop/slide_files.rs`.
+namespace slide_files
+
+// The results are written as JSON and compared with that of Rust. Rust counts in 32 bits, so numbers may differ a little.
+
+fn joined(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+    out.to_str() catch { std.Malformed { .. } => "\"?\"" }
+}
+
+fn quoted_or_null(text: Option<str>) -> str { if text is .Some(own) { quoted(own) } else { "null" } }
+
+fn hex_byte(v: u8) -> str {
+    let digits = "0123456789abcdef"
+    let (high, low) = (v.to_u64() / 16, v.to_u64() % 16)
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+fn color_json(c: drawing.Color) -> str { "\"${hex_byte(c.r)}${hex_byte(c.g)}${hex_byte(c.b)}${hex_byte(c.a)}\"" }
+
+fn color_or_null(c: Option<drawing.Color>) -> str { if c is .Some(own) { color_json(own) } else { "null" } }
+
+fn rect_json(r: drawing.Rect) -> str { "[${r.x},${r.y},${r.w},${r.h}]" }
+
+/// The name of a variant, as Rust shows it.
+fn variant(shown: str) -> str {
+    let from = shown.len()
+    while from > 0 && shown.byte(from - 1) != '.' { from -= 1 }
+    "\"${shown[from..shown.len()]}\""
+}
+
+fn is_color(text: str) -> bool {
+    if text.len() != 8 { return false }
+    for i in 0..text.len() { if text.byte(i) >= 128 || !"0123456789abcdef".contains(text[i..i + 1]) { return false } }
+    true
+}
+
+fn hex_value(b: u8) -> i64 { if b >= 'a' { b.to_i64() - 87 } else { b.to_i64() - 48 } }
+
+fn is_near_color(a: str, b: str) -> bool {
+    for i in 0..4 {
+        let one = hex_value(a.byte(i * 2)) * 16 + hex_value(a.byte(i * 2 + 1))
+        let other = hex_value(b.byte(i * 2)) * 16 + hex_value(b.byte(i * 2 + 1))
+        if one - other > 1 || other - one > 1 { return false }
+    }
+    true
+}
+
+fn is_near(a: f64, b: f64, slack: f64) -> bool { std.f64.abs(a - b) <= slack + std.f64.abs(b) * 1e-6 }
+
+/// Whether two texts are the same, word by word, with numbers that may differ a little.
+fn is_same_text(a: str, b: str, slack: f64) -> bool {
+    if a == b { return true }
+    if is_color(a) && is_color(b) { return is_near_color(a, b) }
+    let (one, other) = (a.split(" "), b.split(" "))
+    if one.len() != other.len() { return false }
+    for i in 0..one.len() {
+        if one[i] == other[i] { continue }
+        let (.Some(x), .Some(y)) = (number_in(one[i].replace("[", "").replace("]", "").replace(",", "").replace("(", "").replace(")", "")), number_in(other[i].replace("[", "").replace("]", "").replace(",", "").replace("(", "").replace(")", ""))) else { return false }
+        if !is_near(x, y, slack) { return false }
+    }
+    true
+}
+
+/// Notes where two values differ.
+fn compare(mut wrong: Vec<str>, where: str, made: std.json.Value, wanted: std.json.Value, slack: f64) {
+    if wrong.len() > 30 { return }
+    if made.is_number() && wanted.is_number() {
+        let (a, b) = (made.as_f64() ?? 0.0, wanted.as_f64() ?? 1.0)
+        if !is_near(a, b, slack) { wrong.push("$where: $a, not $b") }
+        return
+    }
+    if made is .Str { value: a } { if wanted is .Str { value: b } {
+        if !is_same_text(a, b, slack) && !is_same_path(a, b) { wrong.push("$where: ${office_fixtures.difference(a, b)}") }
+        return
+    } }
+    if made.is_array() && wanted.is_array() && made.len() == wanted.len() {
+        for i in 0..made.len() { if made.at_view(i) is .Some(a) { if wanted.at_view(i) is .Some(b) { compare(mut wrong, "$where[$i]", a, b, slack) } } }
+        return
+    }
+    if made is .Object { keys, values } { if wanted is .Object { keys: others, .. } {
+        for i in 0..others.len() { if made.get_view(others[i]).is_none() { wrong.push("$where has no ${others[i]}") } }
+        for i in 0..keys.len() {
+            let .Some(other) = wanted.get_view(keys[i]) else {
+                wrong.push("$where has ${keys[i]}")
+                continue
+            }
+            compare(mut wrong, "$where.${keys[i]}", values[i], other, slack)
+        }
+        return
+    } }
+    if made != wanted {
+        let (a, b) = (made.encode(), wanted.encode())
+        wrong.push("$where: ${a[0..a.floor_char_boundary(std.num.min(a.len(), 300))]}, not ${b[0..b.floor_char_boundary(std.num.min(b.len(), 300))]}")
+    }
+}
+
+fn compare_text(mut wrong: Vec<str>, where: str, made: str, wanted: std.json.Value, slack: f64) {
+    let parsed = std.json.Value.parse(made) catch { std.json.Bad { .. } => {
+        wrong.push("$where is no JSON: $made")
+        return
+    } }
+    compare(mut wrong, where, parsed, wanted, slack)
+}
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => std.json.Value.Null } }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { try { v.at(i)? } catch { NotFound => std.json.Value.Null } }
+
+fn number_of(v: std.json.Value) -> f64 { v.as_f64() ?? 0.0 }
+
+fn text_in(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    office_fixtures.json("interop/slide_files/$name.json")?
+}
+
+fn path_json(path: drawing.Path) -> str {
+    let out: Vec<str> = []
+    for s in path.segments {
+        match s {
+            .Move(a) => out.push("M ${a.x} ${a.y}")
+            .Line(a) => out.push("L ${a.x} ${a.y}")
+            .Quad(a, b) => out.push("Q ${a.x} ${a.y} ${b.x} ${b.y}")
+            .Cubic(a, b, c) => out.push("C ${a.x} ${a.y} ${b.x} ${b.y} ${c.x} ${c.y}")
+            .Close => out.push("Z")
+        }
+    }
+    "\"${std.text.join(out, " ")}\""
+}
+
+/// Points along the path that a text such as `M 0 0 L 5 5` describes, with a point at every pen stroke of curves.
+fn points_along(text: str) -> Vec<drawing.Point> {
+    let out: Vec<drawing.Point> = []
+    let words = text.split(" ")
+    let at: u64 = 0
+    let pen = drawing.Point {}
+    let start = drawing.Point {}
+    while at < words.len() {
+        let name = words[at].clone()
+        let count: u64 = if name == "C" { 3 } else if name == "Q" { 2 } else if name == "Z" { 0 } else { 1 }
+        let given: Vec<drawing.Point> = [pen]
+        for i in 0..count { given.push(drawing.Point.at(number_in(words[at + 1 + i * 2]) ?? 0.0, number_in(words[at + 2 + i * 2]) ?? 0.0)) }
+        at += 1 + count * 2
+        if name == "Z" { given.push(start) }
+        if name == "M" {
+            pen = given[1]
+            start = pen
+            out.push(pen)
+            continue
+        }
+        for step in 1..=40 {
+            let t = step.to_f64() / 40.0
+            // Halfway between halfway points, for a curve of any degree.
+            let level = given.clone()
+            while level.len() > 1 {
+                let next: Vec<drawing.Point> = []
+                for i in 0..level.len() - 1 { next.push(drawing.Point.at(level[i].x + (level[i + 1].x - level[i].x) * t, level[i].y + (level[i + 1].y - level[i].y) * t)) }
+                level = next
+            }
+            out.push(level[0])
+        }
+        pen = given[given.len() - 1]
+    }
+    out
+}
+
+fn is_covered(points: Vec<drawing.Point>, by: Vec<drawing.Point>, slack: f64) -> bool {
+    for p in points {
+        let is_near_one = false
+        for i in 1..by.len() {
+            let (a, b) = (by[i - 1], by[i])
+            let (dx, dy) = (b.x - a.x, b.y - a.y)
+            let length = dx * dx + dy * dy
+            let t = if length > 0.0 { std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / length, 0.0, 1.0) } else { 0.0 }
+            if std.f64.abs(a.x + dx * t - p.x) + std.f64.abs(a.y + dy * t - p.y) <= slack {
+                is_near_one = true
+                break
+            }
+        }
+        if !is_near_one { return false }
+    }
+    true
+}
+
+/// Whether two paths look the same. Rust splits the same arc into two or three curves, as its angles come out a little different.
+fn is_same_path(a: str, b: str) -> bool {
+    if !a.starts_with("M ") || !b.starts_with("M ") { return false }
+    let (one, other) = (points_along(a), points_along(b))
+    is_covered(one, other, 0.2) && is_covered(other, one, 0.2)
+}
+
+fn geometry_json(g: Geometry) -> str {
+    let outlines: Vec<str> = []
+    for o in g.outlines {
+        let shade = match o.shade { .Normal => "normal", .None => "none", .Lighten => "lighten", .LightenLess => "lightenLess", .Darken => "darken", .DarkenLess => "darkenLess" }
+        outlines.push("[${path_json(o.path)},\"$shade\",${o.has_stroke}]")
+    }
+    let text = if g.text is .Some(own) { rect_json(own) } else { "null" }
+    "{\"outlines\":${joined(outlines)},\"text\":$text}"
+}
+
+test "every preset is the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("presets")?
+        let names = preset_names()
+        let wrong: Vec<str> = []
+        if names.len() != wanted.len() { wrong.push("${names.len()} presets, not ${wanted.len()}") }
+        let adjusts: Vec<Adjust> = []
+        let values: Vec<f64> = [30000.0, 21000.0, 36000.0, 17000.0, 42000.0, 23000.0, -12000.0, 61000.0, 9000.0]
+        for i in 0..values.len() { adjusts.push(Adjust { name: if i == 0 { "adj" } else { "adj$i" }, value: values[i] }) }
+        for name in names {
+            let wide = preset_shape(name, [], 200.0, 80.0) ?? Geometry {}
+            let tall = preset_shape(name, adjusts, 60.0, 150.0) ?? Geometry {}
+            compare_text(mut wrong, name, "[${geometry_json(wide)},${geometry_json(tall)}]", field(wanted, name), 0.06)
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "custom shapes are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("custom_shapes")?
+        let wrong: Vec<str> = []
+        for i in 0..wanted.len() {
+            let own = item(wanted, i)
+            let tree = xml_of(text_in(field(own, "source")))?
+            compare_text(mut wrong, "shape $i", geometry_json(custom_shape(root_of(tree), 120.0, 90.0)), field(own, "shape"), 0.06)
+        }
+        assert wrong == [] && wanted.len() == 5
+    }
+}
+
+test "number formats are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("number_formats")?
+        let (values, formats) = (field(wanted, "values"), field(wanted, "formats"))
+        let wrong: Vec<str> = []
+        for i in 0..formats.len() {
+            let code = text_in(field(item(formats, i), "code"))
+            for k in 0..values.len() {
+                let value = number_of(item(values, k))
+                let (made, own) = (format_number(value, code), text_in(item(field(item(formats, i), "made"), k)))
+                if made != own { wrong.push("$value as $code: $made, not $own") }
+            }
+        }
+        assert wrong == [] && formats.len() == 26 && values.len() == 15
+    }
+}
+
+test "new decks are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("designs")?
+        let wrong: Vec<str> = []
+        for design in DESIGNS {
+            let made = Deck.open(blank(design, "Plans & <ideas>", "2026-01-31T09:30:00Z")?.save()?)?
+            let own = field(wanted, design.name)
+            let names = made.package.names()
+            if field(wanted, DESIGNS[0].name).len() != names.len() { wrong.push("${design.name} has ${names.len()} parts") }
+            for name in names {
+                let text = made.package.text(name)?
+                if name == "docProps/core.xml" {
+                    // The time comes after that.
+                    let at = text.find("<dcterms:")?
+                    text = text[0..at].clone()
+                }
+                // Parts that are the same in all designs are only in the first.
+                let expected = if own.get_view(name) is .Some(v) { text_in(v) } else { text_in(field(field(wanted, DESIGNS[0].name), name)) }
+                let difference = office_fixtures.difference(text, expected)
+                if !difference.is_empty() { wrong.push("${design.name}, $name: $difference") }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

@@ -1,0 +1,385 @@
+namespace slide_files
+
+/// The size of slides that new decks are designed for, in points.
+pub const DESIGN_WIDTH: f64 = 960.0
+pub const DESIGN_HEIGHT: f64 = 540.0
+
+/// What a design has on its title slides.
+@derive(Copy, Eq, Show)
+pub enum Motif {
+    /// A narrow strip down the left edge.
+    Strip,
+    /// A large circle that runs off the corner.
+    Circle,
+    /// A short line at the top of the page.
+    Rule,
+}
+
+/// A design that new decks can have. See [[blank]].
+@derive(Eq, Show)
+pub struct Design {
+    pub name: str,
+    /// What it looks like, for whoever chooses one.
+    pub about: str,
+    /// In the order of [[COLOR_SLOTS]].
+    pub colors: [str; 12],
+    pub heading_font: str,
+    pub body_font: str,
+    /// Whether the text is light, on a dark page.
+    pub is_dark: bool,
+    /// The background and the text of title, section and closing slides.
+    pub ground: str,
+    pub ink: str,
+    pub motif: Motif,
+    pub motif_color: str,
+}
+
+pub const DESIGNS: [Design; 6] = [
+    Design {
+        name: "clean", about: "white with navy title slides and a blue accent",
+        colors: ["1B2430", "FFFFFF", "14304F", "F1F5F9", "2563EB", "0D9488", "D97706", "7C3AED", "DB2777", "64748B", "1D4ED8", "6D28D9"],
+        heading_font: "Arial", body_font: "Arial", is_dark: false, ground: "tx2", ink: "bg1", motif: .Strip, motif_color: "accent1",
+    },
+    Design {
+        name: "midnight", about: "dark navy pages with light text and bright accents",
+        colors: ["0B1220", "F4F7FB", "17223A", "C9D4E5", "38BDF8", "A78BFA", "34D399", "FBBF24", "F472B6", "94A3B8", "7DD3FC", "C4B5FD"],
+        heading_font: "Arial", body_font: "Arial", is_dark: true, ground: "bg1", ink: "tx1", motif: .Circle, motif_color: "bg2",
+    },
+    Design {
+        name: "editorial", about: "warm paper white, serif headings, and earthy accents",
+        colors: ["2B2622", "FFFDF8", "5B2A1E", "F3ECE0", "B4532A", "2F5D62", "B7862B", "7A4E6D", "6B7F3A", "8C8279", "9A3412", "7A4E6D"],
+        heading_font: "Georgia", body_font: "Arial", is_dark: false, ground: "bg2", ink: "tx1", motif: .Rule, motif_color: "accent1",
+    },
+    Design {
+        name: "forest", about: "white with deep green title slides and natural accents",
+        colors: ["1E2A24", "FFFFFF", "1F4D3A", "EEF4EF", "2E7D5B", "7C9A3E", "C98A1B", "3B7EA1", "B65C3A", "6F7F76", "1F6F8B", "6B5B95"],
+        heading_font: "Trebuchet MS", body_font: "Trebuchet MS", is_dark: false, ground: "tx2", ink: "bg1", motif: .Circle, motif_color: "accent1",
+    },
+    Design {
+        name: "vivid", about: "white with violet title slides and strong, colorful accents",
+        colors: ["18122B", "FFFFFF", "3B1E8F", "F4F1FF", "6D28D9", "DB2777", "EA580C", "0D9488", "2563EB", "71717A", "5B21B6", "BE185D"],
+        heading_font: "Arial", body_font: "Arial", is_dark: false, ground: "accent1", ink: "bg1", motif: .Circle, motif_color: "tx2",
+    },
+    Design {
+        name: "slate", about: "plain white and gray with one orange accent",
+        colors: ["111827", "FFFFFF", "374151", "F3F4F6", "C2410C", "374151", "9CA3AF", "0F766E", "A16207", "4B5563", "C2410C", "4B5563"],
+        heading_font: "Arial", body_font: "Arial", is_dark: false, ground: "bg2", ink: "tx1", motif: .Strip, motif_color: "accent1",
+    },
+]
+
+/// A rectangle in points: left, top, width and height.
+@derive(Copy)
+struct Box { x: f64, y: f64, w: f64, h: f64 }
+
+fn Box.at(x: f64, y: f64, w: f64, h: f64) -> Box { Box { x, y, w, h } }
+
+fn Box.xfrm(b: Box) -> str { "<a:xfrm><a:off x=\"${to_emu(b.x)}\" y=\"${to_emu(b.y)}\"/><a:ext cx=\"${to_emu(b.w)}\" cy=\"${to_emu(b.h)}\"/></a:xfrm>" }
+
+/// A placeholder on a master or layout.
+struct Slot {
+    name: str = "Text",
+    kind: str = "body",
+    index: u64 = 1,
+    /// None takes the place that the master has for it.
+    at: Option<Box> = .None,
+    anchor: str = "",
+    /// In points.
+    size: Option<u64> = .None,
+    bold: bool = false,
+    color: str = "",
+    heading_font: bool = false,
+    bullets: bool = false,
+    prompt: str = "Click to add text",
+}
+
+/// A fill in a color of the theme. `tx1/70` is 70 percent of the text color, for quieter text.
+fn fill_xml(color: str) -> str {
+    let (name, share) = (color.clone(), "")
+    if (color.find_byte_from(0) { b => b == '/' }) is .Some(at) {
+        name = color[..at].clone()
+        share = color[at + 1..].clone()
+    }
+    if share == "" { return "<a:solidFill><a:schemeClr val=\"$name\"/></a:solidFill>" }
+    "<a:solidFill><a:schemeClr val=\"$name\"><a:alpha val=\"${share}000\"/></a:schemeClr></a:solidFill>"
+}
+
+const NUMBER_FIELD: str = "<a:p><a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}\" type=\"slidenum\"><a:rPr lang=\"en-US\"/><a:t>‹#›</a:t></a:fld></a:p>"
+
+fn element_xml(tag: str, inner: str) -> str { if inner == "" { "<$tag/>" } else { "<$tag>$inner</$tag>" } }
+
+fn Slot.to_xml(s: Slot, id: u64) -> str {
+    let place = if s.at is .Some(b) { b.xfrm() } else { "" }
+    let index = if s.index > 0 { " idx=\"${s.index}\"" } else { "" }
+    let kind = if s.kind == "obj" { "" } else { " type=\"${s.kind}\"" }
+    let anchor = if s.anchor == "" { "" } else { " anchor=\"${s.anchor}\"" }
+    let run = if s.size is .Some(size) { " sz=\"${size * 100}\"" } else { "" }
+    if s.bold { run.push(" b=\"1\"") }
+    let inner = if s.color == "" { "" } else { fill_xml(s.color) }
+    if s.heading_font { inner.push("<a:latin typeface=\"+mj-lt\"/>") }
+    let look = if inner == "" { "<a:defRPr$run/>" } else { "<a:defRPr$run>$inner</a:defRPr>" }
+    let levels = ""
+    if (s.kind == "body" || s.kind == "subTitle") && !s.bullets {
+        for n in 1..=5 { levels.push("<a:lvl${n}pPr marL=\"0\" indent=\"0\"><a:buNone/>$look</a:lvl${n}pPr>") }
+    } else if run != "" || inner != "" { levels = "<a:lvl1pPr>$look</a:lvl1pPr>" }
+    let body = if s.kind == "sldNum" { NUMBER_FIELD.clone() }
+        else if s.kind == "dt" || s.kind == "ftr" { "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>" }
+        else { "<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>${s.prompt}</a:t></a:r></a:p>" }
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"${s.name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph$kind$index/></p:nvPr></p:nvSpPr>${element_xml("p:spPr", place)}<p:txBody><a:bodyPr$anchor><a:normAutofit/></a:bodyPr>${element_xml("a:lstStyle", levels)}$body</p:txBody></p:sp>"
+}
+
+/// The id of what a design adds to a layout.
+const ORNAMENT_ID: u64 = 90
+
+/// A plain shape that belongs to the design.
+fn plain_ornament(kind: str, place: Box, color: str) -> str {
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$ORNAMENT_ID\" name=\"Ornament $ORNAMENT_ID\"/><p:cNvSpPr/><p:nvPr userDrawn=\"1\"/></p:nvSpPr><p:spPr>${place.xfrm()}<a:prstGeom prst=\"$kind\"><a:avLst/></a:prstGeom>${fill_xml(color)}<a:ln><a:noFill/></a:ln></p:spPr></p:sp>"
+}
+
+fn Design.ornament(d: Design) -> str {
+    match d.motif {
+        .Strip => plain_ornament("rect", Box.at(0.0, 0.0, 20.0, DESIGN_HEIGHT), d.motif_color)
+        // The circle stays inside the page, so that nothing sticks out of a picture of the slide.
+        .Circle => plain_ornament("ellipse", Box.at(DESIGN_WIDTH - 330.0, DESIGN_HEIGHT - 300.0, 420.0, 420.0), "${d.motif_color}/55")
+        .Rule => plain_ornament("rect", Box.at(79.0, 72.0, 96.0, 6.0), d.motif_color)
+    }
+}
+
+fn quote_mark() -> str {
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"$ORNAMENT_ID\" name=\"Quote mark\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr userDrawn=\"1\"/></p:nvSpPr><p:spPr>${Box.at(50.0, 196.0, 70.0, 120.0).xfrm()}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\" sz=\"14000\">${fill_xml("accent1")}<a:latin typeface=\"Georgia\"/></a:rPr><a:t>“</a:t></a:r></a:p></p:txBody></p:sp>"
+}
+
+/// What the slides of a layout are for.
+@derive(Copy, Eq)
+enum LayoutUse {
+    /// Titles, sections and the end, which have a background of their own and no footers.
+    Opening,
+    /// Content with footers.
+    Content,
+    /// Content that covers the place of the footers.
+    FullPage,
+}
+
+struct LayoutDesign {
+    name: str,
+    /// The role that PowerPoint knows, or nothing when there is none.
+    kind: str = "",
+    purpose: LayoutUse = .Content,
+    slots: Vec<Slot> = [],
+    /// Shapes before the placeholders.
+    extra: str = "",
+}
+
+const LEFT: f64 = 54.0
+const TOP: f64 = 118.0
+const TALL: f64 = 364.0
+/// The width of one of two columns, and where the second one starts.
+const HALF: f64 = 414.0
+const RIGHT: f64 = 492.0
+const WIDE: f64 = 852.0
+const COLUMN: f64 = 268.0
+
+fn title_slot() -> Slot { Slot { name: "Title", kind: "title", index: 0, prompt: "Click to add title" } }
+
+fn content_slot(index: u64, at: Box) -> Slot { Slot { name: "Content", kind: "obj", index, at: .Some(at) } }
+
+fn heading_slot(index: u64, at: Box) -> Slot {
+    Slot { name: "Heading", index, at: .Some(at), anchor: "b", size: .Some(18), bold: true, color: "accent1", prompt: "Heading" }
+}
+
+/// The title of a slide with a background of its own.
+fn Design.opening(d: Design, at: Box, size: u64) -> Slot {
+    Slot { name: "Title", kind: "title", index: 0, at: .Some(at), anchor: "b", size: .Some(size), color: d.ink.clone(), prompt: "Click to add title" }
+}
+
+/// Text below that title.
+fn Design.quiet(d: Design, at: Box, size: u64) -> Slot { Slot { at: .Some(at), size: .Some(size), color: if d.ink == "bg1" { "bg1/85" } else { "tx1/75" } } }
+
+fn three_columns() -> Vec<Slot> {
+    let out: Vec<Slot> = [title_slot()]
+    for i in 0..3 {
+        let x = LEFT + i.to_f64() * (COLUMN + 24.0)
+        let index = 10 + i * 2
+        out.push(heading_slot(index, Box.at(x, TOP, COLUMN, 32.0)))
+        let content = content_slot(index + 1, Box.at(x, TOP + 38.0, COLUMN, TALL - 38.0))
+        content.size = .Some(16)
+        out.push(move content)
+    }
+    out
+}
+
+fn Design.layouts(d: Design) -> Vec<LayoutDesign> {
+    let deck_title = d.opening(Box.at(72.0, 150.0, 720.0, 150.0), 44)
+    deck_title.kind = "ctrTitle"
+    let subtitle = d.quiet(Box.at(72.0, 312.0, 720.0, 80.0), 20)
+    subtitle.name = "Subtitle"
+    subtitle.kind = "subTitle"
+    subtitle.prompt = "Click to add subtitle"
+    let picture_title = title_slot()
+    picture_title.at = .Some(Box.at(LEFT, 96.0, 400.0, 120.0))
+    [
+        LayoutDesign { name: "Title Slide", kind: "title", purpose: .Opening, slots: [deck_title, subtitle], extra: d.ornament() },
+        LayoutDesign { name: "Title and Content", kind: "obj", slots: [title_slot(), content_slot(1, Box.at(LEFT, TOP, WIDE, TALL))] },
+        LayoutDesign {
+            name: "Section Header", kind: "secHead", purpose: .Opening, extra: d.ornament(),
+            slots: [d.opening(Box.at(72.0, 170.0, 760.0, 130.0), 38), d.quiet(Box.at(72.0, 312.0, 700.0, 90.0), 18)],
+        },
+        LayoutDesign {
+            name: "Two Content", kind: "twoObj",
+            slots: [title_slot(), content_slot(1, Box.at(LEFT, TOP, HALF, TALL)), content_slot(2, Box.at(RIGHT, TOP, HALF, TALL))],
+        },
+        LayoutDesign {
+            name: "Comparison", kind: "twoTxTwoObj",
+            slots: [
+                title_slot(), heading_slot(1, Box.at(LEFT, TOP, HALF, 32.0)), content_slot(2, Box.at(LEFT, TOP + 38.0, HALF, TALL - 38.0)),
+                heading_slot(3, Box.at(RIGHT, TOP, HALF, 32.0)), content_slot(4, Box.at(RIGHT, TOP + 38.0, HALF, TALL - 38.0)),
+            ],
+        },
+        LayoutDesign { name: "Three Columns", slots: three_columns() },
+        LayoutDesign { name: "Title Only", kind: "titleOnly", slots: [title_slot()] },
+        LayoutDesign {
+            name: "Picture with Caption", kind: "picTx", purpose: .FullPage,
+            slots: [
+                picture_title,
+                Slot { name: "Picture", kind: "pic", index: 13, at: .Some(Box.at(500.0, 0.0, 460.0, DESIGN_HEIGHT)), prompt: "Click to add a picture" },
+                Slot { at: .Some(Box.at(LEFT, 228.0, 400.0, 250.0)), size: .Some(18), bullets: true },
+            ],
+        },
+        LayoutDesign {
+            name: "Content with Notes",
+            slots: [
+                title_slot(), content_slot(1, Box.at(LEFT, TOP, 572.0, TALL)),
+                Slot { index: 2, at: .Some(Box.at(650.0, TOP, 256.0, TALL)), size: .Some(16), anchor: "ctr" },
+            ],
+        },
+        LayoutDesign {
+            name: "Big Number",
+            slots: [
+                title_slot(),
+                Slot {
+                    name: "Number", index: 10, at: .Some(Box.at(LEFT, 140.0, WIDE, 170.0)), anchor: "b", size: .Some(120), bold: true,
+                    color: "accent1", heading_font: true, prompt: "00%",
+                },
+                Slot { index: 11, at: .Some(Box.at(LEFT, 318.0, 700.0, 130.0)), size: .Some(22), prompt: "What the number means" },
+            ],
+        },
+        LayoutDesign {
+            name: "Quote", extra: quote_mark(),
+            slots: [
+                Slot { name: "Quote", index: 10, at: .Some(Box.at(120.0, 130.0, 720.0, 220.0)), anchor: "b", size: .Some(32), heading_font: true, prompt: "Quote" },
+                Slot { name: "Source", index: 11, at: .Some(Box.at(120.0, 362.0, 720.0, 50.0)), size: .Some(16), bold: true, color: "accent1", prompt: "Name, role" },
+            ],
+        },
+        LayoutDesign {
+            name: "Closing", purpose: .Opening, extra: d.ornament(),
+            slots: [d.opening(Box.at(72.0, 170.0, 760.0, 130.0), 44), d.quiet(Box.at(72.0, 312.0, 700.0, 110.0), 18)],
+        },
+        LayoutDesign { name: "Blank", kind: "blank" },
+    ]
+}
+
+fn LayoutDesign.to_xml(l: LayoutDesign, d: Design) -> str {
+    let shapes = l.extra.clone()
+    for i in 0..l.slots.len() { shapes.push(l.slots[i].to_xml(i + 2)) }
+    if l.purpose == .Content {
+        shapes.push(Slot { name: "Date", kind: "dt", index: 20 }.to_xml(30))
+        shapes.push(Slot { name: "Footer", kind: "ftr", index: 21 }.to_xml(31))
+        shapes.push(Slot { name: "Slide Number", kind: "sldNum", index: 22 }.to_xml(32))
+    }
+    let background = if l.purpose == .Opening { "<p:bg><p:bgPr>${fill_xml(d.ground)}<a:effectLst/></p:bgPr></p:bg>" } else { "" }
+    let kind = if l.kind == "" { " preserve=\"1\" userDrawn=\"1\"" } else { " type=\"${l.kind}\" preserve=\"1\"" }
+    "<p:sldLayout $XMLNS$kind><p:cSld name=\"${l.name}\">$background<p:spTree>$TREE_HEAD$shapes</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>"
+}
+
+fn font_xml(tag: str, name: str) -> str { "<a:$tag><a:latin typeface=\"$name\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:$tag>" }
+
+const SAME_FILL: str = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+
+fn outline_xml(width: u64) -> str { "<a:ln w=\"$width\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\">$SAME_FILL<a:prstDash val=\"solid\"/></a:ln>" }
+
+/// A theme with flat fills and no effects.
+pub fn theme_xml(name: str, colors: [str; 12], heading_font: str, body_font: str) -> str {
+    let (own, heading, body) = (office_files.escape_attribute(name, .Slide), office_files.escape_attribute(heading_font, .Slide), office_files.escape_attribute(body_font, .Slide))
+    let scheme = ""
+    for i in 0..COLOR_SLOTS.len() {
+        let slot = COLOR_SLOTS[i]
+        scheme.push("<a:$slot><a:srgbClr val=\"${office_files.escape_attribute(colors[i], .Slide)}\"/></a:$slot>")
+    }
+    let fills = "$SAME_FILL$SAME_FILL$SAME_FILL"
+    let lines = "${outline_xml(6350)}${outline_xml(12700)}${outline_xml(19050)}"
+    let effect = "<a:effectStyle><a:effectLst/></a:effectStyle>"
+    "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"$own\"><a:themeElements><a:clrScheme name=\"$own\">$scheme</a:clrScheme><a:fontScheme name=\"$own\">${font_xml("majorFont", heading)}${font_xml("minorFont", body)}</a:fontScheme><a:fmtScheme name=\"$own\"><a:fillStyleLst>$fills</a:fillStyleLst><a:lnStyleLst>$lines</a:lnStyleLst><a:effectStyleLst>$effect$effect$effect</a:effectStyleLst><a:bgFillStyleLst>$fills</a:bgFillStyleLst></a:fmtScheme></a:themeElements><a:objectDefaults/><a:extraClrSchemeLst/></a:theme>"
+}
+
+/// Text in the heading font (`mj`) or in that for everything else (`mn`), bold when it's a heading.
+fn run_xml(size: u64, font: str) -> str {
+    "<a:defRPr sz=\"${size * 100}\" b=\"${if font == "mj" { "1" } else { "0" }}\" kern=\"1200\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+$font-lt\"/><a:ea typeface=\"+$font-ea\"/><a:cs typeface=\"+$font-cs\"/></a:defRPr>"
+}
+
+const LEVEL_ATTRIBUTES: str = "algn=\"l\" defTabSz=\"914400\" rtl=\"0\" eaLnBrk=\"1\" latinLnBrk=\"0\" hangingPunct=\"1\""
+
+/// Levels for text outside of placeholders.
+fn plain_levels() -> str {
+    let out = ""
+    for n in 1..=9 { out.push("<a:lvl${n}pPr marL=\"${(n - 1) * 457200}\" $LEVEL_ATTRIBUTES>${run_xml(18, "mn")}</a:lvl${n}pPr>") }
+    out
+}
+
+fn text_styles() -> str {
+    let body = ""
+    for i in 0..9 {
+        let size = if i < 3 { 20 - i * 2 } else { 14 }
+        let before = if i == 0 { "1000" } else { "500" }
+        body.push("<a:lvl${i + 1}pPr marL=\"${to_emu(18.0 + 20.0 * i.to_f64())}\" indent=\"-228600\" $LEVEL_ATTRIBUTES><a:lnSpc><a:spcPct val=\"100000\"/></a:lnSpc><a:spcBef><a:spcPts val=\"$before\"/></a:spcBef><a:buClr><a:schemeClr val=\"accent1\"/></a:buClr><a:buFont typeface=\"Arial\"/><a:buChar char=\"•\"/>${run_xml(size, "mn")}</a:lvl${i + 1}pPr>")
+    }
+    "<p:txStyles><p:titleStyle><a:lvl1pPr $LEVEL_ATTRIBUTES><a:lnSpc><a:spcPct val=\"95000\"/></a:lnSpc><a:spcBef><a:spcPct val=\"0\"/></a:spcBef><a:buNone/>${run_xml(30, "mj")}</a:lvl1pPr></p:titleStyle><p:bodyStyle>$body</p:bodyStyle><p:otherStyle>${plain_levels()}</p:otherStyle></p:txStyles>"
+}
+
+fn footer_slot(name: str, kind: str, index: u64, at: Box) -> str {
+    Slot { name: name.clone(), kind: kind.clone(), index, at: .Some(at), anchor: "ctr", size: .Some(10), color: "tx1/65" }.to_xml(index + 2)
+}
+
+const LIGHT_MAP: str = "bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\""
+const DARK_MAP: str = "bg1=\"dk1\" tx1=\"lt1\" bg2=\"dk2\" tx2=\"lt2\""
+
+fn Design.master_xml(d: Design, layout_count: u64) -> str {
+    let shapes = Slot { name: "Title", kind: "title", index: 0, at: .Some(Box.at(LEFT, 30.0, WIDE, 72.0)), anchor: "b", prompt: "Click to edit the title style" }.to_xml(2)
+    shapes.push(Slot { at: .Some(Box.at(LEFT, TOP, WIDE, TALL)), bullets: true, prompt: "Click to edit the text styles" }.to_xml(3))
+    shapes.push(footer_slot("Date", "dt", 2, Box.at(560.0, 500.0, 200.0, 24.0)))
+    shapes.push(footer_slot("Footer", "ftr", 3, Box.at(LEFT, 500.0, 480.0, 24.0)))
+    // Numbers line up with the right edge of the content.
+    shapes.push(footer_slot("Slide Number", "sldNum", 4, Box.at(806.0, 500.0, 100.0, 24.0)).replace("<a:lvl1pPr>", "<a:lvl1pPr algn=\"r\">"))
+    let ids = ""
+    for i in 0..layout_count { ids.push("<p:sldLayoutId id=\"${2147483649 + i}\" r:id=\"rId${i + 1}\"/>") }
+    let map = if d.is_dark { DARK_MAP } else { LIGHT_MAP }
+    "<p:sldMaster $XMLNS><p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>$TREE_HEAD$shapes</p:spTree></p:cSld><p:clrMap $map accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:sldLayoutIdLst>$ids</p:sldLayoutIdLst>${text_styles()}</p:sldMaster>"
+}
+
+const PRESENTATION_TYPES: str = "application/vnd.openxmlformats-officedocument.presentationml"
+const CORE_PROPERTIES: str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+
+const THEME_PART: str = "ppt/theme/theme1.xml"
+const MASTER_PART: str = "ppt/slideMasters/slideMaster1.xml"
+const MAIN_PART: str = "ppt/presentation.xml"
+
+/// A deck without slides in this design. `now` is the time that it's made, such as `2026-01-31T09:30:00Z`.
+pub fn blank(design: Design, title: str, now: str) -> Deck fails { office_files.Error } {
+    let p = office_files.Package.empty(.Slide)
+    part_with(mut p, THEME_PART, THEME_TYPE, theme_xml(design.name, design.colors, design.heading_font, design.body_font))?
+    let layouts = design.layouts()
+    part_with(mut p, MASTER_PART, "$PRESENTATION_TYPES.slideMaster+xml", design.master_xml(layouts.len()))?
+    for i in 0..layouts.len() {
+        let part = "ppt/slideLayouts/slideLayout${i + 1}.xml"
+        part_with(mut p, part, "$PRESENTATION_TYPES.slideLayout+xml", layouts[i].to_xml(design))?
+        let _ = p.relate(part, "slideMaster", .Part(MASTER_PART.clone()))?
+        let _ = p.relate(MASTER_PART, "slideLayout", .Part(move part))?
+    }
+    let _ = p.relate(MASTER_PART, "theme", .Part(THEME_PART.clone()))?
+    part_with(mut p, MAIN_PART, "$PRESENTATION_TYPES.presentation.main+xml", "<p:presentation $XMLNS saveSubsetFonts=\"1\"><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst/><p:sldSz cx=\"${to_emu(DESIGN_WIDTH)}\" cy=\"${to_emu(DESIGN_HEIGHT)}\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/><p:defaultTextStyle>${plain_levels()}</p:defaultTextStyle></p:presentation>")?
+    let _ = p.relate(MAIN_PART, "slideMaster", .Part(MASTER_PART.clone()))?
+    let _ = p.relate(MAIN_PART, "theme", .Part(THEME_PART.clone()))?
+    let _ = p.relate("", "officeDocument", .Part(MAIN_PART.clone()))?
+    let (name, time) = (office_files.escape(title, .Slide), office_files.escape(now, .Slide))
+    part_with(mut p, "docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><dc:title>$name</dc:title><dcterms:created xsi:type=\"dcterms:W3CDTF\">$time</dcterms:created><dcterms:modified xsi:type=\"dcterms:W3CDTF\">$time</dcterms:modified></cp:coreProperties>")?
+    let _ = p.relate("", CORE_PROPERTIES, .Part("docProps/core.xml"))?
+    Deck.of(move p)?
+}

@@ -1,0 +1,105 @@
+namespace slide_files
+
+/// What comes up while a deck is read: remarks for people about what can't be shown as it is in the file.
+@derive(Eq, Show)
+pub struct Remarks {
+    pub all: Vec<str> = [],
+    /// The slides in their order, once a link needed them.
+    priv slides: Option<Vec<SlideRef>> = .None,
+}
+
+pub fn Remarks.new() -> Remarks { Remarks {} }
+
+const MAX_REMARKS: u64 = 40
+
+/// Adds a remark, once.
+pub fn Remarks.add(mut r: Remarks, text: str) {
+    if r.all.len() < MAX_REMARKS && !r.all.contains(text) { r.all.push(text.clone()) }
+}
+
+/// What reading one part of a deck needs: the deck, the slide with its colors and fonts, and where the ids in this part lead.
+///
+/// It borrows the deck, so nothing changes while one is in use. Who draws puts it into a context of its own.
+pub struct Reading {
+    pub deck: view Deck,
+    pub chain: view Chain,
+    /// The part whose relations apply.
+    pub part: str,
+    pub links: Links,
+}
+
+/// Reads the slide of a chain.
+pub fn Reading.of(deck: Deck, chain: Chain) -> Reading { Reading.of_part(deck, chain, chain.slide.part) }
+
+/// Reads another part that shows on the slide, such as its layout or a chart.
+pub fn Reading.of_part(deck: Deck, chain: Chain, part: str) -> Reading {
+    Reading { deck, chain, part: part.clone(), links: Links.of(deck.package, part) }
+}
+
+/// The same slide in another of its parts.
+pub fn Reading.at(r: Reading, part: str) -> Reading { Reading.of_part(r.deck, r.chain, part) }
+
+/// The tree of a part that the chain has open: the slide, what it inherits from, or a chart or diagram on it.
+pub fn Reading.tree_of(r: Reading, part: str) -> Option<Element> {
+    for i in 0..r.chain.inner.len() {
+        if r.chain.inner[i].part == part { return .Some(root_of(r.deck.package.trees[r.chain.inner[i].tree])) }
+    }
+    .None
+}
+
+/// Entry `index`, from 1, of a list of styles in the theme.
+fn Reading.theme_style(r: Reading, list: str, index: u64) -> Option<Element> {
+    let .Some(place) = r.chain.theme else { return .None }
+    if index == 0 { return .None }
+    let root = root_of(r.deck.package.trees[place])
+    let base = root.child("themeElements") ?? root
+    let next = base.child("fmtScheme")?.child(list)?.first()
+    let at: u64 = 1
+    while next is .Some(e) {
+        if at == index { return next }
+        at += 1
+        next = e.next()
+    }
+    .None
+}
+
+/// The fill of the theme that a `fillRef` or `bgRef` names. Those for backgrounds start at 1001.
+pub fn Reading.theme_fill(r: Reading, index: u64) -> Option<Element> {
+    if index > 1000 { r.theme_style("bgFillStyleLst", index - 1000) } else { r.theme_style("fillStyleLst", index) }
+}
+
+/// The line of the theme that a `lnRef` names.
+pub fn Reading.theme_line(r: Reading, index: u64) -> Option<Element> { r.theme_style("lnStyleLst", index) }
+
+/// The `effectLst` of the theme that an `effectRef` names.
+pub fn Reading.theme_effects(r: Reading, index: u64) -> Option<Element> { r.theme_style("effectStyleLst", index)?.child("effectLst") }
+
+/// The color in an element, when no style gives one for `phClr`.
+pub fn Reading.color_in(r: Reading, parent: Element) -> Option<drawing.Color> { r.chain.scheme.child_color(parent, .None) }
+
+const SHOW_JUMP: str = "ppaction://hlinkshowjump?jump="
+
+/// Where a `hlinkClick` leads: a web address, or `#` and the part of a slide.
+pub fn Reading.link(r: Reading, mut notes: Remarks, click: Element) -> Option<str> {
+    let action = click.attr("action") ?? ""
+    if action.starts_with(SHOW_JUMP) { return r.show_jump(mut notes, action[SHOW_JUMP.len()..]) }
+    let id = click.rel_id("id")?
+    let .Some(link) = r.links.get(id) else { return .None }
+    if link.is_external { return .Some(link.target.clone()) }
+    if !link.is("slide") || link.path == "" { return .None }
+    .Some("#${link.path}")
+}
+
+fn Reading.show_jump(r: Reading, mut notes: Remarks, jump: str) -> Option<str> {
+    if notes.slides.is_none() { notes.slides = .Some(r.deck.slides() catch { office_files.Error { .. } => [] }) }
+    let .Some(slides) = notes.slides else { return .None }
+    let own = slides.find_index { s => s.part == r.part }?
+    let to: u64 = match jump {
+        "firstslide" => 0
+        "previousslide" => if own == 0 { return .None } else { own - 1 }
+        "nextslide" => own + 1
+        "lastslide" => slides.len() - 1
+        _ => return .None
+    }
+    if to < slides.len() { .Some("#${slides[to].part}") } else { .None }
+}

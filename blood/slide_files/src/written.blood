@@ -1,0 +1,15 @@
+namespace slide_files
+
+pub const THEME_TYPE: str = "application/vnd.openxmlformats-officedocument.theme+xml"
+
+/// The namespaces of a slide, a layout or a master.
+pub const XMLNS: str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\""
+
+/// What every list of shapes starts with.
+pub const TREE_HEAD: str = "<p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+
+/// Adds a part from XML, without the line that says that it's XML.
+pub fn part_with(mut p: office_files.Package, part: str, mime_type: str, source: str) fails { office_files.Error } {
+    let _ = p.set_xml(part, office_files.Xml.parse("${office_files.XML_START}$source", .Slide)?)?
+    p.set_type(part, mime_type)?
+}

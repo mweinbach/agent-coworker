@@ -1,5 +1,29 @@
 /// `slide_files`: presentations as they are in a file: slides, layouts, themes, shapes and text, before anything is drawn.
 ///
+/// - [[Deck]] is an open presentation: its slides, layouts, size and notes. [[blank]] makes a new one from a [[Design]].
+/// - [[Deck.chain]] opens a slide with its layout, master and theme. A [[Chain]] is plain data and borrows nothing.
+/// - [[Reading]] borrows a deck and a chain, and is what all functions that read shapes take, with [[Remarks]] for what
+///   people should know. Whoever draws puts both into its own context.
+/// - [[Element]] is an element of a part: a tree and a number.
+/// - [[shapes_in]], [[ShapeLook]], [[Frame]], [[Table]] and [[Chart]] read what is on a slide, [[text_settings]],
+///   [[read_runs]] and [[ListCounter]] its text, and [[Paint]] and [[Line]] fills and lines. Lengths are points.
+/// - [[preset_shape]] and [[custom_shape]] are the outlines of shapes. A preset is read when it is used.
+///
+/// To change a deck, change the trees in `deck.package`, and make a new [[Reading]]. To undo, keep a [[Deck.version]].
+/// Neither copies the deck: only the parts that change cost anything.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Undo uses the versions of the package. Rust shares the trees of slides between copies of a deck.
+/// - Numbers are `f64`. Rust has `f32`, so a place can differ by about a millionth of its size.
+/// - Fills with pictures name the part and say how it is cropped and colored. The one who draws decodes it. A picture that
+///   isn't in the file counts as missing here, and not later.
+/// - A picture in the fill of a layout or master is found by the relations of that layout or master. Rust asks the slide.
+/// - Table styles come from the part that the presentation names, or `ppt/tableStyles.xml`, as they were when it was
+///   opened. Rust takes any part whose name ends so.
+/// - There are limits on what a file can ask for: the cells and lines of a table, the values, table and stacks of a chart,
+///   the changes of a picture's colors, the steps of a path, and the shadows of a shape.
+/// - Lengths in groups stay below a billion points, and numbers that are infinite or not numbers are ignored.
+/// - An arc of a quarter turn is always two curves. In Rust it is two or three, by rounding.
+/// - Formats of numbers show at most 18 decimals.
+/// - [[blank]] gets the time from its caller, and [[theme_xml]] escapes the names itself.
 namespace slide_files

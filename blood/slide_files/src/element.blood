@@ -1,0 +1,98 @@
+namespace slide_files
+
+/// An element of an open part, together with the tree it is in. It is a place in that tree and not a copy, so it costs no more
+/// than two numbers. The tree can't change while one is in use.
+///
+/// Names of elements have no prefix here, as everywhere in a presentation: `sp`, not `p:sp`.
+@derive(Copy)
+pub struct Element { pub tree: view office_files.Xml, pub id: office_files.NodeId }
+
+/// The top element of a tree.
+pub fn root_of(tree: office_files.Xml) -> Element { Element { tree, id: tree.root() } }
+
+pub fn Element.is(e: Element, tag: str) -> bool { e.tree.is(e.id, tag) }
+
+/// The name without its prefix.
+pub fn Element.local(e: Element) -> view str { e.tree.local(e.id) }
+
+pub fn Element.child(e: Element, tag: str) -> Option<Element> {
+    .Some(Element { tree: e.tree, id: e.tree.child(e.id, tag)? })
+}
+
+pub fn Element.path(e: Element, tags: [str]) -> Option<Element> {
+    .Some(Element { tree: e.tree, id: e.tree.path(e.id, tags)? })
+}
+
+/// The first element in this one. With [[Element.next]] it goes through them without a list.
+pub fn Element.first(e: Element) -> Option<Element> {
+    .Some(Element { tree: e.tree, id: e.tree.first_element(e.id)? })
+}
+
+/// The element after this one in the same parent.
+pub fn Element.next(e: Element) -> Option<Element> {
+    .Some(Element { tree: e.tree, id: e.tree.next_element(e.id)? })
+}
+
+pub fn Element.parent(e: Element) -> Option<Element> {
+    .Some(Element { tree: e.tree, id: e.tree.parent(e.id)? })
+}
+
+pub fn Element.elements(e: Element) -> Vec<Element> {
+    let all: Vec<Element> = []
+    let next = e.first()
+    while next is .Some(one) {
+        all.push(one)
+        next = one.next()
+    }
+    all
+}
+
+/// The elements directly in this one that have a name.
+pub fn Element.all(e: Element, tag: str) -> Vec<Element> {
+    let all: Vec<Element> = []
+    let next = e.first()
+    while next is .Some(one) {
+        if one.is(tag) { all.push(one) }
+        next = one.next()
+    }
+    all
+}
+
+/// The first element with this name, which may be this one or anywhere in it.
+pub fn Element.find(e: Element, tag: str) -> Option<Element> {
+    if e.is(tag) { return .Some(e) }
+    .Some(Element { tree: e.tree, id: e.tree.find(e.id, tag)? })
+}
+
+pub fn Element.is_empty(e: Element) -> bool { e.tree.first_element(e.id).is_none() }
+
+/// An attribute without a prefix.
+pub fn Element.attr(e: Element, name: str) -> Option<str> { e.tree.attr(e.id, name) }
+
+pub fn Element.attr_is(e: Element, name: str, value: str) -> bool { e.tree.attr_is(e.id, name, value) }
+
+pub fn Element.has(e: Element, name: str) -> bool { e.tree.has_attr(e.id, name) }
+
+/// An attribute that names a relation, such as `r:id`.
+pub fn Element.rel_id(e: Element, name: str) -> Option<str> { e.tree.rel_id(e.id, name) }
+
+/// A finite number in an attribute.
+pub fn Element.number(e: Element, name: str) -> Option<f64> { number_in(e.attr(name)?) }
+
+/// A whole number from 0 up in an attribute.
+pub fn Element.whole(e: Element, name: str) -> Option<u64> { whole_in(e.attr(name)?) }
+
+/// An on/off attribute.
+pub fn Element.flag(e: Element, name: str) -> Option<bool> { e.tree.flag(e.id, name) }
+
+/// The attribute `val` of a child, which is how most settings are stored.
+pub fn Element.val(e: Element, tag: str) -> Option<str> { e.child(tag)?.attr("val") }
+
+/// Whether a child is there and doesn't say that it is off.
+pub fn Element.is_on(e: Element, tag: str) -> bool {
+    let .Some(child) = e.child(tag) else { return false }
+    (child.flag("val") ?? true)
+}
+
+/// All text in this element.
+pub fn Element.text(e: Element) -> str { e.tree.all_text(e.id) }

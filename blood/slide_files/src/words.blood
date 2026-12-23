@@ -1,0 +1,168 @@
+namespace slide_files
+
+/// A row and a column of a table, from 0.
+@derive(Copy, Eq, Hash, Show)
+pub struct CellPlace { pub row: u64, pub column: u64 }
+
+/// Names the words of a shape, or of one cell of a table.
+@derive(Eq, Show)
+pub struct WordsOf {
+    pub shape: str,
+    pub cell: Option<CellPlace> = .None,
+    /// Leaves the words out of the drawing, for when an editor shows them itself.
+    pub hide: bool = false,
+}
+
+/// How characters look to an editor, with everything they inherit.
+@derive(Eq, Show)
+pub struct Look {
+    /// In points, before the text shrinks to its shape.
+    pub size: f64,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub color: drawing.Color,
+    pub font: str,
+}
+
+/// Bytes of a text, without the one at `to`.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+pub fn Span.is_empty(s: Span) -> bool { s.from >= s.to }
+
+pub fn Span.contains(s: Span, at: u64) -> bool { at >= s.from && at < s.to }
+
+@derive(Eq, Show)
+pub struct ParagraphLook {
+    /// Without the line break that ends the paragraph.
+    pub span: Span,
+    pub align: Align,
+    /// From 1, as people count.
+    pub level: u64,
+    pub has_bullet: bool,
+    pub is_numbered: bool,
+    /// The look of text that is typed into the paragraph while it's empty.
+    pub look: Look,
+}
+
+@derive(Eq, Show)
+pub struct RunLook { pub span: Span, pub look: Look }
+
+/// What the words of a shape look like where they are, for editing them in place.
+@derive(Eq, Show)
+pub struct Words {
+    /// `\n` separates paragraphs, and lines in them.
+    pub text: str,
+    pub runs: Vec<RunLook>,
+    /// At least one.
+    pub paragraphs: Vec<ParagraphLook>,
+    /// The room for the words on the slide, before the rotation of the shape.
+    pub area: drawing.Rect,
+    pub anchor: Anchor,
+    /// How far the text is shrunk to fit.
+    pub scale: f64,
+    /// The height of a line of the first paragraph, as a share of the size of the text.
+    pub line: f64,
+}
+
+/// The text of a child of a paragraph that stands for text.
+pub fn piece_text(e: Element) -> Option<str> {
+    if e.is("br") { return .Some("\n") }
+    if e.is("r") || e.is("fld") { return .Some(run_text(e).replace("\n", " ")) }
+    .None
+}
+
+fn look_of(scheme: Scheme, run: RunProps) -> Look {
+    let style = run.style(scheme, 1.0)
+    Look {
+        size: run.size, bold: style.bold, italic: style.italic, underline: style.underline, strike: style.strike, color: style.color,
+        font: style.family,
+    }
+}
+
+/// Reads a text body that gets `area` of the slide, with the insets in it.
+pub fn Words.read(r: Reading, mut notes: Remarks, body: Option<Element>, settings: TextSettings, area: drawing.Rect) -> Words {
+    let words = Words {
+        text: "", runs: [], paragraphs: [],
+        area: drawing.Rect.new(
+            area.x + settings.body.left, area.y + settings.body.top,
+            std.f64.max(area.w - settings.body.left - settings.body.right, 1.0),
+            std.f64.max(area.h - settings.body.top - settings.body.bottom, 1.0),
+        ),
+        anchor: if body.is_some() { settings.body.anchor } else { .Middle },
+        scale: settings.body.font_scale, line: 1.2,
+    }
+    if body is .Some(own) { for paragraph in own.all("p") { words.add(r, mut notes, settings.levels, paragraph) } }
+    words.line = std.f64.clamp(words.line, 0.8, 4.0)
+    if words.paragraphs.is_empty() {
+        // Text that is added to a plain shape starts out in the middle.
+        words.paragraphs.push(ParagraphLook {
+            span: Span { from: 0, to: 0 }, align: .Center, level: 1, has_bullet: false, is_numbered: false,
+            look: look_of(r.chain.scheme, settings.levels.all[0].run),
+        })
+    }
+    words
+}
+
+fn Words.add(mut w: Words, r: Reading, mut notes: Remarks, levels: Levels, paragraph: Element) {
+    let props = paragraph_props(r, mut notes, levels, paragraph)
+    if w.paragraphs.is_empty() {
+        w.line = match props.line { .Percent(share) => share * 1.2, .Points(points) => points / std.f64.max(props.run.size, 1.0) }
+    } else {
+        w.text.push("\n")
+    }
+    let from = w.text.len()
+    let next = paragraph.first()
+    while next is .Some(e) {
+        if piece_text(e) is .Some(piece) {
+            let run = props.run.clone()
+            if e.child("rPr") is .Some(own) { run.apply(r, mut notes, own) }
+            w.add_piece(piece, look_of(r.chain.scheme, run))
+        }
+        next = e.next()
+    }
+    let end = props.run.clone()
+    if paragraph.child("endParaRPr") is .Some(own) { end.apply(r, mut notes, own) }
+    w.paragraphs.push(ParagraphLook {
+        span: Span { from, to: w.text.len() }, align: props.align, level: level_of(paragraph) + 1,
+        has_bullet: !(props.bullet is .None), is_numbered: props.bullet is .Auto(_), look: look_of(r.chain.scheme, end),
+    })
+}
+
+/// Adds text, to the last run when that looks the same.
+fn Words.add_piece(mut w: Words, piece: str, move look: Look) {
+    let from = w.text.len()
+    w.text.push(piece)
+    let to = w.text.len()
+    let count = w.runs.len()
+    if count > 0 && w.runs[count - 1].span.to == from && w.runs[count - 1].look == look {
+        w.runs[count - 1].span.to = to
+        return
+    }
+    w.runs.push(RunLook { span: Span { from, to }, look })
+}
+
+/// The look of the first character in a span, or of what is typed where an empty one is.
+pub fn Words.look_at(w: Words, span: Span) -> Look {
+    let at = span.from
+    let own = w.paragraphs.len() - 1
+    for i in 0..w.paragraphs.len() {
+        if at <= w.paragraphs[i].span.to {
+            own = i
+            break
+        }
+    }
+    let paragraph = w.paragraphs[own].span
+    if paragraph.is_empty() { return w.paragraphs[own].look.clone() }
+    for run in w.runs {
+        let is_before = span.is_empty() && paragraph.from < at && run.span.to == at
+        if is_before || run.span.contains(at) { return run.look.clone() }
+    }
+    for i in 0..w.runs.len() {
+        let run = w.runs[w.runs.len() - 1 - i]
+        if run.span.to == paragraph.to { return run.look.clone() }
+    }
+    w.paragraphs[own].look.clone()
+}

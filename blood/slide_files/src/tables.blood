@@ -1,0 +1,271 @@
+namespace slide_files
+
+/// Cells, rows and columns beyond this are left out.
+const MAX_CELLS: u64 = 20000
+/// A table can't have more places for lines than this, however its rows and columns divide them.
+const MAX_GRID: u64 = 1000000
+/// How often a line is put at the side of a cell, all cells together. Only cells that lie on top of each other need more.
+const MAX_LINE_STEPS: u64 = 4000000
+
+/// A cell of a table. Cells that are covered by another one are left out.
+@derive(Eq, Show)
+pub struct Cell {
+    /// The `tc` in the tree of the table. See [[Table.text_of]].
+    pub id: office_files.NodeId,
+    pub row: u64,
+    pub column: u64,
+    pub row_span: u64,
+    pub column_span: u64,
+    /// Which of [[Table.looks]] it has.
+    pub look: u64,
+    /// The settings for its text. Lengths are from the sides of the cell.
+    pub body: BodyProps,
+    /// Its own fill. See [[Table.fill_of]].
+    pub fill: Option<Paint>,
+}
+
+/// A table as it is in the file. Its rows grow with their text when it's laid out.
+@derive(Eq, Show)
+pub struct Table {
+    /// The widths of the columns, in points.
+    pub columns: Vec<f64>,
+    /// The heights of the rows, in points, as the file has them.
+    pub rows: Vec<f64>,
+    pub cells: Vec<Cell>,
+    /// What the style gives to the cells, once for all that are alike.
+    pub looks: Vec<CellLook>,
+    /// The lines that [[Table.line_above]] and [[Table.line_left_of]] show.
+    pub lines: Vec<Line>,
+    /// For each row and one more, the lines above its cells.
+    priv across: Vec<LineChoice>,
+    /// For each row, the lines to the left of its cells and one more.
+    priv down: Vec<LineChoice>,
+}
+
+/// Which line is somewhere, from 1, and how strong it is: 2 when a cell has it itself, 1 from a part of the style, or 0 from
+/// the style for the whole table. Of equal ones the later wins.
+@derive(Copy, Eq, Show)
+struct LineChoice { line: u32 = 0, rank: u32 = 0 }
+
+/// Reads a `tbl` that is `width` points wide.
+pub fn Table.read(r: Reading, mut notes: Remarks, tbl: Element, width: f64) -> Table {
+    let properties = tbl.child("tblPr")
+    if is_set(properties, "rtl") { notes.add("A right-to-left table is drawn left to right.") }
+    let id = ""
+    if properties is .Some(own) { if own.child("tableStyleId") is .Some(e) { id = e.text().trim() } }
+    if stored_style(r, id) is .Some(style) { return read_table(r, mut notes, tbl, width, .Some(style)) }
+    let .Some(source) = built_in_table_style(id) else { return read_table(r, mut notes, tbl, width, .None) }
+    let tree = office_files.Xml.parse(source.clone(), .Slide) catch { office_files.Error { .. } => return read_table(r, mut notes, tbl, width, .None) }
+    read_table(r, mut notes, tbl, width, .Some(root_of(tree)))
+}
+
+fn column_widths(tbl: Element, width: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(grid) = tbl.child("tblGrid") else { return out }
+    let total: f64 = 0.0
+    let next = grid.first()
+    while next is .Some(e) {
+        if e.is("gridCol") && out.len() < MAX_CELLS {
+            let own = at_least(length_in(e, "w"), 0.0)
+            total += own
+            out.push(own)
+        }
+        next = e.next()
+    }
+    if total <= 0.0 { for i in 0..out.len() { out[i] = width / out.len().to_f64() } }
+    out
+}
+
+fn read_table(r: Reading, mut notes: Remarks, tbl: Element, width: f64, style: Option<Element>) -> Table {
+    let levels = base_levels(r, mut notes, .None)
+    let columns = column_widths(tbl, width)
+    let column_count = columns.len()
+    let rows: Vec<Element> = []
+    let next = tbl.first()
+    let limit = std.num.min(MAX_CELLS, MAX_GRID / (column_count + 1))
+    while next is .Some(e) {
+        if e.is("tr") {
+            if rows.len() >= limit {
+                notes.add("A table has too many cells to draw them all.")
+                break
+            }
+            rows.push(e)
+        }
+        next = e.next()
+    }
+    let heights: Vec<f64> = []
+    for row in rows { heights.push(at_least(length_in(row, "h"), 0.0)) }
+    let row_count = rows.len()
+    let table = Table {
+        columns, rows: heights, cells: [], looks: [], lines: [],
+        across: Vec.filled((row_count + 1) * column_count, LineChoice {}), down: Vec.filled(row_count * (column_count + 1), LineChoice {}),
+    }
+    let flags = TableFlags.read(tbl.child("tblPr"))
+    let looks = std.BTreeMap.new<u64, u64>()
+    for i in 0..row_count {
+        let column: u64 = 0
+        let tc = rows[i].first()
+        while tc is .Some(e) {
+            if e.is("tc") {
+                if column >= column_count { break }
+                if table.cells.len() >= MAX_CELLS {
+                    notes.add("A table has too many cells to draw them all.")
+                    break
+                }
+                if e.flag("hMerge") != .Some(true) && e.flag("vMerge") != .Some(true) {
+                    let bits: u64 = if style.is_some() { flags.parts_at(i, column, row_count, column_count) } else { 0 }
+                    let known: Option<u64> = looks.get_cloned(bits)
+                    let look = known ?? table.looks.len()
+                    if known.is_none() {
+                        table.looks.push(if style is .Some(own) { CellLook.of(r, mut notes, own, bits, levels) } else { CellLook { levels: levels.clone() } })
+                        looks.insert(bits, look)
+                    }
+                    table.cells.push(read_cell(r, mut notes, e, look, CellPlace { row: i, column }, CellPlace { row: row_count, column: column_count }))
+                }
+                column += 1
+            }
+            tc = e.next()
+        }
+    }
+    table.place_lines(r, mut notes, tbl)
+    table
+}
+
+fn span_of(e: Element, name: str, room: u64) -> u64 { std.num.clamp(e.whole(name) ?? 1, 1, room) }
+
+fn read_cell(r: Reading, mut notes: Remarks, e: Element, look: u64, at: CellPlace, size: CellPlace) -> Cell {
+    let body = BodyProps {}
+    let fill: Option<Paint> = .None
+    if e.child("tcPr") is .Some(own) {
+        if own.attr("marL") is .Some(v) { body.left = points_of(v) }
+        if own.attr("marR") is .Some(v) { body.right = points_of(v) }
+        if own.attr("marT") is .Some(v) { body.top = points_of(v) }
+        if own.attr("marB") is .Some(v) { body.bottom = points_of(v) }
+        body.anchor = anchor_of(own.attr("anchor") ?? "")
+        if own.attr("vert") is .Some(vertical) { body.vertical = vertical }
+        fill = Paint.child(r, mut notes, own, .None)
+    }
+    Cell {
+        id: e.id, row: at.row, column: at.column, row_span: span_of(e, "rowSpan", size.row - at.row),
+        column_span: span_of(e, "gridSpan", size.column - at.column), look, body, fill,
+    }
+}
+
+/// The text of a cell of this table, in its `txBody`.
+pub fn Table.text_of(t: Table, tbl: Element, cell: u64) -> Option<Element> { Element { tree: tbl.tree, id: t.cells[cell].id }.child("txBody") }
+
+/// The fill of a cell: its own, or else that of the style.
+pub fn Table.fill_of(t: Table, cell: Cell) -> Option<Paint> {
+    if cell.fill is .Some(own) { return .Some(own.clone()) }
+    t.looks[cell.look].fill.clone()
+}
+
+/// The settings that the text of a cell starts from.
+pub fn Table.levels_of(t: Table, cell: Cell) -> view Levels from { t } { t.looks[cell.look].levels }
+
+/// The line above a cell, or below the last row when `row` is the number of rows.
+pub fn Table.line_above(t: Table, row: u64, column: u64) -> Option<view Line> { t.line_at(t.across[row * t.columns.len() + column]) }
+
+/// The line to the left of a cell, or to the right of the last column when `column` is the number of columns.
+pub fn Table.line_left_of(t: Table, row: u64, column: u64) -> Option<view Line> { t.line_at(t.down[row * (t.columns.len() + 1) + column]) }
+
+fn Table.line_at(t: Table, choice: LineChoice) -> Option<view Line> { if choice.line == 0 { .None } else { t.lines.get_view(choice.line.to_u64() - 1) } }
+
+/// The cells that cover others: the first row and column of each, and how many it covers.
+pub fn Table.merged(t: Table) -> Vec<MergedCell> {
+    let out: Vec<MergedCell> = []
+    for c in t.cells { if c.row_span * c.column_span > 1 { out.push(MergedCell { at: CellPlace { row: c.row, column: c.column }, rows: c.row_span, columns: c.column_span }) } }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct MergedCell { pub at: CellPlace, pub rows: u64, pub columns: u64 }
+
+/// The cell that is seen at a row and column: the merged cell that covers it, or itself.
+pub fn cell_over(merged: Vec<MergedCell>, at: CellPlace) -> CellPlace {
+    for m in merged {
+        if at.row >= m.at.row && at.row - m.at.row < m.rows && at.column >= m.at.column && at.column - m.at.column < m.columns { return m.at }
+    }
+    at
+}
+
+/// Works out which line shows between each two cells.
+fn Table.place_lines(mut t: Table, r: Reading, mut notes: Remarks, tbl: Element) {
+    // Where the lines of each look are in the list, from 1.
+    let known: Vec<Vec<u32>> = []
+    for i in 0..t.looks.len() {
+        let places: Vec<u32> = []
+        for k in 0..t.looks[i].lines.len() {
+            if t.looks[i].lines[k] is .Some(own) {
+                t.lines.push(own.line.clone())
+                places.push(t.lines.len().to_u32())
+            } else { places.push(0) }
+        }
+        known.push(places)
+    }
+    let steps: u64 = 0
+    for i in 0..t.cells.len() {
+        for side in [CellSide.Top, CellSide.Bottom, CellSide.Left, CellSide.Right] {
+            let choice = t.side_line(r, mut notes, tbl, i, side, known)
+            if choice.line == 0 { continue }
+            let count = if side == .Top || side == .Bottom { t.cells[i].column_span } else { t.cells[i].row_span }
+            steps += count
+            if steps > MAX_LINE_STEPS { return }
+            t.put_line(i, side, choice)
+        }
+    }
+}
+
+fn side_index(side: CellSide) -> u64 { match side { .Top => 0, .Bottom => 1, .Left => 2, .Right => 3 } }
+
+/// The line at one side of a cell: its own, or else that of the style.
+fn Table.side_line(mut t: Table, r: Reading, mut notes: Remarks, tbl: Element, index: u64, side: CellSide, known: Vec<Vec<u32>>) -> LineChoice {
+    let at = side_index(side)
+    let look = t.cells[index].look
+    let cell = Element { tree: tbl.tree, id: t.cells[index].id }
+    if cell.child("tcPr") is .Some(own) {
+        if own.child(["lnT", "lnB", "lnL", "lnR"][at]) is .Some(ln) {
+            let line = Line {}
+            line.apply(r, mut notes, ln, .None)
+            t.lines.push(line)
+            return LineChoice { line: t.lines.len().to_u32(), rank: 2 }
+        }
+    }
+    let is_edge = match side {
+        .Top => t.cells[index].row == 0
+        .Bottom => t.cells[index].row + t.cells[index].row_span == t.rows.len()
+        .Left => t.cells[index].column == 0
+        .Right => t.cells[index].column + t.cells[index].column_span == t.columns.len()
+    }
+    let place = if is_edge { at } else { at + 4 }
+    if place >= known[look].len() || known[look][place] == 0 { return LineChoice {} }
+    let rank: u32 = if t.looks[look].lines[place] is .Some(own) { own.rank.to_u32() } else { 0 }
+    LineChoice { line: known[look][place], rank }
+}
+
+fn Table.put_line(mut t: Table, index: u64, side: CellSide, choice: LineChoice) {
+    let (row, column) = (t.cells[index].row, t.cells[index].column)
+    let (row_span, column_span) = (t.cells[index].row_span, t.cells[index].column_span)
+    let width = t.columns.len()
+    if side == .Top || side == .Bottom {
+        let start = (if side == .Top { row } else { row + row_span }) * width + column
+        for i in start..start + column_span { if choice.rank >= t.across[i].rank { t.across[i] = choice } }
+        return
+    }
+    let start = row * (width + 1) + if side == .Left { column } else { column + column_span }
+    for i in 0..row_span {
+        let place = start + i * (width + 1)
+        if choice.rank >= t.down[place].rank { t.down[place] = choice }
+    }
+}
+
+/// Where the rows or columns start, and where the last one ends.
+pub fn starts_of(sizes: Vec<f64>) -> Vec<f64> {
+    let at: f64 = 0.0
+    let all: Vec<f64> = [0.0]
+    for size in sizes {
+        at += size
+        all.push(at)
+    }
+    all
+}

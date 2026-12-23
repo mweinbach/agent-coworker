@@ -1,0 +1,59 @@
+namespace slide_files
+
+fn bad(message: str) -> office_files.Error { office_files.Error { message: "$message" } }
+
+/// A finite number, or nothing.
+fn number_in(text: str) -> Option<f64> { office_files.number_of(text.trim_view()) }
+
+/// A whole number from 0 up.
+fn whole_in(text: str) -> Option<u64> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text[0..] }
+    if digits.is_empty() || digits.len() > 20 { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    try { .Some(std.num.parse_u64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// The English Metric Units in a point.
+pub const EMU_PER_POINT: f64 = 12700.0
+
+/// A length from the file in points. Numbers without a unit are English Metric Units.
+pub fn points_of(text: str) -> f64 {
+    let raw: view str = text.trim_view()
+    let value: f64 = match (raw.find_byte_from(0) { b => std.text.is_ascii_alpha(b) }) {
+        // Numbers such as 1e5 are not used, so letters are always a unit.
+        .Some(at) => {
+            let unit: view str = raw[at..]
+            let points: f64 = if unit == "in" { 72.0 } else if unit == "cm" { 72.0 / 2.54 } else if unit == "mm" { 72.0 / 25.4 }
+                else if unit == "pc" || unit == "pi" { 12.0 } else { 1.0 }
+            (number_in(raw[..at]) ?? 0.0) * points
+        }
+        .None => (number_in(raw) ?? 0.0) / EMU_PER_POINT
+    }
+    if drawing.is_finite(value) { std.f64.clamp(value, -1000000.0, 1000000.0) } else { 0.0 }
+}
+
+/// Points as English Metric Units, as they are written into a file.
+pub fn to_emu(points: f64) -> str { "${whole_emu(points)}" }
+
+fn whole_emu(points: f64) -> i64 {
+    if !drawing.is_finite(points) { return 0 }
+    std.f64.round_ties_even(std.f64.clamp(points, -1000000000.0, 1000000000.0) * EMU_PER_POINT).to_i64()
+}
+
+/// `50000` or `50%` as 0.5.
+pub fn percent_of(text: str) -> Option<f64> {
+    let raw: view str = text.trim_view()
+    if raw.ends_with("%") { return .Some((number_in(raw[..raw.len() - 1])?) / 100.0) }
+    .Some((number_in(raw)?) / 100000.0)
+}
+
+fn is_blank(text: str) -> bool { text.trim_view().is_empty() }
+
+/// The smaller of a number and a limit, and the limit for what is not a number.
+fn at_most(value: f64, limit: f64) -> f64 { if value < limit { value } else { limit } }
+fn at_least(value: f64, limit: f64) -> f64 { if value > limit { value } else { limit } }
+
+fn degrees_to_radians(degrees: f64) -> f64 { degrees * (std.f64.PI / 180.0) }
+
+/// Which of two finite numbers comes first.
+fn order_of(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

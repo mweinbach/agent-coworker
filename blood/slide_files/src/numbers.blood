@@ -1,0 +1,298 @@
+namespace slide_files
+
+/// Formats a number with a code of a spreadsheet, such as `#,##0.0` or `0%`. The labels of charts have such codes.
+pub fn format_number(value: f64, code: str) -> str {
+    if !drawing.is_finite(value) { return "" }
+    let own: view str = code.trim_view()
+    if own.is_empty() || is_general(own) { return general(value) }
+    let sections = split_sections(own)
+    if sections.len() > 1 && value < 0.0 { return in_section(0.0 - value, sections[1]) }
+    if sections.len() > 2 && value == 0.0 { return in_section(value, sections[2]) }
+    in_section(value, sections[0])
+}
+
+fn is_general(code: str) -> bool { std.text.ascii_lower_str(code) == "general" }
+
+fn in_section(value: f64, section: str) -> str {
+    if is_general(section) { return general(value) }
+    if is_date(section) { return date_text(value, section) ?? general(value) }
+    numeric(value, section)
+}
+
+/// Splits on `;` outside of quotes.
+fn split_sections(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let last = ""
+    let is_quoted = false
+    let is_escaped = false
+    for c in code.chars() {
+        if c == ';' && !is_quoted && !is_escaped {
+            out.push(std.mem.take(mut last))
+            continue
+        }
+        if c == '"' && !is_escaped { is_quoted = !is_quoted }
+        is_escaped = c == '\\' && !is_escaped
+        last.push_scalar(c)
+    }
+    out.push(last)
+    out
+}
+
+/// As few digits as needed, up to about nine, as a cell without a format shows a number.
+pub fn general(value: f64) -> str {
+    if value == 0.0 { return "0" }
+    let size = std.f64.abs(value)
+    if !(size >= 1e-9 && size < 1e11) { return short_power(value) }
+    let digits = std.num.clamp(8 - std.f64.floor(std.f64.log10(size)).to_i64(), 0, 9).to_u64()
+    let text = std.text.fmt_f64_fixed_ties_even(value, digits)
+    if !text.contains(".") { return text }
+    without_zeros(text)
+}
+
+/// Such as `1.50E12` and `2.00E-10`.
+fn short_power(value: f64) -> str {
+    let text = std.text.fmt_f64_sci(value, 2)
+    let at = text.find("e") catch { NotFound { .. } => return text }
+    let sign: view str = if text.byte(at + 1) == '-' { "-" } else { "" }
+    let from = at + 2
+    while from + 1 < text.len() && text.byte(from) == '0' { from += 1 }
+    "${text[..at]}E$sign${text[from..]}"
+}
+
+/// Takes the zeros at the end of a fraction away, and the point when nothing is left of it.
+fn without_zeros(text: str) -> str {
+    let to = text.len()
+    while to > 0 && text.byte(to - 1) == '0' { to -= 1 }
+    if to > 0 && text.byte(to - 1) == '.' { to -= 1 }
+    text[..to].clone()
+}
+
+fn is_date(section: str) -> bool {
+    let is_quoted = false
+    let is_in_bracket = false
+    let has_letters = false
+    for c in section.chars() {
+        if c == '"' { is_quoted = !is_quoted } else if c == '[' { is_in_bracket = true } else if c == ']' { is_in_bracket = false }
+        else if is_quoted || is_in_bracket { continue }
+        else if c == '0' || c == '#' || c == '?' { return false }
+        else if is_date_letter(small_letter(c)) { has_letters = true }
+    }
+    has_letters
+}
+
+const ZERO: std.text.Char = std.text.Char(48)
+
+/// The letter as a small one when it is from A to Z.
+fn small_letter(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+fn is_letter(c: u32) -> bool { small_letter(c) >= 'a' && small_letter(c) <= 'z' }
+
+fn is_date_letter(c: u32) -> bool { c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 's' }
+
+/// The day and time that a number of days since 1899-12-30 stands for.
+@derive(Copy)
+struct Moment { date: std.time.Date, hour: u64, minute: u64, second: u64, is_twelve_hours: bool }
+
+fn date_text(value: f64, section: str) -> Option<str> {
+    if !(value >= 0.0 && value < 3000000.0) { return .None }
+    let seconds = std.f64.round(value * 86400.0).to_u64()
+    // 1899-12-30 is this many days before 1970.
+    let date = std.time.civil_from_days((seconds / 86400).to_i64() - 25569)
+    let lower = std.text.ascii_lower_str(section)
+    let of_day = seconds % 86400
+    let at = Moment {
+        date, hour: of_day / 3600, minute: of_day / 60 % 60, second: of_day % 60, is_twelve_hours: lower.contains("am/pm") || lower.contains("a/p"),
+    }
+    let chars = all_chars(section)
+    let out = ""
+    let is_after_hour = false
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = small_letter(chars[i])
+        i += 1
+        if c == '"' { i = push_until(mut out, chars, i, '"') }
+        else if c == '\\' {
+            if i < chars.len() { out.push_scalar(chars[i]) }
+            i += 1
+        }
+        else if c == '[' { i = end_after(chars, i, ']') }
+        else if c == '_' || c == '*' { i += 1 }
+        else if c == 'a' && at.is_twelve_hours {
+            while i < chars.len() && (small_letter(chars[i]) == 'm' || small_letter(chars[i]) == 'p' || chars[i] == '/') { i += 1 }
+            out.push(if at.hour < 12 { "AM" } else { "PM" })
+        }
+        else if is_date_letter(c) {
+            let count: u64 = 1
+            while i < chars.len() && small_letter(chars[i]) == c {
+                i += 1
+                count += 1
+            }
+            let is_minutes = c == 'm' && count <= 2 && (is_after_hour || is_before_seconds(chars, i))
+            out.push(if is_minutes { digits_of(at.minute, count) } else { at.part(c, count) })
+            is_after_hour = c == 'h'
+        }
+        else { out.push_scalar(chars[i - 1]) }
+    }
+    .Some(out)
+}
+
+fn all_chars(text: str) -> Vec<std.text.Char> {
+    let all: Vec<std.text.Char> = []
+    for c in text.chars() { all.push(c) }
+    all
+}
+
+/// The place after the next `end`, or the end of the text.
+fn end_after(chars: Vec<std.text.Char>, from: u64, end: u32) -> u64 {
+    let i = from
+    while i < chars.len() && chars[i] != end { i += 1 }
+    i + 1
+}
+
+fn push_until(mut out: str, chars: Vec<std.text.Char>, from: u64, end: u32) -> u64 {
+    let after = end_after(chars, from, end)
+    for i in from..std.num.min(after - 1, chars.len()) { out.push_scalar(chars[i]) }
+    after
+}
+
+fn is_before_seconds(chars: Vec<std.text.Char>, from: u64) -> bool {
+    for i in from..chars.len() { if is_letter(chars[i]) { return chars[i] == 's' } }
+    false
+}
+
+fn digits_of(n: u64, count: u64) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, n, if count == 1 { 1 } else { 2 }, ZERO)
+    out
+}
+
+fn Moment.part(m: Moment, unit: u32, count: u64) -> str {
+    let year = m.date.year.to_i64().to_u64()
+    if unit == 'y' { return if count <= 2 { digits_of(year % 100, 2) } else { "$year" } }
+    if unit == 'm' {
+        if count <= 2 { return digits_of(m.date.month.to_u64(), count) }
+        if count == 3 { return std.time.month_short(m.date.month) }
+        if count == 5 { return std.time.month_short(m.date.month)[..1].clone() }
+        return std.time.month_long(m.date.month)
+    }
+    if unit == 'd' {
+        if count <= 2 { return digits_of(m.date.day.to_u64(), count) }
+        let day = std.time.weekday(m.date)
+        return if count == 3 { std.time.weekday_short(day) } else { std.time.weekday_long(day) }
+    }
+    if unit == 's' { return digits_of(m.second, count) }
+    digits_of(if m.is_twelve_hours { (m.hour + 11) % 12 + 1 } else { m.hour }, count)
+}
+
+/// A number format with the text around its digits.
+struct NumberPattern { before: str, after: str, digits: str, percents: u64 }
+
+fn read_pattern(section: str) -> NumberPattern {
+    let p = NumberPattern { before: "", after: "", digits: "", percents: 0 }
+    let chars = all_chars(section)
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        i += 1
+        if c == '0' || c == '#' || c == '?' || c == '.' || c == ',' {
+            p.digits.push_scalar(c)
+            continue
+        }
+        if (c == 'E' || c == 'e') && i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+            p.digits.push("E")
+            i += 1
+            continue
+        }
+        let text = ""
+        if c == '"' { i = push_until(mut text, chars, i, '"') }
+        else if c == '\\' {
+            if i < chars.len() { text.push_scalar(chars[i]) }
+            i += 1
+        }
+        else if c == '[' {
+            let inner = ""
+            i = push_until(mut inner, chars, i, ']')
+            text = currency_in(inner)
+        }
+        else if c == '_' || c == '*' { i += 1 }
+        else {
+            if c == '%' { p.percents += 1 }
+            text.push_scalar(c)
+        }
+        if p.digits == "" { p.before.push(text) } else { p.after.push(text) }
+    }
+    p
+}
+
+/// `$€-407` holds a currency sign. Colors and conditions don't show.
+fn currency_in(inner: str) -> str {
+    if !inner.starts_with("$$") { return "" }
+    let end = inner.find("-") catch { NotFound { .. } => inner.len() }
+    inner[1..end].clone()
+}
+
+/// Ten to a whole power, which may be too large for a number.
+fn power_of(base: f64, exponent: i64) -> f64 { std.f64.pow(base, exponent.to_f64()) }
+
+fn numeric(given: f64, section: str) -> str {
+    let p = read_pattern(section)
+    if p.digits == "" { return "${p.before}${p.after}" }
+    let value = given * power_of(100.0, p.percents.to_i64())
+    if !drawing.is_finite(value) { return general(given) }
+    if p.digits.contains("E") { return scientific(value, p) }
+    // Each comma after the last digit divides by a thousand.
+    let to = p.digits.len()
+    while to > 0 && p.digits.byte(to - 1) == ',' { to -= 1 }
+    value /= power_of(1000.0, (p.digits.len() - to).to_i64())
+    let own: view str = p.digits[..to]
+    let point = own.find(".") catch { NotFound { .. } => own.len() }
+    let whole: view str = own[..point]
+    let fraction: view str = own[std.num.min(point + 1, own.len())..]
+    let required = fraction.len()
+    while required > 0 && (fraction.byte(required - 1) == '#' || fraction.byte(required - 1) == '?') { required -= 1 }
+    let text = std.text.fmt_f64_fixed_ties_even(std.f64.abs(value), std.num.min(fraction.len(), 12))
+    let split = text.find(".") catch { NotFound { .. } => text.len() }
+    let end = text.len()
+    while end > split + 1 + required && text.byte(end - 1) == '0' { end -= 1 }
+    let rest: view str = text[std.num.min(split + 1, end)..end]
+    let digits = whole_digits(text[..split], whole, !rest.is_empty())
+    let sign = if value < 0.0 && (has_value(digits) || has_value(rest)) { "-" } else { "" }
+    let dot = if rest.is_empty() { "" } else { "." }
+    "$sign${p.before}$digits$dot$rest${p.after}"
+}
+
+fn has_value(digits: str) -> bool {
+    for i in 0..digits.len() { if digits.byte(i) >= '1' && digits.byte(i) <= '9' { return true } }
+    false
+}
+
+/// Digits before the point with the zeros and commas that a pattern asks for.
+fn whole_digits(digits: str, pattern: str, has_fraction: bool) -> str {
+    let least: u64 = 0
+    for i in 0..pattern.len() { if pattern.byte(i) == '0' { least += 1 } }
+    if least == 0 && digits == "0" && has_fraction { return "" }
+    let all = ""
+    std.text.push_pad_start(mut all, digits, least, ZERO)
+    if !pattern.contains(",") { return all }
+    let out = ""
+    for i in 0..all.len() {
+        if i > 0 && (all.len() - i) % 3 == 0 { out.push(",") }
+        out.push(all[i..i + 1])
+    }
+    out
+}
+
+/// Such as `1.23E+04`.
+fn scientific(value: f64, p: NumberPattern) -> str {
+    let at = p.digits.find("E") catch { NotFound { .. } => p.digits.len() }
+    let mantissa: view str = p.digits[..at]
+    let width = p.digits.len() - std.num.min(at + 1, p.digits.len())
+    let point = mantissa.find(".") catch { NotFound { .. } => mantissa.len() }
+    let decimals = mantissa.len() - std.num.min(point + 1, mantissa.len())
+    let power: i64 = if value == 0.0 { 0 } else { std.f64.floor(std.f64.log10(std.f64.abs(value))).to_i64() }
+    let scaled = value / power_of(10.0, power)
+    let sign = if power < 0 { "-" } else { "+" }
+    let exponent = ""
+    std.text.push_u64_pad_start(mut exponent, std.num.max(power, 0 - power).to_u64(), width, ZERO)
+    "${p.before}${std.text.fmt_f64_fixed_ties_even(scaled, decimals)}E$sign$exponent${p.after}"
+}

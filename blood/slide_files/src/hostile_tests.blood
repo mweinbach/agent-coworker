@@ -1,0 +1,164 @@
+namespace slide_files
+
+/// What a hostile slide may hold: numbers that are none, sizes below zero, and references to nothing.
+const HOSTILE_SHAPES: [str; 6] = [
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"x\"/></p:nvSpPr><p:spPr><a:xfrm rot=\"NaN\"><a:off x=\"1e99\" y=\"-9\"/><a:ext cx=\"-5\" cy=\"99999999999999999999\"/></a:xfrm><a:prstGeom prst=\"nope\"/></p:spPr><p:txBody><a:p><a:pPr lvl=\"77\" marL=\"-9999999999\"/><a:r><a:rPr sz=\"-3\"/><a:t>x</a:t></a:r></a:p></p:txBody></p:sp>",
+    "<p:graphicFrame><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tr h=\"1\"><a:tc gridSpan=\"9999\" rowSpan=\"0\"/></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>",
+    "<p:pic><p:blipFill><a:blip r:embed=\"rId999\"/></p:blipFill><p:spPr/></p:pic>",
+    "<p:graphicFrame><p:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"100\" cy=\"100\"/></p:xfrm><a:graphic><a:graphicData><c:chart xmlns:c=\"c\" r:id=\"rId1\"/></a:graphicData></a:graphic></p:graphicFrame>",
+    "<p:sp><p:nvSpPr><p:cNvPr id=\"1\"><a:hlinkClick r:id=\"rId404\"/></p:cNvPr><p:nvPr><p:ph type=\"nope\" idx=\"-1\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"5\" y=\"5\"/><a:ext cx=\"5\" cy=\"5\"/></a:xfrm><a:gradFill><a:gsLst><a:gs pos=\"NaN\"><a:srgbClr val=\"\"/></a:gs><a:gs/></a:gsLst><a:lin ang=\"1e400\"/></a:gradFill><a:ln w=\"-5\"><a:custDash><a:ds d=\"NaN\" sp=\"-1\"/><a:ds d=\"9999999999999999999999\" sp=\"inf\"/></a:custDash></a:ln><a:effectLst><a:outerShdw blurRad=\"NaN\" dist=\"1e300\" dir=\"-inf\" sx=\"NaN\"/></a:effectLst></p:spPr><p:style><a:lnRef idx=\"99999999999\"/><a:fillRef idx=\"1000\"/><a:effectRef idx=\"-1\"/></p:style><p:txBody><a:bodyPr lIns=\"NaN\" numCol=\"99999999999999\" rot=\"NaN\"><a:normAutofit fontScale=\"NaN\" lnSpcReduction=\"-1\"/></a:bodyPr><a:lstStyle><a:lvl9pPr/><a:lvl10pPr/></a:lstStyle><a:p><a:pPr lvl=\"-4\"><a:lnSpc><a:spcPct val=\"inf\"/></a:lnSpc><a:buAutoNum type=\"nope\" startAt=\"99999999999999999999\"/><a:tabLst><a:tab pos=\"NaN\" algn=\"x\"/></a:tabLst></a:pPr><a:fld type=\"slidenum\"/><a:br/></a:p></p:txBody></p:sp>",
+    "<mc:AlternateContent xmlns:mc=\"mc\"><mc:Choice/><mc:Fallback><p:sp/><p:cxnSp/><p:grpSp/><p:graphicFrame/></mc:Fallback></mc:AlternateContent>",
+]
+
+test "hostile slides are read without harm" {
+    let all = ""
+    for shape in HOSTILE_SHAPES { all.push(shape) }
+    let deck = deck_with([all, HOSTILE_SHAPES[4]])?
+    for slide in deck.slides()? { let _ = read_all(mut deck, slide.part)? }
+    assert deck.slides()?.len() == 2
+}
+
+test "groups in groups end" {
+    let group = "<p:grpSp><p:nvGrpSpPr/><p:grpSpPr><a:xfrm rot=\"1234567\"><a:off x=\"1\" y=\"1\"/><a:ext cx=\"900000000\" cy=\"900000000\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"1\" cy=\"0\"/></a:xfrm></p:grpSpPr>"
+    let deck = deck_with(["${group.repeat(180)}${text_shape("9", "", "deep")}${"</p:grpSp>".repeat(180)}"])?
+    let _ = read_all(mut deck, "ppt/slides/slide1.xml")?
+    // Deeper than the limit of the format, this is no slide at all.
+    let deep = "<p:sld $XMLNS>${"<p:grpSp>".repeat(5000)}${"</p:grpSp>".repeat(5000)}</p:sld>"
+    let is_refused = false
+    let _ = xml_of(deep) catch { office_files.Error { .. } => {
+        is_refused = true
+        xml_of("<a/>")?
+    } }
+    assert is_refused
+}
+
+test "sizes in groups stay finite" {
+    let scale = "<a:xfrm rot=\"-99999999999\" flipH=\"1\"><a:off x=\"900000000000\" y=\"-900000000000\"/><a:ext cx=\"900000000000\" cy=\"900000000000\"/><a:chOff x=\"-1\" y=\"0\"/><a:chExt cx=\"1\" cy=\"1\"/></a:xfrm>"
+    let tree = xml_of(scale)?
+    let .Some(xfrm) = read_xfrm(root_of(tree)) else { return }
+    let space = Space.root()
+    for _ in 0..200 {
+        space = space.inside(xfrm)
+        let r = space.place(xfrm)
+        assert drawing.is_finite(r.rect.x) && drawing.is_finite(r.rect.y) && drawing.is_finite(r.rect.w) && drawing.is_finite(r.rect.h) && drawing.is_finite(r.rotation)
+        let b = r.bounds()
+        assert drawing.is_finite(b.x) && drawing.is_finite(b.w)
+    }
+}
+
+test "a cut deck is refused, or reads what is left" {
+    let bytes = deck_with([text_shape("2", "title", "T")])?.save()?
+    for part in 0..40 {
+        let cut = Deck.open(bytes.slice(0, bytes.len() * part / 40)) catch { office_files.Error { .. } => continue }
+        for slide in cut.slides()? { let _ = read_all(mut cut, slide.part) catch { office_files.Error { .. } => [] } }
+    }
+    for text in ["", "PK", "PK not a zip", "<p:presentation/>"] {
+        let refused = try { Deck.open(std.bytes.of_str(text))? } catch { office_files.Error { .. } => continue }
+        assert refused.main == "never"
+    }
+}
+
+test "a deck that lacks any one part does no harm" {
+    let deck = deck_with([std.text.join([text_shape("2", "title", "T"), text_shape("3", "body", "b")], "")])?
+    let names = deck.package.names()
+    let count: u64 = 0
+    for missing in names {
+        // Without the part, and with one that is damaged.
+        for content in ["", "<a><b></a>", "<x/>"] {
+            let parts: Vec<(str, str)> = []
+            for name in names {
+                if name != missing { parts.push((name.clone(), deck.package.text(name)?)) } else if content != "" { parts.push((name.clone(), content.clone())) }
+            }
+            let damaged = Deck.open(office_files.build_package(parts)) catch { office_files.Error { .. } => continue }
+            let _ = damaged.layouts()
+            for slide in damaged.slides() catch { office_files.Error { .. } => [] } {
+                let _ = read_all(mut damaged, slide.part) catch { office_files.Error { .. } => [] }
+                let _ = damaged.speaker_notes(slide.part)
+                count += 1
+            }
+        }
+    }
+    assert count > 40
+}
+
+const SLIDE_PART: str = "ppt/slides/slide1.xml"
+const LAYOUT_PART: str = "ppt/slideLayouts/slideLayout2.xml"
+const OWN_MASTER: str = "ppt/slideMasters/slideMaster1.xml"
+
+test "layouts and masters that lead to each other end" {
+    let deck = deck_with([text_shape("2", "title", "T")])?
+    for (from, kind, to) in [
+        (LAYOUT_PART, "slideMaster", SLIDE_PART), (LAYOUT_PART, "slideMaster", LAYOUT_PART), (LAYOUT_PART, "slideMaster", "ppt/nope.xml"), (LAYOUT_PART, "slideMaster", "ppt/theme/theme1.xml"),
+        (SLIDE_PART, "slideLayout", SLIDE_PART), (SLIDE_PART, "slideLayout", OWN_MASTER), (SLIDE_PART, "slideLayout", ""), (OWN_MASTER, "theme", OWN_MASTER), (OWN_MASTER, "theme", SLIDE_PART),
+    ] {
+        let own = Deck.open(deck.save()?)?
+        for link in own.package.relations(from)? { if link.is(kind) { own.package.remove_relation(from, link.id)? } }
+        if to != "" { let _ = own.package.relate(from, kind, .Part("$to"))? }
+        let again = Deck.open(own.save()?)?
+        let _ = read_all(mut again, SLIDE_PART)?
+        let _ = again.layouts()
+        assert slide_title(again.chain(SLIDE_PART)?.slide_root(again)) == .Some("T")
+    }
+}
+
+test "a slide list with doubles and holes gives each slide once" {
+    let deck = deck_with([text_shape("2", "title", "One"), text_shape("2", "title", "Two")])?
+    let source = deck.package.text(deck.main)?
+    let at = source.find("<p:sldIdLst>")? + "<p:sldIdLst>".len()
+    let end = source.find("</p:sldIdLst>")?
+    let list: str = source[at..end].clone()
+    let odd = "$list<p:sldId/><p:sldId id=\"9\" r:id=\"rId999\"/><x/>$list<p:sldId id=\"NaN\" r:id=\"\"/>"
+    deck.package.set(deck.main, std.bytes.of_str("${source[0..at]}$odd${source[end..source.len()]}"))
+    assert Deck.open(deck.save()?)?.slides()?.len() == 2
+    // More slides than anyone has are refused.
+    let many = "<p:sldId id=\"9\" r:id=\"rId1\"/>".repeat(100000)
+    deck.package.set(deck.main, std.bytes.of_str("${source[0..at]}$many${source[end..source.len()]}"))
+    assert Deck.open(deck.save()?)?.slides()?.len() <= 1
+}
+
+fn chart_source(series: str, axes: str) -> str {
+    "<c:chartSpace xmlns:c=\"c\" xmlns:a=\"a\"><c:chart><c:plotArea><c:barChart><c:barDir val=\"col\"/><c:grouping val=\"percentStacked\"/>$series<c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart>$axes</c:plotArea><c:legend/></c:chart></c:chartSpace>"
+}
+
+test "charts with impossible numbers and places do no harm" {
+    let deck = deck_with([""])?
+    let chain = deck.chain("ppt/slides/slide1.xml")?
+    let r = Reading.of(deck, chain)
+    let values = ["NaN", "-1", "4294967295", "99999999999999999999999", "1e308", "-1e308", "inf", "0", "", "x"]
+    for a in values {
+        for b in values {
+            let points = "<c:ptCount val=\"$a\"/><c:pt idx=\"$b\"><c:v>$a</c:v></c:pt><c:pt idx=\"1\"><c:v>$b</c:v></c:pt><c:pt><c:v>1e308</c:v></c:pt>"
+            let data = "<c:numRef><c:numCache><c:formatCode>$a</c:formatCode>$points</c:numCache></c:numRef>"
+            let point = "<c:dPt><c:idx val=\"$b\"/></c:dPt><c:dLbls><c:dLbl><c:idx val=\"$a\"/></c:dLbl><c:showVal val=\"1\"/></c:dLbls>"
+            let series = "<c:ser><c:idx val=\"$a\"/>$point<c:cat>$data</c:cat><c:val>$data</c:val><c:bubbleSize>$data</c:bubbleSize></c:ser>".repeat(3)
+            let scaling = "<c:scaling><c:logBase val=\"$a\"/><c:max val=\"$a\"/><c:min val=\"$b\"/></c:scaling><c:majorUnit val=\"$b\"/><c:crossesAt val=\"$a\"/>"
+            let plain = "<c:scaling><c:max val=\"$b\"/><c:min val=\"$a\"/></c:scaling><c:majorUnit val=\"0.0000000000001\"/>"
+            for own in [scaling, plain] {
+                let source = chart_source(series, "<c:catAx><c:axId val=\"1\"/><c:crossAx val=\"2\"/></c:catAx><c:valAx><c:axId val=\"2\"/>$own<c:crossAx val=\"1\"/></c:valAx>")
+                for kind in ["barChart", "bubbleChart", "lineChart", "doughnutChart", "radarChart", "stockChart"] {
+                    let tree = xml_of(source.replace("barChart", kind))?
+                    let .Some(chart) = Chart.read(root_of(tree)) else { continue }
+                    let notes = Remarks.new()
+                    read_chart(r, mut notes, chart)
+                }
+            }
+        }
+    }
+}
+
+test "tables with impossible sizes do no harm" {
+    let deck = deck_with([""])?
+    let chain = deck.chain("ppt/slides/slide1.xml")?
+    let r = Reading.of(deck, chain)
+    let notes = Remarks.new()
+    let cell = "<a:tc rowSpan=\"99999999999\" gridSpan=\"99999999\"><a:tcPr><a:lnL w=\"NaN\"><a:solidFill/></a:lnL></a:tcPr></a:tc>"
+    let row = "<a:tr h=\"-7\">${cell.repeat(300)}</a:tr>"
+    let tree = xml_of("<a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"><a:tableStyleId>$MEDIUM_STYLE</a:tableStyleId></a:tblPr><a:tblGrid>${"<a:gridCol w=\"NaN\"/>".repeat(300)}</a:tblGrid>${row.repeat(100)}</a:tbl>")?
+    let table = Table.read(r, mut notes, root_of(tree), 300.0)
+    assert table.columns.len() == 300 && table.rows.len() == 100
+    assert table.cells.len() <= 20000 && notes.all == ["A table has too many cells to draw them all."]
+    // Many columns and many rows, with hardly a cell.
+    let wide = xml_of("<a:tbl><a:tblGrid>${"<a:gridCol w=\"1\"/>".repeat(20000)}</a:tblGrid>${"<a:tr/>".repeat(20000)}</a:tbl>")?
+    let sparse = Table.read(r, mut notes, root_of(wide), 300.0)
+    assert sparse.columns.len() * sparse.rows.len() <= 1000000
+}

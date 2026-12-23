@@ -1,0 +1,74 @@
+namespace slide_files
+
+fn plain_color(source: str) -> drawing.Color fails { office_files.Error } {
+    let tree = xml_of(source)?
+    Scheme.new(Theme.plain(), .None).color(root_of(tree), .None) ?? drawing.Color { r: 1, g: 2, b: 3, a: 4 }
+}
+
+test "color changes match the values PowerPoint shows" {
+    // "Blue, Accent 1, Lighter 80%" and "Darker 25%" from the color picker.
+    assert plain_color("<a:schemeClr val=\"accent1\"><a:lumMod val=\"20000\"/><a:lumOff val=\"80000\"/></a:schemeClr>")? == drawing.Color.rgb(0xda, 0xe3, 0xf3)
+    assert plain_color("<a:schemeClr val=\"accent1\"><a:lumMod val=\"75000\"/></a:schemeClr>")? == drawing.Color.rgb(0x2f, 0x55, 0x97)
+    assert plain_color("<a:srgbClr val=\"FF0000\"><a:alpha val=\"50%\"/></a:srgbClr>")?.a == 128
+    assert plain_color("<a:prstClr val=\"dkBlue\"/>")? == drawing.Color.rgb(0, 0, 0x8b)
+    assert plain_color("<a:schemeClr val=\"tx1\"/>")? == drawing.BLACK
+}
+
+test "hue, saturation and lightness go back to the same color" {
+    for c in [drawing.Color.rgb(12, 200, 99), drawing.Color.rgb(255, 255, 0), drawing.Color.rgb(7, 7, 7)] {
+        assert from_hsl(to_hsl(c), 255) == c
+    }
+}
+
+test "a color with a thousand changes ends" {
+    let changes = "<a:lumMod val=\"99000\"/><a:hueOff val=\"-7200000\"/><a:satMod val=\"900000000\"/><a:inv/>".repeat(250)
+    assert plain_color("<a:srgbClr val=\"336699\">$changes</a:srgbClr>")?.a == 255
+}
+
+test "color changes that make no sense give a color" {
+    let values = ["NaN", "inf", "-1e999", "1e999", "", "%", "99999999999999999999999999", "-99999999999999999999", "x"]
+    let names = [
+        "tint", "shade", "alpha", "alphaMod", "alphaOff", "lum", "lumMod", "lumOff", "sat", "satMod", "satOff", "hue", "hueMod", "hueOff",
+        "red", "redMod", "redOff", "green", "blueMod", "gamma", "invGamma", "comp", "gray",
+    ]
+    for name in names {
+        for value in values {
+            let source = "<a:hslClr hue=\"$value\" sat=\"$value\" lum=\"40000\"><a:$name val=\"$value\"/><a:$name/></a:hslClr>"
+            let tree = xml_of(source)?
+            let _ = Scheme.new(Theme.plain(), .None).color(root_of(tree), .None)
+            let _ = plain_color("<a:srgbClr val=\"4080C0\"><a:$name val=\"$value\"/></a:srgbClr>")?
+        }
+    }
+}
+
+test "a color map that leads in a circle ends" {
+    let map = xml_of("<p:clrMap bg1=\"tx1\" tx1=\"bg1\" bg2=\"bg2\" accent1=\"accent2\" accent2=\"accent1\" x=\"y\"/>")?
+    let scheme = Scheme.new(Theme.plain(), .Some(root_of(map)))
+    for name in ["bg1", "tx1", "bg2", "accent1", "accent2", "nope", ""] { let _ = scheme.named(name) }
+    assert scheme.named("accent3").is_some()
+}
+
+test "text is readable on its background" {
+    assert readable_on(drawing.WHITE) != readable_on(drawing.BLACK)
+    for c in [drawing.Color.rgb(128, 128, 128), drawing.Color.rgb(255, 255, 0), drawing.Color.rgb(0, 0, 160)] { assert contrast(readable_on(c), c) >= 4.0 }
+    assert contrast(drawing.BLACK, drawing.WHITE) > 20.9
+}
+
+test "a theme that lacks everything is the plain one" {
+    for source in ["<a:theme/>", "<a:theme><a:themeElements/></a:theme>", "<a:theme><a:themeElements><a:clrScheme><a:dk1/><a:dk1><a:srgbClr/></a:dk1></a:clrScheme><a:fontScheme><a:majorFont/></a:fontScheme></a:themeElements></a:theme>"] {
+        let tree = xml_of(source)?
+        let theme = Theme.read(root_of(tree))
+        assert theme.colors.len() == COLOR_SLOTS.len()
+        assert theme.colors == Theme.plain().colors
+        assert "${theme.font("+mn-lt")}" != "+mn-lt"
+    }
+    assert "${Theme.plain().font("Verdana")}" == "Verdana"
+}
+
+test "lengths and shares take every form" {
+    assert points_of("12700") == 1.0 && points_of("1in") == 72.0 && points_of(" 2.54cm ") == 72.0
+    assert points_of("NaN") == 0.0 && points_of("inf") == 0.0 && points_of("") == 0.0 && points_of("cm") == 0.0
+    assert percent_of("50%") == .Some(0.5) && percent_of("50000") == .Some(0.5) && percent_of("x").is_none() && percent_of("NaN").is_none()
+    assert to_emu(1.0) == "12700" && to_emu(-0.5) == "-6350" && to_emu(0.0 / 0.0) == "0"
+    let _ = to_emu(1e300)
+}

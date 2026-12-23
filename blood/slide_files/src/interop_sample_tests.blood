@@ -1,0 +1,545 @@
+/// Compares what a deck of four slides says with what Rust reads from it. See `interop_tests.blood` for the helpers.
+namespace slide_files
+
+fn sample_deck() -> Deck needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, office_files.Error } {
+    let stored = fixture("sample")?
+    let parts: Vec<(str, str)> = [("ppt/media/image1.png", "not read")]
+    if stored is .Object { keys, .. } { for i in 0..keys.len() { parts.push((keys[i].clone(), text_in(field(stored, keys[i])))) } }
+    Deck.open(office_files.build_package(parts))?
+}
+
+test "colors are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("colors")?
+        let deck = sample_deck()?
+        let chain = deck.chain("ppt/slides/text.xml")?
+        let wrong: Vec<str> = []
+        for i in 0..wanted.len() {
+            let source = text_in(item(item(wanted, i), 0))
+            let tree = xml_of(source)?
+            compare_text(mut wrong, source, color_or_null(chain.scheme.color(root_of(tree), .Some(drawing.Color.rgb(1, 2, 3)))), item(item(wanted, i), 1), 0.0)
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert wanted.len() > 500
+    }
+}
+
+fn spacing_json(s: Spacing) -> str { match s { .Percent(v) => "[\"percent\",$v]", .Points(v) => "[\"points\",$v]" } }
+
+fn run_json(r: RunProps) -> str {
+    let look = "\"size\":${r.size},\"bold\":${r.bold},\"italic\":${r.italic},\"underline\":${r.underline},\"strike\":${r.strike},\"color\":${color_or_null(r.color)}"
+    let fonts = joined([quoted(r.latin), quoted(r.east_asian), quoted(r.complex)])
+    "{$look,\"fonts\":$fonts,\"caps\":${variant("${r.caps}")},\"baseline\":${r.baseline},\"spacing\":${r.spacing},\"highlight\":${color_or_null(r.highlight)}}"
+}
+
+fn paragraph_json(p: ParaProps) -> str {
+    let bullet = match p.bullet {
+        .None => "\"none\""
+        .Char(c) => "[\"char\",${quoted(c)}]"
+        .Auto(own) => "[\"auto\",${quoted(own.kind)},${own.start}]"
+        .Picture => "\"picture\""
+    }
+    let tabs: Vec<str> = []
+    for tab in p.tabs { tabs.push("[${tab.position},${variant("${tab.align}")}]") }
+    let spaces = "\"line\":${spacing_json(p.line)},\"before\":${spacing_json(p.before)},\"after\":${spacing_json(p.after)}"
+    let bullets = "\"bullet\":$bullet,\"bullet_color\":${color_or_null(p.bullet_color)},\"bullet_size\":${spacing_json(p.bullet_size)},\"bullet_font\":${quoted_or_null(p.bullet_font)}"
+    "{\"align\":${variant("${p.align}")},\"rtl\":${p.rtl},\"margins\":[${p.left},${p.right},${p.indent}],$spaces,$bullets,\"tabs\":${joined(tabs)},\"default_tab\":${p.default_tab},\"run\":${run_json(p.run)}}"
+}
+
+fn levels_json(l: Levels) -> str {
+    let out: Vec<str> = []
+    for p in l.all { out.push(paragraph_json(p)) }
+    joined(out)
+}
+
+fn body_json(b: BodyProps) -> str {
+    let place = "\"insets\":[${b.left},${b.top},${b.right},${b.bottom}],\"anchor\":${variant("${b.anchor}")},\"anchor_center\":${b.anchor_center},\"wrap\":${b.wrap},\"vertical\":${quoted(b.vertical)}"
+    let more = "\"rotation\":${b.rotation},\"upright\":${b.upright},\"columns\":${b.columns},\"column_gap\":${b.column_gap}"
+    "{$place,$more,\"font_scale\":${b.font_scale},\"line_reduction\":${b.line_reduction},\"fit\":${variant("${b.fit}")}}"
+}
+
+fn look_json(l: Look) -> str { "[${l.size},${l.bold},${l.italic},${l.underline},${l.strike},${color_json(l.color)},${quoted(l.font)}]" }
+
+fn words_json(w: Words) -> str {
+    let runs: Vec<str> = []
+    for r in w.runs { runs.push("[${r.span.from},${r.span.to},${look_json(r.look)}]") }
+    let paragraphs: Vec<str> = []
+    for p in w.paragraphs { paragraphs.push("[${p.span.from},${p.span.to},${variant("${p.align}")},${p.level},${p.has_bullet},${p.is_numbered},${look_json(p.look)}]") }
+    "{\"text\":${quoted(w.text)},\"runs\":${joined(runs)},\"paragraphs\":${joined(paragraphs)},\"area\":${rect_json(w.area)},\"anchor\":${variant("${w.anchor}")},\"scale\":${w.scale},\"line\":${w.line}}"
+}
+
+test "text settings on every level are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("text")?
+        let deck = sample_deck()?
+        let chain = deck.chain("ppt/slides/text.xml")?
+        let r = Reading.of(deck, chain)
+        let notes = Remarks.new()
+        let root = chain.slide_root(deck)
+        let shapes: Vec<str> = []
+        let ids = ShapeIds.new()
+        let .Some(tree) = shape_tree(root) else { return }
+        for shape in tree.all("sp") {
+            let id = ids.next(own_id(shape))
+            let .Some(look) = ShapeLook.read(r, mut notes, shape, Surroundings { space: Space.root() }) else { continue }
+            let settings = text_settings(r, mut notes, look.layers, look.style(), .None)
+            let area = look.geometry.text ?? drawing.Rect.new(0.0, 0.0, look.placed.rect.w, look.placed.rect.h)
+            area.x += look.placed.rect.x
+            area.y += look.placed.rect.y
+            let words = Words.read(r, mut notes, shape.child("txBody"), settings, area)
+            shapes.push("{\"id\":${quoted(id)},\"layers\":${look.layers.len()},\"levels\":${levels_json(settings.levels)},\"body\":${body_json(settings.body)},\"words\":${words_json(words)}}")
+        }
+        let texts: Vec<str> = []
+        for text in slide_text(root) { texts.push(quoted(text)) }
+        let made = "{\"title\":${quoted_or_null(slide_title(root))},\"text\":${joined(texts)},\"layout\":${quoted_or_null(chain.layout_name(deck))},\"shapes\":${joined(shapes)}}"
+        let wrong: Vec<str> = []
+        compare_text(mut wrong, "text", made, wanted, 0.002)
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+fn focus_json(f: Focus) -> str {
+    match f {
+        .Linear(own) => "[\"linear\",${own.angle},${own.is_scaled}]"
+        .Circle(r) => "[\"circle\",${rect_json(r)}]"
+        .Box(r) => "[\"box\",${rect_json(r)}]"
+    }
+}
+
+fn paint_json(p: Paint) -> str {
+    match p {
+        .None => "\"none\""
+        .Solid(c) => color_json(c)
+        .Gradient(g) => {
+            let stops: Vec<str> = []
+            for s in g.stops { stops.push("[${s.offset},${color_json(s.color)}]") }
+            "{\"stops\":${joined(stops)},\"focus\":${focus_json(g.focus)}}"
+        }
+        .Pattern(own) => "{\"pattern\":${quoted(own.name)},\"front\":${color_json(own.front)},\"back\":${color_json(own.back)}}"
+        .Picture(own) => {
+            let tile = if own.tile is .Some(t) { quoted("Tile { offset: (${t.offset.x}, ${t.offset.y}), scale: (${t.scale.x}, ${t.scale.y}), align: \"${t.align}\" }") } else { "null" }
+            "{\"source\":${rect_json(own.source)},\"target\":${rect_json(own.target)},\"tile\":$tile,\"opacity\":${own.opacity}}"
+        }
+    }
+}
+
+fn head_text(head: Option<Head>) -> str {
+    let .Some(h) = head else { return "None" }
+    "Some(Head { kind: \"${h.kind}\", width: ${h.width}, length: ${h.length} })"
+}
+
+fn line_json(l: Line) -> str {
+    let dash: Vec<str> = []
+    for d in l.dash { dash.push("$d") }
+    let (cap, join) = (variant("${l.cap}").replace("\"", ""), variant("${l.join}").replace("\"", ""))
+    let rest = "dash: [${std.text.join(dash, ", ")}], cap: $cap, join: $join, head: ${head_text(l.head)}, tail: ${head_text(l.tail)} }"
+    "{\"paint\":${paint_json(l.paint)},\"width\":${l.width},\"rest\":${quoted(rest)}}"
+}
+
+/// What a walk over the shapes of a slide finds, in the order of drawing.
+struct Found {
+    boxes: Vec<str> = []
+    shadows: Vec<str> = []
+    ids: ShapeIds
+    notes: Remarks = Remarks.new()
+}
+
+fn Found.box(mut f: Found, id: str, kind: str, placed: Placed, parent: Option<str>, look: str) {
+    let flips = "${placed.flip.across},${placed.flip.down}"
+    f.boxes.push("[${quoted(id)},\"$kind\",${rect_json(placed.rect)},${placed.rotation},$flips,${quoted_or_null(parent)},$look]")
+}
+
+/// Walks as drawing will: a shape, or a group with all that is in it.
+fn Found.walk(mut f: Found, r: Reading, tree: Element, around: Surroundings, parent: Option<str>, is_own: bool) {
+    for shape in shapes_in(tree) {
+        if !is_shape(shape) { continue }
+        let id = f.ids.next(own_id(shape))
+        if non_visual(shape) is .Some(own) { if own.child("cNvPr") is .Some(names) { if names.flag("hidden") == .Some(true) { continue } } }
+        if !is_own && Placeholder.of(shape).is_some() { continue }
+        if shape.is("grpSp") {
+            let .Some(properties) = shape.child("grpSpPr") else { continue }
+            let group = Xfrm { placed: Placed { rect: drawing.Rect.new(0.0, 0.0, 0.0, 0.0) }, child: drawing.Rect.new(0.0, 0.0, 0.0, 0.0) }
+            let is_placed = false
+            if properties.child("xfrm") is .Some(e) {
+                if read_xfrm(e) is .Some(own) {
+                    group = own
+                    is_placed = true
+                }
+            }
+            if is_placed && is_own { f.box(id, "group", around.space.place(group), parent, "null,false") }
+            let own_fill = Paint.child(r, mut f.notes, properties, .None)
+            let fill = if own_fill.is_some() { own_fill } else { around.fill.clone() }
+            let inner = Surroundings { space: if is_placed { around.space.inside(group) } else { around.space }, fill, background: around.background.clone() }
+            f.walk(r, shape, inner, .Some(id), is_own)
+            continue
+        }
+        let .Some(look) = ShapeLook.read(r, mut f.notes, shape, around) else { continue }
+        if look.effects(r) is .Some(effects) {
+            for s in read_effects(r, mut f.notes, effects) { f.shadows.push("[${color_json(s.color)},${s.offset.x},${s.offset.y},${s.blur}]") }
+        }
+        // The average color of the only picture in the deck. Its bytes are read for that, so drawing does it.
+        let fill = if look.fill is .Picture(_) { "\"7f007fff\"" } else { color_or_null(look.fill.color()) }
+        if is_own { f.box(id, look.kind(), look.placed, parent, "$fill,${look.line.is_visible()}") }
+    }
+}
+
+test "shapes are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("shapes")?
+        let deck = sample_deck()?
+        let chain = deck.chain("ppt/slides/shapes.xml")?
+        let r = Reading.of(deck, chain)
+        let notes = Remarks.new()
+        let background = read_background(r, mut notes)
+        let found = Found { ids: ShapeIds.new() }
+        let layers = chain.layers()
+        for k in 0..chain.visible_layers(deck) {
+            let i = chain.visible_layers(deck) - 1 - k
+            found.ids = ShapeIds.new()
+            if shape_tree(root_of(deck.package.trees[layers[i].tree])) is .Some(tree) {
+                found.walk(r.at(layers[i].part), tree, Surroundings { space: Space.root(), background: background.clone() }, .None, i == 0)
+            }
+        }
+        let wrong: Vec<str> = []
+        compare_text(mut wrong, "background", color_or_null(background.color()), field(wanted, "background"), 0.0)
+        compare_text(mut wrong, "boxes", joined(found.boxes), field(wanted, "boxes"), 0.002)
+        compare_text(mut wrong, "shadows", joined(found.shadows), field(wanted, "shadows"), 0.002)
+        let ids = ShapeIds.new()
+        let .Some(tree) = shape_tree(chain.slide_root(deck)) else { return }
+        for shape in tree.all("sp") {
+            let id = ids.next(own_id(shape))
+            let .Some(properties) = shape.child("spPr") else { continue }
+            let line = Line {}
+            if properties.child("ln") is .Some(ln) { line.apply(r, mut notes, ln, .None) }
+            let fill = if Paint.child(r, mut notes, properties, .None) is .Some(own) { paint_json(own) } else { "null" }
+            compare_text(mut wrong, id, "{\"fill\":$fill,\"line\":${line_json(line)}}", field(field(wanted, "own"), id), 0.002)
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+/// A path of a drawing: its fill, its line and its bounds.
+fn drawn_line(line: Line, bounds: drawing.Rect) -> Option<str> {
+    if !line.is_visible() || line.width <= 0.0 { return .None }
+    .Some("[null,[${color_or_null(line.paint.color())},${line.width}],${rect_json(bounds)}]")
+}
+
+test "tables are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("tables")?
+        let deck = sample_deck()?
+        let chain = deck.chain("ppt/slides/tables.xml")?
+        let r = Reading.of(deck, chain)
+        let notes = Remarks.new()
+        let wrong: Vec<str> = []
+        let .Some(tree) = shape_tree(chain.slide_root(deck)) else { return }
+        let index: u64 = 0
+        for frame in tree.all("graphicFrame") {
+            let own = item(wanted, index)
+            let .Some(tbl) = frame.path(["graphic", "graphicData", "tbl"]) else { continue }
+            let table = Table.read(r, mut notes, tbl, 300.0)
+            // The rows in Rust have grown with their text.
+            let heights: Vec<f64> = []
+            for i in 0..field(own, "rows").len() { heights.push(number_of(item(field(own, "rows"), i))) }
+            if heights.len() != table.rows.len() {
+                wrong.push("table $index has ${table.rows.len()} rows")
+                continue
+            }
+            for i in 0..heights.len() { if table.rows[i] > heights[i] + 0.002 { wrong.push("row $i of table $index is ${table.rows[i]} high") } }
+            let (xs, ys) = (starts_of(table.columns), starts_of(heights))
+            let columns: Vec<str> = []
+            for w in table.columns { columns.push("$w") }
+            let merged: Vec<str> = []
+            for m in table.merged() { merged.push("[${m.at.row},${m.at.column},${m.rows},${m.columns}]") }
+            let cells: Vec<str> = []
+            let paths: Vec<str> = []
+            for i in 0..table.cells.len() {
+                let c = table.cells[i]
+                let room = drawing.Rect.new(xs[c.column], ys[c.row], xs[c.column + c.column_span] - xs[c.column], ys[c.row + c.row_span] - ys[c.row])
+                let settings = TextSettings { levels: table.levels_of(c).to_owned(), body: c.body.clone() }
+                let words = Words.read(r, mut notes, table.text_of(tbl, i), settings, room)
+                cells.push("[${c.row},${c.column},${look_json(words.paragraphs[0].look)},${rect_json(words.area)},${variant("${words.anchor}")}]")
+                if table.fill_of(c) is .Some(fill) { if fill.is_visible() { paths.push("[${color_or_null(fill.color())},null,${rect_json(room)}]") } }
+            }
+            for row in 0..table.rows.len() {
+                for column in 0..=table.columns.len() {
+                    let .Some(line) = table.line_left_of(row, column) else { continue }
+                    if drawn_line(line, drawing.Rect.new(xs[column], ys[row], 0.0, heights[row])) is .Some(path) { paths.push(path) }
+                }
+            }
+            for row in 0..=table.rows.len() {
+                for column in 0..table.columns.len() {
+                    let .Some(line) = table.line_above(row, column) else { continue }
+                    if drawn_line(line, drawing.Rect.new(xs[column] - line.width / 2.0, ys[row], table.columns[column] + line.width, 0.0)) is .Some(path) { paths.push(path) }
+                }
+            }
+            let made = "{\"columns\":${joined(columns)},\"rows\":${field(own, "rows").encode()},\"merged\":${joined(merged)},\"cells\":${joined(cells)},\"paths\":${joined(paths)}}"
+            compare_text(mut wrong, "table $index", made, own, 0.003)
+            index += 1
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert index == wanted.len() && index > 30
+    }
+}
+
+fn list_start(all: Vec<str>) -> str {
+    let first: Vec<str> = []
+    for i in 0..std.num.min(all.len(), 9) { first.push(all[i].clone()) }
+    "[${all.len()},${joined(first)}]"
+}
+
+fn values_json(values: Vec<Option<f64>>) -> str {
+    let out: Vec<str> = []
+    for v in values { out.push(if v is .Some(own) { "$own" } else { "null" }) }
+    list_start(out)
+}
+
+test "the data of charts is the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("charts")?
+        let deck = sample_deck()?
+        let chain = deck.chain("ppt/slides/charts.xml")?
+        let r = Reading.of(deck, chain)
+        let wrong: Vec<str> = []
+        let .Object { keys: names, .. } = wanted else { return }
+        for i in 0..names.len() {
+            let name = names[i]
+            let own = field(wanted, name)
+            let notes = Remarks.new()
+            let .Some(chart) = Chart.open(r, mut notes, "ppt/charts/chart${i + 1}.xml") else {
+                wrong.push("$name is no chart")
+                continue
+            }
+            let categories: Vec<str> = []
+            for c in chart.categories { categories.push(quoted(c)) }
+            let groups: Vec<str> = []
+            for g in chart.groups {
+                let series: Vec<str> = []
+                for s in g.series { series.push("[${s.index},${quoted(s.name)},${values_json(s.values)}]") }
+                groups.push("[\"${g.kind.name()}\",${quoted(g.grouping)},${joined(series)}]")
+            }
+            let rows: Vec<str> = []
+            for row in data_table(chart) {
+                let cells: Vec<str> = []
+                for cell in row { cells.push(quoted(cell)) }
+                rows.push(joined(cells))
+            }
+            compare_text(mut wrong, "$name.title", quoted_or_null(chart.title()), field(own, "title"), 0.0)
+            compare_text(mut wrong, "$name.categories", list_start(categories), field(own, "categories"), 0.0)
+            compare_text(mut wrong, "$name.groups", joined(groups), field(own, "groups"), 1e-9)
+            compare_text(mut wrong, "$name.table", list_start(rows), field(own, "table"), 0.0)
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert names.len() == 20
+    }
+}
+
+/// A path that drawing makes of a chart, with only what is known of it without fonts.
+struct Expected { fill: Option<drawing.Color>, line: Option<Line>, bounds: Option<drawing.Rect> }
+
+fn is_expected(e: Expected, path: std.json.Value) -> bool {
+    let stroke = if e.line is .Some(l) { "[${color_or_null(l.paint.color())},${l.width}]" } else { "null" }
+    let bounds = if e.bounds is .Some(b) { rect_json(b) } else { item(path, 2).encode() }
+    let wrong: Vec<str> = []
+    compare_text(mut wrong, "", "[${color_or_null(e.fill)},$stroke,$bounds]", path, 0.03)
+    wrong.is_empty()
+}
+
+/// The place of the plot, from the lines across it.
+fn plot_place(paths: std.json.Value) -> Option<drawing.Rect> {
+    let found: Option<drawing.Rect> = .None
+    for i in 0..paths.len() {
+        let path = item(paths, i)
+        if !item(path, 0).is_null() || text_in(item(item(path, 1), 0)) != "d9d9d9ff" { continue }
+        let b = item(path, 2)
+        let (x, y, w, h) = (number_of(item(b, 0)), number_of(item(b, 1)), number_of(item(b, 2)), number_of(item(b, 3)))
+        if found is .Some(old) {
+            let (left, top) = (std.f64.min(old.x, x), std.f64.min(old.y, y))
+            found = .Some(drawing.Rect.new(left, top, std.f64.max(old.x + old.w, x + w) - left, std.f64.max(old.y + old.h, y + h) - top))
+        } else { found = .Some(drawing.Rect.new(x, y, w, h)) }
+    }
+    found
+}
+
+fn spot_in(area: drawing.Rect, is_transposed: bool, along: f64, value: f64) -> drawing.Point {
+    if is_transposed { drawing.Point.at(area.x + value * area.w, area.y + area.h - along * area.h) } else { drawing.Point.at(area.x + along * area.w, area.y + area.h - value * area.h) }
+}
+
+fn bounds_of(points: Vec<drawing.Point>) -> drawing.Rect {
+    let (left, top, right, bottom) = (points[0].x, points[0].y, points[0].x, points[0].y)
+    for p in points {
+        left = std.f64.min(left, p.x)
+        top = std.f64.min(top, p.y)
+        right = std.f64.max(right, p.x)
+        bottom = std.f64.max(bottom, p.y)
+    }
+    drawing.Rect.new(left, top, right - left, bottom - top)
+}
+
+/// Where a point of a series is, along the categories and along the values, and where it starts.
+fn point_place(chart: Chart, plot: Plot, at: SeriesPlace, i: u64) -> Option<(f64, f64, f64)> {
+    let group = chart.groups[at.group].clone()
+    let values = plot.value_axis(group)?
+    let across = plot.category_axis(group)
+    if group.kind.has_number_x() {
+        let y = value_at(group.series[at.series].values, i)?
+        let x = if group.series[at.series].xs is .Some(xs) { value_at(xs, i)? } else { i.to_f64() + 1.0 }
+        return .Some((plot.axes[across?].fraction(x), plot.axes[values].fraction(y), 0.0))
+    }
+    let reaches = plot.stacks[at.group][at.series].clone()
+    let reach: Option<Reach> = if i < reaches.len() { reaches[i] } else { .None }
+    let own = reach?
+    let on_edge = if across is .Some(axis) { plot.starts_on_edge(chart, axis) } else { false }
+    let from = plot.axes[values].fraction(if group.is_stacked() { own.from } else { plot.axes[values].base() })
+    .Some((plot.category_place(across, on_edge, i.to_f64()), plot.axes[values].fraction(own.to), from))
+}
+
+/// The paths of the values of a chart, in the order of drawing.
+fn expected_paths(r: Reading, mut notes: Remarks, chart: Chart, plot: Plot, area: drawing.Rect) -> Vec<Expected> {
+    let out: Vec<Expected> = []
+    for axis in plot.axes {
+        let .Some(line) = chart.grid_line(r, mut notes, axis) else { continue }
+        let places: Vec<f64> = []
+        if axis.is_value { for tick in axis.ticks() { places.push(axis.fraction(tick)) } } else { for i in 0..=plot.count { places.push(i.to_f64() / plot.count.to_f64()) } }
+        let is_along = if plot.has_number_x { axis.is_vertical } else { axis.is_value }
+        for f in places {
+            let ends = if is_along { [spot_in(area, plot.is_transposed, 0.0, f), spot_in(area, plot.is_transposed, 1.0, f)] } else { [spot_in(area, plot.is_transposed, f, 0.0), spot_in(area, plot.is_transposed, f, 1.0)] }
+            out.push(Expected { fill: .None, line: .Some(line.clone()), bounds: .Some(bounds_of([ends[0], ends[1]])) })
+        }
+    }
+    for turn in 0..3 {
+        for g in 0..chart.groups.len() {
+            let group = chart.groups[g].clone()
+            let is_bar = group.kind == .Column || group.kind == .Bar
+            if turn != if group.kind == .Area { 0 } else if is_bar { 1 } else { 2 } { continue }
+            for s in 0..group.series.len() {
+                let at = SeriesPlace { group: g, series: s }
+                let main = chart.look(r, mut notes, at, .None)
+                let count = group.series[s].values.len()
+                if is_bar {
+                    let settings = chart.bars(group)
+                    let slots = if group.is_stacked() { 1.0 } else { 1.0 + (group.series.len() - 1).to_f64() * (1.0 - settings.overlap) }
+                    let bar = 1.0 / plot.count.to_f64() / (slots + settings.gap)
+                    let offset = 0.0 - bar * slots / 2.0 + if group.is_stacked() { 0.0 } else { bar * (1.0 - settings.overlap) * s.to_f64() }
+                    if plot.category_axis(group) is .Some(axis) { if plot.axes[axis].is_reversed { offset = 0.0 - offset - bar } }
+                    for i in 0..count {
+                        let .Some((along, to, from)) = point_place(chart, plot, at, i) else { continue }
+                        let look = chart.look(r, mut notes, at, .Some(i))
+                        let room = bounds_of([spot_in(area, plot.is_transposed, along + offset, from), spot_in(area, plot.is_transposed, along + offset + bar, to)])
+                        if look.fill.is_visible() { out.push(Expected { fill: look.fill.color(), line: .None, bounds: .Some(room) }) }
+                        if look.line.is_visible() { out.push(Expected { fill: .None, line: .Some(look.line.clone()), bounds: .Some(room) }) }
+                    }
+                    continue
+                }
+                let points: Vec<drawing.Point> = []
+                let has_gap = false
+                for i in 0..count {
+                    if point_place(chart, plot, at, i) is .Some((along, to, from)) {
+                        points.push(spot_in(area, plot.is_transposed, along, to))
+                        if group.kind == .Area { points.push(spot_in(area, plot.is_transposed, along, from)) }
+                    } else { has_gap = true }
+                }
+                if points.is_empty() { continue }
+                if group.kind == .Area { out.push(Expected { fill: main.fill.color(), line: .None, bounds: if has_gap { .None } else { .Some(bounds_of(points)) } }) }
+                if group.kind == .Bubble {
+                    let settings = chart.bubbles(group)
+                    for i in 0..count {
+                        let .Some((along, to, _)) = point_place(chart, plot, at, i) else { continue }
+                        let size = std.f64.abs(value_at(group.series[s].sizes, i) ?? 1.0)
+                        let radius = std.f64.max(std.f64.min(area.w, area.h) * 0.125 * settings.scale * std.f64.sqrt(size / settings.largest), 0.5)
+                        let p = spot_in(area, false, along, to)
+                        out.push(Expected { fill: chart.look(r, mut notes, at, .Some(i)).fill.color(), line: .None, bounds: .Some(drawing.Rect.new(p.x - radius, p.y - radius, radius * 2.0, radius * 2.0)) })
+                    }
+                }
+                if group.kind.is_line() {
+                    let joints = chart.joints(at)
+                    let is_whole = !joints.is_smooth && (!has_gap || joints.spans_gaps)
+                    if joints.is_connected && main.line.is_visible() && points.len() > 1 { out.push(Expected { fill: .None, line: .Some(main.line.clone()), bounds: if is_whole { .Some(bounds_of(points)) } else { .None } }) }
+                    if chart.marker(r, mut notes, at) is .Some(marker) {
+                        // Crosses and dashes are smaller than their size, or have no fill.
+                        let is_full = marker.symbol == "circle" || marker.symbol == "square" || marker.symbol == "diamond"
+                        let half = marker.size / 2.0 * if marker.symbol == "diamond" { 1.2 } else { 1.0 }
+                        for p in points { if is_full && marker.look.fill.is_visible() { out.push(Expected { fill: marker.look.fill.color(), line: .None, bounds: .Some(drawing.Rect.new(p.x - half, p.y - half, half * 2.0, half * 2.0)) }) } }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn expected_texts(r: Reading, mut notes: Remarks, chart: Chart, plot: Plot) -> Vec<str> {
+    let base = chart.base_text(r, mut notes)
+    let out: Vec<str> = []
+    if chart.title_settings(r, mut notes, base) is .Some(title) { out.push(title.text.clone()) }
+    if chart.legend(r, mut notes, base) is .Some(legend) { for e in legend.entries { out.push(e.text.clone()) } }
+    let is_radar = chart.groups[0].kind == .Radar
+    if is_radar {
+        for text in chart.categories { out.push(text.clone()) }
+        for text in chart.radar_axis(chart.groups[0]).tick_labels() { out.push(text.clone()) }
+    }
+    for axis in plot.axes {
+        if is_radar || axis.is_deleted { continue }
+        if chart.axis_title(r, mut notes, axis, base) is .Some(title) { out.push(title.text.clone()) }
+        if chart.tick_label_position(axis) == "none" { continue }
+        if axis.is_value { for text in axis.tick_labels() { out.push(text.clone()) } } else { for text in chart.categories { out.push(text.clone()) } }
+    }
+    for g in 0..chart.groups.len() {
+        let group = chart.groups[g].clone()
+        for s in 0..group.series.len() {
+            let at = SeriesPlace { group: g, series: s }
+            let .Some(common) = chart.label_settings(r, mut notes, at, base) else { continue }
+            let total: f64 = 0.0
+            for v in group.series[s].values { if v is .Some(own) { total += std.f64.abs(own) } }
+            for i in 0..group.series[s].values.len() {
+                let .Some(value) = group.series[s].values[i] else { continue }
+                let share: Option<f64> = if group.kind.is_round() { .Some(std.f64.abs(value) / total) } else { .None }
+                if chart.point_label(r, mut notes, common, at, i, share) is .Some(label) { out.push(label.text.clone()) }
+            }
+        }
+    }
+    out
+}
+
+test "the looks, axes and labels of charts are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = fixture("charts")?
+        let deck = sample_deck()?
+        let chain = deck.chain("ppt/slides/charts.xml")?
+        let r = Reading.of(deck, chain)
+        let wrong: Vec<str> = []
+        let checked: u64 = 0
+        let .Object { keys: names, .. } = wanted else { return }
+        for i in 0..names.len() {
+            let name = names[i]
+            // Drawing leaves most of its thousands of names out.
+            if name == "hostile" { continue }
+            let (paths, texts) = (field(field(wanted, name), "paths"), field(field(wanted, name), "texts"))
+            let notes = Remarks.new()
+            let .Some(chart) = Chart.open(r, mut notes, "ppt/charts/chart${i + 1}.xml") else { continue }
+            let plot = chart.plot(drawing.Point.at(370.0, 270.0), chart.base_text(r, mut notes).size)
+            let made = expected_texts(r, mut notes, chart, plot)
+            made.sort()
+            let own: Vec<str> = []
+            for k in 0..texts.len() { own.push(text_in(item(texts, k))) }
+            own.sort()
+            if made != own { wrong.push("$name says ${std.text.join(made, "|")}, not ${std.text.join(own, "|")}") }
+            // Radar and round charts have no plot between axes.
+            if chart.groups[0].kind == .Radar { continue }
+            let .Some(area) = plot_place(paths) else { continue }
+            let at: u64 = 0
+            for e in expected_paths(r, mut notes, chart, plot, area) {
+                let k = at
+                while k < paths.len() && !is_expected(e, item(paths, k)) { k += 1 }
+                if k == paths.len() {
+                    wrong.push("$name has no path ${color_or_null(e.fill)} ${if e.line is .Some(l) { line_json(l) } else { "null" }} ${if e.bounds is .Some(b) { rect_json(b) } else { "null" }} after $at of ${paths.len()}")
+                } else {
+                    at = k + 1
+                    checked += 1
+                }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert checked > 100
+    }
+}

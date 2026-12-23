@@ -1,0 +1,135 @@
+namespace slide_files
+
+/// All points of a path, with those that only pull a curve.
+fn points_in(path: drawing.Path) -> Vec<drawing.Point> {
+    let all: Vec<drawing.Point> = []
+    for s in path.segments {
+        match s {
+            .Move(a) => all.push(a)
+            .Line(a) => all.push(a)
+            .Quad(a, b) => {
+                all.push(a)
+                all.push(b)
+            }
+            .Cubic(a, b, c) => {
+                all.push(a)
+                all.push(b)
+                all.push(c)
+            }
+            .Close => {}
+        }
+    }
+    all
+}
+
+fn xml_of(source: str) -> office_files.Xml fails { office_files.Error } { office_files.Xml.parse(source.clone(), .Slide)? }
+
+test "every preset draws inside a sensible area" {
+    let names = preset_names()
+    assert names.len() >= 180
+    let wrong: Vec<str> = []
+    for name in names {
+        assert is_preset(name)
+        for (w, h) in [(200.0f64, 100.0f64), (60.0f64, 180.0f64)] {
+            let geometry = preset_shape(name, [], w, h) ?? Geometry {}
+            if geometry.outlines.is_empty() { wrong.push("$name draws nothing") }
+            let slack = std.f64.max(w, h) * 0.55
+            for outline in geometry.outlines {
+                for p in points_in(outline.path) {
+                    if p.x < 0.0 - slack || p.y < 0.0 - slack || p.x > w + slack || p.y > h + slack { wrong.push("$name at $w x $h reaches ${p.x}, ${p.y}") }
+                }
+            }
+        }
+    }
+    assert wrong == []
+    assert !is_preset("nope") && preset_shape("nope", [], 10.0, 10.0).is_none() && preset_shape("star", [], 1.0, 1.0).is_none()
+    assert preset_shape("callout4", [], 1.0, 1.0).is_none() && preset_shape("", [], 1.0, 1.0).is_none()
+}
+
+/// Notes the names in a formula or path that nothing has set yet.
+fn unknown_names(scope: Scope, text: str, mut wrong: Vec<str>, where: str) {
+    let at: u64 = 0
+    loop {
+        let word = word_after(text, at)
+        if word.is_empty() { return }
+        at = word.to
+        let name: str = text[word.from..word.to].clone()
+        if name.contains(":") || "MLQCAZ/".contains(name) || number_in(name).is_some() || scope.built_in(name).is_some() || scope.values.contains(name) { continue }
+        wrong.push("$where uses $name")
+    }
+}
+
+test "every name in the table is set before it is used" {
+    let wrong: Vec<str> = []
+    for i in 0..PRESETS.len() {
+        let name = PRESETS[i].name.clone()
+        let scope = Scope.new(100.0, 100.0)
+        for n in 1u64..=8 { scope.set("adj$n", 0.0) }
+        scope.set("adj", 0.0)
+        for item in PRESETS[i].adjusts.split(";") { if item.contains("=") { scope.set(item.split("=")[0], 0.0) } }
+        for guide in PRESETS[i].guides.split(";") {
+            if guide == "" { continue }
+            let equals = guide.find("=")?
+            let formula: str = guide[equals + 1..].clone()
+            if formula.contains(" ") {
+                let op = word_after(formula, 0)
+                unknown_names(scope, formula[op.to..], mut wrong, name)
+            } else {
+                let from: u64 = if formula.starts_with("-") { 1 } else { 0 }
+                unknown_names(scope, formula[from..].clone().replace("*", " ").replace("/", " ").replace("+", " ").replace("-", " "), mut wrong, name)
+            }
+            scope.set(guide[..equals], 0.0)
+        }
+        unknown_names(scope, PRESETS[i].text, mut wrong, name)
+        unknown_names(scope, PRESETS[i].paths, mut wrong, name)
+        if i > 0 { assert std.text.cmp(PRESETS[i - 1].name, PRESETS[i].name) == .Less }
+    }
+    assert wrong == []
+}
+
+test "adjustments move the outline" {
+    let wide = preset_shape("rightArrow", [Adjust { name: "adj2", value: 100000.0 }], 200.0, 100.0) ?? Geometry {}
+    assert wide.text == .Some(drawing.Rect.new(0.0, 25.0, 150.0, 50.0))
+}
+
+test "custom outlines that make no sense do no harm" {
+    let tree = xml_of("<a:custGeom><a:gdLst><a:gd name=\"x\" fmla=\"*/ 1 1 0\"/><a:gd name=\"y\" fmla=\"+- y y 1\"/><a:gd name=\"w\" fmla=\"val w\"/><a:gd fmla=\"\"/><a:gd name=\"\" fmla=\"sqrt -1\"/></a:gdLst><a:pathLst><a:path w=\"0\" h=\"-1\"><a:lnTo><a:pt x=\"nope\" y=\"x\"/></a:lnTo><a:arcTo wR=\"1e308\" hR=\"1e308\" stAng=\"1\" swAng=\"1e30\"/><a:close/><a:close/></a:path><a:path w=\"NaN\"><a:moveTo/><a:cubicBezTo><a:pt/><a:pt/></a:cubicBezTo></a:path></a:pathLst></a:custGeom>")?
+    let made = custom_shape(root_of(tree), 10.0, 10.0)
+    assert made.outlines.len() == 1
+    for p in points_in(made.outlines[0].path) { assert drawing.is_finite(p.x) && std.f64.abs(p.y) <= 1000000.0 }
+    // The last point is the pen again, as a closed figure has none.
+    let scope = Scope.new(10.0, 20.0)
+    assert scope.formula("*/ 6 7 0") == 0.0 && scope.formula("") == 0.0 && scope.formula("pin 1 0 5") == 1.0 && scope.formula("nope 1 2 3") == 0.0
+    assert scope.formula("?: 0 1 2") == 2.0 && scope.formula("*/ ss 2 1") == 20.0 && scope.get("wd7") == 0.0 && scope.get("inf") == 0.0
+}
+
+test "angles without end and sizes that are no numbers do no harm" {
+    let zero: f64 = 0.0
+    let sizes: [f64; 6] = [0.0, -5.0, 1e300, zero / zero, 1.0 / zero, 0.001]
+    let values: [f64; 7] = [0.0, -1.0, 1e300, -1e300, 1e17, 60000.0, 5e-324]
+    for name in preset_names() {
+        for size in sizes {
+            for value in values {
+                let all: Vec<Adjust> = []
+                for i in 1u64..=8 { all.push(Adjust { name: "adj$i", value }) }
+                let made = preset_shape(name, all, size, 10.0) ?? Geometry {}
+                for outline in made.outlines { for p in points_in(outline.path) { assert drawing.is_finite(p.x) && drawing.is_finite(p.y) } }
+            }
+        }
+    }
+}
+
+test "a custom path with too many steps ends" {
+    let source = "<a:custGeom><a:pathLst><a:path>${"<a:lnTo/>".repeat(100)}<a:moveTo><a:pt x=\"1\" y=\"1\"/></a:moveTo>${"<a:lnTo><a:pt x=\"1\" y=\"2\"/></a:lnTo>".repeat(210000)}</a:path><a:path><a:moveTo><a:pt/></a:moveTo><a:lnTo><a:pt/></a:lnTo></a:path></a:pathLst></a:custGeom>"
+    let tree = xml_of(source)?
+    let made = custom_shape(root_of(tree), 10.0, 10.0)
+    assert made.outlines.len() == 1 && made.outlines[0].path.segments.len() == MAX_STEPS - 100
+}
+
+test "a preset takes no more than the first adjustments" {
+    let source = "<a:prstGeom prst=\"rect\"><a:avLst>${"<a:gd name=\"adj\" fmla=\"val 5\"/>".repeat(70)}</a:avLst></a:prstGeom>"
+    let tree = xml_of(source)?
+    assert read_adjusts(root_of(tree)).len() == 64
+    let odd = xml_of("<a:prstGeom><a:avLst><a:gd name=\"adj1\" fmla=\"val  -7\"/><a:gd name=\"a\" fmla=\"val x\"/><a:gd fmla=\"val 1\"/><a:gd name=\"b\" fmla=\"*/ 1 2 3\"/></a:avLst></a:prstGeom>")?
+    assert read_adjusts(root_of(odd)) == [Adjust { name: "adj1", value: -7.0 }]
+}

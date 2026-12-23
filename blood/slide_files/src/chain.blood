@@ -1,0 +1,195 @@
+namespace slide_files
+
+/// A part with the place of its tree in the package.
+@derive(Eq, Show)
+pub struct OpenPart { pub part: str, pub tree: u64 }
+
+/// A slide with everything it inherits from: where the trees are, and the colors and fonts it sees.
+///
+/// It holds no content of the slide, so it stays right while trees change. Make a new one when a slide gets another layout,
+/// when a theme or a color map changes, and after [[Deck.restore]].
+@derive(Eq, Show)
+pub struct Chain {
+    /// The slide, or the layout or master when the chain is for one.
+    pub slide: OpenPart,
+    pub layout: Option<OpenPart> = .None,
+    pub master: Option<OpenPart> = .None,
+    pub scheme: Scheme,
+    /// The tree of the theme, with its styles.
+    pub theme: Option<u64> = .None,
+    /// The tree with the table styles of the file.
+    pub table_styles: Option<u64> = .None,
+    /// The tree of [[Deck.main]], with the text style for everything.
+    pub main: u64,
+    /// Charts and diagrams that the slide, its layout and its master show.
+    pub inner: Vec<OpenPart> = [],
+}
+
+/// Opens a tree, or nothing when the part is damaged or not there.
+fn open_part(mut package: office_files.Package, move name: Option<str>) -> Option<OpenPart> {
+    let .Some(part) = name else { return .None }
+    let tree = package.open_xml(part) catch { office_files.Error { .. } => return .None }
+    .Some(OpenPart { part, tree })
+}
+
+fn open_linked(mut package: office_files.Package, owner: str, kind: str) -> Option<OpenPart> {
+    let name = linked_part(package, owner, kind)
+    open_part(mut package, move name)
+}
+
+/// The color map that a slide or layout has instead of its master's.
+fn own_map(root: Element) -> Option<Element> { root.path(["clrMapOvr", "overrideClrMapping"]) }
+
+/// Finds what `part` (a slide, layout or master) inherits from, and opens it.
+///
+/// This looks only at the parts that the slide leads to, so it takes no longer in a large deck.
+pub fn Deck.chain(mut d: Deck, part: str) -> Chain fails { office_files.Error } {
+    let slide = OpenPart { part: part.clone(), tree: d.package.open_xml(part)? }
+    let layout: Option<OpenPart> = .None
+    let master: Option<OpenPart> = .None
+    let kind = root_of(d.package.trees[slide.tree]).local().to_owned()
+    if kind == "sldLayout" {
+        master = open_linked(mut d.package, part, "slideMaster")
+    } else if kind != "sldMaster" {
+        layout = open_linked(mut d.package, part, "slideLayout")
+        if layout is .Some(own) { master = open_linked(mut d.package, own.part, "slideMaster") }
+    }
+    let owner = if master is .Some(own) { own.part.clone() } else { part.clone() }
+    let theme_part = open_linked(mut d.package, owner, "theme")
+    let theme = if theme_part is .Some(own) { Theme.read(root_of(d.package.trees[own.tree])) } else { Theme.plain() }
+    if open_linked(mut d.package, part, "themeOverride") is .Some(own) { theme.override_with(root_of(d.package.trees[own.tree])) }
+    let table_styles = d.table_styles()
+    let chain = Chain {
+        scheme: d.scheme_for(move theme, slide, layout, master), slide, layout, master, table_styles, main: d.main_tree,
+        theme: if theme_part is .Some(own) { .Some(own.tree) } else { .None },
+    }
+    for layer in chain.layers() { d.open_inner(layer, mut chain.inner) }
+    chain
+}
+
+/// Takes the schemes that a part with overrides has.
+fn Theme.override_with(mut t: Theme, root: Element) {
+    let over = Theme.read(root)
+    if root.child("clrScheme").is_some() { t.colors = over.colors.clone() }
+    if root.child("fontScheme").is_some() {
+        t.major = over.major.clone()
+        t.minor = over.minor.clone()
+    }
+}
+
+fn Deck.scheme_for(d: Deck, move theme: Theme, slide: OpenPart, layout: Option<OpenPart>, master: Option<OpenPart>) -> Scheme {
+    let top = root_of(d.package.trees[slide.tree])
+    if own_map(top) is .Some(map) { return Scheme.new(move theme, .Some(map)) }
+    if layout is .Some(own) { if own_map(root_of(d.package.trees[own.tree])) is .Some(map) { return Scheme.new(move theme, .Some(map)) } }
+    let base = if master is .Some(own) { root_of(d.package.trees[own.tree]) } else { top }
+    Scheme.new(move theme, base.child("clrMap"))
+}
+
+fn Deck.table_styles(mut d: Deck) -> Option<u64> {
+    let name: Option<str> = if d.package.has("ppt/tableStyles.xml") { .Some("ppt/tableStyles.xml") } else { d.styles_part.clone() }
+    let .Some(own) = open_part(mut d.package, move name) else { return .None }
+    .Some(own.tree)
+}
+
+/// More charts and diagrams than this on one slide are left closed, and are not drawn.
+const MAX_INNER_PARTS: u64 = 1000
+
+/// Opens the charts and diagrams that a layer shows, so that they can be read while the deck is only read.
+fn Deck.open_inner(mut d: Deck, layer: OpenPart, mut out: Vec<OpenPart>) {
+    let top = root_of(d.package.trees[layer.tree])
+    // Most slides have none.
+    if top.find("graphicFrame").is_none() { return }
+    let ids: Vec<str> = []
+    for data in top.tree.find_all(top.id, "graphicData") {
+        let e = Element { tree: top.tree, id: data }
+        let id: Option<str> = if e.child("chart") is .Some(chart) { chart.rel_id("id") } else if e.child("relIds") is .Some(diagram) { diagram.rel_id("dm") } else { .None }
+        if id is .Some(own) { ids.push(own) }
+    }
+    if ids.is_empty() { return }
+    let links = Links.of(d.package, layer.part)
+    for id in ids {
+        if out.len() >= MAX_INNER_PARTS { return }
+        let part: Option<str> = if links.part(id) is .Some(name) { .Some(name.to_owned()) } else { .None }
+        let .Some(opened) = open_part(mut d.package, move part) else { continue }
+        // A diagram names the part with its drawing, which the slide leads to.
+        let drawn = root_of(d.package.trees[opened.tree]).find("dataModelExt")
+        let drawing_id: Option<str> = if drawn is .Some(e) { e.attr("relId") } else { .None }
+        out.push(opened)
+        let .Some(own) = drawing_id else { continue }
+        let picture: Option<str> = if links.part(own) is .Some(name) { .Some(name.to_owned()) } else { .None }
+        if open_part(mut d.package, move picture) is .Some(more) { out.push(more) }
+    }
+}
+
+/// The slide, then its layout and its master, as far as there are any.
+pub fn Chain.layers(c: Chain) -> Vec<OpenPart> {
+    let out = [c.slide.clone()]
+    if c.layout is .Some(own) { out.push(own.clone()) }
+    if c.master is .Some(own) { out.push(own.clone()) }
+    out
+}
+
+/// How many of [[Chain.layers]] show. Each can hide the shapes of those behind it.
+pub fn Chain.visible_layers(c: Chain, d: Deck) -> u64 {
+    let layers = c.layers()
+    for i in 0..layers.len() { if root_of(d.package.trees[layers[i].tree]).flag("showMasterSp") == .Some(false) { return i + 1 } }
+    layers.len()
+}
+
+pub fn Chain.slide_root(c: Chain, d: Deck) -> Element { root_of(d.package.trees[c.slide.tree]) }
+
+pub fn Chain.layout_root(c: Chain, d: Deck) -> Option<Element> {
+    let .Some(own) = c.layout else { return .None }
+    .Some(root_of(d.package.trees[own.tree]))
+}
+
+pub fn Chain.master_root(c: Chain, d: Deck) -> Option<Element> {
+    let .Some(own) = c.master else { return .None }
+    .Some(root_of(d.package.trees[own.tree]))
+}
+
+/// The layout's name.
+pub fn Chain.layout_name(c: Chain, d: Deck) -> Option<str> { name_of_layout(c.layout_root(d)?) }
+
+/// An element by the place of its tree in the package. Unlike an [[Element]] it can be kept while the deck changes.
+@derive(Copy, Eq, Show)
+pub struct Place { pub tree: u64, pub id: office_files.NodeId }
+
+/// The element at a place.
+pub fn Deck.at(d: Deck, place: Place) -> Element { Element { tree: d.package.trees[place.tree], id: place.id } }
+
+/// The layout and master shapes that a placeholder inherits from, the nearest first.
+pub fn Chain.parents(c: Chain, d: Deck, own: Placeholder) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let wanted = own.clone()
+    if c.layout is .Some(layout) {
+        if layout_parent(root_of(d.package.trees[layout.tree]), own) is .Some(id) {
+            let place = Place { tree: layout.tree, id }
+            // The layout may give the placeholder a more exact role than the slide does.
+            if Placeholder.of(d.at(place)) is .Some(better) { wanted = better }
+            out.push(place)
+        }
+    }
+    if c.master is .Some(master) {
+        if placeholder_id(root_of(d.package.trees[master.tree]), wanted, .Role) is .Some(id) { out.push(Place { tree: master.tree, id }) }
+    }
+    out
+}
+
+/// The part that a place in one of the layers is in.
+pub fn Chain.part_of(c: Chain, place: Place) -> str {
+    for layer in c.layers() { if layer.tree == place.tree { return layer.part.clone() } }
+    c.slide.part.clone()
+}
+
+fn layout_parent(layout: Element, own: Placeholder) -> Option<office_files.NodeId> {
+    let same = placeholder_id(layout, own, .Same)
+    if same.is_some() { same } else { placeholder_id(layout, own, .Alike) }
+}
+
+/// The master's text style for a placeholder.
+pub fn Chain.text_style(c: Chain, d: Deck, own: Placeholder) -> Option<Place> {
+    let name = match own.role() { .Title => "titleStyle", .Body => "bodyStyle", _ => "otherStyle" }
+    let tree = if c.master is .Some(master) { master.tree } else { c.slide.tree }
+    .Some(Place { tree, id: d.package.trees[tree].path(d.package.trees[tree].root(), ["txStyles", name])? })
+}

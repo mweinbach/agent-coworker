@@ -1,0 +1,271 @@
+namespace slide_files
+
+/// Which way a gradient goes.
+@derive(Copy, Eq, Show)
+pub enum Focus {
+    /// Along a line at an angle in degrees. A scaled one keeps its bands parallel to the other diagonal of the shape.
+    Linear(LinearFocus),
+    /// From a rectangle, as fractions of the shape, outwards in circles.
+    Circle(drawing.Rect),
+    /// From a rectangle outwards in rectangles.
+    Box(drawing.Rect),
+}
+
+@derive(Copy, Eq, Show)
+pub struct LinearFocus { pub angle: f64, pub is_scaled: bool }
+
+@derive(Eq, Show)
+pub struct Gradient { pub stops: Vec<drawing.GradientStop>, pub focus: Focus }
+
+@derive(Eq, Show)
+pub struct Pattern { pub name: str, pub front: drawing.Color, pub back: drawing.Color }
+
+/// How a picture repeats.
+@derive(Eq, Show)
+pub struct Tile {
+    /// In points.
+    pub offset: drawing.Point,
+    pub scale: drawing.Point,
+    /// Where the first one is: `tl`, `ctr` and the like.
+    pub align: str,
+}
+
+/// A change of the colors of a whole picture.
+@derive(Copy, Eq, Show)
+pub enum Recolor {
+    Grayscale,
+    /// White where the picture is at least this bright, from 0 to 1, and black elsewhere.
+    BlackAndWhite(f64),
+    /// Dark parts get the first color and light parts the second.
+    Duotone(drawing.Color, drawing.Color),
+    Luminance(Luminance),
+    /// This color becomes clear.
+    Without(drawing.Color),
+}
+
+/// Both from -1 to 1, where 0 changes nothing.
+@derive(Copy, Eq, Show)
+pub struct Luminance { pub brightness: f64, pub contrast: f64 }
+
+/// Which picture a fill shows, and how. Its pixels are for who draws it.
+@derive(Eq, Show)
+pub struct PictureFill {
+    /// The part with the picture, which the file has.
+    pub part: str,
+    /// In their order.
+    pub changes: Vec<Recolor>,
+    /// The part of the picture to use, as fractions. It can reach outside of the picture.
+    pub source: drawing.Rect,
+    /// Where it goes, as fractions of the shape.
+    pub target: drawing.Rect,
+    pub tile: Option<Tile>,
+    pub opacity: f64,
+}
+
+/// What fills a shape, a line or a letter.
+@derive(Eq, Show)
+pub enum Paint {
+    None,
+    Solid(drawing.Color),
+    Gradient(Gradient),
+    Pattern(Pattern),
+    Picture(PictureFill),
+}
+
+/// How a path of a shape is shaded against the fill of the shape.
+@derive(Copy, Eq, Show)
+pub enum Shade { Normal, None, Lighten, LightenLess, Darken, DarkenLess }
+
+/// Edges given as insets `l`, `t`, `r` and `b`, as a rectangle of fractions.
+pub fn inset_rect(e: Option<Element>) -> drawing.Rect {
+    let .Some(own) = e else { return drawing.Rect.new(0.0, 0.0, 1.0, 1.0) }
+    let l = share_in(own, "l", 0.0)
+    let t = share_in(own, "t", 0.0)
+    drawing.Rect.new(l, t, 1.0 - l - share_in(own, "r", 0.0), 1.0 - t - share_in(own, "b", 0.0))
+}
+
+/// A share in an attribute, such as `50000` for a half.
+fn share_in(e: Element, name: str, otherwise: f64) -> f64 {
+    let .Some(text) = e.attr(name) else { return otherwise }
+    percent_of(text) ?? otherwise
+}
+
+/// A length in an attribute in points, or 0.
+fn length_in(e: Element, name: str) -> f64 { points_of(e.attr(name) ?? "") }
+
+/// The fill among the children of an element. None when it doesn't say, which is not the same as [[Paint.None]].
+pub fn Paint.child(r: Reading, mut notes: Remarks, parent: Element, placeholder: Option<drawing.Color>) -> Option<Paint> {
+    let next = parent.first()
+    while next is .Some(e) {
+        let own = Paint.read(r, mut notes, e, placeholder)
+        if own.is_some() { return own }
+        next = e.next()
+    }
+    .None
+}
+
+/// A fill from its element, such as `solidFill`. None for elements that are no fill.
+pub fn Paint.read(r: Reading, mut notes: Remarks, e: Element, placeholder: Option<drawing.Color>) -> Option<Paint> {
+    let kind = e.local()
+    if kind == "noFill" { return .Some(Paint.None) }
+    if kind == "solidFill" {
+        let .Some(color) = r.chain.scheme.child_color(e, placeholder) else { return .Some(Paint.None) }
+        return .Some(Paint.Solid(color))
+    }
+    if kind == "gradFill" { return read_gradient(r.chain.scheme, e, placeholder) }
+    if kind == "pattFill" {
+        let front = if e.child("fgClr") is .Some(c) { r.chain.scheme.child_color(c, placeholder) } else { Option<drawing.Color>.None }
+        let back = if e.child("bgClr") is .Some(c) { r.chain.scheme.child_color(c, placeholder) } else { Option<drawing.Color>.None }
+        return .Some(Paint.Pattern(Pattern { name: e.attr("prst") ?? "pct50", front: front ?? drawing.BLACK, back: back ?? drawing.WHITE }))
+    }
+    if kind == "blipFill" { return read_picture(r, mut notes, e) }
+    .None
+}
+
+const MAX_STOPS: u64 = 512
+
+fn read_gradient(scheme: Scheme, e: Element, placeholder: Option<drawing.Color>) -> Option<Paint> {
+    let stops: Vec<drawing.GradientStop> = []
+    let seen: u64 = 0
+    let next = e.child("gsLst")?.first()
+    while next is .Some(gs) {
+        if gs.is("gs") {
+            if seen >= MAX_STOPS { break }
+            seen += 1
+            let offset = percent_of(gs.attr("pos") ?? "")
+            let color = scheme.child_color(gs, placeholder)
+            if offset is .Some(at) { if color is .Some(c) { stops.push(drawing.GradientStop { offset: std.f64.clamp(at, 0.0, 1.0), color: c }) } }
+        }
+        next = gs.next()
+    }
+    stops.sort_by { a, b => order_of(a.offset, b.offset) }
+    if stops.is_empty() { return .Some(Paint.None) }
+    if stops.len() == 1 { return .Some(Paint.Solid(stops[0].color)) }
+    .Some(Paint.Gradient(Gradient { stops, focus: read_focus(e) }))
+}
+
+fn read_focus(e: Element) -> Focus {
+    if e.child("path") is .Some(path) {
+        let to = inset_rect(path.child("fillToRect"))
+        return if path.attr_is("path", "circle") { .Circle(to) } else { .Box(to) }
+    }
+    let .Some(line) = e.child("lin") else { return .Linear(LinearFocus { angle: 0.0, is_scaled: false }) }
+    .Linear(LinearFocus { angle: (line.number("ang") ?? 0.0) / 60000.0, is_scaled: line.flag("scaled") ?? false })
+}
+
+fn read_picture(r: Reading, mut notes: Remarks, e: Element) -> Option<Paint> {
+    let blip = e.child("blip")?
+    let .Some(part) = picture_part(r, mut notes, blip) else { return .Some(Paint.None) }
+    let tile: Option<Tile> = .None
+    if e.child("tile") is .Some(t) {
+        tile = .Some(Tile {
+            offset: drawing.Point.at(length_in(t, "tx"), length_in(t, "ty")),
+            scale: drawing.Point.at(share_in(t, "sx", 1.0), share_in(t, "sy", 1.0)),
+            align: t.attr("algn") ?? "tl",
+        })
+    }
+    let opacity = if blip.child("alphaModFix") is .Some(a) { share_in(a, "amt", 1.0) } else { 1.0 }
+    .Some(Paint.Picture(PictureFill {
+        part, changes: recolors(r.chain.scheme, blip), source: inset_rect(e.child("srcRect")), target: inset_rect(e.path(["stretch", "fillRect"])),
+        tile, opacity,
+    }))
+}
+
+/// The part with the picture that a `blip` shows. Pictures outside of the file are never fetched.
+pub fn picture_part(r: Reading, mut notes: Remarks, blip: Element) -> Option<str> {
+    let outside = "A linked picture that is not stored in the file is not drawn."
+    let .Some(id) = blip.rel_id("embed") else {
+        if blip.rel_id("link").is_some() { notes.add(outside) }
+        return .None
+    }
+    let link = r.links.get(id)?
+    if link.is_external {
+        notes.add(outside)
+        return .None
+    }
+    if link.path == "" { return .None }
+    let part = link.path.clone()
+    if r.deck.package.has(part) { return .Some(part) }
+    notes.add(undrawable_picture(part))
+    .None
+}
+
+/// The remark for a picture that can't be read.
+pub fn undrawable_picture(part: str) -> str {
+    let kind = ending_of(part)
+    "A picture in the ${std.text.upper(kind)} format is shown as an empty frame."
+}
+
+const MAX_RECOLORS: u64 = 64
+
+fn recolors(scheme: Scheme, blip: Element) -> Vec<Recolor> {
+    let out: Vec<Recolor> = []
+    let next = blip.first()
+    while next is .Some(e) {
+        if out.len() >= MAX_RECOLORS { break }
+        if read_recolor(scheme, e) is .Some(change) { out.push(change) }
+        next = e.next()
+    }
+    out
+}
+
+fn read_recolor(scheme: Scheme, e: Element) -> Option<Recolor> {
+    let kind = e.local()
+    if kind == "grayscl" { return .Some(.Grayscale) }
+    if kind == "biLevel" { return .Some(.BlackAndWhite(share_in(e, "thresh", 0.5))) }
+    if kind == "lum" { return .Some(.Luminance(Luminance { brightness: share_in(e, "bright", 0.0), contrast: share_in(e, "contrast", 0.0) })) }
+    if kind == "clrChange" { return .Some(.Without(scheme.child_color(e.child("clrFrom")?, .None)?)) }
+    if kind != "duotone" { return .None }
+    let colors: Vec<drawing.Color> = []
+    let next = e.first()
+    while next is .Some(c) {
+        if scheme.color(c, .None) is .Some(color) { colors.push(color) }
+        next = c.next()
+    }
+    if colors.len() == 2 { .Some(.Duotone(colors[0], colors[1])) } else { .None }
+}
+
+pub fn Paint.is_none(p: Paint) -> bool { p is .None }
+
+/// One color that stands for the paint, for lines, text and contrast. None for [[Paint.None]], and for a picture, where it's
+/// the average of the pixels, which only who draws knows.
+pub fn Paint.color(p: Paint) -> Option<drawing.Color> {
+    match p {
+        .Solid(color) => .Some(color)
+        .Gradient(g) => .Some(mix(g.stops[0].color, g.stops[g.stops.len() - 1].color, 0.5))
+        .Pattern(pattern) => .Some(mix(pattern.back, pattern.front, 0.5))
+        _ => .None
+    }
+}
+
+/// Whether anything of the paint can be seen.
+pub fn Paint.is_visible(p: Paint) -> bool {
+    if p is .Picture(_) { return true }
+    let .Some(color) = p.color() else { return false }
+    color.a > 0
+}
+
+/// The paint for a part of a shape that is lighter or darker than the rest.
+pub fn Paint.shaded(p: Paint, shade: Shade) -> Paint {
+    match p {
+        .Solid(color) => .Solid(shade_color(color, shade))
+        .Gradient(g) => {
+            let stops: Vec<drawing.GradientStop> = []
+            for stop in g.stops { stops.push(drawing.GradientStop { offset: stop.offset, color: shade_color(stop.color, shade) }) }
+            .Gradient(Gradient { stops, focus: g.focus })
+        }
+        _ => p.clone()
+    }
+}
+
+fn shade_color(c: drawing.Color, shade: Shade) -> drawing.Color {
+    let (target, amount) = match shade {
+        .Lighten => (drawing.WHITE, 0.4f64)
+        .LightenLess => (drawing.WHITE, 0.2f64)
+        .Darken => (drawing.BLACK, 0.4f64)
+        .DarkenLess => (drawing.BLACK, 0.2f64)
+        _ => return c
+    }
+    let mixed = mix(c, target, amount)
+    drawing.Color { r: mixed.r, g: mixed.g, b: mixed.b, a: c.a }
+}

@@ -1,0 +1,171 @@
+namespace slide_files
+
+/// A placeholder's role and number, from `ph`.
+@derive(Eq, Show)
+pub struct Placeholder { pub kind: str, pub index: str }
+
+/// Which placeholder of a master, and which of its text styles, a placeholder follows.
+@derive(Copy, Eq, Show)
+pub enum MasterRole { Title, Body, Date, Footer, Number, Header }
+
+pub fn Placeholder.of(shape: Element) -> Option<Placeholder> {
+    let ph = non_visual(shape)?.path(["nvPr", "ph"])?
+    .Some(Placeholder { kind: ph.attr("type") ?? "obj", index: ph.attr("idx") ?? "0" })
+}
+
+pub fn Placeholder.is_title(p: Placeholder) -> bool { p.role() == .Title }
+
+pub fn Placeholder.role(p: Placeholder) -> MasterRole {
+    match p.kind {
+        "title" => .Title
+        "ctrTitle" => .Title
+        "dt" => .Date
+        "ftr" => .Footer
+        "sldNum" => .Number
+        "hdr" => .Header
+        _ => .Body
+    }
+}
+
+/// The child that names a shape: `nvSpPr`, `nvPicPr` and the like.
+pub fn non_visual(shape: Element) -> Option<Element> {
+    let next = shape.first()
+    while next is .Some(e) {
+        let name = e.local()
+        if name.starts_with("nv") && name.ends_with("Pr") { return next }
+        next = e.next()
+    }
+    .None
+}
+
+/// The shapes of a slide, layout or master, from its top element.
+pub fn shape_tree(root: Element) -> Option<Element> { root.path(["cSld", "spTree"]) }
+
+/// What to look for in [[placeholder_id]].
+@derive(Copy, Eq)
+enum Match {
+    /// The same number, and the same kind where the number says too little.
+    Same,
+    /// The same role on the master, and the same kind in a body.
+    Alike,
+    /// The same role on the master.
+    Role,
+}
+
+fn Placeholder.fits(p: Placeholder, wanted: Placeholder, how: Match) -> bool {
+    match how {
+        .Same => p.index == wanted.index && (p.kind == wanted.kind || p.index != "0" || wanted.kind == "obj")
+        .Alike => p.role() == wanted.role() && (wanted.role() != .Body || p.kind == wanted.kind)
+        .Role => p.role() == wanted.role()
+    }
+}
+
+/// The first shape with a placeholder that fits, also in groups. XML can't be deep enough to make this too deep.
+fn placeholder_id(root: Element, wanted: Placeholder, how: Match) -> Option<office_files.NodeId> {
+    let shapes = shape_tree(root)?
+    placeholder_in(shapes.tree, shapes.id, wanted, how)
+}
+
+fn placeholder_in(tree: office_files.Xml, shapes: office_files.NodeId, wanted: Placeholder, how: Match) -> Option<office_files.NodeId> {
+    let next = tree.first_element(shapes)
+    while next is .Some(id) {
+        if tree.is(id, "grpSp") {
+            let inner = placeholder_in(tree, id, wanted, how)
+            if inner.is_some() { return inner }
+        } else if Placeholder.of(Element { tree, id }) is .Some(own) {
+            if own.fits(wanted, how) { return next }
+        }
+        next = tree.next_element(id)
+    }
+    .None
+}
+
+/// The text of a paragraph. Line breaks in it become new lines.
+pub fn paragraph_text(paragraph: Element) -> str {
+    let out = ""
+    let next = paragraph.first()
+    while next is .Some(e) {
+        if e.is("br") { out.push("\n") } else if e.is("r") || e.is("fld") { if e.child("t") is .Some(text) { out.push(text.text()) } }
+        next = e.next()
+    }
+    out
+}
+
+/// The paragraphs of a text body, one per line.
+pub fn body_text(body: Element) -> str {
+    let out = ""
+    let is_first = true
+    for paragraph in body.all("p") {
+        if !is_first { out.push("\n") }
+        is_first = false
+        out.push(paragraph_text(paragraph))
+    }
+    out
+}
+
+/// The text of every shape that has any, in the order they are drawn. The stored text of a slide number is not what the
+/// slide shows, so it is left out.
+pub fn slide_text(root: Element) -> Vec<str> {
+    let .Some(shapes) = shape_tree(root) else { return [] }
+    tree_text(shapes)
+}
+
+/// The same for a list of shapes.
+pub fn tree_text(shapes: Element) -> Vec<str> { text_without(shapes, ["sldNum"]) }
+
+/// Groups that are nested deeper are not read for their text.
+const MAX_TEXT_GROUPS: u64 = 32
+
+/// The text of the shapes that are not one of the `skipped` placeholders.
+fn text_without(shapes: Element, skipped: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    collect_text(shapes, skipped, 0, mut out)
+    out
+}
+
+fn is_among(name: str, names: [str]) -> bool {
+    for one in names { if one == name { return true } }
+    false
+}
+
+fn collect_text(shapes: Element, skipped: [str], depth: u64, mut out: Vec<str>) {
+    if depth > MAX_TEXT_GROUPS { return }
+    let next = shapes.first()
+    while next is .Some(e) {
+        next = e.next()
+        if e.is("grpSp") {
+            collect_text(e, skipped, depth + 1, mut out)
+        } else if e.is("sp") || e.is("cxnSp") {
+            if e.is("sp") { if Placeholder.of(e) is .Some(own) { if is_among(own.kind, skipped) { continue } } }
+            if e.child("txBody") is .Some(body) { push_text(mut out, body_text(body)) }
+        } else if e.is("graphicFrame") {
+            let .Some(table) = e.path(["graphic", "graphicData", "tbl"]) else { continue }
+            for row in table.all("tr") { push_text(mut out, row_text(row)) }
+        }
+    }
+}
+
+fn push_text(mut out: Vec<str>, move text: str) { if !is_blank(text) { out.push(text) } }
+
+fn row_text(row: Element) -> str {
+    let out = ""
+    let is_first = true
+    for cell in row.all("tc") {
+        if !is_first { out.push(" | ") }
+        is_first = false
+        if cell.child("txBody") is .Some(body) { out.push(body_text(body).replace("\n", " ")) }
+    }
+    out
+}
+
+/// The slide's title, or its first text when it has none. Footers don't tell slides apart.
+pub fn slide_title(root: Element) -> Option<str> {
+    let shapes = shape_tree(root)?
+    if placeholder_id(root, Placeholder { kind: "title", index: "0" }, .Role) is .Some(title) {
+        if root.tree.child(title, "txBody") is .Some(body) {
+            let text = body_text(Element { tree: root.tree, id: body })
+            if !is_blank(text) { return .Some(text) }
+        }
+    }
+    text_without(shapes, ["sldNum", "dt", "ftr", "hdr"]).get_cloned(0)
+}

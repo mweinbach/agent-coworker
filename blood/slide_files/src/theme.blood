@@ -1,0 +1,126 @@
+namespace slide_files
+
+/// The fonts of a theme for headings or for text, by script. An empty name means that the theme has none.
+@derive(Eq, Show)
+pub struct Fonts { pub latin: str = "", pub east_asian: str = "", pub complex: str = "" }
+
+/// The colors and fonts of a theme. Its styles for fills, lines and effects stay in its part: see [[Reading.theme_fill]].
+@derive(Eq, Show)
+pub struct Theme {
+    pub name: str = "",
+    /// In the order of [[COLOR_SLOTS]].
+    pub colors: Vec<drawing.Color>,
+    pub major: Fonts,
+    pub minor: Fonts,
+}
+
+/// What a deck without a theme has.
+pub fn Theme.plain() -> Theme {
+    let colors: Vec<drawing.Color> = []
+    for color in DEFAULT_COLORS { colors.push(color) }
+    Theme { colors, major: Fonts { latin: "Calibri" }, minor: Fonts { latin: "Calibri" } }
+}
+
+/// Reads a theme part, or a part that overrides some of a theme and has the schemes at its top.
+pub fn Theme.read(root: Element) -> Theme {
+    let theme = Theme.plain()
+    theme.name = root.attr("name") ?? ""
+    let base = root.child("themeElements") ?? root
+    if base.child("clrScheme") is .Some(scheme) {
+        for i in 0..COLOR_SLOTS.len() {
+            let .Some(slot) = scheme.child(COLOR_SLOTS[i]) else { continue }
+            let .Some(value) = slot.first() else { continue }
+            if fixed_color(value) is .Some(color) { theme.colors[i] = color }
+        }
+    }
+    if base.path(["fontScheme", "majorFont"]) is .Some(set) { read_fonts(set, mut theme.major) }
+    if base.path(["fontScheme", "minorFont"]) is .Some(set) { read_fonts(set, mut theme.minor) }
+    theme
+}
+
+fn typeface(e: Option<Element>) -> str {
+    let .Some(font) = e else { return "" }
+    font.attr("typeface") ?? ""
+}
+
+fn read_fonts(set: Element, mut fonts: Fonts) {
+    let latin = typeface(set.child("latin"))
+    if latin != "" { fonts.latin = latin }
+    fonts.east_asian = typeface(set.child("ea"))
+    if fonts.east_asian == "" {
+        for font in set.all("font") {
+            if font.attr_is("script", "Jpan") {
+                fonts.east_asian = typeface(.Some(font))
+                break
+            }
+        }
+    }
+    fonts.complex = typeface(set.child("cs"))
+}
+
+/// The font that a name stands for. `+mn-lt` and its like name one of the theme's, and other names come back as they are.
+pub fn Theme.font(t: Theme, name: str) -> view str from { t, name } {
+    if !name.starts_with("+") { return name[..] }
+    let is_major = name.starts_with("+mj")
+    if name.ends_with("-ea") { return if is_major { t.major.east_asian[..] } else { t.minor.east_asian[..] } }
+    if name.ends_with("-cs") { return if is_major { t.major.complex[..] } else { t.minor.complex[..] } }
+    if is_major { t.major.latin[..] } else { t.minor.latin[..] }
+}
+
+/// A theme as a slide sees it, through the color map of its master or its own.
+@derive(Eq, Show)
+pub struct Scheme {
+    pub theme: Theme,
+    /// Names such as `bg1` with the theme color they stand for.
+    priv map: Vec<(str, str)>,
+}
+
+/// More names than this in a color map are left out. A map has twelve.
+const MAX_MAPPED_COLORS: u64 = 64
+
+pub fn Scheme.new(move theme: Theme, map: Option<Element>) -> Scheme {
+    let names: Vec<(str, str)> = []
+    if map is .Some(own) {
+        for attr in own.tree.attrs(own.id) {
+            if names.len() >= MAX_MAPPED_COLORS { break }
+            if !attr.name.contains(":") { names.push((attr.name.clone(), attr.value.clone())) }
+        }
+    }
+    for (name, slot) in [("bg1", "lt1"), ("tx1", "dk1"), ("bg2", "lt2"), ("tx2", "dk2")] {
+        if slot_of(names, name).is_none() { names.push(("$name", "$slot")) }
+    }
+    Scheme { theme, map: names }
+}
+
+fn slot_of(names: Vec<(str, str)>, name: str) -> Option<view str> {
+    for i in 0..names.len() { if names[i].0 == name { return .Some(names[i].1[..]) } }
+    .None
+}
+
+/// A color by its name in a scheme, such as `accent1` or `tx1`.
+pub fn Scheme.named(s: Scheme, name: str) -> Option<drawing.Color> {
+    let slot: view str = slot_of(s.map, name) ?? name[..]
+    for i in 0..COLOR_SLOTS.len() { if COLOR_SLOTS[i] == slot { return .Some(s.theme.colors[i]) } }
+    .None
+}
+
+/// The accent color for the series or point with this number. After six they start again.
+pub fn Scheme.accent(s: Scheme, index: u64) -> drawing.Color { s.named("accent${index % 6 + 1}") ?? drawing.BLACK }
+
+/// The color in an element such as `solidFill`. `placeholder` stands in for `phClr`, the color that a shape gives to a style.
+pub fn Scheme.child_color(s: Scheme, parent: Element, placeholder: Option<drawing.Color>) -> Option<drawing.Color> {
+    let next = parent.first()
+    while next is .Some(e) {
+        if s.color(e, placeholder) is .Some(color) { return .Some(color) }
+        next = e.next()
+    }
+    .None
+}
+
+/// The color that an element such as `srgbClr` or `schemeClr` says, with all its changes.
+pub fn Scheme.color(s: Scheme, e: Element, placeholder: Option<drawing.Color>) -> Option<drawing.Color> {
+    if !e.is("schemeClr") { return .Some(adjust(fixed_color(e)?, e)) }
+    let name = e.attr("val")?
+    let base = if name == "phClr" { placeholder ?? drawing.BLACK } else { s.named(name)? }
+    .Some(adjust(base, e))
+}

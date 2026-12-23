@@ -1,0 +1,253 @@
+namespace slide_files
+
+/// Angles of shapes are in 60,000ths of a degree.
+const DEGREE: f64 = 60000.0
+
+/// The numbers that the formulas of one shape know by name.
+///
+/// A formula only sees what is set before it. A name that is not known is 0, and so is every result that is not a number,
+/// so formulas that refer to themselves or divide by zero do no harm.
+struct Scope { w: f64, h: f64, values: std.BTreeMap<str, f64> }
+
+fn Scope.new(w: f64, h: f64) -> Scope { Scope { w, h, values: std.BTreeMap.new() } }
+
+fn Scope.get(s: Scope, name: str) -> f64 {
+    if s.values.get_cloned(name) is .Some(own) { return own }
+    if s.built_in(name) is .Some(value) { return value }
+    number_in(name) ?? 0.0
+}
+
+/// The numbers that every shape has. One with the same name in the shape hides them.
+fn Scope.built_in(s: Scope, name: str) -> Option<f64> {
+    if name.is_empty() { return .None }
+    let half_turn = 180.0 * DEGREE
+    let fixed: Option<f64> = match name {
+        "l" => .Some(0.0)
+        "t" => .Some(0.0)
+        "r" => .Some(s.w)
+        "b" => .Some(s.h)
+        "w" => .Some(s.w)
+        "h" => .Some(s.h)
+        "ss" => .Some(at_most(s.w, s.h))
+        "ls" => .Some(at_least(s.w, s.h))
+        "hc" => .Some(s.w / 2.0)
+        "vc" => .Some(s.h / 2.0)
+        "cd2" => .Some(half_turn)
+        "cd4" => .Some(half_turn / 2.0)
+        "cd8" => .Some(half_turn / 4.0)
+        "3cd4" => .Some(half_turn * 1.5)
+        "3cd8" => .Some(half_turn * 0.75)
+        "5cd8" => .Some(half_turn * 1.25)
+        "7cd8" => .Some(half_turn * 1.75)
+        _ => .None
+    }
+    if fixed.is_some() { return fixed }
+    s.part_of_size(name)
+}
+
+/// Such as `wd2` for half of the width, and `ssd8` for an eighth of the shorter side.
+fn Scope.part_of_size(s: Scope, name: str) -> Option<f64> {
+    let start: u64 = if name.starts_with("wd") || name.starts_with("hd") { 2 } else if name.starts_with("ssd") { 3 } else { return .None }
+    let size = if start == 3 { at_most(s.w, s.h) } else if name.starts_with("w") { s.w } else { s.h }
+    let part: f64 = match name[start..] {
+        "2" => 2.0
+        "3" => 3.0
+        "4" => 4.0
+        "5" => 5.0
+        "6" => 6.0
+        "8" => 8.0
+        "10" => 10.0
+        "12" => 12.0
+        "16" => 16.0
+        "32" => 32.0
+        _ => return .None
+    }
+    .Some(size / part)
+}
+
+fn Scope.set(mut s: Scope, name: str, value: f64) { s.values.insert("$name", if drawing.is_finite(value) { value } else { 0.0 }) }
+
+/// Puts the adjustments of a shape in the place of those that the preset starts with.
+fn Scope.adjust(mut s: Scope, given: Vec<Adjust>) {
+    let has_second = given.any { a => a.name == "adj2" }
+    for a in given {
+        s.set(a.name, a.value)
+        // Shapes with one handle call it either way.
+        if a.name == "adj" { s.set("adj1", a.value) } else if a.name == "adj1" && !has_second { s.set("adj", a.value) }
+    }
+}
+
+/// The next word of a text from a place on. It's empty after the last one.
+fn word_after(text: str, from: u64) -> Span {
+    let start = from
+    while start < text.len() && is_space(text.byte(start)) { start += 1 }
+    let end = start
+    while end < text.len() && !is_space(text.byte(end)) { end += 1 }
+    Span { from: start, to: end }
+}
+
+fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13 && b != 11) }
+
+fn angle_of(value: f64) -> f64 { degrees_to_radians(value / DEGREE) }
+
+fn ratio(a: f64, b: f64) -> f64 { if b == 0.0 { 0.0 } else { a / b } }
+
+/// A formula such as `*/ w adj 100000`.
+fn Scope.formula(s: Scope, formula: str) -> f64 {
+    let op = word_after(formula, 0)
+    let first = word_after(formula, op.to)
+    let second = word_after(formula, first.to)
+    let third = word_after(formula, second.to)
+    let a = s.get(formula[first.from..first.to])
+    let b = s.get(formula[second.from..second.to])
+    let c = s.get(formula[third.from..third.to])
+    match formula[op.from..op.to] {
+        "*/" => ratio(a * b, c)
+        "+-" => a + b - c
+        "+/" => ratio(a + b, c)
+        "?:" => if a > 0.0 { b } else { c }
+        "abs" => std.f64.abs(a)
+        "at2" => std.f64.atan2(b, a) * 180.0 / std.f64.PI * DEGREE
+        "cat2" => a * std.f64.cos(std.f64.atan2(c, b))
+        "sat2" => a * std.f64.sin(std.f64.atan2(c, b))
+        "cos" => a * std.f64.cos(angle_of(b))
+        "sin" => a * std.f64.sin(angle_of(b))
+        "tan" => a * std.f64.tan(angle_of(b))
+        "max" => at_least(a, b)
+        "min" => at_most(a, b)
+        "mod" => std.f64.sqrt(a * a + b * b + c * c)
+        "pin" => if b < a { a } else if b > c { c } else { b }
+        "sqrt" => std.f64.sqrt(at_least(a, 0.0))
+        "val" => a
+        _ => 0.0
+    }
+}
+
+/// A formula of [[PRESETS]], which has shorthands.
+fn Scope.short_formula(s: Scope, formula: str) -> f64 {
+    if formula.contains(" ") { return s.formula(formula) }
+    if (formula.find_byte_from(0) { b => b == '*' }) is .Some(times) {
+        let rest: view str = formula[times + 1..]
+        let a = s.get(formula[..times])
+        if (rest.find_byte_from(0) { b => b == '/' }) is .Some(over) { return ratio(a * s.get(rest[..over]), s.get(rest[over + 1..])) }
+        return a * s.get(rest)
+    }
+    if (formula.find_byte_from(1) { b => b == '+' || b == '-' }) is .Some(at) {
+        let (a, b) = (s.get(formula[..at]), s.get(formula[at + 1..]))
+        return if formula.byte(at) == '+' { a + b } else { a - b }
+    }
+    s.get(formula)
+}
+
+/// Draws one path. It keeps the coordinates of the path, and scales them to the shape.
+struct Pen {
+    out: drawing.Path,
+    sx: f64,
+    sy: f64,
+    at: drawing.Point,
+    start: drawing.Point,
+    /// Closing a figure leaves the pen without a point to go on from.
+    is_open: bool,
+}
+
+fn Pen.new() -> Pen { Pen.scaled(1.0, 1.0) }
+
+fn Pen.scaled(sx: f64, sy: f64) -> Pen { Pen { out: drawing.Path {}, sx, sy, at: drawing.Point {}, start: drawing.Point {}, is_open: false } }
+
+/// A coordinate that can be drawn.
+fn drawable(v: f64) -> f64 { if drawing.is_finite(v) { std.f64.clamp(v, -1000000.0, 1000000.0) } else { 0.0 } }
+
+fn Pen.map(pen: Pen, p: drawing.Point) -> drawing.Point { drawing.Point.at(drawable(p.x * pen.sx), drawable(p.y * pen.sy)) }
+
+fn Pen.move_to(mut pen: Pen, p: drawing.Point) {
+    let to = pen.map(p)
+    // Only the last of several moves counts.
+    let count = pen.out.segments.len()
+    if count > 0 { if pen.out.segments[count - 1] is .Move(_) { let _ = pen.out.segments.pop() catch { NotFound { .. } => .Close } } }
+    pen.out.segments.push(.Move(to))
+    pen.at = p
+    pen.start = p
+    pen.is_open = true
+}
+
+fn Pen.ensure_open(mut pen: Pen) {
+    if pen.is_open { return }
+    let at = pen.at
+    pen.move_to(at)
+}
+
+fn Pen.line_to(mut pen: Pen, p: drawing.Point) {
+    pen.ensure_open()
+    let to = pen.map(p)
+    pen.out.segments.push(.Line(to))
+    pen.at = p
+}
+
+fn Pen.quad_to(mut pen: Pen, control: drawing.Point, p: drawing.Point) {
+    pen.ensure_open()
+    let (c, to) = (pen.map(control), pen.map(p))
+    pen.out.segments.push(.Quad(c, to))
+    pen.at = p
+}
+
+fn Pen.cubic_to(mut pen: Pen, first: drawing.Point, second: drawing.Point, p: drawing.Point) {
+    pen.ensure_open()
+    let (a, b, to) = (pen.map(first), pen.map(second), pen.map(p))
+    pen.out.segments.push(.Cubic(a, b, to))
+    pen.at = p
+}
+
+const TURN: f64 = 2.0 * std.f64.PI
+
+/// An angle as seen from the center of an ellipse, as the parameter of the ellipse, in the same turn.
+fn parameter(rx: f64, ry: f64, angle: f64) -> f64 {
+    if rx == 0.0 || ry == 0.0 { return angle }
+    let base = std.f64.atan2(rx * std.f64.sin(angle), ry * std.f64.cos(angle))
+    base + std.f64.round((angle - base) / TURN) * TURN
+}
+
+/// An arc of an ellipse that starts where the pen is. The angles are as seen from the center.
+fn Pen.arc_to(mut pen: Pen, width: f64, height: f64, start: f64, sweep: f64) {
+    pen.ensure_open()
+    let (rx, ry) = (std.f64.abs(width), std.f64.abs(height))
+    let turn = degrees_to_radians(std.f64.clamp(sweep / DEGREE, -360.0, 360.0))
+    let first = angle_of(start)
+    let from = parameter(rx, ry, first)
+    let span = if std.f64.abs(turn) >= TURN - 1e-6 { turn } else { parameter(rx, ry, first + turn) - from }
+    if !drawing.is_finite(span) { return }
+    let center = drawing.Point.at(pen.at.x - rx * std.f64.cos(from), pen.at.y - ry * std.f64.sin(from))
+    // An arc is at most a full turn, so more steps only come from angles that are too large to be exact. A quarter turn is two
+    // steps, also when it comes out a little larger.
+    let steps = std.f64.clamp(std.f64.ceil(std.f64.abs(span) / (std.f64.PI / 4.0) - 1e-9), 1.0, 64.0)
+    let step = span / steps
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let a = from
+    for _ in 0..steps.to_u64() {
+        let b = a + step
+        let p = drawing.Point.at(center.x + rx * std.f64.cos(a), center.y + ry * std.f64.sin(a))
+        let q = drawing.Point.at(center.x + rx * std.f64.cos(b), center.y + ry * std.f64.sin(b))
+        pen.cubic_to(
+            drawing.Point.at(p.x - k * rx * std.f64.sin(a), p.y + k * ry * std.f64.cos(a)),
+            drawing.Point.at(q.x + k * rx * std.f64.sin(b), q.y - k * ry * std.f64.cos(b)),
+            q,
+        )
+        a = b
+    }
+}
+
+fn Pen.close(mut pen: Pen) {
+    if pen.is_open { pen.out.close() }
+    pen.at = pen.start
+    pen.is_open = false
+}
+
+fn Pen.polygon(mut pen: Pen, points: Vec<drawing.Point>) {
+    for i in 0..points.len() { if i == 0 { pen.move_to(points[i]) } else { pen.line_to(points[i]) } }
+    pen.close()
+}
+
+/// The path, unless it draws nothing.
+fn Pen.finish(move pen: Pen, shade: Shade, has_stroke: bool) -> Option<Outline> {
+    if pen.out.segments.len() < 2 { return .None }
+    .Some(Outline { path: pen.out, shade, has_stroke })
+}

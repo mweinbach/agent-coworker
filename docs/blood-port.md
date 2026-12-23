@@ -172,7 +172,7 @@ Blood never takes, stores or passes on the token of a Claude subscription (`sk-a
 
 For Bedrock, `providers` also does what `aws_auth` asks for when it looks for credentials. Its caller keeps one `AwsLogin` for the whole program and calls `wipe` at the end. Tests that could reach AWS by mistake use `no_internet()`.
 
-Google's answers tell which thinking levels a model takes and what else it refuses. A step gets what is known as `StepRequest.notes` and gives back `StepResult.notes`. The caller has to keep one `inference.ModelNotes` for each address and model. `providers.probe_google` asks Google for the levels. Model discovery will call it and store the notes: levels for about a week, and "no such model" for about an hour, as in Rust.
+Google's answers tell which thinking levels a model takes and what else it refuses. A step gets what is known as `StepRequest.notes` and gives back `StepResult.notes`. `ModelSources.notes` and `keep_notes` read and save them. `providers.probe_google` asks Google for the levels. Model discovery stores what is learned in `cache/models/google-reasoning.json`, which Rust uses too: levels for a week, and "no such model" for an hour.
 
 [Code mode and tool search in Blood](blood-tool-calling.md) is the plan for how each provider's models reach our tools.
 
@@ -235,6 +235,14 @@ Signing in:
 - After disconnecting Codex, a user who is signed in to their own Codex still shows as connected through that.
 - With empty homes, the real Codex 0.180.0, Claude Code 2.1.357 and Antigravity 1.6.3 all said that nobody is signed in, and Codex gave its real login page. Nobody has finished a login yet.
 
+Finding models:
+
+- `blood/model_catalog` reads the lists of models that providers have and builds the catalog that the user sees. `providers.read_models` asks all of them side by side and keeps their lists in `cache/models`, which Rust uses too. If a provider fails, its last list is shown.
+- `providers.saved_models` builds the catalog without asking anyone. Call it after changes to custom models, to which models are on, or to preferences.
+- Claude Code has no list, so `claude-sdk` shows the models from our own files. The token of a Claude subscription is refused before anything is sent.
+- LM Studio's lists are only read. That loads no model.
+- Nobody has tried it with real accounts yet. The tests for Codex's and Antigravity's lists don't run on Windows.
+
 What the server (step 8) calls for each request:
 
 | Request | Call |
@@ -245,10 +253,15 @@ What the server (step 8) calls for each request:
 | `auth/callback` | `CodexLogin.finish_in_browser` |
 | `setApiKey`, `setConfig`, `copyApiKey` | `save_api_key`, `save_credentials`, `copy_api_key` |
 | `auth/logout` | `disconnect`, and log its `left_over` |
+| `catalog/read` | `programs_to_ask`, and make those ready that are installed. Then `read_models` with `Logins.connected()` as `own_logins`, and `model_catalog.prefer_model` for the workspace's model. Set the event's `session_id` |
+| After `catalog/read`, in the background | `google_models_to_probe`, then `probe_google_models`. If that is true, send everyone the catalog of `saved_models`. Don't ask about a model twice at a time |
+| A step | `request.notes = from.notes(…)` before it and `from.keep_notes(…)` after it. Before one with Bedrock also `AwsLogin.use_saved` |
+
+Keep one `AwsLogin` for the whole program. `from` is a `providers.ModelSources`.
 
 After a login or logout, call `CodexServers.end_idle()` for every session, then `read_logins` with `since` set to now.
 
-Still to do: model discovery.
+Still to do: a live turn with each provider, and code mode and tool search for those that need ours.
 
 Done when recorded streams from every provider produce the same events in both versions, and each provider has completed a live turn.
 

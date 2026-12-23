@@ -1,0 +1,122 @@
+/// Servers that are programs.
+namespace mcp
+
+/// Runs each of `calls` on one connection to a script of this kind. Returns the answers, the server's greeting, and its log.
+priv fn talk(kind: str, calls: Vec<str>) -> (Vec<str>, Greeting, str, str) needs {
+    std.os.Libc, model_http.Tls, model_http.Connections, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+} fails { std.sys.IoError, mcp_core.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("mcp")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let base = config.canonicalize(tmp.path())
+    let setup = setup_in(base)?
+    let told = std.sync.Shared.new_mutex(Told {})
+    defer std.sync.Shared.release_mutex(move told)
+    provide { MadeUpHost(told.share()) } {
+        let server = user_server(script_server(base, "x", kind)?)
+        let c = Connection.open(server, setup) catch { e => fail e.to_error("x") }
+        let listed = try c.list_tools()
+        let out = [said(try c.call(call_of(name, loose.object([])))) for name in calls]
+        if listed is .Err(e) { out.push(e.text("x")) }
+        for t in c.tools() { out.push(t.name.clone()) }
+        let greeting = c.greeting()
+        c.close()
+        (out, greeting, log_of(base, "x"), told_by(told))
+    }
+}
+
+test "a modern program" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let (out, greeting, log, told) = talk("modern", ["env", "ask", "fail"])?
+        assert out == ["yes  ws", "thanks", "failed: it broke", "env", "ask", "slow"]
+        assert greeting.era is .Modern && greeting.instructions == .Some("Be kind") && loose.string_at(greeting.server_info, "name") == .Some("new one")
+        assert told == "x asks: Your name?"
+        // The legacy handshake isn't needed, and every request says who we are.
+        assert !log.contains("\"initialize\"") && !log.contains("notifications/initialized")
+        assert count_in(log, "\"io.modelcontextprotocol/clientInfo\"") == 6
+    }
+}
+
+test "a legacy program" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let (out, greeting, log, told) = talk("legacy", ["env", "ask", "progress", "exit", "env"])?
+        assert out[0..3] == ["yes  ws", "thanks", "done"]
+        assert out[3] == "failed: MCP server \"x\" has ended. It said: going now"
+        assert out[4].starts_with("failed: MCP server \"x\" has ended.")
+        assert greeting.era is .Legacy && greeting.version == "2025-11-25"
+        assert told == "x asks: Your name?|0.5 half"
+        assert count_in(log, "notifications/initialized") == 1 && !log.contains("clientInfo\":{\"name\":\"cowork\",\"title\":\"Cowork\",\"version\":\"1.2.3\"},\"io.")
+    }
+}
+
+test "a program that doesn't answer what it doesn't know" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let started = std.sys.Clock.now()
+        let (out, greeting, _, _) = talk("deaf", ["env"])?
+        assert out[0] == "yes  ws" && greeting.era is .Legacy
+        assert std.sys.Clock.now() < started + 10_000_000_000
+    }
+}
+
+/// Cancels a call once the server works on it. Returns what was left of the server.
+priv fn cancel_slow(base: str, setup: Setup) -> str needs { Host, Io } fails { std.sys.IoError, mcp_core.Error } {
+    let server = user_server(script_server(base, "x", "legacy")?)
+    let c = Connection.open(server, setup) catch { e => fail e.to_error("x") }
+    let out = scope {
+        let work = fork { said(try c.call(call_of("slow", loose.object([])))) }
+        let pid = text_soon("${base}/x.log.pid")
+        std.tasks.scope_token().cancel()
+        let said = work.join_ok()
+        "$said|${if lives_after(pid, 0) { "alive" } else { "gone" }}"
+    }
+    let started = std.sys.Clock.now()
+    c.close()
+    let took = std.sys.Clock.now() - started
+    let pid = text_soon("${base}/x.log.pid")
+    "$out|${if lives_after(pid, 2_000) { "alive" } else { "gone" }}|${if took < 8_000_000_000 { "quick" } else { "slow" }}"
+}
+
+test "closing ends the program with all that it started" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        assert cancel_slow(base, setup_in(base)?)? == "failed: The call to MCP server \"x\" was cancelled|alive|gone|quick"
+    }
+}
+
+test "programs that can't start, and one that says nothing" {
+    if std.os.target() is .Windows { return }
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        let none = user_server(server_named("none", .Stdio { command: "no-such-program", args: .None, env: .None, cwd: .None }))
+        match (try Connection.open(none, setup)) {
+            .Ok(c) => {
+                c.close()
+                assert false
+            }
+            .Err(e) => { assert !e.may_pass() && e.text("none").contains("no-such-program") }
+        }
+        // It's cancelled long before its time is over.
+        let mute = user_server(script_server(base, "mute", "mute")?)
+        let said = scope {
+            let work = fork { match (try Connection.open(mute, setup)) {
+                .Ok(c) => {
+                    c.close()
+                    "opened"
+                }
+                .Err(e) => e.text("mute")
+            } }
+            let _ = text_soon("${base}/mute.log")
+            std.tasks.scope_token().cancel()
+            work.join_ok()
+        }
+        assert said == "The call to MCP server \"mute\" was cancelled"
+    }
+}

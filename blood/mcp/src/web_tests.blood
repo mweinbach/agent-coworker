@@ -1,0 +1,337 @@
+/// Servers over HTTP, on 127.0.0.1.
+namespace mcp
+
+/// What the made-up servers remember.
+struct Far {
+    log: Vec<str> = [],
+    /// For the open stream of the `sse` server.
+    to_say: Vec<str> = [],
+    answers: Vec<str> = [],
+    sessions: u64 = 0,
+    /// The session that counts. 0 if it was forgotten.
+    session: u64 = 0,
+    polls: u64 = 0,
+    /// The legacy server has a stream of its own.
+    streams: bool = false,
+    /// The name of the header that the tool `region` wants.
+    header: str = "Region",
+}
+
+fn result(id: str, v: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$v}" }
+
+fn content(text: str) -> str { "{\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}" }
+
+fn event_of(data: str, id: str) -> str { "${if id == "" { "" } else { "id: $id\n" }}data: $data\n\n" }
+
+priv fn json(c: model_http.Caller, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { c.answer(200, [("Content-Type", "application/json")], text) }
+
+priv fn events(c: model_http.Caller) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { c.begin(200, [("Content-Type", "text/event-stream")]) }
+
+fn serve_far(mut c: model_http.Caller, far: std.sync.Mutex<Far>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let .Some(asked) = c.head()? else { return }
+        let body = std.text.from_utf8_lossy(c.body(1_000_000)?)
+        let m = std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let method = loose.string_at(m, "method") ?? ""
+        let params = loose.member(m, "params") ?? .Null
+        let name = loose.string_at(params, "name") ?? ""
+        let id = (loose.member(m, "id") ?? .Null).encode()
+        let of_answer = asked.header("mcp-session-id") ?? "-"
+        let verb = if asked.method is .Get { "GET" } else if asked.method is .Delete { "DELETE" } else { "" }
+        far.with { mut f => f.log.push("${asked.path} $verb${if method == "" && verb == "" { "answer ${loose.string_at(m, "id") ?? ""}" } else { method }}${if name == "" { "" } else { " $name" }} $of_answer") }
+        match asked.path {
+            "/modern" => serve_modern(c, far, asked, method, name, id, params)
+            "/legacy" => serve_legacy(c, far, asked, method, name, id, m)
+            "/sse" => serve_sse(c, far)
+            "/say" => {
+                far.with { mut f => f.to_say.push(match method {
+                    "initialize" => result(id, "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"oldest\"}}")
+                    "tools/list" => result(id, "{\"tools\":[{\"name\":\"a\"}]}")
+                    "tools/call" => result(id, content("from the stream"))
+                    _ => ""
+                }) }
+                c.answer(202, [], [])
+            }
+            "/elsewhere" => if events(c) { let _ = c.send("event: endpoint\ndata: http://127.0.0.1:1/say\n\n") }
+            "/key" => if asked.header("x-key") == .Some("k1") { serve_modern(c, far, asked, method, name, id, params) } else { c.answer(401, [], "no") }
+            "/busy" => c.answer(503, [("Content-Type", "text/plain")], "Busy,\u{1b}[31m your key was ${asked.header("x-key") ?? "?"}")
+            "/page" => c.answer(200, [("Content-Type", "text/html")], "<html>")
+            _ => c.answer(404, [], [])
+        }
+    } catch { model_http.BadRequest { status, why } => c.answer(status, [], why) }
+}
+
+priv fn serve_modern(c: model_http.Caller, far: std.sync.Mutex<Far>, asked: model_http.Asked, method: str, name: str, id: str, params: std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let is_good = asked.header("mcp-method") == .Some(method.clone()) && asked.header("mcp-protocol-version") == .Some("2026-07-28") && (name == "" || asked.header("mcp-name") == .Some(name.clone()))
+    if !is_good || !(asked.method is .Post) {
+        c.answer(400, [("Content-Type", "application/json")], "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32020,\"message\":\"bad headers\"}}")
+        return
+    }
+    let header = far.with { mut f => f.header.clone() }
+    match method {
+        "server/discover" => json(c, result(id, "{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{\"listChanged\":true},\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}}"))
+        "tools/list" => json(c, result(id, "{\"tools\":[{\"name\":\"region\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"r\":{\"type\":\"string\",\"x-mcp-header\":\"$header\"}}}},{\"name\":\"stream\"}]}"))
+        "tools/call" => match name {
+            "region" => if asked.header("mcp-param-${std.text.ascii_lower_str(header)}") == .Some("eu") { json(c, result(id, content("in eu"))) } else {
+                c.answer(400, [("Content-Type", "application/json")], "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32020,\"message\":\"header mismatch\"}}")
+            }
+            "stream" => {
+                if !events(c) { return }
+                let _ = c.send(event_of("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"cowork-$id\",\"progress\":1,\"total\":2}}", ""))
+                std.sys.Clock.sleep(std.time.millis(50))
+                if c.send(event_of(result(id, content("streamed")), "")) { c.finish() }
+            }
+            "cut" => if events(c) { if c.send(": hello\n\n") { c.finish() } }
+            "hang" => if events(c) {
+                far.with { mut f => f.log.push("hangs") }
+                c.gone()
+                far.with { mut f => f.log.push("hung up") }
+            }
+            "task" => json(c, result(id, "{\"resultType\":\"task\",\"taskId\":\"t1\",\"status\":\"working\",\"pollIntervalMs\":100}"))
+            _ => json(c, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"no\\u0007 such tool\"}}")
+        }
+        "tasks/get" => {
+            let n = far.with { mut f =>
+                f.polls += 1
+                f.polls
+            }
+            let more = if n == 1 { "\"status\":\"input_required\",\"inputRequests\":{\"q\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"Go on?\"}}}" } else if n < 4 { "\"status\":\"working\"" } else {
+                "\"status\":\"completed\",\"result\":${content("task done")}"
+            }
+            json(c, result(id, "{\"taskId\":\"t1\",\"pollIntervalMs\":100,$more}"))
+        }
+        "tasks/update" => {
+            far.with { mut f => f.answers.push((loose.member(params, "inputResponses") ?? .Null).encode()) }
+            json(c, result(id, "{\"resultType\":\"complete\"}"))
+        }
+        _ => json(c, result(id, "{\"resultType\":\"complete\"}"))
+    }
+}
+
+priv fn serve_legacy(c: model_http.Caller, far: std.sync.Mutex<Far>, asked: model_http.Asked, method: str, name: str, id: str, m: std.json.Value) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if method == "initialize" {
+        let n = far.with { mut f =>
+            f.sessions += 1
+            f.session = f.sessions
+            f.sessions
+        }
+        c.answer(200, [("Content-Type", "application/json"), ("Mcp-Session-Id", "sess-$n")], result(id, "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"old\"}}"))
+        return
+    }
+    if method == "server/discover" {
+        c.answer(400, [], "Bad Request: no session")
+        return
+    }
+    let is_ours = far.with { mut f => f.session > 0 && asked.header("mcp-session-id") == .Some("sess-${f.session}") }
+    if !is_ours {
+        c.answer(404, [], "unknown session")
+        return
+    }
+    if asked.method is .Delete {
+        c.answer(200, [], [])
+        return
+    }
+    if asked.method is .Get {
+        match asked.header("last-event-id") {
+            // The rest of a stream that broke.
+            .Some("e7") => if events(c) { if c.send(event_of(result(far.with { mut f => f.answers[0].clone() }, content("went on")), "e8")) { c.finish() } }
+            _ => if far.with({ mut f => f.streams }) { if events(c) { serve_stream(c, far) } } else { c.answer(405, [], []) }
+        }
+        return
+    }
+    if method == "" {
+        far.with { mut f => f.answers.push((loose.member(m, "result") ?? .Null).encode()) }
+        c.answer(202, [], [])
+        return
+    }
+    match name {
+        "ask" => {
+            if !events(c) { return }
+            let _ = c.send(event_of("{\"jsonrpc\":\"2.0\",\"id\":\"q9\",\"method\":\"sampling/createMessage\",\"params\":{\"messages\":[]}}", ""))
+            for _ in 0..500 {
+                if far.with({ mut f => f.answers.len() > 0 }) { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            if c.send(event_of(result(id, content("heard you")), "")) { c.finish() }
+        }
+        "break" => if events(c) {
+            far.with { mut f => f.answers = [id.clone()] }
+            if c.send(event_of("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}", "e7")) { c.finish() }
+        }
+        _ => if id == "null" { c.answer(202, [], []) } else if method == "tools/list" { json(c, result(id, "{\"tools\":[{\"name\":\"a\"}]}")) } else { json(c, result(id, content("plain"))) }
+    }
+}
+
+priv fn serve_sse(c: model_http.Caller, far: std.sync.Mutex<Far>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if events(c) && c.send("event: endpoint\ndata: /say\n\n") { serve_stream(c, far) }
+}
+
+/// Sends what there is to say, as long as someone listens.
+priv fn serve_stream(c: model_http.Caller, far: std.sync.Mutex<Far>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        for line in far.with({ mut f => std.mem.replace(mut f.to_say, []) }) { if line != "" { if !c.send(event_of(line, "")) { return } } }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// A server at `path` of the made-up ones, with a key if `key` isn't empty.
+priv fn web_server(port: u16, path: str, key: str) -> mcp_files.Server {
+    let url = "http://127.0.0.1:$port$path"
+    let s = server_named("x", if path is "/sse" | "/elsewhere" { .Sse { url, headers: .None } } else { .Http { url, headers: .None } })
+    if key == "" { return user_server(s) }
+    s.auth = .Some(.ApiKey { header_name: .Some("X-Key"), prefix: .None, key_id: .None })
+    mcp_files.Server { entry: mcp_core.Entry { server: s, source: .User }, saved: mcp_core.Credential { api_key: .Some(mcp_core.ApiKey { api_key: key.clone(), key_id: .None, updated_at: 1 }) } }
+}
+
+fn drop_far(move far: std.sync.Mutex<Far>) { let _ = std.sync.Mutex.into_inner(move far) }
+
+/// Connects to `path` and makes `calls`, each a tool and its arguments. `change` changes the server before the last one.
+/// Returns the answers, what the server saw, and what the user did.
+priv fn visit(path: str, key: str, calls: Vec<(str, str)>, change: |mut Far| -> ()) -> (Vec<str>, str, str) needs {
+    std.os.Libc, model_http.Tls, model_http.Connections, std.sys.Env, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Random, std.tasks.Tasks,
+} fails { std.sys.IoError, std.json.Bad, inference.CallError } {
+    let tmp = std.r#test.TempDir.with_prefix("mcp")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let setup = setup_in(config.canonicalize(tmp.path()))?
+    let far = std.sync.Mutex.new(Far {})
+    defer drop_far(move far)
+    let asked = [call_of(name, std.json.Value.parse(arguments)?) for (name, arguments) in calls]
+    let l = model_http.Loopback.open()?
+    defer l.close()
+    let told = std.sync.Shared.new_mutex(Told {})
+    defer std.sync.Shared.release_mutex(move told)
+    let out: Vec<str> = []
+    provide { MadeUpHost(told.share()) } {
+        scope {
+            let there = fork { l.serve() { mut c => serve_far(mut c, far) } }
+            match (try Connection.open(web_server(l.port, path, key), setup)) {
+                .Err(e) => out.push("no: ${e.text("x")}")
+                .Ok(c) => {
+                    if (try c.list_tools()) is .Err(e) { out.push(e.text("x")) }
+                    for i in 0..calls.len() {
+                        if i == calls.len() - 1 { far.with { mut f => change(mut f) } }
+                        let call = asked[i].clone()
+                        for t in c.tools() { if t.name == call.tool.name { call.tool = t.clone() } }
+                        out.push(said(try c.call(call)))
+                    }
+                    c.close()
+                }
+            }
+            there.cancel()
+        }
+    }
+    (out, far.with { mut f => std.text.join(f.log, "\n") }, told_by(told))
+}
+
+test "a modern HTTP server" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let (out, log, told) = visit("/modern", "", [("region", "{\"r\":\"eu\"}"), ("stream", "{}"), ("cut", "{}"), ("nothing", "{}"), ("task", "{}"), ("region", "{\"r\":\"eu\"}")]) { mut f => f.header = "Zone" }?
+        assert out[0..2] == ["in eu", "streamed"]
+        assert out[2] == "failed: Lost MCP server \"x\": it ended the stream without an answer"
+        assert out[3] == "failed: no such tool (MCP server \"x\")"
+        assert out[4..] == ["task done", "in eu"]
+        assert told == "1.0 |x asks: Go on?"
+        // It answered the question once, and asked for the list again when the headers had changed.
+        assert count_in(log, "tasks/update") == 1 && count_in(log, "tools/list") == 2 && count_in(log, "tools/call region") == 3
+        assert !log.contains("GET") && !log.contains("initialize") && !log.contains("DELETE")
+    }
+}
+
+test "a legacy HTTP server" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let (out, log, told) = visit("/legacy", "", [("ask", "{}"), ("a", "{}"), ("break", "{}"), ("a", "{}")]) { mut f => f.session = 0 }?
+        assert out == ["heard you", "plain", "went on", "plain"]
+        assert told == "x samples"
+        assert log.contains("/legacy answer q9 sess-1")
+        // The forgotten session got a new one, and that ended at the end.
+        assert count_in(log, "/legacy initialize ") == 2 && log.ends_with("/legacy DELETE sess-2")
+        assert log.contains("notifications/initialized sess-1") && log.contains("notifications/initialized sess-2")
+    }
+}
+
+test "the oldest kind of server" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let (out, log, _) = visit("/sse", "", [("a", "{}")]) { mut _f => {} }?
+        assert out == ["from the stream"]
+        assert count_in(log, "/sse GET") == 1 && log.contains("/say tools/call a")
+        // It may not send our messages somewhere else.
+        let (away, _, _) = visit("/elsewhere", "", []) { mut _f => {} }?
+        assert away == ["no: Lost MCP server \"x\": it wants our messages at another server"]
+    }
+}
+
+test "keys and refusals" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        assert visit("/key", "k1", [("stream", "{}")]) { mut _f => {} }?.0 == ["streamed"]
+        assert visit("/key", "k2", []) { mut _f => {} }?.0 == ["no: MCP server \"x\" refused the request (HTTP 401). Check its key."]
+        // The server may not show the key or colours to the user.
+        let busy = visit("/busy", "k-secret-1", []) { mut _f => {} }?.0
+        assert busy.len() == 1 && busy[0].starts_with("no: MCP server \"x\" answered with HTTP 503: Busy,") && !busy[0].contains("k-secret-1") && !busy[0].contains("\u{1b}")
+        assert visit("/page", "", []) { mut _f => {} }?.0[0].contains("which isn't MCP")
+    }
+}
+
+test "a server that hears of a cancelled call, and one that says something by itself" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let setup = setup_in(config.canonicalize(tmp.path()))?
+        let far = std.sync.Mutex.new(Far { streams: true })
+        defer drop_far(move far)
+        let l = model_http.Loopback.open()?
+        defer l.close()
+        let out = scope {
+            let there = fork { l.serve() { mut c => serve_far(mut c, far) } }
+            defer there.cancel()
+            [hang_up(l.port, setup, far), listen(l.port, setup, far)]
+        }
+        assert out == ["failed: The call to MCP server \"x\" was cancelled, hung up", "2 lists"]
+    }
+}
+
+priv fn saw(far: std.sync.Mutex<Far>, sign: str) -> bool needs { std.sys.Clock } {
+    for _ in 0..500 {
+        if far.with({ mut f => std.text.join(f.log, "\n").contains(sign) }) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn hang_up(port: u16, setup: Setup, far: std.sync.Mutex<Far>) -> str needs { Host, Io } {
+    match (try Connection.open(web_server(port, "/modern", ""), setup)) {
+        .Err(e) => e.text("x")
+        .Ok(c) => {
+            let out = scope {
+                let work = fork { said(try c.call(call_of("hang", loose.object([])))) }
+                let _ = saw(far, "hangs")
+                std.tasks.scope_token().cancel()
+                work.join_ok()
+            }
+            c.close()
+            "$out, ${if saw(far, "hung up") { "hung up" } else { "still there" }}"
+        }
+    }
+}
+
+/// The server says on its stream, between two calls, that its tools have changed.
+priv fn listen(port: u16, setup: Setup, far: std.sync.Mutex<Far>) -> str needs { Host, Io } {
+    match (try Connection.open(web_server(port, "/legacy", ""), setup)) {
+        .Err(e) => e.text("x")
+        .Ok(c) => {
+            let first = try c.refresh_tools()
+            let _ = saw(far, "/legacy GET")
+            // The stream opens beside a call, so this one makes sure that it did.
+            let _ = try c.call(call_of("a", loose.object([])))
+            let again = try c.refresh_tools()
+            far.with { mut f => f.to_say.push("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}") }
+            for _ in 0..300 {
+                if !c.is_alive() || c.hub.with({ mut h => h.tools_changed }) { break }
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            let last = try c.refresh_tools()
+            c.close()
+            if first.is_err() || again.is_err() || last.is_err() { return "no list" }
+            "${count_in(far.with { mut f => std.text.join(f.log, "\n") }, "tools/list")} lists"
+        }
+    }
+}

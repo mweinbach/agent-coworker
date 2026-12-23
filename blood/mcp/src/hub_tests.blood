@@ -1,0 +1,50 @@
+/// Whose question it is, and who may run.
+namespace mcp
+
+priv fn asked(id: str) -> mcp_core.Message { .Asked { id: loose.text(id), method: "elicitation/create", params: .Null } }
+
+priv fn next_id_of(mut h: Hub, id: u64, session: str) -> str { if h.next_question(id, session) is .Some((a, is_alone)) { "${a.id.as_str() ?? ""}${if is_alone { " alone" } else { "" }}" } else { "" } }
+
+test "a question goes to the session whose call it is" {
+    let h = Hub {}
+    let one = h.begin(1)
+    let two = h.begin(1)
+    // On the stream of a request it's for that one.
+    h.take(asked("a"), two, false, 1)
+    assert next_id_of(mut h, one, "s1") == "" && next_id_of(mut h, two, "s2") == "a" && next_id_of(mut h, two, "s2") == ""
+    // Elsewhere it's for the only session that calls something, and otherwise nobody is asked.
+    h.calls = ["s1"]
+    h.take(asked("b"), 0, false, 1)
+    assert next_id_of(mut h, two, "s2") == "" && next_id_of(mut h, one, "s1") == "b"
+    h.calls = ["s1", "s2"]
+    h.take(asked("c"), 0, false, 1)
+    assert next_id_of(mut h, two, "s2") == "c alone"
+    // One that the server takes back isn't asked.
+    h.take(asked("d"), one, false, 1)
+    h.take(.Told { method: "notifications/cancelled", params: loose.object([("requestId", loose.text("d"))]) }, 0, false, 1)
+    assert next_id_of(mut h, one, "s1") == ""
+}
+
+test "calls of one session at a time, in order" {
+    let h = Hub { queue: [(1, "s1"), (2, "s1"), (3, "s2"), (4, "s1")] }
+    assert h.may_enter(1, "s1") && h.may_enter(2, "s1") && !h.may_enter(3, "s2") && !h.may_enter(4, "s1")
+    h.leave("s1")
+    assert !h.may_enter(3, "s2")
+    h.leave("s1")
+    assert h.may_enter(3, "s2") && !h.may_enter(4, "s1")
+    h.leave("s2")
+    assert h.may_enter(4, "s1")
+}
+
+test "only the first answer counts, and a server can't fill our memory" {
+    let h = Hub {}
+    let id = h.begin(1)
+    h.take(.Answer { id, result: loose.text("first") }, 0, true, 1)
+    h.take(.Answer { id, result: loose.text("second") }, 0, true, 1)
+    h.take(.Answer { id: 99, result: loose.text("nobody asked") }, 0, true, 1)
+    assert h.news(id).answer is .Some(.Ok(v)) && v.as_str() == .Some("first")
+    for i in 0..500 { h.take(asked("q$i"), 0, true, 1) }
+    assert h.asked.len() == MOST_ASKED && h.to_send.is_empty()
+    h.take(.Asked { id: loose.text("p"), method: "ping", params: .Null }, 0, true, 1)
+    assert h.to_send == ["{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"result\":{}}"]
+}

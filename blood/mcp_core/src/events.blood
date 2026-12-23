@@ -23,6 +23,14 @@ pub struct Events {
     pub retry_ms: Option<u64> = .None,
 }
 
+pub fn Events.new() -> Events { Events {} }
+
+/// For a stream that goes on after the event `id`.
+pub fn Events.after(id: str) -> Events { Events { last_id: id.clone() } }
+
+/// Forgets the part of an event that came before the connection broke.
+pub fn Events.restart(mut e: Events) { e = Events { last_id: e.last_id.clone(), retry_ms: e.retry_ms } }
+
 /// Takes the next bytes and gives the events that are complete. An event that is too long is an error, as the server could
 /// fill our memory with it.
 pub fn Events.add(mut e: Events, bytes: [u8]) -> Vec<Event> fails { Error } {

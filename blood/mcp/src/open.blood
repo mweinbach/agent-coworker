@@ -1,0 +1,260 @@
+/// Opening a connection: starting the program, and finding out which generation of the protocol the server speaks.
+namespace mcp
+
+/// What a program may have of our environment. The config can give it more.
+priv const FOR_SERVERS: [str; 21] = [
+    "HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "COWORK_HOME_OVERRIDE",
+    "SYSTEMROOT", "COMSPEC", "PATHEXT", "APPDATA", "LOCALAPPDATA", "USERPROFILE",
+]
+/// It would take the program for a part of the desktop app.
+priv const NOT_FOR_SERVERS: str = "COWORK_DESKTOP_PARENT_MANAGED"
+
+/// How long a program may leave the modern question unanswered until we also ask the legacy one. Some legacy ones never
+/// answer what they don't know.
+priv const GRACE_NS: u64 = 1_500_000_000
+priv const PROBE_MS: u64 = 30_000
+priv const MOST_INSTRUCTIONS: u64 = 32 * 1024
+
+/// Connects to the server and greets it.
+fn Connection.open(s: mcp_files.Server, setup: Setup) -> Connection needs { Host, Io } fails { Failure } {
+    let c = Connection.start(s, setup)?
+    match (try c.greet()) {
+        .Ok(greeting) => {
+            c.hub.with { mut h => h.greeting = greeting.clone() }
+            c
+        }
+        .Err(e) => {
+            c.close()
+            fail e
+        }
+    }
+}
+
+priv fn Connection.start(s: mcp_files.Server, setup: Setup) -> Connection needs { Io } fails { Failure } {
+    let server = s.entry.server.clone()
+    let pipe = Pipe.empty()
+    let web: Option<Web> = .None
+    match server.transport {
+        .Stdio { command, args, env, cwd } => {
+            let set: Map<str, str> = Map.new()
+            if env is .Some(own) { for (name, value) in own.entries() { if std.text.ascii_upper_str(name) != NOT_FOR_SERVERS { set.insert(name.clone(), value.clone()) } } }
+            let folder = (cwd ?? "").trim()
+            let started = try agent_program.Program.start(agent_program.Launch {
+                name: "MCP server \"${server.name}\"", command: command.clone(), args: args.clone() ?? [], cwd: if folder == "" { setup.dirs.working.clone() } else { std.path.join(setup.dirs.working, folder) },
+                env: agent_program.child_env(few_of(setup.env), [], set, setup.dirs.working), most_line: mcp_core.MOST_MESSAGE,
+            })
+            match move started {
+                .Ok(p) => pipe.programs.push(move p)
+                .Err(e) => {
+                    pipe.close()
+                    fail .Refused { why: mcp_core.clean(e.message) }
+                }
+            }
+        }
+        .Http { url, .. } | .Sse { url, .. } => {
+            let u: Option<std.url.Url> = try std.url.parse(url)
+            let .Some(to) = u else {
+                pipe.close()
+                fail .Refused { why: "The address of MCP server \"${server.name}\" isn't valid." }
+            }
+            web = .Some(Web { url: to, is_sse: server.transport is .Sse { .. }, proxies: model_http.ProxySettings.from_env(setup.env) })
+        }
+    }
+    let hub = Hub { saved: s.saved.clone() }
+    Connection {
+        identity: mcp_core.identity_of(server), scope: s.entry.credentials_scope(), server, setup: setup.clone(), web, pipe: std.sync.Mutex.new(move pipe), hub: std.sync.Mutex.new(hub),
+    }
+}
+
+priv fn few_of(ours: std.sys.EnvMap) -> std.sys.EnvMap {
+    let out = std.sys.EnvMap.empty()
+    let is_windows = std.os.target() is .Windows
+    for e in ours.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if !config_core.one_of(if is_windows { std.text.ascii_upper_str(name) } else { name }, FOR_SERVERS) { continue }
+        let same = out.clone()
+        out = out.set_bytes(e.key, e.value) catch { std.Malformed { .. } => same }
+    }
+    out
+}
+
+// ---- Greeting ----
+
+priv enum Verdict { Modern { greeting: Greeting }, Legacy, No { why: Failure } }
+
+priv fn Connection.greet(c: Connection) -> Greeting needs { Host, Io } fails { Failure } {
+    let .Some(web) = c.web else { return c.greet_program()? }
+    if web.is_sse {
+        c.open_sse()?
+        return c.initialize()?
+    }
+    // The headers of the question have to say what is in it.
+    c.hub.with { mut h => h.greeting = Greeting { era: .Modern, version: mcp_core.MODERN_VERSION } }
+    let said = try c.discover()
+    match c.judge(said) {
+        .Modern { greeting } => greeting.clone()
+        .No { why } => fail why.clone()
+        .Legacy => {
+            c.hub.with { mut h => h.greeting = Greeting {} }
+            c.initialize()?
+        }
+    }
+}
+
+/// Asks in both ways, the second one a little later. What comes back first and makes sense decides.
+priv fn Connection.greet_program(c: Connection) -> Greeting needs { Host, Io } fails { Failure } {
+    let probed: std.sync.Channel<Result<std.json.Value, Failure>> = std.sync.Channel.unbounded()
+    let greeted: std.sync.Channel<Result<Greeting, Failure>> = std.sync.Channel.unbounded()
+    let out: Result<Greeting, Failure> = .Err(.Cancelled)
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        hands.push(fork { let _ = probed.try_send(try c.discover()) })
+        let later = std.sys.Clock.now() + GRACE_NS
+        let has_asked = false
+        let is_legacy = false
+        let refused: Option<Failure> = .None
+        loop {
+            if greeted.try_recv() is .Ok(answer) {
+                match answer {
+                    .Ok(greeting) => {
+                        out = .Ok(greeting)
+                        break
+                    }
+                    // A modern server refuses it. Then the other answer decides.
+                    .Err(e) => refused = .Some(e)
+                }
+            }
+            if probed.try_recv() is .Ok(answer) {
+                match c.judge(answer) {
+                    .Modern { greeting } => {
+                        out = .Ok(greeting.clone())
+                        break
+                    }
+                    .No { why } => {
+                        out = .Err(why.clone())
+                        break
+                    }
+                    .Legacy => is_legacy = true
+                }
+            }
+            if is_legacy && refused is .Some(e) {
+                out = .Err(e.clone())
+                break
+            }
+            if std.tasks.scope_cancelled() { break }
+            if !has_asked && (is_legacy || std.sys.Clock.now() > later) {
+                has_asked = true
+                hands.push(fork { let _ = greeted.try_send(try c.initialize()) })
+            }
+            std.sys.Clock.sleep(std.time.millis(4))
+        }
+        std.tasks.scope_token().cancel()
+        hands.drain_with { move t => t.join_ok() }
+    }
+    std.sync.Channel.release(move probed)
+    std.sync.Channel.release(move greeted)
+    out?
+}
+
+/// The question that only a modern server can answer.
+priv fn Connection.discover(c: Connection) -> std.json.Value needs { Host, Io } fails { Failure } {
+    c.ask(Request { method: "server/discover", params: c.introduced(.Null, mcp_core.MODERN_VERSION, loose.object([])), quiet_ms: PROBE_MS, is_bare: true })?
+}
+
+/// What the answer to [[Connection.discover]] means. If that isn't clear, the server is a legacy one, or `initialize` fails
+/// too and says why.
+priv fn Connection.judge(c: Connection, said: Result<std.json.Value, Failure>) -> Verdict {
+    match said {
+        .Ok(v) => {
+            let versions = [x.as_str() ?? "" for x in loose.items_of(loose.member(v, "supportedVersions") ?? .Null)]
+            if versions.is_empty() { return .Legacy }
+            if !versions.contains(mcp_core.MODERN_VERSION) { return c.judge_versions(versions) }
+            let info = loose.member(loose.member(v, "_meta") ?? .Null, mcp_core.META_SERVER) ?? .Null
+            .Modern { greeting: greeting_of(v, .Modern, mcp_core.MODERN_VERSION, info) }
+        }
+        .Err(.Rpc { error }) => {
+            if error.code == mcp_core.UNSUPPORTED_VERSION { return c.judge_versions(error.versions()) }
+            if error.is_modern() { return .No { why: .Refused { why: "MCP server rejected the discovery request: ${error.message} (MCP server \"${c.server.name}\")" } } }
+            .Legacy
+        }
+        .Err(.SignIn { why }) => .No { why: .SignIn { why: why.clone() } }
+        .Err(.Cancelled) => .No { why: .Cancelled }
+        .Err(_) => .Legacy
+    }
+}
+
+priv fn Connection.judge_versions(c: Connection, versions: Vec<str>) -> Verdict {
+    for v in versions { if config_core.one_of(v, mcp_core.LEGACY_VERSIONS) { return .Legacy } }
+    .No { why: .Refused { why: "MCP server \"${c.server.name}\" speaks no version of the protocol that we know (${mcp_core.clean_line(std.text.join(versions, ", "), 200)})" } }
+}
+
+/// The legacy handshake.
+priv fn Connection.initialize(c: Connection) -> Greeting needs { Host, Io } fails { Failure } {
+    // It's for all sessions, so it says what any of them could do.
+    let all = mcp_core.Features { roots: true, sampling: true, elicit_form: true, elicit_url: true }
+    let v = c.ask(Request {
+        method: "initialize", is_bare: true, params: loose.object([
+            ("protocolVersion", loose.text(mcp_core.LEGACY_VERSIONS[0])), ("capabilities", all.capabilities(.Legacy)), ("clientInfo", mcp_core.client_info(c.setup.version)),
+        ]),
+    })?
+    let version = loose.text_at(v, "protocolVersion") ?? mcp_core.LEGACY_VERSIONS[0].clone()
+    if !config_core.one_of(version, mcp_core.LEGACY_VERSIONS) { fail .Refused { why: "Unsupported MCP protocolVersion \"${mcp_core.clean_line(version, 40)}\" from \"${c.server.name}\"" } }
+    let greeting = greeting_of(v, .Legacy, version, loose.member(v, "serverInfo") ?? .Null)
+    c.hub.with { mut h => h.greeting = greeting.clone() }
+    c.tell("notifications/initialized", .Null)?
+    greeting
+}
+
+priv fn greeting_of(v: std.json.Value, era: mcp_core.Era, version: str, server_info: std.json.Value) -> Greeting {
+    let said = mcp_core.clean(loose.string_at(v, "instructions") ?? "")
+    Greeting {
+        era, version: version.clone(), capabilities: loose.member(v, "capabilities") ?? loose.object([]), server_info: server_info.clone(),
+        instructions: config_core.non_empty(said[0..said.floor_char_boundary(std.num.min(said.len(), MOST_INSTRUCTIONS))].trim()),
+    }
+}
+
+fn Connection.tell(c: Connection, method: str, params: std.json.Value) needs { Io } fails { Failure } {
+    let line = mcp_core.notice(method, params)
+    if c.web is .None { c.hub.with { mut h => h.to_send.push(line.clone()) } } else { c.post_note(Note { text: line }, QUIET_MS)? }
+}
+
+// ---- A session that is over ----
+
+/// [[Connection.ask]]. If a legacy HTTP server has forgotten our session, it begins a new one and asks again.
+fn Connection.send(c: Connection, r: Request) -> std.json.Value needs { Host, Io } fails { Failure } {
+    let session = c.hub.with { mut h => h.session.clone() }
+    match (try c.ask(r)) {
+        .Ok(v) => v
+        .Err(e) => {
+            if !(e is .SessionOver) { fail e }
+            c.begin_again(session)?
+            c.ask(r)?
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Turn { Mine, Wait, Done }
+
+priv fn Connection.begin_again(c: Connection, session: str) needs { Host, Io } fails { Failure } {
+    loop {
+        let turn = c.hub.with { mut h => if h.session != session { Turn.Done } else if h.is_beginning { Turn.Wait } else {
+            h.is_beginning = true
+            Turn.Mine
+        } }
+        match turn {
+            .Done => return
+            .Mine => break
+            .Wait => std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
+        }
+    }
+    c.pipe.with { mut p => p.shut() }
+    // If this fails, the session stays the old one, and the next request tries again.
+    let done = try c.initialize()
+    c.hub.with { mut h =>
+        h.is_beginning = false
+        h.stream = .Wanted
+        h.stream_after = ""
+    }
+    let _ = done?
+}

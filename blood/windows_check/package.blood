@@ -22,6 +22,9 @@ Package {
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }
         Dep { name: "inference", caps: [.Clock, .Random] }
+        Dep { name: "mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "mcp_core" }
+        Dep { name: "mcp_files", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "model_catalog", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "sandbox", caps: [.Clock, .Fs, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }

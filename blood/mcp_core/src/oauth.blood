@@ -400,8 +400,8 @@ pub fn refusal_text(status: u16, body: str) -> str {
     if more == "" { "HTTP ${status}, ${code}" } else { "HTTP ${status}, ${code}: ${more}" }
 }
 
-/// Whether the refresh token is no longer good, so that only a new login helps.
+/// Whether the login or our registration is no longer good, so that only a new login helps.
 pub fn is_over(body: str) -> bool {
     let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return false }
-    loose.text_at(v, "error") == .Some("invalid_grant")
+    (loose.text_at(v, "error") ?? "") is "invalid_grant" | "invalid_client" | "unauthorized_client"
 }

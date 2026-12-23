@@ -1,0 +1,120 @@
+/// Where a server can say something at any time: the output of a program, or an HTTP stream.
+///
+/// No thread of ours reads it. Whoever waits for something reads for a moment and gives everybody their messages, see
+/// [[Connection.pump]]. So it's quiet between two calls, and what comes in then waits in the system's buffer.
+namespace mcp
+
+/// At most one of the two. They are lists because only an item of a list can be changed in place.
+linear struct Pipe {
+    programs: Vec<agent_program.Program>,
+    streams: Vec<Stream>,
+    /// What the program hasn't taken yet.
+    unsent: std.bytes.Bytes,
+}
+
+linear struct Stream {
+    reply: model_http.Reply,
+    events: mcp_core.Events,
+    got: Vec<mcp_core.Event> = [],
+}
+
+fn Pipe.empty() -> Pipe { Pipe { programs: Vec.new_linear<agent_program.Program>(), streams: Vec.new_linear<Stream>(), unsent: std.bytes.Bytes.new() } }
+
+fn Pipe.is_empty(p: Pipe) -> bool { p.programs.len() == 0 && p.streams.len() == 0 }
+
+/// Closes what is in there. A program gets a moment to end by itself, and then ends with everything it started.
+fn Pipe.shut(mut p: Pipe) needs { Io } {
+    std.mem.replace(mut p.programs, Vec.new_linear<agent_program.Program>()).drain_with { move one => one.close() }
+    std.mem.replace(mut p.streams, Vec.new_linear<Stream>()).drain_with { move one => one.close() }
+}
+
+fn Pipe.close(move p: Pipe) needs { Io } {
+    p.shut()
+    let Pipe { programs, streams, .. } = move p
+    programs.drain_with { move one => one.close() }
+    streams.drain_with { move one => one.close() }
+}
+
+fn Stream.close(move s: Stream) needs { Io } {
+    let Stream { reply, .. } = move s
+    reply.close()
+}
+
+/// The next event. [[Heard.Nothing]] if none came until `until`.
+fn Stream.next(mut s: Stream, until: Option<u64>) -> Heard needs { Io } fails { inference.CallError, mcp_core.Error } {
+    loop {
+        if !s.got.is_empty() {
+            let .Some(e) = s.got.try_remove(0) else { return .Nothing }
+            return .Event { e }
+        }
+        let piece = try s.reply.next(until)
+        match piece {
+            .Ok(.Some(bytes)) => s.got = s.events.add(bytes)?
+            .Ok(.None) => return .End
+            .Err(e) => if e.kind is .TimedOut { return .Nothing } else { fail e }
+        }
+    }
+}
+
+enum Heard { Event { e: mcp_core.Event }, Nothing, End }
+
+/// What one look into the pipe found.
+struct Look {
+    messages: Vec<mcp_core.Message> = [],
+    /// The pipe has ended, and why.
+    ended: Option<str> = .None,
+}
+
+/// Sends what the program takes, and then waits up to `wait_ns` for a message. Takes all that have come.
+fn Pipe.look(mut p: Pipe, server: str, wait_ns: u64) -> Look needs { Io } {
+    let out = Look {}
+    try { if p.programs.len() > 0 { p.look_at_program(server, wait_ns, mut out)? } else if p.streams.len() > 0 { p.look_at_stream(server, wait_ns, mut out)? } } catch {
+        mcp_core.Error { message } => out.ended = .Some("Lost MCP server \"$server\": $message")
+        // A cancelled scope says nothing about the server.
+        e => if !(e.kind is .Aborted) { out.ended = .Some(lost(e, server).text(server)) }
+    }
+    out
+}
+
+priv const MOST_AT_ONCE: u64 = 100
+
+priv fn Pipe.look_at_program(mut p: Pipe, server: str, wait_ns: u64, mut out: Look) needs { Io } fails { inference.CallError } {
+    let sent = p.programs[0].write_some(p.unsent)?
+    if sent > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(p.unsent.view_of()[sent..])
+        p.unsent = rest
+    }
+    let first = if p.unsent.is_empty() { wait_ns } else { std.num.min(wait_ns, 1_000_000) }
+    for i in 0..MOST_AT_ONCE {
+        match p.programs[0].next(if i == 0 { first } else { 0 })? {
+            .Nothing => return
+            .End => {
+                let why = if p.programs[0].last_errors() is .Some(said) { " It said: ${mcp_core.clean(said)}" } else { "" }
+                out.ended = .Some("MCP server \"$server\" has ended.$why")
+                return
+            }
+            // Many print other text too, such as a greeting. That isn't for us.
+            .Line { text } => {
+                match (try mcp_core.read_messages(text)) {
+                    .Ok(all) => for m in move all { out.messages.push(m) }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn Pipe.look_at_stream(mut p: Pipe, server: str, wait_ns: u64, mut out: Look) needs { Io } fails { inference.CallError, mcp_core.Error } {
+    let until = std.sys.Clock.now() + wait_ns
+    for i in 0..MOST_AT_ONCE {
+        match p.streams[0].next(.Some(if i == 0 { until } else { 0 }))? {
+            .Nothing => return
+            .End => {
+                out.ended = .Some("MCP server \"$server\" has ended its stream.")
+                return
+            }
+            .Event { e } => if e.kind == "message" && e.data.trim() != "" { for m in move mcp_core.read_messages(e.data)? { out.messages.push(m) } }
+        }
+    }
+}

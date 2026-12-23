@@ -6,6 +6,9 @@ fn credentials_place(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> P
     Place { path: config.join(folder, "mcp-credentials.json"), scope, is_secret: true }
 }
 
+/// The file with the keys and logins of the project or the user.
+pub fn credentials_path(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> str { credentials_place(dirs, scope).path }
+
 /// All keys and logins of the project or the user.
 pub fn saved_credentials(dirs: config.ConfigDirs, scope: protocol.InstallScope) -> mcp_core.Credentials needs { std.sys.Fs } fails { mcp_core.Error } {
     let place = credentials_place(dirs, scope)

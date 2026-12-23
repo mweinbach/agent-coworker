@@ -81,7 +81,7 @@ pub fn with_member(v: std.json.Value, key: str, value: std.json.Value) -> std.js
 // ---- Writing ----
 
 pub fn request(id: u64, method: str, params: std.json.Value) -> str {
-    envelope([("id", std.json.Value.from_u64(id)), ("method", loose.text(method)), ("params", params.clone())])
+    envelope([("id", std.json.Value.from_u64(id)), ("method", loose.text(method)), ("params", if params.is_null() { loose.object([]) } else { params.clone() })])
 }
 
 pub fn notice(method: str, params: std.json.Value) -> str {

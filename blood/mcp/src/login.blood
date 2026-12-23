@@ -1,0 +1,274 @@
+/// The login of a server: who gives it out, and how to renew it.
+namespace mcp
+
+/// Whose login it is, and where it's saved.
+struct Account {
+    dirs: config.ConfigDirs,
+    scope: protocol.InstallScope,
+    server: protocol.McpServerInput,
+    /// The server's address.
+    url: std.url.Url,
+    proxies: model_http.ProxySettings,
+}
+
+priv const ASK_MS: u64 = 10_000
+priv const MOST_DOCUMENT: u64 = 1024 * 1024
+/// A server could name any number of them.
+priv const MOST_ISSUERS: u64 = 5
+/// How long to wait while another Cowork renews the login.
+priv const LOCK_MS: u64 = 60_000
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn broken(e: mcp_core.Error) -> Failure { .Lost { why: e.message.clone() } }
+
+/// The whole address of a server that isn't a program.
+fn url_of(server: protocol.McpServerInput) -> Option<str> {
+    match server.transport {
+        .Http { url, .. } | .Sse { url, .. } => .Some(url.clone())
+        .Stdio { .. } => .None
+    }
+}
+
+// ---- Asking ----
+
+struct Question {
+    /// What the address is for, in the text of an error.
+    what: str,
+    url: str,
+    headers: Vec<(str, str)> = [],
+    /// Sent with a POST.
+    body: Option<str> = .None,
+}
+
+/// Asks an address that a server named, after all checks. A name could lead somewhere else right after the check, but then
+/// that computer would still need a certificate for the name.
+fn Account.fetch(a: Account, q: Question) -> model_http.Fetched needs { LoginIo } fails { Failure } {
+    let u = mcp_core.check_named(q.what, q.url, a.url) catch { e => fail broken(e) }
+    // If a proxy looks the name up, we may not be able to.
+    let found: Option<Vec<str>> = try std.sys.Dns.resolve(u.host)
+    mcp_core.check_addresses(q.what, u, found ?? [], a.url) catch { e => fail broken(e) }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Accept", "application/json")
+    for (name, value) in q.headers { headers.insert(name.clone(), value.clone()) }
+    // What we send counts only once, and may not go to another place.
+    model_http.fetch(model_http.Ask {
+        method: if q.body is .Some(_) { .Post } else { .Get }, url: u.text.clone(), headers, body: std.bytes.of_str(q.body ?? ""), headers_timeout_ms: ASK_MS, proxies: a.proxies.clone(),
+        follows: false, resends: q.body is .None,
+    }, MOST_DOCUMENT) catch { e => {
+        let place = "The OAuth ${q.what} at ${mcp_core.clean_line(u.origin(), 200)}"
+        fail match e.kind {
+            .Aborted => Failure.Cancelled
+            .TimedOut => Failure.TimedOut { why: "$place did not answer in time." }
+            _ => Failure.Lost { why: "$place can't be reached: ${mcp_core.clean_line(e.message, 200)}" }
+        }
+    } }
+}
+
+fn text_of(f: model_http.Fetched) -> str { std.text.from_utf8_lossy(f.body) }
+
+priv fn is_document(text: str) -> bool { if (try std.json.Value.parse(text)) is .Ok(v) { v.is_object() } else { false } }
+
+// ---- Who gives it out ----
+
+struct Found {
+    issuer: mcp_core.Issuer,
+    info: mcp_core.ResourceInfo,
+    /// The scope that the server asked for.
+    scope: Option<str>,
+}
+
+fn Account.discover(a: Account) -> Found needs { LoginIo } fails { Failure } {
+    let refusal = a.ask_without_login()?
+    let info = a.resource_info(refusal.resource_metadata)?
+    Found { issuer: a.find_issuer(info.issuers)?, info, scope: refusal.scope }
+}
+
+/// The server refuses this, and says where to get a login.
+priv fn Account.ask_without_login(a: Account) -> mcp_core.Refusal needs { LoginIo } fails { Failure } {
+    let is_sse = a.server.transport is .Sse { .. }
+    let headers = mcp_core.request_headers(a.server, .None)
+    headers.insert("Accept", if is_sse { "text/event-stream" } else { "application/json, text/event-stream" })
+    if !is_sse { headers.insert("Content-Type", "application/json") }
+    let r = model_http.Reply.open(model_http.Ask {
+        method: if is_sse { .Get } else { .Post }, url: a.url.text.clone(), headers, body: if is_sse { [] } else { std.bytes.of_str(mcp_core.request(1, "ping", .Null)) }, headers_timeout_ms: ASK_MS,
+        proxies: a.proxies.clone(), plain_http: true,
+    }) catch { e => fail lost(e, a.server.name) }
+    defer r.close()
+    if r.status() is 401 | 403 { mcp_core.read_refusal(r.headers().get_cloned("www-authenticate") ?? "") } else { mcp_core.Refusal {} }
+}
+
+/// What the server says about its logins, first at the address that it `named`.
+priv fn Account.resource_info(a: Account, named: Option<str>) -> mcp_core.ResourceInfo needs { LoginIo } fails { Failure } {
+    let urls: Vec<str> = if named is .Some(u) { [u.clone()] } else { [] }
+    for u in mcp_core.resource_urls(a.url) { if !urls.contains(u) { urls.push(u.clone()) } }
+    for u in urls {
+        let got = a.fetch(Question { what: "resource information", url: u.clone() })?
+        let text = text_of(got)
+        // Many sites answer every address with their start page.
+        if got.is_ok() && is_document(text) { return mcp_core.read_resource(text, a.url) catch { e => fail broken(e) } }
+    }
+    mcp_core.ResourceInfo {}
+}
+
+priv fn Account.find_issuer(a: Account, names: Vec<str>) -> mcp_core.Issuer needs { LoginIo } fails { Failure } {
+    if names.is_empty() { return a.issuer_at(a.url.origin())? ?? mcp_core.old_issuer(a.url) }
+    let first: Option<Failure> = .None
+    for name in names[0..std.num.min(names.len(), MOST_ISSUERS)] {
+        let e: Failure = match (try a.issuer_at(name)) {
+            .Ok(.Some(i)) => return i
+            .Ok(.None) => says_nothing(name)
+            .Err(e) => e
+        }
+        if e is .Cancelled { fail e }
+        if first is .None { first = .Some(e) }
+    }
+    fail first ?? says_nothing("")
+}
+
+priv fn says_nothing(name: str) -> Failure { .Lost { why: "The authorization server at ${mcp_core.clean_line(name, 200)} doesn't say how to sign in." } }
+
+/// What the authorization server says about itself, if anything.
+priv fn Account.issuer_at(a: Account, name: str) -> Option<mcp_core.Issuer> needs { LoginIo } fails { Failure } {
+    let u = mcp_core.check_named("authorization server", name, a.url) catch { e => fail broken(e) }
+    for url in mcp_core.issuer_urls(u) {
+        let got = a.fetch(Question { what: "authorization server", url: url.clone() })?
+        if !got.is_ok() { continue }
+        let read = mcp_core.read_issuer(text_of(got), name, a.url) catch { e => fail broken(e) }
+        if read is .Some(_) { return read }
+    }
+    .None
+}
+
+// ---- Tokens ----
+
+/// The authorization server says no.
+struct NoTokens { why: str, is_over: bool }
+
+fn Account.ask_tokens(a: Account, endpoint: str, t: mcp_core.TokenRequest, before: Option<mcp_core.Tokens>) -> mcp_core.Tokens needs { LoginIo } fails { Failure, NoTokens } {
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded")]
+    if t.authorization is .Some(value) { headers.push(("Authorization", value.clone())) }
+    let asked = now_ms()
+    let got = a.fetch(Question { what: "token endpoint", url: endpoint.clone(), headers, body: .Some(t.body.clone()) })?
+    if !got.is_ok() { fail NoTokens { why: mcp_core.refusal_text(got.status, text_of(got)), is_over: mcp_core.is_over(text_of(got)) } }
+    mcp_core.read_tokens(text_of(got), before, asked) catch { e => fail broken(e) }
+}
+
+/// Lets nobody else change this login, also no other Cowork. A refresh token often works only once, and using it twice can
+/// end the login.
+fn Account.lock(a: Account) -> config.FileLock needs { LoginIo } fails { Failure } {
+    let until = std.sys.Clock.now() + LOCK_MS * 1_000_000
+    // There is no such file. It only gives the lock its name.
+    let target = "${mcp_files.credentials_path(a.dirs, a.scope)}#${a.server.name}"
+    loop {
+        // Short tries, because waiting for a lock doesn't end when the scope is cancelled.
+        let lock: Option<config.FileLock> = try config.FileLock.acquire(target, config.file_lock_root(a.dirs.user.root), config.FileLockOptions { timeout_ms: 200 })
+        if move lock is .Some(l) { return move l }
+        if std.sys.Clock.now() > until { fail .Lost { why: "Can't lock the login for MCP server \"${a.server.name}\". Another Cowork may be using it." } }
+        std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
+    }
+}
+
+fn Account.saved(a: Account) -> mcp_core.Credential needs { std.sys.Fs } fails { Failure } {
+    (mcp_files.saved_credentials(a.dirs, a.scope) catch { e => fail broken(e) }).of(a.server.name)
+}
+
+/// Gets a new access token in place of `used`, unless someone else already did.
+///
+/// If this is cancelled right between the request and its answer, the new login is lost, and the user may have to sign in
+/// again.
+fn Account.renew(a: Account, used: str) -> mcp_core.Credential needs { LoginIo } fails { Failure } {
+    let lock = a.lock()?
+    defer config.FileLock.release(move lock)
+    let saved = a.saved()?
+    let login = saved.oauth.clone() ?? mcp_core.Login {}
+    let .Some(tokens) = login.tokens.clone() else { fail wants_login(a.server.name) }
+    if tokens.access_token != used && !tokens.is_over(now_ms()) { return saved }
+    let .Some(refresh) = tokens.refresh_token.clone() else { fail wants_login(a.server.name) }
+    // Only the server that gave us the login may see it.
+    let issuer = a.issuer_of(login)?
+    let resource = if login.resource is .Some(r) { r.clone() } else { mcp_core.resource_of(a.url, a.wanted().0, a.resource_info(.None)?) }
+    let t = mcp_core.refresh_request(refresh, resource, login.client_info ?? mcp_core.usual_client(""), issuer.auth_methods)
+    let made = a.ask_tokens(issuer.token, t, .Some(tokens)) catch {
+        NoTokens { why, is_over } => {
+            if !is_over { fail .Lost { why: "The login for MCP server \"${a.server.name}\" can't be renewed: $why" } }
+            a.change_or_leave() { mut l => if refresh_of(l) == refresh {
+                l.tokens = .None
+                l.client_info = .None
+            } }
+            fail wants_login(a.server.name)
+        }
+        e => fail e
+    }
+    let done = try a.change() { mut l => if refresh_of(l) == refresh {
+        l.tokens = .Some(made.clone())
+        l.resource = .Some(resource.clone())
+        l.updated_at = now_ms()
+    } }
+    if done is .Ok(c) { return c }
+    // It can't be saved, but works until we end.
+    login.tokens = .Some(made)
+    saved.oauth = .Some(login)
+    saved
+}
+
+priv fn refresh_of(l: mcp_core.Login) -> str { if l.tokens is .Some(t) { t.refresh_token.clone() ?? "" } else { "" } }
+
+fn Account.change(a: Account, change: (mut mcp_core.Login) -> ()) -> mcp_core.Credential needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error } {
+    mcp_files.change_credential(a.dirs, a.scope, a.server.name) { mut c =>
+        let login = c.oauth.clone() ?? mcp_core.Login {}
+        change(mut login)
+        c.oauth = .Some(login)
+    }?
+}
+
+/// [[Account.change]] for what the login works without. If it can't be saved, we find out the same again next time.
+fn Account.change_or_leave(a: Account, change: (mut mcp_core.Login) -> ()) needs { std.sys.Clock, std.sys.Fs } {
+    let _saved: Option<mcp_core.Credential> = try a.change() { mut l => change(mut l) }
+}
+
+priv fn Account.issuer_of(a: Account, login: mcp_core.Login) -> mcp_core.Issuer needs { LoginIo } fails { Failure } {
+    let .Some(name) = login.discovery_issuer else { return a.discover()?.issuer }
+    if a.issuer_at(name)? is .Some(i) { return i }
+    if name == a.url.origin() { mcp_core.old_issuer(a.url) } else { fail says_nothing(name) }
+}
+
+fn wants_login(server: str) -> Failure { .SignIn { why: "MCP server \"$server\" wants a login. Sign in to it in the settings." } }
+
+/// The resource and the scope from the config.
+fn Account.wanted(a: Account) -> (Option<str>, Option<str>) { if a.server.auth is .Some(.Oauth { scope, resource, .. }) { (resource.clone(), scope.clone()) } else { (.None, .None) } }
+
+// ---- For a connection ----
+
+priv fn Connection.account(c: Connection) -> Option<Account> {
+    let .Some(web) = c.web else { return .None }
+    .Some(Account { dirs: c.setup.dirs.clone(), scope: c.scope, server: c.server.clone(), url: web.url.clone(), proxies: web.proxies.clone() })
+}
+
+/// The access token for the next request, or nothing if there is none. Renews one that ends soon.
+fn Connection.fresh_token(c: Connection) -> str needs { LoginIo } fails { Failure } {
+    if !c.can_renew() { return "" }
+    let .Some(t) = c.saved_tokens() else { return "" }
+    if !t.is_over(now_ms()) { return t.access_token.clone() }
+    c.renew(t.access_token)?
+    if c.saved_tokens() is .Some(new) { new.access_token.clone() } else { "" }
+}
+
+priv fn Connection.saved_tokens(c: Connection) -> Option<mcp_core.Tokens> { c.hub.with { mut h => (h.saved.oauth.clone() ?? mcp_core.Login {}).tokens } }
+
+fn Connection.can_renew(c: Connection) -> bool { c.server.auth is .Some(.Oauth { .. }) }
+
+fn Connection.renew(c: Connection, used: str) needs { LoginIo } fails { Failure } {
+    let .Some(a) = c.account() else { return }
+    let saved = a.renew(used)?
+    c.hub.with { mut h => h.saved = saved.clone() }
+}
+
+/// Remembers for the next login that it has to allow `more`.
+fn Connection.want_scope(c: Connection, more: str) needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(a) = c.account() else { return }
+    a.change_or_leave() { mut l =>
+        let now = if l.tokens is .Some(t) { t.scope ?? a.wanted().1 ?? "" } else { "" }
+        l.wanted_scope = config_core.non_empty(mcp_core.join_scopes(mcp_core.join_scopes(now, l.wanted_scope ?? ""), more))
+    }
+}

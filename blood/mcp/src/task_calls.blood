@@ -1,0 +1,193 @@
+/// Calls that go on at the server as a task.
+///
+/// A task has a record on disk while it runs. If we lose the server or end ourselves, the same call made again goes on with
+/// the task instead of starting the work a second time.
+namespace mcp
+
+/// What a call would be found by.
+struct Work { key: str, tool: str }
+
+priv const LONGEST_TASK_NS: u64 = 2 * 60 * 60 * 1_000_000_000
+priv const STOP_MS: u64 = 10_000
+/// How often to ask for a task's state.
+priv const LEAST_POLL_MS: u64 = 100
+priv const USUAL_POLL_MS: u64 = 1_000
+priv const MOST_POLL_MS: u64 = 10_000
+/// How many times in a row the question may fail.
+priv const MOST_FAILURES: u64 = 3
+
+priv fn Connection.task_file(c: Connection) -> mcp_files.TaskFile { mcp_files.TaskFile.of(c.setup.dirs.user) }
+
+priv fn Connection.forget_task(c: Connection, work: Option<Work>, id: str) needs { std.sys.Clock, std.sys.Fs } { if work is .Some(w) { let _ = c.task_file().forget(w.key, id) } }
+
+priv fn task_params(id: str) -> std.json.Value { loose.object([("taskId", loose.text(id))]) }
+
+/// Whether the server doesn't know the task any more.
+priv fn is_gone(e: Failure) -> bool { if e is .Rpc { error } { error.code == mcp_core.INVALID_PARAMS || error.code == mcp_core.METHOD_NOT_FOUND } else { false } }
+
+/// The call hasn't ended, but we don't hear of it any more.
+priv fn Connection.interrupted(c: Connection, id: str, why: str) -> Failure {
+    .Refused {
+        why: "Could not check MCP task ${mcp_core.clean_line(id, 100)} on \"${c.server.name}\" ($why). The task may still be running; it was kept, so repeating this call resumes it instead of starting the work again.",
+    }
+}
+
+/// Goes on with a task of an earlier call that was the same. None if there is none, and the call has to start afresh.
+fn Connection.resume(c: Connection, w: Work, who: Who) -> Option<std.json.Value> needs { Host, Io } fails { Failure } {
+    for r in c.task_file().find(w.key) {
+        // Another call may follow it already.
+        let is_mine = c.hub.with { mut h => if h.followed.contains(r.task_id) { false } else {
+            h.followed.push(r.task_id.clone())
+            true
+        } }
+        if !is_mine { continue }
+        defer c.unfollow(r.task_id)
+        match (try c.send(Request { method: "tasks/get", params: task_params(r.task_id), who: who.clone() })) {
+            .Ok(v) => {
+                let .Some(t) = mcp_core.Task.of(v) else { fail c.interrupted(r.task_id, "malformed task status") }
+                // These two gave the call nothing, so it may start again.
+                if !(t.status is .Cancelled | .Failed) { return .Some(c.watch_task(t, who, .Some(w.clone()))?) }
+                c.forget_task(.Some(w.clone()), r.task_id)
+            }
+            .Err(e) => {
+                if e is .Cancelled { fail e }
+                if !is_gone(e) { fail c.interrupted(r.task_id, e.text(c.server.name)) }
+                c.forget_task(.Some(w.clone()), r.task_id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn Connection.unfollow(c: Connection, id: str) { c.hub.with { mut h => h.followed = [x.clone() for x in h.followed if x != id] } }
+
+/// Follows a task that has just begun until it ends.
+fn Connection.follow_task(c: Connection, t: mcp_core.Task, who: Who, work: Option<Work>) -> std.json.Value needs { Host, Io } fails { Failure } {
+    if work is .Some(w) {
+        let now = now_ms()
+        let _ = c.task_file().remember(mcp_core.TaskRecord {
+            key: w.key.clone(), server: c.server.name.clone(), tool: w.tool.clone(), task_id: t.id.clone(), era: if c.era() is .Legacy { "legacy" } else { "modern" }, created_at_ms: now,
+            expires_at_ms: mcp_core.record_end(now, t.ttl_ms),
+        })
+    }
+    c.hub.with { mut h => h.followed.push(t.id.clone()) }
+    defer c.unfollow(t.id)
+    c.watch_task(t, who, work)?
+}
+
+priv fn Connection.watch_task(c: Connection, first: mcp_core.Task, who: Who, work: Option<Work>) -> std.json.Value needs { Host, Io } fails { Failure } {
+    let done = try c.poll_task(first, who, work)
+    match done {
+        .Ok(v) => v
+        .Err(e) => {
+            // The record stays until we know that the task has ended. The next such call sees that it has, and starts again.
+            if e is .Cancelled { c.ask_last("tasks/cancel", task_params(first.id)) }
+            fail e
+        }
+    }
+}
+
+priv fn Connection.poll_task(c: Connection, first: mcp_core.Task, who: Who, work: Option<Work>) -> std.json.Value needs { Host, Io } fails { Failure } {
+    let shown = "MCP task ${mcp_core.clean_line(first.id, 100)} on \"${c.server.name}\""
+    let until = std.sys.Clock.now() + LONGEST_TASK_NS
+    let is_modern = c.era() is .Modern
+    let t = first.clone()
+    // The server may go on naming a question until it has read our answer.
+    let answered: Set<str> = Set.new()
+    let failures: u64 = 0
+    let is_new = true
+    loop {
+        if t.status is .Cancelled {
+            c.forget_task(work, first.id)
+            fail .Refused { why: "$shown was cancelled${if t.message is .Some(m) { ": $m" } else { "" }}" }
+        }
+        if is_modern {
+            if t.status is .Completed && t.result is .Some(result) {
+                c.forget_task(work, first.id)
+                return result.clone()
+            }
+            // The answer that starts a task never has the result, but one about it does.
+            if t.status is .Completed && !is_new { fail c.interrupted(first.id, "malformed task status") }
+            if t.status is .Failed {
+                c.forget_task(work, first.id)
+                fail if t.error is .Some(error) { Failure.Rpc { error: error.clone() } } else { Failure.Refused { why: "$shown failed${if t.message is .Some(m) { ": $m" } else { "" }}" } }
+            }
+            if t.status is .NeedsInput { c.answer_task(t, who, work, shown, mut answered)? }
+        } else if !(t.status is .Working) {
+            // This also asks for what the task needs from the user.
+            match (try c.send(Request { method: "tasks/result", params: task_params(first.id), who: who.clone() })) {
+                .Ok(v) => {
+                    c.forget_task(work, first.id)
+                    return v
+                }
+                .Err(e) => {
+                    if e is .Rpc { .. } {
+                        c.forget_task(work, first.id)
+                        fail e
+                    }
+                    if e is .Cancelled { fail e }
+                    fail c.interrupted(first.id, e.text(c.server.name))
+                }
+            }
+        }
+        if std.sys.Clock.now() > until { fail c.stop_task(first.id, work, "$shown did not finish within 2 hours") }
+        let pause = std.num.clamp(t.poll_ms ?? USUAL_POLL_MS, LEAST_POLL_MS, MOST_POLL_MS)
+        // One that is done already has only its result to give.
+        if !(is_new && t.status is .Completed) { std.tasks.sleep(std.time.millis(pause.to_i64())) catch { std.tasks.Cancelled { .. } => fail .Cancelled } }
+        is_new = false
+        match (try c.send(Request { method: "tasks/get", params: task_params(first.id), who: who.clone() })) {
+            .Ok(v) => {
+                failures = 0
+                t = mcp_core.Task.of(v) ?? { fail c.interrupted(first.id, "malformed task status") }
+            }
+            .Err(e) => {
+                if e is .Cancelled { fail e }
+                if is_gone(e) {
+                    c.forget_task(work, first.id)
+                    fail e
+                }
+                failures += 1
+                if failures >= MOST_FAILURES || !e.may_pass() { fail c.interrupted(first.id, e.text(c.server.name)) }
+            }
+        }
+    }
+}
+
+/// Answers what a modern task asks. If the user can't or won't, the task ends.
+priv fn Connection.answer_task(c: Connection, t: mcp_core.Task, who: Who, work: Option<Work>, shown: str, mut answered: Set<str>) needs { Host, Io } fails { Failure } {
+    let open: Map<str, std.json.Value> = Map.new()
+    for (key, asked) in (config_core.object_of(t.requests ?? .Null) ?? Map.new()).entries() { if !answered.contains(key) { open.insert(key.clone(), asked.clone()) } }
+    if open.is_empty() { return }
+    let responses = c.fulfil(open, who) catch { e => {
+        if e is .Cancelled { fail e }
+        fail c.stop_task(t.id, work, "$shown is waiting for input it was not given (${e.text(c.server.name)})")
+    } }
+    for key in open.keys_view() { let _ = answered.insert(key.clone()) }
+    let sent = try c.send(Request { method: "tasks/update", params: mcp_core.with_member(task_params(t.id), "inputResponses", responses), who: who.clone() })
+    if sent is .Err(e) {
+        if e is .Cancelled { fail e.clone() }
+        fail c.interrupted(t.id, e.text(c.server.name))
+    }
+}
+
+/// Asks the server to end the task, and says in the error whether it did.
+priv fn Connection.stop_task(c: Connection, id: str, work: Option<Work>, why: str) -> Failure needs { Host, Io } {
+    let reason = match (try c.send(Request { method: "tasks/cancel", params: task_params(id), quiet_ms: STOP_MS, longest_ms: STOP_MS })) {
+        .Ok(v) => match mcp_core.Task.of(v) {
+            .Some(t) => match t.status {
+                .Cancelled | .Failed => ""
+                .Completed => "it completed first"
+                _ => "the server reports it still running"
+            }
+            .None => ""
+        }
+        .Err(.TimedOut { .. }) => "no answer within ${STOP_MS / 1_000}s"
+        .Err(.Cancelled) => return .Cancelled
+        .Err(e) => e.text(c.server.name)
+    }
+    if reason == "" {
+        c.forget_task(work, id)
+        return .Refused { why: "$why; it was cancelled." }
+    }
+    .Refused { why: "$why, and could not be cancelled ($reason). The task may still be running; it was kept, so repeating this call resumes it instead of starting the work again." }
+}

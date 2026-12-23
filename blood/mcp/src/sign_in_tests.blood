@@ -1,0 +1,289 @@
+/// Logins, with a server that also gives them out.
+namespace mcp
+
+/// What the authorization server remembers.
+struct Gate {
+    port: u16 = 0,
+    log: Vec<str> = [],
+    clients: u64 = 0,
+    /// The access token that counts is `tok` and this, and `r` and this renews it.
+    n: u64 = 0,
+    scope: str = "read",
+    challenge: str = "",
+    redirect: str = "",
+    /// The login that the server says it uses, if not its own.
+    issuer: str = "",
+}
+
+/// The code always is `good`.
+priv fn serve_gate(mut c: model_http.Caller, gate: std.sync.Mutex<Gate>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let .Some(asked) = c.head()? else { return }
+        let body = std.text.from_utf8_lossy(c.body(1_000_000)?)
+        let g = gate.with { mut g =>
+            g.log.push(asked.path.clone())
+            g.clone()
+        }
+        let me = "http://127.0.0.1:${g.port}"
+        match asked.path {
+            "/mcp" => serve_locked(c, asked, body, g, me)
+            "/rm" => json_answer(c, 200, "{\"resource\":\"$me/mcp\",\"authorization_servers\":[\"${if g.issuer == "" { me } else { g.issuer }}\"]}")
+            "/.well-known/oauth-authorization-server" => json_answer(
+                c, 200,
+                "{\"issuer\":\"$me\",\"authorization_endpoint\":\"$me/authorize\",\"token_endpoint\":\"$me/token\",\"registration_endpoint\":\"$me/register\",\"code_challenge_methods_supported\":[\"S256\"],\"authorization_response_iss_parameter_supported\":true}",
+            )
+            "/register" => {
+                let n = gate.with { mut g =>
+                    g.clients += 1
+                    g.clients
+                }
+                let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }
+                json_answer(c, 201, mcp_core.with_member(v, "client_id", loose.text("client$n")).encode())
+            }
+            "/token" => {
+                let of = std.url.parse("http://x/?$body") catch { std.Malformed { .. } => return }
+                let get = fields(of)
+                let is_good = match get.lookup("grant_type") ?? "" {
+                    "authorization_code" => get.lookup("code") == .Some("good") && get.lookup("redirect_uri") == .Some(g.redirect.clone()) && challenge_for(get.lookup("code_verifier") ?? "") == g.challenge
+                    "refresh_token" => get.lookup("refresh_token") == .Some("r${g.n}")
+                    _ => false
+                }
+                gate.with { mut g => g.log.push("${get.lookup("grant_type") ?? ""} ${get.lookup("client_id") ?? ""} ${get.lookup("resource") ?? ""} $is_good".replace(me, "ME")) }
+                if !is_good {
+                    json_answer(c, 400, "{\"error\":\"invalid_grant\",\"error_description\":\"no ${get.lookup("refresh_token") ?? get.lookup("code") ?? ""}\"}")
+                    return
+                }
+                let n = gate.with { mut g =>
+                    g.n += 1
+                    g.n
+                }
+                json_answer(c, 200, "{\"access_token\":\"tok$n\",\"token_type\":\"Bearer\",\"refresh_token\":\"r$n\",\"expires_in\":3600}")
+            }
+            _ => c.answer(404, [], [])
+        }
+    } catch { model_http.BadRequest { status, why } => c.answer(status, [], why) }
+}
+
+priv fn json_answer(c: model_http.Caller, status: u16, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { c.answer(status, [("Content-Type", "application/json")], text) }
+
+priv fn challenge_for(verifier: str) -> str { mcp_core.base64_url(std.crypto.sha256(std.bytes.of_str(verifier))) }
+
+/// The MCP server.
+priv fn serve_locked(c: model_http.Caller, asked: model_http.Asked, body: str, g: Gate, me: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if g.n == 0 || asked.bearer() != .Some("tok${g.n}") {
+        c.answer(401, [("WWW-Authenticate", "Bearer resource_metadata=\"$me/rm\", scope=\"read\"")], [])
+        return
+    }
+    let m = std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let id = (loose.member(m, "id") ?? .Null).encode()
+    match loose.string_at(m, "method") ?? "" {
+        "server/discover" => json_answer(c, 200, result(id, "{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}}}"))
+        "tools/list" => json_answer(c, 200, result(id, "{\"tools\":[{\"name\":\"a\"},{\"name\":\"admin\"}]}"))
+        _ => if body.contains("\"name\":\"admin\"") && !g.scope.contains("admin") {
+            c.answer(403, [("WWW-Authenticate", "Bearer error=\"insufficient_scope\", scope=\"admin\"")], [])
+        } else { json_answer(c, 200, result(id, content("in"))) }
+    }
+}
+
+priv fn fields(u: std.url.Url) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let query = u.query ?? ""
+    let at: u64 = 0
+    loop {
+        let p: Option<std.url.Param> = try std.url.next_param(query, mut at)
+        let .Some(one) = p else { return out }
+        out.insert(one.key.clone(), one.value.clone())
+    }
+}
+
+/// What the browser gets at `url`.
+priv fn browse(url: str) -> str needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match (try model_http.fetch(model_http.Ask { method: .Get, url: url.clone(), headers: Map.new(), body: [], headers_timeout_ms: 5_000 }, 10_000)) { .Ok(f) => "${f.status}", .Err(e) => e.message.clone() }
+}
+
+/// The user signs in on the page, and the browser comes back with `code`. Returns what the page asked for.
+priv fn agree(page: str, gate: std.sync.Mutex<Gate>) -> Map<str, str> fails { std.Malformed } {
+    let asked = fields(std.url.parse(page)?)
+    gate.with { mut g =>
+        g.challenge = asked.lookup("code_challenge") ?? ""
+        g.redirect = asked.lookup("redirect_uri") ?? ""
+        g.scope = asked.lookup("scope") ?? ""
+    }
+    asked
+}
+
+priv fn drop_gate(move gate: std.sync.Mutex<Gate>) { let _ = std.sync.Mutex.into_inner(move gate) }
+
+priv fn gate_log(gate: std.sync.Mutex<Gate>) -> str { gate.with { mut g => std.text.join(g.log, "\n") } }
+
+priv fn locked_server(port: u16, mode: protocol.OauthMode) -> protocol.McpServerInput {
+    let s = server_named("x", .Http { url: "http://127.0.0.1:$port/mcp", headers: .None })
+    s.auth = .Some(.Oauth { scope: .None, resource: .None, oauth_mode: .Some(mode) })
+    s
+}
+
+priv fn error_in<T>(r: Result<T, mcp_core.Error>) -> str { if r is .Err(e) { e.message.clone() } else { "it worked" } }
+
+/// A whole login in the browser.
+priv fn sign_in_now(setup: Setup, gate: std.sync.Mutex<Gate>) -> str needs { LoginIo } fails { mcp_core.Error, std.Malformed } {
+    let s = SignIn.start(setup, mcp_core.Wanted { name: "x" })?
+    let asked = agree(s.page(), gate) catch { std.Malformed { at } => {
+        s.close()
+        fail std.Malformed { at }
+    } }
+    let back = asked.lookup("redirect_uri") ?? ""
+    let me = "http://127.0.0.1:${gate.with { mut g => g.port }}"
+    scope {
+        let browser = fork {
+            // Another page can't end the login.
+            let wrong = browse("$back?code=evil&state=guess&iss=$me")
+            "$wrong ${browse("$back?code=good&state=${asked.lookup("state") ?? ""}&iss=$me")}"
+        }
+        let ended = match (try s.finish(.None)) { .Ok(.Some(e)) => e.message.clone(), .Ok(.None) => "nothing", .Err(e) => e.message.clone() }
+        "${browser.join_ok()} $ended"
+    }
+}
+
+test "a login in the browser, and what comes after it" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections, NoHost, KeptServers } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = config.canonicalize(tmp.path())
+        let setup = setup_in(base)?
+        let l = model_http.Loopback.open()?
+        defer l.close()
+        let gate = std.sync.Mutex.new(Gate { port: l.port })
+        defer drop_gate(move gate)
+        mcp_files.put_server(setup.dirs, .User, locked_server(l.port, .Auto), .None)?
+        scope {
+            let there = fork { l.serve() { mut c => serve_gate(mut c, gate) } }
+            defer there.cancel()
+            use_logins(setup, base, gate)?
+        }
+    }
+}
+
+/// Shows both if they differ. An `assert` only does that right in a test.
+fn same(is: str, should: str) needs { std.sys.Stdio } {
+    if is != should { std.sys.Stdio.eprintln("  is:     $is\n  should: $should") }
+    assert is == should
+}
+
+priv fn use_logins(setup: Setup, base: str, gate: std.sync.Mutex<Gate>) needs { std.os.Libc, std.sys.Stdio, Host, Servers, Io } fails { mcp_core.Error, std.Malformed, std.sys.IoError } {
+    let before = load_tools(setup, "s1")?
+    same(std.text.join([e.error.clone() for e in before.errors], "|"), "MCP server \"x\" wants a login. Sign in to it in the settings.")
+    same(sign_in_now(setup, gate)?, "400 200 OAuth authorization completed.")
+    let file = "${base}/home/.cowork/auth/mcp-credentials.json"
+    assert std.sys.Fs.read_text(file)?.contains("\"tok1\"")
+    if !(std.os.target() is .Windows) { assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600 }
+    let log = gate_log(gate)
+    assert log.ends_with("/token\nauthorization_code client1 ME/mcp true") && !log.contains("\n/authorize")
+
+    forget_server("x")
+    let l = load_tools(setup, "s1")?
+    assert l.errors.is_empty() && l.tools.len() == 2
+    same(answer_of(setup, l.tools[0]), "in")
+
+    // The server no longer takes the token. Two calls at once renew it once.
+    gate.with { mut g => g.n = 1 }
+    let _ = mcp_files.change_credential(setup.dirs, .User, "x") { mut c =>
+        let o = c.oauth.clone() ?? mcp_core.Login {}
+        if o.tokens.clone() is .Some(t) { o.tokens = .Some(mcp_core.Tokens { access_token: "old", ..t }) }
+        c.oauth = .Some(o)
+    }?
+    forget_server("x")
+    let (a, b) = scope {
+        let other = fork { answer_of(setup, l.tools[0]) }
+        let mine = answer_of(setup, l.tools[0])
+        (mine, other.join_ok())
+    }
+    assert a == "in" && b == "in"
+    assert count_in(gate_log(gate), "refresh_token client1 ME/mcp true") == 1 && !gate_log(gate).contains("false")
+
+    // It wants more for this one, and the next login asks for that too.
+    same(answer_of(setup, l.tools[1]), "The login for MCP server \"x\" doesn't allow this. Sign in to the server again to allow more.")
+    // A login that isn't finished doesn't end the one that works.
+    let given_up = SignIn.start(setup, mcp_core.Wanted { name: "x" })?
+    let asks = given_up.page()
+    given_up.close()
+    let page = fields(std.url.parse(asks)?)
+    assert page.lookup("scope") == .Some("read admin") && page.lookup("resource") == .Some("http://127.0.0.1:${gate.with { mut g => g.port }}/mcp") && page.lookup("code_challenge_method") == .Some("S256")
+    same(answer_of(setup, l.tools[0]), "in")
+    assert sign_in_now(setup, gate)?.ends_with("completed.")
+    forget_server("x")
+    same(answer_of(setup, l.tools[1]), "in")
+
+    // The authorization server has forgotten us. The user hears that, and not what it said.
+    gate.with { mut g => g.n += 5 }
+    forget_server("x")
+    let over = answer_of(setup, l.tools[0])
+    same(over, "MCP server \"x\" wants a login. Sign in to it in the settings.")
+}
+
+priv fn answer_of(setup: Setup, t: mcp_core.NamedTool) -> str needs { Host, Servers, Io } { match (try call_tool(setup, "s1", t, loose.object([]))) { .Ok(v) => said(.Ok(v)), .Err(e) => e.message.clone() } }
+
+test "a pasted code, and servers that send us elsewhere" {
+    provide { model_http.AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let setup = setup_in(config.canonicalize(tmp.path()))?
+        let l = model_http.Loopback.open()?
+        defer l.close()
+        let gate = std.sync.Mutex.new(Gate { port: l.port })
+        defer drop_gate(move gate)
+        mcp_files.put_server(setup.dirs, .User, locked_server(l.port, .Code), .None)?
+        scope {
+            let there = fork { l.serve() { mut c => serve_gate(mut c, gate) } }
+            defer there.cancel()
+            paste_codes(setup, gate)?
+        }
+    }
+}
+
+priv fn paste_codes(setup: Setup, gate: std.sync.Mutex<Gate>) needs { LoginIo } fails { mcp_core.Error, std.Malformed } {
+    let w = mcp_core.Wanted { name: "x" }
+    assert error_in(try finish_pasted(setup, w, .Some("good"), .None)) == "No pending OAuth challenge for \"x\"."
+    let s = SignIn.start(setup, w)?
+    let asked = agree(s.page(), gate) catch { std.Malformed { at } => {
+        s.close()
+        fail std.Malformed { at }
+    } }
+    let event = s.event(.None, false)
+    let page = s.page()
+    s.close()
+    assert event is .McpServerAuthChallenge { challenge, .. } && challenge.method is .Code && challenge.url == .Some(page.clone())
+    // An address with another state isn't for this login, and that goes on.
+    assert error_in(try finish_pasted(setup, w, .Some("http://127.0.0.1:9/callback?code=good&state=guess"), .None)) != "it worked"
+    assert asked.lookup("redirect_uri") == .Some(mcp_core.PASTE_REDIRECT)
+    let done = finish_pasted(setup, w, .Some(" good "), .Some("s1"))?
+    assert done.ok && done.session_id == .Some("s1")
+    // What the browser brings a second time is no error.
+    assert finish_pasted(setup, w, .None, .None)?.ok
+    // A wrong code ends the login.
+    SignIn.start(setup, w)?.close()
+    let wrong = error_in(try finish_pasted(setup, w, .Some("bad"), .None))
+    assert wrong.starts_with("OAuth token exchange failed: ")
+    assert error_in(try finish_pasted(setup, w, .Some("good"), .None)) == "No pending OAuth challenge for \"x\"."
+
+    for at in ["http://169.254.169.254", "http://10.0.0.1", "http://elsewhere.example", "file:///etc/passwd"] {
+        gate.with { mut g => g.issuer = at.clone() }
+        let begun = try SignIn.start(setup, w)
+        match move begun {
+            .Ok(s) => {
+                s.close()
+                assert at == "it began"
+            }
+            .Err(e) => { assert e.message != "" }
+        }
+    }
+    // A server without a login has none to begin.
+    mcp_files.put_server(setup.dirs, .User, server_named("plain", .Http { url: "http://127.0.0.1:1/mcp", headers: .None }), .None)?
+    let begun = try SignIn.start(setup, mcp_core.Wanted { name: "plain" })
+    match move begun {
+        .Ok(s) => {
+            s.close()
+            assert false
+        }
+        .Err(e) => { assert e.message == "MCP server \"plain\" is not configured for OAuth." }
+    }
+}

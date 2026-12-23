@@ -1,0 +1,455 @@
+/// The servers of all workspaces that are connected, and what a turn does with them.
+///
+/// A turn reads the config again each time, so a change needs no restart: a server whose config is the same keeps its
+/// connection, and the others get a new one.
+namespace mcp
+
+/// Keeps connections between turns. Sessions of a workspace share them. Put [[KeptServers]] around everything that uses MCP
+/// servers. It has to be the same one for all, and closes them when it ends.
+pub shareable service Servers {
+    /// The connection, if there is one. Give it back with [[let_go]].
+    fn find(key: str) -> Option<std.sync.Shared<Connection>>;
+    /// Whether the caller should connect. If so, it has to say how that went with `opened` or `failed`.
+    fn claim(key: str, workspace: str, server: str) -> Claim;
+    /// If nobody wants the connection any more, it isn't kept. The caller can use it all the same.
+    fn opened(claim: u64, c: std.sync.Shared<Connection>);
+    /// `why` is None if it was cancelled.
+    fn failed(claim: u64, why: Option<str>);
+    /// The session uses servers of this workspace from now on.
+    fn join(session: str, workspace: str);
+    /// The session is over. If it was the last one of its workspace, the servers of that end.
+    fn leave(session: str);
+    fn forget(w: Which);
+    fn all_of(workspace: str) -> Vec<std.sync.Shared<Connection>>;
+}
+
+pub enum Claim {
+    Yours { id: u64 },
+    /// Someone else is connecting.
+    Wait,
+    /// It didn't work a moment ago.
+    Failed { why: str },
+}
+
+/// Which connections to end. A call that runs on one can still finish.
+pub enum Which {
+    All,
+    Workspace { workspace: str },
+    /// In all workspaces.
+    Server { server: str },
+    Key { key: str },
+    /// Those of the workspace that have none of these keys.
+    Except { workspace: str, keys: Vec<str> },
+}
+
+/// Something about one connection: that it's open, being opened, or didn't work.
+struct Slot {
+    id: u64,
+    key: str,
+    workspace: str,
+    server: str,
+    failed: Option<str> = .None,
+    failed_ns: u64 = 0,
+}
+
+/// When to try again to reach a server that failed.
+priv const RETRY_NS: u64 = 30_000_000_000
+
+linear struct Kept {
+    open: Vec<Open>,
+    /// Those that aren't open.
+    others: Vec<Slot> = [],
+    sessions: Vec<(str, str)> = [],
+    next_id: u64 = 1,
+}
+
+linear struct Open { slot: Slot, c: std.sync.Shared<Connection> }
+
+fn Which.has(w: Which, s: Slot) -> bool {
+    match w {
+        .All => true
+        .Workspace { workspace } => s.workspace == workspace
+        .Server { server } => s.server == server
+        .Key { key } => s.key == key
+        .Except { workspace, keys } => s.workspace == workspace && !keys.contains(s.key)
+    }
+}
+
+/// Takes out what `w` means. The caller closes it, but not while it holds the lock.
+priv fn Kept.take_out(mut k: Kept, w: Which) -> Vec<std.sync.Shared<Connection>> {
+    k.others = [s.clone() for s in k.others if !w.has(s)]
+    let out = Vec.new_linear<std.sync.Shared<Connection>>()
+    let i: u64 = 0
+    while i < k.open.len() {
+        if !w.has(k.open[i].slot) {
+            i += 1
+            continue
+        }
+        if k.open.try_remove(i) is .Some(one) {
+            let Open { c, .. } = one
+            out.push(move c)
+        }
+    }
+    out
+}
+
+/// Gives a connection back. The last one who has it closes it.
+pub fn let_go(move c: std.sync.Shared<Connection>) needs { Io } { std.sync.Shared.release_with(move c) { move one => one.close() } }
+
+/// Each on its own, because a server may take a while to end.
+priv fn let_all_go(move all: Vec<std.sync.Shared<Connection>>) needs { Io } {
+    if all.len() < 2 {
+        all.drain_with { move c => let_go(move c) }
+        return
+    }
+    let queue: std.sync.Channel<std.sync.Shared<Connection>> = std.sync.Channel.unbounded()
+    let n = all.len()
+    all.drain_with { move c => match queue.try_send(move c) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => let_go(move item)
+    } }
+    std.tasks.for_n_unordered(n, 16) { _ => if queue.try_recv() is .Ok(c) { let_go(move c) } }
+    std.sync.Channel.close_drain(move queue) { move c => let_go(move c) }
+}
+
+pub layer KeptServers: Servers needs { Io } {
+    let kept: std.sync.Mutex<Kept> = std.sync.Mutex.new(Kept { open: Vec.new_linear<Open>() })
+    defer close_kept(move kept)
+
+    fn find(key: str) -> Option<std.sync.Shared<Connection>> {
+        kept.with { mut k =>
+            for i in 0..k.open.len() { if k.open[i].slot.key == key { return .Some(k.open[i].c.share()) } }
+            .None
+        }
+    }
+
+    fn claim(key: str, workspace: str, server: str) -> Claim {
+        let now = std.sys.Clock.now()
+        kept.with { mut k =>
+            for i in 0..k.open.len() { if k.open[i].slot.key == key { return .Wait } }
+            for s in k.others {
+                if s.key != key { continue }
+                let .Some(why) = s.failed else { return .Wait }
+                if now < s.failed_ns + RETRY_NS { return .Failed { why: why.clone() } }
+            }
+            k.others = [s.clone() for s in k.others if s.key != key]
+            let id = k.next_id
+            k.next_id += 1
+            k.others.push(Slot { id, key: key.clone(), workspace: workspace.clone(), server: server.clone() })
+            .Yours { id }
+        }
+    }
+
+    fn opened(claim: u64, c: std.sync.Shared<Connection>) {
+        kept.with { mut k =>
+            for i in 0..k.others.len() {
+                if k.others[i].id != claim { continue }
+                if k.others.try_remove(i) is .Some(slot) { k.open.push(Open { slot, c: c.share() }) }
+                return
+            }
+        }
+    }
+
+    fn failed(claim: u64, why: Option<str>) {
+        let now = std.sys.Clock.now()
+        kept.with { mut k =>
+            for i in 0..k.others.len() {
+                if k.others[i].id != claim { continue }
+                if why is .None { let _ = k.others.try_remove(i) } else {
+                    k.others[i].failed = why.clone()
+                    k.others[i].failed_ns = now
+                }
+                return
+            }
+        }
+    }
+
+    fn join(session: str, workspace: str) {
+        let old = kept.with { mut k =>
+            let old = k.leave(session, workspace)
+            k.sessions.push((session.clone(), workspace.clone()))
+            old
+        }
+        let_all_go(move old)
+    }
+
+    fn leave(session: str) {
+        let old = kept.with { mut k => k.leave(session, "") }
+        let_all_go(move old)
+    }
+
+    fn forget(w: Which) {
+        let old = kept.with { mut k => k.take_out(w) }
+        let_all_go(move old)
+    }
+
+    fn all_of(workspace: str) -> Vec<std.sync.Shared<Connection>> {
+        kept.with { mut k =>
+            let out = Vec.new_linear<std.sync.Shared<Connection>>()
+            for i in 0..k.open.len() { if k.open[i].slot.workspace == workspace { out.push(k.open[i].c.share()) } }
+            out
+        }
+    }
+}
+
+/// Takes the session out of its workspace, unless that is `to`. Returns what nobody uses any more.
+priv fn Kept.leave(mut k: Kept, session: str, to: str) -> Vec<std.sync.Shared<Connection>> {
+    let from = ""
+    for s in k.sessions { if s.0 == session { from = s.1.clone() } }
+    k.sessions = [s.clone() for s in k.sessions if s.0 != session]
+    let is_used = from == "" || from == to
+    for s in k.sessions { if s.1 == from { is_used = true } }
+    if is_used { Vec.new_linear<std.sync.Shared<Connection>>() } else { k.take_out(.Workspace { workspace: from }) }
+}
+
+priv fn close_kept(move kept: std.sync.Mutex<Kept>) needs { Io } {
+    let Kept { open, .. } = std.sync.Mutex.into_inner(move kept)
+    let all = Vec.new_linear<std.sync.Shared<Connection>>()
+    open.drain_with { move one =>
+        let Open { c, .. } = one
+        all.push(move c)
+    }
+    let_all_go(move all)
+}
+
+// ---- For a turn ----
+
+/// What a turn can use.
+pub struct Loaded {
+    pub tools: Vec<mcp_core.NamedTool> = [],
+    /// The servers that are connected, also those without tools.
+    pub servers: Vec<Connected> = [],
+    /// Why others are missing.
+    pub errors: Vec<ServerError> = [],
+    /// For the log.
+    pub notes: Vec<str> = [],
+}
+
+pub struct Connected {
+    pub name: str,
+    /// What the server calls itself.
+    pub title: Option<str>,
+    /// How to use it, in its own words.
+    pub instructions: Option<str>,
+}
+
+@derive(Eq)
+pub struct ServerError {
+    pub server: str,
+    pub error: str,
+}
+
+/// The tools of all servers that are switched on, for a turn of `session`. Connects to those that aren't yet, all at the
+/// same time. Servers that the config no longer has end. Fails if one with `required` doesn't work.
+pub fn load_tools(setup: Setup, session: str) -> Loaded needs { Host, Servers, Io } fails { mcp_core.Error } {
+    let workspace = config.canonicalize(setup.dirs.working)
+    Servers.join(session, workspace)
+    let wanted = mcp_files.servers_to_start(setup.dirs, setup.trusts_workspace)
+    Servers.forget(.Except { workspace: workspace.clone(), keys: [key_of(workspace, s) for s in wanted.servers] })
+    let found: std.sync.Mutex<Vec<(u64, Result<Reached, Failure>)>> = std.sync.Mutex.new([])
+    std.tasks.for_n_unordered(wanted.servers.len(), 32) { i =>
+        reach_into(found, i, setup, workspace, wanted.servers[i])
+    }
+    let all = std.sync.Mutex.into_inner(move found)
+    if std.tasks.scope_cancelled() { fail error("Loading the MCP servers was cancelled") }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out = Loaded { notes: wanted.notes.clone() }
+    let lists: Vec<(str, Vec<mcp_core.Tool>)> = []
+    for (i, r) in all {
+        let server = wanted.servers[i].entry.server.clone()
+        match r {
+            .Ok(it) => {
+                for n in it.notes { out.notes.push("[MCP] ${server.name}: $n") }
+                lists.push((server.name.clone(), it.tools.clone()))
+                out.servers.push(Connected { name: server.name.clone(), title: title_of(it.greeting.server_info), instructions: it.greeting.instructions.clone() })
+            }
+            .Err(e) => {
+                let why = e.text(server.name)
+                if server.required ?? false { fail error("Required MCP server \"${server.name}\" failed to initialize: $why") }
+                out.errors.push(ServerError { server: server.name.clone(), error: why })
+            }
+        }
+    }
+    out.tools = mcp_core.name_tools(lists)
+    out
+}
+
+priv struct Reached { greeting: Greeting, tools: Vec<mcp_core.Tool>, notes: Vec<str> }
+
+priv fn reach_into(found: std.sync.Mutex<Vec<(u64, Result<Reached, Failure>)>>, i: u64, setup: Setup, workspace: str, s: mcp_files.Server) needs { Host, Servers, Io } {
+    let r = try reach(setup, workspace, s)
+    found.with { mut all => all.push((i, r.clone())) }
+}
+
+priv fn reach(setup: Setup, workspace: str, s: mcp_files.Server) -> Reached needs { Host, Servers, Io } fails { Failure } {
+    let c = connect(setup, workspace, s)?
+    let out = std.sync.Shared.with(c) { it => Reached { greeting: it.greeting(), tools: it.tools(), notes: it.tool_notes() } }
+    let_go(move c)
+    out
+}
+
+priv fn title_of(info: std.json.Value) -> Option<str> { config_core.non_empty(mcp_core.clean_line(loose.text_at(info, "title") ?? loose.text_at(info, "name") ?? "", 200)) }
+
+/// Calls a tool that [[load_tools]] gave. It goes to the server from which the tool came, whatever other servers call theirs.
+/// If the server has ended since, it starts again. The answer is what `tools/call` returns.
+pub fn call_tool(setup: Setup, session: str, tool: mcp_core.NamedTool, arguments: std.json.Value) -> std.json.Value needs { Host, Servers, Io } fails { mcp_core.Error } {
+    let workspace = config.canonicalize(setup.dirs.working)
+    Servers.join(session, workspace)
+    let is_gone = "MCP tool '${tool.qualified}' is no longer available."
+    for s in mcp_files.servers_to_start(setup.dirs, setup.trusts_workspace).servers {
+        if s.entry.server.name != tool.server { continue }
+        let c = connect(setup, workspace, s) catch { e => fail e.to_error(tool.server) }
+        let made = std.sync.Shared.with(c) { it =>
+            let now = [t.clone() for t in it.tools() if t.name == tool.tool.name && t.is_ours == tool.tool.is_ours]
+            if now.is_empty() { Result.Err(Failure.Refused { why: is_gone.clone() }) } else {
+                try it.call(Call { session: session.clone(), qualified: tool.qualified.clone(), tool: now[0].clone(), arguments: arguments.clone() })
+            }
+        }
+        let_go(move c)
+        return match made {
+            .Ok(v) => v
+            .Err(e) => fail e.to_error(tool.server)
+        }
+    }
+    fail error(is_gone)
+}
+
+/// The icons that the connected servers have, by the server's name.
+pub fn known_icons(working: str) -> Map<str, Vec<mcp_core.Icon>> needs { Servers, Io } {
+    let out: Map<str, Vec<mcp_core.Icon>> = Map.new()
+    Servers.all_of(config.canonicalize(working)).drain_with { move c =>
+        let (name, icons) = std.sync.Shared.with(c) { it => (it.server.name.clone(), mcp_core.icons_of(it.greeting().server_info)) }
+        if !icons.is_empty() { out.insert(name, icons) }
+        let_go(move c)
+    }
+    out
+}
+
+/// Ends the server's connections in all workspaces, so that the next turn makes new ones. For when the user signed in.
+/// A change of the config or a key needs nothing.
+pub fn forget_server(name: str) needs { Servers } { Servers.forget(.Server { server: name.trim() }) }
+
+/// For the end of a session. The last one of a workspace ends its servers.
+pub fn close_session(session: str, working: str) needs { Servers, Io } {
+    Servers.all_of(config.canonicalize(working)).drain_with { move c =>
+        std.sync.Shared.with(c) { it => it.forget_approvals(session) }
+        let_go(move c)
+    }
+    Servers.leave(session)
+}
+
+// ---- One server ----
+
+/// What makes a connection different from another. A renewed login isn't in it.
+priv fn key_of(workspace: str, s: mcp_files.Server) -> str {
+    let key = if s.saved.api_key is .Some(k) { k.api_key.clone() } else { "" }
+    "$workspace\0${s.entry.is_from_workspace()}\0${wire.encode(s.entry.server)}\0$key"
+}
+
+/// A connection that works, with its list of tools. If others are already connecting, it waits for them.
+priv fn connect(setup: Setup, workspace: str, s: mcp_files.Server) -> std.sync.Shared<Connection> needs { Host, Servers, Io } fails { Failure } {
+    let key = key_of(workspace, s)
+    loop {
+        if Servers.find(key) is .Some(c) {
+            let state = std.sync.Shared.with(c) { it => if it.is_alive() { try it.refresh_tools() } else { Result.Err(Failure.SessionOver) } }
+            match state {
+                .Ok(_) => return c
+                .Err(e) => {
+                    let_go(move c)
+                    if e is .Cancelled { fail e }
+                    Servers.forget(.Key { key: key.clone() })
+                }
+            }
+        }
+        match Servers.claim(key, workspace, s.entry.server.name) {
+            .Wait => std.tasks.sleep(std.time.millis(10)) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
+            .Failed { why } => fail .Lost { why }
+            .Yours { id } => {
+                match (try open_shared(setup, s, std.num.min(s.entry.server.retries ?? 3, 5))) {
+                    .Ok(c) => {
+                        Servers.opened(id, c)
+                        return c
+                    }
+                    .Err(e) => {
+                        Servers.failed(id, if e is .Cancelled { .None } else { .Some(e.text(s.entry.server.name)) })
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn open_shared(setup: Setup, s: mcp_files.Server, retries: u64) -> std.sync.Shared<Connection> needs { Host, Io } fails { Failure } {
+    let tries: u64 = 0
+    loop {
+        match (try open_listed(setup, s)) {
+            .Ok(c) => return std.sync.Shared.new(move c)
+            .Err(e) => {
+                tries += 1
+                if tries > retries || !e.may_pass() { fail e }
+                std.tasks.sleep(std.time.millis(1_000 * std.num.min(tries, 3).to_i64())) catch { std.tasks.Cancelled { .. } => fail .Cancelled }
+            }
+        }
+    }
+}
+
+priv fn open_listed(setup: Setup, s: mcp_files.Server) -> Connection needs { Host, Io } fails { Failure } {
+    let c = Connection.open(s, setup)?
+    match (try c.list_tools()) {
+        .Ok(_) => c
+        .Err(e) => {
+            c.close()
+            fail e
+        }
+    }
+}
+
+/// Tries a server for the settings page, with a connection of its own. Takes at most 10 seconds.
+pub fn check_server(setup: Setup, w: mcp_core.Wanted, session: str) -> protocol.McpServerValidationEvent needs { Host, Io } fails { mcp_core.Error } {
+    check_within(setup, w, session, 10_000)?
+}
+
+fn check_within(setup: Setup, w: mcp_core.Wanted, session: str, wait_ms: u64) -> protocol.McpServerValidationEvent needs { Host, Io } fails { mcp_core.Error } {
+    let s = mcp_files.find_server(setup.dirs, w)?
+    let started = std.sys.Clock.now()
+    let said: Option<Result<Vec<mcp_core.Tool>, str>> = .None
+    if s.entry.is_from_workspace() && !setup.trusts_workspace { said = .Some(.Err(UNTRUSTED)) } else {
+        let heard: std.sync.Channel<Result<Vec<mcp_core.Tool>, str>> = std.sync.Channel.unbounded()
+        scope {
+            let work = fork {
+                match (try open_listed(setup, s)) {
+                    .Ok(c) => {
+                        let _ = heard.try_send(.Ok(c.tools()))
+                        c.close()
+                    }
+                    .Err(e) => { let _ = heard.try_send(.Err(e.text(s.entry.server.name))) }
+                }
+            }
+            if heard.recv_timeout(wait_ms * 1_000_000) is .Ok(r) { said = .Some(r) } else { std.tasks.scope_token().cancel() }
+            work.join_ok()
+        }
+        std.sync.Channel.release(move heard)
+    }
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    let result = said ?? .Err("Timed out after ${wait_ms / 1_000}s while validating MCP server.")
+    let mode: protocol.McpAuthMode = match s.entry.server.auth ?? .Nothing {
+        .Nothing => .Nothing
+        .ApiKey { .. } => .ApiKey
+        .Oauth { .. } => .Oauth
+    }
+    let out = protocol.McpServerValidationEvent {
+        session_id: config_core.non_empty(session), name: s.entry.server.name.clone(), ok: false, mode: .Error, message: "", tool_count: .None, tools: .None, latency_ms: .Some(ms.to_f64()),
+    }
+    match result {
+        .Ok(tools) => {
+            out.ok = true
+            out.mode = mode
+            out.message = "Connected (${tools.len()} tool(s) discovered)."
+            out.tool_count = .Some(tools.len())
+            out.tools = .Some([protocol.McpServerValidationTool { name: t.name.clone(), description: config_core.non_empty(t.description) } for t in tools])
+        }
+        .Err(why) => out.message = why.clone()
+    }
+    out
+}

@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `regex`, `schedule`, `tar`, `tls` and `verify` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `regex`, `schedule`, `tar`, `tls`, `verify` and `yaml` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -63,6 +63,9 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `code_mode/` | `code_mode` | `crates/cowork-tools` (`code_mode_prompt`, search in `mcp_tools` and `catalog`) | Done. Tools as TypeScript signatures, the description of `codeMode` within a limit, the search for `tools.search` and `toolSearch`, and the definitions of the four tools. Runs nothing |
 | `sandbox_core/` | `sandbox_core` | Pure parts of `crates/cowork-sandbox` | Done (`caps: []`). Policies, the macOS profile, the arguments and system call filter for Linux, and which commands need approval |
 | `sandbox/` | `sandbox` | `crates/cowork-sandbox` | Done for macOS and Linux. Runs a command so that it only writes where it may. Windows has no sandbox yet, so commands need approval there |
+| `mcp_core/` | `mcp_core` | Pure parts of `crates/cowork-mcp` | Done (`caps: []`). The config and credential files, how the layers and plugins merge, names and schemas of tools, the messages of the protocol, tasks, skills and OAuth. Also what is checked of all that servers send |
+| `mcp_files/` | `mcp_files` | `crates/cowork-mcp` (registry, credentials, plugins, tasks) | Done. Reads and changes the config, credentials and overrides, finds plugins, and remembers tasks that still run |
+| `mcp/` | `mcp` | `crates/cowork-mcp` | Done. Connects to MCP servers that are programs or on HTTP, keeps the connections between turns, calls their tools, and signs the user in |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
@@ -118,6 +121,16 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-sandbox --test integration b
 ```
 
 The tests in `sandbox/src/live_tests.blood` run real commands that try to get out, with made-up files in `/var/tmp`. On Linux they need `bwrap` and pass without testing anything if it's missing. Set `COWORK_TEST_NEEDS_SANDBOX=1` to make them fail then, as CI does.
+
+## Test the MCP client against Rust
+
+`crates/cowork-mcp/tests/integration/blood_interop.rs` saves what Rust makes of config files, credentials, plugins, tool names, schemas and skills in `crates/cowork-mcp/tests/fixtures/interop`, and `mcp_core/src/interop_tests.blood` goes through the same file. Where Blood differs on purpose, the test says so. After you change a rule in Rust, write it again and make Blood match. From `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-mcp --test integration blood_
+```
+
+The tests in `mcp/` talk to made-up servers: small shell scripts, and HTTP servers on 127.0.0.1. They need no network, and never read your own servers or logins.
 
 ## Try a provider for real
 

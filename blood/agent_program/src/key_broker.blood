@@ -176,15 +176,3 @@ priv fn pass_on(c: model_http.Caller, ask: model_http.Ask) needs { model_http.Tl
     }
     c.finish()
 }
-
-/// `NO_PROXY` for the program, so that it reaches this server directly. `before` is what it was.
-pub fn no_proxy_here(before: Option<str>) -> str {
-    let all: Vec<str> = []
-    for part in (before ?? "").split(",") { if part.trim() != "" { all.push(part.trim()) } }
-    for here in ["127.0.0.1", "localhost", "::1"] {
-        let known = false
-        for x in all { if std.text.eq_ignore_ascii_case(x, here) { known = true } }
-        if !known { all.push(here.clone()) }
-    }
-    std.text.join(all, ",")
-}

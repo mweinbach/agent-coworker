@@ -62,7 +62,7 @@ pub fn Program.send(mut p: Program, line: str) fails { inference.CallError } {
 }
 
 /// Sends `lines` even if the scope is cancelled, but only as far as they fit in the pipe right now.
-fn Program.send_last(mut p: Program, lines: Vec<str>) {
+pub fn Program.send_last(mut p: Program, lines: Vec<str>) {
     let all = std.bytes.Bytes.new()
     for line in lines {
         all.push_str(line)

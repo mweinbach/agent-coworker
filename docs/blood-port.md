@@ -164,7 +164,7 @@ Started. OpenAI is ported, and so are Google, Amazon Bedrock, Anthropic with an 
 - `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind. All steps share their connections, which stay open for 90 seconds as in Rust. A program provides `std.os.Libc`, `AppleTlsSys`, `SystemTls` and `KeptConnections` once, in `main`.
 - `blood/providers` joins them with the retries from step 5. [`live_turn`](../blood/README.md#try-a-provider-for-real) runs a turn with it.
 
-Blood doesn't take a Claude subscription's token (`sk-ant-oat…`), and Rust does. Rust makes such a request look like it comes from Claude Code, and [Anthropic allows these tokens only in its own apps](https://code.claude.com/docs/en/legal-and-compliance). Blood ends the step with an error that asks for an API key.
+For the provider `anthropic`, Blood doesn't take a Claude subscription's token (`sk-ant-oat…`), and Rust does. Rust makes such a request look like it comes from Claude Code, and [Anthropic allows these tokens only in its own apps](https://code.claude.com/docs/en/legal-and-compliance). Blood ends the step with an error that asks for an API key. The Claude SDK still hands such a token to Claude Code, as in Rust. The same page doesn't let other products offer a Claude sign-in or keep such tokens either, so whether that stays is still to be decided.
 
 For Bedrock, `providers` also does what `aws_auth` asks for when it looks for credentials. Its caller keeps one `AwsLogin` for the whole program and calls `wipe` at the end. Tests that could reach AWS by mistake use `no_internet()`.
 
@@ -178,6 +178,9 @@ Codex, Claude Code and Antigravity are programs that we start:
 - Each of these programs runs a whole turn as one step. Set `RequestPolicy.step_timeout_ms` to `.None` for them, as Rust does, or a long turn ends after 5 minutes.
 - They run Cowork's tools and ask for permission through `agent_program.HostTools`. Provide `agent_program.NoHostTools` where there are none.
 - Antigravity is ported. We ran a step with the real `agy` 1.6.3 against a made-up Gemini server: it used one of Cowork's tools, asked for permission, and went on with the session in the next step.
+- The Claude SDK is ported. We ran steps with the real Claude Code 2.1.330 against a made-up Anthropic server: it used one of Cowork's tools, was refused another, reported a wrong key, got over a broken answer, and went on with the session in the next step.
+- When Claude has questions for the user, `HostTools.ask_user` gets `claude/can_use_tool` with Claude Code's request. It has to return `{"answers": {"<question>": "<answer>"}}`.
+- Someone can also sign in with Claude Code itself. Then give `Programs.ready` a `claude_login`, with the profile if it isn't the usual one. Nothing looks for such a login by itself.
 - Codex is ported. We ran turns with the real Codex 0.180.0 and a made-up model: an answer, one of Cowork's tools, a message during the turn, stopping, and going on with the thread. Nobody has tried it with a real login yet.
 - Codex's app server stays for the next turn. Provide `providers.KeptCodexServer` once for each session, and call `CodexServers.end_idle()` when the login or the settings change. `agent_program.RunningTurn` gives Codex what the user says during a turn.
 - Codex can only read until the caller puts the user's rights into `programs.codex.setup.rights`.
@@ -200,7 +203,7 @@ Known gaps in `model_http`:
 - Looking up a host name can't be cancelled, except by Apple's TLS.
 - Nobody has run the keepalive settings on Windows or Linux. They compile, and the tests check them on macOS.
 
-Still to do: the Claude SDK, model discovery and sign-in.
+Still to do: model discovery and sign-in.
 
 Done when recorded streams from every provider produce the same events in both versions, and each provider has completed a live turn.
 

@@ -1,0 +1,71 @@
+/// How to start Claude Code for a turn.
+namespace claude_sdk
+
+/// Who pays.
+@derive(Copy, Eq)
+pub enum SignIn {
+    /// An API key of Anthropic's.
+    Key,
+    /// A token from `claude setup-token`.
+    Token,
+    /// The user has signed in with Claude Code, and it keeps the login. We never see it.
+    Own,
+}
+
+pub fn SignIn.of(key: Option<str>, is_signed_in: bool) -> SignIn {
+    let text = (key ?? "").trim()
+    if text == "" && is_signed_in { return .Own }
+    if agent_releases.is_claude_login(text) { .Token } else { .Key }
+}
+
+/// Nothing in a settings file may run a command or start a server that nobody approved.
+priv const SETTINGS: str = r#"{"disableAllHooks":true,"enableAllProjectMcpServers":false}"#
+
+/// What Claude Code gets after its own arguments. `prompt_file` has the system prompt and `servers_file` Cowork's
+/// tools, both in files, because everyone on the computer can see arguments.
+pub fn arguments(request: inference.StepRequest, sign_in: SignIn, session: Option<str>, prompt_file: Option<str>, servers_file: Option<str>) -> Vec<str> {
+    let out: Vec<str> = ["--print"]
+    // This leaves out everything that a folder or a profile can add. It also ignores every sign-in but a key, so the
+    // others need `--setting-sources`: without `project` and `local`, nothing in the workspace is read. With a key or
+    // a token, `user` is Cowork's own profile.
+    if sign_in is .Key { out.push("--bare") }
+    let from = if sign_in is .Own { "" } else { "user" }
+    for a in [
+        "--setting-sources", from, "--permission-mode", "default", "--settings", SETTINGS, "--strict-mcp-config", "--disable-slash-commands",
+        "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio",
+        "--model", request.model.clone(),
+    ] { out.push(a.clone()) }
+    for (name, value) in [
+        ("--effort", effort(request)), ("--resume", session.clone()), ("--append-system-prompt-file", prompt_file.clone()), ("--mcp-config", servers_file.clone()),
+    ] {
+        if value is .Some(v) {
+            out.push(name.clone())
+            out.push(v.clone())
+        }
+    }
+    if tools_for(request) is .Some(tools) {
+        out.push("--tools")
+        out.push(std.text.join(tools, ","))
+    }
+    // Its request could reach the local network. Ours can't.
+    out.push("--disallowedTools")
+    out.push("WebFetch")
+    out
+}
+
+/// How much Claude should think, in Claude Code's words.
+fn effort(request: inference.StepRequest) -> Option<str> {
+    match asked_effort(request) {
+        "minimal" | "light" | "low" => .Some("low")
+        "medium" => .Some("medium")
+        "high" => .Some("high")
+        "xhigh" => .Some("xhigh")
+        "max" => .Some("max")
+        _ => .None
+    }
+}
+
+/// `--effort` has no word for this, but the environment has, see `agent_runtimes.claude_env`.
+pub fn thinks_never(request: inference.StepRequest) -> bool { asked_effort(request) is "none" | "off" }
+
+priv fn asked_effort(request: inference.StepRequest) -> str { std.text.ascii_lower_str(request.word(.ClaudeSdk, ["reasoningEffort", "effort"]) ?? "") }

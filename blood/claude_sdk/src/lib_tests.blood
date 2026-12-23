@@ -1,0 +1,148 @@
+/// What the shared fixture can't have, because Rust does something else.
+namespace claude_sdk
+
+/// What reading `lines` comes to: a word for each event, and the end.
+priv struct Reading { words: Vec<str>, end: Result<inference.StepResult, inference.CallError> }
+
+priv fn read_all(lines: Vec<str>) -> Reading {
+    let r = AnswerReader.new(inference.StepRequest { model: "claude-opus-4-8", turn_id: "t1" }, .None)
+    let out: Vec<inference.StreamEvent> = []
+    let end = try {
+        for line in lines { if r.add(line, mut out)? { break } }
+        r.finish("msg-1", "2026-12-01T00:00:00Z", mut out)?
+    }
+    Reading { words: [word_of(e) for e in out], end }
+}
+
+priv fn word_of(e: inference.StreamEvent) -> str {
+    match e {
+        .TextStart { block_index } => "text ${block_index}"
+        .TextDelta { delta, .. } => "+${delta}"
+        .TextEnd { text, .. } => "=${text}"
+        .ThinkingEnd { text, .. } => "thought ${text}"
+        .ToolCallStart { name, .. } => "call ${name}"
+        .ToolResult { name, .. } => "result ${name}"
+        _ => "."
+    }
+}
+
+/// What is stored of the answer.
+priv fn Reading.stored(r: Reading) -> Vec<str> {
+    let .Ok(done) = r.end else { return ["failed"] }
+    let out: Vec<str> = []
+    for b in done.message.content {
+        match b {
+            .Text { text, .. } => out.push(text.clone())
+            .Thinking { text, .. } => out.push("(${text})")
+            _ => out.push("?")
+        }
+    }
+    out
+}
+
+priv fn piece(event: str) -> str { "{\"type\":\"stream_event\",\"session_id\":\"s\",\"event\":${event}}" }
+
+/// A block that comes in one piece, as the stream has it.
+priv fn block(at: u64, kind: str, delta: str) -> Vec<str> {
+    [
+        piece("{\"type\":\"content_block_start\",\"index\":${at},\"content_block\":{\"type\":\"${kind}\"}}"), piece("{\"type\":\"content_block_delta\",\"index\":${at},\"delta\":${delta}}"),
+        piece("{\"type\":\"content_block_stop\",\"index\":${at}}"),
+    ]
+}
+
+priv fn text_piece(at: u64, text: str) -> Vec<str> { block(at, "text", "{\"type\":\"text_delta\",\"text\":\"${text}\"}") }
+
+priv fn thought_piece(at: u64, text: str) -> Vec<str> { block(at, "thinking", "{\"type\":\"thinking_delta\",\"thinking\":\"${text}\"}") }
+
+priv fn begins(id: str) -> str { piece("{\"type\":\"message_start\",\"message\":{\"id\":\"${id}\"}}") }
+
+priv const DONE: str = r#"{"type":"result","subtype":"success","is_error":false,"result":"","usage":{"input_tokens":3,"output_tokens":2}}"#
+
+priv fn together(parts: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in parts { for line in part { out.push(line.clone()) } }
+    out
+}
+
+test "a text that Claude writes again is stored once" {
+    let r = read_all(together([
+        [begins("m0")], text_piece(0, "First."), [begins("m1")], thought_piece(0, "Hm"), text_piece(1, "Half"),
+        [piece("{\"type\":\"message_stop\",\"abandoned_blocks\":{\"api_message_id\":\"m1\",\"from_block_index\":1}}"), begins("m2")], text_piece(0, "Whole."), [DONE],
+    ]))
+    // The user has seen it come, though.
+    assert r.words.contains("+Half")
+    assert r.stored() == ["(Hm)", "First.\n\nWhole."]
+}
+
+test "two thoughts stay apart" {
+    let r = read_all(together([[begins("m1")], thought_piece(0, "One"), thought_piece(1, "Two"), text_piece(2, "Yes"), [DONE]]))
+    assert r.stored() == ["(One\n\nTwo)", "Yes"]
+}
+
+test "a message that comes whole after its pieces isn't shown again" {
+    let r = read_all(together([
+        [begins("m1")], text_piece(0, "Hi"),
+        [
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Hi"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"You"}]}}"#,
+            r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"there"}]}}"#, DONE,
+        ],
+    ]))
+    assert r.words == ["text 0", "+Hi", "=Hi", "text 1", "+You", "=You", "text 2", "+there", "=there"]
+    assert r.stored() == ["Hi\n\nYou\n\nthere"]
+}
+
+test "what a subagent says isn't the answer" {
+    let r = read_all([
+        r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"a1","name":"Agent","input":{}}]}}"#,
+        r#"{"type":"stream_event","parent_tool_use_id":"a1","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}"#,
+        r#"{"type":"assistant","parent_tool_use_id":"a1","message":{"id":"m2","content":[{"type":"text","text":"Inner"},{"type":"tool_use","id":"c1","name":"Read","input":{}}]}}"#,
+        r#"{"type":"user","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"x"}]}}"#,
+        r#"{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"Outer"}]}}"#, DONE,
+    ])
+    assert r.words == ["call Agent", ".", "call Read", ".", "result Read", "text 0", "+Outer", "=Outer"]
+    assert r.stored() == ["Outer"]
+}
+
+test "an error isn't the answer" {
+    let r = read_all([
+        r#"{"type":"assistant","error":"authentication_failed","message":{"id":"m1","model":"<synthetic>","content":[{"type":"text","text":"Invalid API key"}]}}"#,
+        r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"Invalid API key"}"#,
+    ])
+    assert r.words.is_empty()
+    let .Err(e) = r.end else { assert false; return }
+    assert e.message == "Invalid API key" && e.status == .Some(401) && e.headers.lookup("x-should-retry") == .Some("false")
+}
+
+priv fn asks(tool: str, input: str) -> Question fails { std.json.Bad } {
+    Question { id: "q1", body: std.json.Value.parse("{\"subtype\":\"can_use_tool\",\"tool_name\":\"${tool}\",\"input\":${input}}")? }
+}
+
+priv fn decision(line: str) -> str fails { std.json.Bad } {
+    loose.value_at(loose.value_at(std.json.Value.parse(line)?, "response") ?? std.json.Value.Null, "response").map() { move v => v.encode() } ?? line
+}
+
+test "Claude's questions get the user's answers" {
+    let q = asks("AskUserQuestion", r#"{"questions":[{"question":"Which?"}]}"#)?
+    assert q.rule(inference.StepRequest { model: "m", turn_id: "t" }) is .AskUser
+    let answered = decision(q.answer(std.json.Value.parse(r#"{"answers":{"Which?":"Blue"}}"#)?))?
+    assert answered == r#"{"behavior":"allow","updatedInput":{"questions":[{"question":"Which?"}],"answers":{"Which?":"Blue"}}}"#
+    for said in ["null", "{}", r#"{"answers":{}}"#, r#"{"answers":["Blue"]}"#, r#"{"error":"no"}"#] {
+        assert decision(q.answer(std.json.Value.parse(said)?))? == r#"{"behavior":"deny","message":"The user did not answer the questions."}"#
+    }
+    // Another tool policy comes first.
+    assert q.rule(inference.StepRequest { model: "m", turn_id: "t", allowed_tools: .Some(["read"]) }) is .Refused { .. }
+}
+
+test "odd questions" {
+    assert decision(asks("Bash", "null")?.allow())? == r#"{"behavior":"allow","updatedInput":{}}"#
+    let other = Question { id: "q\"2", body: std.json.Value.parse(r#"{"subtype":"mcp_message","tool_name":"Bash"}"#)? }
+    assert !other.is_permission()
+    assert other.unknown() == r#"{"type":"control_response","response":{"subtype":"error","request_id":"q\"2","error":"Unsupported Claude SDK control request: mcp_message"}}"#
+}
+
+test "a turn needs something to say" {
+    let request = inference.StepRequest { model: "m", turn_id: "t" }
+    let empty = try user_line(request, .None)
+    assert empty is .Err(e) && e.message == "Claude SDK runtime requires a user message."
+}

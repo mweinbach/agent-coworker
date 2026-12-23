@@ -1,0 +1,280 @@
+/// Reads what Claude Code prints during a turn.
+namespace claude_sdk
+
+/// What to call the program in errors.
+pub const PROGRAM: str = "Claude Code"
+
+/// A block of Claude's message that the stream hasn't finished yet. `text` is all of it so far.
+priv enum Block {
+    Text { index: u64, text: str },
+    Thought { stream: str, text: str },
+    /// `text` has the arguments as JSON.
+    Call { key: str, name: str, text: str },
+}
+
+/// A text or a thought of the answer, to store when the turn is done.
+priv struct Piece {
+    /// Its block in Claude's message, while the message may still be taken back.
+    block: Option<u64>,
+    is_thought: bool,
+    text: str,
+}
+
+/// Reads one turn. See `inference.AnswerReader`.
+///
+/// Claude Code sends each message of Claude's twice: in pieces while Claude writes it, and then whole. What came in
+/// pieces isn't shown again.
+pub struct AnswerReader {
+    priv request: inference.StepRequest,
+    /// The tools of Cowork's that Claude Code has.
+    priv offered: Vec<inference.ToolDefinition>,
+    priv resume: Option<Resume>,
+    /// The blocks that are still open, by their place in the message.
+    priv open: Map<u64, Block> = Map.new(),
+    priv pieces: Vec<Piece> = [],
+    priv texts: u64 = 0,
+    priv thoughts: u64 = 0,
+    /// The message that is being written, and those whose text came in pieces.
+    priv message: str = "",
+    priv written: Set<str> = Set.new(),
+    /// The name of each tool call so far.
+    priv calls: Map<str, str> = Map.new(),
+    priv questions: Vec<Question> = [],
+    priv session: Option<str> = .None,
+    /// Whether Claude Code has begun with the turn.
+    priv has_begun: bool = false,
+    priv result: Option<std.json.Value> = .None,
+}
+
+/// `resume` is the session that Claude Code goes on with.
+pub fn AnswerReader.new(request: inference.StepRequest, resume: Option<Resume>) -> AnswerReader {
+    let session: Option<str> = if resume is .Some(on) { .Some(on.session.clone()) } else { .None }
+    AnswerReader { request: request.clone(), offered: offered_tools(request), resume: resume.clone(), session }
+}
+
+/// What Claude Code has asked since the last time. It waits for the answers.
+pub fn AnswerReader.take_questions(mut r: AnswerReader) -> Vec<Question> { std.mem.take(mut r.questions) }
+
+/// Whether the turn failed because Claude Code no longer has the session. Then it can begin again in a new one.
+/// Claude Code either says so, or ends before it has begun with the turn.
+pub fn AnswerReader.lost_session(r: AnswerReader) -> bool {
+    if r.resume.is_none() || r.has_begun { return false }
+    let .Some(result) = r.result else { return true }
+    let said = std.text.ascii_lower_str(failure(result).message)
+    said.contains("no conversation found") || (said.contains("session") && said.contains("not found"))
+}
+
+pub impl inference.AnswerReader for AnswerReader {
+    fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
+        // Something else may print to the same place.
+        let v = std.json.Value.parse(data) catch { std.json.Bad { .. } => return false }
+        let kind = loose.string_at(v, "type") ?? ""
+        if kind is "stream_event" | "assistant" | "user" { r.has_begun = true }
+        if (loose.string_at(v, "session_id") ?? "").trim() != "" { r.session = .Some((loose.string_at(v, "session_id") ?? "").trim()) }
+        let is_subagent = loose.value_at(v, "parent_tool_use_id").is_some()
+        match kind {
+            "control_request" => r.questions.push(Question { id: loose.string_at(v, "request_id") ?? "", body: loose.value_at(v, "request") ?? loose.object([]) })
+            "stream_event" => if !is_subagent { r.add_piece(loose.value_at(v, "event") ?? std.json.Value.Null, mut out) }
+            "assistant" => {
+                // Claude Code reports errors like this too. The result will say it again.
+                let shows_text = !is_subagent && loose.value_at(v, "error").is_none()
+                r.add_message(loose.value_at(v, "message") ?? std.json.Value.Null, shows_text, mut out)
+            }
+            "user" => for b in blocks_of(loose.value_at(v, "message") ?? std.json.Value.Null) { r.add_tool_result(b, mut out) }
+            "result" => {
+                r.end_turn(v, mut out)?
+                return true
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn finish(mut r: AnswerReader, id: str, created_at: str, mut _out: Vec<inference.StreamEvent>) -> inference.StepResult fails { inference.CallError } {
+        let .Some(result) = r.result else { fail inference.CallError { message: "${PROGRAM} ended before it was done." } }
+        let content: Vec<inference.ContentBlock> = []
+        let thought = r.joined(true)
+        if thought != "" { content.push(.Thinking { text: thought }) }
+        let text = r.joined(false)
+        if text != "" { content.push(.Text { text }) }
+        let message = inference.Message {
+            id: id.clone(), role: .Assistant, content, provider: .Some("claude-sdk"), api: .Some("claude-sdk"), model: .Some(r.request.model.clone()),
+            stop_reason: .Some(stop_reason(result)), created_at: created_at.clone(),
+        }
+        let used = used_in(result, r.request.model, r.resume)
+        let continuation: Option<inference.Continuation> = if r.session is .Some(s) { .Some(continuation_after(r.request, message, s, used.totals)) } else { .None }
+        inference.StepResult { message, usage: used.usage, shares: used.shares, continuation }
+    }
+}
+
+priv fn blocks_of(message: std.json.Value) -> Vec<std.json.Value> { loose.items_of(loose.value_at(message, "content") ?? std.json.Value.Null) }
+
+/// All that Claude wrote or thought, with an empty line between the blocks.
+priv fn AnswerReader.joined(r: AnswerReader, thoughts: bool) -> str { std.text.join([p.text.clone() for p in r.pieces if p.is_thought == thoughts && p.text != ""], "\n\n") }
+
+/// What the app knows a tool by.
+priv fn AnswerReader.name_of(r: AnswerReader, tool: std.json.Value) -> str {
+    let raw = loose.string_at(tool, "name") ?? "tool"
+    agent_program.our_tool(r.offered, raw, true) ?? raw
+}
+
+/// False if we knew the call already.
+priv fn AnswerReader.is_new_call(mut r: AnswerReader, key: str, name: str) -> bool {
+    if key == "" || r.calls.contains(key) { return false }
+    r.calls.insert(key.clone(), name.clone())
+    true
+}
+
+/// Part of the message that Claude is writing.
+priv fn AnswerReader.add_piece(mut r: AnswerReader, event: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let at = loose.count_at(event, "index") ?? 0
+    match loose.string_at(event, "type") ?? "" {
+        "message_start" => {
+            r.message = loose.string_at(loose.value_at(event, "message") ?? std.json.Value.Null, "id") ?? ""
+            let _ = r.written.remove(r.message)
+            r.settle()
+        }
+        "content_block_start" => r.start_block(at, loose.value_at(event, "content_block") ?? std.json.Value.Null, mut out)
+        "content_block_delta" => r.grow_block(at, loose.value_at(event, "delta") ?? std.json.Value.Null, mut out)
+        "content_block_stop" => r.end_block(at, mut out)
+        // The connection to Claude broke, and Claude will write these blocks again.
+        "message_stop" => if loose.value_at(event, "abandoned_blocks") is .Some(gone) {
+            let from = loose.count_at(gone, "from_block_index") ?? 0
+            r.pieces = r.pieces.filter { p => (p.block ?? 0) < from || p.block.is_none() }
+        }
+        _ => {}
+    }
+}
+
+/// The pieces so far belong to messages that are done.
+priv fn AnswerReader.settle(mut r: AnswerReader) { r.pieces = [Piece { block: .None, is_thought: p.is_thought, text: p.text.clone() } for p in r.pieces] }
+
+priv fn AnswerReader.start_block(mut r: AnswerReader, at: u64, block: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    match loose.string_at(block, "type") ?? "" {
+        "text" => {
+            out.push(.TextStart { block_index: r.texts })
+            r.open.insert(at, .Text { index: r.texts, text: "" })
+            r.texts += 1
+        }
+        "thinking" => {
+            let stream = "${r.request.turn_id}:claude-sdk-think-${r.thoughts}"
+            out.push(.ThinkingStart { stream_id: stream.clone(), mode: .Summary })
+            r.open.insert(at, .Thought { stream, text: "" })
+            r.thoughts += 1
+        }
+        "tool_use" => {
+            let (key, name) = (loose.string_at(block, "id") ?? "", r.name_of(block))
+            if r.is_new_call(key, name) { out.push(.ToolCallStart { key: key.clone(), name: name.clone() }) }
+            r.open.insert(at, .Call { key, name, text: "" })
+        }
+        _ => {}
+    }
+}
+
+priv fn AnswerReader.grow_block(mut r: AnswerReader, at: u64, delta: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let .Some(block) = r.open.lookup(at) else { return }
+    match (block, loose.string_at(delta, "type") ?? "") {
+        (.Text { index, text }, "text_delta") => if loose.text_at(delta, "text") is .Some(more) {
+            r.written.insert(r.message.clone())
+            out.push(.TextDelta { block_index: index, delta: more.clone() })
+            r.open.insert(at, .Text { index, text: "${text}${more}" })
+        }
+        (.Thought { stream, text }, "thinking_delta") => if loose.text_at(delta, "thinking") is .Some(more) {
+            out.push(.ThinkingDelta { stream_id: stream.clone(), mode: .Summary, delta: more.clone() })
+            r.open.insert(at, .Thought { stream: stream.clone(), text: "${text}${more}" })
+        }
+        (.Call { key, name, text }, "input_json_delta") => if loose.text_at(delta, "partial_json") is .Some(more) {
+            r.open.insert(at, .Call { key: key.clone(), name: name.clone(), text: "${text}${more}" })
+        }
+        _ => {}
+    }
+}
+
+priv fn AnswerReader.end_block(mut r: AnswerReader, at: u64, mut out: Vec<inference.StreamEvent>) {
+    let .Some(block) = r.open.remove(at) else { return }
+    match block {
+        .Text { index, text } => {
+            r.pieces.push(Piece { block: .Some(at), is_thought: false, text: text.clone() })
+            out.push(.TextEnd { block_index: index, text })
+        }
+        .Thought { stream, text } => {
+            r.pieces.push(Piece { block: .Some(at), is_thought: true, text: text.clone() })
+            out.push(.ThinkingEnd { stream_id: stream, mode: .Summary, text })
+        }
+        .Call { key, name, text } => if key != "" { out.push(.ToolCallEnd { key, name, arguments: arguments_of(text) }) }
+    }
+}
+
+/// None if it isn't an object.
+priv fn arguments_of(raw: str) -> Option<Map<str, std.json.Value>> {
+    if raw.trim() == "" { return .Some(Map.new()) }
+    config_core.object_of(std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null })
+}
+
+/// A whole message, or a block of one.
+priv fn AnswerReader.add_message(mut r: AnswerReader, message: std.json.Value, shows_text: bool, mut out: Vec<inference.StreamEvent>) {
+    let is_new = !r.written.contains(loose.string_at(message, "id") ?? "")
+    for b in blocks_of(message) {
+        match loose.string_at(b, "type") ?? "" {
+            "text" => if shows_text && is_new { r.add_text(loose.string_at(b, "text") ?? "", mut out) }
+            "tool_use" => {
+                let (key, name) = (loose.string_at(b, "id") ?? "", r.name_of(b))
+                if !r.is_new_call(key, name) { continue }
+                let args = config_core.object_of(loose.value_at(b, "input") ?? std.json.Value.Null) ?? Map.new()
+                out.push(.ToolCallStart { key: key.clone(), name: name.clone(), initial_args: if args.is_empty() { .None } else { .Some(args.clone()) } })
+                out.push(.ToolCallEnd { key, name, arguments: .Some(args) })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A text that comes at once.
+priv fn AnswerReader.add_text(mut r: AnswerReader, text: str, mut out: Vec<inference.StreamEvent>) {
+    if text == "" { return }
+    out.push(.TextStart { block_index: r.texts })
+    out.push(.TextDelta { block_index: r.texts, delta: text.clone() })
+    out.push(.TextEnd { block_index: r.texts, text: text.clone() })
+    r.texts += 1
+    r.pieces.push(Piece { block: .None, is_thought: false, text: text.clone() })
+}
+
+priv fn AnswerReader.add_tool_result(mut r: AnswerReader, b: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let key = loose.string_at(b, "tool_use_id") ?? ""
+    if loose.string_at(b, "type") != .Some("tool_result") || key == "" { return }
+    out.push(.ToolResult {
+        key: key.clone(), name: r.calls.lookup(key) ?? "tool", result: loose.member(b, "content") ?? std.json.Value.Null,
+        is_error: loose.member(b, "is_error") == .Some(loose.flag(true)),
+    })
+}
+
+priv fn AnswerReader.end_turn(mut r: AnswerReader, result: std.json.Value, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    r.result = .Some(result.clone())
+    let subtype = loose.string_at(result, "subtype") ?? ""
+    let says_error = loose.member(result, "is_error") == .Some(loose.flag(true))
+    // Too many turns end the answer, but what is there counts.
+    if subtype != "error_max_turns" && (says_error || subtype.starts_with("error")) { fail failure(result) }
+    if r.joined(false) == "" && !says_error { r.add_text(loose.string_at(result, "result") ?? "", mut out) }
+}
+
+/// Claude Code has tried again by itself where that made sense.
+priv fn failure(result: std.json.Value) -> inference.CallError {
+    let first: Option<str> = .None
+    for e in loose.items_of(loose.value_at(result, "errors") ?? std.json.Value.Null) { if first.is_none() { first = e.as_str() } }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("x-should-retry", "false")
+    let status = loose.count_at(result, "api_error_status") ?? 0
+    inference.CallError {
+        message: config_core.either(loose.string_at(result, "result"), first) ?? "Claude SDK turn failed.", headers,
+        status: if status >= 100 && status < 600 { .Some(status.to_u16()) } else { .None },
+    }
+}
+
+fn stop_reason(result: std.json.Value) -> inference.StopReason {
+    if loose.string_at(result, "subtype") == .Some("error_max_turns") { return .Length }
+    match loose.string_at(result, "stop_reason") ?? "" {
+        "max_tokens" | "model_context_window_exceeded" => .Length
+        "refusal" => .Error
+        _ => .Stop
+    }
+}

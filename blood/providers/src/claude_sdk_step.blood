@@ -1,0 +1,199 @@
+/// A step with Claude Code, a program that runs a whole turn with its own tools and Cowork's.
+namespace providers
+
+/// What it takes to start Claude Code. [[Programs.ready]] makes one.
+pub struct ClaudeCode {
+    pub command: str,
+    pub args: Vec<str> = [],
+    /// Our environment. The program gets it without keys.
+    pub env: std.sys.EnvMap,
+    /// `~/.cowork`, where its settings and sessions are when it doesn't use the user's own login.
+    pub home: str,
+    /// If the user has signed in with Claude Code itself. A key wins over it.
+    pub login: Option<agent_runtimes.ClaudeLogin> = .None,
+    /// Cowork's version.
+    pub version: str,
+    /// Where it works, unless the options have a `cwd`.
+    pub cwd: str,
+}
+
+/// What stays the same in all tries.
+priv struct ClaudeTurn {
+    how: ClaudeCode,
+    request: inference.StepRequest,
+    /// Those of Cowork's that it gets.
+    tools: Vec<inference.ToolDefinition>,
+    cwd: str,
+    key: Option<std.Redacted<str>>,
+    sign_in: claude_sdk.SignIn,
+    proxies: model_http.ProxySettings,
+}
+
+priv const ANTHROPIC_URL: str = "https://api.anthropic.com"
+
+fn claude_sdk_step(spec: config_core.ProviderSpec, how: ClaudeCode, request: inference.StepRequest, proxies: model_http.ProxySettings) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let key = key_for(spec, request, "x-api-key")?
+    let turn = ClaudeTurn {
+        how: how.clone(), request: request.clone(), tools: claude_sdk.offered_tools(request), cwd: working_dir(request, how.cwd)?,
+        sign_in: claude_sdk.SignIn.of(key, how.login.is_some()), key: if key is .Some(k) { .Some(std.Redacted.new(k)) } else { .None }, proxies: proxies.clone(),
+    }
+    inference.run_step<inference.StepResult>(request.policy) { _, gate => try turn.attempt(mut gate) }?
+}
+
+/// Goes on with the last session. If Claude Code no longer has it, everything is sent to a new one.
+priv fn ClaudeTurn.attempt(t: ClaudeTurn, mut gate: inference.Gate) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    if claude_sdk.resume_from(t.request) is .Some(resume) {
+        let reader = claude_sdk.AnswerReader.new(t.request, .Some(resume.clone()))
+        match (try t.run(.Some(resume), mut reader, mut gate)) {
+            .Ok(result) => return result
+            .Err(e) => if gate.is_open() || e.kind is .Aborted || !reader.lost_session() { fail e }
+        }
+        gate.forget()
+    }
+    t.run(.None, mut claude_sdk.AnswerReader.new(t.request, .None), mut gate)?
+}
+
+/// Starts the program for one turn, with what it needs around it. All of that is gone afterwards.
+priv fn ClaudeTurn.run(t: ClaudeTurn, resume: Option<claude_sdk.Resume>, mut reader: claude_sdk.AnswerReader, mut gate: inference.Gate) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let question = claude_sdk.user_line(t.request, resume)?
+    let changes = agent_program.FileChanges.new()
+    defer changes.close()
+    let broker = t.open_broker()?
+    defer if move broker is .Some(b) { b.close() }
+    let server: Option<agent_program.ToolServer> = if t.tools.is_empty() { .None } else { .Some(agent_program.ToolServer.open(t.tools, t.how.version)?) }
+    defer if move server is .Some(s) { s.close() }
+
+    // What it needs to know and nobody else may read. The folder is only for this run.
+    let private = config.join(agent_runtimes.claude_home(t.how.home), "turn-${message_id()?}")
+    defer std.sys.Fs.remove_tree(private) ?? ()
+    let prompt_file = private_file(private, "prompt.md", t.system_prompt())?
+    let servers: Option<str> = if server is .Some(s) { .Some(s.claude_config()) } else { .None }
+    let servers_file = private_file(private, "mcp.json", servers)?
+
+    let session: Option<str> = if resume is .Some(r) { .Some(r.session.clone()) } else { .None }
+    let args = t.how.args.clone()
+    for a in claude_sdk.arguments(t.request, t.sign_in, session, prompt_file, servers_file) { args.push(a.clone()) }
+    let launch = agent_program.Launch { name: claude_sdk.PROGRAM.clone(), command: t.how.command.clone(), args, cwd: t.cwd.clone(), env: t.environment(broker)? }
+
+    let talked = scope {
+        let ours = fork { if server is .Some(s) { s.serve(changes) } }
+        let keys = fork { if broker is .Some(b) { b.serve() } }
+        let talked = try t.talk(launch, question, changes, mut reader, mut gate)
+        ours.cancel()
+        keys.cancel()
+        talked
+    }
+    talked?
+    finish_answer<claude_sdk.AnswerReader>(mut reader, mut gate)?
+}
+
+/// Keeps the key from Claude Code. None if there is no key.
+priv fn ClaudeTurn.open_broker(t: ClaudeTurn) -> Option<agent_program.KeyBroker> needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
+    let .Some(key) = t.key else { return .None }
+    let base = (t.request.base_url ?? "").trim()
+    let secret: agent_program.ProviderKey = if t.sign_in is .Token { .ClaudeLogin { token: key.clone() } } else { .Anthropic { key: key.clone() } }
+    .Some(agent_program.KeyBroker.open(if base == "" { ANTHROPIC_URL } else { base }, secret, t.proxies)?)
+}
+
+priv fn ClaudeTurn.environment(t: ClaudeTurn, broker: Option<agent_program.KeyBroker>) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
+    let login: Option<agent_runtimes.ProxyLogin> = if broker is .Some(b) {
+        .Some(agent_runtimes.ProxyLogin { base_url: b.url(), token: b.token.clone(), is_login_token: t.sign_in is .Token })
+    } else { .None }
+    let own: Option<agent_runtimes.ClaudeLogin> = if t.sign_in is .Own { t.how.login.clone() } else { .None }
+    let options = agent_runtimes.ClaudeOptions { proxy: login, own, never_thinks: claude_sdk.thinks_never(t.request) }
+    agent_runtimes.claude_env(t.how.home, t.how.env, options, t.cwd)?
+}
+
+/// The system prompt with what it has to know about Cowork's tools. None if there is nothing to say.
+priv fn ClaudeTurn.system_prompt(t: ClaudeTurn) -> Option<str> {
+    let own = t.request.system_prompt.clone()
+    let .Some(note) = agent_program.tool_note(t.tools) else { return if own.trim() == "" { .None } else { .Some(own) } }
+    .Some(if own.trim() == "" { note } else { "${own}\n\n${note}" })
+}
+
+/// Writes `text` where only the user can read it, and returns the path.
+priv fn private_file(dir: str, name: str, text: Option<str>) -> Option<str> needs { std.sys.Fs } fails { inference.CallError } {
+    let .Some(all) = text else { return .None }
+    let path = config.join(dir, name)
+    config.write_text_atomic(path, all, .Some(config.PRIVATE_FILE_MODE)) catch { e => fail inference.CallError { message: "Cannot write a file for ${claude_sdk.PROGRAM}: ${std.text.show(e)}" } }
+    .Some(path)
+}
+
+/// Asks the question and passes on what Claude Code does, until the turn is over. The program has ended when this
+/// returns.
+priv fn ClaudeTurn.talk(
+    t: ClaudeTurn, launch: agent_program.Launch, question: str, changes: agent_program.FileChanges, mut reader: claude_sdk.AnswerReader, mut gate: inference.Gate,
+) needs { inference.StreamOutput, agent_program.HostTools, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
+    let program = agent_program.Program.start(launch)?
+    defer program.close()
+    let answers: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move answers)
+    // A task can't keep a loop's variable, so each takes one from here.
+    let questions: std.sync.Channel<claude_sdk.Question> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move questions)
+    let talked = scope {
+        let asking = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let talked = try {
+            program.send(claude_sdk.initialize_line())?
+            program.send(question)?
+            loop {
+                while answers.try_recv() is .Ok(line) { program.send(line)? }
+                match program.next(agent_program.PAUSE_NS)? {
+                    .Nothing => {}
+                    .End => fail program.ended_early()
+                    .Line { text } => {
+                        let found: Vec<inference.StreamEvent> = []
+                        let last = try claude_sdk.AnswerReader.add(mut reader, text, mut found)
+                        for e in found {
+                            if e is .ToolResult { key, .. } { changes.ended(key) }
+                            gate.send(e)
+                        }
+                        if last? { break }
+                        // The user may need long for an answer, and meanwhile Claude Code goes on with other things.
+                        for q in reader.take_questions() {
+                            let _ = questions.try_send(q.clone())
+                            asking.push(fork { if questions.try_recv() is .Ok(one) { let _ = answers.try_send(t.answer_to(one, changes)) } })
+                        }
+                    }
+                }
+            }
+        }
+        asking.drain_with { move a => a.cancel() }
+        talked
+    }
+    if talked is .Err(e) {
+        // Then it saves what it has.
+        if e.kind is .Aborted { program.send_last([claude_sdk.interrupt_line()]) }
+        fail e
+    }
+}
+
+priv fn ClaudeTurn.answer_to(t: ClaudeTurn, q: claude_sdk.Question, changes: agent_program.FileChanges) -> str needs { agent_program.HostTools, std.tasks.Tasks } {
+    if !q.is_permission() { return q.unknown() }
+    let rule = q.rule(t.request)
+    let changing = q.changes_files(rule)
+    let may = match rule {
+        .Refused { why } => return q.deny(why)
+        .AskUser => return q.answer(agent_program.HostTools.ask_user(claude_sdk.PERMISSION, q.body))
+        .Ours => !changing || changes.decide(q.call(), true) { true }
+        .Approve => if q.touches_files() {
+            changes.decide(q.call(), changing) { agent_program.HostTools.approves(claude_sdk.PERMISSION, q.body) }
+        } else { agent_program.HostTools.approves(claude_sdk.PERMISSION, q.body) }
+    }
+    if may { q.allow() } else { q.deny("Tool execution denied by Cowork approval policy.") }
+}

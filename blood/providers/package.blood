@@ -16,6 +16,7 @@ Package {
         Dep { name: "aws_auth" }
         Dep { name: "bedrock_converse", caps: [.Clock, .Random] }
         Dep { name: "chat_completions", caps: [.Clock, .Random] }
+        Dep { name: "claude_sdk", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "codex_app_server", caps: [.Clock, .Random] }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "config_core" }

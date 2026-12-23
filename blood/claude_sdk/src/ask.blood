@@ -1,0 +1,87 @@
+/// What we send to Claude Code.
+namespace claude_sdk
+
+/// The first line. Claude Code only asks for permission after it.
+pub fn initialize_line() -> str { control_line("cowork-init", "initialize") }
+
+/// Stops the turn. Claude Code saves what it has.
+pub fn interrupt_line() -> str { control_line("cowork-interrupt", "interrupt") }
+
+priv fn control_line(id: str, subtype: str) -> str {
+    loose.object([("type", loose.text("control_request")), ("request_id", loose.text(id)), ("request", loose.object([("subtype", loose.text(subtype))]))]).encode()
+}
+
+/// The line with what the user says. It fails if there is nothing.
+pub fn user_line(request: inference.StepRequest, resume: Option<Resume>) -> str fails { inference.CallError } {
+    let content = if resume is .Some(r) { new_content(request.messages[r.known..]) } else { whole_content(request.messages) }
+    if content.is_empty() { fail inference.CallError { message: "Claude SDK runtime requires a user message." } }
+    let message = loose.object([("role", loose.text("user")), ("content", loose.list(content))])
+    loose.object([("type", loose.text("user")), ("message", message)]).encode()
+}
+
+priv fn text_block(text: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(text))]) }
+
+/// A picture, if we have its bytes. Claude Code takes no other media.
+priv fn picture(b: inference.ContentBlock) -> Option<std.json.Value> {
+    let .Media { kind: .Image, source: .Base64 { mime_type, data }, .. } = b else { return .None }
+    let source = loose.object([("type", loose.text("base64")), ("media_type", loose.text(mime_type)), ("data", loose.text(data))])
+    .Some(loose.object([("type", loose.text("image")), ("source", source)]))
+}
+
+/// What a tool of an earlier turn returned, in words. Claude Code takes no tool results from us.
+priv fn result_text(b: inference.ContentBlock) -> Option<str> {
+    let .ToolResult { tool_name, content, is_error, .. } = b else { return .None }
+    .Some("[tool_result ${tool_name ?? "tool"} (error=${is_error})]: ${wire.encode<Vec<inference.ToolResultPart>>(content)}")
+}
+
+/// Messages that Claude hasn't seen yet.
+priv fn new_content(messages: [inference.Message]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in messages {
+        for b in m.content {
+            if b is .Text { text, .. } { if text != "" { out.push(text_block(text)) } }
+            if picture(b) is .Some(v) { out.push(v) }
+            if result_text(b) is .Some(text) { out.push(text_block(text)) }
+        }
+    }
+    out
+}
+
+/// The whole conversation for a new session: the last message as it is, and before it the others in words.
+fn whole_content(messages: Vec<inference.Message>) -> Vec<std.json.Value> {
+    if messages.is_empty() { return [] }
+    let last = messages.len() - 1
+    let out: Vec<std.json.Value> = []
+    // Text since the last picture.
+    let text = "Prior conversation context:\n"
+    let has_any = false
+    for m in messages[0..last] {
+        let is_named = false
+        for b in m.content {
+            let image = picture(b)
+            let words = if b is .Text { text: t, .. } { t.trim().clone() } else { result_text(b) ?? "" }
+            if image is .None && words == "" { continue }
+            if is_named {
+                if text != "" && image is .None { text.push("\n") }
+            } else {
+                if has_any && text != "" { text.push("\n\n") }
+                text.push(if image is .Some(_) { "${speaker(m.role)}:" } else { "${speaker(m.role)}: " })
+                is_named = true
+            }
+            has_any = true
+            text.push(words)
+            if image is .Some(v) {
+                if text != "" { out.push(text_block(text)) }
+                out.push(v)
+                text = ""
+            }
+        }
+    }
+    if has_any { out.push(text_block(if text == "" { "Latest user message:" } else { "${text}\n\nLatest user message:" })) }
+    for v in new_content(messages[last..]) { out.push(v.clone()) }
+    out
+}
+
+priv fn speaker(role: inference.Role) -> str {
+    match role { .User => "User", .Assistant => "Assistant", .Tool => "Tool", .System | .Developer => "System" }
+}

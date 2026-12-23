@@ -1,0 +1,47 @@
+/// Going on with a session that Claude Code has kept, so that only what is new has to be sent.
+namespace claude_sdk
+
+pub struct Resume {
+    pub session: str,
+    /// How many of the request's messages Claude Code has.
+    pub known: u64,
+    /// What each model had used in this session before.
+    pub used: Option<Map<str, inference.ClaudeUsageTotals>>,
+}
+
+/// The session that `request` can go on with.
+pub fn resume_from(request: inference.StepRequest) -> Option<Resume> {
+    let .Some(stored) = request.continuation else { return .None }
+    let .ClaudeSdk { session_id, model_usage_totals, .. } = stored else { return .None }
+    for from in inference.unknown_from(request.messages) {
+        if from < request.messages.len() && stored.usable(.ClaudeSdk, request.model, fingerprint(request, request.messages[0..from])) {
+            return .Some(Resume { session: session_id.clone(), known: from, used: model_usage_totals.clone() })
+        }
+    }
+    .None
+}
+
+/// What to store with the thread, for the next turn.
+fn continuation_after(
+    request: inference.StepRequest, answer: inference.Message, session: str, used: Option<Map<str, inference.ClaudeUsageTotals>>,
+) -> inference.Continuation {
+    let known = request.messages.clone()
+    known.push(answer.for_replay() ?? answer.clone())
+    .ClaudeSdk {
+        model: request.model.clone(), session_id: session.clone(), updated_at: answer.created_at.clone(),
+        request_fingerprint: .Some(fingerprint(request, known)), model_usage_totals: used.clone(),
+    }
+}
+
+/// Of everything that Claude Code can't change once a session has begun.
+fn fingerprint(request: inference.StepRequest, known: [inference.Message]) -> str {
+    let options: Map<str, std.json.Value> = Map.new()
+    if effort(request) is .Some(e) { options.insert("reasoningEffort", loose.text(e)) }
+    if thinks_never(request) { options.insert("thinkingDisabled", loose.flag(true)) }
+    if request.tools_are_off() { options.insert("toolsDisabled", loose.flag(true)) }
+    inference.RequestContext {
+        provider: "claude-sdk", model: request.model.clone(), system_prompt: request.system_prompt.clone(),
+        tools: [loose.object([("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone())]) for t in offered_tools(request)],
+        allowed_tools: request.allowed_tools.clone(), messages: [m.clone() for m in known], options,
+    }.fingerprint()
+}

@@ -53,6 +53,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     // What the provider keeps, so that the next step only sends what is new.
     let continuation: Option<inference.Continuation> = .None
     let aws = providers.AwsLogin.from_env(env.get("HOME") ?? env.get("USERPROFILE") ?? "", env)
+    let programs = programs_for(id, env) catch { e => fail Problem { why: e.message } }
     for round in 1..MOST_ROUNDS + 1 {
         let began = std.sys.Clock.now()
         let request = inference.StepRequest {
@@ -60,8 +61,8 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
             system_prompt: "You are a calculator.", messages: messages.clone(), tools: [adder()],
             policy: inference.RequestPolicy { max_attempts: 2 }, continuation: continuation.clone(),
         }
-        let result = provide { Printed(began), agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
-            providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env), mut aws, providers.Programs {}) catch { e => fail Problem { why: std.text.show(e) } }
+        let result = provide { Printed(began), Calculator, agent_program.NoRunningTurn, providers.NoCodexServers } {
+            providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env), mut aws, programs) catch { e => fail Problem { why: std.text.show(e) } }
         }
         say("${ms_since(began)} ms: step ${round} is done. ${wire.encode<protocol.TurnUsage>(result.usage)}")
         if result.message.for_replay() is .Some(m) { messages.push(m) }
@@ -70,8 +71,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
         for block in result.message.content {
             let .ToolCall { id: call, name, arguments, .. } = block else { continue }
             calls += 1
-            let sum = number(arguments, "a") + number(arguments, "b")
-            messages.push(message("r${round}-${calls}", .Tool, .ToolResult { tool_call_id: call.clone(), tool_name: .Some(name.clone()), content: [.Text { text: "${sum}" }] }))
+            messages.push(message("r${round}-${calls}", .Tool, .ToolResult { tool_call_id: call.clone(), tool_name: .Some(name.clone()), content: [.Text { text: sum_of(arguments) }] }))
         }
         if calls == 0 { return }
     }
@@ -83,6 +83,22 @@ priv const MOST_ROUNDS: u64 = 4
 priv fn message(id: str, role: inference.Role, content: inference.ContentBlock) -> inference.Message needs { std.sys.Clock } {
     inference.Message { id: id.clone(), role, content: [content.clone()], created_at: config_core.iso_millis(std.sys.Clock.wall()) }
 }
+
+/// The provider's program, for those that are one. Its settings go into `COWORK_LIVE_HOME`, and it works there too.
+priv fn programs_for(id: protocol.ProviderId, env: std.sys.EnvMap) -> providers.Programs
+    needs { std.sys.Host, std.tasks.Tasks, model_http.Tls, model_http.Connections } fails { inference.CallError } {
+    let .Some(home) = env.get("COWORK_LIVE_HOME") else { return providers.Programs {} }
+    providers.Programs.ready(id, agent_runtimes.Setup.of_host(home, env)?, env, [home.clone()], mut agent_runtimes.KnownVersions.none(), "live", home, .None)?
+}
+
+/// For the providers that run our tools themselves. The program may do nothing else.
+priv layer Calculator: agent_program.HostTools {
+    fn run(_name: str, args: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.text(sum_of(config_core.object_of(args) ?? Map.new())) }
+    fn approves(_method: str, _params: std.json.Value) -> bool { false }
+    fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { .Null }
+}
+
+priv fn sum_of(arguments: Map<str, std.json.Value>) -> str { "${number(arguments, "a") + number(arguments, "b")}" }
 
 priv fn number(arguments: Map<str, std.json.Value>, name: str) -> f64 {
     let .Some(v) = arguments.get_view(name) else { return 0.0 }

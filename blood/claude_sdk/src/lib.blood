@@ -1,0 +1,29 @@
+/// `claude_sdk`: what we tell Claude Code and what it tells us.
+///
+/// Claude Code runs a whole turn, with its own tools and with Cowork's, and exchanges lines of JSON with us:
+/// - [[arguments]] start it, with the environment from `agent_runtimes`, and [[initialize_line]] and [[user_line]] ask it.
+/// - [[AnswerReader]] reads what it prints.
+/// - [[Question]] is a tool that it wants to use. [[Question.rule]] says who decides.
+/// - [[resume_from]] finds the session that it can go on with, so that only what is new has to be sent.
+///
+/// `--input-format stream-json` with `--permission-prompt-tool stdio` is what Anthropic's own Agent SDK uses.
+///
+/// Different from Rust on purpose:
+/// - When a turn may use only some tools, Claude Code gets a list of those. Rust names the ones it may not use, and
+///   newer tools that Rust doesn't know, such as `Workflow` and `CronCreate`, stay.
+/// - `AskUserQuestion` reaches the user, and Claude gets the answers. Rust approves the call without any, and Claude
+///   reads that the user didn't answer.
+/// - Subagents don't run in the background. A turn ends with Claude Code's first result, and what a subagent says
+///   after that would be lost.
+/// - The text of a subagent isn't part of the answer. Its tool calls are shown.
+/// - What Claude Code says about an error isn't shown as if Claude had said it. The error has it, with the HTTP
+///   status. It isn't tried again, because Claude Code already did that.
+/// - A text that broke off, and that Claude then wrote again, is only stored once.
+/// - There is an empty line between two thoughts. Rust runs them together.
+/// - The tool of a question is only read from `tool_name`.
+/// - `reasoningEffort` in the options wins over `effort`, wherever each of them is.
+/// - What a turn has used is only read from the result, which has it. Rust can also take it from Claude's last
+///   message.
+/// - A question whose `input` is null is allowed with an empty one, not with null.
+/// - A call without an ID that is refused for something else too says the other thing.
+namespace claude_sdk

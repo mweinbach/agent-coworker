@@ -1,0 +1,161 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/claude_sdk.json` in
+/// `crates/cowork-providers/tests` has the inputs and what Rust makes of them, see
+/// `src/claude_sdk/blood_interop_tests.rs` there.
+namespace claude_sdk
+
+priv const MODEL: str = "claude-opus-4-8"
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } { interop.cases("claude_sdk", name)? }
+
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
+
+priv fn text_of(v: std.json.Value) -> Vec<str> { [t.as_str() ?? "" for t in loose.items_of(v)] }
+
+priv fn request_in(input: std.json.Value) -> inference.StepRequest fails { wire.Invalid } {
+    let r = interop.request_in(loose.string_at(input, "model") ?? MODEL, input)?
+    r.api_key = loose.string_at(input, "key")
+    r.allowed_tools = if loose.value_at(input, "allowed") is .Some(names) { .Some(text_of(names)) } else { .None }
+    r.continuation = if loose.value_at(input, "stored") is .Some(s) { .Some(wire.decode<inference.Continuation>(s)?) } else { .None }
+    r
+}
+
+/// The arguments in groups of a name and its value, in no order, without those about tools.
+priv fn groups(args: Vec<str>) -> (Vec<str>, Map<str, str>) {
+    let all: Vec<str> = []
+    let tools: Map<str, str> = Map.new()
+    for i in 0..args.len() {
+        if !args[i].starts_with("--") { continue }
+        let value: Option<str> = if i + 1 < args.len() && !args[i + 1].starts_with("--") { .Some(args[i + 1].clone()) } else { .None }
+        if args[i] is "--tools" | "--disallowedTools" { tools.insert(args[i].clone(), value ?? "?") } else { all.push("${args[i]} ${value ?? "-"}") }
+    }
+    all.sort()
+    (all, tools)
+}
+
+test "Claude Code starts the same way" {
+    provide { std.sys.Host } {
+        let home = std.r#test.TempDir.with_prefix("claude-sdk")?
+        defer home.close_quiet()
+        for c in cases("starts")? {
+            let input = interop.get(c, "input")
+            let request = request_in(input)?
+            let sign_in = SignIn.of(request.api_key, interop.get(input, "own") == loose.flag(true))
+            let args = arguments(request, sign_in, loose.string_at(input, "session"), loose.string_at(input, "prompt"), loose.string_at(input, "servers"))
+            let (ours, tools) = groups(args)
+            let (theirs, their_tools) = groups(text_of(interop.get(c, "args")))
+            assert ours == theirs
+
+            // Rust names the tools that are refused, and we the others.
+            assert tools.lookup("--disallowedTools") == .Some("WebFetch")
+            let refused = (their_tools.lookup("--disallowedTools") ?? "").split(",")
+            for t in NATIVE_TOOLS {
+                let may = if tools.lookup("--tools") is .Some(some) { some.split(",").contains(t) } else { true }
+                let rust_may = !refused.contains(t) && their_tools.lookup("--tools") is .None
+                assert may == rust_may
+            }
+
+            let login: Option<agent_runtimes.ProxyLogin> = if (request.api_key ?? "").trim() == "" { .None } else {
+                .Some(agent_runtimes.ProxyLogin { base_url: "http://127.0.0.1:1", token: "stand-in", is_login_token: sign_in is .Token })
+            }
+            let own: Option<agent_runtimes.ClaudeLogin> = if sign_in is .Own { .Some(agent_runtimes.ClaudeLogin {}) } else { .None }
+            let options = agent_runtimes.ClaudeOptions { proxy: login, own, never_thinks: thinks_never(request) }
+            let env: Map<str, str> = Map.new()
+            for e in agent_runtimes.claude_env(home.path(), std.sys.EnvMap.empty(), options, "/w")?.entries_bytes() {
+                env.insert(std.text.from_utf8_lossy(e.key), std.text.from_utf8_lossy(e.value).replace(home.path(), "/c"))
+            }
+            for name in ["NO_PROXY", "no_proxy"] { let _ = env.remove(name) }
+            assert env.remove("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS") == .Some("1")
+            let rust = config_core.object_of(interop.get(c, "env")) ?? Map.new()
+            if sign_in is .Own { let _ = rust.remove("CLAUDE_CONFIG_DIR") }
+            let blood: Map<str, std.json.Value> = Map.new()
+            env.for_each { k, v => blood.insert(k.clone(), loose.text(v)) }
+            check_same(input.encode(), config_core.object_value(blood), config_core.object_value(rust))
+        }
+    }
+}
+
+test "what the user says is the same" {
+    provide { std.sys.Host } {
+        for c in cases("contents")? {
+            let messages = [wire.decode<inference.Message>(m)? for m in loose.items_of(interop.get(c, "messages"))]
+            check_same(c.encode(), loose.list(whole_content(messages)), interop.get(c, "whole"))
+            check_same(c.encode(), loose.list(new_content(messages)), interop.get(c, "new"))
+        }
+    }
+}
+
+test "the same sessions go on" {
+    provide { std.sys.Host } {
+        for c in cases("sessions")? {
+            let request = request_in(interop.get(c, "input"))?
+            let known: Option<u64> = if resume_from(request) is .Some(r) { .Some(r.known) } else { .None }
+            assert known == interop.get(c, "known").as_u64()
+        }
+    }
+}
+
+test "the same tools are allowed" {
+    provide { std.sys.Host } {
+        for c in cases("questions")? {
+            let request = request_in(c)?
+            request.tools = [
+                inference.ToolDefinition { name: name.clone(), description: "", parameters: loose.object([]) } for name in ["todoWrite", "codeMode", "webFetch", "bash"]
+            ]
+            if interop.get(c, "off") == loose.flag(true) { request.options.insert(inference.TOOLS_OFF_OPTION.clone(), loose.flag(true)) }
+            let q = Question { id: "q1", body: interop.get(c, "body") }
+            let rule = q.rule(request)
+            let asks = rule is .Approve
+            assert loose.flag(asks) == interop.get(c, "asked")
+            assert !asks || loose.flag(q.touches_files()) == interop.get(c, "touches")
+            // A call without an ID can be refused for that, and for something else that Rust doesn't look at then.
+            if rule is .Refused { .. } && q.call() == "" {
+                assert interop.get(c, "approved") == loose.flag(false)
+                continue
+            }
+            let reply = if rule is .Refused { why } { q.deny(why) } else { q.allow() }
+            check_same(c.encode(), std.json.Value.parse(reply)?, interop.get(c, "reply"))
+        }
+    }
+}
+
+test "turns are read the same" {
+    provide { std.sys.Host } {
+        for c in cases("streams")? {
+            let frames = interop.get(c, "frames")
+            let request = inference.StepRequest {
+                model: MODEL.clone(), turn_id: "t1",
+                tools: [inference.ToolDefinition { name: name.clone(), description: "", parameters: loose.object([]) } for name in ["todoWrite", "codeMode"]],
+            }
+            let before = loose.value_at(c, "before")
+            let resume: Option<Resume> = if interop.get(c, "goes_on") == loose.flag(true) {
+                .Some(Resume { session: "s-1", known: 2, used: if before is .Some(b) { .Some(wire.decode<Map<str, inference.ClaudeUsageTotals>>(b)?) } else { .None } })
+            } else { .None }
+
+            let (events, end) = interop.read_stream(mut AnswerReader.new(request, resume), frames, "Claude Code ended")
+            check_same(frames.encode(), events, interop.get(c, "events"))
+            let rust = interop.get(c, "end")
+            if interop.str_in(rust, "error") == "Claude SDK exited" {
+                assert interop.str_in(end, "error") == "Claude Code ended"
+            } else { check_same(frames.encode(), end, rust) }
+
+            let r = AnswerReader.new(request, resume)
+            let out: Vec<inference.StreamEvent> = []
+            let read = try {
+                for f in loose.items_of(frames) { if r.add(f.as_str() ?? "", mut out)? { break } }
+                r.finish("msg-1", "2026-12-01T00:00:00Z", mut out)?
+            }
+            let more = interop.get(c, "more")
+            match read {
+                .Ok(done) => {
+                    let shares: Map<str, std.json.Value> = Map.new()
+                    for s in done.shares { shares.insert(s.model.clone(), interop.json_of<protocol.TurnUsage>(s.usage)) }
+                    check_same(frames.encode(), config_core.object_value(shares), interop.get(more, "shares"))
+                    let kept = config_core.object_of(interop.json_of<Option<inference.Continuation>>(done.continuation)) ?? Map.new()
+                    for key in ["updatedAt", "requestFingerprint"] { let _ = kept.remove(key) }
+                    check_same(frames.encode(), config_core.object_value(kept), interop.get(more, "kept"))
+                }
+                .Err(_) => assert loose.flag(r.lost_session()) == interop.get(more, "lost_session")
+            }
+        }
+    }
+}

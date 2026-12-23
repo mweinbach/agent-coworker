@@ -141,12 +141,6 @@ test "tries again until something was shown" {
     }
 }
 
-test "a provider that isn't here yet" {
-    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
-        assert error_of(outcome_of(.ClaudeSdk, .Some("k"), [])?) == "The Blood build has no Claude SDK yet."
-    }
-}
-
 /// An answer in Anthropic's format that says "Hi" and calls a tool.
 priv fn anthropic_answer() -> str {
     let all = HEAD.clone()

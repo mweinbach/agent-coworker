@@ -10,6 +10,20 @@ pub struct ProxyLogin {
     pub is_login_token: bool = false,
 }
 
+/// A login that the user made with Claude Code itself. Claude Code keeps it, and we never see it.
+pub struct ClaudeLogin {
+    /// The folder with its settings and login, if it isn't the usual `~/.claude`.
+    pub profile: Option<str> = .None,
+}
+
+/// What a turn with Claude Code needs. With neither login it has none.
+pub struct ClaudeOptions {
+    pub proxy: Option<ProxyLogin> = .None,
+    /// Then it uses the user's folder, not ours.
+    pub own: Option<ClaudeLogin> = .None,
+    pub never_thinks: bool = false,
+}
+
 /// Where Claude Code keeps its login and settings, in place of `~/.claude`.
 pub fn claude_home(home: str) -> str { config.join(home, "auth/claude-sdk") }
 
@@ -22,19 +36,27 @@ pub fn antigravity_home(home: str) -> str { config.join(home, "auth/antigravity-
 pub fn gemini_dir(home: str) -> str { config.join(antigravity_home(home), "gemini") }
 
 /// The environment for Claude Code, made from `ours`. `home` is `~/.cowork`.
-pub fn claude_env(home: str, ours: std.sys.EnvMap, login: Option<ProxyLogin>, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
-    let dir = claude_home(home)
-    create_home(dir)?
+pub fn claude_env(home: str, ours: std.sys.EnvMap, options: ClaudeOptions, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
     let set: Map<str, str> = Map.new()
-    set.insert("CLAUDE_CONFIG_DIR", dir)
-    for name in ["DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] { set.insert(name.clone(), "1") }
-    if login is .Some(l) {
+    if options.own is .Some(o) {
+        if o.profile is .Some(dir) { set.insert("CLAUDE_CONFIG_DIR", dir.clone()) }
+    } else {
+        create_home(claude_home(home))?
+        set.insert("CLAUDE_CONFIG_DIR", claude_home(home))
+    }
+    // A subagent in the background could go on after the turn, and nobody would hear from it.
+    for name in ["DISABLE_AUTOUPDATER", "DISABLE_TELEMETRY", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] {
+        set.insert(name.clone(), "1")
+    }
+    if options.never_thinks { set.insert("MAX_THINKING_TOKENS", "0") }
+    if options.proxy is .Some(l) {
         // Or the settings in a workspace could send the program to another server.
         set.insert("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")
         set.insert("ANTHROPIC_BASE_URL", l.base_url.clone())
         set.insert(if l.is_login_token { "CLAUDE_CODE_OAUTH_TOKEN" } else { "ANTHROPIC_API_KEY" }, l.token.clone())
-        go_directly(mut set, ours)
     }
+    // Cowork's tools are on this computer too.
+    go_directly(mut set, ours)
     agent_program.child_env(ours, ["CLAUDE_", "ANTHROPIC_"], set, workspace)
 }
 

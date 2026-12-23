@@ -1,0 +1,150 @@
+/// Which tools Claude Code may use, and who decides about each call.
+namespace claude_sdk
+
+/// Claude Code's own tools that Cowork has a name for. `WebFetch` isn't here, because it's never allowed.
+priv const NATIVE_TOOLS: [str; 16] = [
+    "Bash", "Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookRead", "Glob", "Grep", "LS", "WebSearch", "TodoWrite", "Task", "Agent", "Skill",
+    "AskUserQuestion",
+]
+
+/// Cowork's name for a tool of Claude Code's.
+fn cowork_name(tool: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(tool.trim())
+    if name.starts_with("mcp__") || name.starts_with("mcp_") { return .Some("mcpCall") }
+    match name {
+        "bash" | "shell" => .Some("bash")
+        "read" | "ls" | "notebookread" => .Some("read")
+        "write" => .Some("write")
+        "edit" | "multiedit" | "notebookedit" => .Some("edit")
+        "glob" => .Some("glob")
+        "grep" => .Some("grep")
+        "webfetch" => .Some("webFetch")
+        "websearch" => .Some("webSearch")
+        "askuserquestion" => .Some("AskUserQuestion")
+        "todowrite" | "todoread" => .Some("todoWrite")
+        "skill" => .Some("skill")
+        "task" | "agent" => .Some("spawnAgent")
+        _ => .None
+    }
+}
+
+/// Whether the user allowed `tool`, under either name.
+priv fn is_allowed(allowed: Option<Vec<str>>, tool: str) -> bool {
+    let .Some(names) = allowed else { return true }
+    if agent_program.has_name(names, tool.trim()) { return true }
+    cowork_name(tool) is .Some(name) && agent_program.has_name(names, name)
+}
+
+/// The tools of its own that Claude Code may use at all. None is all of them.
+fn tools_for(request: inference.StepRequest) -> Option<Vec<str>> {
+    if request.tools_are_off() { return .Some([]) }
+    if request.allowed_tools is .None { return .None }
+    .Some([t.clone() for t in NATIVE_TOOLS if is_allowed(request.allowed_tools, t)])
+}
+
+/// The tools of Cowork's that Claude Code gets.
+pub fn offered_tools(request: inference.StepRequest) -> Vec<inference.ToolDefinition> {
+    if request.tools_are_off() { [] } else { agent_program.tools_to_offer(request.tools, request.allowed_tools) }
+}
+
+/// Something that Claude Code asks us in the middle of a turn, and waits for.
+pub struct Question {
+    pub id: str,
+    /// The whole request, as Claude Code wrote it.
+    pub body: std.json.Value,
+}
+
+/// What Claude Code calls the question whether it may use a tool. Cowork's `HostTools` knows it by this name.
+pub const PERMISSION: str = "claude/can_use_tool"
+
+/// Who decides about a call.
+@derive(Eq)
+pub enum Rule {
+    Refused { why: str },
+    /// The user has to answer Claude's questions, and that is all this tool does.
+    AskUser,
+    /// It's one of Cowork's own tools. Cowork checks it when it runs.
+    Ours,
+    /// Cowork has to approve it.
+    Approve,
+}
+
+/// Whether this is about a tool. We don't know any other kind.
+pub fn Question.is_permission(q: Question) -> bool { loose.string_at(q.body, "subtype") == .Some("can_use_tool") }
+
+/// The tool it wants to use, as Claude Code names it.
+priv fn Question.tool(q: Question) -> str { (loose.string_at(q.body, "tool_name") ?? "").trim() }
+
+/// The ID of the call.
+pub fn Question.call(q: Question) -> str { (loose.string_at(q.body, "tool_use_id") ?? "").trim() }
+
+/// Whether the call reads or changes files. Such a call has to wait while something else changes them.
+pub fn Question.touches_files(q: Question) -> bool { agent_program.touches_files(cowork_name(q.tool()) ?? "") }
+
+/// Whether the call may change files. `rule` is its [[Question.rule]].
+pub fn Question.changes_files(q: Question, rule: Rule) -> bool {
+    if rule is .Ours { agent_program.may_change_files(bare_name(q.tool())) } else { agent_program.changes_files(cowork_name(q.tool()) ?? "") }
+}
+
+/// The name of one of Cowork's tools without the server in front.
+priv fn bare_name(tool: str) -> str { tool[(tool.find("__cowork__") ?? 0) + 10..].clone() }
+
+pub fn Question.rule(q: Question, request: inference.StepRequest) -> Rule {
+    let tool = q.tool()
+    if request.tools_are_off() { return .Refused { why: "Tools are disabled for this turn." } }
+    if tool == "" { return .Refused { why: "Tool execution denied: missing native tool name." } }
+    if loose.value_at(q.body, "input") is .Some(input) {
+        if !input.is_object() { return .Refused { why: "Tool '${tool}' execution denied: native tool input must be a JSON object." } }
+    }
+    let rule: Rule = if agent_program.our_tool(offered_tools(request), tool, false).is_some() {
+        .Ours
+    } else if cowork_name(tool) == .Some("webFetch") {
+        return .Refused {
+            why: "Native tool '${tool}' is disabled because provider-native HTTP clients cannot enforce Cowork's DNS-pinned SSRF protection; use Cowork's bridged webFetch tool instead.",
+        }
+    } else if !is_allowed(request.allowed_tools, tool) {
+        return .Refused { why: "Tool '${tool}' is not allowed by this session's tool policy." }
+    } else if cowork_name(tool) == .Some("AskUserQuestion") {
+        .AskUser
+    } else { .Approve }
+    // We couldn't tell when it has ended.
+    if q.changes_files(rule) && q.call() == "" {
+        let what = if rule is .Ours { "bridged mutating" } else { "filesystem" }
+        return .Refused { why: "Tool execution denied: the native runtime did not identify this ${what} tool call." }
+    }
+    rule
+}
+
+/// The line that lets the call go ahead.
+pub fn Question.allow(q: Question) -> str { q.allow_with(loose.value_at(q.body, "input") ?? loose.object([])) }
+
+priv fn Question.allow_with(q: Question, input: std.json.Value) -> str { q.reply(loose.object([("behavior", loose.text("allow")), ("updatedInput", input.clone())])) }
+
+/// The line that refuses the call. Claude reads `why`.
+pub fn Question.deny(q: Question, why: str) -> str { q.reply(loose.object([("behavior", loose.text("deny")), ("message", loose.text(why))])) }
+
+/// The line with what the user said to Claude's questions. `said` has it under `answers`, for each question the
+/// label of what they chose, or their own words.
+pub fn Question.answer(q: Question, said: std.json.Value) -> str {
+    let answers = loose.value_at(said, "answers") ?? std.json.Value.Null
+    if !answers.is_object() || answers.len() == 0 { return q.deny("The user did not answer the questions.") }
+    let input = config_core.object_of(loose.value_at(q.body, "input") ?? std.json.Value.Null) ?? Map.new()
+    input.insert("answers", answers)
+    q.allow_with(config_core.object_value(input))
+}
+
+/// The line for a question that isn't about a tool.
+pub fn Question.unknown(q: Question) -> str {
+    let kind = loose.string_at(q.body, "subtype") ?? ""
+    control_response([
+        ("subtype", loose.text("error")), ("request_id", loose.text(q.id)), ("error", loose.text("Unsupported Claude SDK control request: ${kind}")),
+    ])
+}
+
+priv fn Question.reply(q: Question, response: std.json.Value) -> str {
+    control_response([("subtype", loose.text("success")), ("request_id", loose.text(q.id)), ("response", response.clone())])
+}
+
+priv fn control_response(members: [(str, std.json.Value)]) -> str {
+    loose.object([("type", loose.text("control_response")), ("response", loose.object(members))]).encode()
+}

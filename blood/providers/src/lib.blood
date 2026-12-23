@@ -1,8 +1,8 @@
 /// `providers`: [[step]] asks a model for one answer.
 ///
 /// So far it has OpenAI, Anthropic, Google, Amazon Bedrock, and the providers that speak OpenAI's Chat Completions: Together,
-/// Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten. Antigravity and
-/// Codex are there too, which are programs that run on this computer.
+/// Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten. Antigravity, Claude
+/// Code and Codex are there too, which are programs that run on this computer.
 ///
 /// Different from Rust on purpose:
 /// - A key that can't be in a header fails with a message that doesn't come from a library.
@@ -14,9 +14,9 @@
 /// - Each try of a step looks for Bedrock's credentials again, so that they can't run out while it waits. All
 ///   the ways to get them together have a minute. In Rust each has one.
 /// - Bedrock's redirects aren't followed, because the signature is only for one address.
-/// - What is different for Antigravity is in `antigravity_acp`, and for Codex in `codex_app_server`. If a step with one
-///   of them fails before anyone has seen anything, it's tried again like the others. If it's stopped, the program is
-///   told, and gets a moment to save its session.
+/// - What is different for Antigravity is in `antigravity_acp`, for Claude Code in `claude_sdk`, and for Codex in
+///   `codex_app_server`. If a step with one of them fails before anyone has seen anything, it's tried again like the
+///   others. If it's stopped, the program is told, and gets a moment to save its session.
 namespace providers
 
 /// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.
@@ -44,6 +44,10 @@ pub fn step(
     if spec.id == .AntigravityAcp {
         let .Some(how) = programs.antigravity else { fail inference.CallError { message: "Antigravity isn't installed." } }
         return antigravity_step(spec, how, request, proxies)?
+    }
+    if spec.id == .ClaudeSdk {
+        let .Some(how) = programs.claude else { fail inference.CallError { message: "Claude Code isn't installed." } }
+        return claude_sdk_step(spec, how, request, proxies)?
     }
     if spec.id == .CodexCli {
         let .Some(codex) = programs.codex else { fail inference.CallError { message: "Codex isn't installed." } }

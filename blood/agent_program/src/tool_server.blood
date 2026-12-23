@@ -85,11 +85,14 @@ pub fn ToolServer.close(move s: ToolServer) needs { std.sys.Net } {
 
 priv fn ToolServer.url(s: ToolServer) -> std.json.Value { loose.text("http://127.0.0.1:${s.server.port}/mcp") }
 
+/// How long Claude Code waits for a tool: a day. It would give up after a minute, and a tool may have to ask the user.
+priv const CLAUDE_WAIT_MS: u64 = 86_400_000
+
 /// The settings for Claude Code's `--mcp-config`. They hold the token, so they belong in a private file and not
 /// in the arguments, which everyone on the computer can see.
 pub fn ToolServer.claude_config(s: ToolServer) -> str {
     let headers = loose.object([("Authorization", loose.text("Bearer ${s.token}"))])
-    let server = loose.object([("type", loose.text("http")), ("url", s.url()), ("headers", headers)])
+    let server = loose.object([("type", loose.text("http")), ("url", s.url()), ("headers", headers), ("timeout", std.json.Value.from_u64(CLAUDE_WAIT_MS))])
     loose.object([("mcpServers", loose.object([(SERVER_NAME, server)]))]).encode()
 }
 

@@ -144,8 +144,6 @@ test "the broker needs a safe address" {
                 .Err(e) => assert !e.message.contains("evil")
             }
         }
-        assert no_proxy_here(.None) == "127.0.0.1,localhost,::1"
-        assert no_proxy_here(.Some("corp.internal, LOCALHOST , ::1")) == "corp.internal,LOCALHOST,::1,127.0.0.1"
     }
 }
 
@@ -253,7 +251,7 @@ test "how the program learns of the tool server" {
         defer s.close()
         let url = "http://127.0.0.1:${s.server.port}/mcp"
         assert s.token.len() == 64
-        assert s.claude_config() == "{\"mcpServers\":{\"cowork\":{\"type\":\"http\",\"url\":\"${url}\",\"headers\":{\"Authorization\":\"Bearer ${s.token}\"}}}}"
+        assert s.claude_config() == "{\"mcpServers\":{\"cowork\":{\"type\":\"http\",\"url\":\"${url}\",\"headers\":{\"Authorization\":\"Bearer ${s.token}\"},\"timeout\":86400000}}}"
         assert s.acp_servers().encode() == "[{\"type\":\"http\",\"name\":\"cowork\",\"url\":\"${url}\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer ${s.token}\"}]}]"
     }
 }

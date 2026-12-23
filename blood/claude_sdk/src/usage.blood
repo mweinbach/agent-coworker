@@ -1,0 +1,99 @@
+/// What a turn has used. Claude Code runs other models too, for subagents and small jobs.
+namespace claude_sdk
+
+/// The names of the counts, in the order of [[counts_of]].
+priv const MAIN: [str; 4] = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+priv const BY_MODEL: [str; 4] = ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"]
+
+priv const NONE: inference.ClaudeUsageTotals = inference.ClaudeUsageTotals { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+
+priv fn counts_of(v: std.json.Value, names: [str; 4]) -> inference.ClaudeUsageTotals {
+    let n = [loose.count_at(v, name) ?? 0 for name in names]
+    inference.ClaudeUsageTotals { input_tokens: n[0], output_tokens: n[1], cache_read_input_tokens: n[2], cache_creation_input_tokens: n[3] }
+}
+
+priv fn merged(a: inference.ClaudeUsageTotals, b: inference.ClaudeUsageTotals, how: |u64, u64| -> u64) -> inference.ClaudeUsageTotals {
+    inference.ClaudeUsageTotals {
+        input_tokens: how(a.input_tokens, b.input_tokens), output_tokens: how(a.output_tokens, b.output_tokens),
+        cache_read_input_tokens: how(a.cache_read_input_tokens, b.cache_read_input_tokens),
+        cache_creation_input_tokens: how(a.cache_creation_input_tokens, b.cache_creation_input_tokens),
+    }
+}
+
+priv fn turn_usage(t: inference.ClaudeUsageTotals) -> protocol.TurnUsage {
+    let (read, wrote) = (t.cache_read_input_tokens, t.cache_creation_input_tokens)
+    let prompt = t.input_tokens.saturating_add(read).saturating_add(wrote)
+    protocol.TurnUsage {
+        prompt_tokens: prompt, completion_tokens: t.output_tokens, total_tokens: prompt.saturating_add(t.output_tokens),
+        cached_prompt_tokens: if read > 0 { .Some(read) } else { .None }, cache_write_prompt_tokens: if wrote > 0 { .Some(wrote) } else { .None },
+    }
+}
+
+/// What a result says that the turn has used.
+struct Used {
+    usage: protocol.TurnUsage,
+    /// Empty if it was all the requested model.
+    shares: Vec<inference.ModelShare> = [],
+    /// What each model has used in the whole session.
+    totals: Option<Map<str, inference.ClaudeUsageTotals>> = .None,
+}
+
+/// `usage` in a result only has what the main agent used in this turn. `modelUsage` has all of it, but for the whole
+/// session, so what was there before is taken off. `resume` is the session that the turn went on with.
+fn used_in(result: std.json.Value, model: str, resume: Option<Resume>) -> Used {
+    let main = counts_of(loose.member(result, "usage") ?? std.json.Value.Null, MAIN)
+    let only_main = Used { usage: turn_usage(main) }
+    let .Some(.Object { keys, values }) = loose.member(result, "modelUsage") else { return only_main }
+    if keys.len() == 0 { return only_main }
+    let totals: Map<str, inference.ClaudeUsageTotals> = Map.new()
+    for i in 0..keys.len() { totals.insert(keys[i].clone(), counts_of(values[i], BY_MODEL)) }
+    let mine = if resume is .Some(r) {
+        // Older threads don't say what was there before. The whole session would be counted twice.
+        let .Some(before) = r.used else { return Used { usage: only_main.usage, totals: .Some(totals) } }
+        added(totals, before, main, model)
+    } else { totals.clone() }
+    if mine.is_empty() { return Used { usage: only_main.usage, totals: .Some(totals) } }
+    let (usage, shares) = split(mine, model)
+    Used { usage, shares, totals: .Some(totals) }
+}
+
+/// What this turn added to `before`.
+priv fn added(
+    now: Map<str, inference.ClaudeUsageTotals>, before: Map<str, inference.ClaudeUsageTotals>, main: inference.ClaudeUsageTotals, model: str,
+) -> Map<str, inference.ClaudeUsageTotals> {
+    // If less is there than before, Claude Code has begun to count anew, and `now` is only this turn.
+    let goes_on = true
+    before.for_each { name, b => {
+        let least = merged(now.lookup(name) ?? NONE, b) { x, y => std.num.min(x, y) }
+        if least != b || !now.contains(name) { goes_on = false }
+    } }
+    let main_name = name_of(now, model) ?? if now.len() == 1 { now.keys_view()[0].clone() } else { "" }
+    let out: Map<str, inference.ClaudeUsageTotals> = Map.new()
+    now.for_each { name, n => {
+        let mine = if goes_on { merged(n, before.lookup(name) ?? NONE) { x, y => x - y } } else { n }
+        // The main agent's part is known for certain.
+        if name == main_name { mine = merged(mine, main) { x, y => std.num.max(x, y) } }
+        if mine != NONE { out.insert(name.clone(), mine) }
+    } }
+    out
+}
+
+/// What Claude Code calls `model` here. It may put a date or the size of the context window behind the name.
+priv fn name_of(all: Map<str, inference.ClaudeUsageTotals>, model: str) -> Option<str> {
+    if all.contains(model) { return .Some(model.clone()) }
+    let longer = [n.clone() for n in all.keys_view() if n.starts_with("${model}-") || n.starts_with("${model}[")]
+    if longer.len() == 1 { .Some(longer[0].clone()) } else { .None }
+}
+
+/// The sum, and the share of each model if there is more than one and the requested one is among them.
+priv fn split(all: Map<str, inference.ClaudeUsageTotals>, model: str) -> (protocol.TurnUsage, Vec<inference.ModelShare>) {
+    let main_name = name_of(all, model)
+    let sum = NONE
+    let shares: Vec<inference.ModelShare> = []
+    all.for_each { name, t => {
+        sum = merged(sum, t) { x, y => x.saturating_add(y) }
+        shares.push(inference.ModelShare { model: if main_name == .Some(name.clone()) { model.clone() } else { name.clone() }, usage: turn_usage(t) })
+    } }
+    if shares.len() < 2 || main_name is .None { shares.clear() }
+    (turn_usage(sum), shares)
+}

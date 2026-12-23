@@ -143,7 +143,7 @@ priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.App
         reached(try agent_runtimes.ready_codex(setup, env, [], mut known))
         reached(try agent_runtimes.ready_claude(setup, env))
         reached(try agent_runtimes.ready_antigravity(setup, env, [], mut known))
-        reached(try providers.Programs.ready(.AntigravityAcp, setup, env, [], mut known, "1", "/"))
+        reached(try providers.Programs.ready(.AntigravityAcp, setup, env, [], mut known, "1", "/", .None))
         reached(try agent_runtimes.update_claude(setup, env, true))
         reached(try agent_runtimes.update_antigravity(setup, env, [], mut known, true))
         reached(try agent_runtimes.refresh_antigravity(setup, env))
@@ -152,7 +152,7 @@ priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.App
     let _ = agent_runtimes.claude_status(setup, env)
     let _ = agent_runtimes.antigravity_status(setup, env, [], mut known)
     reached(try agent_runtimes.codex_env("/nowhere", env, "/"))
-    reached(try agent_runtimes.claude_env("/nowhere", env, .None, "/"))
+    reached(try agent_runtimes.claude_env("/nowhere", env, agent_runtimes.ClaudeOptions {}, "/"))
     reached(try agent_runtimes.antigravity_env("/nowhere", env, .None, "/"))
     reached(try agent_runtimes.prepare_gemini_dir("/nowhere", false))
 }

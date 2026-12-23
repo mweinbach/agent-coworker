@@ -1,0 +1,348 @@
+/// Whole turns with a shell script that plays Claude Code.
+namespace providers
+
+/// The user and Cowork's tools. `log` is the script's folder.
+priv layer ClaudeDesk(log: str): agent_program.HostTools needs { std.sys.Fs } {
+    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput { agent_program.ToolOutput.text("${name} got ${args.encode()}") }
+    /// Bash never, and `Read` only once the script has reported the change before it.
+    fn approves(method: str, params: std.json.Value) -> bool {
+        match loose.string_at(params, "tool_name") ?? "" {
+            "Read" => std.sys.Fs.exists(config.join(log, "changed")) ?? false
+            "Write" => method == "claude/can_use_tool"
+            _ => false
+        }
+    }
+    fn ask_user(_method: str, params: std.json.Value) -> std.json.Value {
+        if !params.encode().contains("Which color?") { return loose.object([]) }
+        loose.object([("answers", loose.object([("Which color?", loose.text("Blue"))]))])
+    }
+}
+
+/// What every script begins with: it writes down what it got and hears the first two lines. `n` counts the runs.
+priv const BEGIN: str = r#"
+log=$0
+n=$(ls "$log" | grep -c '^args')
+printf '%s\n' "$@" > "$log/args$n"
+env > "$log/env$n"
+prompt= servers= resume=
+while [ $# -gt 0 ]; do
+  case $1 in --append-system-prompt-file) prompt=$2 ;; --mcp-config) servers=$2 ;; --resume) resume=$2 ;; esac
+  shift
+done
+put() { printf '%s\n' "$1"; }
+hear() { IFS= read -r line || exit 9; printf '%s\n' "$line" >> "$log/heard$n"; }
+say() { put '{"type":"assistant","session_id":"s-1","message":{"id":"'$1'","content":[{"type":"text","text":"'"$2"'"}]}}'; }
+ask() { put '{"type":"control_request","request_id":"'$1'","request":{"subtype":"can_use_tool","tool_name":"'$2'","tool_use_id":"'$1'","input":'"$3"'}}'; }
+finish() { put '{"type":"result","subtype":"success","is_error":false,"session_id":"s-1","result":"","usage":{"input_tokens":3,"output_tokens":2}}'; }
+hear; hear
+"#
+
+priv struct ClaudeRun {
+    result: Result<inference.StepResult, inference.CallError>,
+    sent: Vec<str>,
+    /// What Anthropic got.
+    requests: Vec<str>,
+    /// What the script wrote down.
+    files: Map<str, str>,
+    /// What is left in Cowork's folder for Claude Code.
+    left: Vec<str>,
+    home: str,
+}
+
+priv const KEY: str = "sk-ant-api03-real"
+
+priv fn claude_request() -> inference.StepRequest {
+    inference.StepRequest {
+        model: "claude-opus-4-8", turn_id: "t", api_key: .Some(KEY), system_prompt: "Be brief.", messages: [a_message(.User, .Text { text: "Go" })],
+        policy: inference.RequestPolicy { step_timeout_ms: .None, base_delay_ms: 1 },
+    }
+}
+
+/// Runs `script` as Claude Code. Anthropic gives `answers`. The turn is stopped once the script writes `stop`.
+priv fn claude_run(script: str, asked: inference.StepRequest, login: Option<agent_runtimes.ClaudeLogin>, answers: Vec<str>) -> ClaudeRun
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad, std.Malformed } {
+    let log = std.r#test.TempDir.with_prefix("claude-log")?
+    defer std.r#test.TempDir.close_quiet(move log)
+    let home = std.r#test.TempDir.with_prefix("claude-home")?
+    defer std.r#test.TempDir.close_quiet(move home)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let specs = config_core.ProviderSpecs.bundled()?
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let request = asked.clone()
+    if request.base_url.is_none() { request.base_url = .Some("http://127.0.0.1:${port}") }
+    let how = ClaudeCode {
+        command: "/bin/sh", args: ["-c", "${BEGIN}${script}", log.path().clone()], cwd: log.path().clone(), home: home.path().clone(), login: login.clone(), version: "1",
+        env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("ANTHROPIC_API_KEY", "outer"), ("NO_PROXY", "corp.example")])?,
+    }
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    let stop = config.join(log.path(), "stop")
+    let (result, requests) = scope {
+        let server = fork { serve(listener, answers) }
+        let over = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move over)
+        let result = scope {
+            let token = std.tasks.scope_token()
+            let stopper = fork { cancel_once(stop, token, over) }
+            let result = provide { Kept(sent.share()), ClaudeDesk(log.path().clone()), agent_program.NoRunningTurn, NoCodexServers, model_http.SystemTls, model_http.KeptConnections } {
+                try step(specs.of(.ClaudeSdk), request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}, Programs { claude: .Some(how) })
+            }
+            over.notify_all()
+            stopper.join_ok()
+            result
+        }
+        (result, server.join_ok())
+    }
+    let all = sent.with_mutex { mut all => std.mem.take(mut all) }
+    let_go(move sent)
+    let files: Map<str, str> = Map.new()
+    for e in std.sys.Fs.list(log.path())? { files.insert(e.name.clone(), std.sys.Fs.read_text(config.join(log.path(), e.name))?) }
+    let left = std.sys.Fs.list(agent_runtimes.claude_home(home.path())) catch { std.sys.IoError { .. } => [] }
+    ClaudeRun { result, sent: all, requests, files, left: [e.name.clone() for e in left], home: home.path().clone() }
+}
+
+/// Cancels `token` once the file `stop` is there, unless the turn is over before.
+priv fn cancel_once(stop: str, token: std.tasks.CancelToken, over: std.sync.WaitFlag) needs { std.sys.Fs, std.tasks.Tasks } {
+    while !over.wait_timeout(5_000_000) {
+        if std.sys.Fs.exists(stop) ?? false { return token.cancel() }
+    }
+}
+
+priv fn ClaudeRun.file(t: ClaudeRun, name: str) -> str { t.files.lookup(name) ?? "" }
+
+priv fn ClaudeRun.error(t: ClaudeRun) -> str { if t.result is .Err(e) { e.message.clone() } else { "" } }
+
+/// The last line that the script heard in run `n`.
+priv fn ClaudeRun.heard(t: ClaudeRun, n: u64) -> Vec<std.json.Value> fails { std.json.Bad } { [std.json.Value.parse(line)? for line in t.file("heard${n}").lines()] }
+
+priv fn todo_tool() -> inference.ToolDefinition { inference.ToolDefinition { name: "todoWrite", description: "Writes todos.", parameters: loose.object([]) } }
+
+test "a turn with Claude Code" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let t = claude_run(r#"
+cat "$prompt" > "$log/prompt"
+ls -l "$prompt" "$servers" | cut -c1-10 > "$log/modes"; ls -ld "$(dirname "$prompt")" | cut -c1-10 >> "$log/modes"
+put 'a warning'
+say m1 Hello
+finish
+"#, { let r = claude_request(); r.tools = [todo_tool()]; r }, .None, [])?
+        assert t.error() == "" && t.sent == ["text Hello", "all Hello"]
+        let .Ok(r) = t.result else { return }
+        assert r.usage.total_tokens == 5 && r.message.id.starts_with("msg-") && r.message.created_at != ""
+        assert r.continuation is .Some(.ClaudeSdk { session_id, .. }) && session_id == "s-1"
+
+        assert t.file("prompt").starts_with("Be brief.\n\n## Cowork Harness MCP Tools")
+        assert t.file("modes") == "-rw-------\n-rw-------\ndrwx------\n"
+        assert t.left.is_empty()
+        let heard = t.heard(0)?
+        assert heard[0].encode() == "{\"type\":\"control_request\",\"request_id\":\"cowork-init\",\"request\":{\"subtype\":\"initialize\"}}"
+        assert heard[1].encode() == "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Go\"}]}}"
+
+        let env = t.file("env0").lines()
+        assert env.contains("CLAUDE_CONFIG_DIR=${agent_runtimes.claude_home(t.home)}") && env.contains("NO_PROXY=corp.example,127.0.0.1,localhost,::1")
+        assert t.file("args0").lines().contains("--bare")
+        // Neither our own key nor the user's gets to the program.
+        for name in ["env0", "args0", "heard0"] { assert !t.file(name).contains(KEY) && !t.file(name).contains("outer") }
+        assert t.file("env0").contains("ANTHROPIC_API_KEY=sk-ant-api03-cowork-proxy-")
+        assert !t.file("args0").contains("Bearer") && !t.file("args0").contains("Be brief")
+    }
+}
+
+/// Anthropic's answer, which Claude Code puts into a text.
+priv const FROM_ANTHROPIC: str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nplenty"
+
+test "Claude Code reaches Anthropic with the key, which it doesn't have" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let script = r#"
+if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then auth="Authorization: Bearer $CLAUDE_CODE_OAUTH_TOKEN"; else auth="x-api-key: $ANTHROPIC_API_KEY"; fi
+say m1 "$(curl -s -m 10 "$ANTHROPIC_BASE_URL/v1/messages?beta=true" -H "$auth" -d '{}')"
+finish
+"#
+        let t = claude_run(script, claude_request(), .None, [FROM_ANTHROPIC])?
+        assert t.error() == "" && t.sent == ["text plenty", "all plenty"]
+        assert t.requests.len() == 1 && t.requests[0].starts_with("POST /v1/messages?beta=true ")
+        assert std.text.ascii_lower_str(t.requests[0]).contains("x-api-key: ${KEY}\r\n")
+
+        let request = claude_request()
+        request.api_key = .Some(" sk-ant-oat01-real ")
+        let login = claude_run(script, request, .None, [FROM_ANTHROPIC])?
+        assert login.error() == "" && std.text.ascii_lower_str(login.requests[0]).contains("authorization: bearer sk-ant-oat01-real\r\n")
+        assert !login.file("args0").contains("--bare") && !login.file("env0").contains("oat01-real")
+    }
+}
+
+test "the user's own sign-in" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = claude_request()
+        request.api_key = .None
+        let profiles: Vec<Option<str>> = [.None, .Some("/work/profile")]
+        for profile in profiles {
+            let t = claude_run("say m1 Hi; finish", request, .Some(agent_runtimes.ClaudeLogin { profile: profile.clone() }), [])?
+            assert t.error() == ""
+            let env = t.file("env0")
+            assert !env.contains("ANTHROPIC_") && !env.contains("MANAGED_BY_HOST")
+            assert if profile is .Some(p) { env.contains("CLAUDE_CONFIG_DIR=${p}\n") } else { !env.contains("CLAUDE_CONFIG_DIR") }
+            assert t.file("args0").contains("--setting-sources\n\n") && !t.file("args0").contains("--bare")
+            // Our own files don't go into the user's folder.
+            assert t.left.is_empty()
+        }
+        request.api_key = .Some(KEY)
+        assert claude_run("say m1 Hi; finish", request, .Some(agent_runtimes.ClaudeLogin {}), [])?.file("env0").contains("ANTHROPIC_API_KEY=sk-ant-api03-cowork-proxy-")
+    }
+}
+
+test "Claude Code uses Cowork's tools" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = claude_request()
+        request.tools = [todo_tool()]
+        let t = claude_run(r#"
+url=$(sed 's/.*"url":"\([^"]*\)".*/\1/' "$servers"); token=$(sed 's/.*"Authorization":"\([^"]*\)".*/\1/' "$servers")
+ask c1 mcp__cowork__todoWrite '{"a":1}'; hear
+put '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"c1","name":"mcp__cowork__todoWrite","input":{"a":1}}]}}'
+curl -s -m 10 "$url" -H "Authorization: $token" -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"todoWrite","arguments":{"a":1}}}' > "$log/answer"
+put '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":"ok"}]}}'
+finish
+"#, request, .None, [])?
+        assert t.error() == "" && t.sent == ["call todoWrite", "with {\"a\":1}"]
+        assert t.file("answer").contains("todoWrite got {\\\"a\\\":1}")
+        assert t.heard(0)?[2].encode().contains("\"behavior\":\"allow\"")
+    }
+}
+
+test "what Claude Code asks" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = claude_request()
+        request.allowed_tools = .Some(["bash", "write", "read", "AskUserQuestion"])
+        let t = claude_run(r#"
+put '{"type":"control_request","request_id":"q0","request":{"subtype":"mcp_message"}}'; hear
+ask c1 Bash '{"command":"ls"}'; hear
+ask c2 Glob '{}'; hear
+ask c3 AskUserQuestion '{"questions":[{"question":"Which color?"}]}'; hear
+ask c4 AskUserQuestion '{"questions":[{"question":"Which size?"}]}'; hear
+ask c5 Write '{"file_path":"a"}'; hear
+ask c6 Read '{"file_path":"a"}'
+sleep 0.2; : > "$log/changed"
+put '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c5","content":"ok"}]}}'
+hear
+finish
+"#, request, .None, [])?
+        assert t.error() == ""
+        let replies: Vec<str> = []
+        for line in t.heard(0)?[2..] {
+            let r = line.get("response") ?? .Null
+            let answer = loose.value_at(r, "response") ?? .Null
+            replies.push("${loose.string_at(r, "request_id") ?? ""} ${loose.string_at(answer, "behavior") ?? "error"} ${(loose.value_at(answer, "updatedInput") ?? .Null).encode()} ${loose.string_at(answer, "message") ?? ""}")
+        }
+        assert replies == [
+            "q0 error null ", "c1 deny null Tool execution denied by Cowork approval policy.", "c2 deny null Tool 'Glob' is not allowed by this session's tool policy.",
+            "c3 allow {\"questions\":[{\"question\":\"Which color?\"}],\"answers\":{\"Which color?\":\"Blue\"}} ", "c4 deny null The user did not answer the questions.",
+            "c5 allow {\"file_path\":\"a\"} ",
+            // It had to wait until the file was written.
+            "c6 allow {\"file_path\":\"a\"} ",
+        ]
+    }
+}
+
+/// A request that goes on from a turn in session `s-1`.
+priv fn next_claude_request() -> inference.StepRequest needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad, std.Malformed } {
+    let request = claude_request()
+    let first = claude_run("say m1 Hello; finish", request, .None, [])?
+    let .Ok(r) = first.result else { fail std.Malformed { at: 0 } }
+    request.messages.push(r.message.clone())
+    request.messages.push(a_message(.User, .Text { text: "More" }))
+    request.continuation = r.continuation.clone()
+    request
+}
+
+test "a turn goes on with the last session" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = next_claude_request()?
+        let t = claude_run("say m2 $$resume; finish", request, .None, [])?
+        assert t.error() == "" && t.sent[0] == "text s-1"
+        assert !t.file("heard0").contains("Hello") && t.file("heard0").contains("More")
+
+        // Claude Code no longer has it, and says so in one of two ways.
+        for gone in [
+            "echo 'No conversation found with session ID: s-1' >&2; exit 1",
+            "put '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"No conversation found with session ID: s-1\"]}'; exit 1",
+        ] {
+            let again = claude_run("if [ -n \"$$resume\" ]; then ${gone}; fi; say m2 New; finish", request, .None, [])?
+            assert again.error() == "" && again.sent == ["text New", "all New"]
+            assert !again.file("heard0").contains("Hello") && again.file("heard1").contains("Assistant: Hello")
+            assert !again.file("args1").contains("--resume") && !again.files.contains("args2")
+        }
+        // Another error isn't about the session.
+        let other = claude_run("put '{\"type\":\"result\",\"is_error\":true,\"result\":\"Credit balance is too low\"}'", request, .None, [])?
+        assert other.error() == "Credit balance is too low" && !other.files.contains("args1")
+    }
+}
+
+test "a turn that fails" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let quiet = claude_run("echo 'no licence' >&2; exit 3", claude_request(), .None, [])?
+        assert quiet.error() == "Claude Code ended before it was done. It said: no licence" && !quiet.files.contains("args1")
+        let cut = claude_run("say m1 Half", claude_request(), .None, [])?
+        assert cut.error() == "Claude Code ended before it was done." && cut.sent == ["text Half", "all Half"]
+
+        // Claude Code has tried again already.
+        let busy = claude_run(
+            "put '{\"type\":\"assistant\",\"error\":\"overloaded\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"API Error: 529\"}]}}'\nput '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"API Error: 529\",\"api_error_status\":529}'",
+            claude_request(), .None, [],
+        )?
+        assert busy.error() == "API Error: 529" && busy.sent.is_empty() && !busy.files.contains("args1")
+        assert busy.result is .Err(e) && e.status == .Some(529)
+        for t in [quiet, cut, busy] { assert t.left.is_empty() }
+
+        let nowhere = claude_request()
+        nowhere.options.insert("cwd", loose.text("/nowhere/at/all"))
+        assert claude_run("", nowhere, .None, [])?.error() == "Working directory `/nowhere/at/all` does not exist or is not a directory."
+        nowhere.options.insert("cwd", loose.list([]))
+        assert claude_run("", nowhere, .None, [])?.error() == "Working directory must be a path, got `[]`."
+        let silent = claude_request()
+        silent.messages = []
+        assert claude_run("", silent, .None, [])?.error() == "Claude SDK runtime requires a user message."
+        let far = claude_request()
+        far.base_url = .Some("http://api.example")
+        let refused = claude_run("", far, .None, [])?
+        assert refused.error() != "" && !refused.error().contains(KEY) && refused.files.is_empty()
+        assert error_of(outcome_of(.ClaudeSdk, .Some(KEY), [])?) == "Claude Code isn't installed."
+    }
+}
+
+test "a turn that is stopped" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        // It has asked something, and something it started is still running.
+        let t = claude_run(r#"
+sleep 60 & echo $! > "$log/child"
+say m1 Half
+ask c1 Write '{}'; hear
+ask c2 Read '{}'
+: > "$log/stop"
+hear
+echo saved > "$log/saved"
+"#, claude_request(), .None, [])?
+        assert t.result is .Err(e) && e.kind is .Aborted
+        assert t.sent == ["text Half", "all Half"]
+        assert t.heard(0)?[3].encode() == "{\"type\":\"control_request\",\"request_id\":\"cowork-interrupt\",\"request\":{\"subtype\":\"interrupt\"}}"
+        assert t.file("saved") == "saved\n" && t.left.is_empty()
+        let child = std.num.parse_u64(t.file("child").trim())?
+        let is_gone = false
+        for _ in 0..100 {
+            is_gone = (try std.sys.Process.kill(child, 0)) is .Err(_)
+            if is_gone { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert is_gone
+    }
+}

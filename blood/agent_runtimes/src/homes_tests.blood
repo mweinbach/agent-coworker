@@ -13,17 +13,21 @@ test "each program gets a home and a login of its own" {
             ("PATH", "/bin"), ("ANTHROPIC_API_KEY", "secret"), ("CLAUDE_CONFIG_DIR", "/me/.claude"), ("CODEX_HOME", "/me/.codex"), ("AGY_X", "1"), ("GOOGLE_API_KEY", "secret"),
             ("no_proxy", "a.example"), ("COWORK_ANTIGRAVITY_ADC", "yes"),
         ])?
-        let claude = claude_env(home, ours, .Some(login()), "/work")?
+        let claude = claude_env(home, ours, ClaudeOptions { proxy: .Some(login()) }, "/work")?
         assert claude.get("CLAUDE_CONFIG_DIR") == .Some(claude_home(home)) && claude.get("ANTHROPIC_API_KEY") == .Some("placeholder")
         assert claude.get("ANTHROPIC_BASE_URL") == .Some("http://127.0.0.1:9") && claude.get("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST") == .Some("1")
         assert claude.get("NO_PROXY") == .Some("a.example,127.0.0.1,localhost,::1") && claude.get("no_proxy") == claude.get("NO_PROXY")
         assert claude.get("DISABLE_AUTOUPDATER") == .Some("1") && claude.get("PATH") == .Some("/bin") && claude.get("CODEX_HOME") == .Some("/me/.codex")
         let with_token = login()
         with_token.is_login_token = true
-        let token = claude_env(home, ours, .Some(with_token), "/work")?
+        let token = claude_env(home, ours, ClaudeOptions { proxy: .Some(with_token) }, "/work")?
         assert token.get("CLAUDE_CODE_OAUTH_TOKEN") == .Some("placeholder") && token.get("ANTHROPIC_API_KEY").is_none()
-        let bare = claude_env(home, ours, .None, "/work")?
-        assert bare.get("ANTHROPIC_API_KEY").is_none() && bare.get("ANTHROPIC_BASE_URL").is_none() && bare.get("NO_PROXY").is_none()
+        let bare = claude_env(home, ours, ClaudeOptions {}, "/work")?
+        assert bare.get("ANTHROPIC_API_KEY").is_none() && bare.get("ANTHROPIC_BASE_URL").is_none() && bare.get("NO_PROXY") == claude.get("NO_PROXY")
+        let usual = claude_env(home, ours, ClaudeOptions { own: .Some(ClaudeLogin {}) }, "/work")?
+        assert usual.get("CLAUDE_CONFIG_DIR").is_none() && usual.get("ANTHROPIC_API_KEY").is_none()
+        let elsewhere = claude_env(home, ours, ClaudeOptions { own: .Some(ClaudeLogin { profile: .Some("/me/work") }), never_thinks: true }, "/work")?
+        assert elsewhere.get("CLAUDE_CONFIG_DIR") == .Some("/me/work") && elsewhere.get("MAX_THINKING_TOKENS") == .Some("0")
         let codex = codex_env(home, ours, "/work")?
         assert codex.get("CODEX_HOME") == .Some(codex_home(home)) && codex.get("ANTHROPIC_API_KEY").is_none()
         let agy = antigravity_env(home, ours, .Some(login()), "/work")?

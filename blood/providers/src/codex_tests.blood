@@ -472,7 +472,7 @@ test "how to start Codex" {
         defer dir.close() ?? ()
         let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("COWORK_CODEX_APP_SERVER_BIN", "/bin/sh")])?
         let found = provide { model_http.SystemTls, model_http.KeptConnections } {
-            Programs.ready(.CodexCli, agent_runtimes.Setup.of_host(dir.path(), env)?, env, [], mut agent_runtimes.KnownVersions.none(), "1", "/")?
+            Programs.ready(.CodexCli, agent_runtimes.Setup.of_host(dir.path(), env)?, env, [], mut agent_runtimes.KnownVersions.none(), "1", "/", .None)?
         }
         let .Some(codex) = found.codex else { assert found.codex.is_some(); return }
         assert codex.command == "/bin/sh" && codex.args.is_empty() && codex.setup.rights.is_none()

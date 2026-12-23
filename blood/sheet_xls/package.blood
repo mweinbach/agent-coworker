@@ -1,0 +1,23 @@
+/// `sheet_xls`: reads .xls workbooks of Excel 5 to 2003, and makes new workbooks of them.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_xls"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "code_pages" }
+        Dep { name: "office_files" }
+        Dep { name: "vba_projects" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "sheet_older" }
+        Dep { name: "slide_older" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

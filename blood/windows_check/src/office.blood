@@ -32,4 +32,6 @@ priv fn check_office() {
     check_doc_odt()
     check_sheet_files()
     check_sheet_layout()
+    check_sheet_xls()
+    check_sheet_ods()
 }

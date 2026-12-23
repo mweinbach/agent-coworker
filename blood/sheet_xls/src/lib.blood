@@ -1,0 +1,5 @@
+/// `sheet_xls`: reads .xls workbooks of Excel 5 to 2003, and makes new workbooks of them.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_xls

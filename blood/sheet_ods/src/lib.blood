@@ -1,0 +1,5 @@
+/// `sheet_ods`: reads OpenDocument spreadsheets, and makes new workbooks of them.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_ods

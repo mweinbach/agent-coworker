@@ -71,6 +71,8 @@ Workspace {
         "doc_odt",
         "sheet_files",
         "sheet_layout",
+        "sheet_xls",
+        "sheet_ods",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

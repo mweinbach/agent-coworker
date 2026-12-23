@@ -1,0 +1,21 @@
+/// `sheet_older`: what the older formats of workbooks have in common, which become an .xlsx, and .xlsb.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_older"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+        Dep { name: "code_pages" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_formulas" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "vba_projects" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,18 @@
+/// `sheet_pivots`: pivot tables: what a file says about them, and the work of filling them again.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_pivots"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "office_files" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_formulas" }
+        Dep { name: "sheet_parts" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,5 @@
+/// `sheet_older`: what the older formats of workbooks have in common, which become an .xlsx, and .xlsb.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_older

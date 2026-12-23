@@ -1,0 +1,44 @@
+namespace sheet_parts
+
+test "numbers are written as files store them" {
+    let cases = [
+        (1.0f64, "1"), (0.1, "0.1"), (1e15, "1000000000000000"), (1e16, "1E16"), (1.5e16, "1.5E16"), (1.5e-7, "1.5E-7"), (1e-5, "0.00001")
+        (-1.25e-5, "-0.0000125"), (0.00012, "0.00012"), (123456.789, "123456.789"), (1.7976931348623157e308, "1.7976931348623157E308"), (5e-324, "5E-324"), (-2.5e-9, "-2.5E-9"), (0.0, "0")
+        (9007199254740992.0, "9007199254740992")
+    ]
+    for (value, wanted) in cases { assert format_number(value) == wanted }
+}
+
+test "codes of characters are kept apart from text" {
+    assert unescape_text("a_x000D_b_x0041__x00") == "a\rbA_x00"
+    assert unescape_text("_xD800_") == "_xD800_"
+    assert escape_text("a_x000D_b_xy") == "a_x005F_x000D_b_xy"
+    for text in ["", "_", "_x", "_x12", "é_x00e9_é", "_x005F_x000D_", "__x0041__"] { assert unescape_text(escape_text(text)) == text }
+}
+
+test "ranges are taken apart" {
+    assert split_range(" 'It''s'!A1:B2 ")? == RangeText { sheet: .Some("It's"), cells: "A1:B2" }
+    assert split_range("A1")? == RangeText { sheet: .None, cells: "A1" }
+    let none = try split_range("!A1")
+    assert none is .Err(_)
+    assert full_name("My data", sheet_model.Area.new(0, 0, 1, 1)) == "'My data'!A1:B2"
+}
+
+test "text elements keep spaces" {
+    let x = office_files.Xml.parse("<s/>", .Sheet)?
+    let root = x.root()
+    let plain = text_element(mut x, "t", "a<b")
+    x.append(root, plain)
+    let spaced = text_element(mut x, "t", " a")
+    x.append(root, spaced)
+    assert x.outer(root) == "<s><t>a&lt;b</t><t xml:space=\"preserve\"> a</t></s>"
+}
+
+test "colors get lighter and darker" {
+    let blue = drawing.Color.rgb(0x44, 0x72, 0xC4)
+    assert tint(blue, 0.0) == blue
+    assert to_hex(tint(blue, 1.0)) == "#FFFFFF"
+    assert to_hex(tint(blue, -1.0)) == "#000000"
+    assert to_hex(tint(blue, 0.4)) == "#8FAADC"
+    assert to_hex(drawing.Color.rgb(1, 160, 15)) == "#01A00F"
+}

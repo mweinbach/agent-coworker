@@ -1,0 +1,14 @@
+/// `sheet_parts`: the parts of a workbook beside its cells, and workbooks as text.
+///
+/// - Styles, colors, charts, shapes, notes, filters and protection, as files write them.
+/// - Workbooks as text for models, and as CSV.
+/// - Small things that everybody who reads or writes a workbook needs: [[format_number]], [[escape_text]], [[split_range]],
+///   [[tint]] and [[theme_xml]].
+///
+/// Different from Rust on purpose:
+/// - A color with a character that is no digit has no value. Rust reads `+1` as a digit pair.
+namespace sheet_parts
+
+/// What went wrong, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }

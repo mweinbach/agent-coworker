@@ -27,6 +27,9 @@ Package {
         Dep { name: "slide_older" }
         Dep { name: "drawing_text" }
         Dep { name: "drawing_pictures" }
+        Dep { name: "sheet_parts" }
+        Dep { name: "sheet_pivots" }
+        Dep { name: "sheet_older" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

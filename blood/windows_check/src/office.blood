@@ -20,4 +20,7 @@ priv fn check_office() {
     check_slide_older()
     check_drawing_text()
     check_drawing_pictures()
+    check_sheet_parts()
+    check_sheet_pivots()
+    check_sheet_older()
 }

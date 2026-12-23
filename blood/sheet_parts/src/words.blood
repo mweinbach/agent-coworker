@@ -1,0 +1,112 @@
+/// Numbers, texts and ranges as files write them.
+namespace sheet_parts
+
+/// A number as files store it: the shortest text that reads back the same.
+pub fn format_number(value: f64) -> str {
+    let shown = "$value"
+    let at = shown.find("e") catch { NotFound { .. } => {
+        return if shown.ends_with(".0") { shown[0..shown.len() - 2].clone() } else { shown }
+    } }
+    let size = std.f64.abs(value)
+    if size < 1e-5 || size >= 1e16 {
+        let digits = if shown[0..at].ends_with(".0") { shown[0..at - 2] } else { shown[0..at] }
+        return "${digits}E${shown[at + 1..shown.len()]}"
+    }
+    // Only small numbers get here, whose digits all stand after the point.
+    let zeros = (std.num.parse_u64(shown[at + 2..shown.len()]) catch { std.Malformed { .. } => return shown, std.Overflow { .. } => return shown }) - 1
+    let out = if value < 0.0 { "-0." } else { "0." }
+    for _ in 0..zeros { out.push("0") }
+    for i in 0..at {
+        if shown.byte(i) >= '0' && shown.byte(i) <= '9' { out.push(shown[i..i + 1]) }
+    }
+    out
+}
+
+/// The character that `_x000D_` stands for, when such a code is at this place.
+fn code_at(text: str, at: u64) -> Option<u32> {
+    let b: [u8] = text
+    if at + 7 > b.len() || b[at] != '_' || b[at + 1] != 'x' || b[at + 6] != '_' { return .None }
+    let code: u32 = 0
+    for i in at + 2..at + 6 { code = code << 4 | (std.enc.hex_nibble(b[i]) ?? return .None).to_u32() }
+    .Some(code)
+}
+
+/// Text as files store it. What looks like the code of a control character gets a code itself.
+pub fn escape_text(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != '_' || code_at(text, i).is_none() { continue }
+        out.push(text[from..i])
+        out.push("_x005F")
+        from = i
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Turns `_x000D_` and its like back into the characters XML cannot hold.
+pub fn unescape_text(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let code: Option<u32> = if text.byte(i) == '_' { code_at(text, i) } else { .None }
+        // Half of a pair is no character.
+        if code is .Some(c) && (c < 0xD800 || c > 0xDFFF) {
+            out.push(text[from..i])
+            out.push_scalar(c)
+            i += 7
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// A `t` or `v` element with a text. It keeps the spaces at the ends of the text.
+pub fn text_element(mut x: office_files.Xml, name: str, text: str) -> office_files.NodeId {
+    let made = x.element(name)
+    if text.trim().len() != text.len() || text.contains("\n") { x.set_attr(made, "xml:space", "preserve") }
+    let own = x.text_node(escape_text(text))
+    x.append(made, own)
+    made
+}
+
+/// A range with its sheet: `'My data'!A1:B2`.
+pub fn full_name(sheet: str, area: sheet_model.Area) -> str { "${sheet_formulas.quote_sheet(sheet)}!$area" }
+
+/// What a range says: the sheet, when it names one, and the cells.
+@derive(Eq, Show)
+pub struct RangeText { pub sheet: Option<str>, pub cells: str }
+
+/// Takes a range such as `'My data'!A1:B2` apart. Whether the cells are a range is for others to say.
+pub fn split_range(text: str) -> RangeText fails { Error } {
+    let range = text.trim()
+    let at = range.len()
+    while at > 0 && range.byte(at - 1) != '!' { at -= 1 }
+    if at == 0 { return RangeText { sheet: .None, cells: "$range" } }
+    let end = at - 1
+    let is_quoted = end >= 2 && range.byte(0) == '\'' && range.byte(end - 1) == '\''
+    let sheet = ""
+    if is_quoted {
+        let i: u64 = 1
+        let from: u64 = 1
+        while i < end - 1 {
+            // Two quotes stand for one.
+            if range.byte(i) == '\'' && range.byte(i + 1) == '\'' && i + 1 < end - 1 {
+                sheet.push(range[from..i])
+                i += 1
+                from = i
+            }
+            i += 1
+        }
+        sheet.push(range[from..end - 1])
+    } else {
+        sheet.push(range[0..end])
+    }
+    if sheet.is_empty() { fail Error { message: "\"$range\" has no sheet name before the exclamation mark." } }
+    RangeText { sheet: .Some(sheet), cells: "${range[at..range.len()]}" }
+}

@@ -1,0 +1,116 @@
+/// Colors as files write them, and the theme of a new workbook.
+namespace sheet_parts
+
+const DIGITS: str = "0123456789ABCDEF"
+
+/// A color in the form `#1F497D`.
+pub fn to_hex(color: drawing.Color) -> str {
+    let out = "#"
+    push_hex(mut out, color)
+    out
+}
+
+fn push_hex(mut out: str, color: drawing.Color) {
+    for part in [color.r, color.g, color.b] {
+        for digit in [part >> 4, part & 15] { out.push(DIGITS[digit.to_u64()..digit.to_u64() + 1]) }
+    }
+}
+
+/// Hue in degrees, the others from 0 to 1.
+@derive(Copy)
+struct Hsl { hue: f64, saturation: f64, light: f64 }
+
+fn to_hsl(color: drawing.Color) -> Hsl {
+    let r = color.r.to_f64() / 255.0
+    let g = color.g.to_f64() / 255.0
+    let b = color.b.to_f64() / 255.0
+    let max = std.f64.max(r, std.f64.max(g, b))
+    let min = std.f64.min(r, std.f64.min(g, b))
+    let light = (max + min) / 2.0
+    let spread = max - min
+    if spread == 0.0 { return Hsl { hue: 0.0, saturation: 0.0, light } }
+    let sixth = if max == r { std.f64.rem_euclid((g - b) / spread, 6.0) } else if max == g { (b - r) / spread + 2.0 } else { (r - g) / spread + 4.0 }
+    Hsl { hue: sixth * 60.0, saturation: spread / (1.0 - std.f64.abs(2.0 * light - 1.0)), light }
+}
+
+fn from_hsl(hsl: Hsl) -> drawing.Color {
+    let chroma = (1.0 - std.f64.abs(2.0 * hsl.light - 1.0)) * hsl.saturation
+    let sixth = hsl.hue / 60.0
+    let x = chroma * (1.0 - std.f64.abs(std.f64.rem_euclid(sixth, 2.0) - 1.0))
+    let base = hsl.light - chroma / 2.0
+    let (r, g, b): (f64, f64, f64) = if sixth < 1.0 {
+        (chroma, x, 0.0)
+    } else if sixth < 2.0 {
+        (x, chroma, 0.0)
+    } else if sixth < 3.0 {
+        (0.0, chroma, x)
+    } else if sixth < 4.0 {
+        (0.0, x, chroma)
+    } else if sixth < 5.0 {
+        (x, 0.0, chroma)
+    } else {
+        (chroma, 0.0, x)
+    }
+    drawing.Color.rgb(channel(r + base), channel(g + base), channel(b + base))
+}
+
+fn channel(part: f64) -> u8 { std.f64.clamp(std.f64.round(part * 255.0), 0.0, 255.0).to_u8() }
+
+/// Makes a color lighter above zero and darker below, as Excel's theme shades do.
+pub fn tint(color: drawing.Color, amount: f64) -> drawing.Color {
+    if amount == 0.0 || !drawing.is_finite(amount) { return color }
+    let hsl = to_hsl(color)
+    hsl.light = if amount < 0.0 { hsl.light * (1.0 + std.f64.max(amount, -1.0)) } else { hsl.light + (1.0 - hsl.light) * std.f64.min(amount, 1.0) }
+    from_hsl(hsl)
+}
+
+/// The colors and fonts of a new workbook.
+pub fn new_theme() -> sheet_model.Theme {
+    let theme = sheet_model.Theme.usual()
+    theme.colors = [
+        drawing.Color.rgb(255, 255, 255)
+        drawing.Color.rgb(0, 0, 0)
+        drawing.Color.rgb(0xE7, 0xE6, 0xE6)
+        drawing.Color.rgb(0x44, 0x54, 0x6A)
+        drawing.Color.rgb(0x44, 0x72, 0xC4)
+        drawing.Color.rgb(0xED, 0x7D, 0x31)
+        drawing.Color.rgb(0xA5, 0xA5, 0xA5)
+        drawing.Color.rgb(0xFF, 0xC0, 0x00)
+        drawing.Color.rgb(0x5B, 0x9B, 0xD5)
+        drawing.Color.rgb(0x70, 0xAD, 0x47)
+        drawing.Color.rgb(0x05, 0x63, 0xC1)
+        drawing.Color.rgb(0x95, 0x4F, 0x72)
+    ]
+    theme
+}
+
+/// The names of the colors in the order of the file.
+const THEME_COLORS: [str; 12] = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"]
+/// Where [[sheet_model.Theme]] has them.
+const THEME_PLACES: [u64; 12] = [1, 0, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11]
+
+/// The part `theme1.xml` with these colors and fonts.
+pub fn theme_xml(theme: sheet_model.Theme) -> str {
+    let out = "${office_files.XML_START}<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"Office Theme\"><a:themeElements><a:clrScheme name=\"Office\">"
+    for i in 0..THEME_COLORS.len() {
+        out.push("<a:${THEME_COLORS[i]}><a:srgbClr val=\"")
+        push_hex(mut out, theme.colors[THEME_PLACES[i]])
+        out.push("\"/></a:${THEME_COLORS[i]}>")
+    }
+    out.push("</a:clrScheme><a:fontScheme name=\"Office\"><a:majorFont>")
+    push_theme_font(mut out, theme.major_font)
+    out.push("</a:majorFont><a:minorFont>")
+    push_theme_font(mut out, theme.minor_font)
+    out.push("</a:minorFont></a:fontScheme><a:fmtScheme name=\"Office\">")
+    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+    let effect = "<a:effectStyle><a:effectLst/></a:effectStyle>"
+    out.push("<a:fillStyleLst>$fill$fill$fill</a:fillStyleLst><a:lnStyleLst>")
+    for width in ["6350", "12700", "19050"] { out.push("<a:ln w=\"$width\">$fill</a:ln>") }
+    out.push("</a:lnStyleLst><a:effectStyleLst>$effect$effect$effect</a:effectStyleLst>")
+    out.push("<a:bgFillStyleLst>$fill$fill$fill</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>")
+    out
+}
+
+fn push_theme_font(mut out: str, name: str) {
+    out.push("<a:latin typeface=\"${office_files.escape_attribute(name, .Sheet)}\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/>")
+}

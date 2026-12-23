@@ -1,0 +1,4 @@
+namespace windows_check
+
+/// The biggest entry points of `sheet_pivots`, so that they are compiled.
+fn check_sheet_pivots() {}

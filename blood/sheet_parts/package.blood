@@ -1,0 +1,19 @@
+/// `sheet_parts`: the parts of a workbook beside its cells: styles, colors, charts, shapes, notes, filters and protection, and workbooks as text and CSV.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_parts"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "office_files" }
+        Dep { name: "code_pages" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_formulas" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

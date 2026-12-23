@@ -1,0 +1,5 @@
+/// `sheet_pivots`: pivot tables: what a file says about them, and the work of filling them again.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_pivots

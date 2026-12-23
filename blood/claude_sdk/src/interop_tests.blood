@@ -68,8 +68,8 @@ test "what the user says is the same" {
     provide { std.sys.Host } {
         for c in cases("contents")? {
             let messages = [wire.decode<inference.Message>(m)? for m in loose.items_of(interop.get(c, "messages"))]
-            check_same(c.encode(), loose.list(whole_content(messages)), interop.get(c, "whole"))
-            check_same(c.encode(), loose.list(new_content(messages)), interop.get(c, "new"))
+            check_same(c.encode(), loose.list(whole_content(as_rust_sees(messages))), interop.get(c, "whole"))
+            check_same(c.encode(), loose.list(new_content(as_rust_sees(messages))), interop.get(c, "new"))
         }
     }
 }
@@ -148,4 +148,11 @@ test "turns are read the same" {
             }
         }
     }
+}
+
+/// Rust drops all attachments but pictures that are in the message.
+priv fn as_rust_sees(messages: Vec<inference.Message>) -> Vec<inference.Message> {
+    let out = messages.clone()
+    for i in 0..out.len() { out[i].content = [b.clone() for b in messages[i].content if !(b is .Media { .. }) || b is .Media { kind: .Image, source: .Base64 { .. }, .. }] }
+    out
 }

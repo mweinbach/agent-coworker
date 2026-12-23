@@ -95,7 +95,8 @@ pub fn Choices.choose_effort(c: Choices, session: str, effort: str) -> Option<Ch
     set(session, id, offer.now, level)
 }
 
-/// In this mode Antigravity asks before it changes something, unless the user's own settings for it allow that.
+/// In this mode Antigravity asks before it runs a command. It would still edit files in the project, and do what the user's
+/// own settings allow. So it also gets a hook, from `agent_runtimes.prepare_antigravity_rules`.
 priv const ASKS: str = "default"
 
 /// Chooses the mode that asks. None if the session is in it already or has no modes.
@@ -119,14 +120,4 @@ priv fn set(session: str, option: str, now: Option<str>, value: str) -> Option<C
         method: "session/set_config_option",
         params: loose.object([("sessionId", loose.text(session)), ("configId", loose.text(option)), ("value", loose.text(value))]),
     })
-}
-
-/// Turns all tools off.
-pub fn no_tools(session: str) -> Change {
-    Change {
-        method: "session/set_config_option",
-        params: loose.object([
-            ("sessionId", loose.text(session)), ("configId", loose.text("tools_enabled")), ("type", loose.text("boolean")), ("value", loose.flag(false)),
-        ]),
-    }
 }

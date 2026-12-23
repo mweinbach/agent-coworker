@@ -86,7 +86,7 @@ priv fn user_blocks(content: [inference.ContentBlock]) -> Vec<std.json.Value> {
 }
 
 /// A picture or a PDF. None for anything else, and for a file on this machine.
-priv fn media_block(kind: inference.MediaKind, source: inference.MediaSource) -> Option<std.json.Value> {
+pub fn media_block(kind: inference.MediaKind, source: inference.MediaSource) -> Option<std.json.Value> {
     let name = match kind { .Image => "image", .Document => "document", _ => return .None }
     let from = match source {
         .Base64 { mime_type, data } => loose.object([("type", loose.text("base64")), ("media_type", loose.text(mime_type)), ("data", loose.text(data))])

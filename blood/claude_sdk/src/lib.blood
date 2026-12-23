@@ -28,5 +28,7 @@
 /// - What a turn has used is only read from the result, which has it. Rust can also take it from Claude's last
 ///   message.
 /// - A question whose `input` is null is allowed with an empty one, not with null.
+/// - PDFs and pictures at an address reach Claude. For other attachments the message says what is missing, and where it is
+///   if we know. Rust drops all of these without a word.
 /// - A call without an ID that is refused for something else too says the other thing.
 namespace claude_sdk

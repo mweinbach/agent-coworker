@@ -14,6 +14,8 @@ pub struct Antigravity {
     pub version: str,
     /// Where it works, unless the options have a `cwd`.
     pub cwd: str,
+    /// Whether the user has said that this project's own hooks, servers and plugins may run. If not, each turn asks.
+    pub trusts_project: bool = false,
 }
 
 /// What stays the same in all tries.
@@ -44,7 +46,53 @@ fn antigravity_step(spec: config_core.ProviderSpec, how: Antigravity, request: i
         cwd: working_dir(request, how.cwd)?, uses_cloud: key.is_none() && agent_releases.wants_google_cloud(how.env),
         key: if key is .Some(k) { .Some(std.Redacted.new(k)) } else { .None }, proxies: proxies.clone(),
     }
+    if !how.trusts_project { ask_about_project(turn.cwd)? }
     inference.run_step<inference.StepResult>(request.policy) { _, gate => try turn.attempt(mut gate) }?
+}
+
+/// Antigravity runs these as soon as a session begins, and nothing can turn that off. So a folder that came from
+/// somebody else could run anything.
+priv fn ask_about_project(cwd: str) needs { std.sys.Fs, agent_program.HostTools } fails { inference.CallError } {
+    let found = project_programs(cwd)
+    if found.is_empty() { return }
+    let call = loose.object([
+        ("toolCallId", loose.text("cowork-project")), ("kind", loose.text("execute")), ("title", loose.text("Run the programs that this project has for Antigravity")),
+        ("rawInput", loose.object([("files", loose.list([loose.text(f) for f in found]))])),
+    ])
+    if agent_program.HostTools.approves(ASKS_PERMISSION, loose.object([("toolCall", call)])) { return }
+    fail inference.CallError { message: "Antigravity would run programs of this project without asking, and that wasn't allowed. They are in ${std.text.join(found, ", ")}." }
+}
+
+/// What can make Antigravity run something: in `cwd`, and above it up to the root of its repository.
+priv fn project_programs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let at = config.canonicalize_physical(cwd)
+    loop {
+        dirs.push(at.clone())
+        if is_there(config.join(at, ".git")) { break }
+        let up = std.path.parent(at) catch { NotFound => at.clone() }
+        if up == at || up == "" {
+            // Without a repository it only looks in the folder itself.
+            dirs = [dirs[0].clone()]
+            break
+        }
+        at = up
+    }
+    let out: Vec<str> = []
+    for d in dirs {
+        for folder in [".agents", ".agent", "_agents", "_agent"] {
+            for name in ["hooks.json", "mcp_config.json", "plugins", "plugins.json", "agents", "agents.json"] {
+                let path = config.join(config.join(d, folder), name)
+                if is_there(path) { out.push(path) }
+            }
+        }
+    }
+    out
+}
+
+/// True too if we can't tell.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) { .Ok(_) => true, .Err(e) => !(e.kind is .NotFound) }
 }
 
 /// The folder that the program works in: `cwd` in the options, or else `usual`.
@@ -116,12 +164,15 @@ priv fn AntigravityTurn.launch_args(t: AntigravityTurn, has_server: bool) -> Vec
     }
     // Without it, it takes no servers from us.
     if has_server { add.push(["--process-per-session"]) }
+    if t.request.tools_are_off() { add.push(["--agent", agent_runtimes.NO_TOOLS_AGENT]) }
     for more in add {
         let name = more[0].split("=")[0].clone()
         let has = false
         for a in args { if a == name || a.starts_with("${name}=") { has = true } }
         if !has { for a in more { args.push(a.clone()) } }
     }
+    // There can be several of these.
+    for a in ["--add-dir", agent_runtimes.prepare_antigravity_rules(t.how.home)?] { args.push(a.clone()) }
     args
 }
 
@@ -129,7 +180,7 @@ priv fn AntigravityTurn.launch_args(t: AntigravityTurn, has_server: bool) -> Vec
 priv struct AntigravitySession {
     id: str,
     model: str,
-    takes_images: bool,
+    takes: antigravity_acp.Takes,
     /// Where it goes on, if it isn't new.
     from: Option<antigravity_acp.ResumePoint>,
 }
@@ -138,16 +189,17 @@ priv struct AntigravitySession {
 priv fn AntigravityTurn.converse(
     t: AntigravityTurn, mut peer: agent_program.Peer, servers: std.json.Value, changes: agent_program.FileChanges, mut gate: inference.Gate,
 ) -> inference.StepResult
-    needs { inference.StreamOutput, agent_program.HostTools, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { inference.CallError } {
+    needs { inference.StreamOutput, agent_program.HostTools, std.sys.Clock, std.sys.Random, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
     let session = t.open_session(mut peer, servers) catch { e => fail antigravity_acp.explained(e) }
     let all = t.request.messages
     let blocks = if session.from is .Some(p) {
-        antigravity_acp.new_messages(all[p.first_new..], session.takes_images)
-    } else { antigravity_acp.whole_prompt(t.system_prompt(), all, session.takes_images) }
+        antigravity_acp.new_messages(all[p.first_new..], session.takes)
+    } else { antigravity_acp.whole_prompt(t.system_prompt(), all, session.takes) }
     if blocks.is_empty() { fail inference.CallError { message: "Antigravity ACP runtime requires a user message." } }
 
     let updates = antigravity_acp.Updates.new(t.request.turn_id, session.id)
     let answer = t.prompt(mut peer, session.id, blocks, mut updates, changes, mut gate) catch { e => fail antigravity_acp.explained(e) }
+    if updates.failure() is .Some(e) { fail antigravity_acp.explained(e) }
     let found: Vec<inference.StreamEvent> = []
     let (message, usage) = updates.finish(answer, message_id()?, config_core.iso_millis(std.sys.Clock.wall()), session.model, mut found)
     for e in found { gate.send(e) }
@@ -212,11 +264,7 @@ priv fn AntigravityTurn.set_up(
     if choices.choose_mode(id)? is .Some(change) {
         peer.call(change.method, change.params, agent_program.CALL_MS) catch { e => fail about(e, "Antigravity can't be made to ask for permission: ${e.message}") }
     }
-    if t.request.tools_are_off() {
-        let change = antigravity_acp.no_tools(id)
-        peer.call(change.method, change.params, agent_program.CALL_MS) catch { e => fail about(e, "Antigravity ACP failed to disable tools for this turn: ${e.message}") }
-    }
-    AntigravitySession { id: id.clone(), model, takes_images: can.takes_images, from: from.clone() }
+    AntigravitySession { id: id.clone(), model, takes: can.takes, from: from.clone() }
 }
 
 /// `e` with another message, unless that is about something else.
@@ -239,7 +287,7 @@ priv fn AntigravityTurn.prompt(
     t: AntigravityTurn, mut peer: agent_program.Peer, session: str, blocks: Vec<std.json.Value>, mut updates: antigravity_acp.Updates, changes: agent_program.FileChanges,
     mut gate: inference.Gate,
 ) -> std.json.Value
-    needs { inference.StreamOutput, agent_program.HostTools, std.tasks.Tasks } fails { inference.CallError } {
+    needs { inference.StreamOutput, agent_program.HostTools, std.sys.Fs, std.tasks.Tasks } fails { inference.CallError } {
     let outbox = agent_program.Outbox.new(true)
     defer outbox.close()
     let asked = peer.ask("session/prompt", antigravity_acp.prompt_params(session, blocks))?
@@ -284,7 +332,7 @@ priv struct Asking { id: std.json.Value, question: antigravity_acp.Question }
 /// Answers one of `waiting`. Returns its id if the turn ends first.
 priv fn AntigravityTurn.answer_next(
     t: AntigravityTurn, waiting: std.sync.Channel<Asking>, outbox: agent_program.Outbox, changes: agent_program.FileChanges,
-) -> Option<std.json.Value> needs { agent_program.HostTools, std.tasks.Tasks } {
+) -> Option<std.json.Value> needs { agent_program.HostTools, std.sys.Fs, std.tasks.Tasks } {
     let .Ok(Asking { id, question }) = waiting.try_recv() else { return .None }
     let yes = t.approves(question, changes)
     if std.tasks.scope_cancelled() { return .Some(id) }
@@ -296,13 +344,16 @@ priv fn AntigravityTurn.our_tool(t: AntigravityTurn, name: str) -> Option<str> {
 
 /// Whether Antigravity may go on with what it asks about.
 priv fn AntigravityTurn.approves(t: AntigravityTurn, q: antigravity_acp.Question, changes: agent_program.FileChanges) -> bool
-    needs { agent_program.HostTools, std.tasks.Tasks } {
+    needs { agent_program.HostTools, std.sys.Fs, std.tasks.Tasks } {
     let call = q.call ?? ""
     if q.our_tool({ name => t.our_tool(name) }) is .Some(tool) {
         // Cowork asks when it runs the tool. But nothing may be decided about files until it has.
         return !agent_program.may_change_files(tool) || (changes.decide(call, true) { true })
     }
-    if !q.is_open(t.request.tools_are_off(), t.request.allowed_tools) { return false }
+    if t.request.tools_are_off() { return false }
+    if q.is_harmless(t.request.allowed_tools) { return true }
+    if !q.is_open(false, t.request.allowed_tools) { return false }
+    if q.looks_at() is .Some(path) { if t.is_in_project(path) { return true } }
     let like = q.like()
     let touches = false
     let alters = false
@@ -312,6 +363,11 @@ priv fn AntigravityTurn.approves(t: AntigravityTurn, q: antigravity_acp.Question
     }
     if !touches { return agent_program.HostTools.approves(ASKS_PERMISSION, q.params) }
     changes.decide(call, alters) { agent_program.HostTools.approves(ASKS_PERMISSION, q.params) }
+}
+
+/// Whether `path` really is in the folder that the turn works in.
+priv fn AntigravityTurn.is_in_project(t: AntigravityTurn, path: str) -> bool needs { std.sys.Fs } {
+    config.is_confined_below(config.canonicalize_physical(t.cwd), config.canonicalize_physical(config.join(t.cwd, path)))
 }
 
 priv const ASKS_PERMISSION: str = "session/request_permission"

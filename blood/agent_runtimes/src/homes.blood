@@ -100,6 +100,42 @@ pub fn prepare_gemini_dir(home: str, with_key: bool) -> str needs { std.sys.Fs }
     dir
 }
 
+/// The agent for `agy acp --agent` that has no tools. It comes with [[prepare_antigravity_rules]].
+pub const NO_TOOLS_AGENT: str = "cowork-answers"
+
+/// Creates the folder for `agy --add-dir` and returns it. The hook in it makes Antigravity ask before it uses any tool.
+/// Otherwise it edits files in the project on its own, and does what the user's settings for it allow. `agy acp` has no
+/// option for either.
+pub fn prepare_antigravity_rules(home: str) -> str needs { std.sys.Fs } fails { inference.CallError } {
+    let dir = config.join(antigravity_home(home), "rules")
+    // The hook runs in its own folder. A file needs no quotes, which every shell has its own rules for.
+    let print = if std.os.target() is .Windows { "type ask.json" } else { "cat ask.json" }
+    let hook = loose.object([("matcher", loose.text("*")), ("hooks", loose.list([loose.object([("type", loose.text("command")), ("command", loose.text(print))])]))])
+    let files = [
+        (".agents/ask.json", loose.object([("decision", loose.text("force_ask"))]).encode()),
+        (".agents/hooks.json", loose.object([("cowork", loose.object([("PreToolUse", loose.list([hook]))]))]).encode()),
+        (".agents/agents/${NO_TOOLS_AGENT}.md", NO_TOOLS_TEXT.replace("NAME", NO_TOOLS_AGENT)),
+    ]
+    create_home(antigravity_home(home))?
+    for sub in [dir.clone(), config.join(dir, ".agents"), config.join(dir, ".agents/agents")] { create_home(sub)? }
+    for (name, text) in files {
+        let path = config.join(dir, name)
+        config.write_text_atomic(path, text, .Some(config.PRIVATE_FILE_MODE)) catch { e => fail file_failure("Failed to write ${path}", e) }
+    }
+    dir
+}
+
+priv const NO_TOOLS_TEXT: str = """
+    ---
+    name: NAME
+    description: Answers without tools.
+    subagent: false
+    excludeDefaultComponents: true
+    tools: []
+    ---
+    Answer from what you are given. You have no tools.
+    """
+
 /// Empty if there are none that anybody could read.
 priv fn read_settings(path: str) -> Map<str, std.json.Value> needs { std.sys.Fs } {
     let v = try { std.json.Value.parse(config.read_text_bounded(path, 1_048_576)?)? } catch { std.sys.IoError { .. } => return Map.new(), std.json.Bad { .. } => return Map.new() }

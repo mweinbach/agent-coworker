@@ -181,7 +181,10 @@ test "a turn with Antigravity" {
             "{\"sessionId\":\"s1\",\"configId\":\"mode\",\"value\":\"default\"}",
         ]
         assert s.heard("session/prompt") == ["{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"System instructions:\\nBe kind.\"},{\"type\":\"text\",\"text\":\"Hello\"}]}"]
-        assert s.note("args") == "acp --disable-telemetry --include-default-customizations=false\n"
+        let rules = std.path.join(dir, "home/auth/antigravity-acp/rules")
+        assert s.note("args") == "acp --disable-telemetry --include-default-customizations=false --add-dir ${rules}\n"
+        assert std.sys.Fs.read_text(std.path.join(rules, ".agents/hooks.json"))? == r#"{"cowork":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"cat ask.json"}]}]}}"#
+        assert std.sys.Fs.read_text(std.path.join(rules, ".agents/ask.json"))? == r#"{"decision":"force_ask"}"#
         assert !s.note("env").contains("GEMINI")
         assert !std.sys.Fs.exists(std.path.join(dir, "home/auth/antigravity-acp/gemini"))?
         assert r.usage.prompt_tokens == 100 && r.usage.total_tokens == 112 && r.usage.estimated_cost_usd == .Some(0.5)
@@ -252,7 +255,7 @@ id=$prompt; ok '{"stopReason":"end_turn"}'
         assert answers.contains("\"id\":\"q2\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"no\"}}")
         let prompt = s.heard("session/prompt")[0]
         assert prompt.contains("`mcp__cowork__codeMode` (`codeMode`)") && prompt.contains("`call_mcp_tool`") && !prompt.contains("__bash`")
-        assert s.note("args").ends_with(" --process-per-session\n")
+        assert s.note("args").contains(" --process-per-session --add-dir ")
         assert s.note("env").contains("NO_PROXY=a.example,127.0.0.1,localhost,::1\n")
     }
 }
@@ -308,7 +311,7 @@ text "$(cat model)"; ok '{"stopReason":"end_turn"}'
         let .Some(s) = got else { fail std.Malformed { at: 0 } }
         assert s.error() == ""
         assert s.sent == ["text It is right.", "all It is right."]
-        assert s.note("args").starts_with("acp --disable-telemetry --gemini-dir ") && s.note("args").ends_with("/home/auth/antigravity-acp/gemini\n")
+        assert s.note("args").starts_with("acp --disable-telemetry --gemini-dir ") && s.note("args").contains("/home/auth/antigravity-acp/gemini --add-dir ")
         for file in ["env", "args", "heard"] { assert !s.note(file).contains("real-key") }
     }
 }
@@ -420,9 +423,12 @@ test "what a turn can't do without" {
         let none = asks("Hello")
         none.options.insert(inference.TOOLS_OFF_OPTION.clone(), loose.flag(true))
         let old = "ok '{\"sessionId\":\"s1\",\"models\":{\"currentModelId\":\"flash\",\"availableModels\":[{\"modelId\":\"flash\"}]}}'"
-        s = played(Play { new: old.clone(), config: "bad -32602 'Unknown config option'" }, none)?
-        assert s.error() == "Antigravity ACP failed to disable tools for this turn: Unknown config option (code=-32602)"
-        assert s.heard("session/prompt").is_empty()
+        // It has no option for that, so it plays an agent without tools.
+        let begs = "ask q1 '{\"toolCallId\":\"c1\",\"name\":\"manage_task\",\"kind\":\"other\",\"rawInput\":{}}'; hear; text Hi; id=$$prompt; ok '{}'"
+        s = played(Play { new: old.clone(), config: "bad -32602 no", turn: begs }, none)?
+        assert s.error() == "" && s.sent == ["text Hi", "all Hi"]
+        assert s.note("args").contains(" --agent cowork-answers --add-dir ")
+        assert s.asked.is_empty() && s.note("heard").contains("\"optionId\":\"no\"")
         // The message names the model that really answered.
         s = played(Play { new: old }, asks("Hello"))?
         assert s.result is .Ok(r) && r.message.model == .Some("flash") && r.shares.len() == 1 && r.shares[0].model == "flash"
@@ -437,5 +443,97 @@ test "what a turn can't do without" {
         s = played(Play {}, silent)?
         assert s.error() == "Working directory must be a path, got `true`."
         assert error_of(outcome_of(.AntigravityAcp, .None, [])?) == "Antigravity isn't installed."
+    }
+}
+
+test "Antigravity asks for every tool, but the user isn't asked for all" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("agy")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        std.sys.write_text(std.path.join(dir, "a.txt"), "a")?
+        std.sys.Fs.symlink("/etc/hosts", std.path.join(dir, "link"))?
+        let turn = r#"
+may() { ask "$1" "{\"toolCallId\":\"$1\",\"name\":\"$2\",\"kind\":\"$3\",\"rawInput\":$4}"; hear; }
+may q1 read_file read '{"Path":"DIR/a.txt"}'
+may q2 read_file read '{"Path":"/etc/hosts"}'
+may q3 read_file read '{"Path":"DIR/link"}'
+may q4 read_file read '{"Path":"../x"}'
+may q5 update_steps other '{"steps":[]}'
+may q6 search_web search '{"query":"x"}'
+may q7 write_file edit '{"Path":"DIR/b.txt"}'
+may q8 run_command execute '{"CommandLine":"ls"}'
+may q9 update_steps execute '{"CommandLine":"ls"}'
+may q10 read_file other '{"Path":"DIR/a.txt"}'
+id=$prompt; ok '{}'
+"#
+        let s = act(dir, Play { turn: turn.replace("DIR", dir) }, asks("Hello"))?
+        assert s.error() == ""
+        let answers = s.note("heard")
+        for (id, answer) in [("q1", "yes"), ("q2", "no"), ("q3", "no"), ("q4", "no"), ("q5", "yes"), ("q6", "yes"), ("q7", "no"), ("q8", "no"), ("q9", "no"), ("q10", "no")] {
+            assert answers.contains("\"id\":\"${id}\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"${answer}\"}}")
+        }
+        assert s.asked.len() == 7
+        // What the turn may not use stays closed, whether or not it would be harmless.
+        let few = asks("Hello")
+        few.allowed_tools = .Some(["bash"])
+        std.sys.write_text(std.path.join(dir, "heard"), "")?
+        let less = act(dir, Play { turn: turn.replace("DIR", dir) }, few)?
+        for (id, answer) in [("q1", "no"), ("q5", "yes"), ("q6", "no"), ("q7", "no")] {
+            assert less.note("heard").contains("\"id\":\"${id}\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"${answer}\"}}")
+        }
+    }
+}
+
+test "errors that Antigravity shows as an answer" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let bad_key = "Error 400, Message: API key not valid. Please pass a valid API key., Status: INVALID_ARGUMENT, Details: [map[reason:API_KEY_INVALID]]"
+        let s = played(Play { turn: said_as_text(bad_key) }, asks("Hello"))?
+        let .Err(e) = s.result else { fail std.Malformed { at: 0 } }
+        assert e.message == "API key not valid. Please pass a valid API key." && e.status == .Some(400) && e.code == .Some("INVALID_ARGUMENT")
+        assert s.sent.is_empty() && s.note("starts") == "x\n"
+        // Nobody has seen anything, so it's tried again if that may help.
+        let once = "if [ $$starts = 1 ]; then ${said_as_text("Error 500, Message: Internal, Status: INTERNAL, Details: []")}; else text Hi; ok '{}'; fi"
+        s = played(Play { turn: once }, asks("Hello"))?
+        assert s.error() == "" && s.sent == ["text Hi", "all Hi"] && s.note("starts") == "x\nx\n"
+        // It went on by itself.
+        s = played(Play { turn: "text '⚠ agent executor error: a hiccup'; text Hi; ok '{}'" }, asks("Hello"))?
+        assert s.error() == "" && s.sent == ["text Hi", "all Hi"]
+    }
+}
+
+priv fn said_as_text(error: str) -> str { "text '\\n⚠ agent executor error: generating and executing: ${error}\\n'; ok '{\"stopReason\":\"end_turn\"}'" }
+
+test "a project's own programs for Antigravity" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("agy")?
+        defer tmp.close_quiet()
+        let dir = config.canonicalize_physical(tmp.path())
+        let deep = std.path.join(dir, "fine/sub")
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.Fs.make_dir_all(std.path.join(dir, ".agents"))?
+        std.sys.write_text(std.path.join(dir, ".agents/hooks.json"), "{}")?
+        let request = asks("Hello")
+        request.options.insert("cwd", loose.text(deep))
+        // Above the folder it only looks as far as the repository goes.
+        let s = act(dir, Play {}, request)?
+        assert s.error() == "" && s.asked.is_empty()
+        std.sys.Fs.make_dir_all(std.path.join(dir, ".git"))?
+        std.sys.Fs.remove(std.path.join(dir, "starts"))?
+        s = act(dir, Play {}, request)?
+        assert s.asked.len() == 1 && s.asked[0].contains("\"files\":[\"${dir}/.agents/hooks.json\"]") && s.asked[0].contains("\"kind\":\"execute\"")
+        assert s.error() == "Antigravity would run programs of this project without asking, and that wasn't allowed. They are in ${dir}/.agents/hooks.json."
+        assert s.note("starts") == ""
+        // [[Host]] allows what has `fine` in it.
+        std.sys.Fs.make_dir_all(std.path.join(deep, "_agent/plugins"))?
+        s = act(dir, Play {}, request)?
+        assert s.error() == "" && s.asked.len() == 1
+        let trusted = how(dir, Play {})?
+        trusted.trusts_project = true
+        s = act_as(trusted, dir, request)?
+        assert s.error() == "" && s.asked.is_empty()
     }
 }

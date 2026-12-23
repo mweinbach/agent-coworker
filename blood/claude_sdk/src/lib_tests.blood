@@ -146,3 +146,20 @@ test "a turn needs something to say" {
     let empty = try user_line(request, .None)
     assert empty is .Err(e) && e.message == "Claude SDK runtime requires a user message."
 }
+
+test "attachments" {
+    let ask = inference.Message { id: "m", role: .User, created_at: "", content: [
+        .Text { text: "See" }, .Media { kind: .Document, source: .Base64 { mime_type: "application/pdf", data: "AA" } },
+        .Media { kind: .Image, source: .Url { url: "https://a.example/x.png", mime_type: .None } }, .Media { kind: .Document, source: .Base64 { mime_type: "text/csv", data: "BB" } },
+        .Media { kind: .Document, source: .FileRef { path: "/a.pdf", mime_type: .Some("application/pdf") } }, .Media { kind: .Document, source: .Base64 { mime_type: "image/png", data: "CC" } },
+    ] }
+    let pdf = "{\"type\":\"document\",\"source\":{\"type\":\"base64\",\"media_type\":\"application/pdf\",\"data\":\"AA\"}}"
+    let link = "{\"type\":\"image\",\"source\":{\"type\":\"url\",\"url\":\"https://a.example/x.png\"}}"
+    let csv = "[Attached document (text/csv) omitted: inline data not supported]"
+    let file = "[Attached document file: /a.pdf (application/pdf)]"
+    let picture = "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"CC\"}}"
+    assert loose.list(whole_content([ask.clone()])).encode() == "[{\"type\":\"text\",\"text\":\"See\"},${pdf},${link},{\"type\":\"text\",\"text\":\"${csv}\"},{\"type\":\"text\",\"text\":\"${file}\"},${picture}]"
+    let next = inference.Message { id: "n", role: .User, created_at: "", content: [.Text { text: "And?" }] }
+    let whole = loose.list(whole_content([ask, next])).encode()
+    assert whole.contains("User: See\"},${pdf},${link},{\"type\":\"text\",\"text\":\"${csv}\\n${file}\"},${picture},")
+}

@@ -143,11 +143,11 @@ test "tokens from the cache" {
 
 test "what the program can do" {
     let none = Abilities.of(json("{}")?)?
-    assert !none.resumes && !none.takes_servers && !none.takes_images && none.logins.is_empty()
+    assert !none.resumes && !none.takes_servers && none.takes == Takes {} && none.logins.is_empty()
     let all = r#"{"protocolVersion":1,"authMethods":[{"id":"oauth-personal"},{"id":"gemini-api-key"}],
         "agentCapabilities":{"sessionCapabilities":{"resume":{}},"mcpCapabilities":{"http":true},"promptCapabilities":{"image":true}}}"#
     let can = Abilities.of(json(all)?)?
-    assert can.resumes && can.takes_servers && can.takes_images
+    assert can.resumes && can.takes_servers && can.takes.images && !can.takes.files
     assert login_params(can, true) == .Some(json(r#"{"methodId":"gemini-api-key"}"#)?)
     assert login_params(can, false) == .None
     assert (try Abilities.of(json(r#"{"protocolVersion":2}"#)?)) is .Err(e)
@@ -157,9 +157,23 @@ test "what the program can do" {
 test "pictures that the program can't take" {
     let picture: inference.ContentBlock = .Media { kind: .Image, source: .Base64 { mime_type: "image/png", data: "AA" } }
     let ask = inference.Message { id: "m", role: .User, content: [.Text { text: "See" }, picture], created_at: "" }
-    assert [loose.string_at(b, "type") ?? "" for b in new_messages([ask.clone()], true)] == ["text", "image"]
-    assert [loose.string_at(b, "text") ?? "" for b in new_messages([ask.clone()], false)] == ["See", NO_IMAGE.clone()]
-    assert loose.list(whole_prompt("", [ask.clone(), ask], false)).encode().contains("User: See\\n[An image that")
+    let note = "[Attached image (image/png) omitted: inline data not supported]"
+    assert [loose.string_at(b, "type") ?? "" for b in new_messages([ask.clone()], Takes { images: true })] == ["text", "image"]
+    assert [loose.string_at(b, "text") ?? "" for b in new_messages([ask.clone()], Takes {})] == ["See", note.clone()]
+    assert loose.list(whole_prompt("", [ask.clone(), ask], Takes {})).encode().contains("User: See\\n${note}")
+}
+
+test "other attachments" {
+    let ask = inference.Message { id: "m", role: .User, created_at: "", content: [
+        .Media { kind: .Document, source: .Base64 { mime_type: "application/pdf", data: "AA" } }, .Media { kind: .Audio, source: .Base64 { mime_type: "audio/wav", data: "BB" } },
+        .Media { kind: .Image, source: .Url { url: "https://a.example/x.png", mime_type: .None } }, .Media { kind: .Document, source: .FileRef { path: "/a.txt", mime_type: .None } },
+    ] }
+    let all = Takes { images: true, audio: true, files: true }
+    let blocks = new_messages([ask.clone()], all)
+    assert blocks[0] == json(r#"{"type":"resource","resource":{"uri":"cowork:///attached-document","mimeType":"application/pdf","blob":"AA"}}"#)?
+    assert blocks[1] == json(r#"{"type":"audio","mimeType":"audio/wav","data":"BB"}"#)?
+    assert [loose.string_at(b, "text") ?? "" for b in blocks[2..]] == ["[Attached image: https://a.example/x.png]", "[Attached document file: /a.txt]"]
+    assert loose.string_at(new_messages([ask], Takes { images: true })[0], "text") == .Some("[Attached document (application/pdf) omitted: inline data not supported]")
 }
 
 test "a missing login" {
@@ -167,4 +181,11 @@ test "a missing login" {
     assert explained(inference.CallError { message: "No.", code: .Some("-32000") }).message == login
     assert explained(inference.CallError { message: "You are Not Authenticated", code: .Some("-32603") }).message == login
     assert explained(inference.CallError { message: "No.", code: .Some("-32603") }).message == "No."
+}
+
+test "what isn't Antigravity's own error" {
+    assert refusal("⚠ Mind the step") is .None && refusal("It said: ⚠ agent executor error: x") is .None
+    assert refusal("⚠ agent executor error: out of luck") is .Some(e) && e.message == "out of luck" && e.status is .None
+    assert refusal("⚠ agent executor error: Error 7, Message: no") is .Some(e) && e.message == "Error 7, Message: no"
+    assert refusal("⚠ agent executor error: Error 503, Message: Busy, try later") is .Some(e) && e.message == "Busy, try later" && e.status == .Some(503) && e.code is .None
 }

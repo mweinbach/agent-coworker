@@ -17,10 +17,14 @@ pub struct Abilities {
     pub resumes: bool,
     /// Use tools of a server that speaks HTTP.
     pub takes_servers: bool,
-    pub takes_images: bool,
+    pub takes: Takes,
     /// The ways to sign in.
     pub logins: Vec<str>,
 }
+
+/// What can be in a prompt besides text.
+@derive(Copy, Eq)
+pub struct Takes { pub images: bool = false, pub audio: bool = false, pub files: bool = false }
 
 pub fn Abilities.of(answer: std.json.Value) -> Abilities fails { inference.CallError } {
     if loose.value_at(answer, "protocolVersion") is .Some(v) {
@@ -30,7 +34,10 @@ pub fn Abilities.of(answer: std.json.Value) -> Abilities fails { inference.CallE
     Abilities {
         resumes: at(can, ["sessionCapabilities", "resume"]).is_some(),
         takes_servers: at(can, ["mcpCapabilities", "http"]) == .Some(loose.flag(true)),
-        takes_images: at(can, ["promptCapabilities", "image"]) == .Some(loose.flag(true)),
+        takes: Takes {
+            images: at(can, ["promptCapabilities", "image"]) == .Some(loose.flag(true)), audio: at(can, ["promptCapabilities", "audio"]) == .Some(loose.flag(true)),
+            files: at(can, ["promptCapabilities", "embeddedContext"]) == .Some(loose.flag(true)),
+        },
         logins: [loose.text_at(m, "id") ?? "" for m in loose.items_of(loose.value_at(answer, "authMethods") ?? .Null)],
     }
 }

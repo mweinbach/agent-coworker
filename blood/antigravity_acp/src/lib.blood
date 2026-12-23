@@ -9,8 +9,8 @@
 ///
 /// Different from Rust on purpose:
 /// - A program with another version of the protocol is refused.
-/// - We only use what the program says it can do: going on with a session, tools over HTTP, and pictures. Without the
-///   last, the prompt says that a picture is missing.
+/// - We only use what the program says it can do: going on with a session, tools over HTTP, pictures, recordings and
+///   files. For an attachment that it can't take, the prompt says what is missing, and where it is if we know.
 /// - A permission request that names only the call gets the rest from what was said about the call before.
 /// - A model that isn't offered is replaced by the one the session has, and the message and the costs name that one.
 ///   Rust takes the first in the alphabet, and names the one that was asked for.
@@ -24,6 +24,11 @@
 /// - A missing login is explained wherever it shows, not only when a session begins. With a key or Google Cloud's login the
 ///   program is asked once to sign in with that.
 /// - The system prompt also says how to call Cowork's tools through `call_mcp_tool`.
+/// - It always asks before it uses a tool of its own, whatever the user's settings for it say, and we answer for what is
+///   harmless. Rust relies on its mode `default`, in which it edits files in the project without asking.
+/// - Without tools it plays an agent that has none. Rust sets an option that Antigravity doesn't have, so the turn fails.
+/// - An error of the model's API is an error of the turn. Rust shows it as the answer.
+/// - A project's own hooks, servers and plugins need permission, because Antigravity runs them by itself.
 /// - When a turn is stopped, open permission requests are answered with `cancelled`, as the protocol wants it.
 ///
 /// Not here yet: which models Antigravity has, and signing in with a browser.

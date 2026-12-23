@@ -40,7 +40,7 @@ fn input_of(m: inference.Message, with_names: bool) -> Vec<std.json.Value> {
     for b in m.content {
         match b {
             .Text { text, .. } => if text.trim() != "" { words.push(text.clone()) }
-            .Media { kind, source, .. } => if picture(kind, source) is .Some(p) { pictures.push(p) } else { words.push(attachment_note(kind, source)) }
+            .Media { kind, source, .. } => if picture(kind, source) is .Some(p) { pictures.push(p) } else { words.push(source.note(kind)) }
             _ => if with_names { if history_note(b) is .Some(note) { words.push(note) } }
         }
     }
@@ -101,14 +101,4 @@ priv fn picture(kind: inference.MediaKind, source: inference.MediaSource) -> Opt
             loose.object([("type", loose.text("image")), ("url", loose.text("data:${mime};base64,${data}"))])
         }
     })
-}
-
-/// Where to find what Codex can't take, so that the model can open it with its tools.
-priv fn attachment_note(kind: inference.MediaKind, source: inference.MediaSource) -> str {
-    match source {
-        .FileRef { path, mime_type: .Some(m) } => "[Attached ${kind.text()} file: ${path} (${m})]"
-        .FileRef { path, .. } => "[Attached ${kind.text()} file: ${path}]"
-        .Url { url, .. } => "[Attached ${kind.text()}: ${url}]"
-        .Base64 { mime_type, .. } => "[Attached ${kind.text()} (${mime_type}) omitted: inline data not supported]"
-    }
 }

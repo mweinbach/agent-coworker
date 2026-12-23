@@ -67,6 +67,25 @@ pub fn Question.our_tool(q: Question, ours: |str| -> Option<str>) -> Option<str>
     ours(name)
 }
 
+/// The file or folder it wants to look at, if that's all it does. Our hook makes it ask for those too.
+pub fn Question.looks_at(q: Question) -> Option<str> {
+    if like_kind(q.kind ?? "") != ["read"] || like_name(q.name ?? "") != ["read"] { return .None }
+    word_at(q.input ?? .Null, ["Path", "AbsolutePath", "DirectoryPath"])
+}
+
+/// Whether nobody has to be asked. These only touch the turn itself: its plan, its own tasks and helpers. What the helpers
+/// do is asked for too. Nor does Cowork ask for a search with its own tool.
+pub fn Question.is_harmless(q: Question, allowed: Option<Vec<str>>) -> bool {
+    let name = q.name ?? ""
+    let is_known = match name {
+        "update_steps" | "manage_task" | "send_message" | "ask_question" | "schedule" | "invoke_subagent" | "define_subagent" | "manage_subagents" => like_kind(q.kind ?? "").is_empty()
+        "search_web" => q.is_readable() && !q.fetches()
+        _ => false
+    }
+    let like = like_name(name)
+    is_known && (like.is_empty() || (if allowed is .Some(names) { has_one(names, like) } else { true }))
+}
+
 /// What Cowork calls the tools that do the same.
 pub fn Question.like(q: Question) -> Vec<str> {
     let out = like_kind(q.kind ?? "")

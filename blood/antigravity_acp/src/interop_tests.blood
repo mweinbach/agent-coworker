@@ -30,8 +30,8 @@ test "prompts are the same" {
     provide { std.sys.Host } {
         for c in cases("prompts")? {
             let messages = request_in(c)?.messages
-            check_same(c.encode(), loose.list(whole_prompt(interop.str_in(c, "system"), messages, true)), interop.get(c, "whole"))
-            check_same(c.encode(), loose.list(new_messages(messages, true)), interop.get(c, "new"))
+            check_same(c.encode(), loose.list(whole_prompt(interop.str_in(c, "system"), as_rust_sees(messages), ONLY_IMAGES)), interop.get(c, "whole"))
+            check_same(c.encode(), loose.list(new_messages(as_rust_sees(messages), ONLY_IMAGES)), interop.get(c, "new"))
         }
     }
 }
@@ -110,9 +110,10 @@ test "a session is set up the same way" {
             if choices.choose_model("s1", choices.model_for(r.model)) is .Some(x) { out.push(asked(x.method, x.params)) }
             if choices.choose_effort("s1", effort(r.options) ?? "") is .Some(x) { out.push(asked(x.method, x.params)) }
             if choices.choose_mode("s1")? is .Some(x) { out.push(asked(x.method, x.params)) }
-            if r.tools_are_off() { out.push(asked(no_tools("s1").method, no_tools("s1").params)) }
-            if r.system_prompt != "" { out.push(asked("session/prompt", prompt_params("s1", whole_prompt(r.system_prompt, r.messages, true)))) }
-            check_same(c.encode(), loose.list(out), interop.get(c, "heard"))
+            if r.system_prompt != "" { out.push(asked("session/prompt", prompt_params("s1", whole_prompt(r.system_prompt, r.messages, ONLY_IMAGES)))) }
+            // Rust also tries to turn the tools off here. Antigravity has no such option.
+            let heard = [x.clone() for x in loose.items_of(interop.get(c, "heard")) if loose.string_at(interop.get(x, "params"), "configId") != .Some("tools_enabled")]
+            check_same(c.encode(), loose.list(out), loose.list(heard))
         }
     }
 }
@@ -138,4 +139,13 @@ test "turns are the same" {
             for key in ["provider", "model", "sessionId", "sessionCostUsd"] { check_same(c.encode(), interop.get(kept, key), interop.get(rust, key)) }
         }
     }
+}
+
+priv const ONLY_IMAGES: Takes = Takes { images: true }
+
+/// Rust drops all attachments but pictures that are in the message.
+priv fn as_rust_sees(messages: Vec<inference.Message>) -> Vec<inference.Message> {
+    let out = messages.clone()
+    for i in 0..out.len() { out[i].content = [b.clone() for b in messages[i].content if !(b is .Media { .. }) || b is .Media { kind: .Image, source: .Base64 { .. }, .. }] }
+    out
 }

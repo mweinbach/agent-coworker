@@ -21,11 +21,12 @@ pub fn user_line(request: inference.StepRequest, resume: Option<Resume>) -> str 
 
 priv fn text_block(text: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(text))]) }
 
-/// A picture, if we have its bytes. Claude Code takes no other media.
-priv fn picture(b: inference.ContentBlock) -> Option<std.json.Value> {
-    let .Media { kind: .Image, source: .Base64 { mime_type, data }, .. } = b else { return .None }
-    let source = loose.object([("type", loose.text("base64")), ("media_type", loose.text(mime_type)), ("data", loose.text(data))])
-    .Some(loose.object([("type", loose.text("image")), ("source", source)]))
+/// A picture or a PDF. Claude Code passes both on as they are. None for what Claude doesn't take, which would make every
+/// later turn of the session fail too.
+priv fn attachment(kind: inference.MediaKind, source: inference.MediaSource) -> Option<std.json.Value> {
+    if source.is_picture(kind) { return anthropic_messages.media_block(.Image, source) }
+    if source is .Base64 { mime_type, .. } { if !std.text.eq_ignore_ascii_case(mime_type, "application/pdf") { return .None } }
+    anthropic_messages.media_block(kind, source)
 }
 
 /// What a tool of an earlier turn returned, in words. Claude Code takes no tool results from us.
@@ -40,7 +41,7 @@ priv fn new_content(messages: [inference.Message]) -> Vec<std.json.Value> {
     for m in messages {
         for b in m.content {
             if b is .Text { text, .. } { if text != "" { out.push(text_block(text)) } }
-            if picture(b) is .Some(v) { out.push(v) }
+            if b is .Media { kind, source, .. } { out.push(attachment(kind, source) ?? text_block(source.note(kind))) }
             if result_text(b) is .Some(text) { out.push(text_block(text)) }
         }
     }
@@ -52,14 +53,18 @@ fn whole_content(messages: Vec<inference.Message>) -> Vec<std.json.Value> {
     if messages.is_empty() { return [] }
     let last = messages.len() - 1
     let out: Vec<std.json.Value> = []
-    // Text since the last picture.
+    // Text since the last picture or PDF.
     let text = "Prior conversation context:\n"
     let has_any = false
     for m in messages[0..last] {
         let is_named = false
         for b in m.content {
-            let image = picture(b)
-            let words = if b is .Text { text: t, .. } { t.trim().clone() } else { result_text(b) ?? "" }
+            let image: Option<std.json.Value> = if b is .Media { kind, source, .. } { attachment(kind, source) } else { .None }
+            let words = match b {
+                .Text { text: t, .. } => t.trim().clone()
+                .Media { kind, source, .. } => if image is .None { source.note(kind) } else { "" }
+                _ => result_text(b) ?? ""
+            }
             if image is .None && words == "" { continue }
             if is_named {
                 if text != "" && image is .None { text.push("\n") }

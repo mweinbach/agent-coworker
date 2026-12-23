@@ -8,6 +8,8 @@ pub struct Updates {
     priv thought: Writing = Writing {},
     priv text: Writing = Writing {},
     priv calls: Map<str, Call> = Map.new(),
+    /// Why the model's API refused, if nothing came after that.
+    priv refused: Option<inference.CallError> = .None,
     priv usage: protocol.TurnUsage = protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
 }
 
@@ -44,6 +46,7 @@ pub fn Updates.new(turn: str, session: str) -> Updates { Updates { turn: turn.cl
 pub fn Updates.add(mut u: Updates, params: std.json.Value, ours: |str| -> Option<str>, mut out: Vec<inference.StreamEvent>) {
     if loose.string_at(params, "sessionId") is .Some(id) { if id != u.session { return } }
     let update = loose.member(params, "update") ?? params.clone()
+    if kind_of(update) is "agent_thought_chunk" | "agent_message_chunk" | "tool_call" { u.refused = .None }
     match kind_of(update) {
         "agent_thought_chunk" => if chunk(update) is .Some(piece) { u.think(piece, loose.text_at(update, "messageId"), mut out) }
         "agent_message_chunk" => if chunk(update) is .Some(piece) { u.write(piece, loose.text_at(update, "messageId"), mut out) }
@@ -97,6 +100,10 @@ priv fn Updates.think(mut u: Updates, piece: str, message: Option<str>, mut out:
 }
 
 priv fn Updates.write(mut u: Updates, piece: str, message: Option<str>, mut out: Vec<inference.StreamEvent>) {
+    if u.text.is_new(message) {
+        u.refused = refusal(piece)
+        if u.refused.is_some() { return }
+    }
     u.end_thought(mut out)
     if u.text.is_new(message) {
         u.end_text(mut out)
@@ -199,6 +206,9 @@ priv fn Call.take_output(mut c: Call, update: std.json.Value) {
 priv fn is_empty(v: std.json.Value) -> bool {
     match v { .Str { value } => value == "", .List { items } => items.len() == 0, .Object { keys, .. } => keys.len() == 0, _ => false }
 }
+
+/// Why the turn failed, although the program says that it went well.
+pub fn Updates.failure(u: Updates) -> Option<inference.CallError> { u.refused.clone() }
 
 /// The message and what the turn took, now that the program has answered the prompt with `answer`. The cost is that of the
 /// whole session. See [[turn_cost]]. `id`, `created_at` and `model` are for the message.

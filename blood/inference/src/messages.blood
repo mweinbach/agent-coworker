@@ -59,6 +59,19 @@ pub fn MediaSource.mime_type(s: MediaSource) -> Option<str> {
     }
 }
 
+/// What to say in place of an attachment that a program can't take. The model can open it with its tools if it's somewhere.
+pub fn MediaSource.note(s: MediaSource, kind: MediaKind) -> str {
+    match s {
+        .FileRef { path, mime_type: .Some(m) } => "[Attached ${kind.text()} file: ${path} (${m})]"
+        .FileRef { path, .. } => "[Attached ${kind.text()} file: ${path}]"
+        .Url { url, .. } => "[Attached ${kind.text()}: ${url}]"
+        .Base64 { mime_type, .. } => "[Attached ${kind.text()} (${mime_type}) omitted: inline data not supported]"
+    }
+}
+
+/// Whether it's a picture, whatever the message calls it.
+pub fn MediaSource.is_picture(s: MediaSource, kind: MediaKind) -> bool { kind is .Image || std.text.ascii_lower_str(s.mime_type() ?? "").starts_with("image/") }
+
 /// A source the model named for what it wrote.
 @derive(Eq, wire.Json)
 @wire.Json(lenient)

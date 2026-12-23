@@ -1,0 +1,31 @@
+/// Errors of the model's API. Antigravity shows them as if the model had said them, and then the turn ends as usual.
+namespace antigravity_acp
+
+priv const MARK: str = "⚠ agent executor error:"
+
+/// The error that `text` is about. None if it's not from Antigravity itself.
+fn refusal(text: str) -> Option<inference.CallError> {
+    let t = text.trim()
+    if !t.starts_with(MARK) { return .None }
+    let what = after(t[MARK.len()..].clone(), "generating and executing:")
+    // Error 400, Message: API key not valid., Status: INVALID_ARGUMENT, Details: [..]
+    let rest = after(what, "Error ")
+    let comma = rest.find(", Message: ") catch { NotFound => return .Some(failed(what)) }
+    let status = std.num.parse_u64(rest[..comma]) catch { std.Malformed { .. } => return .Some(failed(what)), std.Overflow { .. } => return .Some(failed(what)) }
+    if status < 400 || status > 599 { return .Some(failed(what)) }
+    let said = rest[comma + ", Message: ".len()..].clone()
+    let end = said.find(", Status: ") catch { NotFound => said.len() }
+    let e = inference.CallError.http(status.to_u16(), said[..end].clone(), Map.new())
+    if end < said.len() {
+        let tail = said[end + ", Status: ".len()..]
+        let name = tail[..tail.find(",") catch { NotFound => tail.len() }].trim().clone()
+        if name != "" { e.code = .Some(name) }
+    }
+    .Some(e)
+}
+
+/// `text` without `start` in front, if it's there.
+priv fn after(text: str, start: str) -> str {
+    let t = text.trim()
+    if t.starts_with(start) { t[start.len()..].trim().clone() } else { t.clone() }
+}

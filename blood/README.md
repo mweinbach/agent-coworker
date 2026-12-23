@@ -48,7 +48,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `chat_completions/` | `chat_completions` | `crates/cowork-providers/src/chat_completions/` | Done (`caps: [.Clock, .Random]`). OpenAI's Chat Completions format, with the differences between the nine providers that speak it. No network |
 | `anthropic_messages/` | `anthropic_messages` | `crates/cowork-providers/src/anthropic_messages.rs` | Done for API keys. Anthropic's Messages format. No network |
 | `model_http/` | `model_http` | `crates/cowork-providers/src/sse.rs` | Done. Sends a request over HTTP or HTTPS, through a proxy if there is one, reads the events of the answer, and keeps the connection for the next request. Uses Apple's TLS on macOS, through the C code in `src/c/`, and Blood's elsewhere |
-| `providers/` | `providers` | `crates/cowork-providers` | Started. One step with Anthropic, Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten |
+| `openai_responses/` | `openai_responses` | `crates/cowork-providers/src/openai_responses.rs` | Done (`caps: [.Clock, .Random]`). OpenAI's Responses format, and what to send when OpenAI has kept the last answer. No network |
+| `providers/` | `providers` | `crates/cowork-providers` | Started. One step with OpenAI, Anthropic, Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
@@ -89,7 +90,7 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-inference blood_
 
 ## Test the providers against Rust
 
-Two Rust tests save sample requests, sample answers and what Rust makes of them in `crates/cowork-providers/tests/fixtures/interop`: `tests/integration/blood_interop.rs` for Chat Completions, and `src/anthropic_messages/blood_interop_tests.rs` for Anthropic. The `interop_tests.blood` of `chat_completions/` and `anthropic_messages/` go through the same files. After you change a format in Rust, write them again and make Blood match. From `blood/`:
+Three Rust tests save sample requests, sample answers and what Rust makes of them in `crates/cowork-providers/tests/fixtures/interop`: `tests/integration/blood_interop.rs` for Chat Completions, `src/openai_responses/blood_interop_tests.rs` for OpenAI, and `src/anthropic_messages/blood_interop_tests.rs` for Anthropic. The `interop_tests.blood` of `chat_completions/`, `openai_responses/` and `anthropic_messages/` go through the same files. After you change a format in Rust, write them again and make Blood match. From `blood/`:
 
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-providers blood_

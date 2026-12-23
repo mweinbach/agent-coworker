@@ -15,6 +15,7 @@ Workspace {
         "inference",
         "chat_completions",
         "anthropic_messages",
+        "openai_responses",
         "model_http",
         "providers",
         "live_turn",

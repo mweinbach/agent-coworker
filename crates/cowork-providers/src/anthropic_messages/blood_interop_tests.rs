@@ -4,11 +4,8 @@
 //! `blood/anthropic_messages/src/interop_tests.blood` goes through it. `shared.rs` says how to write it again.
 //! Tokens of a Claude subscription aren't in here, because Blood doesn't take them.
 
-#[path = "../../tests/integration/blood_interop/shared.rs"]
-mod shared;
-
 use super::*;
-use shared::{Dice, TIME, check_fixture, end_json, event_json, object};
+use crate::blood_interop_shared::{Dice, TIME, check_fixture, end_json, event_json, object};
 
 #[test]
 fn blood_anthropic_messages_cases_are_up_to_date() {

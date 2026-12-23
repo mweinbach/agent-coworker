@@ -98,6 +98,28 @@ pub fn Continuation.usable(c: Continuation, provider: protocol.ProviderId, model
     fingerprint != "" && c.provider() == provider && c.model() == model && c.fingerprint() == .Some(fingerprint.clone())
 }
 
+/// Where a message says that the model wants to go on although nobody has said anything new.
+pub const GOES_ON_KEY: str = "requiresContinuationStep"
+
+/// Where in `messages` the provider may not know the rest yet, the likeliest place first. It may know all up to
+/// the last answer, or the results of that answer's tools too, or everything if the model only wants to go on.
+/// The fingerprint tells which it is.
+pub fn unknown_from(messages: [Message]) -> Vec<u64> {
+    let (after_answer, after_other): (u64, u64) = (0, 0)
+    for i in 0..messages.len() {
+        if messages[i].role is .Assistant { after_answer = i + 1 }
+        if !(messages[i].role is .User) { after_other = i + 1 }
+    }
+    let out: Vec<u64> = []
+    if after_answer == messages.len() {
+        if after_answer > 0 && messages[after_answer - 1].provider_meta.extra.get_cloned(GOES_ON_KEY) == .Some(std.json.Value.Bool { value: true }) { out.push(after_answer) }
+        return out
+    }
+    if after_answer > 0 { out.push(after_answer) }
+    if after_other > after_answer && after_other < messages.len() { out.push(after_other) }
+    out
+}
+
 /// Everything a request is made from.
 pub struct RequestContext {
     /// The provider's id, or a finer name where one provider has several addresses.

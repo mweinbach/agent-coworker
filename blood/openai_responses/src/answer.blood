@@ -1,0 +1,386 @@
+/// Reads the stream that answers a request.
+namespace openai_responses
+
+priv const SEARCH_TOOL: str = "tool_search"
+priv const CODE_TOOL: str = "programmatic_tool_calling"
+
+@derive(Copy, Eq)
+priv enum ItemKind { Reasoning, Text, Call, Server }
+
+/// One item of the answer that the stream hasn't finished yet.
+priv struct OpenItem {
+    slot: u64,
+    kind: ItemKind,
+    id: str,
+    /// For calls: what the app knows it by, and the tool.
+    key: str = "",
+    name: str = "",
+    phase: Option<inference.TextPhase> = .None,
+    /// The text, the arguments as JSON, or the code.
+    text: str = "",
+}
+
+priv struct DoneItem { slot: u64, content: inference.ContentBlock }
+
+/// A call whose arguments aren't JSON.
+priv struct CutCall { key: str, name: str }
+
+/// Reads one answer. See `inference.AnswerReader`.
+pub struct AnswerReader {
+    priv model: str,
+    priv open: Vec<OpenItem> = [],
+    priv done: Vec<DoneItem> = [],
+    /// The place of the next item if the stream doesn't say.
+    priv next_slot: u64 = 0,
+    priv last_slot: u64 = 0,
+    priv cut_calls: Vec<CutCall> = [],
+    /// The calls of OpenAI's own tools that wait for a result which doesn't name them.
+    priv searches: Vec<str> = [],
+    priv programs: Vec<str> = [],
+    priv response_id: Option<str> = .None,
+    priv usage: protocol.TurnUsage = protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    priv stop: inference.StopReason = .Stop,
+    priv is_whole: bool = false,
+}
+
+pub fn AnswerReader.new(model: str) -> AnswerReader { AnswerReader { model: model.clone() } }
+
+pub impl inference.AnswerReader for AnswerReader {
+    fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
+        let trimmed = data.trim()
+        if trimmed == "" || trimmed == "[DONE]" { return false }
+        let event = std.json.Value.parse(trimmed) catch { bad => fail unreadable(bad.format()) }
+        let .Some(kind) = loose.text_at(event, "type") else { fail unreadable("it has no type") }
+        let response = loose.value_at(event, "response") ?? std.json.Value.Null
+        if loose.text_at(response, "id") is .Some(id) { r.response_id = .Some(id) }
+        let item = loose.value_at(event, "item") ?? std.json.Value.Null
+        let place = loose.count_at(event, "output_index")
+        match kind {
+            "response.output_item.added" => if item.is_object() { r.start_item(place, item, mut out) }
+            "response.output_item.done" => if item.is_object() { r.end_item(place, item, mut out) }
+            "response.completed" | "response.incomplete" | "response.failed" => {
+                r.end_answer(kind, event, response, mut out)?
+                return true
+            }
+            "error" => fail failure(kind, event, response)
+            _ => r.add_piece(kind, event, mut out)
+        }
+        false
+    }
+
+    fn finish(mut r: AnswerReader, id: str, created_at: str, mut _out: Vec<inference.StreamEvent>) -> inference.StepResult fails { inference.CallError } {
+        if !r.is_whole { fail inference.CallError.network("OpenAI response stream ended before completion.") }
+        if r.open.len() > 0 { fail inference.CallError.network("OpenAI response stream ended with unfinished content.") }
+        r.done.sort_by { a, b => a.slot.cmp(b.slot) }
+        let content: Vec<inference.ContentBlock> = [d.content.clone() for d in r.done]
+
+        // After its code has run the model may stop without a word. Then it wants another request.
+        let phase: Option<inference.TextPhase> = .None
+        let (ran_code, has_more) = (false, false)
+        for b in content {
+            match b {
+                .Text { text, phase: own, .. } => {
+                    if own.is_some() { phase = own }
+                    if !(own is .Some(.Commentary)) && text.trim() != "" { has_more = true }
+                }
+                .ToolCall { .. } => has_more = true
+                .ProviderNativeTool { name, role: .Result, .. } => if name == CODE_TOOL { ran_code = true }
+                _ => {}
+            }
+        }
+        let meta = inference.ProviderMeta { openai_response_id: r.response_id.clone() }
+        if ran_code && !has_more { meta.extra.insert(inference.GOES_ON_KEY.clone(), loose.flag(true)) }
+        inference.StepResult {
+            message: inference.Message {
+                id: r.response_id.clone() ?? id.clone(), role: .Assistant, content, phase, provider: .Some("openai"), api: .Some(API.clone()),
+                model: .Some(r.model.clone()), stop_reason: .Some(r.stop), provider_meta: meta, created_at: created_at.clone(),
+            },
+            usage: r.usage.clone(),
+        }
+    }
+}
+
+priv fn unreadable(why: str) -> inference.CallError { inference.CallError { message: "Malformed OpenAI Responses event: ${why}" } }
+
+/// The error that a stream ended with, with all that OpenAI says about it.
+priv fn failure(kind: str, event: std.json.Value, response: std.json.Value) -> inference.CallError {
+    let error = loose.value_at(response, "error") ?? std.json.Value.Null
+    let in_words = error.as_str()
+    if !error.is_object() { error = loose.value_at(event, "error") ?? std.json.Value.Null }
+    let reason = word_at(loose.value_at(response, "incomplete_details") ?? std.json.Value.Null, "reason")
+    let message = config_core.either(config_core.either(word_at(error, "message"), word_at(event, "message")), in_words)
+        ?? if kind == "response.incomplete" { "OpenAI response incomplete." } else { "OpenAI response failed." }
+    let code = config_core.either(config_core.either(word_at(error, "code"), word_at(event, "code")), reason)
+    let details: Vec<str> = []
+    for (name, value) in [("code", code.clone()), ("status", word_at(response, "status")), ("type", word_at(error, "type")), ("param", word_at(error, "param"))] {
+        if value is .Some(v) { details.push("${name}: ${v}") }
+    }
+    if details.len() > 0 { message = "${message} (${std.text.join(details, ", ")})" }
+    inference.CallError.in_stream(code ?? "", message)
+}
+
+/// The string at `key`, unless it's blank.
+priv fn word_at(v: std.json.Value, key: str) -> Option<str> {
+    let s = loose.string_at(v, key) ?? ""
+    if s.trim() == "" { .None } else { .Some(s) }
+}
+
+/// The open item an event is about. Without a place and an id it's the last one that began.
+priv fn AnswerReader.find(r: AnswerReader, place: Option<u64>, id: str) -> Option<u64> {
+    if place is .Some(slot) {
+        for i in 0..r.open.len() { if r.open[i].slot == slot && (id == "" || r.open[i].id == "" || r.open[i].id == id) { return .Some(i) } }
+    }
+    if id != "" { for i in 0..r.open.len() { if r.open[i].id == id { return .Some(i) } } }
+    if place.is_some() || id != "" || r.open.len() == 0 { return .None }
+    let best: u64 = 0
+    for i in 0..r.open.len() {
+        if r.open[i].slot == r.last_slot { return .Some(i) }
+        if r.open[i].slot > r.open[best].slot { best = i }
+    }
+    .Some(best)
+}
+
+/// The place of an item, and the next free one after it.
+priv fn AnswerReader.take_slot(mut r: AnswerReader, place: Option<u64>) -> u64 {
+    let slot = place ?? r.next_slot
+    r.next_slot = std.num.max(r.next_slot, slot.saturating_add(1))
+    slot
+}
+
+priv fn AnswerReader.start_item(mut r: AnswerReader, place: Option<u64>, item: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let slot = r.take_slot(place)
+    let id = loose.string_at(item, "id") ?? "item_${slot}"
+    let new = match loose.text_at(item, "type") ?? "" {
+        "reasoning" => {
+            out.push(.ThinkingStart { stream_id: id.clone(), mode: .Summary })
+            OpenItem { slot, kind: .Reasoning, id }
+        }
+        "message" => {
+            let phase = inference.TextPhase.of(loose.string_at(item, "phase") ?? "")
+            out.push(.TextStart { block_index: slot, phase })
+            OpenItem { slot, kind: .Text, id, phase }
+        }
+        "function_call" => {
+            let key = inference.join_tool_call_id(loose.string_at(item, "call_id") ?? id, id)
+            let name = loose.string_at(item, "name") ?? "tool"
+            out.push(.ToolCallStart { key: key.clone(), name: name.clone() })
+            OpenItem { slot, kind: .Call, id, key, name, text: loose.string_at(item, "arguments") ?? "" }
+        }
+        "tool_search_call" => {
+            out.push(.ToolCallStart { key: loose.text_at(item, "call_id") ?? id, name: SEARCH_TOOL.clone(), initial_args: unless_empty(arguments_in(item)) })
+            OpenItem { slot, kind: .Server, id }
+        }
+        "program" => {
+            let code = code_in(item)
+            out.push(.ToolCallStart { key: loose.text_at(item, "call_id") ?? id, name: CODE_TOOL.clone(), initial_args: unless_empty(code_arguments(code)) })
+            OpenItem { slot, kind: .Server, id, text: code }
+        }
+        "tool_search_output" | "program_output" => OpenItem { slot, kind: .Server, id }
+        // We have no use for the others.
+        _ => return
+    }
+    r.open = r.open.filter { o => o.slot != slot }
+    r.open.push(new)
+    r.last_slot = slot
+}
+
+priv fn unless_empty(args: Map<str, std.json.Value>) -> Option<Map<str, std.json.Value>> { if args.len() > 0 { .Some(args.clone()) } else { .None } }
+
+/// The arguments of a search, which come as an object or as text.
+priv fn arguments_in(item: std.json.Value) -> Map<str, std.json.Value> {
+    let raw = loose.value_at(item, "arguments") ?? std.json.Value.Null
+    if raw.as_str() is .Some(s) { raw = std.json.Value.parse(s) catch { std.json.Bad { .. } => std.json.Value.Null } }
+    config_core.object_of(raw) ?? Map.new()
+}
+
+priv fn code_in(item: std.json.Value) -> str {
+    for name in ["code", "program", "source"] { if loose.string_at(item, name) is .Some(s) { return s } }
+    ""
+}
+
+priv fn code_arguments(code: str) -> Map<str, std.json.Value> {
+    let args: Map<str, std.json.Value> = Map.new()
+    if code != "" { args.insert("code", loose.text(code)) }
+    args
+}
+
+/// More of an item that is still open.
+priv fn AnswerReader.add_piece(mut r: AnswerReader, kind: str, event: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let .Some(i) = r.find(loose.count_at(event, "output_index"), loose.string_at(event, "item_id") ?? "") else { return }
+    let item = r.open[i].clone()
+    match (item.kind, kind) {
+        (.Reasoning, "response.reasoning_summary_text.delta") => if loose.string_at(event, "delta") is .Some(more) {
+            out.push(.ThinkingDelta { stream_id: item.id, mode: .Summary, delta: more })
+        }
+        (.Reasoning, "response.reasoning_summary_part.done") => out.push(.ThinkingDelta { stream_id: item.id, mode: .Summary, delta: "\n\n" })
+        (.Text, "response.output_text.delta") | (.Text, "response.refusal.delta") => if loose.string_at(event, "delta") is .Some(more) {
+            r.open[i].text.push(more)
+            out.push(.TextDelta { block_index: item.slot, delta: more, phase: item.phase })
+        }
+        (.Call, "response.function_call_arguments.delta") => if loose.string_at(event, "delta") is .Some(more) {
+            r.open[i].text.push(more)
+            out.push(.ToolCallDelta { key: item.key, name: item.name, delta: more })
+        }
+        (.Call, "response.function_call_arguments.done") => if loose.string_at(event, "arguments") is .Some(all) { r.open[i].text = all }
+        (.Server, "response.program.delta") | (.Server, "response.program_code.delta") => if loose.string_at(event, "delta") is .Some(more) { r.open[i].text.push(more) }
+        _ => {}
+    }
+}
+
+/// `item` is the whole item. It counts for more than its pieces, except for the arguments of a call.
+priv fn AnswerReader.end_item(mut r: AnswerReader, place: Option<u64>, item: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let found = r.find(place, loose.string_at(item, "id") ?? "")
+    let (slot, own_id, text) = if found is .Some(i) {
+        let o = r.open[i].clone()
+        r.open = r.open.filter { x => x.slot != o.slot }
+        (o.slot, o.id, o.text)
+    } else {
+        let slot = r.take_slot(place)
+        (slot, "item_${slot}", "")
+    }
+    let id = loose.string_at(item, "id") ?? own_id
+    let meta = inference.ProviderMeta { openai_response_id: r.response_id.clone(), openai_item_id: .Some(id.clone()) }
+    let content: inference.ContentBlock = match loose.text_at(item, "type") ?? "" {
+        "reasoning" => finished_reasoning(item, id, meta, mut out)
+        "message" => finished_text(item, slot, text, meta, mut out)
+        "function_call" => {
+            let call = loose.string_at(item, "call_id") ?? id
+            let key = inference.join_tool_call_id(call, id)
+            let name = loose.string_at(item, "name") ?? "tool"
+            let raw = if text != "" { text } else { loose.string_at(item, "arguments") ?? "" }
+            let .Some(args) = whole_arguments(raw) else {
+                // Whether that is an error depends on why the model stopped.
+                r.cut_calls.push(CutCall { key, name })
+                return
+            }
+            out.push(.ToolCallEnd { key: key.clone(), name: name.clone(), arguments: .Some(args.clone()) })
+            meta.openai_call_id = .Some(call)
+            if loose.value_at(item, "caller") is .Some(c) { if c.is_object() { meta.extra.insert(CALLER_KEY.clone(), c) } }
+            .ToolCall { id: key, name, arguments: args, provider_meta: meta }
+        }
+        "tool_search_call" => {
+            let named = loose.text_at(item, "call_id")
+            if named is .None { r.searches.push(id.clone()) }
+            server_call(SEARCH_TOOL, named ?? id, arguments_in(item), item, meta, mut out)
+        }
+        "program" => {
+            let named = loose.text_at(item, "call_id")
+            if named is .None { r.programs.push(id.clone()) }
+            let whole = code_in(item)
+            server_call(CODE_TOOL, named ?? id, code_arguments(if whole != "" { whole } else { text }), item, meta, mut out)
+        }
+        "tool_search_output" => {
+            let status = loose.string_at(item, "status") ?? "completed"
+            let tools: Vec<std.json.Value> = []
+            for t in loose.items_of(loose.value_at(item, "tools") ?? std.json.Value.Null) {
+                if (if t.is_str() { t.as_str() } else { loose.string_at(t, "name") }) is .Some(name) { tools.push(loose.text(name)) }
+            }
+            let key = loose.text_at(item, "call_id") ?? first_waiting(mut r.searches) ?? id
+            let result = loose.object([("status", loose.text(status)), ("tools", loose.list(tools))])
+            server_result(SEARCH_TOOL, key, result, status is "failed" | "error", item, meta, mut out)
+        }
+        "program_output" => {
+            let status = loose.string_at(item, "status") ?? "completed"
+            let named = config_core.either(config_core.either(loose.text_at(item, "call_id"), loose.text_at(item, "program_id")), loose.text_at(item, "caller_id"))
+            let key = named ?? first_waiting(mut r.programs) ?? id
+            let result = config_core.either(loose.value_at(item, "result"), loose.value_at(item, "output")) ?? loose.object([("status", loose.text(status))])
+            let is_error = status is "failed" | "error" | "incomplete" || loose.value_at(item, "error").is_some()
+            server_result(CODE_TOOL, key, result, is_error, item, meta, mut out)
+        }
+        _ => return
+    }
+    r.done = r.done.filter { d => d.slot != slot }
+    r.done.push(DoneItem { slot, content })
+}
+
+priv fn first_waiting(mut all: Vec<str>) -> Option<str> { try { .Some(all.remove(0)?) } catch { NotFound { .. } => .None } }
+
+/// The arguments of a call, or None if they aren't a JSON object. A tool must never run with half of them, so
+/// nothing is repaired.
+priv fn whole_arguments(raw: str) -> Option<Map<str, std.json.Value>> {
+    if raw.trim() == "" { return .Some(Map.new()) }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    config_core.object_of(v)
+}
+
+priv fn finished_reasoning(item: std.json.Value, id: str, usual: inference.ProviderMeta, mut out: Vec<inference.StreamEvent>) -> inference.ContentBlock {
+    let parts: Vec<str> = []
+    for p in loose.items_of(loose.value_at(item, "summary") ?? std.json.Value.Null) { if loose.string_at(p, "text") is .Some(s) { parts.push(s) } }
+    let text = std.text.join(parts, "\n\n")
+    let signature: Option<str> = .Some(item.encode())
+    out.push(.ThinkingEnd { stream_id: id.clone(), mode: .Summary, text: text.clone(), signature: signature.clone() })
+    let meta = usual.clone()
+    meta.openai_encrypted_reasoning = loose.member(item, "encrypted_content")
+    meta.openai_reasoning_item = .Some(item.clone())
+    .Thinking { text: text.clone(), summary: if text == "" { .None } else { .Some(text) }, signature, provider_meta: meta }
+}
+
+/// `so_far` is what came in pieces, for servers that leave it out at the end.
+priv fn finished_text(item: std.json.Value, slot: u64, so_far: str, usual: inference.ProviderMeta, mut out: Vec<inference.StreamEvent>) -> inference.ContentBlock {
+    let text = ""
+    let notes: Vec<std.json.Value> = []
+    for p in loose.items_of(loose.value_at(item, "content") ?? std.json.Value.Null) {
+        if loose.text_at(p, "type") == .Some("output_text") {
+            text.push(loose.string_at(p, "text") ?? "")
+            for n in loose.items_of(loose.value_at(p, "annotations") ?? std.json.Value.Null) { notes.push(n.clone()) }
+        } else { text.push(loose.string_at(p, "refusal") ?? "") }
+    }
+    if text == "" { text = so_far.clone() }
+    let phase = inference.TextPhase.of(loose.string_at(item, "phase") ?? "")
+    let citations = inference.citations_in(loose.list(notes))
+    let annotations: Vec<Map<str, std.json.Value>> = []
+    for n in notes { if config_core.object_of(n) is .Some(o) { annotations.push(o) } }
+    out.push(.TextEnd { block_index: slot, text: text.clone(), phase, citations: citations.clone(), annotations })
+    let meta = usual.clone()
+    if notes.len() > 0 { meta.extra.insert(NOTES_KEY.clone(), loose.list(notes)) }
+    .Text { text, phase, citations, provider_meta: meta }
+}
+
+priv fn server_call(
+    name: str, key: str, args: Map<str, std.json.Value>, item: std.json.Value, usual: inference.ProviderMeta, mut out: Vec<inference.StreamEvent>,
+) -> inference.ContentBlock {
+    out.push(.ToolCallEnd { key: key.clone(), name: name.clone(), arguments: .Some(args.clone()) })
+    let meta = usual.clone()
+    meta.extra.insert(RAW_ITEM_KEY.clone(), item.clone())
+    .ProviderNativeTool { id: usual.openai_item_id.clone() ?? "", name: name.clone(), role: .Call, arguments: args.clone(), provider_meta: meta }
+}
+
+priv fn server_result(
+    name: str, key: str, result: std.json.Value, is_error: bool, item: std.json.Value, usual: inference.ProviderMeta, mut out: Vec<inference.StreamEvent>,
+) -> inference.ContentBlock {
+    out.push(.ToolResult { key: key.clone(), name: name.clone(), result: result.clone(), is_error })
+    let meta = usual.clone()
+    meta.extra.insert(RAW_ITEM_KEY.clone(), item.clone())
+    .ProviderNativeTool { id: usual.openai_item_id.clone() ?? "", name: name.clone(), role: .Result, result: .Some(result.clone()), is_error, provider_meta: meta }
+}
+
+/// The last event. At the limit for tokens the answer counts as far as it came, but not a call that was cut.
+priv fn AnswerReader.end_answer(mut r: AnswerReader, kind: str, event: std.json.Value, response: std.json.Value, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    r.take_usage(loose.value_at(response, "usage") ?? std.json.Value.Null)
+    let reason = loose.text_at(loose.value_at(response, "incomplete_details") ?? std.json.Value.Null, "reason")
+    let is_cut = kind == "response.incomplete" && reason == .Some("max_output_tokens")
+    if !is_cut {
+        let status = (loose.string_at(response, "status") ?? "").trim()
+        if kind != "response.completed" || !(status is "" | "completed" | "in_progress" | "queued") { fail failure(kind, event, response) }
+        for c in r.cut_calls { fail inference.CallError { message: "Invalid JSON arguments for OpenAI tool call \"${c.name}\"." } }
+    }
+    for c in r.cut_calls {
+        let result = loose.object([("error", loose.text("Tool call arguments were truncated at max_output_tokens."))])
+        out.push(.ToolResult { key: c.key.clone(), name: c.name.clone(), result, is_error: true })
+    }
+    if is_cut { r.stop = .Length } else { for d in r.done { if d.content is .ToolCall { .. } { r.stop = .ToolUse } } }
+    r.is_whole = true
+}
+
+priv fn AnswerReader.take_usage(mut r: AnswerReader, u: std.json.Value) {
+    if !u.is_object() { return }
+    let (input, output) = (loose.count_at(u, "input_tokens") ?? 0, loose.count_at(u, "output_tokens") ?? 0)
+    let details = loose.value_at(u, "input_tokens_details") ?? std.json.Value.Null
+    r.usage = protocol.TurnUsage {
+        prompt_tokens: input, completion_tokens: output, total_tokens: loose.count_at(u, "total_tokens") ?? input.saturating_add(output),
+        cached_prompt_tokens: unless_zero(loose.count_at(details, "cached_tokens")), cache_write_prompt_tokens: unless_zero(loose.count_at(details, "cache_write_tokens")),
+        reasoning_output_tokens: loose.count_at(loose.value_at(u, "output_tokens_details") ?? std.json.Value.Null, "reasoning_tokens"),
+    }
+}
+
+priv fn unless_zero(n: Option<u64>) -> Option<u64> { if n == .Some(0) { .None } else { n } }

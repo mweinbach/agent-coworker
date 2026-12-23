@@ -1,0 +1,122 @@
+/// What each OpenAI model takes.
+namespace openai_responses
+
+/// From weak to strong. `max` is left out, because only the models that list it know it.
+priv const LADDER: [str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"]
+
+@derive(Eq)
+pub struct Limits {
+    /// The efforts it knows. None if we don't know them, and then any effort goes out as it is.
+    efforts: Option<Vec<str>>,
+    /// Whether it knows `xhigh`, for models whose efforts we don't know.
+    knows_xhigh: bool,
+    /// Whether it needs an effort in words even if the user sets none.
+    needs_effort: bool,
+    /// Whether it takes `temperature` and its like while it doesn't reason, and while it does.
+    takes_sampling: bool,
+    takes_sampling_while_reasoning: bool,
+    /// Whether it has `prompt_cache_options`, which replaced `prompt_cache_retention`.
+    has_cache_options: bool,
+    /// Whether fast mode exists for it in the EU.
+    is_fast_in_eu: bool,
+    /// Whether it's of the GPT-5 family. These take a hint in words not to reason.
+    takes_hint: bool,
+}
+
+/// The limits of `model`. `known` is its entry in models.dev, which says more about most of them.
+pub fn Limits.of(model: str, known: Option<config_core.ModelsDevModel>) -> Limits {
+    let id = std.text.ascii_lower_str(model.trim())
+    let (major, minor, variant) = version_of(id)
+    let is_astra = is_of(id, "gpt-6-astra")
+    let out = Limits {
+        efforts: documented_efforts(major, minor, variant), knows_xhigh: is_at_least(major, minor, 2), needs_effort: is_astra,
+        takes_sampling: !is_astra, takes_sampling_while_reasoning: !is_astra, has_cache_options: is_at_least(major, minor, 6),
+        is_fast_in_eu: !is_astra && !is_of(id, "gpt-6-sol"), takes_hint: id.starts_with("gpt-5"),
+    }
+    if is_astra { out.efforts = .Some(["low", "medium", "high", "xhigh"]) }
+    let .Some(m) = known else { return out }
+    let listed: Vec<str> = if m.can_reason() { m.listed_efforts() } else { [] }
+    if listed.len() > 0 { out.efforts = .Some(listed) }
+    if m.temperature == .Some(false) { out.takes_sampling = false }
+    if m.can_reason() { out.takes_sampling_while_reasoning = false }
+    out
+}
+
+/// Whether `id` is `family` or one of its variants.
+priv fn is_of(id: str, family: str) -> bool { id == family || id.starts_with("${family}-") }
+
+/// Whether it's GPT-5 from this minor version on, or a later GPT.
+priv fn is_at_least(major: u64, minor: u64, wanted: u64) -> bool { major > 5 || (major == 5 && minor >= wanted) }
+
+/// The parts of an id such as `gpt-5.4-mini`: 5, 4 and `-mini`. Zeros for any other id.
+priv fn version_of(id: str) -> (u64, u64, str) {
+    if !id.starts_with("gpt-") { return (0, 0, "") }
+    let (major, rest) = number_at_start(id[4..].clone())
+    if !rest.starts_with(".") { return (major, 0, rest) }
+    let (minor, variant) = number_at_start(rest[1..].clone())
+    (major, minor, variant)
+}
+
+priv fn number_at_start(s: str) -> (u64, str) {
+    let end: u64 = 0
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    (std.num.parse_u64(s[0..end]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }, s[end..].clone())
+}
+
+/// The efforts of the GPT-5 family from OpenAI's model pages, for models that models.dev doesn't have.
+priv fn documented_efforts(major: u64, minor: u64, variant: str) -> Option<Vec<str>> {
+    if major != 5 { return .None }
+    match variant {
+        "" | "-mini" | "-nano" => .Some(match minor {
+            0 => ["minimal", "low", "medium", "high"]
+            1 => ["none", "low", "medium", "high"]
+            _ => ["none", "low", "medium", "high", "xhigh"]
+        })
+        "-pro" => match minor {
+            0 => .Some(["high"])
+            1 => .None
+            _ => .Some(["medium", "high", "xhigh"])
+        }
+        _ => .None
+    }
+}
+
+/// The effort to send for `word`, which the user chose. None if it means nothing to the model.
+fn Limits.effort(l: Limits, word: str) -> Option<str> {
+    let asked = std.text.ascii_lower_str(word)
+    let all = l.efforts.clone() ?? []
+    if all.contains(asked) && asked is "none" | "max" { return .Some(asked) }
+    let wanted = match asked {
+        // GPT-5 gets the hint for this.
+        "none" => if all.len() == 0 || l.takes_hint { return .None } else { "none" }
+        // The older name for the highest.
+        "xhigh" | "max" => if l.knows_xhigh || all.contains("xhigh") { "xhigh" } else { "high" }
+        "light" => "low"
+        "minimal" | "low" | "medium" | "high" => asked
+        _ => return .None
+    }
+    .Some(if all.len() == 0 { wanted } else { nearest(wanted, all) })
+}
+
+/// The effort in `all` that is closest to `wanted`, and the higher one of two.
+priv fn nearest(wanted: str, all: [str]) -> str {
+    let target = rank(wanted) ?? 0
+    let (best, best_rank): (str, Option<u64>) = (wanted.clone(), .None)
+    for e in all {
+        let .Some(at) = rank(e) else { continue }
+        let is_better = if best_rank is .Some(have) {
+            let (new, old) = (std.num.max(at, target) - std.num.min(at, target), std.num.max(have, target) - std.num.min(have, target))
+            new < old || (new == old && at > have)
+        } else { true }
+        if is_better {
+            best = e.clone()
+            best_rank = .Some(at)
+        }
+    }
+    best
+}
+
+priv fn rank(effort: str) -> Option<u64> {
+    for i in 0..LADDER.len() { if LADDER[i] == effort { return .Some(i) } }
+    .None
+}

@@ -28,6 +28,12 @@ pub fn text_at(v: std.json.Value, key: str) -> Option<str> {
     if s == "" { .None } else { .Some(s) }
 }
 
+/// The string at `key`, even if it's empty.
+pub fn string_at(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
 /// The number at `key` if it's whole and not negative.
 pub fn count_at(v: std.json.Value, key: str) -> Option<u64> {
     let .Some(x) = v.get_view(key) else { return .None }

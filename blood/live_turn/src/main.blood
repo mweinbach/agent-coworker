@@ -50,18 +50,21 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
     let key: Option<str> = .None
     for name in spec.api_key_env_vars { if key is .None { key = env.get(name) } }
     let messages: Vec<inference.Message> = [message("m0", .User, .Text { text: question.clone() })]
+    // What the provider keeps, so that the next step only sends what is new.
+    let continuation: Option<inference.Continuation> = .None
     for round in 1..MOST_ROUNDS + 1 {
         let began = std.sys.Clock.now()
         let request = inference.StepRequest {
             model: model.clone(), turn_id: "live", api_key: key.clone(), base_url: env.get("COWORK_LIVE_BASE_URL"),
             system_prompt: "You are a calculator.", messages: messages.clone(), tools: [adder()],
-            policy: inference.RequestPolicy { max_attempts: 2 },
+            policy: inference.RequestPolicy { max_attempts: 2 }, continuation: continuation.clone(),
         }
         let result = provide { Printed(began) } {
             providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env)) catch { e => fail Problem { why: std.text.show(e) } }
         }
         say("${ms_since(began)} ms: step ${round} is done. ${wire.encode<protocol.TurnUsage>(result.usage)}")
-        messages.push(result.message.clone())
+        if result.message.for_replay() is .Some(m) { messages.push(m) }
+        continuation = result.continuation.clone()
         let calls: u64 = 0
         for block in result.message.content {
             let .ToolCall { id: call, name, arguments, .. } = block else { continue }

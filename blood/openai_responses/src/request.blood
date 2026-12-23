@@ -1,0 +1,129 @@
+/// Makes the body of a request.
+namespace openai_responses
+
+/// Where a tool call keeps the program that made it, if the model didn't call the tool itself.
+const CALLER_KEY: str = "openaiCaller"
+
+/// Where a call of one of OpenAI's own tools keeps the item it came in, which goes back unchanged.
+const RAW_ITEM_KEY: str = "openaiRawItem"
+
+/// The body for `request`. With `kept`, it only has what OpenAI doesn't know yet.
+pub fn body(request: inference.StepRequest, limits: Limits, kept: Option<Kept>) -> std.json.Value {
+    let from: u64 = if kept is .Some(k) { k.messages } else { 0 }
+    let input = input_items(request, from)
+    let reasoning = reasoning_for(request, limits)
+    // OpenAI's own way to keep these models from reasoning. It would be the only new thing if the model just
+    // goes on with its code.
+    if reasoning is .None && limits.takes_hint && !(kept.is_some() && from == request.messages.len()) {
+        input.push(said("developer", "# Juice: 0 !important"))
+    }
+
+    let body: Map<str, std.json.Value> = Map.new()
+    body.insert("model", loose.text(request.model))
+    // OpenAI doesn't keep the instructions with the conversation.
+    body.insert("instructions", loose.text(request.system_prompt))
+    body.insert("input", loose.list(input))
+    body.insert("stream", loose.flag(true))
+    body.insert("store", loose.flag(is_stored(request)))
+    body.insert("truncation", loose.text(request.word(.Openai, ["truncation"]) ?? "auto"))
+    if kept is .Some(k) { body.insert("previous_response_id", loose.text(k.response_id)) }
+    if request.option(.Openai, ["metadata"]) is .Some(m) { if m.is_object() && m.len() > 0 { body.insert("metadata", m) } }
+    if request.option(.Openai, ["maxTokens", "maxOutputTokens", "max_tokens", "max_output_tokens"]) is .Some(x) {
+        if x.as_u64() is .Some(n) { body.insert("max_output_tokens", std.json.Value.from_u64(n)) }
+    }
+
+    // Without an effort most models reason too.
+    let reasons = if reasoning is .Some(r) { loose.text_at(r, "effort") != .Some("none") } else { true }
+    let samples = limits.takes_sampling && (limits.takes_sampling_while_reasoning || !reasons)
+    if samples {
+        if request.option(.Openai, ["temperature"]) is .Some(x) { if x.is_number() { body.insert("temperature", x) } }
+        if request.option(.Openai, ["topP", "top_p"]) is .Some(x) { if x.is_number() { body.insert("top_p", x) } }
+        if request.option(.Openai, ["topLogprobs", "top_logprobs"]) is .Some(x) { if x.as_u64() is .Some(n) { body.insert("top_logprobs", std.json.Value.from_u64(n)) } }
+    }
+
+    let include: Vec<str> = []
+    for x in loose.items_of(request.option(.Openai, ["include"]) ?? std.json.Value.Null) {
+        let .Some(name) = x.as_str() else { continue }
+        if samples || name != "message.output_text.logprobs" { include.push(name) }
+    }
+    if reasoning is .Some(r) {
+        body.insert("reasoning", r)
+        // Without it, reasoning can only go back to OpenAI while it keeps the conversation.
+        if !include.contains("reasoning.encrypted_content") { include.push("reasoning.encrypted_content") }
+    }
+    if include.len() > 0 { body.insert("include", loose.list([loose.text(name) for name in include])) }
+
+    let text: Map<str, std.json.Value> = Map.new()
+    if request.word(.Openai, ["textVerbosity"]) is .Some(v) { text.insert("verbosity", loose.text(v)) }
+    if request.option(.Openai, ["responseFormat", "response_format"]) is .Some(x) { if answer_format(x) is .Some(f) { text.insert("format", f) } }
+    if text.len() > 0 { body.insert("text", config_core.object_value(text)) }
+
+    add_cache(request, limits, mut body)
+    if request.word(.Openai, ["serviceTier", "service_tier"]) is .Some(tier) {
+        let in_eu = std.text.eq_ignore_ascii_case(request.word(.Openai, ["dataResidency", "data_residency"]) ?? "", "eu")
+        let is_fast = std.text.ascii_lower_str(tier) is "fast" | "priority"
+        if !(in_eu && is_fast && !limits.is_fast_in_eu) { body.insert("service_tier", loose.text(tier)) }
+    }
+
+    if !request.tools_are_off() && request.tools.len() > 0 { body.insert("tools", loose.list(tools_json(request))) }
+    config_core.object_value(body)
+}
+
+/// Whether OpenAI keeps the answer, so that the next request can build on it.
+fn is_stored(request: inference.StepRequest) -> bool {
+    let store = request.option(.Openai, ["store"]) ?? std.json.Value.Null
+    store.as_bool() ?? true
+}
+
+/// The body's `reasoning`. None leaves it to the model.
+priv fn reasoning_for(request: inference.StepRequest, limits: Limits) -> Option<std.json.Value> {
+    let asked = request.word(.Openai, ["reasoningEffort", "reasoning_effort", "effort"])
+    let effort: Option<str> = if asked is .Some(word) { limits.effort(word) } else { .None }
+    if effort is .None && limits.needs_effort { effort = .Some("low") }
+    if effort == .Some("none") { return .Some(loose.object([("effort", loose.text("none"))])) }
+    let summary = request.word(.Openai, ["reasoningSummary"])
+    if effort is .None {
+        let is_off = std.text.ascii_lower_str(asked ?? "") is "none" | "dynamic"
+        if is_off || summary is .None { return .None }
+    }
+    .Some(loose.object([("effort", loose.text(effort ?? "medium")), ("summary", loose.text(summary ?? "auto"))]))
+}
+
+/// The user's format for the answer, in this API's form. It may be just a schema, or in the form of Chat
+/// Completions.
+priv fn answer_format(x: std.json.Value) -> Option<std.json.Value> {
+    let format = config_core.object_of(x) ?? Map.new()
+    if format.len() == 0 { return .None }
+    match loose.text_at(x, "type") ?? "" {
+        "text" | "json_object" => return .Some(x.clone())
+        "json_schema" => {
+            if !format.contains("schema") {
+                if format.get_view("json_schema") is .Some(inner) { if config_core.object_of(inner) is .Some(flat) { format = flat } }
+            }
+            format.insert("type", loose.text("json_schema"))
+        }
+        _ => {
+            format = Map.new()
+            format.insert("type", loose.text("json_schema"))
+            format.insert("schema", x.clone())
+        }
+    }
+    if !format.contains("name") { format.insert("name", loose.text("response")) }
+    .Some(config_core.object_value(format))
+}
+
+/// What OpenAI should keep of the prompt for the next request, and for how long.
+priv fn add_cache(request: inference.StepRequest, limits: Limits, mut body: Map<str, std.json.Value>) {
+    if request.word(.Openai, ["promptCacheKey", "prompt_cache_key"]) is .Some(key) { body.insert("prompt_cache_key", loose.text(key)) }
+    let time = request.word(.Openai, ["promptCacheRetention", "prompt_cache_retention"])
+    if !limits.has_cache_options {
+        if time is .Some(t) { body.insert("prompt_cache_retention", loose.text(t)) }
+        return
+    }
+    match time {
+        .Some("none") => {}
+        // The longest there is now.
+        .Some(t) => body.insert("prompt_cache_options", loose.object([("ttl", loose.text(if t is "24h" | "12h" { "12h" } else { "30m" }))]))
+        .None => if request.option(.Openai, ["prompt_cache_options"]) is .Some(own) { if !own.is_null() { body.insert("prompt_cache_options", own) } }
+    }
+}

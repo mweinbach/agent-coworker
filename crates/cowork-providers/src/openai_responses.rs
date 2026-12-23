@@ -2481,6 +2481,9 @@ impl OpenAiStreamState {
 }
 
 #[cfg(test)]
+mod blood_interop_tests;
+
+#[cfg(test)]
 mod payload_options_tests {
     use super::*;
 

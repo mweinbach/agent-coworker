@@ -68,22 +68,28 @@ pub fn read_stream<R: inference.AnswerReader>(mut reader: R, frames: std.json.Va
     (loose.list([event_json(e) for e in events]), end)
 }
 
+priv fn add_phase(phase: Option<inference.TextPhase>, mut o: Map<str, std.json.Value>) { if phase is .Some(p) { o.insert("phase", loose.text(p.text())) } }
+
 /// The event as Rust writes it, without what is empty.
 priv fn event_json(e: inference.StreamEvent) -> std.json.Value {
     let o: Map<str, std.json.Value> = Map.new()
     let kind = match e {
-        .TextStart { block_index, .. } => {
+        .TextStart { block_index, phase } => {
             o.insert("block_index", std.json.Value.from_u64(block_index))
+            add_phase(phase, mut o)
             "text_start"
         }
-        .TextDelta { block_index, delta, .. } => {
+        .TextDelta { block_index, delta, phase } => {
             o.insert("block_index", std.json.Value.from_u64(block_index))
+            add_phase(phase, mut o)
             o.insert("delta", loose.text(delta))
             "text_delta"
         }
-        .TextEnd { block_index, text, citations, .. } => {
+        .TextEnd { block_index, text, phase, citations, annotations } => {
             o.insert("block_index", std.json.Value.from_u64(block_index))
             o.insert("text", loose.text(text))
+            add_phase(phase, mut o)
+            if annotations.len() > 0 { o.insert("annotations", loose.list([config_core.object_value(a) for a in annotations])) }
             if citations.len() > 0 { o.insert("citations", loose.list([json_of<inference.Citation>(c) for c in citations])) }
             "text_end"
         }

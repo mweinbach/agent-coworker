@@ -19,6 +19,9 @@
 pub mod anthropic_messages;
 pub mod antigravity_acp;
 pub mod bedrock;
+#[cfg(test)]
+#[path = "../tests/integration/blood_interop/shared.rs"]
+mod blood_interop_shared;
 pub mod catalog;
 pub mod chat_completions;
 pub mod claude_sdk;

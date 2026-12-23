@@ -53,7 +53,7 @@ test "what a server refused" {
             let native = wire.decode<inference.NativeTools>(interop.get(c, "plan"))?
             let message = interop.str_in(c, "message")
             let e = if interop.get(c, "status").as_u64() is .Some(s) { inference.CallError.http(s.to_u16(), message, Map.new()) } else { inference.CallError { message } }
-            let RefusedTools { search, code } = refused_tools(e, native)
+            let inference.RefusedTools { search, code } = refused_tools(e, native)
             check_same(c.encode(), loose.list([loose.flag(search), loose.flag(code)]), loose.list([interop.get(c, "search"), interop.get(c, "code")]))
         }
     }

@@ -1,0 +1,115 @@
+/// What Blood does differently from Rust, see `lib.blood`, and what the comparison doesn't reach.
+namespace openai_responses
+
+priv fn limits_of(model: str) -> Limits fails { wire.Invalid, std.json.Bad } {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let specs = config_core.ProviderSpecs.bundled()?
+    Limits.of(model, if catalog.model(specs.of(.Openai), model) is .Some(m) { .Some(m.to_owned()) } else { .None })
+}
+
+/// The body for `model` with `options`, which are JSON.
+priv fn body_with(model: str, options: str) -> std.json.Value fails { wire.Invalid, std.json.Bad } {
+    let request = inference.StepRequest { model: model.clone(), turn_id: "t", options: config_core.object_of(std.json.Value.parse(options)?) ?? Map.new() }
+    body(request, limits_of(model)?, .None)
+}
+
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+test "the address" {
+    let usual = "https://api.openai.com/v1"
+    for (own, url) in [
+        ("", "https://api.openai.com/v1/responses"), (" ", "https://api.openai.com/v1/responses"),
+        ("https://api.openai.com", "https://api.openai.com/v1/responses"), ("https://API.openai.com/", "https://API.openai.com/v1/responses"),
+        (" https://a.example/v1/ ", "https://a.example/v1/responses"), ("https://a.example/v1/responses/", "https://a.example/v1/responses"),
+        ("https://a.example", "https://a.example/responses"),
+    ] { assert endpoint(usual, .Some(own.clone())) == url }
+    assert endpoint(usual, .None) == "https://api.openai.com/v1/responses"
+}
+
+test "sampling only goes to models that take it" {
+    let asked = "\"temperature\":0.5,\"topP\":0.9,\"topLogprobs\":2,\"include\":[\"message.output_text.logprobs\"]"
+    for (model, effort, takes) in [
+        ("gpt-4.1", "", true), ("some-model", "high", true), ("gpt-5.4", "none", true), ("gpt-5.4", "low", false),
+        // It may reason if nobody says how much.
+        ("gpt-5.4", "", false), ("gpt-5", "none", false), ("o3", "low", false), ("gpt-6.1-sol", "none", false), ("gpt-6-astra", "", false),
+    ] {
+        let sent = body_with(model, "{\"effort\":\"${effort}\",${asked}}")?
+        for key in ["temperature", "top_p", "top_logprobs"] { assert has(sent, key) == takes }
+        assert sent.encode().contains("message.output_text.logprobs") == takes
+    }
+}
+
+test "the lowest effort for models that always reason" {
+    for (model, effort) in [("o3", "low"), ("gpt-6.1-sol", "low"), ("gpt-6.2-astra", "low"), ("gpt-6-sol", "none"), ("gpt-6-astra", "low")] {
+        assert loose.text_at(body_with(model, "{\"effort\":\"none\"}")?.get("reasoning")?, "effort") == .Some(effort.clone())
+    }
+}
+
+test "how long OpenAI keeps a prompt" {
+    for (model, time, ttl) in [
+        ("gpt-5.6-sol", "24h", "12h"), ("gpt-6-astra", "24h", "12h"), ("gpt-6.1-sol", "in_memory", "30m"), ("gpt-6-sol", "12h", "12h"),
+    ] {
+        let sent = body_with(model, "{\"promptCacheRetention\":\"${time}\"}")?
+        assert !has(sent, "prompt_cache_retention") && loose.text_at(sent.get("prompt_cache_options")?, "ttl") == .Some(ttl.clone())
+    }
+    assert !has(body_with("gpt-5.6", "{\"promptCacheRetention\":\"none\"}")?, "prompt_cache_options")
+    assert loose.text_at(body_with("gpt-5.5", "{\"promptCacheRetention\":\"24h\"}")?, "prompt_cache_retention") == .Some("24h")
+}
+
+test "no fast mode in the EU for the models that lack it" {
+    for (model, takes) in [("gpt-6-sol", false), ("gpt-6-astra", false), ("gpt-6-luna", true), ("gpt-5.4", true)] {
+        assert has(body_with(model, "{\"serviceTier\":\"priority\",\"dataResidency\":\"eu\"}")?, "service_tier") == takes
+        assert has(body_with(model, "{\"serviceTier\":\"priority\"}")?, "service_tier")
+    }
+}
+
+priv fn a_message(role: inference.Role, text: str) -> inference.Message {
+    inference.Message { id: "m", role, content: [.Text { text: text.clone(), phase: .Some(.FinalAnswer) }], created_at: "2026-12-01T00:00:00Z" }
+}
+
+test "an answer keeps its phase for its own model" {
+    let answer = a_message(.Assistant, "Hi")
+    answer.provider = .Some("openai")
+    answer.api = .Some(API.clone())
+    answer.model = .Some("gpt-5.4")
+    for (model, phase) in [("gpt-5.4", Option<str>.Some("final_answer")), ("gpt-5.5", Option<str>.None)] {
+        let input = input_items(inference.StepRequest { model: model.clone(), turn_id: "t", messages: [answer.clone()] }, 0)
+        assert loose.text_at(input[0], "phase") == phase
+    }
+}
+
+test "nothing to go on from if OpenAI keeps nothing" {
+    let request = inference.StepRequest { model: "m", turn_id: "t", messages: [a_message(.User, "Hi")] }
+    let answer = a_message(.Assistant, "Hi")
+    assert continuation_after(request, answer, "now") == .None
+    answer.provider_meta.openai_response_id = .Some("resp_1")
+    let stored = continuation_after(request, answer, "now")
+    assert stored.is_some()
+
+    let next = request.clone()
+    if answer.for_replay() is .Some(m) { next.messages.push(m) }
+    next.messages.push(a_message(.User, "And?"))
+    next.continuation = stored.clone()
+    assert kept_of(next) == .Some(Kept { response_id: "resp_1", messages: 2 })
+
+    request.options.insert("store", loose.flag(false))
+    assert continuation_after(request, answer, "now") == .None
+    next.options.insert("store", loose.flag(false))
+    assert kept_of(next) == .None
+}
+
+test "a server that keeps no answers" {
+    for message in ["llama.cpp does not support 'previous_response_id'.", "Unsupported parameter: previous_response_id"] { assert is_forgotten(inference.CallError { message: message.clone() }) }
+    assert !is_forgotten(inference.CallError { message: "This model does not support images." })
+}
+
+test "nothing counts after the last event, nor a field of the wrong type" {
+    let reader = AnswerReader.new("m")
+    let events: Vec<inference.StreamEvent> = []
+    assert !reader.add("{\"type\":\"response.output_item.added\",\"output_index\":\"0\",\"item\":{\"type\":\"message\"}}", mut events)?
+    assert !reader.add("{\"type\":\"response.output_text.delta\",\"delta\":3}", mut events)?
+    assert !reader.add("{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}}", mut events)?
+    assert reader.add("{\"type\":\"response.completed\"}", mut events)?
+    let result = reader.finish("id", "now", mut events)?
+    assert result.message.id == "id" && result.message.content.len() == 1
+}

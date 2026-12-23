@@ -109,7 +109,7 @@ pub impl inference.AnswerReader for AnswerReader {
         for b in r.blocks { if b.content is .Some(c) { content.push(c.clone()) } }
         let meta = inference.ProviderMeta { anthropic_effort: r.effort.clone() }
         if r.container is .Some(c) { meta.extra.insert(CONTAINER_KEY.clone(), c.clone()) }
-        if r.is_paused { meta.extra.insert("requiresContinuationStep", loose.flag(true)) }
+        if r.is_paused { meta.extra.insert(inference.GOES_ON_KEY.clone(), loose.flag(true)) }
         // `input` leaves out what the cache had or took.
         let prompt = r.input.saturating_add(r.cache_read).saturating_add(r.cache_write)
         inference.StepResult {
@@ -229,33 +229,27 @@ priv fn AnswerReader.add_piece(mut r: AnswerReader, index: u64, delta: std.json.
     let kind = loose.text_at(delta, "type") ?? ""
     match r.blocks[i].kind {
         .Text => {
-            if kind == "text_delta" { if piece_at(delta, "text") is .Some(more) {
+            if kind == "text_delta" { if loose.string_at(delta, "text") is .Some(more) {
                 r.blocks[i].text.push(more)
                 out.push(.TextDelta { block_index: index, delta: more })
             } }
             if kind == "citations_delta" { if loose.value_at(delta, "citation") is .Some(c) { for found in inference.citations_in(c) { r.blocks[i].citations.push(found.clone()) } } }
         }
         .Thinking => {
-            if kind == "thinking_delta" { if piece_at(delta, "thinking") is .Some(more) {
+            if kind == "thinking_delta" { if loose.string_at(delta, "thinking") is .Some(more) {
                 r.blocks[i].text.push(more)
                 out.push(.ThinkingDelta { stream_id: "thinking_${index}", mode: .Reasoning, delta: more })
             } }
-            if kind == "signature_delta" { if piece_at(delta, "signature") is .Some(more) { r.blocks[i].signature.push(more) } }
+            if kind == "signature_delta" { if loose.string_at(delta, "signature") is .Some(more) { r.blocks[i].signature.push(more) } }
         }
         .Call | .ServerCall => {
-            if kind == "input_json_delta" { if piece_at(delta, "partial_json") is .Some(more) {
+            if kind == "input_json_delta" { if loose.string_at(delta, "partial_json") is .Some(more) {
                 r.blocks[i].text.push(more)
                 out.push(.ToolCallDelta { key: r.blocks[i].id.clone(), name: r.blocks[i].name.clone(), delta: more })
             } }
         }
         .Redacted | .ServerResult => {}
     }
-}
-
-/// The string at `key`, even if it's empty.
-priv fn piece_at(v: std.json.Value, key: str) -> Option<str> {
-    let .Some(x) = v.get_view(key) else { return .None }
-    x.as_str()
 }
 
 priv fn AnswerReader.end_block(mut r: AnswerReader, index: u64, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
@@ -346,7 +340,7 @@ priv fn summary_of(kind: str, result: std.json.Value) -> (str, bool) {
     if inner.ends_with("_error") { return ("${kind} error: ${loose.text_at(result, "error_code") ?? "server_tool_error"}", true) }
     if inner == "tool_search_tool_search_result" { if loose.value_at(result, "tool_references") is .Some(found) { if found.is_array() {
         let names: Vec<str> = []
-        for f in loose.items_of(found) { if piece_at(f, "tool_name") is .Some(name) { names.push(name) } }
+        for f in loose.items_of(found) { if loose.string_at(f, "tool_name") is .Some(name) { names.push(name) } }
         return (if names.len() == 0 { "No matching tools found." } else { "Matched tools: ${std.text.join(names, ", ")}" }, false)
     } } }
     if inner is "code_execution_result" | "bash_code_execution_result" | "encrypted_code_execution_result" {

@@ -45,6 +45,29 @@ pub fn StepRequest.set_native_tools(mut r: StepRequest, native: NativeTools) {
     if v is .Ok(raw) { r.options.insert(NATIVE_TOOLS_OPTION.clone(), raw) }
 }
 
+/// The provider's own tools that a server refused. Older servers and other companies' copies of an API don't
+/// have them.
+@derive(Copy, Eq)
+pub struct RefusedTools { pub search: bool = false, pub code: bool = false }
+
+pub fn RefusedTools.any(r: RefusedTools) -> bool { r.search || r.code }
+
+/// The same request without the native tools that were refused.
+pub fn StepRequest.without_refused(r: StepRequest, refused: RefusedTools) -> StepRequest {
+    let native = r.native_tools() ?? NativeTools {}
+    if refused.search {
+        native.search = .None
+        native.deferred = []
+    }
+    if refused.code {
+        native.code_calls = .None
+        native.for_code = []
+    }
+    let out = r.clone()
+    out.set_native_tools(native)
+    out
+}
+
 /// Tools that ask the user, only pass a call on, or show the model something it has to see itself.
 priv const NOT_FOR_CODE: [str; 7] = ["askuserquestion", "toolsearch", "toolcall", "mcpcall", "codemode", "html_render", "html_preview"]
 

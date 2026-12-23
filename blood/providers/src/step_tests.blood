@@ -204,3 +204,121 @@ test "asks again without the native tools that Anthropic's server refused" {
         assert other.requests.len() == 1 && error_of(other).contains("bad role")
     }
 }
+
+/// An answer in OpenAI's format that says "Hi" and calls a tool.
+priv fn openai_answer(id: str) -> str {
+    let all = HEAD.clone()
+    let text = "{\"type\":\"message\",\"id\":\"msg_1\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hi\"}]}"
+    let call = "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"add\",\"arguments\":\"{\\\"a\\\":1}\"}"
+    for data in [
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"${id}\"}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}",
+        "{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"Hi\"}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":${text}}",
+        "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"add\"}}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":${call}}",
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"${id}\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}",
+    ] { all.push("data: ${data}\n\n") }
+    all
+}
+
+priv fn a_message(role: inference.Role, content: inference.ContentBlock) -> inference.Message {
+    inference.Message { id: "m", role, content: [content.clone()], created_at: "2026-12-01T00:00:00Z" }
+}
+
+/// The JSON in a request.
+priv fn body_of(request: str) -> std.json.Value fails { NotFound, std.json.Bad } { std.json.Value.parse(request[request.find("\r\n\r\n")? + 4..])? }
+
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+/// A request that goes on from OpenAI's last answer, whose id is `resp_1`.
+priv fn next_openai_request(first: inference.StepRequest) -> inference.StepRequest
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    let next = first.clone()
+    let o = outcome_with(.Openai, first, [openai_answer("resp_1")])?
+    let .Ok(r) = o.result else { assert error_of(o) == ""; return next }
+    if r.message.for_replay() is .Some(m) { next.messages.push(m) }
+    next.messages.push(a_message(.Tool, .ToolResult { tool_call_id: "c1|fc_1", content: [.Text { text: "2" }] }))
+    next.continuation = r.continuation.clone()
+    next
+}
+
+priv fn openai_request() -> inference.StepRequest {
+    inference.StepRequest { model: "gpt-5.4", turn_id: "t", api_key: .Some("k"), messages: [a_message(.User, .Text { text: "Go" })] }
+}
+
+test "a step with OpenAI" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let o = outcome_with(.Openai, openai_request(), [BUSY, openai_answer("resp_1")])?
+        let .Ok(r) = o.result else { assert error_of(o) == ""; return }
+        assert o.sent == ["text Hi", "all Hi", "call add", "with {\"a\":1}"]
+        assert r.message.id == "resp_1" && r.message.content.len() == 2
+        assert r.usage.total_tokens == 5
+        assert r.continuation.is_some()
+        assert o.requests.len() == 2
+        assert o.requests[1].starts_with("POST /v1/responses HTTP/1.1\r\n")
+        assert std.text.ascii_lower_str(o.requests[1]).contains("authorization: bearer k\r\n")
+    }
+}
+
+test "keys for OpenAI" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        assert error_of(outcome_of(.Openai, .None, [])?) == "Missing API key for provider openai."
+        assert error_of(outcome_of(.Openai, .Some("a\nb"), [])?) == "The API key for provider openai has characters that no key can have."
+    }
+}
+
+test "the next step with OpenAI only sends what is new" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let next = next_openai_request(openai_request())?
+        let o = outcome_with(.Openai, next, [openai_answer("resp_2")])?
+        assert error_of(o) == "" && o.requests.len() == 1
+        let sent = body_of(o.requests[0])?
+        assert loose.text_at(sent, "previous_response_id") == .Some("resp_1")
+        // The result, and the hint not to reason.
+        let input = loose.items_of(sent.get("input")?)
+        assert input.len() == 2 && loose.text_at(input[0], "type") == .Some("function_call_output")
+        // With another system prompt it has to begin again.
+        next.system_prompt = "New"
+        let changed = body_of(outcome_with(.Openai, next, [openai_answer("resp_2")])?.requests[0])?
+        assert !has(changed, "previous_response_id") && loose.items_of(changed.get("input")?).len() == 5
+    }
+}
+
+test "sends everything again if OpenAI forgot the last answer" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let next = next_openai_request(openai_request())?
+        let forgot = refusal("Previous response with id 'resp_1' not found.")
+        // Not even the try after a busy server asks for it again.
+        let o = outcome_with(.Openai, next, [forgot.clone(), BUSY, openai_answer("resp_2")])?
+        assert error_of(o) == "" && o.requests.len() == 3
+        assert has(body_of(o.requests[0])?, "previous_response_id")
+        for i in 1..3 {
+            let sent = body_of(o.requests[i])?
+            assert !has(sent, "previous_response_id") && loose.items_of(sent.get("input")?).len() == 5
+        }
+        if o.result is .Ok(r) { assert r.continuation.is_some() }
+        assert outcome_with(.Openai, next, [forgot.clone(), forgot])?.requests.len() == 2
+    }
+}
+
+test "asks again without the native tools that OpenAI's server refused" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let first = openai_request()
+        first.tools = [inference.ToolDefinition { name: "add", description: "Adds.", parameters: std.json.Value.parse("{\"type\":\"object\"}")? }]
+        first.set_native_tools(inference.NativeTools { search: .Some(.OpenaiResponses), deferred: ["add"], code_calls: .Some(.OpenaiResponses), for_code: ["add"] })
+        let next = next_openai_request(first)?
+        let o = outcome_with(.Openai, next, [refusal("Unknown tool type: tool_search"), refusal("Unknown tool type: programmatic_tool_calling"), openai_answer("resp_2")])?
+        assert error_of(o) == "" && o.requests.len() == 3
+        assert o.requests[0].contains("defer_loading") && o.requests[0].contains("allowed_callers")
+        assert !o.requests[1].contains("defer_loading") && o.requests[1].contains("allowed_callers")
+        assert !o.requests[1].contains("previous_response_id")
+        assert !o.requests[2].contains("allowed_callers") && o.requests[2].contains("\"add\"")
+        // A step that has the same refusals behind it can go on from this one.
+        let .Ok(r) = o.result else { return }
+        let plain = next.clone()
+        plain.set_native_tools(inference.NativeTools {})
+        assert r.continuation == openai_responses.continuation_after(plain, r.message, r.message.created_at)
+    }
+}

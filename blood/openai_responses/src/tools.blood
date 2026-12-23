@@ -1,0 +1,46 @@
+/// The tools in a request.
+namespace openai_responses
+
+/// The user's tools, and OpenAI's own for finding them and for calling them from code.
+fn tools_json(request: inference.StepRequest) -> Vec<std.json.Value> {
+    let native = request.native_tools() ?? inference.NativeTools {}
+    let search: Option<str> = match native.search {
+        .Some(.OpenaiResponses) => .Some("tool_search")
+        .Some(.OpenrouterResponses) => .Some("openrouter:tool_search")
+        _ => .None
+    }
+    let runs_code = native.code_calls == .Some(.OpenaiResponses)
+    let out: Vec<std.json.Value> = []
+    for t in request.tools {
+        let o: Map<str, std.json.Value> = Map.new()
+        o.insert("type", loose.text("function"))
+        o.insert("name", loose.text(t.name))
+        o.insert("description", loose.text(t.description))
+        o.insert("parameters", t.parameters.clone())
+        o.insert("strict", loose.flag(false))
+        if search.is_some() && native.deferred.contains(t.name) { o.insert("defer_loading", loose.flag(true)) }
+        if runs_code && native.for_code.contains(t.name) { o.insert("allowed_callers", loose.list([loose.text("direct"), loose.text("programmatic")])) }
+        out.push(config_core.object_value(o))
+    }
+    if search is .Some(kind) { out.push(loose.object([("type", loose.text(kind))])) }
+    if runs_code { out.push(loose.object([("type", loose.text("programmatic_tool_calling"))])) }
+    out
+}
+
+/// Which of the tools in `native` the server refused with `e`.
+pub fn refused_tools(e: inference.CallError, native: inference.NativeTools) -> inference.RefusedTools {
+    let about_request = if e.status is .Some(s) { s is 400 | 404 | 422 } else { e.kind is .Refused }
+    if !about_request { return inference.RefusedTools {} }
+    let s = std.text.ascii_lower_str(e.message)
+    let search = s.contains("tool_search") || s.contains("defer_loading")
+    let code = s.contains("programmatic_tool_calling") || s.contains("allowed_callers")
+    if !search && !code && (s.contains("tools[") || s.contains("param: tools")) {
+        for word in ["invalid", "unknown", "unsupported", "not supported", "unrecognized"] {
+            if s.contains(word) {
+                search = true
+                code = true
+            }
+        }
+    }
+    inference.RefusedTools { search: search && native.search.is_some(), code: code && native.code_calls.is_some() }
+}

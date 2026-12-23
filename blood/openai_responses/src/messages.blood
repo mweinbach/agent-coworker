@@ -1,0 +1,206 @@
+/// The conversation in a request.
+namespace openai_responses
+
+/// The items so far, and the tool calls of the last answer.
+priv struct Input {
+    out: Vec<std.json.Value> = [],
+    calls: Vec<str> = [],
+    /// The calls that have a result.
+    answered: Set<str> = Set.new(),
+    /// Which program made a call. None for calls of other models, whose programs OpenAI doesn't know.
+    callers: Map<str, Option<std.json.Value>> = Map.new(),
+}
+
+/// The messages of `request` from number `from` on, as items.
+fn input_items(request: inference.StepRequest, from: u64) -> Vec<std.json.Value> {
+    let input = Input {}
+    // A result has to name the program of its call, even if the call itself isn't sent again.
+    for m in request.messages { input.note_callers(m, is_own(m, request.model)) }
+    for i in from..request.messages.len() {
+        let m = request.messages[i]
+        if !(m.role is .Tool) { input.answer_missing() }
+        match m.role {
+            .System => input.add_rule("system", m.content)
+            .Developer => input.add_rule("developer", m.content)
+            .User => input.add_user(m.content)
+            // What came before an error or a stop may be half of something.
+            .Assistant => if !(m.stop_reason is .Some(.Error) || m.stop_reason is .Some(.Aborted)) { input.add_answer(m, request.model, i - from) }
+            .Tool => for b in m.content { input.add_result(b) }
+        }
+    }
+    input.answer_missing()
+    input.out
+}
+
+/// Whether `m` came from OpenAI, whatever the model.
+priv fn is_from_openai(m: inference.Message) -> bool { m.provider == .Some("openai") && m.api == .Some(API.clone()) }
+
+/// Whether `m` came from this very model. Only then may its reasoning, ids and notes go back.
+priv fn is_own(m: inference.Message, model: str) -> bool { is_from_openai(m) && m.model == .Some(model.clone()) }
+
+/// The id of a call as OpenAI takes it, without the item's id.
+priv fn call_id(id: str) -> str { inference.ToolCallId.parse(inference.plain_openai_id(id)).call }
+
+priv fn Input.note_callers(mut t: Input, m: inference.Message, own: bool) {
+    if !(m.role is .Assistant) { return }
+    for b in m.content {
+        let .ToolCall { id, provider_meta, .. } = b else { continue }
+        if !own { t.callers.insert(call_id(id), .None) } else if provider_meta.extra.get_cloned(CALLER_KEY) is .Some(c) { t.callers.insert(call_id(id), .Some(c)) }
+    }
+}
+
+/// OpenAI refuses a call without a result, for example after the user stopped the turn.
+priv fn Input.answer_missing(mut t: Input) {
+    for id in std.mem.take(mut t.calls) { if !t.answered.contains(id) { t.out.push(result_item(id, "No result provided", .None)) } }
+    t.answered = Set.new()
+}
+
+priv fn result_item(id: str, output: str, caller: Option<std.json.Value>) -> std.json.Value {
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("type", loose.text("function_call_output"))
+    o.insert("call_id", loose.text(id))
+    o.insert("output", loose.text(output))
+    if caller is .Some(c) { o.insert("caller", c.clone()) }
+    config_core.object_value(o)
+}
+
+fn said(role: str, text: str) -> std.json.Value { from_role(role, [text_part(text)]) }
+
+priv fn from_role(role: str, parts: Vec<std.json.Value>) -> std.json.Value { loose.object([("role", loose.text(role)), ("content", loose.list(parts))]) }
+
+priv fn text_part(text: str) -> std.json.Value { loose.object([("type", loose.text("input_text")), ("text", loose.text(text))]) }
+
+priv fn image_part(url: str) -> std.json.Value { loose.object([("type", loose.text("input_image")), ("detail", loose.text("auto")), ("image_url", loose.text(url))]) }
+
+/// Where OpenAI finds a picture. None for a file on this machine.
+priv fn image_url(source: inference.MediaSource) -> Option<str> {
+    match source {
+        .Base64 { mime_type, data } => .Some("data:${mime_type};base64,${data}")
+        .Url { url, .. } => .Some(url.clone())
+        .FileRef { .. } => .None
+    }
+}
+
+priv fn Input.add_rule(mut t: Input, role: str, content: [inference.ContentBlock]) {
+    let texts: Vec<str> = []
+    for b in content { if b is .Text { text, .. } { texts.push(text.clone()) } }
+    let text = std.text.join(texts, "\n")
+    if text != "" { t.out.push(said(role, text)) }
+}
+
+priv fn Input.add_user(mut t: Input, content: [inference.ContentBlock]) {
+    let parts: Vec<std.json.Value> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if text != "" { parts.push(text_part(text)) }
+            .Media { kind: .Image, source, .. } => if image_url(source) is .Some(url) { parts.push(image_part(url)) }
+            .Media { kind: .Document, source: .Base64 { mime_type, data }, .. } => parts.push(loose.object([
+                ("type", loose.text("input_file")), ("filename", loose.text("attachment.pdf")), ("file_data", loose.text("data:${mime_type};base64,${data}")),
+            ]))
+            _ => {}
+        }
+    }
+    if parts.len() > 0 { t.out.push(from_role("user", parts)) }
+}
+
+/// The items of an answer. Its tool calls are noted, because each needs a result. `at` is the message's place in
+/// the request, for ids.
+priv fn Input.add_answer(mut t: Input, m: inference.Message, model: str, at: u64) {
+    let own = is_own(m, model)
+    for i in 0..m.content.len() {
+        let made_id = "msg_${at}_${i}"
+        match m.content[i] {
+            .Thinking { text, signature, provider_meta, .. } => {
+                if own {
+                    if reasoning_item(signature, provider_meta) is .Some(item) { t.out.push(item) }
+                } else if text.trim() != "" { t.out.push(answer_text(text, made_id, [], .None)) }
+            }
+            .Text { text, phase, provider_meta, .. } => {
+                if phase is .Some(.Commentary) { continue }
+                let stored = provider_meta.openai_item_id ?? ""
+                let has_id = own && provider_meta.openai_item_id.is_some() && stored.len() <= MAX_ID
+                let notes = loose.items_of(provider_meta.extra.get_cloned(NOTES_KEY) ?? std.json.Value.Null)
+                t.out.push(answer_text(text, if has_id { stored } else { made_id }, if own { notes } else { [] }, if own { phase } else { .None }))
+            }
+            .ToolCall { id, name, arguments, provider_meta, .. } => {
+                let parts = inference.ToolCallId.parse(inference.plain_openai_id(id))
+                if own { parts = own_id(id, parts) }
+                let o: Map<str, std.json.Value> = Map.new()
+                o.insert("type", loose.text("function_call"))
+                // An id that begins with `fc_` leads to the reasoning before the call, which another model doesn't
+                // have.
+                if parts.item is .Some(item) { if own || !is_from_openai(m) || !item.starts_with("fc_") { o.insert("id", loose.text(item)) } }
+                o.insert("call_id", loose.text(parts.call))
+                o.insert("name", loose.text(name))
+                o.insert("arguments", loose.text(config_core.object_value(arguments).encode()))
+                if own { if provider_meta.extra.get_cloned(CALLER_KEY) is .Some(c) { o.insert("caller", c) } }
+                t.calls.push(parts.call.clone())
+                t.out.push(config_core.object_value(o))
+            }
+            .ProviderNativeTool { provider_meta, .. } => {
+                if own { if provider_meta.extra.get_cloned(RAW_ITEM_KEY) is .Some(raw) { t.out.push(raw) } }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The longest id OpenAI takes.
+priv const MAX_ID: u64 = 64
+
+/// Where a text keeps its notes, such as the sources it names.
+const NOTES_KEY: str = "annotations"
+
+/// The model's own id, unless OpenAI would refuse it. `plain` is the one for that case.
+priv fn own_id(id: str, plain: inference.ToolCallId) -> inference.ToolCallId {
+    let raw = inference.ToolCallId.parse(id)
+    let item_is_plain = if raw.item is .Some(item) { inference.is_plain_id(item, MAX_ID) } else { true }
+    if inference.is_plain_id(raw.call, MAX_ID) && item_is_plain { raw } else { plain.clone() }
+}
+
+/// The reasoning as OpenAI sent it. It's hidden, and only OpenAI can read it.
+priv fn reasoning_item(signature: Option<str>, meta: inference.ProviderMeta) -> Option<std.json.Value> {
+    if meta.openai_reasoning_item is .Some(item) { return .Some(item.clone()) }
+    let item = std.json.Value.parse(signature ?? "") catch { std.json.Bad { .. } => return .None }
+    if loose.text_at(item, "type") == .Some("reasoning") { .Some(item) } else { .None }
+}
+
+priv fn answer_text(text: str, id: str, notes: Vec<std.json.Value>, phase: Option<inference.TextPhase>) -> std.json.Value {
+    let part = loose.object([("type", loose.text("output_text")), ("text", loose.text(text)), ("annotations", loose.list(notes))])
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("type", loose.text("message"))
+    o.insert("role", loose.text("assistant"))
+    o.insert("status", loose.text("completed"))
+    o.insert("id", loose.text(id))
+    if phase is .Some(p) { o.insert("phase", loose.text(p.text())) }
+    o.insert("content", loose.list([part]))
+    config_core.object_value(o)
+}
+
+priv fn Input.add_result(mut t: Input, b: inference.ContentBlock) {
+    let .ToolResult { tool_call_id, content, provider_meta, .. } = b else { return }
+    let id = call_id(tool_call_id)
+    t.answered.insert(id.clone())
+    let texts: Vec<str> = []
+    let pictures: Vec<str> = []
+    for part in content {
+        match part {
+            .Text { text } => texts.push(text.clone())
+            .Media { kind: .Image, source } => if image_url(source) is .Some(url) { pictures.push(url) }
+            _ => {}
+        }
+    }
+    let output = if texts.len() == 0 && pictures.len() > 0 { "(see attached image)" } else { std.text.join(texts, "\n") }
+    let noted = t.callers.get_cloned(id)
+    let caller: Option<std.json.Value> = match noted {
+        .Some(.None) => .None
+        .Some(.Some(c)) => config_core.either(provider_meta.extra.get_cloned(CALLER_KEY), .Some(c))
+        .None => provider_meta.extra.get_cloned(CALLER_KEY)
+    }
+    t.out.push(result_item(id, output, caller))
+    // A program only gets text. The model gets the pictures as if the user had sent them.
+    if pictures.len() == 0 || caller.is_some() { return }
+    let parts: Vec<std.json.Value> = [text_part("Attached image(s) from tool result:")]
+    for url in pictures { parts.push(image_part(url)) }
+    t.out.push(from_role("user", parts))
+}

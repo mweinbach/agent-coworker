@@ -1,0 +1,33 @@
+/// `openai_responses`: makes requests in OpenAI's Responses format and reads the streams that answer them.
+/// Except for what is listed here, requests, events and messages are the same as in the Rust build.
+///
+/// Different from Rust on purpose:
+/// - Nothing here sends anything or knows the time. The caller passes in the time, the new message's id and
+///   what models.dev knows about the model.
+/// - `temperature`, `top_p` and `top_logprobs` are left out whenever the model would refuse them: if models.dev
+///   says so, or if it can reason and the effort isn't `none`. Rust only does that for GPT-6 Astra.
+/// - From GPT-5.6 on, `promptCacheRetention` goes out as `prompt_cache_options.ttl`, which replaced it. Rust only
+///   does that for GPT-6 Astra.
+/// - A model that can't stop reasoning gets its lowest effort for `none`. Rust leaves the effort out, which is
+///   `medium` for most of them.
+/// - An answer that goes back to its own model keeps its `phase`, as OpenAI asks.
+/// - With `store: false` OpenAI keeps nothing, so there is no continuation. Rust tries it and is refused.
+/// - A server that can't go on from an earlier answer gets the whole conversation. In Rust the step fails.
+/// - Fast mode is left out in the EU for GPT-6 Sol too.
+/// - An answer is over at `response.completed`. Rust reads on until the connection closes.
+/// - A field of the wrong type in a stream counts as missing. In Rust it ends the step.
+///
+/// Not here yet: remembering that a server refused OpenAI's own tool search or calls from code, or a stored
+/// answer. Rust doesn't try them again. That belongs to the code that chooses them, which comes with the harness.
+namespace openai_responses
+
+/// The `api` of messages that came through here.
+pub const API: str = "openai-responses"
+
+/// Where to send requests. `usual` is the address in `config/providers.json`, and `own` the user's.
+pub fn endpoint(usual: str, own: Option<str>) -> str {
+    let own_url = (own ?? "").trim()
+    let url = config_core.without_end_slashes(if own_url == "" { usual } else { own_url })
+    if url.ends_with("/responses") { return url }
+    if std.text.eq_ignore_ascii_case(url, "https://api.openai.com") { "${url}/v1/responses" } else { "${url}/responses" }
+}

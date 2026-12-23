@@ -1,0 +1,56 @@
+/// Going on from an answer that OpenAI kept, so that only what is new has to be sent.
+namespace openai_responses
+
+/// What OpenAI has of a conversation.
+@derive(Eq)
+pub struct Kept {
+    /// The last answer, which stands for everything before it too.
+    pub response_id: str,
+    /// How many of the request's messages that is.
+    pub messages: u64,
+}
+
+/// What OpenAI has of `request`, if its continuation can be used.
+pub fn kept_of(request: inference.StepRequest) -> Option<Kept> {
+    let .Some(stored) = request.continuation else { return .None }
+    let .Openai { response_id, .. } = stored else { return .None }
+    if response_id.trim() == "" || !is_stored(request) { return .None }
+    for from in inference.unknown_from(request.messages) {
+        let known: Vec<inference.Message> = [request.messages[i].clone() for i in 0..from]
+        if stored.usable(.Openai, request.model, fingerprint(request, known)) { return .Some(Kept { response_id: response_id.trim(), messages: from }) }
+    }
+    .None
+}
+
+/// What to store with the thread after `answer`, for the next request. None if OpenAI didn't keep it.
+pub fn continuation_after(request: inference.StepRequest, answer: inference.Message, now: str) -> Option<inference.Continuation> {
+    let .Some(id) = answer.provider_meta.openai_response_id else { return .None }
+    if !is_stored(request) { return .None }
+    let known = request.messages.clone()
+    if answer.for_replay() is .Some(m) { known.push(m) }
+    .Some(.Openai { model: request.model.clone(), response_id: id.clone(), updated_at: now.clone(), request_fingerprint: fingerprint(request, known) })
+}
+
+priv fn fingerprint(request: inference.StepRequest, known: Vec<inference.Message>) -> str {
+    let tools: Vec<std.json.Value> = []
+    for t in request.tools {
+        let v = try std.json.Value.parse(wire.encode<inference.ToolDefinition>(t))
+        tools.push(v.ok() ?? std.json.Value.Null)
+    }
+    inference.RequestContext {
+        provider: "openai", model: request.model.clone(), system_prompt: request.system_prompt.clone(), tools,
+        allowed_tools: request.allowed_tools.clone(), messages: known.clone(), options: request.options.clone(),
+    }.fingerprint()
+}
+
+/// Whether `e` says that the server doesn't have the answer the request builds on. OpenAI forgets them after a
+/// while, and other servers, such as llama.cpp's, keep none at all.
+pub fn is_forgotten(e: inference.CallError) -> bool {
+    if e.kind is .Aborted { return false }
+    if std.text.eq_ignore_ascii_case((e.code ?? "").trim(), "previous_response_not_found") { return true }
+    let s = std.text.ascii_lower_str(e.message)
+    if s.contains("previous_response_not_found") { return true }
+    if !(s.contains("previous_response_id") || s.contains("previous response") || s.contains("response_id")) { return false }
+    for word in ["not found", "invalid", "expired", "unknown", "does not exist", "not support", "unsupported"] { if s.contains(word) { return true } }
+    false
+}

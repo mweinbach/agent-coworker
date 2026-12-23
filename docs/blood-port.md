@@ -158,21 +158,23 @@ Reach TLS only through the `Tls` service of `blood/model_http`. Its layer `Syste
 
 Don't use Blood's HTTP clients for requests to providers. `http.HttpStream` closes the connection after each answer, `http.ClientFetch` and the HTTP/2 socket call Blood's TLS directly, and none of them knows IPv6 or proxies. `blood/model_http` uses only their parts that read and write HTTP.
 
-Started. Anthropic with an API key is ported, and so are the nine providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
+Started. OpenAI is ported, and so are Anthropic with an API key and the nine providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
 
-- `blood/chat_completions` and `blood/anthropic_messages` make the requests and read the answers, without the network. They give the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
+- `blood/chat_completions`, `blood/openai_responses` and `blood/anthropic_messages` make the requests and read the answers, without the network. They give the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
 - `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind. All steps share their connections, which stay open for 90 seconds as in Rust. A program provides `std.os.Libc`, `AppleTlsSys`, `SystemTls` and `KeptConnections` once, in `main`.
 - `blood/providers` joins them with the retries from step 5. [`live_turn`](../blood/README.md#try-a-provider-for-real) runs a turn with it.
 
 Blood doesn't take a Claude subscription's token (`sk-ant-oat…`), and Rust does. Rust makes such a request look like it comes from Claude Code, and [Anthropic allows these tokens only in its own apps](https://code.claude.com/docs/en/legal-and-compliance). Blood ends the step with an error that asks for an API key.
 
+With OpenAI, a step sends only what is new since the last answer, as in Rust. If the server doesn't have that answer, the step sends the whole conversation.
+
 What we've seen work for real:
 
-- Whole turns with a tool call against a local `llama-server`, in both formats. The second request of each turn went over the connection of the first, and its answer was streamed.
+- Whole turns with a tool call against a local `llama-server`, in all three formats. With Chat Completions and Anthropic's format we also saw the second request go over the connection of the first.
 - An answer of 5,600 pieces over 42 seconds, from the same server.
-- Over HTTPS, only errors: from Anthropic, Together, Fireworks, NVIDIA and OpenCode Zen, for requests with a wrong key or none.
+- Over HTTPS, only errors: from OpenAI, Anthropic, Together, Fireworks, NVIDIA and OpenCode Zen, for requests with a wrong key or none.
 
-**No provider has completed a turn with its own service yet**, because that needs a key for each.
+**No provider has completed a turn with its own service yet**, because that needs a key for each. So going on from an answer that OpenAI kept has only run against our own test server: `llama-server` keeps none.
 
 Known gaps in `model_http`:
 
@@ -180,7 +182,7 @@ Known gaps in `model_http`:
 - Looking up a host name can't be cancelled, except by Apple's TLS.
 - Nobody has run the keepalive settings on Windows or Linux. They compile, and the tests check them on macOS.
 
-Still to do: the other providers (OpenAI, Google, Bedrock, Codex, the Claude SDK and Antigravity), model discovery, sign-in, and sending the requests of `aws_auth`.
+Still to do: the other providers (Google, Bedrock, Codex, the Claude SDK and Antigravity), model discovery, sign-in, and sending the requests of `aws_auth`.
 
 Port one provider and run it for real before the other fifteen.
 

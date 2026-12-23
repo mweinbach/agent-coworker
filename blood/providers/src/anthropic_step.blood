@@ -30,7 +30,7 @@ priv fn ask_anthropic(
     let refused = anthropic_messages.refused_tools(e, native)
     if gate.is_open() || !refused.any() { fail e }
     gate.forget()
-    send_to_anthropic(spec, key, anthropic_messages.without_refused(request, refused), limits, proxies, mut gate)?
+    send_to_anthropic(spec, key, request.without_refused(refused), limits, proxies, mut gate)?
 }
 
 priv fn send_to_anthropic(

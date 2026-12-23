@@ -14,8 +14,10 @@ Package {
         Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "inference", caps: [.Clock, .Random] }
         Dep { name: "model_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "openai_responses", caps: [.Clock, .Random] }
         Dep { name: "protocol" }
         Dep { name: "wire" }
     ]
+    test_deps: [Dep { name: "loose" }]
     ffi: Ffi {}
 }

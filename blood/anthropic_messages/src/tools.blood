@@ -51,17 +51,11 @@ priv fn input_schema(parameters: std.json.Value) -> std.json.Value {
     config_core.object_value(out)
 }
 
-/// Anthropic's own tools that a server refused.
-@derive(Copy, Eq)
-pub struct RefusedTools { pub search: bool = false, pub code: bool = false }
-
-pub fn RefusedTools.any(r: RefusedTools) -> bool { r.search || r.code }
-
 /// Which of the tools in `native` the server refused with `e`: its search, and calls from code. Older servers
 /// and other companies' copies of the API don't have them.
-pub fn refused_tools(e: inference.CallError, native: inference.NativeTools) -> RefusedTools {
+pub fn refused_tools(e: inference.CallError, native: inference.NativeTools) -> inference.RefusedTools {
     let about_request = if e.status is .Some(s) { s is 400 | 404 | 422 } else { e.kind is .Refused }
-    if !about_request { return RefusedTools {} }
+    if !about_request { return inference.RefusedTools {} }
     let s = std.text.ascii_lower_str(e.message)
     let search = s.contains("tool_search_tool") || s.contains("defer_loading")
     let code = s.contains("code_execution") || s.contains("allowed_callers") || s.contains("container")
@@ -73,21 +67,5 @@ pub fn refused_tools(e: inference.CallError, native: inference.NativeTools) -> R
             }
         }
     }
-    RefusedTools { search: search && native.search.is_some(), code: code && native.code_calls.is_some() }
-}
-
-/// `request` without the native tools that were refused.
-pub fn without_refused(request: inference.StepRequest, refused: RefusedTools) -> inference.StepRequest {
-    let native = request.native_tools() ?? inference.NativeTools {}
-    if refused.search {
-        native.search = .None
-        native.deferred = []
-    }
-    if refused.code {
-        native.code_calls = .None
-        native.for_code = []
-    }
-    let out = request.clone()
-    out.set_native_tools(native)
-    out
+    inference.RefusedTools { search: search && native.search.is_some(), code: code && native.code_calls.is_some() }
 }

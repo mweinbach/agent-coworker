@@ -1,0 +1,67 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/openai_responses.json` in
+/// `crates/cowork-providers/tests` has the inputs and what Rust makes of them, see
+/// `src/openai_responses/blood_interop_tests.rs` there.
+namespace openai_responses
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases("openai_responses", name)?
+}
+
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
+
+test "requests are the same" {
+    provide { std.sys.Host } {
+        let catalog = config_core.ModelsDevSnapshot.bundled()?
+        let specs = config_core.ProviderSpecs.bundled()?
+        for c in cases("requests")? {
+            let input = interop.get(c, "input")
+            let request = interop.request_in(interop.str_in(c, "model"), input)?
+            let known: Option<config_core.ModelsDevModel> = if catalog.model(specs.of(.Openai), request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
+            let kept: Option<Kept> = if interop.get(c, "known").as_u64() is .Some(n) { .Some(Kept { response_id: "resp_1", messages: n }) } else { .None }
+            check_same("${request.model} ${input.encode()}", body(request, Limits.of(request.model, known), kept), interop.get(c, "body"))
+        }
+    }
+}
+
+test "what OpenAI has already is the same" {
+    provide { std.sys.Host } {
+        for c in cases("kept")? {
+            let request = interop.request_in(interop.str_in(c, "model"), interop.get(c, "input"))?
+            request.continuation = .Some(wire.decode<inference.Continuation>(interop.get(c, "stored"))?)
+            let rust: Option<Kept> = if interop.get(c, "known").as_u64() is .Some(n) { .Some(Kept { response_id: "resp_1", messages: n }) } else { .None }
+            assert kept_of(request) == rust
+        }
+    }
+}
+
+test "what a server refused" {
+    provide { std.sys.Host } {
+        for c in cases("refusals")? {
+            let native = wire.decode<inference.NativeTools>(interop.get(c, "plan"))?
+            let message = interop.str_in(c, "message")
+            let e = if interop.get(c, "status").as_u64() is .Some(s) { inference.CallError.http(s.to_u16(), message, Map.new()) } else { inference.CallError { message } }
+            let inference.RefusedTools { search, code } = refused_tools(e, native)
+            check_same(c.encode(), loose.list([loose.flag(search), loose.flag(code)]), loose.list([interop.get(c, "search"), interop.get(c, "code")]))
+        }
+    }
+}
+
+test "what a server forgot" {
+    provide { std.sys.Host } {
+        for c in cases("forgotten")? {
+            let e = inference.CallError { message: interop.str_in(c, "message"), code: loose.string_at(c, "code") }
+            check_same(c.encode(), loose.flag(is_forgotten(e)), interop.get(c, "forgotten"))
+        }
+    }
+}
+
+test "streams are the same" {
+    provide { std.sys.Host } {
+        for c in cases("streams")? {
+            let frames = interop.get(c, "frames")
+            let (events, end) = interop.read_stream(mut AnswerReader.new("m"), frames, "Malformed OpenAI Responses event: ")
+            check_same(frames.encode(), events, interop.get(c, "events"))
+            check_same(frames.encode(), end, interop.get(c, "end"))
+        }
+    }
+}

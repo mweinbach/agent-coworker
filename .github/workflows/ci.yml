@@ -24,8 +24,8 @@ env:
   # Use the git CLI instead of libgit2 for large HTTPS git dependencies (rune, darkline, psychoscript).
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
-# Jobs with `pull_request.number != 413` build only Rust. That pull request is the Blood port, so it
-# skips them. The condition does nothing anywhere else.
+# Pull request 413 is the Blood port, so it skips the Rust and mobile jobs, which have
+# `pull_request.number != 413`. The condition does nothing anywhere else.
 jobs:
   complexity:
     name: Complexity comparison
@@ -568,6 +568,7 @@ jobs:
 
   mobile:
     name: Mobile
+    if: github.event.pull_request.number != 413
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

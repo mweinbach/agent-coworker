@@ -1,0 +1,52 @@
+/// Tests for costs that the shared cases in `interop_tests.blood` leave out.
+namespace inference
+
+priv const CHEAP: protocol.ModelPricing = protocol.ModelPricing { input_per_million: 1.0, output_per_million: 1.0 }
+
+priv fn step(turn: u64, tokens: u64) -> Step {
+    Step { turn_id: "t${turn}", provider: .Openai, model: "m", usage: protocol.TurnUsage { prompt_tokens: tokens, completion_tokens: 0, total_tokens: tokens } }
+}
+
+test "a session remembers its last 512 turns and counts them all" {
+    provide { std.sys.Clock.Test } {
+        let t = CostTracker.new("s", Budget {})
+        for i in 0u64..520 { let _ = t.record(step(i, 1)) { _ => .Some(CHEAP) } }
+        let all = t.snapshot()
+        assert (all.total_turns, all.turns.len(), all.turns[0].turn_id.clone()) == (520, 512, "t8")
+        assert all.by_model[0].turns == 520
+        let recent = t.recent(RECENT_TURNS)
+        assert [x.turn_index for x in recent.turns] == [512, 513, 514, 515, 516, 517, 518, 519]
+        assert recent.total_tokens == 520
+        assert t.recent(1_000).turns.len() == 512
+        // Stored in the middle of a turn, it goes on with that turn.
+        let again = CostTracker.resume(t.snapshot())
+        let _ = again.record(step(519, 1)) { _ => .Some(CHEAP) }
+        assert (again.snapshot().total_turns, again.snapshot().turns[511].usage.total_tokens) == (520, 2)
+    }
+}
+
+test "each limit is told once, and raising it lets the session go on" {
+    provide { std.sys.Clock.Test } {
+        let t = CostTracker.new("s", Budget { warn_at_usd: .Some(1.0), stop_at_usd: .Some(2.0) })
+        assert t.record(step(1, 1_000_000)) { _ => .Some(CHEAP) } == [BudgetAlert { stops: false, cost_usd: 1.0, limit_usd: 1.0 }]
+        assert !t.is_over()
+        assert t.record_other(1.5)? == [BudgetAlert { stops: true, cost_usd: 2.5, limit_usd: 2.0 }]
+        assert t.is_over()
+        assert t.record_other(1.0)? == []
+        // The cost becomes unknown, which doesn't undo a limit that was reached.
+        assert t.record(step(2, 1)) { _ => .None } == []
+        assert t.is_over()
+        t.set_budget(Budget { stop_at_usd: .Some(10.0) })?
+        assert !t.is_over()
+    }
+}
+
+test "counts that don't fit stay at the largest number" {
+    provide { std.sys.Clock.Test } {
+        let t = CostTracker.new("s", Budget {})
+        let _ = t.record(step(1, std.u64.MAX)) { _ => .None }
+        let _ = t.record(step(1, 5)) { _ => .None }
+        assert t.snapshot().total_tokens == std.u64.MAX
+        assert t.snapshot().turns[0].usage.total_tokens == std.u64.MAX
+    }
+}

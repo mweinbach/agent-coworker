@@ -1,0 +1,59 @@
+/// What happens during a turn, piece by piece, as a provider reports it. These are never stored, and
+/// whoever gets them knows which turn it is.
+namespace inference
+
+pub enum StreamEvent {
+    TurnStarted,
+    UserMessage {
+        text: str,
+        client_message_id: Option<str> = .None,
+        steer_request_id: Option<str> = .None,
+        annotations: Vec<Map<str, std.json.Value>> = [],
+    },
+    /// A text begins. It may still turn out empty.
+    TextStart { block_index: u64, phase: Option<TextPhase> = .None },
+    TextDelta { block_index: u64, delta: str, phase: Option<TextPhase> = .None },
+    TextEnd {
+        block_index: u64,
+        text: str,
+        phase: Option<TextPhase> = .None,
+        citations: Vec<Citation> = [],
+        /// The provider's own notes on the text. They win over `citations`.
+        annotations: Vec<Map<str, std.json.Value>> = [],
+    },
+    /// `mode` says whether these are the model's own words or a summary of them.
+    ThinkingStart { stream_id: str, mode: protocol.TurnItemReasoningMode },
+    ThinkingDelta { stream_id: str, mode: protocol.TurnItemReasoningMode, delta: str },
+    ThinkingEnd { stream_id: str, mode: protocol.TurnItemReasoningMode, text: str, signature: Option<str> = .None, redacted: bool = false },
+    ToolCallStart { key: str, name: str, initial_args: Option<Map<str, std.json.Value>> = .None },
+    /// More of the arguments, as JSON text.
+    ToolCallDelta { key: str, name: str, delta: str },
+    ToolCallEnd {
+        key: str,
+        name: str,
+        arguments: Option<Map<str, std.json.Value>> = .None,
+        retry_of: Option<str> = .None,
+        input_digest: Option<protocol.InputDigest> = .None,
+    },
+    ToolApprovalRequested { key: str, name: str, approval: protocol.ToolCallApproval },
+    ToolResult { key: str, name: str, result: std.json.Value, is_error: bool = false, denied: bool = false },
+    TurnCompleted { status: str, usage: Option<protocol.TurnUsage> = .None },
+    Error {
+        message: str,
+        code: Option<str> = .None,
+        /// The rejected steer this answers, so the app can clear it.
+        steer_request_id: Option<str> = .None,
+        client_message_id: Option<str> = .None,
+    },
+}
+
+/// Whether the user sees something of this event. After the first one that is, the call can't be tried
+/// again without showing things twice. Text shows from its first character that isn't a space.
+pub fn StreamEvent.is_visible(e: StreamEvent) -> bool {
+    match e {
+        .TextDelta { delta, .. } => delta.trim() != "",
+        .TextEnd { text, .. } => text.trim() != "",
+        .TextStart { .. } | .TurnStarted | .UserMessage { .. } | .TurnCompleted { .. } | .Error { .. } => false,
+        _ => true,
+    }
+}

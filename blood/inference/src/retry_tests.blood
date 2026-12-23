@@ -1,0 +1,154 @@
+/// Tests for the retry loop, on a clock that only moves when everyone waits.
+namespace inference
+
+/// Keeps what was sent, as text.
+priv layer Kept(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>): StreamOutput {
+    defer let_go(move sent)
+
+    fn send(event: StreamEvent) {
+        let word = match event { .TextDelta { delta, .. } => delta.clone(), .TextStart { .. } => "start", _ => "other" }
+        sent.with_mutex { mut all => all.push(word) }
+    }
+}
+
+priv fn let_go(move sent: std.sync.Shared<std.sync.Mutex<Vec<str>>>) { std.sync.Shared.release_mutex(move sent) }
+
+priv fn says(delta: str) -> StreamEvent { StreamEvent.TextDelta { block_index: 0, delta: delta.clone() } }
+
+/// What a run came to: the result, the events that were sent, how often it tried and how long it took.
+priv struct Outcome { result: Result<str, CallError>, sent: Vec<str>, tries: u64, ms: u64 }
+
+/// One try: sends `events`, takes `takes_ms` and then fails with `error` if there is one.
+priv struct Try { events: Vec<str> = [], takes_ms: i64 = 0, error: Option<CallError> = .None }
+
+priv fn play(mut gate: Gate, t: Try) -> str needs { StreamOutput, std.tasks.Tasks } fails { CallError } {
+    for e in t.events { gate.send(if e == "start" { StreamEvent.TextStart { block_index: 0 } } else { says(e) }) }
+    std.tasks.sleep(std.time.millis(t.takes_ms)) catch { std.tasks.Cancelled { .. } => fail CallError.network("cut off") }
+    if t.error is .Some(e) { fail e.clone() }
+    "done"
+}
+
+priv fn play_nth(
+    n: u64, mut gate: Gate, tries: Vec<Try>, count: std.sync.Mutex<u64>,
+) -> Result<str, CallError> needs { StreamOutput, std.tasks.Tasks } {
+    count.with { mut c => c = n }
+    try play(mut gate, tries[std.num.min(n, tries.len()) - 1])
+}
+
+/// Runs a step whose tries go as `tries` say, the last one again and again.
+priv fn outcome_of(policy: RequestPolicy, tries: Vec<Try>) -> Outcome needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    let count = std.sync.Mutex.new<u64>(0)
+    let began = std.sys.Clock.now()
+    let result = provide { Kept(sent.share()) } {
+        try run_step<str>(policy) { n, gate => play_nth(n, mut gate, tries, count) }
+    }
+    let ms = (std.sys.Clock.now() - began) / 1_000_000
+    let all = sent.with_mutex { mut s => std.mem.take(mut s) }
+    let_go(move sent)
+    Outcome { result, sent: all, tries: std.sync.Mutex.into_inner(move count), ms }
+}
+
+priv fn broken() -> CallError { CallError.network("ECONNRESET") }
+
+/// Waits 1000 to 2000 ms, then 2000 to 4000.
+priv fn quick() -> RequestPolicy { RequestPolicy { max_attempts: 3 } }
+
+test "a try that fails before the user sees anything leaves no trace" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let o = outcome_of(quick(), [Try { events: ["start", "  "], error: .Some(broken()) }, Try { events: ["start", "", "Hello", "!"] }])
+        assert o.result == .Ok("done")
+        assert o.sent == ["start", "", "Hello", "!"]
+        assert o.tries == 2
+        assert o.ms >= 1_000 && o.ms < 2_000
+    }
+}
+
+test "what was held back is sent when the try works" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let o = outcome_of(quick(), [Try { events: ["start", " "] }])
+        assert (o.sent, o.tries) == (["start", " "], 1)
+    }
+}
+
+test "once the user has seen something there are no more tries" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let o = outcome_of(quick(), [Try { events: ["start", "Hel"], error: .Some(broken()) }])
+        assert o.result == .Err(broken())
+        assert (o.sent, o.tries) == (["start", "Hel"], 1)
+    }
+}
+
+test "gives up after the last try, and at once when trying again can't help" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let last = outcome_of(quick(), [Try { error: .Some(broken()) }])
+        assert last.result == .Err(broken())
+        assert last.tries == 3
+        assert last.ms >= 3_000 && last.ms < 6_000
+        let refused = outcome_of(quick(), [Try { error: .Some(CallError.http(401, "Bad key", Map.new())) }])
+        assert (refused.tries, refused.ms) == (1, 0)
+    }
+}
+
+test "waits as long as the provider asks, but not longer than allowed" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let headers: Map<str, str> = Map.new()
+        headers.insert("Retry-After", "7")
+        let busy = CallError.http(429, "Busy.", headers)
+        let o = outcome_of(quick(), [Try { error: .Some(busy.clone()) }, Try {}])
+        assert (o.result, o.tries, o.ms) == (.Ok("done"), 2, 7_000)
+        let strict = quick()
+        strict.max_retry_delay_ms = 5_000
+        let no = outcome_of(strict, [Try { error: .Some(busy) }])
+        assert no.result == .Err(CallError { message: "Server requested 7s retry delay (max: 5s). Busy." })
+        assert no.tries == 1
+    }
+}
+
+test "a step ends when its time is up, in a try or between two" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        let policy = quick()
+        policy.step_timeout_ms = .Some(500)
+        let late = CallError.timed_out("Model step exceeded 500ms budget.")
+        let hangs = outcome_of(policy, [Try { events: ["Hi"], takes_ms: 60_000 }])
+        assert (hangs.result, hangs.sent, hangs.ms) == (.Err(late.clone()), ["Hi"], 500)
+        let waits = outcome_of(policy, [Try { error: .Some(broken()) }])
+        assert (waits.result, waits.tries, waits.ms) == (.Err(late), 1, 500)
+        policy.step_timeout_ms = .None
+        assert outcome_of(policy, [Try { takes_ms: 4_000_000 }]).result == .Ok("done")
+    }
+}
+
+/// The result of a step that is cancelled after 100 ms.
+priv fn cancelled(first: Try) -> (Result<str, CallError>, u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Random } {
+    let began = std.sys.Clock.now()
+    let o = scope {
+        let step = fork { outcome_of(quick(), [first.clone()]) }
+        let slept = try std.tasks.sleep(std.time.millis(100))
+        std.tasks.scope_token().cancel()
+        let o = step.join_ok()
+        assert slept.is_ok()
+        o
+    }
+    (o.result, (std.sys.Clock.now() - began) / 1_000_000)
+}
+
+test "cancelling stops a try and a wait" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, std.sys.Random.Fixed } {
+        assert cancelled(Try { takes_ms: 60_000 }) == (.Err(CallError.aborted()), 100)
+        assert cancelled(Try { error: .Some(broken()) }) == (.Err(CallError.aborted()), 100)
+    }
+}
+
+test "a step also ends on time on real threads" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Live } {
+        let policy = quick()
+        policy.step_timeout_ms = .Some(50)
+        let o = outcome_of(policy, [Try { events: ["Hi"], takes_ms: 60_000 }])
+        assert (o.result, o.sent) == (.Err(CallError.timed_out("Model step exceeded 50ms budget.")), ["Hi"])
+        assert o.ms >= 50 && o.ms < 30_000
+        policy.step_timeout_ms = .Some(60_000)
+        let fast = outcome_of(policy, [Try {}])
+        assert fast.result == .Ok("done") && fast.ms < 30_000
+    }
+}

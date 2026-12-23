@@ -9,6 +9,7 @@ Workspace {
         "aws_auth",
         "config",
         "storage",
+        "inference",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",
     ]

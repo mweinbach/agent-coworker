@@ -136,7 +136,19 @@ It has no globals. Provider specs, the models.dev catalog, the model registry an
 
 `blood/storage/src/lib.blood` has the full list for storage. While porting it we fixed one bug in both builds: a memory's name lost every letter outside a to z, so all Japanese names were the same memory and saving one replaced the last.
 
-Next is `cowork-inference`.
+`blood/inference` is done, and with it step 5: messages, stream events, partial JSON, prices, session costs, the turn projector, continuations and retries. Reading the providers' streams is part of step 6.
+
+A Rust test saves about 250 inputs and what Rust makes of them, along with every built-in price, and Blood tests go through the same files. If someone changes a price or a rule in Rust, that test fails until Blood has it too. Request fingerprints come out the same, so a chat can go on in the other build without sending its whole history again.
+
+What works differently from Rust, on purpose:
+
+- A step's time limit cancels the call from outside, so providers don't have to carry a budget around and check it.
+- Stream events don't repeat the turn's id, and the projector is for one turn.
+- User messages without an id from the app, and errors, get numbered ids and not random ones.
+
+`blood/inference/src/lib.blood` has the full list.
+
+Blood 0.0.19 can't compile `with_timeout` where the type of the result is generic. `blood/inference/src/retry.blood` does the same with two forks. Try it again after an update.
 
 ### 6. Providers
 

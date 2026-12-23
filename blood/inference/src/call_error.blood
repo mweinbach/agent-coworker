@@ -1,0 +1,121 @@
+/// Why a call to a model failed, and whether to try again.
+namespace inference
+
+@derive(Copy, Eq, Show)
+pub enum CallErrorKind {
+    /// Trying again won't help, unless the status or the message says otherwise.
+    Refused,
+    /// The connection broke, or the provider had too much to do.
+    Passing,
+    TimedOut,
+    /// The turn was cancelled.
+    Aborted,
+}
+
+@derive(Eq, Show)
+pub struct CallError {
+    pub message: str,
+    pub kind: CallErrorKind = .Refused,
+    /// The HTTP status, if there was an answer.
+    pub status: Option<u16> = .None,
+    /// The provider's own name for the error, such as `overloaded_error`.
+    pub code: Option<str> = .None,
+    /// The answer's headers, named in lower case.
+    pub headers: Map<str, str> = Map.new(),
+}
+
+/// The provider answered with an error.
+pub fn CallError.http(status: u16, message: str, headers: Map<str, str>) -> CallError {
+    let lower: Map<str, str> = Map.new()
+    headers.for_each { k, v => lower.insert(std.text.ascii_lower_str(k), v.clone()) }
+    CallError { message: message.clone(), kind: if status == 408 || status == 504 { .TimedOut } else { .Refused }, status: .Some(status), headers: lower }
+}
+
+/// The connection broke or there never was one.
+pub fn CallError.network(message: str) -> CallError { CallError { message: message.clone(), kind: .Passing } }
+
+pub fn CallError.timed_out(message: str) -> CallError { CallError { message: message.clone(), kind: .TimedOut, code: .Some("ETIMEDOUT") } }
+
+pub fn CallError.aborted() -> CallError { CallError { message: "Model turn aborted.", kind: .Aborted, code: .Some("ABORT_ERR") } }
+
+/// The provider accepted the request and then sent an error in the middle of its answer. Such an error has
+/// no status, so `code` has to tell whether it passes.
+pub fn CallError.in_stream(code: str, message: str) -> CallError {
+    let kind: CallErrorKind = if is_timeout_code(code) { .TimedOut } else if is_passing_code(code) { .Passing } else { .Refused }
+    CallError { message: message.clone(), kind, code: if code.trim() == "" { .None } else { .Some(code.trim()) } }
+}
+
+/// Whether the same request may work if it's sent again.
+pub fn CallError.can_retry(e: CallError) -> bool {
+    if e.kind is .Aborted || needs_a_person(e.code ?? "") { return false }
+    match std.text.ascii_lower_str(e.headers.get_cloned("x-should-retry") ?? "") {
+        "true" => return true
+        "false" => return false
+        _ => {}
+    }
+    if e.status is .Some(s) { return s == 408 || s == 409 || s == 429 || (s >= 500 && s < 600 && s != 501) }
+    !(e.kind is .Refused) || sounds_passing(e.message)
+}
+
+/// The code without the differences between `rate_limit_exceeded`, `RATE-LIMIT-EXCEEDED` and
+/// `rateLimitExceeded`.
+priv fn plain_code(code: str) -> str { std.text.ascii_lower_str(code.trim().replace("_", "").replace("-", "")) }
+
+priv fn is_timeout_code(code: str) -> bool {
+    // Google sends the numbers of gRPC. 4 is a passed deadline.
+    plain_code(code) is "gatewaytimeout" | "deadlineexceeded" | "timeout" | "requesttimeout" | "4"
+}
+
+priv fn is_passing_code(code: str) -> bool {
+    match plain_code(code) {
+        // Anthropic
+        "overloadederror" | "overloaded" | "apierror" | "ratelimiterror" => true
+        // OpenAI
+        "servererror" | "ratelimitexceeded" => true
+        // Google, whose numbers are: 8 out of quota for now, 10 aborted, 13 internal, 14 unavailable
+        "toomanyrequests" | "serviceunavailable" | "unavailable" | "aborted" | "internal" | "internalerror" | "internalservererror" => true
+        "8" | "10" | "13" | "14" => true
+        // Bedrock
+        "throttlingexception" | "serviceunavailableexception" | "internalserverexception" | "modelstreamerrorexception" => true
+        _ => false
+    }
+}
+
+/// Whether the account can't make the request until someone pays or raises a limit. These come with status
+/// 429, which otherwise passes.
+priv fn needs_a_person(code: str) -> bool {
+    plain_code(code) is "insufficientquota" | "enforcedspendlimitreached" | "billinghardlimitreached" | "billingnotactive"
+}
+
+/// What errors that pass say, for providers that send only text. A space may also be `_`, `-` or missing.
+const PASSING_WORDS: [str; 2] = ["resource exhausted", "rate limit"]
+
+const PASSING_PHRASES: [str; 10] = [
+    "too many requests", "request limit", "socket hang up", "connection reset", "network error", "gateway timeout",
+    "service unavailable", "temporarily unavailable", "econnreset", "etimedout",
+]
+
+priv fn sounds_passing(message: str) -> bool {
+    let text = std.text.ascii_lower_str(message)
+    for p in PASSING_PHRASES { if text.contains(p) { return true } }
+    for w in PASSING_WORDS {
+        for gap in [" ", "_", "-", "", "\n", "\t"] { if text.contains(w.replace(" ", gap)) { return true } }
+    }
+    has_passing_status(text)
+}
+
+/// Whether `text` has the number of a status that passes, on its own.
+priv fn has_passing_status(text: str) -> bool {
+    let word = ""
+    for c in text.chars() {
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 95 {
+            std.text.push_scalar(mut word, c)
+            continue
+        }
+        if is_passing_status(word) { return true }
+        word = ""
+    }
+    is_passing_status(word)
+}
+
+priv fn is_passing_status(word: str) -> bool { word is "408" | "429" | "500" | "502" | "503" | "504" }

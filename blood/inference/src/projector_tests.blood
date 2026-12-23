@@ -1,0 +1,56 @@
+/// Tests for the projector that the shared cases in `interop_tests.blood` leave out.
+namespace inference
+
+priv fn started_ids(notices: Vec<protocol.Notice>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in notices {
+        if n is .ItemStarted(s) {
+            match s.item {
+                .UserMessage { id, .. } | .AgentMessage { id, .. } | .Error { id, .. } | .ToolCall { id, .. } => out.push(id.clone())
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+test "messages without an id of the app's own and errors are numbered" {
+    let p = TurnProjector.new("th", "t")
+    let ids: Vec<str> = []
+    for text in ["one", "two"] {
+        for id in started_ids(p.add(.UserMessage { text: text.clone(), client_message_id: .Some("") })) { ids.push(id.clone()) }
+        for id in started_ids(p.add(.Error { message: text.clone() })) { ids.push(id.clone()) }
+    }
+    assert ids == ["userMessage:t:new", "error:t:new", "userMessage:t:new:2", "error:t:new:2"]
+}
+
+test "a tool call's id" {
+    let p = TurnProjector.new("th", "t")
+    assert p.tool_item_id("k") == .None
+    let _ = p.add(.ToolCallStart { key: "k", name: "bash" })
+    assert p.tool_item_id("k") == .Some("toolCall:t:k")
+    let _ = p.add(.ToolCallStart { key: "k", name: "bash" })
+    assert p.tool_item_id("k") == .Some("toolCall:t:k:2")
+}
+
+test "long arguments aren't sent again for every piece" {
+    let p = TurnProjector.new("th", "t")
+    assert p.add(.ToolCallDelta { key: "k", name: "write", delta: "{\"text\":\"" }).len() == 1
+    let piece = "0123456789abcdef0123456789abcdef"
+    let sent: u64 = 0
+    for _ in 0u64..2048 { sent += p.add(.ToolCallDelta { key: "k", name: "write", delta: piece.clone() }).len() }
+    assert sent > 0 && sent < 32
+    let last = p.add(.TurnCompleted { status: "completed" })
+    // All of it is there at the end, whatever was skipped before.
+    let .ItemCompleted(n) = last[0].clone() else { assert false; return }
+    let .ToolCall { args, .. } = n.item else { assert false; return }
+    assert (text_of(args ?? std.json.Value.Null, ["text"]) ?? "").len() == 2048 * 32
+}
+
+test "steering ends the open text and the turn goes on" {
+    let p = TurnProjector.new("th", "t")
+    let _ = p.add(.TextDelta { block_index: 0, delta: "Hel" })
+    assert p.end_step().len() == 1
+    assert p.end_step().len() == 0
+    assert started_ids(p.add(.TextDelta { block_index: 0, delta: "New" })) == ["agentMessage:t:2"]
+}

@@ -1,0 +1,48 @@
+/// Finds the sources in what a provider's own tools return.
+namespace inference
+
+/// Every object in `v` with a `url` or a `uri`, however deep. One that repeats an earlier address, title and
+/// position is left out.
+pub fn citations_in(v: std.json.Value) -> Vec<Citation> {
+    let found = Found { seen: Set.new(), out: [] }
+    found.look(v, .None)
+    found.out
+}
+
+priv struct Found { seen: Set<str>, out: Vec<Citation> }
+
+/// `kind` is the `type` of the object around `v`, for objects without their own.
+priv fn Found.look(mut f: Found, v: std.json.Value, kind: Option<str>) {
+    match v {
+        std.json.Value.List { items } => for i in 0..items.len() { f.look(items[i], kind) }
+        std.json.Value.Object { keys, values } => {
+            let named = text_of(v, ["type"])
+            let own = if named is .Some(_) { named } else { kind.clone() }
+            f.take(v, own)
+            for i in 0..keys.len() {
+                if keys[i] == "exec" { f.look(values[i], .Some("exec_nested_citation")) } else { f.look(values[i], own) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Found.take(mut f: Found, v: std.json.Value, kind: Option<str>) {
+    let .Some(url) = trimmed_text_of(v, ["url", "uri"]) else { return }
+    let title = trimmed_text_of(v, ["title"])
+    let (start_index, end_index) = (count_of(v, ["start_index", "startIndex"]), count_of(v, ["end_index", "endIndex"]))
+    let key = list_value([text_value(url), number_or_null(start_index), number_or_null(end_index), text_value(title ?? "")])
+    if !f.seen.insert(key.encode()) { return }
+    f.out.push(Citation {
+        url,
+        title,
+        cited_text: text_of(v, ["cited_text", "citedText", "snippet"]),
+        start_index,
+        end_index,
+        source_type: kind.clone(),
+    })
+}
+
+priv fn number_or_null(n: Option<u64>) -> std.json.Value {
+    if n is .Some(x) { std.json.Value.from_u64(x) } else { std.json.Value.Null }
+}

@@ -22,8 +22,8 @@ Run these from `blood/`:
 
 ```sh
 blood check --all-errors
-blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/
-blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/
+blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/
+blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/
 ```
 
 `lint` and `test` are scoped to our packages so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. CI runs the same three (with `--all-reaching` on `blood test`) on macOS and Linux.
@@ -43,6 +43,7 @@ blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aw
 | `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
 | `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, provider specs, the model catalog, file locks, the JSON stores and the move from `.agent` to `.cowork` |
 | `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
+| `inference/` | `inference` | `crates/cowork-inference` | Done. Messages, stream events, partial JSON, prices, session costs, the turn projector, continuations and retries |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
@@ -69,6 +70,14 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-config --test integration wr
 
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 blood test config/src/interop_tests.blood
+```
+
+## Test the model messages, prices and costs against Rust
+
+`crates/cowork-inference/tests/integration/blood_interop.rs` saves inputs and what Rust makes of them in `crates/cowork-inference/tests/fixtures/interop`, and a test in `crates/cowork-inference/src/pricing.rs` saves the built-in prices there. `inference/src/interop_tests.blood` goes through the same files. After you change a price or a rule in Rust, write them again and make Blood match. From `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-inference blood_
 ```
 
 ## Change the built-in settings, providers or models.dev catalog

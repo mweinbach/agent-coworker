@@ -1,0 +1,15 @@
+/// `inference`: what every model provider shares, ported from `crates/cowork-inference`.
+///
+/// Models are reached elsewhere. This package has the messages, prices and rules around a call.
+/// `.Fs` and `.Stdio` are only what `config` declares. Nothing here opens a file.
+Package {
+    name: "inference"
+    src: "src"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+}

@@ -1,0 +1,209 @@
+/// Reads JSON that is still arriving, to show a tool call's arguments while the model writes them.
+namespace inference
+
+/// The deepest nesting to follow.
+const MAX_DEPTH: u64 = 128
+
+/// What is known so far of the object `text` begins. Anything but an object gives an empty one.
+pub fn partial_object(text: str) -> Map<str, std.json.Value> {
+    config.object_of(partial_json(text)) ?? Map.new()
+}
+
+/// What is known so far of the value `text` begins, or `{}` if that is nothing.
+///
+/// - A string that hasn't ended is kept as it is. One with a broken escape ends there, and so does
+///   everything around it.
+/// - A key without its value is left out.
+/// - `tr` is already `true`, and `1.` is already `1`.
+pub fn partial_json(text: str) -> std.json.Value {
+    let whole = text.trim()
+    let nothing = std.json.object().finish()
+    if whole == "" { return nothing }
+    try { std.json.Value.parse(whole)? } catch {
+        std.json.Bad { .. } => {
+            let r = Partial { text: whole }
+            r.value(0) ?? nothing
+        }
+    }
+}
+
+priv struct Partial { text: str, at: u64 = 0 }
+
+priv fn Partial.peek(r: Partial) -> Option<u8> { if r.at < r.text.len() { .Some(r.text.byte(r.at)) } else { .None } }
+
+/// The byte `ahead` of where it is.
+priv fn Partial.ahead(r: Partial, ahead: u64) -> Option<u8> {
+    if r.at + ahead < r.text.len() { .Some(r.text.byte(r.at + ahead)) } else { .None }
+}
+
+/// Skips space, and commas where they don't matter. True at the end of the text.
+priv fn Partial.skip(mut r: Partial, commas: bool) -> bool {
+    while r.peek() is .Some(c) {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || commas && c == ',' { r.at += 1 } else { return false }
+    }
+    true
+}
+
+priv fn Partial.value(mut r: Partial, depth: u64) -> Option<std.json.Value> {
+    if r.skip(false) { return .None }
+    match r.text.byte(r.at) {
+        '{' => if depth < MAX_DEPTH { .Some(r.object(depth + 1)) } else { .None }
+        '[' => if depth < MAX_DEPTH { .Some(r.list(depth + 1)) } else { .None }
+        '"' => .Some(std.json.Value.Str { value: r.string() })
+        't' => r.word("true", std.json.Value.Bool { value: true })
+        'f' => r.word("false", std.json.Value.Bool { value: false })
+        'n' => r.word("null", std.json.Value.Null)
+        _ => r.number()
+    }
+}
+
+priv fn Partial.object(mut r: Partial, depth: u64) -> std.json.Value {
+    let out: Map<str, std.json.Value> = Map.new()
+    r.at += 1
+    while !r.skip(true) {
+        if r.text.byte(r.at) != '"' {
+            if r.text.byte(r.at) == '}' { r.at += 1 }
+            break
+        }
+        let key = r.string()
+        if r.skip(false) || r.text.byte(r.at) != ':' { break }
+        r.at += 1
+        let .Some(v) = r.value(depth) else { break }
+        out.insert(key, v)
+    }
+    config.object_value(out)
+}
+
+priv fn Partial.list(mut r: Partial, depth: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    r.at += 1
+    while !r.skip(true) {
+        if r.text.byte(r.at) == ']' { r.at += 1; break }
+        let .Some(v) = r.value(depth) else { break }
+        out.push(v)
+    }
+    list_value(out)
+}
+
+/// The string that starts here, or as much of it as there is.
+priv fn Partial.string(mut r: Partial) -> str {
+    r.at += 1
+    let out = ""
+    let from = r.at
+    while r.peek() is .Some(c) {
+        if c == '"' {
+            out.push(r.text[from..r.at])
+            r.at += 1
+            return out
+        }
+        if c != '\\' { r.at += 1; continue }
+        out.push(r.text[from..r.at])
+        if !r.escape(mut out) {
+            r.at = r.text.len()
+            return out
+        }
+        from = r.at
+    }
+    out.push(r.text[from..r.at])
+    out
+}
+
+/// Adds the character an escape stands for. False if the escape is broken or not all there.
+priv fn Partial.escape(mut r: Partial, mut out: str) -> bool {
+    let .Some(kind) = r.ahead(1) else { return false }
+    match kind {
+        '"' => out.push("\"")
+        '\\' => out.push("\\")
+        '/' => out.push("/")
+        'b' => out.push("\u{8}")
+        'f' => out.push("\u{c}")
+        'n' => out.push("\n")
+        'r' => out.push("\r")
+        't' => out.push("\t")
+        'u' => return r.unicode(mut out)
+        _ => return false
+    }
+    r.at += 2
+    true
+}
+
+/// `\uXXXX`, or two of them for a character that needs both.
+priv fn Partial.unicode(mut r: Partial, mut out: str) -> bool {
+    let .Whole(code) = r.hex4(2) else { return false }
+    let char = code
+    let used: u64 = 6
+    if 0xD800 <= code && code < 0xDC00 {
+        match r.second_half() {
+            // It may still be on its way.
+            .Cut => return false
+            .Wrong => char = REPLACEMENT
+            .Whole(low) => {
+                char = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+                used = 12
+            }
+        }
+    } else if 0xDC00 <= code && code < 0xE000 {
+        char = REPLACEMENT
+    }
+    std.text.push_scalar(mut out, char)
+    r.at += used
+    true
+}
+
+/// U+FFFD, for half a character.
+const REPLACEMENT: u32 = 0xFFFD
+
+/// What came of reading four hex digits.
+@derive(Copy)
+priv enum Hex4 {
+    Whole(u32),
+    /// The text ends inside them.
+    Cut,
+    Wrong,
+}
+
+priv fn Partial.hex4(r: Partial, ahead: u64) -> Hex4 {
+    let code: u32 = 0
+    for i in 0u64..4 {
+        let .Some(c) = r.ahead(ahead + i) else { return .Cut }
+        let digit: u8 = if '0' <= c && c <= '9' { c - '0' } else if 'a' <= c && c <= 'f' { c - 'a' + 10 } else if 'A' <= c && c <= 'F' { c - 'A' + 10 } else { return .Wrong }
+        code = code * 16 + digit.to_u32()
+    }
+    .Whole(code)
+}
+
+/// The low half that must follow the high half here.
+priv fn Partial.second_half(r: Partial) -> Hex4 {
+    let .Some(slash) = r.ahead(6) else { return .Cut }
+    if slash != '\\' { return .Wrong }
+    let .Some(u) = r.ahead(7) else { return .Cut }
+    if u != 'u' { return .Wrong }
+    match r.hex4(8) {
+        .Whole(low) => if 0xDC00 <= low && low < 0xE000 { .Whole(low) } else { .Wrong }
+        other => other
+    }
+}
+
+/// `v` if what is left begins like `whole`.
+priv fn Partial.word(mut r: Partial, whole: str, v: std.json.Value) -> Option<std.json.Value> {
+    let there = std.num.min(whole.len(), r.text.len() - r.at)
+    for i in 0..there { if r.text.byte(r.at + i) != whole.byte(i) { return .None } }
+    r.at += there
+    .Some(v.clone())
+}
+
+priv fn Partial.number(mut r: Partial) -> Option<std.json.Value> {
+    let from = r.at
+    while r.peek() is .Some(c) { if is_number_byte(c) { r.at += 1 } else { break } }
+    let end = r.at
+    while end > from && !is_digit(r.text.byte(end - 1)) { end -= 1 }
+    let parsed = try std.json.Value.parse(r.text[from..end])
+    if parsed.ok() is .Some(v) { return .Some(v) }
+    // Models also write numbers JSON doesn't allow, such as `01`.
+    let loose = try std.num.parse_f64(r.text[from..end])
+    loose.ok().map() { move n => std.json.Value.from_f64(n) }
+}
+
+priv fn is_digit(c: u8) -> bool { '0' <= c && c <= '9' }
+
+priv fn is_number_byte(c: u8) -> bool { is_digit(c) || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E' }

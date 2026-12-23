@@ -1,0 +1,20 @@
+/// `inference`: the messages, stream events, prices and retry rules that every model provider shares.
+/// Stored messages and continuations are the same JSON as in the Rust build.
+///
+/// Different from Rust on purpose:
+/// - Nothing is global. Prices, provider specs and the models.dev catalog are values that the caller loads
+///   once and passes in. The list of models is in `config`.
+/// - A stream event doesn't name its turn. A [[TurnProjector]] is for one turn.
+/// - The projector returns typed notices with everything in them, and [[protocol.Notice.without_retries]]
+///   leaves out what older apps don't know.
+/// - A user message that the app gave no id, and an error, get the id `new` in their turn and a number after
+///   the first. In Rust they are random.
+/// - [[CostTracker.record]] returns the limits that were reached. There are no listeners.
+/// - There is no budget object for a step's time. [[run_step]] cancels the try when the time is up, and
+///   cancelling the scope around it stops the step.
+/// - A try sends its events through a [[Gate]], which holds them back until the user can see one.
+/// - `Retry-After` dates must be in GMT, as HTTP says.
+/// - An error text with a number such as 503 right next to a letter outside a to z counts as one that
+///   passes.
+/// - The incremental parser for tool arguments isn't here, because only its own tests used it.
+namespace inference

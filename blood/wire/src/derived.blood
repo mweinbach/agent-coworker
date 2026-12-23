@@ -99,6 +99,12 @@ pub fn optional<T: Json>(v: std.json.Value, name: str, rules: Rules) -> Option<T
     .Some(at_step(".$name", inner, rules)?)
 }
 
+/// [[optional]], where `null` also means missing.
+pub fn optional_or_null<T: Json>(v: std.json.Value, name: str, rules: Rules) -> Option<T> fails { Invalid } {
+    if v.get_view(name) is .Some(std.json.Value.Null) { return .None }
+    optional<T>(v, name, rules)?
+}
+
 pub fn defaulted<T: Json>(v: std.json.Value, name: str, rules: Rules, default: str) -> T fails { Invalid } {
     let .Some(inner) = v.get_view(name) else { return at_step(".$name", literal(default), rules)? }
     at_step(".$name", inner, rules)?
@@ -178,6 +184,13 @@ pub fn put_optional<T: Json>(mut w: std.json.Writer, name: str, x: Option<T>) {
         w.key(name)
         T.encode(inner, mut w)
     }
+}
+
+/// Writes the field unless it holds `default`, which is JSON text.
+pub fn put_unless_default<T: Json>(mut w: std.json.Writer, name: str, x: T, default: str) {
+    if encode<T>(x) == literal(default).encode() { return }
+    w.key(name)
+    T.encode(x, mut w)
 }
 
 pub fn put_rest(mut w: std.json.Writer, rest: Map<str, std.json.Value>) {

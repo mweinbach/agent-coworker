@@ -292,13 +292,13 @@ pub struct SessionUsage {
     @wire.Json(format: .DateTime) pub updated_at: str,
 }
 
-@derive(Copy, wire.Json)
+@derive(Copy, Eq, wire.Json)
 pub struct CostBreakdown {
-    pub input_cost_usd: f64,
-    pub cached_input_cost_usd: f64,
-    pub cache_write_input_cost_usd: f64,
-    pub output_cost_usd: f64,
-    pub other_cost_usd: f64,
+    pub input_cost_usd: f64 = 0.0,
+    pub cached_input_cost_usd: f64 = 0.0,
+    pub cache_write_input_cost_usd: f64 = 0.0,
+    pub output_cost_usd: f64 = 0.0,
+    pub other_cost_usd: f64 = 0.0,
 }
 
 @derive(wire.Json)
@@ -329,27 +329,27 @@ pub struct UsageTurn {
     pub pricing: Option<ModelPricing>,
 }
 
-@derive(wire.Json)
+@derive(Eq, wire.Json)
 pub struct TurnUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
-    @wire.Json(optional) pub cached_prompt_tokens: Option<u64>,
-    @wire.Json(optional) pub cache_write_prompt_tokens: Option<u64>,
-    @wire.Json(optional) pub reasoning_output_tokens: Option<u64>,
-    @wire.Json(optional) pub estimated_cost_usd: Option<f64>,
+    @wire.Json(optional) pub cached_prompt_tokens: Option<u64> = .None,
+    @wire.Json(optional) pub cache_write_prompt_tokens: Option<u64> = .None,
+    @wire.Json(optional) pub reasoning_output_tokens: Option<u64> = .None,
+    @wire.Json(optional) pub estimated_cost_usd: Option<f64> = .None,
 }
 
-@derive(wire.Json)
+@derive(Eq, wire.Json)
 pub struct ModelPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
-    @wire.Json(optional) pub cached_input_per_million: Option<f64>,
-    @wire.Json(optional) pub cache_write_input_per_million: Option<f64>,
-    @wire.Json(optional) pub long_context_threshold_tokens: Option<u64>,
-    @wire.Json(optional) pub long_context_input_per_million: Option<f64>,
-    @wire.Json(optional) pub long_context_output_per_million: Option<f64>,
-    @wire.Json(optional) pub long_context_cached_input_per_million: Option<f64>,
+    @wire.Json(optional) pub cached_input_per_million: Option<f64> = .None,
+    @wire.Json(optional) pub cache_write_input_per_million: Option<f64> = .None,
+    @wire.Json(optional) pub long_context_threshold_tokens: Option<u64> = .None,
+    @wire.Json(optional) pub long_context_input_per_million: Option<f64> = .None,
+    @wire.Json(optional) pub long_context_output_per_million: Option<f64> = .None,
+    @wire.Json(optional) pub long_context_cached_input_per_million: Option<f64> = .None,
 }
 
 @derive(Copy, wire.Json)

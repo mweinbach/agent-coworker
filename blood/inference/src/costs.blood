@@ -1,0 +1,385 @@
+/// Adds up what a session has used and stops it at the user's budget.
+namespace inference
+
+/// How many turns a session remembers one by one. The totals go on counting.
+const MAX_TURNS: u64 = 512
+
+/// How many turns the app gets with every update.
+pub const RECENT_TURNS: u64 = 8
+
+/// In US dollars. At `warn_at_usd` the user is told, and at `stop_at_usd` no new turn starts.
+@derive(Copy, Eq)
+pub struct Budget {
+    pub warn_at_usd: Option<f64> = .None,
+    pub stop_at_usd: Option<f64> = .None,
+}
+
+/// A limit the session has just reached.
+@derive(Copy, Eq)
+pub struct BudgetAlert {
+    /// Whether the session has to stop.
+    pub stops: bool,
+    pub cost_usd: f64,
+    pub limit_usd: f64,
+}
+
+pub fn BudgetAlert.message(a: BudgetAlert) -> str {
+    let (cost, limit) = (format_cost(a.cost_usd), format_cost(a.limit_usd))
+    if a.stops { return "🛑 Budget exceeded: session cost ${cost} has exceeded the hard cap of ${limit}. No further turns will be processed." }
+    "⚠️  Budget warning: session cost ${cost} has reached the warning threshold of ${limit}."
+}
+
+/// Why a budget or a cost was refused.
+@derive(Eq, Show)
+pub struct BadBudget { pub message: str }
+
+/// One call to a model. A turn makes several.
+pub struct Step {
+    pub turn_id: str,
+    pub provider: protocol.ProviderId,
+    pub model: str,
+    pub usage: protocol.TurnUsage,
+    /// `usage` split by model, when the provider ran more than one, as Claude Code does for subagents.
+    pub by_model: Vec<ModelShare> = [],
+}
+
+@derive(Eq)
+pub struct ModelShare { pub model: str, pub usage: protocol.TurnUsage }
+
+/// The running costs of a session.
+pub struct CostTracker {
+    priv usage: protocol.SessionUsage,
+    /// The models that the newest turn already counts for, as `provider:model`.
+    priv counted: Vec<str> = [],
+    /// Some step's cost is unknown, and so the total is too.
+    priv unknown: bool = false,
+}
+
+pub fn CostTracker.new(session_id: str, budget: Budget) -> CostTracker needs { std.sys.Clock } {
+    let now = config.now_iso()
+    CostTracker { usage: protocol.SessionUsage {
+        session_id: session_id.clone(),
+        total_turns: 0,
+        total_prompt_tokens: 0,
+        total_completion_tokens: 0,
+        total_tokens: 0,
+        total_cached_prompt_tokens: .None,
+        total_cache_write_prompt_tokens: .None,
+        total_reasoning_output_tokens: .None,
+        estimated_total_cost_usd: .None,
+        cost_breakdown: .Some(protocol.CostBreakdown {}),
+        cost_tracking_available: false,
+        by_model: [],
+        turns: [],
+        budget_status: status_of(budget, .None),
+        created_at: now.clone(),
+        updated_at: now,
+    } }
+}
+
+/// Goes on from what was stored.
+pub fn CostTracker.resume(stored: protocol.SessionUsage) -> CostTracker {
+    let u = stored.clone()
+    let turns = u.turns.len()
+    u.total_turns = std.num.max(u.total_turns, turns)
+    if u.total_cached_prompt_tokens is .None { u.total_cached_prompt_tokens = sum_of(u.turns) { t => t.usage.cached_prompt_tokens } }
+    if u.total_cache_write_prompt_tokens is .None { u.total_cache_write_prompt_tokens = sum_of(u.turns) { t => t.usage.cache_write_prompt_tokens } }
+    if u.total_reasoning_output_tokens is .None { u.total_reasoning_output_tokens = sum_of(u.turns) { t => t.usage.reasoning_output_tokens } }
+    let unknown = u.total_turns > 0 && u.estimated_total_cost_usd is .None
+    for m in u.by_model { if m.estimated_cost_usd is .None { unknown = true } }
+    for t in u.turns { if t.estimated_cost_usd is .None { unknown = true } }
+    if unknown {
+        u.estimated_total_cost_usd = .None
+        u.cost_breakdown = .None
+    } else if u.cost_breakdown is .None {
+        if u.estimated_total_cost_usd is .Some(cost) { u.cost_breakdown = .Some(protocol.CostBreakdown { other_cost_usd: cost }) }
+    }
+    u.cost_tracking_available = u.cost_tracking_available && u.estimated_total_cost_usd is .Some(_)
+    let counted: Vec<str> = if turns > 0 { [model_key(u.turns[turns - 1].provider, u.turns[turns - 1].model)] } else { [] }
+    CostTracker { usage: u, counted, unknown }
+}
+
+priv fn sum_of(turns: Vec<protocol.UsageTurn>, count: |protocol.UsageTurn| -> Option<u64>) -> Option<u64> {
+    let total: Option<u64> = .None
+    for t in turns { total = more(total, count(t)) }
+    total
+}
+
+/// Everything so far, as it is stored.
+pub fn CostTracker.snapshot(t: CostTracker) -> protocol.SessionUsage { t.usage.clone() }
+
+/// The totals with only the newest `turns` turns, for the app.
+pub fn CostTracker.recent(t: CostTracker, turns: u64) -> protocol.SessionUsage {
+    let all = t.usage.turns.len()
+    let out = t.usage.clone()
+    if all > turns { out.turns = t.usage.turns.slice(all - turns, all) }
+    out
+}
+
+pub fn CostTracker.budget_status(t: CostTracker) -> protocol.BudgetStatus { t.usage.budget_status }
+
+/// Whether the budget is used up, so that no new turn may start.
+pub fn CostTracker.is_over(t: CostTracker) -> bool { t.usage.budget_status.stop_triggered }
+
+/// Adds one step. `price_of` gives a model's price, see [[Prices.of]]. Returns the limits this step
+/// reached for the first time.
+///
+/// The steps of a turn become one entry. In a step with several models, each is billed at its own price
+/// and those without one at the price of `step.model`.
+pub fn CostTracker.record(
+    mut t: CostTracker, step: Step, price_of: |str| -> Option<protocol.ModelPricing>,
+) -> Vec<BudgetAlert> needs { std.sys.Clock } {
+    let now = config.now_iso()
+    for share in shares_of(step, price_of) {
+        let price = price_of(share.model)
+        t.add(step, share, price, now)
+    }
+    let kept = t.usage.turns.len()
+    if kept > MAX_TURNS { t.usage.turns = t.usage.turns.slice(kept - MAX_TURNS, kept) }
+    t.usage.updated_at = now
+    t.check_budget()
+}
+
+/// Adds a cost that belongs to no model, such as a paid tool. Returns the limits it reached.
+pub fn CostTracker.record_other(mut t: CostTracker, usd: f64) -> Vec<BudgetAlert> needs { std.sys.Clock } fails { BadBudget } {
+    if !is_amount(usd) { fail BadBudget { message: "Unattributed cost must be a finite non-negative number." } }
+    if usd == 0.0 { return [] }
+    t.add_cost(.Some(protocol.CostBreakdown { other_cost_usd: usd }))
+    t.usage.updated_at = config.now_iso()
+    t.check_budget()
+}
+
+/// Sets both limits. The session may be past them already.
+pub fn CostTracker.set_budget(mut t: CostTracker, budget: Budget) needs { std.sys.Clock } fails { BadBudget } {
+    if budget.warn_at_usd is .Some(x) { if !is_amount(x) { fail BadBudget { message: "Warning threshold must be a finite non-negative number." } } }
+    if budget.stop_at_usd is .Some(x) { if !is_amount(x) { fail BadBudget { message: "Hard-stop threshold must be a finite non-negative number." } } }
+    if (budget.warn_at_usd ?? 0.0) >= (budget.stop_at_usd ?? 1.0) && budget.warn_at_usd.is_some() && budget.stop_at_usd.is_some() {
+        fail BadBudget { message: "Warning threshold must be less than the hard-stop threshold." }
+    }
+    t.usage.budget_status = status_of(budget, t.usage.estimated_total_cost_usd)
+    t.usage.updated_at = config.now_iso()
+}
+
+/// Changes the limits that `change` mentions. A `null` there removes one.
+pub fn CostTracker.change_budget(mut t: CostTracker, change: protocol.SessionUsageBudgetSetParams) needs { std.sys.Clock } fails { BadBudget } {
+    let now = t.usage.budget_status
+    t.set_budget(Budget { warn_at_usd: change.warn_at_usd ?? now.warn_at_usd, stop_at_usd: change.stop_at_usd ?? now.stop_at_usd })?
+}
+
+priv fn is_amount(x: f64) -> bool { x >= 0.0 && x < std.f64.INFINITY }
+
+priv fn status_of(b: Budget, cost: Option<f64>) -> protocol.BudgetStatus {
+    protocol.BudgetStatus {
+        configured: b.warn_at_usd.is_some() || b.stop_at_usd.is_some(),
+        warn_at_usd: b.warn_at_usd,
+        stop_at_usd: b.stop_at_usd,
+        warning_triggered: reached(cost, b.warn_at_usd),
+        stop_triggered: reached(cost, b.stop_at_usd),
+        current_cost_usd: cost,
+    }
+}
+
+priv fn reached(cost: Option<f64>, limit: Option<f64>) -> bool {
+    let (.Some(c), .Some(l)) = (cost, limit) else { return false }
+    c >= l
+}
+
+/// Brings the budget up to date. A limit that was reached stays so until the budget changes.
+priv fn CostTracker.check_budget(mut t: CostTracker) -> Vec<BudgetAlert> {
+    let was = t.usage.budget_status
+    let now = status_of(Budget { warn_at_usd: was.warn_at_usd, stop_at_usd: was.stop_at_usd }, t.usage.estimated_total_cost_usd)
+    let out: Vec<BudgetAlert> = []
+    let cost = now.current_cost_usd ?? 0.0
+    if now.warning_triggered && !was.warning_triggered { out.push(BudgetAlert { stops: false, cost_usd: cost, limit_usd: now.warn_at_usd ?? 0.0 }) }
+    if now.stop_triggered && !was.stop_triggered { out.push(BudgetAlert { stops: true, cost_usd: cost, limit_usd: now.stop_at_usd ?? 0.0 }) }
+    now.warning_triggered = now.warning_triggered || was.warning_triggered
+    now.stop_triggered = now.stop_triggered || was.stop_triggered
+    t.usage.budget_status = now
+    out
+}
+
+priv fn model_key(provider: protocol.ProviderId, model: str) -> str { "${provider.text()}:${model}" }
+
+priv fn CostTracker.add(mut t: CostTracker, step: Step, share: ModelShare, price: Option<protocol.ModelPricing>, now: str) {
+    let cost = cost_of(share.usage, price)
+    let total = cost.map() { move c => sum(c) }
+    let key = model_key(step.provider, share.model)
+    let turns = t.usage.turns.len()
+    let same_turn = turns > 0 && t.usage.turns[turns - 1].turn_id == step.turn_id
+    let new_for_model = !same_turn || !t.counted.contains(key)
+    if same_turn {
+        let entry = t.usage.turns[turns - 1].clone()
+        entry.usage = add_usage(entry.usage, share.usage)
+        entry.estimated_cost_usd = both(entry.estimated_cost_usd, total)
+        entry.cost_breakdown = add_breakdowns(entry.cost_breakdown ?? .None, cost).map() { move c => Option.Some(c) }
+        entry.timestamp = now.clone()
+        t.usage.turns[turns - 1] = entry
+    } else {
+        t.usage.turns.push(protocol.UsageTurn {
+            turn_id: step.turn_id.clone(),
+            turn_index: t.usage.total_turns,
+            timestamp: now.clone(),
+            provider: step.provider,
+            model: share.model.clone(),
+            usage: share.usage.clone(),
+            estimated_cost_usd: total,
+            cost_breakdown: cost.map() { move c => Option.Some(c) },
+            pricing: price.clone(),
+        })
+        t.usage.total_turns += 1
+        t.counted = []
+    }
+    if new_for_model { t.counted.push(key) }
+    let u = share.usage
+    t.usage.total_prompt_tokens = plus(t.usage.total_prompt_tokens, u.prompt_tokens)
+    t.usage.total_completion_tokens = plus(t.usage.total_completion_tokens, u.completion_tokens)
+    t.usage.total_tokens = plus(t.usage.total_tokens, u.total_tokens)
+    t.usage.total_cached_prompt_tokens = more(t.usage.total_cached_prompt_tokens, u.cached_prompt_tokens)
+    t.usage.total_cache_write_prompt_tokens = more(t.usage.total_cache_write_prompt_tokens, u.cache_write_prompt_tokens)
+    t.usage.total_reasoning_output_tokens = more(t.usage.total_reasoning_output_tokens, u.reasoning_output_tokens)
+    t.add_cost(cost)
+    t.add_to_model(step.provider, share, cost, if new_for_model { 1 } else { 0 })
+}
+
+priv fn CostTracker.add_cost(mut t: CostTracker, cost: Option<protocol.CostBreakdown>) {
+    if cost is .None { t.unknown = true }
+    t.usage.cost_tracking_available = !t.unknown
+    if t.unknown {
+        t.usage.estimated_total_cost_usd = .None
+        t.usage.cost_breakdown = .None
+    } else if cost is .Some(c) {
+        t.usage.estimated_total_cost_usd = .Some((t.usage.estimated_total_cost_usd ?? 0.0) + sum(c))
+        t.usage.cost_breakdown = add_breakdowns(t.usage.cost_breakdown, cost)
+    }
+}
+
+priv fn CostTracker.add_to_model(mut t: CostTracker, provider: protocol.ProviderId, share: ModelShare, cost: Option<protocol.CostBreakdown>, turns: u64) {
+    let u = share.usage
+    let total = cost.map() { move c => sum(c) }
+    for i in 0..t.usage.by_model.len() {
+        if t.usage.by_model[i].provider != provider || t.usage.by_model[i].model != share.model { continue }
+        let m = t.usage.by_model[i].clone()
+        m.turns += turns
+        m.total_prompt_tokens = plus(m.total_prompt_tokens, u.prompt_tokens)
+        m.total_completion_tokens = plus(m.total_completion_tokens, u.completion_tokens)
+        m.total_tokens = plus(m.total_tokens, u.total_tokens)
+        m.total_cached_prompt_tokens = more(m.total_cached_prompt_tokens, u.cached_prompt_tokens)
+        m.total_cache_write_prompt_tokens = more(m.total_cache_write_prompt_tokens, u.cache_write_prompt_tokens)
+        m.total_reasoning_output_tokens = more(m.total_reasoning_output_tokens, u.reasoning_output_tokens)
+        m.estimated_cost_usd = both(m.estimated_cost_usd, total)
+        m.cost_breakdown = add_breakdowns(m.cost_breakdown, cost)
+        t.usage.by_model[i] = m
+        return
+    }
+    t.usage.by_model.push(protocol.ModelUsage {
+        provider,
+        model: share.model.clone(),
+        turns: 1,
+        total_prompt_tokens: u.prompt_tokens,
+        total_completion_tokens: u.completion_tokens,
+        total_tokens: u.total_tokens,
+        total_cached_prompt_tokens: more(.None, u.cached_prompt_tokens),
+        total_cache_write_prompt_tokens: more(.None, u.cache_write_prompt_tokens),
+        total_reasoning_output_tokens: more(.None, u.reasoning_output_tokens),
+        estimated_cost_usd: total,
+        cost_breakdown: cost,
+    })
+}
+
+/// What `u` costs at `price`, or what the provider said it costs. None if neither is known.
+priv fn cost_of(u: protocol.TurnUsage, price: Option<protocol.ModelPricing>) -> Option<protocol.CostBreakdown> {
+    if price is .Some(p) { return .Some(cost_at(p, u)) }
+    let .Some(said) = u.estimated_cost_usd else { return .None }
+    if is_amount(said) { .Some(protocol.CostBreakdown { other_cost_usd: said }) } else { .None }
+}
+
+/// The step split into what is billed on its own, `step.model` first. Without a split that adds up to the
+/// step's usage and has another model with a price, that is the whole step.
+priv fn shares_of(step: Step, price_of: |str| -> Option<protocol.ModelPricing>) -> Vec<ModelShare> {
+    let whole: Vec<ModelShare> = [ModelShare { model: step.model.clone(), usage: step.usage.clone() }]
+    let sum_usage: Option<protocol.TurnUsage> = .None
+    let main: Option<protocol.TurnUsage> = .None
+    let others: Vec<ModelShare> = []
+    for part in step.by_model {
+        sum_usage = .Some(add_to(sum_usage, part.usage))
+        if part.model == step.model || price_of(part.model) is .None {
+            main = .Some(add_to(main, part.usage))
+            continue
+        }
+        let at = others.len()
+        for i in 0..others.len() { if others[i].model == part.model { at = i } }
+        if at < others.len() {
+            others[at] = ModelShare { model: part.model.clone(), usage: add_usage(others[at].usage, part.usage) }
+        } else {
+            others.push(part.clone())
+        }
+    }
+    let .Some(all) = sum_usage else { return whole }
+    if others.len() == 0 || !same_tokens(all, step.usage) { return whole }
+    let out: Vec<ModelShare> = []
+    if main is .Some(u) { if !is_nothing(u) { out.push(ModelShare { model: step.model.clone(), usage: u }) } }
+    for o in others { out.push(o.clone()) }
+    out
+}
+
+priv fn same_tokens(a: protocol.TurnUsage, b: protocol.TurnUsage) -> bool {
+    a.prompt_tokens == b.prompt_tokens && a.completion_tokens == b.completion_tokens && a.total_tokens == b.total_tokens
+        && (a.cached_prompt_tokens ?? 0) == (b.cached_prompt_tokens ?? 0)
+        && (a.cache_write_prompt_tokens ?? 0) == (b.cache_write_prompt_tokens ?? 0)
+        && (a.reasoning_output_tokens ?? 0) == (b.reasoning_output_tokens ?? 0)
+}
+
+priv fn is_nothing(u: protocol.TurnUsage) -> bool {
+    u.estimated_cost_usd is .None && same_tokens(u, protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 })
+}
+
+priv fn add_to(a: Option<protocol.TurnUsage>, b: protocol.TurnUsage) -> protocol.TurnUsage {
+    if a is .Some(x) { add_usage(x, b) } else { b }
+}
+
+/// Two usages together. Their cost is known only if both are.
+pub fn add_usage(a: protocol.TurnUsage, b: protocol.TurnUsage) -> protocol.TurnUsage {
+    protocol.TurnUsage {
+        prompt_tokens: plus(a.prompt_tokens, b.prompt_tokens),
+        completion_tokens: plus(a.completion_tokens, b.completion_tokens),
+        total_tokens: plus(a.total_tokens, b.total_tokens),
+        cached_prompt_tokens: either_sum(a.cached_prompt_tokens, b.cached_prompt_tokens),
+        cache_write_prompt_tokens: either_sum(a.cache_write_prompt_tokens, b.cache_write_prompt_tokens),
+        reasoning_output_tokens: either_sum(a.reasoning_output_tokens, b.reasoning_output_tokens),
+        estimated_cost_usd: if is_amount(a.estimated_cost_usd ?? 0.0) && is_amount(b.estimated_cost_usd ?? 0.0) { both(a.estimated_cost_usd, b.estimated_cost_usd) } else { .None },
+    }
+}
+
+priv fn sum(c: protocol.CostBreakdown) -> f64 {
+    c.input_cost_usd + c.cached_input_cost_usd + c.cache_write_input_cost_usd + c.output_cost_usd + c.other_cost_usd
+}
+
+priv fn add_breakdowns(a: Option<protocol.CostBreakdown>, b: Option<protocol.CostBreakdown>) -> Option<protocol.CostBreakdown> {
+    let (.Some(x), .Some(y)) = (a, b) else { return .None }
+    .Some(protocol.CostBreakdown {
+        input_cost_usd: x.input_cost_usd + y.input_cost_usd,
+        cached_input_cost_usd: x.cached_input_cost_usd + y.cached_input_cost_usd,
+        cache_write_input_cost_usd: x.cache_write_input_cost_usd + y.cache_write_input_cost_usd,
+        output_cost_usd: x.output_cost_usd + y.output_cost_usd,
+        other_cost_usd: x.other_cost_usd + y.other_cost_usd,
+    })
+}
+
+/// The sum, if both are known.
+priv fn both(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let (.Some(x), .Some(y)) = (a, b) else { return .None }
+    .Some(x + y)
+}
+
+/// The sum, if either is known.
+priv fn either_sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .None && b is .None { .None } else { .Some(plus(a ?? 0, b ?? 0)) }
+}
+
+/// A total that stays unset until there is something to count.
+priv fn more(total: Option<u64>, n: Option<u64>) -> Option<u64> {
+    if total is .None && (n ?? 0) == 0 { .None } else { .Some(plus(total ?? 0, n ?? 0)) }
+}
+
+/// The sum, or the largest number there is.
+priv fn plus(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }

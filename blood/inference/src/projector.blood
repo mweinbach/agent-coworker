@@ -1,0 +1,378 @@
+/// Turns the events of one turn into what the app is told: items that start, grow and end.
+namespace inference
+
+/// A tool call's arguments are shown again after this many more bytes, or after a quarter more if that is
+/// longer. Each time sends all of them, so showing every piece would cost the square of their length.
+const PREVIEW_BYTES: u64 = 4096
+
+/// One turn of one thread. Feed it the turn's events in order with [[TurnProjector.add]].
+///
+/// Only one kind of item is open at a time: text ends where reasoning or a tool begins, and reasoning
+/// where anything else does. An item that begins again under the same key gets a new id, see
+/// [[protocol.item_id]].
+///
+/// The notices have everything. Pass them through [[protocol.Notice.without_retries]] for apps that don't
+/// know about retries.
+pub struct TurnProjector {
+    priv thread_id: str,
+    priv turn_id: str,
+    priv text: Option<OpenText> = .None,
+    priv thoughts: Vec<OpenThought> = [],
+    priv tools: Vec<OpenTool> = [],
+    /// How many items each id has had.
+    priv times: Map<str, u64> = Map.new(),
+}
+
+priv struct OpenText {
+    id: str,
+    text: str = "",
+    /// Whether the app knows about it. It doesn't until there is something to see.
+    shown: bool = false,
+}
+
+priv struct OpenThought { stream_id: str, id: str, mode: protocol.TurnItemReasoningMode, text: str = "" }
+
+priv struct OpenTool {
+    key: str,
+    id: str,
+    name: str,
+    state: protocol.ToolCallState = .InputStreaming,
+    /// The arguments' JSON as it arrived.
+    raw: str = "",
+    /// How much of `raw` is in `args`.
+    read: u64 = 0,
+    args: Option<std.json.Value> = .None,
+    result: Option<std.json.Value> = .None,
+    retry_of: Option<str> = .None,
+    input_digest: Option<protocol.InputDigest> = .None,
+    approval: Option<protocol.ToolCallApproval> = .None,
+    shown: bool = false,
+}
+
+pub fn TurnProjector.new(thread_id: str, turn_id: str) -> TurnProjector {
+    TurnProjector { thread_id: thread_id.clone(), turn_id: turn_id.clone() }
+}
+
+/// The id of the item that the tool call `key` is shown as.
+pub fn TurnProjector.tool_item_id(p: TurnProjector, key: str) -> Option<str> {
+    p.tool_at(key).map() { move at => p.tools[at].id.clone() }
+}
+
+/// Ends the open text and reasoning when the user steers the model away from them. The turn goes on.
+pub fn TurnProjector.end_step(mut p: TurnProjector) -> Vec<protocol.Notice> {
+    let out: Vec<protocol.Notice> = []
+    p.end_thoughts(mut out)
+    p.end_text(.None, [], mut out)
+    out
+}
+
+/// Takes in one event and returns what to tell the app.
+pub fn TurnProjector.add(mut p: TurnProjector, event: StreamEvent) -> Vec<protocol.Notice> {
+    let out: Vec<protocol.Notice> = []
+    match event {
+        .TurnStarted => {
+            let turn = protocol.Turn { id: p.turn_id.clone(), status: "inProgress", items: [] }
+            out.push(protocol.Notice.TurnStarted(protocol.TurnStartedNotice { thread_id: p.thread_id.clone(), turn }))
+        }
+        .UserMessage { text, client_message_id, steer_request_id, annotations } => {
+            let client_id = client_message_id ?? ""
+            let id = if client_id != "" { p.item_id("userMessage", client_id) } else { p.next_id(p.item_id("userMessage", "new")) }
+            let item = protocol.TurnItem.UserMessage {
+                id,
+                content: [protocol.TextPart { text: text.clone() }],
+                client_message_id: unless_empty(client_message_id),
+                steer_request_id: unless_empty(steer_request_id),
+                annotations: if annotations.len() > 0 { .Some(annotations.clone()) } else { .None },
+            }
+            p.started(item, mut out)
+            p.completed(item, mut out)
+        }
+        // Whether it will have text isn't known yet.
+        .TextStart { .. } => p.end_thoughts(mut out)
+        .TextDelta { delta, .. } => {
+            p.end_thoughts(mut out)
+            p.add_text(delta, mut out)
+        }
+        .TextEnd { text, citations, annotations, .. } => {
+            p.end_thoughts(mut out)
+            p.end_text(.Some(text.clone()), if annotations.len() > 0 { annotations.clone() } else { [annotation_of(c) for c in citations] }, mut out)
+        }
+        .ThinkingStart { stream_id, mode } => { let _ = p.open_thought(stream_id, mode, mut out) }
+        .ThinkingDelta { stream_id, mode, delta } => {
+            let at = p.open_thought(stream_id, mode, mut out)
+            if delta == "" { return out }
+            p.thoughts[at].text.push(delta)
+            out.push(protocol.Notice.ItemReasoningDelta(protocol.ItemReasoningDeltaNotice {
+                thread_id: p.thread_id.clone(), turn_id: p.turn_id.clone(), item_id: p.thoughts[at].id.clone(), mode, delta: delta.clone(),
+            }))
+        }
+        .ThinkingEnd { stream_id, mode, text, .. } => p.end_thought(stream_id, mode, text, mut out)
+        .ToolCallStart { key, name, initial_args } => {
+            p.end_prose(mut out)
+            if p.tool_at(key) is .Some(old) {
+                if p.tools[old].read != p.tools[old].raw.len() { p.show_tool(old, mut out) }
+                p.tools.try_remove(old)
+            }
+            let at = p.open_tool(key, name)
+            if initial_args is .Some(args) { p.tools[at].args = .Some(config.object_value(args)) }
+            p.show_tool(at, mut out)
+        }
+        .ToolCallDelta { key, name, delta } => {
+            p.end_prose(mut out)
+            let at = p.open_tool(key, name)
+            if p.tools[at].is_done() || delta == "" { return out }
+            p.tools[at].raw.push(delta)
+            let (read, there) = (p.tools[at].read, p.tools[at].raw.len())
+            if read == 0 || there - read >= std.num.max(PREVIEW_BYTES, read / 4) { p.show_tool(at, mut out) }
+        }
+        .ToolCallEnd { key, name, arguments, retry_of, input_digest } => {
+            p.end_prose(mut out)
+            let at = p.open_tool(key, name)
+            if p.tools[at].is_done() { return out }
+            if arguments is .Some(args) {
+                p.tools[at].args = .Some(config.object_value(args))
+                p.tools[at].read = p.tools[at].raw.len()
+            }
+            if retry_of is .Some(_) { p.tools[at].retry_of = retry_of.clone() }
+            if input_digest is .Some(_) { p.tools[at].input_digest = input_digest.clone() }
+            if !(p.tools[at].state is .ApprovalRequested) { p.tools[at].state = .InputAvailable }
+            p.show_tool(at, mut out)
+        }
+        .ToolApprovalRequested { key, name, approval } => {
+            p.end_prose(mut out)
+            let at = p.open_tool(key, name)
+            p.tools[at].state = .ApprovalRequested
+            p.tools[at].approval = .Some(approval.clone())
+            p.show_tool(at, mut out)
+        }
+        .ToolResult { key, name, result, is_error, denied } => {
+            p.end_prose(mut out)
+            let at = p.open_tool(key, name)
+            p.finish_tool(at, if denied { .OutputDenied } else if is_error { .OutputError } else { .OutputAvailable }, result, mut out)
+        }
+        .TurnCompleted { status, .. } => {
+            p.end_prose(mut out)
+            p.end_tools(if status == "failed" || status == "interrupted" { .Some("Turn ended before tool completion.") } else { .None }, mut out)
+            let turn = protocol.TurnCompletedTurn { id: p.turn_id.clone(), status: status.clone() }
+            out.push(protocol.Notice.TurnCompleted(protocol.TurnCompletedNotice { thread_id: p.thread_id.clone(), turn }))
+        }
+        .Error { message, code, steer_request_id, client_message_id } => {
+            p.end_prose(mut out)
+            p.end_tools(.Some(message.clone()), mut out)
+            let (item_code, source) = item_error(code ?? "")
+            let item = protocol.TurnItem.Error {
+                id: p.next_id(p.item_id("error", "new")),
+                message: message.clone(),
+                code: item_code,
+                source,
+                data: .None,
+                client_message_id: unless_empty(client_message_id),
+                steer_request_id: unless_empty(steer_request_id),
+            }
+            p.started(item, mut out)
+            p.completed(item, mut out)
+        }
+    }
+    out
+}
+
+priv fn unless_empty(s: Option<str>) -> Option<str> { if (s ?? "") == "" { .None } else { s.clone() } }
+
+/// The code the app knows for an error's code, and which part of Cowork it blames.
+priv fn item_error(code: str) -> (protocol.TurnItemErrorCode, protocol.TurnItemErrorSource) {
+    match code {
+        "budget_exceeded" | "validation_failed" => (.ValidationFailed, .Session),
+        "invalid_json" => (.InvalidJson, .Protocol),
+        "invalid_payload" => (.InvalidPayload, .Protocol),
+        "missing_type" => (.MissingType, .Protocol),
+        "unknown_type" => (.UnknownType, .Protocol),
+        "unknown_session" => (.UnknownSession, .Session),
+        "busy" => (.Busy, .Session),
+        "task_locked" => (.TaskLocked, .Session),
+        "internal_error" => (.InternalError, .Session),
+        "permission_denied" => (.PermissionDenied, .Permissions),
+        "backup_error" => (.BackupError, .Backup),
+        "observability_error" => (.ObservabilityError, .Observability),
+        _ => (.ProviderError, .Provider),
+    }
+}
+
+/// A citation as the app reads it, in the form OpenAI gives them.
+priv fn annotation_of(c: Citation) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("type", text_value("url_citation"))
+    out.insert("url", text_value(c.url))
+    if c.title is .Some(x) { out.insert("title", text_value(x)) }
+    if c.start_index is .Some(x) { out.insert("start_index", std.json.Value.from_u64(x)) }
+    if c.end_index is .Some(x) { out.insert("end_index", std.json.Value.from_u64(x)) }
+    if c.cited_text is .Some(x) { out.insert("cited_text", text_value(x)) }
+    out
+}
+
+// Ids and notices.
+
+priv fn TurnProjector.item_id(p: TurnProjector, kind: str, name: str) -> str { "${kind}:${p.turn_id}:${name}" }
+
+/// `id`, numbered if it was used before.
+priv fn TurnProjector.next_id(mut p: TurnProjector, id: str) -> str {
+    let times = (p.times.get_cloned(id) ?? 0) + 1
+    p.times.insert(id.clone(), times)
+    protocol.item_id(id, times)
+}
+
+priv fn TurnProjector.started(p: TurnProjector, item: protocol.TurnItem, mut out: Vec<protocol.Notice>) {
+    out.push(protocol.Notice.ItemStarted(p.notice(item)))
+}
+
+/// Tells the app how an item is now. A tool call gets several of these.
+priv fn TurnProjector.completed(p: TurnProjector, item: protocol.TurnItem, mut out: Vec<protocol.Notice>) {
+    out.push(protocol.Notice.ItemCompleted(p.notice(item)))
+}
+
+priv fn TurnProjector.notice(p: TurnProjector, item: protocol.TurnItem) -> protocol.ItemStartedNotice {
+    protocol.ItemStartedNotice { thread_id: p.thread_id.clone(), turn_id: .Some(p.turn_id.clone()), item: item.clone() }
+}
+
+priv fn TurnProjector.end_prose(mut p: TurnProjector, mut out: Vec<protocol.Notice>) {
+    p.end_thoughts(mut out)
+    p.end_text(.None, [], mut out)
+}
+
+// Text.
+
+priv fn TurnProjector.add_text(mut p: TurnProjector, delta: str, mut out: Vec<protocol.Notice>) {
+    if delta == "" { return }
+    let open = std.mem.take(mut p.text) ?? OpenText { id: p.next_id("agentMessage:${p.turn_id}") }
+    open.text.push(delta)
+    if open.shown || open.text.trim() != "" {
+        if !open.shown { p.started(message_item(open.id, "", []), mut out) }
+        out.push(protocol.Notice.ItemAgentMessageDelta(protocol.ItemAgentMessageDeltaNotice {
+            thread_id: p.thread_id.clone(),
+            turn_id: p.turn_id.clone(),
+            item_id: open.id.clone(),
+            // The first one brings the space that was held back.
+            delta: if open.shown { delta.clone() } else { open.text.clone() },
+        }))
+        open.shown = true
+    }
+    p.text = .Some(open)
+}
+
+/// Ends the open text, if there is one. `text` is all of it, where the provider says so.
+priv fn TurnProjector.end_text(mut p: TurnProjector, text: Option<str>, annotations: Vec<Map<str, std.json.Value>>, mut out: Vec<protocol.Notice>) {
+    let .Some(open) = std.mem.take(mut p.text) else { return }
+    let all = text ?? open.text
+    if all.trim() == "" { return }
+    if !open.shown { p.started(message_item(open.id, "", []), mut out) }
+    p.completed(message_item(open.id, all, annotations), mut out)
+}
+
+priv fn message_item(id: str, text: str, annotations: Vec<Map<str, std.json.Value>>) -> protocol.TurnItem {
+    protocol.TurnItem.AgentMessage { id: id.clone(), text: text.clone(), annotations: if annotations.len() > 0 { .Some(annotations.clone()) } else { .None } }
+}
+
+// Reasoning.
+
+priv fn thought_item(id: str, mode: protocol.TurnItemReasoningMode, text: str) -> protocol.TurnItem {
+    protocol.TurnItem.Reasoning { id: id.clone(), mode, text: text.clone() }
+}
+
+priv fn TurnProjector.thought_at(p: TurnProjector, stream_id: str) -> Option<u64> {
+    for i in 0..p.thoughts.len() { if p.thoughts[i].stream_id == stream_id { return .Some(i) } }
+    .None
+}
+
+/// Where the reasoning of `stream_id` is, starting it if it isn't open.
+priv fn TurnProjector.open_thought(mut p: TurnProjector, stream_id: str, mode: protocol.TurnItemReasoningMode, mut out: Vec<protocol.Notice>) -> u64 {
+    p.end_text(.None, [], mut out)
+    if p.thought_at(stream_id) is .Some(at) {
+        p.thoughts[at].mode = mode
+        return at
+    }
+    let id = p.next_id(p.item_id("reasoning", stream_id))
+    p.started(thought_item(id, mode, ""), mut out)
+    p.thoughts.push(OpenThought { stream_id: stream_id.clone(), id, mode })
+    p.thoughts.len() - 1
+}
+
+/// Ends one stream of reasoning. `text` is all of it, or empty if the pieces were.
+priv fn TurnProjector.end_thought(mut p: TurnProjector, stream_id: str, mode: protocol.TurnItemReasoningMode, text: str, mut out: Vec<protocol.Notice>) {
+    p.end_text(.None, [], mut out)
+    if p.thought_at(stream_id) is .Some(at) {
+        let .Some(open) = p.thoughts.try_remove(at) else { return }
+        p.completed(thought_item(open.id, mode, if text == "" { open.text } else { text.clone() }), mut out)
+        return
+    }
+    if text.trim() == "" { return }
+    let item = thought_item(p.next_id(p.item_id("reasoning", stream_id)), mode, text)
+    p.started(item, mut out)
+    p.completed(item, mut out)
+}
+
+priv fn TurnProjector.end_thoughts(mut p: TurnProjector, mut out: Vec<protocol.Notice>) {
+    for open in std.mem.take(mut p.thoughts) {
+        p.completed(thought_item(open.id, open.mode, if open.text.trim() == "" { "" } else { open.text.clone() }), mut out)
+    }
+}
+
+// Tools.
+
+priv fn OpenTool.is_done(t: OpenTool) -> bool { t.state is .OutputAvailable | .OutputError | .OutputDenied }
+
+priv fn TurnProjector.tool_at(p: TurnProjector, key: str) -> Option<u64> {
+    for i in 0..p.tools.len() { if p.tools[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Where the tool call `key` is, adding it if it's new. `name` may come later than the key.
+priv fn TurnProjector.open_tool(mut p: TurnProjector, key: str, name: str) -> u64 {
+    if p.tool_at(key) is .Some(at) {
+        if name != "" { p.tools[at].name = name.clone() }
+        return at
+    }
+    p.tools.push(OpenTool { key: key.clone(), id: p.next_id(p.item_id("toolCall", key)), name: name.clone() })
+    p.tools.len() - 1
+}
+
+/// Tells the app how a tool call is now.
+priv fn TurnProjector.show_tool(mut p: TurnProjector, at: u64, mut out: Vec<protocol.Notice>) {
+    if p.tools[at].read != p.tools[at].raw.len() {
+        p.tools[at].args = .Some(config.object_value(partial_object(p.tools[at].raw)))
+        p.tools[at].read = p.tools[at].raw.len()
+    }
+    let t = p.tools[at].clone()
+    let item = protocol.TurnItem.ToolCall {
+        id: t.id,
+        tool_name: t.name,
+        state: t.state,
+        args: t.args,
+        result: t.result,
+        retry_of: t.retry_of,
+        input_digest: t.input_digest,
+        approval: t.approval,
+    }
+    if t.shown { p.completed(item, mut out) } else { p.started(item, mut out) }
+    p.tools[at].shown = true
+}
+
+/// Ends a tool call. The app hears that it started first, if it hasn't yet.
+priv fn TurnProjector.finish_tool(mut p: TurnProjector, at: u64, state: protocol.ToolCallState, result: std.json.Value, mut out: Vec<protocol.Notice>) {
+    p.tools[at].state = state
+    p.tools[at].result = .Some(result.clone())
+    if !p.tools[at].shown { p.show_tool(at, mut out) }
+    p.show_tool(at, mut out)
+}
+
+/// Ends the tool calls that have no result with `error`. Without one, only shows what wasn't shown yet.
+priv fn TurnProjector.end_tools(mut p: TurnProjector, error: Option<str>, mut out: Vec<protocol.Notice>) {
+    for at in 0..p.tools.len() {
+        if p.tools[at].is_done() { continue }
+        if error is .Some(message) {
+            let result = std.json.object()
+            result.push("error", text_value(message))
+            p.finish_tool(at, .OutputError, result.finish(), mut out)
+        } else if p.tools[at].read != p.tools[at].raw.len() {
+            p.show_tool(at, mut out)
+        }
+    }
+}

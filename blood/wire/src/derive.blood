@@ -8,6 +8,7 @@ priv struct Said {
     optional: bool,
     /// JSON text, or empty.
     default: str,
+    skip_default: bool,
     /// JSON text, or empty.
     always: str,
     rules: std.meta.Expr,
@@ -16,6 +17,7 @@ priv struct Said {
 /// An object as the wire sees it: a struct, or one variant of a tagged enum.
 priv struct Record {
     open: bool,
+    lenient: bool,
     tag: str,
     tag_json: str,
     fields: Vec<std.meta.Field>,
@@ -29,10 +31,11 @@ pub fn derive_json(s: std.meta.Schema) -> std.meta.DerivePlan {
 priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let b = std.meta.builder(s)
     let attrs = std.meta.def_attrs(s, s.target)
-    let open = std.meta.attr_bool(attrs, "open")?
+    let lenient = std.meta.attr_bool(attrs, "lenient")?
+    let open = lenient || std.meta.attr_bool(attrs, "open")?
     match std.meta.def_info(s, s.target).shape {
         std.meta.DefShape.Struct { fields, linear: false } => {
-            let r = Record { open, tag: "", tag_json: "", fields }
+            let r = Record { open, lenient, tag: "", tag_json: "", fields }
             let schema = record_schema(mut b, s, r)?
             let made = record_values(mut b, s, r)?
             let value = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: made })
@@ -47,7 +50,7 @@ priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
             let tag = std.meta.attr_str(attrs, "tag", "")?
             let between = case_byte(std.meta.attr_str(attrs, "case", "")?)?
             if std.meta.attr_bool(attrs, "untagged")? { return untagged(mut b, s, variants)? }
-            if tag != "" { return tagged(mut b, s, variants, tag, between, open)? }
+            if tag != "" { return tagged(mut b, s, variants, tag, between, (open, lenient))? }
             words(mut b, s, variants, between)?
         }
         _ => fail refused("", "wire.Json is for structs and enums")
@@ -116,17 +119,28 @@ priv fn variant_word(v: std.meta.Variant, between: u8) -> str fails { std.meta.R
 priv fn said(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field) -> Said fails { std.meta.Refused } {
     let name = std.meta.attr_str(f.attrs, "name", "")?
     let out = Said {
-        name: if name != "" { name } else { camel(f.name) },
+        name: if name != "" { name } else if keeps_names(s)? { f.name.clone() } else { camel(f.name) },
         optional: std.meta.attr_bool(f.attrs, "optional")?,
         default: std.meta.attr_str(f.attrs, "default_json", "")?,
+        skip_default: std.meta.attr_bool(f.attrs, "skip_default")?,
         always: always_of(f)?,
         rules: rules_of(mut b, s, f.attrs)?,
     }
     check_json(f.name, out.default)?
     check_json(f.name, out.always)?
     if out.optional && out.default != "" { fail refused(f.name, "a field with a default is never missing, so it can't be optional") }
+    if out.skip_default && out.default == "" { fail refused(f.name, "skip_default needs default_json") }
     if out.optional && out.always == "" && inner_of(s, f) is .None { fail refused(f.name, "an optional field's type is Option<T>") }
     out
+}
+
+/// Whether the type says `keys: "snake"`.
+priv fn keeps_names(s: std.meta.Schema) -> bool fails { std.meta.Refused } {
+    match std.meta.attr_str(std.meta.def_attrs(s, s.target), "keys", "")? {
+        "" => false
+        "snake" => true
+        _ => fail refused("", "keys is \"snake\"")
+    }
 }
 
 /// The JSON text a field always holds, or empty.
@@ -241,7 +255,7 @@ priv fn record_values(mut b: std.meta.Builder, s: std.meta.Schema, r: Record) ->
             let (f_always, json, may_miss) = (helper(s, "always")?, say.always, say.optional || default != "")
             quote { $f_always($v, $key, $json, $may_miss)? }
         } else if say.optional {
-            let (f_optional, inner) = (helper(s, "optional")?, inner_of(s, f) ?? f.ty)
+            let (f_optional, inner) = (helper(s, if r.lenient { "optional_or_null" } else { "optional" })?, inner_of(s, f) ?? f.ty)
             quote { $f_optional::<$inner>($v, $key, $rules)? }
         } else if default != "" {
             let f_defaulted = helper(s, "defaulted")?
@@ -308,6 +322,11 @@ priv fn record_encode(mut b: std.meta.Builder, s: std.meta.Schema, r: Record, he
             stmts.push(quote { $put_optional::<$inner>(mut $w, $key, $value) })
             continue
         }
+        if say.skip_default && say.always == "" {
+            let (put_unless_default, default) = (helper(s, "put_unless_default")?, say.default)
+            stmts.push(quote { $put_unless_default::<$(f.ty)>(mut $w, $key, $value, $default) })
+            continue
+        }
         stmts.push(quote { $put_key(mut $w, $key) })
         if say.always != "" {
             let json = say.always
@@ -356,7 +375,7 @@ priv fn words(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.met
 }
 
 /// Objects told apart by the value under `tag`.
-priv fn tagged(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>, tag: str, between: u8, open: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn tagged(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>, tag: str, between: u8, loose: (bool, bool)) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let tags: Vec<str> = []
     let schemas: Vec<std.meta.Expr> = []
     let values: Vec<std.meta.Expr> = []
@@ -378,7 +397,8 @@ priv fn tagged(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.me
             arms.push(std.meta.arm(mut b, pat, write))
         } else {
             let r = Record {
-                open: open || std.meta.attr_bool(variant.attrs, "open")?,
+                open: loose.0 || std.meta.attr_bool(variant.attrs, "open")?,
+                lenient: loose.1,
                 tag: tag.clone(),
                 tag_json: json.clone(),
                 fields: variant.fields.clone(),

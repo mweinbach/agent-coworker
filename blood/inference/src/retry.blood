@@ -1,0 +1,208 @@
+/// Calling a model, and calling again when that may help.
+namespace inference
+
+/// How long to wait for a model and how often to try. A step is one answer of the model, with all the tries
+/// it takes.
+@derive(Copy, Eq, Show)
+pub struct RequestPolicy {
+    /// How long one try may take until the answer begins. The provider's code has to see to that.
+    pub headers_timeout_ms: u64 = 120_000,
+    /// How long the step may take, with the whole answer and the waiting between tries. None for providers
+    /// that run a whole turn as one step.
+    pub step_timeout_ms: Option<u64> = .Some(300_000),
+    pub max_attempts: u64 = 4,
+    /// The wait after the first try. It doubles with each one.
+    pub base_delay_ms: u64 = 2_000,
+    /// The longest wait. If the provider asks for more, the step fails. 0 is no limit.
+    pub max_retry_delay_ms: u64 = 60_000,
+}
+
+/// A time in the options that can't be used.
+@derive(Eq, Show)
+pub struct BadPolicy { pub message: str }
+
+/// The policy for `provider` from the user's `providerOptions`, and `usual` for what they leave out.
+pub fn RequestPolicy.from_options(provider: protocol.ProviderId, options: Map<str, std.json.Value>, usual: RequestPolicy) -> RequestPolicy fails { BadPolicy } {
+    let own = section(options, provider.text()) ?? Map.new()
+    // Gemini's options used to be under Vertex.
+    if provider is .Google && section(options, "google") is .None { own = section(options, "vertex") ?? Map.new() }
+    let headers = in_range(own, "timeoutMs", 1, 600_000)? ?? usual.headers_timeout_ms
+    let step = in_range(own, "stepTimeoutMs", 1, 1_800_000)?
+    let delay = in_range(own, "maxRetryDelayMs", 0, 60_000)? ?? usual.max_retry_delay_ms
+    // Only we try again. If the provider's library did as well, the tries would multiply.
+    let _ = in_range(own, "maxRetries", 0, 0)?
+    let out = usual
+    if step is .Some(_) { out.step_timeout_ms = step }
+    out.headers_timeout_ms = std.num.min(headers, out.step_timeout_ms ?? headers)
+    out.max_retry_delay_ms = delay
+    out
+}
+
+priv fn section(options: Map<str, std.json.Value>, name: str) -> Option<Map<str, std.json.Value>> {
+    let .Some(v) = options.get_cloned(name) else { return .None }
+    config.object_of(v)
+}
+
+priv fn in_range(options: Map<str, std.json.Value>, name: str, least: u64, most: u64) -> Option<u64> fails { BadPolicy } {
+    let .Some(v) = options.get_view(name) else { return .None }
+    if v.as_u64() is .Some(n) { if n >= least && n <= most { return .Some(n) } }
+    fail BadPolicy { message: "${name} must be an integer between ${least} and ${most}." }
+}
+
+/// Where the events of a step go as they come in.
+pub shareable service StreamOutput {
+    fn send(event: StreamEvent);
+}
+
+/// Holds back a try's events until one of them is visible to the user, so that a try that fails before that
+/// leaves no trace. See [[StreamEvent.is_visible]].
+pub struct Gate {
+    priv held: Vec<StreamEvent> = [],
+    priv open: bool = false,
+}
+
+pub fn Gate.send(mut g: Gate, event: StreamEvent) needs { StreamOutput } {
+    if !g.open && !event.is_visible() {
+        g.held.push(event.clone())
+        return
+    }
+    g.release()
+    StreamOutput.send(event)
+}
+
+priv fn Gate.release(mut g: Gate) needs { StreamOutput } {
+    g.open = true
+    for event in std.mem.take(mut g.held) { StreamOutput.send(event) }
+}
+
+/// Runs one step: calls `attempt` with the number of the try, from 1, until it works or trying again won't
+/// help. Once the user has seen something there are no more tries.
+///
+/// `attempt` sends its events through the [[Gate]]. It is cancelled when the step's time is up, or when the
+/// scope this runs in is cancelled.
+pub fn run_step<T: std.Portable>(
+    policy: RequestPolicy, attempt: (u64, mut Gate) -> Result<T, CallError>,
+) -> T needs { StreamOutput, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { CallError } {
+    let .Some(ms) = policy.step_timeout_ms else { return try_until_done(policy, attempt)? }
+    // This is `with_timeout`, which Blood 0.0.19 can't compile where the result's type is generic. The step
+    // comes first, because without a free thread a fork runs to its end right here.
+    scope {
+        let both = std.tasks.scope_token()
+        let step = fork { try_until(both, policy, attempt)? }
+        let alarm = fork { rings(both, ms) }
+        let done = step.join()
+        let late = alarm.join_ok()
+        match done {
+            .Ok(value) => value
+            .Err(e) => fail if late { CallError.timed_out("Model step exceeded ${ms}ms budget.") } else { e }
+        }
+    }
+}
+
+/// [[try_until_done]], which stops the alarm when it's done.
+priv fn try_until<T: std.Portable>(
+    both: std.tasks.CancelToken, policy: RequestPolicy, attempt: (u64, mut Gate) -> Result<T, CallError>,
+) -> T needs { StreamOutput, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { CallError } {
+    defer both.cancel()
+    try_until_done(policy, attempt)?
+}
+
+/// Cancels `both` after `ms`. False if that happened before.
+priv fn rings(both: std.tasks.CancelToken, ms: u64) -> bool needs { std.tasks.Tasks } {
+    let slept = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+    if slept.is_ok() { both.cancel() }
+    slept.is_ok()
+}
+
+priv fn try_until_done<T: std.Portable>(
+    policy: RequestPolicy, attempt: (u64, mut Gate) -> Result<T, CallError>,
+) -> T needs { StreamOutput, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { CallError } {
+    loop (n: u64 = 1) {
+        if is_cancelled() { fail CallError.aborted() }
+        let gate = Gate {}
+        match attempt(n, mut gate) {
+            .Ok(value) => {
+                gate.release()
+                return value
+            }
+            .Err(e) => {
+                if is_cancelled() { fail CallError.aborted() }
+                if gate.open || n >= policy.max_attempts || !e.can_retry() { fail e }
+                let wait = retry_delay_ms(policy, n, asked_delay_ms(e, policy.max_retry_delay_ms)?, random_unit())
+                std.tasks.sleep(std.time.millis(wait.to_i64())) catch { std.tasks.Cancelled { .. } => fail CallError.aborted() }
+            }
+        }
+        continue(n + 1)
+    }
+}
+
+/// Whether the scope this runs in was cancelled, which a sleep of no time tells.
+priv fn is_cancelled() -> bool needs { std.tasks.Tasks } {
+    let slept = try std.tasks.sleep(std.time.millis(0))
+    slept.is_err()
+}
+
+/// How long the provider asked us to wait, from `retry-after-ms` or `retry-after`, which has seconds or a
+/// date. Fails if that is longer than `most`.
+fn asked_delay_ms(e: CallError, most: u64) -> Option<u64> needs { std.sys.Clock } fails { CallError } {
+    let .Some(ms) = asked_ms(e.headers) else { return .None }
+    if most > 0 && ms > most {
+        fail CallError { message: "Server requested ${seconds_up(ms)}s retry delay (max: ${seconds_up(most)}s). ${e.message}" }
+    }
+    .Some(ms)
+}
+
+priv fn seconds_up(ms: u64) -> u64 { ms / 1_000 + if ms % 1_000 > 0 { 1 } else { 0 } }
+
+priv fn asked_ms(headers: Map<str, str>) -> Option<u64> needs { std.sys.Clock } {
+    if amount(headers.get_cloned("retry-after-ms") ?? "") is .Some(ms) { return .Some(whole_ms(ms)) }
+    let after = (headers.get_cloned("retry-after") ?? "").trim()
+    if amount(after) is .Some(seconds) { return .Some(whole_ms(seconds * 1_000.0)) }
+    let .Some(at) = http_date(after) else { return .None }
+    let left = at.ns / 1_000_000 - std.sys.Clock.wall().ns / 1_000_000
+    .Some(std.num.max(left, 0).to_u64())
+}
+
+priv fn amount(text: str) -> Option<f64> {
+    let n = std.num.parse_f64(text.trim()) catch { std.Malformed { .. } => return .None }
+    if n > -std.f64.INFINITY && n < std.f64.INFINITY { .Some(n) } else { .None }
+}
+
+/// Rounded up, and at most some 11 days, which is far past every limit.
+priv fn whole_ms(ms: f64) -> u64 {
+    if ms <= 0.0 { return 0 }
+    if ms >= 1_000_000_000.0 { return 1_000_000_000 }
+    let down = ms.to_u64()
+    if down.to_f64() < ms { down + 1 } else { down }
+}
+
+const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// A date as HTTP writes it: `Wed, 21 Oct 2026 07:28:00 GMT`.
+priv fn http_date(text: str) -> Option<std.time.Timestamp> {
+    let words = std.text.split_whitespace(text)
+    if words.len() != 6 || words[1].len() != 2 || !(words[5] is "GMT" | "UTC" | "+0000") { return .None }
+    let month = ""
+    for i in 0..12 { if MONTHS[i] == std.text.ascii_lower_str(words[2]) { month = if i < 9 { "0${i + 1}" } else { "${i + 1}" } } }
+    let at = try std.time.parse_rfc3339("${words[3]}-${month}-${words[1]}T${words[4]}Z")
+    at.ok()
+}
+
+/// How long to wait after try `n`: what the provider `asked` for, or else a random time in the upper half of
+/// a wait that doubles. `random` is from 0 up to 1.
+fn retry_delay_ms(policy: RequestPolicy, n: u64, asked: Option<u64>, random: f64) -> u64 {
+    if asked is .Some(ms) { return ms }
+    let most = if policy.max_retry_delay_ms > 0 { policy.max_retry_delay_ms } else { std.i64.MAX.to_u64() / 1_000_000 }
+    let delay = std.num.min(policy.base_delay_ms, most)
+    for _ in 1..std.num.min(n, 21) { delay = if delay > most / 2 { most } else { delay * 2 } }
+    let half = delay.to_f64() / 2.0
+    (half + random * half).to_u64()
+}
+
+/// A number from 0 up to 1. If the system has no random numbers, the middle will do for a wait.
+priv fn random_unit() -> f64 needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) catch { std.os.Errno { .. } => return 0.5 }
+    let n: u64 = 0
+    for b in bytes { n = n * 256 + b.to_u64() }
+    n.to_f64() / 4_294_967_296.0
+}

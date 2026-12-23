@@ -1,0 +1,107 @@
+/// Tool call ids. OpenAI's have two parts, `call_id|item_id`, and other providers refuse the ones they
+/// didn't make unless they are short and plain.
+namespace inference
+
+/// The longest id part a provider takes.
+const MAX_ID: u64 = 64
+
+/// How many hex digits of the hash a changed id ends with.
+const HASH_DIGITS: u64 = 16
+
+/// An OpenAI tool call id taken apart.
+@derive(Eq)
+pub struct ToolCallId {
+    pub call: str,
+    pub item: Option<str>,
+}
+
+pub fn ToolCallId.parse(id: str) -> ToolCallId {
+    let at = id.find("|") catch { NotFound { .. } => return ToolCallId { call: id.clone(), item: .None } }
+    let item = id[at + 1..id.len()]
+    ToolCallId { call: id[0..at].clone(), item: if item == "" { .None } else { .Some(item.clone()) } }
+}
+
+/// `call|item`, or only `call` if `item` is blank.
+pub fn join_tool_call_id(call: str, item: str) -> str {
+    let (call_id, item_id) = (call.trim(), item.trim())
+    if item_id == "" { call_id } else { "$call_id|$item_id" }
+}
+
+/// Whether every provider takes `s` as part of an id: letters, digits, `_` and `-`, and not too long.
+pub fn is_plain_id(s: str, max_len: u64) -> bool {
+    if s == "" || s.len() > max_len { return false }
+    for c in std.bytes.of_str(s) { if !is_id_byte(c) { return false } }
+    true
+}
+
+priv fn is_id_byte(c: u8) -> bool {
+    'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_' || c == '-'
+}
+
+/// How [[plain_id]] makes an id.
+pub struct IdRules {
+    /// What every id must begin with.
+    pub prefix: Option<str> = .None,
+    /// The id's beginning when nothing of the old one is left.
+    pub fallback: str,
+    pub max_len: u64 = MAX_ID,
+}
+
+/// `raw` as an id every provider takes. An id that had to change ends with a hash of `whole`, the full id
+/// it came from, so two that differ only in odd characters or past the limit stay different.
+pub fn plain_id(raw: str, whole: str, rules: IdRules) -> str {
+    let prefix = rules.prefix.clone() ?? ""
+    if is_plain_id(raw, rules.max_len) && raw.starts_with(prefix) { return raw.clone() }
+    let base = trim_underscores(only_id_chars(raw))
+    if base == "" {
+        base = rules.prefix.clone() ?? rules.fallback.clone()
+    } else if !base.starts_with(prefix) {
+        base = "${prefix}_${base}"
+    }
+    let hash = sha256_hex(whole)[0..HASH_DIGITS].clone()
+    let room = if rules.max_len > HASH_DIGITS + 1 { rules.max_len - HASH_DIGITS - 1 } else { 0 }
+    if base.len() > room {
+        base = base[0..room].clone()
+        let trimmed = trim_underscores(base)
+        if trimmed != "" && trimmed.starts_with(prefix) { base = trimmed }
+    }
+    if base == "" { hash[0..std.num.min(rules.max_len, hash.len())].clone() } else { "${base}_${hash}" }
+}
+
+/// An id of either form as OpenAI takes it. The item part must begin with `fc`.
+pub fn plain_openai_id(id: str) -> str {
+    let parts = ToolCallId.parse(id)
+    let call = plain_id(parts.call, id, IdRules { fallback: "call" })
+    let .Some(item) = parts.item else { return call }
+    "${call}|${plain_id(item, id, IdRules { prefix: .Some("fc"), fallback: "fc" })}"
+}
+
+/// `s` with `_` for every character an id can't have.
+priv fn only_id_chars(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        let plain = c < 128 && is_id_byte(c.to_u8())
+        out.push_byte(if plain { c.to_u8() } else { '_' })
+    }
+    out.into_str_lossy()
+}
+
+priv fn trim_underscores(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '_' { end -= 1 }
+    s[0..end].clone()
+}
+
+fn sha256_hex(s: str) -> str {
+    hex(std.crypto.sha256(std.bytes.of_str(s)))
+}
+
+fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(digits.byte((b / 16).to_u64()))
+        out.push_byte(digits.byte((b % 16).to_u64()))
+    }
+    out.into_str_lossy()
+}

@@ -41,6 +41,9 @@ pub enum Format {
 /// On a type:
 /// - `case`: `"snake"` or `"kebab"` where an enum's words or tags aren't in camelCase.
 /// - `open`: ignore unknown keys. Also goes on one variant of a tagged enum.
+/// - `lenient`: for files other versions wrote. Like `open`, and an `optional` key may also be `null`,
+///   which reads as missing. The schema doesn't mention the `null`.
+/// - `keys`: `"snake"` where the fields keep their `snake_case` names.
 /// - `tag`: an enum whose variants are objects told apart by this key. A variant with one unnamed payload
 ///   hands the whole object to that type, tag included.
 /// - `untagged`: an enum of one-payload variants, told apart by which one decodes first.
@@ -50,6 +53,7 @@ pub enum Format {
 /// - `tag_json`: a variant's tag value as JSON text, where it isn't a string.
 /// - `optional`: the key may be missing. The field's type is `Option<T>`, and `null` is refused.
 /// - `default_json`: JSON text to use when the key is missing.
+/// - `skip_default`: with `default_json`, don't write the key while it holds the default.
 /// - `always`: a string the key always holds, or `always_json` for anything else, as JSON text. The
 ///   field's type is `()`.
 /// - `rest`: holds every key no other field names, and so makes the object open. The field's type is
@@ -63,13 +67,16 @@ pub enum Format {
 /// - `min_items`, `max_items`, `unique`: rules on the outermost `Vec`.
 pub struct Attrs {
     pub case: str = "",
+    pub keys: str = "",
     pub open: bool = false,
+    pub lenient: bool = false,
     pub tag: str = "",
     pub untagged: bool = false,
     pub name: str = "",
     pub tag_json: str = "",
     pub optional: bool = false,
     pub default_json: str = "",
+    pub skip_default: bool = false,
     pub always: str = "",
     pub always_json: str = "",
     pub rest: bool = false,
@@ -85,9 +92,9 @@ pub struct Attrs {
 
 @deriver(wire.derive_json, attrs: wire.Attrs, uses: [
     wire.rules, wire.shape, wire.field, wire.finish, wire.constant, wire.choice, wire.union,
-    wire.check_keys, wire.required, wire.optional, wire.defaulted, wire.always, wire.rest_of, wire.word_of, wire.tag_of,
+    wire.check_keys, wire.required, wire.optional, wire.optional_or_null, wire.defaulted, wire.always, wire.rest_of, wire.word_of, wire.tag_of,
     wire.attempt, wire.explain, wire.furthest,
-    wire.open_object, wire.close_object, wire.put_key, wire.put_optional, wire.put_rest, wire.put_text, wire.put_literal,
+    wire.open_object, wire.close_object, wire.put_key, wire.put_optional, wire.put_unless_default, wire.put_rest, wire.put_text, wire.put_literal,
     wire.Format,
 ])
 pub trait Json {

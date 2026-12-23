@@ -1,0 +1,181 @@
+/// The messages of a conversation as they are stored, the same for every provider.
+namespace inference
+
+/// A tool the model may call.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct ToolDefinition {
+    pub name: str,
+    pub description: str,
+    /// The JSON Schema of its arguments.
+    pub parameters: std.json.Value,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum Role { System, Developer, User, Assistant, Tool }
+
+/// Which part of an answer a text is. OpenAI models label them.
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum TextPhase { Commentary, FinalAnswer }
+
+pub fn TextPhase.of(word: str) -> Option<TextPhase> {
+    match word.trim() {
+        "commentary" => .Some(.Commentary),
+        "final_answer" => .Some(.FinalAnswer),
+        _ => .None,
+    }
+}
+
+pub fn TextPhase.text(p: TextPhase) -> str {
+    match p { .Commentary => "commentary", .FinalAnswer => "final_answer" }
+}
+
+/// Why the model stopped.
+@derive(Copy, Eq, wire.Json)
+pub enum StopReason { Stop, Length, ToolUse, Error, Aborted }
+
+@derive(Copy, Eq, wire.Json)
+pub enum MediaKind { Image, Audio, Video, Document }
+
+pub fn MediaKind.text(k: MediaKind) -> str {
+    match k { .Image => "image", .Audio => "audio", .Video => "video", .Document => "document" }
+}
+
+/// Where the bytes of a picture, a recording or a document are.
+@derive(Eq, wire.Json)
+@wire.Json(tag: "type", keys: "snake", lenient)
+pub enum MediaSource {
+    Base64 { mime_type: str, data: str },
+    /// A file on this machine.
+    FileRef { path: str, @wire.Json(optional) mime_type: Option<str> },
+    Url { url: str, @wire.Json(optional) mime_type: Option<str> },
+}
+
+pub fn MediaSource.mime_type(s: MediaSource) -> Option<str> {
+    match s {
+        .Base64 { mime_type, .. } => .Some(mime_type.clone()),
+        .FileRef { mime_type, .. } | .Url { mime_type, .. } => mime_type.clone(),
+    }
+}
+
+/// A source the model named for what it wrote.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Citation {
+    pub url: str,
+    @wire.Json(optional) pub title: Option<str> = .None,
+    @wire.Json(optional) pub cited_text: Option<str> = .None,
+    @wire.Json(optional) pub start_index: Option<u64> = .None,
+    @wire.Json(optional) pub end_index: Option<u64> = .None,
+    @wire.Json(optional) pub source_type: Option<str> = .None,
+    @wire.Json(default_json: "{}", skip_default) pub provider_meta: Map<str, std.json.Value> = Map.new(),
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum NativeToolRole { Call, Result }
+
+/// What a provider wants back unchanged on the next call.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct ProviderMeta {
+    @wire.Json(optional) pub anthropic_thinking_signature: Option<str> = .None,
+    @wire.Json(optional) pub anthropic_redacted_thinking: Option<str> = .None,
+    @wire.Json(optional) pub anthropic_effort: Option<str> = .None,
+    @wire.Json(optional) pub openai_response_id: Option<str> = .None,
+    @wire.Json(optional) pub openai_item_id: Option<str> = .None,
+    @wire.Json(optional) pub openai_call_id: Option<str> = .None,
+    @wire.Json(optional) pub openai_encrypted_reasoning: Option<std.json.Value> = .None,
+    @wire.Json(optional) pub openai_reasoning_item: Option<std.json.Value> = .None,
+    @wire.Json(optional) pub google_interaction_id: Option<str> = .None,
+    @wire.Json(optional) pub google_thought_signature: Option<str> = .None,
+    @wire.Json(optional) pub google_signature_provider: Option<str> = .None,
+    @wire.Json(default_json: "{}", skip_default) pub extra: Map<str, std.json.Value> = Map.new(),
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(tag: "type", lenient)
+pub enum ToolResultPart {
+    Text { text: str },
+    Media { kind: MediaKind, source: MediaSource },
+}
+
+/// One piece of a message. The keys inside are `snake_case`, unlike those of [[Message]], because Rust
+/// stored them that way.
+@derive(Eq, wire.Json)
+@wire.Json(tag: "type", keys: "snake", lenient)
+pub enum ContentBlock {
+    Text {
+        text: str,
+        @wire.Json(optional) phase: Option<TextPhase> = .None,
+        @wire.Json(default_json: "[]", skip_default) citations: Vec<Citation> = [],
+        @wire.Json(default_json: "{}", skip_default) provider_meta: ProviderMeta = ProviderMeta {},
+    },
+    Thinking {
+        text: str,
+        @wire.Json(optional) summary: Option<str> = .None,
+        @wire.Json(default_json: "false") redacted: bool = false,
+        @wire.Json(optional) signature: Option<str> = .None,
+        @wire.Json(default_json: "{}", skip_default) provider_meta: ProviderMeta = ProviderMeta {},
+    },
+    ToolCall {
+        id: str,
+        name: str,
+        @wire.Json(default_json: "{}") arguments: Map<str, std.json.Value> = Map.new(),
+        /// The arguments as they arrived, when the stream ended inside them.
+        @wire.Json(optional) partial_json: Option<str> = .None,
+        @wire.Json(default_json: "{}", skip_default) provider_meta: ProviderMeta = ProviderMeta {},
+    },
+    /// A tool the provider ran itself, such as its web search.
+    ProviderNativeTool {
+        id: str,
+        name: str,
+        role: NativeToolRole,
+        @wire.Json(default_json: "{}", skip_default) arguments: Map<str, std.json.Value> = Map.new(),
+        @wire.Json(optional) result: Option<std.json.Value> = .None,
+        @wire.Json(default_json: "false") is_error: bool = false,
+        @wire.Json(default_json: "[]", skip_default) citations: Vec<Citation> = [],
+        @wire.Json(default_json: "{}", skip_default) provider_meta: ProviderMeta = ProviderMeta {},
+    },
+    ToolResult {
+        tool_call_id: str,
+        @wire.Json(optional) tool_name: Option<str> = .None,
+        @wire.Json(default_json: "[]") content: Vec<ToolResultPart> = [],
+        @wire.Json(optional) structured_meta: Option<std.json.Value> = .None,
+        @wire.Json(default_json: "false") is_error: bool = false,
+        @wire.Json(default_json: "{}", skip_default) provider_meta: ProviderMeta = ProviderMeta {},
+    },
+    Media {
+        kind: MediaKind,
+        source: MediaSource,
+        @wire.Json(default_json: "{}", skip_default) provider_meta: ProviderMeta = ProviderMeta {},
+    },
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct Message {
+    pub id: str,
+    pub role: Role,
+    pub content: Vec<ContentBlock>,
+    @wire.Json(optional) pub phase: Option<TextPhase> = .None,
+    @wire.Json(optional) pub provider: Option<str> = .None,
+    @wire.Json(optional) pub api: Option<str> = .None,
+    @wire.Json(optional) pub model: Option<str> = .None,
+    @wire.Json(optional) pub stop_reason: Option<StopReason> = .None,
+    @wire.Json(default_json: "{}", skip_default) pub provider_meta: ProviderMeta = ProviderMeta {},
+    pub created_at: str,
+}
+
+/// The message as the model may see it again. An assistant's commentary is left out, and a message with
+/// nothing else in it is dropped.
+pub fn Message.for_replay(m: Message) -> Option<Message> {
+    if !(m.role is .Assistant) { return .Some(m.clone()) }
+    let kept: Vec<ContentBlock> = []
+    for b in m.content { if !(b is ContentBlock.Text { phase: .Some(.Commentary), .. }) { kept.push(b.clone()) } }
+    if kept.len() == 0 { return .None }
+    let out = m.clone()
+    out.content = kept
+    if out.phase is .Some(.Commentary) { out.phase = .None }
+    .Some(out)
+}

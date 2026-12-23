@@ -1,0 +1,148 @@
+/// Going on from what a provider kept of the conversation, so it doesn't have to be sent again.
+namespace inference
+
+/// What a provider remembers, stored with the thread. It may only be used while everything it was made
+/// from is the same, which `request_fingerprint` tells. See [[Continuation.usable]].
+@derive(Eq, wire.Json)
+@wire.Json(tag: "provider", case: "kebab", lenient)
+pub enum Continuation {
+    Openai { model: str, response_id: str, updated_at: str, request_fingerprint: str },
+    Google {
+        model: str,
+        interaction_id: str,
+        updated_at: str,
+        request_fingerprint: str,
+        /// For models that take changes to the system prompt and tools in the middle of a conversation.
+        @wire.Json(optional) system_input_state: Option<SystemInputState> = .None,
+    },
+    CodexCli { model: str, thread_id: str, updated_at: str, @wire.Json(optional) request_fingerprint: Option<str> },
+    ClaudeSdk {
+        model: str,
+        session_id: str,
+        updated_at: str,
+        @wire.Json(optional) request_fingerprint: Option<str>,
+        /// What Claude Code had counted for each model after the last run. It counts whole sessions, so
+        /// the next run costs what it adds to this.
+        @wire.Json(optional) model_usage_totals: Option<Map<str, ClaudeUsageTotals>> = .None,
+    },
+    AntigravityAcp {
+        model: str,
+        session_id: str,
+        updated_at: str,
+        @wire.Json(optional) request_fingerprint: Option<str>,
+        /// What the whole session had cost after the last turn.
+        @wire.Json(optional) session_cost_usd: Option<f64> = .None,
+    },
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(lenient)
+pub struct ClaudeUsageTotals {
+    @wire.Json(default_json: "0") pub input_tokens: u64,
+    @wire.Json(default_json: "0") pub output_tokens: u64,
+    @wire.Json(default_json: "0") pub cache_read_input_tokens: u64,
+    @wire.Json(default_json: "0") pub cache_creation_input_tokens: u64,
+}
+
+/// The system prompt and tools a Gemini conversation began with, and what they are now.
+///
+/// Every request has to repeat the first ones, even tools that are gone, or Google refuses it and its
+/// cache is lost. Changes go in between as messages.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct SystemInputState {
+    /// The fingerprint of everything but the system prompt and our own tools.
+    pub context_fingerprint: str,
+    pub base_system_instruction: str,
+    /// What the prompt is now, if it changed.
+    @wire.Json(optional) pub active_system_prompt: Option<str> = .None,
+    @wire.Json(default_json: "[]", skip_default) pub base_function_tools: Vec<ToolDefinition> = [],
+    /// What our tools are now, if they changed.
+    @wire.Json(optional) pub active_function_tools: Option<Vec<ToolDefinition>> = .None,
+    /// Google refused its own tools, so the conversation goes on without them.
+    @wire.Json(default_json: "false", skip_default) pub native_tools_stripped: bool = false,
+}
+
+pub fn SystemInputState.prompt(s: SystemInputState) -> str { s.active_system_prompt.clone() ?? s.base_system_instruction.clone() }
+
+pub fn SystemInputState.tools(s: SystemInputState) -> Vec<ToolDefinition> { s.active_function_tools.clone() ?? s.base_function_tools.clone() }
+
+pub fn SystemInputState.has_changed(s: SystemInputState) -> bool { s.active_system_prompt.is_some() || s.active_function_tools.is_some() }
+
+pub fn Continuation.provider(c: Continuation) -> protocol.ProviderId {
+    match c {
+        .Openai { .. } => .Openai,
+        .Google { .. } => .Google,
+        .CodexCli { .. } => .CodexCli,
+        .ClaudeSdk { .. } => .ClaudeSdk,
+        .AntigravityAcp { .. } => .AntigravityAcp,
+    }
+}
+
+pub fn Continuation.model(c: Continuation) -> str {
+    match c {
+        .Openai { model, .. } | .Google { model, .. } | .CodexCli { model, .. } | .ClaudeSdk { model, .. } | .AntigravityAcp { model, .. } => model.clone()
+    }
+}
+
+pub fn Continuation.fingerprint(c: Continuation) -> Option<str> {
+    match c {
+        .Openai { request_fingerprint, .. } | .Google { request_fingerprint, .. } => .Some(request_fingerprint.clone())
+        .CodexCli { request_fingerprint, .. } | .ClaudeSdk { request_fingerprint, .. } | .AntigravityAcp { request_fingerprint, .. } => request_fingerprint.clone()
+    }
+}
+
+/// Whether the next request may build on it: same provider, same model, and nothing it was made from has
+/// changed since.
+pub fn Continuation.usable(c: Continuation, provider: protocol.ProviderId, model: str, fingerprint: str) -> bool {
+    fingerprint != "" && c.provider() == provider && c.model() == model && c.fingerprint() == .Some(fingerprint.clone())
+}
+
+/// Everything a request is made from.
+pub struct RequestContext {
+    /// The provider's id, or a finer name where one provider has several addresses.
+    pub provider: str,
+    pub model: str,
+    pub system_prompt: str,
+    /// In the provider's own form.
+    pub tools: Vec<std.json.Value>,
+    /// The tools the model may use, or none if it may use all of them. Their order doesn't matter.
+    pub allowed_tools: Option<Vec<str>> = .None,
+    /// The messages the provider already has.
+    pub messages: Vec<Message>,
+    pub options: Map<str, std.json.Value>,
+}
+
+/// Options that say how to reach the provider and not what to ask it. Some are secrets.
+const NOT_ASKED: [str; 6] = ["apiKey", "api_key", "authorization", "headers", "signal", "abortSignal"]
+
+priv fn is_how_to_reach(option: str) -> bool {
+    for name in NOT_ASKED { if name == option { return true } }
+    false
+}
+
+/// The SHA-256 of the context, the same in every version of the app.
+pub fn RequestContext.fingerprint(c: RequestContext) -> str {
+    let allowed = if c.allowed_tools is .Some(names) {
+        let in_order = names.clone()
+        in_order.sort()
+        list_value([text_value(n) for n in in_order])
+    } else {
+        std.json.Value.Null
+    }
+    let options = std.json.object()
+    c.options.for_each { key, value => if !is_how_to_reach(key) { options.push(key, value) } }
+    let all = std.json.object()
+    all.push("authorizedToolNames", allowed)
+    all.push("canonicalPrefix", list_value([value_of(m) for m in c.messages]))
+    all.push("modelId", text_value(c.model))
+    all.push("provider", text_value(c.provider))
+    all.push("streamOptions", options.finish())
+    all.push("system", text_value(c.system_prompt))
+    all.push("tools", list_value(c.tools))
+    sha256_hex(sorted(all.finish()).encode())
+}
+
+priv fn value_of(m: Message) -> std.json.Value {
+    std.json.Value.parse(wire.encode<Message>(m)) catch { std.json.Bad { .. } => std.json.Value.Null }
+}

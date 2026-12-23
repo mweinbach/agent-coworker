@@ -761,6 +761,25 @@ mod models_dev_pricing_tests {
         assert!(models_dev_pricing(ProviderName::Openai, "gpt-5.5").is_some());
     }
 
+    /// `blood/inference/src/interop_tests.blood` checks the Blood port's prices against this file.
+    #[test]
+    fn blood_has_the_same_built_in_prices() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/interop/prices.json");
+        let prices = serde_json::to_value(build_base_pricing_table()).unwrap();
+        if std::env::var_os("COWORK_WRITE_INTEROP_FIXTURE").is_some() {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = serde_json::to_string_pretty(&prices).unwrap();
+            std::fs::write(&path, text + "\n").unwrap();
+        }
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            saved == prices,
+            "The built-in prices changed. Change those in blood/inference/src/prices.blood too, and write {} again.",
+            path.display()
+        );
+    }
+
     fn overrides_env(json: &str) -> HashMap<String, String> {
         HashMap::from([(
             "COWORK_MODEL_PRICING_OVERRIDES".to_string(),

@@ -1,0 +1,349 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop` in
+/// `crates/cowork-inference/tests` has the inputs and what Rust makes of them, see `blood_interop.rs` there.
+namespace inference
+
+priv fn fixture(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let dir = "../crates/cowork-inference/tests/fixtures/interop"
+    let path = if std.sys.Fs.exists(dir)? { "${dir}/${name}" } else { "../${dir}/${name}" }
+    std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+}
+
+priv fn cases(name: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    fixture("cases.json")?.get(name)?
+}
+
+/// The cases in a list. There must be some.
+priv fn rows(v: std.json.Value) -> Vec<std.json.Value> {
+    let out = items_of(v)
+    assert out.len() > 0
+    out
+}
+
+/// What `v` has under `key`, or null.
+priv fn get(v: std.json.Value, key: str) -> std.json.Value { first_of(v, [key.clone()]) ?? std.json.Value.Null }
+
+priv fn items_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let std.json.Value.List { items } = v else { return [] }
+    [items[i].clone() for i in 0..items.len()]
+}
+
+priv fn str_in(v: std.json.Value, key: str) -> str { text_of(v, [key.clone()]) ?? "" }
+
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+
+priv fn object_in(v: std.json.Value, key: str) -> Map<str, std.json.Value> { config.object_of(get(v, key)) ?? Map.new() }
+
+priv fn objects_in(v: std.json.Value, key: str) -> Vec<Map<str, std.json.Value>> { [config.object_of(x) ?? Map.new() for x in items_of(get(v, key))] }
+
+/// Whether two values are equal, whatever the order of their keys and whether `1` is written `1.0`.
+priv fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.as_f64() == b.as_f64() }
+    if a.is_array() && b.is_array() {
+        let (xs, ys) = (items_of(a), items_of(b))
+        if xs.len() != ys.len() { return false }
+        for i in 0..xs.len() { if !same(xs[i], ys[i]) { return false } }
+        return true
+    }
+    if a is std.json.Value.Object { keys, values } {
+        if !b.is_object() || a.len() != b.len() { return false }
+        for i in 0..keys.len() { if !has(b, keys[i]) || !same(values[i], get(b, keys[i])) { return false } }
+        return true
+    }
+    a == b
+}
+
+/// Fails with both values if they differ.
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) {
+    if !same(blood, rust) { dbg("${what}\nblood: ${sorted(blood).encode()}\nrust:  ${sorted(rust).encode()}") }
+    assert same(blood, rust)
+}
+
+priv fn json_of<T: wire.Json>(v: T) -> std.json.Value { std.json.Value.parse(wire.encode<T>(v)) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+test "tool call ids" {
+    provide { std.sys.Host } {
+        for c in rows(cases("toolIds")?) {
+            let id = str_in(c, "id")
+            let parts = ToolCallId.parse(id)
+            assert (parts.call, parts.item) == (str_in(c, "call"), text_of(c, ["item"]))
+            assert plain_openai_id(id) == str_in(c, "openai")
+            assert plain_id(id, id, IdRules { fallback: "tool", max_len: 40 }) == str_in(c, "short")
+            assert plain_id(id, id, IdRules { fallback: "x", prefix: .Some("toolu_") }) == str_in(c, "prefixed")
+        }
+    }
+}
+
+test "JSON that ends too soon" {
+    provide { std.sys.Host } {
+        for c in rows(cases("partialJson")?) {
+            let text = str_in(c, "text")
+            check_same(text, partial_json(text), get(c, "value"))
+            check_same(text, config.object_value(partial_object(text)), get(c, "object"))
+        }
+    }
+}
+
+test "stored messages, old and new" {
+    provide { std.sys.Host } {
+        let all = rows(cases("storedMessages")?)
+        for i in 0..all.len() {
+            let raw = get(all[i], "raw")
+            let message = stored_message(raw, i, .Some("2026-12-01T00:00:00Z"))
+            let (now, replayed) = if message is .Some(m) {
+                (json_of<Message>(m), if m.for_replay() is .Some(r) { json_of<Message>(r) } else { std.json.Value.Null })
+            } else {
+                (std.json.Value.Null, std.json.Value.Null)
+            }
+            check_same(raw.encode(), now, get(all[i], "message"))
+            check_same(raw.encode(), replayed, get(all[i], "replayed"))
+            assert stored_message(raw, i, .None).is_some() == says_true(all[i], ["undated"])
+        }
+    }
+}
+
+test "citations" {
+    provide { std.sys.Host } {
+        for c in rows(cases("citations")?) {
+            check_same("citations", list_value([json_of<Citation>(x) for x in citations_in(get(c, "value"))]), get(c, "citations"))
+        }
+    }
+}
+
+test "every built-in price" {
+    provide { std.sys.Host } {
+        let rust = fixture("prices.json")?
+        let blood = std.json.object()
+        Prices.load(std.sys.EnvMap.empty()).built_in.for_each { k, v => blood.push(k, json_of<protocol.ModelPricing>(v)) }
+        check_same("prices", blood.finish(), rust)
+    }
+}
+
+test "which price a model gets" {
+    provide { std.sys.Host } {
+        let all = cases("prices")?
+        let prices = Prices.load(std.sys.EnvMap.from([(PRICES_ENV.clone(), str_in(all, "own"))])?)
+        let (specs, catalog) = (config.ProviderSpecs.bundled()?, config.ModelsDevSnapshot.bundled()?)
+        for c in rows(get(all, "models")) {
+            let model = str_in(c, "model")
+            let price = prices.of(provider_in(c)?, model, specs, catalog)
+            check_same("${str_in(c, "provider")}:${model}", if price is .Some(p) { json_of<protocol.ModelPricing>(p) } else { std.json.Value.Null }, get(c, "price"))
+        }
+    }
+}
+
+priv fn provider_in(v: std.json.Value) -> protocol.ProviderId fails { NotFound } {
+    protocol.ProviderId.parse(str_in(v, "provider")) ?? { fail NotFound {} }
+}
+
+test "what tokens cost" {
+    provide { std.sys.Host } {
+        let all = cases("costs")?
+        for c in rows(get(all, "breakdowns")) {
+            let n = [x.as_u64() ?? 0 for x in items_of(get(c, "tokens"))]
+            let usage = protocol.TurnUsage { prompt_tokens: n[0], completion_tokens: n[1], total_tokens: 0, cached_prompt_tokens: .Some(n[2]), cache_write_prompt_tokens: .Some(n[3]) }
+            let b = cost_at(wire.decode<protocol.ModelPricing>(get(c, "price"))?, usage)
+            let parts = [b.input_cost_usd, b.cached_input_cost_usd, b.cache_write_input_cost_usd, b.output_cost_usd]
+            check_same("cost", list_value([std.json.Value.from_f64(x) for x in parts]), get(c, "parts"))
+        }
+        for c in rows(get(all, "texts")) { assert format_cost(get(c, "usd").as_f64() ?? -1.0) == str_in(c, "text") }
+    }
+}
+
+/// The usage with the times of the fixture.
+priv fn steady_usage(t: CostTracker) -> std.json.Value {
+    let time = "2026-12-01T00:00:00Z"
+    let u = t.snapshot()
+    u.created_at = time.clone()
+    u.updated_at = time.clone()
+    for i in 0..u.turns.len() { u.turns[i].timestamp = time.clone() }
+    json_of<protocol.SessionUsage>(u)
+}
+
+priv fn step_of(op: std.json.Value) -> Step fails { NotFound, wire.Invalid } {
+    Step {
+        turn_id: str_in(op, "turn"),
+        provider: provider_in(op)?,
+        model: str_in(op, "model"),
+        usage: wire.decode<protocol.TurnUsage>(get(op, "usage"))?,
+        by_model: [ModelShare { model: str_in(m, "model"), usage: wire.decode<protocol.TurnUsage>(get(m, "usage"))? } for m in items_of(get(op, "byModel"))],
+    }
+}
+
+/// A limit as the app sends it: missing, null or a number.
+priv fn limit_in(v: std.json.Value, key: str) -> Option<Option<f64>> { if has(v, key) { .Some(get(v, key).as_f64()) } else { .None } }
+
+/// Does `op` and returns the budget alerts and the error.
+priv fn track(mut t: CostTracker, prices: Prices, op: std.json.Value) -> (Vec<BudgetAlert>, Option<str>) needs { std.sys.Clock } fails { NotFound, wire.Invalid } {
+    if get(op, "other").as_f64() is .Some(usd) {
+        let alerts = t.record_other(usd) catch { BadBudget { message } => return ([], .Some(message)) }
+        return (alerts, .None)
+    }
+    if has(op, "budget") {
+        let b = get(op, "budget")
+        let change = protocol.SessionUsageBudgetSetParams { thread_id: "s1", warn_at_usd: limit_in(b, "warnAtUsd"), stop_at_usd: limit_in(b, "stopAtUsd") }
+        t.change_budget(change) catch { BadBudget { message } => return ([], .Some(message)) }
+        return ([], .None)
+    }
+    let step = step_of(op)?
+    let provider = step.provider.text()
+    (t.record(step) { model => prices.built_in.get_cloned("${provider}:${model}") }, .None)
+}
+
+test "a session's costs" {
+    provide { std.sys.Host } {
+        let prices = Prices.load(std.sys.EnvMap.empty())
+        for c in rows(cases("trackers")?) {
+            let start = get(c, "start")
+            let budget = Budget { warn_at_usd: get(start, "warnAtUsd").as_f64(), stop_at_usd: get(start, "stopAtUsd").as_f64() }
+            let t = if has(start, "stored") { CostTracker.resume(wire.decode<protocol.SessionUsage>(get(start, "stored"))?) } else { CostTracker.new("s1", budget) }
+            check_same("before", steady_usage(t), get(c, "before"))
+            for step in rows(get(c, "after")) {
+                let (alerts, error) = track(mut t, prices, get(step, "op"))?
+                assert error == text_of(step, ["error"])
+                assert [a.message() for a in alerts] == [str_in(a, "message") for a in items_of(get(step, "alerts"))]
+                check_same(get(step, "op").encode(), steady_usage(t), get(step, "usage"))
+            }
+        }
+    }
+}
+
+test "continuations" {
+    provide { std.sys.Host } {
+        for c in rows(cases("continuations")?) {
+            let stored = get(c, "stored")
+            let read = try wire.decode<Continuation>(stored)
+            let .Ok(state) = read else {
+                assert get(c, "written").is_null()
+                continue
+            }
+            check_same("continuation", json_of<Continuation>(state), get(c, "written"))
+            let (provider, model) = (provider_in(stored)?, str_in(stored, "model"))
+            let usable: Vec<bool> = [
+                state.usable(provider, model, "f"), state.usable(provider, model, ""),
+                state.usable(provider, "other", "f"), state.usable(.Anthropic, model, "f"),
+            ]
+            assert usable == [x.as_bool() ?? false for x in items_of(get(c, "usable"))]
+        }
+    }
+}
+
+test "request fingerprints" {
+    provide { std.sys.Host } {
+        for c in rows(cases("fingerprints")?) {
+            let r = get(c, "request")
+            let allowed = get(r, "allowed")
+            let context = RequestContext {
+                provider: str_in(r, "provider"),
+                model: str_in(r, "model"),
+                system_prompt: str_in(r, "system"),
+                tools: items_of(get(r, "tools")),
+                allowed_tools: if allowed.is_null() { .None } else { .Some([x.as_str() ?? "" for x in items_of(allowed)]) },
+                messages: [wire.decode<Message>(m)? for m in items_of(get(r, "messages"))],
+                options: object_in(r, "options"),
+            }
+            assert context.fingerprint() == str_in(c, "fingerprint")
+        }
+    }
+}
+
+priv fn mode_in(v: std.json.Value) -> protocol.TurnItemReasoningMode { if str_in(v, "mode") == "summary" { .Summary } else { .Reasoning } }
+
+/// A stream event from the JSON that Rust reads it from.
+priv fn event_of(v: std.json.Value) -> StreamEvent fails { NotFound, wire.Invalid } {
+    let (key, name, text, delta, stream_id) = (str_in(v, "key"), str_in(v, "name"), str_in(v, "text"), str_in(v, "delta"), str_in(v, "stream_id"))
+    let (client_message_id, steer_request_id) = (text_of(v, ["client_message_id"]), text_of(v, ["steer_request_id"]))
+    match str_in(v, "type") {
+        "turn_started" => .TurnStarted
+        "user_message" => .UserMessage { text, client_message_id, steer_request_id, annotations: objects_in(v, "annotations") }
+        "text_start" => .TextStart { block_index: 0 }
+        "text_delta" => .TextDelta { block_index: 0, delta }
+        "text_end" => .TextEnd {
+            block_index: 0, text, citations: [wire.decode<Citation>(c)? for c in items_of(get(v, "citations"))], annotations: objects_in(v, "annotations"),
+        }
+        "thinking_start" => .ThinkingStart { stream_id, mode: mode_in(v) }
+        "thinking_delta" => .ThinkingDelta { stream_id, mode: mode_in(v), delta }
+        "thinking_end" => .ThinkingEnd { stream_id, mode: mode_in(v), text }
+        "tool_call_start" => .ToolCallStart { key, name, initial_args: config.object_of(get(v, "initial_args")) }
+        "tool_call_delta" => .ToolCallDelta { key, name, delta }
+        "tool_call_end" => .ToolCallEnd {
+            key, name, arguments: config.object_of(get(v, "arguments")), retry_of: text_of(v, ["retry_of"]),
+            input_digest: if has(v, "input_digest") { .Some(wire.decode<protocol.InputDigest>(get(v, "input_digest"))?) } else { .None },
+        }
+        "tool_approval_requested" => .ToolApprovalRequested { key, name, approval: wire.decode<protocol.ToolCallApproval>(get(v, "approval"))? }
+        "tool_result" => .ToolResult { key, name, result: get(v, "result"), is_error: says_true(v, ["is_error"]), denied: says_true(v, ["denied"]) }
+        "turn_completed" => .TurnCompleted { status: str_in(v, "status") }
+        "error" => .Error { message: str_in(v, "message"), code: text_of(v, ["code"]), steer_request_id, client_message_id }
+        _ => fail NotFound {}
+    }
+}
+
+priv fn json_of_notice(n: protocol.Notice) -> std.json.Value { std.json.Value.parse(protocol.announce(n)) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+test "what the app is told during a turn" {
+    provide { std.sys.Host } {
+        for c in rows(cases("turns")?) {
+            let p = TurnProjector.new("th1", "t1")
+            let (all, old_app): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+            let visible: Vec<bool> = []
+            for v in rows(get(c, "events")) {
+                let event = event_of(v)?
+                visible.push(event.is_visible())
+                for n in p.add(event) {
+                    all.push(json_of_notice(n))
+                    if n.without_retries() is .Some(old) { old_app.push(json_of_notice(old)) }
+                }
+            }
+            for n in p.end_step() { all.push(json_of_notice(n)) }
+            assert visible == [x.as_bool() ?? false for x in items_of(get(c, "visible"))]
+            check_same("notices", list_value(all), get(c, "notices"))
+            check_same("notices without retries", list_value(old_app), get(c, "withoutRetries"))
+        }
+    }
+}
+
+priv fn strings_in(v: std.json.Value, key: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    object_in(v, key).for_each { k, x => out.insert(k.clone(), x.as_str() ?? "") }
+    out
+}
+
+test "which failed calls are tried again" {
+    provide { std.sys.Host } {
+        for c in rows(cases("callErrors")?) {
+            let message = str_in(c, "message")
+            let e = if get(c, "status").as_u64() is .Some(s) { CallError.http(s.to_u16(), message, strings_in(c, "headers")) } else { CallError.in_stream(str_in(c, "code"), message) }
+            let kind = match e.kind { .Refused => "refused", .Passing => "passing", .TimedOut => "timedOut", .Aborted => "aborted" }
+            assert (sorted(c).encode(), kind, e.can_retry(), e.code) == (sorted(c).encode(), str_in(c, "kind"), says_true(c, ["retry"]), text_of(c, ["keptCode"]))
+        }
+    }
+}
+
+test "request policies" {
+    provide { std.sys.Host } {
+        for c in rows(cases("policies")?) {
+            let read = try RequestPolicy.from_options(provider_in(c)?, object_in(c, "options"), RequestPolicy {})
+            match read {
+                .Ok(p) => {
+                    let n: Vec<u64> = [p.headers_timeout_ms, p.step_timeout_ms ?? 0, p.max_retry_delay_ms]
+                    assert n == [x.as_u64() ?? 0 for x in items_of(get(c, "policy"))]
+                }
+                .Err(e) => assert e.message == str_in(c, "error")
+            }
+        }
+    }
+}
+
+test "how long to wait before trying again" {
+    provide { std.sys.Host } {
+        let all = cases("retryDelays")?
+        for c in rows(get(all, "asked")) {
+            let asked = try asked_delay_ms(CallError { message: "", headers: strings_in(c, "headers") }, 60_000)
+            assert asked.is_err() == says_true(c, ["tooLong"])
+            assert (asked.ok() ?? .None) == get(c, "ms").as_u64()
+        }
+        for c in rows(get(all, "backoff")) {
+            let policy = RequestPolicy { base_delay_ms: get(c, "base").as_u64() ?? 0, max_retry_delay_ms: get(c, "max").as_u64() ?? 0 }
+            assert retry_delay_ms(policy, get(c, "n").as_u64() ?? 0, .None, get(c, "random").as_f64() ?? 0.0) == (get(c, "ms").as_u64() ?? 0)
+        }
+    }
+}

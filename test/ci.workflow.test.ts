@@ -224,10 +224,10 @@ describe("main CI workflow", () => {
     expect(steps.join("\n")).toContain("./update.sh");
     expect(steps).toContain("blood check --all-errors");
     expect(steps).toContain(
-      "blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/",
+      "blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/",
     );
     expect(steps).toContain(
-      "blood test --all-reaching wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/",
+      "blood test --all-reaching wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/ inference/",
     );
     expect(steps.join("\n")).toContain(
       "--check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json",

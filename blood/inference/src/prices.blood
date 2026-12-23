@@ -1,0 +1,259 @@
+/// What models cost, in US dollars per million tokens.
+namespace inference
+
+/// The environment variable with prices of the user's own, as a JSON object from `provider:model` to
+/// [[protocol.ModelPricing]]. A model there may be the beginning of a name.
+pub const PRICES_ENV: str = "COWORK_MODEL_PRICING_OVERRIDES"
+
+/// The prices we know ourselves. Load it once and pass it on.
+pub struct Prices {
+    priv built_in: Map<str, protocol.ModelPricing>,
+    priv own: Map<str, protocol.ModelPricing>,
+}
+
+/// The built-in prices and those in `env`. A price there that can't be right is left out.
+pub fn Prices.load(env: std.sys.EnvMap) -> Prices {
+    Prices { built_in: built_in_prices(), own: own_prices(env.get(PRICES_ENV) ?? "") }
+}
+
+/// What `model` costs, or none if nobody knows. The first of these that has a price wins:
+/// 1. the user's own price, for the model's whole name
+/// 2. the built-in price for its whole name
+/// 3. the user's own price for the longest beginning of its name
+/// 4. the models.dev catalog, for providers that bill by the token
+/// 5. the built-in price for the longest beginning of its name
+pub fn Prices.of(
+    p: Prices, provider: protocol.ProviderId, model: str, specs: config.ProviderSpecs, catalog: config.ModelsDevSnapshot,
+) -> Option<protocol.ModelPricing> {
+    if provider is .OpencodeGo { return .None }
+    let key = "${provider.text()}:${model}"
+    if p.own.get_cloned(key) is .Some(price) { return .Some(price) }
+    if p.built_in.get_cloned(key) is .Some(price) { return .Some(price) }
+    if longest(p.own, key) is .Some(price) { return .Some(price) }
+    if catalog_price(provider, model, specs, catalog) is .Some(price) { return .Some(price) }
+    longest(p.built_in, key)
+}
+
+/// The price under the longest beginning of `key` that has at least a letter of the model.
+priv fn longest(prices: Map<str, protocol.ModelPricing>, key: str) -> Option<protocol.ModelPricing> {
+    let best = ""
+    for k in prices.keys_view() { if k.len() > best.len() && !k.ends_with(":") && key.starts_with(k) { best = k.clone() } }
+    prices.get_cloned(best)
+}
+
+priv fn catalog_price(provider: protocol.ProviderId, model: str, specs: config.ProviderSpecs, catalog: config.ModelsDevSnapshot) -> Option<protocol.ModelPricing> {
+    let spec = specs.of(provider)
+    let .Some(source) = spec.models_dev else { return .None }
+    if !source.list_models { return .None }
+    let .Some(found) = catalog.model(spec, model) else { return .None }
+    let .Some(cost) = found.cost else { return .None }
+    let out = protocol.ModelPricing {
+        input_per_million: cost.input,
+        output_per_million: cost.output,
+        cached_input_per_million: cost.cache_read,
+        cache_write_input_per_million: cost.cache_write,
+    }
+    if cost.context_over_200k is .Some(long) {
+        if long.input.is_some() || long.output.is_some() {
+            out.long_context_threshold_tokens = .Some(200_000)
+            out.long_context_input_per_million = long.input
+            out.long_context_output_per_million = long.output
+            out.long_context_cached_input_per_million = long.cache_read
+        }
+    }
+    .Some(out)
+}
+
+/// The cost of `usage` at `price`. Past the threshold, all of it is billed at the long-context rates.
+pub fn cost_at(price: protocol.ModelPricing, usage: protocol.TurnUsage) -> protocol.CostBreakdown {
+    let long = usage.prompt_tokens > (price.long_context_threshold_tokens ?? std.u64.MAX)
+    let input = if long { price.long_context_input_per_million ?? price.input_per_million } else { price.input_per_million }
+    let output = if long { price.long_context_output_per_million ?? price.output_per_million } else { price.output_per_million }
+    let usual_cached = price.cached_input_per_million ?? input
+    let cached = if long { price.long_context_cached_input_per_million ?? usual_cached } else { usual_cached }
+    // Some providers report more cached tokens than there were in the prompt.
+    let from_cache = std.num.min(usage.cached_prompt_tokens ?? 0, usage.prompt_tokens)
+    let to_cache = std.num.min(usage.cache_write_prompt_tokens ?? 0, usage.prompt_tokens - from_cache)
+    protocol.CostBreakdown {
+        input_cost_usd: millions(usage.prompt_tokens - from_cache - to_cache) * input,
+        cached_input_cost_usd: millions(from_cache) * cached,
+        cache_write_input_cost_usd: millions(to_cache) * (price.cache_write_input_per_million ?? input),
+        output_cost_usd: millions(usage.completion_tokens) * output,
+    }
+}
+
+priv fn millions(tokens: u64) -> f64 { tokens.to_f64() / 1_000_000.0 }
+
+/// `$1.25`, or `$0.0042` for less than a cent.
+pub fn format_cost(usd: f64) -> str {
+    let out = "$"
+    std.text.push_f64_ties_even(mut out, usd, if usd != 0.0 && usd < 0.01 { 4 } else { 2 })
+    out
+}
+
+/// A price as the user writes it.
+@derive(wire.Json)
+@wire.Json(open)
+priv struct OwnPrice {
+    @wire.Json(min: 0) input_per_million: f64,
+    @wire.Json(min: 0) output_per_million: f64,
+    @wire.Json(optional, min: 0) cached_input_per_million: Option<f64>,
+    @wire.Json(optional, min: 0) cache_write_input_per_million: Option<f64>,
+    @wire.Json(optional) long_context_threshold_tokens: Option<u64>,
+    @wire.Json(optional, min: 0) long_context_input_per_million: Option<f64>,
+    @wire.Json(optional, min: 0) long_context_output_per_million: Option<f64>,
+    @wire.Json(optional, min: 0) long_context_cached_input_per_million: Option<f64>,
+}
+
+priv fn own_prices(text: str) -> Map<str, protocol.ModelPricing> {
+    let out: Map<str, protocol.ModelPricing> = Map.new()
+    let all = std.json.Value.parse(text) catch { std.json.Bad { .. } => return out }
+    let std.json.Value.Object { keys, values } = all else { return out }
+    for i in 0..keys.len() {
+        if !can_price(keys[i]) { continue }
+        let p = wire.decode<OwnPrice>(values[i]) catch { wire.Invalid { .. } => continue }
+        out.insert(keys[i].clone(), protocol.ModelPricing {
+            input_per_million: p.input_per_million,
+            output_per_million: p.output_per_million,
+            cached_input_per_million: p.cached_input_per_million,
+            cache_write_input_per_million: p.cache_write_input_per_million,
+            long_context_threshold_tokens: p.long_context_threshold_tokens,
+            long_context_input_per_million: p.long_context_input_per_million,
+            long_context_output_per_million: p.long_context_output_per_million,
+            long_context_cached_input_per_million: p.long_context_cached_input_per_million,
+        })
+    }
+    out
+}
+
+/// Whether `key` names a model whose price the user can set.
+priv fn can_price(key: str) -> bool {
+    let at = key.find(":") catch { NotFound { .. } => return false }
+    if at + 1 == key.len() { return false }
+    let .Some(p) = protocol.ProviderId.parse(key[0..at]) else { return false }
+    p.text() == key[0..at] && !(p is .Bedrock | .Nvidia | .Lmstudio | .OpencodeGo)
+}
+
+priv fn built_in_prices() -> Map<str, protocol.ModelPricing> {
+    let out: Map<str, protocol.ModelPricing> = Map.new()
+    for line in BUILT_IN.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 3 { continue }
+        out.insert(words[0].clone(), protocol.ModelPricing {
+            input_per_million: number(words, 1) ?? 0.0,
+            output_per_million: number(words, 2) ?? 0.0,
+            cached_input_per_million: number(words, 3),
+            cache_write_input_per_million: number(words, 4),
+            long_context_threshold_tokens: number(words, 5).map() { move n => n.to_u64() },
+            long_context_input_per_million: number(words, 6),
+            long_context_output_per_million: number(words, 7),
+            long_context_cached_input_per_million: number(words, 8),
+        })
+    }
+    out
+}
+
+priv fn number(words: Vec<str>, i: u64) -> Option<f64> {
+    if i >= words.len() { return .None }
+    let n = try std.num.parse_f64(words[i])
+    n.ok()
+}
+
+/// For each model: input, output, read from the cache, written to the cache. Then, for models that cost
+/// more with a long prompt: how many tokens is long, and its input, output and cache prices. `-` means we
+/// have no price of its own for that.
+priv const BUILT_IN: str = """
+anthropic:claude-haiku-4-5                           1      5      0.1    1.25
+anthropic:claude-opus-4-6                            5      25     0.5    6.25
+anthropic:claude-opus-4-7                            5      25     0.5    6.25
+anthropic:claude-opus-4-8                            5      25     0.5    6.25
+anthropic:claude-sonnet-4-5                          3      15     0.3    3.75
+anthropic:claude-sonnet-4-6                          3      15     0.3    3.75
+baseten:moonshotai/Kimi-K2.5                         0.6    3      0.12
+baseten:nvidia/Nemotron-120B-A12B                    0.3    0.75   0.06
+baseten:zai-org/GLM-5                                0.95   3.15   0.2
+bedrock:amazon.nova-lite-v1:0                        0.06   0.24
+bedrock:amazon.nova-micro-v1:0                       0.035  0.14
+bedrock:anthropic.claude-3-5-haiku-20241022-v1:0     0.8    4
+claude-sdk:claude-haiku-4-5                          1      5      0.1    1.25
+claude-sdk:claude-opus-4-7                           5      25     0.5    6.25
+claude-sdk:claude-opus-4-8                           5      25     0.5    6.25
+claude-sdk:claude-sonnet-4-6                         3      15     0.3    3.75
+codex-cli:gpt-5.3-codex-spark                        1.75   14     0.175
+codex-cli:gpt-5.4                                    2.5    15     0.25   -      272000  5      22.5   0.5
+codex-cli:gpt-5.4-mini                               0.75   4.5    0.075
+codex-cli:gpt-5.5                                    5      30     0.5    -      272000  10     45     1
+codex-cli:gpt-5.6-luna                               1      6      0.1    1.25
+codex-cli:gpt-5.6-sol                                5      30     0.5    6.25
+codex-cli:gpt-5.6-terra                              2.5    15     0.25   3.125
+firepass:accounts/fireworks/routers/kimi-k2p6-turbo  0.95   4      0.16
+fireworks:accounts/fireworks/models/deepseek-v4-pro  1.74   3.48   0.15
+fireworks:accounts/fireworks/models/glm-5p1          1.4    4.4    0.26
+fireworks:accounts/fireworks/models/kimi-k2p6        0.95   4      0.16
+fireworks:accounts/fireworks/models/minimax-m2p7     0.3    1.2    0.06
+fireworks:accounts/fireworks/models/qwen3p6-plus     0.5    3      0.1
+google:gemini-3-flash-preview                        0.5    3      0.05
+google:gemini-3.1-flash-lite                         0.25   1.5    0.025
+google:gemini-3.1-flash-lite-preview                 0.25   1.5    0.025
+google:gemini-3.1-pro-preview                        2      12     0.2    -      200000  4      18     0.4
+google:gemini-3.1-pro-preview-customtools            2      12     0.2    -      200000  4      18     0.4
+google:gemini-3.5-flash                              1.5    9      0.15
+minimax:MiniMax-M3                                   0.6    2.4    0.12   -      512000  1.2    4.8    0.24
+openai:gpt-5-mini                                    0.25   2      0.025
+openai:gpt-5.2                                       1.75   14     0.175
+openai:gpt-5.2-pro                                   21     168
+openai:gpt-5.4                                       2.5    15     0.25   -      272000  5      22.5   0.5
+openai:gpt-5.4-mini                                  0.75   4.5    0.075
+openai:gpt-5.4-nano                                  0.2    1.25   0.02
+openai:gpt-5.4-pro                                   30     180    -      -      272000  60     270
+openai:gpt-5.5                                       5      30     0.5    -      272000  10     45     1
+opencode-zen:big-pickle                              0      0      0      0
+opencode-zen:claude-haiku-4-5                        1      5      0.1    1.25
+opencode-zen:claude-opus-4-1                         15     75     1.5    18.75
+opencode-zen:claude-opus-4-5                         5      25     0.5    6.25
+opencode-zen:claude-opus-4-6                         5      25     0.5    6.25
+opencode-zen:claude-opus-4-7                         5      25     0.5    6.25
+opencode-zen:claude-opus-4-8                         5      25     0.5    6.25
+opencode-zen:claude-sonnet-4                         3      15     0.3    3.75
+opencode-zen:claude-sonnet-4-5                       3      15     0.3    3.75
+opencode-zen:claude-sonnet-4-6                       3      15     0.3    3.75
+opencode-zen:deepseek-v4-flash                       0.14   0.28   0.03   0
+opencode-zen:deepseek-v4-flash-free                  0      0      0      0
+opencode-zen:gemini-3-flash                          0.5    3      0.05   0
+opencode-zen:gemini-3.1-pro                          2      12     0.2    0
+opencode-zen:gemini-3.5-flash                        1.5    9      0.15   0
+opencode-zen:glm-5                                   1      3.2    0.2    0
+opencode-zen:glm-5.1                                 1.4    4.4    0.26   0
+opencode-zen:gpt-5                                   1.07   8.5    0.107  0
+opencode-zen:gpt-5-codex                             1.07   8.5    0.107  0
+opencode-zen:gpt-5-nano                              0.05   0.4    0.005  0
+opencode-zen:gpt-5.1                                 1.07   8.5    0.107  0
+opencode-zen:gpt-5.1-codex                           1.07   8.5    0.107  0
+opencode-zen:gpt-5.1-codex-max                       1.25   10     0.125  0
+opencode-zen:gpt-5.1-codex-mini                      0.25   2      0.025  0
+opencode-zen:gpt-5.2                                 1.75   14     0.175  0
+opencode-zen:gpt-5.2-codex                           1.75   14     0.175  0
+opencode-zen:gpt-5.3-codex                           1.75   14     0.175  0
+opencode-zen:gpt-5.3-codex-spark                     1.75   14     0.175  0
+opencode-zen:gpt-5.4                                 2.5    15     0.25   0
+opencode-zen:gpt-5.4-mini                            0.75   4.5    0.075  0
+opencode-zen:gpt-5.4-nano                            0.2    1.25   0.02   0
+opencode-zen:gpt-5.4-pro                             30     180    30     0
+opencode-zen:gpt-5.5                                 5      30     0.5    0
+opencode-zen:gpt-5.5-pro                             30     180    30     0
+opencode-zen:grok-build-0.1                          1      2      0.2    0
+opencode-zen:kimi-k2.5                               0.6    3      0.08   0
+opencode-zen:kimi-k2.6                               0.95   4      0.16   0
+opencode-zen:mimo-v2.5-free                          0      0      0      0
+opencode-zen:minimax-m2.5                            0.3    1.2    0.06   0
+opencode-zen:minimax-m2.7                            0.3    1.2    0.06   0
+opencode-zen:minimax-m3-free                         0      0      0      0
+opencode-zen:nemotron-3-ultra-free                   0      0      0      0
+opencode-zen:north-mini-code-free                    0      0      0      0
+opencode-zen:qwen3.5-plus                            0.2    1.2    0.02   0.25
+opencode-zen:qwen3.6-plus                            0.5    3      0.05   0.625
+opencode-zen:qwen3.6-plus-free                       0      0      0      0
+together:Qwen/Qwen3.5-397B-A17B                      0.6    3.6
+together:moonshotai/Kimi-K2.5                        0.5    2.8
+together:zai-org/GLM-5                               1      3.2
+"""

@@ -1,0 +1,301 @@
+/// Reads messages stored by the TypeScript version of the app. Those are the AI SDK's messages, or pi's,
+/// and have no id or date of their own.
+namespace inference
+
+/// Where a message keeps the parts of it that have no form here, in `provider_meta.extra`. They are never
+/// sent to a model.
+pub const UNMIGRATED_PARTS: str = "legacyUnmigratedParts"
+
+/// The date of a message nobody knows the date of.
+const NO_DATE: str = "1970-01-01T00:00:00.000Z"
+
+/// The stored message `raw`, whichever version wrote it. `index` is its place in the thread.
+///
+/// An old message without an id gets one made from `index` and its content, so it is the same every time.
+/// Its date is its own, or else `fallback_date`.
+///
+/// None means that it can't be shown faithfully: its role or a tool's part is unknown, or nothing in it is
+/// known. Keep `raw` then. Unknown parts next to known ones are kept under [[UNMIGRATED_PARTS]].
+pub fn stored_message(raw: std.json.Value, index: u64, fallback_date: Option<str>) -> Option<Message> {
+    let now = try wire.decode<Message>(raw)
+    if now is .Ok(m) { return .Some(m) }
+    let .Some(role_name) = text_of(raw, ["role"]) else { return .None }
+    let .Some(content) = first_of(raw, ["content"]) else { return .None }
+    let unknown: Vec<std.json.Value> = []
+    let (role, blocks): (Role, Option<Vec<ContentBlock>>) = match role_name {
+        "user" => (Role.User, old_parts(content, .User, mut unknown)),
+        "system" => (Role.System, old_parts(content, .User, mut unknown)),
+        "developer" => (Role.Developer, old_parts(content, .User, mut unknown)),
+        "assistant" => (Role.Assistant, old_parts(content, .Assistant, mut unknown)),
+        "tool" => (Role.Tool, tool_parts(raw, content)),
+        "toolResult" => (Role.Tool, one_or_none(tool_result(raw, raw))),
+        _ => return .None,
+    }
+    let .Some(blocks) = blocks else { return .None }
+    if blocks.len() == 0 { return .None }
+    let own_id = text_of(raw, ["id"]) ?? ""
+    let meta = ProviderMeta {}
+    if unknown.len() > 0 { meta.extra.insert(UNMIGRATED_PARTS.clone(), list_value(unknown)) }
+    .Some(Message {
+        id: if own_id.trim() != "" { own_id } else { "legacy-${index}-${sha256_hex(sorted(raw).encode())[0..16]}" },
+        role,
+        content: blocks,
+        provider: trimmed_text_of(raw, ["provider"]),
+        api: trimmed_text_of(raw, ["api"]),
+        model: trimmed_text_of(raw, ["model"]),
+        provider_meta: meta,
+        created_at: old_date(raw) ?? fallback_date.clone() ?? NO_DATE,
+    })
+}
+
+priv fn one_or_none(b: Option<ContentBlock>) -> Option<Vec<ContentBlock>> {
+    if b is .Some(x) { .Some([x.clone()]) } else { .None }
+}
+
+priv fn old_date(raw: std.json.Value) -> Option<str> {
+    if text_of(raw, ["createdAt", "created_at", "timestamp", "ts"]) is .Some(s) {
+        let t = try std.time.parse_rfc3339(s)
+        if t.is_ok() { return .Some(s) }
+    }
+    let .Some(ms) = first_of(raw, ["timestamp"]) else { return .None }
+    let .Some(ms) = ms.as_i64() else { return .None }
+    if ms > MAX_MILLIS || ms < -MAX_MILLIS { return .None }
+    .Some(config.iso_millis(std.time.Timestamp { ns: ms * 1_000_000 }))
+}
+
+/// About 285 years from 1970, as far as nanoseconds reach.
+const MAX_MILLIS: i64 = 9_000_000_000_000
+
+/// Whose message a part is in. The same `type` can mean different things.
+@derive(Copy)
+priv enum Author { User, Assistant }
+
+/// A message's text or parts. Those that aren't known go to `unknown`.
+priv fn old_parts(content: std.json.Value, author: Author, mut unknown: Vec<std.json.Value>) -> Option<Vec<ContentBlock>> {
+    if content.as_str() is .Some(text) { return .Some(if text == "" { [] } else { [plain_text(text)] }) }
+    let std.json.Value.List { items } = content else { return .None }
+    let out: Vec<ContentBlock> = []
+    for i in 0..items.len() {
+        let block = match author {
+            .User => user_part(items[i]),
+            .Assistant => assistant_part(items[i]),
+        }
+        if block is .Some(b) { out.push(b) } else { unknown.push(items[i].clone()) }
+    }
+    .Some(out)
+}
+
+priv fn plain_text(text: str) -> ContentBlock { ContentBlock.Text { text: text.clone() } }
+
+/// A part that is stored as it is now.
+priv fn current_part(part: std.json.Value) -> Option<ContentBlock> {
+    let b = try wire.decode<ContentBlock>(part)
+    b.ok()
+}
+
+priv fn user_part(part: std.json.Value) -> Option<ContentBlock> {
+    if part.as_str() is .Some(text) { return .Some(plain_text(text)) }
+    if !part.is_object() { return .None }
+    let kind = text_of(part, ["type"]) ?? "text"
+    match kind {
+        "text" | "input_text" | "inputText" => text_of(part, ["text", "inputText"]).map() { move text => plain_text(text) }
+        "image" | "input_image" | "image_url" | "audio" | "video" | "document" | "file" | "media" => {
+            let .Some((media, source)) = media_of(part, kind) else { return current_part(part) }
+            .Some(ContentBlock.Media { kind: media, source })
+        }
+        _ => current_part(part)
+    }
+}
+
+priv fn assistant_part(part: std.json.Value) -> Option<ContentBlock> {
+    if part.as_str() is .Some(text) { return .Some(plain_text(text)) }
+    if !part.is_object() { return .None }
+    let kind = text_of(part, ["type"]) ?? "text"
+    match kind {
+        "text" => {
+            let .Some(text) = text_of(part, ["text"]) else { return .None }
+            .Some(ContentBlock.Text { text, phase: TextPhase.of(text_of(part, ["phase"]) ?? "") })
+        }
+        "reasoning" | "thinking" => .Some(ContentBlock.Thinking {
+            text: text_of(part, ["text", "thinking"]) ?? "",
+            redacted: says_true(part, ["redacted"]),
+            signature: text_of(part, ["signature", "thinkingSignature"]),
+            // The plain signature may be another provider's, so Google never gets that one.
+            provider_meta: ProviderMeta { google_thought_signature: google_signature(part, ["thoughtSignature"]) },
+        })
+        "tool-call" | "toolCall" | "tool_call" => {
+            let id = text_of(part, ["toolCallId", "id", "callId"]) ?? ""
+            if id.trim() == "" { return .None }
+            let name = text_of(part, ["toolName", "name"]) ?? ""
+            .Some(ContentBlock.ToolCall {
+                id,
+                name: if name.trim() == "" { "tool" } else { name },
+                arguments: old_arguments(part, ["input", "arguments"]),
+                provider_meta: ProviderMeta { google_thought_signature: google_signature(part, ["thoughtSignature"]) },
+            })
+        }
+        "providerToolCall" => native_tool(part, .Call, native_tool_name(text_of(part, ["name", "toolName"]) ?? ""))
+        "providerToolResult" => native_tool(part, .Result, native_tool_name(text_of(part, ["name", "toolName"]) ?? ""))
+        _ => {
+            // The parts of Google's own API say in their type which tool they are of.
+            let tool = native_tool_name(kind)
+            if tool is .None { return current_part(part) }
+            native_tool(part, if kind.ends_with("_call") { .Call } else { .Result }, tool)
+        }
+    }
+}
+
+/// Arguments as an object, or as the JSON text of one.
+priv fn old_arguments(part: std.json.Value, names: [str]) -> Map<str, std.json.Value> {
+    let .Some(v) = first_of(part, names) else { return Map.new() }
+    if v.as_str() is .Some(text) {
+        let parsed = std.json.Value.parse(text) catch { std.json.Bad { .. } => return Map.new() }
+        return config.object_of(parsed) ?? Map.new()
+    }
+    config.object_of(v) ?? Map.new()
+}
+
+// Google's own tools.
+
+/// The name here of one of Google's own tools, from any name it had. Running code isn't among them, since
+/// it is turned off.
+priv fn native_tool_name(raw: str) -> Option<str> {
+    match raw.trim() {
+        "nativeWebSearch" | "google_search_call" | "google_search_result" => .Some("nativeWebSearch"),
+        "nativeUrlContext" | "url_context_call" | "url_context_result" => .Some("nativeUrlContext"),
+        "nativeFileSearch" | "file_search_call" | "file_search_result" => .Some("nativeFileSearch"),
+        "nativeGoogleMaps" | "google_maps_call" | "google_maps_result" => .Some("nativeGoogleMaps"),
+        "nativeMcpServerTool" | "mcp_server_tool_call" | "mcp_server_tool_result" => .Some("nativeMcpServerTool"),
+        _ => .None,
+    }
+}
+
+/// Google's proof that a thought is its own: under one of `names`, or in the provider's section.
+priv fn google_signature(part: std.json.Value, names: [str]) -> Option<str> {
+    if trimmed_text_of(part, names) is .Some(s) { return .Some(s) }
+    for section in ["providerOptions", "providerMetadata"] {
+        let .Some(by_provider) = first_of(part, [section.clone()]) else { continue }
+        for provider in ["google", "vertex"] {
+            let .Some(own) = first_of(by_provider, [provider.clone()]) else { continue }
+            let found = trimmed_text_of(own, ["thoughtSignature", "thought_signature", "thinkingSignature", "thinking_signature"])
+            if found is .Some(_) { return found }
+        }
+    }
+    .None
+}
+
+priv fn native_tool(part: std.json.Value, role: NativeToolRole, tool: Option<str>) -> Option<ContentBlock> {
+    let .Some(name) = tool.clone() else { return .None }
+    let provider_meta = ProviderMeta { google_thought_signature: google_signature(part, ["thoughtSignature", "thinkingSignature", "signature"]) }
+    if role is .Call {
+        let .Some(id) = trimmed_text_of(part, ["id", "toolCallId"]) else { return .None }
+        return .Some(ContentBlock.ProviderNativeTool { id, name, role, arguments: old_arguments(part, ["arguments", "input"]), provider_meta })
+    }
+    let .Some(id) = trimmed_text_of(part, ["callId", "call_id", "toolCallId", "id"]) else { return .None }
+    let result = first_of(part, ["result"])
+    if result is .Some(std.json.Value.Null) { result = .None }
+    let citations = if result is .Some(r) { citations_in(r) } else { [] }
+    .Some(ContentBlock.ProviderNativeTool { id, name, role, result, is_error: says_true(part, ["isError", "is_error"]), citations, provider_meta })
+}
+
+// Pictures, recordings and documents.
+
+priv fn media_of(part: std.json.Value, kind: str) -> Option<(MediaKind, MediaSource)> {
+    let mime = text_of(part, ["mimeType", "mediaType", "mime_type"])
+    for name in ["data", "image", "url", "uri", "imageUrl", "image_url", "file"] {
+        let .Some(v) = first_of(part, [name.clone()]) else { continue }
+        let found = if v.is_object() { text_of(v, ["url"]) } else { text_of(part, [name.clone()]) }
+        let .Some(data) = found else { continue }
+        let .Some(source) = media_source(data.trim(), mime) else { return .None }
+        return .Some((media_kind(source.mime_type() ?? "", kind), source))
+    }
+    .None
+}
+
+/// `data` is a `data:` address, a web address, or base64.
+priv fn media_source(data: str, mime: Option<str>) -> Option<MediaSource> {
+    if data == "" { return .None }
+    if data.starts_with("http://") || data.starts_with("https://") { return .Some(MediaSource.Url { url: data.clone(), mime_type: mime.clone() }) }
+    if !data.starts_with("data:") {
+        return mime.clone().map() { move mime_type => MediaSource.Base64 { mime_type, data: data.clone() } }
+    }
+    let comma = data.find(",") catch { NotFound { .. } => return .None }
+    let named = data[5..comma].clone().split(";")[0].clone()
+    let .Some(mime_type) = if named != "" { Option.Some(named) } else { mime.clone() } else { return .None }
+    .Some(MediaSource.Base64 { mime_type, data: data[comma + 1..data.len()].clone() })
+}
+
+/// `kind` is the part's `type`, for when `mime` doesn't say.
+priv fn media_kind(mime: str, kind: str) -> MediaKind {
+    match mime.split("/")[0] {
+        "image" => .Image,
+        "audio" => .Audio,
+        "video" => .Video,
+        _ => match kind {
+            "image" | "input_image" | "image_url" => .Image,
+            "audio" => .Audio,
+            "video" => .Video,
+            _ => .Document,
+        },
+    }
+}
+
+// Tool results.
+
+/// The blocks of a `tool` message. One part that isn't known makes the whole message unknown.
+priv fn tool_parts(message: std.json.Value, content: std.json.Value) -> Option<Vec<ContentBlock>> {
+    if content.as_str() is .Some(_) { return one_or_none(tool_result(message, message)) }
+    let std.json.Value.List { items } = content else { return .None }
+    let out: Vec<ContentBlock> = []
+    for i in 0..items.len() {
+        let block = match text_of(items[i], ["type"]) ?? "" {
+            "tool-result" | "toolResult" | "tool_result" => tool_result(items[i], message),
+            _ => current_part(items[i]),
+        }
+        let .Some(b) = block else { return .None }
+        out.push(b)
+    }
+    .Some(out)
+}
+
+/// `message` gives the call's id and the tool's name where `part` doesn't.
+priv fn tool_result(part: std.json.Value, message: std.json.Value) -> Option<ContentBlock> {
+    let tool_call_id = text_of(part, ["toolCallId", "tool_call_id", "id"]) ?? text_of(message, ["toolCallId", "tool_call_id"]) ?? ""
+    if tool_call_id.trim() == "" { return .None }
+    let own_name = text_of(part, ["toolName", "tool_name", "name"])
+    let output = first_of(part, ["output", "content"]) ?? std.json.Value.Null
+    let kind = text_of(output, ["type"]) ?? ""
+    .Some(ContentBlock.ToolResult {
+        tool_call_id,
+        tool_name: if own_name is .Some(_) { own_name } else { text_of(message, ["toolName", "tool_name", "name"]) },
+        content: output_parts(output, kind),
+        structured_meta: if !output.is_object() { .None } else if kind == "json" { first_of(output, ["value"]) } else if kind == "" { .Some(output) } else { .None },
+        is_error: says_true(part, ["isError"]) || kind.starts_with("error"),
+    })
+}
+
+/// What a tool returned, as text or parts. `output` is a string, a list of parts, or an object such as
+/// `{"type":"json","value":…}`.
+priv fn output_parts(output: std.json.Value, kind: str) -> Vec<ToolResultPart> {
+    let listed = if kind == "content" { first_of(output, ["content", "value"]) ?? std.json.Value.Null } else { output.clone() }
+    if listed is std.json.Value.List { items } {
+        let parts: Vec<ToolResultPart> = []
+        for i in 0..items.len() { if result_part(items[i]) is .Some(p) { parts.push(p) } }
+        if parts.len() > 0 && parts.len() == items.len() { return parts }
+    }
+    let value = first_of(output, ["value"]) ?? output.clone()
+    let text = if value.as_str() is .Some(s) { s.clone() } else if output.is_null() { "" } else { sorted(value).encode() }
+    [ToolResultPart.Text { text }]
+}
+
+priv fn result_part(part: std.json.Value) -> Option<ToolResultPart> {
+    let kind = text_of(part, ["type"]) ?? ""
+    match kind {
+        "text" => text_of(part, ["text"]).map() { move text => ToolResultPart.Text { text } }
+        "image" | "audio" | "video" | "document" | "file" | "media" => {
+            let .Some((media, source)) = media_of(part, kind) else { return .None }
+            .Some(ToolResultPart.Media { kind: media, source })
+        }
+        _ => .None
+    }
+}

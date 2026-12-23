@@ -58,6 +58,18 @@ struct Dated {
     @wire.Json(optional, unique) order: Option<Vec<u64>>,
 }
 
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+struct Stored {
+    @wire.Json(optional) title: Option<str>,
+    @wire.Json(default_json: "[]", skip_default) tags: Vec<str>,
+    @wire.Json(default_json: "false") done: bool,
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(tag: "type", keys: "snake", lenient)
+enum StoredPart { Note { @wire.Json(optional) made_by: Option<str>, @wire.Json(default_json: "{}", skip_default) extra: Map<str, i64> } }
+
 /// Why `T` refuses `text`, as `path: expected`, or `ok`.
 fn why<T: Json>(text: str) -> str {
     try { let _ = parse<T>(text)?; "ok" } catch {
@@ -82,6 +94,18 @@ test "a struct decodes and encodes" {
 test "a missing key with a default gets it" {
     let job = parse<Job>(r#"{"id":"a","note":null,"share":0,"tags":["x"],"version":1.0}"#)?
     assert job.mode == Mode.Fast
+}
+
+test "a lenient type ignores unknown keys and reads null as missing" {
+    assert again<Stored>(r#"{"title":null,"later":1}"#)? == r#"{"done":false}"#
+    assert again<StoredPart>(r#"{"type":"note","made_by":null,"later":1}"#)? == r#"{"type":"note"}"#
+    assert why<Stored>(r#"{"tags":null}"#) == ".tags: a list"
+}
+
+test "a skipped default is written only when it differs" {
+    let full = r#"{"title":"t","tags":["a"],"done":true}"#
+    assert again<Stored>(full)? == full
+    assert again<StoredPart>(r#"{"type":"note","made_by":"me","extra":{"a":1}}"#)? == r#"{"type":"note","made_by":"me","extra":{"a":1}}"#
 }
 
 test "a struct refuses what its fields rule out and says where" {

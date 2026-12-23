@@ -1,0 +1,56 @@
+/// Small helpers for JSON whose shape isn't fixed.
+namespace inference
+
+/// The value under the first of `names` that `v` has.
+fn first_of(v: std.json.Value, names: [str]) -> Option<std.json.Value> {
+    for name in names { if v.get_view(name) is .Some(x) { return .Some(x.to_owned()) } }
+    .None
+}
+
+/// The string under the first of `names` that has one.
+fn text_of(v: std.json.Value, names: [str]) -> Option<str> {
+    for name in names { if v.get_view(name) is .Some(x) { if x.as_str() is .Some(s) { return .Some(s.clone()) } } }
+    .None
+}
+
+/// [[text_of]] without the space around it. A blank string counts as missing.
+fn trimmed_text_of(v: std.json.Value, names: [str]) -> Option<str> {
+    for name in names {
+        let s = (text_of(v, [name.clone()]) ?? "").trim()
+        if s != "" { return .Some(s) }
+    }
+    .None
+}
+
+/// Whether one of `names` is `true`.
+fn says_true(v: std.json.Value, names: [str]) -> bool {
+    for name in names { if v.get_view(name) is .Some(std.json.Value.Bool { value: true }) { return true } }
+    false
+}
+
+/// [[first_of]] if it's a whole number that isn't negative.
+fn count_of(v: std.json.Value, names: [str]) -> Option<u64> {
+    let .Some(x) = first_of(v, names) else { return .None }
+    x.as_u64()
+}
+
+fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+fn list_value(items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: items.clone().items } }
+
+/// `v` with the keys of every object in order, as Rust writes it.
+fn sorted(v: std.json.Value) -> std.json.Value {
+    match v {
+        std.json.Value.List { items } => list_value([sorted(items[i]) for i in 0..items.len()])
+        std.json.Value.Object { keys, values } => {
+            let at: Map<str, u64> = Map.new()
+            for i in 0..keys.len() { at.insert(keys[i].clone(), i) }
+            let names: Vec<str> = [k.clone() for k in at.keys_view()]
+            names.sort()
+            let o = std.json.object()
+            for name in names { o.push(name, sorted(values[at.get_cloned(name) ?? 0])) }
+            o.finish()
+        }
+        _ => v.clone()
+    }
+}

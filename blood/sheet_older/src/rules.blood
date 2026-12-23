@@ -1,0 +1,269 @@
+/// Conditional formats and data validation, which .xls and .xlsb files number in the same way.
+namespace sheet_older
+
+/// The namespace of what Excel 2010 added.
+pub const NEWER: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+
+/// Ranges as one attribute has them.
+pub fn area_list(areas: [sheet_model.Area]) -> str {
+    let out = ""
+    for i in 0..areas.len {
+        if i > 0 { out.push(" ") }
+        out.push("${areas[i]}")
+    }
+    out
+}
+
+/// A cell by its row and column, which count from zero.
+@derive(Copy, Eq, Ord, Show)
+pub struct CellAt { pub row: u32 = 0, pub col: u32 = 0 }
+
+pub fn CellAt.name(c: CellAt) -> str { sheet_model.cell_name(c.row, c.col) }
+
+/// The cell that formulas for these ranges count from.
+pub fn first_cell(areas: [sheet_model.Area]) -> CellAt {
+    if areas.len == 0 { return CellAt {} }
+    let first = CellAt { row: areas[0].top, col: areas[0].left }
+    for area in areas {
+        first.row = std.num.min(first.row, area.top)
+        first.col = std.num.min(first.col, area.left)
+    }
+    first
+}
+
+/// A number as files store it, and as Rust shows it if it isn't finite.
+pub fn number_text(value: f64) -> str { if value.is_finite() { sheet_parts.format_number(value) } else { decimal(value) } }
+
+/// A value that a rule compares cells with, such as the lowest one of the range.
+pub struct Mark { pub kind: u32, pub number: f64 = 0.0, pub formula: Option<str> = .None, pub includes_equal: bool = true }
+
+pub fn mark_name(kind: u32) -> str {
+    match kind {
+        2 => "min"
+        3 => "max"
+        4 => "percent"
+        5 => "percentile"
+        7 => "formula"
+        _ => "num"
+    }
+}
+
+fn Mark.element(m: Mark) -> Element {
+    let e = Element.new("cfvo").with("type", mark_name(m.kind))
+    if m.formula is .Some(formula) { e.set("val", formula.clone()) } else if m.kind != 2 && m.kind != 3 { e.set("val", number_text(m.number)) }
+    if !m.includes_equal { e.set("gte", "0") }
+    e
+}
+
+fn push_marks(mut e: Element, marks: [Mark]) { for i in 0..marks.len { e.push(marks[i].element()) } }
+
+pub fn color_scale(marks: [Mark], colors: [Color]) -> Element {
+    let e = Element.new("colorScale")
+    push_marks(mut e, marks)
+    for color in colors { e.push(color.element("color")) }
+    e
+}
+
+/// How long the shortest and the longest bar are, in percent of the cell.
+@derive(Copy, Eq)
+pub struct BarLengths { pub shortest: u8 = 10, pub longest: u8 = 90 }
+
+/// A bar that ends at two marks.
+pub fn data_bar(marks: [Mark], color: Color, lengths: BarLengths, shows_value: bool) -> Element {
+    let e = Element.new("dataBar")
+    if lengths.shortest != 10 || lengths.longest != 90 {
+        e.set("minLength", "${std.num.min(lengths.shortest, 100)}")
+        e.set("maxLength", "${std.num.min(lengths.longest, 100)}")
+    }
+    if !shows_value { e.set("showValue", "0") }
+    push_marks(mut e, marks)
+    e.push(color.element("color"))
+    e
+}
+
+@derive(Copy)
+pub struct IconLook { pub shows_value: bool = true, pub is_reversed: bool = false }
+
+/// Nothing if the set isn't one of [[ICON_SETS]].
+pub fn icon_set(set: u32, marks: [Mark], look: IconLook) -> Option<Element> {
+    let e = Element.new("iconSet").with("iconSet", icon_set_name(set)?)
+    if !look.shows_value { e.set("showValue", "0") }
+    if look.is_reversed { e.set("reverse", "1") }
+    push_marks(mut e, marks)
+    .Some(e)
+}
+
+pub struct Rule {
+    /// What it checks, which decides the rest.
+    pub template: u32 = 0
+    pub operator: u32 = 0
+    pub priority: i32 = 0
+    pub stops: bool = false
+    /// How many items, how many standard deviations, or which kind of text rule.
+    pub parameter: u32 = 0
+    pub is_top: bool = false
+    pub is_percent: bool = false
+    pub formulas: Vec<str> = []
+    /// The text that cells are searched for, when the file has it apart from the formula.
+    pub text: Option<str> = .None
+    /// The number of the look that cells get.
+    pub change: Option<u64> = .None
+    /// Colors, bars, or icons.
+    pub visual: Option<Element> = .None
+    /// The identifier of more about the rule that only newer versions know.
+    pub id: Option<str> = .None
+}
+
+const TIMES: [str; 10] = [
+    "today", "tomorrow", "yesterday", "last7Days", "lastMonth", "nextMonth", "thisWeek", "nextWeek", "lastWeek", "thisMonth",
+]
+const TEXT_KINDS: [str; 4] = ["containsText", "notContainsText", "beginsWith", "endsWith"]
+const TEXT_OPERATORS: [str; 4] = ["containsText", "notContains", "beginsWith", "endsWith"]
+
+pub fn Rule.element(r: Rule) -> Element {
+    // What the kind of rule adds after the attributes that all have.
+    let more = Element {}
+    let kind = r.kind(mut more)
+    let e = Element.new("cfRule").with("type", kind)
+    if r.change is .Some(change) { e.set("dxfId", "$change") }
+    e.set("priority", "${std.num.max(r.priority, 1)}")
+    if r.stops { e.set("stopIfTrue", "1") }
+    for i in 0..more.attributes.len() { e.set(more.attributes[i].name, more.attributes[i].value.clone()) }
+    for i in 0..std.num.min(r.formulas.len(), 3) { e.push(Element.new("formula").with_text(r.formulas[i])) }
+    push_some(mut e, r.visual)
+    if r.id is .Some(id) {
+        let own = Element.new("x14:id").with_text(id)
+        let ext = Element.new("ext").with("uri", "{B025F937-C7B1-47D3-B67F-A62EFF666E3E}").with("xmlns:x14", NEWER).with_child(own)
+        e.push(Element.new("extLst").with_child(ext))
+    }
+    e
+}
+
+fn Rule.kind(r: Rule, mut more: Element) -> str {
+    let t = r.template
+    if t >= 15 && t <= 24 {
+        more.set("timePeriod", TIMES[(t - 15).to_u64()].clone())
+        return "timePeriod"
+    }
+    match t {
+        0 => {
+            if comparison(r.operator) is .Some(operator) {
+                more.set("operator", operator)
+                return "cellIs"
+            }
+            "expression"
+        }
+        2 => "colorScale"
+        3 => "dataBar"
+        4 => "iconSet"
+        5 => {
+            more.set("rank", "${std.num.clamp(r.parameter, 1, 1_000)}")
+            if !r.is_top { more.set("bottom", "1") }
+            if r.is_percent { more.set("percent", "1") }
+            "top10"
+        }
+        7 => "uniqueValues"
+        8 => {
+            let text: Option<str> = if r.text.is_some() { r.text.clone() } else if r.formulas.is_empty() { .None } else { quoted_text(r.formulas[0]) }
+            if text is .Some(text) && r.parameter < 4 {
+                more.set("operator", TEXT_OPERATORS[r.parameter.to_u64()].clone())
+                more.set("text", text.clone())
+                return TEXT_KINDS[r.parameter.to_u64()].clone()
+            }
+            "expression"
+        }
+        9 => "containsBlanks"
+        10 => "notContainsBlanks"
+        11 => "containsErrors"
+        12 => "notContainsErrors"
+        25 | 26 | 29 | 30 => {
+            if t == 26 || t == 30 { more.set("aboveAverage", "0") }
+            if t >= 29 { more.set("equalAverage", "1") }
+            if r.parameter > 0 { more.set("stdDev", "${std.num.min(r.parameter, 3)}") }
+            "aboveAverage"
+        }
+        27 => "duplicateValues"
+        _ => "expression"
+    }
+}
+
+/// Whether the rule has everything that its kind needs.
+pub fn Rule.is_whole(r: Rule) -> bool {
+    match r.template {
+        2 | 3 | 4 => r.visual.is_some()
+        0 => r.formulas.len() >= if r.operator == 1 || r.operator == 2 { 2u64 } else { 1u64 }
+        1 => !r.formulas.is_empty()
+        _ => true
+    }
+}
+
+/// The first text in a formula that a rule about text has.
+fn quoted_text(formula: str) -> Option<str> {
+    let at = formula.find("\"") catch { NotFound { .. } => return .None }
+    let from = at + 1
+    let out = ""
+    let i = from
+    while i < formula.len() {
+        if formula.byte(i) == '"' {
+            out.push(formula[from..i])
+            if i + 1 == formula.len() || formula.byte(i + 1) != '"' { return .Some(out) }
+            // Two quotes stand for one.
+            i += 1
+            from = i
+        }
+        i += 1
+    }
+    .None
+}
+
+const COMPARISONS: [str; 8] = [
+    "between", "notBetween", "equal", "notEqual", "greaterThan", "lessThan", "greaterThanOrEqual", "lessThanOrEqual",
+]
+
+/// A comparison by its number from one.
+pub fn comparison(code: u32) -> Option<str> { if code >= 1 && code <= 8 { .Some(COMPARISONS[(code - 1).to_u64()].clone()) } else { .None } }
+
+/// What people may enter in some cells.
+pub struct Validation {
+    pub flags: u32 = 0
+    pub prompt_title: str = ""
+    pub prompt: str = ""
+    pub error_title: str = ""
+    pub error: str = ""
+    pub formulas: Vec<str> = []
+    pub areas: Vec<sheet_model.Area> = []
+}
+
+const VALUE_KINDS: [str; 8] = ["none", "whole", "decimal", "list", "date", "time", "textLength", "custom"]
+
+pub fn Validation.element(v: Validation) -> Element {
+    let e = Element.new("dataValidation")
+    let kind = (v.flags & 15).to_u64()
+    if kind > 0 && kind < VALUE_KINDS.len() { e.set("type", VALUE_KINDS[kind].clone()) }
+    match v.flags >> 4 & 7 {
+        1 => e.set("errorStyle", "warning")
+        2 => e.set("errorStyle", "information")
+        _ => {}
+    }
+    if comparison((v.flags >> 20 & 15) + 1) is .Some(operator) && operator != "between" { e.set("operator", operator.clone()) }
+    for (bit, name) in [(8u32, "allowBlank"), (9, "showDropDown"), (18, "showInputMessage"), (19, "showErrorMessage")] {
+        if v.flags >> bit & 1 != 0 { e.set(name, "1") }
+    }
+    set_words(mut e, "errorTitle", v.error_title)
+    set_words(mut e, "error", v.error)
+    set_words(mut e, "promptTitle", v.prompt_title)
+    set_words(mut e, "prompt", v.prompt)
+    e.set("sqref", area_list(v.areas))
+    for i in 0..std.num.min(v.formulas.len(), 2) { e.push(Element.new("formula${i + 1}").with_text(v.formulas[i])) }
+    e
+}
+
+fn set_words(mut e: Element, name: str, text: str) { if !text.is_empty() { e.set(name, sheet_parts.escape_text(text)) } }
+
+/// The formats for some ranges, as the sheet has them.
+pub fn conditional_formats(areas: [sheet_model.Area], rules: [Rule]) -> Option<Element> {
+    if areas.len == 0 || rules.len == 0 { return .None }
+    let e = Element.new("conditionalFormatting").with("sqref", area_list(areas))
+    for i in 0..rules.len { e.push(rules[i].element()) }
+    .Some(e)
+}

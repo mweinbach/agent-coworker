@@ -1,0 +1,119 @@
+/// The font of texts in shapes and charts, and texts with several looks.
+namespace sheet_older
+
+/// The font of some text in a shape, as an element with the name `tag`.
+pub fn run_look(tag: str, font: Font, palette: [[u8; 3]]) -> str {
+    let size = whole(clamped(font.size * 100.0, 100.0, 400_000.0))
+    let out = "<$tag lang=\"en-US\" sz=\"$size\" b=\"${if font.bold { 1u8 } else { 0u8 }}\" i=\"${if font.italic { 1u8 } else { 0u8 }}\""
+    match font.underline {
+        1 | 0x21 => out.push(" u=\"sng\"")
+        2 | 0x22 => out.push(" u=\"dbl\"")
+        _ => {}
+    }
+    if font.strike { out.push(" strike=\"sngStrike\"") }
+    if font.script == 1 { out.push(" baseline=\"30000\"") }
+    if font.script == 2 { out.push(" baseline=\"-25000\"") }
+    out.push(">")
+    if font.color is .Some(color) {
+        let rgb: Option<[u8; 3]> = match color.tone {
+            .Indexed(index) => if index.to_u64() < palette.len { .Some(palette[index.to_u64()]) } else { .None }
+            .Rgb(rgb) => .Some(rgb)
+            .Auto | .Theme(_) => .None
+        }
+        if rgb is .Some(rgb) { out.push("<a:solidFill><a:srgbClr val=\"${rgb_text(rgb)}\"/></a:solidFill>") }
+    }
+    if !font.name.is_empty() {
+        let name = office_files.escape(font.name, .Sheet)
+        out.push("<a:latin typeface=\"$name\"/><a:cs typeface=\"$name\"/>")
+    }
+    out.push("</$tag>")
+    out
+}
+
+/// A part of a text with the properties of its font. It has none when it looks like the cell.
+pub struct TextPart { pub text: str, pub look: Option<Element> = .None }
+
+/// Text whose parts have their own looks, as an element with this name.
+pub fn rich_text(name: str, parts: [TextPart]) -> Element {
+    let item = Element.new(name)
+    for i in 0..parts.len {
+        let run = Element.new("r")
+        push_some(mut run, parts[i].look)
+        run.push(text_element("t", parts[i].text))
+        item.push(run)
+    }
+    item
+}
+
+/// From which place in the UTF-16 text on a look counts.
+pub struct LookStart { pub at: u64, pub look: Option<Element> = .None }
+
+/// Splits a text where its looks change.
+pub fn split_looks(text: str, looks: [LookStart]) -> Vec<TextPart> {
+    let units = std.utf16.utf8_to_utf16(text)
+    let parts: Vec<TextPart> = []
+    let from: u64 = 0
+    // Which look the next part has, counted from one.
+    let own: u64 = 0
+    for i in 0..=looks.len {
+        let at = if i < looks.len { std.num.clamp(looks[i].at, from, units.len()) } else { units.len() }
+        if from < at {
+            let look: Option<Element> = if own > 0 { looks[own - 1].look.clone() } else { .None }
+            parts.push(TextPart { text: std.utf16.utf16_to_utf8_lossy(units[from..at]), look })
+        }
+        from = at
+        own = i + 1
+    }
+    parts
+}
+
+/// Where the sound of some characters starts in the text of the sounds, and which characters it is for.
+@derive(Copy)
+pub struct SoundRun { pub from: u64, pub start: u64, pub length: u64 }
+
+const SOUND_KINDS: [str; 4] = ["halfwidthKatakana", "fullwidthKatakana", "Hiragana", "noConversion"]
+const SOUND_PLACES: [str; 4] = ["noControl", "left", "center", "distributed"]
+
+/// How Japanese text is read aloud, which Excel can show above it. Nothing if there is nothing to read, or if the runs don't fit
+/// the text.
+pub fn reading_aid(sounds: str, runs: [SoundRun], font: u64, flags: u16) -> Option<Vec<Element>> {
+    let units = std.utf16.utf8_to_utf16(sounds)
+    if units.is_empty() || runs.len == 0 { return .None }
+    let out: Vec<Element> = []
+    for i in 0..runs.len {
+        let to = if i + 1 < runs.len { runs[i + 1].from } else { units.len() }
+        let from = runs[i].from
+        if from > to || to > units.len() { return .None }
+        let text = std.utf16.utf16_to_utf8_lossy(units[from..to])
+        out.push(Element.new("rPh").with("sb", runs[i].start).with("eb", runs[i].start + runs[i].length).with_child(text_element("t", text)))
+    }
+    let kind = SOUND_KINDS[(flags & 3).to_u64()]
+    out.push(Element.new("phoneticPr").with("fontId", font).with("type", kind).with("alignment", SOUND_PLACES[(flags >> 2 & 3).to_u64()]))
+    .Some(out)
+}
+
+/// The texts that cells refer to by number.
+pub struct Strings { priv out: PackedText = PackedText.new(), priv count: u64 = 0 }
+
+pub fn Strings.add(mut s: Strings, text: str) {
+    s.out.text.push_str("<si>")
+    text_element("t", text).write(mut s.out.text)
+    s.out.text.push_str("</si>")
+    s.out.pack_piece()
+    s.count += 1
+}
+
+/// Adds a text that is an `si` element already.
+pub fn Strings.add_element(mut s: Strings, item: Element) {
+    item.write(mut s.out.text)
+    s.out.pack_piece()
+    s.count += 1
+}
+
+pub fn Strings.count(s: Strings) -> u64 { s.count }
+
+/// The whole part with all texts.
+fn Strings.finish(move s: Strings) -> office_files.Packed {
+    let count = s.count
+    s.out.finish("${office_files.XML_START}<sst xmlns=\"$MAIN\" uniqueCount=\"$count\">", "</sst>")
+}

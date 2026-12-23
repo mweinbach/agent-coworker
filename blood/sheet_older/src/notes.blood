@@ -1,0 +1,152 @@
+/// Notes on cells: a part with their texts, and one with the boxes that show them.
+namespace sheet_older
+
+pub struct Note {
+    pub at: CellAt
+    pub author: str = ""
+    /// The text in parts, each with the properties of its font.
+    pub text: Vec<TextPart> = []
+    pub is_shown: bool = false
+    /// Where its box is: the column and the pixels from its left edge, the row and the pixels from its top, and the same for the
+    /// lower right corner.
+    pub place: Option<[u32; 8]> = .None
+    pub fill: Option<[u8; 3]> = .None
+}
+
+const MAX_NOTES: u64 = 65000
+
+const BOXES_START: str = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\">\n<v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\"><v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/></v:shapetype>"
+
+/// Next to the cell. Places far past the end of a sheet stay as they are, as such a note belongs to no cell.
+fn Note.usual_place(n: Note) -> [u32; 8] {
+    let row = std.num.min(n.at.row, sheet_model.MAX_ROWS)
+    let col = std.num.min(n.at.col, sheet_model.MAX_COLS)
+    let top = if row > 0 { row - 1 } else { 0 }
+    [col + 1, 15, top, 10, col + 3, 15, top + 5, 4]
+}
+
+fn Note.write_box(n: Note, number: u64, mut out: std.bytes.Bytes) {
+    let place = n.place ?? n.usual_place()
+    let color = "#${rgb_low(n.fill ?? [0xFF, 0xFF, 0xE1])}"
+    let hidden = if n.is_shown { "" } else { ";visibility:hidden" }
+    let shown = if n.is_shown { "<x:Visible/>" } else { "" }
+    out.push_str("<v:shape id=\"_x0000_s$number\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:60pt;margin-top:1.5pt;width:108pt;height:60pt;z-index:$number$hidden\" fillcolor=\"$color\" o:insetmode=\"auto\"><v:fill color2=\"$color\"/>")
+    out.push_str("<v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/><v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"></div></v:textbox><x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>")
+    for i in 0..place.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_u64(place[i].to_u64())
+    }
+    out.push_str("</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>${n.at.row}</x:Row><x:Column>${n.at.col}</x:Column>$shown</x:ClientData></v:shape>")
+}
+
+/// Six digits with small letters.
+fn rgb_low(rgb: [u8; 3]) -> str { std.text.ascii_lower_str(rgb_text(rgb)) }
+
+@derive(Copy, Eq)
+pub enum NoteBoxes {
+    /// The sheet has boxes for its notes already.
+    There,
+    Needed,
+}
+
+/// Adds the notes of a sheet, with new boxes for them unless the sheet has some already.
+pub fn Book.add_notes(mut book: Book, mut sheet: Sheet, move notes: Vec<Note>, boxes: NoteBoxes) {
+    notes.sort_by() { (a: Note, b: Note) -> Ordering => a.at.cmp(b.at) }
+    notes.dedup_by() { (a: Note, b: Note) -> bool => a.at == b.at }
+    if notes.is_empty() { return }
+    if notes.len() > MAX_NOTES {
+        notes.truncate(MAX_NOTES)
+        book.note("Only the first $MAX_NOTES notes of a sheet are kept.")
+    }
+    // The number of each author, in the order of their names.
+    let numbers: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..notes.len() { numbers.insert(notes[i].author.clone(), 0) }
+    let names = numbers.keys_cloned()
+    let authors = Element.new("authors")
+    for i in 0..names.len() {
+        authors.push(Element.new("author").with_text(names[i]))
+        numbers.insert(names[i].clone(), i)
+    }
+    let list = Element.new("commentList")
+    for i in 0..notes.len() {
+        list.push(Element.new("comment").with("ref", notes[i].at.name()).with("authorId", numbers.get_cloned(notes[i].author) ?? 0).with_child(rich_text("text", notes[i].text)))
+    }
+    let part = book.part_name("xl/comments", "xml")
+    book.add_part(part, "$TYPES.comments+xml", part_xml(Element.new("comments").with("xmlns", MAIN).with_child(authors).with_child(list)))
+    let _ = sheet.links.add("comments", part)
+    if boxes == .Needed { book.add_note_boxes(mut sheet, notes) }
+}
+
+fn Book.add_note_boxes(mut book: Book, mut sheet: Sheet, notes: [Note]) {
+    // The boxes of each sheet have numbers of their own, 1024 to a block.
+    let block = book.note_blocks + 1
+    book.note_blocks += notes.len / 1024 + 1
+    let out = std.bytes.Bytes.new()
+    out.push_str(BOXES_START)
+    out.push_str("<o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"$block")
+    for number in block + 1..=book.note_blocks { out.push_str(",$number") }
+    out.push_str("\"/></o:shapelayout>")
+    for i in 0..notes.len { notes[i].write_box(block * 1024 + i + 1, mut out) }
+    out.push_str("</xml>")
+    let part = book.part_name("xl/drawings/vmlDrawing", "vml")
+    book.add_part(part, "application/vnd.openxmlformats-officedocument.vmlDrawing", out)
+    let id = sheet.links.add("vmlDrawing", part)
+    sheet.add(Element.new("legacyDrawing").with("r:id", id))
+}
+
+const DRAWING_START: str = "<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+
+/// Adds a drawing from the text of its anchors, which has to be valid XML.
+pub fn Book.add_shapes(mut book: Book, mut sheet: Sheet, shapes: str, links: Connections) fails { Error } {
+    let text = "$DRAWING_START$shapes</xdr:wsDr>"
+    let _ = office_files.Xml.parse(text.clone(), .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let part = book.part_name("xl/drawings/drawing", "xml")
+    book.add_part(part, DRAWING_TYPE, "${office_files.XML_START}${without_empty_pairs(text)}")
+    book.connect(part, links)
+    let id = sheet.links.add("drawing", part)
+    sheet.add(Element.new("drawing").with("r:id", id))
+}
+
+/// The same XML with one tag for each element that has nothing inside.
+fn without_empty_pairs(xml: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(xml.len())
+    // Where the text that isn't copied yet starts, and where the last start tag ends.
+    let from: u64 = 0
+    let opened: u64 = 0
+    let at: u64 = 0
+    let b: [u8] = xml
+    while at < b.len {
+        let start = std.bytes.find_byte(b, at, b.len, '<')
+        if start == b.len { break }
+        let end = tag_end(b, start)
+        if b[start + 1] == '/' {
+            if start == opened && opened > 0 {
+                out.push_bytes(b[from..opened - 1])
+                out.push_str("/>")
+                from = end
+            }
+            opened = 0
+        } else {
+            opened = if b[end - 2] == '/' || b[start + 1] == '!' || b[start + 1] == '?' { 0 } else { end }
+        }
+        at = end
+    }
+    out.push_bytes(b[from..])
+    text_of(move out)
+}
+
+/// The place after a tag. A bracket in the value of an attribute doesn't end it.
+fn tag_end(xml: [u8], start: u64) -> u64 {
+    let quote: u8 = 0
+    for i in start + 1..xml.len {
+        let c = xml[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '>' {
+            return i + 1
+        }
+    }
+    xml.len
+}

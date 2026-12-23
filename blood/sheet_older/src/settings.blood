@@ -1,0 +1,156 @@
+/// The settings of a sheet, such as its columns, views, protection and paper.
+namespace sheet_older
+
+/// Columns that look the same. The first and the last count from one. The flags are those of .xls and .xlsb files.
+@derive(Copy)
+pub struct ColumnSpan { pub first: u32, pub last: u32, pub width: f64, pub look: u32 = 0, pub flags: u16 = 0 }
+
+/// The numbers of the deepest groups of rows and columns, counted from one. 0 stands for none.
+@derive(Copy)
+pub struct GroupLevels { pub rows: u32 = 0, pub cols: u32 = 0 }
+
+/// Everything about a sheet but its cells and what floats above them. The elements get their names when they are written.
+pub struct Settings {
+    pub properties: Element = Element {}
+    pub outline: Element = Element {}
+    pub fits_page: bool = false
+    pub row_format: Element = Element {}
+    pub has_row_height: bool = false
+    pub columns: Vec<ColumnSpan> = []
+    pub base_width: Option<u16> = .None
+    pub usual_width: Option<f64> = .None
+    pub levels: GroupLevels = GroupLevels {}
+    /// One for each window. The attribute `frozen` is only for the reader and isn't written.
+    pub views: Vec<Element> = []
+    pub protection: Element = Element {}
+    pub is_protected: bool = false
+    pub page: Page = Page {}
+    pub merges: Vec<sheet_model.Area> = []
+    pub links: Vec<Link> = []
+    pub is_dialog: bool = false
+    pub calculation: Element = Element {}
+    pub is_counted: bool = false
+}
+
+/// Adds what a sheet that is one chart can have.
+pub fn Settings.write_chart(move s: Settings, mut sheet: Sheet, book: Book) {
+    s.properties.name = "sheetPr"
+    if !s.properties.attributes.is_empty() || !s.properties.children.is_empty() { sheet.add(s.properties) }
+    let views = Element.new("sheetViews")
+    for i in 0..std.num.min(s.views.len(), std.num.max(book.windows, 1)) {
+        let view = Element.new("sheetView")
+        for name in ["tabSelected", "zoomScale"] { if s.views[i].attribute(name) is .Some(value) { view.set(name, value) } }
+        views.push(view.with("workbookViewId", i).with("zoomToFit", "1"))
+    }
+    if s.views.is_empty() { views.push(Element.new("sheetView").with("workbookViewId", "0")) }
+    sheet.add_list(views, false)
+    // Excel prints a chart on its own sheet across the page.
+    if s.page.setup.is_none() { s.page.setup = .Some(Element.new("pageSetup").with("orientation", "landscape")) }
+    s.page.write(mut sheet)
+}
+
+/// Adds everything to the new sheet, with `looks` for the new number of each cell format.
+pub fn Settings.write(move s: Settings, mut sheet: Sheet, looks: [u32], mut book: Book) {
+    s.properties.name = "sheetPr"
+    if !s.outline.attributes.is_empty() {
+        s.outline.name = "outlinePr"
+        s.properties.push(s.outline)
+    }
+    let page = Element.new("pageSetUpPr")
+    if s.page.shows_breaks is .Some(shows) && !shows { page.set("autoPageBreaks", "0") }
+    if s.fits_page { page.set("fitToPage", "1") }
+    if !page.attributes.is_empty() { s.properties.push(page) }
+    if !s.properties.attributes.is_empty() || !s.properties.children.is_empty() { sheet.add(s.properties) }
+    let views = Element.new("sheetViews")
+    // A sheet has one view for each window of the workbook.
+    for i in 0..std.num.min(s.views.len(), std.num.max(book.windows, 1)) {
+        let view = s.views[i].clone()
+        view.remove("frozen")
+        views.push(view.with("workbookViewId", i))
+    }
+    sheet.add_list(views, false)
+    s.row_format.name = "sheetFormatPr"
+    if !s.has_row_height { s.row_format.set("defaultRowHeight", "12.75") }
+    if s.base_width is .Some(width) && width != 8 && width <= 255 { s.row_format.set("baseColWidth", "$width") }
+    if s.usual_width is .Some(width) { s.row_format.set("defaultColWidth", decimal(at_most_255(width))) }
+    if s.levels.rows > 1 { s.row_format.set("outlineLevelRow", "${std.num.min(s.levels.rows - 1, 7)}") }
+    if s.levels.cols > 1 { s.row_format.set("outlineLevelCol", "${std.num.min(s.levels.cols - 1, 7)}") }
+    sheet.add(s.row_format)
+    sheet.add_list(column_list(s.columns, looks), false)
+    if s.is_protected {
+        s.protection.name = "sheetProtection"
+        s.protection.set("sheet", "1")
+        sheet.add(s.protection)
+    }
+    let merges = Element.new("mergeCells")
+    for area in without_overlaps(s.merges) { merges.push(Element.new("mergeCell").with("ref", area)) }
+    sheet.add_list(merges, true)
+    add_links(mut sheet, s.links)
+    s.page.write(mut sheet)
+    // The first sheet speaks for the workbook.
+    if book.calculation.is_none() { book.calculation = .Some(s.calculation) }
+}
+
+fn at_most_255(width: f64) -> f64 { if width < 255.0 { width } else { 255.0 } }
+
+fn ColumnSpan.element(c: ColumnSpan, look: u32) -> Element {
+    let e = Element.new("col").with("min", c.first).with("max", c.last).with("width", at_most_255(c.width))
+    if look > 0 { e.set("style", "$look") }
+    let bits: [u16; 5] = [0, 1, 2, 3, 12]
+    let names: [str; 5] = ["hidden", "customWidth", "bestFit", "phonetic", "collapsed"]
+    for i in 0..bits.len() { if c.flags >> bits[i] & 1 != 0 { e.set(names[i], "1") } }
+    let level = c.flags >> 8 & 7
+    if level > 0 { e.set("outlineLevel", "$level") }
+    e
+}
+
+/// Columns in order, each only once, with the new numbers of their looks.
+fn column_list(columns: Vec<ColumnSpan>, looks: [u32]) -> Element {
+    let sorted = columns.clone()
+    sorted.sort_by() { (a: ColumnSpan, b: ColumnSpan) -> Ordering => a.first.cmp(b.first) }
+    let list = Element.new("cols")
+    let last: u32 = 0
+    for column in sorted {
+        if column.first <= last { continue }
+        last = column.last
+        list.push(column.element(if column.look.to_u64() < looks.len { looks[column.look.to_u64()] } else { 0 }))
+    }
+    list
+}
+
+/// Joined cells that Excel accepts: it refuses a file in which they overlap.
+pub fn without_overlaps(areas: [sheet_model.Area]) -> Vec<sheet_model.Area> {
+    let sorted: Vec<sheet_model.Area> = []
+    for area in areas {
+        if area.top > area.bottom || area.left > area.right || area.bottom >= sheet_model.MAX_ROWS || area.is_cell() { continue }
+        sorted.push(area)
+    }
+    sorted.sort_by() { (a: sheet_model.Area, b: sheet_model.Area) -> Ordering => if a.top == b.top { a.left.cmp(b.left) } else { a.top.cmp(b.top) } }
+    let kept: Vec<sheet_model.Area> = []
+    // The kept areas that can reach a row that is still to come, by their first column.
+    let open: Vec<sheet_model.Area> = []
+    for area in sorted {
+        let .Some(place) = free_place(mut open, area) else { continue }
+        open.push(area)
+        for i in place + 1..open.len() { open.swap(place, i) }
+        kept.push(area)
+    }
+    kept
+}
+
+/// Where an area belongs among the open ones. None if one of them touches it. Those in its way that end above it are taken out.
+fn free_place(mut open: Vec<sheet_model.Area>, area: sheet_model.Area) -> Option<u64> {
+    loop {
+        // Open areas don't overlap, so only the last one that starts at the right edge or before it can touch this one.
+        let low: u64 = 0
+        let high = open.len()
+        while low < high {
+            let middle = (low + high) / 2
+            if open[middle].left <= area.right { low = middle + 1 } else { high = middle }
+        }
+        if low == 0 { return .Some(0) }
+        let other = open[low - 1]
+        if other.bottom >= area.top { return if other.right < area.left { .Some(low) } else { .None } }
+        let _ = open.remove(low - 1) catch { NotFound { .. } => return .None }
+    }
+}

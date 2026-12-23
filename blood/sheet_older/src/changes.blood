@@ -1,0 +1,184 @@
+/// Looks as lists of single properties, which .xlsb files use for changes to a format and .xls files for the formats of
+/// Excel 2007 and later.
+namespace sheet_older
+
+/// Reads the list after the header of its record.
+pub fn read_change(mut r: ByteReader) -> Option<Change> {
+    r.skip(2)?
+    let count = r.u16()?
+    let parts = ChangeParts {}
+    for _ in 0..count {
+        let kind = r.u16()?
+        let length = r.len16()?
+        if length < 4 { return .None }
+        let data = ByteReader.new(r.take(length - 4)?)
+        // A property that is damaged is left out.
+        let _ = parts.add(kind, mut data)
+    }
+    .Some(parts.finish())
+}
+
+struct ChangeParts {
+    fill: Fill = Fill {}
+    has_fill: bool = false
+    border: Border = Border {}
+    has_border: bool = false
+    align: Align = Align {}
+    font: Vec<Element> = []
+    number: Option<u32> = .None
+    code: Option<str> = .None
+    protection: Element = Element {}
+}
+
+fn read_edge(mut r: ByteReader) -> Option<Edge> {
+    let color = Color.read(mut r)?
+    .Some(Edge { line: r.u16()?.to_u32(), color: .Some(color) })
+}
+
+fn read_flag(mut r: ByteReader) -> Option<bool> { .Some(r.u8()? != 0) }
+
+const FONT_FLAGS: [str; 6] = ["i", "strike", "outline", "shadow", "condense", "extend"]
+
+fn ChangeParts.add(mut p: ChangeParts, kind: u16, mut r: ByteReader) -> Option<()> {
+    if kind <= 0x04 { return p.add_fill(kind, mut r) }
+    if kind >= 0x06 && kind <= 0x0E { return p.add_border(kind, mut r) }
+    if kind >= 0x1C && kind <= 0x21 {
+        let is_on = read_flag(mut r)?
+        p.add_font(FONT_FLAGS[(kind - 0x1C).to_u64()], if is_on { "1" } else { "0" })
+        return .Some(())
+    }
+    match kind {
+        0x05 => {
+            let color = Color.read(mut r)?
+            p.font.push(color.element("color"))
+        }
+        0x0F => { p.align.horizontal = .Some(r.u8()?) }
+        0x10 => { p.align.vertical = .Some(r.u8()?) }
+        0x11 => { p.align.rotation = .Some(r.u8()?.to_u16()) }
+        0x12 => { p.align.indent = .Some(r.u16()?) }
+        0x13 => { p.align.reading_order = .Some(r.u8()?) }
+        0x14 => { p.align.is_wrapped = .Some(read_flag(mut r)?) }
+        0x15 => { p.align.justifies_last = .Some(read_flag(mut r)?) }
+        0x16 => { p.align.shrinks = .Some(read_flag(mut r)?) }
+        0x18 => {
+            let count = r.len16()?
+            p.add_font("name", r.wide(count)?)
+        }
+        0x19 => p.add_font("b", if r.u16()? >= 600 { "1" } else { "0" })
+        0x1A => p.add_font("u", underline_name((r.u16()? & 0xFF).to_u8()) ?? "none")
+        0x1B => p.add_font("vertAlign", script_name(r.u16()?) ?? "baseline")
+        0x22 => p.add_font("charset", "${r.u8()?}")
+        0x23 => p.add_font("family", "${r.u8()?}")
+        0x24 => p.add_font("sz", decimal(std.num.min(r.u32()?, 8_191).to_f64() / 20.0))
+        0x25 => p.add_font("scheme", scheme_name(r.u8()?) ?? "none")
+        0x26 => {
+            let count = r.len16()?
+            p.code = .Some(r.wide(count)?)
+        }
+        0x29 => { p.number = .Some(r.u16()?.to_u32()) }
+        0x2A => { p.align.relative_indent = .Some(r.i16()?.to_i32()) }
+        0x2B | 0x2C => {
+            let is_on = read_flag(mut r)?
+            p.protection.name = "protection"
+            p.protection.set(if kind == 0x2B { "locked" } else { "hidden" }, if is_on { "1" } else { "0" })
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+fn ChangeParts.add_font(mut p: ChangeParts, name: str, value: str) { p.font.push(value_element(name, value)) }
+
+fn ChangeParts.add_fill(mut p: ChangeParts, kind: u16, mut r: ByteReader) -> Option<()> {
+    p.has_fill = true
+    match kind {
+        0x00 => { p.fill.pattern = .Some(r.u8()?.to_u32()) }
+        0x01 => { p.fill.front = .Some(Color.read(mut r)?) }
+        0x02 => { p.fill.back = .Some(Color.read(mut r)?) }
+        0x03 => { p.fill.gradient = .Some(Gradient.read(mut r)?) }
+        _ => {
+            r.skip(2)?
+            let place = r.f64()?
+            let color = Color.read(mut r)?
+            let .Some(gradient) = std.mem.take(mut p.fill.gradient) else { return .None }
+            if gradient.stops.len() < MAX_STOPS { gradient.stops.push(Stop { place, color }) }
+            p.fill.gradient = .Some(gradient)
+        }
+    }
+    .Some(())
+}
+
+fn ChangeParts.add_border(mut p: ChangeParts, kind: u16, mut r: ByteReader) -> Option<()> {
+    p.has_border = true
+    if kind == 0x0D {
+        p.border.is_up = read_flag(mut r)?
+        return .Some(())
+    }
+    if kind == 0x0E {
+        p.border.is_down = read_flag(mut r)?
+        return .Some(())
+    }
+    let edge = read_edge(mut r)?
+    match kind {
+        0x06 => { p.border.top = .Some(edge) }
+        0x07 => { p.border.bottom = .Some(edge) }
+        0x08 => { p.border.left = .Some(edge) }
+        0x09 => { p.border.right = .Some(edge) }
+        0x0A => { p.border.diagonal = .Some(edge) }
+        0x0B => { p.border.vertical = .Some(edge) }
+        _ => { p.border.horizontal = .Some(edge) }
+    }
+    .Some(())
+}
+
+fn ChangeParts.finish(p: ChangeParts) -> Change {
+    Change {
+        font: font_element(p.font)
+        number: number_format(p.number, p.code)
+        fill: if p.has_fill { .Some(p.fill.element()) } else { .None }
+        align: p.align.element()
+        border: if p.has_border { .Some(p.border.element(true)) } else { .None }
+        protection: if p.protection.name.is_empty() { .None } else { .Some(p.protection.clone()) }
+    }
+}
+
+const FONT_ORDER: [str; 15] = [
+    "b", "i", "strike", "condense", "extend", "outline", "shadow", "u", "vertAlign", "sz", "color", "name", "family", "charset", "scheme",
+]
+
+/// The parts of a font that change, in the order files need. Of several with the same name, the first counts.
+pub fn font_element(parts: [Element]) -> Option<Element> {
+    let font = Element.new("font")
+    // Those that aren't in the list come first.
+    for i in 0..parts.len {
+        if rank(parts[i].name, FONT_ORDER).is_none() { push_new(mut font, parts[i]) }
+    }
+    for name in FONT_ORDER {
+        for i in 0..parts.len {
+            if parts[i].name == name {
+                font.push(parts[i].clone())
+                break
+            }
+        }
+    }
+    if font.children.is_empty() { .None } else { .Some(font) }
+}
+
+/// Adds an element unless the last one has the same name.
+fn push_new(mut e: Element, item: Element) {
+    if !e.children.is_empty() {
+        if e.children[e.children.len() - 1] is .Element(last) && last.name == item.name { return }
+    }
+    e.push(item.clone())
+}
+
+/// A number format from its number, its text, or both.
+pub fn number_format(number: Option<u32>, code: Option<str>) -> Option<NumberCode> {
+    if number is .Some(id) {
+        if code is .Some(own) { return .Some(NumberCode { id, code: own.clone() }) }
+        return .Some(NumberCode { id, code: sheet_model.builtin_format(id)? })
+    }
+    let .Some(own) = code else { return .None }
+    // A number that no other format has.
+    .Some(NumberCode { id: sheet_model.builtin_id(own) ?? 400, code: own.clone() })
+}

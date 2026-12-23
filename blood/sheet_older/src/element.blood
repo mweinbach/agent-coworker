@@ -1,0 +1,201 @@
+/// Elements of the new parts. Each has its children for itself, so it can be built before the part that it goes into.
+namespace sheet_older
+
+pub struct Attribute { pub name: str, pub value: str }
+
+pub enum Node {
+    Element(Element),
+    /// Text as it stands in the file, which is escaped.
+    Text(str),
+}
+
+pub struct Element {
+    /// The name with its prefix.
+    pub name: str = ""
+    pub attributes: Vec<Attribute> = []
+    pub children: Vec<Node> = []
+}
+
+/// What an attribute can have: texts, numbers as Rust shows them, areas and `true` or `false`.
+pub trait AttributeValue {
+    fn attribute(value: Self) -> str from {}
+}
+
+impl AttributeValue for str { fn attribute(value: str) -> str { value.clone() } }
+impl AttributeValue for bool { fn attribute(value: bool) -> str { "$value" } }
+impl AttributeValue for u8 { fn attribute(value: u8) -> str { "$value" } }
+impl AttributeValue for u16 { fn attribute(value: u16) -> str { "$value" } }
+impl AttributeValue for u32 { fn attribute(value: u32) -> str { "$value" } }
+impl AttributeValue for u64 { fn attribute(value: u64) -> str { "$value" } }
+impl AttributeValue for i32 { fn attribute(value: i32) -> str { "$value" } }
+impl AttributeValue for i64 { fn attribute(value: i64) -> str { "$value" } }
+impl AttributeValue for f64 { fn attribute(value: f64) -> str { decimal(value) } }
+impl AttributeValue for sheet_model.Area { fn attribute(value: sheet_model.Area) -> str { "$value" } }
+
+/// A number with all its digits and without an exponent, as Rust shows one: `1`, `0.5` and `0.0000001`.
+pub fn decimal(value: f64) -> str {
+    let shown = "$value"
+    if value != value { return "NaN" }
+    let b: [u8] = shown
+    let digits = ""
+    // The digits before the point, and the power of ten after the `e`.
+    let whole: i64 = 0
+    let power: i64 = 0
+    let has_point = false
+    let is_small = false
+    let at: u64 = 0
+    while at < b.len && b[at] != 'e' {
+        if b[at] == '.' { has_point = true }
+        if b[at] >= '0' && b[at] <= '9' {
+            digits.push(shown[at..at + 1])
+            if !has_point { whole += 1 }
+        }
+        at += 1
+    }
+    if at == b.len {
+        // Such as `0.5`, `1.0` and `inf`.
+        return if shown.ends_with(".0") { shown[..shown.len() - 2].clone() } else { shown.clone() }
+    }
+    for i in at + 1..b.len {
+        if b[i] == '-' { is_small = true }
+        if b[i] >= '0' && b[i] <= '9' { power = power * 10 + (b[i] - '0').to_i64() }
+    }
+    whole += if is_small { -power } else { power }
+    let count = digits.len()
+    while count > 1 && digits.byte(count - 1) == '0' { count -= 1 }
+    let out = if value < 0.0 { "-" } else { "" }
+    if whole <= 0 { out.push("0.") }
+    for _ in whole..0 { out.push("0") }
+    for i in 0..count {
+        if i > 0 && i.to_i64() == whole { out.push(".") }
+        out.push(digits[i..i + 1])
+    }
+    for _ in count.to_i64()..whole { out.push("0") }
+    out
+}
+
+pub fn Element.new(name: str) -> Element { Element { name: name.clone() } }
+
+/// The element with one more attribute.
+pub fn Element.with<T: AttributeValue>(move e: Element, name: str, value: T) -> Element {
+    e.set(name, T.attribute(value))
+    e
+}
+
+pub fn Element.with_child(move e: Element, move child: Element) -> Element {
+    e.push(move child)
+    e
+}
+
+pub fn Element.with_text(move e: Element, text: str) -> Element {
+    e.push_text(text)
+    e
+}
+
+pub fn Element.push_text(mut e: Element, text: str) { e.children.push(.Text(office_files.escape(text, .Sheet))) }
+
+pub fn Element.push(mut e: Element, move child: Element) { e.children.push(.Element(child)) }
+
+/// Sets an attribute, in the place of the old one if there is one.
+pub fn Element.set(mut e: Element, name: str, move value: str) {
+    for i in 0..e.attributes.len() {
+        if e.attributes[i].name == name {
+            e.attributes[i].value = value
+            return
+        }
+    }
+    e.attributes.push(Attribute { name: name.clone(), value })
+}
+
+pub fn Element.remove(mut e: Element, name: str) {
+    for i in 0..e.attributes.len() {
+        if e.attributes[i].name == name {
+            let _ = e.attributes.remove(i) catch { NotFound { .. } => return }
+            return
+        }
+    }
+}
+
+pub fn Element.attribute(e: Element, name: str) -> Option<str> {
+    for i in 0..e.attributes.len() { if e.attributes[i].name == name { return .Some(e.attributes[i].value.clone()) } }
+    .None
+}
+
+/// How many elements are right inside.
+pub fn Element.count(e: Element) -> u64 {
+    let count: u64 = 0
+    for i in 0..e.children.len() { if e.children[i] is .Element(_) { count += 1 } }
+    count
+}
+
+/// Puts a child where `order` says that it belongs among the others. It goes to the end if its name isn't there.
+pub fn Element.insert_ordered(mut e: Element, move child: Element, order: [str]) {
+    let own = rank(child.name, order) ?? order.len()
+    let at = e.children.len()
+    for i in 0..e.children.len() {
+        let .Element(other) = e.children[i] else { continue }
+        if rank(other.name, order) is .Some(place) && place > own {
+            at = i
+            break
+        }
+    }
+    e.children.push(.Element(child))
+    for i in at + 1..e.children.len() { e.children.swap(at, i) }
+}
+
+fn rank(name: str, order: [str]) -> Option<u64> {
+    let own = office_files.local_name(name)
+    for i in 0..order.len() { if order[i] == own { return .Some(i) } }
+    .None
+}
+
+pub fn Element.write(e: Element, mut out: std.bytes.Bytes) {
+    out.push_byte('<')
+    out.push_str(e.name)
+    for i in 0..e.attributes.len() {
+        out.push_byte(' ')
+        out.push_str(e.attributes[i].name)
+        out.push_str("=\"")
+        office_files.push_escaped(mut out, e.attributes[i].value, .Sheet, true)
+        out.push_byte('"')
+    }
+    if e.children.is_empty() {
+        out.push_str("/>")
+        return
+    }
+    out.push_byte('>')
+    for i in 0..e.children.len() {
+        match e.children[i] {
+            .Element(child) => child.write(mut out)
+            .Text(text) => out.push_str(text)
+        }
+    }
+    out.push_str("</")
+    out.push_str(e.name)
+    out.push_byte('>')
+}
+
+pub fn Element.to_xml(e: Element) -> str {
+    let out = std.bytes.Bytes.new()
+    e.write(mut out)
+    text_of(move out)
+}
+
+/// A whole part with this root.
+pub fn part_xml(root: Element) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(office_files.XML_START)
+    root.write(mut out)
+    text_of(move out)
+}
+
+/// What was written from texts.
+fn text_of(move out: std.bytes.Bytes) -> str { out.into_str_lossy() }
+
+/// A `t` or `v` element with a text. It keeps the spaces at the ends of the text.
+pub fn text_element(name: str, text: str) -> Element {
+    let e = Element.new(name)
+    if sheet_model.trim(text).len() != text.len() || text.contains("\n") { e.set("xml:space", "preserve") }
+    e.push_text(sheet_parts.escape_text(text))
+    e
+}

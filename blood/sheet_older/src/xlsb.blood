@@ -1,0 +1,161 @@
+/// Binary workbooks of Excel 2007 and later as .xlsx.
+///
+/// They have the same parts as an .xlsx. Those about cells are lists of binary records here, and the others, such as drawings and
+/// charts, are copied.
+namespace sheet_older
+
+/// Cells that all sheets of a workbook may have together.
+pub const MAX_CELLS: u64 = 20000000
+
+const MAX_SHEETS: u64 = 5000
+const DAMAGED: str = "The workbook is damaged and cannot be read."
+const TOO_LARGE: str = "The file would become too large to open again."
+const NO_WORKBOOK: str = "The file has no workbook in it."
+
+/// Converts an .xlsb. Its macros are kept only when the new file can have them. `progress` can stop it, and then it fails with
+/// `office_files.STOPPED`.
+pub fn convert_xlsb(move bytes: Vec<u8>, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error } {
+    if is_encrypted(bytes) { fail error(PASSWORD_PROTECTED) }
+    convert_package(office_files.Package.open(bytes, .Sheet)?, keeps_macros, progress) catch { office_files.Error { message } => fail error(message), Error { message } => fail error(message) }
+}
+
+/// Whether the bytes are a package with a password, which is a compound file with the package in it.
+fn is_encrypted(bytes: [u8]) -> bool {
+    if !is_compound_file(bytes) { return false }
+    let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => return false }
+    file.is_stream("EncryptedPackage") || file.is_stream("EncryptionInfo")
+}
+
+fn convert_package(move package: office_files.Package, keeps_macros: bool, progress: office_files.Progress) -> Converted fails { Error, office_files.Error } {
+    let copier = Copier.new(package)?
+    let book = Book.new()
+    let roots = copier.package.relations("")?
+    let main = ""
+    for i in 0..roots.len() {
+        if roots[i].is("officeDocument") && !roots[i].is_external {
+            main = roots[i].path.clone()
+            break
+        }
+    }
+    if main == "" || !copier.package.has(main) { fail error(NO_WORKBOOK) }
+    let links = copier.package.relations(main)?
+    let globals = read_globals(copier.package.read(main)?, mut book)
+    if globals.sheets.len() > MAX_SHEETS { fail error("The workbook has more than $MAX_SHEETS sheets.") }
+    globals.looks = read_looks(only_part(copier.package, links, "styles")? ?? [], mut book.looks)
+    globals.read_strings(only_part(copier.package, links, "sharedStrings")? ?? [], mut book)
+    book.theme = only_part(copier.package, links, "theme")?
+    let macros = read_macros(copier.package, links)
+    book.set_macros(macros, MacroUse { is_signed: has_signature(copier.package, main), is_kept: keeps_macros })
+    globals.read_tables(copier.package)?
+    globals.read_outside(copier.package, links)?
+    globals.links.write_outside(mut book)
+    copy_rest(mut copier, roots, links, mut book)?
+    read_sheets(mut copier, mut globals, links, progress, mut book)?
+    book.finish()?
+}
+
+/// A part of the workbook that there is one of.
+fn only_part(package: office_files.Package, links: [office_files.Relation], kind: str) -> Option<Vec<u8>> fails { office_files.Error } {
+    for i in 0..links.len {
+        if !links[i].is(kind) || links[i].is_external { continue }
+        if !package.has(links[i].path) { return .None }
+        return .Some(package.read(links[i].path)?)
+    }
+    .None
+}
+
+fn read_macros(package: office_files.Package, links: [office_files.Relation]) -> Macros {
+    let project = only_part(package, links, "vbaProject") catch { office_files.Error { message } => return .Unreadable(message) }
+    if move project is .Some(own) { .Found(own) } else { .Missing }
+}
+
+/// Whether the macros carry a digital signature.
+fn has_signature(package: office_files.Package, main: str) -> bool {
+    let links: Vec<office_files.Relation> = try {
+        if project_part(package, main)? is .Some(project) { package.relations(project)? } else { [] }
+    } catch { office_files.Error { .. } => return false }
+    for i in 0..links.len() { if links[i].word().starts_with("vbaProjectSignature") { return true } }
+    false
+}
+
+/// Copies what belongs to the workbook as a whole, such as its title and who wrote answers to notes.
+fn copy_rest(mut copier: Copier, roots: [office_files.Relation], links: [office_files.Relation], mut book: Book) fails { office_files.Error } {
+    for i in 0..roots.len {
+        if roots[i].is_external { continue }
+        let is_about = roots[i].is("core-properties") || roots[i].is("extended-properties") || roots[i].is("custom-properties")
+        if is_about && copier.bring(roots[i].path, mut book)? { let _ = book.roots.add(roots[i].kind, roots[i].path) }
+    }
+    for i in 0..links.len {
+        if links[i].is_external { continue }
+        match links[i].word() {
+            "person" | "customXml" => {
+                if copier.bring(links[i].path, mut book)? { let _ = book.links.add(links[i].kind, links[i].path) }
+            }
+            "theme" => {
+                let pictures = Connections {}
+                for picture in copier.package.relations(links[i].path)? {
+                    if !picture.is("image") || picture.is_external || !copier.bring(picture.path, mut book)? { continue }
+                    pictures.keep(same_connection(picture))
+                }
+                book.connect(THEME, pictures)
+            }
+            "connections" => book.note("Connections to data outside of the workbook are left out.")
+            _ => {}
+        }
+    }
+}
+
+/// What becomes of a sheet. None for one that is left out.
+fn kind_of_sheet(entry: SheetEntry, word: str, mut book: Book) -> Option<SheetKind> {
+    match word {
+        "xlMacrosheet" | "xlIntlMacrosheet" => {
+            book.note("The macro sheet \"${entry.name}\" is left out. Macros of its kind do not run here.")
+            .None
+        }
+        "chartsheet" => .Some(.Chart)
+        "dialogsheet" => {
+            book.note("The dialog sheet \"${entry.name}\" is empty now. Newer workbooks do not have such sheets.")
+            .Some(.Cells)
+        }
+        _ => .Some(.Cells)
+    }
+}
+
+fn read_sheets(
+    mut copier: Copier, mut globals: Globals, links: [office_files.Relation], progress: office_files.Progress, mut book: Book,
+) fails { Error, office_files.Error } {
+    let places: Vec<Option<u64>> = []
+    let chosen: Vec<ChosenSheet> = []
+    let parts: std.BTreeSet<str> = std.BTreeSet.new()
+    let entries = std.mem.take(mut globals.sheets)
+    for i in 0..entries.len() {
+        let part = ""
+        let word = ""
+        if entries[i].link is .Some(id) && link_with_id(links, id) is .Some(link) && !link.is_external {
+            part = link.path.clone()
+            word = link.word().to_owned()
+        }
+        let .Some(kind) = kind_of_sheet(entries[i], word, mut book) else {
+            places.push(.None)
+            globals.links.sheets.push(.None)
+            continue
+        }
+        places.push(.Some(chosen.len()))
+        globals.links.sheets.push(.Some(entries[i].name.clone()))
+        // Two sheets in one part would be read twice, and a damaged file could have thousands.
+        if part != "" && !parts.insert(part.clone()) { fail error(DAMAGED) }
+        if !copier.package.has(part) { book.note("The sheet \"${entries[i].name}\" could not be read.") }
+        let visibility: Visibility = match entries[i].state {
+            1 => .Hidden
+            2 => .VeryHidden
+            _ => .Shown
+        }
+        chosen.push(ChosenSheet { name: entries[i].name.clone(), visibility, kind, part })
+    }
+    book.set_windows(std.mem.take(mut globals.windows), places)
+    let looks: Vec<u32> = []
+    for number in 0..globals.looks.formats { looks.push(number.to_u32()) }
+    let room = Room { cells: MAX_CELLS, text: office_files.Family.Workbook.max_total() }
+    for i in 0..chosen.len() { read_sheet(chosen[i], globals, mut copier, looks, mut room, progress, mut book)? }
+    globals.links.write_names(mut book, .Xlsb, places)
+}

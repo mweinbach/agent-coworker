@@ -1,0 +1,25 @@
+/// The corners of things that lie over the cells, by the row and the column they are in.
+namespace sheet_older
+
+/// English Metric Units, 12,700 of them in a point.
+pub const POINT: f64 = 12_700.0
+const PIXEL: f64 = 9_525.0
+
+/// A corner: the column and row, and how far it is into them.
+@derive(Copy)
+pub struct Corner { pub col: u64, pub row: u64, pub dx: f64, pub dy: f64 }
+
+pub fn Corner.to_xml(c: Corner, name: str) -> str {
+    let (dx, dy) = (whole(c.dx), whole(c.dy))
+    "<xdr:$name><xdr:col>${c.col}</xdr:col><xdr:colOff>$dx</xdr:colOff><xdr:row>${c.row}</xdr:row><xdr:rowOff>$dy</xdr:rowOff></xdr:$name>"
+}
+
+/// A number without what comes after its point, as Rust rounds it for `{:.0}`.
+fn whole(value: f64) -> str { decimal(value.round_ties_even()) }
+
+/// The column, the row, and the pixels into them, in the order that boxes of notes have.
+pub fn Corner.pixels(c: Corner) -> [u32; 4] {
+    [clipped(c.col), (c.dx / PIXEL).round().to_u32_sat(), clipped(c.row), (c.dy / PIXEL).round().to_u32_sat()]
+}
+
+fn clipped(n: u64) -> u32 { std.num.min(n, 0xFFFFFFFF).to_u32() }

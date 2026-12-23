@@ -1,0 +1,24 @@
+namespace sheet_older
+
+test "elements are written like those of Rust" {
+    let e = Element.new("a").with("b", 5u32).with("c", "x<\ny\t\"").with("d", 0.5f64).with("e", sheet_model.Area.new(0, 0, 1, 1))
+    e.push(Element.new("t").with_text(" h\n\"i "))
+    e.set("b", "6")
+    e.remove("d")
+    assert e.to_xml() == "<a b=\"6\" c=\"x&lt;&#10;y&#9;&quot;\" e=\"A1:B2\"><t> h\n&quot;i </t></a>"
+    let s = Element.new("x:s").with_child(Element.new("x:b")).with_child(Element.new("x:d"))
+    s.insert_ordered(Element.new("x:c"), ["a", "b", "c", "d"])
+    assert s.to_xml() == "<x:s><x:b/><x:c/><x:d/></x:s>"
+}
+
+test "numbers are shown without exponents" {
+    assert decimal(1.0) == "1"
+    assert decimal(-0.0) == "-0"
+    assert decimal(0.5) == "0.5"
+    assert decimal(1e-7) == "0.0000001"
+    assert decimal(-1.5e-9) == "-0.0000000015"
+    assert decimal(1e21) == "1000000000000000000000"
+    assert decimal(1.25e20) == "125000000000000000000"
+    assert decimal(123456.789) == "123456.789"
+    assert decimal(1.0 / 0.0) == "inf"
+}

@@ -1,0 +1,158 @@
+namespace sheet_older
+
+struct KnownNames { table: TableName }
+
+impl Names for KnownNames {
+    fn sheet(names: KnownNames, link: u16) -> Option<str> { if link == 0 { .Some("Data") } else if link == 1 { .Some("'My sheet'") } else { .None } }
+    fn old_sheet(names: KnownNames, link: i16, first: u16, last: u16) -> Option<str> { .None }
+    fn name(names: KnownNames, number: u32) -> Option<str> { if number == 1 { .Some("Rate") } else { .None } }
+    fn outer_name(names: KnownNames, link: u16, number: u32) -> Option<str> { if number == 1 { .Some("_xlfn.IFERROR") } else { .None } }
+    fn table(names: KnownNames, number: u32) -> Option<str> { if number == 1 { .Some(names.table.name.clone()) } else { .None } }
+    fn table_column(names: KnownNames, number: u32, column: u64) -> Option<str> { text_at(names.table.columns, column) }
+}
+
+fn known_names() -> KnownNames { KnownNames { table: TableName { name: "Sales", columns: ["City", "Net [EUR]"] } } }
+
+fn read_tokens(version: Version, tokens: [u8], extra: [u8]) -> str {
+    formula_text(known_names(), version, Tokens { tokens, extra }, CellAt { row: 4, col: 2 }, .Marked) ?? "?"
+}
+
+test "tokens become text in the order of reading" {
+    // (A1+$B$2)*-3%
+    let product: [u8] = [0x44, 0, 0, 0, 0xC0, 0x44, 1, 0, 1, 0, 3, 0x15, 0x1E, 3, 0, 0x14, 0x13, 5]
+    assert read_tokens(.Xls, product, []) == "(A1+$$B$$2)*-3%"
+    // Text with a quotation mark, joined with a name.
+    let joined: [u8] = [0x17, 2, 0, 'a', '"', 0x43, 1, 0, 0, 0, 8]
+    assert read_tokens(.Xls, joined, []) == "\"a\"\"\"&Rate"
+    // A sum over another sheet, and a function that newer versions added.
+    let total: [u8] = [0x3B, 1, 0, 0, 0, 0xFF, 0xFF, 1, 0xC0, 1, 0xC0, 0x19, 0x10, 0, 0]
+    assert read_tokens(.Xls, total, []) == "SUM('My sheet'!B:B)"
+    let newer: [u8] = [0x39, 0, 0, 1, 0, 0, 0, 0x43, 1, 0, 0, 0, 0x1D, 1, 0x42, 3, 255, 0]
+    assert read_tokens(.Xls, newer, []) == "IFERROR(Rate,TRUE)"
+}
+
+test "references of the same kind differ by version" {
+    // The cell above the one with the formula, which is C5.
+    assert read_tokens(.Xls, [0x4Cu8, 0xFF, 0xFF, 0, 0xC0], []) == "C4"
+    assert read_tokens(.Xlsb, [0x4Cu8, 0xFF, 0xFF, 0x0F, 0, 0, 0xC0], []) == "C4"
+    assert read_tokens(.Old, [0x44u8, 4, 0xC0, 2], []) == "C5"
+}
+
+fn table_reference(flags: u8, column: u8) -> str { read_tokens(.Xlsb, [0x18, 0x19, 0, 0, flags, 0, 1, 0, 0, 0, column, 0, column, 0], []) }
+
+test "arrays and tables are spelled out" {
+    let extra: Vec<u8> = [1, 0, 0]
+    for bits in [0x3FF0000000000000u64, 0x4004000000000000] {
+        extra.push(1)
+        for i in 0..8u64 { extra.push((bits >> (8 * i) & 0xFF).to_u8()) }
+    }
+    let tokens: [u8] = [0x60, 0, 0, 0, 0, 0, 0, 0]
+    assert read_tokens(.Xls, tokens, extra) == "{1,2.5}"
+    // An array that says it is much larger than the file.
+    assert read_tokens(.Xls, tokens, [255u8, 255, 255, 1]) == "?"
+    assert read_tokens(.Xlsb, [0x60u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255u8, 255, 255, 255, 255, 255, 255, 255, 0]) == "?"
+    assert table_reference(1, 0) == "Sales[City]"
+    assert table_reference(1, 1) == "Sales[Net '[EUR']]"
+    assert table_reference(0x10 << 2 | 1, 0) == "Sales[[#This Row],[City]]"
+    assert table_reference(1, 2) == "?"
+    assert table_reference(2, 0) == "Sales[[City]:[City]]"
+    assert table_reference(0x02 << 2, 0) == "Sales[#Headers]"
+    assert table_reference(0, 0) == "Sales[]"
+}
+
+test "formulas that grow without end are given up" {
+    // Each token doubles nothing but adds to the text, far more often than Excel allows.
+    let tokens: Vec<u8> = [0x1E, 1, 0]
+    for _ in 0..40000 { for t in [0x1Eu8, 1, 0, 3] { tokens.push(t) } }
+    assert read_tokens(.Xls, tokens, []) == "?"
+    let missing: Vec<u8> = []
+    for _ in 0..10000 { missing.push(0x16) }
+    assert read_tokens(.Xls, missing, []) == "?"
+    assert read_tokens(.Xls, [], []) == "?"
+    // Operations that need more than there is.
+    for token in 0x03..0x16u8 { assert read_tokens(.Xls, [token], []) == "?" }
+    assert read_tokens(.Xls, [0x1Eu8, 1, 0, 0x22, 5, 4, 0], []) == "?"
+    assert read_tokens(.Xls, [0x1Eu8, 1, 0, 0x22, 0, 255, 0], []) == "?"
+    assert read_tokens(.Xls, [0x41u8, 0xFF, 0x7F], []) == "?"
+}
+
+test "random tokens never stop the reader" {
+    let state: u32 = 7
+    let next = 0u32
+    for round in 0..9000u64 {
+        let tokens: Vec<u8> = []
+        let extra: Vec<u8> = []
+        for i in 0..round % 60 + 24 {
+            state = (state.to_u64() * 1103515245 + 12345 & 0xFFFFFFFF).to_u32()
+            next = state >> 16 & 0xFF
+            if i < 24 { extra.push((next % 5).to_u8()) } else { tokens.push((if next % 3 == 0 { next % 0x7E } else { next % 0x40 }).to_u8()) }
+        }
+        for version in [Version.Old, .Xls, .Xlsb] { assert !read_tokens(version, tokens, extra).is_empty() }
+    }
+}
+
+test "functions keep their numbers" {
+    assert FUNCTIONS.len() == 485
+    let numbers: [u16; 8] = [0, 15, 65, 102, 347, 468, 480, 484]
+    let shown = ""
+    for number in numbers {
+        let .Some(own) = function_of(number) else { continue }
+        shown.push("${own.name}:${own.arguments ?? 99} ")
+    }
+    assert shown == "COUNT:99 SIN:1 DATE:3 VLOOKUP:4 COUNTBLANK:1 CONVERT:3 IFERROR:2 AVERAGEIFS:99 "
+    assert function_of(485).is_none() && function_of(65535).is_none()
+    assert file_function("_xlfn.IFERROR") == "IFERROR"
+    assert file_function("_xlfn.CONCAT") == "_xlfn.CONCAT"
+}
+
+test "names that aren't there and names that name each other" {
+    let links = NameLinks {}
+    links.add(.Own)
+    links.sheets = [.Some("A"), .None, .Some("B c")]
+    links.places = [LinkPlace { book: 0, first: 0, last: 2 }, LinkPlace { book: 0, first: 1, last: 1 }, LinkPlace { book: 7, first: 0, last: 0 }, LinkPlace { book: 0, first: -2, last: -2 }]
+    // Each name is only a name in the other one, so nothing goes round.
+    links.names = [
+        Name { name: "One", formula: [0x43, 2, 0, 0, 0], formula_size: 5 }
+        Name { name: "Two", formula: [0x43, 1, 0, 0, 0], formula_size: 5, flags: 9, key: 'k' }
+        Name { name: "Lost", formula: [0x43, 9, 0, 0, 0], formula_size: 5 }
+        Name { name: "Cut", formula: [0x43, 1], formula_size: 500 }
+        Name { name: "Gone", formula: [0x1E, 1, 0], formula_size: 3, sheet: 2 }
+        Name { name: "Far", formula: [0x1E, 1, 0], formula_size: 3, sheet: 99 }
+    ]
+    assert NameLinks.sheet(links, 0) == .Some("'A:B c'")
+    assert NameLinks.sheet(links, 1).is_none() && NameLinks.sheet(links, 2).is_none() && NameLinks.sheet(links, 3).is_none() && NameLinks.sheet(links, 9).is_none()
+    assert NameLinks.outer_name(links, 0, 1) == .Some("A!One")
+    assert NameLinks.outer_name(links, 3, 2) == .Some("Two")
+    assert NameLinks.outer_name(links, 0, 0).is_none()
+    let book = Book.new()
+    links.write_names(mut book, .Xls, [.Some(0), .None])
+    let shown = ""
+    for i in 0..book.names.len() { shown.push(book.names[i].to_xml()) }
+    assert shown == "<definedName name=\"One\">Two</definedName><definedName name=\"Two\" hidden=\"1\" shortcutKey=\"k\">One</definedName>"
+    assert book.notes[0] == "What could not be read is left out: 2 defined names."
+}
+
+test "a shared formula over the whole sheet is written once" {
+    let commons = Commons {}
+    // One cell up and the same column, which starts in the last row for the first cell.
+    let own: [u8] = [0x4C, 0xFF, 0xFF, 0x0F, 0, 0, 0xC0]
+    commons.add_shared(CellAt {}, sheet_model.Area.whole_sheet(), Tokens { tokens: own, extra: [] })
+    let user: [u8] = [1, 0, 0, 0, 0]
+    let zero: [u8] = [0, 0, 0, 0]
+    let first = commons.written(known_names(), .Xlsb, CellAt {}, Tokens { tokens: user, extra: zero })
+    // Its references go round the end, so every cell has its own.
+    assert first is .Some(.Own(_))
+    let next = commons.written(known_names(), .Xlsb, CellAt { row: 7, col: 3 }, Tokens { tokens: user, extra: zero })
+    if next is .Some(.Own(text)) { assert text == "D7" } else { assert false }
+    // One that stays on the sheet is shared.
+    let fixed: [u8] = [0x44, 0, 0, 0, 0, 0, 0]
+    commons.add_shared(CellAt { row: 1, col: 0 }, sheet_model.Area.new(1, 0, 1048575, 16383), Tokens { tokens: fixed, extra: [] })
+    let of_second: [u8] = [1, 1, 0, 0, 0]
+    for row in 1..4u32 {
+        let formula = commons.written(known_names(), .Xlsb, CellAt { row, col: 5 }, Tokens { tokens: of_second, extra: zero })
+        if row == 1 { assert formula is .Some(.SharedStart(_)) } else { assert formula is .Some(.Shared(_)) }
+    }
+    assert commons.unread == 0
+    let missing = commons.written(known_names(), .Xlsb, CellAt {}, Tokens { tokens: [1u8, 9, 9, 9, 9], extra: zero })
+    assert missing.is_none() && commons.unread == 1
+}

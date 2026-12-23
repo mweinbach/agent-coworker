@@ -1,0 +1,119 @@
+/// Formulas that several cells have in common: shared ones, arrays, and what-if tables.
+namespace sheet_older
+
+/// Cells that may fail to read a formula they have in common, before the others don't try any more. A damaged file can have one
+/// for millions of cells that takes long to give up.
+const MAX_FAILURES: u64 = 100
+
+/// A formula of several cells, with a copy of its tokens.
+struct Common {
+    area: sheet_model.Area
+    bytes: Vec<u8>
+    /// How many of the bytes are tokens. The values of arrays follow.
+    size: u64
+}
+
+fn Common.new(area: sheet_model.Area, formula: Tokens) -> Common {
+    let bytes: Vec<u8> = Vec.with_capacity(formula.tokens.len + formula.extra.len)
+    bytes.push_bytes(formula.tokens)
+    bytes.push_bytes(formula.extra)
+    Common { area, bytes, size: formula.tokens.len }
+}
+
+fn Common.formula(c: Common) -> Tokens {
+    let all: [u8] = c.bytes
+    Tokens { tokens: all[..c.size], extra: all[c.size..] }
+}
+
+/// The common formulas of a sheet by their first cell, whose place the others have.
+pub struct Commons {
+    priv shared: std.BTreeMap<CellAt, Common> = std.BTreeMap.new()
+    priv arrays: std.BTreeMap<CellAt, Common> = std.BTreeMap.new()
+    priv tables: std.BTreeMap<CellAt, Element> = std.BTreeMap.new()
+    /// The number of each shared formula that was written once.
+    priv started: std.BTreeMap<CellAt, u64> = std.BTreeMap.new()
+    /// Shared formulas whose text differs from cell to cell in ways a shared one can't say.
+    priv spread: std.BTreeSet<CellAt> = std.BTreeSet.new()
+    /// How often one of these could not be read.
+    priv failures: std.BTreeMap<CellAt, u64> = std.BTreeMap.new()
+    /// Formulas that could not be read.
+    pub unread: u64 = 0
+}
+
+pub fn Commons.add_shared(mut c: Commons, first: CellAt, area: sheet_model.Area, formula: Tokens) { c.shared.insert(first, Common.new(area, formula)) }
+
+pub fn Commons.add_array(mut c: Commons, area: sheet_model.Area, formula: Tokens) {
+    c.arrays.insert(CellAt { row: area.top, col: area.left }, Common.new(area, formula))
+}
+
+/// A table that repeats a calculation with other values in one or two cells. The flags say whether the values are in a row,
+/// whether there are two, and which cells are gone.
+@derive(Copy)
+pub struct WhatIf { pub area: sheet_model.Area, pub first: CellAt, pub second: CellAt = CellAt {}, pub flags: u16 = 0 }
+
+pub fn Commons.add_table(mut c: Commons, table: WhatIf) {
+    let is_both = table.flags >> 1 & 1 != 0
+    let e = Element.new("f").with("t", "dataTable").with("ref", table.area)
+    e.set_if("dt2D", is_both)
+    e.set_if("dtr", is_both || table.flags & 1 != 0)
+    e.set("r1", table.first.name())
+    if is_both { e.set("r2", table.second.name()) }
+    e.set_if("del1", table.flags >> 2 & 1 != 0)
+    e.set_if("del2", is_both && table.flags >> 3 & 1 != 0)
+    c.tables.insert(CellAt { row: table.area.top, col: table.area.left }, e)
+}
+
+/// The formula of a cell, as the new workbook has it. None for a cell that only has the result, such as one of an array.
+pub fn Commons.written<N: Names>(mut c: Commons, names: N, version: Version, cell: CellAt, own: Tokens) -> Option<Formula> {
+    let kind: u8 = if own.tokens.len > 0 { own.tokens[0] } else { 0 }
+    // A cell of a what-if table. Only its first one has the table.
+    if kind == 2 { return if c.tables.get_cloned(cell) is .Some(table) { .Some(.Data(table)) } else { .None } }
+    let read = if kind == 1 { c.of_common(names, version, cell, own) } else { own_formula(names, version, own, cell) }
+    match move read {
+        .Formula(formula) => .Some(formula)
+        .ResultOnly => .None
+        .Unread => {
+            c.unread += 1
+            .None
+        }
+    }
+}
+
+enum ReadFormula { Formula(Formula), ResultOnly, Unread }
+
+fn own_formula<N: Names>(names: N, version: Version, formula: Tokens, cell: CellAt) -> ReadFormula {
+    if formula_text(names, version, formula, cell, .Marked) is .Some(text) { .Formula(.Own(text)) } else { .Unread }
+}
+
+fn Commons.of_common<N: Names>(mut c: Commons, names: N, version: Version, cell: CellAt, own: Tokens) -> ReadFormula {
+    let .Some(first) = shared_cell(own, version) else { return .Unread }
+    if c.arrays.get_view(first) is .Some(array) {
+        if first != cell { return .ResultOnly }
+        let .Some(text) = formula_text(names, version, array.formula(), cell, .Marked) else { return .Unread }
+        return .Formula(.Array(ArrayFormula { text, area: array.area }))
+    }
+    if c.tables.contains(first) {
+        if first != cell { return .ResultOnly }
+        let .Some(table) = c.tables.get_cloned(first) else { return .Unread }
+        return .Formula(.Data(table))
+    }
+    if c.started.get_cloned(first) is .Some(number) { return .Formula(.Shared(number)) }
+    let .Some(shared) = c.shared.get_view(first) else { return .Unread }
+    let area = shared.area
+    if !c.spread.contains(first) {
+        let start = CellAt { row: area.top, col: area.left }
+        let end = CellAt { row: area.bottom, col: area.right }
+        if area.contains(cell.row, cell.col) && moves_freely(names, version, shared.formula(), start, end) {
+            let .Some(text) = formula_text(names, version, shared.formula(), cell, .Marked) else { return .Unread }
+            let number = c.started.len()
+            c.started.insert(first, number)
+            return .Formula(.SharedStart(SharedFormula { text, area, number }))
+        }
+        let _ = c.spread.insert(first)
+    }
+    let failures = c.failures.get_cloned(first) ?? 0
+    if failures >= MAX_FAILURES { return .Unread }
+    let read = own_formula(names, version, shared.formula(), cell)
+    if read is .Unread { c.failures.insert(first, failures + 1) }
+    read
+}

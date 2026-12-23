@@ -1,0 +1,245 @@
+/// Filters, sorting, and tables of an .xlsb.
+namespace sheet_older
+
+/// The filter of a sheet or a table, and how it was sorted.
+struct FilterReader {
+    area: Option<sheet_model.Area> = .None
+    columns: Vec<FilterColumn> = []
+    sorting: Sorting = Sorting {}
+}
+
+/// The elements of a filter and of sorting. A sheet has the sorting inside of its filter.
+struct FilterParts { filter: Option<Element> = .None, sorting: Option<Element> = .None }
+
+/// Sets what the last column shows.
+fn FilterReader.set(mut f: FilterReader, move filter: Filter) { if !f.columns.is_empty() { f.columns[f.columns.len() - 1].filter = .Some(filter) } }
+
+/// Takes the filter of the last column out, to add to it.
+fn FilterReader.take(mut f: FilterReader) -> Option<Filter> {
+    if f.columns.is_empty() { return .None }
+    std.mem.take(mut f.columns[f.columns.len() - 1].filter)
+}
+
+fn FilterReader.add_text(mut f: FilterReader, move text: str) {
+    let .Some(filter) = f.take() else { return }
+    match move filter {
+        .Values { blanks, texts, dates } => {
+            texts.push(text)
+            f.set(.Values { blanks, texts, dates })
+        }
+        other => f.set(other)
+    }
+}
+
+fn FilterReader.add_date(mut f: FilterReader, move date: DateGroup) {
+    let .Some(filter) = f.take() else { return }
+    match move filter {
+        .Values { blanks, texts, dates } => {
+            dates.push(date)
+            f.set(.Values { blanks, texts, dates })
+        }
+        other => f.set(other)
+    }
+}
+
+fn FilterReader.add_test(mut f: FilterReader, move own: FilterTest) {
+    let .Some(filter) = f.take() else { return }
+    match move filter {
+        .Tests { joins, tests } => {
+            tests.push(own)
+            f.set(.Tests { joins, tests })
+        }
+        other => f.set(other)
+    }
+}
+
+fn icon_of(number: u32) -> Option<u32> { if number == NO_NUMBER { .None } else { .Some(number) } }
+
+/// Reads a record when it is about a filter or sorting.
+fn FilterReader.read(mut f: FilterReader, record: Record) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        161 => { f.area = .Some(read_area(mut r)?) }
+        163 => {
+            let index = r.u32()?
+            f.columns.push(FilterColumn { index, hides_button: r.u16()? & 3 != 0 })
+        }
+        165 => f.set(.Values { blanks: r.u32()? != 0, texts: [], dates: [] })
+        167 => f.add_text(counted_text(mut r)?)
+        168 => {
+            let change = r.u32()?
+            f.set(.Known { change, of: if r.u32()? != 0 { .Fill } else { .Font } })
+        }
+        169 => {
+            let set = r.u32()?
+            f.set(.Icon { set, icon: icon_of(r.u32()?) })
+        }
+        170 => {
+            let flags = r.u8()?
+            let count = r.f64()?
+            f.set(.Top { is_top: flags & 1 != 0, is_percent: flags & 2 != 0, count: std.num.clamp(count, 1.0, 500.0).to_u16() })
+        }
+        171 => f.set(.Changing(r.u32()?))
+        172 => f.set(.Tests { joins: r.u32()? != 0, tests: [] })
+        174 => {
+            let kind = r.u8()?
+            let operator = r.u8()?
+            let value = ByteReader.new(r.take(8)?)
+            let own_test = match kind {
+                4 => FilterTest { operator, value: sheet_parts.format_number(value.f64()?) }
+                6 => FilterTest { operator, value: counted_text(mut r)? }
+                8 => FilterTest { operator, value: if value.u8()? == 0 { "0" } else { "1" } }
+                // Cells without a value, and those with any.
+                0x0C => FilterTest { operator: 2, value: "" }
+                0x0E => FilterTest { operator: 5, value: " " }
+                _ => return .None
+            }
+            f.add_test(own_test)
+        }
+        175 => {
+            let year = r.u16()?
+            let month = r.u16()?
+            let day = (r.u32()? & 0xFFFF).to_u16()
+            let hour = r.u16()?
+            let minute = r.u16()?
+            let second = r.u16()?
+            r.skip(6)?
+            f.add_date(DateGroup { parts: [year, month, day, hour, minute, second], count: r.len32()? + 1 })
+        }
+        530 => {
+            let flags = r.u16()?
+            f.sorting = Sorting { area: .Some(read_area(mut r)?), by_column: flags & 1 != 0, minds_case: flags & 2 != 0 }
+        }
+        532 => {
+            let flags = r.u16()?
+            let area = read_area(mut r)?
+            let first = r.u32()?
+            let second = r.u32()?
+            let look: Option<SortLook> = match flags >> 1 & 15 {
+                1 => .Some(.Color { change: first, of: .Fill })
+                2 => .Some(.Color { change: first, of: .Font })
+                3 => .Some(.Icon { set: first, icon: icon_of(second) })
+                _ => .None
+            }
+            f.sorting.keys.push(SortKey { area, is_descending: flags & 1 != 0, list: some_text(mut r)?, look })
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+@derive(Copy, Eq)
+enum FilterOwner { Sheet, Table }
+
+fn FilterReader.build(mut f: FilterReader, owner: FilterOwner, mut looks: Looks) -> FilterParts {
+    let sorting = f.sorting.element()
+    let .Some(area) = f.area else { return FilterParts { sorting } }
+    let columns = std.mem.take(mut f.columns)
+    if owner == .Table { return FilterParts { filter: .Some(auto_filter(area, columns, .None, mut looks)), sorting } }
+    FilterParts { filter: .Some(auto_filter(area, columns, sorting, mut looks)) }
+}
+
+struct NumberedTable { number: u32, name: str }
+
+/// A name that people see, or else the one that was there first.
+fn shown_name(mut r: ByteReader) -> Option<str> {
+    let name = maybe_text(mut r)?
+    let shown = maybe_text(mut r)?
+    if shown is .Some(own) { .Some(own.clone()) } else { name }
+}
+
+/// The number and the name of a table, from its first record.
+fn read_table_name(mut r: ByteReader) -> Option<NumberedTable> {
+    r.skip(20)?
+    let number = r.u32()?
+    r.skip(40)?
+    .Some(NumberedTable { number, name: shown_name(mut r)? })
+}
+
+/// The name of a column, from its first record.
+fn read_column_name(mut r: ByteReader) -> Option<str> {
+    r.skip(24)?
+    shown_name(mut r)
+}
+
+/// Reads the part of a table. None when it is not an ordinary one or is damaged.
+fn read_table(part: [u8], links: NameLinks, mut looks: Looks) -> Option<Table> {
+    let started: Option<Table> = .None
+    let filters = FilterReader {}
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) {
+        if record.kind == 343 {
+            started = .Some(start_table(record)?)
+            break
+        }
+        // Everything else belongs to a table.
+        return .None
+    }
+    let table = move started?
+    while next_record(part, mut at) is .Some(record) {
+        let r = record.reader()
+        match record.kind {
+            343 => { table = start_table(record)? }
+            347 => table.columns.push(read_column(mut r)?)
+            // A formula that all cells of the column have, and the one below them.
+            351 | 352 => {
+                if table.columns.is_empty() { return .None }
+                let text = read_column_formula(mut r, links)
+                let last = table.columns.len() - 1
+                if record.kind == 351 { table.columns[last].formula = text } else { table.columns[last].total_formula = text }
+            }
+            513 => {
+                let flags = r.u16()?
+                for i in 0..4u16 { table.parts[i.to_u64()] = flags >> i & 1 != 0 }
+                table.style = maybe_text(mut r)?
+            }
+            _ => { let _ = filters.read(record) }
+        }
+    }
+    for i in 0..table.columns.len() {
+        // A formula of its own that can't be read stays in the cell.
+        if table.columns[i].total == 9 && table.columns[i].total_formula.is_none() { table.columns[i].total = 0 }
+    }
+    let built = filters.build(.Table, mut looks)
+    table.filter = std.mem.take(mut built.filter)
+    table.sorting = std.mem.take(mut built.sorting)
+    .Some(table)
+}
+
+fn read_column_formula(mut r: ByteReader, links: NameLinks) -> Option<str> {
+    r.skip(1)?
+    let place = read_formula(mut r)?
+    formula_text(links, .Xlsb, place.tokens(r.data), CellAt {}, .Marked)
+}
+
+fn start_table(record: Record) -> Option<Table> {
+    let r = record.reader()
+    let area = read_area(mut r)?
+    r.skip(8)?
+    let has_header = r.u32()? != 0
+    let has_totals = r.u32()? != 0
+    // A single cell that is connected to an XML file.
+    if r.u32()? & 2 != 0 { return .None }
+    let looks = named_changes(mut r, ["headerRowDxfId", "dataDxfId", "totalsRowDxfId", "tableBorderDxfId", "headerRowBorderDxfId", "totalsRowBorderDxfId"])?
+    r.skip(4)?
+    let name = shown_name(mut r)?
+    .Some(Table { name, comment: some_text(mut r)?, area, has_header, has_totals, looks })
+}
+
+fn read_column(mut r: ByteReader) -> Option<Column> {
+    r.skip(4)?
+    let total = r.u32()?
+    let looks = named_changes(mut r, ["headerRowDxfId", "dataDxfId", "totalsRowDxfId"])?
+    r.skip(4)?
+    let name = shown_name(mut r)?
+    .Some(Column { name, total, total_text: some_text(mut r)?, looks })
+}
+
+fn named_changes(mut r: ByteReader, names: [str]) -> Option<Vec<NamedChange>> {
+    let looks: Vec<NamedChange> = []
+    for i in 0..names.len {
+        let change = r.u32()?
+        if change != NO_NUMBER { looks.push(NamedChange { name: names[i].clone(), change }) }
+    }
+    .Some(looks)
+}

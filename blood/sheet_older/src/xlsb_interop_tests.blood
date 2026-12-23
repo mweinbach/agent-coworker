@@ -1,0 +1,137 @@
+/// Whole workbooks, compared with those that Rust makes. See `crates/cowork-office/src/blood_interop/sheet_older.rs`.
+namespace sheet_older
+
+fn base64_of(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? }
+
+fn hex_of(bytes: [u8]) -> str fails { std.Malformed } {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len {
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.to_str()?
+}
+
+/// What differs between the parts of a new workbook and those that Rust made.
+fn parts_difference(file: [u8], parts: std.json.Value) -> str fails { office_files.Error, std.NotFound, std.Malformed } {
+    let package = office_files.Package.open(file.to_vec(), .Sheet)?
+    let names = package.names()
+    let report = ""
+    let wanted: std.Set<str> = std.Set.new()
+    for i in 0..parts.len() {
+        let name = "${parts.at(i)?.at(0)?.as_str() ?? ""}"
+        let _ = wanted.insert(name.clone())
+        if !names.contains(name) {
+            report.push("$name is missing\n")
+            continue
+        }
+        let made = office_files.decode_text(package.read(name)?) catch { office_files.Error { .. } => hex_of(package.read(name)?)? }
+        let text = "${parts.at(i)?.at(1)?.as_str() ?? ""}"
+        let difference = office_fixtures.difference(made, text)
+        if difference != "" { report.push("$name: $difference\n") }
+    }
+    for name in names { if !wanted.contains(name) && name != "xl/vbaProject.bin" { report.push("$name should not be there\n") } }
+    report
+}
+
+test "binary workbooks become the same workbooks as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}workbooks.json")?
+        let report = ""
+        for i in 0..all.len() {
+            let entry = all.at(i)?
+            let file = if i == 0 { office_fixtures.bytes("macros.xlsb")? } else { base64_of("${entry.at(0)?.as_str() ?? ""}")? }
+            let keeps_macros = entry.at(1)?.as_bool() ?? false
+            let made = convert_xlsb(file, keeps_macros, office_files.Progress.new()) catch {
+                Error { message } => {
+                    report.push("$i: $message\n")
+                    continue
+                }
+            }
+            let notes = std.json.encode(made.notes)
+            if made.has_macros != (entry.at(2)?.as_bool() ?? false) { report.push("$i: macros\n") }
+            let difference = office_fixtures.difference(notes, entry.at(3)?.encode())
+            if difference != "" { report.push("$i notes: $difference\n") }
+            let parts = parts_difference(made.bytes, entry.at(4)?)?
+            if parts != "" { report.push("== $i\n$parts") }
+        }
+        assert report == ""
+    }
+}
+
+/// Damages one binary part as Rust does.
+fn damage(mut n: Noise, mut content: Vec<u8>) {
+    let length = content.len()
+    match n.pick(5) {
+        0 => content.truncate(n.pick(length))
+        1 => {
+            let at = n.pick(length - 4)
+            for i in 0..4 { content[at + i] = 255 }
+        }
+        2 => {
+            let at = n.pick(length)
+            let end = std.num.min(at + n.pick(200), length)
+            let changed = content[0..end].to_vec()
+            for i in at..length { changed.push(content[i]) }
+            let _ = std.mem.replace(mut content, changed)
+        }
+        _ => {
+            for _ in 0..n.pick(6) + 1 {
+                let at = n.pick(length)
+                content[at] = n.pick(256).to_u8()
+            }
+        }
+    }
+}
+
+/// A checksum of a new workbook and its notes.
+fn sum_of(made: Converted) -> str fails { office_files.Error } {
+    let all = std.bytes.Bytes.new()
+    for i in 0..made.notes.len() { all.push_str(made.notes[i]) }
+    let package = office_files.Package.open(made.bytes.clone(), .Sheet)?
+    let names = package.names()
+    names.sort()
+    for name in names {
+        all.push_str(name)
+        all.push_bytes(package.read(name)?)
+    }
+    std.json.encode("${office_files.sha256_hex(all)[0..12]}")
+}
+
+/// A workbook of the fixtures with damage.
+fn damaged_file(whole: [u8], seed: u64) -> Vec<u8> fails { office_files.Error } {
+    let noise = Noise { state: seed * 48271 + 11 }
+    let package = office_files.Package.open(whole.to_vec(), .Sheet)?
+    let binary: Vec<str> = []
+    for name in package.names() { if name.ends_with(".bin") && !name.contains("vbaProject") { binary.push(name.clone()) } }
+    binary.sort()
+    for _ in 0..noise.pick(2) + 1 {
+        let part = binary[noise.pick(binary.len())].clone()
+        let content = package.read(part)?
+        if content.len() > 4 {
+            damage(mut noise, mut content)
+            package.set(part, content)
+        }
+    }
+    package.save()?
+}
+
+test "damaged workbooks become the same as in Rust" {
+    provide { std.sys.Host } {
+        let whole: Vec<Vec<u8>> = [office_fixtures.bytes("macros.xlsb")?]
+        let all = office_fixtures.json("${INTEROP}workbooks.json")?
+        for i in 1..all.len() { whole.push(base64_of("${all.at(i)?.at(0)?.as_str() ?? ""}")?) }
+        let sums = office_fixtures.json("${INTEROP}damaged.json")?
+        assert sums.len() > 500
+        let report = ""
+        for i in 0..sums.len() {
+            let outcome = try { sum_of(convert_xlsb(damaged_file(whole[i % whole.len()], i)?, true, office_files.Progress.new())?)? } catch {
+                Error { message } => std.json.encode(message)
+                office_files.Error { message } => message
+            }
+            if outcome != sums.at(i)?.encode() { report.push("$i: $outcome, not ${sums.at(i)?.encode()}\n") }
+        }
+        assert report == ""
+    }
+}

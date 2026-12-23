@@ -1,0 +1,273 @@
+/// Conditional formats and data validation of an .xlsb.
+namespace sheet_older
+
+/// The numbers that newer kinds of icons start from.
+const NEWER_ICONS: u32 = 17
+/// The areas that all bars of a sheet may have together, as each says its own.
+const MAX_BAR_AREAS: u64 = 1048576
+
+/// A rule while its records are read.
+struct OpenRule {
+    rule: Rule = Rule {}
+    /// Three for colors, four for a bar, and six for icons.
+    kind: u32 = 0
+    marks: Vec<Mark> = []
+    colors: Vec<Color> = []
+    lengths: BarLengths = BarLengths { shortest: 0, longest: 0 }
+    look: IconLook = IconLook { shows_value: false }
+    set: u32 = 0
+    /// What Excel 2010 and later add to a bar.
+    bar: Option<BarLook> = .None
+}
+
+struct RuleGroup { areas: Vec<sheet_model.Area>, rules: Vec<Rule> = [] }
+
+struct RuleReader {
+    /// Where the changes start that newer versions have in a list of their own.
+    newer_changes: u64 = 0
+    groups: Vec<RuleGroup> = []
+    /// The rule that is read now, if there is one.
+    open: OpenRule = OpenRule {}
+    is_open: bool = false
+    validations: Vec<Validation> = []
+    /// Newer looks of bars, with their ranges.
+    bars: Vec<SheetBar> = []
+    bar_areas: u64 = 0
+    unread: u64 = 0
+    has_other_icons: bool = false
+}
+
+/// The text of a formula of the last group.
+fn RuleReader.text(s: RuleReader, links: NameLinks, tokens: Tokens) -> Option<str> {
+    let cell = if s.groups.is_empty() { CellAt {} } else { first_cell(s.groups[s.groups.len() - 1].areas) }
+    formula_text(links, .Xlsb, tokens, cell, .Marked)
+}
+
+/// The text of the formula that comes next in a record.
+fn RuleReader.next_text(s: RuleReader, links: NameLinks, mut r: ByteReader) -> Option<str> {
+    let place = read_formula(mut r)?
+    s.text(links, place.tokens(r.data))
+}
+
+/// Reads a record when it is about rules.
+fn RuleReader.read(mut s: RuleReader, record: Record, links: NameLinks) -> Option<()> {
+    let r = record.reader()
+    let is_newer = record.kind >= 1024
+    match record.kind {
+        461 => {
+            r.skip(8)?
+            s.groups.push(RuleGroup { areas: read_areas(mut r)? })
+        }
+        1046 => {
+            let newer = read_newer(mut r)?
+            s.groups.push(RuleGroup { areas: std.mem.take(mut newer.areas) })
+        }
+        463 | 1048 => {
+            let open = s.read_rule(mut r, links, is_newer)
+            s.is_open = open.is_some()
+            if move open is .Some(own) { s.open = own } else { s.unread += 1 }
+        }
+        464 | 1049 => s.close()
+        471 | 1050 => {
+            let mark = s.read_mark(mut r, links, is_newer)?
+            if s.is_open { s.open.marks.push(mark) }
+        }
+        465 | 1052 | 467 | 1051 | 564 | 1055 => {
+            // In front of what newer versions have.
+            if is_newer { r.skip(4)? }
+            if s.is_open { s.open.read_part(record.kind, mut r)? }
+        }
+        1146 => {
+            r.skip(4)?
+            let id = read_rule_id(mut r)?
+            if s.is_open { s.open.rule.id = .Some(id) }
+        }
+        64 | 1053 => {
+            if read_validation(mut r, links, is_newer) is .Some(own) { s.validations.push(own) } else { s.unread += 1 }
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// Reads what icons, bars and colors have for themselves.
+fn OpenRule.read_part(mut open: OpenRule, kind: u16, mut r: ByteReader) -> Option<()> {
+    if kind == 564 || kind == 1055 {
+        open.colors.push(Color.read(mut r)?)
+        return .Some(())
+    }
+    if kind == 465 || kind == 1052 {
+        let set = r.u32()?
+        let flags = r.u16()?
+        open.set = set
+        open.look = IconLook { shows_value: flags & 2 == 0, is_reversed: flags & 4 != 0 }
+        return .Some(())
+    }
+    let shortest = r.u8()?
+    open.lengths = BarLengths { shortest, longest: r.u8()? }
+    open.look.shows_value = r.u8()? != 0
+    if kind == 1051 {
+        let direction = r.u8()?
+        let axis = r.u8()?
+        open.bar = .Some(BarLook.new(direction, axis, r.u8()?))
+    }
+    .Some(())
+}
+
+fn RuleReader.read_rule(s: RuleReader, mut r: ByteReader, links: NameLinks, is_newer: bool) -> Option<OpenRule> {
+    let newer = if is_newer { read_newer(mut r)? } else { Newer {} }
+    let kind = r.u32()?
+    let template = r.u32()?
+    let change = r.u32()?
+    let priority = r.i32()?
+    let parameter = r.u32()?
+    r.skip(8)?
+    let flags = r.u16()?.to_u32()
+    let sizes: [u32; 3] = [r.u32()?, r.u32()?, r.u32()?]
+    let id: Option<str> = .None
+    if is_newer {
+        r.skip(4)?
+        id = .Some(read_rule_id(mut r)?)
+        r.skip(4)?
+    }
+    let text = maybe_text(mut r)?
+    let formulas: Vec<str> = []
+    for i in 0..newer.formulas.len() { formulas.push(s.text(links, newer.formulas[i].tokens(r.data))?) }
+    if !is_newer { for size in sizes { if size > 0 { formulas.push(s.next_text(links, mut r)?) } } }
+    let has_look = kind != 3 && kind != 4 && kind != 6 && change != NO_NUMBER
+    let base = if is_newer { s.newer_changes } else { 0 }
+    let own_change: Option<u64> = if has_look { .Some(base + change.to_u64()) } else { .None }
+    .Some(OpenRule {
+        rule: Rule {
+            // The kind decides, whatever the template says.
+            template: match kind {
+                1 => 0
+                3 => 2
+                4 => 3
+                5 => 5
+                6 => 4
+                _ => if template == 0 { 1 } else { template }
+            }
+            operator: parameter
+            priority
+            stops: has_bit(flags, 1)
+            parameter
+            is_top: !has_bit(flags, 3)
+            is_percent: has_bit(flags, 4)
+            formulas
+            text
+            change: own_change
+            // Only bars have more to say in a place of its own.
+            id: if kind == 4 { id } else { .None }
+        }
+        kind
+    })
+}
+
+fn RuleReader.read_mark(s: RuleReader, mut r: ByteReader, links: NameLinks, is_newer: bool) -> Option<Mark> {
+    let newer = if is_newer { read_newer(mut r)? } else { Newer {} }
+    let kind = r.u32()?
+    let number = r.f64()?
+    r.skip(4)?
+    let includes_equal = r.u32()? != 0
+    let size = r.u32()?
+    let formula: Option<str> = .None
+    if !newer.formulas.is_empty() {
+        formula = .Some(s.text(links, newer.formulas[0].tokens(r.data))?)
+    } else if size > 0 && !is_newer {
+        formula = .Some(s.next_text(links, mut r)?)
+    }
+    // The lowest and the highest value need none.
+    if kind == 2 || kind == 3 || kind == 8 || kind == 9 { formula = .None }
+    .Some(Mark { kind, number: if std.f64.is_finite(number) { number } else { 0.0 }, formula, includes_equal })
+}
+
+/// Ends a rule, which has all of its parts now.
+fn RuleReader.close(mut s: RuleReader) {
+    if !s.is_open { return }
+    s.is_open = false
+    let open = std.mem.replace(mut s.open, OpenRule {})
+    if s.groups.is_empty() { return }
+    let last = s.groups.len() - 1
+    let visual: Option<Element> = .None
+    if open.kind == 3 && open.marks.len() >= 2 && open.marks.len() == open.colors.len() { visual = .Some(color_scale(open.marks, open.colors)) }
+    if open.kind == 4 && open.marks.len() == 2 {
+        if std.mem.take(mut open.bar) is .Some(bar) {
+            // It can add to a rule of the older kind, or be all there is.
+            let is_whole = open.rule.priority >= 0
+            let count = s.groups[last].areas.len()
+            if open.rule.id is .Some(id) { bar.id = id.clone() }
+            bar.finish(BarParts { marks: std.mem.take(mut open.marks), lengths: open.lengths, shows_value: open.look.shows_value, colors: std.mem.take(mut open.colors), has_own_color: is_whole })
+            visual = bar.usual()
+            s.bar_areas += count
+            if s.bar_areas <= MAX_BAR_AREAS { s.bars.push(SheetBar { areas: s.groups[last].areas.clone(), look: bar }) } else { s.unread += 1 }
+            if !is_whole { return }
+        } else if !open.colors.is_empty() {
+            visual = .Some(data_bar(open.marks, open.colors[0], open.lengths, open.look.shows_value))
+        }
+    }
+    if open.kind == 6 {
+        let set = open.set
+        if set >= NEWER_ICONS {
+            s.has_other_icons = true
+            set = spare_icons(open.marks.len())
+        }
+        visual = icon_set(set, open.marks, open.look)
+    }
+    open.rule.visual = visual
+    s.groups[last].rules.push(open.rule)
+}
+
+fn read_validation(mut r: ByteReader, links: NameLinks, is_newer: bool) -> Option<Validation> {
+    let newer = if is_newer { read_newer(mut r)? } else { Newer {} }
+    let flags = r.u32()?
+    let areas = if is_newer { std.mem.take(mut newer.areas) } else { read_areas(mut r)? }
+    let texts: Vec<str> = []
+    for _ in 0..4u64 { texts.push(maybe_text(mut r)? ?? "") }
+    let cell = first_cell(areas)
+    if !is_newer { for _ in 0..2u64 { newer.formulas.push(read_formula(mut r)?) } }
+    let formulas: Vec<str> = []
+    for i in 0..newer.formulas.len() {
+        if newer.formulas[i].size > 0 { formulas.push(formula_text(links, .Xlsb, newer.formulas[i].tokens(r.data), cell, .Marked)?) }
+    }
+    .Some(Validation {
+        // Newer versions have flags where the others have none.
+        flags: flags & 0xFFFFFF
+        error_title: texts[0].clone()
+        error: texts[1].clone()
+        prompt_title: texts[2].clone()
+        prompt: texts[3].clone()
+        formulas
+        areas
+    })
+}
+
+/// Adds everything to the sheet, and gives what goes to its extensions.
+fn RuleReader.write(s: RuleReader, mut sheet: Sheet, mut book: Book) -> Option<Element> {
+    for i in 0..s.groups.len() {
+        let rules: Vec<Rule> = []
+        for k in 0..s.groups[i].rules.len() { if s.groups[i].rules[k].is_whole() { rules.push(s.groups[i].rules[k].clone()) } }
+        if conditional_formats(s.groups[i].areas, rules) is .Some(formats) { sheet.add(formats) }
+    }
+    let list = Element.new("dataValidations")
+    for i in 0..s.validations.len() { if !s.validations[i].areas.is_empty() { list.push(s.validations[i].element()) } }
+    sheet.add_list(list, true)
+    if s.has_other_icons { book.note("Some icons in cells are now other ones, because an ordinary workbook of this kind does not have them.") }
+    if s.unread > 0 { book.note("Some rules for cells could not be read and are left out.") }
+    bar_extension(s.bars)
+}
+
+/// An identifier, as text in braces.
+fn read_rule_id(mut r: ByteReader) -> Option<str> {
+    let b = r.take(16)?
+    // The first three numbers have their lowest byte first.
+    let order: [u8; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_str("-") }
+        out.push_hex(b[order[i].to_u64()].to_u64(), 2, .Upper)
+    }
+    out.push_str("}")
+    .Some(out.into_str_lossy())
+}

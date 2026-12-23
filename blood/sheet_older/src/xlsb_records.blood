@@ -1,0 +1,143 @@
+/// The records of a binary part of an .xlsb, and the values that many of them have.
+namespace sheet_older
+
+/// Ranges that one record may have.
+const MAX_AREAS: u64 = 65536
+
+/// The `u32` that stands for nothing.
+const NO_NUMBER: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+struct Record {
+    kind: u16
+    data: [u8]
+    /// Where the data starts in the part.
+    start: u64
+}
+
+fn Record.reader(r: Record) -> ByteReader { ByteReader.new(r.data) }
+
+fn byte_at(part: [u8], mut at: u64) -> Option<u8> {
+    if at >= part.len { return .None }
+    at += 1
+    .Some(part[at - 1])
+}
+
+/// The record at this place, which moves behind it. None at the end, and for a record that is cut off.
+fn next_record(part: [u8], mut at: u64) -> Option<Record> {
+    let kind = byte_at(part, mut at)?.to_u16()
+    if kind & 0x80 != 0 { kind = kind & 0x7F | (byte_at(part, mut at)? & 0x7F).to_u16() << 7 }
+    // Seven bits of the size in each byte, and whether there is another one.
+    let size: u64 = 0
+    for i in 0..4u64 {
+        let own = byte_at(part, mut at)?
+        size |= (own & 0x7F).to_u64() << (7 * i)
+        if own & 0x80 == 0 { break }
+    }
+    if size > part.len - at { return .None }
+    let start = at
+    at += size
+    .Some(Record { kind, data: part[start..at], start })
+}
+
+/// Text with its length in front.
+fn counted_text(mut r: ByteReader) -> Option<str> {
+    let count = r.len32()?
+    r.wide(count)
+}
+
+/// Text that can be missing, which is not the same as empty. None when it is cut off.
+fn maybe_text(mut r: ByteReader) -> Option<Option<str>> {
+    let ahead = r
+    if ahead.u32()? == NO_NUMBER {
+        r.skip(4)?
+        let missing: Option<str> = .None
+        return .Some(missing)
+    }
+    .Some(.Some(counted_text(mut r)?))
+}
+
+/// Text that is missing or empty, or has something in it.
+fn some_text(mut r: ByteReader) -> Option<Option<str>> {
+    let text = maybe_text(mut r)? ?? ""
+    let out: Option<str> = if text.is_empty() { .None } else { .Some(text) }
+    .Some(out)
+}
+
+fn read_area(mut r: ByteReader) -> Option<sheet_model.Area> {
+    let top = r.u32()?
+    let bottom = r.u32()?
+    let left = r.u32()?
+    let right = r.u32()?
+    if top > bottom || left > right || bottom >= sheet_model.MAX_ROWS || right >= sheet_model.MAX_COLS { return .None }
+    .Some(sheet_model.Area { top, left, bottom, right })
+}
+
+/// The areas that are inside a sheet.
+fn read_areas(mut r: ByteReader) -> Option<Vec<sheet_model.Area>> {
+    let count = r.len32()?
+    let own = ByteReader.new(r.take(16 * count)?)
+    let areas: Vec<sheet_model.Area> = []
+    for i in 0..std.num.min(count, MAX_AREAS) {
+        own.at = 16 * i
+        if read_area(mut own) is .Some(area) { areas.push(area) }
+    }
+    .Some(areas)
+}
+
+/// Where the tokens of a formula are, and the values that belong to them.
+@derive(Copy)
+struct FormulaPlace { at: u64, size: u64, more_at: u64, more: u64 }
+
+/// The formula in the data that its place was read from.
+fn FormulaPlace.tokens(p: FormulaPlace, data: [u8]) -> Tokens { Tokens { tokens: data[p.at..p.at + p.size], extra: data[p.more_at..p.more_at + p.more] } }
+
+fn read_formula(mut r: ByteReader) -> Option<FormulaPlace> {
+    let size = r.len32()?
+    let at = r.at
+    r.skip(size)?
+    let more = r.len32()?
+    let more_at = r.at
+    r.skip(more)?
+    .Some(FormulaPlace { at, size, more_at, more })
+}
+
+/// What stands in front of records that newer versions added.
+struct Newer {
+    areas: Vec<sheet_model.Area> = []
+    formulas: Vec<FormulaPlace> = []
+}
+
+fn read_newer(mut r: ByteReader) -> Option<Newer> {
+    let flags = r.u32()?
+    let own = Newer {}
+    if flags & 1 != 0 {
+        let count = r.len32()?
+        r.skip(20 * count)?
+    }
+    if flags & 2 != 0 {
+        for _ in 0..r.u32()? {
+            r.skip(4)?
+            let areas = read_areas(mut r)?
+            if own.areas.len() + areas.len() > MAX_AREAS { return .None }
+            for i in 0..areas.len() { own.areas.push(areas[i]) }
+        }
+    }
+    if flags & 4 != 0 {
+        for _ in 0..r.u32()? {
+            r.skip(4)?
+            let size = r.len32()?
+            let more = r.len32()?
+            let at = r.at
+            r.skip(size)?
+            r.skip(more)?
+            own.formulas.push(FormulaPlace { at, size, more_at: at + size, more })
+        }
+    }
+    // A connection, which nothing uses.
+    if flags & 8 != 0 { let _ = maybe_text(mut r)? }
+    .Some(own)
+}
+
+/// Whether a flag is set.
+fn has_bit(flags: u32, bit: u32) -> bool { flags >> bit & 1 != 0 }

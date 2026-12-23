@@ -1,0 +1,185 @@
+/// Filters and sorting, in the form that every new workbook has them.
+namespace sheet_older
+
+/// Year, month, day, hour, minute, and second, with how many of them count.
+@derive(Copy)
+pub struct DateGroup { pub parts: [u16; 6], pub count: u64 }
+
+/// A comparison by the number of its operator.
+pub struct FilterTest { pub operator: u8, pub value: str }
+
+/// What a color is of.
+@derive(Copy, Eq)
+pub enum Coloring { Fill, Font }
+
+pub enum Filter {
+    /// Only these values.
+    Values { blanks: bool, texts: Vec<str>, dates: Vec<DateGroup> },
+    /// One or two comparisons.
+    Tests { joins: bool, tests: Vec<FilterTest> },
+    Top { is_top: bool, is_percent: bool, count: u16 },
+    /// Values that depend on the day or on the other values.
+    Changing(u32),
+    Look { change: Change, of: Coloring },
+    /// A look that the styles have already.
+    Known { change: u32, of: Coloring },
+    Icon { set: u32, icon: Option<u32> },
+}
+
+pub struct FilterColumn { pub index: u32, pub hides_button: bool = false, pub filter: Option<Filter> = .None }
+
+const CHANGING: [str; 18] = [
+    "aboveAverage", "belowAverage", "tomorrow", "today", "yesterday", "nextWeek", "thisWeek", "lastWeek", "nextMonth", "thisMonth",
+    "lastMonth", "nextQuarter", "thisQuarter", "lastQuarter", "nextYear", "thisYear", "lastYear", "yearToDate",
+]
+
+fn changing_name(kind: u32) -> Option<str> {
+    if kind == 1 || kind == 2 { return .Some(CHANGING[(kind - 1).to_u64()].clone()) }
+    if kind >= 8 && kind <= 0x17 { return .Some(CHANGING[(kind - 6).to_u64()].clone()) }
+    if kind >= 0x18 && kind <= 0x1B { return .Some("Q${kind - 0x17}") }
+    if kind >= 0x1C && kind <= 0x27 { return .Some("M${kind - 0x1B}") }
+    .None
+}
+
+/// The sets of icons by the number that .xlsb files have for them.
+pub const ICON_SETS: [str; 20] = [
+    "3Arrows", "3ArrowsGray", "3Flags", "3TrafficLights1", "3TrafficLights2", "3Signs", "3Symbols", "3Symbols2", "4Arrows",
+    "4ArrowsGray", "4RedToBlack", "4Rating", "4TrafficLights", "5Arrows", "5ArrowsGray", "5Rating", "5Quarters", "3Stars",
+    "3Triangles", "5Boxes",
+]
+
+pub fn icon_set_name(set: u32) -> Option<str> { if set.to_u64() < ICON_SETS.len() { .Some(ICON_SETS[set.to_u64()].clone()) } else { .None } }
+
+/// The usual icons with as many parts, in place of ones that Excel 2007 does not have.
+pub fn spare_icons(parts: u64) -> u32 { if parts == 5 { 16 } else if parts == 4 { 12 } else { 3 } }
+
+fn FilterColumn.element(c: FilterColumn, mut looks: Looks) -> Option<Element> {
+    let e = Element.new("filterColumn").with("colId", c.index)
+    if c.hides_button { e.set("hiddenButton", "1") }
+    let filter: Option<Element> = if c.filter is .Some(filter) { filter.element(mut looks) } else { .None }
+    if filter.is_none() && !c.hides_button { return .None }
+    push_some(mut e, filter)
+    .Some(e)
+}
+
+const FILTER_OPERATORS: [str; 6] = ["lessThan", "equal", "lessThanOrEqual", "greaterThan", "notEqual", "greaterThanOrEqual"]
+const DATE_GROUPS: [str; 6] = ["year", "month", "day", "hour", "minute", "second"]
+
+fn Filter.element(f: Filter, mut looks: Looks) -> Option<Element> {
+    match f {
+        .Values { blanks, texts, dates } => {
+            let e = Element.new("filters")
+            if blanks { e.set("blank", "1") }
+            for i in 0..texts.len() { e.push(Element.new("filter").with("val", texts[i])) }
+            for i in 0..dates.len() { e.push(date_group(dates[i])) }
+            .Some(e)
+        }
+        .Tests { joins, tests } => {
+            let e = Element.new("customFilters")
+            if joins { e.set("and", "1") }
+            for i in 0..std.num.min(tests.len(), 2) {
+                let operator = tests[i].operator.to_u64()
+                if operator == 0 || operator > FILTER_OPERATORS.len() { return .None }
+                let item = Element.new("customFilter")
+                if operator != 2 { item.set("operator", FILTER_OPERATORS[operator - 1].clone()) }
+                e.push(item.with("val", tests[i].value))
+            }
+            if e.children.is_empty() { .None } else { .Some(e) }
+        }
+        .Top { is_top, is_percent, count } => {
+            let e = Element.new("top10")
+            if !is_top { e.set("top", "0") }
+            if is_percent { e.set("percent", "1") }
+            .Some(e.with("val", count))
+        }
+        .Changing(kind) => .Some(Element.new("dynamicFilter").with("type", changing_name(kind)?))
+        .Look { change, of } => .Some(color_filter(looks.add_change(change)?.to_u32(), of))
+        .Known { change, of } => .Some(color_filter(change, of))
+        .Icon { set, icon } => {
+            let e = Element.new("iconFilter").with("iconSet", icon_set_name(set)?)
+            if icon is .Some(icon) { e.set("iconId", "$icon") }
+            .Some(e)
+        }
+    }
+}
+
+fn date_group(date: DateGroup) -> Element {
+    let count = std.num.clamp(date.count, 1, 6)
+    let item = Element.new("dateGroupItem")
+    for i in 0..count { item.set(DATE_GROUPS[i], "${date.parts[i]}") }
+    item.with("dateTimeGrouping", DATE_GROUPS[count - 1])
+}
+
+fn color_filter(change: u32, of: Coloring) -> Element {
+    let e = Element.new("colorFilter").with("dxfId", change)
+    if of == .Font { e.set("cellColor", "0") }
+    e
+}
+
+/// What cells are sorted by, when it is not their value.
+@derive(Copy)
+pub enum SortLook {
+    /// The number of a look with the color.
+    Color { change: u32, of: Coloring },
+    Icon { set: u32, icon: Option<u32> },
+}
+
+pub struct SortKey {
+    pub area: sheet_model.Area
+    pub is_descending: bool = false
+    /// The texts whose order counts, instead of the alphabet.
+    pub list: Option<str> = .None
+    pub look: Option<SortLook> = .None
+}
+
+/// How rows or columns were sorted last.
+pub struct Sorting {
+    pub area: Option<sheet_model.Area> = .None
+    pub by_column: bool = false
+    pub minds_case: bool = false
+    pub keys: Vec<SortKey> = []
+}
+
+pub fn Sorting.element(s: Sorting) -> Option<Element> {
+    if s.keys.is_empty() { return .None }
+    let area = s.area?
+    let e = Element.new("sortState")
+    if s.by_column { e.set("columnSort", "1") }
+    if s.minds_case { e.set("caseSensitive", "1") }
+    e.set("ref", "$area")
+    for i in 0..std.num.min(s.keys.len(), 64) { e.push(s.keys[i].element()) }
+    .Some(e)
+}
+
+fn SortKey.element(key: SortKey) -> Element {
+    let e = Element.new("sortCondition")
+    if key.is_descending { e.set("descending", "1") }
+    if key.look is .Some(look) {
+        match look {
+            .Color { change, of } => {
+                e.set("sortBy", if of == .Fill { "cellColor" } else { "fontColor" })
+                e.set("dxfId", "$change")
+            }
+            .Icon { set, icon } => {
+                e.set("sortBy", "icon")
+                if icon_set_name(set) is .Some(name) { e.set("iconSet", name) }
+                if icon is .Some(icon) { e.set("iconId", "$icon") }
+            }
+        }
+    }
+    e.set("ref", "${key.area}")
+    if key.list is .Some(list) { e.set("customList", list.clone()) }
+    e
+}
+
+/// The filter of some cells. Each column counts once, and the first that has a number.
+pub fn auto_filter(area: sheet_model.Area, move columns: Vec<FilterColumn>, sorting: Option<Element>, mut looks: Looks) -> Element {
+    let e = Element.new("autoFilter").with("ref", area)
+    columns.sort_by() { (a: FilterColumn, b: FilterColumn) -> Ordering => a.index.cmp(b.index) }
+    for i in 0..columns.len() {
+        if i > 0 && columns[i].index == columns[i - 1].index { continue }
+        if columns[i].element(mut looks) is .Some(column) { e.push(column) }
+    }
+    push_some(mut e, sorting)
+    e
+}

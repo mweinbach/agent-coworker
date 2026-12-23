@@ -1,0 +1,155 @@
+/// The styles part of the new workbook: number formats, fonts, fills, borders, and what combines them.
+namespace sheet_older
+
+/// Parts that several formats can share.
+struct Pool { items: Vec<Element> = [], known: std.BTreeMap<str, u64> = std.BTreeMap.new() }
+
+fn Pool.add(mut p: Pool, move item: Element) -> u64 {
+    let text = item.to_xml()
+    if p.known.get_cloned(text) is .Some(place) { return place }
+    p.known.insert(move text, p.items.len())
+    p.items.push(item)
+    p.items.len() - 1
+}
+
+/// The styles part under construction. Lists that cells and other parts refer to by number keep the order of the old file.
+pub struct Looks {
+    /// Only those that the workbook defines itself.
+    pub numbers: std.BTreeMap<u32, str>
+    pub fonts: Vec<Element> = []
+    priv fills: Pool
+    priv borders: Pool
+    pub bases: Vec<Element> = []
+    pub cells: Vec<Element> = []
+    pub styles: Vec<Element> = []
+    pub changes: Vec<Element> = []
+    pub table_styles: Option<Element> = .None
+    /// The first 64 colors that formats name by number, when the workbook has its own.
+    pub palette: Vec<[u8; 3]> = []
+}
+
+pub fn Looks.new() -> Looks {
+    let looks = Looks { numbers: std.BTreeMap.new(), fills: Pool {}, borders: Pool {} }
+    // Excel expects these two first.
+    let _ = looks.add_fill(Fill { pattern: .Some(0) })
+    let _ = looks.add_fill(Fill { pattern: .Some(17) })
+    let _ = looks.add_border(Border {})
+    looks
+}
+
+pub fn Looks.add_fill(mut looks: Looks, fill: Fill) -> u64 { looks.fills.add(fill.element()) }
+
+pub fn Looks.add_border(mut looks: Looks, border: Border) -> u64 { looks.borders.add(border.element(false)) }
+
+/// Adds a change unless it changes nothing, and returns its number.
+pub fn Looks.add_change(mut looks: Looks, change: Change) -> Option<u64> {
+    if change.is_empty() || looks.changes.len() >= MAX_FORMATS { return .None }
+    looks.changes.push(change.element())
+    .Some(looks.changes.len() - 1)
+}
+
+/// An element with its own items, which are counted.
+fn counted_list(name: str, move items: Vec<Element>) -> Element {
+    let e = Element.new(name).with("count", items.len())
+    for item in move items { e.push(item) }
+    e
+}
+
+/// The root of the part.
+pub fn Looks.finish(move looks: Looks) -> Element {
+    let root = Element.new("styleSheet").with("xmlns", MAIN)
+    if !looks.numbers.is_empty() {
+        let list = Element.new("numFmts").with("count", looks.numbers.len())
+        looks.numbers.for_each() { id, code => list.push(NumberCode { id, code: code.clone() }.element()) }
+        root.push(list)
+    }
+    if looks.fonts.is_empty() { looks.fonts.push(Font { name: "Arial", size: 10.0 }.element(.Styles)) }
+    if looks.bases.is_empty() { looks.bases.push(Format { is_locked: true }.element()) }
+    if looks.cells.is_empty() { looks.cells.push(Format { is_locked: true, parent: .Some(0) }.element()) }
+    if looks.styles.is_empty() { looks.styles.push(Element.new("cellStyle").with("name", "Normal").with("xfId", "0").with("builtinId", "0")) }
+    root.push(counted_list("fonts", std.mem.take(mut looks.fonts)))
+    root.push(counted_list("fills", std.mem.take(mut looks.fills.items)))
+    root.push(counted_list("borders", std.mem.take(mut looks.borders.items)))
+    root.push(counted_list("cellStyleXfs", std.mem.take(mut looks.bases)))
+    root.push(counted_list("cellXfs", std.mem.take(mut looks.cells)))
+    root.push(counted_list("cellStyles", std.mem.take(mut looks.styles)))
+    root.push(counted_list("dxfs", std.mem.take(mut looks.changes)))
+    push_some(mut root, looks.table_styles)
+    if !looks.palette.is_empty() {
+        let colors = Element.new("indexedColors")
+        for i in 0..looks.palette.len() { colors.push(Element.new("rgbColor").with("rgb", "00${rgb_text(looks.palette[i])}")) }
+        root.push(Element.new("colors").with_child(colors))
+    }
+    root
+}
+
+const STYLE_NAMES: [str; 54] = [
+    "Normal", "RowLevel_", "ColLevel_", "Comma", "Currency", "Percent", "Comma [0]", "Currency [0]", "Hyperlink",
+    "Followed Hyperlink", "Note", "Warning Text", "", "", "", "Title", "Heading 1", "Heading 2", "Heading 3", "Heading 4",
+    "Input", "Output", "Calculation", "Check Cell", "Linked Cell", "Total", "Good", "Bad", "Neutral", "Accent1", "20% - Accent1",
+    "40% - Accent1", "60% - Accent1", "Accent2", "20% - Accent2", "40% - Accent2", "60% - Accent2", "Accent3", "20% - Accent3",
+    "40% - Accent3", "60% - Accent3", "Accent4", "20% - Accent4", "40% - Accent4", "60% - Accent4", "Accent5", "20% - Accent5",
+    "40% - Accent5", "60% - Accent5", "Accent6", "20% - Accent6", "40% - Accent6", "60% - Accent6", "Explanatory Text",
+]
+
+/// The names of the cell styles that Excel has built in, by their number.
+pub fn style_name(number: u8, level: u8) -> Option<str> {
+    if number.to_u64() >= STYLE_NAMES.len() { return .None }
+    let name = STYLE_NAMES[number.to_u64()].clone()
+    if name.is_empty() { return .None }
+    .Some(if number == 1 || number == 2 { "$name${level.to_u32() + 1}" } else { name })
+}
+
+/// The number and level of a style that Excel has built in.
+@derive(Copy)
+pub struct Builtin { pub number: u8, pub level: u8 = 0 }
+
+/// A cell style in the list of the styles part.
+pub struct NamedStyle {
+    pub name: str
+    pub base: u64
+    pub builtin: Option<Builtin> = .None
+    pub is_hidden: bool = false
+    pub is_custom: bool = false
+}
+
+pub fn NamedStyle.element(s: NamedStyle) -> Element {
+    let e = Element.new("cellStyle").with("name", s.name).with("xfId", s.base)
+    if s.builtin is .Some(builtin) {
+        e.set("builtinId", "${builtin.number}")
+        if builtin.number == 1 || builtin.number == 2 { e.set("iLevel", "${builtin.level}") }
+    }
+    if s.is_hidden { e.set("hidden", "1") }
+    if s.is_custom { e.set("customBuiltin", "1") }
+    e
+}
+
+const TABLE_PARTS: [str; 28] = [
+    "wholeTable", "headerRow", "totalRow", "firstColumn", "lastColumn", "firstRowStripe", "secondRowStripe", "firstColumnStripe",
+    "secondColumnStripe", "firstHeaderCell", "lastHeaderCell", "firstTotalCell", "lastTotalCell", "firstSubtotalColumn",
+    "secondSubtotalColumn", "thirdSubtotalColumn", "firstSubtotalRow", "secondSubtotalRow", "thirdSubtotalRow", "blankRow",
+    "firstColumnSubheading", "secondColumnSubheading", "thirdColumnSubheading", "firstRowSubheading", "secondRowSubheading",
+    "thirdRowSubheading", "pageFieldLabels", "pageFieldValues",
+]
+
+/// One part of a table style, such as its header. `change` is the number of its look, or `0xFFFFFFFF` if it has none.
+pub fn table_part(part: u32, size: u32, change: u32) -> Option<Element> {
+    if part.to_u64() >= TABLE_PARTS.len() { return .None }
+    let e = Element.new("tableStyleElement").with("type", TABLE_PARTS[part.to_u64()])
+    if part >= 5 && part <= 8 && size >= 2 && size <= 9 { e.set("size", "$size") }
+    if change != 0xFFFFFFFF { e.set("dxfId", "$change") }
+    .Some(e)
+}
+
+/// The list of the table styles, with the names of those that new tables and pivot tables get.
+pub fn table_styles(move styles: Vec<Element>, table: Option<str>, pivot: Option<str>) -> Option<Element> {
+    if styles.is_empty() && table.is_none() { return .None }
+    let list = Element.new("tableStyles").with("count", styles.len())
+    if table is .Some(name) && !name.is_empty() { list.set("defaultTableStyle", name.clone()) }
+    if pivot is .Some(name) && !name.is_empty() { list.set("defaultPivotStyle", name.clone()) }
+    for style in move styles {
+        let count = style.count()
+        list.push(style.with("count", count))
+    }
+    .Some(list)
+}

@@ -1,0 +1,24 @@
+namespace sheet_older
+
+test "reading past the end fails and takes nothing" {
+    let r = ByteReader.new([1u8, 0, 2])
+    assert r.u16() == .Some(1)
+    assert r.u16().is_none()
+    assert r.wide(std.u64.MAX).is_none()
+    assert r.take(std.u64.MAX).is_none()
+    assert r.u8() == .Some(2)
+    assert r.is_empty()
+    let one = ByteReader.new([1u8, 0xE9, 0])
+    assert one.text(1) == .Some("é")
+    let two = ByteReader.new([2u8, 0, 0, 'a', 'b'])
+    assert two.long_text() == .Some("ab")
+}
+
+test "packed numbers have four forms" {
+    assert packed_number(0x3FF00000) == 1.0
+    assert packed_number(0x3FF00001) == 0.01
+    assert packed_number(12_345 << 2 | 2) == 12_345.0
+    assert packed_number(12_345 << 2 | 3) == 123.45
+    assert packed_number(0xFFFFFFEE) == -5.0
+    assert signed16(0xFFFF) == -1 && signed16(0x8000) == -32768 && signed32(0x80000000) == -2147483648
+}

@@ -1,0 +1,141 @@
+namespace sheet_older
+
+test "rows become valid text in pieces" {
+    let cells = Cells {}
+    for row in 0..40000u32 {
+        cells.row(row, RowLook {})
+        cells.cell(0, 0, .Number(row.to_f64()), .None)
+        cells.cell(2, 3, .Text(" a<b"), .None)
+        // Cells that go back are left out.
+        cells.cell(1, 0, .Bool(true), .None)
+    }
+    assert "${cells.area() ?? sheet_model.Area {}}" == "A1:C40000"
+    let text = std.text.from_utf8(cells.finish("<a>", "</a>").unpack())?
+    assert text.starts_with("<a><row r=\"1\"><c r=\"A1\"><v>0</v></c><c r=\"C1\" s=\"3\" t=\"inlineStr\"><is><t xml:space=\"preserve\"> a&lt;b</t></is></c></row>")
+    assert text.ends_with("</row></a>")
+    assert text.split("<row ").len() == 40001
+}
+
+test "rows and cells outside of a sheet are left out" {
+    let cells = Cells {}
+    cells.cell(0, 0, .Number(1.0), .None)
+    cells.row(1048576, RowLook {})
+    cells.cell(0, 0, .Number(1.0), .None)
+    cells.row(4294967295, RowLook {})
+    cells.cell(4294967295, 0, .Number(1.0), .None)
+    assert cells.area().is_none()
+    cells.row(1048575, RowLook { height: .Some(12.5), level: 9, is_hidden: true, style: .Some(4) })
+    cells.cell(16384, 0, .Number(1.0), .None)
+    cells.cell(16383, 0, .Number(0.0 / 0.0), .None)
+    cells.cell(16383, 0, .Number(1.0), .None)
+    let text = std.text.from_utf8(cells.finish("", "").unpack())?
+    assert text == "<row r=\"1048576\" s=\"4\" customFormat=\"1\" ht=\"12.5\" outlineLevel=\"7\" hidden=\"1\"><c r=\"XFD1048576\"><v>0</v></c></row>"
+}
+
+test "numbers are written like Rust writes them" {
+    let shown = ""
+    for value in [0.0f64, -0.0, 5.0, -12.0, 0.1, 1e14, 1e15, 123456789012345680.0, 1e-7, 1.5e300, 1.0 / 3.0] {
+        let out = std.bytes.Bytes.new()
+        push_number(mut out, value)
+        shown.push("${out.to_str()?} ")
+    }
+    assert shown == "0 -0 5 -12 0.1 100000000000000 1000000000000000 1.2345678901234568E17 1E-7 1.5E300 0.3333333333333333 "
+}
+
+test "joined cells don't overlap" {
+    let areas: [sheet_model.Area] = [
+        sheet_model.Area.new(0, 0, 1, 1), sheet_model.Area.new(1, 1, 2, 2), sheet_model.Area.new(5, 5, 5, 5), sheet_model.Area.new(2, 0, 3, 1),
+        sheet_model.Area.new(0, 3, 9, 3), sheet_model.Area.new(4, 0, 4, 2), sheet_model.Area.new(4, 2, 4, 5), sheet_model.Area.new(9, 0, 1048576, 0),
+        sheet_model.Area.new(10, 0, 10, 16383), sheet_model.Area { top: 9, left: 9, bottom: 1, right: 1 },
+    ]
+    let shown = ""
+    for area in without_overlaps(areas) { shown.push("$area ") }
+    assert shown == "A1:B2 D1:D10 A3:B4 A5:C5 11:11 "
+}
+
+test "many joined cells take little time" {
+    let areas: Vec<sheet_model.Area> = []
+    for i in 0..60000u32 { areas.push(sheet_model.Area.new(i / 8192 * 2, i % 8192 * 2, i / 8192 * 2 + 1, i % 8192 * 2)) }
+    for i in 0..60000u32 { areas.push(sheet_model.Area.new(i, 0, i, 16383)) }
+    assert without_overlaps(areas).len() == 60000 + 60000 - 16
+}
+
+test "names that formulas can use" {
+    for name in ["Rate", "_a.b", "\\x", "Größe", "R2D2X1"] { assert is_name(name) }
+    for name in ["", "A1", "1a", "a b", "a-b", ".a"] { assert !is_name(name) }
+}
+
+test "new files are called like the old ones" {
+    assert new_path("/a.b/Plan.xls", 1, false) == "/a.b/Plan.xlsx"
+    assert new_path("Plan.XLSB", 2, true) == "Plan 2.xlsm"
+    assert new_path("Plan.ods", 1, false) == "Plan.xlsx"
+    assert new_path("Plan.xlt", 1, true) == "Plan.xltm"
+    assert new_path("Plan.xla", 1, true) == "Plan.xlam"
+    assert new_path("Plan.xlsx", 3, false) == "Plan converted 3.xlsx"
+    assert new_path("/a.b/Plan", 1, false) == "/a.b/Plan converted.xlsx"
+    assert has_old_name("a.XLSB") && !has_old_name("a.xlsx") && is_workbook("a.XLTM") && !is_workbook("a.xlsb")
+}
+
+/// A workbook with one sheet and macros that nobody can run.
+fn small_book() -> Converted fails { Error } {
+    let book = Book.new()
+    book.set_macros(.Found([1, 2, 3]), MacroUse { is_signed: false, is_kept: true })
+    let sheet = Sheet.new(.Cells)
+    sheet.cells.row(0, RowLook {})
+    sheet.cells.cell(0, 0, .Text("x"), .None)
+    book.add_sheet("A & B", .Hidden, sheet)
+    book.finish()?
+}
+
+test "a workbook takes the type of its name" {
+    let file = small_book()?
+    assert file.has_macros
+    for i in 0..KINDS.len() {
+        let name = "a.${KINDS[i].0}"
+        let fitted = fit_file_kind(file.bytes, name)?
+        let bytes = if fitted is .New(new) { new.clone() } else { file.bytes.clone() }
+        assert fit_file_kind(bytes, name)? is .Unchanged
+        let package = office_files.Package.open(bytes, .Sheet)?
+        assert package.type_of("xl/workbook.xml")? == .Some(KINDS[i].1.clone())
+        assert package.has("xl/vbaProject.bin") == can_hold_macros(name)
+        assert (project_part(package, "xl/workbook.xml")?).is_some() == can_hold_macros(name)
+        assert package.text("xl/workbook.xml")?.contains("name=\"A &amp; B\" sheetId=\"1\" state=\"hidden\"")
+    }
+    let refused = try { fit_file_kind(file.bytes, "a.xls")? }
+    assert refused.is_err()
+    let text = try { fit_file_kind("text", "a.xlsx")? }
+    assert text.is_err()
+}
+
+test "a workbook without sheets is refused" {
+    let book = Book.new()
+    let made = try { book.finish()? }
+    let message = match made { .Ok(_) => "", .Err(e) => e.message.clone() }
+    assert message == "The workbook has no sheets."
+}
+
+test "tables of the same name get names of their own" {
+    let book = Book.new()
+    let last = ""
+    for i in 0..400u32 { last = book.table_name(if i % 2 == 0 { "Same" } else { "a b" }) }
+    assert book.table_names.len() == 400 && last.len() < 200
+}
+
+test "links lead to addresses and files" {
+    let kinds: Vec<u8> = [0, 0, 0, 0, 1, 0, 0, 0]
+    kinds.push_bytes(FILE_LINK)
+    for b in [2u8, 0, 4, 0, 0, 0, 'a', '\\', 'b', 0] { kinds.push(b) }
+    for _ in 0..28u64 { kinds.push(0) }
+    let r = ByteReader.new(kinds)
+    let .Some(link) = Link.read(sheet_model.Area.cell(0, 0), mut r) else { fail error("no link") }
+    assert link.address == .Some("../../a/b") && link.place.is_none()
+    // Cut anywhere, it is no link.
+    for i in 0..kinds.len() {
+        let cut = ByteReader.new(kinds[..i])
+        assert Link.read(sheet_model.Area.cell(0, 0), mut cut).is_none()
+    }
+}
+
+test "elements with nothing inside have one tag" {
+    assert without_empty_pairs("<a x=\"></a>\"><b></b><c/><d>e</d><f> </f><g><h></h></g></a>") == "<a x=\"></a>\"><b/><c/><d>e</d><f> </f><g><h/></g></a>"
+}

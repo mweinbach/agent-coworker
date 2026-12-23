@@ -1,0 +1,542 @@
+/// One sheet of an .xlsb: its settings, and the order in which its parts are read.
+namespace sheet_older
+
+/// Records between two looks at whether the person has given up.
+const RECORDS_PER_LOOK: u64 = 1024
+
+/// Bytes that a sheet may have besides its cells, which is as much as any other part. Only parts with cells can be larger, and
+/// everything else about a sheet is kept in memory until the sheet is written.
+const MAX_SETTINGS: u64 = 64 << 20
+
+/// A part that a sheet names, with the element that does so.
+struct NamedPart { name: str, id: str }
+
+/// Everything about a sheet but its cells, rules, and filters.
+struct SheetReader {
+    own: Settings = Settings {}
+    ranges: Element = Element {}
+    ignored: Element = Element {}
+    objects: Element = Element {}
+    controls: Element = Element {}
+    parts: Vec<NamedPart> = []
+    tables: Vec<str> = []
+    /// Whether page breaks that come now are between columns.
+    is_across: bool = false
+}
+
+/// What the new workbook doesn't get, by the record that says it is there.
+fn left_out(kind: u16) -> Option<str> {
+    match kind {
+        423 => .Some("Views of sheets that people saved are left out.")
+        495 => .Some("Settings for combining ranges are left out.")
+        500 => .Some("The scenarios of sheets are left out. Their cells keep the values they have now.")
+        554 => .Some("Settings for publishing sheets as web pages are left out.")
+        _ => .None
+    }
+}
+
+/// A sheet that will be in the new workbook.
+struct ChosenSheet { name: str, visibility: Visibility, kind: SheetKind, part: str }
+
+/// The cells, and the bytes for them, that the workbook may still have.
+@derive(Copy)
+struct Room { cells: u64, text: u64 }
+
+/// Reads a sheet and adds it to the workbook. `looks` has the number of each cell format, which stays as it is.
+fn read_sheet(
+    chosen: ChosenSheet, globals: Globals, mut copier: Copier, looks: [u32], mut room: Room, progress: office_files.Progress, mut book: Book,
+) fails { office_files.Error } {
+    let content: Vec<u8> = if chosen.part != "" && copier.package.has(chosen.part) { copier.package.read(chosen.part)? } else { [] }
+    let links: Vec<office_files.Relation> = if chosen.part != "" { copier.package.relations(chosen.part)? } else { [] }
+    let sheet = Sheet.new(chosen.kind)
+    sheet.links.reserve(links)
+    let reader = SheetReader {}
+    let cells = SheetCells {}
+    let rules = RuleReader { newer_changes: globals.looks.changes }
+    let filters = FilterReader {}
+    let charts = CellCharts {}
+    let in_view = false
+    let settings: u64 = 0
+    let count: u64 = 0
+    let most = std.num.min(room.text, office_files.MAX_CELLS_PART)
+    let at: u64 = 0
+    while next_record(content, mut at) is .Some(record) {
+        if count % RECORDS_PER_LOOK == 0 { progress.add(0)? }
+        count += 1
+        if is_about_cells(record.kind) {
+            if !in_view { let _ = cells.read(content, record, globals, mut sheet.cells, mut room.cells) }
+            if sheet.cells.size() > most { fail office_files.Error { message: TOO_LARGE } }
+            continue
+        }
+        settings += record.data.len
+        if settings > MAX_SETTINGS { continue }
+        if left_out(record.kind) is .Some(lost) { book.note(lost) }
+        // A view that someone saved has settings of its own.
+        if record.kind == 423 { in_view = true }
+        if record.kind == 424 { in_view = false }
+        if in_view { continue }
+        let _ = reader.read(record, globals.links, links)
+        let _ = rules.read(record, globals.links)
+        let _ = filters.read(record)
+        charts.read(record, globals.links)
+    }
+    cells.finish(content, globals, mut sheet.cells)
+    room.text -= std.num.min(sheet.cells.size(), room.text)
+    if cells.is_cut { book.note("Only the first cells were read, because the workbook has too many.") }
+    if settings > MAX_SETTINGS { book.note("Some settings of the sheet \"${chosen.name}\" are left out, because it has too many.") }
+    book.unread += cells.common.unread
+    if charts.unread > 0 { book.note("Some small charts in cells could not be read and are left out.") }
+    let own = std.mem.replace(mut reader.own, Settings {})
+    if chosen.kind == .Chart {
+        own.write_chart(mut sheet, book)
+    } else {
+        own.write(mut sheet, looks, mut book)
+        let built = filters.build(.Sheet, mut book.looks)
+        push_part(mut sheet, built.filter)
+        push_part(mut sheet, built.sorting)
+        let more = Element.new("extLst")
+        push_some(mut more, rules.write(mut sheet, mut book))
+        push_some(mut more, chart_extension(std.mem.take(mut charts.groups)))
+        sheet.add_list(more, false)
+        read_sheet_tables(reader.tables, links, globals.links, mut copier, mut sheet, mut book)?
+    }
+    reader.write(links, globals, mut copier, mut sheet, mut book)?
+    book.add_sheet(chosen.name, chosen.visibility, sheet)
+}
+
+fn push_part(mut sheet: Sheet, part: Option<Element>) { if part is .Some(own) { sheet.add(own.clone()) } }
+
+fn read_sheet_tables(
+    ids: [str], links: [office_files.Relation], names: NameLinks, mut copier: Copier, mut sheet: Sheet, mut book: Book,
+) fails { office_files.Error } {
+    let tables: Vec<Table> = []
+    for i in 0..ids.len {
+        let .Some(link) = link_with_id(links, ids[i]) else { continue }
+        // A table belongs to one sheet, and is there once.
+        if link.is_external || !copier.package.has(link.path) || !copier.tables.insert(link.path.clone()) { continue }
+        let content = copier.package.read(link.path)?
+        if read_table(content, names, mut book.looks) is .Some(table) { tables.push(table) } else { book.note("Some tables could not be read. Their cells stay.") }
+    }
+    book.add_tables(mut sheet, tables)
+}
+
+fn SheetReader.read(mut s: SheetReader, record: Record, names: NameLinks, links: [office_files.Relation]) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        147 => s.read_properties(mut r)?
+        651 => {
+            r.skip(2)?
+            s.read_tab(mut r)?
+        }
+        137 => s.read_view(mut r)?
+        141 => {
+            let is_selected = r.u16()? & 1 != 0
+            let scale = r.u32()?
+            let e = Element.new("sheetView")
+            e.set_if("tabSelected", is_selected)
+            if scale >= 10 && scale <= 400 { e.set("zoomScale", "$scale") }
+            s.own.views.push(e)
+        }
+        151 => s.read_pane(mut r)?
+        152 => s.read_selection(mut r)?
+        485 => s.read_usual_sizes(mut r)?
+        60 => s.read_columns(mut r)?
+        176 => s.own.merges.push(read_area(mut r)?)
+        494 => s.read_link(mut r, links)?
+        476 | 477 | 478 | 479 | 652 | 392 | 394 | 396 => s.read_page(record.kind, mut r)?
+        535 | 678 | 669 | 536 | 680 => s.read_protection(record.kind, mut r)?
+        649 => s.read_ignored(mut r)?
+        550 => s.parts.push(NamedPart { name: "drawing", id: counted_text(mut r)? })
+        551 => s.parts.push(NamedPart { name: "legacyDrawing", id: counted_text(mut r)? })
+        552 => s.parts.push(NamedPart { name: "legacyDrawingHF", id: counted_text(mut r)? })
+        562 => s.parts.push(NamedPart { name: "picture", id: counted_text(mut r)? })
+        661 => s.tables.push(counted_text(mut r)?)
+        639 => s.read_object(mut r, names)?
+        644 => {
+            let shape = r.u32()?
+            let id = counted_text(mut r)?
+            s.controls.push(Element.new("control").with("shapeId", shape).with("r:id", id).with("name", counted_text(mut r)?))
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// A flag with its place, and what it is unless the file says otherwise.
+struct UsualFlag { bit: u32, name: str, usual: bool }
+
+const OUTLINE_FLAGS: [UsualFlag; 4] = [
+    UsualFlag { bit: 5, name: "applyStyles", usual: false },
+    UsualFlag { bit: 6, name: "summaryBelow", usual: true },
+    UsualFlag { bit: 7, name: "summaryRight", usual: true },
+    UsualFlag { bit: 10, name: "showOutlineSymbols", usual: true },
+]
+const PROPERTY_FLAGS: [UsualFlag; 7] = [
+    UsualFlag { bit: 3, name: "published", usual: true },
+    UsualFlag { bit: 12, name: "syncHorizontal", usual: false },
+    UsualFlag { bit: 13, name: "syncVertical", usual: false },
+    UsualFlag { bit: 14, name: "transitionEvaluation", usual: false },
+    UsualFlag { bit: 15, name: "transitionEntry", usual: false },
+    UsualFlag { bit: 16, name: "filterMode", usual: false },
+    UsualFlag { bit: 17, name: "enableFormatConditionsCalculation", usual: true },
+]
+const VIEW_FLAGS: [UsualFlag; 10] = [
+    UsualFlag { bit: 0, name: "windowProtection", usual: false },
+    UsualFlag { bit: 1, name: "showFormulas", usual: false },
+    UsualFlag { bit: 2, name: "showGridLines", usual: true },
+    UsualFlag { bit: 3, name: "showRowColHeaders", usual: true },
+    UsualFlag { bit: 4, name: "showZeros", usual: true },
+    UsualFlag { bit: 5, name: "rightToLeft", usual: false },
+    UsualFlag { bit: 6, name: "tabSelected", usual: false },
+    UsualFlag { bit: 7, name: "showRuler", usual: true },
+    UsualFlag { bit: 8, name: "showOutlineSymbols", usual: true },
+    UsualFlag { bit: 10, name: "showWhiteSpace", usual: true },
+]
+
+/// Sets the flags that are not as usual.
+fn Element.set_unusual(mut e: Element, flags: u32, known: [UsualFlag]) {
+    for i in 0..known.len { if has_bit(flags, known[i].bit) != known[i].usual { e.set(known[i].name, if known[i].usual { "0" } else { "1" }) } }
+}
+
+fn is_in_sheet(at: CellAt) -> bool { at.row < sheet_model.MAX_ROWS && at.col < sheet_model.MAX_COLS }
+
+fn read_cell_at(mut r: ByteReader) -> Option<CellAt> {
+    let row = r.u32()?
+    .Some(CellAt { row, col: r.u32()? })
+}
+
+fn SheetReader.read_properties(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    let low = r.u16()?.to_u32()
+    let flags = low | r.u8()?.to_u32() << 16
+    s.own.is_dialog = has_bit(flags, 4)
+    s.own.fits_page = has_bit(flags, 8)
+    if !has_bit(flags, 0) { s.own.page.shows_breaks = .Some(false) }
+    s.own.outline.set_unusual(flags, OUTLINE_FLAGS)
+    s.own.properties.set_unusual(flags, PROPERTY_FLAGS)
+    s.add_tab(Color.read(mut r)?)
+    let at = read_cell_at(mut r)?
+    if (has_bit(flags, 12) || has_bit(flags, 13)) && is_in_sheet(at) { s.own.properties.set("syncRef", at.name()) }
+    s.read_code_name(mut r)
+}
+
+/// The color of the tab and the name in macros of a chart sheet.
+fn SheetReader.read_tab(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    s.add_tab(Color.read(mut r)?)
+    s.read_code_name(mut r)
+}
+
+fn SheetReader.add_tab(mut s: SheetReader, color: Color) { if color.tone != .Auto { s.own.properties.push(color.element("tabColor")) } }
+
+fn SheetReader.read_code_name(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    if some_text(mut r)? is .Some(name) { s.own.properties.set("codeName", name) }
+    .Some(())
+}
+
+fn SheetReader.read_view(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    let flags = r.u16()?.to_u32()
+    let kind = r.u32()?
+    let at = read_cell_at(mut r)?
+    let color = r.u8()?
+    r.skip(3)?
+    let e = Element.new("sheetView")
+    e.set_unusual(flags, VIEW_FLAGS)
+    if kind == 1 { e.set("view", "pageBreakPreview") }
+    if kind == 2 { e.set("view", "pageLayout") }
+    if (at.row > 0 || at.col > 0) && is_in_sheet(at) { e.set("topLeftCell", at.name()) }
+    if !has_bit(flags, 9) && color <= 64 {
+        e.set("defaultGridColor", "0")
+        e.set("colorId", "$color")
+    }
+    for name in ["zoomScale", "zoomScaleNormal", "zoomScaleSheetLayoutView", "zoomScalePageLayoutView"] {
+        let scale = r.u16()?
+        if scale >= 10 && scale <= 400 { e.set(name, "$scale") }
+    }
+    s.own.views.push(e)
+    .Some(())
+}
+
+const VIEW_ORDER: [str; 2] = ["pane", "selection"]
+
+/// How many elements of this name are right inside.
+fn Element.count_of(e: Element, name: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..e.children.len() { if e.children[i] is .Element(own) && own.name == name { count += 1 } }
+    count
+}
+
+fn SheetReader.read_pane(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    let across = r.f64()?
+    let down = r.f64()?
+    let first = read_cell_at(mut r)?
+    let active = std.num.min(r.u32()?, 3).to_u16()
+    let is_frozen = r.u8()? & 1 != 0
+    if s.own.views.is_empty() || !is_in_sheet(first) { return .None }
+    let last = s.own.views.len() - 1
+    // A view has one pane.
+    if s.own.views[last].count_of("pane") > 0 { return .None }
+    s.own.views[last].insert_ordered(Pane { across, down, first, active, is_frozen }.element(), VIEW_ORDER)
+    .Some(())
+}
+
+fn SheetReader.read_selection(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    let pane = r.u32()?
+    let at = read_cell_at(mut r)?
+    let active = r.u32()?
+    let areas = read_areas(mut r)?
+    if s.own.views.is_empty() || areas.is_empty() || !is_in_sheet(at) { return .None }
+    let last = s.own.views.len() - 1
+    if s.own.views[last].count_of("selection") >= 4 { return .None }
+    let e = Element.new("selection")
+    if pane_name(pane) is .Some(name) && name != "topLeft" { e.set("pane", name.clone()) }
+    e.set("activeCell", at.name())
+    if active > 0 && active.to_u64() < areas.len() { e.set("activeCellId", "$active") }
+    e.set("sqref", area_list(areas))
+    s.own.views[last].push(e)
+    .Some(())
+}
+
+/// How large rows and columns are that don't say it.
+fn SheetReader.read_usual_sizes(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    let width = r.u32()?
+    s.own.base_width = .Some(r.u16()?)
+    if width != NO_NUMBER { s.own.usual_width = .Some(width.to_f64() / 256.0) }
+    let height = r.u16()?
+    let flags = r.u16()?.to_u32()
+    s.own.has_row_height = true
+    s.own.row_format.set("defaultRowHeight", decimal(height.to_f64() / 20.0))
+    s.own.row_format.set_if("customHeight", has_bit(flags, 0))
+    s.own.row_format.set_if("zeroHeight", has_bit(flags, 1))
+    s.own.row_format.set_if("thickTop", has_bit(flags, 2))
+    s.own.row_format.set_if("thickBottom", has_bit(flags, 3))
+    let rows = r.u8()?.to_u32()
+    s.own.levels = GroupLevels { rows: rows + 1, cols: r.u8()?.to_u32() + 1 }
+    .Some(())
+}
+
+fn SheetReader.read_columns(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    let first = r.u32()?
+    let last = std.num.min(r.u32()?, sheet_model.MAX_COLS - 1)
+    let width = r.u32()?.to_f64() / 256.0
+    let look = r.u32()?
+    let flags = r.u16()?
+    if first <= last { s.own.columns.push(ColumnSpan { first: first + 1, last: last + 1, width, look, flags }) }
+    .Some(())
+}
+
+fn SheetReader.read_link(mut s: SheetReader, mut r: ByteReader, links: [office_files.Relation]) -> Option<()> {
+    let area = read_area(mut r)?
+    let id = maybe_text(mut r)? ?? ""
+    let place = some_text(mut r)?
+    let tip = some_text(mut r)?
+    let link = Link { area, place, tip, shown: some_text(mut r)? }
+    if link_with_id(links, id) is .Some(own) {
+        // Some programs write a place in the workbook as an address.
+        if is_place(own) { if link.place.is_none() { link.place = .Some(own.target[1..].clone()) } } else { link.address = .Some(target_of(own)) }
+    }
+    s.own.links.push(link)
+    .Some(())
+}
+
+/// Reads how a sheet is printed.
+fn SheetReader.read_page(mut s: SheetReader, kind: u16, mut r: ByteReader) -> Option<()> {
+    match kind {
+        476 => {
+            s.own.page.margins.left = .Some(r.f64()?)
+            s.own.page.margins.right = .Some(r.f64()?)
+            s.own.page.margins.top = .Some(r.f64()?)
+            s.own.page.margins.bottom = .Some(r.f64()?)
+            s.own.page.margins.header = .Some(r.f64()?)
+            s.own.page.margins.footer = .Some(r.f64()?)
+        }
+        477 => {
+            let flags = r.u16()?.to_u32()
+            s.own.page.is_centered_across = has_bit(flags, 0)
+            s.own.page.is_centered_down = has_bit(flags, 1)
+            s.own.page.prints_headings = has_bit(flags, 2)
+            s.own.page.prints_grid = has_bit(flags, 3)
+        }
+        478 => {
+            let paper = Paper { size: small(r.u32()?), scale: small(r.u32()?), dots_across: small(r.u32()?), dots_down: small(r.u32()?), copies: small(r.u32()?) }
+            paper.first_page = std.num.clamp(r.i32()?, -32768, 32767).to_i16()
+            paper.fit_width = small(r.u32()?)
+            paper.fit_height = small(r.u32()?)
+            paper.flags = sheet_paper_flags(r.u16()?)
+            s.own.page.setup = .Some(paper.element())
+        }
+        652 => {
+            let paper = Paper { size: small(r.u32()?), dots_across: small(r.u32()?), dots_down: small(r.u32()?), copies: small(r.u32()?) }
+            paper.first_page = r.i16()?
+            paper.flags = chart_paper_flags(r.u16()?)
+            s.own.page.setup = .Some(paper.element())
+        }
+        479 => {
+            let flags = r.u16()?.to_u32()
+            s.own.page.has_even = has_bit(flags, 0)
+            s.own.page.has_first = has_bit(flags, 1)
+            s.own.page.keeps_size = !has_bit(flags, 2)
+            s.own.page.ignores_margins = !has_bit(flags, 3)
+            for i in 0..6u64 { s.own.page.texts[i] = maybe_text(mut r)? ?? "" }
+        }
+        396 => {
+            let place = r.u32()?
+            let from = r.u32()?
+            let to = r.u32()?
+            let own = Break { place, ends: .Some(BreakEnds { from, to }), is_own: r.u32()? != 0 }
+            if s.is_across { s.own.page.col_breaks.push(own) } else { s.own.page.row_breaks.push(own) }
+        }
+        _ => { s.is_across = kind == 394 }
+    }
+    .Some(())
+}
+
+/// A number that has two bytes in an .xls.
+fn small(n: u32) -> u16 { if n < 65536 { n.to_u16() } else { 0 } }
+
+fn moved_bit(flags: u16, from: u16, to: u16) -> u16 { (flags >> from & 1) << to }
+
+/// The flags of the paper in the places where an .xls has them.
+fn sheet_paper_flags(flags: u16) -> u16 { flags & 0xF9 | (moved_bit(flags, 1, 1) ^ 2) | moved_bit(flags, 8, 9) | (flags >> 9 & 3) << 10 }
+
+fn chart_paper_flags(flags: u16) -> u16 {
+    (moved_bit(flags, 0, 1) ^ 2) | moved_bit(flags, 2, 3) | moved_bit(flags, 3, 6) | moved_bit(flags, 4, 7) | moved_bit(flags, 5, 4)
+}
+
+/// What people may do on a protected sheet, and whether they may unless the file says otherwise.
+const ALLOWED: [UsualFlag; 15] = [
+    UsualFlag { bit: 0, name: "objects", usual: true },
+    UsualFlag { bit: 1, name: "scenarios", usual: true },
+    UsualFlag { bit: 2, name: "formatCells", usual: false },
+    UsualFlag { bit: 3, name: "formatColumns", usual: false },
+    UsualFlag { bit: 4, name: "formatRows", usual: false },
+    UsualFlag { bit: 5, name: "insertColumns", usual: false },
+    UsualFlag { bit: 6, name: "insertRows", usual: false },
+    UsualFlag { bit: 7, name: "insertHyperlinks", usual: false },
+    UsualFlag { bit: 8, name: "deleteColumns", usual: false },
+    UsualFlag { bit: 9, name: "deleteRows", usual: false },
+    UsualFlag { bit: 10, name: "selectLockedCells", usual: true },
+    UsualFlag { bit: 11, name: "sort", usual: false },
+    UsualFlag { bit: 12, name: "autoFilter", usual: false },
+    UsualFlag { bit: 13, name: "pivotTables", usual: false },
+    UsualFlag { bit: 14, name: "selectUnlockedCells", usual: true },
+]
+
+fn SheetReader.read_protection(mut s: SheetReader, kind: u16, mut r: ByteReader) -> Option<()> {
+    if kind == 536 || kind == 680 { return s.read_range(mut r, kind == 680) }
+    if kind == 669 {
+        let password = r.u16()?
+        let is_locked = r.u32()? != 0
+        let has_objects = r.u32()? != 0
+        s.own.is_protected = is_locked
+        if password != 0 { s.own.protection.set("password", short_password(password)) }
+        s.own.protection.set_if("objects", has_objects)
+        return .Some(())
+    }
+    let password: u16 = 0
+    let spins: u32 = 0
+    if kind == 535 { password = r.u16()? } else { spins = r.u32()? }
+    // The first number turns the protection on.
+    s.own.is_protected = r.u32()? != 0
+    for i in 0..ALLOWED.len() {
+        let is_allowed = r.u32()? != 0
+        // The new workbook says what is locked instead.
+        if is_allowed != ALLOWED[i].usual { s.own.protection.set(ALLOWED[i].name, if is_allowed { "0" } else { "1" }) }
+    }
+    if kind == 678 { return read_password(mut r, spins, "", mut s.own.protection) }
+    if password != 0 { s.own.protection.set("password", short_password(password)) }
+    .Some(())
+}
+
+/// A range that some people may change although the sheet is protected.
+fn SheetReader.read_range(mut s: SheetReader, mut r: ByteReader, is_scrambled: bool) -> Option<()> {
+    let password: u16 = 0
+    let spins: u32 = 0
+    if is_scrambled { spins = r.u32()? } else { password = r.u16()? }
+    let areas = read_areas(mut r)?
+    let title = counted_text(mut r)?
+    let people = some_text(mut r)?
+    let e = Element.new("protectedRange")
+    if is_scrambled { read_password(mut r, spins, "", mut e)? }
+    if password != 0 { e.set("password", short_password(password)) }
+    e.set("sqref", area_list(areas))
+    e.set("name", title)
+    if people is .Some(own) { e.set("securityDescriptor", own.clone()) }
+    if !areas.is_empty() { s.ranges.push(e) }
+    .Some(())
+}
+
+const IGNORED: [str; 9] = [
+    "evalError", "emptyCellReference", "numberStoredAsText", "formulaRange", "formula", "twoDigitTextYear", "unlockedFormula",
+    "listDataValidation", "calculatedColumn",
+]
+
+/// Cells that show no warning for what they hold.
+fn SheetReader.read_ignored(mut s: SheetReader, mut r: ByteReader) -> Option<()> {
+    let flags = r.u32()?
+    let areas = read_areas(mut r)?
+    if areas.is_empty() { return .None }
+    let e = Element.new("ignoredError").with("sqref", area_list(areas))
+    for i in 0..9u32 { e.set_if(IGNORED[i.to_u64()], has_bit(flags, i)) }
+    s.ignored.push(e)
+    .Some(())
+}
+
+fn SheetReader.read_object(mut s: SheetReader, mut r: ByteReader, names: NameLinks) -> Option<()> {
+    let aspect = r.u32()?
+    let update = r.u32()?
+    let shape = r.u32()?
+    let flags = r.u16()?
+    let e = Element.new("oleObject").with("progId", counted_text(mut r)?)
+    if aspect == 4 { e.set("dvAspect", "DVASPECT_ICON") }
+    if flags & 1 != 0 {
+        let place = read_formula(mut r)?
+        e.set("link", formula_text(names, .Xlsb, place.tokens(r.data), CellAt {}, .Marked)?)
+        e.set("oleUpdate", if update == 1 { "OLEUPDATE_ALWAYS" } else { "OLEUPDATE_ONCALL" })
+    }
+    e.set_if("autoLoad", flags & 2 != 0)
+    e.set("shapeId", "$shape")
+    if flags & 1 == 0 { e.set("r:id", counted_text(mut r)?) }
+    s.objects.push(e)
+    .Some(())
+}
+
+/// Adds everything that has a part of its own, which is copied as it is.
+fn SheetReader.write(
+    mut s: SheetReader, links: [office_files.Relation], globals: Globals, mut copier: Copier, mut sheet: Sheet, mut book: Book,
+) fails { office_files.Error } {
+    s.ranges.name = "protectedRanges"
+    s.ignored.name = "ignoredErrors"
+    sheet.add_list(std.mem.replace(mut s.ranges, Element {}), false)
+    sheet.add_list(std.mem.replace(mut s.ignored, Element {}), false)
+    let has_boxes = false
+    for i in 0..s.parts.len() {
+        if !copier.connect(mut sheet, links, s.parts[i].id, mut book)? { continue }
+        if s.parts[i].name == "legacyDrawing" { has_boxes = true }
+        sheet.add(Element.new(s.parts[i].name).with("r:id", s.parts[i].id))
+    }
+    for is_control in [false, true] {
+        let items = std.mem.take(mut if is_control { s.controls.children } else { s.objects.children })
+        let kept = Element.new(if is_control { "controls" } else { "oleObjects" })
+        for i in 0..items.len() {
+            let .Element(item) = items[i] else { continue }
+            let is_whole = if item.attribute("r:id") is .Some(id) { copier.connect(mut sheet, links, id, mut book)? } else { true }
+            if is_whole && has_boxes { kept.push(item.clone()) }
+        }
+        sheet.add_list(kept, false)
+    }
+    for i in 0..links.len {
+        match links[i].word() {
+            "comments" => {
+                // The notes of a sheet are there once.
+                if links[i].is_external || !copier.package.has(links[i].path) || !copier.notes.insert(links[i].path.clone()) { continue }
+                let notes = globals.read_notes(copier.package.read(links[i].path)?)
+                book.add_notes(mut sheet, notes, if has_boxes { .There } else { .Needed })
+            }
+            // The settings of form controls, and answers to notes.
+            "ctrlProp" | "threadedComment" => { let _ = copier.connect(mut sheet, links, links[i].id, mut book)? }
+            "pivotTable" => book.note("Pivot tables are now ordinary cells with the values they had.")
+            "queryTable" => book.note("Cells with data from outside keep their values, but cannot be refreshed.")
+            "slicer" | "timeline" => book.note("Slicers and timelines are left out.")
+            _ => {}
+        }
+    }
+}

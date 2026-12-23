@@ -1,0 +1,211 @@
+/// What the formulas of binary workbooks refer to by number: sheets, names, tables, other workbooks, and programs.
+namespace sheet_older
+
+/// More links to other files than this are left out.
+const MAX_OUTSIDE: u64 = 1000
+/// Names that are written. The part for them can have 8 MiB, where not even so many of the shortest names fit, so that a workbook
+/// with more of them is refused in the end. It takes less memory this way.
+const MAX_NAMES: u64 = 240000
+/// Books and programs that are kept. Formulas have numbers below this for all that they name.
+const MAX_BOOKS: u64 = 65536
+
+pub enum Source {
+    /// This workbook.
+    Own,
+    /// Functions that an add-in brings, which formulas name without saying where they are from.
+    AddIn,
+    Outside(Outside),
+    Unused,
+}
+
+/// A book or program that formulas can name.
+pub struct Linked {
+    pub source: Source
+    /// The number that formulas have for it, counted from one.
+    priv number: u64 = 0
+    pub names: Vec<str> = []
+}
+
+/// A defined name.
+pub struct Name {
+    /// As an .xls has them.
+    pub flags: u16 = 0
+    /// The key that starts a macro.
+    pub key: u8 = 0
+    /// The sheet it belongs to, counted from one.
+    pub sheet: u64 = 0
+    pub name: str
+    /// The tokens, and then the values of its arrays.
+    pub formula: Vec<u8> = []
+    pub formula_size: u64 = 0
+    pub comment: Option<str> = .None
+}
+
+/// A book in [[NameLinks.books]], and its first and last sheet. Numbers below zero stand for no sheet.
+@derive(Copy)
+pub struct LinkPlace { pub book: u64, pub first: i32, pub last: i32 }
+
+/// The numbers that formulas have for things in this workbook and in others.
+pub struct NameLinks {
+    pub books: Vec<Linked> = []
+    /// What formulas name by number.
+    pub places: Vec<LinkPlace> = []
+    /// The names of all sheets. None for one that the new workbook leaves out.
+    pub sheets: Vec<Option<str>> = []
+    pub names: Vec<Name> = []
+    priv outside: u64 = 0
+    /// The sheet that the values after it come from.
+    pub known_sheet: u64 = 0
+    priv is_cut: bool = false
+    /// The tables that formulas can name, by their number.
+    pub tables: std.BTreeMap<u32, TableName> = std.BTreeMap.new()
+}
+
+pub fn NameLinks.add(mut links: NameLinks, move source: Source) {
+    let index = links.books.len()
+    if index >= MAX_BOOKS {
+        links.is_cut = true
+        return
+    }
+    links.books.push(Linked { source: .Unused })
+    match move source {
+        .Outside(outside) => links.set_outside(index, outside, [])
+        .Own => { links.books[index].source = .Own }
+        .AddIn => { links.books[index].source = .AddIn }
+        .Unused => {}
+    }
+}
+
+/// Fills the place of a book or program that was added before.
+pub fn NameLinks.set_outside(mut links: NameLinks, index: u64, move outside: Outside, move names: Vec<str>) {
+    if links.outside >= MAX_OUTSIDE {
+        links.is_cut = true
+        return
+    }
+    if index >= links.books.len() { return }
+    links.outside += 1
+    links.books[index] = Linked { source: .Outside(outside), number: links.outside, names }
+}
+
+/// Writes the names of the workbook. `places` has the new number of each sheet.
+pub fn NameLinks.write_names(links: NameLinks, mut book: Book, version: Version, places: [Option<u64>]) {
+    let unread: u64 = 0
+    for i in 0..links.names.len() {
+        if book.names.len() >= MAX_NAMES { break }
+        // Functions that are newer than the file are names in it, and functions of macros too.
+        if links.names[i].formula_size == 0 || links.names[i].name.starts_with("_xlfn.") { continue }
+        let sheet: Option<u64> = .None
+        if links.names[i].sheet > 0 {
+            let at = links.names[i].sheet - 1
+            if at >= places.len || places[at].is_none() { continue }
+            sheet = places[at]
+        }
+        let all: [u8] = links.names[i].formula
+        let size = std.num.min(links.names[i].formula_size, all.len)
+        let .Some(text) = formula_text(links, version, Tokens { tokens: all[..size], extra: all[size..] }, CellAt {}, .All) else {
+            unread += 1
+            continue
+        }
+        book.names.push(links.names[i].element(sheet).with_text(text))
+    }
+    if unread > 0 { book.note("What could not be read is left out: ${counted(unread, "defined name")}.") }
+}
+
+fn Name.element(n: Name, sheet: Option<u64>) -> Element {
+    let e = Element.new("definedName").with("name", n.name)
+    if sheet is .Some(number) { e.set("localSheetId", "$number") }
+    if n.comment is .Some(comment) { e.set("comment", comment.clone()) }
+    let is_macro = n.flags & 8 != 0
+    e.set_if("hidden", n.flags & 1 != 0)
+    e.set_if("function", is_macro && n.flags >> 1 & 1 != 0)
+    e.set_if("vbProcedure", is_macro && n.flags >> 2 & 1 != 0)
+    e.set_if("publishToServer", n.flags >> 13 & 1 != 0)
+    e.set_if("workbookParameter", n.flags >> 14 & 1 != 0)
+    if is_macro && ((n.key >= 'a' && n.key <= 'z') || (n.key >= 'A' && n.key <= 'Z')) {
+        let key = ""
+        key.push_scalar(n.key.to_u32())
+        e.set("shortcutKey", key)
+    }
+    e
+}
+
+/// Writes the other workbooks and programs that formulas use.
+pub fn NameLinks.write_outside(links: NameLinks, mut book: Book) {
+    for i in 0..links.books.len() {
+        let .Outside(outside) = links.books[i].source else { continue }
+        let own = Connections {}
+        let e = outside.element(mut own)
+        book.add_outside(e, own)
+    }
+    if links.is_cut { book.note("Only the first $MAX_OUTSIDE links to other files are kept.") }
+}
+
+fn NameLinks.sheet_name(links: NameLinks, index: u64) -> Option<str> { if index < links.sheets.len() { links.sheets[index].clone() } else { .None } }
+
+fn NameLinks.own_sheets(links: NameLinks, first: u64, last: u64) -> Option<str> {
+    .Some(sheet_prefix(.None, SheetSpan { first: links.sheet_name(first)?, last: .Some(links.sheet_name(last)?) }))
+}
+
+fn text_at(list: [str], index: u64) -> Option<str> { if index < list.len { .Some(list[index].clone()) } else { .None } }
+
+impl Names for NameLinks {
+    fn sheet(names: NameLinks, link: u16) -> Option<str> {
+        if link.to_u64() >= names.places.len() { return .None }
+        let place = names.places[link.to_u64()]
+        if place.first < 0 || place.book >= names.books.len() { return .None }
+        let first = place.first.to_u64()
+        let last = if place.last < 0 { first } else { place.last.to_u64() }
+        match names.books[place.book].source {
+            .Own => names.own_sheets(first, last)
+            .Outside(outside) => {
+                let .Book(book) = outside else { return .None }
+                .Some(sheet_prefix(.Some(names.books[place.book].number), SheetSpan { first: text_at(book.sheets, first)?, last: text_at(book.sheets, last) }))
+            }
+            _ => .None
+        }
+    }
+
+    fn old_sheet(names: NameLinks, link: i16, first: u16, last: u16) -> Option<str> {
+        if link > 0 { return NameLinks.sheet(names, (link - 1).to_u16()) }
+        names.own_sheets(first.to_u64(), last.to_u64())
+    }
+
+    fn name(names: NameLinks, number: u32) -> Option<str> {
+        if number == 0 || number.to_u64() > names.names.len() { .None } else { .Some(names.names[number.to_u64() - 1].name.clone()) }
+    }
+
+    fn outer_name(names: NameLinks, link: u16, number: u32) -> Option<str> {
+        if number == 0 || link.to_u64() >= names.places.len() { return .None }
+        let place = names.places[link.to_u64()]
+        if place.book >= names.books.len() { return .None }
+        let index = number.to_u64() - 1
+        let known = text_at(names.books[place.book].names, index)
+        let before = "[${names.books[place.book].number}]"
+        match names.books[place.book].source {
+            .Own => {
+                // Some workbooks have a list of their own names for this.
+                if !names.books[place.book].names.is_empty() { return known }
+                let name = NameLinks.name(names, number)?
+                if place.first < 0 { return .Some(name) }
+                let .Some(sheet) = names.sheet_name(place.first.to_u64()) else { return .Some(name) }
+                .Some("${sheet_prefix(.None, SheetSpan { first: sheet })}!$name")
+            }
+            .AddIn => known
+            .Outside(outside) => {
+                let name = known?
+                if outside is .Program(_) { .Some("$before!'${name.replace("'", "''")}'") } else { .Some("$before!$name") }
+            }
+            .Unused => .None
+        }
+    }
+
+    fn table(names: NameLinks, number: u32) -> Option<str> {
+        let table = names.tables.get_view(number)?
+        .Some(table.name.clone())
+    }
+
+    fn table_column(names: NameLinks, number: u32, column: u64) -> Option<str> {
+        let table = names.tables.get_view(number)?
+        text_at(table.columns, column)
+    }
+}

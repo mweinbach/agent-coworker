@@ -1,0 +1,122 @@
+/// The name and the type of the new file for an older one.
+namespace sheet_older
+
+/// The types of workbooks by the end of their name, with what Excel calls them inside.
+const KINDS: [(str, str); 5] = [
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+    ("xlsm", "application/vnd.ms-excel.sheet.macroEnabled.main+xml"),
+    ("xltx", "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"),
+    ("xltm", "application/vnd.ms-excel.template.macroEnabled.main+xml"),
+    ("xlam", "application/vnd.ms-excel.addin.macroEnabled.main+xml"),
+]
+
+/// Where the end of a name starts, which is its point, or the length of a name that has none.
+fn extension_at(path: str) -> u64 {
+    let at = path.len()
+    while at > 0 {
+        at -= 1
+        let c = path.byte(at)
+        if c == '.' { return at }
+        if c == '/' || c == '\\' { break }
+    }
+    path.len()
+}
+
+/// The end of a name in small letters, without its point.
+fn extension_of(path: str) -> str {
+    let at = extension_at(path)
+    if at == path.len() { return "" }
+    let own = path[at + 1..].clone()
+    std.text.ascii_lower_str(own)
+}
+
+fn has_kind(path: str, kinds: [str]) -> bool {
+    let own = extension_of(path)
+    for i in 0..kinds.len { if kinds[i] == own { return true } }
+    false
+}
+
+fn type_for(path: str) -> Option<str> {
+    let extension = extension_of(path)
+    for i in 0..KINDS.len() { if KINDS[i].0 == extension { return .Some(KINDS[i].1.clone()) } }
+    .None
+}
+
+/// Whether a file of this name is a workbook that the app writes.
+pub fn is_workbook(path: str) -> bool { type_for(path).is_some() }
+
+/// Whether a file of this name can have macros.
+pub fn can_hold_macros(path: str) -> bool { has_kind(path, ["xlsm", "xltm", "xlam"]) }
+
+/// Whether the name is one of an older format.
+pub fn has_old_name(path: str) -> bool { has_kind(path, ["xls", "xlt", "xla", "xlsb", "ods"]) }
+
+/// Where the new file goes: `Plan.xlsx` for `Plan.xls`, then `Plan 2.xlsx`. With macros it is `Plan.xlsm`.
+pub fn new_path(path: str, number: u32, keeps_macros: bool) -> str {
+    let kind = match extension_of(path) {
+        "xlt" | "xltx" | "xltm" => if keeps_macros { "xltm" } else { "xltx" }
+        // An add-in is nothing without its macros.
+        "xla" | "xlam" => if keeps_macros { "xlam" } else { "xlsx" }
+        _ => if keeps_macros { "xlsm" } else { "xlsx" }
+    }
+    let out = path[..extension_at(path)].clone()
+    // An old workbook can have the name of a new one already.
+    if !has_old_name(path) { out.push(" converted") }
+    if number > 1 { out.push(" $number") }
+    out.push(".$kind")
+    out
+}
+
+/// A workbook with the type that belongs to its name.
+pub enum Fitted {
+    /// The file has the right type already.
+    Unchanged,
+    New(Vec<u8>),
+}
+
+/// Makes a workbook that came from an older file fit its new name. Its macros stay behind when files of that kind have none.
+pub fn fit_file_kind(bytes: [u8], name: str) -> Fitted fails { Error } {
+    fit_kind(bytes, name) catch { office_files.Error { message } => fail error(message), Error { message } => fail error(message) }
+}
+
+const WRONG_KIND: str = "The new file has to end in .xlsx, or in .xlsm to keep macros."
+
+fn fit_kind(bytes: [u8], name: str) -> Fitted fails { Error, office_files.Error } {
+    let .Some(wanted) = type_for(name) else { fail error(WRONG_KIND) }
+    if is_compound_file(bytes) { fail error(WRONG_KIND) }
+    let package = office_files.Package.open(bytes.to_vec(), .Sheet)?
+    if package.has("content.xml") && !package.has("[Content_Types].xml") { fail error(WRONG_KIND) }
+    let main = "xl/workbook.xml"
+    let has_main = false
+    let roots = package.relations("")?
+    for i in 0..roots.len() {
+        if !roots[i].is("officeDocument") { continue }
+        if std.text.ascii_lower_str(if roots[i].is_external { roots[i].target } else { roots[i].path }).ends_with(".bin") { fail error(WRONG_KIND) }
+        if !has_main && package.has(roots[i].path) { main = roots[i].path.clone() }
+        has_main = true
+    }
+    let is_changed = false
+    if !can_hold_macros(name) && project_part(package, main)? is .Some(project) {
+        // A signature and the like belong to the project.
+        let own = package.relations(project)?
+        for i in 0..own.len() { if !own[i].is_external && own[i].path != "" { package.remove(own[i].path)? } }
+        package.remove(project)?
+        let _ = package.remove_relations(main, ["vbaProject"])?
+        is_changed = true
+    }
+    if (package.type_of(main)? ?? "") != wanted {
+        package.set_type(main, wanted)?
+        is_changed = true
+    }
+    if is_changed { .New(package.save()?) } else { .Unchanged }
+}
+
+/// The part with the macros of a workbook.
+fn project_part(package: office_files.Package, main: str) -> Option<str> fails { office_files.Error } {
+    let links = package.relations(main)?
+    for i in 0..links.len() {
+        if !links[i].is("vbaProject") || links[i].is_external { continue }
+        return if package.has(links[i].path) { .Some(links[i].path.clone()) } else { .None }
+    }
+    if package.has("xl/vbaProject.bin") { .Some("xl/vbaProject.bin") } else { .None }
+}

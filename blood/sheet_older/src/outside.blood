@@ -1,0 +1,206 @@
+/// Other workbooks and programs that formulas take values from, with the values they had last.
+namespace sheet_older
+
+/// A value from outside.
+@derive(Eq)
+pub enum Known {
+    Empty,
+    Number(f64),
+    Text(str),
+    Bool(bool),
+    Error(str),
+}
+
+/// A name in another workbook.
+pub struct OutsideName {
+    pub name: str
+    pub formula: Option<str> = .None
+    /// The sheet it belongs to.
+    pub sheet: Option<u64> = .None
+}
+
+/// The value of a cell in another workbook.
+pub struct OutsideCell { pub sheet: u64, pub at: CellAt, pub value: Known }
+
+/// An item of another program, with the values it had.
+pub struct Item {
+    pub name: str = ""
+    pub is_ole: bool = false
+    pub updates: bool = false
+    pub is_picture: bool = false
+    pub rows: u64 = 0
+    pub cols: u64 = 0
+    pub values: Vec<Known> = []
+}
+
+pub struct OutsideBook {
+    pub address: str
+    pub sheets: Vec<str> = []
+    pub names: Vec<OutsideName> = []
+    pub cells: Vec<OutsideCell> = []
+}
+
+/// A program that sends values, which it calls by a topic.
+pub struct OutsideProgram { pub service: str, pub topic: str, pub items: Vec<Item> = [] }
+
+pub struct OutsideObject { pub address: str, pub program: str, pub items: Vec<Item> = [] }
+
+pub enum Outside {
+    Book(OutsideBook),
+    Program(OutsideProgram),
+    Object(OutsideObject),
+}
+
+/// The element for it. The cells of another workbook are put in order first, and of two values for one cell the first one stays.
+pub fn Outside.element(outside: Outside, mut links: Connections) -> Element {
+    match outside {
+        .Book(book) => book.element(mut links)
+        .Program(program) => {
+            let list = Element.new("ddeItems")
+            for i in 0..program.items.len() { list.push(program.items[i].program_element()) }
+            Element.new("ddeLink").with("ddeService", program.service).with("ddeTopic", program.topic).with_child(list)
+        }
+        .Object(object) => {
+            let id = links.add_outside("oleObject", object.address)
+            let list = Element.new("oleItems")
+            for i in 0..object.items.len() { list.push(object.items[i].element("oleItem")) }
+            Element.new("oleLink").with("r:id", id).with("progId", object.program).with_child(list)
+        }
+    }
+}
+
+fn OutsideBook.element(book: OutsideBook, mut links: Connections) -> Element {
+    let e = Element.new("externalBook").with("r:id", links.add_outside("externalLinkPath", book.address))
+    if !book.sheets.is_empty() {
+        let list = Element.new("sheetNames")
+        for i in 0..book.sheets.len() { list.push(Element.new("sheetName").with("val", book.sheets[i])) }
+        e.push(list)
+    }
+    if !book.names.is_empty() {
+        let list = Element.new("definedNames")
+        for i in 0..book.names.len() {
+            let item = Element.new("definedName").with("name", book.names[i].name)
+            if book.names[i].formula is .Some(formula) { item.set("refersTo", "=$formula") }
+            if book.names[i].sheet is .Some(sheet) { item.set("sheetId", "$sheet") }
+            list.push(item)
+        }
+        e.push(list)
+    }
+    let sets = book.cells_element()
+    if !sets.children.is_empty() { e.push(sets) }
+    e
+}
+
+/// Where a value is, and its place in the list.
+@derive(Copy, Eq, Ord)
+struct ValuePlace { sheet: u64, at: CellAt, index: u64 }
+
+fn OutsideBook.cells_element(book: OutsideBook) -> Element {
+    let places: Vec<ValuePlace> = Vec.with_capacity(book.cells.len())
+    for i in 0..book.cells.len() {
+        if book.cells[i].sheet < book.sheets.len() { places.push(ValuePlace { sheet: book.cells[i].sheet, at: book.cells[i].at, index: i }) }
+    }
+    places.sort()
+    let sets = Element.new("sheetDataSet")
+    let i: u64 = 0
+    while i < places.len() {
+        let sheet = places[i].sheet
+        let data = Element.new("sheetData").with("sheetId", sheet)
+        while i < places.len() && places[i].sheet == sheet {
+            let row = places[i].at.row
+            let line = Element.new("row").with("r", row.to_u64() + 1)
+            while i < places.len() && places[i].sheet == sheet && places[i].at.row == row {
+                let is_same = i > 0 && places[i - 1].sheet == sheet && places[i - 1].at == places[i].at
+                if !is_same { line.push(known_cell(places[i].at, book.cells[places[i].index].value)) }
+                i += 1
+            }
+            data.push(line)
+        }
+        sets.push(data)
+    }
+    sets
+}
+
+fn Item.element(item: Item, name: str) -> Element {
+    let e = Element.new(name).with("name", item.name)
+    e.set_if("advise", item.updates)
+    e.set_if("preferPic", item.is_picture)
+    e
+}
+
+fn Item.program_element(item: Item) -> Element {
+    let e = item.element("ddeItem")
+    e.set_if("ole", item.is_ole)
+    if item.values.is_empty() { return e }
+    let values = Element.new("values").with("rows", item.rows).with("cols", item.cols)
+    for i in 0..item.values.len() {
+        let kind = if item.values[i] is .Empty { "nil" } else { item.values[i].kind() ?? "n" }
+        values.push(Element.new("value").with("t", kind).with_child(text_element("val", item.values[i].text())))
+    }
+    e.push(values)
+    e
+}
+
+/// What kind of value it is, as cells say it. Numbers don't.
+fn Known.kind(value: Known) -> Option<str> {
+    match value {
+        .Text(_) => .Some("str")
+        .Bool(_) => .Some("b")
+        .Error(_) => .Some("e")
+        _ => .None
+    }
+}
+
+fn Known.text(value: Known) -> str {
+    match value {
+        .Empty => ""
+        .Number(number) => number_text(number)
+        .Text(text) => text.clone()
+        .Bool(is_true) => if is_true { "1" } else { "0" }
+        .Error(name) => name.clone()
+    }
+}
+
+fn known_cell(at: CellAt, value: Known) -> Element {
+    let e = Element.new("cell").with("r", at.name())
+    if value is .Empty { return e }
+    if value.kind() is .Some(kind) { e.set("t", kind) }
+    e.push(text_element("v", value.text()))
+    e
+}
+
+/// The place that a name in another workbook stands for.
+pub fn read_place(mut r: ByteReader, sheets: [str]) -> Option<str> {
+    let kind = r.u8()?
+    if kind == 0x1C { return .Some(error_name(r.u8()?)) }
+    let first = r.i16()?
+    let last = r.i16()?
+    let span = SheetSpan { first: sheet_at(sheets, first)?, last: sheet_at(sheets, last) }
+    let out = sheet_prefix(.None, span)
+    out.push("!")
+    if kind == 0x3A {
+        let row = r.u16()?
+        push_marked_cell(mut out, row, r.u16()?)
+    } else if kind == 0x3B {
+        let top = r.u16()?
+        let bottom = r.u16()?
+        let left = r.u16()?
+        let right = r.u16()?
+        push_marked_cell(mut out, top, left)
+        out.push(":")
+        push_marked_cell(mut out, bottom, right)
+    } else {
+        out.push("#REF!")
+    }
+    .Some(out)
+}
+
+fn sheet_at(sheets: [str], index: i16) -> Option<str> { if index < 0 || index.to_u64() >= sheets.len { .None } else { .Some(sheets[index.to_u64()].clone()) } }
+
+/// A cell with a mark for each part that doesn't move. The highest bits of the column say which do.
+fn push_marked_cell(mut out: str, row: u16, col: u16) {
+    if col & 0x4000 == 0 { out.push("$$") }
+    out.push(sheet_model.col_name((col & 0x3FFF).to_u32()))
+    if col & 0x8000 == 0 { out.push("$$") }
+    std.text.push_u64(mut out, row.to_u64() + 1)
+}

@@ -1,0 +1,249 @@
+/// Writes the rows of a sheet as text, packed in pieces so that large sheets need little memory.
+namespace sheet_older
+
+/// Text that is packed whenever there is enough of it.
+struct PackedText { text: std.bytes.Bytes, packed: office_files.Packed }
+
+fn PackedText.new() -> PackedText { PackedText { text: std.bytes.Bytes.new(), packed: office_files.Packed.new("") } }
+
+const PIECE_BYTES: u64 = 1 << 20
+
+fn PackedText.pack_piece(mut p: PackedText) {
+    if p.text.len() < PIECE_BYTES { return }
+    p.packed.append(office_files.Packed.new(p.text))
+    p.text.clear()
+}
+
+/// The whole part, with what comes before and after.
+fn PackedText.finish(move p: PackedText, before: str, after: str) -> office_files.Packed {
+    let all = office_files.Packed.new(before)
+    all.append(p.packed)
+    all.append(office_files.Packed.new(p.text))
+    all.close(after)
+    all
+}
+
+@derive(Copy)
+pub struct RowLook {
+    /// Points.
+    pub height: Option<f64> = .None
+    pub has_own_height: bool = false
+    pub is_hidden: bool = false
+    pub level: u8 = 0
+    pub is_collapsed: bool = false
+    pub style: Option<u32> = .None
+    pub is_thick_top: bool = false
+    pub is_thick_bottom: bool = false
+}
+
+pub enum Content {
+    Empty,
+    Number(f64),
+    /// A place in the list of shared texts.
+    Shared(u32),
+    Text(str),
+    /// Text that is an element already, for texts with several looks.
+    Rich(Element),
+    Bool(bool),
+    /// The name of an error, such as `#N/A`.
+    Error(str),
+}
+
+/// The formula that several cells use, in the first of them.
+pub struct SharedFormula { pub text: str, pub area: sheet_model.Area, pub number: u64 }
+
+/// A formula with several results.
+pub struct ArrayFormula { pub text: str, pub area: sheet_model.Area }
+
+pub enum Formula {
+    Own(str),
+    SharedStart(SharedFormula),
+    /// The number of a formula that a cell before this one has.
+    Shared(u64),
+    Array(ArrayFormula),
+    /// A table that repeats a calculation for a row or a column of values.
+    Data(Element),
+}
+
+pub struct Cells {
+    priv out: PackedText = PackedText.new()
+    priv row: u32 = 0
+    priv is_open: bool = false
+    /// The column after the last cell of the row.
+    priv next: u32 = 0
+    priv area: Option<sheet_model.Area> = .None
+}
+
+/// The bytes of all rows until now. Text of formulas can be far longer than what a file has for it, so whoever adds cells of a
+/// file has to stop when this is more than `office_files.MAX_CELLS_PART`: nothing can open such a sheet.
+pub fn Cells.size(c: Cells) -> u64 { c.out.packed.len() + c.out.text.len() }
+
+/// The cells that were written.
+pub fn Cells.area(c: Cells) -> Option<sheet_model.Area> { c.area }
+
+fn push_flag(mut out: std.bytes.Bytes, name: str, is_on: bool) {
+    if !is_on { return }
+    out.push_byte(' ')
+    out.push_str(name)
+    out.push_str("=\"1\"")
+}
+
+/// Starts a row. Rows come from top to bottom, and those after the last one of an .xlsx are left out.
+pub fn Cells.row(mut c: Cells, row: u32, look: RowLook) {
+    c.close()
+    if row >= sheet_model.MAX_ROWS { return }
+    c.row = row
+    c.is_open = true
+    c.next = 0
+    c.out.text.push_str("<row r=\"")
+    c.out.text.push_u64(row.to_u64() + 1)
+    c.out.text.push_byte('"')
+    if look.style is .Some(style) {
+        c.out.text.push_str(" s=\"")
+        c.out.text.push_u64(style.to_u64())
+        c.out.text.push_str("\" customFormat=\"1\"")
+    }
+    if look.height is .Some(height) {
+        c.out.text.push_str(" ht=\"")
+        c.out.text.push_str(decimal(height))
+        c.out.text.push_byte('"')
+    }
+    if look.level > 0 {
+        c.out.text.push_str(" outlineLevel=\"")
+        c.out.text.push_u64(std.num.min(look.level, 7).to_u64())
+        c.out.text.push_byte('"')
+    }
+    push_flag(mut c.out.text, "hidden", look.is_hidden)
+    push_flag(mut c.out.text, "customHeight", look.has_own_height)
+    push_flag(mut c.out.text, "collapsed", look.is_collapsed)
+    push_flag(mut c.out.text, "thickTop", look.is_thick_top)
+    push_flag(mut c.out.text, "thickBot", look.is_thick_bottom)
+    c.out.text.push_byte('>')
+}
+
+fn Cells.close(mut c: Cells) {
+    if c.is_open { c.out.text.push_str("</row>") }
+    c.is_open = false
+    c.out.pack_piece()
+}
+
+/// Adds a cell to the row that was started last. Cells come from left to right, and others are left out.
+pub fn Cells.cell(mut c: Cells, col: u32, style: u32, content: Content, formula: Option<Formula>) {
+    if !c.is_open || col >= sheet_model.MAX_COLS || col < c.next { return }
+    c.next = col + 1
+    let own = sheet_model.Area { top: c.row, left: col, bottom: c.row, right: col }
+    c.area = .Some(if c.area is .Some(area) { area.union(own) } else { own })
+    c.out.text.push_str("<c r=\"")
+    push_col(mut c.out.text, col)
+    c.out.text.push_u64(c.row.to_u64() + 1)
+    c.out.text.push_byte('"')
+    if style > 0 {
+        c.out.text.push_str(" s=\"")
+        c.out.text.push_u64(style.to_u64())
+        c.out.text.push_byte('"')
+    }
+    let is_result = formula.is_some()
+    match content {
+        .Empty => {
+            if !is_result {
+                c.out.text.push_str("/>")
+                return
+            }
+        }
+        .Number(_) => {}
+        .Shared(_) => c.out.text.push_str(" t=\"s\"")
+        // Text of a formula is written as a plain value.
+        .Text(_) => c.out.text.push_str(if is_result { " t=\"str\"" } else { " t=\"inlineStr\"" })
+        .Rich(_) => c.out.text.push_str(" t=\"inlineStr\"")
+        .Bool(_) => c.out.text.push_str(" t=\"b\"")
+        .Error(_) => c.out.text.push_str(" t=\"e\"")
+    }
+    c.out.text.push_byte('>')
+    if formula is .Some(own_formula) { own_formula.write(mut c.out.text) }
+    content.write(is_result, mut c.out.text)
+    c.out.text.push_str("</c>")
+}
+
+fn push_escaped_text(mut out: std.bytes.Bytes, text: str) { office_files.push_escaped(mut out, text, .Sheet, false) }
+
+fn Formula.write(f: Formula, mut out: std.bytes.Bytes) {
+    match f {
+        .Own(text) => {
+            out.push_str("<f>")
+            push_escaped_text(mut out, text)
+            out.push_str("</f>")
+        }
+        .SharedStart(shared) => {
+            out.push_str("<f t=\"shared\" ref=\"${shared.area}\" si=\"${shared.number}\">")
+            push_escaped_text(mut out, shared.text)
+            out.push_str("</f>")
+        }
+        .Shared(number) => {
+            out.push_str("<f t=\"shared\" si=\"")
+            out.push_u64(number)
+            out.push_str("\"/>")
+        }
+        .Array(array) => {
+            out.push_str("<f t=\"array\" ref=\"${array.area}\">")
+            push_escaped_text(mut out, array.text)
+            out.push_str("</f>")
+        }
+        .Data(element) => element.write(mut out)
+    }
+}
+
+fn Content.write(content: Content, is_result: bool, mut out: std.bytes.Bytes) {
+    match content {
+        .Empty => {}
+        .Number(value) => {
+            out.push_str("<v>")
+            push_number(mut out, value)
+            out.push_str("</v>")
+        }
+        .Shared(number) => {
+            out.push_str("<v>")
+            out.push_u64(number.to_u64())
+            out.push_str("</v>")
+        }
+        .Text(text) => {
+            out.push_str(if is_result { "<v>" } else { "<is><t xml:space=\"preserve\">" })
+            if text.contains("_x") { push_escaped_text(mut out, sheet_parts.escape_text(text)) } else { push_escaped_text(mut out, text) }
+            out.push_str(if is_result { "</v>" } else { "</t></is>" })
+        }
+        .Rich(text) => text.write(mut out)
+        .Bool(value) => out.push_str(if value { "<v>1</v>" } else { "<v>0</v>" })
+        .Error(name) => {
+            out.push_str("<v>")
+            out.push_str(name)
+            out.push_str("</v>")
+        }
+    }
+}
+
+/// A number as files store it. Those that aren't finite become 0.
+fn push_number(mut out: std.bytes.Bytes, value: f64) {
+    if !value.is_finite() {
+        out.push_byte('0')
+        return
+    }
+    // Most numbers are whole. Zero can have a sign.
+    if value > -1e15 && value < 1e15 && value != 0.0 {
+        let whole = value.to_i64()
+        if whole.to_f64() == value {
+            out.push_i64(whole)
+            return
+        }
+    }
+    out.push_str(sheet_parts.format_number(value))
+}
+
+fn push_col(mut out: std.bytes.Bytes, col: u32) {
+    if col >= 26 { push_col(mut out, col / 26 - 1) }
+    out.push_byte('A' + (col % 26).to_u8())
+}
+
+/// The whole part, with what comes before and after the rows.
+fn Cells.finish(move c: Cells, before: str, after: str) -> office_files.Packed {
+    c.close()
+    c.out.finish(before, after)
+}

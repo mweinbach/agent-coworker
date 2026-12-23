@@ -1,0 +1,312 @@
+/// The workbook part of an .xlsb, and the texts that all sheets share.
+namespace sheet_older
+
+const MAX_WINDOWS: u64 = 16
+
+/// A sheet in the list of the workbook.
+struct SheetEntry {
+    state: u32
+    /// The connection to the part with the sheet.
+    link: Option<str>
+    name: str
+}
+
+/// A connection to a part for another workbook, with its place in [[NameLinks.books]].
+struct OutsideLink { index: u64, id: str }
+
+struct Globals {
+    looks: RawLooks = RawLooks {}
+    links: NameLinks = NameLinks {}
+    string_count: u64 = 0
+    sheets: Vec<SheetEntry> = []
+    outside: Vec<OutsideLink> = []
+    /// The windows with their settings.
+    windows: Vec<Element> = []
+}
+
+/// The number of a cell format, or 0 for one that isn't there.
+fn Globals.look(g: Globals, number: u32) -> u32 { if number.to_u64() < g.looks.formats { number } else { 0 } }
+
+fn read_globals(part: [u8], mut book: Book) -> Globals {
+    let g = Globals {}
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) { let _ = g.read(record, mut book) }
+    g
+}
+
+fn Globals.read(mut g: Globals, record: Record, mut book: Book) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x99 => read_workbook_properties(mut r, mut book.properties)?
+        0x9C => {
+            let state = r.u32()?
+            r.skip(4)?
+            let link = maybe_text(mut r)?
+            g.sheets.push(SheetEntry { state, link, name: counted_text(mut r)? })
+        }
+        0x9E if g.windows.len() < MAX_WINDOWS => g.windows.push(read_window(mut r)?)
+        0x9D => read_calculation(mut r, mut book)?
+        0x27 => g.links.names.push(read_name(mut r)?)
+        0x163 => {
+            let id = counted_text(mut r)?
+            if g.links.books.len() < MAX_BOOKS { g.outside.push(OutsideLink { index: g.links.books.len(), id }) }
+            g.links.add(.Unused)
+        }
+        0x165 | 0x166 => g.links.add(.Own)
+        0x29B => g.links.add(.AddIn)
+        0x169 => {
+            let name = counted_text(mut r)?
+            if !g.links.books.is_empty() { g.links.books[g.links.books.len() - 1].names.push(name) }
+        }
+        0x16A => {
+            r.skip(4)?
+            while r.len32() is .Some(number) {
+                let first = r.i32()?
+                g.links.places.push(LinkPlace { book: number, first, last: r.i32()? })
+            }
+        }
+        0x216 => {
+            let password = r.u16()?
+            r.skip(2)?
+            let e = workbook_protection(r.u16()?)?
+            if password != 0 { e.set("workbookPassword", short_password(password)) }
+            book.settings.push(e)
+        }
+        0x2A5 => {
+            let spins = r.u32()?
+            r.skip(4)?
+            let e = workbook_protection(r.u16()?)?
+            read_password(mut r, spins, "workbook", mut e)?
+            book.settings.push(e)
+        }
+        0x224 => {
+            let is_advised = r.u16()? != 0
+            let password = r.u16()?
+            let e = Element.new("fileSharing")
+            e.set_if("readOnlyRecommended", is_advised)
+            if some_text(mut r)? is .Some(user) { e.set("userName", user) }
+            if password != 0 { e.set("reservationPassword", short_password(password)) }
+            if is_advised || password != 0 { book.settings.push(e) }
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// Reads the texts that cells refer to by number.
+fn Globals.read_strings(mut g: Globals, part: [u8], mut book: Book) {
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) {
+        if record.kind != 0x13 { continue }
+        let r = record.reader()
+        // The place of a damaged text is kept.
+        match g.rich(mut r, "si") ?? .Plain("") {
+            .Plain(text) => book.strings.add(text)
+            .Parts(item) => book.strings.add_element(item)
+        }
+    }
+    g.string_count = book.strings.count()
+}
+
+enum Rich { Plain(str), Parts(Element) }
+
+/// A text, the places where its looks change, and how it is read aloud.
+struct RichParts { text: str, looks: Vec<LookStart>, sounds: Option<Vec<Element>> }
+
+/// Text that can have several looks.
+fn Globals.rich(g: Globals, mut r: ByteReader, name: str) -> Option<Rich> {
+    let parts = g.rich_parts(mut r)?
+    if parts.looks.is_empty() && parts.sounds.is_none() { return .Some(.Plain(parts.text)) }
+    let item = rich_text(name, split_looks(parts.text, parts.looks))
+    if parts.sounds is .Some(sounds) { for i in 0..sounds.len() { item.push(sounds[i].clone()) } }
+    .Some(.Parts(item))
+}
+
+fn Globals.rich_parts(g: Globals, mut r: ByteReader) -> Option<RichParts> {
+    let flags = r.u8()?
+    let text = counted_text(mut r)?
+    let looks: Vec<LookStart> = []
+    if flags & 1 != 0 {
+        for _ in 0..r.u32()? {
+            let at = r.len16()?
+            let font = r.len16()?
+            let look: Option<Element> = if font < g.looks.fonts.len() { .Some(g.looks.fonts[font].element(.Run)) } else { .None }
+            looks.push(LookStart { at, look })
+        }
+    }
+    let sounds: Option<Vec<Element>> = if flags & 2 != 0 { read_sounds(mut r) } else { .None }
+    .Some(RichParts { text, looks, sounds })
+}
+
+fn read_sounds(mut r: ByteReader) -> Option<Vec<Element>> {
+    let text = counted_text(mut r)?
+    let runs: Vec<SoundRun> = []
+    let font: u64 = 0
+    let flags: u16 = 0
+    for _ in 0..r.u32()? {
+        let from = r.len16()?
+        let start = r.len16()?
+        runs.push(SoundRun { from, start, length: r.len16()? })
+        font = r.len16()?
+        flags = r.u16()?
+    }
+    reading_aid(text, runs, font, flags)
+}
+
+/// Reads the part with the notes of a sheet.
+fn Globals.read_notes(g: Globals, part: [u8]) -> Vec<Note> {
+    let authors: Vec<str> = []
+    let notes: Vec<Note> = []
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) {
+        let r = record.reader()
+        match record.kind {
+            632 => authors.push(counted_text(mut r) ?? "")
+            635 => {
+                let author = text_at(authors, r.len32() ?? authors.len()) ?? ""
+                if read_area(mut r) is .Some(area) { notes.push(Note { at: CellAt { row: area.top, col: area.left }, author }) }
+            }
+            637 if !notes.is_empty() => {
+                if g.rich_parts(mut r) is .Some(own) { notes[notes.len() - 1].text = split_looks(own.text, own.looks) }
+            }
+            _ => {}
+        }
+    }
+    notes
+}
+
+/// Learns the names of all tables, which formulas of other sheets can use.
+fn Globals.read_tables(mut g: Globals, package: office_files.Package) fails { office_files.Error } {
+    for part in package.names() {
+        if !part.starts_with("xl/tables/") || !part.ends_with(".bin") { continue }
+        let content = package.read(part)?
+        let own: Option<NumberedTable> = .None
+        let columns: Vec<str> = []
+        let at: u64 = 0
+        while next_record(content, mut at) is .Some(record) {
+            let r = record.reader()
+            if record.kind == 0x157 {
+                own = read_table_name(mut r)
+                columns = []
+            }
+            if record.kind == 0x15B { columns.push(read_column_name(mut r) ?? "") }
+        }
+        if own is .Some(table) { g.links.tables.insert(table.number, TableName { name: table.name.clone(), columns }) }
+    }
+}
+
+/// The flags of a workbook, with their places. The third one is on unless the file says otherwise.
+const BOOK_FLAGS: [(u32, str); 7] = [
+    (0, "date1904"), (3, "filterPrivacy"), (5, "showInkAnnotation"), (6, "backupFile"), (10, "hidePivotFieldList"),
+    (12, "checkCompatibility"), (18, "refreshAllConnections"),
+]
+
+fn read_workbook_properties(mut r: ByteReader, mut e: Element) -> Option<()> {
+    let flags = r.u32()?
+    let version = r.u32()?
+    for i in 0..BOOK_FLAGS.len() {
+        let is_on = has_bit(flags, BOOK_FLAGS[i].0)
+        if is_on != (BOOK_FLAGS[i].0 == 5) { e.set(BOOK_FLAGS[i].1, if is_on { "1" } else { "0" }) }
+    }
+    if flags >> 8 & 3 == 1 { e.set("updateLinks", "never") }
+    if flags >> 8 & 3 == 2 { e.set("updateLinks", "always") }
+    if flags >> 13 & 3 == 1 { e.set("showObjects", "placeholders") }
+    if flags >> 13 & 3 == 2 { e.set("showObjects", "none") }
+    if version != 0 { e.set("defaultThemeVersion", "$version") }
+    let name = counted_text(mut r) ?? ""
+    if !name.is_empty() { e.set("codeName", name) }
+    .Some(())
+}
+
+fn read_window(mut r: ByteReader) -> Option<Element> {
+    let e = Element.new("workbookView")
+    for name in ["xWindow", "yWindow", "windowWidth", "windowHeight"] { e.set(name, "${r.i32()?}") }
+    e.set("tabRatio", "${std.num.min(r.u32()?, 1000)}")
+    for name in ["firstSheet", "activeTab"] {
+        let index = r.u32()?
+        if index > 0 { e.set(name, "$index") }
+    }
+    let flags = r.u8()?.to_u32()
+    if flags & 3 != 0 { e.set("visibility", if has_bit(flags, 1) { "veryHidden" } else { "hidden" }) }
+    e.set_if("minimized", has_bit(flags, 2))
+    if !has_bit(flags, 3) { e.set("showHorizontalScroll", "0") }
+    if !has_bit(flags, 4) { e.set("showVerticalScroll", "0") }
+    if !has_bit(flags, 5) { e.set("showSheetTabs", "0") }
+    if !has_bit(flags, 6) { e.set("autoFilterDateGrouping", "0") }
+    .Some(e)
+}
+
+fn read_calculation(mut r: ByteReader, mut book: Book) -> Option<()> {
+    r.skip(4)?
+    let mode = r.u32()?
+    let count = r.u32()?
+    let delta = r.f64()?
+    r.skip(4)?
+    let flags = r.u16()?.to_u32()
+    let e = Element {}
+    if mode == 0 { e.set("calcMode", "manual") }
+    if mode == 2 { e.set("calcMode", "autoNoTable") }
+    if !has_bit(flags, 1) { e.set("refMode", "R1C1") }
+    e.set_if("iterate", has_bit(flags, 2))
+    if count != 100 { e.set("iterateCount", "${std.num.min(count, 32767)}") }
+    if std.f64.is_finite(delta) && delta != 0.001 { e.set("iterateDelta", decimal(delta)) }
+    e.set_if("fullCalcOnLoad", has_bit(flags, 0))
+    if !has_bit(flags, 5) { e.set("calcOnSave", "0") }
+    book.calculation = .Some(e)
+    if !has_bit(flags, 3) { book.precision = .Some("0") }
+    .Some(())
+}
+
+fn read_name(mut r: ByteReader) -> Option<Name> {
+    let flags = r.u32()?
+    let key = r.u8()?
+    let sheet = r.u32()?
+    let name = counted_text(mut r)?
+    let own = read_formula(mut r)?
+    if flags & 0x20 != 0 && !name.starts_with("_xlnm.") { name = "_xlnm.$name" }
+    let tokens = own.tokens(r.data)
+    let formula: Vec<u8> = tokens.tokens.to_vec()
+    formula.push_bytes(tokens.extra)
+    let comment = some_text(mut r) ?? .None
+    .Some(Name {
+        // The last flags have other places in an .xls.
+        flags: (flags & 0x3F | (flags >> 15 & 3) << 13).to_u16()
+        key
+        sheet: if sheet == NO_NUMBER { 0 } else { sheet.to_u64() + 1 }
+        name
+        formula
+        formula_size: own.size
+        comment
+    })
+}
+
+fn workbook_protection(flags: u16) -> Option<Element> {
+    let e = Element.new("workbookProtection")
+    e.set_if("lockStructure", flags & 1 != 0)
+    e.set_if("lockWindows", flags & 2 != 0)
+    e.set_if("lockRevision", flags & 4 != 0)
+    if e.attributes.is_empty() { .None } else { .Some(e) }
+}
+
+/// The check of a password in four digits.
+fn short_password(check: u16) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(check.to_u64(), 4, .Upper)
+    out.into_str_lossy()
+}
+
+/// The scrambled password of a protection. The names of its attributes start with `prefix`, or with a small letter without one.
+fn read_password(mut r: ByteReader, spins: u32, prefix: str, mut e: Element) -> Option<()> {
+    let size = r.len32()?
+    let hash = std.enc.base64_str(r.take(size)?, .Standard)
+    let more = r.len32()?
+    let salt = std.enc.base64_str(r.take(more)?, .Standard)
+    let method = maybe_text(mut r)?
+    if size == 0 { return .Some(()) }
+    let start = if prefix.is_empty() { ["algorithm", "hash", "salt", "spin"] } else { ["${prefix}Algorithm", "${prefix}Hash", "${prefix}Salt", "${prefix}Spin"] }
+    e.set("${start[0]}Name", method?)
+    e.set("${start[1]}Value", hash)
+    e.set("${start[2]}Value", salt)
+    e.set("${start[3]}Count", "$spins")
+    .Some(())
+}

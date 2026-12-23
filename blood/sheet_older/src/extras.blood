@@ -1,0 +1,129 @@
+/// What Excel 2010 added to sheets: more about bars in cells, and small charts in cells. An .xlsx has these in a list of
+/// extensions at its end.
+namespace sheet_older
+
+const FORMULAS_2006: str = "http://schemas.microsoft.com/office/excel/2006/main"
+const RULES_URI: str = "{78C0D931-6437-407d-A8EE-F0AAD7539E65}"
+const CHARTS_URI: str = "{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"
+
+/// An extension with one element in it.
+fn extension(uri: str, move inner: Element) -> Element { Element.new("ext").with("uri", uri).with("xmlns:x14", NEWER).with_child(inner) }
+
+struct NamedColor { name: str, color: Color }
+
+/// How a bar looks beyond what Excel 2007 knows.
+pub struct BarLook {
+    pub id: str = ""
+    priv direction: u8
+    priv axis: u8
+    priv flags: u8
+    priv marks: Vec<Mark> = []
+    priv lengths: BarLengths = BarLengths {}
+    priv shows_value: bool = true
+    priv colors: Vec<NamedColor> = []
+}
+
+pub fn BarLook.new(direction: u8, axis: u8, flags: u8) -> BarLook { BarLook { direction, axis, flags } }
+
+/// The values and the colors of a bar.
+pub struct BarParts {
+    /// Where the shortest and the longest bar are.
+    pub marks: Vec<Mark>
+    pub lengths: BarLengths = BarLengths {}
+    pub shows_value: bool = true
+    /// Only the colors that are used, so what each is for follows from the rest.
+    pub colors: Vec<Color> = []
+    /// A bar that adds to an older one has no color of its own.
+    pub has_own_color: bool = true
+}
+
+fn BarLook.on(look: BarLook, bit: u8) -> bool { look.flags >> bit & 1 != 0 }
+
+pub fn BarLook.finish(mut look: BarLook, move parts: BarParts) {
+    let uses = [
+        ("x14:fillColor", parts.has_own_color)
+        ("x14:borderColor", look.on(0))
+        ("x14:negativeFillColor", look.on(2))
+        ("x14:negativeBorderColor", look.on(0) && look.on(3))
+        ("x14:axisColor", look.axis != 2)
+    ]
+    look.colors = []
+    for (name, is_used) in uses {
+        let place = look.colors.len()
+        if is_used && place < parts.colors.len() { look.colors.push(NamedColor { name: name.clone(), color: parts.colors[place] }) }
+    }
+    look.lengths = parts.lengths
+    look.shows_value = parts.shows_value
+    look.marks = std.mem.take(mut parts.marks)
+}
+
+/// The bar as Excel 2007 can show it.
+pub fn BarLook.usual(look: BarLook) -> Option<Element> {
+    if look.marks.is_empty() || look.colors.is_empty() || look.colors[0].name != "x14:fillColor" { return .None }
+    let marks = look.marks.clone()
+    for i in 0..marks.len() {
+        if marks[i].kind == 8 { marks[i].kind = 2 } else if marks[i].kind == 9 { marks[i].kind = 3 }
+    }
+    .Some(data_bar(marks, look.colors[0].color, look.lengths, look.shows_value))
+}
+
+fn BarLook.element(look: BarLook) -> Option<Element> {
+    if look.marks.is_empty() { return .None }
+    let e = Element.new("x14:dataBar")
+    e.set("minLength", "${std.num.min(look.lengths.shortest, 100)}")
+    e.set("maxLength", "${std.num.min(look.lengths.longest, 100)}")
+    if !look.shows_value { e.set("showValue", "0") }
+    if look.on(0) { e.set("border", "1") }
+    if !look.on(1) { e.set("gradient", "0") }
+    if look.direction == 1 { e.set("direction", "leftToRight") }
+    if look.direction == 2 { e.set("direction", "rightToLeft") }
+    if !look.on(2) { e.set("negativeBarColorSameAsPositive", "1") }
+    if look.on(3) { e.set("negativeBarBorderColorSameAsPositive", "0") }
+    if look.axis == 1 { e.set("axisPosition", "middle") }
+    if look.axis == 2 { e.set("axisPosition", "none") }
+    for i in 0..look.marks.len() { e.push(newer_mark(look.marks[i])) }
+    for i in 0..look.colors.len() { e.push(look.colors[i].color.element(look.colors[i].name)) }
+    .Some(e)
+}
+
+fn newer_mark(mark: Mark) -> Element {
+    let kind = if mark.kind == 8 { "autoMin" } else if mark.kind == 9 { "autoMax" } else { mark_name(mark.kind) }
+    let value = Element.new("x14:cfvo").with("type", kind)
+    if mark.formula is .Some(formula) {
+        value.push(Element.new("xm:f").with_text(formula))
+    } else if mark.kind != 2 && mark.kind != 3 && mark.kind != 8 && mark.kind != 9 {
+        value.push(Element.new("xm:f").with_text(number_text(mark.number)))
+    }
+    value
+}
+
+/// The bars of a rule, and the cells that have them.
+pub struct SheetBar { pub areas: Vec<sheet_model.Area>, pub look: BarLook }
+
+/// The newer looks of all bars on a sheet.
+pub fn bar_extension(bars: [SheetBar]) -> Option<Element> {
+    let list = Element.new("x14:conditionalFormattings")
+    for i in 0..bars.len {
+        if bars[i].areas.is_empty() { continue }
+        let .Some(look) = bars[i].look.element() else { continue }
+        let rule = Element.new("x14:cfRule").with("type", "dataBar").with("id", bars[i].look.id).with_child(look)
+        let places = Element.new("xm:sqref").with_text(area_list(bars[i].areas))
+        list.push(Element.new("x14:conditionalFormatting").with("xmlns:xm", FORMULAS_2006).with_child(rule).with_child(places))
+    }
+    if list.children.is_empty() { .None } else { .Some(extension(RULES_URI, list)) }
+}
+
+/// A group of small charts, and the elements of its charts.
+pub struct ChartGroup { pub group: Element, pub charts: Vec<Element> = [] }
+
+/// Groups of small charts, each with the cells of its charts.
+pub fn chart_extension(move groups: Vec<ChartGroup>) -> Option<Element> {
+    let list = Element.new("x14:sparklineGroups").with("xmlns:xm", FORMULAS_2006)
+    for own in groups {
+        if own.charts.is_empty() { continue }
+        let charts = Element.new("x14:sparklines")
+        for chart in own.charts { charts.push(chart.clone()) }
+        list.push(own.group.clone().with_child(charts))
+    }
+    if list.children.is_empty() { .None } else { .Some(extension(CHARTS_URI, list)) }
+}

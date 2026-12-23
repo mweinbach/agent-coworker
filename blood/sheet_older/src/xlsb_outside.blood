@@ -1,0 +1,161 @@
+/// The parts of an .xlsb for other workbooks and programs that its formulas use.
+namespace sheet_older
+
+/// Values that all other workbooks together may have.
+const MAX_OUTSIDE_VALUES: u64 = 1048576
+
+/// Reads the parts that the workbook is connected to. `links` are the connections of the workbook.
+fn Globals.read_outside(mut g: Globals, package: office_files.Package, links: [office_files.Relation]) fails { office_files.Error } {
+    let left = MAX_OUTSIDE_VALUES
+    // The first book that each part is for.
+    let done: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let same: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..g.outside.len() {
+        let .Some(link) = link_with_id(links, g.outside[i].id) else { continue }
+        if link.is_external || !package.has(link.path) { continue }
+        // A damaged file can name one part very often. It is read once, and formulas mean the first book then.
+        if done.get_cloned(link.path) is .Some(first) {
+            same.insert(g.outside[i].index, first)
+            continue
+        }
+        done.insert(link.path.clone(), g.outside[i].index)
+        let content = package.read(link.path)?
+        let targets = package.relations(link.path)?
+        let reader = OutsideReader { left }
+        let at: u64 = 0
+        while next_record(content, mut at) is .Some(record) { let _ = reader.read(record, targets) }
+        left = reader.left
+        if reader.source() is .Some(source) { g.links.set_outside(g.outside[i].index, source, std.mem.take(mut reader.all_names)) }
+    }
+    if same.is_empty() { return }
+    for i in 0..g.links.places.len() {
+        if same.get_cloned(g.links.places[i].book) is .Some(first) { g.links.places[i].book = first }
+    }
+}
+
+@derive(Copy, Eq)
+enum OutsideKind { Unknown, Book, Program, Object }
+
+struct OutsideReader {
+    kind: OutsideKind = .Unknown
+    /// The address of a file, or the name of a program.
+    first: str = ""
+    second: str = ""
+    sheets: Vec<str> = []
+    names: Vec<OutsideName> = []
+    items: Vec<Item> = []
+    cells: Vec<OutsideCell> = []
+    all_names: Vec<str> = []
+    /// The name or item whose records come now.
+    item: Item = Item {}
+    is_open: bool = false
+    formula: Option<str> = .None
+    flags: u16 = 0
+    name_sheet: u64 = 0
+    sheet: u64 = 0
+    row: u32 = 0
+    left: u64
+}
+
+fn OutsideReader.source(mut o: OutsideReader) -> Option<Outside> {
+    let first = o.first.clone()
+    let items = std.mem.take(mut o.items)
+    match o.kind {
+        .Unknown => .None
+        .Book => .Some(.Book(OutsideBook { address: first, sheets: std.mem.take(mut o.sheets), names: std.mem.take(mut o.names), cells: std.mem.take(mut o.cells) }))
+        .Program => .Some(.Program(OutsideProgram { service: first, topic: o.second.clone(), items }))
+        .Object => .Some(.Object(OutsideObject { address: first, program: o.second.clone(), items }))
+    }
+}
+
+fn OutsideReader.read(mut o: OutsideReader, record: Record, links: [office_files.Relation]) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x168 => {
+            let kind = r.u16()?
+            let first = counted_text(mut r)?
+            let second = maybe_text(mut r)? ?? ""
+            if kind != 1 { first = target_of(link_with_id(links, first)?) }
+            o.kind = if kind == 1 { .Program } else if kind == 2 { .Object } else { .Book }
+            o.first = first
+            o.second = second
+            o.sheets = []
+            o.names = []
+            o.items = []
+            o.cells = []
+        }
+        0x167 => {
+            if o.kind != .Book { return .None }
+            for _ in 0..r.u32()? { o.sheets.push(counted_text(mut r)?) }
+        }
+        0x241 => {
+            o.item = Item { name: counted_text(mut r)? }
+            o.is_open = true
+            o.formula = .None
+            o.flags = 0
+            o.name_sheet = 0
+        }
+        0x242 => {
+            o.item.rows = r.len32()?
+            o.item.cols = r.len32()?
+        }
+        0x244 => o.add_value(.Number(r.f64()?))
+        0x245 => o.add_value(.Error(error_name(r.u8()?)))
+        0x246 => o.add_value(.Text(counted_text(mut r)?))
+        0x247 => o.add_value(.Empty)
+        0x248 => o.add_value(.Bool(r.u8()? != 0))
+        0x249 => {
+            let size = r.len32()?
+            let place = ByteReader.new(r.take(size)?)
+            if o.kind == .Book && o.is_open { o.formula = read_place(mut place, o.sheets) }
+        }
+        0x24A => {
+            o.flags = r.u16()?
+            o.name_sheet = r.len32()?
+        }
+        0x24B => o.add_name()
+        0x16B => { o.sheet = r.len32()? }
+        0x16E => { o.row = r.u32()? }
+        0x16F | 0x170 | 0x171 | 0x172 | 0x173 => {
+            let at = CellAt { row: o.row, col: r.u32()? }
+            let value: Known = match record.kind {
+                0x16F => .Empty
+                0x170 => .Number(r.f64()?)
+                0x171 => .Bool(r.u8()? != 0)
+                0x172 => .Error(error_name(r.u8()?))
+                _ => .Text(counted_text(mut r)?)
+            }
+            if o.kind == .Book && o.left > 0 {
+                o.left -= 1
+                o.cells.push(OutsideCell { sheet: o.sheet, at, value })
+            }
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+fn OutsideReader.add_value(mut o: OutsideReader, move value: Known) {
+    if !o.is_open || o.left == 0 { return }
+    o.left -= 1
+    o.item.values.push(value)
+}
+
+/// Ends a name or item, which has all of its records now.
+fn OutsideReader.add_name(mut o: OutsideReader) {
+    if !o.is_open { return }
+    o.is_open = false
+    let item = std.mem.replace(mut o.item, Item {})
+    o.all_names.push(item.name.clone())
+    if o.kind == .Unknown { return }
+    if o.kind == .Book {
+        let sheet: Option<u64> = if o.name_sheet > 0 { .Some(o.name_sheet - 1) } else { .None }
+        o.names.push(OutsideName { name: item.name.clone(), formula: std.mem.take(mut o.formula), sheet })
+        return
+    }
+    item.updates = o.flags & 2 != 0
+    item.is_picture = o.flags & 4 != 0
+    item.is_ole = o.flags & 8 != 0
+    if item.rows * item.cols != item.values.len() { item.values = [] }
+    o.items.push(item)
+}

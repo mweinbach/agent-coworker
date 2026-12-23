@@ -1,0 +1,82 @@
+/// Links from cells to the web, to files, and to places in the workbook.
+namespace sheet_older
+
+const URL_LINK: [u8; 16] = [0xE0, 0xC9, 0xEA, 0x79, 0xF9, 0xBA, 0xCE, 0x11, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B]
+const FILE_LINK: [u8; 16] = [0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]
+
+@derive(Eq)
+pub struct Link {
+    pub area: sheet_model.Area
+    pub address: Option<str> = .None
+    /// A place in the workbook or in the file that the link leads to.
+    pub place: Option<str> = .None
+    pub shown: Option<str> = .None
+    pub tip: Option<str> = .None
+}
+
+fn link_text(mut r: ByteReader) -> Option<str> {
+    let count = r.len32()?
+    .Some(until_end(r.wide(count)?))
+}
+
+/// The text before its first character with the number zero.
+fn until_end(text: str) -> str { text[..std.bytes.find_byte(text, 0, text.len(), 0)].clone() }
+
+fn unless_empty(move text: str) -> Option<str> { if text.is_empty() { .None } else { .Some(text) } }
+
+/// Reads a link the way that the older formats of Office share.
+pub fn Link.read(area: sheet_model.Area, mut r: ByteReader) -> Option<Link> {
+    r.skip(4)?
+    let flags = r.u32()?
+    let link = Link { area }
+    if flags >> 4 & 1 != 0 { link.shown = .Some(link_text(mut r)?) }
+    if flags >> 7 & 1 != 0 { let _ = link_text(mut r)? }
+    if flags & 1 != 0 { link.address = unless_empty(if flags >> 8 & 1 != 0 { link_text(mut r)? } else { read_target(mut r)? }) }
+    if flags >> 3 & 1 != 0 { link.place = unless_empty(link_text(mut r)?) }
+    .Some(link)
+}
+
+fn read_target(mut r: ByteReader) -> Option<str> {
+    let kind = r.take(16)?
+    if kind == URL_LINK {
+        let size = r.len32()?
+        let own = ByteReader.new(r.take(size)?)
+        return .Some(until_end(own.wide(size / 2)?))
+    }
+    if kind != FILE_LINK { return .None }
+    let ups = std.num.min(r.u16()?, 32)
+    let size = r.len32()?
+    let path = until_end(r.narrow(size)?)
+    r.skip(24)?
+    let more = r.len32()?
+    if more > 0 {
+        let own = ByteReader.new(r.take(more)?)
+        let length = own.len32()?
+        own.skip(2)?
+        path = until_end(own.wide(length / 2)?)
+    }
+    let is_full = path.starts_with("\\\\") || (path.len() > 1 && path.byte(1) == ':')
+    path = path.replace(" ", "%20")
+    if is_full { return .Some("file:///$path") }
+    let out = ""
+    for _ in 0..ups { out.push("../") }
+    out.push(path.replace("\\", "/"))
+    .Some(out)
+}
+
+/// Adds links to a sheet.
+pub fn add_links(mut sheet: Sheet, links: [Link]) {
+    let list = Element.new("hyperlinks")
+    for i in 0..links.len {
+        if links[i].address.is_none() && links[i].place.is_none() { continue }
+        let e = Element.new("hyperlink").with("ref", links[i].area)
+        if links[i].address is .Some(address) { e.set("r:id", sheet.links.add_outside("hyperlink", address)) }
+        set_text(mut e, "location", links[i].place)
+        set_text(mut e, "tooltip", links[i].tip)
+        set_text(mut e, "display", links[i].shown)
+        list.push(e)
+    }
+    sheet.add_list(list, false)
+}
+
+fn set_text(mut e: Element, name: str, text: Option<str>) { if text is .Some(own) && !own.is_empty() { e.set(name, own.clone()) } }

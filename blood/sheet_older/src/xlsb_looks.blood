@@ -1,0 +1,201 @@
+/// The styles part of an .xlsb. Its lists keep their order, so the numbers of cell formats stay.
+namespace sheet_older
+
+/// How many fonts, fills, borders, and styles are read.
+const MAX_LOOK_PARTS: u64 = 65000
+
+/// What formatted texts and cells need from the styles.
+struct RawLooks {
+    fonts: Vec<Font> = []
+    fills: Vec<u64> = []
+    borders: Vec<u64> = []
+    /// How many cell formats there are.
+    formats: u64 = 0
+    /// How many changes to looks there are before those that only newer versions have.
+    changes: u64 = 0
+    in_bases: bool = false
+    table_styles: Vec<Element> = []
+    default_table: Option<str> = .None
+    default_pivot: Option<str> = .None
+}
+
+/// Reads the part and puts everything into the styles of the new workbook.
+fn read_looks(part: [u8], mut looks: Looks) -> RawLooks {
+    let own = RawLooks {}
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) { let _ = own.read(record, mut looks) }
+    looks.fonts = []
+    for i in 0..own.fonts.len() { looks.fonts.push(own.fonts[i].element(.Styles)) }
+    looks.table_styles = table_styles(std.mem.take(mut own.table_styles), own.default_table, own.default_pivot)
+    own
+}
+
+fn RawLooks.read(mut own: RawLooks, record: Record, mut looks: Looks) -> Option<()> {
+    let r = record.reader()
+    match record.kind {
+        0x2C => {
+            let id = r.u16()?.to_u32()
+            looks.numbers.insert(id, counted_text(mut r)?)
+        }
+        0x2B if own.fonts.len() < MAX_LOOK_PARTS => own.fonts.push(read_font(mut r) ?? Font {})
+        0x2D if own.fills.len() < MAX_LOOK_PARTS => own.fills.push(looks.add_fill(read_fill(mut r) ?? Fill {}))
+        0x2E if own.borders.len() < MAX_LOOK_PARTS => own.borders.push(looks.add_border(read_border(mut r) ?? Border {}))
+        0x272 => { own.in_bases = true }
+        0x273 => { own.in_bases = false }
+        0x2F => {
+            let format = own.read_format(mut r) ?? Format {}
+            if own.in_bases {
+                if looks.bases.len() < MAX_FORMATS { looks.bases.push(format.element()) }
+            } else if looks.cells.len() < MAX_FORMATS {
+                looks.cells.push(format.element())
+                own.formats += 1
+            }
+        }
+        0x30 if looks.styles.len() < MAX_LOOK_PARTS => {
+            let base = r.len32()?
+            let flags = r.u16()?.to_u32()
+            let number = r.u8()?
+            let level = r.u8()?
+            let builtin: Option<Builtin> = if has_bit(flags, 0) { .Some(Builtin { number, level }) } else { .None }
+            looks.styles.push(NamedStyle { name: counted_text(mut r)?, base, builtin, is_hidden: has_bit(flags, 1), is_custom: has_bit(flags, 2) }.element())
+        }
+        0x1FB if looks.changes.len() < MAX_FORMATS => {
+            // Other parts name them by number, so the place of a damaged one is kept.
+            looks.changes.push(change_after(mut r, 2).element())
+            own.changes = looks.changes.len()
+        }
+        // The rules of newer versions count these on their own.
+        0x493 if looks.changes.len() < MAX_FORMATS => looks.changes.push(change_after(mut r, 6).element())
+        0x1FC => {
+            r.skip(4)?
+            let table = maybe_text(mut r)?
+            own.default_pivot = maybe_text(mut r)?
+            own.default_table = table
+        }
+        0x1FE => {
+            let flags = r.u16()?.to_u32()
+            r.skip(4)?
+            let style = Element.new("tableStyle").with("name", counted_text(mut r)?)
+            if !has_bit(flags, 1) { style.set("pivot", "0") }
+            if !has_bit(flags, 2) { style.set("table", "0") }
+            own.table_styles.push(style)
+        }
+        0x200 => {
+            let kind = r.u32()?
+            let size = r.u32()?
+            let part = table_part(kind, size, r.u32()?)?
+            if own.table_styles.is_empty() { return .None }
+            own.table_styles[own.table_styles.len() - 1].push(part)
+        }
+        0x1DB => {
+            let rgb = r.take(3)?
+            if looks.palette.len() < 64 { looks.palette.push([rgb[0], rgb[1], rgb[2]]) }
+        }
+        _ => {}
+    }
+    .Some(())
+}
+
+/// The change of looks after these bytes, or none at all when it is damaged.
+fn change_after(mut r: ByteReader, count: u64) -> Change {
+    if r.skip(count).is_none() { return Change {} }
+    read_change(mut r) ?? Change {}
+}
+
+fn RawLooks.read_format(own: RawLooks, mut r: ByteReader) -> Option<Format> {
+    let parent = r.u16()?
+    let number = r.u16()?.to_u32()
+    let font = r.len16()?
+    let fill = r.len16()?
+    let border = r.len16()?
+    let rotation = r.u8()?.to_u16()
+    let indent = r.u8()?.to_u16()
+    let flags = r.u32()?
+    let base: Option<u64> = if own.in_bases { .None } else { .Some(if parent == 0xFFFF { 0 } else { parent.to_u64() }) }
+    .Some(Format {
+        number
+        font: if font < own.fonts.len() { font } else { 0 }
+        fill: own.fills.get_cloned(fill) ?? 0
+        border: own.borders.get_cloned(border) ?? 0
+        parent: base
+        align: Align {
+            horizontal: .Some((flags & 7).to_u8())
+            vertical: .Some((flags >> 3 & 7).to_u8())
+            is_wrapped: .Some(has_bit(flags, 6))
+            rotation: .Some(rotation)
+            indent: .Some(indent)
+            justifies_last: .Some(has_bit(flags, 7))
+            shrinks: .Some(has_bit(flags, 8))
+            reading_order: .Some((flags >> 10 & 3).to_u8())
+        }
+        is_locked: has_bit(flags, 12)
+        is_hidden: has_bit(flags, 13)
+        has_button: has_bit(flags, 14)
+        is_quoted: has_bit(flags, 15)
+        used: (flags >> 16 & 0x3F).to_u8()
+    })
+}
+
+fn read_font(mut r: ByteReader) -> Option<Font> {
+    let size = r.u16()?.to_f64() / 20.0
+    let flags = r.u16()?.to_u32()
+    let weight = r.u16()?
+    let script = r.u16()?
+    let underline = r.u8()?
+    let family = r.u8()?
+    let charset = r.u8()?
+    r.skip(1)?
+    let color = Color.read(mut r)?
+    let scheme = r.u8()?
+    .Some(Font {
+        name: counted_text(mut r)?
+        size
+        bold: weight >= 600
+        italic: has_bit(flags, 1)
+        strike: has_bit(flags, 3)
+        outline: has_bit(flags, 4)
+        shadow: has_bit(flags, 5)
+        condense: has_bit(flags, 6)
+        extend: has_bit(flags, 7)
+        underline
+        script
+        family
+        charset
+        scheme
+        color: .Some(color)
+    })
+}
+
+/// The number of a pattern that is a gradient.
+const GRADIENT: u32 = 0x28
+
+fn read_fill(mut r: ByteReader) -> Option<Fill> {
+    let pattern = r.u32()?
+    let front = Color.read(mut r)?
+    let back = Color.read(mut r)?
+    if pattern != GRADIENT { return .Some(Fill { pattern: .Some(pattern), front: .Some(front), back: .Some(back) }) }
+    let gradient = Gradient.read(mut r)?
+    for _ in 0..std.num.min(r.len32()?, MAX_STOPS) {
+        let color = Color.read(mut r)?
+        gradient.stops.push(Stop { place: r.f64()?, color })
+    }
+    .Some(Fill { gradient: .Some(gradient) })
+}
+
+fn read_border(mut r: ByteReader) -> Option<Border> {
+    let flags = r.u8()?.to_u32()
+    let edges: Vec<Edge> = []
+    for _ in 0..5u64 {
+        let line = r.u16()?.to_u32()
+        edges.push(Edge { line, color: .Some(Color.read(mut r)?) })
+    }
+    .Some(Border {
+        top: .Some(edges[0])
+        bottom: .Some(edges[1])
+        left: .Some(edges[2])
+        right: .Some(edges[3])
+        diagonal: .Some(edges[4])
+        is_down: has_bit(flags, 0)
+        is_up: has_bit(flags, 1)
+    })
+}

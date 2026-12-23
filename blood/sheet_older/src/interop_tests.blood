@@ -1,0 +1,329 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/sheet_older.rs`.
+namespace sheet_older
+
+const INTEROP: str = "interop/sheet_older/"
+
+/// Numbers that look random and are the same in Rust. What is made from them has to take them in the same order.
+@derive(Copy)
+struct Noise { state: u64 }
+
+fn Noise.pick(mut n: Noise, limit: u64) -> u64 {
+    n.state = n.state * 1103515245 + 12345 & 0xFFFFFFFF
+    (n.state >> 8) % limit
+}
+
+fn Noise.flag(mut n: Noise) -> bool { n.pick(2) == 1 }
+
+fn Noise.some(mut n: Noise) -> bool { n.pick(3) > 0 }
+
+fn Noise.number(mut n: Noise) -> f64 {
+    let numbers: [f64; 12] = [0.0, 0.5, 1.0, -1.0, 12.75, 1e-9, 1e20, 0.0 / 0.0, 1.0 / 0.0, -0.25, 400.0, 0.1]
+    numbers[n.pick(12)]
+}
+
+const NOISE_TEXTS: [str; 11] = ["", "a", " b ", "x<y>&\"'", "_x0041_", "Größe\u{a0}", "line\nbreak", "日本", "A1", "=1+1", "R1C1"]
+
+fn Noise.text(mut n: Noise) -> str { NOISE_TEXTS[n.pick(11)].clone() }
+
+fn Noise.rgb(mut n: Noise) -> [u8; 3] {
+    let out: [u8; 3] = [0, 0, 0]
+    for i in 0..3 { out[i] = n.pick(256).to_u8() }
+    out
+}
+
+fn Noise.color(mut n: Noise) -> Color {
+    let tone: Tone = match n.pick(5) {
+        0 => .Auto
+        1 => .Indexed(n.pick(90).to_u32())
+        2 => .Indexed(n.pick(100000).to_u32())
+        3 => .Rgb(n.rgb())
+        _ => .Theme(n.pick(14).to_u32())
+    }
+    Color { tone, tint: n.number() }
+}
+
+fn Noise.some_color(mut n: Noise) -> Option<Color> { if n.some() { .Some(n.color()) } else { .None } }
+
+fn Noise.some_flag(mut n: Noise) -> Option<bool> { if n.some() { .Some(n.flag()) } else { .None } }
+
+fn Noise.some_pick(mut n: Noise, limit: u64) -> Option<u64> { if n.some() { .Some(n.pick(limit)) } else { .None } }
+
+fn Noise.font(mut n: Noise) -> Font {
+    Font {
+        name: n.text()
+        size: n.number()
+        bold: n.flag()
+        italic: n.flag()
+        strike: n.flag()
+        outline: n.flag()
+        shadow: n.flag()
+        condense: n.flag()
+        extend: n.flag()
+        underline: n.pick(40).to_u8()
+        script: n.pick(4).to_u16()
+        family: n.pick(8).to_u8()
+        charset: n.pick(200).to_u8()
+        scheme: n.pick(4).to_u8()
+        color: n.some_color()
+    }
+}
+
+fn Noise.gradient(mut n: Noise) -> Gradient {
+    let g = Gradient { is_path: n.flag(), degree: n.number() }
+    for i in 0..4 { g.inner[i] = n.number() }
+    for _ in 0..n.pick(4) { g.stops.push(Stop { place: n.number(), color: n.color() }) }
+    g
+}
+
+fn Noise.fill(mut n: Noise) -> Fill {
+    let gradient: Option<Gradient> = if n.pick(3) == 0 { .Some(n.gradient()) } else { .None }
+    let pattern: Option<u32> = if n.some_pick(21) is .Some(code) { .Some(code.to_u32()) } else { .None }
+    Fill { pattern, front: n.some_color(), back: n.some_color(), gradient }
+}
+
+fn Noise.edge(mut n: Noise) -> Option<Edge> { if n.some() { .Some(Edge { line: n.pick(16).to_u32(), color: n.some_color() }) } else { .None } }
+
+fn Noise.border(mut n: Noise) -> Border {
+    Border {
+        left: n.edge()
+        right: n.edge()
+        top: n.edge()
+        bottom: n.edge()
+        diagonal: n.edge()
+        vertical: n.edge()
+        horizontal: n.edge()
+        is_up: n.flag()
+        is_down: n.flag()
+    }
+}
+
+fn some_u8(value: Option<u64>) -> Option<u8> { .Some((value?).to_u8()) }
+
+fn some_u16(value: Option<u64>) -> Option<u16> { .Some((value?).to_u16()) }
+
+fn Noise.align(mut n: Noise) -> Align {
+    let a = Align { horizontal: some_u8(n.some_pick(10)), vertical: some_u8(n.some_pick(7)), is_wrapped: n.some_flag(), rotation: some_u16(n.some_pick(260)), indent: some_u16(n.some_pick(300)) }
+    if n.some_pick(40) is .Some(by) { a.relative_indent = .Some(by.to_i32() - 20) }
+    a.justifies_last = n.some_flag()
+    a.shrinks = n.some_flag()
+    a.reading_order = some_u8(n.some_pick(5))
+    a
+}
+
+fn Noise.format(mut n: Noise) -> Format {
+    Format {
+        number: n.pick(200).to_u32()
+        font: n.pick(9)
+        fill: n.pick(9)
+        border: n.pick(9)
+        parent: n.some_pick(9)
+        align: n.align()
+        is_locked: n.flag()
+        is_hidden: n.flag()
+        is_quoted: n.flag()
+        has_button: n.flag()
+        used: n.pick(64).to_u8()
+    }
+}
+
+/// A list of properties, most of which have the size that belongs to them.
+fn Noise.change(mut n: Noise) -> Vec<u8> {
+    let count = n.pick(6)
+    let out: Vec<u8> = [0, 0, count.to_u8(), 0]
+    for _ in 0..count {
+        let kind = n.pick(48)
+        let is_text = kind == 0x18 || kind == 0x26
+        let size = if kind == 1 || kind == 2 || kind == 5 {
+            8u64
+        } else if kind == 3 {
+            44
+        } else if kind == 4 {
+            18
+        } else if kind >= 6 && kind <= 12 {
+            10
+        } else if is_text {
+            2 + 2 * n.pick(4)
+        } else {
+            1 + n.pick(4)
+        }
+        for b in [kind.to_u8(), 0, size.to_u8() + 4, 0] { out.push(b) }
+        for i in 0..size {
+            if !is_text {
+                out.push(n.pick(5).to_u8())
+            } else if i == 0 {
+                // The length of a text.
+                out.push(((size - 2) / 2).to_u8())
+            } else {
+                out.push(if i % 2 == 0 { 'a' } else { 0 })
+            }
+        }
+    }
+    out
+}
+
+fn Noise.style(mut n: Noise) -> NamedStyle {
+    let s = NamedStyle { name: n.text(), base: n.pick(5) }
+    if n.some() { s.builtin = .Some(Builtin { number: n.pick(60).to_u8(), level: n.pick(9).to_u8() }) }
+    s.is_hidden = n.flag()
+    s.is_custom = n.flag()
+    s
+}
+
+fn Noise.looks(mut n: Noise) -> Looks {
+    let looks = Looks.new()
+    for _ in 0..n.pick(4) {
+        let code = n.text()
+        looks.numbers.insert(164 + n.pick(20).to_u32(), code)
+    }
+    for _ in 0..n.pick(3) { looks.fonts.push(n.font().element(.Styles)) }
+    for _ in 0..n.pick(5) {
+        let fill = looks.add_fill(n.fill())
+        let border = looks.add_border(n.border())
+        let format = n.format()
+        format.fill = fill
+        format.border = border
+        looks.cells.push(format.element())
+    }
+    for _ in 0..n.pick(3) {
+        looks.bases.push(n.format().element())
+        looks.styles.push(n.style().element())
+    }
+    for _ in 0..n.pick(5) {
+        let bytes = n.change()
+        let r = ByteReader.new(bytes)
+        if read_change(mut r) is .Some(change) { let _ = looks.add_change(change) }
+    }
+    for _ in 0..n.pick(2) * 64 { looks.palette.push(n.rgb()) }
+    looks
+}
+
+fn shown_text(text: Option<str>) -> str { match text { .Some(own) => std.json.encode(own), .None => "null" } }
+
+fn shown_element(e: Option<Element>) -> str { match e { .Some(own) => std.json.encode(own.to_xml()), .None => "null" } }
+
+fn made_look(kind: str, mut n: Noise) -> str {
+    match kind {
+        "color" => shown_text(.Some(n.color().element("color").to_xml()))
+        "font" => shown_text(.Some(n.font().element(.Styles).to_xml()))
+        "run font" => shown_text(.Some(n.font().element(.Run).to_xml()))
+        "fill" => shown_text(.Some(n.fill().element().to_xml()))
+        "border" => shown_text(.Some(n.border().element(false).to_xml()))
+        "changed border" => shown_text(.Some(n.border().element(true).to_xml()))
+        "align" => shown_element(n.align().element())
+        "format" => shown_text(.Some(n.format().element().to_xml()))
+        "change" => {
+            let bytes = n.change()
+            let r = ByteReader.new(bytes)
+            if read_change(mut r) is .Some(change) { shown_text(.Some(change.element().to_xml())) } else { "null" }
+        }
+        "style" => shown_text(.Some(n.style().element().to_xml()))
+        "style name" => {
+            let number = n.pick(60).to_u8()
+            shown_text(style_name(number, n.pick(9).to_u8()))
+        }
+        "table part" => {
+            let part = n.pick(40).to_u32()
+            let size = n.pick(12).to_u32()
+            shown_element(table_part(part, size, n.pick(9).to_u32()))
+        }
+        "number format" => {
+            let number: Option<u32> = if n.some_pick(180) is .Some(own) { .Some(own.to_u32()) } else { .None }
+            let code: Option<str> = if n.some() { .Some(n.text()) } else { .None }
+            if number_format(number, code) is .Some(own) { "[${own.id},${std.json.encode(own.code)}]" } else { "null" }
+        }
+        "run" => {
+            let palette: Vec<[u8; 3]> = []
+            for i in 0..n.pick(2) * 70 { palette.push([i.to_u8(), 1, 200]) }
+            shown_text(.Some(run_look("a:rPr", n.font(), palette)))
+        }
+        "corner" => {
+            let corner = Corner { col: n.pick(300), row: n.pick(300), dx: n.number() * 1000.0, dy: n.number() * 1000.0 }
+            let pixels = corner.pixels()
+            "[${std.json.encode(corner.to_xml("xdr:from"))},[${pixels[0]},${pixels[1]},${pixels[2]},${pixels[3]}]]"
+        }
+        "sheet" => {
+            let book: Option<u64> = if n.flag() { .Some(n.pick(20)) } else { .None }
+            let span = SheetSpan { first: n.text() }
+            let last = n.text()
+            if n.some() { span.last = .Some(last) }
+            shown_text(.Some(sheet_prefix(book, span)))
+        }
+        _ => shown_text(.Some(part_xml(n.looks().finish())))
+    }
+}
+
+test "looks are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}looks.json")?
+        assert all.len() > 500
+        let report = ""
+        for i in 0..all.len() {
+            let entry = all.at(i)?
+            let kind = "${entry.at(0)?.as_str() ?? ""}"
+            let n = Noise { state: (entry.at(1)?.as_u64() ?? 0) * 7919 }
+            let made = made_look(kind, mut n)
+            // Rust writes a size that is no number as it is, and all digits of the binary number nearest to 1e23.
+            let wanted = entry.at(2)?.encode().replace("sz=\\\"NaN\\\"", "sz=\\\"100\\\"").replace("<sz val=\\\"NaN\\\"", "<sz val=\\\"1\\\"").replace("99999999999999991611392", "100000000000000000000000")
+            if made != wanted { report.push("$kind $i: ${office_fixtures.difference(made, wanted)}\n") }
+        }
+        assert report == ""
+    }
+}
+
+struct FixtureNames { table: TableName }
+
+impl Names for FixtureNames {
+    fn sheet(names: FixtureNames, link: u16) -> Option<str> { if link == 0 { .Some("Data") } else if link == 1 { .Some("'My sheet'") } else { .None } }
+    fn old_sheet(names: FixtureNames, link: i16, first: u16, last: u16) -> Option<str> { if link < 0 && first < 5 { .Some("'$first:$last'") } else { .None } }
+    fn name(names: FixtureNames, number: u32) -> Option<str> { if number < 5 { .Some("Name$number") } else { .None } }
+    fn outer_name(names: FixtureNames, link: u16, number: u32) -> Option<str> {
+        match number {
+            1 => .Some("_xlfn.IFERROR")
+            2 => .Some(" _xlfn.CONCAT")
+            3 => .Some("[$link]!Rate")
+            _ => .None
+        }
+    }
+    fn table(names: FixtureNames, number: u32) -> Option<str> { if number == 1 { .Some(names.table.name.clone()) } else { .None } }
+    fn table_column(names: FixtureNames, number: u32, column: u64) -> Option<str> { text_at(names.table.columns, column) }
+}
+
+fn from_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let digit = 0u8
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let own = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if i % 2 == 0 { digit = own << 4 } else { out.push(digit | own) }
+    }
+    out
+}
+
+test "formulas are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}formulas.json")?
+        assert all.len() > 700
+        let report = ""
+        let names = FixtureNames { table: TableName { name: "Sales", columns: ["City", "Net [EUR] #1's"] } }
+        for i in 0..all.len() {
+            let entry = all.at(i)?
+            let version: Version = match entry.at(0)?.as_u64() ?? 0 {
+                0 => .Old
+                1 => .Xls
+                _ => .Xlsb
+            }
+            let hex = "${entry.at(1)?.as_str() ?? ""}"
+            let tokens = from_hex(hex)
+            let extra = from_hex("${entry.at(2)?.as_str() ?? ""}")
+            let own = Tokens { tokens, extra }
+            let numbers: Vec<u32> = []
+            for k in 3..7u64 { numbers.push((entry.at(k)?.as_u64() ?? 0).to_u32()) }
+            let cell = CellAt { row: numbers[0], col: numbers[1] }
+            let last = CellAt { row: numbers[0] + numbers[2], col: numbers[1] + numbers[3] }
+            let made = "[${shown_text(formula_text(names, version, own, cell, .Marked))},${shown_text(formula_text(names, version, own, cell, .All))},${moves_freely(names, version, own, cell, last)}]"
+            let wanted = "[${entry.at(7)?.encode()},${entry.at(8)?.encode()},${entry.at(9)?.encode()}]"
+            if made != wanted { report.push("$hex: ${office_fixtures.difference(made, wanted)}\n") }
+        }
+        assert report == ""
+    }
+}

@@ -1,0 +1,78 @@
+/// Small charts in cells, which Excel 2010 added to sheets.
+namespace sheet_older
+
+/// Groups of small charts, and charts in all of them, on one sheet.
+const MAX_CHARTS: u64 = 131072
+
+const CHART_COLORS: [str; 8] = ["Series", "Negative", "Axis", "Markers", "First", "Last", "High", "Low"]
+/// The flags of a group, with their places.
+const CHART_FLAGS: [(u32, str); 10] = [
+    (0, "dateAxis"), (3, "markers"), (4, "high"), (5, "low"), (6, "first"), (7, "last"), (8, "negative"), (9, "displayXAxis"),
+    (10, "displayHidden"), (15, "rightToLeft"),
+]
+
+/// Small charts that fill cells.
+struct CellCharts {
+    groups: Vec<ChartGroup> = []
+    count: u64 = 0
+    unread: u64 = 0
+}
+
+fn CellCharts.read(mut c: CellCharts, record: Record, links: NameLinks) {
+    if (record.kind != 1041 && record.kind != 1043) || c.count >= MAX_CHARTS { return }
+    c.count += 1
+    let r = record.reader()
+    let read = if record.kind == 1041 { c.read_group(mut r, links) } else { c.read_chart(mut r, links) }
+    if read.is_none() { c.unread += 1 }
+}
+
+fn CellCharts.read_group(mut c: CellCharts, mut r: ByteReader, links: NameLinks) -> Option<()> {
+    let newer = read_newer(mut r)?
+    let flags = r.u16()?.to_u32()
+    let colors: Vec<Element> = []
+    for name in CHART_COLORS {
+        let color = Color.read(mut r)?
+        colors.push(color.element("x14:color$name"))
+    }
+    let highest = r.f64()?
+    let lowest = r.f64()?
+    let weight = r.f64()?
+    let kind = r.u32()?
+    let e = Element.new("x14:sparklineGroup")
+    // Whether the ends of the axis are set for each chart, for all at once, or by a number.
+    for i in 0..2u32 {
+        if has_bit(flags, 11 + i) { continue }
+        let number = if i == 0 { highest } else { lowest }
+        let is_common = has_bit(flags, 13 + i)
+        if !is_common && std.f64.is_finite(number) { e.set(if i == 0 { "manualMax" } else { "manualMin" }, sheet_parts.format_number(number)) }
+        e.set(if i == 0 { "maxAxisType" } else { "minAxisType" }, if is_common { "group" } else { "custom" })
+    }
+    if std.f64.is_finite(weight) && weight != 0.75 { e.set("lineWeight", decimal(std.num.clamp(weight, 0.0, 1584.0))) }
+    if kind == 1 { e.set("type", "column") }
+    if kind == 2 { e.set("type", "stacked") }
+    if flags >> 1 & 3 == 1 { e.set("displayEmptyCellsAs", "gap") }
+    if flags >> 1 & 3 == 2 { e.set("displayEmptyCellsAs", "span") }
+    for i in 0..CHART_FLAGS.len() { e.set_if(CHART_FLAGS[i].1, has_bit(flags, CHART_FLAGS[i].0)) }
+    for i in 0..colors.len() { e.push(colors[i].clone()) }
+    if !newer.formulas.is_empty() {
+        let text = formula_text(links, .Xlsb, newer.formulas[0].tokens(r.data), CellAt {}, .Marked)?
+        e.push(Element.new("xm:f").with_text(text))
+    }
+    c.groups.push(ChartGroup { group: e })
+    .Some(())
+}
+
+fn CellCharts.read_chart(mut c: CellCharts, mut r: ByteReader, links: NameLinks) -> Option<()> {
+    let newer = read_newer(mut r)?
+    if newer.areas.is_empty() || c.groups.is_empty() { return .None }
+    let area = newer.areas[0]
+    let e = Element.new("x14:sparkline")
+    // A chart without data stays, as the cell shows nothing for it.
+    if !newer.formulas.is_empty() {
+        let text = formula_text(links, .Xlsb, newer.formulas[0].tokens(r.data), CellAt { row: area.top, col: area.left }, .Marked)?
+        e.push(Element.new("xm:f").with_text(text))
+    }
+    e.push(Element.new("xm:sqref").with_text("$area"))
+    c.groups[c.groups.len() - 1].charts.push(e)
+    .Some(())
+}

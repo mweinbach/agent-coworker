@@ -1,0 +1,487 @@
+/// Tests of [[convert_xlsb]] with the workbook of the tests in Rust, and with files that somebody made to do harm.
+namespace sheet_older
+
+const TYPE_BASE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// Records with bytes that are made up.
+struct Data { bytes: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Data.new() -> Data { Data {} }
+
+fn Data.n8(move d: Data, numbers: [u8]) -> Data {
+    d.bytes.push_bytes(numbers)
+    d
+}
+
+fn Data.n16(move d: Data, number: u16) -> Data {
+    d.bytes.push_u16_le(number)
+    d
+}
+
+fn Data.n32(move d: Data, numbers: [u32]) -> Data {
+    for i in 0..numbers.len { d.bytes.push_u32_le(numbers[i]) }
+    d
+}
+
+fn Data.text(move d: Data, text: str) -> Data {
+    d.bytes.push_u32_le(text.len().to_u32())
+    for i in 0..text.len() { d.bytes.push_u16_le(text.byte(i).to_u16()) }
+    d
+}
+
+/// Tokens of a formula with nothing after them.
+fn Data.formula(move d: Data, tokens: [u8]) -> Data {
+    d.bytes.push_u32_le(tokens.len.to_u32())
+    d.bytes.push_bytes(tokens)
+    d.bytes.push_u32_le(0)
+    d
+}
+
+/// Adds these bytes as a record of its own.
+fn put(mut part: std.bytes.Bytes, kind: u16, move data: Data) {
+    if kind < 128 { part.push_byte(kind.to_u8()) } else {
+        part.push_byte((kind & 0x7F | 0x80).to_u8())
+        part.push_byte((kind >> 7).to_u8())
+    }
+    let size = data.bytes.len()
+    while size > 127 {
+        part.push_byte((size & 0x7F | 0x80).to_u8())
+        size = size >> 7
+    }
+    part.push_byte(size.to_u8())
+    part.push_bytes(data.bytes)
+}
+
+fn put_row(mut part: std.bytes.Bytes, row: u32) { put(mut part, 0, Data.new().n32([row, 0]).n8([0x2C, 1, 0, 0, 0, 0, 0, 0, 0])) }
+
+fn put_number(mut part: std.bytes.Bytes, col: u32, number: f64) {
+    let data = Data.new().n32([col, 0])
+    data.bytes.push_u64_le(number.to_bits())
+    put(mut part, 5, data)
+}
+
+/// A cell with the number 1 from a formula.
+fn put_formula(mut part: std.bytes.Bytes, col: u32, tokens: [u8]) {
+    put(mut part, 9, Data.new().n32([col, 0, 0, 0x3FF00000]).n16(0).formula(tokens))
+}
+
+fn sample() -> office_files.Package needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error } {
+    office_files.Package.open(office_fixtures.bytes("macros.xlsb")?, .Sheet)?
+}
+
+/// How a conversion ends: its message, or "done".
+fn outcome(move package: office_files.Package, progress: office_files.Progress) -> str {
+    let made = convert_package(package, true, progress) catch {
+        Error { message } => return message
+        office_files.Error { message } => return message
+    }
+    if made.bytes.len() > 1000 { "done" } else { "too short" }
+}
+
+/// The same for the bytes of a file.
+fn file_outcome(move file: Vec<u8>) -> str {
+    let made = convert_xlsb(file, true, office_files.Progress.new()) catch { Error { message } => return message }
+    if made.bytes.len() > 1000 { "done" } else { "too short" }
+}
+
+/// Converts the workbook of the tests with another first sheet.
+fn with_sheet(sheet: std.bytes.Bytes) -> Converted needs { std.sys.Fs } fails { std.sys.IoError, office_files.Error, Error } {
+    let package = sample()?
+    package.set("xl/worksheets/sheet1.bin", sheet)
+    convert_package(package, true, office_files.Progress.new())?
+}
+
+fn part_of(made: Converted, name: str) -> str fails { office_files.Error } { office_files.Package.open(made.bytes.clone(), .Sheet)?.text(name)? }
+
+fn first_sheet(made: Converted) -> str fails { office_files.Error } { part_of(made, "xl/worksheets/sheet1.xml")? }
+
+/// The part of a text from `start` until `end`, which are not in it.
+fn between(text: str, start: str, end: str) -> str {
+    let from = text.find(start) catch { std.NotFound { .. } => return "(no $start)" }
+    let to = text.find_from(end, from + start.len()) catch { std.NotFound { .. } => return "(no $end)" }
+    text[from + start.len()..to].clone()
+}
+
+test "numbers and sizes of records have one byte or more" {
+    let part: Vec<u8> = [0x07, 2, 1, 2, 0x9D, 0x01, 0x80, 0x01]
+    for _ in 0..128 { part.push(9) }
+    // A record that ends after its part.
+    for b in [0x01u8, 5, 1] { part.push(b) }
+    let shown = ""
+    let at: u64 = 0
+    while next_record(part, mut at) is .Some(record) { shown.push("${record.kind}:${record.data.len} ") }
+    assert shown == "7:2 157:128 "
+}
+
+test "ranges outside of a sheet are left out" {
+    let data = Data.new().n32([4, 0, 1, 0, 1, 5, 4, 0, 0, 0, 1048576, 0, 0, 0, 0, 0, 16384])
+    let r = ByteReader.new(data.bytes)
+    let areas = read_areas(mut r) ?? []
+    assert areas.len() == 1
+    assert "${areas[0]}" == "A1:B2"
+    let lie = Data.new().n32([0xFFFFFFFF, 0, 1, 0, 1])
+    let own = ByteReader.new(lie.bytes)
+    assert read_areas(mut own).is_none()
+}
+
+test "values, formulas and formats are read" {
+    provide { std.sys.Host } {
+        let made = convert_package(sample()?, false, office_files.Progress.new())?
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<c r=\"B2\" s=\"2\"><v>12</v></c><c r=\"C2\"><f>B2*2</f><v>24</v></c><c r=\"D2\"><f t=\"shared\" ref=\"D2:D4\" si=\"0\">C2*3</f>")
+        assert sheet.contains("<c r=\"D3\"><f t=\"shared\" si=\"0\"/>")
+        assert sheet.contains("<c r=\"A5\" t=\"b\"><v>1</v></c><c r=\"B5\" t=\"e\"><v>#DIV/0!</v></c>")
+        assert sheet.contains("<is><t xml:space=\"preserve\"> own </t></is>")
+        assert sheet.contains("<f t=\"array\" ref=\"D5:D6\">SUM(B2:B4)</f>")
+        assert sheet.contains("<f>'Other one'!A1</f>")
+        assert sheet.contains("<f>[1]Prices!A1</f>")
+        // A formula that cannot be read leaves its value.
+        assert sheet.contains("<c r=\"C3\"><v>63</v></c>")
+    }
+}
+
+test "looks and settings come along" {
+    provide { std.sys.Host } {
+        let made = convert_package(sample()?, false, office_files.Progress.new())?
+        let sheet = first_sheet(made)?
+        assert sheet.contains("<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>")
+        assert sheet.contains("<mergeCell ref=\"A8:C8\"/>")
+        assert sheet.contains("paperSize=\"9\" scale=\"80\" fitToWidth=\"2\" fitToHeight=\"0\" orientation=\"landscape\"")
+        assert sheet.contains("<row r=\"4\" ht=\"15\" outlineLevel=\"1\" hidden=\"1\">")
+        assert sheet.contains("<protectedRange sqref=\"A2:A4\" name=\"Cities\"/>")
+        let styles = part_of(made, "xl/styles.xml")?
+        assert between(styles, "<cellXfs count=\"", "\"") == "3"
+        let book = part_of(made, "xl/workbook.xml")?
+        assert book.contains(">Data!$$1:$$1</definedName>")
+        assert book.contains(">7</definedName>")
+        assert book.contains("name=\"Other one\" sheetId=\"2\" state=\"hidden\"")
+    }
+}
+
+test "rules and small charts keep their newer parts" {
+    provide { std.sys.Host } {
+        let sheet = first_sheet(convert_package(sample()?, false, office_files.Progress.new())?)?
+        let kinds = ""
+        for rule in sheet.split("<cfRule type=\"")[1..] { kinds.push("${rule[0..rule.find("\"")?]} ") }
+        assert kinds == "cellIs dataBar cellIs "
+        assert between(sheet, "<x14:id>", "</x14:id>") == between(sheet, "<x14:cfRule type=\"dataBar\" id=\"", "\"")
+        assert sheet.contains("<x14:cfvo type=\"autoMin\"/><x14:cfvo type=\"autoMax\"/>")
+        assert sheet.contains("<xm:f>Data!B2:D2</xm:f><xm:sqref>J2</xm:sqref>")
+    }
+}
+
+test "drawings, tables, notes and other workbooks come along" {
+    provide { std.sys.Host } {
+        let made = convert_package(sample()?, false, office_files.Progress.new())?
+        // The slicer is gone.
+        assert part_of(made, "xl/drawings/drawing1.xml")?.split("</xdr:twoCellAnchor>").len() == 2
+        let chart = part_of(made, "xl/charts/chart1.xml")?
+        assert !chart.contains("pivotSource")
+        assert between(chart, "<c:f>", "</c:f>") == "Data!$$A$$2:$$A$$4"
+        let table = part_of(made, "xl/tables/table1.xml")?
+        assert table.contains("name=\"Name\"") && table.contains("name=\"Amount\"")
+        assert part_of(made, "xl/comments1.xml")?.contains("Ann:\n")
+        assert part_of(made, "xl/externalLinks/externalLink1.xml")?.contains("<cell r=\"A1\"><v>9</v></cell>")
+        assert std.text.join(made.notes, "\n") == """
+            The macros are left out. To keep them, save as a file that ends in .xlsm.
+            Connections to data outside of the workbook are left out.
+            Slicers and timelines are left out.
+            Pivot tables are now ordinary cells with the values they had.
+            1 formula could not be read. The last value stays instead.
+            """
+    }
+}
+
+test "macros are kept only where they can be" {
+    provide { std.sys.Host } {
+        let with = convert_package(sample()?, true, office_files.Progress.new())?
+        assert with.has_macros
+        let package = office_files.Package.open(with.bytes.clone(), .Sheet)?
+        assert package.read("xl/vbaProject.bin")? == sample()?.read("xl/vbaProject.bin")?
+        let without = convert_package(sample()?, false, office_files.Progress.new())?
+        assert !without.has_macros
+        assert !office_files.Package.open(without.bytes.clone(), .Sheet)?.has("xl/vbaProject.bin")
+        assert without.notes[0].starts_with("The macros are left out.")
+    }
+}
+
+test "a file with a password says so" {
+    let file = office_files.CompoundFile.new(.Small)
+    file.put("EncryptionInfo", b"about it")?
+    file.put("EncryptedPackage", b"nobody can read this")?
+    assert file_outcome(file.write()?) == PASSWORD_PROTECTED
+    let other = office_files.CompoundFile.new(.Small)
+    other.put("Workbook", b"an .xls")?
+    let answer = file_outcome(other.write()?)
+    assert answer != PASSWORD_PROTECTED && answer != "done"
+}
+
+test "work that somebody stopped ends" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        for row in 0..70000u32 { put_row(mut sheet, row) }
+        let package = sample()?
+        package.set("xl/worksheets/sheet1.bin", sheet)
+        let progress = office_files.Progress.new()
+        progress.stop()
+        assert outcome(package, progress) == office_files.STOPPED
+    }
+}
+
+test "parts that are cut off anywhere never stop the reader" {
+    provide { std.sys.Host } {
+        let whole = sample()?
+        let count: u64 = 0
+        for name in whole.names() {
+            if !name.ends_with(".bin") || name.contains("vbaProject") { continue }
+            let content = whole.read(name)?
+            // The long parts are cut at every third place, which is another one for each record.
+            let step: u64 = if content.len() > 1000 { 3 } else { 1 }
+            let size: u64 = 0
+            while size < content.len() {
+                let package = sample()?
+                package.set(name, content[..size])
+                let end = outcome(package, office_files.Progress.new())
+                assert end != "too short" && end != ""
+                if end == "done" { count += 1 }
+                size += step
+            }
+        }
+        assert count > 1000
+    }
+}
+
+test "files that are cut off anywhere never stop the reader" {
+    provide { std.sys.Host } {
+        let whole = office_fixtures.bytes("macros.xlsb")?
+        for size in 0..whole.len() {
+            let end = file_outcome(whole[..size].to_vec())
+            assert end != "done" && end.len() > 10
+        }
+    }
+}
+
+test "sizes and counts that lie end the reading" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        // The area of all cells is not what it says.
+        put(mut sheet, 148, Data.new().n32([0, 1048575, 0, 16383]))
+        put_row(mut sheet, 3)
+        put_number(mut sheet, 1, 2.5)
+        // Text of four billion letters, areas without an end, and joined cells after the last row.
+        put(mut sheet, 6, Data.new().n32([2, 0, 0xFFFFFFFF]))
+        put(mut sheet, 6, Data.new().n32([3, 0, 0x7FFFFFFF, 65]))
+        put(mut sheet, 176, Data.new().n32([5, 1048576, 0, 1]))
+        put(mut sheet, 176, Data.new().n32([9, 2, 0, 1]))
+        put(mut sheet, 64, Data.new().n32([0, 0xFFFFFFFF, 1, 1]))
+        put(mut sheet, 494, Data.new().n32([1, 1, 1, 1, 0xFFFFFFFE]))
+        // The last record says that it goes on after the end of the part.
+        sheet.push_bytes([5, 0xFF, 0xFF, 0xFF, 0x7F, 1, 2, 3])
+        let own = first_sheet(with_sheet(sheet)?)?
+        assert between(own, "<sheetData>", "</sheetData>") == "<row r=\"4\" ht=\"15\"><c r=\"B4\"><v>2.5</v></c><c r=\"C4\"/><c r=\"D4\"/></row>"
+        assert own.contains("<dimension ref=\"B4:D4\"/>")
+        assert !own.contains("mergeCell")
+    }
+}
+
+test "rows that go back stay where they are, and cells that go back are left out" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        for row in [5u32, 7, 6, 5, 7, 1048575, 1048576, 0xFFFFFFFF, 8] {
+            put_row(mut sheet, row)
+            for col in [1u32, 4, 2, 4, 16383, 16384, 0xFFFFFFFF] { put_number(mut sheet, col, 1.0) }
+            // Cells that follow the one before have no place of their own.
+            put(mut sheet, 12, Data.new().n32([0]))
+            put(mut sheet, 12, Data.new().n32([0]))
+        }
+        let own = between(first_sheet(with_sheet(sheet)?)?, "<sheetData>", "</sheetData>")
+        let rows = ""
+        for row in own.split("<row r=\"")[1..] { rows.push("${row[0..row.find("\"")?]} ") }
+        assert rows == "6 8 7 6 8 1048576 9 "
+        assert between(own, "<row r=\"6\" ht=\"15\">", "</row>") == "<c r=\"B6\"><v>1</v></c><c r=\"E6\"><v>1</v></c><c r=\"XFD6\"><v>1</v></c>"
+    }
+}
+
+test "formulas that need more than there is, or go in without an end, leave their values" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        put_row(mut sheet, 0)
+        let deep: Vec<u8> = [0x1E, 1, 0]
+        for _ in 0..60000 { deep.push(0x15) }
+        let long: Vec<u8> = [0x1E, 1, 0]
+        for _ in 0..60000 {
+            for b in [0x1Eu8, 1, 0, 0x03] { long.push(b) }
+        }
+        // Text that doubles with each token.
+        let formulas: [Vec<u8>; 7] = [[0x03], [0x1E, 1, 0, 0x08], [0x22, 0xFF, 4, 0], deep, long, [0x1E], [0x29, 0xFF, 0xFF, 0xFF, 0xFF]]
+        for i in 0..7u64 { put_formula(mut sheet, i.to_u32(), formulas[i]) }
+        let made = with_sheet(sheet)?
+        let own = first_sheet(made)?
+        for name in ["A1", "B1", "C1", "D1", "F1", "G1"] { assert own.contains("<c r=\"$name\"><v>1</v></c>") }
+        assert own.contains("<v>1</v></c></row>")
+        assert made.notes[made.notes.len() - 1].contains("could not be read")
+        assert made.bytes.len() < 1000000
+    }
+}
+
+test "names that name each other are only text" {
+    provide { std.sys.Host } {
+        let package = sample()?
+        let part = package.read("xl/workbook.bin")?
+        let more = std.bytes.Bytes.new()
+        for i in 1..=2u32 {
+            // The formula of each name is the other one.
+            put(mut more, 0x27, Data.new().n32([0]).n8([0]).n32([0xFFFFFFFF]).text("Loop$i").formula([0x23, (5 - i).to_u8(), 0, 0, 0]).n32([0xFFFFFFFF]))
+        }
+        for b in more.view_of() { part.push(b) }
+        package.set("xl/workbook.bin", part)
+        let book = part_of(convert_package(package, true, office_files.Progress.new())?, "xl/workbook.xml")?
+        assert book.contains("<definedName name=\"Loop1\">Loop2</definedName>")
+        assert book.contains("<definedName name=\"Loop2\">Loop1</definedName>")
+    }
+}
+
+test "one formula for a whole sheet is written once" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        for row in 0..20000u32 {
+            put_row(mut sheet, row)
+            for col in 0..5u32 {
+                // The formula is the one that starts in the first cell.
+                put(mut sheet, 9, Data.new().n32([col, 0, 0, 0x3FF00000]).n16(0).n32([5]).n8([1, 0, 0, 0, 0]).n32([4, 0]))
+                if row == 0 && col == 0 {
+                    put(mut sheet, 427, Data.new().n32([0, 1048575, 0, 16383]).formula([0x1E, 7, 0]))
+                }
+            }
+        }
+        let made = with_sheet(sheet)?
+        let own = first_sheet(made)?
+        assert own.split("<f t=\"shared\" ref=\"A:XFD\" si=\"0\">7</f>").len() == 2
+        assert own.split("<f t=\"shared\" si=\"0\"/>").len() == 100000
+        assert made.bytes.len() < 2000000
+    }
+}
+
+test "texts and looks that don't exist become empty and plain" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        put_row(mut sheet, 0)
+        put(mut sheet, 7, Data.new().n32([0, 0xFFFFFF, 0]))
+        put(mut sheet, 7, Data.new().n32([1, 0, 0xFFFFFFFF]))
+        put(mut sheet, 7, Data.new().n32([2, 0, 99999]))
+        let package = sample()?
+        package.set("xl/worksheets/sheet1.bin", sheet)
+        // A look that is based on itself, with a font, a fill and a border that don't exist.
+        let styles = package.read("xl/styles.bin")?
+        let more = std.bytes.Bytes.new()
+        put(mut more, 0x269, Data.new().n32([1]))
+        for i in 0..4u16 { put(mut more, 0x2F, Data.new().n16(i).n16(999).n16(65535).n16(65535).n16(65535).n8([0, 0, 0, 0, 0, 0])) }
+        for b in more.view_of() { styles.push(b) }
+        package.set("xl/styles.bin", styles)
+        let made = convert_package(package, true, office_files.Progress.new())?
+        let own = first_sheet(made)?
+        assert between(own, "<sheetData>", "</sheetData>") == "<row r=\"1\" ht=\"15\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\"/><c r=\"C1\"/></row>"
+        assert !own.contains("99999")
+        assert !part_of(made, "xl/styles.xml")?.contains("65535")
+    }
+}
+
+test "one part for two sheets, and one book for many links" {
+    provide { std.sys.Host } {
+        let package = sample()?
+        package.set("xl/_rels/workbook.bin.rels", std.bytes.of_str(package.text("xl/_rels/workbook.bin.rels")?.replace("sheet2.bin", "sheet1.bin")))
+        assert outcome(package, office_files.Progress.new()) == DAMAGED
+        // Formulas that name the same book by another number still find it.
+        let globals = Globals {}
+        let links: Vec<office_files.Relation> = []
+        let other = sample()?
+        for link in other.relations("xl/workbook.bin")? { links.push(link.clone()) }
+        let id = ""
+        for i in 0..links.len() { if links[i].is("externalLink") { id = links[i].id.clone() } }
+        for i in 0..3u64 {
+            globals.outside.push(OutsideLink { index: i, id: id.clone() })
+            globals.links.add(.Unused)
+            globals.links.places.push(LinkPlace { book: i, first: 0, last: 0 })
+        }
+        globals.read_outside(other, links)?
+        for i in 0..3u16 { assert NameLinks.sheet(globals.links, i) == .Some("[1]Prices") }
+    }
+}
+
+test "links to places in the workbook stay" {
+    provide { std.sys.Host } {
+        let package = sample()?
+        let place = "<Relationship Id=\"rIdPlace\" Type=\"$TYPE_BASE/hyperlink\" Target=\"#Data!B2\"/></Relationships>"
+        for part in ["xl/worksheets/_rels/sheet1.bin.rels", "xl/drawings/_rels/drawing1.xml.rels"] {
+            package.set(part, std.bytes.of_str(package.text(part)?.replace("</Relationships>", place)))
+        }
+        let sheet = std.bytes.Bytes.new()
+        put(mut sheet, 494, Data.new().n32([1, 1, 0, 0]).text("rIdPlace").text("").text("").text(""))
+        put(mut sheet, 550, Data.new().text("rId4"))
+        package.set("xl/worksheets/sheet1.bin", sheet)
+        let made = convert_package(package, true, office_files.Progress.new())?
+        assert first_sheet(made)?.contains("<hyperlink ref=\"A2\" location=\"Data!B2\"/>")
+        assert part_of(made, "xl/drawings/_rels/drawing1.xml.rels")?.contains("Id=\"rIdPlace\" Type=\"$TYPE_BASE/hyperlink\" Target=\"#Data!B2\"/>")
+    }
+}
+
+test "links and settings without an end take little memory, and a note says so" {
+    let links = NameLinks {}
+    for _ in 0..70000u32 { links.add(.Own) }
+    assert links.books.len() == MAX_BOOKS && links.is_cut
+    provide { std.sys.Host } {
+        // Records of a megabyte that nobody knows, and then a joined cell that comes too late.
+        let sheet = std.bytes.Bytes.new()
+        let large = Data.new()
+        for _ in 0..250000u32 { large.bytes.push_u32_le(1) }
+        for _ in 0..60u32 { put(mut sheet, 0x1FFF, Data { bytes: large.bytes.clone() }) }
+        put(mut sheet, 176, Data.new().n32([1, 1, 1, 2]))
+        for _ in 0..8u32 { put(mut sheet, 0x1FFF, Data { bytes: large.bytes.clone() }) }
+        put(mut sheet, 176, Data.new().n32([3, 3, 1, 2]))
+        put_row(mut sheet, 0)
+        put_number(mut sheet, 0, 1.0)
+        let made = with_sheet(sheet)?
+        let own = first_sheet(made)?
+        assert own.contains("<mergeCells count=\"1\"><mergeCell ref=\"B2:C2\"/>")
+        assert own.contains("<c r=\"A1\"><v>1</v></c>")
+        assert std.text.join(made.notes, "\n").contains("Some settings of the sheet \"Data\" are left out, because it has too many.")
+    }
+}
+
+test "a common formula that nobody can read is given up" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        for row in 0..5000u32 {
+            put_row(mut sheet, row)
+            for col in 0..20u32 {
+                put(mut sheet, 9, Data.new().n32([col, 0, 0, 0x3FF00000]).n16(0).n32([5]).n8([1, 0, 0, 0, 0]).n32([4, 0]))
+                // It needs more on the stack than there is.
+                if row == 0 && col == 0 { put(mut sheet, 427, Data.new().n32([0, 1048575, 0, 16383]).formula([0x1E, 1, 0, 0x03])) }
+            }
+        }
+        let made = with_sheet(sheet)?
+        assert made.notes[made.notes.len() - 1] == "100000 formulas could not be read. The last value stays instead."
+    }
+}
+
+test "a workbook that grows too much ends the work" {
+    provide { std.sys.Host } {
+        let sheet = std.bytes.Bytes.new()
+        for row in 0..100u32 {
+            put_row(mut sheet, row)
+            put_number(mut sheet, 0, 1.0)
+        }
+        let package = sample()?
+        package.set("xl/worksheets/sheet1.bin", sheet)
+        let copier = Copier.new(package)?
+        let book = Book.new()
+        let chosen = ChosenSheet { name: "Data", visibility: .Shown, kind: .Cells, part: "xl/worksheets/sheet1.bin" }
+        let room = Room { cells: 1000, text: 6000 }
+        read_sheet(chosen, Globals {}, mut copier, [], mut room, office_files.Progress.new(), mut book)?
+        assert room.cells == 900 && room.text < 3000
+        // The second one has no room any more.
+        let end = ""
+        read_sheet(chosen, Globals {}, mut copier, [], mut room, office_files.Progress.new(), mut book) catch { office_files.Error { message } => { end = message } }
+        assert end == TOO_LARGE
+    }
+}

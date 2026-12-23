@@ -1,0 +1,10 @@
+namespace sheet_older
+
+test "rules about text find it in their formula" {
+    let rule = Rule { template: 8, priority: 2, formulas: ["NOT(ISERROR(SEARCH(\"a\"\"b\",A1)))"] }
+    assert rule.element().attribute("type") == .Some("containsText")
+    assert rule.element().attribute("text") == .Some("a\"b")
+    // Without a text it is an ordinary formula.
+    let other = Rule { template: 8, priority: 2, formulas: ["LEFT(A1,3)=B1"] }
+    assert other.element().attribute("type") == .Some("expression")
+}

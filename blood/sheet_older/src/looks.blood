@@ -1,0 +1,403 @@
+/// Fonts, fills, borders and the placement of text, as the older formats describe them, and their elements.
+namespace sheet_older
+
+/// Excel refuses files with more cell formats than this.
+pub const MAX_FORMATS: u64 = 65_000
+pub const MAX_STOPS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    /// The color of text or of the window, whatever that is on the computer.
+    Auto,
+    /// A place in the palette of the workbook.
+    Indexed(u32),
+    Rgb([u8; 3]),
+    Theme(u32),
+}
+
+@derive(Copy)
+pub struct Color {
+    pub tone: Tone
+    /// Lighter above zero and darker below, from -1 to 1.
+    pub tint: f64 = 0.0
+}
+
+pub fn Color.new(tone: Tone) -> Color { Color { tone } }
+
+pub fn Color.indexed(index: u32) -> Color { Color.new(if index == 0x7FFF { .Auto } else { .Indexed(index) }) }
+
+fn shade_of(shade: i16) -> f64 { shade.to_f64() / 32_767.0 }
+
+/// The eight bytes that .xlsb files and the newer records of .xls files have.
+pub fn Color.read(mut r: ByteReader) -> Option<Color> {
+    let kind = r.u8()? >> 1
+    let index = r.u8()?
+    let shade = r.i16()?
+    let rgba = r.take(4)?
+    let tone: Tone = match kind {
+        1 => Color.indexed(index.to_u32()).tone
+        2 => .Rgb([rgba[0], rgba[1], rgba[2]])
+        3 => .Theme(index.to_u32())
+        _ => .Auto
+    }
+    .Some(Color { tone, tint: shade_of(shade) })
+}
+
+/// The kind and the value of a color that stand apart in the record.
+pub fn Color.of_kind(kind: u16, value: u32, tint: f64) -> Color {
+    let tone: Tone = match kind {
+        1 => Color.indexed(value).tone
+        2 => .Rgb([value.to_u8(), (value >> 8).to_u8(), (value >> 16).to_u8()])
+        3 => .Theme(value)
+        _ => .Auto
+    }
+    Color { tone, tint }
+}
+
+/// The sixteen bytes that extend the colors of an .xls.
+pub fn Color.read_full(mut r: ByteReader) -> Option<Color> {
+    let kind = r.u16()?
+    let shade = r.i16()?
+    let value = r.u32()?
+    r.skip(8)?
+    .Some(Color.of_kind(kind, value, shade_of(shade)))
+}
+
+/// The digits of a color, such as `1F497D`.
+pub fn rgb_text(rgb: [u8; 3]) -> str { sheet_parts.to_hex(drawing.Color.rgb(rgb[0], rgb[1], rgb[2]))[1..].clone() }
+
+pub fn Color.element(c: Color, name: str) -> Element {
+    let e = Element.new(name)
+    match c.tone {
+        .Auto => return e.with("auto", "1")
+        .Indexed(index) => e.set("indexed", "$index")
+        .Rgb(rgb) => e.set("rgb", "FF${rgb_text(rgb)}")
+        .Theme(index) => e.set("theme", "$index")
+    }
+    if c.tint != 0.0 { e.set("tint", decimal(c.tint)) }
+    e
+}
+
+pub struct Font {
+    pub name: str = ""
+    /// Points.
+    pub size: f64 = 0.0
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub outline: bool = false
+    pub shadow: bool = false
+    pub condense: bool = false
+    pub extend: bool = false
+    pub underline: u8 = 0
+    pub script: u16 = 0
+    pub family: u8 = 0
+    pub charset: u8 = 0
+    pub scheme: u8 = 0
+    pub color: Option<Color> = .None
+}
+
+pub fn underline_name(code: u8) -> Option<str> {
+    match code {
+        1 => .Some("single")
+        2 => .Some("double")
+        0x21 => .Some("singleAccounting")
+        0x22 => .Some("doubleAccounting")
+        _ => .None
+    }
+}
+
+pub fn script_name(code: u16) -> Option<str> {
+    match code {
+        1 => .Some("superscript")
+        2 => .Some("subscript")
+        _ => .None
+    }
+}
+
+pub fn scheme_name(code: u8) -> Option<str> {
+    match code {
+        1 => .Some("major")
+        2 => .Some("minor")
+        _ => .None
+    }
+}
+
+/// Where a font is: in the styles, or in a text with several looks. They list their parts in different orders.
+@derive(Copy, Eq)
+pub enum FontPlace { Styles, Run }
+
+fn value_element(name: str, value: str) -> Element { Element.new(name).with("val", value) }
+
+pub fn Font.element(f: Font, place: FontPlace) -> Element {
+    let e = Element.new(if place == .Run { "rPr" } else { "font" })
+    if place == .Run {
+        if !f.name.is_empty() { e.push(value_element("rFont", f.name)) }
+        f.push_charset(mut e)
+        f.push_family(mut e)
+    }
+    let flags = [
+        ("b", f.bold), ("i", f.italic), ("strike", f.strike), ("condense", f.condense), ("extend", f.extend), ("outline", f.outline), ("shadow", f.shadow),
+    ]
+    for (tag, is_on) in flags { if is_on { e.push(Element.new(tag)) } }
+    if place == .Run {
+        if f.color is .Some(color) { e.push(color.element("color")) }
+        f.push_size(mut e)
+    }
+    if underline_name(f.underline) is .Some(line) { e.push(if f.underline == 1 { Element.new("u") } else { value_element("u", line) }) }
+    if script_name(f.script) is .Some(script) { e.push(value_element("vertAlign", script)) }
+    if place == .Styles {
+        f.push_size(mut e)
+        if f.color is .Some(color) { e.push(color.element("color")) }
+        if !f.name.is_empty() { e.push(value_element("name", f.name)) }
+        f.push_family(mut e)
+        f.push_charset(mut e)
+    }
+    if scheme_name(f.scheme) is .Some(scheme) { e.push(value_element("scheme", scheme)) }
+    e
+}
+
+fn Font.push_size(f: Font, mut e: Element) { e.push(value_element("sz", decimal(clamped(f.size, 1.0, 409.0)))) }
+
+fn Font.push_family(f: Font, mut e: Element) { if f.family >= 1 && f.family <= 14 { e.push(value_element("family", "${f.family}")) } }
+
+fn Font.push_charset(f: Font, mut e: Element) { if f.charset > 1 { e.push(value_element("charset", "${f.charset}")) } }
+
+/// `value` between both, or the lower one if it isn't a number.
+fn clamped(value: f64, low: f64, high: f64) -> f64 { if value >= low { if value <= high { value } else { high } } else { low } }
+
+const PATTERNS: [str; 19] = [
+    "none", "solid", "mediumGray", "darkGray", "lightGray", "darkHorizontal", "darkVertical", "darkDown", "darkUp", "darkGrid",
+    "darkTrellis", "lightHorizontal", "lightVertical", "lightDown", "lightUp", "lightGrid", "lightTrellis", "gray125", "gray0625",
+]
+
+pub fn pattern_name(code: u32) -> str { if code.to_u64() < PATTERNS.len() { PATTERNS[code.to_u64()].clone() } else { "none" } }
+
+const LINES: [str; 14] = [
+    "none", "thin", "medium", "dashed", "dotted", "thick", "double", "hair", "mediumDashed", "dashDot", "mediumDashDot",
+    "dashDotDot", "mediumDashDotDot", "slantDashDot",
+]
+
+/// The line of a border. There is none for zero.
+pub fn line_name(code: u32) -> Option<str> { if code > 0 && code.to_u64() < LINES.len() { .Some(LINES[code.to_u64()].clone()) } else { .None } }
+
+@derive(Copy)
+pub struct Stop { pub place: f64, pub color: Color }
+
+pub struct Gradient {
+    pub is_path: bool = false
+    pub degree: f64 = 0.0
+    /// Left, right, top, and bottom of the inner rectangle.
+    pub inner: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    pub stops: Vec<Stop> = []
+}
+
+/// Everything but the colors.
+pub fn Gradient.read(mut r: ByteReader) -> Option<Gradient> {
+    let gradient = Gradient { is_path: r.u32()? != 0, degree: r.f64()? }
+    for i in 0..4 { gradient.inner[i] = r.f64()? }
+    .Some(gradient)
+}
+
+pub struct Fill {
+    pub pattern: Option<u32> = .None
+    pub front: Option<Color> = .None
+    pub back: Option<Color> = .None
+    pub gradient: Option<Gradient> = .None
+}
+
+/// Zero for what isn't a number.
+fn finite(value: f64) -> f64 { if value.is_finite() { value } else { 0.0 } }
+
+pub fn Fill.element(f: Fill) -> Element {
+    if f.gradient is .Some(gradient) && !gradient.stops.is_empty() { return Element.new("fill").with_child(gradient.element()) }
+    let e = Element.new("patternFill")
+    if f.pattern is .Some(pattern) { e.set("patternType", pattern_name(pattern)) }
+    if f.pattern != .Some(0) {
+        if f.front is .Some(front) { e.push(front.element("fgColor")) }
+        if f.back is .Some(back) { e.push(back.element("bgColor")) }
+    }
+    Element.new("fill").with_child(e)
+}
+
+fn Gradient.element(g: Gradient) -> Element {
+    let e = Element.new("gradientFill")
+    if g.is_path {
+        e.set("type", "path")
+        let edges = ["left", "right", "top", "bottom"]
+        for i in 0..4 { e.set(edges[i], decimal(finite(g.inner[i]))) }
+    } else {
+        e.set("degree", decimal(finite(g.degree)))
+    }
+    for i in 0..g.stops.len() {
+        let stop = g.stops[i]
+        e.push(Element.new("stop").with("position", clamped(finite(stop.place), 0.0, 1.0)).with_child(stop.color.element("color")))
+    }
+    e
+}
+
+@derive(Copy)
+pub struct Edge { pub line: u32 = 0, pub color: Option<Color> = .None }
+
+pub struct Border {
+    pub left: Option<Edge> = .None
+    pub right: Option<Edge> = .None
+    pub top: Option<Edge> = .None
+    pub bottom: Option<Edge> = .None
+    pub diagonal: Option<Edge> = .None
+    /// Between the cells of an area. Only for changes.
+    pub vertical: Option<Edge> = .None
+    pub horizontal: Option<Edge> = .None
+    pub is_up: bool = false
+    pub is_down: bool = false
+}
+
+/// `is_change` leaves out the edges that stay as they are.
+pub fn Border.element(b: Border, is_change: bool) -> Element {
+    let e = Element.new("border")
+    if b.is_up { e.set("diagonalUp", "1") }
+    if b.is_down { e.set("diagonalDown", "1") }
+    push_edge(mut e, "left", b.left, !is_change)
+    push_edge(mut e, "right", b.right, !is_change)
+    push_edge(mut e, "top", b.top, !is_change)
+    push_edge(mut e, "bottom", b.bottom, !is_change)
+    push_edge(mut e, "diagonal", b.diagonal, !is_change)
+    push_edge(mut e, "vertical", b.vertical, false)
+    push_edge(mut e, "horizontal", b.horizontal, false)
+    e
+}
+
+fn push_edge(mut e: Element, name: str, edge: Option<Edge>, is_usual: bool) {
+    let side = Element.new(name)
+    if edge is .Some(own) {
+        if line_name(own.line) is .Some(line) {
+            side.set("style", line)
+            side.push((own.color ?? Color.new(.Auto)).element("color"))
+        }
+    } else if !is_usual {
+        return
+    }
+    e.push(side)
+}
+
+/// How text is placed. Missing parts stay as they are.
+@derive(Copy)
+pub struct Align {
+    pub horizontal: Option<u8> = .None
+    pub vertical: Option<u8> = .None
+    pub is_wrapped: Option<bool> = .None
+    pub rotation: Option<u16> = .None
+    pub indent: Option<u16> = .None
+    pub relative_indent: Option<i32> = .None
+    pub justifies_last: Option<bool> = .None
+    pub shrinks: Option<bool> = .None
+    pub reading_order: Option<u8> = .None
+}
+
+const ACROSS: [str; 8] = ["general", "left", "center", "right", "fill", "justify", "centerContinuous", "distributed"]
+const DOWN: [str; 5] = ["top", "center", "bottom", "justify", "distributed"]
+
+fn set_flag(mut e: Element, name: str, value: Option<bool>) { if value is .Some(on) { e.set(name, if on { "1" } else { "0" }) } }
+
+/// Nothing if everything stays as it is.
+pub fn Align.element(a: Align) -> Option<Element> {
+    let e = Element.new("alignment")
+    if a.horizontal is .Some(place) && place.to_u64() < ACROSS.len() { e.set("horizontal", ACROSS[place.to_u64()].clone()) }
+    if a.vertical is .Some(place) && place.to_u64() < DOWN.len() { e.set("vertical", DOWN[place.to_u64()].clone()) }
+    if a.rotation is .Some(turn) && (turn <= 180 || turn == 255) { e.set("textRotation", "$turn") }
+    set_flag(mut e, "wrapText", a.is_wrapped)
+    if a.indent is .Some(indent) { e.set("indent", "${std.num.min(indent, 250)}") }
+    if a.relative_indent is .Some(indent) { e.set("relativeIndent", "${std.num.clamp(indent, -250, 250)}") }
+    set_flag(mut e, "justifyLastLine", a.justifies_last)
+    set_flag(mut e, "shrinkToFit", a.shrinks)
+    if a.reading_order is .Some(order) && order <= 2 { e.set("readingOrder", "$order") }
+    if e.attributes.is_empty() { .None } else { .Some(e) }
+}
+
+/// What goes without saying is left out.
+fn unusual<T: std.Eq>(move value: Option<T>, usual: T) -> Option<T> {
+    if value is .Some(own) && own == usual { return .None }
+    value
+}
+
+/// The look of a cell, by the numbers of its parts.
+pub struct Format {
+    pub number: u32 = 0
+    pub font: u64 = 0
+    pub fill: u64 = 0
+    pub border: u64 = 0
+    /// The cell style it comes from. None for the look of a cell style.
+    pub parent: Option<u64> = .None
+    pub align: Align = Align {}
+    pub is_locked: bool = false
+    pub is_hidden: bool = false
+    /// Whether the text was typed after an apostrophe.
+    pub is_quoted: bool = false
+    pub has_button: bool = false
+    /// One bit each for number, font, alignment, border, fill, and protection.
+    pub used: u8 = 0
+}
+
+const FORMAT_PARTS: [str; 6] = ["applyNumberFormat", "applyFont", "applyAlignment", "applyBorder", "applyFill", "applyProtection"]
+
+/// The placement of text that a cell style leaves alone is not written.
+pub fn Format.element(f: Format) -> Element {
+    let e = Element.new("xf").with("numFmtId", f.number).with("fontId", f.font).with("fillId", f.fill).with("borderId", f.border)
+    if f.parent is .Some(parent) { e.set("xfId", "$parent") }
+    if f.is_quoted { e.set("quotePrefix", "1") }
+    if f.has_button { e.set("pivotButton", "1") }
+    for bit in 0..FORMAT_PARTS.len() {
+        // A cell says what it does not take from its style, and a style what it leaves alone.
+        if f.used >> bit.to_u8() & 1 != 0 { e.set(FORMAT_PARTS[bit], if f.parent.is_some() { "1" } else { "0" }) }
+    }
+    let align = Align {
+        horizontal: unusual(f.align.horizontal, 0)
+        vertical: unusual(f.align.vertical, 2)
+        is_wrapped: unusual(f.align.is_wrapped, false)
+        rotation: unusual(f.align.rotation, 0)
+        indent: unusual(f.align.indent, 0)
+        justifies_last: unusual(f.align.justifies_last, false)
+        shrinks: unusual(f.align.shrinks, false)
+        reading_order: unusual(f.align.reading_order, 0)
+    }
+    if align.element() is .Some(align) { e.push(align) }
+    if !f.is_locked || f.is_hidden {
+        let protection = Element.new("protection")
+        if !f.is_locked { protection.set("locked", "0") }
+        if f.is_hidden { protection.set("hidden", "1") }
+        e.push(protection)
+    }
+    e
+}
+
+/// A number format: its number and its code.
+pub struct NumberCode { pub id: u32, pub code: str }
+
+pub fn NumberCode.element(n: NumberCode) -> Element { Element.new("numFmt").with("numFmtId", n.id).with("formatCode", n.code) }
+
+/// What a conditional format or a table style changes.
+pub struct Change {
+    pub font: Option<Element> = .None
+    pub number: Option<NumberCode> = .None
+    pub fill: Option<Element> = .None
+    pub align: Option<Element> = .None
+    pub border: Option<Element> = .None
+    pub protection: Option<Element> = .None
+}
+
+pub fn Change.element(c: Change) -> Element {
+    let e = Element.new("dxf")
+    push_some(mut e, c.font)
+    if c.number is .Some(number) { e.push(number.element()) }
+    push_some(mut e, c.fill)
+    push_some(mut e, c.align)
+    push_some(mut e, c.border)
+    push_some(mut e, c.protection)
+    e
+}
+
+fn push_some(mut e: Element, part: Option<Element>) { if part is .Some(own) { e.push(own.clone()) } }
+
+pub fn Change.is_empty(c: Change) -> bool {
+    c.font.is_none() && c.number.is_none() && c.fill.is_none() && c.align.is_none() && c.border.is_none() && c.protection.is_none()
+}

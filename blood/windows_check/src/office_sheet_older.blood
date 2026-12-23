@@ -1,4 +1,8 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_older`, so that they are compiled.
-fn check_sheet_older() {}
+fn check_sheet_older() {
+    let made = sheet_older.convert_xlsb(b"PK", true, office_files.Progress.new()) catch { sheet_older.Error { .. } => return }
+    let fitted = sheet_older.fit_file_kind(made.bytes, "a.xlsm") catch { sheet_older.Error { .. } => return }
+    let _ = fitted
+}

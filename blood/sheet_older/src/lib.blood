@@ -1,5 +1,53 @@
 /// `sheet_older`: what the older formats of workbooks have in common, which become an .xlsx, and .xlsb.
 ///
+/// Everything else in the app works on an .xlsx, so an older file is converted in memory when it is opened: what is shown,
+/// edited and saved is the new workbook, and the old file stays as it is. What the new workbook leaves out is said in its notes.
+///
+/// A reader fills a [[Book]]: it adds a [[Sheet]] with its [[Cells]] and [[Settings]] for each sheet, formats to [[Looks]] and
+/// texts to [[Strings]], and then [[Book.finish]] gives the file.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - A size of a font that is no number becomes the smallest size, where Rust writes "NaN" into the file.
+/// - Of a place that is absurdly far away, the digits after the first 17 are zeros.
+/// - Names of tables are compared after `std.text.lower`, which differs from Rust for "İ" and for a final sigma. After a
+///   hundred tables of one name, the next one is named after its number, as Rust gets slower with each.
+/// - Names of parts are compared without case, as in all packages.
+/// - A note stands at a place inside the sheet, also when the file says a place outside.
+/// - A merged area whose end is before its start is left out.
+/// - When a hundred cells could not read a formula that they have in common, the others keep their values without trying.
+/// - Shapes are kept as the text that a reader gives, and have to be well-formed XML. Rust keeps them as a tree.
+/// - The cells are packed on one thread, in pieces of a megabyte.
+///
+/// And of `.xlsb` files:
+/// - [[convert_xlsb]] says itself that a file has a password, and takes the progress that Rust has as a global.
+/// - Links to places in the workbook, such as `#Data!A1`, stay. Rust leaves them out of drawings, which then name a link that
+///   isn't there, and makes an address of a file from those of cells.
+/// - A view of a sheet has one pane, the first one. Rust writes all that a damaged file has.
+/// - A part with a table, with notes, or with another workbook is read once, also when a damaged file names it many times. A
+///   second link to the same workbook stands for the first one.
+/// - The formats of cells are counted without those after the limit, so that no cell names one that isn't written.
+/// - The newer bars in cells have at most 1,048,576 areas together.
+/// - A workbook has at most 65,536 links to books and programs, and a sheet at most 64 MiB of records besides its cells. A note
+///   says when there are more.
+/// - A workbook whose cells become larger than what can be opened again is refused, and not only when it is opened.
+/// - Of two tables with the same number, the one whose part has the last name counts.
 namespace sheet_older
+
+/// What went wrong, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+pub const PASSWORD_PROTECTED: str = "The workbook is protected with a password."
+
+/// A workbook as .xlsx, or as .xlsm when it has macros.
+pub struct Converted {
+    pub bytes: Vec<u8>
+    /// What the new workbook leaves out, in plain words.
+    pub notes: Vec<str>
+    pub has_macros: bool
+}
+
+/// Whether the bytes are an OLE compound file: an .xls workbook or an encrypted package.
+pub fn is_compound_file(bytes: [u8]) -> bool { office_files.is_compound(bytes) }

@@ -1,0 +1,27 @@
+/// How a sheet is split into panes.
+namespace sheet_older
+
+const PANES: [str; 4] = ["bottomRight", "topRight", "bottomLeft", "topLeft"]
+
+pub fn pane_name(number: u32) -> Option<str> { if number < 4 { .Some(PANES[number.to_u64()].clone()) } else { .None } }
+
+@derive(Copy)
+pub struct Pane {
+    /// Columns and rows when the panes are frozen, and else twentieths of a point.
+    pub across: f64
+    pub down: f64
+    /// The first cell of the lower and the right pane.
+    pub first: CellAt
+    pub active: u16
+    pub is_frozen: bool
+}
+
+pub fn Pane.element(p: Pane) -> Element {
+    let e = Element.new("pane")
+    if p.across.is_finite() && p.across > 0.0 { e.set("xSplit", decimal(p.across)) }
+    if p.down.is_finite() && p.down > 0.0 { e.set("ySplit", decimal(p.down)) }
+    e.set("topLeftCell", p.first.name())
+    if p.active < 3 { e.set("activePane", PANES[p.active.to_u64()].clone()) }
+    if p.is_frozen { e.set("state", "frozen") }
+    e
+}

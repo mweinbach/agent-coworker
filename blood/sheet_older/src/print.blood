@@ -1,0 +1,150 @@
+/// How a sheet is printed.
+namespace sheet_older
+
+/// Breaks that Excel accepts on one sheet.
+const MAX_BREAKS: u64 = 1023
+
+/// Where a page break starts and ends across.
+@derive(Copy)
+pub struct BreakEnds { pub from: u32, pub to: u32 }
+
+/// A page break before a row or a column. Someone set it, or else Excel did.
+@derive(Copy)
+pub struct Break { pub place: u32, pub ends: Option<BreakEnds> = .None, pub is_own: bool = false }
+
+/// The distances from the edges of the paper, in inches.
+pub struct Margins {
+    pub left: Option<f64> = .None
+    pub right: Option<f64> = .None
+    pub top: Option<f64> = .None
+    pub bottom: Option<f64> = .None
+    pub header: Option<f64> = .None
+    pub footer: Option<f64> = .None
+}
+
+pub struct Page {
+    pub margins: Margins = Margins {}
+    pub setup: Option<Element> = .None
+    pub prints_headings: bool = false
+    pub prints_grid: bool = false
+    pub is_centered_across: bool = false
+    pub is_centered_down: bool = false
+    /// The header and footer of all pages, of even ones, and of the first one.
+    pub texts: [str; 6] = ["", "", "", "", "", ""]
+    pub has_even: bool = false
+    pub has_first: bool = false
+    pub keeps_size: bool = false
+    pub ignores_margins: bool = false
+    pub row_breaks: Vec<Break> = []
+    pub col_breaks: Vec<Break> = []
+    pub shows_breaks: Option<bool> = .None
+}
+
+/// The paper and how the sheet is put on it, as the numbers of an .xls or .xlsb.
+@derive(Copy)
+pub struct Paper {
+    pub size: u16 = 0
+    pub scale: u16 = 100
+    pub first_page: i16 = 0
+    /// Pages that the sheet has to fit on.
+    pub fit_width: u16 = 1
+    pub fit_height: u16 = 1
+    pub flags: u16 = 0
+    pub dots_across: u16 = 0
+    pub dots_down: u16 = 0
+    pub copies: u16 = 1
+}
+
+fn Paper.has(p: Paper, bit: u16) -> bool { p.flags >> bit & 1 != 0 }
+
+const PRINTED_ERRORS: [str; 4] = ["", "blank", "dash", "NA"]
+
+/// The `pageSetup` for these numbers.
+pub fn Paper.element(p: Paper) -> Element {
+    let e = Element.new("pageSetup")
+    // Without a printer these numbers mean nothing.
+    let is_set = !p.has(2)
+    if is_set {
+        if p.size > 0 && p.size < 256 { e.set("paperSize", "${p.size}") }
+        if p.scale >= 10 && p.scale <= 400 && p.scale != 100 { e.set("scale", "${p.scale}") }
+    }
+    if p.has(7) { e.set("firstPageNumber", "${p.first_page}") }
+    if p.fit_width != 1 && p.fit_width <= 32767 { e.set("fitToWidth", "${p.fit_width}") }
+    if p.fit_height != 1 && p.fit_height <= 32767 { e.set("fitToHeight", "${p.fit_height}") }
+    if p.has(0) { e.set("pageOrder", "overThenDown") }
+    if is_set && !p.has(6) { e.set("orientation", if p.has(1) { "portrait" } else { "landscape" }) }
+    if p.has(3) { e.set("blackAndWhite", "1") }
+    if p.has(4) { e.set("draft", "1") }
+    if p.has(5) { e.set("cellComments", if p.has(9) { "atEnd" } else { "asDisplayed" }) }
+    if p.has(7) { e.set("useFirstPageNumber", "1") }
+    let errors = (p.flags >> 10 & 3).to_u64()
+    if errors > 0 { e.set("errors", PRINTED_ERRORS[errors].clone()) }
+    if is_set {
+        if p.dots_across > 0 && p.dots_across != 600 { e.set("horizontalDpi", "${p.dots_across}") }
+        if p.dots_down > 0 && p.dots_down != 600 { e.set("verticalDpi", "${p.dots_down}") }
+        if p.copies >= 2 && p.copies <= 32767 { e.set("copies", "${p.copies}") }
+    }
+    e
+}
+
+/// Sets an attribute to 1 if something is on.
+fn Element.set_if(mut e: Element, name: str, is_on: bool) { if is_on { e.set(name, "1") } }
+
+fn set_margin(mut e: Element, name: str, margin: Option<f64>, usual: f64) {
+    let own = margin ?? usual
+    e.set(name, decimal(if own >= 0.0 && own < 49.0 { own } else { usual }))
+}
+
+pub fn Page.write(p: Page, mut sheet: Sheet) {
+    let options = Element.new("printOptions")
+    options.set_if("horizontalCentered", p.is_centered_across)
+    options.set_if("verticalCentered", p.is_centered_down)
+    options.set_if("headings", p.prints_headings)
+    options.set_if("gridLines", p.prints_grid)
+    if !options.attributes.is_empty() { sheet.add(options) }
+    let margins = Element.new("pageMargins")
+    set_margin(mut margins, "left", p.margins.left, 0.75)
+    set_margin(mut margins, "right", p.margins.right, 0.75)
+    set_margin(mut margins, "top", p.margins.top, 1.0)
+    set_margin(mut margins, "bottom", p.margins.bottom, 1.0)
+    set_margin(mut margins, "header", p.margins.header, 0.5)
+    set_margin(mut margins, "footer", p.margins.footer, 0.5)
+    sheet.add(margins)
+    if p.setup is .Some(setup) && !setup.attributes.is_empty() { sheet.add(setup.clone()) }
+    let texts = p.texts_element()
+    if !texts.attributes.is_empty() || !texts.children.is_empty() { sheet.add(texts) }
+    sheet.add_list(break_list("rowBreaks", p.row_breaks, sheet_model.MAX_COLS), true)
+    sheet.add_list(break_list("colBreaks", p.col_breaks, sheet_model.MAX_ROWS), true)
+}
+
+/// The breaks between rows or columns, which go across `count` cells.
+fn break_list(name: str, breaks: [Break], count: u32) -> Element {
+    let list = Element.new(name)
+    let own: u64 = 0
+    for i in 0..std.num.min(breaks.len(), MAX_BREAKS) {
+        let e = Element.new("brk").with("id", breaks[i].place)
+        let ends = breaks[i].ends ?? BreakEnds { from: 0, to: count - 1 }
+        if ends.from > 0 { e.set("min", "${ends.from}") }
+        // The end of an older sheet is the end of the new one.
+        e.set("max", "${if ends.to == 0xFF || ends.to == 0xFFFF { count - 1 } else { ends.to }}")
+        if breaks[i].is_own {
+            e.set("man", "1")
+            own += 1
+        }
+        list.push(e)
+    }
+    if own > 0 { list.set("manualBreakCount", "$own") }
+    list
+}
+
+const PAGE_TEXTS: [str; 6] = ["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"]
+
+fn Page.texts_element(p: Page) -> Element {
+    let e = Element.new("headerFooter")
+    e.set_if("differentOddEven", p.has_even)
+    e.set_if("differentFirst", p.has_first)
+    if p.keeps_size { e.set("scaleWithDoc", "0") }
+    if p.ignores_margins { e.set("alignWithMargins", "0") }
+    for i in 0..PAGE_TEXTS.len() { if !p.texts[i].is_empty() { e.push(text_element(PAGE_TEXTS[i], p.texts[i])) } }
+    e
+}

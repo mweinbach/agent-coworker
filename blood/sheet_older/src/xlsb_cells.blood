@@ -1,0 +1,117 @@
+/// The cells of a sheet in an .xlsb, which come in the order that the new sheet has them.
+namespace sheet_older
+
+/// The last cell, until it is clear that nothing more belongs to it.
+struct WaitingCell {
+    col: u32
+    look: u32
+    value: Content
+    /// Where its formula is in the part. One that is too damaged to read is empty.
+    formula: Option<FormulaPlace> = .None
+}
+
+struct SheetCells {
+    row: u32 = 0
+    /// The column of the next cell, for those that don't say where they are.
+    next_col: u32 = 0
+    waiting: Option<WaitingCell> = .None
+    common: Commons = Commons {}
+    is_cut: bool = false
+}
+
+fn is_about_cells(kind: u16) -> bool { kind <= 18 || kind == 62 || (kind >= 426 && kind <= 428) }
+
+/// Reads a record that is about cells, and writes the cell before it into the new sheet. `left` is how many more the workbook
+/// may have.
+fn SheetCells.read(mut s: SheetCells, part: [u8], record: Record, globals: Globals, mut out: Cells, mut left: u64) -> Option<()> {
+    let r = record.reader()
+    if record.kind == 0 {
+        s.finish(part, globals, mut out)
+        s.row = r.u32()?
+        s.next_col = 0
+        let look = globals.look(r.u32()?)
+        let height = r.u16()?
+        let edges = r.u8()?.to_u32()
+        let flags = r.u8()?
+        let on = flags.to_u32()
+        let style: Option<u32> = if has_bit(on, 6) { .Some(look) } else { .None }
+        out.row(s.row, RowLook {
+            height: .Some(height.to_f64() / 20.0), has_own_height: has_bit(on, 5), is_hidden: has_bit(on, 4), level: flags & 7,
+            is_collapsed: has_bit(on, 3), style, is_thick_top: has_bit(edges, 0), is_thick_bottom: has_bit(edges, 1),
+        })
+        return .Some(())
+    }
+    if record.kind <= 18 || record.kind == 62 {
+        s.finish(part, globals, mut out)
+        let is_short = record.kind >= 12 && record.kind <= 18
+        let col = if is_short { s.next_col } else { r.u32()? }
+        // Nothing comes after the last column.
+        s.next_col = std.num.min(col, sheet_model.MAX_COLS) + 1
+        let look = globals.look(r.u32()? & 0xFFFFFF)
+        if left == 0 {
+            s.is_cut = true
+            return .None
+        }
+        left -= 1
+        let has_formula = record.kind >= 8 && record.kind <= 11
+        // A cell keeps its look even when its value can't be read, and its value even when its formula can't be.
+        let value = read_cell_value(record.kind, mut r, globals)
+        let cell = WaitingCell { col, look, value: .Empty }
+        if value is .Some(_) && has_formula {
+            let place = FormulaPlace { at: 0, size: 0, more_at: 0, more: 0 }
+            if r.skip(2).is_some() && read_formula(mut r) is .Some(own) {
+                place = FormulaPlace { at: record.start + own.at, size: own.size, more_at: record.start + own.more_at, more: own.more }
+            }
+            cell.formula = .Some(place)
+        }
+        if move value is .Some(own) { cell.value = own }
+        s.waiting = .Some(cell)
+        return .Some(())
+    }
+    // These come after the first of the cells that they are for.
+    let area = read_area(mut r)?
+    match record.kind {
+        426 => {
+            r.skip(1)?
+            let place = read_formula(mut r)?
+            s.common.add_array(area, place.tokens(record.data))
+        }
+        427 => {
+            let place = read_formula(mut r)?
+            if s.waiting is .Some(cell) { s.common.add_shared(CellAt { row: s.row, col: cell.col }, area, place.tokens(record.data)) }
+        }
+        _ => {
+            let first = CellAt { row: r.u32()?, col: r.u32()? }
+            let second = CellAt { row: r.u32()?, col: r.u32()? }
+            s.common.add_table(WhatIf { area, first, second, flags: r.u8()?.to_u16() })
+        }
+    }
+    .Some(())
+}
+
+fn read_cell_value(kind: u16, mut r: ByteReader, globals: Globals) -> Option<Content> {
+    .Some(match kind {
+        2 | 13 => .Number(packed_number(r.u32()?))
+        3 | 14 | 11 => .Error(error_name(r.u8()?))
+        4 | 15 | 10 => .Bool(r.u8()? != 0)
+        5 | 16 | 9 => .Number(r.f64()?)
+        6 | 17 | 8 => .Text(counted_text(mut r)?)
+        7 | 18 => {
+            let number = r.u32()?
+            if number.to_u64() < globals.string_count { .Shared(number) } else { .Empty }
+        }
+        62 => match move globals.rich(mut r, "is")? {
+            .Plain(text) => .Text(text)
+            .Parts(item) => .Rich(item)
+        }
+        _ => .Empty
+    })
+}
+
+/// Writes the last cell.
+fn SheetCells.finish(mut s: SheetCells, part: [u8], globals: Globals, mut out: Cells) {
+    let .Some(cell) = std.mem.take(mut s.waiting) else { return }
+    let formula: Option<Formula> = .None
+    if cell.formula is .Some(own) { formula = s.common.written(globals.links, .Xlsb, CellAt { row: s.row, col: cell.col }, own.tokens(part)) }
+    out.cell(cell.col, cell.look, cell.value, formula)
+}

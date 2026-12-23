@@ -1,0 +1,153 @@
+/// The parts of an .xlsb that are the same in an .xlsx, such as drawings, charts, and pictures.
+namespace sheet_older
+
+/// What copied parts may lead to. Anything else is binary or needs more than the part itself.
+const COPIED_KINDS: [str; 25] = [
+    "activeXControlBinary", "audio", "chart", "chartColorStyle", "chartEx", "chartStyle", "chartUserShapes", "control", "ctrlProp",
+    "customXml", "customXmlProps", "diagramColors", "diagramData", "diagramDrawing", "diagramLayout", "diagramQuickStyle",
+    "drawing", "hdphoto", "image", "media", "oleObject", "package", "themeOverride", "threadedComment", "vmlDrawing",
+]
+const SLICERS: [str; 2] = [
+    "http://schemas.microsoft.com/office/drawing/2010/slicer",
+    "http://schemas.microsoft.com/office/drawing/2012/timeslicer",
+]
+
+/// The old file, and which of its parts were copied.
+struct Copier {
+    package: office_files.Package
+    done: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The parts that were read as a table, and those that were read as the notes of a sheet. A damaged file can name one part for
+    /// all of these.
+    tables: std.BTreeSet<str> = std.BTreeSet.new()
+    notes: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The types of parts by their names and by the ends of their names, in small letters. The list is read once, as a file can
+    /// have many parts.
+    types: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+fn Copier.new(move package: office_files.Package) -> Copier fails { office_files.Error } {
+    let copier = Copier { package }
+    if copier.package.has(office_files.CONTENT_TYPES) {
+        let text = copier.package.text(office_files.CONTENT_TYPES)?
+        let r = office_files.XmlReader.new(text)
+        loop {
+            let event = r.next()?
+            if event == .Done { break }
+            if event != .Start && event != .Empty { continue }
+            let is_own = r.local() == "Override"
+            if !is_own && r.local() != "Default" { continue }
+            let .Some(name) = r.attr(if is_own { "PartName" } else { "Extension" }) else { continue }
+            let .Some(kind) = r.attr("ContentType") else { continue }
+            let key = std.text.ascii_lower_str(if is_own { name } else { ".$name" })
+            if !copier.types.contains(key) { copier.types.insert(key, kind) }
+        }
+    }
+    copier
+}
+
+fn Copier.type_of(c: Copier, part: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(part)
+    if c.types.get_cloned("/$name") is .Some(kind) { return .Some(kind) }
+    let end = office_files.extension_of(name).to_owned()
+    c.types.get_cloned(".$end")
+}
+
+/// What a connection leads to, as [[Connection]] has it.
+fn target_of(link: office_files.Relation) -> str { if link.path == "" { link.target.clone() } else { link.path.clone() } }
+
+/// Whether a connection leads to a place in this workbook, such as `#Data!A1`.
+fn is_place(link: office_files.Relation) -> bool { !link.is_external && link.target.starts_with("#") }
+
+fn same_connection(link: office_files.Relation) -> Connection {
+    Connection { id: link.id.clone(), kind: link.kind.clone(), target: target_of(link), is_external: link.is_external }
+}
+
+fn is_one_of(name: str, list: [str]) -> bool {
+    for i in 0..list.len { if list[i] == name { return true } }
+    false
+}
+
+/// The first connection with this id.
+fn link_with_id(links: [office_files.Relation], id: str) -> Option<office_files.Relation> {
+    for i in 0..links.len { if links[i].id == id { return .Some(links[i].clone()) } }
+    .None
+}
+
+/// Connects a new sheet to the part that the old one knows by this id, and copies the part. False when there is no such part.
+fn Copier.connect(mut c: Copier, mut sheet: Sheet, links: [office_files.Relation], id: str, mut book: Book) -> bool fails { office_files.Error } {
+    let .Some(link) = link_with_id(links, id) else { return false }
+    if !link.is_external && !is_place(link) && !c.bring(link.path, mut book)? { return false }
+    sheet.links.keep(same_connection(link))
+    true
+}
+
+/// Copies a part with everything that it leads to. False when it is missing.
+fn Copier.bring(mut c: Copier, part: str, mut book: Book) -> bool fails { office_files.Error } {
+    if part == "" || !c.package.has(part) { return false }
+    let waiting: Vec<str> = [c.package.spelled(part)]
+    while waiting.try_pop() is .Some(name) {
+        if !c.done.insert(name.clone()) { continue }
+        let content = c.content(name, mut book)?
+        book.add_part(name, c.type_of(name) ?? "application/octet-stream", content)
+        let own = Connections {}
+        for link in c.package.relations(name)? {
+            if !link.is_external && !is_place(link) {
+                if link.path == "" || !is_one_of(link.word(), COPIED_KINDS) || !c.package.has(link.path) { continue }
+                waiting.push(link.path.clone())
+            }
+            own.keep(same_connection(link))
+        }
+        book.connect(name, own)
+    }
+    true
+}
+
+/// The content of a part without what the new workbook can't have.
+fn Copier.content(c: Copier, part: str, mut book: Book) -> Vec<u8> fails { office_files.Error } {
+    let kind = c.type_of(part) ?? ""
+    let is_drawing = kind.ends_with(".drawing+xml")
+    if !is_drawing && !kind.ends_with(".chart+xml") { return c.package.read(part)? }
+    let tree = c.package.read_xml(part)?
+    if !(if is_drawing { leave_slicers(mut tree) } else { leave_pivot(mut tree) }) { return c.package.read(part)? }
+    if is_drawing { book.note("Slicers and timelines are left out.") }
+    std.bytes.of_str(tree.write()?)
+}
+
+/// Takes out the shapes of a drawing that show a slicer, and says whether there were any.
+fn leave_slicers(mut tree: office_files.Xml) -> bool {
+    let is_changed = false
+    for shape in tree.elements(tree.root()) {
+        let is_slicer = false
+        let at: Option<office_files.NodeId> = .Some(shape)
+        while at is .Some(node) {
+            if tree.is_element(node) && tree.local(node) == "graphicData" && is_one_of(tree.attr(node, "uri") ?? "", SLICERS) {
+                is_slicer = true
+                break
+            }
+            at = tree.next_inside(shape, node)
+        }
+        if is_slicer {
+            tree.detach(shape)
+            is_changed = true
+        }
+    }
+    is_changed
+}
+
+/// Makes the chart of a pivot table an ordinary one that shows the cells it has.
+fn leave_pivot(mut tree: office_files.Xml) -> bool {
+    let is_changed = false
+    for e in tree.elements(tree.root()) {
+        if tree.local(e) == "pivotSource" {
+            tree.detach(e)
+            is_changed = true
+        } else if tree.local(e) == "chart" {
+            for part in tree.elements(e) {
+                if tree.local(part) != "pivotFmts" { continue }
+                tree.detach(part)
+                is_changed = true
+            }
+        }
+    }
+    is_changed
+}

@@ -1,0 +1,400 @@
+/// Puts the parts of the new workbook together.
+namespace sheet_older
+
+pub const MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+pub const RELATIONSHIPS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const TYPES: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+const BOOK: str = "xl/workbook.xml"
+pub const THEME: str = "xl/theme/theme1.xml"
+const DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument.drawing+xml"
+pub const CHART_TYPE: str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+
+/// A connection of a new part to another part, or to an address outside the file.
+@derive(Eq)
+pub struct Connection {
+    pub id: str
+    /// The whole type, which starts with a web address.
+    pub kind: str
+    pub target: str
+    pub is_external: bool = false
+}
+
+/// The connections of a part to others.
+pub struct Connections {
+    priv list: Vec<Connection> = []
+    /// Ids that copied parts have, and those of them that are in the list.
+    priv taken: std.BTreeSet<str> = std.BTreeSet.new()
+    priv kept: std.BTreeSet<str> = std.BTreeSet.new()
+    priv count: u64 = 0
+}
+
+fn Connections.add_one(mut c: Connections, kind: str, target: str, is_external: bool) -> str {
+    c.count += 1
+    while c.taken.contains("rId${c.count}") { c.count += 1 }
+    let id = "rId${c.count}"
+    c.list.push(Connection { id: id.clone(), kind: if kind.contains("://") { kind.clone() } else { "$RELATIONSHIPS/$kind" }, target: target.clone(), is_external })
+    id
+}
+
+/// Connects to another part, and gives the id of the connection. The kind is a word such as `image`, or a whole type.
+pub fn Connections.add(mut c: Connections, kind: str, part: str) -> str { c.add_one(kind, part, false) }
+
+/// Connects to an address outside the file, and gives the id of the connection.
+pub fn Connections.add_outside(mut c: Connections, kind: str, address: str) -> str { c.add_one(kind, address, true) }
+
+/// Leaves the ids of connections that can be kept later to them.
+pub fn Connections.reserve(mut c: Connections, relations: [office_files.Relation]) {
+    for i in 0..relations.len { let _ = c.taken.insert(relations[i].id.clone()) }
+}
+
+/// Keeps a connection with the id that a copied part knows it by.
+pub fn Connections.keep(mut c: Connections, move connection: Connection) {
+    if c.kept.insert(connection.id.clone()) { c.list.push(connection) }
+}
+
+fn Connections.to_xml(c: Connections) -> str {
+    let root = Element.new("Relationships").with("xmlns", "http://schemas.openxmlformats.org/package/2006/relationships")
+    for i in 0..c.list.len() {
+        let e = Element.new("Relationship").with("Id", c.list[i].id).with("Type", c.list[i].kind)
+        if c.list[i].is_external {
+            e.set("Target", c.list[i].target.clone())
+            e.set("TargetMode", "External")
+        } else {
+            // A place in the workbook, such as `#Data!A1`, is no part.
+            let start = if c.list[i].target.starts_with("#") { "" } else { "/" }
+            e.set("Target", "$start${c.list[i].target}")
+        }
+        root.push(e)
+    }
+    part_xml(root)
+}
+
+@derive(Copy, Eq)
+pub enum SheetKind {
+    Cells,
+    /// A sheet that is one large chart.
+    Chart,
+}
+
+/// The order that Excel wants the parts of a sheet in.
+const SHEET_ORDER: [str; 39] = [
+    "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData", "sheetCalcPr", "sheetProtection",
+    "protectedRanges", "scenarios", "autoFilter", "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr",
+    "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter",
+    "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing",
+    "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst",
+]
+
+/// A sheet under construction.
+pub struct Sheet {
+    pub kind: SheetKind
+    /// Everything but the rows.
+    pub root: Element
+    pub cells: Cells = Cells {}
+    pub links: Connections = Connections {}
+}
+
+pub fn Sheet.new(kind: SheetKind) -> Sheet {
+    let name = if kind == .Cells { "worksheet" } else { "chartsheet" }
+    Sheet { kind, root: Element.new(name).with("xmlns", MAIN).with("xmlns:r", RELATIONSHIPS) }
+}
+
+/// Adds a part of the sheet in its place among the others.
+pub fn Sheet.add(mut sheet: Sheet, move part: Element) { sheet.root.insert_ordered(part, SHEET_ORDER) }
+
+/// Adds a part unless there is nothing in it, with the number of its elements if it has to say that.
+pub fn Sheet.add_list(mut sheet: Sheet, move list: Element, is_counted: bool) {
+    let count = list.count()
+    if count == 0 { return }
+    if is_counted { list.set("count", "$count") }
+    sheet.add(list)
+}
+
+/// A number with its noun, such as `2 formulas`.
+pub fn counted(count: u64, noun: str) -> str { if count == 1 { "$count $noun" } else { "$count ${noun}s" } }
+
+/// Whether formulas can use the name.
+pub fn is_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    let is_first = true
+    for c in name.chars() {
+        let letter = std.text.Char(c)
+        let is_fine = c == '_' || c == '\\' || std.text.is_alphabetic(letter) || (!is_first && (c == '.' || std.text.is_alphanumeric(letter)))
+        if !is_fine { return false }
+        is_first = false
+    }
+    sheet_model.Area.parse(name).is_none()
+}
+
+/// How far out of sight a sheet is.
+@derive(Copy, Eq)
+pub enum Visibility {
+    Shown,
+    Hidden,
+    /// Only macros can show it again.
+    VeryHidden,
+}
+
+/// The macros of an older file.
+pub enum Macros {
+    Missing,
+    Found(Vec<u8>),
+    /// Why they can't be read.
+    Unreadable(str),
+}
+
+/// What happens to macros: whether they were signed, and whether the new file can have them.
+@derive(Copy)
+pub struct MacroUse { pub is_signed: bool, pub is_kept: bool }
+
+/// The workbook under construction.
+pub struct Book {
+    pub package: office_files.Package
+    priv types: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub links: Connections = Connections {}
+    /// The connections of the file itself, such as to its title.
+    pub roots: Connections = Connections {}
+    pub looks: Looks
+    pub strings: Strings = Strings {}
+    pub properties: Element
+    /// Views, protection and calculation, in any order.
+    pub settings: Vec<Element> = []
+    priv sheets: Vec<Element> = []
+    pub names: Vec<Element> = []
+    priv outside: Vec<Element> = []
+    priv table_names: std.BTreeSet<str> = std.BTreeSet.new()
+    pub theme: Option<Vec<u8>> = .None
+    priv macros: Option<Vec<u8>> = .None
+    /// How many windows the workbook has.
+    pub windows: u64 = 1
+    /// How the workbook is calculated.
+    pub calculation: Option<Element> = .None
+    /// Set when values are cut to the digits that cells show.
+    pub precision: Option<str> = .None
+    /// Formulas that could not be read.
+    pub unread: u64 = 0
+    /// Blocks of numbers for the boxes of notes.
+    pub note_blocks: u64 = 0
+    priv notes: Vec<str> = []
+    /// How many parts of each kind have a name already.
+    priv counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+}
+
+pub fn Book.new() -> Book { Book { package: office_files.Package.empty(.Sheet), looks: Looks.new(), properties: Element.new("workbookPr") } }
+
+/// An attribute that counts something, or 0.
+fn Element.number_of(e: Element, name: str) -> u64 {
+    let .Some(text) = e.attribute(name) else { return 0 }
+    std.num.parse_u64(text) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+/// Sets the views of the workbook. `places` has the new number of each sheet, and none for one that is left out.
+pub fn Book.set_windows(mut book: Book, move windows: Vec<Element>, places: [Option<u64>]) {
+    book.windows = windows.len()
+    if windows.is_empty() { return }
+    let views = Element.new("bookViews")
+    for i in 0..windows.len() {
+        let view = windows[i].clone()
+        for name in ["firstSheet", "activeTab"] {
+            // A sheet that is left out gives its place to the one after it.
+            let place: u64 = 0
+            for at in std.num.min(view.number_of(name), places.len)..places.len {
+                if places[at] is .Some(own) {
+                    place = own
+                    break
+                }
+            }
+            if place == 0 { view.remove(name) } else { view.set(name, "$place") }
+        }
+        views.push(view)
+    }
+    book.settings.push(views)
+}
+
+/// Something that the new workbook leaves out, in plain words. It is said once.
+pub fn Book.note(mut book: Book, text: str) { if !book.notes.contains(text) { book.notes.push(text.clone()) } }
+
+/// Takes the macros along if there are any and the new file can have them.
+pub fn Book.set_macros(mut book: Book, move macros: Macros, how: MacroUse) {
+    if how.is_signed && how.is_kept { book.note("The macros were signed, and the new file is not. Excel may ask before it runs them.") }
+    match move macros {
+        .Missing => {}
+        .Found(project) => {
+            if how.is_kept { book.macros = .Some(project) } else { book.note("The macros are left out. To keep them, save as a file that ends in .xlsm.") }
+        }
+        .Unreadable(why) => book.note(why)
+    }
+}
+
+/// A new name such as `xl/charts/chart3.xml`.
+pub fn Book.part_name(mut book: Book, stem: str, extension: str) -> str {
+    let count = book.counts.get_cloned(stem) ?? 0
+    loop {
+        count += 1
+        // Parts that were copied from the old file keep their names.
+        if book.package.has("$stem$count.$extension") { continue }
+        book.counts.insert(stem.clone(), count)
+        return "$stem$count.$extension"
+    }
+}
+
+/// Adds a part with its type.
+pub fn Book.add_part(mut book: Book, name: str, kind: str, content: [u8]) {
+    book.package.set(name, content)
+    book.types.insert(name.clone(), kind.clone())
+}
+
+fn Book.add_packed(mut book: Book, name: str, kind: str, move content: office_files.Packed) requires content.is_closed {
+    book.package.set_packed(name, content)
+    book.types.insert(name.clone(), kind.clone())
+}
+
+/// Gives a part its connections.
+pub fn Book.connect(mut book: Book, part: str, links: Connections) {
+    if !links.list.is_empty() { book.package.set(office_files.relations_path(part), links.to_xml()) }
+}
+
+/// Adds the tables of a sheet. Those that don't fit their cells stay ordinary cells.
+pub fn Book.add_tables(mut book: Book, mut sheet: Sheet, tables: [Table]) {
+    let list = Element.new("tableParts")
+    let has_all = true
+    for i in 0..tables.len {
+        if !tables[i].is_whole() {
+            has_all = false
+            continue
+        }
+        let number = book.table_names.len() + 1
+        let name = book.table_name(tables[i].name)
+        let part = book.part_name("xl/tables/table", "xml")
+        book.add_part(part, "$TYPES.table+xml", part_xml(tables[i].element(number, name)))
+        list.push(Element.new("tablePart").with("r:id", sheet.links.add("table", part)))
+    }
+    if !has_all { book.note("Some tables are now ordinary cells, because their columns could not be read.") }
+    sheet.add_list(list, true)
+}
+
+/// More tables of one name than this get names of their own.
+const MAX_SAME_NAMES: u64 = 100
+
+/// A name that no other table has.
+fn Book.table_name(mut book: Book, wanted: str) -> str {
+    let usual = "Table${book.table_names.len() + 1}"
+    let name = if is_name(wanted) { wanted.clone() } else { usual.clone() }
+    let tries: u64 = 0
+    while !book.table_names.insert(std.text.lower(name)) {
+        tries += 1
+        if tries == MAX_SAME_NAMES { name = usual.clone() } else { name.push("_") }
+    }
+    name
+}
+
+/// Adds another workbook or program that formulas use. They know it by its number from one.
+pub fn Book.add_outside(mut book: Book, move link: Element, links: Connections) {
+    let part = book.part_name("xl/externalLinks/externalLink", "xml")
+    let root = Element.new("externalLink").with("xmlns", MAIN).with("xmlns:r", RELATIONSHIPS).with_child(link)
+    book.add_part(part, "$TYPES.externalLink+xml", part_xml(root))
+    book.connect(part, links)
+    let id = book.links.add("externalLink", part)
+    book.outside.push(Element.new("externalReference").with("r:id", id))
+}
+
+/// Adds a sheet after the others.
+pub fn Book.add_sheet(mut book: Book, name: str, visibility: Visibility, move sheet: Sheet) {
+    let number = book.sheets.len() + 1
+    let link = if sheet.kind == .Cells { "worksheet" } else { "chartsheet" }
+    let part = book.part_name("xl/${link}s/sheet", "xml")
+    if sheet.kind == .Cells {
+        if sheet.cells.area() is .Some(area) { sheet.add(Element.new("dimension").with("ref", area)) }
+        sheet.add(Element.new("sheetData").with_text(" "))
+        let xml = part_xml(sheet.root)
+        let mark = "<sheetData> </sheetData>"
+        let at = xml.find(mark) catch { NotFound { .. } => xml.len() }
+        let after = std.num.min(at + mark.len(), xml.len())
+        let packed = sheet.cells.finish("${xml[..at]}<sheetData>", "</sheetData>${xml[after..]}")
+        book.add_packed(part, "$TYPES.$link+xml", packed)
+    } else {
+        book.add_part(part, "$TYPES.$link+xml", part_xml(sheet.root))
+    }
+    book.connect(part, sheet.links)
+    let entry = Element.new("sheet").with("name", name).with("sheetId", number)
+    if visibility == .Hidden { entry.set("state", "hidden") }
+    if visibility == .VeryHidden { entry.set("state", "veryHidden") }
+    book.sheets.push(entry.with("r:id", book.links.add(link, part)))
+}
+
+/// Writes the workbook.
+pub fn Book.finish(move book: Book) -> Converted fails { Error } {
+    if book.sheets.is_empty() { fail error("The workbook has no sheets.") }
+    let looks = std.mem.replace(mut book.looks, Looks.new())
+    book.add_part("xl/styles.xml", "$TYPES.styles+xml", part_xml(looks.finish()))
+    let _ = book.links.add("styles", "xl/styles.xml")
+    let theme_type = "application/vnd.openxmlformats-officedocument.theme+xml"
+    let theme = std.mem.take(mut book.theme)
+    if theme is .Some(own) { book.add_part(THEME, theme_type, own) } else { book.add_part(THEME, theme_type, sheet_parts.theme_xml(sheet_parts.new_theme())) }
+    let _ = book.links.add("theme", THEME)
+    if book.strings.count() > 0 {
+        let strings = std.mem.replace(mut book.strings, Strings {})
+        book.add_packed("xl/sharedStrings.xml", "$TYPES.sharedStrings+xml", strings.finish())
+        let _ = book.links.add("sharedStrings", "xl/sharedStrings.xml")
+    }
+    let macros = std.mem.take(mut book.macros)
+    if macros is .Some(project) {
+        book.add_part("xl/vbaProject.bin", "application/vnd.ms-office.vbaProject", project)
+        let _ = book.links.add("http://schemas.microsoft.com/office/2006/relationships/vbaProject", "xl/vbaProject.bin")
+    }
+    if book.unread > 0 { book.note("${counted(book.unread, "formula")} could not be read. The last value stays instead.") }
+    let calculation = std.mem.take(mut book.calculation) ?? Element {}
+    calculation.name = "calcPr"
+    if book.precision is .Some(value) { calculation.set("fullPrecision", value.clone()) }
+    if !calculation.attributes.is_empty() { book.settings.push(calculation) }
+    book.write_workbook(macros.is_some())
+    book.write_types()
+    let _ = book.roots.add("officeDocument", BOOK)
+    book.package.set(office_files.relations_path(""), book.roots.to_xml())
+    let bytes = book.package.save() catch { office_files.Error { message } => fail error(message) }
+    Converted { bytes, notes: std.mem.take(mut book.notes), has_macros: macros.is_some() }
+}
+
+const BOOK_ORDER: [str; 8] = ["fileSharing", "workbookPr", "workbookProtection", "bookViews", "sheets", "externalReferences", "definedNames", "calcPr"]
+
+fn list_of(name: str, move items: Vec<Element>) -> Element {
+    let list = Element.new(name)
+    for i in 0..items.len() { list.push(items[i].clone()) }
+    list
+}
+
+fn Book.write_workbook(mut book: Book, has_macros: bool) {
+    let root = Element.new("workbook").with("xmlns", MAIN).with("xmlns:r", RELATIONSHIPS)
+    for i in 0..book.settings.len() { root.insert_ordered(book.settings[i].clone(), BOOK_ORDER) }
+    root.insert_ordered(book.properties.clone(), BOOK_ORDER)
+    root.insert_ordered(list_of("sheets", std.mem.take(mut book.sheets)), BOOK_ORDER)
+    if !book.outside.is_empty() { root.insert_ordered(list_of("externalReferences", std.mem.take(mut book.outside)), BOOK_ORDER) }
+    if !book.names.is_empty() { root.insert_ordered(list_of("definedNames", std.mem.take(mut book.names)), BOOK_ORDER) }
+    let kind = if has_macros { "application/vnd.ms-excel.sheet.macroEnabled.main+xml" } else { "$TYPES.sheet.main+xml" }
+    book.add_part(BOOK, kind, part_xml(root))
+    let links = std.mem.replace(mut book.links, Connections {})
+    book.connect(BOOK, links)
+}
+
+/// The types of files by the end of their names.
+const TYPES_BY_END: [(str, str); 12] = [
+    ("rels", "application/vnd.openxmlformats-package.relationships+xml"),
+    ("xml", "application/xml"),
+    ("bmp", "image/bmp"),
+    ("emf", "image/x-emf"),
+    ("gif", "image/gif"),
+    ("jpeg", "image/jpeg"),
+    ("jpg", "image/jpeg"),
+    ("pict", "image/pict"),
+    ("png", "image/png"),
+    ("svg", "image/svg+xml"),
+    ("tiff", "image/tiff"),
+    ("wmf", "image/x-wmf"),
+]
+
+fn Book.write_types(mut book: Book) {
+    let root = Element.new("Types").with("xmlns", "http://schemas.openxmlformats.org/package/2006/content-types")
+    for i in 0..TYPES_BY_END.len() { root.push(Element.new("Default").with("Extension", TYPES_BY_END[i].0).with("ContentType", TYPES_BY_END[i].1)) }
+    book.types.for_each() { name, kind => root.push(Element.new("Override").with("PartName", "/$name").with("ContentType", kind)) }
+    book.package.set("[Content_Types].xml", part_xml(root))
+}

@@ -1,0 +1,85 @@
+/// Tables in sheets, in the form that every new workbook has them.
+namespace sheet_older
+
+/// The number of a changed look, by the attribute that names it.
+@derive(Eq)
+pub struct NamedChange { pub name: str, pub change: u32 }
+
+pub struct Column {
+    pub name: str = ""
+    /// What the row of totals shows, by its number.
+    pub total: u32 = 0
+    pub total_text: Option<str> = .None
+    pub total_formula: Option<str> = .None
+    pub formula: Option<str> = .None
+    /// Changes to the look of its parts.
+    pub looks: Vec<NamedChange> = []
+}
+
+pub struct Table {
+    pub name: str
+    pub comment: Option<str> = .None
+    pub area: sheet_model.Area
+    pub has_header: bool = true
+    pub has_totals: bool = false
+    pub columns: Vec<Column> = []
+    pub filter: Option<Element> = .None
+    pub sorting: Option<Element> = .None
+    pub style: Option<str> = .None
+    /// First column, last column, bands of rows, and bands of columns.
+    pub parts: [bool; 4] = [false, false, false, false]
+    /// Changes to the look of its parts.
+    pub looks: Vec<NamedChange> = []
+}
+
+/// Whether the columns fit the cells, which Excel insists on.
+pub fn Table.is_whole(t: Table) -> bool {
+    let rows = (if t.has_header { 1u32 } else { 0u32 }) + (if t.has_totals { 1u32 } else { 0u32 }) + 1
+    if t.columns.len() != t.area.cols().to_u64() || t.area.rows() < rows { return false }
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..t.columns.len() {
+        if t.columns[i].name.is_empty() || !names.insert(std.text.lower(t.columns[i].name)) { return false }
+    }
+    true
+}
+
+const TOTALS: [str; 10] = ["none", "average", "count", "countNums", "max", "min", "sum", "stdDev", "var", "custom"]
+const TABLE_FLAGS: [str; 4] = ["showFirstColumn", "showLastColumn", "showRowStripes", "showColumnStripes"]
+
+fn set_changes(mut e: Element, looks: [NamedChange]) { for i in 0..looks.len { e.set(looks[i].name, "${looks[i].change}") } }
+
+/// The part for a table with this number and a name that no other has.
+pub fn Table.element(t: Table, id: u64, name: str) -> Element {
+    let e = Element.new("table").with("xmlns", MAIN).with("id", id).with("name", name).with("displayName", name)
+    if t.comment is .Some(comment) { e.set("comment", comment.clone()) }
+    e.set("ref", "${t.area}")
+    if !t.has_header { e.set("headerRowCount", "0") }
+    if t.has_totals { e.set("totalsRowCount", "1") } else { e.set("totalsRowShown", "0") }
+    set_changes(mut e, t.looks)
+    push_some(mut e, t.filter)
+    push_some(mut e, t.sorting)
+    let columns = Element.new("tableColumns").with("count", t.columns.len())
+    for i in 0..t.columns.len() { columns.push(t.columns[i].element(i + 1, t.has_totals)) }
+    e.push(columns)
+    let style = Element.new("tableStyleInfo")
+    if t.style is .Some(own) { style.set("name", own.clone()) }
+    for i in 0..4 { style.set(TABLE_FLAGS[i], if t.parts[i] { "1" } else { "0" }) }
+    e.push(style)
+    e
+}
+
+fn Column.element(c: Column, id: u64, has_totals: bool) -> Element {
+    let item = Element.new("tableColumn").with("id", id)
+    item.set("name", sheet_parts.escape_text(c.name).replace("\n", "_x000a_").clone())
+    set_changes(mut item, c.looks)
+    if has_totals {
+        if c.total > 0 && c.total.to_u64() < TOTALS.len() {
+            item.set("totalsRowFunction", TOTALS[c.total.to_u64()].clone())
+        } else if c.total_text is .Some(text) {
+            item.set("totalsRowLabel", text.clone())
+        }
+    }
+    if c.formula is .Some(formula) { item.push(text_element("calculatedColumnFormula", formula)) }
+    if c.total_formula is .Some(formula) { item.push(text_element("totalsRowFormula", formula)) }
+    item
+}

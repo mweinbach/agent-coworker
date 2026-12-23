@@ -1,0 +1,115 @@
+/// Reads the numbers and text of a record, which can end early in a damaged file.
+namespace sheet_older
+
+/// What is left of a record. Every read takes its part off the front, or gives nothing and takes nothing.
+@derive(Copy)
+pub struct ByteReader { pub data: [u8], pub at: u64 = 0 }
+
+pub fn ByteReader.new(data: [u8]) -> ByteReader { ByteReader { data } }
+
+pub fn ByteReader.is_empty(r: ByteReader) -> bool { r.at == r.data.len }
+
+pub fn ByteReader.left(r: ByteReader) -> u64 { r.data.len - r.at }
+
+/// What is left, which stays in the reader.
+pub fn ByteReader.rest(r: ByteReader) -> [u8] { r.data[r.at..] }
+
+pub fn ByteReader.take(mut r: ByteReader, count: u64) -> Option<[u8]> {
+    if count > r.data.len - r.at { return .None }
+    let from = r.at
+    r.at += count
+    .Some(r.data[from..from + count])
+}
+
+pub fn ByteReader.skip(mut r: ByteReader, count: u64) -> Option<()> {
+    if count > r.data.len - r.at { return .None }
+    r.at += count
+    .Some(())
+}
+
+/// A number of up to eight bytes, the lowest first.
+fn ByteReader.number(mut r: ByteReader, count: u64) -> Option<u64> {
+    if count > r.data.len - r.at { return .None }
+    let value: u64 = 0
+    for i in 0..count { value |= r.data[r.at + i].to_u64() << (8 * i) }
+    r.at += count
+    .Some(value)
+}
+
+pub fn ByteReader.u8(mut r: ByteReader) -> Option<u8> {
+    if r.at == r.data.len { return .None }
+    r.at += 1
+    .Some(r.data[r.at - 1])
+}
+
+pub fn ByteReader.u16(mut r: ByteReader) -> Option<u16> { .Some(r.number(2)?.to_u16()) }
+
+pub fn ByteReader.i16(mut r: ByteReader) -> Option<i16> { .Some(signed16(r.number(2)?.to_u16())) }
+
+pub fn ByteReader.u32(mut r: ByteReader) -> Option<u32> { .Some(r.number(4)?.to_u32()) }
+
+pub fn ByteReader.i32(mut r: ByteReader) -> Option<i32> { .Some(signed32(r.number(4)?.to_u32())) }
+
+pub fn ByteReader.f64(mut r: ByteReader) -> Option<f64> { .Some(std.f64.from_bits(r.number(8)?)) }
+
+/// A count or a size of two bytes.
+pub fn ByteReader.len16(mut r: ByteReader) -> Option<u64> { r.number(2) }
+
+/// A count or a size of four bytes.
+pub fn ByteReader.len32(mut r: ByteReader) -> Option<u64> { r.number(4) }
+
+/// Text with this many characters of two bytes.
+pub fn ByteReader.wide(mut r: ByteReader, count: u64) -> Option<str> {
+    if count > (r.data.len - r.at) / 2 { return .None }
+    let own = r.take(2 * count)?
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count { units.push(own[2 * i].to_u16() | own[2 * i + 1].to_u16() << 8) }
+    .Some(std.utf16.utf16_to_utf8_lossy(units))
+}
+
+/// Text with this many characters of one byte, the first 256 of Unicode.
+pub fn ByteReader.narrow(mut r: ByteReader, count: u64) -> Option<str> {
+    let own = r.take(count)?
+    let out = ""
+    for i in 0..count { out.push_scalar(own[i].to_u32()) }
+    .Some(out)
+}
+
+/// The text of an .xls: a flag for wide characters, and then the characters.
+pub fn ByteReader.text(mut r: ByteReader, count: u64) -> Option<str> {
+    if r.u8()? & 1 == 0 { r.narrow(count) } else { r.wide(count) }
+}
+
+/// The text of an .xls with its length in front.
+pub fn ByteReader.long_text(mut r: ByteReader) -> Option<str> {
+    let count = r.len16()?
+    r.text(count)
+}
+
+/// The same bits with a sign.
+pub fn signed16(bits: u16) -> i16 { if bits < 0x8000 { bits.to_i16() } else { (bits.to_i32() - 0x10000).to_i16() } }
+
+/// The same bits with a sign.
+pub fn signed32(bits: u32) -> i32 { if bits < 0x80000000 { bits.to_i32() } else { (bits.to_i64() - 0x100000000).to_i32() } }
+
+/// A number in four bytes: a whole one or the first half of a longer one, maybe times a hundred.
+pub fn packed_number(raw: u32) -> f64 {
+    let value = if raw & 2 != 0 { (signed32(raw) >> 2).to_f64() } else { std.f64.from_bits((raw & 0xFFFFFFFC).to_u64() << 32) }
+    if raw & 1 != 0 { value / 100.0 } else { value }
+}
+
+/// Which error a code stands for.
+pub fn error_name(code: u8) -> str {
+    match code {
+        0x00 => "#NULL!"
+        0x07 => "#DIV/0!"
+        0x17 => "#REF!"
+        0x1D => "#NAME?"
+        0x24 => "#NUM!"
+        0x2A => "#N/A"
+        0x2B => "#GETTING_DATA"
+        0x2C => "#SPILL!"
+        0x31 => "#CALC!"
+        _ => "#VALUE!"
+    }
+}

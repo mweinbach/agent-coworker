@@ -1,0 +1,548 @@
+/// Turns the formulas of binary workbooks into text.
+///
+/// They are stored as a list of tokens, each value or reference before the operation that uses it. The three binary formats have
+/// the same tokens with numbers of different sizes.
+namespace sheet_older
+
+/// Longer formulas than Excel accepts, so that only broken ones reach it.
+const MAX_FORMULA: u64 = 1 << 15
+/// Bytes copied while one formula is put together.
+const MAX_WORK: u64 = 1 << 21
+const MAX_STACK: u64 = 1 << 12
+
+@derive(Copy, Eq)
+pub enum Version {
+    /// Excel 5 and 95.
+    Old,
+    /// Excel 97 to 2003.
+    Xls,
+    Xlsb,
+}
+
+/// How many rows and columns a sheet has, which are powers of two.
+@derive(Copy)
+pub struct SheetSize { pub rows: u32, pub cols: u32 }
+
+pub fn Version.size(v: Version) -> SheetSize {
+    match v {
+        .Old => SheetSize { rows: 1 << 14, cols: 1 << 8 }
+        .Xls => SheetSize { rows: 1 << 16, cols: 1 << 8 }
+        .Xlsb => SheetSize { rows: sheet_model.MAX_ROWS, cols: sheet_model.MAX_COLS }
+    }
+}
+
+/// A table that a formula names, for references such as `Table1[Price]`.
+pub struct TableName { pub name: str, pub columns: Vec<str> }
+
+/// The things that formulas name by number.
+pub trait Names {
+    /// What stands before the exclamation mark of a reference, quoted if needed. None when the sheet is gone.
+    fn sheet(names: Self, link: u16) -> Option<str> from {}
+
+    /// The sheets of a reference from before Excel 97, where the link of the own workbook is negative.
+    fn old_sheet(names: Self, link: i16, first: u16, last: u16) -> Option<str> from {}
+
+    /// A defined name, counted from one.
+    fn name(names: Self, number: u32) -> Option<str> from {}
+
+    /// A name of another workbook or an add-in, with what stands before it.
+    fn outer_name(names: Self, link: u16, number: u32) -> Option<str> from {}
+
+    fn table(names: Self, number: u32) -> Option<str> from {}
+
+    /// The column of a table, counted from zero.
+    fn table_column(names: Self, number: u32, column: u64) -> Option<str> from {}
+}
+
+/// A formula as a record has it.
+@derive(Copy)
+pub struct Tokens {
+    pub tokens: [u8]
+    /// The values of its arrays, which follow the tokens.
+    pub extra: [u8]
+}
+
+/// The sheets of a reference: one, or a row of them.
+pub struct SheetSpan { pub first: str, pub last: Option<str> = .None }
+
+/// What stands before the exclamation mark of a reference to sheets, in another workbook if that has a number.
+pub fn sheet_prefix(book: Option<u64>, sheets: SheetSpan) -> str {
+    let is_plain = sheet_formulas.quote_sheet(sheets.first) == sheets.first
+    let names = sheets.first.clone()
+    if sheets.last is .Some(last) && last != sheets.first {
+        is_plain = is_plain && sheet_formulas.quote_sheet(last) == last
+        names.push(":")
+        names.push(last)
+    }
+    let before = if book is .Some(number) { "[$number]" } else { "" }
+    if is_plain { "$before$names" } else { "'$before${names.replace("'", "''")}'" }
+}
+
+/// The first cell of the shared or array formula that a cell uses.
+pub fn shared_cell(formula: Tokens, version: Version) -> Option<CellAt> {
+    let r = ByteReader.new(formula.tokens)
+    if r.u8()? != 0x01 { return .None }
+    if version == .Xlsb {
+        let extra = ByteReader.new(formula.extra)
+        return .Some(CellAt { row: r.u32()?, col: extra.u32()? })
+    }
+    .Some(CellAt { row: r.u16()?.to_u32(), col: r.u16()?.to_u32() })
+}
+
+/// How a formula stores references to other cells.
+@derive(Copy, Eq)
+pub enum Offsets {
+    /// Only the references that say so count from the cell.
+    Marked,
+    /// References to other sheets do so too.
+    All,
+}
+
+/// Where a formula is, and how its references count.
+@derive(Copy)
+struct Origin { version: Version, cell: CellAt, offsets: Offsets }
+
+/// The parts of a formula that are not used yet.
+struct Stack {
+    texts: Vec<str> = []
+    /// Spaces before the next part, and inside the next parentheses.
+    before: str = ""
+    open: str = ""
+    close: str = ""
+    work: u64 = 0
+}
+
+fn Stack.push(mut s: Stack, move text: str) -> Option<()> {
+    if !s.before.is_empty() {
+        s.before.push(text)
+        text = std.mem.take(mut s.before)
+    }
+    s.work += text.len()
+    if text.len() > MAX_FORMULA || s.work > MAX_WORK || s.texts.len() >= MAX_STACK { return .None }
+    s.texts.push(text)
+    .Some(())
+}
+
+fn Stack.pop(mut s: Stack) -> Option<str> { .Some(s.texts.pop() catch { NotFound { .. } => return .None }) }
+
+fn Stack.join(mut s: Stack, operator: str) -> Option<()> {
+    let right = s.pop()?
+    if s.texts.is_empty() { return .None }
+    let at = s.texts.len() - 1
+    if !s.before.is_empty() {
+        s.texts[at].push(s.before)
+        s.before.clear()
+    }
+    s.texts[at].push(operator)
+    s.texts[at].push(right)
+    s.work += right.len() + 1
+    if s.texts[at].len() > MAX_FORMULA || s.work > MAX_WORK { .None } else { .Some(()) }
+}
+
+/// Puts the last parts into the parentheses of a function.
+fn Stack.call(mut s: Stack, name: str, count: u64) -> Option<()> {
+    if count > s.texts.len() { return .None }
+    let from = s.texts.len() - count
+    let text = name.clone()
+    text.push("(")
+    for i in from..s.texts.len() {
+        if i > from { text.push(",") }
+        text.push(s.texts[i])
+    }
+    text.push(s.close)
+    text.push(")")
+    s.close.clear()
+    s.texts.truncate(from)
+    s.push(move text)
+}
+
+const OPERATORS: [str; 15] = ["+", "-", "*", "/", "^", "&", "<", "<=", "=", ">=", ">", "<>", " ", ",", ":"]
+
+/// The text of a formula without its equals sign, the way an .xlsx stores it. None when it has something that can't be written as
+/// text.
+pub fn formula_text<N: Names>(names: N, version: Version, formula: Tokens, cell: CellAt, offsets: Offsets) -> Option<str> {
+    let r = ByteReader.new(formula.tokens)
+    let extra = ByteReader.new(formula.extra)
+    let origin = Origin { version, cell, offsets }
+    let s = Stack {}
+    while !r.is_empty() { read_token(names, origin, mut r, mut extra, mut s)? }
+    let text = s.pop()?
+    let trimmed = sheet_model.trim(text)
+    if !s.texts.is_empty() || trimmed.is_empty() { .None } else { .Some(trimmed.to_owned()) }
+}
+
+fn read_token<N: Names>(names: N, o: Origin, mut r: ByteReader, mut extra: ByteReader, mut s: Stack) -> Option<()> {
+    let is_xlsb = o.version == .Xlsb
+    let is_old = o.version == .Old
+    let first = r.u8()?
+    // Three groups of tokens differ only in what kind of value they stand for.
+    let token = if first >= 0x40 { first & 0x1F | 0x20 } else { first }
+    if token >= 0x03 && token <= 0x11 { return s.join(OPERATORS[(token - 3).to_u64()]) }
+    match token {
+        0x12 | 0x13 => {
+            let value = s.pop()?
+            s.push(if token == 0x12 { "+$value" } else { "-$value" })
+        }
+        0x14 => {
+            if s.texts.is_empty() { return .None }
+            s.texts[s.texts.len() - 1].push("%")
+            .Some(())
+        }
+        0x15 => {
+            let value = s.pop()?
+            let text = "(${s.open}$value${s.close})"
+            s.open.clear()
+            s.close.clear()
+            s.push(move text)
+        }
+        0x16 => s.push("")
+        0x17 => {
+            let text = match o.version {
+                .Old => {
+                    let count = r.u8()?
+                    r.narrow(count.to_u64())?
+                }
+                .Xls => {
+                    let count = r.u8()?
+                    r.text(count.to_u64())?
+                }
+                .Xlsb => {
+                    let count = r.len16()?
+                    r.wide(count)?
+                }
+            }
+            s.push(quoted(text))
+        }
+        0x18 => {
+            if !is_xlsb || r.u8()? != 0x19 { return .None }
+            s.push(table_text(names, mut r)?)
+        }
+        0x19 => attribute(mut r, mut s)
+        0x1C => s.push(error_name(r.u8()?))
+        0x1D => s.push(boolean(r.u8()?))
+        0x1E => s.push("${r.u16()?}")
+        0x1F => s.push(number_text(r.f64()?))
+        0x20 => {
+            r.skip(if is_xlsb { 14 } else { 7 })?
+            s.push(array_text(o.version, mut extra)?)
+        }
+        0x21 => {
+            let own = function_of(r.u16()?)?
+            s.call(own.name, own.arguments?)
+        }
+        0x22 => {
+            let count = (r.u8()? & 0x7F).to_u64()
+            let number = r.u16()?
+            // The commands of old macro sheets have the highest bit.
+            if number & 0x8000 != 0 { return .None }
+            if number != NAMED { return s.call(function_of(number)?.name, count) }
+            if count == 0 || count > s.texts.len() { return .None }
+            let name = s.texts.remove(s.texts.len() - count) catch { NotFound { .. } => return .None }
+            let blank = name.len() - sheet_model.trim_start(name).len()
+            s.before.push(name[..blank])
+            let function = file_function(name[blank..].clone())
+            s.call(function, count - 1)
+        }
+        0x23 => {
+            let number = if is_old {
+                let own = r.u16()?.to_u32()
+                r.skip(12)?
+                own
+            } else {
+                r.u32()?
+            }
+            s.push(N.name(names, if is_xlsb { number } else { number & 0xFFFF })?)
+        }
+        0x24 | 0x2C => s.push(place_text(o, mut r, token == 0x2C, .Cell)?)
+        0x25 | 0x2D => s.push(place_text(o, mut r, token == 0x2D, .Area)?)
+        // The areas that the tokens after this one were found to cover.
+        0x26 => {
+            r.skip(6)?
+            match o.version {
+                .Xlsb => {
+                    let count = extra.len32()?
+                    extra.skip(16 * count)
+                }
+                .Xls => {
+                    let count = extra.len16()?
+                    extra.skip(8 * count)
+                }
+                .Old => {
+                    let count = extra.len16()?
+                    extra.skip(6 * count)
+                }
+            }
+        }
+        0x27 | 0x28 => r.skip(6)
+        0x29 | 0x2E | 0x2F => r.skip(2)
+        0x2A | 0x2B => {
+            let _ = place_text(o, mut r, false, if token == 0x2A { .Cell } else { .Area })?
+            s.push("#REF!")
+        }
+        0x39 => {
+            let link = r.u16()?
+            let number: u32 = 0
+            if is_old {
+                r.skip(8)?
+                number = r.u16()?.to_u32()
+                r.skip(12)?
+            } else {
+                number = r.u32()?
+            }
+            s.push(N.outer_name(names, link, number)?)
+        }
+        0x3A | 0x3B | 0x3C | 0x3D => {
+            let sheet: Option<str> = .None
+            if is_old {
+                let link = r.i16()?
+                r.skip(8)?
+                sheet = N.old_sheet(names, link, r.u16()?, r.u16()?)
+            } else {
+                sheet = N.sheet(names, r.u16()?)
+            }
+            let place = place_text(o, mut r, o.offsets == .All, if token & 1 == 1 { .Area } else { .Cell })?
+            let .Some(prefix) = sheet else { return s.push("#REF!") }
+            s.push(if token < 0x3C { "$prefix!$place" } else { "$prefix!#REF!" })
+        }
+        _ => .None
+    }
+}
+
+/// Whether every cell of an area gives a shared formula the same references, so that its text can be moved from cell to cell.
+/// References that reach past an edge continue at the other one.
+pub fn moves_freely<N: Names>(names: N, version: Version, formula: Tokens, first: CellAt, last: CellAt) -> bool {
+    let .Some(start) = formula_text(names, version, formula, first, .All) else { return false }
+    let .Some(end) = formula_text(names, version, formula, last, .All) else { return false }
+    sheet_formulas.copy_shift(start, last.row.to_i64() - first.row.to_i64(), last.col.to_i64() - first.col.to_i64()) == end
+}
+
+@derive(Copy, Eq)
+enum PlaceKind { Cell, Area }
+
+/// One end of an area. The two highest bits of its column, or before Excel 97 of its row, say what counts from the cell.
+@derive(Copy)
+struct End { row: u32, col: u32, is_row_relative: bool, is_col_relative: bool }
+
+fn moved(value: u32, start: u32, count: u32, counts: bool) -> u32 {
+    if counts { ((start.to_u64() + value.to_u64()) & (count - 1).to_u64()).to_u32() } else { std.num.min(value, count - 1) }
+}
+
+fn End.new(o: Origin, row: u32, col: u32, flags: u32, is_offset: bool) -> End {
+    let size = o.version.size()
+    let is_row_relative = flags & 0x8000 != 0
+    let is_col_relative = flags & 0x4000 != 0
+    End {
+        row: moved(row, o.cell.row, size.rows, is_offset && is_row_relative),
+        col: moved(col, o.cell.col, size.cols, is_offset && is_col_relative),
+        is_row_relative,
+        is_col_relative,
+    }
+}
+
+fn End.push_col(e: End, mut out: str) {
+    if !e.is_col_relative { out.push("$$") }
+    out.push(sheet_model.col_name(e.col))
+}
+
+fn End.push_row(e: End, mut out: str) {
+    if !e.is_row_relative { out.push("$$") }
+    std.text.push_u64(mut out, e.row.to_u64() + 1)
+}
+
+fn read_row(version: Version, mut r: ByteReader) -> Option<u32> {
+    if version == .Xlsb { r.u32() } else { .Some(r.u16()?.to_u32()) }
+}
+
+/// A cell or an area, as text.
+fn place_text(o: Origin, mut r: ByteReader, is_offset: bool, kind: PlaceKind) -> Option<str> {
+    let is_area = kind == .Area
+    let top = read_row(o.version, mut r)?
+    let bottom = if is_area { read_row(o.version, mut r)? } else { top }
+    let first = read_end(o, mut r, top, is_offset)?
+    let out = ""
+    if !is_area {
+        first.push_col(mut out)
+        first.push_row(mut out)
+        return .Some(out)
+    }
+    let last = read_end(o, mut r, bottom, is_offset)?
+    let size = o.version.size()
+    if first.row == 0 && last.row == size.rows - 1 {
+        first.push_col(mut out)
+        out.push(":")
+        last.push_col(mut out)
+    } else if first.col == 0 && last.col == size.cols - 1 {
+        first.push_row(mut out)
+        out.push(":")
+        last.push_row(mut out)
+    } else {
+        first.push_col(mut out)
+        first.push_row(mut out)
+        out.push(":")
+        last.push_col(mut out)
+        last.push_row(mut out)
+    }
+    .Some(out)
+}
+
+fn read_end(o: Origin, mut r: ByteReader, row: u32, is_offset: bool) -> Option<End> {
+    if o.version == .Old { return .Some(End.new(o, row & 0x3FFF, r.u8()?.to_u32(), row & 0xC000, is_offset)) }
+    let col = r.u16()?.to_u32()
+    .Some(End.new(o, row, col & 0x3FFF, col & 0xC000, is_offset))
+}
+
+fn array_text(version: Version, mut extra: ByteReader) -> Option<str> {
+    let rows: u64 = 0
+    let cols: u64 = 0
+    match version {
+        .Xlsb => {
+            rows = extra.len32()?
+            cols = extra.len32()?
+        }
+        .Xls => {
+            cols = extra.u8()?.to_u64() + 1
+            rows = extra.len16()? + 1
+        }
+        .Old => {
+            let own = extra.u8()?.to_u64()
+            cols = if own == 0 { 256 } else { own }
+            rows = extra.len16()?
+        }
+    }
+    // Every value has two bytes or more. Both numbers have four bytes, so their product fits.
+    if rows == 0 || cols == 0 || rows * cols > extra.left() / 2 { return .None }
+    let out = "{"
+    for row in 0..rows {
+        for col in 0..cols {
+            if col > 0 { out.push(",") } else if row > 0 { out.push(";") }
+            out.push(array_value(version, mut extra)?)
+            if out.len() > MAX_FORMULA { return .None }
+        }
+    }
+    out.push("}")
+    .Some(out)
+}
+
+fn array_value(version: Version, mut extra: ByteReader) -> Option<str> {
+    let kind = extra.u8()?
+    if version == .Xlsb {
+        return match kind {
+            0 => .Some(number_text(extra.f64()?))
+            1 => {
+                let count = extra.len16()?
+                .Some(quoted(extra.wide(count)?))
+            }
+            2 => .Some(boolean(extra.u8()?))
+            4 => {
+                let code = extra.u8()?
+                extra.skip(3)?
+                .Some(error_name(code))
+            }
+            _ => .None
+        }
+    }
+    if kind == 2 {
+        if version != .Old { return .Some(quoted(extra.long_text()?)) }
+        let count = extra.u8()?
+        return .Some(quoted(extra.narrow(count.to_u64())?))
+    }
+    let value = ByteReader.new(extra.take(8)?)
+    match kind {
+        0 => .Some("\"\"")
+        1 => .Some(number_text(value.f64()?))
+        4 => .Some(boolean(value.u8()?))
+        16 => .Some(error_name(value.u8()?))
+        _ => .None
+    }
+}
+
+/// A reference to a table by the names of its columns.
+fn table_text<N: Names>(names: N, mut r: ByteReader) -> Option<str> {
+    r.skip(2)?
+    let flags = r.u16()?
+    let number = r.u32()?
+    let first = r.len16()?
+    let last = r.len16()?
+    if flags >> 12 & 1 != 0 { return .Some("#REF!") }
+    // The table is in another workbook.
+    if flags >> 13 & 1 != 0 { return .None }
+    let table = N.table(names, number)?
+    let parts = match flags >> 2 & 0x1F {
+        0x00 => ""
+        0x01 => "[#All]"
+        0x02 => "[#Headers]"
+        0x04 => "[#Data]"
+        0x06 => "[#Headers],[#Data]"
+        0x08 => "[#Totals]"
+        0x0C => "[#Data],[#Totals]"
+        0x10 => "[#This Row]"
+        _ => return .None
+    }
+    let columns = flags & 3
+    if columns == 3 { return .None }
+    // One part alone needs no more brackets than its own.
+    let is_list = columns == 2 || parts.contains(",") || (columns == 1 && !parts.is_empty())
+    if columns > 0 {
+        if !parts.is_empty() { parts.push(",") }
+        push_column(mut parts, N.table_column(names, number, first)?)
+    }
+    if columns == 2 {
+        parts.push(":")
+        push_column(mut parts, N.table_column(names, number, last)?)
+    }
+    if parts.is_empty() || is_list { .Some("$table[$parts]") } else { .Some("$table$parts") }
+}
+
+/// The name of a table's column in a formula, where some characters need a mark.
+fn push_column(mut out: str, name: str) {
+    out.push("[")
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '[' || c == ']' || c == '#' || c == '\'' { out.push("'") }
+        if name.is_char_boundary(i) { out.push(name[i..next_char(name, i)]) }
+    }
+    out.push("]")
+}
+
+fn next_char(text: str, at: u64) -> u64 {
+    let next = at + 1
+    while !text.is_char_boundary(next) { next += 1 }
+    next
+}
+
+fn boolean(value: u8) -> str { if value == 0 { "FALSE" } else { "TRUE" } }
+
+fn quoted(text: str) -> str {
+    let out = "\""
+    out.push(if text.contains("\"") { text.replace("\"", "\"\"") } else { text.clone() })
+    out.push("\"")
+    out
+}
+
+/// Tokens that say how Excel should calculate or show the formula.
+fn attribute(mut r: ByteReader, mut s: Stack) -> Option<()> {
+    let kind = r.u8()?
+    if kind & 0x40 != 0 {
+        let place = r.u8()?
+        let count = r.u8()?.to_u64()
+        match place {
+            0 | 6 => push_blank(mut s.before, " ", count)
+            1 => push_blank(mut s.before, "\n", count)
+            2 => push_blank(mut s.open, " ", count)
+            3 => push_blank(mut s.open, "\n", count)
+            4 => push_blank(mut s.close, " ", count)
+            5 => push_blank(mut s.close, "\n", count)
+            _ => {}
+        }
+        return .Some(())
+    }
+    let count = r.len16()?
+    // Where the parts of CHOOSE start.
+    if kind & 0x04 != 0 { return r.skip(2 * (count + 1)) }
+    if kind & 0x10 != 0 { return s.call("SUM", 1) }
+    .Some(())
+}
+
+fn push_blank(mut target: str, blank: str, count: u64) {
+    if target.len() < MAX_FORMULA { for _ in 0..count { target.push(blank) } }
+}

@@ -1,0 +1,176 @@
+/// Lists of models that are at an address. All of these are plain GETs that change nothing.
+namespace providers
+
+/// The most we read of a list.
+priv const MOST_LIST_BYTES: u64 = 16 * 1_024 * 1_024
+/// LM Studio runs on this computer or near it, so one that takes longer isn't there.
+priv const LMSTUDIO_MS: u64 = 2_500
+
+/// The provider's own list. All its pages together may take `ms`.
+fn list_models(p: model_catalog.Provider, access: Access, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings, ms: u64) -> Vec<config.CachedModel>
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let headers = list_headers(p.spec, access.api_key)?
+    let until = mono_ms() + ms.to_i64()
+    let all: Vec<config.CachedModel> = []
+    let after: Option<str> = .None
+    for _ in 0..model_catalog.MOST_PAGES {
+        let answer = get_list(p.list_url(after), headers, proxies, until)?
+        if !answer.is_ok() { fail inference.CallError { message: "${p.spec.id.text()} model list failed: HTTP ${answer.status}" } }
+        let page = p.read_page(json_in(answer)?, catalog, after)
+        for m in page.models { all.push(m.clone()) }
+        after = page.next.clone()
+        if after.is_none() { break }
+    }
+    all
+}
+
+/// The headers to ask `spec` for its list with. Fails if it needs a key and there is none.
+priv fn list_headers(spec: config_core.ProviderSpec, api_key: Option<str>) -> Map<str, str> fails { inference.CallError } {
+    let quirks = chat_completions.Quirks.of(spec.id)
+    let key = (api_key ?? "").trim()
+    let headers: Map<str, str> = Map.new()
+    if key != "" {
+        if !http.is_valid_header("authorization", key) { fail inference.CallError { message: "The API key for provider ${spec.id.text()} has characters that no key can have." } }
+        match spec.id {
+            .Google => headers.insert(GOOGLE_KEY.clone(), key.clone())
+            .Anthropic => {
+                if anthropic_messages.is_subscription_token(key) { fail subscription_refused() }
+                headers = anthropic_messages.headers(key, [], Map.new())
+            }
+            _ => headers.insert("Authorization", if quirks is .Some(q) { q.authorization(key) } else { "Bearer ${key}" })
+        }
+    } else if !(quirks is .Some(q) && q.key_is_optional) {
+        fail inference.CallError { message: "${spec.display_name} API key unavailable for model discovery." }
+    }
+    headers.insert("Accept", "application/json")
+    headers
+}
+
+/// What LM Studio at `base` has downloaded. Neither request loads a model.
+fn list_lmstudio(base: str, spec: config_core.ProviderSpec, access: Access, proxies: model_http.ProxySettings, ms: u64) -> Vec<config.CachedModel>
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let headers = list_headers(spec, access.api_key)?
+    let plain_url = "${base}/v1/models"
+    let until = mono_ms() + std.num.min(ms, LMSTUDIO_MS).to_i64()
+    let plain = get_list(plain_url, headers, proxies, until) catch { e => fail inference.CallError { message: "LM Studio server is unreachable at ${base}: ${e.message}" } }
+    let has_plain = plain.status != 404
+    if has_plain && !plain.is_ok() { fail inference.CallError { message: "LM Studio request failed at ${plain_url} (${plain.status})" } }
+    let ids: Option<std.json.Value> = if has_plain { .Some(json_in(plain)?) } else { .None }
+
+    // Older versions don't have this one.
+    let native_url = "${base}/api/v1/models"
+    let native: Result<std.json.Value, inference.CallError> = try {
+        let answer = get_list(native_url, headers, proxies, mono_ms() + ms.to_i64())?
+        if !answer.is_ok() { fail inference.CallError { message: "LM Studio request failed at ${native_url} (${answer.status})" } }
+        json_in(answer)?
+    }
+    if native is .Err(e) { if ids.is_none() { fail e.clone() } }
+    model_catalog.lmstudio_models(ids, native.ok())
+}
+
+/// Gets `url`, in whatever is left until `until`.
+priv fn get_list(url: str, headers: Map<str, str>, proxies: model_http.ProxySettings, until: i64) -> model_http.Fetched
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let left = std.num.max(until - mono_ms(), 1).to_u64()
+    let ask = model_http.Ask { url: url.clone(), headers: headers.clone(), headers_timeout_ms: left, proxies: proxies.clone() }
+    let got = try model_http.fetch(ask, MOST_LIST_BYTES)
+    wipe_ask(mut ask)
+    got?
+}
+
+priv fn json_in(answer: model_http.Fetched) -> std.json.Value fails { inference.CallError } {
+    std.json.Value.parse(std.text.from_utf8_lossy(answer.body)) catch { std.json.Bad { .. } => fail inference.CallError { message: "The list of models isn't valid JSON." } }
+}
+
+/// Bedrock's login, as far as we know it.
+struct BedrockLogin {
+    /// Only counts with `is_known`. An option around it would copy the keys when somebody looks inside.
+    auth: aws_auth.BedrockAuthConfig,
+    is_known: bool = false,
+    /// Whether the user has set one up. We may not know it, because finding out takes asking someone.
+    is_there: bool = false,
+    /// Why it doesn't work.
+    problem: Option<str> = .None,
+}
+
+fn BedrockLogin.none() -> BedrockLogin { BedrockLogin { auth: aws_auth.BedrockAuthConfig.empty() } }
+
+/// Finds Bedrock's login as a step does. Without `asks` it only reads files. `own_url` can say the region.
+fn bedrock_login(
+    options: Map<str, std.json.Value>, own_url: Option<str>, proxies: model_http.ProxySettings, aws: AwsLogin, found: std.sync.Mutex<aws_auth.CredentialCache>, asks: bool,
+) -> BedrockLogin
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let request = inference.StepRequest { model: "", turn_id: "", options: options.clone() }
+    let cache = found.with { mut c => std.mem.replace(mut c, aws_auth.CredentialCache.new()) }
+    let login = try log_in(request, proxies, aws, asks, mut cache)
+    found.with { mut c => c = move cache }
+    match login {
+        .Ok(auth) => {
+            let own = move auth
+            if !own.has_configured_region { if aws_auth.bedrock_region_from_endpoint(own_url ?? "") is .Some(name) { own.aws_region = name } }
+            BedrockLogin { auth: own, is_known: true, is_there: true }
+        }
+        .Err(e) => {
+            let out = BedrockLogin.none()
+            if e.message == LOGIN_NEEDS_ASKING { out.is_there = true } else if e.message != NO_AWS_LOGIN { out.problem = .Some(e.message.clone()) }
+            out
+        }
+    }
+}
+
+/// What tells apart the saved lists of different logins. Rust makes the same.
+fn bedrock_scope(auth: aws_auth.BedrockAuthConfig) -> str {
+    let text = "${auth.method_id}\n${auth.source}\n${auth.aws_region}\n"
+    if auth.kind is .BearerToken { text.push("bearer\n${auth.bearer_token.expose()}\n") } else {
+        text.push("${auth.credentials.access_key_id}\n${if auth.credentials.has_session_token { "session" } else { "nosession" }}\n")
+    }
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+    std.text.zeroize(mut text)
+    hash
+}
+
+/// AWS's lists. `own_url` is the user's address, which counts unless it's the one for requests to models. Each list
+/// may take `ms`.
+fn list_bedrock(auth: aws_auth.BedrockAuthConfig, own_url: Option<str>, proxies: model_http.ProxySettings, ms: u64) -> Vec<config.CachedModel>
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
+    let base = config_core.without_end_slashes((own_url ?? "").trim())
+    if base == "" || std.text.ascii_lower_str(base).contains("bedrock-runtime.") {
+        let name = aws_auth.validate_aws_region(auth.aws_region) catch { e => fail inference.CallError { message: e.message } }
+        base = "https://bedrock.${name}.amazonaws.com"
+    }
+    let all = model_catalog.BedrockModels.new()
+    for list in model_catalog.BEDROCK_LISTS {
+        let read = try read_bedrock_list(list, base, auth, proxies, mono_ms() + ms.to_i64(), mut all)
+        if inference.is_cancelled() { fail inference.CallError.aborted() }
+        // Many logins may not see all the lists. The first one has the models that everybody can use.
+        if list == .Models { read? }
+    }
+    all.all()
+}
+
+priv fn read_bedrock_list(
+    list: model_catalog.BedrockList, base: str, auth: aws_auth.BedrockAuthConfig, proxies: model_http.ProxySettings, until: i64, mut all: model_catalog.BedrockModels,
+)
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { inference.CallError } {
+    let next: Option<str> = .None
+    for _ in 0..MOST_BEDROCK_PAGES {
+        let url = std.url.parse("${base}${list.path(next)}") catch { std.Malformed { .. } => fail unusable_endpoint() }
+        let headers: Vec<aws_auth.HttpHeader> = [aws_auth.HttpHeader { name: "accept", value: "application/json" }]
+        // A key only goes to AWS: this refuses any other address for it.
+        aws_auth.sign_bedrock_request("GET", url.text, mut headers, [], auth, wall_ms()) catch { e => fail inference.CallError { message: e.message } }
+        let ask = model_http.Ask { url: url.text.clone(), headers_timeout_ms: std.num.max(until - mono_ms(), 1).to_u64(), proxies: proxies.clone(), follows: false }
+        for h in headers { ask.headers.insert(h.name.clone(), h.value.clone()) }
+        aws_auth.wipe_headers(mut headers)
+        let got = try model_http.fetch(ask, MOST_LIST_BYTES)
+        wipe_ask(mut ask)
+        let answer = got?
+        if !answer.is_ok() { fail inference.CallError { message: "Bedrock discovery ${answer.failure().message}" } }
+        let token = all.add(list, json_in(answer)?)
+        // One that repeats itself would go on forever.
+        if token.is_none() || token == next { return }
+        next = token
+    }
+}
+
+/// The most pages of each of AWS's lists.
+priv const MOST_BEDROCK_PAGES: u64 = 20

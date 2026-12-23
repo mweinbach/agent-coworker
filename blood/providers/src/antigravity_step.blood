@@ -19,7 +19,7 @@ pub struct Antigravity {
 }
 
 /// What stays the same in all tries.
-priv struct AntigravityTurn {
+struct AntigravityTurn {
     how: Antigravity,
     request: inference.StepRequest,
     /// Those of Cowork's that it gets.
@@ -133,7 +133,7 @@ priv fn AntigravityTurn.attempt(t: AntigravityTurn, mut gate: inference.Gate) ->
     }
 }
 
-priv fn AntigravityTurn.open_broker(t: AntigravityTurn) -> Option<agent_program.KeyBroker> needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
+fn AntigravityTurn.open_broker(t: AntigravityTurn) -> Option<agent_program.KeyBroker> needs { std.sys.Net, std.sys.Random } fails { inference.CallError } {
     let .Some(key) = t.key else { return .None }
     let base = (t.request.base_url ?? "").trim()
     .Some(agent_program.KeyBroker.open(if base == "" { GEMINI_URL } else { base }, .Gemini { key: key.clone() }, t.proxies)?)
@@ -143,7 +143,7 @@ priv fn AntigravityTurn.open_server(t: AntigravityTurn) -> Option<agent_program.
     if t.tools.is_empty() { .None } else { .Some(agent_program.ToolServer.open(t.tools, t.request.hidden_tools(), t.how.version)?) }
 }
 
-priv fn AntigravityTurn.launch(t: AntigravityTurn, broker: Option<agent_program.KeyBroker>, has_server: bool) -> agent_program.Launch
+fn AntigravityTurn.launch(t: AntigravityTurn, broker: Option<agent_program.KeyBroker>, has_server: bool) -> agent_program.Launch
     needs { std.sys.Fs } fails { inference.CallError } {
     let login: Option<agent_runtimes.ProxyLogin> = if broker is .Some(b) { .Some(agent_runtimes.ProxyLogin { base_url: b.url(), token: b.token.clone() }) } else { .None }
     agent_program.Launch {

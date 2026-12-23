@@ -1,0 +1,91 @@
+/// What the ids and names of models tell.
+namespace model_catalog
+
+/// Parts of the ids of models that nobody can chat with.
+priv const NOT_FOR_CHAT: [str; 20] = [
+    "embed", "rerank", "whisper", "tts", "speech", "audio", "realtime", "transcrib", "image", "dall-e", "dalle", "moderation", "guard", "safety",
+    "stable-diffusion", "stablediffusion", "flux", "veo", "lyria", "aqa",
+]
+
+fn is_not_for_chat(id: str) -> bool {
+    let plain = with_dashes(id)
+    has_any(plain, NOT_FOR_CHAT) || plain.contains("bison")
+}
+
+/// `id` in lower case and with `-` between its parts.
+priv fn with_dashes(id: str) -> str { std.text.ascii_lower_str(id.trim()).replace("_", "-").replace(" ", "-") }
+
+fn has_any(text: str, parts: [str]) -> bool {
+    for p in parts { if text.contains(p) { return true } }
+    false
+}
+
+/// Whether one of the parts of `id` between dashes is `part`, which may have dashes itself.
+priv fn has_part(id: str, part: str) -> bool { "-${with_dashes(id)}-".contains("-${part}-") }
+
+/// Gemini models that move robots or use a computer. They need tools that Cowork doesn't have.
+fn is_special_gemini(id: str) -> bool { has_part(id, "robotics") || has_part(id, "computer-use") || has_part(id, "computeruse") }
+
+/// Whether Google only lets some people try the model. It comes last in lists and is never picked unasked.
+fn is_early_gemini(id: str, name: str, description: Option<str>) -> bool {
+    has_part(id, "eap") || has_part(id, "confidential") || is_tagged(name) || is_tagged(description ?? "")
+}
+
+priv const TAG: str = "[confidential]"
+
+priv fn is_tagged(text: str) -> bool { std.text.ascii_lower_str(text).contains(TAG) }
+
+/// Google's name for a model without the `[Confidential]` before it.
+fn gemini_name(raw: str) -> str {
+    let name = raw.trim()
+    if !std.text.ascii_lower_str(name).starts_with(TAG) { return name.clone() }
+    let rest = name[TAG.len()..].trim()
+    if rest == "" { name.clone() } else { rest.clone() }
+}
+
+/// The OpenAI models that reason, by their ids.
+fn is_openai_reasoning(id: str) -> bool {
+    let name = std.text.ascii_lower_str(id.trim())
+    if name.starts_with("gpt-5") || name.starts_with("gpt-6") { return true }
+    for o in ["o1", "o3", "o4"] { if name == o || name.starts_with("${o}-") || name.starts_with("${o}.") { return true } }
+    false
+}
+
+/// A name for people, made from the id: `kimi-k2.6` becomes `Kimi K2.6`.
+pub fn readable_name(id: str) -> str {
+    let rest = id.clone()
+    for prefix in ["models/", "accounts/fireworks/models/", "accounts/fireworks/routers/"] { if rest.starts_with(prefix) { rest = rest[prefix.len()..].clone() } }
+    let words: Vec<str> = []
+    for word in rest.replace("/", " ").replace("_", " ").replace("-", " ").split(" ") { if word != "" { words.push(readable_word(word)) } }
+    std.text.join(words, " ")
+}
+
+priv fn readable_word(word: str) -> str {
+    match std.text.ascii_lower_str(word) {
+        "gpt" | "glm" | "qwen" | "vl" | "mcp" | "oss" | "ai" => std.text.ascii_upper_str(word)
+        "minimax" => "MiniMax"
+        "deepseek" => "DeepSeek"
+        name => {
+            let known = config_core.one_of(name, ["claude", "gemini", "kimi", "nemotron", "mistral", "llama"])
+            let rest = if known { name } else { word.clone() }
+            let first = std.text.scalar_len(rest.byte(0))
+            "${std.text.upper(rest[0..first].clone())}${rest[first..]}"
+        }
+    }
+}
+
+/// Orders texts for people: upper and lower case only matter if nothing else differs.
+fn by_letters(a: str, b: str) -> Ordering {
+    let folded = std.text.lower(a).cmp(std.text.lower(b))
+    if folded is .Equal { a.cmp(b) } else { folded }
+}
+
+/// The open models that are on from the start at providers that host many.
+fn is_picked_open_model(id: str) -> bool {
+    let parts = std.text.ascii_lower_str(id.trim()).split("/")
+    let name = parts[parts.len() - 1]
+    for picked in ["nemotron-3-ultra", "minimax-m3", "glm-5.2", "kimi-k2.6", "kimi-k2p6", "deepseek-v4-pro", "deepseek-v4-flash"] {
+        if name == picked || name.starts_with("${picked}-") || name.starts_with("${picked}.") { return true }
+    }
+    false
+}

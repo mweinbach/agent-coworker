@@ -65,19 +65,39 @@ pub fn thinking_levels(model: str, known: Option<config_core.ModelsDevModel>, no
 
 priv fn documented_levels(name: str, known: Option<config_core.ModelsDevModel>, notes: inference.ModelNotes) -> Vec<str> {
     if notes.efforts is .Some(levels) { return levels.clone() }
-    let family = family_of(name)
-    if has_only_budget(name) { return [] }
-    if known is .Some(m) {
-        if !m.can_reason() { return [] }
-        let listed = in_order(m.listed_efforts())
-        if listed.len() > 0 { return listed }
+    let levels: Vec<str> = match levels_source(name, known) {
+        .TooOld => []
+        .Catalog => if known is .Some(m) { m.listed_efforts() } else { [] }
+        .Documentation => if family_of(name) is .Some(f) { f.levels.split(" ") } else { [] }
+        .Guess => {
+            if name.contains("flash-lite-image") || name.contains("flash-image") { return ["minimal", "high"] }
+            if name.contains("flash") && !name.starts_with("gemini-4") && !name.starts_with("gemini-5") { return ["minimal", "low", "medium", "high"] }
+            ["low", "medium", "high"]
+        }
     }
-    if family is .Some(f) { return f.levels.split(" ") }
-    // Models that make videos.
-    if name.starts_with("gemini-omni") { return [] }
-    if name.contains("flash-lite-image") || name.contains("flash-image") { return ["minimal", "high"] }
-    if name.contains("flash") && !name.starts_with("gemini-4") && !name.starts_with("gemini-5") { return ["minimal", "low", "medium", "high"] }
-    ["low", "medium", "high"]
+    levels
+}
+
+/// Where the levels of a model come from if Google hasn't been asked.
+@derive(Copy, Eq, Show)
+pub enum LevelsSource {
+    /// Its name says that it's from before there were levels.
+    TooOld,
+    /// models.dev.
+    Catalog,
+    /// The table above.
+    Documentation,
+    /// The name is all we have, so it's worth asking Google.
+    Guess,
+}
+
+/// `known` is the model's entry in the catalog.
+pub fn levels_source(model: str, known: Option<config_core.ModelsDevModel>) -> LevelsSource {
+    let name = plain_name(model)
+    if has_only_budget(name) { return .TooOld }
+    if known is .Some(m) { if !m.can_reason() || in_order(m.listed_efforts()).len() > 0 { return .Catalog } }
+    // The omni models make videos and don't think.
+    if family_of(name).is_some() || name.starts_with("gemini-omni") { .Documentation } else { .Guess }
 }
 
 /// Whether the model is so old that it only has a budget of tokens for its thoughts, or none at all.

@@ -1,0 +1,29 @@
+/// `model_catalog`: which models each provider has and what they can do, as the user sees it.
+///
+/// [[Provider]] is what we know about a provider without asking it. [[Provider.read_page]], [[lmstudio_models]],
+/// [[BedrockModels]], [[codex_page]] and [[antigravity_models]] read what providers list. [[Provider.plan]] says when to
+/// ask, [[Provider.shown]] and [[Provider.with_user_choices]] build the catalog, and [[GoogleFacts]] keeps what
+/// Google's answers told about how much its models think. `providers.read_models` does all the asking.
+///
+/// Rust and Blood share the files in `cache/models`. What Blood does differently from Rust:
+///
+/// - Google's list is read to its end. Rust only takes the first page of it, and only the first page of AWS's
+///   custom model deployments, provisioned throughput and imported models.
+/// - `source` in the `runtimeOptions` is `local-http` for LM Studio's models even if only its own list is there.
+/// - Models of LM Studio that aren't language models stay out, also if only its own list says so.
+/// - Models for live conversations (`realtime`) stay out, because `ConverseStream` and the like can't run them.
+/// - What Anthropic's list says about a Claude model we don't know counts: whether it thinks, how much, and whether
+///   it sees pictures. If neither it nor models.dev says it, the model's version tells, as for a request.
+/// - A blank name or description counts as none, so our own is shown.
+/// - Codex's list is read by the names of the fields in its present protocol. Rust also takes older ones.
+/// - Efforts that Cowork's protocol doesn't have are left out. The app can't read a catalog with one.
+/// - `claude-sdk` is never asked. The user's own Claude Code decides which models it has.
+/// - A level that Google refused makes [[Provider.models_to_probe]] ask about the model again, and what Google then says
+///   replaces it. In Rust the level never comes back.
+/// - What Google's list said about levels and what was learned from its answers reaches the steps, see
+///   [[Learned.notes]]. In Rust that is lost when Cowork restarts.
+/// - Facts about Google's models that no longer count are dropped from the file.
+/// - Without a list of its own, a provider's models are in the order of our files everywhere. Rust sorts them by id in the
+///   catalog that asks nobody.
+/// - Messages use the provider's name from `config/providers.json` everywhere.
+namespace model_catalog

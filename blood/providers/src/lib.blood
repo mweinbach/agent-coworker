@@ -1,4 +1,4 @@
-/// `providers`: [[step]] asks a model for one answer.
+/// `providers`: [[step]] asks a model for one answer. [[read_models]] says which models there are.
 ///
 /// So far it has OpenAI, Anthropic, Google, Amazon Bedrock, and the providers that speak OpenAI's Chat Completions: Together,
 /// Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten. Antigravity, Claude
@@ -25,6 +25,16 @@
 ///   others. If it's stopped, the program is told, and gets a moment to save its session.
 /// - A Codex that the user signed in to themselves runs without their MCP servers, their hooks, their plugins and their
 ///   program for notifications. Rust tries to turn off the servers too, but Codex merges the empty list with theirs.
+/// - [[saved_models]] never asks AWS and never runs a command for its credentials. Bedrock then counts as connected if the
+///   user has set up a login. If only one provider is asked, the others are as in there.
+/// - `timeout_ms` is for all pages of a list together, and for all that a program does. A program that isn't
+///   installed is never downloaded for its list. The list says so.
+/// - Bedrock's lists use the profile and region of the user's options, and the region in their address. If the user
+///   wants a new list and the login doesn't work, it says why.
+/// - Antigravity signs in with the key if it has to before it lists its models. Codex and Antigravity do that in
+///   Cowork's own folder, so no project has a say.
+/// - [[ModelSources.notes]] tells each step what was learned about Google's models, also after a restart.
+/// - The token of a Claude subscription is never sent to Anthropic, also not for the list.
 ///
 /// Signing in has its rules in `sign_in`, and the rest here: [[read_logins]] asks who is signed in with the programs, [[CodexLogin]] and
 /// [[log_out_codex]] are for ChatGPT, [[save_api_key]] and its neighbours for keys, [[disconnect]] for all of it, and [[provider_statuses]] says

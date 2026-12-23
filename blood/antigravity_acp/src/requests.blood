@@ -15,6 +15,8 @@ pub fn hello(version: str) -> std.json.Value {
 pub struct Abilities {
     /// Go on with an earlier session.
     pub resumes: bool,
+    /// Forget a session.
+    pub closes: bool,
     /// Use tools of a server that speaks HTTP.
     pub takes_servers: bool,
     pub takes: Takes,
@@ -33,6 +35,7 @@ pub fn Abilities.of(answer: std.json.Value) -> Abilities fails { inference.CallE
     let can = loose.value_at(answer, "agentCapabilities") ?? loose.object([])
     Abilities {
         resumes: at(can, ["sessionCapabilities", "resume"]).is_some(),
+        closes: (at(can, ["sessionCapabilities", "close"]) ?? loose.flag(false)) != loose.flag(false),
         takes_servers: at(can, ["mcpCapabilities", "http"]) == .Some(loose.flag(true)),
         takes: Takes {
             images: at(can, ["promptCapabilities", "image"]) == .Some(loose.flag(true)), audio: at(can, ["promptCapabilities", "audio"]) == .Some(loose.flag(true)),
@@ -68,6 +71,9 @@ pub fn prompt_params(session: str, blocks: Vec<std.json.Value>) -> std.json.Valu
 
 /// For `session/cancel`.
 pub fn cancel_params(session: str) -> std.json.Value { loose.object([("sessionId", loose.text(session))]) }
+
+/// For `session/close`.
+pub fn close_params(session: str) -> std.json.Value { loose.object([("sessionId", loose.text(session))]) }
 
 /// Whether the program refused because nobody has signed in.
 pub fn needs_login(e: inference.CallError) -> bool {

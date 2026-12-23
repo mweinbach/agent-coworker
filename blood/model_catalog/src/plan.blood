@@ -1,0 +1,83 @@
+/// When to ask a provider, and what to show if that didn't work.
+namespace model_catalog
+
+/// What to show of a provider.
+pub struct Shown {
+    /// None for those that we know without asking.
+    pub models: Option<Vec<config.CachedModel>> = .None,
+    pub state: Option<protocol.CatalogProviderState> = .None,
+    pub message: Option<str> = .None,
+}
+
+pub enum Plan { Ask, Show { what: Shown } }
+
+pub struct Situation {
+    /// The list from last time, even if it's old.
+    pub cached: Option<config.DiscoveryCache> = .None,
+    /// Whether it's from today.
+    pub is_fresh: bool = false,
+    /// Whether there is a key or login, or the provider needs none.
+    pub can_ask: bool = false,
+    /// Whether the user wants a new list.
+    pub refresh: bool = false,
+}
+
+pub fn Provider.plan(p: Provider, s: Situation) -> Plan {
+    match p.spec.id {
+        // It's on this computer, and its list changes with every download.
+        .Lmstudio => return .Ask
+        // Claude Code decides for itself which models it has, and has no list for us.
+        .ClaudeSdk => return .Show { what: Shown {} }
+        _ => {}
+    }
+    if s.can_ask && s.refresh { return .Ask }
+    let .Some(cached) = s.cached else {
+        return .Show { what: Shown { state: if p.spec.id == .Bedrock && s.can_ask { .Some(.Ready) } else { .None } } }
+    }
+    if !s.can_ask && (s.refresh || !s.is_fresh) {
+        let login = match p.spec.id {
+            .CodexCli => "account"
+            .AntigravityAcp | .Bedrock => "credentials"
+            _ => "API key"
+        }
+        return .Show { what: old_list(cached, "${p.spec.display_name} ${login} unavailable.") }
+    }
+    // AWS has a list for each login, so asking takes many requests.
+    if s.is_fresh || p.spec.id == .Bedrock { return .Show { what: Shown { models: .Some(cached.models.clone()), state: .Some(if cached.models.is_empty() { .Empty } else { .Ready }) } } }
+    .Ask
+}
+
+priv fn old_list(cached: config.DiscoveryCache, why: str) -> Shown {
+    Shown { models: .Some(cached.models.clone()), state: .Some(.Unreachable), message: .Some("${why} Using cached model catalog from ${cached.updated_at}.") }
+}
+
+/// What to show after asking. `cached` is the list from before. `address` is only for LM Studio.
+pub fn Provider.after_asking(p: Provider, asked: Result<Vec<config.CachedModel>, str>, cached: Option<config.DiscoveryCache>, address: str) -> Shown {
+    let name = p.spec.display_name
+    let is_local = p.spec.id == .Lmstudio
+    match asked {
+        .Ok(models) => {
+            if !models.is_empty() { return Shown { models: .Some(models.clone()), state: .Some(.Ready) } }
+            if is_local { return Shown { models: .Some([]), state: .Some(.Empty), message: .Some("LM Studio server at ${address} is reachable, but no LLMs are available.") } }
+            if p.spec.id == .Bedrock { return Shown { models: .Some([]), state: .Some(.Empty) } }
+            let nothing = "${name} model discovery returned no usable models."
+            if cached is .Some(c) { if !c.models.is_empty() { return old_list(c, nothing) } }
+            if p.spec.id is .CodexCli | .AntigravityAcp { return Shown { state: .Some(.Unreachable), message: .Some("${nothing} Showing bundled model catalog.") } }
+            Shown { models: .Some([]), state: .Some(.Empty), message: .Some(nothing) }
+        }
+        .Err(why) => {
+            let failed = "${name} model discovery failed: ${why}${if why.ends_with(".") { "" } else { "." }}"
+            if cached is .Some(c) { return old_list(c, failed) }
+            if is_local { return Shown { models: .Some([]), state: .Some(.Unreachable), message: .Some(why.clone()) } }
+            Shown { state: .Some(.Unreachable), message: .Some("${failed} Showing bundled model catalog.") }
+        }
+    }
+}
+
+/// The provider as the plan says.
+pub fn Provider.shown(p: Provider, what: Shown, catalog: config_core.ModelsDevSnapshot) -> protocol.CatalogProvider {
+    let out = if what.models is .Some(list) { p.discovered(list, catalog) } else { p.bundled(catalog) }
+    out.state = what.state
+    out.message = what.message.clone()
+    out
+}

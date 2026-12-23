@@ -26,6 +26,7 @@ async fn blood_antigravity_acp_cases_are_up_to_date() {
             ("costs", costs()),
             ("setups", setups().await),
             ("streams", streams().await),
+            ("models", models()),
         ],
     );
 }
@@ -820,4 +821,66 @@ async fn streams() -> Value {
     });
     let cases: Vec<Value> = stream::iter(cases).buffered(8).collect().await;
     Value::Array(cases)
+}
+
+/// The models of a session. `blood/model_catalog` goes through these.
+fn models() -> Value {
+    let mut dice = Dice(9);
+    let model_ids = [
+        "neon",
+        "neon-low",
+        "neon-high",
+        "neon-odd",
+        "gemini-4",
+        "gemini-4-medium",
+        " ",
+    ];
+    let choice = |dice: &mut Dice, key: &str, ids: &[&str]| {
+        let mut c = json!({key: dice.pick(ids)});
+        if dice.roll(2) > 0 {
+            c["name"] = json!(dice.pick(&["Neon", " Nice "]));
+        }
+        if dice.roll(3) == 0 {
+            c["description"] = json!(dice.pick(&["Fast", " "]));
+        }
+        c
+    };
+    (0..200)
+        .map(|_| {
+            let hello = dice.pick(&[
+                json!({}),
+                json!({"agentCapabilities": {"promptCapabilities": {"image": true}}}),
+                json!({"agentCapabilities": {"promptCapabilities": {"image": false}}}),
+            ]).clone();
+            let mut session = json!({"sessionId": "s"});
+            if dice.roll(4) > 0 {
+                let listed: Vec<Value> = (0..dice.roll(5)).map(|_| choice(&mut dice, "modelId", &model_ids)).collect();
+                session["models"] = json!({"availableModels": listed});
+                if dice.roll(3) > 0 {
+                    session["models"]["currentModelId"] = json!(dice.pick(&model_ids));
+                }
+            }
+            let mut settings = Vec::new();
+            if dice.roll(3) > 0 {
+                let options: Vec<Value> = (0..dice.roll(4)).map(|_| choice(&mut dice, "value", &["neon", "gemini-4", "other"])).collect();
+                let mut setting = json!({"id": "m", "category": "model", "type": "select", "options": options});
+                if dice.roll(3) > 0 {
+                    setting["currentValue"] = json!(dice.pick(&["neon", "gemini-4", "gone"]));
+                }
+                settings.push(setting);
+            }
+            if dice.roll(3) > 0 {
+                let mut setting = json!({"id": "e", "category": "thought_level", "type": "select", "options": [{"value": "low", "name": "Low"}, {"value": "HIGH", "name": "High"}, {"value": "odd", "name": "Odd"}]});
+                if dice.roll(3) > 0 {
+                    setting["currentValue"] = json!(dice.pick(&["low", "High", "odd", "max"]));
+                }
+                settings.push(setting);
+            }
+            if !settings.is_empty() || dice.roll(2) > 0 {
+                session["configOptions"] = json!(settings);
+            }
+            let found = acp_discovered_models(&hello, &session);
+            json!({"hello": hello, "session": session, "models": found})
+        })
+        .collect()
 }

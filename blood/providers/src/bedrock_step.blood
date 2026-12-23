@@ -28,7 +28,7 @@ priv fn ask_bedrock(
     }
     fails { inference.CallError } {
     let cache = found.with { mut c => std.mem.replace(mut c, aws_auth.CredentialCache.new()) }
-    let login = try log_in(request, proxies, aws, mut cache)
+    let login = try log_in(request, proxies, aws, true, mut cache)
     found.with { mut c => c = move cache }
     let auth = login?
     let made = try signed_request(request, body, mut auth, wall_ms())
@@ -75,7 +75,7 @@ fn signed_request(request: inference.StepRequest, body: str, mut auth: aws_auth.
     ask
 }
 
-priv fn unusable_endpoint() -> inference.CallError { inference.CallError { message: "Invalid provider endpoint URL" } }
+fn unusable_endpoint() -> inference.CallError { inference.CallError { message: "Invalid provider endpoint URL" } }
 
 /// The user's address, or else the one of the region. An address without a configured region says itself which
 /// one to sign for.

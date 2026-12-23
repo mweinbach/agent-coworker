@@ -1,0 +1,87 @@
+/// Lists of models from the programs that some providers are.
+namespace providers
+
+/// How many models to ask Codex for at once.
+priv const CODEX_PAGE: u64 = 100
+priv const MOST_CODEX_PAGES: u64 = 20
+
+/// What Codex offers with the user's account. It's asked in a folder of its own, so no project's settings count.
+fn list_codex(codex: Codex) -> Vec<config.CachedModel> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let own = codex.clone()
+    own.setup.cwd = codex.home.clone()
+    let server = CodexServer.start(own)?
+    defer server.close()
+    let all: Vec<config.CachedModel> = []
+    let after: Option<str> = .None
+    for _ in 0..MOST_CODEX_PAGES {
+        let params: Vec<(str, std.json.Value)> = [("limit", std.json.Value.from_u64(CODEX_PAGE))]
+        if after is .Some(cursor) { params.push(("cursor", loose.text(cursor))) }
+        let page = model_catalog.codex_page(server.call("model/list", loose.object(params))?, after)
+        for m in page.models { all.push(m.clone()) }
+        after = page.next.clone()
+        if after.is_none() { break }
+    }
+    all
+}
+
+/// What Antigravity offers in a new session. No model is asked anything, and the session is closed again.
+fn list_antigravity(how: Antigravity, access: Access, proxies: model_http.ProxySettings) -> Vec<config.CachedModel>
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let key = (access.api_key ?? "").trim()
+    let turn = AntigravityTurn {
+        how: how.clone(), request: inference.StepRequest { model: "", turn_id: "", base_url: access.base_url.clone() }, tools: [],
+        // A session runs what its folder has for Antigravity. This one only has our own rule to ask first.
+        cwd: agent_runtimes.prepare_antigravity_rules(how.home)?, key: if key == "" { .None } else { .Some(std.Redacted.new(key.clone())) },
+        uses_cloud: key == "" && agent_releases.wants_google_cloud(how.env), proxies: proxies.clone(),
+    }
+    let broker = turn.open_broker()?
+    defer if move broker is .Some(b) { b.close() }
+    scope {
+        let serving = fork { if broker is .Some(b) { b.serve() } }
+        let done = try {
+            let peer = agent_program.Peer.start(turn.launch(broker, false)?, true)?
+            defer peer.close()
+            turn.offered(mut peer) catch { e => fail antigravity_acp.explained(e) }
+        }
+        serving.cancel()
+        done?
+    }
+}
+
+priv fn AntigravityTurn.offered(t: AntigravityTurn, mut peer: agent_program.Peer) -> Vec<config.CachedModel> needs { std.sys.Clock } fails { inference.CallError } {
+    let hello = ask_agent(mut peer, "initialize", antigravity_acp.hello(t.how.version))?
+    let can = antigravity_acp.Abilities.of(hello)?
+    let new = antigravity_acp.session_params(.None, t.cwd, loose.list([]))
+    let session = ask_agent(mut peer, "session/new", new) catch {
+        e => {
+            let .Some(login) = antigravity_acp.login_params(can, t.key.is_some()) else { fail e }
+            if !(t.key.is_some() || t.uses_cloud) || !antigravity_acp.needs_login(e) { fail e }
+            ask_agent(mut peer, "authenticate", login)?
+            ask_agent(mut peer, "session/new", new)?
+        }
+    }
+    if can.closes { if loose.text_at(session, "sessionId") is .Some(id) {
+        // It keeps the session if this fails, which does no harm.
+        let _ = peer.call("session/close", antigravity_acp.close_params(id), CLOSE_MS) catch { inference.CallError { .. } => std.json.Value.Null }
+    } }
+    model_catalog.antigravity_models(hello, session)
+}
+
+priv const CLOSE_MS: u64 = 2_000
+
+/// Asks and waits for the answer. It may do nothing for us meanwhile, whatever it wants.
+priv fn ask_agent(mut peer: agent_program.Peer, method: str, params: std.json.Value) -> std.json.Value fails { inference.CallError } {
+    let outbox = agent_program.Outbox.new(true)
+    defer outbox.close()
+    let asked = peer.ask(method, params)?
+    loop {
+        match peer.next(outbox)? {
+            .Some(.Reply { id, result }) => if id == asked { return match result { .Ok(v) => v, .Err(e) => fail e } }
+            .Some(.Call { id, method: wanted, .. }) => outbox.refuse(id, -32601, "Unsupported ACP client method during model discovery: ${wanted}")
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,512 @@
+/// The whole catalog, from servers and programs of the tests. Nothing here reaches the internet, an LM Studio that the user
+/// runs, or a folder of theirs.
+namespace providers
+
+/// The user's settings and home. `SERVER` stands for the address of the test's server.
+priv struct Lab {
+    home: str,
+    env: Vec<(str, str)> = [],
+    options: str = "{}",
+}
+
+/// Every provider that is asked without a key gets an address here too.
+priv const EVERYWHERE: str = r#"{"lmstudio":{"baseUrl":"SERVER/lm"},"openai":{"baseUrl":"SERVER/openai/v1"},"google":{"baseUrl":"SERVER/google"},"anthropic":{"baseUrl":"SERVER/claude"},"baseten":{"baseUrl":"SERVER/baseten/v1"},"opencode-go":{"baseUrl":"SERVER/go/v1"},"opencode-zen":{"baseUrl":"SERVER/zen/v1"},"bedrock":{"baseUrl":"SERVER/aws"}}"#
+
+priv fn lab(home: str) -> Lab { Lab { home: home.clone(), options: EVERYWHERE.clone() } }
+
+priv fn Lab.sources(l: Lab, server: str) -> ModelSources needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, wire.Invalid } {
+    let pairs: Vec<(str, str)> = [("PATH", "/usr/bin:/bin")]
+    for (name, value) in l.env { pairs.push((name.clone(), value.replace("SERVER", server))) }
+    let (specs, catalog) = (config_core.ProviderSpecs.bundled()?, config_core.ModelsDevSnapshot.bundled()?)
+    let root = if std.sys.Fs.exists("../config/models")? { ".." } else { "../.." }
+    ModelSources {
+        paths: config.CoworkPaths.of_home(l.home), registry: config.ModelRegistry.load(root, specs, catalog), specs, catalog, env: std.sys.EnvMap.from(pairs)?,
+        options: config_core.object_of(std.json.Value.parse(l.options.replace("SERVER", server))?) ?? Map.new(), proxies: no_internet(),
+    }
+}
+
+/// What a provider looks like in `event`: its state, whether it's connected, its models that are on or off, and the message.
+priv fn look_of(event: protocol.ProviderCatalogEvent, id: protocol.ProviderId) -> str {
+    for e in event.all {
+        if e.id != id { continue }
+        let state = match e.state { .None => "-", .Some(.Ready) => "ready", .Some(.Empty) => "empty", .Some(.Unreachable) => "unreachable" }
+        let names = [m.id.clone() for m in e.models]
+        let is_connected = if event.connected.contains(id.text()) { "on" } else { "off" }
+        return "${state} ${is_connected} ${if names.len() > 3 { "many" } else { std.text.join(names, ",") }} ${e.message.clone() ?? ""}".trim().clone()
+    }
+    "missing"
+}
+
+/// Runs `act` with the address of a server, which answers each request for what begins like one of `routes`. An empty
+/// answer never comes. Returns what `act` did, and the requests in the order they came.
+priv fn served<T>(routes: Vec<(str, Vec<u8>)>, act: |str| -> T) -> (T, Vec<str>)
+    needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let serving = fork { serve_routes(listener, routes) }
+        let done = act("http://127.0.0.1:${port}")
+        // A connection without a request tells the server to stop.
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+        let requests = serving.join_ok()
+        (done, requests)
+    }
+}
+
+priv fn serve_routes(listener: std.os.Fd, routes: Vec<(str, Vec<u8>)>) -> Vec<str> needs { std.sys.Net } {
+    let requests: Vec<str> = []
+    let hanging = Vec.new_linear<std.os.Fd>()
+    loop {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+        let request = read_all_of_request(fd)
+        if request == "" {
+            std.sys.Net.close_quiet(move fd)
+            break
+        }
+        let answer = answer_of("404 Not Found", [])
+        for (path, given) in routes { if target_of(request).starts_with(path) {
+            answer = given.clone()
+            break
+        } }
+        requests.push(request)
+        if answer.is_empty() { hanging.push_linear(move fd) } else {
+            std.sys.Net.send(fd, answer) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+    hanging.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    requests
+}
+
+/// What a request is for, with the space after it.
+priv fn target_of(request: str) -> str {
+    let line = request[0..request.find("HTTP/") ?? request.len()].clone()
+    line[(line.find(" ") ?? 0) + 1..].clone()
+}
+
+/// What the requests are for, sorted, because the providers are asked side by side.
+priv fn asked_for(requests: Vec<str>) -> Vec<str> {
+    let out = [target_of(r).trim().clone() for r in requests]
+    out.sort()
+    out
+}
+
+/// One read after the other, each with its own question. None is for [[saved_models]].
+priv fn reads(l: Lab, server: str, questions: Vec<Option<ModelsQuestion>>) -> Vec<protocol.ProviderCatalogEvent>
+    needs {
+        std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } {
+    let made: Option<ModelSources> = try l.sources(server)
+    assert made.is_some()
+    let .Some(from) = made else { return [] }
+    let aws = AwsLogin.from_env(l.home, from.env)
+    defer aws.wipe()
+    let out: Vec<protocol.ProviderCatalogEvent> = []
+    provide { model_http.SystemTls, model_http.KeptConnections } {
+        for q in questions { out.push(if q is .Some(own) { read_models(from, own, mut aws) } else { saved_models(from, Set.new(), mut aws) }) }
+    }
+    out
+}
+
+priv const OPENAI_LIST: str = r#"{"data":[{"id":"gpt-5.4"},{"id":"gpt-5.4-mini"},{"id":"text-embedding-3-small"}]}"#
+priv const LM_LIST: str = r#"{"data":[{"id":"qwen"}]}"#
+
+test "asks all providers side by side, and saves what they say" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let l = lab(tmp.path())
+        l.env = [("OPENAI_API_KEY", "made-up-1"), ("GEMINI_API_KEY", "made-up-2"), ("ANTHROPIC_API_KEY", "made-up-3"), ("BASETEN_API_KEY", "made-up-4")]
+        let gemini = r#"{"models":[{"name":"models/gemini-3-flash-preview","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"p 2"}"#
+        let gemini_2 = r#"{"models":[{"name":"models/gemini-9-pro","supportedGenerationMethods":["generateContent"],"thinking":true}]}"#
+        let routes: Vec<(str, Vec<u8>)> = [
+            ("/openai/v1/models ", json_answer(OPENAI_LIST)), ("/google/v1beta/models?pageSize=1000&pageToken=", json_answer(gemini_2)), ("/google/v1beta/models?pageSize=1000 ", json_answer(gemini)),
+            ("/claude/v1/models?limit=100&after_id=claude-opus-4-8", json_answer(r#"{"data":[{"id":"claude-haiku-4-5"}],"has_more":false}"#)),
+            ("/claude/v1/models?limit=100 ", json_answer(r#"{"data":[{"id":"claude-opus-4-8"}],"has_more":true,"last_id":"claude-opus-4-8"}"#)),
+            ("/baseten/v1/models ", json_answer(r#"{"data":[{"id":"zai-org/GLM-5"}]}"#)), ("/zen/v1/models ", json_answer(r#"{"data":[{"id":"kimi-k2.5"}]}"#)), ("/lm/v1/models ", json_answer(LM_LIST)),
+        ]
+        let (events, requests) = served(routes) { server => reads(l, server, [.Some(ModelsQuestion { refresh: true }), .Some(ModelsQuestion {}), .None]) }?
+        let all = [
+            "/baseten/v1/models", "/claude/v1/models?limit=100", "/claude/v1/models?limit=100&after_id=claude-opus-4-8", "/go/v1/models", "/google/v1beta/models?pageSize=1000",
+            "/google/v1beta/models?pageSize=1000&pageToken=p+2", "/lm/api/v1/models", "/lm/v1/models", "/openai/v1/models", "/zen/v1/models",
+        ]
+        // The second time only LM Studio is asked, and the third time nobody.
+        assert asked_for(requests).len() == all.len() + 2
+        for path in all { assert asked_for(requests).contains(path) }
+        for r in requests {
+            let line = asked_for([r.clone()])[0]
+            let key = if line.starts_with("/openai") { "Bearer made-up-1" } else if line.starts_with("/baseten") { "Api-Key made-up-4" } else { "" }
+            assert header_in(r, "authorization") == key
+            assert header_in(r, "x-goog-api-key") == if line.starts_with("/google") { "made-up-2" } else { "" }
+            assert header_in(r, "x-api-key") == if line.starts_with("/claude") { "made-up-3" } else { "" }
+            assert !line.contains("made-up")
+        }
+        for e in events[0..2] {
+            assert look_of(e, .Openai) == "ready on gpt-5.4,gpt-5.4-mini"
+            assert look_of(e, .Google) == "ready on gemini-3-flash-preview,gemini-9-pro"
+            assert look_of(e, .Anthropic) == "ready on claude-opus-4-8,claude-haiku-4-5"
+            assert look_of(e, .Baseten) == "ready on zai-org/GLM-5"
+            assert look_of(e, .OpencodeZen) == "ready off kimi-k2.5"
+            assert look_of(e, .Lmstudio) == "ready on qwen"
+            assert look_of(e, .Bedrock).starts_with("- off") && look_of(e, .ClaudeSdk).starts_with("- off") && look_of(e, .CodexCli).starts_with("- off")
+        }
+        assert look_of(events[0], .OpencodeGo).contains("model discovery failed: opencode-go model list failed: HTTP 404. Showing bundled model catalog.")
+        // The third one has the lists, but nobody has said how the providers are now.
+        assert look_of(events[2], .Openai) == "- on gpt-5.4,gpt-5.4-mini" && look_of(events[2], .Lmstudio) == "- on qwen"
+        // Only the user may read what is saved, and no key is in it.
+        for file in std.sys.Fs.list("${tmp.path()}/.cowork/cache/models")? { assert !std.sys.Fs.read_text("${tmp.path()}/.cowork/cache/models/${file.name}")?.contains("made-up") }
+    }
+}
+
+/// Only the lists of OpenAI. LM Studio isn't there.
+priv fn openai_only(home: str) -> Lab {
+    Lab { home: home.clone(), env: [("OPENAI_API_KEY", "made-up-1")], options: r#"{"lmstudio":{"baseUrl":"http://127.0.0.1:1"},"openai":{"baseUrl":"SERVER/openai/v1"}}"# }
+}
+
+priv fn asking_only(id: protocol.ProviderId) -> ModelsQuestion { ModelsQuestion { refresh: true, only: .Some(id) } }
+
+test "a provider that fails keeps its last list and says why" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let huge = "x"
+        while huge.len() <= 16 * 1_024 * 1_024 { huge = "${huge}${huge}" }
+        let cases: Vec<(Vec<u8>, str)> = [
+            (json_answer("{\"data\":["), "The list of models isn't valid JSON."), (answer_of("500 No", std.bytes.of_str("made-up-1")), "openai model list failed: HTTP 500."),
+            (answer_of("401 No", []), "openai model list failed: HTTP 401."), (json_answer(huge), "The answer has more than 16777216 bytes."),
+            // It never comes.
+            ([], "timed out after 300ms"), (json_answer(r#"{"data":[]}"#), ""),
+        ]
+        for is_first in [true, false] {
+            let l = openai_only("${tmp.path()}/${is_first}")
+            if !is_first {
+                let (events, _) = served([("/openai", json_answer(OPENAI_LIST))]) { server => reads(l, server, [.Some(asking_only(.Openai))]) }?
+                assert look_of(events[0], .Openai) == "ready on gpt-5.4,gpt-5.4-mini"
+            }
+            for (answer, why) in cases {
+                let ask = asking_only(.Openai)
+                if answer.is_empty() { ask.timeout_ms = 300 }
+                let (events, requests) = served([("/openai", answer.clone())]) { server => reads(l, server, [.Some(ask.clone()), .None]) }?
+                assert requests.len() == 1
+                let look = look_of(events[0], .Openai)
+                assert look.contains(why) && !look.contains("made-up")
+                if why == "" {
+                    assert look.contains("OpenAI model discovery returned no usable models.")
+                    assert look.starts_with(if is_first { "empty on" } else { "unreachable on gpt-5.4,gpt-5.4-mini" })
+                } else {
+                    assert look.starts_with(if is_first { "unreachable on many OpenAI model discovery failed: " } else { "unreachable on gpt-5.4,gpt-5.4-mini OpenAI model discovery failed: " })
+                    assert look.contains(if is_first { "Showing bundled model catalog." } else { "Using cached model catalog from 20" })
+                }
+                // What was saved is still there, and nothing is if there never was a list.
+                assert look_of(events[1], .Openai).starts_with(if !is_first { "- on gpt-5.4,gpt-5.4-mini" } else if why == "" { "- on" } else { "- on many" })
+            }
+        }
+        // Nobody is there.
+        let l = openai_only("${tmp.path()}/none")
+        l.options = r#"{"lmstudio":{"baseUrl":"http://127.0.0.1:1"},"openai":{"baseUrl":"http://127.0.0.1:1/v1"}}"#
+        let events = provide_none(l, [.Some(ModelsQuestion { refresh: true, only: .Some(.Openai) }), .Some(asking_only(.Lmstudio))])
+        assert look_of(events[0], .Openai).starts_with("unreachable on many OpenAI model discovery failed: ")
+        assert look_of(events[1], .Lmstudio).starts_with("unreachable off  LM Studio server is unreachable at http://127.0.0.1:1: ")
+    }
+}
+
+/// Reads without a server.
+priv fn provide_none(l: Lab, questions: Vec<Option<ModelsQuestion>>) -> Vec<protocol.ProviderCatalogEvent>
+    needs {
+        std.os.Libc, model_http.AppleTlsSys, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } { reads(l, "http://127.0.0.1:1", questions) }
+
+test "a slow provider doesn't hold up the others, and only the wanted one is asked" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let l = lab(tmp.path())
+        l.env = [("OPENAI_API_KEY", "made-up-1"), ("GEMINI_API_KEY", "made-up-2"), ("ANTHROPIC_API_KEY", "made-up-3"), ("BASETEN_API_KEY", "made-up-4")]
+        // Five that never answer, one after the other, would take five times as long.
+        let routes: Vec<(str, Vec<u8>)> = [("/openai", json_answer(OPENAI_LIST)), ("/google", []), ("/claude", []), ("/baseten", []), ("/zen", []), ("/go/", []), ("/lm/v1", json_answer(LM_LIST))]
+        let began = std.sys.Clock.now()
+        let (events, _) = served(routes) { server => reads(l, server, [.Some(ModelsQuestion { refresh: true, timeout_ms: 1_000 })]) }?
+        assert std.sys.Clock.now() - began < 3_000_000_000
+        assert look_of(events[0], .Openai) == "ready on gpt-5.4,gpt-5.4-mini" && look_of(events[0], .Lmstudio) == "ready on qwen"
+        for id in [protocol.ProviderId.Google, .Anthropic, .Baseten, .OpencodeZen, .OpencodeGo] { assert look_of(events[0], id).starts_with("unreachable") }
+
+        let (after, requests) = served([("/google", json_answer(r#"{"models":[]}"#))]) { server => reads(l, server, [.Some(asking_only(.Google))]) }?
+        assert asked_for(requests) == ["/google/v1beta/models?pageSize=1000"]
+        assert look_of(after[0], .Google).starts_with("empty on") && look_of(after[0], .Openai) == "- on gpt-5.4,gpt-5.4-mini"
+    }
+}
+
+test "reading what is saved asks nobody and starts nothing" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        std.sys.Fs.make_dir_all("${tmp.path()}/.aws")?
+        std.sys.write_text("${tmp.path()}/.aws/config", "[profile work]\nregion = eu-west-1\ncredential_process = touch \"${tmp.path()}/ran\"; false\n")?
+        let l = lab(tmp.path())
+        l.env = [("OPENAI_API_KEY", "made-up-1"), ("GEMINI_API_KEY", "made-up-2"), ("AWS_PROFILE", "work")]
+        let (events, requests) = served([]) { server => reads(l, server, [.None]) }?
+        assert requests.is_empty()
+        assert !std.sys.Fs.exists("${tmp.path()}/ran")?
+        // The user has set AWS up, and that is all we know.
+        assert look_of(events[0], .Bedrock) == "- on many" && look_of(events[0], .Openai) == "- on many"
+        assert look_of(events[0], .Lmstudio) == "- off"
+        if no_shell() { return }
+        // Now it says what is wrong.
+        let (asked, more) = served([]) { server => reads(l, server, [.Some(asking_only(.Bedrock))]) }?
+        assert more.is_empty()
+        assert std.sys.Fs.exists("${tmp.path()}/ran")?
+        assert look_of(asked[0], .Bedrock).starts_with("unreachable off many Amazon Bedrock model discovery failed: Amazon Bedrock credentials are unavailable: ")
+    }
+}
+
+priv const AWS_MODELS: str = r#"{"modelSummaries":[{"modelId":"amazon.nova-pro-v1:0","modelArn":"arn:aws:bedrock:us-west-2::foundation-model/amazon.nova-pro-v1:0","modelName":"Nova Pro","providerName":"Amazon","inputModalities":["TEXT"],"outputModalities":["TEXT"],"responseStreamingSupported":true,"inferenceTypesSupported":["ON_DEMAND"],"modelLifecycle":{"status":"ACTIVE"}}]}"#
+
+test "asks AWS for all its lists with a signature" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let l = lab(tmp.path())
+        l.env = [("AWS_ACCESS_KEY_ID", "AKIDENV"), ("AWS_SECRET_ACCESS_KEY", "made-up-secret"), ("AWS_REGION", "us-west-2")]
+        let own_1 = r#"{"modelDeploymentSummaries":[{"customModelDeploymentArn":"arn:aws:bedrock:us-west-2:1:custom-model-deployment/a","customModelDeploymentName":"One","status":"Active"}],"nextToken":"a/b"}"#
+        let own_2 = r#"{"modelDeploymentSummaries":[{"customModelDeploymentArn":"arn:aws:bedrock:us-west-2:1:custom-model-deployment/b","customModelDeploymentName":"Two","status":"Active"}]}"#
+        let deployments = "/aws/model-customization/custom-model-deployments?maxResults=1000&statusEquals=Active"
+        let routes: Vec<(str, Vec<u8>)> = [
+            ("/aws/foundation-models ", json_answer(AWS_MODELS)), ("${deployments}&nextToken=", json_answer(own_2)), (deployments.clone(), json_answer(own_1)),
+            // The rest can't be seen with this login, which says nothing about the other lists.
+            ("/aws/", answer_of("403 No", std.bytes.of_str(r#"{"message":"made-up-secret isn't allowed"}"#))),
+        ]
+        let (events, requests) = served(routes) { server => reads(l, server, [.Some(asking_only(.Bedrock)), .Some(ModelsQuestion { only: .Some(.Bedrock) }), .None]) }?
+        assert asked_for(requests) == [
+            "/aws/foundation-models", "/aws/imported-models?maxResults=1000", "/aws/inference-profiles?maxResults=1000", "/aws/inference-profiles?maxResults=1000&type=APPLICATION", deployments,
+            "${deployments}&nextToken=a%2Fb", "/aws/provisioned-model-throughputs?maxResults=1000",
+        ]
+        for r in requests { assert header_in(r, "authorization").starts_with("AWS4-HMAC-SHA256 Credential=AKIDENV/") && header_in(r, "authorization").contains("/us-west-2/bedrock/aws4_request") }
+        let list = "arn:aws:bedrock:us-west-2:1:custom-model-deployment/a,arn:aws:bedrock:us-west-2:1:custom-model-deployment/b,amazon.nova-pro-v1:0"
+        for e in events { assert look_of(e, .Bedrock).contains("nova-pro") && look_of(e, .Bedrock).contains("deployment/b") && look_of(e, .Bedrock).len() < list.len() + 12 }
+        assert look_of(events[0], .Bedrock).starts_with("ready on") && look_of(events[2], .Bedrock).starts_with("- on")
+
+        // Another login has its own list. This one can't see any.
+        l.env = [("AWS_ACCESS_KEY_ID", "AKIDOTHER"), ("AWS_SECRET_ACCESS_KEY", "made-up-secret"), ("AWS_REGION", "us-west-2")]
+        let (failed, all) = served([("/aws/", answer_of("403 No", std.bytes.of_str(r#"{"message":"You may not."}"#)))]) { server => reads(l, server, [.Some(asking_only(.Bedrock)), .None]) }?
+        assert all.len() == 1
+        assert look_of(failed[0], .Bedrock) == "unreachable on many Amazon Bedrock model discovery failed: Bedrock discovery HTTP 403: You may not. Showing bundled model catalog."
+        assert look_of(failed[1], .Bedrock) == "- on many"
+
+        // An API key only goes to AWS.
+        l.env = [("AWS_BEARER_TOKEN_BEDROCK", "made-up-key"), ("AWS_REGION", "us-west-2")]
+        let (refused, none) = served(routes) { server => reads(l, server, [.Some(asking_only(.Bedrock))]) }?
+        assert none.is_empty()
+        assert look_of(refused[0], .Bedrock).starts_with("unreachable on many Amazon Bedrock model discovery failed: ") && !look_of(refused[0], .Bedrock).contains("made-up")
+    }
+}
+
+test "the token of a Claude subscription never leaves the computer" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let auth = "${tmp.path()}/.cowork/auth"
+        std.sys.Fs.make_dir_all(auth)?
+        for is_saved in [false, true] {
+            let l = lab(tmp.path())
+            if is_saved {
+                std.sys.write_text("${auth}/connections.json", r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","services":{"anthropic":{"service":"anthropic","mode":"api_key","apiKey":"sk-ant-oat01-made-up","updatedAt":"2026-01-01T00:00:00Z"}}}"#)?
+            } else { l.env = [("ANTHROPIC_API_KEY", "sk-ant-oat01-made-up")] }
+            let ask: Vec<Option<ModelsQuestion>> = [.Some(asking_only(.Anthropic)), .Some(asking_only(.ClaudeSdk))]
+            let (events, requests) = served([("/claude", json_answer(r#"{"data":[{"id":"claude-opus-4-8"}]}"#))]) { server => reads(l, server, ask) }?
+            assert requests.is_empty()
+            let look = look_of(events[0], .Anthropic)
+            if is_saved { assert look.starts_with("unreachable on many Anthropic model discovery failed: This is the token of a Claude subscription, ") && !look.contains("made-up") } else { assert look == "- off many" }
+            assert look_of(events[1], .ClaudeSdk) == "- off many"
+        }
+    }
+}
+
+/// Plays Codex. It has two pages.
+priv const LISTING_CODEX: str = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >>'DIR/heard'
+  id=${line#*\"id\":}; id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"cursor":"two"'*) printf '{"id":%s,"result":{"data":[{"id":"gpt-9-mini","model":"gpt-9-mini","displayName":"Mini","hidden":false}],"nextCursor":null}}\n' "$id" ;;
+    *'"method":"model/list"'*) LIST ;;
+  esac
+done
+"#
+
+priv const CODEX_PAGE_ONE: str = r#"printf '{"id":%s,"result":{"data":[{"id":"gpt-9","model":"gpt-9","displayName":"GPT 9","hidden":false}],"nextCursor":"two"}}\n' "$id""#
+
+priv fn listing_codex(dir: str, list: str) -> Codex fails { std.Malformed } {
+    Codex {
+        command: "/bin/sh", args: ["-c", LISTING_CODEX.replace("DIR", dir).replace("LIST", list)], home: "${dir}/.cowork", env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin")])?,
+        version: "1.2.3", setup: codex_app_server.Setup { cwd: "${dir}/gone" },
+    }
+}
+
+test "asks Codex, and stops one that is slow" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let dir = tmp.path().clone()
+        let l = Lab { home: dir.clone() }
+        let ask = asking_only(.CodexCli)
+        let _ = ask.own_logins.insert(.CodexCli)
+        assert programs_to_ask(l.sources("")?, ask) == [.CodexCli]
+        assert programs_to_ask(l.sources("")?, asking_only(.CodexCli)).is_empty() && programs_to_ask(l.sources("")?, asking_only(.Openai)).is_empty()
+        assert look_of(provide_none(l, [.Some(ask.clone())])[0], .CodexCli) == "unreachable on many Codex model discovery failed: Codex isn't installed. Showing bundled model catalog."
+
+        ask.programs.codex = .Some(listing_codex(dir, "echo $$ >'${dir}/id'; sleep 60")?)
+        ask.timeout_ms = 1_000
+        let slow = provide_none(l, [.Some(ask.clone())])
+        assert look_of(slow[0], .CodexCli).starts_with("unreachable on many Codex model discovery failed: Codex took more than 1000 ms.")
+        assert !still_runs("${dir}/id")?
+
+        std.sys.Fs.write("${dir}/heard", [])?
+        ask.programs.codex = .Some(listing_codex(dir, CODEX_PAGE_ONE)?)
+        ask.timeout_ms = 10_000
+        let own = ModelsQuestion { own_logins: ask.own_logins.clone() }
+        let events = provide_none(l, [.Some(ask.clone()), .Some(ModelsQuestion { own_logins: ask.own_logins.clone(), only: .Some(.CodexCli) })])
+        assert look_of(events[0], .CodexCli) == "ready on gpt-9,gpt-9-mini" && look_of(events[1], .CodexCli) == "ready on gpt-9,gpt-9-mini"
+        assert std.sys.Fs.read_text("${dir}/heard")?.split("model/list").len() == 3
+        // The list is new, so nobody has to be there.
+        assert programs_to_ask(l.sources("")?, own).is_empty()
+
+        // One that asks for an answer it shouldn't get, or ends, or says no.
+        for (does, why) in [("exit 3", ""), (r#"printf '{"id":%s,"error":{"code":-32600,"message":"Not now"}}\n' "$id""#, "Not now")] {
+            ask.programs.codex = .Some(listing_codex(dir, does)?)
+            let look = look_of(provide_none(l, [.Some(ask.clone())])[0], .CodexCli)
+            assert look.starts_with("unreachable on gpt-9,gpt-9-mini Codex model discovery failed: ") && look.contains(why)
+        }
+    }
+}
+
+/// Plays Antigravity. It wants to be signed in first if `LOCKED` is 1.
+priv const LISTING_AGY: str = r#"
+locked=LOCKED
+say() { printf '%s\n' "$1"; }
+while IFS= read -r line; do
+  printf '%s\n' "$line" >>'DIR/heard'
+  id=${line#*\"id\":}; id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"sessionCapabilities\":{\"close\":{}}},\"authMethods\":[{\"id\":\"oauth-personal\"},{\"id\":\"gemini-api-key\"}]}}" ;;
+    *'"method":"authenticate"'*) locked=0; say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    *'"method":"session/new"'*)
+      if [ $locked = 1 ]; then say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}"; else
+        say '{"jsonrpc":"2.0","id":"w","method":"fs/read_text_file","params":{"path":"/etc/hosts"}}'
+        IFS= read -r line; printf '%s\n' "$line" >>'DIR/heard'
+        say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"pro\",\"options\":[{\"value\":\"flash\",\"name\":\"Flash\"},{\"value\":\"pro\",\"name\":\"Pro\"}]}]}}"
+      fi ;;
+    *'"method":'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+  esac
+done
+"#
+
+test "asks Antigravity, and signs in with the key if it has to" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        for (is_locked, has_key) in [(false, false), (true, true), (true, false)] {
+            let tmp = std.r#test.TempDir.with_prefix("models")?
+            defer tmp.close() ?? ()
+            let l = Lab { home: tmp.path().clone(), env: if has_key { [("GEMINI_API_KEY", "made-up-2")] } else { [] } }
+            let ask = asking_only(.AntigravityAcp)
+            let _ = ask.own_logins.insert(.AntigravityAcp)
+            assert programs_to_ask(l.sources("")?, ask) == [.AntigravityAcp]
+            ask.programs.antigravity = .Some(Antigravity {
+                command: "/bin/sh", args: ["-c", LISTING_AGY.replace("DIR", tmp.path()).replace("LOCKED", if is_locked { "1" } else { "0" }), "agy"],
+                env: std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("GEMINI_API_KEY", "made-up-2")])?, home: "${tmp.path()}/.cowork", version: "1.2.3", cwd: "${tmp.path()}/project",
+            })
+            let look = look_of(provide_none(l, [.Some(ask.clone())])[0], .AntigravityAcp)
+            let heard = std.sys.Fs.read_text("${tmp.path()}/heard")?
+            assert !heard.contains("made-up") && !heard.contains("/project")
+            assert heard.contains("authenticate") == has_key
+            if is_locked && !has_key {
+                assert look.starts_with("unreachable on many Antigravity ACP model discovery failed: Sign in with Antigravity CLI and refresh providers")
+                continue
+            }
+            assert look == "ready on flash,pro" || look == "ready on pro,flash"
+            assert heard.contains("Unsupported ACP client method during model discovery: fs/read_text_file") && heard.contains("session/close")
+            assert !heard.contains("session/prompt")
+        }
+    }
+}
+
+test "learns how much Google's models think, and tells the next step" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let l = lab(tmp.path())
+        l.env = [("GEMINI_API_KEY", "made-up-2")]
+        let entries = r#"{"models":[{"name":"models/gemini-9-pro","supportedGenerationMethods":["generateContent"],"thinking":true},{"name":"models/gemini-9-flat","supportedGenerationMethods":["generateContent"],"thinking":false},{"name":"models/gemini-9-old","supportedGenerationMethods":["generateContent"]}]}"#
+        let routes: Vec<(str, Vec<u8>)> = [
+            ("/google/v1beta/models?", json_answer(entries)), ("/google/v1beta/models/gemini-9-pro ", json_answer(r#"{"name":"models/gemini-9-pro","supportedThinkingLevels":["LOW","HIGH"]}"#)),
+            ("/google/v1beta/models/gemini-9-old ", answer_of("404 No", [])),
+        ]
+        let (_, requests) = served(routes) { server => provide { model_http.SystemTls, model_http.KeptConnections } { learn_google(l, server) } }?
+        // The list, and each model, one of them twice.
+        assert requests.len() == 4
+        let file = "${tmp.path()}/.cowork/cache/models/google-reasoning.json"
+        assert !std.sys.Fs.read_text(file)?.contains("made-up")
+        if !no_shell() { assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600 }
+    }
+}
+
+/// Asks, probes and keeps what a step learned, one after the other.
+priv fn learn_google(l: Lab, server: str)
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } {
+    let made: Option<ModelSources> = try l.sources(server)
+    assert made.is_some()
+    let .Some(from) = made else { return }
+    let aws = AwsLogin {}
+    defer aws.wipe()
+    let first = read_models(from, asking_only(.Google), mut aws)
+    // What Google's list says is enough for one of them.
+    let unsure = google_models_to_probe(from, first, false)
+    assert unsure == ["gemini-9-old", "gemini-9-pro"]
+    assert from.notes(.Google, "gemini-9-flat").efforts == .Some([]) && from.notes(.Google, "gemini-9-pro") == inference.ModelNotes {}
+    assert probe_google_models(from, unsure)
+    assert !probe_google_models(from, []) && !probe_google_models(from, ["gemini-9-pro"])
+
+    let after = saved_models(from, Set.new(), mut aws)
+    assert google_models_to_probe(from, after, false).is_empty() && google_models_to_probe(from, after, true).len() == 2
+    assert levels_of(after, "gemini-9-pro") == [.Low, .High]
+    assert from.notes(.Google, "gemini-9-pro") == inference.ModelNotes { efforts: .Some(["low", "high"]) } && from.notes(.Openai, "gemini-9-pro") == inference.ModelNotes {}
+
+    // A step finds out more.
+    assert !from.keep_notes(.Google, "gemini-9-pro", inference.ModelNotes {}) && !from.keep_notes(.Openai, "gemini-9-pro", inference.ModelNotes { refused: ["high"] })
+    assert from.keep_notes(.Google, "gemini-9-pro", inference.ModelNotes { refused: ["high"] })
+    assert !from.keep_notes(.Google, "gemini-9-pro", inference.ModelNotes { refused: ["high"] })
+    assert from.notes(.Google, "gemini-9-pro") == inference.ModelNotes { efforts: .Some(["low", "high"]), refused: ["high"] }
+    assert levels_of(saved_models(from, Set.new(), mut aws), "gemini-9-pro") == [.Low]
+}
+
+/// The levels to pick from for a model of Google.
+priv fn levels_of(event: protocol.ProviderCatalogEvent, model: str) -> Vec<protocol.CatalogEffort> {
+    for e in event.all { if e.id == .Google { for m in e.models { if m.id == model { if m.reasoning is .Some(r) { return r.available_efforts.clone() } } } } }
+    []
+}
+
+test "ends at once when it is cancelled" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models")?
+        defer tmp.close() ?? ()
+        let l = lab(tmp.path())
+        l.env = [("OPENAI_API_KEY", "made-up-1"), ("AWS_ACCESS_KEY_ID", "AKIDENV"), ("AWS_SECRET_ACCESS_KEY", "made-up-secret"), ("AWS_REGION", "us-west-2")]
+        let began = std.sys.Clock.now()
+        let (_, requests) = served([("/", [])]) { server =>
+            scope {
+                let token = std.tasks.scope_token()
+                let read = fork { reads(l, server, [.Some(ModelsQuestion { refresh: true, timeout_ms: 60_000 })]) }
+                let stop = fork { cancel_after(token, 300) }
+                stop.join_ok()
+                let _ = read.join_ok()
+            }
+        }?
+        assert !requests.is_empty()
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        assert !std.sys.Fs.exists("${tmp.path()}/.cowork/cache/models/openai.json")?
+    }
+}

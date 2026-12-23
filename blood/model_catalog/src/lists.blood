@@ -1,0 +1,253 @@
+/// The lists of models that providers have at an address.
+namespace model_catalog
+
+/// The most pages to ask for.
+pub const MOST_PAGES: u64 = 10
+
+/// A provider, and what we know about its models without asking it.
+pub struct Provider {
+    pub spec: config_core.ProviderSpec,
+    /// In the order of `config.ModelRegistry.provider_models`.
+    pub models: Vec<config.SupportedModel>,
+    /// The user's address for it, if there is one.
+    pub own_url: Option<str> = .None,
+    /// Only for Google, and only what counts now.
+    pub facts: GoogleFacts = GoogleFacts {},
+    pub now_ms: i64 = 0,
+}
+
+pub fn Provider.of(specs: config_core.ProviderSpecs, registry: config.ModelRegistry, id: protocol.ProviderId) -> Provider {
+    let models = registry.provider_models(id)
+    if models.is_empty() && id != .Lmstudio { models = [registry.default_for(specs, id)] }
+    Provider { spec: specs.of(id).to_owned(), models }
+}
+
+fn Provider.model(p: Provider, id: str) -> Option<config.SupportedModel> {
+    for m in p.models { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+fn Provider.usual_model(p: Provider) -> Option<str> {
+    for m in p.models { if m.is_default { return .Some(m.id.clone()) } }
+    .None
+}
+
+pub fn Provider.learned(p: Provider, model: str) -> Learned { p.facts.of(p.spec.inference_base_url ?? "", p.own_url, model, p.now_ms) }
+
+/// A page of a list.
+pub struct Page {
+    pub models: Vec<config.CachedModel> = [],
+    /// What to ask for next, for [[list_url]]. None if this was the last one.
+    pub next: Option<str> = .None,
+}
+
+/// Where the provider lists its models, at the user's address if there is one. `after` is the `next` of the page
+/// before.
+pub fn Provider.list_url(p: Provider, after: Option<str>) -> str {
+    let own = (p.own_url ?? "").trim()
+    let base = config_core.without_end_slashes(if own == "" { (p.spec.discovery_base_url ?? "").trim() } else { own })
+    let url = if base.ends_with("/models") { base } else if has_version(p.spec.id, base) { "${base}/models" } else { "${base}/${version_of(p.spec.id)}/models" }
+    let (more, next) = match p.spec.id {
+        .Google => ("?pageSize=1000", "pageToken")
+        .Anthropic => ("?limit=100", "after_id")
+        _ => ("", "")
+    }
+    let out = "${url}${more}"
+    if next != "" { if after is .Some(at) {
+        out.push("&")
+        std.url.push_query(mut out, next, at)
+    } }
+    out
+}
+
+priv fn version_of(id: protocol.ProviderId) -> str { if id == .Google { "v1beta" } else { "v1" } }
+
+/// The other providers' addresses are never without one, so it isn't added to the user's either.
+priv fn has_version(id: protocol.ProviderId, base: str) -> bool {
+    match id {
+        .Google => base.ends_with("/v1beta") || base.ends_with("/v1")
+        .Anthropic => base.ends_with("/v1")
+        _ => true
+    }
+}
+
+/// Reads a page. `after` is what it was asked for with.
+pub fn Provider.read_page(p: Provider, answer: std.json.Value, catalog: config_core.ModelsDevSnapshot, after: Option<str>) -> Page {
+    let out = Page {}
+    for entry in entries_in(answer) {
+        let found = match p.spec.id {
+            .Google => p.gemini_in(entry, catalog)
+            .Anthropic => p.claude_in(entry, catalog)
+            _ => p.plain_model_in(entry, catalog)
+        }
+        if found is .Some(m) { out.models.push(m.clone()) }
+    }
+    let next: Option<str> = match p.spec.id {
+        .Google => loose.text_at(answer, "nextPageToken")
+        .Anthropic => if loose.value_at(answer, "has_more") is .Some(.Bool { value: true }) { loose.text_at(answer, "last_id") } else { .None }
+        _ => .None
+    }
+    // One that repeats itself would go on forever.
+    if next != after { out.next = next }
+    out
+}
+
+/// The entries of a list, whatever the provider calls it.
+priv fn entries_in(answer: std.json.Value) -> Vec<std.json.Value> {
+    let own = loose.items_of(answer)
+    for key in ["data", "models"] { if own.is_empty() { own = loose.items_of(loose.value_at(answer, key) ?? .Null) } }
+    own.filter { x => config_core.object_of(x).is_some() }
+}
+
+/// What all entries have in common. The name and the description can still be blank or missing.
+priv fn Provider.listed(p: Provider, id: str, name: Option<str>, description: Option<str>) -> config.CachedModel {
+    let known = p.model(id)
+    let shown = config_core.non_empty(name ?? "")
+    let cutoff: Option<str> = .None
+    if known is .Some(m) {
+        if shown.is_none() { shown = .Some(m.display_name.clone()) }
+        cutoff = .Some(m.knowledge_cutoff.clone())
+    }
+    config.CachedModel {
+        id: id.clone(), display_name: shown ?? readable_name(id), description: config_core.non_empty(description ?? ""), knowledge_cutoff: cutoff,
+        is_default: if p.usual_model() == .Some(id.clone()) { .Some(true) } else { .None }, runtime_options: .Some(found_through("models-api")),
+    }
+}
+
+/// The `runtimeOptions` of a model that came from `source`.
+fn found_through(source: str) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("source", loose.text(source))
+    out
+}
+
+priv fn description_in(p: Provider, id: str, catalog: config_core.ModelsDevSnapshot) -> Option<str> {
+    if catalog.model(p.spec, id) is .Some(m) { m.description.clone() } else { .None }
+}
+
+/// https://ai.google.dev/api/models
+priv fn Provider.gemini_in(p: Provider, entry: std.json.Value, catalog: config_core.ModelsDevSnapshot) -> Option<config.CachedModel> {
+    let id = loose.text_at(entry, "name") ?? loose.text_at(entry, "baseModelId") ?? ""
+    if id.starts_with("models/") { id = id[7..].clone() }
+    if !std.text.ascii_lower_str(id).starts_with("gemini-") { return .None }
+    let can_answer = false
+    for method in loose.items_of(loose.value_at(entry, "supportedGenerationMethods") ?? .Null) { if (method.as_str() ?? "") is "generateContent" | "streamGenerateContent" { can_answer = true } }
+    let known = p.model(id)
+    if !can_answer || (known.is_none() && (is_not_for_chat(id) || is_special_gemini(id))) { return .None }
+    let m = p.listed(id, loose.text_at(entry, "displayName"), loose.text_at(entry, "description"))
+    m.display_name = gemini_name(m.display_name)
+    m.supports_image_input = .Some(if known is .Some(k) { k.supports_image_input } else { true })
+    let options = m.runtime_options.clone() ?? Map.new()
+    keep_listed_levels(entry, mut options)
+    m.reasoning = gemini_reasoning(p, id, catalog, mut options)
+    m.runtime_options = .Some(options)
+    .Some(m)
+}
+
+/// https://platform.claude.com/docs/en/api/models/list
+priv fn Provider.claude_in(p: Provider, entry: std.json.Value, catalog: config_core.ModelsDevSnapshot) -> Option<config.CachedModel> {
+    let id = (loose.text_at(entry, "id") ?? "").trim()
+    if !std.text.ascii_lower_str(id).starts_with("claude-") { return .None }
+    let m = p.listed(id, loose.text_at(entry, "display_name"), description_in(p, id, catalog))
+    let can = loose.value_at(entry, "capabilities") ?? .Null
+    m.supports_image_input = .Some(is_supported(can, "image_input") ?? true)
+    if p.model(id) is .Some(known) {
+        m.supports_image_input = .Some(known.supports_image_input)
+        m.reasoning = known_efforts(p.spec, known, catalog)
+    } else if is_supported(can, "thinking") is .Some(_) {
+        let all = claude_efforts_in(can)
+        m.reasoning = if all.is_empty() { .None } else { efforts_of(all, usual_claude_effort(all)) }
+    } else { m.reasoning = claude_reasoning(p.spec, id, catalog) }
+    .Some(m)
+}
+
+/// Whether the member `name` of `can` says that it's supported. None if it doesn't say.
+priv fn is_supported(can: std.json.Value, name: str) -> Option<bool> {
+    let .Some(x) = loose.value_at(can, name) else { return .None }
+    if loose.value_at(x, "supported") is .Some(.Bool { value }) { .Some(value) } else { .None }
+}
+
+/// The efforts in what Anthropic says a model can do.
+priv fn claude_efforts_in(can: std.json.Value) -> Vec<str> {
+    let thinking = loose.value_at(can, "thinking") ?? .Null
+    if is_supported(can, "thinking") != .Some(true) { return [] }
+    let out: Vec<str> = if is_supported(loose.value_at(thinking, "types") ?? .Null, "disabled") == .Some(true) { ["none"] } else { [] }
+    let effort = loose.value_at(can, "effort") ?? .Null
+    // Models without efforts think with a number of tokens, which we make from these three.
+    let takes_words = is_supported(can, "effort") == .Some(true)
+    for word in ["low", "medium", "high", "xhigh", "max"] {
+        if if takes_words { is_supported(effort, word) == .Some(true) } else { word is "low" | "medium" | "high" } { out.push(word.clone()) }
+    }
+    out
+}
+
+/// OpenAI's list and the many like it.
+priv fn Provider.plain_model_in(p: Provider, entry: std.json.Value, catalog: config_core.ModelsDevSnapshot) -> Option<config.CachedModel> {
+    let id = (loose.text_at(entry, "id") ?? loose.text_at(entry, "model") ?? loose.text_at(entry, "name") ?? "").trim()
+    let known = p.model(id)
+    if id == "" || (known.is_none() && !is_chat_model(p.spec.id, id, loose.text_at(entry, "type"))) { return .None }
+    let name: Option<str> = .None
+    for key in ["display_name", "displayName", "name"] { if name is .None { name = loose.text_at(entry, key) } }
+    // Many have the id as the name.
+    if name == .Some(id.clone()) { name = .None }
+    let m = p.listed(id, name, config_core.either(loose.text_at(entry, "description"), description_in(p, id, catalog)))
+    m.supports_image_input = .Some(if known is .Some(k) { k.supports_image_input } else { looks_at_images(p.spec.id, id) })
+    if p.spec.id == .Openai && is_openai_reasoning(id) {
+        if known is .Some(k) { m.reasoning = known_efforts(p.spec, k, catalog) }
+        if m.reasoning is .None { m.reasoning = efforts_of(["low", "medium", "high"], .Some("high")) }
+    }
+    if loose.string_at(entry, "object") is .Some(kind) { if m.runtime_options is .Some(options) {
+        let all = options.clone()
+        all.insert("object", loose.text(kind))
+        m.runtime_options = .Some(all)
+    } }
+    .Some(m)
+}
+
+/// Whether one can chat with a model we don't know. `kind` is what the provider says it is, if it says so.
+priv fn is_chat_model(provider: protocol.ProviderId, id: str, kind: Option<str>) -> bool {
+    if is_not_for_chat(id) { return false }
+    if kind is .Some(k) { if !config_core.one_of(std.text.ascii_lower_str(k), ["chat", "language", "text", "model", "serverless"]) { return false } }
+    let name = std.text.ascii_lower_str(id)
+    match provider {
+        .Openai => name.starts_with("gpt-") || (name.starts_with("o") && name.len() > 1 && std.text.is_ascii_digit(name.byte(1)))
+        .Minimax => name.starts_with("minimax-")
+        .Fireworks | .Firepass => {
+            name.starts_with("accounts/fireworks/models/") || name.starts_with("accounts/fireworks/routers/") || name.starts_with("fireworks/")
+        }
+        .Nvidia => name.starts_with("nvidia/")
+        .OpencodeGo | .OpencodeZen => true
+        _ => has_any(name, [
+            "chat", "instruct", "kimi", "qwen", "glm", "deepseek", "llama", "mistral", "mixtral", "gemma", "nemotron", "minimax", "moonshot", "claude", "gpt",
+        ])
+    }
+}
+
+priv fn looks_at_images(provider: protocol.ProviderId, id: str) -> bool {
+    let name = std.text.ascii_lower_str(id)
+    has_any(name, ["vision", "vl", "multimodal", "omni"]) ||
+        (provider == .Openai && (name.starts_with("gpt-5") || name.starts_with("gpt-6") || name.starts_with("gpt-4o")))
+}
+
+/// Orders Gemini models: those we know first, the newest at the top, and those that only some people can try last.
+fn Provider.compare_gemini(p: Provider, a: (str, str, Option<str>), b: (str, str, Option<str>)) -> Ordering {
+    let (x, y) = (p.gemini_rank(a), p.gemini_rank(b))
+    if x.group != y.group { return x.group.cmp(y.group) }
+    // The later date comes first.
+    if x.date != y.date { return y.date.cmp(x.date) }
+    if x.order != y.order { return x.order.cmp(y.order) }
+    let named = by_letters(a.1, b.1)
+    if named is .Equal { by_letters(a.0, b.0) } else { named }
+}
+
+priv struct GeminiRank { group: u64, date: str = "", order: u64 = 0 }
+
+/// For an id, a name and a description.
+priv fn Provider.gemini_rank(p: Provider, m: (str, str, Option<str>)) -> GeminiRank {
+    if p.model(m.0) is .Some(known) {
+        let date = known.origin.release_date ?? ""
+        let order: u64 = (if known.origin.catalog_only { 2 } else { 0 }) + (if known.is_default { 0 } else { 1 })
+        return GeminiRank { group: if date == "" { 1 } else { 0 }, date, order }
+    }
+    GeminiRank { group: if is_early_gemini(m.0, m.1, m.2) { 3 } else { 2 } }
+}

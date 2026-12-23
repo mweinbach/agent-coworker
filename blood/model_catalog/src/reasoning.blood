@@ -1,0 +1,93 @@
+/// Which efforts to offer for a model.
+namespace model_catalog
+
+/// `all` once each, with `usual` as the one that is used if nobody picks any. `usual` is added if it's missing.
+/// None if there is nothing to pick from.
+fn efforts_of(all: Vec<str>, usual: Option<str>) -> Option<config.CachedReasoning> {
+    let own = usual.clone()
+    if own is .None && all.len() > 0 { own = .Some(all[0].clone()) }
+    let .Some(first) = own else { return .None }
+    let list: Vec<str> = if all.contains(first) { [] } else { [first.clone()] }
+    for effort in all { if !list.contains(effort) { list.push(effort.clone()) } }
+    .Some(config.CachedReasoning { default_effort: .Some(first), available_efforts: .Some(list) })
+}
+
+/// The efforts of a model we know. What our own files and models.dev say comes first. Not for Google, see
+/// [[GoogleFacts.thinking]].
+fn known_efforts(spec: config_core.ProviderSpec, m: config.SupportedModel, catalog: config_core.ModelsDevSnapshot) -> Option<config.CachedReasoning> {
+    let options = m.provider_options_defaults
+    let usual = config_core.non_empty(config_core.either(config_core.text_at(options, "reasoningEffort"), config_core.text_at(options, "effort")) ?? "")
+    let all = m.supported_reasoning_efforts ?? []
+    if spec.id is .Anthropic | .Bedrock {
+        if all.is_empty() { all = claude_efforts(spec, m.id, catalog) }
+        if usual is .None { usual = usual_claude_effort(all) }
+    } else if all.is_empty() && usual.is_some() { all = ["low", "medium", "high"] }
+    if all.is_empty() { return .None }
+    efforts_of(all, usual)
+}
+
+/// [[claude_efforts]] with the usual one.
+fn claude_reasoning(spec: config_core.ProviderSpec, id: str, catalog: config_core.ModelsDevSnapshot) -> Option<config.CachedReasoning> {
+    let all = claude_efforts(spec, id, catalog)
+    if all.is_empty() { .None } else { efforts_of(all, usual_claude_effort(all)) }
+}
+
+/// The efforts of a Claude model. Its version tells if models.dev doesn't know it. Empty if it doesn't think or
+/// isn't Claude.
+fn claude_efforts(spec: config_core.ProviderSpec, id: str, catalog: config_core.ModelsDevSnapshot) -> Vec<str> {
+    if !std.text.ascii_lower_str(id).contains("claude") { return [] }
+    if catalog.model(spec, id) is .Some(known) {
+        let listed = known.reasoning_efforts(spec) ?? []
+        if !listed.is_empty() { return listed }
+    }
+    efforts_by_version(id)
+}
+
+fn efforts_by_version(id: str) -> Vec<str> {
+    let limits = bedrock_converse.Limits.of(id, .None, Map.new())
+    if limits.thinking is .None { return [] }
+    let all: Vec<str> = if limits.off is .Unasked | .Disabled { ["none"] } else { [] }
+    for effort in ["low", "medium", "high"] { all.push(effort.clone()) }
+    if limits.thinking is .Adaptive {
+        if limits.knows_xhigh { all.push("xhigh") }
+        all.push("max")
+    }
+    all
+}
+
+fn usual_claude_effort(all: Vec<str>) -> Option<str> {
+    if all.contains("high") { return .Some("high") }
+    let last: Option<str> = .None
+    for effort in all { if effort != "none" { last = .Some(effort.clone()) } }
+    config_core.either(last, all.get_cloned(0))
+}
+
+/// How the catalog shows efforts. Words that Cowork's protocol doesn't have are left out.
+fn shown_reasoning(r: Option<config.CachedReasoning>) -> Option<protocol.ModelReasoning> {
+    let .Some(cached) = r else { return .None }
+    let .Some(whole) = efforts_of(cached.available_efforts ?? [], cached.default_effort) else { return .None }
+    let all: Vec<protocol.CatalogEffort> = []
+    let usual: Option<protocol.CatalogEffort> = .None
+    for word in whole.available_efforts ?? [] {
+        let .Some(effort) = effort_of(word) else { continue }
+        all.push(effort)
+        if whole.default_effort == .Some(word.clone()) { usual = .Some(effort) }
+    }
+    if all.is_empty() { return .None }
+    .Some(protocol.ModelReasoning { default_effort: usual ?? all[0], available_efforts: all })
+}
+
+priv fn effort_of(word: str) -> Option<protocol.CatalogEffort> {
+    match word {
+        "none" => .Some(.Nothing)
+        "dynamic" => .Some(.Dynamic)
+        "minimal" => .Some(.Minimal)
+        "light" => .Some(.Light)
+        "low" => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high" => .Some(.High)
+        "xhigh" => .Some(.Xhigh)
+        "max" => .Some(.Max)
+        _ => .None
+    }
+}

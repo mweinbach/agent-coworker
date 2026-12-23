@@ -20,12 +20,12 @@ priv fn google_answer(id: str) -> str {
 }
 
 /// An error as Google sends it, in a list.
-priv fn google_refusal(status: u16, message: str) -> str {
+fn google_refusal(status: u16, message: str) -> str {
     let body = "[{\"error\":{\"code\":${status},\"message\":\"${message}\"}}]"
     "HTTP/1.1 ${status} No\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
 }
 
-priv fn google_json(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}" }
+fn google_json(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}" }
 
 priv fn google_request(model: str) -> inference.StepRequest {
     inference.StepRequest { model: model.clone(), base_url: .Some("/v1beta"), turn_id: "t", api_key: .Some(" k "), system_prompt: "Be kind.", messages: [a_message(.User, .Text { text: "Go" })] }
@@ -208,7 +208,7 @@ priv fn stall(listener: std.os.Fd, begin: str) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn cancel_after(token: std.tasks.CancelToken, ms: i64) needs { std.tasks.Tasks } {
+fn cancel_after(token: std.tasks.CancelToken, ms: i64) needs { std.tasks.Tasks } {
     std.tasks.sleep(std.time.millis(ms)) ?? ()
     token.cancel()
 }

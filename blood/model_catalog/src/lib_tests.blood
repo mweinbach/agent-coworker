@@ -1,0 +1,293 @@
+namespace model_catalog
+
+priv fn json(text: str) -> std.json.Value fails { std.json.Bad } { std.json.Value.parse(text)? }
+
+/// A provider without a file of its own, so that these tests don't change with the files.
+priv fn plain_provider(id: protocol.ProviderId) -> Provider fails { wire.Invalid, std.json.Bad } {
+    Provider { spec: config_core.ProviderSpecs.bundled()?.of(id).to_owned(), models: [] }
+}
+
+priv fn ids(models: [config.CachedModel]) -> Vec<str> { [m.id.clone() for m in models] }
+
+priv fn efforts(m: config.CachedModel) -> Vec<str> { if m.reasoning is .Some(r) { r.available_efforts.clone() ?? [] } else { [] } }
+
+test "a list is asked for at the right address" {
+    let google = plain_provider(.Google)?
+    assert google.list_url(.None) == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+    assert google.list_url(.Some("a b&c")) == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&pageToken=a+b%26c"
+    let claude = plain_provider(.Anthropic)?
+    for (own, url) in [
+        (" https://a.example/ ", "https://a.example/v1/models?limit=100&after_id=x"), ("https://a.example/v1", "https://a.example/v1/models?limit=100&after_id=x"),
+        ("https://a.example/v1/models/", "https://a.example/v1/models?limit=100&after_id=x"), ("  ", "https://api.anthropic.com/v1/models?limit=100&after_id=x"),
+    ] {
+        claude.own_url = .Some(own.clone())
+        assert claude.list_url(.Some("x")) == url
+    }
+    let openai = plain_provider(.Openai)?
+    assert openai.list_url(.Some("x")) == "https://api.openai.com/v1/models"
+    openai.own_url = .Some("https://a.example/custom/")
+    assert openai.list_url(.None) == "https://a.example/custom/models"
+}
+
+test "every address of AWS's can go on" {
+    assert BedrockList.Models.path(.None) == "/foundation-models"
+    assert BedrockList.Models.path(.Some("a b")) == "/foundation-models?nextToken=a+b"
+    assert BedrockList.OwnProfiles.path(.Some("a/b")) == "/inference-profiles?maxResults=1000&type=APPLICATION&nextToken=a%2Fb"
+}
+
+test "a list goes on while there is more" {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let (google, claude, openai) = (plain_provider(.Google)?, plain_provider(.Anthropic)?, plain_provider(.Openai)?)
+    assert google.read_page(json(r#"{"models": [], "nextPageToken": "2"}"#)?, catalog, .None).next == .Some("2")
+    assert google.read_page(json(r#"{"models": [], "nextPageToken": "2"}"#)?, catalog, .Some("2")).next == .None
+    assert google.read_page(json(r#"{"models": [], "nextPageToken": ""}"#)?, catalog, .None).next == .None
+    assert claude.read_page(json(r#"{"data": [], "has_more": true, "last_id": "c"}"#)?, catalog, .None).next == .Some("c")
+    assert claude.read_page(json(r#"{"data": [], "has_more": false, "last_id": "c"}"#)?, catalog, .None).next == .None
+    assert openai.read_page(json(r#"{"data": [], "has_more": true, "last_id": "c"}"#)?, catalog, .None).next == .None
+    assert codex_page(json(r#"{"data": [], "nextCursor": "c"}"#)?, .None).next == .Some("c")
+    assert codex_page(json(r#"{"data": [], "nextCursor": "c"}"#)?, .Some("c")).next == .None
+}
+
+test "nonsense in a list is skipped" {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    for p in [plain_provider(.Google)?, plain_provider(.Anthropic)?, plain_provider(.Openai)?] {
+        for text in ["null", "3", "\"x\"", "[]", "[1, null, []]", "{}", r#"{"data": {"id": "gpt-5"}}"#, r#"{"data": [{}, {"id": 3}, {"id": " "}, {"name": null}]}"#] {
+            assert p.read_page(json(text)?, catalog, .None).models.is_empty()
+        }
+    }
+    assert lmstudio_models(.Some(json("[{\"id\": 1}]")?), .Some(json("{\"models\": 1}")?)).is_empty()
+    assert antigravity_models(.Null, .Null).is_empty()
+    let b = BedrockModels {}
+    for l in BEDROCK_LISTS { assert b.add(l, json(r#"{"modelSummaries": [1, {}], "inferenceProfileSummaries": {}}"#)?) == .None }
+    assert b.all().is_empty()
+}
+
+test "what Anthropic says about a new Claude counts" {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let p = plain_provider(.Anthropic)?
+    let answer = json(r#"
+{"data": [
+  {"id": "claude-novel-9", "display_name": "Claude Novel 9", "capabilities": {"image_input": {"supported": false},
+    "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": false}, "high": {"supported": true}, "max": {"supported": true}, "xhigh": {"supported": false}},
+    "thinking": {"supported": true, "types": {"adaptive": {"supported": true}, "disabled": {"supported": true}}}}},
+  {"id": "claude-novel-8", "capabilities": {"effort": {"supported": false}, "thinking": {"supported": true, "types": {"disabled": {"supported": false}}}}},
+  {"id": "claude-novel-7", "capabilities": {"thinking": {"supported": false}}},
+  {"id": "claude-opus-9"}
+]}"#)?
+    let found = p.read_page(answer, catalog, .None).models
+    assert ids(found) == ["claude-novel-9", "claude-novel-8", "claude-novel-7", "claude-opus-9"]
+    assert efforts(found[0]) == ["none", "low", "high", "max"]
+    assert found[0].supports_image_input == .Some(false)
+    assert found[0].display_name == "Claude Novel 9"
+    assert efforts(found[1]) == ["low", "medium", "high"]
+    assert found[1].supports_image_input == .Some(true)
+    assert found[1].display_name == "Claude Novel 8"
+    assert efforts(found[2]).is_empty()
+    // It says nothing, so its version does.
+    assert efforts(found[3]) == efforts_by_version("claude-opus-9")
+    assert !efforts(found[3]).is_empty()
+}
+
+test "models that can't chat stay out" {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let answer = json(r#"{"data": [{"id": "gpt-9-realtime"}, {"id": "gpt-9"}, {"id": "gpt-9-audio"}, {"id": "sora-3"}]}"#)?
+    assert ids(plain_provider(.Openai)?.read_page(answer, catalog, .None).models) == ["gpt-9"]
+}
+
+test "LM Studio only has language models" {
+    let native = json(r#"
+{"models": [{"key": "b", "type": "llm", "loaded_instances": [{}], "capabilities": {"vision": true}}, {"key": "c", "type": "decision"}, {"key": "d", "type": "embedding"}, {"key": "a", "type": "llm"}]}"#)?
+    let plain = json(r#"{"data": [{"id": "a"}, {"id": "a"}, {"id": "b"}, {"id": "c"}, {"id": "new"}]}"#)?
+    let both = lmstudio_models(.Some(plain.clone()), .Some(native.clone()))
+    assert ids(both) == ["a", "b", "new"]
+    assert [m.is_default == .Some(true) for m in both] == [false, true, false]
+    assert both[1].supports_image_input == .Some(true)
+    assert ids(lmstudio_models(.None, .Some(native.clone()))) == ["a", "b"]
+    assert ids(lmstudio_models(.Some(plain), .None)) == ["a", "b", "c", "new"]
+    assert lmstudio_models(.None, .None).is_empty()
+}
+
+test "the app can read every effort" {
+    let cached = config.CachedReasoning { default_effort: .Some("ultra"), available_efforts: .Some(["low", "ultra", "max", "low"]) }
+    let shown = shown_reasoning(.Some(cached))
+    assert interop.json_of<Option<protocol.ModelReasoning>>(shown).encode() == r#"{"defaultEffort":"low","availableEfforts":["low","max"]}"#
+    assert shown_reasoning(.Some(config.CachedReasoning { default_effort: .Some("ultra") })) is .None
+    assert shown_reasoning(.None) is .None
+}
+
+priv const USUAL: str = "https://g.example/v1beta"
+
+test "Google's facts are kept, replaced and forgotten" {
+    let f = GoogleFacts {}
+    assert f.learn(USUAL, .None, "models/Gemini-9", .Some(["low", "high"]), 1_000)
+    assert !f.learn(USUAL, .Some(" "), "gemini-9", .Some(["low", "high"]), 2_000)
+    // Another address is another server.
+    assert f.of(USUAL, .Some("https://other.example"), "gemini-9", 2_000) == Learned {}
+    assert f.of(USUAL, .Some("HTTPS://G.example/v1beta/"), "gemini-9", 2_000).levels == .Some(["low", "high"])
+
+    assert f.refuse(USUAL, .None, "gemini-9", ["high", "system_input"])
+    assert !f.refuse(USUAL, .None, "gemini-9", ["high"])
+    let learned = f.of(USUAL, .None, "gemini-9", 2_000)
+    assert learned.notes(Map.new()) == inference.ModelNotes { efforts: .Some(["low", "high"]), refused: ["high", "system_input"] }
+
+    // It comes back from the file as it was.
+    assert GoogleFacts.parse(f.text(2_000)).of(USUAL, .None, "gemini-9", 2_000) == learned
+    // The levels expire, and then so does their entry in the file.
+    let later = 2_000 + 7 * 24 * 3_600_000
+    assert f.of(USUAL, .None, "gemini-9", later) == Learned { refused: ["high", "system_input"] }
+    assert !f.text(later).contains("supported")
+
+    assert f.learn(USUAL, .None, "gemini-9", .Some([]), later)
+    assert f.of(USUAL, .None, "gemini-9", later) == Learned { levels: .Some([]) }
+    assert f.learn(USUAL, .None, "gemini-9", .None, later)
+    assert f.of(USUAL, .None, "gemini-9", later) == Learned { is_missing: true }
+    assert f.of(USUAL, .None, "gemini-9", later + 3_600_000) == Learned {}
+}
+
+test "a broken file of facts counts as none" {
+    for text in ["", "{", "[]", r#"{"version": 2, "entries": {}}"#, r#"{"version": 1, "entries": 3, "rejected_levels": [1]}"#, r#"{"version": 1, "entries": {"https://g.example/v1beta\ngemini-9": {"status": "odd", "checked_at_ms": 1, "expires_at_ms": 9000000000000}}}"#] {
+        assert GoogleFacts.parse(text).of(USUAL, .None, "gemini-9", 1) == Learned {}
+    }
+}
+
+test "what Google's list said reaches a step" {
+    let options: Map<str, std.json.Value> = Map.new()
+    keep_listed_levels(json(r#"{"capabilities": {"thinking": false}}"#)?, mut options)
+    assert Learned {}.notes(options).efforts == .Some([])
+    let named: Map<str, std.json.Value> = Map.new()
+    keep_listed_levels(json(r#"{"thinkingLevels": ["HIGH", "low"]}"#)?, mut named)
+    assert Learned {}.notes(named).efforts == .Some(["low", "high"])
+    assert Learned { levels: .Some(["minimal"]) }.notes(named).efforts == .Some(["minimal"])
+    let nothing: Map<str, std.json.Value> = Map.new()
+    keep_listed_levels(json(r#"{"thinking": true}"#)?, mut nothing)
+    assert Learned {}.notes(nothing).efforts == .None
+}
+
+test "Google is asked about models whose levels are guessed" {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let p = plain_provider(.Google)?
+    p.own_url = .Some(USUAL)
+    p.now_ms = 1_000
+    let list: Vec<config.CachedModel> = [
+        config.CachedModel { id: "gemini-77-guessed", display_name: "A" }, config.CachedModel { id: "gemini-3.1-pro-preview", display_name: "B" }, config.CachedModel { id: "gemini-77-off", display_name: "C" },
+        config.CachedModel { id: "gemini-77-known", display_name: "D" }, config.CachedModel { id: "gemini-77-refused", display_name: "E" }, config.CachedModel { id: "gemini-77-gone", display_name: "F" },
+    ]
+    let _ = p.facts.learn(USUAL, .None, "gemini-77-known", .Some(["low"]), 500)
+    let _ = p.facts.learn(USUAL, .None, "gemini-77-gone", .None, 500)
+    let _ = p.facts.refuse(USUAL, .None, "gemini-3.1-pro-preview", ["high"])
+    let entry = p.discovered(list, catalog)
+    for m in mut entry.models { if m.id == "gemini-77-off" { m.enabled = .Some(false) } }
+    let asked = p.models_to_probe(entry, false)
+    asked.sort()
+    assert asked == ["gemini-3.1-pro-preview", "gemini-77-guessed", "gemini-77-refused"]
+    let again = p.models_to_probe(entry, true)
+    again.sort()
+    assert again == ["gemini-3.1-pro-preview", "gemini-77-gone", "gemini-77-guessed", "gemini-77-known", "gemini-77-refused"]
+    assert plain_provider(.Openai)?.models_to_probe(entry, true).is_empty()
+}
+
+priv fn cache_of(models: Vec<str>) -> config.DiscoveryCache fails { wire.Invalid } {
+    let list = loose.list([loose.object([("id", loose.text(m)), ("displayName", loose.text(m))]) for m in models])
+    let version = std.json.Value.from_u64(1)
+    wire.decode<config.DiscoveryCache>(loose.object([
+        ("version", version), ("provider", loose.text("openai")), ("source", loose.text("api")), ("updatedAt", loose.text("2026-01-01T00:00:00.000Z")), ("models", list),
+    ]))?
+}
+
+/// A plan in few words.
+priv fn said(plan: Plan) -> str {
+    let .Show { what } = plan else { return "ask" }
+    let list = if what.models is .Some(m) { "${m.len()}" } else { "bundled" }
+    let state = match what.state {
+        .Some(.Ready) => "ready"
+        .Some(.Empty) => "empty"
+        .Some(.Unreachable) => "unreachable"
+        .None => "-"
+    }
+    "${list} ${state} ${what.message ?? "-"}"
+}
+
+test "a provider is only asked if that makes sense" {
+    let cached = cache_of(["a", "b"])?
+    let nothing = Situation {}
+    let old = Situation { cached: .Some(cached.clone()) }
+    let fresh = Situation { cached: .Some(cached.clone()), is_fresh: true }
+    let none_left = Situation { cached: .Some(cache_of([])?), is_fresh: true }
+    let openai = plain_provider(.Openai)?
+    let off = "Using cached model catalog from 2026-01-01T00:00:00.000Z."
+    assert said(openai.plan(nothing)) == "bundled - -"
+    assert said(openai.plan(Situation { can_ask: true })) == "bundled - -"
+    assert said(openai.plan(Situation { can_ask: true, refresh: true })) == "ask"
+    assert said(openai.plan(Situation { refresh: true })) == "bundled - -"
+    assert said(openai.plan(fresh)) == "2 ready -"
+    assert said(openai.plan(none_left)) == "0 empty -"
+    assert said(openai.plan(old)) == "2 unreachable OpenAI API key unavailable. ${off}"
+    assert said(openai.plan(Situation { cached: .Some(cached.clone()), is_fresh: true, refresh: true })) == "2 unreachable OpenAI API key unavailable. ${off}"
+    assert said(openai.plan(Situation { cached: .Some(cached.clone()), can_ask: true })) == "ask"
+    assert said(openai.plan(Situation { cached: .Some(cached.clone()), can_ask: true, is_fresh: true })) == "2 ready -"
+    assert said(plain_provider(.CodexCli)?.plan(old)).contains("Codex account unavailable.")
+    let bedrock = plain_provider(.Bedrock)?
+    assert said(bedrock.plan(Situation { can_ask: true })) == "bundled ready -"
+    assert said(bedrock.plan(Situation { cached: .Some(cached.clone()), can_ask: true })) == "2 ready -"
+    assert said(bedrock.plan(Situation { cached: .Some(cached.clone()), can_ask: true, refresh: true })) == "ask"
+    assert said(plain_provider(.Lmstudio)?.plan(fresh)) == "ask"
+    assert said(plain_provider(.ClaudeSdk)?.plan(Situation { cached: .Some(cached), can_ask: true, refresh: true })) == "bundled - -"
+}
+
+/// What is shown after asking, in few words.
+priv fn after(id: protocol.ProviderId, asked: Result<Vec<config.CachedModel>, str>, cached: Option<config.DiscoveryCache>) -> str fails { wire.Invalid, std.json.Bad } {
+    said(.Show { what: plain_provider(id)?.after_asking(asked, cached, "http://lm.example") })
+}
+
+test "what a provider answers decides what is shown" {
+    let cached = cache_of(["a", "b"])?
+    let one: Vec<config.CachedModel> = [config.CachedModel { id: "x", display_name: "x" }]
+    let off = "Using cached model catalog from 2026-01-01T00:00:00.000Z."
+    assert after(.Openai, .Ok(one), .Some(cached.clone()))? == "1 ready -"
+    assert after(.Openai, .Ok([]), .Some(cached.clone()))? == "2 unreachable OpenAI model discovery returned no usable models. ${off}"
+    assert after(.Openai, .Ok([]), .None)? == "0 empty OpenAI model discovery returned no usable models."
+    assert after(.Openai, .Err("It broke."), .Some(cached.clone()))? == "2 unreachable OpenAI model discovery failed: It broke. ${off}"
+    assert after(.Openai, .Err("it broke"), .None)? == "bundled unreachable OpenAI model discovery failed: it broke. Showing bundled model catalog."
+    assert after(.CodexCli, .Ok([]), .None)? == "bundled unreachable Codex model discovery returned no usable models. Showing bundled model catalog."
+    assert after(.Bedrock, .Ok([]), .Some(cached.clone()))? == "0 empty -"
+    assert after(.Lmstudio, .Ok([]), .Some(cached.clone()))? == "0 empty LM Studio server at http://lm.example is reachable, but no LLMs are available."
+    assert after(.Lmstudio, .Err("LM Studio is off."), .None)? == "0 unreachable LM Studio is off."
+}
+
+priv fn some_models(names: Vec<str>) -> Vec<config.CachedModel> { [config.CachedModel { id: n.clone(), display_name: n.clone() } for n in names] }
+
+test "the whole catalog has a default for each provider" {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let openai = plain_provider(.Openai)?.discovered(some_models(["gpt-b", "gpt-a"]), catalog)
+    let google = plain_provider(.Google)?.discovered(some_models(["gemini-88-eap", "gemini-88"]), catalog)
+    for m in mut openai.models { if m.id == "gpt-b" { m.enabled = .Some(false) } }
+    let whole = whole_catalog([openai, google], [.Openai])
+    assert [e.id for e in whole.all] == [protocol.ProviderId.Google, .Openai]
+    assert whole.connected == ["openai"]
+    assert whole.default.lookup("google") == .Some("gemini-88")
+    assert whole.default.lookup("openai") == .Some("gpt-a")
+
+    // The workspace's model counts if the user can pick it.
+    prefer_model(mut whole, .Google, "gemini-88-eap")
+    prefer_model(mut whole, .Openai, "gpt-b")
+    prefer_model(mut whole, .Openai, "gone")
+    assert whole.default.lookup("google") == .Some("gemini-88-eap")
+    assert whole.all[0].default_model == "gemini-88-eap"
+    assert whole.default.lookup("openai") == .Some("gpt-a")
+}
+
+test "a saved list does not keep what no longer holds" {
+    let catalog = config_core.ModelsDevSnapshot.bundled()?
+    let p = plain_provider(.Google)?
+    let list = some_models(["gemini-88"])
+    list[0].runtime_options = .Some(found_through("models-api"))
+    if list[0].runtime_options is .Some(options) {
+        let stale = options.clone()
+        stale.insert("reasoningSupported", loose.flag(true))
+        list[0].runtime_options = .Some(stale)
+    }
+    // It was once known to think without levels. Now it has some.
+    let options = p.discovered(list, catalog).models[0].runtime_options ?? Map.new()
+    assert !options.contains("reasoningSupported")
+    assert options.contains("reasoningSource")
+}

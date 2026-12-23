@@ -3645,3 +3645,6 @@ mod google_catalog_tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod blood_interop_tests;

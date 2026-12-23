@@ -27,7 +27,7 @@ priv struct World {
 }
 
 /// A proxy that isn't there. Requests with TLS can't get past it, so a mistake never reaches AWS.
-priv fn no_internet() -> model_http.ProxySettings {
+fn no_internet() -> model_http.ProxySettings {
     let env: Option<std.sys.EnvMap> = try std.sys.EnvMap.from_in(.Exact, [("HTTPS_PROXY", "http://127.0.0.1:1")])
     assert env.is_some()
     model_http.ProxySettings.from_env(env ?? std.sys.EnvMap.empty())
@@ -137,7 +137,7 @@ priv fn serve_all(listener: std.os.Fd, answers: Vec<Vec<u8>>, hangs: bool) -> Ve
 }
 
 /// The request up to its `Content-Length`.
-priv fn read_all_of_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+fn read_all_of_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let got = std.bytes.Bytes.new()
     loop {
         let text = std.text.from_utf8_lossy(got.view_of())
@@ -150,7 +150,7 @@ priv fn read_all_of_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
     }
 }
 
-priv fn header_in(request: str, name: str) -> str {
+fn header_in(request: str, name: str) -> str {
     for line in request.split("\r\n") {
         if line == "" { break }
         let colon = line.find(":") ?? line.len()
@@ -166,14 +166,14 @@ priv fn paths(s: Seen) -> Vec<str> {
     out
 }
 
-priv fn answer_of(status: str, body: [u8]) -> Vec<u8> {
+fn answer_of(status: str, body: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str("HTTP/1.1 ${status}\r\nContent-Length: ${body.len}\r\n\r\n")
     out.push_bytes(body)
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn json_answer(text: str) -> Vec<u8> { answer_of("200 OK", std.bytes.of_str(text)) }
+fn json_answer(text: str) -> Vec<u8> { answer_of("200 OK", std.bytes.of_str(text)) }
 
 /// One frame of a stream.
 priv fn frame(headers: Vec<(str, str)>, payload: str) -> Vec<u8> {
@@ -391,7 +391,7 @@ priv fn texts(v: std.json.Value) -> Map<str, str> {
 /// What [[log_in]] finds, in the form of the shared cases.
 priv fn found_by(request: inference.StepRequest, aws: AwsLogin) -> std.json.Value
     needs { std.sys.Host, model_http.Tls, model_http.Connections, std.tasks.Tasks } {
-    let auth = log_in(request, no_internet(), aws, mut aws_auth.CredentialCache.new()) catch { e => return loose.object([("error", loose.text(e.message))]) }
+    let auth = log_in(request, no_internet(), aws, true, mut aws_auth.CredentialCache.new()) catch { e => return loose.object([("error", loose.text(e.message))]) }
     loose.object([
         ("method", loose.text(auth.method_id)), ("source", loose.text(auth.source)), ("region", loose.text(auth.aws_region)),
         ("hasRegion", loose.flag(auth.has_configured_region)), ("hasProfile", loose.flag(auth.has_configured_profile)),
@@ -624,7 +624,7 @@ test "only the services that give a computer its credentials may do without TLS"
 }
 
 /// Whether the program whose id is in the file still runs. It gets two seconds to end.
-priv fn still_runs(path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+fn still_runs(path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
     let id = std.sys.Fs.read_text(path)?.trim()
     for _ in 0..100 {
         let look = std.sys.command("/bin/sh")

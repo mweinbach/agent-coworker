@@ -47,12 +47,16 @@ priv const LOGIN_MS: u64 = aws_auth.PROFILE_RESOLUTION_TIMEOUT_MS
 priv const MOST_FILE: u64 = 1024 * 1024
 priv const MOST_OUTPUT: u64 = 64 * 1024
 
+const NO_AWS_LOGIN: str = "Amazon Bedrock credentials are not configured."
+const LOGIN_NEEDS_ASKING: str = "Amazon Bedrock credentials have to be asked for."
+
 /// Why something didn't work, without anything secret.
 priv struct Problem { why: str }
 
 /// The credentials and region for `request`. They come from its key, or else from `aws`. `found` has those of
-/// earlier steps.
-fn log_in(request: inference.StepRequest, proxies: model_http.ProxySettings, aws: AwsLogin, mut found: aws_auth.CredentialCache) -> aws_auth.BedrockAuthConfig
+/// earlier steps. Without `asks` it fails with [[LOGIN_NEEDS_ASKING]] before it sends a request, runs a command or writes a
+/// file.
+fn log_in(request: inference.StepRequest, proxies: model_http.ProxySettings, aws: AwsLogin, asks: bool, mut found: aws_auth.CredentialCache) -> aws_auth.BedrockAuthConfig
     needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { inference.CallError } {
     let own_region = request.word(.Bedrock, ["region"])
@@ -75,7 +79,7 @@ fn log_in(request: inference.StepRequest, proxies: model_http.ProxySettings, aws
         home_dir: aws.home_dir.clone(), config_ini: config, credentials_ini: credentials, env: aws.env.clone(), saved: aws.saved.clone(),
         configured_profile: profile, now_ms: wall_ms(), mono_ms: mono_ms(),
     })
-    let done = try run_session(mut session, proxies, aws.env, mut found)
+    let done = try run_session(mut session, proxies, aws.env, asks, mut found)
     session.wipe()
     let auth = done?
     if own_region is .Some(r) {
@@ -100,7 +104,7 @@ priv fn not_blank(s: Option<str>) -> Option<str> {
 }
 
 /// Does what `session` asks for until it has credentials.
-priv fn run_session(mut session: aws_auth.ResolveSession, proxies: model_http.ProxySettings, env: Map<str, str>, mut found: aws_auth.CredentialCache) -> aws_auth.BedrockAuthConfig
+priv fn run_session(mut session: aws_auth.ResolveSession, proxies: model_http.ProxySettings, env: Map<str, str>, asks: bool, mut found: aws_auth.CredentialCache) -> aws_auth.BedrockAuthConfig
     needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { inference.CallError } {
     let until = mono_ms() + LOGIN_MS.to_i64()
@@ -110,8 +114,9 @@ priv fn run_session(mut session: aws_auth.ResolveSession, proxies: model_http.Pr
         let left = std.num.max(until - mono_ms(), 0).to_u64()
         match step {
             .Resolved => return session.take_resolved() catch { e => fail unavailable(e.message) }
-            .Unconfigured => fail inference.CallError { message: "Amazon Bedrock credentials are not configured." }
+            .Unconfigured => fail inference.CallError { message: NO_AWS_LOGIN.clone() }
             .Failed => fail unavailable(session.error().message)
+            .NeedsHttp | .NeedsProcess | .NeedsWriteFile if !asks => fail inference.CallError { message: LOGIN_NEEDS_ASKING.clone() }
             _ => if left == 0 { fail unavailable("it took more than ${LOGIN_MS / 1_000} seconds to find them") }
         }
         step = match step {
@@ -170,9 +175,9 @@ priv fn run_session(mut session: aws_auth.ResolveSession, proxies: model_http.Pr
 
 priv fn unavailable(why: str) -> inference.CallError { inference.CallError { message: "Amazon Bedrock credentials are unavailable: ${why}" } }
 
-priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
-priv fn mono_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
+fn mono_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() }
 
 priv fn wipe_text(mut s: Option<str>) {
     let old = std.mem.replace(mut s, .None)

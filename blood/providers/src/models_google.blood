@@ -1,0 +1,82 @@
+/// What we learned about Google's models: for a step before it asks, and for the catalog.
+namespace providers
+
+/// The longest one request for a model's levels may take, and how many models to ask about side by side.
+priv const PROBE_MS: u64 = 5_000
+priv const PROBES_AT_ONCE: u64 = 3
+priv const MOST_FACTS: u64 = 1_024 * 1_024
+
+/// What a step with `model` should know, for `inference.StepRequest.notes`. Only Google's models have any.
+pub fn ModelSources.notes(from: ModelSources, id: protocol.ProviderId, model: str) -> inference.ModelNotes needs { std.sys.Clock, std.sys.Fs } {
+    if id != .Google { return inference.ModelNotes {} }
+    let listed = config.find_discovered_model(from.paths, id, model)
+    let options: Map<str, std.json.Value> = if listed is .Some(m) { m.runtime_options.clone() ?? Map.new() } else { Map.new() }
+    let learned = read_facts(from.paths).of(from.google_url(), from.google_access(config.ConnectionStore.empty()).base_url, model, wall_ms())
+    learned.notes(options)
+}
+
+/// Keeps what a step was refused, from `inference.StepResult.notes`, so that the next one doesn't ask for it again. True if
+/// that is news. Then [[saved_models]] has fewer levels to pick from.
+pub fn ModelSources.keep_notes(from: ModelSources, id: protocol.ProviderId, model: str, notes: inference.ModelNotes) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if id != .Google || notes.refused.is_empty() { return false }
+    let own = from.google_access(config.ConnectionStore.empty()).base_url
+    from.change_facts { mut facts => facts.refuse(from.google_url(), own, model, notes.refused) } ?? false
+}
+
+/// The models in `event` to ask Google about with [[probe_google_models]]. `again` is for a user who wants everything new.
+pub fn google_models_to_probe(from: ModelSources, event: protocol.ProviderCatalogEvent, again: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let p = from.provider(.Google, from.google_access(config.ConnectionStore.empty()), read_facts(from.paths))
+    for entry in event.all { if entry.id == .Google { return p.models_to_probe(entry, again) } }
+    []
+}
+
+/// Asks Google how much these models think and keeps the answers. True if there was news, so the app needs the
+/// catalog of [[saved_models]].
+///
+/// This can take a minute, so run it beside everything else, and not twice at a time for the same models.
+pub fn probe_google_models(from: ModelSources, models: Vec<str>) -> bool
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let access = from.google_access(from.connections())
+    let .Some(key) = access.api_key else { return false }
+    if models.is_empty() { return false }
+    let spec = from.specs.of(.Google).to_owned()
+    let said = std.tasks.for_n_bounded(models.len(), PROBES_AT_ONCE) { i => probe_google(spec, models[i], key, access.base_url, from.proxies, PROBE_MS) }
+    if inference.is_cancelled() { return false }
+    // Without a place to save them, the answers are lost.
+    from.change_facts { mut facts =>
+        let is_news = false
+        for i in 0..models.len() {
+            let levels: Option<Vec<str>> = match said[i] {
+                .Levels { levels } => .Some(levels.clone())
+                .NoModel => .None
+                .Unknown => continue
+            }
+            if facts.learn(from.google_url(), access.base_url, models[i], levels, wall_ms()) { is_news = true }
+        }
+        is_news
+    } ?? false
+}
+
+fn ModelSources.google_access(from: ModelSources, connections: config.ConnectionStore) -> Access { Access.of(from.specs.of(.Google), connections, from.options, from.env, false) }
+
+fn ModelSources.google_url(from: ModelSources) -> str { from.specs.of(.Google).inference_base_url.clone() ?? "" }
+
+/// Rust uses the same file.
+fn facts_path(paths: config.CoworkPaths) -> str { config.join(paths.root, "cache/models/google-reasoning.json") }
+
+fn read_facts(paths: config.CoworkPaths) -> model_catalog.GoogleFacts needs { std.sys.Fs } {
+    let text = config.read_text_bounded(facts_path(paths), MOST_FACTS) catch { std.sys.IoError { .. } => return model_catalog.GoogleFacts.parse("") }
+    model_catalog.GoogleFacts.parse(text)
+}
+
+/// Changes the file, unless `change` says that there is nothing new.
+priv fn ModelSources.change_facts(from: ModelSources, change: |mut model_catalog.GoogleFacts| -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    let path = facts_path(from.paths)
+    let lock = config.FileLock.acquire(path, config.file_lock_root(from.paths.root), config.FileLockOptions {})?
+    defer lock.release()
+    let facts = read_facts(from.paths)
+    if !change(mut facts) { return false }
+    config.ensure_private_dir(config.join(from.paths.root, "cache/models"))?
+    config.write_text_atomic(path, facts.text(wall_ms()), .Some(config.PRIVATE_FILE_MODE))?
+    true
+}

@@ -1,0 +1,146 @@
+/// AWS's lists for Amazon Bedrock. There are several, and what the later ones have only counts if it runs a model of
+/// the first.
+namespace model_catalog
+
+@derive(Copy, Eq)
+pub enum BedrockList {
+    Models,
+    /// AWS's own inference profiles, which send a request to one of several regions.
+    Profiles,
+    /// Those that the user made.
+    OwnProfiles,
+    Deployments,
+    Provisioned,
+    Imported,
+}
+
+/// In the order to ask for them. [[BedrockModels.add]] needs the first one to understand the others.
+pub const BEDROCK_LISTS: [BedrockList; 6] = [.Models, .Profiles, .OwnProfiles, .Deployments, .Provisioned, .Imported]
+
+/// The path and query to ask with. `next` is what [[BedrockModels.add]] gave for the page before.
+pub fn BedrockList.path(l: BedrockList, next: Option<str>) -> str {
+    let out = match l {
+        .Models => "/foundation-models"
+        .Profiles => "/inference-profiles?maxResults=1000"
+        .OwnProfiles => "/inference-profiles?maxResults=1000&type=APPLICATION"
+        .Deployments => "/model-customization/custom-model-deployments?maxResults=1000&statusEquals=Active"
+        .Provisioned => "/provisioned-model-throughputs?maxResults=1000"
+        .Imported => "/imported-models?maxResults=1000"
+    }
+    if next is .Some(token) {
+        // Not every one of them has a query already, so this can't rely on it.
+        out.push(if out.contains("?") { "&" } else { "?" })
+        std.url.push_query(mut out, "nextToken", token)
+    }
+    out
+}
+
+/// What the lists of one account and region had so far.
+pub struct BedrockModels {
+    /// By id.
+    priv found: Map<str, config.CachedModel> = Map.new(),
+    /// The models of the first list by id and by ARN, also those that only run through a profile.
+    priv known: Map<str, config.CachedModel> = Map.new(),
+}
+
+pub fn BedrockModels.new() -> BedrockModels { BedrockModels {} }
+
+/// Takes a page of a list, and gives what to ask for next.
+///
+/// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_Operations_Amazon_Bedrock.html
+pub fn BedrockModels.add(mut b: BedrockModels, l: BedrockList, answer: std.json.Value) -> Option<str> {
+    let entries = match l {
+        .Models | .Imported => "modelSummaries"
+        .Profiles | .OwnProfiles => "inferenceProfileSummaries"
+        .Deployments => "modelDeploymentSummaries"
+        .Provisioned => "provisionedModelSummaries"
+    }
+    for entry in loose.items_of(loose.value_at(answer, entries) ?? .Null) {
+        let found: Option<config.CachedModel> = match l {
+            .Models => b.model_in(entry)
+            .Profiles | .OwnProfiles => b.profile_in(entry, l == .OwnProfiles)
+            .Deployments => named(entry, "customModelDeploymentArn", "customModelDeploymentName")
+            .Provisioned => b.provisioned_in(entry)
+            .Imported => if says_no(entry, "instructSupported") { .None } else { named(entry, "modelArn", "modelName") }
+        }
+        if found is .Some(m) { b.found.insert(m.id.clone(), m.clone()) }
+    }
+    loose.text_at(answer, "nextToken")
+}
+
+/// All of them, by name.
+pub fn BedrockModels.all(b: BedrockModels) -> Vec<config.CachedModel> {
+    let out: Vec<config.CachedModel> = []
+    b.found.for_each { _, m => out.push(m.clone()) }
+    out.sort_by { x, y =>
+        let named = x.display_name.cmp(y.display_name)
+        if named is .Equal { x.id.cmp(y.id) } else { named }
+    }
+    out
+}
+
+/// None if there is no id.
+priv fn named(entry: std.json.Value, id_key: str, name_key: str) -> Option<config.CachedModel> {
+    let id = (loose.text_at(entry, id_key) ?? "").trim()
+    if id == "" { return .None }
+    .Some(config.CachedModel {
+        id: id.clone(), display_name: config_core.non_empty(loose.text_at(entry, name_key) ?? "") ?? id.clone(), knowledge_cutoff: .Some("Unknown"),
+        supports_image_input: .Some(false),
+    })
+}
+
+/// A model of the first list, if a request can name it. `ConverseStream` needs one that writes text piece by piece.
+priv fn BedrockModels.model_in(mut b: BedrockModels, entry: std.json.Value) -> Option<config.CachedModel> {
+    let writes = loose.value_at(entry, "outputModalities") ?? .Null
+    if says_no(entry, "responseStreamingSupported") || (!loose.items_of(writes).is_empty() && !says(writes, "TEXT")) { return .None }
+    let .Some(found) = named(entry, "modelId", "modelName") else { return .None }
+    let m = found.clone()
+    m.supports_image_input = .Some(says(loose.value_at(entry, "inputModalities") ?? .Null, "IMAGE"))
+    m.reasoning = bedrock_reasoning(m.id)
+    b.known.insert(m.id.clone(), m.clone())
+    if config_core.non_empty(loose.text_at(entry, "modelArn") ?? "") is .Some(arn) { b.known.insert(arn, m.clone()) }
+    let runs_as = loose.value_at(entry, "inferenceTypesSupported") ?? .Null
+    if loose.items_of(runs_as).is_empty() || says(runs_as, "ON_DEMAND") { .Some(m) } else { .None }
+}
+
+priv fn BedrockModels.profile_in(b: BedrockModels, entry: std.json.Value, is_own: bool) -> Option<config.CachedModel> {
+    if loose.text_at(entry, "status") != .Some("ACTIVE") { return .None }
+    let runs: Vec<config.CachedModel> = []
+    for m in loose.items_of(loose.value_at(entry, "models") ?? .Null) { if b.by_arn(loose.text_at(m, "modelArn")) is .Some(known) { runs.push(known.clone()) } }
+    if runs.is_empty() { return .None }
+    // The user's own ones only go by their ARN.
+    let by_id = named(entry, "inferenceProfileId", "inferenceProfileName")
+    let .Some(found) = if is_own { config_core.either(named(entry, "inferenceProfileArn", "inferenceProfileName"), by_id) } else { by_id } else { return .None }
+    let m = found.clone()
+    m.supports_image_input = .Some(runs.filter { r => r.supports_image_input == .Some(true) }.len() > 0)
+    if !is_own {
+        m.reasoning = bedrock_reasoning(m.id)
+        for r in runs { if m.reasoning.is_none() { m.reasoning = r.reasoning.clone() } }
+    }
+    // An ARN doesn't tell a step which model it is, so there is no effort to pick for the user's own.
+    .Some(m)
+}
+
+priv fn BedrockModels.provisioned_in(b: BedrockModels, entry: std.json.Value) -> Option<config.CachedModel> {
+    if loose.text_at(entry, "status") != .Some("InService") { return .None }
+    let .Some(runs) = b.by_arn(config_core.either(loose.text_at(entry, "foundationModelArn"), loose.text_at(entry, "modelArn"))) else { return .None }
+    let .Some(found) = named(entry, "provisionedModelArn", "provisionedModelName") else { return .None }
+    let m = found.clone()
+    m.supports_image_input = runs.supports_image_input
+    .Some(m)
+}
+
+/// A model of the first list by its ARN. ARNs differ between regions, but the id at their end doesn't.
+priv fn BedrockModels.by_arn(b: BedrockModels, arn: Option<str>) -> Option<config.CachedModel> {
+    let .Some(text) = arn else { return .None }
+    if b.known.get_cloned(text) is .Some(m) { return .Some(m) }
+    let parts = text.split(":foundation-model/")
+    if parts.len() == 2 { b.known.get_cloned(parts[1]) } else { .None }
+}
+
+priv fn bedrock_reasoning(id: str) -> Option<config.CachedReasoning> {
+    let all = efforts_by_version(id)
+    if all.is_empty() { .None } else { efforts_of(all, usual_claude_effort(all)) }
+}
+
+priv fn says_no(entry: std.json.Value, key: str) -> bool { loose.value_at(entry, key) is .Some(.Bool { value: false }) }

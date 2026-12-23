@@ -1,0 +1,159 @@
+/// The lists of LM Studio and of the programs that we run.
+namespace model_catalog
+
+/// LM Studio's models. `plain` is what `/v1/models` says, and None if the server doesn't have that. `native` is what
+/// `/api/v1/models` says, which knows more about them. Asking for either loads nothing.
+///
+/// https://lmstudio.ai/docs/developer/rest/list
+pub fn lmstudio_models(plain: Option<std.json.Value>, native: Option<std.json.Value>) -> Vec<config.CachedModel> {
+    let known: Map<str, std.json.Value> = Map.new()
+    for entry in entries_in(native ?? .Null) { if loose.text_at(entry, "key") is .Some(key) { known.insert(key, entry.clone()) } }
+    let ids: Vec<str> = []
+    if plain is .Some(list) {
+        for entry in entries_in(list) {
+            let id = (loose.text_at(entry, "id") ?? loose.text_at(entry, "key") ?? "").trim()
+            let is_embedding = std.text.ascii_lower_str(loose.text_at(entry, "type") ?? "") == "embedding"
+            if id != "" && !is_embedding && !is_not_for_chat(id) && !ids.contains(id) { ids.push(id.clone()) }
+        }
+    } else {
+        known.for_each { key, _ => ids.push(key.clone()) }
+        ids.sort()
+    }
+    // There are also models that only make embeddings or decisions.
+    ids = ids.filter { id => (loose.text_at(known.get_cloned(id) ?? .Null, "type") ?? "llm") == "llm" }
+    let usual = ids.get_cloned(0)
+    for i in 0..ids.len() {
+        let entry = known.get_cloned(ids[i]) ?? .Null
+        if !loose.items_of(loose.value_at(entry, "loaded_instances") ?? .Null).is_empty() {
+            usual = .Some(ids[i].clone())
+            break
+        }
+    }
+    [lmstudio_model(id, known.get_cloned(id) ?? .Null, usual == .Some(id.clone())) for id in ids]
+}
+
+priv fn lmstudio_model(id: str, entry: std.json.Value, is_usual: bool) -> config.CachedModel {
+    let can = loose.value_at(entry, "capabilities") ?? .Null
+    let sees = loose.value_at(entry, "vision") ?? loose.value_at(can, "vision") ?? .Null
+    config.CachedModel {
+        id: id.clone(), display_name: config_core.non_empty(loose.text_at(entry, "display_name") ?? "") ?? id.clone(), description: loose.text_at(entry, "description"),
+        knowledge_cutoff: .Some("Unknown"), supports_image_input: .Some(if sees is .Bool { value } { value } else { false }),
+        is_default: if is_usual { .Some(true) } else { .None }, runtime_options: .Some(found_through("local-http")),
+    }
+}
+
+/// A page of what Codex's app server answers to `model/list`. The fields are those of its `v2/Model.ts`.
+pub fn codex_page(answer: std.json.Value, after: Option<str>) -> Page {
+    let out = Page {}
+    for entry in loose.items_of(loose.value_at(answer, "data") ?? .Null) { if codex_model(entry) is .Some(m) { out.models.push(m.clone()) } }
+    let next = loose.text_at(answer, "nextCursor")
+    if next != after { out.next = next }
+    out
+}
+
+priv fn codex_model(entry: std.json.Value) -> Option<config.CachedModel> {
+    let id = config_core.non_empty(loose.text_at(entry, "model") ?? "") ?? (loose.text_at(entry, "id") ?? "").trim()
+    if id == "" { return .None }
+    let efforts: Vec<str> = []
+    for x in loose.items_of(loose.value_at(entry, "supportedReasoningEfforts") ?? .Null) {
+        if effort_word(loose.text_at(x, "reasoningEffort")) is .Some(word) { efforts.push(word) }
+    }
+    let sees: Option<bool> = .None
+    if loose.value_at(entry, "inputModalities") is .Some(kinds) { sees = .Some(says(kinds, "image")) }
+    .Some(config.CachedModel {
+        id: id.clone(), model: .Some(id.clone()), display_name: config_core.non_empty(loose.text_at(entry, "displayName") ?? "") ?? id.clone(),
+        description: config_core.non_empty(loose.text_at(entry, "description") ?? ""), supports_image_input: sees,
+        is_default: if loose.value_at(entry, "isDefault") is .Some(.Bool { value: true }) { .Some(true) } else { .None },
+        reasoning: efforts_of(efforts, effort_word(loose.text_at(entry, "defaultReasoningEffort"))),
+    })
+}
+
+fn effort_word(raw: Option<str>) -> Option<str> {
+    let word = std.text.ascii_lower_str((raw ?? "").trim())
+    if config_core.is_reasoning_effort(word) { .Some(word) } else { .None }
+}
+
+/// Whether a list of words has `word`, in upper or lower case.
+fn says(list: std.json.Value, word: str) -> bool {
+    for x in loose.items_of(list) { if std.text.eq_ignore_ascii_case(x.as_str() ?? "", word) { return true } }
+    false
+}
+
+priv struct Choice { id: str, name: Option<str>, description: Option<str> }
+
+/// The models that Antigravity offers in a new session. `hello` is its answer to `initialize` and `session` the one to
+/// `session/new`.
+///
+/// It lists a model once for each effort, such as `gemini-4-neon-low`. Its settings have the model without one, and
+/// the efforts of the model in use.
+pub fn antigravity_models(hello: std.json.Value, session: std.json.Value) -> Vec<config.CachedModel> {
+    let can = loose.value_at(loose.value_at(hello, "agentCapabilities") ?? .Null, "promptCapabilities") ?? .Null
+    let sees: Option<bool> = if loose.value_at(can, "image") is .Some(.Bool { value }) { .Some(value) } else { .None }
+    let models = loose.value_at(session, "models") ?? .Null
+    let in_use = config_core.non_empty(loose.text_at(models, "currentModelId") ?? loose.text_at(session, "currentModelId") ?? "") ?? ""
+    let each = choices_in(models, "availableModels")
+    for c in choices_in(session, "availableModels") { each.push(c.clone()) }
+    let settings = loose.value_at(session, "configOptions") ?? .Null
+    let model_setting = setting(settings, "model")
+    let effort_setting = setting(settings, "thought_level")
+    let effort = effort_word(loose.text_at(effort_setting, "currentValue"))
+    let efforts = [c.id.clone() for c in choices_in(effort_setting, "options")]
+    if effort is .Some(word) { efforts.push(word.clone()) }
+
+    let offered = choices_in(model_setting, "options")
+    let picked = config_core.non_empty(loose.text_at(model_setting, "currentValue") ?? "")
+    if offered.is_empty() {
+        // Without settings, each effort is a model of its own.
+        offered = std.mem.take(mut each)
+        picked = .Some(in_use.clone())
+    }
+    let out: Vec<config.CachedModel> = []
+    let seen: Set<str> = Set.new()
+    for c in offered {
+        if !seen.insert(c.id.clone()) { continue }
+        let is_picked = picked == .Some(c.id.clone())
+        let own = if is_picked { efforts.clone() } else { [] }
+        for other in each { if effort_after(other.id, c.id) is .Some(word) { own.push(word) } }
+        let usual = config_core.either(if is_picked { effort.clone() } else { .None }, effort_after(in_use, c.id))
+        out.push(config.CachedModel {
+            id: c.id.clone(), display_name: c.name.clone() ?? c.id.clone(), description: c.description.clone(), supports_image_input: sees,
+            is_default: if is_picked || (picked.is_none() && (in_use == c.id || effort_after(in_use, c.id).is_some())) { .Some(true) } else { .None },
+            reasoning: antigravity_reasoning(own, usual), runtime_options: .Some(found_through("antigravity-acp")),
+        })
+    }
+    out
+}
+
+priv fn antigravity_reasoning(words: Vec<str>, usual: Option<str>) -> Option<config.CachedReasoning> {
+    let said = [effort_word(.Some(w.clone())) ?? "" for w in words]
+    let all = [e.clone() for e in config_core.REASONING_EFFORTS if said.contains(e)]
+    if all.is_empty() { return .None }
+    let best = usual.clone() ?? ""
+    for word in ["high", "medium"] { if !all.contains(best) { best = word.clone() } }
+    efforts_of(all, if all.contains(best) { .Some(best) } else { .None })
+}
+
+/// The effort in `id` if it's the model `base` with one.
+priv fn effort_after(id: str, base: str) -> Option<str> { if id.starts_with("${base}-") { effort_word(.Some(id[base.len() + 1..].clone())) } else { .None } }
+
+/// The setting of this category, or else the one with this id.
+priv fn setting(settings: std.json.Value, name: str) -> std.json.Value {
+    for key in ["category", "id"] { for s in loose.items_of(settings) { if loose.text_at(s, key) == .Some(name.clone()) { return s.clone() } } }
+    .Null
+}
+
+/// What the list at `key` offers. It may be in groups.
+priv fn choices_in(from: std.json.Value, key: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for x in loose.items_of(loose.value_at(from, key) ?? .Null) {
+        if loose.value_at(x, "options").is_some() {
+            for c in choices_in(x, "options") { out.push(c.clone()) }
+            continue
+        }
+        let id = (loose.text_at(x, "value") ?? loose.text_at(x, "modelId") ?? loose.text_at(x, "id") ?? "").trim()
+        if id == "" { continue }
+        let name = loose.text_at(x, "name") ?? loose.text_at(x, "displayName") ?? ""
+        out.push(Choice { id: id.clone(), name: config_core.non_empty(name), description: config_core.non_empty(loose.text_at(x, "description") ?? "") })
+    }
+    out
+}

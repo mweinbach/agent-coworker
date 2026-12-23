@@ -18,6 +18,7 @@ Workspace {
         "openai_responses",
         "bedrock_converse",
         "google_interactions",
+        "model_catalog",
         "model_http",
         "agent_program",
         "agent_releases",

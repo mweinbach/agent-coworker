@@ -1,0 +1,190 @@
+/// Puts together what the user sees of a provider.
+namespace model_catalog
+
+/// The models that we know without asking the provider. Of those that only models.dev has it's the newest ones, see
+/// `config.default_enabled_model_ids`.
+pub fn Provider.bundled(p: Provider, catalog: config_core.ModelsDevSnapshot) -> protocol.CatalogProvider {
+    let shown = config.default_enabled_model_ids(p.models.view_of())
+    let out = p.entry([p.bundled_model(m, catalog) for m in p.models if shown.contains(m.id)])
+    if p.usual_model() is .Some(id) { if shown.contains(id) { out.default_model = id } }
+    out
+}
+
+/// The provider with these models. The first one is the default.
+priv fn Provider.entry(p: Provider, models: Vec<protocol.CatalogModel>) -> protocol.CatalogProvider {
+    protocol.CatalogProvider {
+        id: p.spec.id, name: p.spec.display_name.clone(), default_model: if models.is_empty() { "" } else { models[0].id.clone() }, models: models.clone(),
+        state: .None, message: .None,
+    }
+}
+
+priv fn Provider.bundled_model(p: Provider, m: config.SupportedModel, catalog: config_core.ModelsDevSnapshot) -> protocol.CatalogModel {
+    let options: Map<str, std.json.Value> = Map.new()
+    let reasoning = if p.spec.id == .Google { gemini_reasoning(p, m.id, catalog, mut options) } else { known_efforts(p.spec, m, catalog) }
+    catalog_model(m.id, m.display_name, m.knowledge_cutoff, m.supports_image_input, reasoning, options)
+}
+
+priv fn catalog_model(id: str, name: str, cutoff: str, sees: bool, reasoning: Option<config.CachedReasoning>, options: Map<str, std.json.Value>) -> protocol.CatalogModel {
+    protocol.CatalogModel {
+        id: id.clone(), model: .None, display_name: name.clone(), description: .None, knowledge_cutoff: cutoff.clone(), supports_image_input: sees,
+        reasoning: shown_reasoning(reasoning), runtime_options: if options.is_empty() { .None } else { .Some(options.clone()) }, runtime_overrides: .None, enabled: .None,
+    }
+}
+
+/// The models that the provider said it has. What our own files say about one counts for more.
+pub fn Provider.discovered(p: Provider, list: Vec<config.CachedModel>, catalog: config_core.ModelsDevSnapshot) -> protocol.CatalogProvider {
+    let models: Vec<protocol.CatalogModel> = []
+    let seen: Set<str> = Set.new()
+    let usual: Option<str> = .None
+    for found in list {
+        let known = config_core.either(p.model(found.model ?? ""), p.model(found.id))
+        let id = if known is .Some(k) { k.id.clone() } else { found.model.clone() ?? found.id.clone() }
+        // A list from before we left these out may still have them.
+        if p.spec.id == .Google && known.is_none() && is_special_gemini(id) { continue }
+        if found.is_default == .Some(true) && usual.is_none() { usual = .Some(id.clone()) }
+        if seen.insert(id.clone()) { models.push(p.discovered_model(id, found, known, catalog)) }
+    }
+    if usual.is_none() { if p.usual_model() is .Some(own) { if seen.contains(own) { usual = .Some(own) } } }
+    match p.spec.id {
+        // These come in the order that they should have.
+        .Bedrock | .CodexCli | .AntigravityAcp => {}
+        .Google => models.sort_by { a, b => p.compare_gemini((a.id.clone(), a.display_name.clone(), a.description.clone()), (b.id.clone(), b.display_name.clone(), b.description.clone())) }
+        _ => models.sort_by { a, b =>
+            if usual == .Some(a.id.clone()) { return .Less }
+            if usual == .Some(b.id.clone()) { return .Greater }
+            let named = by_letters(a.display_name, b.display_name)
+            if named is .Equal { by_letters(a.id, b.id) } else { named }
+        }
+    }
+    let out = p.entry(models)
+    if usual is .Some(id) { out.default_model = id }
+    out
+}
+
+priv fn Provider.discovered_model(
+    p: Provider, id: str, found: config.CachedModel, known: Option<config.SupportedModel>, catalog: config_core.ModelsDevSnapshot,
+) -> protocol.CatalogModel {
+    let options = found.runtime_options.clone() ?? Map.new()
+    let reasoning: Option<config.CachedReasoning> = if p.spec.id == .Google { gemini_reasoning(p, id, catalog, mut options) } else { found.reasoning.clone() }
+    let name = config_core.non_empty(found.display_name) ?? id.clone()
+    let cutoff = found.knowledge_cutoff.clone() ?? "Unknown"
+    let sees = found.supports_image_input ?? false
+    if known is .Some(k) {
+        if shown_reasoning(reasoning).is_none() && p.spec.id != .Google { reasoning = known_efforts(p.spec, k, catalog) }
+        if config_core.non_empty(found.display_name).is_none() { name = k.display_name.clone() }
+        cutoff = k.knowledge_cutoff.clone()
+        // Antigravity says for itself what its models can look at.
+        if p.spec.id != .AntigravityAcp || found.supports_image_input.is_none() { sees = k.supports_image_input }
+    }
+    let out = catalog_model(id, if p.spec.id == .Google { gemini_name(name) } else { name }, cutoff, sees, reasoning, options)
+    if found.model != .Some(id.clone()) { out.model = found.model.clone() }
+    out.description = found.description.clone()
+    out.runtime_overrides = found.runtime_overrides.clone()
+    out
+}
+
+/// Adds the models that the user typed in, and turns models on and off as the user wants.
+pub fn Provider.with_user_choices(
+    p: Provider, entry: protocol.CatalogProvider, custom: config.CustomModelStore, preferences: config.ModelPreferences, catalog: config_core.ModelsDevSnapshot,
+) -> protocol.CatalogProvider {
+    let out = entry.clone()
+    let own: Vec<config.CustomModel> = if config_core.supports_custom_models(p.spec.id) { custom.providers.get_cloned(p.spec.id.text()) ?? [] } else { [] }
+    for c in own { p.add_custom_model(mut out, c, catalog) }
+    if out.default_model == "" && !out.models.is_empty() { out.default_model = out.models[0].id.clone() }
+    if !config_core.supports_model_preferences(p.spec.id) { return out }
+    let wishes = preferences.providers.get_cloned(p.spec.id.text()) ?? []
+    if config_core.supports_compaction(p.spec.id) { for m in mut out.models { set_compaction(mut m, preferences.compaction(p.spec.id, m.id)) } }
+    p.turn_on_and_off(mut out, [c.id.clone() for c in own], wishes)
+    out
+}
+
+priv fn Provider.add_custom_model(p: Provider, mut entry: protocol.CatalogProvider, c: config.CustomModel, catalog: config_core.ModelsDevSnapshot) {
+    for i in 0..entry.models.len() {
+        if entry.models[i].id != c.id { continue }
+        let options = entry.models[i].runtime_options.clone() ?? Map.new()
+        options.insert("source", loose.text("custom"))
+        entry.models[i].runtime_options = .Some(options)
+        return
+    }
+    let options = found_through("custom")
+    let reasoning: Option<config.CachedReasoning> = match p.spec.id {
+        .Openai => if is_openai_reasoning(c.id) { efforts_of(["none", "minimal", "low", "medium", "high", "xhigh"], .Some("high")) } else { .None }
+        .Anthropic | .Bedrock => claude_reasoning(p.spec, c.id, catalog)
+        .Google => if std.text.ascii_lower_str(c.id.trim()).starts_with("gemini-") { gemini_reasoning(p, c.id, catalog, mut options) } else { .None }
+        _ => .None
+    }
+    let m = catalog_model(c.id, c.display_name ?? c.id, "Unknown", false, reasoning, options)
+    m.description = .Some("Custom model ID")
+    entry.models.push(m)
+}
+
+/// The member of `runtimeOptions` that says that the provider makes room in a full context.
+priv const COMPACTION: str = "compaction"
+
+priv fn set_compaction(mut m: protocol.CatalogModel, how: protocol.ModelCompaction) {
+    let options = m.runtime_options.clone() ?? Map.new()
+    if how == .Auto { options.insert(COMPACTION.clone(), loose.text("auto")) } else { let _ = options.shift_remove(COMPACTION) }
+    m.runtime_options = if options.is_empty() { .None } else { .Some(options) }
+}
+
+/// Models that nobody picked are off if the provider has many. If that would leave none, all are on.
+priv fn Provider.turn_on_and_off(p: Provider, mut entry: protocol.CatalogProvider, custom: Vec<str>, wishes: Vec<config.ModelPreference>) {
+    let picked = config.default_enabled_model_ids(p.models.view_of())
+    // These programs only list what the user's plan has.
+    let all_count = p.spec.id is .CodexCli | .AntigravityAcp
+    let hosts_many = p.spec.transport == .ChatCompletions && p.spec.discovery == .Api
+    let on = [m.id.clone() for m in entry.models if all_count || picked.contains(m.id) || custom.contains(m.id) || (hosts_many && is_picked_open_model(m.id))]
+    if on.is_empty() { on = [m.id.clone() for m in entry.models] }
+    for m in mut entry.models {
+        let is_on = on.contains(m.id)
+        for w in wishes { if w.id == m.id { is_on = w.enabled ?? is_on } }
+        m.enabled = if is_on { .None } else { .Some(false) }
+    }
+    p.repair_default(mut entry)
+}
+
+/// The default model must be on, unless none is.
+priv fn Provider.repair_default(p: Provider, mut entry: protocol.CatalogProvider) {
+    if is_on_in(entry, entry.default_model) { return }
+    let own = p.usual_model() ?? (if p.models.is_empty() { "" } else { p.models[0].id.clone() })
+    if is_on_in(entry, own) {
+        entry.default_model = own
+        return
+    }
+    let next: Option<str> = .None
+    for m in entry.models {
+        if m.enabled == .Some(false) { continue }
+        if p.spec.id != .Google || !is_early_gemini(m.id, m.display_name, m.description) {
+            entry.default_model = m.id.clone()
+            return
+        }
+        if next.is_none() { next = .Some(m.id.clone()) }
+    }
+    if next is .Some(id) { entry.default_model = id }
+}
+
+priv fn is_on_in(entry: protocol.CatalogProvider, id: str) -> bool {
+    for m in entry.models { if m.id == id { return m.enabled != .Some(false) } }
+    false
+}
+
+/// All providers together, in the order of `protocol.ALL_PROVIDERS`. `connected` has those that are ready to use.
+pub fn whole_catalog(all: Vec<protocol.CatalogProvider>, connected: Vec<protocol.ProviderId>) -> protocol.ProviderCatalogEvent {
+    let sorted = all.clone()
+    sorted.sort_by { a, b => a.id.index().cmp(b.id.index()) }
+    let defaults: Map<str, str> = Map.new()
+    for entry in sorted { defaults.insert(entry.id.text(), entry.default_model.clone()) }
+    protocol.ProviderCatalogEvent {
+        session_id: .None, all: sorted, default: defaults, connected: [p.text() for p in protocol.ALL_PROVIDERS if connected.contains(p)],
+    }
+}
+
+/// Makes the model that a workspace is set to its provider's default, if the user can pick it.
+pub fn prefer_model(mut catalog: protocol.ProviderCatalogEvent, provider: protocol.ProviderId, model: str) {
+    for i in 0..catalog.all.len() {
+        if catalog.all[i].id == provider && is_on_in(catalog.all[i], model) {
+            catalog.all[i].default_model = model.clone()
+            catalog.default.insert(provider.text(), model.clone())
+        }
+    }
+}

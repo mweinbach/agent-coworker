@@ -6,7 +6,7 @@ namespace providers
 pub enum CodexProfile {
     /// Cowork's, in `~/.cowork`. Signing in and out with Cowork only ever changes this one.
     Cowork,
-    /// The user's own, usually `~/.codex`. Only turns use it, if the user has signed in with Codex itself.
+    /// The user's own, usually `~/.codex`. Only turns and the list of models use it, if the user has signed in with Codex itself.
     Own,
 }
 

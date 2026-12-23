@@ -10,9 +10,7 @@ fn anthropic_step(
     needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { inference.CallError } {
     let .Some(key) = key_for(spec, request, "x-api-key")? else { fail no_key(spec) }
-    if anthropic_messages.is_subscription_token(key) {
-        fail inference.CallError { message: "This is the token of a Claude subscription, which Anthropic allows only in its own apps. Use an API key from the Claude Console, or the provider Claude SDK, which uses your sign-in with Claude Code." }
-    }
+    if anthropic_messages.is_subscription_token(key) { fail subscription_refused() }
     let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
     let limits = anthropic_messages.Limits.of(request.model, known)
     let ask = std.sync.Mutex.new(AnthropicAsk { request: request.clone() })
@@ -21,6 +19,10 @@ fn anthropic_step(
     let result = answer?
     result.refused_tools = asked.refused
     result
+}
+
+fn subscription_refused() -> inference.CallError {
+    inference.CallError { message: "This is the token of a Claude subscription, which Anthropic allows only in its own apps. Use an API key from the Claude Console, or the provider Claude SDK, which uses your sign-in with Claude Code." }
 }
 
 /// One try. If the server refuses its own tool search or code execution, this asks again without them.

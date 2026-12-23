@@ -1,0 +1,208 @@
+/// How much Gemini models think. Google's list of models may say it, its answers do, and if nobody asked yet it's
+/// `google_interactions` that knows or guesses.
+namespace model_catalog
+
+/// How long the levels that Google named count: a week.
+priv const LEVELS_TTL_MS: i64 = 604_800_000
+/// And that there is no such model: an hour, because new ones appear.
+priv const NO_MODEL_TTL_MS: i64 = 3_600_000
+
+// The members of a model's `runtimeOptions`. The first two are for clients, and the others keep what Google's list
+// said until the catalog is built again.
+priv const SOURCE: str = "reasoningSource"
+priv const ONLY_THINKS: str = "reasoningSupported"
+priv const LISTED_LEVELS: str = "googleApiThinkingLevels"
+priv const LISTED_THINKING: str = "googleApiThinkingSupported"
+
+priv struct Finding {
+    /// Empty if the model takes none. None if there is no such model.
+    levels: Option<Vec<str>>,
+    checked_at_ms: i64,
+    expires_at_ms: i64,
+}
+
+/// What Google's answers told about its models, at each address. It's the same file as in the Rust build,
+/// `cache/models/google-reasoning.json`.
+pub struct GoogleFacts {
+    /// Both by [[fact_key]].
+    priv findings: Map<str, Finding> = Map.new(),
+    priv refused: Map<str, Vec<str>> = Map.new(),
+}
+
+/// What still counts of it for one model.
+@derive(Eq)
+pub struct Learned {
+    pub levels: Option<Vec<str>> = .None,
+    pub is_missing: bool = false,
+    /// In the words of `inference.ModelNotes.refused`.
+    pub refused: Vec<str> = [],
+}
+
+/// `usual` is Google's address in `config/providers.json`, and `own` the user's.
+priv fn fact_key(usual: str, own: Option<str>, model: str) -> str {
+    let base = (own ?? "").trim()
+    "${std.text.ascii_lower_str(config_core.without_end_slashes(if base == "" { usual.trim() } else { base }))}\n${plain_gemini(model)}"
+}
+
+/// The id without `models/`, in lower case.
+priv fn plain_gemini(model: str) -> str {
+    let id = std.text.ascii_lower_str(model.trim())
+    if id.starts_with("models/") { id[7..].clone() } else { id }
+}
+
+/// Reads the file. What makes no sense is left out.
+pub fn GoogleFacts.parse(text: str) -> GoogleFacts {
+    let out = GoogleFacts {}
+    let file = std.json.Value.parse(text) catch { std.json.Bad { .. } => return out }
+    if loose.count_at(file, "version") != .Some(1) { return out }
+    let findings = config_core.object_of(loose.value_at(file, "entries") ?? .Null) ?? Map.new()
+    findings.for_each { key, entry => if finding_in(entry) is .Some(f) { out.findings.insert(key.clone(), f) } }
+    let refused = config_core.object_of(loose.value_at(file, "rejected_levels") ?? .Null) ?? Map.new()
+    refused.for_each { key, words => out.refused.insert(key.clone(), words_in(words)) }
+    out
+}
+
+priv fn finding_in(entry: std.json.Value) -> Option<Finding> {
+    let levels: Option<Vec<str>> = match loose.string_at(entry, "status") ?? "" {
+        "supported" => .Some(words_in(loose.value_at(entry, "levels") ?? .Null))
+        "no_thinking" => .Some([])
+        "unavailable" => .None
+        _ => return .None
+    }
+    let .Some(checked) = loose.count_at(entry, "checked_at_ms") else { return .None }
+    let .Some(expires) = loose.count_at(entry, "expires_at_ms") else { return .None }
+    if checked > std.i64.MAX.to_u64() || expires > std.i64.MAX.to_u64() { return .None }
+    .Some(Finding { levels, checked_at_ms: checked.to_i64(), expires_at_ms: expires.to_i64() })
+}
+
+priv fn words_in(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in loose.items_of(v) { if x.as_str() is .Some(word) { out.push(word.clone()) } }
+    out
+}
+
+/// The text of the file. Findings that no longer count are left out.
+pub fn GoogleFacts.text(f: GoogleFacts, now_ms: i64) -> str {
+    let findings: Map<str, std.json.Value> = Map.new()
+    f.findings.for_each { key, x =>
+        if x.expires_at_ms > now_ms {
+            let members: Map<str, std.json.Value> = Map.new()
+            if x.levels is .Some(levels) {
+                members.insert("status", loose.text(if levels.is_empty() { "no_thinking" } else { "supported" }))
+                if !levels.is_empty() { members.insert("levels", loose.list([loose.text(l) for l in levels])) }
+            } else { members.insert("status", loose.text("unavailable")) }
+            members.insert("checked_at_ms", std.json.Value.from_i64(x.checked_at_ms))
+            members.insert("expires_at_ms", std.json.Value.from_i64(x.expires_at_ms))
+            findings.insert(key.clone(), config_core.object_value(members))
+        }
+    }
+    let refused: Map<str, std.json.Value> = Map.new()
+    f.refused.for_each { key, words => refused.insert(key.clone(), loose.list([loose.text(w) for w in words])) }
+    config_core.pretty(loose.object([
+        ("version", std.json.Value.from_u64(1)), ("entries", config_core.object_value(findings)), ("rejected_levels", config_core.object_value(refused)),
+    ]))
+}
+
+pub fn GoogleFacts.of(f: GoogleFacts, usual: str, own: Option<str>, model: str, now_ms: i64) -> Learned {
+    let key = fact_key(usual, own, model)
+    let out = Learned { refused: f.refused.get_cloned(key) ?? [] }
+    if f.findings.get_view(key) is .Some(x) {
+        if x.expires_at_ms > now_ms {
+            out.levels = x.levels.clone()
+            out.is_missing = x.levels.is_none()
+        }
+    }
+    out
+}
+
+/// Keeps what Google said when it was asked: the levels, or None if it has no such model. True if that is news.
+///
+/// Levels replace what the model refused, so a mistake about those doesn't last.
+pub fn GoogleFacts.learn(mut f: GoogleFacts, usual: str, own: Option<str>, model: str, levels: Option<Vec<str>>, now_ms: i64) -> bool {
+    let before = f.of(usual, own, model, now_ms)
+    let key = fact_key(usual, own, model)
+    if levels.is_some() { let _ = f.refused.shift_remove(key) }
+    let ttl = if levels.is_some() { LEVELS_TTL_MS } else { NO_MODEL_TTL_MS }
+    f.findings.insert(key, Finding { levels: levels.clone(), checked_at_ms: now_ms, expires_at_ms: now_ms + ttl })
+    f.of(usual, own, model, now_ms) != before
+}
+
+/// Keeps what a step was refused. True if that is news.
+pub fn GoogleFacts.refuse(mut f: GoogleFacts, usual: str, own: Option<str>, model: str, words: Vec<str>) -> bool {
+    let key = fact_key(usual, own, model)
+    let all = f.refused.get_cloned(key) ?? []
+    let before = all.len()
+    for w in words { if !all.contains(w) { all.push(w.clone()) } }
+    let is_news = all.len() > before
+    if is_news { f.refused.insert(key, all) }
+    is_news
+}
+
+/// What a step should know about a model. `options` are the model's `runtimeOptions` in the saved list, which have
+/// what Google's list said.
+pub fn Learned.notes(l: Learned, options: Map<str, std.json.Value>) -> inference.ModelNotes {
+    inference.ModelNotes { efforts: config_core.either(l.levels.clone(), listed_in(options)), refused: l.refused.clone() }
+}
+
+/// Puts what Google's list says about a model's levels into its `runtimeOptions`.
+fn keep_listed_levels(entry: std.json.Value, mut options: Map<str, std.json.Value>) {
+    if google_interactions.listed_levels(entry) is .Some(levels) {
+        if levels.is_empty() { options.insert(LISTED_THINKING.clone(), loose.flag(false)) } else {
+            options.insert(LISTED_LEVELS.clone(), loose.list([loose.text(l) for l in levels]))
+        }
+        return
+    }
+    for from in [entry.clone(), loose.value_at(entry, "capabilities") ?? .Null] {
+        if loose.value_at(from, "thinking") is .Some(.Bool { value }) {
+            options.insert(LISTED_THINKING.clone(), loose.flag(value))
+            return
+        }
+    }
+}
+
+/// The levels that [[keep_listed_levels]] kept.
+priv fn listed_in(options: Map<str, std.json.Value>) -> Option<Vec<str>> {
+    let named = words_in(options.get_cloned(LISTED_LEVELS) ?? .Null)
+    let levels = [l.clone() for l in google_interactions.LEVELS if named.contains(l)]
+    if !levels.is_empty() { return .Some(levels) }
+    if options.get_view(LISTED_THINKING) is .Some(.Bool { value: false }) { .Some([]) } else { .None }
+}
+
+/// The levels to offer for a Gemini model. `options` are its `runtimeOptions`, which then say where they come from.
+fn gemini_reasoning(p: Provider, id: str, catalog: config_core.ModelsDevSnapshot, mut options: Map<str, std.json.Value>) -> Option<config.CachedReasoning> {
+    let learned = p.learned(id)
+    let known: Option<config_core.ModelsDevModel> = if catalog.model(p.spec, plain_gemini(id)) is .Some(m) { .Some(m.to_owned()) } else { .None }
+    let source = if learned.levels.is_some() { "probe" } else if listed_in(options) is .Some(levels) {
+        if levels.is_empty() { "models-api-no-thinking" } else { "models-api-explicit" }
+    } else {
+        match google_interactions.levels_source(id, known) {
+            .TooOld => "legacy-unsupported"
+            .Catalog => "models-dev"
+            .Documentation => "known-table"
+            .Guess => if learned.is_missing { "probe-unavailable" } else { "fallback" }
+        }
+    }
+    options.insert(SOURCE.clone(), loose.text(source))
+    let _ = options.shift_remove(ONLY_THINKS)
+    let levels = google_interactions.thinking_levels(id, known, learned.notes(options))
+    if levels.is_empty() {
+        // The app shows that the model thinks even if there is nothing to pick.
+        if known is .Some(m) { if m.can_reason() { options.insert(ONLY_THINKS.clone(), loose.flag(true)) } }
+        return .None
+    }
+    efforts_of(levels, .Some(google_interactions.usual_level(id, levels)))
+}
+
+/// The models of Google's `entry` in the catalog to ask Google about: those that are on and whose levels are only
+/// guessed, or that refused a level since Google was last asked. `again` adds those that Google was asked about.
+pub fn Provider.models_to_probe(p: Provider, entry: protocol.CatalogProvider, again: bool) -> Vec<str> {
+    if p.spec.id != .Google { return [] }
+    let out: Vec<str> = []
+    for m in entry.models {
+        if m.enabled == .Some(false) || !std.text.ascii_lower_str(m.id).starts_with("gemini-") || !google_interactions.can_probe(m.id) { continue }
+        let source = config_core.text_at(m.runtime_options ?? Map.new(), SOURCE) ?? ""
+        let learned = p.learned(m.id)
+        if source == "fallback" || (learned.levels.is_none() && !learned.refused.is_empty()) || (again && source is "probe" | "probe-unavailable") { out.push(m.id.clone()) }
+    }
+    out
+}

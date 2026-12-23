@@ -1,0 +1,216 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/model_catalog.json` in
+/// `crates/cowork-providers/tests` has the inputs and what Rust makes of them, see
+/// `src/catalog/blood_interop_tests.rs` there. Codex's and Antigravity's models are in files of their own.
+namespace model_catalog
+
+/// When the cases are read. Their facts expire long before or long after it.
+priv const NOW: i64 = 1_800_000_000_000
+
+/// Fails if there are any. `--show-output` shows the first ones.
+priv fn check_none(differences: Vec<str>) needs { std.sys.Stdio } {
+    for i in 0..std.num.min(differences.len(), 4) { std.sys.Stdio.eprintln(differences[i]) }
+    assert differences.len() == 0
+}
+
+struct World { specs: config_core.ProviderSpecs, registry: config.ModelRegistry, catalog: config_core.ModelsDevSnapshot }
+
+fn world() -> World needs { std.sys.Fs } fails { wire.Invalid, std.json.Bad, std.sys.IoError } {
+    let root = if std.sys.Fs.exists("../config/models")? { ".." } else { "../.." }
+    let (specs, catalog) = (config_core.ProviderSpecs.bundled()?, config_core.ModelsDevSnapshot.bundled()?)
+    let registry = config.ModelRegistry.load(root, specs, catalog)
+    World { specs, registry, catalog }
+}
+
+fn World.provider(w: World, c: std.json.Value) -> Provider fails { wire.Invalid } {
+    let p = Provider.of(w.specs, w.registry, wire.decode<protocol.ProviderId>(interop.get(c, "provider"))?)
+    p.now_ms = NOW
+    p
+}
+
+priv fn models_json(models: Vec<config.CachedModel>) -> std.json.Value { loose.list([interop.json_of<config.CachedModel>(m) for m in models]) }
+
+priv fn models_of(c: std.json.Value, key: str) -> Vec<config.CachedModel> fails { wire.Invalid } {
+    [wire.decode<config.CachedModel>(m)? for m in loose.items_of(interop.get(c, key))]
+}
+
+/// Rust also orders the saved list, but only the order of the catalog counts.
+priv fn by_id(models: Vec<config.CachedModel>) -> Vec<config.CachedModel> {
+    let out = models.clone()
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+test "names say the same about models" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "names")? {
+            let (id, name) = (interop.str_in(c, "id"), interop.str_in(c, "name"))
+            let ours = loose.object([
+                ("id", loose.text(id)), ("name", loose.text(name)), ("readable", loose.text(readable_name(id))), ("notForChat", loose.flag(is_not_for_chat(id))),
+                ("special", loose.flag(!is_not_for_chat(id) && is_special_gemini(id))), ("early", loose.flag(is_early_gemini(id, name, .None))),
+                ("gemini", loose.text(gemini_name(name))), ("reasons", loose.flag(is_openai_reasoning(id))), ("picked", loose.flag(is_picked_open_model(id))),
+            ])
+            if interop.difference(id, ours, c) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+test "the providers' lists are read the same" {
+    provide { std.sys.Host } {
+        let w = world()?
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "lists")? {
+            let page = w.provider(c)?.read_page(interop.get(c, "answer"), w.catalog, .None)
+            let (ours, rust) = (by_id(page.models), by_id(models_of(c, "models")?))
+            // Rust only adds this when it builds the catalog.
+            for m in mut ours {
+                let options = m.runtime_options.clone() ?? Map.new()
+                let _ = options.shift_remove("reasoningSupported")
+                m.runtime_options = .Some(options)
+            }
+            if interop.difference(interop.get(c, "answer").encode(), models_json(ours), models_json(rust)) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+test "LM Studio's lists are read the same" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "lmstudio")? {
+            let (plain, native) = (interop.get(c, "plain"), interop.get(c, "native"))
+            let ours = lmstudio_models(if plain.is_object() { .Some(plain) } else { .None }, if native.is_object() { .Some(native) } else { .None })
+            if interop.difference(c.encode(), models_json(ours), interop.get(c, "models")) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+/// What the Rust test's server answers to the path of a request, by path, type and next token.
+priv fn answer_at(answers: std.json.Value, path: str) -> Option<std.json.Value> {
+    let parts = path.split("?")
+    let (kind, next) = ("", "")
+    if parts.len() > 1 {
+        for pair in parts[1].split("&") {
+            if pair.starts_with("type=") { kind = pair[5..].clone() }
+            if pair.starts_with("nextToken=") { next = pair[10..].clone().replace("%2B", "+").replace("%2F", "/").replace("%3D", "=") }
+        }
+    }
+    loose.member(answers, "${parts[0]}|${kind}|${next}")
+}
+
+test "AWS's lists are read the same" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "bedrock")? {
+            let b = BedrockModels {}
+            for l in BEDROCK_LISTS {
+                let next: Option<str> = .None
+                loop {
+                    let .Some(answer) = answer_at(interop.get(c, "answers"), l.path(next)) else { break }
+                    next = b.add(l, answer)
+                    if next.is_none() { break }
+                }
+            }
+            if interop.difference(interop.get(c, "answers").encode(), models_json(b.all()), interop.get(c, "models")) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+test "what Google said gives the same levels" {
+    provide { std.sys.Host } {
+        let w = world()?
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "facts")? {
+            let p = Provider.of(w.specs, w.registry, .Google)
+            p.own_url = .Some(interop.str_in(c, "url"))
+            p.facts = GoogleFacts.parse(interop.get(c, "facts").encode())
+            p.now_ms = NOW
+            let options = config_core.object_of(interop.get(c, "options")) ?? Map.new()
+            let found = shown_reasoning(gemini_reasoning(p, interop.str_in(c, "model"), w.catalog, mut options))
+            let ours = loose.object([
+                ("reasoning", if found is .Some(r) { interop.json_of<protocol.ModelReasoning>(r) } else { .Null }), ("source", options.get_cloned("reasoningSource") ?? .Null),
+            ])
+            let rust = loose.object([("reasoning", interop.get(c, "reasoning")), ("source", interop.get(c, "source"))])
+            if interop.difference(c.encode(), ours, rust) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+test "the catalog without a list is the same" {
+    provide { std.sys.Host } {
+        let w = world()?
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "bundled")? {
+            let ours = interop.json_of<protocol.CatalogProvider>(w.provider(c)?.bundled(w.catalog))
+            if interop.difference("", ours, interop.get(c, "entry")) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+test "the catalog with a list is the same" {
+    provide { std.sys.Host } {
+        let w = world()?
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "discovered")? {
+            let ours = interop.json_of<protocol.CatalogProvider>(w.provider(c)?.discovered(models_of(c, "models")?, w.catalog))
+            if interop.difference(interop.get(c, "models").encode(), ours, interop.get(c, "entry")) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+/// A file with this for the provider.
+priv fn store_of(p: Provider, list: std.json.Value) -> std.json.Value {
+    let version = std.json.Value.from_u64(1)
+    loose.object([("version", version), ("updatedAt", loose.text("x")), ("providers", loose.object([(p.spec.id.text(), list.clone())]))])
+}
+
+test "the user's models and wishes count the same" {
+    provide { std.sys.Host } {
+        let w = world()?
+        let bad: Vec<str> = []
+        for c in interop.cases("model_catalog", "choices")? {
+            let p = w.provider(c)?
+            let custom = wire.decode<config.CustomModelStore>(store_of(p, interop.get(c, "custom")))?
+            let wishes = wire.decode<config.ModelPreferences>(store_of(p, interop.get(c, "wishes")))?
+            let ours = p.with_user_choices(p.discovered(models_of(c, "models")?, w.catalog), custom, wishes, w.catalog)
+            if interop.difference("${interop.get(c, "models").encode()}\n${interop.get(c, "custom").encode()}\n${interop.get(c, "wishes").encode()}", interop.json_of<protocol.CatalogProvider>(ours), interop.get(c, "entry")) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+/// With the efforts as the catalog has them. Rust only adds the usual one to the others there.
+priv fn tidied(m: config.CachedModel) -> config.CachedModel {
+    let out = m.clone()
+    if m.reasoning is .Some(r) { out.reasoning = efforts_of(r.available_efforts ?? [], r.default_effort) }
+    out
+}
+
+test "Codex's models are read the same" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        for c in interop.cases("codex_models", "models")? {
+            let ours = codex_page(loose.object([("data", loose.list([interop.get(c, "entry")]))]), .None).models
+            let rust: Vec<config.CachedModel> = if interop.get(c, "model").is_object() { [wire.decode<config.CachedModel>(interop.get(c, "model"))?] } else { [] }
+            if interop.difference(c.encode(), models_json([tidied(m) for m in ours]), models_json([tidied(m) for m in rust])) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}
+
+test "Antigravity's models are read the same" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        for c in interop.cases("antigravity_acp", "models")? {
+            let ours = models_json(antigravity_models(interop.get(c, "hello"), interop.get(c, "session")))
+            if interop.difference(c.encode(), ours, interop.get(c, "models")) is .Some(d) { bad.push(d) }
+        }
+        check_none(bad)
+    }
+}

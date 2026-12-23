@@ -1,0 +1,254 @@
+/// Which models every provider has, for the app. `model_catalog` reads the lists and builds the catalog. This asks for
+/// them, side by side, and keeps them in `cache/models` for the next time.
+namespace providers
+
+/// What the catalog is made of. The server makes one from its own state and the settings of a workspace.
+pub struct ModelSources {
+    pub paths: config.CoworkPaths,
+    pub specs: config_core.ProviderSpecs,
+    pub registry: config.ModelRegistry,
+    /// The catalog of models.dev that is in use.
+    pub catalog: config_core.ModelsDevSnapshot,
+    pub env: std.sys.EnvMap,
+    /// The user's `providerOptions`. They must be the trusted ones, see [[Access.of]].
+    pub options: Map<str, std.json.Value>,
+    pub proxies: model_http.ProxySettings,
+}
+
+pub struct ModelsQuestion {
+    /// The programs that somebody is signed in with, from `sign_in.Logins.connected`.
+    pub own_logins: Set<protocol.ProviderId> = Set.new(),
+    /// Asks even if the last list is from today.
+    pub refresh: bool = false,
+    /// Asks nobody else. The others are as in [[saved_models]].
+    pub only: Option<protocol.ProviderId> = .None,
+    /// Those that are installed, of [[programs_to_ask]].
+    pub programs: Programs = Programs {},
+    /// How long one provider may take. AWS has six lists, and each may take that long.
+    pub timeout_ms: u64 = 10_000,
+}
+
+/// What is saved about all providers.
+struct SavedModels {
+    connections: config.ConnectionStore,
+    /// None if the files can't be read.
+    custom: Option<config.CustomModelStore>,
+    preferences: Option<config.ModelPreferences>,
+    facts: model_catalog.GoogleFacts,
+    own_logins: Set<protocol.ProviderId>,
+}
+
+/// A provider before anybody is asked.
+struct Outlook {
+    p: model_catalog.Provider,
+    access: Access,
+    /// Tells apart the lists of different servers or logins.
+    scope: Option<str>,
+    cached: Option<config.DiscoveryCache>,
+    is_connected: bool,
+    can_ask: bool,
+}
+
+priv struct Entry { shown: protocol.CatalogProvider, is_connected: bool }
+
+/// The catalog, after asking the providers whose list is old, or all that the user can use if they want new ones. One
+/// that doesn't answer keeps its last list, and says why.
+///
+/// `aws` is the same one as for the steps. It gets the login that is saved now. `sessionId` and the model of the workspace are
+/// up to the caller, see `model_catalog.prefer_model`.
+pub fn read_models(from: ModelSources, question: ModelsQuestion, mut aws: AwsLogin) -> protocol.ProviderCatalogEvent
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } { from.all_entries(question.own_logins, .Some(question.clone()), mut aws) }
+
+/// The catalog from what is saved on this computer. It asks nobody and starts nothing, so it's there at once.
+/// `connected` has the providers that seem ready to use.
+pub fn saved_models(from: ModelSources, own_logins: Set<protocol.ProviderId>, mut aws: AwsLogin) -> protocol.ProviderCatalogEvent
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } { from.all_entries(own_logins, .None, mut aws) }
+
+/// The programs that [[read_models]] would ask. The caller finds the ones that are installed with [[Programs.ready]] and puts
+/// them into `question.programs`.
+pub fn programs_to_ask(from: ModelSources, question: ModelsQuestion) -> Vec<protocol.ProviderId> needs { std.sys.Clock, std.sys.Fs } {
+    let saved = from.saved(question.own_logins)
+    let ids: Vec<protocol.ProviderId> = [.CodexCli, .AntigravityAcp]
+    ids.filter { id =>
+        let o = from.look(saved, id, BedrockLogin.none())
+        (question.only ?? id) == id && o.p.plan(o.situation(question.refresh)) is .Ask
+    }
+}
+
+priv fn ModelSources.all_entries(from: ModelSources, own_logins: Set<protocol.ProviderId>, question: Option<ModelsQuestion>, mut aws: AwsLogin) -> protocol.ProviderCatalogEvent
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } {
+    let saved = from.saved(own_logins)
+    aws.use_saved(saved.connections)
+    let found = std.sync.Mutex.new(std.mem.replace(mut aws.credentials, aws_auth.CredentialCache.new()))
+    let count = protocol.ALL_PROVIDERS.len()
+    // Each mostly waits, so all of them go at once, however few processors there are.
+    let all = std.tasks.for_n_bounded(count, count) { i =>
+        let id = protocol.ALL_PROVIDERS[i]
+        let asks: Option<ModelsQuestion> = if question is .Some(q) && (q.only ?? id) == id { .Some(q.clone()) } else { .None }
+        from.entry(saved, id, asks, aws, found)
+    }
+    aws.credentials = std.sync.Mutex.into_inner(move found)
+    model_catalog.whole_catalog([e.shown.clone() for e in all], [e.shown.id for e in all if e.is_connected])
+}
+
+/// One provider. Without `asks` nobody is asked.
+priv fn ModelSources.entry(
+    from: ModelSources, saved: SavedModels, id: protocol.ProviderId, asks: Option<ModelsQuestion>, aws: AwsLogin, found: std.sync.Mutex<aws_auth.CredentialCache>,
+) -> Entry
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } {
+    let login = if id == .Bedrock { bedrock_login(from.options, from.access(saved, id).base_url, from.proxies, aws, found, asks.is_some()) } else { BedrockLogin.none() }
+    defer login.auth.wipe()
+    let o = from.look(saved, id, login)
+    let what = model_catalog.Shown { models: if o.cached is .Some(c) { .Some(c.models.clone()) } else { .None } }
+    if asks is .Some(q) {
+        what = match o.p.plan(o.situation(q.refresh)) {
+            .Show { what } => what
+            .Ask => from.ask(o, q, login)
+        }
+        // Otherwise it would look as if the user had never set it up.
+        if login.problem is .Some(why) { if q.refresh { what = o.p.after_asking(.Err(why.clone()), .None, "") } }
+    }
+    let shown = o.p.shown(what, from.catalog)
+    if saved.custom is .Some(custom) { if saved.preferences is .Some(preferences) { shown = o.p.with_user_choices(shown, custom, preferences, from.catalog) } }
+    let is_connected = o.is_connected
+    // Nobody signs in to LM Studio, so it counts as soon as it's there.
+    if id == .Lmstudio { is_connected = if asks.is_some() { what.state != .Some(.Unreachable) } else { is_connected || !shown.models.is_empty() } }
+    Entry { shown, is_connected }
+}
+
+priv fn ModelSources.saved(from: ModelSources, own_logins: Set<protocol.ProviderId>) -> SavedModels needs { std.sys.Clock, std.sys.Fs } {
+    SavedModels {
+        connections: from.connections(), custom: try config.read_custom_models(from.paths), preferences: try config.read_model_preferences(from.paths),
+        facts: read_facts(from.paths), own_logins: own_logins.clone(),
+    }
+}
+
+fn ModelSources.connections(from: ModelSources) -> config.ConnectionStore needs { std.sys.Clock, std.sys.Fs } {
+    config.read_connections(from.paths) catch { std.sys.IoError { .. } => config.ConnectionStore.empty() }
+}
+
+priv fn ModelSources.access(from: ModelSources, saved: SavedModels, id: protocol.ProviderId) -> Access {
+    Access.of(from.specs.of(id), saved.connections, from.options, from.env, false)
+}
+
+fn ModelSources.provider(from: ModelSources, id: protocol.ProviderId, access: Access, facts: model_catalog.GoogleFacts) -> model_catalog.Provider needs { std.sys.Clock } {
+    let p = model_catalog.Provider.of(from.specs, from.registry, id)
+    p.own_url = access.base_url.clone()
+    p.facts = facts.clone()
+    p.now_ms = wall_ms()
+    p
+}
+
+/// `login` is only for Bedrock.
+priv fn ModelSources.look(from: ModelSources, saved: SavedModels, id: protocol.ProviderId, login: BedrockLogin) -> Outlook needs { std.sys.Clock, std.sys.Fs } {
+    let access = from.access(saved, id)
+    let has_key = access.api_key.is_some()
+    let is_connected = has_key || saved.own_logins.contains(id)
+    if saved.connections.services.get_view(id.text()) is .Some(s) { if s.mode is .ApiKey | .Oauth { is_connected = true } }
+    let can_ask = has_key
+    let scope: Option<str> = .None
+    match id {
+        .Bedrock => {
+            is_connected = login.is_there
+            can_ask = login.is_known
+            if login.is_known { scope = .Some(bedrock_scope(login.auth)) }
+        }
+        .Lmstudio => scope = .Some(from.lmstudio(saved).cache_scope())
+        .CodexCli => {
+            is_connected = is_connected || (std.sys.Fs.exists(config.join(from.paths.codex_auth, "auth.json")) ?? false)
+            can_ask = is_connected || agent_releases.codex_override(from.env).is_some()
+        }
+        .AntigravityAcp => {
+            is_connected = is_connected || agent_releases.wants_google_cloud(from.env)
+            can_ask = is_connected || agent_releases.antigravity_override(from.env).is_some()
+        }
+        _ => if chat_completions.Quirks.of(id) is .Some(q) { can_ask = has_key || q.key_is_optional }
+    }
+    // A list of nobody in particular could be from another account.
+    let cached: Option<config.DiscoveryCache> = if id == .Bedrock && scope.is_none() { .None } else { config.read_discovery_cache(from.paths, id, scope) }
+    Outlook { p: from.provider(id, access, saved.facts), access, scope, cached, is_connected, can_ask }
+}
+
+priv fn ModelSources.lmstudio(from: ModelSources, saved: SavedModels) -> config.LmStudioEndpoint {
+    config.lmstudio_endpoint(from.env, from.options, saved.connections.api_key(.Lmstudio))
+}
+
+priv fn Outlook.situation(o: Outlook, refresh: bool) -> model_catalog.Situation needs { std.sys.Clock } {
+    let is_fresh = if o.cached is .Some(c) { c.is_fresh(std.sys.Clock.wall()) } else { false }
+    model_catalog.Situation { cached: o.cached.clone(), is_fresh, can_ask: o.can_ask, refresh }
+}
+
+/// Asks, and saves what is worth it.
+priv fn ModelSources.ask(from: ModelSources, o: Outlook, q: ModelsQuestion, login: BedrockLogin) -> model_catalog.Shown
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } {
+    let id = o.p.spec.id
+    let address = config_core.without_end_slashes(o.access.base_url ?? "")
+    // Ours always has it.
+    if id == .Lmstudio && address.ends_with("/v1") { address = address[0..address.len() - 3].clone() }
+    let asked: Result<Vec<config.CachedModel>, inference.CallError> = match id {
+        .Bedrock => try list_bedrock(login.auth, o.access.base_url, from.proxies, q.timeout_ms)
+        .Lmstudio => try list_lmstudio(address, o.p.spec, o.access, from.proxies, q.timeout_ms)
+        .CodexCli => try {
+            let .Some(codex) = q.programs.codex else { fail not_installed(o.p.spec) }
+            in_time(o.p.spec, q.timeout_ms) { try list_codex(codex) }?
+        }
+        .AntigravityAcp => try {
+            let .Some(how) = q.programs.antigravity else { fail not_installed(o.p.spec) }
+            in_time(o.p.spec, q.timeout_ms) { try list_antigravity(how, o.access, from.proxies) }?
+        }
+        _ => try list_models(o.p, o.access, from.catalog, from.proxies, q.timeout_ms)
+    }
+    let is_ok = asked.is_ok()
+    let out = o.p.after_asking(match asked { .Ok(list) => .Ok(list), .Err(e) => .Err(e.message) }, o.cached, address)
+    if !is_ok || out.state == .Some(.Unreachable) { return out }
+    let (source, ttl): (config.DiscoverySource, i64) = match id {
+        // It can change at any moment.
+        .Lmstudio => (.LocalHttp, 0)
+        .CodexCli | .AntigravityAcp => (.AppServer, config.DISCOVERY_TTL_MS)
+        _ => (.Api, config.DISCOVERY_TTL_MS)
+    }
+    // It works without saving it too. What was saved has no repeats.
+    let saved: Option<config.DiscoveryCache> = try config.write_discovery_cache(from.paths, id, o.scope, config.Discovered { source, models: out.models.clone() ?? [] }, ttl)
+    if saved is .Some(c) { out.models = .Some(c.models.clone()) }
+    out
+}
+
+fn not_installed(spec: config_core.ProviderSpec) -> inference.CallError { inference.CallError { message: "${spec.display_name} isn't installed." } }
+
+/// Stops `list` after `ms`, with the program that it started.
+priv fn in_time(spec: config_core.ProviderSpec, ms: u64, list: || -> Result<Vec<config.CachedModel>, inference.CallError>) -> Vec<config.CachedModel>
+    needs { std.tasks.Tasks } fails { inference.CallError } {
+    scope {
+        let both = std.tasks.scope_token()
+        // The work comes first, because without a free thread a fork runs to its end right here.
+        let work = fork { until_done(both, list)? }
+        let alarm = fork {
+            let is_late = !both.wait_timeout(ms * 1_000_000)
+            both.cancel()
+            is_late
+        }
+        let done = work.join()
+        let is_late = alarm.join_ok()
+        match done {
+            .Ok(models) => models
+            .Err(e) => fail if is_late { inference.CallError.timed_out("${spec.display_name} took more than ${ms} ms.") } else { e }
+        }
+    }
+}
+
+/// Runs `list` and stops the alarm.
+priv fn until_done(both: std.tasks.CancelToken, list: || -> Result<Vec<config.CachedModel>, inference.CallError>) -> Vec<config.CachedModel>
+    needs { std.tasks.Tasks } fails { inference.CallError } {
+    defer both.cancel()
+    list()?
+}

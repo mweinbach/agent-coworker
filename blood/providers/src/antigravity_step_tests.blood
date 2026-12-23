@@ -1,7 +1,7 @@
 /// Whole steps with a shell script that plays Antigravity.
 namespace providers
 
-priv fn no_shell() -> bool { std.os.target() is .Windows }
+fn no_shell() -> bool { std.os.target() is .Windows }
 
 /// It answers as `agy` does. `TURN` is what it does for a prompt, and the other capitals are put in by [[Play]].
 /// What it hears goes to the file `heard`.

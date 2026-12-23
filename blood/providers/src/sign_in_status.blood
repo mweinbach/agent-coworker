@@ -40,7 +40,7 @@ pub fn AwsLogin.use_saved(mut aws: AwsLogin, saved: config.ConnectionStore) {
 pub fn find_bedrock_login(proxies: model_http.ProxySettings, mut aws: AwsLogin) -> Option<sign_in.BedrockLogin>
     needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let found = std.mem.replace(mut aws.credentials, aws_auth.CredentialCache.new())
-    let auth = try log_in(inference.StepRequest { model: "", turn_id: "" }, proxies, aws, mut found)
+    let auth = try log_in(inference.StepRequest { model: "", turn_id: "" }, proxies, aws, true, mut found)
     aws.credentials = found
     let own = move auth.ok() ?? { return .None }
     let method_id = own.method_id.clone()

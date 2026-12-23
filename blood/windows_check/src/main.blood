@@ -148,6 +148,7 @@ priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, 
         let _ = providers.refresh_models_dev(config.CoworkPaths.of_home("/nowhere"), env, specs, catalog, model_http.ProxySettings.none())
         check_sign_in(specs, codex, env)
         let _ = providers.probe_google(specs.of(.Google), "m", "k", .None, model_http.ProxySettings.none(), 1_000)
+        check_models(specs, catalog, env)
     }
 }
 
@@ -179,6 +180,25 @@ priv fn check_saving(specs: config_core.ProviderSpecs) needs { std.sys.Clock, st
     let _ = providers.save_credentials(paths, specs, fields, "s")?
     let _ = providers.copy_api_key(paths, .OpencodeZen, .OpencodeGo, "s")?
     let _ = providers.disconnect(paths, specs, .CodexCli, [], .None, "s")?
+}
+
+priv fn check_models(specs: config_core.ProviderSpecs, catalog: config_core.ModelsDevSnapshot, env: std.sys.EnvMap)
+    needs {
+        model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+    } {
+    let from = providers.ModelSources {
+        paths: config.CoworkPaths.of_home("/nowhere"), specs: specs.clone(), registry: config.ModelRegistry.load("/nowhere", specs, catalog), catalog: catalog.clone(), env: env.clone(),
+        options: Map.new(), proxies: model_http.ProxySettings.none(),
+    }
+    let question = providers.ModelsQuestion {}
+    let _ = providers.programs_to_ask(from, question)
+    let aws = providers.AwsLogin.from_env("/nowhere", env)
+    let event = providers.read_models(from, question, mut aws)
+    model_catalog.prefer_model(mut event, .Google, "m")
+    let _ = providers.probe_google_models(from, providers.google_models_to_probe(from, event, true))
+    let _ = from.keep_notes(.Google, "m", from.notes(.Google, "m"))
+    let _ = providers.saved_models(from, Set.new(), mut aws)
+    aws.wipe()
 }
 
 priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {

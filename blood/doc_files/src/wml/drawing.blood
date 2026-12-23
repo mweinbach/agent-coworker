@@ -1,0 +1,257 @@
+/// Pictures, shapes and text boxes. Lengths are in EMU here, 914,400 to the inch.
+namespace doc_files.wml
+
+/// The largest drawing, 22 inches.
+priv const MAX_SIZE: i64 = 20116800
+priv const MAX_GROUPS: u64 = 64
+priv const PICTURES: str = "http://schemas.openxmlformats.org/drawingml/2006/picture"
+priv const SHAPES: str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+priv const GROUPS: str = "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+
+@derive(Eq, Show)
+pub struct Place {
+    /// `page`, `margin`, `column`, `paragraph`, and so on.
+    pub from: str,
+    pub position: Position,
+}
+
+/// Where a drawing is that is not in the line of text.
+@derive(Eq, Show)
+pub struct Anchor {
+    pub horizontal: Place,
+    pub vertical: Place,
+    /// `None`, `Square`, `Tight`, `Through`, or `TopAndBottom`.
+    pub wrap: str = "None"
+    /// `bothSides`, `left`, `right`, or `largest`.
+    pub side: str = "bothSides"
+    pub is_behind: bool = false
+    /// The room to the text.
+    pub distance: Sides = Sides {}
+    /// A drawing with a higher number is on top.
+    pub order: u64 = 0
+    pub is_locked: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Outline { pub color: drawing.Color, pub width: i64 }
+
+@derive(Eq, Show)
+pub struct Shape {
+    pub preset: str = "rect"
+    pub fill: Option<drawing.Color> = .None
+    pub line: Option<Outline> = .None
+    pub dash: Option<str> = .None
+    /// The paragraphs of a text box, from [[Story.take_in]].
+    pub text: Option<str> = .None
+    /// The room around the text.
+    pub insets: Sides = Sides { top: 45720, left: 91440, bottom: 45720, right: 91440 }
+    /// `t`, `ctr`, or `b`.
+    pub align: str = "t"
+}
+
+@derive(Copy, Eq, Show)
+pub struct Picture {
+    /// Its number from [[Media.add]].
+    pub media: u64,
+    /// What is cut off, in thousandths of a percent.
+    pub crop: Sides = Sides {}
+}
+
+pub enum DrawingContent {
+    Picture(Picture),
+    Shape(Shape),
+    Group(Vec<Placed>),
+}
+
+/// A drawing in a group, with its place from the top left corner of the group.
+pub struct Placed { pub x: i64, pub y: i64, pub drawing: Drawing }
+
+pub struct Drawing {
+    pub width: i64,
+    pub height: i64,
+    pub content: DrawingContent,
+    /// Clockwise, 60,000 to the degree.
+    pub rotation: i64 = 0
+    pub is_flipped_h: bool = false
+    pub is_flipped_v: bool = false
+    pub name: str = ""
+    /// What it shows, in words.
+    pub alt: str = ""
+    pub anchor: Option<Anchor> = .None
+}
+
+fn size_of(value: i64) -> i64 { between(value, 1, MAX_SIZE) }
+
+fn room_of(value: i64) -> i64 { between(value, 0, MAX_SIZE) }
+
+/// Adds the pictures that it shows.
+fn Drawing.find_media(d: Drawing, depth: u64, mut media: std.BTreeSet<u64>) {
+    match d.content {
+        .Picture(p) => {
+            let _ = media.insert(p.media)
+        }
+        .Shape(_) => {}
+        .Group(items) => if depth < MAX_GROUPS { for item in items { item.drawing.find_media(depth + 1, mut media) } }
+    }
+}
+
+/// The element for a run.
+fn Drawing.xml(d: Drawing, mut next_id: u64) -> str {
+    let (uri, needs) = match d.content {
+        .Picture(_) => ("${PICTURES}", "")
+        .Shape(_) => ("${SHAPES}", "wps")
+        .Group(_) => ("${GROUPS}", "wpg")
+    }
+    let out = ""
+    if !needs.is_empty() { out.push("<mc:AlternateContent><mc:Choice Requires=\"$needs\">") }
+    out.push("<w:drawing>")
+    let extent = "<wp:extent cx=\"${size_of(d.width)}\" cy=\"${size_of(d.height)}\"/>"
+    next_id += 1
+    let about = "<wp:docPr id=\"$next_id\""
+    let usual = if needs.is_empty() { "Picture $next_id" } else { "Shape $next_id" }
+    attribute(mut about, "name", if d.name.is_empty() { usual } else { d.name.clone() })
+    attribute(mut about, "descr", d.alt)
+    about.push("/>")
+    let end = "</wp:inline>"
+    if d.anchor is .Some(a) {
+        a.write(extent, about, mut out)
+        end = "</wp:anchor>"
+    } else {
+        out.push("<wp:inline distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\">$extent$about")
+    }
+    out.push("<a:graphic><a:graphicData uri=\"$uri\">")
+    d.write(0, 0, 0, mut next_id, mut out)
+    out.push("</a:graphicData></a:graphic>$end</w:drawing>")
+    if !needs.is_empty() { out.push("</mc:Choice></mc:AlternateContent>") }
+    out
+}
+
+fn Drawing.write_transform(d: Drawing, x: i64, y: i64, more: str, mut out: str) {
+    out.push("<a:xfrm")
+    if d.rotation != 0 { number(mut out, "rot", (d.rotation % 21600000 + 21600000) % 21600000) }
+    if d.is_flipped_h { out.push(" flipH=\"1\"") }
+    if d.is_flipped_v { out.push(" flipV=\"1\"") }
+    out.push("><a:off x=\"$x\" y=\"$y\"/><a:ext cx=\"${size_of(d.width)}\" cy=\"${size_of(d.height)}\"/>$more</a:xfrm>")
+}
+
+/// ` id="7" name="..."`, with the next id.
+fn Drawing.write_name(d: Drawing, tag: str, mut next_id: u64, mut out: str) {
+    next_id += 1
+    out.push("<$tag id=\"$next_id\"")
+    attribute(mut out, "name", d.name)
+    out.push("/>")
+}
+
+/// `depth` is the number of groups around it. What is in groups beyond [[MAX_GROUPS]] is left out.
+fn Drawing.write(d: Drawing, given_x: i64, given_y: i64, depth: u64, mut next_id: u64, mut out: str) {
+    let x = between(given_x, -MAX_SIZE, MAX_SIZE)
+    let y = between(given_y, -MAX_SIZE, MAX_SIZE)
+    match d.content {
+        .Picture(p) => {
+            out.push("<pic:pic><pic:nvPicPr>")
+            d.write_name("pic:cNvPr", mut next_id, mut out)
+            out.push("<pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rIdM${p.media}\"/>")
+            if p.crop != (Sides {}) {
+                out.push("<a:srcRect")
+                number(mut out, "l", between(p.crop.left, -1000000, 99000))
+                number(mut out, "t", between(p.crop.top, -1000000, 99000))
+                number(mut out, "r", between(p.crop.right, -1000000, 99000))
+                number(mut out, "b", between(p.crop.bottom, -1000000, 99000))
+                out.push("/>")
+            }
+            out.push("<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr>")
+            d.write_transform(x, y, "", mut out)
+            out.push("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>")
+        }
+        .Shape(s) => {
+            out.push("<wps:wsp>")
+            if depth > 0 { d.write_name("wps:cNvPr", mut next_id, mut out) }
+            out.push(if s.text.is_some() { "<wps:cNvSpPr txBox=\"1\"/>" } else { "<wps:cNvSpPr/>" })
+            out.push("<wps:spPr>")
+            d.write_transform(x, y, "", mut out)
+            s.write(mut out)
+        }
+        .Group(items) => {
+            let tag = if depth == 0 { "wpg:wgp" } else { "wpg:grpSp" }
+            out.push("<$tag>")
+            if depth > 0 { d.write_name("wpg:cNvPr", mut next_id, mut out) }
+            out.push("<wpg:cNvGrpSpPr/><wpg:grpSpPr>")
+            d.write_transform(x, y, "<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"${size_of(d.width)}\" cy=\"${size_of(d.height)}\"/>", mut out)
+            out.push("</wpg:grpSpPr>")
+            if depth < MAX_GROUPS { for item in items { item.drawing.write(item.x, item.y, depth + 1, mut next_id, mut out) } }
+            out.push("</$tag>")
+        }
+    }
+}
+
+fn write_solid(mut out: str, color: drawing.Color) { out.push("<a:solidFill><a:srgbClr val=\"${doc_files.color_hex(color)}\"/></a:solidFill>") }
+
+/// What comes after the transform of a shape.
+fn Shape.write(s: Shape, mut out: str) {
+    out.push("<a:prstGeom")
+    attribute(mut out, "prst", s.preset)
+    out.push("><a:avLst/></a:prstGeom>")
+    if s.fill is .Some(color) { write_solid(mut out, color) } else { out.push("<a:noFill/>") }
+    if s.line is .Some(line) {
+        out.push("<a:ln w=\"${between(line.width, 1, MAX_SIZE)}\">")
+        write_solid(mut out, line.color)
+        if s.dash is .Some(kind) {
+            out.push("<a:prstDash")
+            attribute(mut out, "val", kind)
+            out.push("/>")
+        }
+        out.push("</a:ln>")
+    } else {
+        out.push("<a:ln><a:noFill/></a:ln>")
+    }
+    out.push("</wps:spPr>")
+    if s.text is .Some(text) {
+        out.push("<wps:txbx><w:txbxContent>")
+        out.push(text)
+        out.push("</w:txbxContent></wps:txbx>")
+    }
+    out.push("<wps:bodyPr")
+    number(mut out, "lIns", room_of(s.insets.left))
+    number(mut out, "tIns", room_of(s.insets.top))
+    number(mut out, "rIns", room_of(s.insets.right))
+    number(mut out, "bIns", room_of(s.insets.bottom))
+    attribute(mut out, "anchor", s.align)
+    out.push("/></wps:wsp>")
+}
+
+fn Place.write(p: Place, tag: str, mut out: str) {
+    out.push("<$tag")
+    attribute(mut out, "relativeFrom", p.from)
+    out.push(">")
+    match p.position {
+        .Offset(by) => out.push("<wp:posOffset>${between(by, -MAX_SIZE, MAX_SIZE)}</wp:posOffset>")
+        .Align(to) => out.push("<wp:align>${escaped(to)}</wp:align>")
+    }
+    out.push("</$tag>")
+}
+
+fn Anchor.write(a: Anchor, extent: str, about: str, mut out: str) {
+    out.push("<wp:anchor")
+    number(mut out, "distT", room_of(a.distance.top))
+    number(mut out, "distB", room_of(a.distance.bottom))
+    number(mut out, "distL", room_of(a.distance.left))
+    number(mut out, "distR", room_of(a.distance.right))
+    out.push(" simplePos=\"0\" relativeHeight=\"${std.num.min(a.order, 4294967295)}\"")
+    number(mut out, "behindDoc", if a.is_behind { 1 } else { 0 })
+    number(mut out, "locked", if a.is_locked { 1 } else { 0 })
+    out.push(" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/>")
+    a.horizontal.write("wp:positionH", mut out)
+    a.vertical.write("wp:positionV", mut out)
+    out.push(extent)
+    match a.wrap {
+        "Square" | "Tight" | "Through" => {
+            out.push("<wp:wrap${a.wrap}")
+            attribute(mut out, "wrapText", a.side)
+            // The outline that text runs along is the rectangle of the drawing.
+            out.push(if a.wrap == "Square" { "/>" } else { "><wp:wrapPolygon edited=\"0\"><wp:start x=\"0\" y=\"0\"/><wp:lineTo x=\"0\" y=\"21600\"/><wp:lineTo x=\"21600\" y=\"21600\"/><wp:lineTo x=\"21600\" y=\"0\"/><wp:lineTo x=\"0\" y=\"0\"/></wp:wrapPolygon></wp:wrap${a.wrap}>" })
+        }
+        "TopAndBottom" => out.push("<wp:wrapTopAndBottom/>")
+        _ => out.push("<wp:wrapNone/>")
+    }
+    out.push(about)
+}

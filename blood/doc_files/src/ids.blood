@@ -1,0 +1,95 @@
+namespace doc_files
+
+/// The names of the paragraphs in one part.
+///
+/// A name is what the attribute `w14:paraId` says: eight hexadecimal digits. So it goes with the paragraph through undo and
+/// redo, and into the saved file. A copy of a paragraph has the attribute too, but not the name, which is only for the
+/// paragraphs that are listed here.
+struct Ids {
+    /// The part that the tree is from. Nothing for a tree that isn't loaded as a part of the document.
+    part: str,
+    /// The last paragraph that got each name.
+    nodes: std.BTreeMap<u32, office_files.NodeId>,
+    /// Those that had a name before another one got it. One of the two was taken out, and undo can bring it back.
+    older: Vec<OlderName>,
+    /// Up to when all new paragraphs have got their names.
+    seen: Option<office_files.XmlVersion>,
+}
+
+@derive(Copy, Eq)
+struct OlderName { id: u32, node: office_files.NodeId }
+
+fn Ids.new(part: str) -> Ids { Ids { part: "$part", nodes: std.BTreeMap.new(), older: [], seen: .None } }
+
+fn Ids.set(mut i: Ids, id: u32, node: office_files.NodeId) {
+    if i.nodes.replace(id, node) is .Some(old) {
+        let entry = OlderName { id, node: old }
+        if old != node && !i.older.contains(entry) { i.older.push(entry) }
+    }
+}
+
+/// Whether a paragraph has got this name.
+fn Ids.is_named(i: Ids, id: u32, node: office_files.NodeId) -> bool {
+    i.nodes.get_cloned(id) == .Some(node) || (!i.older.is_empty() && i.older.contains(OlderName { id, node }))
+}
+
+/// The number of a name with eight digits.
+fn id_number(raw: str) -> Option<u32> {
+    if raw.len() != 8 { return .None }
+    let value: u32 = 0
+    for i in 0..8 {
+        let digit = std.num.digit_value(raw.byte(i))
+        if digit > 15 { return .None }
+        value = value * 16 + digit.to_u32()
+    }
+    .Some(value)
+}
+
+fn id_text(id: u32) -> str {
+    let out = std.text.Builder.new()
+    out.push_hex(id.to_u64(), 8, .Upper)
+    out.finish()
+}
+
+/// The name of a paragraph. None when it has none, such as in the copies for older programs.
+fn Ids.of(i: Ids, x: office_files.Xml, node: office_files.NodeId) -> Option<u32> {
+    let id = id_number(x.attr(node, "paraId")?)?
+    if i.is_named(id, node) { .Some(id) } else { .None }
+}
+
+/// The paragraph with a name that is in the document, or the last one that had it when `wants` is [[Presence.Any]].
+fn Ids.find(i: Ids, x: office_files.Xml, id: u32, wants: Presence) -> Option<office_files.NodeId> {
+    if i.nodes.get_cloned(id) is .Some(node) { if is_present(x, id, node, wants) { return .Some(node) } }
+    for old in i.older { if old.id == id && is_present(x, id, old.node, wants) { return .Some(old.node) } }
+    .None
+}
+
+@derive(Copy, Eq)
+enum Presence { Attached, Any }
+
+fn is_present(x: office_files.Xml, id: u32, node: office_files.NodeId, wants: Presence) -> bool {
+    // What was undone and is gone for good has a number that no node has, or a new one.
+    if node.index() >= x.node_count() || !x.is(node, "p") { return false }
+    let own = x.attr(node, "paraId") ?? ""
+    id_number(own) == .Some(id) && (wants == .Any || is_in_tree(x, node))
+}
+
+/// Whether a node can be reached from the root. A node that was undone still knows where it was, so this asks those around it.
+fn is_in_tree(x: office_files.Xml, node: office_files.NodeId) -> bool {
+    let at = node
+    while x.parent(at) is .Some(above) {
+        let place = if x.previous(at) is .Some(p) { x.next(p) } else { x.first_child(above) }
+        if place != .Some(at) { return false }
+        at = above
+    }
+    at == x.root()
+}
+
+/// A name for a paragraph that has none.
+@overflow(wrap)
+fn derived_id(seed: str) -> u32 {
+    let hash: u32 = 0x811c9dc5
+    for i in 0..seed.len() { hash = (hash ^ seed.byte(i).to_u32()) * 0x01000193 }
+    // Word has other uses for the values from 0x80000000 up.
+    std.num.max(hash & 0x7fffffff, 1)
+}

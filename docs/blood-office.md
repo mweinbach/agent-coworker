@@ -27,7 +27,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_pivots` | `sheets/pivot/` | 2 |
 | `sheet_older` | `sheets/older/*.rs` (what the older formats share, with a new `.xlsx` as the result) and `older/xlsb/` | 2 |
 | `sheet_files` (after `sheet_parts` and `sheet_pivots`) | `sheets/`: `xlsx`, `sheet_xml`, `read_cells`, `write`, `looks`, `chart_data`, `slicers/`, and `vba/buttons.rs` | 3 |
-| `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `reading`, `shared`, `macros` | 2 |
+| `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `reading`, `shared`, `macros` | Done |
 | `slide_files` | `slides/`: `deck`, `theme`, `themes`, `geometry`, `number`, `macros`, and what `text`, `table`, `paint`, `words`, `chart` and `draw` read from a file before they draw it | Done |
 | `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | Done |
 | `sheet_edit` (with `session` and `text_file`), `sheet_layout` (with `html`), `sheet_xls`, `sheet_ods` (both after `sheet_older`) | The folders of the same name in `sheets/`, and `older/xls/`, `older/ods/` | 3 |

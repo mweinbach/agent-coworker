@@ -1,0 +1,167 @@
+namespace doc_files
+
+/// The colors and fonts that a document names by their role.
+pub struct Theme {
+    /// By slot, such as `accent1`.
+    priv colors: std.BTreeMap<str, drawing.Color>,
+    /// By `major` or `minor` with `Latin`, `EastAsia` or `Bidi`.
+    priv fonts: std.BTreeMap<str, str>,
+}
+
+/// A theme that says nothing.
+pub fn Theme.new() -> Theme { Theme { colors: std.BTreeMap.new(), fonts: std.BTreeMap.new() } }
+
+/// Reads the part of a theme.
+pub fn Theme.read(x: office_files.Xml) -> Theme {
+    let theme = Theme.new()
+    let .Some(elements) = x.child(x.root(), "a:themeElements") else { return theme }
+    if x.child(elements, "a:clrScheme") is .Some(scheme) {
+        for slot in x.elements(scheme) {
+            let .Some(inner) = x.first_element(slot) else { continue }
+            let .Some(raw) = first_attr(x, inner, ["lastClr", "val"]) else { continue }
+            if drawing.Color.from_hex(raw) is .Some(color) { theme.colors.insert("${x.local(slot)}", color) }
+        }
+    }
+    for kind in ["major", "minor"] {
+        let .Some(font) = x.path(elements, ["a:fontScheme", "a:${kind}Font"]) else { continue }
+        for script in [("a:latin", "Latin"), ("a:ea", "EastAsia"), ("a:cs", "Bidi")] {
+            let .Some(node) = x.child(font, script.0) else { continue }
+            let face = x.attr(node, "typeface") ?? ""
+            if face.trim() != "" { theme.fonts.insert("$kind${script.1}", face) }
+        }
+    }
+    theme
+}
+
+fn first_attr(x: office_files.Xml, node: office_files.NodeId, names: [str]) -> Option<str> {
+    for i in 0..names.len { if x.attr(node, names[i]) is .Some(v) { return .Some(v) } }
+    .None
+}
+
+/// The font for a value such as `minorHAnsi`.
+pub fn Theme.font(t: Theme, raw: str) -> Option<str> {
+    match raw {
+        "majorAscii" | "majorHAnsi" => t.fonts.get_cloned("majorLatin")
+        "minorAscii" | "minorHAnsi" => t.fonts.get_cloned("minorLatin")
+        _ => t.fonts.get_cloned(raw)
+    }
+}
+
+/// The color for a name such as `accent1` or `text1`.
+pub fn Theme.named(t: Theme, name: str) -> Option<drawing.Color> {
+    // Documents have their own names for some slots.
+    let slot = match name {
+        "text1" | "tx1" | "dark1" => "dk1"
+        "background1" | "bg1" | "light1" => "lt1"
+        "text2" | "tx2" | "dark2" => "dk2"
+        "background2" | "bg2" | "light2" => "lt2"
+        "hyperlink" => "hlink"
+        "followedHyperlink" => "folHlink"
+        _ => "$name"
+    }
+    if t.colors.get_cloned(slot) is .Some(color) { return .Some(color) }
+    match slot { "dk1" => .Some(drawing.BLACK), "lt1" => .Some(drawing.WHITE), _ => .None }
+}
+
+/// A color that an attribute gives as hexadecimal digits, or another one by its role with attributes for tint and shade that
+/// are named after it. None is the automatic color.
+pub fn Theme.color(t: Theme, x: office_files.Xml, node: office_files.NodeId, plain: str, themed: str) -> Option<drawing.Color> {
+    if x.attr(node, themed) is .Some(name) {
+        if t.named(name) is .Some(color) {
+            // `w:themeTint` belongs to `w:themeColor`, and `w:themeFillTint` to `w:themeFill`.
+            let stem = if themed.ends_with("Color") { "${themed[..themed.len() - 5]}" } else { "$themed" }
+            if share_of(x, node, "${stem}Tint") is .Some(share) { color = with_luminance(color, share, 1.0 - share) }
+            if share_of(x, node, "${stem}Shade") is .Some(share) { color = with_luminance(color, share, 0.0) }
+            return .Some(color)
+        }
+    }
+    drawing.Color.from_hex(x.attr(node, plain)?)
+}
+
+/// An attribute with a share from 0 to 1 that is written as `00` to `FF`.
+fn share_of(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<f64> {
+    let value = hex_of(x.attr(node, name)?)?
+    if value > 255 { .None } else { .Some(value.to_f64() / 255.0) }
+}
+
+/// The color in a fill or line of a drawing, such as `a:solidFill`.
+pub fn Theme.drawing_color(t: Theme, x: office_files.Xml, fill: office_files.NodeId) -> Option<drawing.Color> {
+    let node = x.first_element(fill)?
+    let color = match x.tag(node) {
+        "a:srgbClr" => drawing.Color.from_hex(x.attr(node, "val")?)?
+        "a:sysClr" => drawing.Color.from_hex(x.attr(node, "lastClr")?)?
+        "a:schemeClr" => t.named(x.attr(node, "val")?)?
+        "a:prstClr" => preset_color(x.attr(node, "val")?)
+        _ => return .None
+    }
+    let at = x.first_element(node)
+    while at is .Some(change) {
+        at = x.next_element(change)
+        let amount = (x.number(change, "val") ?? 100000.0) / 100000.0
+        match x.tag(change) {
+            "a:lumMod" | "a:shade" => color = with_luminance(color, amount, 0.0)
+            "a:lumOff" => color = with_luminance(color, 1.0, amount)
+            "a:tint" => color = with_luminance(color, amount, 1.0 - amount)
+            "a:alpha" => color = color.with_alpha(amount)
+            _ => {}
+        }
+    }
+    .Some(color)
+}
+
+fn preset_color(name: str) -> drawing.Color {
+    match name {
+        "white" => drawing.WHITE
+        "red" => drawing.Color.rgb(255, 0, 0)
+        "green" => drawing.Color.rgb(0, 128, 0)
+        "blue" => drawing.Color.rgb(0, 0, 255)
+        "yellow" => drawing.Color.rgb(255, 255, 0)
+        "gray" | "grey" => drawing.Color.rgb(128, 128, 128)
+        _ => drawing.BLACK
+    }
+}
+
+fn largest(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+fn smallest(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+fn size_of(a: f64) -> f64 { if a < 0.0 { 0.0 - a } else { a } }
+
+/// The color with its luminance times `times`, and `plus` added.
+fn with_luminance(color: drawing.Color, times: f64, plus: f64) -> drawing.Color {
+    let (r, g, b) = (color.r.to_f64() / 255.0, color.g.to_f64() / 255.0, color.b.to_f64() / 255.0)
+    let max = largest(largest(r, g), b)
+    let min = smallest(smallest(r, g), b)
+    let old = (max + min) / 2.0
+    let d = max - min
+    let saturation = if d == 0.0 { 0.0 } else { d / largest(1.0 - size_of(2.0 * old - 1.0), 0.000001) }
+    let hue = if d == 0.0 {
+        0.0
+    } else if max == r {
+        std.f64.rem_euclid((g - b) / d, 6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    }
+    let l = std.f64.clamp(old * times + plus, 0.0, 1.0)
+    let c = (1.0 - size_of(2.0 * l - 1.0)) * saturation
+    let second = c * (1.0 - size_of(hue - 2.0 * std.f64.floor(hue / 2.0) - 1.0))
+    let m = l - c / 2.0
+    let (red, green, blue): (f64, f64, f64) = if hue < 1.0 {
+        (c, second, 0.0)
+    } else if hue < 2.0 {
+        (second, c, 0.0)
+    } else if hue < 3.0 {
+        (0.0, c, second)
+    } else if hue < 4.0 {
+        (0.0, second, c)
+    } else if hue < 5.0 {
+        (second, 0.0, c)
+    } else {
+        (c, 0.0, second)
+    }
+    drawing.Color { r: byte_of(red + m), g: byte_of(green + m), b: byte_of(blue + m), a: color.a }
+}
+
+fn byte_of(share: f64) -> u8 { std.f64.round(std.f64.clamp(share, 0.0, 1.0) * 255.0).to_u8() }

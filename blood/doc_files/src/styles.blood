@@ -1,0 +1,417 @@
+namespace doc_files
+
+/// Longest chain of styles that are based on each other.
+priv const MAX_CHAIN: u64 = 24
+
+@derive(Copy, Eq, Show)
+pub enum StyleKind { Paragraph, Character, Table, List }
+
+pub struct Style {
+    pub id: str,
+    /// The name that people see.
+    pub name: str,
+    pub kind: StyleKind,
+    pub based_on: Option<str>,
+    pub next: Option<str>,
+    pub para: ParaProps,
+    pub run: RunProps,
+    pub table: TableFormat,
+    /// How parts of a table look, by a `w:type` such as `firstRow`.
+    pub parts: std.BTreeMap<str, TablePart>,
+    /// Rows and columns that a band covers, at least 1.
+    pub row_band: u64,
+    pub column_band: u64,
+    /// The level of a heading, counted from 0, also from what the style is based on.
+    pub heading: Option<u64> = .None,
+}
+
+/// Borders by side. Those inside are between cells.
+@derive(Eq, Show)
+pub struct Borders {
+    pub top: Option<Border> = .None
+    pub left: Option<Border> = .None
+    pub bottom: Option<Border> = .None
+    pub right: Option<Border> = .None
+    pub inside_h: Option<Border> = .None
+    pub inside_v: Option<Border> = .None
+}
+
+/// Reads an element such as `w:tblBorders`.
+pub fn Borders.read(x: office_files.Xml, node: office_files.NodeId, theme: Theme) -> Borders {
+    let b = Borders {}
+    let at = x.first_element(node)
+    while at is .Some(side) {
+        at = x.next_element(side)
+        match x.tag(side) {
+            "top" => keep(mut b.top, .Some(Border.read(x, side, theme)))
+            "left" | "start" => keep(mut b.left, .Some(Border.read(x, side, theme)))
+            "bottom" => keep(mut b.bottom, .Some(Border.read(x, side, theme)))
+            "right" | "end" => keep(mut b.right, .Some(Border.read(x, side, theme)))
+            "insideH" => keep(mut b.inside_h, .Some(Border.read(x, side, theme)))
+            "insideV" => keep(mut b.inside_v, .Some(Border.read(x, side, theme)))
+            _ => {}
+        }
+    }
+    b
+}
+
+/// These borders with the gaps filled from `under`.
+pub fn Borders.over(b: Borders, under: Borders) -> Borders {
+    let out = b.clone()
+    keep(mut out.top, under.top)
+    keep(mut out.left, under.left)
+    keep(mut out.bottom, under.bottom)
+    keep(mut out.right, under.right)
+    keep(mut out.inside_h, under.inside_h)
+    keep(mut out.inside_v, under.inside_v)
+    out
+}
+
+/// The space between the edge of a cell and its text, in points.
+@derive(Copy, Eq, Show)
+pub struct Margins {
+    pub top: Option<f64> = .None
+    pub left: Option<f64> = .None
+    pub bottom: Option<f64> = .None
+    pub right: Option<f64> = .None
+}
+
+/// Reads an element such as `w:tblCellMar`.
+pub fn Margins.read(x: office_files.Xml, node: office_files.NodeId) -> Margins {
+    Margins {
+        top: margin_of(x, x.child(node, "top")),
+        left: margin_of(x, either_child(x, node, "left", "start")),
+        bottom: margin_of(x, x.child(node, "bottom")),
+        right: margin_of(x, either_child(x, node, "right", "end")),
+    }
+}
+
+fn either_child(x: office_files.Xml, node: office_files.NodeId, first: str, second: str) -> Option<office_files.NodeId> {
+    match x.child(node, first) { .Some(child) => .Some(child), .None => x.child(node, second) }
+}
+
+fn margin_of(x: office_files.Xml, side: Option<office_files.NodeId>) -> Option<f64> {
+    .Some(std.f64.clamp(length_of(x, side, "w", "w")?, 0.0, 720.0))
+}
+
+/// These margins with the gaps filled from `under`.
+pub fn Margins.over(m: Margins, under: Margins) -> Margins {
+    let out = m
+    keep(mut out.top, under.top)
+    keep(mut out.left, under.left)
+    keep(mut out.bottom, under.bottom)
+    keep(mut out.right, under.right)
+    out
+}
+
+/// What a style says about a whole table.
+@derive(Eq, Show)
+pub struct TableFormat {
+    pub borders: Borders = Borders {}
+    pub margins: Margins = Margins {}
+    pub fill: Option<Ink> = .None
+    pub indent: Option<f64> = .None
+}
+
+fn TableFormat.read(x: office_files.Xml, style: office_files.NodeId, theme: Theme) -> TableFormat {
+    let out = TableFormat {}
+    if x.child(style, "tcPr") is .Some(cell) { out.fill = shading(x, cell, theme) }
+    let .Some(table) = x.child(style, "tblPr") else { return out }
+    if x.child(table, "tblBorders") is .Some(b) { out.borders = Borders.read(x, b, theme) }
+    if x.child(table, "tblCellMar") is .Some(m) { out.margins = Margins.read(x, m) }
+    keep(mut out.fill, shading(x, table, theme))
+    out.indent = length_of(x, x.child(table, "tblInd"), "w", "w")
+    out
+}
+
+fn TableFormat.fill_from(mut t: TableFormat, under: TableFormat) {
+    t.borders = t.borders.over(under.borders)
+    t.margins = t.margins.over(under.margins)
+    keep(mut t.fill, under.fill)
+    keep(mut t.indent, under.indent)
+}
+
+/// How a style changes a part of a table, such as its first row.
+@derive(Eq, Show)
+pub struct TablePart {
+    pub para: ParaProps = ParaProps {}
+    pub run: RunProps = RunProps {}
+    pub borders: Borders = Borders {}
+    pub fill: Option<Ink> = .None
+}
+
+fn TablePart.read(x: office_files.Xml, node: office_files.NodeId, theme: Theme) -> TablePart {
+    let out = TablePart { para: para_in(x, node, theme), run: run_in(x, node, theme) }
+    let .Some(cell) = x.child(node, "tcPr") else { return out }
+    if x.child(cell, "tcBorders") is .Some(b) { out.borders = Borders.read(x, b, theme) }
+    out.fill = shading(x, cell, theme)
+    out
+}
+
+/// The formatting in the `w:pPr` of an element.
+fn para_in(x: office_files.Xml, node: office_files.NodeId, theme: Theme) -> ParaProps {
+    match x.child(node, "pPr") { .Some(p) => ParaProps.read(x, p, theme), .None => ParaProps {} }
+}
+
+/// The formatting in the `w:rPr` of an element.
+fn run_in(x: office_files.Xml, node: office_files.NodeId, theme: Theme) -> RunProps {
+    match x.child(node, "rPr") { .Some(p) => RunProps.read(x, p, theme), .None => RunProps {} }
+}
+
+/// All styles of a document, and what lies under them.
+pub struct Styles {
+    /// In the order of the file.
+    pub list: Vec<Style>,
+    priv places: std.BTreeMap<str, u64>,
+    pub default_para: ParaProps,
+    pub default_run: RunProps,
+    /// The style of a paragraph that names none.
+    pub normal: Option<str>,
+    pub default_table: Option<str>,
+}
+
+pub fn Styles.new() -> Styles {
+    Styles {
+        list: [], places: std.BTreeMap.new(), default_para: ParaProps {}, default_run: RunProps {}, normal: .None,
+        default_table: .None,
+    }
+}
+
+/// Reads the part of the styles.
+pub fn Styles.read(x: office_files.Xml, theme: Theme) -> Styles {
+    let s = Styles.new()
+    let root = x.root()
+    if x.path(root, ["docDefaults", "pPrDefault", "pPr"]) is .Some(p) { s.default_para = ParaProps.read(x, p, theme) }
+    if x.path(root, ["docDefaults", "rPrDefault", "rPr"]) is .Some(p) { s.default_run = RunProps.read(x, p, theme) }
+    for node in x.all(root, "style") {
+        let .Some(id) = x.attr(node, "styleId") else { continue }
+        let kind: StyleKind = match x.attr(node, "type") ?? "" {
+            "character" => .Character
+            "table" => .Table
+            "numbering" => .List
+            _ => .Paragraph
+        }
+        if (x.attr(node, "default") ?? "0") != "0" {
+            if kind == .Paragraph { s.normal = .Some("$id") }
+            if kind == .Table { s.default_table = .Some("$id") }
+        }
+        let parts: std.BTreeMap<str, TablePart> = std.BTreeMap.new()
+        for part in x.all(node, "tblStylePr") {
+            if x.attr(part, "type") is .Some(name) { parts.insert(name, TablePart.read(x, part, theme)) }
+        }
+        let table = x.child(node, "tblPr")
+        s.places.insert("$id", s.list.len())
+        s.list.push(Style {
+            name: x.val(node, "name") ?? "$id",
+            kind,
+            based_on: x.val(node, "basedOn"),
+            next: x.val(node, "next"),
+            para: para_in(x, node, theme),
+            run: run_in(x, node, theme),
+            table: TableFormat.read(x, node, theme),
+            parts,
+            row_band: band_of(x, table, "tblStyleRowBandSize"),
+            column_band: band_of(x, table, "tblStyleColBandSize"),
+            id,
+        })
+    }
+    for i in 0..s.list.len() {
+        let heading = s.find_heading(s.list[i].id)
+        s.list[i].heading = heading
+    }
+    s
+}
+
+fn band_of(x: office_files.Xml, table: Option<office_files.NodeId>, tag: str) -> u64 {
+    let .Some(node) = table else { return 1 }
+    std.num.max(count_of(x.val(node, tag) ?? "1") ?? 1, 1)
+}
+
+fn Styles.place(s: Styles, id: str) -> Option<u64> { s.places.get_cloned(id) }
+
+pub fn Styles.has(s: Styles, id: str) -> bool { s.places.contains(id) }
+
+pub fn Styles.get(s: Styles, id: str) -> Option<view Style> { .Some(s.list[s.place(id)?]) }
+
+/// A name in small letters without spaces and hyphens.
+fn squash(name: str) -> str { std.text.lower(name).replace(" ", "").replace("-", "").replace("_", "") }
+
+/// Finds a style by its id or by the name that people see, without regard to case, spaces and hyphens.
+pub fn Styles.find(s: Styles, name: str, kind: StyleKind) -> Option<view Style> {
+    if s.place(name) is .Some(at) { if s.list[at].kind == kind { return .Some(s.list[at]) } }
+    let wanted = squash(name)
+    for i in 0..s.list.len() {
+        if s.list[i].kind == kind && (squash(s.list[i].id) == wanted || squash(s.list[i].name) == wanted) { return .Some(s.list[i]) }
+    }
+    .None
+}
+
+/// The places in [[Styles.list]] of a style and of those that it is based on, the nearest first. Styles that are based on
+/// each other in a circle end where it closes.
+pub fn Styles.chain(s: Styles, id: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let next = s.place(id)
+    while next is .Some(at) {
+        if out.len() >= MAX_CHAIN || out.contains(at) { break }
+        out.push(at)
+        next = match s.list[at].based_on { .Some(base) => s.place(base), .None => .None }
+    }
+    out
+}
+
+/// The level of a heading for a paragraph style, counted from 0.
+pub fn Styles.heading_level(s: Styles, id: str) -> Option<u64> { s.list[s.place(id)?].heading }
+
+fn Styles.find_heading(s: Styles, id: str) -> Option<u64> {
+    for at in s.chain(id) {
+        if s.list[at].para.outline is .Some(level) { return .Some(level) }
+        let name = std.text.lower(s.list[at].name)
+        if !name.starts_with("heading") { continue }
+        if count_of(name[7..].trim()) is .Some(level) { if level >= 1 && level <= 9 { return .Some(level - 1) } }
+    }
+    .None
+}
+
+/// What a style and those it is based on say about a whole table.
+pub fn Styles.table_format(s: Styles, id: str) -> TableFormat {
+    let out = TableFormat {}
+    for at in s.chain(id) { out.fill_from(s.list[at].table) }
+    out
+}
+
+/// How a style and those it is based on change one part of a table.
+pub fn Styles.table_part(s: Styles, id: str, part: str) -> Option<TablePart> {
+    let out: Option<TablePart> = .None
+    for at in s.chain(id) {
+        let .Some(under) = s.list[at].parts.get_view(part) else { continue }
+        if out is .Some(found) {
+            let more = found.clone()
+            more.para.fill_from(under.para)
+            more.run.fill_from(under.run)
+            more.borders = more.borders.over(under.borders)
+            keep(mut more.fill, under.fill)
+            out = .Some(more)
+        } else {
+            out = .Some(under.to_owned())
+        }
+    }
+    out
+}
+
+/// What the settings of a document say about its layout.
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub even_and_odd: bool = false
+    pub default_tab: f64 = 36.0
+    /// Word 97 to 2010 add the space after one paragraph to the space before the next. Newer files use the larger one.
+    pub add_spacing: bool = false
+    pub track_changes: bool = false
+    pub gutter_top: bool = false
+    /// Word 2013 and later line up the border of a table with the margin, and not its text.
+    pub table_border_at_margin: bool = true
+}
+
+/// Reads the part of the settings.
+pub fn Settings.read(x: office_files.Xml) -> Settings {
+    let root = x.root()
+    let mode: u64 = 0
+    let add_spacing = false
+    if x.child(root, "compat") is .Some(compat) {
+        add_spacing = switch_of(x, compat, "doNotUseHTMLParagraphAutoSpacing") ?? false
+        for setting in x.all(compat, "compatSetting") {
+            if !x.attr_is(setting, "name", "compatibilityMode") { continue }
+            mode = count_of(x.attr(setting, "val") ?? "") ?? 0
+            break
+        }
+    }
+    let tab = twips(x.val(root, "defaultTabStop") ?? "") ?? 0.0
+    Settings {
+        even_and_odd: switch_of(x, root, "evenAndOddHeaders") ?? false,
+        default_tab: if tab > 1.0 { tab } else { 36.0 },
+        add_spacing,
+        track_changes: switch_of(x, root, "trackRevisions") ?? false,
+        gutter_top: switch_of(x, root, "gutterAtTop") ?? false,
+        table_border_at_margin: mode >= 15,
+    }
+}
+
+/// Everything that says how a paragraph or a text looks.
+pub struct Formats {
+    pub theme: Theme,
+    pub styles: Styles,
+    pub numbering: Numbering,
+    pub settings: Settings,
+}
+
+pub fn Formats.new() -> Formats {
+    Formats { theme: Theme.new(), styles: Styles.new(), numbering: Numbering.new(), settings: Settings {} }
+}
+
+/// What a table adds to the paragraphs in one of its cells.
+@derive(Eq, Show)
+pub struct CellText {
+    pub para: ParaProps = ParaProps {}
+    pub run: RunProps = RunProps {}
+}
+
+/// The formatting of a paragraph with everything that lies under it.
+@derive(Eq, Show)
+pub struct Resolved {
+    pub para: ParaProps
+    /// How text without formatting of its own looks.
+    pub run: RunProps
+}
+
+/// Puts what a level of a list says about its paragraphs under `para`.
+fn Formats.fill_from_level(f: Formats, mut para: ParaProps, level: u64) {
+    let .Some(id) = para.num_id else { return }
+    if id == 0 { return }
+    // The style of the level itself doesn't become that of the paragraph.
+    if f.numbering.level(id, level) is .Some(l) { para.fill_all_but_style(l.para) }
+}
+
+/// Puts the formatting of a paragraph over that of its list, its style, its table, and the defaults.
+pub fn Formats.paragraph(f: Formats, move direct: ParaProps, cell: Option<view CellText>) -> Resolved {
+    let para = direct
+    let is_known = if para.style is .Some(id) { f.styles.has(id) } else { false }
+    if !is_known { para.style = f.styles.normal.clone() }
+    let chain: Vec<u64> = if para.style is .Some(id) { f.styles.chain(id) } else { [] }
+    let run = RunProps {}
+    let is_numbered = para.num_id.is_some()
+    if para.num_id is .Some(id) {
+        if para.num_level.is_none() { if para.style is .Some(style) { para.num_level = f.numbering.level_for_style(id, style) } }
+        let level = para.num_level ?? 0
+        para.num_level = .Some(level)
+        f.fill_from_level(mut para, level)
+    }
+    for at in chain {
+        let style: view Style = f.styles.list[at]
+        para.fill_from(style.para)
+        run.fill_from(style.run)
+        if is_numbered { continue }
+        if style.para.num_id is .Some(id) {
+            is_numbered = true
+            let level = f.numbering.level_for_style(id, style.id) ?? (para.num_level ?? 0)
+            para.num_level = .Some(level)
+            f.fill_from_level(mut para, level)
+        }
+    }
+    if para.outline.is_none() && !chain.is_empty() { para.outline = f.styles.list[chain[0]].heading }
+    if cell is .Some(c) {
+        para.fill_from(c.para)
+        run.fill_from(c.run)
+    }
+    para.fill_from(f.styles.default_para)
+    run.fill_from(f.styles.default_run)
+    Resolved { para, run }
+}
+
+/// Puts the formatting of text over that of its character style, and of its paragraph.
+pub fn Formats.run(f: Formats, move direct: RunProps, base: RunProps) -> RunProps {
+    let style = RunProps {}
+    if direct.style is .Some(id) { for at in f.styles.chain(id) { style.fill_from(f.styles.list[at].run) } }
+    style.fill_from_style(base)
+    let out = direct
+    out.fill_from(style)
+    out
+}

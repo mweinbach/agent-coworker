@@ -1,0 +1,654 @@
+/// Makes the same random structures as `blood_interop/doc_files.rs`, and compares what is written.
+namespace doc_files.wml
+
+const INTEROP: str = "interop/doc_files/"
+
+struct Maker { random: u32, media: Media, pictures: Vec<u64> }
+
+const LENGTHS: [i64; 14] = [0, 1, -1, 5, 120, 240, 720, 1440, -360, 9000, 31680, 40000, 2147483647, -2147483648]
+const SMALL: [i64; 8] = [0, 1, 2, 8, 24, 50, 100, 5000]
+
+fn texts() -> Vec<str> {
+    ["Plain words", "a & b <c> \"d\"", "Ünï 漢字 😀", "x\ty\nz\u{c}p\u{b}q", "\u{ad}soft\u{2011}hard", "", " ", "\u{1}bad\u{fffe}\u{ffff}ok\u{ef00}", "PAGE \\* MERGEFORMAT", "'quotes' ]]>"]
+}
+
+fn styles() -> Vec<str> { ["single", "double", "nil", "dotted", "thick", "wave"] }
+
+fn aligns() -> Vec<str> { ["left", "center", "right", "both", "outside"] }
+
+@overflow(wrap)
+fn Maker.next(mut m: Maker, below: u64) -> u64 {
+    m.random ^= m.random << 13
+    m.random ^= m.random >> 17
+    m.random ^= m.random << 5
+    m.random.to_u64() % below
+}
+
+fn Maker.some(mut m: Maker) -> bool { m.next(4) == 0 }
+
+fn Maker.pick(mut m: Maker, list: Vec<str>) -> str { list[m.next(list.len())].clone() }
+
+fn Maker.length(mut m: Maker) -> i64 { LENGTHS[m.next(14)] }
+
+fn Maker.emu(mut m: Maker) -> i64 { m.length() * 100 }
+
+fn Maker.small(mut m: Maker) -> i64 { SMALL[m.next(8)] }
+
+fn Maker.text(mut m: Maker) -> str { m.pick(texts()) }
+
+fn Maker.flag(mut m: Maker) -> Option<bool> { if m.some() { .Some(m.next(2) == 1) } else { .None } }
+
+fn Maker.a_length(mut m: Maker) -> Option<i64> { if m.some() { .Some(m.length()) } else { .None } }
+
+fn Maker.a_small(mut m: Maker) -> Option<i64> { if m.some() { .Some(m.small()) } else { .None } }
+
+fn Maker.a_text(mut m: Maker) -> Option<str> { if m.some() { .Some(m.text()) } else { .None } }
+
+fn Maker.a_word(mut m: Maker, word: str) -> Option<str> { if m.some() { .Some(word.clone()) } else { .None } }
+
+fn Maker.one_of(mut m: Maker, list: Vec<str>) -> Option<str> { if m.some() { .Some(m.pick(list)) } else { .None } }
+
+fn Maker.paint(mut m: Maker) -> Paint {
+    let n = m.next(3)
+    if n == 0 { .Auto } else { .Color(drawing.Color.rgb(n.to_u8(), 0xa0, 0xff)) }
+}
+
+fn Maker.a_paint(mut m: Maker) -> Option<Paint> { if m.some() { .Some(m.paint()) } else { .None } }
+
+fn Maker.border(mut m: Maker) -> Border {
+    Border {
+        style: m.pick(styles()),
+        size: std.num.min(m.small(), 255).to_u8(),
+        space: std.num.min(m.small(), 255).to_u8(),
+        color: m.paint(),
+        has_shadow: m.some(),
+    }
+}
+
+fn Maker.a_border(mut m: Maker) -> Option<Border> { if m.some() { .Some(m.border()) } else { .None } }
+
+fn Maker.edges(mut m: Maker) -> Edges {
+    Edges {
+        top: m.a_border(),
+        left: m.a_border(),
+        bottom: m.a_border(),
+        right: m.a_border(),
+        inside_h: m.a_border(),
+        inside_v: m.a_border(),
+    }
+}
+
+fn Maker.a_shade(mut m: Maker) -> Option<Shade> {
+    if m.some() { .Some(Shade { pattern: shade_name(m.next(70)), front: m.paint(), back: m.paint() }) } else { .None }
+}
+
+fn Maker.chars(mut m: Maker) -> Chars {
+    Chars {
+        style: m.a_text(),
+        fonts: Fonts { latin: m.a_text(), other: m.a_text(), east_asia: m.a_text(), complex: m.a_text() },
+        bold: m.flag(),
+        bold_complex: m.flag(),
+        italic: m.flag(),
+        italic_complex: m.flag(),
+        caps: m.flag(),
+        small_caps: m.flag(),
+        strike: m.flag(),
+        double_strike: m.flag(),
+        outline: m.flag(),
+        shadow: m.flag(),
+        emboss: m.flag(),
+        imprint: m.flag(),
+        hidden: m.flag(),
+        color: m.a_paint(),
+        spacing: m.a_length(),
+        scale: m.a_small(),
+        kern: m.a_small(),
+        raised: m.a_length(),
+        size: m.a_small(),
+        size_complex: m.a_small(),
+        highlight: if m.some() { .Some(highlight_name(m.next(20))) } else { .None },
+        underline: m.one_of(styles()),
+        underline_color: m.a_paint(),
+        border: m.a_border(),
+        shade: m.a_shade(),
+        vertical: m.a_word("superscript"),
+        rtl: m.flag(),
+        language: m.a_text(),
+    }
+}
+
+fn Maker.a_position(mut m: Maker) -> Option<Position> {
+    if !m.some() { return .None }
+    if m.some() { .Some(.Align(m.pick(aligns()))) } else { .Some(.Offset(m.length())) }
+}
+
+fn Maker.a_height(mut m: Maker) -> Option<Height> {
+    if m.some() { .Some(Height { twips: m.length(), is_exact: m.some() }) } else { .None }
+}
+
+fn Maker.a_frame(mut m: Maker) -> Option<Frame> {
+    if !m.some() { return .None }
+    .Some(Frame {
+        width: m.a_length(),
+        height: m.a_height(),
+        x: m.a_position(),
+        y: m.a_position(),
+        horizontal: m.a_word("page"),
+        vertical: m.a_word("text"),
+        wrap: m.a_word("around"),
+        space_h: m.a_length(),
+        space_v: m.a_length(),
+        drop_cap: if m.some() { .Some(DropCap { lines: m.next(12).to_i64(), is_in_margin: m.some() }) } else { .None },
+    })
+}
+
+fn Maker.tabs(mut m: Maker) -> Vec<Tab> {
+    let out: Vec<Tab> = []
+    for _ in 0..m.next(4) { out.push(Tab { position: m.length(), align: m.pick(aligns()), leader: m.pick(["none", "dot"]) }) }
+    out
+}
+
+fn Maker.para(mut m: Maker) -> Para {
+    Para {
+        style: m.a_text(),
+        keep_next: m.flag(),
+        keep_lines: m.flag(),
+        page_break_before: m.flag(),
+        frame: m.a_frame(),
+        widow_control: m.flag(),
+        list: if m.some() { .Some(ListPlace { list: m.next(4), level: m.next(12) }) } else { .None },
+        no_line_numbers: m.flag(),
+        borders: m.edges(),
+        shade: m.a_shade(),
+        tabs: m.tabs(),
+        no_hyphens: m.flag(),
+        rtl: m.flag(),
+        before: m.a_length(),
+        after: m.a_length(),
+        before_auto: m.flag(),
+        after_auto: m.flag(),
+        line: if m.some() { .Some(LineHeight { value: m.length(), rule: m.pick(["auto", "exact"]) }) } else { .None },
+        left: m.a_length(),
+        right: m.a_length(),
+        first: m.a_length(),
+        contextual: m.flag(),
+        mirror: m.flag(),
+        align: m.one_of(aligns()),
+        outline: if m.some() { .Some(m.next(12).to_i64()) } else { .None },
+    }
+}
+
+fn Maker.stamp(mut m: Maker) -> Option<Stamp> {
+    if m.some() { .Some(Stamp { author: m.text(), date: m.a_word("2020-01-31T12:00:00Z") }) } else { .None }
+}
+
+fn Maker.change(mut m: Maker) -> Change { Change { inserted: m.stamp(), deleted: m.stamp() } }
+
+fn Maker.look(mut m: Maker) -> Look {
+    let chars = m.chars()
+    Look.new(chars, m.change())
+}
+
+fn Maker.sides(mut m: Maker) -> Sides { Sides { top: m.length(), left: m.length(), bottom: m.length(), right: m.length() } }
+
+fn Maker.emu_sides(mut m: Maker) -> Sides { Sides { top: m.emu(), left: m.emu(), bottom: m.emu(), right: m.emu() } }
+
+fn Maker.margins(mut m: Maker) -> Margins {
+    Margins { top: m.a_length(), left: m.a_length(), bottom: m.a_length(), right: m.a_length() }
+}
+
+fn Maker.picture(mut m: Maker) -> Picture {
+    let media = m.pictures[m.next(m.pictures.len())]
+    let crop = Sides {}
+    if m.some() {
+        // In the order left, top, right, bottom.
+        crop.left = m.length()
+        crop.top = m.length()
+        crop.right = m.length()
+        crop.bottom = m.length()
+    }
+    Picture { media, crop }
+}
+
+fn Maker.box(mut m: Maker, depth: u64, mut story: Story) -> Option<str> {
+    if !m.some() { return .None }
+    let inner = m.story(story.next_id(), 6, depth + 1)
+    .Some(story.take_in(move inner))
+}
+
+fn Maker.shape(mut m: Maker, depth: u64, mut story: Story) -> Shape {
+    Shape {
+        preset: m.pick(["rect", "ellipse", "roundRect", "flowChartPredefinedProcess"]),
+        fill: if m.some() { .Some(drawing.Color.rgb(1, 2, 0xee)) } else { .None },
+        line: if m.some() { .Some(Outline { color: drawing.Color.rgb(0xff, 0, 0), width: m.emu() }) } else { .None },
+        dash: m.a_word("dash"),
+        text: m.box(depth, mut story),
+        insets: m.emu_sides(),
+        align: m.pick(["t", "ctr"]),
+    }
+}
+
+fn Maker.group(mut m: Maker, depth: u64, mut story: Story) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    for _ in 0..m.next(3) { out.push(Placed { x: m.emu(), y: m.emu(), drawing: m.drawing(depth + 1, mut story) }) }
+    out
+}
+
+fn Maker.drawing(mut m: Maker, depth: u64, mut story: Story) -> Drawing {
+    let kind = m.next(if depth < 3 { 4 } else { 2 })
+    let content: DrawingContent = if kind == 0 { .Picture(m.picture()) } else if kind < 3 { .Shape(m.shape(depth, mut story)) } else { .Group(m.group(depth, mut story)) }
+    Drawing {
+        width: m.emu(),
+        height: m.emu(),
+        content,
+        rotation: m.length(),
+        is_flipped_h: m.some(),
+        is_flipped_v: m.some(),
+        name: m.text(),
+        alt: m.text(),
+        anchor: m.an_anchor(),
+    }
+}
+
+fn Maker.an_anchor(mut m: Maker) -> Option<Anchor> {
+    if !m.some() { return .None }
+    .Some(Anchor {
+        horizontal: m.place(),
+        vertical: m.place(),
+        wrap: m.pick(["None", "Square", "Tight", "Through", "TopAndBottom"]),
+        side: "largest",
+        is_behind: m.some(),
+        distance: m.emu_sides(),
+        order: m.next(1000),
+        is_locked: m.some(),
+    })
+}
+
+fn Maker.place(mut m: Maker) -> Place {
+    Place { from: m.pick(["page", "column"]), position: if m.some() { .Align(m.pick(aligns())) } else { .Offset(m.emu()) } }
+}
+
+fn Maker.cells(mut m: Maker, count: u64) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for _ in 0..count {
+        out.push(Cell {
+            width: m.length(),
+            is_merged_left: m.some(),
+            merge: if m.flag() is .Some(starts) { .Some(if starts { Merge.Start } else { Merge.Continue }) } else { .None },
+            borders: m.edges(),
+            shade: m.a_shade(),
+            align: m.a_word("center"),
+            flow: m.a_word("btLr"),
+            margins: m.margins(),
+            is_unwrapped: m.some(),
+        })
+    }
+    out
+}
+
+fn Maker.a_float(mut m: Maker) -> Option<FloatingTable> {
+    if !m.some() { return .None }
+    .Some(FloatingTable { horizontal: "margin", vertical: "page", x: m.a_position(), y: m.a_position(), distance: m.sides() })
+}
+
+fn Maker.row(mut m: Maker) -> Row {
+    let count = m.next(5)
+    Row {
+        left: m.length(),
+        cells: m.cells(count),
+        height: m.a_height(),
+        is_header: m.some(),
+        cant_split: m.some(),
+        table: TableLook {
+            align: m.one_of(aligns()),
+            borders: m.edges(),
+            margins: m.margins(),
+            float: m.a_float(),
+            is_rtl: m.some(),
+            has_autofit: m.some(),
+            percent: m.a_length(),
+            spacing: m.a_length(),
+        },
+        change: m.change(),
+    }
+}
+
+fn note_kind(is_footnote: bool) -> NoteKind { if is_footnote { .Footnote } else { .Endnote } }
+
+fn Maker.story(mut m: Maker, next_id: u64, steps: u64, depth: u64) -> Finished {
+    let story = Story.new(next_id)
+    let looks: Vec<Look> = [Look.plain(), m.look(), m.look()]
+    let tables: u64 = 0
+    for _ in 0..steps {
+        let look = looks[m.next(3)].clone()
+        let step = m.next(20)
+        if step < 5 {
+            story.text(m.text(), look)
+        } else if step == 5 {
+            let font = m.text()
+            story.symbol(font, m.next(65536).to_u16(), look)
+        } else if step == 6 {
+            story.begin_field(look)
+        } else if step == 7 {
+            story.separate_field(look)
+        } else if step == 8 {
+            story.end_field(look)
+        } else if step == 9 {
+            let kind = note_kind(m.some())
+            let id = m.next(5)
+            story.note_reference(kind, id, if m.some() { .Custom } else { .Number }, look)
+        } else if step == 10 {
+            story.note_mark(note_kind(m.some()), look)
+        } else if step == 11 {
+            let id = m.next(5)
+            story.begin_comment(id)
+            story.end_comment(id)
+            story.comment_reference(id)
+        } else if step == 12 {
+            let id = m.next(5)
+            story.begin_bookmark(id, m.text())
+            story.end_bookmark(id)
+        } else if step == 13 && depth < 3 {
+            let drawing = m.drawing(depth, mut story)
+            story.drawing(drawing, look)
+        } else if step == 14 {
+            let most: u64 = if m.some() { 14 } else { 3 }
+            tables = m.next(most)
+        } else if step == 15 || step == 16 {
+            story.end_cell(tables)
+        } else if step == 17 {
+            story.end_row(tables, m.row())
+        } else {
+            let para = m.para()
+            let section: Option<str> = if m.some() { .Some(m.section(0).xml()) } else { .None }
+            story.end_para(tables, para, look, section)
+        }
+    }
+    story.finish()
+}
+
+fn Maker.columns(mut m: Maker) -> Vec<Column> {
+    let out: Vec<Column> = []
+    for _ in 0..m.next(4) { out.push(Column { width: m.length(), space: m.length() }) }
+    out
+}
+
+fn Maker.band_uses(mut m: Maker, count: u64) -> Vec<BandUse> {
+    let out: Vec<BandUse> = []
+    for band in 0..count { out.push(BandUse { kind: if m.some() { .Header } else { .Footer }, pages: m.pick(["default", "first", "even"]), band }) }
+    out
+}
+
+fn Maker.section(mut m: Maker, bands: u64) -> Section {
+    Section {
+        start: m.pick(["nextPage", "continuous"]),
+        width: m.length(),
+        height: m.length(),
+        is_landscape: m.some(),
+        margins: m.sides(),
+        header: m.length(),
+        footer: m.length(),
+        gutter: m.length(),
+        borders: m.edges(),
+        is_border_from_page: m.some(),
+        borders_on: "firstPage",
+        line_numbers: if m.some() { .Some(LineNumbers { every: m.small(), start: m.small(), distance: m.length(), restart: "newPage" }) } else { .None },
+        page_format: if m.some() { .Some(number_format(m.next(70))) } else { .None },
+        page_start: if m.some() { .Some(m.small().to_u64()) } else { .None },
+        columns: m.next(4),
+        column_gap: m.length(),
+        uneven: m.columns(),
+        has_column_line: m.some(),
+        has_title_page: m.some(),
+        vertical: m.a_word("center"),
+        is_rtl: m.some(),
+        grid: if m.some() { .Some(Grid { kind: "lines", pitch: m.length() }) } else { .None },
+        footnote_format: m.a_word("lowerRoman"),
+        endnote_format: m.a_word("chicago"),
+        bands: m.band_uses(bands),
+    }
+}
+
+fn Maker.list_level(mut m: Maker) -> ListLevel {
+    ListLevel {
+        start: m.length(),
+        format: number_format(m.next(70)),
+        text: m.text(),
+        follow: m.pick(["tab", "space"]),
+        align: m.pick(aligns()),
+        is_legal: m.some(),
+        restart: if m.some() { .Some(m.next(12)) } else { .None },
+        style: m.a_text(),
+        para: m.para(),
+        chars: m.chars(),
+    }
+}
+
+fn Maker.notes(mut m: Maker, mut next_id: u64) -> Vec<Finished> {
+    let out: Vec<Finished> = []
+    for _ in 0..m.next(3) {
+        out.push(m.story(next_id, 10, 1))
+        next_id = out[out.len() - 1].next_id
+    }
+    out
+}
+
+fn Maker.new_styles(mut m: Maker) -> Vec<Style> {
+    let out: Vec<Style> = []
+    for _ in 0..m.next(4) {
+        out.push(Style {
+            kind: if m.some() { .Character } else { .Paragraph },
+            id: m.text(),
+            name: m.text(),
+            based_on: m.a_text(),
+            next: m.a_text(),
+            is_default: m.some(),
+            para: m.para(),
+            chars: m.chars(),
+        })
+    }
+    out
+}
+
+fn Maker.lists(mut m: Maker) -> Vec<List> {
+    let out: Vec<List> = []
+    for _ in 0..m.next(3) {
+        let levels: Vec<ListLevel> = []
+        for _ in 0..m.next(11) { levels.push(m.list_level()) }
+        out.push(List { levels })
+    }
+    out
+}
+
+fn Maker.list_uses(mut m: Maker) -> Vec<ListUse> {
+    let out: Vec<ListUse> = []
+    for _ in 0..m.next(4) {
+        let list = m.next(3)
+        let changes: Vec<LevelChange> = []
+        for _ in 0..m.next(3) {
+            changes.push(LevelChange { level: m.next(11), start: m.a_length(), look: if m.some() { .Some(m.list_level()) } else { .None } })
+        }
+        out.push(ListUse { list, changes })
+    }
+    out
+}
+
+fn Maker.parts(mut m: Maker) -> Parts {
+    let body = m.story(0, 60, 0)
+    let count = m.next(3)
+    let next_id = body.next_id
+    let bands: Vec<Band> = []
+    for _ in 0..count {
+        let kind: BandKind = if m.some() { .Header } else { .Footer }
+        let text = m.story(next_id, 10, 1)
+        next_id = text.next_id
+        bands.push(Band { kind, text })
+    }
+    let footnotes = m.notes(mut next_id)
+    let endnotes = m.notes(mut next_id)
+    let comments: Vec<Comment> = []
+    for _ in 0..m.next(3) {
+        let by = Stamp { author: m.text(), date: m.a_word("2020") }
+        let initials = m.text()
+        let text = m.story(next_id, 10, 1)
+        next_id = text.next_id
+        comments.push(Comment { by, initials, text })
+    }
+    Parts {
+        body,
+        section: m.section(count).xml(),
+        chars: m.chars(),
+        styles: m.new_styles(),
+        lists: m.lists(),
+        list_uses: m.list_uses(),
+        bands,
+        footnotes,
+        endnotes,
+        comments,
+        media: std.mem.replace(mut m.media, Media.new()),
+        tab_width: m.a_length(),
+        is_even_and_odd: m.some(),
+        has_mirrored_margins: m.some(),
+        is_tracking: m.some(),
+        is_gutter_at_top: m.some(),
+        footnote_format: m.a_word("chicago"),
+        endnote_format: m.a_word("decimal"),
+        properties: Properties { title: m.text(), author: m.text(), subject: m.text(), keywords: m.text() },
+        macros: if m.some() { .Some(Macros { project: std.bytes.of_str("project"), data: "<data/>", keys: m.a_word("<keys/>") }) } else { .None },
+    }
+}
+
+/// All parts of a file, one after another. The pictures of these documents are not all text.
+fn parts_text(file: Vec<u8>) -> str fails { office_files.Error } {
+    let package = office_files.Package.open(file.clone(), .Word)?
+    let out: Vec<str> = []
+    for name in package.names() { out.push("== $name\n${std.text.from_utf8_lossy(package.read(name)?)}\n") }
+    out.sort()
+    std.text.join(out, "")
+}
+
+/// A dump without the fields that text is in: Rust doesn't end those that began in an earlier paragraph.
+fn without_fields(dump: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while true {
+        let at = dump.find_from(" field=\"", from) catch { NotFound { .. } => break }
+        out.push(dump[from..at])
+        from = at + 8
+        while from < dump.len() && dump.byte(from) != '"' { from += if dump.byte(from) == '\\' { 2 } else { 1 } }
+        from = std.num.min(from + 1, dump.len())
+    }
+    out.push(dump[from..dump.len()])
+    out
+}
+
+/// The document of one seed: how its layers and all its parts look, and the file itself.
+fn written(i: u64, mut file: Vec<u8>) -> str fails { office_files.Error, doc_files.Error } {
+    let m = Maker { random: (((i + 1) * 0x9e3779b9) & 0xffffffff).to_u32(), media: Media.new(), pictures: [] }
+    let pictures: Vec<Vec<u8>> = [b"\x89PNG one".to_vec(), b"\xff\xd8\xff two".to_vec(), b"GIF89a".to_vec(), b"BM".to_vec(), b"II*\0".to_vec(), b"MM\0*".to_vec(), b"\xd7\xcd\xc6\x9a".to_vec(), b"\x02\0\x09\0".to_vec(), b"what".to_vec()]
+    for picture in pictures {
+        if m.media.add(picture.clone()) is .Some(at) { m.pictures.push(at) }
+    }
+    // One that isn't there.
+    m.pictures.push(77)
+    let own = m.chars()
+    let style = m.chars()
+    let runs: Vec<Chars> = [m.chars()]
+    let out = ""
+    out.push(own.beyond(style, runs.get_view(0)).xml())
+    out.push(own.beyond(style, .None).xml())
+    own.fill_from(style)
+    out.push(own.xml())
+    let para = m.para()
+    let under = m.para()
+    let both = para.clone()
+    both.fill_from(under)
+    out.push(both.xml())
+    // Rust forgets that the indents are mirrored.
+    para.mirror = .None
+    under.mirror = .None
+    out.push(para.beyond(under).xml())
+    let parts = m.parts()
+    file = parts.build()?
+    out.push("\n")
+    out.push(parts_text(file)?)
+    out
+}
+
+test "written documents are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}written.json")?
+        let hashes = all.get("hashes")?
+        let first = all.get("first")?
+        let wrong: Vec<str> = []
+        for i in 0..hashes.len() {
+            let file: Vec<u8> = []
+            let out = written(i, mut file)?
+            if i < first.len() { assert office_fixtures.difference(out, first.at(i)?.as_str() ?? "") == "" }
+            if "${doc_files.hash_of(out)} ${doc_files.hash_of(without_fields(doc_files.dump(move file)))}" != (hashes.at(i)?.as_str() ?? "") { wrong.push("${i + 1}") }
+        }
+        assert std.text.join(wrong, " ") == ""
+    }
+}
+
+fn from_hex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 { out.push((std.num.parse_u64_radix(text[i * 2..i * 2 + 2], 16) ?? 0).to_u8()) }
+    out
+}
+
+fn to_hex(b: [u8]) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..b.len { out.push_hex(b[i].to_u64(), 2, .Lower) }
+    out.finish()
+}
+
+fn names_of(count: u64, kind: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..count {
+        out.push(match kind {
+            "shades" => shade_name(i)
+            "highlights" => highlight_name(i)
+            "formats" => number_format(i)
+            "presets" => preset(i)
+            "across" => across(i) ?? ""
+            _ => down(i) ?? ""
+        })
+    }
+    std.json.encode(out)
+}
+
+test "what older files have in common is the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}older.json")?
+        for kind in ["shades", "highlights", "formats", "presets", "across", "down"] {
+            let wanted = all.get(kind)?
+            assert names_of(wanted.len(), kind) == wanted.encode()
+        }
+        let ids = StyleIds.new()
+        let names = all.get("ids")?
+        for i in 0..names.len() { assert ids.next(names.at(i)?.at(0)?.as_str() ?? "") == (names.at(i)?.at(1)?.as_str() ?? "") }
+        let dates = all.get("dates")?
+        for i in 0..dates.len() {
+            let made = date((dates.at(i)?.at(0)?.as_u64() ?? 0).to_u32())
+            assert (made ?? "null") == (dates.at(i)?.at(1)?.as_str() ?? "null")
+        }
+        let bitmaps = all.get("bitmaps")?
+        for i in 0..bitmaps.len() {
+            let made = bitmap_file(from_hex(bitmaps.at(i)?.at(0)?.as_str() ?? ""))
+            assert (if made is .Some(b) { to_hex(b) } else { "null" }) == (bitmaps.at(i)?.at(1)?.as_str() ?? "null")
+        }
+        let placed = all.get("placeable")?
+        assert to_hex(placeable(b"abc", [0, 0, 100, 200], 1440)) == (placed.at(0)?.as_str() ?? "")
+        assert to_hex(placeable(b"", [-40000, 40000, -2147483648, 2147483647], 0)) == (placed.at(1)?.as_str() ?? "")
+        assert to_hex(placeable(b"x", [-1, -2, 3, 4], 1099511627776)) == (placed.at(2)?.as_str() ?? "")
+        assert is_plain_field("embed") && is_plain_field("FormCheckBox") && !is_plain_field("PAGE") && !is_plain_field("")
+    }
+}
+
+test "names of styles that become ids" {
+    let ids = StyleIds.new()
+    // Rust writes "SSa".
+    assert ids.next("ßa") == "ßa"
+    assert ids.next("ßa") == "ßa2"
+}

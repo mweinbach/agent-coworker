@@ -1,0 +1,403 @@
+namespace doc_files.wml
+
+@derive(Copy, Eq, Show)
+pub enum Paint {
+    /// Black, or white on something dark.
+    Auto,
+    Color(drawing.Color),
+}
+
+fn Paint.text(p: Paint) -> str {
+    match p {
+        .Auto => "auto"
+        .Color(c) => doc_files.color_hex(c)
+    }
+}
+
+@derive(Eq, Show)
+pub struct Border {
+    /// Such as `single`. `nil` is for a place that has no border whatever a style says.
+    pub style: str,
+    /// Eighths of a point.
+    pub size: u8 = 0
+    /// The points between the border and the text.
+    pub space: u8 = 0
+    pub color: Paint = Paint.Auto
+    pub has_shadow: bool = false
+}
+
+pub fn Border.none() -> Border { Border { style: "nil" } }
+
+fn Border.write(b: Border, tag: str, mut out: str) {
+    if b.style == "nil" {
+        out.push("<w:$tag w:val=\"nil\"/>")
+        return
+    }
+    out.push("<w:$tag")
+    attribute(mut out, "w:val", b.style)
+    number(mut out, "w:sz", between(b.size.to_i64(), 2, 96))
+    number(mut out, "w:space", between(b.space.to_i64(), 0, 31))
+    attribute(mut out, "w:color", b.color.text())
+    if b.has_shadow { out.push(" w:shadow=\"1\"") }
+    out.push("/>")
+}
+
+/// The borders of a paragraph, a cell, a table, or a page. The ones inside are for tables. A paragraph has `inside_h` for
+/// the line between it and the next one.
+@derive(Eq, Show)
+pub struct Edges {
+    pub top: Option<Border> = .None
+    pub left: Option<Border> = .None
+    pub bottom: Option<Border> = .None
+    pub right: Option<Border> = .None
+    pub inside_h: Option<Border> = .None
+    pub inside_v: Option<Border> = .None
+}
+
+pub fn Edges.is_empty(e: Edges) -> bool {
+    e.top.is_none() && e.left.is_none() && e.bottom.is_none() && e.right.is_none() && e.inside_h.is_none() && e.inside_v.is_none()
+}
+
+fn write_edge(mut out: str, tag: str, border: Option<Border>) { if border is .Some(b) { b.write(tag, mut out) } }
+
+/// `start` is the tag with attributes.
+fn Edges.write(e: Edges, tag: str, start: str, inside_h: Option<str>, inside_v: Option<str>, mut out: str) {
+    if e.is_empty() { return }
+    out.push("<w:$start>")
+    write_edge(mut out, "top", e.top)
+    write_edge(mut out, "left", e.left)
+    write_edge(mut out, "bottom", e.bottom)
+    write_edge(mut out, "right", e.right)
+    if inside_h is .Some(name) { write_edge(mut out, name, e.inside_h) }
+    if inside_v is .Some(name) { write_edge(mut out, name, e.inside_v) }
+    out.push("</w:$tag>")
+}
+
+fn Edges.write_table(e: Edges, mut out: str) { e.write("tblBorders", "tblBorders", .Some("insideH"), .Some("insideV"), mut out) }
+
+@derive(Eq, Show)
+pub struct Shade { pub pattern: str, pub front: Paint, pub back: Paint }
+
+pub fn Shade.solid(color: Paint) -> Shade { Shade { pattern: "clear", front: .Auto, back: color } }
+
+fn Shade.write(s: Shade, mut out: str) {
+    out.push("<w:shd")
+    attribute(mut out, "w:val", s.pattern)
+    attribute(mut out, "w:color", s.front.text())
+    attribute(mut out, "w:fill", s.back.text())
+    out.push("/>")
+}
+
+priv const SHADES: [str; 26] = [
+    "clear", "solid", "pct5", "pct10", "pct20", "pct25", "pct30", "pct40", "pct50", "pct60", "pct70", "pct75", "pct80", "pct90",
+    "horzStripe", "vertStripe", "reverseDiagStripe", "diagStripe", "horzCross", "diagCross", "thinHorzStripe", "thinVertStripe",
+    "thinReverseDiagStripe", "thinDiagStripe", "thinHorzCross", "thinDiagCross",
+]
+
+/// From 2.5 to 97.5 percent, by the nearest name that there is.
+priv const FINE_SHADES: [str; 27] = [
+    "pct5", "pct10", "pct12", "pct15", "pct15", "pct20", "pct25", "pct30", "pct35", "pct37", "pct40", "pct45", "pct45", "pct50",
+    "pct55", "pct55", "pct62", "pct65", "pct65", "pct70", "pct75", "pct80", "pct85", "pct87", "pct90", "pct95", "pct95",
+]
+
+/// The pattern of a shade by the number that `.doc` and `.rtf` files have for it.
+pub fn shade_name(index: u64) -> str {
+    if index < 26 { return "${SHADES[index]}" }
+    if index >= 35 && index < 62 { return "${FINE_SHADES[index - 35]}" }
+    "clear"
+}
+
+priv const HIGHLIGHTS: [str; 17] = [
+    "none", "black", "blue", "cyan", "green", "magenta", "red", "yellow", "white", "darkBlue", "darkCyan", "darkGreen",
+    "darkMagenta", "darkRed", "darkYellow", "darkGray", "lightGray",
+]
+
+/// The name of one of the 16 colors that older files have numbers for.
+pub fn highlight_name(index: u64) -> str { if index < 17 { "${HIGHLIGHTS[index]}" } else { "none" } }
+
+@derive(Eq, Show)
+pub struct Fonts {
+    pub latin: Option<str> = .None
+    /// For characters beyond ASCII that are neither East Asian nor complex.
+    pub other: Option<str> = .None
+    pub east_asia: Option<str> = .None
+    pub complex: Option<str> = .None
+}
+
+/// One font for everything.
+pub fn Fonts.all(name: str) -> Fonts {
+    Fonts { latin: .Some(name.clone()), other: .Some(name.clone()), east_asia: .Some(name.clone()), complex: .Some(name.clone()) }
+}
+
+/// The formatting of text. What is missing comes from a style.
+@derive(Eq, Show)
+pub struct Chars {
+    /// The id of a character style.
+    pub style: Option<str> = .None
+    pub fonts: Fonts = Fonts {}
+    pub bold: Option<bool> = .None
+    pub bold_complex: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub italic_complex: Option<bool> = .None
+    pub caps: Option<bool> = .None
+    pub small_caps: Option<bool> = .None
+    pub strike: Option<bool> = .None
+    pub double_strike: Option<bool> = .None
+    pub outline: Option<bool> = .None
+    pub shadow: Option<bool> = .None
+    pub emboss: Option<bool> = .None
+    pub imprint: Option<bool> = .None
+    pub hidden: Option<bool> = .None
+    pub color: Option<Paint> = .None
+    /// More room after each character.
+    pub spacing: Option<i64> = .None
+    /// The width in percent.
+    pub scale: Option<i64> = .None
+    /// From which size on, in half points, pairs of letters are kerned.
+    pub kern: Option<i64> = .None
+    /// Half points above the line.
+    pub raised: Option<i64> = .None
+    /// Half points.
+    pub size: Option<i64> = .None
+    pub size_complex: Option<i64> = .None
+    pub highlight: Option<str> = .None
+    pub underline: Option<str> = .None
+    pub underline_color: Option<Paint> = .None
+    pub border: Option<Border> = .None
+    pub shade: Option<Shade> = .None
+    /// `superscript`, `subscript`, or `baseline`.
+    pub vertical: Option<str> = .None
+    pub rtl: Option<bool> = .None
+    pub language: Option<str> = .None
+}
+
+/// A value inside what a file takes.
+fn within(value: Option<i64>, low: i64, high: i64) -> Option<i64> { .Some(between(value?, low, high)) }
+
+fn write_font(mut out: str, name: str, font: Option<str>) { if font is .Some(f) { attribute(mut out, name, f) } }
+
+/// What goes in `w:rPr`, in the order that the format asks for.
+pub fn Chars.xml(c: Chars) -> str {
+    let out = ""
+    text_value(mut out, "rStyle", c.style)
+    let f = c.fonts
+    if f.latin.is_some() || f.other.is_some() || f.east_asia.is_some() || f.complex.is_some() {
+        out.push("<w:rFonts")
+        write_font(mut out, "w:ascii", f.latin)
+        write_font(mut out, "w:hAnsi", f.other)
+        write_font(mut out, "w:eastAsia", f.east_asia)
+        write_font(mut out, "w:cs", f.complex)
+        out.push("/>")
+    }
+    switch(mut out, "b", c.bold)
+    switch(mut out, "bCs", c.bold_complex)
+    switch(mut out, "i", c.italic)
+    switch(mut out, "iCs", c.italic_complex)
+    switch(mut out, "caps", c.caps)
+    switch(mut out, "smallCaps", c.small_caps)
+    switch(mut out, "strike", c.strike)
+    switch(mut out, "dstrike", c.double_strike)
+    switch(mut out, "outline", c.outline)
+    switch(mut out, "shadow", c.shadow)
+    switch(mut out, "emboss", c.emboss)
+    switch(mut out, "imprint", c.imprint)
+    switch(mut out, "vanish", c.hidden)
+    if c.color is .Some(p) { text_value(mut out, "color", .Some(p.text())) }
+    number_value(mut out, "spacing", within(c.spacing, -MAX_TWIPS, MAX_TWIPS))
+    number_value(mut out, "w", within(c.scale, 1, 600))
+    number_value(mut out, "kern", within(c.kern, 0, 3276))
+    number_value(mut out, "position", within(c.raised, -3168, 3168))
+    number_value(mut out, "sz", within(c.size, 2, 3276))
+    number_value(mut out, "szCs", within(c.size_complex, 2, 3276))
+    text_value(mut out, "highlight", c.highlight)
+    if c.underline.is_some() || c.underline_color.is_some() {
+        out.push("<w:u")
+        if c.underline is .Some(kind) { attribute(mut out, "w:val", kind) }
+        if c.underline_color is .Some(p) { attribute(mut out, "w:color", p.text()) }
+        out.push("/>")
+    }
+    write_edge(mut out, "bdr", c.border)
+    if c.shade is .Some(s) { s.write(mut out) }
+    text_value(mut out, "vertAlign", c.vertical)
+    switch(mut out, "rtl", c.rtl)
+    text_value(mut out, "lang", c.language)
+    out
+}
+
+@derive(Eq, Show)
+pub struct Tab {
+    pub position: i64,
+    /// `clear` takes away a tab of a style.
+    pub align: str,
+    pub leader: str,
+}
+
+/// Where something is.
+@derive(Eq, Show)
+pub enum Position {
+    Offset(i64),
+    /// `left`, `center`, `bottom`, and so on.
+    Align(str),
+}
+
+@derive(Copy, Eq, Show)
+pub struct Height {
+    pub twips: i64,
+    /// Whether it can't grow.
+    pub is_exact: bool,
+}
+
+/// A large first letter: the lines that it takes up, and whether it stands in the margin.
+@derive(Copy, Eq, Show)
+pub struct DropCap { pub lines: i64, pub is_in_margin: bool }
+
+/// A paragraph that has a place on the page apart from the text around it.
+@derive(Eq, Show)
+pub struct Frame {
+    pub width: Option<i64> = .None
+    pub height: Option<Height> = .None
+    pub x: Option<Position> = .None
+    pub y: Option<Position> = .None
+    /// What the places are from: `page`, `margin`, or `text`.
+    pub horizontal: Option<str> = .None
+    pub vertical: Option<str> = .None
+    pub wrap: Option<str> = .None
+    pub space_h: Option<i64> = .None
+    pub space_v: Option<i64> = .None
+    pub drop_cap: Option<DropCap> = .None
+}
+
+/// ` w:x="12"`, or ` w:xAlign="center"` with the name for that.
+fn write_position(mut out: str, name: str, align: str, at: Option<Position>) {
+    let .Some(place) = at else { return }
+    match place {
+        .Offset(by) => number(mut out, name, length(by))
+        .Align(to) => attribute(mut out, align, to)
+    }
+}
+
+fn Frame.write(f: Frame, mut out: str) {
+    out.push("<w:framePr")
+    if f.drop_cap is .Some(cap) {
+        attribute(mut out, "w:dropCap", if cap.is_in_margin { "margin" } else { "drop" })
+        number(mut out, "w:lines", between(cap.lines, 1, 10))
+    }
+    if f.width is .Some(w) { number(mut out, "w:w", length(w)) }
+    if f.height is .Some(h) {
+        number(mut out, "w:h", length(h.twips))
+        attribute(mut out, "w:hRule", if h.is_exact { "exact" } else { "atLeast" })
+    }
+    if f.space_h is .Some(by) { number(mut out, "w:hSpace", length(by)) }
+    if f.space_v is .Some(by) { number(mut out, "w:vSpace", length(by)) }
+    if f.wrap is .Some(name) { attribute(mut out, "w:wrap", name) }
+    if f.horizontal is .Some(name) { attribute(mut out, "w:hAnchor", name) }
+    if f.vertical is .Some(name) { attribute(mut out, "w:vAnchor", name) }
+    write_position(mut out, "w:x", "w:xAlign", f.x)
+    write_position(mut out, "w:y", "w:yAlign", f.y)
+    out.push("/>")
+}
+
+/// The list and the level that give a paragraph its number. Lists count from 1, by their place in [[Parts.list_uses]]. List 0
+/// takes away the number of a style.
+@derive(Copy, Eq, Show)
+pub struct ListPlace { pub list: u64, pub level: u64 }
+
+/// The room for a line. `auto` is in 240ths of a line. The others are `exact` and `atLeast`.
+@derive(Eq, Show)
+pub struct LineHeight { pub value: i64, pub rule: str }
+
+/// The formatting of a paragraph. What is missing comes from a style.
+@derive(Eq, Show)
+pub struct Para {
+    /// The id of a paragraph style.
+    pub style: Option<str> = .None
+    pub keep_next: Option<bool> = .None
+    pub keep_lines: Option<bool> = .None
+    pub page_break_before: Option<bool> = .None
+    pub frame: Option<Frame> = .None
+    pub widow_control: Option<bool> = .None
+    pub list: Option<ListPlace> = .None
+    pub no_line_numbers: Option<bool> = .None
+    pub borders: Edges = Edges {}
+    pub shade: Option<Shade> = .None
+    pub tabs: Vec<Tab> = []
+    pub no_hyphens: Option<bool> = .None
+    pub rtl: Option<bool> = .None
+    pub before: Option<i64> = .None
+    pub after: Option<i64> = .None
+    pub before_auto: Option<bool> = .None
+    pub after_auto: Option<bool> = .None
+    pub line: Option<LineHeight> = .None
+    pub left: Option<i64> = .None
+    pub right: Option<i64> = .None
+    /// Negative for a hanging indent.
+    pub first: Option<i64> = .None
+    pub contextual: Option<bool> = .None
+    pub mirror: Option<bool> = .None
+    pub align: Option<str> = .None
+    /// 0 for the level of a first heading, 9 for the text.
+    pub outline: Option<i64> = .None
+}
+
+priv const MAX_TABS: u64 = 128
+
+/// What goes in `w:pPr` before its `w:rPr`, in the order that the format asks for.
+pub fn Para.xml(p: Para) -> str {
+    let out = ""
+    text_value(mut out, "pStyle", p.style)
+    switch(mut out, "keepNext", p.keep_next)
+    switch(mut out, "keepLines", p.keep_lines)
+    switch(mut out, "pageBreakBefore", p.page_break_before)
+    if p.frame is .Some(f) { f.write(mut out) }
+    switch(mut out, "widowControl", p.widow_control)
+    if p.list is .Some(l) { out.push("<w:numPr><w:ilvl w:val=\"${std.num.min(l.level, 8)}\"/><w:numId w:val=\"${l.list}\"/></w:numPr>") }
+    switch(mut out, "suppressLineNumbers", p.no_line_numbers)
+    p.borders.write("pBdr", "pBdr", .Some("between"), .None, mut out)
+    if p.shade is .Some(s) { s.write(mut out) }
+    write_tabs(mut out, p.tabs)
+    switch(mut out, "suppressAutoHyphens", p.no_hyphens)
+    switch(mut out, "bidi", p.rtl)
+    let spacing = ""
+    if p.before is .Some(by) { number(mut spacing, "w:before", between(by, 0, MAX_TWIPS)) }
+    if p.after is .Some(by) { number(mut spacing, "w:after", between(by, 0, MAX_TWIPS)) }
+    if p.before_auto is .Some(on) { number(mut spacing, "w:beforeAutospacing", if on { 1 } else { 0 }) }
+    if p.after_auto is .Some(on) { number(mut spacing, "w:afterAutospacing", if on { 1 } else { 0 }) }
+    if p.line is .Some(l) {
+        number(mut spacing, "w:line", between(l.value, 1, MAX_TWIPS))
+        attribute(mut spacing, "w:lineRule", l.rule)
+    }
+    if !spacing.is_empty() { out.push("<w:spacing$spacing/>") }
+    let indent = ""
+    if p.left is .Some(by) { number(mut indent, "w:left", length(by)) }
+    if p.right is .Some(by) { number(mut indent, "w:right", length(by)) }
+    if p.first is .Some(by) {
+        if by < 0 { number(mut indent, "w:hanging", -length(by)) } else { number(mut indent, "w:firstLine", length(by)) }
+    }
+    if !indent.is_empty() { out.push("<w:ind$indent/>") }
+    switch(mut out, "contextualSpacing", p.contextual)
+    switch(mut out, "mirrorIndents", p.mirror)
+    text_value(mut out, "jc", p.align)
+    number_value(mut out, "outlineLvl", within(p.outline, 0, 9))
+    out
+}
+
+fn write_tabs(mut out: str, tabs: Vec<Tab>) {
+    if tabs.is_empty() { return }
+    let sorted = tabs.clone()
+    sorted.sort_by() { a, b => a.position.cmp(b.position) }
+    out.push("<w:tabs>")
+    let last: Option<i64> = .None
+    let count: u64 = 0
+    for tab in sorted {
+        if last == .Some(tab.position) { continue }
+        last = .Some(tab.position)
+        count += 1
+        if count > MAX_TABS { break }
+        out.push("<w:tab")
+        attribute(mut out, "w:val", tab.align)
+        if tab.leader != "none" { attribute(mut out, "w:leader", tab.leader) }
+        number(mut out, "w:pos", length(tab.position))
+        out.push("/>")
+    }
+    out.push("</w:tabs>")
+}

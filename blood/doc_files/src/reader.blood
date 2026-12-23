@@ -1,0 +1,287 @@
+namespace doc_files
+
+/// Tables in tables and text boxes in text boxes that are deeper than this are left out.
+priv const MAX_NESTING: u64 = 12
+
+/// Elements in elements inside of a paragraph that are deeper than this are left out.
+priv const MAX_INLINE: u64 = 32
+
+/// More fields in fields, and more comments on one place, are not told apart.
+priv const MAX_FIELDS: u64 = 32
+priv const MAX_COMMENTS: u64 = 64
+priv const MAX_CODE: u64 = 4096
+
+/// A field that has begun. It can go over several paragraphs.
+@derive(Eq)
+struct Field {
+    code: str,
+    /// Whether its result has begun.
+    is_shown: bool,
+    /// How many pieces the paragraph had when the field began. None once that paragraph has ended.
+    pieces: Option<u64>,
+}
+
+/// The fields and comments that go on in the next block.
+@derive(Eq)
+struct Open { fields: Vec<Field>, comments: Vec<str> }
+
+fn Open.new() -> Open { Open { fields: [], comments: [] } }
+
+fn Open.is_empty(o: Open) -> bool { o.fields.is_empty() && o.comments.is_empty() }
+
+/// The number of an item of a list, with its list and level.
+@derive(Eq)
+struct Number { list: i64, level: u64, text: str }
+
+/// What blocks are read from.
+@derive(Copy)
+struct Source {
+    docx: view Docx,
+    x: view office_files.Xml,
+    formats: view Formats,
+    tree: u64,
+}
+
+fn Docx.source(d: Docx, tree: u64) -> Source { Source { docx: d, x: d.package.trees[tree], formats: d.formats, tree } }
+
+/// What one block leaves for the next, while blocks are read in order.
+struct State {
+    /// Of the part that is read. Only there once the first one is needed.
+    relations: Option<std.BTreeMap<str, office_files.Relation>>,
+    /// The ids of the relations that something asked for, until someone takes them.
+    asked: std.BTreeSet<str>,
+    counters: Counters,
+    /// What the blocks before this one began and did not end.
+    open: Open,
+    /// The numbers of the items so far, until someone takes them.
+    numbers: Vec<Number>,
+    /// Whether the items get the numbers that come next. If not, theirs were worked out before.
+    is_counting: bool,
+    known: Vec<Number>,
+    next_known: u64,
+    /// Whether an item was not the one that the known number was for.
+    has_other_items: bool,
+    /// Whether a paragraph began in a field or a comment.
+    has_carried: bool,
+    /// The stamp for the next block. 0 when there are none.
+    stamp: u64,
+    depth: u64,
+}
+
+fn State.new() -> State {
+    State {
+        relations: .None, asked: std.BTreeSet.new(), counters: Counters.new(), open: Open.new(), numbers: [], is_counting: true, known: [], next_known: 0,
+        has_other_items: false, has_carried: false, stamp: 0, depth: 0,
+    }
+}
+
+/// Begins with something that is separate from what was read before, such as another note of the same part.
+fn State.start_again(mut r: State) {
+    r.counters = Counters.new()
+    r.open = Open.new()
+    r.numbers = []
+    r.asked = std.BTreeSet.new()
+}
+
+/// The blocks right inside of an element of a part, whose tree this is.
+pub fn Docx.blocks_in(d: Docx, tree: u64, parent: office_files.NodeId) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let r = State.new()
+    r.read_blocks(d.source(tree), parent, .None, mut out)
+    out
+}
+
+/// One paragraph for itself. The number in its list and the fields that began before it are not known.
+pub fn Docx.one_para(d: Docx, at: At) -> Para {
+    let r = State.new()
+    r.para(d.source(at.tree), at.node, .None)
+}
+
+/// One table for itself.
+pub fn Docx.one_table(d: Docx, at: At) -> Table {
+    let r = State.new()
+    r.table(d.source(at.tree), at.node)
+}
+
+fn State.next_stamp(mut r: State) -> u64 {
+    if r.stamp == 0 { return 0 }
+    r.stamp += 1
+    r.stamp - 1
+}
+
+fn State.read_blocks(mut r: State, src: Source, parent: office_files.NodeId, cell: Option<view CellText>, mut out: Vec<Block>) {
+    let next = src.x.first_element(parent)
+    while next is .Some(node) {
+        r.read_child(src, node, cell, mut out)
+        next = src.x.next_element(node)
+    }
+}
+
+/// Reads one element among blocks, which can hold several of them.
+fn State.read_child(mut r: State, src: Source, node: office_files.NodeId, cell: Option<view CellText>, mut out: Vec<Block>) {
+    match src.x.tag(node) {
+        "p" => out.push(Block.of_para(r.para(src, node, cell)))
+        "tbl" => {
+            if r.depth >= MAX_NESTING { return }
+            r.depth += 1
+            out.push(Block.of_table(r.table(src, node)))
+            r.depth -= 1
+        }
+        "sdt" => if src.x.child(node, "sdtContent") is .Some(content) { r.read_blocks(src, content, cell, mut out) }
+        "customXml" | "ins" | "moveTo" => r.read_blocks(src, node, cell, mut out)
+        "commentRangeStart" => if src.x.attr(node, "id") is .Some(id) { r.start_comment(id) }
+        "commentRangeEnd" => if src.x.attr(node, "id") is .Some(id) { r.end_comment(id) }
+        _ => {}
+    }
+}
+
+fn State.start_comment(mut r: State, id: str) {
+    if r.open.comments.len() < MAX_COMMENTS { r.open.comments.push("$id") }
+}
+
+fn State.end_comment(mut r: State, id: str) {
+    if !r.open.comments.contains(id) { return }
+    r.open.comments = r.open.comments.filter { c => c != id }
+}
+
+/// The relation with this id, of the part that is read.
+fn State.relation(mut r: State, src: Source, id: str) -> Option<office_files.Relation> {
+    r.asked.insert("$id")
+    if r.relations.is_none() { r.relations = .Some(relations_by_id(src.docx, src.tree)) }
+    if r.relations is .Some(all) { return all.get_cloned(id) }
+    .None
+}
+
+fn relations_by_id(d: Docx, tree: u64) -> std.BTreeMap<str, office_files.Relation> {
+    let out: std.BTreeMap<str, office_files.Relation> = std.BTreeMap.new()
+    // The first one with an id counts.
+    for r in d.relations(tree) { if !out.contains(r.id) { out.insert("${r.id}", r.clone()) } }
+    out
+}
+
+/// The part that an id is for. None when it is missing, or not in the file.
+fn State.part_for(mut r: State, src: Source, id: Option<str>) -> Option<str> {
+    let relation = r.relation(src, id?)?
+    if relation.path == "" { .None } else { .Some("${relation.path}") }
+}
+
+/// A paragraph that is being read.
+struct Draft {
+    para: Para,
+    /// How text without formatting of its own looks, and its place among the looks once there is some.
+    base: RunProps,
+    plain: Option<u32>,
+    comments: Vec<Span>,
+    /// The code and the link of the open fields, once something needs them.
+    shown: Option<ShownField>,
+}
+
+@derive(Copy)
+struct ShownField { field: u32, link: Option<u32> }
+
+/// What the elements around a run say about it.
+@derive(Copy)
+struct Context {
+    link: Option<u32> = .None
+    change: Option<u32> = .None
+    /// The innermost `w:fldSimple`, and how many fields had begun before it.
+    field: Option<u32> = .None
+    fields_before: u64 = 0
+}
+
+/// The run and the element that a piece is from.
+@derive(Copy)
+struct Origin { run: office_files.NodeId, node: office_files.NodeId }
+
+fn State.para(mut r: State, src: Source, node: office_files.NodeId, cell: Option<view CellText>) -> Para {
+    let stamp = r.next_stamp()
+    if !r.open.is_empty() { r.has_carried = true }
+    let theme: view Theme = src.formats.theme
+    let ppr = src.x.child(node, "pPr")
+    let direct = if ppr is .Some(p) { ParaProps.read(src.x, p, theme) } else { ParaProps {} }
+    let resolved = src.formats.paragraph(move direct, cell)
+    let mark_node: Option<office_files.NodeId> = if ppr is .Some(p) { src.x.child(p, "rPr") } else { .None }
+    let mark = if mark_node is .Some(m) {
+        src.formats.run(RunProps.read(src.x, m, theme), resolved.run)
+    } else {
+        resolved.run.clone()
+    }
+    let label: Option<Label> = .None
+    if resolved.para.num_id is .Some(id) { if id != 0 { label = r.label(src, id, resolved.para.num_level ?? 0, mark) } }
+    let Resolved { para: props, run: base } = resolved
+    let d = Draft {
+        para: Para {
+            id: src.docx.id_of(src.tree, node), stamp, node, props, looks: [mark], text: "", pieces: [], label,
+            section: if ppr is .Some(p) { src.x.child(p, "sectPr") } else { .None },
+            mark_change: if mark_node is .Some(m) { mark_change(src.x, m) } else { .None },
+            comments: [], bookmarks: [], links: [], fields: [], changes: [], objects: [], details: [],
+        },
+        base, plain: if mark_node.is_none() { .Some(0) } else { .None }, comments: [], shown: .None,
+    }
+    for id in r.open.comments { d.comments.push(Span { id: "$id", start: 0, end: 0 }) }
+    r.inline(src, mut d, node, Context {}, 0)
+    let end = d.para.text.len()
+    for span in d.comments { d.para.comments.push(Span { id: "${span.id}", start: span.start, end }) }
+    for field in mut r.open.fields { field.pieces = .None }
+    let Draft { para, .. } = d
+    para
+}
+
+/// Whether the mark of a paragraph was put in or taken out.
+fn mark_change(x: office_files.Xml, mark: office_files.NodeId) -> Option<Change> {
+    if either_child(x, mark, "del", "moveFrom") is .Some(n) { return .Some(change_at(x, n, false)) }
+    .Some(change_at(x, either_child(x, mark, "ins", "moveTo")?, true))
+}
+
+/// The tracked change that an element is.
+pub fn change_at(x: office_files.Xml, node: office_files.NodeId, is_insertion: bool) -> Change {
+    Change {
+        id: x.attr(node, "id") ?? "", is_insertion, author: x.attr(node, "author") ?? "", date: x.attr(node, "date") ?? "",
+    }
+}
+
+fn State.label(mut r: State, src: Source, list: i64, level: u64, mark: RunProps) -> Option<Label> {
+    if src.formats.numbering.level(list, level).is_none() { return .None }
+    let text = r.next_number(src, list, level)?
+    r.numbers.push(Number { list, level, text: "$text" })
+    let definition = src.formats.numbering.level(list, level)?
+    let run = definition.run.clone()
+    // Underlining the text doesn't underline its number.
+    let under = mark.clone()
+    under.underline = .None
+    under.highlight = .None
+    run.fill_from(under)
+    if run.hidden == .Some(true) { return .None }
+    let font = run.font.clone() ?? ""
+    if is_symbol_font(font) || has_private(text) {
+        run.font = .Some("Arial")
+        text = in_any_font(text, font)
+    }
+    .Some(Label { text, run, suffix: definition.suffix, justify: definition.justify, is_bullet: definition.is_bullet() })
+}
+
+fn State.next_number(mut r: State, src: Source, list: i64, level: u64) -> Option<str> {
+    if r.is_counting { return r.counters.next(src.formats.numbering, list, level) }
+    let at = r.next_known
+    r.next_known += 1
+    if at < r.known.len() && r.known[at].list == list && r.known[at].level == level { return .Some("${r.known[at].text}") }
+    r.has_other_items = true
+    .Some("")
+}
+
+fn is_symbol_font(name: str) -> bool {
+    let font = std.text.ascii_lower_str(name)
+    font == "symbol" || font.contains("wingdings") || font.contains("webdings")
+}
+
+/// Whether a text has characters from U+F000 to U+F0FF.
+fn has_private(text: str) -> bool {
+    for i in 1..text.len() { if text.byte(i - 1) == 0xef && text.byte(i) >= 0x80 && text.byte(i) <= 0x83 { return true } }
+    false
+}
+
+fn in_any_font(text: str, font: str) -> str {
+    let out = std.text.Builder.new()
+    for c in text.chars() { out.push_str(std.text.from_scalar(symbol_char(font, c))) }
+    out.finish()
+}

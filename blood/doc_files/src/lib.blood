@@ -1,5 +1,48 @@
 /// `doc_files`: Word documents as they are in a file: their content, styles, lists and themes, and what writes a new one.
 ///
+/// - [[Docx]] is an open document. Its parts are trees that others change, and [[Docx.version]] marks a state for undo.
+/// - [[Reading]] has the content of a document, and after an edit it reads again only what changed.
+/// - [[Block]] is a [[Para]] or a [[Table]] as people see it, and [[Piece]] a part of a paragraph from one place in the file.
+/// - [[Formats]] has the styles, lists, theme and settings, and says how something looks in the end.
+/// - [[Look]] is a set of styles for a new document.
+/// - `doc_files.wml` writes a new document from plain structures: [[wml.Story]] takes the text, and [[wml.Parts.build]] makes the file.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - A document keeps its versions itself, as its package does. Nothing is copied for undo.
+/// - A key in a long table reads one paragraph and not the table. A new link or picture doesn't read the whole document again.
+/// - A field ends where its end is, also when it began in an earlier paragraph. In Rust the rest of that paragraph stays in
+///   the field, and an equation in a field is in none. A `w:fldSimple` in another field has its own instruction.
+/// - A link inside the document that has a relation leads to `#name`. Rust takes the name for a part.
+/// - The first of several relations with the same id counts, and a damaged list of relations is an empty one.
+/// - A list that several styles name takes the one with the lowest number. In Rust it is another one from time to time.
+/// - Colors of older drawings may be names, short (`#abc`), or have a note after them (`#4472c4 [3204]`).
+/// - Numbers may have spaces around them everywhere, and ones that are too big count as big and not as missing. Lengths are
+///   `f64`. A turn is less than a full one. A share of the width is more than nothing and at most ten times all of it.
+/// - Everything has a limit: 16,384 columns in a table, 256 tab stops in a paragraph, 64 comments and 32 fields that go on at
+///   one place, 1,000,000 points in a group of shapes.
+/// - A header or footer that is outside of the file or missing is as if none was named.
+/// - What [[wml.Parts.build]] writes: no name can break the XML, a style that differs in mirrored indents says so, groups
+///   deeper than 64 are left out, and [[MAX_BODY]] is for every part. [[wml.StyleIds]] takes the same time for each name.
 namespace doc_files
+
+/// Why something can't be done, in words for the user.
+@derive(Eq)
+pub struct Error { pub message: str }
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.message) }
+}
+
+fn error(message: str) -> Error { Error { message: "$message" } }
+
+/// What a picture, the mark of a note, or an equation is in the text of a paragraph.
+pub const OBJECT: str = "\u{fffc}"
+
+/// How text stands at a tab stop.
+@derive(Copy, Eq, Show)
+pub enum TabAlign { Left, Center, Right, Decimal }
+
+/// The longest part that a converted document may have: 128 MB of XML.
+pub const MAX_BODY: u64 = 134217728
+
+pub const TOO_LONG: str = "The document is too long to show with its formatting."

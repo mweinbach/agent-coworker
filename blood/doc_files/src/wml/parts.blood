@@ -1,0 +1,315 @@
+/// The parts of a document, and the file that they make.
+namespace doc_files.wml
+
+priv const HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+priv const REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+priv const WORD: str = "application/vnd.openxmlformats-officedocument.wordprocessingml"
+priv const MACRO_REL: str = "http://schemas.microsoft.com/office/2006/relationships"
+priv const NAMESPACES: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:wpg=\"http://schemas.microsoft.com/office/word/2010/wordprocessingGroup\" xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" mc:Ignorable=\"w14\""
+
+/// All pictures of a document together: 200 MB.
+priv const MAX_MEDIA: u64 = 209715200
+
+struct MediaItem { bytes: Vec<u8>, kind: str }
+
+/// The pictures of a document. The same bytes are kept once.
+pub struct Media {
+    priv items: Vec<MediaItem>,
+    /// By what stands for the bytes.
+    priv known: std.BTreeMap<str, u64>,
+    priv size: u64,
+}
+
+pub fn Media.new() -> Media { Media { items: [], known: std.BTreeMap.new(), size: 0 } }
+
+/// The end of the name for a picture, if Word shows this kind.
+fn picture_kind(b: [u8]) -> Option<str> {
+    if std.bytes.starts_with(b, b"\x89PNG") { return .Some("png") }
+    if std.bytes.starts_with(b, b"\xff\xd8\xff") { return .Some("jpeg") }
+    if std.bytes.starts_with(b, b"GIF8") { return .Some("gif") }
+    if std.bytes.starts_with(b, b"BM") { return .Some("bmp") }
+    if std.bytes.starts_with(b, b"II*\0") || std.bytes.starts_with(b, b"MM\0*") { return .Some("tiff") }
+    if std.bytes.starts_with(b, b"\x01\0\0\0") && b.len >= 44 { if std.bytes.starts_with(b[40..], b" EMF") { return .Some("emf") } }
+    if std.bytes.starts_with(b, b"\xd7\xcd\xc6\x9a") || std.bytes.starts_with(b, b"\x01\0\x09\0") || std.bytes.starts_with(b, b"\x02\0\x09\0") { return .Some("wmf") }
+    .None
+}
+
+/// Keeps a picture and gives its number. None for something that Word doesn't show, and when there are too many pictures.
+pub fn Media.add(mut m: Media, move bytes: Vec<u8>) -> Option<u64> {
+    let kind = picture_kind(bytes)?
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    if m.known.get_cloned(digest) is .Some(at) { return .Some(at) }
+    if m.size + bytes.len() > MAX_MEDIA { return .None }
+    m.size += bytes.len()
+    m.items.push(MediaItem { bytes, kind })
+    let _ = m.known.insert(move digest, m.items.len() - 1)
+    .Some(m.items.len() - 1)
+}
+
+@derive(Copy, Eq, Show)
+pub enum StyleKind { Paragraph, Character }
+
+pub struct Style {
+    pub kind: StyleKind,
+    /// From [[StyleIds.next]].
+    pub id: str,
+    pub name: str,
+    pub based_on: Option<str> = .None
+    /// The style of the next paragraph.
+    pub next: Option<str> = .None
+    /// The style for what names none.
+    pub is_default: bool = false
+    pub para: Para = Para {}
+    pub chars: Chars = Chars {}
+}
+
+/// Comments count from 0 in their order.
+pub struct Comment { pub by: Stamp, pub initials: str = "", pub text: Finished }
+
+pub struct Properties {
+    pub title: str = ""
+    pub author: str = ""
+    pub subject: str = ""
+    pub keywords: str = ""
+}
+
+/// The VBA project of a document, and what belongs to it.
+pub struct Macros {
+    /// What is in `vbaProject.bin`.
+    pub project: Vec<u8>,
+    /// The part with the names of the macros, and the events that have code.
+    pub data: str,
+    /// The part with shortcuts of the keyboard.
+    pub keys: Option<str> = .None
+}
+
+pub struct Band { pub kind: BandKind, pub text: Finished }
+
+/// All that a document is made of.
+pub struct Parts {
+    pub body: Finished = Finished {}
+    /// The page setup of the last section, from [[Section.xml]].
+    pub section: str = ""
+    /// The formatting of text that nothing says more about.
+    pub chars: Chars = Chars {}
+    pub styles: Vec<Style> = []
+    pub lists: Vec<List> = []
+    pub list_uses: Vec<ListUse> = []
+    pub bands: Vec<Band> = []
+    /// Notes count from 1 in their order.
+    pub footnotes: Vec<Finished> = []
+    pub endnotes: Vec<Finished> = []
+    pub comments: Vec<Comment> = []
+    pub media: Media = Media.new()
+    pub tab_width: Option<i64> = .None
+    pub is_even_and_odd: bool = false
+    pub has_mirrored_margins: bool = false
+    pub is_tracking: bool = false
+    pub is_gutter_at_top: bool = false
+    /// The formats of the numbers of all notes.
+    pub footnote_format: Option<str> = .None
+    pub endnote_format: Option<str> = .None
+    pub properties: Properties = Properties {}
+    pub macros: Option<Macros> = .None
+}
+
+/// The parts so far, with their types and relations.
+struct Files {
+    package: office_files.Package,
+    types: str,
+    relations: str,
+    /// Elements that say nothing in this document.
+    idle: Vec<str>,
+}
+
+fn Files.add(mut f: Files, name: str, mime_type: str, move given: str) fails { doc_files.Error } {
+    let text = move given
+    for idle in f.idle { if text.contains(idle) { text = text.replace(idle, "").clone() } }
+    if text.len() > doc_files.MAX_BODY { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+    f.types.push("<Override PartName=\"/$name\" ContentType=\"$mime_type\"/>")
+    f.package.set(name, text)
+}
+
+/// Adds a part that the document names.
+/// How a part belongs to the document: by the id of a relation of this kind.
+struct PartUse { id: str, kind: str, name: str }
+
+fn Files.relate(mut f: Files, part: PartUse, content: str, move text: str) fails { doc_files.Error } {
+    f.relations.push("<Relationship Id=\"${part.id}\" Type=\"$REL/${part.kind}\" Target=\"${part.name}\"/>")
+    f.add("word/${part.name}", "$WORD.$content+xml", move text)?
+}
+
+fn Files.add_macro_part(mut f: Files, part: PartUse, content: str, bytes: [u8]) {
+    f.relations.push("<Relationship Id=\"${part.id}\" Type=\"$MACRO_REL/${part.kind}\" Target=\"${part.name}\"/>")
+    f.types.push("<Override PartName=\"/word/${part.name}\" ContentType=\"application/$content\"/>")
+    f.package.set("word/${part.name}", bytes)
+}
+
+fn Files.add_macros(mut f: Files, m: Macros) fails { doc_files.Error } {
+    f.add_macro_part(PartUse { id: "rIdMacros", kind: "vbaProject", name: "vbaProject.bin" }, "vnd.ms-office.vbaProject", m.project)
+    if m.keys is .Some(keys) { f.add_macro_part(PartUse { id: "rIdKeys", kind: "keyMapCustomizations", name: "customizations.xml" }, "vnd.ms-word.keyMapCustomizations+xml", keys) }
+    // This one is of the project and not of the document.
+    f.package.set("word/_rels/vbaProject.bin.rels", relation_list("<Relationship Id=\"rId1\" Type=\"$MACRO_REL/wordVbaData\" Target=\"vbaData.xml\"/>"))
+    f.add("word/vbaData.xml", "application/vnd.ms-word.vbaData+xml", m.data.clone())?
+}
+
+fn relation_list(items: str) -> str {
+    "$HEAD<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$items</Relationships>"
+}
+
+/// The relations to these pictures.
+fn Media.relations(m: Media, used: std.BTreeSet<u64>) -> str {
+    let out = ""
+    for at in used.to_vec_cloned() {
+        if at >= m.items.len() { continue }
+        out.push("<Relationship Id=\"rIdM$at\" Type=\"$REL/image\" Target=\"media/image$at.${m.items[at].kind}\"/>")
+    }
+    out
+}
+
+fn Media.write_relations(m: Media, file: str, used: std.BTreeSet<u64>, mut f: Files) {
+    if !used.is_empty() { f.package.set("word/_rels/$file.rels", relation_list(m.relations(used))) }
+}
+
+/// Adds what is in `more`.
+fn join_media(mut all: std.BTreeSet<u64>, more: std.BTreeSet<u64>) { for at in more.to_vec_cloned() { let _ = all.insert(at) } }
+
+fn Files.add_notes(mut f: Files, kind: NoteKind, notes: Vec<Finished>, media: Media) fails { doc_files.Error } {
+    if notes.is_empty() { return }
+    let tag = kind.name()
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    let out = "$HEAD<w:${tag}s $NAMESPACES><w:$tag w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:$tag><w:$tag w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:$tag>"
+    for i in 0..notes.len() {
+        out.push("<w:$tag w:id=\"${i + 1}\">")
+        out.push(notes[i].xml)
+        out.push("</w:$tag>")
+        join_media(mut used, notes[i].media)
+    }
+    out.push("</w:${tag}s>")
+    f.relate(PartUse { id: "rId${tag}s", kind: "${tag}s", name: "${tag}s.xml" }, "${tag}s", move out)?
+    media.write_relations("${tag}s.xml", used, mut f)
+}
+
+fn Files.add_comments(mut f: Files, comments: Vec<Comment>, media: Media) fails { doc_files.Error } {
+    if comments.is_empty() { return }
+    let used: std.BTreeSet<u64> = std.BTreeSet.new()
+    let out = "$HEAD<w:comments $NAMESPACES>"
+    for i in 0..comments.len() {
+        out.push("<w:comment w:id=\"$i\"")
+        attribute(mut out, "w:author", comments[i].by.author)
+        attribute(mut out, "w:initials", comments[i].initials)
+        if comments[i].by.date is .Some(date) { attribute(mut out, "w:date", date) }
+        out.push(">")
+        out.push(comments[i].text.xml)
+        out.push("</w:comment>")
+        join_media(mut used, comments[i].text.media)
+    }
+    out.push("</w:comments>")
+    f.relate(PartUse { id: "rIdComments", kind: "comments", name: "comments.xml" }, "comments", move out)?
+    media.write_relations("comments.xml", used, mut f)
+}
+
+/// The document as a file: a `.docx`, or a `.docm` when it has macros.
+pub fn Parts.build(move p: Parts) -> Vec<u8> fails { doc_files.Error } {
+    if p.body.xml.len() > doc_files.MAX_BODY - 10000 { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
+    let f = Files { package: office_files.Package.empty(.Word), types: "", relations: "", idle: [] }
+    // Text goes from left to right without a word about it. The readers of Apple take these elements for right to left,
+    // whatever their value is, so they are only there when something needs them.
+    let has_rtl_para = false
+    let has_rtl_text = false
+    for s in p.styles {
+        if s.para.rtl == .Some(true) { has_rtl_para = true }
+        if s.chars.rtl == .Some(true) { has_rtl_text = true }
+    }
+    if !has_rtl_para { f.idle.push("<w:bidi w:val=\"0\"/>") }
+    if !has_rtl_text { f.idle.push("<w:rtl w:val=\"0\"/>") }
+    let main_type = if p.macros.is_some() { "application/vnd.ms-word.document.macroEnabled.main+xml" } else { "$WORD.document.main+xml" }
+    let body = "$HEAD<w:document $NAMESPACES><w:body>"
+    body.push(p.body.xml)
+    body.push(p.section)
+    body.push("</w:body></w:document>")
+    f.add("word/document.xml", main_type, move body)?
+    f.relate(PartUse { id: "rIdStyles", kind: "styles", name: "styles.xml" }, "styles", p.styles_part())?
+    f.relate(PartUse { id: "rIdSettings", kind: "settings", name: "settings.xml" }, "settings", p.settings_part())?
+    if numbering(p.lists, p.list_uses) is .Some(text) { f.relate(PartUse { id: "rIdNumbering", kind: "numbering", name: "numbering.xml" }, "numbering", text)? }
+    if p.macros is .Some(m) { f.add_macros(m)? }
+    for i in 0..p.bands.len() {
+        let kind = p.bands[i].kind.name()
+        let tag = if p.bands[i].kind == .Header { "hdr" } else { "ftr" }
+        let file = "$kind${i + 1}.xml"
+        let text = "$HEAD<w:$tag $NAMESPACES>"
+        text.push(p.bands[i].text.xml)
+        text.push("</w:$tag>")
+        f.relate(PartUse { id: "rIdB$i", kind: "$kind", name: "$file" }, kind, move text)?
+        p.media.write_relations(file, p.bands[i].text.media, mut f)
+    }
+    f.add_notes(.Footnote, p.footnotes, p.media)?
+    f.add_notes(.Endnote, p.endnotes, p.media)?
+    f.add_comments(p.comments, p.media)?
+    f.package.set("word/_rels/document.xml.rels", relation_list("${f.relations}${p.media.relations(p.body.media)}"))
+    f.add("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", p.properties.xml())?
+    f.package.set("_rels/.rels", relation_list("<Relationship Id=\"rId1\" Type=\"$REL/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/>"))
+    let kinds: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in p.media.items { let _ = kinds.insert(item.kind.clone()) }
+    for kind in kinds.to_vec_cloned() {
+        let name = if kind == "emf" || kind == "wmf" { "x-$kind" } else { kind.clone() }
+        f.types.push("<Default Extension=\"$kind\" ContentType=\"image/$name\"/>")
+    }
+    f.package.set(office_files.CONTENT_TYPES, "$HEAD<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>${f.types}</Types>")
+    for i in 0..p.media.items.len() { f.package.set("word/media/image$i.${p.media.items[i].kind}", p.media.items[i].bytes) }
+    f.package.save() catch { office_files.Error { message } => fail doc_files.Error { message } }
+}
+
+fn Parts.styles_part(p: Parts) -> str {
+    let out = "$HEAD<w:styles $NAMESPACES><w:docDefaults><w:rPrDefault><w:rPr>${p.chars.xml()}</w:rPr></w:rPrDefault><w:pPrDefault/></w:docDefaults>"
+    for s in p.styles {
+        out.push(if s.kind == .Paragraph { "<w:style w:type=\"paragraph\"" } else { "<w:style w:type=\"character\"" })
+        if s.is_default { out.push(" w:default=\"1\"") }
+        attribute(mut out, "w:styleId", s.id)
+        out.push(">")
+        text_value(mut out, "name", .Some(s.name.clone()))
+        text_value(mut out, "basedOn", s.based_on)
+        text_value(mut out, "next", s.next)
+        out.push("<w:qFormat/>")
+        if s.kind == .Paragraph { out.push("<w:pPr>${s.para.xml()}</w:pPr>") }
+        out.push("<w:rPr>${s.chars.xml()}</w:rPr></w:style>")
+    }
+    // Word expects a style for tables that name none.
+    out.push("<w:style w:type=\"table\" w:default=\"1\" w:styleId=\"TableNormal\"><w:name w:val=\"Normal Table\"/><w:tblPr><w:tblInd w:w=\"0\" w:type=\"dxa\"/><w:tblCellMar><w:top w:w=\"0\" w:type=\"dxa\"/><w:left w:w=\"108\" w:type=\"dxa\"/><w:bottom w:w=\"0\" w:type=\"dxa\"/><w:right w:w=\"108\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr></w:style></w:styles>")
+    out
+}
+
+fn write_note_settings(mut out: str, kind: NoteKind, format: Option<str>, count: u64) {
+    if count == 0 { return }
+    let tag = kind.name()
+    out.push("<w:${tag}Pr>")
+    text_value(mut out, "numFmt", format)
+    out.push("<w:$tag w:id=\"-1\"/><w:$tag w:id=\"0\"/></w:${tag}Pr>")
+}
+
+fn Parts.settings_part(p: Parts) -> str {
+    let out = "$HEAD<w:settings $NAMESPACES>"
+    if p.has_mirrored_margins { out.push("<w:mirrorMargins/>") }
+    if p.is_gutter_at_top { out.push("<w:gutterAtTop/>") }
+    if p.is_tracking { out.push("<w:trackRevisions/>") }
+    let tab = p.tab_width ?? 720
+    out.push("<w:defaultTabStop w:val=\"${if tab > 0 && tab <= MAX_TWIPS { tab } else { 720 }}\"/>")
+    if p.is_even_and_odd { out.push("<w:evenAndOddHeaders/>") }
+    out.push("<w:characterSpacingControl w:val=\"doNotCompress\"/>")
+    write_note_settings(mut out, .Footnote, p.footnote_format, p.footnotes.len())
+    write_note_settings(mut out, .Endnote, p.endnote_format, p.endnotes.len())
+    out.push("<w:compat><w:compatSetting w:name=\"compatibilityMode\" w:uri=\"http://schemas.microsoft.com/office/word\" w:val=\"15\"/></w:compat></w:settings>")
+    out
+}
+
+fn write_property(mut out: str, tag: str, value: str) { if !value.is_empty() { out.push("<$tag>${office_files.escape(value, .Word)}</$tag>") } }
+
+fn Properties.xml(p: Properties) -> str {
+    let out = "$HEAD<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">"
+    write_property(mut out, "dc:title", p.title)
+    write_property(mut out, "dc:creator", p.author)
+    write_property(mut out, "dc:subject", p.subject)
+    write_property(mut out, "cp:keywords", p.keywords)
+    out.push("</cp:coreProperties>")
+    out
+}

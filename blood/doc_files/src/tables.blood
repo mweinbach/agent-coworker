@@ -1,0 +1,416 @@
+namespace doc_files
+
+/// The most columns that one cell covers, and that a grid lists.
+priv const MAX_SPAN: u64 = 512
+
+/// Cells that would go over more columns than this get only one.
+priv const MAX_COLUMNS: u64 = 16384
+
+/// Rows and cells in this many elements that aren't those of a table are found.
+priv const MAX_WRAPPED: u64 = 8
+
+@derive(Copy)
+struct FoundCell { node: office_files.NodeId, span: u64 }
+struct FoundRow { node: office_files.NodeId, cells: Vec<FoundCell>, columns: u64 }
+
+fn find_rows(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut out: Vec<FoundRow>) {
+    let next = x.first_element(parent)
+    while next is .Some(node) {
+        next = x.next_element(node)
+        match x.tag(node) {
+            "tr" => {
+                let row = FoundRow { node, cells: [], columns: 0 }
+                find_cells(x, node, 0, mut row)
+                out.push(row)
+            }
+            "sdt" | "sdtContent" | "customXml" => if depth < MAX_WRAPPED { find_rows(x, node, depth + 1, mut out) }
+            _ => {}
+        }
+    }
+}
+
+fn find_cells(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut row: FoundRow) {
+    let next = x.first_element(parent)
+    while next is .Some(node) {
+        next = x.next_element(node)
+        match x.tag(node) {
+            "tc" => {
+                let span: u64 = 1
+                if x.child(node, "tcPr") is .Some(props) {
+                    if x.val(props, "gridSpan") is .Some(raw) { span = std.num.clamp(count_of(raw) ?? 1, 1, MAX_SPAN) }
+                }
+                if row.columns + span > MAX_COLUMNS { span = 1 }
+                row.cells.push(FoundCell { node, span })
+                row.columns += span
+            }
+            "sdt" | "sdtContent" | "customXml" => if depth < MAX_WRAPPED { find_cells(x, node, depth + 1, mut row) }
+            _ => {}
+        }
+    }
+}
+
+/// The parts of a table that the style treats in their own way.
+@derive(Copy)
+struct TableLook {
+    first_row: bool = true
+    last_row: bool = false
+    first_column: bool = true
+    last_column: bool = false
+    row_bands: bool = true
+    column_bands: bool = false
+}
+
+fn TableLook.read(x: office_files.Xml, node: office_files.NodeId) -> TableLook {
+    let bits = hex_of(x.attr(node, "val") ?? "") ?? 0
+    TableLook {
+        first_row: look_bit(x, node, "firstRow", bits & 0x20 != 0),
+        last_row: look_bit(x, node, "lastRow", bits & 0x40 != 0),
+        first_column: look_bit(x, node, "firstColumn", bits & 0x80 != 0),
+        last_column: look_bit(x, node, "lastColumn", bits & 0x100 != 0),
+        row_bands: !look_bit(x, node, "noHBand", bits & 0x200 != 0),
+        column_bands: !look_bit(x, node, "noVBand", bits & 0x400 != 0),
+    }
+}
+
+/// What a table says about the parts of its style.
+fn TableLook.of(x: office_files.Xml, table: office_files.NodeId) -> TableLook {
+    if x.path(table, ["tblPr", "tblLook"]) is .Some(node) { TableLook.read(x, node) } else { TableLook {} }
+}
+
+fn look_bit(x: office_files.Xml, node: office_files.NodeId, name: str, usual: bool) -> bool {
+    match x.attr(node, name) { .Some(raw) => is_on(.Some(raw)), .None => usual }
+}
+
+/// Which sides of a cell are the sides of a part of the table.
+@derive(Copy)
+struct Edges { top: bool, left: bool, bottom: bool, right: bool }
+
+/// How the style changes one part of the table.
+struct NamedPart {
+    part: TablePart,
+    is_row: bool,
+    is_column: bool,
+    is_whole: bool,
+}
+
+/// What the style says about the cells in the same parts of the table.
+struct PartText { key: u64, text: CellText, fill: Option<Ink>, places: Vec<u64> }
+
+/// The names of the parts, from the one that counts most. Each has a bit in [[PartText.key]].
+priv const PARTS: [str; 13] = [
+    "nwCell", "neCell", "swCell", "seCell", "firstRow", "lastRow", "firstCol", "lastCol", "band1Horz", "band2Horz", "band1Vert",
+    "band2Vert", "wholeTable",
+]
+
+/// The formatting of a table and its style, for all of its cells.
+struct TableStyle {
+    format: TableFormat,
+    look: TableLook,
+    row_band: u64,
+    column_band: u64,
+    /// In the order of [[PARTS]]. None for a part that the style says nothing about.
+    parts: Vec<Option<NamedPart>>,
+    /// What the style says about all of its text.
+    whole: CellText,
+    known: Vec<PartText>,
+}
+
+/// `own` is the style that the table names.
+fn TableStyle.read(formats: Formats, own: Option<str>, look: TableLook) -> TableStyle {
+    let out = TableStyle {
+        format: TableFormat {}, look, row_band: 1, column_band: 1, parts: [], whole: CellText {}, known: [],
+    }
+    let used = if own.is_some() { own.clone() } else { formats.styles.default_table.clone() }
+    let .Some(id) = used else { return out }
+    let styles: view Styles = formats.styles
+    out.format = styles.table_format(id)
+    if styles.get(id) is .Some(style) {
+        out.row_band = std.num.max(style.row_band, 1)
+        out.column_band = std.num.max(style.column_band, 1)
+    }
+    for i in 0..PARTS.len {
+        let part = styles.table_part(id, PARTS[i])
+        out.parts.push(match move part {
+            .Some(p) => .Some(NamedPart {
+                part: p, is_row: i == 4 || i == 5 || i == 8 || i == 9, is_column: i == 6 || i == 7 || i == 10 || i == 11,
+                is_whole: i == 12,
+            })
+            .None => .None
+        })
+    }
+    for at in styles.chain(id) {
+        out.whole.para.fill_from(styles.list[at].para)
+        out.whole.run.fill_from(styles.list[at].run)
+    }
+    out
+}
+
+/// Where a cell is in its table.
+@derive(Copy)
+struct CellPlace { row: u64, rows: u64, column: u64, span: u64, columns: u64 }
+
+fn CellPlace.is_last_column(p: CellPlace) -> bool { p.column + p.span >= p.columns }
+
+/// The parts that a cell is in, as bits.
+fn TableStyle.key_of(t: TableStyle, p: CellPlace) -> u64 {
+    let look = t.look
+    let first_row = look.first_row && p.row == 0
+    let last_row = look.last_row && p.row + 1 == p.rows && p.rows > 1
+    let first_column = look.first_column && p.column == 0
+    let last_column = look.last_column && p.is_last_column()
+    let key: u64 = 1 << 12
+    if first_row && first_column { key |= 1 }
+    if first_row && last_column { key |= 1 << 1 }
+    if last_row && first_column { key |= 1 << 2 }
+    if last_row && last_column { key |= 1 << 3 }
+    if first_row { key |= 1 << 4 }
+    if last_row { key |= 1 << 5 }
+    if first_column { key |= 1 << 6 }
+    if last_column { key |= 1 << 7 }
+    if look.row_bands && !first_row && !last_row {
+        let row = if look.first_row && p.row > 0 { p.row - 1 } else { p.row }
+        key |= if row / t.row_band % 2 == 0 { 1 << 8 } else { 1 << 9 }
+    }
+    if look.column_bands && !first_column && !last_column {
+        let column = if look.first_column && p.column > 0 { p.column - 1 } else { p.column }
+        key |= if column / t.column_band % 2 == 0 { 1 << 10 } else { 1 << 11 }
+    }
+    key
+}
+
+/// The place in `known` of what the style says about a cell.
+fn TableStyle.text_place(mut t: TableStyle, key: u64) -> u64 {
+    for i in 0..t.known.len() { if t.known[i].key == key { return i } }
+    let out = PartText { key, text: CellText {}, fill: .None, places: [] }
+    for i in 0..t.parts.len() {
+        if key & (1 << i) == 0 { continue }
+        if t.parts[i] is .Some(named) {
+            out.places.push(i)
+            out.text.para.fill_from(named.part.para)
+            out.text.run.fill_from(named.part.run)
+            keep(mut out.fill, named.part.fill)
+        }
+    }
+    out.text.para.fill_from(t.whole.para)
+    out.text.run.fill_from(t.whole.run)
+    keep(mut out.fill, t.format.fill)
+    t.known.push(out)
+    t.known.len() - 1
+}
+
+/// The borders of a cell, from its own to those of the table.
+fn TableStyle.borders_of(t: TableStyle, own: Borders, known: u64, p: CellPlace, table: Borders) -> Borders {
+    let out = own
+    let outer = Edges { top: p.row == 0, left: p.column == 0, bottom: p.row + 1 == p.rows, right: p.is_last_column() }
+    for i in t.known[known].places {
+        if t.parts[i] is .Some(named) {
+            // The outer sides of a row are those of the table, so its cells meet at the inner border.
+            let is_corner = !named.is_row && !named.is_column && !named.is_whole
+            let b = named.part.borders
+            out = out.over(Borders {
+                top: edge(b.top, b.inside_h, outer.top || named.is_row || is_corner),
+                bottom: edge(b.bottom, b.inside_h, outer.bottom || named.is_row || is_corner),
+                left: edge(b.left, b.inside_v, outer.left || named.is_column || is_corner),
+                right: edge(b.right, b.inside_v, outer.right || named.is_column || is_corner),
+            })
+        }
+    }
+    out.over(Borders {
+        top: if outer.top { table.top } else { table.inside_h },
+        bottom: if outer.bottom { table.bottom } else { table.inside_h },
+        left: if outer.left { table.left } else { table.inside_v },
+        right: if outer.right { table.right } else { table.inside_v },
+    })
+}
+
+fn edge(side: Option<Border>, inside: Option<Border>, is_outer: bool) -> Option<Border> {
+    if is_outer || inside.is_none() { side } else { inside }
+}
+
+/// A width such as `w:tblW`.
+fn width_at(x: office_files.Xml, node: office_files.NodeId) -> TableWidth {
+    let raw = x.attr(node, "w") ?? ""
+    let kind = x.attr(node, "type") ?? ""
+    if kind == "auto" || kind == "nil" { return .Auto }
+    if raw.ends_with("%") { return share_width(office_files.number_of(raw[0..raw.len() - 1]), 100.0) }
+    if kind == "pct" { return share_width(office_files.number_of(raw), 5000.0) }
+    if twips(raw) is .Some(points) { if points > 0.0 { return .Points(points) } }
+    .Auto
+}
+
+fn share_width(value: Option<f64>, whole: f64) -> TableWidth {
+    let .Some(v) = value else { return .Auto }
+    // Nothing fits in less than nothing, and no table is that wide.
+    if v > 0.0 { .Share(smallest(v / whole, 10.0)) } else { .Auto }
+}
+
+fn align_of(raw: str) -> CellAlign {
+    match raw {
+        "center" => .Center
+        "bottom" => .Bottom
+        _ => .Top
+    }
+}
+
+/// The cell that is one with those below it.
+@derive(Copy)
+struct Origins { row: u64, cell: u64 }
+
+fn State.table(mut r: State, src: Source, node: office_files.NodeId) -> Table {
+    let stamp = r.next_stamp()
+    let x: view office_files.Xml = src.x
+    let formats: view Formats = src.formats
+    let theme: view Theme = formats.theme
+    let out = Table {
+        id: src.docx.id_of(src.tree, node), stamp, node, style: .None, grid: [], width: .Auto, indent: 0.0, justify: .None,
+        is_fixed: false, rows: [], float: .None, is_rtl: false,
+    }
+    let look = TableLook.of(x, node)
+    let borders = Borders {}
+    let margins = Margins {}
+    let indent: Option<f64> = .None
+    if x.child(node, "tblPr") is .Some(props) {
+        if x.val(props, "tblStyle") is .Some(id) { if formats.styles.has(id) { out.style = .Some(id) } }
+        if x.child(props, "tblBorders") is .Some(b) { borders = Borders.read(x, b, theme) }
+        if x.child(props, "tblCellMar") is .Some(m) { margins = Margins.read(x, m) }
+        if x.child(props, "tblW") is .Some(w) { out.width = width_at(x, w) }
+        indent = length_of(x, x.child(props, "tblInd"), "w", "w")
+        out.justify = match x.val(props, "jc") ?? "" {
+            "center" => .Some(.Center)
+            "right" | "end" => .Some(.Right)
+            _ => .None
+        }
+        if x.child(props, "tblLayout") is .Some(l) { out.is_fixed = x.attr_is(l, "type", "fixed") }
+        if x.child(props, "tblpPr") is .Some(p) { out.float = .Some(table_anchor(x, p)) }
+        out.is_rtl = switch_of(x, props, "bidiVisual") ?? false
+    }
+    if x.child(node, "tblGrid") is .Some(grid) {
+        for column in x.all(grid, "gridCol") {
+            if out.grid.len() == MAX_SPAN { break }
+            out.grid.push(largest(twips(x.attr(column, "w") ?? "") ?? 0.0, 0.0))
+        }
+    }
+    let style = TableStyle.read(formats, out.style, look)
+    style.format.borders = borders.over(style.format.borders)
+    style.format.margins = margins.over(style.format.margins)
+    out.indent = indent ?? (style.format.indent ?? 0.0)
+    let found: Vec<FoundRow> = []
+    find_rows(x, node, 0, mut found)
+    let columns = out.grid.len()
+    for row in found { columns = std.num.max(columns, row.columns) }
+    out.columns = columns
+    // For each column, the cell whose rows go on in it.
+    let merging: Vec<Option<Origins>> = Vec.filled(columns + 1, .None)
+    for i in 0..found.len() {
+        let row = r.row(src, found[i], i, found.len(), columns, mut style, mut merging, mut out.rows)
+        out.rows.push(row)
+    }
+    out
+}
+
+fn State.row(mut r: State, src: Source, found: FoundRow, index: u64, count: u64, columns: u64, mut style: TableStyle,
+    mut merging: Vec<Option<Origins>>, mut above: Vec<Row>,
+) -> Row {
+    let x: view office_files.Xml = src.x
+    let theme: view Theme = src.formats.theme
+    let out = Row { node: found.node, height: .None, is_header: false, cant_split: false, cells: [], change: .None }
+    let column: u64 = 0
+    if x.child(found.node, "trPr") is .Some(props) {
+        column = std.num.min(count_of(x.val(props, "gridBefore") ?? "") ?? 0, columns)
+        if x.child(props, "trHeight") is .Some(h) {
+            if twips(x.attr(h, "val") ?? "") is .Some(points) {
+                out.height = .Some(RowHeight { points: largest(points, 0.0), is_exact: x.attr_is(h, "hRule", "exact") })
+            }
+        }
+        out.is_header = switch_of(x, props, "tblHeader") ?? false
+        out.cant_split = switch_of(x, props, "cantSplit") ?? false
+        if x.child(props, "del") is .Some(n) {
+            out.change = .Some(change_at(x, n, false))
+        } else if x.child(props, "ins") is .Some(n) {
+            out.change = .Some(change_at(x, n, true))
+        }
+    }
+    let table_borders = style.format.borders
+    if x.path(found.node, ["tblPrEx", "tblBorders"]) is .Some(b) { table_borders = Borders.read(x, b, theme).over(table_borders) }
+    for cell in found.cells {
+        let place = CellPlace { row: index, rows: count, column, span: cell.span, columns }
+        let known = style.text_place(style.key_of(place))
+        let borders = Borders {}
+        let fill: Option<Ink> = .None
+        let margins = Margins {}
+        let made = Cell {
+            node: cell.node, column, span: cell.span, rows: 1, width: .None, margins: Sides {}, borders: Borders {}, fill: .None,
+            align: .Top, is_vertical: false, blocks: [],
+        }
+        // Whether the cell is one with the cell above, or with those below.
+        let (is_merged, is_going_on): (bool, bool) = (false, false)
+        if x.child(cell.node, "tcPr") is .Some(props) {
+            if x.child(props, "tcBorders") is .Some(b) { borders = Borders.read(x, b, theme) }
+            fill = shading(x, props, theme)
+            if x.child(props, "tcMar") is .Some(m) { margins = Margins.read(x, m) }
+            if x.child(props, "tcW") is .Some(w) { if width_at(x, w) is .Points(points) { made.width = .Some(points) } }
+            made.align = align_of(x.val(props, "vAlign") ?? "")
+            made.is_vertical = match x.val(props, "textDirection") ?? "" {
+                "tbRl" | "btLr" | "tbRlV" | "btLrV" => true
+                _ => false
+            }
+            if x.child(props, "vMerge") is .Some(m) {
+                is_going_on = !x.attr_is(m, "val", "restart")
+                is_merged = true
+            }
+        }
+        keep(mut fill, style.known[known].fill)
+        if fill is .Some(ink) { made.fill = ink.color() }
+        made.borders = style.borders_of(borders, known, place, table_borders)
+        let all = margins.over(style.format.margins)
+        made.margins = Sides { top: all.top ?? 0.0, left: all.left ?? 5.4, bottom: all.bottom ?? 0.0, right: all.right ?? 5.4 }
+        if is_going_on {
+            if merging[std.num.min(column, columns)] is .Some(o) {
+                above[o.row].cells[o.cell].rows += 1
+                // The lower border of such a cell is that of its last row.
+                above[o.row].cells[o.cell].borders.bottom = made.borders.bottom
+                made.rows = 0
+            }
+        } else {
+            let origin: Option<Origins> = if is_merged { .Some(Origins { row: index, cell: out.cells.len() }) } else { .None }
+            for at in column..std.num.min(column + cell.span, merging.len()) { merging[at] = origin }
+        }
+        let text: view CellText = style.known[known].text
+        r.read_blocks(src, cell.node, .Some(text), mut made.blocks)
+        out.cells.push(made)
+        column += cell.span
+    }
+    out
+}
+
+fn table_anchor(x: office_files.Xml, node: office_files.NodeId) -> Anchor {
+    Anchor {
+        horizontal: Place { from: table_relative(x, node, "horzAnchor", .Column), at: table_position(x, node, "tblpX", "tblpXSpec") },
+        vertical: Place { from: table_relative(x, node, "vertAnchor", .Paragraph), at: table_position(x, node, "tblpY", "tblpYSpec") },
+        wrap: .Square,
+        is_behind: false,
+        distance: Sides {
+            top: twips(x.attr(node, "topFromText") ?? "") ?? 0.0,
+            left: twips(x.attr(node, "leftFromText") ?? "") ?? 0.0,
+            bottom: twips(x.attr(node, "bottomFromText") ?? "") ?? 0.0,
+            right: twips(x.attr(node, "rightFromText") ?? "") ?? 0.0,
+        },
+    }
+}
+
+fn table_relative(x: office_files.Xml, node: office_files.NodeId, name: str, usual: Relative) -> Relative {
+    match x.attr(node, name) ?? "" {
+        "page" => .Page
+        "margin" => .Margin
+        _ => usual
+    }
+}
+
+fn table_position(x: office_files.Xml, node: office_files.NodeId, offset: str, align: str) -> Position {
+    let .Some(named) = x.attr(node, align) else { return .Offset(twips(x.attr(node, offset) ?? "") ?? 0.0) }
+    match named {
+        "center" => .Center
+        "right" | "bottom" | "outside" => .End
+        _ => .Start
+    }
+}

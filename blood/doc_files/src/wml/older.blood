@@ -1,0 +1,202 @@
+/// What `.doc` and `.rtf` files have in common.
+namespace doc_files.wml
+
+/// Whether a field only makes sense together with things that don't come along. Its result does come along.
+pub fn is_plain_field(name: str) -> bool {
+    match std.text.ascii_upper_str(name) {
+        "FORMCHECKBOX" | "FORMDROPDOWN" | "EMBED" | "SHAPE" | "CONTROL" => true
+        _ => false
+    }
+}
+
+fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A date and time in the form `2020-01-31T12:00:00Z`. The files don't say the time zone.
+pub fn date(value: u32) -> Option<str> {
+    let minute = value & 63
+    let hour = (value >> 6) & 31
+    let day = (value >> 11) & 31
+    let month = (value >> 16) & 15
+    if minute > 59 || hour > 23 || day == 0 || month == 0 || month > 12 { return .None }
+    .Some("${1900 + ((value >> 20) & 511)}-${two(month)}-${two(day)}T${two(hour)}:${two(minute)}:00Z")
+}
+
+/// Ids for styles.
+pub struct StyleIds {
+    priv used: std.BTreeSet<str>,
+    /// The last number for a name that several styles have.
+    priv numbers: std.BTreeMap<str, u64>,
+}
+
+pub fn StyleIds.new() -> StyleIds { StyleIds { used: std.BTreeSet.new(), numbers: std.BTreeMap.new() } }
+
+/// Another id each time, from the name of the style, as Word makes them.
+pub fn StyleIds.next(mut s: StyleIds, name: str) -> str {
+    let stem = ""
+    let is_start = true
+    for c in name.chars() {
+        let char: std.text.Char = c
+        if !std.text.is_alphanumeric(char) {
+            is_start = true
+            continue
+        }
+        let text = std.text.from_scalar(c)
+        stem.push(if is_start { std.text.upper(text) } else { text })
+        is_start = false
+    }
+    if stem.is_empty() { stem.push("Style") }
+    if s.used.insert(stem.clone()) { return stem }
+    let number = s.numbers.get_cloned(stem) ?? 1
+    let id = ""
+    loop {
+        number += 1
+        id = "$stem$number"
+        if s.used.insert(id.clone()) { break }
+    }
+    let _ = s.numbers.insert(move stem, number)
+    id
+}
+
+/// How a shape is placed across the page, by its number.
+pub fn across(code: u64) -> Option<str> {
+    match code {
+        1 => .Some("left")
+        2 => .Some("center")
+        3 => .Some("right")
+        4 => .Some("inside")
+        5 => .Some("outside")
+        _ => .None
+    }
+}
+
+/// How a shape is placed down the page, by its number.
+pub fn down(code: u64) -> Option<str> {
+    match code {
+        1 => .Some("top")
+        2 => .Some("center")
+        3 => .Some("bottom")
+        4 => .Some("inside")
+        5 => .Some("outside")
+        _ => .None
+    }
+}
+
+/// The name of a shape in the newer format, by its number in the older ones.
+pub fn preset(kind: u64) -> str {
+    match kind {
+        2 => "roundRect"
+        3 => "ellipse"
+        4 => "diamond"
+        5 => "triangle"
+        6 => "rtTriangle"
+        7 => "parallelogram"
+        8 => "trapezoid"
+        9 => "hexagon"
+        10 => "octagon"
+        11 => "plus"
+        12 => "star5"
+        13 => "rightArrow"
+        15 => "homePlate"
+        16 => "cube"
+        19 => "arc"
+        20 => "line"
+        22 => "can"
+        23 => "donut"
+        32 => "straightConnector1"
+        33 => "bentConnector2"
+        34 => "bentConnector3"
+        38 => "curvedConnector3"
+        55 => "chevron"
+        56 => "pentagon"
+        61 => "wedgeRectCallout"
+        62 => "wedgeRoundRectCallout"
+        63 => "wedgeEllipseCallout"
+        65 => "foldedCorner"
+        66 => "leftArrow"
+        67 => "downArrow"
+        68 => "upArrow"
+        69 => "leftRightArrow"
+        70 => "upDownArrow"
+        73 => "lightningBolt"
+        74 => "heart"
+        84 => "bevel"
+        85 => "leftBracket"
+        86 => "rightBracket"
+        87 => "leftBrace"
+        88 => "rightBrace"
+        96 => "smileyFace"
+        97 => "verticalScroll"
+        98 => "horizontalScroll"
+        106 => "cloudCallout"
+        109 => "flowChartProcess"
+        110 => "flowChartDecision"
+        111 => "flowChartInputOutput"
+        112 => "flowChartPredefinedProcess"
+        113 => "flowChartInternalStorage"
+        114 => "flowChartDocument"
+        115 => "flowChartMultidocument"
+        116 => "flowChartTerminator"
+        117 => "flowChartPreparation"
+        118 => "flowChartManualInput"
+        119 => "flowChartManualOperation"
+        120 => "flowChartConnector"
+        177 => "flowChartOffpageConnector"
+        183 => "sun"
+        184 => "moon"
+        _ => "rect"
+    }
+}
+
+fn push_short(mut out: std.bytes.Bytes, value: i64, mut sum: u16) {
+    let bits = (value & 65535).to_u16()
+    out.push_u16_le(bits)
+    sum ^= bits
+}
+
+/// A Windows metafile with the head that says how large it is. Without it nothing would. The sides are left, top, right and
+/// bottom.
+pub fn placeable(bytes: [u8], area: [i64; 4], units_per_inch: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 22)
+    let sum: u16 = 0
+    push_short(mut out, 0xcdd7, mut sum)
+    push_short(mut out, 0x9ac6, mut sum)
+    push_short(mut out, 0, mut sum)
+    for side in area { push_short(mut out, between(side, -32768, 32767), mut sum) }
+    push_short(mut out, between(units_per_inch, 1, 65535), mut sum)
+    push_short(mut out, 0, mut sum)
+    push_short(mut out, 0, mut sum)
+    out.push_u16_le(sum)
+    out.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn number_at(b: [u8], at: u64, size: u64) -> Option<u64> {
+    if at + size > b.len { return .None }
+    let n: u64 = 0
+    for i in 0..size { n |= b[at + i].to_u64() << (8 * i) }
+    .Some(n)
+}
+
+/// A bitmap as a file. The older formats keep it without its first 14 bytes.
+pub fn bitmap_file(bytes: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 14)
+    if std.bytes.starts_with(bytes, b"BM") {
+        out.push_bytes(bytes)
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    let head = number_at(bytes, 0, 4)?
+    let is_old = head == 12
+    let depth = number_at(bytes, if is_old { 10 } else { 14 }, 2)?
+    let packing = if is_old { 0 } else { number_at(bytes, 16, 4)? }
+    let colors = if is_old { 0 } else { number_at(bytes, 32, 4)? }
+    if depth >= 1 && depth <= 8 && (colors == 0 || colors > 256) { colors = 1 << depth }
+    let entry: u64 = if is_old { 3 } else { 4 }
+    let masks: u64 = if packing == 3 && head == 40 { 12 } else { 0 }
+    let start = 14 + std.num.min(head, bytes.len) + std.num.min(colors, 256) * entry + masks
+    out.push_str("BM")
+    out.push_u32_le(((bytes.len + 14) & 0xffffffff).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le((start & 0xffffffff).to_u32())
+    out.push_bytes(bytes)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

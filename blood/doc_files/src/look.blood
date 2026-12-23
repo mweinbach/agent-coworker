@@ -1,0 +1,298 @@
+namespace doc_files
+
+/// Fonts, colors and sizes that the styles of a document are made from. Sizes are in points.
+@derive(Eq, Show)
+pub struct Look {
+    pub name: str,
+    /// What it is good for, for people and for models.
+    pub about: str,
+    /// Without one it is the font of the theme.
+    pub heading_font: Option<str>,
+    pub body_font: Option<str>,
+    pub size: f64,
+    pub text: drawing.Color,
+    pub heading: drawing.Color,
+    pub accent: drawing.Color,
+    pub muted: drawing.Color,
+    /// A light tint of the accent, for boxes and the bands of tables.
+    pub tint: drawing.Color,
+    pub line: f64,
+    pub after: f64,
+    pub title_size: f64,
+    pub headings: [f64; 6],
+    pub has_bold_headings: bool,
+    /// A line under the title and the headings of the first level.
+    pub has_rules: bool,
+    /// The headings of tables are white on the accent. Without it they are bold over a line.
+    pub has_filled_table_header: bool,
+}
+
+fn rgb(value: u32) -> drawing.Color {
+    drawing.Color.rgb((value >> 16 & 0xff).to_u8(), (value >> 8 & 0xff).to_u8(), (value & 0xff).to_u8())
+}
+
+/// The designs for new documents. The first is the usual one.
+pub fn looks() -> Vec<Look> {
+    [
+        Look {
+            name: "modern", about: "Clean sans-serif with a blue accent. Good for reports, proposals, and most work.",
+            heading_font: .Some("Calibri"), body_font: .Some("Calibri"), size: 11.0, text: rgb(0x262b33), heading: rgb(0x1f3a5f),
+            accent: rgb(0x2a6496), muted: rgb(0x5f6b7a), tint: rgb(0xeef4f9), line: 1.15, after: 8.0, title_size: 28.0,
+            headings: [18.0, 14.0, 12.0, 11.0, 11.0, 11.0], has_bold_headings: true, has_rules: false, has_filled_table_header: true,
+        },
+        Look {
+            name: "classic", about: "Traditional serif in black and dark gray. Good for letters, contracts, and policies.",
+            heading_font: .Some("Times New Roman"), body_font: .Some("Times New Roman"), size: 11.5, text: rgb(0x1a1a1a),
+            heading: rgb(0x1a1a1a), accent: rgb(0x444444), muted: rgb(0x595959), tint: rgb(0xf3f3f3), line: 1.15, after: 8.0,
+            title_size: 24.0, headings: [16.0, 13.5, 12.0, 11.5, 11.5, 11.5], has_bold_headings: true, has_rules: true,
+            has_filled_table_header: false,
+        },
+        Look {
+            name: "editorial", about: "Serif headings over sans-serif text with a warm accent. Good for articles and briefs.",
+            heading_font: .Some("Georgia"), body_font: .Some("Arial"), size: 10.0, text: rgb(0x2b2826), heading: rgb(0x2b2826),
+            accent: rgb(0xa84a27), muted: rgb(0x6e6660), tint: rgb(0xfaf3ee), line: 1.3, after: 9.0, title_size: 28.0,
+            headings: [18.0, 14.0, 11.5, 10.5, 10.0, 10.0], has_bold_headings: false, has_rules: false,
+            has_filled_table_header: false,
+        },
+        Look {
+            name: "minimal", about: "Plain sans-serif in black with thin lines. Good for memos, notes, and technical text.",
+            heading_font: .Some("Arial"), body_font: .Some("Arial"), size: 10.0, text: rgb(0x222222), heading: rgb(0x111111),
+            accent: rgb(0x111111), muted: rgb(0x666666), tint: rgb(0xf5f5f5), line: 1.2, after: 7.0, title_size: 22.0,
+            headings: [15.0, 12.5, 11.0, 10.0, 10.0, 10.0], has_bold_headings: true, has_rules: false,
+            has_filled_table_header: false,
+        },
+    ]
+}
+
+pub fn find_look(name: str) -> Look fails { Error } {
+    let wanted = std.text.ascii_lower_str(name.trim())
+    let names: Vec<str> = []
+    for look in looks() {
+        if look.name == wanted { return look.clone() }
+        names.push("${look.name}")
+    }
+    fail error("There is no look named \"$name\". Use one of: ${std.text.join(names, ", ")}.")
+}
+
+/// Six hexadecimal digits, as files write a color.
+pub fn color_hex(c: drawing.Color) -> str {
+    let out = std.text.Builder.new()
+    out.push_hex(c.r.to_u64() * 65536 + c.g.to_u64() * 256 + c.b.to_u64(), 6, .Upper)
+    out.finish()
+}
+
+fn half_of(points: f64) -> i64 { std.f64.round(points * 2.0).to_i64() }
+
+fn twips_of(points: f64) -> i64 { std.f64.round(points * 20.0).to_i64() }
+
+/// The styles of a new document, by the names that [[Look.style]] takes.
+pub const NEW_DOCUMENT: [str; 25] = [
+    "normal", "heading1", "heading2", "heading3", "heading4", "heading5", "heading6", "title", "subtitle", "quote",
+    "listparagraph", "caption", "header", "footer", "code", "callout", "tocheading", "toc1", "toc2", "toc3", "footnotetext",
+    "hyperlink", "footnotereference", "tablegrid", "cleantable",
+]
+
+/// The look of a document that is there, from its theme.
+pub fn Look.of_theme(theme: Theme) -> Look {
+    let look = looks()[0].clone()
+    let accent = theme.named("accent1") ?? rgb(0x2a6496)
+    look.heading_font = .None
+    look.body_font = .None
+    look.accent = accent
+    look.heading = drawing.Color.rgb(darker(accent.r), darker(accent.g), darker(accent.b))
+    look.tint = drawing.Color.rgb(lighter(accent.r), lighter(accent.g), lighter(accent.b))
+    look
+}
+
+fn darker(part: u8) -> u8 { (part.to_u32() * 3 / 4).to_u8() }
+
+fn lighter(part: u8) -> u8 { (255 - (255 - part.to_u32()) * 12 / 100).to_u8() }
+
+fn fonts_xml(font: Option<str>, theme: str) -> str {
+    match font {
+        .Some(own) => {
+            let f = office_files.escape(own, .Word)
+            "<w:rFonts w:ascii=\"$f\" w:hAnsi=\"$f\" w:eastAsia=\"$f\" w:cs=\"$f\"/>"
+        }
+        .None => "<w:rFonts w:asciiTheme=\"${theme}HAnsi\" w:hAnsiTheme=\"${theme}HAnsi\" w:eastAsiaTheme=\"${theme}EastAsia\" w:cstheme=\"${theme}Bidi\"/>"
+    }
+}
+
+/// The defaults of a document: the font of its text, its size, and the space around paragraphs.
+pub fn Look.defaults(l: Look) -> str {
+    let size = half_of(l.size)
+    "<w:docDefaults><w:rPrDefault><w:rPr>${fonts_xml(l.body_font, "minor")}<w:color w:val=\"${color_hex(l.text)}\"/><w:sz w:val=\"$size\"/><w:szCs w:val=\"$size\"/><w:lang w:val=\"en-US\" w:eastAsia=\"en-US\" w:bidi=\"ar-SA\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"${twips_of(l.after)}\" w:line=\"${std.f64.round(l.line * 240.0).to_i64()}\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults>"
+}
+
+/// What a paragraph style in a file is made of. `more` comes after the style that it is based on.
+struct NewStyle { id: str, name: str, more: str, para: str, run: str = "" }
+
+fn NewStyle.xml(s: NewStyle) -> str {
+    let run = if s.run == "" { "" } else { "<w:rPr>${s.run}</w:rPr>" }
+    "<w:style w:type=\"paragraph\" w:styleId=\"${s.id}\"><w:name w:val=\"${s.name}\"/><w:basedOn w:val=\"Normal\"/>${s.more}<w:pPr>${s.para}</w:pPr>$run</w:style>"
+}
+
+fn color_xml(c: drawing.Color) -> str { "<w:color w:val=\"${color_hex(c)}\"/>" }
+
+fn size_xml(points: f64) -> str { "<w:sz w:val=\"${half_of(points)}\"/><w:szCs w:val=\"${half_of(points)}\"/>" }
+
+fn rule_xml(c: drawing.Color, eighths: u64, space: u64) -> str {
+    "<w:pBdr><w:bottom w:val=\"single\" w:sz=\"$eighths\" w:space=\"$space\" w:color=\"${color_hex(c)}\"/></w:pBdr>"
+}
+
+fn space_xml(before: f64, after: f64) -> str { "<w:spacing w:before=\"${twips_of(before)}\" w:after=\"${twips_of(after)}\"/>" }
+
+/// What comes after the style that a style is based on: what follows it, and where a list of styles has it.
+fn listed(priority: u64) -> str { "<w:next w:val=\"Normal\"/><w:uiPriority w:val=\"$priority\"/><w:qFormat/>" }
+
+priv const HIDDEN_99: str = "<w:uiPriority w:val=\"99\"/><w:unhideWhenUsed/>"
+priv const SINGLE_LINE: str = "w:line=\"240\" w:lineRule=\"auto\"/>"
+
+/// The level at the end of a name such as `heading1`. None for one that isn't from 1 to 6.
+fn level_after(key: str, stem: str) -> Option<u64> {
+    if !key.starts_with(stem) { return .None }
+    let level = count_of(key[stem.len()..])?
+    if level >= 1 && level <= 6 { .Some(level) } else { .None }
+}
+
+/// The XML of a style, by its name in small letters without spaces, such as `heading1`.
+pub fn Look.style(l: Look, key: str) -> Option<str> {
+    if level_after(key, "heading") is .Some(level) { return .Some(l.heading_style(level)) }
+    if level_after(key, "toc") is .Some(level) { return .Some(l.contents_style(level)) }
+    let (accent, muted, tint) = (color_hex(l.accent), color_hex(l.muted), color_hex(l.tint))
+    let bold = if l.has_bold_headings { "<w:b/><w:bCs/>" } else { "" }
+    let small = "${color_xml(l.muted)}${size_xml(l.size - 1.5)}"
+    .Some(match key {
+        "normal" => "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:qFormat/></w:style>"
+        "title" => NewStyle {
+            id: "Title", name: "Title", more: listed(10),
+            para: "<w:keepNext/>${if l.has_rules { rule_xml(l.heading, 8, 6) } else { "" }}<w:spacing w:before=\"0\" w:after=\"${twips_of(6.0)}\" $SINGLE_LINE<w:contextualSpacing/>",
+            run: "${fonts_xml(l.heading_font, "major")}$bold${color_xml(l.heading)}${size_xml(l.title_size)}",
+        }.xml()
+        "subtitle" => NewStyle {
+            id: "Subtitle", name: "Subtitle", more: listed(11), para: space_xml(0.0, 18.0),
+            run: "${color_xml(l.muted)}${size_xml(l.size + 2.5)}",
+        }.xml()
+        "quote" => NewStyle {
+            id: "Quote", name: "Quote", more: listed(29),
+            para: "<w:pBdr><w:left w:val=\"single\" w:sz=\"18\" w:space=\"10\" w:color=\"$accent\"/></w:pBdr>${space_xml(6.0, 10.0)}<w:ind w:left=\"360\" w:right=\"360\"/>",
+            run: "<w:i/><w:iCs/>${color_xml(l.muted)}",
+        }.xml()
+        "callout" => NewStyle {
+            id: "Callout", name: "Callout", more: "<w:uiPriority w:val=\"30\"/><w:qFormat/>",
+            para: "<w:keepLines/><w:pBdr><w:top w:val=\"single\" w:sz=\"4\" w:space=\"6\" w:color=\"$tint\"/><w:left w:val=\"single\" w:sz=\"24\" w:space=\"8\" w:color=\"$accent\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"6\" w:color=\"$tint\"/><w:right w:val=\"single\" w:sz=\"4\" w:space=\"8\" w:color=\"$tint\"/></w:pBdr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$tint\"/>${space_xml(10.0, 14.0)}<w:ind w:left=\"200\" w:right=\"200\"/>",
+        }.xml()
+        "code" => NewStyle {
+            id: "Code", name: "Code", more: "<w:uiPriority w:val=\"31\"/><w:qFormat/>",
+            para: "<w:keepLines/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F5F6F8\"/><w:spacing w:before=\"120\" w:after=\"160\" w:line=\"252\" w:lineRule=\"auto\"/><w:ind w:left=\"120\" w:right=\"120\"/>",
+            run: "${fonts_xml(.Some("Consolas"), "")}<w:noProof/>${size_xml(l.size - 1.5)}",
+        }.xml()
+        "listparagraph" => NewStyle {
+            id: "ListParagraph", name: "List Paragraph", more: "<w:uiPriority w:val=\"34\"/><w:qFormat/>",
+            para: "<w:ind w:left=\"720\"/><w:contextualSpacing/>",
+        }.xml()
+        "caption" => NewStyle {
+            id: "Caption", name: "caption", more: listed(35), para: "<w:spacing w:before=\"80\" w:after=\"240\" $SINGLE_LINE", run: small,
+        }.xml()
+        "header" => header_style("Header", "header", small)
+        "footer" => header_style("Footer", "footer", small)
+        "tocheading" => NewStyle {
+            id: "TOCHeading", name: "TOC Heading",
+            more: "<w:next w:val=\"Normal\"/><w:uiPriority w:val=\"39\"/><w:unhideWhenUsed/><w:qFormat/>",
+            para: "<w:keepNext/>${space_xml(12.0, 6.0)}",
+            run: "${fonts_xml(l.heading_font, "major")}<w:b/><w:bCs/>${color_xml(l.heading)}${size_xml(l.headings[1])}",
+        }.xml()
+        "footnotetext" => NewStyle {
+            id: "FootnoteText", name: "footnote text", more: HIDDEN_99, para: "<w:spacing w:after=\"40\" $SINGLE_LINE", run: size_xml(9.0),
+        }.xml()
+        "annotationtext" => NewStyle {
+            id: "CommentText", name: "annotation text", more: HIDDEN_99, para: "<w:spacing w:after=\"0\" $SINGLE_LINE", run: size_xml(10.0),
+        }.xml()
+        "hyperlink" => {
+            let own = if l.accent == l.text || l.muted == l.accent { "1155CC" } else { accent }
+            "<w:style w:type=\"character\" w:styleId=\"Hyperlink\"><w:name w:val=\"Hyperlink\"/>$HIDDEN_99<w:rPr><w:color w:val=\"$own\"/><w:u w:val=\"single\"/></w:rPr></w:style>"
+        }
+        "footnotereference" => "<w:style w:type=\"character\" w:styleId=\"FootnoteReference\"><w:name w:val=\"footnote reference\"/>$HIDDEN_99<w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr></w:style>"
+        "annotationreference" => "<w:style w:type=\"character\" w:styleId=\"CommentReference\"><w:name w:val=\"annotation reference\"/>$HIDDEN_99<w:rPr><w:sz w:val=\"16\"/><w:szCs w:val=\"16\"/></w:rPr></w:style>"
+        "strong" => "<w:style w:type=\"character\" w:styleId=\"Strong\"><w:name w:val=\"Strong\"/><w:uiPriority w:val=\"22\"/><w:qFormat/><w:rPr><w:b/><w:bCs/></w:rPr></w:style>"
+        "emphasis" => "<w:style w:type=\"character\" w:styleId=\"Emphasis\"><w:name w:val=\"Emphasis\"/><w:uiPriority w:val=\"20\"/><w:qFormat/><w:rPr><w:i/><w:iCs/></w:rPr></w:style>"
+        "tablegrid" => {
+            let borders = ""
+            for side in ["top", "left", "bottom", "right", "insideH", "insideV"] {
+                borders.push("<w:$side w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"auto\"/>")
+            }
+            "<w:style w:type=\"table\" w:styleId=\"TableGrid\"><w:name w:val=\"Table Grid\"/><w:uiPriority w:val=\"39\"/><w:pPr><w:spacing w:after=\"0\" $SINGLE_LINE</w:pPr><w:tblPr><w:tblBorders>$borders</w:tblBorders><w:tblCellMar><w:left w:w=\"108\" w:type=\"dxa\"/><w:right w:w=\"108\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr></w:style>"
+        }
+        "cleantable" => l.table_style(accent, muted, tint)
+        _ => return .None
+    })
+}
+
+fn header_style(id: str, name: str, run: str) -> str {
+    NewStyle {
+        id: "$id", name: "$name", more: HIDDEN_99,
+        para: "<w:tabs><w:tab w:val=\"center\" w:pos=\"4680\"/><w:tab w:val=\"right\" w:pos=\"9360\"/></w:tabs><w:spacing w:after=\"0\" $SINGLE_LINE",
+        run: "$run",
+    }.xml()
+}
+
+fn Look.heading_style(l: Look, level: u64) -> str {
+    let before: f64 = match level { 1 => 20.0, 2 => 16.0, 3 => 12.0, _ => 10.0 }
+    let after: f64 = match level { 1 => 6.0, 2 => 4.0, 3 => 3.0, _ => 2.0 }
+    let border = if l.has_rules && level == 1 { rule_xml(l.muted, 4, 2) } else { "" }
+    let weight = if l.has_bold_headings || level > 2 { "<w:b/><w:bCs/>" } else { "" }
+    let slant = if level > 4 { "<w:i/><w:iCs/>" } else { "" }
+    let tone = if level == 2 && !l.has_rules { l.accent } else if level > 3 { l.muted } else { l.heading }
+    NewStyle {
+        id: "Heading$level", name: "heading $level", more: listed(9),
+        para: "<w:keepNext/><w:keepLines/>$border<w:spacing w:before=\"${twips_of(before)}\" w:after=\"${twips_of(after)}\" w:line=\"252\" w:lineRule=\"auto\"/><w:outlineLvl w:val=\"${level - 1}\"/>",
+        run: "${fonts_xml(l.heading_font, "major")}$weight$slant${color_xml(tone)}${size_xml(l.headings[level - 1])}",
+    }.xml()
+}
+
+fn Look.contents_style(l: Look, level: u64) -> str {
+    let indent = twips_of(12.0 * (level - 1).to_f64())
+    NewStyle {
+        id: "TOC$level", name: "toc $level", more: "<w:next w:val=\"Normal\"/><w:uiPriority w:val=\"39\"/><w:unhideWhenUsed/>",
+        para: "${space_xml(if level == 1 { 6.0 } else { 0.0 }, 2.0)}<w:ind w:left=\"$indent\"/>",
+        run: if level == 1 { "<w:b/><w:bCs/>" } else { "" },
+    }.xml()
+}
+
+fn Look.table_style(l: Look, accent: str, muted: str, tint: str) -> str {
+    let head_text = if l.has_filled_table_header { "<w:b/><w:bCs/><w:color w:val=\"FFFFFF\"/>" } else { "<w:b/><w:bCs/>${color_xml(l.heading)}" }
+    let head_cell = if l.has_filled_table_header {
+        "<w:tcBorders><w:top w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"$accent\"/><w:bottom w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"$accent\"/></w:tcBorders><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$accent\"/><w:vAlign w:val=\"bottom\"/>"
+    } else {
+        "<w:tcBorders><w:top w:val=\"nil\"/><w:bottom w:val=\"single\" w:sz=\"12\" w:space=\"0\" w:color=\"$accent\"/></w:tcBorders><w:vAlign w:val=\"bottom\"/>"
+    }
+    let out = "<w:style w:type=\"table\" w:customStyle=\"1\" w:styleId=\"CleanTable\"><w:name w:val=\"Clean Table\"/><w:uiPriority w:val=\"40\"/><w:qFormat/><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"252\" w:lineRule=\"auto\"/></w:pPr>"
+    out.push("<w:tblPr><w:tblStyleRowBandSize w:val=\"1\"/><w:tblBorders><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$muted\"/><w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"D5DAE1\"/></w:tblBorders><w:tblCellMar><w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"110\" w:type=\"dxa\"/><w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"110\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr>")
+    out.push("<w:tblStylePr w:type=\"firstRow\"><w:rPr>$head_text</w:rPr><w:tcPr>$head_cell</w:tcPr></w:tblStylePr>")
+    out.push("<w:tblStylePr w:type=\"lastRow\"><w:rPr><w:b/><w:bCs/></w:rPr><w:tcPr><w:tcBorders><w:top w:val=\"single\" w:sz=\"8\" w:space=\"0\" w:color=\"$muted\"/></w:tcBorders></w:tcPr></w:tblStylePr>")
+    out.push("<w:tblStylePr w:type=\"firstCol\"><w:rPr><w:b/><w:bCs/></w:rPr></w:tblStylePr>")
+    out.push("<w:tblStylePr w:type=\"band2Horz\"><w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"$tint\"/></w:tcPr></w:tblStylePr></w:style>")
+    out
+}
+
+/// The part of a theme with the colors and fonts of the look, so that the menus of Word offer them.
+pub fn Look.theme(l: Look) -> str {
+    let colors = ""
+    for slot in [
+        ("dk1", rgb(0)), ("lt1", rgb(0xffffff)), ("dk2", l.heading), ("lt2", l.tint), ("accent1", l.accent),
+        ("accent2", rgb(0xd97b29)), ("accent3", rgb(0x4b8b6b)), ("accent4", rgb(0x8a5a9e)), ("accent5", rgb(0x3d9fae)),
+        ("accent6", rgb(0xb84444)), ("hlink", rgb(0x1155cc)), ("folHlink", rgb(0x6b4a8a)),
+    ] {
+        colors.push("<a:${slot.0}><a:srgbClr val=\"${color_hex(slot.1)}\"/></a:${slot.0}>")
+    }
+    let fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>"
+    let line = "<a:ln w=\"6350\">$fill</a:ln>"
+    let effect = "<a:effectStyle><a:effectLst/></a:effectStyle>"
+    let fonts = "${theme_font("majorFont", l.heading_font)}${theme_font("minorFont", l.body_font)}"
+    "${office_files.XML_START}<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" name=\"${l.name}\"><a:themeElements><a:clrScheme name=\"${l.name}\">$colors</a:clrScheme><a:fontScheme name=\"${l.name}\">$fonts</a:fontScheme><a:fmtScheme name=\"${l.name}\"><a:fillStyleLst>$fill$fill$fill</a:fillStyleLst><a:lnStyleLst>$line$line$line</a:lnStyleLst><a:effectStyleLst>$effect$effect$effect</a:effectStyleLst><a:bgFillStyleLst>$fill$fill$fill</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>"
+}
+
+fn theme_font(tag: str, font: Option<str>) -> str {
+    let name = office_files.escape(font.clone() ?? "Calibri", .Word)
+    "<a:$tag><a:latin typeface=\"$name\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:$tag>"
+}

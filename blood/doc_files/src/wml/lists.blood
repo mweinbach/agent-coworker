@@ -1,0 +1,94 @@
+namespace doc_files.wml
+
+pub struct ListLevel {
+    pub start: i64 = 1
+    pub format: str = "decimal"
+    /// The text of the number, with `%1` for the number of the first level and so on.
+    pub text: str = ""
+    /// What comes after the number: `tab`, `space`, or `nothing`.
+    pub follow: str = "tab"
+    pub align: str = "left"
+    /// Shows the numbers of the levels above as plain digits.
+    pub is_legal: bool = false
+    /// Starts again only after a level before this one. 0 for never.
+    pub restart: Option<u64> = .None
+    /// A paragraph style that belongs to the level.
+    pub style: Option<str> = .None
+    pub para: Para = Para {}
+    pub chars: Chars = Chars {}
+}
+
+fn ListLevel.write(l: ListLevel, index: u64, mut out: str) {
+    out.push("<w:lvl w:ilvl=\"$index\"><w:start w:val=\"${between(l.start, 0, 32767)}\"/>")
+    text_value(mut out, "numFmt", .Some(l.format.clone()))
+    if l.restart is .Some(after) { out.push("<w:lvlRestart w:val=\"${std.num.min(after, 8)}\"/>") }
+    text_value(mut out, "pStyle", l.style)
+    if l.is_legal { out.push("<w:isLgl/>") }
+    text_value(mut out, "suff", .Some(l.follow.clone()))
+    text_value(mut out, "lvlText", .Some(l.text.clone()))
+    text_value(mut out, "lvlJc", .Some(l.align.clone()))
+    out.push("<w:pPr>${l.para.xml()}</w:pPr><w:rPr>${l.chars.xml()}</w:rPr></w:lvl>")
+}
+
+pub struct List { pub levels: Vec<ListLevel> = [] }
+
+/// What is other at one level of a list for some paragraphs.
+pub struct LevelChange {
+    pub level: u64,
+    /// Where to start again.
+    pub start: Option<i64> = .None
+    pub look: Option<ListLevel> = .None
+}
+
+/// A use of a list. [[ListPlace]] names its place in [[Parts.list_uses]], from 1.
+pub struct ListUse {
+    /// A place in [[Parts.lists]].
+    pub list: u64,
+    pub changes: Vec<LevelChange> = []
+}
+
+priv const MAX_LEVELS: u64 = 9
+
+/// The part with the lists, if there are any.
+fn numbering(lists: Vec<List>, uses: Vec<ListUse>) -> Option<str> {
+    if uses.is_empty() { return .None }
+    let out = "$HEAD<w:numbering $NAMESPACES>"
+    for i in 0..lists.len() {
+        let kind = if lists[i].levels.len() < 2 { "singleLevel" } else { "multilevel" }
+        out.push("<w:abstractNum w:abstractNumId=\"$i\"><w:multiLevelType w:val=\"$kind\"/>")
+        for k in 0..std.num.min(lists[i].levels.len(), MAX_LEVELS) { lists[i].levels[k].write(k, mut out) }
+        out.push("</w:abstractNum>")
+    }
+    for i in 0..uses.len() {
+        out.push("<w:num w:numId=\"${i + 1}\"><w:abstractNumId w:val=\"${uses[i].list}\"/>")
+        for change in uses[i].changes {
+            if change.level >= MAX_LEVELS { continue }
+            out.push("<w:lvlOverride w:ilvl=\"${change.level}\">")
+            if change.start is .Some(start) { out.push("<w:startOverride w:val=\"${between(start, 0, 32767)}\"/>") }
+            if change.look is .Some(look) { look.write(change.level, mut out) }
+            out.push("</w:lvlOverride>")
+        }
+        out.push("</w:num>")
+    }
+    out.push("</w:numbering>")
+    .Some(out)
+}
+
+priv const NUMBER_FORMATS: [str; 60] = [
+    "decimal", "upperRoman", "lowerRoman", "upperLetter", "lowerLetter", "ordinal", "cardinalText", "ordinalText", "hex",
+    "chicago", "ideographDigital", "japaneseCounting", "aiueo", "iroha", "decimalFullWidth", "decimalHalfWidth", "japaneseLegal",
+    "japaneseDigitalTenThousand", "decimalEnclosedCircle", "decimalFullWidth2", "aiueoFullWidth", "irohaFullWidth",
+    "decimalZero", "bullet", "ganada", "chosung", "decimalEnclosedFullstop", "decimalEnclosedParen",
+    "decimalEnclosedCircleChinese", "ideographEnclosedCircle", "ideographTraditional", "ideographZodiac",
+    "ideographZodiacTraditional", "taiwaneseCounting", "ideographLegalTraditional", "taiwaneseCountingThousand",
+    "taiwaneseDigital", "chineseCounting", "chineseLegalSimplified", "chineseCountingThousand", "decimal", "koreanDigital",
+    "koreanCounting", "koreanLegal", "koreanDigital2", "hebrew1", "arabicAlpha", "hebrew2", "arabicAbjad", "hindiVowels",
+    "hindiConsonants", "hindiNumbers", "hindiCounting", "thaiLetters", "thaiNumbers", "thaiCounting", "vietnameseCounting",
+    "numberInDash", "russianLower", "russianUpper",
+]
+
+/// The format of numbers for a code of `.doc` and `.rtf` files.
+pub fn number_format(code: u64) -> str {
+    if code < 60 { return "${NUMBER_FORMATS[code]}" }
+    if code == 255 { "none" } else { "decimal" }
+}

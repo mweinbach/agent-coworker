@@ -1,0 +1,19 @@
+namespace doc_files
+
+const WORD: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+
+fn parsed(text: str) -> office_files.Xml fails { office_files.Error } { office_files.Xml.parse(text.clone(), .Word)? }
+
+test "labels follow levels, overrides and formats" {
+    let x = parsed("<w:numbering $WORD><w:abstractNum w:abstractNumId=\"4\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"upperRoman\"/><w:lvlText w:val=\"%1.\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:isLgl/><w:lvlText w:val=\"%1.%2)\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"4\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"4\"/><w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"9\"/></w:lvlOverride></w:num></w:numbering>")?
+    let numbering = Numbering.read(x, Theme.new())
+    let counters = Counters.new()
+    let made = ""
+    for item in ["10", "11", "11", "10", "11", "20", "20"] {
+        let list = (item.byte(0) - '0').to_i64()
+        made.push("${counters.next(numbering, list, (item.byte(1) - '0').to_u64()) ?? "?"} ")
+    }
+    assert made == "I. 1.1) 1.2) II. 2.1) IX. X. "
+    assert format_number(28, "upperLetter") == "BB"
+    assert format_number(12, "ordinal") == "12th"
+}

@@ -1,0 +1,83 @@
+namespace doc_files.wml
+
+fn story_of(text: str) -> Finished {
+    let story = Story.new(1)
+    story.text(text, Look.plain())
+    story.end_para(0, Para {}, Look.plain(), .None)
+    story.finish()
+}
+
+test "a new document has what was given for it" {
+    let bold = Look.new(Chars { bold: .Some(true) }, Change {})
+    let story = Story.new(1)
+    story.text("one ", Look.plain())
+    story.text("two", bold)
+    story.note_reference(.Footnote, 1, .Number, Look.plain())
+    story.end_para(0, Para { list: .Some(ListPlace { list: 1, level: 0 }) }, Look.plain(), .None)
+    story.text("cell", Look.plain())
+    story.end_cell(1)
+    story.end_row(1, Row { cells: [Cell { width: 2000 }] })
+    story.end_para(0, Para {}, Look.plain(), .None)
+    let file = Parts {
+        body: story.finish(),
+        section: Section { width: 10000, height: 12000 }.xml(),
+        lists: [List { levels: [ListLevel { text: "%1)" }] }],
+        list_uses: [ListUse { list: 0 }],
+        footnotes: [story_of("note")],
+        properties: Properties { title: "A <title>" },
+    }.build()?
+    let d = doc_files.Docx.open(file)?
+    let blocks = d.body_blocks()
+    assert blocks.len() == 3
+    let .Some(p) = blocks[0].para() else { fail doc_files.Error { message: "no paragraph" } }
+    assert p.text == "one two${doc_files.OBJECT}"
+    assert (if p.label is .Some(l) { l.text.clone() } else { "" }) == "1)"
+    assert p.look_of(p.pieces[1]).bold == .Some(true)
+    let .Some(t) = blocks[1].table() else { fail doc_files.Error { message: "no table" } }
+    assert t.rows.len() == 1 && t.rows[0].cells[0].width == .Some(100.0)
+    let notes = d.notes("footnotes")
+    assert notes.get("1").is_some()
+    assert d.sections()[0].width == 500.0
+    assert d.package.text("docProps/core.xml")?.contains("A &lt;title&gt;")
+}
+
+test "names and languages can hold no markup" {
+    let text = Chars { style: .Some("a\"/><x y=\""), language: .Some("<&") }.xml()
+    assert text.contains("a&quot;/&gt;&lt;x y=&quot;") || text.contains("a&quot;/>&lt;x y=&quot;")
+    assert !text.contains("<x")
+}
+
+test "what a style says of mirrored indents is not said again" {
+    let own = Para { mirror: .Some(true), left: .Some(5) }
+    assert own.beyond(Para { mirror: .Some(true) }) == (Para { left: .Some(5) })
+    // Rust leaves it out.
+    assert own.beyond(Para {}).mirror == .Some(true)
+}
+
+test "groups in groups end somewhere" {
+    let drawing = Drawing { width: 100, height: 100, content: .Shape(Shape {}) }
+    for _ in 0..500 { drawing = Drawing { width: 100, height: 100, content: .Group([Placed { x: 1, y: 1, drawing: move drawing }]) } }
+    let story = Story.new(1)
+    story.drawing(drawing, Look.plain())
+    story.end_para(0, Para {}, Look.plain(), .None)
+    let d = doc_files.Docx.open(Parts { body: story.finish() }.build()?)?
+    assert d.body_blocks().len() == 1
+}
+
+test "a document that is too long says so" {
+    let text = "0123456789abcdef"
+    while text.len() < doc_files.MAX_BODY { text = "$text$text" }
+    let long = Parts { footnotes: [Finished { xml: text.clone() }] }
+    let made = try { long.build()? }
+    assert (match move made { .Ok(_) => "", .Err(e) => e.message }) == doc_files.TOO_LONG
+    let body = Parts { body: Finished { xml: move text } }
+    let whole = try { body.build()? }
+    assert (match move whole { .Ok(_) => "", .Err(e) => e.message }) == doc_files.TOO_LONG
+}
+
+test "many names that are the same get ids in time" {
+    let ids = StyleIds.new()
+    let last = ""
+    for _ in 0..60000 { last = ids.next("Same") }
+    assert last == "Same60000"
+}

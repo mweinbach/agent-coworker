@@ -1,0 +1,304 @@
+namespace doc_files
+
+pub const PAGE_BREAK: str = "\u{c}"
+pub const COLUMN_BREAK: str = "\u{b}"
+
+/// A paragraph or a table: `if block.para() is .Some(p) { .. } else if block.table() is .Some(t) { .. }`.
+pub struct Block {
+    /// One of the two has one entry. A view of what is in a list can be given to others, unlike one of what is in an enum.
+    priv paras: Vec<Para>,
+    priv tables: Vec<Table>,
+}
+
+pub fn Block.of_para(move para: Para) -> Block { Block { paras: [para], tables: [] } }
+
+pub fn Block.of_table(move table: Table) -> Block { Block { paras: [], tables: [table] } }
+
+/// The paragraph, when it is one.
+pub fn Block.para(b: Block) -> Option<view Para> { b.paras.get_view(0) }
+
+/// The table, when it is one.
+pub fn Block.table(b: Block) -> Option<view Table> { b.tables.get_view(0) }
+
+pub fn Block.id(b: Block) -> view str { if b.paras.is_empty() { b.tables[0].id } else { b.paras[0].id } }
+
+pub fn Block.node(b: Block) -> office_files.NodeId { if b.paras.is_empty() { b.tables[0].node } else { b.paras[0].node } }
+
+/// See [[Para.stamp]].
+pub fn Block.stamp(b: Block) -> u64 { if b.paras.is_empty() { b.tables[0].stamp } else { b.paras[0].stamp } }
+
+/// A paragraph as people see it.
+///
+/// Its text has the results of fields. It has no codes of fields, and nothing that is deleted or hidden. A picture, the mark
+/// of a note, or an equation is one [[OBJECT]]. Edits and the layout use offsets into this text, in bytes.
+pub struct Para {
+    /// See [[Docx.id_of]].
+    pub id: str,
+    /// Another number for every paragraph and table that a [[Reading]] reads. So one with the same number is the same, with
+    /// everything in it. 0 for what is read without one.
+    pub stamp: u64,
+    pub node: office_files.NodeId,
+    pub props: ParaProps,
+    /// How the text looks. The first is for the mark at the end of the paragraph, and so for a paragraph without text. The
+    /// pieces have places in this list, as most of them look like others.
+    pub looks: Vec<RunProps>,
+    pub text: str,
+    pub pieces: Vec<Piece>,
+    pub label: Option<Label>,
+    /// The `w:sectPr` when this paragraph ends a section.
+    pub section: Option<office_files.NodeId>,
+    pub mark_change: Option<Change>,
+    /// The comments on this paragraph.
+    pub comments: Vec<Span>,
+    pub bookmarks: Vec<Bookmark>,
+    /// These are for the places in the pieces.
+    pub links: Vec<str>,
+    pub fields: Vec<str>,
+    pub changes: Vec<Change>,
+    pub objects: Vec<Object>,
+    pub details: Vec<str>,
+}
+
+/// A part of a paragraph that is from one element in the file.
+@derive(Copy, Eq, Show)
+pub struct Piece {
+    /// Its bytes in the text of the paragraph.
+    pub start: u64,
+    pub end: u64,
+    /// The `w:r`, or the equation.
+    pub run: office_files.NodeId,
+    /// The `w:t`, the `w:tab`, or another element.
+    pub node: office_files.NodeId,
+    pub kind: PieceKind,
+    /// A place in [[Para.looks]].
+    pub look: u32,
+    /// A place in [[Para.links]], for an address, or `#name` for a place in the document.
+    pub link: Option<u32>,
+    /// A place in [[Para.fields]], for the instruction of the innermost field that this is a result of.
+    pub field: Option<u32>,
+    /// A place in [[Para.changes]].
+    pub change: Option<u32>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PieceKind {
+    Text,
+    Tab,
+    /// The end of a line, a page, or a column. The character in the text says which.
+    Break,
+    /// A place in [[Para.objects]].
+    Object(u32),
+    /// The id of the note is at this place in [[Para.details]].
+    Footnote(u32),
+    Endnote(u32),
+    /// The number at the start of the text of a note.
+    NoteMark,
+    /// An equation. It is as plain text at this place in [[Para.details]].
+    Math(u32),
+    /// A field that has no result yet. It has nothing in the text.
+    Field,
+    /// What a tracked change took away is at this place in [[Para.details]]. It has nothing in the text.
+    Deleted(u32),
+}
+
+pub struct Label {
+    pub text: str,
+    pub run: RunProps,
+    pub suffix: Suffix,
+    pub justify: Option<Justify>,
+    pub is_bullet: bool,
+}
+
+/// A tracked change.
+@derive(Eq, Show)
+pub struct Change {
+    pub id: str,
+    pub is_insertion: bool,
+    pub author: str,
+    pub date: str,
+}
+
+/// What a comment is on.
+@derive(Eq, Show)
+pub struct Span { pub id: str, pub start: u64, pub end: u64 }
+
+@derive(Eq, Show)
+pub struct Bookmark { pub name: str, pub at: u64 }
+
+pub fn Para.has_objects(p: Para) -> bool { !p.objects.is_empty() }
+
+/// How the mark at the end of the paragraph looks.
+pub fn Para.mark(p: Para) -> view RunProps { p.looks[0] }
+
+pub fn Para.look_of(p: Para, piece: Piece) -> view RunProps { p.looks[piece.look.to_u64()] }
+
+pub fn Para.text_of(p: Para, piece: Piece) -> view str { p.text[piece.start..piece.end] }
+
+pub fn Para.link_of(p: Para, piece: Piece) -> Option<view str> { .Some(p.links[(piece.link?).to_u64()]) }
+
+pub fn Para.field_of(p: Para, piece: Piece) -> Option<view str> { .Some(p.fields[(piece.field?).to_u64()]) }
+
+pub fn Para.change_of(p: Para, piece: Piece) -> Option<view Change> { .Some(p.changes[(piece.change?).to_u64()]) }
+
+pub fn Para.object_of(p: Para, piece: Piece) -> Option<view Object> {
+    match piece.kind {
+        .Object(at) => .Some(p.objects[at.to_u64()])
+        _ => .None
+    }
+}
+
+/// The id of a note, an equation as text, or what was deleted.
+pub fn Para.detail_of(p: Para, piece: Piece) -> Option<view str> {
+    match piece.kind {
+        .Footnote(at) => .Some(p.details[at.to_u64()])
+        .Endnote(at) => .Some(p.details[at.to_u64()])
+        .Math(at) => .Some(p.details[at.to_u64()])
+        .Deleted(at) => .Some(p.details[at.to_u64()])
+        _ => .None
+    }
+}
+
+/// Lengths of four sides, in points.
+@derive(Copy, Eq, Show)
+pub struct Sides {
+    pub top: f64 = 0.0
+    pub left: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub right: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum CellAlign { Top, Center, Bottom }
+
+pub struct Cell {
+    pub node: office_files.NodeId,
+    /// The first column of the grid, and how many it covers.
+    pub column: u64,
+    pub span: u64,
+    /// The rows that it covers. 0 for a cell that is one with the cell above.
+    pub rows: u64,
+    pub width: Option<f64>,
+    pub margins: Sides,
+    pub borders: Borders,
+    pub fill: Option<drawing.Color>,
+    pub align: CellAlign,
+    pub is_vertical: bool,
+    pub blocks: Vec<Block>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct RowHeight {
+    pub points: f64,
+    /// Whether the row can't grow.
+    pub is_exact: bool,
+}
+
+pub struct Row {
+    pub node: office_files.NodeId,
+    pub height: Option<RowHeight>,
+    pub is_header: bool,
+    pub cant_split: bool,
+    pub cells: Vec<Cell>,
+    pub change: Option<Change>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TableWidth {
+    Auto,
+    Points(f64),
+    /// A share of the room that there is. All of it is 1.
+    Share(f64),
+}
+
+pub struct Table {
+    /// See [[Docx.id_of]].
+    pub id: str,
+    /// See [[Para.stamp]].
+    pub stamp: u64,
+    pub node: office_files.NodeId,
+    pub style: Option<str>,
+    pub grid: Vec<f64>,
+    pub width: TableWidth,
+    pub indent: f64,
+    /// Only [[Justify.Center]] and [[Justify.Right]].
+    pub justify: Option<Justify>,
+    pub is_fixed: bool,
+    pub rows: Vec<Row>,
+    /// Where it is when it is not in the text.
+    pub float: Option<Anchor>,
+    pub is_rtl: bool,
+    /// How many columns its rows have at most. The grid can have fewer.
+    priv columns: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Position { Offset(f64), Start, Center, End }
+
+@derive(Copy, Eq, Show)
+pub enum Relative { Page, Margin, Column, Paragraph, LeftMargin, RightMargin, TopMargin, BottomMargin }
+
+@derive(Copy, Eq, Show)
+pub enum Wrap { None, Square, TopAndBottom }
+
+/// Where something is along one direction.
+@derive(Copy, Eq, Show)
+pub struct Place { pub from: Relative, pub at: Position }
+
+@derive(Eq, Show)
+pub struct Anchor {
+    pub horizontal: Place,
+    pub vertical: Place,
+    pub wrap: Wrap,
+    pub is_behind: bool,
+    /// The room to keep clear around it.
+    pub distance: Sides,
+}
+
+/// A picture, a shape, a text box, or a group of them.
+pub struct Object {
+    /// The `w:drawing`, `w:pict`, or `w:object`.
+    pub node: office_files.NodeId,
+    pub width: f64,
+    pub height: f64,
+    pub name: str,
+    pub alt: str,
+    pub anchor: Option<Anchor>,
+    pub shapes: Vec<Shape>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Line { pub color: drawing.Color, pub width: f64 }
+
+/// One thing to draw in an [[Object]].
+pub struct Shape {
+    /// From the top left corner of the object.
+    pub area: drawing.Rect,
+    /// In degrees, clockwise.
+    pub rotation: f64,
+    pub is_flipped_h: bool,
+    pub is_flipped_v: bool,
+    pub kind: ShapeKind,
+    pub fill: Option<drawing.Color>,
+    pub line: Option<Line>,
+    /// What is in a text box, and the room around it.
+    pub text: Vec<Block>,
+    pub insets: Sides,
+    pub text_align: CellAlign,
+}
+
+@derive(Eq, Show)
+pub enum ShapeKind {
+    Picture(Picture),
+    /// The name of a form, such as `rect`.
+    Preset(str),
+    /// Something that can't be drawn, in words for people.
+    Other(str),
+}
+
+@derive(Eq, Show)
+pub struct Picture {
+    /// The part with the picture. None for one that is only linked, or missing.
+    pub part: Option<str>,
+    /// The shares that are cut off.
+    pub crop: Sides,
+}

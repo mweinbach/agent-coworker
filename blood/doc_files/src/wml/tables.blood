@@ -1,0 +1,270 @@
+/// Tables, from rows that have places of their own for their cells.
+namespace doc_files.wml
+
+/// Edges of cells that are closer than this are of the same column. Rows of one table are apart by what rounding does.
+priv const SAME_COLUMN: i64 = 8
+priv const MIN_CELL: i64 = 15
+priv const MAX_COLUMNS: u64 = 500
+
+@derive(Copy, Eq, Show)
+pub enum Merge {
+    /// The first of cells that are one.
+    Start,
+    /// One with the cell above.
+    Continue,
+}
+
+/// The room at each side of the text in a cell.
+@derive(Copy, Eq, Show)
+pub struct Margins {
+    pub top: Option<i64> = .None
+    pub left: Option<i64> = .None
+    pub bottom: Option<i64> = .None
+    pub right: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Cell {
+    pub width: i64 = 0
+    /// Whether it is one with the cell to its left.
+    pub is_merged_left: bool = false
+    pub merge: Option<Merge> = .None
+    pub borders: Edges = Edges {}
+    pub shade: Option<Shade> = .None
+    /// `center` or `bottom`.
+    pub align: Option<str> = .None
+    pub flow: Option<str> = .None
+    pub margins: Margins = Margins {}
+    pub is_unwrapped: bool = false
+}
+
+/// A table that text runs around.
+@derive(Eq, Show)
+pub struct FloatingTable {
+    /// What the places are from: `page`, `margin`, or `text`.
+    pub horizontal: str,
+    pub vertical: str,
+    pub x: Option<Position> = .None
+    pub y: Option<Position> = .None
+    /// The room to the text.
+    pub distance: Sides = Sides {}
+}
+
+/// What a row says about all of its table.
+@derive(Eq, Show)
+pub struct TableLook {
+    pub align: Option<str> = .None
+    pub borders: Edges = Edges {}
+    pub margins: Margins = Margins {}
+    pub float: Option<FloatingTable> = .None
+    pub is_rtl: bool = false
+    /// Whether the columns grow with what is in them.
+    pub has_autofit: bool = false
+    /// The share of the width, in fiftieths of a percent.
+    pub percent: Option<i64> = .None
+    /// The room between cells.
+    pub spacing: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Row {
+    /// Where the first cell starts, from the margin.
+    pub left: i64 = 0
+    pub cells: Vec<Cell> = []
+    pub height: Option<Height> = .None
+    pub is_header: bool = false
+    pub cant_split: bool = false
+    pub table: TableLook = TableLook {}
+    pub change: Change = Change {}
+}
+
+/// A row and what is in each of its cells.
+struct FilledRow { row: Row, contents: Vec<str> }
+
+fn write_margin(mut out: str, name: str, side: Option<i64>) {
+    if side is .Some(by) { out.push("<w:$name w:w=\"${between(by, 0, MAX_TWIPS)}\" w:type=\"dxa\"/>") }
+}
+
+fn Margins.write(m: Margins, tag: str, mut out: str) {
+    if m == (Margins {}) { return }
+    out.push("<w:$tag>")
+    write_margin(mut out, "top", m.top)
+    write_margin(mut out, "left", m.left)
+    write_margin(mut out, "bottom", m.bottom)
+    write_margin(mut out, "right", m.right)
+    out.push("</w:$tag>")
+}
+
+fn FloatingTable.write(f: FloatingTable, mut out: str) {
+    out.push("<w:tblpPr")
+    number(mut out, "w:topFromText", between(f.distance.top, 0, MAX_TWIPS))
+    number(mut out, "w:leftFromText", between(f.distance.left, 0, MAX_TWIPS))
+    number(mut out, "w:bottomFromText", between(f.distance.bottom, 0, MAX_TWIPS))
+    number(mut out, "w:rightFromText", between(f.distance.right, 0, MAX_TWIPS))
+    attribute(mut out, "w:vertAnchor", f.vertical)
+    attribute(mut out, "w:horzAnchor", f.horizontal)
+    write_position(mut out, "w:tblpX", "w:tblpXSpec", f.x)
+    write_position(mut out, "w:tblpY", "w:tblpYSpec", f.y)
+    out.push("/>")
+}
+
+/// Sorts the edges and keeps one of those that are close to each other.
+fn join_edges(mut edges: Vec<i64>) {
+    edges.sort()
+    let kept: u64 = 0
+    for i in 0..edges.len() {
+        if kept > 0 && edges[i] - edges[kept - 1] <= SAME_COLUMN { continue }
+        edges[kept] = edges[i]
+        kept += 1
+    }
+    edges.truncate(kept)
+}
+
+/// The edges of the columns that all rows make. None if they have nothing in common.
+fn columns_of(rows: Vec<FilledRow>) -> Option<Vec<i64>> {
+    let edges: Vec<i64> = []
+    for filled in rows {
+        let at = filled.row.left
+        edges.push(at)
+        for cell in filled.row.cells {
+            at += cell.width
+            edges.push(at)
+        }
+        if edges.len() > MAX_COLUMNS * 20 {
+            join_edges(mut edges)
+            if edges.len() > MAX_COLUMNS { return .None }
+        }
+    }
+    join_edges(mut edges)
+    if edges.len() > MAX_COLUMNS { .None } else { .Some(edges) }
+}
+
+/// Makes cells that are one with the cell to their left part of it, and gives every cell some width.
+fn FilledRow.settle(mut f: FilledRow) {
+    let cells: Vec<Cell> = []
+    let contents: Vec<str> = []
+    let given = std.mem.take(mut f.row.cells)
+    let texts = std.mem.take(mut f.contents)
+    for i in 0..texts.len() {
+        let cell = if i < given.len() { std.mem.replace(mut given[i], Cell {}) } else { Cell {} }
+        cell.width = between(cell.width, MIN_CELL, MAX_TWIPS)
+        if cell.is_merged_left && !cells.is_empty() {
+            let last = cells.len() - 1
+            cells[last].width += cell.width
+            cells[last].borders.right = cell.borders.right.clone()
+            continue
+        }
+        cells.push(move cell)
+        contents.push(std.mem.take(mut texts[i]))
+    }
+    f.row.left = length(f.row.left)
+    f.row.cells = move cells
+    f.contents = move contents
+}
+
+/// The column that begins at this place: the last edge at or before it.
+fn column_at(edges: Vec<i64>, at: i64) -> u64 {
+    let low: u64 = 0
+    let high = edges.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if edges[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { 0 } else { low - 1 }
+}
+
+fn write_table(move given: Vec<FilledRow>, mut next_id: u64, mut out: str) {
+    let rows: Vec<FilledRow> = []
+    for i in 0..given.len() {
+        if given[i].contents.is_empty() { continue }
+        let filled = std.mem.replace(mut given[i], FilledRow { row: Row {}, contents: [] })
+        filled.settle()
+        rows.push(move filled)
+    }
+    if rows.is_empty() { return }
+    let edges = columns_of(rows)
+    let look = rows[0].row.table.clone()
+    let left = rows[0].row.left
+    for filled in rows { left = std.num.min(left, filled.row.left) }
+    out.push("<w:tbl><w:tblPr>")
+    if look.float is .Some(place) { place.write(mut out) }
+    if look.is_rtl { out.push("<w:bidiVisual/>") }
+    if look.percent is .Some(share) {
+        out.push("<w:tblW w:w=\"${between(share, 50, 5000)}\" w:type=\"pct\"/>")
+    } else {
+        out.push("<w:tblW w:w=\"0\" w:type=\"auto\"/>")
+    }
+    text_value(mut out, "jc", look.align)
+    if look.spacing is .Some(space) { out.push("<w:tblCellSpacing w:w=\"${between(space, 0, MAX_TWIPS)}\" w:type=\"dxa\"/>") }
+    out.push("<w:tblInd w:w=\"$left\" w:type=\"dxa\"/>")
+    look.borders.write_table(mut out)
+    if !look.has_autofit { out.push("<w:tblLayout w:type=\"fixed\"/>") }
+    look.margins.write("tblCellMar", mut out)
+    out.push("</w:tblPr><w:tblGrid>")
+    if edges is .Some(all) {
+        for i in 1..all.len() { out.push("<w:gridCol w:w=\"${all[i] - all[i - 1]}\"/>") }
+    } else {
+        // Every cell is a column of its own.
+        let widest: u64 = 0
+        for i in 1..rows.len() { if rows[i].row.cells.len() >= rows[widest].row.cells.len() { widest = i } }
+        for cell in rows[widest].row.cells { out.push("<w:gridCol w:w=\"${cell.width}\"/>") }
+    }
+    out.push("</w:tblGrid>")
+    for filled in rows { filled.write(look, edges, mut next_id, mut out) }
+    out.push("</w:tbl>")
+}
+
+fn FilledRow.write(f: FilledRow, look: TableLook, edges: Option<Vec<i64>>, mut next_id: u64, mut out: str) {
+    let row = f.row
+    out.push("<w:tr>")
+    if row.table.borders != look.borders {
+        out.push("<w:tblPrEx>")
+        row.table.borders.write_table(mut out)
+        out.push("</w:tblPrEx>")
+    }
+    let props = ""
+    let start: u64 = 0
+    if edges is .Some(all) {
+        start = column_at(all, row.left)
+        if start > 0 { out_number(mut props, "gridBefore", start) }
+        let end = row.left
+        for cell in row.cells { end += cell.width }
+        let count = all.len() - 1
+        let last = column_at(all, end)
+        if last < count { out_number(mut props, "gridAfter", count - last) }
+    }
+    if row.cant_split { props.push("<w:cantSplit/>") }
+    if row.height is .Some(h) {
+        if h.twips > 0 { props.push("<w:trHeight w:val=\"${length(h.twips)}\" w:hRule=\"${if h.is_exact { "exact" } else { "atLeast" }}\"/>") }
+    }
+    if row.is_header { props.push("<w:tblHeader/>") }
+    row.change.write_marks(mut next_id, mut props)
+    if !props.is_empty() { out.push("<w:trPr>$props</w:trPr>") }
+    let at = row.left
+    for i in 0..row.cells.len() {
+        at += row.cells[i].width
+        let next = if edges is .Some(all) { column_at(all, at) } else { start + 1 }
+        write_cell(row.cells[i], f.contents[i], if next > start { next - start } else { 1 }, mut out)
+        start = next
+    }
+    out.push("</w:tr>")
+}
+
+fn out_number(mut out: str, tag: str, value: u64) { out.push("<w:$tag w:val=\"$value\"/>") }
+
+fn write_cell(cell: Cell, content: str, span: u64, mut out: str) {
+    out.push("<w:tc><w:tcPr><w:tcW w:w=\"${cell.width}\" w:type=\"dxa\"/>")
+    if span > 1 { out_number(mut out, "gridSpan", span) }
+    if cell.merge is .Some(m) { out.push(if m == .Start { "<w:vMerge w:val=\"restart\"/>" } else { "<w:vMerge/>" }) }
+    cell.borders.write("tcBorders", "tcBorders", .None, .None, mut out)
+    if cell.shade is .Some(s) { s.write(mut out) }
+    if cell.is_unwrapped { out.push("<w:noWrap/>") }
+    cell.margins.write("tcMar", mut out)
+    text_value(mut out, "textDirection", cell.flow)
+    text_value(mut out, "vAlign", cell.align)
+    out.push("</w:tcPr>")
+    out.push(content)
+    // A cell has to end with a paragraph.
+    if !content.ends_with("</w:p>") { out.push("<w:p/>") }
+    out.push("</w:tc>")
+}

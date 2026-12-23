@@ -1,0 +1,268 @@
+namespace doc_files
+
+/// The levels of a list.
+pub const LEVELS: u64 = 9
+
+/// What stands between the label of an item and its text.
+@derive(Copy, Eq, Show)
+pub enum Suffix { Tab, Space, Nothing }
+
+/// How the items on one level of a list look.
+pub struct Level {
+    pub start: i64,
+    /// A `w:numFmt`, such as `lowerRoman`.
+    pub format: str,
+    /// The label, in which `%1` stands for the number on the first level.
+    pub text: str,
+    pub justify: Option<Justify>,
+    pub suffix: Suffix,
+    pub para: ParaProps,
+    pub run: RunProps,
+    /// Counting starts again after an item on a level up to this one, counted from 1. Never for 0.
+    priv restart: Option<i64>,
+    /// The paragraph style that belongs to the level.
+    pub style: Option<str>,
+    /// Whether all numbers in the label are written with digits.
+    priv is_legal: bool,
+}
+
+pub fn Level.is_bullet(l: Level) -> bool { l.format == "bullet" }
+
+fn Level.read(x: office_files.Xml, node: office_files.NodeId, theme: Theme) -> Level {
+    Level {
+        start: whole_of(x.val(node, "start") ?? "") ?? 0,
+        format: x.val(node, "numFmt") ?? "decimal",
+        text: x.val(node, "lvlText") ?? "",
+        justify: match x.val(node, "lvlJc") ?? "" { "right" | "end" => .Some(.Right), "center" => .Some(.Center), _ => .None },
+        suffix: match x.val(node, "suff") ?? "" { "space" => .Space, "nothing" => .Nothing, _ => .Tab },
+        para: para_in(x, node, theme),
+        run: run_in(x, node, theme),
+        restart: whole_of(x.val(node, "lvlRestart") ?? ""),
+        style: x.val(node, "pStyle"),
+        is_legal: switch_of(x, node, "isLgl") ?? false,
+    }
+}
+
+/// The levels that a definition or a list gives, by their number.
+struct Levels { list: Vec<Level>, places: [Option<u64>; 9] }
+
+fn Levels.new() -> Levels { Levels { list: [], places: [.None; 9] } }
+
+fn Levels.set(mut l: Levels, at: u64, move level: Level) {
+    l.places[at] = .Some(l.list.len())
+    l.list.push(level)
+}
+
+fn Levels.get(l: Levels, at: u64) -> Option<view Level> {
+    if at >= LEVELS { return .None }
+    .Some(l.list[l.places[at]?])
+}
+
+/// A `w:abstractNum`: the look that several lists can share.
+struct Definition {
+    levels: Levels,
+    /// The list style that has the real definition.
+    linked_from: Option<str>,
+    /// The list style that this is the definition of.
+    defines: Option<str>,
+}
+
+/// A `w:num`: one list.
+struct NumberedList {
+    definition: i64,
+    levels: Levels,
+    starts: [Option<i64>; 9],
+}
+
+/// All lists of a document.
+pub struct Numbering {
+    priv definitions: std.BTreeMap<i64, Definition>,
+    priv lists: std.BTreeMap<i64, NumberedList>,
+}
+
+pub fn Numbering.new() -> Numbering { Numbering { definitions: std.BTreeMap.new(), lists: std.BTreeMap.new() } }
+
+fn level_place(x: office_files.Xml, node: office_files.NodeId) -> Option<u64> {
+    let at = count_of(x.attr(node, "ilvl")?)?
+    if at < LEVELS { .Some(at) } else { .None }
+}
+
+/// Reads the part of the lists.
+pub fn Numbering.read(x: office_files.Xml, theme: Theme) -> Numbering {
+    let out = Numbering.new()
+    let root = x.root()
+    for node in x.all(root, "abstractNum") {
+        let .Some(id) = whole_of(x.attr(node, "abstractNumId") ?? "") else { continue }
+        let levels = Levels.new()
+        for level in x.all(node, "lvl") { if level_place(x, level) is .Some(at) { levels.set(at, Level.read(x, level, theme)) } }
+        out.definitions.insert(id, Definition { levels, linked_from: x.val(node, "numStyleLink"), defines: x.val(node, "styleLink") })
+    }
+    // Lists that only name a style have the definition that the style has.
+    let by_style: std.BTreeMap<str, i64> = std.BTreeMap.new()
+    out.definitions.for_each() { id, d =>
+        if d.defines is .Some(style) { if !by_style.contains(style) { by_style.insert("$style", id) } }
+    }
+    let links: std.BTreeMap<i64, i64> = std.BTreeMap.new()
+    out.definitions.for_each() { id, d =>
+        if d.linked_from is .Some(style) { if by_style.get_cloned(style) is .Some(to) { links.insert(id, to) } }
+    }
+    for node in x.all(root, "num") {
+        let .Some(id) = whole_of(x.attr(node, "numId") ?? "") else { continue }
+        let definition = whole_of(x.val(node, "abstractNumId") ?? "") ?? -1
+        let list = NumberedList {
+            definition: links.get_cloned(definition) ?? definition, levels: Levels.new(), starts: [.None; 9],
+        }
+        for change in x.all(node, "lvlOverride") {
+            let .Some(at) = level_place(x, change) else { continue }
+            if whole_of(x.val(change, "startOverride") ?? "") is .Some(start) { list.starts[at] = .Some(start) }
+            if x.child(change, "lvl") is .Some(level) { list.levels.set(at, Level.read(x, level, theme)) }
+        }
+        out.lists.insert(id, list)
+    }
+    out
+}
+
+/// A level of a list, or None when the list or the level isn't there.
+pub fn Numbering.level(n: Numbering, num_id: i64, level: u64) -> Option<view Level> {
+    let list = n.lists.get_view(num_id)?
+    if list.levels.get(level) is .Some(own) { return .Some(own) }
+    n.definitions.get_view(list.definition)?.levels.get(level)
+}
+
+/// The level that a list ties to a paragraph style.
+pub fn Numbering.level_for_style(n: Numbering, num_id: i64, style: str) -> Option<u64> {
+    for at in 0..LEVELS {
+        let .Some(level) = n.level(num_id, at) else { continue }
+        if level.style is .Some(name) { if name == style { return .Some(at) } }
+    }
+    .None
+}
+
+pub fn Numbering.has(n: Numbering, num_id: i64) -> bool { n.lists.contains(num_id) }
+
+@derive(Copy, Eq, Ord)
+struct Started { list: i64, level: u64 }
+
+/// Counts the items of lists in the order of the document.
+pub struct Counters {
+    /// The last number on each level, by definition: lists with the same one count on.
+    priv values: std.BTreeMap<i64, [Option<i64>; 9]>,
+    /// The levels of lists that have used their own first number.
+    priv started: std.BTreeSet<Started>,
+}
+
+pub fn Counters.new() -> Counters { Counters { values: std.BTreeMap.new(), started: std.BTreeSet.new() } }
+
+/// Goes to the next item, and gives its label. None for a list or a level that isn't there.
+pub fn Counters.next(mut c: Counters, numbering: Numbering, num_id: i64, level: u64) -> Option<str> {
+    let list = numbering.lists.get_view(num_id)?
+    let own = numbering.level(num_id, level)?
+    let values = c.values.get_cloned(list.definition) ?? [.None; 9]
+    let start = list.starts[level]
+    if start.is_some() && !c.started.insert(Started { list: num_id, level }) { start = .None }
+    values[level] = .Some(match start {
+        .Some(first) => first
+        .None => match values[level] { .Some(last) => if last == std.i64.MAX { last } else { last + 1 }, .None => own.start }
+    })
+    for deeper in level + 1..LEVELS {
+        let after = match numbering.level(num_id, deeper) { .Some(l) => l.restart ?? LEVELS.to_i64(), .None => LEVELS.to_i64() }
+        if level.to_i64() < after { values[deeper] = .None }
+    }
+    c.values.insert(list.definition, values)
+    .Some(label_of(numbering, num_id, level, values))
+}
+
+fn label_of(numbering: Numbering, num_id: i64, level: u64, values: [Option<i64>; 9]) -> str {
+    let .Some(own) = numbering.level(num_id, level) else { return "" }
+    let label = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at + 1 < own.text.len() {
+        let digit = own.text.byte(at + 1)
+        if own.text.byte(at) != '%' || digit < '1' || digit > '9' {
+            at += 1
+            continue
+        }
+        label.push(own.text[from..at])
+        let source = (digit - '1').to_u64()
+        let other = numbering.level(num_id, source)
+        let value = values[source] ?? match other { .Some(l) => l.start, .None => 1 }
+        let format = match other {
+            .Some(l) => if own.is_legal && source != level { "decimal" } else { l.format.clone() }
+            .None => "decimal"
+        }
+        label.push(format_number(value, format))
+        at += 2
+        from = at
+    }
+    label.push(own.text[from..])
+    label
+}
+
+/// A number in one of Word's formats.
+pub fn format_number(value: i64, format: str) -> str {
+    match format {
+        "upperRoman" => roman(value)
+        "lowerRoman" => std.text.ascii_lower_str(roman(value))
+        "upperLetter" => letters(value)
+        "lowerLetter" => std.text.ascii_lower_str(letters(value))
+        "decimalZero" => if value >= 0 && value < 10 { "0$value" } else { "$value" }
+        "ordinal" => "$value${ordinal_ending(value)}"
+        "numberInDash" => "- $value -"
+        "none" => ""
+        "bullet" => "\u{2022}"
+        "chicago" => {
+            let index = if value > 1 { (value - 1).to_u64() } else { 0 }
+            let mark = match index % 4 { 0 => "*", 1 => "\u{2020}", 2 => "\u{2021}", _ => "\u{a7}" }
+            std.text.repeat(mark, std.num.min(index / 4 + 1, 8))
+        }
+        _ => "$value"
+    }
+}
+
+fn ordinal_ending(value: i64) -> str {
+    let teens = value % 100
+    if teens >= 11 && teens <= 13 { return "th" }
+    match value % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" }
+}
+
+struct RomanDigit { amount: i64, text: str }
+
+priv const ROMAN: [RomanDigit; 13] = [
+    RomanDigit { amount: 1000, text: "M" }, RomanDigit { amount: 900, text: "CM" }, RomanDigit { amount: 500, text: "D" },
+    RomanDigit { amount: 400, text: "CD" }, RomanDigit { amount: 100, text: "C" }, RomanDigit { amount: 90, text: "XC" },
+    RomanDigit { amount: 50, text: "L" }, RomanDigit { amount: 40, text: "XL" }, RomanDigit { amount: 10, text: "X" },
+    RomanDigit { amount: 9, text: "IX" }, RomanDigit { amount: 5, text: "V" }, RomanDigit { amount: 4, text: "IV" },
+    RomanDigit { amount: 1, text: "I" },
+]
+
+fn roman(value: i64) -> str {
+    if value < 1 || value > 4999 { return "$value" }
+    let left = value
+    let out = ""
+    for i in 0..ROMAN.len {
+        while left >= ROMAN[i].amount {
+            out.push(ROMAN[i].text)
+            left -= ROMAN[i].amount
+        }
+    }
+    out
+}
+
+/// A to Z, then AA to ZZ, as Word counts.
+fn letters(value: i64) -> str {
+    if value < 1 || value > 780 { return "$value" }
+    let index = (value - 1).to_u64()
+    std.text.repeat(std.text.from_scalar(65 + (index % 26).to_u32()), index / 26 + 1)
+}
+
+/// Whether a character is one of those that a font for symbols has for itself.
+fn is_private(c: u32) -> bool { c >= 0xf000 && c <= 0xf0ff }
+
+/// The character that any font has for one that is written in a font for symbols.
+pub fn symbol_char(font: str, c: u32) -> u32 {
+    if drawing_raster.symbol_to_unicode(font, c) is .Some(found) { return found }
+    if !is_private(c) { return c }
+    // Bullets often have a private code with the name of another font.
+    drawing_raster.symbol_to_unicode("symbol", c) ?? 0x2022
+}

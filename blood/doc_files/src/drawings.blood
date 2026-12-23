@@ -1,0 +1,385 @@
+namespace doc_files
+
+priv const MAX_GROUPS: u64 = 6
+priv const MAX_SHAPES: u64 = 2000
+
+/// How far something in a group can be from it, in points.
+priv const FAR: f64 = 1000000.0
+
+/// The room around the text in a text box that says nothing about it.
+priv const INSETS: Sides = Sides { top: 3.6, left: 7.2, bottom: 3.6, right: 7.2 }
+
+fn Shape.new(area: drawing.Rect) -> Shape {
+    Shape {
+        area, rotation: 0.0, is_flipped_h: false, is_flipped_v: false, kind: .Other("drawing"), fill: .None, line: .None, text: [],
+        insets: INSETS, text_align: .Top,
+    }
+}
+
+/// Reads a `w:drawing`, `w:pict`, or `w:object`.
+fn State.object(mut r: State, src: Source, node: office_files.NodeId) -> Option<Object> {
+    let x: view office_files.Xml = src.x
+    if !x.is(node, "drawing") { return r.vml(src, node) }
+    let frame = first_of(x, node, ["wp:inline", "wp:anchor"])?
+    let extent = x.child(frame, "wp:extent")?
+    let out = Object {
+        node, width: largest(emu_at(x, extent, "cx") ?? 0.0, 0.0), height: largest(emu_at(x, extent, "cy") ?? 0.0, 0.0), name: "",
+        alt: "", anchor: if x.is(frame, "wp:anchor") { .Some(drawing_anchor(x, frame)) } else { .None }, shapes: [],
+    }
+    if x.child(frame, "wp:docPr") is .Some(doc) {
+        out.name = x.attr(doc, "name") ?? ""
+        out.alt = x.attr(doc, "descr") ?? ""
+    }
+    if x.path(frame, ["a:graphic", "a:graphicData"]) is .Some(data) {
+        let area = drawing.Rect.new(0.0, 0.0, out.width, out.height)
+        let next = x.first_element(data)
+        while next is .Some(item) {
+            r.shape(src, item, area, 0, mut out.shapes)
+            next = x.next_element(item)
+        }
+    }
+    .Some(out)
+}
+
+fn first_of(x: office_files.Xml, node: office_files.NodeId, tags: [str]) -> Option<office_files.NodeId> {
+    let next = x.first_element(node)
+    while next is .Some(child) {
+        for i in 0..tags.len { if x.is(child, tags[i]) { return .Some(child) } }
+        next = x.next_element(child)
+    }
+    .None
+}
+
+fn emu_at(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<f64> { emu(x.attr(node, name)?) }
+
+/// Two lengths of one element, such as where a shape is.
+fn pair_at(x: office_files.Xml, node: Option<office_files.NodeId>, tag: str, first: str, second: str) -> Option<drawing.Point> {
+    let found = x.child(node?, tag)?
+    .Some(drawing.Point.at(emu_at(x, found, first)?, emu_at(x, found, second)?))
+}
+
+/// The element with the form and place of a shape, a picture, or a group. The properties of all three are the same.
+fn shape_props(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    for tag in ["pic:spPr", "wps:spPr", "wpg:grpSpPr"] { if x.child(node, tag) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+fn State.shape(mut r: State, src: Source, node: office_files.NodeId, area: drawing.Rect, depth: u64, mut out: Vec<Shape>) {
+    if depth > MAX_GROUPS || out.len() > MAX_SHAPES { return }
+    let x: view office_files.Xml = src.x
+    let made = Shape.new(area)
+    let props = shape_props(x, node)
+    let transform: Option<office_files.NodeId> = if props is .Some(p) { x.child(p, "a:xfrm") } else { .None }
+    if transform is .Some(t) {
+        made.rotation = degrees_of(office_files.number_of(x.attr(t, "rot") ?? "") ?? 0.0)
+        made.is_flipped_h = has_on(x, t, "flipH")
+        made.is_flipped_v = has_on(x, t, "flipV")
+    }
+    let tag = x.tag(node)
+    match tag {
+        "pic:pic" => {
+            r.picture(src, node, mut made)
+            if props is .Some(p) { made.line = outline(x, p, src.formats.theme) }
+        }
+        "wps:wsp" => r.text_shape(src, node, props, mut made)
+        "wpg:wgp" | "wpg:grpSp" => {
+            r.group(src, node, transform, area, depth, mut out)
+            return
+        }
+        "c:chart" => made.kind = .Other("chart")
+        _ => if tag.contains("relIds") { made.kind = .Other("diagram") }
+    }
+    out.push(made)
+}
+
+/// An angle from a file in degrees, and not more than once around.
+fn degrees_of(raw: f64) -> f64 {
+    let degrees = raw / 60000.0
+    if degrees > -360.0 && degrees < 360.0 { degrees } else { std.f64.rem_euclid(degrees, 360.0) }
+}
+
+fn State.picture(mut r: State, src: Source, node: office_files.NodeId, mut out: Shape) {
+    let blip = src.x.path(node, ["pic:blipFill", "a:blip"])
+    let id: Option<str> = if blip is .Some(b) { src.x.attr(b, "embed") } else { .None }
+    let made = Picture { part: r.part_for(src, id), crop: Sides {} }
+    let x: view office_files.Xml = src.x
+    if x.path(node, ["pic:blipFill", "a:srcRect"]) is .Some(crop) {
+        made.crop = Sides { top: cut_at(x, crop, "t"), left: cut_at(x, crop, "l"), bottom: cut_at(x, crop, "b"), right: cut_at(x, crop, "r") }
+    }
+    out.kind = .Picture(made)
+}
+
+fn cut_at(x: office_files.Xml, node: office_files.NodeId, name: str) -> f64 {
+    std.f64.clamp((office_files.number_of(x.attr(node, name) ?? "") ?? 0.0) / 100000.0, 0.0, 0.99)
+}
+
+/// The color that the style of a shape gives to a part of it.
+fn themed_color(x: office_files.Xml, style: Option<office_files.NodeId>, tag: str, theme: Theme) -> Option<drawing.Color> {
+    let reference = x.child(style?, tag)?
+    if x.attr_is(reference, "idx", "0") { return .None }
+    theme.drawing_color(x, reference)
+}
+
+/// Reads a `wps:wsp`: a form that can have text in it.
+fn State.text_shape(mut r: State, src: Source, node: office_files.NodeId, props: Option<office_files.NodeId>, mut out: Shape) {
+    let x: view office_files.Xml = src.x
+    let formats: view Formats = src.formats
+    let theme: view Theme = formats.theme
+    let style = x.child(node, "wps:style")
+    let form = "rect"
+    if props is .Some(p) {
+        if x.child(p, "a:prstGeom") is .Some(g) { form = x.attr(g, "prst") ?? "rect" }
+        out.fill = if x.child(p, "a:noFill").is_some() {
+            .None
+        } else if x.child(p, "a:solidFill") is .Some(fill) {
+            theme.drawing_color(x, fill)
+        } else if x.path(p, ["a:gradFill", "a:gsLst", "a:gs"]) is .Some(stop) {
+            theme.drawing_color(x, stop)
+        } else {
+            themed_color(x, style, "a:fillRef", theme)
+        }
+        let has_line = if x.child(p, "a:ln") is .Some(line) { x.child(line, "a:noFill").is_none() } else { true }
+        if has_line {
+            out.line = outline(x, p, theme)
+            if out.line.is_none() {
+                if themed_color(x, style, "a:lnRef", theme) is .Some(color) { out.line = .Some(Line { color, width: 1.0 }) }
+            }
+        }
+    }
+    out.kind = .Preset(form)
+    if x.child(node, "wps:bodyPr") is .Some(body) {
+        out.insets = Sides {
+            top: largest(emu_at(x, body, "tIns") ?? INSETS.top, 0.0),
+            left: largest(emu_at(x, body, "lIns") ?? INSETS.left, 0.0),
+            bottom: largest(emu_at(x, body, "bIns") ?? INSETS.bottom, 0.0),
+            right: largest(emu_at(x, body, "rIns") ?? INSETS.right, 0.0),
+        }
+        out.text_align = match x.attr(body, "anchor") ?? "" {
+            "ctr" => .Center
+            "b" => .Bottom
+            _ => .Top
+        }
+    }
+    if x.path(node, ["wps:txbx", "txbxContent"]) is .Some(content) {
+        let color: Option<drawing.Color> = .None
+        if style is .Some(s) { if x.child(s, "a:fontRef") is .Some(font) { color = theme.drawing_color(x, font) } }
+        out.text = r.box_text(src, content, color)
+    }
+}
+
+fn State.group(mut r: State, src: Source, node: office_files.NodeId, transform: Option<office_files.NodeId>, area: drawing.Rect, depth: u64,
+    mut out: Vec<Shape>,
+) {
+    let x: view office_files.Xml = src.x
+    let origin = pair_at(x, transform, "a:chOff", "x", "y") ?? drawing.Point.at(0.0, 0.0)
+    let extent = pair_at(x, transform, "a:chExt", "cx", "cy") ?? drawing.Point.at(area.w, area.h)
+    let across = if extent.x > 0.0 { area.w / extent.x } else { 1.0 }
+    let down = if extent.y > 0.0 { area.h / extent.y } else { 1.0 }
+    let next = x.first_element(node)
+    while next is .Some(child) {
+        next = x.next_element(child)
+        let .Some(props) = shape_props(x, child) else { continue }
+        let place = x.child(props, "a:xfrm")
+        let .Some(at) = pair_at(x, place, "a:off", "x", "y") else { continue }
+        let .Some(size) = pair_at(x, place, "a:ext", "cx", "cy") else { continue }
+        let inner = drawing.Rect.new(
+            std.f64.clamp(area.x + (at.x - origin.x) * across, 0.0 - FAR, FAR),
+            std.f64.clamp(area.y + (at.y - origin.y) * down, 0.0 - FAR, FAR),
+            std.f64.clamp(size.x * across, 0.0 - FAR, FAR),
+            std.f64.clamp(size.y * down, 0.0 - FAR, FAR),
+        )
+        r.shape(src, child, inner, depth + 1, mut out)
+    }
+}
+
+/// The blocks in a text box.
+fn State.box_text(mut r: State, src: Source, content: office_files.NodeId, color: Option<drawing.Color>) -> Vec<Block> {
+    if r.depth >= MAX_NESTING { return [] }
+    r.depth += 1
+    // A text box has nothing to do with the field and the comments around it.
+    let around = std.mem.replace(mut r.open, Open.new())
+    let text = CellText {}
+    if color is .Some(c) { text.run.color = .Some(.Color(c)) }
+    let out: Vec<Block> = []
+    r.read_blocks(src, content, .Some(text), mut out)
+    r.open = around
+    r.depth -= 1
+    out
+}
+
+fn outline(x: office_files.Xml, props: office_files.NodeId, theme: Theme) -> Option<Line> {
+    let line = x.child(props, "a:ln")?
+    let color = theme.drawing_color(x, x.child(line, "a:solidFill")?)?
+    .Some(Line { color, width: std.f64.clamp(emu_at(x, line, "w") ?? 0.75, 0.25, 100.0) })
+}
+
+fn drawing_anchor(x: office_files.Xml, frame: office_files.NodeId) -> Anchor {
+    let wrap: Wrap = match first_of(x, frame, ["wp:wrapNone", "wp:wrapSquare", "wp:wrapTight", "wp:wrapThrough", "wp:wrapTopAndBottom"]) {
+        .Some(found) => if x.is(found, "wp:wrapNone") { .None } else if x.is(found, "wp:wrapTopAndBottom") { .TopAndBottom } else { .Square }
+        .None => .None
+    }
+    Anchor {
+        horizontal: place_at(x, x.child(frame, "wp:positionH"), .Column),
+        vertical: place_at(x, x.child(frame, "wp:positionV"), .Paragraph),
+        wrap,
+        is_behind: has_on(x, frame, "behindDoc"),
+        distance: Sides {
+            top: distance_at(x, frame, "distT"), left: distance_at(x, frame, "distL"), bottom: distance_at(x, frame, "distB"),
+            right: distance_at(x, frame, "distR"),
+        },
+    }
+}
+
+fn distance_at(x: office_files.Xml, frame: office_files.NodeId, name: str) -> f64 {
+    std.f64.clamp(emu_at(x, frame, name) ?? 0.0, 0.0, 500.0)
+}
+
+fn place_at(x: office_files.Xml, node: Option<office_files.NodeId>, usual: Relative) -> Place {
+    let .Some(n) = node else { return Place { from: usual, at: .Offset(0.0) } }
+    let from: Relative = match x.attr(n, "relativeFrom") ?? "" {
+        "page" => .Page
+        "margin" => .Margin
+        "column" | "character" => .Column
+        "paragraph" | "line" => .Paragraph
+        "leftMargin" | "insideMargin" => .LeftMargin
+        "rightMargin" | "outsideMargin" => .RightMargin
+        "topMargin" => .TopMargin
+        "bottomMargin" => .BottomMargin
+        _ => usual
+    }
+    if x.child(n, "wp:align") is .Some(align) {
+        return Place {
+            from,
+            at: match x.text(align) {
+                "center" => .Center
+                "right" | "bottom" | "outside" => .End
+                _ => .Start
+            },
+        }
+    }
+    let offset: f64 = 0.0
+    if x.child(n, "wp:posOffset") is .Some(o) { offset = emu(x.text(o)) ?? 0.0 }
+    Place { from, at: .Offset(offset) }
+}
+
+/// The settings in the `style` of a shape of the older kind.
+fn css_of(style: str) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for part in style.split(";") {
+        let at = part.find(":") catch { NotFound { .. } => continue }
+        let name = "${part[0..at].trim()}"
+        // The first one counts.
+        if !out.contains(name) { out.insert(name, "${part[at + 1..part.len()].trim()}") }
+    }
+    out
+}
+
+fn css_length(css: std.BTreeMap<str, str>, name: str) -> Option<f64> {
+    let raw = css.get_cloned(name)?
+    if raw.ends_with("px") { return .Some(office_files.number_of(raw[0..raw.len() - 2])? * 0.75) }
+    let last = if raw.is_empty() { '0' } else { raw.byte(raw.len() - 1) }
+    if last > '9' { return twips(raw) }
+    .Some(office_files.number_of(raw)? / 12700.0)
+}
+
+/// A color of the older kind: `#4472c4`, with a place in the theme behind it, or a name.
+fn vml_color(raw: str) -> Option<drawing.Color> {
+    let words = std.text.split_whitespace(raw)
+    if words.is_empty() { return .None }
+    let word = std.text.ascii_lower_str(words[0])
+    if drawing.Color.from_hex(word) is .Some(color) { return .Some(color) }
+    if word.len() == 4 && word.starts_with("#") {
+        return drawing.Color.from_hex("${word[1..2]}${word[1..2]}${word[2..3]}${word[2..3]}${word[3..4]}${word[3..4]}")
+    }
+    match word {
+        "black" => .Some(drawing.BLACK)
+        "white" | "window" => .Some(drawing.WHITE)
+        "red" => .Some(drawing.Color.rgb(255, 0, 0))
+        "green" => .Some(drawing.Color.rgb(0, 128, 0))
+        "lime" => .Some(drawing.Color.rgb(0, 255, 0))
+        "blue" => .Some(drawing.Color.rgb(0, 0, 255))
+        "navy" => .Some(drawing.Color.rgb(0, 0, 128))
+        "yellow" => .Some(drawing.Color.rgb(255, 255, 0))
+        "gray" => .Some(drawing.Color.rgb(128, 128, 128))
+        "silver" => .Some(drawing.Color.rgb(192, 192, 192))
+        "maroon" => .Some(drawing.Color.rgb(128, 0, 0))
+        "purple" => .Some(drawing.Color.rgb(128, 0, 128))
+        "fuchsia" => .Some(drawing.Color.rgb(255, 0, 255))
+        "teal" => .Some(drawing.Color.rgb(0, 128, 128))
+        "aqua" => .Some(drawing.Color.rgb(0, 255, 255))
+        "olive" => .Some(drawing.Color.rgb(128, 128, 0))
+        _ => .None
+    }
+}
+
+fn is_switched_off(x: office_files.Xml, node: office_files.NodeId, name: str) -> bool {
+    match x.attr(node, name) ?? "" {
+        "f" | "false" | "0" => true
+        _ => false
+    }
+}
+
+/// Reads the older kind of drawing, for pictures, text boxes, and embedded objects.
+fn State.vml(mut r: State, src: Source, node: office_files.NodeId) -> Option<Object> {
+    let x: view office_files.Xml = src.x
+    let item = vml_shape(x, node)?
+    let css = css_of(x.attr(item, "style") ?? "")
+    let width = std.f64.clamp(css_length(css, "width") ?? 0.0, 0.0, 5000.0)
+    let height = std.f64.clamp(css_length(css, "height") ?? 0.0, 0.0, 5000.0)
+    let made = Shape.new(drawing.Rect.new(0.0, 0.0, width, height))
+    if x.path(item, ["v:textbox", "txbxContent"]) is .Some(content) { made.text = r.box_text(src, content, .None) }
+    if x.child(item, "v:imagedata") is .Some(picture) {
+        made.kind = .Picture(Picture { part: r.part_for(src, x.attr(picture, "id")), crop: Sides {} })
+    } else {
+        // Word art and free forms have no simple form.
+        made.kind = match x.tag(item) {
+            "v:oval" => .Preset("ellipse")
+            "v:roundrect" => .Preset("roundRect")
+            "v:line" => .Preset("line")
+            "v:shape" => if made.text.is_empty() { .Other("WordArt") } else { .Preset("rect") }
+            _ => .Preset("rect")
+        }
+        if !is_switched_off(x, item, "filled") { made.fill = .Some(vml_color(x.attr(item, "fillcolor") ?? "") ?? drawing.WHITE) }
+        if !is_switched_off(x, item, "stroked") {
+            made.line = .Some(Line { color: vml_color(x.attr(item, "strokecolor") ?? "") ?? drawing.BLACK, width: 0.75 })
+        }
+    }
+    let anchor: Option<Anchor> = if (css.get_cloned("position") ?? "") == "absolute" { .Some(vml_anchor(css)) } else { .None }
+    .Some(Object { node, width, height, name: x.attr(item, "id") ?? "", alt: x.attr(item, "alt") ?? "", anchor, shapes: [made] })
+}
+
+fn vml_shape(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    let next: Option<office_files.NodeId> = .Some(node)
+    while next is .Some(at) {
+        match x.tag(at) {
+            "v:shape" | "v:rect" | "v:roundrect" | "v:oval" | "v:line" => return .Some(at)
+            _ => next = x.next_inside(node, at)
+        }
+    }
+    .None
+}
+
+fn vml_anchor(css: std.BTreeMap<str, str>) -> Anchor {
+    Anchor {
+        horizontal: vml_place(css, "horizontal", "margin-left", .Column),
+        vertical: vml_place(css, "vertical", "margin-top", .Paragraph),
+        wrap: .None,
+        is_behind: (css.get_cloned("z-index") ?? "").starts_with("-"),
+        distance: Sides {},
+    }
+}
+
+fn vml_place(css: std.BTreeMap<str, str>, direction: str, offset: str, usual: Relative) -> Place {
+    let from: Relative = match css.get_cloned("mso-position-$direction-relative") ?? "" {
+        "page" => .Page
+        "margin" => .Margin
+        _ => usual
+    }
+    let at: Position = match css.get_cloned("mso-position-$direction") ?? "" {
+        "center" => .Center
+        "right" | "bottom" => .End
+        "left" | "top" => .Start
+        _ => .Offset(css_length(css, offset) ?? 0.0)
+    }
+    Place { from, at }
+}

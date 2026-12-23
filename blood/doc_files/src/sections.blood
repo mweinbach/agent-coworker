@@ -1,0 +1,215 @@
+namespace doc_files
+
+@derive(Copy, Eq, Show)
+pub enum SectionStart { NextPage, Continuous, Column, EvenPage, OddPage }
+
+/// The pages that a header or footer is for.
+@derive(Copy, Eq, Show)
+pub enum Which { Default, First, Even }
+
+/// The name in the file.
+pub fn Which.name(w: Which) -> str {
+    match w {
+        .Default => "default"
+        .First => "first"
+        .Even => "even"
+    }
+}
+
+/// The parts of the headers or footers of a section, with those that go on from earlier sections.
+@derive(Eq, Show)
+pub struct PageParts {
+    pub default: Option<str> = .None
+    pub first: Option<str> = .None
+    pub even: Option<str> = .None
+}
+
+pub fn PageParts.get(p: PageParts, which: Which) -> Option<str> {
+    match which {
+        .Default => p.default.clone()
+        .First => p.first.clone()
+        .Even => p.even.clone()
+    }
+}
+
+/// A column of text, and the room after it.
+@derive(Copy, Eq, Show)
+pub struct Column { pub width: f64, pub space: f64 }
+
+pub struct Section {
+    /// The `w:sectPr`. None for a document that has none at its end.
+    pub node: Option<office_files.NodeId>,
+    pub start: SectionStart,
+    pub width: f64,
+    pub height: f64,
+    pub margins: Sides,
+    pub header_distance: f64,
+    pub footer_distance: f64,
+    pub columns: Vec<Column>,
+    pub has_column_line: bool,
+    pub has_title_page: bool,
+    pub first_number: Option<i64>,
+    pub number_format: str,
+    pub is_centered: bool,
+    pub headers: PageParts,
+    pub footers: PageParts,
+    /// Only those that can be seen.
+    pub borders: Borders,
+    pub is_border_from_text: bool,
+}
+
+priv const MAX_SECTION_DEPTH: u64 = 32
+priv const MAX_PAGE_COLUMNS: u64 = 45
+
+/// All sections in order. There is always at least one.
+pub fn Docx.sections(d: Docx) -> Vec<Section> {
+    let x: view office_files.Xml = d.package.trees[d.main]
+    let nodes: Vec<office_files.NodeId> = []
+    find_sections(x, d.body(), 0, mut nodes)
+    let last = x.child(d.body(), "sectPr")
+    if last is .Some(node) { nodes.push(node) }
+    let relations: std.BTreeMap<str, office_files.Relation> = if nodes.is_empty() { std.BTreeMap.new() } else { relations_by_id(d, d.main) }
+    let out: Vec<Section> = []
+    for node in nodes {
+        let made = d.section(.Some(node), relations)
+        if !out.is_empty() { made.go_on_from(out[out.len() - 1]) }
+        out.push(made)
+    }
+    if last.is_none() {
+        let made = d.section(.None, relations)
+        if !out.is_empty() { made.go_on_from(out[out.len() - 1]) }
+        out.push(made)
+    }
+    out
+}
+
+/// The section properties of the paragraphs that end a section, in order.
+fn find_sections(x: office_files.Xml, parent: office_files.NodeId, depth: u64, mut out: Vec<office_files.NodeId>) {
+    let next = x.first_element(parent)
+    while next is .Some(node) {
+        next = x.next_element(node)
+        match x.tag(node) {
+            "p" => if x.path(node, ["pPr", "sectPr"]) is .Some(found) { out.push(found) }
+            "sdt" | "sdtContent" | "customXml" | "ins" => if depth < MAX_SECTION_DEPTH { find_sections(x, node, depth + 1, mut out) }
+            _ => {}
+        }
+    }
+}
+
+fn Section.go_on_from(mut s: Section, before: Section) {
+    keep_text(mut s.headers.default, before.headers.default)
+    keep_text(mut s.headers.first, before.headers.first)
+    keep_text(mut s.headers.even, before.headers.even)
+    keep_text(mut s.footers.default, before.footers.default)
+    keep_text(mut s.footers.first, before.footers.first)
+    keep_text(mut s.footers.even, before.footers.even)
+}
+
+fn Docx.section(d: Docx, node: Option<office_files.NodeId>, relations: std.BTreeMap<str, office_files.Relation>) -> Section {
+    let x: view office_files.Xml = d.package.trees[d.main]
+    let out = Section {
+        node, start: .NextPage, width: 612.0, height: 792.0, margins: Sides { top: 72.0, left: 72.0, bottom: 72.0, right: 72.0 },
+        header_distance: 36.0, footer_distance: 36.0, columns: [], has_column_line: false, has_title_page: false,
+        first_number: .None, number_format: "decimal", is_centered: false, headers: PageParts {}, footers: PageParts {},
+        borders: Borders {}, is_border_from_text: true,
+    }
+    let columns: Option<office_files.NodeId> = .None
+    if node is .Some(n) {
+        if x.child(n, "pgSz") is .Some(size) {
+            out.width = std.f64.clamp(twips(x.attr(size, "w") ?? "") ?? 612.0, 36.0, 1584.0)
+            out.height = std.f64.clamp(twips(x.attr(size, "h") ?? "") ?? 792.0, 36.0, 1584.0)
+        }
+        if x.child(n, "pgMar") is .Some(m) { out.read_margins(x, m, d.formats.settings.gutter_top) }
+        columns = x.child(n, "cols")
+        out.start = match x.val(n, "type") ?? "" {
+            "continuous" => .Continuous
+            "nextColumn" => .Column
+            "evenPage" => .EvenPage
+            "oddPage" => .OddPage
+            _ => .NextPage
+        }
+        out.has_title_page = switch_of(x, n, "titlePg") ?? false
+        out.is_centered = (x.val(n, "vAlign") ?? "") == "center"
+        if x.child(n, "pgNumType") is .Some(numbers) {
+            out.first_number = whole_of(x.attr(numbers, "start") ?? "")
+            out.number_format = x.attr(numbers, "fmt") ?? "decimal"
+        }
+        out.headers = parts_at(x, n, "headerReference", relations)
+        out.footers = parts_at(x, n, "footerReference", relations)
+        if x.child(n, "pgBorders") is .Some(b) {
+            out.borders = Borders {
+                top: seen_border(x, b, "top", d.formats.theme), left: seen_border(x, b, "left", d.formats.theme),
+                bottom: seen_border(x, b, "bottom", d.formats.theme), right: seen_border(x, b, "right", d.formats.theme),
+            }
+            out.is_border_from_text = !x.attr_is(b, "offsetFrom", "page")
+        }
+    }
+    // There is some room for text whatever the file says.
+    if out.margins.left + out.margins.right > out.width - 18.0 {
+        out.margins.left = smallest(18.0, out.width / 4.0)
+        out.margins.right = out.margins.left
+    }
+    if out.margins.top + out.margins.bottom > out.height - 18.0 {
+        out.margins.top = smallest(18.0, out.height / 4.0)
+        out.margins.bottom = out.margins.top
+    }
+    out.read_columns(x, columns)
+    out
+}
+
+fn Section.read_margins(mut s: Section, x: office_files.Xml, node: office_files.NodeId, is_gutter_on_top: bool) {
+    let gutter = largest(twips(x.attr(node, "gutter") ?? "") ?? 0.0, 0.0)
+    s.margins = Sides {
+        // Text goes over a margin below 0, which means no less than one above.
+        top: size_of(twips(x.attr(node, "top") ?? "") ?? 72.0) + if is_gutter_on_top { gutter } else { 0.0 },
+        left: largest(twips(x.attr(node, "left") ?? "") ?? 72.0, 0.0) + if is_gutter_on_top { 0.0 } else { gutter },
+        bottom: size_of(twips(x.attr(node, "bottom") ?? "") ?? 72.0),
+        right: largest(twips(x.attr(node, "right") ?? "") ?? 72.0, 0.0),
+    }
+    s.header_distance = largest(twips(x.attr(node, "header") ?? "") ?? 36.0, 0.0)
+    s.footer_distance = largest(twips(x.attr(node, "footer") ?? "") ?? 36.0, 0.0)
+}
+
+fn Section.read_columns(mut s: Section, x: office_files.Xml, node: Option<office_files.NodeId>) {
+    let count: u64 = 1
+    let space = 36.0
+    if node is .Some(n) {
+        count = std.num.clamp(count_of(x.attr(n, "num") ?? "") ?? 1, 1, MAX_PAGE_COLUMNS)
+        space = largest(twips(x.attr(n, "space") ?? "") ?? 36.0, 0.0)
+        s.has_column_line = has_on(x, n, "sep")
+        if x.has_attr(n, "equalWidth") && !has_on(x, n, "equalWidth") {
+            for column in x.all(n, "col") {
+                if s.columns.len() == MAX_PAGE_COLUMNS { break }
+                s.columns.push(Column {
+                    width: largest(twips(x.attr(column, "w") ?? "") ?? 72.0, 10.0),
+                    space: largest(twips(x.attr(column, "space") ?? "") ?? 0.0, 0.0),
+                })
+            }
+        }
+    }
+    if !s.columns.is_empty() { return }
+    let room = s.width - s.margins.left - s.margins.right - space * (count - 1).to_f64()
+    let width = largest(room / count.to_f64(), 10.0)
+    for _ in 0..count { s.columns.push(Column { width, space }) }
+}
+
+fn seen_border(x: office_files.Xml, borders: office_files.NodeId, tag: str, theme: Theme) -> Option<Border> {
+    let border = Border.read(x, x.child(borders, tag)?, theme)
+    if border.is_visible() { .Some(border) } else { .None }
+}
+
+fn parts_at(
+    x: office_files.Xml, node: office_files.NodeId, tag: str, relations: std.BTreeMap<str, office_files.Relation>,
+) -> PageParts {
+    let out = PageParts {}
+    for reference in x.all(node, tag) {
+        let .Some(relation) = relations.get_cloned(x.attr(reference, "id") ?? "") else { continue }
+        if relation.path == "" { continue }
+        match x.attr(reference, "type") ?? "" {
+            "first" => out.first = .Some(relation.path)
+            "even" => out.even = .Some(relation.path)
+            _ => out.default = .Some(relation.path)
+        }
+    }
+    out
+}

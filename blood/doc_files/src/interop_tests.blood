@@ -1,0 +1,128 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/doc_files.rs`.
+namespace doc_files
+
+const INTEROP: str = "interop/doc_files/"
+
+/// The parts that all documents have. The document itself comes last, as in Rust.
+fn shared_parts(all: std.json.Value) -> Vec<(str, str)> fails { std.NotFound } {
+    let list = all.get("parts")?
+    let out: Vec<(str, str)> = []
+    for i in 0..list.len() { out.push(("${list.at(i)?.at(0)?.as_str() ?? ""}", "${list.at(i)?.at(1)?.as_str() ?? ""}")) }
+    out
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(item) = v.get_view(key) else { return "?" }
+    "${item.as_str() ?? "?"}"
+}
+
+fn text_at(v: std.json.Value, i: u64) -> str {
+    let .Some(item) = v.at_view(i) else { return "?" }
+    "${item.as_str() ?? "?"}"
+}
+
+test "what is in documents is the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}documents.json")?
+        let documents = all.get("documents")?
+        for i in 0..documents.len() {
+            let one = documents.at(i)?
+            let parts = shared_parts(all)?
+            parts.push(("word/document.xml", text_of(one, "document")))
+            let made = dump(office_files.build_package(parts)?)
+            let name = text_of(one, "name")
+            assert "$name ${office_fixtures.difference(made, text_of(one, "read"))}" == "$name "
+        }
+    }
+}
+
+test "numbers of lists are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}numbers.json")?
+        let values = all.get("values")?
+        let formats = all.get("formats")?
+        for i in 0..formats.len() {
+            let format = text_of(formats.at(i)?, "format")
+            let texts = formats.at(i)?.get("texts")?
+            for k in 0..values.len() {
+                let made = format_number(std.num.parse_i64(text_at(values, k))?, format)
+                assert "$format ${text_at(values, k)} $made" == "$format ${text_at(values, k)} ${text_at(texts, k)}"
+            }
+        }
+    }
+}
+
+test "the styles of new documents are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}looks.json")?
+        let made = looks()
+        assert made.len() == all.len()
+        for i in 0..all.len() {
+            let wanted = all.at(i)?
+            let look = made[i]
+            assert look.name == text_of(wanted, "name")
+            assert look.defaults() == text_of(wanted, "defaults")
+            assert office_fixtures.difference(look.theme(), text_of(wanted, "theme")) == ""
+            let styles = wanted.get("styles")?
+            for k in 0..styles.len() {
+                let key = text_at(styles.at(k)?, 0)
+                assert "$key ${look.style(key) ?? "?"}" == "$key ${text_at(styles.at(k)?, 1)}"
+            }
+        }
+    }
+}
+
+/// A number that depends on every byte.
+@overflow(wrap)
+fn hash_of(text: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()) * 0x100000001b3 }
+    let out = std.text.Builder.new()
+    out.push_hex(h, 1, .Lower)
+    out.finish()
+}
+
+/// The damaged copy of a document that a case in `changed.json` says.
+fn changed_parts(all: std.json.Value, change: std.json.Value) -> Vec<(str, str)> fails { std.NotFound } {
+    let parts = shared_parts(all)?
+    parts.push(("word/document.xml", text_of(all.get("documents")?.at(change.at(0)?.as_u64() ?? 0)?, "document")))
+    let name = text_at(change, 1)
+    let edits = change.at(2)?
+    for i in 0..parts.len() {
+        if parts[i].0 != name { continue }
+        let text = parts[i].1.clone()
+        for k in 0..edits.len() {
+            let from = edits.at(k)?.at(0)?.as_u64() ?? 0
+            let to = edits.at(k)?.at(1)?.as_u64() ?? 0
+            text = "${text[0..from]}${text_at(edits.at(k)?, 2)}${text[to..text.len()]}"
+        }
+        parts[i] = (name.clone(), move text)
+    }
+    parts
+}
+
+/// The cases that differ on purpose: text after a field that began in an earlier paragraph is no longer in the field, and
+/// `w:fldSimple` in another field has its own instruction.
+const OTHER_FIELDS: [u64; 29] = [19, 25, 61, 73, 79, 85, 109, 121, 127, 151, 187, 211, 217, 223, 271, 283, 325, 355, 403, 409, 421, 451, 457, 487, 499, 511, 529, 541, 559]
+
+/// A mode of 99999999999, a turn by more than one round, and a color that is rounded from a more exact number.
+const OTHER_NUMBERS: [u64; 3] = [174, 226, 472]
+
+fn is_in(list: [u64], n: u64) -> bool {
+    for one in list { if one == n { return true } }
+    false
+}
+
+test "damaged documents are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}documents.json")?
+        let changed = office_fixtures.json("${INTEROP}changed.json")?
+        let wrong: Vec<str> = []
+        for i in 0..changed.len() {
+            let made = hash_of(dump(office_files.build_package(changed_parts(all, changed.at(i)?)?)?))
+            let is_other = is_in(OTHER_FIELDS, i) || is_in(OTHER_NUMBERS, i)
+            if (made != text_at(changed.at(i)?, 3)) != is_other { wrong.push("$i") }
+        }
+        assert std.text.join(wrong, " ") == ""
+    }
+}

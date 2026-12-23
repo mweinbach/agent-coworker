@@ -1,0 +1,514 @@
+namespace doc_files
+
+/// Twentieths of a point, or a measurement with a unit in strict files, as points.
+pub fn twips(raw: str) -> Option<f64> {
+    let text = raw.trim()
+    if text.len() > 2 {
+        let scale = unit_scale(text[text.len() - 2..])
+        if scale > 0.0 { return sane(office_files.number_of(text[..text.len() - 2])? * scale) }
+    }
+    sane(office_files.number_of(text)? / 20.0)
+}
+
+/// The points of a unit, or 0 for something else.
+fn unit_scale(unit: str) -> f64 {
+    match unit {
+        "pt" => 1.0
+        "in" => 72.0
+        "cm" => 72.0 / 2.54
+        "mm" => 72.0 / 25.4
+        "pc" | "pi" => 12.0
+        _ => 0.0
+    }
+}
+
+/// Keeps absurd values of a damaged file out of the layout.
+fn sane(value: f64) -> Option<f64> { if value > -50000.0 && value < 50000.0 { .Some(value) } else { .None } }
+
+/// English Metric Units, of which a point has 12,700, as points.
+pub fn emu(raw: str) -> Option<f64> { sane(office_files.number_of(raw)? / 12700.0) }
+
+/// A whole number that may be negative.
+fn whole_of(raw: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(raw)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// A whole number from 0.
+fn count_of(raw: str) -> Option<u64> {
+    let value = whole_of(raw)?
+    if value < 0 || raw.starts_with("-") { .None } else { .Some(value.to_u64()) }
+}
+
+fn hex_of(raw: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64_radix(raw, 16)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Whether the value of a switch turns it on. One without a value does.
+pub fn is_on(raw: Option<str>) -> bool {
+    match raw {
+        .Some(v) => match v { "0" | "false" | "off" | "none" => false, _ => true }
+        .None => true
+    }
+}
+
+/// Whether an attribute is there and turns something on.
+fn has_on(x: office_files.Xml, node: office_files.NodeId, name: str) -> bool {
+    let value = x.attr(node, name)
+    value.is_some() && is_on(value)
+}
+
+/// A child element that turns something on or off.
+pub fn switch_of(x: office_files.Xml, node: office_files.NodeId, tag: str) -> Option<bool> {
+    let child = x.child(node, tag)?
+    .Some(is_on(x.attr(child, "val")))
+}
+
+/// The value of the first of these attributes that is there, in points.
+fn length_of(x: office_files.Xml, node: Option<office_files.NodeId>, first: str, second: str) -> Option<f64> {
+    let at = node?
+    let raw = match x.attr(at, first) { .Some(v) => v, .None => x.attr(at, second)? }
+    twips(raw)
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineRule { Multiple, Exact, AtLeast }
+
+/// A multiple of the usual height of a line, or points.
+@derive(Copy, Eq, Show)
+pub struct LineSpacing { pub value: f64, pub rule: LineRule }
+
+/// Start and end are left and right, or the other way around in a paragraph from right to left.
+@derive(Copy, Eq, Hash, Show)
+pub enum Justify { Start, End, Left, Right, Center, Both }
+
+fn Justify.parse(raw: str) -> Justify {
+    match raw {
+        "center" => .Center
+        "right" => .Right
+        "left" => .Left
+        "end" => .End
+        "both" | "distribute" | "thaiDistribute" | "lowKashida" | "mediumKashida" | "highKashida" => .Both
+        _ => .Start
+    }
+}
+
+pub fn Justify.name(j: Justify) -> str {
+    match j { .Start | .Left => "left", .End | .Right => "right", .Center => "center", .Both => "justify" }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Tab {
+    pub position: f64,
+    /// None takes out a tab that a style has set.
+    pub align: Option<TabAlign>,
+    /// The character that fills the space before the tab stop.
+    pub leader: Option<u32>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BorderStyle { None, Single, Double, Dotted, Dashed }
+
+/// Lengths are in points.
+@derive(Copy, Eq, Show)
+pub struct Border {
+    pub width: f64,
+    pub color: drawing.Color,
+    pub style: BorderStyle,
+    /// Between the border and the text.
+    pub space: f64,
+}
+
+pub fn Border.is_visible(b: Border) -> bool { b.style != .None && b.width > 0.0 }
+
+pub fn Border.read(x: office_files.Xml, node: office_files.NodeId, theme: Theme) -> Border {
+    let style: BorderStyle = match x.attr(node, "val") ?? "none" {
+        "nil" | "none" => .None
+        "double" | "triple" | "doubleWave" => .Double
+        "dotted" => .Dotted
+        "dashed" | "dashSmallGap" | "dotDash" | "dotDotDash" | "dashDotStroked" => .Dashed
+        _ => .Single
+    }
+    Border {
+        width: std.f64.clamp((x.number(node, "sz") ?? 4.0) / 8.0, 0.25, 12.0),
+        color: theme.color(x, node, "color", "themeColor") ?? drawing.BLACK,
+        style,
+        space: std.f64.clamp(x.number(node, "space") ?? 0.0, 0.0, 31.0),
+    }
+}
+
+/// A color, or an explicit "none": no fill, no highlight, or the automatic color of text.
+@derive(Copy, Eq, Show)
+pub enum Ink { None, Color(drawing.Color) }
+
+fn Ink.of(color: Option<drawing.Color>) -> Ink { match color { .Some(c) => .Color(c), .None => .None } }
+
+pub fn Ink.color(ink: Ink) -> Option<drawing.Color> { match ink { .Color(c) => .Some(c), .None => .None } }
+
+/// The fill that a `w:shd` in an element gives.
+pub fn shading(x: office_files.Xml, parent: office_files.NodeId, theme: Theme) -> Option<Ink> {
+    let shd = x.child(parent, "shd")?
+    let fill = theme.color(x, shd, "fill", "themeFill")
+    let pattern = x.attr(shd, "val") ?? ""
+    if pattern == "nil" { return .Some(.None) }
+    let percent = if pattern == "solid" { 100.0 } else if pattern.starts_with("pct") { office_files.number_of(pattern[3..]) ?? 0.0 } else { 0.0 }
+    if percent <= 0.0 { return .Some(Ink.of(fill)) }
+    let front = theme.color(x, shd, "color", "themeColor") ?? drawing.BLACK
+    let back = fill ?? drawing.WHITE
+    let share = std.num.min(percent / 100.0, 1.0)
+    .Some(.Color(drawing.Color.rgb(mix(front.r, back.r, share), mix(front.g, back.g, share), mix(front.b, back.b, share))))
+}
+
+fn mix(front: u8, back: u8, share: f64) -> u8 {
+    std.f64.round(back.to_f64() + (front.to_f64() - back.to_f64()) * share).to_u8()
+}
+
+fn keep<T: std.Copy>(mut own: Option<T>, move under: Option<T>) { if own.is_none() { own = under } }
+
+fn keep_text(mut own: Option<str>, under: Option<str>) { if own.is_none() { own = under.clone() } }
+
+/// The formatting of a paragraph as written in one place of the file, or put together from several.
+///
+/// Every property can be missing, so a style, the level of a list and formatting of its own go over each other with
+/// [[ParaProps.fill]]. Lengths are in points.
+@derive(Eq, Show)
+pub struct ParaProps {
+    pub style: Option<str> = .None
+    pub justify: Option<Justify> = .None
+    pub left: Option<f64> = .None
+    pub right: Option<f64> = .None
+    /// Negative for a hanging indent.
+    pub first: Option<f64> = .None
+    pub before: Option<f64> = .None
+    pub after: Option<f64> = .None
+    pub before_auto: Option<bool> = .None
+    pub after_auto: Option<bool> = .None
+    pub line: Option<LineSpacing> = .None
+    pub keep_next: Option<bool> = .None
+    pub keep_lines: Option<bool> = .None
+    pub page_break_before: Option<bool> = .None
+    pub widow_control: Option<bool> = .None
+    /// No space between paragraphs of the same style.
+    pub contextual: Option<bool> = .None
+    pub bidi: Option<bool> = .None
+    pub num_id: Option<i64> = .None
+    /// Below [[LEVELS]].
+    pub num_level: Option<u64> = .None
+    /// 0 for Heading 1, and at most 8.
+    pub outline: Option<u64> = .None
+    pub tabs: Vec<Tab> = []
+    pub top: Option<Border> = .None
+    pub bottom: Option<Border> = .None
+    pub left_border: Option<Border> = .None
+    pub right_border: Option<Border> = .None
+    pub between: Option<Border> = .None
+    pub fill: Option<Ink> = .None
+}
+
+/// Reads a `w:pPr`.
+pub fn ParaProps.read(x: office_files.Xml, ppr: office_files.NodeId, theme: Theme) -> ParaProps {
+    let p = ParaProps {}
+    let at = x.first_element(ppr)
+    while at is .Some(node) {
+        at = x.next_element(node)
+        // The first of two with the same name counts.
+        match x.tag(node) {
+            "pStyle" => if p.style.is_none() { p.style = x.attr(node, "val") }
+            "jc" => if p.justify.is_none() { if x.attr(node, "val") is .Some(v) { p.justify = .Some(Justify.parse(v)) } }
+            "ind" => if p.left.is_none() && p.right.is_none() && p.first.is_none() { p.read_indent(x, node) }
+            "spacing" => if p.before.is_none() && p.after.is_none() && p.line.is_none() { p.read_spacing(x, node) }
+            "keepNext" => keep(mut p.keep_next, .Some(is_on(x.attr(node, "val"))))
+            "keepLines" => keep(mut p.keep_lines, .Some(is_on(x.attr(node, "val"))))
+            "pageBreakBefore" => keep(mut p.page_break_before, .Some(is_on(x.attr(node, "val"))))
+            "widowControl" => keep(mut p.widow_control, .Some(is_on(x.attr(node, "val"))))
+            "contextualSpacing" => keep(mut p.contextual, .Some(is_on(x.attr(node, "val"))))
+            "bidi" => keep(mut p.bidi, .Some(is_on(x.attr(node, "val"))))
+            "numPr" => if p.num_id.is_none() && p.num_level.is_none() {
+                if x.val(node, "numId") is .Some(v) { p.num_id = whole_of(v) }
+                if x.val(node, "ilvl") is .Some(v) { p.num_level = level_of(v) }
+            }
+            "outlineLvl" => if p.outline.is_none() {
+                if count_of(x.attr(node, "val") ?? "") is .Some(level) { if level < 9 { p.outline = .Some(level) } }
+            }
+            "tabs" => if p.tabs.is_empty() { p.tabs = read_tabs(x, node) }
+            "pBdr" => p.read_borders(x, node, theme)
+            "shd" => if p.fill.is_none() { p.fill = shading(x, ppr, theme) }
+            _ => {}
+        }
+    }
+    p
+}
+
+fn ParaProps.read_borders(mut p: ParaProps, x: office_files.Xml, borders: office_files.NodeId, theme: Theme) {
+    let at = x.first_element(borders)
+    while at is .Some(node) {
+        at = x.next_element(node)
+        match x.tag(node) {
+            "top" => keep(mut p.top, .Some(Border.read(x, node, theme)))
+            "bottom" => keep(mut p.bottom, .Some(Border.read(x, node, theme)))
+            "left" | "start" => keep(mut p.left_border, .Some(Border.read(x, node, theme)))
+            "right" | "end" => keep(mut p.right_border, .Some(Border.read(x, node, theme)))
+            "between" => keep(mut p.between, .Some(Border.read(x, node, theme)))
+            _ => {}
+        }
+    }
+}
+
+
+fn level_of(raw: str) -> Option<u64> { .Some(std.num.clamp(whole_of(raw)?, 0, 8).to_u64()) }
+
+fn ParaProps.read_indent(mut p: ParaProps, x: office_files.Xml, ind: office_files.NodeId) {
+    p.left = length_of(x, .Some(ind), "left", "start")
+    p.right = length_of(x, .Some(ind), "right", "end")
+    p.first = match length_of(x, .Some(ind), "hanging", "hanging") {
+        .Some(v) => .Some(0.0 - v)
+        .None => length_of(x, .Some(ind), "firstLine", "firstLine")
+    }
+}
+
+fn ParaProps.read_spacing(mut p: ParaProps, x: office_files.Xml, spacing: office_files.NodeId) {
+    p.before = length_of(x, .Some(spacing), "before", "before")
+    p.after = length_of(x, .Some(spacing), "after", "after")
+    if x.attr(spacing, "beforeAutospacing") is .Some(v) { p.before_auto = .Some(is_on(.Some(v))) }
+    if x.attr(spacing, "afterAutospacing") is .Some(v) { p.after_auto = .Some(is_on(.Some(v))) }
+    let .Some(value) = length_of(x, .Some(spacing), "line", "line") else { return }
+    p.line = .Some(match x.attr(spacing, "lineRule") ?? "" {
+        "exact" => LineSpacing { value: if value < 0.0 { 0.0 - value } else { value }, rule: .Exact }
+        "atLeast" => LineSpacing { value, rule: .AtLeast }
+        _ => if value < 0.0 { LineSpacing { value: 0.0 - value, rule: .Exact } } else { LineSpacing { value: value / 12.0, rule: .Multiple } }
+    })
+}
+
+/// More tab stops than anybody needs, so that a damaged file can't have paragraphs with a million.
+priv const MAX_TABS: u64 = 256
+
+fn read_tabs(x: office_files.Xml, list: office_files.NodeId) -> Vec<Tab> {
+    let tabs: Vec<Tab> = []
+    for node in x.all(list, "tab") {
+        let .Some(position) = length_of(x, .Some(node), "pos", "pos") else { continue }
+        let kind = x.attr(node, "val") ?? ""
+        // A bar tab draws a line and doesn't stop the text.
+        if kind == "bar" { continue }
+        if tabs.len() == MAX_TABS { break }
+        tabs.push(Tab {
+            position,
+            align: match kind {
+                "clear" => .None
+                "center" => .Some(.Center)
+                "right" | "end" => .Some(.Right)
+                "decimal" => .Some(.Decimal)
+                _ => .Some(.Left)
+            },
+            leader: match x.attr(node, "leader") ?? "" {
+                "dot" => .Some('.')
+                "hyphen" => .Some('-')
+                "underscore" | "heavy" => .Some('_')
+                "middleDot" => .Some(0xb7)
+                _ => .None
+            },
+        })
+    }
+    tabs
+}
+
+/// Fills the gaps with what lies under these properties.
+pub fn ParaProps.fill_from(mut p: ParaProps, under: ParaProps) {
+    keep_text(mut p.style, under.style)
+    p.fill_all_but_style(under)
+}
+
+fn ParaProps.fill_all_but_style(mut p: ParaProps, under: ParaProps) {
+    keep(mut p.justify, under.justify)
+    keep(mut p.left, under.left)
+    keep(mut p.right, under.right)
+    keep(mut p.first, under.first)
+    keep(mut p.before, under.before)
+    keep(mut p.after, under.after)
+    keep(mut p.before_auto, under.before_auto)
+    keep(mut p.after_auto, under.after_auto)
+    keep(mut p.line, under.line)
+    keep(mut p.keep_next, under.keep_next)
+    keep(mut p.keep_lines, under.keep_lines)
+    keep(mut p.page_break_before, under.page_break_before)
+    keep(mut p.widow_control, under.widow_control)
+    keep(mut p.contextual, under.contextual)
+    keep(mut p.bidi, under.bidi)
+    keep(mut p.num_id, under.num_id)
+    keep(mut p.num_level, under.num_level)
+    keep(mut p.outline, under.outline)
+    keep(mut p.top, under.top)
+    keep(mut p.bottom, under.bottom)
+    keep(mut p.left_border, under.left_border)
+    keep(mut p.right_border, under.right_border)
+    keep(mut p.between, under.between)
+    keep(mut p.fill, under.fill)
+    for tab in under.tabs {
+        if p.tabs.len() >= MAX_TABS { break }
+        let is_known = false
+        for i in 0..p.tabs.len() {
+            let apart = p.tabs[i].position - tab.position
+            if apart < 0.5 && apart > -0.5 { is_known = true }
+        }
+        if !is_known { p.tabs.push(tab) }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VertAlign { Baseline, Super, Sub }
+
+/// The formatting of text, like [[ParaProps]] for paragraphs.
+@derive(Eq, Show)
+pub struct RunProps {
+    pub style: Option<str> = .None
+    pub font: Option<str> = .None
+    pub font_east_asia: Option<str> = .None
+    pub font_complex: Option<str> = .None
+    pub size: Option<f64> = .None
+    pub size_complex: Option<f64> = .None
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub caps: Option<bool> = .None
+    pub small_caps: Option<bool> = .None
+    pub strike: Option<bool> = .None
+    pub hidden: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    /// None in the [[Ink]] is the automatic color.
+    pub color: Option<Ink> = .None
+    pub highlight: Option<Ink> = .None
+    pub fill: Option<Ink> = .None
+    pub vert_align: Option<VertAlign> = .None
+    /// Points above the line.
+    pub position: Option<f64> = .None
+    pub spacing: Option<f64> = .None
+    pub kern: Option<bool> = .None
+    pub rtl: Option<bool> = .None
+}
+
+pub struct Highlight { pub name: str, pub color: drawing.Color }
+
+/// The colors of a marker pen, by their names in the file.
+pub const HIGHLIGHTS: [Highlight; 16] = [
+    Highlight { name: "yellow", color: drawing.Color { r: 255, g: 255, b: 0 } },
+    Highlight { name: "green", color: drawing.Color { r: 0, g: 255, b: 0 } },
+    Highlight { name: "cyan", color: drawing.Color { r: 0, g: 255, b: 255 } },
+    Highlight { name: "magenta", color: drawing.Color { r: 255, g: 0, b: 255 } },
+    Highlight { name: "blue", color: drawing.Color { r: 0, g: 0, b: 255 } },
+    Highlight { name: "red", color: drawing.Color { r: 255, g: 0, b: 0 } },
+    Highlight { name: "darkBlue", color: drawing.Color { r: 0, g: 0, b: 128 } },
+    Highlight { name: "darkCyan", color: drawing.Color { r: 0, g: 128, b: 128 } },
+    Highlight { name: "darkGreen", color: drawing.Color { r: 0, g: 128, b: 0 } },
+    Highlight { name: "darkMagenta", color: drawing.Color { r: 128, g: 0, b: 128 } },
+    Highlight { name: "darkRed", color: drawing.Color { r: 128, g: 0, b: 0 } },
+    Highlight { name: "darkYellow", color: drawing.Color { r: 128, g: 128, b: 0 } },
+    Highlight { name: "darkGray", color: drawing.Color { r: 128, g: 128, b: 128 } },
+    Highlight { name: "lightGray", color: drawing.Color { r: 192, g: 192, b: 192 } },
+    Highlight { name: "black", color: drawing.Color { r: 0, g: 0, b: 0 } },
+    Highlight { name: "white", color: drawing.Color { r: 255, g: 255, b: 255 } },
+]
+
+fn highlight_color(name: str) -> Option<drawing.Color> {
+    let small = std.text.ascii_lower_str(name)
+    for i in 0..HIGHLIGHTS.len { if std.text.ascii_lower_str(HIGHLIGHTS[i].name) == small { return .Some(HIGHLIGHTS[i].color) } }
+    .None
+}
+
+/// Reads a `w:rPr`.
+pub fn RunProps.read(x: office_files.Xml, rpr: office_files.NodeId, theme: Theme) -> RunProps {
+    let p = RunProps {}
+    let double_strike: Option<bool> = .None
+    let at = x.first_element(rpr)
+    while at is .Some(node) {
+        at = x.next_element(node)
+        match x.tag(node) {
+            "rStyle" => if p.style.is_none() { p.style = x.attr(node, "val") }
+            "rFonts" => if p.font.is_none() && p.font_east_asia.is_none() && p.font_complex.is_none() {
+                p.font = font_of(x, node, theme, ["asciiTheme", "hAnsiTheme"], ["ascii", "hAnsi"])
+                p.font_east_asia = font_of(x, node, theme, ["eastAsiaTheme"], ["eastAsia"])
+                p.font_complex = font_of(x, node, theme, ["cstheme"], ["cs"])
+            }
+            "sz" => if p.size.is_none() { p.size = half_points(x, node) }
+            "szCs" => if p.size_complex.is_none() { p.size_complex = half_points(x, node) }
+            "b" => keep(mut p.bold, .Some(is_on(x.attr(node, "val"))))
+            "i" => keep(mut p.italic, .Some(is_on(x.attr(node, "val"))))
+            "caps" => keep(mut p.caps, .Some(is_on(x.attr(node, "val"))))
+            "smallCaps" => keep(mut p.small_caps, .Some(is_on(x.attr(node, "val"))))
+            "strike" => keep(mut p.strike, .Some(is_on(x.attr(node, "val"))))
+            "dstrike" => keep(mut double_strike, .Some(is_on(x.attr(node, "val"))))
+            "vanish" => keep(mut p.hidden, .Some(is_on(x.attr(node, "val"))))
+            "u" => keep(mut p.underline, .Some((x.attr(node, "val") ?? "none") != "none"))
+            "color" => keep(mut p.color, .Some(Ink.of(theme.color(x, node, "val", "themeColor"))))
+            "highlight" => if p.highlight.is_none() {
+                if x.attr(node, "val") is .Some(name) { p.highlight = .Some(Ink.of(highlight_color(name))) }
+            }
+            "shd" => if p.fill.is_none() { p.fill = shading(x, rpr, theme) }
+            "vertAlign" => if p.vert_align.is_none() {
+                if x.attr(node, "val") is .Some(v) {
+                    p.vert_align = .Some(match v { "superscript" => .Super, "subscript" => .Sub, _ => .Baseline })
+                }
+            }
+            "position" => if p.position.is_none() {
+                if x.number(node, "val") is .Some(v) { p.position = sane(v / 2.0) }
+            }
+            "spacing" => if p.spacing.is_none() { p.spacing = length_of(x, .Some(node), "val", "val") }
+            "kern" => if p.kern.is_none() && x.has_attr(node, "val") { p.kern = .Some((x.number(node, "val") ?? 0.0) > 0.0) }
+            "rtl" => keep(mut p.rtl, .Some(is_on(x.attr(node, "val"))))
+            _ => {}
+        }
+    }
+    keep(mut p.strike, double_strike)
+    p
+}
+
+fn font_of(x: office_files.Xml, fonts: office_files.NodeId, theme: Theme, themed: [str], named: [str]) -> Option<str> {
+    for i in 0..themed.len {
+        if x.attr(fonts, themed[i]) is .Some(key) { if theme.font(key) is .Some(name) { return .Some(name) } }
+    }
+    for i in 0..named.len {
+        if x.attr(fonts, named[i]) is .Some(name) { return if name.trim() == "" { .None } else { .Some(name) } }
+    }
+    .None
+}
+
+fn half_points(x: office_files.Xml, node: office_files.NodeId) -> Option<f64> {
+    let raw = x.attr(node, "val")?
+    let size = match office_files.number_of(raw) { .Some(half) => half / 2.0, .None => twips(raw)? }
+    .Some(std.f64.clamp(size, 1.0, 1638.0))
+}
+
+/// Fills the gaps with what lies under these properties.
+pub fn RunProps.fill_from(mut p: RunProps, under: RunProps) {
+    keep_text(mut p.style, under.style)
+    keep_text(mut p.font, under.font)
+    keep_text(mut p.font_east_asia, under.font_east_asia)
+    keep_text(mut p.font_complex, under.font_complex)
+    keep(mut p.size, under.size)
+    keep(mut p.size_complex, under.size_complex)
+    keep(mut p.bold, under.bold)
+    keep(mut p.italic, under.italic)
+    keep(mut p.caps, under.caps)
+    keep(mut p.small_caps, under.small_caps)
+    keep(mut p.strike, under.strike)
+    keep(mut p.hidden, under.hidden)
+    keep(mut p.underline, under.underline)
+    keep(mut p.color, under.color)
+    keep(mut p.highlight, under.highlight)
+    keep(mut p.fill, under.fill)
+    keep(mut p.vert_align, under.vert_align)
+    keep(mut p.position, under.position)
+    keep(mut p.spacing, under.spacing)
+    keep(mut p.kern, under.kern)
+    keep(mut p.rtl, under.rtl)
+}
+
+/// Like [[RunProps.fill_from]] for a character style on top of a paragraph style. There, bold on bold turns bold off.
+pub fn RunProps.fill_from_style(mut p: RunProps, under: RunProps) {
+    toggle(mut p.bold, under.bold)
+    toggle(mut p.italic, under.italic)
+    toggle(mut p.caps, under.caps)
+    toggle(mut p.small_caps, under.small_caps)
+    toggle(mut p.strike, under.strike)
+    p.fill_from(under)
+}
+
+fn toggle(mut top: Option<bool>, under: Option<bool>) {
+    if top is .Some(a) { if under is .Some(b) { top = .Some(a != b) } }
+}

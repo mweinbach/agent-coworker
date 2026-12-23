@@ -1,0 +1,399 @@
+/// One row of paragraphs and tables: the body, a header, a note, a comment, or a text box.
+///
+/// The text comes first, and then [[Story.end_para]] says what kind of paragraph it was, as in `.doc` and `.rtf` files. Tables
+/// are the same: each paragraph says how many tables it is in, and the ends of cells and rows come after them.
+namespace doc_files.wml
+
+/// Tables in tables beyond this depth are read as text of the last one that fits.
+priv const MAX_TABLES: u64 = 10
+priv const MAX_FIELDS: u64 = 30
+
+/// Who made a tracked change, and when.
+@derive(Eq, Show)
+pub struct Stamp {
+    pub author: str
+    /// In the form `2020-01-31T12:00:00Z`.
+    pub date: Option<str> = .None
+}
+
+/// The tracked changes that something is part of.
+@derive(Eq, Show)
+pub struct Change {
+    pub inserted: Option<Stamp> = .None
+    pub deleted: Option<Stamp> = .None
+}
+
+/// The start of an element, without its end.
+fn Stamp.write(s: Stamp, tag: str, mut next_id: u64, mut out: str) {
+    next_id += 1
+    out.push("<w:$tag w:id=\"$next_id\"")
+    attribute(mut out, "w:author", s.author)
+    if s.date is .Some(date) { attribute(mut out, "w:date", date) }
+}
+
+/// The marks for the end of a paragraph or for a row.
+fn Change.write_marks(c: Change, mut next_id: u64, mut out: str) {
+    if c.inserted is .Some(s) {
+        s.write("ins", mut next_id, mut out)
+        out.push("/>")
+    }
+    if c.deleted is .Some(s) {
+        s.write("del", mut next_id, mut out)
+        out.push("/>")
+    }
+}
+
+/// How text looks, and the changes that it is part of. Make one for all text that is alike: it is made once, and compared
+/// for each piece of text.
+@derive(Eq, Show)
+pub struct Look { priv xml: str = "", priv change: Change = Change {} }
+
+pub fn Look.new(chars: Chars, move change: Change) -> Look { Look { xml: chars.xml(), change } }
+
+/// The look of text that nothing is said about.
+pub fn Look.plain() -> Look { Look {} }
+
+/// The body, or the open cell of a table.
+struct Level { blocks: str = "", cells: Vec<str> = [], rows: Vec<FilledRow> = [] }
+
+@derive(Copy, Eq)
+enum TextTag { Text, Deleted, Code, DeletedCode }
+
+fn TextTag.name(t: TextTag) -> str {
+    match t {
+        .Text => "t"
+        .Deleted => "delText"
+        .Code => "instrText"
+        .DeletedCode => "delInstrText"
+    }
+}
+
+pub struct Story {
+    /// The body, and then the tables around the next paragraph.
+    priv levels: Vec<Level>,
+    /// What is in the paragraph so far.
+    priv inline: str,
+    /// The look of the run that is open.
+    priv run: Option<Look>,
+    /// The text that is open.
+    priv text: Option<TextTag>,
+    /// Whether the result of each open field has begun.
+    priv fields: Vec<bool>,
+    priv media: std.BTreeSet<u64>,
+    priv next_id: u64,
+    priv size: u64,
+}
+
+/// The XML of a story, and what it needs.
+pub struct Finished {
+    pub xml: str = ""
+    /// The pictures in it.
+    pub media: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// The first id that nothing has yet.
+    pub next_id: u64 = 0
+}
+
+/// `next_id` is from the story before this one, as an id is used once in a document.
+pub fn Story.new(next_id: u64) -> Story {
+    Story { levels: [Level {}], inline: "", run: .None, text: .None, fields: [], media: std.BTreeSet.new(), next_id, size: 0 }
+}
+
+/// Whether there is something in the paragraph that has no end yet.
+pub fn Story.has_text(s: Story) -> bool { !s.inline.is_empty() }
+
+/// The first id that nothing has yet.
+pub fn Story.next_id(s: Story) -> u64 { s.next_id }
+
+/// About how long the XML is so far.
+pub fn Story.size(s: Story) -> u64 { s.size + s.inline.len() }
+
+fn Story.end_text(mut s: Story) {
+    let .Some(tag) = s.text else { return }
+    s.inline.push("</w:${tag.name()}>")
+    s.text = .None
+}
+
+fn Story.end_run(mut s: Story) {
+    s.end_text()
+    let .Some(look) = s.run.take() else { return }
+    s.inline.push("</w:r>")
+    if look.change.deleted.is_some() { s.inline.push("</w:del>") }
+    if look.change.inserted.is_some() { s.inline.push("</w:ins>") }
+}
+
+fn Story.start_run(mut s: Story, look: Look) {
+    if s.run is .Some(open) { if open == look { return } }
+    s.end_run()
+    if look.change.inserted is .Some(stamp) {
+        stamp.write("ins", mut s.next_id, mut s.inline)
+        s.inline.push(">")
+    }
+    if look.change.deleted is .Some(stamp) {
+        stamp.write("del", mut s.next_id, mut s.inline)
+        s.inline.push(">")
+    }
+    s.inline.push("<w:r>")
+    if !look.xml.is_empty() {
+        s.inline.push("<w:rPr>")
+        s.inline.push(look.xml)
+        s.inline.push("</w:rPr>")
+    }
+    s.run = .Some(look.clone())
+}
+
+/// Adds an element to a run.
+fn Story.element(mut s: Story, xml: str, look: Look) {
+    s.start_run(look)
+    s.end_text()
+    s.inline.push(xml)
+}
+
+fn Story.start_text(mut s: Story, tag: TextTag, look: Look) {
+    s.start_run(look)
+    if s.text == .Some(tag) { return }
+    s.end_text()
+    s.inline.push("<w:${tag.name()} xml:space=\"preserve\">")
+    s.text = .Some(tag)
+}
+
+fn Story.is_in_code(s: Story) -> bool {
+    for is_in_result in s.fields { if !is_in_result { return true } }
+    false
+}
+
+/// What stands for a character that can't be in the text as it is.
+@derive(Copy, Eq)
+enum Special { None, Skip, Element(u64), Entity(u64) }
+
+priv const ELEMENTS: [str; 6] = ["<w:tab/>", "<w:br/>", "<w:br w:type=\"page\"/>", "<w:br w:type=\"column\"/>", "<w:noBreakHyphen/>", "<w:softHyphen/>"]
+priv const ENTITIES: [str; 3] = ["&amp;", "&lt;", "&gt;"]
+
+/// About the character that begins at `i`, with its length in bytes.
+fn special_at(text: str, i: u64, is_code: bool) -> (Special, u64) {
+    let c = text.byte(i)
+    if c == '&' { return (.Entity(0), 1) }
+    if c == '<' { return (.Entity(1), 1) }
+    if c == '>' { return (.Entity(2), 1) }
+    if c < 0x20 {
+        if is_code { return (.Skip, 1) }
+        let found: Special = match c {
+            '\t' => .Element(0)
+            '\n' => .Element(1)
+            0xc => .Element(2)
+            0xb => .Element(3)
+            _ => .Skip
+        }
+        return (found, 1)
+    }
+    if c == 0xc2 && text.byte(i + 1) == 0xad { return (if is_code { Special.None } else { Special.Element(5) }, 2) }
+    if c == 0xe2 && text.byte(i + 1) == 0x80 && text.byte(i + 2) == 0x91 { return (if is_code { Special.None } else { Special.Element(4) }, 3) }
+    // Two characters that XML can't hold.
+    if c == 0xef && text.byte(i + 1) == 0xbf && text.byte(i + 2) >= 0xbe { return (.Skip, 3) }
+    (.None, 1)
+}
+
+/// Adds text. These turn into their elements: a tab, a line feed, a form feed for the end of a page, a vertical tab for the
+/// end of a column, a hyphen that doesn't break, and a soft hyphen.
+pub fn Story.text(mut s: Story, text: str, look: Look) {
+    let is_code = s.is_in_code()
+    let is_deleted = look.change.deleted.is_some()
+    let tag: TextTag = if is_code { if is_deleted { .DeletedCode } else { .Code } } else if is_deleted { .Deleted } else { .Text }
+    // What is before `from` is written.
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c >= 0x20 && c < 0x80 && c != '&' && c != '<' && c != '>' {
+            i += 1
+            continue
+        }
+        let (special, size) = special_at(text, i, is_code)
+        if special != .None {
+            if i > from {
+                s.start_text(tag, look)
+                s.inline.push(text[from..i])
+            }
+            match special {
+                .Element(at) => s.element(ELEMENTS[at], look)
+                .Entity(at) => {
+                    s.start_text(tag, look)
+                    s.inline.push(ENTITIES[at])
+                }
+                _ => {}
+            }
+            from = i + size
+        }
+        i += size
+    }
+    if text.len() > from {
+        s.start_text(tag, look)
+        s.inline.push(text[from..text.len()])
+    }
+}
+
+/// A character of a font with symbols.
+pub fn Story.symbol(mut s: Story, font: str, code: u16, look: Look) {
+    let xml = "<w:sym"
+    attribute(mut xml, "w:font", font)
+    let digits = std.text.Builder.new()
+    digits.push_hex(code.to_u64(), 4, .Upper)
+    attribute(mut xml, "w:char", digits.finish())
+    xml.push("/>")
+    s.element(xml, look)
+}
+
+/// Marks of fields have runs of their own, as other programs expect that.
+fn Story.field_mark(mut s: Story, kind: str, look: Look) {
+    s.end_run()
+    s.element("<w:fldChar w:fldCharType=\"$kind\"/>", look)
+    s.end_run()
+}
+
+/// Begins a field. Its instruction comes next, as text.
+pub fn Story.begin_field(mut s: Story, look: Look) {
+    if s.fields.len() >= MAX_FIELDS { return }
+    s.fields.push(false)
+    s.field_mark("begin", look)
+}
+
+/// Ends the instruction of the field. What comes next is its result.
+pub fn Story.separate_field(mut s: Story, look: Look) {
+    let count = s.fields.len()
+    if count == 0 || s.fields[count - 1] { return }
+    s.field_mark("separate", look)
+    s.fields[count - 1] = true
+}
+
+pub fn Story.end_field(mut s: Story, look: Look) {
+    if s.fields.is_empty() { return }
+    s.fields.truncate(s.fields.len() - 1)
+    s.field_mark("end", look)
+}
+
+@derive(Copy, Eq, Show)
+pub enum NoteKind { Footnote, Endnote }
+
+fn NoteKind.name(k: NoteKind) -> str { if k == .Footnote { "footnote" } else { "endnote" } }
+
+@derive(Copy, Eq, Show)
+pub enum NoteMark {
+    /// The number of the note.
+    Number,
+    /// The text that comes next.
+    Custom,
+}
+
+/// The mark in the text for a note.
+pub fn Story.note_reference(mut s: Story, kind: NoteKind, id: u64, mark: NoteMark, look: Look) {
+    let custom = if mark == .Custom { " w:customMarkFollows=\"1\"" } else { "" }
+    s.element("<w:${kind.name()}Reference$custom w:id=\"$id\"/>", look)
+}
+
+/// The number at the start of the text of a note.
+pub fn Story.note_mark(mut s: Story, kind: NoteKind, look: Look) { s.element("<w:${kind.name()}Ref/>", look) }
+
+pub fn Story.comment_reference(mut s: Story, id: u64) { s.element("<w:commentReference w:id=\"$id\"/>", Look {}) }
+
+/// Adds an element between runs.
+fn Story.mark(mut s: Story, xml: str) {
+    s.end_run()
+    s.inline.push(xml)
+}
+
+pub fn Story.begin_comment(mut s: Story, id: u64) { s.mark("<w:commentRangeStart w:id=\"$id\"/>") }
+
+pub fn Story.end_comment(mut s: Story, id: u64) { s.mark("<w:commentRangeEnd w:id=\"$id\"/>") }
+
+pub fn Story.begin_bookmark(mut s: Story, id: u64, name: str) { s.mark("<w:bookmarkStart w:id=\"$id\" w:name=\"${escaped(name)}\"/>") }
+
+pub fn Story.end_bookmark(mut s: Story, id: u64) { s.mark("<w:bookmarkEnd w:id=\"$id\"/>") }
+
+pub fn Story.drawing(mut s: Story, drawing: Drawing, look: Look) {
+    drawing.find_media(0, mut s.media)
+    let xml = drawing.xml(mut s.next_id)
+    s.element(xml, look)
+}
+
+/// Takes over the text of a box in this story, and gives its paragraphs for [[Shape.text]].
+pub fn Story.take_in(mut s: Story, move inner: Finished) -> str {
+    for media in inner.media.to_vec_cloned() { let _ = s.media.insert(media) }
+    s.next_id = std.num.max(s.next_id, inner.next_id)
+    std.mem.take(mut inner.xml)
+}
+
+/// Opens and closes tables until the next paragraph is in this many of them.
+fn Story.go_to(mut s: Story, wanted: u64) {
+    let depth = std.num.min(wanted, MAX_TABLES)
+    while s.levels.len() > depth + 1 { s.close_table() }
+    for _ in s.levels.len()..depth + 1 { s.levels.push(Level {}) }
+}
+
+fn Story.close_table(mut s: Story) {
+    let last = s.levels.len() - 1
+    let level = std.mem.replace(mut s.levels[last], Level {})
+    s.levels.truncate(last)
+    write_table(std.mem.take(mut level.rows), mut s.next_id, mut s.levels[last - 1].blocks)
+    // The cells of a row that has no end keep their text as paragraphs.
+    for cell in level.cells { s.levels[last - 1].blocks.push(cell) }
+    s.levels[last - 1].blocks.push(level.blocks)
+}
+
+/// Ends the paragraph. `depth` is the number of tables that it is in, `mark` the look of its mark at the end, and `section` the
+/// page setup of the section that ends with it, from [[Section.xml]].
+pub fn Story.end_para(mut s: Story, depth: u64, para: Para, mark: Look, section: Option<str>) {
+    s.end_run()
+    s.go_to(if section.is_some() { 0 } else { depth })
+    let props = para.xml()
+    let run = ""
+    mark.change.write_marks(mut s.next_id, mut run)
+    run.push(mark.xml)
+    if !run.is_empty() { props.push("<w:rPr>$run</w:rPr>") }
+    if section is .Some(xml) { props.push(xml) }
+    s.size += s.inline.len() + props.len() + 20
+    let last = s.levels.len() - 1
+    s.levels[last].blocks.push("<w:p>")
+    if !props.is_empty() {
+        s.levels[last].blocks.push("<w:pPr>")
+        s.levels[last].blocks.push(props)
+        s.levels[last].blocks.push("</w:pPr>")
+    }
+    s.levels[last].blocks.push(s.inline)
+    s.levels[last].blocks.push("</w:p>")
+    s.inline.clear()
+}
+
+/// Ends the cell that the last paragraph is in.
+pub fn Story.end_cell(mut s: Story, depth: u64) {
+    if depth == 0 || depth > MAX_TABLES { return }
+    s.go_to(depth)
+    let cell = std.mem.take(mut s.levels[depth].blocks)
+    s.levels[depth].cells.push(move cell)
+}
+
+/// Ends the row of the cells before.
+pub fn Story.end_row(mut s: Story, depth: u64, move row: Row) {
+    if depth == 0 || depth > MAX_TABLES { return }
+    s.go_to(depth)
+    s.size += (row.cells.len() + 1) * 100
+    if !s.levels[depth].blocks.is_empty() { s.end_cell(depth) }
+    let contents = std.mem.take(mut s.levels[depth].cells)
+    let count = s.levels[depth].rows.len()
+    if count > 0 {
+        let before = s.levels[depth].rows[count - 1].row.table.clone()
+        if before.float != row.table.float || before.is_rtl != row.table.is_rtl {
+            let rows = std.mem.take(mut s.levels[depth].rows)
+            write_table(move rows, mut s.next_id, mut s.levels[depth - 1].blocks)
+        }
+    }
+    s.levels[depth].rows.push(FilledRow { row, contents })
+}
+
+pub fn Story.finish(move s: Story) -> Finished {
+    while !s.fields.is_empty() { s.end_field(Look {}) }
+    s.end_run()
+    if !s.inline.is_empty() { s.end_para(0, Para {}, Look {}, .None) }
+    s.go_to(0)
+    let xml = std.mem.take(mut s.levels[0].blocks)
+    if !xml.ends_with("</w:p>") { xml.push("<w:p/>") }
+    Finished { xml, media: std.mem.replace(mut s.media, std.BTreeSet.new()), next_id: s.next_id }
+}

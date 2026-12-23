@@ -1,4 +1,33 @@
 namespace windows_check
 
 /// The biggest entry points of `doc_files`, so that they are compiled.
-fn check_doc_files() {}
+fn check_doc_files() {
+    check_word_document() catch { doc_files.Error { .. } => return }
+}
+
+priv fn check_word_document() fails { doc_files.Error } {
+    let story = doc_files.wml.Story.new(1)
+    let look = doc_files.wml.Look.plain()
+    story.text("text", look)
+    story.drawing(doc_files.wml.Drawing { width: 1, height: 1, content: .Shape(doc_files.wml.Shape {}) }, look)
+    story.end_para(0, doc_files.wml.Para {}, look, .None)
+    story.end_cell(1)
+    story.end_row(1, doc_files.wml.Row { cells: [doc_files.wml.Cell { width: 1 }] })
+    let file = doc_files.wml.Parts { body: story.finish() }.build()?
+    let d = doc_files.Docx.open(doc_files.fit_file_kind(move file, "a.docx")?)?
+    let reading = doc_files.Reading.new()
+    reading.update(mut d)
+    let before = d.version()
+    d.name_new_paragraphs(d.main)
+    reading.update(mut d)
+    let _ = d.restore(before)
+    d.forget_before(before)
+    let _ = d.sections()
+    let _ = d.formats.styles.table_format("a")
+    d.drop_macros()?
+    let _ = d.save()?
+    let ids = doc_files.wml.StyleIds.new()
+    let _ = ids.next("a")
+    let _ = doc_files.wml.bitmap_file(b"")
+    let _ = doc_files.wml.placeable(b"", [0, 0, 1, 1], 1440)
+}

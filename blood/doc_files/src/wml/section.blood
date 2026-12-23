@@ -1,0 +1,172 @@
+namespace doc_files.wml
+
+/// The numbers beside lines.
+@derive(Eq, Show)
+pub struct LineNumbers {
+    /// From one number to the next.
+    pub every: i64,
+    pub start: i64,
+    /// The room to the text.
+    pub distance: i64,
+    /// When they start again, such as `newPage`.
+    pub restart: str,
+}
+
+/// The width of a column and the room after it.
+@derive(Copy, Eq, Show)
+pub struct Column { pub width: i64, pub space: i64 }
+
+/// The grid that lines of East Asian text stand on.
+@derive(Eq, Show)
+pub struct Grid { pub kind: str, pub pitch: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum BandKind { Header, Footer }
+
+fn BandKind.name(k: BandKind) -> str { if k == .Header { "header" } else { "footer" } }
+
+/// A header or footer of a section.
+@derive(Eq, Show)
+pub struct BandUse {
+    pub kind: BandKind,
+    /// `default`, `first`, or `even`.
+    pub pages: str,
+    /// Its place in [[Parts.bands]].
+    pub band: u64,
+}
+
+/// Four lengths.
+@derive(Copy, Eq, Show)
+pub struct Sides { pub top: i64 = 0, pub left: i64 = 0, pub bottom: i64 = 0, pub right: i64 = 0 }
+
+pub struct Section {
+    /// `nextPage`, `continuous`, `nextColumn`, `evenPage`, or `oddPage`.
+    pub start: str = "nextPage"
+    pub width: i64 = 12240
+    pub height: i64 = 15840
+    pub is_landscape: bool = false
+    /// With a top or bottom below zero, a tall header doesn't move the text.
+    pub margins: Sides = Sides { top: 1440, left: 1800, bottom: 1440, right: 1800 }
+    pub header: i64 = 720
+    pub footer: i64 = 720
+    pub gutter: i64 = 0
+    pub borders: Edges = Edges {}
+    /// Whether the borders are measured from the edge of the page.
+    pub is_border_from_page: bool = false
+    /// Which pages have the borders.
+    pub borders_on: str = "allPages"
+    pub line_numbers: Option<LineNumbers> = .None
+    pub page_format: Option<str> = .None
+    pub page_start: Option<u64> = .None
+    pub columns: u64 = 1
+    pub column_gap: i64 = 720
+    /// Every column, when they are not all the same.
+    pub uneven: Vec<Column> = []
+    pub has_column_line: bool = false
+    pub has_title_page: bool = false
+    pub vertical: Option<str> = .None
+    pub is_rtl: bool = false
+    pub grid: Option<Grid> = .None
+    pub footnote_format: Option<str> = .None
+    pub endnote_format: Option<str> = .None
+    pub bands: Vec<BandUse> = []
+}
+
+/// What is between the text and the edge of the page that has to be left at least, together with some room for the text.
+priv const MIN_ROOM: i64 = 144
+
+/// The size of a page and its margins, with other values where a damaged file leaves no room for text.
+fn Section.settled(s: Section) -> (i64, i64, Sides) {
+    let width = if s.width >= MIN_ROOM && s.width <= MAX_TWIPS { s.width } else { 12240 }
+    let height = if s.height >= MIN_ROOM && s.height <= MAX_TWIPS { s.height } else { 15840 }
+    let m = Sides {
+        top: length(s.margins.top),
+        left: between(s.margins.left, 0, MAX_TWIPS),
+        bottom: length(s.margins.bottom),
+        right: between(s.margins.right, 0, MAX_TWIPS),
+    }
+    if m.left + m.right + between(s.gutter, 0, MAX_TWIPS) + MIN_ROOM > width {
+        m.left = width / 10
+        m.right = width / 10
+    }
+    if m.top.abs() + m.bottom.abs() + MIN_ROOM > height {
+        m.top = height / 10
+        m.bottom = height / 10
+    }
+    (width, height, m)
+}
+
+fn write_note_format(mut out: str, tag: str, format: Option<str>) {
+    if format is .None { return }
+    out.push("<w:$tag>")
+    text_value(mut out, "numFmt", format)
+    out.push("</w:$tag>")
+}
+
+pub fn Section.xml(s: Section) -> str {
+    let out = "<w:sectPr>"
+    for band in s.bands {
+        out.push("<w:${band.kind.name()}Reference")
+        attribute(mut out, "w:type", band.pages)
+        out.push(" r:id=\"rIdB${band.band}\"/>")
+    }
+    write_note_format(mut out, "footnotePr", s.footnote_format)
+    write_note_format(mut out, "endnotePr", s.endnote_format)
+    text_value(mut out, "type", .Some(s.start.clone()))
+    let (width, height, margins) = s.settled()
+    out.push("<w:pgSz w:w=\"$width\" w:h=\"$height\"")
+    if s.is_landscape { out.push(" w:orient=\"landscape\"") }
+    out.push("/><w:pgMar w:top=\"${margins.top}\" w:right=\"${margins.right}\" w:bottom=\"${margins.bottom}\" w:left=\"${margins.left}\"")
+    number(mut out, "w:header", between(s.header, 0, MAX_TWIPS))
+    number(mut out, "w:footer", between(s.footer, 0, MAX_TWIPS))
+    number(mut out, "w:gutter", between(s.gutter, 0, MAX_TWIPS))
+    out.push("/>")
+    let start = "pgBorders"
+    attribute(mut start, "w:display", s.borders_on)
+    attribute(mut start, "w:offsetFrom", if s.is_border_from_page { "page" } else { "text" })
+    s.borders.write("pgBorders", start, .None, .None, mut out)
+    if s.line_numbers is .Some(n) {
+        out.push("<w:lnNumType")
+        number(mut out, "w:countBy", between(n.every, 1, 100))
+        number(mut out, "w:start", between(n.start, 0, 65535))
+        if n.distance > 0 { number(mut out, "w:distance", length(n.distance)) }
+        attribute(mut out, "w:restart", n.restart)
+        out.push("/>")
+    }
+    if s.page_format.is_some() || s.page_start.is_some() {
+        out.push("<w:pgNumType")
+        if s.page_format is .Some(format) { attribute(mut out, "w:fmt", format) }
+        if s.page_start is .Some(n) { out.push(" w:start=\"${std.num.min(n, 2147483646)}\"") }
+        out.push("/>")
+    }
+    s.write_columns(mut out)
+    text_value(mut out, "vAlign", s.vertical)
+    if s.has_title_page { out.push("<w:titlePg/>") }
+    if s.is_rtl { out.push("<w:bidi/>") }
+    if s.grid is .Some(g) {
+        out.push("<w:docGrid")
+        attribute(mut out, "w:type", g.kind)
+        number(mut out, "w:linePitch", between(g.pitch, 1, MAX_TWIPS))
+        out.push("/>")
+    }
+    out.push("</w:sectPr>")
+    out
+}
+
+/// The most columns that Word takes.
+priv const MAX_PAGE_COLUMNS: u64 = 45
+
+fn Section.write_columns(s: Section, mut out: str) {
+    let count = std.num.min(s.columns, MAX_PAGE_COLUMNS)
+    if count < 2 { return }
+    out.push("<w:cols w:num=\"$count\"")
+    if s.has_column_line { out.push(" w:sep=\"1\"") }
+    number(mut out, "w:space", between(s.column_gap, 0, MAX_TWIPS))
+    if s.uneven.len() != count {
+        out.push("/>")
+        return
+    }
+    out.push(" w:equalWidth=\"0\">")
+    for c in s.uneven { out.push("<w:col w:w=\"${between(c.width, 1, MAX_TWIPS)}\" w:space=\"${between(c.space, 0, MAX_TWIPS)}\"/>") }
+    out.push("</w:cols>")
+}

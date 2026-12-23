@@ -1,0 +1,72 @@
+namespace doc_files
+
+/// The macros of a document are kept as they are, and never run. This is how they belong to it, with the parts that make no
+/// sense without them.
+priv const PROJECT: str = "vbaProject"
+
+struct FileKind { ending: str, content_type: str }
+
+priv const FILE_KINDS: [FileKind; 4] = [
+    FileKind {
+        ending: "docx", content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+    },
+    FileKind { ending: "docm", content_type: "application/vnd.ms-word.document.macroEnabled.main+xml" },
+    FileKind {
+        ending: "dotx", content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml",
+    },
+    FileKind { ending: "dotm", content_type: "application/vnd.ms-word.template.macroEnabledTemplate.main+xml" },
+]
+
+pub fn Docx.has_macros(d: Docx) -> bool {
+    for r in d.relations(d.main) { if r.is(PROJECT) && r.path != "" && d.package.has(r.path) { return true } }
+    false
+}
+
+/// Takes the macros out, with the shortcuts that ran them, so that the document can be saved as a `.docx`.
+pub fn Docx.drop_macros(mut d: Docx) fails { Error } {
+    if !d.has_macros() { return }
+    let main = d.part_of(d.main)
+    try {
+        for r in d.package.remove_relations(main, [PROJECT, "keyMapCustomizations", "attachedToolbars"])? {
+            if r.path == "" || !d.package.has(r.path) { continue }
+            // The names of the macros and any signatures belong to the project.
+            for own in relations_of(d.package, r.path) { if own.path != "" && own.path != main { d.package.remove(own.path)? } }
+            d.package.remove(r.path)?
+        }
+    } catch { office_files.Error { message } => fail Error { message } }
+    let kind = d.main_type()?
+    let _ = d.set_file_kind(if kind.contains("template") { "dotx" } else { "docx" })?
+}
+
+fn Docx.main_type(d: Docx) -> str fails { Error } {
+    let found = d.package.type_of(d.part_of(d.main)) catch { office_files.Error { message } => fail Error { message } }
+    found ?? ""
+}
+
+/// Makes the document the kind of file that a name ends with. Word opens no file that says something else than its name.
+/// Gives whether that changed the document.
+pub fn Docx.set_file_kind(mut d: Docx, name: str) -> bool fails { Error } {
+    let lower = std.text.lower(name)
+    let parts = lower.split(".")
+    let ending: view str = parts[parts.len() - 1]
+    for i in 0..FILE_KINDS.len {
+        if FILE_KINDS[i].ending != ending { continue }
+        if d.main_type()? == FILE_KINDS[i].content_type { return false }
+        let has_macros = d.has_macros()
+        if has_macros && !ending.ends_with("m") { fail error("This document has macros. Use a name that ends in .docm.") }
+        if !has_macros && ending.ends_with("m") { fail error("This document has no macros. Use a name that ends in .docx.") }
+        let main = d.part_of(d.main)
+        d.package.set_type(main, FILE_KINDS[i].content_type) catch { office_files.Error { message } => fail Error { message } }
+        return true
+    }
+    fail error("Word documents end in .docx, .docm, .dotx, or .dotm.")
+}
+
+/// Makes a document that came from an older file fit its new name. Its macros stay behind when files of that kind have none.
+pub fn fit_file_kind(move bytes: Vec<u8>, name: str) -> Vec<u8> fails { Error } {
+    let d = Docx.open(bytes.clone())?
+    let is_dropped = std.text.lower(name).ends_with("x") && d.has_macros()
+    if is_dropped { d.drop_macros()? }
+    if d.set_file_kind(name)? || is_dropped { return d.save()? }
+    bytes
+}

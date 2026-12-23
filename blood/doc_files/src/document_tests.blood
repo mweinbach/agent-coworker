@@ -1,0 +1,450 @@
+namespace doc_files
+
+const NAMESPACES: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\""
+
+const RELS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// A document with this body, and with these parts that belong to it: the kind, and what is in its root.
+fn document_with(body: str, others: [(str, str)]) -> Vec<u8> fails { office_files.Error } {
+    let types = ""
+    let relations = ""
+    let parts: Vec<(str, str)> = []
+    for i in 0..others.len {
+        let (kind, inner) = others[i]
+        let mark = match kind { "header" => "hdr", "footer" => "ftr", _ => kind }
+        types.push("<Override PartName=\"/word/$kind.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.$kind+xml\"/>")
+        relations.push("<Relationship Id=\"r$kind\" Type=\"$RELS/$kind\" Target=\"$kind.xml\"/>")
+        parts.push(("word/$kind.xml", "<w:$mark $NAMESPACES>$inner</w:$mark>"))
+    }
+    parts.push(("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"${FILE_KINDS[0].content_type}\"/>$types</Types>"))
+    parts.push(("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"r1\" Type=\"$RELS/officeDocument\" Target=\"word/document.xml\"/></Relationships>"))
+    parts.push(("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$relations</Relationships>"))
+    parts.push(("word/document.xml", "<w:document $NAMESPACES><w:body>$body</w:body></w:document>"))
+    office_files.build_package(parts)?
+}
+
+fn open_body(body: str) -> Docx fails { Error, office_files.Error } { Docx.open(document_with(body, [])?)? }
+
+/// The text of the paragraphs, and of those in tables between brackets.
+fn text_in(blocks: Vec<Block>) -> str {
+    let out: Vec<str> = []
+    for block in blocks {
+        if block.para() is .Some(p) { out.push("${if p.label is .Some(l) { "${l.text} " } else { "" }}${p.text}") }
+        if block.table() is .Some(t) {
+            for row in t.rows { for cell in row.cells { out.push("[${text_in(cell.blocks)}]") } }
+        }
+    }
+    std.text.join(out, "|")
+}
+
+fn body_text(body: str) -> str fails { Error, office_files.Error } { text_in(open_body(body)?.body_blocks()) }
+
+fn field_mark(kind: str) -> str { "<w:r><w:fldChar w:fldCharType=\"$kind\"/></w:r>" }
+
+fn code(text: str) -> str { "<w:r><w:instrText>$text</w:instrText></w:r>" }
+
+fn run(text: str) -> str { "<w:r><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+test "numbering, fields, and changes read as people see them" {
+    let body = "<w:p>${run("Page ")}${field_mark("begin")}${code(" PAGE ")}${field_mark("separate")}${run("7")}${field_mark("end")}<w:del w:id=\"1\" w:author=\"a\"><w:r><w:delText> gone</w:delText></w:r></w:del><w:ins w:id=\"2\" w:author=\"a\">${run(" new")}</w:ins><w:r><w:rPr><w:vanish/></w:rPr><w:t>hidden</w:t></w:r><w:r><w:tab/><w:t>end</w:t><w:br/><w:sym w:font=\"Wingdings\" w:char=\"F0FC\"/></w:r></w:p>"
+    assert body_text(body)? == "Page 7 new\tend\n✔"
+}
+
+test "the smallest documents open" {
+    for declared in [" xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"", ""] {
+        let file = office_files.build_package([("word/document.xml", "<w:document$declared><w:body><w:p><w:r><w:t>Only text</w:t></w:r></w:p></w:body></w:document>")])?
+        let d = Docx.open(file.clone())?
+        assert text_in(d.body_blocks()) == "Only text"
+        assert d.sections().len() == 1
+        assert !d.is_edited()
+        assert d.save()? == file
+    }
+}
+
+fn failure(move file: Vec<u8>) -> str {
+    let opened = try { Docx.open(move file)? }
+    match move opened { .Ok(_) => "", .Err(e) => e.message }
+}
+
+test "files that are no Word documents say so" {
+    assert failure(b"hello".to_vec()) != ""
+    assert failure([]) != ""
+    assert failure(office_files.build_package([("xl/workbook.xml", "<workbook/>")])?) == "This is not a Word document: it has no word/document.xml."
+    assert failure(office_files.build_package([("word/document.xml", "<w:document/>")])?) == "This Word document has no body."
+    assert failure(office_files.build_package([("word/document.xml", "<w:document><w:body>")])?) != ""
+    assert failure(office_files.build_package([("word/document.xml", "")])?) != ""
+}
+
+/// Replaces a number in the text of a part, or takes out or repeats a tag, as often as `count` says.
+fn damage(text: str, count: u64, mut random: Random) -> str {
+    let values = ["-1", "0", "99999999999", "NaN", "", "1e30", "-2147483648", "65535", "inf", "9223372036854775807", "18446744073709551615", "1e999", "50%", "-0.0"]
+    let out = text.clone()
+    for _ in 0..count {
+        let quotes: Vec<u64> = []
+        let from: u64 = 0
+        loop {
+            let at = out.find_from("=\"", from) catch { NotFound { .. } => break }
+            quotes.push(at + 2)
+            from = at + 2
+        }
+        if quotes.is_empty() { return out }
+        let start = quotes[random.next(quotes.len())]
+        let end = out.find_from("\"", start) ?? start
+        if random.next(3) != 0 {
+            out = "${out[0..start]}${values[random.next(values.len())]}${out[end..out.len()]}"
+            continue
+        }
+        let tag: u64 = start
+        while tag > 0 && out.byte(tag) != '<' { tag -= 1 }
+        let close = std.num.min((out.find_from(">", end) ?? end) + 1, out.len())
+        out = if random.next(2) == 0 { "${out[0..tag]}${out[close..out.len()]}" } else { "${out[0..close]}${out[tag..close]}${out[close..out.len()]}" }
+    }
+    out
+}
+
+/// Reads everything that there is, and changes the document as an editor does.
+fn use_all(move file: Vec<u8>) {
+    let opened = try { Docx.open(file.clone())? }
+    let d = match move opened { .Ok(docx) => docx, .Err(_) => return }
+    let text = dump(file.clone())
+    assert !text.starts_with("error")
+    assert (d.save() ?? []) == file
+    let r = Reading.new()
+    r.update(mut d)
+    let body = d.body()
+    let first = d.package.trees[d.main].find(body, "t")
+    if first is .Some(t) { d.package.trees[d.main].set_text(t, "changed") }
+    d.name_new_paragraphs(d.main)
+    r.update(mut d)
+    assert content_text(r.content) == content_text(d.content())
+    let _ = d.has_macros()
+    let _ = d.save() ?? []
+}
+
+test "damaged files are read as far as they go" {
+    provide { std.sys.Host } {
+        let whole = office_files.Package.open(mixed_document()?, .Word)?
+        let names = ["word/document.xml", "word/styles.xml", "word/numbering.xml", "word/settings.xml", "word/theme/theme1.xml", "word/_rels/document.xml.rels", "word/footnotes.xml"]
+        let random = Random { state: 0x12345678 }
+        for name in names {
+            if !whole.has(name) { continue }
+            let text = whole.text(name)?
+            for _ in 0..20 {
+                let package = office_files.Package.open(whole.save()?, .Word)?
+                package.set(name, damage(text, 12, mut random))
+                use_all(package.save()?)
+            }
+        }
+    }
+}
+
+test "files without some of their parts are read" {
+    provide { std.sys.Host } {
+        let whole = office_files.Package.open(mixed_document()?, .Word)?
+        for name in whole.names() {
+            let package = office_files.Package.open(whole.save()?, .Word)?
+            package.remove(name)?
+            use_all(package.save()?)
+            package.set(name, "")
+            use_all(package.save()?)
+            package.set(name, "<a/>")
+            use_all(package.save()?)
+        }
+    }
+}
+
+test "files that are cut or have other bytes give an error or open" {
+    let file = document_with("<w:p>${run("text")}</w:p>", [("styles", "<w:style w:styleId=\"a\"/>")])?
+    for end in 0..file.len() { use_all(file.slice(0, end)) }
+    let random = Random { state: 77 }
+    for _ in 0..600 {
+        let copy = file.clone()
+        for _ in 0..=random.next(3) { copy[random.next(copy.len())] = random.next(256).to_u8() }
+        use_all(move copy)
+    }
+}
+
+test "tables in tables end somewhere" {
+    for depth in [30u64, 80, 5000] {
+        let start = ""
+        let end = ""
+        for _ in 0..depth {
+            start.push("<w:tbl><w:tr><w:tc>")
+            end.push("<w:p/></w:tc></w:tr></w:tbl>")
+        }
+        let file = document_with("$start<w:p>${run("deep")}</w:p>$end<w:p/>", [])?
+        // Some thousand are too many for the XML, and that is an error.
+        use_all(move file)
+    }
+}
+
+test "text boxes in text boxes end somewhere" {
+    for depth in [3u64, 40, 300] {
+        let start = ""
+        let end = ""
+        for _ in 0..depth {
+            start.push("<w:p><w:r><w:pict><v:rect style=\"width:10pt;height:10pt\"><v:textbox><w:txbxContent>")
+            end.push("</w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>")
+        }
+        use_all(document_with("$start<w:p>${run("deep")}</w:p>$end<w:p/>", [])?)
+    }
+}
+
+test "fields that never end and marks without a beginning" {
+    let begin = "${field_mark("begin")}${code("PAGE")}"
+    // The result begins only after its mark, so all of this belongs to the instruction, as in Word.
+    assert body_text("<w:p>$begin${run("a")}</w:p><w:p>${run("b")}</w:p>")? == "|"
+    assert body_text("<w:p>${field_mark("end")}${field_mark("separate")}${run("a")}</w:p>")? == "a"
+    let many = ""
+    for _ in 0..3000 { many.push(begin) }
+    use_all(document_with("<w:p>$many${run("a")}</w:p><w:p>${run("b")}</w:p>", [])?)
+    // The nesting of elements that wrap runs has an end too.
+    let start = ""
+    let end = ""
+    for _ in 0..400 {
+        start.push("<w:ins w:id=\"1\"><w:smartTag><w:hyperlink w:anchor=\"x\">")
+        end.push("</w:hyperlink></w:smartTag></w:ins>")
+    }
+    use_all(document_with("<w:p>$start${run("a")}$end</w:p>", [])?)
+}
+
+test "a field ends where its end is" {
+    let begin = "${field_mark("begin")}${code("PAGE")}${field_mark("separate")}"
+    let d = open_body("<w:p>$begin${run("a")}</w:p><w:p>${run("b")}${field_mark("end")}${run("c")}</w:p>")?
+    let blocks = d.body_blocks()
+    let fields: Vec<str> = []
+    for block in blocks { if block.para() is .Some(p) { for piece in p.pieces { fields.push("${p.text_of(piece)}=${p.field_of(piece) ?? "none"}") } } }
+    // Rust says that the last one is in the field too.
+    assert fields == ["a=PAGE", "b=PAGE", "c=none"]
+}
+
+test "styles that rest on each other in a circle" {
+    let styles = "<w:style w:type=\"paragraph\" w:styleId=\"a\"><w:basedOn w:val=\"b\"/><w:rPr><w:b/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"b\"><w:basedOn w:val=\"a\"/><w:rPr><w:i/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"c\"><w:basedOn w:val=\"c\"/><w:link w:val=\"c\"/></w:style><w:style w:type=\"table\" w:styleId=\"t\"><w:basedOn w:val=\"t\"/></w:style>"
+    let d = Docx.open(document_with("<w:p><w:pPr><w:pStyle w:val=\"a\"/></w:pPr>${run("x")}</w:p><w:tbl><w:tblPr><w:tblStyle w:val=\"t\"/></w:tblPr><w:tr><w:tc><w:p><w:pPr><w:pStyle w:val=\"c\"/></w:pPr></w:p></w:tc></w:tr></w:tbl>", [("styles", styles)])?)?
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[0].para() else { fail error("no paragraph") }
+    assert p.looks[0].bold == .Some(true) && p.looks[0].italic == .Some(true)
+    assert d.formats.styles.chain("a").len() == 2
+    // A long chain is not a circle, and has an end as well.
+    let long = ""
+    for i in 0..3000 { long.push("<w:style w:type=\"paragraph\" w:styleId=\"s$i\"><w:basedOn w:val=\"s${i + 1}\"/></w:style>") }
+    use_all(document_with("<w:p><w:pPr><w:pStyle w:val=\"s0\"/></w:pPr></w:p>", [("styles", long)])?)
+}
+
+fn item(id: str, level: str) -> str { "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"$level\"/><w:numId w:val=\"$id\"/></w:numPr></w:pPr>${run("x")}</w:p>" }
+
+test "lists that lead nowhere" {
+    let lists = "<w:abstractNum w:abstractNumId=\"1\"><w:numStyleLink w:val=\"A\"/><w:styleLink w:val=\"A\"/></w:abstractNum><w:abstractNum w:abstractNumId=\"2\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"3\"/><w:lvlText w:val=\"%1%2%9%0.\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"1\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"2\"/></w:num><w:num w:numId=\"3\"><w:abstractNumId w:val=\"99\"/></w:num>"
+    let d = Docx.open(document_with("${item("1", "0")}${item("2", "0")}${item("2", "8")}${item("2", "99999999999")}${item("3", "0")}${item("77", "0")}${item("-5", "-5")}", [("numbering", lists)])?)?
+    assert text_in(d.body_blocks()).split("|").len() == 7
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[1].para() else { fail error("no paragraph") }
+    assert p.text == "x"
+}
+
+/// The document, with macros in it.
+fn with_macros(kind: str) -> Docx fails { Error, office_files.Error } {
+    let d = Docx.open(document_with("<w:p>${run("x")}</w:p>", [("styles", "")])?)?
+    d.package.add_part("word/vbaProject.bin", "application/vnd.ms-office.vbaProject", b"macros")?
+    d.package.add_part("word/vbaData.xml", "application/vnd.ms-word.vbaData+xml", b"<a/>")?
+    d.package.add_part("word/customizations.xml", "application/vnd.ms-word.keyMapCustomizations+xml", b"<a/>")?
+    for name in ["vbaProject.bin", "customizations.xml"] {
+        let type_name = if name == "vbaProject.bin" { "vbaProject" } else { "keyMapCustomizations" }
+        let _ = d.package.add_relation("word/document.xml", "http://schemas.microsoft.com/office/2006/relationships/$type_name", .Part("word/$name"))?
+    }
+    let _ = d.package.add_relation("word/vbaProject.bin", "http://schemas.microsoft.com/office/2006/relationships/wordVbaData", .Part("word/vbaData.xml"))?
+    d.package.set_type("word/document.xml", "application/vnd.ms-word.$kind.main+xml")?
+    d
+}
+
+fn kind_failure(mut d: Docx, name: str) -> str {
+    let made = try { d.set_file_kind(name)? }
+    match made { .Ok(is_changed) => "$is_changed", .Err(e) => e.message }
+}
+
+test "macros come along or stay behind as the name says" {
+    let d = with_macros("document.macroEnabled")?
+    assert d.has_macros()
+    assert kind_failure(mut d, "New.docx") == "This document has macros. Use a name that ends in .docm."
+    assert kind_failure(mut d, "New.dotx") == "This document has macros. Use a name that ends in .docm."
+    assert kind_failure(mut d, "New.txt") == "Word documents end in .docx, .docm, .dotx, or .dotm."
+    assert kind_failure(mut d, "docx.") == "Word documents end in .docx, .docm, .dotx, or .dotm."
+    assert kind_failure(mut d, "") == "Word documents end in .docx, .docm, .dotx, or .dotm."
+    assert kind_failure(mut d, "New.DOCM") == "false"
+    let whole = d.save()?
+    assert fit_file_kind(whole.clone(), "New.docm")? == whole
+
+    // Without them it is a document like any other.
+    let plain = Docx.open(fit_file_kind(whole, "New.DOCX")?)?
+    assert !plain.has_macros()
+    assert kind_failure(mut plain, "New.docm") == "This document has no macros. Use a name that ends in .docx."
+    assert (plain.package.type_of("word/document.xml")? ?? "") == FILE_KINDS[0].content_type
+    for name in plain.package.names() { assert !name.contains("vba") && !name.contains("customizations") }
+    for part in ["[Content_Types].xml", "word/_rels/document.xml.rels"] {
+        assert !plain.package.text(part)?.contains("vba")
+        assert !plain.package.text(part)?.contains("customizations")
+    }
+    assert plain.package.has("word/styles.xml") && plain.related("styles").is_some()
+
+    let template = with_macros("template.macroEnabledTemplate")?
+    template.drop_macros()?
+    assert (template.package.type_of("word/document.xml")? ?? "") == FILE_KINDS[2].content_type
+    assert kind_failure(mut template, "a.docx") == "true"
+}
+
+/// The parts of a file by name, except for those that an edit is in.
+fn parts_of(file: Vec<u8>, except: str) -> Vec<(str, Vec<u8>)> fails { office_files.Error } {
+    let package = office_files.Package.open(file.clone(), .Word)?
+    let out: Vec<(str, Vec<u8>)> = []
+    for name in package.names() { if name != except { out.push(("$name", package.read(name)?)) } }
+    out
+}
+
+test "an edit changes only its part, and the names stay" {
+    provide { std.sys.Host } {
+        let file = mixed_document()?
+        let d = Docx.open(file.clone())?
+        let start = d.version()
+        let body = d.body()
+        let .Some(node) = d.package.trees[d.main].find(body, "p") else { fail error("no paragraph") }
+        let id = d.id_of(d.main, node)
+        let new = d.package.trees[d.main].fragment("<w:p w14:paraId=\"$id\"><w:r><w:t>new</w:t></w:r></w:p>")?
+        d.package.trees[d.main].insert_after(node, new)
+        assert d.id_of(d.main, new) == ""
+        d.name_new_paragraphs(d.main)
+        let new_id = d.id_of(d.main, new)
+        assert new_id.len() == 8 && new_id != id
+        assert d.find_paragraph(new_id) == .Some(At { tree: d.main, node: new })
+        assert d.find_paragraph(id) == .Some(At { tree: d.main, node })
+        assert d.is_edited()
+        let edited = d.version()
+
+        // Only names and ids that were missing or twice are new in the other parts.
+        let saved = d.save()?
+        let again = Docx.open(saved.clone())?
+        assert content_text(again.content()) == content_text(d.content())
+        assert again.find_paragraph(new_id).is_some() && again.find_paragraph(id).is_some()
+        let before = parts_of(file, "word/document.xml")?
+        let after = parts_of(saved, "word/document.xml")?
+        assert before.len() == after.len()
+        for i in 0..before.len() {
+            assert before[i].0 == after[i].0
+            if after[i].0.contains("notes") || after[i].0.contains("comments") || after[i].0.contains("er.xml") { continue }
+            assert before[i].1 == after[i].1
+        }
+
+        assert d.restore(start) && !d.is_edited() && d.save()? == file
+        assert d.find_paragraph(new_id).is_none()
+        assert d.restore(edited)
+        assert d.is_edited()
+        assert d.save()?.len() == again.save()?.len()
+        assert d.save()? == again.save()?
+        assert d.find_paragraph(new_id) == .Some(At { tree: d.main, node: new })
+        // After another edit there is no way back to what was undone.
+        assert d.restore(start)
+        d.package.trees[d.main].detach(node)
+        assert d.find_paragraph(id).is_none()
+        let other = d.version()
+        assert !d.restore(edited)
+        assert d.restore(start) && d.restore(other)
+    }
+}
+
+test "a part that comes later belongs to the document, and undo takes it out" {
+    let d = open_body("<w:p>${run("x")}</w:p>")?
+    let r = Reading.new()
+    r.update(mut d)
+    let start = d.version()
+    d.package.add_part("word/footnotes.xml", "application/xml", "<w:footnotes $NAMESPACES><w:footnote w:id=\"1\"><w:p>${run("note")}</w:p></w:footnote></w:footnotes>")?
+    let _ = d.package.add_relation("word/document.xml", "$RELS/footnotes", .Part("word/footnotes.xml"))?
+    let tree = d.load("word/footnotes.xml")?
+    assert d.related("footnotes") == .Some(tree) && d.trees().len() == 2
+    assert d.load("word/footnotes.xml")? == tree && d.trees().len() == 2
+    r.update(mut d)
+    let .Some(note) = r.content.footnotes.get("1") else { fail error("no note") }
+    assert text_in(note.blocks) == "note"
+    assert note.blocks[0].id().len() == 8
+    let end = d.version()
+    assert d.restore(start)
+    r.update(mut d)
+    assert d.related("footnotes").is_none() && r.content.footnotes.list.is_empty() && d.trees().len() == 1
+    assert d.restore(end)
+    r.update(mut d)
+    assert d.related("footnotes") == .Some(tree) && r.content.footnotes.list.len() == 1
+}
+
+test "a signed document takes no edit" {
+    let package = office_files.Package.open(document_with("<w:p>${run("x")}</w:p>", [])?, .Word)?
+    package.add_part("_xmlsignatures/sig1.xml", "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml", b"<a/>")?
+    let file = package.save()?
+    let d = Docx.open(file.clone())?
+    assert d.save()? == file
+    d.package.trees[d.main].detach(d.body_blocks()[0].node())
+    let saved = try { d.save()? }
+    assert (match saved { .Ok(_) => "", .Err(e) => e.message }).starts_with("This document is digitally signed")
+}
+
+test "changes with the same id get their own" {
+    let d = open_body("<w:p><w:ins w:id=\"4\">${run("a")}</w:ins><w:ins w:id=\"4\">${run("b")}</w:ins><w:del w:id=\"99999999999999999999\"/><w:ins>${run("c")}</w:ins></w:p>")?
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[0].para() else { fail error("no paragraph") }
+    let ids: Vec<str> = []
+    for c in p.changes { ids.push(c.id.clone()) }
+    assert ids == ["4", "5", "99999999999999999999", "6"]
+}
+
+test "one place has a limited number of comments" {
+    let marks = ""
+    for i in 0..2000 { marks.push("<w:commentRangeStart w:id=\"$i\"/>") }
+    let d = open_body("<w:p>$marks${run("x")}</w:p><w:p>${run("y")}</w:p>")?
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[1].para() else { fail error("no paragraph") }
+    assert p.comments.len() == 64
+}
+
+test "huge numbers in a table make no huge table" {
+    let cell = "<w:tc><w:tcPr><w:gridSpan w:val=\"99999999\"/><w:tcW w:w=\"99999999999999\" w:type=\"dxa\"/></w:tcPr><w:p/></w:tc>"
+    let row = "<w:tr><w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>"
+    for _ in 0..40 { row.push(cell) }
+    let d = open_body("<w:tbl><w:tblPr><w:tblW w:w=\"1e300%\" w:type=\"pct\"/></w:tblPr><w:tblGrid><w:gridCol w:w=\"-99999999999999999999\"/></w:tblGrid>$row</w:tr></w:tbl>")?
+    let blocks = d.body_blocks()
+    let .Some(t) = blocks[0].table() else { fail error("no table") }
+    assert t.rows.len() == 1 && t.rows[0].cells.len() == 40 && t.grid.len() <= 16384
+}
+
+fn shape_fill(fill: str) -> str fails { Error, office_files.Error } {
+    let d = open_body("<w:p><w:r><w:pict><v:rect style=\"width:10pt;height:10pt\" fillcolor=\"$fill\"/></w:pict></w:r></w:p>")?
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[0].para() else { return "no paragraph" }
+    match p.objects[0].shapes[0].fill { .Some(c) => color_hex(c), .None => "none" }
+}
+
+test "a color of an older drawing can have a name or a note" {
+    assert shape_fill("red")? == "FF0000"
+    assert shape_fill("#4472c4 [3204]")? == "4472C4"
+    assert shape_fill("#abc")? == "AABBCC"
+}
+
+test "links, and relations that are there twice" {
+    let link = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+    let file = office_files.build_package([
+        ("word/document.xml", "<w:document $NAMESPACES><w:body><w:p><w:hyperlink r:id=\"a\">${run("x")}</w:hyperlink><w:hyperlink r:id=\"b\">${run("y")}</w:hyperlink><w:hyperlink r:id=\"none\">${run("z")}</w:hyperlink></w:p></w:body></w:document>"),
+        ("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"a\" Type=\"$link\" Target=\"#place\"/><Relationship Id=\"b\" Type=\"$link\" Target=\"https://example.com/1\" TargetMode=\"External\"/><Relationship Id=\"b\" Type=\"$link\" Target=\"https://example.com/2\" TargetMode=\"External\"/></Relationships>"),
+    ])?
+    let blocks = Docx.open(file)?.body_blocks()
+    let .Some(p) = blocks[0].para() else { fail error("no paragraph") }
+    assert p.links == ["#place", "https://example.com/1"]
+    assert p.link_of(p.pieces[2]).is_none()
+}
+
+/// Shares are in thousandths here.
+test "a table is never less than nothing wide" {
+    for entry in [("-50%", "auto"), ("0", "auto"), ("50%", "500"), ("5000", "1000"), ("99999999", "10000")] {
+        let (raw, wanted) = entry
+        let d = open_body("<w:tbl><w:tblPr><w:tblW w:w=\"$raw\" w:type=\"pct\"/></w:tblPr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>")?
+        let blocks = d.body_blocks()
+        let .Some(t) = blocks[0].table() else { fail error("no table") }
+        let made = match t.width { .Auto => "auto", .Points(_) => "points", .Share(s) => num(s) }
+        assert "$raw $made" == "$raw $wanted"
+    }
+}

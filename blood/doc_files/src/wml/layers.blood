@@ -1,0 +1,190 @@
+/// How the formatting of styles, and of what uses them, adds up.
+///
+/// A document says at each place only what is other than the style there, so that a change of the style shows. The `beyond`
+/// functions find that from two complete formattings.
+namespace doc_files.wml
+
+/// Text has 12 points unless a file says something else.
+priv const USUAL_SIZE: i64 = 24
+
+fn keep<T: std.Clone>(mut own: Option<T>, under: Option<T>) { if own.is_none() { own = under.clone() } }
+
+/// Takes what `c` doesn't say from `under`.
+pub fn Chars.fill_from(mut c: Chars, under: Chars) {
+    keep(mut c.style, under.style)
+    keep(mut c.fonts.latin, under.fonts.latin)
+    keep(mut c.fonts.other, under.fonts.other)
+    keep(mut c.fonts.east_asia, under.fonts.east_asia)
+    keep(mut c.fonts.complex, under.fonts.complex)
+    keep(mut c.bold, under.bold)
+    keep(mut c.bold_complex, under.bold_complex)
+    keep(mut c.italic, under.italic)
+    keep(mut c.italic_complex, under.italic_complex)
+    keep(mut c.caps, under.caps)
+    keep(mut c.small_caps, under.small_caps)
+    keep(mut c.strike, under.strike)
+    keep(mut c.double_strike, under.double_strike)
+    keep(mut c.outline, under.outline)
+    keep(mut c.shadow, under.shadow)
+    keep(mut c.emboss, under.emboss)
+    keep(mut c.imprint, under.imprint)
+    keep(mut c.hidden, under.hidden)
+    keep(mut c.color, under.color)
+    keep(mut c.spacing, under.spacing)
+    keep(mut c.scale, under.scale)
+    keep(mut c.kern, under.kern)
+    keep(mut c.raised, under.raised)
+    keep(mut c.size, under.size)
+    keep(mut c.size_complex, under.size_complex)
+    keep(mut c.highlight, under.highlight)
+    keep(mut c.underline, under.underline)
+    keep(mut c.underline_color, under.underline_color)
+    keep(mut c.border, under.border)
+    keep(mut c.shade, under.shade)
+    keep(mut c.vertical, under.vertical)
+    keep(mut c.rtl, under.rtl)
+    keep(mut c.language, under.language)
+}
+
+/// Takes what `p` doesn't say from `under`. If it has tabs, they are all of its tabs.
+pub fn Para.fill_from(mut p: Para, under: Para) {
+    keep(mut p.style, under.style)
+    keep(mut p.keep_next, under.keep_next)
+    keep(mut p.keep_lines, under.keep_lines)
+    keep(mut p.page_break_before, under.page_break_before)
+    keep(mut p.frame, under.frame)
+    keep(mut p.widow_control, under.widow_control)
+    keep(mut p.list, under.list)
+    keep(mut p.no_line_numbers, under.no_line_numbers)
+    keep(mut p.borders.top, under.borders.top)
+    keep(mut p.borders.left, under.borders.left)
+    keep(mut p.borders.bottom, under.borders.bottom)
+    keep(mut p.borders.right, under.borders.right)
+    keep(mut p.borders.inside_h, under.borders.inside_h)
+    p.borders.inside_v = .None
+    keep(mut p.shade, under.shade)
+    if p.tabs.is_empty() { p.tabs = under.tabs.clone() }
+    keep(mut p.no_hyphens, under.no_hyphens)
+    keep(mut p.rtl, under.rtl)
+    keep(mut p.before, under.before)
+    keep(mut p.after, under.after)
+    keep(mut p.before_auto, under.before_auto)
+    keep(mut p.after_auto, under.after_auto)
+    keep(mut p.line, under.line)
+    keep(mut p.left, under.left)
+    keep(mut p.right, under.right)
+    keep(mut p.first, under.first)
+    keep(mut p.contextual, under.contextual)
+    keep(mut p.mirror, under.mirror)
+    keep(mut p.align, under.align)
+    keep(mut p.outline, under.outline)
+}
+
+/// A switch that both a paragraph style and a character style turn on is off.
+fn switch_beyond(own: Option<bool>, style: Option<bool>, run: Option<bool>) -> Option<bool> {
+    let is_on = own ?? false
+    if is_on == ((style ?? false) != (run ?? false)) { return .None }
+    .Some(is_on)
+}
+
+/// `own` if it is other than what is under it. `off` is what a value means that nobody says.
+fn value_beyond<T: std.Eq + std.Clone>(own: Option<T>, under: Option<T>, off: Option<T>) -> Option<T> {
+    let value = if own.is_some() { own.clone() } else { off.clone() }
+    let other = if under.is_some() { under.clone() } else { off.clone() }
+    if value == other { .None } else { value }
+}
+
+/// What `own` says that the styles under it don't: `style` is that of the paragraph and `run` that of the text.
+pub fn Chars.beyond(own: Chars, style: Chars, run: Option<view Chars>) -> Chars {
+    // A character style goes over that of the paragraph. Switches need both, as they cancel each other out.
+    let under = if run is .Some(r) { r.to_owned() } else { Chars {} }
+    let switches = under.clone()
+    under.fill_from(style)
+    Chars {
+        fonts: Fonts {
+            latin: value_beyond(own.fonts.latin, under.fonts.latin, .None),
+            other: value_beyond(own.fonts.other, under.fonts.other, .None),
+            east_asia: value_beyond(own.fonts.east_asia, under.fonts.east_asia, .None),
+            complex: value_beyond(own.fonts.complex, under.fonts.complex, .None),
+        },
+        bold: switch_beyond(own.bold, style.bold, switches.bold),
+        bold_complex: switch_beyond(own.bold_complex, style.bold_complex, switches.bold_complex),
+        italic: switch_beyond(own.italic, style.italic, switches.italic),
+        italic_complex: switch_beyond(own.italic_complex, style.italic_complex, switches.italic_complex),
+        caps: switch_beyond(own.caps, style.caps, switches.caps),
+        small_caps: switch_beyond(own.small_caps, style.small_caps, switches.small_caps),
+        strike: switch_beyond(own.strike, style.strike, switches.strike),
+        double_strike: value_beyond(own.double_strike, under.double_strike, .Some(false)),
+        outline: switch_beyond(own.outline, style.outline, switches.outline),
+        shadow: switch_beyond(own.shadow, style.shadow, switches.shadow),
+        emboss: switch_beyond(own.emboss, style.emboss, switches.emboss),
+        imprint: switch_beyond(own.imprint, style.imprint, switches.imprint),
+        hidden: switch_beyond(own.hidden, style.hidden, switches.hidden),
+        color: value_beyond(own.color, under.color, .Some(Paint.Auto)),
+        spacing: value_beyond(own.spacing, under.spacing, .Some(0)),
+        scale: value_beyond(own.scale, under.scale, .Some(100)),
+        kern: value_beyond(own.kern, under.kern, .Some(0)),
+        raised: value_beyond(own.raised, under.raised, .Some(0)),
+        size: value_beyond(own.size, under.size, .Some(USUAL_SIZE)),
+        size_complex: value_beyond(own.size_complex, under.size_complex, .None),
+        highlight: value_beyond(own.highlight, under.highlight, .Some("none")),
+        underline: value_beyond(own.underline, under.underline, .Some("none")),
+        underline_color: value_beyond(own.underline_color, under.underline_color, .None),
+        border: value_beyond(own.border, under.border, .Some(Border.none())),
+        shade: value_beyond(own.shade, under.shade, .Some(Shade.solid(.Auto))),
+        vertical: value_beyond(own.vertical, under.vertical, .Some("baseline")),
+        rtl: value_beyond(own.rtl, under.rtl, .Some(false)),
+        language: value_beyond(own.language, under.language, .None),
+    }
+}
+
+fn edge_beyond(own: Option<Border>, under: Option<Border>) -> Option<Border> { value_beyond(own, under, .Some(Border.none())) }
+
+/// What `own` says that its style doesn't.
+pub fn Para.beyond(own: Para, style: Para) -> Para {
+    let out = Para {
+        frame: own.frame.clone(),
+        borders: Edges {
+            top: edge_beyond(own.borders.top, style.borders.top),
+            left: edge_beyond(own.borders.left, style.borders.left),
+            bottom: edge_beyond(own.borders.bottom, style.borders.bottom),
+            right: edge_beyond(own.borders.right, style.borders.right),
+            inside_h: edge_beyond(own.borders.inside_h, style.borders.inside_h),
+        },
+        keep_next: value_beyond(own.keep_next, style.keep_next, .Some(false)),
+        keep_lines: value_beyond(own.keep_lines, style.keep_lines, .Some(false)),
+        page_break_before: value_beyond(own.page_break_before, style.page_break_before, .Some(false)),
+        widow_control: value_beyond(own.widow_control, style.widow_control, .None),
+        list: value_beyond(own.list, style.list, .Some(ListPlace { list: 0, level: 0 })),
+        no_line_numbers: value_beyond(own.no_line_numbers, style.no_line_numbers, .Some(false)),
+        shade: value_beyond(own.shade, style.shade, .Some(Shade.solid(.Auto))),
+        no_hyphens: value_beyond(own.no_hyphens, style.no_hyphens, .Some(false)),
+        rtl: value_beyond(own.rtl, style.rtl, .Some(false)),
+        before: value_beyond(own.before, style.before, .Some(0)),
+        after: value_beyond(own.after, style.after, .Some(0)),
+        before_auto: value_beyond(own.before_auto, style.before_auto, .Some(false)),
+        after_auto: value_beyond(own.after_auto, style.after_auto, .Some(false)),
+        line: value_beyond(own.line, style.line, .Some(LineHeight { value: 240, rule: "auto" })),
+        left: value_beyond(own.left, style.left, .Some(0)),
+        right: value_beyond(own.right, style.right, .Some(0)),
+        first: value_beyond(own.first, style.first, .Some(0)),
+        contextual: value_beyond(own.contextual, style.contextual, .Some(false)),
+        mirror: value_beyond(own.mirror, style.mirror, .Some(false)),
+        align: value_beyond(own.align, style.align, .Some("left")),
+        outline: value_beyond(own.outline, style.outline, .Some(9)),
+    }
+    if own.tabs != style.tabs {
+        out.tabs = own.tabs.clone()
+        let known: std.BTreeSet<i64> = std.BTreeSet.new()
+        for tab in own.tabs { let _ = known.insert(tab.position) }
+        for tab in style.tabs {
+            if !known.contains(tab.position) { out.tabs.push(Tab { position: tab.position, align: "clear", leader: "none" }) }
+        }
+    }
+    out
+}
+
+/// The formatting of text that nothing says more about.
+pub fn Chars.usual(font: Option<str>) -> Chars {
+    Chars { fonts: if font is .Some(name) { Fonts.all(name) } else { Fonts {} }, size: .Some(USUAL_SIZE) }
+}

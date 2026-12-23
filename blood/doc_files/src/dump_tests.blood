@@ -1,0 +1,402 @@
+/// Everything that is read from a document as lines of text. `blood_interop/doc_files.rs` writes the same in Rust.
+namespace doc_files
+
+struct Dump { out: str, depth: u64 }
+
+fn Dump.new() -> Dump { Dump { out: "", depth: 0 } }
+
+/// Thousandths, as Rust has numbers that are less exact.
+fn num(v: f64) -> str {
+    let n = (v * 1000.0).round().to_i64()
+    "$n"
+}
+
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// `Start` for `Position.Start`.
+fn short(name: str) -> str {
+    let at = name.find(".") ?? 0
+    name[at + 1..name.len()].clone()
+}
+
+fn bit(b: bool) -> str { if b { "1" } else { "0" } }
+
+fn color_text(c: drawing.Color) -> str {
+    let out = std.text.Builder.new()
+    for part in [c.r, c.g, c.b, c.a] { out.push_hex(part.to_u64(), 2, .Lower) }
+    out.finish()
+}
+
+fn ink_text(i: Ink) -> str { if i.color() is .Some(c) { color_text(c) } else { "none" } }
+
+fn border_text(b: Border) -> str { "${num(b.width)}/${color_text(b.color)}/${short("${b.style}")}/${num(b.space)}" }
+
+fn sides_text(s: Sides) -> str { "${num(s.top)},${num(s.left)},${num(s.bottom)},${num(s.right)}" }
+
+fn Dump.line(mut d: Dump, kind: str) {
+    if !d.out.is_empty() { d.out.push("\n") }
+    d.out.push(std.text.repeat("  ", d.depth))
+    d.out.push(kind)
+}
+
+fn Dump.put(mut d: Dump, name: str, value: str) {
+    d.out.push(" ")
+    d.out.push(name)
+    d.out.push("=")
+    d.out.push(value)
+}
+
+fn Dump.quote(mut d: Dump, name: str, value: Option<str>) { if value is .Some(v) { d.put(name, quoted(v)) } }
+
+fn Dump.number(mut d: Dump, name: str, value: Option<f64>) { if value is .Some(v) { d.put(name, num(v)) } }
+
+fn Dump.flag(mut d: Dump, name: str, value: Option<bool>) { if value is .Some(v) { d.put(name, bit(v)) } }
+
+fn Dump.on(mut d: Dump, name: str, value: bool) { if value { d.put(name, "1") } }
+
+fn Dump.ink(mut d: Dump, name: str, value: Option<Ink>) { if value is .Some(v) { d.put(name, ink_text(v)) } }
+
+fn Dump.color(mut d: Dump, name: str, value: Option<drawing.Color>) { if value is .Some(v) { d.put(name, color_text(v)) } }
+
+fn Dump.border(mut d: Dump, name: str, value: Option<Border>) { if value is .Some(v) { d.put(name, border_text(v)) } }
+
+fn Dump.justify(mut d: Dump, value: Option<Justify>) { if value is .Some(v) { d.put("jc", v.name()) } }
+
+fn Dump.borders(mut d: Dump, b: Borders) {
+    d.border("bt", b.top)
+    d.border("bl", b.left)
+    d.border("bb", b.bottom)
+    d.border("br", b.right)
+    d.border("bh", b.inside_h)
+    d.border("bv", b.inside_v)
+}
+
+fn Dump.run(mut d: Dump, r: RunProps) {
+    d.quote("style", r.style)
+    d.quote("font", r.font)
+    d.quote("ea", r.font_east_asia)
+    d.quote("cs", r.font_complex)
+    d.number("sz", r.size)
+    d.number("szcs", r.size_complex)
+    d.flag("b", r.bold)
+    d.flag("i", r.italic)
+    d.flag("caps", r.caps)
+    d.flag("small", r.small_caps)
+    d.flag("strike", r.strike)
+    d.flag("hidden", r.hidden)
+    d.flag("u", r.underline)
+    d.ink("color", r.color)
+    d.ink("hl", r.highlight)
+    d.ink("fill", r.fill)
+    if r.vert_align is .Some(v) { d.put("va", short("$v")) }
+    d.number("pos", r.position)
+    d.number("sp", r.spacing)
+    d.flag("kern", r.kern)
+    d.flag("rtl", r.rtl)
+}
+
+fn Dump.para_props(mut d: Dump, p: ParaProps) {
+    d.quote("style", p.style)
+    d.justify(p.justify)
+    d.number("left", p.left)
+    d.number("right", p.right)
+    d.number("first", p.first)
+    d.number("before", p.before)
+    d.number("after", p.after)
+    d.flag("beforeauto", p.before_auto)
+    d.flag("afterauto", p.after_auto)
+    if p.line is .Some(l) { d.put("line", "${num(l.value)}/${short("${l.rule}")}") }
+    d.flag("keepnext", p.keep_next)
+    d.flag("keeplines", p.keep_lines)
+    d.flag("breakbefore", p.page_break_before)
+    d.flag("widow", p.widow_control)
+    d.flag("contextual", p.contextual)
+    d.flag("bidi", p.bidi)
+    if p.num_id is .Some(v) { d.put("num", "$v") }
+    if p.num_level is .Some(v) { d.put("level", "$v") }
+    if p.outline is .Some(v) { d.put("outline", "$v") }
+    for t in p.tabs {
+        let align = if t.align is .Some(a) { short("$a") } else { "Clear" }
+        d.put("tab", "${num(t.position)}/$align/${t.leader ?? 0}")
+    }
+    d.border("top", p.top)
+    d.border("bottom", p.bottom)
+    d.border("leftb", p.left_border)
+    d.border("rightb", p.right_border)
+    d.border("between", p.between)
+    d.ink("fill", p.fill)
+}
+
+fn Dump.change(mut d: Dump, name: str, c: Change) {
+    let kind = if c.is_insertion { "ins" } else { "del" }
+    d.put(name, "$kind/${quoted(c.id)}/${quoted(c.author)}/${quoted(c.date)}")
+}
+
+fn Dump.blocks(mut d: Dump, blocks: Vec<Block>) {
+    for b in blocks {
+        if b.para() is .Some(p) { d.para(p) }
+        if b.table() is .Some(t) { d.table(t) }
+    }
+}
+
+fn Dump.para(mut d: Dump, p: Para) {
+    d.line("para")
+    d.put("id", p.id)
+    d.put("text", quoted(p.text))
+    d.para_props(p.props)
+    d.on("section", p.section is .Some(_))
+    if p.mark_change is .Some(c) { d.change("mark", c) }
+    for c in p.comments { d.put("comment", "${quoted(c.id)}/${c.start}/${c.end}") }
+    for b in p.bookmarks { d.put("bookmark", "${quoted(b.name)}/${b.at}") }
+    d.depth += 1
+    d.line("look")
+    d.run(p.mark())
+    if p.label is .Some(l) {
+        d.line("label")
+        d.put("text", quoted(l.text))
+        d.put("suffix", "${short("${l.suffix}")}")
+        d.justify(l.justify)
+        d.on("bullet", l.is_bullet)
+        d.run(l.run)
+    }
+    for piece in p.pieces { d.piece(p, piece) }
+    d.depth -= 1
+}
+
+fn Dump.piece(mut d: Dump, p: Para, piece: Piece) {
+    let kind = match piece.kind {
+        .Text => "text"
+        .Tab => "tab"
+        .Break => "break"
+        .Object(_) => "object"
+        .Footnote(_) => "footnote"
+        .Endnote(_) => "endnote"
+        .NoteMark => "notemark"
+        .Math(_) => "math"
+        .Field => "field"
+        .Deleted(_) => "deleted"
+    }
+    d.line(kind)
+    d.put("at", "${piece.start}/${piece.end}")
+    if p.detail_of(piece) is .Some(t) { d.put("detail", quoted(t)) }
+    if p.link_of(piece) is .Some(t) { d.put("link", quoted(t)) }
+    if p.field_of(piece) is .Some(t) { d.put("field", quoted(t)) }
+    if p.change_of(piece) is .Some(c) { d.change("change", c) }
+    d.run(p.look_of(piece))
+    if p.object_of(piece) is .Some(o) {
+        d.depth += 1
+        d.object(o)
+        d.depth -= 1
+    }
+}
+
+fn Dump.table(mut d: Dump, t: Table) {
+    d.line("table")
+    d.put("id", t.id)
+    d.quote("style", t.style)
+    for c in t.grid { d.put("col", num(c)) }
+    match t.width {
+        .Auto => {}
+        .Points(w) => d.put("points", num(w))
+        .Share(w) => d.put("share", num(w))
+    }
+    d.put("indent", num(t.indent))
+    d.justify(t.justify)
+    d.on("fixed", t.is_fixed)
+    d.on("rtl", t.is_rtl)
+    if t.float is .Some(a) { d.put("float", anchor_text(a)) }
+    d.depth += 1
+    for r in t.rows {
+        d.line("row")
+        if r.height is .Some(h) { d.put("height", "${num(h.points)}/${bit(h.is_exact)}") }
+        d.on("header", r.is_header)
+        d.on("cantsplit", r.cant_split)
+        if r.change is .Some(c) { d.change("change", c) }
+        d.depth += 1
+        for c in r.cells { d.cell(c) }
+        d.depth -= 1
+    }
+    d.depth -= 1
+}
+
+fn Dump.cell(mut d: Dump, c: Cell) {
+    d.line("cell")
+    d.put("at", "${c.column}/${c.span}/${c.rows}")
+    d.number("width", c.width)
+    d.put("margins", sides_text(c.margins))
+    d.borders(c.borders)
+    d.color("fill", c.fill)
+    d.put("align", "${short("${c.align}")}")
+    d.on("vertical", c.is_vertical)
+    d.depth += 1
+    d.blocks(c.blocks)
+    d.depth -= 1
+}
+
+fn position_text(p: Position) -> str { match p { .Offset(by) => num(by), _ => short("$p") } }
+
+fn anchor_text(a: Anchor) -> str {
+    let across = "${short("${a.horizontal.from}")}:${position_text(a.horizontal.at)}"
+    let down = "${short("${a.vertical.from}")}:${position_text(a.vertical.at)}"
+    "$across/$down/${short("${a.wrap}")}/${bit(a.is_behind)}/${sides_text(a.distance)}"
+}
+
+fn Dump.object(mut d: Dump, o: Object) {
+    d.line("drawing")
+    d.put("size", "${num(o.width)}/${num(o.height)}")
+    d.put("name", quoted(o.name))
+    d.put("alt", quoted(o.alt))
+    if o.anchor is .Some(a) { d.put("anchor", anchor_text(a)) }
+    d.depth += 1
+    for s in o.shapes {
+        d.line("shape")
+        d.put("area", "${num(s.area.x)},${num(s.area.y)},${num(s.area.w)},${num(s.area.h)}")
+        d.put("rot", num(s.rotation))
+        d.on("fliph", s.is_flipped_h)
+        d.on("flipv", s.is_flipped_v)
+        match s.kind {
+            .Picture(p) => {
+                d.put("picture", quoted(p.part ?? ""))
+                d.put("crop", sides_text(p.crop))
+            }
+            .Preset(name) => d.put("preset", quoted(name))
+            .Other(name) => d.put("other", quoted(name))
+        }
+        d.color("fill", s.fill)
+        if s.line is .Some(l) { d.put("line", "${color_text(l.color)}/${num(l.width)}") }
+        d.put("insets", sides_text(s.insets))
+        d.put("align", "${short("${s.text_align}")}")
+        d.depth += 1
+        d.blocks(s.text)
+        d.depth -= 1
+    }
+    d.depth -= 1
+}
+
+fn Dump.page_parts(mut d: Dump, name: str, parts: PageParts) {
+    if parts.default is .Some(p) { d.put(name, "default/${quoted(p)}") }
+    if parts.first is .Some(p) { d.put(name, "first/${quoted(p)}") }
+    if parts.even is .Some(p) { d.put(name, "even/${quoted(p)}") }
+}
+
+fn Dump.section(mut d: Dump, s: Section) {
+    d.line("section")
+    d.put("start", "${short("${s.start}")}")
+    d.put("size", "${num(s.width)}/${num(s.height)}")
+    d.put("margins", sides_text(s.margins))
+    d.put("header", num(s.header_distance))
+    d.put("footer", num(s.footer_distance))
+    for c in s.columns { d.put("col", "${num(c.width)}/${num(c.space)}") }
+    d.on("line", s.has_column_line)
+    d.on("title", s.has_title_page)
+    if s.first_number is .Some(n) { d.put("first", "$n") }
+    d.put("format", quoted(s.number_format))
+    d.on("centered", s.is_centered)
+    d.page_parts("head", s.headers)
+    d.page_parts("foot", s.footers)
+    d.borders(s.borders)
+    d.on("fromtext", s.is_border_from_text)
+}
+
+fn Dump.notes(mut d: Dump, kind: str, notes: Notes) {
+    let ids: Vec<str> = []
+    for n in notes.list { ids.push(n.id.clone()) }
+    ids.sort()
+    for id in ids {
+        let .Some(note) = notes.get(id) else { continue }
+        d.line(kind)
+        d.put("id", quoted(id))
+        d.depth += 1
+        d.blocks(note.blocks)
+        d.depth -= 1
+    }
+}
+
+fn Dump.table_format(mut d: Dump, f: TableFormat) {
+    d.borders(f.borders)
+    d.number("mt", f.margins.top)
+    d.number("ml", f.margins.left)
+    d.number("mb", f.margins.bottom)
+    d.number("mr", f.margins.right)
+    d.ink("fill", f.fill)
+    d.number("indent", f.indent)
+}
+
+fn Dump.formats(mut d: Dump, f: Formats) {
+    d.line("theme")
+    let colors = ["dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink", "text1", "background2", "hyperlink", "nothing"]
+    for name in colors { d.color(name, f.theme.named(name)) }
+    for name in ["minorHAnsi", "majorHAnsi", "minorEastAsia", "majorBidi"] { d.quote(name, f.theme.font(name)) }
+    d.line("settings")
+    let s = f.settings
+    d.on("evenodd", s.even_and_odd)
+    d.put("tab", num(s.default_tab))
+    d.on("addspacing", s.add_spacing)
+    d.on("track", s.track_changes)
+    d.on("guttertop", s.gutter_top)
+    d.on("atmargin", s.table_border_at_margin)
+    for style in f.styles.list { d.style(f, style.id) }
+}
+
+fn Dump.style(mut d: Dump, f: Formats, id: str) {
+    let .Some(style) = f.styles.get(id) else { return }
+    d.line("style")
+    d.put("id", quoted(id))
+    d.put("name", quoted(style.name))
+    d.put("kind", "${short("${style.kind}")}")
+    d.quote("next", style.next)
+    if f.styles.heading_level(id) is .Some(v) { d.put("heading", "$v") }
+    for at in f.styles.chain(id) { d.put("on", quoted(f.styles.list[at].id)) }
+    d.depth += 1
+    let resolved = f.paragraph(ParaProps { style: .Some(id.clone()) }, .None)
+    d.line("para")
+    d.para_props(resolved.para)
+    d.line("look")
+    d.run(resolved.run)
+    d.line("all")
+    d.table_format(f.styles.table_format(id))
+    let parts = ["wholeTable", "firstRow", "lastRow", "firstCol", "lastCol", "band1Horz", "band2Horz", "band1Vert", "band2Vert", "nwCell", "neCell", "swCell", "seCell"]
+    for part in parts {
+        if f.styles.table_part(id, part) is .Some(found) {
+            d.line(part)
+            d.para_props(found.para)
+            d.run(found.run)
+            d.borders(found.borders)
+            d.ink("fill", found.fill)
+        }
+    }
+    d.depth -= 1
+}
+
+/// What [[Docx.content]] gives, or a [[Reading]].
+fn content_text(c: Content) -> str {
+    let d = Dump.new()
+    d.blocks(c.blocks)
+    d.notes("footnote", c.footnotes)
+    d.notes("endnote", c.endnotes)
+    d.out
+}
+
+/// All of a document, or why it can't be opened.
+fn dump(move bytes: Vec<u8>) -> str {
+    let opened = try { Docx.open(move bytes)? }
+    let docx = match move opened {
+        .Ok(d) => d
+        .Err(e) => return "error: ${e.message}"
+    }
+    let d = Dump.new()
+    d.formats(docx.formats)
+    d.out.push("\n")
+    d.out.push(content_text(docx.content()))
+    d.notes("comment", docx.notes("comments"))
+    for s in docx.sections() { d.section(s) }
+    let names: Vec<str> = []
+    for tree in docx.trees() { if docx.part_of(tree).contains("header") { names.push(docx.part_of(tree)) } }
+    names.sort()
+    for name in names {
+        d.line("part")
+        d.put("name", quoted(name))
+        if docx.tree_of(name) is .Some(tree) { d.blocks(docx.part_blocks(tree)) }
+    }
+    d.out
+}

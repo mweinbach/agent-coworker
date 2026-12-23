@@ -1,0 +1,100 @@
+namespace doc_files
+
+// Reading single paragraphs of a big table, or of another element of the body with many blocks.
+
+/// More changed paragraphs in one element are read with all of it.
+priv const MAX_INSIDE: u64 = 16
+
+/// A cell on the way to a paragraph: the table is a block, and these are the places.
+@derive(Copy)
+struct Step { block: u64, row: u64, cell: u64 }
+
+/// Where a paragraph is: the cells that it is in, from the outermost, and its place among the blocks of the last one.
+struct Route { steps: Vec<Step>, block: u64 }
+
+/// Finds a paragraph among blocks. `path` has the elements around it from the outermost, and it.
+fn find_route(blocks: Vec<Block>, from: u64, to: u64, path: Vec<office_files.NodeId>, move steps: Vec<Step>) -> Option<Route> {
+    for i in from..to {
+        if !path.contains(blocks[i].node()) { continue }
+        let .Some(table) = blocks[i].table() else { return .Some(Route { steps, block: i }) }
+        for r in 0..table.rows.len() {
+            if !path.contains(table.rows[r].node) { continue }
+            let cells: view Vec<Cell> = table.rows[r].cells
+            for c in 0..cells.len() {
+                if !path.contains(cells[c].node) { continue }
+                steps.push(Step { block: i, row: r, cell: c })
+                return find_route(cells[c].blocks, 0, cells[c].blocks.len(), path, steps)
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// What the style of its table says about the text in a cell. Nothing for text that is in no table.
+fn text_around(src: Source, blocks: Vec<Block>, steps: Vec<Step>, at: u64) -> Option<CellText> {
+    if at >= steps.len() { return .None }
+    let step = steps[at]
+    let .Some(table) = blocks[step.block].table() else { return .None }
+    let cell: view Cell = table.rows[step.row].cells[step.cell]
+    if at + 1 < steps.len() { return text_around(src, cell.blocks, steps, at + 1) }
+    let style = TableStyle.read(src.formats, table.style, TableLook.of(src.x, table.node))
+    let place = CellPlace { row: step.row, rows: table.rows.len(), column: cell.column, span: cell.span, columns: table.columns }
+    let known = style.text_place(style.key_of(place))
+    .Some(style.known[known].text.clone())
+}
+
+/// The paragraph that a route leads to.
+fn has_same_place(blocks: Vec<Block>, route: Route, at: u64, para: Para) -> bool {
+    if at < route.steps.len() {
+        let step = route.steps[at]
+        let .Some(table) = blocks[step.block].table() else { return false }
+        return has_same_place(table.rows[step.row].cells[step.cell].blocks, route, at + 1, para)
+    }
+    // The number of an item is worked out with all others, and a table has the name of its first paragraph.
+    let .Some(old) = blocks[route.block].para() else { return false }
+    (old.props.num_id ?? 0) == 0 && old.id == para.id
+}
+
+/// Puts a paragraph where a route leads. The tables around it get new stamps, as they have something new in them.
+fn put_para(mut blocks: Vec<Block>, route: Route, at: u64, move para: Para, mut state: State) {
+    if at == route.steps.len() {
+        blocks[route.block] = Block.of_para(para)
+        return
+    }
+    let step = route.steps[at]
+    blocks[step.block].tables[0].stamp = state.next_stamp()
+    put_para(mut blocks[step.block].tables[0].rows[step.row].cells[step.cell].blocks, route, at + 1, para, mut state)
+}
+
+/// Reads only the paragraphs that changed in an element of the body. False, when all of it has to be read.
+fn Reading.read_inside(mut r: Reading, src: Source, place: u64, stale: Stale, mut state: State) -> bool {
+    let .Some(child) = stale.nodes.get_view(r.children[place].node.index()) else { return false }
+    let is_apart = r.children[place].is_apart && r.children[place].after == 0 && r.open_before(place) == 0
+    if child.is_whole || !is_apart { return false }
+    for node in child.paras {
+        let path: Vec<office_files.NodeId> = [node]
+        let at = node
+        while at != r.children[place].node {
+            at = src.x.parent(at) ?? r.children[place].node
+            path.push(at)
+        }
+        let .Some(route) = find_route(r.content.blocks, r.children[place].first, r.end_of(place), path, []) else { return false }
+        let texts: Vec<CellText> = []
+        if text_around(src, r.content.blocks, route.steps, 0) is .Some(text) { texts.push(text) }
+        state.open = Open.new()
+        state.asked = std.BTreeSet.new()
+        state.known = []
+        state.next_known = 0
+        state.depth = route.steps.len()
+        let para = state.para(src, node, texts.get_view(0))
+        state.depth = 0
+        let is_same = state.open.is_empty() && state.numbers.is_empty() && has_same_place(r.content.blocks, route, 0, para)
+        state.numbers = []
+        if !is_same { return false }
+        for id in state.asked.to_vec_cloned() { if !r.children[place].relations.contains(id) { r.children[place].relations.push("$id") } }
+        put_para(mut r.content.blocks, route, 0, para, mut state)
+    }
+    r.read_count += 1
+    true
+}

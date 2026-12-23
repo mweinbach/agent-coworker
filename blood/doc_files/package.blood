@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "code_pages" }
         Dep { name: "drawing" }
+        Dep { name: "drawing_raster" }
         Dep { name: "office_files" }
     ]
     test_caps: [.Fs]

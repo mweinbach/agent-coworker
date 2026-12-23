@@ -1,0 +1,43 @@
+/// Writes a new Word document from plain structures.
+///
+/// The readers of `.doc`, `.rtf` and `.odt` fill it in: text goes to a [[Story]], and what the stories give goes to
+/// [[Parts.build]]. Lengths are in twips, 1,440 to the inch, unless something else is said. Names such as `single` or
+/// `center` are those of the format.
+namespace doc_files.wml
+
+/// The longest length that Word takes, 22 inches.
+priv const MAX_TWIPS: i64 = 31680
+
+fn length(twips: i64) -> i64 { std.num.clamp(twips, -MAX_TWIPS, MAX_TWIPS) }
+
+fn escaped(text: str) -> str { office_files.escape_attribute(text, .Word) }
+
+fn between(n: i64, low: i64, high: i64) -> i64 { std.num.clamp(n, low, high) }
+
+/// ` name="value"`. All that is not a number goes through here, so that nothing from a file can add elements.
+fn attribute(mut out: str, name: str, value: str) {
+    out.push(" ")
+    out.push(name)
+    out.push("=\"")
+    out.push(escaped(value))
+    out.push("\"")
+}
+
+fn number(mut out: str, name: str, value: i64) { out.push(" $name=\"$value\"") }
+
+/// `<w:tag/>`, or `<w:tag w:val="0"/>` for what is off.
+fn switch(mut out: str, tag: str, value: Option<bool>) {
+    let .Some(is_on) = value else { return }
+    out.push(if is_on { "<w:$tag/>" } else { "<w:$tag w:val=\"0\"/>" })
+}
+
+/// `<w:tag w:val="value"/>`.
+fn text_value(mut out: str, tag: str, value: Option<str>) {
+    let .Some(text) = value else { return }
+    out.push("<w:")
+    out.push(tag)
+    attribute(mut out, "w:val", text)
+    out.push("/>")
+}
+
+fn number_value(mut out: str, tag: str, value: Option<i64>) { if value is .Some(n) { out.push("<w:$tag w:val=\"$n\"/>") } }

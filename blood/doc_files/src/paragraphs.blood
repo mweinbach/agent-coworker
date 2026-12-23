@@ -1,0 +1,408 @@
+namespace doc_files
+
+/// Reads what is in a paragraph, or in an element inside of it.
+fn State.inline(mut r: State, src: Source, mut d: Draft, parent: office_files.NodeId, context: Context, depth: u64) {
+    if depth > MAX_INLINE { return }
+    let next = src.x.first_element(parent)
+    while next is .Some(node) {
+        next = src.x.next_element(node)
+        let inner = context
+        match src.x.tag(node) {
+            "r" => {
+                r.run(src, mut d, node, context, 0)
+                continue
+            }
+            "sdt" => {
+                if src.x.child(node, "sdtContent") is .Some(content) { r.inline(src, mut d, content, context, depth + 1) }
+                continue
+            }
+            "hyperlink" => {
+                let link = r.hyperlink(src, node)
+                inner.link = if link is .Some(l) { .Some(place_in(mut d.para.links, l)) } else { .None }
+            }
+            "ins" | "moveTo" => inner.change = .Some(d.add_change(change_at(src.x, node, true)))
+            "del" | "moveFrom" => inner.change = .Some(d.add_change(change_at(src.x, node, false)))
+            "fldSimple" => {
+                let code = src.x.attr(node, "instr") ?? ""
+                if field_link(code) is .Some(link) { inner.link = .Some(place_in(mut d.para.links, link)) }
+                inner.field = .Some(place_in(mut d.para.fields, spaced(code)))
+                inner.fields_before = r.open.fields.len()
+            }
+            "smartTag" | "customXml" | "dir" | "bdo" => {}
+            "m:oMath" | "m:oMathPara" => {
+                let text = math_text(src.x, node, 0)
+                let look = r.plain_look(src, mut d)
+                d.para.details.push(text)
+                let kind = PieceKind.Math(last_place(d.para.details.len()))
+                r.push(mut d, context, look, Origin { run: node, node }, kind, OBJECT)
+                continue
+            }
+            "commentRangeStart" => {
+                if src.x.attr(node, "id") is .Some(id) {
+                    r.start_comment(id)
+                    let at = d.para.text.len()
+                    if d.comments.len() < MAX_COMMENTS { d.comments.push(Span { id, start: at, end: at }) }
+                }
+                continue
+            }
+            "commentRangeEnd" => {
+                if src.x.attr(node, "id") is .Some(id) {
+                    r.end_comment(id)
+                    d.end_comment(id)
+                }
+                continue
+            }
+            "bookmarkStart" => {
+                if src.x.attr(node, "name") is .Some(name) { d.para.bookmarks.push(Bookmark { name, at: d.para.text.len() }) }
+                continue
+            }
+            _ => continue
+        }
+        let before = d.para.pieces.len()
+        r.inline(src, mut d, node, inner, depth + 1)
+        if d.para.pieces.len() == before && src.x.is(node, "fldSimple") {
+            let look = r.plain_look(src, mut d)
+            r.push(mut d, inner, look, Origin { run: node, node }, .Field, "")
+        }
+    }
+}
+
+fn Draft.add_change(mut d: Draft, move change: Change) -> u32 {
+    d.para.changes.push(change)
+    last_place(d.para.changes.len())
+}
+
+fn Draft.end_comment(mut d: Draft, id: str) {
+    for i in 0..d.comments.len() {
+        if d.comments[i].id != id { continue }
+        let span = d.comments.remove(i) catch { NotFound { .. } => return }
+        span.end = d.para.text.len()
+        d.para.comments.push(span)
+        return
+    }
+}
+
+/// The place of a text at the end of a list, where it goes unless it is there already.
+/// The place of what was put last into a list. No file has so much that this is too small.
+fn last_place(count: u64) -> u32 { (count - 1).to_u32() }
+
+fn place_in(mut list: Vec<str>, text: str) -> u32 {
+    if list.is_empty() || list[list.len() - 1] != text { list.push("$text") }
+    last_place(list.len())
+}
+
+/// The place of a look among those of the paragraph. Only the last ones are compared.
+fn Draft.look_place(mut d: Draft, move look: RunProps) -> u32 {
+    let count = d.para.looks.len()
+    let from = if count > 8 { count - 8 } else { 0 }
+    for back in from..count {
+        let at = count - 1 - (back - from)
+        if d.para.looks[at] == look { return at.to_u32() }
+    }
+    d.para.looks.push(look)
+    count.to_u32()
+}
+
+/// The look of text without formatting of its own.
+fn State.plain_look(mut r: State, src: Source, mut d: Draft) -> u32 {
+    if d.plain is .Some(at) { return at }
+    let look = src.formats.run(RunProps {}, d.base)
+    let at = d.look_place(look)
+    d.plain = .Some(at)
+    at
+}
+
+/// Where a `w:hyperlink` goes.
+fn State.hyperlink(mut r: State, src: Source, node: office_files.NodeId) -> Option<str> {
+    let target: Option<str> = .None
+    if src.x.attr(node, "id") is .Some(id) {
+        if r.relation(src, id) is .Some(relation) { target = .Some(if relation.path == "" { relation.target } else { relation.path }) }
+    }
+    let .Some(anchor) = src.x.attr(node, "anchor") else { return target }
+    .Some("${target ?? ""}#$anchor")
+}
+
+/// A text with one space between its words.
+fn spaced(code: str) -> str { std.text.join(std.text.split_whitespace(code), " ") }
+
+/// The address of a `HYPERLINK` field.
+fn field_link(code: str) -> Option<str> {
+    let trimmed = code.trim()
+    if !trimmed.starts_with("HYPERLINK") { return .None }
+    let words: Vec<str> = []
+    let word = std.text.Builder.new()
+    let is_quoted = false
+    for c in trimmed[9..trimmed.len()].chars() {
+        if c == '"' {
+            if is_quoted { words.push(std.mem.replace(mut word, std.text.Builder.new()).finish()) }
+            is_quoted = !is_quoted
+        } else if !is_quoted && std.text.is_whitespace(c) {
+            if word.len() > 0 { words.push(std.mem.replace(mut word, std.text.Builder.new()).finish()) }
+        } else {
+            word.push_str(std.text.from_scalar(c))
+        }
+    }
+    if word.len() > 0 { words.push(word.finish()) }
+    for i in 0..words.len() { if words[i] == "\\l" { return if i + 1 < words.len() { .Some("#${words[i + 1]}") } else { .None } } }
+    for w in words { if !w.starts_with("\\") { return .Some("$w") } }
+    .None
+}
+
+/// Whether what comes now is the code of a field, which nobody sees.
+fn State.is_in_code(r: State) -> bool {
+    for f in r.open.fields { if !f.is_shown { return true } }
+    false
+}
+
+/// The code of the innermost open field, and the link of the innermost one that has a link.
+fn State.shown_field(r: State, mut d: Draft) -> ShownField {
+    if d.shown is .Some(known) { return known }
+    let count = r.open.fields.len()
+    let shown = ShownField { field: place_in(mut d.para.fields, spaced(r.open.fields[count - 1].code)), link: .None }
+    for i in 0..count {
+        if field_link(r.open.fields[count - 1 - i].code) is .Some(link) {
+            shown.link = .Some(place_in(mut d.para.links, link))
+            break
+        }
+    }
+    d.shown = .Some(shown)
+    shown
+}
+
+fn State.push(mut r: State, mut d: Draft, context: Context, look: u32, origin: Origin, kind: PieceKind, text: str,
+) {
+    if r.is_in_code() { return }
+    let link = context.link
+    let field = context.field
+    if !r.open.fields.is_empty() {
+        let shown = r.shown_field(mut d)
+        if field.is_none() || r.open.fields.len() > context.fields_before { field = .Some(shown.field) }
+        if shown.link.is_some() { link = shown.link }
+    }
+    d.add_piece(Piece { start: 0, end: 0, run: origin.run, node: origin.node, kind, look, link, field, change: context.change }, text)
+}
+
+/// Adds a piece at the end, with what it has in the text.
+fn Draft.add_piece(mut d: Draft, move piece: Piece, text: str) {
+    let start = d.para.text.len()
+    let is_deleted = if piece.change is .Some(at) { !d.para.changes[at].is_insertion } else { false }
+    if is_deleted {
+        d.para.details.push("$text")
+        piece.kind = .Deleted(last_place(d.para.details.len()))
+    } else {
+        if d.para.looks[piece.look.to_u64()].hidden == .Some(true) { return }
+        d.para.text.push(text)
+    }
+    piece.start = start
+    piece.end = d.para.text.len()
+    d.para.pieces.push(piece)
+}
+
+fn State.run(mut r: State, src: Source, mut d: Draft, run: office_files.NodeId, context: Context, depth: u64) {
+    let look = if src.x.child(run, "rPr") is .Some(rpr) {
+        d.look_place(src.formats.run(RunProps.read(src.x, rpr, src.formats.theme), d.base))
+    } else {
+        r.plain_look(src, mut d)
+    }
+    r.run_children(src, mut d, run, RunState { run, look, context, depth })
+}
+
+@derive(Copy)
+struct RunState { run: office_files.NodeId, look: u32, context: Context, depth: u64 }
+
+fn State.run_children(mut r: State, src: Source, mut d: Draft, parent: office_files.NodeId, s: RunState) {
+    let next = src.x.first_element(parent)
+    while next is .Some(node) {
+        next = src.x.next_element(node)
+        let from = Origin { run: s.run, node }
+        match src.x.tag(node) {
+            "rPr" => {}
+            "t" | "delText" => {
+                let text = shown_text(src.x, node)
+                if has_private(text) { text = in_any_font(text, d.para.looks[s.look.to_u64()].font ?? "") }
+                r.push(mut d, s.context, s.look, from, .Text, text)
+            }
+            "tab" | "ptab" => r.push(mut d, s.context, s.look, from, .Tab, "\t")
+            "br" => {
+                let text = match src.x.attr(node, "type") ?? "" {
+                    "page" => PAGE_BREAK
+                    "column" => COLUMN_BREAK
+                    _ => "\n"
+                }
+                r.push(mut d, s.context, s.look, from, .Break, text)
+            }
+            "cr" => r.push(mut d, s.context, s.look, from, .Break, "\n")
+            "noBreakHyphen" => r.push(mut d, s.context, s.look, from, .Text, "\u{2011}")
+            "softHyphen" => r.push(mut d, s.context, s.look, from, .Text, "\u{ad}")
+            "sym" => {
+                let code = hex_of(src.x.attr(node, "char") ?? "") ?? std.u64.MAX
+                if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { continue }
+                let shown = symbol_char(src.x.attr(node, "font") ?? "", code.to_u32())
+                r.push(mut d, s.context, s.look, from, .Text, std.text.from_scalar(shown))
+            }
+            "footnoteReference" => {
+                d.para.details.push(src.x.attr(node, "id") ?? "")
+                r.push(mut d, s.context, s.look, from, .Footnote(last_place(d.para.details.len())), OBJECT)
+            }
+            "endnoteReference" => {
+                d.para.details.push(src.x.attr(node, "id") ?? "")
+                r.push(mut d, s.context, s.look, from, .Endnote(last_place(d.para.details.len())), OBJECT)
+            }
+            "footnoteRef" | "endnoteRef" => r.push(mut d, s.context, s.look, from, .NoteMark, OBJECT)
+            "drawing" | "pict" | "object" => {
+                if r.object(src, node) is .Some(object) {
+                    d.para.objects.push(object)
+                    r.push(mut d, s.context, s.look, from, .Object(last_place(d.para.objects.len())), OBJECT)
+                }
+            }
+            "fldChar" => r.field_mark(src, mut d, node, s)
+            "instrText" => {
+                let count = r.open.fields.len()
+                if count == 0 || r.open.fields[count - 1].is_shown || r.open.fields[count - 1].code.len() >= MAX_CODE { continue }
+                r.open.fields[count - 1].code.push(src.x.text(node))
+                d.shown = .None
+            }
+            "mc:AlternateContent" => {
+                if s.depth >= 4 { continue }
+                if pick_branch(src.x, node) is .Some(branch) {
+                    let inner = s
+                    inner.depth += 1
+                    r.run_children(src, mut d, branch, inner)
+                }
+            }
+            "ruby" => r.ruby(src, mut d, node, s)
+            _ => {}
+        }
+    }
+}
+
+/// Text with small text above it. Only the text itself is read.
+fn State.ruby(mut r: State, src: Source, mut d: Draft, node: office_files.NodeId, s: RunState) {
+    if s.depth >= MAX_INLINE { return }
+    let base = d.para.looks[s.look.to_u64()].clone()
+    let (own_base, own_plain) = (std.mem.replace(mut d.base, base), std.mem.replace(mut d.plain, .None))
+    for text in src.x.all(node, "rubyBase") {
+        for run in src.x.all(text, "r") { r.run(src, mut d, run, s.context, s.depth + 1) }
+    }
+    d.base = own_base
+    d.plain = own_plain
+}
+
+/// The start of a field, the end of its code, or its end.
+fn State.field_mark(mut r: State, src: Source, mut d: Draft, node: office_files.NodeId, s: RunState) {
+    let count = r.open.fields.len()
+    match src.x.attr(node, "fldCharType") ?? "" {
+        "begin" => {
+            if count >= MAX_FIELDS { return }
+            r.open.fields.push(Field { code: "", is_shown: false, pieces: .Some(d.para.pieces.len()) })
+        }
+        "separate" => {
+            if count == 0 { return }
+            r.open.fields[count - 1].is_shown = true
+        }
+        "end" => {
+            if count == 0 { return }
+            let shown = r.shown_field(mut d)
+            let field = r.open.fields.pop() catch { NotFound { .. } => return }
+            d.shown = .None
+            if field.pieces != .Some(d.para.pieces.len()) || r.is_in_code() { return }
+            let link = if shown.link.is_some() { shown.link } else { s.context.link }
+            d.add_piece(
+                Piece {
+                    start: 0, end: 0, run: s.run, node, kind: .Field, look: s.look, link, field: .Some(shown.field),
+                    change: s.context.change,
+                },
+                "",
+            )
+        }
+        _ => return
+    }
+    d.shown = .None
+}
+
+/// The text of a `w:t`. Spaces at its ends only count when it says so.
+fn shown_text(x: office_files.Xml, node: office_files.NodeId) -> str {
+    let raw = x.text(node)
+    let has_breaks = false
+    for i in 0..raw.len() { if raw.byte(i) < 32 { has_breaks = true } }
+    if has_breaks { raw = raw.replace("\n", " ").replace("\r", " ").replace("\t", " ") }
+    if x.attr_is(node, "xml:space", "preserve") { return raw }
+    let (from, to): (u64, u64) = (0, raw.len())
+    while from < to && raw.byte(from) == ' ' { from += 1 }
+    while to > from && raw.byte(to - 1) == ' ' { to -= 1 }
+    if to - from == raw.len() { return raw }
+    "${raw[from..to]}"
+}
+
+/// The branch of a `mc:AlternateContent` whose content is read.
+fn pick_branch(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    for choice in x.all(node, "mc:Choice") {
+        let .Some(needs) = x.attr(choice, "Requires") else { continue }
+        let is_known = true
+        for word in std.text.split_whitespace(needs) {
+            match word {
+                "wps" | "wpg" | "w14" | "w15" | "wp14" | "a14" => {}
+                _ => is_known = false
+            }
+        }
+        if is_known { return .Some(choice) }
+    }
+    either_child(x, node, "mc:Fallback", "mc:Choice")
+}
+
+/// Fractions in fractions that are deeper than this are left out.
+priv const MAX_MATH: u64 = 40
+
+/// An equation as text in one line.
+fn math_text(x: office_files.Xml, node: office_files.NodeId, depth: u64) -> str {
+    if depth > MAX_MATH { return "" }
+    match x.tag(node) {
+        "m:t" => x.text(node)
+        "m:f" => "${math_group(x, node, "m:num", depth)}/${math_group(x, node, "m:den", depth)}"
+        "m:sSup" => "${math_part(x, node, "m:e", depth)}^${math_group(x, node, "m:sup", depth)}"
+        "m:sSub" => "${math_part(x, node, "m:e", depth)}_${math_group(x, node, "m:sub", depth)}"
+        "m:sSubSup" => {
+            let ends = "${math_group(x, node, "m:sub", depth)}^${math_group(x, node, "m:sup", depth)}"
+            "${math_part(x, node, "m:e", depth)}_$ends"
+        }
+        "m:rad" => "${math_part(x, node, "m:deg", depth)}\u{221a}${math_group(x, node, "m:e", depth)}"
+        "m:d" => {
+            let parts: Vec<str> = []
+            for part in x.all(node, "m:e") { parts.push(math_text(x, part, depth + 1)) }
+            "(${std.text.join(parts, ", ")})"
+        }
+        "m:nary" => {
+            let sign = "\u{222b}"
+            if x.path(node, ["m:naryPr", "m:chr"]) is .Some(chr) { if x.attr(chr, "val") is .Some(own) { sign = own } }
+            let from = math_group(x, node, "m:sub", depth)
+            let to = math_group(x, node, "m:sup", depth)
+            if from != "" { sign.push("_$from") }
+            if to != "" { sign.push("^$to") }
+            "$sign ${math_part(x, node, "m:e", depth)}"
+        }
+        _ => {
+            let out = ""
+            let next = x.first_element(node)
+            while next is .Some(inner) {
+                out.push(math_text(x, inner, depth + 1))
+                next = x.next_element(inner)
+            }
+            out
+        }
+    }
+}
+
+fn math_part(x: office_files.Xml, node: office_files.NodeId, tag: str, depth: u64) -> str {
+    match x.child(node, tag) { .Some(part) => math_text(x, part, depth + 1), .None => "" }
+}
+
+/// A part of an equation, in brackets when it has more than one character.
+fn math_group(x: office_files.Xml, node: office_files.NodeId, tag: str, depth: u64) -> str {
+    let text = math_part(x, node, tag, depth)
+    let count: u64 = 0
+    for _ in text.chars() {
+        count += 1
+        if count > 1 { return "($text)" }
+    }
+    text
+}

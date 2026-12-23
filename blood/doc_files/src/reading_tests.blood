@@ -1,0 +1,293 @@
+/// A document that is read again only where it changed says the same as one that is read from the start.
+namespace doc_files
+
+@derive(Copy)
+struct Random { state: u32 }
+
+@overflow(wrap)
+fn Random.next(mut r: Random, below: u64) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 17
+    r.state ^= r.state << 5
+    if below == 0 { 0 } else { r.state.to_u64() % below }
+}
+
+/// A document with everything that the documents of the comparison have, one after another.
+fn mixed_document() -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, office_files.Error } {
+    let all = office_fixtures.json("${INTEROP}documents.json")?
+    let documents = all.get("documents")?
+    let body = ""
+    let start = ""
+    for i in 0..documents.len() {
+        let text = text_of(documents.at(i)?, "document")
+        let from = text.find("<w:body>")? + 8
+        if start == "" { start = "${text[0..from]}" }
+        body.push(text[from..text.find("</w:body>")?])
+    }
+    let parts = shared_parts(all)?
+    parts.push(("word/document.xml", "$start$body</w:body></w:document>"))
+    office_files.build_package(parts)?
+}
+
+/// All elements in a tree.
+fn elements_in(x: office_files.Xml, top: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    for node in x.descendants(top) { if x.is_element(node) && node != top { out.push(node) } }
+    out
+}
+
+/// Changes something in a tree, and says what.
+fn change(mut x: office_files.Xml, top: office_files.NodeId, mut random: Random) -> str fails { office_files.Error } {
+    let all = elements_in(x, top)
+    if all.is_empty() { return "nothing" }
+    let node = all[random.next(all.len())]
+    let kind = random.next(9)
+    let blocks = x.elements(top)
+    let block = blocks[random.next(blocks.len())]
+    let tag = "${x.full_name(node)}"
+    if kind == 0 {
+        x.detach(node)
+        return "without $tag"
+    }
+    if kind == 1 {
+        let copy = x.clone_subtree(node)?
+        x.insert_after(node, copy)
+        return "twice $tag"
+    }
+    if kind == 2 {
+        x.detach(block)
+        let left = x.elements(top)
+        if left.is_empty() { x.append(top, block) } else { x.insert_before(left[random.next(left.len())], block) }
+        return "moved block"
+    }
+    if kind == 3 {
+        x.detach(block)
+        return "without block"
+    }
+    if kind == 4 {
+        let copy = x.clone_subtree(block)?
+        let other = blocks[random.next(blocks.len())]
+        x.insert_after(other, copy)
+        return "another block"
+    }
+    if kind == 5 {
+        let new = x.fragment("<w:p><w:pPr><w:numPr><w:ilvl w:val=\"${random.next(3)}\"/><w:numId w:val=\"${random.next(4)}\"/></w:numPr></w:pPr><w:r><w:t>new</w:t></w:r></w:p>")?
+        x.insert_after(block, new)
+        return "new item"
+    }
+    if kind == 6 {
+        let new = x.fragment("<w:r><w:fldChar w:fldCharType=\"${["begin", "separate", "end"][random.next(3)]}\"/></w:r>")?
+        let paragraphs = x.find_all(top, "p")
+        if paragraphs.is_empty() { return "nothing" }
+        x.append(paragraphs[random.next(paragraphs.len())], new)
+        return "mark of a field"
+    }
+    for text in x.find_all(node, "t") {
+        x.set_text(text, "text ${random.next(100)}")
+        return "text"
+    }
+    let attrs = x.attrs(node)
+    if attrs.is_empty() { return "nothing" }
+    let name = "${attrs[random.next(attrs.len())].name}"
+    x.set_attr(node, name, "${random.next(4)}")
+    "$tag $name"
+}
+
+/// Every paragraph and table with its stamp, also those in cells.
+fn all_stamps(blocks: Vec<Block>, mut out: Vec<(u64, str)>) {
+    for block in blocks {
+        let one = Dump.new()
+        if block.para() is .Some(p) { one.para(p) }
+        if block.table() is .Some(t) {
+            one.table(t)
+            for row in t.rows { for cell in row.cells { all_stamps(cell.blocks, mut out) } }
+        }
+        out.push((block.stamp(), one.out))
+    }
+}
+
+/// What is wrong with the stamps: two paragraphs have the same, or one says something else than when it got its stamp.
+fn other_stamp(c: Content, mut stamps: std.BTreeMap<u64, str>) -> str {
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    let all: Vec<(u64, str)> = []
+    all_stamps(c.blocks, mut all)
+    for entry in all {
+        let (stamp, text) = entry.clone()
+        if !seen.insert(stamp) { return "twice $stamp" }
+        if stamps.get_cloned(stamp) is .Some(before) { if before != text { return "$stamp was $before and is $text" } }
+        stamps.insert(stamp, text)
+    }
+    ""
+}
+
+test "random edits, undo and redo read as from the start" {
+    provide { std.sys.Host } {
+        let file = mixed_document()?
+        for seed in 1..=5 {
+            let random = Random { state: (seed * 7919).to_u32() }
+            let d = Docx.open(file.clone())?
+            let r = Reading.new()
+            r.update(mut d)
+            assert office_fixtures.difference(content_text(r.content), content_text(d.content())) == ""
+            let stamps: std.BTreeMap<u64, str> = std.BTreeMap.new()
+            let versions: Vec<(DocxVersion, str)> = [(d.version(), content_text(r.content))]
+            for round in 0..60 {
+                let what = ""
+                let kind = random.next(12)
+                if kind == 0 {
+                    let at = random.next(versions.len())
+                    what = "undo or redo"
+                    if d.restore(versions[at].0) {
+                        r.update(mut d)
+                        assert office_fixtures.difference(content_text(r.content), versions[at].1) == ""
+                    }
+                } else if kind == 1 {
+                    let tree = d.related("footnotes") ?? d.main
+                    let root = d.package.trees[tree].root()
+                    what = change(mut d.package.trees[tree], root, mut random)?
+                } else if kind == 2 {
+                    let tree = d.related("styles") ?? d.main
+                    let root = d.package.trees[tree].root()
+                    what = change(mut d.package.trees[tree], root, mut random)?
+                    d.refresh_formats()
+                } else if kind == 3 {
+                    let relations = d.relations(d.main)
+                    let one = relations[random.next(relations.len())]
+                    what = "relation ${one.id}"
+                    d.package.retarget(d.part_of(d.main), one.id, .Address("https://example.com/$round"))?
+                    d.refresh_formats()
+                } else {
+                    let body = d.body()
+                    what = change(mut d.package.trees[d.main], body, mut random)?
+                    if random.next(2) == 0 { what = "$what, ${change(mut d.package.trees[d.main], body, mut random)?}" }
+                }
+                d.name_new_paragraphs(d.main)
+                r.update(mut d)
+                let made = content_text(r.content)
+                assert "$seed/$round $what: ${other_stamp(r.content, mut stamps)}" == "$seed/$round $what: "
+                assert "$seed/$round $what: ${office_fixtures.difference(made, content_text(d.content()))}" == "$seed/$round $what: "
+                if random.next(3) == 0 { versions.push((d.version(), move made)) }
+            }
+            // All of it can be undone, and then the file is the one that was opened.
+            assert d.restore(versions[0].0)
+            assert !d.is_edited()
+            assert d.save()? == file
+        }
+    }
+}
+
+fn cells(row: u64) -> str { "<w:tr><w:tc><w:p>${run("a$row")}</w:p></w:tc><w:tc><w:p>${run("b$row")}</w:p><w:tbl><w:tr><w:tc><w:p>${run("c$row")}</w:p></w:tc></w:tr></w:tbl><w:p/></w:tc></w:tr>" }
+
+test "typing in a cell reads only its paragraph" {
+    let rows = ""
+    for i in 0..5 { rows.push(cells(i)) }
+    let styles = "<w:style w:type=\"table\" w:styleId=\"t\"><w:tblStylePr w:type=\"lastRow\"><w:rPr><w:b/></w:rPr></w:tblStylePr></w:style>"
+    let d = Docx.open(document_with("<w:tbl><w:tblPr><w:tblStyle w:val=\"t\"/><w:tblLook w:val=\"0040\"/></w:tblPr>$rows</w:tbl><w:p/>", [("styles", styles)])?)?
+    let r = Reading.new()
+    r.update(mut d)
+    let texts = d.package.trees[d.main].find_all(d.body(), "t")
+    for at in 0..texts.len() {
+        let before: Vec<(u64, str)> = []
+        all_stamps(r.content.blocks, mut before)
+        d.package.trees[d.main].set_text(texts[at], "new")
+        r.update(mut d)
+        assert content_text(r.content) == content_text(d.content())
+        let after: Vec<(u64, str)> = []
+        all_stamps(r.content.blocks, mut after)
+        let others: u64 = 0
+        for i in 0..before.len() { if before[i].0 != after[i].0 { others += 1 } }
+        // The paragraph, and the tables around it.
+        assert others == (if at % 3 == 2 { 3u64 } else { 2 })
+    }
+}
+
+test "what goes on over many paragraphs is kept once" {
+    let long = "x"
+    while long.len() < 4000 { long = "$long$long" }
+    let marks = ""
+    for i in 0..40 { marks.push("${field_mark("begin")}${code("$i $long")}") }
+    let rest = ""
+    for _ in 0..3000 { rest.push("<w:p/>") }
+    let d = Docx.open(document_with("<w:p>$marks</w:p>$rest", [])?)?
+    let r = Reading.new()
+    r.update(mut d)
+    assert r.opens.len() == 2
+    // Every other code is another thing that goes on, and those of before are dropped at some time.
+    let codes = d.package.trees[d.main].find_all(d.body(), "instrText")
+    let paragraphs = d.package.trees[d.main].find_all(d.body(), "p")
+    for p in paragraphs { if p != paragraphs[0] && p != paragraphs[1] { d.package.trees[d.main].detach(p) } }
+    let most: u64 = 0
+    for i in 0..1200 {
+        d.package.trees[d.main].set_text(codes[0], "$i")
+        r.update(mut d)
+        most = std.num.max(most, r.opens.len())
+    }
+    assert most <= 1004
+    assert content_text(r.content) == content_text(d.content())
+}
+
+/// Types in a document with so many paragraphs. Gives what the versions for undo cost, and how many elements were read.
+fn typing_cost(paragraphs: u64) -> (u64, u64) fails { Error, office_files.Error } {
+    let body = ""
+    for i in 0..paragraphs { body.push("<w:p>${run("paragraph $i")}</w:p>") }
+    let d = Docx.open(document_with(body, [])?)?
+    let r = Reading.new()
+    r.update(mut d)
+    let start = d.version()
+    let texts = d.package.trees[d.main].find_all(d.body(), "t")
+    let read: u64 = 0
+    for i in 0..20 {
+        d.package.trees[d.main].set_text(texts[i * 3], "typed $i")
+        let _ = d.version()
+        r.update(mut d)
+        read += r.read_count
+    }
+    (d.cost_since(start), read)
+}
+
+test "a key costs the same in a long document" {
+    let small = typing_cost(100)?
+    assert typing_cost(4000)? == small
+    assert small.1 == 20 && small.0 < 10000
+}
+
+/// A document with so many links, half of them in notes.
+fn linked_document(count: u64) -> Vec<u8> fails { office_files.Error } {
+    let body = ""
+    let notes = ""
+    let relations = "<Relationship Id=\"f\" Type=\"$RELS/footnotes\" Target=\"footnotes.xml\"/>"
+    let links = ""
+    for i in 0..count {
+        body.push("<w:p>${run("a$i")}<w:hyperlink r:id=\"l$i\">${run("link")}</w:hyperlink></w:p>")
+        notes.push("<w:footnote w:id=\"$i\"><w:p><w:hyperlink r:id=\"l$i\">${run("link")}</w:hyperlink></w:p></w:footnote>")
+        links.push("<Relationship Id=\"l$i\" Type=\"$RELS/hyperlink\" Target=\"https://example.com/$i\" TargetMode=\"External\"/>")
+    }
+    let list = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    office_files.build_package([
+        ("word/document.xml", "<w:document $NAMESPACES><w:body>$body</w:body></w:document>"),
+        ("word/footnotes.xml", "<w:footnotes $NAMESPACES>$notes</w:footnotes>"),
+        ("word/_rels/document.xml.rels", "$list$relations$links</Relationships>"),
+        ("word/_rels/footnotes.xml.rels", "$list$links</Relationships>"),
+    ])?
+}
+
+test "thousands of links and notes are read in time" {
+    let d = Docx.open(linked_document(8000)?)?
+    let r = Reading.new()
+    r.update(mut d)
+    assert content_text(r.content) == content_text(d.content())
+    let .Some(p) = r.content.footnotes.list[7999].blocks[0].para() else { fail error("no paragraph") }
+    assert p.links == ["https://example.com/7999"]
+    let texts = d.package.trees[d.main].find_all(d.body(), "t")
+    let versions: Vec<DocxVersion> = [d.version()]
+    for i in 0..500 {
+        d.package.trees[d.main].set_text(texts[i * 7], "typed")
+        r.update(mut d)
+        versions.push(d.version())
+    }
+    for i in 0..500 {
+        assert d.restore(versions[499 - i])
+        r.update(mut d)
+    }
+    assert content_text(r.content) == content_text(d.content())
+}

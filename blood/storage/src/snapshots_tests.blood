@@ -1,0 +1,82 @@
+namespace storage
+
+/// The feed item with this id, as JSON text.
+priv fn feed_item(snapshot: std.json.Value, id: str) -> str {
+    for item in list_of(snapshot, "feed") { if text_of(item, "id") == .Some(id.clone()) { return item.encode() } }
+    "missing"
+}
+
+/// 64 of one character.
+priv fn hex(c: str) -> str {
+    let out = ""
+    for _ in 0u64..64 { out.push(c) }
+    out
+}
+
+test "a snapshot is saved only for the revision it was made from" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-snapshot")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        assert !db.save_snapshot("s", parsed("{}"), .None)?
+        let _ = db.save_session(change("s", sample("one")), .None)?
+        assert db.snapshot("s")? is .None
+        assert db.save_snapshot("s", parsed("{\"n\":1,\"updatedAt\":\"u\"}"), .Some(1))?
+        assert !db.save_snapshot("s", parsed("{\"n\":2}"), .Some(7))?
+        assert db.snapshot("s")? == .Some(parsed("{\"n\":1,\"updatedAt\":\"u\",\"taskType\":null,\"targetPaths\":null,\"profile\":null}"))
+        assert text_from(mut db, "SELECT updated_at FROM session_snapshots")? == "u"
+        assert db.save_snapshot("s", parsed("{\"n\":3}"), .None)?
+        assert text_from(mut db, "SELECT snapshot_json FROM session_snapshots")? == "{\"n\":3}"
+        exec(mut db, "UPDATE session_snapshots SET snapshot_json = '{'")?
+        let failed: Option<Option<std.json.Value>> = try db.snapshot("s")
+        assert failed is .None
+    }
+}
+
+test "a TypeScript snapshot gets its retry details back on the tool rows" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text(fixture("../ts_tool_retry_metadata_snapshot.json")?)?
+        let snapshot = current_snapshot(parsed(raw))
+        let digest = "\"inputDigest\":{\"algorithm\":\"sha256\",\"value\":\"36cb26544b5f5f9586faeb9a4069f9bfb1d95462ae08ca68ca5d917a5452a696\",\"canonicalBytes\":49}"
+        let failed = feed_item(snapshot, "tool-failed")
+        assert failed.contains(digest) && !failed.contains("retryOf")
+        let retry = feed_item(snapshot, "tool-retry")
+        assert retry.contains(digest) && retry.contains("\"retryOf\":\"tool-failed\"")
+        assert !feed_item(snapshot, "assistant-1").contains("annotations")
+        assert list_of(snapshot, "feed").len() == 4
+    }
+}
+
+test "the newest retry entry wins and doubtful ones are ignored" {
+    let a = hex("a")
+    let b = hex("b")
+    let bad = hex("A")
+    let snapshot = current_snapshot(parsed("""
+        {"feed":[
+          {"id":"older","kind":"message","annotations":[
+            {"type":"cowork.toolRetryMetadata","version":1,"entries":[
+              {"itemId":"dup","inputDigest":{"algorithm":"sha256","value":"${a}","canonicalBytes":12},"retryOf":"old"}]},
+            {"type":"cowork.unrelated","version":1}]},
+          {"id":"dup","kind":"tool"},{"id":"blank","kind":"tool"},{"id":"bad","kind":"tool"},{"id":"future","kind":"tool"},
+          {"id":"newer","kind":"message","annotations":[
+            {"type":"cowork.toolRetryMetadata","version":2,"entries":[{"itemId":"future","retryOf":"x"}]},
+            {"type":"cowork.toolRetryMetadata","version":1,"entries":[
+              {"itemId":"dup","inputDigest":{"algorithm":"sha256","value":"${b}","canonicalBytes":13.0}},
+              {"itemId":"  ","retryOf":"x"},{"itemId":"blank","retryOf":"  "},
+              {"itemId":"bad","inputDigest":{"algorithm":"sha256","value":"${bad}","canonicalBytes":1}}]}]}
+        ]}
+        """))
+    let dup = feed_item(snapshot, "dup")
+    assert dup.contains(b) && !dup.contains("retryOf")
+    for id in ["blank", "bad", "future"] { assert feed_item(snapshot, id) == "{\"id\":\"${id}\",\"kind\":\"tool\"}" }
+    assert feed_item(snapshot, "older").contains("\"annotations\":[{\"type\":\"cowork.unrelated\",\"version\":1}]")
+    let newer = feed_item(snapshot, "newer")
+    assert newer.contains("\"version\":2") && !newer.contains("\"version\":1")
+}
+
+test "a snapshot without retry metadata stays the same" {
+    let raw = "{\"feed\":[{\"id\":\"m\",\"kind\":\"message\",\"annotations\":[{\"type\":\"cowork.toolRetryTurn\",\"version\":1}]},{\"id\":\"t\",\"kind\":\"tool\",\"retryOf\":\"x\"}],\"taskType\":\"a\",\"targetPaths\":[],\"profile\":{}}"
+    assert current_snapshot(parsed(raw)).encode() == raw
+    assert current_snapshot(parsed("[1]")).encode() == "[1]"
+}

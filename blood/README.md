@@ -42,14 +42,14 @@ blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aw
 | `visualization/` | `visualization` | `crates/cowork-visualization` (SVG sanitizer + GenUI runtime) | Done (`caps: []`; rasterization behind `SvgRasterizer`) |
 | `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
 | `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, provider specs, the model catalog, file locks, the JSON stores and the move from `.agent` to `.cowork` |
-| `storage/` | `storage` | `crates/cowork-storage` | In progress. Opens, migrates, locks and recovers `sessions.db`, and finds and deletes session trees. Next are session records, the journal and memory |
+| `storage/` | `storage` | `crates/cowork-storage` | Done, except for tasks. Chats, snapshots, sections and journals in `sessions.db`, and memories in `memory.sqlite` |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
 
 ## Test the database against Rust
 
-`storage/src/interop_tests.blood` and `crates/cowork-storage/tests/integration/blood_interop.rs` each open a database the other build wrote, from `crates/cowork-storage/tests/fixtures/interop`. After a schema change, write both again from `blood/`:
+`storage/src/interop_tests.blood` and `crates/cowork-storage/tests/integration/blood_interop.rs` each read the sessions, journals and memories the other build saved, from `crates/cowork-storage/tests/fixtures/interop`. After a schema change, write both again from `blood/`:
 
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-storage --test integration write_rust_fixture

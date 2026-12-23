@@ -1,6 +1,5 @@
-/// `storage`: opens, migrates and locks `~/.cowork/sessions.db`, which the Rust build also uses.
-///
-/// Session records, the thread journal and the memory store come next.
+/// `storage`: `~/.cowork/sessions.db` with its chats and their journals, and the memories in
+/// `memory.sqlite`. The Rust build uses the same files. The tables for tasks exist, but have no code here.
 ///
 /// Different from Rust on purpose:
 /// - Each migration commits together with its row in `schema_migrations`, so a crash can't leave one
@@ -8,6 +7,17 @@
 /// - Write transactions start with `BEGIN IMMEDIATE`, so a busy database fails before any work.
 /// - A session's descendants come from a loop, because `bsqlite` has no `WITH RECURSIVE`.
 /// - The write lock has no heartbeat. Neither build treats an old heartbeat as a dead owner.
+/// - A record holds the `SessionData` that was saved, not the same 40 fields again. Saving a deleted
+///   session returns none, and saving a snapshot for a missing one returns false.
+/// - The import of old JSON sessions skips one that is already in the database or was deleted, and runs
+///   again if the folder can't be read. Rust overwrites the first and gives up on the second. Imported
+///   messages get ids that stay the same, not random ones.
+/// - Moving a section only changes the rows that move.
+/// - There is no queue for journal events. A save is one call, so events are in order when it returns.
+///   If one can't be saved, its journal counts as broken until that is recorded.
+/// - `SessionDb.recover` leaves tasks alone.
+/// - Memories don't keep a database open. When the workspace is the home folder, each is listed once.
+///   `render_prompt_section` isn't here, because nothing uses it.
 namespace storage
 
 /// The failures this package adds to those of `bsqlite` and `std.sys`.
@@ -16,6 +26,8 @@ pub enum Error {
     InvalidPath { message: str },
     LockTimeout { operation: str, waited_ms: u64, details: str },
     Conflict { message: str },
+    NotFound { id: str },
+    Validation { field: str, message: str },
 }
 
 pub fn Error.message(e: Error) -> str {
@@ -24,6 +36,8 @@ pub fn Error.message(e: Error) -> str {
         .LockTimeout { operation, waited_ms, details } =>
             "Timed out acquiring session DB write lock after ${waited_ms}ms for ${operation}${details}",
         .Conflict { message } => "Conflict: ${message}",
+        .NotFound { id } => "Not found: ${id}",
+        .Validation { field, message } => "Validation failed on ${field}: ${message}",
     }
 }
 
@@ -37,7 +51,7 @@ priv fn moved_away(dir: str, aside: str) -> bool needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => true }
 }
 
-priv fn harden_sqlite_family(db_path: str) needs { std.sys.Fs } {
+fn harden_sqlite_family(db_path: str) needs { std.sys.Fs } {
     let _ = config.set_mode(db_path, config.PRIVATE_FILE_MODE)
     let _ = config.set_mode("${db_path}-wal", config.PRIVATE_FILE_MODE)
     let _ = config.set_mode("${db_path}-shm", config.PRIVATE_FILE_MODE)

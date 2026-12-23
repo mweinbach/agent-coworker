@@ -1,0 +1,83 @@
+namespace storage
+
+/// A process id that is certainly not running: it's above the highest one any system uses.
+priv const DEAD: u64 = 2_147_483_000
+/// The first process, which always runs.
+priv const ALIVE: u64 = 1
+
+priv fn owned_turn(mut db: SessionDb, thread: str, turn: str, pid: u64) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let owner = JournalEvent.turn_owner(thread, turn, T0)
+    owner.payload = parsed("{\"ownerPid\":${pid}}")
+    let _ = db.append_journal([owner, event(thread, "turn/started", turn)])?
+}
+
+test "a running session without a process is ended and its snapshot agrees" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-recover")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        for (id, folder) in [("dead", "/w"), ("mine", "/w"), ("other-folder", "/x"), ("sibling", "/w")] {
+            let data = sample(id)
+            data.working_directory = folder.clone()
+            data.execution_state = .Some(.Running)
+            data.has_pending_ask = true
+            let _ = db.save_session(change(id, data), .None)?
+            let _ = db.append_journal([event(id, "turn/started", "t")])?
+        }
+        let _ = db.save_snapshot("dead", parsed("{\"executionState\":\"running\",\"hasPendingAsk\":true,\"feed\":[]}"), .None)?
+        exec(mut db, "UPDATE session_execution_leases SET owner_pid = ${DEAD} WHERE session_id = 'dead'")?
+        exec(mut db, "UPDATE session_execution_leases SET owner_pid = ${ALIVE} WHERE session_id = 'sibling'")?
+
+        let done = db.recover(.Some("/w"))?
+        // This process has only just started, so a lease with its own id is left over from an earlier one.
+        assert done.sessions == 2 && done.turns == 2
+        let .Some(dead) = db.session("dead")? else { assert false; return }
+        assert dead.data.execution_state == .Some(.Errored) && !dead.data.has_pending_ask && dead.revision == 2
+        let .Some(sibling) = db.session("sibling")? else { assert false; return }
+        assert sibling.data.execution_state == .Some(.Running) && sibling.data.has_pending_ask
+        let .Some(snapshot) = db.snapshot("dead")? else { assert false; return }
+        assert text_of(snapshot, "executionState") == .Some("errored") && bool_of(snapshot, "hasPendingAsk") == .Some(false)
+        assert text_from(mut db, "SELECT event_type || payload_json FROM session_events WHERE session_id = 'dead' AND seq = 2")? == "session.interrupted{\"reason\":\"startup_reconciliation\"}"
+        let last = db.journal("dead", 1, .None)?
+        assert last.len() == 1 && last[0].event.event_type == "turn/completed"
+        assert last[0].event.payload == parsed("{\"threadId\":\"dead\",\"turn\":{\"id\":\"t\",\"status\":\"interrupted\"}}")
+
+        assert db.recover(.None)?.sessions == 1
+        let again = db.recover(.None)?
+        assert again.sessions == 0 && again.turns == 0
+    }
+}
+
+test "a chat's open turn ends unless another process runs it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-turns")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        for id in ["old", "dead", "busy", "finished"] {
+            let data = sample(id)
+            data.has_pending_approval = true
+            let _ = db.save_session(change(id, data), .None)?
+        }
+        let _ = db.save_snapshot("dead", parsed("{\"hasPendingApproval\":true}"), .None)?
+        let _ = db.append_journal([event("old", "turn/started", "t")])?
+        owned_turn(mut db, "dead", "t1", DEAD)?
+        let _ = db.append_journal([event("dead", "turn/completed", "t1")])?
+        owned_turn(mut db, "dead", "t2", DEAD)?
+        owned_turn(mut db, "busy", "t", ALIVE)?
+        let _ = db.append_journal([event("finished", "turn/started", "t"), event("finished", "turn/completed", "t")])?
+
+        let done = db.recover(.Some("  "))?
+        assert done.sessions == 0 && done.turns == 2
+        assert db.journal_of_type("dead", "turn/completed")?.len() == 2
+        assert db.journal_of_type("busy", "turn/completed")?.is_empty()
+        let .Some(dead) = db.session("dead")? else { assert false; return }
+        let .Some(busy) = db.session("busy")? else { assert false; return }
+        assert !dead.data.has_pending_approval && busy.data.has_pending_approval
+        let .Some(snapshot) = db.snapshot("dead")? else { assert false; return }
+        assert bool_of(snapshot, "hasPendingApproval") == .Some(false)
+    }
+}

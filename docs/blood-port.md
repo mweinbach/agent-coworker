@@ -120,12 +120,13 @@ On Windows, `bsqlite` writers lock the whole database until they close it. Sort 
 
 Done when the Blood and Rust builds can each open a database the other wrote, including one left behind by a crash.
 
-Started. `blood/storage` opens and migrates `sessions.db`, takes the same locks as Rust, moves a damaged database aside, and finds and deletes session trees. Tests on both sides open the other build's database, closed and crashed, and check that both create the same tables and indexes.
+`blood/storage` is done except for tasks, which have tables but no code. It opens and migrates `sessions.db`, imports the old JSON sessions, takes the same locks as Rust and moves a damaged database aside. It saves and lists chats, their snapshots, sections and journals, closes what a crashed process left running, and keeps the memories in `memory.sqlite`. Tests on both sides open the other build's databases, closed and crashed, and compare every field of a session, its snapshot, its journal and its memories.
 
 What works differently from Rust, on purpose:
 
 - Each migration commits together with its version number. In Rust most don't, so a crash between the two repeats the migration.
-- Migration 2 imports the old JSON sessions and needs the session records. Blood leaves it unmarked, so the Rust build still runs it on a database Blood created.
+- The import of old JSON sessions never overwrites a session that is already in the database and doesn't bring back a deleted one. If the folder can't be read, it's tried again the next time.
+- Journal events aren't queued. If some can't be saved, clients of that chat load the whole chat instead of missing them.
 - A database has to look damaged twice, 200 ms apart, before Blood moves it aside.
 - The write lock has no heartbeat. Rust writes one, but neither build uses it to decide that an owner is gone.
 
@@ -133,7 +134,9 @@ What works differently from Rust, on purpose:
 
 It has no globals. Provider specs, the models.dev catalog, the model registry and the environment are values that the server loads once and passes in. `blood/config/src/lib.blood` lists what else works differently from Rust.
 
-Next are the session records, migration 2, the thread journal and the memory store. The task tables exist, but Blood has no code for them. `cowork-inference` can start alongside them.
+`blood/storage/src/lib.blood` has the full list for storage. While porting it we fixed one bug in both builds: a memory's name lost every letter outside a to z, so all Japanese names were the same memory and saving one replaced the last.
+
+Next is `cowork-inference`.
 
 ### 6. Providers
 

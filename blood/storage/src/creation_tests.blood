@@ -1,0 +1,68 @@
+namespace storage
+
+priv fn import_record(id: str) -> ConversationImport {
+    ConversationImport {
+        source: "codex",
+        fingerprint: "f",
+        imported_session_id: id.clone(),
+        source_id: "src",
+        original_model: .Some("gpt"),
+        imported_at: T0,
+        metadata: parsed("{\"k\":1}"),
+    }
+}
+
+priv fn shown(id: str) -> std.json.Value {
+    parsed("{\"sessionId\":\"${id}\",\"messageCount\":5,\"feed\":[{\"id\":\"m\"}]}")
+}
+
+test "a creation key makes one session" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-once")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let first = db.create_once("key", change("a", sample("A")))?
+        assert first.thread_id == "a" && first.revision == .Some(1)
+        let second = db.create_once("key", change("b", sample("B")))?
+        assert second.thread_id == "a" && second.revision is .None
+        assert db.session("b")? is .None
+
+        // A key whose session never arrived.
+        exec(mut db, "INSERT INTO thread_creation_keys VALUES ('lost', 'nobody', 'c', 'u')")?
+        let third = db.create_once("lost", change("c", sample("C")))?
+        assert third.thread_id == "c" && third.revision == .Some(1)
+        assert text_from(mut db, "SELECT thread_id || created_at FROM thread_creation_keys WHERE creation_key = 'lost'")? == "cc"
+    }
+}
+
+test "an imported conversation is saved once and never over another" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-import")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let data = sample("Imported")
+        data.messages = [parsed("1")]
+        let made = db.save_import(import_record("a"), change("a", data), shown("a"))?
+        assert made.thread_id == "a" && made.feed.len() == 1 && made.messages.len() == 1
+        let .Some(session) = db.session("a")? else { assert false; return }
+        assert session.message_count == 5 && session.data.messages.len() == 1
+        let .Some(snapshot) = db.snapshot("a")? else { assert false; return }
+        assert snapshot.encode().contains("\"lastEventSeq\":1")
+        let .Some(record) = db.conversation_import("codex", "f")? else { assert false; return }
+        assert record.imported_session_id == "a" && record.original_model == .Some("gpt") && record.source_path is .None
+        assert record.metadata == parsed("{\"k\":1}")
+
+        let again = db.save_import(import_record("b"), change("b", sample("Again")), shown("b"))?
+        assert again.thread_id == "a" && again.feed.len() == 1 && again.messages.len() == 1
+        assert db.session("b")? is .None
+
+        let other = import_record("a")
+        other.fingerprint = "g"
+        let over: Option<ImportedConversation> = try db.save_import(other, change("a", data), shown("a"))
+        assert over is .None
+        let mixed: Option<ImportedConversation> = try db.save_import(import_record("c"), change("c", data), shown("d"))
+        assert mixed is .None
+    }
+}

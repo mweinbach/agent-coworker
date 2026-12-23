@@ -1,0 +1,116 @@
+namespace storage
+
+/// Saves a chat that ran in `folder` and was last changed at `updated`.
+priv fn save_in(mut db: SessionDb, id: str, folder: str, updated: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let data = sample("Title ${id}")
+    data.working_directory = folder.clone()
+    data.updated_at = updated.clone()
+    data.messages = [parsed("1"), parsed("2"), parsed("3")]
+    let _ = db.save_session(change(id, data), .None)?
+}
+
+priv fn save_agent(mut db: SessionDb, id: str, parent: str, created: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let data = sample("Agent ${id}")
+    data.session_kind = .Agent
+    data.parent_session_id = .Some(parent.clone())
+    data.created_at = created.clone()
+    let _ = db.save_session(change(id, data), .None)?
+}
+
+test "chats are listed by time and by the folder they ran in" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-list")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let folder = "${tmp.path()}/project"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.symlink(folder, "${tmp.path()}/link")?
+        save_in(mut db, "a", folder, "2026-01-01")?
+        save_in(mut db, "b", "${tmp.path()}/link", "2026-01-03")?
+        save_in(mut db, "c", "/elsewhere", "2026-01-02")?
+        save_agent(mut db, "a-agent", "a", "2026-01-01")?
+
+        let all = db.summaries(.None)?
+        assert all.len() == 3 && all[0].session_id == "b" && all[1].session_id == "c" && all[2].session_id == "a"
+        assert all[0].title == "Title b" && all[0].message_count == 3 && all[0].revision == 1
+        // The same folder, reached through a link.
+        let here = db.summaries(.Some(folder))?
+        assert here.len() == 2 && here[0].session_id == "b" && here[1].session_id == "a"
+
+        assert db.working_directories()?.len() == 4
+        assert db.working_directory("c")? == .Some("/elsewhere")
+        assert db.working_directory("nobody")? is .None
+    }
+}
+
+test "agents come oldest first and only from their own parent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-agents")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        save_in(mut db, "root", "/w", "2026-01-01")?
+        save_agent(mut db, "late", "root", "2026-01-03")?
+        save_agent(mut db, "early", "root", "2026-01-02")?
+        save_agent(mut db, "below", "early", "2026-01-01")?
+        let agents = db.agents(" root ")?
+        assert agents.len() == 2 && agents[0].session_id == "early" && agents[1].session_id == "late"
+        assert db.agents(" ")?.is_empty()
+    }
+}
+
+test "the chat list follows the project a chat was moved to" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-roots")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        save_in(mut db, "stays", "/one", "2026-01-01")?
+        save_in(mut db, "moved", "/one", "2026-01-02")?
+        save_in(mut db, "other", "/two", "2026-01-03")?
+        save_agent(mut db, "agent", "stays", "2026-01-01")?
+        let _ = db.update_metadata("moved", MetadataPatch {
+            pinned: .Some(true), project_id: .Set { value: "p2" }, project_path: .Set { value: "/two" }, unread: .Some(true),
+        })?
+        exec(mut db, "INSERT INTO thread_journal_events (thread_id, seq, ts, event_type, payload_json) VALUES ('moved', 1, 't', 'e', '{}'), ('moved', 7, 't', 'e', '{}')")?
+        exec(mut db, "UPDATE sessions SET execution_state = 'running', last_message_preview = 'hello' WHERE session_id = 'moved'")?
+        exec(mut db, "DELETE FROM session_state WHERE session_id = 'other'")?
+
+        let two = db.root_threads(.Some("/two"))?
+        // `other` has no state row, so it can't be opened and isn't listed.
+        assert two.threads.len() == 1
+        let t = two.threads[0]
+        assert t.session.session_id == "moved" && t.working_directory == "/one" && t.project_path == "/two"
+        assert t.metadata.pinned && t.metadata.unread && t.metadata.project_id == .Some("p2") && !t.metadata.updated_at.is_empty()
+        assert t.journal_tail == 7 && t.execution_state == .Some(.Running) && t.last_message_preview == "hello"
+        assert two.elsewhere.len() == 1 && two.elsewhere.contains("stays")
+
+        let one = db.root_threads(.Some("/one"))?
+        assert one.threads.len() == 1 && one.threads[0].session.session_id == "stays" && one.threads[0].journal_tail == 0
+        assert !one.includes_unsaved("moved", "/one")
+        assert one.includes_unsaved("new", "/one") && !one.includes_unsaved("new", "/two")
+        let every = db.root_threads(.None)?
+        assert every.threads.len() == 2 && every.includes_unsaved("new", "/anywhere")
+    }
+}
+
+test "a page of messages" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-page")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        save_in(mut db, "s", "/w", "2026-01-01")?
+        let page = db.messages("s", 1, 1)?
+        assert page.total == 3 && page.messages == [parsed("2")]
+        assert db.messages("s", 1, 99)?.messages.len() == 2
+        assert db.messages("s", 0, 0)?.messages.len() == 1
+        assert db.messages("s", 9, 9)?.messages.is_empty()
+        assert db.messages("nobody", 0, 9)?.total == 0
+    }
+}

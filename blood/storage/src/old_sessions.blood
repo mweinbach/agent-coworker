@@ -1,0 +1,281 @@
+/// Old sessions: each was a `sessions/<id>.json` file before there was a `sessions.db`.
+namespace storage
+
+priv const MAX_OLD_SESSION_BYTES: u64 = 64 * 1024 * 1024
+
+priv const ROLES: [str; 5] = ["default", "explorer", "research", "worker", "reviewer"]
+
+/// What one file holds. `workflow_runs` only goes into the snapshot.
+priv struct OldSession { version: u64, session_id: str, data: SessionData, workflow_runs: Vec<std.json.Value> }
+
+/// Imports every old session in `dir` that isn't in the database yet, and says whether it could look.
+/// A file that can't be read or isn't a session is left out. No file is changed or deleted.
+///
+/// A session that is already here stays as it is, since it can only be newer. One that was deleted
+/// stays deleted.
+priv fn import_old_sessions(mut db: bsqlite.Database, dir: str) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let listed = try std.sys.Fs.list_lossless(dir)
+    if listed is .Err(e) { return e.kind is .NotFound }
+    let names: Vec<str> = []
+    if listed is .Ok(found) {
+        for entry in found.entries {
+            if std.text.ascii_lower_str(entry.name).ends_with(".json") { names.push(entry.name.clone()) }
+        }
+    }
+    names.sort()
+    for name in names {
+        let raw: Option<str> = try config.read_text_bounded(config.join(dir, name), MAX_OLD_SESSION_BYTES)
+        let .Some(raw) = raw else { continue }
+        let .Some(root) = stored_json(raw) else { continue }
+        let .Some(old) = old_session(root) else { continue }
+        db.transaction_immediate(|mut tx: bsqlite.Database| { import_one(mut tx, old)? })?
+    }
+    true
+}
+
+priv fn import_one(mut tx: bsqlite.Database, old: OldSession) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let id = old.session_id
+    if was_deleted(mut tx, id, .None)? { return }
+    if !tx.query_params("SELECT 1 FROM session_state WHERE session_id = ?1", [text(id)])?.is_empty() { return }
+    let revision = std.num.max(revision_of(mut tx, id)? ?? 1, 1)
+    write_session(mut tx, id, old.data, revision)?
+    let record = SessionRecord {
+        session_id: id.clone(),
+        revision,
+        message_count: old.data.messages.len(),
+        data: old.data.clone(),
+    }
+    write_snapshot(mut tx, id, snapshot_of(record, old.workflow_runs))?
+    let version = std.json.object()
+    version.push("version", std.json.Value.from_u64(old.version))
+    let events = tx.query_params("SELECT 1 FROM session_events WHERE session_id = ?1 AND seq = 1", [text(id)])?
+    if events.is_empty() { add_event(mut tx, id, 1, old.data.updated_at, "server", "legacy_import_snapshot", version.finish())? }
+}
+
+/// Reads versions 1 to 7. None if a required part is missing or the session can't be used.
+priv fn old_session(root: std.json.Value) -> Option<OldSession> {
+    let .Some(number) = root.get_view("version") else { return .None }
+    let .Some(version) = number.as_u64() else { return .None }
+    if version < 1 || version > 7 { return .None }
+    let (.Some(session_id), .Some(created_at), .Some(updated_at)) =
+        (word_of_old(root, "sessionId"), word_of_old(root, "createdAt"), word_of_old(root, "updatedAt")) else { return .None }
+    let (.Some(session), .Some(settings), .Some(context)) =
+        (member(root, "session"), member(root, "config"), member(root, "context")) else { return .None }
+    let (.Some(title), .Some(model), .Some(folder)) =
+        (text_of(session, "title"), word_of_old(session, "model"), word_of_old(settings, "workingDirectory")) else { return .None }
+    let .Some(provider) = protocol.ProviderId.parse(text_of(session, "provider") ?? "") else { return .None }
+    let .Some(stored_messages) = member(context, "messages") else { return .None }
+    let .Some(messages) = items_of(stored_messages) else { return .None }
+    if !has_known_role(session, version) { return .None }
+
+    let data = SessionData {
+        title,
+        title_source: from_word<protocol.TitleSource>(text_of(session, "titleSource") ?? "") ?? .Default,
+        title_model: word_of_old(session, "titleModel"),
+        provider,
+        model: model.clone(),
+        effective_model: .Some(model),
+        execution_state: .Some(.Completed),
+        working_directory: folder,
+        output_directory: word_of_old(settings, "outputDirectory"),
+        uploads_directory: word_of_old(settings, "uploadsDirectory"),
+        enable_mcp: bool_of(settings, "enableMcp") ?? false,
+        created_at,
+        updated_at,
+        system_prompt: text_of(context, "system") ?? "",
+        messages,
+        todos: list_of(context, "todos"),
+        harness_context: member(context, "harnessContext"),
+        provider_state: member(context, "providerState"),
+        cost_tracker: member(context, "costTracker"),
+    }
+    let workflow_runs: Vec<std.json.Value> = []
+    if version >= 3 {
+        data.session_kind = kind_from(text_of(session, "sessionKind") ?? "")
+        data.parent_session_id = word_of_old(session, "parentSessionId")
+        data.role = role_of(session, version)
+    }
+    if version >= 5 { data.backups_enabled_override = bool_of(settings, "backupsEnabledOverride") }
+    if version >= 6 {
+        data.mode = word_of_old(session, "mode")
+        if session.get_view("depth") is .Some(depth) { data.depth = depth.as_i64() }
+        data.nickname = word_of_old(session, "nickname")
+        data.task_type = word_of_old(session, "taskType")
+        if member(session, "targetPaths") is .Some(paths) { data.target_paths = paths_from(.Some(paths.encode())) }
+        data.requested_model = word_of_old(session, "requestedModel")
+        if word_of_old(session, "effectiveModel") is .Some(used) { data.effective_model = .Some(used) }
+        data.requested_reasoning_effort = word_of_old(session, "requestedReasoningEffort")
+        data.effective_reasoning_effort = word_of_old(session, "effectiveReasoningEffort")
+        if word_of_old(session, "executionState") is .Some(state) { data.execution_state = from_word<ExecutionState>(state) }
+        data.last_message_preview = word_of_old(session, "lastMessagePreview")
+    }
+    if version == 7 {
+        data.profile = member(session, "profile")
+        data.provider_options = member(settings, "providerOptions")
+        if member(settings, "sandbox") is .Some(sandbox) { data.sandbox = sandbox_from(.Some(sandbox.encode())) }
+        if context.get_view("lastMemoryGeneratedIndex") is .Some(index) { data.last_memory_generated_index = index.as_u64() }
+        workflow_runs = list_of(context, "workflowRuns")
+    }
+    .Some(OldSession { version, session_id, data, workflow_runs })
+}
+
+/// Versions 3 to 5 also had the roles `general` and `explore`, and could keep the role in `agentType`.
+/// Any other role means the file isn't what it says.
+priv fn has_known_role(session: std.json.Value, version: u64) -> bool {
+    if version < 3 { return true }
+    for key in ["role", "agentType"] {
+        if key == "agentType" && version >= 6 { continue }
+        let .Some(role) = member(session, key) else { continue }
+        let .Some(name) = role.as_str() else { return false }
+        if !is_role(name) && !(version < 6 && (name == "general" || name == "explore")) { return false }
+    }
+    true
+}
+
+priv fn role_of(session: std.json.Value, version: u64) -> Option<str> {
+    let role = text_of(session, "role") ?? ""
+    if is_role(role) { return .Some(role) }
+    if version >= 6 { return .None }
+    let older = if role.is_empty() { text_of(session, "agentType") ?? "" } else { role }
+    match older {
+        "general" => .Some("worker"),
+        "explore" => .Some("explorer"),
+        "research" => .Some("research"),
+        _ => .None,
+    }
+}
+
+priv fn is_role(name: str) -> bool {
+    for role in ROLES { if role == name { return true } }
+    false
+}
+
+/// The chat as clients show it, made from a session that has no snapshot of its own. The feed ids are
+/// the same each time.
+pub fn snapshot_of(record: SessionRecord, workflow_runs: [std.json.Value]) -> std.json.Value {
+    let d = record.data
+    let feed: Vec<std.json.Value> = []
+    for i in 0..d.messages.len() {
+        let role = text_of(d.messages[i], "role") ?? ""
+        if role != "user" && role != "assistant" { continue }
+        let said = visible_text(d.messages[i])
+        if said.is_empty() { continue }
+        let item = std.json.object()
+        item.push("id", string("message-${i + 1}"))
+        item.push("kind", string("message"))
+        item.push("role", string(role))
+        item.push("ts", string(d.updated_at))
+        item.push("text", string(said))
+        feed.push(item.finish())
+    }
+    if !d.todos.is_empty() {
+        let item = std.json.object()
+        item.push("id", string("todos"))
+        item.push("kind", string("todos"))
+        item.push("ts", string(d.updated_at))
+        item.push("todos", list_value(d.todos))
+        feed.push(item.finish())
+    }
+    let null = std.json.Value.Null
+    let depth = if d.depth is .Some(n) { std.json.Value.from_i64(n) } else { null.clone() }
+    let paths = if d.target_paths is .Some(p) { stored_json(wire.encode<Vec<str>>(p)) ?? null.clone() } else { null.clone() }
+    let state = if d.execution_state is .Some(s) { string(word_of<ExecutionState>(s)) } else { null.clone() }
+    let o = std.json.object()
+    o.push("sessionId", string(record.session_id))
+    o.push("title", string(d.title))
+    o.push("titleSource", string(word_of<protocol.TitleSource>(d.title_source)))
+    o.push("titleModel", maybe_string(d.title_model))
+    o.push("provider", string(d.provider.text()))
+    o.push("model", string(d.model))
+    o.push("sessionKind", string(word_of<protocol.SessionKind>(d.session_kind)))
+    o.push("parentSessionId", maybe_string(d.parent_session_id))
+    o.push("role", maybe_string(d.role))
+    o.push("mode", maybe_string(d.mode))
+    o.push("depth", depth)
+    o.push("nickname", maybe_string(d.nickname))
+    o.push("taskType", maybe_string(d.task_type))
+    o.push("targetPaths", paths)
+    o.push("profile", d.profile ?? null)
+    o.push("requestedModel", maybe_string(d.requested_model))
+    o.push("effectiveModel", maybe_string(d.effective_model))
+    o.push("requestedReasoningEffort", maybe_string(d.requested_reasoning_effort))
+    o.push("effectiveReasoningEffort", maybe_string(d.effective_reasoning_effort))
+    o.push("executionState", state)
+    o.push("lastMessagePreview", maybe_string(d.last_message_preview))
+    o.push("createdAt", string(d.created_at))
+    o.push("updatedAt", string(d.updated_at))
+    o.push("messageCount", std.json.Value.from_u64(record.message_count))
+    o.push("lastEventSeq", std.json.Value.from_u64(record.revision))
+    o.push("feed", list_value(feed))
+    o.push("agents", list_value([]))
+    o.push("workflowRuns", list_value(workflow_runs))
+    o.push("todos", list_value(d.todos))
+    o.push("sessionUsage", d.cost_tracker ?? null)
+    o.push("lastTurnUsage", last_turn_usage(d.cost_tracker) ?? null)
+    o.push("hasPendingAsk", std.json.Value.Bool { value: d.has_pending_ask })
+    o.push("hasPendingApproval", std.json.Value.Bool { value: d.has_pending_approval })
+    o.finish()
+}
+
+priv fn last_turn_usage(cost_tracker: Option<std.json.Value>) -> Option<std.json.Value> {
+    let .Some(tracker) = cost_tracker else { return .None }
+    let turns = list_of(tracker, "turns")
+    if turns.is_empty() { return .None }
+    let last = turns[turns.len() - 1]
+    let (.Some(turn_id), .Some(usage)) = (text_of(last, "turnId"), member(last, "usage")) else { return .None }
+    let used = usage
+    if member(last, "estimatedCostUsd") is .Some(cost) {
+        if config.object_of(used) is .Some(fields) {
+            fields.insert("estimatedCostUsd", cost.clone())
+            used = config.object_value(fields)
+        }
+    }
+    let o = std.json.object()
+    o.push("turnId", string(turn_id))
+    o.push("usage", used)
+    .Some(o.finish())
+}
+
+/// The text of a message that a person should see. The model's reasoning isn't part of it.
+priv fn visible_text(message: std.json.Value) -> str {
+    let .Some(content) = member(message, "content") else { return "" }
+    if content.as_str() is .Some(whole) { return whole.trim() }
+    let shown: Vec<str> = []
+    for part in items_of(content) ?? [] {
+        let kind = text_of(part, "type") ?? ""
+        if kind == "thinking" || kind == "reasoning" { continue }
+        for found in [part.as_str(), text_of(part, "text"), text_of(part, "inputText")] {
+            let said = (found ?? "").trim()
+            if said.is_empty() { continue }
+            shown.push(said)
+            break
+        }
+    }
+    std.text.join(shown, "\n")
+}
+
+/// The member at `key`, or none if it's missing or `null`.
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found.to_owned()) }
+}
+
+/// The trimmed string at `key`, or none if there's nothing in it.
+priv fn word_of_old(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = non_blank(v, key) else { return .None }
+    .Some(found.trim())
+}
+
+priv fn bool_of(v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_bool()
+}
+
+priv fn string(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn maybe_string(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(found) => string(found),
+        .None => std.json.Value.Null,
+    }
+}

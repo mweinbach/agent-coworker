@@ -1,0 +1,138 @@
+/// Small helpers for reading rows and writing values.
+namespace storage
+
+/// How deep stored JSON may nest. The TypeScript build allowed more than the usual 128.
+priv const MAX_STORED_DEPTH: u64 = 192
+
+priv fn run(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(sql)?
+}
+
+priv fn text_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<str> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    let .Some(text) = cell.as_str() else { return .None }
+    .Some(text.clone())
+}
+
+priv fn int_at(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    let .Some(cell) = rows.cell(row, column) else { return .None }
+    cell.as_i64()
+}
+
+/// The text in the column called `name`. Better than a position when a query has many columns.
+priv fn text_in(rows: bsqlite.RowSet, row: u64, name: str) -> Option<str> { text_at(rows, row, column_of(rows, name)) }
+
+priv fn int_in(rows: bsqlite.RowSet, row: u64, name: str) -> Option<i64> { int_at(rows, row, column_of(rows, name)) }
+
+priv fn flag_in(rows: bsqlite.RowSet, row: u64, name: str) -> bool { (int_in(rows, row, name) ?? 0) != 0 }
+
+/// A count or sequence number. A negative one is damage and reads as 0.
+priv fn count_in(rows: bsqlite.RowSet, row: u64, name: str) -> u64 { std.num.max(int_in(rows, row, name) ?? 0, 0).to_u64() }
+
+priv fn column_of(rows: bsqlite.RowSet, name: str) -> u64 {
+    for i in 0..rows.columns.len() {
+        if rows.columns[i].name == name { return i }
+    }
+    rows.columns.len()
+}
+
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+priv fn maybe_text(s: Option<str>) -> bsqlite.OwnedVal {
+    match s {
+        .Some(found) => bsqlite.OwnedVal.text(found),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn number(n: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(std.num.min(n, 9_223_372_036_854_775_807).to_i64()) }
+
+priv fn flag(b: bool) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(if b { 1 } else { 0 }) }
+
+priv fn json(v: std.json.Value) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(v.encode()) }
+
+priv fn maybe_json(v: Option<std.json.Value>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(found) => json(found),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+/// Inserts a row. If one with the same `key` exists, its other columns are updated, except `keep`.
+priv fn upsert(
+    mut tx: bsqlite.Database,
+    table: str,
+    key: Vec<str>,
+    keep: Vec<str>,
+    row: Vec<(str, bsqlite.OwnedVal)>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Vec<str> = []
+    let marks: Vec<str> = []
+    let updates: Vec<str> = []
+    let values: Vec<bsqlite.OwnedVal> = []
+    for (name, value) in row {
+        names.push(name.clone())
+        marks.push("?${names.len()}")
+        values.push(value.clone())
+        if !key.contains(name) && !keep.contains(name) { updates.push("${name} = excluded.${name}") }
+    }
+    let _ = tx.exec_params(
+        "INSERT INTO ${table} (${std.text.join(names, ", ")}) VALUES (${std.text.join(marks, ", ")})
+         ON CONFLICT(${std.text.join(key, ", ")}) DO UPDATE SET ${std.text.join(updates, ", ")}",
+        values,
+    )?
+}
+
+/// JSON from the database, or none if it can't be read.
+priv fn stored_json(raw: str) -> Option<std.json.Value> {
+    try std.json.decode_value_bytes(std.bytes.of_str(raw), MAX_STORED_DEPTH)
+}
+
+/// Like `stored_json`, for columns where JSON `null` also means nothing is there.
+priv fn json_in(rows: bsqlite.RowSet, row: u64, name: str) -> Option<std.json.Value> {
+    let .Some(raw) = text_in(rows, row, name) else { return .None }
+    let .Some(v) = stored_json(raw) else { return .None }
+    if v.is_null() { .None } else { .Some(v) }
+}
+
+/// The items of a stored JSON list. One that can't be read fails, so that saving the session again
+/// can't replace a chat with nothing.
+priv fn list_in(rows: bsqlite.RowSet, row: u64, name: str, session_id: str) -> Vec<std.json.Value> fails { Error } {
+    if text_in(rows, row, name) is .Some(raw) {
+        if stored_json(raw) is .Some(v) {
+            if items_of(v) is .Some(items) { return items }
+        }
+    }
+    fail .Validation { field: name.clone(), message: "session ${session_id} has a list that can't be read" }
+}
+
+priv fn items_of(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    let std.json.Value.List { items } = v else { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    .Some(out)
+}
+
+priv fn list_value(items: [std.json.Value]) -> std.json.Value {
+    let copy = items.to_vec()
+    std.json.Value.List { items: copy.items }
+}
+
+/// The string at `key` of a JSON object.
+priv fn text_of(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    found.as_str()
+}
+
+/// The word JSON uses for an enum, which is also what its column holds.
+priv fn word_of<T: wire.Json>(x: T) -> str {
+    let quoted = wire.encode<T>(x)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn from_word<T: wire.Json>(raw: str) -> Option<T> { try wire.decode<T>(std.json.Value.Str { value: raw.trim() }) }
+
+priv fn word_in<T: wire.Json>(rows: bsqlite.RowSet, row: u64, name: str) -> Option<T> {
+    let .Some(raw) = text_in(rows, row, name) else { return .None }
+    from_word<T>(raw)
+}

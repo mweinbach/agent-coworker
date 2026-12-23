@@ -764,7 +764,10 @@ pub fn normalize_memory_id(raw: &str) -> String {
     let mut sanitized = String::with_capacity(without_ext.len());
     let mut prev_dash = false;
     for ch in without_ext.chars() {
-        let keep = ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-');
+        // Letters of other scripts stay. Otherwise every Japanese name would be the same memory,
+        // and saving one would replace the last.
+        let keep =
+            !ch.is_ascii() || ch.is_ascii_alphanumeric() || matches!(ch, '/' | '.' | '_' | '-');
         if keep {
             if ch == '-' {
                 if !prev_dash {
@@ -810,6 +813,20 @@ fn truncate_for_prompt(content: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_in_other_scripts_are_different_memories() {
+        for (name, id) in [
+            ("日本語", "日本語"),
+            ("中文 笔记", "中文-笔记"),
+            ("Café", "café"),
+            ("  Arch Notes.md ", "arch-notes"),
+            ("!!", "memory"),
+        ] {
+            assert_eq!(normalize_stored_memory_id(name), id);
+            assert_eq!(normalize_stored_memory_id(id), id);
+        }
+    }
 
     #[test]
     fn legacy_import_skips_oversized_files_and_enforces_cumulative_budget() {

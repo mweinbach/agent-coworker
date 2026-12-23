@@ -1,0 +1,195 @@
+/// Lists of sessions, and single facts about them that don't need the whole record.
+namespace storage
+
+/// A chat in a list, without its messages.
+pub struct SessionSummary {
+    pub session_id: str,
+    pub title: str,
+    pub title_source: protocol.TitleSource,
+    pub title_model: Option<str>,
+    pub provider: protocol.ProviderId,
+    pub model: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub message_count: u64,
+    pub revision: u64,
+    pub has_pending_ask: bool,
+    pub has_pending_approval: bool,
+}
+
+pub struct RootThread {
+    pub session: SessionSummary,
+    pub working_directory: str,
+    /// The project it was moved to, or else its working directory.
+    pub project_path: str,
+    pub last_message_preview: str,
+    pub execution_state: Option<ExecutionState>,
+    pub metadata: ThreadMetadata,
+    pub journal_tail: u64,
+}
+
+/// The chats of one project, read in one go.
+pub struct RootThreads {
+    /// The project asked for. None lists every chat.
+    pub workspace: Option<str>,
+    pub threads: Vec<RootThread>,
+    /// Stored chats that belong to another project.
+    pub elsewhere: Set<str>,
+}
+
+pub struct MessagePage { pub messages: Vec<std.json.Value>, pub total: u64 }
+
+/// Whether a loaded chat that isn't in `threads` belongs in the list. A chat moved to another project
+/// keeps the folder it runs in, so what's stored wins. One that was never saved belongs where it runs.
+pub fn RootThreads.includes_unsaved(list: RootThreads, thread_id: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let .Some(workspace) = list.workspace else { return true }
+    !list.elsewhere.contains(thread_id) && (cwd == workspace || config.same_workspace(cwd, workspace))
+}
+
+/// Every chat that isn't an agent, most recently changed first. `workspace` keeps only those that ran there.
+pub fn SessionDb.summaries(mut db: SessionDb, workspace: Option<str>) -> Vec<SessionSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet {
+        tx.query("SELECT * FROM sessions WHERE session_kind = 'root' ORDER BY updated_at DESC")?
+    })?
+    let matches = PathMatches.new(workspace)
+    let out: Vec<SessionSummary> = []
+    for i in 0..rows.len() {
+        if !matches.has(text_in(rows, i, "working_directory") ?? "") { continue }
+        if summary_from(rows, i) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// Every stored chat a user started, with what a chat list shows. Chats that belong to a task or an
+/// agent aren't in it.
+pub fn SessionDb.root_threads(mut db: SessionDb, workspace: Option<str>) -> RootThreads needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tails: Map<str, u64> = Map.new()
+    let rows = db.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet {
+        let ends = tx.query(
+            """
+            SELECT s.session_id,
+              (SELECT j.seq FROM thread_journal_events j WHERE j.thread_id = s.session_id ORDER BY j.seq DESC LIMIT 1) AS tail
+            FROM sessions s WHERE s.session_kind = 'root'
+            """)?
+        for i in 0..ends.len() {
+            if text_at(ends, i, 0) is .Some(id) { tails.insert(id, count_in(ends, i, "tail")) }
+        }
+        tx.query(
+            """
+            SELECT s.session_id, s.title, s.title_source, s.title_model, s.provider, s.model, s.created_at, s.updated_at,
+              s.message_count, s.last_event_seq, s.has_pending_ask, s.has_pending_approval, s.working_directory,
+              s.execution_state, s.last_message_preview, m.pinned, m.pinned_at, m.archived, m.archived_at, m.project_id,
+              m.project_path, m.section_id, m.unread, m.updated_at AS metadata_updated_at
+            FROM sessions s
+            JOIN session_state st ON st.session_id = s.session_id
+            LEFT JOIN thread_metadata m ON m.thread_id = s.session_id
+            WHERE s.session_kind = 'root' AND s.parent_session_id IS NULL AND s.role IS NULL AND s.agent_type IS NULL
+              AND NOT EXISTS (SELECT 1 FROM task_threads t WHERE t.session_id = s.session_id)
+            """)?
+    })?
+    let matches = PathMatches.new(workspace)
+    let list = RootThreads { workspace: workspace.clone(), threads: [], elsewhere: Set.new() }
+    for i in 0..rows.len() {
+        let id = text_in(rows, i, "session_id") ?? ""
+        let folder = text_in(rows, i, "working_directory") ?? ""
+        let project = text_in(rows, i, "project_path") ?? folder
+        if !matches.has(project) {
+            let _ = list.elsewhere.insert(id)
+            continue
+        }
+        let .Some(session) = summary_from(rows, i) else { continue }
+        list.threads.push(RootThread {
+            session,
+            working_directory: folder,
+            project_path: project,
+            last_message_preview: text_in(rows, i, "last_message_preview") ?? "",
+            execution_state: word_in<ExecutionState>(rows, i, "execution_state"),
+            metadata: metadata_from(rows, i, id, "metadata_updated_at"),
+            journal_tail: tails.lookup(id) ?? 0,
+        })
+    }
+    list
+}
+
+/// The agents directly under a session, oldest first.
+pub fn SessionDb.agents(mut db: SessionDb, parent_session_id: str) -> Vec<SessionRecord> needs { std.sys.Fs } fails {
+    Error, bsqlite.Error
+} {
+    let parent = parent_session_id.trim()
+    if parent.is_empty() { return [] }
+    db.read(|mut tx: bsqlite.Database| -> Vec<SessionRecord> {
+        let rows = tx.query_params(
+            "SELECT session_id FROM sessions WHERE parent_session_id = ?1 AND session_kind != 'root' ORDER BY created_at, rowid",
+            [text(parent)],
+        )?
+        let out: Vec<SessionRecord> = []
+        for i in 0..rows.len() {
+            if read_record(mut tx, text_at(rows, i, 0) ?? "")? is .Some(record) { out.push(record) }
+        }
+        out
+    })?
+}
+
+/// Every folder a stored session ran in, so a change to all workspaces can reach the ones that aren't open.
+pub fn SessionDb.working_directories(mut db: SessionDb) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet {
+        tx.query("SELECT DISTINCT working_directory FROM sessions WHERE working_directory != ''")?
+    })?
+    let out: Vec<str> = []
+    for i in 0..rows.len() { if text_at(rows, i, 0) is .Some(path) { out.push(path) } }
+    out
+}
+
+pub fn SessionDb.working_directory(mut db: SessionDb, session_id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Option<str> {
+        text_at(tx.query_params("SELECT working_directory FROM sessions WHERE session_id = ?1", [text(session_id)])?, 0, 0)
+    })?
+}
+
+/// Up to `limit` messages from `offset`, but at least one if there is one.
+pub fn SessionDb.messages(mut db: SessionDb, session_id: str, offset: u64, limit: u64) -> MessagePage needs { std.sys.Fs } fails {
+    Error, bsqlite.Error
+} {
+    let rows = db.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet {
+        tx.query_params("SELECT messages_json FROM session_state WHERE session_id = ?1", [text(session_id)])?
+    })?
+    if rows.is_empty() { return MessagePage { messages: [], total: 0 } }
+    let all = list_in(rows, 0, "messages_json", session_id)?
+    let start = std.num.min(offset, all.len())
+    let count = std.num.min(std.num.max(limit, 1), all.len() - start)
+    MessagePage { messages: all.slice(start, start + count), total: all.len() }
+}
+
+/// None if the session uses a provider this build doesn't know.
+priv fn summary_from(rows: bsqlite.RowSet, i: u64) -> Option<SessionSummary> {
+    let .Some(provider) = protocol.ProviderId.parse(text_in(rows, i, "provider") ?? "") else { return .None }
+    .Some(SessionSummary {
+        session_id: text_in(rows, i, "session_id") ?? "",
+        title: text_in(rows, i, "title") ?? "",
+        title_source: word_in<protocol.TitleSource>(rows, i, "title_source") ?? .Default,
+        title_model: text_in(rows, i, "title_model"),
+        provider,
+        model: text_in(rows, i, "model") ?? "",
+        created_at: text_in(rows, i, "created_at") ?? "",
+        updated_at: text_in(rows, i, "updated_at") ?? "",
+        message_count: count_in(rows, i, "message_count"),
+        revision: count_in(rows, i, "last_event_seq"),
+        has_pending_ask: flag_in(rows, i, "has_pending_ask"),
+        has_pending_approval: flag_in(rows, i, "has_pending_approval"),
+    })
+}
+
+/// Whether paths are the same as `target`. Following links means asking the disk, so each answer is
+/// kept: many chats share a folder.
+struct PathMatches { target: Option<str>, known: Map<str, bool> }
+
+fn PathMatches.new(target: Option<str>) -> PathMatches { PathMatches { target: target.clone(), known: Map.new() } }
+
+fn PathMatches.has(mut m: PathMatches, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(target) = m.target else { return true }
+    if path == target { return true }
+    if m.known.lookup(path) is .Some(answer) { return answer }
+    let answer = config.same_workspace(path, target)
+    m.known.insert(path.clone(), answer)
+    answer
+}

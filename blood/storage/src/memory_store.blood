@@ -1,0 +1,263 @@
+/// The user's memories: one `memory.sqlite` in each workspace and one in `~/.cowork`.
+///
+/// Every call opens the database and closes it again. That is rare enough, and it means the path is
+/// checked each time and a file that was replaced is noticed.
+namespace storage
+
+/// The memory that is always part of the prompt.
+pub const HOT_MEMORY_ID: str = "hot"
+/// Limits for the one-time import of Markdown memories: for one file, and for all of them together.
+priv const MAX_FILE_BYTES: u64 = 1_048_576
+priv const MAX_IMPORT_BYTES: u64 = 16_777_216
+
+@derive(Copy, Eq, Show)
+pub enum MemoryScope { Workspace, User }
+
+@derive(Eq, Show)
+pub struct Memory {
+    pub id: str,
+    pub scope: MemoryScope,
+    pub content: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+pub struct MemoryStore { pub workspace_db: str, pub user_db: str }
+
+/// The memories of one scope or of both, last changed first.
+pub fn MemoryStore.list(store: MemoryStore, scope: Option<MemoryScope>) -> Vec<Memory> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let all: Vec<Memory> = []
+    for s in store.scopes(scope) {
+        let rows = store.with_db(s, |mut db: bsqlite.Database| -> bsqlite.RowSet {
+            db.query("SELECT * FROM memories ORDER BY updated_at DESC, id")?
+        })?
+        for i in 0..rows.len() { all.push(memory_from(rows, i, s)) }
+    }
+    all.sort_by { (a, b) -> Ordering => b.updated_at.cmp(a.updated_at) }
+    all
+}
+
+/// Without a scope, a memory of the workspace comes before one of the user.
+pub fn MemoryStore.get(store: MemoryStore, id: str, scope: Option<MemoryScope>) -> Option<Memory> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let key = memory_id(id)
+    for s in store.scopes(scope) {
+        let rows = store.with_db(s, |mut db: bsqlite.Database| -> bsqlite.RowSet {
+            db.query_params("SELECT * FROM memories WHERE id = ?1", [text(key)])?
+        })?
+        if !rows.is_empty() { return .Some(memory_from(rows, 0, s)) }
+    }
+    .None
+}
+
+/// Saves a memory, under a new random id if none is given. Unless it may `replace` the one with that
+/// id, that is a `Conflict`.
+pub fn MemoryStore.save(store: MemoryStore, scope: MemoryScope, id: Option<str>, content: str, replace: bool) -> Memory needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let key = ""
+    if id is .Some(given) { if !given.trim().is_empty() { key = memory_id(given) } }
+    if key.is_empty() { key = std.Uuid.v4()?.text() }
+    store.with_db(scope, |mut db: bsqlite.Database| -> Memory { save_as(mut db, scope, key, content.trim(), replace)? })?
+}
+
+priv fn save_as(mut db: bsqlite.Database, scope: MemoryScope, id: str, content: str, replace: bool) -> Memory needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, bsqlite.Error } {
+    let now = config.now_iso()
+    db.transaction_immediate(|mut tx: bsqlite.Database| -> Memory {
+        let old = tx.query_params("SELECT created_at FROM memories WHERE id = ?1", [text(id)])?
+        if !old.is_empty() && !replace {
+            fail Error.Conflict { message: "Memory \"${id}\" already exists. Edit it or use a different title." }
+        }
+        let saved = Memory {
+            id: id.clone(),
+            scope,
+            content: content.clone(),
+            created_at: text_at(old, 0, 0) ?? now.clone(),
+            updated_at: now.clone(),
+        }
+        add_memory(mut tx, saved)?
+        saved
+    })?
+}
+
+/// Says whether there was such a memory.
+pub fn MemoryStore.remove(store: MemoryStore, scope: MemoryScope, id: str) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let key = memory_id(id)
+    store.with_db(scope, |mut db: bsqlite.Database| -> bool {
+        db.exec_params("DELETE FROM memories WHERE id = ?1", [text(key)])? > 0
+    })?
+}
+
+/// The memories whose id or text contains `query`, in any case.
+pub fn MemoryStore.search(store: MemoryStore, query: str, scope: Option<MemoryScope>) -> Vec<Memory> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let wanted = std.text.lower(query.trim())
+    if wanted.is_empty() { return [] }
+    store.list(scope)?.filter { m => std.text.lower(m.id).contains(wanted) || std.text.lower(m.content).contains(wanted) }
+}
+
+/// The id a memory is stored under: `name` in lower case, without `.md`, with a dash for anything that
+/// doesn't belong in an id.
+pub fn memory_id(name: str) -> str {
+    let trimmed = name.trim()
+    if std.text.eq_ignore_ascii_case(trimmed, "agent.md") { return HOT_MEMORY_ID }
+    let lower = std.text.lower(trimmed).replace("\\", "/")
+    let end = if lower.ends_with(".md") { lower.len() - 3 } else { lower.len() }
+    let id = std.bytes.Bytes.new()
+    let dash = true
+    for i in 0..end {
+        let b = lower.byte(i)
+        // Letters of other scripts stay. Otherwise all Japanese names would be the same memory.
+        let keep = b >= 128 || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '_'
+        if keep { id.push_byte(b) } else if !dash { id.push_byte('-') }
+        dash = !keep
+    }
+    let made = id.into_str_lossy()
+    if made.ends_with("-") { made = made[0..made.len() - 1].clone() }
+    if made.is_empty() { "memory" } else { made }
+}
+
+/// A workspace that is the home folder shares its file with the user, so it's one scope.
+priv fn MemoryStore.scopes(store: MemoryStore, scope: Option<MemoryScope>) -> Vec<MemoryScope> needs { std.sys.Fs } {
+    if scope is .Some(one) { return [one] }
+    if config.same_path(store.workspace_db, store.user_db) { [.Workspace] } else { [.Workspace, .User] }
+}
+
+priv fn MemoryStore.with_db<T>(
+    store: MemoryStore,
+    scope: MemoryScope,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError, E } {
+    let path = if scope is .User { store.user_db } else { store.workspace_db }
+    let dir = std.path.parent_in(std.path.host_flavor(), path) catch {
+        NotFound => fail Error.InvalidPath { message: "${path} has no folder" }
+    }
+    config.ensure_private_dir(dir)?
+    // A repository could bring a `.cowork` that leads to someone else's memories.
+    if scope is .Workspace && !(std.sys.Fs.lstat(dir)?.kind is .Dir) {
+        fail Error.InvalidPath { message: "${dir} is a link or not a folder, so it can't hold a workspace's memories" }
+    }
+    for suffix in ["", "-wal", "-shm"] { refuse_link("${path}${suffix}")? }
+
+    config.create_private_file(path)?
+    let db = open_when_free(path, true, std.crypto.SipKey.random()?, 5_000)?
+    defer bsqlite.Database.close(move db)
+    run(mut db, "PRAGMA busy_timeout=5000")?
+    run(mut db, "PRAGMA journal_mode=WAL")?
+    run(mut db, "PRAGMA synchronous=NORMAL")?
+    harden_sqlite_family(path)
+    run(mut db, "CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")?
+    run(mut db, "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")?
+    run(mut db, "CREATE INDEX IF NOT EXISTS idx_memories_updated_at ON memories(updated_at DESC)")?
+    if !imported(mut db)? {
+        let same = config.same_path(store.workspace_db, store.user_db)
+        let root = if scope is .Workspace && !same { std.path.parent_in(std.path.host_flavor(), dir) ?? "." } else { dir }
+        import_markdown(mut db, dir, root, MAX_FILE_BYTES, MAX_IMPORT_BYTES)?
+    }
+    let result = body(mut db)?
+    // Keeps the `-wal` file from growing. If another process is using the database, that waits for a later call.
+    run(mut db, "PRAGMA busy_timeout=0")?
+    let _ = checkpointed(mut db)
+    result
+}
+
+priv fn refuse_link(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let found = std.sys.Fs.lstat(path) catch { e => if e.kind is .NotFound { return } else { fail e } }
+    if !(found.kind is .File) { fail Error.InvalidPath { message: "${path} is a link or not a file, so it can't hold memories" } }
+}
+
+priv fn memory_from(rows: bsqlite.RowSet, i: u64, scope: MemoryScope) -> Memory {
+    Memory {
+        id: text_in(rows, i, "id") ?? "",
+        scope,
+        content: text_in(rows, i, "content") ?? "",
+        created_at: text_in(rows, i, "created_at") ?? "",
+        updated_at: text_in(rows, i, "updated_at") ?? "",
+    }
+}
+
+priv fn add_memory(mut tx: bsqlite.Database, m: Memory) needs { std.sys.Fs } fails { bsqlite.Error } {
+    upsert(mut tx, "memories", ["id"], ["created_at"], [
+        ("id", text(m.id)),
+        ("content", text(m.content)),
+        ("created_at", text(m.created_at)),
+        ("updated_at", text(m.updated_at)),
+    ])?
+}
+
+// The Markdown files memories were in before `memory.sqlite`.
+
+priv fn imported(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    text_at(db.query("SELECT value FROM meta WHERE key = 'legacy_import_done'")?, 0, 0) == .Some("1")
+}
+
+/// Copies `AGENT.md` and `memory/**/*.md` from `dir`, once. A file that is too long or that links to
+/// something outside `root` is left out. If one can't be read, nothing is saved and the next call tries
+/// again.
+fn import_markdown(mut db: bsqlite.Database, dir: str, root: str, max_file: u64, max_all: u64) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { bsqlite.Error, std.sys.IoError } {
+    let sources: Vec<(str, str)> = [(HOT_MEMORY_ID, config.join(dir, "AGENT.md"))]
+    let seen: Set<str> = Set.new()
+    find_markdown(config.join(dir, "memory"), "", root, mut seen, mut sources)?
+
+    let now = config.now_iso()
+    let left = max_all
+    let found: Vec<Memory> = []
+    for (id, path) in sources {
+        let .Some(real) = inside(path, root)? else { continue }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(real, std.num.min(max_file, left)) catch {
+            e => if e.kind is .NotFound | .Invalid { continue } else { fail e }
+        }
+        left -= bytes.len()
+        let content = bytes.into_str_lossy().trim()
+        if content.is_empty() { continue }
+        found.push(Memory { id: id.clone(), scope: .User, content, created_at: now.clone(), updated_at: now.clone() })
+    }
+    db.transaction_immediate(|mut tx: bsqlite.Database| {
+        // Another process may have been faster.
+        if imported(mut tx)? { return }
+        for m in found {
+            // The first file with an id wins, and so does a memory that is already there.
+            if tx.query_params("SELECT 1 FROM memories WHERE id = ?1", [text(m.id)])?.is_empty() { add_memory(mut tx, m)? }
+        }
+        run(mut tx, "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_import_done', '1')")?
+    })?
+}
+
+priv fn find_markdown(dir: str, prefix: str, root: str, mut seen: Set<str>, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails {
+    std.sys.IoError
+} {
+    let .Some(real) = inside(dir, root)? else { return }
+    // Links can form a circle.
+    if !seen.insert(real.clone()) { return }
+    let entries = std.sys.Fs.list(real) catch { e => if e.kind is .NotFound { return } else { fail e } }
+    for entry in entries {
+        let path = config.join(dir, entry.name)
+        let .Some(target) = inside(path, root)? else { continue }
+        let found = std.sys.Fs.lstat(target) catch { e => if e.kind is .NotFound { continue } else { fail e } }
+        let name = "${prefix}${entry.name}"
+        if found.kind is .Dir {
+            find_markdown(path, "${name}/", root, mut seen, mut out)?
+        } else if found.kind is .File && std.text.lower(entry.name).ends_with(".md") {
+            out.push((memory_id_of_file(name), path))
+        }
+    }
+}
+
+/// `memory/hot.md` is `hot`, but `memory/AGENT.md` is only `agent`, as in Rust.
+priv fn memory_id_of_file(name: str) -> str { if std.text.eq_ignore_ascii_case(name, "agent.md") { "agent" } else { memory_id(name) } }
+
+/// The real path of `path` if it's inside `root`.
+priv fn inside(path: str, root: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let real = std.sys.Fs.resolve(path) catch { e => if e.kind is .NotFound { return .None } else { fail e } }
+    if config.is_inside(root, real) { .Some(real) } else { .None }
+}

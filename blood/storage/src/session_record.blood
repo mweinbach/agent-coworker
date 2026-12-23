@@ -1,0 +1,329 @@
+/// A session as `sessions.db` holds it: a row in `sessions`, one in `session_state`, and an event for
+/// each save.
+namespace storage
+
+@derive(Copy, Eq, Show, wire.Json)
+@wire.Json(case: "snake")
+pub enum ExecutionState { PendingInit, Running, Completed, Errored, Interrupted, Closed }
+
+/// Whether some process has to be working on a session in this state.
+pub fn ExecutionState.needs_owner(s: ExecutionState) -> bool { s is .PendingInit || s is .Running }
+
+@derive(Copy, Eq, Show, wire.Json)
+pub enum SessionStatus { Active, Closed }
+
+/// Everything about a session that a save writes.
+pub struct SessionData {
+    pub session_kind: protocol.SessionKind = .Root,
+    pub parent_session_id: Option<str> = .None,
+    pub role: Option<str> = .None,
+    pub mode: Option<str> = .None,
+    pub depth: Option<i64> = .None,
+    pub nickname: Option<str> = .None,
+    pub task_type: Option<str> = .None,
+    pub target_paths: Option<Vec<str>> = .None,
+    pub profile: Option<std.json.Value> = .None,
+    pub requested_model: Option<str> = .None,
+    pub effective_model: Option<str> = .None,
+    pub requested_reasoning_effort: Option<str> = .None,
+    pub effective_reasoning_effort: Option<str> = .None,
+    pub execution_state: Option<ExecutionState> = .None,
+    pub last_message_preview: Option<str> = .None,
+    pub title: str,
+    pub title_source: protocol.TitleSource = .Default,
+    pub title_model: Option<str> = .None,
+    pub provider: protocol.ProviderId,
+    pub model: str,
+    pub working_directory: str,
+    pub output_directory: Option<str> = .None,
+    pub uploads_directory: Option<str> = .None,
+    pub provider_options: Option<std.json.Value> = .None,
+    pub sandbox: Option<config.Sandbox> = .None,
+    pub enable_mcp: bool = true,
+    pub backups_enabled_override: Option<bool> = .None,
+    /// Kept from the first save.
+    pub created_at: str,
+    pub updated_at: str,
+    pub status: SessionStatus = .Active,
+    pub has_pending_ask: bool = false,
+    pub has_pending_approval: bool = false,
+    pub system_prompt: str = "",
+    pub messages: Vec<std.json.Value> = [],
+    /// How many messages memory has been made from. All of them when not given.
+    pub last_memory_generated_index: Option<u64> = .None,
+    pub provider_state: Option<std.json.Value> = .None,
+    pub todos: Vec<std.json.Value> = [],
+    pub harness_context: Option<std.json.Value> = .None,
+    pub cost_tracker: Option<std.json.Value> = .None,
+}
+
+pub struct SessionRecord {
+    pub session_id: str,
+    /// The number of the last save. It goes up by one each time.
+    pub revision: u64,
+    pub message_count: u64,
+    pub data: SessionData,
+}
+
+/// One save of a session and the event that records why.
+pub struct SessionChange {
+    pub session_id: str,
+    pub event_type: str,
+    /// `data.updated_at` when not given.
+    pub event_ts: Option<str> = .None,
+    pub direction: str = "system",
+    pub payload: Option<std.json.Value> = .None,
+    pub data: SessionData,
+}
+
+/// What a save wrote.
+pub struct SavedSession { pub revision: u64, pub data: SessionData }
+
+/// Saves a session and returns its new revision, or none if it or its parent was deleted.
+///
+/// With `expected_revision` it fails with `Conflict` if another writer saved in between. Use 0 for a
+/// session that must be new.
+pub fn SessionDb.save_session(mut db: SessionDb, change: SessionChange, expected_revision: Option<u64>) -> Option<u64> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    db.write("persist_session_mutation", |mut tx: bsqlite.Database| -> Option<u64> {
+        if was_deleted(mut tx, change.session_id, change.data.parent_session_id)? { return .None }
+        .Some(save_change(mut tx, change, change.data, expected_revision)?)
+    })?
+}
+
+/// Saves a session after `adjust` has compared it with the stored one, in the same transaction. Use it
+/// for a writer that owns only part of a session, so it can keep what others saved.
+pub fn SessionDb.save_session_adjusted(
+    mut db: SessionDb,
+    change: SessionChange,
+    adjust: |Option<SessionRecord>, mut SessionData| -> (),
+) -> Option<SavedSession> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} {
+    db.write("persist_session_mutation", |mut tx: bsqlite.Database| -> Option<SavedSession> {
+        if was_deleted(mut tx, change.session_id, change.data.parent_session_id)? { return .None }
+        let data = change.data.clone()
+        adjust(read_record(mut tx, change.session_id)?, mut data)
+        let revision = save_change(mut tx, change, data, .None)?
+        .Some(SavedSession { revision, data })
+    })?
+}
+
+/// Reads a session. None if there isn't one, or if it uses a provider this build doesn't know.
+pub fn SessionDb.session(mut db: SessionDb, session_id: str) -> Option<SessionRecord> needs { std.sys.Fs } fails {
+    Error, bsqlite.Error
+} {
+    db.read(|mut tx: bsqlite.Database| -> Option<SessionRecord> { read_record(mut tx, session_id)? })?
+}
+
+/// Reads a session only if its revision isn't `known_revision`, to skip decoding a long chat that
+/// hasn't changed. Fails with `NotFound` if a session that was saved before is gone.
+pub fn SessionDb.session_if_changed(mut db: SessionDb, session_id: str, known_revision: u64) -> Option<SessionRecord> needs {
+    std.sys.Fs
+} fails { Error, bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Option<SessionRecord> {
+        let current = revision_of(mut tx, session_id)?
+        if current == .Some(known_revision) || (current is .None && known_revision == 0) { return .None }
+        let .Some(record) = read_record(mut tx, session_id)? else { fail Error.NotFound { id: session_id.clone() } }
+        .Some(record)
+    })?
+}
+
+priv fn revision_of(mut tx: bsqlite.Database, session_id: str) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT last_event_seq FROM sessions WHERE session_id = ?1", [text(session_id)])?
+    if rows.is_empty() { .None } else { .Some(count_in(rows, 0, "last_event_seq")) }
+}
+
+/// Whether the session or its parent was deleted. A late save must not bring either back.
+priv fn was_deleted(mut tx: bsqlite.Database, session_id: str, parent: Option<str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !tx.query_params(
+        "SELECT 1 FROM deleted_sessions WHERE session_id = ?1 OR session_id = ?2",
+        [text(session_id), maybe_text(parent)],
+    )?.is_empty()
+}
+
+/// Saves `data` in place of `change.data`, which `adjust` may have changed.
+priv fn save_change(
+    mut tx: bsqlite.Database,
+    change: SessionChange,
+    data: SessionData,
+    expected_revision: Option<u64>,
+) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Error, bsqlite.Error } {
+    let id = change.session_id
+    let current = revision_of(mut tx, id)? ?? 0
+    if (expected_revision ?? current) != current {
+        fail Error.Conflict { message: "Session ${id} changed in another writer. Reload the thread and retry." }
+    }
+    let revision = current + 1
+    write_session(mut tx, id, data, revision)?
+    add_event(mut tx, id, revision, change.event_ts ?? data.updated_at, change.direction, change.event_type,
+        change.payload ?? std.json.object().finish())?
+    if (data.execution_state ?? .Completed).needs_owner() {
+        upsert(mut tx, "session_execution_leases", ["session_id"], [], [
+            ("session_id", text(id)),
+            ("owner_pid", number(std.sys.Process.pid().to_u64())),
+            ("updated_at", text(data.updated_at)),
+        ])?
+    } else {
+        let _ = tx.exec_params("DELETE FROM session_execution_leases WHERE session_id = ?1", [text(id)])?
+    }
+    revision
+}
+
+priv fn write_session(mut tx: bsqlite.Database, id: str, s: SessionData, revision: u64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let backups: Option<bool> = s.backups_enabled_override
+    let sandbox: Option<str> = s.sandbox.map { move sandbox => wire.encode<config.Sandbox>(sandbox) }
+    let state: Option<str> = s.execution_state.map { move state => word_of<ExecutionState>(state) }
+    let messages = s.messages.len()
+    upsert(mut tx, "sessions", ["session_id"], ["created_at"], [
+        ("session_id", text(id)),
+        ("session_kind", text(word_of<protocol.SessionKind>(s.session_kind))),
+        ("parent_session_id", maybe_text(s.parent_session_id)),
+        ("role", maybe_text(s.role)),
+        // `role` replaced it. Old values are only read.
+        ("agent_type", bsqlite.OwnedVal.Null),
+        ("mode", maybe_text(s.mode)),
+        ("depth", if s.depth is .Some(n) { bsqlite.OwnedVal.Int(n) } else { bsqlite.OwnedVal.Null }),
+        ("nickname", maybe_text(s.nickname)),
+        ("task_type", maybe_text(s.task_type)),
+        ("target_paths_json", if s.target_paths is .Some(paths) { text(wire.encode<Vec<str>>(paths)) } else { bsqlite.OwnedVal.Null }),
+        ("agent_profile_json", maybe_json(s.profile)),
+        ("requested_model", maybe_text(s.requested_model)),
+        ("effective_model", maybe_text(s.effective_model)),
+        ("requested_reasoning_effort", maybe_text(s.requested_reasoning_effort)),
+        ("effective_reasoning_effort", maybe_text(s.effective_reasoning_effort)),
+        ("execution_state", maybe_text(state)),
+        ("last_message_preview", maybe_text(s.last_message_preview)),
+        ("title", text(s.title)),
+        ("title_source", text(word_of<protocol.TitleSource>(s.title_source))),
+        ("title_model", maybe_text(s.title_model)),
+        ("provider", text(s.provider.text())),
+        ("model", text(s.model)),
+        ("working_directory", text(s.working_directory)),
+        ("output_directory", maybe_text(s.output_directory)),
+        ("uploads_directory", maybe_text(s.uploads_directory)),
+        ("enable_mcp", flag(s.enable_mcp)),
+        ("backups_enabled_override", if backups is .Some(on) { flag(on) } else { bsqlite.OwnedVal.Null }),
+        ("created_at", text(s.created_at)),
+        ("updated_at", text(s.updated_at)),
+        ("status", text(word_of<SessionStatus>(s.status))),
+        ("has_pending_ask", flag(s.has_pending_ask)),
+        ("has_pending_approval", flag(s.has_pending_approval)),
+        ("message_count", number(messages)),
+        ("last_event_seq", number(revision)),
+    ])?
+    upsert(mut tx, "session_state", ["session_id"], [], [
+        ("session_id", text(id)),
+        ("system_prompt", text(s.system_prompt)),
+        ("messages_json", json(list_value(s.messages))),
+        ("last_memory_generated_index", number(std.num.min(s.last_memory_generated_index ?? messages, messages))),
+        ("provider_state_json", maybe_json(s.provider_state)),
+        ("provider_options_json", maybe_json(s.provider_options)),
+        ("sandbox_json", maybe_text(sandbox)),
+        ("todos_json", json(list_value(s.todos))),
+        ("harness_context_json", json(s.harness_context ?? std.json.Value.Null)),
+        ("cost_tracker_json", maybe_json(s.cost_tracker)),
+    ])?
+}
+
+priv fn add_event(
+    mut tx: bsqlite.Database,
+    session_id: str,
+    seq: u64,
+    ts: str,
+    direction: str,
+    event_type: str,
+    payload: std.json.Value,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        "INSERT INTO session_events (session_id, seq, ts, direction, event_type, payload_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        [text(session_id), number(seq), text(ts), text(direction), text(event_type), json(payload)],
+    )?
+}
+
+priv fn read_record(mut tx: bsqlite.Database, session_id: str) -> Option<SessionRecord> needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let rows = tx.query_params(
+        """
+        SELECT s.*, st.*,
+          COALESCE(s.role, CASE s.agent_type WHEN 'general' THEN 'worker' WHEN 'explore' THEN 'explorer' ELSE s.agent_type END)
+            AS current_role
+        FROM sessions s JOIN session_state st ON st.session_id = s.session_id
+        WHERE s.session_id = ?1
+        """,
+        [text(session_id)],
+    )?
+    if rows.is_empty() { return .None }
+    let .Some(provider) = protocol.ProviderId.parse(text_in(rows, 0, "provider") ?? "") else { return .None }
+    let memory_index: Option<i64> = int_in(rows, 0, "last_memory_generated_index")
+    let backups: Option<i64> = int_in(rows, 0, "backups_enabled_override")
+    let data = SessionData {
+        session_kind: kind_from(text_in(rows, 0, "session_kind") ?? ""),
+        parent_session_id: text_in(rows, 0, "parent_session_id"),
+        role: text_in(rows, 0, "current_role"),
+        mode: text_in(rows, 0, "mode"),
+        depth: int_in(rows, 0, "depth"),
+        nickname: text_in(rows, 0, "nickname"),
+        task_type: text_in(rows, 0, "task_type"),
+        target_paths: paths_from(text_in(rows, 0, "target_paths_json")),
+        profile: json_in(rows, 0, "agent_profile_json"),
+        requested_model: text_in(rows, 0, "requested_model"),
+        effective_model: text_in(rows, 0, "effective_model"),
+        requested_reasoning_effort: text_in(rows, 0, "requested_reasoning_effort"),
+        effective_reasoning_effort: text_in(rows, 0, "effective_reasoning_effort"),
+        execution_state: word_in<ExecutionState>(rows, 0, "execution_state"),
+        last_message_preview: text_in(rows, 0, "last_message_preview"),
+        title: text_in(rows, 0, "title") ?? "",
+        title_source: word_in<protocol.TitleSource>(rows, 0, "title_source") ?? .Default,
+        title_model: text_in(rows, 0, "title_model"),
+        provider,
+        model: text_in(rows, 0, "model") ?? "",
+        working_directory: text_in(rows, 0, "working_directory") ?? "",
+        output_directory: text_in(rows, 0, "output_directory"),
+        uploads_directory: text_in(rows, 0, "uploads_directory"),
+        provider_options: json_in(rows, 0, "provider_options_json"),
+        sandbox: sandbox_from(text_in(rows, 0, "sandbox_json")),
+        enable_mcp: flag_in(rows, 0, "enable_mcp"),
+        backups_enabled_override: backups.map { move n => n != 0 },
+        created_at: text_in(rows, 0, "created_at") ?? "",
+        updated_at: text_in(rows, 0, "updated_at") ?? "",
+        status: word_in<SessionStatus>(rows, 0, "status") ?? .Active,
+        has_pending_ask: flag_in(rows, 0, "has_pending_ask"),
+        has_pending_approval: flag_in(rows, 0, "has_pending_approval"),
+        system_prompt: text_in(rows, 0, "system_prompt") ?? "",
+        messages: list_in(rows, 0, "messages_json", session_id)?,
+        last_memory_generated_index: memory_index.map { move n => std.num.max(n, 0).to_u64() },
+        provider_state: json_in(rows, 0, "provider_state_json"),
+        todos: list_in(rows, 0, "todos_json", session_id)?,
+        harness_context: json_in(rows, 0, "harness_context_json"),
+        cost_tracker: json_in(rows, 0, "cost_tracker_json"),
+    }
+    .Some(SessionRecord {
+        session_id: session_id.clone(),
+        revision: count_in(rows, 0, "last_event_seq"),
+        message_count: count_in(rows, 0, "message_count"),
+        data,
+    })
+}
+
+/// `subagent` is what early versions wrote.
+priv fn kind_from(raw: str) -> protocol.SessionKind {
+    match raw.trim() {
+        "agent" | "subagent" => .Agent,
+        _ => .Root,
+    }
+}
+
+priv fn paths_from(stored: Option<str>) -> Option<Vec<str>> {
+    let .Some(raw) = stored else { return .None }
+    try wire.parse<Vec<str>>(raw)
+}
+
+/// A stored policy that can't be read must not turn into the workspace's wider default, so it becomes
+/// the strictest one: read only, no network, and a working sandbox required.
+priv fn sandbox_from(stored: Option<str>) -> Option<config.Sandbox> {
+    let .Some(raw) = stored else { return .None }
+    if raw.trim() == "null" { return .None }
+    let parsed: Option<config.Sandbox> = try wire.parse<config.Sandbox>(raw)
+    .Some(parsed ?? config.Sandbox { mode: .ReadOnly, network: false, require_backend: true })
+}

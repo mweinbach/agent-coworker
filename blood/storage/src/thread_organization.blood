@@ -1,0 +1,296 @@
+/// How a user arranges chats: pinned, archived, unread, moved to a project, or put in a section of one.
+namespace storage
+
+priv const MAX_SECTIONS: u64 = 100
+priv const MAX_SECTION_ID: u64 = 64
+priv const MAX_SECTION_NAME: u64 = 80
+
+pub struct ThreadMetadata {
+    pub thread_id: str,
+    pub pinned: bool = false,
+    pub pinned_at: Option<str> = .None,
+    pub archived: bool = false,
+    pub archived_at: Option<str> = .None,
+    /// Set together with `project_path` when the chat was moved from the folder it runs in.
+    pub project_id: Option<str> = .None,
+    pub project_path: Option<str> = .None,
+    pub section_id: Option<str> = .None,
+    pub unread: bool = false,
+    /// Empty if nothing was ever changed.
+    pub updated_at: str = "",
+}
+
+/// What to change about a chat. Anything left out stays as it is.
+pub struct MetadataPatch {
+    pub pinned: Option<bool> = .None,
+    /// Now when the chat becomes pinned, unless given.
+    pub pinned_at: std.FieldPatch<str> = .Unchanged,
+    pub archived: Option<bool> = .None,
+    /// Now when the chat becomes archived, unless given.
+    pub archived_at: std.FieldPatch<str> = .Unchanged,
+    pub project_id: std.FieldPatch<str> = .Unchanged,
+    pub project_path: std.FieldPatch<str> = .Unchanged,
+    pub section_id: std.FieldPatch<str> = .Unchanged,
+    pub unread: Option<bool> = .None,
+    pub updated_at: Option<str> = .None,
+}
+
+pub struct ThreadSection {
+    pub section_id: str,
+    pub project_path: str,
+    pub name: str,
+    pub position: u64,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+pub fn SessionDb.metadata(mut db: SessionDb, thread_id: str) -> Option<ThreadMetadata> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Option<ThreadMetadata> { read_metadata(mut tx, thread_id)? })?
+}
+
+/// Changes how a chat is arranged and returns the result. Moving it to another project takes it out of
+/// its section.
+pub fn SessionDb.update_metadata(mut db: SessionDb, thread_id: str, patch: MetadataPatch) -> ThreadMetadata needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = config.now_iso()
+    db.write("upsert_thread_metadata", |mut tx: bsqlite.Database| -> ThreadMetadata {
+        let found = tx.query_params("SELECT working_directory FROM sessions WHERE session_id = ?1", [text(thread_id)])?
+        let .Some(folder) = text_at(found, 0, 0) else { fail Error.NotFound { id: thread_id.clone() } }
+        let old = read_metadata(mut tx, thread_id)? ?? ThreadMetadata { thread_id: thread_id.clone() }
+        let pinned = patch.pinned ?? old.pinned
+        let archived = patch.archived ?? old.archived
+        let project_id = patched(patch.project_id, old.project_id)
+        let project_path = patched(patch.project_path, old.project_path)
+        if project_id.is_some() != project_path.is_some() {
+            fail Error.Validation { field: "projectOverride", message: "projectId and projectPath must be set or cleared together" }
+        }
+        if project_id is .Some(id) { not_blank("projectId", id)? }
+        if project_path is .Some(path) { not_blank("projectPath", path)? }
+        let moved = project_path != old.project_path
+        let section_id = patched(patch.section_id, if moved { .None } else { old.section_id })
+        if section_id is .Some(id) { check_section(mut tx, id, project_path ?? folder)? }
+        let next = ThreadMetadata {
+            thread_id: thread_id.clone(),
+            pinned,
+            pinned_at: since(patch.pinned_at, pinned, old.pinned_at, now),
+            archived,
+            archived_at: since(patch.archived_at, archived, old.archived_at, now),
+            project_id,
+            project_path,
+            section_id,
+            unread: patch.unread ?? old.unread,
+            updated_at: if patch.updated_at is .Some(at) { at.clone() } else { now.clone() },
+        }
+        upsert(mut tx, "thread_metadata", ["thread_id"], [], [
+            ("thread_id", text(thread_id)),
+            ("pinned", flag(next.pinned)),
+            ("pinned_at", maybe_text(next.pinned_at)),
+            ("archived", flag(next.archived)),
+            ("archived_at", maybe_text(next.archived_at)),
+            ("project_id", maybe_text(next.project_id)),
+            ("project_path", maybe_text(next.project_path)),
+            ("section_id", maybe_text(next.section_id)),
+            ("unread", flag(next.unread)),
+            ("updated_at", text(next.updated_at)),
+        ])?
+        count_organization_change(mut tx)?
+        next
+    })?
+}
+
+/// The sections of a project, in order.
+pub fn SessionDb.sections(mut db: SessionDb, project_path: str) -> Vec<ThreadSection> needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    not_blank("projectPath", project_path)?
+    db.read(|mut tx: bsqlite.Database| -> Vec<ThreadSection> { read_sections(mut tx, project_path)? })?
+}
+
+/// Adds a section, or renames or moves the one with this id. A new one goes last and an old one stays
+/// where it is, unless `position` is given. The others move to make room.
+pub fn SessionDb.save_section(
+    mut db: SessionDb,
+    project_path: str,
+    section_id: str,
+    name: str,
+    position: Option<u64>,
+) -> ThreadSection needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} {
+    check_section_id(section_id)?
+    not_blank("projectPath", project_path)?
+    let title = section_name(name)?
+    let now = config.now_iso()
+    db.write("upsert_thread_section", |mut tx: bsqlite.Database| -> ThreadSection {
+        let elsewhere = tx.query_params(
+            "SELECT 1 FROM thread_sections WHERE section_id = ?1 AND project_path != ?2",
+            [text(section_id), text(project_path)],
+        )?
+        if !elsewhere.is_empty() { fail Error.Conflict { message: "Section already belongs to a different project" } }
+        // The column ignores case, so this does too.
+        let same_name = tx.query_params(
+            "SELECT 1 FROM thread_sections WHERE project_path = ?1 AND name = ?2 AND section_id != ?3",
+            [text(project_path), text(title), text(section_id)],
+        )?
+        if !same_name.is_empty() { fail Error.Conflict { message: "A section with this name already exists in the project" } }
+
+        let others: Vec<ThreadSection> = []
+        let old: Option<ThreadSection> = .None
+        for section in read_sections(mut tx, project_path)? {
+            if section.section_id == section_id { old = .Some(section.clone()) } else { others.push(section.clone()) }
+        }
+        if old is .None && others.len() >= MAX_SECTIONS {
+            fail Error.Validation { field: "sectionId", message: "a project can contain at most ${MAX_SECTIONS} sections" }
+        }
+        let last = others.len()
+        let current = if old is .Some(o) { o.position } else { last }
+        let saved = ThreadSection {
+            section_id: section_id.clone(),
+            project_path: project_path.clone(),
+            name: title.clone(),
+            position: std.num.min(position ?? current, last),
+            created_at: if old is .Some(o) { o.created_at.clone() } else { now.clone() },
+            updated_at: now.clone(),
+        }
+        upsert(mut tx, "thread_sections", ["section_id"], ["created_at"], [
+            ("section_id", text(section_id)),
+            ("project_path", text(project_path)),
+            ("name", text(title)),
+            ("position", number(saved.position)),
+            ("created_at", text(now)),
+            ("updated_at", text(now)),
+        ])?
+        for i in 0..others.len() {
+            let place = if i < saved.position { i } else { i + 1 }
+            if others[i].position == place { continue }
+            let _ = tx.exec_params(
+                "UPDATE thread_sections SET position = ?1, updated_at = ?2 WHERE section_id = ?3",
+                [number(place), text(now), text(others[i].section_id)],
+            )?
+        }
+        count_organization_change(mut tx)?
+        saved
+    })?
+}
+
+/// Deletes a section and says whether there was one. Its chats stay in the project.
+pub fn SessionDb.delete_section(mut db: SessionDb, project_path: str, section_id: str) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    not_blank("projectPath", project_path)?
+    check_section_id(section_id)?
+    let now = config.now_iso()
+    db.write("delete_thread_section", |mut tx: bsqlite.Database| -> bool {
+        let found = tx.query_params("SELECT project_path FROM thread_sections WHERE section_id = ?1", [text(section_id)])?
+        let .Some(owner) = text_at(found, 0, 0) else { return false }
+        if owner != project_path { fail Error.Conflict { message: "Section belongs to a different project" } }
+        let _ = tx.exec_params(
+            "UPDATE thread_metadata SET section_id = NULL, updated_at = ?1 WHERE section_id = ?2",
+            [text(now), text(section_id)],
+        )?
+        let _ = tx.exec_params("DELETE FROM thread_sections WHERE section_id = ?1", [text(section_id)])?
+        count_organization_change(mut tx)?
+        true
+    })?
+}
+
+priv fn read_metadata(mut tx: bsqlite.Database, thread_id: str) -> Option<ThreadMetadata> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT * FROM thread_metadata WHERE thread_id = ?1", [text(thread_id)])?
+    if rows.is_empty() { .None } else { .Some(metadata_from(rows, 0, thread_id, "updated_at")) }
+}
+
+/// `updated` names the column with the time of the last change.
+priv fn metadata_from(rows: bsqlite.RowSet, i: u64, thread_id: str, updated: str) -> ThreadMetadata {
+    ThreadMetadata {
+        thread_id: thread_id.clone(),
+        pinned: flag_in(rows, i, "pinned"),
+        pinned_at: text_in(rows, i, "pinned_at"),
+        archived: flag_in(rows, i, "archived"),
+        archived_at: text_in(rows, i, "archived_at"),
+        project_id: text_in(rows, i, "project_id"),
+        project_path: text_in(rows, i, "project_path"),
+        section_id: text_in(rows, i, "section_id"),
+        unread: flag_in(rows, i, "unread"),
+        updated_at: text_in(rows, i, updated) ?? "",
+    }
+}
+
+priv fn read_sections(mut tx: bsqlite.Database, project_path: str) -> Vec<ThreadSection> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        "SELECT * FROM thread_sections WHERE project_path = ?1 ORDER BY position, section_id",
+        [text(project_path)],
+    )?
+    let out: Vec<ThreadSection> = []
+    for i in 0..rows.len() {
+        out.push(ThreadSection {
+            section_id: text_in(rows, i, "section_id") ?? "",
+            project_path: text_in(rows, i, "project_path") ?? "",
+            name: text_in(rows, i, "name") ?? "",
+            position: count_in(rows, i, "position"),
+            created_at: text_in(rows, i, "created_at") ?? "",
+            updated_at: text_in(rows, i, "updated_at") ?? "",
+        })
+    }
+    out
+}
+
+/// Fails unless the section exists in the project the chat is in.
+priv fn check_section(mut tx: bsqlite.Database, section_id: str, project_path: str) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    check_section_id(section_id)?
+    let found = tx.query_params("SELECT project_path FROM thread_sections WHERE section_id = ?1", [text(section_id)])?
+    let .Some(owner) = text_at(found, 0, 0) else { fail Error.NotFound { id: section_id.clone() } }
+    if owner != project_path { fail Error.Conflict { message: "Section belongs to a different project" } }
+}
+
+/// Counts a change, so a client can tell that its copy is old.
+priv fn count_organization_change(mut tx: bsqlite.Database) needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let changed = tx.exec_params("UPDATE thread_organization_revision SET revision = revision + 1 WHERE singleton = 1", [])?
+    if changed != 1 { fail Error.Conflict { message: "Thread organization revision singleton is missing" } }
+}
+
+priv fn patched(patch: std.FieldPatch<str>, old: Option<str>) -> Option<str> {
+    match patch {
+        .Unchanged => old.clone(),
+        .Clear => .None,
+        .Set { value } => .Some(value.clone()),
+    }
+}
+
+/// When a flag was turned on: what the patch says, or else what it was, or else now. None while it's off.
+priv fn since(patch: std.FieldPatch<str>, on: bool, old: Option<str>, now: str) -> Option<str> {
+    if !(patch is .Unchanged) { return patched(patch, old) }
+    if !on { return .None }
+    if old is .None { .Some(now.clone()) } else { old.clone() }
+}
+
+priv fn not_blank(field: str, value: str) fails { Error } {
+    if value.trim().is_empty() { fail .Validation { field: field.clone(), message: "must not be empty" } }
+}
+
+priv fn check_section_id(id: str) fails { Error } {
+    let ok = !id.is_empty() && id.len() <= MAX_SECTION_ID
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !letter && !(c >= '0' && c <= '9') && c != '-' && c != '_' { ok = false }
+    }
+    if !ok {
+        fail .Validation {
+            field: "sectionId",
+            message: "must be 1..${MAX_SECTION_ID} ASCII letters, digits, hyphens, or underscores",
+        }
+    }
+}
+
+/// The trimmed name, if it's one a section can have.
+priv fn section_name(raw: str) -> str fails { Error } {
+    for c in raw.chars() {
+        if c < 32 || (c >= 127 && c < 160) {
+            fail .Validation { field: "sectionName", message: "must not contain control characters" }
+        }
+    }
+    let name = raw.trim()
+    if name.is_empty() || std.text.char_count(name) > MAX_SECTION_NAME {
+        fail .Validation { field: "sectionName", message: "must contain 1..${MAX_SECTION_NAME} characters after trimming" }
+    }
+    name
+}

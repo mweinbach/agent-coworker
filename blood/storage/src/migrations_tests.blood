@@ -1,12 +1,16 @@
 namespace storage
 
+priv const NO_OLD_SESSIONS: str = "/no-such-folder/sessions"
+
 test "a new database gets every live version once" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
-        assert migrate(mut db)?.len() == STEPS.len
-        assert applied_versions(mut db)?.view_of() == STEPS[..]
-        assert migrate(mut db)?.is_empty()
+        assert migrate(mut db, NO_OLD_SESSIONS)?.len() == STEPS.len + 1
+        let versions = applied_versions(mut db)?
+        for step in STEPS { assert versions.contains(step) }
+        assert versions.contains(LEGACY_IMPORT_VERSION)
+        assert migrate(mut db, NO_OLD_SESSIONS)?.is_empty()
     }
 }
 
@@ -62,11 +66,11 @@ test "a version 1 database is upgraded with its rows and forgets unfinished reti
             );
             INSERT INTO session_state VALUES ('legacy-v1-row', 'sys', '[]', '[]', NULL);
             """)?
-        let _ = migrate(mut db)?
+        let _ = migrate(mut db, NO_OLD_SESSIONS)?
         let versions = applied_versions(mut db)?
         // The research table is there, so 13 stays. Its plan_pending column is not, so 14 goes.
         assert versions.contains(13) && !versions.contains(14)
-        assert versions.len() == STEPS.len + 1
+        assert versions.len() == STEPS.len + 2
         let row = db.query("SELECT session_kind, execution_state, effective_model FROM sessions WHERE session_id = 'legacy-v1-row'")?
         assert text_at(row, 0, 0) == .Some("root")
         assert text_at(row, 0, 1) == .Some("completed")

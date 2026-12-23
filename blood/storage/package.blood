@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "protocol" }
         Dep { name: "wire" }
     ]
     test_caps: [.Env]

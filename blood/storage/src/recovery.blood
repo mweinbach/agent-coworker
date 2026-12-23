@@ -1,0 +1,160 @@
+/// Startup: ends what a process that crashed or was killed left running.
+namespace storage
+
+/// How much was still marked as running.
+@derive(Copy)
+pub struct Recovered { pub sessions: u64, pub turns: u64 }
+
+/// Ends sessions and turns whose process is gone, in `workspace` or everywhere. Another process that
+/// uses the same database keeps what it is running.
+///
+/// Tasks stay as they are. The Rust build still ends those, because it looks for sessions this marked.
+pub fn SessionDb.recover(mut db: SessionDb, workspace: Option<str>) -> Recovered needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let target: Option<str> = .None
+    if workspace is .Some(path) { if !path.trim().is_empty() { target = .Some(path.trim()) } }
+    let now = config.now_iso()
+    db.write("reconcile_stale_execution_states", |mut tx: bsqlite.Database| -> Recovered {
+        let done = Recovered { sessions: 0, turns: 0 }
+        let matches = PathMatches.new(target)
+        let running = tx.query(
+            "SELECT session_id, working_directory, last_event_seq FROM sessions WHERE execution_state IN ('running', 'pending_init')",
+        )?
+        for i in 0..running.len() {
+            let id = text_at(running, i, 0) ?? ""
+            if !matches.has(text_at(running, i, 1) ?? "") || runs_elsewhere(mut tx, id)? { continue }
+            end_session(mut tx, id, count_in(running, i, "last_event_seq") + 1, now)?
+            done.sessions += 1
+            done.turns += close_turns(mut tx, id, open_turns(mut tx, id)?, now)?
+        }
+        // A chat has no execution state. It only shows as a turn that never ended.
+        let open = tx.query(
+            """
+            SELECT s.session_id, s.working_directory FROM sessions s
+            WHERE (SELECT j.event_type FROM thread_journal_events j
+                   WHERE j.thread_id = s.session_id AND j.event_type IN ('turn/started', 'turn/completed')
+                   ORDER BY j.seq DESC LIMIT 1) = 'turn/started'
+            """)?
+        for i in 0..open.len() {
+            let id = text_at(open, i, 0) ?? ""
+            if !matches.has(text_at(open, i, 1) ?? "") || runs_elsewhere(mut tx, id)? { continue }
+            let abandoned: Vec<str> = []
+            for turn in open_turns(mut tx, id)? { if !turn_runs_elsewhere(mut tx, id, turn)? { abandoned.push(turn.clone()) } }
+            if abandoned.is_empty() { continue }
+            done.turns += close_turns(mut tx, id, abandoned, now)?
+            forget_prompts(mut tx, id)?
+        }
+        done
+    })?
+}
+
+priv fn end_session(mut tx: bsqlite.Database, id: str, revision: u64, now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        """
+        UPDATE sessions SET execution_state = 'errored', has_pending_ask = 0, has_pending_approval = 0, updated_at = ?2,
+          last_event_seq = ?3
+        WHERE session_id = ?1
+        """,
+        [text(id), text(now), number(revision)],
+    )?
+    let reason = std.json.object()
+    reason.push("reason", string("startup_reconciliation"))
+    add_event(mut tx, id, revision, now, "system", "session.interrupted", reason.finish())?
+    let _ = tx.exec_params("DELETE FROM session_execution_leases WHERE session_id = ?1", [text(id)])?
+    let _ = tx.exec_params(
+        """
+        UPDATE session_snapshots SET updated_at = ?2, snapshot_json = json_set(snapshot_json, '$.executionState', 'errored',
+          '$.hasPendingAsk', json('false'), '$.hasPendingApproval', json('false'), '$.updatedAt', ?2)
+        WHERE session_id = ?1 AND json_valid(snapshot_json)
+        """,
+        [text(id), text(now)],
+    )?
+}
+
+/// Clears a question or approval that a dead process was waiting for. Nobody can answer it now.
+priv fn forget_prompts(mut tx: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cleared = tx.exec_params(
+        """
+        UPDATE sessions SET has_pending_ask = 0, has_pending_approval = 0
+        WHERE session_id = ?1 AND (has_pending_ask != 0 OR has_pending_approval != 0)
+        """,
+        [text(id)],
+    )?
+    if cleared == 0 { return }
+    let _ = tx.exec_params(
+        """
+        UPDATE session_snapshots
+        SET snapshot_json = json_set(snapshot_json, '$.hasPendingAsk', json('false'), '$.hasPendingApproval', json('false'))
+        WHERE session_id = ?1 AND json_valid(snapshot_json)
+        """,
+        [text(id)],
+    )?
+}
+
+/// The turns that started and didn't end, oldest first.
+priv fn open_turns(mut tx: bsqlite.Database, thread_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        """
+        SELECT turn_id, event_type FROM thread_journal_events
+        WHERE thread_id = ?1 AND turn_id IS NOT NULL AND event_type IN ('turn/started', 'turn/completed')
+        ORDER BY seq
+        """,
+        [text(thread_id)],
+    )?
+    let open: std.OrderedMap<str, bool> = std.OrderedMap.new()
+    for i in 0..rows.len() {
+        let .Some(turn) = text_at(rows, i, 0) else { continue }
+        if text_at(rows, i, 1) == .Some("turn/started") { open.insert(turn, true) } else { let _ = open.remove(turn) }
+    }
+    let turns: Vec<str> = []
+    open.for_each { turn, _ => turns.push(turn.clone()) }
+    turns
+}
+
+priv fn close_turns(mut tx: bsqlite.Database, thread_id: str, turns: [str], now: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let seq = tail_of(mut tx, thread_id)?
+    for i in 0..turns.len {
+        let turn = std.json.object()
+        turn.push("id", string(turns[i]))
+        turn.push("status", string("interrupted"))
+        let payload = std.json.object()
+        payload.push("threadId", string(thread_id))
+        payload.push("turn", turn.finish())
+        seq += 1
+        add_entry(mut tx, seq, JournalEvent {
+            thread_id: thread_id.clone(),
+            ts: now.clone(),
+            event_type: "turn/completed",
+            turn_id: .Some(turns[i].clone()),
+            payload: payload.finish(),
+        })?
+    }
+    turns.len
+}
+
+/// Whether another live process holds the session's lease.
+priv fn runs_elsewhere(mut tx: bsqlite.Database, session_id: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT owner_pid FROM session_execution_leases WHERE session_id = ?1", [text(session_id)])?
+    is_other_process(count_in(rows, 0, "owner_pid"))
+}
+
+/// Whether another live process said it runs the turn. Turns from before processes did that have no owner.
+priv fn turn_runs_elsewhere(mut tx: bsqlite.Database, thread_id: str, turn_id: str) -> bool needs {
+    std.sys.Fs, std.sys.Process
+} fails { bsqlite.Error } {
+    let rows = tx.query_params(
+        """
+        SELECT payload_json FROM thread_journal_events WHERE thread_id = ?1 AND event_type = ?2 AND turn_id = ?3
+        ORDER BY seq DESC LIMIT 1
+        """,
+        [text(thread_id), text(TURN_OWNER), text(turn_id)],
+    )?
+    let .Some(payload) = json_in(rows, 0, "payload_json") else { return false }
+    let .Some(owner) = payload.get_view("ownerPid") else { return false }
+    is_other_process(owner.as_u64() ?? 0)
+}
+
+priv fn is_other_process(pid: u64) -> bool needs { std.sys.Process } {
+    pid != std.sys.Process.pid().to_u64() && process_alive(pid)
+}

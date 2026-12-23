@@ -1,0 +1,131 @@
+/// Making a session exactly once, when a client or an importer may ask twice.
+namespace storage
+
+/// A conversation brought in from another app. `source` and `fingerprint` identify it.
+pub struct ConversationImport {
+    pub source: str,
+    pub fingerprint: str,
+    pub imported_session_id: str,
+    pub source_id: str,
+    pub source_path: Option<str> = .None,
+    pub original_provider: Option<str> = .None,
+    pub original_model: Option<str> = .None,
+    pub imported_at: str,
+    pub metadata: std.json.Value,
+}
+
+/// The session an import made, or the one an earlier import of the same conversation made.
+pub struct ImportedConversation {
+    pub thread_id: str,
+    pub feed: Vec<std.json.Value>,
+    pub messages: Vec<std.json.Value>,
+}
+
+/// The session a creation key belongs to. `revision` is none if an earlier request made it.
+pub struct CreatedThread { pub thread_id: str, pub revision: Option<u64> }
+
+/// Creates a session for `creation_key`, unless an earlier request with that key already did. The key
+/// and the session are saved together, so no other process can see one without the other.
+pub fn SessionDb.create_once(mut db: SessionDb, creation_key: str, first: SessionChange) -> CreatedThread needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = config.now_iso()
+    db.write("bind_thread_creation_key_with_session", |mut tx: bsqlite.Database| -> CreatedThread {
+        let found = tx.query_params("SELECT thread_id FROM thread_creation_keys WHERE creation_key = ?1", [text(creation_key)])?
+        if text_at(found, 0, 0) is .Some(bound) {
+            if bound != first.session_id && revision_of(mut tx, bound)? is .Some(_) {
+                return CreatedThread { thread_id: bound, revision: .None }
+            }
+        }
+        // An early version could leave a key without its session. That key is free to use again.
+        upsert(mut tx, "thread_creation_keys", ["creation_key"], ["created_at"], [
+            ("creation_key", text(creation_key)),
+            ("thread_id", text(first.session_id)),
+            ("created_at", text(now)),
+            ("updated_at", text(now)),
+        ])?
+        CreatedThread { thread_id: first.session_id.clone(), revision: .Some(save_change(mut tx, first, first.data, .None)?) }
+    })?
+}
+
+pub fn SessionDb.conversation_import(mut db: SessionDb, source: str, fingerprint: str) -> Option<ConversationImport> needs {
+    std.sys.Fs
+} fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Option<ConversationImport> { read_import(mut tx, source, fingerprint)? })?
+}
+
+/// Saves an imported conversation as a new session with its snapshot. If it was imported before, that
+/// session is returned and nothing changes. An existing session is never overwritten.
+pub fn SessionDb.save_import(
+    mut db: SessionDb,
+    record: ConversationImport,
+    first: SessionChange,
+    snapshot: std.json.Value,
+) -> ImportedConversation needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} {
+    let id = first.session_id
+    if record.imported_session_id != id || text_of(snapshot, "sessionId") != .Some(id.clone()) {
+        fail .Validation { field: "sessionId", message: "Imported conversation session IDs must match." }
+    }
+    db.write("persist_external_conversation_import", |mut tx: bsqlite.Database| -> ImportedConversation {
+        if read_import(mut tx, record.source, record.fingerprint)? is .Some(earlier) {
+            return read_imported(mut tx, earlier.imported_session_id)?
+        }
+        if revision_of(mut tx, id)? is .Some(_) {
+            fail Error.Conflict { message: "Cannot import into ${id}: the existing conversation has been preserved." }
+        }
+        let revision = save_change(mut tx, first, first.data, .None)?
+        if snapshot.get_view("messageCount") is .Some(shown) {
+            // The client counts the messages it shows, which can differ from what the model gets.
+            if shown.as_u64() is .Some(n) {
+                let _ = tx.exec_params("UPDATE sessions SET message_count = ?2 WHERE session_id = ?1", [text(id), number(n)])?
+            }
+        }
+        let saved = config.object_of(snapshot) ?? Map.new()
+        saved.insert("lastEventSeq", std.json.Value.from_u64(revision))
+        write_snapshot(mut tx, id, config.object_value(saved))?
+        upsert(mut tx, "external_conversation_imports", ["source", "fingerprint"], [], [
+            ("source", text(record.source)),
+            ("fingerprint", text(record.fingerprint)),
+            ("imported_session_id", text(id)),
+            ("source_id", text(record.source_id)),
+            ("source_path", maybe_text(record.source_path)),
+            ("original_provider", maybe_text(record.original_provider)),
+            ("original_model", maybe_text(record.original_model)),
+            ("imported_at", text(record.imported_at)),
+            ("metadata_json", json(record.metadata)),
+        ])?
+        ImportedConversation { thread_id: id.clone(), feed: list_of(snapshot, "feed"), messages: first.data.messages.clone() }
+    })?
+}
+
+priv fn read_import(mut tx: bsqlite.Database, source: str, fingerprint: str) -> Option<ConversationImport> needs { std.sys.Fs } fails {
+    bsqlite.Error
+} {
+    let rows = tx.query_params(
+        "SELECT * FROM external_conversation_imports WHERE source = ?1 AND fingerprint = ?2",
+        [text(source), text(fingerprint)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(ConversationImport {
+        source: source.clone(),
+        fingerprint: fingerprint.clone(),
+        imported_session_id: text_in(rows, 0, "imported_session_id") ?? "",
+        source_id: text_in(rows, 0, "source_id") ?? "",
+        source_path: text_in(rows, 0, "source_path"),
+        original_provider: text_in(rows, 0, "original_provider"),
+        original_model: text_in(rows, 0, "original_model"),
+        imported_at: text_in(rows, 0, "imported_at") ?? "",
+        metadata: json_in(rows, 0, "metadata_json") ?? std.json.object().finish(),
+    })
+}
+
+priv fn read_imported(mut tx: bsqlite.Database, session_id: str) -> ImportedConversation needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let rows = tx.query_params("SELECT snapshot_json FROM session_snapshots WHERE session_id = ?1", [text(session_id)])?
+    let feed: Vec<std.json.Value> = []
+    if json_in(rows, 0, "snapshot_json") is .Some(snapshot) { feed = list_of(snapshot, "feed") }
+    let messages: Vec<std.json.Value> = []
+    if read_record(mut tx, session_id)? is .Some(record) { messages = record.data.messages.clone() }
+    ImportedConversation { thread_id: session_id.clone(), feed, messages }
+}

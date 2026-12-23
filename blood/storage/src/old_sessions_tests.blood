@@ -1,0 +1,152 @@
+namespace storage
+
+/// An old session file. `session`, `settings` and `context` are extra members of those objects.
+priv fn old_file(version: u64, id: str, session: str, settings: str, context: str) -> str {
+    """
+    {"version":${version},"sessionId":"${id}","createdAt":"2026-01-10T10:00:00.000Z","updatedAt":"2026-01-10T10:05:00.000Z",
+     "session":{"title":"Old chat","titleSource":"manual","provider":"openai","model":"gpt"${session}},
+     "config":{"workingDirectory":"/w","enableMcp":true${settings}},
+     "context":{"system":"sys","messages":[{"role":"user","content":" hi "},{"role":"tool","content":"x"}]${context}}}
+    """
+}
+
+priv fn save_old(root: str, name: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/sessions")?
+    std.sys.write_text("${root}/sessions/${name}", content)?
+}
+
+test "every old version is imported with what it had" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-old")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let later = ",\"sessionKind\":\"subagent\",\"parentSessionId\":\"p\",\"role\":\"worker\",\"depth\":2,\"targetPaths\":[\"a\"],\"profile\":{\"id\":\"x\"},\"executionState\":\"running\""
+        let settings = ",\"backupsEnabledOverride\":false,\"providerOptions\":{\"o\":1},\"sandbox\":{\"mode\":\"nonsense\"}"
+        let context = ",\"todos\":[{\"content\":\"t\"}],\"lastMemoryGeneratedIndex\":1,\"workflowRuns\":[{\"runId\":\"r\"}],\"costTracker\":{\"turns\":[{\"turnId\":\"t1\",\"usage\":{\"in\":1},\"estimatedCostUsd\":0.5}]}"
+        for version in 1u64..=7 { save_old(tmp.path(), "v${version}.json", old_file(version, "v${version}", later, settings, context))? }
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+
+        for version in 1u64..=7 {
+            let .Some(got) = db.session("v${version}")? else { assert false; return }
+            let d = got.data
+            assert got.revision == 1 && got.message_count == 2
+            assert d.title == "Old chat" && d.title_source is .Manual && d.provider is .Openai && d.effective_model == .Some("gpt")
+            assert d.enable_mcp && d.system_prompt == "sys" && d.created_at == "2026-01-10T10:00:00.000Z"
+            assert (d.role == .Some("worker")) == (version >= 3) && (d.session_kind is .Agent) == (version >= 3)
+            assert (d.backups_enabled_override == .Some(false)) == (version >= 5)
+            assert (d.depth == .Some(2)) == (version >= 6) && (d.target_paths == .Some(["a"])) == (version >= 6)
+            assert d.execution_state == .Some(if version >= 6 { .Running } else { .Completed })
+            assert d.profile.is_some() == (version == 7) && d.provider_options.is_some() == (version == 7)
+            assert d.last_memory_generated_index == .Some(if version == 7 { 1 } else { 2 })
+        }
+        let .Some(newest) = db.session("v7")? else { assert false; return }
+        assert newest.data.sandbox == .Some(config.Sandbox { mode: .ReadOnly, network: false, require_backend: true })
+        let .Some(snapshot) = db.snapshot("v7")? else { assert false; return }
+        assert feed_item(snapshot, "message-1") == "{\"id\":\"message-1\",\"kind\":\"message\",\"role\":\"user\",\"ts\":\"2026-01-10T10:05:00.000Z\",\"text\":\"hi\"}"
+        assert list_of(snapshot, "feed").len() == 2 && list_of(snapshot, "workflowRuns").len() == 1
+        let shown = snapshot.encode()
+        assert shown.contains("\"lastTurnUsage\":{\"turnId\":\"t1\",\"usage\":{\"in\":1,\"estimatedCostUsd\":0.5}}")
+        assert shown.contains("\"role\":\"worker\"") && shown.contains("\"messageCount\":2") && shown.contains("\"lastEventSeq\":1")
+        assert text_from(mut db, "SELECT direction || event_type || payload_json FROM session_events WHERE session_id = 'v3'")? == "serverlegacy_import_snapshot{\"version\":3}"
+        // The files are still there to go back to.
+        assert std.sys.Fs.list("${tmp.path()}/sessions")?.len() == 7
+    }
+}
+
+test "old role names are translated, and unknown ones mean the file is skipped" {
+    let cases = [
+        (4u64, "\"agentType\":\"explore\"", "explorer"),
+        (3, "\"role\":\"general\"", "worker"),
+        (5, "\"role\":null,\"agentType\":\"research\"", "research"),
+        (5, "\"role\":\"default\",\"agentType\":\"explore\"", "default"),
+        (3, "\"role\":\"explore\",\"agentType\":\"general\"", "explorer"),
+        (3, "\"agentType\":\"explorer\"", ""),
+        (3, "\"x\":1", ""),
+        (6, "\"role\":\"explorer\",\"agentType\":\"anything\"", "explorer"),
+        (3, "\"role\":\"bogus\"", "skipped"),
+        (4, "\"agentType\":\"bogus\"", "skipped"),
+        (5, "\"role\":7", "skipped"),
+        (6, "\"role\":\"explore\"", "skipped"),
+        (7, "\"role\":\"general\"", "skipped"),
+    ]
+    for (version, fields, want) in cases {
+        let got = if old_session(parsed(old_file(version, "s", ",${fields}", "", ""))) is .Some(old) { old.data.role ?? "" } else { "skipped" }
+        assert got == want
+    }
+}
+
+test "a file that isn't an old session is skipped" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-skip")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        save_old(root, "1-broken.json", "{")?
+        save_old(root, "2-future.json", old_file(8, "future", "", "", ""))?
+        save_old(root, "3-no-id.json", old_file(1, " ", "", "", ""))?
+        save_old(root, "4-notes.txt", old_file(1, "notes", "", "", ""))?
+        std.sys.Fs.write("${root}/sessions/5-bytes.json", [255u8, 254])?
+        std.sys.Fs.make_dir_all("${root}/sessions/6-folder.json")?
+        std.sys.write_text("${root}/outside.json", old_file(1, "linked", "", "", ""))?
+        std.sys.Fs.symlink("${root}/outside.json", "${root}/sessions/7-link.json")?
+        save_old(root, "8-good.JSON", old_file(1, "good", "", "", ""))?
+        let db = SessionDb.open(OpenOptions { root_dir: root })?
+        defer SessionDb.close(move db)
+        assert count(mut db, "SELECT count(*) FROM sessions")? == 1
+        assert db.session("good")? is .Some(_)
+    }
+}
+
+test "the import runs once and never replaces what is already here" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-again")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for id in ["kept", "deleted", "missing"] { save_old(tmp.path(), "${id}.json", old_file(1, id, "", "", ""))? }
+        let first = SessionDb.open(OpenOptions { root_dir: tmp.path(), sessions_dir: .Some("${tmp.path()}/none") })?
+        let changed: Option<()> = try {
+            first.save_session(change("kept", sample("Newer")), .None)?
+            first.save_session(change("deleted", sample("Gone")), .None)?
+            first.delete_tree("deleted", .None)?
+            // As if an earlier import had stopped halfway.
+            exec(mut first, "DELETE FROM schema_migrations WHERE version = 2")?
+        }
+        SessionDb.close(move first)
+        assert changed.is_some()
+
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        let title: Option<str> = try {
+            assert db.session("deleted")? is .None && db.session("missing")? is .Some(_)
+            db.delete_tree("missing", .None)?
+            text_from(mut db, "SELECT title FROM sessions WHERE session_id = 'kept'")?
+        }
+        SessionDb.close(move db)
+        assert title == .Some("Newer")
+
+        let last = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move last)
+        assert count(mut last, "SELECT count(*) FROM sessions")? == 1
+    }
+}
+
+test "a folder that can't be read leaves the import for later" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-later")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text("${tmp.path()}/sessions", "in the way")?
+        let first = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        let marks: Option<i64> = try count(mut first, "SELECT count(*) FROM schema_migrations WHERE version = 2")
+        SessionDb.close(move first)
+        assert marks == .Some(0)
+        std.sys.Fs.remove("${tmp.path()}/sessions")?
+        save_old(tmp.path(), "s.json", old_file(1, "s", "", "", ""))?
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        assert db.session("s")? is .Some(_)
+    }
+}
+
+test "only text a person should see goes into the feed" {
+    let content = "[{\"type\":\"thinking\",\"text\":\"secret\"},{\"type\":\"reasoning\",\"text\":\"more\"},{\"type\":\"text\",\"text\":\"  Answer.  \"},{\"inputText\":\"Input.\"},\"Plain.\",{\"text\":\" \"}]"
+    assert visible_text(parsed("{\"content\":${content}}")) == "Answer.\nInput.\nPlain."
+    assert visible_text(parsed("{\"content\":[{\"type\":\"thinking\",\"text\":\"only\"}]}")) == ""
+    assert visible_text(parsed("{}")) == ""
+}

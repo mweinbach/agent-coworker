@@ -1,0 +1,305 @@
+/// The thread journal: every event a chat sent to its clients, numbered 1, 2, 3 and so on, so that a
+/// client that lost its connection can catch up.
+///
+/// Rust queues events for each thread. Here a save is one blocking call, so events are already in
+/// order and none are ever waiting.
+namespace storage
+
+/// Names the process that runs a turn. If it's gone and the turn is still open, startup closes the turn.
+/// Clients never see `internal/` events.
+priv const TURN_OWNER: str = "internal/turnOwner"
+
+pub struct JournalEvent {
+    pub thread_id: str,
+    pub ts: str,
+    pub event_type: str,
+    pub turn_id: Option<str> = .None,
+    pub item_id: Option<str> = .None,
+    pub request_id: Option<str> = .None,
+    pub payload: std.json.Value,
+}
+
+pub struct JournalEntry { pub seq: u64, pub event: JournalEvent }
+
+/// What went wrong with a thread's journal. From then on its clients get the snapshot instead.
+pub struct JournalFailure {
+    pub failed_writes: u64,
+    pub dropped_events: u64,
+    pub last_at: str,
+    pub last_message: str,
+}
+
+/// How a client catches up: with the entries it missed, or with the whole chat.
+pub struct Replay {
+    /// The number of the newest entry.
+    pub tail: u64,
+    /// None while the journal can be trusted.
+    pub failure: Option<JournalFailure>,
+    pub entries: Vec<JournalEntry>,
+    /// Whether `entries` can't bring the client up to date, so it has to load `snapshot`.
+    pub snapshot_required: bool,
+    pub snapshot: Option<std.json.Value>,
+}
+
+/// The state of all journals together.
+@derive(Copy)
+pub struct JournalTotals { pub failed_threads: u64, pub failed_writes: u64, pub dropped_events: u64 }
+
+/// The event to journal right before a turn's `turn/started`, so startup knows who runs the turn.
+pub fn JournalEvent.turn_owner(thread_id: str, turn_id: str, ts: str) -> JournalEvent needs { std.sys.Process } {
+    let payload = std.json.object()
+    payload.push("ownerPid", std.json.Value.from_u64(std.sys.Process.pid().to_u64()))
+    JournalEvent {
+        thread_id: thread_id.clone(),
+        ts: ts.clone(),
+        event_type: TURN_OWNER,
+        turn_id: .Some(turn_id.clone()),
+        payload: payload.finish(),
+    }
+}
+
+/// Saves events, all or none, and returns each one's number. An event of a deleted thread isn't saved
+/// and gets none.
+///
+/// If the save fails, the journals of those threads count as broken: later numbers would follow on
+/// without a gap, and nobody could tell that events are missing.
+pub fn SessionDb.append_journal(mut db: SessionDb, events: [JournalEvent]) -> Vec<Option<u64>> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    if events.len == 0 { return [] }
+    db.write("append_thread_journal_events", |mut tx: bsqlite.Database| -> Vec<Option<u64>> { append(mut tx, events)? }) catch {
+        e => {
+            let dropped: Map<str, u64> = Map.new()
+            for i in 0..events.len {
+                let id = events[i].thread_id
+                dropped.insert(id.clone(), (dropped.lookup(id) ?? 0) + 1)
+            }
+            for (id, count) in dropped.entries() { note_failure(mut db, id, count, "The events could not be saved") }
+            fail e
+        }
+    }
+}
+
+/// Entries after `after`, oldest first: at most `limit`, but at least one if there is one.
+pub fn SessionDb.journal(mut db: SessionDb, thread_id: str, after: u64, limit: Option<u64>) -> Vec<JournalEntry> needs {
+    std.sys.Fs
+} fails { Error, bsqlite.Error } {
+    let most = if limit is .Some(n) { number(std.num.max(n, 1)) } else { bsqlite.OwnedVal.Int(-1) }
+    db.read(|mut tx: bsqlite.Database| -> Vec<JournalEntry> {
+        entries_from(tx.query_params(
+            "SELECT * FROM thread_journal_events WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+            [text(thread_id), number(after), most.clone()],
+        )?, thread_id)?
+    })?
+}
+
+/// The entries of one type, oldest first.
+pub fn SessionDb.journal_of_type(mut db: SessionDb, thread_id: str, event_type: str) -> Vec<JournalEntry> needs {
+    std.sys.Fs
+} fails { Error, bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Vec<JournalEntry> {
+        entries_from(tx.query_params(
+            "SELECT * FROM thread_journal_events WHERE thread_id = ?1 AND event_type = ?2 ORDER BY seq",
+            [text(thread_id), text(event_type)],
+        )?, thread_id)?
+    })?
+}
+
+/// The oldest entry of one type whose payload has `field`: a key and its string.
+pub fn SessionDb.journal_find(mut db: SessionDb, thread_id: str, event_type: str, field: (str, str)) -> Option<JournalEntry> needs {
+    std.sys.Fs
+} fails { Error, bsqlite.Error } {
+    let (key, value) = field
+    let path = "$.\"${key.replace("\"", "")}\""
+    let found = db.read(|mut tx: bsqlite.Database| -> Vec<JournalEntry> {
+        entries_from(tx.query_params(
+            """
+            SELECT * FROM thread_journal_events WHERE thread_id = ?1 AND event_type = ?2
+              AND json_valid(payload_json) AND json_extract(payload_json, ?3) = ?4
+            ORDER BY seq LIMIT 1
+            """,
+            [text(thread_id), text(event_type), text(path), text(value)],
+        )?, thread_id)?
+    })?
+    found.get_cloned(0)
+}
+
+/// The number of a thread's newest entry, or 0.
+pub fn SessionDb.journal_tail(mut db: SessionDb, thread_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> u64 { tail_of(mut tx, thread_id)? })?
+}
+
+/// What went wrong with a thread's journal, if anything did.
+pub fn SessionDb.journal_failure(mut db: SessionDb, thread_id: str) -> Option<JournalFailure> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let unsaved = db.unsaved_failures.lookup(thread_id)
+    db.read(|mut tx: bsqlite.Database| -> Option<JournalFailure> { failure_of(mut tx, thread_id, unsaved)? })?
+}
+
+pub fn SessionDb.journal_totals(mut db: SessionDb) -> JournalTotals needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Set<str> = Set.new()
+    for id in db.unsaved_failures.keys_view() { let _ = ids.insert(id.clone()) }
+    let rows = db.read(|mut tx: bsqlite.Database| -> bsqlite.RowSet { tx.query("SELECT thread_id FROM thread_journal_failures")? })?
+    for i in 0..rows.len() { if text_at(rows, i, 0) is .Some(id) { let _ = ids.insert(id) } }
+    let totals = JournalTotals { failed_threads: 0, failed_writes: 0, dropped_events: 0 }
+    for id in ids.items_view() {
+        let .Some(failure) = db.journal_failure(id)? else { continue }
+        totals.failed_threads += 1
+        totals.failed_writes += failure.failed_writes
+        totals.dropped_events += failure.dropped_events
+    }
+    totals
+}
+
+/// Brings a client that has seen everything up to `after` up to date. If entries are missing or can't
+/// be read, it gets the whole chat and the journal is marked as broken.
+pub fn SessionDb.replay(mut db: SessionDb, thread_id: str, after: u64) -> Replay needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error } {
+    let unsaved = db.unsaved_failures.lookup(thread_id)
+    // One read, so an event saved in between can't look like a gap.
+    let (tail, failure, rows) = db.read(|mut tx: bsqlite.Database| -> (u64, Option<JournalFailure>, bsqlite.RowSet) {
+        let tail = tail_of(mut tx, thread_id)?
+        let missed = tx.query_params(
+            "SELECT * FROM thread_journal_events WHERE thread_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq",
+            [text(thread_id), number(after), number(tail)],
+        )?
+        (tail, failure_of(mut tx, thread_id, unsaved)?, missed)
+    })?
+    // A number from the future is that client's mistake. The journal itself is fine.
+    if failure.is_some() || after > tail { return whole_chat(mut db, thread_id, tail, failure)? }
+
+    let (dropped, problem) = match (try entries_from(rows, thread_id)) {
+        .Err(e) => (0u64, e.message()),
+        .Ok(entries) => {
+            let expected = after + 1
+            for entry in entries {
+                if entry.seq != expected { break }
+                expected += 1
+            }
+            if expected == tail + 1 {
+                return Replay { tail, failure: .None, entries, snapshot_required: false, snapshot: .None }
+            }
+            (1u64, "Entry ${expected} is missing")
+        }
+    }
+    note_failure(mut db, thread_id, dropped, problem)
+    let noted = db.journal_failure(thread_id)?
+    whole_chat(mut db, thread_id, tail, noted)?
+}
+
+priv fn whole_chat(mut db: SessionDb, thread_id: str, tail: u64, failure: Option<JournalFailure>) -> Replay needs { std.sys.Fs } fails {
+    Error, bsqlite.Error
+} {
+    let snapshot = db.snapshot(thread_id)?
+    if snapshot is .None {
+        if db.session(thread_id)? is .Some(record) { snapshot = .Some(snapshot_of(record, [])) }
+    }
+    Replay { tail, failure: failure.clone(), entries: [], snapshot_required: true, snapshot }
+}
+
+/// Records that a journal broke. If even that can't be saved, it's kept here and saved with the next
+/// failure, so the thread isn't trusted again in the meantime.
+priv fn note_failure(mut db: SessionDb, thread_id: str, dropped: u64, message: str) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} {
+    let new = JournalFailure { failed_writes: 1, dropped_events: dropped, last_at: config.now_iso(), last_message: message.clone() }
+    let unsaved = with_failure(db.unsaved_failures.lookup(thread_id), new)
+    let saved: Option<()> = try db.write("record_thread_journal_failure", |mut tx: bsqlite.Database| {
+        let .Some(all) = failure_of(mut tx, thread_id, .Some(unsaved.clone()))? else { return }
+        upsert(mut tx, "thread_journal_failures", ["thread_id"], [], [
+            ("thread_id", text(thread_id)),
+            ("failed_write_count", number(all.failed_writes)),
+            ("dropped_event_count", number(all.dropped_events)),
+            ("last_failure_at", text(all.last_at)),
+            ("last_failure_message", text(all.last_message)),
+        ])?
+    })
+    if saved.is_some() { let _ = db.unsaved_failures.remove(thread_id) } else { db.unsaved_failures.insert(thread_id.clone(), unsaved) }
+}
+
+priv fn with_failure(old: Option<JournalFailure>, new: JournalFailure) -> JournalFailure {
+    let sum = new.clone()
+    if old is .Some(o) {
+        sum.failed_writes += o.failed_writes
+        sum.dropped_events += o.dropped_events
+    }
+    sum
+}
+
+/// The stored failure of a thread together with `unsaved`. None for a deleted thread.
+priv fn failure_of(mut tx: bsqlite.Database, thread_id: str, unsaved: Option<JournalFailure>) -> Option<JournalFailure> needs {
+    std.sys.Fs
+} fails { bsqlite.Error } {
+    if was_deleted(mut tx, thread_id, .None)? { return .None }
+    let rows = tx.query_params("SELECT * FROM thread_journal_failures WHERE thread_id = ?1", [text(thread_id)])?
+    let stored: Option<JournalFailure> = if rows.is_empty() { .None } else {
+        .Some(JournalFailure {
+            failed_writes: count_in(rows, 0, "failed_write_count"),
+            dropped_events: count_in(rows, 0, "dropped_event_count"),
+            last_at: text_in(rows, 0, "last_failure_at") ?? "",
+            last_message: text_in(rows, 0, "last_failure_message") ?? "",
+        })
+    }
+    if unsaved is .Some(new) { .Some(with_failure(stored, new)) } else { stored }
+}
+
+priv fn append(mut tx: bsqlite.Database, events: [JournalEvent]) -> Vec<Option<u64>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // The next number of each thread, or none if it was deleted.
+    let next: Map<str, Option<u64>> = Map.new()
+    let numbers: Vec<Option<u64>> = []
+    for i in 0..events.len {
+        let e = events[i]
+        if !next.contains(e.thread_id) {
+            let first: Option<u64> = if was_deleted(mut tx, e.thread_id, .None)? { .None } else { .Some(tail_of(mut tx, e.thread_id)? + 1) }
+            next.insert(e.thread_id.clone(), first)
+        }
+        let seq = next.lookup(e.thread_id) ?? .None
+        numbers.push(seq)
+        let .Some(seq) = seq else { continue }
+        add_entry(mut tx, seq, e)?
+        next.insert(e.thread_id.clone(), .Some(seq + 1))
+    }
+    numbers
+}
+
+priv fn add_entry(mut tx: bsqlite.Database, seq: u64, e: JournalEvent) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = tx.exec_params(
+        """
+        INSERT INTO thread_journal_events (thread_id, seq, ts, event_type, turn_id, item_id, request_id, payload_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        """,
+        [
+            text(e.thread_id), number(seq), text(e.ts), text(e.event_type),
+            maybe_text(e.turn_id), maybe_text(e.item_id), maybe_text(e.request_id), json(e.payload),
+        ],
+    )?
+}
+
+priv fn tail_of(mut tx: bsqlite.Database, thread_id: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = tx.query_params("SELECT seq FROM thread_journal_events WHERE thread_id = ?1 ORDER BY seq DESC LIMIT 1", [text(thread_id)])?
+    count_in(rows, 0, "seq")
+}
+
+/// Fails if a payload isn't JSON.
+priv fn entries_from(rows: bsqlite.RowSet, thread_id: str) -> Vec<JournalEntry> fails { Error } {
+    let entries: Vec<JournalEntry> = []
+    for i in 0..rows.len() {
+        let seq = count_in(rows, i, "seq")
+        let .Some(payload) = stored_json(text_in(rows, i, "payload_json") ?? "") else {
+            fail .Validation { field: "payload_json", message: "entry ${seq} of thread ${thread_id} can't be read" }
+        }
+        entries.push(JournalEntry {
+            seq,
+            event: JournalEvent {
+                thread_id: thread_id.clone(),
+                ts: text_in(rows, i, "ts") ?? "",
+                event_type: text_in(rows, i, "event_type") ?? "",
+                turn_id: text_in(rows, i, "turn_id"),
+                item_id: text_in(rows, i, "item_id"),
+                request_id: text_in(rows, i, "request_id"),
+                payload,
+            },
+        })
+    }
+    entries
+}

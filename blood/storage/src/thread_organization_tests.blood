@@ -1,0 +1,134 @@
+namespace storage
+
+/// The message of a refused change, or "saved".
+priv fn refusal(mut db: SessionDb, id: str, patch: MetadataPatch) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let said = try {
+        db.update_metadata(id, patch)?
+        "saved"
+    } catch {
+        Error.Validation { field, .. } => field.clone(),
+        Error.Conflict { message } => message.clone(),
+        Error.NotFound { id: missing } => "no ${missing}",
+        _ => ?,
+    }
+    said
+}
+
+priv fn section_refusal(mut db: SessionDb, project: str, id: str, name: str) -> str needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let said = try {
+        db.save_section(project, id, name, .None)?
+        "saved"
+    } catch {
+        Error.Validation { field, .. } => field.clone(),
+        Error.Conflict { message } => message.clone(),
+        _ => ?,
+    }
+    said
+}
+
+priv fn order_of(mut db: SessionDb, project: str) -> str needs { std.sys.Fs } fails { Error, bsqlite.Error } {
+    let found: Vec<str> = []
+    for s in db.sections(project)? { found.push("${s.section_id}:${s.position}") }
+    std.text.join(found, " ")
+}
+
+test "a patch changes only what it names" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-meta")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        assert refusal(mut db, "s", MetadataPatch {})? == "no s"
+        save_in(mut db, "s", "/w", T0)?
+        assert db.metadata("s")? is .None
+
+        let pinned = db.update_metadata("s", MetadataPatch { pinned: .Some(true) })?
+        assert pinned.pinned && pinned.pinned_at is .Some(_) && !pinned.archived && pinned.archived_at is .None
+        let both = db.update_metadata("s", MetadataPatch { archived: .Some(true), archived_at: .Set { value: "then" }, unread: .Some(true) })?
+        assert both.pinned && both.pinned_at == pinned.pinned_at && both.archived_at == .Some("then") && both.unread
+        let off = db.update_metadata("s", MetadataPatch { pinned: .Some(false), updated_at: .Some("u") })?
+        assert !off.pinned && off.pinned_at is .None && off.archived && off.updated_at == "u"
+        let .Some(stored) = db.metadata("s")? else { assert false; return }
+        assert !stored.pinned && stored.archived_at == .Some("then") && stored.unread && stored.updated_at == "u"
+        assert count(mut db, "SELECT revision FROM thread_organization_revision")? == 3
+    }
+}
+
+test "a chat's section has to be in its project" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-section")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        save_in(mut db, "s", "/w", T0)?
+        let _ = db.save_section("/w", "mine", "Mine", .None)?
+        let _ = db.save_section("/x", "theirs", "Theirs", .None)?
+
+        assert refusal(mut db, "s", MetadataPatch { section_id: .Set { value: "theirs" } })? == "Section belongs to a different project"
+        assert refusal(mut db, "s", MetadataPatch { section_id: .Set { value: "none" } })? == "no none"
+        assert refusal(mut db, "s", MetadataPatch { section_id: .Set { value: "a b" } })? == "sectionId"
+        assert refusal(mut db, "s", MetadataPatch { project_id: .Set { value: "x" } })? == "projectOverride"
+        assert refusal(mut db, "s", MetadataPatch { project_id: .Set { value: " " }, project_path: .Set { value: "/x" } })? == "projectId"
+        assert db.metadata("s")? is .None
+
+        assert db.update_metadata("s", MetadataPatch { section_id: .Set { value: "mine" } })?.section_id == .Some("mine")
+        let moved = db.update_metadata("s", MetadataPatch { project_id: .Set { value: "x" }, project_path: .Set { value: "/x" } })?
+        assert moved.section_id is .None && moved.project_path == .Some("/x")
+        let back = db.update_metadata("s", MetadataPatch {
+            project_id: .Clear, project_path: .Clear, section_id: .Set { value: "mine" },
+        })?
+        assert back.section_id == .Some("mine") && back.project_id is .None
+
+        assert !db.delete_section("/w", "gone")?
+        let wrong: Option<bool> = try db.delete_section("/x", "mine")
+        assert wrong is .None
+        assert db.delete_section("/w", "mine")?
+        let .Some(after) = db.metadata("s")? else { assert false; return }
+        assert after.section_id is .None
+    }
+}
+
+test "sections keep their order and their names apart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-sections")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        for id in ["a", "b", "c"] { let _ = db.save_section("/w", id, " Name ${id} ", .None)? }
+        assert order_of(mut db, "/w")? == "a:0 b:1 c:2"
+        assert db.sections("/w")?[0].name == "Name a"
+        assert db.save_section("/w", "c", "Name c", .Some(0))?.position == 0
+        assert order_of(mut db, "/w")? == "c:0 a:1 b:2"
+        assert db.save_section("/w", "c", "New", .Some(99))?.position == 2
+        assert db.save_section("/w", "a", "Renamed", .None)?.position == 0
+        assert order_of(mut db, "/w")? == "a:0 b:1 c:2"
+
+        assert section_refusal(mut db, "/w", "d", "NEW")? == "A section with this name already exists in the project"
+        assert section_refusal(mut db, "/x", "a", "A")? == "Section already belongs to a different project"
+        assert section_refusal(mut db, " ", "d", "D")? == "projectPath"
+        assert section_refusal(mut db, "/w", "d", "  ")? == "sectionName"
+        assert section_refusal(mut db, "/w", "d", "a\nb")? == "sectionName"
+        assert section_refusal(mut db, "/w", "", "D")? == "sectionId"
+        assert section_refusal(mut db, "/x", "x", "new")? == "saved"
+    }
+}
+
+test "a project has at most 100 sections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-many")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        db.write("test", |mut tx: bsqlite.Database| {
+            for i in 0u64..100 {
+                run(mut tx, "INSERT INTO thread_sections VALUES ('s${i}', '/w', 'n${i}', ${i}, 't', 't')")?
+            }
+        })?
+        assert section_refusal(mut db, "/w", "more", "More")? == "sectionId"
+        assert section_refusal(mut db, "/w", "s5", "Renamed")? == "saved"
+    }
+}

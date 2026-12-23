@@ -5,6 +5,8 @@ pub struct OpenOptions {
     pub root_dir: str,
     /// `<root_dir>/sessions.db` when not given.
     pub db_path: Option<str> = .None,
+    /// Where to look for sessions from before `sessions.db`. `<root_dir>/sessions` when not given.
+    pub sessions_dir: Option<str> = .None,
     pub busy_timeout_ms: u64 = 5_000,
     pub lock: WriteLockOptions = WriteLockOptions {},
 }
@@ -15,6 +17,8 @@ pub linear struct SessionDb {
     priv reader: bsqlite.Database,
     priv root_dir: str,
     priv lock: WriteLockOptions,
+    /// Journal failures that couldn't be saved yet, by thread.
+    priv unsaved_failures: Map<str, JournalFailure>,
     pub path: str,
     /// Where a damaged database was moved, if opening found one.
     pub quarantined: Option<str>,
@@ -31,6 +35,7 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
     if path == ":memory:" || path.is_empty() {
         fail Error.InvalidPath { message: "sessions.db must be a file, so that readers only see committed data" }
     }
+    let old = options.sessions_dir ?? config.join(options.root_dir, "sessions")
     config.ensure_private_dir(options.root_dir)?
     if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent) {
         if !parent.is_empty() { config.ensure_private_dir(parent)? }
@@ -41,13 +46,13 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
     let quarantined: Option<str> = .None
     // Only damage to the file itself. An unsupported feature or a busy database isn't that.
     // It has to look damaged twice, in case another process was changing it the first time.
-    let opened = connect(path, options.busy_timeout_ms) catch {
+    let opened = connect(path, old, options.busy_timeout_ms) catch {
         bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated => {
             std.sys.Clock.sleep(std.time.millis(200))
-            connect(path, options.busy_timeout_ms) catch {
+            connect(path, old, options.busy_timeout_ms) catch {
                 bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated => {
                     quarantined = .Some(quarantine(path)?)
-                    connect(path, options.busy_timeout_ms)?
+                    connect(path, old, options.busy_timeout_ms)?
                 }
                 _ => ?,
             }
@@ -60,6 +65,7 @@ pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
         reader: move reader,
         root_dir: options.root_dir.clone(),
         lock: options.lock,
+        unsaved_failures: Map.new(),
         path: path.clone(),
         quarantined,
     }
@@ -102,7 +108,7 @@ pub fn SessionDb.read<T>(
     db.reader.transaction(body)?
 }
 
-priv fn connect(path: str, busy_timeout_ms: u64) -> Connections needs {
+priv fn connect(path: str, sessions_dir: str, busy_timeout_ms: u64) -> Connections needs {
     std.sys.Clock, std.sys.Fs, std.sys.Random
 } fails { bsqlite.Error, std.os.Errno, std.sys.IoError } {
     config.create_private_file(path)?
@@ -113,7 +119,7 @@ priv fn connect(path: str, busy_timeout_ms: u64) -> Connections needs {
     run(mut writer, "PRAGMA journal_mode=WAL")?
     run(mut writer, "PRAGMA synchronous=NORMAL")?
     run(mut writer, "PRAGMA foreign_keys=ON")?
-    let _ = migrate(mut writer)?
+    let _ = migrate(mut writer, sessions_dir)?
     harden_sqlite_family(path)
     let reader = open_when_free(path, false, key, busy_timeout_ms)?
     errdefer bsqlite.Database.close(move reader)
@@ -122,7 +128,7 @@ priv fn connect(path: str, busy_timeout_ms: u64) -> Connections needs {
 }
 
 /// `busy_timeout` only applies once a database is open, so opening waits here.
-priv fn open_when_free(path: str, writable: bool, key: std.crypto.SipKey, timeout_ms: u64) -> bsqlite.Database needs {
+fn open_when_free(path: str, writable: bool, key: std.crypto.SipKey, timeout_ms: u64) -> bsqlite.Database needs {
     std.sys.Clock, std.sys.Fs
 } fails { bsqlite.Error } {
     let started = std.sys.Clock.now()

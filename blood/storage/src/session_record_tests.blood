@@ -1,0 +1,237 @@
+namespace storage
+
+priv const T0: str = "2026-04-17T12:00:00.000Z"
+
+priv fn sample(title: str) -> SessionData {
+    SessionData {
+        title: title.clone(),
+        provider: .Google,
+        model: "gemini",
+        working_directory: "/workspace",
+        created_at: T0,
+        updated_at: T0,
+        system_prompt: "p",
+    }
+}
+
+priv fn change(id: str, data: SessionData) -> SessionChange {
+    SessionChange { session_id: id.clone(), event_type: "session.updated", data: data.clone() }
+}
+
+/// Test JSON, where a mistake should stop the test.
+priv fn parsed(raw: str) -> std.json.Value { std.json.Value.parse(raw) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+priv fn text_from(mut db: SessionDb, sql: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> str { text_at(tx.query(sql)?, 0, 0) ?? "(null)" })?
+}
+
+priv fn exec(mut db: SessionDb, sql: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    Error, bsqlite.Error, std.os.Errno, std.sys.IoError
+} {
+    db.write("test", |mut tx: bsqlite.Database| { run(mut tx, sql)? })?
+}
+
+test "a session comes back as it was saved" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-record")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let data = SessionData {
+            session_kind: .Agent,
+            parent_session_id: .Some("parent"),
+            role: .Some("worker"),
+            mode: .Some("collaborative"),
+            depth: .Some(2),
+            nickname: .Some("Ada"),
+            task_type: .Some("research"),
+            target_paths: .Some(["a", "b/c"]),
+            profile: .Some(parsed("{\"id\":\"x\"}")),
+            requested_model: .Some(""),
+            effective_model: .Some("e"),
+            requested_reasoning_effort: .Some("low"),
+            effective_reasoning_effort: .Some("high"),
+            execution_state: .Some(.Running),
+            last_message_preview: .Some("hi 👋"),
+            title: "Title",
+            title_source: .Heuristic,
+            title_model: .Some("tm"),
+            provider: .CodexCli,
+            model: "m",
+            working_directory: "/w",
+            output_directory: .Some("/o"),
+            uploads_directory: .Some("/u"),
+            provider_options: .Some(parsed("{\"n\":1.50}")),
+            sandbox: .Some(config.Sandbox { mode: .ReadOnly, network: false, require_backend: true }),
+            enable_mcp: false,
+            backups_enabled_override: .Some(false),
+            created_at: T0,
+            updated_at: T0,
+            has_pending_ask: true,
+            has_pending_approval: true,
+            system_prompt: "prompt",
+            messages: [parsed("{\"role\":\"user\"}"), parsed("2")],
+            last_memory_generated_index: .Some(9),
+            provider_state: .Some(parsed("[1]")),
+            todos: [parsed("{\"t\":1}")],
+            harness_context: .Some(parsed("{\"h\":null}")),
+            cost_tracker: .Some(parsed("{\"c\":0}")),
+        }
+        assert db.save_session(change("s", data), .Some(0))? == .Some(1)
+        let .Some(got) = db.session("s")? else { assert false; return }
+        assert got.revision == 1 && got.message_count == 2
+        let d = got.data
+        assert d.session_kind is .Agent && d.parent_session_id == .Some("parent") && d.role == .Some("worker")
+        assert d.mode == .Some("collaborative") && d.depth == .Some(2) && d.nickname == .Some("Ada")
+        assert d.task_type == .Some("research") && d.target_paths == .Some(["a", "b/c"]) && d.profile == data.profile
+        assert d.requested_model == .Some("") && d.effective_model == .Some("e")
+        assert d.requested_reasoning_effort == .Some("low") && d.effective_reasoning_effort == .Some("high")
+        assert d.execution_state == .Some(.Running) && d.last_message_preview == .Some("hi 👋")
+        assert d.title == "Title" && d.title_source is .Heuristic && d.title_model == .Some("tm")
+        assert d.provider is .CodexCli && d.model == "m" && d.working_directory == "/w"
+        assert d.output_directory == .Some("/o") && d.uploads_directory == .Some("/u")
+        assert d.provider_options == data.provider_options && d.sandbox == data.sandbox
+        assert !d.enable_mcp && d.backups_enabled_override == .Some(false)
+        assert d.created_at == T0 && d.updated_at == T0 && d.status is .Active && d.has_pending_ask && d.has_pending_approval
+        assert d.system_prompt == "prompt" && d.messages == data.messages && d.todos == data.todos
+        // It can't be past the last message.
+        assert d.last_memory_generated_index == .Some(2)
+        assert d.provider_state == data.provider_state && d.harness_context == data.harness_context
+        assert d.cost_tracker == data.cost_tracker
+    }
+}
+
+test "each save adds one event, and only a stale writer is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-revision")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        assert db.save_session(change("s", sample("one")), .None)? == .Some(1)
+        let later = sample("two")
+        later.created_at = "2027-01-01T00:00:00.000Z"
+        later.updated_at = "2027-01-01T00:00:00.000Z"
+        assert db.save_session(change("s", later), .Some(1))? == .Some(2)
+        let stale = try { db.save_session(change("s", sample("three")), .Some(1))?; "saved" } catch {
+            Error.Conflict { message } => message,
+            _ => ?,
+        }
+        assert stale == "Session s changed in another writer. Reload the thread and retry."
+        assert count(mut db, "SELECT count(*) FROM session_events WHERE session_id = 's'")? == 2
+        assert text_from(mut db, "SELECT direction || payload_json || ts FROM session_events WHERE seq = 2")? == "system{}2027-01-01T00:00:00.000Z"
+        let .Some(got) = db.session("s")? else { assert false; return }
+        assert got.data.title == "two" && got.data.created_at == T0
+
+        assert db.session_if_changed("s", 2)? is .None
+        assert db.session_if_changed("s", 1)? is .Some(_)
+        assert db.session_if_changed("new", 0)? is .None
+        let gone = try { db.session_if_changed("new", 3)?; "" } catch { Error.NotFound { id } => id, _ => ? }
+        assert gone == "new"
+    }
+}
+
+test "a deleted session or a deleted parent's child is never saved again" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-late")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let _ = db.save_session(change("s", sample("one")), .None)?
+        let _ = db.delete_tree("s", .None)?
+        assert db.save_session(change("s", sample("one")), .None)? is .None
+        let child = sample("child")
+        child.parent_session_id = .Some("s")
+        assert db.save_session(change("child", child), .None)? is .None
+        assert count(mut db, "SELECT count(*) FROM sessions")? == 0
+    }
+}
+
+test "a lease is held only while a session runs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-lease")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let data = sample("one")
+        data.execution_state = .Some(.PendingInit)
+        let _ = db.save_session(change("s", data), .None)?
+        assert count(mut db, "SELECT owner_pid FROM session_execution_leases")? == std.sys.Process.pid().to_i64()
+        data.execution_state = .Some(.Completed)
+        let _ = db.save_session(change("s", data), .None)?
+        assert count(mut db, "SELECT count(*) FROM session_execution_leases")? == 0
+    }
+}
+
+test "an adjusted save sees what is stored and keeps what it is told to" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-adjust")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let first = sample("one")
+        first.messages = [parsed("1"), parsed("2")]
+        let _ = db.save_session(change("s", first), .None)?
+        let saved = db.save_session_adjusted(change("s", sample("renamed")), |stored: Option<SessionRecord>, mut next: SessionData| {
+            if stored is .Some(old) { next.messages = old.data.messages.clone() }
+        })?
+        let .Some(saved) = saved else { assert false; return }
+        assert saved.revision == 2 && saved.data.messages.len() == 2 && saved.data.title == "renamed"
+        let .Some(got) = db.session("s")? else { assert false; return }
+        assert got.message_count == 2 && got.data.title == "renamed"
+    }
+}
+
+test "damaged columns never widen a sandbox or empty a chat" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-damage")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let _ = db.save_session(change("s", sample("one")), .None)?
+        let strictest = config.Sandbox { mode: .ReadOnly, network: false, require_backend: true }
+        for (stored, want) in [
+            ("'{\"mode\":\"read-only\"}'", Option.Some(config.Sandbox { mode: .ReadOnly })),
+            ("'null'", Option.None),
+            ("NULL", Option.None),
+            ("'{\"mode\":\"anything\"}'", Option.Some(strictest)),
+            ("'{\"mode\":'", Option.Some(strictest)),
+        ] {
+            exec(mut db, "UPDATE session_state SET sandbox_json = ${stored}")?
+            let .Some(got) = db.session("s")? else { assert false; return }
+            assert got.data.sandbox == want
+        }
+        exec(mut db, "UPDATE session_state SET provider_state_json = '{', harness_context_json = 'null'")?
+        exec(mut db, "UPDATE sessions SET session_kind = 'subagent', agent_type = 'explore', title_source = '?', last_event_seq = -4")?
+        let .Some(got) = db.session("s")? else { assert false; return }
+        assert got.data.provider_state is .None && got.data.harness_context is .None
+        assert got.data.session_kind is .Agent && got.data.role == .Some("explorer")
+        assert got.data.title_source is .Default && got.revision == 0
+
+        for bad in ["[1", "{}", "null"] {
+            exec(mut db, "UPDATE session_state SET messages_json = '${bad}'")?
+            let failed = try { db.session("s")?; "" } catch { Error.Validation { field, .. } => field, _ => ? }
+            assert failed == "messages_json"
+        }
+        exec(mut db, "UPDATE session_state SET messages_json = '[]'")?
+        exec(mut db, "UPDATE sessions SET provider = 'from-the-future'")?
+        assert db.session("s")? is .None
+    }
+}
+
+test "stored messages may nest deeper than usual, but not without end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-depth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let _ = db.save_session(change("s", sample("one")), .None)?
+        for (depth, reads) in [(192u64, true), (193u64, false)] {
+            let nested = ""
+            for _ in 0..depth { nested.push("[") }
+            for _ in 0..depth { nested.push("]") }
+            exec(mut db, "UPDATE session_state SET messages_json = '${nested}'")?
+            let got: Option<Option<SessionRecord>> = try db.session("s")
+            assert got.is_some() == reads
+        }
+    }
+}

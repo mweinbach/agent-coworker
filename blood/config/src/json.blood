@@ -1,14 +1,15 @@
 namespace config
 
 /// The members of a JSON object, so they can be changed. None for any other value.
-fn object_of(v: std.json.Value) -> Option<Map<str, std.json.Value>> {
+pub fn object_of(v: std.json.Value) -> Option<Map<str, std.json.Value>> {
     let std.json.Value.Object { keys, values } = v else { return .None }
     let out: Map<str, std.json.Value> = Map.new()
     for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) }
     .Some(out)
 }
 
-fn object_value(m: Map<str, std.json.Value>) -> std.json.Value {
+/// The JSON object with these members, in the same order.
+pub fn object_value(m: Map<str, std.json.Value>) -> std.json.Value {
     let o = std.json.object()
     for (key, value) in m.entries() { o.push(key, value) }
     o.finish()

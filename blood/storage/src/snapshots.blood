@@ -1,0 +1,151 @@
+/// Snapshots: the chat as clients show it, one JSON object per session.
+namespace storage
+
+/// How many metadata entries to read from one chat, as in the TypeScript build.
+priv const MAX_RETRY_ENTRIES: u64 = 2_000
+
+/// What a tool row gets back from the metadata.
+priv struct RetryDetails { input_digest: Option<std.json.Value>, retry_of: Option<str> }
+
+/// Saves the snapshot of a session and says whether it did. It doesn't if the session is gone, or if
+/// `revision` is given and the session has been saved since.
+pub fn SessionDb.save_snapshot(mut db: SessionDb, session_id: str, snapshot: std.json.Value, revision: Option<u64>) -> bool needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    db.write("persist_session_snapshot", |mut tx: bsqlite.Database| -> bool {
+        let .Some(current) = revision_of(mut tx, session_id)? else { return false }
+        if (revision ?? current) != current { return false }
+        write_snapshot(mut tx, session_id, snapshot)?
+        true
+    })?
+}
+
+/// The snapshot of a session, brought up to the current format.
+pub fn SessionDb.snapshot(mut db: SessionDb, session_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails {
+    Error, bsqlite.Error
+} {
+    let found = db.read(|mut tx: bsqlite.Database| -> Option<str> {
+        text_at(tx.query_params("SELECT snapshot_json FROM session_snapshots WHERE session_id = ?1", [text(session_id)])?, 0, 0)
+    })?
+    let .Some(raw) = found else { return .None }
+    let .Some(stored) = stored_json(raw) else {
+        fail .Validation { field: "snapshot_json", message: "the snapshot of session ${session_id} can't be read" }
+    }
+    .Some(current_snapshot(stored))
+}
+
+priv fn write_snapshot(mut tx: bsqlite.Database, session_id: str, snapshot: std.json.Value) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { bsqlite.Error } {
+    upsert(mut tx, "session_snapshots", ["session_id"], [], [
+        ("session_id", text(session_id)),
+        ("updated_at", text(text_of(snapshot, "updatedAt") ?? config.now_iso())),
+        ("snapshot_json", json(snapshot)),
+    ])?
+}
+
+/// Adds the keys old snapshots don't have, and moves retry metadata back onto its tool rows.
+priv fn current_snapshot(stored: std.json.Value) -> std.json.Value {
+    let .Some(snapshot) = config.object_of(stored) else { return stored.clone() }
+    for key in ["taskType", "targetPaths", "profile"] {
+        if !snapshot.contains(key) { snapshot.insert(key.clone(), std.json.Value.Null) }
+    }
+    if snapshot.lookup("feed") is .Some(feed) {
+        if items_of(feed) is .Some(items) { snapshot.insert("feed", list_value(with_retry_details(items))) }
+    }
+    config.object_value(snapshot)
+}
+
+/// The TypeScript build kept a tool row's `inputDigest` and `retryOf` in an annotation on a later
+/// message, so that older clients could still read the row. This puts them back and drops the annotation.
+priv fn with_retry_details(feed: [std.json.Value]) -> Vec<std.json.Value> {
+    let details = retry_details(feed)
+    let out: Vec<std.json.Value> = []
+    for i in 0..feed.len {
+        let kind = text_of(feed[i], "kind") ?? ""
+        out.push(match kind {
+            "message" => without_metadata(feed[i]),
+            "tool" => with_details(feed[i], details),
+            _ => feed[i].clone(),
+        })
+    }
+    out
+}
+
+/// The details for each item id. The newest entry wins, so this reads backwards.
+priv fn retry_details(feed: [std.json.Value]) -> Map<str, RetryDetails> {
+    let found: Map<str, RetryDetails> = Map.new()
+    let left = MAX_RETRY_ENTRIES
+    for i in 0..feed.len {
+        let item = feed[feed.len - 1 - i]
+        if text_of(item, "kind") != .Some("message") { continue }
+        let annotations = list_of(item, "annotations")
+        for a in 0..annotations.len() {
+            let annotation = annotations[annotations.len() - 1 - a]
+            if !is_retry_metadata(annotation) { continue }
+            let entries = list_of(annotation, "entries")
+            for e in 0..entries.len() {
+                if left == 0 { return found }
+                left -= 1
+                let entry = entries[entries.len() - 1 - e]
+                let .Some(id) = non_blank(entry, "itemId") else { continue }
+                let digest: Option<std.json.Value> = .None
+                if entry.get_view("inputDigest") is .Some(d) { if is_digest(d) { digest = .Some(d.to_owned()) } }
+                let retry_of = non_blank(entry, "retryOf")
+                if digest is .None && retry_of is .None { continue }
+                if !found.contains(id) { found.insert(id, RetryDetails { input_digest: digest, retry_of }) }
+            }
+        }
+    }
+    found
+}
+
+priv fn with_details(item: std.json.Value, details: Map<str, RetryDetails>) -> std.json.Value {
+    let .Some(id) = text_of(item, "id") else { return item.clone() }
+    let .Some(found) = details.get_view(id) else { return item.clone() }
+    let .Some(row) = config.object_of(item) else { return item.clone() }
+    if found.input_digest is .Some(digest) { row.insert("inputDigest", digest.clone()) }
+    if found.retry_of is .Some(of) { row.insert("retryOf", std.json.Value.Str { value: of.clone() }) }
+    config.object_value(row)
+}
+
+priv fn without_metadata(item: std.json.Value) -> std.json.Value {
+    let .Some(row) = config.object_of(item) else { return item.clone() }
+    let .Some(stored) = row.lookup("annotations") else { return item.clone() }
+    let .Some(annotations) = items_of(stored) else { return item.clone() }
+    let kept: Vec<std.json.Value> = []
+    for annotation in annotations { if !is_retry_metadata(annotation) { kept.push(annotation.clone()) } }
+    if kept.is_empty() { let _ = row.shift_remove("annotations") } else { row.insert("annotations", list_value(kept)) }
+    config.object_value(row)
+}
+
+priv fn is_retry_metadata(v: std.json.Value) -> bool {
+    if text_of(v, "type") != .Some("cowork.toolRetryMetadata") { return false }
+    let .Some(version) = v.get_view("version") else { return false }
+    version.as_u64() == .Some(1)
+}
+
+/// Whether `v` is exactly `{ algorithm: "sha256", value: <64 hex digits>, canonicalBytes: <count> }`.
+priv fn is_digest(v: std.json.Value) -> bool {
+    if !v.is_object() || v.len() != 3 || text_of(v, "algorithm") != .Some("sha256") { return false }
+    let .Some(hex) = text_of(v, "value") else { return false }
+    if hex.len() != 64 { return false }
+    for i in 0..hex.len() {
+        let c = hex.byte(i)
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    let .Some(bytes) = v.get_view("canonicalBytes") else { return false }
+    // JavaScript can write the count as `12.0`.
+    let .Some(n) = bytes.as_f64() else { return false }
+    n >= 0.0 && n <= 9_007_199_254_740_991.0 && n.to_u64().to_f64() == n
+}
+
+priv fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return [] }
+    items_of(found) ?? []
+}
+
+priv fn non_blank(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = text_of(v, key) else { return .None }
+    if found.trim().is_empty() { .None } else { .Some(found) }
+}

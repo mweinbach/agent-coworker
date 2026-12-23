@@ -1,0 +1,147 @@
+namespace storage
+
+priv fn event(thread: str, kind: str, turn: str) -> JournalEvent {
+    JournalEvent { thread_id: thread.clone(), ts: T0, event_type: kind.clone(), turn_id: .Some(turn.clone()), payload: parsed("{\"n\":1}") }
+}
+
+priv fn append_all(mut db: SessionDb, thread: str, count: u64) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let events: Vec<JournalEvent> = []
+    for _ in 0..count { events.push(event(thread, "delta", "t")) }
+    let _ = db.append_journal(events)?
+}
+
+test "each thread is numbered on its own and a deleted one gets nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-journal")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let _ = db.save_session(change("gone", sample("Gone")), .None)?
+        let _ = db.delete_tree("gone", .None)?
+        assert db.append_journal([])?.is_empty()
+        let numbers = db.append_journal([event("a", "x", "1"), event("b", "x", "1"), event("gone", "x", "1"), event("a", "y", "1")])?
+        assert numbers == [.Some(1), .Some(1), .None, .Some(2)]
+        assert db.append_journal([event("a", "x", "2")])? == [.Some(3)]
+        assert db.journal_tail("a")? == 3 && db.journal_tail("gone")? == 0
+
+        let all = db.journal("a", 0, .None)?
+        assert all.len() == 3 && all[1].seq == 2 && all[1].event.event_type == "y" && all[2].event.turn_id == .Some("2")
+        assert all[0].event.item_id is .None && all[0].event.payload == parsed("{\"n\":1}")
+        assert db.journal("a", 1, .Some(1))?.len() == 1 && db.journal("a", 1, .Some(0))?.len() == 1
+        assert db.journal("a", std.u64.MAX, .None)?.is_empty()
+        assert db.journal_of_type("a", "x")?.len() == 2
+    }
+}
+
+test "an entry is found by a string in its payload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-find")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        for payload in ["{\"id\":7}", "{\"id\":\"x\",\"n\":1}", "{\"id\":\"x\",\"n\":2}"] {
+            let e = event("a", "made", "t")
+            e.payload = parsed(payload)
+            let _ = db.append_journal([e])?
+        }
+        let .Some(found) = db.journal_find("a", "made", ("id", "x"))? else { assert false; return }
+        assert found.seq == 2
+        assert db.journal_find("a", "made", ("id", "7"))? is .None
+        assert db.journal_find("a", "other", ("id", "x"))? is .None
+        assert db.journal_find("a", "made", ("\"; id", "x"))? is .None
+    }
+}
+
+test "a client gets what it missed, or the whole chat if entries are missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-replay")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let _ = db.save_session(change("a", sample("Chat")), .None)?
+        append_all(mut db, "a", 8)?
+
+        let missed = db.replay("a", 5)?
+        assert missed.entries.len() == 3 && missed.entries[0].seq == 6 && missed.tail == 8
+        assert !missed.snapshot_required && missed.snapshot is .None && missed.failure is .None
+        let current = db.replay("a", 8)?
+        assert current.entries.is_empty() && !current.snapshot_required
+
+        // More than there is: this client needs the chat, but the journal is fine.
+        let ahead = db.replay("a", 99)?
+        assert ahead.snapshot_required && ahead.failure is .None && ahead.snapshot is .Some(_)
+        assert db.journal_failure("a")? is .None
+
+        exec(mut db, "DELETE FROM thread_journal_events WHERE seq = 7")?
+        let gap = db.replay("a", 5)?
+        assert gap.entries.is_empty() && gap.snapshot_required
+        let .Some(shown) = gap.snapshot else { assert false; return }
+        assert text_of(shown, "title") == .Some("Chat")
+        let .Some(failure) = db.journal_failure("a")? else { assert false; return }
+        assert failure.failed_writes == 1 && failure.dropped_events == 1 && failure.last_message == "Entry 7 is missing"
+        // It stays broken, even for a client past the gap, and is not counted again.
+        assert db.replay("a", 7)?.snapshot_required
+        let totals = db.journal_totals()?
+        assert totals.failed_threads == 1 && totals.failed_writes == 1 && totals.dropped_events == 1
+
+        let _ = db.save_snapshot("a", parsed("{\"title\":\"Saved\"}"), .None)?
+        let .Some(saved) = db.replay("a", 0)?.snapshot else { assert false; return }
+        assert text_of(saved, "title") == .Some("Saved")
+
+        let _ = db.delete_tree("a", .None)?
+        assert db.journal_failure("a")? is .None && db.journal_totals()?.failed_threads == 0
+        assert !db.replay("a", 0)?.snapshot_required
+    }
+}
+
+test "a missing first or last entry is a gap too, and so is one that can't be read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-gap")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        for id in ["first", "payload", "bytes"] { append_all(mut db, id, 3)? }
+        exec(mut db, "DELETE FROM thread_journal_events WHERE thread_id = 'first' AND seq = 1")?
+        exec(mut db, "UPDATE thread_journal_events SET payload_json = '{not' WHERE thread_id = 'payload' AND seq = 3")?
+        exec(mut db, "UPDATE thread_journal_events SET payload_json = CAST(x'ff' AS TEXT) WHERE thread_id = 'bytes' AND seq = 2")?
+        for id in ["first", "payload", "bytes"] {
+            let got = db.replay(id, 0)?
+            assert got.entries.is_empty() && got.snapshot_required && got.failure is .Some(_) && got.snapshot is .None
+        }
+        assert db.replay("first", 1)?.snapshot_required
+        let failed: Option<Vec<JournalEntry>> = try db.journal("payload", 0, .None)
+        assert failed is .None
+    }
+}
+
+test "events that could not be saved break the journal, even while nothing can be written" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-unsaved")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let db = SessionDb.open(OpenOptions {
+            root_dir: root.clone(), lock: WriteLockOptions { acquire_timeout_ms: 60, retry_ms: 10 },
+        })?
+        defer SessionDb.close(move db)
+        append_all(mut db, "a", 2)?
+        let other = WriteLock.acquire(root, "another writer", WriteLockOptions {})?
+        let refused: Option<Vec<Option<u64>>> = try db.append_journal([event("a", "x", "1"), event("a", "x", "1"), event("b", "x", "1")])
+        let during: Option<Replay> = try db.replay("a", 0)
+        let totals: Option<JournalTotals> = try db.journal_totals()
+        WriteLock.release(move other)
+        assert refused is .None
+        assert during is .Some(_) && (during ?? Replay { tail: 0, failure: .None, entries: [], snapshot_required: false, snapshot: .None }).snapshot_required
+        assert totals is .Some(_)
+
+        // Saving works again, but the two lost events stay lost.
+        append_all(mut db, "a", 1)?
+        let .Some(before) = db.journal_failure("a")? else { assert false; return }
+        assert before.dropped_events == 2 && before.failed_writes == 1
+        assert count(mut db, "SELECT count(*) FROM thread_journal_failures")? == 0
+        assert db.replay("a", 0)?.snapshot_required
+        let sum = db.journal_totals()?
+        assert sum.failed_threads == 2 && sum.dropped_events == 3
+    }
+}

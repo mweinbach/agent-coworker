@@ -65,7 +65,7 @@ test "a damaged database is kept beside the new one" {
         }
         assert std.sys.Fs.read_text(backup)? == junk
         assert std.sys.Fs.read_text("${backup}-wal")? == "old frames"
-        assert count(mut db, "SELECT count(*) FROM schema_migrations")? == STEPS.len.to_i64()
+        assert count(mut db, "SELECT count(*) FROM schema_migrations")? == STEPS.len.to_i64() + 1
     }
 }
 

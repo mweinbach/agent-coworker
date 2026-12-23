@@ -1,0 +1,82 @@
+namespace mcp_core
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+/// What we read, in short.
+priv fn told(text: str) -> str {
+    let out: Vec<str> = []
+    let all = read_messages(text) catch { Error { message } => return message }
+    for m in all {
+        out.push(match m {
+            .Answer { id, result } => "answer ${id} ${result.encode()}"
+            .Failed { id, error } => "failed ${if id is .Some(n) { "${n}" } else { "-" }} ${error.code} ${error.message}"
+            .Asked { id, method, .. } => "asked ${id.encode()} ${method}"
+            .Told { method, params } => "told ${method} ${params.encode()}"
+        })
+    }
+    std.text.join(out, "; ")
+}
+
+test "messages" {
+    assert told("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}") == "answer 3 {}"
+    assert told("{\"id\":\"3\",\"result\":null}") == "answer 3 null"
+    assert told("{\"id\":\"s-1\",\"method\":\"ping\"}") == "asked \"s-1\" ping"
+    assert told("{\"method\":\"notifications/x\",\"params\":{\"a\":1}}") == "told notifications/x {\"a\":1}"
+    assert told("{\"id\":null,\"error\":{\"code\":-32700,\"message\":\"\\u001b[31mno\\u202e\"}}") == "failed - -32700 [31mno"
+    assert told("[{\"id\":1,\"result\":1},5,{\"id\":\"x\",\"result\":1},{},{\"id\":2,\"error\":{}}]") == "answer 1 1; failed 2 -32603 MCP request failed"
+    assert told("{\"id\":{},\"method\":\"ping\"}") == "" && told("{\"id\":1}") == ""
+    assert told("Listening on port 1") == "The server sent something that isn't JSON."
+    // An error can't fill the screen.
+    let long = RpcError.of(loose.object([("message", loose.text("é${"x".replace("x", std.text.join([for_long() for _ in 0..200], ""))}"))]))
+    assert long.message.len() <= MOST_SHOWN + 3 && long.message.ends_with("…")
+}
+
+priv fn for_long() -> str { "a long line of a server's " }
+
+test "what we write" {
+    assert request(1, "ping", nothing()) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}"
+    assert notice("x", .Null) == "{\"jsonrpc\":\"2.0\",\"method\":\"x\"}"
+    assert answer(loose.text("a"), .Null) == "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":null}"
+    assert refusal(loose.text("a"), -1, "no") == "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"error\":{\"code\":-1,\"message\":\"no\"}}"
+    assert with_meta(json("{\"a\":1,\"_meta\":{\"b\":2}}"), [("c", loose.flag(true))]).encode() == "{\"a\":1,\"_meta\":{\"b\":2,\"c\":true}}"
+    let all = Features { sampling: true, sampling_tools: true, elicit_form: true, elicit_url: true }
+    assert all.capabilities(.Legacy).encode() == "{\"roots\":{\"listChanged\":false},\"sampling\":{\"tools\":{}},\"elicitation\":{\"form\":{},\"url\":{}}}"
+    assert Features { roots: false }.capabilities(.Modern).encode() == "{\"extensions\":{\"${TASKS}\":{}}}"
+}
+
+test "x-mcp-header may also be the name of a property" {
+    let odd = json("{\"properties\":{\"x-mcp-header\":{\"type\":\"string\"},\"a\":{\"type\":\"string\",\"x-mcp-header\":\"A\",\"default\":{\"x-mcp-header\":1}}}}")
+    assert param_headers(odd)?.len() == 1
+}
+
+/// All events in `text` when it arrives `size` bytes at a time.
+priv fn events(text: str, size: u64) -> str fails { Error } {
+    let e = Events {}
+    let bytes = std.bytes.of_str(text)
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        for one in e.add(bytes[i..std.num.min(i + size, bytes.len())])? { out.push("${one.kind}=${one.data.replace("\n", "|")};") }
+        i += size
+    }
+    "${out}${e.last_id}/${e.retry_ms ?? 0}"
+}
+
+test "server-sent events in pieces of any size" {
+    let text = "\u{feff}: hello\r\nretry: 70000\ndata: {\"a\":\"é\"}\r\ndata:two\r\rid: 7\nevent: endpoint\ndata:  /x\n\nevent: nothing\n\nid: a\u{0}b\ndata\n\ndata: unfinished"
+    for size in 1..40 { assert events(text, size)? == "message={\"a\":\"é\"}|two;endpoint= /x;message=;7/60000" }
+}
+
+test "a stream can't fill our memory" {
+    let e = Events {}
+    let piece = std.bytes.of_str("data: ${std.text.join([for_long() for _ in 0..4000], "")}\n")
+    let failed = false
+    for _ in 0..200 {
+        let r: Result<Vec<Event>, Error> = try e.add(piece)
+        if r is .Err(_) {
+            failed = true
+            break
+        }
+    }
+    assert failed
+}

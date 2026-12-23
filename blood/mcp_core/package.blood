@@ -1,0 +1,19 @@
+/// `mcp_core`: what the client for MCP servers knows, without talking to one: the servers in the config files, their
+/// credentials, the protocol's messages, OAuth and skills. Ported from the parts of `crates/cowork-mcp` that need nothing
+/// from the computer.
+///
+/// Pure code. `mcp_files` reads and writes the files, and `mcp` talks to the servers.
+Package {
+    name: "mcp_core"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "config_core" }
+        Dep { name: "loose" }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+        Dep { name: "yaml" }
+    ]
+    test_caps: [.Clock, .Fs, .Random]
+    test_deps: [Dep { name: "interop", caps: [.Clock, .Fs, .Random] }]
+}

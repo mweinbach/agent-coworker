@@ -1,0 +1,177 @@
+namespace mcp_core
+
+priv fn url(s: str) -> std.url.Url fails { std.Malformed } { std.url.parse(s)? }
+
+priv fn why<T>(r: Result<T, Error>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "a server can't send us into a private network" {
+    let server = url("https://mcp.example.com/mcp")?
+    for good in ["https://login.example.com/authorize?x=1", "https://8.8.8.8/a", "https://[2606:4700::1]/a"] { assert why(try check_named("page", good, server)) == "" }
+    for bad in [
+        "http://login.example.com/a", "ftp://login.example.com/a", "javascript:alert(1)", "file:///etc/passwd", "https://", "nonsense", "",
+        "https://user@login.example.com/a", "https://@login.example.com/a", "https://u:p@login.example.com/a", "https://login.example.com/a\nb", "https://login.example.com\\@evil.example/",
+        "http://127.0.0.1/a", "http://localhost/a", "https://localhost/a", "https://127.9.9.9/a", "https://[::1]/a", "https://foo.localhost/a", "https://localhost./a",
+        "https://10.0.0.1/a", "https://192.168.1.1/a", "https://172.16.0.1/a", "https://169.254.169.254/latest", "https://100.64.0.1/a", "https://0.0.0.0/a", "https://[fe80::1]/a",
+        "https://[fd00::1]/a", "https://[::ffff:10.0.0.1]/a", "https://[64:ff9b::a00:1]/a", "https://[2002:a00:1::]/a", "https://router/a", "https://nas.local/a", "https://x.internal/a", "https://nas.local./a",
+    ] {
+        if why(try check_named("page", bad, server)) == "" { std.test.fail_msg("allowed ${bad}") }
+    }
+}
+
+test "a server on this computer or in the user's network may name its own host" {
+    let local = url("http://127.0.0.1:4000/mcp")?
+    assert why(try check_named("page", "http://127.0.0.1:5000/authorize", local)) == ""
+    assert why(try check_named("page", "http://localhost:5000/authorize", local)) == ""
+    assert why(try check_named("page", "http://login.example.com/authorize", local)) != ""
+    let company = url("https://mcp.corp.internal/mcp")?
+    assert why(try check_named("page", "https://mcp.corp.internal:8443/authorize", company)) == ""
+    assert why(try check_named("page", "https://other.corp.internal/authorize", company)) != ""
+}
+
+test "a public name may not lead to a private address" {
+    let (server, page) = (url("https://mcp.example.com")?, url("https://login.example.com/a")?)
+    assert why(try check_addresses("page", page, ["93.184.216.34", "2606:4700::1"], server)) == ""
+    for bad in ["10.0.0.1", "127.0.0.1", "::1", "fe80::1%en0", "::ffff:192.168.0.1"] { assert why(try check_addresses("page", page, ["93.184.216.34", bad.clone()], server)) != "" }
+    assert why(try check_addresses("page", url("https://mcp.example.com/a")?, ["10.0.0.1"], server)) == ""
+}
+
+test "a secret goes over plain HTTP only in the user's own network" {
+    for good in ["https://a.example", "http://127.0.0.1:1", "http://localhost", "http://192.168.0.4/mcp", "http://nas.local", "http://nas"] { assert may_get_secret(url(good)?) }
+    for bad in ["http://a.example", "http://8.8.8.8", "http://localhost.evil.example"] { assert !may_get_secret(url(bad)?) }
+}
+
+test "WWW-Authenticate" {
+    let r = read_refusal("Basic realm=\"scope=\\\"no\\\"\", Bearer realm=\"x, y\", error=\"insufficient_scope\", scope=\"files:read files:write\", resource_metadata=\"https://a.example/.well-known/x\"")
+    assert r == Refusal { resource_metadata: .Some("https://a.example/.well-known/x"), scope: .Some("files:read files:write"), error: .Some("insufficient_scope") }
+    assert read_refusal("bearer resource_metadata=https://a.example/x , scope = a").resource_metadata == .Some("https://a.example/x")
+    // Not a parameter of its own, and not one of `Bearer`.
+    assert read_refusal("Bearer x_scope=\"a\"").scope is .None
+    assert read_refusal("Digest scope=\"a\"").scope is .None
+    for odd in ["", "Bearer", "Bearer =", "=\"", "Bearer scope=\"", "Bearer scope=\"a\\", ",,,", "Bearer scope=\"a\\\"b\"", "\"\"\"\""] { assert read_refusal(odd).scope is .None }
+    assert join_scopes("a b", "b  c") == "a b c"
+}
+
+test "where a server's information is" {
+    assert resource_urls(url("https://a.example/v1/mcp/")?) == ["https://a.example/.well-known/oauth-protected-resource/v1/mcp", "https://a.example/.well-known/oauth-protected-resource"]
+    assert resource_urls(url("https://a.example:8443")?) == ["https://a.example:8443/.well-known/oauth-protected-resource"]
+    assert issuer_urls(url("https://i.example/t")?) == [
+        "https://i.example/.well-known/oauth-authorization-server/t", "https://i.example/.well-known/openid-configuration/t", "https://i.example/t/.well-known/openid-configuration",
+    ]
+    assert issuer_urls(url("https://i.example/")?).len() == 2
+}
+
+test "a server can't speak for another one" {
+    let server = url("https://a.example/v1/mcp")?
+    for good in ["https://a.example/v1/mcp", "https://a.example/v1", "https://a.example", "https://A.example/"] {
+        assert why(try read_resource("{\"resource\":\"${good}\",\"authorization_servers\":[\"https://i.example\"]}", server)) == ""
+    }
+    for bad in ["https://b.example/v1/mcp", "https://a.example/v1/mcp2", "https://a.example/v", "http://a.example/v1/mcp", "x"] {
+        assert why(try read_resource("{\"resource\":\"${bad}\"}", server)) != ""
+    }
+    assert why(try read_resource("[]", server)) != ""
+}
+
+priv fn issuer_json(name: str, more: str) -> str {
+    "{\"issuer\":\"${name}\",\"authorization_endpoint\":\"https://i.example/a\",\"token_endpoint\":\"https://i.example/t\"${more}}"
+}
+
+priv const PKCE: str = ",\"code_challenge_methods_supported\":[\"plain\",\"S256\"]"
+
+test "an authorization server must be who we asked, and support PKCE" {
+    let server = url("https://a.example/mcp")?
+    let made = read_issuer(issuer_json("https://i.example/", PKCE), "https://i.example", server)?
+    if made is .Some(i) { assert i.name == "https://i.example/" } else { assert false }
+    assert why(try read_issuer(issuer_json("https://evil.example", PKCE), "https://i.example", server)).contains("evil.example")
+    assert why(try read_issuer(issuer_json("https://i.example", ""), "https://i.example", server)).contains("PKCE")
+    assert why(try read_issuer(issuer_json("https://i.example", ",\"code_challenge_methods_supported\":[\"plain\"]"), "https://i.example", server)).contains("PKCE")
+    assert why(try read_issuer(issuer_json("https://i.example", "${PKCE},\"registration_endpoint\":\"http://169.254.169.254/\""), "https://i.example", server)).contains("registration")
+    assert (read_issuer("<html>", "https://i.example", server)?) is .None
+}
+
+priv fn login(names_itself: bool) -> PendingLogin fails { std.Malformed } {
+    let issuer = Issuer { name: "https://i.example", authorization: "https://i.example/a?tenant=1#x", names_itself, ..old_issuer(url("https://a.example/mcp")?) }
+    new_login(
+        issuer, usual_client("http://127.0.0.1:5/oauth/callback"),
+        LoginWanted { redirect: "http://127.0.0.1:5/oauth/callback", resource: "https://a.example/mcp", scope: "a b", verifier: "verifier", state: "state-1" }, 1000,
+    )
+}
+
+test "the page to sign in" {
+    // The challenge of RFC 7636, appendix B.
+    assert challenge_of("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    let page = login(false)?.page()
+    assert page.starts_with("https://i.example/a?tenant=1&response_type=code&client_id=cowork-mcp-client&redirect_uri=http%3A%2F%2F127.0.0.1%3A5%2Foauth%2Fcallback&code_challenge=")
+    assert page.contains("&code_challenge_method=S256&state=state-1&resource=https%3A%2F%2Fa.example%2Fmcp&prompt=consent&scope=a+b") && !page.contains("#") && !page.contains("verifier")
+}
+
+priv fn kind(s: SignedIn) -> str {
+    match s {
+        .Code { code } => "code ${code}"
+        .Refused { why } => "refused ${why}"
+        .NotOurs { .. } => "not ours"
+    }
+}
+
+test "only the answer to our own question counts" {
+    let p = login(false)?
+    assert kind(p.read_answer("code=c%201&state=state-1")) == "code c 1"
+    for other in ["code=c", "code=c&state=", "code=c&state=state-2", "", "error=x&state=no", "state=state-1", "code=&state=state-1"] { assert kind(p.read_answer(other)) == "not ours" }
+    assert kind(p.read_answer("error=access_denied&error_description=No%1b%5b2J+way&state=state-1")) == "refused OAuth authorization failed (access_denied): No[2J way"
+    // Someone else's answer isn't shown at all (RFC 9207).
+    assert !kind(p.read_answer("error=evil&iss=https%3A%2F%2Fevil.example&state=state-1")).contains("evil")
+    assert kind(p.read_answer("code=c&iss=https%3A%2F%2Fi.example&state=state-1")) == "code c"
+    assert kind(login(true)?.read_answer("code=c&state=state-1")).starts_with("refused")
+    assert kind(login(true)?.read_answer("code=c&iss=https%3A%2F%2Fi.example&state=state-1")) == "code c"
+}
+
+test "what the user pastes" {
+    let p = login(false)?
+    assert kind(p.read_pasted(" abc ")) == "code abc"
+    assert kind(p.read_pasted("http://127.0.0.1:5/oauth/callback?code=c&state=state-1")) == "code c"
+    assert kind(p.read_pasted("HTTP://127.0.0.1:5/oauth/callback?code=c&state=other")) == "not ours"
+}
+
+test "how we say who we are at the token endpoint" {
+    let client = ClientInfo { client_id: "my id", client_secret: .Some("s:1"), token_endpoint_auth_method: .Some("client_secret_basic") }
+    let basic = refresh_request("r", "https://a.example", client, [])
+    assert basic.authorization == .Some("Basic ${std.enc.base64_str(std.bytes.of_str("my+id:s%3A1"), .Standard)}")
+    assert basic.body == "grant_type=refresh_token&refresh_token=r&resource=https%3A%2F%2Fa.example"
+    // The server takes only another way than the one we registered for.
+    let post = refresh_request("r", "", client, ["client_secret_post"])
+    assert post.authorization is .None && post.body.ends_with("&client_id=my+id&client_secret=s%3A1")
+    let none = refresh_request("r", "", usual_client("x"), ["client_secret_basic", "none"])
+    assert none.authorization is .None && none.body.ends_with("&client_id=cowork-mcp-client")
+    let code = login(false)?.token_request(usual_client("x"), "c").body
+    assert code.contains("code_verifier=verifier") && code.contains("resource=https%3A%2F%2Fa.example%2Fmcp") && code.contains("redirect_uri=")
+}
+
+test "tokens" {
+    let first = read_tokens("{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_in\":\"60\",\"scope\":\"x\"}", .None, 1000)?
+    assert first.expires_at == .Some(61_000)
+    let next = read_tokens("{\"access_token\":\"b\",\"token_type\":\"bearer\"}", .Some(first.clone()), 5000)?
+    // The old end isn't the new token's.
+    assert next.refresh_token == .Some("r") && next.scope == .Some("x") && next.expires_at is .None
+    assert (read_tokens("{\"access_token\":\"b\",\"expires_in\":99999999999999999}", .None, 0)?).expires_at is .Some(_)
+    for bad in ["", "{}", "{\"access_token\":\"\"}", "{\"access_token\":\"a\\nX: y\"}", "{\"access_token\":\"a\",\"token_type\":\"mac\"}"] { assert why(try read_tokens(bad, .None, 0)) != "" }
+    assert refusal_text(400, "{\"error\":\"invalid_grant\",\"error_description\":\"a\\u001b[2J\"}") == "HTTP 400, invalid_grant: a[2J"
+    assert refusal_text(500, "secret-token") == "HTTP 500"
+    assert is_over("{\"error\":\"invalid_grant\"}") && !is_over("{\"error\":\"temporarily_unavailable\"}")
+}
+
+test "a client is only used where it came from" {
+    let issuer = old_issuer(url("https://a.example")?)
+    let known = Login { client_info: .Some(ClientInfo { client_id: "c", redirect_uris: .Some(["r1"]) }), discovery_issuer: .Some("https://a.example") }
+    assert known_client(known, issuer, "r1") is .Some(_)
+    assert known_client(known, issuer, "r2") is .None
+    assert known_client(Login { discovery_issuer: .Some("https://b.example"), ..known.clone() }, issuer, "r1") is .None
+    assert known_client(Login { discovery_issuer: .None, ..known.clone() }, issuer, "r1") is .None
+}
+
+test "which scope we ask for" {
+    let issuer = Issuer { scopes: ["offline_access"], ..old_issuer(url("https://a.example")?) }
+    let info = ResourceInfo { scopes: ["x", "y"] }
+    assert scope_for(.Some("mine"), .Some("asked"), info, issuer) == "mine"
+    assert scope_for(.None, .Some("asked"), info, issuer) == "asked offline_access"
+    assert scope_for(.None, .None, info, old_issuer(url("https://a.example")?)) == "x y"
+    assert scope_for(.None, .None, ResourceInfo {}, issuer) == ""
+}

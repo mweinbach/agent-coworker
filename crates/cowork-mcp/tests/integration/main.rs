@@ -1,6 +1,7 @@
 #[path = "../support/node_bin.rs"]
 mod node_bin;
 
+mod blood_interop;
 mod mcp_api_key_auth_header;
 mod mcp_oauth_start_security;
 mod mcp_oauth_token_endpoint_auth_method;

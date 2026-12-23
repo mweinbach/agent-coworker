@@ -1,0 +1,137 @@
+/// Tasks: calls that go on at the server while we ask from time to time how they are.
+namespace mcp_core
+
+@derive(Copy, Eq, Show)
+pub enum TaskStatus { Working, NeedsInput, Completed, Failed, Cancelled }
+
+/// A task as a server of either generation tells it.
+@derive(Eq)
+pub struct Task {
+    pub id: str,
+    pub status: TaskStatus,
+    pub message: Option<str> = .None,
+    pub poll_ms: Option<u64> = .None,
+    /// How long the server keeps the task. None if it doesn't say.
+    pub ttl_ms: Option<u64> = .None,
+    /// Only from a modern server, as are the next two.
+    pub requests: Option<std.json.Value> = .None,
+    pub result: Option<std.json.Value> = .None,
+    pub error: Option<RpcError> = .None,
+}
+
+priv const MOST_ID: u64 = 1_024
+
+/// Reads a task from the result that made it, an answer about it or a notification.
+pub fn Task.of(v: std.json.Value) -> Option<Task> {
+    let inner = loose.member(v, "task") ?? .Null
+    let t = if inner.is_object() { inner } else { v.clone() }
+    let .Some(id) = loose.text_at(t, "taskId") else { return .None }
+    if id.len() > MOST_ID { return .None }
+    let status: TaskStatus = match loose.text_at(t, "status") ?? "" {
+        "working" => .Working
+        "input_required" => .NeedsInput
+        "completed" => .Completed
+        "failed" => .Failed
+        "cancelled" => .Cancelled
+        _ => return .None
+    }
+    .Some(Task {
+        id, status,
+        message: config_core.non_empty(clean_line(loose.text_at(t, "statusMessage") ?? "", 500)),
+        poll_ms: config_core.either(loose.count_at(t, "pollIntervalMs"), loose.count_at(t, "pollInterval")),
+        ttl_ms: config_core.either(loose.count_at(t, "ttlMs"), loose.count_at(t, "ttl")),
+        requests: if (loose.member(t, "inputRequests") ?? .Null).is_object() { loose.member(t, "inputRequests") } else { .None },
+        result: loose.member(t, "result"),
+        error: if loose.value_at(t, "error") is .Some(e) { .Some(RpcError.of(e)) } else { .None },
+    })
+}
+
+/// Whether a legacy server with these capabilities runs tools as tasks.
+pub fn runs_tasks(capabilities: std.json.Value) -> bool {
+    let v = capabilities.clone()
+    for key in ["tasks", "requests", "tools", "call"] {
+        let .Some(next) = loose.member(v, key) else { return false }
+        v = next
+    }
+    true
+}
+
+// ---- Records of tasks, so that one outlives us ----
+
+/// A task that hadn't ended when we last wrote. If the same session makes the same call again, we ask for this task instead
+/// of starting the work once more.
+@derive(Eq, Show, wire.Json)
+@wire.Json(open)
+pub struct TaskRecord {
+    /// See [[task_key]].
+    pub key: str,
+    pub server: str,
+    pub tool: str,
+    pub task_id: str,
+    /// `modern` or `legacy`.
+    pub era: str,
+    pub created_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+priv struct RecordFile { tasks: Vec<TaskRecord> = [] }
+
+priv const LONGEST_RECORD_MS: u64 = 24 * 60 * 60 * 1000
+priv const MOST_RECORDS: u64 = 256
+
+/// The records in the file that still count. A file that we can't read has none.
+pub fn read_records(text: str, now_ms: u64) -> Vec<TaskRecord> {
+    let file: Option<RecordFile> = try wire.parse<RecordFile>(text)
+    [r.clone() for r in (file ?? RecordFile {}).tasks if r.expires_at_ms > now_ms]
+}
+
+pub fn records_text(records: Vec<TaskRecord>) -> str {
+    let kept = records.clone()
+    kept.sort_by { a, b => a.created_at_ms.cmp(b.created_at_ms) }
+    let from = if kept.len() > MOST_RECORDS { kept.len() - MOST_RECORDS } else { 0 }
+    let v = std.json.Value.parse(wire.encode(RecordFile { tasks: kept.slice(from, kept.len()) })) catch { std.json.Bad { .. } => std.json.Value.Null }
+    config_core.pretty(v)
+}
+
+/// When a record of a task ends.
+pub fn record_end(now_ms: u64, ttl_ms: Option<u64>) -> u64 { now_ms + std.num.min(ttl_ms ?? LONGEST_RECORD_MS, LONGEST_RECORD_MS) }
+
+/// The key of a record: whose call it was, to which server and with which arguments. They can't be read from it.
+pub fn task_key(session: str, identity: str, tool: str, arguments: std.json.Value) -> str { sha256_hex(std.bytes.of_str("v2\0${session}\0${identity}\0${tool}\0${canonical(arguments)}")) }
+
+/// What makes a server the same one as before: its name and how to reach it, without the header that has the key or login.
+/// Never show it, as other headers can have secrets too.
+pub fn identity_of(s: protocol.McpServerInput) -> str {
+    let v = config_core.object_value(members_of(wire.encode(s.transport)))
+    let secret = match s.auth ?? .Nothing {
+        .Nothing => ""
+        .ApiKey { header_name, .. } => config_core.non_empty((header_name ?? "").trim()) ?? "Authorization"
+        .Oauth { .. } => "Authorization"
+    }
+    let t = config_core.object_of(v) ?? Map.new()
+    if secret != "" && config_core.section(t, "headers") is .Some(headers) {
+        let kept: Map<str, std.json.Value> = Map.new()
+        for (name, value) in headers.entries() { if !std.text.eq_ignore_ascii_case(name, secret) { kept.insert(name.clone(), value.clone()) } }
+        if kept.is_empty() { let _ = t.shift_remove("headers") } else { t.insert("headers", config_core.object_value(kept)) }
+    }
+    "${s.name}\0${canonical(config_core.object_value(t))}"
+}
+
+/// `v` with the keys of every object in order, so that equal values have equal texts.
+fn canonical(v: std.json.Value) -> str { in_order(v).encode() }
+
+priv fn in_order(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, .. } => {
+            let sorted = [keys[i].clone() for i in 0..keys.len()]
+            sorted.sort()
+            let out = std.json.object()
+            for k in sorted { out.push(k, in_order(loose.member(v, k) ?? .Null)) }
+            out.finish()
+        }
+        .List { .. } => loose.list([in_order(x) for x in loose.items_of(v)])
+        _ => v.clone()
+    }
+}

@@ -1,0 +1,103 @@
+/// Which addresses that a server names we use at all, and where a secret may go.
+///
+/// A server can name the page where the user signs in and the server that takes the login. Without a check it could make us
+/// ask other computers in the user's network, or services on this one.
+namespace mcp_core
+
+priv const HOME_ENDS: [str; 4] = [".local", ".lan", ".internal", ".home.arpa"]
+
+/// Whether `host`, as in a parsed URL, is this computer.
+pub fn is_this_computer(host: str) -> bool {
+    match ip_of(host) {
+        .Some(.V4(ip)) => ip.octets()[0] == 127
+        .Some(.V6(ip)) => ip == std.sys.Ipv6Addr.LOCALHOST
+        .None => without_dot(host) == "localhost" || without_dot(host).ends_with(".localhost")
+    }
+}
+
+priv fn ip_of(host: str) -> Option<std.sys.IpAddr> {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1] } else { host }
+    try std.sys.IpAddr.parse(bare)
+}
+
+priv fn without_dot(host: str) -> str { std.text.ascii_lower_str(host[0..if host.ends_with(".") { host.len() - 1 } else { host.len() }].clone()) }
+
+/// Checks an address that a server named. It needs TLS, unless it's on this computer and `server` is too, and it may not lead
+/// into a private network. `server`'s own host may, because we talk to it already.
+pub fn check_named(what: str, raw: str, server: std.url.Url) -> std.url.Url fails { Error } {
+    let u = std.url.parse(raw) catch { std.Malformed { .. } => fail error("The OAuth ${what} isn't a valid address.") }
+    let shown = clean_line(u.origin(), 200)
+    if raw.starts_with("-") || raw.contains("\\") || has_control(raw) || u.host == "" || u.userinfo != "" || has_user(raw) {
+        fail error("The OAuth ${what} at ${shown} has a user name, a password or characters that don't belong in an address.")
+    }
+    let here = is_this_computer(u.host)
+    if u.scheme != "https" && !(u.scheme == "http" && here) { fail error("The OAuth ${what} at ${shown} must use https:// (or http:// on this computer).") }
+    if here && !is_this_computer(server.host) { fail error("The OAuth ${what} at ${shown} is on this computer, but the MCP server isn't.") }
+    if !here && u.host != server.host && is_private_host(u.host) { fail error("The OAuth ${what} at ${shown} is in a private network.") }
+    u
+}
+
+/// An `@` before the path means a user name, even an empty one.
+priv fn has_user(raw: str) -> bool {
+    let from = raw.find("://") catch { NotFound { .. } => return true }
+    for i in from + 3..raw.len() {
+        match raw.byte(i) {
+            '/' | '?' | '#' => return false
+            '@' => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Checks what the name in an address from [[check_named]] leads to.
+pub fn check_addresses(what: str, u: std.url.Url, addresses: Vec<str>, server: std.url.Url) fails { Error } {
+    if u.host == server.host || ip_of(u.host) is .Some(_) || is_this_computer(u.host) { return }
+    for a in addresses {
+        // Something like `fe80::1%en0`.
+        let ip = std.sys.IpAddr.parse(a) catch { std.Malformed { .. } => fail private_network(what, u) }
+        if is_private(ip) { fail private_network(what, u) }
+    }
+}
+
+priv fn private_network(what: str, u: std.url.Url) -> Error { error("The OAuth ${what} at ${clean_line(u.origin(), 200)} leads to a private network.") }
+
+priv fn is_private_host(host: str) -> bool {
+    if ip_of(host) is .Some(ip) { return is_private(ip) }
+    let name = without_dot(host)
+    // The search domain of a network can turn a name without a dot into any of its computers.
+    if name == "" || !name.contains(".") { return true }
+    for end in HOME_ENDS { if name.ends_with(end) { return true } }
+    false
+}
+
+/// Whether the address is no public one: a private network, this computer, or a range for something special.
+pub fn is_private(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => is_private_v4(v4.octets())
+        .V6(v6) => {
+            let o = v6.octets()
+            let zeros: u64 = 0
+            while zeros < 16 && o[zeros] == 0 { zeros += 1 }
+            // An IPv4 address in one of the forms that IPv6 has for them.
+            if zeros == 10 && o[10] == 255 && o[11] == 255 { return is_private_v4([o[12], o[13], o[14], o[15]]) }
+            if zeros >= 12 || (zeros == 8 && o[8] == 255 && o[9] == 255 && o[10] == 0 && o[11] == 0) { return true }
+            let (a, b) = (o[0], o[1])
+            if (a & 0xfe) == 0xfc || a == 0xff || (a == 0xfe && b >= 0x80) { return true }
+            if a == 1 && b == 0 && zeros == 0 && o[2] == 0 && o[3] == 0 && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0 { return true }
+            // 64:ff9b::/16, 2002::/16, 2001::/32, 2001:2::/48 and 2001:db8::/32
+            if (a == 0 && b == 0x64 && o[2] == 0xff && o[3] == 0x9b) || (a == 0x20 && b == 2) { return true }
+            a == 0x20 && b == 1 && ((o[2] == 0 && o[3] == 0) || (o[2] == 0 && o[3] == 2 && o[4] == 0 && o[5] == 0) || (o[2] == 0x0d && o[3] == 0xb8))
+        }
+    }
+}
+
+priv fn is_private_v4(o: [u8; 4]) -> bool {
+    let (a, b, c) = (o[0], o[1], o[2])
+    a == 0 || a == 10 || a == 127 || (a == 100 && b >= 64 && b <= 127) || (a == 169 && b == 254) || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 88 && c == 99) || (a == 192 && b == 168) || (a == 198 && (b == 18 || b == 19)) || a >= 224
+}
+
+/// Whether a key or a login may go to this server. Without TLS, everybody on the way could read it, so then only in the
+/// user's own network.
+pub fn may_get_secret(u: std.url.Url) -> bool { u.scheme == "https" || is_private_host(u.host) || is_this_computer(u.host) }

@@ -1,0 +1,407 @@
+/// Signing in to a server with OAuth 2.1: who to ask, what to ask for and how to read the answers.
+namespace mcp_core
+
+/// How long the user has to sign in.
+pub const SIGN_IN_MS: u64 = 10 * 60 * 1000
+/// Where the user only gets a code to paste.
+pub const PASTE_REDIRECT: str = "urn:ietf:wg:oauth:2.0:oob"
+/// Who we are if the authorization server doesn't let us register.
+priv const USUAL_CLIENT: str = "cowork-mcp-client"
+
+// ---- What a server says when it refuses us ----
+
+/// The `Bearer` part of a `WWW-Authenticate` header.
+@derive(Eq, Show)
+pub struct Refusal {
+    pub resource_metadata: Option<str> = .None,
+    pub scope: Option<str> = .None,
+    pub error: Option<str> = .None,
+}
+
+pub fn read_refusal(header: str) -> Refusal {
+    let out = Refusal {}
+    let scheme = ""
+    let i: u64 = 0
+    let n = header.len()
+    while i < n {
+        let c = header.byte(i)
+        if c == ' ' || c == ',' || c == '\t' {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < n && !(header.byte(i) is ' ' | ',' | '\t' | '=' | '"') { i += 1 }
+        let word = header[from..i].clone()
+        while i < n && (header.byte(i) == ' ' || header.byte(i) == '\t') { i += 1 }
+        if i >= n || header.byte(i) != '=' {
+            // Something that isn't a word at all.
+            if i == from { i += 1 }
+            scheme = std.text.ascii_lower_str(word)
+            continue
+        }
+        i += 1
+        while i < n && (header.byte(i) == ' ' || header.byte(i) == '\t') { i += 1 }
+        let value = header_word(header, mut i)
+        if scheme != "bearer" || value == "" || has_control(value) { continue }
+        match std.text.ascii_lower_str(word) {
+            "resource_metadata" => out.resource_metadata = config_core.either(out.resource_metadata, .Some(value))
+            "scope" => if is_scope(value) { out.scope = config_core.either(out.scope, .Some(value)) }
+            "error" => out.error = config_core.either(out.error, .Some(value))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A value in quotes or without.
+priv fn header_word(s: str, mut i: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if i < s.len() && s.byte(i) == '"' {
+        i += 1
+        while i < s.len() && s.byte(i) != '"' {
+            if s.byte(i) == '\\' && i + 1 < s.len() { i += 1 }
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+        i += 1
+    } else {
+        while i < s.len() && !(s.byte(i) is ' ' | ',' | '\t') {
+            out.push_byte(s.byte(i))
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_scope(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 0x20 || c > 0x7e || c == '"' || c == '\\' { return false }
+    }
+    s.trim() != "" && s.len() <= 4096
+}
+
+/// All scopes in both.
+pub fn join_scopes(a: str, b: str) -> str {
+    let out: Vec<str> = []
+    for s in "${a} ${b}".split(" ") { if s != "" && !out.contains(s) { out.push(s.clone()) } }
+    std.text.join(out, " ")
+}
+
+// ---- Who the user signs in with ----
+
+/// What the server says about itself (RFC 9728).
+@derive(Eq, Show)
+pub struct ResourceInfo {
+    pub resource: Option<str> = .None,
+    pub issuers: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+}
+
+/// Where to look for a server's [[ResourceInfo]], after the address in its refusal.
+pub fn resource_urls(server: std.url.Url) -> Vec<str> {
+    let base = "${server.origin()}/.well-known/oauth-protected-resource"
+    let path = without_slash(server.path)
+    if path == "" { [base] } else { ["${base}${path}", base] }
+}
+
+priv fn without_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' { end -= 1 }
+    s[0..end].clone()
+}
+
+pub fn read_resource(text: str, server: std.url.Url) -> ResourceInfo fails { Error } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+    if !v.is_object() { fail error("The server's OAuth information isn't valid JSON.") }
+    let out = ResourceInfo { resource: loose.text_at(v, "resource"), issuers: words_in(loose.member(v, "authorization_servers") ?? .Null) }
+    let scopes = std.text.join(words_in(loose.member(v, "scopes_supported") ?? .Null), " ")
+    if is_scope(scopes) { out.scopes = words_of(scopes) }
+    if out.resource is .Some(r) {
+        if !is_for(server, r) { fail error("The server's OAuth information is about another server, ${clean_line(r, 200)}.") }
+    }
+    out
+}
+
+priv fn words_of(s: str) -> Vec<str> { [w.clone() for w in s.split(" ") if w != ""] }
+
+/// Whether `resource` is the server, or a part of it that the server is in.
+priv fn is_for(server: std.url.Url, resource: str) -> bool {
+    let r = std.url.parse(resource) catch { std.Malformed { .. } => return false }
+    if r.origin() != server.origin() { return false }
+    let (mine, its) = (without_slash(server.path), without_slash(r.path))
+    its == "" || mine == its || mine.starts_with("${its}/")
+}
+
+/// What a token is asked for.
+pub fn resource_of(server: std.url.Url, configured: Option<str>, info: ResourceInfo) -> str {
+    let own = config_core.non_empty((configured ?? "").trim())
+    (own ?? info.resource ?? before_mark(server.text)).clone()
+}
+
+priv fn before_mark(url: str) -> str { url[0..url.find("#") ?? url.len()].clone() }
+
+/// An authorization server (RFC 8414).
+@derive(Eq, Show)
+pub struct Issuer {
+    /// Exactly as it calls itself.
+    pub name: str,
+    pub authorization: str,
+    pub token: str,
+    pub registration: Option<str> = .None,
+    pub auth_methods: Vec<str> = [],
+    pub scopes: Vec<str> = [],
+    /// It names itself in every answer, so one without the name isn't from it.
+    pub names_itself: bool = false,
+}
+
+/// Where to look for what an authorization server says about itself. The address is from [[check_named]].
+pub fn issuer_urls(u: std.url.Url) -> Vec<str> {
+    let (origin, path) = (u.origin(), without_slash(u.path))
+    let (oauth, openid) = ("${origin}/.well-known/oauth-authorization-server", "${origin}/.well-known/openid-configuration")
+    if path == "" { [oauth, openid] } else { ["${oauth}${path}", "${openid}${path}", "${origin}${path}/.well-known/openid-configuration"] }
+}
+
+/// Reads it. None if it isn't such a document at all, so that the next address may have it.
+pub fn read_issuer(text: str, asked: str, server: std.url.Url) -> Option<Issuer> fails { Error } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let (Option.Some(authorization), Option.Some(token)) = (loose.text_at(v, "authorization_endpoint"), loose.text_at(v, "token_endpoint")) else { return .None }
+    let name = loose.text_at(v, "issuer") ?? ""
+    // It has to be the same text, but many write the slash at the end in only one of the two places.
+    if without_slash(name) != without_slash(asked) { fail error("The authorization server at ${clean_line(asked, 200)} says that it is \"${clean_line(name, 200)}\".") }
+    let registration = loose.text_at(v, "registration_endpoint")
+    let _ = check_named("sign-in page", authorization, server)?
+    let _ = check_named("token endpoint", token, server)?
+    if registration is .Some(r) { let _ = check_named("registration endpoint", r, server)? }
+    if !words_in(loose.member(v, "code_challenge_methods_supported") ?? .Null).contains("S256") {
+        fail error("The authorization server at ${clean_line(asked, 200)} doesn't say that it supports PKCE with S256, which MCP requires.")
+    }
+    .Some(Issuer {
+        name, authorization, token, registration, auth_methods: words_in(loose.member(v, "token_endpoint_auth_methods_supported") ?? .Null),
+        scopes: words_in(loose.member(v, "scopes_supported") ?? .Null),
+        names_itself: (loose.member(v, "authorization_response_iss_parameter_supported") ?? .Null).as_bool() == .Some(true),
+    })
+}
+
+/// What a server from before there was such information uses. Only for the server's own origin.
+pub fn old_issuer(server: std.url.Url) -> Issuer {
+    let origin = server.origin()
+    Issuer { name: origin, authorization: "${origin}/authorize", token: "${origin}/token", registration: .Some("${origin}/register") }
+}
+
+/// The scope to ask for: what the config says, else what the server asked for when it refused us, else all it has.
+pub fn scope_for(configured: Option<str>, asked: Option<str>, info: ResourceInfo, issuer: Issuer) -> str {
+    let own = config_core.non_empty((configured ?? "").trim())
+    if own is .Some(s) { return s }
+    let out = (asked ?? std.text.join(info.scopes, " ")).clone()
+    // Some give a refresh token only for this one.
+    if out != "" && issuer.scopes.contains("offline_access") { join_scopes(out, "offline_access") } else { out }
+}
+
+// ---- Registering ----
+
+/// The body of a registration (RFC 7591). A native app's redirect address may have any port.
+pub fn registration(redirect: str) -> str {
+    loose.object([
+        ("client_name", loose.text("Cowork")), ("application_type", loose.text("native")), ("redirect_uris", loose.list([loose.text(redirect)])),
+        ("grant_types", loose.list([loose.text("authorization_code"), loose.text("refresh_token")])), ("response_types", loose.list([loose.text("code")])),
+        ("token_endpoint_auth_method", loose.text("none")),
+    ]).encode()
+}
+
+pub fn read_client(text: str, redirect: str) -> ClientInfo fails { Error } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+    let .Some(id) = loose.text_at(v, "client_id") else { fail error("The answer to our registration has no client_id.") }
+    ClientInfo {
+        client_id: id, client_secret: loose.text_at(v, "client_secret"), token_endpoint_auth_method: loose.text_at(v, "token_endpoint_auth_method"),
+        redirect_uris: .Some([redirect.clone()]),
+    }
+}
+
+pub fn usual_client(redirect: str) -> ClientInfo {
+    ClientInfo { client_id: USUAL_CLIENT, token_endpoint_auth_method: .Some("none"), redirect_uris: .Some([redirect.clone()]) }
+}
+
+/// The client from an earlier login, if this issuer gave it to us for this address.
+pub fn known_client(login: Login, issuer: Issuer, redirect: str) -> Option<ClientInfo> {
+    if login.discovery_issuer != .Some(issuer.name.clone()) { return .None }
+    let .Some(c) = login.client_info else { return .None }
+    if (c.redirect_uris ?? []).contains(redirect) { .Some(c.clone()) } else { .None }
+}
+
+// ---- The login ----
+
+/// What a login is for.
+pub struct LoginWanted {
+    pub redirect: str,
+    /// From [[resource_of]].
+    pub resource: str,
+    /// From [[scope_for]].
+    pub scope: str,
+    /// Random, from [[base64_url]] of 32 bytes or more. Only the token endpoint gets it.
+    pub verifier: str,
+    /// Random, of 16 bytes or more.
+    pub state: str,
+}
+
+/// Makes a login for the user.
+pub fn new_login(issuer: Issuer, client: ClientInfo, w: LoginWanted, now_ms: u64) -> PendingLogin {
+    PendingLogin {
+        state: w.state.clone(), code_verifier: w.verifier.clone(), redirect_uri: w.redirect.clone(), authorization_endpoint: issuer.authorization.clone(),
+        token_endpoint: issuer.token.clone(), token_endpoint_auth_methods_supported: .Some(issuer.auth_methods.clone()), resource: .Some(w.resource.clone()),
+        expires_at: now_ms + SIGN_IN_MS, issuer: .Some(issuer.name.clone()), client: .Some(client.clone()), scope: config_core.non_empty(w.scope),
+        names_issuer: .Some(issuer.names_itself),
+    }
+}
+
+/// The page where the user signs in.
+pub fn PendingLogin.page(p: PendingLogin) -> str {
+    let out = before_mark(p.authorization_endpoint)
+    let client = if p.client is .Some(c) { c.client_id.clone() } else { "" }
+    out.push(if out.contains("?") { "&" } else { "?" })
+    out.push(form([
+        ("response_type", "code"), ("client_id", client), ("redirect_uri", p.redirect_uri.clone()), ("code_challenge", challenge_of(p.code_verifier)),
+        ("code_challenge_method", "S256"), ("state", p.state.clone()), ("resource", (p.resource ?? "").clone()), ("prompt", "consent"), ("scope", (p.scope ?? "").clone()),
+    ]))
+    out
+}
+
+/// PKCE's S256.
+pub fn challenge_of(verifier: str) -> str { base64_url(std.crypto.sha256(verifier)) }
+
+/// Leaves out what is empty.
+priv fn form(fields: [(str, str)]) -> str {
+    let out = ""
+    for (key, value) in fields {
+        if value == "" { continue }
+        if out != "" { out.push("&") }
+        std.url.encode_form(mut out, key)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+    }
+    out
+}
+
+/// What came back from the page.
+pub enum SignedIn {
+    Code { code: str },
+    /// The user or the page said no.
+    Refused { why: str },
+    /// It isn't the answer to this login, so the login goes on.
+    NotOurs { why: str },
+}
+
+/// Reads the query of the address that the page led the browser to.
+pub fn PendingLogin.read_answer(p: PendingLogin, query: str) -> SignedIn {
+    if !std.crypto.ct_eq(param(query, "state"), p.state) { return .NotOurs { why: "OAuth callback state mismatch." } }
+    // Whatever it says, an answer from someone else may neither be used nor shown (RFC 9207).
+    let from = param(query, "iss")
+    if p.issuer is .Some(issuer) {
+        if (from != "" && from != issuer) || (from == "" && p.names_issuer == .Some(true)) { return .Refused { why: "The answer didn't come from the authorization server that we asked." } }
+    }
+    let said = clean_line(param(query, "error"), 100)
+    if said != "" {
+        let more = clean_line(param(query, "error_description"), 500)
+        return .Refused { why: if more == "" { "OAuth authorization failed: ${said}" } else { "OAuth authorization failed (${said}): ${more}" } }
+    }
+    let code = param(query, "code")
+    if code.trim() == "" { .NotOurs { why: "Callback URL did not contain a code query parameter." } } else { .Code { code } }
+}
+
+priv fn param(query: str, key: str) -> str {
+    let value: Option<str> = try std.url.query_param(query, key)
+    value ?? ""
+}
+
+/// Reads what the user pasted: the code, or the whole address that the browser ended at.
+pub fn PendingLogin.read_pasted(p: PendingLogin, text: str) -> SignedIn {
+    let said = text.trim()
+    let start = std.text.ascii_lower_str(said[0..said.floor_char_boundary(8)].clone())
+    if !start.starts_with("http://") && !start.starts_with("https://") { return .Code { code: said.clone() } }
+    let u = std.url.parse(said) catch { std.Malformed { .. } => return .NotOurs { why: "That isn't a valid address." } }
+    p.read_answer(u.query ?? "")
+}
+
+// ---- Tokens ----
+
+/// A request to the token endpoint, a form. None of it may be shown.
+pub struct TokenRequest {
+    pub body: str,
+    pub authorization: Option<str>,
+}
+
+pub fn PendingLogin.token_request(p: PendingLogin, client: ClientInfo, code: str) -> TokenRequest {
+    let fields: Vec<(str, str)> = [
+        ("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", p.code_verifier.clone()), ("redirect_uri", p.redirect_uri.clone()),
+        ("resource", (p.resource ?? "").clone()),
+    ]
+    signed(fields, client, p.token_endpoint_auth_methods_supported ?? [])
+}
+
+/// Asks for new tokens. The scope is left out, which means the same as before.
+pub fn refresh_request(refresh_token: str, resource: str, client: ClientInfo, methods: Vec<str>) -> TokenRequest {
+    signed([("grant_type", "refresh_token"), ("refresh_token", refresh_token.clone()), ("resource", resource.clone())], client, methods)
+}
+
+/// Adds who we are, in the way that we registered for, else in the best one that the server takes.
+priv fn signed(move fields: Vec<(str, str)>, client: ClientInfo, methods: Vec<str>) -> TokenRequest {
+    let secret = (client.client_secret ?? "").clone()
+    let way = (client.token_endpoint_auth_method ?? "").clone()
+    let known = way is "client_secret_basic" | "client_secret_post" | "none"
+    if !known || (!methods.is_empty() && !methods.contains(way)) {
+        way = if secret == "" { "none" } else if methods.is_empty() || methods.contains("client_secret_basic") { "client_secret_basic" } else { "client_secret_post" }
+    }
+    if way == "client_secret_basic" && secret != "" {
+        let both = ""
+        std.url.encode_form(mut both, client.client_id)
+        both.push(":")
+        std.url.encode_form(mut both, secret)
+        return TokenRequest { body: form(fields), authorization: .Some("Basic ${std.enc.base64_str(std.bytes.of_str(both), .Standard)}") }
+    }
+    fields.push(("client_id", client.client_id.clone()))
+    if way != "none" { fields.push(("client_secret", secret)) }
+    TokenRequest { body: form(fields), authorization: .None }
+}
+
+/// Reads the token endpoint's answer. What it leaves out stays as `before`.
+pub fn read_tokens(text: str, before: Option<Tokens>, now_ms: u64) -> Tokens fails { Error } {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => .Null }
+    let access = loose.text_at(v, "access_token") ?? ""
+    if !is_token_text(access) { fail error("The authorization server's answer has no usable access_token.") }
+    let kind = loose.text_at(v, "token_type")
+    if !std.text.eq_ignore_ascii_case(kind ?? "Bearer", "bearer") { fail error("The authorization server gave us a token of a kind that we can't use (${clean_line(kind ?? "", 40)}).") }
+    let seconds = loose.count_at(v, "expires_in")
+    // Some write the number as a text.
+    if seconds is .None { seconds = try std.num.parse_u64(loose.string_at(v, "expires_in") ?? "") }
+    let old = before ?? Tokens { access_token: "" }
+    Tokens {
+        access_token: access, token_type: config_core.either(kind, old.token_type.clone()),
+        refresh_token: config_core.either(loose.text_at(v, "refresh_token"), old.refresh_token.clone()),
+        expires_at: if seconds is .Some(s) { .Some(now_ms + std.num.min(s, MOST_SECONDS) * 1000) } else { .None },
+        scope: config_core.either(loose.text_at(v, "scope"), old.scope.clone()),
+    }
+}
+
+/// Whether it can go into a header.
+priv fn is_token_text(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= 0x20 || s.byte(i) > 0x7e { return false } }
+    s != "" && s.len() <= 64 * 1024
+}
+
+/// A hundred years.
+priv const MOST_SECONDS: u64 = 3_155_760_000
+
+/// What the authorization server said when it refused, without the parts that could have a secret in them.
+pub fn refusal_text(status: u16, body: str) -> str {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => .Null }
+    let code = clean_line(loose.text_at(v, "error") ?? "", 100)
+    let more = clean_line(loose.text_at(v, "error_description") ?? "", 300)
+    if code == "" { return "HTTP ${status}" }
+    if more == "" { "HTTP ${status}, ${code}" } else { "HTTP ${status}, ${code}: ${more}" }
+}
+
+/// Whether the refresh token is no longer good, so that only a new login helps.
+pub fn is_over(body: str) -> bool {
+    let v = std.json.Value.parse(body) catch { std.json.Bad { .. } => return false }
+    loose.text_at(v, "error") == .Some("invalid_grant")
+}

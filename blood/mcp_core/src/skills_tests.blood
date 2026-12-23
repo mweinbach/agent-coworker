@@ -1,0 +1,91 @@
+namespace mcp_core
+
+priv const TEXT: str = "---\nname: review\ndescription: Reviews code.\nmetadata:\n  version: 1.0\n  tags: [a, b]\n---\n# Do it\n"
+
+priv fn skill_of(files: [(str, str)]) -> Skill fails { Error } {
+    let listed = [loose.object([("uri", loose.text(f.0)), ("digest", loose.text("sha256:${sha256_hex(f.1)}")), ("size", std.json.Value.from_u64(f.1.len()))]) for f in files]
+    let v = loose.object([
+        ("uri", loose.text("skill://x/review/SKILL.md")), ("resources", loose.list(listed)),
+        ("frontmatter", json("{\"description\":\"Reviews code.\",\"name\":\"review\",\"metadata\":{\"version\":1,\"tags\":[\"a\",\"b\"]}}")),
+    ])
+    Skill.of(v) ?? { fail error("no skill") }
+}
+
+priv fn usual() -> Skill fails { Error } { skill_of([("skill://x/review/SKILL.md", TEXT), ("skill://x/review/refs/list.md", "list")])? }
+
+test "a skill that can be loaded" {
+    let s = usual()?
+    assert s.problem() is .None
+    assert s.name() == "review" && s.description() == "Reviews code." && s.others() == ["refs/list.md"]
+    assert s.instructions(TEXT)? == "# Do it\n"
+    assert s.instructions("\u{feff}${TEXT.replace("\n", "\r\n")}")? == "# Do it\r\n"
+    let .Some(main) = s.file(s.uri) else { fail error("no file") }
+    assert main.mismatch(TEXT) is .None
+    assert main.mismatch("${TEXT} ") is .Some(_)
+    assert main.mismatch(TEXT.replace("Do", "Du")) == .Some("skill://x/review/SKILL.md does not match its manifest digest")
+}
+
+test "only the files that the skill lists" {
+    let s = usual()?
+    for good in ["refs/list.md", "./refs/list.md", " refs/list.md", "skill://x/review/refs/list.md"] { assert s.find(good) is .Some(_) }
+    for bad in ["", "refs/other.md", "../review/refs/list.md", "refs//list.md", "refs/../refs/list.md", "/etc/passwd", "file:///etc/passwd", "skill://y/SKILL.md"] { assert s.find(bad) is .None }
+}
+
+test "skills that can't be loaded" {
+    assert (Skill { files: .None, ..usual()? }).problem() is .Some(_)
+    assert (skill_of([("skill://x/review/other.md", "x")])?).problem() == .Some("its manifest does not list its SKILL.md")
+    assert (Skill { uri: "skill://x/other/SKILL.md", files: .Some([SkillFile { uri: "skill://x/other/SKILL.md", sha256: "", size: 1 }]), ..usual()? }).problem()
+        == .Some("its name \"review\" does not match its directory \"other\"")
+    // The sum must not wrap around.
+    let huge: Vec<SkillFile> = [SkillFile { uri: "skill://x/review/SKILL.md", sha256: "", size: std.u64.MAX }, SkillFile { uri: "b", sha256: "", size: 2 }]
+    assert (Skill { files: .Some(huge), ..usual()? }).problem() == .Some("it exceeds 512 files or 16 MiB")
+    // A file that we can't check isn't just left out.
+    let odd = json("{\"uri\":\"skill://x/review/SKILL.md\",\"frontmatter\":{\"name\":\"review\"},\"resources\":[{\"uri\":\"skill://x/review/SKILL.md\",\"digest\":\"md5:1\",\"size\":1}]}")
+    if Skill.of(odd) is .Some(s) { assert s.files is .None } else { assert false }
+    assert Skill.of(json("{\"uri\":\"a\"}")) is .None
+}
+
+test "an approval ends when anything changes" {
+    let s = usual()?
+    let before = s.fingerprint("server")
+    assert skill_of([("skill://x/review/refs/list.md", "list"), ("skill://x/review/SKILL.md", TEXT)])?.fingerprint("server") == before
+    assert s.fingerprint("other") != before
+    assert skill_of([("skill://x/review/SKILL.md", TEXT), ("skill://x/review/refs/list.md", "LIST")])?.fingerprint("server") != before
+    assert skill_of([("skill://x/review/SKILL.md", TEXT)])?.fingerprint("server") != before
+}
+
+test "a SKILL.md that says something else than its entry" {
+    let s = usual()?
+    let said: Vec<str> = []
+    for text in [
+        "# Do it", "---\nname: review\n", "---\n- a\n---\n", "---\nname: [\n---\n", TEXT.replace("Reviews", "Deletes"), TEXT.replace("---\n#", "allowed-tools: Bash\n---\n#"),
+        TEXT.replace("name: review", "name: review\nname: review"),
+    ] {
+        said.push(match (try s.instructions(text)) { .Ok(_) => "taken", .Err(e) => e.message.clone() })
+    }
+    assert said[0] == "SKILL.md does not begin with YAML frontmatter" && said[1] == said[0]
+    assert said[2] == "SKILL.md frontmatter is not a mapping"
+    assert said[3].starts_with("SKILL.md frontmatter is invalid: ") && said[6].starts_with("SKILL.md frontmatter is invalid: ")
+    assert said[4] == "SKILL.md frontmatter does not match the skill entry" && said[5] == said[4]
+}
+
+test "a skill's file can't be read as a plain resource" {
+    let odd = Skill { uri: "docs://team/review/SKILL.md", files: .Some([SkillFile { uri: "https://cdn.example/a.md", sha256: "", size: 1 }]), ..usual()? }
+    let known: Vec<Skill> = [odd]
+    for hidden in [
+        "skill://anything", "SKILL://a/b", "x://y/SKILL.md", "x://y/skill.MD", "x://y/SKILL.md?a=1", "x://y/SKILL.md#a", "x://y/%53KILL.md", "x://y/%2553KILL.md", "x://y\\SKILL.md", "x:SKILL.md",
+        "docs://team/review/refs/a.md", "docs://team/x/../review/refs/a.md", "docs://team//review/./a", "docs://team/review", " docs://team/review/a", "docs://team/re\u{200e}view/a", "docs://TEAM/review/a",
+        "https://cdn.example/a.md", "https://cdn.example/%61.md",
+    ] {
+        if !is_skill_file(hidden, known) { std.test.fail_msg("open: ${hidden}") }
+    }
+    for open in ["docs://team/reviews/a.md", "docs://team/a.md", "https://cdn.example/b.md", "file:///a/skill.md.txt", ""] { if is_skill_file(open, known) { std.test.fail_msg("hidden: ${open}") } }
+}
+
+test "the bytes of a resource" {
+    let two = json("{\"contents\":[{\"uri\":\"a\",\"text\":\"one\"},{\"uri\":\"b\",\"blob\":\"dHdv\",\"mimeType\":\"x/y\"}]}")
+    if resource_bytes(two, "b") is .Some((bytes, kind)) { assert std.text.from_utf8_lossy(bytes) == "two" && kind == .Some("x/y") } else { assert false }
+    if resource_bytes(two, "c") is .Some((bytes, _)) { assert std.text.from_utf8_lossy(bytes) == "one" } else { assert false }
+    assert resource_bytes(json("{\"contents\":[]}"), "a") is .None
+    assert resource_bytes(json("{\"contents\":[{\"uri\":\"a\",\"blob\":\"?\"}]}"), "a") is .None
+}

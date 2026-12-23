@@ -1,0 +1,74 @@
+/// The servers in a plugin's `.mcp.json`.
+namespace mcp_core
+
+/// Reads the text of a plugin's file. It's either `{"mcpServers": {"name": {…}}}`, where a server can also be written
+/// without `transport`, or `{"servers": […]}` like our own.
+pub fn read_plugin_servers(text: str, path: str, plugin: str) -> Listed fails { Error } {
+    let v = std.json.Value.parse(text) catch { e => fail error("Invalid JSON in ${path}: ${std.text.show(e)}") }
+    let out = Listed {}
+    let entries: Vec<std.json.Value> = loose.items_of(loose.member(v, "servers") ?? .Null)
+    if loose.member(v, "mcpServers") is .Some(.Object { keys, values }) { entries = [with_transport(keys[i], values[i]) for i in 0..keys.len()] }
+    for e in entries {
+        match (try parse_server(e)) {
+            .Ok(s) => out.servers.push(s)
+            .Err(why) => out.warnings.push("Skipped a server in plugin \"${plugin}\": ${why.message}")
+        }
+    }
+    out
+}
+
+priv fn with_transport(name: str, v: std.json.Value) -> std.json.Value {
+    let .Some(m) = config_core.object_of(v) else { return loose.object([("name", loose.text(name))]) }
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("name", loose.text(name))
+    if m.contains("transport") {
+        for (key, value) in m.entries() { if key != "name" { out.insert(key.clone(), value.clone()) } }
+        return config_core.object_value(out)
+    }
+    let t: Map<str, std.json.Value> = Map.new()
+    let kind = config_core.text_at(m, "type") ?? if m.contains("url") { "http" } else { "stdio" }
+    // Claude's name for it.
+    if kind == "streamable-http" { kind = "http" }
+    t.insert("type", loose.text(kind))
+    for key in ["command", "args", "env", "cwd", "url", "headers"] { if m.get_cloned(key) is .Some(x) { t.insert(key.clone(), x) } }
+    out.insert("transport", config_core.object_value(t))
+    for key in ["enabled", "required", "retries", "auth", "icon"] { if m.get_cloned(key) is .Some(x) { out.insert(key.clone(), x) } }
+    config_core.object_value(out)
+}
+
+/// What a command or an argument of a plugin's server may name.
+@derive(Copy, Eq, Show)
+pub enum PluginPath {
+    /// A path in the plugin's folder.
+    Inside,
+    /// One if there is a file with that name in the plugin's folder.
+    MaybeInside,
+    /// Something else, such as a program on the `PATH`.
+    Other,
+}
+
+pub fn plugin_path(value: str) -> PluginPath {
+    let has_slash = value.contains("/") || value.contains("\\")
+    if value.starts_with("/") || value.starts_with("\\") || has_scheme(value) { return .Other }
+    if value == "." || value == ".." || value.starts_with("./") || value.starts_with(".\\") { return .Inside }
+    if !has_slash { return .Other }
+    for part in value.replace("\\", "/").split("/") { if part == ".." { return .Inside } }
+    if value.starts_with("@") { .Other } else { .MaybeInside }
+}
+
+/// `C:\` counts too, and is just as little a path in the folder.
+priv fn has_scheme(value: str) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == ':' { return i > 0 }
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !(letter || (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '.' || c == '-'))) { return false }
+    }
+    false
+}
+
+/// Puts the plugin's folder in place of `${CLAUDE_PLUGIN_ROOT}` and `${COWORK_PLUGIN_ROOT}`. None if there is neither.
+pub fn expand_plugin_root(value: str, root: str) -> Option<str> {
+    let out = value.replace("$${CLAUDE_PLUGIN_ROOT}", root).replace("$${COWORK_PLUGIN_ROOT}", root)
+    if out == value { .None } else { .Some(out) }
+}

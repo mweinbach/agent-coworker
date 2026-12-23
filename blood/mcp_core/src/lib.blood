@@ -1,0 +1,111 @@
+/// `mcp_core`: the rules of the client for MCP servers.
+///
+/// Servers are not trusted. Whatever one says goes through [[clean]] before it reaches the screen, every list and text has a
+/// limit, and an address that a server names goes through [[check_named]].
+///
+/// Different from Rust on purpose:
+/// - One bad entry in `mcp-servers.json` no longer makes every change to the file fail, and a change keeps the parts of the
+///   file that we don't know. Rust refuses the first and drops the second.
+/// - Texts of a server lose their control characters, and marks that turn the direction of writing. Names with such
+///   characters aren't taken. A server's own words in an OAuth error are only `error` and `error_description`, never the
+///   whole answer, which can have a token in it.
+/// - At most 1,000 tools per server, 512 KB per schema, 10 MB per message. Rust has no limit on the tools. A second tool with
+///   the same name is left out, as nothing could call it.
+/// - `x-mcp-header` can also be the name of a parameter, or a part of a default value. Rust refuses such a tool.
+/// - A skill whose list of files has one that can't be checked can't be loaded. Rust leaves the file out of the list, so the
+///   user approves less than there is.
+/// - A login that waited too long is no longer shown as pending.
+/// - OAuth follows the specification of 2026-07-28 where Rust doesn't:
+///   - A server that doesn't say that it supports PKCE with S256 is refused.
+///   - `iss` in the answer is checked (RFC 9207), and an answer from someone else isn't shown.
+///   - The client and its secret belong to the authorization server that gave them, and go to no other.
+///   - What a login needs stays in `pending` until it's done, so a login that the user breaks off doesn't end the old one.
+///   - The scope in the server's refusal comes before the ones it has in general, and we register as a native app.
+///   - `/authorize` and `/token` of the server itself are only a guess for a server that names no authorization server.
+///   - An authorization server has to call itself what we asked for. Only a slash at the end may differ, as many get that
+///     wrong. Rust compares looser.
+///   - A server may name addresses on its own host even if that is in a private network. Rust refuses, so that no server
+///     within a company can have a login.
+///   - Name and secret are encoded before they go into `Basic` (RFC 6749, 2.3.1), and only a `Bearer` token is taken.
+namespace mcp_core
+
+/// What went wrong, for the user. It never has a key or a token in it.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+/// What we read of a text of a server's for the user's screen.
+pub const MOST_SHOWN: u64 = 4_000
+
+/// `text` without what could change more on the screen than its own place, such as escape sequences or marks that reverse
+/// the direction of writing. Line breaks and tabs stay.
+pub fn clean(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == '\n' || c == '\t' || !is_unseen(c) { out.push_scalar(c) }
+    }
+    out
+}
+
+/// [[clean]] on one line, and cut after `most` characters.
+pub fn clean_line(text: str, most: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    let gap = false
+    for c in text.chars() {
+        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+            gap = true
+            continue
+        }
+        if is_unseen(c) { continue }
+        if count >= most {
+            out.push("…")
+            break
+        }
+        if gap && out != "" { out.push(" ") }
+        gap = false
+        out.push_scalar(c)
+        count += 1
+    }
+    out
+}
+
+/// Characters that control something, or that change the order of others.
+fn is_unseen(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true } }
+    false
+}
+
+/// `text` with each of `secrets` hidden. A server may repeat in an error what we sent it.
+pub fn hide(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone()
+    for s in secrets { if s.len() >= 8 { out = out.replace(s, "[hidden]") } }
+    out
+}
+
+pub fn source_word(s: protocol.McpServerSource) -> str {
+    match s {
+        .Workspace => "workspace"
+        .User => "user"
+        .System => "system"
+        .Plugin => "plugin"
+    }
+}
+
+pub fn scope_word(s: protocol.InstallScope) -> str { if s is .Workspace { "workspace" } else { "user" } }
+
+fn sha256_hex(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+/// Base64 for URLs, without padding.
+pub fn base64_url(data: [u8]) -> str { std.enc.base64_str(data, .UrlNoPad) }
+
+/// The members of an object in JSON that we wrote ourselves.
+fn members_of(json: str) -> Map<str, std.json.Value> {
+    let v = std.json.Value.parse(json) catch { std.json.Bad { .. } => return Map.new() }
+    config_core.object_of(v) ?? Map.new()
+}

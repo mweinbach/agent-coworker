@@ -32,6 +32,7 @@ Workspace {
         "sandbox",
         "sandbox_core",
         "live_turn",
+        "mcp_core",
         "windows_check",
         "vendor/psychoscript/blood/psychoscript",
         "pkg/*",

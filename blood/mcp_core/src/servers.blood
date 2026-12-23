@@ -1,0 +1,242 @@
+/// The servers in `mcp-servers.json` and in plugins, and which one counts when several have the same name.
+namespace mcp_core
+
+/// The plugin that brings a server.
+@derive(Eq)
+pub struct PluginOf {
+    pub id: str,
+    pub name: str,
+    pub display_name: str,
+    pub scope: protocol.InstallScope,
+}
+
+/// A server from one of the files.
+pub struct Entry {
+    pub server: protocol.McpServerInput,
+    pub source: protocol.McpServerSource,
+    pub plugin: Option<PluginOf> = .None,
+}
+
+/// Whether the project brings this server. Such a one starts only if the user trusts the project's servers.
+pub fn Entry.is_from_workspace(e: Entry) -> bool { e.credentials_scope() is .Workspace }
+
+/// Whose credentials the server gets. Those of the project's own servers are in the project's folder, so that no server
+/// of a project gets the user's.
+pub fn Entry.credentials_scope(e: Entry) -> protocol.InstallScope {
+    match e.source {
+        .Workspace => .Workspace
+        .Plugin => if e.plugin is .Some(p) { p.scope } else { .User }
+        _ => .User
+    }
+}
+
+pub fn Entry.is_enabled(e: Entry) -> bool { e.server.enabled ?? true }
+
+/// What a file of servers says. `warnings` are about entries that we skip.
+pub struct Listed {
+    pub servers: Vec<protocol.McpServerInput> = [],
+    pub warnings: Vec<str> = [],
+}
+
+/// Reads the text of an `mcp-servers.json`, `{"servers": […]}`.
+pub fn read_servers(text: str, path: str) -> Listed fails { Error } {
+    let file = ServersFile.read(text, path)?
+    let out = Listed {}
+    for item in file.items {
+        match (try parse_server(item)) {
+            .Ok(s) => out.servers.push(s)
+            .Err(e) => out.warnings.push("Skipped a server in ${path}: ${e.message}")
+        }
+    }
+    out
+}
+
+/// One entry. The name and the settings for a key lose the spaces around them.
+pub fn parse_server(v: std.json.Value) -> protocol.McpServerInput fails { Error } {
+    let s = wire.decode<protocol.McpServerInput>(without_nulls(v)) catch { e => fail error("the entry${named(v)} isn't valid: ${wire_reason(e)}") }
+    s.name = s.name.trim().clone()
+    if s.auth is .Some(.ApiKey { header_name, prefix, key_id }) {
+        s.auth = .Some(.ApiKey {
+            header_name: trimmed(header_name, s.name, "headerName")?, prefix: trimmed(prefix, s.name, "prefix")?, key_id: trimmed(key_id, s.name, "keyId")?,
+        })
+    }
+    check_server(s)?
+    s
+}
+
+fn wire_reason(e: wire.Invalid) -> str { clean_line(e.message(), 300) }
+
+priv fn named(v: std.json.Value) -> str { if loose.text_at(v, "name") is .Some(n) { " \"${clean_line(n, 80)}\"" } else { "" } }
+
+priv fn trimmed(s: Option<str>, server: str, field: str) -> Option<str> fails { Error } {
+    let .Some(raw) = s else { return .None }
+    let out = raw.trim()
+    if out == "" { fail error("MCP server \"${server}\" auth.${field} must not be empty.") }
+    .Some(out.clone())
+}
+
+/// JSON as people write it by hand has a `null` where we want nothing at all.
+fn without_nulls(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { if !values[i].is_null() { o.push(keys[i], without_nulls(values[i])) } }
+            o.finish()
+        }
+        .List { .. } => loose.list([without_nulls(x) for x in loose.items_of(v)])
+        _ => v.clone()
+    }
+}
+
+/// The most characters a name may have.
+priv const MOST_NAME: u64 = 200
+
+pub fn check_server(s: protocol.McpServerInput) fails { Error } {
+    let name = s.name.trim()
+    if name == "" { fail error("MCP server name must not be empty.") }
+    if name.len() > MOST_NAME || clean_line(name, MOST_NAME) != name { fail error("MCP server name \"${clean_line(name, 80)}\" is too long or has characters that can't be shown.") }
+    match s.transport {
+        .Stdio { command, .. } => {
+            if command.trim() == "" { fail error("MCP stdio server \"${name}\" requires a non-empty command.") }
+            if s.auth is .Some(.ApiKey { .. } | .Oauth { .. }) { fail error("MCP stdio server \"${name}\" cannot configure HTTP/OAuth auth.") }
+        }
+        .Http { url, .. } | .Sse { url, .. } => {
+            let u = std.url.parse(url.trim()) catch { std.Malformed { .. } => fail error("Invalid URL for MCP server \"${name}\".") }
+            if !(u.scheme is "http" | "https") { fail error("MCP server \"${name}\" URL must use http:// or https://.") }
+            if u.host == "" || u.userinfo != "" { fail error("MCP server \"${name}\" URL must not include a user name or password.") }
+        }
+    }
+}
+
+/// The servers of all files together.
+pub struct Merged {
+    /// The ones that count, sorted by name. No two have the same.
+    pub winners: Vec<Entry> = [],
+    /// The others.
+    pub shadowed: Vec<Entry> = [],
+    pub warnings: Vec<str> = [],
+}
+
+/// Merges the servers of the config files. A later one replaces an earlier one with the same name. One of a plugin never
+/// replaces any.
+pub fn merge(move layers: Vec<Entry>, move plugins: Vec<Entry>) -> Merged {
+    let by_name: Map<str, Entry> = Map.new()
+    let out = Merged {}
+    for e in move layers {
+        let name = e.server.name.clone()
+        if by_name.remove(name) is .Some(old) { out.shadowed.push(old) }
+        by_name.insert(name, e)
+    }
+    for e in move plugins {
+        if by_name.get_view(e.server.name) is .Some(winner) {
+            let plugin = if e.plugin is .Some(p) { p.name.clone() } else { "" }
+            out.warnings.push(
+                "Ignoring plugin server \"${e.server.name}\" from plugin \"${plugin}\" because a server with that name already exists in ${source_word(winner.source)} config.",
+            )
+            out.shadowed.push(e)
+            continue
+        }
+        by_name.insert(e.server.name.clone(), e)
+    }
+    for (_, e) in by_name.entries() { out.winners.push(e.clone()) }
+    out.winners.sort_by { a, b => a.server.name.cmp(b.server.name) }
+    out
+}
+
+/// Which server a request means.
+pub struct Wanted {
+    pub name: str,
+    /// Without it, the one that counts.
+    pub source: Option<protocol.McpServerSource> = .None,
+    pub plugin_id: Option<str> = .None,
+    pub plugin_scope: Option<protocol.InstallScope> = .None,
+}
+
+pub fn Merged.find(m: Merged, w: Wanted) -> Entry fails { Error } {
+    let name = w.name.trim()
+    for e in m.winners { if w.fits(e, name) { return e.clone() } }
+    if w.source is .Some(_) { for e in m.shadowed { if w.fits(e, name) { return e.clone() } } }
+    fail error("MCP server \"${clean_line(name, 80)}\" was not found.")
+}
+
+priv fn Wanted.fits(w: Wanted, e: Entry, name: str) -> bool {
+    if e.server.name != name { return false }
+    let .Some(source) = w.source else { return true }
+    if e.source != source { return false }
+    let .Some(p) = e.plugin else { return w.plugin_id is .None && w.plugin_scope is .None }
+    p.id == (w.plugin_id ?? p.id) && p.scope == (w.plugin_scope ?? p.scope)
+}
+
+// ---- Changing a file ----
+
+/// An `mcp-servers.json` as it is on disk. A change keeps what we don't understand.
+pub struct ServersFile {
+    priv root: Map<str, std.json.Value> = Map.new(),
+    priv items: Vec<std.json.Value> = [],
+}
+
+pub fn ServersFile.read(text: str, path: str) -> ServersFile fails { Error } {
+    let v = std.json.Value.parse(text) catch { e => fail error("Invalid JSON in ${path}: ${std.text.show(e)}") }
+    let root = config_core.object_of(v) ?? Map.new()
+    let servers = root.get_cloned("servers") ?? .Null
+    if !servers.is_array() { fail error("Expected {\"servers\": [...]} in ${path}") }
+    ServersFile { root, items: loose.items_of(servers) }
+}
+
+priv fn name_in(v: std.json.Value) -> str { (loose.string_at(v, "name") ?? "").trim().clone() }
+
+priv fn ServersFile.at(f: ServersFile, name: str) -> Option<u64> {
+    // The last one is the one that counts.
+    let i = f.items.len()
+    while i > 0 {
+        i -= 1
+        if name_in(f.items[i]) == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds `s`, or replaces the server with its name. With `previous`, the server of that name gets the new one.
+pub fn ServersFile.put(mut f: ServersFile, s: protocol.McpServerInput, previous: Option<str>, source: protocol.McpServerSource) fails { Error } {
+    let before = (previous ?? s.name).trim().clone()
+    let from = f.at(before)
+    if before != s.name {
+        if f.at(s.name) is .Some(_) { fail error("Cannot rename \"${before}\" to \"${s.name}\": server already exists in ${source_word(source)} config.") }
+    }
+    // What we don't know about the old entry stays with it.
+    let known = ["name", "transport", "enabled", "required", "retries", "auth", "icon"]
+    let entry = members_of(wire.encode(s))
+    if s.enabled == .Some(true) { let _ = entry.shift_remove("enabled") }
+    if from is .Some(i) {
+        for (key, value) in (config_core.object_of(f.items[i]) ?? Map.new()).entries() { if !config_core.one_of(key, known) { entry.insert(key.clone(), value.clone()) } }
+    }
+    f.drop_all(before)
+    f.items.push(config_core.object_value(entry))
+}
+
+/// Removes the server. Fails if there is none.
+pub fn ServersFile.remove(mut f: ServersFile, name: str, source: protocol.McpServerSource) fails { Error } {
+    if f.at(name) is .None { fail not_in(name, source) }
+    f.drop_all(name)
+}
+
+priv fn ServersFile.drop_all(mut f: ServersFile, name: str) {
+    f.items = [v.clone() for v in f.items if name_in(v) != name]
+}
+
+priv fn not_in(name: str, source: protocol.McpServerSource) -> Error { error("MCP server \"${clean_line(name, 80)}\" was not found in ${source_word(source)} config.") }
+
+pub fn ServersFile.enable(mut f: ServersFile, name: str, on: bool, source: protocol.McpServerSource) fails { Error } {
+    let .Some(i) = f.at(name) else { fail not_in(name, source) }
+    let entry = config_core.object_of(f.items[i]) ?? Map.new()
+    if on { let _ = entry.shift_remove("enabled") } else { entry.insert("enabled", loose.flag(false)) }
+    f.items[i] = config_core.object_value(entry)
+}
+
+/// The text for the file, with the servers sorted by name.
+pub fn ServersFile.text(f: ServersFile) -> str {
+    let items = f.items.clone()
+    items.sort_by { a, b => name_in(a).cmp(name_in(b)) }
+    let root = f.root.clone()
+    root.insert("servers", loose.list(items))
+    "${config_core.pretty(config_core.object_value(root))}\n"
+}

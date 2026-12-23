@@ -1,0 +1,46 @@
+/// `google_interactions`: makes requests for Google's Interactions API, which Gemini models speak, and reads the
+/// streams that answer them. Except for what is listed here, requests, events and messages are the same as in
+/// the Rust build.
+///
+/// Different from Rust on purpose:
+/// - Nothing here sends anything, reads a file or knows the time. What was learned about a model comes in and
+///   goes out as `inference.ModelNotes`. Rust keeps it in a file and in memory for the whole process.
+/// - A thinking level that the model refuses is left out or replaced within the same step. In Rust the step
+///   fails, and if the model takes no level at all, so does every later one.
+/// - Google's own tools stay out for the rest of the step once they were refused.
+/// - `temperature`, `thinking_budget` and `cached_content` aren't sent. Google's present API doesn't have them.
+/// - Gemini Helium has its thinking levels and can get new rules in the middle of a conversation. Gemini 2.5
+///   Flash-Lite has thinking levels, and Nano Banana 3 can search for pictures.
+/// - A failed answer says why, if Google does. An answer that Google would go on with if asked counts as cut.
+///   In Rust it's an error.
+/// - An answer is over at `interaction.completed`. Rust reads on until the connection closes.
+/// - Events from before June 2026, such as `content.delta`, count for nothing.
+/// - A field of the wrong type in a stream counts as missing. In Rust it can end the step.
+/// - Errors are told apart by their status and code. Rust also takes a `400` or `501` in the message for one.
+/// - "Tool type of tool_call part … does not match" is about the calls in the conversation. Rust first sends the
+///   same again without Google's own tools.
+/// - A step of an answer whose beginning is missing gets one, and a call of Google's own tools keeps the
+///   arguments it has if the rest is cut.
+/// - A format for the answer counts in the options for `vertex` too if there are others for `google`. One that
+///   isn't an object or a list is left out.
+/// - A picture that is a file on this computer leaves a note in a tool's result, like other files do. Rust
+///   drops it without a word.
+/// - An address that ends with `/v1` gets `/interactions` added. Rust adds `/v1beta/interactions`.
+///
+/// Not here yet: storing [[inference.ModelNotes]] and looking for new models. That comes with the code that
+/// lists models.
+namespace google_interactions
+
+/// The `api` of messages that came through here.
+pub const API: str = "google-interactions"
+
+/// Where to send requests. `usual` is the address in `config/providers.json`, and `own` the user's.
+pub fn endpoint(usual: str, own: Option<str>) -> str { "${versioned(usual, own)}/interactions" }
+
+/// The address with a version of the API. Without one it's the preview, which has the most.
+fn versioned(usual: str, own: Option<str>) -> str {
+    let own_url = (own ?? "").trim()
+    let url = config_core.without_end_slashes(if own_url == "" { usual } else { own_url })
+    for version in ["/v1beta", "/v1alpha", "/v1"] { if url.ends_with(version) { return url } }
+    "${url}/v1beta"
+}

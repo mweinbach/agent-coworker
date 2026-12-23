@@ -1,0 +1,49 @@
+/// A step with Google's Interactions API.
+namespace providers
+
+fn google_step(
+    spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings,
+) -> inference.StepResult
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let .Some(key) = key_for(spec, request, GOOGLE_KEY)? else { fail no_key(spec) }
+    let headers: Map<str, str> = Map.new()
+    headers.insert(GOOGLE_KEY.clone(), key)
+    request.headers.for_each { name, value => headers.insert(name.clone(), value.clone()) }
+    let url = google_interactions.endpoint(spec.inference_base_url ?? "", request.base_url)
+    let empty = model_http.Post { url: url.clone(), headers, body: "", headers_timeout_ms: std.num.max(request.policy.headers_timeout_ms, 1), proxies: proxies.clone() }
+    let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
+
+    // It changes when Google refuses a part of it, and stays that way for the later tries.
+    let plan = std.sync.Mutex.new(google_interactions.Plan.new(request, url, known)?)
+    let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_google(empty, request.model, plan, mut gate) }
+    let last = std.sync.Mutex.into_inner(move plan)
+    let result = answer?
+    result.continuation = last.continuation_after(result.message, result.message.created_at)
+    result.notes = last.notes.clone()
+    result
+}
+
+/// The header with the key.
+const GOOGLE_KEY: str = "x-goog-api-key"
+
+/// One try. If Google refuses the form of the request, this asks again in another one.
+priv fn ask_google(empty: model_http.Post, model: str, plan: std.sync.Mutex<google_interactions.Plan>, mut gate: inference.Gate) -> inference.StepResult
+    needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { inference.CallError } {
+    loop {
+        let now = plan.with { mut p => p.clone() }
+        let post = empty.clone()
+        post.body = now.body().encode()
+        let read = try read_answer<google_interactions.AnswerReader>(mut google_interactions.AnswerReader.new(model), post, mut gate)
+        let e = match read {
+            .Ok(result) => return result
+            .Err(e) => e
+        }
+        // What the user has seen can't be taken back.
+        if gate.is_open() { fail e }
+        let .Some(next) = now.after(e) else { fail e }
+        plan.with { mut p => p = next.clone() }
+        gate.forget()
+    }
+}

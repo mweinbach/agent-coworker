@@ -29,7 +29,7 @@ pub fn accepted_tools(quirks: Quirks, tools: [inference.ToolDefinition]) -> Vec<
 
 /// The schema without `$schema` and with one schema for all items of a list, because few providers know
 /// lists that have a schema for each position.
-fn plain_schema(schema: std.json.Value) -> std.json.Value {
+pub fn plain_schema(schema: std.json.Value) -> std.json.Value {
     if schema.is_array() { return loose.list([plain_schema(x) for x in loose.items_of(schema)]) }
     let .Object { keys, values } = schema else { return schema.clone() }
     let out: Map<str, std.json.Value> = Map.new()

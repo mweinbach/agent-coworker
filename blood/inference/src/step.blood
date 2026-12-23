@@ -19,6 +19,8 @@ pub struct StepRequest {
     /// The user's `providerOptions`.
     pub options: Map<str, std.json.Value> = Map.new(),
     pub continuation: Option<Continuation> = .None,
+    /// What earlier answers told about the model.
+    pub notes: ModelNotes = ModelNotes {},
     pub policy: RequestPolicy = RequestPolicy {},
     pub turn_id: str,
 }
@@ -52,6 +54,19 @@ pub struct StepResult {
     /// Who used how much, when more than one model ran. Empty if it was all the requested one.
     pub shares: Vec<ModelShare> = [],
     pub continuation: Option<Continuation> = .None,
+    /// The request's notes with what this step learned.
+    pub notes: ModelNotes = ModelNotes {},
+}
+
+/// What only a provider's answers can tell about a model. The caller keeps this for each address and model. It
+/// puts it into every request and stores what comes back.
+@derive(Eq, wire.Json)
+@wire.Json(lenient)
+pub struct ModelNotes {
+    /// The reasoning efforts the model takes, if the provider was asked. Empty if it takes none.
+    @wire.Json(optional) pub efforts: Option<Vec<str>> = .None,
+    /// What the model refused, in the words of the provider's package.
+    @wire.Json(default_json: "[]", skip_default) pub refused: Vec<str> = [],
 }
 
 /// Reads the stream that answers a request, in a provider's own format.

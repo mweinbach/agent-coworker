@@ -1,0 +1,186 @@
+/// How much a model can think.
+namespace google_interactions
+
+/// All levels there are, the lowest first.
+pub const LEVELS: [str; 5] = ["minimal", "low", "medium", "high", "xhigh"]
+
+/// A model, or a family of them, with its levels and the one it uses if nobody asks for one.
+priv struct Family {
+    name: str,
+    /// Whether names that go on after a `-` belong to it too.
+    variants: bool = false,
+    levels: str,
+    usual: str,
+}
+
+/// What https://aistudio.google.com/docs/thinking says, and some models that it leaves out.
+priv fn families() -> Vec<Family> {
+    [
+        Family { name: "gemini-4-neon", variants: true, levels: "low medium high xhigh", usual: "high" },
+        Family { name: "gemini-4-hydrogen", variants: true, levels: "low medium high xhigh", usual: "high" },
+        Family { name: "gemini-helium", variants: true, levels: "minimal low medium high xhigh", usual: "high" },
+        Family { name: "gemini-4-carbon", variants: true, levels: "low medium high", usual: "medium" },
+        Family { name: "gemini-4-argon", variants: true, levels: "low medium high", usual: "medium" },
+        Family { name: "gemini-3.8-flash", variants: true, levels: "low medium high", usual: "medium" },
+        Family { name: "gemini-3.7-flash", variants: true, levels: "low medium high", usual: "medium" },
+        Family { name: "gemini-3.6-flash", levels: "minimal low medium high", usual: "medium" },
+        Family { name: "gemini-3.5-flash", levels: "minimal low medium high", usual: "medium" },
+        Family { name: "gemini-3.5-flash-lite", levels: "minimal low medium high", usual: "minimal" },
+        Family { name: "gemini-3.1-flash-lite", levels: "minimal low medium high", usual: "minimal" },
+        Family { name: "gemini-3.1-flash-lite-preview", levels: "minimal low medium high", usual: "minimal" },
+        Family { name: "gemini-3-flash-preview", levels: "minimal low medium high", usual: "high" },
+        Family { name: "gemini-3.1-pro-preview", levels: "low medium high", usual: "high" },
+        Family { name: "gemini-3.1-pro-preview-customtools", levels: "low medium high", usual: "high" },
+        Family { name: "gemini-3-pro-preview", levels: "low high", usual: "high" },
+        Family { name: "gemini-nano-banana-3", levels: "minimal medium high", usual: "medium" },
+        Family { name: "gemini-nano-banana-2.1", levels: "minimal medium high", usual: "medium" },
+        Family { name: "gemini-3.1-flash-lite-image", levels: "minimal high", usual: "minimal" },
+        Family { name: "gemini-3.1-flash-image", levels: "minimal high", usual: "minimal" },
+        Family { name: "gemini-3-pro-image", levels: "high", usual: "high" },
+        Family { name: "gemini-robotics-er-2", variants: true, levels: "minimal low medium high", usual: "high" },
+        Family { name: "gemini-2.5-flash-lite", levels: "low medium high", usual: "low" },
+        Family { name: "gemini-pro-latest", levels: "low medium high", usual: "high" },
+        Family { name: "gemini-flash-latest", levels: "low medium high", usual: "medium" },
+        Family { name: "gemini-flash-lite-latest", levels: "minimal low medium high", usual: "minimal" },
+    ]
+}
+
+/// The name of a model without `models/`, in lower case.
+fn plain_name(model: str) -> str {
+    let name = std.text.ascii_lower_str(model.trim())
+    if name.starts_with("models/") { name[7..name.len()].clone() } else { name }
+}
+
+priv fn family_of(name: str) -> Option<Family> {
+    for f in families() { if name == f.name || (f.variants && name.starts_with("${f.name}-")) { return .Some(f.clone()) } }
+    .None
+}
+
+/// The levels `model` takes, the lowest first. Empty if it doesn't think or can't be told how much.
+///
+/// `known` is its entry in the catalog. What Google itself said, in `notes`, counts for more.
+pub fn thinking_levels(model: str, known: Option<config_core.ModelsDevModel>, notes: inference.ModelNotes) -> Vec<str> {
+    in_order(documented_levels(plain_name(model), known, notes)).filter { level => !notes.refused.contains(level) }
+}
+
+priv fn documented_levels(name: str, known: Option<config_core.ModelsDevModel>, notes: inference.ModelNotes) -> Vec<str> {
+    if notes.efforts is .Some(levels) { return levels.clone() }
+    let family = family_of(name)
+    if has_only_budget(name) { return [] }
+    if known is .Some(m) {
+        if !m.can_reason() { return [] }
+        let listed = in_order(m.listed_efforts())
+        if listed.len() > 0 { return listed }
+    }
+    if family is .Some(f) { return f.levels.split(" ") }
+    // Models that make videos.
+    if name.starts_with("gemini-omni") { return [] }
+    if name.contains("flash-lite-image") || name.contains("flash-image") { return ["minimal", "high"] }
+    if name.contains("flash") && !name.starts_with("gemini-4") && !name.starts_with("gemini-5") { return ["minimal", "low", "medium", "high"] }
+    ["low", "medium", "high"]
+}
+
+/// Whether the model is so old that it only has a budget of tokens for its thoughts, or none at all.
+fn has_only_budget(name: str) -> bool {
+    let is_old = name.starts_with("gemini-1.") || name.starts_with("gemini-2.") || (name.starts_with("gemini-pro") && name != "gemini-pro-latest")
+    is_old && family_of(name) is .None
+}
+
+/// The levels among `words`, each once and the lowest first.
+priv fn in_order(words: Vec<str>) -> Vec<str> {
+    let said = [std.text.ascii_lower_str(w.trim()) for w in words]
+    [level.clone() for level in LEVELS if said.contains(level)]
+}
+
+/// The level to show as the usual one of `levels`, which mustn't be empty.
+pub fn usual_level(model: str, levels: Vec<str>) -> str {
+    let name = plain_name(model)
+    let usual = if family_of(name) is .Some(f) {
+        if name.starts_with("gemini-4") && name.contains("cyber") { "high" } else { f.usual }
+    } else if name.contains("flash-lite") || name.contains("flash-image") {
+        "minimal"
+    } else if name.starts_with("gemini-4") || name.starts_with("gemini-5") || name.contains("pro") || name.contains("robotics") {
+        "high"
+    } else {
+        "medium"
+    }
+    for level in [usual, "medium", "high", "low"] { if levels.contains(level) { return level.clone() } }
+    levels[0].clone()
+}
+
+/// The level to send for the user's word. None leaves it to the model.
+fn level_for(word: str, levels: Vec<str>) -> Option<str> {
+    let asked = std.text.ascii_lower_str(word.trim())
+    let level = match asked {
+        "light" => "low"
+        "xhigh" | "max" => if levels.contains("xhigh") { "xhigh" } else { "high" }
+        _ => asked
+    }
+    if levels.contains(level) { .Some(level) } else { .None }
+}
+
+/// What a model's entry in Google's own list says about its levels. Empty if the model can't think, and None if
+/// it says nothing.
+pub fn listed_levels(entry: std.json.Value) -> Option<Vec<str>> {
+    let inner = loose.value_at(entry, "capabilities") ?? std.json.Value.Null
+    for v in [entry.clone(), inner.clone()] {
+        for key in ["supportedThinkingLevels", "supported_thinking_levels", "thinkingLevels", "thinking_levels"] {
+            let levels: Vec<str> = []
+            for x in loose.items_of(loose.value_at(v, key) ?? std.json.Value.Null) {
+                let word = std.text.ascii_lower_str((x.as_str() ?? "").trim())
+                levels.push(if word.starts_with("thinking_level_") { word[15..word.len()].clone() } else { word })
+            }
+            let found = in_order(levels)
+            if found.len() > 0 { return .Some(found) }
+        }
+    }
+    for v in [entry.clone(), inner.clone()] {
+        if loose.value_at(v, "thinking") is .Some(.Bool { value }) { return if value { .None } else { .Some([]) } }
+    }
+    .None
+}
+
+/// What an error says about the thinking level that was sent.
+@derive(Copy, Eq, Show)
+pub enum LevelTrouble {
+    /// The model doesn't take this level.
+    Level,
+    /// The model takes no level at all.
+    Model,
+}
+
+/// None if the error is about something else. Only a sure answer counts, so that no other mistake in a request
+/// takes a good level away.
+pub fn level_trouble(e: inference.CallError) -> Option<LevelTrouble> {
+    if e.status is .Some(s) {
+        if s != 400 { return .None }
+    } else if e.code is .Some(code) {
+        if !(std.text.ascii_lower_str(code.trim()) is "invalid_argument" | "invalid_request" | "bad_request" | "failed_precondition" | "400") { return .None }
+    }
+    let said = std.text.ascii_lower_str(e.message)
+    if !said.contains("thinking") { return .None }
+    let names_level = false
+    for level in LEVELS { if has_word(said, level) { names_level = true } }
+    if !names_level && has_any(said, [
+        "thinking_level is not supported", "thinking level is not supported", "thinking is not supported", "does not support thinking",
+        "thinking_level is not available", "thinking level is not available", "thinking not supported", "cannot use thinking",
+    ]) { return .Some(.Model) }
+    if has_any(said, ["unsupported", "not supported", "invalid", "must be one of", "allowed", "unknown", "not available"]) { return .Some(.Level) }
+    .None
+}
+
+fn has_any(text: str, phrases: Vec<str>) -> bool {
+    for p in phrases { if text.contains(p) { return true } }
+    false
+}
+
+/// Whether `text` has `word` with no letter or digit next to it. So `high` isn't in `xhigh`.
+priv fn has_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(word, from) catch { NotFound { .. } => return false }
+        let end = at + word.len()
+        if (at == 0 || !std.text.is_ascii_alnum(text.byte(at - 1))) && (end == text.len() || !std.text.is_ascii_alnum(text.byte(end))) { return true }
+        from = end
+    }
+}

@@ -1,0 +1,57 @@
+/// The user's options for Google.
+namespace google_interactions
+
+/// The value of `name` in the options that are only for Google, even if it's null. `google` counts for more than
+/// `vertex`.
+fn own_option(request: inference.StepRequest, name: str) -> Option<std.json.Value> {
+    for section in ["google", "vertex"] {
+        if request.options.get_view(section) is .Some(own) { if own.get_view(name) is .Some(x) { return .Some(x.to_owned()) } }
+    }
+    .None
+}
+
+/// The value of the first of `names` that the options have, even if it's null. For each name [[own_option]]
+/// counts for more than the top.
+fn option(request: inference.StepRequest, names: [str]) -> Option<std.json.Value> {
+    for name in names {
+        if config_core.either(own_option(request, name), request.options.get_cloned(name)) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+/// [[option]] if it's a string.
+fn word_option(request: inference.StepRequest, names: [str]) -> Option<str> {
+    let .Some(x) = option(request, names) else { return .None }
+    x.as_str()
+}
+
+/// [[option]] if it's a yes or a no.
+fn flag_option(request: inference.StepRequest, name: str) -> Option<bool> {
+    let .Some(x) = option(request, [name.clone()]) else { return .None }
+    config_core.bool_like(x)
+}
+
+/// The value of the first of `names` that `v` has and that isn't null.
+fn first_at(v: std.json.Value, names: [str]) -> Option<std.json.Value> {
+    for name in names { if loose.value_at(v, name) is .Some(x) { return .Some(x) } }
+    .None
+}
+
+/// The string at `key` without the space around it, unless it's blank.
+fn word_at(v: std.json.Value, key: str) -> Option<str> { config_core.non_empty((loose.string_at(v, key) ?? "").trim()) }
+
+/// The strings of a list without the space around them. Blank ones are left out.
+fn words_in(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in loose.items_of(v) { if config_core.non_empty((x.as_str() ?? "").trim()) is .Some(s) { out.push(s) } }
+    out
+}
+
+fn texts(words: Vec<str>) -> std.json.Value { loose.list([loose.text(w) for w in words]) }
+
+/// Whether the user wants Google to shorten a long conversation on its own servers. `compaction` is `auto`,
+/// `off` or `disabled`.
+fn wants_compaction(request: inference.StepRequest) -> bool {
+    let .Some(x) = option(request, ["contextManagement", "context_management"]) else { return false }
+    std.text.ascii_lower_str((loose.string_at(x, "compaction") ?? "").trim()) == "auto"
+}

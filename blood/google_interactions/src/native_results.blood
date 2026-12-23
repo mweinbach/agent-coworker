@@ -1,0 +1,177 @@
+/// What the user sees of the results of Google's own tools.
+namespace google_interactions
+
+/// The most pictures to show of one result, and how deep to look for them.
+priv const MAX_IMAGES: u64 = 12
+priv const MAX_LOOK: u64 = 8
+
+/// The result of the call `id` for the app. `args` are what Google called the tool with.
+fn shown_result(name: str, id: str, args: Map<str, std.json.Value>, result: Option<std.json.Value>, is_error: bool) -> std.json.Value {
+    let raw = result ?? std.json.Value.Null
+    let whole = config_core.object_value(args)
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("provider", loose.text("google"))
+    out.insert("status", loose.text(if is_error { "error" } else { "completed" }))
+    out.insert("callId", loose.text(id))
+    let entries = objects_in(raw)
+    if entries.len() == 0 { entries = objects_in(loose.value_at(raw, "results") ?? std.json.Value.Null) }
+    match name {
+        "nativeWebSearch" => {
+            out.insert("queries", texts(words_in(loose.value_at(whole, "queries") ?? std.json.Value.Null)))
+            if loose.text_at(whole, "search_type") is .Some(kind) { out.insert("searchType", loose.text(kind)) }
+            out.insert("results", without_bytes(loose.list(entries)))
+            add_images(raw, mut out)
+            for sources in [objects_in(loose.value_at(raw, "sources") ?? std.json.Value.Null), objects_in(loose.value_at(loose.value_at(raw, "action") ?? std.json.Value.Null, "sources") ?? std.json.Value.Null)] {
+                if sources.len() > 0 {
+                    out.insert("sources", loose.list(sources))
+                    break
+                }
+            }
+        }
+        "nativeUrlContext" => {
+            out.insert("urls", texts(words_in(loose.value_at(whole, "urls") ?? std.json.Value.Null)))
+            if entries.len() == 0 && raw.is_object() { entries.push(raw.clone()) }
+            add_pages(entries, mut out)
+        }
+        "nativeMcpServerTool" => {
+            if word_at(whole, "server_name") is .Some(server) { out.insert("serverName", loose.text(server)) }
+            if word_at(whole, "name") is .Some(tool) { out.insert("name", loose.text(tool)) }
+            if words_of(raw) is .Some(text) { out.insert("text", loose.text(text)) }
+            add_images(raw, mut out)
+            if result.is_some() { out.insert("result", without_bytes(raw)) }
+        }
+        "nativeGoogleMaps" => {
+            out.insert("queries", texts(words_in(loose.value_at(whole, "queries") ?? std.json.Value.Null)))
+            add_places(raw, mut out)
+            out.insert("results", loose.list(entries))
+        }
+        _ => {
+            if name == "nativeFileSearch" && entries.len() > 0 { out.insert("retrievalCount", std.json.Value.from_u64(entries.len())) }
+            out.insert("results", loose.list(entries))
+        }
+    }
+    if result.is_some() { out.insert("raw", without_bytes(raw)) }
+    config_core.object_value(out)
+}
+
+priv fn objects_in(v: std.json.Value) -> Vec<std.json.Value> { loose.items_of(v).filter { x => x.is_object() } }
+
+/// The pages that Google opened, and how that went.
+priv fn add_pages(pages: Vec<std.json.Value>, mut out: Map<str, std.json.Value>) {
+    let counts: Map<str, u64> = Map.new()
+    let failed: Vec<std.json.Value> = []
+    for page in pages {
+        let status = loose.string_at(page, "status") ?? "success"
+        counts.insert(status.clone(), (counts.get_cloned(status) ?? 0) + 1)
+        if status == "success" { continue }
+        let o: Map<str, std.json.Value> = Map.new()
+        if loose.string_at(page, "url") is .Some(url) { o.insert("url", loose.text(url)) }
+        o.insert("status", loose.text(status))
+        failed.push(config_core.object_value(o))
+    }
+    let statuses = std.json.object()
+    counts.for_each { status, n => statuses.push(status, std.json.Value.from_u64(n)) }
+    if counts.len() > 0 { out.insert("statusCounts", statuses.finish()) }
+    if failed.len() > 0 { out.insert("failedUrls", loose.list(failed)) }
+    out.insert("resultCount", std.json.Value.from_u64(pages.len()))
+    out.insert("results", loose.list(pages))
+}
+
+priv fn add_places(raw: std.json.Value, mut out: Map<str, std.json.Value>) {
+    let places: Vec<std.json.Value> = []
+    let reviews: Vec<std.json.Value> = []
+    for entry in objects_in(raw) {
+        let found: Vec<std.json.Value> = [entry.clone()]
+        for x in loose.items_of(loose.value_at(entry, "places") ?? std.json.Value.Null) { found.push(x.clone()) }
+        for x in found { if place_of(x) is .Some(place) { if !places.contains(place) { places.push(place) } } }
+        for x in loose.items_of(loose.value_at(entry, "review_snippets") ?? std.json.Value.Null) { reviews.push(x.clone()) }
+    }
+    if places.len() > 0 {
+        out.insert("placeCount", std.json.Value.from_u64(places.len()))
+        out.insert("places", loose.list(places))
+    }
+    if reviews.len() > 0 { out.insert("reviewSnippets", loose.list(reviews)) }
+    if text_below(raw, "widget_context_token", 0) is .Some(token) { out.insert("widgetContextToken", loose.text(token)) }
+}
+
+/// `v` if it's a place, with the names that the app reads.
+priv fn place_of(v: std.json.Value) -> Option<std.json.Value> {
+    let o = config_core.object_of(v) ?? Map.new()
+    if !(o.contains("place_id") || o.contains("placeId") || (o.contains("name") && (o.contains("rating") || o.contains("url")))) { return .None }
+    if loose.string_at(v, "place_id") is .Some(id) { o.insert("placeId", loose.text(id)) }
+    if loose.value_at(v, "review_snippets") is .Some(x) { if x.is_array() { o.insert("reviewSnippets", x) } }
+    .Some(config_core.object_value(o))
+}
+
+/// The members of a list or an object.
+priv fn inside(v: std.json.Value) -> Vec<std.json.Value> {
+    let .Object { values, .. } = v else { return loose.items_of(v) }
+    [values[i].clone() for i in 0..values.len()]
+}
+
+/// The first string named `key` anywhere in `v`.
+priv fn text_below(v: std.json.Value, key: str, depth: u64) -> Option<str> {
+    if loose.string_at(v, key) is .Some(s) { return .Some(s) }
+    if depth < MAX_LOOK { for x in inside(v) { if text_below(x, key, depth + 1) is .Some(s) { return .Some(s) } } }
+    .None
+}
+
+/// What an MCP server answered in words.
+priv fn words_of(v: std.json.Value) -> Option<str> {
+    if v.as_str() is .Some(s) { return config_core.non_empty(s.trim()) }
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for x in loose.items_of(v) { if words_of(x) is .Some(s) { parts.push(s) } }
+        return if parts.len() > 0 { .Some(std.text.join(parts, "\n")) } else { .None }
+    }
+    if loose.string_at(v, "type") == .Some("text") { return word_at(v, "text") }
+    if first_at(v, ["content", "items"]) is .Some(x) { words_of(x) } else { .None }
+}
+
+priv fn add_images(raw: std.json.Value, mut out: Map<str, std.json.Value>) {
+    let found: Vec<std.json.Value> = []
+    find_images(raw, 0, mut found)
+    if found.len() == 0 { return }
+    out.insert("imageCount", std.json.Value.from_u64(found.len()))
+    out.insert("images", loose.list(found))
+}
+
+priv fn find_images(v: std.json.Value, depth: u64, mut out: Vec<std.json.Value>) {
+    if out.len() >= MAX_IMAGES || depth > MAX_LOOK { return }
+    if image_of(v) is .Some(image) {
+        for x in out { if loose.string_at(x, "data") == loose.string_at(image, "data") && loose.string_at(x, "uri") == loose.string_at(image, "uri") { return } }
+        out.push(image)
+        return
+    }
+    for x in inside(v) { find_images(x, depth + 1, mut out) }
+}
+
+priv fn mime_of(v: std.json.Value) -> str { (first_at(v, ["mime_type", "mimeType"]) ?? std.json.Value.Null).as_str() ?? "" }
+
+priv fn is_image_type(mime: str) -> bool { std.text.ascii_lower_str(mime).starts_with("image/") }
+
+/// `v` as the app reads a picture, if it's one.
+priv fn image_of(v: std.json.Value) -> Option<std.json.Value> {
+    if !(loose.string_at(v, "type") == .Some("image") || is_image_type(mime_of(v))) { return .None }
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("type", loose.text("image"))
+    for (key, names) in [
+        ("data", "data"), ("uri", "uri image_uri imageUri"), ("mimeType", "mime_type mimeType"), ("title", "title"), ("sourceUrl", "source_url sourceUri source_uri"), ("url", "url"),
+    ] {
+        if (first_at(v, names.split(" ")) ?? std.json.Value.Null).as_str() is .Some(s) && s != "" { o.insert(key.clone(), loose.text(s)) }
+    }
+    if o.contains("data") || o.contains("uri") { .Some(config_core.object_value(o)) } else { .None }
+}
+
+/// `v` without the bytes of pictures, which [[add_images]] has already.
+priv fn without_bytes(v: std.json.Value) -> std.json.Value {
+    if v.is_array() { return loose.list([without_bytes(x) for x in loose.items_of(v)]) }
+    let .Object { keys, values } = v else { return v.clone() }
+    let o = std.json.object()
+    let is_image = is_image_type(mime_of(v))
+    for i in 0..keys.len() {
+        let is_long = (values[i].as_str() ?? "").len() > 256
+        o.push(keys[i], if is_image && keys[i] == "data" && is_long { loose.text("[inline image bytes projected in images]") } else { without_bytes(values[i]) })
+    }
+    o.finish()
+}

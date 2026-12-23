@@ -1,0 +1,142 @@
+/// The tools that Google runs itself.
+namespace google_interactions
+
+/// Google's own tools for `request`, from the user's options.
+fn wanted_native_tools(request: inference.StepRequest) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if request.tools_are_off() { return out }
+    // Google may only search if the user allowed our own search.
+    let names = request.allowed_tools ?? [t.name.clone() for t in request.tools]
+    if names.contains("webSearch") || names.contains("webFetch") {
+        let searches = config_core.google_native_web_search(request.options)
+        if searches { out.push(loose.object([("type", loose.text("google_search")), ("search_types", texts(search_types(request)))])) }
+        if flag_option(request, "nativeUrlContext") ?? searches { out.push(loose.object([("type", loose.text("url_context"))])) }
+    }
+    if file_search(request) is .Some(tool) { out.push(tool) }
+    if maps(request) is .Some(tool) { out.push(tool) }
+    for server in loose.items_of(option(request, ["nativeMcpServers", "native_mcp_servers"]) ?? std.json.Value.Null) {
+        if mcp_server(server) is .Some(tool) { out.push(tool) }
+    }
+    if option(request, ["nativeMcpServer", "native_mcp_server"]) is .Some(server) { if mcp_server(server) is .Some(tool) { out.push(tool) } }
+    out
+}
+
+/// What the search looks for. Only the models that make pictures can look for pictures, and the others refuse
+/// it.
+priv fn search_types(request: inference.StepRequest) -> Vec<str> {
+    let finds_images = plain_name(request.model) is "gemini-nano-banana-3" | "gemini-nano-banana-2.1" | "gemini-3.1-flash-image" | "gemini-3.1-flash-image-preview"
+    for name in ["nativeWebSearchTypes", "nativeSearchTypes", "searchTypes"] {
+        let found: Vec<str> = []
+        for word in words_in(option(request, [name.clone()]) ?? std.json.Value.Null) {
+            let kind = match word {
+                "web_search" | "webSearch" | "web" => "web_search"
+                "image_search" | "imageSearch" | "image" if finds_images => "image_search"
+                _ => continue
+            }
+            if !found.contains(kind) { found.push(kind) }
+        }
+        if found.len() > 0 { return found }
+    }
+    if finds_images && (flag_option(request, "nativeImageSearch") ?? true) { ["web_search", "image_search"] } else { ["web_search"] }
+}
+
+priv fn is_off(tool: std.json.Value) -> bool { loose.value_at(tool, "enabled") is .Some(std.json.Value.Bool { value: false }) }
+
+/// The search in the user's own files. It needs the name of a store.
+priv fn file_search(request: inference.StepRequest) -> Option<std.json.Value> {
+    let asked = option(request, ["nativeFileSearch", "native_file_search"]) ?? std.json.Value.Null
+    let stores = words_in(if asked.is_array() { asked } else { first_at(asked, ["storeNames", "fileSearchStoreNames", "file_search_store_names"]) ?? std.json.Value.Null })
+    if stores.len() == 0 || is_off(asked) { return .None }
+    let tool: Map<str, std.json.Value> = Map.new()
+    tool.insert("type", loose.text("file_search"))
+    tool.insert("file_search_store_names", texts(stores))
+    if first_at(asked, ["topK", "top_k"]) is .Some(x) { if (x.as_u64() ?? 0) > 0 { tool.insert("top_k", x) } }
+    if config_core.either(word_at(asked, "metadataFilter"), word_at(asked, "metadata_filter")) is .Some(filter) { tool.insert("metadata_filter", loose.text(filter)) }
+    .Some(config_core.object_value(tool))
+}
+
+/// Google Maps. Only if the user asks for it, because it may have the place where they are.
+priv fn maps(request: inference.StepRequest) -> Option<std.json.Value> {
+    let asked = option(request, ["nativeGoogleMaps", "native_google_maps"]) ?? std.json.Value.Null
+    if !(asked.is_object() || asked == std.json.Value.Bool { value: true }) || is_off(asked) { return .None }
+    let tool: Map<str, std.json.Value> = Map.new()
+    tool.insert("type", loose.text("google_maps"))
+    if first_at(asked, ["enableWidget", "enable_widget"]) is .Some(x) { if x.is_bool() { tool.insert("enable_widget", x) } }
+    for key in ["latitude", "longitude"] { if loose.value_at(asked, key) is .Some(x) { if x.is_number() { tool.insert(key.clone(), x) } } }
+    .Some(config_core.object_value(tool))
+}
+
+/// An MCP server that Google calls. This isn't our own MCP client, so only the user's options turn it on.
+priv fn mcp_server(server: std.json.Value) -> Option<std.json.Value> {
+    let .Some(url) = word_at(server, "url") else { return .None }
+    let tool: Map<str, std.json.Value> = Map.new()
+    tool.insert("type", loose.text("mcp_server"))
+    tool.insert("url", loose.text(url))
+    if word_at(server, "name") is .Some(name) { tool.insert("name", loose.text(name)) }
+    let headers: Map<str, std.json.Value> = Map.new()
+    for (name, value) in (config_core.object_of(loose.value_at(server, "headers") ?? std.json.Value.Null) ?? Map.new()).entries() {
+        if value.as_str() is .Some(s) { if s != "" { headers.insert(name.clone(), value.clone()) } }
+    }
+    if headers.len() > 0 { tool.insert("headers", config_core.object_value(headers)) }
+    let allowed = allowed_tools(first_at(server, ["allowedTools", "allowed_tools"]) ?? std.json.Value.Null)
+    if allowed.len() > 0 { tool.insert("allowed_tools", loose.list(allowed)) }
+    if first_at(server, ["deferLoading", "defer_loading"]) is .Some(x) { if x.is_bool() { tool.insert("defer_loading", x) } }
+    if word_at(server, "credential") is .Some(id) { tool.insert("credential", loose.text(id)) }
+    .Some(config_core.object_value(tool))
+}
+
+/// The user may give just the names of the tools, or Google's form with a mode.
+priv fn allowed_tools(asked: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let names: Vec<str> = []
+    for item in loose.items_of(asked) {
+        if item.is_str() {
+            names.push(item.as_str() ?? "")
+            continue
+        }
+        let entry: Map<str, std.json.Value> = Map.new()
+        if loose.string_at(item, "mode") is .Some(mode) { if is_choice(mode) { entry.insert("mode", loose.text(mode)) } }
+        let own = words_in(loose.value_at(item, "tools") ?? std.json.Value.Null)
+        if own.len() > 0 { entry.insert("tools", texts(own)) }
+        if entry.len() > 0 { out.push(config_core.object_value(entry)) }
+    }
+    let plain = words_in(texts(names))
+    if plain.len() > 0 { out.push(loose.object([("tools", texts(plain))])) }
+    out
+}
+
+/// Whether Google knows this way to choose tools.
+priv fn is_choice(word: str) -> bool { word is "auto" | "any" | "none" | "validated" }
+
+fn tool_choice(request: inference.StepRequest) -> Option<str> {
+    let word = word_option(request, ["toolChoice"]) ?? ""
+    if is_choice(word) { .Some(word) } else { .None }
+}
+
+/// The user's options with only those of Google's MCP servers that `keep` allows by name. The caller knows
+/// what the session may use.
+///
+/// What is dropped leaves an empty list or a null, so that the options in `google` still count for more than
+/// those in `vertex` and at the top.
+pub fn keep_mcp_servers(options: Map<str, std.json.Value>, keep: |Option<str>| -> bool) -> Map<str, std.json.Value> {
+    let out = options.clone()
+    for section in ["google", "vertex"] {
+        if config_core.section(options, section) is .Some(own) { out.insert(section.clone(), config_core.object_value(kept_servers(own, keep))) }
+    }
+    kept_servers(out, keep)
+}
+
+priv fn kept_servers(options: Map<str, std.json.Value>, keep: |Option<str>| -> bool) -> Map<str, std.json.Value> {
+    let out = options.clone()
+    for name in ["nativeMcpServers", "native_mcp_servers"] {
+        let .Some(list) = options.get_cloned(name) else { continue }
+        let left: Vec<std.json.Value> = []
+        for server in loose.items_of(list) { if server.is_object() && keep(word_at(server, "name")) { left.push(server.clone()) } }
+        out.insert(name.clone(), loose.list(left))
+    }
+    for name in ["nativeMcpServer", "native_mcp_server"] {
+        let .Some(server) = options.get_view(name) else { continue }
+        if !(server.is_object() && keep(word_at(server, "name"))) { out.insert(name.clone(), std.json.Value.Null) }
+    }
+    out
+}

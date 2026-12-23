@@ -1,0 +1,78 @@
+/// Makes the body of a request.
+namespace google_interactions
+
+/// The body for what `p` asks now.
+pub fn Plan.body(p: Plan) -> std.json.Value {
+    let request = p.request
+    let body: Map<str, std.json.Value> = Map.new()
+    body.insert("model", loose.text(request.model))
+    body.insert("stream", loose.flag(true))
+    body.insert("store", loose.flag(true))
+    let (prompt, tools, from) = if p.kept is .Some(k) { (k.system_prompt.clone(), k.tools.clone(), k.messages) } else { (request.system_prompt.clone(), our_tools(request), 0u64) }
+    body.insert("system_instruction", loose.text(prompt))
+    let messages: Vec<inference.Message> = [request.messages[i].clone() for i in from..request.messages.len()]
+    body.insert("input", loose.list(steps_of(if p.is_text { as_text(messages) } else { messages }, request.model, p.sends_rules, p.kept)))
+    if p.kept is .Some(k) { body.insert("previous_interaction_id", loose.text(k.interaction_id)) }
+
+    let all_tools: Vec<std.json.Value> = [function_tool(t) for t in tools]
+    for t in p.native_tools() { all_tools.push(t.clone()) }
+    if all_tools.len() > 0 { body.insert("tools", loose.list(all_tools)) }
+
+    let generation: Map<str, std.json.Value> = Map.new()
+    let thinking = thinking_config(request)
+    let level = p.level()
+    if level is .Some(word) { generation.insert("thinking_level", loose.text(word)) }
+    if level.is_some() || thinking.is_object() {
+        let hides = first_at(thinking, ["includeThoughts", "include_thoughts"]) is .Some(std.json.Value.Bool { value: false })
+        generation.insert("thinking_summaries", loose.text(if hides { "none" } else { "auto" }))
+    }
+    if option(request, ["maxOutputTokens", "maxTokens", "max_tokens"]) is .Some(x) { if x.as_u64().is_some() { generation.insert("max_output_tokens", x) } }
+    if all_tools.len() > 0 { if tool_choice(request) is .Some(choice) { generation.insert("tool_choice", loose.text(choice)) } }
+    if generation.len() > 0 { body.insert("generation_config", config_core.object_value(generation)) }
+
+    if answer_format(request) is .Some(format) { body.insert("response_format", format) }
+    if wants_compaction(request) { body.insert("context_management", loose.object([("compaction", loose.text("auto"))])) }
+    config_core.object_value(body)
+}
+
+priv fn thinking_config(request: inference.StepRequest) -> std.json.Value { option(request, ["thinkingConfig", "thinking_config"]) ?? std.json.Value.Null }
+
+/// The level to send. None leaves it to the model.
+fn Plan.level(p: Plan) -> Option<str> {
+    let own = first_at(thinking_config(p.request), ["thinkingLevel", "thinking_level"]) ?? std.json.Value.Null
+    level_for(own.as_str() ?? word_option(p.request, ["reasoningEffort", "reasoning_effort", "effort"]) ?? "", p.levels)
+}
+
+/// The user's format for the answer, in this API's form. It may be just a schema, and then the answer is JSON.
+/// The options at the top aren't for Google alone, so one there may be in OpenAI's form.
+priv fn answer_format(request: inference.StepRequest) -> Option<std.json.Value> {
+    let mime = config_core.non_empty(((own_option(request, "responseMimeType") ?? std.json.Value.Null).as_str() ?? "").trim())
+    let asked = own_option(request, "responseFormat") ?? std.json.Value.Null
+    let entries = loose.items_of(asked)
+    if asked.is_object() {
+        if !((loose.string_at(asked, "type") ?? "") is "text" | "audio" | "image" | "video") { return .Some(text_format(mime ?? "application/json", .Some(asked))) }
+        entries.push(asked.clone())
+    }
+    if mime is .Some(kind) {
+        let has_text = false
+        for i in 0..entries.len() {
+            if loose.string_at(entries[i], "type") != .Some("text") { continue }
+            has_text = true
+            let entry = config_core.object_of(entries[i]) ?? Map.new()
+            if !entry.contains("mime_type") { entry.insert("mime_type", loose.text(kind)) }
+            entries[i] = config_core.object_value(entry)
+            break
+        }
+        if !has_text { entries.push(text_format(kind, .None)) }
+    }
+    if entries.len() == 0 { return .None }
+    .Some(if entries.len() == 1 && !asked.is_array() { entries[0].clone() } else { loose.list(entries) })
+}
+
+priv fn text_format(mime: str, schema: Option<std.json.Value>) -> std.json.Value {
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("type", loose.text("text"))
+    o.insert("mime_type", loose.text(mime))
+    if schema is .Some(s) { o.insert("schema", s.clone()) }
+    config_core.object_value(o)
+}

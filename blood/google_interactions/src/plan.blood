@@ -1,0 +1,116 @@
+/// What to ask Google, and what to ask instead if it refuses a part of that.
+namespace google_interactions
+
+/// One step's request in the form it has now. [[Plan.after]] gives the next form after an error.
+pub struct Plan {
+    priv request: inference.StepRequest,
+    /// Where it goes.
+    priv url: str,
+    /// The thinking levels the model takes.
+    priv levels: Vec<str>,
+    /// What Google has already. None sends the whole conversation.
+    priv kept: Option<Kept>,
+    priv has_native_tools: bool,
+    /// Whether new rules go in between the messages. Otherwise the user says them.
+    priv sends_rules: bool,
+    /// Whether everything but text is written out as text.
+    priv is_text: bool = false,
+    /// What is known about the model now.
+    pub notes: inference.ModelNotes,
+}
+
+/// The first form of `request`. `known` is the model's entry in the catalog.
+pub fn Plan.new(request: inference.StepRequest, url: str, known: Option<config_core.ModelsDevModel>) -> Plan fails { inference.CallError } {
+    for m in request.messages {
+        for b in m.content {
+            if b is .ProviderNativeTool { name, .. } { if name is "codeExecution" | "code_execution_call" | "code_execution_result" { fail no_code_execution() } }
+        }
+    }
+    let rules = takes_rules(request.model, url) && !request.notes.refused.contains(RULES_STEP)
+    let kept = kept_of(request, url, rules)
+    Plan {
+        request: request.clone(), url: url.clone(), levels: thinking_levels(request.model, known, request.notes), sends_rules: rules,
+        has_native_tools: if kept is .Some(k) { !k.without_native_tools } else { true }, kept, notes: request.notes.clone(),
+    }
+}
+
+fn no_code_execution() -> inference.CallError {
+    inference.CallError { message: "Google native code execution is disabled. Use the harness bash tool for code execution." }
+}
+
+fn Plan.native_tools(p: Plan) -> Vec<std.json.Value> { if p.has_native_tools { wanted_native_tools(p.request) } else { [] } }
+
+priv fn Plan.has_rules_step(p: Plan) -> bool {
+    for step in loose.items_of(loose.value_at(p.body(), "input") ?? std.json.Value.Null) { if loose.string_at(step, "type") == .Some(RULES_STEP.clone()) { return true } }
+    false
+}
+
+/// What to ask after Google answered `p` with `e`. None if nothing else would help. Each change happens at most
+/// once, so this comes to an end.
+pub fn Plan.after(p: Plan, e: inference.CallError) -> Option<Plan> {
+    if e.kind is .Aborted { return .None }
+    let next = p.clone()
+    if refuses_native_tools(e) && p.native_tools().len() > 0 {
+        next.has_native_tools = false
+        return .Some(next)
+    }
+    if p.level() is .Some(level) {
+        match level_trouble(e) {
+            .Some(.Level) => {
+                next.levels = p.levels.filter { x => x != level }
+                next.notes.refused.push(level)
+                return .Some(next)
+            }
+            .Some(.Model) => {
+                next.levels = []
+                next.notes.efforts = .Some([])
+                return .Some(next)
+            }
+            .None => {}
+        }
+    }
+    let has_rules = p.has_rules_step()
+    let has_changed = if p.kept is .Some(k) { k.has_changed } else { false }
+    if (has_rules || has_changed) && refuses_change(e, has_changed) {
+        if has_rules {
+            next.sends_rules = false
+            if cannot_take_rules(e) { next.notes.refused.push(RULES_STEP.clone()) }
+        }
+        next.kept = .None
+        return .Some(next)
+    }
+    if p.kept.is_some() {
+        if !is_forgotten(e) && !is_incompatible(e) { return .None }
+        next.kept = .None
+        return .Some(next)
+    }
+    if p.is_text || !is_incompatible(e) { return .None }
+    let texts = as_text(p.request.messages)
+    if texts.len() == 0 || texts == p.request.messages { return .None }
+    next.is_text = true
+    next.sends_rules = false
+    .Some(next)
+}
+
+/// What to store with the thread after `answer`, for the next request.
+pub fn Plan.continuation_after(p: Plan, answer: inference.Message, now: str) -> Option<inference.Continuation> {
+    let .Some(id) = answer.provider_meta.google_interaction_id else { return .None }
+    let request = p.request
+    let known = request.messages.clone()
+    if answer.for_replay() is .Some(m) { known.push(m) }
+    let state: Option<inference.SystemInputState> = .None
+    // A conversation in text isn't what the messages say, so changes can't build on it.
+    if takes_rules(request.model, p.url) && !p.notes.refused.contains(RULES_STEP) && !p.is_text {
+        let tools = our_tools(request)
+        let (prompt, first_tools) = if p.kept is .Some(k) { (k.system_prompt.clone(), k.tools.clone()) } else { (request.system_prompt.clone(), tools.clone()) }
+        state = .Some(inference.SystemInputState {
+            context_fingerprint: context_fingerprint(request, p.url, known),
+            active_system_prompt: if request.system_prompt == prompt { .None } else { .Some(request.system_prompt.clone()) },
+            active_function_tools: if are_same_tools(first_tools, tools) { .None } else { .Some(tools) },
+            base_system_instruction: prompt, base_function_tools: first_tools, native_tools_stripped: !p.has_native_tools,
+        })
+    }
+    .Some(.Google {
+        model: request.model.clone(), interaction_id: id.clone(), updated_at: now.clone(), request_fingerprint: fingerprint(request, known), system_input_state: state,
+    })
+}

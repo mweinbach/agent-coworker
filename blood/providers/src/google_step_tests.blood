@@ -1,0 +1,307 @@
+/// Whole steps with Google against a server on this computer, and asking it about a model.
+namespace providers
+
+/// An answer in Google's format that says "Hi" and calls a tool.
+priv fn google_answer(id: str) -> str {
+    let all = HEAD.clone()
+    for data in [
+        "{\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"${id}\",\"status\":\"in_progress\"}}",
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\",\"signature\":\"s0\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"Hi\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":1}",
+        "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"add\",\"signature\":\"s2\",\"arguments\":{}}}",
+        "{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\\\":1}\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":2}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"${id}\",\"status\":\"requires_action\",\"usage\":{\"total_input_tokens\":3,\"total_output_tokens\":2}}}",
+    ] { all.push("event: x\ndata: ${data}\n\n") }
+    all
+}
+
+/// An error as Google sends it, in a list.
+priv fn google_refusal(status: u16, message: str) -> str {
+    let body = "[{\"error\":{\"code\":${status},\"message\":\"${message}\"}}]"
+    "HTTP/1.1 ${status} No\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}"
+}
+
+priv fn google_json(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n${body}" }
+
+priv fn google_request(model: str) -> inference.StepRequest {
+    inference.StepRequest { model: model.clone(), base_url: .Some("/v1beta"), turn_id: "t", api_key: .Some(" k "), system_prompt: "Be kind.", messages: [a_message(.User, .Text { text: "Go" })] }
+}
+
+/// A request that goes on from Google's first answer, whose id is `int_1`.
+priv fn next_google_request(first: inference.StepRequest) -> inference.StepRequest
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    let next = first.clone()
+    let o = outcome_with(.Google, first, [google_answer("int_1")])?
+    let .Ok(r) = o.result else { assert error_of(o) == ""; return next }
+    if r.message.for_replay() is .Some(m) { next.messages.push(m) }
+    next.messages.push(a_message(.Tool, .ToolResult { tool_call_id: "c1", content: [.Text { text: "2" }] }))
+    next.continuation = r.continuation.clone()
+    next
+}
+
+priv fn step_kinds(request: str) -> Vec<str> fails { NotFound, std.json.Bad } {
+    [loose.text_at(x, "type") ?? "" for x in loose.items_of(body_of(request)?.get("input")?)]
+}
+
+priv fn level_in(request: str) -> Option<str> fails { NotFound, std.json.Bad } {
+    loose.text_at(loose.member(body_of(request)?, "generation_config") ?? std.json.Value.Null, "thinking_level")
+}
+
+test "a step with Google" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let o = outcome_with(.Google, google_request("gemini-3.6-flash"), [BUSY, google_answer("int_1")])?
+        let .Ok(r) = o.result else { assert error_of(o) == ""; return }
+        assert o.sent == ["text Hi", "all Hi", "call add", "with {\"a\":1}"]
+        assert r.message.id == "int_1" && r.message.content.len() == 3 && r.message.stop_reason == .Some(.ToolUse)
+        assert r.usage.total_tokens == 5
+        assert r.continuation.is_some() && r.notes == inference.ModelNotes {}
+        assert o.requests.len() == 2
+        let head = std.text.ascii_lower_str(o.requests[1])
+        assert head.starts_with("post /v1beta/interactions http/1.1\r\n")
+        assert head.contains("x-goog-api-key: k\r\n") && !head.contains("authorization:")
+    }
+}
+
+test "keys for Google" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        assert error_of(outcome_of(.Google, .None, [])?) == "Missing API key for provider google."
+        assert error_of(outcome_of(.Google, .Some("a\nb"), [])?) == "The API key for provider google has characters that no key can have."
+        let wrong = outcome_with(.Google, google_request("gemini-3.6-flash"), [google_refusal(400, "API key not valid.")])?
+        assert error_of(wrong) == "HTTP 400: API key not valid." && wrong.requests.len() == 1
+    }
+}
+
+test "a Google stream that breaks off" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let begin = "${HEAD}data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\n"
+        // The user has seen nothing yet, so it's tried again.
+        let early = outcome_with(.Google, google_request("gemini-3.6-flash"), [HEAD, google_answer("int_1")])?
+        assert error_of(early) == "" && early.requests.len() == 2 && early.sent.len() == 4
+        let late = outcome_with(.Google, google_request("gemini-3.6-flash"), [
+            "${begin}data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"H\"}}\n\n",
+        ])?
+        assert error_of(late) == "Google Interactions stream ended before interaction completion."
+        assert late.requests.len() == 1 && late.sent == ["text H"]
+        // Nor is it asked in another form, even for an error that would allow it.
+        let next = next_google_request(google_request("gemini-3.6-flash"))?
+        let shown = outcome_with(.Google, next, [
+            "${begin}data: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"H\"}}\n\ndata: {\"event_type\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"Interaction not found\"}}\n\n",
+        ])?
+        assert error_of(shown) == "Interaction not found" && shown.requests.len() == 1 && shown.sent == ["text H"]
+    }
+}
+
+test "the next step with Google only sends what is new" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        for model in ["gemini-3.6-flash", "gemini-4-carbon"] {
+            let next = next_google_request(google_request(model))?
+            let o = outcome_with(.Google, next, [google_answer("int_2")])?
+            assert error_of(o) == "" && o.requests.len() == 1
+            assert loose.text_at(body_of(o.requests[0])?, "previous_interaction_id") == .Some("int_1")
+            assert step_kinds(o.requests[0])? == ["function_result"]
+            // Another option may change what Google makes of it, so it has to begin again.
+            next.options.insert("maxOutputTokens", std.json.Value.from_u64(9))
+            let changed = outcome_with(.Google, next, [google_answer("int_2")])?.requests[0].clone()
+            assert !has(body_of(changed)?, "previous_interaction_id")
+            assert step_kinds(changed)? == ["user_input", "thought", "model_output", "function_call", "function_result"]
+        }
+    }
+}
+
+test "sends everything again if Google forgot the last answer" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let next = next_google_request(google_request("gemini-3.6-flash"))?
+        let forgot = google_refusal(404, "Interaction not found")
+        // Not even the try after a busy server asks for it again.
+        let o = outcome_with(.Google, next, [forgot.clone(), BUSY, google_answer("int_2")])?
+        assert error_of(o) == "" && o.requests.len() == 3
+        assert has(body_of(o.requests[0])?, "previous_interaction_id")
+        for i in 1..3 { assert !has(body_of(o.requests[i])?, "previous_interaction_id") && step_kinds(o.requests[i])?.len() == 5 }
+        if o.result is .Ok(r) { assert r.continuation.is_some() }
+        assert outcome_with(.Google, next, [forgot.clone(), forgot])?.requests.len() == 2
+    }
+}
+
+test "asks again with a thinking level that Google takes, and remembers it" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = google_request("gemini-3.6-flash")
+        request.options.insert("reasoningEffort", loose.text("high"))
+        let one = outcome_with(.Google, request, [google_refusal(400, "thinking_level 'high' is not supported for this model"), google_answer("int_1")])?
+        let .Ok(r) = one.result else { assert error_of(one) == ""; return }
+        assert level_in(one.requests[0])? == .Some("high") && level_in(one.requests[1])? == .None
+        assert r.notes == inference.ModelNotes { refused: ["high"] }
+        // The next step doesn't ask for it at all.
+        request.notes = r.notes.clone()
+        let two = outcome_with(.Google, request, [google_answer("int_2")])?
+        assert two.requests.len() == 1 && level_in(two.requests[0])? == .None
+
+        request.notes = inference.ModelNotes {}
+        let none = outcome_with(.Google, request, [google_refusal(400, "Thinking is not supported for this model"), google_answer("int_1")])?
+        let .Ok(plain) = none.result else { assert error_of(none) == ""; return }
+        assert plain.notes == inference.ModelNotes { efforts: .Some([]) }
+    }
+}
+
+test "asks again without the native tools that Google refused" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let request = google_request("gemini-3.6-flash")
+        request.tools = [inference.ToolDefinition { name: "webSearch", description: "Searches.", parameters: std.json.Value.parse("{\"type\":\"object\"}")? }]
+        request.options.insert("nativeWebSearch", loose.flag(true))
+        let o = outcome_with(.Google, request, [google_refusal(400, "google_search is not supported for this model"), BUSY, google_answer("int_1")])?
+        assert error_of(o) == "" && o.requests.len() == 3
+        assert o.requests[0].contains("\"google_search\"")
+        for i in 1..3 { assert !o.requests[i].contains("\"google_search\"") && o.requests[i].contains("\"webSearch\"") }
+        // Only once, and not for a refusal that is about something else.
+        let other = outcome_with(.Google, request, [google_refusal(400, "Request contains an invalid argument.")])?
+        assert other.requests.len() == 1 && error_of(other).contains("invalid argument")
+    }
+}
+
+test "new rules for Google go in between, unless it refuses them" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        // What Google has only counts for the same address, so it's one server for all.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let next = google_request("gemini-4-carbon")
+        let first = outcome_at(listener, .Google, next, [
+            "${HEAD}data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}\n\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"completed\"}}\n\n",
+        ])?
+        let .Ok(r) = first.result else { assert error_of(first) == ""; return }
+        if r.message.for_replay() is .Some(m) { next.messages.push(m) }
+        next.messages.push(a_message(.User, .Text { text: "And?" }))
+        next.continuation = r.continuation.clone()
+        next.system_prompt = "Be brief."
+        let o = outcome_at(listener, .Google, next, [google_refusal(400, "Step type system_input is not supported"), google_answer("int_3")])?
+        let .Ok(last) = o.result else { assert error_of(o) == ""; return }
+        assert step_kinds(o.requests[0])? == ["system_input", "user_input"]
+        assert loose.text_at(body_of(o.requests[0])?, "system_instruction") == .Some("Be kind.")
+        assert !step_kinds(o.requests[1])?.contains("system_input") && !has(body_of(o.requests[1])?, "previous_interaction_id")
+        assert loose.text_at(body_of(o.requests[1])?, "system_instruction") == .Some("Be brief.")
+        assert last.notes == inference.ModelNotes { refused: ["system_input"] }
+    }
+}
+
+test "sends the conversation as text if the model can't take its calls" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let next = next_google_request(google_request("gemini-3.6-flash"))?
+        let cannot = google_refusal(501, "Not implemented")
+        let o = outcome_with(.Google, next, [cannot.clone(), cannot.clone(), google_answer("int_2")])?
+        assert error_of(o) == "" && o.requests.len() == 3
+        assert step_kinds(o.requests[1])?.contains("function_call")
+        for kind in step_kinds(o.requests[2])? { assert kind is "user_input" | "model_output" }
+        assert outcome_with(.Google, next, [cannot.clone(), cannot.clone(), cannot])?.requests.len() == 3
+    }
+}
+
+/// Sends `begin` and then nothing until the other side closes.
+priv fn stall(listener: std.os.Fd, begin: str) needs { std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    let _ = read_request(fd)
+    std.sys.Net.send(fd, begin) ?? ()
+    let rest = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(fd, mut rest, 1_024) ?? 0) > 0 {}
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn cancel_after(token: std.tasks.CancelToken, ms: i64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms)) ?? ()
+    token.cancel()
+}
+
+/// Notes what the step sends and how it ends.
+priv fn note_end(request: inference.StepRequest, spec: config_core.ProviderSpec, catalog: config_core.ModelsDevSnapshot, noted: std.sync.Mutex<Vec<str>>)
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    let result = provide { Kept(sent.share()) } { try step(spec, request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}) }
+    let all = sent.with_mutex { mut all => std.mem.take(mut all) }
+    let_go(move sent)
+    all.push(match result { .Ok(_) => "ok", .Err(e) => if e.kind is .Aborted { "aborted" } else { e.message.clone() } })
+    noted.with { mut n => n = all.clone() }
+}
+
+/// [[note_end]], cancelled after a moment.
+priv fn cut_off(request: inference.StepRequest, spec: config_core.ProviderSpec, catalog: config_core.ModelsDevSnapshot, noted: std.sync.Mutex<Vec<str>>)
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let call = fork { note_end(request, spec, catalog, noted) }
+        let stop = fork { cancel_after(token, 200) }
+        call.join_ok()
+        stop.join_ok()
+    }
+}
+
+test "cancelling ends a step with Google at once" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let specs = config_core.ProviderSpecs.bundled()?
+        let catalog = config_core.ModelsDevSnapshot.bundled()?
+        let shown = "${HEAD}data: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"H\"}]}}\n\n"
+        for (begin, events) in [("", "aborted"), (shown, "text H,aborted")] {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let request = google_request("gemini-3.6-flash")
+            request.base_url = .Some("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+            let noted: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let began = std.sys.Clock.now()
+            scope {
+                let server = fork { stall(listener, begin) }
+                provide { model_http.SystemTls, model_http.KeptConnections } { cut_off(request, specs.of(.Google), catalog, noted) }
+                server.join_ok()
+            }
+            assert (std.sys.Clock.now() - began) / 1_000_000 < 3_000
+            assert std.text.join(std.sync.Mutex.into_inner(move noted), ",") == events
+        }
+    }
+}
+
+/// What [[probe_google]] finds with a server that gives `answers`, and the requests.
+priv fn probed(model: str, answers: Vec<str>) -> (GoogleThinking, Vec<str>)
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let own = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let specs = config_core.ProviderSpecs.bundled()?
+    scope {
+        let server = fork { serve(listener, answers) }
+        let found = provide { model_http.SystemTls, model_http.KeptConnections } { probe_google(specs.of(.Google), model, " k ", .Some(own), model_http.ProxySettings.none(), 5_000) }
+        (found, server.join_ok())
+    }
+}
+
+test "Google's list says how much a model thinks" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let (found, requests) = probed("models/gemini-9", [google_json("{\"supportedThinkingLevels\":[\"HIGH\",\"LOW\"]}")])?
+        assert found == .Levels { levels: ["low", "high"] }
+        assert requests[0].starts_with("GET /v1beta/models/gemini-9 HTTP/1.1\r\n") && std.text.ascii_lower_str(requests[0]).contains("x-goog-api-key: k\r\n")
+        assert probed("gemini-9", [google_json("{\"thinking\":false}")])?.0 == .Levels { levels: [] }
+        assert probed("gemini-9", [google_refusal(404, "models/gemini-9 is not found")])?.0 == .NoModel
+        // With a bad key there is nothing more to ask. Another request would wait for this server until its time is up.
+        let began = std.sys.Clock.now()
+        for status in [401u16, 403, 429, 500] { assert probed("gemini-9", [google_refusal(status, "No")])?.0 == .Unknown }
+        assert (std.sys.Clock.now() - began) / 1_000_000 < 4_000
+        // Neither a model that only has a budget nor a blank name is worth a request.
+        for name in ["gemini-2.0-flash", " "] { assert probed(name, [])?.0 == .Unknown }
+    }
+}
+
+test "tries each thinking level if Google's list doesn't say" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let quiet = google_json("{\"name\":\"models/gemini-9\"}")
+        let yes = google_json("{\"status\":\"incomplete\"}")
+        let no = google_refusal(400, "Unsupported thinking_level")
+        let (found, requests) = probed("gemini-9", [quiet.clone(), yes.clone(), no.clone(), yes.clone(), yes.clone(), no.clone()])?
+        assert found == .Levels { levels: ["low", "medium", "high"] }
+        assert [level_in(requests[i])? ?? "" for i in 1..requests.len()] == ["low", "minimal", "medium", "high", "xhigh"]
+        assert requests[1].starts_with("POST /v1beta/interactions HTTP/1.1\r\n")
+        assert probed("gemini-9", [quiet.clone(), google_refusal(400, "Thinking is not supported for this model")])?.0 == .Levels { levels: [] }
+        assert probed("gemini-9", [quiet.clone(), yes.clone(), google_refusal(404, "Model not found")])?.0 == .NoModel
+        assert probed("gemini-9", [quiet.clone(), yes, google_refusal(429, "Slow down")])?.0 == .Unknown
+        assert probed("gemini-9", [quiet, google_refusal(400, "API key not valid.")])?.0 == .Unknown
+    }
+}

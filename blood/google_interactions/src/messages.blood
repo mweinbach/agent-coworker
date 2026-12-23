@@ -1,0 +1,300 @@
+/// The conversation in a request, as Google's steps.
+namespace google_interactions
+
+/// Where a thought that stands for Google's own summary of the conversation keeps the step it came in.
+const COMPACTION_KEY: str = "googleCompactionStep"
+
+/// The names of Google's own tools here and in its steps, which are called `…_call` and `…_result`.
+priv const NATIVE_NAMES: [(str, str); 5] = [
+    ("nativeWebSearch", "google_search"), ("nativeUrlContext", "url_context"), ("nativeFileSearch", "file_search"),
+    ("nativeGoogleMaps", "google_maps"), ("nativeMcpServerTool", "mcp_server_tool"),
+]
+
+/// Our name for the native tool of a step. None for other steps.
+fn native_name(step: str) -> Option<str> {
+    for (name, google) in NATIVE_NAMES { if step == "${google}_call" || step == "${google}_result" { return .Some(name.clone()) } }
+    .None
+}
+
+priv fn native_step(name: str, role: inference.NativeToolRole) -> Option<str> {
+    for (own, google) in NATIVE_NAMES { if name == own { return .Some(if role is .Call { "${google}_call" } else { "${google}_result" }) } }
+    .None
+}
+
+/// Members of a native call that stand beside its arguments. We keep them with the arguments.
+const BESIDE_ARGUMENTS: [str; 3] = ["name", "server_name", "search_type"]
+
+/// The steps so far.
+priv struct Steps {
+    out: Vec<std.json.Value> = [],
+    /// What to tell the model about a new prompt and new tools. It goes before what the user says next.
+    change: Option<Change> = .None,
+    /// Whether rules may go in between as such. If not, the user says them.
+    takes_rules: bool,
+    /// Whether they may be the very first step.
+    may_begin_with_rules: bool,
+}
+
+/// `messages` as steps. `kept` says what Google has already, if these go on from there.
+fn steps_of(messages: [inference.Message], model: str, takes_rules: bool, kept: Option<Kept>) -> Vec<std.json.Value> {
+    let t = Steps { takes_rules, may_begin_with_rules: true }
+    let (from_message, from_block): (u64, u64) = (0, 0)
+    if kept is .Some(k) {
+        t.change = k.change.clone()
+        t.may_begin_with_rules = k.ends_with_answer
+    } else if last_compaction(messages, model) is .Some((m, b)) {
+        // It stands for everything before it.
+        from_message = m
+        from_block = b
+    }
+    let i = from_message
+    while i < messages.len() {
+        let m = messages[i]
+        match m.role {
+            .System | .Developer => i += t.add_rules(messages, i)
+            .User => {
+                t.add_user(messages, i)
+                i += 1
+            }
+            .Assistant => {
+                t.add_answer(m, model, if i == from_message { from_block } else { 0 })
+                i += 1
+            }
+            .Tool => {
+                for b in m.content { t.add_result(b) }
+                i += 1
+            }
+        }
+    }
+    t.out
+}
+
+/// The step of a summary that this model may get back.
+priv fn compaction_of(m: inference.Message, model: str, b: inference.ContentBlock) -> Option<std.json.Value> {
+    let .Thinking { redacted: true, provider_meta, .. } = b else { return .None }
+    if !(origin_of(m) is .Google) || plain_name(m.model ?? "") != plain_name(model) || plain_name(model) == "" { return .None }
+    let .Some(step) = provider_meta.extra.get_cloned(COMPACTION_KEY) else { return .None }
+    if is_compaction(step) { .Some(step) } else { .None }
+}
+
+/// Whether `step` is a summary that Google signed.
+fn is_compaction(step: std.json.Value) -> bool { loose.string_at(step, "type") == .Some("compaction") && word_at(step, "signature").is_some() }
+
+priv fn last_compaction(messages: [inference.Message], model: str) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    for i in 0..messages.len() {
+        if !(messages[i].role is .Assistant) { continue }
+        for k in 0..messages[i].content.len() { if compaction_of(messages[i], model, messages[i].content[k]).is_some() { out = .Some((i, k)) } }
+    }
+    out
+}
+
+/// Whether the messages from `from` to the next answer only have what the user says and rules, and no results
+/// of tools. Google takes rules only then.
+priv fn is_users_turn(messages: [inference.Message], from: u64) -> bool {
+    let says = false
+    for i in from..messages.len() {
+        match messages[i].role {
+            .Assistant => break
+            .Tool => for b in messages[i].content { if b is .ToolResult { .. } { return false } }
+            .User => if parts_of(messages[i].content).len() > 0 { says = true }
+            _ => {}
+        }
+    }
+    says
+}
+
+/// Whether `messages` can begin with a change of the rules.
+fn can_begin_with_rules(messages: [inference.Message]) -> bool {
+    for m in messages { if m.role is .Tool { for b in m.content { if b is .ToolResult { .. } { return false } } } }
+    is_users_turn(messages, 0)
+}
+
+/// Whether rules can come next: right after an answer, and with something from the user after them.
+priv fn Steps.can_take_rules(t: Steps, messages: [inference.Message], at: u64) -> bool {
+    let is_place = if t.out.len() == 0 { t.may_begin_with_rules } else { loose.string_at(t.out[t.out.len() - 1], "type") == .Some("model_output") }
+    t.takes_rules && is_place && is_users_turn(messages, at)
+}
+
+/// The rules at `at` and those right after them, because Google takes only one step of them at a time. Returns
+/// how many messages that was.
+priv fn Steps.add_rules(mut t: Steps, messages: [inference.Message], at: u64) -> u64 {
+    let rules: Vec<str> = []
+    let n: u64 = 0
+    if t.can_take_rules(messages, at) {
+        while at + n < messages.len() {
+            let m = messages[at + n]
+            if !(m.role is .System || m.role is .Developer) { break }
+            // Rules can't have pictures.
+            let .Some(more) = only_texts(m.content) else { break }
+            for s in more { rules.push(s.clone()) }
+            n += 1
+        }
+    }
+    if n == 0 {
+        t.add_user(messages, at)
+        return 1
+    }
+    let change = std.mem.replace(mut t.change, .None) ?? Change {}
+    for s in rules { change.texts.push(s.clone()) }
+    if !change.is_empty() { t.out.push(change.step()) }
+    n
+}
+
+/// The texts of `content`, or None if it has anything else that Google would see.
+priv fn only_texts(content: [inference.ContentBlock]) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for part in parts_of(content) {
+        if loose.string_at(part, "type") != .Some("text") { return .None }
+        out.push(loose.string_at(part, "text") ?? "")
+    }
+    .Some(out)
+}
+
+priv fn Steps.add_user(mut t: Steps, messages: [inference.Message], at: u64) {
+    let parts = parts_of(messages[at].content)
+    if parts.len() == 0 { return }
+    if t.can_take_rules(messages, at) { if std.mem.replace(mut t.change, .None) is .Some(c) { t.out.push(c.step()) } }
+    t.out.push(loose.object([("type", loose.text("user_input")), ("content", loose.list(parts))]))
+}
+
+priv fn text_part(text: str) -> std.json.Value { loose.object([("type", loose.text("text")), ("text", loose.text(text))]) }
+
+priv fn parts_of(content: [inference.ContentBlock]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for b in content {
+        match b {
+            .Text { text, .. } => if text.trim() != "" { out.push(text_part(text)) }
+            .Media { kind, source, .. } => if media_part(kind, source) is .Some(part) { out.push(part) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// None for a file on this machine.
+priv fn media_part(kind: inference.MediaKind, source: inference.MediaSource) -> Option<std.json.Value> {
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("type", loose.text(kind.text()))
+    match source {
+        .Base64 { data, .. } => o.insert("data", loose.text(data))
+        .Url { url, .. } => o.insert("uri", loose.text(url))
+        .FileRef { .. } => return .None
+    }
+    if source.mime_type() is .Some(mime) { o.insert("mime_type", loose.text(mime)) }
+    .Some(config_core.object_value(o))
+}
+
+/// Adds what the model said so far as one step.
+priv fn Steps.close_output(mut t: Steps, mut said: Vec<std.json.Value>) {
+    if said.len() > 0 { t.out.push(loose.object([("type", loose.text("model_output")), ("content", loose.list(std.mem.take(mut said)))])) }
+}
+
+/// The steps of an answer from its block `from` on.
+priv fn Steps.add_answer(mut t: Steps, m: inference.Message, model: str, from: u64) {
+    let origin = origin_of(m)
+    let said: Vec<std.json.Value> = []
+    for i in from..m.content.len() {
+        let b = m.content[i]
+        if compaction_of(m, model, b) is .Some(step) {
+            t.close_output(mut said)
+            t.out.push(step)
+            continue
+        }
+        match b {
+            .Text { text, .. } => if text.trim() != "" { said.push(text_part(text)) }
+            .Thinking { text, summary, redacted, signature, provider_meta } => {
+                if provider_meta.extra.contains(COMPACTION_KEY) { continue }
+                if thought_signature(origin, signature, provider_meta) is .Some(own) {
+                    t.close_output(mut said)
+                    let step: Map<str, std.json.Value> = Map.new()
+                    step.insert("type", loose.text("thought"))
+                    step.insert("signature", loose.text(own))
+                    let words = (summary ?? text).trim()
+                    if words != "" { step.insert("summary", loose.list([text_part(words)])) }
+                    t.out.push(config_core.object_value(step))
+                } else if origin is .Other && !redacted {
+                    // Another model's thoughts are just words to Gemini.
+                    let words = if text.trim() == "" { summary.clone() ?? "" } else { text.clone() }
+                    if words.trim() != "" { said.push(text_part(words)) }
+                }
+            }
+            .ToolCall { id, name, arguments, .. } => {
+                t.close_output(mut said)
+                t.out.push(loose.object([
+                    ("type", loose.text("function_call")), ("id", loose.text(inference.ToolCallId.parse(id).call)), ("name", loose.text(name)),
+                    ("arguments", config_core.object_value(arguments)),
+                ]))
+            }
+            .ProviderNativeTool { id, name, role, arguments, result, is_error, provider_meta, .. } => {
+                // Other providers' tools are nothing to Google.
+                let .Some(kind) = native_step(name, role) else { continue }
+                t.close_output(mut said)
+                let step: Map<str, std.json.Value> = Map.new()
+                step.insert("type", loose.text(kind))
+                let call = inference.ToolCallId.parse(id).call
+                if role is .Call {
+                    step.insert("id", loose.text(call))
+                    let own = arguments.clone()
+                    for key in beside_arguments(kind) {
+                        if own.get_cloned(key) is .Some(x) && x.is_str() {
+                            step.insert(key.clone(), x)
+                            let _ = own.shift_remove(key)
+                        }
+                    }
+                    step.insert("arguments", config_core.object_value(own))
+                } else {
+                    step.insert("call_id", loose.text(call))
+                    if result is .Some(x) { step.insert("result", x.clone()) }
+                    if is_error { step.insert("is_error", loose.flag(true)) }
+                }
+                if tool_signature(origin, provider_meta) is .Some(own) { step.insert("signature", loose.text(own)) }
+                t.out.push(config_core.object_value(step))
+            }
+            _ => {}
+        }
+    }
+    t.close_output(mut said)
+}
+
+priv fn beside_arguments(step: str) -> Vec<str> {
+    match step {
+        "mcp_server_tool_call" => ["name", "server_name"]
+        "google_search_call" => ["search_type"]
+        _ => []
+    }
+}
+
+priv fn Steps.add_result(mut t: Steps, b: inference.ContentBlock) {
+    let .ToolResult { tool_call_id, tool_name, content, is_error, .. } = b else { return }
+    let parts: Vec<std.json.Value> = []
+    for part in content {
+        match part {
+            .Text { text } => if text.trim() != "" { parts.push(text_part(text)) }
+            .Media { kind, source } => {
+                if media_part(kind, source) is .Some(x) { parts.push(x) } else {
+                    let what = if config_core.non_empty(source.mime_type() ?? "") is .Some(mime) { "${kind.text()} (${mime})" } else { kind.text() }
+                    parts.push(text_part("[${what} tool result omitted: local file references cannot be sent to Gemini Interactions.]"))
+                }
+            }
+        }
+    }
+    let result = loose.list(parts)
+    if parts.len() == 1 { if loose.string_at(parts[0], "type") == .Some("text") { result = loose.text(loose.string_at(parts[0], "text") ?? "") } }
+    let step: Map<str, std.json.Value> = Map.new()
+    step.insert("type", loose.text("function_result"))
+    step.insert("call_id", loose.text(inference.ToolCallId.parse(tool_call_id).call))
+    step.insert("result", result)
+    step.insert("is_error", loose.flag(is_error))
+    if config_core.non_empty(tool_name ?? "") is .Some(name) { step.insert("name", loose.text(name)) }
+    t.out.push(config_core.object_value(step))
+}
+
+/// Whether Google's steps for `messages` end with something the model said.
+fn ends_with_answer(messages: [inference.Message], model: str) -> bool {
+    if messages.len() == 0 { return false }
+    let last = messages[messages.len() - 1]
+    if !(last.role is .Assistant) { return false }
+    let steps = steps_of([last.clone()], model, false, .None)
+    steps.len() > 0 && loose.string_at(steps[steps.len() - 1], "type") == .Some("model_output")
+}

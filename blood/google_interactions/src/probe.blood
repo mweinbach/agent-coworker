@@ -1,0 +1,53 @@
+/// Asking Google itself which thinking levels a model takes. `providers.probe_google` does that with these.
+namespace google_interactions
+
+/// Where Google describes `model`.
+pub fn model_address(usual: str, own: Option<str>, model: str) -> str {
+    let out = "${versioned(usual, own)}/models/"
+    std.url.encode_component(mut out, plain_name(model))
+    out
+}
+
+/// The smallest request there is with this thinking level.
+pub fn probe_body(model: str, level: str) -> std.json.Value {
+    loose.object([
+        ("model", loose.text(plain_name(model))), ("input", loose.text(".")), ("store", loose.flag(false)), ("stream", loose.flag(false)),
+        ("generation_config", loose.object([("thinking_level", loose.text(level)), ("max_output_tokens", std.json.Value.from_u64(1))])),
+    ])
+}
+
+/// What the answer to [[probe_body]] says.
+@derive(Copy, Eq, Show)
+pub enum ProbeAnswer {
+    Takes,
+    /// The model takes others, but not this one.
+    Refuses,
+    /// The model takes no level at all.
+    CannotThink,
+    NoModel,
+    /// Something else is wrong, such as the key.
+    Unclear,
+}
+
+pub fn probe_answer(status: u16, body: str) -> ProbeAnswer {
+    if status == 404 {
+        let said = std.text.ascii_lower_str(body)
+        return if has_any(said, ["not_found", "not found", "model"]) { .NoModel } else { .Unclear }
+    }
+    if status >= 200 && status < 300 {
+        let answer = std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if std.text.ascii_lower_str(loose.string_at(answer, "status") ?? "") != "failed" { return .Takes }
+    } else if status != 400 { return .Unclear }
+    // The whole body, because the level may only be in the details.
+    match level_trouble(inference.CallError { message: body.clone(), status: .Some(400) }) {
+        .Some(.Level) => .Refuses
+        .Some(.Model) => .CannotThink
+        .None => .Unclear
+    }
+}
+
+/// Whether it makes sense to ask for the levels of `model`. Older ones only have a budget of tokens.
+pub fn can_probe(model: str) -> bool {
+    let name = plain_name(model)
+    name != "" && !has_only_budget(name)
+}

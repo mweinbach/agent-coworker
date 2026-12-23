@@ -1,0 +1,64 @@
+/// What Google's errors say about a request, so that it can be sent in another form.
+namespace google_interactions
+
+priv fn code_of(e: inference.CallError) -> str { std.text.ascii_lower_str((e.code ?? "").trim()) }
+
+priv fn names_no_model(said: str) -> bool {
+    has_any(said, ["model not found", "unknown model"]) || (said.contains("not found") && has_any(said, ["model '", "model \"", "models/"]))
+}
+
+/// Whether Google doesn't have the answer that the request goes on from. It deletes them after some days.
+fn is_forgotten(e: inference.CallError) -> bool {
+    let said = std.text.ascii_lower_str(e.message)
+    let names_answer = has_any(said, ["interaction_id", "interaction id", "previous interaction"])
+    if code_of(e) == "model_not_found" || (!names_answer && names_no_model(said)) { return false }
+    if code_of(e) == "not_found" || (e.code.is_none() && e.status == .Some(404)) { return true }
+    names_answer && has_any(said, ["not found", "invalid", "expired", "unknown", "does not exist"])
+}
+
+/// Whether the model can't take the calls and results of the conversation as they are.
+fn is_incompatible(e: inference.CallError) -> bool {
+    let said = std.text.ascii_lower_str(e.message)
+    e.status == .Some(501) || code_of(e) == "unimplemented" || has_any(said, ["not_implemented", "not implemented"]) || is_mismatch(said)
+}
+
+priv fn is_mismatch(said: str) -> bool { said.contains("tool type of tool_call part") && said.contains("does not match with tool call context") }
+
+/// Whether the request itself was wrong.
+priv fn is_rejection(e: inference.CallError, said: str) -> bool {
+    e.status is .Some(400) | .Some(422) | .Some(501) || code_of(e) is "400" | "invalid_request" | "invalid_argument" | "unimplemented"
+        || has_any(said, ["not supported", "unsupported", "not implemented", "unimplemented"])
+}
+
+priv fn names_rules(said: str) -> bool { has_any(said, [RULES_STEP, "added_tools", "removed_tools"]) }
+
+/// Whether the model or the server doesn't know new rules in the middle of a conversation at all.
+fn cannot_take_rules(e: inference.CallError) -> bool {
+    let said = std.text.ascii_lower_str(e.message)
+    if code_of(e) == "model_not_found" || names_no_model(said) || !is_rejection(e, said) { return false }
+    if names_rules(said) && has_any(said, [
+        "not supported", "does not support", "unsupported", "doesn't serve", "does not serve", "unknown", "unrecognized", "unimplemented",
+        "not implemented", "not enabled", "not allowed",
+    ]) { return true }
+    // Behind the API the rules come from the role `developer`.
+    has_any(said, ["developer role", "developer instruction", "got developer", "got 'developer'", "got \"developer\"", "role: developer"])
+        && has_any(said, ["not enabled", "not supported", "does not support", "unsupported", "valid role", "only supports", "not allowed"])
+}
+
+/// Whether Google refused these new rules or tools. `has_changed` says whether the tools aren't what they were
+/// at the beginning.
+fn refuses_change(e: inference.CallError, has_changed: bool) -> bool {
+    if cannot_take_rules(e) { return true }
+    let said = std.text.ascii_lower_str(e.message)
+    if code_of(e) == "model_not_found" || names_no_model(said) || !is_rejection(e, said) { return false }
+    names_rules(said) || (has_changed && (has_any(said, ["already active", "not currently active", "re-declar"])
+        || (said.contains("tool") && has_any(said, ["undeclared", "not declared", "does not match", "already declared", "removed tool"]))))
+}
+
+/// Whether the model doesn't take one of Google's own tools.
+fn refuses_native_tools(e: inference.CallError) -> bool {
+    let said = std.text.ascii_lower_str(e.message)
+    if names_rules(said) || is_mismatch(said) { return false }
+    has_any(said, ["google_search", "url_context", "file_search", "google_maps", "mcp_server", "native tool", "tool type", "tool is not supported", "unsupported tool"])
+        && (e.status == .Some(400) || code_of(e) is "400" | "invalid_request" | "unimplemented" || has_any(said, ["not supported", "unsupported"]))
+}

@@ -51,7 +51,8 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `agent_program/` | `agent_program` | `crates/cowork-providers/src/`: `managed_runtime.rs`, `harness_mcp_bridge.rs`, `credential_proxy.rs`, `native_permission_coordinator.rs` | In progress. Starts another company's agent as a program, without our keys in its environment, and speaks JSON-RPC with it. Offers it Cowork's tools as an MCP server, and keeps the provider's key from it with a small proxy. Still missing: the installers |
 | `openai_responses/` | `openai_responses` | `crates/cowork-providers/src/openai_responses.rs` | Done (`caps: [.Clock, .Random]`). OpenAI's Responses format, and what to send when OpenAI has kept the last answer. No network |
 | `bedrock_converse/` | `bedrock_converse` | `crates/cowork-providers/src/bedrock/mod.rs` | Done (`caps: [.Clock, .Random]`). Amazon Bedrock's ConverseStream format, with its binary frames. No network |
-| `providers/` | `providers` | `crates/cowork-providers` | Started. One step with OpenAI, Anthropic, Amazon Bedrock, Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten |
+| `google_interactions/` | `google_interactions` | `crates/cowork-providers/src/`: `google_interactions.rs`, `google_reasoning.rs` | Done (`caps: [.Clock, .Random]`). Google's Interactions API, with what to ask instead when Google refuses a part of a request. No network |
+| `providers/` | `providers` | `crates/cowork-providers` | Started. One step with OpenAI, Anthropic, Google, Amazon Bedrock, Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen or Baseten |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
@@ -92,7 +93,7 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-inference blood_
 
 ## Test the providers against Rust
 
-Four Rust tests save sample requests, sample answers and what Rust makes of them in `crates/cowork-providers/tests/fixtures/interop`: `tests/integration/blood_interop.rs` for Chat Completions, `src/openai_responses/blood_interop_tests.rs` for OpenAI, `src/anthropic_messages/blood_interop_tests.rs` for Anthropic, and `src/bedrock/blood_interop_tests.rs` for Bedrock. The `interop_tests.blood` of `chat_completions/`, `openai_responses/`, `anthropic_messages/` and `bedrock_converse/` go through the same files, and so does `bedrock_step_tests.blood` in `providers/`. After you change a format in Rust, write them again and make Blood match. From `blood/`:
+Five Rust tests save sample requests, sample answers and what Rust makes of them in `crates/cowork-providers/tests/fixtures/interop`: `tests/integration/blood_interop.rs` for Chat Completions, `src/openai_responses/blood_interop_tests.rs` for OpenAI, `src/anthropic_messages/blood_interop_tests.rs` for Anthropic, `src/bedrock/blood_interop_tests.rs` for Bedrock, and `src/google_interactions/blood_interop_tests.rs` for Google. The `interop_tests.blood` of `chat_completions/`, `openai_responses/`, `anthropic_messages/`, `bedrock_converse/` and `google_interactions/` go through the same files, and so does `bedrock_step_tests.blood` in `providers/`. After you change a format in Rust, write them again and make Blood match. From `blood/`:
 
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-providers blood_

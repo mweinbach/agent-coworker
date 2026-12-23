@@ -1,12 +1,12 @@
 /// `providers`: [[step]] asks a model for one answer.
 ///
-/// So far it has OpenAI, Anthropic, Amazon Bedrock, and the providers that speak OpenAI's Chat Completions: Together,
+/// So far it has OpenAI, Anthropic, Google, Amazon Bedrock, and the providers that speak OpenAI's Chat Completions: Together,
 /// Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
 ///
 /// Different from Rust on purpose:
 /// - A key that can't be in a header fails with a message that doesn't come from a library.
 /// - Anthropic needs an API key. The token of a Claude subscription fails with a message that says so.
-/// - Keys come only from the request. Rust's OpenAI and Anthropic also look in the environment.
+/// - Keys come only from the request. Rust's OpenAI, Anthropic and Google also look in the environment.
 /// - Bedrock's logins come from an [[AwsLogin]], and nothing here looks for the environment, the home folder or
 ///   Cowork's saved connection itself.
 /// - `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` say where AWS's files are, as in AWS's own tools.
@@ -30,6 +30,7 @@ pub fn step(
     fails { inference.CallError } {
     if chat_completions.Quirks.of(spec.id) is .Some(quirks) { return chat_step(spec, quirks, request, proxies)? }
     if spec.id == .Openai { return openai_step(spec, request, catalog, proxies)? }
+    if spec.id == .Google { return google_step(spec, request, catalog, proxies)? }
     if spec.id == .Anthropic { return anthropic_step(spec, request, catalog, proxies)? }
     if spec.id == .Bedrock { return bedrock_step(spec, request, catalog, proxies, mut aws)? }
     fail inference.CallError { message: "The Blood build has no ${spec.display_name} yet." }

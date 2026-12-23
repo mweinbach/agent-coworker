@@ -1,0 +1,205 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/google_interactions.json` in
+/// `crates/cowork-providers/tests` has the inputs and what Rust makes of them, see
+/// `src/google_interactions/blood_interop_tests.rs` there.
+namespace google_interactions
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases("google_interactions", name)?
+}
+
+/// `v` with the JSON inside its texts as JSON, as in the Rust test. The order of keys there may differ.
+priv fn opened(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => loose.list([opened(items[i]) for i in 0..items.len()])
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() { o.push(keys[i], opened(values[i])) }
+            o.finish()
+        }
+        .Str { .. } => {
+            let has_json = false
+            let lines: Vec<std.json.Value> = []
+            for line in (v.as_str() ?? "").split("\n") {
+                let read = try std.json.Value.parse(line)
+                let value = read.ok() ?? std.json.Value.Null
+                if value.is_object() { has_json = true }
+                lines.push(if value.is_object() { opened(value) } else { loose.text(line) })
+            }
+            if has_json { loose.list(lines) } else { v.clone() }
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) {
+    assert interop.difference(what, opened(blood), opened(rust)) == .None
+}
+
+struct Catalog { models: config_core.ModelsDevSnapshot, specs: config_core.ProviderSpecs }
+
+fn catalog() -> Catalog fails { wire.Invalid, std.json.Bad } { Catalog { models: config_core.ModelsDevSnapshot.bundled()?, specs: config_core.ProviderSpecs.bundled()? } }
+
+fn Catalog.entry(c: Catalog, model: str) -> Option<config_core.ModelsDevModel> {
+    if c.models.model(c.specs.of(.Google), model) is .Some(m) { .Some(m.to_owned()) } else { .None }
+}
+
+/// The request of a case, with what was stored after the last answer.
+priv fn asked(c: std.json.Value) -> inference.StepRequest fails { wire.Invalid } {
+    let input = interop.get(c, "input")
+    let request = interop.request_in(interop.str_in(c, "model"), input)?
+    let allowed = interop.get(input, "allowed")
+    if allowed.is_array() { request.allowed_tools = .Some([x.as_str() ?? "" for x in loose.items_of(allowed)]) }
+    let stored = interop.get(c, "stored")
+    if stored.is_object() { request.continuation = .Some(wire.decode<inference.Continuation>(stored)?) }
+    request
+}
+
+priv fn messages_json(messages: Vec<inference.Message>) -> std.json.Value { loose.list([interop.json_of<inference.Message>(m) for m in messages]) }
+
+test "requests are the same" {
+    provide { std.sys.Host } {
+        let known = catalog()?
+        for name in ["requests", "kept"] {
+            for c in cases(name)? {
+                let request = asked(c)?
+                let plan = Plan.new(request, interop.str_in(c, "url"), known.entry(request.model))?
+                check_same("${name} ${c.encode()}", plan.body(), interop.get(c, "body"))
+            }
+        }
+    }
+}
+
+/// How one try ended, and whether the user saw anything of it.
+priv fn try_with(plan: Plan, answer: std.json.Value) -> (Result<inference.StepResult, inference.CallError>, bool) {
+    let message = interop.str_in(answer, "message")
+    if interop.get(answer, "status").as_u64() is .Some(status) {
+        let e = inference.CallError.http(status.to_u16(), "HTTP ${status}: ${message}", Map.new())
+        e.code = loose.string_at(answer, "code")
+        return (.Err(e), false)
+    }
+    let reader = AnswerReader.new(plan.request.model)
+    let events: Vec<inference.StreamEvent> = []
+    let result: Result<inference.StepResult, inference.CallError> = try {
+        for e in loose.items_of(interop.get(answer, "stream")) { if AnswerReader.add(mut reader, e.encode(), mut events)? { break } }
+        AnswerReader.finish(mut reader, "msg-1", "2026-12-01T00:00:00Z", mut events)?
+    }
+    (result, events.len() > 0)
+}
+
+test "steps send the same again after an error" {
+    provide { std.sys.Host } {
+        let known = catalog()?
+        for c in cases("steps")? {
+            let request = asked(c)?
+            let plan = Plan.new(request, interop.str_in(c, "url"), known.entry(request.model))?
+            let sent: Vec<std.json.Value> = []
+            let end = std.json.Value.Null
+            for answer in loose.items_of(interop.get(c, "answers")) {
+                sent.push(plan.body())
+                let (result, was_seen) = try_with(plan, answer)
+                match result {
+                    .Ok(r) => {
+                        let .Some(stored) = plan.continuation_after(r.message, "2026-12-01T00:00:00Z") else { break }
+                        let next = config_core.object_of(interop.json_of<inference.Continuation>(stored)) ?? Map.new()
+                        // It has the time of the answer in it.
+                        next.insert("requestFingerprint", loose.text(""))
+                        // Rust's server had another port each time.
+                        if next.get_cloned("systemInputState") is .Some(state) {
+                            let o = config_core.object_of(state) ?? Map.new()
+                            o.insert("contextFingerprint", loose.text(""))
+                            next.insert("systemInputState", config_core.object_value(o))
+                        }
+                        end = loose.object([("next", config_core.object_value(next))])
+                        break
+                    }
+                    .Err(e) => {
+                        end = loose.object([("error", loose.text(e.message))])
+                        if was_seen { break }
+                        let .Some(next) = plan.after(e) else { break }
+                        plan = next
+                    }
+                }
+            }
+            check_same("sent ${c.encode()}", loose.list(sent), interop.get(c, "sent"))
+            check_same("end ${c.encode()}", end, interop.get(c, "end"))
+        }
+    }
+}
+
+test "streams are the same" {
+    provide { std.sys.Host } {
+        for c in cases("streams")? {
+            let frames = interop.get(c, "frames")
+            let texts = loose.list([if f.is_object() { loose.text(f.encode()) } else { f.clone() } for f in loose.items_of(frames)])
+            let (events, end) = interop.read_stream(mut AnswerReader.new("m"), texts, "Malformed Google Interactions SSE event: ")
+            check_same(frames.encode(), events, interop.get(c, "events"))
+            check_same(frames.encode(), end, interop.get(c, "end"))
+        }
+    }
+}
+
+test "errors mean the same" {
+    provide { std.sys.Host } {
+        for c in cases("errors")? {
+            let message = interop.str_in(c, "message")
+            let e = if interop.get(c, "status").as_u64() is .Some(s) { inference.CallError.http(s.to_u16(), message, Map.new()) } else { inference.CallError { message } }
+            e.code = loose.string_at(c, "code")
+            let level = match level_trouble(e) { .Some(.Level) => "level", .Some(.Model) => "model", .None => "" }
+            let blood = loose.object([
+                ("message", interop.get(c, "message")), ("status", interop.get(c, "status")), ("code", interop.get(c, "code")),
+                ("forgotten", loose.flag(is_forgotten(e))), ("incompatible", loose.flag(is_incompatible(e))), ("rules", loose.flag(cannot_take_rules(e))),
+                ("change", loose.flag(refuses_change(e, false))), ("changed", loose.flag(refuses_change(e, true))), ("native", loose.flag(refuses_native_tools(e))),
+                ("level", loose.text(level)),
+            ])
+            check_same("error", blood, c)
+        }
+    }
+}
+
+test "models have the same thinking levels" {
+    provide { std.sys.Host } {
+        let known = catalog()?
+        for c in cases("levels")? {
+            let model = interop.str_in(c, "model")
+            let levels = thinking_levels(model, known.entry(plain_name(model)), inference.ModelNotes {})
+            check_same(model, texts(levels), interop.get(c, "levels"))
+            if levels.len() > 0 { assert usual_level(model, levels) == interop.str_in(c, "usual") }
+            assert usual_level(model, words_in(interop.get(c, "of"))) == interop.str_in(c, "usual_of")
+        }
+        for c in cases("listed")? {
+            let levels = if listed_levels(interop.get(c, "entry")) is .Some(all) { texts(all) } else { std.json.Value.Null }
+            check_same(c.encode(), levels, interop.get(c, "levels"))
+        }
+    }
+}
+
+test "a new prompt is told the same way" {
+    provide { std.sys.Host } {
+        for c in cases("prompts")? {
+            let change = if prompt_change(interop.str_in(c, "old"), interop.str_in(c, "next")) is .Some(s) { loose.text(s) } else { std.json.Value.Null }
+            check_same(c.encode(), change, interop.get(c, "change"))
+        }
+    }
+}
+
+test "history from elsewhere is the same" {
+    provide { std.sys.Host } {
+        for c in cases("replays")? {
+            let messages = interop.request_in("m", interop.get(c, "input"))?.messages
+            let repaired = repair_call_signatures(messages)
+            check_same("repaired", messages_json(repaired.messages), interop.get(c, "repaired"))
+            assert interop.get(c, "count").as_u64() == .Some(repaired.repaired)
+            assert interop.get(c, "unsigned").as_u64() == .Some(repaired.unsigned)
+            check_same("text", messages_json(as_text(messages)), interop.get(c, "text"))
+        }
+    }
+}
+
+test "MCP servers that the session doesn't allow" {
+    provide { std.sys.Host } {
+        for c in cases("servers")? {
+            let left = keep_mcp_servers(config_core.object_of(interop.get(c, "options")) ?? Map.new()) { name => name.is_none() || name == .Some("a") }
+            check_same(c.encode(), config_core.object_value(left), interop.get(c, "left"))
+        }
+    }
+}

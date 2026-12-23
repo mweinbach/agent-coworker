@@ -17,6 +17,7 @@ Workspace {
         "anthropic_messages",
         "openai_responses",
         "bedrock_converse",
+        "google_interactions",
         "model_http",
         "agent_program",
         "providers",

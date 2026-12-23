@@ -5227,6 +5227,9 @@ fn strip_google_native_tools(body: &Value) -> Option<Value> {
 }
 
 #[cfg(test)]
+mod blood_interop_tests;
+
+#[cfg(test)]
 mod native_web_search_tests {
     use serde_json::json;
 

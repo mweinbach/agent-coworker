@@ -1,0 +1,58 @@
+/// Finds out from Google how much a model can think.
+namespace providers
+
+/// What Google says about a model.
+@derive(Eq)
+pub enum GoogleThinking {
+    /// The thinking levels it takes. Empty if it takes none. For `inference.ModelNotes.efforts`, and good for
+    /// about a week.
+    Levels { levels: Vec<str> },
+    /// There is no such model, or not for this key. New models appear, so ask again after about an hour.
+    NoModel,
+    /// Google couldn't be asked, or its answer says nothing.
+    Unknown,
+}
+
+/// The most we read of what Google says about a model.
+priv const MOST_MODEL_BYTES: u64 = 16 * 1_024 * 1_024
+priv const MOST_PROBE_BYTES: u64 = 64 * 1_024
+
+/// Asks Google which thinking levels `model` takes. If its list of models doesn't say, this tries each level with
+/// a request for a single token, which costs the user next to nothing. Each request may take `timeout_ms`.
+pub fn probe_google(
+    spec: config_core.ProviderSpec, model: str, key: str, own_url: Option<str>, proxies: model_http.ProxySettings, timeout_ms: u64,
+) -> GoogleThinking
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let own_key = key.trim()
+    if own_key == "" || !http.is_valid_header(GOOGLE_KEY, own_key) || !google_interactions.can_probe(model) { return .Unknown }
+    let usual = spec.inference_base_url ?? ""
+    let ask = model_http.Ask { url: google_interactions.model_address(usual, own_url, model), headers_timeout_ms: std.num.max(timeout_ms, 1), proxies: proxies.clone() }
+    ask.headers.insert(GOOGLE_KEY.clone(), own_key.clone())
+    ask.headers.insert("Accept", "application/json")
+    let entry = model_http.fetch(ask, MOST_MODEL_BYTES) catch { inference.CallError { .. } => return .Unknown }
+    if entry.is_ok() {
+        let said = std.json.Value.parse(std.text.from_utf8_lossy(entry.body)) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if google_interactions.listed_levels(said) is .Some(levels) { return .Levels { levels } }
+    }
+    if entry.status == 404 { return .NoModel }
+    if entry.status is 401 | 403 | 429 || entry.status >= 500 { return .Unknown }
+
+    ask.method = .Post
+    ask.url = google_interactions.endpoint(usual, own_url)
+    ask.headers.insert("Content-Type", "application/json")
+    let taken: Vec<str> = []
+    // Every model that thinks takes `low` or says that it's the level that is wrong, so the others may not be
+    // needed.
+    for level in ["low", "minimal", "medium", "high", "xhigh"] {
+        ask.body = std.bytes.of_str(google_interactions.probe_body(model, level).encode())
+        let answer = model_http.fetch(ask, MOST_PROBE_BYTES) catch { inference.CallError { .. } => return .Unknown }
+        match google_interactions.probe_answer(answer.status, std.text.from_utf8_lossy(answer.body)) {
+            .Takes => taken.push(level.clone())
+            .Refuses => {}
+            .CannotThink => return .Levels { levels: [] }
+            .NoModel => return .NoModel
+            .Unclear => return .Unknown
+        }
+    }
+    .Levels { levels: [level.clone() for level in google_interactions.LEVELS if taken.contains(level)] }
+}

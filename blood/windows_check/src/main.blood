@@ -118,13 +118,14 @@ priv fn check_inference() needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks
     }
 }
 
-/// Reaches `anthropic_messages`, `bedrock_converse`, `chat_completions` and `model_http` too.
+/// Reaches every provider's format and `model_http` too.
 priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {
     let catalog = config_core.ModelsDevSnapshot.bundled() catch { wire.Invalid { .. } => return, std.json.Bad { .. } => return }
     let request = inference.StepRequest { model: "m", turn_id: "t" }
     provide { NoStream, model_http.SystemTls, model_http.KeptConnections } {
         let env = std.sys.Env.snapshot()
         reached(try providers.step(specs.of(.Lmstudio), request, catalog, model_http.ProxySettings.from_env(env), mut providers.AwsLogin.from_env("", env)))
+        let _ = providers.probe_google(specs.of(.Google), "m", "k", .None, model_http.ProxySettings.none(), 1_000)
     }
 }
 

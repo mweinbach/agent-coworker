@@ -15,7 +15,9 @@ fn failure_of(e: Stop, deadline: Deadline) -> inference.CallError {
 /// The error for an answer that isn't a stream of events. Providers write them as JSON, in a few shapes.
 fn answer_failure(status: u16, headers: Map<str, str>, body: str) -> inference.CallError {
     let text = body.trim()
-    let payload = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let answer = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    // Google puts it into a list.
+    let payload = answer.at(0) catch { NotFound { .. } => answer.clone() }
     let message = first_text(payload, [["error", "message"], ["error"], ["message"]]) ?? text.clone()
     let e = inference.CallError.http(status, if message == "" { "Provider HTTP ${status}" } else { "HTTP ${status}: ${message}" }, headers)
     // Anthropic's `error_code` says for example that a spending limit was reached.

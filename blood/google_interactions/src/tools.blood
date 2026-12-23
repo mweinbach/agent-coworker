@@ -1,0 +1,113 @@
+/// Our own tools, as Google takes them.
+namespace google_interactions
+
+fn function_tool(t: inference.ToolDefinition) -> std.json.Value {
+    loose.object([
+        ("type", loose.text("function")), ("name", loose.text(t.name)), ("description", loose.text(t.description)),
+        ("parameters", argument_schema(t.parameters)),
+    ])
+}
+
+priv fn argument_schema(schema: std.json.Value) -> std.json.Value {
+    let .Some(out) = config_core.object_of(simpler(chat_completions.plain_schema(schema))) else {
+        return loose.object([("type", loose.text("object")), ("properties", loose.object([]))])
+    }
+    if !out.contains("type") { out.insert("type", loose.text("object")) }
+    config_core.object_value(out)
+}
+
+/// The schema without what Gemini refuses in a tool: more than one type at once, `oneOf`, `const`, and `true`
+/// and `false` as schemas.
+priv fn simpler(schema: std.json.Value) -> std.json.Value {
+    if schema.is_array() { return loose.list([simpler(x) for x in loose.items_of(schema)]) }
+    if schema is .Bool { value } { return if value { loose.object([]) } else { loose.object([("not", loose.object([]))]) } }
+    let .Object { keys, values } = schema else { return schema.clone() }
+    let out: Map<str, std.json.Value> = Map.new()
+    let any: Vec<std.json.Value> = []
+    let types: Vec<str> = []
+    for i in 0..keys.len() {
+        let value = values[i].clone()
+        match keys[i] {
+            r"$defs" | "definitions" | "dependentSchemas" | "patternProperties" | "properties" if value.is_object() => {
+                // Its keys are names, and one may be called `const`.
+                let named: Map<str, std.json.Value> = Map.new()
+                for (name, x) in (config_core.object_of(value) ?? Map.new()).entries() { named.insert(name.clone(), simpler(x)) }
+                out.insert(keys[i].clone(), config_core.object_value(named))
+            }
+            "type" if value.is_array() => {
+                for x in loose.items_of(value) { if x.as_str() is .Some(t) { if !types.contains(t) { types.push(t) } } }
+                types.sort()
+            }
+            "oneOf" => for x in loose.items_of(value) { any.push(simpler(x)) }
+            "const" => out.insert("enum", loose.list([value]))
+            "enum" | "default" | "examples" | "required" => out.insert(keys[i].clone(), value)
+            "additionalProperties" | "not" if value.is_bool() => out.insert(keys[i].clone(), value)
+            _ => out.insert(keys[i].clone(), simpler(value))
+        }
+    }
+    if types.len() == 1 { out.insert("type", loose.text(types[0])) }
+    // All six types together allow anything, and so does no type.
+    if types.len() > 1 && types.len() < 6 {
+        for t in types { any.push(only_type(t, out)) }
+        for key in ["items", "properties", "required", "additionalProperties"] { let _ = out.shift_remove(key) }
+    }
+    if any.len() > 0 {
+        let all = loose.items_of(out.get_cloned("anyOf") ?? std.json.Value.Null)
+        for x in any { all.push(x.clone()) }
+        out.insert("anyOf", loose.list(all))
+    }
+    config_core.object_value(out)
+}
+
+/// A schema for the type `t` with the parts of `whole` that are about it.
+priv fn only_type(t: str, whole: Map<str, std.json.Value>) -> std.json.Value {
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("type", loose.text(t))
+    let parts: Vec<str> = match t {
+        "array" => ["items"]
+        "object" => ["properties", "required", "additionalProperties"]
+        _ => []
+    }
+    for key in parts { if whole.get_cloned(key) is .Some(x) { out.insert(key.clone(), x) } }
+    config_core.object_value(out)
+}
+
+priv fn tool_named(tools: [inference.ToolDefinition], name: str) -> Option<inference.ToolDefinition> {
+    for t in tools { if t.name == name { return .Some(t.clone()) } }
+    .None
+}
+
+priv fn is_same_tool(a: inference.ToolDefinition, b: inference.ToolDefinition) -> bool {
+    a.name == b.name && a.description == b.description && loose.same(a.parameters, b.parameters)
+}
+
+fn has_twice(tools: [inference.ToolDefinition]) -> bool {
+    let seen: Set<str> = Set.new()
+    for t in tools { if !seen.insert(t.name.clone()) { return true } }
+    false
+}
+
+/// Whether `now` has a tool that isn't in `before`, or not in the same form.
+fn has_new_tool(before: [inference.ToolDefinition], now: [inference.ToolDefinition]) -> bool {
+    for t in now {
+        let .Some(old) = tool_named(before, t.name) else { return true }
+        if !is_same_tool(old, t) { return true }
+    }
+    false
+}
+
+/// Whether both have the same tools, in any order.
+fn are_same_tools(a: [inference.ToolDefinition], b: [inference.ToolDefinition]) -> bool {
+    a.len() == b.len() && !has_twice(a) && !has_twice(b) && !has_new_tool(a, b)
+}
+
+/// The tools of `a` that `b` doesn't have in the same form, by name.
+fn missing_tools(a: [inference.ToolDefinition], b: [inference.ToolDefinition]) -> Vec<inference.ToolDefinition> {
+    let out: Vec<inference.ToolDefinition> = []
+    for t in a {
+        let same = if tool_named(b, t.name) is .Some(other) { is_same_tool(other, t) } else { false }
+        if !same { out.push(t.clone()) }
+    }
+    out.sort_by { x, y => x.name.cmp(y.name) }
+    out
+}

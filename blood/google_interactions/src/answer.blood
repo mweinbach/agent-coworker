@@ -1,0 +1,496 @@
+/// Reads the stream that answers a request.
+namespace google_interactions
+
+/// Where an answer keeps what Google's own summary of the conversation cost.
+priv const COMPACTION_USAGE_KEY: str = "googleCompactionUsage"
+
+/// Where a text keeps its notes, such as the sources it names.
+priv const NOTES_KEY: str = "annotations"
+
+@derive(Copy, Eq)
+priv enum StepKind {
+    Text,
+    Thought,
+    Call,
+    /// A tool that Google runs, and what came of it.
+    NativeCall,
+    NativeResult,
+    Compaction,
+    /// Something from the request that Google repeats.
+    Echo,
+}
+
+/// One step of the answer that the stream hasn't finished yet.
+priv struct OpenStep {
+    index: u64,
+    kind: StepKind,
+    /// For tools: what the app knows the call by, and the tool.
+    key: str = "",
+    name: str = "",
+    /// The text, or the summary of a thought.
+    text: str = "",
+    notes: Vec<std.json.Value> = [],
+    /// Pictures and the like that the model made.
+    media: Vec<(inference.MediaKind, inference.MediaSource)> = [],
+    /// The arguments that came as an object, and those that came as pieces of JSON.
+    args: Map<str, std.json.Value> = Map.new(),
+    json: str = "",
+    result: Option<std.json.Value> = .None,
+    is_error: bool = false,
+    signature: Option<str> = .None,
+    /// For compactions: the whole step, which goes back unchanged.
+    raw: Map<str, std.json.Value> = Map.new(),
+}
+
+priv struct DoneStep { index: u64, content: Vec<inference.ContentBlock> }
+
+/// A call of one of Google's own tools. Its result may name it by an id that came later.
+priv struct NativeCall { id: str, index: u64, key: str, name: str }
+
+/// A call whose arguments aren't JSON.
+priv struct CutCall { key: str, name: str }
+
+/// Reads one answer. See `inference.AnswerReader`.
+pub struct AnswerReader {
+    priv model: str,
+    priv open: Vec<OpenStep> = [],
+    priv done: Vec<DoneStep> = [],
+    priv native_calls: Vec<NativeCall> = [],
+    priv cut_calls: Vec<CutCall> = [],
+    priv interaction_id: Option<str> = .None,
+    priv usage: protocol.TurnUsage = protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    priv compaction_usage: Option<std.json.Value> = .None,
+    priv stop: inference.StopReason = .Stop,
+    /// The status that says that there won't be an answer.
+    priv failed: Option<str> = .None,
+    priv is_whole: bool = false,
+}
+
+pub fn AnswerReader.new(model: str) -> AnswerReader { AnswerReader { model: model.clone() } }
+
+pub impl inference.AnswerReader for AnswerReader {
+    fn add(mut r: AnswerReader, data: str, mut out: Vec<inference.StreamEvent>) -> bool fails { inference.CallError } {
+        let trimmed = data.trim()
+        if trimmed == "" || trimmed == "[DONE]" { return false }
+        let event = std.json.Value.parse(trimmed) catch { bad => fail unreadable(bad.format()) }
+        let .Some(kind) = loose.text_at(event, "event_type") else { fail unreadable("it has no event_type") }
+        let interaction = loose.value_at(event, "interaction") ?? std.json.Value.Null
+        if config_core.either(loose.text_at(interaction, "id"), loose.text_at(event, "interaction_id")) is .Some(id) { r.interaction_id = .Some(id) }
+        let index = loose.count_at(event, "index") ?? 0
+        match kind {
+            "interaction.status_update" => {
+                let status = loose.string_at(event, "status") ?? ""
+                // An event that says why may still come.
+                if status is "failed" | "cancelled" { r.failed = .Some(status) }
+            }
+            "interaction.completed" => {
+                r.end_answer(loose.string_at(interaction, "status") ?? "", interaction, mut out)?
+                return true
+            }
+            "error" => fail error_in(loose.value_at(event, "error") ?? std.json.Value.Null)
+            "step.start" => if loose.value_at(event, "step") is .Some(step) { r.start_step(index, step, mut out)? }
+            "step.delta" => if loose.value_at(event, "delta") is .Some(more) { r.add_piece(index, more, mut out)? }
+            "step.stop" => r.end_step(index, mut out)
+            _ => {}
+        }
+        false
+    }
+
+    fn finish(mut r: AnswerReader, id: str, created_at: str, mut _out: Vec<inference.StreamEvent>) -> inference.StepResult fails { inference.CallError } {
+        if r.failed is .Some(status) { fail ended(status) }
+        if !r.is_whole { fail inference.CallError.network("Google Interactions stream ended before interaction completion.") }
+        r.done.sort_by { a, b => a.index.cmp(b.index) }
+        let content: Vec<inference.ContentBlock> = []
+        for d in r.done { for b in d.content { content.push(b.clone()) } }
+        let meta = r.meta(.None)
+        if r.compaction_usage is .Some(x) { meta.extra.insert(COMPACTION_USAGE_KEY.clone(), x.clone()) }
+        inference.StepResult {
+            message: inference.Message {
+                id: r.interaction_id.clone() ?? id.clone(), role: .Assistant, content, provider: .Some("google"), api: .Some(API.clone()),
+                model: .Some(r.model.clone()), stop_reason: .Some(r.stop), provider_meta: meta, created_at: created_at.clone(),
+            },
+            usage: r.usage.clone(),
+        }
+    }
+}
+
+priv fn unreadable(why: str) -> inference.CallError { inference.CallError { message: "Malformed Google Interactions SSE event: ${why}" } }
+
+priv fn ended(status: str) -> inference.CallError {
+    if status == "cancelled" { return inference.CallError { message: "Google Interactions request was aborted (cancelled).", kind: .Aborted, code: .Some("ABORT_ERR") } }
+    inference.CallError { message: "Google Interactions request ended with status \"${config_core.non_empty(status) ?? "unknown"}\"." }
+}
+
+/// An error in Google's own words.
+priv fn error_in(v: std.json.Value) -> inference.CallError {
+    let raw = loose.value_at(v, "code") ?? std.json.Value.Null
+    let code = raw.as_str() ?? if raw.as_i64() is .Some(n) { "${n}" } else { "" }
+    inference.CallError.in_stream(code, loose.text_at(v, "message") ?? config_core.non_empty(code) ?? "Google Interactions API error")
+}
+
+/// What every piece of the answer says about where it's from.
+priv fn AnswerReader.meta(r: AnswerReader, signature: Option<str>) -> inference.ProviderMeta {
+    inference.ProviderMeta { google_interaction_id: r.interaction_id.clone(), google_thought_signature: signature.clone() }
+}
+
+priv fn AnswerReader.find(r: AnswerReader, index: u64) -> Option<u64> {
+    for i in 0..r.open.len() { if r.open[i].index == index { return .Some(i) } }
+    .None
+}
+
+priv fn AnswerReader.start_step(mut r: AnswerReader, index: u64, step: std.json.Value, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    let kind = loose.string_at(step, "type") ?? ""
+    let new = OpenStep { index, kind: .Echo, signature: loose.string_at(step, "signature") }
+    match kind {
+        "model_output" => {
+            new.kind = .Text
+            for part in loose.items_of(loose.value_at(step, "content") ?? std.json.Value.Null) {
+                new.text.push(loose.string_at(part, "text") ?? "")
+                for n in notes_in(part) { new.notes.push(n.clone()) }
+                if media_in(part) is .Some(m) { new.media.push(m) }
+            }
+        }
+        "thought" => {
+            new.kind = .Thought
+            for part in loose.items_of(loose.value_at(step, "summary") ?? std.json.Value.Null) { new.text.push(loose.string_at(part, "text") ?? "") }
+        }
+        "function_call" => {
+            new.kind = .Call
+            new.key = loose.string_at(step, "id") ?? "gcall_${index}"
+            new.name = loose.string_at(step, "name") ?? "tool"
+            new.args = config_core.section(config_core.object_of(step) ?? Map.new(), "arguments") ?? Map.new()
+        }
+        "compaction" => {
+            new.kind = .Compaction
+            new.raw = config_core.object_of(step) ?? Map.new()
+        }
+        "user_input" | "function_result" => {}
+        "code_execution_call" | "code_execution_result" => fail no_code_execution()
+        _ => {
+            if kind == RULES_STEP { new.kind = .Echo } else {
+                // We have no use for steps we don't know.
+                let .Some(name) = native_name(kind) else { return }
+                new.name = name
+                new.result = loose.member(step, "result")
+                new.is_error = loose.value_at(step, "is_error") is .Some(std.json.Value.Bool { value: true })
+                if kind.ends_with("_call") {
+                    new.kind = .NativeCall
+                    new.key = loose.string_at(step, "id") ?? "native_${index}"
+                    new.args = native_arguments(step)
+                    r.native_calls.push(NativeCall { id: new.key.clone(), index, key: new.key.clone(), name: new.name.clone() })
+                } else {
+                    new.kind = .NativeResult
+                    new.key = loose.string_at(step, "call_id") ?? "native_${index}"
+                    r.name_result(mut new)
+                }
+            }
+        }
+    }
+    r.open_step(new, mut out)
+}
+
+/// Keeps the step open and says that it began.
+priv fn AnswerReader.open_step(mut r: AnswerReader, step: OpenStep, mut out: Vec<inference.StreamEvent>) {
+    match step.kind {
+        .Text => {
+            out.push(.TextStart { block_index: step.index })
+            if step.text != "" { out.push(.TextDelta { block_index: step.index, delta: step.text.clone() }) }
+        }
+        .Thought => {
+            out.push(.ThinkingStart { stream_id: "thought_${step.index}", mode: .Summary })
+            if step.text != "" { out.push(.ThinkingDelta { stream_id: "thought_${step.index}", mode: .Summary, delta: step.text.clone() }) }
+        }
+        .Call | .NativeCall => out.push(.ToolCallStart { key: step.key.clone(), name: step.name.clone(), initial_args: if step.args.len() > 0 { .Some(step.args.clone()) } else { .None } })
+        _ => {}
+    }
+    r.open = r.open.filter { o => o.index != step.index }
+    r.open.push(step.clone())
+}
+
+/// Gives a result the first id and the name of its call.
+priv fn AnswerReader.name_result(r: AnswerReader, mut step: OpenStep) {
+    for c in r.native_calls {
+        if c.id == step.key {
+            step.key = c.key.clone()
+            step.name = c.name.clone()
+            return
+        }
+    }
+}
+
+priv fn native_arguments(step: std.json.Value) -> Map<str, std.json.Value> {
+    let args = config_core.section(config_core.object_of(step) ?? Map.new(), "arguments") ?? Map.new()
+    for key in BESIDE_ARGUMENTS { if word_at(step, key) is .Some(s) { args.insert(key.clone(), loose.text(s)) } }
+    args
+}
+
+priv fn notes_in(v: std.json.Value) -> Vec<std.json.Value> { loose.items_of(loose.value_at(v, "annotations") ?? std.json.Value.Null) }
+
+/// The picture, sound, film or document in `v`, if it's one.
+priv fn media_in(v: std.json.Value) -> Option<(inference.MediaKind, inference.MediaSource)> {
+    let kind: inference.MediaKind = match loose.string_at(v, "type") ?? "" {
+        "image" => .Image
+        "audio" => .Audio
+        "video" => .Video
+        "document" => .Document
+        _ => return .None
+    }
+    let mime_type = loose.string_at(v, "mime_type") ?? "application/octet-stream"
+    if loose.string_at(v, "data") is .Some(data) { return .Some((kind, .Base64 { mime_type, data })) }
+    let .Some(url) = loose.string_at(v, "uri") else { return .None }
+    .Some((kind, .Url { url, mime_type: .Some(mime_type) }))
+}
+
+/// More of a step. Its beginning may be missing.
+priv fn AnswerReader.add_piece(mut r: AnswerReader, index: u64, piece: std.json.Value, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    let kind = loose.string_at(piece, "type") ?? ""
+    let found = r.find(index)
+    let i = if found is .Some(at) { at } else {
+        let begins = match kind {
+            "text" | "text_annotation" | "text_annotation_delta" => "model_output"
+            "image" | "audio" | "video" | "document" => if media_in(piece).is_some() { "model_output" } else { return }
+            "thought_summary" | "thought_signature" => "thought"
+            "compaction_signature" => "compaction"
+            _ => kind
+        }
+        // These come whole, so they are a step of their own.
+        let is_step = begins == kind
+        r.start_step(index, if is_step { piece.clone() } else { loose.object([("type", loose.text(begins))]) }, mut out)?
+        if is_step || r.find(index).is_none() { return }
+        r.open.len() - 1
+    }
+    let step = r.open[i].clone()
+    let chunk = loose.string_at(piece, "text") ?? ""
+    let signature = word_at(piece, "signature")
+    match (step.kind, kind) {
+        (.Text, "text") => {
+            if chunk != "" {
+                step.text.push(chunk)
+                out.push(.TextDelta { block_index: index, delta: chunk })
+            }
+            for n in notes_in(piece) { step.notes.push(n.clone()) }
+        }
+        (.Text, "text_annotation") | (.Text, "text_annotation_delta") => for n in notes_in(piece) { step.notes.push(n.clone()) }
+        (.Text, "image") | (.Text, "audio") | (.Text, "video") | (.Text, "document") => if media_in(piece) is .Some(m) { step.media.push(m) }
+        (.Thought, "thought_summary") => {
+            let more = loose.string_at(loose.value_at(piece, "content") ?? std.json.Value.Null, "text") ?? chunk
+            if more != "" {
+                step.text.push(more)
+                out.push(.ThinkingDelta { stream_id: "thought_${index}", mode: .Summary, delta: more })
+            }
+        }
+        (.Thought, "thought_signature") | (.Compaction, "compaction_signature") => if signature.is_some() { step.signature = signature }
+        (.Call, "arguments_delta") | (.NativeCall, "arguments_delta") => if loose.string_at(piece, "arguments") is .Some(more) {
+            step.json.push(more)
+            out.push(.ToolCallDelta { key: step.key.clone(), name: step.name.clone(), delta: more })
+        }
+        (.Call, "function_call") => {
+            if word_at(piece, "name") is .Some(name) { step.name = name }
+            step.take_arguments(piece, signature, mut out)
+        }
+        (.NativeCall, _) => if native_name(kind).is_some() && kind.ends_with("_call") {
+            for (key, value) in native_arguments(piece).entries() { step.args.insert(key.clone(), value.clone()) }
+            if word_at(piece, "id") is .Some(id) && id != step.key { r.native_calls.push(NativeCall { id, index, key: step.key.clone(), name: step.name.clone() }) }
+            step.take_arguments(piece, signature, mut out)
+        }
+        (.NativeResult, _) => if native_name(kind).is_some() && kind.ends_with("_result") {
+            if word_at(piece, "call_id") is .Some(id) {
+                step.key = id
+                r.name_result(mut step)
+            }
+            if loose.member(piece, "result") is .Some(x) { step.result = .Some(x) }
+            step.is_error = loose.value_at(piece, "is_error") is .Some(std.json.Value.Bool { value: true })
+            if signature.is_some() { step.signature = signature }
+        }
+        _ => {}
+    }
+    r.open[i] = step
+}
+
+/// The arguments in a later piece of a call, which come as an object.
+priv fn OpenStep.take_arguments(mut s: OpenStep, piece: std.json.Value, signature: Option<str>, mut out: Vec<inference.StreamEvent>) {
+    if signature.is_some() { s.signature = signature.clone() }
+    let .Some(args) = config_core.section(config_core.object_of(piece) ?? Map.new(), "arguments") else { return }
+    for (key, value) in args.entries() { s.args.insert(key.clone(), value.clone()) }
+    out.push(.ToolCallDelta { key: s.key.clone(), name: s.name.clone(), delta: config_core.object_value(args).encode() })
+}
+
+priv fn AnswerReader.end_step(mut r: AnswerReader, index: u64, mut out: Vec<inference.StreamEvent>) {
+    let .Some(i) = r.find(index) else { return }
+    let step = r.open[i].clone()
+    r.open = r.open.filter { o => o.index != index }
+    let meta = r.meta(step.signature)
+    let content: Vec<inference.ContentBlock> = []
+    match step.kind {
+        .Text => {
+            meta.google_thought_signature = .None
+            let citations = inference.citations_in(loose.list(step.notes))
+            let annotations: Vec<Map<str, std.json.Value>> = []
+            for n in step.notes { if config_core.object_of(n) is .Some(o) { annotations.push(o) } }
+            out.push(.TextEnd { block_index: index, text: step.text.clone(), citations: citations.clone(), annotations })
+            let text_meta = meta.clone()
+            if step.notes.len() > 0 { text_meta.extra.insert(NOTES_KEY.clone(), loose.list(step.notes)) }
+            if step.text != "" || step.media.len() == 0 { content.push(.Text { text: step.text.clone(), citations, provider_meta: text_meta }) }
+            for (kind, source) in step.media {
+                if kind is .Image { show_image(index, source, mut out) }
+                content.push(.Media { kind, source: source.clone(), provider_meta: meta.clone() })
+            }
+        }
+        .Thought => {
+            out.push(.ThinkingEnd { stream_id: "thought_${index}", mode: .Summary, text: step.text.clone(), signature: step.signature.clone() })
+            content.push(.Thinking { text: step.text.clone(), summary: if step.text == "" { .None } else { .Some(step.text.clone()) }, signature: step.signature.clone(), provider_meta: meta })
+        }
+        .Call => {
+            let args = step.args.clone()
+            if step.json != "" {
+                let more = try std.json.Value.parse(step.json)
+                let .Some(late) = config_core.object_of(more.ok() ?? std.json.Value.Null) else {
+                    // Whether that is an error depends on why the model stopped.
+                    r.cut_calls.push(CutCall { key: step.key.clone(), name: step.name.clone() })
+                    return
+                }
+                for (key, value) in late.entries() { args.insert(key.clone(), value.clone()) }
+            }
+            out.push(.ToolCallEnd { key: step.key.clone(), name: step.name.clone(), arguments: .Some(args.clone()) })
+            content.push(.ToolCall { id: step.key.clone(), name: step.name.clone(), arguments: args, provider_meta: meta })
+        }
+        .NativeCall => {
+            let args = step.native_arguments()
+            out.push(.ToolCallEnd { key: step.key.clone(), name: step.name.clone(), arguments: .Some(args.clone()) })
+            content.push(.ProviderNativeTool { id: step.key.clone(), name: step.name.clone(), role: .Call, arguments: args, provider_meta: meta })
+        }
+        .NativeResult => {
+            let result = shown_result(step.name, step.key, r.arguments_of(step.key), step.result, step.is_error)
+            out.push(.ToolResult { key: step.key.clone(), name: step.name.clone(), result, is_error: step.is_error })
+            content.push(.ProviderNativeTool {
+                id: step.key.clone(), name: step.name.clone(), role: .Result, result: step.result.clone(), is_error: step.is_error,
+                citations: inference.citations_in(step.result.clone() ?? std.json.Value.Null), provider_meta: meta,
+            })
+        }
+        .Compaction => {
+            let raw = step.raw.clone()
+            if step.signature is .Some(s) { raw.insert("signature", loose.text(s)) }
+            // Without a signature Google wouldn't take it back.
+            if is_compaction(config_core.object_value(raw)) { content.push(r.compaction(config_core.object_value(raw))) }
+        }
+        .Echo => {}
+    }
+    if content.len() > 0 { r.done.push(DoneStep { index, content }) }
+}
+
+/// The arguments of a native call so far.
+priv fn OpenStep.native_arguments(s: OpenStep) -> Map<str, std.json.Value> {
+    let args = s.args.clone()
+    for (key, value) in inference.partial_object(s.json).entries() { args.insert(key.clone(), value.clone()) }
+    args
+}
+
+/// Shows a picture that the model made, as Markdown.
+priv fn show_image(index: u64, source: inference.MediaSource, mut out: Vec<inference.StreamEvent>) {
+    let address = match source {
+        .Base64 { mime_type, data } => "data:${mime_type};base64,${data}"
+        .Url { url, .. } => url.clone()
+        .FileRef { .. } => return
+    }
+    let text = "\n\n![Generated image](${address})\n\n"
+    out.push(.TextStart { block_index: index })
+    out.push(.TextDelta { block_index: index, delta: text.clone() })
+    out.push(.TextEnd { block_index: index, text })
+}
+
+/// What Google called its own tool with.
+priv fn AnswerReader.arguments_of(r: AnswerReader, key: str) -> Map<str, std.json.Value> {
+    for c in r.native_calls {
+        if c.key != key { continue }
+        for o in r.open { if o.index == c.index { return o.native_arguments() } }
+        for d in r.done { if d.index == c.index { for b in d.content { if b is .ProviderNativeTool { arguments, .. } { return arguments.clone() } } } }
+    }
+    Map.new()
+}
+
+/// Google's own summary of the conversation so far. The user doesn't see it.
+priv fn AnswerReader.compaction(r: AnswerReader, step: std.json.Value) -> inference.ContentBlock {
+    let meta = r.meta(.None)
+    meta.extra.insert(COMPACTION_KEY.clone(), step.clone())
+    .Thinking { text: "", redacted: true, provider_meta: meta }
+}
+
+/// The last event. At the limit for tokens the answer counts as far as it came, but not a call that was cut.
+priv fn AnswerReader.end_answer(mut r: AnswerReader, status: str, interaction: std.json.Value, mut out: Vec<inference.StreamEvent>) fails { inference.CallError } {
+    // `requires_continuation` is the end of what Google writes in one go. We don't ask for the rest.
+    if status == "failed" {
+        let errors = loose.items_of(loose.value_at(interaction, "errors") ?? std.json.Value.Null)
+        if errors.len() > 0 { fail error_in(errors[0]) }
+    }
+    if r.failed is .Some(s) { fail ended(s) }
+    let is_cut = status is "incomplete" | "budget_exceeded" | "max_tokens" | "requires_continuation"
+    if !is_cut && !(status is "completed" | "requires_action") { fail ended(status) }
+    if r.open.len() > 0 { fail inference.CallError.network("Google Interactions stream ended with unfinished content.") }
+    r.take_usage(loose.value_at(interaction, "usage") ?? std.json.Value.Null)
+    r.take_compaction(loose.items_of(loose.value_at(interaction, "steps") ?? std.json.Value.Null))
+
+    let (calls, native_calls) = (false, false)
+    for d in r.done {
+        for b in d.content {
+            if b is .ToolCall { .. } { calls = true }
+            if b is .ProviderNativeTool { role: .Call, .. } { native_calls = true }
+        }
+    }
+    for c in r.cut_calls {
+        if !is_cut { fail inference.CallError { message: "Invalid JSON arguments for Google tool call \"${c.name}\"." } }
+        out.push(.ToolResult { key: c.key.clone(), name: c.name.clone(), result: loose.object([("error", loose.text("Tool call arguments were truncated at max_tokens."))]), is_error: true })
+    }
+    if status == "requires_action" && !calls && !native_calls { fail inference.CallError { message: "Google Interactions requires_action response has no completed tool calls." } }
+    if calls && r.cut_calls.len() == 0 { r.stop = .ToolUse } else if is_cut { r.stop = .Length }
+    r.is_whole = true
+}
+
+/// The summary of the conversation, which may only be in the last event or be longer there.
+priv fn AnswerReader.take_compaction(mut r: AnswerReader, steps: Vec<std.json.Value>) {
+    for i in 0..steps.len() {
+        if !is_compaction(steps[i]) { continue }
+        let whole = r.compaction(steps[i])
+        let (is_known, is_free) = (false, true)
+        for k in 0..r.done.len() {
+            if r.done[k].index == i { is_free = false }
+            for b in r.done[k].content { if b is .Thinking { redacted: true, .. } { is_known = true } }
+        }
+        if !is_free && is_known {
+            for k in 0..r.done.len() { if r.done[k].index == i && r.done[k].content[0] is .Thinking { redacted: true, .. } { r.done[k].content = [whole.clone()] } }
+        } else if is_free && !is_known { r.done.push(DoneStep { index: i, content: [whole] }) }
+    }
+}
+
+priv fn count_of(v: std.json.Value, name: str) -> Option<u64> {
+    let x = loose.value_at(v, name) ?? std.json.Value.Null
+    if x.as_u64() is .Some(n) { return .Some(n) }
+    // Google writes 64-bit numbers as strings in some places.
+    try { .Some(std.num.parse_u64((x.as_str() ?? "").trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn AnswerReader.take_usage(mut r: AnswerReader, u: std.json.Value) {
+    if !u.is_object() { return }
+    // Google counts what tools and thoughts used apart from the rest, and so what its own summary cost.
+    let summary = loose.value_at(u, "compaction_usage_metadata") ?? std.json.Value.Null
+    let thoughts = count_of(u, "total_thought_tokens")
+    let input = (count_of(u, "total_input_tokens") ?? 0).saturating_add(count_of(u, "total_tool_use_tokens") ?? 0)
+    let output = (count_of(u, "total_output_tokens") ?? 0).saturating_add(thoughts ?? 0)
+    let (more_input, more_output) = (count_of(summary, "input_token_count") ?? 0, count_of(summary, "output_token_count") ?? 0)
+    r.usage = protocol.TurnUsage {
+        prompt_tokens: input.saturating_add(more_input), completion_tokens: output.saturating_add(more_output),
+        total_tokens: (count_of(u, "total_tokens") ?? input.saturating_add(output)).saturating_add(more_input).saturating_add(more_output),
+        cached_prompt_tokens: unless_zero(count_of(u, "total_cached_tokens")), cache_write_prompt_tokens: unless_zero(count_of(u, "total_cache_write_tokens")),
+        reasoning_output_tokens: thoughts,
+    }
+    let cost: Map<str, std.json.Value> = Map.new()
+    for (key, name) in [
+        ("inputTokenCount", "input_token_count"), ("outputTokenCount", "output_token_count"), ("precompactionTokenCount", "precompaction_token_count"),
+        ("postcompactionTokenCount", "postcompaction_token_count"), ("precompactionStepCount", "precompaction_step_count"),
+    ] { if count_of(summary, name) is .Some(n) { cost.insert(key.clone(), std.json.Value.from_u64(n)) } }
+    if cost.len() == 0 { return }
+    // These two are always there.
+    for key in ["inputTokenCount", "outputTokenCount"] { if !cost.contains(key) { cost.insert(key.clone(), std.json.Value.from_u64(0)) } }
+    r.compaction_usage = .Some(config_core.object_value(cost))
+}
+
+priv fn unless_zero(n: Option<u64>) -> Option<u64> { if n == .Some(0) { .None } else { n } }

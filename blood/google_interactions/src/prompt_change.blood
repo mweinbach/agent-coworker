@@ -1,0 +1,125 @@
+/// What to tell a model when the system prompt changes in the middle of a conversation. It keeps the first one
+/// and all changes since, so each change has to say what it adds, replaces and takes away.
+namespace google_interactions
+
+/// A part of a prompt with its heading, or what comes before the first one.
+@derive(Eq)
+priv struct Section {
+    heading: str = "",
+    /// How many sections before it have the same heading.
+    nth: u64 = 0,
+    /// With the heading, and without space at the end.
+    text: str = "",
+}
+
+/// How `next` differs from `old`, for the model. None if it doesn't.
+fn prompt_change(old: str, next: str) -> Option<str> {
+    let (before, after) = (old.trim(), next.trim())
+    if before == after { return .None }
+    if before == "" { return .Some(after) }
+    if after == "" { return .Some("System instruction update: All earlier system instructions have been cleared and no longer apply. Ignore them going forward.") }
+    let all = "System instruction update: Replace the earlier system instructions with the following (ignore any earlier system instructions that were removed or conflict with this):\n\n${after}"
+
+    let (old_sections, sections) = (sections_of(old), sections_of(next))
+    let have_same = false
+    for s in sections { if old_sections.contains(s) { have_same = true } }
+    if has_heading(old_sections) && has_heading(sections) && have_same {
+        let changes = section_changes(old_sections, sections)
+        // Only the order is new, or not even that.
+        if changes.len() == 0 { return if old_sections == sections { .None } else { .Some(all) } }
+        let some = "System instruction update: The active system instructions have changed. Apply the updates below on top of the earlier system instructions; unchanged sections remain in effect, and any conflicting earlier instructions are superseded.\n\n${std.text.join(changes, "\n\n")}"
+        return .Some(if some.len() < all.len() { some } else { all })
+    }
+
+    let kept = std.text.trim_end(old)
+    let whole = std.text.trim_end(next)
+    if whole.starts_with("${kept}\n") || whole.starts_with("${kept}\r\n") {
+        return .Some("System instruction update: Additional system instructions (all earlier system instructions remain in effect unless superseded below):\n\n${whole[kept.len()..whole.len()].trim()}")
+    }
+    .Some(all)
+}
+
+priv fn section_changes(old: Vec<Section>, now: Vec<Section>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in old { if same_place(now, s) is .None { out.push("Removed section (ignore the earlier ${label(s)}; it no longer applies).") } }
+    for s in now {
+        match same_place(old, s) {
+            .None => out.push("Added section:\n${s.text}")
+            .Some(before) => if before.text != s.text { out.push("Updated section (replaces the earlier ${label(s)}):\n${s.text}") }
+        }
+    }
+    out
+}
+
+priv fn same_place(all: Vec<Section>, s: Section) -> Option<Section> {
+    for x in all { if x.heading == s.heading && x.nth == s.nth { return .Some(x.clone()) } }
+    .None
+}
+
+priv fn label(s: Section) -> str {
+    if s.heading == "" { return "introductory text before the first heading" }
+    if s.nth == 0 { "`${s.heading}`" } else { "`${s.heading}` (occurrence ${s.nth + 1})" }
+}
+
+priv fn has_heading(all: Vec<Section>) -> bool {
+    for s in all { if s.heading != "" { return true } }
+    false
+}
+
+/// `prompt` cut at its headings of the first two levels.
+priv fn sections_of(prompt: str) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let open = Section {}
+    let fence: Option<Fence> = .None
+    for line in prompt.lines() {
+        let was_code = fence.is_some()
+        fence = after_line(fence, line)
+        if !was_code && fence.is_none() {
+            if heading_in(line) is .Some(heading) {
+                close_section(mut out, open)
+                open = Section { heading }
+            }
+        }
+        open.text.push(line)
+        open.text.push("\n")
+    }
+    close_section(mut out, open)
+    out
+}
+
+priv fn close_section(mut out: Vec<Section>, s: Section) {
+    let done = s.clone()
+    done.text = std.text.trim_end(s.text)
+    if done.heading == "" && done.text.trim() == "" { return }
+    for x in out { if x.heading == done.heading { done.nth += 1 } }
+    out.push(done)
+}
+
+/// `line` without up to three spaces before it. More would make it code.
+priv fn unindented(line: str) -> Option<str> {
+    for n in 0..4u64 { if n >= line.len() || line.byte(n) != ' ' { return .Some(line[n..line.len()].clone()) } }
+    .None
+}
+
+priv fn heading_in(line: str) -> Option<str> {
+    let .Some(s) = unindented(line) else { return .None }
+    let name = if s.starts_with("# ") { s[2..s.len()].trim() } else if s.starts_with("## ") { s[3..s.len()].trim() } else { "" }
+    if name.replace("#", "").trim() == "" { .None } else { .Some(std.text.trim_end(s)) }
+}
+
+/// The line that began a block of code. Until its end nothing in it is a heading.
+@derive(Copy)
+priv struct Fence { mark: u8, len: u64 }
+
+priv fn after_line(open: Option<Fence>, line: str) -> Option<Fence> {
+    let .Some(s) = unindented(line) else { return open }
+    if !(s.starts_with("```") || s.starts_with("~~~")) { return open }
+    let mark = s.byte(0)
+    let len: u64 = 0
+    while len < s.len() && s.byte(len) == mark { len += 1 }
+    let rest = s[len..s.len()].clone()
+    match open {
+        .Some(o) => if o.mark == mark && len >= o.len && rest.trim() == "" { .None } else { open }
+        .None => if mark == '`' && rest.contains("`") { .None } else { .Some(Fence { mark, len }) }
+    }
+}

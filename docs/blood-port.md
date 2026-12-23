@@ -158,9 +158,9 @@ Reach TLS only through the `Tls` service of `blood/model_http`. Its layer `Syste
 
 Don't use Blood's HTTP clients for requests to providers. `http.HttpStream` closes the connection after each answer, `http.ClientFetch` and the HTTP/2 socket call Blood's TLS directly, and none of them knows IPv6 or proxies. `blood/model_http` uses only their parts that read and write HTTP.
 
-Started. OpenAI is ported, and so are Amazon Bedrock, Anthropic with an API key and the nine providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
+Started. OpenAI is ported, and so are Google, Amazon Bedrock, Anthropic with an API key and the nine providers that speak OpenAI's Chat Completions: Together, Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten.
 
-- `blood/chat_completions`, `blood/openai_responses`, `blood/anthropic_messages` and `blood/bedrock_converse` make the requests and read the answers, without the network. They give the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
+- `blood/chat_completions`, `blood/openai_responses`, `blood/anthropic_messages`, `blood/bedrock_converse` and `blood/google_interactions` make the requests and read the answers, without the network. They give the same requests, events and messages as Rust for the sample inputs and answers in `crates/cowork-providers/tests/fixtures/interop`.
 - `blood/model_http` sends them. It dials IPv4 and IPv6, follows `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` through `http://` proxies, and says so when a proxy is of another kind. All steps share their connections, which stay open for 90 seconds as in Rust. A program provides `std.os.Libc`, `AppleTlsSys`, `SystemTls` and `KeptConnections` once, in `main`.
 - `blood/providers` joins them with the retries from step 5. [`live_turn`](../blood/README.md#try-a-provider-for-real) runs a turn with it.
 
@@ -168,13 +168,15 @@ Blood doesn't take a Claude subscription's token (`sk-ant-oat…`), and Rust doe
 
 For Bedrock, `providers` also does what `aws_auth` asks for when it looks for credentials. Its caller keeps one `AwsLogin` for the whole program and calls `wipe` at the end. Tests that could reach AWS by mistake use `no_internet()`.
 
+Google's answers tell which thinking levels a model takes and what else it refuses. A step gets what is known as `StepRequest.notes` and gives back `StepResult.notes`. The caller has to keep one `inference.ModelNotes` for each address and model. `providers.probe_google` asks Google for the levels. Model discovery will call it and store the notes: levels for about a week, and "no such model" for about an hour, as in Rust.
+
 With OpenAI, a step sends only what is new since the last answer, as in Rust. If the server doesn't have that answer, the step sends the whole conversation.
 
 What we've seen work for real:
 
 - Whole turns with a tool call against a local `llama-server`, in all three formats. With Chat Completions and Anthropic's format we also saw the second request go over the connection of the first.
 - An answer of 5,600 pieces over 42 seconds, from the same server.
-- Over HTTPS, only errors: from OpenAI, Anthropic, Together, Fireworks, NVIDIA and OpenCode Zen, for requests with a wrong key or none.
+- Over HTTPS, only errors: from OpenAI, Anthropic, Google, Together, Fireworks, NVIDIA and OpenCode Zen, for requests with a wrong key or none.
 - With Bedrock, only a refused request with a made-up key. No AWS login has been tried for real.
 
 **No provider has completed a turn with its own service yet**, because that needs a key for each. So going on from an answer that OpenAI kept has only run against our own test server: `llama-server` keeps none.
@@ -185,7 +187,7 @@ Known gaps in `model_http`:
 - Looking up a host name can't be cancelled, except by Apple's TLS.
 - Nobody has run the keepalive settings on Windows or Linux. They compile, and the tests check them on macOS.
 
-Still to do: the other providers (Google, Codex, the Claude SDK and Antigravity), model discovery and sign-in.
+Still to do: the other providers (Codex, the Claude SDK and Antigravity), model discovery and sign-in.
 
 Port one provider and run it for real before the other fifteen.
 

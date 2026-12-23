@@ -1,0 +1,133 @@
+/// Going on from an answer that Google kept, so that only what is new has to be sent.
+namespace google_interactions
+
+/// What Google has of a conversation.
+@derive(Eq)
+pub struct Kept {
+    /// The last answer, which stands for everything before it too.
+    pub interaction_id: str,
+    /// How many of the request's messages that is.
+    pub messages: u64,
+    /// The prompt and our tools as the conversation began. Every request repeats them, or Google's cache is lost.
+    pub system_prompt: str,
+    pub tools: Vec<inference.ToolDefinition>,
+    /// Google refused its own tools before.
+    pub without_native_tools: bool = false,
+    /// What the model still has to be told about the prompt and the tools.
+    pub change: Option<Change> = .None,
+    /// Whether the prompt or the tools aren't what they were at the beginning.
+    pub has_changed: bool = false,
+    /// Whether the last thing Google has is something the model said. Only then can rules come next.
+    pub ends_with_answer: bool,
+}
+
+/// New rules and tools in the middle of a conversation.
+@derive(Eq)
+pub struct Change {
+    pub texts: Vec<str> = [],
+    /// The names of the tools that are gone.
+    pub removed: Vec<str> = [],
+    /// A tool that isn't the same any more is in both lists. Google takes the removed ones first.
+    pub added: Vec<inference.ToolDefinition> = [],
+}
+
+fn Change.is_empty(c: Change) -> bool { c.texts.len() == 0 && c.removed.len() == 0 && c.added.len() == 0 }
+
+fn Change.step(c: Change) -> std.json.Value {
+    let o: Map<str, std.json.Value> = Map.new()
+    o.insert("type", loose.text(RULES_STEP))
+    if c.texts.len() > 0 { o.insert("content", loose.list([loose.object([("type", loose.text("text")), ("text", loose.text(s))]) for s in c.texts])) }
+    if c.removed.len() > 0 { o.insert("removed_tools", loose.list([loose.object([("type", loose.text("function")), ("name", loose.text(name))]) for name in c.removed])) }
+    if c.added.len() > 0 { o.insert("added_tools", loose.list([function_tool(t) for t in c.added])) }
+    config_core.object_value(o)
+}
+
+/// The kind of step that changes the rules. Also what [[inference.ModelNotes]] says if a model refuses it.
+const RULES_STEP: str = "system_input"
+
+/// Whether `model` takes new rules in the middle of a conversation. So far only Google's preview API has it.
+fn takes_rules(model: str, url: str) -> bool {
+    let name = plain_name(model)
+    if !config_core.without_end_slashes(url).ends_with("/v1beta/interactions") { return false }
+    let is_new = false
+    for family in ["gemini-4", "gemini-5", "gemini-helium"] { if name == family || name.starts_with("${family}-") || name.starts_with("${family}.") { is_new = true } }
+    is_new && !has_any(name, ["-image", "-tts", "-audio", "-robotics", "-embedding", "-transcribe", "-computer-use"])
+}
+
+/// What Google has of `request`, if its continuation can be used. `takes_rules` says whether the prompt and the
+/// tools may have changed since.
+fn kept_of(request: inference.StepRequest, url: str, takes_rules: bool) -> Option<Kept> {
+    let .Some(stored) = request.continuation else { return .None }
+    let .Google { interaction_id, system_input_state, .. } = stored else { return .None }
+    let id = interaction_id.trim()
+    if id == "" { return .None }
+    let tools = our_tools(request)
+    let places = inference.unknown_from(request.messages)
+    for from in places {
+        let known = first_messages(request, from)
+        if !stored.usable(.Google, request.model, fingerprint(request, known)) { continue }
+        let kept = Kept {
+            interaction_id: id, messages: from, system_prompt: request.system_prompt.clone(), tools, ends_with_answer: ends_with_answer(known, request.model),
+        }
+        let .Some(state) = system_input_state else { return .Some(kept) }
+        kept.has_changed = state.has_changed()
+        if kept.has_changed && (!takes_rules || is_choice_lost(request, state)) { return .None }
+        kept.system_prompt = state.base_system_instruction.clone()
+        kept.tools = state.base_function_tools.clone()
+        kept.without_native_tools = state.native_tools_stripped
+        return .Some(kept)
+    }
+
+    let .Some(state) = system_input_state else { return .None }
+    if !takes_rules || stored.model() != request.model || state.context_fingerprint == "" { return .None }
+    if has_twice(state.base_function_tools) || has_twice(state.tools()) || has_twice(tools) || is_choice_lost(request, state) { return .None }
+    for from in places {
+        let known = first_messages(request, from)
+        if state.context_fingerprint != context_fingerprint(request, url, known) { continue }
+        let change = Change {
+            removed: [t.name.clone() for t in missing_tools(state.tools(), tools)], added: missing_tools(tools, state.tools()),
+        }
+        if prompt_change(state.prompt(), request.system_prompt) is .Some(text) { change.texts.push(text) }
+        let after_answer = ends_with_answer(known, request.model)
+        let rest: Vec<inference.Message> = [request.messages[i].clone() for i in from..request.messages.len()]
+        if !change.is_empty() && !(after_answer && can_begin_with_rules(rest)) { continue }
+        return .Some(Kept {
+            interaction_id: id, messages: from, system_prompt: state.base_system_instruction.clone(), tools: state.base_function_tools.clone(),
+            without_native_tools: state.native_tools_stripped, ends_with_answer: after_answer,
+            has_changed: !change.is_empty() || state.has_changed() || request.system_prompt != state.base_system_instruction || !are_same_tools(state.base_function_tools, tools),
+            change: if change.is_empty() { .None } else { .Some(change) },
+        })
+    }
+    .None
+}
+
+/// Whether the user forbids all tools and there are some that Google got later. Its `tool_choice` only holds for
+/// the first ones.
+priv fn is_choice_lost(request: inference.StepRequest, state: inference.SystemInputState) -> bool {
+    tool_choice(request) == .Some("none") && has_new_tool(state.base_function_tools, our_tools(request))
+}
+
+fn our_tools(request: inference.StepRequest) -> Vec<inference.ToolDefinition> { if request.tools_are_off() { [] } else { request.tools.clone() } }
+
+priv fn first_messages(request: inference.StepRequest, n: u64) -> Vec<inference.Message> { [request.messages[i].clone() for i in 0..n] }
+
+priv fn fingerprint(request: inference.StepRequest, known: Vec<inference.Message>) -> str {
+    let tools: Vec<std.json.Value> = []
+    for t in request.tools {
+        let v = try std.json.Value.parse(wire.encode<inference.ToolDefinition>(t))
+        tools.push(v.ok() ?? std.json.Value.Null)
+    }
+    inference.RequestContext {
+        provider: "google", model: request.model.clone(), system_prompt: request.system_prompt.clone(), tools,
+        allowed_tools: request.allowed_tools.clone(), messages: known.clone(), options: request.options.clone(),
+    }.fingerprint()
+}
+
+/// The fingerprint of everything but the prompt and our own tools.
+priv fn context_fingerprint(request: inference.StepRequest, url: str, known: Vec<inference.Message>) -> str {
+    inference.RequestContext {
+        provider: "google-interactions-ctx", model: request.model.clone(),
+        system_prompt: std.text.ascii_lower_str(config_core.without_end_slashes(url.trim())), tools: wanted_native_tools(request),
+        messages: known.clone(), options: request.options.clone(),
+    }.fingerprint()
+}

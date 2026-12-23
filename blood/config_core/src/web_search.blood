@@ -1,5 +1,5 @@
 /// Which web search a turn uses. The prompt and the tools both ask here, so they always agree.
-namespace config
+namespace config_core
 
 /// Who answers Codex's web searches.
 @derive(Copy, Eq, wire.Json)

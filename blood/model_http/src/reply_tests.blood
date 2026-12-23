@@ -47,6 +47,12 @@ test "bytes that aren't text arrive as they are" {
     }
 }
 
+test "an error in a list, as Google sends it" {
+    for (body, message) in [("[{\"error\":{\"code\":400,\"message\":\"Bad key\"}}]", "HTTP 400: Bad key"), ("[]", "HTTP 400: []")] {
+        assert Fetched { status: 400, headers: Map.new(), body: std.bytes.of_str(body) }.failure().message == message
+    }
+}
+
 test "a body that is too long" {
     provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let (got, _) = fetched(once(DONE), at("/"), 1)?

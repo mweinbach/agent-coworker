@@ -1,0 +1,217 @@
+/// What Blood does differently from Rust, see `lib.blood`, and what the comparison doesn't reach.
+namespace google_interactions
+
+priv const HERE: str = "https://generativelanguage.googleapis.com/v1beta/interactions"
+
+priv fn a_message(role: inference.Role, content: inference.ContentBlock) -> inference.Message {
+    inference.Message { id: "m", role, content: [content.clone()], created_at: "2026-12-01T00:00:00Z" }
+}
+
+priv fn a_request(model: str, options: str) -> inference.StepRequest fails { std.json.Bad } {
+    inference.StepRequest {
+        model: model.clone(), turn_id: "t", messages: [a_message(.User, .Text { text: "Hi" })], options: config_core.object_of(std.json.Value.parse(options)?) ?? Map.new(),
+    }
+}
+
+priv fn plan_of(request: inference.StepRequest) -> Plan fails { inference.CallError, wire.Invalid, std.json.Bad } { Plan.new(request, HERE, catalog()?.entry(request.model))? }
+
+priv fn refusal(message: str) -> inference.CallError { inference.CallError.http(400, "HTTP 400: ${message}", Map.new()) }
+
+/// The member at the end of `path`, or null.
+priv fn at(v: std.json.Value, path: str) -> std.json.Value {
+    let here = v.clone()
+    for key in path.split(".") { here = loose.member(here, key) ?? std.json.Value.Null }
+    here
+}
+
+test "the address" {
+    let usual = "https://generativelanguage.googleapis.com"
+    for (own, url) in [
+        ("", HERE), (" ", HERE), ("https://a.example/", "https://a.example/v1beta/interactions"), (" https://a.example/v1beta ", "https://a.example/v1beta/interactions"),
+        ("https://a.example/v1alpha", "https://a.example/v1alpha/interactions"), ("https://a.example/v1/", "https://a.example/v1/interactions"),
+    ] { assert endpoint(usual, .Some(own.clone())) == url }
+    assert endpoint(usual, .None) == HERE
+    assert model_address(usual, .None, "models/Gemini-9 a") == "https://generativelanguage.googleapis.com/v1beta/models/gemini-9%20a"
+}
+
+test "models that Rust doesn't know" {
+    let nothing = inference.ModelNotes {}
+    assert thinking_levels("gemini-helium", .None, nothing) == ["minimal", "low", "medium", "high", "xhigh"]
+    assert usual_level("gemini-helium", ["minimal", "low", "high"]) == "high"
+    assert thinking_levels("gemini-2.5-flash-lite", .None, nothing) == ["low", "medium", "high"]
+    for model in ["gemini-helium", "gemini-4-carbon", "gemini-5-pro"] { assert takes_rules(model, HERE) }
+    for model in ["gemini-3.6-flash", "gemini-heliumx", "gemini-4-carbon-tts"] { assert !takes_rules(model, HERE) }
+    // Only the preview has them.
+    assert !takes_rules("gemini-helium", "https://a.example/v1/interactions")
+
+    let request = a_request("gemini-nano-banana-3", "{\"nativeWebSearch\":true}")?
+    request.allowed_tools = .Some(["webSearch"])
+    assert plan_of(request)?.body().encode().contains("\"search_types\":[\"web_search\",\"image_search\"]")
+}
+
+test "what is known about a model counts for more than its name" {
+    let notes = inference.ModelNotes { efforts: .Some(["high", "low"]), refused: ["low"] }
+    assert thinking_levels("gemini-3.6-flash", .None, notes) == ["high"]
+    assert thinking_levels("gemini-3.6-flash", .None, inference.ModelNotes { efforts: .Some([]) }).len() == 0
+}
+
+test "a refused thinking level is replaced or left out" {
+    let request = a_request("gemini-4-neon", "{\"effort\":\"max\"}")?
+    let first = plan_of(request)?
+    assert at(first.body(), "generation_config.thinking_level") == loose.text("xhigh")
+    let .Some(second) = first.after(refusal("Invalid thinking_level: xhigh")) else { fail std.Malformed { at: 0 } }
+    assert at(second.body(), "generation_config.thinking_level") == loose.text("high") && second.notes.refused == ["xhigh"]
+    let .Some(third) = second.after(refusal("Invalid thinking_level: high")) else { fail std.Malformed { at: 0 } }
+    assert at(third.body(), "generation_config") == .Null && third.notes.refused == ["xhigh", "high"]
+    // Nothing is left that this could be about.
+    assert third.after(refusal("Invalid thinking_level: high")).is_none()
+
+    let .Some(none) = first.after(refusal("Thinking is not supported for this model")) else { fail std.Malformed { at: 0 } }
+    assert at(none.body(), "generation_config") == .Null && none.notes.efforts == .Some([])
+    request.notes = none.notes.clone()
+    assert at(plan_of(request)?.body(), "generation_config") == .Null
+    // Somebody who stops the turn doesn't want another try.
+    assert first.after(inference.CallError.aborted()).is_none()
+}
+
+test "refused native tools stay out for the rest of the step" {
+    let request = a_request("gemini-3.6-flash", "{\"nativeWebSearch\":true}")?
+    request.allowed_tools = .Some(["webSearch"])
+    request.messages.push(a_message(.Assistant, .ToolCall { id: "c1", name: "read", arguments: Map.new() }))
+    let first = plan_of(request)?
+    assert at(first.body(), "tools") != .Null
+    let .Some(second) = first.after(refusal("Tool type google_search is not supported")) else { fail std.Malformed { at: 0 } }
+    assert at(second.body(), "tools") == .Null
+    assert second.after(refusal("Tool type google_search is not supported")).is_none()
+    // Then it says that it can't take the calls either.
+    let mismatch = refusal("Tool type of tool_call part x does not match with tool call context")
+    let .Some(third) = second.after(mismatch) else { fail std.Malformed { at: 0 } }
+    assert at(third.body(), "tools") == .Null && !third.body().encode().contains("function_call")
+    // That error is about the calls, not about Google's own tools.
+    let .Some(other) = first.after(mismatch) else { fail std.Malformed { at: 0 } }
+    assert at(other.body(), "tools") != .Null && !other.body().encode().contains("function_call")
+}
+
+test "old settings that Google no longer has aren't sent" {
+    let body = plan_of(a_request("gemini-3.6-flash", "{\"temperature\":0.5,\"thinkingConfig\":{\"thinkingBudget\":100,\"thinkingLevel\":\"low\"},\"google\":{\"cachedContent\":\"c\"}}")?)?.body()
+    assert at(body, "generation_config").encode() == "{\"thinking_level\":\"low\",\"thinking_summaries\":\"auto\"}"
+    assert at(body, "cached_content") == .Null
+}
+
+test "a format for the answer in the options for Vertex" {
+    let options = "{\"google\":{\"x\":1},\"vertex\":{\"responseFormat\":{\"type\":\"object\"}},\"responseFormat\":{\"type\":\"json_schema\"}}"
+    assert at(plan_of(a_request("gemini-3.6-flash", options)?)?.body(), "response_format").encode() == "{\"type\":\"text\",\"mime_type\":\"application/json\",\"schema\":{\"type\":\"object\"}}"
+    assert at(plan_of(a_request("gemini-3.6-flash", "{\"google\":{\"responseFormat\":3}}")?)?.body(), "response_format") == .Null
+}
+
+test "code that Google ran before can't be sent" {
+    let request = a_request("gemini-3.6-flash", "{}")?
+    request.messages.push(a_message(.Assistant, .ProviderNativeTool { id: "n", name: "codeExecution", role: .Call, arguments: Map.new() }))
+    let plan = try Plan.new(request, HERE, .None)
+    assert plan is .Err(_)
+}
+
+test "a picture on this computer leaves a note in a tool's result" {
+    let request = a_request("gemini-3.6-flash", "{}")?
+    request.messages.push(a_message(.Assistant, .ToolCall { id: "c1", name: "look", arguments: Map.new() }))
+    let picture = inference.ToolResultPart.Media { kind: .Image, source: .FileRef { path: "/a.png", mime_type: .Some("image/png") } }
+    request.messages.push(a_message(.Tool, .ToolResult { tool_call_id: "c1", content: [picture] }))
+    let body = plan_of(request)?.body().encode()
+    assert body.contains("omitted") && !body.contains("/a.png")
+}
+
+/// What reading `frames`, which are JSON, gives.
+priv fn read(frames: Vec<str>) -> inference.StepResult fails { inference.CallError } {
+    let reader = AnswerReader.new("m")
+    let events: Vec<inference.StreamEvent> = []
+    for f in frames { if AnswerReader.add(mut reader, f, mut events)? { break } }
+    AnswerReader.finish(mut reader, "id", "now", mut events)?
+}
+
+priv fn error_of(frames: Vec<str>) -> str {
+    let result = try read(frames)
+    match result {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// An answer that says "Hi" and ends with `interaction`, which is JSON without its braces.
+priv fn ending(interaction: str) -> Vec<str> {
+    [
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}]}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}", "{\"event_type\":\"interaction.completed\",\"interaction\":{${interaction}}}",
+        // Nothing counts after that.
+        "{\"event_type\":\"error\",\"error\":{\"message\":\"late\"}}",
+    ]
+}
+
+test "how an answer ends" {
+    assert read(ending("\"status\":\"completed\""))?.message.stop_reason == .Some(.Stop)
+    // Google would write more if we asked.
+    let cut = read(ending("\"status\":\"requires_continuation\",\"continuation_token\":\"x\""))?
+    assert cut.message.stop_reason == .Some(.Length) && cut.message.content.len() == 1
+    assert error_of(ending("\"status\":\"failed\"")) == "Google Interactions request ended with status \"failed\"."
+    assert error_of(ending("\"status\":\"failed\",\"errors\":[{\"code\":\"internal\",\"message\":\"Broken\"}]")) == "Broken"
+}
+
+test "usage in strings" {
+    let usage = read(ending("\"status\":\"completed\",\"usage\":{\"total_input_tokens\":\"3\",\"total_output_tokens\":2}"))?.usage
+    assert usage.prompt_tokens == 3 && usage.total_tokens == 5
+}
+
+test "fields of the wrong type and events that are gone count for nothing" {
+    let frames: Vec<str> = [
+        "{\"event_type\":\"content.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"old\"}}", "{\"event_type\":\"step.start\",\"index\":\"0\",\"step\":3}",
+        "{\"event_type\":\"step.delta\",\"index\":5,\"delta\":{\"type\":\"text\",\"text\":7}}", "{\"event_type\":\"step.stop\",\"index\":5}",
+    ]
+    for f in ending("\"status\":\"completed\"") { frames.push(f.clone()) }
+    assert read(frames)?.message.content[0] == .Text { text: "Hi", provider_meta: inference.ProviderMeta {} }
+    assert error_of(["{\"type\":\"step.start\"}"]).starts_with("Malformed Google Interactions SSE event: ")
+}
+
+test "what comes without a beginning gets one" {
+    let reader = AnswerReader.new("m")
+    let events: Vec<inference.StreamEvent> = []
+    let _ = AnswerReader.add(mut reader, "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"s\"}}", mut events)?
+    let _ = AnswerReader.add(mut reader, "{\"event_type\":\"step.stop\",\"index\":0}", mut events)?
+    assert events.len() == 2 && events[0] is .ThinkingStart { .. } && events[1] is .ThinkingEnd { signature: .Some(_), .. }
+}
+
+test "a native call keeps its arguments if the rest is cut" {
+    let frames: Vec<str> = [
+        "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"google_search_call\",\"id\":\"n\",\"arguments\":{\"queries\":[\"x\"]}}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"a\"}}", "{\"event_type\":\"step.stop\",\"index\":1}",
+    ]
+    for f in ending("\"status\":\"completed\"") { frames.push(f.clone()) }
+    let content = read(frames)?.message.content
+    assert content.len() == 2 && content[1] is .ProviderNativeTool { arguments, .. } && arguments.contains("queries")
+}
+
+test "a probe" {
+    assert probe_body("models/Gemini-9", "low").encode()
+        == "{\"model\":\"gemini-9\",\"input\":\".\",\"store\":false,\"stream\":false,\"generation_config\":{\"thinking_level\":\"low\",\"max_output_tokens\":1}}"
+    for (status, body, answer) in [
+        (200u16, "{\"status\":\"incomplete\"}", ProbeAnswer.Takes), (200, "{\"status\":\"failed\",\"errors\":[{\"message\":\"Unsupported thinking level\"}]}", .Refuses),
+        (200, "{\"status\":\"failed\"}", .Unclear), (400, "Invalid thinking_level: low", .Refuses), (400, "Thinking is not supported", .CannotThink),
+        (400, "API key not valid", .Unclear), (404, "Model not found", .NoModel), (404, "<html>", .Unclear), (429, "thinking_level is invalid", .Unclear),
+    ] { assert probe_answer(status, body) == answer }
+    for (model, can) in [("gemini-9", true), ("gemini-2.5-flash-lite", true), ("gemini-2.5-pro", false), (" ", false)] { assert can_probe(model) == can }
+}
+
+test "tools that Google refused in an earlier step stay out when it forgot the answer" {
+    let request = a_request("gemini-4-carbon", "{\"nativeWebSearch\":true}")?
+    request.allowed_tools = .Some(["webSearch"])
+    let .Some(plan) = plan_of(request)?.after(refusal("google_search is not supported")) else { fail std.Malformed { at: 0 } }
+    let answer = a_message(.Assistant, .Text { text: "Hi" })
+    answer.provider = .Some("google")
+    answer.model = .Some("gemini-4-carbon")
+    answer.provider_meta.google_interaction_id = .Some("int_1")
+    request.continuation = plan.continuation_after(answer, "now")
+    if answer.for_replay() is .Some(m) { request.messages.push(m) }
+    request.messages.push(a_message(.User, .Text { text: "And?" }))
+    let next = plan_of(request)?
+    assert at(next.body(), "previous_interaction_id") == loose.text("int_1") && at(next.body(), "tools") == .Null
+    let .Some(again) = next.after(refusal("previous_interaction_id is invalid")) else { fail std.Malformed { at: 0 } }
+    assert at(again.body(), "previous_interaction_id") == .Null && at(again.body(), "tools") == .Null
+}

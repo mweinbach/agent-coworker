@@ -31,13 +31,13 @@ priv fn serve(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sy
     requests
 }
 
-/// The request with its body, which is JSON.
+/// The request with its body, which is JSON. A GET has none.
 priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
     let got = std.bytes.Bytes.new()
     loop {
         let text = std.text.from_utf8_lossy(got.view_of())
         let head = text.find("\r\n\r\n") ?? text.len()
-        if head < text.len() && (try std.json.Value.parse(text[head + 4..])).is_ok() { return text }
+        if head < text.len() && (text.starts_with("GET ") || (try std.json.Value.parse(text[head + 4..])).is_ok()) { return text }
         if (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) == 0 { return text }
     }
 }
@@ -51,17 +51,25 @@ priv fn outcome_of(provider: protocol.ProviderId, key: Option<str>, answers: Vec
     outcome_with(provider, inference.StepRequest { model: "m", turn_id: "t", api_key: key.clone() }, answers)?
 }
 
-/// Sends `asked` to `provider`, whose server gives `answers`.
+/// Sends `asked` to `provider`, whose server gives `answers`. `asked.base_url` is only the path, or `/v1` without
+/// one.
 priv fn outcome_with(provider: protocol.ProviderId, asked: inference.StepRequest, answers: Vec<str>) -> Outcome
     needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
     fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
+    outcome_at(listener, provider, asked, answers)?
+}
+
+/// [[outcome_with]] for a server that more than one step asks.
+priv fn outcome_at(listener: std.os.Fd, provider: protocol.ProviderId, asked: inference.StepRequest, answers: Vec<str>) -> Outcome
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks }
+    fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
     let port = std.sys.Net.local_port(listener)?
     let specs = config_core.ProviderSpecs.bundled()?
     let catalog = config_core.ModelsDevSnapshot.bundled()?
     let request = asked.clone()
-    request.base_url = .Some("http://127.0.0.1:${port}/v1")
+    request.base_url = .Some("http://127.0.0.1:${port}${asked.base_url ?? "/v1"}")
     request.policy = inference.RequestPolicy { base_delay_ms: 1, max_attempts: 2 }
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     let (result, requests) = scope {
@@ -133,7 +141,7 @@ test "tries again until something was shown" {
 
 test "a provider that isn't here yet" {
     provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
-        assert error_of(outcome_of(.Google, .Some("k"), [])?) == "The Blood build has no Google yet."
+        assert error_of(outcome_of(.CodexCli, .Some("k"), [])?) == "The Blood build has no Codex yet."
     }
 }
 

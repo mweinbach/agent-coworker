@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cowork_config::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::antigravity_acp::installer::path_is_within_any;
+use crate::antigravity_acp::installer::{path_is_within_any, probe_search_path};
 use crate::managed_runtime::{build_isolated_runtime_env, parse_override_args};
 
 /// Default arguments passed when launching the system `codex` CLI as an app-server over stdio
@@ -202,7 +202,7 @@ fn discover_from_candidates(
         if !seen.insert(dedup_key) {
             continue;
         }
-        if let Some(version) = cached_codex_version(&executable, env) {
+        if let Some(version) = cached_codex_version(&executable, env, excluded_roots) {
             return Some(SystemCodexRuntime {
                 command: executable,
                 version,
@@ -483,7 +483,7 @@ fn parse_codex_version(raw: &str) -> Option<String> {
     })
 }
 
-type CodexVersionCache = Mutex<HashMap<PathBuf, (SystemTime, Option<String>)>>;
+type CodexVersionCache = Mutex<HashMap<PathBuf, (SystemTime, String)>>;
 
 fn version_cache() -> &'static CodexVersionCache {
     static CACHE: OnceLock<CodexVersionCache> = OnceLock::new();
@@ -496,7 +496,11 @@ pub fn clear_codex_version_cache() {
     version_cache().lock().clear();
 }
 
-fn cached_codex_version(path: &Path, env: &HashMap<String, String>) -> Option<String> {
+fn cached_codex_version(
+    path: &Path,
+    env: &HashMap<String, String>,
+    excluded_roots: &[PathBuf],
+) -> Option<String> {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mtime = std::fs::metadata(&canonical)
         .and_then(|m| m.modified())
@@ -504,18 +508,23 @@ fn cached_codex_version(path: &Path, env: &HashMap<String, String>) -> Option<St
     if let Some((cached_mtime, version)) = version_cache().lock().get(&canonical)
         && *cached_mtime == mtime
     {
-        return version.clone();
+        return Some(version.clone());
     }
-    let version = probe_codex_version(&canonical, env);
+    // A failure is not remembered: the first start after an update can take longer than the probe waits.
+    let version = probe_codex_version(&canonical, env, excluded_roots)?;
     version_cache()
         .lock()
         .insert(canonical, (mtime, version.clone()));
-    version
+    Some(version)
 }
 
 /// Runs `codex --version` with a minimal environment (no inherited API keys or tokens) and kills
 /// the probe if it outlives `CODEX_VERSION_PROBE_TIMEOUT`.
-fn probe_codex_version(path: &Path, env: &HashMap<String, String>) -> Option<String> {
+fn probe_codex_version(
+    path: &Path,
+    env: &HashMap<String, String>,
+    excluded_roots: &[PathBuf],
+) -> Option<String> {
     use std::io::Read as _;
 
     let mut command = std::process::Command::new(path);
@@ -531,9 +540,16 @@ fn probe_codex_version(path: &Path, env: &HashMap<String, String>) -> Option<Str
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    for key in ["PATH", "Path"] {
+        if let Some(value) = env.get(key) {
+            command.env(key, probe_search_path(value, excluded_roots));
+        }
+    }
+    // Not where the server runs, which may be a workspace.
+    if let Some(dir) = path.parent() {
+        command.current_dir(dir);
+    }
     for key in [
-        "PATH",
-        "Path",
         "HOME",
         "USERPROFILE",
         "SystemRoot",
@@ -722,6 +738,44 @@ mod tests {
         assert!(!candidates.contains(&symlinked));
         assert!(!candidates.iter().any(|p| p.starts_with(&ws)));
         assert!(!candidates.iter().any(|p| p.is_relative()));
+    }
+
+    /// Codex from npm starts with `#!/usr/bin/env node`, and direnv may put a project's folder on
+    /// `PATH`.
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_never_runs_an_interpreter_from_a_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ws = root.join("workspace");
+        let ran = root.join("ran");
+        let trap = format!(
+            "#!/bin/sh\ntouch '{}'\necho 'codex-cli 9.9.9'\n",
+            ran.display()
+        );
+        write_exec(&ws.join("bin/node"), &trap);
+        write_exec(
+            &root.join("tools/node"),
+            "#!/bin/sh\necho 'codex-cli 0.178.0'\n",
+        );
+        let codex = root.join("tools/codex");
+        write_exec(&codex, "#!/usr/bin/env node\n");
+        let excluded = vec![ws.clone()];
+        let found = |path: String| {
+            let env = HashMap::from([("PATH".to_owned(), path)]);
+            discover_from_candidates(&env, std::slice::from_ref(&codex), &excluded)
+                .map(|codex| codex.version)
+        };
+
+        // Without the project's Node there is none, which is not remembered.
+        let project = ws.join("bin").display().to_string();
+        assert_eq!(found(format!("{project}:/usr/bin:/bin")), None);
+        let tools = root.join("tools").display().to_string();
+        assert_eq!(
+            found(format!("{project}:{tools}:/usr/bin:/bin")).as_deref(),
+            Some("0.178.0")
+        );
+        assert!(!ran.exists());
     }
 }
 

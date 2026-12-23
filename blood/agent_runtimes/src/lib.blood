@@ -34,9 +34,6 @@
 /// - A program without the permission to run counts as missing.
 /// - Codex is asked for its version under the name it was found by. Rust follows links first, and what mise and Volta
 ///   link to doesn't know that it should be Codex.
-/// - A program that is asked for its version runs in its own folder, and without the folders of `PATH` that are in a
-///   workspace or relative. Codex from npm is a script that would start the `node` from there.
-/// - Only a version is remembered, not that a program had none to say. It may have been slow to start.
 /// - A home for a program that can't be created is an error. Rust starts the program anyway.
 /// - Antigravity's settings are replaced in one step.
 /// - Antigravity isn't told to use Google Cloud's login if there is a key.

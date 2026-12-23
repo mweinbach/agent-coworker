@@ -770,6 +770,21 @@ pub(crate) fn path_is_within_any(path: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
+/// The directories of `path` in which a program that is asked for its version may look for others.
+///
+/// Such a program can be a script that starts with `#!/usr/bin/env node`, and that runs before any
+/// approval too. So, as for the program itself, relative entries and the ones that lie in one of
+/// `roots` are left out.
+pub(crate) fn probe_search_path(path: &str, roots: &[PathBuf]) -> String {
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    path.split(separator)
+        .map(str::trim)
+        .filter(|entry| Path::new(entry).is_absolute())
+        .filter(|entry| !path_is_within_any(Path::new(entry), roots))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
 /// Places an installed `agy` may be: the directories on `PATH` and the usual install locations.
 ///
 /// Every candidate is later run with `--version`, with the user's privileges and before any
@@ -859,7 +874,11 @@ pub fn version_is_older(installed: &str, latest: &str) -> bool {
 
 type AgyVersionCache = Mutex<HashMap<PathBuf, (u64, Option<String>)>>;
 
-fn cached_agy_version(path: &Path) -> Option<String> {
+fn cached_agy_version(
+    path: &Path,
+    env: &HashMap<String, String>,
+    workspace_roots: &[PathBuf],
+) -> Option<String> {
     static CACHE: OnceLock<AgyVersionCache> = OnceLock::new();
     let mtime = fs::metadata(path)
         .and_then(|m| m.modified())
@@ -872,7 +891,7 @@ fn cached_agy_version(path: &Path) -> Option<String> {
     {
         return version.clone();
     }
-    let version = probe_agy_version(path);
+    let version = probe_agy_version(path, env, workspace_roots);
     if version.is_some() {
         cache
             .lock()
@@ -883,7 +902,11 @@ fn cached_agy_version(path: &Path) -> Option<String> {
 
 /// Runs `agy --version` with a minimal environment (no inherited API keys or tokens) and kills
 /// the probe if it outlives ANTIGRAVITY_VERSION_PROBE_TIMEOUT.
-fn probe_agy_version(path: &Path) -> Option<String> {
+fn probe_agy_version(
+    path: &Path,
+    env: &HashMap<String, String>,
+    workspace_roots: &[PathBuf],
+) -> Option<String> {
     use std::io::Read as _;
 
     let mut command = std::process::Command::new(path);
@@ -900,7 +923,6 @@ fn probe_agy_version(path: &Path) -> Option<String> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     for key in [
-        "PATH",
         "HOME",
         "USERPROFILE",
         "SystemRoot",
@@ -916,6 +938,13 @@ fn probe_agy_version(path: &Path) -> Option<String> {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
+    }
+    if let Some(value) = env.get("PATH").or_else(|| env.get("Path")) {
+        command.env("PATH", probe_search_path(value, workspace_roots));
+    }
+    // Not where the server runs, which may be a workspace.
+    if let Some(dir) = path.parent() {
+        command.current_dir(dir);
     }
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
@@ -960,7 +989,7 @@ pub fn discover_system_antigravity_acp(
     workspace_roots: &[PathBuf],
 ) -> Option<SystemAntigravityRuntime> {
     for candidate in host_path_candidates(env, workspace_roots) {
-        let Some(version) = cached_agy_version(&candidate) else {
+        let Some(version) = cached_agy_version(&candidate, env, workspace_roots) else {
             continue;
         };
         if version_is_older(&version, ANTIGRAVITY_MIN_ACP_VERSION) {

@@ -1,0 +1,48 @@
+/// `codex_app_server`: makes the requests of a turn with Codex, and reads what its app server says.
+/// `providers/src/codex_step.blood` runs the program.
+///
+/// Codex is an agent of its own. It has its own tools, runs them in its own sandbox, and keeps every conversation
+/// as a thread in its home. A step of ours is a whole turn there, and Codex asks for our tools and for approvals
+/// while the turn runs.
+///
+/// The owner of a session's app server is the caller, who provides `providers.KeptCodexServer` for as long as the
+/// session lasts. A program that nothing owns would outlive its session, or work for another one with its rights.
+/// What the user says during a turn waits in `agent_program.RunningTurn`, and the task that owns the program looks
+/// there each time it looks for a line from Codex.
+///
+/// Different from Rust on purpose:
+/// - The next turn of a session goes to the app server that has its thread loaded, if nothing about the thread has
+///   changed. Rust starts a new one for every turn. That costs the start each time, and from the second turn on
+///   the scripts of code mode don't show, because Codex only sends them for threads that it started itself.
+/// - A turn that is tried again gets a new thread with the whole conversation. In Rust it goes to the same thread,
+///   which has the user's message already.
+/// - A turn that is cancelled closes the program's input, which makes Codex stop the turn, end its commands and save
+///   the thread. Rust asks it to interrupt the turn first, and then does the same.
+/// - Goals are always off, because with them Codex begins turns by itself. Without tools, its plan is off too. Its
+///   tool that makes images is off whenever there is a list of allowed tools.
+/// - Codex can only run tools of ours that the turn gave it. In Rust, without a list of allowed tools, it can run
+///   any. A question about another turn is refused.
+/// - `execCommandApproval` and `applyPatchApproval` are refused. They come from an API that we don't use, and Codex
+///   wouldn't understand Rust's answer.
+/// - If the folder to work in doesn't exist, the error says so.
+/// - Only the names that Codex 0.180 uses are read. Rust also knows older ones.
+/// - A preview of exactly 32 KiB isn't called truncated.
+/// - A mark for a source, and the space in scripts, is ASCII. If a script ends in the middle of a template string,
+///   the tools in there count.
+/// - If the settings or the lists of connectors can't be read, that is an error. Rust then shows all connectors as
+///   enabled, or none.
+///
+/// As in Rust, Codex's own searches of the web don't show, and the effort `ultra` isn't passed on.
+namespace codex_app_server
+
+/// The provider's id, and the name of its section in the options.
+const ID: str = "codex-cli"
+
+/// The `api` of messages that came through here.
+pub const API: str = "codex-app-server"
+
+/// The value at `key`, or null.
+fn at(v: std.json.Value, key: str) -> std.json.Value { loose.member(v, key) ?? .Null }
+
+/// The text without the space around it, or none if nothing is left.
+fn trimmed_at(v: std.json.Value, key: str) -> Option<str> { config_core.non_empty(loose.string_at(v, key) ?? "") }

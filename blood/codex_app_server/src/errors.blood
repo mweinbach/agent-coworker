@@ -1,0 +1,36 @@
+/// How a turn ended.
+namespace codex_app_server
+
+/// Fails unless the turn did what it should. `turn` is what `turn/completed` says about it.
+fn check_end(turn: std.json.Value) fails { inference.CallError } {
+    let error = at(turn, "error")
+    let detail: Option<str> = if trimmed_at(error, "message").is_some() { loose.string_at(error, "message") } else { .None }
+    let status = loose.string_at(turn, "status") ?? ""
+    if status == "failed" { fail failure(at(error, "codexErrorInfo"), detail ?? "codex app-server turn failed.") }
+    if status == "interrupted" {
+        fail inference.CallError { message: "Codex app-server turn was interrupted before completion${if detail is .Some(d) { ": ${d}" } else { "." }}" }
+    }
+}
+
+/// `info` is a word, or an object with the word as its only key and maybe the status that the model's API gave.
+priv fn failure(info: std.json.Value, message: str) -> inference.CallError {
+    let code = info.as_str() ?? ""
+    let status: Option<u64> = .None
+    if info is .Object { keys, values } {
+        if keys.len() == 1 {
+            code = keys[0].clone()
+            status = loose.count_at(values[0], "httpStatusCode")
+        }
+    }
+    if code == "" { return inference.CallError { message: message.clone() } }
+    if code == "unauthorized" && status is .None { status = .Some(401) }
+    if status is .Some(s) { if s < 1000 {
+        let e = inference.CallError.http(s.to_u16(), message, Map.new())
+        e.code = .Some(code)
+        return e
+    } }
+    let e = inference.CallError.in_stream(code, message)
+    // These pass, but no other provider has them.
+    if code is "serverOverloaded" | "httpConnectionFailed" | "responseStreamConnectionFailed" | "responseStreamDisconnected" { e.kind = .Passing }
+    e
+}

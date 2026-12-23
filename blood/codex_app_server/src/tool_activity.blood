@@ -1,0 +1,155 @@
+/// The tools that ran in a turn: Codex's own, and ours that it called.
+///
+/// Codex runs them itself, so all we do is show them.
+namespace codex_app_server
+
+priv const COMMAND: str = "commandExecution"
+priv const FILE_CHANGE: str = "fileChange"
+
+/// The most bytes of a command's output to show while it runs. Every piece sends all of it again.
+priv const MOST_PREVIEW: u64 = 32 * 1024
+
+priv struct Tool {
+    id: str,
+    name: str,
+    /// Its call shows, and there is no result yet.
+    is_open: bool,
+    /// The last of its output so far.
+    output: str = "",
+    is_cut: bool = false,
+}
+
+struct Tools { priv all: Vec<Tool> = [] }
+
+/// Whether the item is a tool.
+fn is_tool(item: std.json.Value) -> bool { (loose.string_at(item, "type") ?? "") is "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" }
+
+fn show_call(id: str, name: str, args: Map<str, std.json.Value>, mut out: Vec<inference.StreamEvent>) {
+    out.push(.ToolCallStart { key: id.clone(), name: name.clone(), initial_args: if args.len() > 0 { .Some(args.clone()) } else { .None } })
+    out.push(.ToolCallEnd { key: id.clone(), name: name.clone(), arguments: .Some(args.clone()) })
+}
+
+/// The latest are at the end.
+priv fn Tools.find(t: Tools, id: str) -> Option<u64> {
+    let i = t.all.len()
+    while i > 0 {
+        i -= 1
+        if t.all[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Shows the call, unless something of it shows already. True if it's new.
+fn Tools.start(mut t: Tools, item: std.json.Value, mut out: Vec<inference.StreamEvent>) -> bool {
+    let id = loose.string_at(item, "id") ?? ""
+    if id == "" || t.find(id).is_some() { return false }
+    let name = name_of_tool(item)
+    show_call(id, name, arguments_in(item), mut out)
+    t.all.push(Tool { id, name, is_open: true })
+    true
+}
+
+/// Shows the result. True if the call hadn't shown before.
+fn Tools.end(mut t: Tools, item: std.json.Value, mut out: Vec<inference.StreamEvent>) -> bool {
+    let is_new = t.start(item, mut out)
+    let id = loose.string_at(item, "id") ?? ""
+    if t.find(id) is .Some(i) {
+        t.all[i].is_open = false
+        t.all[i].output = ""
+    } else { return is_new }
+    let status = loose.string_at(item, "status") ?? ""
+    let denied = status == "declined"
+    let is_error = denied || status == "failed" || at(item, "success") == loose.flag(false)
+    let result = if is_error { error_result(error_of(item, denied)) } else { result_of(item) }
+    out.push(.ToolResult { key: id, name: name_of_tool(item), result, is_error, denied })
+    is_new
+}
+
+/// More of what a command printed.
+fn Tools.add_output(mut t: Tools, id: str, more: str, mut out: Vec<inference.StreamEvent>) {
+    if id == "" { return }
+    let i = t.place_of(id, COMMAND)
+    t.all[i].output.push(more)
+    if t.all[i].output.len() > MOST_PREVIEW { t.all[i].is_cut = true }
+    // Cutting at every piece would copy all of it every time.
+    if t.all[i].output.len() > 2 * MOST_PREVIEW { t.all[i].output = last_of(t.all[i].output, MOST_PREVIEW) }
+    let shown = last_of(t.all[i].output, MOST_PREVIEW)
+    if t.all[i].is_cut { shown = "[... earlier output truncated ...]\n${shown}" }
+    out.push(.ToolResult { key: id.clone(), name: COMMAND.clone(), result: loose.text(shown) })
+}
+
+/// The changes that Codex wants to make, as far as the model has written them.
+fn Tools.show_changes(mut t: Tools, id: str, changes: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    if id == "" { return }
+    let _ = t.place_of(id, FILE_CHANGE)
+    out.push(.ToolResult { key: id.clone(), name: FILE_CHANGE.clone(), result: changes.clone() })
+}
+
+priv fn Tools.place_of(mut t: Tools, id: str, name: str) -> u64 {
+    if t.find(id) is .Some(i) { return i }
+    t.all.push(Tool { id: id.clone(), name: name.clone(), is_open: false })
+    t.all.len() - 1
+}
+
+priv fn last_of(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let from = s.len() - most
+    while from < s.len() && !s.is_char_boundary(from) { from += 1 }
+    s[from..].clone()
+}
+
+/// The turn failed, so the tools that are still running have too.
+fn Tools.fail_open(mut t: Tools, message: str, mut out: Vec<inference.StreamEvent>) {
+    for i in 0..t.all.len() {
+        if !t.all[i].is_open { continue }
+        t.all[i].is_open = false
+        out.push(.ToolResult { key: t.all[i].id.clone(), name: t.all[i].name.clone(), result: error_result(loose.text(message)), is_error: true })
+    }
+}
+
+priv fn name_of_tool(item: std.json.Value) -> str {
+    let tool = loose.string_at(item, "tool")
+    match loose.string_at(item, "type") ?? "" {
+        "mcpToolCall" => "${loose.string_at(item, "server") ?? "mcp"}.${tool ?? "tool"}"
+        "dynamicToolCall" => our_name(tool ?? "dynamicTool")
+        kind => kind.clone()
+    }
+}
+
+priv fn arguments_in(item: std.json.Value) -> Map<str, std.json.Value> {
+    let args: Map<str, std.json.Value> = Map.new()
+    match loose.string_at(item, "type") ?? "" {
+        "commandExecution" => for key in ["command", "cwd"] { if loose.value_at(item, key) is .Some(v) { args.insert(key.clone(), v) } }
+        "fileChange" => {
+            let paths: Vec<str> = []
+            for c in loose.items_of(at(item, "changes")) { if loose.string_at(c, "path") is .Some(p) { paths.push(p) } }
+            if !paths.is_empty() { args.insert("paths", texts(paths)) }
+        }
+        _ => if config_core.object_of(at(item, "arguments")) is .Some(o) { args = o }
+    }
+    args
+}
+
+priv fn result_of(item: std.json.Value) -> std.json.Value {
+    match loose.string_at(item, "type") ?? "" {
+        "commandExecution" => loose.value_at(item, "aggregatedOutput") ?? loose.text("")
+        "fileChange" => at(item, "changes")
+        "mcpToolCall" => at(item, "result")
+        _ => with_sources(at(item, "contentItems"), [])
+    }
+}
+
+priv fn error_result(error: std.json.Value) -> std.json.Value { loose.object([("error", error.clone())]) }
+
+priv fn error_of(item: std.json.Value, denied: bool) -> std.json.Value {
+    let how = if denied { "declined" } else { "failed" }
+    match loose.string_at(item, "type") ?? "" {
+        "commandExecution" => loose.value_at(item, "aggregatedOutput") ?? loose.text("command ${how}")
+        "fileChange" => loose.text("file change ${how}")
+        "mcpToolCall" => loose.value_at(item, "error") ?? loose.text("unknown_error")
+        _ => {
+            for part in loose.items_of(at(item, "contentItems")) { if trimmed_at(part, "text").is_some() { return at(part, "text") } }
+            loose.text("dynamic tool failed")
+        }
+    }
+}

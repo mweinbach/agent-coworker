@@ -122,7 +122,7 @@ priv fn act_as(program: Antigravity, dir: str, request: inference.StepRequest) -
     let programs = Programs { antigravity: .Some(program.clone()) }
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
     let asked = std.sync.Shared.new_mutex<Vec<str>>([])
-    let result = provide { Kept(sent.share()), Host(asked.share()), model_http.SystemTls, model_http.KeptConnections } {
+    let result = provide { Kept(sent.share()), Host(asked.share()), agent_program.NoRunningTurn, NoCodexServers, model_http.SystemTls, model_http.KeptConnections } {
         scope {
             let both = std.tasks.scope_token()
             let watch = fork {
@@ -357,13 +357,13 @@ test "stopping a turn" {
 sleep 60 & echo $! >pid
 text Hi
 ask q1 '{"toolCallId":"c1","name":"run_command","kind":"execute","rawInput":{"command":"slow"}}'
-ask q2 '{"toolCallId":"c2","name":"run_command","kind":"execute","rawInput":{"command":"fine"}}'
+ask q2 '{"toolCallId":"c2","name":"run_command","kind":"execute","rawInput":{"command":"slow, too"}}'
 sleep 0.2; echo x >stop
 "#
         let s = played(Play { turn }, asks("Hello"))?
         assert s.result is .Err(e) && e.kind is .Aborted
         assert s.sent == ["text Hi"]
-        // The second question waits for the first, so nobody was asked it.
+        // One question waits for the other, so nobody was asked it.
         assert s.asked.len() == 1
         let lines = s.note("heard").lines()
         let last = lines[lines.len() - 3..]

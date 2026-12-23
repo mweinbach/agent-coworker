@@ -1,0 +1,188 @@
+/// Rust and Blood must do the same with the same input. `fixtures/interop/codex_app_server.json` in
+/// `crates/cowork-providers/tests` has the inputs and what Rust makes of them, see
+/// `src/codex_app_server/blood_interop_tests.rs` there.
+namespace codex_app_server
+
+priv const NOW: str = "2026-12-01T00:00:00Z"
+
+priv fn cases(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    interop.cases("codex_app_server", name)?
+}
+
+priv fn check_same(what: str, blood: std.json.Value, rust: std.json.Value) { assert interop.difference(what, blood, rust) == .None }
+
+priv fn strs(v: std.json.Value) -> Vec<str> { [s.as_str() ?? "" for s in loose.items_of(v)] }
+
+priv fn is_on(v: std.json.Value, key: str) -> bool { interop.get(v, key) == loose.flag(true) }
+
+priv fn rights_in(v: std.json.Value) -> Option<Rights> {
+    if !v.is_object() { return .None }
+    let reach: Reach = match interop.str_in(v, "reach") { "ReadOnly" => .ReadOnly, "WorkspaceWrite" => .WorkspaceWrite, _ => .DangerFullAccess }
+    .Some(Rights { reach, network: is_on(v, "network"), yolo: is_on(v, "yolo"), read_only_role: is_on(v, "readOnlyRole"), target_paths: strs(interop.get(v, "targetPaths")) })
+}
+
+/// Rust's test only has `/tmp`.
+priv fn setup_in(input: std.json.Value, cwd: str) -> Setup {
+    Setup {
+        cwd: cwd.clone(), rights: rights_in(interop.get(input, "rights")), guarded: is_on(input, "guarded"),
+        writable_roots: strs(interop.get(input, "roots")), temp_dirs: ["/tmp"],
+        runtime: if loose.member(input, "runtime") is .Some(r) { .Some(Runtime { node: loose.string_at(r, "node"), python: loose.string_at(r, "python") }) } else { .None },
+    }
+}
+
+test "sandboxes are the same" {
+    provide { std.sys.Host } {
+        for c in cases("sandboxes")? {
+            let .Some(rights) = rights_in(interop.get(c, "rights")) else { return }
+            let s = sandbox_of(rights, setup_in(c, interop.str_in(c, "cwd")), true)
+            let made = loose.object([("mode", loose.text(s.mode)), ("policy", s.policy), ("approvals", loose.text(s.approvals)), ("webSearch", loose.flag(s.web_search))])
+            check_same(c.encode(), made, interop.get(c, "made"))
+        }
+    }
+}
+
+/// Without what Blood turns off and Rust doesn't, see `lib.blood`.
+priv fn as_rust(sent: std.json.Value) -> std.json.Value {
+    let .Some(all) = config_core.object_of(sent) else { return sent.clone() }
+    let .Some(config) = config_core.section(all, "config") else { return sent.clone() }
+    let features = config_core.section(config, "features") ?? Map.new()
+    assert features.remove("goals") == .Some(loose.flag(false))
+    let _ = features.remove("image_generation")
+    config.insert("features", config_core.object_value(features))
+    if config_core.section(config, "tools") is .Some(tools) {
+        let _ = tools.remove("update_plan")
+        config.insert("tools", config_core.object_value(tools))
+    }
+    all.insert("config", config_core.object_value(config))
+    config_core.object_value(all)
+}
+
+priv fn todo_list(todos: Vec<protocol.Todo>) -> std.json.Value { loose.list([interop.json_of<protocol.Todo>(t) for t in todos]) }
+
+/// Does what `providers` does with a program, and compares everything with Rust.
+priv fn check_step(c: std.json.Value) fails { wire.Invalid } {
+    let what = c.encode()
+    let input = interop.get(c, "input")
+    let request = interop.request_in(loose.string_at(input, "model") ?? "gpt-5.4", input)?
+    request.options.insert("cwd", loose.text("/usr"))
+    if loose.value_at(input, "allowed") is .Some(list) { request.allowed_tools = .Some(strs(list)) }
+    if loose.value_at(input, "stored") is .Some(stored) { request.continuation = .Some(wire.decode<inference.Continuation>(stored)?) }
+    let setup = setup_in(input, "/usr")
+    setup.takes_summary = interop.get(c, "takesSummary").as_bool()
+    let plan = Plan.of(request, setup)
+
+    let sent: Vec<std.json.Value> = []
+    let kept = plan.kept()
+    let refusal = loose.value_at(c, "refusal")
+    if kept is .Some(k) {
+        sent.push(loose.list([loose.text("thread/resume"), as_rust(plan.old_thread(k.thread_id))]))
+        if refusal is .Some(r) {
+            let code: Option<str> = if loose.value_at(r, "data") is .Some(d) { loose.string_at(d, "type") } else { .Some("-32600") }
+            let e = inference.CallError { message: interop.str_in(r, "message"), code }
+            if !is_forgotten(e) {
+                check_same(what, loose.list(sent), interop.get(c, "sent"))
+                return
+            }
+            kept = .None
+        }
+    }
+    let thread = "new"
+    if kept is .None { sent.push(loose.list([loose.text("thread/start"), as_rust(plan.new_thread())])) }
+    let known = if kept is .Some(k) { k.messages } else { 0 }
+    let turn = plan.turn(thread, known) catch { inference.CallError { .. } => std.json.Value.Null }
+    sent.push(loose.list([loose.text("turn/start"), turn]))
+    // Every turn starts the same, so the turns don't have it.
+    if loose.value_at(c, "sent") is .Some(rust) { check_same(what, loose.list(sent), rust) }
+
+    let events: Vec<inference.StreamEvent> = []
+    let todos: Vec<std.json.Value> = []
+    let reader = TurnReader.new(thread, "turn", request)
+    let read: Result<inference.StepResult, inference.CallError> = try {
+        for line in loose.items_of(interop.get(c, "says")) {
+            match reader.add(interop.str_in(line, "method"), interop.get(line, "params"), mut events)? {
+                .Nothing => {}
+                .Todos { todos: list } => todos.push(todo_list(list))
+                .Done => break
+            }
+        }
+        reader.finish("msg-1", NOW, mut events)
+    }
+    check_same(what, loose.list([interop.event_json(e) for e in events]), interop.get(c, "events"))
+    check_same(what, loose.list(todos), interop.get(c, "todos"))
+    let stored: std.json.Value = if read is .Ok(result) { interop.json_of<inference.Continuation>(plan.continuation(thread, [], result.message, NOW)) } else { .Null }
+    check_same(what, interop.end_json(read, "\0"), interop.get(c, "end"))
+    check_same(what, stored, interop.get(c, "stored"))
+}
+
+test "requests are the same" { provide { std.sys.Host } { for c in cases("steps")? { check_step(c)? } } }
+
+test "going on with a thread is the same" { provide { std.sys.Host } { for c in cases("resumed")? { check_step(c)? } } }
+
+test "turns are read the same" { provide { std.sys.Host } { for c in cases("turns")? { check_step(c)? } } }
+
+test "messages to a running turn are the same" {
+    provide { std.sys.Host } {
+        for c in cases("steers")? {
+            let content = [wire.decode<inference.ContentBlock>(b)? for b in loose.items_of(interop.get(c, "content"))]
+            let input: std.json.Value = if steer_input("Go", content) is .Some(parts) { loose.list(parts) } else { .Null }
+            check_same(c.encode(), input, interop.get(c, "input"))
+        }
+    }
+}
+
+test "threads that are gone are the same" {
+    provide { std.sys.Host } {
+        for c in cases("forgotten")? { check_same(c.encode(), loose.flag(is_forgotten(inference.CallError { message: interop.str_in(c, "message") })), interop.get(c, "forgotten")) }
+    }
+}
+
+test "what Codex asks is answered the same" {
+    provide { std.sys.Host } {
+        for c in cases("asks")? {
+            // Rust doesn't look at what the turn gave to Codex.
+            let request = inference.StepRequest { model: "m", turn_id: "t1", tools: [inference.ToolDefinition { name: n.clone(), description: "", parameters: .Null } for n in ["find", "fails", "mcp__srv__find"]] }
+            let allowed = interop.get(c, "allowed")
+            if !allowed.is_null() { request.allowed_tools = .Some(strs(allowed)) }
+            let params = interop.get(c, "params")
+            let answer: std.json.Value = .Null
+            let refusal: std.json.Value = .Null
+            match Plan.of(request, Setup { cwd: "/w" }).ask("thread", "turn", interop.str_in(c, "method"), params) {
+                .Answer { result } => answer = result
+                .Refuse { code, message } => refusal = loose.object([("code", std.json.Value.from_i64(code)), ("message", loose.text(message))])
+                .Run { name, args } => answer = tool_answer([text_item("${name} ${args.encode()}"), image_item("image/png", "aGk=")], name == "fails")
+                .Approve => answer = decision(is_on(params, "yes"))
+                .Question => answer = std.json.Value.parse("{\"answers\":{\"q\":{\"answers\":[\"a\"]}}}")?
+            }
+            check_same(c.encode(), answer, interop.get(c, "answer"))
+            check_same(c.encode(), refusal, interop.get(c, "refusal"))
+        }
+    }
+}
+
+test "connectors are the same" {
+    provide { std.sys.Host } {
+        for c in cases("connectors")? {
+            let answers = loose.items_of(interop.get(c, "answers"))
+            let event = no_connectors("s1")
+            if is_signed_in(answers[0]) {
+                let list = ConnectorList.new(answers[1])
+                let next: u64 = 2
+                loop {
+                    let more = list.add_servers(answers[next])
+                    next += 1
+                    if more is .None { break }
+                }
+                while next < answers.len() {
+                    let _ = list.add_apps(answers[next])
+                    next += 1
+                }
+                event = list.event("s1")
+            }
+            check_same(c.encode(), interop.json_of<protocol.OpenaiNativeConnectorsEvent>(event), interop.get(c, "event"))
+        }
+        for c in cases("connector_ids")? {
+            let sent: std.json.Value = try { loose.list([loose.text("config/value/write"), turn_connector(interop.str_in(c, "id"), false)?]) } catch { inference.CallError { .. } => .Null }
+            check_same(c.encode(), sent, interop.get(c, "sent"))
+        }
+    }
+}

@@ -1,0 +1,61 @@
+/// What Blood does differently from Rust on purpose, see `lib.blood`. The shared fixture can't have these.
+namespace codex_app_server
+
+priv const SETUP: Setup = Setup { cwd: "/w" }
+
+priv fn asking(allowed: Option<Vec<str>>) -> inference.StepRequest {
+    inference.StepRequest { model: "m", turn_id: "t1", allowed_tools: allowed.clone(), tools: [inference.ToolDefinition { name: "find", description: "", parameters: .Null }] }
+}
+
+/// The value of `features.name` in a new thread.
+priv fn feature(allowed: Option<Vec<str>>, name: str) -> std.json.Value { at(at(at(Plan.of(asking(allowed), SETUP).new_thread(), "config"), "features"), name) }
+
+test "goals are always off, and images as soon as there is a list" {
+    assert feature(.None, "goals") == loose.flag(false)
+    assert feature(.Some(["find"]), "goals") == loose.flag(false)
+    assert feature(.None, "image_generation") == .Null
+    assert feature(.Some(["find"]), "image_generation") == loose.flag(false)
+}
+
+priv fn call_of(tool: str, turn: str) -> std.json.Value {
+    loose.object([("threadId", loose.text("thread")), ("turnId", loose.text(turn)), ("tool", loose.text(tool)), ("arguments", loose.object([]))])
+}
+
+test "only tools of the turn run, and only for this turn" {
+    // Without a list of allowed tools.
+    let plan = Plan.of(asking(.None), SETUP)
+    assert plan.ask("thread", "turn", "item/tool/call", call_of("find", "turn")) is .Run { .. }
+    let missing: std.json.Value = if plan.ask("thread", "turn", "item/tool/call", call_of("bash", "turn")) is .Answer { result } { result } else { .Null }
+    assert at(missing, "success") == loose.flag(false)
+    assert plan.ask("thread", "turn", "item/tool/call", call_of("find", "older")) is .Refuse { .. }
+    assert plan.ask("other", "turn", "item/tool/call", call_of("find", "turn")) is .Refuse { .. }
+    // Nor does an approval count for another turn.
+    assert plan.ask("thread", "turn", "item/commandExecution/requestApproval", call_of("", "older")) is .Refuse { .. }
+    assert plan.ask("thread", "turn", "item/commandExecution/requestApproval", call_of("", "turn")) is .Approve
+    assert plan.ask("thread", "turn", "execCommandApproval", call_of("", "turn")) is .Refuse { .. }
+}
+
+test "a turn needs something to say" {
+    let said = try Plan.of(asking(.None), SETUP).turn("thread", 0)
+    assert said is .Err(_)
+}
+
+priv fn shown_after(bytes: u64) -> str {
+    let tools = Tools {}
+    let out: Vec<inference.StreamEvent> = []
+    tools.add_output("c1", "x".repeat(bytes), mut out)
+    let .ToolResult { result, .. } = out[0] else { return "" }
+    result.as_str() ?? ""
+}
+
+test "a preview that is just full isn't called truncated" {
+    assert shown_after(MOST_PREVIEW).len() == MOST_PREVIEW
+    let longer = shown_after(MOST_PREVIEW + 1)
+    assert longer.starts_with("[... earlier output truncated ...]\n")
+    assert longer.ends_with("\n${"x".repeat(MOST_PREVIEW)}")
+}
+
+test "tools in a template that doesn't end count" {
+    assert tools_in_script(r"`${tools.find()") == ["find"]
+    assert tools_in_script("`tools.find()").is_empty()
+}

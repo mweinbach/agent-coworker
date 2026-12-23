@@ -1,8 +1,8 @@
 /// `providers`: [[step]] asks a model for one answer.
 ///
 /// So far it has OpenAI, Anthropic, Google, Amazon Bedrock, and the providers that speak OpenAI's Chat Completions: Together,
-/// Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten. Antigravity is there too,
-/// which is a program that runs on this computer.
+/// Fireworks, Firepass, NVIDIA, MiniMax, LM Studio, OpenCode Go, OpenCode Zen and Baseten. Antigravity and
+/// Codex are there too, which are programs that run on this computer.
 ///
 /// Different from Rust on purpose:
 /// - A key that can't be in a header fails with a message that doesn't come from a library.
@@ -14,14 +14,15 @@
 /// - Each try of a step looks for Bedrock's credentials again, so that they can't run out while it waits. All
 ///   the ways to get them together have a minute. In Rust each has one.
 /// - Bedrock's redirects aren't followed, because the signature is only for one address.
-/// - What is different for Antigravity is in `antigravity_acp`. If a step with it fails before anyone has seen anything, it's
-///   tried again like the others. If it's stopped, the program is told, and gets a moment to save its session.
+/// - What is different for Antigravity is in `antigravity_acp`, and for Codex in `codex_app_server`. If a step with one
+///   of them fails before anyone has seen anything, it's tried again like the others. If it's stopped, the program is
+///   told, and gets a moment to save its session.
 namespace providers
 
 /// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.
 /// `programs` are for the providers that are one, see [[Programs.ready]]. They use `agent_program.HostTools` to run Cowork's
-/// tools and to ask for permission. The others don't need either. A step with a program is a whole turn, so
-/// `request.policy` should give it no time limit.
+/// tools and to ask for permission. Only Codex uses `agent_program.RunningTurn` and [[CodexServers]]. A step with a
+/// program is a whole turn, so `request.policy` should give it no time limit.
 ///
 /// `request.api_key` has to be there already if the provider needs one. `catalog` says what the models can do.
 /// Provide `model_http.KeptConnections` and `model_http.SystemTls` once for the whole program, so that all
@@ -31,8 +32,8 @@ pub fn step(
     programs: Programs,
 ) -> inference.StepResult
     needs {
-        inference.StreamOutput, agent_program.HostTools, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
-        std.sys.Fs, std.sys.Process, std.tasks.Tasks,
+        inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, CodexServers, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net,
+        std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     }
     fails { inference.CallError } {
     if chat_completions.Quirks.of(spec.id) is .Some(quirks) { return chat_step(spec, quirks, request, proxies)? }
@@ -43,6 +44,10 @@ pub fn step(
     if spec.id == .AntigravityAcp {
         let .Some(how) = programs.antigravity else { fail inference.CallError { message: "Antigravity isn't installed." } }
         return antigravity_step(spec, how, request, proxies)?
+    }
+    if spec.id == .CodexCli {
+        let .Some(codex) = programs.codex else { fail inference.CallError { message: "Codex isn't installed." } }
+        return codex_step(codex, request)?
     }
     fail inference.CallError { message: "The Blood build has no ${spec.display_name} yet." }
 }

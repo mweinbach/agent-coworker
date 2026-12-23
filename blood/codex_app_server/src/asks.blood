@@ -1,0 +1,52 @@
+/// What Codex asks us while a turn runs.
+namespace codex_app_server
+
+/// What to do about a request of Codex.
+pub enum Ask {
+    Answer { result: std.json.Value },
+    Refuse { code: i64, message: str },
+    /// Run our tool, and answer with [[tool_answer]].
+    Run { name: str, args: std.json.Value },
+    /// Ask whether Codex may, and answer with [[decision]].
+    Approve,
+    /// Ask the user. The answer goes to Codex as it is.
+    Question,
+}
+
+/// Reads a request. Whatever the turn may not use is refused here.
+pub fn Plan.ask(p: Plan, thread_id: str, turn_id: str, method: str, params: std.json.Value) -> Ask {
+    // JSON-RPC's codes for bad parameters and unknown methods.
+    if !is_about(params, thread_id, loose.string_at(params, "turnId"), turn_id) { return .Refuse { code: -32602, message: "This turn isn't running." } }
+    match method {
+        "item/tool/call" => {
+            let name = loose.string_at(params, "tool") ?? "unknown"
+            if !p.tools.any({ t => loose.string_at(t, "name") == .Some(name.clone()) }) {
+                return .Answer { result: tool_answer([text_item("Tool '${our_name(name)}' is not authorized for this turn.")], true) }
+            }
+            let args = at(params, "arguments")
+            .Run { name: our_name(name), args: if args.is_object() { args } else { loose.object([]) } }
+        }
+        "item/commandExecution/requestApproval" => if allows(p.allowed, SHELL_TOOLS) { .Approve } else { .Answer { result: decision(false) } }
+        "item/fileChange/requestApproval" => if allows(p.allowed, FILE_TOOLS) { .Approve } else { .Answer { result: decision(false) } }
+        "item/tool/requestUserInput" => if allows(p.allowed, QUESTION_TOOLS) { .Question } else { .Answer { result: loose.object([("answers", loose.object([]))]) } }
+        // More rights than the sandbox gives are never granted.
+        "item/permissions/requestApproval" => .Answer { result: loose.object([("permissions", loose.object([]))]) }
+        // We can't show the forms of MCP servers.
+        "mcpServer/elicitation/request" => .Answer { result: loose.object([("action", loose.text("decline")), ("content", .Null), ("_meta", .Null)]) }
+        _ => .Refuse { code: -32603, message: "Unsupported server request method: ${method}" }
+    }
+}
+
+pub fn decision(approved: bool) -> std.json.Value { loose.object([("decision", loose.text(if approved { "accept" } else { "decline" }))]) }
+
+/// `items` are from [[text_item]] and [[image_item]].
+pub fn tool_answer(items: Vec<std.json.Value>, is_error: bool) -> std.json.Value {
+    loose.object([("contentItems", loose.list(items)), ("success", loose.flag(!is_error))])
+}
+
+pub fn text_item(text: str) -> std.json.Value { loose.object([("type", loose.text("inputText")), ("text", loose.text(text))]) }
+
+/// `data` is Base64.
+pub fn image_item(mime: str, data: str) -> std.json.Value {
+    loose.object([("type", loose.text("inputImage")), ("imageUrl", loose.text("data:${mime};base64,${data}"))])
+}

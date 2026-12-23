@@ -1,0 +1,41 @@
+/// How many tokens a turn used. Codex counts for the whole thread.
+namespace codex_app_server
+
+struct Usage {
+    /// What the thread had used before this turn.
+    priv before: Option<protocol.TurnUsage> = .None,
+    priv total: Option<protocol.TurnUsage> = .None,
+}
+
+/// `report` has the thread's total and what the last request to the model used. There is one after every request.
+fn Usage.add(mut u: Usage, report: std.json.Value) {
+    let .Some(total) = loose.value_at(report, "total") else { return }
+    if u.before is .None { u.before = .Some(minus(counts_in(total), counts_in(at(report, "last")))) }
+    u.total = .Some(counts_in(total))
+}
+
+fn Usage.of_turn(u: Usage) -> protocol.TurnUsage {
+    let nothing = protocol.TurnUsage { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+    let (.Some(total), .Some(before)) = (u.total.clone(), u.before.clone()) else { return nothing }
+    minus(total, before)
+}
+
+priv fn counts_in(v: std.json.Value) -> protocol.TurnUsage {
+    let (input, output) = (loose.count_at(v, "inputTokens") ?? 0, loose.count_at(v, "outputTokens") ?? 0)
+    protocol.TurnUsage {
+        prompt_tokens: input, completion_tokens: output, total_tokens: loose.count_at(v, "totalTokens") ?? input.saturating_add(output),
+        cached_prompt_tokens: loose.count_at(v, "cachedInputTokens"), cache_write_prompt_tokens: loose.count_at(v, "cacheWriteInputTokens"),
+        reasoning_output_tokens: loose.count_at(v, "reasoningOutputTokens"),
+    }
+}
+
+priv fn minus(a: protocol.TurnUsage, b: protocol.TurnUsage) -> protocol.TurnUsage {
+    protocol.TurnUsage {
+        prompt_tokens: a.prompt_tokens.saturating_sub(b.prompt_tokens), completion_tokens: a.completion_tokens.saturating_sub(b.completion_tokens),
+        total_tokens: a.total_tokens.saturating_sub(b.total_tokens), cached_prompt_tokens: less(a.cached_prompt_tokens, b.cached_prompt_tokens),
+        cache_write_prompt_tokens: less(a.cache_write_prompt_tokens, b.cache_write_prompt_tokens),
+        reasoning_output_tokens: less(a.reasoning_output_tokens, b.reasoning_output_tokens),
+    }
+}
+
+priv fn less(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(n) { .Some(n.saturating_sub(b ?? 0)) } else { .None } }

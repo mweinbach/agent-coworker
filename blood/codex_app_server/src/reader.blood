@@ -1,0 +1,217 @@
+/// Reads what Codex tells about a turn.
+namespace codex_app_server
+
+/// One message of the model. Each is a text block of its own.
+priv struct Said {
+    id: str,
+    text: str = "",
+    phase: Option<inference.TextPhase> = .None,
+    began: bool = false,
+    ended: bool = false,
+}
+
+pub struct TurnReader {
+    priv thread_id: str,
+    /// Codex's id of the turn, and ours.
+    priv turn_id: str,
+    priv our_turn: str,
+    priv model: str,
+    priv texts: Vec<Said> = [],
+    priv thoughts: Thoughts = Thoughts {},
+    priv tools: Tools = Tools {},
+    priv scripts: Scripts = Scripts {},
+    priv usage: Usage = Usage {},
+    /// The turn as Codex says it at the end.
+    priv end: Option<std.json.Value> = .None,
+}
+
+pub fn TurnReader.new(thread_id: str, turn_id: str, request: inference.StepRequest) -> TurnReader {
+    TurnReader { thread_id: thread_id.clone(), turn_id: turn_id.clone(), our_turn: request.turn_id.clone(), model: request.model.clone() }
+}
+
+/// What [[TurnReader.add]] found besides events.
+pub enum Heard {
+    Nothing,
+    /// The plan has changed. This is all of it.
+    Todos { todos: Vec<protocol.Todo> },
+    /// The turn is over.
+    Done,
+}
+
+/// Takes a notification and adds what it means to `out`. Fails if it says that the turn failed.
+pub fn TurnReader.add(mut r: TurnReader, method: str, params: std.json.Value, mut out: Vec<inference.StreamEvent>) -> Heard fails { inference.CallError } {
+    let turn = at(params, "turn")
+    if !is_about(params, r.thread_id, if turn.is_object() { loose.string_at(turn, "id") } else { loose.string_at(params, "turnId") }, r.turn_id) { return .Nothing }
+    let item = at(params, "item")
+    match method {
+        "item/started" | "item/completed" => r.take_item(item, method == "item/completed", mut out)
+        "item/agentMessage/delta" => {
+            let i = r.place_of(loose.string_at(params, "itemId") ?? "")
+            let more = loose.string_at(params, "delta") ?? ""
+            if more != "" { r.add_text(i, more, mut out) }
+        }
+        "item/reasoning/summaryPartAdded" => r.thoughts.end_part()
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => r.thoughts.add(loose.string_at(params, "delta") ?? "", r.our_turn, mut out)
+        "item/commandExecution/outputDelta" => {
+            r.thoughts.close(mut out)
+            r.tools.add_output(loose.string_at(params, "itemId") ?? "", loose.string_at(params, "delta") ?? "", mut out)
+        }
+        "item/fileChange/patchUpdated" => {
+            r.thoughts.close(mut out)
+            r.tools.show_changes(loose.string_at(params, "itemId") ?? "", at(params, "changes"), mut out)
+        }
+        "rawResponseItem/completed" => {
+            let shown: Vec<inference.StreamEvent> = []
+            r.scripts.add(item, mut shown)
+            if !shown.is_empty() { r.thoughts.close(mut out) }
+            out.append_cloned(shown)
+        }
+        "thread/tokenUsage/updated" => r.usage.add(at(params, "tokenUsage"))
+        "turn/plan/updated" => return .Todos { todos: todos_in(at(params, "plan")) }
+        // With `willRetry` Codex tries again itself. How the turn ends comes later in any case.
+        "error" => if at(params, "willRetry") != loose.flag(true) {
+            r.tools.fail_open(trimmed_at(at(params, "error"), "message") ?? "codex app-server error", mut out)
+        }
+        "turn/completed" => {
+            check_end(turn)?
+            r.end = .Some(turn)
+            return .Done
+        }
+        _ => {}
+    }
+    .Nothing
+}
+
+/// Whether `params` is about this turn, or doesn't say.
+fn is_about(params: std.json.Value, thread_id: str, turn: Option<str>, turn_id: str) -> bool {
+    (loose.string_at(params, "threadId") ?? thread_id) == thread_id && (turn ?? turn_id) == turn_id
+}
+
+priv fn todos_in(plan: std.json.Value) -> Vec<protocol.Todo> {
+    let out: Vec<protocol.Todo> = []
+    for step in loose.items_of(plan) {
+        let .Some(content) = loose.text_at(step, "step") else { continue }
+        let status: protocol.TodoStatus = match loose.string_at(step, "status") ?? "" { "completed" => .Completed, "inProgress" => .InProgress, _ => .Pending }
+        out.push(protocol.Todo { content: content.clone(), status, active_form: content })
+    }
+    out
+}
+
+priv fn TurnReader.take_item(mut r: TurnReader, item: std.json.Value, is_done: bool, mut out: Vec<inference.StreamEvent>) {
+    let kind = loose.string_at(item, "type") ?? ""
+    if kind == "agentMessage" { r.take_message(item, is_done, mut out) }
+    if !is_tool(item) || (kind == "dynamicToolCall" && r.scripts.takes_tool(item, is_done)) { return }
+    r.thoughts.close(mut out)
+    let is_new = if is_done { r.tools.end(item, mut out) } else { r.tools.start(item, mut out) }
+    if is_new && kind == "commandExecution" { r.scripts.saw_command() }
+}
+
+priv fn TurnReader.place_of(mut r: TurnReader, id: str) -> u64 {
+    for i in 0..r.texts.len() { if r.texts[i].id == id { return i } }
+    r.texts.push(Said { id: id.clone() })
+    r.texts.len() - 1
+}
+
+priv fn TurnReader.begin_text(mut r: TurnReader, i: u64, mut out: Vec<inference.StreamEvent>) {
+    if r.texts[i].began { return }
+    r.thoughts.close(mut out)
+    r.texts[i].began = true
+    out.push(.TextStart { block_index: i, phase: r.texts[i].phase })
+}
+
+priv fn TurnReader.add_text(mut r: TurnReader, i: u64, more: str, mut out: Vec<inference.StreamEvent>) {
+    r.thoughts.close(mut out)
+    r.begin_text(i, mut out)
+    r.texts[i].text.push(more)
+    out.push(.TextDelta { block_index: i, delta: more.clone(), phase: r.texts[i].phase })
+}
+
+priv fn TurnReader.end_text(mut r: TurnReader, i: u64, mut out: Vec<inference.StreamEvent>) {
+    if !r.texts[i].began || r.texts[i].ended { return }
+    r.texts[i].ended = true
+    out.push(.TextEnd { block_index: i, text: r.texts[i].text.clone(), phase: r.texts[i].phase })
+}
+
+priv fn TurnReader.take_message(mut r: TurnReader, item: std.json.Value, is_done: bool, mut out: Vec<inference.StreamEvent>) {
+    let i = r.place_of(loose.string_at(item, "id") ?? "")
+    r.texts[i].phase = config_core.either(inference.TextPhase.of(loose.string_at(item, "phase") ?? ""), r.texts[i].phase)
+    if !is_done {
+        r.begin_text(i, mut out)
+        return
+    }
+    let whole = loose.string_at(item, "text") ?? ""
+    // Maybe none of it came in pieces.
+    if !r.texts[i].began && whole != "" { r.add_text(i, whole, mut out) }
+    if whole != "" { r.texts[i].text = whole }
+    r.end_text(i, mut out)
+}
+
+/// The whole answer, once [[TurnReader.add]] has said that the turn is over. Ends what is still open.
+pub fn TurnReader.finish(mut r: TurnReader, id: str, created_at: str, mut out: Vec<inference.StreamEvent>) -> inference.StepResult {
+    r.thoughts.close(mut out)
+    for i in 0..r.texts.len() { r.end_text(i, mut out) }
+    let content: Vec<inference.ContentBlock> = []
+    if r.thoughts.all != "" { content.push(.Thinking { text: r.thoughts.all.clone() }) }
+    let text = r.final_text()
+    if text != "" { content.push(.Text { text }) }
+    inference.StepResult {
+        message: inference.Message {
+            id: id.clone(), role: .Assistant, content, provider: .Some(ID.clone()), api: .Some(API.clone()), model: .Some(r.model.clone()), stop_reason: .Some(.Stop),
+            created_at: created_at.clone(),
+        },
+        usage: r.usage.of_turn(),
+    }
+}
+
+/// What the model said along the way only shows. The rest is the answer.
+priv fn TurnReader.final_text(r: TurnReader) -> str {
+    let out: Vec<str> = []
+    for item in loose.items_of(at(r.end ?? .Null, "items")) {
+        if loose.string_at(item, "type") != .Some("agentMessage") || loose.string_at(item, "phase") == .Some("commentary") { continue }
+        if loose.text_at(item, "text") is .Some(s) { out.push(s) }
+    }
+    // Codex mostly leaves the items out.
+    if out.is_empty() {
+        for t in r.texts { if !(t.phase is .Some(.Commentary)) { if config_core.non_empty(t.text) is .Some(s) { out.push(s) } } }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The model's thoughts. They come in parts, and what shows in between splits them into streams.
+priv struct Thoughts {
+    /// Those of the whole turn.
+    all: str = "",
+    /// Those of the open stream, if there is one.
+    now: str = "",
+    is_open: bool = false,
+    streams: u64 = 0,
+    /// A part has ended, so there is a blank line before the next.
+    has_gap: bool = false,
+    id: str = "",
+}
+
+priv fn Thoughts.end_part(mut t: Thoughts) { t.has_gap = t.is_open }
+
+priv fn Thoughts.add(mut t: Thoughts, delta: str, turn: str, mut out: Vec<inference.StreamEvent>) {
+    if delta == "" { return }
+    if !t.is_open {
+        t.id = if t.streams == 0 { "${turn}:codex-think" } else { "${turn}:codex-think-${t.streams}" }
+        t.streams += 1
+        t.is_open = true
+        out.push(.ThinkingStart { stream_id: t.id.clone(), mode: .Summary })
+    }
+    let gap = if !t.has_gap || t.now.ends_with("\n\n") { "" } else if t.now.ends_with("\n") { "\n" } else { "\n\n" }
+    t.has_gap = false
+    let more = "${gap}${delta}"
+    t.all.push(more)
+    t.now.push(more)
+    out.push(.ThinkingDelta { stream_id: t.id.clone(), mode: .Summary, delta: more })
+}
+
+priv fn Thoughts.close(mut t: Thoughts, mut out: Vec<inference.StreamEvent>) {
+    if !t.is_open { return }
+    out.push(.ThinkingEnd { stream_id: t.id.clone(), mode: .Summary, text: t.now.clone() })
+    t.is_open = false
+    t.has_gap = false
+    t.now = ""
+}

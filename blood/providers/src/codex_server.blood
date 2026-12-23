@@ -1,0 +1,131 @@
+/// Codex's app server as a program, and the one that waits for the next turn of a session.
+namespace providers
+
+/// What it takes to start Codex. [[Programs.ready]] makes one.
+pub struct Codex {
+    /// What starts the app server, with all its arguments.
+    pub command: str,
+    pub args: Vec<str>,
+    /// `~/.cowork`. Codex keeps its settings, its login and its threads in there.
+    pub home: str,
+    /// Our environment. Codex gets it without other providers' keys.
+    pub env: std.sys.EnvMap,
+    /// Cowork's version.
+    pub version: str,
+    /// The options of a request can have another `cwd`.
+    pub setup: codex_app_server.Setup,
+}
+
+priv fn Codex.launch(c: Codex) -> agent_program.Launch needs { std.sys.Fs } fails { inference.CallError } {
+    let cwd = c.setup.cwd
+    agent_program.Launch { name: "Codex", command: c.command.clone(), args: c.args.clone(), cwd: cwd.clone(), env: agent_runtimes.codex_env(c.home, c.env, cwd)? }
+}
+
+/// An app server that runs.
+pub linear struct CodexServer {
+    priv peer: agent_program.Peer,
+    /// See [[Codex.key]].
+    priv key: str,
+}
+
+/// Starts one and greets it.
+fn CodexServer.start(codex: Codex) -> CodexServer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let peer = agent_program.Peer.start(codex.launch()?, false)?
+    let greeted = try {
+        let _ = peer.call("initialize", codex_app_server.hello(codex.version), agent_program.CALL_MS)?
+        peer.tell("initialized", loose.object([]))?
+    }
+    match greeted {
+        .Ok(_) => CodexServer { peer, key: "" }
+        .Err(e) => {
+            peer.close()
+            fail e
+        }
+    }
+}
+
+fn CodexServer.call(mut s: CodexServer, method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { inference.CallError } {
+    s.peer.call(method, params, agent_program.CALL_MS)?
+}
+
+fn CodexServer.close(move s: CodexServer) needs { std.sys.Clock, std.sys.Process } {
+    let CodexServer { peer, .. } = move s
+    peer.close()
+}
+
+/// Reads what it said since its last turn. False if it has ended, or if it wants something, because then a turn
+/// runs that we don't know of.
+priv fn CodexServer.is_quiet(mut s: CodexServer) -> bool {
+    let nothing = agent_program.Outbox.new(false)
+    defer nothing.close()
+    loop {
+        match (try s.peer.next(nothing)) {
+            .Ok(.None) => return true
+            .Ok(.Some(.Call { .. })) => return false
+            .Ok(.Some(_)) => {}
+            .Err(_) => return false
+        }
+    }
+}
+
+/// Everything about a server and its thread that can't change between two turns. `thread` is what would resume the
+/// thread.
+fn Codex.key(c: Codex, thread: std.json.Value) -> str needs { std.sys.Fs } fails { inference.CallError } {
+    let launch = c.launch()?
+    let parts: Vec<std.json.Value> = [loose.text(launch.command), loose.text(launch.cwd), loose.text(c.version), thread.clone()]
+    for a in launch.args { parts.push(loose.text(a)) }
+    for e in launch.env.entries_bytes() { parts.push(loose.text("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}")) }
+    loose.list(parts).encode()
+}
+
+/// The app server that waits for the next turn of a session, with the thread of the last one loaded.
+pub shareable service CodexServers {
+    /// The one that waits, if it was given with the same `key` and still runs. If not, it's closed.
+    fn take(key: str) -> Option<CodexServer>;
+    /// Keeps `s` for the next turn, and closes the one that was waiting.
+    fn give(move s: CodexServer);
+    /// Closes the one that waits. Codex reads its login and its settings only when it starts, so call this when they
+    /// change, or when the user leaves the session alone.
+    fn end_idle();
+}
+
+/// Keeps one. Provide it once for each session.
+pub layer KeptCodexServer: CodexServers needs { std.sys.Clock, std.sys.Process } {
+    let idle: std.sync.Mutex<Option<CodexServer>> = std.sync.Mutex.new(.None)
+    defer end(move idle)
+
+    fn take(key: str) -> Option<CodexServer> {
+        match swap(idle, .None) {
+            .None => .None
+            .Some(s) => if s.key == key && s.is_quiet() { .Some(s) } else {
+                s.close()
+                .None
+            }
+        }
+    }
+
+    fn give(move s: CodexServer) { close_any(swap(idle, .Some(s))) }
+
+    fn end_idle() { close_any(swap(idle, .None)) }
+}
+
+/// Puts `next` in the place of what is there, and returns that.
+priv fn swap(idle: std.sync.Mutex<Option<CodexServer>>, move next: Option<CodexServer>) -> Option<CodexServer> {
+    idle.with { mut one => std.mem.replace(mut one, move next) }
+}
+
+priv fn end(move idle: std.sync.Mutex<Option<CodexServer>>) needs { std.sys.Clock, std.sys.Process } { close_any(std.sync.Mutex.into_inner(move idle)) }
+
+priv fn close_any(move s: Option<CodexServer>) needs { std.sys.Clock, std.sys.Process } {
+    match move s {
+        .Some(one) => one.close()
+        .None => {}
+    }
+}
+
+/// Keeps none, so every turn starts its own.
+pub layer NoCodexServers: CodexServers needs { std.sys.Clock, std.sys.Process } {
+    fn take(_key: str) -> Option<CodexServer> { .None }
+    fn give(move s: CodexServer) { s.close() }
+    fn end_idle() {}
+}

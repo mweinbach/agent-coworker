@@ -5,6 +5,7 @@
 /// - [[Program]] is the running program, and [[Peer]] speaks JSON-RPC with it. One task owns both. Whoever else has
 ///   something to send puts it into an [[Outbox]].
 /// - [[HostTools]] is what the program may ask Cowork for: to run a tool, to let it do something, or to ask the user.
+/// - [[RunningTurn]] brings it what the user says while the turn runs, and shows its plan.
 /// - [[ToolServer]] offers Cowork's tools to a program that speaks MCP.
 /// - [[KeyBroker]] sends the program's requests to its provider, so that the program never sees the key.
 /// - [[FileChanges]] keeps files still while we decide whether the program may touch them.

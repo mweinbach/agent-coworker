@@ -1,0 +1,94 @@
+/// The connectors that come with a ChatGPT account, such as Gmail. Codex calls them apps.
+namespace codex_app_server
+
+/// Whether the answer to `account/read` says that someone is signed in.
+pub fn is_signed_in(answer: std.json.Value) -> bool { at(answer, "account").is_object() }
+
+/// What the app gets when nobody is.
+pub fn no_connectors(session_id: str) -> protocol.OpenaiNativeConnectorsEvent {
+    protocol.OpenaiNativeConnectorsEvent {
+        session_id: session_id.clone(), connectors: [], enabled_connector_ids: [], authenticated: false,
+        message: .Some("Sign in with ChatGPT to load OpenAI native connectors."),
+    }
+}
+
+/// Collects connectors from the pages of Codex's lists.
+pub struct ConnectorList {
+    /// Codex's settings for them.
+    priv settings: std.json.Value,
+    priv found: Map<str, protocol.OpenaiNativeConnector> = Map.new(),
+}
+
+/// `answer` is what `config/read` said.
+pub fn ConnectorList.new(answer: std.json.Value) -> ConnectorList { ConnectorList { settings: at(at(answer, "config"), "apps") } }
+
+priv fn ConnectorList.setting(l: ConnectorList, id: str) -> Option<bool> { at(at(l.settings, id), "enabled").as_bool() }
+
+pub fn ConnectorList.is_empty(l: ConnectorList) -> bool { l.found.len() == 0 }
+
+/// Takes a page of `mcpServerStatus/list`. The tools there say which connector they belong to. Returns where the
+/// next page begins, if there is one.
+pub fn ConnectorList.add_servers(mut l: ConnectorList, page: std.json.Value) -> Option<str> {
+    for server in loose.items_of(at(page, "data")) {
+        let .Object { values, .. } = at(server, "tools") else { continue }
+        for i in 0..values.len() {
+            let about = at(values[i], "_meta")
+            let .Some(id) = either_at(about, "connector_id", "connectorId") else { continue }
+            if l.found.contains(id) { continue }
+            let c = connector(id, either_at(about, "connector_name", "connectorName"), l.setting(id) ?? true)
+            c.description = either_at(about, "connector_description", "connectorDescription")
+            l.found.insert(id, c)
+        }
+    }
+    trimmed_at(page, "nextCursor")
+}
+
+priv fn connector(id: str, name: Option<str>, is_enabled: bool) -> protocol.OpenaiNativeConnector {
+    protocol.OpenaiNativeConnector {
+        id: id.clone(), name: name.clone() ?? id.clone(), description: .None, logo_url: .None, logo_url_dark: .None, distribution_channel: .None, install_url: .None,
+        is_workspace_connector: .None, is_accessible: .Some(true), is_enabled, app_metadata: .None, labels: .None,
+    }
+}
+
+priv fn either_at(v: std.json.Value, a: str, b: str) -> Option<str> { config_core.either(trimmed_at(v, a), trimmed_at(v, b)) }
+
+/// Takes a page of `app/list`, for when no server has any. Returns where the next page begins, if there is one.
+pub fn ConnectorList.add_apps(mut l: ConnectorList, page: std.json.Value) -> Option<str> {
+    for app in loose.items_of(at(page, "data")) {
+        let .Some(id) = trimmed_at(app, "id") else { continue }
+        let c = connector(id, trimmed_at(app, "name"), config_core.either(l.setting(id), at(app, "isEnabled").as_bool()) ?? true)
+        c.description = loose.string_at(app, "description")
+        c.logo_url = loose.string_at(app, "logoUrl")
+        c.logo_url_dark = loose.string_at(app, "logoUrlDark")
+        c.distribution_channel = loose.string_at(app, "distributionChannel")
+        c.install_url = loose.string_at(app, "installUrl")
+        c.is_accessible = .Some(at(app, "isAccessible").as_bool() ?? true)
+        l.found.insert(id, c)
+    }
+    trimmed_at(page, "nextCursor")
+}
+
+pub fn ConnectorList.event(l: ConnectorList, session_id: str) -> protocol.OpenaiNativeConnectorsEvent {
+    let ids = [id.clone() for id in l.found.keys_view()]
+    ids.sort()
+    let connectors: Vec<protocol.OpenaiNativeConnector> = []
+    let enabled: Vec<str> = []
+    for id in ids {
+        let .Some(c) = l.found.get_cloned(id) else { continue }
+        if c.is_enabled { enabled.push(id.clone()) }
+        connectors.push(c)
+    }
+    protocol.OpenaiNativeConnectorsEvent { session_id: session_id.clone(), connectors, enabled_connector_ids: enabled, authenticated: true, message: .None }
+}
+
+/// `config/value/write`, to turn a connector on or off. The id becomes a part of the setting's path, so it can't have
+/// anything that means something there.
+pub fn turn_connector(id: str, enabled: bool) -> std.json.Value fails { inference.CallError } {
+    let .Some(clean) = config_core.non_empty(id) else { fail inference.CallError { message: "connectorId is required." } }
+    for c in clean.chars() {
+        if c < 32 || (c >= 127 && c < 160) || std.text.is_whitespace(c) || c is '.' | '"' | '\'' | '[' | ']' | '\\' {
+            fail inference.CallError { message: "connectorId contains an invalid character." }
+        }
+    }
+    loose.object([("keyPath", loose.text("apps.${clean}.enabled")), ("value", loose.flag(enabled)), ("mergeStrategy", loose.text("upsert"))])
+}

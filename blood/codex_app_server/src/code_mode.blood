@@ -1,0 +1,304 @@
+/// Scripts of code mode: the model writes JavaScript that calls several tools, and Codex runs it.
+///
+/// A script shows as one call, named after the tools in it. A tool of ours that it calls while it waits for its
+/// first result shows on its own, and then the script doesn't. One that it calls later belongs to the script.
+namespace codex_app_server
+
+/// What a script does now.
+@derive(Eq)
+priv enum Stage {
+    /// Codex runs it and hasn't said anything yet.
+    Started { call: str },
+    /// It goes on in the background, and the model can wait for this cell.
+    InCell { cell: str },
+    /// The model waits for it with this call.
+    Awaited { call: str },
+}
+
+priv struct Script {
+    is_at: Stage,
+    /// The call it shows as.
+    call: str,
+    name: str,
+    /// What the call shows.
+    args: Map<str, std.json.Value>,
+    /// The tools it calls, as [[plain_name]] writes them.
+    tools: Vec<str> = [],
+    /// One of its tools shows, so it doesn't.
+    hidden: bool = false,
+    sources: Vec<std.json.Value> = [],
+}
+
+struct Scripts {
+    priv running: Vec<Script> = [],
+    /// The calls of tools that belong to a script, and the script's call.
+    priv inner: Map<str, str> = Map.new(),
+}
+
+priv fn Scripts.take(mut s: Scripts, is_at: Stage) -> Option<Script> {
+    for i in 0..s.running.len() { if s.running[i].is_at == is_at { return s.running.try_remove(i) } }
+    .None
+}
+
+priv fn Scripts.put(mut s: Scripts, script: Script, is_at: Stage) {
+    let _ = s.take(is_at)
+    let new = script.clone()
+    new.is_at = is_at.clone()
+    s.running.push(new)
+}
+
+/// A command of Codex's own began. It doesn't say which script it comes from, so this only counts if there is just
+/// one that does nothing but run commands.
+fn Scripts.saw_command(mut s: Scripts) {
+    let found: Vec<u64> = []
+    for i in 0..s.running.len() {
+        let r = s.running[i]
+        if r.is_at is .Started { .. } && (r.tools.contains("execcommand") || r.tools.contains("shellcommand")) { found.push(i) }
+    }
+    if found.len() == 1 && s.running[found[0]].tools.len() == 1 { s.running[found[0]].hidden = true }
+}
+
+/// Whether a call of one of our tools belongs to a script that shows, so that it doesn't show itself.
+fn Scripts.takes_tool(mut s: Scripts, item: std.json.Value, is_done: bool) -> bool {
+    let id = loose.string_at(item, "id") ?? ""
+    if is_done {
+        let .Some(call) = s.inner.remove(id) else { return false }
+        let found = sources_in(at(item, "contentItems"))
+        for i in 0..s.running.len() { if s.running[i].call == call { s.running[i].sources.append_cloned(found) } }
+        return true
+    }
+    let tool = loose.string_at(item, "tool") ?? ""
+    for i in 0..s.running.len() {
+        if s.running[i].is_at is .Started { .. } && s.running[i].calls(tool) {
+            s.running[i].hidden = true
+            return false
+        }
+    }
+    for awaited in [false, true] {
+        for r in s.running {
+            if !r.hidden && (r.is_at is .Awaited { .. }) == awaited && !(r.is_at is .Started { .. }) && r.calls(tool) {
+                s.inner.insert(id, r.call.clone())
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn Script.calls(s: Script, tool: str) -> bool { s.tools.contains(plain_name(tool)) || s.tools.contains(plain_name(our_name(tool))) }
+
+/// Scripts write `exec_command` or `execCommand`.
+priv fn plain_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() { if is_letter(name.byte(i)) || is_digit(name.byte(i)) { out.push_byte(name.byte(i)) } }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(out))
+}
+
+priv const UNNAMED: str = "codeExecution"
+
+/// Reads an item as the model's API sent it.
+fn Scripts.add(mut s: Scripts, item: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    let .Some(call) = loose.text_at(item, "call_id") else { return }
+    match loose.string_at(item, "type") ?? "" {
+        "custom_tool_call" => {
+            if !((loose.string_at(item, "name") ?? "") is "exec" | "functions.exec") { return }
+            let code = loose.string_at(item, "input") ?? ""
+            let names = tools_in_script(code)
+            let tools: Vec<str> = []
+            for n in names { if !tools.contains(plain_name(n)) { tools.push(plain_name(n)) } }
+            // The call shows once we know whether its tools do.
+            s.put(Script { is_at: .Started { call: call.clone() }, call: call.clone(), name: script_name(names), args: arguments_of(code), tools }, .Started { call })
+        }
+        "custom_tool_call_output" => {
+            let .Some(script) = s.take(.Started { call: call.clone() }) else { return }
+            if !script.hidden { show_call(call, script.name, script.args, mut out) }
+            s.go_on(script, at(item, "output"), mut out)
+        }
+        "function_call" => {
+            if !((loose.string_at(item, "name") ?? "") is "wait" | "functions.wait") { return }
+            let args = arguments_of(loose.string_at(item, "arguments") ?? "")
+            let cell = if args.get_view("cell_id") is .Some(c) { c.as_str() ?? "" } else { "" }
+            let script = s.take(.InCell { cell: cell.clone() }) ?? {
+                // It began before this turn.
+                show_call(call, UNNAMED, args, mut out)
+                Script { is_at: .InCell { cell }, call: call.clone(), name: UNNAMED.clone(), args }
+            }
+            s.put(script, .Awaited { call })
+        }
+        "function_call_output" => if s.take(.Awaited { call }) is .Some(script) { s.go_on(script, at(item, "output"), mut out) }
+        _ => {}
+    }
+}
+
+/// The script gave `output`. It either ended with that or runs on in a cell.
+priv fn Scripts.go_on(mut s: Scripts, script: Script, output: std.json.Value, mut out: Vec<inference.StreamEvent>) {
+    if cell_in(output) is .Some(cell) {
+        s.put(script, .InCell { cell })
+    } else if !script.hidden { out.push(.ToolResult { key: script.call.clone(), name: script.name.clone(), result: with_sources(output, script.sources) }) }
+}
+
+/// The arguments if they are an object, or else the text as code.
+priv fn arguments_of(text: str) -> Map<str, std.json.Value> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    config_core.object_of(v) ?? {
+        let code: Map<str, std.json.Value> = Map.new()
+        code.insert("code", loose.text(text))
+        code
+    }
+}
+
+/// The cell in `Script running with cell ID 7`.
+priv fn cell_in(output: std.json.Value) -> Option<str> {
+    match output {
+        .Str { value } => {
+            let phrase = "script running with cell id"
+            let lower = std.text.ascii_lower_str(value)
+            let from: u64 = 0
+            loop {
+                from = (lower.find_from(phrase, from) catch { NotFound {} => return .None }) + phrase.len()
+                let start = skip_space(value, from)
+                let end = start
+                while end < value.len() && value.byte(end) != '.' && !is_space(value.byte(end)) { end += 1 }
+                if start > from && end > start { return .Some(value[start..end].clone()) }
+            }
+        }
+        .List { .. } => {
+            for x in loose.items_of(output) { if cell_in(x) is .Some(c) { return .Some(c) } }
+            .None
+        }
+        .Object { values, .. } => {
+            for i in 0..values.len() { if cell_in(values[i]) is .Some(c) { return .Some(c) } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+fn script_name(tools: Vec<str>) -> str {
+    match tools.len() {
+        0 => UNNAMED.clone()
+        1 => tools[0].clone()
+        2 => "${tools[0]} + ${tools[1]}"
+        n => "${tools[0]} + ${n - 1} more"
+    }
+}
+
+/// The names in the calls `tools.name(…)` and `tools["name"](…)`, in order. Those in strings and comments don't
+/// count, but those in the `${…}` of a template do.
+fn tools_in_script(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // How many braces are open in each `${…}` that we are in, from the outermost.
+    let open: Vec<u64> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let c = code.byte(i)
+        if c == '"' || c == '\'' {
+            i = skip_quoted(code, i)
+            continue
+        }
+        if skip_comment(code, i) is .Some(end) {
+            i = end
+            continue
+        }
+        let in_template = !open.is_empty()
+        if c == '`' || (c == '}' && in_template && open[open.len() - 1] == 0) {
+            // Either a template begins, or we are back in one.
+            if c == '}' { open.truncate(open.len() - 1) }
+            i = skip_template_text(code, i + 1)
+            if i > 0 && i <= code.len() && code.byte(i - 1) == '{' { open.push(0) }
+            continue
+        }
+        if in_template && c == '{' { open[open.len() - 1] += 1 }
+        if in_template && c == '}' { open[open.len() - 1] -= 1 }
+        let end = word_end(code, i)
+        if end == i {
+            i += 1
+            continue
+        }
+        let is_tools = code[i..end] == "tools"
+        i = end
+        if is_tools { if called_name(code, end) is .Some(name) { if !out.contains(name) { out.push(name) } } }
+    }
+    out
+}
+
+/// The name in `.name(`, `?.name(` or `["name"](` at `from`.
+priv fn called_name(code: str, from: u64) -> Option<str> {
+    let i = skip_blank(code, from)
+    if byte_at(code, i) == '?' && byte_at(code, i + 1) == '.' { i += 2 } else if byte_at(code, i) == '.' { i += 1 } else if byte_at(code, i) != '[' { return .None }
+    let name = ""
+    if byte_at(code, i) == '[' {
+        let start = skip_blank(code, i + 1)
+        let quote = byte_at(code, start)
+        if quote != '"' && quote != '\'' { return .None }
+        let end = skip_quoted(code, start)
+        if end >= code.len() { return .None }
+        name = code[start + 1..end - 1].clone()
+        i = skip_blank(code, end)
+        if name.contains("\\") || byte_at(code, i) != ']' { return .None }
+        i += 1
+    } else {
+        let start = skip_blank(code, i)
+        i = word_end(code, start)
+        name = code[start..i].clone()
+    }
+    if name != "" && byte_at(code, skip_blank(code, i)) == '(' { .Some(name) } else { .None }
+}
+
+/// The byte at `i`, or 0 after the end.
+priv fn byte_at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+priv fn word_end(s: str, from: u64) -> u64 {
+    let end = from
+    while end < s.len() {
+        let c = s.byte(end)
+        if !(is_letter(c) || c == '_' || c == '$' || (end > from && is_digit(c))) { break }
+        end += 1
+    }
+    end
+}
+
+/// Behind the string that begins at `from`.
+priv fn skip_quoted(s: str, from: u64) -> u64 {
+    let quote = s.byte(from)
+    let i = from + 1
+    while i < s.len() {
+        if s.byte(i) == quote { return i + 1 }
+        i += if s.byte(i) == '\\' { 2 } else { 1 }
+    }
+    s.len()
+}
+
+/// Behind the end of the template, or behind the next `${` in it.
+priv fn skip_template_text(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == '`' { return i + 1 }
+        if s.byte(i) == '$' && byte_at(s, i + 1) == '{' { return i + 2 }
+        i += if s.byte(i) == '\\' { 2 } else { 1 }
+    }
+    s.len()
+}
+
+priv fn skip_comment(s: str, at: u64) -> Option<u64> {
+    if byte_at(s, at) != '/' { return .None }
+    let end = match byte_at(s, at + 1) { '/' => "\n", '*' => "*/", _ => return .None }
+    .Some(try { s.find_from(end, at + 2)? + end.len() } catch { NotFound {} => s.len() })
+}
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+priv fn skip_space(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Behind space and comments.
+priv fn skip_blank(s: str, from: u64) -> u64 {
+    let i = from
+    loop {
+        i = skip_space(s, i)
+        i = skip_comment(s, i) ?? { return i }
+    }
+}

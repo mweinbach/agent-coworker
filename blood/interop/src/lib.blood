@@ -58,14 +58,18 @@ pub fn read_stream<R: inference.AnswerReader>(mut reader: R, frames: std.json.Va
         for f in loose.items_of(frames) { if R.add(mut reader, f.as_str() ?? "", mut events)? { break } }
         R.finish(mut reader, "msg-1", "2026-12-01T00:00:00Z", mut events)?
     }
-    let end = match read {
+    (loose.list([event_json(e) for e in events]), end_json(read, unreadable))
+}
+
+/// How it ended. `unreadable` as for [[read_stream]].
+pub fn end_json(read: Result<inference.StepResult, inference.CallError>, unreadable: str) -> std.json.Value {
+    match read {
         .Ok(result) => loose.object([("message", json_of<inference.Message>(result.message)), ("usage", json_of<protocol.TurnUsage>(result.usage))])
         .Err(e) => loose.object([
             ("error", loose.text(if e.message.starts_with(unreadable) { unreadable } else { e.message })),
             ("code", if e.code is .Some(code) { loose.text(code) } else { std.json.Value.Null }), ("retry", loose.flag(e.can_retry())),
         ])
     }
-    (loose.list([event_json(e) for e in events]), end)
 }
 
 priv fn add_phase(phase: Option<inference.TextPhase>, mut o: Map<str, std.json.Value>) { if phase is .Some(p) { o.insert("phase", loose.text(p.text())) } }
@@ -130,11 +134,12 @@ pub fn event_json(e: inference.StreamEvent) -> std.json.Value {
             if arguments is .Some(args) { o.insert("arguments", config_core.object_value(args)) }
             "tool_call_end"
         }
-        .ToolResult { key, name, result, is_error, .. } => {
+        .ToolResult { key, name, result, is_error, denied } => {
             o.insert("key", loose.text(key))
             o.insert("name", loose.text(name))
             o.insert("result", result.clone())
             if is_error { o.insert("is_error", loose.flag(true)) }
+            if denied { o.insert("denied", loose.flag(true)) }
             "tool_result"
         }
         _ => "other"

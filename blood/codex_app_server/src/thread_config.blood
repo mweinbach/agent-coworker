@@ -1,0 +1,93 @@
+/// The settings of Codex that a thread overrides, and the options of a turn.
+namespace codex_app_server
+
+/// Which of Codex's own abilities to turn off. Child agents and goals are always off: Cowork has its own child
+/// agents, and a goal makes Codex begin turns by itself, which nobody would see.
+fn features_of(request: inference.StepRequest) -> std.json.Value {
+    let tools_off = has_no_tools(request)
+    let off: Vec<str> = ["multi_agent", "multi_agent_v2", "goals"]
+    let list = request.allowed_tools
+    if tools_off || !allows(list, SHELL_TOOLS) { off.append_cloned(["shell_tool", "unified_exec"]) }
+    if tools_off || !allows(list, FILE_TOOLS) { off.push("apply_patch_freeform") }
+    if tools_off || !allows(list, ["read", "read_file"]) { off.push("view_image") }
+    if tools_off || !allows_mcp(list) { off.append_cloned(["apps", "enable_mcp_apps", "plugins"]) }
+    if tools_off { off.push("sleep_tool") }
+    // We have no name for it that a list could have.
+    if tools_off || list.is_some() { off.push("image_generation") }
+    let o = std.json.object()
+    for name in off { o.push(name, loose.flag(false)) }
+    let native = request.native_tools() ?? inference.NativeTools {}
+    if tools_off || !allows(list, ["codeMode", "code_mode"]) {
+        o.push("code_mode", loose.flag(false))
+    } else if config_core.either(native.codex_code_mode, own_flag(request, "codeMode")) is .Some(on) { o.push("code_mode", loose.flag(on)) }
+    o.finish()
+}
+
+priv fn allows_mcp(list: Option<Vec<str>>) -> bool {
+    for name in list ?? [] { if name.trim().starts_with("mcp__") { return true } }
+    allows(list, ["mcpCall", "mcp_call"])
+}
+
+priv fn own_flag(request: inference.StepRequest, key: str) -> Option<bool> {
+    let .Some(own) = request.options.get_view(ID) else { return .None }
+    let .Some(v) = own.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+fn config_of(request: inference.StepRequest, web_search: bool) -> std.json.Value {
+    let tools_off = has_no_tools(request)
+    let list = request.allowed_tools
+    let o = std.json.object()
+    let tools = std.json.object()
+    let disabled = loose.object([("enabled", loose.flag(false))])
+    o.push("features", features_of(request))
+    if tools_off || !allows_mcp(list) { o.push("mcp_servers", loose.object([])) }
+    if tools_off || !web_search || !allows(list, ["webSearch", "web_search"]) {
+        o.push("web_search", loose.text("disabled"))
+    } else {
+        if choice(request, "webSearchMode", ["disabled", "cached", "live"]) is .Some(mode) { o.push("web_search", loose.text(mode)) }
+        if web_search_of(request) is .Some(how) { tools.push("web_search", how) }
+    }
+    if tools_off || !allows(list, QUESTION_TOOLS) { tools.push("experimental_request_user_input", disabled) }
+    if tools_off { tools.push("update_plan", disabled) }
+    if choice(request, "textVerbosity", ["low", "medium", "high"]) is .Some(much) { o.push("model_verbosity", loose.text(much)) }
+    let some = tools.finish()
+    if some.len() > 0 { o.push("tools", some) }
+    o.finish()
+}
+
+/// The option `key` if it's one of `words`.
+priv fn choice(request: inference.StepRequest, key: str, words: [str]) -> Option<str> {
+    let .Some(v) = request.option(.CodexCli, [key.clone()]) else { return .None }
+    let .Some(word) = v.as_str() else { return .None }
+    if config_core.one_of(word, words) { .Some(word) } else { .None }
+}
+
+/// The options for web search, in Codex's words.
+priv fn web_search_of(request: inference.StepRequest) -> Option<std.json.Value> {
+    let .Some(given) = request.option(.CodexCli, ["webSearch"]) else { return .None }
+    let o = std.json.object()
+    let size = loose.text_at(given, "contextSize") ?? ""
+    if size is "low" | "medium" | "high" { o.push("context_size", loose.text(size)) }
+    let domains = loose.items_of(loose.member(given, "allowedDomains") ?? .Null).filter { d => (d.as_str() ?? "") != "" }
+    if !domains.is_empty() { o.push("allowed_domains", loose.list(domains)) }
+    let place = std.json.object()
+    let where_to = loose.member(given, "location") ?? .Null
+    for key in ["country", "region", "city", "timezone"] { if loose.text_at(where_to, key) is .Some(s) { place.push(key, loose.text(s)) } }
+    let location = place.finish()
+    if location.len() > 0 { o.push("location", location) }
+    let out = o.finish()
+    if out.len() > 0 { .Some(out) } else { .None }
+}
+
+/// How much the model should think. `none` has to be sent too, or the thread keeps what it had.
+fn effort_of(request: inference.StepRequest) -> Option<str> {
+    let word = std.text.ascii_lower_str(request.word(.CodexCli, ["reasoningEffort"]) ?? "")
+    if config_core.one_of(word, config_core.REASONING_EFFORTS) { .Some(word) } else { .None }
+}
+
+/// How the model should sum up its thoughts. `takes_summary` as in [[Setup]].
+fn summary_of(request: inference.StepRequest, takes_summary: Option<bool>) -> Option<str> {
+    if takes_summary == .Some(false) || effort_of(request) == .Some("none") { return .None }
+    choice(request, "reasoningSummary", ["auto", "concise", "detailed", "none"])
+}

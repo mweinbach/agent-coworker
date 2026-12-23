@@ -16,6 +16,7 @@ Package {
         Dep { name: "agent_runtimes", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "aws_auth" }
         Dep { name: "agent_program", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "codex_app_server", caps: [.Clock, .Random] }
         Dep { name: "config_core" }
         Dep { name: "config", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "storage", caps: [.Clock, .Fs, .Process, .Random, .Stdio] }

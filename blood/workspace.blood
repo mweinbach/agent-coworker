@@ -23,6 +23,7 @@ Workspace {
         "agent_releases",
         "agent_runtimes",
         "antigravity_acp",
+        "codex_app_server",
         "providers",
         "live_turn",
         "windows_check",

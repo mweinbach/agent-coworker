@@ -1,0 +1,114 @@
+/// The user's messages as Codex takes them: texts and pictures.
+namespace codex_app_server
+
+/// All of `messages` for a new thread, with who said what as soon as there is more than the user in it.
+fn whole_input(messages: [inference.Message]) -> Vec<std.json.Value> {
+    let with_names = false
+    for m in messages { if m.role is .Assistant | .Tool { with_names = true } }
+    let out: Vec<std.json.Value> = []
+    for m in messages { if !(m.role is .System | .Developer) { out.append_cloned(input_of(m, with_names)) } }
+    out
+}
+
+/// What the user said in `messages`, for a thread that knows the rest.
+fn new_input(messages: [inference.Message]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for m in messages { if m.role is .User { out.append_cloned(input_of(m, false)) } }
+    out
+}
+
+/// A message to a turn that is running. None if Codex can't get all of it, so that it has to wait for the next
+/// turn.
+pub fn steer_input(text: str, content: Vec<inference.ContentBlock>) -> Option<Vec<std.json.Value>> {
+    for b in content {
+        match b {
+            .Text { .. } => {}
+            .Media { kind, source, .. } => if source is .Base64 { .. } && picture(kind, source) is .None { return .None }
+            _ => return .None
+        }
+    }
+    let input = input_of(inference.Message { id: "", role: .User, content: content.clone(), created_at: "" }, false)
+    .Some(if input.is_empty() { [text_part(text)] } else { input })
+}
+
+fn text_part(text: str) -> std.json.Value { loose.object([("text", loose.text(text)), ("text_elements", loose.list([])), ("type", loose.text("text"))]) }
+
+/// One text with everything in `m` that is text or can be told in words, and then its pictures.
+fn input_of(m: inference.Message, with_names: bool) -> Vec<std.json.Value> {
+    let words: Vec<str> = []
+    let pictures: Vec<std.json.Value> = []
+    for b in m.content {
+        match b {
+            .Text { text, .. } => if text.trim() != "" { words.push(text.clone()) }
+            .Media { kind, source, .. } => if picture(kind, source) is .Some(p) { pictures.push(p) } else { words.push(attachment_note(kind, source)) }
+            _ => if with_names { if history_note(b) is .Some(note) { words.push(note) } }
+        }
+    }
+    let text = std.text.join(words, "\n").trim()
+    if text == "" {
+        if pictures.is_empty() { return [] }
+        text = "[attachment]"
+    }
+    if with_names { text = "${name_of(m.role)}: ${text}" }
+    let out: Vec<std.json.Value> = [text_part(text)]
+    out.append_cloned(pictures)
+    out
+}
+
+priv fn name_of(role: inference.Role) -> str {
+    match role { .User => "User", .Assistant => "Assistant", .Tool => "tool", .System => "system", .Developer => "developer" }
+}
+
+/// A tool that ran before this thread began.
+priv fn history_note(b: inference.ContentBlock) -> Option<str> {
+    match b {
+        .ToolCall { id, name, arguments, .. } => {
+            let call = loose.object([("input", config_core.object_value(arguments)), ("toolCallId", loose.text(id)), ("toolName", loose.text(name))])
+            .Some("[Historical tool call] ${call.encode()}")
+        }
+        .ProviderNativeTool { id, name, arguments, result, is_error, .. } => {
+            let call = loose.object([
+                ("input", config_core.object_value(arguments)), ("isError", loose.flag(is_error)), ("output", result.clone() ?? .Null), ("toolCallId", loose.text(id)),
+                ("toolName", loose.text(name)),
+            ])
+            .Some("[Historical tool call] ${call.encode()}")
+        }
+        .ToolResult { tool_call_id, tool_name, content, is_error, .. } => {
+            let output: Vec<std.json.Value> = []
+            for part in content {
+                output.push(match part {
+                    .Text { text } => loose.text(text)
+                    .Media { kind, .. } => loose.text("[${kind.text()} data omitted]")
+                })
+            }
+            let name: std.json.Value = if tool_name is .Some(n) { loose.text(n) } else { .Null }
+            let result = loose.object([("isError", loose.flag(is_error)), ("output", loose.list(output)), ("toolCallId", loose.text(tool_call_id)), ("toolName", name)])
+            .Some("[Historical tool result] ${result.encode()}")
+        }
+        _ => .None
+    }
+}
+
+priv fn is_picture_type(mime: str) -> bool { std.text.ascii_lower_str(mime).starts_with("image/") }
+
+priv fn picture(kind: inference.MediaKind, source: inference.MediaSource) -> Option<std.json.Value> {
+    if !(kind is .Image) && !is_picture_type(source.mime_type() ?? "") { return .None }
+    .Some(match source {
+        .FileRef { path, .. } => loose.object([("path", loose.text(path)), ("type", loose.text("localImage"))])
+        .Url { url, .. } => loose.object([("type", loose.text("image")), ("url", loose.text(url))])
+        .Base64 { mime_type, data } => {
+            let mime = if is_picture_type(mime_type) { mime_type.clone() } else { "image/png" }
+            loose.object([("type", loose.text("image")), ("url", loose.text("data:${mime};base64,${data}"))])
+        }
+    })
+}
+
+/// Where to find what Codex can't take, so that the model can open it with its tools.
+priv fn attachment_note(kind: inference.MediaKind, source: inference.MediaSource) -> str {
+    match source {
+        .FileRef { path, mime_type: .Some(m) } => "[Attached ${kind.text()} file: ${path} (${m})]"
+        .FileRef { path, .. } => "[Attached ${kind.text()} file: ${path}]"
+        .Url { url, .. } => "[Attached ${kind.text()}: ${url}]"
+        .Base64 { mime_type, .. } => "[Attached ${kind.text()} (${mime_type}) omitted: inline data not supported]"
+    }
+}

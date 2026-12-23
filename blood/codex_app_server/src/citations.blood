@@ -1,0 +1,193 @@
+/// The sources that marks such as `turn0search7` stand for.
+///
+/// Tools for the web put these marks in their text, near the address they came from, and the model repeats them in
+/// its answer. The app needs a list to make links of them.
+namespace codex_app_server
+
+/// `output` together with the sources in it and `more`. Unchanged if there are none.
+fn with_sources(output: std.json.Value, more: Vec<std.json.Value>) -> std.json.Value {
+    let sources = sources_in(output)
+    let seen: Set<str> = Set.new()
+    for s in sources { let _ = seen.insert(key_of(s)) }
+    for s in more { if seen.insert(key_of(s)) { sources.push(s.clone()) } }
+    if sources.is_empty() { return output.clone() }
+    loose.object([("contentItems", output.clone()), ("citationSources", loose.list(sources))])
+}
+
+priv fn key_of(source: std.json.Value) -> str { loose.string_at(source, "referenceId") ?? "" }
+
+/// Where a tool's result may be inside of what it returned.
+priv const RESULT_KEYS: [str; 4] = ["output", "result", "content", "contentItems"]
+
+/// Each as `{ url, title?, referenceId }`.
+fn sources_in(output: std.json.Value) -> Vec<std.json.Value> {
+    let listed = listed_sources(output)
+    if !listed.is_empty() { return listed }
+    let out: Vec<std.json.Value> = []
+    let text = text_in(output)
+    if !text.contains("cite") { return out }
+    let seen: Set<str> = Set.new()
+    // A mark belongs to the last address before it.
+    let nearest: Option<(str, str)> = .None
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if source_in_line(line) is .Some(s) { nearest = .Some(s) }
+        if nearest is .Some((url, title)) {
+            for mark in marks_in(line) { if seen.insert(mark.clone()) { out.push(source_of(url, title, mark)) } }
+        }
+    }
+    out
+}
+
+priv fn source_of(url: str, title: str, mark: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("url", loose.text(url))
+    if title != "" { o.push("title", loose.text(title)) }
+    o.push("referenceId", loose.text(mark))
+    o.finish()
+}
+
+/// The list that a tool made itself.
+priv fn listed_sources(v: std.json.Value) -> Vec<std.json.Value> {
+    if !v.is_object() { return [] }
+    if at(v, "citationSources") is .List { .. } {
+        let out: Vec<std.json.Value> = []
+        for s in loose.items_of(at(v, "citationSources")) {
+            let mark = trimmed_at(s, "referenceId") ?? ""
+            if mark == "" || mark_end(mark, 0) != .Some(mark.len()) { continue }
+            if web_address(loose.string_at(s, "url") ?? "") is .Some(url) { out.push(source_of(url, trimmed_at(s, "title") ?? "", mark)) }
+        }
+        return out
+    }
+    for key in RESULT_KEYS {
+        let found = listed_sources(at(v, key))
+        if !found.is_empty() { return found }
+    }
+    []
+}
+
+priv fn text_in(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .List { .. } => std.text.join([text_in(x) for x in loose.items_of(v)].filter { t => t != "" }, "\n")
+        .Object { .. } => {
+            for key in ["value", "text"] { if loose.string_at(v, key) is .Some(s) { return s } }
+            for key in RESULT_KEYS {
+                let t = text_in(at(v, key))
+                if t != "" { return t }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// The address in a line, and the title in front of it. An address in round brackets wins.
+priv fn source_in_line(line: str) -> Option<(str, str)> {
+    let found: Option<(u64, u64, u64)> = .None
+    for i in 0..line.len() {
+        if line.byte(i) != '(' { continue }
+        let end = address_end(line, i + 1, ')')
+        if end > i + 1 && end < line.len() && line.byte(end) == ')' {
+            found = .Some((i, i + 1, end))
+            break
+        }
+    }
+    if found is .None {
+        for i in 0..line.len() {
+            let end = address_end(line, i, '<')
+            if end > i {
+                found = .Some((i, i, end))
+                break
+            }
+        }
+    }
+    let .Some((before, start, end)) = found else { return .None }
+    let .Some(url) = web_address(line[start..end]) else { return .None }
+    .Some((url, title_of(line[0..before])))
+}
+
+/// Where the address that begins at `at` ends, or `at` if none does. `stop` can't be in it, and neither can space.
+priv fn address_end(s: str, at: u64, stop: u8) -> u64 {
+    let b: [u8] = s
+    let from: u64 = 0
+    for scheme in ["http://", "https://"] {
+        if at + scheme.len() <= b.len() && std.bytes.eq_ignore_ascii_case(b, at, at + scheme.len(), scheme) { from = at + scheme.len() }
+    }
+    if from == 0 { return at }
+    let end = from
+    while end < b.len() && b[end] != stop {
+        let next = std.text.decode_char(s, end)
+        if std.text.is_whitespace(next.c) { break }
+        end += next.len
+    }
+    if end == from { at } else { end }
+}
+
+/// The address without the end of a sentence, if it is one for the web.
+priv fn web_address(raw: str) -> Option<str> {
+    let url = without_last(config_core.non_empty(raw) ?? "", [")", ",", ".", ";", ":"])
+    let parsed = std.url.parse(url) catch { std.Malformed { .. } => return .None }
+    if parsed.scheme is "http" | "https" { .Some(url) } else { .None }
+}
+
+priv fn title_of(before: str) -> str {
+    let s = config_core.non_empty(before) ?? ""
+    if s.ends_with("(") { s = config_core.non_empty(s[0..s.len() - 1]) ?? "" }
+    s = config_core.non_empty(without_last(s, ["-", "–", "—", ":", "|"])) ?? ""
+    // `[Title](address)`
+    if s.ends_with("]") {
+        let b: [u8] = s
+        let from = b.len() - 1
+        while from > 0 && b[from - 1] != ']' { from -= 1 }
+        for i in from..b.len() - 1 {
+            if b[i] == '[' {
+                if config_core.non_empty(s[i + 1..s.len() - 1]) is .Some(title) { return title }
+                break
+            }
+        }
+    }
+    s
+}
+
+priv fn without_last(s: str, ends: [str]) -> str {
+    let out = s.clone()
+    loop {
+        let before = out.len()
+        for e in ends { if out.ends_with(e) { out = out[0..out.len() - e.len()].clone() } }
+        if out.len() == before { return out }
+    }
+}
+
+/// Every mark in the line.
+priv fn marks_in(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        if mark_end(line, i) is .Some(end) {
+            out.push(line[i..end].clone())
+            i = end
+        } else { i += 1 }
+    }
+    out
+}
+
+/// Where the mark that begins at `at` ends: `turn`, a number, a word and a number.
+priv fn mark_end(s: str, at: u64) -> Option<u64> {
+    let b: [u8] = s
+    if at + 4 > b.len() || !std.bytes.eq_ignore_ascii_case(b, at, at + 4, "turn") { return .None }
+    let turn = run_end(b, at + 4, is_digit)
+    let word = run_end(b, turn, is_letter)
+    let end = run_end(b, word, is_digit)
+    if turn > at + 4 && word > turn && end > word { .Some(end) } else { .None }
+}
+
+priv fn run_end(b: [u8], from: u64, is: |u8| -> bool) -> u64 {
+    let end = from
+    while end < b.len() && is(b[end]) { end += 1 }
+    end
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }

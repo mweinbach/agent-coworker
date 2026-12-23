@@ -4,6 +4,7 @@ namespace providers
 /// How to start each of the programs that are installed.
 pub struct Programs {
     pub antigravity: Option<Antigravity> = .None,
+    pub codex: Option<Codex> = .None,
     /// Why one of them isn't the version we would rather have used.
     pub warning: Option<str> = .None,
 }
@@ -12,6 +13,7 @@ pub struct Programs {
 ///
 /// This can take as long as a download of several hundred MB, so call it before [[step]] and not under a time limit.
 /// `env` is our environment and `roots` are the workspaces. `version` is Cowork's own, and `cwd` is where the program works.
+/// Codex may only read there until the caller puts the user's rights into its `setup`.
 pub fn Programs.ready(
     id: protocol.ProviderId, setup: agent_runtimes.Setup, env: std.sys.EnvMap, roots: [str], mut known: agent_runtimes.KnownVersions, version: str, cwd: str,
 ) -> Programs
@@ -19,6 +21,11 @@ pub fn Programs.ready(
         model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks,
     }
     fails { inference.CallError } {
+    if id == .CodexCli {
+        let agent_runtimes.Ready { command, args, warning, .. } = agent_runtimes.ready_codex(setup, env, roots, mut known)?
+        let codex = Codex { command, args, home: setup.home.clone(), env: env.clone(), version: version.clone(), setup: codex_app_server.Setup { cwd: cwd.clone() } }
+        return Programs { codex: .Some(codex), warning }
+    }
     if id != .AntigravityAcp { return Programs {} }
     let agent_runtimes.Ready { command, args, warning, .. } = agent_runtimes.ready_antigravity(setup, env, roots, mut known)?
     Programs { antigravity: .Some(Antigravity { command, args, env: env.clone(), home: setup.home.clone(), version: version.clone(), cwd: cwd.clone() }), warning }

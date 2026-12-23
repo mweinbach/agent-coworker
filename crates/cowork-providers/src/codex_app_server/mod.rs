@@ -2009,6 +2009,9 @@ fn resolve_effective_codex_restrictions(
     restrictions
 }
 
+#[cfg(all(test, unix))]
+mod blood_interop_tests;
+
 #[cfg(test)]
 mod turn_outcome_tests {
     use super::*;

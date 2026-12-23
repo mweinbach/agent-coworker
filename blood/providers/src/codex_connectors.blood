@@ -1,0 +1,51 @@
+/// The connectors of a ChatGPT account, which only Codex can list and turn on or off.
+namespace providers
+
+/// How many pages of a list to read.
+priv const MOST_PAGES: u64 = 20
+
+/// The connectors for the app. `refresh` makes Codex ask ChatGPT for them again.
+pub fn read_connectors(codex: Codex, session_id: str, refresh: bool) -> protocol.OpenaiNativeConnectorsEvent
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let server = CodexServer.start(codex)?
+    defer server.close()
+    list_connectors(mut server, session_id, refresh)?
+}
+
+/// Turns a connector on or off, and returns all of them. An app server that was started before doesn't know of it, so
+/// end those with [[CodexServers.end_idle]].
+pub fn set_connector(codex: Codex, session_id: str, connector_id: str, enabled: bool) -> protocol.OpenaiNativeConnectorsEvent
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let change = codex_app_server.turn_connector(connector_id, enabled)?
+    let server = CodexServer.start(codex)?
+    defer server.close()
+    let _ = server.call("config/value/write", change)?
+    list_connectors(mut server, session_id, true)?
+}
+
+priv fn list_connectors(mut server: CodexServer, session_id: str, refresh: bool) -> protocol.OpenaiNativeConnectorsEvent
+    needs { std.sys.Clock } fails { inference.CallError } {
+    let account = server.call("account/read", loose.object([("refreshToken", loose.flag(false))]))?
+    if !codex_app_server.is_signed_in(account) { return codex_app_server.no_connectors(session_id) }
+    let list = codex_app_server.ConnectorList.new(server.call("config/read", loose.object([("includeLayers", loose.flag(false))]))?)
+    let next: Option<str> = .None
+    for _ in 0..MOST_PAGES {
+        next = list.add_servers(server.call("mcpServerStatus/list", page_after(next, []))?)
+        if next is .None { break }
+    }
+    // Without any there, Codex may still have them in its list of apps.
+    if list.is_empty() {
+        next = .None
+        for _ in 0..MOST_PAGES {
+            next = list.add_apps(server.call("app/list", page_after(next, [("forceRefetch", loose.flag(refresh))]))?)
+            if next is .None { break }
+        }
+    }
+    list.event(session_id)
+}
+
+priv fn page_after(cursor: Option<str>, others: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let all = others.clone()
+    if cursor is .Some(c) { all.push(("cursor", loose.text(c))) }
+    loose.object(all)
+}

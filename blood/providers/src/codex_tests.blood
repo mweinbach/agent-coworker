@@ -1,0 +1,493 @@
+/// Whole turns with a shell script that plays Codex's app server.
+namespace providers
+
+/// Writes what it gets to `log`, and answers. `turns` has a function `turn` for a request that starts one, and
+/// `other` for the rest. Both have the request in `$line` and its id in `$id`. `$n` counts the turns, `$starts` the
+/// programs.
+priv const FAKE_CODEX: str = r#"
+say() { printf '%s\n' "$1"; }
+ok() { say "{\"id\":$id,\"result\":$1}"; }
+no() { say "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"$1\"}}"; }
+note() { say "{\"method\":\"$1\",\"params\":{\"threadId\":\"th\",\"turnId\":\"tu$n\"$2}}"; }
+text() { note item/agentMessage/delta ",\"itemId\":\"m\",\"delta\":\"$1\""; }
+begin() { ok "{\"turn\":{\"id\":\"tu$n\"}}"; }
+end() { say "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"th\",\"turn\":{\"id\":\"tu$n\",\"status\":\"$1\",\"error\":$2}}}"; }
+answer() { begin; text "$1"; end completed null; }
+hear() { read -r line && put "$line"; }
+put() { printf '%s\n' "$1" >> log; }
+n=0
+put "start home=$CODEX_HOME key=$OPENAI_API_KEY."
+starts=$(grep -c '^start' log)
+while hear; do
+  id=${line#\{\"id\":}; id=${id%%,*}
+  case $line in
+    *'"method":"initialize"'*) ok '{}' ;;
+    *'"method":"initialized"'*) ;;
+    *'"method":"thread/start"'*) ok '{"thread":{"id":"th"}}' ;;
+    *'"method":"turn/start"'*) n=$((n+1)); turn ;;
+    *) other ;;
+  esac
+done
+put end
+"#
+
+priv const NO_OTHERS: str = "other() { ok '{}'; }\n"
+
+/// A folder where the script works.
+priv struct Desk { path: str }
+
+priv fn Desk.codex(d: Desk, turns: str) -> Codex fails { std.Malformed } {
+    let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("OPENAI_API_KEY", "secret")])?
+    let others = if turns.contains("other()") { "" } else { NO_OTHERS }
+    Codex {
+        command: "/bin/sh", args: ["-c", "${others}${turns}\n${FAKE_CODEX}"], home: d.path.clone(), env, version: "1.2.3", setup: codex_app_server.Setup {
+            cwd: d.path.clone(), rights: .Some(codex_app_server.Rights { reach: .WorkspaceWrite }),
+        },
+    }
+}
+
+/// What the script got, a word for each: the method of a request, or the whole line for the rest.
+priv fn Desk.log(d: Desk) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in d.lines() {
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => {
+            out.push(line.split(" ")[0].clone())
+            continue
+        } }
+        out.push(loose.string_at(v, "method") ?? line.clone())
+    }
+    out
+}
+
+priv fn Desk.lines(d: Desk) -> Vec<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${d.path}/log") catch { std.sys.IoError { .. } => return [], std.Malformed { .. } => return [] }
+    text.lines()
+}
+
+/// The parameters of the requests for `method`.
+priv fn Desk.asked(d: Desk, method: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for line in d.lines() {
+        let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
+        if loose.string_at(v, "method") == .Some(method.clone()) { out.push(loose.member(v, "params") ?? .Null) }
+    }
+    out
+}
+
+/// The texts that a turn began with.
+priv fn texts_in(params: std.json.Value) -> Vec<str> {
+    [loose.string_at(part, "text") ?? "" for part in loose.items_of(loose.member(params, "input") ?? .Null)]
+}
+
+priv fn user(text: str) -> inference.Message { inference.Message { id: "u-${text}", role: .User, content: [.Text { text: text.clone() }], created_at: "" } }
+
+priv fn asking(messages: Vec<inference.Message>) -> inference.StepRequest {
+    inference.StepRequest {
+        model: "gpt-5.4", turn_id: "t", messages: messages.clone(), policy: inference.RequestPolicy { base_delay_ms: 1, max_attempts: 2, step_timeout_ms: .Some(20_000) },
+        tools: [inference.ToolDefinition { name: "add", description: "Adds", parameters: loose.object([]) }],
+    }
+}
+
+/// The request for the turn after `first`.
+priv fn next_after(first: inference.StepRequest, result: inference.StepResult, text: str) -> inference.StepRequest {
+    let r = first.clone()
+    r.messages.push(result.message.clone())
+    r.messages.push(user(text))
+    r.continuation = result.continuation.clone()
+    r
+}
+
+/// What Cowork was asked and told during a turn, and what the user says in it.
+priv struct Notes { said: Vec<str> = [], heard: Vec<str> = [] }
+
+priv layer Noted(move notes: std.sync.Shared<std.sync.Mutex<Notes>>): agent_program.HostTools, agent_program.RunningTurn needs { std.tasks.Tasks } {
+    defer forget(move notes)
+
+    fn run(name: str, args: std.json.Value) -> agent_program.ToolOutput {
+        hears(notes, "run ${name} ${args.encode()}")
+        if args.get_view("wait").is_some() { std.tasks.sleep(std.time.seconds(60)) catch { std.tasks.Cancelled { .. } => hears(notes, "stopped") } }
+        agent_program.ToolOutput.text("sum")
+    }
+    fn approves(method: str, _params: std.json.Value) -> bool {
+        hears(notes, method)
+        method == "item/fileChange/requestApproval"
+    }
+    fn ask_user(method: str, _params: std.json.Value) -> std.json.Value {
+        hears(notes, method)
+        loose.object([("answers", loose.object([("q", loose.text("yes"))]))])
+    }
+    fn next_message() -> Option<inference.Message> { says(notes) }
+    fn took(message_id: str, is_taken: bool) { hears(notes, "${message_id} ${if is_taken { "taken" } else { "waits" }}") }
+    fn show_todos(todos: Vec<protocol.Todo>) { hears(notes, "todos ${std.text.join([t.content.clone() for t in todos], ",")}") }
+}
+
+priv fn forget(move notes: std.sync.Shared<std.sync.Mutex<Notes>>) { std.sync.Shared.release_mutex(move notes) }
+
+priv fn hears(notes: std.sync.Shared<std.sync.Mutex<Notes>>, what: str) { notes.with_mutex { mut n => n.heard.push(what.clone()) } }
+
+priv fn says(notes: std.sync.Shared<std.sync.Mutex<Notes>>) -> Option<inference.Message> {
+    let .Some(text) = notes.with_mutex { mut n => n.said.try_remove(0) } else { return .None }
+    .Some(user(text))
+}
+
+priv struct Turn { result: Result<inference.StepResult, inference.CallError>, sent: Vec<str>, heard: Vec<str> }
+
+priv fn Turn.error(t: Turn) -> str { if t.result is .Err(e) { e.message.clone() } else { "" } }
+
+/// Runs a step in which the user says `said`. It's cancelled after `cancel_ms` unless that is 0.
+priv fn turn_with(codex: Codex, request: inference.StepRequest, said: Vec<str>, cancel_ms: i64) -> Turn needs { std.sys.Host, std.tasks.Tasks, CodexServers } {
+    let sent = std.sync.Shared.new_mutex<Vec<str>>([])
+    let notes = std.sync.Shared.new_mutex(Notes { said: said.clone() })
+    let result = provide { Kept(sent.share()), Noted(notes.share()) } {
+        scope {
+            let step = fork { codex_step(codex, request)? }
+            if cancel_ms > 0 {
+                std.sys.Clock.sleep(std.time.millis(cancel_ms))
+                std.tasks.scope_token().cancel()
+            }
+            step.join()
+        }
+    }
+    let all = sent.with_mutex { mut all => std.mem.take(mut all) }
+    let_go(move sent)
+    let heard = notes.with_mutex { mut n => std.mem.take(mut n.heard) }
+    forget(move notes)
+    Turn { result, sent: all, heard }
+}
+
+/// One turn in a folder of its own, without an app server that is kept.
+priv fn one_turn(d: Desk, turns: str, said: Vec<str>) -> Turn needs { std.sys.Host, std.tasks.Tasks } fails { std.Malformed } {
+    let codex = d.codex(turns)?
+    provide { NoCodexServers } { turn_with(codex, asking([user("Hi")]), said, 0) }
+}
+
+test "a turn with Codex" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let t = one_turn(d, "turn() { begin; note turn/plan/updated ',\"plan\":[{\"step\":\"look\",\"status\":\"pending\"}]'; text 'Hi '; text you; end completed null; }", [])?
+        let .Ok(r) = t.result else { assert t.error() == ""; return }
+        assert t.sent == ["text Hi ", "text you", "all Hi you"]
+        assert t.heard == ["todos look"]
+        assert r.message.id.starts_with("msg-") && r.message.created_at != ""
+        assert r.continuation is .Some(.CodexCli { thread_id, .. }) && thread_id == "th"
+        assert d.log() == ["start", "initialize", "initialized", "thread/start", "turn/start", "thread/backgroundTerminals/clean", "end"]
+        // It gets its own home, and no key of a provider.
+        assert d.lines()[0] == "start home=${d.path}/auth/codex-cli key=."
+        assert texts_in(d.asked("turn/start")[0]) == ["Hi"]
+    }
+}
+
+test "what Codex asks for runs beside the turn" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        // The first tool never comes back, and ends with the turn.
+        let began = std.sys.Clock.now()
+        let t = one_turn(d, r#"
+ask() { say "{\"id\":\"$1\",\"method\":\"$2\",\"params\":{\"threadId\":\"th\",\"turnId\":\"tu1\"$3}}"; }
+turn() {
+  begin
+  ask a item/tool/call ',"tool":"add","arguments":{"wait":1}'
+  sleep 0.1
+  ask b item/tool/call ',"tool":"add","arguments":{"a":1}'; hear
+  ask c item/tool/call ',"tool":"rm","arguments":{}'; hear
+  ask d item/commandExecution/requestApproval; hear
+  ask e item/fileChange/requestApproval; hear
+  ask f item/tool/requestUserInput; hear
+  ask g no/such/thing; hear
+  text done; end completed null
+}"#, [])?
+        assert t.error() == "" && std.sys.Clock.now() - began < 10_000_000_000
+        assert t.heard == [
+            "run add {\"wait\":1}", "run add {\"a\":1}", "item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/tool/requestUserInput", "stopped",
+        ]
+        let lines = d.lines()
+        let answers = [line.clone() for line in lines if line.starts_with("{\"id\":\"")]
+        assert answers == [
+            "{\"id\":\"b\",\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"sum\"}],\"success\":true}}",
+            "{\"id\":\"c\",\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Tool 'rm' is not authorized for this turn.\"}],\"success\":false}}",
+            "{\"id\":\"d\",\"result\":{\"decision\":\"decline\"}}", "{\"id\":\"e\",\"result\":{\"decision\":\"accept\"}}",
+            "{\"id\":\"f\",\"result\":{\"answers\":{\"q\":\"yes\"}}}",
+            "{\"id\":\"g\",\"error\":{\"code\":-32603,\"message\":\"Unsupported server request method: no/such/thing\"}}",
+        ]
+    }
+}
+
+test "another try gets a new thread with everything" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        // Codex took what the user said in the first try.
+        let t = one_turn(d, r#"
+other() { ok '{"turnId":"tu1"}'; [ "$starts" = 2 ] || end failed '{"message":"busy","codexErrorInfo":"serverOverloaded"}'; }
+turn() { if [ "$starts" = 1 ]; then begin; else answer yes; fi; }"#, ["and more"])?
+        assert t.error() == ""
+        assert t.sent == ["text yes", "all yes"] && t.heard == ["u-and more taken"]
+        assert d.log() == [
+            "start", "initialize", "initialized", "thread/start", "turn/start", "turn/steer", "end", "start", "initialize", "initialized", "thread/start",
+            "turn/start", "thread/backgroundTerminals/clean", "end",
+        ]
+        let turns = d.asked("turn/start")
+        assert texts_in(turns[0]) == ["Hi"] && texts_in(turns[1]) == ["Hi", "and more"]
+    }
+}
+
+test "another try doesn't go on with the old thread" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, NoCodexServers } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        // The second program goes on with the thread and fails.
+        let codex = d.codex("turn() { if [ \"$$starts\" = 2 ]; then begin; end failed '{\"message\":\"busy\",\"codexErrorInfo\":\"serverOverloaded\"}'; else answer yes; fi; }")?
+        let first = asking([user("Hi")])
+        let one = turn_with(codex, first, [], 0)
+        let .Ok(r) = one.result else { assert one.error() == ""; return }
+        assert turn_with(codex, next_after(first, r, "More"), [], 0).sent == ["text yes", "all yes"]
+        assert d.asked("thread/resume").len() == 1 && d.asked("thread/start").len() == 2
+        let turns = d.asked("turn/start")
+        // The thread has the message already, so it would be there twice.
+        assert texts_in(turns[1]) == ["More"] && texts_in(turns[2]) == ["User: Hi", "Assistant: yes", "User: More"]
+    }
+}
+
+test "no other try once something shows" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let t = one_turn(d, "turn() { begin; text Hm; end failed '{\"message\":\"busy\",\"codexErrorInfo\":\"serverOverloaded\"}'; }", [])?
+        assert t.error() == "busy" && t.sent == ["text Hm"]
+        assert d.asked("turn/start").len() == 1
+    }
+}
+
+test "a program that ends in the middle" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let t = one_turn(d, "turn() { begin; text Hm; echo 'out of luck' >&2; exit 1; }", [])?
+        assert t.error() == "Codex ended before it was done. It said: out of luck" && t.sent == ["text Hm"]
+        let silent = one_turn(d, "turn() { exit 0; }", [])?
+        assert silent.error() == "Codex ended before it was done."
+    }
+}
+
+test "a cancelled turn lets Codex save its work" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex("turn() { begin; text Hm; say '{\"id\":\"a\",\"method\":\"item/tool/call\",\"params\":{\"tool\":\"add\",\"arguments\":{\"wait\":1}}}'; }")?
+        let began = std.sys.Clock.now()
+        let t = provide { KeptCodexServer } { turn_with(codex, asking([user("Hi")]), [], 1_000) }
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        assert t.result is .Err(e) && e.kind is .Aborted
+        assert t.heard == ["run add {\"wait\":1}", "stopped"]
+        let log = d.log()
+        assert log[log.len() - 1] == "end"
+    }
+}
+
+test "what the user says during a turn" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        // Codex refuses the second. The answer to the third comes after the end of the turn.
+        let codex = d.codex(r#"
+other() {
+  case $line in
+    *one*) ok '{"turnId":"tu1"}' ;;
+    *two*) no 'no active turn to steer' ;;
+    *three*) text done; end completed null; sleep 0.1; ok '{"turnId":"tu1"}' ;;
+    *) ok '{}' ;;
+  esac
+}
+turn() { if [ $n = 1 ]; then begin; else answer again; fi; }"#)?
+        let first = asking([user("Hi")])
+        provide { KeptCodexServer } {
+            let t = turn_with(codex, first, ["one", "two", "three"], 0)
+            assert t.error() == ""
+            assert t.heard == ["u-one taken", "u-two waits", "u-three taken"]
+            let steer = d.asked("turn/steer")[0]
+            assert loose.string_at(steer, "expectedTurnId") == .Some("tu1") && texts_in(steer) == ["one"]
+            // The harness puts them before the answer, and then the thread goes on.
+            let .Ok(r) = t.result else { return }
+            let with_steers = first.clone()
+            with_steers.messages.append_cloned([user("one"), user("three")])
+            assert turn_with(codex, next_after(with_steers, r, "two"), [], 0).error() == ""
+            assert texts_in(d.asked("turn/start")[1]) == ["two"]
+        }
+    }
+}
+
+test "what the user says waits if the turn fails before Codex took it" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let t = one_turn(d, "other() { end failed '{\"message\":\"no\",\"codexErrorInfo\":\"badRequest\"}'; }\nturn() { begin; }", ["wait"])?
+        assert t.error() == "no" && t.heard == ["u-wait waits"]
+    }
+}
+
+test "the next turn goes to the same app server" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex("turn() { answer \"turn $$n\"; }")?
+        let first = asking([user("Hi")])
+        provide { KeptCodexServer } {
+            let one = turn_with(codex, first, [], 0)
+            let .Ok(r1) = one.result else { assert one.error() == ""; return }
+            let second = next_after(first, r1, "More")
+            let two = turn_with(codex, second, [], 0)
+            assert two.sent == ["text turn 2", "all turn 2"]
+            assert d.log() == [
+                "start", "initialize", "initialized", "thread/start", "turn/start", "thread/backgroundTerminals/clean", "turn/start",
+                "thread/backgroundTerminals/clean",
+            ]
+            assert texts_in(d.asked("turn/start")[1]) == ["More"]
+
+            // Other instructions belong to the thread, so it's loaded again. That also ends the first app server.
+            let .Ok(r2) = two.result else { return }
+            let third = next_after(second, r2, "Again")
+            let louder = codex.clone()
+            louder.version = "1.2.4"
+            assert turn_with(louder, third, [], 0).sent == ["text turn 1", "all turn 1"]
+            let log = d.log()
+            assert std.text.join(log.slice(8, log.len()), " ") == "end start initialize initialized thread/resume turn/start thread/backgroundTerminals/clean"
+
+            // With other rights the thread itself doesn't go on.
+            louder.setup.rights = .None
+            assert turn_with(louder, third, [], 0).error() == ""
+            assert d.asked("thread/start").len() == 2
+            CodexServers.end_idle()
+            assert [line.clone() for line in d.log() if line == "end"].len() == 3
+        }
+    }
+}
+
+test "an app server that ended while it waited" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex("other() { ok '{}'; [ \"$$starts\" != 1 ] || exit 0; }\nturn() { answer yes; }")?
+        let first = asking([user("Hi")])
+        provide { KeptCodexServer } {
+            let one = turn_with(codex, first, [], 0)
+            let .Ok(r) = one.result else { assert one.error() == ""; return }
+            assert turn_with(codex, next_after(first, r, "More"), [], 0).error() == ""
+        }
+        assert d.asked("thread/resume").len() == 1
+        assert texts_in(d.asked("turn/start")[1]) == ["More"]
+    }
+}
+
+test "an app server that can't clean up isn't kept" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex("other() { no 'unknown method'; }\nturn() { answer yes; }")?
+        provide { KeptCodexServer } {
+            assert turn_with(codex, asking([user("Hi")]), [], 0).error() == ""
+            let log = d.log()
+            assert log[log.len() - 1] == "end"
+        }
+    }
+}
+
+test "a thread that Codex no longer has" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, NoCodexServers } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let turns = "turn() { answer yes; }"
+        let first = asking([user("Hi")])
+        let one = turn_with(d.codex(turns)?, first, [], 0)
+        let .Ok(r) = one.result else { assert one.error() == ""; return }
+        let second = next_after(first, r, "More")
+        let gone = d.codex("other() { case $$line in *resume*) no 'no rollout found for thread id th' ;; *) ok '{}' ;; esac; }\n${turns}")?
+        assert turn_with(gone, second, [], 0).error() == ""
+        assert d.asked("thread/resume").len() == 1 && d.asked("thread/start").len() == 2
+        assert texts_in(d.asked("turn/start")[1]) == ["User: Hi", "Assistant: yes", "User: More"]
+        // Any other error isn't a reason to begin anew.
+        let broken = d.codex("other() { no 'disk full'; }\n${turns}")?
+        assert turn_with(broken, second, [], 0).error() == "disk full (code=-32600)"
+    }
+}
+
+test "connectors from Codex" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex(r#"
+turn() { :; }
+other() {
+  case $line in
+    *account/read*) ok '{"account":{"type":"chatgpt"}}' ;;
+    *config/read*) ok '{"config":{"apps":{"b":{"enabled":false}}}}' ;;
+    *'"cursor":"2"'*) ok '{"data":[{"id":"b","name":"B"}]}' ;;
+    *app/list*) ok '{"data":[{"id":"a","name":"A"}],"nextCursor":"2"}' ;;
+    *) ok '{"data":[]}' ;;
+  esac
+}"#)?
+        let event = read_connectors(codex, "s", true)?
+        assert [c.name.clone() for c in event.connectors] == ["A", "B"] && event.enabled_connector_ids == ["a"]
+        assert [p.encode() for p in d.asked("app/list")] == ["{\"forceRefetch\":true}", "{\"forceRefetch\":true,\"cursor\":\"2\"}"]
+        assert set_connector(codex, "s", " b ", false)?.authenticated
+        assert d.asked("config/value/write")[0].encode() == "{\"keyPath\":\"apps.b.enabled\",\"value\":false,\"mergeStrategy\":\"upsert\"}"
+        let out = d.codex("turn() { :; }")?
+        assert !read_connectors(out, "s", true)?.authenticated
+    }
+}
+
+test "how to start Codex" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, NoCodexServers } {
+        let dir = std.r#test.TempDir.with_prefix("codex")?
+        defer dir.close() ?? ()
+        let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("COWORK_CODEX_APP_SERVER_BIN", "/bin/sh")])?
+        let found = provide { model_http.SystemTls, model_http.KeptConnections } {
+            Programs.ready(.CodexCli, agent_runtimes.Setup.of_host(dir.path(), env)?, env, [], mut agent_runtimes.KnownVersions.none(), "1", "/")?
+        }
+        let .Some(codex) = found.codex else { assert found.codex.is_some(); return }
+        assert codex.command == "/bin/sh" && codex.args.is_empty() && codex.setup.rights.is_none()
+        // The script writes to where it works, which the request says.
+        codex.args = ["-c", "${NO_OTHERS}turn() { answer yes; }\n${FAKE_CODEX}"]
+        let request = asking([user("Hi")])
+        request.options.insert("cwd", loose.text(dir.path()))
+        assert turn_with(codex, request, [], 0).error() == ""
+        let started = Desk { path: dir.path().clone() }.asked("thread/start")[0]
+        assert loose.string_at(started, "cwd") == .Some(dir.path().clone()) && loose.string_at(started, "sandbox") == .Some("read-only")
+    }
+}
+
+test "Codex has to be installed" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        assert error_of(outcome_of(.CodexCli, .None, [])?) == "Codex isn't installed."
+    }
+}

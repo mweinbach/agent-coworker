@@ -1,0 +1,66 @@
+/// Going on with a thread that Codex kept, so that only what is new has to be sent.
+namespace codex_app_server
+
+/// What Codex has of a conversation.
+@derive(Eq)
+pub struct Kept {
+    pub thread_id: str,
+    /// How many of the request's messages that is.
+    pub messages: u64,
+}
+
+/// What Codex has of the request, if its continuation can be used.
+pub fn Plan.kept(p: Plan) -> Option<Kept> {
+    let r = p.request
+    let .Some(stored) = r.continuation else { return .None }
+    let .CodexCli { thread_id, .. } = stored else { return .None }
+    for from in inference.unknown_from(r.messages) {
+        // Codex only begins a turn when the user says something.
+        if new_input(r.messages.view_of()[from..]).is_empty() { continue }
+        let known = [plain(r.messages[i]) for i in 0..from]
+        if stored.usable(.CodexCli, r.model, p.fingerprint(known)) { return .Some(Kept { thread_id: thread_id.clone(), messages: from }) }
+    }
+    .None
+}
+
+/// What to store with Cowork's thread after `answer`. `steers` is what the user said during the turn. The
+/// harness puts that before the answer.
+pub fn Plan.continuation(p: Plan, thread_id: str, steers: Vec<Vec<std.json.Value>>, answer: inference.Message, now: str) -> inference.Continuation {
+    let known = [plain(m) for m in p.request.messages]
+    for input in steers { known.push(user_message(input)) }
+    known.push(plain(answer.for_replay() ?? answer.clone()))
+    .CodexCli { model: p.request.model.clone(), thread_id: thread_id.clone(), updated_at: now.clone(), request_fingerprint: .Some(p.fingerprint(known)) }
+}
+
+/// The rights are in it too, so that a thread that began with more of them doesn't go on.
+priv fn Plan.fingerprint(p: Plan, known: Vec<inference.Message>) -> str {
+    let r = p.request
+    let options = r.options.clone()
+    if p.setup.rights is .Some(rights) {
+        let paths = rights.target_paths.clone()
+        paths.sort()
+        let reach = match rights.reach { .ReadOnly => "ReadOnly", .WorkspaceWrite => "WorkspaceWrite", .DangerFullAccess => "DangerFullAccess" }
+        options.insert("__coworkSandboxRestrictions", loose.object([
+            ("mode", loose.text(reach)), ("network", loose.flag(rights.network)), ("yolo", loose.flag(rights.yolo)), ("readOnlyRole", loose.flag(rights.read_only_role)),
+            ("targetPaths", texts(paths)),
+        ]))
+    }
+    inference.RequestContext {
+        provider: ID, model: r.model.clone(), system_prompt: r.system_prompt.clone(), tools: p.tools.clone(), allowed_tools: r.allowed_tools.clone(),
+        messages: known.clone(), options,
+    }.fingerprint()
+}
+
+/// A message without what the harness gave it. The user's is what Codex got, because what they say during a turn
+/// is stored later, with an id and a time that we don't know.
+priv fn plain(m: inference.Message) -> inference.Message {
+    if m.role is .User { return user_message(input_of(m, false)) }
+    let out = m.clone()
+    out.id = ""
+    out.created_at = ""
+    out
+}
+
+priv fn user_message(input: Vec<std.json.Value>) -> inference.Message {
+    inference.Message { id: "", role: .User, content: [.Text { text: loose.list(input).encode() }], created_at: "" }
+}

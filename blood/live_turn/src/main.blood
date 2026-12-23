@@ -60,7 +60,7 @@ priv fn ask(provider: str, model: str, question: str) needs { std.sys.Host, std.
             system_prompt: "You are a calculator.", messages: messages.clone(), tools: [adder()],
             policy: inference.RequestPolicy { max_attempts: 2 }, continuation: continuation.clone(),
         }
-        let result = provide { Printed(began), agent_program.NoHostTools } {
+        let result = provide { Printed(began), agent_program.NoHostTools, agent_program.NoRunningTurn, providers.NoCodexServers } {
             providers.step(spec, request, catalog, model_http.ProxySettings.from_env(env), mut aws, providers.Programs {}) catch { e => fail Problem { why: std.text.show(e) } }
         }
         say("${ms_since(began)} ms: step ${round} is done. ${wire.encode<protocol.TurnUsage>(result.usage)}")

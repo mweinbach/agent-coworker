@@ -18,6 +18,24 @@ pub layer NoHostTools: HostTools {
     fn ask_user(_method: str, _params: std.json.Value) -> std.json.Value { loose.object([("answers", loose.object([]))]) }
 }
 
+/// The turn as the user sees it while a program runs all of it.
+pub shareable service RunningTurn {
+    /// The next message that the user has sent since the turn began. Each comes once. Say what became of it with
+    /// [[RunningTurn.took]].
+    fn next_message() -> Option<inference.Message>;
+    /// Whether the program took the message with this id into the turn. If not, it has to wait for the next one.
+    fn took(message_id: str, is_taken: bool);
+    /// The program's plan has changed. This is all of it.
+    fn show_todos(todos: Vec<protocol.Todo>);
+}
+
+/// For a turn that nobody watches.
+pub layer NoRunningTurn: RunningTurn {
+    fn next_message() -> Option<inference.Message> { .None }
+    fn took(_message_id: str, _is_taken: bool) {}
+    fn show_todos(_todos: Vec<protocol.Todo>) {}
+}
+
 pub struct ToolOutput {
     pub parts: Vec<inference.ToolResultPart>,
     pub is_error: bool = false,

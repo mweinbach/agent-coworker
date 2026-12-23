@@ -123,9 +123,14 @@ priv fn check_inference() needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks
 priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {
     let catalog = config_core.ModelsDevSnapshot.bundled() catch { wire.Invalid { .. } => return, std.json.Bad { .. } => return }
     let request = inference.StepRequest { model: "m", turn_id: "t" }
-    provide { NoStream, agent_program.NoHostTools, model_http.SystemTls, model_http.KeptConnections } {
+    provide {
+        NoStream, agent_program.NoHostTools, agent_program.NoRunningTurn, providers.KeptCodexServer, model_http.SystemTls, model_http.KeptConnections,
+    } {
         let env = std.sys.Env.snapshot()
         reached(try providers.step(specs.of(.Lmstudio), request, catalog, model_http.ProxySettings.from_env(env), mut providers.AwsLogin.from_env("", env), providers.Programs {}))
+        let codex = providers.Codex { command: "c", args: [], home: "h", env, version: "1", setup: codex_app_server.Setup { cwd: "." } }
+        reached(try providers.read_connectors(codex, "s", false))
+        reached(try providers.set_connector(codex, "s", "c", true))
         let _ = providers.probe_google(specs.of(.Google), "m", "k", .None, model_http.ProxySettings.none(), 1_000)
     }
 }

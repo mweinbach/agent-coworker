@@ -1,0 +1,239 @@
+/// A step with Codex, which is a whole turn. See `codex_app_server`.
+namespace providers
+
+/// What later tries have to know of the earlier ones.
+priv struct CodexProgress {
+    /// Codex has got the conversation, so its thread can't be used for another try.
+    has_begun: bool = false,
+    /// What the user said during the turn and Codex took.
+    said: Vec<inference.Message> = [],
+}
+
+/// The thread that a turn runs in.
+priv struct CodexThread {
+    id: str,
+    /// How many messages of the request it has.
+    known: u64,
+}
+
+fn codex_step(how: Codex, request: inference.StepRequest) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, CodexServers, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random,
+        std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let codex = how.clone()
+    codex.setup.cwd = working_dir(request, how.setup.cwd)?
+    let progress = std.sync.Mutex.new(CodexProgress {})
+    let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_codex(codex, request, progress, mut gate) }
+    let _ = std.sync.Mutex.into_inner(move progress)
+    answer?
+}
+
+/// One try.
+priv fn ask_codex(codex: Codex, request: inference.StepRequest, progress: std.sync.Mutex<CodexProgress>, mut gate: inference.Gate) -> inference.StepResult
+    needs {
+        inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, CodexServers, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random,
+        std.tasks.Tasks,
+    }
+    fails { inference.CallError } {
+    let now = progress.with { mut p => p.clone() }
+    let asked = request.clone()
+    asked.messages.append_cloned(now.said)
+    let plan = codex_app_server.Plan.of(asked, codex.setup)
+    let kept: Option<codex_app_server.Kept> = if now.has_begun { .None } else { plan.kept() }
+
+    let (server, thread) = open_thread(codex, plan, kept)?
+    let turn = try take_turn(mut server.peer, plan, thread, asked, progress, mut gate)
+    match turn {
+        .Ok(result) => {
+            // What Codex left running in the background would go on after the turn.
+            let cleaned = try server.peer.call("thread/backgroundTerminals/clean", loose.object([("threadId", loose.text(thread.id))]), CLEAN_MS)
+            if cleaned.is_ok() && (try codex.key(plan.old_thread(thread.id))) is .Ok(key) {
+                server.key = key
+                CodexServers.give(server)
+            } else {
+                server.close()
+            }
+            result
+        }
+        .Err(e) => {
+            server.close()
+            fail e
+        }
+    }
+}
+
+priv const CLEAN_MS: u64 = 2_000
+
+/// An app server with the thread for this turn: the one that has it loaded already, or else a new one.
+priv fn open_thread(codex: Codex, plan: codex_app_server.Plan, kept: Option<codex_app_server.Kept>) -> (CodexServer, CodexThread)
+    needs { CodexServers, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    if kept is .Some(k) {
+        if CodexServers.take(codex.key(plan.old_thread(k.thread_id))?) is .Some(server) { return (server, CodexThread { id: k.thread_id.clone(), known: k.messages }) }
+    } else {
+        CodexServers.end_idle()
+    }
+    let server = CodexServer.start(codex)?
+    let thread = try find_thread(mut server.peer, plan, kept)
+    match thread {
+        .Ok(t) => (server, t)
+        .Err(e) => {
+            server.close()
+            fail e
+        }
+    }
+}
+
+priv fn find_thread(mut peer: agent_program.Peer, plan: codex_app_server.Plan, kept: Option<codex_app_server.Kept>) -> CodexThread
+    needs { std.sys.Clock } fails { inference.CallError } {
+    if kept is .Some(k) {
+        let resumed = try peer.call("thread/resume", plan.old_thread(k.thread_id), agent_program.CALL_MS)
+        match resumed {
+            .Ok(_) => return CodexThread { id: k.thread_id.clone(), known: k.messages }
+            .Err(e) => if !codex_app_server.is_forgotten(e) { fail e }
+        }
+    }
+    let answer = peer.call("thread/start", plan.new_thread(), agent_program.CALL_MS)?
+    CodexThread { id: codex_app_server.id_in(answer, "thread")?, known: 0 }
+}
+
+priv fn take_turn(
+    mut peer: agent_program.Peer, plan: codex_app_server.Plan, thread: CodexThread, asked: inference.StepRequest, progress: std.sync.Mutex<CodexProgress>,
+    mut gate: inference.Gate,
+) -> inference.StepResult
+    needs { inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let params = plan.turn(thread.id, thread.known)?
+    progress.with { mut p => p.has_begun = true }
+    let turn_id = codex_app_server.id_in(peer.call("turn/start", params, agent_program.CALL_MS)?, "turn")?
+    let reader = codex_app_server.TurnReader.new(thread.id, turn_id, asked)
+    let steers = Steers {}
+    let followed = try follow_turn(mut peer, plan, thread.id, turn_id, mut reader, mut steers, mut gate)
+    for s in steers.open { agent_program.RunningTurn.took(s.message.id, false) }
+    // Another try has to begin with them.
+    progress.with { mut p => p.said.append_cloned(steers.taken) }
+    followed?
+
+    let found: Vec<inference.StreamEvent> = []
+    let now = config_core.iso_millis(std.sys.Clock.wall())
+    let result = reader.finish(message_id()?, now, mut found)
+    for e in found { gate.send(e) }
+    result.continuation = .Some(plan.continuation(thread.id, steers.inputs, result.message, now))
+    result
+}
+
+/// What the user says while the turn runs.
+priv struct Steers {
+    /// Sent to Codex, without an answer yet.
+    open: Vec<Steer> = [],
+    /// What Codex took, as messages and in the form it got them.
+    taken: Vec<inference.Message> = [],
+    inputs: Vec<Vec<std.json.Value>> = [],
+}
+
+/// `call` is the number of our request.
+priv struct Steer { call: u64, message: inference.Message, input: Vec<std.json.Value> }
+
+/// How long Codex may take to say what became of a message that it got at the very end of the turn.
+priv const LAST_STEERS_NS: u64 = 2_000_000_000
+
+/// Goes on until the turn is over. This task owns the program. What takes long runs beside it.
+priv fn follow_turn(
+    mut peer: agent_program.Peer, plan: codex_app_server.Plan, thread_id: str, turn_id: str, mut reader: codex_app_server.TurnReader, mut steers: Steers,
+    mut gate: inference.Gate,
+)
+    needs { inference.StreamOutput, agent_program.HostTools, agent_program.RunningTurn, std.sys.Clock, std.tasks.Tasks }
+    fails { inference.CallError } {
+    let outbox = agent_program.Outbox.new(false)
+    defer outbox.close()
+    // A task can't be given a question directly, so each takes one from here.
+    let questions: std.sync.Channel<CodexQuestion> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move questions)
+    let wait_until: Option<u64> = .None
+    scope {
+        let answers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Nobody waits for them once the turn is over.
+        defer { answers.drain_with { move t => t.cancel() } }
+        loop {
+            if wait_until is .Some(end) {
+                if steers.open.is_empty() || std.sys.Clock.now() >= end { break }
+            } else {
+                send_steers(mut peer, thread_id, turn_id, mut steers)?
+            }
+            let .Some(message) = peer.next(outbox)? else { continue }
+            match message {
+                .Notice { method, params } => {
+                    if wait_until.is_some() { continue }
+                    let found: Vec<inference.StreamEvent> = []
+                    // What came before an error counts too.
+                    let heard = try reader.add(method, params, mut found)
+                    for e in found { gate.send(e) }
+                    match heard? {
+                        .Nothing => {}
+                        .Todos { todos } => agent_program.RunningTurn.show_todos(todos)
+                        .Done => wait_until = .Some(std.sys.Clock.now() + LAST_STEERS_NS)
+                    }
+                }
+                .Reply { id, result } => steers.settle(id, result.is_ok())
+                .Call { id, method, params } => match plan.ask(thread_id, turn_id, method, params) {
+                    .Answer { result } => outbox.answer(id, result)
+                    .Refuse { code, message: why } => outbox.refuse(id, code, why)
+                    ask => {
+                        let _ = questions.try_send(CodexQuestion { id, ask, method, params })
+                        answers.push(fork { answer_codex(questions, outbox) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Passes on what the user has said since the last time.
+priv fn send_steers(mut peer: agent_program.Peer, thread_id: str, turn_id: str, mut steers: Steers)
+    needs { agent_program.RunningTurn } fails { inference.CallError } {
+    loop {
+        let .Some(message) = agent_program.RunningTurn.next_message() else { return }
+        let .Some(input) = codex_app_server.steer_input("", message.content) else {
+            agent_program.RunningTurn.took(message.id, false)
+            continue
+        }
+        match (try peer.ask("turn/steer", codex_app_server.steer(thread_id, turn_id, input))) {
+            .Ok(call) => steers.open.push(Steer { call, message, input })
+            .Err(e) => {
+                agent_program.RunningTurn.took(message.id, false)
+                fail e
+            }
+        }
+    }
+}
+
+priv fn Steers.settle(mut s: Steers, call: u64, is_taken: bool) needs { agent_program.RunningTurn } {
+    for i in 0..s.open.len() {
+        if s.open[i].call != call { continue }
+        let .Some(one) = s.open.try_remove(i) else { return }
+        agent_program.RunningTurn.took(one.message.id, is_taken)
+        if is_taken {
+            s.taken.push(one.message)
+            s.inputs.push(one.input)
+        }
+        return
+    }
+}
+
+priv struct CodexQuestion { id: std.json.Value, ask: codex_app_server.Ask, method: str, params: std.json.Value }
+
+/// Answers one of `questions`. This takes as long as the tool or the user does.
+priv fn answer_codex(questions: std.sync.Channel<CodexQuestion>, outbox: agent_program.Outbox) needs { agent_program.HostTools } {
+    let .Ok(CodexQuestion { id, ask, method, params }) = questions.try_recv() else { return }
+    outbox.answer(id, match ask {
+        .Run { name, args } => tool_answer(agent_program.HostTools.run(name, args))
+        .Approve => codex_app_server.decision(agent_program.HostTools.approves(method, params))
+        .Question => agent_program.HostTools.ask_user(method, params)
+        _ => return
+    })
+}
+
+priv fn tool_answer(o: agent_program.ToolOutput) -> std.json.Value {
+    codex_app_server.tool_answer(o.items({ t => codex_app_server.text_item(t) }, { mime, data => codex_app_server.image_item(mime, data) }), o.is_error)
+}

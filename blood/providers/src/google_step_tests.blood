@@ -217,7 +217,7 @@ priv fn cancel_after(token: std.tasks.CancelToken, ms: i64) needs { std.tasks.Ta
 priv fn note_end(request: inference.StepRequest, spec: config_core.ProviderSpec, catalog: config_core.ModelsDevSnapshot, noted: std.sync.Mutex<Vec<str>>)
     needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let sent = std.sync.Shared.new_mutex<Vec<str>>([])
-    let result = provide { Kept(sent.share()), agent_program.NoHostTools } { try step(spec, request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}, Programs {}) }
+    let result = provide { Kept(sent.share()), agent_program.NoHostTools, agent_program.NoRunningTurn, NoCodexServers } { try step(spec, request, catalog, model_http.ProxySettings.none(), mut AwsLogin {}, Programs {}) }
     let all = sent.with_mutex { mut all => std.mem.take(mut all) }
     let_go(move sent)
     all.push(match result { .Ok(_) => "ok", .Err(e) => if e.kind is .Aborted { "aborted" } else { e.message.clone() } })

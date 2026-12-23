@@ -1,0 +1,99 @@
+/// What to ask Codex for a step.
+namespace codex_app_server
+
+pub struct Plan {
+    priv request: inference.StepRequest,
+    priv setup: Setup,
+    priv sandbox: Sandbox,
+    /// Our tools in Codex's form.
+    priv tools: Vec<std.json.Value>,
+    /// The tools this turn may use, or none for all.
+    priv allowed: Option<Vec<str>>,
+    priv instructions: str,
+    priv config: std.json.Value,
+}
+
+pub fn Plan.of(request: inference.StepRequest, setup: Setup) -> Plan {
+    let tools_off = has_no_tools(request)
+    let rights = rights_for(request, setup.rights)
+    let tools = tools_for(request, !rights.target_paths.is_empty())
+    let sandbox = sandbox_of(rights, setup, !tools.is_empty())
+    Plan {
+        config: config_of(request, sandbox.web_search), instructions: instructions_of(request.system_prompt, tools, setup.runtime, tools_off),
+        allowed: if tools_off { .Some([]) } else { request.allowed_tools.clone() }, tools: [wire_tool(t) for t in tools], sandbox, request: request.clone(),
+        setup: setup.clone(),
+    }
+}
+
+priv fn wire_tool(t: inference.ToolDefinition) -> std.json.Value {
+    loose.object([
+        ("type", loose.text("function")), ("name", loose.text(t.name)), ("description", loose.text(t.description)), ("inputSchema", t.parameters.clone()),
+    ])
+}
+
+/// `initialize`, the first request to the program. `version` is Cowork's.
+pub fn hello(version: str) -> std.json.Value {
+    let client = loose.object([("name", loose.text("agent-coworker")), ("title", loose.text("Agent Coworker")), ("version", loose.text(version))])
+    // Our own tools and raw events are behind this.
+    loose.object([("clientInfo", client), ("capabilities", loose.object([("experimentalApi", loose.flag(true))]))])
+}
+
+priv fn Plan.thread(p: Plan) -> Vec<(str, std.json.Value)> {
+    [
+        ("model", loose.text(p.request.model)), ("cwd", loose.text(p.setup.cwd)), ("approvalPolicy", loose.text(p.sandbox.approvals)),
+        ("sandbox", loose.text(p.sandbox.mode)), ("developerInstructions", loose.text(p.instructions)), ("config", p.config.clone()),
+    ]
+}
+
+/// `thread/start`. Scripts of code mode only show in raw events.
+pub fn Plan.new_thread(p: Plan) -> std.json.Value {
+    let all = p.thread()
+    all.push(("dynamicTools", loose.list(p.tools)))
+    all.push(("experimentalRawEvents", loose.flag(true)))
+    loose.object(all)
+}
+
+/// `thread/resume`. Codex has kept the tools with the thread, and we don't need its old turns.
+pub fn Plan.old_thread(p: Plan, thread_id: str) -> std.json.Value {
+    let all = p.thread()
+    all.push(("threadId", loose.text(thread_id)))
+    all.push(("excludeTurns", loose.flag(true)))
+    loose.object(all)
+}
+
+/// `turn/start`. `known` is how many of the messages the thread has already. Fails if there is nothing to say.
+pub fn Plan.turn(p: Plan, thread_id: str, known: u64) -> std.json.Value fails { inference.CallError } {
+    let messages = p.request.messages
+    let input = if known == 0 { whole_input(messages) } else { new_input(messages.view_of()[known..]) }
+    if input.is_empty() { fail inference.CallError { message: "Codex needs a message from the user." } }
+    let all: Vec<(str, std.json.Value)> = [
+        ("threadId", loose.text(thread_id)), ("input", loose.list(input)), ("sandboxPolicy", p.sandbox.policy.clone()),
+        ("approvalPolicy", loose.text(p.sandbox.approvals)),
+    ]
+    if effort_of(p.request) is .Some(effort) { all.push(("effort", loose.text(effort))) }
+    if summary_of(p.request, p.setup.takes_summary) is .Some(summary) { all.push(("summary", loose.text(summary))) }
+    loose.object(all)
+}
+
+/// `turn/steer`.
+pub fn steer(thread_id: str, turn_id: str, input: Vec<std.json.Value>) -> std.json.Value {
+    loose.object([("threadId", loose.text(thread_id)), ("expectedTurnId", loose.text(turn_id)), ("input", loose.list(input))])
+}
+
+/// The id at `kind` in an answer: `thread` or `turn`.
+pub fn id_in(answer: std.json.Value, kind: str) -> str fails { inference.CallError } {
+    let .Some(it) = loose.value_at(answer, kind) else { fail no_id(kind) }
+    loose.text_at(it, "id") ?? { fail no_id(kind) }
+}
+
+priv fn no_id(kind: str) -> inference.CallError { inference.CallError { message: "Codex did not say which ${kind} it started." } }
+
+/// Whether `e` says that Codex no longer has the thread.
+pub fn is_forgotten(e: inference.CallError) -> bool {
+    if e.kind is .Aborted { return false }
+    let s = std.text.ascii_lower_str("${e.message} ${e.code ?? ""}")
+    if s.contains("no rollout") || s.contains("invalid session id") { return true }
+    if !s.contains("thread") { return false }
+    for word in ["not found", "not_found", "invalid", "expired", "unknown", "does not exist", "does_not_exist"] { if s.contains(word) { return true } }
+    false
+}

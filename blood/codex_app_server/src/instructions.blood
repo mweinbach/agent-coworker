@@ -1,0 +1,68 @@
+/// What Codex is told besides the messages.
+namespace codex_app_server
+
+priv const RUNTIME_HEADING: str = "## Cowork Runtime"
+
+/// The system prompt with what is different under Codex in front. `tools` are ours, under the names Codex gets.
+fn instructions_of(system: str, tools: Vec<inference.ToolDefinition>, runtime: Option<Runtime>, tools_off: bool) -> str {
+    // It's about our own shell tool.
+    let rest = without_section(system, "## Shell Execution Policy")
+    if tools_off {
+        return "## Codex App-Server Tool Boundary\n\nTools are disabled for this turn.\nDo not call any tools or attempt shell, file, web, or MCP actions; respond directly in plain text.\n\n${rest}"
+    }
+    let lines: Vec<str> = [
+        "## Codex App-Server Tool Boundary", "",
+        "Codex app-server handles shell, filesystem, sandboxing, approvals, and native web search/fetch for this turn.",
+        "Use Codex-native tools for local files, commands, and web access.",
+    ]
+    if tools.is_empty() {
+        lines.push("No Cowork dynamic tools are available for this turn.")
+    } else {
+        let names = std.text.join(["`${t.name}`" for t in tools], ", ")
+        lines.push("Available Cowork dynamic tools for this turn: ${names}.")
+        lines.push("Use only the listed Cowork dynamic tools for capabilities described in their tool definitions.")
+    }
+    if tools.any({ t => t.name == "AskUserQuestion" }) { lines.push("For user clarification, call Cowork's dynamic `AskUserQuestion` tool directly.") }
+    lines.push("Never call the native `request_user_input` tool, which is unavailable on Cowork's Default-mode turns.")
+    if tools.any({ t => t.name.starts_with("cowork_mcp__") }) {
+        lines.push("Cowork MCP tools are exposed with `cowork_mcp__{serverName}__{toolName}` names and routed back to the original `mcp__{serverName}__{toolName}` harness tools.")
+    }
+    let sections: Vec<str> = [std.text.join(lines, "\n")]
+    if !rest.contains(RUNTIME_HEADING) { if runtime is .Some(r) { sections.push(about_runtime(r)) } }
+    sections.push(rest)
+    std.text.join(sections, "\n\n")
+}
+
+priv fn about_runtime(r: Runtime) -> str {
+    let lines: Vec<str> = [
+        RUNTIME_HEADING.clone(), "",
+        "Cowork's versioned runtime is already active for this turn. Its tools and dependencies are immutable shared runtime files; create artifacts in a writable workspace or scratch directory.",
+        "Bare Node imports resolve through the configured runtime resolver; do not install, copy, link, or search for a second copy of a package that it provides.",
+    ]
+    if r.node is .Some(node) { lines.push("Use bundled Node at `${node}` when a skill requires Node.") }
+    if r.python is .Some(python) {
+        lines.push("Use bundled Python at `${python}` when a skill requires Python. Never run `pip install` directly into the bundled Python environment (modifying the signed runtime directory invalidates its integrity signature); if extra packages are needed, create a `venv` or use `pip install --target` inside a writable workspace or `/tmp` directory.")
+    }
+    lines.push("Cowork's own tools read, edit, create, and render Word, Excel, PowerPoint, and PDF files; prefer them to scripts for these formats.")
+    std.text.join(lines, "\n")
+}
+
+/// `text` without its first section under `heading`, up to the next heading that begins with `## `.
+fn without_section(text: str, heading: str) -> str {
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    // 0 before the section, 1 inside, 2 after it.
+    let part: u64 = 0
+    for line in text.split("\n") {
+        let is_heading = line == heading || line == "${heading}\r"
+        if part == 0 && is_heading {
+            part = 1
+            continue
+        }
+        if part == 1 && line.starts_with("## ") { part = 2 }
+        if part == 0 { before.push(line.clone()) } else if part == 2 { after.push(line.clone()) }
+    }
+    if part == 0 { return text.clone() }
+    while !before.is_empty() && before[before.len() - 1] == "" { before.truncate(before.len() - 1) }
+    "${std.text.join(before, "\n")}\n${std.text.join(after, "\n")}"
+}

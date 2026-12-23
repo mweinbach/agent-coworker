@@ -1,0 +1,161 @@
+/// What Codex's own shell and file tools may do. Codex runs them itself, so none of Cowork's checks see them.
+namespace codex_app_server
+
+/// How far those tools reach.
+@derive(Copy, Eq)
+pub enum Reach { ReadOnly, WorkspaceWrite, DangerFullAccess }
+
+/// What the user allows. It comes from Cowork itself and never from options, because those can be in a file of
+/// the workspace.
+@derive(Eq)
+pub struct Rights {
+    pub reach: Reach,
+    pub network: bool = false,
+    /// Codex doesn't ask first.
+    pub yolo: bool = false,
+    pub read_only_role: bool = false,
+    /// If there are any, all that Codex may write to. A child agent has them.
+    pub target_paths: Vec<str> = [],
+}
+
+/// Everything a turn depends on that isn't in its request.
+pub struct Setup {
+    pub cwd: str,
+    /// Without them Codex may only read.
+    pub rights: Option<Rights> = .None,
+    /// Cowork checks before anything changes, for example because a task has locked the chat. With tools of ours
+    /// in the turn, Codex then has to ask even under [[Rights.yolo]].
+    pub guarded: bool = false,
+    /// What Codex may write to besides `cwd`.
+    pub writable_roots: Vec<str> = [],
+    /// The system's folders for temporary files, such as `/tmp` and `/private/tmp` on macOS.
+    pub temp_dirs: Vec<str> = [],
+    /// None if Cowork's own Node and Python aren't in the environment.
+    pub runtime: Option<Runtime> = .None,
+    /// Whether the list of models has a setting for the model's reasoning summary. None if it doesn't have the
+    /// model.
+    pub takes_summary: Option<bool> = .None,
+}
+
+/// Where Cowork's own Node and Python are.
+@derive(Eq)
+pub struct Runtime { pub node: Option<str> = .None, pub python: Option<str> = .None }
+
+/// The rights that are left for `request`. Its options and its list of tools can take some away.
+fn rights_for(request: inference.StepRequest, given: Option<Rights>) -> Rights {
+    let r = given.clone() ?? Rights { reach: .ReadOnly }
+    if request.options.get_view("sandboxMode") is .Some(v) { if v.as_str() == .Some("read-only") { r.reach = .ReadOnly } }
+    if says(request, "sandboxNetwork", false) { r.network = false }
+    if says(request, "yolo", false) { r.yolo = false }
+    if says(request, "readOnlyRole", true) { r.read_only_role = true }
+    let tools_off = has_no_tools(request)
+    let edits = allows(request.allowed_tools, FILE_TOOLS)
+    if tools_off || !edits {
+        r.reach = .ReadOnly
+        r.read_only_role = true
+    }
+    if tools_off { r.network = false }
+    if tools_off || !edits || !allows(request.allowed_tools, SHELL_TOOLS) { r.yolo = false }
+    r
+}
+
+priv fn says(request: inference.StepRequest, option: str, value: bool) -> bool { request.options.get_cloned(option) == .Some(loose.flag(value)) }
+
+/// Whether the turn may use no tool at all, not even one of Codex.
+fn has_no_tools(request: inference.StepRequest) -> bool { request.tools_are_off() || (request.allowed_tools is .Some(list) && list.is_empty()) }
+
+const SHELL_TOOLS: [str; 2] = ["bash", "shell"]
+const FILE_TOOLS: [str; 2] = ["write", "edit"]
+const QUESTION_TOOLS: [str; 2] = ["AskUserQuestion", "ask_user_question"]
+
+/// Whether the turn may use one of the tools `names`. Without a list it may use all.
+fn allows(allowed: Option<Vec<str>>, names: [str]) -> bool {
+    let .Some(list) = allowed else { return true }
+    for a in list { for n in names { if std.text.eq_ignore_ascii_case(a.trim(), n) { return true } } }
+    false
+}
+
+/// The sandbox in Codex's words.
+@derive(Eq)
+struct Sandbox {
+    /// For the thread.
+    mode: str,
+    /// For the turn, which has the details.
+    policy: std.json.Value,
+    approvals: str,
+    /// Codex's web search doesn't go through the sandbox.
+    web_search: bool,
+}
+
+/// `has_tools` is whether the turn has tools of ours.
+fn sandbox_of(rights: Rights, setup: Setup, has_tools: bool) -> Sandbox {
+    let network = ("networkAccess", loose.flag(rights.network))
+    let read_only = rights.reach is .ReadOnly || rights.read_only_role
+    let scoped = !rights.target_paths.is_empty()
+    let asks = !rights.yolo || read_only || scoped || (setup.guarded && has_tools)
+    let approvals = if asks { "on-request" } else { "never" }
+    if read_only {
+        return Sandbox { mode: "read-only", policy: loose.object([("type", loose.text("readOnly")), network]), approvals, web_search: rights.network }
+    }
+    // Full access can't be without the network, so that becomes access to the workspace.
+    if rights.reach is .DangerFullAccess && rights.network && !scoped {
+        return Sandbox { mode: "danger-full-access", policy: loose.object([("type", loose.text("dangerFullAccess"))]), approvals, web_search: true }
+    }
+    let roots = with_temp_dirs(if scoped { rights.target_paths.clone() } else { workspace_roots(setup) }, setup.temp_dirs)
+    // Codex would add all of `/tmp` itself, with everything that other programs and workspaces have there.
+    let policy = loose.object([
+        ("type", loose.text("workspaceWrite")), ("writableRoots", texts(roots)), network, ("excludeTmpdirEnvVar", loose.flag(true)),
+        ("excludeSlashTmp", loose.flag(true)),
+    ])
+    Sandbox { mode: "workspace-write", policy, approvals, web_search: rights.network }
+}
+
+fn texts(all: Vec<str>) -> std.json.Value { loose.list([loose.text(s) for s in all]) }
+
+priv fn workspace_roots(setup: Setup) -> Vec<str> {
+    let temp = [real_path(t) for t in setup.temp_dirs]
+    let out: Vec<str> = [setup.cwd.clone()]
+    for root in setup.writable_roots { if root != "" && !temp.contains(real_path(root)) && !out.contains(root) { out.push(root.clone()) } }
+    out
+}
+
+/// `roots` and those of `temp_dirs` that have none of them inside. Otherwise a workspace in `/tmp` would open all
+/// of `/tmp`.
+priv fn with_temp_dirs(roots: Vec<str>, temp_dirs: Vec<str>) -> Vec<str> {
+    let out = roots.clone()
+    for t in temp_dirs {
+        let holds_root = false
+        for r in roots { if std.path.is_under_in(std.path.host_flavor(), real_path(r), real_path(t)) { holds_root = true } }
+        if !holds_root && !out.contains(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// On macOS `/tmp` and `/var` are links to folders in `/private`.
+priv fn real_path(path: str) -> str {
+    let p = std.path.normalize_in(std.path.host_flavor(), path)
+    for link in ["/tmp", "/var"] { if p == link || p.starts_with("${link}/") { return "/private${p}" } }
+    p
+}
+
+/// Codex has tools of its own for these. `read`, `glob` and `grep` stay ours in a child agent, because Codex
+/// would read outside of its paths.
+priv const CODEX_HAS: [str; 5] = ["bash", "write", "edit", "webFetch", "web_fetch"]
+priv const CODEX_READS: [str; 3] = ["read", "glob", "grep"]
+
+/// Our tools that go to Codex, under the names it gets.
+fn tools_for(request: inference.StepRequest, scoped: bool) -> Vec<inference.ToolDefinition> {
+    if has_no_tools(request) { return [] }
+    let out: Vec<inference.ToolDefinition> = []
+    for t in request.tools {
+        if config_core.one_of(t.name, CODEX_HAS) || (!scoped && config_core.one_of(t.name, CODEX_READS)) || !allows(request.allowed_tools, [t.name.clone()]) { continue }
+        out.push(inference.ToolDefinition { name: codex_name(t.name), description: t.description.clone(), parameters: t.parameters.clone() })
+    }
+    out
+}
+
+/// Codex keeps names that begin with `mcp__` for its own MCP servers.
+fn codex_name(name: str) -> str { if name.starts_with("mcp__") { "cowork_${name}" } else { name.clone() } }
+
+/// The name we know the tool by.
+fn our_name(name: str) -> str { if name.starts_with("cowork_mcp__") { name["cowork_".len()..].clone() } else { name.clone() } }

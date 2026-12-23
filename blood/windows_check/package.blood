@@ -32,6 +32,8 @@ Package {
         Dep { name: "sheet_older" }
         Dep { name: "markdown" }
         Dep { name: "doc_edit" }
+        Dep { name: "slide_layout" }
+        Dep { name: "doc_layout" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

@@ -1,0 +1,5 @@
+/// `slide_layout`: draws slides: shapes, text, tables, pictures, charts and effects as drawing operations.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace slide_layout

@@ -25,4 +25,6 @@ priv fn check_office() {
     check_sheet_older()
     check_markdown()
     check_doc_edit()
+    check_slide_layout()
+    check_doc_layout()
 }

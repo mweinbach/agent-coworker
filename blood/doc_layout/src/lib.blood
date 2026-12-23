@@ -1,0 +1,5 @@
+/// `doc_layout`: lays out Word documents on pages, whole or only the part that changed.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace doc_layout

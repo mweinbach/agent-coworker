@@ -1,0 +1,21 @@
+/// `doc_layout`: lays out Word documents on pages, whole or only the part that changed.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "doc_layout"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "drawing_pictures" }
+        Dep { name: "office_files" }
+        Dep { name: "doc_files" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

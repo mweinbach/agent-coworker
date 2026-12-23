@@ -1,0 +1,128 @@
+namespace drawing_pdf
+
+/// No coordinate goes beyond this. Viewers keep less precise numbers than we do, and nothing this far out is visible.
+const FARTHEST: f64 = 1e9
+
+/// Writes `value` with at most `decimals` digits after the point. PDF has no exponents, no infinity and no NaN.
+fn push_number(mut out: std.bytes.Bytes, value: f64, decimals: u64) {
+    if !drawing.is_finite(value) { out.push_byte('0'); return }
+    let digits = std.num.min(decimals, 9)
+    let unit: u64 = 1
+    for _ in 0..digits { unit *= 10 }
+    let size = std.f64.min(std.f64.abs(value), FARTHEST)
+    let scaled = std.f64.round(size * unit.to_f64()).to_u64()
+    if scaled == 0 { out.push_byte('0'); return }
+    if value < 0.0 { out.push_byte('-') }
+    let (whole, part) = (scaled / unit, scaled % unit)
+    if whole > 0 || part == 0 { out.push_u64(whole) }
+    if part == 0 { return }
+    out.push_byte('.')
+    let left = part
+    let place = unit / 10
+    while left > 0 {
+        out.push_byte('0' + (left / place).to_u8())
+        left %= place
+        place = std.num.max(place / 10, 1)
+    }
+}
+
+/// Writes `value` with seven significant digits, for the numbers of a matrix.
+fn push_factor(mut out: std.bytes.Bytes, value: f64) {
+    let decimals: u64 = 6
+    let size = std.f64.abs(value)
+    while decimals < 9 && size < 1.0 { size *= 10.0; decimals += 1 }
+    while decimals > 1 && size >= 10.0 { size /= 10.0; decimals -= 1 }
+    push_number(mut out, value, decimals)
+}
+
+fn push_matrix(mut out: std.bytes.Bytes, t: drawing.Transform) {
+    for part in [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty] {
+        push_factor(mut out, part)
+        out.push_byte(' ')
+    }
+}
+
+/// The digits after the point that place something within a thousandth of a point on the page, when it's drawn `scale`
+/// times as large.
+fn decimals_for(scale: f64) -> u64 {
+    let decimals: u64 = 3
+    let left = scale
+    while decimals < 9 && left > 1.0 { left /= 10.0; decimals += 1 }
+    while decimals > 0 && left <= 0.1 { left *= 10.0; decimals -= 1 }
+    decimals
+}
+
+fn round_to(value: f64, decimals: u64) -> f64 {
+    let unit: f64 = 1.0
+    for _ in 0..decimals { unit *= 10.0 }
+    std.f64.round(value * unit) / unit
+}
+
+/// Writes a reference to an object.
+fn push_ref(mut out: std.bytes.Bytes, id: u64) {
+    out.push_u64(id)
+    out.push_str(" 0 R")
+}
+
+/// Writes bytes as a string in parentheses. Nothing in it can end the string.
+fn push_string(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_byte('(')
+    for c in bytes {
+        if c == '(' || c == ')' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\r' {
+            // A reader takes a bare one for `\n`.
+            out.push_str("\\r")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(')')
+}
+
+/// Writes text that people read, such as a title.
+fn push_text(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    if bytes.all({ c => c >= ' ' && c <= '~' }) {
+        push_string(mut out, bytes)
+        return
+    }
+    out.push_str("<FEFF")
+    push_utf16(mut out, text)
+    out.push_byte('>')
+}
+
+/// Writes text as the digits of UTF-16, big end first.
+fn push_utf16(mut out: std.bytes.Bytes, text: str) {
+    for c in text.chars() {
+        if c >= 0x10000 {
+            let rest = c - 0x10000
+            out.push_hex((0xd800 + (rest >> 10)).to_u64(), 4, .Upper)
+            out.push_hex((0xdc00 + (rest & 0x3ff)).to_u64(), 4, .Upper)
+        } else {
+            out.push_hex(c.to_u64(), 4, .Upper)
+        }
+    }
+}
+
+/// Writes text for XML. Characters that XML can't have are left out.
+fn push_xml(mut out: std.bytes.Bytes, text: str) {
+    for c in text.chars() {
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if (c < ' ' && c != '\t' && c != '\n') || c == 0xfffe || c == 0xffff || c == 0xfeff {}
+        else { out.push_scalar(c) }
+    }
+}
+
+/// A name with only letters, digits, `-` and `_`, so that it needs no escapes.
+fn clean_name(name: str, longest: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in name.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if plain && out.len() < longest { out.push_byte(c.to_u8()) }
+    }
+    out.into_str_lossy()
+}

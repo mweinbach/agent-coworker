@@ -1,0 +1,154 @@
+namespace drawing_pdf
+
+/// Glyphs made of glyphs made of glyphs. Viewers have a limit too.
+const DEEPEST_GLYPH: u64 = 8
+
+/// The most glyphs that one glyph is made of.
+const MOST_PARTS: u64 = 10000
+
+@derive(Copy)
+struct Glyf { short_places: bool, count: u64 }
+
+fn glyph_range(loca: [u8], glyf: [u8], g: Glyf, id: u64) -> (u64, u64) {
+    if id >= g.count { return (0, 0) }
+    let (from, to) = if g.short_places { (be16(loca, id * 2) * 2, be16(loca, id * 2 + 2) * 2) } else { (be32(loca, id * 4), be32(loca, id * 4 + 4)) }
+    if from < to && to <= glyf.len && to - from >= 10 { (from, to) } else { (0, 0) }
+}
+
+/// Where the numbers of its parts are in a glyph that's made of others. Nothing if it's damaged.
+fn glyph_parts(data: [u8]) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if data.len < 10 || signed16(data, 0) >= 0 { return .Some(out) }
+    let at: u64 = 10
+    loop {
+        if at + 4 > data.len { return .None }
+        let flags = be16(data, at)
+        out.push(at + 2)
+        at += if flags & 1 != 0 { 8 } else { 6 }
+        at += if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 }
+        if at > data.len { return .None }
+        if flags & 0x20 == 0 { return .Some(out) }
+    }
+}
+
+/// How many glyphs `id` is made of, or 0 if it can't be drawn: it holds itself, or is too deep or too large.
+/// `known` has the answers so far plus 1.
+fn count_parts(loca: [u8], glyf: [u8], g: Glyf, id: u64, depth: u64, mut known: std.BTreeMap<u64, u64>) -> u64 {
+    if known.get_cloned(id) is .Some(answer) { return answer }
+    if depth > DEEPEST_GLYPH { return 0 }
+    known.insert(id, 0)
+    let range = glyph_range(loca, glyf, g, id)
+    let sum: u64 = 1
+    let .Some(parts) = glyph_parts(glyf[range.0..range.1]) else { return 0 }
+    for at in parts {
+        let more = count_parts(loca, glyf, g, be16(glyf, range.0 + at), depth + 1, mut known)
+        if more == 0 || sum + more > MOST_PARTS { return 0 }
+        sum += more
+    }
+    known.insert(id, sum)
+    sum
+}
+
+/// A TrueType font with only `glyphs`, in their order, and the parts that they need after them. Nothing if the font
+/// isn't one or is damaged.
+fn subset_glyf(b: [u8], font: Sfnt, glyphs: Vec<u32>) -> Option<Vec<u8>> {
+    let (head, maxp, hhea, hmtx) = (font.table(b, TAG_HEAD), font.table(b, TAG_MAXP), font.table(b, TAG_HHEA), font.table(b, TAG_HMTX))
+    let (loca, glyf) = (font.table(b, TAG_LOCA), font.table(b, TAG_GLYF))
+    if head.len < 54 || maxp.len < 32 || hhea.len < 36 || glyf.is_empty() || loca.is_empty() { return .None }
+    let g = Glyf { short_places: be16(head, 50) == 0, count: be16(maxp, 4) }
+    let list = [id.to_u64() for id in glyphs]
+    let places = std.BTreeMap.new<u64, u64>()
+    for i in 0..list.len() { if places.get_cloned(list[i]).is_none() { places.insert(list[i], i) } }
+    let known = std.BTreeMap.new<u64, u64>()
+    let (shapes, ends) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    ends.push_u32_be(0)
+    let most = std.num.max(glyf.len * 4, 1 << 20)
+    let i: u64 = 0
+    while i < list.len() {
+        if count_parts(loca, glyf, g, list[i], 0, mut known) > 0 {
+            let range = glyph_range(loca, glyf, g, list[i])
+            let start = shapes.len()
+            shapes.push_bytes(glyf[range.0..range.1])
+            for at in glyph_parts(glyf[range.0..range.1]) ?? [] {
+                let part = be16(glyf, range.0 + at)
+                let place = places.get_cloned(part) ?? list.len()
+                if place == list.len() {
+                    if place > 65534 { return .None }
+                    list.push(part)
+                    places.insert(part, place)
+                }
+                shapes.put_u16_be(start + at, place.to_u16())
+            }
+            while shapes.len() % 4 != 0 { shapes.push_byte(0) }
+            if shapes.len() > most { return .None }
+        }
+        ends.push_u32_be(shapes.len().to_u32())
+        i += 1
+    }
+    let widths = std.bytes.Bytes.new()
+    let full = be16(hhea, 34)
+    for id in list {
+        let row = if id < full { id } else if full > 0 { full - 1 } else { 0 }
+        widths.push_u16_be(be16(hmtx, row * 4).to_u16())
+        let side = if id < full { be16(hmtx, id * 4 + 2) } else { be16(hmtx, full * 4 + (id - full) * 2) }
+        widths.push_u16_be(side.to_u16())
+    }
+    let (new_head, new_maxp, new_hhea) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    new_head.push_bytes(head[0..54])
+    new_head.put_u32_be(8, 0)
+    new_head.put_u16_be(50, 1)
+    new_maxp.push_bytes(maxp[0..32])
+    new_maxp.put_u16_be(4, list.len().to_u16())
+    new_hhea.push_bytes(hhea[0..36])
+    new_hhea.put_u16_be(34, list.len().to_u16())
+    let out = FontFile {}
+    // In the order of the tags.
+    out.add(TAG_CVT, font.table(b, TAG_CVT))
+    out.add(TAG_FPGM, font.table(b, TAG_FPGM))
+    out.add(TAG_GLYF, shapes)
+    out.add(TAG_HEAD, new_head)
+    out.add(TAG_HHEA, new_hhea)
+    out.add(TAG_HMTX, widths)
+    out.add(TAG_LOCA, ends)
+    out.add(TAG_MAXP, new_maxp)
+    out.add(TAG_PREP, font.table(b, TAG_PREP))
+    .Some(out.finish())
+}
+
+/// A font file that's being made.
+struct FontFile { tables: Vec<(u32, u64, u64)> = [], bodies: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn FontFile.add(mut f: FontFile, tag: u32, body: [u8]) {
+    if body.is_empty() { return }
+    f.tables.push((tag, f.bodies.len(), body.len))
+    f.bodies.push_bytes(body)
+    while f.bodies.len() % 4 != 0 { f.bodies.push_byte(0) }
+}
+
+fn FontFile.finish(f: FontFile) -> Vec<u8> {
+    let count = f.tables.len()
+    let (power, log): (u64, u64) = (1, 0)
+    while power * 2 <= count { power *= 2; log += 1 }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x00010000)
+    for part in [count, power * 16, log, (count - power) * 16] { out.push_u16_be(part.to_u16()) }
+    let start = 12 + count * 16
+    let head: u64 = 0
+    for t in f.tables {
+        if t.0 == TAG_HEAD { head = start + t.1 }
+        out.push_u32_be(t.0)
+        out.push_u32_be(checksum(f.bodies.view_range(t.1, (t.1 + t.2 + 3) / 4 * 4)))
+        out.push_u32_be((start + t.1).to_u32())
+        out.push_u32_be(t.2.to_u32())
+    }
+    out.push_bytes(f.bodies)
+    // The sum over the whole file has to be this number.
+    if head > 0 { out.put_u32_be(head + 8, 0xb1b0afbau32.wrapping_sub(checksum(out))) }
+    out.into_vec()
+}
+
+fn checksum(b: [u8]) -> u32 {
+    let sum: u32 = 0
+    for i in 0..b.len / 4 { sum = sum.wrapping_add(be32(b, i * 4).to_u32()) }
+    sum
+}

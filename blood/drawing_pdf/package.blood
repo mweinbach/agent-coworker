@@ -7,9 +7,11 @@ Package {
     caps: []
     deps: [
         Dep { name: "drawing" }
+        Dep { name: "image" }
     ]
     test_caps: [.Fs]
     test_deps: [
+        Dep { name: "drawing_fonts" }
         Dep { name: "office_fixtures", caps: [.Fs] }
     ]
 }

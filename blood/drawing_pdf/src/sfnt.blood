@@ -1,0 +1,75 @@
+namespace drawing_pdf
+
+/// Where the tables of a font are in its file. Files come from strangers, so a table may hold anything, but it's always
+/// inside of the file.
+struct Sfnt { tables: Vec<(u32, u64, u64)> = [] }
+
+/// A number with the big end first. 0 where the file has ended.
+fn be16(b: [u8], at: u64) -> u64 { if at + 2 <= b.len { (b[at].to_u64() << 8) | b[at + 1].to_u64() } else { 0 } }
+
+fn be32(b: [u8], at: u64) -> u64 { (be16(b, at) << 16) | be16(b, at + 2) }
+
+fn signed16(b: [u8], at: u64) -> i64 { let v = be16(b, at).to_i64(); if v >= 0x8000 { v - 0x10000 } else { v } }
+
+const TAG_COLLECTION: u32 = 0x74746366
+const TAG_CFF: u32 = 0x43464620
+const TAG_GLYF: u32 = 0x676c7966
+const TAG_HEAD: u32 = 0x68656164
+const TAG_HHEA: u32 = 0x68686561
+const TAG_HMTX: u32 = 0x686d7478
+const TAG_LOCA: u32 = 0x6c6f6361
+const TAG_MAXP: u32 = 0x6d617870
+const TAG_NAME: u32 = 0x6e616d65
+const TAG_OS2: u32 = 0x4f532f32
+const TAG_POST: u32 = 0x706f7374
+const TAG_CVT: u32 = 0x63767420
+const TAG_FPGM: u32 = 0x6670676d
+const TAG_PREP: u32 = 0x70726570
+
+fn Sfnt.read(b: [u8], index: u64) -> Sfnt {
+    let at: u64 = 0
+    if be32(b, 0) == TAG_COLLECTION.to_u64() {
+        if index >= be32(b, 8) || index > 65535 { return Sfnt {} }
+        at = be32(b, 12 + index * 4)
+    } else if index != 0 {
+        return Sfnt {}
+    }
+    let out = Sfnt {}
+    for i in 0..be16(b, at + 4) {
+        let row = at + 12 + i * 16
+        let (from, size) = (be32(b, row + 8), be32(b, row + 12))
+        if from > b.len || row + 16 > b.len { continue }
+        // Some fonts say more than there is for their last table.
+        out.tables.push((be32(b, row).to_u32(), from, std.num.min(from + size, b.len)))
+    }
+    out
+}
+
+/// The bytes of a table, or none if the font doesn't have it.
+fn Sfnt.table(s: Sfnt, b: [u8], tag: u32) -> [u8] {
+    for t in s.tables { if t.0 == tag { return b[t.1..t.2] } }
+    b[0..0]
+}
+
+/// The name for programs.
+fn Sfnt.name(s: Sfnt, b: [u8]) -> str {
+    let names = s.table(b, TAG_NAME)
+    let texts = be16(names, 4)
+    for i in 0..be16(names, 2) {
+        let row = 6 + i * 12
+        if be16(names, row + 6) != 6 { continue }
+        let (from, size) = (texts + be16(names, row + 10), be16(names, row + 8))
+        if from + size > names.len { continue }
+        // Only ASCII is allowed. It's every second byte, except in names for old Macs.
+        let wide = be16(names, row) != 1
+        let out = std.bytes.Bytes.new()
+        let k: u64 = if wide { 1 } else { 0 }
+        while k < size {
+            if names[from + k] > ' ' && names[from + k] < 0x7f { out.push_byte(names[from + k]) }
+            k += if wide { 2 } else { 1 }
+        }
+        let name = clean_name(out.into_str_lossy(), 60)
+        if !name.is_empty() { return name }
+    }
+    "Font"
+}

@@ -1,0 +1,265 @@
+namespace drawing_pdf
+
+/// Tiles smaller than this in points are drawn as their mean color, as viewers draw each one.
+const SMALLEST_TILE: f64 = 0.3
+
+const MOST_TILES: f64 = 4e6
+
+/// Fills a path. `t` maps the current space to that of the stream.
+fn fill_path(mut w: Writer, mut c: Canvas, path: drawing.Path, fill: drawing.Fill, even_odd: bool, t: drawing.Transform, pictures: drawing.Pictures) {
+    let moved = path.transformed(t)
+    let .Some(area) = path_bounds(moved) else { return }
+    // Nothing is left of an area that is flat.
+    if area.is_empty() { return }
+    c.leave()
+    let mask: u64 = 0
+    match fill {
+        .Solid(color) => { if !c.fill_color(mut w.file, color) { return } }
+        .Linear { from, to, stops } => {
+            let ends = [from.x, from.y, to.x, to.y]
+            mask = c.fill_gradient(mut w.file, "2", ends, stops, from == to, area, t) ?? return
+        }
+        .Radial { center, radius, stops } => {
+            let ends = [center.x, center.y, 0.0, center.x, center.y, radius]
+            mask = c.fill_gradient(mut w.file, "3", ends, stops, !(radius > 0.0), area, t) ?? return
+        }
+        .Tile { picture, tile, smooth } => {
+            if !fill_tiles(mut w, mut c, moved, area, even_odd, picture, tile, t, pictures) { return }
+        }
+    }
+    if mask != 0 {
+        c.save()
+        c.push_use(.Settings, mask)
+        c.out.push_str("gs\n")
+    }
+    c.paint(moved, even_odd)
+    if mask != 0 { c.restore() }
+    c.cover(area, drawing.Transform.identity())
+}
+
+fn Canvas.paint(mut c: Canvas, path: drawing.Path, even_odd: bool) {
+    push_path(mut c.out, path, 3)
+    c.out.push_str(if even_odd { "f*\n" } else { "f\n" })
+}
+
+/// Sets a color with its opacity for filling. False if nothing would be visible.
+fn Canvas.fill_color(mut c: Canvas, mut f: File, color: drawing.Color) -> bool {
+    if color.a == 0 { return false }
+    c.fill_opacity(mut f, alpha_thousandths(color))
+    c.fill_with(.Solid(opaque(color)))
+    true
+}
+
+/// Sets a gradient for filling. Gives the settings to use for the shape, or 0 if there are none, and nothing if nothing
+/// would be visible. `ends` are the numbers of its line or circles.
+fn Canvas.fill_gradient(
+    mut c: Canvas, mut f: File, kind: str, ends: [f64], stops: Vec<drawing.GradientStop>, flat: bool, area: Bounds, t: drawing.Transform
+) -> Option<u64> {
+    if stops.is_empty() { return .None }
+    let last = stops[stops.len() - 1].color
+    let numbers = true
+    for end in ends { numbers = numbers && drawing.is_finite(end) }
+    if flat || !numbers || stops.len() < 2 {
+        return if c.fill_color(mut f, last) { .Some(0) } else { .None }
+    }
+    let clean = clean_stops(stops)
+    let alpha = clean[0].color.a
+    let even = clean.view_of().all({ s => s.color.a == alpha })
+    if even && alpha == 0 { return .None }
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Pattern/PatternType 2/Matrix[")
+    push_matrix(mut body, t)
+    body.push_str("]/Shading ")
+    push_ref(mut body, shading(mut f, kind, ends, clean, false))
+    body.push_str(">>")
+    let pattern = f.shared(body)
+    c.fill_opacity(mut f, if even { alpha_thousandths(clean[0].color) } else { 1000 })
+    c.fill_with(.Pattern(pattern))
+    if even { return .Some(0) }
+    // The opacity as a gray picture of the same gradient, where white is opaque.
+    let shade = shading(mut f, kind, ends, clean, true)
+    let entries = std.bytes.Bytes.new()
+    entries.push_str("/Type/XObject/Subtype/Form/Group<</S/Transparency/CS/DeviceGray/I true>>/BBox")
+    push_box(mut entries, Bounds { left: area.left - 1.0, low: area.low - 1.0, right: area.right + 1.0, high: area.high + 1.0 })
+    push_resources(mut entries, [(.Shading, shade)])
+    let gray = std.bytes.Bytes.new()
+    push_matrix(mut gray, t)
+    gray.push_str("cm /S")
+    gray.push_u64(shade)
+    gray.push_str(" sh")
+    let form = f.shared_stream(entries, gray)
+    let settings = std.bytes.Bytes.new()
+    settings.push_str("<</Type/ExtGState/SMask<</S/Luminosity/G ")
+    push_ref(mut settings, form)
+    settings.push_str(">>>>")
+    .Some(f.shared(settings))
+}
+
+/// Stops in order from 0 to 1, with one at each end.
+fn clean_stops(stops: Vec<drawing.GradientStop>) -> Vec<drawing.GradientStop> {
+    let out: Vec<drawing.GradientStop> = []
+    let last: f64 = 0.0
+    for s in stops {
+        let offset = if s.offset > last { std.f64.min(s.offset, 1.0) } else { last }
+        if out.is_empty() && offset > 0.0 { out.push(drawing.GradientStop { offset: 0.0, color: s.color }) }
+        // Of many stops in one place, only the first and the last can be seen.
+        if out.len() >= 2 && out[out.len() - 1].offset == offset && out[out.len() - 2].offset == offset { let _ = out.try_pop() }
+        out.push(drawing.GradientStop { offset, color: s.color })
+        last = offset
+    }
+    if last < 1.0 { out.push(drawing.GradientStop { offset: 1.0, color: out[out.len() - 1].color }) }
+    out
+}
+
+fn shading(mut f: File, kind: str, ends: [f64], stops: Vec<drawing.GradientStop>, opacity: bool) -> u64 {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</ShadingType ")
+    body.push_str(kind)
+    body.push_str(if opacity { "/ColorSpace/DeviceGray/Coords[" } else { "/ColorSpace/DeviceRGB/Coords[" })
+    for end in ends { push_number(mut body, end, 4); body.push_byte(' ') }
+    body.push_str("]/Extend[true true]/Function")
+    let (parts, bounds) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let count: u64 = 0
+    for i in 1..stops.len() {
+        let (a, b) = (stops[i - 1], stops[i])
+        if round_to(a.offset, 5) == round_to(b.offset, 5) { continue }
+        if count > 0 { push_number(mut bounds, a.offset, 5); bounds.push_byte(' ') }
+        parts.push_str("<</FunctionType 2/Domain[0 1]/N 1/C0[")
+        push_parts(mut parts, a.color, opacity)
+        parts.push_str("]/C1[")
+        push_parts(mut parts, b.color, opacity)
+        parts.push_str("]>>")
+        count += 1
+    }
+    if count == 1 {
+        body.push_bytes(parts)
+    } else {
+        body.push_str("<</FunctionType 3/Domain[0 1]/Functions[")
+        body.push_bytes(parts)
+        body.push_str("]/Bounds[")
+        body.push_bytes(bounds)
+        body.push_str("]/Encode[")
+        for _ in 0..count { body.push_str("0 1 ") }
+        body.push_str("]>>")
+    }
+    body.push_str(">>")
+    f.shared(body)
+}
+
+fn push_parts(mut out: std.bytes.Bytes, c: drawing.Color, opacity: bool) {
+    if opacity { push_number(mut out, c.a.to_f64() / 255.0, 4); return }
+    for part in [c.r, c.g, c.b] { push_number(mut out, part.to_f64() / 255.0, 4); out.push_byte(' ') }
+}
+
+/// Sets a pattern of tiles for filling. False if there's nothing more to paint.
+fn fill_tiles(
+    mut w: Writer, mut c: Canvas, moved: drawing.Path, area: Bounds, even_odd: bool, id: drawing.PictureId, tile: drawing.Rect, t: drawing.Transform,
+    pictures: drawing.Pictures
+) -> bool {
+    let .Some(stored) = pictures.get_view(id) else { return false }
+    if tile.to_path().is_none() || !is_picture(stored.picture) { return false }
+    let sides = side_scales(t)
+    let (width, height) = (tile.w * sides.0, tile.h * sides.1)
+    let shown = area.within(c.visible)
+    let count = if shown.is_empty() { 0.0 } else { (shown.right - shown.left) * (shown.high - shown.low) / (width * height) }
+    if width < SMALLEST_TILE || height < SMALLEST_TILE || !(count < MOST_TILES) {
+        return c.fill_color(mut w.file, mean_color(stored.picture))
+    }
+    let cell = std.bytes.Bytes.new()
+    let uses: Vec<(Kind, u64)> = []
+    if two_colors(stored.picture, tile) is .Some(two) {
+        // Painting the background in one piece avoids hairlines between the tiles.
+        if c.fill_color(mut w.file, two.back) {
+            c.paint(moved, even_odd)
+            c.cover(area, drawing.Transform.identity())
+        }
+        if two.front.a == 0 { return false }
+        if two.front.a < 255 {
+            uses.push((.Settings, opacity_settings(mut w.file, "ca", alpha_thousandths(two.front))))
+            cell.push_str("/G${uses[0].1} gs ")
+        }
+        push_color(mut cell, two.front, " g\n", " rg\n")
+        let decimals = decimals_for(mean_scale(t))
+        for mark in two.marks {
+            if mark.to_path() is .Some(path) { push_path(mut cell, path, decimals) }
+        }
+        cell.push_str("f")
+    } else {
+        let .Some(image) = w.use_picture(id, (tile.w, tile.h), t, pictures) else { return false }
+        uses.push((.Picture, image))
+        push_matrix(mut cell, drawing.Transform { sx: tile.w, sy: 0.0 - tile.h, ty: tile.h })
+        cell.push_str("cm /X${image} Do")
+    }
+    let entries = std.bytes.Bytes.new()
+    entries.push_str("/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 ")
+    push_factor(mut entries, tile.w)
+    entries.push_byte(' ')
+    push_factor(mut entries, tile.h)
+    entries.push_str("]/XStep ")
+    push_factor(mut entries, tile.w)
+    entries.push_str("/YStep ")
+    push_factor(mut entries, tile.h)
+    entries.push_str("/Matrix[")
+    push_matrix(mut entries, drawing.Transform.translate(tile.x, tile.y).then(t))
+    entries.push_byte(']')
+    push_resources(mut entries, uses)
+    c.fill_opacity(mut w.file, 1000)
+    c.fill_with(.Pattern(w.file.shared_stream(entries, cell)))
+    true
+}
+
+struct TwoColors { back: drawing.Color, front: drawing.Color, marks: Vec<drawing.Rect> }
+
+fn pixel(p: drawing.Picture, i: u64) -> drawing.Color {
+    drawing.Color { r: p.rgba[i * 4], g: p.rgba[i * 4 + 1], b: p.rgba[i * 4 + 2], a: p.rgba[i * 4 + 3] }
+}
+
+/// The colors of a small picture that has just two, and where the second one is when the picture is as large as `tile`.
+fn two_colors(p: drawing.Picture, tile: drawing.Rect) -> Option<TwoColors> {
+    if p.width > 32 || p.height > 32 { return .None }
+    let count = p.width * p.height
+    let back = pixel(p, 0)
+    let front = back
+    for i in 0..count {
+        let color = pixel(p, i)
+        if color == back || color == front { continue }
+        if front != back { return .None }
+        front = color
+    }
+    if front == back { return .None }
+    let (w, h) = (tile.w / p.width.to_f64(), tile.h / p.height.to_f64())
+    let done: Vec<bool> = Vec.filled(count, false)
+    let marks: Vec<drawing.Rect> = []
+    for y in 0..p.height {
+        for x in 0..p.width {
+            if done[y * p.width + x] || pixel(p, y * p.width + x) != front { continue }
+            let right = x
+            while right < p.width && !done[y * p.width + right] && pixel(p, y * p.width + right) == front { right += 1 }
+            // One rectangle for rows that are the same, as an edge between two would show.
+            let low = y
+            while low < p.height {
+                let same = true
+                for i in x..right { same = same && !done[low * p.width + i] && pixel(p, low * p.width + i) == front }
+                if !same { break }
+                for i in x..right { done[low * p.width + i] = true }
+                low += 1
+            }
+            marks.push(drawing.Rect.new(x.to_f64() * w, y.to_f64() * h, (right - x).to_f64() * w, (low - y).to_f64() * h))
+        }
+    }
+    .Some(TwoColors { back, front, marks })
+}
+
+fn mean_color(p: drawing.Picture) -> drawing.Color {
+    let sums: [u64; 4] = [0; 4]
+    let count = p.width * p.height
+    for i in 0..count {
+        let color = pixel(p, i)
+        sums[0] += color.r.to_u64() * color.a.to_u64()
+        sums[1] += color.g.to_u64() * color.a.to_u64()
+        sums[2] += color.b.to_u64() * color.a.to_u64()
+        sums[3] += color.a.to_u64()
+    }
+    if sums[3] == 0 { return drawing.Color { r: 0, g: 0, b: 0, a: 0 } }
+    drawing.Color { r: (sums[0] / sums[3]).to_u8(), g: (sums[1] / sums[3]).to_u8(), b: (sums[2] / sums[3]).to_u8(), a: (sums[3] / count).to_u8() }
+}

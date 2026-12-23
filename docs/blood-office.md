@@ -16,7 +16,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `system_fonts` | The font folders of each system | Done |
 | `drawing_shaping` | What `harfrust`, `unicode-bidi`, `unicode-linebreak` and `unicode-segmentation` do | 1 |
 | `drawing_raster` | `render/raster.rs`, `image.rs`, `pattern.rs`, `symbols.rs`, `bounds.rs`, and what `tiny-skia` does | 1 |
-| `drawing_pdf` | `render/pdf.rs`, and what `krilla` does | 1 |
+| `drawing_pdf` | `render/pdf.rs`, and what `krilla` does | Done |
 | `sheet_model` | `sheets/`: `model.rs`, `numfmt.rs`, `input.rs`, `measure.rs`, and the types that `model.rs` uses from `pivot`, `slicers`, `charts`, `filter`, `protection` and `properties` | 1 |
 | `sheet_formulas` | `sheets/formula/` | 1 |
 | `vba` | `sheets/vba/`: the language itself (lexer, parser, values, statements, functions, limits), without anything of Excel or forms | 1 |

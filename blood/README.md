@@ -74,6 +74,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `office_html/` | `office_html` | `crates/cowork-office/src/html/` | Done (`caps: []`). Reads formatted text that other programs copy as HTML, and writes ours |
 | `drawing_fonts/` | `drawing_fonts` | `crates/cowork-office/src/render/fonts.rs`, `skrifa`, `fontdb` | Done (`caps: []`). Finds a font for a family or a character, and reads its glyphs and pictures. Has Noto Sans, which `embed.sh` writes |
 | `system_fonts/` | `system_fonts` | `crates/cowork-office/src/render/fonts.rs`, `fontdb` | Done (`caps: [.Fs]`). Lists the installed fonts and reads their files |
+| `drawing_pdf/` | `drawing_pdf` | `crates/cowork-office/src/render/pdf.rs`, `krilla` | Done (`caps: []`). Writes pages as a PDF: text with only the glyphs that are used, pictures, gradients, shadows and links |
 | `office_fixtures/` | `office_fixtures` | New | Reads the files that Rust wrote for the tests of the Office packages. Only tests use it |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |

@@ -1,0 +1,318 @@
+namespace drawing_pdf
+
+const JPEG_QUALITY: u32 = 90
+
+/// The colors that a photo has at least, of about this many pixels that are looked at.
+const PHOTO_COLORS: u64 = 2000
+const PHOTO_SAMPLES: u64 = 20000
+
+/// At most this many pixels become one, on each side.
+const MOST_REDUCED: f64 = 64.0
+
+/// A picture that the pages use. It's written at the end, when its largest size is known.
+@derive(Copy)
+struct UsedPicture {
+    id: u64
+    source: drawing.PictureId
+    /// How many of its pixels, in a row, can become one.
+    factor: u64
+}
+
+fn is_picture(p: drawing.Picture) -> bool {
+    p.width > 0 && p.height > 0 && p.width <= 65535 && p.height <= 65535 && p.rgba.len() == p.width * p.height * 4
+}
+
+/// The same for pictures with the same pixels.
+fn picture_key(p: drawing.Picture) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64(p.width)
+    for byte in std.hash.blake3(p.rgba) { key.push(byte) }
+    key
+}
+
+/// The object of a picture that's drawn at `size` in the space `t`. Each picture is in the file once.
+fn Writer.use_picture(mut w: Writer, picture: drawing.PictureId, size: (f64, f64), t: drawing.Transform, pictures: drawing.Pictures) -> Option<u64> {
+    let .Some(stored) = pictures.get_view(picture) else { return .None }
+    if !is_picture(stored.picture) { return .None }
+    let sides = side_scales(t)
+    let factor = spare_pixels(stored.picture, size.0 * sides.0, size.1 * sides.1)
+    let at = if w.picture_places.get_cloned(picture.at) is .Some(at) { at } else {
+        let key = picture_key(stored.picture)
+        let found = w.same_pictures.get_cloned(key) ?? w.pictures.len()
+        if found == w.pictures.len() {
+            w.pictures.push(UsedPicture { id: w.file.new_id(), source: picture, factor })
+            w.same_pictures.insert(move key, found)
+        }
+        w.picture_places.insert(picture.at, found)
+        found
+    }
+    w.pictures[at].factor = std.num.min(w.pictures[at].factor, factor)
+    .Some(w.pictures[at].id)
+}
+
+/// How many pixels can become one when a picture is drawn with these sides in points.
+fn spare_pixels(p: drawing.Picture, width: f64, height: f64) -> u64 {
+    let spare = std.f64.minimum(p.width.to_f64() / (width * PICTURE_DPI / 72.0), p.height.to_f64() / (height * PICTURE_DPI / 72.0))
+    if spare > 1.0 { std.f64.min(spare, MOST_REDUCED).to_u64() } else { 1 }
+}
+
+fn Writer.write_pictures(mut w: Writer, pictures: drawing.Pictures) {
+    for i in 0..w.pictures.len() {
+        let (id, factor) = (w.pictures[i].id, w.pictures[i].factor)
+        let .Some(stored) = pictures.get_view(w.pictures[i].source) else { continue }
+        let original: Option<CleanJpeg> = if stored.source == .Jpeg { clean_jpeg(stored.original, stored.picture.width, stored.picture.height) } else { .None }
+        if factor > 1 {
+            write_pixels(mut w.file, id, reduced(stored.picture, factor), original)
+        } else if original is .Some(jpeg) {
+            write_jpeg(mut w.file, id, jpeg, stored.picture.width, stored.picture.height)
+        } else {
+            write_pixels(mut w.file, id, stored.picture, .None)
+        }
+    }
+}
+
+/// Photos become JPEG, which is far smaller. Drawings and screenshots stay exact. `original` is used if it's smaller.
+fn write_pixels(mut f: File, id: u64, p: drawing.Picture, original: Option<CleanJpeg>) {
+    if is_photo(p) {
+        let made: Option<Vec<u8>> = try {
+            .Some(image.jpeg_encode(image.Image { w: p.width.to_u32(), h: p.height.to_u32(), pixels: p.rgba.clone() }, JPEG_QUALITY)?)
+        } catch {
+            // Then it's written without a loss.
+            image.Error.Malformed { .. } | image.Error.Unsupported { .. } | image.Error.PixelLimit { .. } => .None
+        }
+        if made is .Some(bytes) {
+            if original is .Some(jpeg) && jpeg.bytes.len() <= bytes.len() {
+                write_jpeg(mut f, id, jpeg, jpeg.width, jpeg.height)
+            } else {
+                write_jpeg(mut f, id, CleanJpeg { bytes, parts: 3, inverted: false, width: p.width, height: p.height }, p.width, p.height)
+            }
+            return
+        }
+    }
+    write_exact(mut f, id, p)
+}
+
+fn write_jpeg(mut f: File, id: u64, jpeg: CleanJpeg, width: u64, height: u64) {
+    let entries = std.bytes.Bytes.new()
+    push_picture_entries(mut entries, width, height, 8)
+    entries.push_str(match jpeg.parts { 1 => "/ColorSpace/DeviceGray", 4 => "/ColorSpace/DeviceCMYK", _ => "/ColorSpace/DeviceRGB" })
+    if jpeg.inverted { entries.push_str("/Decode[1 0 1 0 1 0 1 0]") }
+    entries.push_str("/Interpolate true")
+    f.stored_stream(id, entries, "/Filter/DCTDecode", jpeg.bytes)
+}
+
+fn push_picture_entries(mut out: std.bytes.Bytes, width: u64, height: u64, bits: u64) {
+    out.push_str("/Type/XObject/Subtype/Image/Width ${width}/Height ${height}/BitsPerComponent ${bits}")
+}
+
+fn is_photo(p: drawing.Picture) -> bool {
+    let count = p.width * p.height
+    let step = std.num.max(count / PHOTO_SAMPLES, 1)
+    let colors: Vec<u32> = Vec.with_capacity(PHOTO_SAMPLES * 2)
+    let i: u64 = 0
+    while i < count { colors.push(packed_pixel(p, i)); i += step }
+    colors.sort_unstable()
+    colors.dedup()
+    colors.len() > PHOTO_COLORS && !has_alpha(p)
+}
+
+fn packed_pixel(p: drawing.Picture, i: u64) -> u32 {
+    (p.rgba[i * 4].to_u32() << 24) | (p.rgba[i * 4 + 1].to_u32() << 16) | (p.rgba[i * 4 + 2].to_u32() << 8) | p.rgba[i * 4 + 3].to_u32()
+}
+
+fn has_alpha(p: drawing.Picture) -> bool {
+    let i: u64 = 3
+    while i < p.rgba.len() { if p.rgba[i] != 255 { return true }; i += 4 }
+    false
+}
+
+/// About `factor` pixels of a row and of a column become one, by their mean.
+fn reduced(p: drawing.Picture, factor: u64) -> drawing.Picture {
+    let (width, height) = ((p.width + factor - 1) / factor, (p.height + factor - 1) / factor)
+    let out: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            // All get about the same share, so that nothing moves.
+            let (left, right) = (x * p.width / width, (x + 1) * p.width / width)
+            let (top, low) = (y * p.height / height, (y + 1) * p.height / height)
+            let (r, g, b, a, count): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+            for sy in top..low {
+                for sx in left..right {
+                    let at = (sy * p.width + sx) * 4
+                    let alpha = p.rgba[at + 3].to_u64()
+                    // What can't be seen has no say in the color.
+                    r += p.rgba[at].to_u64() * alpha
+                    g += p.rgba[at + 1].to_u64() * alpha
+                    b += p.rgba[at + 2].to_u64() * alpha
+                    a += alpha
+                    count += 1
+                }
+            }
+            let half = a / 2
+            let whole = std.num.max(a, 1)
+            out.push(((r + half) / whole).to_u8())
+            out.push(((g + half) / whole).to_u8())
+            out.push(((b + half) / whole).to_u8())
+            out.push(((a + count / 2) / count).to_u8())
+        }
+    }
+    drawing.Picture { width, height, rgba: out }
+}
+
+/// Writes a picture without a loss, with its opacity as a picture of its own.
+fn write_exact(mut f: File, id: u64, p: drawing.Picture) {
+    let count = p.width * p.height
+    let entries = std.bytes.Bytes.new()
+    let mask: Option<u64> = .None
+    if has_alpha(p) {
+        push_picture_entries(mut entries, p.width, p.height, 8)
+        entries.push_str("/ColorSpace/DeviceGray")
+        let alpha: Vec<u8> = Vec.with_capacity(count)
+        for i in 0..count { alpha.push(p.rgba[i * 4 + 3]) }
+        mask = .Some(write_samples(mut f, .None, entries, alpha, p.width, 1))
+        entries.clear()
+    }
+    let gray = true
+    let palette: Vec<u32> = []
+    let few = true
+    let last: u32 = 0
+    for i in 0..count {
+        let color = packed_pixel(p, i) >> 8
+        gray = gray && (color >> 16) == ((color >> 8) & 0xff) && (color >> 16) == (color & 0xff)
+        if few && (i == 0 || color != last) {
+            // In order, so that it can be searched.
+            let place = palette.binary_search(color) catch { std.NotFound { .. } => std.u64.MAX }
+            if place == std.u64.MAX {
+                few = palette.len() < 256
+                if few { insert_sorted(mut palette, color) }
+            }
+            last = color
+        }
+        if !gray && !few { break }
+    }
+    if few && !(gray && palette.len() > 16) {
+        let bits: u64 = if palette.len() <= 2 { 1 } else if palette.len() <= 4 { 2 } else if palette.len() <= 16 { 4 } else { 8 }
+        push_picture_entries(mut entries, p.width, p.height, bits)
+        entries.push_str("/ColorSpace[/Indexed/DeviceRGB ${palette.len() - 1}<")
+        for color in palette { entries.push_hex(color.to_u64(), 6, .Upper) }
+        entries.push_str(">]")
+        push_mask(mut entries, mask)
+        let rows: Vec<u8> = Vec.with_capacity((p.width * bits + 7) / 8 * p.height)
+        for y in 0..p.height {
+            let (byte, filled): (u64, u64) = (0, 0)
+            for x in 0..p.width {
+                let place = palette.binary_search(packed_pixel(p, y * p.width + x) >> 8) catch { std.NotFound { .. } => 0 }
+                byte = (byte << bits) | place
+                filled += bits
+                if filled == 8 { rows.push(byte.to_u8()); byte = 0; filled = 0 }
+            }
+            if filled > 0 { rows.push((byte << (8 - filled)).to_u8()) }
+        }
+        // Differences between numbers of colors mean nothing, so there's no filter for them.
+        f.stream(id, entries, rows)
+        return
+    }
+    push_picture_entries(mut entries, p.width, p.height, 8)
+    entries.push_str(if gray { "/ColorSpace/DeviceGray" } else { "/ColorSpace/DeviceRGB" })
+    push_mask(mut entries, mask)
+    let samples: Vec<u8> = Vec.with_capacity(count * 3)
+    for i in 0..count {
+        samples.push(p.rgba[i * 4])
+        if !gray { samples.push(p.rgba[i * 4 + 1]); samples.push(p.rgba[i * 4 + 2]) }
+    }
+    let _ = write_samples(mut f, .Some(id), entries, samples, p.width, if gray { 1 } else { 3 })
+}
+
+fn push_mask(mut entries: std.bytes.Bytes, mask: Option<u64>) {
+    if mask is .Some(of) { entries.push_str("/SMask "); push_ref(mut entries, of) }
+}
+
+fn insert_sorted(mut list: Vec<u32>, value: u32) {
+    list.push(value)
+    let at = list.len() - 1
+    while at > 0 && list[at - 1] > value { list[at] = list[at - 1]; at -= 1 }
+    list[at] = value
+}
+
+/// Rows to try out which way is smaller.
+const TRIED_ROWS: u64 = 64
+
+/// Writes bytes of a picture, as differences between neighbors if that's smaller. Without an `id`, the same picture is
+/// written once.
+fn write_samples(mut f: File, id: Option<u64>, entries: [u8], samples: Vec<u8>, width: u64, parts: u64) -> u64 {
+    let line = width * parts
+    let height = samples.len() / line
+    // From the middle, as the edges are often empty.
+    let tried = std.num.min(height, TRIED_ROWS)
+    let from = (height - tried) / 2
+    let sample = samples.view_range(from * line, (from + tried) * line)
+    let filtered = f.compress(differences(sample, line, parts)).len() < f.compress(sample).len()
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(entries)
+    if filtered { all.push_str("/DecodeParms<</Predictor 15/Colors ${parts}/Columns ${width}>>") }
+    let data = if filtered { differences(samples, line, parts) } else { samples.clone() }
+    let .Some(own) = id else {
+        // `stream` leaves out the compression of what doesn't get smaller, and the filter's settings need it.
+        return if filtered { shared_packed(mut f, all, data) } else { f.shared_stream(all, data) }
+    }
+    if filtered { f.stored_stream(own, all, "/Filter/FlateDecode", f.compress(data)) } else { f.stream(own, all, data) }
+    own
+}
+
+fn shared_packed(mut f: File, entries: [u8], data: [u8]) -> u64 {
+    let packed = f.compress(data)
+    let key = entries.to_vec()
+    for byte in std.hash.blake3(packed) { key.push(byte) }
+    if f.known.get_cloned(key) is .Some(id) { return id }
+    let id = f.new_id()
+    f.stored_stream(id, entries, "/Filter/FlateDecode", packed)
+    f.known.insert(move key, id)
+    id
+}
+
+/// The rows with the filters of PNG. Each row gets the one with the smallest differences.
+fn differences(samples: [u8], line: u64, parts: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(samples.len + samples.len / line)
+    let height = samples.len / line
+    let above: Vec<u8> = Vec.filled(line, 0)
+    for y in 0..height {
+        let row = samples[y * line..(y + 1) * line]
+        let sums: [u64; 5] = [0; 5]
+        for i in 0..line {
+            let (left, up) = (if i >= parts { row[i - parts] } else { 0 }, above[i])
+            let corner: u8 = if i >= parts { above[i - parts] } else { 0 }
+            sums[0] += distance_from_zero(row[i])
+            sums[1] += distance_from_zero(row[i].wrapping_sub(left))
+            sums[2] += distance_from_zero(row[i].wrapping_sub(up))
+            sums[3] += distance_from_zero(row[i].wrapping_sub(((left.to_u32() + up.to_u32()) / 2).to_u8()))
+            sums[4] += distance_from_zero(row[i].wrapping_sub(nearest(left, up, corner)))
+        }
+        let best: u64 = 0
+        for k in 1..5 { if sums[k] < sums[best] { best = k } }
+        out.push(best.to_u8())
+        for i in 0..line {
+            let (left, up) = (if i >= parts { row[i - parts] } else { 0 }, above[i])
+            let guess: u8 = match best {
+                0 => 0
+                1 => left
+                2 => up
+                3 => ((left.to_u32() + up.to_u32()) / 2).to_u8()
+                _ => nearest(left, up, if i >= parts { above[i - parts] } else { 0 })
+            }
+            out.push(row[i].wrapping_sub(guess))
+        }
+        above.copy_from_slice(0, row, 0, line)
+    }
+    out
+}
+
+fn distance_from_zero(c: u8) -> u64 { if c < 128 { c.to_u64() } else { 256 - c.to_u64() } }
+
+/// The one of the three neighbors that's closest to `left + up - corner`.
+fn nearest(left: u8, up: u8, corner: u8) -> u8 {
+    let (a, b, c) = (left.to_i64(), up.to_i64(), corner.to_i64())
+    let (da, db) = (if b > c { b - c } else { c - b }, if a > c { a - c } else { c - a })
+    let both = a + b - 2 * c
+    let dc = if both < 0 { 0 - both } else { both }
+    if da <= db && da <= dc { left } else if db <= dc { up } else { corner }
+}

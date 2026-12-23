@@ -1,0 +1,281 @@
+/// A small and strict PDF reader for the tests. It knows just what this package writes, and fails on anything that
+/// doesn't fit together.
+namespace drawing_pdf
+
+@derive(Show)
+enum BadPdf { Wrong { why: str } }
+
+fn wrong(why: str) -> BadPdf { .Wrong { why: why.clone() } }
+
+@derive(Copy, Eq)
+enum TokenKind { Word, Name, Text, Open, Close }
+
+struct Token { kind: TokenKind, bytes: Vec<u8> }
+
+fn Token.is(t: Token, kind: TokenKind, text: str) -> bool { let b: [u8] = text; t.kind == kind && t.bytes.len() == b.len && starts_with(t.bytes, text) }
+
+fn Token.str(t: Token) -> str { std.bytes.Bytes.from_vec(t.bytes.clone()).into_str_lossy() }
+
+struct ReadObject { dict: Vec<Token>, stream: Vec<u8>, has_stream: bool }
+
+struct ReadPdf { objects: std.BTreeMap<u64, ReadObject>, root: u64, info: Option<u64> }
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' }
+
+/// Splits a dictionary or a content stream. Fails if brackets or strings don't close.
+fn pdf_tokens(b: [u8]) -> Vec<Token> fails { BadPdf } {
+    let out: Vec<Token> = []
+    let (at, depth): (u64, i64) = (0, 0)
+    while at < b.len {
+        let c = b[at]
+        if is_space(c) { at += 1; continue }
+        let from = at
+        if c == '(' {
+            let (bytes, inner): (Vec<u8>, u64) = ([], 1)
+            at += 1
+            loop {
+                if at >= b.len { fail wrong("a string is open") }
+                let d = b[at]
+                at += 1
+                if d == '\\' {
+                    if at >= b.len { fail wrong("a string is open") }
+                    bytes.push(if b[at] == 'r' { '\r' } else { b[at] })
+                    at += 1
+                    continue
+                }
+                if d == '(' { inner += 1 }
+                if d == ')' { inner -= 1; if inner == 0 { break } }
+                bytes.push(d)
+            }
+            out.push(Token { kind: .Text, bytes })
+        } else if c == '[' || (c == '<' && at + 1 < b.len && b[at + 1] == '<') {
+            at += if c == '[' { 1 } else { 2 }
+            depth += 1
+            out.push(Token { kind: .Open, bytes: b[from..at].to_vec() })
+        } else if c == ']' || (c == '>' && at + 1 < b.len && b[at + 1] == '>') {
+            at += if c == ']' { 1 } else { 2 }
+            depth -= 1
+            if depth < 0 { fail wrong("a bracket closes twice") }
+            out.push(Token { kind: .Close, bytes: b[from..at].to_vec() })
+        } else if c == '<' {
+            let (bytes, high): (Vec<u8>, Option<u8>) = ([], .None)
+            at += 1
+            while at < b.len && b[at] != '>' {
+                let digit = if b[at] >= '0' && b[at] <= '9' { b[at] - '0' } else if b[at] >= 'A' && b[at] <= 'F' { b[at] - 'A' + 10 } else { fail wrong("not a digit") }
+                if high is .Some(h) { bytes.push(h * 16 + digit); high = .None } else { high = .Some(digit) }
+                at += 1
+            }
+            if at >= b.len || high.is_some() { fail wrong("half a byte") }
+            at += 1
+            out.push(Token { kind: .Text, bytes })
+        } else {
+            at += 1
+            while at < b.len && !is_space(b[at]) && !std.bytes.of_str("()<>[]/").contains(b[at]) { at += 1 }
+            out.push(if c == '/' { Token { kind: .Name, bytes: b[from + 1..at].to_vec() } } else { Token { kind: .Word, bytes: b[from..at].to_vec() } })
+            if c > '~' { fail wrong("a word that isn't ASCII") }
+        }
+    }
+    if depth != 0 { fail wrong("a bracket is open") }
+    out
+}
+
+fn token_number(t: Token) -> u64 { std.num.parse_u64(t.str()) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX } }
+
+/// The token after a name on the outside of a dictionary.
+fn after_name(tokens: Vec<Token>, name: str) -> Option<u64> {
+    for i in 0..tokens.len() { if tokens[i].is(.Name, name) && i + 1 < tokens.len() { return .Some(i + 1) } }
+    .None
+}
+
+fn number_after(tokens: Vec<Token>, name: str) -> Option<u64> {
+    let .Some(at) = after_name(tokens, name) else { return .None }
+    let n = token_number(tokens[at])
+    if n == std.u64.MAX { .None } else { .Some(n) }
+}
+
+fn find_bytes(b: [u8], what: str, from: u64) -> Option<u64> {
+    let w: [u8] = what
+    let at = from
+    while at + w.len <= b.len {
+        if b[at] == w[0] && starts_with(b[at..at + w.len], what) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+fn read_object(b: [u8], at: u64, id: u64) -> ReadObject fails { BadPdf } {
+    let head = "$id 0 obj\n"
+    if at + head.len() > b.len || !starts_with(b[at..b.len], head) { fail wrong("object $id isn't where the file says") }
+    let start = at + head.len()
+    let end = find_bytes(b, ">>stream\n", start) ?? fail wrong("object $id has no stream")
+    let dict = pdf_tokens(b[start..end + 2])?
+    let size = number_after(dict, "Length") ?? fail wrong("no length")
+    let from = end + 9
+    if from + size > b.len || !starts_with(b[from + size..b.len], "\nendstream\nendobj\n") { fail wrong("object $id has a wrong length") }
+    let data = b[from..from + size].to_vec()
+    if after_name(dict, "Filter") is .Some(filter) && dict[filter].is(.Name, "FlateDecode") {
+        data = std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options {}) catch { _ => fail wrong("object $id can't be unpacked") }
+    }
+    ReadObject { dict, stream: data, has_stream: true }
+}
+
+fn read_pdf(b: [u8]) -> ReadPdf fails { BadPdf } {
+    if !starts_with(b, "%PDF-1.7\n%") { fail wrong("no header") }
+    let tail = find_bytes(b, "startxref\n", if b.len > 60 { b.len - 60 } else { 0 }) ?? fail wrong("no end")
+    let place = pdf_tokens(b[tail + 10..b.len])?
+    if !starts_with(b[b.len - 6..b.len], "%%EOF\n") { fail wrong("no end") }
+    let start = token_number(place[0])
+    // The number of the last object is that of the list itself.
+    let id: u64 = 0
+    let at = start
+    while b[at] != ' ' { id = id * 10 + (b[at] - '0').to_u64(); at += 1 }
+    let list = read_object(b, start, id)?
+    let count = number_after(list.dict, "Size") ?? 0
+    if count != id + 1 || list.stream.len() != count * 8 { fail wrong("the list has a wrong size") }
+    let objects = std.BTreeMap.new<u64, ReadObject>()
+    let packed: Vec<(u64, u64, u64)> = []
+    let above: [u8; 7] = [0; 7]
+    for i in 0..count {
+        for k in 0..7 { above[k] = above[k].wrapping_add(list.stream[i * 8 + 1 + k]) }
+        let place = (above[1].to_u64() << 24) | (above[2].to_u64() << 16) | (above[3].to_u64() << 8) | above[4].to_u64()
+        if above[0] == 1 { objects.insert(i, read_object(b, place, i)?) }
+        else if above[0] == 2 { packed.push((i, place, (above[5].to_u64() << 8) | above[6].to_u64())) }
+        else if i != 0 { fail wrong("object $i was never written") }
+    }
+    let unpacked: Vec<(u64, ReadObject)> = []
+    for one in packed {
+        let .Some(within) = objects.get_view(one.1) else { fail wrong("no such stream") }
+        let (count, first) = (number_after(within.dict, "N") ?? 0, number_after(within.dict, "First") ?? 0)
+        if one.2 >= count { fail wrong("too few objects") }
+        let numbers = pdf_tokens(within.stream[0..first])?
+        if token_number(numbers[one.2 * 2]) != one.0 { fail wrong("another object") }
+        let from = first + token_number(numbers[one.2 * 2 + 1])
+        let to = if one.2 + 1 < count { first + token_number(numbers[one.2 * 2 + 3]) } else { within.stream.len() }
+        unpacked.push((one.0, ReadObject { dict: pdf_tokens(within.stream[from..to])?, stream: [], has_stream: false }))
+    }
+    for one in unpacked { objects.insert(one.0, ReadObject { dict: one.1.dict.clone(), stream: [], has_stream: false }) }
+    let out = ReadPdf { objects, root: number_after(list.dict, "Root") ?? 0, info: number_after(list.dict, "Info") }
+    out.check()?
+    out
+}
+
+/// Checks that everything that's named is there, and that what's opened in a drawing is closed.
+fn ReadPdf.check(p: ReadPdf) fails { BadPdf } {
+    for id in p.objects.keys_cloned() {
+        let .Some(object) = p.objects.get_view(id) else { fail wrong("gone") }
+        let d: [Token] = object.dict
+        for i in 2..d.len {
+            if d[i].is(.Word, "R") && p.objects.get_view(token_number(d[i - 2])).is_none() { fail wrong("object $id needs ${d[i - 2].str()}") }
+        }
+        let form = d.any({ t => t.is(.Name, "Form") || t.is(.Name, "PatternType") }) && object.has_stream
+        if form { p.check_drawing(object.dict, object.stream)? }
+        if d.any({ t => t.is(.Name, "Contents") }) {
+            let .Some(contents) = p.objects.get_view(number_after(object.dict, "Contents") ?? 0) else { fail wrong("no contents") }
+            p.check_drawing(object.dict, contents.stream)?
+        }
+    }
+}
+
+fn ReadPdf.check_drawing(p: ReadPdf, dict: Vec<Token>, stream: Vec<u8>) fails { BadPdf } {
+    let (saved, text, marked): (u64, u64, u64) = (0, 0, 0)
+    let tokens = pdf_tokens(stream)?
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.kind == .Name && t.bytes.len() > 1 && t.bytes[1] >= '0' && t.bytes[1] <= '9' {
+            let at = after_name(dict, t.str()) ?? fail wrong("${t.str()} isn't among the resources")
+            if token_number(dict[at]) != (std.num.parse_u64(t.str()[1..t.bytes.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }) { fail wrong("another resource") }
+        }
+        if t.kind != .Word { continue }
+        if t.is(.Word, "q") { saved += 1 }
+        if t.is(.Word, "BT") { text += 1 }
+        if t.is(.Word, "BDC") { marked += 1 }
+        if t.is(.Word, "Q") { if saved == 0 || text > 0 { fail wrong("Q too much") }; saved -= 1 }
+        if t.is(.Word, "ET") { if text == 0 || marked > 0 { fail wrong("ET too much") }; text -= 1 }
+        if t.is(.Word, "EMC") { if marked == 0 { fail wrong("EMC too much") }; marked -= 1 }
+        if text > 1 || marked > 1 { fail wrong("too deep") }
+    }
+    if saved + text + marked != 0 { fail wrong("something stays open") }
+}
+
+/// Objects whose dictionary has a name with this value.
+fn ReadPdf.count(p: ReadPdf, name: str, value: str) -> u64 {
+    let found: u64 = 0
+    p.objects.for_each({ _, o => if after_name(o.dict, name) is .Some(at) && o.dict[at].str() == value { found += 1 } })
+    found
+}
+
+fn ReadPdf.pages(p: ReadPdf) -> Vec<u64> {
+    let .Some(root) = p.objects.get_view(p.root) else { return [] }
+    let .Some(tree) = p.objects.get_view(number_after(root.dict, "Pages") ?? 0) else { return [] }
+    let at = after_name(tree.dict, "Kids") ?? return []
+    let out: Vec<u64> = []
+    for i in at..tree.dict.len() { if tree.dict[i].is(.Word, "R") { out.push(token_number(tree.dict[i - 2])) } }
+    out
+}
+
+/// The text that somebody would copy from a page.
+fn ReadPdf.text(p: ReadPdf, page: u64) -> str {
+    let out = ""
+    let .Some(object) = p.objects.get_view(page) else { return "" }
+    if p.objects.get_view(number_after(object.dict, "Contents") ?? 0) is .Some(contents) { p.add_text(object.dict, contents.stream, mut out) }
+    out
+}
+
+fn ReadPdf.add_text(p: ReadPdf, dict: Vec<Token>, stream: Vec<u8>, mut out: str) {
+    let tokens: Vec<Token> = try { pdf_tokens(stream)? } catch { BadPdf.Wrong { .. } => [] }
+    let map = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
+    let (size, hidden): (u64, bool) = (2, false)
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.is(.Word, "Tf") {
+            let .Some(font) = p.objects.get_view(token_number(dict[after_name(dict, tokens[i - 2].str()) ?? 0])) else { continue }
+            size = if after_name(font.dict, "CharProcs").is_some() { 1 } else { 2 }
+            map = p.unicode(number_after(font.dict, "ToUnicode") ?? 0)
+        } else if t.is(.Name, "ActualText") {
+            push_wide(mut out, tokens[i + 1].bytes[2..tokens[i + 1].bytes.len()])
+        } else if t.is(.Word, "BDC") {
+            hidden = true
+        } else if t.is(.Word, "EMC") {
+            hidden = false
+        } else if t.is(.Word, "TJ") && !hidden {
+            let from = i - 1
+            while !tokens[from].is(.Open, "[") { from -= 1 }
+            for k in from..i {
+                if tokens[k].kind != .Text { continue }
+                for c in 0..tokens[k].bytes.len() / size {
+                    if map.get_view(tokens[k].bytes.slice(c * size, c * size + size)) is .Some(text) { push_wide(mut out, text.view_of()) }
+                }
+            }
+        } else if t.is(.Word, "Do") {
+            let .Some(inner) = p.objects.get_view(token_number(dict[after_name(dict, tokens[i - 1].str()) ?? 0])) else { continue }
+            if inner.dict.view_of().any({ d => d.is(.Name, "Form") }) { p.add_text(inner.dict, inner.stream, mut out) }
+        }
+    }
+}
+
+fn push_wide(mut out: str, bytes: [u8]) {
+    let i: u64 = 0
+    while i + 1 < bytes.len {
+        let c = be16(bytes, i).to_u32()
+        i += 2
+        if c >= 0xd800 && c < 0xdc00 { c = 0x10000 + ((c - 0xd800) << 10) + be16(bytes, i).to_u32() - 0xdc00; i += 2 }
+        let one = std.bytes.Bytes.new()
+        let _ = one.push_scalar(c)
+        out.push(one.into_str_lossy())
+    }
+}
+
+fn ReadPdf.unicode(p: ReadPdf, id: u64) -> std.BTreeMap<Vec<u8>, Vec<u8>> {
+    let out = std.BTreeMap.new<Vec<u8>, Vec<u8>>()
+    let .Some(object) = p.objects.get_view(id) else { return out }
+    let tokens: Vec<Token> = try { pdf_tokens(object.stream)? } catch { BadPdf.Wrong { .. } => [] }
+    let inside = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        if tokens[i].is(.Word, "beginbfchar") { inside = true }
+        if tokens[i].is(.Word, "endbfchar") { inside = false }
+        if inside && tokens[i].kind == .Text { out.insert(tokens[i].bytes.clone(), tokens[i + 1].bytes.clone()); i += 1 }
+        i += 1
+    }
+    out
+}

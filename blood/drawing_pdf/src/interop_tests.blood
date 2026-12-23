@@ -1,0 +1,48 @@
+/// Rust wrote the pages and what its PDFs hold, see `crates/cowork-office/src/blood_interop/pdf.rs`.
+namespace drawing_pdf
+
+fn without_spaces(text: str) -> str { text.replace(" ", "").replace("\n", "").clone() }
+
+fn compare_with_rust(name: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound, Error, BadPdf } {
+    let all = office_fixtures.json("interop/pdf/$name.json")?
+    let rust = all.get("rust")?
+    let sample = read_sample(all)?
+    let made = write(sample.pages, sample.pictures, sample.fonts, mut SampleShadows {}, sample.info)?
+    assert made == write(sample.pages, sample.pictures, sample.fonts, mut SampleShadows {}, sample.info)?
+    let pdf = read_pdf(made)?
+    let pages = pdf.pages()
+    let (urls, destinations): (Vec<str>, u64) = ([], 0)
+    assert pages.len() == rust.get("boxes")?.len()
+    for i in 0..pages.len() {
+        let .Some(page) = pdf.objects.get_view(pages[i]) else { continue }
+        let at = after_name(page.dict, "MediaBox") ?? 0
+        let sides = "${page.dict[at + 1].str()} ${page.dict[at + 2].str()} ${page.dict[at + 3].str()} ${page.dict[at + 4].str()}"
+        assert rust.get("boxes")?.at(i)?.as_str() == .Some(sides)
+        assert without_spaces(pdf.text(pages[i])) == without_spaces(all.get("input")?.get("pages")?.at(i)?.get("text")?.as_str() ?? "?")
+        let annotations = after_name(page.dict, "Annots") ?? continue
+        for k in annotations..page.dict.len() {
+            if !page.dict[k].is(.Word, "R") { continue }
+            let .Some(link) = pdf.objects.get_view(token_number(page.dict[k - 2])) else { continue }
+            if link.dict.view_of().any({ t => t.is(.Name, "XYZ") }) { destinations += 1; continue }
+            for m in 1..link.dict.len() { if link.dict[m].kind == .Text { urls.push(link.dict[m].str()) } }
+        }
+    }
+    assert urls.len() == rust.get("urls")?.len()
+    for i in 0..urls.len() { assert rust.get("urls")?.at(i)?.as_str() == .Some(urls[i].clone()) }
+    assert rust.get("destinations")?.as_u64() == .Some(destinations)
+    assert rust.get("jpegs")?.as_u64() == .Some(pdf.count("Filter", "DCTDecode"))
+    assert rust.get("patterns")?.as_u64() == .Some(pdf.count("PatternType", "1"))
+    assert rust.get("pictures")?.as_u64() == .Some(pdf.count("Subtype", "Image"))
+    let fonts: Vec<str> = []
+    pdf.objects.for_each({ _, o =>
+        if after_name(o.dict, "FontName") is .Some(at) { let whole = o.dict[at].str(); fonts.push(whole[7..whole.len()].clone()) }
+    })
+    fonts.sort()
+    assert fonts.len() == rust.get("fonts")?.len()
+    for i in 0..fonts.len() { assert rust.get("fonts")?.at(i)?.as_str() == .Some(fonts[i].clone()) }
+    assert made.len() < (rust.get("bytes")?.as_u64() ?? 0)
+}
+
+test "a drawing is the same as in the PDF of Rust" { provide { std.sys.SystemFs } { compare_with_rust("drawing")? } }
+
+test "text and links are the same as in the PDF of Rust" { provide { std.sys.SystemFs } { compare_with_rust("text")? } }

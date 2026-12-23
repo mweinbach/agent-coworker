@@ -1,0 +1,394 @@
+namespace drawing_pdf
+
+/// A box in the space of a stream, with y up as in PDF. Empty when `left` isn't below `right`.
+@derive(Copy)
+struct Bounds { left: f64 = 0.0, low: f64 = 0.0, right: f64 = 0.0, high: f64 = 0.0 }
+
+fn Bounds.is_empty(b: Bounds) -> bool { !(b.left < b.right && b.low < b.high) }
+
+fn Bounds.within(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        left: std.f64.max(a.left, b.left), low: std.f64.max(a.low, b.low),
+        right: std.f64.min(a.right, b.right), high: std.f64.min(a.high, b.high),
+    }
+}
+
+fn Bounds.with(a: Bounds, b: Bounds) -> Bounds {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Bounds {
+        left: std.f64.min(a.left, b.left), low: std.f64.min(a.low, b.low),
+        right: std.f64.max(a.right, b.right), high: std.f64.max(a.high, b.high),
+    }
+}
+
+/// The box around `points`, with room of `margin` on every side.
+fn Bounds.around(points: [drawing.Point], margin: f64) -> Bounds {
+    if points.is_empty() { return Bounds {} }
+    let first = points[0]
+    let b = Bounds { left: first.x, low: first.y, right: first.x, high: first.y }
+    for p in points {
+        b.left = std.f64.min(b.left, p.x)
+        b.right = std.f64.max(b.right, p.x)
+        b.low = std.f64.min(b.low, p.y)
+        b.high = std.f64.max(b.high, p.y)
+    }
+    Bounds { left: b.left - margin, low: b.low - margin, right: b.right + margin, high: b.high + margin }
+}
+
+/// The box around `b` after it was moved by `t`.
+fn Bounds.moved(b: Bounds, t: drawing.Transform) -> Bounds {
+    Bounds.around([
+        t.apply(drawing.Point.at(b.left, b.low)), t.apply(drawing.Point.at(b.right, b.low)),
+        t.apply(drawing.Point.at(b.right, b.high)), t.apply(drawing.Point.at(b.left, b.high)),
+    ], 0.0)
+}
+
+fn Bounds.of_rect(r: drawing.Rect) -> Bounds { Bounds { left: r.x, low: r.y, right: r.x + r.w, high: r.y + r.h } }
+
+fn push_box(mut out: std.bytes.Bytes, b: Bounds) {
+    out.push_byte('[')
+    for part in [b.left, b.low, b.right, b.high] { push_number(mut out, part, 4); out.push_byte(' ') }
+    out.push_byte(']')
+}
+
+/// The points of a path, or nothing if one of them isn't a finite number.
+fn path_bounds(path: drawing.Path) -> Option<Bounds> {
+    let all: Option<Bounds> = .None
+    for s in path.segments {
+        let more = match s {
+            .Move(a) | .Line(a) => Bounds.around([a], 0.0)
+            .Quad(a, b) => Bounds.around([a, b], 0.0)
+            .Cubic(a, b, c) => Bounds.around([a, b, c], 0.0)
+            .Close => continue
+        }
+        if !(drawing.is_finite(more.left) && drawing.is_finite(more.right) && drawing.is_finite(more.low) && drawing.is_finite(more.high)) {
+            return .None
+        }
+        if all is .Some(old) {
+            all = .Some(Bounds {
+                left: std.f64.min(old.left, more.left), low: std.f64.min(old.low, more.low),
+                right: std.f64.max(old.right, more.right), high: std.f64.max(old.high, more.high),
+            })
+        } else {
+            all = .Some(more)
+        }
+    }
+    all
+}
+
+@derive(Copy, Eq)
+enum Ink { Unknown, Solid(drawing.Color), Pattern(u64) }
+
+/// What the stream has set. Something is written only when it changes.
+struct State {
+    fill: Ink = .Unknown
+    stroke: Ink = .Unknown
+    /// In thousandths. A group and a page start with 1.
+    fill_opacity: u64 = 1000
+    stroke_opacity: u64 = 1000
+    width: f64 = -1.0
+    cap: drawing.LineCap = .Butt
+    join: drawing.LineJoin = .Miter
+    /// Whether `cap`, `join` and the miter limit were written.
+    ends_known: bool = false
+    dashed: bool = true
+    font: u64 = 0
+    font_size: f64 = 0.0
+    outlined_text: Option<bool> = .None
+}
+
+/// What a stream refers to. In the stream, each is a letter and the number of the object.
+@derive(Copy, Eq)
+enum Kind { Font, Picture, Pattern, Settings, Shading }
+
+fn Kind.letter(k: Kind) -> str {
+    match k { .Font => "F", .Picture => "X", .Pattern => "P", .Settings => "G", .Shading => "S" }
+}
+
+/// Writes one content stream: a page, a group, or a cell of a pattern.
+///
+/// All transforms are written from the start of the stream and not from the one before, so `q` is never deeper than the
+/// clips. Some viewers stop at 28.
+struct Canvas {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    state: State = State {}
+    /// The state outside of each open `q`.
+    outer: Vec<State> = []
+    /// The transform of an open `q`, if there is one inside of the clips.
+    placed: Option<drawing.Transform> = .None
+    uses: Vec<(Kind, u64)> = []
+    /// What can be seen here, and what was drawn there.
+    visible: Bounds
+    clips: Vec<Bounds> = []
+    covered: Bounds = Bounds {}
+}
+
+fn Canvas.new(visible: Bounds) -> Canvas { Canvas { visible } }
+
+fn Canvas.save(mut c: Canvas) {
+    c.out.push_str("q\n")
+    c.outer.push(c.state.clone())
+}
+
+fn Canvas.restore(mut c: Canvas) {
+    c.out.push_str("Q\n")
+    if c.outer.try_pop() is .Some(state) { c.state = state }
+}
+
+/// What comes next is in the space of `t`.
+fn Canvas.place(mut c: Canvas, t: drawing.Transform) {
+    if c.placed is .Some(now) && now == t { return }
+    c.leave()
+    if t == drawing.Transform.identity() { return }
+    c.save()
+    push_matrix(mut c.out, t)
+    c.out.push_str("cm\n")
+    c.placed = .Some(t)
+}
+
+/// Goes back to the space of the stream.
+fn Canvas.leave(mut c: Canvas) {
+    if c.placed.is_some() { c.placed = .None; c.restore() }
+}
+
+/// Hides what's outside of `path`, until `unclip`.
+fn Canvas.clip(mut c: Canvas, path: drawing.Path, area: Bounds, t: drawing.Transform) {
+    c.leave()
+    c.save()
+    push_path(mut c.out, path.transformed(t), 3)
+    c.out.push_str("W n\n")
+    c.clips.push(c.visible)
+    c.visible = c.visible.within(area.moved(t))
+}
+
+fn Canvas.unclip(mut c: Canvas) {
+    c.leave()
+    c.restore()
+    if c.clips.try_pop() is .Some(visible) { c.visible = visible }
+}
+
+/// Notes that something is drawn in `area` of the space `t`.
+fn Canvas.cover(mut c: Canvas, area: Bounds, t: drawing.Transform) { c.covered = c.covered.with(area.moved(t).within(c.visible)) }
+
+/// Writes the name of an object that the stream uses.
+fn Canvas.push_use(mut c: Canvas, kind: Kind, id: u64) {
+    c.uses.push((kind, id))
+    c.out.push_byte('/')
+    c.out.push_str(kind.letter())
+    c.out.push_u64(id)
+    c.out.push_byte(' ')
+}
+
+fn push_color(mut out: std.bytes.Bytes, color: drawing.Color, gray: str, rgb: str) {
+    push_number(mut out, color.r.to_f64() / 255.0, 3)
+    if color.r == color.g && color.g == color.b { out.push_str(gray); return }
+    out.push_byte(' ')
+    push_number(mut out, color.g.to_f64() / 255.0, 3)
+    out.push_byte(' ')
+    push_number(mut out, color.b.to_f64() / 255.0, 3)
+    out.push_str(rgb)
+}
+
+/// Sets the color for filling. Its opacity is set apart.
+fn Canvas.fill_with(mut c: Canvas, ink: Ink) {
+    if c.state.fill == ink { return }
+    match ink {
+        .Solid(color) => push_color(mut c.out, color, " g\n", " rg\n")
+        .Pattern(id) => {
+            c.out.push_str("/Pattern cs ")
+            c.push_use(.Pattern, id)
+            c.out.push_str("scn\n")
+        }
+        .Unknown => {}
+    }
+    c.state.fill = ink
+}
+
+fn Canvas.stroke_with(mut c: Canvas, color: drawing.Color) {
+    let ink: Ink = .Solid(opaque(color))
+    if c.state.stroke == ink { return }
+    push_color(mut c.out, color, " G\n", " RG\n")
+    c.state.stroke = ink
+}
+
+fn opaque(c: drawing.Color) -> drawing.Color { drawing.Color.rgb(c.r, c.g, c.b) }
+
+/// Writes a path in the space of the stream. All its numbers have to be finite.
+fn push_path(mut out: std.bytes.Bytes, path: drawing.Path, decimals: u64) {
+    if push_box_path(mut out, path, decimals) { return }
+    let (now, start) = (drawing.Point {}, drawing.Point {})
+    // Some drawings start a line without saying where. It starts at the last point then.
+    let is_open = false
+    for s in path.segments {
+        if s is .Move(p) { start = p; now = p; is_open = false; continue }
+        if s is .Close {
+            if is_open { out.push_str("h\n") }
+            is_open = false
+            now = start
+            continue
+        }
+        if !is_open { push_points(mut out, [now], decimals); out.push_str("m\n"); is_open = true }
+        match s {
+            .Line(p) => { push_points(mut out, [p], decimals); out.push_str("l\n"); now = p }
+            .Quad(a, p) => {
+                push_points(mut out, [between(now, a, 2.0 / 3.0), between(p, a, 2.0 / 3.0), p], decimals)
+                out.push_str("c\n")
+                now = p
+            }
+            .Cubic(a, b, p) => { push_points(mut out, [a, b, p], decimals); out.push_str("c\n"); now = p }
+            .Move(_) | .Close => {}
+        }
+    }
+}
+
+fn between(from: drawing.Point, to: drawing.Point, part: f64) -> drawing.Point {
+    drawing.Point.at(from.x + (to.x - from.x) * part, from.y + (to.y - from.y) * part)
+}
+
+fn push_points(mut out: std.bytes.Bytes, points: [drawing.Point], decimals: u64) {
+    for p in points {
+        push_number(mut out, p.x, decimals)
+        out.push_byte(' ')
+        push_number(mut out, p.y, decimals)
+        out.push_byte(' ')
+    }
+}
+
+/// Writes a path that is an upright rectangle with `re`. Not if it isn't one, or goes around the other way.
+fn push_box_path(mut out: std.bytes.Bytes, path: drawing.Path, decimals: u64) -> bool {
+    let s: [drawing.Segment] = path.segments
+    if s.len != 5 { return false }
+    let .Move(a) = s[0] else { return false }
+    let .Line(b) = s[1] else { return false }
+    let .Line(c) = s[2] else { return false }
+    let .Line(d) = s[3] else { return false }
+    if s[4] is .Close {} else { return false }
+    if !(a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x) { return false }
+    let (x, y) = (round_to(a.x, decimals), round_to(a.y, decimals))
+    push_points(mut out, [drawing.Point.at(x, y), drawing.Point.at(round_to(c.x, decimals) - x, round_to(c.y, decimals) - y)], decimals)
+    out.push_str("re\n")
+    true
+}
+
+/// The dictionary of what a stream uses.
+fn push_resources(mut out: std.bytes.Bytes, uses: Vec<(Kind, u64)>) {
+    out.push_str("/Resources<<")
+    let kinds: [(Kind, str); 5] = [(.Font, "Font"), (.Picture, "XObject"), (.Pattern, "Pattern"), (.Settings, "ExtGState"), (.Shading, "Shading")]
+    for one in kinds {
+        let ids = [u.1 for u in uses if u.0 == one.0]
+        if ids.is_empty() { continue }
+        ids.sort()
+        ids.dedup()
+        out.push_byte('/')
+        out.push_str(one.1)
+        out.push_str("<<")
+        for id in ids {
+            out.push_byte('/')
+            out.push_str(one.0.letter())
+            out.push_u64(id)
+            out.push_byte(' ')
+            push_ref(mut out, id)
+        }
+        out.push_str(">>")
+    }
+    out.push_str(">>")
+}
+
+/// Sets how opaque shapes and lines are from now on.
+fn Canvas.fill_opacity(mut c: Canvas, mut f: File, opacity: u64) {
+    if c.state.fill_opacity == opacity { return }
+    c.push_use(.Settings, opacity_settings(mut f, "ca", opacity))
+    c.out.push_str("gs\n")
+    c.state.fill_opacity = opacity
+}
+
+fn Canvas.stroke_opacity(mut c: Canvas, mut f: File, opacity: u64) {
+    if c.state.stroke_opacity == opacity { return }
+    c.push_use(.Settings, opacity_settings(mut f, "CA", opacity))
+    c.out.push_str("gs\n")
+    c.state.stroke_opacity = opacity
+}
+
+fn opacity_settings(mut f: File, key: str, opacity: u64) -> u64 {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/ExtGState/")
+    body.push_str(key)
+    body.push_byte(' ')
+    push_number(mut body, opacity.to_f64() / 1000.0, 3)
+    body.push_str(">>")
+    f.shared(body)
+}
+
+/// From 0 to 1 as thousandths. What isn't a number is opaque.
+fn thousandths(opacity: f64) -> u64 {
+    if !(opacity < 1.0) { return 1000 }
+    if opacity > 0.0 { std.f64.round(opacity * 1000.0).to_u64() } else { 0 }
+}
+
+fn alpha_thousandths(c: drawing.Color) -> u64 { thousandths(c.a.to_f64() / 255.0) }
+
+/// Sets the pen for lines that are `scale` times as large as `stroke` says. `length` is that of the longest path.
+fn Canvas.pen(mut c: Canvas, stroke: drawing.Stroke, scale: f64, length: f64) {
+    c.stroke_with(stroke.color)
+    let decimals = decimals_for(1.0)
+    let width = round_to(stroke.width * scale, decimals)
+    if c.state.width != width {
+        push_number(mut c.out, width, decimals)
+        c.out.push_str(" w\n")
+        c.state.width = width
+    }
+    if !c.state.ends_known {
+        c.out.push_str("4 M\n")
+        c.state.cap = if stroke.cap == .Butt { .Round } else { .Butt }
+        c.state.join = if stroke.join == .Miter { .Round } else { .Miter }
+        c.state.ends_known = true
+    }
+    if c.state.cap != stroke.cap {
+        c.out.push_str(match stroke.cap { .Butt => "0 J\n", .Round => "1 J\n", .Square => "2 J\n" })
+        c.state.cap = stroke.cap
+    }
+    if c.state.join != stroke.join {
+        c.out.push_str(match stroke.join { .Miter => "0 j\n", .Round => "1 j\n", .Bevel => "2 j\n" })
+        c.state.join = stroke.join
+    }
+    if has_dashes(stroke, length) {
+        c.out.push_byte('[')
+        for part in stroke.dash { push_number(mut c.out, part * scale, 3); c.out.push_byte(' ') }
+        c.out.push_str("]0 d\n")
+        c.state.dashed = true
+    } else if c.state.dashed {
+        c.out.push_str("[]0 d\n")
+        c.state.dashed = false
+    }
+}
+
+/// More dashes than this on a path are drawn as a line, as viewers draw each one.
+const MOST_DASHES: f64 = 20000.0
+
+fn has_dashes(stroke: drawing.Stroke, length: f64) -> bool {
+    if stroke.dash.len() < 2 || stroke.dash.len() > 64 { return false }
+    let sum: f64 = 0.0
+    for part in stroke.dash {
+        if !(part >= 0.0) || !drawing.is_finite(part) { return false }
+        sum += part
+    }
+    sum > 0.01 && length / sum * stroke.dash.len().to_f64() / 2.0 < MOST_DASHES
+}
+
+/// At most how long a path is.
+fn path_length(path: drawing.Path) -> f64 {
+    let (sum, now, start): (f64, drawing.Point, drawing.Point) = (0.0, drawing.Point {}, drawing.Point {})
+    for s in path.segments {
+        match s {
+            .Move(p) => { start = p; now = p }
+            .Line(p) => { sum += distance(now, p); now = p }
+            .Quad(a, p) => { sum += distance(now, a) + distance(a, p); now = p }
+            .Cubic(a, b, p) => { sum += distance(now, a) + distance(a, b) + distance(b, p); now = p }
+            .Close => { sum += distance(now, start); now = start }
+        }
+    }
+    sum
+}
+
+fn distance(a: drawing.Point, b: drawing.Point) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }

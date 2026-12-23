@@ -1,0 +1,277 @@
+namespace drawing_pdf
+
+/// A list of byte ranges in a CFF table: where its items are, and where it ends.
+struct Index { items: Vec<(u64, u64)>, end: u64 }
+
+fn read_index(b: [u8], at: u64) -> Option<Index> {
+    if at + 2 > b.len { return .None }
+    let count = be16(b, at)
+    if count == 0 { return .Some(Index { items: [], end: at + 2 }) }
+    if at + 3 > b.len { return .None }
+    let size = b[at + 2].to_u64()
+    let start = at + 3 + (count + 1) * size
+    if size < 1 || size > 4 || start > b.len { return .None }
+    let items: Vec<(u64, u64)> = Vec.with_capacity(count)
+    let last = start
+    for i in 0..count + 1 {
+        let offset: u64 = 0
+        for k in 0..size { offset = (offset << 8) | b[at + 3 + i * size + k].to_u64() }
+        let place = start + offset - 1
+        if offset < 1 || place > b.len || place < last { return .None }
+        if i > 0 { items.push((last, place)) }
+        last = place
+    }
+    .Some(Index { items, end: last })
+}
+
+fn push_index(mut out: std.bytes.Bytes, items: Vec<Vec<u8>>) {
+    out.push_u16_be(items.len().to_u16())
+    if items.is_empty() { return }
+    out.push_byte(4)
+    let at: u32 = 1
+    out.push_u32_be(at)
+    for item in items { at += item.len().to_u32(); out.push_u32_be(at) }
+    for item in items { out.push_bytes(item) }
+}
+
+/// One entry of a CFF dictionary: its operator, with 12 for the first byte as 1200, its numbers, and its bytes.
+struct DictEntry { key: u64, numbers: Vec<f64>, from: u64, to: u64 }
+
+fn read_dict(b: [u8], from: u64, to: u64) -> Option<Vec<DictEntry>> {
+    let out: Vec<DictEntry> = []
+    let (at, start) = (from, from)
+    let numbers: Vec<f64> = []
+    if to > b.len || from > to { return .None }
+    while at < to {
+        let c = b[at].to_u64()
+        at += 1
+        if c <= 21 {
+            let key = c
+            if c == 12 {
+                if at >= to { return .None }
+                key = 1200 + b[at].to_u64()
+                at += 1
+            }
+            out.push(DictEntry { key, numbers: std.mem.take(mut numbers), from: start, to: at })
+            start = at
+        } else if c == 28 {
+            if at + 2 > to { return .None }
+            numbers.push(signed16(b, at).to_f64())
+            at += 2
+        } else if c == 29 {
+            if at + 4 > to { return .None }
+            let v = be32(b, at).to_i64()
+            numbers.push((if v >= 0x80000000 { v - 0x100000000 } else { v }).to_f64())
+            at += 4
+        } else if c == 30 {
+            // A decimal number. Its bytes are copied where they are needed.
+            loop {
+                if at >= to { return .None }
+                let end = b[at] & 0x0f == 0x0f || b[at] >> 4 == 0x0f
+                at += 1
+                if end { break }
+            }
+            numbers.push(0.0)
+        } else if c >= 32 && c <= 246 {
+            numbers.push(c.to_f64() - 139.0)
+        } else if c >= 247 && c <= 254 {
+            if at >= to { return .None }
+            let low = b[at].to_f64()
+            numbers.push(if c < 251 { (c - 247).to_f64() * 256.0 + low + 108.0 } else { 0.0 - (c - 251).to_f64() * 256.0 - low - 108.0 })
+            at += 1
+        } else {
+            return .None
+        }
+        if numbers.len() > 48 { return .None }
+    }
+    .Some(out)
+}
+
+fn dict_place(d: Vec<DictEntry>, key: u64, which: u64) -> Option<u64> {
+    for e in d {
+        if e.key != key { continue }
+        let v = e.numbers.get_cloned(which) ?? -1.0
+        return if v >= 0.0 && v < 4e9 { .Some(v.to_u64()) } else { .None }
+    }
+    .None
+}
+
+/// Writes a whole number for a dictionary, always with five bytes, so that its place can be filled in later.
+fn push_dict_number(mut out: std.bytes.Bytes, value: u64) {
+    out.push_byte(29)
+    out.push_u32_be(value.to_u32())
+}
+
+fn push_dict_key(mut out: std.bytes.Bytes, key: u64) {
+    if key >= 1200 { out.push_byte(12); out.push_byte((key - 1200).to_u8()) } else { out.push_byte(key.to_u8()) }
+}
+
+/// What the glyphs of one kind in a font share.
+struct FontPart {
+    /// The dictionary without the place of the subroutines.
+    private: Vec<u8> = []
+    matrix: Vec<u8> = []
+    subroutines: Vec<(u64, u64)> = []
+}
+
+fn read_part(b: [u8], dict: Vec<DictEntry>) -> Option<FontPart> {
+    let out = FontPart {}
+    for e in dict { if e.key == 1207 { out.matrix = b[e.from..e.to].to_vec() } }
+    let (size, from) = (dict_place(dict, 18, 0) ?? 0, dict_place(dict, 18, 1) ?? 0)
+    if from + size > b.len { return .None }
+    let .Some(entries) = read_dict(b, from, from + size) else { return .None }
+    for e in entries {
+        if e.key == 19 {
+            let .Some(place) = dict_place(entries, 19, 0) else { return .None }
+            let .Some(list) = read_index(b, from + place) else { return .None }
+            out.subroutines = list.items
+        } else {
+            out.private.push_bytes(b[e.from..e.to])
+        }
+    }
+    .Some(out)
+}
+
+/// A CFF font with only `glyphs`, in their order. Their numbers in the PDF are their places. Nothing if the font isn't one
+/// that's understood, and then it's made from the outlines.
+fn subset_cff(b: [u8], glyphs: Vec<u32>, name: str) -> Option<Vec<u8>> {
+    if b.len < 4 || b[0] != 1 { return .None }
+    let .Some(names) = read_index(b, b[2].to_u64()) else { return .None }
+    let .Some(tops) = read_index(b, names.end) else { return .None }
+    let .Some(strings) = read_index(b, tops.end) else { return .None }
+    let .Some(shared) = read_index(b, strings.end) else { return .None }
+    if tops.items.is_empty() { return .None }
+    let .Some(top) = read_dict(b, tops.items[0].0, tops.items[0].1) else { return .None }
+    if (dict_place(top, 1206, 0) ?? 2) != 2 { return .None }
+    let .Some(shapes) = read_index(b, dict_place(top, 17, 0) ?? b.len) else { return .None }
+    let by_number = top.view_of().any({ e => e.key == 1230 })
+    let parts: Vec<FontPart> = []
+    let select: Vec<u8> = []
+    if by_number {
+        let .Some(dicts) = read_index(b, dict_place(top, 1236, 0) ?? b.len) else { return .None }
+        if dicts.items.len() > 256 { return .None }
+        for one in dicts.items {
+            let .Some(dict) = read_dict(b, one.0, one.1) else { return .None }
+            let .Some(part) = read_part(b, dict) else { return .None }
+            parts.push(part)
+        }
+        let .Some(read) = read_select(b, dict_place(top, 1237, 0) ?? b.len, shapes.items.len()) else { return .None }
+        select = read
+    } else {
+        let .Some(part) = read_part(b, top) else { return .None }
+        // It stays with the whole font.
+        parts.push(FontPart { private: part.private, subroutines: part.subroutines })
+    }
+    let made: Vec<(u64, Vec<u8>)> = Vec.with_capacity(glyphs.len())
+    let flat = Flattener { shared: shared.items }
+    for glyph in glyphs {
+        let id = glyph.to_u64()
+        let part = if by_number { (select.get_cloned(id) ?? 0).to_u64() } else { 0 }
+        if part >= parts.len() { return .None }
+        if shapes.items.get_cloned(id) is .Some(range) {
+            let .Some(shape) = flat.flatten(b, range, parts[part].subroutines) else { return .None }
+            made.push((part, shape))
+        } else {
+            // Only an end.
+            made.push((part, [14]))
+        }
+    }
+    let shared_entries: Vec<u8> = []
+    for e in top { if e.key == 1207 || e.key == 5 { shared_entries.push_bytes(b[e.from..e.to]) } }
+    .Some(build_cff(name, shared_entries, parts, made))
+}
+
+/// Which part each glyph belongs to.
+fn read_select(b: [u8], at: u64, count: u64) -> Option<Vec<u8>> {
+    if at >= b.len { return .None }
+    if b[at] == 0 {
+        if at + 1 + count > b.len { return .None }
+        return .Some(b[at + 1..at + 1 + count].to_vec())
+    }
+    if b[at] != 3 { return .None }
+    let out: Vec<u8> = Vec.filled(count, 0)
+    for i in 0..be16(b, at + 1) {
+        let row = at + 3 + i * 3
+        if row + 5 > b.len { return .None }
+        let (from, to) = (be16(b, row), std.num.min(be16(b, row + 3), count))
+        if from >= to { continue }
+        for glyph in from..to { out[glyph] = b[row + 2] }
+    }
+    .Some(out)
+}
+
+/// Writes a font whose glyphs have numbers and no names. `glyphs` are their parts and their shapes.
+fn build_cff(name: str, shared_entries: Vec<u8>, parts: Vec<FontPart>, glyphs: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
+    // Only the parts that are used.
+    let places: Vec<Option<u64>> = Vec.filled(parts.len(), .None)
+    let used: Vec<u64> = []
+    for g in glyphs {
+        if places[g.0].is_none() { places[g.0] = .Some(used.len()); used.push(g.0) }
+    }
+    let count = glyphs.len()
+    let head = std.bytes.Bytes.new()
+    for c in [1u8, 0, 4, 4] { head.push_byte(c) }
+    push_index(mut head, [std.bytes.of_str(name)])
+    // The top dictionary has a known size, so what follows can be placed before it's written.
+    let top_size = 5 + 5 + 5 + 2 + shared_entries.len() + 5 + 2 + 5 + 1 + 5 + 2 + 5 + 1 + 5 + 2
+    let after = std.bytes.Bytes.new()
+    push_index(mut after, [std.bytes.of_str("Adobe"), std.bytes.of_str("Identity")])
+    // No subroutines.
+    after.push_u16_be(0)
+    let start = head.len() + 2 + 1 + 8 + top_size + after.len()
+    let body = std.bytes.Bytes.new()
+    // The number of a glyph is its place.
+    let charset = start
+    body.push_byte(2)
+    if count > 1 { body.push_u16_be(1); body.push_u16_be((count - 2).to_u16()) }
+    let select = start + body.len()
+    body.push_byte(3)
+    let rows = std.bytes.Bytes.new()
+    let row_count: u64 = 0
+    let last = std.u64.MAX
+    for i in 0..count {
+        let part = places[glyphs[i].0] ?? 0
+        if part == last { continue }
+        rows.push_u16_be(i.to_u16())
+        rows.push_byte(part.to_u8())
+        row_count += 1
+        last = part
+    }
+    body.push_u16_be(row_count.to_u16())
+    body.push_bytes(rows)
+    body.push_u16_be(count.to_u16())
+    let shapes = start + body.len()
+    push_index(mut body, [g.1.clone() for g in glyphs])
+    let dicts: Vec<Vec<u8>> = []
+    for i in used {
+        let dict = std.bytes.Bytes.new()
+        dict.push_bytes(parts[i].matrix)
+        push_dict_number(mut dict, parts[i].private.len())
+        push_dict_number(mut dict, start + body.len())
+        push_dict_key(mut dict, 18)
+        body.push_bytes(parts[i].private)
+        dicts.push(dict.into_vec())
+    }
+    let array = start + body.len()
+    push_index(mut body, dicts)
+    let top = std.bytes.Bytes.new()
+    push_dict_number(mut top, 391)
+    push_dict_number(mut top, 392)
+    push_dict_number(mut top, 0)
+    push_dict_key(mut top, 1230)
+    top.push_bytes(shared_entries)
+    push_dict_number(mut top, count)
+    push_dict_key(mut top, 1234)
+    push_dict_number(mut top, charset)
+    push_dict_key(mut top, 15)
+    push_dict_number(mut top, select)
+    push_dict_key(mut top, 1237)
+    push_dict_number(mut top, shapes)
+    push_dict_key(mut top, 17)
+    push_dict_number(mut top, array)
+    push_dict_key(mut top, 1236)
+    push_index(mut head, [top.into_vec()])
+    head.push_bytes(after)
+    head.push_bytes(body)
+    head.into_vec()
+}

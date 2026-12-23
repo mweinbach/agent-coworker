@@ -1,0 +1,192 @@
+namespace drawing_pdf
+
+/// What a PDF says about a font, in thousandths of the font size.
+struct Metrics {
+    bounds: [i64; 4] = [-500, -300, 1500, 1000]
+    ascent: i64 = 800
+    descent: i64 = -200
+    capitals: i64 = 700
+    /// In degrees, to the left.
+    angle: f64 = 0.0
+    weight: u64 = 400
+    fixed: bool = false
+    italic: bool = false
+}
+
+fn read_metrics(b: [u8], font: Sfnt, units: f64) -> Metrics {
+    let m = Metrics {}
+    let (head, hhea, os2, post) = (font.table(b, TAG_HEAD), font.table(b, TAG_HHEA), font.table(b, TAG_OS2), font.table(b, TAG_POST))
+    if head.len >= 54 {
+        for i in 0..4 { m.bounds[i] = thousandths_of_em(signed16(head, 36 + i * 2).to_f64(), units) }
+        m.italic = be16(head, 44) & 2 != 0
+    }
+    if hhea.len >= 8 {
+        m.ascent = thousandths_of_em(signed16(hhea, 4).to_f64(), units)
+        m.descent = thousandths_of_em(signed16(hhea, 6).to_f64(), units)
+    }
+    m.capitals = m.ascent
+    if os2.len >= 6 { m.weight = std.num.clamp(be16(os2, 4), 100, 1000) }
+    if os2.len >= 90 && be16(os2, 0) >= 2 && signed16(os2, 88) > 0 { m.capitals = thousandths_of_em(signed16(os2, 88).to_f64(), units) }
+    if post.len >= 16 {
+        m.angle = signed16(post, 4).to_f64() + be16(post, 6).to_f64() / 65536.0
+        m.fixed = be32(post, 12) != 0
+    }
+    if m.angle != 0.0 { m.italic = true }
+    m
+}
+
+fn write_fonts<F: Fonts>(mut w: Writer, fonts: F) {
+    for i in 0..w.fonts.len() {
+        write_picture_fonts(mut w, i, fonts)
+        if w.fonts[i].id != 0 { write_font(mut w.file, w.fonts[i], fonts) }
+    }
+}
+
+fn write_font<F: Fonts>(mut f: File, used: UsedFont, fonts: F) {
+    let bytes = fonts.file(used.face)
+    let codes: [Code] = used.codes.list
+    let units = used.info.units_per_em
+    let font = Sfnt.read(bytes, used.info.index)
+    let metrics = read_metrics(bytes, font, units)
+    let glyphs = [code.glyph for code in codes]
+    let plain = clean_name(font.name(bytes), 60)
+    let (program, outlines) = font_program(bytes, font, used, glyphs, plain, fonts)
+    let tag = std.bytes.Bytes.new()
+    let hash = std.hash.blake3(program)
+    for i in 0..6 { tag.push_byte('A' + hash[i] % 26) }
+    tag.push_byte('+')
+    tag.push_str(plain)
+    let name = tag.into_str_lossy()
+    let file = f.new_id()
+    f.stream(file, if outlines { "/Subtype/CIDFontType0C" } else { "/Length1 ${program.len()}" }, program)
+    let about = f.new_id()
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/FontDescriptor/FontName/${name}/Flags ")
+    // The glyphs aren't those of an alphabet that a PDF knows, so it's a font of symbols.
+    body.push_u64(4 + (if metrics.fixed { 1 } else { 0 }) + (if metrics.italic { 64 } else { 0 }))
+    body.push_str("/FontBBox[")
+    for part in metrics.bounds { body.push_i64(part); body.push_byte(' ') }
+    body.push_str("]/ItalicAngle ")
+    push_number(mut body, metrics.angle, 2)
+    body.push_str("/Ascent ${metrics.ascent}/Descent ${metrics.descent}/CapHeight ${metrics.capitals}/StemV ")
+    // An estimate, as fonts don't say it.
+    body.push_u64(10 + 220 * (std.num.max(metrics.weight, 50) - 50) / 900)
+    body.push_str(if outlines { "/FontFile3 " } else { "/FontFile2 " })
+    push_ref(mut body, file)
+    body.push_str(">>")
+    f.object(about, body)
+    let inner = f.new_id()
+    body.clear()
+    body.push_str(if outlines { "<</Type/Font/Subtype/CIDFontType0" } else { "<</Type/Font/Subtype/CIDFontType2/CIDToGIDMap/Identity" })
+    body.push_str("/BaseFont/${name}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor ")
+    push_ref(mut body, about)
+    body.push_str("/DW 0/W[0[")
+    for code in codes { body.push_i64(code.width); body.push_byte(' ') }
+    body.push_str("]]>>")
+    f.object(inner, body)
+    let map = f.new_id()
+    f.stream(map, "", unicode_map(codes, 2))
+    body.clear()
+    body.push_str("<</Type/Font/Subtype/Type0/BaseFont/${name}${if outlines { "-Identity-H" } else { "" }}/Encoding/Identity-H/DescendantFonts[")
+    push_ref(mut body, inner)
+    body.push_str("]/ToUnicode ")
+    push_ref(mut body, map)
+    body.push_str(">>")
+    f.object(used.id, body)
+}
+
+/// The font for the PDF, and whether it's a CFF and not a TrueType font.
+fn font_program<F: Fonts>(bytes: [u8], font: Sfnt, used: UsedFont, glyphs: Vec<u32>, name: str, fonts: F) -> (Vec<u8>, bool) {
+    if !used.info.varied {
+        if subset_glyf(bytes, font, glyphs) is .Some(made) { return (made, false) }
+        if subset_cff(font.table(bytes, TAG_CFF), glyphs, name) is .Some(made) { return (made, true) }
+    }
+    let shapes: Vec<(u64, Vec<u8>)> = Vec.with_capacity(glyphs.len())
+    for code in used.codes.list {
+        let path = fonts.outline(used.face, code.glyph) ?? drawing.Path {}
+        shapes.push((0, shape_from_outline(path, code.width, 1000.0 / used.info.units_per_em)))
+    }
+    (build_cff(name, [], [FontPart {}], shapes), true)
+}
+
+/// Says which text each code stands for. `bytes` is the size of a code.
+fn unicode_map(codes: [Code], bytes: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo<</Registry(Adobe)/Ordering(UCS)/Supplement 0>>def\n")
+    out.push_str("/CMapName/Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n")
+    out.push_str(if bytes == 1 { "<00><FF>\n" } else { "<0000><FFFF>\n" })
+    out.push_str("endcodespacerange\n")
+    let rows = [i for i in 0..codes.len if !codes[i].text.is_empty()]
+    let at: u64 = 0
+    while at < rows.len() {
+        // At most 100 in one list.
+        let end = std.num.min(at + 100, rows.len())
+        out.push_str("${end - at} beginbfchar\n")
+        for i in at..end {
+            out.push_byte('<')
+            out.push_hex(rows[i], bytes * 2, .Upper)
+            out.push_str("><")
+            push_utf16(mut out, codes[rows[i]].text)
+            out.push_str(">\n")
+        }
+        out.push_str("endbfchar\n")
+        at = end
+    }
+    out.push_str("endcmap\nCMapName currentdict/CMap defineresource pop\nend\nend")
+    out
+}
+
+/// Writes the glyphs that are pictures. Each is a small drawing with one picture in it.
+fn write_picture_fonts<F: Fonts>(mut w: Writer, at: u64, fonts: F) {
+    for k in 0..w.fonts[at].picture_fonts.len() {
+        let list = w.fonts[at].pictures.list
+        let codes = list.slice(k * 256, std.num.min(k * 256 + 256, list.len()))
+        let (shapes, uses): (std.bytes.Bytes, Vec<(Kind, u64)>) = (std.bytes.Bytes.new(), [])
+        let all = Bounds {}
+        for i in 0..codes.len() {
+            let .Some(one) = fonts.picture(w.fonts[at].face, codes[i].glyph) else { continue }
+            let size = (one.rect.w * codes[i].largest, one.rect.h * codes[i].largest)
+            let factor = spare_pixels(one.picture, size.0, size.1)
+            let picture = w.file.new_id()
+            write_exact(mut w.file, picture, if factor > 1 { reduced(one.picture, factor) } else { one.picture })
+            // In thousandths of the font size with y up.
+            let (left, low) = (one.rect.x * 1000.0, (0.0 - one.rect.y - one.rect.h) * 1000.0)
+            let shape = std.bytes.Bytes.new()
+            shape.push_str("${codes[i].width} 0 d0 ")
+            push_matrix(mut shape, drawing.Transform { sx: one.rect.w * 1000.0, sy: one.rect.h * 1000.0, tx: left, ty: low })
+            shape.push_str("cm /X${picture} Do")
+            uses.push((.Picture, picture))
+            all = all.with(Bounds { left, low, right: left + one.rect.w * 1000.0, high: low + one.rect.h * 1000.0 })
+            let id = w.file.new_id()
+            w.file.stream(id, "", shape)
+            shapes.push_str("/g${i} ")
+            push_ref(mut shapes, id)
+        }
+        let map = w.file.new_id()
+        w.file.stream(map, "", unicode_map(codes, 1))
+        // Viewers on a Mac need the height of the letters to find the text.
+        let about = w.file.new_id()
+        let body = std.bytes.Bytes.new()
+        body.push_str("<</Type/FontDescriptor/FontName/Pictures${k + 1}/Flags 4/ItalicAngle 0/StemV 80/Ascent 800/Descent -200/CapHeight 800/FontBBox")
+        push_box(mut body, all)
+        body.push_str(">>")
+        w.file.object(about, body)
+        body.clear()
+        body.push_str("<</Type/Font/Subtype/Type3/FontMatrix[.001 0 0 .001 0 0]/FontBBox")
+        push_box(mut body, all)
+        body.push_str("/FirstChar 0/LastChar ${codes.len() - 1}/Widths[")
+        for code in codes { body.push_i64(code.width); body.push_byte(' ') }
+        body.push_str("]/Encoding<</Type/Encoding/Differences[0")
+        for i in 0..codes.len() { body.push_str("/g${i}") }
+        body.push_str("]>>/CharProcs<<")
+        body.push_bytes(shapes)
+        body.push_str(">>")
+        push_resources(mut body, uses)
+        body.push_str("/ToUnicode ")
+        push_ref(mut body, map)
+        body.push_str("/FontDescriptor ")
+        push_ref(mut body, about)
+        body.push_str(">>")
+        w.file.object(w.fonts[at].picture_fonts[k], body)
+    }
+}

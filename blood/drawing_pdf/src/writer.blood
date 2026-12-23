@@ -1,0 +1,268 @@
+namespace drawing_pdf
+
+/// Groups inside of groups. Deeper ones aren't drawn.
+const DEEPEST_GROUP: u64 = 64
+
+/// Pictures with more pixels for an inch than this are reduced.
+const PICTURE_DPI: f64 = 220.0
+
+/// Shadows are blurry, so they need few pixels.
+const SHADOW_DPI: f64 = 110.0
+
+const LARGEST_SHADOW: u64 = 1600
+
+const LONGEST_ADDRESS: u64 = 2048
+
+/// Acrobat's limit for the side of a page.
+const LARGEST_PAGE: f64 = 14400.0
+
+struct Writer {
+    file: File = File.new()
+    page_ids: Vec<u64> = []
+    /// Pages by name, counted from zero.
+    names: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    pictures: Vec<UsedPicture> = []
+    /// Places in `pictures`, by the number of a picture and by what's in it.
+    picture_places: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
+    same_pictures: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new<Vec<u8>, u64>()
+    /// Objects of shadows by what's in them.
+    shadows: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new<Vec<u8>, u64>()
+    fonts: Vec<UsedFont> = []
+    font_places: std.BTreeMap<(u64, u64, u64), u64> = std.BTreeMap.new<(u64, u64, u64), u64>()
+    /// The links of the page that's being written.
+    links: Vec<(Bounds, str)> = []
+}
+
+fn page_side(v: f64) -> f64 { if drawing.is_finite(v) { std.f64.clamp(v, 1.0, LARGEST_PAGE) } else { 1.0 } }
+
+fn write_page<F: Fonts, S: Shadows>(
+    mut w: Writer, page: drawing.Page, at: u64, tree: u64, pages: [drawing.LaidOutPage], pictures: drawing.Pictures, fonts: F, mut shadows: S
+) {
+    let (width, height) = (page_side(page.width), page_side(page.height))
+    // From here on y goes up.
+    let base = drawing.Transform { sy: -1.0, ty: height }
+    let c = Canvas.new(Bounds { right: width, high: height })
+    let back = page.background
+    if back.a > 0 && back != drawing.WHITE && drawing.Rect.new(0.0, 0.0, width, height).to_path() is .Some(whole) {
+        fill_path(mut w, mut c, whole, .Solid(back), false, base, pictures)
+    }
+    write_ops(mut w, mut c, page.ops, base, 0, pictures, fonts, mut shadows)
+    c.leave()
+    let contents = w.file.new_id()
+    w.file.stream(contents, "", c.out)
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Page/Parent ")
+    push_ref(mut body, tree)
+    body.push_str("/MediaBox")
+    push_box(mut body, Bounds { right: width, high: height })
+    body.push_str("/Contents ")
+    push_ref(mut body, contents)
+    push_resources(mut body, c.uses)
+    // Colors blend as on a screen, also when somebody prints the page.
+    body.push_str("/Group<</S/Transparency/CS/DeviceRGB/I true>>")
+    let links = std.mem.take(mut w.links)
+    if !links.is_empty() {
+        body.push_str("/Annots[")
+        for link in links { push_ref(mut body, w.annotation(link.0, link.1, pages)); body.push_byte(' ') }
+        body.push_byte(']')
+    }
+    body.push_str(">>")
+    w.file.object(w.page_ids[at], body)
+}
+
+fn Writer.annotation(mut w: Writer, area: Bounds, url: str, pages: [drawing.LaidOutPage]) -> u64 {
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Annot/Subtype/Link/F 4/Border[0 0 0]/Rect")
+    push_box(mut body, area)
+    if url.starts_with("#") {
+        let at = w.names.get_cloned(url[1..url.len()].clone()) ?? 0
+        body.push_str("/Dest[")
+        push_ref(mut body, w.page_ids[at])
+        body.push_str("/XYZ 0 ")
+        push_number(mut body, page_side(pages[at].page.height), 4)
+        body.push_str(" 0]")
+    } else {
+        body.push_str("/A<</S/URI/URI")
+        push_address(mut body, url)
+        body.push_str(">>")
+    }
+    body.push_str(">>")
+    let id = w.file.new_id()
+    w.file.object(id, body)
+    id
+}
+
+/// Writes an address, which can have only ASCII here. All else is written as `%XX`, as a browser does it.
+fn push_address(mut out: std.bytes.Bytes, url: str) {
+    let plain = std.bytes.Bytes.new()
+    let bytes: [u8] = url
+    for c in bytes {
+        if c > ' ' && c < 0x7f { plain.push_byte(c); continue }
+        plain.push_byte('%')
+        plain.push_hex(c.to_u64(), 2, .Upper)
+    }
+    push_string(mut out, plain)
+}
+
+/// Whether a link can go to `url`: a web address, or a page that's in the file.
+fn Writer.is_target(w: Writer, url: str) -> bool {
+    if url.len() > LONGEST_ADDRESS { return false }
+    for c in url.chars() {
+        if c < ' ' || (c >= 0x7f && c < 0xa0) { return false }
+    }
+    if url.starts_with("#") { return w.names.contains(url[1..url.len()].clone()) }
+    has_scheme(url, "http://") || has_scheme(url, "https://") || has_scheme(url, "mailto:")
+}
+
+fn has_scheme(url: str, scheme: str) -> bool {
+    let a: [u8] = url
+    let b: [u8] = scheme
+    if a.len < b.len { return false }
+    for i in 0..b.len {
+        let c = a[i]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != b[i] { return false }
+    }
+    true
+}
+
+fn is_plain(t: drawing.Transform) -> bool {
+    drawing.is_finite(t.sx + t.ky + t.kx + t.sy) && drawing.is_finite(t.tx + t.ty) && t.inverse().is_some()
+}
+
+/// `t` maps the current space to that of the stream.
+fn write_ops<F: Fonts, S: Shadows>(
+    mut w: Writer, mut c: Canvas, ops: [drawing.Op], t: drawing.Transform, depth: u64, pictures: drawing.Pictures, fonts: F, mut shadows: S
+) {
+    for op in ops {
+        match op {
+            .Path(one) => {
+                if one.fill is .Some(fill) { fill_path(mut w, mut c, one.path, fill, one.even_odd, t, pictures) }
+                if one.stroke is .Some(stroke) { stroke_path(mut w, mut c, one.path, stroke, t) }
+            }
+            .Glyphs(run) => write_run(mut w, mut c, run, t, fonts)
+            .Picture(one) => write_picture(mut w, mut c, one, t, pictures)
+            .Group(group) => write_group(mut w, mut c, group, t, depth, pictures, fonts, mut shadows)
+            .Shadow(shadow) => write_shadow(mut w, mut c, shadow, t, mut shadows)
+            .Link(link) => {
+                if !w.is_target(link.url) || link.rect.to_path().is_none() { continue }
+                let area = Bounds.of_rect(link.rect).moved(t)
+                if drawing.is_finite(area.left + area.right + area.low + area.high) { w.links.push((area, link.url.clone())) }
+            }
+        }
+    }
+}
+
+fn write_group<F: Fonts, S: Shadows>(
+    mut w: Writer, mut c: Canvas, group: drawing.GroupOp, t: drawing.Transform, depth: u64, pictures: drawing.Pictures, fonts: F, mut shadows: S
+) {
+    let inner = group.transform.then(t)
+    if depth >= DEEPEST_GROUP || !is_plain(inner) { return }
+    let clipped = group.clip.is_some()
+    if group.clip is .Some(clip) {
+        // A clip without an area hides everything.
+        let .Some(area) = path_bounds(clip) else { return }
+        if area.is_empty() { return }
+        c.clip(clip, area, inner)
+    }
+    let opacity = thousandths(group.opacity)
+    if opacity == 1000 {
+        write_ops(mut w, mut c, group.ops, inner, depth + 1, pictures, fonts, mut shadows)
+    } else {
+        // As one picture, so that what overlaps in the group doesn't show through.
+        let own = Canvas.new(c.visible)
+        write_ops(mut w, mut own, group.ops, inner, depth + 1, pictures, fonts, mut shadows)
+        own.leave()
+        let covered = own.covered
+        if opacity > 0 && !covered.is_empty() {
+            let entries = std.bytes.Bytes.new()
+            entries.push_str("/Type/XObject/Subtype/Form/Group<</S/Transparency/CS/DeviceRGB/I true>>/BBox")
+            push_box(mut entries, Bounds { left: covered.left - 1.0, low: covered.low - 1.0, right: covered.right + 1.0, high: covered.high + 1.0 })
+            push_resources(mut entries, own.uses)
+            let id = w.file.shared_stream(entries, own.out)
+            c.leave()
+            c.fill_opacity(mut w.file, opacity)
+            c.push_use(.Picture, id)
+            c.out.push_str("Do\n")
+            c.covered = c.covered.with(covered)
+        }
+    }
+    if clipped { c.unclip() }
+}
+
+/// How much `t` enlarges, if it's the same in all directions.
+fn even_scale(t: drawing.Transform) -> Option<f64> {
+    let (a, b) = (std.f64.hypot(t.sx, t.ky), std.f64.hypot(t.kx, t.sy))
+    let slant = std.f64.abs(t.sx * t.kx + t.ky * t.sy)
+    if std.f64.abs(a - b) <= a * 1e-6 && slant <= a * b * 1e-6 { .Some(a) } else { .None }
+}
+
+fn mean_scale(t: drawing.Transform) -> f64 { std.f64.sqrt(std.f64.abs(t.sx * t.sy - t.kx * t.ky)) }
+
+/// How much `t` enlarges what goes along the x axis and along the y axis.
+fn side_scales(t: drawing.Transform) -> (f64, f64) { (std.f64.hypot(t.sx, t.ky), std.f64.hypot(t.kx, t.sy)) }
+
+fn stroke_path(mut w: Writer, mut c: Canvas, path: drawing.Path, stroke: drawing.Stroke, t: drawing.Transform) {
+    if stroke.color.a == 0 || !drawing.is_finite(stroke.width) || stroke.width < 0.0 || path.is_empty() { return }
+    // Lines keep the shape of the pen, so they can be moved in advance only if that stays round.
+    let (moved, scale, space): (drawing.Path, f64, drawing.Transform) = if even_scale(t) is .Some(scale) { (path.transformed(t), scale, drawing.Transform.identity()) } else { (path.clone(), 1.0, t) }
+    let .Some(area) = path_bounds(moved) else { return }
+    c.place(space)
+    c.stroke_opacity(mut w.file, alpha_thousandths(stroke.color))
+    c.pen(stroke, scale, path_length(path))
+    push_path(mut c.out, moved, if scale == 1.0 && space != drawing.Transform.identity() { decimals_for(mean_scale(t)) } else { 3 })
+    c.out.push_str("S\n")
+    // Miters reach out up to twice the width.
+    let margin = stroke.width * scale * 2.0 + 0.5
+    c.cover(Bounds { left: area.left - margin, low: area.low - margin, right: area.right + margin, high: area.high + margin }, space)
+}
+
+fn write_picture(mut w: Writer, mut c: Canvas, op: drawing.PictureOp, t: drawing.Transform, pictures: drawing.Pictures) {
+    let crop = op.crop ?? drawing.Rect.new(0.0, 0.0, 1.0, 1.0)
+    let (width, height) = (op.rect.w / crop.w, op.rect.h / crop.h)
+    let whole = drawing.Rect.new(op.rect.x - crop.x * width, op.rect.y - crop.y * height, width, height)
+    let opacity = thousandths(op.opacity)
+    let .Some(window) = op.rect.to_path() else { return }
+    if opacity == 0 || whole.to_path().is_none() { return }
+    let .Some(id) = w.use_picture(op.picture, (width, height), t, pictures) else { return }
+    let cropped = crop != drawing.Rect.new(0.0, 0.0, 1.0, 1.0)
+    if cropped { c.clip(window, Bounds.of_rect(op.rect), t) }
+    c.draw_image(mut w.file, id, whole, opacity, t)
+    if cropped { c.unclip() }
+}
+
+/// Draws a picture in `rect` of the space `t`.
+fn Canvas.draw_image(mut c: Canvas, mut f: File, id: u64, rect: drawing.Rect, opacity: u64, t: drawing.Transform) {
+    c.fill_opacity(mut f, opacity)
+    c.leave()
+    c.out.push_str("q ")
+    // A picture is a square with sides of 1, and its first row is at the top.
+    push_matrix(mut c.out, drawing.Transform { sx: rect.w, sy: 0.0 - rect.h, tx: rect.x, ty: rect.y + rect.h }.then(t))
+    c.out.push_str("cm ")
+    c.push_use(.Picture, id)
+    c.out.push_str("Do Q\n")
+    c.cover(Bounds.of_rect(rect), t)
+}
+
+fn write_shadow<S: Shadows>(mut w: Writer, mut c: Canvas, op: drawing.ShadowOp, t: drawing.Transform, mut shadows: S) {
+    if op.color.a == 0 { return }
+    let sides = side_scales(t)
+    let scale = SHADOW_DPI / 72.0 * std.f64.max(sides.0, sides.1)
+    if !drawing.is_finite(scale) || scale <= 0.0 { return }
+    let .Some(drawn) = shadows.shadow(op, scale, LARGEST_SHADOW) else { return }
+    if drawn.area.to_path().is_none() || !is_picture(drawn.picture) { return }
+    // The picture is one color that is more or less opaque. That's exact, and small.
+    let rgba = drawn.picture.rgba.clone()
+    for i in 0..rgba.len() / 4 {
+        rgba[i * 4] = op.color.r
+        rgba[i * 4 + 1] = op.color.g
+        rgba[i * 4 + 2] = op.color.b
+    }
+    let picture = drawing.Picture { width: drawn.picture.width, height: drawn.picture.height, rgba }
+    let key = picture_key(picture)
+    let id = w.shadows.get_cloned(key) ?? w.file.new_id()
+    if w.shadows.get_cloned(key).is_none() {
+        write_exact(mut w.file, id, picture)
+        w.shadows.insert(move key, id)
+    }
+    c.draw_image(mut w.file, id, drawn.area, 1000, t)
+}

@@ -1,0 +1,290 @@
+namespace drawing_pdf
+
+/// How far the top of an upright letter goes to the right in slanted text, as a part of its height.
+const FAKE_ITALIC_SKEW: f64 = 0.21
+
+/// A glyph can stand for different texts, such as a space and a no-break space. Each gets its own number in the font, up
+/// to this many.
+const MOST_MEANINGS: u64 = 32
+
+/// Numbers in a font have two bytes.
+const MOST_CODES: u64 = 65000
+
+/// The longest text in bytes of one glyph in the table of a font. Longer text is written next to the glyphs.
+const LONGEST_MEANING: u64 = 120
+
+/// A number in the font of the PDF.
+struct Code {
+    glyph: u32
+    /// What to copy for it. Empty for the second glyph of a letter with a mark.
+    text: str
+    /// In thousandths of the font size.
+    width: i64
+    /// The largest size at which a glyph that's a picture was drawn, in points.
+    largest: f64 = 0.0
+}
+
+struct Codes {
+    list: Vec<Code> = []
+    places: std.BTreeMap<(u32, str), u64> = std.BTreeMap.new<(u32, str), u64>()
+    /// How many texts a glyph has, and its first place.
+    meanings: std.BTreeMap<u32, (u64, u64)> = std.BTreeMap.new<u32, (u64, u64)>()
+}
+
+struct UsedFont {
+    face: drawing.FaceId
+    info: Face
+    /// 0 until a glyph that's a shape is used.
+    id: u64 = 0
+    codes: Codes = Codes {}
+    /// Glyphs that are pictures. They go into fonts of their own, with 256 in each.
+    pictures: Codes = Codes {}
+    picture_fonts: Vec<u64> = []
+    /// Which glyphs are pictures, as far as known.
+    known: std.BTreeMap<u32, bool> = std.BTreeMap.new<u32, bool>()
+}
+
+/// The place of a glyph with this text, and whether the font has the text for it. Nothing if the font is full.
+fn Codes.place(mut c: Codes, glyph: u32, text: str, width: i64) -> Option<(u64, bool)> {
+    let key = (glyph, text.clone())
+    if c.places.get_cloned(key) is .Some(at) { return .Some((at, true)) }
+    let known = c.meanings.get_cloned(glyph) ?? (0, c.list.len())
+    if known.0 >= MOST_MEANINGS { return .Some((known.1, false)) }
+    if c.list.len() >= MOST_CODES { return .None }
+    let at = c.list.len()
+    c.list.push(Code { glyph, text: text.clone(), width })
+    c.places.insert(key, at)
+    c.meanings.insert(glyph, (known.0 + 1, known.1))
+    .Some((at, true))
+}
+
+/// The font of a face, by its place in `Writer.fonts`.
+fn Writer.use_font(mut w: Writer, face: drawing.FaceId, info: Face) -> u64 {
+    // A font that differs from its file belongs to one face.
+    let key = (info.file, info.index, if info.varied { face.at + 1 } else { 0 })
+    if w.font_places.get_cloned(key) is .Some(at) { return at }
+    let at = w.fonts.len()
+    w.fonts.push(UsedFont { face, info })
+    // The first one is for glyphs that a font doesn't have.
+    let _ = w.fonts[at].codes.place(0, "", 0)
+    w.font_places.insert(key, at)
+    at
+}
+
+fn thousandths_of_em(value: f64, units_per_em: f64) -> i64 {
+    let width = value * 1000.0 / units_per_em
+    if drawing.is_finite(width) { std.f64.round(std.f64.clamp(width, -30000.0, 30000.0)).to_i64() } else { 0 }
+}
+
+/// A glyph of a run that can be drawn.
+struct Placed { font: u64, size: f64, code: u64, bytes: u64, width: i64, x: f64, y: f64, picture: bool, cluster: u64 }
+
+fn write_run<F: Fonts>(mut w: Writer, mut c: Canvas, run: drawing.GlyphRun, t: drawing.Transform, fonts: F) {
+    let .Some(info) = fonts.face(run.face) else { return }
+    if run.glyphs.is_empty() || !(run.size > 0.0) || run.color.a == 0 { return }
+    if !drawing.is_finite(run.x + run.y + run.size) || !(info.units_per_em > 0.0) || !(info.x_scale > 0.0) { return }
+    if !drawing.is_finite(info.units_per_em + info.x_scale) { return }
+    // Leader dots have no text of their own, so they stay out of copied text.
+    if run.text.is_empty() { draw_shapes(mut w, mut c, run, run.glyphs, info, t, fonts); return }
+    let at = w.use_font(run.face, info)
+    let scale = mean_scale(t)
+    let ends = text_ends(run)
+    let placed: Vec<Placed> = []
+    let shapes: Vec<drawing.Glyph> = []
+    let clusters: Vec<ClusterText> = []
+    let last = std.u64.MAX
+    for i in 0..run.glyphs.len() {
+        let glyph = run.glyphs[i]
+        if !drawing.is_finite(glyph.x + glyph.y) { continue }
+        let first = clusters.is_empty() || glyph.text != last
+        last = glyph.text
+        if first { clusters.push(ClusterText { text: clean_text(run.text, glyph.text, ends[i]) }) }
+        let cluster = clusters.len() - 1
+        clusters[cluster].glyphs += 1
+        let meaning = if first && clusters[cluster].text.len() <= LONGEST_MEANING { clusters[cluster].text.clone() } else { "" }
+        let picture = is_picture_glyph(mut w.fonts[at], glyph.id, fonts)
+        let place: Option<(u64, bool)> = if picture {
+            let width = thousandths_of_em(fonts.advance(run.face, glyph.id), info.units_per_em)
+            w.fonts[at].pictures.place(glyph.id, meaning, width)
+        } else if w.fonts[at].codes.places.get_cloned((glyph.id, meaning.clone())) is .Some(known) {
+            .Some((known, true))
+        } else {
+            w.fonts[at].codes.place(glyph.id, meaning, thousandths_of_em(fonts.advance(run.face, glyph.id), info.units_per_em))
+        }
+        let .Some(place) = place else { shapes.push(glyph); continue }
+        if !place.1 || meaning.len() < clusters[cluster].text.len() && first { clusters[cluster].spelled = true }
+        let (font, code, bytes, width): (u64, u64, u64, i64) = if picture {
+            let largest = std.f64.max(w.fonts[at].pictures.list[place.0].largest, run.size * scale)
+            w.fonts[at].pictures.list[place.0].largest = largest
+            while w.fonts[at].picture_fonts.len() <= place.0 / 256 { w.fonts[at].picture_fonts.push(w.file.new_id()) }
+            (w.fonts[at].picture_fonts[place.0 / 256], place.0 % 256, 1, w.fonts[at].pictures.list[place.0].width)
+        } else {
+            if w.fonts[at].id == 0 { w.fonts[at].id = w.file.new_id() }
+            (w.fonts[at].id, place.0, 2, w.fonts[at].codes.list[place.0].width)
+        }
+        placed.push(Placed { font, size: run.size * scale, code, bytes, width, x: glyph.x, y: glyph.y, picture, cluster })
+    }
+    if !placed.is_empty() { c.write_text(mut w.file, run, info, t, placed, clusters) }
+    if !shapes.is_empty() { draw_shapes(mut w, mut c, run, shapes, info, t, fonts) }
+}
+
+struct ClusterText { text: str, glyphs: u64 = 0, spelled: bool = false }
+
+fn is_picture_glyph<F: Fonts>(mut font: UsedFont, glyph: u32, fonts: F) -> bool {
+    if font.known.get_cloned(glyph) is .Some(known) { return known }
+    let found = if fonts.picture(font.face, glyph) is .Some(one) { is_picture(one.picture) && one.rect.to_path().is_some() } else { false }
+    font.known.insert(glyph, found)
+    found
+}
+
+/// Where the text of each glyph ends. It goes on to where that of the next letter starts.
+fn text_ends(run: drawing.GlyphRun) -> Vec<u64> {
+    let starts = [g.text for g in run.glyphs]
+    starts.sort_unstable()
+    starts.dedup()
+    let out: Vec<u64> = Vec.with_capacity(run.glyphs.len())
+    for g in run.glyphs {
+        let at = starts.binary_search(g.text) catch { std.NotFound { .. } => starts.len() }
+        out.push(starts.get_cloned(at + 1) ?? run.text.len())
+    }
+    out
+}
+
+/// The text in a range, without characters that say nothing. Empty if there's no such range.
+fn clean_text(text: str, from: u64, to: u64) -> str {
+    if from >= to || to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) { return "" }
+    let out = std.bytes.Bytes.new()
+    for c in text[from..to].chars() {
+        if c != 0 && c != 0xfeff && c != 0xfffe && c != 0xffff { out.push_scalar(c) }
+    }
+    out.into_str_lossy()
+}
+
+/// Writes glyphs as text. One `TJ` has all that share a font and a line.
+fn Canvas.write_text(
+    mut c: Canvas, mut f: File, run: drawing.GlyphRun, info: Face, t: drawing.Transform, placed: Vec<Placed>, clusters: Vec<ClusterText>
+) {
+    let scale = mean_scale(t)
+    if !(scale > 0.0) || !drawing.is_finite(scale) { return }
+    c.leave()
+    c.fill_color(mut f, run.color)
+    if info.fake_bold {
+        c.stroke_opacity(mut f, alpha_thousandths(run.color))
+        c.pen(drawing.Stroke { color: run.color, width: run.size / 32.0 }, scale, 0.0)
+    }
+    if c.state.outlined_text != .Some(info.fake_bold) {
+        c.out.push_str(if info.fake_bold { "2 Tr\n" } else { "0 Tr\n" })
+        c.state.outlined_text = .Some(info.fake_bold)
+    }
+    c.out.push_str("BT\n")
+    let started = false
+    let i: u64 = 0
+    let open: Option<u64> = .None
+    while i < placed.len() {
+        // A stretch in one font on one line. Texts that are spelled out are closed before the next one.
+        let first = placed[i]
+        if c.state.font != first.font || c.state.font_size != first.size {
+            c.push_use(.Font, first.font)
+            push_factor(mut c.out, first.size)
+            c.out.push_str(" Tf\n")
+            c.state.font = first.font
+            c.state.font_size = first.size
+        }
+        let skew = if info.fake_italic && !first.picture { FAKE_ITALIC_SKEW } else { 0.0 }
+        // Pictures keep their shape.
+        let stretch = if first.picture { 1.0 } else { info.x_scale }
+        let place = drawing.Transform { sx: stretch, kx: skew, sy: -1.0, tx: run.x + first.x, ty: run.y + first.y }.then(t)
+        let turn = drawing.Transform { sx: place.sx / scale, ky: place.ky / scale, kx: place.kx / scale, sy: place.sy / scale }
+        if started || !is_almost_identity(turn) {
+            for part in [turn.sx, turn.ky, turn.kx, turn.sy] { push_number(mut c.out, part, 6); c.out.push_byte(' ') }
+            push_points(mut c.out, [drawing.Point.at(place.tx, place.ty)], 3)
+            c.out.push_str("Tm\n")
+        } else {
+            push_points(mut c.out, [drawing.Point.at(place.tx, place.ty)], 3)
+            c.out.push_str("Td\n")
+        }
+        started = true
+        // In thousandths of the font size. Viewers move by the widths in the font, and the rest is written.
+        let unit = 1000.0 / (run.size * stretch)
+        let decimals: u64 = if first.size > 50.0 { 1 } else { 0 }
+        let pen: f64 = 0.0
+        let (in_list, in_text) = (false, false)
+        while i < placed.len() {
+            let one = placed[i]
+            if one.font != first.font || one.y != first.y { break }
+            let spelled = clusters[one.cluster].spelled || clusters[one.cluster].glyphs > 1
+            let starts = spelled && open != .Some(one.cluster)
+            if starts || (open.is_some() && !spelled) {
+                if in_text { c.out.push_byte('>'); in_text = false }
+                if in_list { c.out.push_str("]TJ\n"); in_list = false }
+                if open.is_some() { c.out.push_str("EMC\n"); open = .None }
+                if starts {
+                    c.out.push_str("/Span<</ActualText")
+                    push_actual_text(mut c.out, clusters[one.cluster].text)
+                    c.out.push_str(">>BDC\n")
+                    open = .Some(one.cluster)
+                }
+            }
+            if !in_list { c.out.push_byte('['); in_list = true }
+            let gap = round_to((one.x - first.x) * unit - pen, decimals)
+            if gap != 0.0 && drawing.is_finite(gap) {
+                if in_text { c.out.push_byte('>'); in_text = false }
+                push_number(mut c.out, 0.0 - gap, decimals)
+                pen += gap
+            }
+            if !in_text { c.out.push_byte('<'); in_text = true }
+            c.out.push_hex(one.code, one.bytes * 2, .Upper)
+            pen += one.width.to_f64()
+            i += 1
+        }
+        if in_text { c.out.push_byte('>') }
+        if in_list { c.out.push_str("]TJ\n") }
+    }
+    if open.is_some() { c.out.push_str("EMC\n") }
+    c.out.push_str("ET\n")
+    // Letters can reach out far, and it's enough to know about where they are.
+    let (left, right, top, low) = (placed[0].x, placed[0].x, placed[0].y, placed[0].y)
+    for one in placed {
+        left = std.f64.min(left, one.x)
+        right = std.f64.max(right, one.x + one.width.to_f64() / 1000.0 * run.size)
+        top = std.f64.min(top, one.y)
+        low = std.f64.max(low, one.y)
+    }
+    let room = run.size * 2.0
+    c.cover(Bounds { left: run.x + left - room, low: run.y + top - room, right: run.x + right + room, high: run.y + low + room }, t)
+}
+
+fn push_actual_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("<FEFF")
+    push_utf16(mut out, text)
+    out.push_byte('>')
+}
+
+fn is_almost_identity(t: drawing.Transform) -> bool {
+    std.f64.abs(t.sx - 1.0) + std.f64.abs(t.sy - 1.0) + std.f64.abs(t.kx) + std.f64.abs(t.ky) < 1e-6
+}
+
+/// Draws glyphs as shapes that can't be selected.
+fn draw_shapes<F: Fonts>(
+    mut w: Writer, mut c: Canvas, run: drawing.GlyphRun, glyphs: Vec<drawing.Glyph>, info: Face, t: drawing.Transform, fonts: F
+) {
+    let all = drawing.Path {}
+    let size = run.size / info.units_per_em
+    let last: Option<(u32, drawing.Path)> = .None
+    for glyph in glyphs {
+        if !drawing.is_finite(glyph.x + glyph.y) { continue }
+        let same = if last is .Some(known) { known.0 == glyph.id } else { false }
+        if !same { last = .Some((glyph.id, fonts.outline(run.face, glyph.id) ?? drawing.Path {})) }
+        let .Some(shape) = last else { continue }
+        let skew = if info.fake_italic { FAKE_ITALIC_SKEW } else { 0.0 }
+        let place = drawing.Transform { sx: size * info.x_scale, kx: size * skew, sy: 0.0 - size, tx: run.x + glyph.x, ty: run.y + glyph.y }
+        for s in shape.1.transformed(place).segments { all.segments.push(s) }
+    }
+    let moved = all.transformed(t)
+    let .Some(area) = path_bounds(moved) else { return }
+    c.leave()
+    if !c.fill_color(mut w.file, run.color) { return }
+    c.paint(moved, false)
+    c.cover(area, drawing.Transform.identity())
+    if info.fake_bold { stroke_path(mut w, mut c, all, drawing.Stroke { color: run.color, width: run.size / 32.0 }, t) }
+}

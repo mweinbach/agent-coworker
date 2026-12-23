@@ -1,0 +1,100 @@
+namespace drawing_pdf
+
+/// A JPEG that a PDF can hold.
+struct CleanJpeg {
+    bytes: Vec<u8>
+    /// 1 for gray, 3 for color and 4 for the four inks of a printer.
+    parts: u64
+    /// Whether 0 is full ink. Programs from Adobe write it like that.
+    inverted: bool
+    width: u64
+    height: u64
+}
+
+/// The bytes of a JPEG without what a PDF doesn't need, such as where a photo was taken. Nothing if a viewer could show
+/// it in another way than its decoded pixels, or if it's damaged.
+fn clean_jpeg(bytes: [u8], width: u64, height: u64) -> Option<CleanJpeg> {
+    if bytes.len < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    out.push_byte(0xff)
+    out.push_byte(0xd8)
+    let (at, parts, scans): (u64, u64, u64) = (2, 0, 0)
+    let (adobe, plain_ids) = (false, true)
+    loop {
+        if at + 2 > bytes.len || bytes[at] != 0xff { return .None }
+        let marker = bytes[at + 1]
+        if marker == 0xff { at += 1; continue }
+        if marker == 0xd9 { break }
+        // Everything else has a length. The markers without one have no place here.
+        if at + 4 > bytes.len || marker < 0xc0 || (marker >= 0xd0 && marker <= 0xd8) { return .None }
+        let size = (bytes[at + 2].to_u64() << 8) | bytes[at + 3].to_u64()
+        if size < 2 || at + 2 + size > bytes.len { return .None }
+        let body = bytes[at + 4..at + 2 + size]
+        let keep = false
+        if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+            if parts != 0 || body.len < 6 || body[0] != 8 { return .None }
+            if (body[1].to_u64() << 8 | body[2].to_u64()) != height || (body[3].to_u64() << 8 | body[4].to_u64()) != width { return .None }
+            parts = body[5].to_u64()
+            if (parts != 1 && parts != 3 && parts != 4) || body.len != 6 + parts * 3 { return .None }
+            for i in 0..parts { plain_ids = plain_ids && body[6 + i * 3] == (i + 1).to_u8() }
+            keep = true
+        } else if marker == 0xc4 || marker == 0xdb || marker == 0xdd {
+            keep = true
+        } else if marker == 0xda {
+            if parts == 0 { return .None }
+            keep = true
+            scans += 1
+        } else if marker == 0xee && body.len >= 12 && starts_with(body, "Adobe") {
+            adobe = true
+            keep = true
+        } else if marker == 0xe1 && is_turned(body) {
+            return .None
+        } else if marker < 0xe0 {
+            // Ways to compress that a PDF can't have.
+            return .None
+        }
+        let end = at + 2 + size
+        if marker == 0xda {
+            // The picture itself goes on until the next marker that isn't part of it.
+            while end + 1 < bytes.len && !(bytes[end] == 0xff && bytes[end + 1] != 0 && !(bytes[end + 1] >= 0xd0 && bytes[end + 1] <= 0xd7)) { end += 1 }
+            if end + 1 >= bytes.len { return .None }
+        }
+        if keep { out.push_bytes(bytes[at..end]) }
+        at = end
+    }
+    if parts == 0 || scans == 0 { return .None }
+    // Without a word from Adobe, some take other names for red, green and blue.
+    if parts == 3 && !adobe && !plain_ids { return .None }
+    out.push_byte(0xff)
+    out.push_byte(0xd9)
+    .Some(CleanJpeg { bytes: out.into_vec(), parts, inverted: parts == 4 && adobe, width, height })
+}
+
+fn starts_with(bytes: [u8], what: str) -> bool {
+    let with: [u8] = what
+    if bytes.len < with.len { return false }
+    for i in 0..with.len { if bytes[i] != with[i] { return false } }
+    true
+}
+
+/// Whether the camera notes say to turn the picture. A PDF viewer doesn't read them.
+fn is_turned(body: [u8]) -> bool {
+    if !starts_with(body, "Exif") || body.len < 14 { return false }
+    let notes = body[6..body.len]
+    let little = notes[0] == 'I'
+    let start = exif_number(notes, 4, 4, little)
+    if start + 2 > notes.len { return false }
+    for i in 0..exif_number(notes, start, 2, little) {
+        let at = start + 2 + i * 12
+        if at + 12 > notes.len { return false }
+        if exif_number(notes, at, 2, little) == 0x112 { return exif_number(notes, at + 8, 2, little) != 1 }
+    }
+    false
+}
+
+fn exif_number(notes: [u8], at: u64, count: u64, little: bool) -> u64 {
+    let value: u64 = 0
+    if at + count > notes.len { return 0 }
+    for i in 0..count { value = (value << 8) | notes[if little { at + count - 1 - i } else { at + i }].to_u64() }
+    value
+}

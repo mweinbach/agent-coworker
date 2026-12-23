@@ -1,0 +1,169 @@
+namespace drawing_pdf
+
+/// Objects without a stream that go into one compressed stream.
+const OBJECTS_TOGETHER: u64 = 200
+
+const COMPRESSION: u8 = 6
+
+@derive(Copy)
+enum Place { Missing, At(u64), Within { stream: u64, index: u64 } }
+
+/// Where an object without a stream is in `File.small`.
+@derive(Copy)
+struct SmallObject { id: u64, from: u64, to: u64 }
+
+/// The PDF as it's written. An object gets its number first, so others can point to it before it's there.
+///
+/// Streams go out at once. All other objects wait for the end, as they are packed into compressed streams.
+struct File {
+    out: std.bytes.Bytes
+    places: Vec<Place>
+    small: std.bytes.Bytes = std.bytes.Bytes.new()
+    small_objects: Vec<SmallObject> = []
+    /// What was written with `shared` or `shared_stream`. The keys come from files, so this is sorted.
+    known: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new<Vec<u8>, u64>()
+    scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+}
+
+fn File.new() -> File {
+    let out = std.bytes.Bytes.new()
+    // The second line has bytes above 127, so nobody takes the file for text.
+    out.push_str("%PDF-1.7\n%")
+    for c in [0xe2u8, 0xe3, 0xcf, 0xd3, 0x0a] { out.push_byte(c) }
+    File { out, places: [.Missing] }
+}
+
+fn File.new_id(mut f: File) -> u64 {
+    f.places.push(.Missing)
+    f.places.len() - 1
+}
+
+/// Adds an object that has no stream.
+fn File.object(mut f: File, id: u64, body: [u8]) {
+    let from = f.small.len()
+    f.small.push_bytes(body)
+    f.small_objects.push(SmallObject { id, from, to: f.small.len() })
+}
+
+/// The number of an object with this body. The same body is written once.
+fn File.shared(mut f: File, body: [u8]) -> u64 {
+    if f.known.get_cloned(body.to_vec()) is .Some(id) { return id }
+    let id = f.new_id()
+    f.object(id, body)
+    f.known.insert(body.to_vec(), id)
+    id
+}
+
+fn File.compress(mut f: File, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    std.compress.deflate.deflate_zlib_level_with_scratch_into(data, COMPRESSION, mut f.scratch, mut out)
+    out
+}
+
+/// Adds a stream and compresses it. `entries` is the rest of its dictionary.
+fn File.stream(mut f: File, id: u64, entries: [u8], data: [u8]) {
+    let packed = f.compress(data)
+    if packed.len() + 20 < data.len() {
+        f.stored_stream(id, entries, "/Filter/FlateDecode", packed)
+    } else {
+        f.stored_stream(id, entries, "", data)
+    }
+}
+
+/// Adds a stream as it is.
+fn File.stored_stream(mut f: File, id: u64, entries: [u8], filter: str, data: [u8]) {
+    f.places[id] = .At(f.out.len())
+    f.out.push_u64(id)
+    f.out.push_str(" 0 obj\n<<")
+    f.out.push_bytes(entries)
+    f.out.push_str(filter)
+    f.out.push_str("/Length ")
+    f.out.push_u64(data.len())
+    f.out.push_str(">>stream\n")
+    f.out.push_bytes(data)
+    f.out.push_str("\nendstream\nendobj\n")
+}
+
+/// The number of a stream with these contents. The same stream is written once.
+fn File.shared_stream(mut f: File, entries: [u8], data: [u8]) -> u64 {
+    let key = entries.to_vec()
+    key.push_str("stream")
+    for byte in std.hash.blake3(data) { key.push(byte) }
+    if f.known.get_cloned(key) is .Some(id) { return id }
+    let id = f.new_id()
+    f.stream(id, entries, data)
+    f.known.insert(move key, id)
+    id
+}
+
+/// Writes what is left and where everything is. `ids` are the two halves of the file's `/ID`.
+fn File.finish(move f: File, root: u64, info: Option<u64>, ids: (str, str)) -> Vec<u8> {
+    let at: u64 = 0
+    while at < f.small_objects.len() {
+        let end = std.num.min(at + OBJECTS_TOGETHER, f.small_objects.len())
+        f.pack_objects(at, end)
+        at = end
+    }
+    let id = f.new_id()
+    f.places[id] = .At(f.out.len())
+    let start = f.out.len()
+    let rows = std.bytes.Bytes.new()
+    let last: [u8; 7] = [0; 7]
+    for place in f.places {
+        let row: [u8; 7] = [0; 7]
+        match place {
+            .Missing => {}
+            .At(offset) => {
+                row[0] = 1
+                for i in 0..4 { row[4 - i] = ((offset >> (8 * i)) & 0xff).to_u8() }
+            }
+            .Within { stream, index } => {
+                row[0] = 2
+                for i in 0..4 { row[4 - i] = ((stream >> (8 * i)) & 0xff).to_u8() }
+                row[5] = (index >> 8).to_u8()
+                row[6] = (index & 0xff).to_u8()
+            }
+        }
+        // Each row as the difference from the one above it, which compresses well.
+        rows.push_byte(2)
+        for i in 0..7 { rows.push_byte(row[i].wrapping_sub(last[i])) }
+        last = row
+    }
+    let entries = std.bytes.Bytes.new()
+    entries.push_str("/Type/XRef/Size ")
+    entries.push_u64(f.places.len())
+    entries.push_str("/W[1 4 2]/Root ")
+    push_ref(mut entries, root)
+    if info is .Some(about) { entries.push_str("/Info "); push_ref(mut entries, about) }
+    entries.push_str("/ID[<${ids.0}><${ids.1}>]/DecodeParms<</Predictor 12/Columns 7>>")
+    let packed = f.compress(rows)
+    f.stored_stream(id, entries, "/Filter/FlateDecode", packed)
+    f.out.push_str("startxref\n")
+    f.out.push_u64(start)
+    f.out.push_str("\n%%EOF\n")
+    let File { out, .. } = move f
+    out.into_vec()
+}
+
+/// Puts the objects `from..to` without streams into one stream.
+fn File.pack_objects(mut f: File, from: u64, to: u64) {
+    let id = f.new_id()
+    let (head, bodies) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for i in from..to {
+        let one = f.small_objects[i]
+        head.push_u64(one.id)
+        head.push_byte(' ')
+        head.push_u64(bodies.len())
+        head.push_byte(' ')
+        bodies.push_bytes(f.small.view_range(one.from, one.to))
+        bodies.push_byte('\n')
+        f.places[one.id] = .Within { stream: id, index: i - from }
+    }
+    let entries = std.bytes.Bytes.new()
+    entries.push_str("/Type/ObjStm/N ")
+    entries.push_u64(to - from)
+    entries.push_str("/First ")
+    entries.push_u64(head.len())
+    head.push_bytes(bodies)
+    f.stream(id, entries, head)
+}

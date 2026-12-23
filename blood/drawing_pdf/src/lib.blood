@@ -1,5 +1,103 @@
 /// `drawing_pdf`: writes pages as a PDF.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Each picture is in the file once, as large as its largest use needs. Rust stores one for each size.
+/// - The original JPEG of a picture is kept, without its notes such as the place of a photo. A picture that is made smaller
+///   is a new JPEG if that takes less space. Rust always makes a new one.
+/// - A glyph can stand for several texts, so copied text is the text of the page. In Rust a glyph has one text, and all
+///   others that it stands for are copied as that one.
+/// - The glyphs of a font that can't be cut, or that isn't at the default of its axes, are made from their outlines and
+///   stay text. Rust draws them as shapes, which nobody can search or copy.
+/// - Glyphs that are pictures are text, too. They're neither slanted nor squeezed, as on the screen, but they fade with the
+///   color of their run.
+/// - Tiles that are too small to see become their mean color, and tiles of two colors become shapes without blurry edges.
+/// - A line with more than 20,000 dashes is drawn without them.
+/// - The size of a picture on the page is also right in groups that are turned and stretched.
+/// - Letters outside of ASCII in an address are written with `%`, as PDF demands.
+/// - A glyph number that no font can have is left out. Rust panics.
 namespace drawing_pdf
+
+pub struct Info { pub title: Option<str> = .None, pub author: Option<str> = .None }
+
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+/// How to draw with a face.
+@derive(Copy)
+pub struct Face {
+    /// Any number that stands for the file of the font. Faces with the same number and `index` are stored once.
+    pub file: u64
+    /// The font in its file.
+    pub index: u64 = 0
+    pub x_scale: f64 = 1.0
+    pub fake_bold: bool = false
+    pub fake_italic: bool = false
+    pub units_per_em: f64
+    /// Whether the outlines differ from those that the file has, as in a variable font that isn't at its default. The
+    /// font is made from [[Fonts.outline]] then.
+    pub varied: bool = false
+}
+
+/// A glyph that is a picture, such as an emoji.
+pub struct GlyphPicture {
+    pub picture: drawing.Picture
+    /// Where it goes at font size 1, from the start of the glyph on the baseline and with y down.
+    pub rect: drawing.Rect
+}
+
+/// The fonts that the glyphs of the pages belong to.
+pub trait Fonts {
+    /// Nothing for a face that doesn't exist. Its glyphs aren't drawn.
+    fn face(f: Self, id: drawing.FaceId) -> Option<Face>
+    /// The bytes of the font's file.
+    fn file(f: Self, id: drawing.FaceId) -> [u8]
+    /// In units of the font, with y up. Nothing for a glyph without a shape, such as a space.
+    fn outline(f: Self, id: drawing.FaceId, glyph: u32) -> Option<drawing.Path>
+    /// In units of the font.
+    fn advance(f: Self, id: drawing.FaceId, glyph: u32) -> f64
+    fn picture(f: Self, id: drawing.FaceId, glyph: u32) -> Option<GlyphPicture>
+}
+
+pub struct ShadowPicture {
+    /// What the picture covers, in the space of the step.
+    pub area: drawing.Rect
+    pub picture: drawing.Picture
+}
+
+/// Draws shadows, as PDF has no blur.
+pub trait Shadows {
+    /// `op` with its offset and blur, on nothing. `scale` is pixels for a point. No side has more than `max_side` pixels.
+    fn shadow(mut s: Self, op: drawing.ShadowOp, scale: f64, max_side: u64) -> Option<ShadowPicture>
+}
+
+/// Leaves out the shadows.
+@derive(Copy)
+pub struct NoShadows {}
+
+pub impl Shadows for NoShadows {
+    fn shadow(mut s: NoShadows, op: drawing.ShadowOp, scale: f64, max_side: u64) -> Option<ShadowPicture> { .None }
+}
+
+/// Writes the pages as one PDF. The same pages always give the same bytes.
+pub fn write<F: Fonts, S: Shadows>(
+    pages: [drawing.LaidOutPage], pictures: drawing.Pictures, fonts: F, mut shadows: S, info: Info
+) -> Vec<u8> fails { Error } {
+    if pages.is_empty() { fail Error { message: "There are no pages to write." } }
+    let w = Writer {}
+    for i in 0..pages.len {
+        if pages[i].page.name is .Some(name) && !w.names.contains(name) { w.names.insert(name.clone(), i) }
+    }
+    for i in 0..pages.len { w.page_ids.push(w.file.new_id()) }
+    let tree = w.file.new_id()
+    for i in 0..pages.len { write_page(mut w, pages[i].page, i, tree, pages, pictures, fonts, mut shadows) }
+    w.write_pictures(pictures)
+    write_fonts(mut w, fonts)
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Pages/Count ")
+    body.push_u64(pages.len)
+    body.push_str("/Kids[")
+    for id in w.page_ids { push_ref(mut body, id); body.push_byte(' ') }
+    body.push_str("]>>")
+    w.file.object(tree, body)
+    finish(move w, tree, info, pages.len)
+}

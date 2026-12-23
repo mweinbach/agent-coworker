@@ -1,0 +1,458 @@
+namespace drawing_pdf
+
+/// Fonts that are one file. Each letter is a triangle for the parts that don't read the file.
+struct TestFonts { bytes: Vec<u8> = [], varied: bool = false, pictures: bool = false, bold: bool = false }
+
+pub impl Fonts for TestFonts {
+    fn face(f: TestFonts, id: drawing.FaceId) -> Option<Face> {
+        if id.at > 1 { return .None }
+        .Some(Face { file: 1, units_per_em: 1000.0, varied: f.varied, fake_bold: f.bold, fake_italic: id.at == 1 })
+    }
+
+    fn file(f: TestFonts, id: drawing.FaceId) -> [u8] { f.bytes }
+
+    fn outline(f: TestFonts, id: drawing.FaceId, glyph: u32) -> Option<drawing.Path> { if glyph == 3 { .None } else { .Some(triangle(0.0, 0.0, 400.0)) } }
+
+    fn advance(f: TestFonts, id: drawing.FaceId, glyph: u32) -> f64 { 500.0 }
+
+    fn picture(f: TestFonts, id: drawing.FaceId, glyph: u32) -> Option<GlyphPicture> {
+        if !f.pictures || glyph < 1000 { return .None }
+        .Some(GlyphPicture { picture: plain_picture(4, 4, [200, (glyph % 256).to_u8(), 0, 255]), rect: drawing.Rect.new(0.0, -0.8, 1.0, 1.0) })
+    }
+}
+
+fn triangle(x: f64, y: f64, side: f64) -> drawing.Path {
+    let p = drawing.Path {}
+    p.move_to(x, y)
+    p.line_to(x + side, y)
+    p.quad_to(drawing.Point.at(x + side, y + side), drawing.Point.at(x, y + side))
+    p.close()
+    p
+}
+
+fn plain_picture(width: u64, height: u64, color: [u8; 4]) -> drawing.Picture {
+    let rgba: Vec<u8> = []
+    for _ in 0..width * height { for c in color { rgba.push(c) } }
+    drawing.Picture { width, height, rgba }
+}
+
+fn one_page(ops: Vec<drawing.Op>) -> Vec<drawing.LaidOutPage> {
+    [drawing.LaidOutPage { index: 0, label: "", page: drawing.Page { width: 200.0, height: 100.0, ops: ops.clone() } }]
+}
+
+fn write_ops_of(ops: Vec<drawing.Op>, fonts: TestFonts) -> Vec<u8> fails { Error } {
+    let pictures = drawing.Pictures.new()
+    let _ = pictures.add(drawing.StoredPicture { picture: plain_picture(3, 2, [10, 20, 30, 100]) })
+    let _ = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 9, height: 9, rgba: [1, 2] } })
+    write(one_page(ops), pictures, fonts, mut SampleShadows {}, Info {})?
+}
+
+fn letters(text: str, ids: Vec<u32>) -> drawing.GlyphRun {
+    let glyphs: Vec<drawing.Glyph> = []
+    let at: u64 = 0
+    for i in 0..ids.len() {
+        glyphs.push(drawing.Glyph { id: ids[i], x: i.to_f64() * 5.0, y: 0.0, advance: 5.0, text: at })
+        at = std.num.min(at + 1, text.len())
+        while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    }
+    drawing.GlyphRun { face: drawing.FaceId { at: 0 }, size: 10.0, color: drawing.BLACK, x: 10.0, y: 50.0, width: 50.0, glyphs, text: text.clone() }
+}
+
+fn first_text(b: [u8]) -> str fails { BadPdf } { let pdf = read_pdf(b)?; pdf.text(pdf.pages()[0]) }
+
+/// A TrueType font with a square, a glyph made of two others, one that holds itself, and one with a part that isn't there.
+fn tiny_font() -> Vec<u8> {
+    let square = std.bytes.Bytes.new()
+    for v in [1u16, 0, 0, 400, 400, 3, 0] { square.push_u16_be(v) }
+    for c in [1u8, 1, 1, 1] { square.push_byte(c) }
+    for v in [0u16, 400, 0, 0xfe70, 0, 0, 400, 0] { square.push_u16_be(v) }
+    let glyphs: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), square, made_of([1, 1]), made_of([4]), made_of([3]), made_of([99])]
+    let (glyf, loca, hmtx) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    loca.push_u16_be(0)
+    for g in glyphs {
+        glyf.push_bytes(g)
+        loca.push_u16_be((glyf.len() / 2).to_u16())
+        hmtx.push_u16_be(500)
+        hmtx.push_u16_be(0)
+    }
+    let (head, hhea, maxp) = (std.bytes.Bytes.zeroed(54), std.bytes.Bytes.zeroed(36), std.bytes.Bytes.zeroed(32))
+    head.put_u16_be(18, 1000)
+    hhea.put_u16_be(4, 800)
+    hhea.put_u16_be(34, 6)
+    maxp.put_u16_be(0, 1)
+    maxp.put_u16_be(4, 6)
+    let out = FontFile {}
+    out.add(TAG_GLYF, glyf)
+    out.add(TAG_HEAD, head)
+    out.add(TAG_HHEA, hhea)
+    out.add(TAG_HMTX, hmtx)
+    out.add(TAG_LOCA, loca)
+    out.add(TAG_MAXP, maxp)
+    out.finish()
+}
+
+fn made_of(parts: Vec<u16>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for v in [0xffffu16, 0, 0, 400, 400] { out.push_u16_be(v) }
+    for i in 0..parts.len() {
+        out.push_u16_be(if i + 1 < parts.len() { 0x22 } else { 2 })
+        out.push_u16_be(parts[i])
+        out.push_u16_be(0)
+    }
+    out
+}
+
+/// An OpenType font with a CFF table that has two subroutines.
+fn tiny_cff_font() -> Vec<u8> {
+    let table = std.bytes.Bytes.new()
+    for c in [1u8, 0, 4, 1] { table.push_byte(c) }
+    push_index(mut table, [std.bytes.of_str("Tiny")])
+    let top = std.bytes.Bytes.new()
+    // The places are filled in below, and every number has five bytes.
+    let start = table.len() + 2 + 1 + 8 + 17 + 2
+    let shared = std.bytes.Bytes.new()
+    push_index(mut shared, [[139 + 100, 5, 11]])
+    let shapes = std.bytes.Bytes.new()
+    // A line by the shared one (107 less than its number), and one by the font's own, which calls the shared one.
+    push_index(mut shapes, [[14], [139, 139, 21, 139, 32, 29, 14], [139, 139, 21, 139, 32, 10, 14]])
+    let private = std.bytes.Bytes.new()
+    private.push_byte(139 + 2)
+    private.push_byte(19)
+    push_index(mut private, [[32, 29, 11]])
+    push_dict_number(mut top, start + shared.len())
+    push_dict_key(mut top, 17)
+    push_dict_number(mut top, 2)
+    push_dict_number(mut top, start + shared.len() + shapes.len())
+    push_dict_key(mut top, 18)
+    push_index(mut table, [top.into_vec()])
+    push_index(mut table, [])
+    table.push_bytes(shared)
+    table.push_bytes(shapes)
+    table.push_bytes(private)
+    let out = FontFile {}
+    out.add(TAG_CFF, table)
+    out.finish()
+}
+
+test "a file needs pages" {
+    let error: Option<Error> = try { let _ = write([], drawing.Pictures.new(), TestFonts {}, mut NoShadows {}, Info {})?; .None } catch { e => .Some(e) }
+    assert error == .Some(Error { message: "There are no pages to write." })
+}
+
+test "numbers have no exponents and end" {
+    let show: [(f64, str); 10] = [(0.0, "0"), (-0.0001, "0"), (1.5, "1.5"), (-0.25, "-.25"), (1e300, "1000000000"), (std.f64.NAN, "0"), (std.f64.NEG_INFINITY, "0"), (12.3456, "12.346"), (0.9996, "1"), (3.05, "3.05")]
+    for one in show {
+        let out = std.bytes.Bytes.new()
+        push_number(mut out, one.0, 3)
+        assert out.into_str_lossy() == one.1
+    }
+}
+
+test "text in the file can't end where it shouldn't" {
+    let title = ") >> endobj 9 0 obj << (\\ ( \r\n"
+    let info = Info { title: .Some(title.clone()), author: .Some("é<&>\u{1f600}\u{1}") }
+    let made = write(one_page([]), drawing.Pictures.new(), TestFonts {}, mut NoShadows {}, info)?
+    let pdf = read_pdf(made)?
+    let .Some(about) = pdf.objects.get_view(pdf.info ?? 0) else { assert false; return }
+    let at = after_name(about.dict, "Title") ?? 0
+    let wide = ""
+    push_wide(mut wide, about.dict[at].bytes[2..about.dict[at].bytes.len()])
+    assert wide == title
+    assert about.dict.len() == 6
+    assert find_bytes(made, "<rdf:li>é&lt;&amp;&gt;\u{1f600}</rdf:li>", 0).is_some()
+}
+
+test "only safe links are kept, and addresses are escaped" {
+    let long = "https://a/"
+    while long.len() <= LONGEST_ADDRESS { long.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+    let urls = ["https://a/)>>endobj(\\", "HTTPS://é b", "https://a/\u{85}", "https://a/\n", "javascript:x", "#two", "#gone", "#", "file:///a", long]
+    let ops: Vec<drawing.Op> = []
+    for url in urls { ops.push(.Link(drawing.LinkOp { rect: drawing.Rect.new(0.0, 0.0, 10.0, 10.0), url: url.clone() })) }
+    let pages = one_page(ops)
+    pages.push(drawing.LaidOutPage { index: 1, label: "", page: drawing.Page { width: 10.0, height: 20.0, name: .Some("two") } })
+    pages.push(drawing.LaidOutPage { index: 2, label: "", page: drawing.Page { width: 10.0, height: 30.0, name: .Some("two") } })
+    let pdf = read_pdf(write(pages, drawing.Pictures.new(), TestFonts {}, mut NoShadows {}, Info {})?)?
+    let found: Vec<str> = []
+    pdf.objects.for_each({ _, o =>
+        if after_name(o.dict, "URI") is .Some(at) { found.push(o.dict[at + 1].str()) }
+        if after_name(o.dict, "Dest") is .Some(at) { found.push("page of ${o.dict[at + 6].str()}") }
+    })
+    found.sort()
+    assert found == ["HTTPS://%C3%A9%20b", "https://a/)>>endobj(\\", "page of 20"]
+}
+
+test "odd numbers do no harm" {
+    let odd = [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, 1e300, -1e300, 1e-300, 0.0, -1.0, 1e20]
+    let stops: Vec<drawing.GradientStop> = [drawing.GradientStop { offset: 0.5, color: drawing.BLACK }, drawing.GradientStop { offset: 0.1, color: drawing.Color { r: 1, g: 2, b: 3, a: 4 } }]
+    for v in odd {
+        for place in 0..12 {
+            // The odd number is in one place at a time, as one would hide others.
+            let n: Vec<f64> = Vec.from_fn(12, { i => if i == place { v } else { 5.0 + i.to_f64() } })
+            let rect = drawing.Rect.new(n[0], n[1], n[2], n[3])
+            let path = drawing.Path {}
+            path.move_to(n[0], n[1])
+            path.quad_to(drawing.Point.at(n[2], n[3]), drawing.Point.at(n[4], n[5]))
+            path.close()
+            path.line_to(n[6], n[7])
+            let odd_stops = stops.clone()
+            odd_stops.push(drawing.GradientStop { offset: n[8], color: drawing.WHITE })
+            let run = letters("ab", [1, 2])
+            run.x = n[0]
+            run.y = n[1]
+            run.size = n[2]
+            run.glyphs[1].x = n[3]
+            run.glyphs[0].y = n[4]
+            run.glyphs[1].advance = n[5]
+            let shapes = run.clone()
+            shapes.text = ""
+            let stroke = drawing.Stroke { color: drawing.BLACK, width: n[8], dash: [n[9], n[10]] }
+            let fills: Vec<drawing.Fill> = [
+                .Linear { from: drawing.Point.at(n[0], n[1]), to: drawing.Point.at(n[2], n[3]), stops: odd_stops.clone() },
+                .Radial { center: drawing.Point.at(n[0], n[1]), radius: n[2], stops: odd_stops.clone() },
+                .Tile { picture: drawing.PictureId { at: 0 }, tile: drawing.Rect.new(n[4], n[5], n[6], n[7]), smooth: true },
+                .Tile { picture: drawing.PictureId { at: 7 }, tile: rect, smooth: true },
+            ]
+            let ops: Vec<drawing.Op> = [
+                .Glyphs(run), .Glyphs(shapes), .Link(drawing.LinkOp { rect, url: "https://a" }),
+                .Picture(drawing.PictureOp { picture: drawing.PictureId { at: 0 }, rect, crop: .Some(drawing.Rect.new(n[4], n[5], n[6], n[7])), opacity: n[8] }),
+                .Picture(drawing.PictureOp { picture: drawing.PictureId { at: 1 }, rect }),
+                .Picture(drawing.PictureOp { picture: drawing.PictureId { at: 99 }, rect }),
+                .Shadow(drawing.ShadowOp { ops: [.Path(drawing.PathOp { path: path.clone() })], color: drawing.BLACK, blur: 1.0 }),
+            ]
+            for fill in fills { ops.push(.Path(drawing.PathOp { path: path.clone(), fill: .Some(fill.clone()), stroke: .Some(stroke.clone()) })) }
+            let transform = drawing.Transform { sx: n[6], ky: n[7], kx: n[8], sy: n[9], tx: n[10], ty: n[11] }
+            ops.push(.Group(drawing.GroupOp { transform, clip: .Some(path.clone()), opacity: n[8], ops: ops.clone() }))
+            let _ = read_pdf(write_ops_of(ops, TestFonts { bytes: tiny_font(), bold: true })?)?
+        }
+    }
+}
+
+test "groups have a limit" {
+    let ops: Vec<drawing.Op> = [.Glyphs(letters("in", [1, 1]))]
+    let depth: u64 = 0
+    while depth < 60 { ops = [.Group(drawing.GroupOp { opacity: 0.99, clip: .Some(triangle(0.0, 0.0, 200.0)), ops })]; depth += 1 }
+    assert first_text(write_ops_of(ops, TestFonts { bytes: tiny_font() })?)? == "in"
+    while depth < 3000 { ops = [.Group(drawing.GroupOp { opacity: 0.99, ops })]; depth += 1 }
+    assert first_text(write_ops_of(ops, TestFonts { bytes: tiny_font() })?)? == ""
+}
+
+test "long paths and lines are written in one go" {
+    let path = drawing.Path {}
+    path.move_to(0.0, 0.0)
+    for i in 0..1000000 { path.line_to((i % 200).to_f64(), (i % 97).to_f64()) }
+    let dashed = drawing.Stroke { color: drawing.BLACK, width: 1.0, dash: [0.1, 0.1] }
+    let made = write_ops_of([.Path(drawing.PathOp { path, stroke: .Some(dashed.clone()) })], TestFonts {})?
+    assert made.len() < 3000000
+    // A million small dashes would keep a viewer busy for long.
+    assert !has_dashes(dashed, 1000000.0)
+    assert has_dashes(dashed, 1000.0)
+}
+
+test "tiles that are too small to see are one color" {
+    let fill = drawing.Fill.Tile { picture: drawing.PictureId { at: 0 }, tile: drawing.Rect.new(0.0, 0.0, 0.001, 0.001), smooth: false }
+    let pdf = read_pdf(write_ops_of([.Path(drawing.PathOp { path: triangle(0.0, 0.0, 50.0), fill: .Some(fill) })], TestFonts {})?)?
+    assert pdf.count("PatternType", "1") == 0
+}
+
+test "what a glyph means depends on the text" {
+    let fonts = TestFonts { bytes: tiny_font() }
+    // The same glyph for three characters, and more often than a font has numbers for.
+    let text = "a \u{a0}\u{1d400}"
+    assert first_text(write_ops_of([.Glyphs(letters(text, [1, 1, 1, 1]))], fonts)?)? == text
+    let many = ""
+    let ids: Vec<u32> = []
+    for i in 0u32..60 { let c = std.bytes.Bytes.new(); let _ = c.push_scalar(0x4e00 + i); many.push(c.into_str_lossy()); ids.push(1) }
+    assert first_text(write_ops_of([.Glyphs(letters(many, ids))], fonts)?)? == many
+    // Two glyphs for a letter with an accent, one for three letters, and one that points into a letter.
+    let run = letters("e\u{301}ffi\u{e9}", [1, 2, 1, 2])
+    run.glyphs[1].text = 0
+    run.glyphs[2].text = 3
+    run.glyphs[3].text = 7
+    assert first_text(write_ops_of([.Glyphs(run.clone())], fonts)?)? == "e\u{301}"
+    run.glyphs[3].text = 6
+    assert first_text(write_ops_of([.Glyphs(run.clone())], fonts)?)? == "e\u{301}ffi\u{e9}"
+    // Places outside of the text, and glyphs that the font doesn't have.
+    run.glyphs[3].text = std.u64.MAX
+    run.glyphs[2].id = std.u32.MAX
+    let _ = read_pdf(write_ops_of([.Glyphs(run.clone())], fonts)?)?
+}
+
+test "glyphs that are pictures can be copied" {
+    let fonts = TestFonts { bytes: tiny_font(), pictures: true }
+    assert first_text(write_ops_of([.Glyphs(letters("a\u{1f600}b", [1, 1001, 2]))], fonts)?)? == "a\u{1f600}b"
+    let (text, ids): (str, Vec<u32>) = ("", [])
+    for i in 0u32..300 { let c = std.bytes.Bytes.new(); let _ = c.push_scalar(0x1f000 + i); text.push(c.into_str_lossy()); ids.push(1000 + i) }
+    let made = write_ops_of([.Glyphs(letters(text, ids))], fonts)?
+    assert first_text(made)? == text
+    assert read_pdf(made)?.count("Subtype", "Type3") == 2
+}
+
+test "a TrueType font keeps the parts of its glyphs" {
+    let b = tiny_font()
+    let .Some(small) = subset_glyf(b, Sfnt.read(b, 0), [0, 2, 3, 5]) else { assert false; return }
+    let font = Sfnt.read(small, 0)
+    let (loca, glyf) = (font.table(small, TAG_LOCA), font.table(small, TAG_GLYF))
+    // The square came along. The glyph that holds itself is empty, and a part that isn't there is an empty one.
+    let g = Glyf { short_places: false, count: be16(font.table(small, TAG_MAXP), 4) }
+    assert g.count == 6
+    let pair = glyph_range(loca, glyf, g, 1)
+    assert be16(glyf, pair.0 + 12) == 4
+    assert glyph_range(loca, glyf, g, 2).1 == 0
+    assert glyph_range(loca, glyf, g, 4).1 > 0
+    assert glyph_range(loca, glyf, g, 5).1 == 0
+    assert checksum(small) == 0xb1b0afba
+}
+
+test "a CFF font has its subroutines in its glyphs" {
+    let b = tiny_cff_font()
+    let .Some(small) = subset_cff(Sfnt.read(b, 0).table(b, TAG_CFF), [0, 1, 2, 77], "Tiny") else { assert false; return }
+    let .Some(names) = read_index(small, 4) else { assert false; return }
+    let .Some(tops) = read_index(small, names.end) else { assert false; return }
+    let .Some(top) = read_dict(small, tops.items[0].0, tops.items[0].1) else { assert false; return }
+    let .Some(shapes) = read_index(small, dict_place(top, 17, 0) ?? 0) else { assert false; return }
+    let read = [small[r.0..r.1].to_vec() for r in shapes.items]
+    let line: Vec<u8> = [139, 139, 21, 139, 239, 5, 14]
+    assert read == [[14], line.clone(), line.clone(), [14]]
+    // It can be read again, by the numbers of its glyphs.
+    let .Some(again) = subset_cff(small, [2], "Tiny") else { assert false; return }
+    assert again.len() < small.len()
+}
+
+test "shapes from outlines are a font" {
+    let shape = shape_from_outline(triangle(0.0, 0.0, 1024.0), 500, 1000.0 / 2048.0)
+    let flat = Flattener { shared: [] }
+    assert flat.flatten(shape, (0, shape.len()), []) == .Some(shape.clone())
+    let made = write_ops_of([.Glyphs(letters("abc", [1, 2, 3]))], TestFonts { varied: true })?
+    assert first_text(made)? == "abc"
+    assert read_pdf(made)?.count("Subtype", "CIDFontType0C") == 1
+}
+
+test "a font file can hold anything" {
+    for font in [tiny_font(), tiny_cff_font()] {
+        let ops: Vec<drawing.Op> = [.Glyphs(letters("abcde", [1, 2, 3, 4, 5]))]
+        for size in 0..font.len() { assert first_text(write_ops_of(ops, TestFonts { bytes: font[0..size].to_vec() })?)? == "abcde" }
+        for at in 0..font.len() {
+            for value in [0u8, 1, 0x7f, 0x80, 0xff] {
+                let bytes = font.clone()
+                bytes[at] = value
+                assert first_text(write_ops_of(ops, TestFonts { bytes })?)? == "abcde"
+            }
+        }
+    }
+}
+
+fn test_jpeg(notes: Vec<u8>) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for i in 0u64..32 * 16 { for c in [(i * 7 % 256).to_u8(), (i % 200).to_u8(), 90, 255] { pixels.push(c) } }
+    let made = image.jpeg_encode(image.Image { w: 32, h: 16, pixels }, 90)?
+    let out = made[0..2].to_vec()
+    out.push(0xff)
+    out.push(0xe1)
+    out.push_u16_be((notes.len() + 2).to_u16())
+    out.push_bytes(notes)
+    out.push_bytes(made[2..made.len()])
+    out.push_str("what comes after the picture")
+    out
+}
+
+fn camera_notes(turned: u8) -> Vec<u8> {
+    let out = std.bytes.of_str("Exif")
+    for c in [0u8, 0, 'M', 'M', 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, turned, 0, 0] { out.push(c) }
+    out.push_str("SECRET PLACE")
+    out
+}
+
+test "a JPEG is stored as it is, without its notes" {
+    let bytes = test_jpeg(camera_notes(1))?
+    let .Some(clean) = clean_jpeg(bytes, 32, 16) else { assert false; return }
+    assert clean.parts == 3 && !clean.inverted
+    assert find_bytes(clean.bytes, "SECRET", 0).is_none() && find_bytes(clean.bytes, "after", 0).is_none()
+    let decoded = image.decode(clean.bytes, image.Caps {})?
+    assert decoded.pixels == image.decode(bytes, image.Caps {})?.pixels
+    // Others would show it in another way.
+    assert clean_jpeg(test_jpeg(camera_notes(6))?, 32, 16).is_none()
+    assert clean_jpeg(bytes, 16, 32).is_none()
+    let pictures = drawing.Pictures.new()
+    let picture = drawing.Picture { width: 32, height: 16, rgba: decoded.pixels.clone() }
+    let id = pictures.add(drawing.StoredPicture { picture, source: .Jpeg, original: bytes.clone() })
+    let twice = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 32, height: 16, rgba: decoded.pixels.clone() } })
+    let ops: Vec<drawing.Op> = []
+    for one in [id, twice, id] { ops.push(.Picture(drawing.PictureOp { picture: one, rect: drawing.Rect.new(0.0, 0.0, 50.0, 25.0) })) }
+    let made = write(one_page(ops), pictures, TestFonts {}, mut NoShadows {}, Info {})?
+    assert read_pdf(made)?.count("Subtype", "Image") == 1
+    assert find_bytes(made, "SECRET", 0).is_none()
+    // Damaged ones are left alone.
+    for size in 0..bytes.len() {
+        let _ = clean_jpeg(bytes[0..size], 32, 16)
+        let changed = bytes.clone()
+        changed[size] = changed[size] ^ 0xff
+        let _ = clean_jpeg(changed, 32, 16)
+    }
+}
+
+test "pictures without a loss are the same when they are read" {
+    let looks: Vec<drawing.Picture> = [plain_picture(5, 3, [1, 2, 3, 255]), plain_picture(1, 1, [9, 9, 9, 0])]
+    // Gray, a few colors, and many colors with and without alpha.
+    for kind in 0..4 {
+        let rgba: Vec<u8> = []
+        for i in 0u64..33 * 21 {
+            let v = (i * 13 % 256).to_u8()
+            for c in match kind { 0 => [v, v, v, 255u8], 1 => [v % 5, 7, v % 3, 255], 2 => [v, (i % 250).to_u8(), (i / 9 % 256).to_u8(), 255], _ => [v, (i % 250).to_u8(), 0, v] } { rgba.push(c) }
+        }
+        looks.push(drawing.Picture { width: 33, height: 21, rgba })
+    }
+    for p in looks {
+        let f = File.new()
+        let id = f.new_id()
+        write_exact(mut f, id, p)
+        let root = f.shared("<</Type/Catalog>>")
+        let pdf = read_pdf(File.finish(move f, root, .None, ("00", "00")))?
+        for i in 0..p.width * p.height { assert read_pixel(pdf, id, p.width, i) == pixel(p, i) }
+    }
+}
+
+fn read_pixel(pdf: ReadPdf, id: u64, width: u64, i: u64) -> drawing.Color {
+    let .Some(o) = pdf.objects.get_view(id) else { return drawing.BLACK }
+    let a = if number_after(o.dict, "SMask") is .Some(mask) { read_sample_of(pdf, mask, width, i, 1)[0] } else { 255 }
+    if after_name(o.dict, "Indexed") is .Some(at) {
+        let place = read_sample_of(pdf, id, width, i, 1)[0].to_u64()
+        let colors: [u8] = o.dict[at + 2].bytes
+        return drawing.Color { r: colors[place * 3], g: colors[place * 3 + 1], b: colors[place * 3 + 2], a }
+    }
+    let parts: u64 = if after_name(o.dict, "ColorSpace") is .Some(at) && o.dict[at].is(.Name, "DeviceGray") { 1 } else { 3 }
+    let c = read_sample_of(pdf, id, width, i, parts)
+    drawing.Color { r: c[0], g: c[parts / 2], b: c[parts - 1], a }
+}
+
+fn read_sample_of(pdf: ReadPdf, id: u64, width: u64, i: u64, parts: u64) -> Vec<u8> {
+    let .Some(o) = pdf.objects.get_view(id) else { return [0] }
+    let bits = number_after(o.dict, "BitsPerComponent") ?? 8
+    let line = (width * parts * bits + 7) / 8
+    let (x, y) = (i % width, i / width)
+    if after_name(o.dict, "Predictor").is_none() {
+        if bits == 8 { return o.stream.slice(y * line + x * parts, y * line + x * parts + parts) }
+        return [(o.stream[y * line + x * bits / 8].to_u64() >> (8 - bits - x * bits % 8) & ((1 << bits) - 1)).to_u8()]
+    }
+    let above: Vec<u8> = Vec.filled(line, 0)
+    for row in 0..y + 1 {
+        let start = row * (line + 1)
+        let next: Vec<u8> = []
+        for k in 0..line {
+            let left: u8 = if k >= parts { next[k - parts] } else { 0 }
+            let corner: u8 = if k >= parts { above[k - parts] } else { 0 }
+            let guess: u8 = match o.stream[start] { 0 => 0, 1 => left, 2 => above[k], 3 => ((left.to_u32() + above[k].to_u32()) / 2).to_u8(), _ => nearest(left, above[k], corner) }
+            next.push(o.stream[start + 1 + k].wrapping_add(guess))
+        }
+        above = next
+    }
+    above.slice(x * parts, x * parts + parts)
+}
+
+test "large pictures are reduced to what can be seen" {
+    let rgba: Vec<u8> = []
+    for i in 0u64..1000 * 500 { for c in [if i % 1000 < 500 { 200u8 } else { 0u8 }, 0u8, 0u8, 255u8] { rgba.push(c) } }
+    let small = reduced(drawing.Picture { width: 1000, height: 500, rgba }, 7)
+    assert small.width == 143 && small.height == 72 && is_picture(small)
+    assert pixel(small, 0) == drawing.Color.rgb(200, 0, 0) && pixel(small, 142) == drawing.BLACK
+    assert spare_pixels(small, 10.0, std.f64.NAN) == 1 && spare_pixels(small, 0.0, 0.0) == 64
+}

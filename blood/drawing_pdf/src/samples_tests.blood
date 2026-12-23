@@ -1,0 +1,288 @@
+/// Reads the pages that Rust wrote, see `crates/cowork-office/src/blood_interop/pdf.rs`.
+namespace drawing_pdf
+
+struct Sample { pages: Vec<drawing.LaidOutPage> = [], pictures: drawing.Pictures, fonts: SampleFonts, info: Info }
+
+/// Fonts from files, with just as much knowledge of them as the tests need.
+struct SampleFonts { files: Vec<Vec<u8>> = [], faces: Vec<Face> = [] }
+
+fn sample_number(v: std.json.Value) -> f64 { v.as_f64() ?? std.f64.NAN }
+
+fn sample_numbers(v: std.json.Value) -> Vec<f64> { Vec.from_fn(v.len(), { i => if v.at_view(i) is .Some(one) { sample_number(one) } else { 0.0 } }) }
+
+fn sample_rect(v: std.json.Value) -> drawing.Rect { let n = sample_numbers(v); drawing.Rect.new(n[0], n[1], n[2], n[3]) }
+
+fn sample_color(v: std.json.Value) -> drawing.Color {
+    let n = sample_numbers(v)
+    drawing.Color { r: n[0].to_u8(), g: n[1].to_u8(), b: n[2].to_u8(), a: n[3].to_u8() }
+}
+
+fn sample_path(v: std.json.Value) -> drawing.Path fails { std.NotFound } {
+    let p = drawing.Path {}
+    for i in 0..v.len() {
+        let one = v.at(i)?
+        let n = sample_numbers(one)
+        match one.at(0)?.as_str() ?? "" {
+            "m" => p.move_to(n[1], n[2])
+            "l" => p.line_to(n[1], n[2])
+            "q" => p.quad_to(drawing.Point.at(n[1], n[2]), drawing.Point.at(n[3], n[4]))
+            "c" => p.cubic_to(drawing.Point.at(n[1], n[2]), drawing.Point.at(n[3], n[4]), drawing.Point.at(n[5], n[6]))
+            _ => p.close()
+        }
+    }
+    p
+}
+
+fn sample_stops(v: std.json.Value) -> Vec<drawing.GradientStop> fails { std.NotFound } {
+    let out: Vec<drawing.GradientStop> = []
+    for i in 0..v.len() {
+        out.push(drawing.GradientStop { offset: sample_number(v.at(i)?.at(0)?), color: sample_color(v.at(i)?.at(1)?) })
+    }
+    out
+}
+
+fn sample_fill(v: std.json.Value) -> Option<drawing.Fill> fails { std.NotFound } {
+    if v.is_null() { return .None }
+    if v.get_view("solid") is .Some(color) { return .Some(.Solid(sample_color(color))) }
+    if v.get_view("linear") is .Some(ends) {
+        let n = sample_numbers(ends)
+        return .Some(.Linear { from: drawing.Point.at(n[0], n[1]), to: drawing.Point.at(n[2], n[3]), stops: sample_stops(v.get("stops")?)? })
+    }
+    if v.get_view("radial") is .Some(ends) {
+        let n = sample_numbers(ends)
+        return .Some(.Radial { center: drawing.Point.at(n[0], n[1]), radius: n[2], stops: sample_stops(v.get("stops")?)? })
+    }
+    let picture = drawing.PictureId { at: v.get("picture")?.as_u64() ?? 0 }
+    .Some(.Tile { picture, tile: sample_rect(v.get("tile")?), smooth: v.get("smooth")?.as_bool() ?? false })
+}
+
+fn sample_stroke(v: std.json.Value) -> Option<drawing.Stroke> fails { std.NotFound } {
+    if v.is_null() { return .None }
+    let cap: drawing.LineCap = match v.get("cap")?.as_u64() ?? 0 { 1 => .Round, 2 => .Square, _ => .Butt }
+    let join: drawing.LineJoin = match v.get("join")?.as_u64() ?? 0 { 1 => .Round, 2 => .Bevel, _ => .Miter }
+    .Some(drawing.Stroke { color: sample_color(v.get("color")?), width: sample_number(v.get("width")?), dash: sample_numbers(v.get("dash")?), cap, join })
+}
+
+fn sample_ops(v: std.json.Value) -> Vec<drawing.Op> fails { std.NotFound } {
+    let out: Vec<drawing.Op> = []
+    for i in 0..v.len() {
+        let one = v.at(i)?
+        if one.get_view("path") is .Some(path) {
+            out.push(.Path(drawing.PathOp {
+                path: sample_path(path)?, fill: sample_fill(one.get("fill")?)?, even_odd: one.get("evenOdd")?.as_bool() ?? false,
+                stroke: sample_stroke(one.get("stroke")?)?,
+            }))
+        } else if one.get_view("glyphs") is .Some(list) {
+            let glyphs: Vec<drawing.Glyph> = []
+            for k in 0..list.len() {
+                let n = sample_numbers(list.at(k)?)
+                glyphs.push(drawing.Glyph { id: n[0].to_u32(), x: n[1], y: n[2], advance: n[3], text: n[4].to_u64() })
+            }
+            out.push(.Glyphs(drawing.GlyphRun {
+                face: drawing.FaceId { at: one.get("face")?.as_u64() ?? 0 }, size: sample_number(one.get("size")?), color: sample_color(one.get("color")?),
+                x: sample_number(one.get("x")?), y: sample_number(one.get("y")?), width: sample_number(one.get("width")?), glyphs,
+                text: one.get("text")?.as_str() ?? "",
+            }))
+        } else if one.get_view("group") is .Some(ops) {
+            let n = sample_numbers(one.get("transform")?)
+            let clip = one.get("clip")?
+            out.push(.Group(drawing.GroupOp {
+                transform: drawing.Transform { sx: n[0], ky: n[1], kx: n[2], sy: n[3], tx: n[4], ty: n[5] },
+                clip: if clip.is_null() { .None } else { .Some(sample_path(clip)?) }, opacity: sample_number(one.get("opacity")?), ops: sample_ops(ops)?,
+            }))
+        } else if one.get_view("shadow") is .Some(ops) {
+            let n = sample_numbers(one.get("offset")?)
+            out.push(.Shadow(drawing.ShadowOp {
+                ops: sample_ops(ops)?, color: sample_color(one.get("color")?), offset: drawing.Point.at(n[0], n[1]), blur: sample_number(one.get("blur")?),
+            }))
+        } else if one.get_view("link") is .Some(url) {
+            out.push(.Link(drawing.LinkOp { rect: sample_rect(one.get("rect")?), url: url.as_str() ?? "" }))
+        } else {
+            let crop = one.get("crop")?
+            out.push(.Picture(drawing.PictureOp {
+                picture: drawing.PictureId { at: one.get("picture")?.as_u64() ?? 0 }, rect: sample_rect(one.get("rect")?),
+                crop: if crop.is_null() { .None } else { .Some(sample_rect(crop)) }, opacity: sample_number(one.get("opacity")?),
+            }))
+        }
+    }
+    out
+}
+
+/// The bytes of one of the fonts of Noto Sans that `drawing_fonts` has, by the name of its file.
+fn noto_sans(name: str) -> Vec<u8> {
+    let emphasis = drawing_fonts.Emphasis { bold: name.contains("Bold"), italic: name.contains("Italic") }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = drawing_fonts.FontBook.bundled_only()
+        let id = book.face("Noto Sans", emphasis)
+        book.font(id).bytes().to_vec()
+    }
+}
+
+/// `all` is what Rust wrote for one PDF. Its fonts are those of `drawing_fonts`.
+fn read_sample(all: std.json.Value) -> Sample fails { std.NotFound, std.Malformed } {
+    let input = all.get("input")?
+    let info = all.get("info")?
+    let out = Sample { pictures: drawing.Pictures.new(), fonts: SampleFonts {}, info: Info { title: info.get("title")?.as_str(), author: info.get("author")?.as_str() } }
+    let pages = input.get("pages")?
+    for i in 0..pages.len() {
+        let p = pages.at(i)?
+        let page = drawing.Page {
+            width: sample_number(p.get("width")?), height: sample_number(p.get("height")?), background: sample_color(p.get("background")?),
+            ops: sample_ops(p.get("ops")?)?, name: p.get("name")?.as_str(),
+        }
+        out.pages.push(drawing.LaidOutPage { index: i, label: "", page })
+    }
+    let pictures = input.get("pictures")?
+    for i in 0..pictures.len() {
+        let p = pictures.at(i)?
+        let rgba = std.enc.base64_decode_vec(p.get("rgba")?.as_str() ?? "", .Standard)?
+        let picture = drawing.Picture { width: p.get("width")?.as_u64() ?? 0, height: p.get("height")?.as_u64() ?? 0, rgba }
+        let _ = out.pictures.add(drawing.StoredPicture { picture })
+    }
+    let faces = input.get("faces")?
+    let names: Vec<str> = []
+    for i in 0..faces.len() {
+        let f = faces.at(i)?
+        let name = f.get("file")?.as_str() ?? ""
+        let at = names.index_of(name) catch { std.NotFound { .. } => names.len() }
+        if at == names.len() { out.fonts.files.push(noto_sans(name)); names.push(name) }
+        let index = f.get("index")?.as_u64() ?? 0
+        let head = Sfnt.read(out.fonts.files[at], index).table(out.fonts.files[at], TAG_HEAD)
+        out.fonts.faces.push(Face {
+            file: at, index, x_scale: sample_number(f.get("xScale")?), fake_bold: f.get("fakeBold")?.as_bool() ?? false,
+            fake_italic: f.get("fakeItalic")?.as_bool() ?? false, units_per_em: be16(head, 18).to_f64(),
+        })
+    }
+    out
+}
+
+const TAG_SBIX: u32 = 0x73626978
+
+pub impl Fonts for SampleFonts {
+    fn face(f: SampleFonts, id: drawing.FaceId) -> Option<Face> { f.faces.get_cloned(id.at) }
+
+    fn file(f: SampleFonts, id: drawing.FaceId) -> [u8] { f.files[f.faces[id.at].file] }
+
+    fn outline(f: SampleFonts, id: drawing.FaceId, glyph: u32) -> Option<drawing.Path> {
+        let b: [u8] = f.files[f.faces[id.at].file]
+        let font = Sfnt.read(b, f.faces[id.at].index)
+        let out = drawing.Path {}
+        sample_outline(b, font, glyph.to_u64(), drawing.Transform {}, 0, mut out)
+        if out.is_empty() { .None } else { .Some(out) }
+    }
+
+    fn advance(f: SampleFonts, id: drawing.FaceId, glyph: u32) -> f64 {
+        let b: [u8] = f.files[f.faces[id.at].file]
+        let font = Sfnt.read(b, f.faces[id.at].index)
+        let full = be16(font.table(b, TAG_HHEA), 34)
+        be16(font.table(b, TAG_HMTX), std.num.min(glyph.to_u64(), std.num.max(full, 1) - 1) * 4).to_f64()
+    }
+
+    /// From `sbix`, with the largest size there is.
+    fn picture(f: SampleFonts, id: drawing.FaceId, glyph: u32) -> Option<GlyphPicture> {
+        let b: [u8] = f.files[f.faces[id.at].file]
+        let font = Sfnt.read(b, f.faces[id.at].index)
+        let table = font.table(b, TAG_SBIX)
+        if table.len < 12 { return .None }
+        let strike = table[be32(table, 8 + (be32(table, 4) - 1) * 4)..table.len]
+        let (from, to) = (be32(strike, 4 + glyph.to_u64() * 4), be32(strike, 8 + glyph.to_u64() * 4))
+        if to <= from + 8 { return .None }
+        let size = be16(strike, 0).to_f64()
+        let read: Option<image.Image> = try { .Some(image.decode(strike[from + 8..to], image.Caps {})?) } catch {
+            image.Error.Malformed { .. } | image.Error.Unsupported { .. } | image.Error.PixelLimit { .. } => .None
+        }
+        let .Some(image.Image { w, h, pixels }) = read else { return .None }
+        let (x, y) = (signed16(strike, from).to_f64() / size, signed16(strike, from + 2).to_f64() / size)
+        let (width, height) = (w.to_f64() / size, h.to_f64() / size)
+        .Some(GlyphPicture { picture: drawing.Picture { width: w.to_u64(), height: h.to_u64(), rgba: pixels }, rect: drawing.Rect.new(x, 0.0 - y - height, width, height) })
+    }
+}
+
+/// Adds the outline of a glyph of a TrueType font.
+fn sample_outline(b: [u8], font: Sfnt, glyph: u64, t: drawing.Transform, depth: u64, mut out: drawing.Path) {
+    let (loca, glyf) = (font.table(b, TAG_LOCA), font.table(b, TAG_GLYF))
+    let g = Glyf { short_places: be16(font.table(b, TAG_HEAD), 50) == 0, count: be16(font.table(b, TAG_MAXP), 4) }
+    let range = glyph_range(loca, glyf, g, glyph)
+    if range.0 == range.1 || depth > 5 { return }
+    let d = glyf[range.0..range.1]
+    let count = signed16(d, 0)
+    if count < 0 {
+        for at in glyph_parts(d) ?? [] {
+            let flags = be16(d, at - 2)
+            let (x, y) = if flags & 1 != 0 { (signed16(d, at + 2), signed16(d, at + 4)) } else { (signed8(d[at + 2]), signed8(d[at + 3])) }
+            sample_outline(b, font, be16(d, at), drawing.Transform.translate(x.to_f64(), y.to_f64()).then(t), depth + 1, mut out)
+        }
+        return
+    }
+    let ends = [be16(d, 10 + i.to_u64() * 2) for i in 0..count]
+    if ends.is_empty() { return }
+    let points = ends[ends.len() - 1] + 1
+    let at = 10 + ends.len() * 2
+    at += 2 + be16(d, at)
+    let flags: Vec<u8> = []
+    while flags.len() < points {
+        flags.push(d[at])
+        if d[at] & 8 != 0 { at += 1; for _ in 0..d[at] { flags.push(flags[flags.len() - 1]) } }
+        at += 1
+    }
+    let (xs, ys) = (sample_deltas(d, mut at, flags, 2, 16), sample_deltas(d, mut at, flags, 4, 32))
+    let start: u64 = 0
+    for end in ends {
+        let size = end + 1 - start
+        // Starts between two points if the first one is a control point.
+        let p = [t.apply(drawing.Point.at(xs[start + k % size], ys[start + k % size])) for k in 0..size + 1]
+        let on = [flags[start + k % size] & 1 != 0 for k in 0..size + 1]
+        let first = if on[0] { p[0] } else { between(p[0], p[size - 1], 0.5) }
+        out.move_to(first.x, first.y)
+        for k in 0..size {
+            if on[k] { if k > 0 && on[k - 1] { out.line_to(p[k].x, p[k].y) }; continue }
+            let next = if k + 1 == size { first } else if on[k + 1] { p[k + 1] } else { between(p[k], p[k + 1], 0.5) }
+            out.quad_to(p[k], next)
+        }
+        out.close()
+        start = end + 1
+    }
+}
+
+fn signed8(c: u8) -> i64 { if c >= 128 { c.to_i64() - 256 } else { c.to_i64() } }
+
+fn sample_deltas(d: [u8], mut at: u64, flags: Vec<u8>, short: u8, same: u8) -> Vec<f64> {
+    let (out, now): (Vec<f64>, i64) = ([], 0)
+    for flag in flags {
+        if flag & short != 0 {
+            now += if flag & same != 0 { d[at].to_i64() } else { 0 - d[at].to_i64() }
+            at += 1
+        } else if flag & same == 0 {
+            now += signed16(d, at)
+            at += 2
+        }
+        out.push(now.to_f64())
+    }
+    out
+}
+
+/// Shadows of rectangles, with an edge that fades evenly.
+@derive(Copy)
+struct SampleShadows {}
+
+pub impl Shadows for SampleShadows {
+    fn shadow(mut s: SampleShadows, op: drawing.ShadowOp, scale: f64, max_side: u64) -> Option<ShadowPicture> {
+        let .Some(first) = op.ops.get_view(0) else { return .None }
+        let .Path(one) = first else { return .None }
+        let .Some(b) = path_bounds(one.path) else { return .None }
+        let edge = op.blur
+        let area = drawing.Rect.new(b.left + op.offset.x - edge, b.low + op.offset.y - edge, b.right - b.left + edge * 2.0, b.high - b.low + edge * 2.0)
+        if !(area.w * scale < 1000.0 && area.h * scale < 1000.0) { return .None }
+        let (width, height) = ((area.w * scale).to_u64() + 1, (area.h * scale).to_u64() + 1)
+        let rgba: Vec<u8> = []
+        for y in 0..height {
+            for x in 0..width {
+                let (px, py) = (x.to_f64() / scale, y.to_f64() / scale)
+                let far = std.f64.min(std.f64.min(px, area.w - px), std.f64.min(py, area.h - py)) / (edge * 2.0 + 0.01)
+                for c in [op.color.r, op.color.g, op.color.b] { rgba.push(c) }
+                rgba.push((std.f64.clamp(far, 0.0, 1.0) * op.color.a.to_f64()).to_u8())
+            }
+        }
+        .Some(ShadowPicture { area, picture: drawing.Picture { width, height, rgba } })
+    }
+}

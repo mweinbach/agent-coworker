@@ -1,0 +1,66 @@
+namespace drawing_pdf
+
+/// Writes what the file says about itself, and closes it.
+fn finish(move w: Writer, tree: u64, info: Info, pages: u64) -> Vec<u8> {
+    let Writer { file: f, .. } = move w
+    // Both come from what's in the file, as the same pages have to give the same bytes.
+    let instance = short_hash(f.out, f.small)
+    let document = if info.title is .Some(title) && info.author is .Some(author) { short_hash(title, author) } else { instance.clone() }
+    let meta = f.new_id()
+    f.stored_stream(meta, "/Type/Metadata/Subtype/XML", "", xmp(info, pages, document, instance))
+    let root = f.new_id()
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Catalog/Pages ")
+    push_ref(mut body, tree)
+    body.push_str("/Metadata ")
+    push_ref(mut body, meta)
+    body.push_str(">>")
+    f.object(root, body)
+    let about: Option<u64> = .None
+    if info.title.is_some() || info.author.is_some() {
+        let id = f.new_id()
+        body.clear()
+        body.push_str("<<")
+        if info.title is .Some(title) { body.push_str("/Title"); push_text(mut body, title) }
+        if info.author is .Some(author) { body.push_str("/Author"); push_text(mut body, author) }
+        body.push_str(">>")
+        f.object(id, body)
+        about = .Some(id)
+    }
+    File.finish(move f, root, about, (document, instance))
+}
+
+/// 16 bytes in hexadecimal.
+fn short_hash(a: [u8], b: [u8]) -> str {
+    let both = std.bytes.Bytes.new()
+    for byte in std.hash.blake3(a) { both.push_byte(byte) }
+    for byte in std.hash.blake3(b) { both.push_byte(byte) }
+    let hash = std.hash.blake3(both)
+    let out = std.bytes.Bytes.new()
+    for i in 0..16 { out.push_hex(hash[i].to_u64(), 2, .Upper) }
+    out.into_str_lossy()
+}
+
+/// The same as `/Info`, in the form that newer programs read.
+fn xmp(info: Info, pages: u64, document: str, instance: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>")
+    out.push_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">")
+    out.push_str("<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"")
+    out.push_str(" xmlns:xmpMM=\"http://ns.adobe.com/xap/1.0/mm/\" xmlns:xmpTPg=\"http://ns.adobe.com/xap/1.0/t/pg/\">")
+    out.push_str("<dc:format>application/pdf</dc:format>")
+    if info.title is .Some(title) {
+        out.push_str("<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">")
+        push_xml(mut out, title)
+        out.push_str("</rdf:li></rdf:Alt></dc:title>")
+    }
+    if info.author is .Some(author) {
+        out.push_str("<dc:creator><rdf:Seq><rdf:li>")
+        push_xml(mut out, author)
+        out.push_str("</rdf:li></rdf:Seq></dc:creator>")
+    }
+    out.push_str("<xmpTPg:NPages>${pages}</xmpTPg:NPages><pdf:PDFVersion>1.7</pdf:PDFVersion>")
+    out.push_str("<xmpMM:DocumentID>${document}</xmpMM:DocumentID><xmpMM:InstanceID>${instance}</xmpMM:InstanceID>")
+    out.push_str("</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"r\"?>")
+    out
+}

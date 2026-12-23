@@ -1,0 +1,166 @@
+namespace drawing_pdf
+
+/// Subroutines inside of subroutines, as the format allows.
+const DEEPEST_CALL: u64 = 10
+
+/// Steps in all glyphs of a font. No real font comes close.
+const MOST_STEPS: u64 = 50000000
+
+/// The largest shape that a glyph can have in the PDF, in bytes.
+const LARGEST_SHAPE: u64 = 1 << 20
+
+/// Puts the subroutines of a CFF font into the glyphs that call them. A few glyphs are smaller like that than with a list
+/// of all subroutines.
+struct Flattener {
+    shared: Vec<(u64, u64)>
+    steps: u64 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The numbers that wait for an operator, and where they are in `out`.
+    stack: Vec<(f64, u64)> = []
+    /// Lines that the shape is fitted to. The masks have a bit for each.
+    hints: u64 = 0
+    done: bool = false
+}
+
+fn Flattener.flatten(mut f: Flattener, b: [u8], range: (u64, u64), own: Vec<(u64, u64)>) -> Option<Vec<u8>> {
+    f.out.clear()
+    f.stack.clear()
+    f.hints = 0
+    f.done = false
+    if !f.run(b, range, own, 0) { return .None }
+    if !f.done { f.out.push_byte(14) }
+    .Some(f.out.view_of().to_vec())
+}
+
+/// Copies the shape in `range`. False if there's something in it that's damaged or that nobody uses anymore.
+fn Flattener.run(mut f: Flattener, b: [u8], range: (u64, u64), own: Vec<(u64, u64)>, depth: u64) -> bool {
+    let (at, to) = range
+    while at < to {
+        f.steps += 1
+        if f.steps > MOST_STEPS || f.out.len() > LARGEST_SHAPE || f.stack.len() > 48 { return false }
+        let c = b[at].to_u64()
+        if c >= 32 || c == 28 {
+            let size: u64 = if c == 28 { 3 } else if c <= 246 { 1 } else if c <= 254 { 2 } else { 5 }
+            if at + size > to { return false }
+            let low = if size > 1 { b[at + 1].to_f64() } else { 0.0 }
+            let value = match size {
+                1 => c.to_f64() - 139.0
+                2 => if c < 251 { (c - 247).to_f64() * 256.0 + low + 108.0 } else { 0.0 - (c - 251).to_f64() * 256.0 - low - 108.0 }
+                3 => signed16(b, at + 1).to_f64()
+                _ => signed16(b, at + 1).to_f64() + be16(b, at + 3).to_f64() / 65536.0
+            }
+            f.stack.push((value, f.out.len()))
+            f.out.push_bytes(b[at..at + size])
+            at += size
+            continue
+        }
+        at += 1
+        if c == 10 || c == 29 {
+            let .Some(top) = f.stack.try_pop() else { return false }
+            f.out.truncate(top.1)
+            let count = if c == 10 { own.len() } else { f.shared.len() }
+            let shift = if count < 1240 { 107.0 } else if count < 33900 { 1131.0 } else { 32768.0 }
+            let place = top.0 + shift
+            if !(place >= 0.0 && place < count.to_f64()) || depth >= DEEPEST_CALL { return false }
+            let next = if c == 10 { own[place.to_u64()] } else { f.shared[place.to_u64()] }
+            if !f.run(b, next, own, depth + 1) { return false }
+            if f.done { return true }
+            continue
+        }
+        if c == 11 { return true }
+        if c == 14 {
+            // With four numbers it puts an accent on a letter, by names that aren't in the PDF.
+            if f.stack.len() >= 4 { return false }
+            f.out.push_byte(14)
+            f.done = true
+            return true
+        }
+        f.out.push_byte(c.to_u8())
+        if c == 1 || c == 3 || c == 18 || c == 23 {
+            f.hints += f.stack.len() / 2
+        } else if c == 19 || c == 20 {
+            f.hints += f.stack.len() / 2
+            let size = (f.hints + 7) / 8
+            if at + size > to { return false }
+            f.out.push_bytes(b[at..at + size])
+            at += size
+        } else if c == 12 {
+            if at >= to || b[at] < 34 || b[at] > 37 { return false }
+            f.out.push_byte(b[at])
+            at += 1
+        } else if !(c >= 4 && c <= 8) && !(c >= 21 && c <= 27) && c != 30 && c != 31 {
+            return false
+        }
+        f.stack.clear()
+    }
+    true
+}
+
+/// Writes a number of a shape.
+fn push_shape_number(mut out: std.bytes.Bytes, value: f64) {
+    let whole = std.f64.round(value)
+    if whole == value && value >= -32768.0 && value <= 32767.0 {
+        let v = value.to_i64()
+        if v >= -107 && v <= 107 { out.push_byte((v + 139).to_u8()); return }
+        if v >= 108 && v <= 1131 { let r = (v - 108).to_u64(); out.push_byte((247 + r / 256).to_u8()); out.push_byte((r % 256).to_u8()); return }
+        if v <= -108 && v >= -1131 { let r = (-108 - v).to_u64(); out.push_byte((251 + r / 256).to_u8()); out.push_byte((r % 256).to_u8()); return }
+        out.push_byte(28)
+        out.push_u16_be(((v + 65536) % 65536).to_u16())
+        return
+    }
+    let fixed = std.f64.round(std.f64.clamp(value, -32000.0, 32000.0) * 65536.0).to_i64()
+    out.push_byte(255)
+    out.push_u32_be(((fixed + 0x100000000) % 0x100000000).to_u32())
+}
+
+/// Coordinates go on a grid of this many parts of a thousandth of the font size.
+const GRID: f64 = 8.0
+
+/// A shape made from an outline, scaled to 1000 units for the font size.
+fn shape_from_outline(path: drawing.Path, width: i64, scale: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_shape_number(mut out, width.to_f64())
+    let pen = drawing.Point {}
+    let (now, start) = (drawing.Point {}, drawing.Point {})
+    let open = false
+    for s in path.segments {
+        if out.len() > LARGEST_SHAPE { break }
+        match s {
+            .Move(p) => { now = on_grid(p, scale); start = now; open = false; continue }
+            .Close => { now = start; open = false; continue }
+            _ => {}
+        }
+        if !open { push_step(mut out, mut pen, now); out.push_byte(21); open = true }
+        match s {
+            .Line(p) => { push_step(mut out, mut pen, on_grid(p, scale)); out.push_byte(5) }
+            .Quad(a, p) => {
+                let (a, p) = (on_grid(a, scale), on_grid(p, scale))
+                let from = now
+                push_step(mut out, mut pen, on_grid(between(from, a, 2.0 / 3.0), 1.0))
+                push_step(mut out, mut pen, on_grid(between(p, a, 2.0 / 3.0), 1.0))
+                push_step(mut out, mut pen, p)
+                out.push_byte(8)
+            }
+            .Cubic(a, b, p) => {
+                for one in [a, b, p] { push_step(mut out, mut pen, on_grid(one, scale)) }
+                out.push_byte(8)
+            }
+            .Move(_) | .Close => {}
+        }
+        now = pen
+    }
+    out.push_byte(14)
+    out.into_vec()
+}
+
+fn push_step(mut out: std.bytes.Bytes, mut pen: drawing.Point, to: drawing.Point) {
+    push_shape_number(mut out, to.x - pen.x)
+    push_shape_number(mut out, to.y - pen.y)
+    pen = to
+}
+
+fn on_grid(p: drawing.Point, scale: f64) -> drawing.Point {
+    drawing.Point.at(grid_number(p.x * scale), grid_number(p.y * scale))
+}
+
+fn grid_number(v: f64) -> f64 { if drawing.is_finite(v) { std.f64.round(std.f64.clamp(v, -15000.0, 15000.0) * GRID) / GRID } else { 0.0 } }

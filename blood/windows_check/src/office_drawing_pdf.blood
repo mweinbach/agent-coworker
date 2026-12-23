@@ -1,4 +1,23 @@
 namespace windows_check
 
+@derive(Copy)
+struct NoPdfFonts {}
+
+pub impl drawing_pdf.Fonts for NoPdfFonts {
+    fn face(f: NoPdfFonts, id: drawing.FaceId) -> Option<drawing_pdf.Face> { .None }
+
+    fn file(f: NoPdfFonts, id: drawing.FaceId) -> [u8] { [] }
+
+    fn outline(f: NoPdfFonts, id: drawing.FaceId, glyph: u32) -> Option<drawing.Path> { .None }
+
+    fn advance(f: NoPdfFonts, id: drawing.FaceId, glyph: u32) -> f64 { 0.0 }
+
+    fn picture(f: NoPdfFonts, id: drawing.FaceId, glyph: u32) -> Option<drawing_pdf.GlyphPicture> { .None }
+}
+
 /// The biggest entry points of `drawing_pdf`, so that they are compiled.
-fn check_drawing_pdf() {}
+fn check_drawing_pdf() {
+    let _ = drawing_pdf.write([], drawing.Pictures.new(), NoPdfFonts {}, mut drawing_pdf.NoShadows {}, drawing_pdf.Info {}) catch {
+        drawing_pdf.Error { .. } => []
+    }
+}

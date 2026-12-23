@@ -1,0 +1,572 @@
+/// The functions for text, and those that see text as bytes.
+namespace vba
+
+/// A letter of the code page of Windows.
+priv fn windows_letter(code: i32) -> u32 fails { Fault } {
+    if code < 0 || code > 255 { fail Fault.new(5) }
+    std.text.windows_1252_char(code.to_u8())
+}
+
+/// The code of a letter in the code page of Windows, or that of a question mark.
+priv fn windows_code(c: u32) -> u8 {
+    if c < 0x80 || (c >= 0xa0 && c <= 0xff) { return c.to_u8() }
+    for code in 0x80..0xa0 { if std.text.windows_1252_char(code.to_u8()) == c { return code.to_u8() } }
+    '?'
+}
+
+priv fn length_of(mut h: Heap, v: Value) -> Value fails { Fault } {
+    match v {
+        .Null => .Null
+        .Bytes(at) => .count(h.blobs[at.to_u64()].value.len() / 2)
+        _ => { let t = to_text(mut h, v)?; .count(count_chars(h, t)) }
+    }
+}
+
+/// `length` letters from a place on, or all that come after it.
+priv fn part_from(mut h: Heap, v: Value, start: u64, length: Value) -> Value fails { Fault } {
+    if v is .Null { return .Null }
+    let t = to_text(mut h, v)?
+    let count = if length is .Missing { std.u64.MAX } else { count_of(h, length)? }
+    let found = part_of(h, t, start, count).to_owned()
+    h.text(move found)
+}
+
+priv fn right_part(mut h: Heap, v: Value, length: Value) -> Value fails { Fault } {
+    let count = count_of(h, length)?
+    if v is .Null { return .Null }
+    let t = to_text(mut h, v)?
+    let all = count_chars(h, t)
+    let found = part_of(h, t, all - std.num.min(all, count), std.u64.MAX).to_owned()
+    h.text(move found)
+}
+
+priv fn middle_part(mut h: Heap, v: Value, start: Value, length: Value) -> Value fails { Fault } {
+    let first = to_long(h, start)?
+    if v is .Null { return .Null }
+    if first < 1 { fail Fault.new(5) }
+    part_from(mut h, v, first.to_u64() - 1, length)?
+}
+
+@derive(Copy, Eq)
+priv enum TextChange { Lower, Upper, Trim, TrimStart, TrimEnd, Reverse }
+
+priv fn changed_text(mut h: Heap, v: Value, change: TextChange) -> Value fails { Fault } {
+    if v is .Null { return .Null }
+    let t = to_text(mut h, v)?
+    h.check(t.len.to_u64() * 2)?
+    let text = h.str_of(t)
+    let first: u64 = 0
+    let end = text.len()
+    if change == .Trim || change == .TrimStart { while first < end && text.byte(first) == ' ' { first += 1 } }
+    if change == .Trim || change == .TrimEnd { while end > first && text.byte(end - 1) == ' ' { end -= 1 } }
+    let changed = match change {
+        .Lower => std.text.lower(text)
+        .Upper => std.text.upper(text)
+        .Reverse => reversed(text)
+        _ => text[first..end].clone()
+    }
+    h.text(move changed)
+}
+
+priv fn reversed(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let end = text.len()
+    while end > 0 {
+        let start = end - 1
+        while !text.is_char_boundary(start) { start -= 1 }
+        out.push(text[start..end])
+        end = start
+    }
+    out
+}
+
+/// A text many times.
+priv fn repeated(mut h: Heap, letter: str, count: u64) -> Value fails { Fault } {
+    h.check(count * letter.len())?
+    h.text(std.text.repeat(letter, count))
+}
+
+priv fn repeated_letter(mut h: Heap, count: Value, letter: Value) -> Value fails { Fault } {
+    let c: u32 = 0
+    if letter is .Text(t) {
+        if t.len == 0 { fail Fault.new(5) }
+        c = std.text.scalar_at(h.str_of(t), 0)
+    } else {
+        c = windows_letter(mod_floor(to_long(h, letter)?.to_i64(), 256).to_i32())?
+    }
+    let n = count_of(h, count)?
+    repeated(mut h, std.text.from_scalar(c), n)?
+}
+
+// Looking for text.
+
+/// Whether to compare by letters: as the argument says, or else as the module says.
+priv fn folds<A: Application>(m: Machine<A>, compare: Value) -> bool fails { Fault } {
+    if compare is .Missing { ignores_case(m) } else { to_long(m.heap, compare)? == 1 }
+}
+
+/// A text in small letters, one for each letter, so that places stay the same.
+priv fn folded(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    if std.text.is_ascii(text) {
+        for i in 0..text.len() { out.push_byte(std.text.ascii_lower(text.byte(i)) & 127) }
+        return out
+    }
+    for c in text.chars() { out.push_scalar(std.text.lower_char(std.text.Char(c))) }
+    out
+}
+
+const SEARCH_PRIME: u64 = 2_147_483_647
+
+/// The base for the sums of a search, and what the first of `size` bytes is multiplied with.
+priv fn search_base(seed: u64, size: u64) -> (u64, u64) {
+    let base = seed % (SEARCH_PRIME - 1_000) + 500
+    let power: u64 = 1
+    for i in 1..size { power = power * base % SEARCH_PRIME }
+    (base, power)
+}
+
+/// Where a text is inside another one, from a place on. Takes about as long as both texts are, whatever is in them.
+priv fn find_text(text: [u8], wanted: [u8], from: u64, seed: u64) -> Option<u64> {
+    let size = wanted.len()
+    if from > text.len() || size > text.len() - from { return .None }
+    // The usual search compares again and again when both texts repeat themselves. That's fine for short ones.
+    if size < 32 || (text.len() - from) < (1 << 24) / size {
+        let at = std.bytes.find(text, from, text.len(), wanted)
+        return if at < text.len() || size == 0 { .Some(at) } else { .None }
+    }
+    // The rest of a division by a prime number moves along. Nobody can know the base.
+    let (base, power) = search_base(seed, size)
+    let goal: u64 = 0
+    let sum: u64 = 0
+    for i in 0..size {
+        goal = (goal * base + wanted[i].to_u64()) % SEARCH_PRIME
+        sum = (sum * base + text[from + i].to_u64()) % SEARCH_PRIME
+    }
+    let at = from
+    while true {
+        if sum == goal && text[at..at + size] == wanted { return .Some(at) }
+        if at + size >= text.len() { return .None }
+        sum = (sum + SEARCH_PRIME - text[at].to_u64() * power % SEARCH_PRIME) % SEARCH_PRIME
+        sum = (sum * base + text[at + size].to_u64()) % SEARCH_PRIME
+        at += 1
+    }
+    .None
+}
+
+priv fn find_in_text<A: Application>(mut m: Machine<A>, first: u64) -> Value fails { Fault } {
+    let count = m.stack.len() - first
+    if count < 2 || count > 4 { fail Fault.new(450) }
+    // The start comes first, but only when it is there.
+    let at = if count == 2 { first } else { first + 1 }
+    let start: i32 = if count == 2 { 1 } else { to_long(m.heap, m.stack[first])? }
+    if start < 1 { fail Fault.new(5) }
+    let a = m.stack[at]
+    let b = m.stack[at + 1]
+    if a is .Null || b is .Null { return .Null }
+    let folds = folds(m, argument(m, at + 2))?
+    let text = to_text(mut m.heap, a)?
+    let wanted = to_text(mut m.heap, b)?
+    let from = start.to_u64() - 1
+    if from >= count_chars(m.heap, text) { return .Long(0) }
+    if !folds { return place_in_text(m.heap, m.heap.str_of(text), m.heap.str_of(wanted), from) }
+    m.heap.check((text.len + wanted.len).to_u64())?
+    place_in_text(m.heap, folded(m.heap.str_of(text)), folded(m.heap.str_of(wanted)), from)
+}
+
+/// The number of the letter where a text starts inside another one, or 0. `from` counts letters.
+priv fn place_in_text(h: Heap, text: str, wanted: str, from: u64) -> Value {
+    let start = char_place(text, 0, from)
+    match find_text(text, wanted, start, h.seed) {
+        .Some(at) => .count(from + std.text.char_count(text[start..at]) + 1)
+        .None => .Long(0)
+    }
+}
+
+priv fn find_from_end<A: Application>(mut m: Machine<A>, a: Value, b: Value, start: Value, compare: Value) -> Value fails { Fault } {
+    let folds = folds(m, compare)?
+    let text = to_text(mut m.heap, a)?
+    let wanted = to_text(mut m.heap, b)?
+    let count = count_chars(m.heap, text)
+    let last = long_or(m.heap, start, -1)?
+    if last < -1 || last == 0 { fail Fault.new(5) }
+    let end = if last == -1 { count } else { last.to_u64() }
+    if end > count { return .Long(0) }
+    if wanted.len == 0 { return .count(end) }
+    m.heap.charge(text.len.to_u64() / 64)?
+    let searched = part_of(m.heap, text, 0, end)
+    if !folds { return last_place(searched, m.heap.str_of(wanted), m.heap.seed) }
+    m.heap.check((text.len + wanted.len).to_u64())?
+    last_place(folded(searched), folded(m.heap.str_of(wanted)), m.heap.seed)
+}
+
+priv fn last_place(text: str, wanted: str, seed: u64) -> Value {
+    let .Some(at) = find_last(text, wanted, seed) else { return .Long(0) }
+    .count(std.text.char_count(text[0..at]) + 1)
+}
+
+/// Where a text is inside another one for the last time.
+priv fn find_last(text: [u8], wanted: [u8], seed: u64) -> Option<u64> {
+    let size = wanted.len()
+    if size == 0 || size > text.len() { return .None }
+    let at = text.len() - size
+    if size < 32 {
+        let first = wanted[0]
+        loop (i = at) {
+            if text[i] == first && text[i..i + size] == wanted { return .Some(i) }
+            if i == 0 { return .None }
+            continue(i - 1)
+        }
+    }
+    // As in [[find_text]], but from the end.
+    let (base, power) = search_base(seed, size)
+    let goal: u64 = 0
+    let sum: u64 = 0
+    for i in 0..size {
+        goal = (goal * base + wanted[size - 1 - i].to_u64()) % SEARCH_PRIME
+        sum = (sum * base + text[at + size - 1 - i].to_u64()) % SEARCH_PRIME
+    }
+    while true {
+        if sum == goal && text[at..at + size] == wanted { return .Some(at) }
+        if at == 0 { return .None }
+        at -= 1
+        let without = sum + SEARCH_PRIME - text[at + size].to_u64() * power % SEARCH_PRIME
+        sum = (without % SEARCH_PRIME * base + text[at].to_u64()) % SEARCH_PRIME
+    }
+    .None
+}
+
+/// Finds one text after the other, also when only its letters have to be the same.
+priv struct Search {
+    /// The text in small letters, when that matters.
+    searched: Option<str>
+    wanted: str
+    /// Letters of what is looked for.
+    width: u64
+    /// Where to go on, in the text and in what is searched.
+    from: u64
+    place: u64
+    seed: u64
+}
+
+priv fn Search.new(text: str, move wanted: str, folds: bool, seed: u64) -> Search {
+    let width = std.text.char_count(wanted)
+    if folds { Search { searched: .Some(folded(text)), wanted: folded(wanted), width, from: 0, place: 0, seed } } else {
+        Search { searched: .None, wanted: wanted, width, from: 0, place: 0, seed }
+    }
+}
+
+/// Where the next one starts and ends in the text.
+priv fn Search.next(mut s: Search, text: str) -> Option<(u64, u64)> {
+    let start = s.from
+    if s.searched is .Some(searched) {
+        let .Some(at) = find_text(searched, s.wanted, s.place, s.seed) else { return .None }
+        // A small letter can have another size, so places are counted in letters.
+        start = char_place(text, s.from, std.text.char_count(searched[s.place..at]))
+        s.from = char_place(text, start, s.width)
+        s.place = at + s.wanted.len()
+        return .Some((start, s.from))
+    }
+    let .Some(at) = find_text(text, s.wanted, start, s.seed) else { return .None }
+    s.from = at + s.wanted.len()
+    .Some((at, s.from))
+}
+
+priv fn replace_text<A: Application>(mut m: Machine<A>, first: u64) -> Value fails { Fault } {
+    let folds = folds(m, argument(m, first + 5))?
+    let whole = to_text(mut m.heap, m.stack[first])?
+    let wanted = to_text(mut m.heap, m.stack[first + 1])?
+    let new = to_text(mut m.heap, m.stack[first + 2])?
+    let start = long_or(m.heap, argument(m, first + 3), 1)?
+    let limit = long_or(m.heap, argument(m, first + 4), -1)?
+    if start < 1 || limit < -1 { fail Fault.new(5) }
+    if start == 1 && (wanted.len == 0 || limit == 0) { return .Text(whole) }
+    let text = part_of(m.heap, whole, start.to_u64() - 1, std.u64.MAX).to_owned()
+    if wanted.len == 0 || limit == 0 { return m.heap.text(move text) }
+    m.heap.check(text.len() * 2)?
+    let search = Search.new(text, m.heap.str_of(wanted).to_owned(), folds, m.heap.seed)
+    let out = ""
+    let from: u64 = 0
+    let left = if limit < 0 { std.u64.MAX } else { limit.to_u64() }
+    while left > 0 {
+        let .Some(hit) = search.next(text) else { break }
+        m.heap.check(out.len() * 2 + new.len.to_u64() + text.len())?
+        out.push(text[from..hit.0])
+        out.push(m.heap.str_of(new))
+        from = hit.1
+        left -= 1
+    }
+    out.push(text[from..text.len()])
+    m.heap.text(move out)
+}
+
+/// An array of texts, which starts at 0.
+priv fn list_of_texts(mut h: Heap, move items: Vec<Value>) -> Value fails { Fault } {
+    let v = h.new_list(0, move items)?
+    if v is .Array(at) { h.arrays[at.to_u64()].value.element = STRING }
+    v
+}
+
+priv fn split_text<A: Application>(mut m: Machine<A>, a: Value, b: Value, c: Value, d: Value) -> Value fails { Fault } {
+    let folds = folds(m, d)?
+    let whole = to_text(mut m.heap, a)?
+    let delimiter = text_or(m.heap, b, " ")?
+    let limit = long_or(m.heap, c, -1)?
+    if whole.len == 0 { return list_of_texts(mut m.heap, [])? }
+    if delimiter.is_empty() { return list_of_texts(mut m.heap, [.Text(whole)])? }
+    m.heap.check(whole.len.to_u64() * 2)?
+    let text = m.heap.str_of(whole).to_owned()
+    let search = Search.new(text, delimiter, folds, m.heap.seed)
+    let parts: Vec<Value> = []
+    let from: u64 = 0
+    let most = if limit < 0 { std.u64.MAX } else { std.num.max(limit, 1).to_u64() }
+    while parts.len() + 1 < most {
+        let .Some(hit) = search.next(text) else { break }
+        m.heap.check(100)?
+        parts.push(m.heap.text(text[from..hit.0].clone()))
+        from = hit.1
+    }
+    parts.push(m.heap.text(text[from..text.len()].clone()))
+    list_of_texts(mut m.heap, move parts)?
+}
+
+/// The items of an array with one dimension.
+priv fn listed_items(h: Heap, v: Value) -> Vec<Value> fails { Fault } {
+    let .Array(at) = v else { fail Fault.new(13) }
+    if h.arrays[at.to_u64()].value.dimensions.len() > 1 { fail Fault.new(13) }
+    h.arrays[at.to_u64()].value.items.clone()
+}
+
+priv fn join_texts(mut h: Heap, a: Value, b: Value) -> Value fails { Fault } {
+    let items = listed_items(h, a)?
+    let delimiter = text_or(h, b, " ")?
+    let size: u64 = 0
+    for v in items { size += delimiter.len() + if v is .Text(t) { t.len.to_u64() } else { 8 } }
+    h.check(size)?
+    let out = std.text.with_capacity(size)
+    for i in 0..items.len() {
+        if i > 0 { out.push(delimiter) }
+        push_value(h, mut out, items[i])?
+        if out.len() > size { h.check(out.len())? }
+    }
+    h.text(move out)
+}
+
+priv fn filter_texts<A: Application>(mut m: Machine<A>, a: Value, b: Value, c: Value, d: Value) -> Value fails { Fault } {
+    let folds = folds(m, d)?
+    let wanted = to_str(m.heap, b)?
+    if folds { wanted = folded(wanted) }
+    let keeps = if c is .Missing { true } else { to_bool(m.heap, c)? }
+    let out: Vec<Value> = []
+    for v in listed_items(m.heap, a)? {
+        let t = to_text(mut m.heap, v)?
+        let has = if folds {
+            find_text(folded(m.heap.str_of(t)), wanted, 0, m.heap.seed).is_some()
+        } else {
+            find_text(m.heap.str_of(t), wanted, 0, m.heap.seed).is_some()
+        }
+        if has == keeps { out.push(.Text(t)) }
+        m.heap.charge(1 + t.len.to_u64() / BYTES_PER_STEP)?
+    }
+    list_of_texts(mut m.heap, move out)?
+}
+
+priv fn compare_texts<A: Application>(mut m: Machine<A>, a: Value, b: Value, c: Value) -> Value fails { Fault } {
+    if a is .Null || b is .Null { return .Null }
+    let folds = folds(m, c)?
+    let x = to_text(mut m.heap, a)?
+    let y = to_text(mut m.heap, b)?
+    .Integer(match compare_text(m.heap.str_of(x), m.heap.str_of(y), folds) { .Less => -1, .Equal => 0, .Greater => 1 })
+}
+
+// Letters and their codes.
+
+priv fn letter_code(mut h: Heap, v: Value, is_ansi: bool) -> Value fails { Fault } {
+    if !is_ansi {
+        if v is .Bytes(at) {
+            let bytes = h.blobs[at.to_u64()].value
+            if bytes.len() >= 2 { return .Integer(low_i16(unit_at(bytes, 0).to_i64())) }
+        }
+    }
+    let t = to_text(mut h, v)?
+    if t.len == 0 { fail Fault.new(5) }
+    let c = std.text.scalar_at(h.str_of(t), 0)
+    if is_ansi { return .Integer(windows_code(c).to_i16()) }
+    // Codes over 32767 are negative, as in VBA. A letter with a longer code has two of them.
+    let unit = if c > 0xffff { 0xd800 + ((c - 0x1_0000) >> 10) } else { c }
+    .Integer(low_i16(unit.to_i64()))
+}
+
+priv fn wide_letter(mut h: Heap, v: Value) -> Value fails { Fault } {
+    let code = to_long(h, v)?
+    // Large codes can be written as negative numbers.
+    if code < 0 { code += 0x1_0000 }
+    if code < 0 || code > 0xffff { fail Fault.new(5) }
+    // Half of a letter waits for its other half.
+    bytes_value(mut h, [(code & 0xff).to_u8(), (code >> 8).to_u8()])?
+}
+
+/// A number as Str writes it: with room for a sign, and without a zero before the point.
+priv fn shown_number(mut h: Heap, v: Value) -> Value fails { Fault } {
+    if v is .Bool(_) | .Date(_) { return .Text(to_text(mut h, v)?) }
+    let text = to_str(h, if v.is_number() { v } else { .Double(to_double(h, v)?) })?
+    let out = if text.starts_with("-") { "-" } else { " " }
+    let from: u64 = if text.starts_with("-") { 1 } else { 0 }
+    if text.byte(from) == '0' && text.len() > from + 1 { from += 1 }
+    out.push(text[from..text.len()])
+    h.text(move out)
+}
+
+/// The number at the start of a text, where spaces do not matter.
+priv fn leading_number(raw: str) -> f64 {
+    let text = ""
+    let count: u64 = 0
+    for c in raw.chars() {
+        if is_space(c) { continue }
+        text.push_scalar(c)
+        count += 1
+        if count == 400 { break }
+    }
+    if text.len() >= 2 && text.byte(0) == '&' {
+        let radix: u8 = match text.byte(1) { 'h' | 'H' => 16, 'o' | 'O' => 8, _ => 0 }
+        if radix != 0 {
+            let end: u64 = 2
+            while end < text.len() && is_digit_of(text.byte(end), radix) { end += 1 }
+            return parse_number(text[0..end]) ?? 0.0
+        }
+    }
+    let end: u64 = 0
+    let has_point = false
+    let has_exponent = false
+    let previous: u8 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let is_exponent = c == 'e' || c == 'E' || c == 'd' || c == 'D'
+        if is_digit(c) { end = i + 1 } else if c == '.' && !has_point && !has_exponent { has_point = true } else if (c == '+' || c == '-')
+            && (i == 0 || previous == 'e' || previous == 'E' || previous == 'd' || previous == 'D') {} else if is_exponent && !has_exponent && end > 0 {
+            has_exponent = true
+        } else { break }
+        previous = c
+    }
+    let number = ""
+    for i in 0..end {
+        let c = text.byte(i)
+        number.push_byte(if c == 'd' || c == 'D' { 'e' } else { c & 127 })
+    }
+    parse_double(number) ?? 0.0
+}
+
+priv fn is_digit_of(c: u8, radix: u8) -> bool {
+    if radix == 8 { return c >= '0' && c <= '7' }
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+/// The bits of a whole number, as many as its type has.
+priv fn bits_of(h: Heap, v: Value) -> u64 fails { Fault } {
+    let whole = to_whole(h, v)?
+    let bits = if whole < 0 { std.u64.MAX - (0 - (whole + 1)).to_u64() } else { whole.to_u64() }
+    if v is .Integer(_) { return bits & 0xffff }
+    if fits_long(whole) { bits & 0xffff_ffff } else { bits }
+}
+
+priv fn octal(bits: u64) -> str {
+    let digits: Vec<u8> = []
+    let left = bits
+    while left > 0 || digits.is_empty() {
+        digits.push('0' + (left % 8).to_u8())
+        left = left / 8
+    }
+    let out = ""
+    for i in 0..digits.len() { out.push_byte(digits[digits.len() - 1 - i] & 127) }
+    out
+}
+
+// Bytes.
+
+priv fn part_of_bytes(mut h: Heap, v: Value, start: u64, length: Value) -> Value fails { Fault } {
+    if v is .Null { return .Null }
+    let bytes = to_bytes(h, v)?
+    let count = if length is .Missing { std.u64.MAX } else { count_of(h, length)? }
+    let first = std.num.min(start, bytes.len())
+    let end = first + std.num.min(count, bytes.len() - first)
+    bytes_value(mut h, bytes.slice(first, end))?
+}
+
+priv fn find_in_bytes<A: Application>(m: Machine<A>, first: u64) -> Value fails { Fault } {
+    let count = m.stack.len() - first
+    if count < 2 || count > 4 { fail Fault.new(450) }
+    let at = if count == 2 { first } else { first + 1 }
+    let start: u64 = if count == 2 { 1 } else { count_of(m.heap, m.stack[first])? }
+    if m.stack[at] is .Null || m.stack[at + 1] is .Null { return .Null }
+    if start < 1 { fail Fault.new(5) }
+    let text = to_bytes(m.heap, m.stack[at])?
+    let wanted = to_bytes(m.heap, m.stack[at + 1])?
+    if start > text.len() { return .Long(0) }
+    if find_text(text, wanted, start - 1, m.heap.seed) is .Some(found) { .count(found + 1) } else { .Long(0) }
+}
+
+const TO_UPPER: i32 = 1
+const TO_LOWER: i32 = 2
+const TO_WIDE: i32 = 4
+const TO_NARROW: i32 = 8
+const TO_KATAKANA: i32 = 16
+const TO_HIRAGANA: i32 = 32
+const TO_UNICODE: i32 = 64
+const FROM_UNICODE: i32 = 128
+
+/// StrConv: changes the letters of a text, as the bits of `how` say.
+priv fn converted_text(mut h: Heap, v: Value, how: i32) -> Value fails { Fault } {
+    if v is .Null { return .Null }
+    if how < 1 || how > 255 { fail Fault.new(5) }
+    if how & TO_UNICODE != 0 {
+        let bytes = to_bytes(h, v)?
+        h.check(bytes.len() * 2)?
+        let out = std.text.with_capacity(bytes.len())
+        for b in bytes { out.push_scalar(std.text.windows_1252_char(b)) }
+        return h.text(move out)
+    }
+    let t = to_text(mut h, v)?
+    h.check(t.len.to_u64() * 4)?
+    let text = match how & 3 {
+        0 => h.str_of(t).to_owned()
+        TO_UPPER => std.text.upper(h.str_of(t))
+        TO_LOWER => std.text.lower(h.str_of(t))
+        _ => with_capitals(h.str_of(t))
+    }
+    if how & (TO_WIDE | TO_NARROW | TO_KATAKANA | TO_HIRAGANA) != 0 {
+        let out = std.text.with_capacity(text.len())
+        for c in text.chars() { out.push_scalar(moved_letter(c, how)) }
+        text = out
+    }
+    if how & FROM_UNICODE == 0 { return h.text(move text) }
+    let bytes: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text.chars() { bytes.push(windows_code(c)) }
+    bytes_value(mut h, move bytes)?
+}
+
+/// The wide or narrow form of a letter, or the one of the other Japanese alphabet.
+priv fn moved_letter(c: u32, how: i32) -> u32 {
+    if how & TO_WIDE != 0 {
+        if c == ' ' { return 0x3000 }
+        if c >= '!' && c <= '~' { return c + 0xfee0 }
+    }
+    if how & TO_NARROW != 0 {
+        if c == 0x3000 { return ' ' }
+        if c >= 0xff01 && c <= 0xff5e { return c - 0xfee0 }
+    }
+    if how & TO_KATAKANA != 0 && c >= 0x3041 && c <= 0x3096 { return c + 0x60 }
+    if how & TO_HIRAGANA != 0 && c >= 0x30a1 && c <= 0x30f6 { return c - 0x60 }
+    c
+}
+
+/// Each word with a capital letter.
+priv fn with_capitals(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let is_start = true
+    for c in text.chars() {
+        let letter = std.text.Char(c)
+        out.push_scalar(if is_start { std.text.upper_char(letter) } else { std.text.lower_char(letter) })
+        is_start = is_space(c) || c == 0
+    }
+    out
+}

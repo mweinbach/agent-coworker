@@ -1,0 +1,104 @@
+namespace vba
+
+test "values become text as in VBA" {
+    let h = Heap.new()
+    let cases: Vec<(Value, str)> = [
+        (.Double(0.1 + 0.2), "0.3"), (.Double(1e15), "1E+15"), (.Double(-1.5e-7), "-1.5E-07"), (.Single(1.1), "1.1")
+        (.Currency(-125_000), "-12.5"), (.Bool(true), "True"), (.Error(2042), "Error 2042"), (.Empty, ""), (.Date(1.0), "12/31/1899")
+    ]
+    for c in cases { assert to_str(h, c.0)? == c.1 }
+    assert number_of_text(try to_str(h, .Null)) == 94
+    assert number_of_text(try to_str(h, .Nothing)) == 91
+}
+
+priv fn number_of_text(r: Result<str, Fault>) -> i32 { match r { .Ok(_) => 0, .Err(e) => e.number } }
+
+test "Like knows sets, digits, and signs that stand for anything" {
+    let h = Heap.new()
+    let cases: Vec<(str, str, bool)> = [
+        ("F", "[A-Z]", true), ("f", "[!A-Z]", true), ("a2a", "a#a", true), ("aM5b", "a[L-P]#[!c-e]", true), ("BAT123khg", "B?T*", true)
+        ("CAT123khg", "B?T*", false), ("a-", "a[x-]", true), ("", "*", true), ("abcabd", "*ab?", true), ("ab", "a[]b", true)
+        ("äb", "?b", true), ("abc", "abc*d", false)
+    ]
+    for c in cases {
+        let text = h.new_text(c.0.clone())
+        let pattern = h.new_text(c.1.clone())
+        assert is_like(mut h, text, pattern, false)? == c.2
+    }
+    let text = h.new_text("a")
+    let bad = h.new_text("[a")
+    assert (try is_like(mut h, text, bad, false)).is_err()
+    // A pattern that starts over again and again counts its steps.
+    h.most_work = 1_000_000
+    let long = h.new_text(std.text.repeat("a", 1_000_000))
+    let slow = h.new_text("*${std.text.repeat("a", 500_000)}b")
+    assert (try is_like(mut h, long, slow, false)).is_err()
+}
+
+test "text goes on in the same memory" {
+    let h = Heap.new()
+    let v = h.text(std.text.repeat("x", 100))
+    h.hold(v)
+    let first = v
+    for i in 0..1000 {
+        let next = join(mut h, v, .Integer(7))?
+        h.hold(next)
+        h.let_go(v)
+        v = next
+        clean(mut h)
+    }
+    let .Text(t) = v else { assert false; return }
+    assert t.len == 1100
+    let .Text(start) = first else { assert false; return }
+    assert start.at == t.at
+    assert h.str_of(start) == std.text.repeat("x", 100)
+    // The first text goes on in another way, which needs a copy.
+    let other = join(mut h, first, .Bool(true))?
+    assert to_str(h, other)?.ends_with("xTrue")
+    assert to_str(h, v)?.ends_with("x${std.text.repeat("7", 1000)}")
+    h.let_go(v)
+    clean(mut h)
+    assert h.memory() == 0
+}
+
+test "what nothing holds is freed, also deep inside" {
+    let h = Heap.new()
+    let v: Value = .Empty
+    for i in 0..60 {
+        let text = h.text("some text that is a little longer")
+        v = h.new_list(0, [v, text])?
+    }
+    h.hold(v)
+    clean(mut h)
+    assert h.memory() > 60 * 33
+    h.let_go(v)
+    clean(mut h)
+    assert h.memory() == 0
+}
+
+test "a procedure leaves what is older than its call" {
+    let h = Heap.new()
+    let old = h.text("old")
+    h.hold(old)
+    clean(mut h)
+    enter_level(mut h)
+    h.let_go(old)
+    let _young = h.text("young")
+    clean(mut h)
+    assert h.memory() == 48 + 3
+    leave_level(mut h)
+    assert to_str(h, old)? == "old"
+    clean(mut h)
+    assert h.memory() == 0
+}
+
+test "bytes that make no letters stay bytes" {
+    let h = Heap.new()
+    let half = bytes_value(mut h, [0x3d, 0xd8])?
+    assert half is .Bytes(_)
+    let rest = bytes_value(mut h, [0x00, 0xde])?
+    let whole = join(mut h, half, rest)?
+    assert to_str(h, whole)? == "😀"
+    assert to_str(h, half)? == "\u{fffd}"
+    assert encode_units("aé😀") == [0x61, 0, 0xe9, 0, 0x3d, 0xd8, 0x00, 0xde]
+}

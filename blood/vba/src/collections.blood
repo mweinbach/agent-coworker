@@ -1,0 +1,460 @@
+/// Collection and Scripting.Dictionary.
+namespace vba
+
+/// What an item of a collection counts for.
+const COLLECTION_BYTES: u64 = 96
+const DICTIONARY_BYTES: u64 = 192
+/// Numbers in an index before it is made anew.
+const MAX_NUMBER: u32 = 4_000_000_000
+
+/// What a key has to be equal to. Numbers of all types are the same key when they are equal.
+@derive(Copy)
+priv struct Key { form: KeyForm, bits: u64, text: TextId }
+
+@derive(Copy, Eq)
+priv enum KeyForm { Empty, Number, Text, Object }
+
+priv fn new_more(seed: u64) -> More { More { keys: [], index: new_index(seed), numbers: [], is_sorted: true, next: 0, first: 0, count: 0, ignores_case: false } }
+
+priv fn new_collection(mut h: Heap, kind: ObjectKind) -> Value {
+    let object = empty_object(kind, NONE)
+    object.more.push(new_more(h.seed))
+    .Object(add_object(mut h, move object))
+}
+
+priv fn key_of(mut h: Heap, v: Value) -> Key fails { Fault } {
+    let none = TextId { at: 0, len: 0 }
+    match v {
+        .Text(text) => Key { form: .Text, bits: 0, text }
+        .Long(n) => Key { form: .Number, bits: n.to_f64().to_bits(), text: none }
+        .Empty | .Missing => Key { form: .Empty, bits: 0, text: none }
+        .Object(id) => Key { form: .Object, bits: id.to_u64(), text: none }
+        .Error(_) => {
+            let text = to_text(mut h, v)?
+            Key { form: .Text, bits: 0, text }
+        }
+        // Minus zero is zero.
+        _ => Key { form: .Number, bits: (to_double(h, v)? + 0.0).to_bits(), text: none }
+    }
+}
+
+priv fn hash_key(h: Heap, key: Key, folds: bool) -> u64 {
+    match key.form {
+        .Empty => 1
+        .Number => half(mix(key.bits, h.seed))
+        .Object => half(mix(key.bits + 7, h.seed ^ 0x55))
+        .Text => if folds { hash_text(folded(h.str_of(key.text)), h.seed) } else { hash_text(h.str_of(key.text), h.seed) }
+    }
+}
+
+/// Whether two texts are the same when only the letters matter.
+priv fn is_same_folded(a: str, b: str) -> bool {
+    if !std.text.is_ascii(a) || !std.text.is_ascii(b) { return folded(a) == folded(b) }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) { return false } }
+    true
+}
+
+priv fn fits_key(h: Heap, stored: Value, key: Key, folds: bool) -> bool {
+    match stored {
+        .Text(text) => key.form == .Text && (if folds { is_same_folded(h.str_of(text), h.str_of(key.text)) } else { h.str_of(text) == h.str_of(key.text) })
+        .Long(n) => key.form == .Number && n.to_f64().to_bits() == key.bits
+        .Empty => key.form == .Empty
+        .Missing => false
+        .Object(id) => key.form == .Object && id.to_u64() == key.bits
+        .Error(_) => {
+            if key.form != .Text { return false }
+            let text = to_str(h, stored) catch { Fault { .. } => { return false } }
+            if folds { is_same_folded(text, h.str_of(key.text)) } else { text == h.str_of(key.text) }
+        }
+        _ => {
+            if key.form != .Number { return false }
+            let number = to_double(h, stored) catch { Fault { .. } => { return false } }
+            (number + 0.0).to_bits() == key.bits
+        }
+    }
+}
+
+/// The place of a key among the items of a dictionary or collection.
+priv fn find_key(h: Heap, id: u32, key: Key, hash: u64) -> Option<u64> {
+    let more = h.objects[id.to_u64()].value.more[0]
+    if more.index.slots.is_empty() { return .None }
+    let slot = first_slot(more.index, hash)
+    while more.index.slots[slot] != 0 {
+        let s = more.index.slots[slot]
+        if s >> 32 == hash {
+            let number = (s & NUMBER) - 1
+            let at = if more.numbers.is_empty() { number } else { place_of_number(more, number.to_u32()) }
+            if fits_key(h, more.keys[at], key, more.ignores_case) { return .Some(at) }
+        }
+        slot = next_slot(more.index, slot)
+    }
+    .None
+}
+
+/// The place of an item of a collection by its number.
+priv fn place_of_number(more: More, number: u32) -> u64 {
+    let low = more.first
+    let high = more.numbers.len()
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if more.numbers[middle] <= number { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// Gives the items of a collection new numbers in their order.
+priv fn renumber(mut h: Heap, id: u32) {
+    let at = id.to_u64()
+    clear_index(mut h.objects[at].value.more[0].index)
+    let next: u32 = 0
+    for i in 0..h.objects[at].value.more[0].keys.len() {
+        h.objects[at].value.more[0].numbers[i] = next
+        if h.objects[at].value.more[0].keys[i] is .Text(t) {
+            let hash = hash_text(h.str_of(t), h.seed)
+            add_to_index(mut h.objects[at].value.more[0].index, hash, next)
+        }
+        next += 1
+    }
+    h.objects[at].value.more[0].next = next
+    h.objects[at].value.more[0].is_sorted = true
+}
+
+priv fn collection_count(h: Heap, id: u32) -> u64 { h.objects[id.to_u64()].value.items.len() - h.objects[id.to_u64()].value.more[0].first }
+
+/// The place of an item of a collection by its key or number.
+priv fn collection_place(mut h: Heap, id: u32, key: Value) -> u64 fails { Fault } {
+    if key is .Text(_) {
+        if !h.objects[id.to_u64()].value.more[0].is_sorted { renumber(mut h, id) }
+        let k = lower_key(mut h, key)?
+        let .Some(at) = find_key(h, id, k, hash_key(h, k, false)) else { fail Fault.new(5) }
+        return at
+    }
+    let n = to_double(h, key)?.round_ties_even()
+    if n >= 1.0 && n <= collection_count(h, id).to_f64() { h.objects[id.to_u64()].value.more[0].first + n.to_i64().to_u64() - 1 } else { fail Fault.new(9) }
+}
+
+/// Keys of collections are kept in small letters.
+priv fn lower_key(mut h: Heap, key: Value) -> Key fails { Fault } {
+    let k = key_of(mut h, key)?
+    let is_lower = true
+    let text = h.str_of(k.text)
+    for i in 0..text.len() { if text.byte(i) >= 'A' && (text.byte(i) <= 'Z' || text.byte(i) >= 128) { is_lower = false } }
+    if is_lower { return k }
+    h.check(text.len())?
+    let small = folded(h.str_of(k.text))
+    Key { form: .Text, bits: 0, text: h.new_text(move small) }
+}
+
+priv fn add_to_collection(mut h: Heap, id: u32, item: Value, key: Value, before: Value, after: Value) fails { Fault } {
+    h.check(COLLECTION_BYTES)?
+    let object = id.to_u64()
+    let stored: Value = .Missing
+    if key is .Text(_) { stored = .Text(lower_key(mut h, key)?.text) } else { if !key.is_missing() { fail Fault.new(13) } }
+    let end = h.objects[object].value.items.len()
+    let at = end
+    if !after.is_missing() { at = collection_place(mut h, id, after)? + 1 } else { if !before.is_missing() { at = collection_place(mut h, id, before)? } }
+    if h.objects[object].value.more[0].next >= MAX_NUMBER { renumber(mut h, id) }
+    let number = h.objects[object].value.more[0].next
+    if stored is .Text(text) {
+        if !h.objects[object].value.more[0].is_sorted { renumber(mut h, id); number = h.objects[object].value.more[0].next }
+        let k = Key { form: .Text, bits: 0, text }
+        let hash = hash_key(h, k, false)
+        if find_key(h, id, k, hash).is_some() { fail Fault.new(457) }
+        add_to_index(mut h.objects[object].value.more[0].index, hash, number)
+    }
+    h.hold(item)
+    h.hold(stored)
+    h.objects[object].value.more[0].next = number + 1
+    if at == end {
+        h.objects[object].value.items.push(item)
+        h.objects[object].value.more[0].keys.push(stored)
+        h.objects[object].value.more[0].numbers.push(number)
+    } else {
+        insert_place(mut h.objects[object].value.items, at, item)
+        insert_place(mut h.objects[object].value.more[0].keys, at, stored)
+        h.objects[object].value.more[0].numbers.insert(at, number) catch { NotFound { .. } => { h.objects[object].value.more[0].numbers.push(number) } }
+        h.objects[object].value.more[0].is_sorted = false
+    }
+    charge_object(mut h, id, COLLECTION_BYTES.to_i64())
+}
+
+priv fn remove_from_collection(mut h: Heap, id: u32, key: Value) fails { Fault } {
+    let at = collection_place(mut h, id, key)?
+    let object = id.to_u64()
+    let item = h.objects[object].value.items[at]
+    let stored = h.objects[object].value.more[0].keys[at]
+    if stored is .Text(t) {
+        let hash = hash_text(h.str_of(t), h.seed)
+        let number = h.objects[object].value.more[0].numbers[at]
+        remove_from_index(mut h.objects[object].value.more[0].index, hash, number)
+    }
+    let first = h.objects[object].value.more[0].first
+    if at == first {
+        // Items are often taken from the start, so the others stay where they are until many are gone.
+        h.objects[object].value.items[at] = .Empty
+        h.objects[object].value.more[0].keys[at] = .Missing
+        first += 1
+        let count = h.objects[object].value.items.len()
+        if first == count || (first > 32 && first * 2 > count) {
+            h.objects[object].value.items = h.objects[object].value.items.slice(first, count)
+            h.objects[object].value.more[0].keys = h.objects[object].value.more[0].keys.slice(first, count)
+            h.objects[object].value.more[0].numbers = h.objects[object].value.more[0].numbers.slice(first, count)
+            first = 0
+        }
+        h.objects[object].value.more[0].first = first
+    } else {
+        remove_place(mut h.objects[object].value.items, at)
+        remove_place(mut h.objects[object].value.more[0].keys, at)
+        let _ignored = h.objects[object].value.more[0].numbers.remove(at) catch { NotFound { .. } => 0 }
+    }
+    charge_object(mut h, id, 0 - COLLECTION_BYTES.to_i64())
+    h.let_go(item)
+    h.let_go(stored)
+}
+
+/// Puts a value in a list at a place, or at the end.
+priv fn insert_place(mut values: Vec<Value>, at: u64, v: Value) { values.insert(at, v) catch { NotFound { .. } => { values.push(v) } } }
+
+priv fn remove_place(mut values: Vec<Value>, at: u64) { let _ignored = values.remove(at) catch { NotFound { .. } => .Empty } }
+
+priv fn collection_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
+    match name {
+        "" | "item" => {
+            let index = plain(mut m, ask, args.bind(["index"])?[0])?
+            let at = collection_place(mut m.heap, id, index)?
+            m.heap.objects[id.to_u64()].value.items[at]
+        }
+        "count" => .count(collection_count(m.heap, id))
+        "add" => {
+            let given = args.bind(["item", "key", "before", "after"])?
+            let key = plain(mut m, ask, given[1])?
+            add_to_collection(mut m.heap, id, given[0], key, given[2], given[3])?
+            .Empty
+        }
+        "remove" => {
+            let index = plain(mut m, ask, args.bind(["index"])?[0])?
+            remove_from_collection(mut m.heap, id, index)?
+            .Empty
+        }
+        "_newenum" => .Object(id)
+        _ => { fail Fault.new(438) }
+    }
+}
+
+// Dictionary.
+
+priv fn dictionary_place(mut h: Heap, id: u32, key: Value) -> Option<u64> fails { Fault } {
+    let k = key_of(mut h, key)?
+    find_key(h, id, k, hash_key(h, k, h.objects[id.to_u64()].value.more[0].ignores_case))
+}
+
+/// Gives a key a value, and adds the key when it is new.
+priv fn put_in_dictionary(mut h: Heap, id: u32, key: Value, item: Value) fails { Fault } {
+    let object = id.to_u64()
+    let k = key_of(mut h, key)?
+    let hash = hash_key(h, k, h.objects[object].value.more[0].ignores_case)
+    if find_key(h, id, k, hash) is .Some(at) {
+        let old = h.objects[object].value.items[at]
+        h.hold(item)
+        h.objects[object].value.items[at] = item
+        h.let_go(old)
+        return
+    }
+    append_to_dictionary(mut h, id, key, item, hash)?
+}
+
+priv fn append_to_dictionary(mut h: Heap, id: u32, key: Value, item: Value, hash: u64) fails { Fault } {
+    h.check(DICTIONARY_BYTES)?
+    let object = id.to_u64()
+    let stored: Value = if key.is_missing() { .Empty } else { key }
+    h.hold(stored)
+    h.hold(item)
+    let at = h.objects[object].value.items.len()
+    h.objects[object].value.items.push(item)
+    h.objects[object].value.more[0].keys.push(stored)
+    h.objects[object].value.more[0].count += 1
+    add_to_index(mut h.objects[object].value.more[0].index, hash, at.to_u32())
+    charge_object(mut h, id, DICTIONARY_BYTES.to_i64())
+}
+
+priv fn remove_from_dictionary(mut h: Heap, id: u32, key: Value) fails { Fault } {
+    let object = id.to_u64()
+    let k = key_of(mut h, key)?
+    let hash = hash_key(h, k, h.objects[object].value.more[0].ignores_case)
+    let .Some(at) = find_key(h, id, k, hash) else { fail Fault.with(32811, "The dictionary has no such key.") }
+    let stored = h.objects[object].value.more[0].keys[at]
+    let item = h.objects[object].value.items[at]
+    h.objects[object].value.more[0].keys[at] = .Missing
+    h.objects[object].value.items[at] = .Empty
+    h.objects[object].value.more[0].count -= 1
+    remove_from_index(mut h.objects[object].value.more[0].index, hash, at.to_u32())
+    charge_object(mut h, id, 0 - DICTIONARY_BYTES.to_i64())
+    h.let_go(stored)
+    h.let_go(item)
+    if h.objects[object].value.items.len() > h.objects[object].value.more[0].count * 2 + 16 { close_gaps(mut h, object) }
+}
+
+/// Moves the items of a dictionary together after many were removed.
+priv fn close_gaps(mut h: Heap, object: u64) {
+    let slots = std.mem.take(mut h.objects[object].value.more[0].index.slots)
+    let count = h.objects[object].value.items.len()
+    let hashes: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { hashes.push(0) }
+    for s in slots { if s != 0 { hashes[(s & NUMBER) - 1] = s >> 32 } }
+    let keys: Vec<Value> = []
+    let items: Vec<Value> = []
+    clear_index(mut h.objects[object].value.more[0].index)
+    for i in 0..count {
+        let key = h.objects[object].value.more[0].keys[i]
+        if key.is_missing() { continue }
+        add_to_index(mut h.objects[object].value.more[0].index, hashes[i], keys.len().to_u32())
+        keys.push(key)
+        items.push(h.objects[object].value.items[i])
+    }
+    h.objects[object].value.more[0].keys = keys
+    h.objects[object].value.items = items
+}
+
+priv fn rename_in_dictionary(mut h: Heap, id: u32, old: Value, new: Value) fails { Fault } {
+    let object = id.to_u64()
+    let folds = h.objects[object].value.more[0].ignores_case
+    let from = key_of(mut h, old)?
+    let to = key_of(mut h, new)?
+    let hash = hash_key(h, to, folds)
+    if find_key(h, id, to, hash).is_some() { fail Fault.new(457) }
+    let old_hash = hash_key(h, from, folds)
+    let .Some(at) = find_key(h, id, from, old_hash) else { fail Fault.new(32811) }
+    let stored = h.objects[object].value.more[0].keys[at]
+    let key: Value = if new.is_missing() { .Empty } else { new }
+    h.hold(key)
+    h.objects[object].value.more[0].keys[at] = key
+    remove_from_index(mut h.objects[object].value.more[0].index, old_hash, at.to_u32())
+    add_to_index(mut h.objects[object].value.more[0].index, hash, at.to_u32())
+    h.let_go(stored)
+}
+
+priv fn clear_dictionary(mut h: Heap, id: u32) {
+    let object = id.to_u64()
+    let folds = h.objects[object].value.more[0].ignores_case
+    let count = h.objects[object].value.more[0].count
+    let items = std.mem.take(mut h.objects[object].value.items)
+    let old = std.mem.replace(mut h.objects[object].value.more[0], new_more(h.seed))
+    h.objects[object].value.more[0].ignores_case = folds
+    charge_object(mut h, id, 0 - (count * DICTIONARY_BYTES).to_i64())
+    for v in items { h.let_go(v) }
+    for v in old.keys { h.let_go(v) }
+}
+
+/// The keys of a dictionary in the order in which they were added, or its items.
+priv fn dictionary_values(h: Heap, id: u32, of_keys: bool) -> Vec<Value> {
+    let object = h.objects[id.to_u64()].value
+    let out: Vec<Value> = Vec.with_capacity(object.more[0].count)
+    for i in 0..object.items.len() {
+        if !object.more[0].keys[i].is_missing() { out.push(if of_keys { object.more[0].keys[i] } else { object.items[i] }) }
+    }
+    out
+}
+
+/// The only argument, which is a key. A thing with a value as a key means its value.
+priv fn key_argument<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut args: Args) -> Value fails { Fault } { plain_key(mut m, ask, args.bind(["key"])?[0])? }
+
+/// An object of a class without a default member is a key itself. Of others, such as a cell, it's the value.
+priv fn plain_key<A: Application>(mut m: Machine<A>, ask: Request -> Reply, v: Value) -> Value fails { Fault } {
+    if v is .Object(id) {
+        let object = m.heap.objects[id.to_u64()].value
+        if object.kind == .Instance && object.thing.kind == 0 && m.modules[object.module.to_u64()].default_member.is_none() { return v }
+    }
+    plain(mut m, ask, v)?
+}
+
+priv fn dictionary_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
+    let object = id.to_u64()
+    match name {
+        "" | "item" => {
+            let key = key_argument(mut m, ask, mut args)?
+            if dictionary_place(mut m.heap, id, key)? is .Some(at) { return m.heap.objects[object].value.items[at] }
+            // Asking for a key adds it.
+            put_in_dictionary(mut m.heap, id, key, .Empty)?
+            .Empty
+        }
+        "exists" => {
+            let key = key_argument(mut m, ask, mut args)?
+            .Bool(dictionary_place(mut m.heap, id, key)?.is_some())
+        }
+        "count" => .count(m.heap.objects[object].value.more[0].count)
+        "keys" | "items" => {
+            m.heap.check(m.heap.objects[object].value.more[0].count * VALUE_BYTES)?
+            m.heap.new_list(0, dictionary_values(m.heap, id, name == "keys"))?
+        }
+        "comparemode" => .Long(if m.heap.objects[object].value.more[0].ignores_case { 1 } else { 0 })
+        "add" => {
+            let given = args.bind(["key", "item"])?
+            let key = plain_key(mut m, ask, given[0])?
+            let k = key_of(mut m.heap, key)?
+            let hash = hash_key(m.heap, k, m.heap.objects[object].value.more[0].ignores_case)
+            if find_key(m.heap, id, k, hash).is_some() { fail Fault.new(457) }
+            append_to_dictionary(mut m.heap, id, key, given[1], hash)?
+            .Empty
+        }
+        "remove" => {
+            let key = key_argument(mut m, ask, mut args)?
+            remove_from_dictionary(mut m.heap, id, key)?
+            .Empty
+        }
+        "removeall" => {
+            clear_dictionary(mut m.heap, id)
+            .Empty
+        }
+        _ => { fail Fault.new(438) }
+    }
+}
+
+priv fn put_dictionary_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args, value: Value) fails { Fault } {
+    match name {
+        "" | "item" => {
+            let key = key_argument(mut m, ask, mut args)?
+            put_in_dictionary(mut m.heap, id, key, value)?
+        }
+        "key" => {
+            let key = key_argument(mut m, ask, mut args)?
+            let new = plain_key(mut m, ask, value)?
+            rename_in_dictionary(mut m.heap, id, key, new)?
+        }
+        "comparemode" => {
+            if m.heap.objects[id.to_u64()].value.more[0].count > 0 { fail Fault.new(5) }
+            let folds = long_or(m.heap, value, 0)? == 1
+            m.heap.objects[id.to_u64()].value.more[0].ignores_case = folds
+        }
+        _ => { fail Fault.new(438) }
+    }
+}
+
+/// Does the most frequent things with a dictionary or collection without a list of arguments. The object and its only argument are
+/// on the stack at `at`, and the result takes their place.
+priv fn quick_member<A: Application>(mut m: Machine<A>, id: u32, kind: ObjectKind, site: u32, at: u64) -> bool fails { Fault } {
+    if kind != .Dictionary && kind != .Collection { return false }
+    if !m.sites[site.to_u64()].written.is_empty() { return false }
+    let key = m.stack[at + 1]
+    if key is .Ref(r) { key = load_ref(m, r)? }
+    if key.is_object() || key is .Array(_) | .Missing { return false }
+    let wanted = m.sites[site.to_u64()].text
+    let is_item = wanted.is_empty() || wanted == "item"
+    if !is_item && !(kind == .Dictionary && wanted == "exists") { return false }
+    let found: Value = .Empty
+    if kind == .Collection {
+        let place = collection_place(mut m.heap, id, key)?
+        found = m.heap.objects[id.to_u64()].value.items[place]
+    } else {
+        let place = dictionary_place(mut m.heap, id, key)?
+        if !is_item { found = .Bool(place.is_some()) } else {
+            match place {
+                .Some(p) => { found = m.heap.objects[id.to_u64()].value.items[p] }
+                .None => { put_in_dictionary(mut m.heap, id, key, .Empty)? }
+            }
+        }
+    }
+    m.stack[at] = found
+    m.stack.truncate(at + 1)
+    true
+}

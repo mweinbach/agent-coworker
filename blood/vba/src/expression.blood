@@ -1,0 +1,256 @@
+/// Reads expressions.
+namespace vba
+
+const NOT_POWER: u32 = 6
+const NEGATE_POWER: u32 = 13
+
+pub fn Parser.expression(mut p: Parser) -> u32 fails { SyntaxError } { p.binary(0)? }
+
+/// Goes one level deeper into the text.
+pub fn Parser.enter(mut p: Parser) fails { SyntaxError } {
+    p.depth += 1
+    if p.depth > MAX_DEPTH { fail p.wrong("Too many expressions or conditions are inside each other.") }
+}
+
+pub fn Parser.count_operator(mut p: Parser) fails { SyntaxError } {
+    p.operators += 1
+    if p.operators > MAX_OPERATORS { fail p.wrong("The expression is too long.") }
+}
+
+/// Reads operators that bind at least this strongly.
+pub fn Parser.binary(mut p: Parser, least: u32) -> u32 fails { SyntaxError } {
+    p.enter()?
+    let left = NONE
+    if p.eat("not") {
+        let a = p.binary(NOT_POWER)?
+        left = p.trees.add(Node { kind: .Not, a })
+    } else if p.eat_sign("-") {
+        let a = p.binary(NEGATE_POWER)?
+        left = p.trees.add(Node { kind: .Negate, a })
+    } else if p.eat_sign("+") {
+        left = p.binary(NEGATE_POWER)?
+    } else {
+        left = p.operand(false)?
+    }
+    while p.operator() is .Some(found) {
+        if found.power < least { break }
+        p.at += 1
+        p.count_operator()?
+        let right = p.binary(found.power + 1)?
+        left = p.trees.add(Node { kind: .Binary, operator: found.operator, a: left, b: right })
+    }
+    p.depth -= 1
+    left
+}
+
+@derive(Copy)
+priv struct FoundOperator { operator: Operator, power: u32 }
+
+priv fn found_operator(operator: Operator, power: u32) -> Option<FoundOperator> { .Some(FoundOperator { operator, power }) }
+
+pub fn Parser.operator(p: Parser) -> Option<FoundOperator> {
+    if p.at >= p.tokens.len() { return .None }
+    let t = p.tokens[p.at]
+    if t.kind == .Word && t.suffix == 0 {
+        return match t.text {
+            "imp" => found_operator(.Implies, 1)
+            "eqv" => found_operator(.Equivalent, 2)
+            "xor" => found_operator(.Xor, 3)
+            "or" => found_operator(.Or, 4)
+            "and" => found_operator(.And, 5)
+            "is" => found_operator(.Is, 7)
+            "like" => found_operator(.Like, 7)
+            "mod" => found_operator(.Modulo, 10)
+            _ => .None
+        }
+    }
+    if t.kind != .Sign { return .None }
+    match t.text {
+        "&" => found_operator(.Join, 8)
+        "+" => found_operator(.Add, 9)
+        "-" => found_operator(.Subtract, 9)
+        "\\" => found_operator(.WholeDivide, 11)
+        "*" => found_operator(.Multiply, 12)
+        "/" => found_operator(.Divide, 12)
+        "^" => found_operator(.Power, 14)
+        _ => if comparison(t.text) is .Some(operator) { found_operator(operator, 7) } else { .None }
+    }
+}
+
+priv fn comparison(sign: str) -> Option<Operator> {
+    match sign {
+        "=" => .Some(.Equal)
+        "<>" => .Some(.NotEqual)
+        "<" => .Some(.Less)
+        "<=" => .Some(.LessOrEqual)
+        ">" => .Some(.Greater)
+        ">=" => .Some(.GreaterOrEqual)
+        _ => .None
+    }
+}
+
+/// Adds a call whose arguments are not in the trees yet.
+pub fn Parser.add_call(mut p: Parser, callee: u32, written: Vec<Written>) -> u32 {
+    let first = p.trees.written.len().to_u32()
+    for w in written { p.trees.written.push(w) }
+    p.trees.add(Node { kind: .Call, a: callee, b: first, c: written.len().to_u32() })
+}
+
+/// A value with everything that is asked of it: members, items, and arguments.
+///
+/// At the start of a statement, a parenthesis after a space starts the first argument.
+pub fn Parser.operand(mut p: Parser, starts_statement: bool) -> u32 fails { SyntaxError } {
+    let left = p.first_operand()?
+    while p.at < p.tokens.len() && p.tokens[p.at].kind == .Sign {
+        let is_spaced = p.tokens[p.at].is_spaced
+        // A dot after a space belongs to a With block, unless the line goes on.
+        let is_joined = !is_spaced || p.tokens[p.at].line != p.tokens[p.at - 1].line
+        if p.is_sign("(") && (!is_spaced || !starts_statement) {
+            p.at += 1
+            let written = p.arguments(true)?
+            p.expect_sign(")")?
+            left = p.add_call(left, written)
+        } else if p.is_sign(".") && is_joined {
+            p.at += 1
+            // `sheet.[A1]` is short for `sheet.Evaluate("A1")`.
+            // Classes give the items of a Collection with `items.[_NewEnum]`.
+            if p.at < p.tokens.len() && p.tokens[p.at].kind == .Bracketed && p.names.lower(p.tokens[p.at].name) != "_newenum" {
+                let a = p.trees.add_text(p.tokens[p.at].text)
+                let text = p.trees.add(Node { kind: .Text, a })
+                p.at += 1
+                let evaluate = p.names.add("Evaluate")
+                let callee = p.trees.add(Node { kind: .Member, a: left, b: evaluate.at })
+                left = p.add_call(callee, [Written { name: NO_NAME, node: text }])
+            } else {
+                let name = p.name()?.name
+                left = p.trees.add(Node { kind: .Member, a: left, b: name.at })
+            }
+        } else if p.is_sign("!") && is_joined {
+            p.at += 1
+            let name = p.name()?.name
+            left = p.trees.add(Node { kind: .Item, a: left, b: name.at })
+        } else {
+            break
+        }
+        p.count_operator()?
+    }
+    left
+}
+
+const NOT_A_VALUE: [str; 10] = ["then", "to", "and", "or", "xor", "mod", "is", "like", "step", "else"]
+
+pub fn Parser.first_operand(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.at >= p.tokens.len() { fail p.unexpected("A value") }
+    match p.tokens[p.at].kind {
+        .Number => {
+            p.at += 1
+            p.trees.add_number(p.tokens[p.at - 1].value)
+        }
+        .Text => {
+            p.at += 1
+            let a = p.trees.add_text(p.tokens[p.at - 1].text)
+            p.trees.add(Node { kind: .Text, a })
+        }
+        .Bracketed => {
+            p.at += 1
+            let a = p.trees.add_text(p.tokens[p.at - 1].text)
+            p.trees.add(Node { kind: .Evaluate, a, b: p.tokens[p.at - 1].name.at })
+        }
+        .Word => p.first_word()?
+        .Sign => {
+            if p.eat_sign("(") {
+                let a = p.expression()?
+                p.expect_sign(")")?
+                return p.trees.add(Node { kind: .Group, a })
+            }
+            let is_item = p.is_sign("!")
+            if !is_item && !p.is_sign(".") { fail p.unexpected("A value") }
+            let slot = p.with_slot()?
+            p.at += 1
+            let name = p.name()?.name
+            let object = p.trees.add(Node { kind: .With, a: slot })
+            p.trees.add(Node { kind: if is_item { .Item } else { .Member }, a: object, b: name.at })
+        }
+        _ => { fail p.unexpected("A value") }
+    }
+}
+
+pub fn Parser.first_word(mut p: Parser) -> u32 fails { SyntaxError } {
+    let name = p.tokens[p.at].name
+    if p.tokens[p.at].suffix != 0 {
+        p.at += 1
+        return p.trees.add(Node { kind: .Name, a: name.at })
+    }
+    let word = p.word_at(0)
+    if is_one_of(NOT_A_VALUE, word) { fail p.unexpected("A value") }
+    p.at += 1
+    match word {
+        "true" => p.trees.add_number(.Bool(true))
+        "false" => p.trees.add_number(.Bool(false))
+        "nothing" => p.trees.add_number(.Nothing)
+        "empty" => p.trees.add_number(.Empty)
+        "null" => p.trees.add_number(.Null)
+        "me" => p.trees.add(Node { kind: .Me })
+        "new" => {
+            let class = p.dotted_name()?
+            p.trees.add(Node { kind: .New, a: class.at })
+        }
+        "addressof" => {
+            // The name of the procedure is not one of its calls.
+            let callee = p.trees.add(Node { kind: .Name, a: name.at })
+            let _ignored = p.dotted_name()?
+            p.add_call(callee, [])
+        }
+        "typeof" => {
+            p.enter()?
+            let a = p.operand(false)?
+            p.depth -= 1
+            p.expect("is")?
+            let class = p.dotted_name()?
+            p.trees.add(Node { kind: .TypeOf, a, b: class.at })
+        }
+        _ => p.trees.add(Node { kind: .Name, a: name.at })
+    }
+}
+
+/// The number of the With block around a name that starts with a dot.
+pub fn Parser.with_slot(p: Parser) -> u32 fails { SyntaxError } {
+    if p.has_body {
+        let at = p.body.blocks.len()
+        while at > 0 {
+            at -= 1
+            if p.body.blocks[at].kind == .With { return p.body.blocks[at].slot }
+        }
+    }
+    fail p.wrong("A name starts with a dot, but there is no With block around it.")
+}
+
+/// Arguments up to the closing parenthesis or the end of the statement.
+pub fn Parser.arguments(mut p: Parser, in_parentheses: bool) -> Vec<Written> fails { SyntaxError } {
+    let out: Vec<Written> = []
+    while true {
+        let is_last = if in_parentheses { p.is_sign(")") } else { p.is_end() || p.is_word("else") }
+        if is_last {
+            // `f(1, )` leaves the last argument out, and `f()` has none.
+            if !out.is_empty() { out.push(Written { name: NO_NAME, node: NONE }) }
+            break
+        }
+        if p.is_sign(",") {
+            out.push(Written { name: NO_NAME, node: NONE })
+        } else {
+            let name = NO_NAME
+            if p.is_sign_at(1, ":=") {
+                name = p.name()?.name
+                p.at += 1
+            }
+            let is_value = p.eat("byval")
+            if p.eat_sign("#") {}
+            let node = p.expression()?
+            if is_value { node = p.trees.add(Node { kind: .Group, a: node }) }
+            out.push(Written { name, node })
+        }
+        if !p.eat_sign(",") { break }
+        if out.len() > MAX_OPERATORS.to_u64() { fail p.wrong("The expression is too long.") }
+    }
+    out
+}

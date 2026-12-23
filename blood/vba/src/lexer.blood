@@ -1,0 +1,326 @@
+/// Splits the text of a module into words.
+namespace vba
+
+/// What is wrong in the text of a module, and in which line.
+@derive(Eq, Show)
+pub struct SyntaxError { pub line: u32, pub text: str }
+
+@derive(Copy, Eq, Show)
+priv enum TokenKind {
+    /// A name or keyword.
+    Word
+    /// A name in brackets, which is never a keyword.
+    Bracketed
+    /// A number, a date, or the like, in `value`.
+    Number
+    Text
+    /// A sign, which is in `text`.
+    Sign
+    Colon
+    LineEnd
+}
+
+priv struct Token {
+    kind: TokenKind
+    /// What it says. For a word, that is in lower case.
+    text: str
+    name: Name
+    value: Value
+    /// The sign after a word that gives its type, as in `count%`, or 0.
+    suffix: u8
+    line: u32
+    /// Whether a space comes before it. `f (x)` and `f(x)` are different calls.
+    is_spaced: bool
+}
+
+const NO_NAME: Name = Name { at: NONE }
+
+const SIGNS: [str; 24] = [
+    ":=", "<>", "><", "<=", "=<", ">=", "=>", "(", ")", ",", ".", "!", "&", "+", "-", "*", "/", "\\", "^", "=", "<", ">", ";", "#"
+]
+
+priv fn token(kind: TokenKind, move text: str, line: u32, is_spaced: bool) -> Token {
+    Token { kind, text, name: NO_NAME, value: .Empty, suffix: 0, line, is_spaced }
+}
+
+priv fn number_token(value: Value, line: u32, is_spaced: bool) -> Token {
+    Token { kind: .Number, text: "", name: NO_NAME, value, suffix: 0, line, is_spaced }
+}
+
+/// The words of a module. `constants` are those that the project sets for #If.
+priv fn read_tokens(mut names: Names, source: str, constants: str) -> Vec<Token> fails { SyntaxError } {
+    let out: Vec<Token> = []
+    let lines = active_lines(mut names, source, constants)?
+    let at: u64 = 0
+    while at < lines.len() {
+        let line = lines[at]
+        at += 1
+        let is_first = true
+        let is_ignored = false
+        while true {
+            let written = source[line.from..line.to].clone()
+            let goes_on = is_continued(mut written)
+            let is_comment = is_ignored || read_line(mut names, written, line.number, is_first, mut out)?
+            is_first = false
+            if !goes_on || at >= lines.len() { break }
+            // A comment that goes on takes the next line with it.
+            if is_comment { is_ignored = true }
+            line = lines[at]
+            at += 1
+        }
+        out.push(token(.LineEnd, "", line.number, false))
+    }
+    out
+}
+
+/// Takes the `_` from the end of a line that goes on in the next one.
+priv fn is_continued(mut line: str) -> bool {
+    let text = std.text.trim_end(line)
+    if text.len() < 2 || text.byte(text.len() - 1) != '_' { return false }
+    let before = text.byte(text.len() - 2)
+    if before != ' ' && before != '\t' { return false }
+    line = text[0..text.len() - 1].clone()
+    true
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Whether a letter, a digit, or `_` is at a place.
+priv fn is_in_name(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let c = text.byte(at)
+    if c < 128 { return is_letter(c) || is_digit(c) || c == '_' }
+    std.text.is_alphabetic(std.text.decode_char(text, at).c)
+}
+
+priv fn starts_name(text: str, at: u64) -> bool { is_in_name(text, at) && !is_digit(text.byte(at)) }
+
+priv fn char_length(text: str, at: u64) -> u64 {
+    let c = text.byte(at)
+    if c < 128 { 1 } else if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+}
+
+priv fn name_end(text: str, from: u64) -> u64 {
+    let at = from
+    while is_in_name(text, at) { at += char_length(text, at) }
+    at
+}
+
+/// The byte at a place, or 0 after the end.
+priv fn byte_at(text: str, at: u64) -> u8 { if at < text.len() { text.byte(at) } else { 0 } }
+
+priv fn skip_blanks(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == ' ' || c == '\t' || c == '\r' || c == 12 {
+            at += 1
+        } else if c == 0xc2 && byte_at(text, at + 1) == 0xa0 {
+            at += 2
+        } else {
+            break
+        }
+    }
+    at
+}
+
+/// Adds the words of one line. Tells whether it ends in a comment.
+priv fn read_line(mut names: Names, text: str, line: u32, is_first: bool, mut out: Vec<Token>) -> bool fails { SyntaxError } {
+    let at: u64 = 0
+    let starts_statement = is_first
+    while true {
+        let start = skip_blanks(text, at)
+        let is_spaced = start > at || at == 0
+        at = start
+        if at >= text.len() { return false }
+        let c = text.byte(at)
+        if c == '\'' { return true }
+        if c == ':' && byte_at(text, at + 1) != '=' {
+            at += 1
+            starts_statement = true
+            out.push(token(.Colon, "", line, is_spaced))
+            continue
+        }
+        if c == '"' {
+            let content = ""
+            at += 1
+            while true {
+                let end = std.text.find_from(text, "\"", at) catch { NotFound { .. } => { fail SyntaxError { line, text: "A text has no closing quotation mark." } } }
+                content.push(text[at..end])
+                at = end + 1
+                if byte_at(text, at) != '"' { break }
+                content.push("\"")
+                at += 1
+            }
+            out.push(token(.Text, content, line, is_spaced))
+        } else if c == '[' {
+            let end = std.text.find_from(text, "]", at) catch { NotFound { .. } => { fail SyntaxError { line, text: "A name in brackets has no closing bracket." } } }
+            let t = token(.Bracketed, text[at + 1..end].clone(), line, is_spaced)
+            t.name = names.add(t.text)
+            out.push(t)
+            at = end + 1
+        } else if starts_name(text, at) {
+            let end = name_end(text, at)
+            let written = text[at..end].clone()
+            at = end
+            if starts_statement && std.text.eq_ignore_ascii_case(written, "rem") { return true }
+            let suffix = byte_at(text, at)
+            let has_suffix = match suffix {
+                '%' | '$' | '#' | '@' => true
+                '&' => !(is_in_name(text, at + 1) || byte_at(text, at + 1) == '"')
+                '!' => !((is_in_name(text, at + 1) && !is_digit(text.byte(at + 1))) || byte_at(text, at + 1) == '[')
+                '^' => is_long_sign(text, at + 1)
+                _ => false
+            }
+            let name = names.add(written)
+            let t = token(.Word, names.lower(name).to_owned(), line, is_spaced)
+            t.name = name
+            if has_suffix {
+                t.suffix = suffix
+                at += 1
+            }
+            out.push(t)
+        } else if read_number(text, at, line)? is .Some(found) {
+            at = found.end
+            out.push(number_token(found.value, line, is_spaced))
+        } else if read_date(text, at) is .Some(found) {
+            at = found.end
+            out.push(number_token(found.value, line, is_spaced))
+        } else {
+            let sign = ""
+            for s in SIGNS { if std.text.matches_at(text, at, s) { sign = s.clone(); break } }
+            if sign.is_empty() {
+                fail SyntaxError { line, text: "\"${text[at..at + char_length(text, at)]}\" cannot be used here." }
+            }
+            at += sign.len()
+            let known = match sign { "><" => "<>", "=<" => "<=", "=>" => ">=", _ => sign.clone() }
+            out.push(token(.Sign, known, line, is_spaced))
+        }
+        starts_statement = false
+    }
+    false
+}
+
+/// Whether a `^` is the sign of a LongLong. As an operator, it has something to work with after it.
+priv fn is_long_sign(text: str, after: u64) -> bool {
+    let at = after
+    while at < text.len() && is_space_byte(text.byte(at)) { at += 1 }
+    match byte_at(text, at) {
+        0 | ',' | ')' | '=' | '\'' | ':' | ';' => true
+        _ => at + 3 <= text.len() && text.is_char_boundary(at + 3) && std.text.eq_ignore_ascii_case(text[at..at + 3], "as ")
+    }
+}
+
+priv fn is_space_byte(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+@derive(Copy)
+priv struct FoundValue { value: Value, end: u64 }
+
+priv fn read_date(text: str, at: u64) -> Option<FoundValue> {
+    if text.byte(at) != '#' { return .None }
+    let end = std.text.find_from(text, "#", at + 1) catch { NotFound { .. } => { return .None } }
+    let .Some(date) = parse_date(text[at + 1..end], 1900) else { return .None }
+    .Some(FoundValue { value: .Date(date), end: end + 1 })
+}
+
+priv fn digit_of(c: u8) -> u64 {
+    if is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
+}
+
+priv fn skip_digits(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn too_large_number(line: u32) -> SyntaxError { SyntaxError { line, text: "A number is too large." } }
+
+/// A number with four places, from its digits, so that none of them gets lost.
+priv fn read_currency(written: str) -> Option<i64> {
+    let .Some(found) = Decimal.parse(written) catch { Fault { .. } => .None } else { return .None }
+    .Some(found.to_currency() catch { Fault { .. } => { return .None } })
+}
+
+priv fn read_number(text: str, start: u64, line: u32) -> Option<FoundValue> fails { SyntaxError } {
+    let c = text.byte(start)
+    if c == '&' { return read_whole_number(text, start, line)? }
+    if !is_digit(c) && c != '.' { return .None }
+    let end = skip_digits(text, start)
+    let is_whole = true
+    if byte_at(text, end) == '.' {
+        let more = skip_digits(text, end + 1)
+        if end == start && more == end + 1 { return .None }
+        is_whole = false
+        end = more
+    }
+    let digits_end = end
+    let power = ""
+    let e = byte_at(text, end)
+    if e == 'e' || e == 'E' || e == 'd' || e == 'D' {
+        let sign = byte_at(text, end + 1)
+        let first = if sign == '+' || sign == '-' { end + 2 } else { end + 1 }
+        let last = skip_digits(text, first)
+        if last > first {
+            is_whole = false
+            power = text[end + 1..last].clone()
+            end = last
+        }
+    }
+    let written = text[start..digits_end].clone()
+    if !power.is_empty() { written.push("e"); written.push(power) }
+    let .Some(v) = parse_double(written) else { fail too_large_number(line) }
+    if !std.f64.is_finite(v) { fail too_large_number(line) }
+    let whole: Option<i64> = if is_whole { (try std.num.parse_i64(text[start..digits_end])).ok() } else { .None }
+    let size = whole ?? std.i64.MAX
+    let is_long = size <= 2_147_483_647
+    let suffix = byte_at(text, end)
+    let value: Value = .Empty
+    if suffix == '%' && size <= 32_767 {
+        value = .Integer(size.to_i16())
+    } else if suffix == '&' && is_long {
+        value = .Long(size.to_i32())
+    } else if suffix == '!' {
+        value = .Single(v.to_f32())
+    } else if suffix == '#' {
+        value = .Double(v)
+    } else if suffix == '@' {
+        let .Some(money) = read_currency(written) else { fail too_large_number(line) }
+        value = .Currency(money)
+    } else if suffix == '^' && whole.is_some() && is_long_sign(text, end + 1) {
+        value = .LongLong(size)
+    } else if is_long {
+        return .Some(FoundValue { value: if size <= 32_767 { .Integer(size.to_i16()) } else { whole_value(size) }, end })
+    } else {
+        return .Some(FoundValue { value: .Double(v), end })
+    }
+    .Some(FoundValue { value, end: end + 1 })
+}
+
+/// `&HFF` and `&O17`.
+priv fn read_whole_number(text: str, start: u64, line: u32) -> Option<FoundValue> fails { SyntaxError } {
+    let radix: u64 = match byte_at(text, start + 1) { 'h' | 'H' => 16, 'o' | 'O' => 8, _ => 0 }
+    if radix == 0 { return .None }
+    let at = start + 2
+    let v: u64 = 0
+    let is_large = false
+    while at < text.len() && digit_of(text.byte(at)) < radix {
+        if v > std.u64.MAX / radix { is_large = true } else { v = v * radix + digit_of(text.byte(at)) }
+        at += 1
+    }
+    // In `"a" &hour`, the sign joins two values.
+    if at == start + 2 || is_in_name(text, at) { return .None }
+    if is_large { fail too_large_number(line) }
+    let sign = byte_at(text, at)
+    if sign == '&' {
+        if v > 0xffff_ffff { fail too_large_number(line) }
+        return .Some(FoundValue { value: .Long(low_i32(v.to_i64())), end: at + 1 })
+    }
+    if sign == '^' { return .Some(FoundValue { value: .LongLong(signed(v)), end: at + 1 }) }
+    if sign == '%' { at += 1 }
+    // The highest bit is the sign, also for short numbers.
+    let value: Value = if v <= 0xffff { .Integer(low_i16(v.to_i64())) } else if v <= 0xffff_ffff { .Long(low_i32(v.to_i64())) } else { .LongLong(signed(v)) }
+    .Some(FoundValue { value, end: at })
+}
+
+/// The number whose bits are the same, with the highest one as the sign.
+priv fn signed(v: u64) -> i64 { if v <= 0x7fff_ffff_ffff_ffff { v.to_i64() } else { -1 - (std.u64.MAX - v).to_i64() } }

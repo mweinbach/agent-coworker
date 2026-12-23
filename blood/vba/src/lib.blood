@@ -1,5 +1,38 @@
 /// `vba`: runs Visual Basic for Applications, without knowing Excel.
 ///
+/// Macros are code from strangers. They can reach what an [[Application]] gives them and nothing else: no files, programs, network
+/// or settings. What they ask from the person, and the clock, go through the service [[Host]].
+///
+/// How it works: [[new_machine]] reads the text of all modules into trees. A procedure is compiled when it is first called: names
+/// become places, and expressions become short operations that work on a stack. All values that can be shared live in the [[Heap]],
+/// which counts who holds them. Objects that only hold each other are found when a macro has ended and much is in memory.
+///
+/// The limits hold for everything: each piece of work counts steps, everything that is kept counts memory, and the native stack
+/// cannot fill up, because text that is nested too deep is refused and only few calls go through native functions.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - `As IUnknown` is an object, and `c.[_NewEnum]` works, so that For Each goes through the usual classes for lists. Rust refuses both.
+/// - A name in brackets is a name when something was declared with it. In Rust it always goes to Excel.
+/// - `Class_Terminate` also runs for the objects that a macro still holds in its procedure when it ends.
+/// - The arguments of `RaiseEvent` are worked out once, not for each object that listens.
+/// - Objects that only hold each other are freed after the macro. In Rust they stay, and count, until the workbook is closed.
+/// - An object of a class can be a key of a Dictionary.
+/// - `Range("bad") = 1` gives the real error, not 438.
+/// - `Currency` can be written up to its largest value. Rust refuses it from 900,000,000,000,000 on.
+/// - Functions take more of their arguments by name, such as `Format(Expression:=x)`.
+/// - Mistakes with types and constants are found when a procedure is compiled, so before its first line runs.
+/// - A name that nothing has is an error before the rest of its statement runs.
+/// - A counter of a loop that is no variable is an error.
+/// - What `ReDim` declares is known from the start of the procedure.
+/// - Arrays whose bounds are not constant, or are large, are made at the line of their `Dim`.
+/// - `UCase` and `LCase` change letters one for one, so `ß` stays.
+/// - `\B` in a RegExp knows the same letters as `\b`. Half of a surrogate pair in a pattern finds nothing.
+/// - A RegExp whose pattern is larger than 50,000, or whose text times pattern is larger than 2^30, gives the error 5017.
+/// - `Like`, and functions that read long texts, count steps for it. What a function gives back counts as memory at once.
+/// - `InStrRev` takes as long as `InStr`, also in texts that repeat.
+/// - `Capacity` of an ArrayList is what .NET would say. It isn't kept.
+/// - Events can start each other at most 90 deep. There can be at most 10,000 modules.
+/// - The functions for loans and savings belong to the application, because formulas have them too.
+///
+/// As in Rust, code outside of a class can use a private property of it. VBA refuses that.
 namespace vba

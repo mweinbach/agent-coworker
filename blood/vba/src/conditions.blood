@@ -1,0 +1,168 @@
+/// The lines of a module that #If keeps.
+namespace vba
+
+/// #If blocks inside each other.
+const MAX_CONDITIONS: u64 = 100
+
+/// Which part of a block the lines belong to.
+@derive(Copy, Eq)
+priv enum Part {
+    Active
+    /// A part was active before.
+    Done
+    /// No part was active yet.
+    Waiting
+    /// Inside a part that is left out.
+    Outside
+}
+
+/// A line of the source, without its end.
+@derive(Copy)
+priv struct Line { number: u32, from: u64, to: u64 }
+
+/// Values of constants by the key of their name. The texts of the values are in `heap`.
+priv struct Conditions { values: Map<u32, Value>, heap: Heap, trees: Trees }
+
+/// The constants that every project has, and those of its settings, as in `a = 1 : b = 2`.
+priv fn new_conditions(mut names: Names, of_project: str) -> Conditions {
+    let c = Conditions { values: Map.new(), heap: Heap.new(), trees: Trees {} }
+    for name in ["vba6", "vba7", "win32", "win64"] { c.values.insert(names.key(names.add(name)), .Bool(true)) }
+    for part in std.text.split(of_project, ":") {
+        let at = std.text.find(part, "=") catch { NotFound { .. } => { continue } }
+        let .Ok(value) = try condition_value(mut c, mut names, part[at + 1..part.len()], 0) else { continue }
+        c.values.insert(names.key(names.add(std.text.trim(part[0..at]))), value)
+    }
+    c
+}
+
+priv fn condition_value(mut c: Conditions, mut names: Names, text: str, line: u32) -> Value fails { SyntaxError } {
+    let words: Vec<Token> = []
+    let _ignored = read_line(mut names, text, line, false, mut words)?
+    let node = parse_expression(mut names, mut c.trees, move words)?
+    condition_result(mut c, names, node) catch { Fault { .. } => { fail SyntaxError { line, text: "This #If condition cannot be read." } } }
+}
+
+priv fn condition_result(mut c: Conditions, names: Names, at: u32) -> Value fails { Fault } {
+    let node = c.trees.node(at)
+    match node.kind {
+        .Number => c.trees.numbers[node.a.to_u64()]
+        .Text => c.heap.text(c.trees.texts[node.a.to_u64()].clone())
+        // A name that is not known counts as zero.
+        .Name => c.values.lookup(names.key(Name { at: node.a })) ?? .Empty
+        .Group => condition_result(mut c, names, node.a)?
+        .Not => { let v = condition_result(mut c, names, node.a)?; not(c.heap, v)? }
+        .Negate => { let v = condition_result(mut c, names, node.a)?; negate(mut c.heap, v)? }
+        .Binary => {
+            // Many operators in a row are as deep as there are of them, so this goes along them.
+            let rest: Vec<Node> = []
+            let first = at
+            while c.trees.node(first).kind == .Binary {
+                rest.push(c.trees.node(first))
+                first = c.trees.node(first).a
+            }
+            let value = condition_result(mut c, names, first)?
+            while rest.len() > 0 {
+                let next = rest.pop() catch { NotFound { .. } => { break } }
+                let other = condition_result(mut c, names, next.b)?
+                value = calculate(mut c.heap, next.operator, value, other, true, .ByKind)?
+            }
+            value
+        }
+        _ => { fail Fault.new(5) }
+    }
+}
+
+priv fn condition_is_true(mut c: Conditions, mut names: Names, text: str, line: u32) -> bool fails { SyntaxError } {
+    let end = std.text.find(text, "'") catch { NotFound { .. } => text.len() }
+    let check = std.text.trim(text[0..end])
+    if check.len() >= 4 {
+        let at = check.len() - 4
+        if check.is_char_boundary(at) && std.text.eq_ignore_ascii_case(check[at..check.len()], "then") { check = check[0..at].clone() }
+    }
+    let value = condition_value(mut c, mut names, check, line)?
+    // Null and what is not a truth value leave the part out.
+    to_bool(c.heap, value) catch { Fault { .. } => false }
+}
+
+/// The line without its first word, when that is the given one.
+priv fn after_word(text: str, word: str) -> Option<str> {
+    if text.len() < word.len() || !text.is_char_boundary(word.len()) || is_in_name(text, word.len()) { return .None }
+    if !std.text.eq_ignore_ascii_case(text[0..word.len()], word) { return .None }
+    .Some(std.text.trim(text[word.len()..text.len()]))
+}
+
+priv fn split_lines(source: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let from: u64 = 0
+    let number: u32 = 1
+    while from < source.len() {
+        let end = std.text.find_from(source, "\n", from) catch { NotFound { .. } => source.len() }
+        let to = if end > from && end < source.len() && source.byte(end - 1) == '\r' { end - 1 } else { end }
+        out.push(Line { number, from, to })
+        number += 1
+        from = end + 1
+    }
+    out
+}
+
+/// The lines that #If keeps.
+priv fn active_lines(mut names: Names, source: str, constants: str) -> Vec<Line> fails { SyntaxError } {
+    let lines = split_lines(source)
+    let c: Vec<Conditions> = []
+    let blocks: Vec<Part> = []
+    let out: Vec<Line> = []
+    for line in lines {
+        let is_active = blocks.is_empty() || blocks[blocks.len() - 1] == .Active
+        let start = line.from
+        while start < line.to && is_space_byte(source.byte(start)) { start += 1 }
+        if start >= line.to || source.byte(start) != '#' {
+            if is_active { out.push(line) }
+            continue
+        }
+        if c.is_empty() { c.push(new_conditions(mut names, constants)) }
+        let number = line.number
+        let directive = std.text.trim(source[start + 1..line.to])
+        if after_word(directive, "if") is .Some(check) {
+            if blocks.len() >= MAX_CONDITIONS { fail SyntaxError { line: number, text: "Too many #If blocks are inside each other." } }
+            let part: Part = .Outside
+            if is_active { part = if condition_is_true(mut c[0], mut names, check, number)? { .Active } else { .Waiting } }
+            blocks.push(part)
+        } else if after_word(directive, "elseif") is .Some(check) {
+            if blocks.is_empty() { fail SyntaxError { line: number, text: "#ElseIf without #If." } }
+            let last = blocks.len() - 1
+            if blocks[last] == .Active {
+                blocks[last] = .Done
+            } else if blocks[last] == .Waiting && condition_is_true(mut c[0], mut names, check, number)? {
+                blocks[last] = .Active
+            }
+        } else if after_word(directive, "else").is_some() {
+            if blocks.is_empty() { fail SyntaxError { line: number, text: "#Else without #If." } }
+            let last = blocks.len() - 1
+            if blocks[last] == .Active {
+                blocks[last] = .Done
+            } else if blocks[last] == .Waiting {
+                blocks[last] = .Active
+            }
+        } else if after_word(after_word(directive, "end") ?? "", "if").is_some() {
+            if blocks.is_empty() { fail SyntaxError { line: number, text: "#End If without #If." } }
+            let _ignored = blocks.pop() catch { NotFound { .. } => .Done }
+        } else if is_constant_line(directive) is .Some(split) {
+            if is_active {
+                let rest = after_word(directive, "const") ?? ""
+                let value = condition_value(mut c[0], mut names, rest[split + 1..rest.len()], number)?
+                c[0].values.insert(names.key(names.add(std.text.trim(rest[0..split]))), value)
+            }
+        } else if is_active {
+            // Such as a line that goes on with a number for a file.
+            out.push(line)
+        }
+    }
+    if !blocks.is_empty() { fail SyntaxError { line: lines.len().to_u32(), text: "#If has no #End If." } }
+    out
+}
+
+/// Where the `=` of `#Const a = 1` is, counted from the name on.
+priv fn is_constant_line(directive: str) -> Option<u64> {
+    let .Some(rest) = after_word(directive, "const") else { return .None }
+    .Some(std.text.find(rest, "=") catch { NotFound { .. } => { return .None } })
+}

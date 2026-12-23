@@ -1,0 +1,94 @@
+/// Rust wrote the results, see `crates/cowork-office/src/blood_interop/vba.rs`.
+namespace vba
+
+/// A module from its text in the file. Attribute lines say what the editor of VBA does not show.
+priv fn stored_source(name: str, kind: str, text: str) -> Source {
+    let source = Source { name: name.clone(), kind: if kind == "Class" { .Class } else if kind == "Document" { .Document } else { .Standard }, text: "" }
+    for line in text.lines() {
+        let words = line.trim().split(" ")
+        if words[0] != "Attribute" { source.text.push("$line\n"); continue }
+        if line.contains("VB_PredeclaredId = True") { source.is_predeclared = true }
+        let dot = line.find(".VB_UserMemId = ") catch { NotFound { .. } => { continue } }
+        let member: str = line["Attribute ".len()..dot].clone()
+        if line.ends_with("= 0") { source.default_member = .Some(member) } else if line.ends_with("= -4") { source.enumerator = .Some(member) }
+    }
+    source
+}
+
+/// The limits of the fixtures.
+const FIXTURE_LIMITS: Limits = Limits { steps: 20_000_000, milliseconds: 60_000 }
+
+/// Runs `Main`, and gives what was printed and shown, and the error at the end, as JSON.
+priv fn result_of(sources: Vec<Source>, mut printed: Vec<str>) -> str {
+    let m = new_machine(NoApplication {}, sources, "", FIXTURE_LIMITS, 7)
+    let messages: Vec<str> = []
+    let result = try run_macro(mut m, { (r: Request) -> Reply =>
+        match r {
+            .Print(line) => { printed.push(line.clone()); .Done }
+            .Now => .Date(46_000.5)
+            .IsStopped => .Bool(false)
+            .Elapsed => .Count(0)
+            .Message(message) => { messages.push(message.text.clone()); .Button(.Some(message.default)) }
+            .Question(question) => { messages.push(question.text.clone()); .Text(.Some(question.default.clone())) }
+            _ => .Done
+        }
+    }, macros(sources), "Main")
+    let fault: Option<str> = if result is .Err(f) { .Some(f.shown()) } else { .None }
+    "${std.json.encode(messages)} ${std.json.encode(fault)}"
+}
+
+test "programs do what they do in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/vba/programs.json")?
+        assert all.len() > 200
+        let wrong = ""
+        for i in 0..all.len() {
+            let program = all.at(i)?
+            let modules = program.get("modules")?
+            let sources: Vec<Source> = []
+            for j in 0..modules.len() {
+                let one = modules.at(j)?
+                sources.push(stored_source(one.at(0)?.as_str() ?? "", one.at(1)?.as_str() ?? "", one.at(2)?.as_str() ?? ""))
+            }
+            let lines: Vec<str> = []
+            let rest = result_of(sources, mut lines)
+            let made = "${std.json.encode(lines)} $rest"
+            let wanted = "${program.get("lines")?.encode()} ${program.get("shown")?.encode()} ${program.get("fault")?.encode()}"
+            if made != wanted {
+                wrong.push("${program.get("name")?.encode()}: ${office_fixtures.difference(made, wanted)}\n")
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+/// The program of an expression, as in Rust.
+priv fn program_of(expression: str) -> str {
+    "Sub Main()\nDim v\nv = $expression\nIf IsError(v) Then v = CStr(v)\nDebug.Print TypeName(v) & \" \" & v\nEnd Sub"
+}
+
+test "expressions have the values that they have in Rust" {
+    provide { std.sys.Host } {
+        let wrong = ""
+        let count: u64 = 0
+        for line in office_fixtures.text("interop/vba/expressions.txt")?.lines() {
+            let tab = line.find("\t")?
+            let expression: str = line[0..tab].clone()
+            let wanted: str = line[tab + 1..].clone()
+            let lines: Vec<str> = []
+            let rest = result_of([Source { name: "Module1", text: program_of(expression) }], mut lines)
+            let made = std.text.join(lines, "|")
+            if !rest.ends_with(" null") {
+                let fault = std.json.decode<str>(rest["[] ".len()..].clone())?
+                made = fault
+            }
+            made = made.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t").clone()
+            count += 1
+            if made != wanted {
+                wrong.push("$expression: $made, but Rust gives $wanted\n")
+            }
+        }
+        assert count > 10_000
+        assert wrong == ""
+    }
+}

@@ -1,0 +1,383 @@
+/// The Decimal of VBA, which `CDec` makes: a whole number of 96 bits with a point in it.
+///
+/// All calculations are exact, and a result that is too long is rounded once, where a half goes to the even neighbor.
+namespace vba
+
+/// Digits that can be after the point.
+const MAX_SCALE: i64 = 28
+/// Digits of a text that count. The others only decide how the last one is rounded.
+const READ_DIGITS: i64 = 40
+const PARTS: u64 = 12
+
+@derive(Copy)
+pub struct Decimal {
+    is_negative: bool
+    /// The digits as a number: 32 bits in each part, the lowest one first.
+    low: u64
+    high: u64
+    /// How many of the digits are after the point.
+    scale: u32
+}
+
+/// Which way digits go that are left out.
+@derive(Copy, Eq)
+pub enum Rounding {
+    /// To the nearest number, and from a half to the even one.
+    Even
+    /// To the nearest number, and from a half away from zero.
+    Away
+    Zero
+    Down
+}
+
+/// A whole number that is long enough for everything between two Decimals and their result: 32 bits in each part, the lowest
+/// one first.
+priv struct Wide { parts: [u64; 12] }
+
+priv fn Wide.new(low: u64, high: u64) -> Wide {
+    let w = Wide { parts: [0; 12] }
+    w.parts[0] = low & 0xffff_ffff
+    w.parts[1] = low >> 32
+    w.parts[2] = high & 0xffff_ffff
+    w.parts[3] = high >> 32
+    w
+}
+
+/// The callers never ask for more than there is room for.
+priv fn Wide.times(w: Wide, factor: u64) -> Wide {
+    let out = w
+    let carry: u64 = 0
+    for i in 0..PARTS {
+        let v = w.parts[i] * factor + carry
+        out.parts[i] = v & 0xffff_ffff
+        carry = v >> 32
+    }
+    out
+}
+
+/// With this many zeros after it.
+priv fn Wide.shifted(w: Wide, zeros: i64) -> Wide {
+    let out = w
+    for i in 0..zeros { out = out.times(10) }
+    out
+}
+
+priv fn Wide.plus(a: Wide, b: Wide) -> Wide {
+    let out = a
+    let carry: u64 = 0
+    for i in 0..PARTS {
+        let v = a.parts[i] + b.parts[i] + carry
+        out.parts[i] = v & 0xffff_ffff
+        carry = v >> 32
+    }
+    out
+}
+
+/// Without another number, which must not be larger.
+priv fn Wide.minus(a: Wide, b: Wide) -> Wide {
+    let out = a
+    let borrow: u64 = 0
+    for i in 0..PARTS {
+        let v = a.parts[i] + 0x1_0000_0000 - b.parts[i] - borrow
+        out.parts[i] = v & 0xffff_ffff
+        borrow = 1 - (v >> 32)
+    }
+    out
+}
+
+/// The product of two numbers of up to 128 bits.
+priv fn Wide.product(a: Wide, b: Wide) -> Wide {
+    let out = Wide.new(0, 0)
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let v = a.parts[i] * b.parts[j] + out.parts[i + j] + carry
+            out.parts[i + j] = v & 0xffff_ffff
+            carry = v >> 32
+        }
+        out.parts[i + 4] = carry
+    }
+    out
+}
+
+/// Divides by a number of 32 bits and gives what is left over.
+priv fn Wide.divide_small(mut w: Wide, by: u64) -> u64 {
+    let rest: u64 = 0
+    for n in 0..PARTS {
+        let i = PARTS - 1 - n
+        let v = (rest << 32) | w.parts[i]
+        w.parts[i] = v / by
+        rest = v % by
+    }
+    rest
+}
+
+/// Divides by a number of up to 96 bits, and tells whether something is left over.
+priv fn Wide.divided(w: Wide, by: Wide) -> (Wide, bool) {
+    let out = Wide.new(0, 0)
+    let rest = Wide.new(0, 0)
+    for n in 0..PARTS * 32 {
+        let at = PARTS * 32 - 1 - n
+        rest = rest.plus(rest)
+        rest.parts[0] = rest.parts[0] | ((w.parts[at / 32] >> (at % 32)) & 1)
+        if rest.compare(by) != .Less {
+            rest = rest.minus(by)
+            out.parts[at / 32] = out.parts[at / 32] | (1u64 << (at % 32))
+        }
+    }
+    (out, !rest.is_zero())
+}
+
+priv fn Wide.is_zero(w: Wide) -> bool {
+    for i in 0..PARTS { if w.parts[i] != 0 { return false } }
+    true
+}
+
+/// Whether the number has the size of the digits of a Decimal.
+priv fn Wide.is_small(w: Wide) -> bool {
+    for i in 3..PARTS { if w.parts[i] != 0 { return false } }
+    true
+}
+
+priv fn Wide.low(w: Wide) -> u64 { w.parts[0] | (w.parts[1] << 32) }
+
+priv fn Wide.high(w: Wide) -> u64 { w.parts[2] | (w.parts[3] << 32) }
+
+priv fn Wide.compare(a: Wide, b: Wide) -> Ordering {
+    for n in 0..PARTS {
+        let i = PARTS - 1 - n
+        if a.parts[i] < b.parts[i] { return .Less }
+        if a.parts[i] > b.parts[i] { return .Greater }
+    }
+    .Equal
+}
+
+priv fn overflow() -> Fault { Fault.new(6) }
+
+pub fn Decimal.zero() -> Decimal { Decimal { is_negative: false, low: 0, high: 0, scale: 0 } }
+
+priv fn Decimal.wide(d: Decimal) -> Wide { Wide.new(d.low, d.high) }
+
+priv fn decimal_of(is_negative: bool, digits: Wide, scale: i64) -> Decimal {
+    let low = digits.low()
+    let high = digits.high()
+    Decimal { is_negative: is_negative && (low != 0 || high != 0), low, high, scale: scale.to_u32() }
+}
+
+pub fn Decimal.whole(v: i64) -> Decimal {
+    Decimal { is_negative: v < 0, low: size_of_whole(v), high: 0, scale: 0 }
+}
+
+/// A number in ten-thousandths, as Currency has it.
+pub fn Decimal.from_currency(v: i64) -> Decimal {
+    Decimal { is_negative: v < 0, low: size_of_whole(v), high: 0, scale: 4 }
+}
+
+/// Leaves out as many digits after the point as it takes. `has_more` says that the number was a little larger than its digits
+/// tell.
+priv fn fitted(is_negative: bool, digits: Wide, scale: i64, has_more: bool) -> Decimal fails { Fault } {
+    let left = digits.clone()
+    let places = scale
+    let more = has_more
+    let last: u64 = 0
+    while true {
+        if places <= MAX_SCALE && left.is_small() {
+            let goes_up = last > 5 || (last == 5 && (more || left.parts[0] % 2 == 1))
+            let rounded = if goes_up { left.plus(Wide.new(1, 0)) } else { left }
+            if rounded.is_small() { return decimal_of(is_negative, rounded, places) }
+        }
+        if places == 0 { fail overflow() }
+        places -= 1
+        if last != 0 { more = true }
+        last = left.divide_small(10)
+    }
+    fail overflow()
+}
+
+/// A number with a fraction, of which this many digits count.
+pub fn Decimal.from_double(v: f64, count: u64) -> Decimal fails { Fault } {
+    if !std.f64.is_finite(v) { fail overflow() }
+    if v == 0.0 { return Decimal.zero() }
+    let d = first_digits(v, count)
+    let digits = Wide.new(0, 0)
+    for digit in d.digits { digits = digits.times(10).plus(Wide.new(digit.to_u64(), 0)) }
+    from_digits(v < 0.0, digits, d.exponent.to_i64() + 1 - count.to_i64(), false)?
+}
+
+/// Digits with this many zeros after them, or a point in them when it is less than none.
+priv fn from_digits(is_negative: bool, digits: Wide, shift: i64, has_more: bool) -> Decimal fails { Fault } {
+    if digits.is_zero() { return Decimal.zero() }
+    if shift > MAX_SCALE { fail overflow() }
+    if shift >= 0 { return fitted(is_negative, digits.shifted(shift), 0, has_more)? }
+    if 0 - shift > READ_DIGITS + MAX_SCALE { return Decimal.zero() }
+    fitted(is_negative, digits, 0 - shift, has_more)?
+}
+
+/// Reads digits with a point and an exponent. Gives nothing when there is something else.
+pub fn Decimal.parse(text: str) -> Option<Decimal> fails { Fault } {
+    if !is_plain_number(text) { return .None }
+    let at: u64 = 0
+    let is_negative = text.byte(0) == '-'
+    if is_negative || text.byte(0) == '+' { at = 1 }
+    let digits = Wide.new(0, 0)
+    let count: i64 = 0
+    let shift: i64 = 0
+    let is_fraction = false
+    let has_more = false
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == '.' {
+            is_fraction = true
+            continue
+        }
+        if !is_digit(c) { break }
+        if is_fraction { shift -= 1 }
+        if count == 0 && c == '0' { continue }
+        if count == READ_DIGITS {
+            shift += 1
+            if c != '0' { has_more = true }
+            continue
+        }
+        count += 1
+        digits = digits.times(10).plus(Wide.new((c - '0').to_u64(), 0))
+    }
+    if at < text.len() {
+        let written = text[at..text.len()].clone()
+        let exponent = std.num.parse_i64(written.replace("+", "")) catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+        if exponent >= 10_000 || exponent <= -10_000 { return .None }
+        shift += exponent
+    }
+    .Some(from_digits(is_negative, digits, shift, has_more)?)
+}
+
+pub fn Decimal.is_zero(d: Decimal) -> bool { d.low == 0 && d.high == 0 }
+
+pub fn Decimal.negated(d: Decimal) -> Decimal {
+    Decimal { is_negative: !d.is_negative && !d.is_zero(), low: d.low, high: d.high, scale: d.scale }
+}
+
+pub fn Decimal.abs(d: Decimal) -> Decimal { Decimal { is_negative: false, low: d.low, high: d.high, scale: d.scale } }
+
+/// The digits as if there were this many after the point.
+priv fn aligned(d: Decimal, scale: u32) -> Wide { d.wide().shifted((scale - d.scale).to_i64()) }
+
+pub fn Decimal.plus(a: Decimal, b: Decimal) -> Decimal fails { Fault } {
+    let scale = std.num.max(a.scale, b.scale)
+    let x = aligned(a, scale)
+    let y = aligned(b, scale)
+    if a.is_negative == b.is_negative { return fitted(a.is_negative, x.plus(y), scale.to_i64(), false)? }
+    if x.compare(y) != .Less { return fitted(a.is_negative, x.minus(y), scale.to_i64(), false)? }
+    fitted(b.is_negative, y.minus(x), scale.to_i64(), false)?
+}
+
+pub fn Decimal.minus(a: Decimal, b: Decimal) -> Decimal fails { Fault } { a.plus(b.negated())? }
+
+pub fn Decimal.times(a: Decimal, b: Decimal) -> Decimal fails { Fault } {
+    let digits = Wide.product(a.wide(), b.wide())
+    fitted(a.is_negative != b.is_negative, digits, (a.scale + b.scale).to_i64(), false)?
+}
+
+pub fn Decimal.over(a: Decimal, b: Decimal) -> Decimal fails { Fault } {
+    if b.is_zero() { fail Fault.new(11) }
+    // One digit more than there can be decides how the last one is rounded.
+    let scale = MAX_SCALE + 1
+    let digits = a.wide().shifted(scale + b.scale.to_i64() - a.scale.to_i64())
+    let (quotient, has_more) = digits.divided(b.wide())
+    let result = fitted(a.is_negative != b.is_negative, quotient, scale, has_more)?
+    // Zeros at the end would take the place of digits in the next calculation.
+    while result.scale > 0 {
+        let rest = result.wide()
+        if rest.divide_small(10) != 0 { break }
+        result = decimal_of(result.is_negative, rest, result.scale.to_i64() - 1)
+    }
+    result
+}
+
+/// The number with this many digits after the point at most.
+pub fn Decimal.rounded(d: Decimal, places: u32, rounding: Rounding) -> Decimal {
+    if d.scale <= places { return d }
+    let left = d.wide()
+    let last: u64 = 0
+    let has_more = false
+    for i in places..d.scale {
+        if last != 0 { has_more = true }
+        last = left.divide_small(10)
+    }
+    let goes_up = match rounding {
+        .Even => last > 5 || (last == 5 && (has_more || left.parts[0] % 2 == 1))
+        .Away => last >= 5
+        .Zero => false
+        .Down => d.is_negative && (last > 0 || has_more)
+    }
+    decimal_of(d.is_negative, if goes_up { left.plus(Wide.new(1, 0)) } else { left }, places.to_i64())
+}
+
+/// The digits with their sign, when they fit.
+priv fn signed_digits(is_negative: bool, digits: Wide) -> i64 fails { Fault } {
+    let low = digits.low()
+    if !digits.is_small() || digits.high() != 0 || low > 0x8000_0000_0000_0000 { fail overflow() }
+    if low == 0x8000_0000_0000_0000 {
+        if !is_negative { fail overflow() }
+        return std.i64.MIN
+    }
+    if is_negative { 0 - low.to_i64() } else { low.to_i64() }
+}
+
+/// The nearest whole number.
+pub fn Decimal.to_whole(d: Decimal) -> i64 fails { Fault } {
+    let v = d.rounded(0, .Even)
+    signed_digits(v.is_negative, v.wide())?
+}
+
+/// The nearest number of ten-thousandths.
+pub fn Decimal.to_currency(d: Decimal) -> i64 fails { Fault } {
+    let v = d.rounded(4, .Even)
+    signed_digits(v.is_negative, aligned(v, 4))?
+}
+
+pub fn Decimal.to_double(d: Decimal) -> f64 {
+    // Reading the text rounds once. Dividing would round twice.
+    std.num.parse_f64(d.shown()) ?? 0.0
+}
+
+/// The digits before the point, without zeros at the start, and those after it.
+pub fn Decimal.sides(d: Decimal) -> (str, str) {
+    let left = d.wide()
+    let digits: Vec<u8> = []
+    while !left.is_zero() || digits.len() < d.scale.to_u64() { digits.push(left.divide_small(10).to_u8()) }
+    let whole = ""
+    let fraction = ""
+    for n in 0..digits.len() {
+        let i = digits.len() - 1 - n
+        if i >= d.scale.to_u64() { whole.push_byte(('0' + digits[i]) & 127) } else { fraction.push_byte(('0' + digits[i]) & 127) }
+    }
+    (whole, fraction)
+}
+
+pub fn Decimal.shown(d: Decimal) -> str {
+    let (whole, fraction) = d.sides()
+    let end = fraction.len()
+    while end > 0 && fraction.byte(end - 1) == '0' { end -= 1 }
+    let out = if d.is_negative { "-" } else { "" }
+    out.push(if whole.is_empty() { "0" } else { whole })
+    if end > 0 { out.push("."); out.push(fraction[0..end]) }
+    out
+}
+
+pub fn Decimal.compare(a: Decimal, b: Decimal) -> Ordering {
+    if a.is_negative && !b.is_negative { return .Less }
+    if !a.is_negative && b.is_negative { return .Greater }
+    let scale = std.num.max(a.scale, b.scale)
+    let x = aligned(a, scale)
+    let y = aligned(b, scale)
+    if a.is_negative { y.compare(x) } else { x.compare(y) }
+}
+
+/// The product of two prices, where a half goes away from zero.
+priv fn currency_product(a: i64, b: i64) -> i64 fails { Fault } {
+    let digits = Wide.product(Wide.new(size_of_whole(a), 0), Wide.new(size_of_whole(b), 0)).plus(Wide.new(5_000, 0))
+    let _rest = digits.divide_small(10_000)
+    let is_negative = (a < 0) != (b < 0)
+    signed_digits(is_negative, digits)?
+}

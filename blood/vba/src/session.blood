@@ -1,0 +1,193 @@
+/// Lists the macros of a project, and runs them one after the other.
+namespace vba
+
+/// A Sub that a person can start: a public one without arguments.
+@derive(Eq, Show)
+pub struct Macro {
+    pub module: str
+    pub name: str
+    /// The line of its first statement, counted from 1.
+    pub line: u32
+}
+
+pub fn Macro.full_name(m: Macro) -> str { "${m.module}.${m.name}" }
+
+/// The macros that a person can start, in the order of the modules.
+///
+/// This looks only at the lines that start a Sub, so that a mistake elsewhere in a module does not hide its macros.
+pub fn macros(sources: Vec<Source>) -> Vec<Macro> {
+    let out: Vec<Macro> = []
+    for source in sources {
+        if source.kind == .Standard || source.kind == .Document { macros_of(source, mut out) }
+    }
+    out
+}
+
+priv fn macros_of(source: Source, mut out: Vec<Macro>) {
+    let first = out.len()
+    let lines = source.text.lines()
+    let at: u64 = 0
+    while at < lines.len() {
+        let number = at + 1
+        let line = lines[at].trim()
+        at += 1
+        while line.ends_with(" _") {
+            line = line[0..line.len() - 1].clone()
+            if at == lines.len() { break }
+            line.push(lines[at].trim())
+            at += 1
+        }
+        let words = split_words(line)
+        if std.text.eq_ignore_ascii_case(std.text.join(words, " "), "Option Private Module") {
+            out.truncate(first)
+            return
+        }
+        let i: u64 = 0
+        if i < words.len() && std.text.eq_ignore_ascii_case(words[i], "Public") { i += 1 }
+        if i < words.len() && std.text.eq_ignore_ascii_case(words[i], "Static") { i += 1 }
+        if i >= words.len() || !std.text.eq_ignore_ascii_case(words[i], "Sub") { continue }
+        let rest = std.text.join(words.slice(i + 1, words.len()), " ")
+        let end = name_end(rest, 0)
+        let arguments = rest[end..rest.len()].trim()
+        if arguments.starts_with("(") {
+            let close = arguments.find(")") catch { NotFound { .. } => arguments.len() }
+            arguments = arguments[1..close].trim()
+        } else {
+            arguments = ""
+        }
+        if end == 0 || !arguments.is_empty() { continue }
+        out.push(Macro { module: source.name.clone(), name: rest[0..end].clone(), line: number.to_u32() })
+    }
+}
+
+priv fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in line.replace("\t", " ").split(" ") { if !word.is_empty() { out.push(word.clone()) } }
+    out
+}
+
+/// Finds a macro by a name such as `Update` or `Module1.Update`.
+pub fn find_macro(macros: Vec<Macro>, name: str) -> Option<Macro> {
+    let module = ""
+    let own = name.clone()
+    for i in 0..name.len() {
+        if name.byte(i) != '.' { continue }
+        module = name[0..i].clone()
+        own = name[i + 1..name.len()].clone()
+    }
+    for m in macros {
+        if std.text.eq_ignore_ascii_case(m.name, own) && (module.is_empty() || std.text.eq_ignore_ascii_case(m.module, module)) { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Runs a macro by its name. Variables of modules keep what they have for the next one.
+pub fn run_macro<A: Application>(mut m: Machine<A>, ask: Request -> Reply, macros: Vec<Macro>, name: str) fails { Fault } {
+    let .Some(wanted) = find_macro(macros, name) else { fail Fault.of_kind(.Invalid, 0, "There is no macro \"$name\".") }
+    for b in m.broken {
+        if b.module != wanted.module { continue }
+        let fault = Fault.of_kind(.Invalid, 0, b.text)
+        fault.place = .Some(Place { module: b.module.clone(), procedure: wanted.name.clone(), line: b.line })
+        fail fault
+    }
+    begin(mut m, ask)?
+    let result = try start(mut m, ask, std.text.lower(wanted.module), std.text.lower(wanted.name))
+    finish(mut m, ask, move result)?
+}
+
+/// Runs a Sub by the names of its module and its own, both in lower case. [[begin]] comes before it, and [[finish]] after it.
+pub fn start<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: str, name: str) fails { Fault } {
+    let .Some(at) = module_named(m, module) else { fail Fault.new(35) }
+    let place = own_sub(m, at.to_u64(), name)
+    if place == 0 || m.modules[at.to_u64()].is_class() { fail Fault.new(35) }
+    let _ignored = invoke_with(mut m, ask, routine_of(m, at.to_u64(), place - 1), NONE, Args.new([]), .None)?
+}
+
+/// Starts to count everything anew, for the next macro or event.
+pub fn begin<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    m.printed_bytes = 0
+    m.refused.clear()
+    m.notes.clear()
+    m.error = ErrorState {}
+    m.heap.this_year = date_parts(now_of(ask)).year
+    rest(mut m, ask)
+    let made = try prepare(mut m, ask)
+    if made is .Err(fault) {
+        reset(mut m)
+        fail fault
+    }
+}
+
+/// Comes after a macro or event, with what became of it. The End statement is no error, but empties all variables.
+pub fn finish<A: Application>(mut m: Machine<A>, ask: Request -> Reply, move result: Result<(), Fault>) fails { Fault } {
+    let end = result
+    if end is .Ok(_) { end = try clean_up(mut m, ask) }
+    // A line that ended with a semicolon.
+    if !m.printed.is_empty() {
+        let line = std.mem.take(mut m.printed)
+        let _ignored = ask(.Print(line))
+    }
+    tidy(mut m)
+    let stays: Vec<bool> = []
+    for code in m.modules { stays.push(code.variables.any { v => v.has_events }) }
+    free_cycles(mut m.heap, stays)
+    tell_dropped(mut m)
+    let .Err(fault) = end else { return }
+    if fault.kind == .End { return forget(mut m, ask)? }
+    if fault.kind == .Unhandled { fault.kind = .Error }
+    fail fault
+}
+
+/// Forgets the unfinished work of a macro that failed.
+priv fn tidy<A: Application>(mut m: Machine<A>) {
+    m.stack.clear()
+    m.frames.clear()
+    m.places.clear()
+    m.arguments.clear()
+    m.gosubs.clear()
+    m.inside = 0
+    m.run_born = 0
+    m.depth = 0
+    m.event_depth = 0
+    while m.heap.levels.len() > 1 { leave_level(mut m.heap) }
+    while m.heap.ending.len() > 0 {
+        let id = m.heap.ending.pop() catch { NotFound { .. } => { break } }
+        m.heap.let_go(.Object(id))
+    }
+    clean(mut m.heap)
+    m.heap.late.clear()
+}
+
+/// Empties all variables, as the End statement does.
+pub fn forget<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    reset(mut m)
+    A.forget(mut m, ask)?
+    prepare(mut m, ask)?
+}
+
+/// Forgets all values and everything that was made of them.
+priv fn reset<A: Application>(mut m: Machine<A>) {
+    tidy(mut m)
+    m.heap.clear()
+    m.heap.kinds.truncate(FIRST_OWN_KIND.to_u64())
+    m.heap.record_types.clear()
+    m.error = ErrorState {}
+    m.ops.clear()
+    m.constants.clear()
+    m.sites.clear()
+    m.other_sites.clear()
+    m.problems.clear()
+    m.layouts.clear()
+    m.storages.clear()
+    m.known.clear()
+    m.predeclared.clear()
+    m.record_types.clear()
+    m.defaults.clear()
+    for r in mut m.routines {
+        r.entry = NONE
+        r.size = 0
+        r.parameters.clear()
+        r.first_values.clear()
+        r.starts.clear()
+    }
+}

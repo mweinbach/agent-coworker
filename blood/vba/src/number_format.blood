@@ -1,0 +1,566 @@
+/// Numbers in the places of a format, as cells of a sheet show them. Letters have no meaning here: Format shows them as they are.
+namespace vba
+
+/// Signs of a format that count.
+const MAX_CODE: u64 = 1_024
+const MAX_DECIMALS: u64 = 30
+
+@derive(Copy, Eq)
+priv enum SignKind {
+    Literal
+    /// A place that shows a zero when it has no digit.
+    Zero
+    /// A place that shows nothing then.
+    Hash
+    /// A place that shows a space then.
+    Blank
+    Point
+    Comma
+    Percent
+    /// `E+` or `E-`
+    Exponent
+    Slash
+    /// `@`
+    Whole
+    /// `*` and a sign that would fill a cell.
+    Fill
+}
+
+priv struct Sign { kind: SignKind, text: str }
+
+priv fn Sign.is_place(s: Sign) -> bool { s.kind == .Zero || s.kind == .Hash || s.kind == .Blank }
+
+@derive(Copy, Eq)
+priv enum Comparison { None, Less, LessOrEqual, Greater, GreaterOrEqual, Equal, NotEqual }
+
+priv struct Signs { list: Vec<Sign>, comparison: Comparison, bound: f64 }
+
+priv fn push_sign(mut out: Signs, kind: SignKind, text: str) {
+    let last = out.list.len()
+    if kind == .Literal && last > 0 {
+        if out.list[last - 1].kind == .Literal { out.list[last - 1].text.push(text); return }
+    }
+    out.list.push(Sign { kind, text: text.clone() })
+}
+
+priv fn read_signs(code: str) -> Signs {
+    let out = Signs { list: [], comparison: .None, bound: 0.0 }
+    let end = char_place(code, 0, MAX_CODE)
+    let at: u64 = 0
+    while at < end {
+        let c = code.byte(at)
+        let next = std.num.min(char_place(code, at, 1), end)
+        let after = std.num.min(char_place(code, next, 1), end)
+        match c {
+            '"' => {
+                let close = code.find_from("\"", next) catch { NotFound { .. } => end }
+                close = std.num.min(close, end)
+                push_sign(mut out, .Literal, code[next..close].clone())
+                at = close + 1
+                continue
+            }
+            '\\' => { push_sign(mut out, .Literal, code[next..after].clone()); at = after; continue }
+            '_' => { if after > next { push_sign(mut out, .Literal, " ") }; at = after; continue }
+            '*' => { push_sign(mut out, .Fill, ""); at = after; continue }
+            '[' => {
+                let close = code.find_from("]", next) catch { NotFound { .. } => end }
+                close = std.num.min(close, end)
+                read_brackets(mut out, code[next..close].clone())
+                at = close + 1
+                continue
+            }
+            '@' => { push_sign(mut out, .Whole, "") }
+            '0' => { push_sign(mut out, .Zero, "") }
+            '#' => { push_sign(mut out, .Hash, "") }
+            '?' => { push_sign(mut out, .Blank, "") }
+            '.' => { push_sign(mut out, .Point, "") }
+            ',' => { push_sign(mut out, .Comma, "") }
+            '%' => { push_sign(mut out, .Percent, "") }
+            '/' => { push_sign(mut out, .Slash, "") }
+            'e' | 'E' => {
+                if next < end && (code.byte(next) == '+' || code.byte(next) == '-') {
+                    push_sign(mut out, .Exponent, code[next..next + 1].clone())
+                    at = next + 1
+                    continue
+                }
+                push_sign(mut out, .Literal, code[at..next].clone())
+            }
+            _ => { push_sign(mut out, .Literal, code[at..next].clone()) }
+        }
+        at = next
+    }
+    out
+}
+
+/// `[>100]` is a condition, and `[$€-407]` a currency.
+priv fn read_brackets(mut out: Signs, inside: str) {
+    if inside.starts_with("$$") {
+        let end = inside.find("-") catch { NotFound { .. } => inside.len() }
+        push_sign(mut out, .Literal, inside[1..end].clone())
+        return
+    }
+    let comparison: Comparison = .None
+    let width: u64 = 1
+    if inside.starts_with("<=") { comparison = .LessOrEqual; width = 2 } else if inside.starts_with(">=") {
+        comparison = .GreaterOrEqual
+        width = 2
+    } else if inside.starts_with("<>") { comparison = .NotEqual; width = 2 } else if inside.starts_with("<") { comparison = .Less } else if inside.starts_with(">") {
+        comparison = .Greater
+    } else if inside.starts_with("=") { comparison = .Equal } else { return }
+    if parse_double(inside[width..inside.len()].trim()) is .Some(bound) {
+        out.comparison = comparison
+        out.bound = bound
+    }
+}
+
+priv fn accepts(s: Signs, v: f64) -> bool {
+    match s.comparison {
+        .None => true
+        .Less => v < s.bound
+        .LessOrEqual => v <= s.bound
+        .Greater => v > s.bound
+        .GreaterOrEqual => v >= s.bound
+        .Equal => v == s.bound
+        .NotEqual => v != s.bound
+    }
+}
+
+/// A number in one part of a format.
+priv fn shown_in_places(value: f64, code: str) -> str {
+    if !value.is_finite() { return "#NUM!" }
+    let signs = read_signs(code)
+    if !accepts(signs, value) { return "########" }
+    // A part that only takes negative numbers writes its own sign.
+    let has_own_sign = (signs.comparison == .Less && signs.bound <= 0.0) || (signs.comparison == .LessOrEqual && signs.bound < 0.0)
+    write_places(signs.list, value.abs(), value < 0.0 && !has_own_sign)
+}
+
+/// A number as decimal digits: 0.d1d2d3... times ten to the `point`. It has the 15 digits that Excel works with.
+priv struct Places { digits: Vec<u8>, point: i64 }
+
+priv fn Places.new(v: f64) -> Places {
+    if v == 0.0 { return Places { digits: [], point: 0 } }
+    let d = first_digits(v, 15)
+    let digits = d.digits.clone()
+    let p = Places { digits, point: d.exponent.to_i64() + 1 }
+    p.trim()
+    p
+}
+
+priv fn Places.trim(mut p: Places) { while p.digits.len() > 0 && p.digits[p.digits.len() - 1] == 0 { p.digits.truncate(p.digits.len() - 1) } }
+
+/// Rounds a half away from zero, keeping `decimals` digits after the point.
+priv fn Places.round(mut p: Places, decimals: i64) {
+    let keep = p.point + decimals
+    if keep < 0 { p.digits.clear(); return }
+    let at = keep.to_u64()
+    if at >= p.digits.len() { return }
+    let is_up = p.digits[at] >= 5
+    p.digits.truncate(at)
+    if is_up {
+        while at > 0 && p.digits[at - 1] == 9 { at -= 1 }
+        p.digits.truncate(at)
+        if at == 0 { p.digits.push(1); p.point += 1 } else { p.digits[at - 1] += 1 }
+    }
+    p.trim()
+}
+
+/// The digits before the point, without leading zeros. Empty for numbers below one.
+priv fn Places.whole(p: Places) -> str {
+    let out = ""
+    if p.point <= 0 || p.digits.is_empty() { return out }
+    let has_digit = false
+    for i in 0..p.point.to_u64() {
+        let d: u8 = if i < p.digits.len() { p.digits[i] } else { 0 }
+        if d != 0 { has_digit = true }
+        if has_digit { out.push_byte(('0' + d) & 127) }
+    }
+    out
+}
+
+/// The digit at a place after the point, counted from zero.
+priv fn Places.decimal(p: Places, place: u64) -> u8 {
+    let at = p.point + place.to_i64()
+    if at < 0 || at >= p.digits.len().to_i64() { 0 } else { p.digits[at.to_u64()] }
+}
+
+priv fn Places.decimals_used(p: Places) -> u64 {
+    let used = p.digits.len().to_i64() - p.point
+    if used > 0 { used.to_u64() } else { 0 }
+}
+
+priv fn push_decimals(mut out: str, p: Places) {
+    let used = p.decimals_used()
+    if used == 0 { return }
+    out.push_byte('.')
+    for i in 0..used { out.push_byte(('0' + p.decimal(i)) & 127) }
+}
+
+priv fn short_scientific(v: f64) -> str {
+    let p = Places.new(v)
+    let shift = p.point - 1
+    p.point = 1
+    p.round(5)
+    // Rounding 9.99 up to 10.0 moves the point.
+    let exponent = shift + p.point - 1
+    p.point = 1
+    let out = p.whole()
+    push_decimals(mut out, p)
+    out.push(if exponent < 0 { "E-" } else { "E+" })
+    out.push(padded(exponent.abs(), 2))
+    out
+}
+
+/// A number that is not negative as a cell shows it, at most 11 characters wide.
+priv fn general_number(v: f64) -> str {
+    if v == 0.0 { return "0" }
+    if v >= 1e11 { return short_scientific(v) }
+    let p = Places.new(v)
+    let decimals = std.num.max(10 - std.num.max(p.point, 1), 0)
+    if v < 1e-4 && p.decimals_used().to_i64() > decimals { return short_scientific(v) }
+    p.round(decimals)
+    let out = p.whole()
+    if out.is_empty() { out.push_byte('0') }
+    if out.len() > 11 { return "1E+11" }
+    push_decimals(mut out, p)
+    out
+}
+
+priv fn push_digit(mut out: str, digit: u8, place: u64, is_grouped: bool) {
+    out.push_byte(digit & 127)
+    if is_grouped && place > 0 && place % 3 == 0 { out.push_byte(',') }
+}
+
+priv fn write_places(signs: Vec<Sign>, value: f64, is_negative: bool) -> str {
+    let count = signs.len()
+    let first = count
+    let mantissa_end = count
+    let slash = count
+    let percents: i64 = 0
+    for i in 0..count {
+        if signs[i].is_place() && first == count { first = i }
+        if signs[i].kind == .Exponent && mantissa_end == count { mantissa_end = i }
+        if signs[i].kind == .Slash && slash == count { slash = i }
+        if signs[i].kind == .Percent { percents += 1 }
+    }
+    let out = if is_negative { "-" } else { "" }
+    if first == count { return without_places(signs, value, is_negative) }
+    let p = Places.new(value)
+    p.point += 2 * percents
+    if slash < count && slash > first {
+        let has_denominator = false
+        for i in slash + 1..count { if signs[i].is_place() || signs[i].kind == .Literal { has_denominator = true } }
+        if has_denominator {
+            let scaled = value
+            for i in 0..percents { scaled = scaled * 100.0 }
+            write_fraction(mut out, signs, slash, scaled)
+            return out
+        }
+    }
+    let point = mantissa_end
+    for i in 0..mantissa_end { if signs[i].kind == .Point && point == mantissa_end { point = i } }
+    let whole_places: Vec<u64> = []
+    let decimal_places: u64 = 0
+    let last_place = first
+    for i in 0..mantissa_end {
+        if !signs[i].is_place() { continue }
+        if i < point { whole_places.push(i); last_place = i } else if decimal_places < MAX_DECIMALS { decimal_places += 1; last_place = i }
+    }
+    // A comma between places separates groups. After the last place it divides by a thousand.
+    let is_grouped = false
+    let thousands: i64 = 0
+    if whole_places.len() > 0 {
+        let last = whole_places[whole_places.len() - 1]
+        for i in first..last { if signs[i].kind == .Comma { is_grouped = true } }
+        if point < mantissa_end { for i in last + 1..point { if signs[i].kind == .Comma { thousands += 1 } } }
+    }
+    let at = last_place + 1
+    while at < mantissa_end && signs[at].kind == .Comma { thousands += 1; at += 1 }
+    p.point -= 3 * thousands
+    let power: i64 = 0
+    if mantissa_end < count {
+        let width = std.num.max(whole_places.len(), 1).to_i64()
+        if !p.digits.is_empty() {
+            power = div_floor(p.point - 1, width) * width
+            p.point -= power
+            let before = p.point
+            p.round(decimal_places.to_i64())
+            if p.point > before && p.point > width { power += width; p.point -= width }
+        }
+    } else { p.round(decimal_places.to_i64()) }
+    let whole = p.whole()
+    let used = p.decimals_used()
+    let place = whole_places.len()
+    let decimal: u64 = 0
+    let next: u64 = 0
+    for i in 0..count {
+        if i < next { continue }
+        match signs[i].kind {
+            .Literal => { out.push(signs[i].text) }
+            .Whole => { out.push(general_number(value)) }
+            .Percent => { out.push_byte('%') }
+            .Slash => { out.push_byte('/') }
+            .Fill | .Comma => {}
+            .Point => {
+                if i == point && whole_places.is_empty() { out.push(whole) }
+                out.push_byte('.')
+            }
+            .Exponent => {
+                if i != mantissa_end { continue }
+                out.push_byte('E')
+                if power < 0 { out.push_byte('-') } else if signs[i].text == "+" { out.push_byte('+') }
+                next = i + 1
+                while next < count && signs[next].is_place() { next += 1 }
+                out.push(padded(power.abs(), next - i - 1))
+            }
+            .Zero | .Hash | .Blank => {
+                if i < point {
+                    place -= 1
+                    if whole.len() > place {
+                        // The first place shows all digits that are left.
+                        let from = if whole_places[0] == i { 0 } else { whole.len() - 1 - place }
+                        for n in from..whole.len() - place { push_digit(mut out, whole.byte(n), whole.len() - 1 - n, is_grouped) }
+                    } else if signs[i].kind == .Zero { push_digit(mut out, '0', place, is_grouped) } else if signs[i].kind == .Blank { out.push_byte(' ') }
+                } else if i < mantissa_end && decimal < MAX_DECIMALS {
+                    if decimal < used || signs[i].kind == .Zero { out.push_byte(('0' + p.decimal(decimal)) & 127) } else if signs[i].kind == .Blank { out.push_byte(' ') }
+                    decimal += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A part of a format that has no place for digits.
+priv fn without_places(signs: Vec<Sign>, value: f64, is_negative: bool) -> str {
+    let out = ""
+    let has_number = false
+    for s in signs {
+        match s.kind {
+            .Literal => { out.push(s.text) }
+            .Whole => { out.push(general_number(value)); has_number = true }
+            .Percent => { out.push_byte('%') }
+            .Point => { out.push_byte('.') }
+            .Comma => { out.push_byte(',') }
+            .Slash => { out.push_byte('/') }
+            _ => {}
+        }
+    }
+    // Without the number itself, it shows no sign.
+    if is_negative && has_number { "-$out" } else { out }
+}
+
+/// The closest fraction whose denominator is at most `max`.
+priv fn closest_fraction(value: f64, max: f64) -> (f64, f64) {
+    let p0: f64 = 0.0
+    let q0: f64 = 1.0
+    let p1: f64 = 1.0
+    let q1: f64 = 0.0
+    let x = value
+    for i in 0..64 {
+        let a = x.floor()
+        if a >= 1e15 { break }
+        let q2 = a * q1 + q0
+        if q2 > max {
+            // A smaller last term can still be closer than the one before.
+            let k = ((max - q0) / std.f64.max(q1, 1.0)).floor()
+            let p = k * p1 + p0
+            let q = k * q1 + q0
+            if q1 == 0.0 || (p / q - value).abs() < (p1 / q1 - value).abs() { return (p, q) }
+            break
+        }
+        let p2 = a * p1 + p0
+        p0 = p1
+        q0 = q1
+        p1 = p2
+        q1 = q2
+        let rest = x - a
+        if rest < 1e-12 { break }
+        x = 1.0 / rest
+    }
+    (p1, std.f64.max(q1, 1.0))
+}
+
+/// `# ?/?`: the places right before the slash are for the numerator, and those after it for the denominator.
+priv fn write_fraction(mut out: str, signs: Vec<Sign>, slash: u64, value: f64) {
+    let numerator_end = slash
+    while numerator_end > 0 && !signs[numerator_end - 1].is_place() { numerator_end -= 1 }
+    let numerator_start = numerator_end
+    while numerator_start > 0 && signs[numerator_start - 1].is_place() { numerator_start -= 1 }
+    let first_place = numerator_start
+    for i in 0..numerator_start { if signs[i].is_place() && first_place == numerator_start { first_place = i } }
+    let has_whole = first_place < numerator_start
+    let denominator_end = slash + 1
+    let fixed = ""
+    let places: u64 = 0
+    while denominator_end < signs.len() {
+        let s = signs[denominator_end]
+        if s.is_place() {
+            places += 1
+            if s.kind == .Zero { fixed.push_byte('0') }
+            denominator_end += 1
+            continue
+        }
+        if s.kind == .Literal && !s.text.is_empty() && is_digit(s.text.byte(0)) {
+            fixed.push(s.text[0..leading_digits(s.text)])
+            denominator_end += 1
+        }
+        break
+    }
+    let whole = if has_whole { value.trunc() } else { 0.0 }
+    let part = value - whole
+    let numerator: f64 = 0.0
+    let denominator: f64 = if fixed.is_empty() || fixed.len() > 15 { 0.0 } else { parse_double(fixed) ?? 0.0 }
+    if denominator > 0.0 { numerator = (part * denominator).round() } else {
+        let most: f64 = 1.0
+        for i in 0..std.num.clamp(places, 1, 7) { most = most * 10.0 }
+        let found = closest_fraction(part, most - 1.0)
+        numerator = found.0
+        denominator = found.1
+    }
+    if has_whole && numerator == denominator { whole += 1.0; numerator = 0.0 }
+    let hides = has_whole && numerator == 0.0
+    let width = numerator_end - numerator_start
+    for i in 0..signs.len() {
+        let s = signs[i]
+        if s.is_place() {
+            if i < numerator_start {
+                if i == first_place && (whole > 0.0 || numerator == 0.0) { out.push(general_number(whole)) }
+            } else if i == numerator_start {
+                let text = whole_number(numerator)
+                if hides { push_spaces(mut out, width) } else {
+                    push_spaces(mut out, width - std.num.min(width, text.len()))
+                    out.push(text)
+                }
+            }
+            continue
+        }
+        if i == slash {
+            let text = whole_number(denominator)
+            if hides { push_spaces(mut out, std.num.max(places, text.len()) + 1) } else {
+                out.push_byte('/')
+                out.push(text)
+                push_spaces(mut out, places - std.num.min(places, text.len()))
+            }
+        } else if i > slash && i < denominator_end {
+            out.push(s.text[leading_digits(s.text)..s.text.len()])
+        } else if s.kind == .Literal { out.push(s.text) } else if s.kind == .Percent { out.push_byte('%') }
+    }
+}
+
+priv fn leading_digits(text: str) -> u64 {
+    let at: u64 = 0
+    while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+    at
+}
+
+priv fn whole_number(v: f64) -> str { std.text.fmt_f64_fixed(v, 0) }
+
+// Numbers with more digits than a Double has.
+
+@derive(Copy, Eq)
+priv enum ExactKind { Sign, Place, Zero, Point }
+
+/// The places of a format, and what it does to the number.
+priv struct ExactLayout {
+    /// What each one is, with the text of a sign.
+    kinds: Vec<ExactKind>
+    signs: Vec<std.text.Char>
+    has_groups: bool
+    percents: u64
+    thousands: u64
+}
+
+priv fn read_layout(code: str) -> ExactLayout {
+    let out = ExactLayout { kinds: [], signs: [], has_groups: false, percents: 0, thousands: 0 }
+    // Commas after a place separate groups when another place comes after them, and else they divide by a thousand.
+    let commas: u64 = 0
+    let has_point = false
+    let is_quoted = false
+    let is_escaped = false
+    for c in code.chars() {
+        let kind: ExactKind = .Sign
+        if !is_escaped && !(is_quoted && c != '"') {
+            let last = out.kinds.len()
+            if c == ',' && last > 0 { if out.kinds[last - 1] == .Place || out.kinds[last - 1] == .Zero { commas += 1; continue } }
+            if c == '0' || c == '#' {
+                if commas > 0 && !has_point { out.has_groups = true }
+                commas = 0
+                out.kinds.push(if c == '0' { .Zero } else { .Place })
+                out.signs.push(c)
+                continue
+            }
+            out.thousands += commas
+            commas = 0
+            if c == '"' { is_quoted = !is_quoted; continue }
+            if c == '\\' { is_escaped = true; continue }
+            if c == '.' && !has_point { has_point = true; kind = .Point }
+            if c == '%' { out.percents += 1 }
+        }
+        is_escaped = false
+        out.kinds.push(kind)
+        out.signs.push(c)
+    }
+    out.thousands += commas
+    out
+}
+
+/// A number in one part of a format that has no exponent in it.
+priv fn write_exact(exact: Decimal, code: str) -> str fails { Fault } {
+    let layout = read_layout(code)
+    let value = exact
+    for i in 0..layout.percents { value = value.times(Decimal.whole(100))? }
+    for i in 0..layout.thousands { if !value.is_zero() { value = value.over(Decimal.whole(1000))? } }
+    let point = layout.kinds.len()
+    for i in 0..layout.kinds.len() { if layout.kinds[i] == .Point { point = i } }
+    let places: u64 = 0
+    for i in point..layout.kinds.len() { if layout.kinds[i] == .Place || layout.kinds[i] == .Zero { places += 1 } }
+    value = value.rounded(std.num.min(places, 28).to_u32(), .Away)
+    let sides = value.sides()
+    let out = if value.is_negative { "-" } else { "" }
+    write_whole_side(mut out, sides.0, layout, point)
+    write_other_side(mut out, sides.1, layout, point)
+    out
+}
+
+priv fn write_whole_side(mut out: str, whole: str, layout: ExactLayout, point: u64) {
+    let places: u64 = 0
+    let zeros: u64 = 0
+    for i in 0..point {
+        if layout.kinds[i] == .Sign { continue }
+        places += 1
+        if layout.kinds[i] == .Zero || zeros > 0 { zeros += 1 }
+    }
+    let digits = ""
+    if whole.len() < zeros { push_zeros(mut digits, zeros - whole.len()) }
+    digits.push(whole)
+    let left = digits.len()
+    let place = places
+    for i in 0..point {
+        if layout.kinds[i] == .Sign { out.push_scalar(layout.signs[i]); continue }
+        place -= 1
+        // The first place shows all digits that are left.
+        let from = if place + 1 == places { 0 } else if left > place { left - place - 1 } else { left }
+        let end = if left > place { left - place } else { 0 }
+        for n in from..std.num.max(from, end) { push_digit(mut out, digits.byte(n), left - 1 - n, layout.has_groups) }
+    }
+    if places == 0 { for n in 0..left { push_digit(mut out, digits.byte(n), left - 1 - n, layout.has_groups) } }
+}
+
+priv fn write_other_side(mut out: str, fraction: str, layout: ExactLayout, point: u64) {
+    let used = fraction.len()
+    while used > 0 && fraction.byte(used - 1) == '0' { used -= 1 }
+    let last_zero: u64 = 0
+    for i in point..layout.kinds.len() { if layout.kinds[i] == .Zero { last_zero = i + 1 } }
+    let at: u64 = 0
+    for i in point..layout.kinds.len() {
+        match layout.kinds[i] {
+            .Point => { out.push_byte('.') }
+            .Sign => { out.push_scalar(layout.signs[i]) }
+            _ => {
+                if at < used { out.push_byte(fraction.byte(at) & 127) } else if i < last_zero { out.push_byte('0') }
+                at += 1
+            }
+        }
+    }
+}

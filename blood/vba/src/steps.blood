@@ -1,0 +1,400 @@
+/// The statements that are more than a few steps.
+namespace vba
+
+/// The width of the columns that a comma in Debug.Print goes to.
+const COLUMN: u64 = 14
+
+// Loops.
+
+/// Starts to count. Whether the loop runs at all.
+priv fn start_count<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op) -> bool fails { Fault } {
+    let c = pop(mut m)
+    let b = pop(mut m)
+    let a = pop(mut m)
+    let from = plain(mut m, ask, a)?
+    let to = plain(mut m, ask, b)?
+    let step = plain(mut m, ask, c)?
+    let kind = Kind { at: op.y }
+    // The counter decides how far and in which steps it can count.
+    if is_number_kind(kind) {
+        to = coerce(mut m.heap, to, kind)?
+        step = coerce(mut m.heap, step, kind)?
+    }
+    let r = ref_of(mut m, base, op.b, kind)?
+    assign_ref(mut m, ask, r, from, false)?
+    let current = load_ref(m, r)?
+    let goes_on = has_next(m.heap, current, to, step)?
+    keep(mut m, base + op.c.to_u64(), to)
+    keep(mut m, base + op.c.to_u64() + 1, step)
+    keep(mut m, base + op.c.to_u64() + 2, .Bool(true))
+    goes_on
+}
+
+/// Counts on. Whether the loop goes on.
+priv fn next<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op) -> bool fails { Fault } {
+    let slot = base + op.c.to_u64()
+    if !(m.stack[slot + 2] is .Bool(true)) { fail Fault.new(92) }
+    let to = m.stack[slot]
+    let step = m.stack[slot + 1]
+    let r = ref_of(mut m, base, op.b, Kind { at: op.y })?
+    let current = load_ref(m, r)?
+    let after = calculate(mut m.heap, .Add, current, step, false, .ByKind)?
+    let goes_on = has_next(m.heap, after, to, step)?
+    assign_ref(mut m, ask, r, after, false)?
+    goes_on
+}
+
+/// Whether a loop has not reached its end.
+priv fn has_next(h: Heap, current: Value, to: Value, step: Value) -> bool fails { Fault } {
+    let .Some(order) = compare(h, current, to, false, .AsNumbers)? else { fail Fault.new(94) }
+    if to_double(h, step)? >= 0.0 { order != .Greater } else { order != .Less }
+}
+
+/// Keeps what For Each goes through: the items, how far it is, and a sign of what they are.
+priv fn start_each<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op, group: Value) fails { Fault } {
+    let at = base + op.c.to_u64()
+    let found = group
+    let sign: Value = .Bool(false)
+    for i in 0..MAX_INSIDE {
+        match found {
+            .Array(_) => { sign = .Bool(true) }
+            .Object(id) => {
+                let kind = m.heap.object_kind(id)
+                let thing = m.heap.objects[id.to_u64()].value.thing
+                if kind == .Instance && thing.kind == 0 {
+                    let .Some(name) = m.modules[m.heap.objects[id.to_u64()].value.module.to_u64()].enumerator else { fail Fault.new(438) }
+                    let args = Args.new([])
+                    found = member_value(mut m, ask, id, m.names.lower(name).to_owned(), mut args)?
+                    continue
+                }
+                if kind == .Thing || kind == .Instance {
+                    if A.count(mut m, thing)? is .Some(count) { sign = .LongLong(count.to_i64()) } else {
+                        let items = A.items(mut m, ask, thing)?
+                        found = m.heap.new_list(0, move items)?
+                    }
+                } else {
+                    let items = library_items(mut m, id)?
+                    found = m.heap.new_list(0, move items)?
+                }
+            }
+            .Nothing => { fail Fault.new(91) }
+            _ => { fail Fault.new(13) }
+        }
+        keep(mut m, at, found)
+        keep(mut m, at + 1, .LongLong(0))
+        keep(mut m, at + 2, sign)
+        return
+    }
+    fail Fault.new(28)
+}
+
+/// Everything that For Each would find in a collection or list.
+pub fn values_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, group: Value) -> Vec<Value> fails { Fault } {
+    let found = group
+    for i in 0..MAX_INSIDE {
+        match found {
+            .Array(id) => { return m.heap.arrays[id.to_u64()].value.items.clone() }
+            .Object(id) => {
+                let kind = m.heap.object_kind(id)
+                let thing = m.heap.objects[id.to_u64()].value.thing
+                if thing.kind != 0 {
+                    if A.count(mut m, thing)?.is_some() { fail Fault.new(13) }
+                    return A.items(mut m, ask, thing)?
+                }
+                if kind != .Instance { return library_items(mut m, id)? }
+                let .Some(name) = m.modules[m.heap.objects[id.to_u64()].value.module.to_u64()].enumerator else { fail Fault.new(438) }
+                let args = Args.new([])
+                found = member_value(mut m, ask, id, m.names.lower(name).to_owned(), mut args)?
+            }
+            .Nothing => { fail Fault.new(91) }
+            _ => { fail Fault.new(13) }
+        }
+    }
+    fail Fault.new(28)
+}
+
+/// Gives the variable of For Each the next item, if there is one.
+priv fn next_item<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op) -> bool fails { Fault } {
+    let slot = base + op.c.to_u64()
+    let .LongLong(place) = m.stack[slot + 1] else { fail Fault.new(92) }
+    m.stack[slot + 1] = .LongLong(place + 1)
+    let at = place.to_u64()
+    let found: Option<Value> = .None
+    match m.stack[slot] {
+        .Array(id) => {
+            let items = m.heap.arrays[id.to_u64()].value.items
+            if at < items.len() { found = .Some(items[at]) }
+        }
+        .Object(id) => {
+            if m.stack[slot + 2] is .LongLong(count) {
+                if place < count { found = .Some(A.item(mut m, m.heap.objects[id.to_u64()].value.thing, at)?) }
+            }
+        }
+        _ => { fail Fault.new(92) }
+    }
+    let kind = Kind { at: op.y }
+    if found is .Some(v) {
+        if v is .Long(_) && kind == VARIANT && quick_store(mut m, base, Op { code: .Let, a: op.b, y: op.y }, v) { return true }
+        assign_ref(mut m, ask, ref_of(mut m, base, op.b, kind)?, v, v.is_object())?
+        return true
+    }
+    let is_array = m.stack[slot + 2] is .Bool(true)
+    for i in 0..3 { keep(mut m, slot + i, .Empty) }
+    if !is_array {
+        // Macros ask with `Is Nothing` whether the loop came to its end.
+        let none: Value = if kind == VARIANT { .Empty } else { .Nothing }
+        assign_ref(mut m, ask, ref_of(mut m, base, op.b, kind)?, none, kind != VARIANT)?
+    }
+    false
+}
+
+/// Compares the value of Select with that of a Case.
+priv fn fits_case<A: Application>(mut m: Machine<A>, x: u8, value: Value, other: Value) -> bool fails { Fault } {
+    let v = quick(x, value, other)
+    if v is .Bool(b) { return b }
+    let op = unpacked_operator(x)
+    // A text with a number in it is compared with a number as one.
+    let first = try calculate(mut m.heap, op, value, other, x >= 128, .AsNumbers)
+    match first {
+        .Ok(found) => found is .Bool(true)
+        .Err(fault) => {
+            if fault.number != 13 { fail fault }
+            calculate(mut m.heap, op, value, other, x >= 128, .ByKind)? is .Bool(true)
+        }
+    }
+}
+
+// With.
+
+/// Keeps what With is about. A record is changed where it is. An object is asked for once.
+priv fn keep_with<A: Application>(mut m: Machine<A>, ask: Request -> Reply, at: u64) fails { Fault } {
+    let p = pop_place(mut m)?
+    let v = read_place(mut m, ask, p)?
+    match v {
+        .Record(_) => {
+            if p.kind == .Variable {
+                let path: Vec<Value> = []
+                for i in p.path { path.push(.Long(i.to_i32())) }
+                let list = m.heap.new_list(0, move path)?
+                keep(mut m, at, .Ref(p.root))
+                return keep(mut m, at + 1, list)
+            }
+        }
+        .Object(_) => {}
+        .Nothing => { fail Fault.new(91) }
+        _ => { fail Fault.new(424) }
+    }
+    keep(mut m, at, v)
+}
+
+priv fn with_place<A: Application>(m: Machine<A>, base: u64, slot: u32) -> PlaceOf fails { Fault } {
+    let at = base + slot.to_u64()
+    match m.stack[at] {
+        .Ref(root) => {
+            let path: Vec<u32> = []
+            if m.stack[at + 1] is .Array(id) {
+                for v in m.heap.arrays[id.to_u64()].value.items { if v is .Long(n) { path.push(n.to_u32()) } }
+            }
+            PlaceOf { kind: .Variable, root, path }
+        }
+        .Object(_) | .Record(_) => value_place(m.stack[at])
+        _ => { fail Fault.new(91) }
+    }
+}
+
+// Arrays.
+
+/// The dimensions whose bounds are on the stack.
+priv fn take_dimensions<A: Application>(mut m: Machine<A>, ask: Request -> Reply, count: u32) -> Vec<Dimension> fails { Fault } {
+    let first = m.stack.len() - count.to_u64() * 2
+    let bounds = indexes_of(mut m, ask, take_values(mut m, first)?)?
+    let out: Vec<Dimension> = []
+    for i in 0..count.to_u64() { out.push(Dimension.new(bounds[i * 2], bounds[i * 2 + 1])?) }
+    out
+}
+
+priv fn redim<A: Application>(mut m: Machine<A>, ask: Request -> Reply, op: Op) fails { Fault } {
+    let dimensions = take_dimensions(mut m, ask, op.c)?
+    let p = pop_place(mut m)?
+    if p.kind != .Variable { fail Fault.new(13) }
+    let old = read_place(mut m, ask, p)?
+    let element = if op.a == 1 { Kind { at: op.y } } else { VARIANT }
+    let new: u32 = NONE
+    if old is .Array(id) {
+        let array = m.heap.arrays[id.to_u64()].value
+        if array.is_fixed { fail Fault.new(10) }
+        if op.a == 0 { element = array.element }
+        let is_sized = !array.dimensions.is_empty()
+        let fill = default_of(mut m, element)?
+        if op.x == 1 && is_sized { new = resized_array(mut m.heap, id, dimensions, fill)? } else { new = m.heap.new_array(dimensions, element, fill)? }
+    } else {
+        let fill = default_of(mut m, element)?
+        new = m.heap.new_array(dimensions, element, fill)?
+    }
+    charge_steps(mut m, ask, m.heap.arrays[new.to_u64()].value.items.len() / 64)?
+    replace_place(mut m, p, .Array(new))?
+}
+
+/// Puts a value into a place as it is.
+priv fn replace_place<A: Application>(mut m: Machine<A>, p: PlaceOf, v: Value) fails { Fault } {
+    if p.path.is_empty() { return store_ref(mut m, p.root, v) }
+    let container = own_path(mut m, p.root, p.path)?
+    set_part(mut m.heap, container, p.path[p.path.len() - 1], v)?
+}
+
+/// Makes the array of a Dim statement, unless the macro was here before.
+priv fn declare<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op) fails { Fault } {
+    let dimensions = take_dimensions(mut m, ask, op.c)?
+    let kind = m.heap.kind_of(.List, "", 0, Kind { at: op.y })
+    let r = ref_of(mut m, base, op.b, kind)?
+    if load_ref(m, r)? is .Array(id) { if !m.heap.arrays[id.to_u64()].value.dimensions.is_empty() { return } }
+    let v = fixed_array(mut m, dimensions, Kind { at: op.y })?
+    store_ref(mut m, r, v)
+}
+
+priv fn erase<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    let p = pop_place(mut m)?
+    if p.kind != .Variable { fail Fault.new(13) }
+    let .Array(id) = read_place(mut m, ask, p)? else { fail Fault.new(13) }
+    let array = m.heap.arrays[id.to_u64()].value
+    let element = array.element
+    if !array.is_fixed { return replace_place(mut m, p, m.heap.unsized_array(element))? }
+    let dimensions = array.dimensions.clone()
+    let v = fixed_array(mut m, dimensions, element)?
+    replace_place(mut m, p, v)?
+}
+
+// Text.
+
+/// `Mid(a, start, length) = new`, which keeps the length of the text.
+priv fn set_mid<A: Application>(mut m: Machine<A>, ask: Request -> Reply, in_bytes: bool) fails { Fault } {
+    let c = pop(mut m)
+    let b = pop(mut m)
+    let a = pop(mut m)
+    let p = pop_place(mut m)?
+    let old = read_place(mut m, ask, p)?
+    a = plain(mut m, ask, a)?
+    b = plain(mut m, ask, b)?
+    c = plain(mut m, ask, c)?
+    let start = to_long(m.heap, a)?
+    let length = to_long(m.heap, c)?
+    if in_bytes {
+        let bytes = to_bytes(m.heap, old)?
+        let new = to_bytes(m.heap, b)?
+        if start < 1 || start.to_u64() > bytes.len() || length < 0 { fail Fault.new(5) }
+        let first = start.to_u64() - 1
+        let count = std.num.min(std.num.min(length.to_u64(), new.len()), bytes.len() - first)
+        for i in 0..count { bytes[first + i] = new[i] }
+        return write_place(mut m, ask, p, bytes_value(mut m.heap, move bytes)?, false)?
+    }
+    let text = to_text(mut m.heap, old)?
+    let new = to_text(mut m.heap, b)?
+    let count = count_chars(m.heap, text)
+    if start < 1 || start.to_u64() > count || length < 0 { fail Fault.new(5) }
+    let first = start.to_u64() - 1
+    let taken = std.num.min(std.num.min(length.to_u64(), count_chars(m.heap, new)), count - first)
+    m.heap.check(text.len.to_u64() + new.len.to_u64())?
+    let changed = std.text.with_capacity(text.len.to_u64() + 8)
+    changed.push(part_of(m.heap, text, 0, first))
+    changed.push(part_of(m.heap, new, 0, taken))
+    changed.push(part_of(m.heap, text, first + taken, count))
+    let v = m.heap.text(move changed)
+    write_place(mut m, ask, p, v, false)?
+}
+
+/// `LSet a = b` and `RSet a = b`
+priv fn align<A: Application>(mut m: Machine<A>, ask: Request -> Reply, is_right: bool) fails { Fault } {
+    let p = pop_place(mut m)?
+    let v = pop(mut m)
+    let old = read_place(mut m, ask, p)?
+    if v is .Record(source) {
+        let new = v
+        if old is .Record(id) {
+            if m.heap.records[id.to_u64()].value.kind != m.heap.records[source.to_u64()].value.kind { new = overlay(mut m.heap, id, source)? }
+        }
+        return write_place(mut m, ask, p, new, false)?
+    }
+    let before = to_text(mut m.heap, old)?
+    let width = count_chars(m.heap, before)
+    v = plain(mut m, ask, v)?
+    let text = to_text(mut m.heap, v)?
+    let own = std.num.min(count_chars(m.heap, text), width)
+    m.heap.check(width * 4)?
+    let out = ""
+    if is_right { for i in own..width { out.push_byte(' ') } }
+    out.push(part_of(m.heap, text, 0, width))
+    if !is_right { for i in own..width { out.push_byte(' ') } }
+    let aligned = m.heap.text(move out)
+    write_place(mut m, ask, p, aligned, false)?
+}
+
+// Debug.Print.
+
+priv fn push_spaces(mut out: str, count: u64) { for i in 0..count { out.push_byte(' ') } }
+
+priv fn print_space<A: Application>(mut m: Machine<A>, wanted: i32, is_tab: bool) {
+    let count = std.num.clamp(wanted, 0, 1000).to_u64()
+    if is_tab {
+        let width = std.text.char_count(m.printed)
+        let to = std.num.max(count, 1) - 1
+        count = if to > width { to - width } else { 0 }
+    }
+    push_spaces(mut m.printed, count)
+}
+
+priv fn print_column<A: Application>(mut m: Machine<A>) {
+    let width = std.text.char_count(m.printed)
+    push_spaces(mut m.printed, COLUMN - width % COLUMN)
+}
+
+/// A value as Debug.Print shows it: numbers have room for a sign and a space after them.
+priv fn print_value<A: Application>(mut m: Machine<A>, v: Value) fails { Fault } {
+    let text = match v {
+        .Null => "Null"
+        .Missing => "Error 448"
+        .Bool(_) | .Date(_) => to_str(m.heap, v)?
+        _ => {
+            if v.is_number() {
+                let number = to_str(m.heap, v)?
+                if number.starts_with("-") { "$number " } else { " $number " }
+            } else {
+                to_str(m.heap, v)?
+            }
+        }
+    }
+    m.heap.check(text.len())?
+    if m.printed.len() + text.len() > MAX_PRINTED { fail Fault.limit("The macro prints too much.") }
+    m.printed.push(text)
+}
+
+/// Ends the line of Debug.Print.
+priv fn print_end<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    let line = std.mem.take(mut m.printed)
+    print_line(mut m, ask, line)?
+}
+
+/// Writes a line as Debug.Print does.
+pub fn print_line<A: Application>(mut m: Machine<A>, ask: Request -> Reply, line: str) fails { Fault } {
+    m.printed_bytes += line.len() + 1
+    if m.printed_bytes > MAX_PRINTED { fail Fault.limit("The macro prints too much.") }
+    let _ignored = ask(.Print(line.clone()))
+}
+
+// Events.
+
+/// Calls the procedures of all variables that listen to the object. The arguments are on the stack.
+priv fn raise_event<A: Application>(mut m: Machine<A>, ask: Request -> Reply, op: Op) fails { Fault } {
+    let first = m.stack.len() - op.c.to_u64()
+    let values: Vec<Value> = []
+    for i in first..m.stack.len() { values.push(m.stack[i]) }
+    let me = current_object(m)
+    if me != NONE {
+        for l in listeners(mut m, ask, m.sites[op.a.to_u64()].text.clone(), { (id: u32) -> bool => id == me })? {
+            let base = m.stack.len()
+            m.stack.push(.Empty)
+            for v in values { m.stack.push(v) }
+            let _ignored = run(mut m, ask, Call { routine: l.routine, me: l.object, base, count: values.len(), site: op.a, next: 0, has_result: true, is_member: false })?
+        }
+    }
+    m.stack.truncate(first)
+}

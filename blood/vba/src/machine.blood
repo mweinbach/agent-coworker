@@ -1,0 +1,509 @@
+/// The state of running macros: the project, its variables, the stack, and the limits.
+namespace vba
+
+/// How long a macro may run.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub steps: u64
+    /// Without the time that messages wait for an answer.
+    pub milliseconds: u64
+}
+
+/// For a macro that a person starts, who can stop it.
+pub const PERSON: Limits = Limits { steps: 5_000_000_000, milliseconds: 600_000 }
+/// For a macro that nobody watches.
+pub const ASSISTANT: Limits = Limits { steps: 1_000_000_000, milliseconds: 60_000 }
+
+/// Steps between two looks at the clock and at the Stop button.
+const STEPS_BETWEEN_CHECKS: u64 = 256
+/// Messages and questions that one macro may show.
+const MAX_QUESTIONS: u32 = 1_000
+/// Text that `Debug.Print` may write in all.
+const MAX_PRINTED: u64 = 1_048_576
+/// Procedures that call each other.
+const MAX_CALLS: u64 = 20_000
+/// Values on the stack.
+const MAX_STACK: u64 = 4_000_000
+/// Procedures that the machine calls from inside of a step, such as those of events. Each takes some of the stack of the program.
+const MAX_INSIDE: u32 = 100
+/// What the machine remembers of things that macros may not do.
+const MAX_REFUSED: u64 = 100
+const MAX_NOTES: u64 = 50
+/// Where a variable of a module lives has 14 bits for the module.
+const MAX_MODULES: u64 = 10_000
+
+/// The state of the object `Err`.
+pub struct ErrorState {
+    pub number: i32 = 0
+    pub text: str = ""
+    pub source: str = ""
+    /// The number of the line, when the code has numbers.
+    pub line: i32 = 0
+}
+
+/// What a name stands for.
+@derive(Copy, Eq, Show)
+priv enum Binding {
+    Unknown
+    Local(u32)
+    /// A variable of a module. For a class, it is in the object.
+    Variable { module: u32, at: u32 }
+    Constant { module: u32, at: u32 }
+    Procedure { module: u32, at: u32 }
+    Module(u32)
+    /// The name of an enumeration or a library, which only says where to look.
+    Prefix
+    Function(u32)
+    /// A constant of the language or of the application.
+    Known(i32)
+    /// One of the texts among the constants of the language.
+    KnownText(u32)
+    /// A member of the application that needs no object before it.
+    Global
+    /// A function of the application.
+    ApplicationFunction
+    /// A member of the document or form that the module belongs to.
+    Own
+}
+
+/// All that has one name in a module. Places are counted from 1, and 0 stands for nothing.
+@derive(Copy)
+priv struct Members {
+    variable: u32 = 0
+    constant: u32 = 0
+    /// The first procedure of any kind.
+    first: u32 = 0
+    /// A Sub or Function.
+    call: u32 = 0
+    get: u32 = 0
+    let_: u32 = 0
+    set: u32 = 0
+}
+
+/// A procedure as it runs.
+priv struct Routine {
+    module: u32
+    at: u32
+    /// Where its steps start, or [[NONE]] before the first call.
+    entry: u32
+    /// Its values on the stack: the result, the parameters, the variables, and what loops keep.
+    size: u32
+    parameters: Vec<RoutineParameter>
+    /// What the variables hold at first, by their place.
+    first_values: Vec<Value>
+    /// Where the steps of each statement start.
+    starts: Vec<u32>
+    has_result: bool
+    is_class: bool
+}
+
+@derive(Copy)
+priv struct RoutineParameter {
+    kind: Kind
+    name: Name
+    is_value: bool
+    is_optional: bool
+    is_list: bool
+    is_array: bool
+    /// What it has when it is left out.
+    default: Value
+    /// Why it has no type or default, counted from 1, or 0.
+    problem: u32
+    default_problem: u32
+}
+
+/// The variables that a module or an object of a class has, with the static ones of its procedures.
+priv struct Layout {
+    kinds: Vec<Kind>
+    first_values: Vec<Value>
+    is_ready: bool
+}
+
+/// A procedure that runs.
+@derive(Copy)
+priv struct Frame {
+    routine: u32
+    base: u32
+    /// Where the caller goes on.
+    next: u32
+    /// The object whose procedure it is, or [[NONE]].
+    me: u32
+    /// 0 stops the macro, 1 goes on with the next statement, 2 goes to `error_target`.
+    on_error: u8
+    error_target: u32
+    /// The statement whose error is being handled, or [[NONE]].
+    handling: u32
+    /// Whether the caller wants the result on the stack.
+    has_result: bool
+    // How much of the other stacks belongs to its callers.
+    places: u32
+    arguments: u32
+    gosubs: u32
+}
+
+/// Something in the code that has a name and arguments.
+priv struct Site {
+    name: Name
+    /// The name in lower case. Empty for a default member.
+    text: str
+    member: LibraryMember
+    /// One for each argument, when some have names or are left out.
+    written: Vec<SiteArgument>
+    count: u32
+    /// The class that the object is declared with, in lower case.
+    declared: str
+}
+
+@derive(Copy)
+priv struct SiteArgument { name: Name, is_omitted: bool }
+
+/// Members of the objects of the library that are quick to find.
+@derive(Copy, Eq, Show)
+priv enum LibraryMember { Other, Item, Exists, Count, Add }
+
+@derive(Copy, Eq, Show)
+priv enum PlaceKind {
+    /// A variable, or a part of what it holds.
+    Variable
+    /// A member of an object that nobody asked for yet.
+    Member
+    /// A property of a standard module.
+    Property
+    Value
+}
+
+/// What an expression points at.
+priv struct PlaceOf {
+    kind: PlaceKind
+    /// The variable, and the places of items and fields in it.
+    root: Ref = Ref { kind: Kind { at: 0 }, at: 0, object: 0xffff_ffff }
+    path: Vec<u32> = []
+    /// The object of a member, or the value.
+    value: Value = .Empty
+    /// The site with the name of the member, or the module of a property.
+    site: u32 = 0
+    module: u32 = 0
+    values: Vec<Value> = []
+}
+
+/// An argument that a procedure can change, although it is no variable of its own.
+@derive(Copy)
+priv struct ArgumentPlace {
+    /// The object with the value, or [[NONE]] when it cannot be changed.
+    box: u32
+    /// The object with the list of arguments that it is part of, or [[NONE]].
+    list: u32
+    index: u32
+}
+
+/// A module whose text is wrong.
+@derive(Eq, Show)
+pub struct Broken { pub module: str, pub line: u32, pub text: str }
+
+pub fn Broken.shown(b: Broken) -> str { "${b.module}, line ${b.line}: ${b.text}" }
+
+pub struct Machine<A> {
+    pub app: A
+    pub heap: Heap
+    pub error: ErrorState
+    pub limits: Limits
+    /// Things that the macro asked for and did not get.
+    pub refused: Vec<str>
+    /// The name that messages have when the macro gives none.
+    pub title: str
+    /// What macros tell the person besides their messages. For the application.
+    pub notes: Vec<str>
+    /// Modules that could not be read, and why.
+    pub broken: Vec<Broken>
+    /// The state of `Rnd`.
+    pub random: u32
+    /// How many procedures of events run inside each other.
+    pub event_depth: u32
+    seed: u64
+    names: Names
+    trees: Trees
+    modules: Vec<Module>
+    members: Vec<Map<u32, Members>>
+    /// Names that every module can use.
+    shared: Map<u32, Binding>
+    /// Names of procedures of classes and documents that can change an argument.
+    changing: Map<u32, bool>
+    has_interfaces: bool
+    has_documents: bool
+    /// The number of the first routine of each module.
+    first_routines: Vec<u32>
+    routines: Vec<Routine>
+    ops: Vec<Op>
+    constants: Vec<Value>
+    sites: Vec<Site>
+    /// Sites that were made from others, by the number of the other one and the key of a name.
+    other_sites: Map<u64, u32>
+    problems: Vec<Fault>
+    layouts: Vec<Layout>
+    /// The object with the variables of each module, or [[NONE]] for a class.
+    storages: Vec<u32>
+    /// Values of constants of modules, by module and place. Without a value while it is calculated.
+    known: Map<u64, Option<Value>>
+    /// Objects of classes that can be used by their name.
+    predeclared: Map<u32, u32>
+    /// By module and place: the number of a record type.
+    record_types: Map<u64, u32>
+    /// What variables of a kind hold at first.
+    defaults: Map<u32, Value>
+    stack: Vec<Value>
+    frames: Vec<Frame>
+    places: Vec<PlaceOf>
+    arguments: Vec<ArgumentPlace>
+    gosubs: Vec<u32>
+    steps: u64
+    next_check: u64
+    started: u64
+    waited: u64
+    questions: u32
+    inside: u32
+    /// Cells that are older than this were made before the last call from the inside of a step.
+    run_born: u64
+    /// How deep types and constants are inside each other while they are looked up.
+    depth: u32
+    /// The unfinished line of `Debug.Print`.
+    printed: str
+    printed_bytes: u64
+}
+
+/// A machine for a project. `constants` are those that the project sets for #If, as in `a = 1 : b = 2`. Nobody should be able to
+/// guess the `seed`, which keeps the order of keys in dictionaries secret.
+pub fn new_machine<A: Application>(move app: A, sources: Vec<Source>, constants: str, limits: Limits, seed: u64) -> Machine<A> {
+    let names = Names.new(seed)
+    let trees = Trees {}
+    let modules: Vec<Module> = []
+    let broken: Vec<Broken> = []
+    for source in sources {
+        if modules.len() == MAX_MODULES {
+            broken.push(Broken { module: source.name.clone(), line: 1, text: "There are too many modules." })
+            break
+        }
+        match (try parse_module(mut names, mut trees, source, constants)) {
+            .Ok(module) => { modules.push(module) }
+            .Err(e) => { broken.push(Broken { module: source.name.clone(), line: e.line, text: e.text.clone() }) }
+        }
+    }
+    // `[My Name]` is a name where one was declared like that, and else something for the application to evaluate.
+    for at in 0..trees.nodes.len() {
+        let node = trees.nodes[at]
+        if node.kind == .Evaluate && names.bracketed.contains(names.key(Name { at: node.b })) { trees.nodes[at] = Node { kind: .Name, a: node.b } }
+    }
+    let m = Machine {
+        app, heap: Heap.new(), error: ErrorState {}, limits, refused: [], title: "", notes: [], broken, random: 0x5_0000, event_depth: 0
+        seed, names, trees, modules, members: [], shared: Map.new(), changing: Map.new(), has_interfaces: false, has_documents: false, first_routines: []
+        routines: [], ops: [], constants: [], sites: [], other_sites: Map.new(), problems: [], layouts: [], storages: [], known: Map.new()
+        predeclared: Map.new(), record_types: Map.new(), defaults: Map.new(), stack: [], frames: [], places: [], arguments: []
+        gosubs: [], steps: 0, next_check: STEPS_BETWEEN_CHECKS, started: 0, waited: 0, questions: 0, inside: 0, run_born: 0, depth: 0
+        printed: "", printed_bytes: 0
+    }
+    m.heap.seed = seed
+    index_names(mut m)
+    m
+}
+
+/// Finds out what each name in a module stands for, and which ones all modules can use.
+priv fn index_names<A: Application>(mut m: Machine<A>) {
+    for i in 0..m.modules.len() {
+        let found: Map<u32, Members> = Map.new()
+        m.first_routines.push(m.routines.len().to_u32())
+        let is_class = m.modules[i].is_class()
+        for at in 0..m.modules[i].variables.len() {
+            let key = m.names.key(m.modules[i].variables[at].name)
+            let e = found.lookup(key) ?? Members {}
+            if e.variable == 0 { e.variable = at.to_u32() + 1 }
+            found.insert(key, e)
+        }
+        for at in 0..m.modules[i].constants.len() {
+            let key = m.names.key(m.modules[i].constants[at].name)
+            let e = found.lookup(key) ?? Members {}
+            if e.constant == 0 { e.constant = at.to_u32() + 1 }
+            found.insert(key, e)
+        }
+        for at in 0..m.modules[i].procedures.len() {
+            let key = m.names.key(m.modules[i].procedures[at].name)
+            let place = at.to_u32() + 1
+            let e = found.lookup(key) ?? Members {}
+            if e.first == 0 { e.first = place }
+            match m.modules[i].procedures[at].kind {
+                .Sub | .Function => { if e.call == 0 { e.call = place } }
+                .Get => { if e.get == 0 { e.get = place } }
+                .Let => { if e.let_ == 0 { e.let_ = place } }
+                .Set => { if e.set == 0 { e.set = place } }
+            }
+            found.insert(key, e)
+            m.routines.push(Routine {
+                module: i.to_u32(), at: at.to_u32(), entry: NONE, size: 0, parameters: [], first_values: [], starts: []
+                has_result: m.modules[i].procedures[at].has_result(), is_class
+            })
+            if m.modules[i].kind != .Standard { note_changing(mut m, i, at) }
+        }
+        m.members.push(found)
+        if !m.modules[i].implements.is_empty() { m.has_interfaces = true }
+        if m.modules[i].kind == .Document { m.has_documents = true }
+    }
+    share_names(mut m)
+    let ends: Vec<bool> = []
+    for i in 0..m.modules.len() { ends.push(end_procedure(m, i) != 0) }
+    m.heap.wants_end = ends
+}
+
+/// Remembers the name of a procedure of a class that can change what it gets.
+priv fn note_changing<A: Application>(mut m: Machine<A>, module: u64, at: u64) {
+    let changes = false
+    for p in m.modules[module].procedures[at].parameters { if !p.is_value { changes = true } }
+    if !changes { return }
+    let name = m.modules[module].procedures[at].name
+    m.changing.insert(m.names.key(name), true)
+    // `Shape_Draw` stands for the member `Draw` of a class that this one implements.
+    let shown = m.names.shown(name).to_owned()
+    for i in 0..shown.len() {
+        if shown.byte(i) != '_' || i + 1 == shown.len() { continue }
+        let member = m.names.add(shown[i + 1..shown.len()].clone())
+        m.changing.insert(m.names.key(member), true)
+    }
+}
+
+priv fn share<A: Application>(mut m: Machine<A>, name: Name, binding: Binding) {
+    let key = m.names.key(name)
+    if !m.shared.contains(key) { m.shared.insert(key, binding) }
+}
+
+priv fn share_names<A: Application>(mut m: Machine<A>) {
+    // What a module has under one name goes in the order of variables, constants, and procedures.
+    for i in 0..m.modules.len() {
+        if m.modules[i].kind != .Standard { continue }
+        let module = i.to_u32()
+        for at in 0..m.modules[i].variables.len() {
+            if m.modules[i].variables[at].is_public { share(mut m, m.modules[i].variables[at].name, .Variable { module, at: at.to_u32() }) }
+        }
+        for at in 0..m.modules[i].constants.len() {
+            if m.modules[i].constants[at].is_public { share(mut m, m.modules[i].constants[at].name, .Constant { module, at: at.to_u32() }) }
+        }
+        for at in 0..m.modules[i].procedures.len() {
+            if m.modules[i].procedures[at].is_public { share(mut m, m.modules[i].procedures[at].name, .Procedure { module, at: at.to_u32() }) }
+        }
+    }
+    // Constants of enumerations in classes can be used everywhere too.
+    for i in 0..m.modules.len() {
+        for at in 0..m.modules[i].constants.len() {
+            if m.modules[i].constants[at].is_public { share(mut m, m.modules[i].constants[at].name, .Constant { module: i.to_u32(), at: at.to_u32() }) }
+        }
+    }
+    for i in 0..m.modules.len() { share(mut m, m.modules[i].name, .Module(i.to_u32())) }
+    for i in 0..m.modules.len() { for at in 0..m.modules[i].enumerations.len() { share(mut m, m.modules[i].enumerations[at], .Prefix) } }
+}
+
+/// The procedure that runs when an object of a module ends, counted from 1, or 0.
+priv fn end_procedure<A: Application>(m: Machine<A>, module: u64) -> u32 {
+    let name = if m.modules[module].kind == .Form { "userform_terminate" } else { "class_terminate" }
+    own_sub(m, module, name)
+}
+
+/// A Sub or Function of a module by its name in lower case, counted from 1, or 0.
+priv fn own_sub<A: Application>(m: Machine<A>, module: u64, name: str) -> u32 {
+    let .Some(key) = m.names.find(name) else { return 0 }
+    let at = members_of(m, module, key).call
+    if at != 0 && m.modules[module].procedures[at.to_u64() - 1].kind == .Sub { at } else { 0 }
+}
+
+priv fn members_of<A: Application>(m: Machine<A>, module: u64, key: u32) -> Members { m.members[module].lookup(key) ?? Members {} }
+
+priv fn routine_of<A: Application>(m: Machine<A>, module: u64, at: u32) -> u32 { m.first_routines[module] + at }
+
+/// The place of a module by its name in lower case.
+pub fn module_named<A: Application>(m: Machine<A>, name: str) -> Option<u32> {
+    let .Some(key) = m.names.find(name) else { return .None }
+    for i in 0..m.modules.len() { if m.names.key(m.modules[i].name) == key { return .Some(i.to_u32()) } }
+    .None
+}
+
+priv fn class_with_key<A: Application>(m: Machine<A>, key: u32) -> Option<u32> {
+    for i in 0..m.modules.len() { if m.modules[i].is_class() && m.names.key(m.modules[i].name) == key { return .Some(i.to_u32()) } }
+    .None
+}
+
+// Limits.
+
+/// Starts to count time and steps anew, for what a person does next in a form.
+pub fn rest<A: Application>(mut m: Machine<A>, ask: Request -> Reply) {
+    m.steps = 0
+    m.next_check = STEPS_BETWEEN_CHECKS
+    m.heap.work = 0
+    m.heap.most_work = m.limits.steps
+    m.questions = 0
+    m.started = elapsed_of(ask)
+    m.waited = 0
+}
+
+priv fn elapsed_of(ask: Request -> Reply) -> u64 { if ask(.Elapsed) is .Count(n) { n } else { 0 } }
+
+priv fn now_of(ask: Request -> Reply) -> f64 { if ask(.Now) is .Date(d) { d } else { 0.0 } }
+
+priv fn is_stopped(ask: Request -> Reply) -> bool { if ask(.IsStopped) is .Bool(b) { b } else { false } }
+
+/// Looks at the Stop button and at the limits.
+pub fn check<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    m.steps += m.heap.work
+    m.heap.work = 0
+    m.next_check = m.steps + STEPS_BETWEEN_CHECKS
+    if is_stopped(ask) { fail Fault.stopped() }
+    if m.steps > m.limits.steps { fail too_many_steps() }
+    m.heap.most_work = m.limits.steps - m.steps
+    let passed = elapsed_of(ask)
+    if passed > m.started + m.waited && passed - m.started - m.waited > m.limits.milliseconds {
+        fail Fault.limit("The macro takes too long. It may never end.")
+    }
+}
+
+/// Counts work that one step does, such as going through many cells.
+pub fn charge_steps<A: Application>(mut m: Machine<A>, ask: Request -> Reply, steps: u64) fails { Fault } {
+    m.steps += steps
+    if m.steps >= m.next_check { check(mut m, ask)? }
+}
+
+/// Asks the person without counting the time.
+pub fn wait_for<A: Application>(mut m: Machine<A>, ask: Request -> Reply, move request: Request) -> Reply fails { Fault } {
+    m.questions += 1
+    if m.questions > MAX_QUESTIONS { fail Fault.limit("The macro shows too many messages.") }
+    // What is behind the message shows what was done so far.
+    A.publish(mut m, ask)?
+    let start = elapsed_of(ask)
+    let reply = ask(request)
+    let end = elapsed_of(ask)
+    if end > start { m.waited += end - start }
+    if is_stopped(ask) { fail Fault.stopped() }
+    reply
+}
+
+/// Keeps something that the person should know when the macro is done, once.
+pub fn note<A: Application>(mut m: Machine<A>, text: str) { if !m.notes.contains(text) && m.notes.len() < MAX_NOTES { m.notes.push(text.clone()) } }
+
+/// The error for something that macros may not do here.
+pub fn refuse<A: Application>(mut m: Machine<A>, what: str) -> Fault {
+    let text = "Macros cannot $what here."
+    if !m.refused.contains(text) && m.refused.len() < MAX_REFUSED { m.refused.push(text.clone()) }
+    Fault.with(70, text)
+}
+
+/// An error in the text of the macro, which `On Error` cannot handle.
+priv fn invalid<A: Application>(m: Machine<A>, text: str) -> Fault {
+    let shown = text.clone()
+    if m.broken.len() > 0 { shown.push(" A module could not be read: ${m.broken[0].shown()}") }
+    Fault.of_kind(.Invalid, 35, shown)
+}
+
+/// The module whose procedure runs.
+priv fn current_module<A: Application>(m: Machine<A>) -> Option<u64> {
+    if m.frames.is_empty() { return .None }
+    .Some(m.routines[m.frames[m.frames.len() - 1].routine.to_u64()].module.to_u64())
+}
+
+/// Whether `Option Compare Text` is in the module that runs.
+pub fn ignores_case<A: Application>(m: Machine<A>) -> bool { if current_module(m) is .Some(at) { m.modules[at].ignores_case } else { false } }
+
+/// Where arrays start, as `Option Base` says in the module that runs.
+pub fn first_index<A: Application>(m: Machine<A>) -> i32 { if current_module(m) is .Some(at) { m.modules[at].first_index } else { 0 } }

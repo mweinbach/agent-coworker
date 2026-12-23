@@ -1,0 +1,594 @@
+/// Reads statements into the flat list of steps.
+namespace vba
+
+/// What statements that work with files would do. They are known, so that running one can say what it is.
+priv fn file_statement(word: str) -> Option<str> {
+    match word {
+        "open" => .Some("open files")
+        "close" => .Some("close files")
+        "print" | "write" | "put" | "width" => .Some("write to files")
+        "input" | "line" | "get" => .Some("read files")
+        "seek" => .Some("use files")
+        "lock" => .Some("lock files")
+        "unlock" => .Some("unlock files")
+        "name" => .Some("rename files")
+        _ => .None
+    }
+}
+
+/// Words that are statements of their own, also when a colon comes after them.
+const NO_LABELS: [str; 12] = ["else", "loop", "wend", "next", "end", "do", "stop", "return", "resume", "beep", "close", "reset"]
+
+/// Adds a step with the line of the last word.
+pub fn Parser.add_step(mut p: Parser, step: Step) -> u32 {
+    let s = step
+    s.line = p.tokens[if p.at == 0 { 0 } else { p.at - 1 }].line
+    p.body.steps.push(s)
+    (p.body.steps.len() - 1).to_u32()
+}
+
+pub fn Parser.here(p: Parser) -> u32 { p.body.steps.len().to_u32() }
+
+/// Lets steps jump to the next step that is added.
+pub fn Parser.land(mut p: Parser, steps: Vec<u32>) {
+    let here = p.here()
+    for step in steps { p.body.steps[step.to_u64()].target = here }
+}
+
+pub fn Parser.land_one(mut p: Parser, step: u32) { if step != NONE { p.body.steps[step.to_u64()].target = p.here() } }
+
+pub fn Parser.open(mut p: Parser, move block: Block) fails { SyntaxError } {
+    if p.body.blocks.len() >= MAX_BLOCKS { fail p.wrong("Too many blocks are inside each other.") }
+    p.body.blocks.push(block)
+}
+
+pub fn Parser.slot(mut p: Parser) -> u32 {
+    p.body.slots += 1
+    p.body.slots - 1
+}
+
+/// Adds a step that jumps to a label.
+pub fn Parser.jump(mut p: Parser, step: Step, label: Name) {
+    let at = p.add_step(step)
+    p.body.jumps.push(LaterJump { step: at, which: 0, label })
+}
+
+/// Reads statements up to `End Sub` or the like.
+pub fn Parser.statements(mut p: Parser, end: str, all_static: bool) fails { SyntaxError } {
+    let starts_line = true
+    while true {
+        if p.at >= p.tokens.len() { fail p.wrong("The procedure has no \"End $end\".") }
+        if p.is_end() {
+            starts_line = p.tokens[p.at].kind == .LineEnd
+            p.at += 1
+            continue
+        }
+        if p.is_word("end") && p.is_word_at(1, end) {
+            p.at += 2
+            let _ignored = p.add_step(Step { kind: .Exit })
+            return p.expect_end()?
+        }
+        // A label can come after the number of its line.
+        let is_number = p.tokens[p.at].kind == .Number
+        if starts_line && p.label()? {
+            starts_line = is_number
+            continue
+        }
+        p.statement(all_static)?
+        if !p.is_end() { fail p.unexpected("The end of the statement") }
+    }
+}
+
+/// Reads a label or a line number.
+pub fn Parser.label(mut p: Parser) -> bool fails { SyntaxError } {
+    let label = NO_NAME
+    if p.tokens[p.at].kind == .Number {
+        let .Some(number) = label_number(p.tokens[p.at].value) else { return false }
+        p.body.numbers.push(LineNumber { step: p.here(), number })
+        label = p.names.add("$number")
+    } else if p.tokens[p.at].kind == .Word && p.tokens[p.at].suffix == 0 && p.kind_at(1) == .Colon && !is_one_of(NO_LABELS, p.tokens[p.at].text) {
+        label = p.tokens[p.at].name
+    } else {
+        return false
+    }
+    p.at += 1
+    let key = p.names.key(label)
+    if p.body.labels.contains(key) { fail p.wrong("The label \"${p.names.shown(label)}\" is used twice.") }
+    p.body.labels.insert(key, p.here())
+    true
+}
+
+priv fn label_number(value: Value) -> Option<i32> {
+    match value { .Integer(v) => .Some(v.to_i32()), .Long(v) => .Some(v), _ => .None }
+}
+
+pub fn Parser.target(mut p: Parser) -> Name fails { SyntaxError } {
+    if p.kind_at(0) == .Number && label_number(p.tokens[p.at].value) is .Some(number) {
+        p.at += 1
+        return p.names.add("$number")
+    }
+    p.name()?.name
+}
+
+/// Reads one statement. Conditions in one line have statements inside them.
+pub fn Parser.statement(mut p: Parser, all_static: bool) fails { SyntaxError } {
+    p.operators = 0
+    p.enter()?
+    p.any_statement(all_static)?
+    p.depth -= 1
+}
+
+pub fn Parser.any_statement(mut p: Parser, all_static: bool) fails { SyntaxError } {
+    let word = p.word_at(0)
+    // Words such as Open and Name can also be names of variables.
+    let is_name = p.is_sign_at(1, "=") || ((p.is_sign_at(1, "(") || p.is_sign_at(1, ".")) && !p.tokens[p.at + 1].is_spaced)
+    if is_name && !(word == "if" || word == "elseif" || word == "while" || word == "case" || word == "do" || word == "call" || word == "select") {
+        return p.action()?
+    }
+    match word {
+        "dim" | "static" => {
+            p.at += 1
+            for v in p.variables(Reach { is_public: false, is_static: all_static || word == "static" })? {
+                let at = p.body.locals.len().to_u32()
+                let is_sized = !v.bounds.is_empty()
+                p.declare(v.clone())?
+                if is_sized { let _ignored = p.add_step(Step { kind: .Declare, a: at }) }
+            }
+        }
+        "const" => {
+            p.at += 1
+            for c in p.constants()? { p.declare(c.clone())? }
+        }
+        "if" => { p.condition(all_static)? }
+        "elseif" | "else" => { p.other_condition(word, all_static)? }
+        "for" => { p.count()? }
+        "next" => { p.next()? }
+        "do" => {
+            let line = p.line()
+            p.at += 1
+            let start = p.here()
+            let ends: Vec<u32> = []
+            let until = p.eat("until")
+            if until || p.eat("while") {
+                let a = p.expression()?
+                ends.push(p.add_step(Step { kind: if until { .JumpIf } else { .JumpUnless }, a }))
+            }
+            p.open(Block { kind: .Do, line, start, ends })?
+        }
+        "while" => {
+            let line = p.line()
+            p.at += 1
+            let start = p.here()
+            let a = p.expression()?
+            let check = p.add_step(Step { kind: .JumpUnless, a })
+            p.open(Block { kind: .While, line, start, ends: [check] })?
+        }
+        "loop" | "wend" => { p.repeat(word)? }
+        "with" => {
+            let line = p.line()
+            p.at += 1
+            let a = p.expression()?
+            let slot = p.slot()
+            let _ignored = p.add_step(Step { kind: .With, a, slot })
+            p.open(Block { kind: .With, line, slot })?
+        }
+        "select" => {
+            let line = p.line()
+            p.at += 1
+            p.expect("case")?
+            let a = p.expression()?
+            let slot = p.slot()
+            let _ignored = p.add_step(Step { kind: .Select, a, slot })
+            p.open(Block { kind: .Select, line, slot })?
+        }
+        "case" => { p.case()? }
+        "end" => { p.end()? }
+        "exit" => { p.exit()? }
+        "goto" | "gosub" => {
+            p.at += 1
+            let label = p.target()?
+            p.jump(Step { kind: if word == "goto" { .Jump } else { .GoSub } }, label)
+        }
+        "return" => {
+            p.at += 1
+            let _ignored = p.add_step(Step { kind: .Return })
+        }
+        "on" => { p.on()? }
+        "resume" => {
+            p.at += 1
+            if p.is_end() || p.is_word("else") {
+                let _ignored = p.add_step(Step { kind: .Resume })
+            } else if p.eat("next") {
+                let _ignored = p.add_step(Step { kind: .Resume, x: 1 })
+            } else {
+                let label = p.target()?
+                if p.names.lower(label) == "0" {
+                    let _ignored = p.add_step(Step { kind: .Resume })
+                } else {
+                    p.jump(Step { kind: .Resume, x: 2 }, label)
+                }
+            }
+        }
+        "stop" => {
+            p.at += 1
+            let _ignored = p.add_step(Step { kind: .Pause })
+        }
+        "redim" => {
+            p.at += 1
+            let keeps = p.eat("preserve")
+            p.resize(keeps)?
+            while p.eat_sign(",") { p.resize(keeps)? }
+        }
+        "erase" => {
+            p.at += 1
+            while true {
+                let a = p.expression()?
+                let _ignored = p.add_step(Step { kind: .Erase, a })
+                if !p.eat_sign(",") { break }
+            }
+        }
+        "lset" | "rset" => {
+            p.at += 1
+            let a = p.operand(false)?
+            p.expect_sign("=")?
+            let b = p.expression()?
+            let _ignored = p.add_step(Step { kind: .Align, a, b, x: if word == "rset" { 1 } else { 0 } })
+        }
+        "error" => {
+            p.at += 1
+            let a = p.expression()?
+            let _ignored = p.add_step(Step { kind: .Raise, a })
+        }
+        "raiseevent" => {
+            p.at += 1
+            let name = p.name()?.name
+            let written: Vec<Written> = []
+            if p.eat_sign("(") {
+                written = p.arguments(true)?
+                p.expect_sign(")")?
+            }
+            let call = p.add_call(NONE, written)
+            let node = p.trees.node(call)
+            let _ignored = p.add_step(Step { kind: .RaiseEvent, a: name.at, b: node.b, c: node.c })
+        }
+        "attribute" => { p.skip_statement() }
+        _ => {
+            let stands_alone = p.kind_at(1) == .Colon || p.kind_at(1) == .LineEnd
+            if file_statement(word) is .Some(what) && (!stands_alone || word == "close") {
+                p.skip_statement()
+                let a = p.trees.add_text(what)
+                let _ignored = p.add_step(Step { kind: .Refused, a })
+            } else {
+                p.action()?
+            }
+        }
+    }
+}
+
+/// A call or an assignment.
+pub fn Parser.action(mut p: Parser) fails { SyntaxError } {
+    if p.is_word("debug") && p.is_sign_at(1, ".") && p.is_word_at(2, "print") {
+        p.at += 3
+        return p.print()?
+    }
+    if p.eat("call") {
+        let a = p.operand(false)?
+        let _ignored = p.add_step(Step { kind: .Call, a })
+        return
+    }
+    let is_set = p.is_word("set") && !p.is_sign_at(1, "=")
+    if is_set || (p.is_word("let") && !p.is_sign_at(1, "=")) { p.at += 1 }
+    let target = p.operand(true)?
+    let node = p.trees.node(target)
+    if p.eat_sign("=") {
+        let value = p.expression()?
+        if !is_set && node.kind == .Call {
+            let callee = p.trees.node(node.a)
+            if callee.kind == .Name {
+                let name = p.names.lower(Name { at: callee.a })
+                let in_bytes = name == "midb"
+                if in_bytes || name == "mid" { return p.set_mid(node, value, in_bytes)? }
+            }
+        }
+        let _ignored = p.add_step(Step { kind: if is_set { .Set } else { .Let }, a: target, b: value })
+        return
+    }
+    if is_set { fail p.unexpected("\"=\"") }
+    let has_arguments = !p.is_end() && !p.is_word("else")
+    if has_arguments || node.kind != .Call {
+        let written = p.arguments(false)?
+        target = p.add_call(target, written)
+    }
+    let _ignored = p.add_step(Step { kind: .Call, a: target })
+}
+
+pub fn Parser.set_mid(mut p: Parser, call: Node, value: u32, in_bytes: bool) fails { SyntaxError } {
+    let nodes: Vec<u32> = [NONE, NONE, NONE]
+    for i in 0..std.num.min(call.c, 3) { nodes[i.to_u64()] = p.trees.written[(call.b + i).to_u64()].node }
+    if nodes[0] == NONE || nodes[1] == NONE { fail p.wrong("Mid needs a text and a start.") }
+    let _ignored = p.add_step(Step { kind: .SetMid, a: nodes[0], b: nodes[1], c: nodes[2], d: value, x: if in_bytes { 1 } else { 0 } })
+}
+
+pub fn Parser.print(mut p: Parser) fails { SyntaxError } {
+    let items: Vec<Printed> = []
+    while !p.is_end() && !p.is_word("else") {
+        let node = if p.is_sign(";") || p.is_sign(",") { NONE } else { p.expression()? }
+        let after: After = .Nothing
+        if p.eat_sign(",") {
+            after = .Column
+        } else if p.eat_sign(";") {
+        } else if p.is_end() || p.is_word("else") {
+            after = .Line
+        }
+        items.push(Printed { node, after })
+    }
+    if items.is_empty() { items.push(Printed { node: NONE, after: .Line }) }
+    let first = p.trees.printed.len().to_u32()
+    for item in items { p.trees.printed.push(item) }
+    let _ignored = p.add_step(Step { kind: .Print, a: first, b: items.len().to_u32() })
+}
+
+pub fn Parser.condition(mut p: Parser, all_static: bool) fails { SyntaxError } {
+    let line = p.line()
+    p.at += 1
+    let a = p.expression()?
+    p.expect("then")?
+    let check = p.add_step(Step { kind: .JumpUnless, a })
+    // After a colon, the statements are in the same line.
+    let goes_on = p.kind_at(0) == .Colon && p.kind_at(1) != .Colon && p.kind_at(1) != .LineEnd
+    if p.is_end() && !goes_on { return p.open(Block { kind: .If, line, check })? }
+    // Everything is in one line.
+    let depth = p.body.blocks.len()
+    let ends: Vec<u32> = []
+    while true {
+        let kind = p.kind_at(0)
+        if kind == .Colon { p.at += 1; continue }
+        if kind == .LineEnd { break }
+        if p.is_word("else") {
+            // Without a test, it belongs to a condition around this one.
+            if check == NONE { break }
+            p.at += 1
+            ends.push(p.add_step(Step { kind: .Jump }))
+            p.land_one(check)
+            check = NONE
+            continue
+        }
+        if kind == .Number {
+            let label = p.target()?
+            p.jump(Step { kind: .Jump }, label)
+            continue
+        }
+        p.statement(all_static)?
+        if !p.is_end() && !p.is_word("else") { fail p.unexpected("The end of the statement") }
+    }
+    if p.body.blocks.len() != depth { fail p.wrong("A block starts in the same line as If, but does not end there.") }
+    p.land_one(check)
+    p.land(ends)
+}
+
+/// The innermost block when it is of a kind.
+pub fn Parser.close(mut p: Parser, kind: BlockKind) -> Option<Block> {
+    let count = p.body.blocks.len()
+    if count == 0 || p.body.blocks[count - 1].kind != kind { return .None }
+    .Some(p.body.blocks.pop() catch { NotFound { .. } => { return .None } })
+}
+
+pub fn Parser.other_condition(mut p: Parser, word: str, all_static: bool) fails { SyntaxError } {
+    let .Some(block) = p.close(.If) else { fail p.wrong("\"$word\" has no If before it.") }
+    if block.check == NONE { fail p.wrong("\"$word\" has no If before it.") }
+    p.at += 1
+    let ends = std.mem.take(mut block.ends)
+    ends.push(p.add_step(Step { kind: .Jump }))
+    p.land_one(block.check)
+    let check = NONE
+    if word == "elseif" {
+        let a = p.expression()?
+        p.expect("then")?
+        check = p.add_step(Step { kind: .JumpUnless, a })
+    }
+    p.open(Block { kind: .If, line: block.line, check, ends })?
+    // A statement may follow in the same line.
+    if !p.is_end() { p.statement(all_static)? }
+}
+
+pub fn Parser.count(mut p: Parser) fails { SyntaxError } {
+    let line = p.line()
+    p.at += 1
+    let is_each = p.eat("each")
+    let counter = p.operand(false)?
+    if p.trees.node(counter).kind != .Name { fail p.wrong("The counter of a loop must be a variable.") }
+    let slot = p.slot()
+    let first: u32 = 0
+    if is_each {
+        p.expect("in")?
+        let group = p.expression()?
+        first = p.add_step(Step { kind: .ForEach, a: counter, b: group, slot })
+    } else {
+        p.expect_sign("=")?
+        let from = p.expression()?
+        p.expect("to")?
+        let to = p.expression()?
+        let step = if p.eat("step") { p.expression()? } else { NONE }
+        first = p.add_step(Step { kind: .For, a: counter, b: from, c: to, d: step, slot })
+    }
+    let start = p.here()
+    p.open(Block { kind: .For, line, counter, slot, is_each, start, ends: [first] })?
+}
+
+pub fn Parser.next(mut p: Parser) fails { SyntaxError } {
+    p.at += 1
+    while true {
+        let .Some(block) = p.close(.For) else { fail p.wrong("Next has no For before it.") }
+        if !p.is_end() && !p.is_word("else") {
+            let name = p.name()?.name
+            if !p.names.is_same(name, Name { at: p.trees.node(block.counter).a }) {
+                fail p.wrong("\"Next ${p.names.shown(name)}\" is not the end of the last For.")
+            }
+        }
+        let _ignored = p.add_step(Step { kind: if block.is_each { .NextEach } else { .Next }, a: block.counter, slot: block.slot, target: block.start })
+        p.land(block.ends)
+        if !p.eat_sign(",") { return }
+    }
+}
+
+pub fn Parser.repeat(mut p: Parser, word: str) fails { SyntaxError } {
+    p.at += 1
+    let is_while = word == "wend"
+    let .Some(block) = p.close(if is_while { .While } else { .Do }) else { fail p.wrong("\"$word\" has no start.") }
+    if !is_while && !p.is_end() && !p.is_word("else") {
+        let goes_on = p.eat("while")
+        if !goes_on { p.expect("until")? }
+        let a = p.expression()?
+        let _ignored = p.add_step(Step { kind: if goes_on { .JumpIf } else { .JumpUnless }, a, target: block.start })
+    } else {
+        let _ignored = p.add_step(Step { kind: .Jump, target: block.start })
+    }
+    p.land(block.ends)
+}
+
+pub fn Parser.case(mut p: Parser) fails { SyntaxError } {
+    p.at += 1
+    let .Some(block) = p.close(.Select) else { fail p.wrong("Case has no Select before it.") }
+    let ends = std.mem.take(mut block.ends)
+    if block.check != NONE || !ends.is_empty() { ends.push(p.add_step(Step { kind: .Jump })) }
+    p.land_one(block.check)
+    let check = NONE
+    if !p.eat("else") {
+        let cases: Vec<Case> = [p.case_test()?]
+        while p.eat_sign(",") { cases.push(p.case_test()?) }
+        let first = p.trees.cases.len().to_u32()
+        for c in cases { p.trees.cases.push(c) }
+        let hit = p.add_step(Step { kind: .Case, a: first, b: cases.len().to_u32(), slot: block.slot })
+        check = p.add_step(Step { kind: .Jump })
+        p.land_one(hit)
+    }
+    p.open(Block { kind: .Select, line: block.line, slot: block.slot, check, ends })?
+}
+
+pub fn Parser.case_test(mut p: Parser) -> Case fails { SyntaxError } {
+    if p.eat("is") {}
+    if p.kind_at(0) == .Sign && comparison(p.tokens[p.at].text) is .Some(operator) {
+        p.at += 1
+        return Case { is_range: false, operator, a: p.expression()?, b: NONE }
+    }
+    let first = p.expression()?
+    if p.eat("to") { return Case { is_range: true, operator: .Equal, a: first, b: p.expression()? } }
+    Case { is_range: false, operator: .Equal, a: first, b: NONE }
+}
+
+pub fn Parser.end(mut p: Parser) fails { SyntaxError } {
+    p.at += 1
+    let word = p.word_at(0)
+    if word != "if" && word != "select" && word != "with" {
+        let _ignored = p.add_step(Step { kind: .End })
+        return
+    }
+    p.at += 1
+    if p.body.blocks.is_empty() { fail p.wrong("\"End $word\" has no start.") }
+    let kind: BlockKind = match word { "if" => .If, "select" => .Select, _ => .With }
+    let .Some(block) = p.close(kind) else {
+        let last = p.body.blocks[p.body.blocks.len() - 1]
+        fail p.wrong("${block_label(last.kind)} in line ${last.line} has no end before \"End $word\".")
+    }
+    if kind == .With {
+        let _ignored = p.add_step(Step { kind: .EndWith, slot: block.slot })
+        return
+    }
+    p.land_one(block.check)
+    p.land(block.ends)
+}
+
+pub fn Parser.exit(mut p: Parser) fails { SyntaxError } {
+    p.at += 1
+    let word = p.word_at(0)
+    p.at += 1
+    match word {
+        "sub" | "function" | "property" => { let _ignored = p.add_step(Step { kind: .Exit }) }
+        "for" | "do" => {
+            let step = p.add_step(Step { kind: .Jump })
+            let kind: BlockKind = if word == "for" { .For } else { .Do }
+            let at = p.body.blocks.len()
+            while at > 0 {
+                at -= 1
+                if p.body.blocks[at].kind == kind {
+                    p.body.blocks[at].ends.push(step)
+                    return
+                }
+            }
+            fail p.wrong("\"Exit $word\" is not in such a loop.")
+        }
+        _ => { fail p.wrong("Exit needs Sub, Function, Property, For, or Do.") }
+    }
+}
+
+pub fn Parser.on(mut p: Parser) fails { SyntaxError } {
+    p.at += 1
+    if p.eat("local") {}
+    if !p.eat("error") {
+        let a = p.expression()?
+        let returns = p.eat("gosub")
+        if !returns { p.expect("goto")? }
+        let labels: Vec<Name> = [p.target()?]
+        while p.eat_sign(",") { labels.push(p.target()?) }
+        let first = p.trees.targets.len().to_u32()
+        for label in labels { p.trees.targets.push(0) }
+        let step = p.add_step(Step { kind: .Choose, a, b: first, c: labels.len().to_u32(), x: if returns { 1 } else { 0 } })
+        for i in 0..labels.len() { p.body.jumps.push(LaterJump { step, which: i.to_u32(), label: labels[i] }) }
+        return
+    }
+    if p.eat("resume") {
+        p.expect("next")?
+        let _ignored = p.add_step(Step { kind: .OnError, x: 1 })
+        return
+    }
+    p.expect("goto")?
+    if p.eat_sign("-") {
+        p.at += 1
+        let _ignored = p.add_step(Step { kind: .OnError, x: 3 })
+        return
+    }
+    let label = p.target()?
+    if p.names.lower(label) == "0" {
+        let _ignored = p.add_step(Step { kind: .OnError })
+    } else {
+        p.jump(Step { kind: .OnError, x: 2 }, label)
+    }
+}
+
+/// Reads one array of ReDim. The sizes are the last thing in parentheses, and may have `To` in them.
+pub fn Parser.resize(mut p: Parser, keeps: bool) fails { SyntaxError } {
+    let target = NONE
+    if p.is_sign(".") {
+        let slot = p.with_slot()?
+        target = p.trees.add(Node { kind: .With, a: slot })
+    } else {
+        let name = p.name()?.name
+        target = p.trees.add(Node { kind: .Name, a: name.at })
+    }
+    let bounds: Vec<Bound> = []
+    while true {
+        while p.eat_sign(".") {
+            let name = p.name()?.name
+            target = p.trees.add(Node { kind: .Member, a: target, b: name.at })
+            p.count_operator()?
+        }
+        p.expect_sign("(")?
+        bounds = p.bounds()?
+        if !p.is_sign("(") && !p.is_sign(".") { break }
+        // `ReDim a(1).b(5)`: what came first was only the place.
+        let written: Vec<Written> = []
+        for b in bounds { written.push(Written { name: NO_NAME, node: b.upper }) }
+        target = p.add_call(target, written)
+        p.count_operator()?
+    }
+    if bounds.is_empty() { fail p.wrong("ReDim needs a size.") }
+    let kind = p.kind()?
+    let d = NONE
+    if kind is .Some(k) {
+        d = p.trees.types.len().to_u32()
+        p.trees.types.push(k.kind)
+    }
+    let first = p.trees.bounds.len().to_u32()
+    for b in bounds { p.trees.bounds.push(b) }
+    let _ignored = p.add_step(Step { kind: .ReDim, a: target, b: first, c: bounds.len().to_u32(), d, x: if keeps { 1 } else { 0 } })
+}

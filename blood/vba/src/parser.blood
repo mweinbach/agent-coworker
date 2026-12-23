@@ -1,0 +1,611 @@
+/// Reads a module: its declarations and the statements of its procedures.
+namespace vba
+
+/// Expressions and conditions inside each other.
+const MAX_DEPTH: u32 = 150
+/// Operators and calls in one statement, which can make a tree as deep as there are of them.
+const MAX_OPERATORS: u32 = 5_000
+const MAX_LOCALS: u64 = 5_000
+/// Blocks inside each other.
+const MAX_BLOCKS: u64 = 200
+/// Variables of one module, with the static ones.
+const MAX_VARIABLES: u64 = 60_000
+
+/// Words that cannot be the name of a procedure or a variable.
+const RESERVED: [str; 72] = [
+    "and", "as", "boolean", "byref", "byte", "byval", "call", "case", "close", "const", "currency", "declare", "dim",
+    "do", "double", "each", "else", "elseif", "empty", "end", "enum", "eqv", "erase", "event", "exit", "false", "for",
+    "friend", "function", "get", "global", "gosub", "goto", "if", "imp", "implements", "in", "integer", "is", "let",
+    "like", "long", "loop", "me", "mod", "new", "next", "not", "nothing", "null", "on", "open", "option", "optional",
+    "or", "paramarray", "preserve", "print", "private", "public", "redim", "resume", "select", "set", "single",
+    "static", "stop", "string", "sub", "then", "to", "true"
+]
+
+@derive(Copy, Eq, Show)
+priv enum BlockKind { If, Select, For, Do, While, With }
+
+/// A block whose end has not come yet, with the steps that jump to its end.
+priv struct Block {
+    kind: BlockKind
+    line: u32
+    /// The step that jumps when the condition is false, or to the next case.
+    check: u32 = 0xffff_ffff
+    ends: Vec<u32> = []
+    counter: u32 = 0xffff_ffff
+    is_each: bool = false
+    start: u32 = 0
+    slot: u32 = 0
+}
+
+priv fn block_label(kind: BlockKind) -> str {
+    match kind { .If => "If", .Select => "Select Case", .For => "For", .Do => "Do", .While => "While", .With => "With" }
+}
+
+/// A step whose target is a label that may come later, with its place among several.
+@derive(Copy)
+priv struct LaterJump { step: u32, which: u32, label: Name }
+
+/// The procedure that is being read.
+priv struct Body {
+    locals: Vec<Declaration> = []
+    names: Map<u32, u32>
+    steps: Vec<Step> = []
+    labels: Map<u32, u32>
+    numbers: Vec<LineNumber> = []
+    jumps: Vec<LaterJump> = []
+    blocks: Vec<Block> = []
+    slots: u32 = 0
+}
+
+priv fn new_body() -> Body { Body { names: Map.new(), labels: Map.new() } }
+
+pub struct Parser {
+    tokens: Vec<Token>
+    at: u64 = 0
+    names: Names
+    trees: Trees
+    module: Module
+    has_body: bool = false
+    body: Body
+    depth: u32 = 0
+    /// Operators and calls in the statement that is being read.
+    operators: u32 = 0
+}
+
+priv fn new_module(mut names: Names, source: Source) -> Module {
+    let default_member: Option<Name> = .None
+    if source.default_member is .Some(name) { default_member = .Some(names.add(name)) }
+    let enumerator: Option<Name> = .None
+    if source.enumerator is .Some(name) { enumerator = .Some(names.add(name)) }
+    let letters: Vec<Kind> = []
+    for i in 0..27 { letters.push(VARIANT) }
+    Module { name: names.add(source.name), kind: source.kind, is_predeclared: source.is_predeclared, default_member, enumerator, letters }
+}
+
+priv fn new_parser(mut names: Names, mut trees: Trees, move tokens: Vec<Token>, source: Source) -> Parser {
+    let module = new_module(mut names, source)
+    Parser {
+        tokens, names: std.mem.replace(mut names, Names.new(0)), trees: std.mem.replace(mut trees, Trees {}), module, body: new_body()
+    }
+}
+
+/// Reads a module. `constants` are those that the project sets for #If.
+priv fn parse_module(mut names: Names, mut trees: Trees, source: Source, constants: str) -> Module fails { SyntaxError } {
+    let tokens = read_tokens(mut names, source.text, constants)?
+    let p = new_parser(mut names, mut trees, move tokens, source)
+    let result = try read_module(mut p)
+    names = std.mem.replace(mut p.names, Names.new(0))
+    trees = std.mem.replace(mut p.trees, Trees {})
+    result?
+    std.mem.replace(mut p.module, new_module(mut names, source))
+}
+
+/// Reads an expression on its own.
+priv fn parse_expression(mut names: Names, mut trees: Trees, move tokens: Vec<Token>) -> u32 fails { SyntaxError } {
+    let p = new_parser(mut names, mut trees, move tokens, Source { name: "", text: "" })
+    let result = try p.whole_expression()
+    names = std.mem.replace(mut p.names, Names.new(0))
+    trees = std.mem.replace(mut p.trees, Trees {})
+    result?
+}
+
+pub fn Parser.whole_expression(mut p: Parser) -> u32 fails { SyntaxError } {
+    let node = p.expression()?
+    p.expect_end()?
+    node
+}
+
+// Words.
+
+pub fn Parser.is_word_at(p: Parser, ahead: u64, word: str) -> bool {
+    let at = p.at + ahead
+    at < p.tokens.len() && p.tokens[at].kind == .Word && p.tokens[at].suffix == 0 && p.tokens[at].text == word
+}
+
+pub fn Parser.is_word(p: Parser, word: str) -> bool { p.is_word_at(0, word) }
+
+/// The keyword that comes next, or no text.
+pub fn Parser.word_at(p: Parser, ahead: u64) -> str {
+    let at = p.at + ahead
+    if at < p.tokens.len() && p.tokens[at].kind == .Word && p.tokens[at].suffix == 0 { p.tokens[at].text.clone() } else { "" }
+}
+
+pub fn Parser.is_sign_at(p: Parser, ahead: u64, sign: str) -> bool {
+    let at = p.at + ahead
+    at < p.tokens.len() && p.tokens[at].kind == .Sign && p.tokens[at].text == sign
+}
+
+pub fn Parser.is_sign(p: Parser, sign: str) -> bool { p.is_sign_at(0, sign) }
+
+pub fn Parser.eat(mut p: Parser, word: str) -> bool {
+    let is_there = p.is_word(word)
+    if is_there { p.at += 1 }
+    is_there
+}
+
+pub fn Parser.eat_sign(mut p: Parser, sign: str) -> bool {
+    let is_there = p.is_sign(sign)
+    if is_there { p.at += 1 }
+    is_there
+}
+
+pub fn Parser.has_more(p: Parser) -> bool { p.at < p.tokens.len() }
+
+/// The kind of a token, where a text after the end is the end of a line.
+pub fn Parser.kind_at(p: Parser, ahead: u64) -> TokenKind {
+    let at = p.at + ahead
+    if at < p.tokens.len() { p.tokens[at].kind } else { .LineEnd }
+}
+
+pub fn Parser.is_end(p: Parser) -> bool { p.kind_at(0) == .Colon || p.kind_at(0) == .LineEnd }
+
+pub fn Parser.line(p: Parser) -> u32 {
+    if p.at < p.tokens.len() { return p.tokens[p.at].line }
+    if p.tokens.is_empty() { 1 } else { p.tokens[p.tokens.len() - 1].line }
+}
+
+pub fn Parser.wrong(p: Parser, text: str) -> SyntaxError { SyntaxError { line: p.line(), text: text.clone() } }
+
+/// Says what stands where something else should be.
+pub fn Parser.unexpected(p: Parser, wanted: str) -> SyntaxError {
+    let found = "the end of the line"
+    if p.has_more() {
+        let t = p.tokens[p.at]
+        found = match t.kind {
+            .Colon | .LineEnd => "the end of the line"
+            .Word => "\"${p.names.shown(t.name)}\""
+            .Bracketed => "[${t.text}]"
+            .Text => "a text"
+            .Number => "a number"
+            .Sign => "\"${t.text}\""
+        }
+    }
+    p.wrong("$wanted is missing before $found.")
+}
+
+pub fn Parser.expect(mut p: Parser, word: str) fails { SyntaxError } { if !p.eat(word) { fail p.unexpected("\"$word\"") } }
+
+pub fn Parser.expect_sign(mut p: Parser, sign: str) fails { SyntaxError } { if !p.eat_sign(sign) { fail p.unexpected("\"$sign\"") } }
+
+pub fn Parser.expect_end(mut p: Parser) fails { SyntaxError } {
+    if !p.is_end() { fail p.unexpected("The end of the statement") }
+    p.at += 1
+}
+
+pub fn Parser.skip_statement(mut p: Parser) { while !p.is_end() { p.at += 1 } }
+
+/// A name, and the type that the sign after it gives.
+@derive(Copy)
+pub struct Named { name: Name, kind: Option<Kind> }
+
+pub fn Parser.name(mut p: Parser) -> Named fails { SyntaxError } {
+    let kind = p.kind_at(0)
+    if kind != .Word && kind != .Bracketed { fail p.unexpected("A name") }
+    let t = p.tokens[p.at]
+    let found = Named { name: t.name, kind: suffix_kind(t.suffix) }
+    p.at += 1
+    if kind == .Bracketed { p.names.bracketed.insert(p.names.key(t.name), true) }
+    found
+}
+
+/// The last name of several with dots between them, as in `Excel.Range`.
+pub fn Parser.dotted_name(mut p: Parser) -> Name fails { SyntaxError } {
+    let name = p.name()?.name
+    while p.eat_sign(".") { name = p.name()?.name }
+    name
+}
+
+/// The name of something that is declared here, which is no word of the language.
+pub fn Parser.new_name(mut p: Parser) -> Named fails { SyntaxError } {
+    if p.kind_at(0) == .Word && is_one_of(RESERVED, p.tokens[p.at].text) {
+        fail p.wrong("\"${p.names.shown(p.tokens[p.at].name)}\" is a word of VBA and cannot be a name here. Choose another name.")
+    }
+    p.name()?
+}
+
+priv fn suffix_kind(sign: u8) -> Option<Kind> {
+    match sign {
+        0 => .None
+        '%' => .Some(INTEGER)
+        '&' => .Some(LONG)
+        '!' => .Some(SINGLE)
+        '#' => .Some(DOUBLE)
+        '@' => .Some(CURRENCY)
+        '^' => .Some(LONG_LONG)
+        _ => .Some(STRING)
+    }
+}
+
+/// The type that a statement such as DefInt gives.
+priv fn letter_kind(word: str) -> Option<Kind> {
+    match word {
+        "defbool" => .Some(BOOLEAN)
+        "defbyte" => .Some(BYTE)
+        "defint" => .Some(INTEGER)
+        "deflng" => .Some(LONG)
+        "deflnglng" | "deflngptr" => .Some(LONG_LONG)
+        "defcur" => .Some(CURRENCY)
+        "defsng" => .Some(SINGLE)
+        "defdbl" => .Some(DOUBLE)
+        "defdec" => .Some(DECIMAL)
+        "defdate" => .Some(DATE)
+        "defstr" => .Some(STRING)
+        "defobj" => .Some(OBJECT)
+        "defvar" => .Some(VARIANT)
+        _ => .None
+    }
+}
+
+/// The type of the language that a name in lower case stands for.
+priv fn plain_kind(name: str) -> Option<Kind> {
+    match name {
+        "variant" | "any" => .Some(VARIANT)
+        "boolean" => .Some(BOOLEAN)
+        "byte" => .Some(BYTE)
+        "integer" => .Some(INTEGER)
+        "long" => .Some(LONG)
+        "longlong" | "longptr" => .Some(LONG_LONG)
+        "single" => .Some(SINGLE)
+        "double" => .Some(DOUBLE)
+        "currency" => .Some(CURRENCY)
+        "date" => .Some(DATE)
+        "string" => .Some(STRING)
+        "object" => .Some(OBJECT)
+        _ => .None
+    }
+}
+
+// Declarations.
+
+priv fn read_module(mut p: Parser) fails { SyntaxError } {
+    while p.has_more() {
+        if p.is_end() { p.at += 1 } else { p.declaration()? }
+    }
+}
+
+pub fn Parser.read_option(mut p: Parser) fails { SyntaxError } {
+    match p.word_at(0) {
+        "explicit" => { p.module.has_explicit = true }
+        "private" => {}
+        "base" => {
+            let is_one = p.kind_at(1) == .Number && p.tokens[p.at + 1].value is .Integer(1)
+            p.module.first_index = if is_one { 1 } else { 0 }
+        }
+        "compare" => { p.module.ignores_case = p.is_word_at(1, "text") }
+        _ => { fail p.wrong("This Option is not known.") }
+    }
+    p.skip_statement()
+}
+
+pub fn Parser.declaration(mut p: Parser) fails { SyntaxError } {
+    if p.eat("option") { return p.read_option()? }
+    if p.is_word("attribute") { p.skip_statement(); return }
+    p.operators = 0
+    let line = p.line()
+    let is_public: Option<bool> = .None
+    let is_static = false
+    while true {
+        match p.word_at(0) {
+            "public" | "global" | "friend" => { is_public = .Some(true) }
+            "private" | "dim" => { is_public = .Some(false) }
+            "static" => { is_static = true }
+            _ => { break }
+        }
+        p.at += 1
+    }
+    // Procedures are public unless they say otherwise. Variables and constants are not.
+    let is_open = is_public ?? true
+    let is_shared = is_public ?? false
+    let word = p.word_at(0)
+    match word {
+        "sub" => { p.at += 1; p.procedure(.Sub, Reach { is_public: is_open, is_static }, line)? }
+        "function" => { p.at += 1; p.procedure(.Function, Reach { is_public: is_open, is_static }, line)? }
+        "property" => {
+            let kind: ProcedureKind = match p.word_at(1) {
+                "get" => .Get
+                "let" => .Let
+                "set" => .Set
+                _ => { fail p.wrong("Property needs Get, Let, or Set.") }
+            }
+            p.at += 2
+            p.procedure(kind, Reach { is_public: is_open, is_static }, line)?
+        }
+        "const" => {
+            p.at += 1
+            for c in p.constants()? {
+                p.module.constants.push(ConstantDeclaration { name: c.name, kind: c.kind, value: c.constant, previous: NONE, is_public: is_shared })
+            }
+            p.expect_end()?
+        }
+        "enum" => { p.enumeration(is_open)? }
+        "type" => { p.record(is_open)? }
+        "declare" => { p.foreign(is_open)? }
+        "event" => { p.skip_statement() }
+        "implements" => {
+            p.at += 1
+            let name = p.dotted_name()?
+            p.module.implements.push(name)
+            p.expect_end()?
+        }
+        _ => {
+            if is_public.is_none() {
+                let .Some(kind) = letter_kind(word) else { fail p.wrong("A statement is outside of a procedure.") }
+                return p.letters(kind)?
+            }
+            for v in p.variables(Reach { is_public: is_shared, is_static: false })? { p.module.variables.push(v.clone()) }
+            if p.module.variables.len() > MAX_VARIABLES { fail p.wrong("The module has too many variables.") }
+            p.expect_end()?
+        }
+    }
+}
+
+/// `DefInt A-C, X`: the type of names that start with these letters and have no type.
+pub fn Parser.letters(mut p: Parser, kind: Kind) fails { SyntaxError } {
+    p.at += 1
+    while true {
+        let first = p.letter()?
+        let last = if p.eat_sign("-") { p.letter()? } else { first }
+        for i in std.num.min(first, last)..=std.num.max(first, last) { p.module.letters[i] = kind }
+        // All letters are also those that are not in the English alphabet.
+        if std.num.min(first, last) == 0 && std.num.max(first, last) == 25 { p.module.letters[26] = kind }
+        if !p.eat_sign(",") { return p.expect_end()? }
+    }
+}
+
+pub fn Parser.letter(mut p: Parser) -> u64 fails { SyntaxError } {
+    let word = p.word_at(0)
+    if word.len() != 1 || !is_letter(word.byte(0)) { fail p.unexpected("A letter") }
+    p.at += 1
+    (word.byte(0) - 'a').to_u64()
+}
+
+pub fn Parser.enumeration(mut p: Parser, is_public: bool) fails { SyntaxError } {
+    p.at += 1
+    let name = p.name()?.name
+    p.module.enumerations.push(name)
+    p.expect_end()?
+    let previous = NONE
+    while true {
+        if p.is_end() && p.has_more() { p.at += 1; continue }
+        if p.is_word("end") && p.is_word_at(1, "enum") {
+            p.at += 2
+            return p.expect_end()?
+        }
+        let member = p.name()?.name
+        let value = if p.eat_sign("=") { p.expression()? } else { NONE }
+        p.expect_end()?
+        p.module.constants.push(ConstantDeclaration { name: member, kind: WrittenType { kind: LONG }, value, previous, is_public })
+        previous = (p.module.constants.len() - 1).to_u32()
+    }
+}
+
+pub fn Parser.record(mut p: Parser, is_public: bool) fails { SyntaxError } {
+    p.at += 1
+    let name = p.name()?.name
+    p.expect_end()?
+    let fields: Vec<Declaration> = []
+    while true {
+        if p.is_end() && p.has_more() { p.at += 1; continue }
+        // A field may be named End, so the next word decides.
+        if p.is_word("end") && p.is_word_at(1, "type") {
+            p.at += 2
+            p.module.types.push(TypeDeclaration { name, fields, is_public })
+            return p.expect_end()?
+        }
+        // A field can have any name.
+        let line = p.line()
+        let named = p.name()?
+        fields.push(p.typed(named, line)?)
+        p.expect_end()?
+    }
+}
+
+/// A procedure of a library. It is kept so that a call can say why it does not work.
+pub fn Parser.foreign(mut p: Parser, is_public: bool) fails { SyntaxError } {
+    p.at += 1
+    if p.eat("ptrsafe") {}
+    p.at += 1
+    let name = p.name()?.name
+    p.skip_statement()
+    p.module.procedures.push(Procedure { name, kind: .Function, is_public, is_foreign: true, names: Map.new() })
+}
+
+pub fn Parser.constants(mut p: Parser) -> Vec<Declaration> fails { SyntaxError } {
+    let out: Vec<Declaration> = []
+    while true {
+        let line = p.line()
+        let named = p.new_name()?
+        let kind = p.kind()?
+        p.expect_sign("=")?
+        let constant = p.expression()?
+        out.push(Declaration { name: named.name, kind: if kind is .Some(k) { k.kind } else { WrittenType { kind: named.kind ?? VARIANT } }, constant, line })
+        if !p.eat_sign(",") { break }
+    }
+    out
+}
+
+/// Who can use what is declared, and whether it keeps its value.
+@derive(Copy)
+pub struct Reach { is_public: bool, is_static: bool }
+
+pub fn Parser.variables(mut p: Parser, reach: Reach) -> Vec<Declaration> fails { SyntaxError } {
+    let out: Vec<Declaration> = [p.variable(reach)?]
+    while p.eat_sign(",") { out.push(p.variable(reach)?) }
+    out
+}
+
+pub fn Parser.variable(mut p: Parser, reach: Reach) -> Declaration fails { SyntaxError } {
+    let line = p.line()
+    let has_events = p.is_word("withevents") && !p.is_word_at(1, "as")
+    if has_events { p.at += 1 }
+    let named = p.new_name()?
+    let d = p.typed(named, line)?
+    d.has_events = has_events
+    d.is_public = reach.is_public
+    d.is_static = reach.is_static
+    d
+}
+
+/// What follows the name of a variable or field.
+pub fn Parser.typed(mut p: Parser, named: Named, line: u32) -> Declaration fails { SyntaxError } {
+    let is_array = p.eat_sign("(")
+    let bounds: Vec<Bound> = if is_array { p.bounds()? } else { [] }
+    let kind = p.kind()?
+    let written = WrittenType { kind: named.kind ?? p.module.type_for(p.names, named.name) }
+    let makes_object = false
+    if kind is .Some(k) {
+        written = k.kind
+        makes_object = k.is_new
+    }
+    Declaration { name: named.name, kind: written, is_array, bounds, makes_object, line }
+}
+
+/// The sizes of an array, after the opening parenthesis.
+pub fn Parser.bounds(mut p: Parser) -> Vec<Bound> fails { SyntaxError } {
+    let out: Vec<Bound> = []
+    if p.eat_sign(")") { return out }
+    while true {
+        let first = p.expression()?
+        out.push(if p.eat("to") { Bound { lower: first, upper: p.expression()? } } else { Bound { lower: NONE, upper: first } })
+        if !p.eat_sign(",") {
+            p.expect_sign(")")?
+            break
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct AsType { kind: WrittenType, is_new: bool }
+
+/// `As New Collection`: the type, and whether the variable makes its object itself.
+pub fn Parser.kind(mut p: Parser) -> Option<AsType> fails { SyntaxError } {
+    if !p.eat("as") { return .None }
+    let is_new = p.eat("new")
+    let name = p.dotted_name()?
+    let kind = WrittenType { form: .Named, name }
+    if plain_kind(p.names.lower(name)) is .Some(plain) { kind = WrittenType { kind: plain } }
+    if kind.form == .Plain && kind.kind == STRING && p.eat_sign("*") {
+        let count: Option<u32> = .None
+        if p.kind_at(0) == .Number {
+            count = text_length(p.tokens[p.at].value)
+        } else if p.kind_at(0) == .Word {
+            // A constant of the procedure is known by now. Others can come later.
+            let size = p.tokens[p.at].name
+            let known = NONE
+            if p.has_body && p.body.names.lookup(p.names.key(size)) is .Some(at) { known = p.body.locals[at.to_u64()].constant }
+            if known == NONE {
+                p.at += 1
+                return .Some(AsType { kind: WrittenType { form: .SizedString, kind: STRING, name: size }, is_new })
+            }
+            let node = p.trees.node(known)
+            if node.kind == .Number { count = text_length(p.trees.numbers[node.a.to_u64()]) }
+        }
+        let .Some(n) = count else { fail p.unexpected("The length of the text") }
+        p.at += 1
+        kind = WrittenType { form: .FixedString, kind: STRING, count: n }
+    }
+    .Some(AsType { kind, is_new })
+}
+
+/// The length of a text that is declared with one.
+priv fn text_length(value: Value) -> Option<u32> {
+    match value {
+        .Integer(n) => if n > 0 { .Some(n.to_u32()) } else { .None }
+        .Long(n) => if n > 0 { .Some(n.to_u32()) } else { .None }
+        _ => .None
+    }
+}
+
+// Procedures.
+
+pub fn Parser.procedure(mut p: Parser, kind: ProcedureKind, reach: Reach, line: u32) fails { SyntaxError } {
+    let named = p.new_name()?
+    p.body = new_body()
+    p.has_body = true
+    let parameters: Vec<Parameter> = []
+    let variables: Vec<Declaration> = []
+    if p.eat_sign("(") && !p.eat_sign(")") {
+        while true {
+            let is_optional = p.eat("optional")
+            let is_value = p.eat("byval")
+            if p.eat("byref") {}
+            let is_list = p.eat("paramarray")
+            let variable = p.variable(Reach { is_public: false, is_static: false })?
+            if is_list { variable.kind = WrittenType {} }
+            let default = if p.eat_sign("=") { p.expression()? } else { NONE }
+            parameters.push(Parameter { is_value, is_optional, is_list, default })
+            variables.push(variable)
+            if !p.eat_sign(",") {
+                p.expect_sign(")")?
+                break
+            }
+        }
+    }
+    let has_result = kind == .Function || kind == .Get
+    let written = p.kind()?
+    let result = WrittenType { kind: named.kind ?? (if has_result { p.module.type_for(p.names, named.name) } else { VARIANT }) }
+    if written is .Some(k) { result = k.kind }
+    // `As Long()` gives an array back.
+    let is_array = p.eat_sign("(")
+    if is_array { p.expect_sign(")")? }
+    p.expect_end()?
+    // Only functions have a variable with their own name.
+    p.declare(Declaration { name: if has_result { named.name } else { NO_NAME }, kind: result, is_array, line })?
+    for v in variables { p.declare(v.clone())? }
+    let end = match kind { .Sub => "sub", .Function => "function", _ => "property" }
+    p.statements(end, reach.is_static)?
+    p.has_body = false
+    let body = std.mem.replace(mut p.body, new_body())
+    if body.blocks.len() > 0 {
+        let block = body.blocks[body.blocks.len() - 1]
+        fail SyntaxError { line: block.line, text: "${block_label(block.kind)} has no end." }
+    }
+    for jump in body.jumps {
+        let .Some(target) = body.labels.lookup(p.names.key(jump.label)) else {
+            fail SyntaxError { line: body.steps[jump.step.to_u64()].line, text: "There is no label \"${p.names.shown(jump.label)}\" in the procedure." }
+        }
+        if body.steps[jump.step.to_u64()].kind == .Choose {
+            p.trees.targets[(body.steps[jump.step.to_u64()].b + jump.which).to_u64()] = target
+        } else {
+            body.steps[jump.step.to_u64()].target = target
+        }
+    }
+    p.module.procedures.push(Procedure {
+        name: named.name, kind, is_public: reach.is_public, parameters, locals: std.mem.take(mut body.locals), names: body.names.clone()
+        steps: std.mem.take(mut body.steps), slots: body.slots, numbers: body.numbers.clone()
+    })
+}
+
+/// Adds a variable to the procedure.
+pub fn Parser.declare(mut p: Parser, move variable: Declaration) fails { SyntaxError } {
+    let line = variable.line
+    let name = variable.name
+    if p.body.locals.len() >= MAX_LOCALS { fail SyntaxError { line, text: "The procedure has too many variables." } }
+    let at = p.body.locals.len().to_u32()
+    p.body.locals.push(variable)
+    if name.at == NONE { return }
+    let key = p.names.key(name)
+    if p.body.names.contains(key) { fail SyntaxError { line, text: "\"${p.names.shown(name)}\" is declared twice." } }
+    p.body.names.insert(key, at)
+}

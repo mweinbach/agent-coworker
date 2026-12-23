@@ -1,0 +1,369 @@
+/// Members of objects: those of classes of the project, of the library, and of the application.
+namespace vba
+
+/// What a name stands for in an object of a class.
+@derive(Copy)
+priv enum FoundMember {
+    /// A Sub or Function, by its place in the module.
+    Call(u32)
+    Variable(u32)
+    /// A property, by the key of its name.
+    Property(u32)
+    /// Something that the object itself has to know.
+    Other
+}
+
+/// Finds a member that needs no call of a property.
+priv fn find_member<A: Application>(m: Machine<A>, id: u32, site: u32) -> FoundMember fails { Fault } {
+    let object = m.heap.objects[id.to_u64()].value
+    if object.kind != .Instance { return .Other }
+    let s = m.sites[site.to_u64()]
+    if s.name == NO_NAME { return .Other }
+    let module = object.module.to_u64()
+    let key = m.names.key(s.name)
+    let is_own = current_module(m) is .Some(at) && at == module
+    if m.has_interfaces {
+        // Such a procedure is private in its class.
+        if implemented(m, module, s.name, s.declared) is .Some(other) {
+            key = other
+            is_own = true
+        }
+    }
+    let e = members_of(m, module, key)
+    if e.call != 0 {
+        if !is_own && !m.modules[module].procedures[e.call.to_u64() - 1].is_public { fail Fault.with(438, "\"${m.names.shown(s.name)}\" is private.") }
+        return .Call(e.call - 1)
+    }
+    if e.variable != 0 && (is_own || m.modules[module].variables[e.variable.to_u64() - 1].is_public) { return .Variable(e.variable - 1) }
+    if e.first != 0 { .Property(key) } else { .Other }
+}
+
+/// The key of the procedure of a class that stands for a member of a class it implements. That of `declared`, which is how the
+/// macro sees the object, comes before the members of its own.
+priv fn implemented<A: Application>(m: Machine<A>, module: u64, name: Name, declared: str) -> Option<u32> {
+    let code = m.modules[module]
+    for i in code.implements { if m.names.lower(i) == declared { return interface_member(m, module, i, name) } }
+    let e = members_of(m, module, m.names.key(name))
+    if e.variable != 0 || e.first != 0 { return .None }
+    for i in code.implements { if interface_member(m, module, i, name) is .Some(key) { return .Some(key) } }
+    .None
+}
+
+/// The key of a procedure such as `Shape_Draw`.
+priv fn interface_member<A: Application>(m: Machine<A>, module: u64, interface: Name, name: Name) -> Option<u32> {
+    let .Some(key) = m.names.find("${m.names.lower(interface)}_${m.names.lower(name)}") else { return .None }
+    if members_of(m, module, key).first != 0 { .Some(key) } else { .None }
+}
+
+/// Whether the module of a form has a member itself. The form has the others.
+priv fn has_member<A: Application>(m: Machine<A>, module: u64, name: str) -> bool {
+    let .Some(key) = m.names.find(name) else { return false }
+    let e = members_of(m, module, key)
+    e.variable != 0 || e.first != 0
+}
+
+/// Asks an object for a member, by its name in lower case, or for its default member when the name is empty.
+pub fn member_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
+    let found = own_member(mut m, ask, id, name, mut args)?
+    for i in 0..8 {
+        if args.is_empty() || args.is_used { return found }
+        // The arguments are for what came back, as in `sheet.UsedRange(1, 1)`.
+        match found {
+            .Array(array) => {
+                let at = m.heap.array_place(array, indexes_of(mut m, ask, args.all())?)?
+                return m.heap.arrays[array.to_u64()].value.items[at]
+            }
+            .Object(next) => { found = own_member(mut m, ask, next, "", mut args)? }
+            _ => { fail Fault.new(450) }
+        }
+    }
+    fail Fault.new(450)
+}
+
+priv fn own_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
+    let object = m.heap.objects[id.to_u64()].value
+    let kind = object.kind
+    let thing = object.thing
+    let module = object.module.to_u64()
+    if kind == .Instance && (thing.kind == 0 || has_member(m, module, name)) {
+        let .Some(key) = member_key(m, module, name) else { fail unknown_member(m.names.as_written(name)) }
+        let e = members_of(m, module, key)
+        let at = first_of(first_of(e.get, e.call), 0)
+        if at != 0 {
+            args.is_used = true
+            return invoke_with(mut m, ask, routine_of(m, module, at - 1), id, args, .None)?
+        }
+        if e.variable == 0 || !m.modules[module].variables[e.variable.to_u64() - 1].is_public { fail unknown_member(m.names.as_written(name)) }
+        return load_ref(m, Ref { kind: VARIANT, at: e.variable - 1, object: id })?
+    }
+    let result = if kind == .Thing || kind == .Instance { try A.get(mut m, ask, thing, name, mut args) } else { try library_get(mut m, ask, id, name, mut args) }
+    match result { .Ok(v) => v, .Err(fault) => { fail with_name(move fault, name) } }
+}
+
+/// The one of two places in a module that comes first. 0 is none.
+priv fn first_of(a: u32, b: u32) -> u32 { if a != 0 && (b == 0 || a < b) { a } else { b } }
+
+/// The key of a member by its name in lower case. Without a name, that of the default member.
+priv fn member_key<A: Application>(m: Machine<A>, module: u64, name: str) -> Option<u32> {
+    if !name.is_empty() { return m.names.find(name) }
+    let .Some(default) = m.modules[module].default_member else { return .None }
+    .Some(m.names.key(default))
+}
+
+priv fn unknown_member(name: str) -> Fault { if name.is_empty() { Fault.new(438) } else { Fault.with(438, "The object has no \"$name\".") } }
+
+/// Says which member an object does not have.
+priv fn with_name(move fault: Fault, name: str) -> Fault {
+    if fault.number == 438 && !name.is_empty() && fault.text == message(438) { return Fault.with(438, "\"$name\" does not work on this object here.") }
+    fault
+}
+
+/// Gives a member of an object a value.
+pub fn put_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args, value: Value, is_set: bool) fails { Fault } {
+    let object = m.heap.objects[id.to_u64()].value
+    let kind = object.kind
+    let thing = object.thing
+    let module = object.module.to_u64()
+    if kind == .Instance && (thing.kind == 0 || has_member(m, module, name)) {
+        let .Some(key) = member_key(m, module, name) else { fail unknown_member(m.names.as_written(name)) }
+        let e = members_of(m, module, key)
+        let at = if is_set { first_of(e.set, e.let_) } else { e.let_ }
+        if at != 0 {
+            let _ignored = invoke_with(mut m, ask, routine_of(m, module, at - 1), id, args, .Some(value))?
+            return
+        }
+        if e.variable == 0 || !m.modules[module].variables[e.variable.to_u64() - 1].is_public { fail unknown_member(m.names.as_written(name)) }
+        return assign_ref(mut m, ask, Ref { kind: m.layouts[module].kinds[e.variable.to_u64() - 1], at: e.variable - 1, object: id }, value, is_set)?
+    }
+    let result = if kind == .Thing || kind == .Instance {
+        try A.put(mut m, ask, thing, name, mut args, value)
+    } else {
+        try library_put(mut m, ask, id, name, mut args, value)
+    }
+    if result is .Err(fault) { fail with_name(move fault, name) }
+}
+
+/// What code in the module of a document adds to it, as in `Sheet1.Refresh`.
+priv fn document_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, site: u32) -> Option<Binding> {
+    if !m.has_documents || m.heap.object_kind(id) != .Thing { return .None }
+    let .Some(code_name) = A.code_name(m, m.heap.objects[id.to_u64()].value.thing) else { return .None }
+    let .Some(module) = module_named(m, std.text.lower(code_name)) else { return .None }
+    if m.modules[module.to_u64()].kind != .Document || m.sites[site.to_u64()].name == NO_NAME { return .None }
+    let is_own = current_module(m) is .Some(at) && at == module.to_u64()
+    let found = module_binding(m, module.to_u64(), m.sites[site.to_u64()].name, is_own)
+    if found == .Unknown { .None } else { .Some(found) }
+}
+
+// Making objects.
+
+/// An object of a class by its name in lower case. `shown` is the name as it is written.
+priv fn new_object_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, name: str, shown: str) -> Value fails { Fault } {
+    if m.names.find(name) is .Some(key) {
+        if class_with_key(m, key) is .Some(module) { return .Object(new_instance(mut m, ask, module)?) }
+    }
+    if new_library_object(mut m, name)? is .Some(v) { return v }
+    if A.create(mut m, ask, name)? is .Some(v) { return v }
+    fail Fault.with(70, "Macros cannot create objects of the class $shown here.")
+}
+
+/// Makes an object of a class module, and runs its `Class_Initialize`.
+pub fn new_instance<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u32) -> u32 fails { Fault } {
+    let id = raw_instance(mut m, ask, module, false)?
+    let at = own_sub(m, module.to_u64(), start_name(m, module.to_u64()))
+    if at != 0 { let _ignored = invoke_with(mut m, ask, routine_of(m, module.to_u64(), at - 1), id, Args.new([]), .None)? }
+    id
+}
+
+/// The procedure that runs when an object of a module starts.
+priv fn start_name<A: Application>(m: Machine<A>, module: u64) -> str { if m.modules[module].kind == .Form { "userform_initialize" } else { "class_initialize" } }
+
+/// Makes an object without running code of its module.
+priv fn raw_instance<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u32, is_default: bool) -> u32 fails { Fault } {
+    let at = module.to_u64()
+    prepare_layout(mut m, ask, at)?
+    let count = m.layouts[at].first_values.len()
+    m.heap.check(256 + count * VALUE_BYTES)?
+    let object = empty_object(.Instance, module)
+    object.charge += count * VALUE_BYTES
+    for v in m.layouts[at].first_values { object.items.push(v) }
+    let id = add_object(mut m.heap, move object)
+    if m.modules[at].kind != .Form { return id }
+    // The object must not end while the application looks at it.
+    m.heap.hold(.Object(id))
+    let name = m.names.shown(m.modules[at].name).to_owned()
+    let made = try A.new_form(mut m, ask, name, id, is_default)
+    if made is .Ok(thing) {
+        m.heap.objects[id.to_u64()].value.thing = thing
+        if is_default { m.predeclared.insert(module, id) } else { m.heap.let_go(.Object(id)) }
+        return id
+    }
+    m.heap.let_go(.Object(id))
+    if made is .Err(fault) { fail fault }
+    id
+}
+
+/// The object that stands for a module when it is used as a value.
+pub fn module_object<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u32) -> Value fails { Fault } {
+    let at = module.to_u64()
+    let name = m.names.shown(m.modules[at].name).to_owned()
+    let kind = m.modules[at].kind
+    if kind == .Document {
+        let .Some(thing) = A.document(m, name) else { fail Fault.with(424, "The sheet of \"$name\" does not exist.") }
+        return m.heap.new_thing(thing)
+    }
+    if kind == .Form || (kind == .Class && m.modules[at].is_predeclared) {
+        if m.predeclared.lookup(module) is .Some(id) { return .Object(id) }
+        if kind == .Form {
+            let id = raw_instance(mut m, ask, module, true)?
+            let start = own_sub(m, at, "userform_initialize")
+            if start != 0 { let _ignored = invoke_with(mut m, ask, routine_of(m, at, start - 1), id, Args.new([]), .None)? }
+            return .Object(id)
+        }
+        let id = new_instance(mut m, ask, module)?
+        m.heap.hold(.Object(id))
+        m.predeclared.insert(module, id)
+        return .Object(id)
+    }
+    fail Fault.with(424, "\"$name\" is a module and not an object.")
+}
+
+/// The name of a form stands for another object from now on, or for a new one when it is used again.
+pub fn forget_default<A: Application>(mut m: Machine<A>, module: u32) {
+    if m.predeclared.remove(module) is .Some(id) { m.heap.let_go(.Object(id)) }
+}
+
+// For the application: calling code of the macro.
+
+/// Runs a procedure of an object of a class or form when it has one with this name, such as `userform_click`.
+pub fn call_own<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, args: Args) -> Option<Value> fails { Fault } {
+    let object = m.heap.objects[id.to_u64()].value
+    if object.kind != .Instance { return .None }
+    let module = object.module.to_u64()
+    let at = own_sub(m, module, name)
+    if at == 0 { return .None }
+    .Some(invoke_with(mut m, ask, routine_of(m, module, at - 1), id, args, .None)?)
+}
+
+/// Runs a Sub or Function of a module by the names of both in lower case. Nothing when there is none.
+pub fn call_module<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: str, name: str, args: Args) -> Option<Value> fails { Fault } {
+    let .Some(at) = module_named(m, module) else { return .None }
+    let .Some(key) = m.names.find(name) else { return .None }
+    let place = members_of(m, at.to_u64(), key).call
+    if place == 0 || m.modules[at.to_u64()].is_class() { return .None }
+    .Some(invoke_with(mut m, ask, routine_of(m, at.to_u64(), place - 1), NONE, args, .None)?)
+}
+
+/// How many events can run inside each other. That is less than [[MAX_INSIDE]], so that the person reads what the reason is.
+const MAX_EVENTS: u32 = 90
+
+/// A procedure that listens to an event.
+@derive(Copy)
+pub struct Listener { routine: u32, object: u32 }
+
+/// The procedures of variables declared WithEvents that listen to an event, whose name is in lower case. `is_source` says for the
+/// object in the variable whether the event is about it.
+pub fn listeners<A: Application>(mut m: Machine<A>, ask: Request -> Reply, event: str, is_source: u32 -> bool) -> Vec<Listener> fails { Fault } {
+    let out: Vec<Listener> = []
+    for i in 0..m.modules.len() {
+        for at in 0..m.modules[i].variables.len() {
+            if !m.modules[i].variables[at].has_events { continue }
+            let procedure = own_sub(m, i, "${m.names.lower(m.modules[i].variables[at].name)}_$event")
+            if procedure == 0 { continue }
+            let owners: Vec<u32> = if m.modules[i].is_class() { instances_of(m.heap, i.to_u32()) } else { [m.storages[i]] }
+            for owner in owners {
+                let v = load_ref(m, Ref { kind: VARIANT, at: at.to_u32(), object: owner })?
+                if v is .Object(id) {
+                    if is_source(id) { out.push(Listener { routine: routine_of(m, i, procedure - 1), object: if m.modules[i].is_class() { owner } else { NONE } }) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The procedure of a document that listens to an event, such as `workbook_beforeclose` in the module `thisworkbook`. Both names are
+/// in lower case.
+pub fn document_listener<A: Application>(m: Machine<A>, module: str, name: str) -> Option<Listener> {
+    let .Some(at) = module_named(m, module) else { return .None }
+    let place = own_sub(m, at.to_u64(), name)
+    if place == 0 || m.modules[at.to_u64()].is_class() { return .None }
+    .Some(Listener { routine: routine_of(m, at.to_u64(), place - 1), object: NONE })
+}
+
+/// Runs a procedure that listens to an event. What it changes in an argument is in the arguments afterwards.
+pub fn call_listener<A: Application>(mut m: Machine<A>, ask: Request -> Reply, l: Listener, mut args: Args) fails { Fault } {
+    let routine = m.routines[l.routine.to_u64()]
+    let module = routine.module.to_u64()
+    let place = routine.at.to_u64()
+    if m.modules[module].procedures[place].parameters.len() != args.values.len() {
+        let name = m.names.shown(m.modules[module].procedures[place].name).to_owned()
+        fail Fault.with(450, "\"$name\" has other arguments than its event gives it.")
+    }
+    if m.event_depth >= MAX_EVENTS {
+        fail Fault.limit("The events of this workbook start each other without an end. The code can prevent that with Application.EnableEvents = False.")
+    }
+    let boxes: Vec<u32> = []
+    let passed = Args.new([])
+    for v in args.values {
+        let box = new_box(mut m.heap, v)
+        m.heap.hold(.Object(box))
+        boxes.push(box)
+        passed.values.push(.Ref(Ref { kind: VARIANT, at: 0, object: box }))
+    }
+    m.event_depth += 1
+    let result = try invoke_with(mut m, ask, l.routine, l.object, passed, .None)
+    m.event_depth -= 1
+    for i in 0..boxes.len() {
+        args.values[i] = m.heap.objects[boxes[i].to_u64()].value.items[0]
+        m.heap.let_go(.Object(boxes[i]))
+    }
+    if result is .Err(fault) { fail fault }
+}
+
+// Ends of objects.
+
+/// Frees what nothing holds any more, and runs the `Class_Terminate` of objects that end.
+priv fn clean_up<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    while true {
+        clean(mut m.heap)
+        if m.heap.late.len() > 0 { end_early(mut m) }
+        // Objects that end inside of the end of others wait for the statement outside.
+        if m.heap.ending.is_empty() || m.inside > MAX_INSIDE / 2 { break }
+        let id = m.heap.ending.pop() catch { NotFound { .. } => { break } }
+        let module = m.heap.objects[id.to_u64()].value.module.to_u64()
+        let at = end_procedure(m, module)
+        let result: Result<Value, Fault> = .Ok(.Empty)
+        if at != 0 { result = try invoke_with(mut m, ask, routine_of(m, module, at - 1), id, Args.new([]), .None) }
+        m.heap.let_go(.Object(id))
+        if result is .Err(fault) { fail fault }
+    }
+    tell_dropped(mut m)
+}
+
+/// Tells the application which of its things no variable holds any more.
+priv fn tell_dropped<A: Application>(mut m: Machine<A>) {
+    while m.heap.dropped.len() > 0 {
+        let thing = m.heap.dropped.pop() catch { NotFound { .. } => { return } }
+        A.dropped(mut m, thing)
+    }
+}
+
+/// Whether a caller still works with an object.
+priv fn is_on_stack<A: Application>(m: Machine<A>, id: u32) -> bool {
+    for v in m.stack { if v is .Object(other) { if other == id { return true } } }
+    for p in m.places { if p.value is .Object(other) { if other == id { return true } } }
+    false
+}
+
+/// Objects that are older than the procedure that let them go. They end now unless a caller still works with them.
+priv fn end_early<A: Application>(mut m: Machine<A>) {
+    for id in std.mem.take(mut m.heap.late) {
+        let at = id.to_u64()
+        if m.heap.objects[at].holders > 0 || m.heap.objects[at].value.has_ended || m.heap.objects[at].born < m.run_born { continue }
+        m.steps += m.stack.len() / 64
+        if is_on_stack(m, id) { continue }
+        m.heap.objects[at].value.has_ended = true
+        m.heap.objects[at].holders = 1
+        m.heap.ending.push(id)
+    }
+}

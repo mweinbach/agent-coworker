@@ -1,0 +1,226 @@
+/// The ArrayList of .NET: a list that grows, and that can sort and turn itself.
+namespace vba
+
+/// The values of another list, a collection, or an array.
+priv fn all_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, v: Value) -> Vec<Value> fails { Fault } {
+    if v is .Array(_) | .Object(_) { values_of(mut m, ask, v)? } else { fail Fault.new(13) }
+}
+
+priv fn list_place<A: Application>(mut m: Machine<A>, ask: Request -> Reply, v: Value) -> u64 fails { Fault } {
+    let n = to_long(m.heap, plain(mut m, ask, v)?)?
+    if n < 0 { fail Fault.new(9) }
+    n.to_u64()
+}
+
+/// Puts values into a list.
+priv fn insert_values(mut h: Heap, id: u32, at: u64, values: Vec<Value>) fails { Fault } {
+    let object = id.to_u64()
+    let count = h.objects[object].value.items.len()
+    if at > count { fail Fault.new(9) }
+    h.check(values.len() * VALUE_BYTES)?
+    for v in values { h.hold(v) }
+    charge_object(mut h, id, (values.len() * VALUE_BYTES).to_i64())
+    if at == count {
+        for v in values { h.objects[object].value.items.push(v) }
+        return
+    }
+    if values.len() == 1 {
+        insert_place(mut h.objects[object].value.items, at, values[0])
+        return
+    }
+    let old = std.mem.take(mut h.objects[object].value.items)
+    let items: Vec<Value> = Vec.with_capacity(count + values.len())
+    for i in 0..at { items.push(old[i]) }
+    for v in values { items.push(v) }
+    for i in at..count { items.push(old[i]) }
+    h.objects[object].value.items = items
+}
+
+priv fn remove_values(mut h: Heap, id: u32, at: u64, count: u64) fails { Fault } {
+    let object = id.to_u64()
+    let size = h.objects[object].value.items.len()
+    if at > size || count > size - at { fail Fault.new(9) }
+    let gone = h.objects[object].value.items.slice(at, at + count)
+    if at + count == size { h.objects[object].value.items.truncate(at) } else {
+        if count == 1 { remove_place(mut h.objects[object].value.items, at) } else {
+            for i in at..size - count { h.objects[object].value.items[i] = h.objects[object].value.items[i + count] }
+            h.objects[object].value.items.truncate(size - count)
+        }
+    }
+    charge_object(mut h, id, 0 - (count * VALUE_BYTES).to_i64())
+    for v in gone { h.let_go(v) }
+}
+
+/// The place of a value in a part of a list. Counts steps, since two long texts can take a while to compare.
+priv fn find_value(mut h: Heap, id: u32, v: Value, from: u64, count: u64) -> Option<u64> fails { Fault } {
+    let size = h.objects[id.to_u64()].value.items.len()
+    let steps: u64 = 0
+    for i in from..(if count > size || from > size - count { size } else { from + count }) {
+        let item = h.objects[id.to_u64()].value.items[i]
+        steps += 1
+        if v is .Text(a) { if item is .Text(b) { if a.len == b.len { steps += a.len.to_u64() / BYTES_PER_STEP } } }
+        if steps >= 256 {
+            h.charge(steps / 16)?
+            steps = 0
+        }
+        if h.is_same(item, v) { return .Some(i) }
+    }
+    .None
+}
+
+priv struct SortedText { small: str, at: u64 }
+
+@derive(Copy)
+priv struct SortedNumber { value: f64, at: u64 }
+
+/// Puts the values in order: numbers, dates, or texts in the order of a dictionary, with small letters before capital ones.
+priv fn sort_values(mut h: Heap, id: u32) fails { Fault } {
+    let values = h.objects[id.to_u64()].value.items.clone()
+    if values.is_empty() { return }
+    let texts: u64 = 0
+    let dates: u64 = 0
+    let numbers: u64 = 0
+    let bytes: u64 = 0
+    for v in values {
+        match v {
+            .Text(t) => { texts += 1; bytes += t.len.to_u64() + 48 }
+            .Date(_) => { dates += 1 }
+            _ => { if v.is_number() { numbers += 1 } }
+        }
+    }
+    if texts != values.len() && dates != values.len() && numbers != values.len() {
+        fail Fault.with(5, "The list has values of different kinds, so it cannot be sorted.")
+    }
+    let order: Vec<u64> = Vec.with_capacity(values.len())
+    if texts > 0 {
+        h.check(bytes)?
+        let all: Vec<SortedText> = Vec.with_capacity(values.len())
+        for i in 0..values.len() { if values[i] is .Text(t) { all.push(SortedText { small: folded(h.str_of(t)), at: i }) } }
+        all.sort_by { (a: SortedText, b: SortedText) -> Ordering =>
+            let first = a.small.cmp(b.small)
+            if first != .Equal { return first }
+            let second: Ordering = if values[a.at] is .Text(x) { if values[b.at] is .Text(y) { h.str_of(y).cmp(h.str_of(x)) } else { .Equal } } else { .Equal }
+            if second != .Equal { second } else { a.at.cmp(b.at) }
+        }
+        for one in all { order.push(one.at) }
+    } else {
+        let all: Vec<SortedNumber> = Vec.with_capacity(values.len())
+        for i in 0..values.len() { all.push(SortedNumber { value: to_double(h, values[i])?, at: i }) }
+        all.sort_by { (a: SortedNumber, b: SortedNumber) -> Ordering =>
+            if a.value < b.value { .Less } else if a.value > b.value { .Greater } else { a.at.cmp(b.at) }
+        }
+        for one in all { order.push(one.at) }
+    }
+    for i in 0..order.len() { h.objects[id.to_u64()].value.items[i] = values[order[i]] }
+}
+
+priv fn new_array_list(mut h: Heap, move items: Vec<Value>) -> Value {
+    let object = empty_object(.ArrayList, NONE)
+    object.charge += items.len() * VALUE_BYTES
+    object.items = items
+    .Object(add_object(mut h, move object))
+}
+
+priv fn array_list_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
+    let object = id.to_u64()
+    let count = m.heap.objects[object].value.items.len()
+    match name {
+        "" | "item" => {
+            let at = only_index(mut m, ask, mut args, count)?
+            return m.heap.objects[object].value.items[at]
+        }
+        "count" => { return .count(count) }
+        "capacity" => {
+            let capacity: u64 = 4
+            while capacity < count { capacity = capacity * 2 }
+            return .count(if count == 0 { 0 } else { capacity })
+        }
+        "isfixedsize" | "isreadonly" | "issynchronized" => { return .Bool(false) }
+        "add" => {
+            insert_values(mut m.heap, id, count, args.bind(["value"])?)?
+            return .count(count)
+        }
+        "addrange" => {
+            let values = all_of(mut m, ask, args.bind(["c"])?[0])?
+            insert_values(mut m.heap, id, m.heap.objects[object].value.items.len(), values)?
+        }
+        "insert" => {
+            let given = args.bind(["index", "value"])?
+            let at = list_place(mut m, ask, given[0])?
+            insert_values(mut m.heap, id, at, [given[1]])?
+        }
+        "insertrange" => {
+            let given = args.bind(["index", "c"])?
+            let at = list_place(mut m, ask, given[0])?
+            let values = all_of(mut m, ask, given[1])?
+            insert_values(mut m.heap, id, at, values)?
+        }
+        "remove" => {
+            let v = args.bind(["obj"])?[0]
+            if find_value(mut m.heap, id, v, 0, count)? is .Some(at) { remove_values(mut m.heap, id, at, 1)? }
+        }
+        "removeat" => {
+            let at = only_index(mut m, ask, mut args, count)?
+            remove_values(mut m.heap, id, at, 1)?
+        }
+        "removerange" => {
+            let given = args.bind(["index", "count"])?
+            let at = list_place(mut m, ask, given[0])?
+            let number = list_place(mut m, ask, given[1])?
+            remove_values(mut m.heap, id, at, number)?
+        }
+        "clear" => { remove_values(mut m.heap, id, 0, count)? }
+        "contains" => {
+            let v = args.bind(["item"])?[0]
+            return .Bool(find_value(mut m.heap, id, v, 0, count)?.is_some())
+        }
+        "indexof" => {
+            let given = args.bind(["value", "startindex", "count"])?
+            let start = if given[1].is_missing() { 0 } else { list_place(mut m, ask, given[1])? }
+            let number = if given[2].is_missing() { count } else { list_place(mut m, ask, given[2])? }
+            let found = find_value(mut m.heap, id, given[0], start, number)?
+            return if found is .Some(at) { .count(at) } else { .Long(-1) }
+        }
+        "lastindexof" => {
+            let v = args.bind(["value"])?[0]
+            let last: Value = .Long(-1)
+            let from: u64 = 0
+            while from < count {
+                let .Some(at) = find_value(mut m.heap, id, v, from, count)? else { break }
+                last = .count(at)
+                from = at + 1
+            }
+            return last
+        }
+        "sort" => {
+            charge_steps(mut m, ask, count)?
+            sort_values(mut m.heap, id)?
+        }
+        "reverse" => {
+            for i in 0..count / 2 {
+                let a = m.heap.objects[object].value.items[i]
+                m.heap.objects[object].value.items[i] = m.heap.objects[object].value.items[count - 1 - i]
+                m.heap.objects[object].value.items[count - 1 - i] = a
+            }
+        }
+        "toarray" => {
+            m.heap.check(count * VALUE_BYTES)?
+            return m.heap.new_list(0, m.heap.objects[object].value.items.clone())?
+        }
+        "clone" | "getrange" => {
+            let at: u64 = 0
+            let number = count
+            if name == "getrange" {
+                let given = args.bind(["index", "count"])?
+                at = list_place(mut m, ask, given[0])?
+                number = list_place(mut m, ask, given[1])?
+            }
+            if at > count || number > count - at { fail Fault.new(9) }
+            m.heap.check(number * VALUE_BYTES)?
+            return new_array_list(mut m.heap, m.heap.objects[object].value.items.slice(at, at + number))
+        }
+        "trimtosize" => {}
+        _ => { fail Fault.new(438) }
+    }
+    .Empty
+}

@@ -1,0 +1,68 @@
+/// What a macro asks the person, and what else comes from outside.
+namespace vba
+
+/// The person who runs a macro, and the clock. The application gives a layer for it that waits for the answers.
+pub service Host {
+    /// Shows a message and waits for the button. Nothing when nobody can answer.
+    fn show_message(message: Message) -> Option<Button>
+    /// Asks for a text. Nothing when the person cancels.
+    fn ask(question: Question) -> Option<str>
+    /// Takes a line of `Debug.Print`.
+    fn print(text: str)
+    /// Whether the person wants the macro to stop.
+    fn is_stopped() -> bool
+    /// The date and time as days since December 30, 1899, in the time zone of the person.
+    fn now() -> f64
+    /// Milliseconds since any fixed time.
+    fn elapsed() -> u64
+    /// Waits.
+    fn sleep(milliseconds: u64)
+    /// What only the application knows, such as showing a form and waiting for what the person does in it. Both texts are up to the
+    /// application.
+    fn exchange(topic: str, content: str) -> Option<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Icon { None, Error, Question, Warning, Information }
+
+@derive(Copy, Eq, Show)
+pub enum Button { Ok, Cancel, Abort, Retry, Ignore, Yes, No }
+
+/// The number that VBA has for a button.
+pub fn Button.number(b: Button) -> i32 { match b { .Ok => 1, .Cancel => 2, .Abort => 3, .Retry => 4, .Ignore => 5, .Yes => 6, .No => 7 } }
+
+pub fn Button.label(b: Button) -> str {
+    match b { .Ok => "OK", .Cancel => "Cancel", .Abort => "Abort", .Retry => "Retry", .Ignore => "Ignore", .Yes => "Yes", .No => "No" }
+}
+
+pub struct Message { pub title: str, pub text: str, pub icon: Icon = .None, pub buttons: Vec<Button>, pub default: Button = .Ok }
+
+pub struct Question { pub title: str, pub text: str, pub default: str }
+
+/// What the machine asks from the [[Host]]. Functions of an [[Application]] can do so too.
+pub enum Request {
+    Message(Message)
+    Question(Question)
+    Print(str)
+    IsStopped
+    Now
+    Elapsed
+    Sleep(u64)
+    Exchange(str, str)
+}
+
+pub enum Reply { Done, Button(Option<Button>), Text(Option<str>), Bool(bool), Date(f64), Count(u64) }
+
+/// Gives a request to the host. For the closure that functions with `ask` take: `{ r => vba.answer(r) }`.
+pub fn answer(request: Request) -> Reply needs { Host } {
+    match request {
+        .Message(message) => .Button(Host.show_message(message))
+        .Question(question) => .Text(Host.ask(question))
+        .Print(text) => { Host.print(text); .Done }
+        .IsStopped => .Bool(Host.is_stopped())
+        .Now => .Date(Host.now())
+        .Elapsed => .Count(Host.elapsed())
+        .Sleep(milliseconds) => { Host.sleep(milliseconds); .Done }
+        .Exchange(topic, content) => .Text(Host.exchange(topic, content))
+    }
+}

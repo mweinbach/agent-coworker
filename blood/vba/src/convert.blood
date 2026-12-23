@@ -1,0 +1,810 @@
+/// Turns values into each other and calculates with them, by the rules of VBA.
+namespace vba
+
+priv fn mismatch() -> Fault { Fault.new(13) }
+
+/// Whole numbers beyond this do not fit into a LongLong.
+const MOST_WHOLE: f64 = 9.2e18
+
+pub fn to_double(h: Heap, value: Value) -> f64 fails { Fault } {
+    match value {
+        .Double(v) => v
+        .Long(v) => v.to_f64()
+        .Integer(v) => v.to_f64()
+        .Empty => 0.0
+        .Bool(v) => if v { -1.0 } else { 0.0 }
+        .Byte(v) => v.to_f64()
+        .LongLong(v) => v.to_f64()
+        .Single(v) => v.to_f64()
+        .Date(v) => v
+        .Currency(v) => v.to_f64() / 10_000.0
+        .Decimal(at) => h.decimal(at).to_double()
+        .Text(t) => {
+            let .Some(v) = parse_number(h.str_of(t)) else { fail mismatch() }
+            v
+        }
+        .Null => fail Fault.new(94)
+        .Nothing => fail Fault.new(91)
+        _ => fail mismatch()
+    }
+}
+
+/// A number with all the digits that its type has.
+pub fn to_decimal(h: Heap, value: Value) -> Decimal fails { Fault } {
+    match value {
+        .Decimal(at) => h.decimal(at)
+        .Currency(v) => Decimal.from_currency(v)
+        .LongLong(v) => Decimal.whole(v)
+        .Single(v) => Decimal.from_double(v.to_f64(), 7)?
+        .Text(t) => {
+            let v = to_double(h, value)?
+            // Text can have more digits than another number.
+            let plain = ""
+            for c in h.str_of(t).chars() { if c != '$' && c != ',' && !is_space(c) { plain.push_scalar(c) } }
+            match Decimal.parse(plain)? { .Some(d) => d, .None => Decimal.from_double(v, 15)? }
+        }
+        _ => Decimal.from_double(to_double(h, value)?, 15)?
+    }
+}
+
+/// A finite number, or an overflow.
+pub fn finite(v: f64) -> Value fails { Fault } {
+    if !std.f64.is_finite(v) { fail overflow() }
+    .Double(v)
+}
+
+/// The whole number next to this one, where a half goes to the even neighbor.
+priv fn whole_of(v: f64) -> i64 fails { Fault } {
+    let whole = std.f64.round_ties_even(v)
+    if !(std.f64.abs(whole) < MOST_WHOLE) { fail overflow() }
+    whole.to_i64()
+}
+
+pub fn to_whole(h: Heap, value: Value) -> i64 fails { Fault } {
+    match value {
+        .Long(v) => v.to_i64()
+        .Integer(v) => v.to_i64()
+        .Byte(v) => v.to_i64()
+        .LongLong(v) => v
+        .Decimal(at) => h.decimal(at).to_whole()?
+        .Text(t) => if t.len > 15 { to_decimal(h, value)?.to_whole()? } else { whole_of(to_double(h, value)?)? }
+        _ => whole_of(to_double(h, value)?)?
+    }
+}
+
+pub fn to_long(h: Heap, value: Value) -> i32 fails { Fault } {
+    let v = to_whole(h, value)?
+    if !fits_long(v) { fail overflow() }
+    v.to_i32()
+}
+
+priv fn fits_long(v: i64) -> bool { v >= -2_147_483_648 && v <= 2_147_483_647 }
+
+priv fn fits_integer(v: i64) -> bool { v >= -32_768 && v <= 32_767 }
+
+/// The smallest type for a whole number that is at least a Long.
+pub fn whole_value(v: i64) -> Value { if fits_long(v) { .Long(v.to_i32()) } else { .LongLong(v) } }
+
+pub fn to_bool(h: Heap, value: Value) -> bool fails { Fault } {
+    match value {
+        .Bool(v) => v
+        .Text(t) => {
+            let text = h.str_of(t).trim_view()
+            if text.eq_ignore_ascii_case("true") { return true }
+            if text.eq_ignore_ascii_case("false") { return false }
+            to_double(h, value)? != 0.0
+        }
+        _ => to_double(h, value)? != 0.0
+    }
+}
+
+/// Adds a value to the end of a text.
+pub fn push_value(h: Heap, mut out: str, value: Value) fails { Fault } {
+    match value {
+        .Text(t) => { out.push(h.str_of(t)) }
+        .Empty => {}
+        .Bool(v) => { out.push(if v { "True" } else { "False" }) }
+        .Byte(v) => { out.push_u64(v.to_u64()) }
+        .Integer(v) => { out.push_i64(v.to_i64()) }
+        .Long(v) => { out.push_i64(v.to_i64()) }
+        .LongLong(v) => { out.push_i64(v) }
+        .Single(v) => { out.push(number_text(v.to_f64(), 7)) }
+        .Double(v) => { out.push(number_text(v, 15)) }
+        .Currency(v) => { out.push(currency_text(v)) }
+        .Date(v) => { out.push(date_text(v)) }
+        .Decimal(at) => { out.push(h.decimal(at).shown()) }
+        .Bytes(at) => { out.push(decode_bytes(h.blobs[at.to_u64()].value)) }
+        .Array(at) => {
+            if !is_byte_array(h, at) { fail mismatch() }
+            out.push(decode_bytes(bytes_of_array(h, at)))
+        }
+        .Error(code) => { out.push("Error $code") }
+        .Null => { fail Fault.new(94) }
+        .Nothing => { fail Fault.new(91) }
+        _ => { fail mismatch() }
+    }
+}
+
+/// The value as a text of the heap.
+pub fn to_text(mut h: Heap, value: Value) -> TextId fails { Fault } {
+    if value is .Text(t) { return t }
+    let out = ""
+    push_value(h, mut out, value)?
+    h.check(out.len())?
+    h.new_text(move out)
+}
+
+/// The value as a text of its own. Long texts are better used with [[to_text]].
+pub fn to_str(h: Heap, value: Value) -> str fails { Fault } {
+    let out = ""
+    push_value(h, mut out, value)?
+    out
+}
+
+pub fn to_date(h: Heap, value: Value, this_year: i64) -> f64 fails { Fault } {
+    let serial = match value {
+        .Text(t) => match parse_date(h.str_of(t), this_year) { .Some(serial) => serial, .None => to_double(h, value)? }
+        _ => to_double(h, value)?
+    }
+    if !is_date(serial) { fail overflow() }
+    serial
+}
+
+pub fn to_currency(h: Heap, value: Value) -> i64 fails { Fault } {
+    match value {
+        .Currency(v) => v
+        .Decimal(_) | .Text(_) | .LongLong(_) => to_decimal(h, value)?.to_currency()?
+        _ => whole_of(to_double(h, value)? * 10_000.0)?
+    }
+}
+
+/// The value as a variable of this kind holds it. Classes, records, and arrays need the machine and are left alone.
+pub fn coerce(mut h: Heap, value: Value, kind: Kind) -> Value fails { Fault } {
+    match kind.at {
+        0 => value
+        1 => .Bool(to_bool(h, value)?)
+        2 => {
+            let v = to_whole(h, value)?
+            if v < 0 || v > 255 { fail overflow() }
+            .Byte(v.to_u8())
+        }
+        3 => {
+            let v = to_whole(h, value)?
+            if !fits_integer(v) { fail overflow() }
+            .Integer(v.to_i16())
+        }
+        4 => if value is .Long(_) { value } else { .Long(to_long(h, value)?) }
+        5 => .LongLong(to_whole(h, value)?)
+        6 => {
+            let v = to_double(h, value)?.to_f32()
+            if !std.f64.is_finite(v.to_f64()) { fail overflow() }
+            .Single(v)
+        }
+        7 => .Double(to_double(h, value)?)
+        8 => .Currency(to_currency(h, value)?)
+        9 => {
+            if value is .Decimal(_) { return value }
+            let v = to_decimal(h, value)?
+            h.new_decimal(v)
+        }
+        10 => .Date(to_date(h, value, h.this_year)?)
+        11 => .Text(to_text(mut h, value)?)
+        12 => {
+            if !value.is_object() { fail Fault.new(424) }
+            value
+        }
+        _ => {
+            if h.form(kind) != .FixedString { return value }
+            let count = h.kinds[kind.at.to_u64()].count.to_u64()
+            let text = to_text(mut h, value)?
+            let have = count_chars(h, text)
+            if have == count { return .Text(text) }
+            h.check(count)?
+            let out = part_of(h, text, 0, count).to_owned()
+            if have < count { out.push(std.text.repeat(" ", count - have)) }
+            h.text(move out)
+        }
+    }
+}
+
+/// How many letters a text has.
+pub fn count_chars(h: Heap, t: TextId) -> u64 {
+    if h.texts[t.at.to_u64()].is_ascii { return t.len.to_u64() }
+    std.text.char_count(h.str_of(t))
+}
+
+/// `count` letters from the letter `start` on, as far as there are any.
+pub fn part_of(h: Heap, t: TextId, start: u64, count: u64) -> view str {
+    let text = h.str_of(t)
+    if h.texts[t.at.to_u64()].is_ascii {
+        let first = std.num.min(start, text.len())
+        return text[first..first + std.num.min(count, text.len() - first)]
+    }
+    let from = char_place(text, 0, start)
+    text[from..char_place(text, from, count)]
+}
+
+/// The place of the letter that is `count` letters after a place, or the end.
+priv fn char_place(text: str, from: u64, count: u64) -> u64 {
+    if count >= text.len() - from { return text.len() }
+    let at = from
+    let left = count
+    while left > 0 && at < text.len() {
+        at += std.text.scalar_len(text.byte(at))
+        left -= 1
+    }
+    std.num.min(at, text.len())
+}
+
+priv fn is_space(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028
+        || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+// Text by its bytes, as LeftB, MidB, ChrB, and arrays of bytes see it. VBA keeps text as numbers of two bytes, and lets macros take
+// it apart in the middle of a letter. What is no text after that is kept as bytes until it becomes text again.
+
+/// The text of bytes. Half a letter at the end and what is not a letter get a sign of their own.
+pub fn decode_bytes(bytes: Vec<u8>) -> str {
+    let out = ""
+    decode_units(bytes, mut out)
+    out
+}
+
+/// Adds the text of bytes, and tells whether all of them made letters.
+priv fn decode_units(bytes: Vec<u8>, mut out: str) -> bool {
+    let is_text = bytes.len() % 2 == 0
+    let units = (bytes.len() + 1) / 2
+    let i: u64 = 0
+    while i < units {
+        let unit = unit_at(bytes, i)
+        i += 1
+        if unit < 0xd800 || unit > 0xdfff {
+            out.push_scalar(unit)
+            continue
+        }
+        if unit < 0xdc00 && i < units {
+            let next = unit_at(bytes, i)
+            if next >= 0xdc00 && next <= 0xdfff {
+                i += 1
+                out.push_scalar(0x1_0000 + ((unit - 0xd800) << 10) + (next - 0xdc00))
+                continue
+            }
+        }
+        is_text = false
+        out.push_scalar(0xfffd)
+    }
+    is_text
+}
+
+priv fn unit_at(bytes: Vec<u8>, i: u64) -> u32 {
+    let high: u32 = if i * 2 + 1 < bytes.len() { bytes[i * 2 + 1].to_u32() } else { 0 }
+    bytes[i * 2].to_u32() | (high << 8)
+}
+
+/// Bytes as a value: a text when they are one.
+pub fn bytes_value(mut h: Heap, move bytes: Vec<u8>) -> Value fails { Fault } {
+    h.check(bytes.len() * 2)?
+    let out = ""
+    if decode_units(bytes, mut out) { return h.text(move out) }
+    h.new_bytes(move bytes)
+}
+
+/// Whether an array has nothing but bytes, so that it can stand for a text.
+pub fn is_byte_array(h: Heap, at: u32) -> bool {
+    h.arrays[at.to_u64()].value.element == BYTE && h.arrays[at.to_u64()].value.dimensions.len() == 1
+}
+
+pub fn bytes_of_array(h: Heap, at: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(h.arrays[at.to_u64()].value.items.len())
+    for v in h.arrays[at.to_u64()].value.items { out.push(if v is .Byte(b) { b } else { 0 }) }
+    out
+}
+
+/// The bytes of a value that is used as a text.
+pub fn to_bytes(h: Heap, value: Value) -> Vec<u8> fails { Fault } {
+    match value {
+        .Bytes(at) => { return h.blobs[at.to_u64()].value.clone() }
+        .Array(at) => { if is_byte_array(h, at) { return bytes_of_array(h, at) } }
+        _ => {}
+    }
+    let text = to_str(h, value)?
+    h.check(text.len() * 2)?
+    encode_units(text)
+}
+
+priv fn encode_units(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len() * 2)
+    for c in text.chars() {
+        if c < 0x1_0000 {
+            push_unit(mut out, c)
+        } else {
+            push_unit(mut out, 0xd800 + ((c - 0x1_0000) >> 10))
+            push_unit(mut out, 0xdc00 + ((c - 0x1_0000) & 0x3ff))
+        }
+    }
+    out
+}
+
+priv fn push_unit(mut out: Vec<u8>, unit: u32) {
+    out.push((unit & 0xff).to_u8())
+    out.push((unit >> 8).to_u8())
+}
+
+/// An array of bytes, as an assignment of a text to one makes it.
+pub fn byte_array(mut h: Heap, bytes: Vec<u8>) -> Value fails { Fault } {
+    h.check(bytes.len() * VALUE_BYTES)?
+    let items: Vec<Value> = Vec.with_capacity(bytes.len())
+    for b in bytes { items.push(.Byte(b)) }
+    let count = items.len().to_u32()
+    .Array(add_array(mut h, Array { dimensions: [Dimension { lower: 0, count }], element: BYTE, items, depth: 1, is_fixed: false }))
+}
+
+// Operators.
+
+@derive(Copy, Eq, Show)
+pub enum Operator {
+    Add
+    Subtract
+    Multiply
+    Divide
+    WholeDivide
+    Modulo
+    Power
+    Join
+    Equal
+    NotEqual
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+    Is
+    Like
+    And
+    Or
+    Xor
+    Equivalent
+    Implies
+}
+
+/// How far a number type reaches. The result of a calculation has the wider one.
+priv fn rank(value: Value) -> u8 {
+    match value {
+        .Byte(_) => 1
+        .Empty | .Bool(_) | .Integer(_) => 2
+        .Long(_) => 3
+        .LongLong(_) => 4
+        .Single(_) => 5
+        .Currency(_) => 7
+        .Date(_) => 8
+        _ => 6
+    }
+}
+
+/// The same for a Decimal, which wins over all other numbers.
+priv fn decimal_arithmetic(mut h: Heap, op: Operator, a: Value, b: Value) -> Value fails { Fault } {
+    let x = to_decimal(h, a)?
+    let y = to_decimal(h, b)?
+    let v = match op {
+        .Add => x.plus(y)?
+        .Subtract => x.minus(y)?
+        .Multiply => x.times(y)?
+        _ => x.over(y)?
+    }
+    h.new_decimal(v)
+}
+
+/// Whether a number next to a Single leaves the result one.
+priv fn is_single(first: u8, second: u8) -> bool {
+    let less = std.num.min(first, second)
+    std.num.max(first, second) == 5 && less != 3 && less != 4
+}
+
+priv fn checked(op: Operator, x: i64, y: i64) -> Option<i64> {
+    match op {
+        .Add => (try x.checked_add(y)).ok()
+        .Subtract => (try x.checked_sub(y)).ok()
+        _ => (try x.checked_mul(y)).ok()
+    }
+}
+
+priv fn arithmetic(mut h: Heap, op: Operator, a: Value, b: Value) -> Value fails { Fault } {
+    let first = rank(a)
+    let second = rank(b)
+    let most = std.num.max(first, second)
+    if most <= 4 {
+        let x = to_whole(h, a)?
+        let y = to_whole(h, b)?
+        // A result that does not fit gets the next wider type, as it does in a Variant.
+        if checked(op, x, y) is .Some(v) {
+            if most == 1 && v >= 0 && v <= 255 { return .Byte(v.to_u8()) }
+            if most <= 2 && fits_integer(v) { return .Integer(v.to_i16()) }
+            return whole_value(v)
+        }
+        return .Double(calculated(op, x.to_f64(), y.to_f64()))
+    }
+    if (a is .Decimal(_) || b is .Decimal(_)) && (most != 8 || op == .Multiply) { return decimal_arithmetic(mut h, op, a, b)? }
+    let v = calculated(op, to_double(h, a)?, to_double(h, b)?)
+    if !std.f64.is_finite(v) { fail overflow() }
+    if most == 5 && is_single(first, second) && std.f64.is_finite(v.to_f32().to_f64()) { return .Single(v.to_f32()) }
+    if most == 7 {
+        let less = std.num.min(first, second)
+        // A price times a number with a fraction is no price any more.
+        if op == .Multiply && (less == 5 || less == 6) { return .Double(v) }
+        let x = to_currency(h, a)?
+        let y = to_currency(h, b)?
+        if op == .Multiply {
+            return .Currency(if first == second { currency_product(x, y)? } else { to_currency(h, .Double(v))? })
+        }
+        let .Some(exact) = checked(op, x, y) else { fail overflow() }
+        return .Currency(exact)
+    }
+    if most == 8 {
+        // The time between two dates is a number.
+        if op == .Subtract && first == second { return .Double(v) }
+        if op != .Multiply && is_date(v) { return .Date(v) }
+    }
+    .Double(v)
+}
+
+priv fn calculated(op: Operator, x: f64, y: f64) -> f64 {
+    match op {
+        .Add => x + y
+        .Subtract => x - y
+        _ => x * y
+    }
+}
+
+/// Joins two texts.
+pub fn join(mut h: Heap, a: Value, b: Value) -> Value fails { Fault } {
+    if a is .Null && b is .Null { return .Null }
+    if a is .Bytes(_) || b is .Bytes(_) {
+        // Two halves can make a letter.
+        let joined = if a is .Null { [] } else { to_bytes(h, a)? }
+        if !(b is .Null) { for byte in to_bytes(h, b)? { joined.push(byte) } }
+        return bytes_value(mut h, move joined)?
+    }
+    if a is .Text(t) {
+        if b is .Null { return a }
+        if b is .Text(more) {
+            if more.len < 24 {
+                let short = h.str_of(more).to_owned()
+                return .Text(append_to_text(mut h, t, short)?)
+            }
+            h.check(t.len.to_u64() + more.len.to_u64())?
+        }
+        let long = to_str(h, b)?
+        return .Text(append_to_text(mut h, t, long)?)
+    }
+    let out = ""
+    if !(a is .Null) { push_value(h, mut out, a)? }
+    if b is .Text(more) { h.check(out.len() + more.len.to_u64())? }
+    if !(b is .Null) { push_value(h, mut out, b)? }
+    h.check(out.len())?
+    h.text(move out)
+}
+
+/// A side of a logical operator. Text such as "True" counts as a Boolean here.
+priv fn logic_number(h: Heap, v: Value) -> i64 fails { Fault } {
+    if v is .Text(t) { if parse_number(h.str_of(t)).is_none() { return if to_bool(h, v)? { -1 } else { 0 } } }
+    to_whole(h, v)?
+}
+
+priv fn logic(h: Heap, op: Operator, a: Value, b: Value) -> Value fails { Fault } {
+    // Null means that the answer is not known, unless the other side decides it.
+    if a is .Null || b is .Null {
+        let other = if a is .Null { b } else { a }
+        if other is .Null { return .Null }
+        let known = to_whole(h, other)?
+        return if (op == .And && known == 0) || (op == .Or && known != 0) { other } else { .Null }
+    }
+    if a is .Bool(x) {
+        if b is .Bool(y) {
+            return .Bool(match op {
+                .And => x && y
+                .Or => x || y
+                .Xor => x != y
+                .Equivalent => x == y
+                _ => !x || y
+            })
+        }
+    }
+    let x = logic_number(h, a)?
+    let y = logic_number(h, b)?
+    let v = match op {
+        .And => x & y
+        .Or => x | y
+        .Xor => x ^ y
+        .Equivalent => (x ^ y) ^ -1
+        _ => (x ^ -1) | y
+    }
+    if rank(a) <= 2 && rank(b) <= 2 && fits_integer(v) { .Integer(v.to_i16()) } else { whole_value(v) }
+}
+
+pub fn not(h: Heap, value: Value) -> Value fails { Fault } {
+    match value {
+        .Bool(v) => .Bool(!v)
+        .Null => .Null
+        .Byte(v) => .Byte(255 - v)
+        .Empty => .Integer(-1)
+        .Integer(v) => .Integer(v ^ -1)
+        .Text(t) => if parse_number(h.str_of(t)).is_none() { .Bool(!to_bool(h, value)?) } else { whole_value(to_whole(h, value)? ^ -1) }
+        _ => whole_value(to_whole(h, value)? ^ -1)
+    }
+}
+
+pub fn negate(mut h: Heap, value: Value) -> Value fails { Fault } {
+    match value {
+        .Null => .Null
+        .Single(v) => .Single(0.0f32 - v)
+        .Double(v) => .Double(0.0 - v)
+        .Date(v) => .Date(0.0 - v)
+        .Currency(v) => {
+            if v == std.i64.MIN { fail overflow() }
+            .Currency(0 - v)
+        }
+        .Decimal(at) => {
+            let v = h.decimal(at).negated()
+            h.new_decimal(v)
+        }
+        .Text(_) => .Double(0.0 - to_double(h, value)?)
+        _ => arithmetic(mut h, .Subtract, .Integer(0), value)?
+    }
+}
+
+/// Whether text counts as larger or smaller by its letters or by their codes.
+pub fn compare_text(a: str, b: str, ignores_case: bool) -> Ordering {
+    if !ignores_case { return std.text.cmp(a, b) }
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x >= 128 || y >= 128 { return std.text.cmp(std.text.lower(a), std.text.lower(b)) }
+        let p = std.text.ascii_lower(x)
+        let q = std.text.ascii_lower(y)
+        if p != q { return if p < q { .Less } else { .Greater } }
+    }
+    if a.len() == b.len() { .Equal } else if a.len() < b.len() { .Less } else { .Greater }
+}
+
+/// How a comparison treats a number next to text. That depends on how both are written.
+@derive(Copy, Eq)
+pub enum Mixed {
+    /// One side is text by declaration, so both are compared as text.
+    AsText
+    /// The number is one by declaration, so both are compared as numbers.
+    AsNumbers
+    /// Both come from Variants, where any number is smaller than any text.
+    ByKind
+}
+
+priv fn order_of(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn order_of_whole(a: i64, b: i64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// The value of a text next to a number of another type.
+priv fn read_like(h: Heap, v: Value, number: Value) -> f64 fails { Fault } {
+    match number {
+        .Date(_) => to_date(h, v, h.this_year)?
+        .Bool(_) => if to_bool(h, v)? { -1.0 } else { 0.0 }
+        _ => to_double(h, v)?
+    }
+}
+
+priv fn compare_bytes(a: Vec<u8>, b: Vec<u8>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return if a[i] < b[i] { .Less } else { .Greater } } }
+    order_of_whole(a.len().to_i64(), b.len().to_i64())
+}
+
+/// Compares two values, or gives nothing when one of them is Null.
+pub fn compare(h: Heap, a: Value, b: Value, ignores_case: bool, mixed: Mixed) -> Option<Ordering> fails { Fault } {
+    if a is .Null || b is .Null { return .None }
+    if a is .Text(x) {
+        if b is .Text(y) { return .Some(compare_text(h.str_of(x), h.str_of(y), ignores_case)) }
+        if b is .Empty { return .Some(if x.len == 0 { .Equal } else { .Greater }) }
+    }
+    if b is .Text(y) { if a is .Empty { return .Some(if y.len == 0 { .Equal } else { .Less }) } }
+    if (a is .LongLong(_) || b is .LongLong(_)) && rank(a) <= 4 && rank(b) <= 4 {
+        return .Some(order_of_whole(to_whole(h, a)?, to_whole(h, b)?))
+    }
+    if a is .Currency(x) { if b is .Currency(y) { return .Some(order_of_whole(x, y)) } }
+    if a is .Error(x) { if b is .Error(y) { return .Some(order_of_whole(x.to_i64(), y.to_i64())) } }
+    if a is .Bytes(_) || b is .Bytes(_) { return .Some(compare_bytes(to_bytes(h, a)?, to_bytes(h, b)?)) }
+    let is_text_first = a is .Text(_)
+    if (is_text_first && b.is_number()) || (b is .Text(_) && a.is_number()) {
+        let number = if is_text_first { b } else { a }
+        return .Some(match mixed {
+            .AsText => compare_text(to_str(h, a)?, to_str(h, b)?, ignores_case)
+            .ByKind => if is_text_first { .Greater } else { .Less }
+            .AsNumbers => order_of(read_like(h, a, number)?, read_like(h, b, number)?)
+        })
+    }
+    if a is .Decimal(_) || b is .Decimal(_) {
+        // A number that is too large for a Decimal is compared with fewer digits.
+        if (try to_decimal(h, a)) is .Ok(x) { if (try to_decimal(h, b)) is .Ok(y) { return .Some(x.compare(y)) } }
+    }
+    .Some(order_of(to_double(h, a)?, to_double(h, b)?))
+}
+
+/// The answer of a comparison.
+priv fn ordered(op: Operator, order: Ordering) -> bool {
+    match op {
+        .Equal => order == .Equal
+        .NotEqual => order != .Equal
+        .Less => order == .Less
+        .LessOrEqual => order != .Greater
+        .Greater => order == .Greater
+        _ => order != .Less
+    }
+}
+
+pub fn Operator.compares(op: Operator) -> bool {
+    match op { .Equal | .NotEqual | .Less | .LessOrEqual | .Greater | .GreaterOrEqual => true, _ => false }
+}
+
+pub fn calculate(mut h: Heap, op: Operator, a: Value, b: Value, ignores_case: bool, mixed: Mixed) -> Value fails { Fault } {
+    if op.compares() {
+        return match compare(h, a, b, ignores_case, mixed)? { .Some(order) => .Bool(ordered(op, order)), .None => .Null }
+    }
+    match op {
+        .Join => { return join(mut h, a, b)? }
+        .And | .Or | .Xor | .Equivalent | .Implies => { return logic(h, op, a, b)? }
+        _ => {}
+    }
+    if a is .Null || b is .Null { return .Null }
+    match op {
+        .Add => {
+            if (a is .Text(_) && b is .Text(_) | .Empty) || (a is .Empty && b is .Text(_)) { return join(mut h, a, b)? }
+            arithmetic(mut h, op, a, b)?
+        }
+        .Subtract | .Multiply => arithmetic(mut h, op, a, b)?
+        .Divide => {
+            if a is .Decimal(_) || b is .Decimal(_) { return decimal_arithmetic(mut h, op, a, b)? }
+            let x = to_double(h, a)?
+            let y = to_double(h, b)?
+            if y == 0.0 { fail Fault.new(if x == 0.0 { 6 } else { 11 }) }
+            let v = x / y
+            if is_single(rank(a), rank(b)) && std.f64.is_finite(v.to_f32().to_f64()) { return .Single(v.to_f32()) }
+            finite(v)?
+        }
+        .Power => {
+            let x = to_double(h, a)?
+            let y = to_double(h, b)?
+            if (x < 0.0 && std.f64.fract(y) != 0.0) || (x == 0.0 && y < 0.0) { fail Fault.new(5) }
+            finite(std.f64.pow(x, y))?
+        }
+        .WholeDivide | .Modulo => {
+            let x = to_whole(h, a)?
+            let y = to_whole(h, b)?
+            if y == 0 { fail Fault.new(11) }
+            // The smallest number has no positive neighbor.
+            let v = if y == -1 { if op == .Modulo { 0 } else { x.wrapping_mul(-1) } } else if op == .Modulo { x % y } else { x / y }
+            if rank(a) <= 2 && rank(b) <= 2 && fits_integer(v) { .Integer(v.to_i16()) } else { whole_value(v) }
+        }
+        .Like => {
+            let text = to_text(mut h, a)?
+            let pattern = to_text(mut h, b)?
+            .Bool(is_like(mut h, text, pattern, ignores_case)?)
+        }
+        _ => fail mismatch()
+    }
+}
+
+/// The letters of a text as numbers.
+priv fn letters_of(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        let letter: u32 = c
+        out.push(letter)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum Like { Any, One, Digit, Char, Set, NotSet }
+
+/// `first` and `last` are the letter, or where the ranges of a set are.
+@derive(Copy)
+priv struct LikePart { kind: Like, first: u32, last: u32 }
+
+/// The parts of a pattern. The ranges of its sets go into one list.
+priv fn like_parts(pattern: str, mut ranges: Vec<(u32, u32)>) -> Vec<LikePart> fails { Fault } {
+    let letters = letters_of(pattern)
+    let parts: Vec<LikePart> = []
+    let i: u64 = 0
+    while i < letters.len() {
+        let c = letters[i]
+        i += 1
+        if c != '[' {
+            let kind: Like = if c == '*' { .Any } else if c == '?' { .One } else if c == '#' { .Digit } else { .Char }
+            parts.push(LikePart { kind, first: c, last: c })
+            continue
+        }
+        let is_not = i < letters.len() && letters[i] == '!'
+        if is_not { i += 1 }
+        let start = ranges.len().to_u32()
+        while true {
+            if i >= letters.len() { fail Fault.new(93) }
+            let first = letters[i]
+            i += 1
+            if first == ']' { break }
+            let last = first
+            if i < letters.len() && letters[i] == '-' {
+                i += 1
+                if i >= letters.len() { fail Fault.new(93) }
+                // A dash at the end stands for itself.
+                if letters[i] == ']' {
+                    ranges.push(('-', '-'))
+                } else {
+                    last = letters[i]
+                    i += 1
+                }
+            }
+            if last < first { fail Fault.new(93) }
+            ranges.push((first, last))
+        }
+        let end = ranges.len().to_u32()
+        if start == end && !is_not { continue }
+        parts.push(LikePart { kind: if is_not { .NotSet } else { .Set }, first: start, last: end })
+    }
+    parts
+}
+
+/// Compares text with a pattern of the Like operator.
+pub fn is_like(mut h: Heap, text: TextId, pattern: TextId, ignores_case: bool) -> bool fails { Fault } {
+    let ranges: Vec<(u32, u32)> = []
+    h.check((text.len.to_u64() + pattern.len.to_u64()) * 8)?
+    let parts = if ignores_case {
+        like_parts(std.text.lower(h.str_of(pattern)), mut ranges)?
+    } else {
+        like_parts(h.str_of(pattern), mut ranges)?
+    }
+    let letters = if ignores_case { letters_of(std.text.lower(h.str_of(text))) } else { letters_of(h.str_of(text)) }
+    let t: u64 = 0
+    let p: u64 = 0
+    // Where the last `*` started to take letters, and where it is.
+    let from: u64 = 0
+    let any: Option<u64> = .None
+    let work: u64 = 0
+    while true {
+        work += 1
+        if work % 100_000 == 0 { h.charge(1_000)? }
+        if p == parts.len() && t == letters.len() { return true }
+        let fits = false
+        if p < parts.len() {
+            let part = parts[p]
+            if part.kind == .Any {
+                from = t
+                any = .Some(p)
+                p += 1
+                continue
+            }
+            if t < letters.len() {
+                let c = letters[t]
+                fits = match part.kind {
+                    .Digit => c >= '0' && c <= '9'
+                    .Char => c == part.first
+                    .Set => is_in_ranges(ranges, part, c)
+                    .NotSet => !is_in_ranges(ranges, part, c)
+                    _ => true
+                }
+            }
+        }
+        if fits {
+            t += 1
+            p += 1
+        } else if any is .Some(star) && from < letters.len() {
+            from += 1
+            t = from
+            p = star + 1
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+priv fn is_in_ranges(ranges: Vec<(u32, u32)>, part: LikePart, c: u32) -> bool {
+    for i in part.first..part.last { if c >= ranges[i.to_u64()].0 && c <= ranges[i.to_u64()].1 { return true } }
+    false
+}

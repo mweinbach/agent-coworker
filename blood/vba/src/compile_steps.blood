@@ -1,0 +1,312 @@
+/// Turns single statements into the steps of the machine.
+namespace vba
+
+/// Compiles one statement.
+priv fn statement<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, step: Step) fails { Fault } {
+    let slot = slot_place(s, step.slot)
+    match step.kind {
+        .Let => { assign(mut m, ask, mut s, step, 0)? }
+        .Set => { assign(mut m, ask, mut s, step, 1)? }
+        .Call => {
+            value(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .Pop })
+        }
+        .Jump => {
+            let back = steps_back(s, step)
+            emit(mut m, Op { code: if back > 0 { .JumpBack } else { .Jump }, a: step.target, c: back })
+        }
+        .JumpUnless => { condition(mut m, ask, mut s, step, false)? }
+        .JumpIf => { condition(mut m, ask, mut s, step, true)? }
+        .For => {
+            let v = counter_of(mut m, ask, mut s, step.a)?
+            value(mut m, ask, mut s, step.b)?
+            value(mut m, ask, mut s, step.c)?
+            if step.d == NONE {
+                let b = constant_operand(mut m, .Integer(1))
+                emit(mut m, Op { code: .Push, b })
+            } else {
+                value(mut m, ask, mut s, step.d)?
+            }
+            emit(mut m, Op { code: .For, y: v.kind.at, a: step.target, b: v.operand, c: slot })
+            s.leaves = false
+        }
+        .Next => {
+            let v = counter_of(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .Next, x: short_way(steps_back(s, step)), y: v.kind.at, a: step.target, b: v.operand, c: slot })
+        }
+        .ForEach => {
+            let v = counter_of(mut m, ask, mut s, step.a)?
+            value(mut m, ask, mut s, step.b)?
+            emit(mut m, Op { code: .ForEach, y: v.kind.at, a: step.target, b: v.operand, c: slot })
+            s.leaves = false
+        }
+        .NextEach => {
+            let v = counter_of(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .NextEach, x: short_way(steps_back(s, step)), y: v.kind.at, a: step.target, b: v.operand, c: slot })
+        }
+        .With => {
+            target(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .WithPlace, c: slot })
+        }
+        .EndWith => {
+            s.leaves = true
+            emit(mut m, Op { code: .Forget, c: slot })
+        }
+        .Select => {
+            value(mut m, ask, mut s, step.a)?
+            s.leaves = true
+            emit(mut m, Op { code: .Keep, c: slot })
+        }
+        .Case => { case(mut m, ask, mut s, step, slot)? }
+        .OnError => { emit(mut m, Op { code: .OnError, x: step.x, a: step.target }) }
+        .Resume => { emit(mut m, Op { code: .Resume, x: step.x, a: step.target }) }
+        .GoSub => { emit(mut m, Op { code: .GoSub, a: step.target }) }
+        .Return => { emit(mut m, Op { code: .Return }) }
+        .Choose => {
+            let b = operand(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .Choose, x: step.x, a: step.b, b, c: step.c })
+            s.leaves = false
+        }
+        .ReDim => {
+            s.leaves = true
+            let element = VARIANT
+            if step.d != NONE { element = known_kind(mut m, ask, s.module, m.trees.types[step.d.to_u64()])? }
+            for i in 0..step.c { bound(mut m, ask, mut s, m.trees.bounds[(step.b + i).to_u64()])? }
+            target(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .ReDim, x: step.x, y: element.at, a: if step.d != NONE { 1 } else { 0 }, c: step.c })
+        }
+        .Declare => {
+            let at = step.a.to_u64()
+            if !s.late[at] { return }
+            s.leaves = true
+            let bounds = m.modules[s.module].procedures[s.at].locals[at].bounds.clone()
+            for b in bounds { bound(mut m, ask, mut s, b)? }
+            emit(mut m, Op { code: .Declare, y: element_of(m.heap, s.kinds[at]).at, b: s.operands[at], c: bounds.len().to_u32() })
+        }
+        .Erase => {
+            target(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .Erase })
+        }
+        .SetMid => {
+            write_target(mut m, ask, mut s, step.a)?
+            value(mut m, ask, mut s, step.b)?
+            value(mut m, ask, mut s, step.d)?
+            if step.c == NONE {
+                let b = constant_operand(mut m, .Long(2_147_483_647))
+                emit(mut m, Op { code: .Push, b })
+            } else {
+                value(mut m, ask, mut s, step.c)?
+            }
+            emit(mut m, Op { code: .SetMid, x: step.x })
+        }
+        .Align => {
+            value(mut m, ask, mut s, step.b)?
+            write_target(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .Align, x: step.x })
+        }
+        .Print => { print(mut m, ask, mut s, step)? }
+        .Raise => {
+            let b = operand(mut m, ask, mut s, step.a)?
+            emit(mut m, Op { code: .Raise, b })
+        }
+        .RaiseEvent => {
+            s.leaves = true
+            let list = Arguments { first: step.b, count: step.c }
+            let changed = push_changeable(mut m, ask, mut s, list)?
+            let a = site_for(mut m, .Some(Name { at: step.a }), list, "")
+            emit(mut m, Op { code: .RaiseEvent, a, c: step.c })
+            if changed > 0 { emit(mut m, Op { code: .WriteBack, c: changed }) }
+        }
+        .Refused => { fail Fault.with(70, "Macros cannot ${m.trees.texts[step.a.to_u64()]} here.") }
+        .Pause => { emit(mut m, Op { code: .Pause }) }
+        .Exit => { emit(mut m, Op { code: .Exit }) }
+        .End => { emit(mut m, Op { code: .End }) }
+    }
+}
+
+/// How many statements a jump goes back, or 0.
+priv fn steps_back(s: Scope, step: Step) -> u32 {
+    if step.target > s.step { 0 } else { s.step - step.target + 1 }
+}
+
+priv fn short_way(steps: u32) -> u8 { std.num.min(steps, 255).to_u8() }
+
+priv fn counter_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) -> Variable fails { Fault } {
+    let found = bind(mut m, mut s, Name { at: m.trees.node(at).a })?
+    variable_of(mut m, ask, s, found)? ?? { fail invalid(m, "The counter of a loop must be a variable.") }
+}
+
+priv fn bound<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, b: Bound) fails { Fault } {
+    if b.lower == NONE {
+        let first = constant_operand(mut m, .Long(m.modules[s.module].first_index))
+        emit(mut m, Op { code: .Push, b: first })
+    } else {
+        value(mut m, ask, mut s, b.lower)?
+    }
+    value(mut m, ask, mut s, b.upper)?
+}
+
+/// Jumps when a condition is as `wanted`.
+priv fn condition<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, step: Step, wanted: bool) fails { Fault } {
+    let back = steps_back(s, step)
+    let at = step.a
+    while m.trees.node(at).kind == .Group { at = m.trees.node(at).a }
+    let node = m.trees.node(at)
+    if node.kind == .Binary && node.operator.compares() && is_direct(mut m, mut s, node.b) && m.trees.node(node.a).kind != .Binary {
+        let b = operand(mut m, ask, mut s, node.a)?
+        let c = operand(mut m, ask, mut s, node.b)?
+        let mixed = mixed_of(mut m, ask, mut s, node.a, node.b)
+        let x = packed(node.operator, mixed, m.modules[s.module].ignores_case)
+        if !s.leaves {
+            let y = (if wanted { 1 } else { 0 }) | (std.num.min(back, 30_000) << 1)
+            return emit(mut m, Op { code: .Compare, x, y: y.to_u16(), a: step.target, b, c })
+        }
+        emit(mut m, Op { code: .Binary, x, b, c })
+        return jump_on_stack(mut m, mut s, step, wanted, back)
+    }
+    let b = operand(mut m, ask, mut s, at)?
+    if s.leaves {
+        if b != STACK { emit(mut m, Op { code: .Push, b }) }
+        return jump_on_stack(mut m, mut s, step, wanted, back)
+    }
+    emit(mut m, Op { code: if wanted { .JumpIf } else { .JumpUnless }, a: step.target, b, c: back })
+}
+
+/// Jumps by the value on the stack, after what it took to find it is gone.
+priv fn jump_on_stack<A: Application>(mut m: Machine<A>, mut s: Scope, step: Step, wanted: bool, back: u32) {
+    emit(mut m, Op { code: .Test, b: STACK })
+    emit(mut m, Op { code: .Clean })
+    emit(mut m, Op { code: if wanted { .JumpIf } else { .JumpUnless }, a: step.target, b: STACK, c: back })
+    s.leaves = false
+}
+
+priv fn case<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, step: Step, slot: u32) fails { Fault } {
+    let ignores_case = m.modules[s.module].ignores_case
+    for i in 0..step.b {
+        let c = m.trees.cases[(step.a + i).to_u64()]
+        if c.is_range {
+            value(mut m, ask, mut s, c.a)?
+            value(mut m, ask, mut s, c.b)?
+            emit(mut m, Op { code: .CaseRange, x: packed(.Equal, .AsNumbers, ignores_case), a: step.target, b: slot })
+            continue
+        }
+        let other = operand(mut m, ask, mut s, c.a)?
+        emit(mut m, Op { code: .Case, x: packed(c.operator, .AsNumbers, ignores_case), a: step.target, b: slot, c: other })
+    }
+}
+
+priv fn print<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, step: Step) fails { Fault } {
+    for i in 0..step.b {
+        let item = m.trees.printed[(step.a + i).to_u64()]
+        if item.node != NONE { print_item(mut m, ask, mut s, item.node)? }
+        match item.after {
+            .Nothing => {}
+            .Column => { emit(mut m, Op { code: .PrintColumn }) }
+            .Line => { emit(mut m, Op { code: .PrintLine }) }
+        }
+    }
+    emit(mut m, Op { code: .PrintEnd })
+}
+
+priv fn print_item<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) fails { Fault } {
+    let node = m.trees.node(at)
+    let callee = node
+    if node.kind == .Call { callee = m.trees.node(node.a) }
+    if callee.kind == .Name {
+        let name = m.names.lower(Name { at: callee.a }).to_owned()
+        if name == "spc" || name == "tab" {
+            let b: u32 = 0
+            if node.kind == .Call && node.c > 0 && m.trees.written[node.b.to_u64()].node != NONE {
+                b = operand(mut m, ask, mut s, m.trees.written[node.b.to_u64()].node)?
+            } else {
+                b = constant_operand(mut m, .Long(14))
+            }
+            return emit(mut m, Op { code: .PrintSpace, x: if name == "tab" { 1 } else { 0 }, b })
+        }
+    }
+    let b = operand(mut m, ask, mut s, at)?
+    s.leaves = true
+    emit(mut m, Op { code: .PrintValue, b })
+}
+
+/// `a = b`, or `Set a = b` when `x` is 1.
+priv fn assign<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, step: Step, x: u8) fails { Fault } {
+    let node = m.trees.node(step.a)
+    if node.kind == .Name {
+        let name = Name { at: node.a }
+        let found = bind(mut m, mut s, name)?
+        if variable_of(mut m, ask, s, found)? is .Some(v) {
+            let form = m.heap.form(v.kind)
+            if form == .Constant { fail Fault.with(450, "A constant cannot be changed.") }
+            let from = m.trees.node(step.b)
+            if x == 0 && from.kind == .Binary && form != .New { return binary(mut m, ask, mut s, step.b, .Some(v))? }
+            let b = operand(mut m, ask, mut s, step.b)?
+            if x == 0 { make_first(mut m, mut s, v) }
+            return store_from(mut m, mut s, v, b, x)
+        }
+        if found is .Global | .Own {
+            value(mut m, ask, mut s, step.b)?
+            push_owner(mut m, s, found)
+            return put(mut m, ask, mut s, name, Arguments { first: 0, count: 0 }, "", x)?
+        }
+    }
+    let callee = if node.kind == .Call { m.trees.node(node.a) } else { node }
+    let list = if node.kind == .Call { Arguments { first: node.b, count: node.c } } else { Arguments { first: 0, count: 0 } }
+    if node.kind == .Call && callee.kind == .Name {
+        let name = Name { at: callee.a }
+        let found = bind(mut m, mut s, name)?
+        if found is .Global | .Own {
+            value(mut m, ask, mut s, step.b)?
+            push_owner(mut m, s, found)
+            return put(mut m, ask, mut s, name, list, "", x)?
+        }
+        if list.count > 0 && is_simple(m, list) && !calls_itself(m, s, found, list) {
+            if variable_of(mut m, ask, s, found)? is .Some(v) {
+                if m.heap.form(v.kind) != .Constant { return assign_item(mut m, ask, mut s, v, list, step.b, x)? }
+            }
+        }
+    }
+    if property_of(mut m, mut s, step.a)? is .Some(p) {
+        value(mut m, ask, mut s, step.b)?
+        s.leaves = true
+        let a = push_arguments(mut m, ask, mut s, .Some(p.name), p.arguments, "")?
+        return emit(mut m, Op { code: .PutProperty, x, a, b: p.module })
+    }
+    if callee.kind == .Member && through_prefix(mut m, mut s, callee.a, Name { at: callee.b })?.is_none() {
+        let base = kind_of(mut m, ask, mut s, callee.a, 50)
+        let form = m.heap.form(base)
+        if form == .Class || form == .New || base == OBJECT || !can_be_place(mut m, mut s, callee.a) || m.trees.node(callee.a).kind == .Me {
+            value(mut m, ask, mut s, step.b)?
+            value(mut m, ask, mut s, callee.a)?
+            return put(mut m, ask, mut s, Name { at: callee.b }, list, class_name(m, base), x)?
+        }
+    }
+    value(mut m, ask, mut s, step.b)?
+    write_target(mut m, ask, mut s, step.a)?
+    // In `names(1)(2) = 3`, the array can be a copy that only lives until the statement ends.
+    let is_loose = node.kind == .Call && callee.kind == .Call
+    emit(mut m, Op { code: .WritePlace, x, y: if is_loose { 1 } else { 0 } })
+}
+
+/// Gives a member of the object on the stack the value before it.
+priv fn put<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, name: Name, list: Arguments, declared: str, x: u8) fails { Fault } {
+    s.leaves = true
+    let a = push_arguments(mut m, ask, mut s, .Some(name), list, declared)?
+    emit(mut m, Op { code: .Put, x, a })
+}
+
+/// `a(1) = b` for a variable.
+priv fn assign_item<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, v: Variable, list: Arguments, from: u32, x: u8) fails { Fault } {
+    let is_simple_index = is_direct(mut m, mut s, m.trees.written[list.first.to_u64()].node) && list.count == 1
+    let b = STACK
+    if is_simple_index { b = operand(mut m, ask, mut s, from)? } else { value(mut m, ask, mut s, from)? }
+    if !is_small_kind(element_of(m.heap, v.kind)) { s.leaves = true }
+    make_first(mut m, mut s, v)
+    let c = STACK
+    if list.count == 1 {
+        c = operand(mut m, ask, mut s, m.trees.written[list.first.to_u64()].node)?
+    } else {
+        for i in 0..list.count { value(mut m, ask, mut s, m.trees.written[(list.first + i).to_u64()].node)? }
+    }
+    emit(mut m, Op { code: .LetIndex, x, y: list.count.to_u16(), a: v.operand, b, c })
+}

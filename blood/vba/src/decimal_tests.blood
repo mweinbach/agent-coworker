@@ -1,0 +1,68 @@
+namespace vba
+
+const LARGEST: str = "79228162514264337593543950335"
+
+priv fn read_decimal(text: str) -> Decimal fails { Fault } { Decimal.parse(text)? ?? Decimal.whole(-999) }
+
+priv fn number_of(r: Result<Decimal, Fault>) -> i32 { match r { .Ok(_) => 0, .Err(e) => e.number } }
+
+test "text becomes a Decimal and text again" {
+    let cases: Vec<(str, str)> = [
+        ("0", "0"), ("-0.0", "0"), ("1.10", "1.1"), ("-.5", "-0.5"), ("12.", "12"), ("1.5e3", "1500"), ("25E-4", "0.0025")
+        (LARGEST, LARGEST), ("0.00000000000000000000000000005", "0")
+        ("0.00000000000000000000000000015", "0.0000000000000000000000000002")
+        ("0.12345678901234567890123456785", "0.1234567890123456789012345678")
+        ("79228162514264337593543950334.5", "79228162514264337593543950334")
+        ("7.9228162514264337593543950336", "7.922816251426433759354395034")
+    ]
+    for c in cases { assert read_decimal(c.0)?.shown() == c.1 }
+    for bad in ["", ".", "-", "1a", "1e", "--1", "1.2.3", "é"] { assert Decimal.parse(bad)?.is_none() }
+    for large in ["79228162514264337593543950336", "1e29", "1e9999"] { assert number_of(try read_decimal(large)) == 6 }
+    assert read_decimal(std.text.repeat("0", 100_000))?.is_zero()
+    assert read_decimal("1.${std.text.repeat("0", 100_000)}")?.shown() == "1"
+}
+
+test "calculations with Decimals are exact" {
+    let plus: Vec<(str, str, str)> = [
+        ("0.1", "0.2", "0.3"), ("-5", "2.5", "-2.5"), ("2.5", "-2.5", "0")
+        ("9999999999999999999999999999", "0.0000000000000000000000000001", "9999999999999999999999999999")
+    ]
+    for c in plus { assert read_decimal(c.0)?.plus(read_decimal(c.1)?)?.shown() == c.2 }
+    let times: Vec<(str, str, str)> = [
+        ("-12345678901234", "98765432109876", "-1219326311370155158039986984")
+        ("0.0000000000000000001", "0.0000000001", "0"), (LARGEST, "0.1", "7922816251426433759354395033.5")
+    ]
+    for c in times { assert read_decimal(c.0)?.times(read_decimal(c.1)?)?.shown() == c.2 }
+    let over: Vec<(str, str, str)> = [
+        ("1", "3", "0.3333333333333333333333333333"), ("2", "3", "0.6666666666666666666666666667"), ("-1", "4", "-0.25"), ("1", LARGEST, "0")
+    ]
+    for c in over { assert read_decimal(c.0)?.over(read_decimal(c.1)?)?.shown() == c.2 }
+    let most = read_decimal(LARGEST)?
+    assert number_of(try most.plus(Decimal.whole(1))) == 6
+    assert number_of(try most.times(Decimal.whole(-2))) == 6
+    assert number_of(try most.over(read_decimal("0.1")?)) == 6
+    assert number_of(try Decimal.whole(1).over(Decimal.zero())) == 11
+}
+
+test "Decimals are rounded and compared" {
+    let cases: Vec<(str, u32, Rounding, str)> = [
+        ("2.5", 0, .Even, "2"), ("3.5", 0, .Even, "4"), ("2.5", 0, .Away, "3"), ("-2.1", 0, .Down, "-3"), ("-2.9", 0, .Zero, "-2")
+        ("1.2345", 3, .Even, "1.234")
+    ]
+    for c in cases { assert read_decimal(c.0)?.rounded(c.1, c.2).shown() == c.3 }
+    assert read_decimal("1.10")?.compare(read_decimal("1.1")?) == .Equal
+    assert read_decimal("-2")?.compare(read_decimal("-1.5")?) == .Less
+    assert read_decimal("-1")?.compare(Decimal.zero()) == .Less
+    assert read_decimal(LARGEST)?.compare(read_decimal("0.0000000000000000000000000001")?) == .Greater
+    assert read_decimal("-12.34565")?.to_currency()? == -123_456
+    assert read_decimal("9223372036854775807")?.to_whole()? == std.i64.MAX
+    assert read_decimal("-9223372036854775808")?.to_whole()? == std.i64.MIN
+    let large = read_decimal("9223372036854775808")?
+    assert (try large.to_whole()).is_err()
+    assert Decimal.from_double(0.1 + 0.2, 15)?.shown() == "0.3"
+    assert number_of(try Decimal.from_double(1e29, 15)) == 6
+    assert number_of(try Decimal.from_double(std.f64.NAN, 15)) == 6
+    assert read_decimal("0.1")?.to_double() == 0.1
+    assert currency_product(12_3456, -2_0000)? == -24_6912
+    assert (try currency_product(std.i64.MAX, 2_0000)).is_err()
+}

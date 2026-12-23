@@ -1,0 +1,374 @@
+/// A made-up application that uses every part of [[Application]]: a shop with two sheets of small numbers.
+namespace vba
+
+const SHOP: u32 = 1
+const SHEET: u32 = 2
+const SHEETS: u32 = 3
+/// Cells: `a` is the first one, counted from 0, and `b` how many there are.
+const CELLS: u32 = 4
+const PEN: u32 = 5
+const DIALOG: u32 = 6
+
+const SHEET_SIZE: u64 = 1_000_000
+
+/// Things have the number of the sheet and how often the file was opened in their `id`.
+struct Shop {
+    cells: Map<u64, Value>
+    active: u32
+    opened: u32
+    has_events: bool
+    is_inside: bool
+    published: u64
+    dropped: u64
+    forgotten: u64
+    rested: u64
+    dialogs: Vec<u32>
+}
+
+fn new_shop() -> Shop {
+    Shop { cells: Map.new(), active: 1, opened: 0, has_events: true, is_inside: false, published: 0, dropped: 0, forgotten: 0, rested: 0, dialogs: [] }
+}
+
+priv fn shop_id(shop: Shop, sheet: u32) -> u32 { shop.opened * 10 + sheet }
+
+priv fn cell_key(thing: Thing, at: u64) -> u64 { (thing.id % 10).to_u64() * SHEET_SIZE + thing.a + at }
+
+/// `B3` is the third cell of the second column. There are ten columns.
+priv fn cells_named(id: u32, text: str) -> Thing fails { Fault } {
+    let parts = text.split(":")
+    let first = cell_named(parts[0])?
+    let last = if parts.len() > 1 { cell_named(parts[1])? } else { first }
+    if last < first { fail Fault.application("The cells \"$text\" are the wrong way round.") }
+    Thing { kind: CELLS, id, a: first, b: last - first + 1 }
+}
+
+priv fn cell_named(text: str) -> u64 fails { Fault } {
+    if text.len() < 2 || text.byte(0) < 'A' || text.byte(0) > 'J' { fail Fault.application("There are no cells \"$text\".") }
+    let row = std.num.parse_u64(text[1..text.len()]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+    if row == 0 || row > SHEET_SIZE / 10 { fail Fault.application("There are no cells \"$text\".") }
+    (text.byte(0) - 'A').to_u64() * (SHEET_SIZE / 10) + row - 1
+}
+
+/// Tells the code of the sheet, and those who listen to the shop, that cells changed.
+priv fn tell_change(mut m: Machine<Shop>, ask: Request -> Reply, thing: Thing) fails { Fault } {
+    if !m.app.has_events { return }
+    let cells = m.heap.new_thing(thing)
+    if document_listener(m, "sheet${thing.id % 10}", "worksheet_change") is .Some(l) {
+        let args = Args.new([cells])
+        call_listener(mut m, ask, l, mut args)?
+    }
+    for l in listeners(mut m, ask, "change", { _id => true })? {
+        let args = Args.new([cells, .Bool(false)])
+        call_listener(mut m, ask, l, mut args)?
+        if to_bool(m.heap, args.values[1])? { note(mut m, "Somebody said no.") }
+    }
+}
+
+priv fn shop_member(mut m: Machine<Shop>, ask: Request -> Reply, name: str, mut args: Args) -> Value fails { Fault } {
+    match name {
+        "range" => { let v = args.bind(["name"])?[0]; m.heap.new_thing(cells_named(shop_id(m.app, m.app.active), to_str(m.heap, v)?)?) }
+        "sheets" => m.heap.new_thing(Thing { kind: SHEETS, id: shop_id(m.app, 0) })
+        "activesheet" => m.heap.new_thing(Thing { kind: SHEET, id: shop_id(m.app, m.app.active) })
+        "shop" | "application" => m.heap.new_thing(Thing { kind: SHOP })
+        "enableevents" => .Bool(m.app.has_events)
+        "nothinghere" => .Nothing
+        "reopen" => { m.app.opened += 1; .Empty }
+        "warn" => { let v = args.bind(["text"])?[0]; note(mut m, to_str(m.heap, v)?); .Empty }
+        "erase" => { fail refuse(mut m, "delete files") }
+        "wait" => {
+            let v = args.bind(["seconds"])?[0]
+            let _ignored = wait_for(mut m, ask, .Sleep(to_whole(m.heap, v)?.to_u64() * 1000))?
+            .Bool(true)
+        }
+        "run" => {
+            // Calls a Function of a module by its name.
+            let values = args.all()
+            let called = std.text.lower(to_str(m.heap, values[0])?)
+            let rest = Args.new([])
+            for i in 1..values.len() { rest.values.push(values[i]) }
+            let .Some(v) = call_module(mut m, ask, "module1", called, rest)? else { fail Fault.application("There is no macro \"$called\".") }
+            v
+        }
+        "total" => {
+            let sum = 0.0
+            for one in values_of(mut m, ask, args.bind(["of"])?[0])? { let v = plain(mut m, ask, one)?; sum += to_double(m.heap, v)? }
+            .Double(sum)
+        }
+        _ => { fail Fault.new(438) }
+    }
+}
+
+impl Application for Shop {
+    fn is_global(name: str) -> bool {
+        match name { "range" | "sheets" | "activesheet" | "shop" | "reopen" | "warn" | "erase" | "total" | "nothinghere" => true, _ => false }
+    }
+
+    fn application(m: Machine<Shop>) -> Thing { Thing { kind: SHOP } }
+
+    fn is_class(name: str) -> bool { match name { "range" | "sheet" | "pen" | "shop" | "textbox" => true, _ => false } }
+
+    fn constant(name: str) -> Option<i32> { if name == "shopred" { .Some(7) } else { .None } }
+
+    fn create(mut m: Machine<Shop>, ask: Request -> Reply, class: str) -> Option<Value> fails { Fault } {
+        if class == "pen" || class == "shop.pen" { .Some(m.heap.new_thing(Thing { kind: PEN, id: 1 })) } else { .None }
+    }
+
+    fn is_own(m: Machine<Shop>, module: str, name: str) -> bool { if module == "Dialog" { name == "caption" || name == "hide" } else { name == "range" || name == "name" } }
+
+    fn document(m: Machine<Shop>, module: str) -> Option<Thing> {
+        match module {
+            "Sheet1" => .Some(Thing { kind: SHEET, id: shop_id(m.app, 1) })
+            "Sheet2" => .Some(Thing { kind: SHEET, id: shop_id(m.app, 2) })
+            _ => .None
+        }
+    }
+
+    fn code_name(m: Machine<Shop>, thing: Thing) -> Option<str> { if thing.kind == SHEET { .Some("Sheet${thing.id % 10}") } else { .None } }
+
+    fn is_a(m: Machine<Shop>, thing: Thing, class: str) -> bool { std.text.lower(Shop.type_name(m, thing)) == class }
+
+    fn is_same(m: Machine<Shop>, a: Thing, b: Thing) -> bool { a.kind == b.kind && a.id == b.id && a.a == b.a }
+
+    fn type_name(m: Machine<Shop>, thing: Thing) -> str {
+        match thing.kind { SHOP => "Shop", SHEET => "Sheet", SHEETS => "Sheets", CELLS => "Range", PEN => "Pen", _ => "Dialog" }
+    }
+
+    fn get(mut m: Machine<Shop>, ask: Request -> Reply, thing: Thing, name: str, mut args: Args) -> Value fails { Fault } {
+        if thing.kind == SHOP { return shop_member(mut m, ask, name, mut args)? }
+        if thing.kind == PEN {
+            if name == "color" { return .Long(7) }
+            fail Fault.new(438)
+        }
+        if thing.kind == DIALOG {
+            match name {
+                "caption" => { return m.heap.text("Hello") }
+                "hide" => { m.app.dialogs.clear(); return .Empty }
+                "show" => {
+                    m.app.dialogs.push(thing.a.to_u32())
+                    let _ignored = call_own(mut m, ask, thing.a.to_u32(), "ok_click", Args.new([]))?
+                    return .Empty
+                }
+                _ => { fail Fault.new(438) }
+            }
+        }
+        if thing.id / 10 != m.app.opened { fail Fault.with(424, "The file of this object was opened again.") }
+        if thing.kind == SHEETS {
+            if name == "count" { return .Long(2) }
+            if name != "" && name != "item" { fail Fault.new(438) }
+            let given = args.bind(["index"])?[0]
+            if given is .Missing { return m.heap.new_thing(thing) }
+            let sheet = to_long(m.heap, plain(mut m, ask, given)?)?
+            if sheet < 1 || sheet > 2 { fail Fault.new(9) }
+            return m.heap.new_thing(Thing { kind: SHEET, id: shop_id(m.app, sheet.to_u32()) })
+        }
+        if thing.kind == SHEET {
+            match name {
+                "name" => { return m.heap.text("Sheet ${thing.id % 10}") }
+                "range" => { let v = args.bind(["name"])?[0]; return m.heap.new_thing(cells_named(thing.id, to_str(m.heap, v)?)?) }
+                "used" => { return m.heap.new_thing(Thing { kind: CELLS, id: thing.id, a: 0, b: 3 }) }
+                "activate" => { m.app.active = thing.id % 10; return .Empty }
+                _ => { fail Fault.new(438) }
+            }
+        }
+        match name {
+            "" | "value" | "item" => {
+                let given = args.bind(["index"])?[0]
+                if given is .Missing {
+                    if thing.b == 1 { return m.app.cells.lookup(cell_key(thing, 0)) ?? .Empty }
+                    let items: Vec<Value> = []
+                    if thing.b > 1000 { fail Fault.new(7) }
+                    for i in 0..thing.b { items.push(m.app.cells.lookup(cell_key(thing, i)) ?? .Empty) }
+                    return m.heap.new_table(thing.b, move items)?
+                }
+                let at = to_long(m.heap, plain(mut m, ask, given)?)?
+                if at < 1 { fail Fault.application("There are no cells before the first one.") }
+                m.heap.new_thing(Thing { kind: CELLS, id: thing.id, a: thing.a + at.to_u64() - 1, b: 1 })
+            }
+            "count" => .Long(thing.b.to_i32())
+            "clear" => {
+                charge_steps(mut m, ask, thing.b)?
+                for i in 0..std.num.min(thing.b, 1000) { let _ignored = m.app.cells.remove(cell_key(thing, i)) }
+                .Empty
+            }
+            _ => { fail Fault.new(438) }
+        }
+    }
+
+    fn put(mut m: Machine<Shop>, ask: Request -> Reply, thing: Thing, name: str, mut args: Args, value: Value) fails { Fault } {
+        if thing.kind == SHOP && name == "enableevents" { m.app.has_events = to_bool(m.heap, value)?; return }
+        if thing.kind != CELLS || (name != "" && name != "value") { fail Fault.new(438) }
+        if thing.id / 10 != m.app.opened { fail Fault.with(424, "The file of this object was opened again.") }
+        let v = plain(mut m, ask, value)?
+        let given = args.bind(["index"])?[0]
+        let first = if given is .Missing { 0 } else { to_long(m.heap, given)?.to_u64() - 1 }
+        // The application keeps numbers and not what is in the memory of the machine.
+        let kept: Value = .Double(to_double(m.heap, v)?)
+        let count = if given is .Missing { thing.b } else { 1 }
+        charge_steps(mut m, ask, count)?
+        for i in 0..std.num.min(count, 1000) { m.app.cells.insert(cell_key(thing, first + i), kept) }
+        tell_change(mut m, ask, thing)?
+    }
+
+    fn count(mut m: Machine<Shop>, thing: Thing) -> Option<u64> fails { Fault } { if thing.kind == CELLS { .Some(thing.b) } else { .None } }
+
+    fn item(mut m: Machine<Shop>, thing: Thing, at: u64) -> Value fails { Fault } {
+        m.heap.new_thing(Thing { kind: CELLS, id: thing.id, a: thing.a + at, b: 1 })
+    }
+
+    fn items(mut m: Machine<Shop>, ask: Request -> Reply, thing: Thing) -> Vec<Value> fails { Fault } {
+        if thing.kind != SHEETS { fail Fault.new(438) }
+        let out: Vec<Value> = []
+        for i in 1..3 { out.push(m.heap.new_thing(Thing { kind: SHEET, id: shop_id(m.app, i.to_u32()) })) }
+        out
+    }
+
+    fn evaluate(mut m: Machine<Shop>, ask: Request -> Reply, text: str) -> Value fails { Fault } {
+        m.heap.new_thing(cells_named(shop_id(m.app, m.app.active), text)?)
+    }
+
+    fn is_function(name: str) -> bool { name == "load" }
+
+    fn call(mut m: Machine<Shop>, ask: Request -> Reply, name: str, mut args: Args) -> Value fails { Fault } {
+        let form = args.bind(["form"])?[0]
+        if form is .Object(id) { if m.heap.object_kind(id) == .Instance { return .Empty } }
+        fail Fault.new(424)
+    }
+
+    fn financial(mut m: Machine<Shop>, ask: Request -> Reply, name: str, values: Vec<Value>) -> Value fails { Fault } {
+        if name != "SLN" { fail Fault.new(5) }
+        .Double((to_double(m.heap, values[0])? - to_double(m.heap, values[1])?) / to_double(m.heap, values[2])?)
+    }
+
+    fn do_events(mut m: Machine<Shop>, ask: Request -> Reply) fails { Fault } { m.app.rested += 1 }
+
+    fn new_form(mut m: Machine<Shop>, ask: Request -> Reply, module: str, object: u32, is_default: bool) -> Thing fails { Fault } {
+        Thing { kind: DIALOG, id: if is_default { 1 } else { 2 }, a: object.to_u64() }
+    }
+
+    fn set_inside(mut m: Machine<Shop>, is_inside: bool) -> bool { std.mem.replace(mut m.app.is_inside, is_inside) }
+
+    fn publish(mut m: Machine<Shop>, ask: Request -> Reply) fails { Fault } { m.app.published += 1 }
+
+    fn dropped(mut m: Machine<Shop>, thing: Thing) { m.app.dropped += 1 }
+
+    fn forget(mut m: Machine<Shop>, ask: Request -> Reply) fails { Fault } { m.app.forgotten += 1 }
+}
+
+const SHEET_CODE: str = "Private count As Long\nPublic Last As String\nPrivate Sub Worksheet_Change(ByVal Target As Range)\ncount = count + 1\nLast = Name & Target.Count\nIf Target.Value > 100 Then Target.Value = 100\nEnd Sub\nPublic Function Changes() As Long\nChanges = count\nEnd Function\nPublic Sub Fill()\nRange(\"A1\").Value = 5: Me.Range(\"A2\").Value = 6\nEnd Sub"
+const EAR_CODE: str = "Public WithEvents Source As Shop\nPublic Heard\nPrivate Sub Source_Change(ByVal Target As Range, Cancel As Boolean)\nHeard = Heard & \"!\"\nCancel = Target.Value = 13\nEnd Sub"
+const DIALOG_CODE: str = "Public Pressed\nPrivate Sub UserForm_Initialize()\nPressed = \"no\"\nEnd Sub\nPrivate Sub OK_Click()\nPressed = \"yes \" & Caption\nMe.Hide\nEnd Sub"
+
+fn shop_sources(code: str) -> Vec<Source> {
+    [
+        Source { name: "Module1", text: code.clone() }, Source { name: "Sheet1", kind: .Document, text: SHEET_CODE.clone() }
+        Source { name: "Sheet2", kind: .Document, text: "" }, Source { name: "Ear", kind: .Class, text: EAR_CODE.clone() }
+        Source { name: "Dialog", kind: .Form, text: DIALOG_CODE.clone(), is_predeclared: true }
+    ]
+}
+
+/// Runs a macro in the shop, and gives what it printed, with an error at the end.
+fn run_in_shop(mut m: Machine<Shop>, sources: Vec<Source>, name: str) -> str {
+    let heard = Heard.new([])
+    let result = try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, macros(sources), name)
+    if result is .Err(fault) { heard.lines.push(fault.shown()) }
+    std.text.join(heard.lines, "|")
+}
+
+fn new_shop_machine(sources: Vec<Source>) -> Machine<Shop> { new_machine(new_shop(), sources, "", ASSISTANT, 7) }
+
+fn shop_lines(lines: str) -> str {
+    let sources = shop_sources("Sub Test()\n$lines\nEnd Sub\nFunction Double_It(n): Double_It = n * 2: End Function")
+    let m = new_shop_machine(sources)
+    run_in_shop(mut m, sources, "Test")
+}
+
+test "macros use the objects of an application" {
+    let cases: Vec<(str, str)> = [
+        // Members, arguments, default members, and what is known everywhere.
+        ("Range(\"A1\").Value = 3: Range(\"A2\") = 4\nDebug.Print Range(\"A1\") + Range(\"A2\"); Range(\"A1:A2\").Count; Range(\"A1:A3\")(2); Range(\"A1:A3\").Item(1)", " 7  2  4  3 ")
+        ("Dim r As Range: Set r = Shop.Range(\"B1\"): r = 5: r.Value = r.Value + 1: Debug.Print r; ActiveSheet.Range(name:=\"B1\").Value", " 6  6 ")
+        ("Range(\"A1\") = 1: Range(\"A2\") = 2: v = Range(\"A1:A2\").Value: Debug.Print v(2, 1); UBound(v, 1); LBound(v, 2)", " 2  2  1 ")
+        ("Range(\"A2\") = 8: Debug.Print ActiveSheet.Used(2); Sheets(1).Used(2).Value; Sheets.Item(1).Name; Sheets.Count", " 8  8 Sheet 1 2 ")
+        ("With Range(\"A1\"): .Value = 9: Debug.Print .Value; .Count: End With", " 9  1 ")
+        ("Debug.Print Range(\"A1\").Foo", "Module1, line 2: \"foo\" does not work on this object here. (error 438)")
+        ("Range(\"Z9\") = 1", "Module1, line 2: There are no cells \"Z9\". (error 1004)")
+        ("On Error Resume Next: Range(\"Z9\") = 1: Debug.Print Err.Number; Err.Description: x = Sheets(5).Name: Debug.Print Err.Number", " 1004 There are no cells \"Z9\".| 9 ")
+        ("x = NothingHere.Value", "Module1, line 2: Object variable or With block variable not set. (error 91)")
+        // For Each, Is, TypeName, and TypeOf.
+        ("Shop.EnableEvents = False: Range(\"A1:A3\") = 2: For Each c In Range(\"A1:A3\"): s = s & c & \",\": c.Value = c * 2: Next: Debug.Print s; Range(\"A3\")", "2,2,2, 4 ")
+        ("For Each s In Sheets: Debug.Print s.Name;: Next", "Sheet 1Sheet 2")
+        ("For Each s In ActiveSheet: Next", "Module1, line 2: Object doesn't support this property or method. (error 438)")
+        ("Debug.Print Sheets(1) Is ActiveSheet; Sheets(2) Is ActiveSheet; Range(\"A1\") Is Range(\"A1\"); Range(\"A1\") Is Nothing", "TrueFalseTrueFalse")
+        ("Debug.Print TypeName(Range(\"A1\")); TypeName(Sheets); TypeName(Shop); TypeOf ActiveSheet Is Sheet; TypeOf ActiveSheet Is Range", "RangeSheetsShopTrueFalse")
+        ("Dim s As Sheet: Set s = Range(\"A1\")", "Module1, line 2: Type mismatch: this is not a sheet. (error 13)")
+        // Constants, new objects, brackets, functions.
+        ("Debug.Print ShopRed; New Pen Is Nothing; (New Pen).Color", " 7 False 7 ")
+        ("Dim p As New Pen: Debug.Print p.Color: CreateObject(\"Shop.Pen\")", " 7 |Module1, line 2: Macros cannot create objects of the class Shop.Pen here. (error 70)")
+        ("[A1] = 4: [A2].Value = [A1] + 1: Debug.Print [A2]; [A1:A2].Count; [A1]", " 5  2  4 ")
+        ("Debug.Print SLN(100, 10, 9); Shop.Run(\"Double_It\", 21); Total(Array(1, 2.5))", " 10  42  3.5 ")
+        ("DoEvents: Debug.Print Shop.Wait(5)", "True")
+        ("Shop.Erase", "Module1, line 2: Macros cannot delete files here. (error 70)")
+        // Objects of the application in other things.
+        ("Dim c As New Collection: c.Add Range(\"A1\"), \"x\": c(\"x\").Value = 3: Debug.Print c(1).Value; c(\"x\")", " 3  3 ")
+        ("Set d = CreateObject(\"Scripting.Dictionary\"): Set d(1) = ActiveSheet: Debug.Print d(1).Name; d(1).Used.Count", "Sheet 1 3 ")
+        ("Dim a(2): Set a(1) = Range(\"A1\"): a(1).Value = 8: Debug.Print a(1) * 2; VarType(a(1)); IsObject(a(1))", " 16  5 True")
+        ("n = 5: Range(\"A1\") = 1: Swap n, Range(\"A1\"): Debug.Print n; Range(\"A1\")\nEnd Sub\nSub Swap(a, b): t = a: a = b: b = t", " 1  1 ")
+        // Objects that are gone.
+        ("Set r = Range(\"A1\"): Reopen: On Error Resume Next: x = r.Value: Debug.Print Err.Number; Err.Description: Debug.Print Range(\"A1\").Count", " 424 The file of this object was opened again.| 1 ")
+    ]
+    let wrong: u64 = 0
+    for c in cases { wrong += same(shop_lines(c.0), c.1, c.0) }
+    assert wrong == 0
+}
+
+test "code of sheets and forms belongs to their objects" {
+    let cases: Vec<(str, str)> = [
+        ("Sheet1.Fill: Debug.Print Sheet1.Changes; Sheet1.Last; Sheets(1).Changes; Sheet1.Range(\"A2\"); Sheet1.Name", " 2 Sheet 11 2  6 Sheet 1")
+        ("Sheet1.Last = \"mine\": Debug.Print ActiveSheet.Last: Sheet1.Count = 1", "mine|Module1, line 2: \"count\" does not work on this object here. (error 438)")
+        ("Debug.Print Sheet1 Is Sheets(1); TypeName(Sheet1); Sheet2 Is ActiveSheet", "TrueSheetFalse")
+        // Events run while the statement does that changes something, and can change it again.
+        ("Range(\"A1\") = 500: Debug.Print Range(\"A1\"); Sheet1.Changes", " 100  2 ")
+        ("Shop.EnableEvents = False: Range(\"A1\") = 500: Debug.Print Range(\"A1\"); Sheet1.Changes", " 500  0 ")
+        ("Dim e As New Ear: Set e.Source = Shop: Range(\"A1\") = 1: Range(\"A2\") = 2: Set e.Source = Nothing: Range(\"A3\") = 3: Debug.Print e.Heard", "!!")
+        // Forms.
+        ("Load Dialog: Debug.Print Dialog.Pressed: Dialog.Show: Debug.Print Dialog.Pressed; Dialog.Caption", "no|yes HelloHello")
+        ("Dim d As New Dialog: d.Show: Debug.Print d.Pressed; Dialog.Pressed; TypeName(d)", "yes HellonoDialog")
+        ("Load 5", "Module1, line 2: Object required. (error 424)")
+    ]
+    let wrong: u64 = 0
+    for c in cases { wrong += same(shop_lines(c.0), c.1, c.0) }
+    assert wrong == 0
+}
+
+test "an event can say no, and events that start each other stop" {
+    let code = "Dim e As New Ear\nSub Test()\nSet e.Source = Shop\nRange(\"A1\") = 13: Warn \"Look here.\": Warn \"Look here.\"\nMsgBox \"Hello\": DoEvents\nOn Error Resume Next: Shop.Erase: Shop.Erase\nEnd Sub\nSub Again()\nDebug.Print e.Heard; Range(\"A1\")\nEnd Sub\nSub Halt()\nEnd\nEnd Sub"
+    let sources = shop_sources(code)
+    let m = new_shop_machine(sources)
+    assert run_in_shop(mut m, sources, "Test") == ""
+    assert std.text.join(m.notes, "|") == "Somebody said no.|Look here."
+    assert std.text.join(m.refused, "|") == "Macros cannot delete files here."
+    assert m.app.published == 1
+    assert m.app.rested == 1
+    assert m.app.dropped > 0
+    // Variables of modules stay between two macros, until one ends with End.
+    assert run_in_shop(mut m, sources, "Again") == "! 13 "
+    assert m.notes.is_empty()
+    assert m.app.forgotten == 0
+    assert run_in_shop(mut m, sources, "Halt") == ""
+    assert m.app.forgotten == 1
+    assert run_in_shop(mut m, sources, "Again") == " 13 "
+    let endless = shop_sources("Sub Test()\nRange(\"A1\") = 1\nEnd Sub")
+    endless[1].text = "Private Sub Worksheet_Change(ByVal Target As Range)\nTarget = Target + 1\nEnd Sub"
+    let other = new_shop_machine(endless)
+    let end = run_in_shop(mut other, endless, "Test")
+    assert end == "Sheet1, line 2: The events of this workbook start each other without an end. The code can prevent that with Application.EnableEvents = False."
+    endless[1].text = "Private Sub Worksheet_Change()\nEnd Sub"
+    let odd = new_shop_machine(endless)
+    assert run_in_shop(mut odd, endless, "Test") == "Module1, line 2: \"Worksheet_Change\" has other arguments than its event gives it. (error 450)"
+}
+
+test "work of the application counts for the limits" {
+    assert shop_lines("Do: Range(\"A1:J100000\").Clear: Loop") == "Module1, line 2: The macro takes too many steps. It may never end."
+    assert shop_lines("Shop.EnableEvents = False: Do: Range(\"A1:J100000\") = 1: Loop") == "Module1, line 2: The macro takes too many steps. It may never end."
+    assert shop_lines("For Each c In Range(\"A1:J100000\"): n = n + 1: If n = 5 Then Exit For\nNext: Debug.Print n; c Is Range(\"A5\")") == " 5 True"
+}

@@ -1,0 +1,281 @@
+/// Dates as VBA counts them: days since December 30, 1899, with the time as a fraction.
+namespace vba
+
+const FIRST_DATE: f64 = -657_434.0
+const LAST_DATE: f64 = 2_958_466.0
+const DAY_SECONDS: f64 = 86_400.0
+/// December 30, 1899 in days since January 1, 1970.
+const EPOCH: i64 = -25_569
+
+priv fn month_name(month: i64) -> str {
+    match month {
+        1 => "January"
+        2 => "February"
+        3 => "March"
+        4 => "April"
+        5 => "May"
+        6 => "June"
+        7 => "July"
+        8 => "August"
+        9 => "September"
+        10 => "October"
+        11 => "November"
+        _ => "December"
+    }
+}
+
+/// Zero is Sunday.
+priv fn day_name(day: i64) -> str {
+    match day {
+        0 => "Sunday"
+        1 => "Monday"
+        2 => "Tuesday"
+        3 => "Wednesday"
+        4 => "Thursday"
+        5 => "Friday"
+        _ => "Saturday"
+    }
+}
+
+/// A date and time in its parts.
+@derive(Copy, Eq, Show)
+pub struct DateParts {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    /// Zero is Sunday.
+    pub weekday: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+}
+
+priv fn div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+priv fn mod_floor(a: i64, b: i64) -> i64 { a - div_floor(a, b) * b }
+
+/// Days since January 1, 1970.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = div_floor(y, 400)
+    let year_of_era = y - era * 400
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year - 719_468
+}
+
+/// The year, the month, and the day of a number of days since January 1, 1970.
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = div_floor(z, 146_097)
+    let day_of_era = z - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let mp = (5 * day_of_year + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = year_of_era + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month, day_of_year - (153 * mp + 2) / 5 + 1)
+}
+
+priv fn is_date(serial: f64) -> bool { serial >= FIRST_DATE && serial < LAST_DATE }
+
+pub fn date_parts(date: f64) -> DateParts {
+    let serial = if is_date(date) { date } else { 0.0 }
+    // Before the first day, the fraction still counts forward.
+    let day = std.f64.trunc(serial).to_i64()
+    let seconds = std.f64.round(std.f64.abs(std.f64.fract(serial)) * DAY_SECONDS).to_i64()
+    if seconds >= 86_400 {
+        seconds -= 86_400
+        day += if serial < 0.0 { -1 } else { 1 }
+    }
+    let (year, month, date_day) = civil_from_days(day + EPOCH)
+    DateParts {
+        year, month, day: date_day, weekday: mod_floor(day - 1, 7), hour: seconds / 3600, minute: seconds / 60 % 60, second: seconds % 60
+    }
+}
+
+/// A date from numbers that may run over, such as month 13.
+pub fn date_from_parts(year: i64, month: i64, day: i64) -> Option<f64> {
+    if !is_near(year) || !is_near(month) || !is_near(day) { return .None }
+    let full = if year >= 0 && year <= 29 { year + 2000 } else if year >= 30 && year <= 99 { year + 1900 } else { year }
+    let months = full * 12 + month - 1
+    let first = days_from_civil(div_floor(months, 12), mod_floor(months, 12) + 1, 1) - EPOCH
+    let serial = (first + day - 1).to_f64()
+    if is_date(serial) { .Some(serial) } else { .None }
+}
+
+priv fn is_near(v: i64) -> bool { v > -1_000_000 && v < 1_000_000 }
+
+/// Puts a time next to a day, whose sign decides which way the fraction goes.
+priv fn with_time(day: f64, seconds: f64) -> f64 {
+    let time = seconds / DAY_SECONDS
+    if day < 0.0 { day - time } else { day + time }
+}
+
+/// Adds months and keeps the day, or takes the last day of a shorter month.
+priv fn add_months(serial: f64, months: i64) -> Option<f64> {
+    if months > 1_000_000 || months < -1_000_000 { return .None }
+    let p = date_parts(serial)
+    let all = p.year * 12 + p.month - 1 + months
+    let year = div_floor(all, 12)
+    let month = mod_floor(all, 12) + 1
+    if year < 100 || year > 9999 { return .None }
+    let .Some(end) = date_from_parts(year, month + 1, 0) else { return .None }
+    let .Some(day) = date_from_parts(year, month, std.num.min(p.day, date_parts(end).day)) else { return .None }
+    .Some(with_time(day, std.f64.abs(std.f64.fract(serial)) * DAY_SECONDS))
+}
+
+priv fn time_text(p: DateParts) -> str {
+    let half = if p.hour < 12 { "AM" } else { "PM" }
+    "${(p.hour + 11) % 12 + 1}:${padded(p.minute, 2)}:${padded(p.second, 2)} $half"
+}
+
+/// A date as text, the way a computer set to English (United States) writes it.
+pub fn date_text(serial: f64) -> str {
+    let p = date_parts(serial)
+    if std.f64.trunc(serial) == 0.0 { return time_text(p) }
+    let date = "${p.month}/${p.day}/${p.year}"
+    if p.hour == 0 && p.minute == 0 && p.second == 0 { date } else { "$date ${time_text(p)}" }
+}
+
+/// Reads a date, a time, or both. The month comes first unless that is impossible. A date without a year is in `this_year`.
+priv fn parse_date(raw: str, this_year: i64) -> Option<f64> {
+    let text = raw.trim()
+    if text.len() > 60 { return .None }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != ':' && c != '.' && c != ' ' && c != ',' && c != '/' && c != '-' { return .None }
+    }
+    let time: Option<f64> = .None
+    let half: Option<bool> = .None
+    let parts: Vec<str> = []
+    let plain = std.text.ascii_lower_str(text).replace(",", " ").replace("/", " ").replace("-", " ")
+    for word in std.text.split(plain, " ") {
+        if word.is_empty() { continue }
+        let has_half = word.ends_with("am") || word.ends_with("pm")
+        let clock = if has_half { word[0..word.len() - 2].clone() } else { word.clone() }
+        let is_half = has_half && (clock.is_empty() || is_digit(clock.byte(0)))
+        if is_half {
+            half = .Some(word.ends_with("pm"))
+            if clock.is_empty() {
+                // The hour can stand alone, as in `4 PM`.
+                if time.is_none() {
+                    let hour = parts.pop() catch { NotFound { .. } => { return .None } }
+                    let .Some(read) = parse_time(hour) else { return .None }
+                    time = .Some(read)
+                }
+                continue
+            }
+        }
+        if clock.contains(":") || (has_half && half.is_some()) {
+            let .Some(read) = parse_time(clock) else { return .None }
+            if time.is_some() { return .None }
+            time = .Some(read)
+        } else if !is_day_name(word) {
+            // The name of a day adds nothing.
+            parts.push(word.clone())
+        }
+    }
+    if half is .Some(is_afternoon) {
+        let .Some(seconds) = time else { return .None }
+        let hour = std.f64.floor(seconds / 3600.0)
+        if hour < 1.0 || hour >= 13.0 { return .None }
+        let full = (if hour == 12.0 { 0.0 } else { hour }) + (if is_afternoon { 12.0 } else { 0.0 })
+        time = .Some(seconds + 3600.0 * (full - hour))
+    }
+    if parts.is_empty() {
+        return match time { .Some(seconds) => .Some(seconds / DAY_SECONDS), .None => .None }
+    }
+    match parse_day(parts, this_year) { .Some(day) => .Some(with_time(day, time ?? 0.0)), .None => .None }
+}
+
+priv fn is_day_name(word: str) -> bool {
+    for day in 0i64..7 {
+        let name = std.text.ascii_lower_str(day_name(day))
+        if word == name || word == name[0..3] { return true }
+    }
+    false
+}
+
+priv fn parse_time(text: str) -> Option<f64> {
+    let seconds: f64 = 0.0
+    let unit: f64 = 3600.0
+    let parts = std.text.split(text, ":")
+    if parts.len() > 3 { return .None }
+    for i in 0..parts.len() {
+        let .Some(v) = parse_double(parts[i]) else { return .None }
+        if v < 0.0 || v >= (if i == 0 { 24.0 } else { 60.0 }) { return .None }
+        seconds += v * unit
+        unit = unit / 60.0
+    }
+    .Some(seconds)
+}
+
+/// The number of a month that a word starts to spell with at least three letters, or 0.
+priv fn month_of(word: str) -> i64 {
+    let end = word.len()
+    while end > 0 && word.byte(end - 1) == '.' { end -= 1 }
+    if end < 3 { return 0 }
+    for month in 1i64..13 {
+        if std.text.ascii_lower_str(month_name(month)).starts_with(word[0..end]) { return month }
+    }
+    0
+}
+
+/// A whole number of up to four digits, or -1.
+priv fn day_number(word: str) -> i64 {
+    if word.len() > 4 { return -1 }
+    std.num.parse_i64(word) ?? -1
+}
+
+priv fn parse_day(parts: Vec<str>, this_year: i64) -> Option<f64> {
+    let year = this_year
+    let month: i64 = 0
+    let day: i64 = 1
+    if parts.len() == 3 {
+        let first = month_of(parts[0])
+        let second = month_of(parts[1])
+        if first > 0 && second == 0 {
+            year = day_number(parts[2])
+            month = first
+            day = day_number(parts[1])
+        } else if first == 0 && second > 0 {
+            let has_year_first = parts[0].len() == 4
+            month = second
+            year = if has_year_first { day_number(parts[0]) } else { day_number(parts[2]) }
+            day = if has_year_first { day_number(parts[2]) } else { day_number(parts[0]) }
+        } else if parts[0].len() == 4 {
+            year = day_number(parts[0])
+            month = day_number(parts[1])
+            day = day_number(parts[2])
+        } else {
+            let a = day_number(parts[0])
+            let b = day_number(parts[1])
+            year = day_number(parts[2])
+            month = if a > 12 { b } else { a }
+            day = if a > 12 { a } else { b }
+        }
+    } else if parts.len() == 2 {
+        let first = month_of(parts[0])
+        let second = month_of(parts[1])
+        if first > 0 && second == 0 {
+            month = first
+            let number = day_number(parts[1])
+            if number > 31 { year = number } else { day = number }
+        } else if first == 0 && second > 0 {
+            month = second
+            day = day_number(parts[0])
+        } else {
+            month = day_number(parts[0])
+            let number = day_number(parts[1])
+            if number > 31 { year = number } else { day = number }
+        }
+    } else {
+        return .None
+    }
+    if year < 0 || month < 1 || month > 12 || day < 1 { return .None }
+    let .Some(serial) = date_from_parts(year, month, day) else { return .None }
+    if date_parts(serial).month == month { .Some(serial) } else { .None }
+}

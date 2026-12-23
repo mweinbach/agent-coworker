@@ -1,0 +1,363 @@
+/// The RegExp of VBScript. Its patterns are translated for a matcher that takes about the same time for every pattern, so a bad
+/// one cannot hang the macro. That matcher cannot look back or ahead.
+namespace vba
+
+/// How large a pattern may get when all that it repeats is written out.
+const MAX_PATTERN_SIZE: u64 = 50_000
+/// Steps of the matcher for one search: letters of the text times the size of the pattern.
+const MAX_SEARCH: u64 = 1 << 30
+/// Steps of the matcher for each step that is counted.
+const MATCHER_STEPS: u64 = 16
+
+/// The number that VBScript gives for a mistake in a pattern.
+priv fn problem(text: str) -> Fault { Fault.with(5017, text) }
+
+priv fn new_pattern(mut h: Heap) -> Value {
+    let object = empty_object(.Pattern, NONE)
+    object.pattern.push(Pattern { text: "", finds_all: false, ignores_case: false, has_lines: false, ready: .None, size: 0 })
+    .Object(add_object(mut h, move object))
+}
+
+priv fn put_pattern_member(mut h: Heap, id: u32, name: str, v: Value) fails { Fault } {
+    let at = id.to_u64()
+    match name {
+        "pattern" => {
+            let text = to_str(h, v)?
+            h.check(text.len())?
+            charge_object(mut h, id, text.len().to_i64() - h.objects[at].value.pattern[0].text.len().to_i64())
+            h.objects[at].value.pattern[0].text = text
+        }
+        "global" => { h.objects[at].value.pattern[0].finds_all = to_bool(h, v)? }
+        "ignorecase" => { h.objects[at].value.pattern[0].ignores_case = to_bool(h, v)? }
+        "multiline" => { h.objects[at].value.pattern[0].has_lines = to_bool(h, v)? }
+        _ => { fail Fault.new(438) }
+    }
+    if name != "global" { h.objects[at].value.pattern[0].ready = .None }
+}
+
+/// Makes the matcher for a pattern, with the size of the pattern.
+priv fn new_matcher(p: Pattern) -> (regex.Pike, u64) fails { Fault } {
+    let t = translate(p.text)?
+    let start = if p.ignores_case && p.has_lines { "(?im)" } else if p.ignores_case { "(?i)" } else if p.has_lines { "(?m)" } else { "" }
+    let parsed = try regex.parse_runtime("$start${t.text}")
+    let .Ok(tree) = parsed else { fail problem("The pattern of the RegExp is wrong.") }
+    let made = try regex.pike_from_parsed(tree)
+    let .Ok(matcher) = made else { fail problem("The pattern of the RegExp is too large.") }
+    (matcher, t.size)
+}
+
+priv fn pattern_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
+    let at = id.to_u64()
+    match name {
+        "pattern" => { return m.heap.text(m.heap.objects[at].value.pattern[0].text.clone()) }
+        "global" => { return .Bool(m.heap.objects[at].value.pattern[0].finds_all) }
+        "ignorecase" => { return .Bool(m.heap.objects[at].value.pattern[0].ignores_case) }
+        "multiline" => { return .Bool(m.heap.objects[at].value.pattern[0].has_lines) }
+        "test" | "execute" | "replace" => {}
+        _ => { fail Fault.new(438) }
+    }
+    let given = if name == "replace" { args.bind(["sourcestring", "replacevar"])? } else { args.bind(["sourcestring"])? }
+    let source = to_text(mut m.heap, plain(mut m, ask, given[0])?)?
+    let new = if name == "replace" { to_str(m.heap, plain(mut m, ask, given[1])?)? } else { "" }
+    let finds_all = m.heap.objects[at].value.pattern[0].finds_all
+    let size = m.heap.objects[at].value.pattern[0].size
+    let ready = std.mem.take(mut m.heap.objects[at].value.pattern[0].ready)
+    if ready is .None {
+        let made = new_matcher(m.heap.objects[at].value.pattern[0])?
+        size = made.1
+        ready = .Some(made.0)
+        m.heap.objects[at].value.pattern[0].size = size
+        charge_steps(mut m, ask, size)?
+    }
+    let .Some(matcher) = ready else { fail Fault.new(51) }
+    let result = try search_text(mut m, ask, matcher, source, new, SearchKind { gives: if name == "test" { .Whether } else if name == "replace" { .Text } else { .Matches }, finds_all, size })
+    m.heap.objects[at].value.pattern[0].ready = .Some(matcher)
+    result?
+}
+
+@derive(Copy, Eq)
+priv enum SearchResult { Whether, Text, Matches }
+
+@derive(Copy)
+priv struct SearchKind { gives: SearchResult, finds_all: bool, size: u64 }
+
+/// Goes through the places where a pattern fits.
+priv fn search_text<A: Application>(mut m: Machine<A>, ask: Request -> Reply, matcher: regex.Pike, source: TextId, new: str, kind: SearchKind) -> Value fails { Fault } {
+    let length = source.len.to_u64()
+    if (length + 1) * kind.size > MAX_SEARCH { fail problem("The text is too long for the pattern of the RegExp.") }
+    let steps = 1 + (length + 1) * kind.size / MATCHER_STEPS
+    charge_steps(mut m, ask, steps)?
+    let work = matcher.work()
+    let out = ""
+    let items: Vec<Value> = [.LongLong(3)]
+    let copied: u64 = 0
+    let from: u64 = 0
+    let last = std.u64.MAX
+    // Places are counted in letters, going on from the last one.
+    let bytes: u64 = 0
+    let letters: u64 = 0
+    while from <= length {
+        let .Some(found) = regex.captures_bytes(matcher, mut work, m.heap.str_of(source), from) else { break }
+        let .Some(whole) = found.group(0) else { break }
+        if whole.0 == whole.1 && whole.1 == last {
+            // Nothing right after the last place is not another place.
+            if from >= length { break }
+            from += std.text.scalar_len(m.heap.str_of(source).byte(from))
+            last = std.u64.MAX
+            continue
+        }
+        if kind.gives == .Whether { return .Bool(true) }
+        // How far it had to look for that is not known, so it counts as if it were all when the text and pattern are large.
+        charge_steps(mut m, ask, if steps < 1_024 { 1 + (whole.1 - from) / MATCHER_STEPS } else { 256 })?
+        // One search can take long enough to look at the clock.
+        if steps > 100_000 { check(mut m, ask)? }
+        if kind.gives == .Text {
+            m.heap.check(out.len() * 2 + whole.0 - copied + new.len())?
+            out.push(m.heap.str_of(source)[copied..whole.0])
+            let more = insert_found(mut out, found, m.heap.str_of(source), new, MAX_MEMORY)
+            m.heap.check(out.len())?
+            if !more { fail out_of_memory() }
+            copied = whole.1
+        } else {
+            m.heap.check((found.len() + 3) * VALUE_BYTES * 2)?
+            letters += std.text.char_count(m.heap.str_of(source)[bytes..whole.0])
+            bytes = whole.0
+            items[0] = .LongLong((found.len() + 2).to_i64())
+            push_found(mut m.heap, mut items, source, whole)
+            items.push(.count(letters))
+            items.push(.count(std.text.char_count(m.heap.str_of(source)[whole.0..whole.1])))
+            for i in 1..found.len() {
+                if found.group(i) is .Some(part) { push_found(mut m.heap, mut items, source, part) } else { items.push(.Empty) }
+            }
+            m.heap.check(items.len() * VALUE_BYTES)?
+        }
+        if !kind.finds_all { break }
+        last = whole.1
+        from = whole.1
+    }
+    if kind.gives == .Whether { return .Bool(false) }
+    if kind.gives == .Text {
+        m.heap.check(out.len() * 2 + length - copied)?
+        out.push(m.heap.str_of(source)[copied..length])
+        return m.heap.text(move out)
+    }
+    let object = empty_object(.Matches, NONE)
+    object.charge += items.len() * VALUE_BYTES
+    object.items = items
+    .Object(add_object(mut m.heap, move object))
+}
+
+priv fn push_found(mut h: Heap, mut items: Vec<Value>, source: TextId, part: (u64, u64)) {
+    // A text that is a start of another one shares its memory.
+    if part.0 == 0 { items.push(.Text(TextId { at: source.at, len: part.1.to_u32() })) } else {
+        items.push(h.text(h.str_of(source)[part.0..part.1].clone()))
+    }
+}
+
+/// How many places a MatchCollection has. Its first item says how many values each of them has.
+priv fn count_matches(h: Heap, id: u32) -> u64 { (h.objects[id.to_u64()].value.items.len() - 1) / match_width(h, id) }
+
+priv fn match_width(h: Heap, id: u32) -> u64 { if h.objects[id.to_u64()].value.items[0] is .LongLong(n) { n.to_u64() } else { 1 } }
+
+priv fn new_match(mut h: Heap, id: u32, at: u64) -> Value fails { Fault } {
+    let width = match_width(h, id)
+    let object = empty_object(.Match, NONE)
+    object.charge += width * VALUE_BYTES
+    h.check(object.charge)?
+    object.items = h.objects[id.to_u64()].value.items.slice(1 + at * width, 1 + (at + 1) * width)
+    .Object(add_object(mut h, move object))
+}
+
+/// Adds the new text, with what was found in the places of `$$1`, `$$&`, and the like. Says whether it stayed below a size.
+priv fn insert_found(mut out: str, found: regex.Captures, text: str, new: str, most: u64) -> bool {
+    let whole = found.group(0) ?? (0, 0)
+    let from: u64 = 0
+    for at in 0..new.len() {
+        if at < from || new.byte(at) != '$' { continue }
+        out.push(new[from..at])
+        from = at + 1
+        if out.len() > most { return false }
+        let digits: u64 = 0
+        while digits < 2 && from + digits < new.len() && new.byte(from + digits) >= '0' && new.byte(from + digits) <= '9' { digits += 1 }
+        // Two digits only count when there are so many parentheses.
+        let number: u64 = 0
+        while digits > 0 {
+            number = std.num.parse_u64(new[from..from + digits]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            if number >= 1 && number < found.len() { break }
+            digits -= 1
+        }
+        if digits > 0 {
+            if found.group(number) is .Some(part) { out.push(text[part.0..part.1]) }
+            from += digits
+            continue
+        }
+        let sign: u8 = if from < new.len() { new.byte(from) } else { 0 }
+        if sign == '$' { out.push_byte('$') } else if sign == '&' { out.push(text[whole.0..whole.1]) } else if sign == '`' { out.push(text[0..whole.0]) } else if sign == '\'' {
+            out.push(text[whole.1..text.len()])
+        } else {
+            out.push_byte('$')
+            continue
+        }
+        from += 1
+    }
+    out.push(new[from..new.len()])
+    out.len() <= most
+}
+
+const DIGIT: str = "0-9"
+const WORD: str = "0-9A-Za-z_"
+const SPACE: str = "\\ \\t\\n\\r\\x0B\\x0C\\xA0\\x{FEFF}"
+
+/// A pattern as the matcher reads it, and about how large it is.
+priv struct Translated {
+    text: str
+    size: u64
+    /// The size of what came last, which a number of times repeats.
+    last: u64
+    /// The sizes before the parentheses that are open.
+    outer: Vec<u64>
+}
+
+/// Writes a pattern of VBScript as the matcher reads it.
+priv fn translate(pattern: str) -> Translated fails { Fault } {
+    let t = Translated { text: "", size: 1, last: 0, outer: [] }
+    let at: u64 = 0
+    let in_set = false
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        let next = at + std.text.scalar_len(c)
+        if c == '\\' {
+            at = translate_escape(mut t, pattern, next, in_set)?
+            continue
+        }
+        at = next
+        if in_set {
+            // These mean something to the matcher that they do not mean to VBScript.
+            if c == '[' || c == '&' || c == '~' || (c == '-' && next < pattern.len() && pattern.byte(next) == '-') { t.text.push_byte('\\') }
+            if c == ']' {
+                in_set = false
+                t.add(1)
+            }
+            t.text.push(pattern[next - std.text.scalar_len(c)..next])
+            continue
+        }
+        if c == '[' {
+            let is_not = at < pattern.len() && pattern.byte(at) == '^'
+            if is_not { at += 1 }
+            if at < pattern.len() && pattern.byte(at) == ']' {
+                // A set without letters fits nothing, and its opposite everything.
+                t.text.push(if is_not { "[\\s\\S]" } else { "[^\\s\\S]" })
+                t.add(1)
+                at += 1
+                continue
+            }
+            in_set = true
+            t.text.push(if is_not { "[^" } else { "[" })
+        } else if c == '(' {
+            if at < pattern.len() && pattern.byte(at) == '?' {
+                if at + 1 >= pattern.len() || pattern.byte(at + 1) != ':' {
+                    fail problem("Patterns that look ahead or behind, such as (?=...) and (?!...), do not work here.")
+                }
+                at += 2
+                t.text.push("(?:")
+            } else { t.text.push_byte('(') }
+            t.outer.push(t.size)
+            t.size = 1
+        } else if c == ')' {
+            let inside = t.size
+            t.size = t.outer.pop() catch { NotFound { .. } => { fail problem("The pattern of the RegExp is wrong.") } }
+            t.text.push_byte(')')
+            t.add(inside)
+        } else if c == '{' {
+            let count = read_count(pattern, at)
+            if count.0 == 0 {
+                t.text.push("\\{")
+                t.add(1)
+                continue
+            }
+            t.text.push(pattern[at - 1..count.0])
+            at = count.0
+            t.size += t.last * (if count.1 > 1 { count.1 - 1 } else { 0 })
+            t.last = t.last * (if count.1 > 1 { count.1 } else { 1 })
+            if t.size > MAX_PATTERN_SIZE { fail problem("The pattern of the RegExp is too large.") }
+        } else {
+            if c == '&' || c == '~' || c == '#' { t.text.push_byte('\\') }
+            t.text.push(pattern[next - std.text.scalar_len(c)..next])
+            if c != '*' && c != '+' && c != '?' { t.add(1) }
+        }
+        if t.size > MAX_PATTERN_SIZE { fail problem("The pattern of the RegExp is too large.") }
+    }
+    if in_set { fail problem("A [ in the pattern of the RegExp has no ].") }
+    t
+}
+
+priv fn Translated.add(mut t: Translated, size: u64) {
+    t.size += size
+    t.last = size
+}
+
+/// Reads a number of times such as `2,3}`. Gives where it ends, or 0 when it is none, and the largest number in it.
+priv fn read_count(pattern: str, from: u64) -> (u64, u64) {
+    let numbers: Vec<u64> = [0]
+    let digits: u64 = 0
+    let at = from
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        if c >= '0' && c <= '9' {
+            digits += 1
+            let last = numbers.len() - 1
+            if numbers[last] <= MAX_PATTERN_SIZE { numbers[last] = numbers[last] * 10 + (c - '0').to_u64() }
+        } else if c == ',' && numbers.len() == 1 && digits > 0 {
+            numbers.push(0)
+            digits = 0
+        } else if c == '}' && (digits > 0 || numbers.len() == 2) {
+            return (at + 1, std.num.max(numbers[0], numbers[numbers.len() - 1]))
+        } else { return (0, 0) }
+        at += 1
+    }
+    (0, 0)
+}
+
+/// Translates what comes after a backslash, and gives where it ends.
+priv fn translate_escape(mut t: Translated, pattern: str, at: u64, in_set: bool) -> u64 fails { Fault } {
+    if at >= pattern.len() { fail problem("The pattern of the RegExp ends with a backslash.") }
+    let c = pattern.byte(at)
+    let next = at + std.text.scalar_len(c)
+    let set = if c == 'd' || c == 'D' { DIGIT } else if c == 'w' || c == 'W' { WORD } else if c == 's' || c == 'S' { SPACE } else { "" }
+    if !in_set && c != 'b' && c != 'B' { t.add(1) }
+    if !set.is_empty() {
+        // The opposite is a set of its own, also inside another one.
+        if c < 'a' { t.text.push("[^") } else if !in_set { t.text.push("[") }
+        t.text.push(set)
+        if c < 'a' || !in_set { t.text.push("]") }
+        return next
+    }
+    let width: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else { 0 }
+    if width > 0 && next + width <= pattern.len() {
+        let all_digits = true
+        for i in next..next + width { if !is_hex_digit(pattern.byte(i)) { all_digits = false } }
+        if all_digits {
+            let digits = pattern[next..next + width].clone()
+            // Half of a letter that needs two of these codes cannot be found.
+            if width == 4 && (pattern.byte(next) == 'd' || pattern.byte(next) == 'D') && pattern.byte(next + 1) > '7' { digits = "FFFF" }
+            t.text.push("\\x{$digits}")
+            return next + width
+        }
+    }
+    if c == 'b' { t.text.push(if in_set { "\\x08" } else { "(?-u:\\b)" }) } else if c == 'B' && !in_set { t.text.push("(?-u:\\B)") } else if c == 't' || c == 'n' || c == 'r' || c == 'f' || c == 'v' {
+        t.text.push_byte('\\')
+        t.text.push_byte(c)
+    } else if c >= '1' && c <= '9' && !in_set {
+        fail problem("Patterns that use what they found before, such as \\1, do not work here.")
+    } else if c == '0' { t.text.push("\\x00") } else if c == 'c' && next < pattern.len() && is_letter(pattern.byte(next)) {
+        t.text.push("\\x${std.text.fmt_hex_u64_upper((pattern.byte(next) & 0x1F).to_u64(), 2)}")
+        return next + 1
+    } else {
+        // Signs keep their backslash, and letters lose it.
+        if c < 128 && !is_letter(c) && !(c >= '0' && c <= '9') && c != '_' && c != ' ' && c != '\n' && c != '/' && c != '"' && c != '\'' && c != '\t' && c != '\r' { t.text.push_byte('\\') }
+        t.text.push(pattern[at..next])
+    }
+    next
+}
+
+priv fn is_hex_digit(b: u8) -> bool { (b >= '0' && b <= '9') || ((b | 32) >= 'a' && (b | 32) <= 'f') }

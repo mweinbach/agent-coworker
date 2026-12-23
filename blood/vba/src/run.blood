@@ -1,0 +1,704 @@
+/// Runs the steps of the machine.
+namespace vba
+
+/// Unfinished GoSubs of a procedure.
+const MAX_GOSUBS: u64 = 10_000
+
+/// Goes on from a step until the procedure with the number `floor` ends. After an error, `ip` is behind the step that failed.
+priv fn execute<A: Application>(mut m: Machine<A>, ask: Request -> Reply, floor: u64, mut ip: u32) fails { Fault } {
+    let base = m.frames[m.frames.len() - 1].base.to_u64()
+    while true {
+        let op = m.ops[ip.to_u64()]
+        ip += 1
+        match op.code {
+            .Push => { let v = load(mut m, base, op.b)?; m.stack.push(v) }
+            .Binary => {
+                let b = load(mut m, base, op.c)?
+                let a = load(mut m, base, op.b)?
+                let v = quick(op.x, a, b)
+                if v is .Missing { v = calculate_plain(mut m, ask, op.x, a, b)? }
+                m.stack.push(v)
+            }
+            .BinaryTo => {
+                let b = load(mut m, base, op.c)?
+                let a = load(mut m, base, op.b)?
+                let v = quick(op.x, a, b)
+                if v is .Missing { v = calculate_plain(mut m, ask, op.x, a, b)? }
+                if !quick_store(mut m, base, op, v) {
+                    assign_ref(mut m, ask, ref_of(mut m, base, op.a, Kind { at: op.y })?, v, false)?
+                }
+            }
+            .Let => {
+                let v = load(mut m, base, op.b)?
+                if !quick_store(mut m, base, op, v) {
+                    assign_ref(mut m, ask, ref_of(mut m, base, op.a, Kind { at: op.y })?, v, false)?
+                }
+            }
+            .Set => {
+                let v = load(mut m, base, op.b)?
+                assign_ref(mut m, ask, ref_of(mut m, base, op.a, Kind { at: op.y })?, v, true)?
+            }
+            .Compare => {
+                let b = load(mut m, base, op.c)?
+                let a = load(mut m, base, op.b)?
+                let v = quick(op.x, a, b)
+                if v is .Missing { v = calculate_plain(mut m, ask, op.x, a, b)? }
+                let found = if v is .Bool(x) { x } else { false }
+                if found == (op.y & 1 == 1) {
+                    ip = op.a
+                    if op.y > 1 { go_back(mut m, ask, (op.y >> 1).to_u64())? }
+                }
+            }
+            .Next => {
+                if quick_next(mut m, base, op) {
+                    ip = op.a
+                    go_back(mut m, ask, op.x.to_u64())?
+                } else if next(mut m, ask, base, op)? {
+                    ip = op.a
+                    go_back(mut m, ask, op.x.to_u64())?
+                }
+            }
+            .Index => {
+                if op.c == 1 {
+                    let i = load(mut m, base, op.a)?
+                    let v = load(mut m, base, op.b)?
+                    let found = quick_item(m.heap, v, i)
+                    if found is .Missing {
+                        let args = Args.new([i])
+                        found = item_of(mut m, ask, v, mut args)?
+                    }
+                    m.stack.push(found)
+                } else {
+                    let args = Args.new(take_values(mut m, m.stack.len() - op.c.to_u64())?)
+                    let v = load(mut m, base, op.b)?
+                    let found = item_of(mut m, ask, v, mut args)?
+                    m.stack.push(found)
+                }
+            }
+            .LetIndex => { let_index(mut m, ask, base, op)? }
+            .Jump => { ip = op.a }
+            .JumpBack => {
+                ip = op.a
+                go_back(mut m, ask, op.c.to_u64())?
+            }
+            .JumpIf => {
+                let v = load(mut m, base, op.b)?
+                if is_true(mut m, ask, v)? {
+                    ip = op.a
+                    if op.c > 0 { go_back(mut m, ask, op.c.to_u64())? }
+                }
+            }
+            .JumpUnless => {
+                let v = load(mut m, base, op.b)?
+                if !is_true(mut m, ask, v)? {
+                    ip = op.a
+                    if op.c > 0 { go_back(mut m, ask, op.c.to_u64())? }
+                }
+            }
+            .Test => {
+                let v = load(mut m, base, op.b)?
+                let b = is_true(mut m, ask, v)?
+                m.stack.push(.Bool(b))
+            }
+            .Clean => { if has_unheld(m.heap) || m.heap.ending.len() > 0 { clean_up(mut m, ask)? } }
+            .Pop => { let _ignored = pop(mut m) }
+            .PushVariable => {
+                let r = ref_of(mut m, base, op.b, Kind { at: op.y })?
+                m.stack.push(.Ref(r))
+            }
+            .Call => {
+                let count = op.c.to_u64()
+                let me = if op.x == 1 { current_object(m) } else { NONE }
+                ip = enter(mut m, ask, Call {
+                    routine: op.b, me, base: m.stack.len() - count - 1, count, site: op.a, next: ip, has_result: true, is_member: false
+                })?
+                base = m.frames[m.frames.len() - 1].base.to_u64()
+                if m.steps >= m.next_check { check(mut m, ask)? }
+            }
+            .Get => {
+                let count = m.sites[op.a.to_u64()].count.to_u64()
+                let at = m.stack.len() - count - 1
+                if get_member(mut m, ask, op.a, at, count, ip)? is .Some(start) {
+                    ip = start
+                    base = m.frames[m.frames.len() - 1].base.to_u64()
+                    if m.steps >= m.next_check { check(mut m, ask)? }
+                }
+            }
+            .New => {
+                if op.x == 1 {
+                    let name = Name { at: op.a }
+                    let v = new_object_of(mut m, ask, m.names.lower(name).to_owned(), m.names.shown(name).to_owned())?
+                    m.stack.push(v)
+                    continue
+                }
+                let module = op.a.to_u64()
+                if m.modules[module].kind == .Form {
+                    let id = new_instance(mut m, ask, op.a)?
+                    m.stack.push(.Object(id))
+                    continue
+                }
+                let id = raw_instance(mut m, ask, op.a, false)?
+                m.stack.push(.Object(id))
+                let start = own_sub(m, module, "class_initialize")
+                if start != 0 {
+                    m.stack.push(.Empty)
+                    ip = enter(mut m, ask, Call {
+                        routine: routine_of(m, module, start - 1), me: id, base: m.stack.len() - 1, count: 0, site: NONE, next: ip, has_result: false
+                        is_member: false
+                    })?
+                    base = m.frames[m.frames.len() - 1].base.to_u64()
+                }
+            }
+            .Exit => {
+                if m.frames[m.frames.len() - 1].handling != NONE { m.error = ErrorState {} }
+                ip = m.frames[m.frames.len() - 1].next
+                leave(mut m)
+                if m.frames.len() < floor { return }
+                base = m.frames[m.frames.len() - 1].base.to_u64()
+            }
+            .For => { if !start_count(mut m, ask, base, op)? { ip = op.a } }
+            .ForEach => {
+                let group = pop(mut m)
+                start_each(mut m, ask, base, op, group)?
+                if !next_item(mut m, ask, base, op)? { ip = op.a }
+            }
+            .NextEach => {
+                if next_item(mut m, ask, base, op)? {
+                    ip = op.a
+                    go_back(mut m, ask, op.x.to_u64())?
+                }
+            }
+            .Case => {
+                let b = load(mut m, base, op.c)?
+                let other = plain(mut m, ask, b)?
+                if fits_case(mut m, op.x, m.stack[base + op.b.to_u64()], other)? { ip = op.a }
+            }
+            .CaseRange => {
+                let last = pop(mut m)
+                let first = pop(mut m)
+                let from = plain(mut m, ask, first)?
+                let to = plain(mut m, ask, last)?
+                let v = m.stack[base + op.b.to_u64()]
+                let how = op.x & 0xe0
+                if fits_case(mut m, how | operator_number(.GreaterOrEqual), v, from)? && fits_case(mut m, how | operator_number(.LessOrEqual), v, to)? { ip = op.a }
+            }
+            .GoSub => {
+                go_sub(mut m, ip)?
+                let next = statement_start(m, op.a)
+                if next < ip { go_back(mut m, ask, 1)? }
+                ip = next
+            }
+            .Return => {
+                let f = m.frames[m.frames.len() - 1]
+                if m.gosubs.len() <= f.gosubs.to_u64() { fail Fault.new(3) }
+                ip = m.gosubs.pop() catch { NotFound { .. } => { fail Fault.new(3) } }
+            }
+            .Choose => {
+                let b = load(mut m, base, op.b)?
+                let p = plain(mut m, ask, b)?
+                let n = to_long(m.heap, p)?
+                if n < 0 || n > 255 { fail Fault.new(5) }
+                if n > 0 && n.to_u32() <= op.c {
+                    if op.x == 1 { go_sub(mut m, ip)? }
+                    go_back(mut m, ask, 1)?
+                    ip = statement_start(m, m.trees.targets[(op.a + n.to_u32() - 1).to_u64()])
+                }
+            }
+            .OnError => {
+                let top = m.frames.len() - 1
+                if op.x == 3 {
+                    m.frames[top].handling = NONE
+                } else {
+                    m.frames[top].on_error = op.x
+                    m.frames[top].error_target = op.a
+                }
+                m.error = ErrorState {}
+            }
+            .Resume => {
+                let top = m.frames.len() - 1
+                let failed = m.frames[top].handling
+                if failed == NONE { fail Fault.new(20) }
+                m.frames[top].handling = NONE
+                m.error = ErrorState {}
+                go_back(mut m, ask, 1)?
+                ip = statement_start(m, if op.x == 0 { failed } else if op.x == 1 { failed + 1 } else { op.a })
+            }
+            .Fail => { fail m.problems[op.a.to_u64()].clone() }
+            .End => { fail Fault.end() }
+            _ => { other_step(mut m, ask, base, op)? }
+        }
+    }
+}
+
+/// Where a statement of the procedure that runs starts.
+priv fn statement_start<A: Application>(m: Machine<A>, at: u32) -> u32 { m.routines[m.frames[m.frames.len() - 1].routine.to_u64()].starts[at.to_u64()] }
+
+/// Counts the statements of a loop, and frees what they left.
+priv fn go_back<A: Application>(mut m: Machine<A>, ask: Request -> Reply, steps: u64) fails { Fault } {
+    m.steps += steps
+    if m.steps >= m.next_check { check(mut m, ask)? }
+    if has_unheld(m.heap) { clean_up(mut m, ask)? }
+}
+
+priv fn go_sub<A: Application>(mut m: Machine<A>, ip: u32) fails { Fault } {
+    if m.gosubs.len() - m.frames[m.frames.len() - 1].gosubs.to_u64() >= MAX_GOSUBS { fail Fault.new(28) }
+    m.gosubs.push(ip)
+}
+
+/// Steps that are not as frequent as the others.
+priv fn other_step<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op) fails { Fault } {
+    match op.code {
+        .PushMe => {
+            let me = current_object(m)
+            if me != NONE { return m.stack.push(.Object(me)) }
+            if m.modules[op.a.to_u64()].kind != .Document { fail Fault.new(424) }
+            let v = module_object(mut m, ask, op.a) catch { Fault { .. } => { fail Fault.new(424) } }
+            m.stack.push(v)
+        }
+        .PushApplication => { let v = m.heap.new_thing(A.application(m)); m.stack.push(v) }
+        .PushDocument => {
+            // Without its document, the name can only be one that everybody knows.
+            let name = m.names.shown(m.modules[op.a.to_u64()].name).to_owned()
+            let v = m.heap.new_thing(A.document(m, name) ?? A.application(m))
+            m.stack.push(v)
+        }
+        .PushModule => { let v = module_object(mut m, ask, op.a)?; m.stack.push(v) }
+        .Make => { make_object(mut m, ask, ref_of(mut m, base, op.b, Kind { at: op.y })?)? }
+        .IsOfClass => {
+            let v = pop(mut m)
+            let b = match v {
+                .Object(id) => is_a(m, id, m.names.lower(Name { at: op.a }))
+                .Nothing => false
+                _ => { fail Fault.new(424) }
+            }
+            m.stack.push(.Bool(b))
+        }
+        .Evaluate => {
+            let text = to_str(m.heap, m.constants[(op.a & PLACE_BITS).to_u64()])?
+            let v = A.evaluate(mut m, ask, text)?
+            m.stack.push(v)
+        }
+        .Not => { let v = load(mut m, base, op.b)?; let p = plain(mut m, ask, v)?; m.stack.push(not(m.heap, p)?) }
+        .Negate => { let v = load(mut m, base, op.b)?; let p = plain(mut m, ask, v)?; let n = negate(mut m.heap, p)?; m.stack.push(n) }
+        .Is => {
+            let b = load(mut m, base, op.c)?
+            let a = load(mut m, base, op.b)?
+            m.stack.push(.Bool(is_same_object(m, a, b)?))
+        }
+        .Called => {
+            if load(mut m, base, op.b)? is .Empty {
+                fail invalid(m, "There is no Sub or Function with the name \"${m.names.shown(Name { at: op.a })}\".")
+            }
+        }
+        .Field => {
+            let v = load(mut m, base, op.b)?
+            let .Record(id) = v else { fail Fault.new(424) }
+            m.stack.push(m.heap.records[id.to_u64()].value.items[op.c.to_u64()])
+        }
+        .Put => { put_step(mut m, ask, op)? }
+        .PutProperty => {
+            let count = m.sites[op.a.to_u64()].count.to_u64()
+            let args = args_of(m, op.a, take_values(mut m, m.stack.len() - count)?)
+            let v = pop(mut m)
+            if op.x == 1 && !v.is_object() { fail Fault.new(424) }
+            put_property(mut m, ask, op.a, op.b, args, v, op.x == 1)?
+        }
+        .Function => {
+            let first = m.stack.len() - op.c.to_u64()
+            let v = call_function(mut m, ask, op.b, first, op.a)?
+            m.stack.truncate(first)
+            m.stack.push(v)
+        }
+        .ApplicationFunction => {
+            let count = m.sites[op.a.to_u64()].count.to_u64()
+            let args = args_of(m, op.a, take_values(mut m, m.stack.len() - count)?)
+            let v = A.call(mut m, ask, m.sites[op.a.to_u64()].text.clone(), mut args)?
+            m.stack.push(v)
+        }
+        .WriteBack => { write_back(mut m, ask, op.c.to_u64())? }
+        .PlaceVariable => {
+            let root = ref_of(mut m, base, op.b, Kind { at: op.y })?
+            m.places.push(PlaceOf { kind: .Variable, root })
+        }
+        .PlaceValue => { let v = pop(mut m); m.places.push(value_place(v)) }
+        .PlaceWith => { m.places.push(with_place(m, base, op.c)?) }
+        .PlaceIndex | .PlaceMember => {
+            let values = take_values(mut m, m.stack.len() - m.sites[op.a.to_u64()].count.to_u64())?
+            let p = pop_place(mut m)?
+            let found = if op.code == .PlaceIndex { place_index(mut m, ask, move p, op.a, move values)? } else { place_member(mut m, ask, move p, op.a, move values)? }
+            m.places.push(found)
+        }
+        .PlaceProperty => {
+            let values = take_values(mut m, m.stack.len() - m.sites[op.a.to_u64()].count.to_u64())?
+            m.places.push(PlaceOf { kind: .Property, site: op.a, module: op.b, values })
+        }
+        .ReadPlace => { let p = pop_place(mut m)?; let v = read_place(mut m, ask, p)?; m.stack.push(v) }
+        .WritePlace => {
+            let p = pop_place(mut m)?
+            let v = pop(mut m)
+            if op.y == 1 && p.kind == .Value && !(p.value is .Object(_)) { return }
+            write_place(mut m, ask, p, v, op.x == 1)?
+        }
+        .Argument => { push_argument_of(mut m, ask)? }
+        .Keep => { let v = pop(mut m); let p = plain(mut m, ask, v)?; keep(mut m, base + op.c.to_u64(), p) }
+        .WithPlace => { keep_with(mut m, ask, base + op.c.to_u64())? }
+        .With => { let p = with_place(m, base, op.c)?; let v = read_place(mut m, ask, p)?; m.stack.push(v) }
+        .Forget => { for i in 0..3 { keep(mut m, base + op.c.to_u64() + i, .Empty) } }
+        .Pause => { pause(mut m, ask, "The macro reached a Stop statement.")? }
+        .Raise => {
+            let v = load(mut m, base, op.b)?
+            let p = plain(mut m, ask, v)?
+            fail Fault.new(to_long(m.heap, p)?)
+        }
+        .RaiseEvent => { raise_event(mut m, ask, op)? }
+        .ReDim => { redim(mut m, ask, op)? }
+        .Declare => { declare(mut m, ask, base, op)? }
+        .Erase => { erase(mut m, ask)? }
+        .SetMid => { set_mid(mut m, ask, op.x == 1)? }
+        .Align => { align(mut m, ask, op.x == 1)? }
+        .PrintValue => { let v = load(mut m, base, op.b)?; let p = plain(mut m, ask, v)?; print_value(mut m, p)? }
+        .PrintSpace => {
+            let v = load(mut m, base, op.b)?
+            let p = plain(mut m, ask, v)?
+            print_space(mut m, to_long(m.heap, p)?, op.x == 1)
+        }
+        .PrintColumn => { print_column(mut m) }
+        .PrintLine => { print_end(mut m, ask)? }
+        .PrintEnd => { if m.printed.len() > MAX_PRINTED { fail Fault.limit("The macro prints too much.") } }
+        _ => { fail Fault.new(51) }
+    }
+}
+
+/// Puts a value into a slot.
+priv fn keep<A: Application>(mut m: Machine<A>, at: u64, v: Value) {
+    m.heap.hold(v)
+    let old = m.stack[at]
+    m.stack[at] = v
+    m.heap.let_go(old)
+}
+
+// Fast ways for numbers. They give Missing, or false, when a slower way has to be taken.
+
+priv fn quick(x: u8, a: Value, b: Value) -> Value {
+    match a {
+        .Long(p) => match b {
+            .Long(q) => quick_whole(x & 31, p.to_i64(), q.to_i64())
+            .Integer(q) => quick_whole(x & 31, p.to_i64(), q.to_i64())
+            .Double(q) => quick_double(x & 31, p.to_f64(), q)
+            _ => .Missing
+        }
+        .Integer(p) => match b {
+            .Long(q) => quick_whole(x & 31, p.to_i64(), q.to_i64())
+            .Integer(q) => {
+                let v = quick_whole(x & 31, p.to_i64(), q.to_i64())
+                if v is .Long(n) { if n >= -32_768 && n <= 32_767 { .Integer(n.to_i16()) } else { .Missing } } else { v }
+            }
+            .Double(q) => quick_double(x & 31, p.to_f64(), q)
+            _ => .Missing
+        }
+        .Double(p) => match b {
+            .Double(q) => quick_double(x & 31, p, q)
+            .Long(q) => quick_double(x & 31, p, q.to_f64())
+            .Integer(q) => quick_double(x & 31, p, q.to_f64())
+            _ => .Missing
+        }
+        _ => .Missing
+    }
+}
+
+@overflow(wrap)
+priv fn quick_whole(op: u8, a: i64, b: i64) -> Value {
+    let v: i64 = 0
+    match op {
+        0 => { v = a + b }
+        1 => { v = a - b }
+        2 => { v = a * b }
+        3 => { return if b == 0 { .Missing } else { .Double(a.to_f64() / b.to_f64()) } }
+        4 => {
+            if b == 0 || b == -1 { return .Missing }
+            v = a / b
+        }
+        5 => {
+            if b == 0 || b == -1 { return .Missing }
+            v = a % b
+        }
+        8 => { return .Bool(a == b) }
+        9 => { return .Bool(a != b) }
+        10 => { return .Bool(a < b) }
+        11 => { return .Bool(a <= b) }
+        12 => { return .Bool(a > b) }
+        13 => { return .Bool(a >= b) }
+        _ => { return .Missing }
+    }
+    if v >= -2_147_483_648 && v <= 2_147_483_647 { .Long(v.to_i32()) } else { .Missing }
+}
+
+priv fn quick_double(op: u8, a: f64, b: f64) -> Value {
+    let v: f64 = 0.0
+    match op {
+        0 => { v = a + b }
+        1 => { v = a - b }
+        2 => { v = a * b }
+        3 => {
+            if b == 0.0 { return .Missing }
+            v = a / b
+        }
+        8 => { return .Bool(a == b) }
+        9 => { return .Bool(a != b) }
+        10 => { return .Bool(a < b) }
+        11 => { return .Bool(a <= b) }
+        12 => { return .Bool(a > b) }
+        13 => { return .Bool(a >= b) }
+        _ => { return .Missing }
+    }
+    if std.f64.is_finite(v) { .Double(v) } else { .Missing }
+}
+
+/// Whether a value needs nothing of the heap.
+priv fn is_small(v: Value) -> bool {
+    match v {
+        .Text(_) | .Bytes(_) | .Decimal(_) | .Array(_) | .Record(_) | .Object(_) | .Ref(_) => false
+        _ => true
+    }
+}
+
+/// Gives the variable `a` of an operation a value of its own kind.
+priv fn quick_store<A: Application>(mut m: Machine<A>, base: u64, op: Op, value: Value) -> bool {
+    let v = value
+    if op.y == LONG.at {
+        if v is .Integer(n) { v = .Long(n.to_i32()) } else if !(v is .Long(_)) { return false }
+    } else if op.y == DOUBLE.at {
+        match v { .Double(_) => {}, .Long(n) => { v = .Double(n.to_f64()) }, .Integer(n) => { v = .Double(n.to_f64()) }, _ => { return false } }
+    } else if op.y == VARIANT.at {
+        if v is .Text(_) {
+        } else if !is_small(v) { return false }
+    } else if op.y == STRING.at {
+        if !(v is .Text(_)) { return false }
+    } else if op.y == INTEGER.at {
+        if !(v is .Integer(_)) { return false }
+    } else if op.y == BOOLEAN.at {
+        if !(v is .Bool(_)) { return false }
+    } else {
+        return false
+    }
+    if op.a < IS_CONSTANT {
+        let at = base + op.a.to_u64()
+        let old = m.stack[at]
+        if old is .Ref(_) { return false }
+        m.stack[at] = v
+        if v is .Text(_) { m.heap.hold(v) }
+        if !is_small(old) { m.heap.let_go(old) }
+        return true
+    }
+    if op.a >= IS_OWN || op.a < IS_SHARED { return false }
+    let id = m.storages[((op.a >> 16) & 0x3fff).to_u64()].to_u64()
+    let at = (op.a & 0xffff).to_u64()
+    let old = m.heap.objects[id].value.items[at]
+    m.heap.objects[id].value.items[at] = v
+    if v is .Text(_) { m.heap.hold(v) }
+    if !is_small(old) { m.heap.let_go(old) }
+    true
+}
+
+/// Counts a whole number on. Whether the loop goes on.
+priv fn quick_next<A: Application>(mut m: Machine<A>, base: u64, op: Op) -> bool {
+    if op.b >= IS_CONSTANT { return false }
+    let slot = base + op.c.to_u64()
+    let at = base + op.b.to_u64()
+    if op.y == LONG.at || op.y == VARIANT.at {
+        let .Long(n) = m.stack[at] else { return false }
+        let .Long(to) = m.stack[slot] else { return false }
+        let .Long(step) = m.stack[slot + 1] else { return false }
+        let next = n.to_i64() + step.to_i64()
+        if (step >= 0 && next > to.to_i64()) || (step < 0 && next < to.to_i64()) { return false }
+        m.stack[at] = .Long(next.to_i32())
+        return true
+    }
+    if op.y == INTEGER.at {
+        let .Integer(n) = m.stack[at] else { return false }
+        let .Integer(to) = m.stack[slot] else { return false }
+        let .Integer(step) = m.stack[slot + 1] else { return false }
+        let next = n.to_i64() + step.to_i64()
+        if (step >= 0 && next > to.to_i64()) || (step < 0 && next < to.to_i64()) { return false }
+        m.stack[at] = .Integer(next.to_i16())
+        return true
+    }
+    false
+}
+
+/// An item of an array with one dimension.
+priv fn quick_item(h: Heap, v: Value, index: Value) -> Value {
+    let .Array(id) = v else { return .Missing }
+    let i: i64 = 0
+    match index { .Long(n) => { i = n.to_i64() }, .Integer(n) => { i = n.to_i64() }, _ => { return .Missing } }
+    let array = h.arrays[id.to_u64()].value
+    if array.dimensions.len() != 1 { return .Missing }
+    let at = i - array.dimensions[0].lower.to_i64()
+    if at < 0 || at.to_u64() >= array.items.len() { return .Missing }
+    array.items[at.to_u64()]
+}
+
+/// `a(1) = b`
+priv fn let_index<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op) fails { Fault } {
+    let count = op.y.to_u64()
+    let args = Args.new([])
+    if count == 1 {
+        let i = load(mut m, base, op.c)?
+        let v = load(mut m, base, op.b)?
+        if op.x == 0 && quick_set_item(mut m, base, op.a, i, v) { return }
+        args.values.push(i)
+        return let_item(mut m, ask, base, op, mut args, v)?
+    }
+    args.values = take_values(mut m, m.stack.len() - count)?
+    let v = load(mut m, base, op.b)?
+    let_item(mut m, ask, base, op, mut args, v)?
+}
+
+/// Changes an item of an array with one dimension that only one variable has.
+priv fn quick_set_item<A: Application>(mut m: Machine<A>, base: u64, o: u32, index: Value, value: Value) -> bool {
+    if !is_small(value) { return false }
+    let holder: Value = .Empty
+    if o < IS_CONSTANT {
+        holder = m.stack[base + o.to_u64()]
+    } else if o >= IS_SHARED && o < IS_OWN {
+        holder = m.heap.objects[m.storages[((o >> 16) & 0x3fff).to_u64()].to_u64()].value.items[(o & 0xffff).to_u64()]
+    }
+    let .Array(id) = holder else { return false }
+    let i: i64 = 0
+    match index { .Long(n) => { i = n.to_i64() }, .Integer(n) => { i = n.to_i64() }, _ => { return false } }
+    let at_array = id.to_u64()
+    if m.heap.arrays[at_array].holders != 1 { return false }
+    let array = m.heap.arrays[at_array].value
+    let v = value
+    if array.element == DOUBLE {
+        match v { .Double(_) => {}, .Long(n) => { v = .Double(n.to_f64()) }, .Integer(n) => { v = .Double(n.to_f64()) }, _ => { return false } }
+    } else if array.element == LONG {
+        if v is .Integer(n) { v = .Long(n.to_i32()) } else if !(v is .Long(_)) { return false }
+    } else if array.element == VARIANT {
+        if v is .Missing | .Nothing { return false }
+    } else if array.element == BOOLEAN {
+        if !(v is .Bool(_)) { return false }
+    } else if array.element == INTEGER {
+        if !(v is .Integer(_)) { return false }
+    } else {
+        return false
+    }
+    if array.dimensions.len() != 1 { return false }
+    let at = i - array.dimensions[0].lower.to_i64()
+    if at < 0 || at.to_u64() >= array.items.len() { return false }
+    let old = array.items[at.to_u64()]
+    m.heap.arrays[at_array].value.items[at.to_u64()] = v
+    if !is_small(old) { m.heap.let_go(old) }
+    true
+}
+
+priv fn let_item<A: Application>(mut m: Machine<A>, ask: Request -> Reply, base: u64, op: Op, mut args: Args, value: Value) fails { Fault } {
+    let root = ref_of(mut m, base, op.a, VARIANT)?
+    let holder = load_ref(m, root)?
+    match holder {
+        .Array(id) => {
+            let at = m.heap.array_place(id, indexes_of(mut m, ask, args.values)?)?
+            assign_part(mut m, ask, root, [at.to_u32()], value, op.x == 1)?
+        }
+        .Object(id) => {
+            if op.x == 1 && !value.is_object() { fail Fault.new(424) }
+            put_member(mut m, ask, id, "", mut args, value, op.x == 1)?
+        }
+        .Nothing => { fail Fault.new(91) }
+        _ => { fail Fault.new(13) }
+    }
+}
+
+// Members.
+
+/// Asks the object before its arguments for a member. Gives where to go on when that starts a procedure.
+priv fn get_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, site: u32, at: u64, count: u64, ip: u32) -> Option<u32> fails { Fault } {
+    let v = m.stack[at]
+    match v {
+        .Object(id) => {
+            let kind = m.heap.object_kind(id)
+            if kind == .Instance {
+                let module = m.heap.objects[id.to_u64()].value.module.to_u64()
+                match find_member(m, id, site)? {
+                    .Call(place) => { return start_member(mut m, ask, site, id, routine_of(m, module, place), at, count, ip, false)? }
+                    .Variable(place) => {
+                        let r = Ref { kind: m.layouts[module].kinds[place.to_u64()], at: place, object: id }
+                        make_object(mut m, ask, r)?
+                        let args = args_of(m, site, take_values(mut m, at + 1)?)
+                        let found = item_of(mut m, ask, load_ref(m, r)?, mut args)?
+                        m.stack[at] = found
+                        return .None
+                    }
+                    .Property(key) => {
+                        let get = members_of(m, module, key).get
+                        if get != 0 { return start_member(mut m, ask, site, id, routine_of(m, module, get - 1), at, count, ip, true)? }
+                    }
+                    .Other => {
+                        let key = if m.sites[site.to_u64()].name == NO_NAME { member_key(m, module, "") ?? NONE } else { NONE }
+                        let get = members_of(m, module, key).get
+                        if get != 0 { return start_member(mut m, ask, site, id, routine_of(m, module, get - 1), at, count, ip, true)? }
+                    }
+                }
+            } else if kind == .Thing {
+                if document_member(mut m, ask, id, site) is .Some(found) {
+                    let values = take_values(mut m, at + 1)?
+                    let p = place_of_binding(mut m, ask, found, site, move values)?
+                    let r = read_place(mut m, ask, p)?
+                    m.stack[at] = r
+                    return .None
+                }
+            } else if count == 1 && quick_member(mut m, id, kind, site, at)? {
+                return .None
+            }
+            let args = args_of(m, site, take_values(mut m, at + 1)?)
+            let found = member_value(mut m, ask, id, m.sites[site.to_u64()].text.clone(), mut args)?
+            m.stack[at] = found
+        }
+        .Record(id) => {
+            let place = field_place(m.heap, id, m.sites[site.to_u64()].text)?
+            let args = args_of(m, site, take_values(mut m, at + 1)?)
+            let found = item_of(mut m, ask, m.heap.records[id.to_u64()].value.items[place], mut args)?
+            m.stack[at] = found
+        }
+        .Nothing => { fail Fault.new(91) }
+        _ => {
+            if m.sites[site.to_u64()].name != NO_NAME { fail Fault.new(424) }
+            let args = args_of(m, site, take_values(mut m, at + 1)?)
+            let found = item_of(mut m, ask, v, mut args)?
+            m.stack[at] = found
+        }
+    }
+    .None
+}
+
+/// Starts a procedure of an object, whose place on the stack becomes that of the result.
+priv fn start_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, site: u32, id: u32, routine: u32, at: u64, count: u64, ip: u32, is_member: bool) -> Option<u32> fails { Fault } {
+    // Nothing else may hold the object while its procedure starts.
+    m.heap.hold(.Object(id))
+    let start = try enter(mut m, ask, Call { routine, me: id, base: at, count, site, next: ip, has_result: true, is_member })
+    m.heap.let_go(.Object(id))
+    .Some(start?)
+}
+
+/// `object.member = value`. The value is before the object and its arguments.
+priv fn put_step<A: Application>(mut m: Machine<A>, ask: Request -> Reply, op: Op) fails { Fault } {
+    let count = m.sites[op.a.to_u64()].count.to_u64()
+    let at = m.stack.len() - count - 1
+    let holder = m.stack[at]
+    let value = m.stack[at - 1]
+    let is_set = op.x == 1
+    let values = take_values(mut m, at + 1)?
+    m.stack.truncate(at - 1)
+    let .Object(id) = holder else {
+        if holder is .Nothing { fail Fault.new(91) }
+        if holder is .Record(_) { fail Fault.with(450, "This cannot be given a value.") }
+        fail Fault.new(424)
+    }
+    let kind = m.heap.object_kind(id)
+    if kind == .Instance || (kind == .Thing && m.has_documents) {
+        let p = place_member(mut m, ask, value_place(holder), op.a, move values)?
+        return write_place(mut m, ask, p, value, is_set)?
+    }
+    if is_set && !value.is_object() { fail Fault.new(424) }
+    put_or_default(mut m, ask, id, m.sites[op.a.to_u64()].text.clone(), args_of(m, op.a, values), value, is_set)?
+}

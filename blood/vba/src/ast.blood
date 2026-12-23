@@ -1,0 +1,285 @@
+/// A module as it is read: expressions as trees, and statements as a flat list with jumps. With the list, GoTo, On Error, and
+/// Resume are only changes of the place in it.
+namespace vba
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    /// `a` is the place in the numbers.
+    Number
+    /// `a` is the place in the texts.
+    Text
+    /// `a` is the name.
+    Name
+    Me
+    /// The object of the With block with the number `a`.
+    With
+    /// `a.b`
+    Member
+    /// `a!b`, which is the item "b" of a.
+    Item
+    /// `a` with `c` arguments, from the place `b` on.
+    Call
+    /// An expression in parentheses. A procedure cannot change what is inside.
+    Group
+    Not
+    Negate
+    Binary
+    /// `a` is the name of the class.
+    New
+    /// Whether `a` is of the class `b`.
+    TypeOf
+    /// `[A1]`. `a` is the place in the texts.
+    Evaluate
+}
+
+@derive(Copy)
+pub struct Node { kind: NodeKind, operator: Operator = .Add, a: u32 = 0, b: u32 = 0, c: u32 = 0 }
+
+/// `node` is [[NONE]] when the argument is left out, as in `f(1, , 3)`.
+@derive(Copy)
+pub struct Written { name: Name, node: u32 }
+
+/// `lower` is [[NONE]] when only the upper bound is given.
+@derive(Copy)
+pub struct Bound { lower: u32, upper: u32 }
+
+/// Compares with `a`, or finds out whether the value is from `a` to `b`.
+@derive(Copy)
+pub struct Case { is_range: bool, operator: Operator, a: u32, b: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum After {
+    /// `;` or nothing: the next text follows at once.
+    Nothing
+    /// `,`: the next text starts in the next column.
+    Column
+    Line
+}
+
+/// `node` is [[NONE]] when there is only a sign.
+@derive(Copy)
+pub struct Printed { node: u32, after: After }
+
+@derive(Copy, Eq, Show)
+pub enum StepKind {
+    /// Gives `a` the value `b`.
+    Let
+    Set
+    Call
+    Jump
+    JumpUnless
+    JumpIf
+    /// Starts to count `a` from `b` to `c` in steps of `d`, or jumps past the loop.
+    For
+    /// Counts on and jumps back to the start of the loop.
+    Next
+    /// Goes through `b` with the variable `a`.
+    ForEach
+    NextEach
+    With
+    EndWith
+    Select
+    /// Jumps when one of `b` cases from the place `a` on fits.
+    Case
+    /// How is in `x`: 0 stops the macro, 1 goes on with the next step, 2 jumps, 3 forgets the error that is being handled.
+    OnError
+    /// 0 goes on with the same step, 1 with the next one, 2 jumps.
+    Resume
+    GoSub
+    Return
+    /// `On a GoTo x, y`, with `c` targets from the place `b` on. `x` is 1 for GoSub.
+    Choose
+    /// Gives `a` the size of `c` bounds from the place `b` on. `d` is its type, and `x` is 1 when it keeps its content.
+    ReDim
+    Erase
+    /// `Mid(a, b, c) = d`. `x` is 1 for MidB.
+    SetMid
+    /// `LSet a = b`. `x` is 1 for RSet.
+    Align
+    /// `b` items from the place `a` on.
+    Print
+    Raise
+    /// `a` is the name, with `c` arguments from the place `b` on.
+    RaiseEvent
+    /// `a` is the place of what it would do in the texts.
+    Refused
+    /// `Stop`
+    Pause
+    Exit
+    End
+    /// Makes the array of the variable `a`, whose size is no constant.
+    Declare
+}
+
+@derive(Copy)
+pub struct Step {
+    kind: StepKind
+    x: u8 = 0
+    a: u32 = 0xffff_ffff
+    b: u32 = 0xffff_ffff
+    c: u32 = 0xffff_ffff
+    d: u32 = 0xffff_ffff
+    target: u32 = 0
+    slot: u32 = 0
+    line: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum TypeForm {
+    /// A type of the language.
+    Plain
+    /// Any other name.
+    Named
+    /// `String * 5`
+    FixedString
+    /// `String * SIZE`, where the length is a constant.
+    SizedString
+}
+
+/// A type as it is written.
+@derive(Copy)
+pub struct WrittenType { form: TypeForm = .Plain, kind: Kind = Kind { at: 0 }, name: Name = Name { at: 0xffff_ffff }, count: u32 = 0 }
+
+/// A variable where it is declared.
+pub struct Declaration {
+    name: Name
+    kind: WrittenType = WrittenType {}
+    is_array: bool = false
+    /// The sizes of an array. Empty for one that ReDim sizes.
+    bounds: Vec<Bound> = []
+    makes_object: bool = false
+    is_public: bool = false
+    is_static: bool = false
+    has_events: bool = false
+    /// The value of a constant, or [[NONE]].
+    constant: u32 = 0xffff_ffff
+    line: u32 = 0
+}
+
+@derive(Copy)
+pub struct Parameter {
+    /// By value instead of by reference.
+    is_value: bool
+    is_optional: bool
+    is_list: bool
+    default: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProcedureKind { Sub, Function, Get, Let, Set }
+
+/// The number of a line, with the step that comes after it.
+@derive(Copy)
+pub struct LineNumber { step: u32, number: i32 }
+
+pub struct Procedure {
+    name: Name
+    kind: ProcedureKind
+    is_public: bool
+    /// One for each parameter. The variables of the parameters come first, after the result.
+    parameters: Vec<Parameter> = []
+    locals: Vec<Declaration> = []
+    /// Local variables by the key of their name.
+    names: Map<u32, u32>
+    steps: Vec<Step> = []
+    /// Loops, With blocks, and the like, which keep something.
+    slots: u32 = 0
+    numbers: Vec<LineNumber> = []
+    /// Whether it is a procedure of a library outside of the file, which cannot be called.
+    is_foreign: bool = false
+}
+
+pub fn Procedure.has_result(p: Procedure) -> bool { p.kind == .Function || p.kind == .Get }
+
+pub struct TypeDeclaration { name: Name, fields: Vec<Declaration>, is_public: bool }
+
+@derive(Copy)
+pub struct ConstantDeclaration {
+    name: Name
+    kind: WrittenType
+    /// [[NONE]] for a member of an enumeration that is one more than the last one.
+    value: u32
+    previous: u32
+    is_public: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModuleKind {
+    Standard
+    Class
+    /// The code of a document of the application, such as a workbook or a sheet.
+    Document
+    Form
+}
+
+/// A module of a project, as it is in the file.
+pub struct Source {
+    pub name: str
+    pub kind: ModuleKind = .Standard
+    /// Without the attribute lines that the editor of VBA hides.
+    pub text: str
+    /// Whether the class can be used by its name, without making an object of it.
+    pub is_predeclared: bool = false
+    /// The member that is used when only the object is named.
+    pub default_member: Option<str> = .None
+    /// The member that For Each uses.
+    pub enumerator: Option<str> = .None
+}
+
+pub struct Module {
+    name: Name
+    kind: ModuleKind
+    is_predeclared: bool
+    has_explicit: bool = false
+    ignores_case: bool = false
+    first_index: i32 = 0
+    variables: Vec<Declaration> = []
+    constants: Vec<ConstantDeclaration> = []
+    types: Vec<TypeDeclaration> = []
+    enumerations: Vec<Name> = []
+    implements: Vec<Name> = []
+    procedures: Vec<Procedure> = []
+    default_member: Option<Name>
+    enumerator: Option<Name>
+    /// The types of names that are declared without one, by their first letter. The last one is for other letters.
+    letters: Vec<Kind>
+}
+
+/// Whether each object of the module has its own variables.
+pub fn Module.is_class(m: Module) -> bool { m.kind == .Class || m.kind == .Form }
+
+pub fn Module.type_for(m: Module, names: Names, name: Name) -> Kind {
+    let lower = names.lower(name)
+    let c = if lower.is_empty() { 0 } else { lower.byte(0) }
+    m.letters[if c >= 'a' && c <= 'z' { (c - 'a').to_u64() } else { 26 }]
+}
+
+/// What the trees of all modules are made of.
+pub struct Trees {
+    nodes: Vec<Node> = []
+    numbers: Vec<Value> = []
+    texts: Vec<str> = []
+    written: Vec<Written> = []
+    bounds: Vec<Bound> = []
+    cases: Vec<Case> = []
+    targets: Vec<u32> = []
+    printed: Vec<Printed> = []
+    types: Vec<WrittenType> = []
+}
+
+pub fn Trees.node(t: Trees, at: u32) -> Node { t.nodes[at.to_u64()] }
+
+pub fn Trees.add(mut t: Trees, node: Node) -> u32 {
+    t.nodes.push(node)
+    (t.nodes.len() - 1).to_u32()
+}
+
+pub fn Trees.add_text(mut t: Trees, text: str) -> u32 {
+    t.texts.push(text.clone())
+    (t.texts.len() - 1).to_u32()
+}
+
+pub fn Trees.add_number(mut t: Trees, value: Value) -> u32 {
+    t.numbers.push(value)
+    t.add(Node { kind: .Number, a: (t.numbers.len() - 1).to_u32() })
+}

@@ -1,4 +1,24 @@
 namespace windows_check
 
+/// Nobody who could answer a macro.
+priv layer NoPerson: vba.Host {
+    fn show_message(message: vba.Message) -> Option<vba.Button> { .None }
+    fn ask(question: vba.Question) -> Option<str> { .None }
+    fn print(text: str) {}
+    fn is_stopped() -> bool { false }
+    fn now() -> f64 { 0.0 }
+    fn elapsed() -> u64 { 0 }
+    fn sleep(milliseconds: u64) {}
+    fn exchange(topic: str, content: str) -> Option<str> { .None }
+}
+
 /// The biggest entry points of `vba`, so that they are compiled.
-fn check_vba() {}
+fn check_vba() {
+    let sources: Vec<vba.Source> = [vba.Source { name: "Module1", text: "Sub Test()\nEnd Sub" }]
+    let m = vba.new_machine(vba.NoApplication {}, sources, "", vba.ASSISTANT, 1)
+    provide { NoPerson } {
+        reached(try vba.check(mut m, { r => vba.answer(r) }))
+        reached(try vba.run_macro(mut m, { r => vba.answer(r) }, vba.macros(sources), "Test"))
+        reached(try vba.forget(mut m, { r => vba.answer(r) }))
+    }
+}

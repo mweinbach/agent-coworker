@@ -1,0 +1,207 @@
+/// The values of VBA. A value is small and can be copied. Text, arrays, and objects are in the [[Heap]].
+namespace vba
+
+/// A text in the heap. The cell can be longer: another text can go on where this one ends.
+@derive(Copy, Eq)
+pub struct TextId { pub at: u32, pub len: u32 }
+
+/// Where a variable is that a procedure got to change.
+@derive(Copy, Eq)
+pub struct Ref {
+    pub kind: Kind
+    pub at: u32
+    /// The object that has the variable, or [[NONE]] for one on the stack.
+    pub object: u32
+}
+
+pub const NONE: u32 = 0xffff_ffff
+
+@derive(Copy)
+pub enum Value {
+    Empty
+    Null
+    /// An argument that was left out.
+    Missing
+    Nothing
+    Bool(bool)
+    Byte(u8)
+    Integer(i16)
+    Long(i32)
+    LongLong(i64)
+    Single(f32)
+    Double(f64)
+    /// In ten-thousandths.
+    Currency(i64)
+    /// Days since December 30, 1899.
+    Date(f64)
+    /// An error value, as `CVErr` makes it.
+    Error(i32)
+    Text(TextId)
+    /// Text whose bytes make no letters.
+    Bytes(u32)
+    Decimal(u32)
+    Array(u32)
+    Record(u32)
+    Object(u32)
+    /// A variable. Only the machine has these, and never as the content of a variable.
+    Ref(Ref)
+}
+
+pub fn Value.is_missing(v: Value) -> bool { v is .Missing }
+
+pub fn Value.is_object(v: Value) -> bool { v is .Object(_) | .Nothing }
+
+pub fn Value.is_number(v: Value) -> bool {
+    match v {
+        .Bool(_) | .Byte(_) | .Integer(_) | .Long(_) | .LongLong(_) | .Single(_) | .Double(_) | .Currency(_) | .Date(_) | .Decimal(_) => true
+        _ => false
+    }
+}
+
+/// A count as VBA gives it.
+pub fn Value.count(n: u64) -> Value { if n > 2_147_483_647 { .Long(2_147_483_647) } else { .Long(n.to_i32()) } }
+
+/// What a variable can hold: its place in the table of the heap. The first ones are always the same.
+@derive(Copy, Eq, Show)
+pub struct Kind { pub at: u16 }
+
+pub const VARIANT: Kind = Kind { at: 0 }
+pub const BOOLEAN: Kind = Kind { at: 1 }
+pub const BYTE: Kind = Kind { at: 2 }
+pub const INTEGER: Kind = Kind { at: 3 }
+pub const LONG: Kind = Kind { at: 4 }
+pub const LONG_LONG: Kind = Kind { at: 5 }
+pub const SINGLE: Kind = Kind { at: 6 }
+pub const DOUBLE: Kind = Kind { at: 7 }
+pub const CURRENCY: Kind = Kind { at: 8 }
+pub const DECIMAL: Kind = Kind { at: 9 }
+pub const DATE: Kind = Kind { at: 10 }
+pub const STRING: Kind = Kind { at: 11 }
+pub const OBJECT: Kind = Kind { at: 12 }
+/// How many kinds have a fixed place.
+const FIRST_OWN_KIND: u16 = 13
+
+@derive(Copy, Eq, Show)
+pub enum Form {
+    Plain
+    /// Text that always has `count` letters.
+    FixedString
+    /// A class. `name` is in lower case.
+    Class
+    /// A type made with `Type ... End Type`. `count` is its place in the table of types.
+    Record
+    /// Declared as an array of `element`, so that it can hold nothing else.
+    List
+    /// Declared with `As New`: makes its object when it is first used.
+    New
+    /// A constant that something else holds. It can only be read.
+    Constant
+}
+
+@derive(Eq)
+pub struct KindInfo { pub form: Form, pub name: str, pub count: u32, pub element: Kind }
+
+@derive(Copy, Eq, Show)
+pub struct Dimension { pub lower: i32, pub count: u32 }
+
+pub fn Dimension.new(lower: i32, upper: i32) -> Dimension fails { Fault } {
+    let count = upper.to_i64() - lower.to_i64() + 1
+    if count < 0 || count > 0xffff_ffff { fail Fault.new(9) }
+    Dimension { lower, count: count.to_u32() }
+}
+
+pub fn Dimension.upper(d: Dimension) -> i32 { (d.lower.to_i64() + d.count.to_i64() - 1).to_i32() }
+
+/// An array. The last index changes slowest.
+pub struct Array {
+    /// Empty until `ReDim` gives the array a size.
+    pub dimensions: Vec<Dimension>
+    pub element: Kind
+    pub items: Vec<Value>
+    /// How deep arrays and records are in each other here.
+    pub depth: u32
+    /// Whether its size is part of its declaration.
+    pub is_fixed: bool
+}
+
+pub struct RecordType { pub name: str, pub fields: Vec<Field> }
+
+/// `name` is in lower case.
+pub struct Field { pub name: str, pub kind: Kind }
+
+/// A value of a type made with `Type ... End Type`.
+pub struct Record { pub kind: u32, pub items: Vec<Value>, pub depth: u32 }
+
+/// A thing of the application, such as a range of cells. What the numbers mean is up to the application.
+@derive(Copy, Eq, Show)
+pub struct Thing { pub kind: u32, pub id: u32 = 0, pub a: u64 = 0, pub b: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+pub enum ObjectKind {
+    /// The variables of a module that is no class.
+    Module
+    /// An object of a class of the project. With a thing, it is a form.
+    Instance
+    /// Something of the application.
+    Thing
+    Collection
+    Dictionary
+    ArrayList
+    Pattern
+    Matches
+    Match
+    SubMatches
+    /// A variable of its own, for an argument that is no variable.
+    Box
+    /// The object `Err`.
+    Error
+    /// The object `Debug`.
+    Debug
+    /// Nothing any more. Its place is free.
+    Gone
+}
+
+pub struct Object {
+    pub kind: ObjectKind
+    /// The module of an instance.
+    pub module: u32
+    pub thing: Thing
+    /// The variables of an instance, or the items of a collection.
+    pub items: Vec<Value>
+    /// What only some objects have. One at most.
+    pub more: Vec<More>
+    /// What only a RegExp has.
+    pub pattern: Vec<Pattern>
+    /// Whether its `Class_Terminate` ran.
+    pub has_ended: bool
+    /// Bytes that it counts for.
+    pub charge: u64
+}
+
+/// What the objects of the library keep besides their items.
+pub struct More {
+    /// By item: its key. `Missing` for one without a key, and in a dictionary for one that is gone.
+    pub keys: Vec<Value>
+    pub index: Index
+    /// By item of a collection: its number in the index. They grow, unless something was put between others.
+    pub numbers: Vec<u32>
+    pub is_sorted: bool
+    pub next: u32
+    /// Items of a collection at the start that are gone.
+    pub first: u64
+    /// Items of a dictionary that are there.
+    pub count: u64
+    pub ignores_case: bool
+}
+
+/// A RegExp of VBScript.
+pub struct Pattern {
+    pub text: str
+    pub finds_all: bool
+    pub ignores_case: bool
+    pub has_lines: bool
+    /// The pattern in the form of the matcher, once it was used.
+    pub ready: Option<regex.Pike>
+    /// About how many steps the matcher takes for a letter.
+    pub size: u64
+}

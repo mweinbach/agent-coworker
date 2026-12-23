@@ -1,0 +1,127 @@
+/// LSet between records of different types, which copies the bytes of one into the other.
+namespace vba
+
+priv fn no_size() -> Fault { Fault.with(13, "LSet needs types whose fields always have the same size.") }
+
+priv fn unsigned(v: i64) -> u64 { if v >= 0 { v.to_u64() } else { std.u64.MAX - (0 - (v + 1)).to_u64() } }
+
+/// The bytes of a value that is a number, and how many there are. 0 when it is something else.
+priv fn number_bits(v: Value) -> (u64, u64) {
+    match v {
+        .Bool(b) => (if b { 0xFFFF } else { 0 }, 2)
+        .Byte(b) => (b.to_u64(), 1)
+        .Integer(n) => (unsigned(n.to_i64()) & 0xFFFF, 2)
+        .Long(n) => (unsigned(n.to_i64()) & NUMBER, 4)
+        .LongLong(n) | .Currency(n) => (unsigned(n), 8)
+        .Single(n) => (n.to_bits().to_u64(), 4)
+        .Double(n) | .Date(n) => (n.to_bits(), 8)
+        _ => (0, 0)
+    }
+}
+
+/// The value of the same type with other bytes.
+priv fn number_of_bits(v: Value, bits: u64) -> Value {
+    match v {
+        .Bool(_) => .Bool(bits != 0)
+        .Byte(_) => .Byte(bits.to_u8())
+        .Integer(_) => .Integer(low_i16(bits.to_i64()))
+        .Long(_) => .Long(low_i32(bits.to_i64()))
+        .LongLong(_) => .LongLong(signed(bits))
+        .Currency(_) => .Currency(signed(bits))
+        .Single(_) => .Single(std.f32.from_bits(bits.to_u32()))
+        .Double(_) => .Double(std.f64.from_bits(bits))
+        .Date(_) => .Date(std.f64.from_bits(bits))
+        _ => v
+    }
+}
+
+/// Adds the bytes of a value of a type that always has the same size. Numbers start at a place that their size divides, as they do
+/// in memory.
+priv fn write_bytes(mut h: Heap, v: Value, mut out: Vec<u8>) fails { Fault } {
+    let number = number_bits(v)
+    if number.1 > 0 {
+        while out.len() % number.1 != 0 { out.push(0) }
+        for i in 0..number.1 { out.push(((number.0 >> (i * 8)) & 0xFF).to_u8()) }
+        return
+    }
+    h.check(out.len() * 2)?
+    match v {
+        .Text(_) | .Bytes(_) => {
+            if out.len() % 2 != 0 { out.push(0) }
+            for b in to_bytes(h, v)? { out.push(b) }
+        }
+        .Array(id) => {
+            if !h.arrays[id.to_u64()].value.is_fixed { fail no_size() }
+            let count = h.arrays[id.to_u64()].value.items.len()
+            h.charge(count)?
+            for i in 0..count { write_bytes(mut h, h.arrays[id.to_u64()].value.items[i], mut out)? }
+        }
+        .Record(id) => {
+            let count = h.records[id.to_u64()].value.items.len()
+            h.charge(count)?
+            for i in 0..count { write_bytes(mut h, h.records[id.to_u64()].value.items[i], mut out)? }
+        }
+        _ => { fail no_size() }
+    }
+}
+
+/// The value with the bytes at a place, which goes on. Where there are none left, it keeps its own.
+priv fn read_bytes(mut h: Heap, v: Value, bytes: Vec<u8>, mut at: u64) -> Value fails { Fault } {
+    let number = number_bits(v)
+    if number.1 > 0 {
+        while at % number.1 != 0 { at += 1 }
+        let bits: u64 = 0
+        for i in 0..number.1 {
+            let b = if at + i < bytes.len() { bytes[at + i].to_u64() } else { (number.0 >> (i * 8)) & 0xFF }
+            bits = bits | (b << (i * 8))
+        }
+        at += number.1
+        return number_of_bits(v, bits)
+    }
+    match v {
+        .Text(_) | .Bytes(_) => {
+            if at % 2 != 0 { at += 1 }
+            let new = to_bytes(h, v)?
+            h.check(new.len())?
+            for i in 0..new.len() { if at + i < bytes.len() { new[i] = bytes[at + i] } }
+            at += new.len()
+            bytes_value(mut h, move new)?
+        }
+        .Array(id) => {
+            if !h.arrays[id.to_u64()].value.is_fixed { fail no_size() }
+            let count = h.arrays[id.to_u64()].value.items.len()
+            h.charge(count)?
+            h.check(count * VALUE_BYTES * 2)?
+            let items: Vec<Value> = Vec.with_capacity(count)
+            for i in 0..count { items.push(read_bytes(mut h, h.arrays[id.to_u64()].value.items[i], bytes, mut at)?) }
+            let new = h.arrays[id.to_u64()].value.clone()
+            new.items = items
+            .Array(add_array(mut h, move new))
+        }
+        .Record(id) => {
+            let count = h.records[id.to_u64()].value.items.len()
+            h.charge(count)?
+            h.check(count * VALUE_BYTES * 2)?
+            let items: Vec<Value> = Vec.with_capacity(count)
+            for i in 0..count { items.push(read_bytes(mut h, h.records[id.to_u64()].value.items[i], bytes, mut at)?) }
+            let new = h.records[id.to_u64()].value.clone()
+            new.items = items
+            .Record(add_record(mut h, move new))
+        }
+        _ => { fail no_size() }
+    }
+}
+
+priv fn has_texts(h: Heap, id: u32) -> bool {
+    for f in h.record_types[h.records[id.to_u64()].value.kind.to_u64()].fields { if f.kind == STRING { return true } }
+    false
+}
+
+/// The record that `LSet target = source` gives.
+priv fn overlay(mut h: Heap, target: u32, source: u32) -> Value fails { Fault } {
+    if has_texts(h, target) || has_texts(h, source) { fail no_size() }
+    let bytes: Vec<u8> = []
+    write_bytes(mut h, .Record(source), mut bytes)?
+    let at: u64 = 0
+    read_bytes(mut h, .Record(target), bytes, mut at)?
+}

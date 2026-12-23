@@ -1,0 +1,147 @@
+/// The objects that need nothing from an application: Collection, Dictionary, Err, Debug, RegExp of VBScript, and ArrayList of .NET.
+namespace vba
+
+/// Makes an object by the name of its class in lower case, as CreateObject and New take it.
+priv fn new_library_object<A: Application>(mut m: Machine<A>, name: str) -> Option<Value> fails { Fault } {
+    m.heap.check(CELL_BYTES)?
+    match name {
+        "collection" => .Some(new_collection(mut m.heap, .Collection))
+        "dictionary" => .Some(new_collection(mut m.heap, .Dictionary))
+        "arraylist" | "system.collections.arraylist" => .Some(new_array_list(mut m.heap, []))
+        "regexp" | "vbscript.regexp" => .Some(new_pattern(mut m.heap))
+        _ => .None
+    }
+}
+
+/// The place that the only argument gives, counted from zero.
+priv fn only_index<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut args: Args, count: u64) -> u64 fails { Fault } {
+    let index = args.bind(["index"])?[0]
+    if index.is_missing() { fail Fault.new(449) }
+    let at = to_long(m.heap, plain(mut m, ask, index)?)?
+    if at < 0 || at.to_u64() >= count { fail Fault.new(9) }
+    at.to_u64()
+}
+
+/// What For Each goes through.
+priv fn library_items<A: Application>(mut m: Machine<A>, id: u32) -> Vec<Value> fails { Fault } {
+    let object = id.to_u64()
+    m.heap.check(m.heap.objects[object].value.items.len() * VALUE_BYTES)?
+    match m.heap.object_kind(id) {
+        .Collection => m.heap.objects[object].value.items.slice(m.heap.objects[object].value.more[0].first, m.heap.objects[object].value.items.len())
+        .Dictionary => dictionary_values(m.heap, id, true)
+        .ArrayList | .SubMatches => m.heap.objects[object].value.items.clone()
+        .Matches => {
+            let out: Vec<Value> = []
+            for i in 0..count_matches(m.heap, id) { out.push(new_match(mut m.heap, id, i)?) }
+            out
+        }
+        _ => { fail Fault.new(438) }
+    }
+}
+
+priv fn library_get<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args) -> Value fails { Fault } {
+    let object = id.to_u64()
+    match m.heap.object_kind(id) {
+        .Collection => collection_member(mut m, ask, id, name, mut args)?
+        .Dictionary => dictionary_member(mut m, ask, id, name, mut args)?
+        .ArrayList => array_list_member(mut m, ask, id, name, mut args)?
+        .Pattern => pattern_member(mut m, ask, id, name, mut args)?
+        .Matches => {
+            let count = count_matches(m.heap, id)
+            match name {
+                "count" => .count(count)
+                "" | "item" => {
+                    let at = only_index(mut m, ask, mut args, count)?
+                    new_match(mut m.heap, id, at)?
+                }
+                _ => { fail Fault.new(438) }
+            }
+        }
+        .Match => {
+            match name {
+                "" | "value" => m.heap.objects[object].value.items[0]
+                "firstindex" => m.heap.objects[object].value.items[1]
+                "length" => m.heap.objects[object].value.items[2]
+                "submatches" => {
+                    let parts = empty_object(.SubMatches, NONE)
+                    parts.items = m.heap.objects[object].value.items.slice(3, m.heap.objects[object].value.items.len())
+                    parts.charge += parts.items.len() * VALUE_BYTES
+                    .Object(add_object(mut m.heap, move parts))
+                }
+                _ => { fail Fault.new(438) }
+            }
+        }
+        .SubMatches => {
+            let count = m.heap.objects[object].value.items.len()
+            match name {
+                "count" => .count(count)
+                "" | "item" => {
+                    let at = only_index(mut m, ask, mut args, count)?
+                    m.heap.objects[object].value.items[at]
+                }
+                _ => { fail Fault.new(438) }
+            }
+        }
+        .Error => error_member(mut m, ask, name, mut args)?
+        .Debug => {
+            if name != "assert" { fail Fault.new(438) }
+            let v = plain(mut m, ask, args.bind(["test"])?[0])?
+            if !to_bool(m.heap, v)? { pause(mut m, ask, "Debug.Assert found a condition that is false.")? }
+            .Empty
+        }
+        _ => { fail Fault.new(438) }
+    }
+}
+
+priv fn library_put<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, mut args: Args, value: Value) fails { Fault } {
+    match m.heap.object_kind(id) {
+        .Dictionary => { put_dictionary_member(mut m, ask, id, name, mut args, value)? }
+        .ArrayList => {
+            if !name.is_empty() && name != "item" { fail Fault.new(438) }
+            let at = only_index(mut m, ask, mut args, m.heap.objects[id.to_u64()].value.items.len())?
+            let old = m.heap.objects[id.to_u64()].value.items[at]
+            m.heap.hold(value)
+            m.heap.objects[id.to_u64()].value.items[at] = value
+            m.heap.let_go(old)
+        }
+        .Pattern => {
+            let v = plain(mut m, ask, value)?
+            put_pattern_member(mut m.heap, id, name, v)?
+        }
+        .Error => {
+            match name {
+                // There is no help to show.
+                "helpfile" | "helpcontext" => {}
+                "" | "number" => { m.error.number = to_long(m.heap, value)? }
+                "description" => { m.error.text = to_str(m.heap, value)? }
+                "source" => { m.error.source = to_str(m.heap, value)? }
+                _ => { fail Fault.new(438) }
+            }
+        }
+        _ => { fail Fault.new(438) }
+    }
+}
+
+priv fn error_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, name: str, mut args: Args) -> Value fails { Fault } {
+    match name {
+        "" | "number" => .Long(m.error.number)
+        "description" => m.heap.text(m.error.text.clone())
+        "source" => m.heap.text(m.error.source.clone())
+        "helpfile" => m.heap.text("")
+        "helpcontext" | "lastdllerror" => .Long(0)
+        "clear" => {
+            m.error = ErrorState {}
+            .Empty
+        }
+        "raise" => {
+            let given = args.bind(["number", "source", "description", "helpfile", "helpcontext"])?
+            let number = to_long(m.heap, plain(mut m, ask, given[0])?)?
+            let text = plain(mut m, ask, given[2])?
+            let source = plain(mut m, ask, given[1])?
+            let fault = Fault.with(number, text_or(m.heap, text, message(number))?)
+            if !source.is_missing() { fault.source = .Some(to_str(m.heap, source)?) }
+            fail fault
+        }
+        _ => { fail Fault.new(438) }
+    }
+}

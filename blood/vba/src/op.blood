@@ -1,0 +1,174 @@
+/// What the machine does: small steps with their operands. A statement becomes one or more of them.
+namespace vba
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    /// Puts `b` on the stack.
+    Push
+    /// The variable `b` of the kind `y` itself, so that a procedure can change it.
+    PushVariable
+    Pop
+    PushMe
+    PushApplication
+    /// The document of the module `a`.
+    PushDocument
+    /// The object that stands for the module `a`.
+    PushModule
+    /// An object of the class module `a`, or of the class with the name `a` when `x` is 1.
+    New
+    /// Makes the object of the variable `b` of the kind `y`, which was declared with `As New`.
+    Make
+    /// Whether the value on the stack is of the class with the name `a`.
+    IsOfClass
+    /// `[A1]`, with the constant `a` as the text.
+    Evaluate
+    Not
+    Negate
+    Is
+    /// Calculates `b` with `c`. How is in `x`.
+    Binary
+    /// The same, and the variable `a` of the kind `y` gets the result.
+    BinaryTo
+    /// The variable `a` of the kind `y` gets `b`.
+    Let
+    Set
+    /// Fails when the variable `b`, which nothing declares, is called with the name `a` and holds nothing.
+    Called
+    /// An item of `b` with `c` indexes, or what the default member of an object gives. A single index is `a`.
+    Index
+    /// An item of the variable `a` with `y` indexes gets `b`. A single index is `c`. `x` is 1 for Set.
+    LetIndex
+    /// The field with the place `c` of the record `b`.
+    Field
+    /// The member with the site `a` of the object before its arguments.
+    Get
+    /// Gives a member the value that is before the object. `x` is 1 for Set.
+    Put
+    /// The property of a standard module that the site `a` names gets the value before its arguments. `b` is the module.
+    PutProperty
+    /// Calls the procedure `b` with the site `a`. `x` is 1 when it belongs to the same object.
+    Call
+    /// The function `b` of the language with `c` arguments and the site `a`.
+    Function
+    /// A function of the application.
+    ApplicationFunction
+    /// Gives `c` arguments that a procedure may have changed back to where they came from.
+    WriteBack
+    // Places. They are on a stack of their own.
+    /// The variable `b` of the kind `y`.
+    PlaceVariable
+    /// The value on the stack.
+    PlaceValue
+    /// What the With block with the slot `c` is about.
+    PlaceWith
+    /// An item of the place, with the site `a`.
+    PlaceIndex
+    /// A member of the place, with the site `a`.
+    PlaceMember
+    /// The property of the standard module `b` with the site `a`.
+    PlaceProperty
+    /// Puts the value of the place on the stack.
+    ReadPlace
+    /// The place gets the value on the stack. `x` is 1 for Set. `y` is 1 when it does not matter if the place is no variable.
+    WritePlace
+    /// Puts the value of the place on the stack as an argument, and keeps the place.
+    Argument
+    // Jumps.
+    Jump
+    /// A jump back, over `c` statements.
+    JumpBack
+    JumpIf
+    JumpUnless
+    /// Whether `b` is true, as a value.
+    Test
+    /// Compares `b` with `c` and jumps to `a` when `y` is the result.
+    Compare
+    /// Starts to count the variable `b` of the kind `y`, with the slot `c`. The start, end, and step are on the stack.
+    For
+    Next
+    ForEach
+    NextEach
+    /// Jumps to `a` when the selected value in the slot `b` fits to `c`. The kind of the comparison is in `x`.
+    Case
+    /// The same for a value between the two on the stack.
+    CaseRange
+    // Statements.
+    /// Keeps the value on the stack in the slot `c`.
+    Keep
+    /// Keeps the place in the slot `c`, for With.
+    WithPlace
+    /// The value of the With block with the slot `c`.
+    With
+    /// Empties the slot `c`.
+    Forget
+    /// `x` is how, and `a` is the statement that it goes to.
+    OnError
+    Resume
+    GoSub
+    Return
+    /// Goes to one of `c` statements, from the place `a` on, by the number `b`. `x` is 1 for GoSub.
+    Choose
+    /// The place becomes an array with `c` dimensions, whose bounds are on the stack. `y` is the kind of the items when `a` is 1.
+    /// `x` is 1 when it keeps its content.
+    ReDim
+    /// Makes the array of the variable `b`, unless it is there. `y` is the kind of the items.
+    Declare
+    Erase
+    /// The place has a text. The start, the new text, and the length are on the stack. `x` is 1 for bytes.
+    SetMid
+    /// `x` is 1 for the right side.
+    Align
+    PrintValue
+    /// `Spc(b)`, or `Tab(b)` when `x` is 1.
+    PrintSpace
+    PrintColumn
+    PrintLine
+    PrintEnd
+    Raise
+    /// The event with the site `a` and `c` arguments.
+    RaiseEvent
+    /// Fails with the problem `a`.
+    Fail
+    Pause
+    Exit
+    End
+    /// The end of a statement that may have left something.
+    Clean
+}
+
+@derive(Copy)
+pub struct Op { pub code: Code, pub x: u8 = 0, pub y: u16 = 0, pub a: u32 = 0, pub b: u32 = 0, pub c: u32 = 0 }
+
+// Operands. The two highest bits say where a value is.
+
+/// The value on the stack, which is taken off.
+const STACK: u32 = 0xffff_ffff
+/// One of the constants of the machine.
+const IS_CONSTANT: u32 = 0x4000_0000
+/// A variable of a module: its number has 14 bits, and 16 are for its place.
+const IS_SHARED: u32 = 0x8000_0000
+/// A variable of the object whose procedure runs.
+const IS_OWN: u32 = 0xc000_0000
+const PLACE_BITS: u32 = 0x3fff_ffff
+
+priv fn shared_operand(module: u64, at: u32) -> u32 { IS_SHARED | (module.to_u32() << 16) | at }
+
+/// How two values are calculated, in one byte.
+priv fn packed(op: Operator, mixed: Mixed, ignores_case: bool) -> u8 {
+    let m: u8 = match mixed { .ByKind => 0, .AsText => 1, .AsNumbers => 2 }
+    operator_number(op) | (m << 5) | (if ignores_case { 128 } else { 0 })
+}
+
+priv fn unpacked_mixed(x: u8) -> Mixed { match (x >> 5) & 3 { 1 => .AsText, 2 => .AsNumbers, _ => .ByKind } }
+
+const OPERATORS: [Operator; 22] = [
+    .Add, .Subtract, .Multiply, .Divide, .WholeDivide, .Modulo, .Power, .Join, .Equal, .NotEqual, .Less, .LessOrEqual, .Greater
+    .GreaterOrEqual, .Is, .Like, .And, .Or, .Xor, .Equivalent, .Implies, .Add
+]
+
+priv fn operator_number(op: Operator) -> u8 {
+    for i in 0..21 { if OPERATORS[i] == op { return i.to_u8() } }
+    0
+}
+
+priv fn unpacked_operator(x: u8) -> Operator { OPERATORS[std.num.min((x & 31).to_u64(), 21)] }

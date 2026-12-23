@@ -1,0 +1,323 @@
+/// Finds out what names stand for: types, constants, and what variables hold at first.
+namespace vba
+
+/// How deep types and constants can be inside each other.
+const MAX_INNER: u32 = 100
+/// Arrays with more items than this are made anew for each variable, and not copied from one that stays.
+const MAX_SHARED_ITEMS: u64 = 1_000
+
+/// Classes that programs offer to macros, and that are not available here.
+const REFUSED_CLASSES: [str; 34] = [
+    "filesystemobject", "textstream", "file", "folder", "drive", "wshshell", "connection", "recordset", "command", "stream", "xmlhttp"
+    "xmlhttp60", "serverxmlhttp", "winhttprequest", "domdocument", "domdocument60", "internetexplorer", "htmldocument", "document"
+    "mailitem", "presentation", "database", "commandbar", "commandbarbutton", "commandbarcontrol", "vbproject", "vbcomponent"
+    "filedialog", "querytable", "oleobject", "dataobject", "ipicturedisp", "stdpicture", "paragraphs"
+]
+
+priv fn is_library_class(name: str) -> bool {
+    match name {
+        "collection" | "dictionary" | "errobject" | "arraylist" | "regexp" | "match" | "matchcollection" | "submatches" => true
+        _ => false
+    }
+}
+
+/// Finds a name that every module can use.
+priv fn shared_binding<A: Application>(m: Machine<A>, name: Name) -> Binding {
+    if m.shared.lookup(m.names.key(name)) is .Some(found) { return found }
+    let lower = m.names.lower(name).to_owned()
+    match lower { "vba" | "excel" | "vbaproject" | "scripting" | "msforms" | "stdole" => { return .Prefix }, _ => {} }
+    if function_named(lower) is .Some(at) { return .Function(at) }
+    if A.is_function(lower) { return .ApplicationFunction }
+    if known_constant(lower) is .Some(n) { return .Known(n) }
+    if known_text(lower) is .Some(at) { return .KnownText(at) }
+    if A.constant(lower) is .Some(n) { return .Known(n) }
+    if A.is_global(lower) { return .Global }
+    // Enumerations of the application, as in XlDirection.xlUp.
+    if is_enumeration(lower) { .Prefix } else { .Unknown }
+}
+
+/// Finds a name among the variables, constants, and procedures of a module.
+priv fn module_binding<A: Application>(m: Machine<A>, module: u64, name: Name, is_own: bool) -> Binding {
+    let e = members_of(m, module, m.names.key(name))
+    let code = m.modules[module]
+    let at_module = module.to_u32()
+    if e.variable != 0 && (is_own || code.variables[e.variable.to_u64() - 1].is_public) { return .Variable { module: at_module, at: e.variable - 1 } }
+    if e.constant != 0 && (is_own || code.constants[e.constant.to_u64() - 1].is_public) { return .Constant { module: at_module, at: e.constant - 1 } }
+    if e.first != 0 && (is_own || code.procedures[e.first.to_u64() - 1].is_public) { return .Procedure { module: at_module, at: e.first - 1 } }
+    .Unknown
+}
+
+// Types.
+
+/// The kind of a type. Names that are not known are an error.
+priv fn known_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, written: WrittenType) -> Kind fails { Fault } {
+    match written.form {
+        .Plain => { return written.kind }
+        .FixedString => { return m.heap.kind_of(.FixedString, "", written.count, VARIANT) }
+        .SizedString => {
+            let node = m.trees.add(Node { kind: .Name, a: written.name.at })
+            let length = to_long(m.heap, constant_value(mut m, ask, module, node, Map.new())?)?
+            if length <= 0 { fail Fault.new(5) }
+            return m.heap.kind_of(.FixedString, "", length.to_u32(), VARIANT)
+        }
+        .Named => {}
+    }
+    let key = m.names.key(written.name)
+    if record_type(m, module, key) is .Some(place) { return record_kind(mut m, ask, place)? }
+    let lower = m.names.lower(written.name).to_owned()
+    if class_with_key(m, key).is_some() { return m.heap.kind_of(.Class, lower, 0, VARIANT) }
+    if m.shared.lookup(key) is .Some(.Prefix) { return LONG }
+    for i in 0..m.modules.len() { for e in m.modules[i].enumerations { if m.names.key(e) == key { return LONG } } }
+    if is_enumeration(lower) { return LONG }
+    if A.is_class(lower) || is_library_class(lower) { return m.heap.kind_of(.Class, lower, 0, VARIANT) }
+    // What a class says that its enumerator is.
+    if lower == "iunknown" { return OBJECT }
+    if is_one_of(REFUSED_CLASSES, lower) { fail Fault.with(70, "Macros cannot use objects of the type $lower here.") }
+    fail invalid(m, "The type \"$lower\" is not known.")
+}
+
+@derive(Copy)
+priv struct TypePlace { module: u64, at: u64 }
+
+priv fn record_type<A: Application>(m: Machine<A>, module: u64, key: u32) -> Option<TypePlace> {
+    for at in 0..m.modules[module].types.len() { if m.names.key(m.modules[module].types[at].name) == key { return .Some(TypePlace { module, at }) } }
+    for i in 0..m.modules.len() {
+        for at in 0..m.modules[i].types.len() {
+            if m.modules[i].types[at].is_public && m.names.key(m.modules[i].types[at].name) == key { return .Some(TypePlace { module: i, at }) }
+        }
+    }
+    .None
+}
+
+priv fn record_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, place: TypePlace) -> Kind fails { Fault } {
+    let known = (place.module << 32) | place.at
+    if m.record_types.lookup(known) is .Some(id) { return m.heap.kind_of(.Record, "", id, VARIANT) }
+    m.depth += 1
+    let made = try new_record_kind(mut m, ask, place, known)
+    m.depth -= 1
+    made?
+}
+
+priv fn new_record_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, place: TypePlace, known: u64) -> Kind fails { Fault } {
+    // A type that has itself inside never ends.
+    if m.depth > MAX_INNER { fail Fault.new(28) }
+    let fields: Vec<Field> = []
+    let items: Vec<Value> = []
+    for i in 0..m.modules[place.module].types[place.at].fields.len() {
+        let field = m.modules[place.module].types[place.at].fields[i].clone()
+        let kind = declared_kind(mut m, ask, place.module, field)?
+        items.push(first_value(mut m, ask, place.module, field, kind)?)
+        fields.push(Field { name: m.names.lower(field.name).to_owned(), kind })
+    }
+    let name = m.names.shown(m.modules[place.module].types[place.at].name).to_owned()
+    let id = m.heap.record_types.len().to_u32()
+    m.heap.record_types.push(RecordType { name, fields })
+    m.record_types.insert(known, id)
+    let kind = m.heap.kind_of(.Record, "", id, VARIANT)
+    let depth = deepest(m.heap, items)?
+    let first = add_record(mut m.heap, Record { kind: id, items, depth })
+    m.defaults.insert(kind.at.to_u32(), pinned(mut m.heap, .Record(first)))
+    kind
+}
+
+/// The kind of a variable or field, where an array and `As New` have kinds of their own.
+priv fn declared_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, d: Declaration) -> Kind fails { Fault } {
+    let kind = known_kind(mut m, ask, module, d.kind)?
+    if d.is_array { return m.heap.kind_of(.List, "", 0, kind) }
+    if d.makes_object && m.heap.form(kind) == .Class {
+        let name = m.heap.kinds[kind.at.to_u64()].name.clone()
+        return m.heap.kind_of(.New, name, 0, VARIANT)
+    }
+    kind
+}
+
+/// What the items of an array of this kind are.
+priv fn element_of(h: Heap, kind: Kind) -> Kind { if h.form(kind) == .List { h.kinds[kind.at.to_u64()].element } else { VARIANT } }
+
+// First values.
+
+/// What a variable of a kind holds at first. It stays in the heap and can be shared.
+priv fn default_of<A: Application>(mut m: Machine<A>, kind: Kind) -> Value fails { Fault } {
+    if m.defaults.lookup(kind.at.to_u32()) is .Some(v) { return v }
+    let v: Value = match m.heap.form(kind) {
+        .Class | .New => .Nothing
+        .List => { let element = element_of(m.heap, kind); m.heap.unsized_array(element) }
+        .Constant => .Empty
+        .Record => { fail Fault.new(51) }
+        _ => {
+            if kind == VARIANT { return .Empty }
+            if kind == OBJECT { return .Nothing }
+            if kind == DATE { return .Date(0.0) }
+            coerce(mut m.heap, .Empty, kind)?
+        }
+    }
+    m.defaults.insert(kind.at.to_u32(), pinned(mut m.heap, v))
+    v
+}
+
+/// What a variable, a field, or the items of an array hold at first. The sizes of an array must be constants.
+priv fn first_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, d: Declaration, kind: Kind) -> Value fails { Fault } {
+    if !d.is_array || d.bounds.is_empty() { return default_of(mut m, kind)? }
+    let dimensions: Vec<Dimension> = []
+    for b in d.bounds {
+        let lower = m.modules[module].first_index
+        if b.lower != NONE { lower = to_long(m.heap, constant_value(mut m, ask, module, b.lower, Map.new())?)? }
+        let upper = to_long(m.heap, constant_value(mut m, ask, module, b.upper, Map.new())?)?
+        dimensions.push(Dimension.new(lower, upper)?)
+    }
+    fixed_array(mut m, dimensions, element_of(m.heap, kind))?
+}
+
+priv fn fixed_array<A: Application>(mut m: Machine<A>, dimensions: Vec<Dimension>, element: Kind) -> Value fails { Fault } {
+    let fill = default_of(mut m, element)?
+    let id = m.heap.new_array(dimensions, element, fill)?
+    m.heap.arrays[id.to_u64()].value.is_fixed = true
+    .Array(id)
+}
+
+/// Finds out the kinds of the variables of a module, once.
+priv fn prepare_layout<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64) fails { Fault } {
+    while m.layouts.len() < m.modules.len() { m.layouts.push(Layout { kinds: [], first_values: [], is_ready: false }) }
+    if m.layouts[module].is_ready { return }
+    let kinds: Vec<Kind> = []
+    let values: Vec<Value> = []
+    for i in 0..m.modules[module].variables.len() {
+        let d = m.modules[module].variables[i].clone()
+        let kind = declared_kind(mut m, ask, module, d)?
+        let v = first_value(mut m, ask, module, d, kind)?
+        kinds.push(kind)
+        values.push(pinned(mut m.heap, v))
+    }
+    m.layouts[module] = Layout { kinds, first_values: values, is_ready: true }
+}
+
+/// Adds the static variables of a procedure to those of its module. Gives the place of the first one.
+priv fn add_static<A: Application>(mut m: Machine<A>, module: u64, kind: Kind, value: Value) -> u32 fails { Fault } {
+    let at = m.layouts[module].kinds.len()
+    if at > MAX_VARIABLES { fail invalid(m, "The module has too many variables.") }
+    m.layouts[module].kinds.push(kind)
+    let made = pinned(mut m.heap, value)
+    if m.modules[module].is_class() {
+        m.layouts[module].first_values.push(made)
+    } else {
+        m.heap.objects[m.storages[module].to_u64()].value.items.push(made)
+    }
+    at.to_u32()
+}
+
+/// Makes the variables of all modules, unless they are there from before. Those of classes come with each object.
+priv fn prepare<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    if m.storages.len() == m.modules.len() { return }
+    m.storages.clear()
+    for i in 0..m.modules.len() {
+        if m.modules[i].is_class() {
+            m.storages.push(NONE)
+            continue
+        }
+        prepare_layout(mut m, ask, i)?
+        let object = empty_object(.Module, i.to_u32())
+        object.items = std.mem.take(mut m.layouts[i].first_values)
+        let id = add_object(mut m.heap, move object)
+        // The object holds them now.
+        for at in 0..m.heap.objects[id.to_u64()].value.items.len() { m.heap.let_go(m.heap.objects[id.to_u64()].value.items[at]) }
+        let _ignored = pinned(mut m.heap, .Object(id))
+        m.storages.push(id)
+    }
+}
+
+// Constants.
+
+/// The value of an expression in a declaration, which has to be a constant. `locals` are constants of a procedure.
+priv fn constant_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, at: u32, locals: Map<u32, Value>) -> Value fails { Fault } {
+    let node = m.trees.node(at)
+    match node.kind {
+        .Number => m.trees.numbers[node.a.to_u64()]
+        .Text => m.heap.text(m.trees.texts[node.a.to_u64()].clone())
+        .Name | .Member => {
+            let name = Name { at: if node.kind == .Name { node.a } else { node.b } }
+            if node.kind == .Name && locals.lookup(m.names.key(name)) is .Some(v) { return v }
+            let found = module_binding(m, module, name, true)
+            if found == .Unknown { found = shared_binding(m, name) }
+            match found {
+                .Constant { module: other, at: place } => constant_of(mut m, ask, other.to_u64(), place)?
+                .Known(n) => .Long(n)
+                .KnownText(place) => m.heap.text(text_constant(place))
+                _ => { fail invalid(m, "\"${m.names.shown(name)}\" is not a constant.") }
+            }
+        }
+        .Group => constant_value(mut m, ask, module, node.a, locals)?
+        .Negate => { let v = constant_value(mut m, ask, module, node.a, locals)?; negate(mut m.heap, v)? }
+        .Not => { let v = constant_value(mut m, ask, module, node.a, locals)?; not(m.heap, v)? }
+        .Binary => {
+            // Many operators in a row are as deep as there are of them, so this goes along them.
+            let rest: Vec<Node> = []
+            let first = at
+            while m.trees.node(first).kind == .Binary {
+                rest.push(m.trees.node(first))
+                first = m.trees.node(first).a
+            }
+            let value = constant_value(mut m, ask, module, first, locals)?
+            while rest.len() > 0 {
+                let next = rest.pop() catch { NotFound { .. } => { break } }
+                let other = constant_value(mut m, ask, module, next.b, locals)?
+                value = calculate(mut m.heap, next.operator, value, other, false, .ByKind)?
+            }
+            value
+        }
+        .Call => {
+            let callee = m.trees.node(node.a)
+            if callee.kind != .Name { fail invalid(m, "A constant has a value that is not constant.") }
+            let name = Name { at: callee.a }
+            let .Some(function) = function_named(m.names.lower(name)) else { fail invalid(m, "\"${m.names.shown(name)}\" is not a constant.") }
+            let first = m.stack.len()
+            for i in 0..node.c.to_u64() {
+                let argument = m.trees.written[node.b.to_u64() + i].node
+                if argument == NONE { continue }
+                let v = try constant_value(mut m, ask, module, argument, locals)
+                match v { .Ok(value) => { m.stack.push(value) }, .Err(e) => { cut_stack(mut m, first); fail e } }
+            }
+            let result = try call_function(mut m, ask, function, first, NONE)
+            cut_stack(mut m, first)
+            result?
+        }
+        _ => { fail invalid(m, "A constant has a value that is not constant.") }
+    }
+}
+
+/// Takes everything from a place on off the stack. Nothing there counts as held.
+priv fn cut_stack<A: Application>(mut m: Machine<A>, to: u64) { m.stack.truncate(to) }
+
+/// The value of a constant of a module.
+priv fn constant_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, at: u32) -> Value fails { Fault } {
+    let known = (module << 32) | at.to_u64()
+    if m.known.lookup(known) is .Some(value) {
+        let .Some(v) = value else { fail invalid(m, "A constant depends on itself.") }
+        return v
+    }
+    if m.depth > MAX_INNER { fail Fault.new(28) }
+    m.known.insert(known, .None)
+    m.depth += 1
+    let result = try new_constant(mut m, ask, module, at)
+    m.depth -= 1
+    let value = result?
+    m.known.insert(known, .Some(pinned(mut m.heap, value)))
+    value
+}
+
+priv fn new_constant<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, at: u32) -> Value fails { Fault } {
+    let node = m.modules[module].constants[at.to_u64()].value
+    let kind = known_kind(mut m, ask, module, m.modules[module].constants[at.to_u64()].kind)?
+    let value: Value = .Long(0)
+    if node != NONE {
+        value = constant_value(mut m, ask, module, node, Map.new())?
+    } else if m.modules[module].constants[at.to_u64()].previous != NONE {
+        // Counts up from the last member that has a value, without going back step by step.
+        let first = at
+        while m.modules[module].constants[first.to_u64()].value == NONE && m.modules[module].constants[first.to_u64()].previous != NONE {
+            first = m.modules[module].constants[first.to_u64()].previous
+        }
+        let start = to_whole(m.heap, constant_of(mut m, ask, module, first)?)?
+        value = whole_value(start + (at - first).to_i64())
+    }
+    coerce(mut m.heap, value, kind)?
+}

@@ -1,0 +1,135 @@
+namespace vba
+
+/// What a test hears from a macro.
+pub struct Heard { pub lines: Vec<str>, pub answers: Vec<str>, pub messages: Vec<str>, pub now: f64 = 46_000.5, pub elapsed: u64 = 0 }
+
+pub fn Heard.new(answers: Vec<str>) -> Heard { Heard { lines: [], answers: answers.clone(), messages: [] } }
+
+/// Answers like a person who gave the answers before.
+pub fn Heard.answer(mut h: Heard, r: Request) -> Reply {
+    match r {
+        .Message(m) => {
+            h.messages.push("${m.title}|${m.text}")
+            if h.answers.is_empty() { return .Button(if m.buttons.is_empty() { .None } else { .Some(m.buttons[0]) }) }
+            let wanted = h.answers.remove(0) catch { NotFound { .. } => { return .Done } }
+            for b in m.buttons { if b.label() == wanted { return .Button(.Some(b)) } }
+            .Button(.None)
+        }
+        .Question(q) => {
+            h.messages.push("${q.title}|${q.text}|${q.default}")
+            if h.answers.is_empty() { return .Text(.None) }
+            let answer = h.answers.remove(0) catch { NotFound { .. } => { return .Done } }
+            .Text(.Some(answer))
+        }
+        .Print(line) => { h.lines.push(line.clone()); .Done }
+        .IsStopped => .Bool(false)
+        .Now => .Date(h.now)
+        .Elapsed => .Count(h.elapsed)
+        .Sleep(n) => { h.elapsed += n; .Done }
+        .Exchange(_, _) => .Text(.None)
+    }
+}
+
+/// Runs the Sub `Test` of a module, and gives what it printed, with bars between the lines. An error is the last line.
+pub fn run_text(text: str) -> str { run_sources([Source { name: "Module1", text: text.clone() }]) }
+
+pub fn run_sources(sources: Vec<Source>) -> str {
+    let m = new_machine(NoApplication {}, sources, "", ASSISTANT, 7)
+    let heard = Heard.new([])
+    let result = try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, macros(sources), "Test")
+    if result is .Err(fault) { heard.lines.push(fault.shown()) }
+    std.text.join(heard.lines, "|")
+}
+
+/// The lines of a Sub.
+pub fn run_lines(lines: str) -> str { run_text("Sub Test()\n$lines\nEnd Sub\n") }
+
+/// Says which program did not do what it should, and counts it.
+pub fn same(made: str, wanted: str, program: str) -> u64 {
+    if made == wanted { return 0 }
+    let _ignored = dbg("$program\n=> $made\nnot $wanted")
+    1
+}
+
+/// Checks what small programs print. Each is the lines of a Sub.
+pub fn check_lines(cases: Vec<(str, str)>) {
+    let wrong: u64 = 0
+    for c in cases { wrong += same(run_lines(c.0), c.1, c.0) }
+    assert wrong == 0
+}
+
+test "numbers and variables" {
+    let cases: Vec<(str, str)> = [
+        ("Debug.Print 1 + 2", " 3 "), ("Dim a As Long\na = 5\na = a * 2 + 1\nDebug.Print a", " 11 "), ("x = 3: y = x / 2\nDebug.Print y; x", " 1.5  3 ")
+        ("Dim i As Integer\ni = 32767\ni = i + 1", "Module1, line 4: Overflow. (error 6)"), ("Debug.Print \"a\" & 1 & True", "a1True")
+        ("Dim s, i\nFor i = 1 To 5\ns = s + i\nNext\nDebug.Print s, i", " 15            6 ")
+        ("Dim a(3) As Long, i As Long\nFor i = 0 To 3\na(i) = i * i\nNext\nDebug.Print a(0); a(1); a(2); a(3)", " 0  1  4  9 ")
+        ("Dim i\nDo While i < 3\ni = i + 1\nIf i = 2 Then Debug.Print \"two\"\nLoop\nDebug.Print i", "two| 3 ")
+        ("For Each x In y\nNext", "Module1, line 2: Type mismatch. (error 13)")
+        ("Select Case 5\nCase 1, 2\nDebug.Print \"a\"\nCase 3 To 6\nDebug.Print \"b\"\nCase Else\nDebug.Print \"c\"\nEnd Select", "b")
+        ("On Error Resume Next\nx = 1 / 0\nDebug.Print Err.Number", " 11 ")
+        ("On Error GoTo bad\nx = 1 / 0\nExit Sub\nbad:\nDebug.Print \"bad\"\nResume Next", "bad")
+    ]
+    check_lines(cases)
+}
+
+test "procedures" {
+    assert run_text("Sub Test()\nDim a\na = 1\nChange a\nDebug.Print a; Twice(a)\nEnd Sub\nSub Change(x)\nx = x + 1\nEnd Sub\nFunction Twice(ByVal n As Long) As Long\nTwice = n * 2\nEnd Function") == " 2  4 "
+    assert run_text("Sub Test()\nDebug.Print Fib(15)\nEnd Sub\nFunction Fib(n)\nIf n < 2 Then\nFib = n\nElse\nFib = Fib(n - 1) + Fib(n - 2)\nEnd If\nEnd Function") == " 610 "
+}
+
+test "a class can say what For Each goes over, and what its default member is" {
+    let list = Source {
+        name: "List", kind: .Class, default_member: .Some("Item"), enumerator: .Some("NewEnum")
+        text: "Private c As New Collection\nSub Add(x)\nc.Add x\nEnd Sub\nProperty Get Item(i)\nItem = c(i)\nEnd Property\nProperty Get NewEnum() As IUnknown\nSet NewEnum = c.[_NewEnum]\nEnd Property"
+    }
+    let main = Source { name: "Module1", text: "Sub Test()\nDim l As New List\nl.Add 4\nl.Add \"b\"\nFor Each x In l\nDebug.Print x\nNext\nDebug.Print l(2)\nDim u As stdole.IUnknown\nDebug.Print u Is Nothing\nEnd Sub" }
+    assert run_sources([list, main]) == " 4 |b|b|True"
+}
+
+test "names in brackets are names when something is called so" {
+    assert run_text("Enum Kind\n[Big One] = 7\nEnd Enum\nSub Test()\nDim [my value]\n[my value] = [Big One] + 1\nDebug.Print [My Value]\nEnd Sub") == " 8 "
+}
+
+test "objects that a macro still holds end with it" {
+    let thing = Source { name: "Thing", kind: .Class, text: "Public Name\nPrivate Sub Class_Terminate()\nDebug.Print Name & \" ends\"\nEnd Sub" }
+    let main = Source { name: "Module1", text: "Sub Test()\nDim a As New Thing, b As New Thing\na.Name = \"a\"\nb.Name = \"b\"\nSet a = Nothing\nDebug.Print \"last line\"\nEnd Sub" }
+    assert run_sources([thing, main]) == "a ends|last line|b ends"
+}
+
+test "arguments of an event are worked out once for all who listen" {
+    let bell = Source { name: "Bell", kind: .Class, text: "Event Rang(ByVal n)\nSub Ring()\nRaiseEvent Rang(Following())\nEnd Sub" }
+    let ear = Source { name: "Ear", kind: .Class, text: "Public WithEvents b As Bell\nPrivate Sub b_Rang(ByVal n)\nDebug.Print n\nEnd Sub" }
+    let main = Source {
+        name: "Module1"
+        text: "Public count\nFunction Following()\ncount = count + 1\nFollowing = count\nEnd Function\nSub Test()\nDim b As New Bell, x As New Ear, y As New Ear\nSet x.b = b\nSet y.b = b\nb.Ring\nDebug.Print count\nEnd Sub"
+    }
+    assert run_sources([bell, ear, main]) == " 1 | 1 | 1 "
+}
+
+test "exact Currency, and functions that take arguments by name" {
+    let cases: Vec<(str, str)> = [
+        ("Debug.Print 922337203685477.5807@", " 922337203685477.5807 "), ("Debug.Print 900000000000000.0001@ + 0.0001@", " 900000000000000.0002 ")
+        ("Debug.Print Format(Expression:=1234.5, Format:=\"#,##0.00\")", "1,234.50")
+        ("Debug.Print InStr(Start:=2, String1:=\"abcabc\", String2:=\"a\")", " 4 "), ("Debug.Print Left(Length:=2, String:=\"hello\")", "he")
+    ]
+    check_lines(cases)
+}
+
+test "InStrRev finds what a search step by step finds" {
+    let program = "Sub Test()\nDim wrong As Long, n As Long, s As String, t As String, i As Long, k As Long, p As Long\nFor n = 1 To 400\ns = \"\"\nFor i = 1 To 90\ns = s & Chr(97 - (((i * i + n * i) Mod (2 + n Mod 5)) = 0))\nNext\nt = Mid(s, 1 + n Mod 40, 1 + n Mod 45)\np = 0\nFor k = 91 - Len(t) To 1 Step -1\nIf Mid(s, k, Len(t)) = t Then\np = k\nExit For\nEnd If\nNext\nIf InStrRev(s, t) <> p Or p = 0 Then wrong = wrong + 1\nNext\nDebug.Print wrong\nEnd Sub"
+    assert run_text(program) == " 0 "
+}
+
+test "long lists of branches are read in one pass" {
+    let text = "Sub Test()\nIf x = 1 Then\n"
+    for i in 2..100_000 { text.push("ElseIf x = $i Then\n") }
+    text.push("Else\nDebug.Print \"ok\"\nEnd If\nEnd Sub")
+    assert run_text(text) == "ok"
+}
+
+test "an object of a class can be a key" {
+    let thing = Source { name: "Thing", kind: .Class, text: "Public Name" }
+    let main = Source { name: "Module1", text: "Sub Test()\nDim a As New Thing, b As New Thing, c As New Thing, d\nSet d = CreateObject(\"Scripting.Dictionary\")\na.Name = \"a\"\nd.Add a, 1\nd(b) = 2\nd(b) = d(b) + 1\nDebug.Print d.Count; d(a); d(b); d.Exists(c)\nFor Each k In d.Keys\nDebug.Print k Is a\nNext\nd.Key(a) = c\nDebug.Print d.Exists(a); d(c)\nEnd Sub" }
+    assert run_sources([thing, main]) == " 2  1  3 False|True|False|False 1 "
+}

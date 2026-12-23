@@ -1,0 +1,145 @@
+/// What an application such as Excel gives to macros.
+namespace vba
+
+/// The objects of an application, which the language knows nothing about.
+///
+/// A macro sees each of them as a [[Thing]]: a few numbers that the application chooses. The machine makes objects of them, keeps
+/// them in variables, and asks here for their members. All functions get the whole machine. The state of the application is in
+/// `m.app`. Those that can take long or call code of the macro also get `ask`, which goes to the [[Host]].
+///
+/// A value that the application keeps for later must be held with `m.heap.hold(v)`, and let go with `m.heap.let_go(v)`. Otherwise it
+/// is gone after the statement.
+///
+/// Names come in lower case. A function that does not know a member gives the error 438, `Fault.new(438)`. The machine adds the name.
+pub trait Application {
+    /// Whether every module can use a name without an object before it, such as `Range`. It is then a member of [[application]].
+    fn is_global(name: str) -> bool { false }
+
+    /// The object behind the names of [[is_global]].
+    fn application(m: Machine<Self>) -> Thing { Thing { kind: 1 } }
+
+    /// Whether a name is a class of the application, for declarations and `TypeOf`.
+    fn is_class(name: str) -> bool { false }
+
+    /// The value of a constant that [[known_constant]] doesn't have.
+    fn constant(name: str) -> Option<i32> { .None }
+
+    /// What `New` makes of a class of the application.
+    fn create(mut m: Machine<Self>, ask: Request -> Reply, class: str) -> Option<Value> fails { Fault } { .None }
+
+    /// Whether code in the module of a document or form can use a name as a member of that document or form.
+    fn is_own(m: Machine<Self>, module: str, name: str) -> bool { false }
+
+    /// The document that a module belongs to, by the name of the module.
+    fn document(m: Machine<Self>, module: str) -> Option<Thing> { .None }
+
+    /// The module with the code of a document, whose procedures and variables are also its members.
+    fn code_name(m: Machine<Self>, thing: Thing) -> Option<str> { .None }
+
+    /// Whether a thing is of a class.
+    fn is_a(m: Machine<Self>, thing: Thing, class: str) -> bool { false }
+
+    /// Whether two things are the same one, for `Is`.
+    fn is_same(m: Machine<Self>, a: Thing, b: Thing) -> bool { a == b }
+
+    /// What `TypeName` says.
+    fn type_name(m: Machine<Self>, thing: Thing) -> str { "Object" }
+
+    /// Reads a member or calls a method. The name of the default member is empty.
+    ///
+    /// When it doesn't look at the arguments, they belong to what it gives back, as in `sheet.UsedRange(1, 1)`.
+    fn get(mut m: Machine<Self>, ask: Request -> Reply, thing: Thing, name: str, mut args: Args) -> Value fails { Fault } { fail Fault.new(438) }
+
+    /// Gives a member a value.
+    fn put(mut m: Machine<Self>, ask: Request -> Reply, thing: Thing, name: str, mut args: Args, value: Value) fails { Fault } {
+        fail Fault.new(438)
+    }
+
+    /// How many items For Each finds, when [[item]] makes them one by one. That's for things that can have very many.
+    fn count(mut m: Machine<Self>, thing: Thing) -> Option<u64> fails { Fault } { .None }
+
+    fn item(mut m: Machine<Self>, thing: Thing, at: u64) -> Value fails { Fault } { fail Fault.new(438) }
+
+    /// Everything that For Each goes through.
+    fn items(mut m: Machine<Self>, ask: Request -> Reply, thing: Thing) -> Vec<Value> fails { Fault } { fail Fault.new(438) }
+
+    /// `[A1]`
+    fn evaluate(mut m: Machine<Self>, ask: Request -> Reply, text: str) -> Value fails { Fault } { fail Fault.new(438) }
+
+    /// Whether the application has a function that is used like one of the language, such as `Load`.
+    fn is_function(name: str) -> bool { false }
+
+    fn call(mut m: Machine<Self>, ask: Request -> Reply, name: str, mut args: Args) -> Value fails { Fault } { fail Fault.new(35) }
+
+    /// The functions for loans and savings, such as `PMT`, which Excel's formulas have too. The name is in capital letters.
+    fn financial(mut m: Machine<Self>, ask: Request -> Reply, name: str, values: Vec<Value>) -> Value fails { Fault } {
+        fail Fault.with(438, "\"$name\" does not work here.")
+    }
+
+    /// Lets the application do what waits, as `DoEvents` asks for.
+    fn do_events(mut m: Machine<Self>, ask: Request -> Reply) fails { Fault } {}
+
+    /// Makes a form of a module, which [[Machine.new_instance]] made the object of. Gives the thing that stands for the form.
+    fn new_form(mut m: Machine<Self>, ask: Request -> Reply, module: str, object: u32, is_default: bool) -> Thing fails { Fault } {
+        fail Fault.with(429, "Macros cannot show forms here.")
+    }
+
+    /// Says whether a member of the application is at work, and gives what was said before. The machine says no before it runs code
+    /// of the macro, and afterwards what it was. For an application that tells events only when its own work is done.
+    fn set_inside(mut m: Machine<Self>, is_inside: bool) -> bool { false }
+
+    /// Comes before the person sees a message, so that what was done so far is visible behind it.
+    fn publish(mut m: Machine<Self>, ask: Request -> Reply) fails { Fault } {}
+
+    /// No variable holds a thing any more.
+    fn dropped(mut m: Machine<Self>, thing: Thing) {}
+
+    /// The `End` statement empties all variables.
+    fn forget(mut m: Machine<Self>, ask: Request -> Reply) fails { Fault } {}
+}
+
+/// Arguments of a member of the application.
+pub struct Args {
+    pub values: Vec<Value>
+    pub names: Vec<NamedValue>
+    /// Whether the member looked at them. Otherwise they belong to what it gives back.
+    pub is_used: bool
+}
+
+/// `name` is in lower case.
+pub struct NamedValue { pub name: str, pub value: Value }
+
+pub fn Args.new(move values: Vec<Value>) -> Args { Args { values, names: [], is_used: false } }
+
+pub fn Args.is_empty(a: Args) -> bool { a.values.is_empty() && a.names.is_empty() }
+
+/// All values in their order, for members that take any number of them.
+pub fn Args.all(mut a: Args) -> Vec<Value> {
+    a.is_used = true
+    a.values.clone()
+}
+
+/// One value for each parameter, by its place or by its name in lower case. Those that are left out are `Missing`.
+pub fn Args.bind(mut a: Args, parameters: [str]) -> Vec<Value> fails { Fault } {
+    a.is_used = true
+    if a.values.len() > parameters.len() { fail Fault.new(450) }
+    let out = a.values.clone()
+    while out.len() < parameters.len() { out.push(.Missing) }
+    for n in a.names {
+        let is_known = false
+        for i in 0..parameters.len() {
+            if parameters[i] == n.name {
+                out[i] = n.value
+                is_known = true
+            }
+        }
+        if !is_known { fail Fault.with(448, "There is no argument \"${n.name}\".") }
+    }
+    out
+}
+
+/// An application with nothing in it, for macros that only calculate.
+@derive(Copy)
+pub struct NoApplication {}
+
+impl Application for NoApplication {}

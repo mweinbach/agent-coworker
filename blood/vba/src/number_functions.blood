@@ -1,0 +1,226 @@
+/// The functions for numbers, dates, and times.
+namespace vba
+
+priv fn size_of_number(mut h: Heap, v: Value) -> Value fails { Fault } {
+    match v {
+        .Null | .Byte(_) => v
+        .Integer(x) => if x == -32_768 { .Long(32_768) } else { .Integer(if x < 0 { -x } else { x }) }
+        .Long(x) => { let wide = x.to_i64(); whole_value(if wide < 0 { -wide } else { wide }) }
+        .Single(x) => .Single(if x < 0.0 { -x } else { x })
+        .Currency(x) => .Currency(if x == std.i64.MIN { std.i64.MAX } else if x < 0 { -x } else { x })
+        .LongLong(x) => if x == std.i64.MIN { .Double(9_223_372_036_854_775_808.0) } else { .LongLong(if x < 0 { -x } else { x }) }
+        .Decimal(at) => h.new_decimal(h.decimal(at).abs())
+        _ => finite(to_double(h, v)?.abs())?
+    }
+}
+
+priv fn sign_of(h: Heap, v: Value) -> Value fails { Fault } {
+    if v is .Null { return .Null }
+    let number = to_double(h, v)?
+    .Integer(if number > 0.0 { 1 } else if number < 0.0 { -1 } else { 0 })
+}
+
+priv fn converted(mut h: Heap, v: Value, kind: Kind) -> Value fails { Fault } {
+    if v is .Error(_) { fail Fault.new(13) }
+    coerce(mut h, v, kind)?
+}
+
+/// Rounds and keeps the type.
+priv fn rounded_value(mut h: Heap, v: Value, places: u32, how: Rounding) -> Value fails { Fault } {
+    match v {
+        .Null | .Byte(_) | .Integer(_) | .Long(_) | .LongLong(_) => v
+        .Bool(_) | .Empty => .Integer(to_whole(h, v)?.to_i16())
+        .Single(x) => .Single(rounded_double(x.to_f64(), places, how).to_f32())
+        .Date(x) => .Date(rounded_double(x, places, how))
+        .Currency(x) => .Currency(Decimal.from_currency(x).rounded(places, how).to_currency()?)
+        .Decimal(at) => h.new_decimal(h.decimal(at).rounded(places, how))
+        _ => .Double(rounded_double(to_double(h, v)?, places, how))
+    }
+}
+
+priv fn rounded_double(v: f64, places: u32, how: Rounding) -> f64 {
+    match how {
+        .Down => v.floor()
+        .Zero => v.trunc()
+        _ => rounded_to(v, places)
+    }
+}
+
+/// Rounds to this many digits. A half goes to the even neighbor.
+priv fn rounded_to(v: f64, places: u32) -> f64 {
+    let scale: f64 = 1.0
+    for i in 0..places { scale = scale * 10.0 }
+    let scaled = v * scale
+    if !scaled.is_finite() || scaled.abs() > 1e15 || scaled == scaled.trunc() { return v }
+    // Removes the last bits, so that 2.675 counts as a half.
+    let clean = parse_double(std.text.fmt_f64_fixed_ties_even(scaled, 9)) ?? scaled
+    clean.round_ties_even() / scale
+}
+
+/// The next number of the same series that VBA gives.
+@overflow(wrap)
+priv fn next_random<A: Application>(mut m: Machine<A>, a: Value) -> Value fails { Fault } {
+    let number = if a is .Missing { 1.0 } else { to_double(m.heap, a)? }
+    if number < 0.0 {
+        let bits = number.to_f32().to_bits()
+        m.random = (bits + (bits >> 24)) & 0xff_ffff
+    }
+    if number != 0.0 { m.random = (m.random * 0x43fd_43fd + 0xc3_9ec3) & 0xff_ffff }
+    .Single(m.random.to_f32() / 16_777_216.0)
+}
+
+priv fn seed_random<A: Application>(mut m: Machine<A>, ask: Request -> Reply, a: Value) fails { Fault } {
+    let start = if a is .Missing { now_of(ask).fract() * 86_400.0 } else { to_double(m.heap, a)? }
+    // Two bytes come from the number, and the last one stays from before.
+    let bits = (start.to_bits() >> 32).to_u32()
+    m.random = (((bits ^ (bits >> 16)) & 0xffff) << 8) | (m.random & 0xff)
+}
+
+// Dates.
+
+/// A time without parts of seconds.
+priv fn whole_seconds(serial: f64) -> f64 {
+    let day = serial.floor()
+    with_time(day, ((serial - day) * 86_400.0 + 0.000_01).floor())
+}
+
+@derive(Copy, Eq)
+priv enum DatePart { Year, Month, Day, Hour, Minute, Second }
+
+priv fn date_part(h: Heap, v: Value, which: DatePart) -> Value fails { Fault } {
+    if v is .Null { return .Null }
+    let p = date_parts(to_date(h, v, h.this_year)?)
+    .Integer((match which { .Year => p.year, .Month => p.month, .Day => p.day, .Hour => p.hour, .Minute => p.minute, .Second => p.second }).to_i16())
+}
+
+priv fn valid_date(serial: Option<f64>) -> Value fails { Fault } {
+    let .Some(date) = serial else { fail Fault.new(5) }
+    if !is_date(date) { fail Fault.new(5) }
+    .Date(date)
+}
+
+priv fn date_from(h: Heap, v: Value) -> f64 fails { Fault } {
+    if v is .Text(t) { return parse_date(h.str_of(t), h.this_year) ?? fail Fault.new(13) }
+    to_date(h, v, h.this_year)?
+}
+
+/// The day that a week starts with, where zero is Sunday.
+priv fn first_day(h: Heap, v: Value) -> i32 fails { Fault } {
+    let day = long_or(h, v, 1)?
+    if day < 0 || day > 7 { fail Fault.new(5) }
+    if day == 0 { 0 } else { day - 1 }
+}
+
+/// The number of a day in a week that starts with the day `first`, counted from 1.
+priv fn weekday_from(serial: f64, first: i32) -> i64 { (date_parts(serial).weekday + 7 - first.to_i64()) % 7 + 1 }
+
+priv fn cut_name(mut h: Heap, name: str, is_short: Value) -> Value fails { Fault } {
+    let cuts = if is_short is .Missing { false } else { to_bool(h, is_short)? }
+    h.text(if cuts { name[0..3].clone() } else { name.clone() })
+}
+
+priv fn add_to_date(h: Heap, unit: Value, number: Value, date: Value) -> Value fails { Fault } {
+    let count = to_double(h, number)?.trunc()
+    let serial = to_date(h, date, h.this_year)?
+    let interval = std.text.lower(to_str(h, unit)?)
+    match interval {
+        "yyyy" => valid_date(added_months(serial, count * 12.0))?
+        "q" => valid_date(added_months(serial, count * 3.0))?
+        "m" => valid_date(added_months(serial, count))?
+        "y" | "d" | "w" => valid_date(.Some(serial + count))?
+        "ww" => valid_date(.Some(serial + count * 7.0))?
+        "h" => valid_date(.Some(added_seconds(serial, count * 3600.0)))?
+        "n" => valid_date(.Some(added_seconds(serial, count * 60.0)))?
+        "s" => valid_date(.Some(added_seconds(serial, count)))?
+        _ => { fail Fault.new(5) }
+    }
+}
+
+priv fn added_months(serial: f64, months: f64) -> Option<f64> {
+    if months.abs() > 1_000_000.0 { return .None }
+    add_months(serial, months.to_i64())
+}
+
+/// Time is added in seconds, so that many small steps do not drift.
+priv fn added_seconds(serial: f64, seconds: f64) -> f64 { ((serial * 86_400.0).round() + seconds) / 86_400.0 }
+
+priv fn date_difference(h: Heap, unit: Value, a: Value, b: Value, c: Value) -> Value fails { Fault } {
+    let from = to_date(h, a, h.this_year)?
+    let to = to_date(h, b, h.this_year)?
+    let p = date_parts(from)
+    let q = date_parts(to)
+    let first = first_day(h, c)?.to_f64()
+    let interval = std.text.lower(to_str(h, unit)?)
+    let v: f64 = match interval {
+        "yyyy" => (q.year - p.year).to_f64()
+        "q" => (q.year * 4 + (q.month - 1) / 3 - p.year * 4 - (p.month - 1) / 3).to_f64()
+        "m" => ((q.year - p.year) * 12 + q.month - p.month).to_f64()
+        "y" | "d" => to.floor() - from.floor()
+        "w" => ((to.floor() - from.floor()) / 7.0).trunc()
+        // December 30, 1899 was a Saturday, so this Sunday starts a week.
+        "ww" => ((to.floor() - 1.0 - first) / 7.0).floor() - ((from.floor() - 1.0 - first) / 7.0).floor()
+        "h" => units_of(to, 3600.0) - units_of(from, 3600.0)
+        "n" => units_of(to, 60.0) - units_of(from, 60.0)
+        "s" => units_of(to, 1.0) - units_of(from, 1.0)
+        _ => { fail Fault.new(5) }
+    }
+    if !fits_long(v.to_i64()) { fail Fault.new(6) }
+    .Long(v.to_i32())
+}
+
+priv fn units_of(serial: f64, seconds: f64) -> f64 { ((serial * 86_400.0).round() / seconds).floor() }
+
+priv fn part_of_date(h: Heap, unit: Value, date: Value, first: Value, rule: Value) -> Value fails { Fault } {
+    let start = first_day(h, first)?
+    let serial = to_date(h, date, h.this_year)?
+    let p = date_parts(serial)
+    let interval = std.text.lower(to_str(h, unit)?)
+    let v: i64 = match interval {
+        "yyyy" => p.year
+        "q" => (p.month - 1) / 3 + 1
+        "m" => p.month
+        "y" => day_of_year(serial)
+        "d" => p.day
+        "w" => weekday_from(serial, start)
+        "ww" => week_of(serial, Weeks { first_day: start, rule: long_or(h, rule, 1)? })
+        "h" => p.hour
+        "n" => p.minute
+        "s" => p.second
+        _ => { fail Fault.new(5) }
+    }
+    .Integer(v.to_i16())
+}
+
+priv fn day_of_year(serial: f64) -> i64 {
+    (serial.floor() - (date_from_parts(date_parts(serial).year, 1, 1) ?? serial)).to_i64() + 1
+}
+
+/// How weeks are counted: the day that starts one, where zero is Sunday, and which one is the first of the year.
+@derive(Copy)
+pub struct Weeks { pub first_day: i32, pub rule: i32 }
+
+pub const USUAL_WEEKS: Weeks = Weeks { first_day: 0, rule: 1 }
+
+/// The number of the week in its year.
+priv fn week_of(date: f64, weeks: Weeks) -> i64 {
+    let year = date_parts(date).year
+    let serial = date.floor()
+    let first = first_week(year, serial, weeks)
+    if serial < first {
+        first = first_week(year - 1, serial, weeks)
+    } else if weeks.rule != 1 && weeks.rule != 0 && serial >= first_week(year + 1, serial, weeks) {
+        first = first_week(year + 1, serial, weeks)
+    }
+    ((serial - first) / 7.0).floor().to_i64() + 1
+}
+
+/// The day that the first week of a year starts with.
+priv fn first_week(year: i64, serial: f64, weeks: Weeks) -> f64 {
+    let new_year = date_from_parts(year, 1, 1) ?? serial
+    let weekday = weekday_from(new_year, weeks.first_day) - 1
+    // The first day of the week that has January 1 in it.
+    let week = new_year - weekday.to_f64()
+    let days_in_year = 7 - weekday
+    let is_first = match weeks.rule { 2 => days_in_year >= 4, 3 => days_in_year == 7, _ => true }
+    if is_first { week } else { week + 7.0 }
+}

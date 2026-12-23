@@ -1,0 +1,30 @@
+namespace vba
+
+test "dates are read and written" {
+    let cases: Vec<(str, str)> = [
+        ("1/31/2026", "1/31/2026"), ("2026-01-31 14:05", "1/31/2026 2:05:00 PM"), ("31 January 2026", "1/31/2026")
+        ("Jan 5, 2026 9:30 am", "1/5/2026 9:30:00 AM"), ("31/1/26", "1/31/2026"), ("12:00 AM", "12:00:00 AM")
+        ("6:15:20 PM", "6:15:20 PM"), ("12/30/1899 6:00", "6:00:00 AM"), ("1/1/1800", "1/1/1800"), ("4 PM", "4:00:00 PM")
+        ("Friday, March 6, 2026", "3/6/2026"), ("Mar 2024", "3/1/2024"), ("5 May", "5/5/2030"), ("1/1/1800 6:00", "1/1/1800 6:00:00 AM")
+    ]
+    for c in cases {
+        let .Some(date) = parse_date(c.0, 2030) else { assert c.0 == "a date"; continue }
+        assert date_text(date) == c.1
+    }
+    for bad in ["", "abc", "2/30/2026", "13/13/2026", "25:00", "1234", "1.5", "é", "1/2/3/4", "13 PM", "1:2:3:4", "-1/2/2020x"] {
+        assert parse_date(bad, 2030).is_none()
+    }
+    assert parse_date("3/1/1900", 2030) == .Some(61.0)
+    assert add_months(parse_date("1/31/2024", 2030) ?? 0.0, 1) == parse_date("2/29/2024", 2030)
+    assert add_months(0.0, 999_999_999_999) == .None
+}
+
+test "days have their parts" {
+    let p = date_parts(45_000.75)
+    assert p == DateParts { year: 2023, month: 3, day: 15, weekday: 3, hour: 18, minute: 0, second: 0 }
+    assert date_parts(-1.25) == DateParts { year: 1899, month: 12, day: 29, weekday: 5, hour: 6, minute: 0, second: 0 }
+    assert date_from_parts(2024, 13, 1) == date_from_parts(2025, 1, 1)
+    assert date_from_parts(2024, 3, 0) == date_from_parts(2024, 2, 29)
+    assert date_from_parts(10_000, 1, 1) == .None
+    assert date_from_parts(std.i64.MAX, 1, 1) == .None
+}

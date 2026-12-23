@@ -1,0 +1,498 @@
+/// The functions of the language, by name.
+namespace vba
+
+/// What a function does.
+@derive(Copy, Eq, Show)
+priv enum Builtin {
+    Abs, Array, Asc, AscB, AscW, Atn, Beep, CallByName, CBool, CByte, CCur, CDate, CDbl, CDec, Choose, Chr, ChrB, ChrW, CInt, CLng,
+    CLngLng, CLngPtr, Command, Cos, CreateObject, CSng, CStr, CVar, CVDate, CVErr, Today, DateAdd, DateDiff, DatePart, DateSerial,
+    DateValue, Day, Financial, Debug, DoEvents, Erl, Err, ErrorText, Exp, Filter, Fix, Format, FormatCurrency, FormatDateTime,
+    FormatNumber, FormatPercent, Hex, Hour, IIf, InputBox, InStr, InStrB, InStrRev, Int, IsArray, IsDate, IsEmpty, IsError, IsMissing,
+    IsNull, IsNumeric, IsObject, Join, LBound, LCase, Left, LeftB, Len, LenB, LoadPicture, Log, LTrim, Mid, MidB, Minute, Month,
+    MonthName, MsgBox, Now, Oct, Partition, QbColor, Randomize, Replace, Rgb, Right, RightB, Rnd, Round, RTrim, Second, Sgn, Sin, Space,
+    Split, Sqr, Str, StrComp, StrConv, StringOf, StrReverse, Switch, Tan, Time, Timer, TimeSerial, TimeValue, Trim, TypeName, UBound,
+    UCase, Val, VarType, Weekday, WeekdayName, Year
+}
+
+priv struct Function {
+    name: str
+    /// The names of the parameters. A question mark is after those that can be left out, and `...` takes any number of values.
+    parameters: str
+    /// How many arguments it needs, and how many it takes.
+    least: u64
+    most: u64
+    run: Builtin
+}
+
+const DIGITS: str = "expression,numdigitsafterdecimal?,includeleadingdigit?,useparensfornegativenumbers?,groupdigits?"
+
+/// In the order of their names.
+const FUNCTIONS: [Function; 133] = [
+    Function { name: "abs", parameters: "number", least: 1, most: 1, run: .Abs }
+    Function { name: "array", parameters: "...", least: 0, most: 255, run: .Array }
+    Function { name: "asc", parameters: "string", least: 1, most: 1, run: .Asc }
+    Function { name: "ascb", parameters: "string", least: 1, most: 1, run: .AscB }
+    Function { name: "ascw", parameters: "string", least: 1, most: 1, run: .AscW }
+    Function { name: "atn", parameters: "number", least: 1, most: 1, run: .Atn }
+    Function { name: "beep", parameters: "", least: 0, most: 0, run: .Beep }
+    Function { name: "callbyname", parameters: "...", least: 0, most: 255, run: .CallByName }
+    Function { name: "cbool", parameters: "expression", least: 1, most: 1, run: .CBool }
+    Function { name: "cbyte", parameters: "expression", least: 1, most: 1, run: .CByte }
+    Function { name: "ccur", parameters: "expression", least: 1, most: 1, run: .CCur }
+    Function { name: "cdate", parameters: "expression", least: 1, most: 1, run: .CDate }
+    Function { name: "cdbl", parameters: "expression", least: 1, most: 1, run: .CDbl }
+    Function { name: "cdec", parameters: "expression", least: 1, most: 1, run: .CDec }
+    Function { name: "choose", parameters: "...", least: 0, most: 255, run: .Choose }
+    Function { name: "chr", parameters: "charcode", least: 1, most: 1, run: .Chr }
+    Function { name: "chrb", parameters: "charcode", least: 1, most: 1, run: .ChrB }
+    Function { name: "chrw", parameters: "charcode", least: 1, most: 1, run: .ChrW }
+    Function { name: "cint", parameters: "expression", least: 1, most: 1, run: .CInt }
+    Function { name: "clng", parameters: "expression", least: 1, most: 1, run: .CLng }
+    Function { name: "clnglng", parameters: "expression", least: 1, most: 1, run: .CLngLng }
+    Function { name: "clngptr", parameters: "expression", least: 1, most: 1, run: .CLngPtr }
+    Function { name: "command", parameters: "", least: 0, most: 0, run: .Command }
+    Function { name: "cos", parameters: "number", least: 1, most: 1, run: .Cos }
+    Function { name: "createobject", parameters: "class,servername?", least: 1, most: 2, run: .CreateObject }
+    Function { name: "csng", parameters: "expression", least: 1, most: 1, run: .CSng }
+    Function { name: "cstr", parameters: "expression", least: 1, most: 1, run: .CStr }
+    Function { name: "cvar", parameters: "expression", least: 1, most: 1, run: .CVar }
+    Function { name: "cvdate", parameters: "expression", least: 1, most: 1, run: .CVDate }
+    Function { name: "cverr", parameters: "expression", least: 1, most: 1, run: .CVErr }
+    Function { name: "date", parameters: "", least: 0, most: 0, run: .Today }
+    Function { name: "dateadd", parameters: "interval,number,date", least: 3, most: 3, run: .DateAdd }
+    Function { name: "datediff", parameters: "interval,date1,date2,firstdayofweek?,firstweekofyear?", least: 3, most: 5, run: .DateDiff }
+    Function { name: "datepart", parameters: "interval,date,firstdayofweek?,firstweekofyear?", least: 2, most: 4, run: .DatePart }
+    Function { name: "dateserial", parameters: "year,month,day", least: 3, most: 3, run: .DateSerial }
+    Function { name: "datevalue", parameters: "date", least: 1, most: 1, run: .DateValue }
+    Function { name: "day", parameters: "date", least: 1, most: 1, run: .Day }
+    Function { name: "ddb", parameters: "cost,salvage,life,period,factor?", least: 4, most: 5, run: .Financial }
+    Function { name: "debug", parameters: "", least: 0, most: 0, run: .Debug }
+    Function { name: "doevents", parameters: "", least: 0, most: 0, run: .DoEvents }
+    Function { name: "erl", parameters: "", least: 0, most: 0, run: .Erl }
+    Function { name: "err", parameters: "", least: 0, most: 0, run: .Err }
+    Function { name: "error", parameters: "errornumber?", least: 0, most: 1, run: .ErrorText }
+    Function { name: "exp", parameters: "number", least: 1, most: 1, run: .Exp }
+    Function { name: "filter", parameters: "sourcearray,match,include?,compare?", least: 2, most: 4, run: .Filter }
+    Function { name: "fix", parameters: "number", least: 1, most: 1, run: .Fix }
+    Function { name: "format", parameters: "expression,format?,firstdayofweek?,firstweekofyear?", least: 1, most: 4, run: .Format }
+    Function { name: "formatcurrency", parameters: DIGITS, least: 1, most: 5, run: .FormatCurrency }
+    Function { name: "formatdatetime", parameters: "date,namedformat?", least: 1, most: 2, run: .FormatDateTime }
+    Function { name: "formatnumber", parameters: DIGITS, least: 1, most: 5, run: .FormatNumber }
+    Function { name: "formatpercent", parameters: DIGITS, least: 1, most: 5, run: .FormatPercent }
+    Function { name: "fv", parameters: "rate,nper,pmt,pv?,due?", least: 3, most: 5, run: .Financial }
+    Function { name: "hex", parameters: "number", least: 1, most: 1, run: .Hex }
+    Function { name: "hour", parameters: "time", least: 1, most: 1, run: .Hour }
+    Function { name: "iif", parameters: "expression,truepart,falsepart", least: 3, most: 3, run: .IIf }
+    Function { name: "inputbox", parameters: "prompt,title?,default?,xpos?,ypos?,helpfile?,context?", least: 1, most: 7, run: .InputBox }
+    Function { name: "instr", parameters: "...", least: 0, most: 255, run: .InStr }
+    Function { name: "instrb", parameters: "...", least: 0, most: 255, run: .InStrB }
+    Function { name: "instrrev", parameters: "stringcheck,stringmatch,start?,compare?", least: 2, most: 4, run: .InStrRev }
+    Function { name: "int", parameters: "number", least: 1, most: 1, run: .Int }
+    Function { name: "ipmt", parameters: "rate,per,nper,pv,fv?,due?", least: 4, most: 6, run: .Financial }
+    Function { name: "irr", parameters: "values,guess?", least: 1, most: 2, run: .Financial }
+    Function { name: "isarray", parameters: "varname", least: 1, most: 1, run: .IsArray }
+    Function { name: "isdate", parameters: "expression", least: 1, most: 1, run: .IsDate }
+    Function { name: "isempty", parameters: "expression", least: 1, most: 1, run: .IsEmpty }
+    Function { name: "iserror", parameters: "expression", least: 1, most: 1, run: .IsError }
+    Function { name: "ismissing", parameters: "argname?", least: 0, most: 1, run: .IsMissing }
+    Function { name: "isnull", parameters: "expression", least: 1, most: 1, run: .IsNull }
+    Function { name: "isnumeric", parameters: "expression", least: 1, most: 1, run: .IsNumeric }
+    Function { name: "isobject", parameters: "expression", least: 1, most: 1, run: .IsObject }
+    Function { name: "join", parameters: "sourcearray,delimiter?", least: 1, most: 2, run: .Join }
+    Function { name: "lbound", parameters: "arrayname,dimension?", least: 1, most: 2, run: .LBound }
+    Function { name: "lcase", parameters: "string", least: 1, most: 1, run: .LCase }
+    Function { name: "left", parameters: "string,length", least: 2, most: 2, run: .Left }
+    Function { name: "leftb", parameters: "string,length", least: 2, most: 2, run: .LeftB }
+    Function { name: "len", parameters: "expression", least: 1, most: 1, run: .Len }
+    Function { name: "lenb", parameters: "expression", least: 1, most: 1, run: .LenB }
+    Function { name: "loadpicture", parameters: "filename?,size?,color?,desiredx?,desiredy?", least: 0, most: 5, run: .LoadPicture }
+    Function { name: "log", parameters: "number", least: 1, most: 1, run: .Log }
+    Function { name: "ltrim", parameters: "string", least: 1, most: 1, run: .LTrim }
+    Function { name: "mid", parameters: "string,start,length?", least: 2, most: 3, run: .Mid }
+    Function { name: "midb", parameters: "string,start,length?", least: 2, most: 3, run: .MidB }
+    Function { name: "minute", parameters: "time", least: 1, most: 1, run: .Minute }
+    Function { name: "mirr", parameters: "values,financerate,reinvestrate", least: 3, most: 3, run: .Financial }
+    Function { name: "month", parameters: "date", least: 1, most: 1, run: .Month }
+    Function { name: "monthname", parameters: "month,abbreviate?", least: 1, most: 2, run: .MonthName }
+    Function { name: "msgbox", parameters: "prompt,buttons?,title?,helpfile?,context?", least: 1, most: 5, run: .MsgBox }
+    Function { name: "now", parameters: "", least: 0, most: 0, run: .Now }
+    Function { name: "nper", parameters: "rate,pmt,pv,fv?,due?", least: 3, most: 5, run: .Financial }
+    Function { name: "npv", parameters: "rate,values", least: 2, most: 2, run: .Financial }
+    Function { name: "oct", parameters: "number", least: 1, most: 1, run: .Oct }
+    Function { name: "partition", parameters: "number,start,stop,interval", least: 4, most: 4, run: .Partition }
+    Function { name: "pmt", parameters: "rate,nper,pv,fv?,due?", least: 3, most: 5, run: .Financial }
+    Function { name: "ppmt", parameters: "rate,per,nper,pv,fv?,due?", least: 4, most: 6, run: .Financial }
+    Function { name: "pv", parameters: "rate,nper,pmt,fv?,due?", least: 3, most: 5, run: .Financial }
+    Function { name: "qbcolor", parameters: "color", least: 1, most: 1, run: .QbColor }
+    Function { name: "randomize", parameters: "number?", least: 0, most: 1, run: .Randomize }
+    Function { name: "rate", parameters: "nper,pmt,pv,fv?,due?,guess?", least: 3, most: 6, run: .Financial }
+    Function { name: "replace", parameters: "expression,find,replace,start?,count?,compare?", least: 3, most: 6, run: .Replace }
+    Function { name: "rgb", parameters: "red,green,blue", least: 3, most: 3, run: .Rgb }
+    Function { name: "right", parameters: "string,length", least: 2, most: 2, run: .Right }
+    Function { name: "rightb", parameters: "string,length", least: 2, most: 2, run: .RightB }
+    Function { name: "rnd", parameters: "number?", least: 0, most: 1, run: .Rnd }
+    Function { name: "round", parameters: "number,numdigitsafterdecimal?", least: 1, most: 2, run: .Round }
+    Function { name: "rtrim", parameters: "string", least: 1, most: 1, run: .RTrim }
+    Function { name: "second", parameters: "time", least: 1, most: 1, run: .Second }
+    Function { name: "sgn", parameters: "number", least: 1, most: 1, run: .Sgn }
+    Function { name: "sin", parameters: "number", least: 1, most: 1, run: .Sin }
+    Function { name: "sln", parameters: "cost,salvage,life", least: 3, most: 3, run: .Financial }
+    Function { name: "space", parameters: "number", least: 1, most: 1, run: .Space }
+    Function { name: "split", parameters: "expression,delimiter?,limit?,compare?", least: 1, most: 4, run: .Split }
+    Function { name: "sqr", parameters: "number", least: 1, most: 1, run: .Sqr }
+    Function { name: "str", parameters: "number", least: 1, most: 1, run: .Str }
+    Function { name: "strcomp", parameters: "string1,string2,compare?", least: 2, most: 3, run: .StrComp }
+    Function { name: "strconv", parameters: "string,conversion,localeid?", least: 2, most: 3, run: .StrConv }
+    Function { name: "string", parameters: "number,character", least: 2, most: 2, run: .StringOf }
+    Function { name: "strreverse", parameters: "expression", least: 1, most: 1, run: .StrReverse }
+    Function { name: "switch", parameters: "...", least: 0, most: 255, run: .Switch }
+    Function { name: "syd", parameters: "cost,salvage,life,period", least: 4, most: 4, run: .Financial }
+    Function { name: "tan", parameters: "number", least: 1, most: 1, run: .Tan }
+    Function { name: "time", parameters: "", least: 0, most: 0, run: .Time }
+    Function { name: "timer", parameters: "", least: 0, most: 0, run: .Timer }
+    Function { name: "timeserial", parameters: "hour,minute,second", least: 3, most: 3, run: .TimeSerial }
+    Function { name: "timevalue", parameters: "time", least: 1, most: 1, run: .TimeValue }
+    Function { name: "trim", parameters: "string", least: 1, most: 1, run: .Trim }
+    Function { name: "typename", parameters: "varname", least: 1, most: 1, run: .TypeName }
+    Function { name: "ubound", parameters: "arrayname,dimension?", least: 1, most: 2, run: .UBound }
+    Function { name: "ucase", parameters: "string", least: 1, most: 1, run: .UCase }
+    Function { name: "val", parameters: "string", least: 1, most: 1, run: .Val }
+    Function { name: "vartype", parameters: "varname", least: 1, most: 1, run: .VarType }
+    Function { name: "weekday", parameters: "date,firstdayofweek?", least: 1, most: 2, run: .Weekday }
+    Function { name: "weekdayname", parameters: "weekday,abbreviate?,firstdayofweek?", least: 1, most: 3, run: .WeekdayName }
+    Function { name: "year", parameters: "date", least: 1, most: 1, run: .Year }
+]
+
+/// Functions that reach outside, with what they would do. In the order of their names.
+const REFUSED: [(str, str); 34] = [
+    ("addressof", "use memory addresses (AddressOf)")
+    ("appactivate", "switch to other programs (AppActivate)")
+    ("chdir", "use folders (ChDir)")
+    ("chdrive", "use folders (ChDrive)")
+    ("curdir", "look for files (CurDir)")
+    ("deletesetting", "use the registry (DeleteSetting)")
+    ("dir", "look for files (Dir)")
+    ("environ", "read the settings of the computer (Environ)")
+    ("eof", "read files (EOF)")
+    ("fileattr", "read files (FileAttr)")
+    ("filecopy", "copy files (FileCopy)")
+    ("filedatetime", "read files (FileDateTime)")
+    ("filelen", "read files (FileLen)")
+    ("freefile", "open files (FreeFile)")
+    ("getallsettings", "use the registry (GetAllSettings)")
+    ("getattr", "read files (GetAttr)")
+    ("getobject", "use other programs (GetObject)")
+    ("getsetting", "use the registry (GetSetting)")
+    ("input", "read files (Input)")
+    ("inputb", "read files (InputB)")
+    ("kill", "delete files (Kill)")
+    ("loc", "read files (Loc)")
+    ("lof", "read files (LOF)")
+    ("macscript", "run scripts (MacScript)")
+    ("mkdir", "make folders (MkDir)")
+    ("objptr", "use memory addresses (ObjPtr)")
+    ("reset", "close files (Reset)")
+    ("rmdir", "delete folders (RmDir)")
+    ("savesetting", "use the registry (SaveSetting)")
+    ("sendkeys", "press keys (SendKeys)")
+    ("setattr", "change files (SetAttr)")
+    ("shell", "start programs (Shell)")
+    ("strptr", "use memory addresses (StrPtr)")
+    ("varptr", "use memory addresses (VarPtr)")
+]
+
+/// The place of a function in the tables, by its name in lower case.
+priv fn function_named(name: str) -> Option<u32> {
+    if place_of_function(FUNCTIONS, name) is .Some(at) { return .Some(at.to_u32()) }
+    if text_named(REFUSED, name) is .Some(at) { return .Some((FUNCTIONS.len() + at).to_u32()) }
+    .None
+}
+
+priv fn place_of_function(table: [Function], name: str) -> Option<u64> {
+    let low: u64 = 0
+    let high: u64 = table.len()
+    while low < high {
+        let middle = (low + high) / 2
+        match table[middle].name.cmp(name) {
+            .Equal => { return .Some(middle) }
+            .Less => { low = middle + 1 }
+            .Greater => { high = middle }
+        }
+    }
+    .None
+}
+
+@inline(never)
+priv fn function_name(at: u64) -> str { FUNCTIONS[at].name.clone() }
+
+@inline(never)
+priv fn function_parameters(at: u64) -> str { FUNCTIONS[at].parameters.clone() }
+
+@inline(never)
+priv fn refused_text(at: u64) -> str { REFUSED[at].1.clone() }
+
+/// Whether a function gets objects as they are, and not the values of their default members.
+priv fn keeps_objects(f: Builtin) -> bool {
+    match f { .IsObject | .TypeName | .Array | .Choose | .Switch | .IIf | .CallByName | .IsMissing | .IsArray => true, _ => false }
+}
+
+/// Bytes of a text for each step that is counted.
+const BYTES_PER_STEP: u64 = 1_024
+
+/// Calls a function with the arguments that are on the stack from the place `first` on. The caller takes them away.
+priv fn call_function<A: Application>(mut m: Machine<A>, ask: Request -> Reply, function: u32, first: u64, site: u32) -> Value fails { Fault } {
+    let at = function.to_u64()
+    if at >= FUNCTIONS.len() { fail refuse(mut m, refused_text(at - FUNCTIONS.len())) }
+    // A text of the table is only read when it is needed, because that copies the table.
+    let least = FUNCTIONS[at].least
+    let most = FUNCTIONS[at].most
+    let run = FUNCTIONS[at].run
+    if most != 255 {
+        let has_names = false
+        if site != NONE { for w in m.sites[site.to_u64()].written { if w.name != NO_NAME { has_names = true } } }
+        if has_names || m.stack.len() - first > most { name_arguments(mut m, site, first, function_parameters(at))? }
+        while m.stack.len() - first < most { m.stack.push(.Missing) }
+        for i in 0..least {
+            if m.stack[first + i] is .Missing {
+                let name = function_parameters(at).split(",")[i]
+                fail Fault.with(449, "${function_name(at)} needs the argument \"$name\".")
+            }
+        }
+    }
+    let keeps = keeps_objects(run)
+    let size: u64 = 0
+    for i in first..m.stack.len() {
+        if m.stack[i] is .Ref(r) { m.stack[i] = load_ref(m, r)? }
+        match m.stack[i] {
+            .Object(_) => { if !keeps { let v = plain(mut m, ask, m.stack[i])?; m.stack[i] = v } }
+            .Text(t) => { size += t.len.to_u64() }
+            _ => {}
+        }
+    }
+    if size > BYTES_PER_STEP { charge_steps(mut m, ask, size / BYTES_PER_STEP)? }
+    let v = run_function(mut m, ask, run, at, first)?
+    // What it made counts too.
+    m.heap.check(0)?
+    v
+}
+
+/// Puts arguments with names in the places of the parameters.
+priv fn name_arguments<A: Application>(mut m: Machine<A>, site: u32, first: u64, parameters: str) fails { Fault } {
+    let given: Vec<Value> = []
+    for i in first..m.stack.len() { given.push(m.stack[i]) }
+    let args = args_of(m, site, given)
+    let names: Vec<str> = []
+    if !parameters.is_empty() { for p in parameters.split(",") { names.push(p.trim_matches("?")) } }
+    let bound = args.bind(names)?
+    m.stack.truncate(first)
+    for v in bound { m.stack.push(v) }
+}
+
+priv fn argument<A: Application>(m: Machine<A>, at: u64) -> Value { if at < m.stack.len() { m.stack[at] } else { .Missing } }
+
+priv fn run_function<A: Application>(mut m: Machine<A>, ask: Request -> Reply, run: Builtin, at: u64, first: u64) -> Value fails { Fault } {
+    let a = argument(m, first)
+    let b = argument(m, first + 1)
+    let c = argument(m, first + 2)
+    let d = argument(m, first + 3)
+    match run {
+        // Text.
+        .Len => length_of(mut m.heap, a)?
+        .Left => part_from(mut m.heap, a, 0, b)?
+        .Right => right_part(mut m.heap, a, b)?
+        .Mid => middle_part(mut m.heap, a, b, c)?
+        .InStr => find_in_text(mut m, first)?
+        .InStrRev => find_from_end(mut m, a, b, c, d)?
+        .LCase => changed_text(mut m.heap, a, .Lower)?
+        .UCase => changed_text(mut m.heap, a, .Upper)?
+        .Trim => changed_text(mut m.heap, a, .Trim)?
+        .LTrim => changed_text(mut m.heap, a, .TrimStart)?
+        .RTrim => changed_text(mut m.heap, a, .TrimEnd)?
+        .StrReverse => changed_text(mut m.heap, a, .Reverse)?
+        .Space => repeated(mut m.heap, " ", count_of(m.heap, a)?)?
+        .StringOf => repeated_letter(mut m.heap, a, b)?
+        .Replace => replace_text(mut m, first)?
+        .Split => split_text(mut m, a, b, c, d)?
+        .Join => join_texts(mut m.heap, a, b)?
+        .Filter => filter_texts(mut m, a, b, c, d)?
+        .StrComp => compare_texts(mut m, a, b, c)?
+        .Asc => letter_code(mut m.heap, a, true)?
+        .AscW => letter_code(mut m.heap, a, false)?
+        .Chr => { let c = windows_letter(to_long(m.heap, a)?)?; m.heap.text(std.text.from_scalar(c)) }
+        .ChrW => wide_letter(mut m.heap, a)?
+        .Str => shown_number(mut m.heap, a)?
+        .Val => { let t = to_text(mut m.heap, a)?; .Double(leading_number(m.heap.str_of(t))) }
+        .Hex => { let bits = bits_of(m.heap, a)?; m.heap.text(std.text.fmt_hex_u64_upper(bits, 1)) }
+        .Oct => { let bits = bits_of(m.heap, a)?; m.heap.text(octal(bits)) }
+        .Format => {
+            let weeks = Weeks { first_day: first_day(m.heap, c)?, rule: long_or(m.heap, d, 1)? }
+            let code = text_or(m.heap, b, "")?
+            let out = format_value(mut m.heap, a, code, weeks)?
+            m.heap.text(move out)
+        }
+        .FormatNumber => { let out = fixed_format(mut m, first, .Number)?; m.heap.text(move out) }
+        .FormatCurrency => { let out = fixed_format(mut m, first, .Currency)?; m.heap.text(move out) }
+        .FormatPercent => { let out = fixed_format(mut m, first, .Percent)?; m.heap.text(move out) }
+        .FormatDateTime => {
+            let code = match long_or(m.heap, b, 0)? { 0 => "general date", 1 => "long date", 2 => "short date", 3 => "long time", 4 => "short time", _ => { fail Fault.new(5) } }
+            let out = format_value(mut m.heap, a, code, USUAL_WEEKS)?
+            m.heap.text(move out)
+        }
+        // Numbers.
+        .Abs => size_of_number(mut m.heap, a)?
+        .Sgn => sign_of(m.heap, a)?
+        .Int => rounded_value(mut m.heap, a, 0, .Down)?
+        .Fix => rounded_value(mut m.heap, a, 0, .Zero)?
+        .Round => {
+            let digits = long_or(m.heap, b, 0)?
+            if digits < 0 || digits > 22 { fail Fault.new(5) }
+            rounded_value(mut m.heap, a, digits.to_u32(), .Even)?
+        }
+        .Sqr => { let v = to_double(m.heap, a)?; if v < 0.0 { fail Fault.new(5) } else { finite(v.sqrt())? } }
+        .Exp => finite(to_double(m.heap, a)?.exp())?
+        .Log => { let v = to_double(m.heap, a)?; if v <= 0.0 { fail Fault.new(5) } else { finite(v.ln())? } }
+        .Sin => finite(to_double(m.heap, a)?.sin())?
+        .Cos => finite(to_double(m.heap, a)?.cos())?
+        .Tan => finite(to_double(m.heap, a)?.tan())?
+        .Atn => finite(to_double(m.heap, a)?.atan())?
+        .Rnd => next_random(mut m, a)?
+        .Randomize => { seed_random(mut m, ask, a)?; .Empty }
+        .CBool => converted(mut m.heap, a, BOOLEAN)?
+        .CByte => converted(mut m.heap, a, BYTE)?
+        .CInt => converted(mut m.heap, a, INTEGER)?
+        .CLng => converted(mut m.heap, a, LONG)?
+        .CLngLng | .CLngPtr => converted(mut m.heap, a, LONG_LONG)?
+        .CSng => converted(mut m.heap, a, SINGLE)?
+        .CDbl => converted(mut m.heap, a, DOUBLE)?
+        .CDec => converted(mut m.heap, a, DECIMAL)?
+        .CCur => converted(mut m.heap, a, CURRENCY)?
+        .CDate => converted(mut m.heap, a, DATE)?
+        .CVDate => .Date(to_date(m.heap, a, m.heap.this_year)?)
+        // Only this one tells an error in words.
+        .CStr => if a is .Error(code) { m.heap.text("Error $code") } else { converted(mut m.heap, a, STRING)? }
+        .CVar => a
+        .CVErr => .Error(to_long(m.heap, a)?)
+        .Financial => {
+            let values: Vec<Value> = []
+            for i in first..m.stack.len() { values.push(m.stack[i]) }
+            A.financial(mut m, ask, std.text.upper(function_name(at)), values)?
+        }
+        // Dates.
+        .Now => .Date(whole_seconds(now_of(ask)))
+        .Today => .Date(now_of(ask).floor())
+        .Time => .Date(whole_seconds(now_of(ask)).fract())
+        .Timer => .Single((now_of(ask).fract() * 86_400.0).to_f32())
+        .Year => date_part(m.heap, a, .Year)?
+        .Month => date_part(m.heap, a, .Month)?
+        .Day => date_part(m.heap, a, .Day)?
+        .Hour => date_part(m.heap, a, .Hour)?
+        .Minute => date_part(m.heap, a, .Minute)?
+        .Second => date_part(m.heap, a, .Second)?
+        .Weekday => {
+            let first_one = first_day(m.heap, b)?
+            if a is .Null { return .Null }
+            .Integer(weekday_from(to_date(m.heap, a, m.heap.this_year)?, first_one).to_i16())
+        }
+        .DateSerial => valid_date(date_from_parts(to_whole(m.heap, a)?, to_whole(m.heap, b)?, to_whole(m.heap, c)?))?
+        .TimeSerial => {
+            let seconds = to_double(m.heap, a)? * 3600.0 + to_double(m.heap, b)? * 60.0 + to_double(m.heap, c)?
+            valid_date(.Some(seconds / 86_400.0))?
+        }
+        .DateValue => .Date(date_from(m.heap, a)?.trunc())
+        .TimeValue => .Date(date_from(m.heap, a)?.fract().abs())
+        .DateAdd => add_to_date(m.heap, a, b, c)?
+        .DateDiff => date_difference(m.heap, a, b, c, d)?
+        .DatePart => part_of_date(m.heap, a, b, c, d)?
+        .MonthName => {
+            let month = to_long(m.heap, a)?
+            if month < 1 || month > 12 { fail Fault.new(5) }
+            cut_name(mut m.heap, month_name(month.to_i64()), b)?
+        }
+        .WeekdayName => {
+            let day = to_long(m.heap, a)?
+            if day < 1 || day > 7 { fail Fault.new(5) }
+            cut_name(mut m.heap, day_name(((day - 1 + first_day(m.heap, c)?) % 7).to_i64()), b)?
+        }
+        // Bytes of text.
+        .LenB => if a is .Null { .Null } else { .count(to_bytes(m.heap, a)?.len()) }
+        .LeftB => part_of_bytes(mut m.heap, a, 0, b)?
+        .RightB => {
+            let length = count_of(m.heap, b)?
+            if a is .Null { return .Null }
+            let bytes = to_bytes(m.heap, a)?
+            part_of_bytes(mut m.heap, a, bytes.len() - std.num.min(length, bytes.len()), b)?
+        }
+        .MidB => {
+            let start = count_of(m.heap, b)?
+            if start == 0 { fail Fault.new(5) }
+            part_of_bytes(mut m.heap, a, start - 1, c)?
+        }
+        .InStrB => find_in_bytes(m, first)?
+        .AscB => { let bytes = to_bytes(m.heap, a)?; if bytes.is_empty() { fail Fault.new(5) } else { .Byte(bytes[0]) } }
+        .ChrB => {
+            let code = to_long(m.heap, a)?
+            if code < 0 || code > 255 { fail Fault.new(6) }
+            bytes_value(mut m.heap, [code.to_u8()])?
+        }
+        .StrConv => converted_text(mut m.heap, a, to_long(m.heap, b)?)?
+        // What a value is, and choices.
+        .Array => {
+            let values: Vec<Value> = []
+            for i in first..m.stack.len() { values.push(m.stack[i]) }
+            m.heap.new_list(first_index(m), move values)?
+        }
+        .Choose => chosen(mut m, ask, first)?
+        .Switch => switched(mut m, ask, first)?
+        .IIf => { let is_yes = is_true(mut m, ask, a)?; if is_yes { b } else { c } }
+        .Partition => partition(mut m.heap, a, b, c, d)?
+        .IsArray => .Bool(is_array(mut m, ask, a))
+        .IsDate => .Bool(if a is .Text(t) { parse_date(m.heap.str_of(t), m.heap.this_year).is_some() } else { a is .Date(_) })
+        .IsEmpty => .Bool(a is .Empty)
+        .IsError => .Bool(a is .Error(_))
+        .IsMissing => .Bool(a is .Missing)
+        .IsNull => .Bool(a is .Null)
+        .IsNumeric => .Bool(match a { .Empty => true, .Date(_) => false, .Text(t) => parse_number(m.heap.str_of(t)).is_some(), _ => a.is_number() })
+        .IsObject => .Bool(a.is_object())
+        .TypeName => { let shown = type_name(m, a); m.heap.text(move shown) }
+        .VarType => .Integer(type_number(m.heap, a))
+        .LBound => .Long(dimension_of(m.heap, a, b)?.lower)
+        .UBound => .Long(dimension_of(m.heap, a, b)?.upper())
+        .Rgb => .Long(color_part(m.heap, a)? | (color_part(m.heap, b)? << 8) | (color_part(m.heap, c)? << 16))
+        .QbColor => {
+            let color = to_long(m.heap, a)?
+            if color < 0 || color > 15 { fail Fault.new(5) }
+            .Long(QB_COLORS[color.to_u64()])
+        }
+        .CallByName => call_by_name(mut m, ask, first)?
+        // Messages, and objects.
+        .DoEvents => { check(mut m, ask)?; A.do_events(mut m, ask)?; .Integer(0) }
+        .LoadPicture => if text_or(m.heap, a, "")?.is_empty() { .Nothing } else { fail refuse(mut m, "read files (LoadPicture)") }
+        .Beep => .Empty
+        .Command => m.heap.text("")
+        .Err => .Object(add_object(mut m.heap, empty_object(.Error, NONE)))
+        .Debug => .Object(add_object(mut m.heap, empty_object(.Debug, NONE)))
+        .Erl => .Long(m.error.line)
+        .ErrorText => { let shown = if a is .Missing { m.error.text.clone() } else { message(to_long(m.heap, a)?) }; m.heap.text(move shown) }
+        .MsgBox => show_message(mut m, ask, a, b, c)?
+        .InputBox => ask_text(mut m, ask, a, b, c)?
+        .CreateObject => {
+            let class = to_str(m.heap, a)?
+            let lower = std.text.lower(class)
+            if lower == "scripting.dictionary" { lower = "dictionary" } else if lower == "dictionary" || lower == "collection" { lower = "" }
+            if new_library_object(mut m, lower)? is .Some(v) { v } else { fail refuse(mut m, "create objects of the class ${short(class)}") }
+        }
+    }
+}
+
+/// The text of an argument, or a default when it is left out.
+priv fn text_or(h: Heap, v: Value, default: str) -> str fails { Fault } { if v is .Missing { default.clone() } else { to_str(h, v)? } }
+
+/// The whole number of an argument, or a default when it is left out.
+priv fn long_or(h: Heap, v: Value, default: i32) -> i32 fails { Fault } { if v is .Missing { default } else { to_long(h, v)? } }
+
+/// A number that counts letters or bytes.
+priv fn count_of(h: Heap, v: Value) -> u64 fails { Fault } {
+    let count = to_long(h, v)?
+    if count < 0 { fail Fault.new(5) }
+    count.to_u64()
+}

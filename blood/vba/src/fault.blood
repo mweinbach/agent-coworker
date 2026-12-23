@@ -1,0 +1,107 @@
+/// Errors of a running macro.
+namespace vba
+
+/// Why a macro stopped or a statement failed.
+pub struct Fault {
+    /// The number that VBA gives the error.
+    pub number: i32
+    pub text: str
+    pub kind: FaultKind
+    /// What `Err.Raise` gave as the source.
+    pub source: Option<str>
+    /// Where it happened. Set where the statement ran.
+    pub place: Option<Place>
+}
+
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    /// An error that `On Error` can handle.
+    Error
+    /// The person stopped the macro.
+    Stopped
+    /// A limit on time, memory, or the like.
+    Limit
+    /// The text of the macro is wrong, such as a name that is not declared.
+    Invalid
+    /// The `End` statement, which finishes the macro without an error.
+    End
+    /// An error inside of a form, which the code that showed the form does not handle.
+    Unhandled
+    /// The code in the file is another one than the person said yes to.
+    Changed
+}
+
+/// A line of a module, counted from 1.
+@derive(Eq, Show)
+pub struct Place { pub module: str, pub procedure: str, pub line: u32 }
+
+/// An error with the usual text for its number.
+pub fn Fault.new(number: i32) -> Fault { Fault.with(number, message(number)) }
+
+pub fn Fault.with(number: i32, text: str) -> Fault { Fault.of_kind(.Error, number, text) }
+
+pub fn Fault.of_kind(kind: FaultKind, number: i32, text: str) -> Fault {
+    Fault { number, text: text.clone(), kind, source: .None, place: .None }
+}
+
+/// The error that an application gives when it cannot do what was asked.
+pub fn Fault.application(text: str) -> Fault { Fault.with(1004, text) }
+
+pub fn Fault.limit(text: str) -> Fault { Fault.of_kind(.Limit, 7, text) }
+
+pub fn Fault.stopped() -> Fault { Fault.of_kind(.Stopped, 18, "The macro was stopped.") }
+
+pub fn Fault.end() -> Fault { Fault.of_kind(.End, 0, "") }
+
+pub fn Fault.can_be_handled(f: Fault) -> bool { f.kind == .Error }
+
+/// The error with where it happened and its number, as a person reads it.
+pub fn Fault.shown(f: Fault) -> str {
+    let out = ""
+    if f.place is .Some(place) { out.push("${place.module}, line ${place.line}: ") }
+    out.push(f.text)
+    if f.kind == .Error || f.kind == .Unhandled { out.push(" (error ${f.number})") }
+    out
+}
+
+priv fn out_of_memory() -> Fault { Fault.limit("The macro uses too much memory.") }
+
+/// The text of a VBA error.
+pub fn message(number: i32) -> str {
+    match number {
+        3 => "Return without GoSub."
+        5 => "Invalid procedure call or argument."
+        6 => "Overflow."
+        7 => "Out of memory."
+        9 => "Subscript out of range."
+        10 => "This array is fixed or temporarily locked."
+        11 => "Division by zero."
+        13 => "Type mismatch."
+        14 => "Out of string space."
+        17 => "Can't perform requested operation."
+        18 => "The macro was stopped."
+        20 => "Resume without error."
+        28 => "Out of stack space. The procedures call each other too often."
+        35 => "Sub or Function not defined."
+        48 => "Error in loading DLL."
+        51 => "Internal error."
+        53 => "File not found."
+        70 => "Permission denied."
+        91 => "Object variable or With block variable not set."
+        92 => "For loop not initialized."
+        93 => "Invalid pattern string."
+        94 => "Invalid use of Null."
+        424 => "Object required."
+        429 => "ActiveX component can't create object."
+        438 => "Object doesn't support this property or method."
+        445 => "Object doesn't support this action."
+        448 => "Named argument not found."
+        449 => "Argument not optional."
+        450 => "Wrong number of arguments or invalid property assignment."
+        451 => "Property let procedure not defined and property get procedure did not return an object."
+        457 => "This key is already associated with an element of this collection."
+        458 => "Variable uses an Automation type not supported in Visual Basic."
+        461 => "Method or data member not found."
+        _ => "Application-defined or object-defined error."
+    }
+}

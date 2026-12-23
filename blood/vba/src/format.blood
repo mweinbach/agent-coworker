@@ -1,0 +1,305 @@
+/// The function `Format`.
+namespace vba
+
+/// Bytes that one sign of a format can turn into.
+const MAX_GROWTH: u64 = 32
+
+/// A value as text, in a format with a name or one made of signs.
+pub fn format_value(mut h: Heap, v: Value, code: str, weeks: Weeks) -> str fails { Fault } {
+    h.check(code.len() * MAX_GROWTH)?
+    if v is .Null {
+        // Only the fourth part of a format is for Null.
+        let parts = format_sections(code)
+        return if parts.len() > 3 { shown_in_places(0.0, parts[3]) } else { "" }
+    }
+    if code.is_empty() { return to_str(h, v)? }
+    let lower = std.text.lower(code)
+    if date_format_named(lower) is .Some(known) { return if date_in(h, v) is .Some(serial) { shown_date(serial, known, weeks) } else { to_str(h, v)? } }
+    let number: Option<f64> = .None
+    if v is .Text(t) { number = parse_number(h.str_of(t)) } else {
+        let read = try to_double(h, v)
+        if read is .Ok(x) { number = .Some(x) }
+    }
+    let known = code.clone()
+    match lower {
+        "general number" => {
+            if v is .Text(_) { if number is .Some(x) { return number_text(x, 15) } }
+            return to_str(h, v)?
+        }
+        "currency" => { known = "$$#,##0.00;($$#,##0.00)" }
+        "fixed" => { known = "0.00" }
+        "standard" => { known = "#,##0.00" }
+        "percent" => { known = "0.00%" }
+        "scientific" => { known = "0.00E+00" }
+        "yes/no" | "true/false" | "on/off" => {
+            let .Some(x) = number else { return to_str(h, v)? }
+            let words = lower.split("/")
+            let word = if x == 0.0 { words[1] } else { words[0] }
+            return with_capitals(word)
+        }
+        _ => {}
+    }
+    let signs = signs_of(known)
+    let has_places = signs.contains("0") || signs.contains("#")
+    if is_date_format(signs) && (v is .Date(_) || !has_places) {
+        return if date_in(h, v) is .Some(serial) { shown_date(serial, known, weeks) } else { to_str(h, v)? }
+    }
+    if !has_places && (known.contains("@") || known.contains("&") || known.contains("<") || known.contains(">") || known.contains("!")) {
+        let text = to_str(h, v)?
+        h.check(text.len() * 2 + known.len())?
+        return shown_text(text, known, signs)
+    }
+    let .Some(x) = number else { return to_str(h, v)? }
+    shown_number_in(h, v, x, known)
+}
+
+priv fn date_in(h: Heap, v: Value) -> Option<f64> {
+    let read = try to_date(h, v, h.this_year)
+    if read is .Ok(serial) { .Some(serial) } else { .None }
+}
+
+/// The parts of a format for positive and negative numbers, zero, and Null.
+priv fn format_sections(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let is_quoted = false
+    let is_escaped = false
+    for i in 0..code.len() {
+        let c = code.byte(i)
+        if is_escaped { is_escaped = false } else if c == '\\' { is_escaped = true } else if c == '"' { is_quoted = !is_quoted } else if c == ';' && !is_quoted {
+            // More than these never count.
+            if out.len() < 4 { out.push(code[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if out.len() < 4 { out.push(code[start..code.len()].clone()) }
+    out
+}
+
+/// A number in the part of the format that is for it. A part that is empty is the first one.
+priv fn shown_number_in(h: Heap, v: Value, number: f64, code: str) -> str {
+    let parts = format_sections(code)
+    let at: u64 = if number < 0.0 { 1 } else if number == 0.0 { 2 } else { 0 }
+    if at >= parts.len() || parts[at].is_empty() { at = 0 }
+    let part = parts[at]
+    if part.is_empty() { return "" }
+    // The part for negative numbers says how the sign looks.
+    let has_own = at != 0
+    if v is .Decimal(_) | .Currency(_) | .LongLong(_) {
+        let signs = signs_of(part)
+        if !signs.contains("e") && !signs.contains("E") {
+            let exact = try exact_in_places(h, v, has_own, part)
+            if exact is .Ok(text) { return text.clone() }
+        }
+    }
+    shown_in_places(if has_own { number.abs() } else { number }, part)
+}
+
+priv fn exact_in_places(h: Heap, v: Value, drops_sign: bool, part: str) -> str fails { Fault } {
+    let exact = to_decimal(h, v)?
+    write_exact(if drops_sign { exact.abs() } else { exact }, part)?
+}
+
+priv fn date_format_named(name: str) -> Option<str> {
+    match name {
+        "general date" => .Some("c")
+        "long date" => .Some("dddddd")
+        "medium date" => .Some("dd-mmm-yy")
+        "short date" => .Some("ddddd")
+        "long time" => .Some("ttttt")
+        "medium time" => .Some("hh:nn AM/PM")
+        "short time" => .Some("hh:nn")
+        _ => .None
+    }
+}
+
+/// The signs of a format that are not in quotation marks.
+priv fn signs_of(code: str) -> str {
+    let out = std.text.with_capacity(code.len())
+    let is_quoted = false
+    let is_escaped = false
+    for c in code.chars() {
+        if is_escaped { is_escaped = false } else if c == '\\' { is_escaped = true } else if c == '"' { is_quoted = !is_quoted } else if !is_quoted { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn is_date_format(signs: str) -> bool {
+    for i in 0..signs.len() { match std.text.ascii_lower(signs.byte(i)) { 'd' | 'm' | 'y' | 'h' | 'n' | 's' | 'q' | 'w' | 'c' | 't' => { return true }, _ => {} } }
+    false
+}
+
+/// Letters in the places of `@` and `&`, filled from the right unless there is a `!`.
+priv fn shown_text(raw: str, whole: str, all_signs: str) -> str {
+    let code = whole.clone()
+    let signs = all_signs.clone()
+    let end = whole.find(";") catch { NotFound { .. } => whole.len() }
+    if end < whole.len() {
+        code = if raw.is_empty() { whole[end + 1..whole.len()].clone() } else { whole[0..end].clone() }
+        signs = signs_of(code)
+    }
+    let value = if code.contains("<") { std.text.lower(raw) } else if code.contains(">") { std.text.upper(raw) } else { raw.clone() }
+    let places: u64 = 0
+    let fills_left = false
+    for i in 0..signs.len() {
+        let c = signs.byte(i)
+        if c == '@' || c == '&' { places += 1 }
+        if c == '!' { fills_left = true }
+    }
+    if places == 0 { return value }
+    let count = std.text.char_count(value)
+    let missing = if count < places { places - count } else { 0 }
+    let at: u64 = 0
+    let place: u64 = 0
+    let out = ""
+    let is_quoted = false
+    let is_escaped = false
+    for c in code.chars() {
+        if is_escaped { is_escaped = false; out.push_scalar(c); continue }
+        if c == '"' { is_quoted = !is_quoted; continue }
+        if is_quoted { out.push_scalar(c); continue }
+        match c {
+            '\\' => { is_escaped = true }
+            '<' | '>' | '!' => {}
+            '@' | '&' => {
+                if (fills_left || place >= missing) && at < value.len() {
+                    let next = char_place(value, at, 1)
+                    out.push(value[at..next])
+                    at = next
+                } else if c == '@' { out.push_byte(' ') }
+                place += 1
+                // The last place gets all that is left.
+                if place == places { out.push(value[at..value.len()]); at = value.len() }
+            }
+            _ => { out.push_scalar(c) }
+        }
+    }
+    out
+}
+
+/// A date in a format, such as `dd.mm.yyyy hh:nn`.
+priv fn shown_date(serial: f64, code: str, weeks: Weeks) -> str {
+    let p = date_parts(serial)
+    let lower = std.text.ascii_lower_str(code)
+    let has_half = lower.contains("am/pm") || lower.contains("a/p") || lower.contains("ampm")
+    let hour = if has_half { (p.hour + 11) % 12 + 1 } else { p.hour }
+    let out = ""
+    let at: u64 = 0
+    let follows_hour = false
+    while at < code.len() {
+        let c = code.byte(at)
+        if c == '"' {
+            let end = code.find_from("\"", at + 1) catch { NotFound { .. } => code.len() }
+            out.push(code[at + 1..end])
+            at = std.num.min(end + 1, code.len())
+            continue
+        }
+        if c == '\\' {
+            let next = char_place(code, at + 1, 1)
+            out.push(code[at + 1..next])
+            at = next
+            continue
+        }
+        let half: u64 = if lower.matches_at(at, "am/pm") { 5 } else if lower.matches_at(at, "ampm") { 4 } else if lower.matches_at(at, "a/p") { 3 } else { 0 }
+        if half != 0 {
+            let text = if half == 3 { if p.hour < 12 { "A" } else { "P" } } else if p.hour < 12 { "AM" } else { "PM" }
+            out.push(if c == 'a' { std.text.lower(text) } else { text })
+            at += half
+            continue
+        }
+        let letter = lower.byte(at)
+        let count: u64 = 1
+        if letter >= 'a' && letter <= 'z' {
+            while at + count < lower.len() && lower.byte(at + count) == letter { count += 1 }
+            let used = push_date_part(mut out, p, serial, letter, count, hour, follows_hour, weeks)
+            follows_hour = letter == 'h'
+            if used == 0 {
+                out.push_byte(c & 127)
+                used = 1
+            }
+            at += used
+            continue
+        }
+        let next = char_place(code, at, 1)
+        out.push(code[at..next])
+        at = next
+    }
+    out
+}
+
+/// Writes what a letter that is there `count` times stands for. Gives how many of them are used, or 0 when it stands for itself.
+priv fn push_date_part(mut out: str, p: DateParts, serial: f64, letter: u8, count: u64, hour: i64, follows_hour: bool, weeks: Weeks) -> u64 {
+    match letter {
+        'd' => {
+            match count {
+                1 => { out.push("${p.day}") }
+                2 => { out.push(padded(p.day, 2)) }
+                3 => { out.push(day_name(p.weekday)[0..3]) }
+                4 => { out.push(day_name(p.weekday)) }
+                5 => { out.push("${p.month}/${p.day}/${p.year}") }
+                _ => {
+                    out.push("${day_name(p.weekday)}, ${month_name(p.month)} ${p.day}, ${p.year}")
+                    return 6
+                }
+            }
+        }
+        'm' => {
+            if follows_hour && count <= 2 { out.push(padded(p.minute, count)); return count }
+            match count {
+                1 => { out.push("${p.month}") }
+                2 => { out.push(padded(p.month, 2)) }
+                3 => { out.push(month_name(p.month)[0..3]) }
+                _ => { out.push(month_name(p.month)) }
+            }
+        }
+        'n' => { out.push(padded(p.minute, std.num.min(count, 2))) }
+        'y' => {
+            match count {
+                1 => { out.push("${day_of_year(serial)}") }
+                2 => { out.push(padded(p.year % 100, 2)) }
+                _ => { out.push(padded(p.year, 4)) }
+            }
+        }
+        'h' => { out.push(padded(hour, std.num.min(count, 2))) }
+        's' => { out.push(padded(p.second, std.num.min(count, 2))) }
+        'q' => { out.push("${(p.month - 1) / 3 + 1}") }
+        'w' => { out.push(if count == 1 { "${weekday_from(serial, weeks.first_day)}" } else { "${week_of(serial, weeks)}" }) }
+        'c' => { out.push(date_text(serial)) }
+        't' => {
+            if count < 5 { return 0 }
+            out.push("${(p.hour + 11) % 12 + 1}:${padded(p.minute, 2)}:${padded(p.second, 2)} ${if p.hour < 12 { "AM" } else { "PM" }}")
+            return 5
+        }
+        _ => { return 0 }
+    }
+    count
+}
+
+@derive(Copy, Eq)
+priv enum FixedKind { Number, Currency, Percent }
+
+/// FormatNumber and those like it. The arguments are on the stack.
+priv fn fixed_format<A: Application>(mut m: Machine<A>, first: u64, kind: FixedKind) -> str fails { Fault } {
+    let v = m.stack[first]
+    let wanted = long_or(m.heap, argument(m, first + 1), -1)?
+    if wanted < -1 { fail Fault.new(5) }
+    let digits: u64 = if wanted == -1 { 2 } else { std.num.min(wanted, 30).to_u64() }
+    let has_groups = chooses(m.heap, argument(m, first + 4), true)?
+    let has_zero = chooses(m.heap, argument(m, first + 2), true)?
+    let has_parentheses = chooses(m.heap, argument(m, first + 3), kind == .Currency)?
+    let code = if kind == .Currency { "$$" } else { "" }
+    if has_groups { code.push("#,##") }
+    code.push(if has_zero { "0" } else { "#" })
+    if digits > 0 { code.push("."); push_zeros(mut code, digits) }
+    if kind == .Percent { code.push("%") }
+    if has_parentheses { code = "$code;($code)" }
+    // Some types have digits that another type has no room for.
+    let number: Value = if v is .Decimal(_) | .Currency(_) | .LongLong(_) { v } else { .Double(to_double(m.heap, v)?) }
+    format_value(mut m.heap, number, code, USUAL_WEEKS)?
+}
+
+/// An argument that says yes, no, or -2 for what is usual.
+priv fn chooses(h: Heap, v: Value, default: bool) -> bool fails { Fault } {
+    let n = long_or(h, v, -2)?
+    if n == -2 { default } else { n != 0 }
+}

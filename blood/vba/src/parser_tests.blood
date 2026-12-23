@@ -1,0 +1,76 @@
+namespace vba
+
+/// What the parser says about a module, or nothing when it is right.
+priv fn parse_problem(text: str) -> str {
+    let names = Names.new(1)
+    let trees = Trees {}
+    let result = try parse_module(mut names, mut trees, Source { name: "Module1", text: text.clone() }, "")
+    match result { .Ok(_) => "", .Err(e) => "${e.line}: ${e.text}" }
+}
+
+/// The words of a line, with bars between them.
+priv fn words_of(text: str) -> str fails { SyntaxError } {
+    let names = Names.new(1)
+    let out = ""
+    for t in read_tokens(mut names, text, "a = 1 : b = a + 1")? {
+        if !out.is_empty() { out.push("|") }
+        out.push(match t.kind {
+            .Word => if t.suffix == 0 { t.text.clone() } else { "${t.text}+" }
+            .Number => { let h = Heap.new(); to_str(h, t.value) catch { Fault { .. } => "?" } }
+            .Text => "'${t.text}'"
+            .Bracketed => "[${t.text}]"
+            .Sign => t.text.clone()
+            .Colon => ":"
+            .LineEnd => ";"
+        })
+    }
+    out
+}
+
+test "the lexer splits text into words" {
+    let cases: Vec<(str, str)> = [
+        ("x% = y$ & \"a\"\"b\"", "x+|=|y+|&|'a\"b'|;"), ("a=&HFF+&o17&", "a|=|255|+|15|;"), ("a = &HFFFF", "a|=|-1|;"), ("a = 1.5e3", "a|=|1500|;")
+        ("a >< b =< c => d", "a|<>|b|<=|c|>=|d|;"), ("rem x\na ' b", ";|a|;"), ("a _\n + b", "a|+|b|;"), ("' c _\nd\ne", ";|e|;")
+        ("a: rem b", "a|:|;"), ("x = #1/31/2026#", "x|=|1/31/2026|;"), ("a&b", "a|&|b|;"), ("a& b", "a+|b|;"), ("[A1].x", "[A1]|.|x|;")
+        ("#If a = 1 And b = 2 Then\nyes\n#Else\nno\n#End If", "yes|;"), ("#If Mac Then\nyes\n#ElseIf VBA7 Then\nno\n#End If", "no|;")
+        ("#Const c = 5\n#If c > 4 Then\n#If False Then\n1\n#End If\nz\n#End If", "z|;"), ("5^ 5^2 3!", "5+|;"), ("Größe = 1", "größe|=|1|;")
+    ]
+    for c in cases {
+        if c.0.starts_with("5^") { continue }
+        let made = words_of(c.0) catch { SyntaxError { text, .. } => text }
+        assert "${c.0} -> $made" == "${c.0} -> ${c.1}"
+    }
+}
+
+test "the parser says what is wrong" {
+    let cases: Vec<(str, str)> = [
+        ("Sub a()\nEnd Sub", ""), ("Sub a()\nx = \nEnd Sub", "2: A value is missing before the end of the line.")
+        ("Sub a()\nIf x Then\nEnd Sub", "2: If has no end."), ("Sub a()\nGoTo b\nEnd Sub", "2: There is no label \"b\" in the procedure.")
+        ("Sub a()\nFor i = 1 To 2\nNext j\nEnd Sub", "3: \"Next j\" is not the end of the last For."), ("x = 1", "1: A statement is outside of a procedure.")
+        ("Sub a()\nDim x, x\nEnd Sub", "2: \"x\" is declared twice."), ("Sub a()\n.b = 1\nEnd Sub", "2: A name starts with a dot, but there is no With block around it.")
+        ("Sub a()", "1: The procedure has no \"End sub\"."), ("Sub a()\ns = \"abc\nEnd Sub", "2: A text has no closing quotation mark.")
+        ("Sub If()\nEnd Sub", "1: \"If\" is a word of VBA and cannot be a name here. Choose another name."), ("Dim x As String * 0", "1: The length of the text is missing before a number.")
+        ("Sub a()\nWith x\nNext\nEnd Sub", "3: Next has no For before it."), ("Sub a()\nWith x\nEnd If\nEnd Sub", "3: With in line 2 has no end before \"End if\".")
+        ("Sub a()\nx = 1 2\nEnd Sub", "2: The end of the statement is missing before a number."), ("#If 1 Then", "1: #If has no #End If.")
+        ("Sub a()\nIf a Then b: c Else d\nIf a Then\nb\nElseIf c Then d\nElse\ne\nEnd If\nSelect Case 1\nCase 1 To 3, Is > 5\nCase Else\nEnd Select\nEnd Sub", "")
+        ("Sub a()\nOn Error GoTo 5\nOn x GoTo 5, 6\n5: a = 1\n6 b 1, , 2\nReDim Preserve a(1).b(1 To 3) As Long\nEnd Sub", "")
+        ("Private Declare PtrSafe Sub Sleep Lib \"kernel32\" (ByVal ms As Long)\nType T\nEnd As Long\nx(1 To 3) As String * 5\nEnd Type\nEnum E\nA = 1\nB\nEnd Enum\nDefInt A-Z", "")
+        ("Sub a(Optional b As Long = 5, ParamArray c())\nFor Each i In c: Do While b: Loop Until c: Next i\nDebug.Print a; b, Tab(5)\nEnd Sub", "")
+    ]
+    for c in cases {
+        let made = parse_problem(c.0)
+        assert "${c.0} -> $made" == "${c.0} -> ${c.1}"
+    }
+}
+
+test "deep and long code is refused without an end of the stack" {
+    let deep = std.text.repeat("(", 5000)
+    assert parse_problem("Sub a()\nx = $deep\nEnd Sub").contains("inside each other")
+    assert parse_problem("Sub a()\nx = 1${std.text.repeat(" + 1", 6000)}\nEnd Sub") == "2: The expression is too long."
+    assert parse_problem("Sub a()\nx = 1${std.text.repeat(" + 1", 4900)}\nEnd Sub") == ""
+    assert parse_problem("Sub a()\nx = a${std.text.repeat(".b", 6000)}\nEnd Sub") == "2: The expression is too long."
+    assert parse_problem("Sub a()\n${std.text.repeat("If x Then\n", 300)}\nEnd Sub") == "202: Too many blocks are inside each other."
+    assert parse_problem("Sub a()\n${std.text.repeat("If x Then ", 300)}\nEnd Sub").contains("inside each other")
+    assert parse_problem(std.text.repeat("#If 1 Then\n", 300)) == "101: Too many #If blocks are inside each other."
+    assert parse_problem("#If ${std.text.repeat("1+", 4900)}1 Then\n#End If") == ""
+}

@@ -1,0 +1,77 @@
+/// Finds the place of a key in a list.
+namespace vba
+
+/// Numbers by the hash of their keys. The seed comes from outside, so that nobody can choose keys that all have the same place.
+pub struct Index {
+    /// The hash, and a number counted from 1. 0 when nothing is there.
+    slots: Vec<u64>
+    count: u64
+    seed: u64
+}
+
+/// The part of a slot that has the number.
+const NUMBER: u64 = 0xFFFF_FFFF
+
+priv fn new_index(seed: u64) -> Index { Index { slots: [], count: 0, seed } }
+
+@overflow(wrap)
+priv fn mix(a: u64, b: u64) -> u64 {
+    let v = (a ^ b) * 0x9E37_79B9_7F4A_7C15
+    v ^ (v >> 32)
+}
+
+/// The half of a hash that a slot keeps.
+priv fn half(hash: u64) -> u64 { hash & NUMBER }
+
+priv fn hash_text(text: str, seed: u64) -> u64 { half(std.hash.xxh64(text, seed)) }
+
+/// The slot to look at first.
+priv fn first_slot(x: Index, hash: u64) -> u64 { hash & (x.slots.len() - 1) }
+
+priv fn next_slot(x: Index, slot: u64) -> u64 { (slot + 1) & (x.slots.len() - 1) }
+
+priv fn add_to_index(mut x: Index, hash: u64, number: u32) {
+    x.count += 1
+    if x.count * 2 > x.slots.len() {
+        let old = std.mem.take(mut x.slots)
+        let size: u64 = if old.is_empty() { 8 } else { old.len() * 2 }
+        x.slots = Vec.with_capacity(size)
+        for i in 0..size { x.slots.push(0) }
+        for s in old { if s != 0 { fill_slot(mut x, s) } }
+    }
+    fill_slot(mut x, (hash << 32) | (number.to_u64() + 1))
+}
+
+priv fn fill_slot(mut x: Index, s: u64) {
+    let at = first_slot(x, s >> 32)
+    while x.slots[at] != 0 { at = next_slot(x, at) }
+    x.slots[at] = s
+}
+
+/// Takes a number out that is there.
+priv fn remove_from_index(mut x: Index, hash: u64, number: u32) {
+    let wanted = (hash << 32) | (number.to_u64() + 1)
+    let hole = first_slot(x, hash)
+    while x.slots[hole] != wanted {
+        if x.slots[hole] == 0 { return }
+        hole = next_slot(x, hole)
+    }
+    x.count -= 1
+    // What comes after the hole moves up, when it could be found there.
+    let mask = x.slots.len() - 1
+    let at = next_slot(x, hole)
+    while x.slots[at] != 0 {
+        let home = first_slot(x, x.slots[at] >> 32)
+        if ((at + mask + 1 - home) & mask) >= ((at + mask + 1 - hole) & mask) {
+            x.slots[hole] = x.slots[at]
+            hole = at
+        }
+        at = next_slot(x, at)
+    }
+    x.slots[hole] = 0
+}
+
+priv fn clear_index(mut x: Index) {
+    x.slots.clear()
+    x.count = 0
+}

@@ -1,0 +1,786 @@
+/// The memory of a macro: text, arrays, and objects.
+///
+/// Every cell counts the variables, arrays, and objects that hold it. Values that the machine only works with are not counted. So
+/// a cell without holders isn't freed at once: it gets on a list, and [[Heap.clean]] frees what is still without holders at the end
+/// of a statement, when no work is unfinished. Work of the callers of a procedure can be unfinished, so a procedure only frees what
+/// is younger than its call. The rest waits for the caller.
+///
+/// Objects that hold each other stay until the macro has ended. [[free_cycles]] finds them then, once there is much in memory.
+namespace vba
+
+/// Memory that the values of one macro may use.
+pub const MAX_MEMORY: u64 = 268_435_456
+/// Arrays inside arrays.
+const MAX_ARRAY_DEPTH: u32 = 64
+const MAX_DIMENSIONS: u64 = 60
+const VALUE_BYTES: u64 = 16
+/// What a cell counts for besides its content.
+const CELL_BYTES: u64 = 48
+/// How much has to be in memory before it's worth looking for objects that only hold each other.
+const MUCH_MEMORY: u64 = 33_554_432
+
+@derive(Copy)
+pub struct Cell<T> {
+    pub value: T
+    /// Which cell it is in the order in which they were made.
+    born: u64
+    holders: u32
+    is_listed: bool
+    /// Whether a text has only letters of one byte.
+    is_ascii: bool
+}
+
+@derive(Copy, Eq)
+priv enum Table { Text, Bytes, Decimal, Array, Record, Object }
+
+@derive(Copy)
+priv struct Unheld { table: Table, at: u32 }
+
+/// A procedure that runs.
+priv struct Level { born: u64, later: Vec<Unheld> }
+
+pub struct Heap {
+    pub texts: Vec<Cell<str>>
+    pub blobs: Vec<Cell<Vec<u8>>>
+    pub decimals: Vec<Cell<Decimal>>
+    pub arrays: Vec<Cell<Array>>
+    pub records: Vec<Cell<Record>>
+    pub objects: Vec<Cell<Object>>
+    free_texts: Vec<u32>
+    free_blobs: Vec<u32>
+    free_decimals: Vec<u32>
+    free_arrays: Vec<u32>
+    free_records: Vec<u32>
+    free_objects: Vec<u32>
+    pub kinds: Vec<KindInfo>
+    pub record_types: Vec<RecordType>
+    unheld: Vec<Unheld>
+    levels: Vec<Level>
+    next: u64
+    used: u64
+    /// By module: whether its objects want to know when they end.
+    wants_end: Vec<bool>
+    /// Objects without holders whose `Class_Terminate` has to run. Each counts as held.
+    pub ending: Vec<u32>
+    /// Objects without holders that would end, but are older than the procedure that runs.
+    late: Vec<u32>
+    /// Things of the application whose objects are gone.
+    pub dropped: Vec<Thing>
+    /// What was in memory after the last look for objects that only hold each other.
+    settled: u64
+    /// Steps that functions did since the machine last looked, and how many they may do.
+    pub work: u64
+    pub most_work: u64
+    /// The year of a date that has none.
+    pub this_year: i64
+    /// Nobody should be able to guess it.
+    pub seed: u64
+}
+
+pub fn Heap.new() -> Heap {
+    let kinds: Vec<KindInfo> = []
+    for name in ["variant", "boolean", "byte", "integer", "long", "longlong", "single", "double", "currency", "decimal", "date", "string", "object"] {
+        kinds.push(KindInfo { form: .Plain, name: name.clone(), count: 0, element: VARIANT })
+    }
+    Heap {
+        texts: [], blobs: [], decimals: [], arrays: [], records: [], objects: []
+        free_texts: [], free_blobs: [], free_decimals: [], free_arrays: [], free_records: [], free_objects: []
+        kinds, record_types: [], unheld: [], levels: [Level { born: 0, later: [] }], next: 1, used: 0
+        wants_end: [], ending: [], late: [], dropped: [], settled: 0, work: 0, most_work: std.u64.MAX, this_year: 1900, seed: 0
+    }
+}
+
+/// Forgets all content. The kinds of variables stay.
+pub fn Heap.clear(mut h: Heap) {
+    h.texts.clear()
+    h.blobs.clear()
+    h.decimals.clear()
+    h.arrays.clear()
+    h.records.clear()
+    h.objects.clear()
+    h.free_texts.clear()
+    h.free_blobs.clear()
+    h.free_decimals.clear()
+    h.free_arrays.clear()
+    h.free_records.clear()
+    h.free_objects.clear()
+    h.unheld.clear()
+    h.levels = [Level { born: 0, later: [] }]
+    h.used = 0
+    h.ending.clear()
+    h.late.clear()
+    h.dropped.clear()
+    h.settled = 0
+}
+
+/// Bytes that the values take.
+pub fn Heap.memory(h: Heap) -> u64 { h.used }
+
+/// Whether this much more memory may be used.
+pub fn Heap.check(h: Heap, more: u64) fails { Fault } {
+    if more > MAX_MEMORY || h.used + more > MAX_MEMORY { fail out_of_memory() }
+}
+
+/// Counts steps of a function that can take long.
+pub fn Heap.charge(mut h: Heap, steps: u64) fails { Fault } {
+    h.work += steps
+    if h.work > h.most_work { fail too_many_steps() }
+}
+
+priv fn too_many_steps() -> Fault { Fault.limit("The macro takes too many steps. It may never end.") }
+
+/// The number in a Decimal.
+pub fn Heap.decimal(h: Heap, at: u32) -> Decimal { h.decimals[at.to_u64()].value }
+
+// Kinds.
+
+/// The place of a kind in the table, which it gets when it isn't there yet.
+pub fn Heap.kind_of(mut h: Heap, form: Form, name: str, count: u32, element: Kind) -> Kind {
+    for i in 0..h.kinds.len() {
+        let k = h.kinds[i]
+        if k.form == form && k.count == count && k.element == element && k.name == name { return Kind { at: i.to_u16() } }
+    }
+    // A project cannot have so many types. Then variables just hold everything.
+    if h.kinds.len() >= 60_000 { return VARIANT }
+    h.kinds.push(KindInfo { form, name: name.clone(), count, element })
+    Kind { at: (h.kinds.len() - 1).to_u16() }
+}
+
+pub fn Heap.form(h: Heap, kind: Kind) -> Form { if kind.at < FIRST_OWN_KIND { .Plain } else { h.kinds[kind.at.to_u64()].form } }
+
+// New cells.
+
+priv fn list_new(mut h: Heap, table: Table, at: u32, bytes: u64) -> u64 {
+    h.used += bytes
+    h.unheld.push(Unheld { table, at })
+    h.next += 1
+    h.next
+}
+
+pub fn Heap.new_text(mut h: Heap, move text: str) -> TextId {
+    let len = text.len().to_u32()
+    let is_ascii = std.text.is_ascii(text)
+    let at = (h.free_texts.pop() catch { NotFound { .. } => NONE })
+    if at == NONE {
+        at = h.texts.len().to_u32()
+        let born = list_new(mut h, .Text, at, len.to_u64() + CELL_BYTES)
+        h.texts.push(Cell { value: text, born, holders: 0, is_listed: true, is_ascii })
+    } else {
+        let born = list_new(mut h, .Text, at, len.to_u64() + CELL_BYTES)
+        h.texts[at.to_u64()] = Cell { value: text, born, holders: 0, is_listed: true, is_ascii }
+    }
+    TextId { at, len }
+}
+
+/// A text as a value.
+pub fn Heap.text(mut h: Heap, move text: str) -> Value { .Text(h.new_text(move text)) }
+
+pub fn Heap.str_of(h: Heap, t: TextId) -> view str { h.texts[t.at.to_u64()].value[0..t.len.to_u64()] }
+
+/// A text with more at its end. That uses the memory of the first one when nothing else was put behind it yet.
+priv fn append_to_text(mut h: Heap, t: TextId, more: str) -> TextId fails { Fault } {
+    let at = t.at.to_u64()
+    let len = t.len.to_u64()
+    if len < 64 || h.texts[at].value.len() != len {
+        h.check(len + more.len())?
+        let joined = std.text.with_capacity(len + more.len())
+        joined.push(h.str_of(t))
+        joined.push(more)
+        return h.new_text(move joined)
+    }
+    h.check(more.len())?
+    h.used += more.len()
+    if h.texts[at].is_ascii && !std.text.is_ascii(more) { h.texts[at].is_ascii = false }
+    h.texts[at].value.push(more)
+    TextId { at: t.at, len: (len + more.len()).to_u32() }
+}
+
+pub fn Heap.new_bytes(mut h: Heap, move bytes: Vec<u8>) -> Value {
+    let size = bytes.len() + CELL_BYTES
+    let at = (h.free_blobs.pop() catch { NotFound { .. } => NONE })
+    if at == NONE {
+        at = h.blobs.len().to_u32()
+        let born = list_new(mut h, .Bytes, at, size)
+        h.blobs.push(Cell { value: bytes, born, holders: 0, is_listed: true, is_ascii: false })
+    } else {
+        let born = list_new(mut h, .Bytes, at, size)
+        h.blobs[at.to_u64()] = Cell { value: bytes, born, holders: 0, is_listed: true, is_ascii: false }
+    }
+    .Bytes(at)
+}
+
+pub fn Heap.new_decimal(mut h: Heap, v: Decimal) -> Value {
+    let at = (h.free_decimals.pop() catch { NotFound { .. } => NONE })
+    if at == NONE {
+        at = h.decimals.len().to_u32()
+        let born = list_new(mut h, .Decimal, at, CELL_BYTES)
+        h.decimals.push(Cell { value: v, born, holders: 0, is_listed: true, is_ascii: false })
+    } else {
+        let born = list_new(mut h, .Decimal, at, CELL_BYTES)
+        h.decimals[at.to_u64()] = Cell { value: v, born, holders: 0, is_listed: true, is_ascii: false }
+    }
+    .Decimal(at)
+}
+
+/// Takes an array whose items are not held yet.
+priv fn add_array(mut h: Heap, move array: Array) -> u32 {
+    let size = array.items.len() * VALUE_BYTES + CELL_BYTES
+    for v in array.items { h.hold(v) }
+    let at = (h.free_arrays.pop() catch { NotFound { .. } => NONE })
+    if at == NONE {
+        at = h.arrays.len().to_u32()
+        let born = list_new(mut h, .Array, at, size)
+        h.arrays.push(Cell { value: array, born, holders: 0, is_listed: true, is_ascii: false })
+    } else {
+        let born = list_new(mut h, .Array, at, size)
+        h.arrays[at.to_u64()] = Cell { value: array, born, holders: 0, is_listed: true, is_ascii: false }
+    }
+    at
+}
+
+priv fn add_record(mut h: Heap, move record: Record) -> u32 {
+    let size = record.items.len() * VALUE_BYTES + CELL_BYTES
+    for v in record.items { h.hold(v) }
+    let at = (h.free_records.pop() catch { NotFound { .. } => NONE })
+    if at == NONE {
+        at = h.records.len().to_u32()
+        let born = list_new(mut h, .Record, at, size)
+        h.records.push(Cell { value: record, born, holders: 0, is_listed: true, is_ascii: false })
+    } else {
+        let born = list_new(mut h, .Record, at, size)
+        h.records[at.to_u64()] = Cell { value: record, born, holders: 0, is_listed: true, is_ascii: false }
+    }
+    at
+}
+
+/// Takes an object whose items are not held yet.
+priv fn add_object(mut h: Heap, move object: Object) -> u32 {
+    let size = object.charge
+    for v in object.items { h.hold(v) }
+    let at = (h.free_objects.pop() catch { NotFound { .. } => NONE })
+    if at == NONE {
+        at = h.objects.len().to_u32()
+        let born = list_new(mut h, .Object, at, size)
+        h.objects.push(Cell { value: object, born, holders: 0, is_listed: true, is_ascii: false })
+    } else {
+        let born = list_new(mut h, .Object, at, size)
+        h.objects[at.to_u64()] = Cell { value: object, born, holders: 0, is_listed: true, is_ascii: false }
+    }
+    at
+}
+
+priv fn empty_object(kind: ObjectKind, module: u32) -> Object {
+    Object { kind, module, thing: Thing { kind: 0 }, items: [], more: [], pattern: [], has_ended: false, charge: 160 }
+}
+
+/// An object for a thing of the application.
+pub fn Heap.new_thing(mut h: Heap, thing: Thing) -> Value {
+    let object = empty_object(.Thing, NONE)
+    object.thing = thing
+    .Object(add_object(mut h, move object))
+}
+
+/// The thing that a value stands for, when it is one of the application.
+pub fn Heap.thing_of(h: Heap, v: Value) -> Option<Thing> {
+    let .Object(at) = v else { return .None }
+    let object = h.objects[at.to_u64()].value
+    if object.kind == .Thing || object.thing.kind != 0 { .Some(object.thing) } else { .None }
+}
+
+/// The kind of an object.
+pub fn Heap.object_kind(h: Heap, at: u32) -> ObjectKind { h.objects[at.to_u64()].value.kind }
+
+/// Counts more or less memory for an object.
+priv fn charge_object(mut h: Heap, at: u32, more: i64) {
+    let charge = (h.objects[at.to_u64()].value.charge.to_i64() + more).to_u64()
+    h.objects[at.to_u64()].value.charge = charge
+    h.used = (h.used.to_i64() + more).to_u64()
+}
+
+// Holding and letting go.
+
+/// Counts one more variable that has the value.
+pub fn Heap.hold(mut h: Heap, v: Value) {
+    match v {
+        .Text(t) => { h.texts[t.at.to_u64()].holders += 1 }
+        .Object(at) => { h.objects[at.to_u64()].holders += 1 }
+        .Array(at) => { h.arrays[at.to_u64()].holders += 1 }
+        .Record(at) => { h.records[at.to_u64()].holders += 1 }
+        .Decimal(at) => { h.decimals[at.to_u64()].holders += 1 }
+        .Bytes(at) => { h.blobs[at.to_u64()].holders += 1 }
+        .Ref(r) => { if r.object != NONE { h.objects[r.object.to_u64()].holders += 1 } }
+        _ => {}
+    }
+}
+
+/// Counts one variable less that has the value.
+pub fn Heap.let_go(mut h: Heap, v: Value) {
+    match v {
+        .Text(t) => {
+            let at = t.at.to_u64()
+            h.texts[at].holders -= 1
+            if h.texts[at].holders == 0 && !h.texts[at].is_listed {
+                h.texts[at].is_listed = true
+                h.unheld.push(Unheld { table: .Text, at: t.at })
+            }
+        }
+        .Object(at) => { let_object_go(mut h, at) }
+        .Array(id) => {
+            let at = id.to_u64()
+            h.arrays[at].holders -= 1
+            if h.arrays[at].holders == 0 && !h.arrays[at].is_listed {
+                h.arrays[at].is_listed = true
+                h.unheld.push(Unheld { table: .Array, at: id })
+            }
+        }
+        .Record(id) => {
+            let at = id.to_u64()
+            h.records[at].holders -= 1
+            if h.records[at].holders == 0 && !h.records[at].is_listed {
+                h.records[at].is_listed = true
+                h.unheld.push(Unheld { table: .Record, at: id })
+            }
+        }
+        .Decimal(id) => {
+            let at = id.to_u64()
+            h.decimals[at].holders -= 1
+            if h.decimals[at].holders == 0 && !h.decimals[at].is_listed {
+                h.decimals[at].is_listed = true
+                h.unheld.push(Unheld { table: .Decimal, at: id })
+            }
+        }
+        .Bytes(id) => {
+            let at = id.to_u64()
+            h.blobs[at].holders -= 1
+            if h.blobs[at].holders == 0 && !h.blobs[at].is_listed {
+                h.blobs[at].is_listed = true
+                h.unheld.push(Unheld { table: .Bytes, at: id })
+            }
+        }
+        .Ref(r) => { if r.object != NONE { let_object_go(mut h, r.object) } }
+        _ => {}
+    }
+}
+
+priv fn let_object_go(mut h: Heap, id: u32) {
+    let at = id.to_u64()
+    h.objects[at].holders -= 1
+    if h.objects[at].holders == 0 && !h.objects[at].is_listed {
+        h.objects[at].is_listed = true
+        h.unheld.push(Unheld { table: .Object, at: id })
+    }
+}
+
+/// Says that a procedure starts, and gives back how many run.
+priv fn enter_level(mut h: Heap) { h.levels.push(Level { born: h.next + 1, later: [] }) }
+
+priv fn leave_level(mut h: Heap) {
+    let level = h.levels.pop() catch { NotFound { .. } => { return } }
+    for u in level.later { h.unheld.push(u) }
+}
+
+/// Whether there is something for [[Heap.clean]].
+priv fn has_unheld(h: Heap) -> bool { h.unheld.len() > 0 || h.levels[h.levels.len() - 1].later.len() > 0 }
+
+/// Frees what nothing holds any more. Only for the end of a statement.
+priv fn clean(mut h: Heap) {
+    let top = h.levels.len() - 1
+    if h.levels[top].later.len() > 0 {
+        for u in std.mem.take(mut h.levels[top].later) { h.unheld.push(u) }
+    }
+    let oldest = h.levels[top].born
+    let i: u64 = 0
+    while i < h.unheld.len() {
+        let u = h.unheld[i]
+        i += 1
+        let at = u.at.to_u64()
+        match u.table {
+            .Text => {
+                if h.texts[at].holders > 0 {
+                    h.texts[at].is_listed = false
+                } else if h.texts[at].born < oldest {
+                    wait(mut h, u, h.texts[at].born)
+                } else {
+                    h.used -= h.texts[at].value.len() + CELL_BYTES
+                    h.texts[at].is_listed = false
+                    h.texts[at].value = ""
+                    h.free_texts.push(u.at)
+                }
+            }
+            .Array => {
+                if h.arrays[at].holders > 0 {
+                    h.arrays[at].is_listed = false
+                } else if h.arrays[at].born < oldest {
+                    wait(mut h, u, h.arrays[at].born)
+                } else {
+                    let items = std.mem.take(mut h.arrays[at].value.items)
+                    h.used -= items.len() * VALUE_BYTES + CELL_BYTES
+                    h.arrays[at].is_listed = false
+                    h.arrays[at].value.dimensions = []
+                    h.free_arrays.push(u.at)
+                    for v in items { h.let_go(v) }
+                }
+            }
+            .Record => {
+                if h.records[at].holders > 0 {
+                    h.records[at].is_listed = false
+                } else if h.records[at].born < oldest {
+                    wait(mut h, u, h.records[at].born)
+                } else {
+                    let items = std.mem.take(mut h.records[at].value.items)
+                    h.used -= items.len() * VALUE_BYTES + CELL_BYTES
+                    h.records[at].is_listed = false
+                    h.free_records.push(u.at)
+                    for v in items { h.let_go(v) }
+                }
+            }
+            .Decimal => {
+                if h.decimals[at].holders > 0 {
+                    h.decimals[at].is_listed = false
+                } else if h.decimals[at].born < oldest {
+                    wait(mut h, u, h.decimals[at].born)
+                } else {
+                    h.used -= CELL_BYTES
+                    h.decimals[at].is_listed = false
+                    h.free_decimals.push(u.at)
+                }
+            }
+            .Bytes => {
+                if h.blobs[at].holders > 0 {
+                    h.blobs[at].is_listed = false
+                } else if h.blobs[at].born < oldest {
+                    wait(mut h, u, h.blobs[at].born)
+                } else {
+                    h.used -= h.blobs[at].value.len() + CELL_BYTES
+                    h.blobs[at].is_listed = false
+                    h.blobs[at].value = []
+                    h.free_blobs.push(u.at)
+                }
+            }
+            .Object => {
+                if h.objects[at].holders > 0 {
+                    h.objects[at].is_listed = false
+                } else if h.objects[at].born < oldest {
+                    if wants_to_end(h, at) { h.late.push(u.at) }
+                    wait(mut h, u, h.objects[at].born)
+                } else {
+                    free_object(mut h, u.at)
+                }
+            }
+        }
+    }
+    h.unheld.clear()
+}
+
+/// Leaves a cell to the procedure that was running when it was made.
+priv fn wait(mut h: Heap, u: Unheld, born: u64) {
+    let low: u64 = 0
+    let high = h.levels.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if h.levels[middle].born <= born { low = middle } else { high = middle }
+    }
+    h.levels[low].later.push(u)
+}
+
+/// Whether an object still has to run its `Class_Terminate`.
+priv fn wants_to_end(h: Heap, at: u64) -> bool {
+    let object = h.objects[at].value
+    object.kind == .Instance && !object.has_ended && object.module.to_u64() < h.wants_end.len() && h.wants_end[object.module.to_u64()]
+}
+
+priv fn free_object(mut h: Heap, id: u32) {
+    let at = id.to_u64()
+    h.objects[at].is_listed = false
+    if wants_to_end(h, at) {
+        h.objects[at].value.has_ended = true
+        h.objects[at].holders = 1
+        h.ending.push(id)
+        return
+    }
+    let thing = h.objects[at].value.thing
+    if thing.kind != 0 { h.dropped.push(thing) }
+    h.used -= h.objects[at].value.charge
+    let items = std.mem.take(mut h.objects[at].value.items)
+    let more = std.mem.take(mut h.objects[at].value.more)
+    h.objects[at].value.pattern.clear()
+    h.objects[at].value.thing = Thing { kind: 0 }
+    h.objects[at].value.kind = .Gone
+    h.free_objects.push(id)
+    for v in items { h.let_go(v) }
+    for m in more { for v in m.keys { h.let_go(v) } }
+}
+
+/// Counters by the place of a cell.
+priv struct Outside { arrays: Vec<u32>, records: Vec<u32>, objects: Vec<u32> }
+
+/// Frees what only holds itself, such as two objects that have each other in a variable. Only for when no code runs. Such objects
+/// end without their `Class_Terminate`, as in VBA. `stays` says for a module whether its objects can still be reached, because
+/// they listen to events.
+priv fn free_cycles(mut h: Heap, stays: Vec<bool>) {
+    if h.used < MUCH_MEMORY || h.used / 2 < h.settled { return }
+    // How many hold a cell from outside of all cells: all of its holders, less those that are found in cells.
+    let outside = Outside { arrays: [], records: [], objects: [] }
+    for c in h.arrays { outside.arrays.push(c.holders) }
+    for c in h.records { outside.records.push(c.holders) }
+    for c in h.objects { outside.objects.push(c.holders) }
+    for c in h.arrays { for v in c.value.items { count_inside(mut outside, v) } }
+    for c in h.records { for v in c.value.items { count_inside(mut outside, v) } }
+    for c in h.objects {
+        for v in c.value.items { count_inside(mut outside, v) }
+        for m in c.value.more { for v in m.keys { count_inside(mut outside, v) } }
+    }
+    // What is held from outside, and all that those hold, stays. NONE marks it.
+    let open: Vec<Value> = []
+    for i in 0..outside.arrays.len() { if outside.arrays[i] > 0 { reach(mut outside, mut open, .Array(i.to_u32())) } }
+    for i in 0..outside.records.len() { if outside.records[i] > 0 { reach(mut outside, mut open, .Record(i.to_u32())) } }
+    for i in 0..outside.objects.len() {
+        let object = h.objects[i].value
+        let listens = object.kind == .Instance && (object.thing.kind != 0 || (object.module.to_u64() < stays.len() && stays[object.module.to_u64()]))
+        if outside.objects[i] > 0 || listens { reach(mut outside, mut open, .Object(i.to_u32())) }
+    }
+    while open.len() > 0 {
+        let v = open.pop() catch { NotFound { .. } => { break } }
+        match v {
+            .Array(at) => { for inner in h.arrays[at.to_u64()].value.items { reach(mut outside, mut open, inner) } }
+            .Record(at) => { for inner in h.records[at.to_u64()].value.items { reach(mut outside, mut open, inner) } }
+            .Object(at) => {
+                for inner in h.objects[at.to_u64()].value.items { reach(mut outside, mut open, inner) }
+                for m in h.objects[at.to_u64()].value.more { for inner in m.keys { reach(mut outside, mut open, inner) } }
+            }
+            _ => {}
+        }
+    }
+    // Cells that are free already have no holders.
+    for i in 0..outside.arrays.len() { if h.arrays[i].holders == 0 { outside.arrays[i] = NONE } }
+    for i in 0..outside.records.len() { if h.records[i].holders == 0 { outside.records[i] = NONE } }
+    for i in 0..outside.objects.len() {
+        if h.objects[i].holders == 0 { outside.objects[i] = NONE }
+        if outside.objects[i] != NONE { h.objects[i].value.has_ended = true }
+    }
+    // The others let go of what they hold. Then nothing holds them either.
+    for i in 0..outside.arrays.len() {
+        if outside.arrays[i] == NONE { continue }
+        let items = std.mem.take(mut h.arrays[i].value.items)
+        h.used -= items.len() * VALUE_BYTES
+        for v in items { h.let_go(v) }
+    }
+    for i in 0..outside.records.len() {
+        if outside.records[i] == NONE { continue }
+        let items = std.mem.take(mut h.records[i].value.items)
+        h.used -= items.len() * VALUE_BYTES
+        for v in items { h.let_go(v) }
+    }
+    for i in 0..outside.objects.len() {
+        if outside.objects[i] == NONE { continue }
+        let items = std.mem.take(mut h.objects[i].value.items)
+        let more = std.mem.take(mut h.objects[i].value.more)
+        for v in items { h.let_go(v) }
+        for m in more { for v in m.keys { h.let_go(v) } }
+    }
+    clean(mut h)
+    h.settled = h.used
+}
+
+priv fn count_inside(mut o: Outside, v: Value) {
+    match v {
+        .Array(at) => { o.arrays[at.to_u64()] = std.num.max(o.arrays[at.to_u64()], 1) - 1 }
+        .Record(at) => { o.records[at.to_u64()] = std.num.max(o.records[at.to_u64()], 1) - 1 }
+        .Object(at) => { o.objects[at.to_u64()] = std.num.max(o.objects[at.to_u64()], 1) - 1 }
+        .Ref(r) => { if r.object != NONE { count_inside(mut o, .Object(r.object)) } }
+        _ => {}
+    }
+}
+
+/// Marks a cell as one that stays, and notes it so that what it holds is marked too.
+priv fn reach(mut o: Outside, mut open: Vec<Value>, v: Value) {
+    let is_new = match v {
+        .Array(at) => std.mem.replace(mut o.arrays[at.to_u64()], NONE) != NONE
+        .Record(at) => std.mem.replace(mut o.records[at.to_u64()], NONE) != NONE
+        .Object(at) => std.mem.replace(mut o.objects[at.to_u64()], NONE) != NONE
+        .Ref(r) => { if r.object != NONE { reach(mut o, mut open, .Object(r.object)) }; false }
+        _ => false
+    }
+    if is_new { open.push(v) }
+}
+
+/// All objects of a class, the oldest first.
+priv fn instances_of(h: Heap, module: u32) -> Vec<u32> {
+    let found: Vec<(u64, u32)> = []
+    for i in 0..h.objects.len() {
+        if h.objects[i].value.kind == .Instance && h.objects[i].value.module == module { found.push((h.objects[i].born, i.to_u32())) }
+    }
+    found.sort_by { (a: (u64, u32), b: (u64, u32)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<u32> = []
+    for f in found { out.push(f.1) }
+    out
+}
+
+/// Keeps a value until [[Heap.clear]].
+priv fn pinned(mut h: Heap, v: Value) -> Value {
+    h.hold(v)
+    v
+}
+
+// Arrays and records.
+
+/// How deep arrays and records are inside each other.
+priv fn depth_of(h: Heap, v: Value) -> u32 {
+    match v {
+        .Array(at) => h.arrays[at.to_u64()].value.depth
+        .Record(at) => h.records[at.to_u64()].value.depth
+        _ => 0
+    }
+}
+
+priv fn deepest(h: Heap, items: Vec<Value>) -> u32 fails { Fault } {
+    let depth: u32 = 0
+    for v in items { depth = std.num.max(depth, depth_of(h, v)) }
+    if depth + 1 > MAX_ARRAY_DEPTH { fail Fault.limit("The macro puts too many arrays into each other.") }
+    depth + 1
+}
+
+/// How many items an array of this size has. Fails when they take too much memory.
+priv fn count_items(h: Heap, dimensions: Vec<Dimension>) -> u64 fails { Fault } {
+    if dimensions.len() > MAX_DIMENSIONS { fail Fault.new(9) }
+    let count: u64 = 1
+    for d in dimensions {
+        if d.count.to_u64() > MAX_MEMORY { fail out_of_memory() }
+        count = count * d.count.to_u64()
+        if count > MAX_MEMORY / VALUE_BYTES { fail out_of_memory() }
+    }
+    h.check(count * VALUE_BYTES)?
+    count
+}
+
+/// An array without a size.
+pub fn Heap.unsized_array(mut h: Heap, element: Kind) -> Value {
+    .Array(add_array(mut h, Array { dimensions: [], element, items: [], depth: 1, is_fixed: false }))
+}
+
+pub fn Heap.new_array(mut h: Heap, dimensions: Vec<Dimension>, element: Kind, fill: Value) -> u32 fails { Fault } {
+    let count = count_items(h, dimensions)?
+    let depth = depth_of(h, fill) + 1
+    if depth > MAX_ARRAY_DEPTH { fail Fault.limit("The macro puts too many arrays into each other.") }
+    let items: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count { items.push(fill) }
+    add_array(mut h, Array { dimensions: dimensions.clone(), element, items, depth, is_fixed: false })
+}
+
+/// A list with one dimension, whose first index is `lower`.
+pub fn Heap.new_list(mut h: Heap, lower: i32, move items: Vec<Value>) -> Value fails { Fault } {
+    let count = items.len().to_u32()
+    new_filled(mut h, [Dimension { lower, count }], move items)?
+}
+
+/// An array with rows and columns that both count from 1, as ranges give them. One column comes after the other.
+pub fn Heap.new_table(mut h: Heap, rows: u64, move items: Vec<Value>) -> Value fails { Fault } {
+    let columns = if rows == 0 { 0 } else { items.len() / rows }
+    let dimensions: Vec<Dimension> = [Dimension { lower: 1, count: rows.to_u32() }, Dimension { lower: 1, count: columns.to_u32() }]
+    if rows * columns != items.len() { fail Fault.new(51) }
+    new_filled(mut h, dimensions, move items)?
+}
+
+priv fn new_filled(mut h: Heap, dimensions: Vec<Dimension>, move items: Vec<Value>) -> Value fails { Fault } {
+    let depth = deepest(h, items)?
+    h.check(items.len() * VALUE_BYTES)?
+    .Array(add_array(mut h, Array { dimensions: dimensions.clone(), element: VARIANT, items, depth, is_fixed: false }))
+}
+
+/// Where an item is, or the error 9.
+pub fn Heap.array_place(h: Heap, id: u32, indexes: Vec<i32>) -> u64 fails { Fault } {
+    let array = h.arrays[id.to_u64()].value
+    if indexes.is_empty() || indexes.len() != array.dimensions.len() { fail Fault.new(9) }
+    let at: u64 = 0
+    let step: u64 = 1
+    for i in 0..indexes.len() {
+        let d = array.dimensions[i]
+        let offset = indexes[i].to_i64() - d.lower.to_i64()
+        if offset < 0 || offset >= d.count.to_i64() { fail Fault.new(9) }
+        at += offset.to_u64() * step
+        step = step * d.count.to_u64()
+    }
+    at
+}
+
+/// Puts a value into an array that nothing else shares.
+pub fn Heap.set_item(mut h: Heap, id: u32, at: u64, v: Value) fails { Fault } {
+    let depth = depth_of(h, v) + 1
+    if depth > MAX_ARRAY_DEPTH { fail Fault.limit("The macro puts too many arrays into each other.") }
+    h.hold(v)
+    let old = h.arrays[id.to_u64()].value.items[at]
+    h.arrays[id.to_u64()].value.items[at] = v
+    if depth > h.arrays[id.to_u64()].value.depth { h.arrays[id.to_u64()].value.depth = depth }
+    h.let_go(old)
+}
+
+pub fn Heap.set_field(mut h: Heap, id: u32, at: u64, v: Value) fails { Fault } {
+    let depth = depth_of(h, v) + 1
+    if depth > MAX_ARRAY_DEPTH { fail Fault.limit("The macro puts too many arrays into each other.") }
+    h.hold(v)
+    let old = h.records[id.to_u64()].value.items[at]
+    h.records[id.to_u64()].value.items[at] = v
+    if depth > h.records[id.to_u64()].value.depth { h.records[id.to_u64()].value.depth = depth }
+    h.let_go(old)
+}
+
+/// The array with another last size, and the values that still have a place.
+priv fn resized_array(mut h: Heap, id: u32, dimensions: Vec<Dimension>, fill: Value) -> u32 fails { Fault } {
+    let old = h.arrays[id.to_u64()].value
+    let last = dimensions.len()
+    if old.dimensions.len() != last { fail Fault.new(9) }
+    for i in 0..last {
+        let a = old.dimensions[i]
+        let b = dimensions[i]
+        if a != b && (i + 1 != last || a.lower != b.lower) { fail Fault.new(9) }
+    }
+    let element = old.element
+    let depth = std.num.max(old.depth, depth_of(h, fill) + 1)
+    let count = count_items(h, dimensions)?
+    let items: Vec<Value> = Vec.with_capacity(count)
+    let kept = std.num.min(count, h.arrays[id.to_u64()].value.items.len())
+    for i in 0..kept { items.push(h.arrays[id.to_u64()].value.items[i]) }
+    for i in kept..count { items.push(fill) }
+    add_array(mut h, Array { dimensions: dimensions.clone(), element, items, depth, is_fixed: false })
+}
+
+/// The array itself when only one variable has it, or else a copy. It has to be put into that variable again.
+priv fn own_array(mut h: Heap, id: u32) -> u32 fails { Fault } {
+    let at = id.to_u64()
+    if h.arrays[at].holders <= 1 { return id }
+    h.check(h.arrays[at].value.items.len() * VALUE_BYTES)?
+    add_array(mut h, h.arrays[at].value.clone())
+}
+
+priv fn own_record(mut h: Heap, id: u32) -> u32 fails { Fault } {
+    let at = id.to_u64()
+    if h.records[at].holders <= 1 { return id }
+    h.check(h.records[at].value.items.len() * VALUE_BYTES)?
+    add_record(mut h, h.records[at].value.clone())
+}
+
+/// Whether both have the same type and content. Arrays, records, and objects must be the same one.
+pub fn Heap.is_same(h: Heap, a: Value, b: Value) -> bool {
+    match a {
+        .Empty | .Nothing => b is .Empty | .Nothing
+        .Null => b is .Null
+        .Missing => b is .Missing
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Byte(x) => if b is .Byte(y) { x == y } else { false }
+        .Integer(x) => if b is .Integer(y) { x == y } else { false }
+        .Long(x) => if b is .Long(y) { x == y } else { false }
+        .LongLong(x) => if b is .LongLong(y) { x == y } else { false }
+        .Single(x) => if b is .Single(y) { x == y } else { false }
+        .Double(x) => if b is .Double(y) { x == y } else { false }
+        .Currency(x) => if b is .Currency(y) { x == y } else { false }
+        .Date(x) => if b is .Date(y) { x == y } else { false }
+        .Error(x) => if b is .Error(y) { x == y } else { false }
+        .Text(x) => if b is .Text(y) { h.str_of(x) == h.str_of(y) } else { false }
+        .Bytes(x) => if b is .Bytes(y) { h.blobs[x.to_u64()].value == h.blobs[y.to_u64()].value } else { false }
+        .Decimal(x) => if b is .Decimal(y) { h.decimals[x.to_u64()].value.compare(h.decimals[y.to_u64()].value) == .Equal } else { false }
+        .Array(x) => if b is .Array(y) { x == y } else { false }
+        .Record(x) => if b is .Record(y) { x == y } else { false }
+        .Object(x) => if b is .Object(y) { x == y } else { false }
+        .Ref(_) => false
+    }
+}

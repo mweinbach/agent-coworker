@@ -1,0 +1,368 @@
+/// Calls procedures: their arguments, their variables, and what happens to an error in them.
+namespace vba
+
+/// Arguments from the stack in the order in which they are written.
+priv fn args_of<A: Application>(m: Machine<A>, site: u32, values: Vec<Value>) -> Args {
+    if site == NONE || m.sites[site.to_u64()].written.is_empty() { return Args.new(values.clone()) }
+    let args = Args.new([])
+    let written = m.sites[site.to_u64()].written
+    for i in 0..values.len() {
+        if i < written.len() && written[i].name != NO_NAME {
+            args.names.push(NamedValue { name: m.names.lower(written[i].name).to_owned(), value: values[i] })
+        } else {
+            args.values.push(values[i])
+        }
+    }
+    args
+}
+
+/// Takes the values from a place on off the stack. Variables give what they hold.
+priv fn take_values<A: Application>(mut m: Machine<A>, from: u64) -> Vec<Value> fails { Fault } {
+    let out: Vec<Value> = Vec.with_capacity(m.stack.len() - from)
+    for i in from..m.stack.len() { out.push(if m.stack[i] is .Ref(r) { load_ref(m, r)? } else { m.stack[i] }) }
+    m.stack.truncate(from)
+    out
+}
+
+@derive(Copy)
+priv struct Call {
+    routine: u32
+    /// The object whose procedure it is, or [[NONE]].
+    me: u32
+    /// Where the result goes, with `count` arguments after it.
+    base: u64
+    count: u64
+    site: u32
+    /// Where the caller goes on.
+    next: u32
+    has_result: bool
+    /// Whether it is the member of an object, which makes other messages.
+    is_member: bool
+}
+
+/// Starts a procedure whose arguments are on the stack. Gives the place of its first step.
+priv fn enter<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Call) -> u32 fails { Fault } {
+    let at = c.routine.to_u64()
+    if m.frames.len() >= MAX_CALLS || m.stack.len() + m.routines[at].size.to_u64() > MAX_STACK { fail Fault.new(28) }
+    if m.routines[at].entry == NONE { compile(mut m, ask, at)? }
+    arrange(mut m, ask, c)?
+    let count = m.routines[at].parameters.len()
+    for i in c.base + 1..m.stack.len() { m.heap.hold(m.stack[i]) }
+    let size = m.routines[at].size.to_u64()
+    // The result comes first.
+    if size > 0 {
+        let v = m.routines[at].first_values[0]
+        m.stack[c.base] = v
+        m.heap.hold(v)
+    }
+    for i in count + 1..size {
+        let v = m.routines[at].first_values[i]
+        m.stack.push(v)
+        m.heap.hold(v)
+    }
+    if c.me != NONE { m.heap.hold(.Object(c.me)) }
+    enter_level(mut m.heap)
+    m.frames.push(Frame {
+        routine: c.routine, base: c.base.to_u32(), next: c.next, me: c.me, on_error: 0, error_target: 0, handling: NONE, has_result: c.has_result
+        places: m.places.len().to_u32(), arguments: m.arguments.len().to_u32(), gosubs: m.gosubs.len().to_u32()
+    })
+    m.steps += 1
+    m.routines[at].entry
+}
+
+/// Ends the procedure that runs. Its result goes on the stack when the caller wants it.
+priv fn leave<A: Application>(mut m: Machine<A>) {
+    let f = m.frames.pop() catch { NotFound { .. } => { return } }
+    let base = f.base.to_u64()
+    let end = base + m.routines[f.routine.to_u64()].size.to_u64()
+    let result: Value = if end > base { m.stack[base] } else { .Empty }
+    for i in base..end { m.heap.let_go(m.stack[i]) }
+    m.stack.truncate(base)
+    m.places.truncate(f.places.to_u64())
+    m.arguments.truncate(f.arguments.to_u64())
+    m.gosubs.truncate(f.gosubs.to_u64())
+    leave_level(mut m.heap)
+    if f.me != NONE { m.heap.let_go(.Object(f.me)) }
+    if f.has_result { m.stack.push(result) }
+}
+
+/// Puts the arguments in the order of the parameters, and makes them fit.
+priv fn arrange<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Call) fails { Fault } {
+    let at = c.routine.to_u64()
+    let count = m.routines[at].parameters.len()
+    let has_list = count > 0 && m.routines[at].parameters[count - 1].is_list
+    let is_written = c.site != NONE && !m.sites[c.site.to_u64()].written.is_empty()
+    if has_list || is_written || c.count > count { arrange_named(mut m, ask, c, has_list)? }
+    let given = m.stack.len() - c.base - 1
+    for i in 0..count {
+        let p = m.routines[at].parameters[i]
+        let place = c.base + 1 + i
+        let v: Value = if i < given { m.stack[place] } else { .Missing }
+        if p.problem != 0 { fail m.problems[(p.problem - 1).to_u64()].clone() }
+        let kind = p.kind
+        if v is .Long(_) && kind == LONG { continue }
+        if v is .Missing && (p.is_optional || i >= given || c.is_member) {
+            if !p.is_optional {
+                let shown = m.names.shown(m.modules[m.routines[at].module.to_u64()].procedures[m.routines[at].at.to_u64()].name)
+                fail Fault.with(449, "\"$shown\" needs the argument \"${m.names.shown(p.name)}\".")
+            }
+            if p.default_problem != 0 { fail m.problems[(p.default_problem - 1).to_u64()].clone() }
+            v = p.default
+        } else if v is .Ref(r) {
+            v = passed_variable(mut m, ask, r, kind, p.is_value)?
+        } else if !p.is_array && !p.is_list && kind != VARIANT {
+            v = fit(mut m, ask, v, kind)?
+        }
+        if i < given { m.stack[place] = v } else { m.stack.push(v) }
+    }
+}
+
+/// A variable as a parameter gets it.
+priv fn passed_variable<A: Application>(mut m: Machine<A>, ask: Request -> Reply, r: Ref, kind: Kind, is_value: bool) -> Value fails { Fault } {
+    let is_list = m.heap.form(kind) == .List
+    let v = load_ref(m, r)?
+    if is_value { return if is_list { v } else { fit(mut m, ask, v, kind)? } }
+    if r.object == NONE || m.heap.object_kind(r.object) != .Box { return .Ref(r) }
+    if v is .Object(_) { return fit(mut m, ask, v, kind)? }
+    if kind == VARIANT || is_list { return .Ref(r) }
+    // An item of an array is not a variable of its own. It is copied in and back.
+    store_ref(mut m, r, if needs_set(m.heap, kind) { v } else { coerce(mut m.heap, v, kind)? })
+    .Ref(Ref { kind, at: r.at, object: r.object })
+}
+
+/// The same when arguments have names, are left out, or belong to a list.
+priv fn arrange_named<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Call, has_list: bool) fails { Fault } {
+    let at = c.routine.to_u64()
+    let count = m.routines[at].parameters.len()
+    let given: Vec<Value> = []
+    for i in c.base + 1..m.stack.len() { given.push(m.stack[i]) }
+    m.stack.truncate(c.base + 1)
+    let written: Vec<SiteArgument> = []
+    if c.site != NONE { written = m.sites[c.site.to_u64()].written.clone() }
+    let out: Vec<Value> = []
+    for i in 0..count { out.push(.Missing) }
+    let list: Vec<Value> = []
+    for i in 0..given.len() {
+        let place = i
+        if i < written.len() && written[i].name != NO_NAME {
+            place = count
+            for k in 0..count { if m.names.is_same(m.routines[at].parameters[k].name, written[i].name) { place = k } }
+            if place == count { fail Fault.with(448, "There is no argument \"${m.names.shown(written[i].name)}\".") }
+        }
+        if has_list && place + 1 >= count {
+            let v = given[i]
+            if v is .Ref(r) {
+                v = load_ref(m, r)?
+                note_listed(mut m, r.object, list.len())
+            }
+            list.push(v)
+            continue
+        }
+        if place >= count {
+            if c.is_member { fail Fault.new(450) }
+            let shown = m.names.shown(m.modules[m.routines[at].module.to_u64()].procedures[m.routines[at].at.to_u64()].name)
+            fail Fault.with(450, "\"$shown\" has only $count arguments.")
+        }
+        out[place] = given[i]
+    }
+    if has_list {
+        let array = m.heap.new_list(0, move list)?
+        let box = new_box(mut m.heap, array)
+        out[count - 1] = .Ref(Ref { kind: m.heap.kind_of(.List, "", 0, VARIANT), at: 0, object: box })
+        for i in m.arguments.len() - std.num.min(m.arguments.len(), given.len())..m.arguments.len() {
+            if m.arguments[i].list == LISTED { m.arguments[i].list = box }
+        }
+    }
+    for v in out { m.stack.push(v) }
+}
+
+/// Says that an argument is part of a list that is not made yet.
+const LISTED: u32 = 0xffff_fffe
+
+priv fn note_listed<A: Application>(mut m: Machine<A>, box: u32, index: u64) {
+    if box == NONE { return }
+    for i in 0..m.arguments.len() {
+        if m.arguments[i].box == box {
+            m.arguments[i].list = LISTED
+            m.arguments[i].index = index.to_u32()
+        }
+    }
+}
+
+/// A variable of its own for a value.
+priv fn new_box(mut h: Heap, v: Value) -> u32 {
+    let object = empty_object(.Box, NONE)
+    object.items.push(v)
+    add_object(mut h, move object)
+}
+
+/// Puts the value of the last place on the stack, so that a procedure can change it.
+priv fn push_argument_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails { Fault } {
+    let p = pop_place(mut m)?
+    let v = read_place(mut m, ask, p)?
+    if p.kind != .Variable || m.heap.form(p.root.kind) == .Constant {
+        m.arguments.push(ArgumentPlace { box: NONE, list: NONE, index: 0 })
+        m.places.push(value_place(.Empty))
+        m.stack.push(v)
+        return
+    }
+    let box = new_box(mut m.heap, v)
+    m.arguments.push(ArgumentPlace { box, list: NONE, index: 0 })
+    m.places.push(p)
+    m.stack.push(.Ref(Ref { kind: VARIANT, at: 0, object: box }))
+}
+
+/// Gives arguments that a procedure may have changed back to where they came from.
+priv fn write_back<A: Application>(mut m: Machine<A>, ask: Request -> Reply, count: u64) fails { Fault } {
+    let first = m.arguments.len() - count
+    let first_place = m.places.len() - count
+    for i in 0..count {
+        let a = m.arguments[first + i]
+        if a.box == NONE { continue }
+        let v = m.heap.objects[a.box.to_u64()].value.items[0]
+        if a.list != NONE {
+            // The procedure got a list of all arguments. Only what it changed there goes back.
+            if a.list == LISTED { continue }
+            let .Array(id) = m.heap.objects[a.list.to_u64()].value.items[0] else { continue }
+            let items = m.heap.arrays[id.to_u64()].value.items
+            if a.index.to_u64() >= items.len() { continue }
+            let new = items[a.index.to_u64()]
+            if m.heap.is_same(v, new) { continue }
+            v = new
+        } else if v is .Object(_) {
+            // An object went in as a value.
+            continue
+        }
+        let p = PlaceOf { kind: .Variable, root: m.places[first_place + i].root, path: m.places[first_place + i].path.clone() }
+        write_place(mut m, ask, p, v, v.is_object())?
+    }
+    m.arguments.truncate(first)
+    m.places.truncate(first_place)
+}
+
+// Running.
+
+/// Runs a procedure from the inside of a step, and gives its result. `value` is the new value of a property.
+priv fn invoke_with<A: Application>(mut m: Machine<A>, ask: Request -> Reply, routine: u32, me: u32, args: Args, value: Option<Value>) -> Value fails { Fault } {
+    let base = m.stack.len()
+    m.stack.push(.Empty)
+    for v in args.values { m.stack.push(v) }
+    let site = NONE
+    if !args.names.is_empty() || value.is_some() {
+        if m.routines[routine.to_u64()].entry == NONE { compile(mut m, ask, routine.to_u64()) catch { e => { m.stack.truncate(base); fail e } } }
+        place_named(mut m, routine, base, args, value) catch { e => { m.stack.truncate(base); fail e } }
+    }
+    run(mut m, ask, Call { routine, me, base, count: m.stack.len() - base - 1, site, next: 0, has_result: true, is_member: true })?
+}
+
+/// Puts arguments with names, and the new value of a property, in their places.
+priv fn place_named<A: Application>(mut m: Machine<A>, routine: u32, base: u64, args: Args, value: Option<Value>) fails { Fault } {
+    let count = m.routines[routine.to_u64()].parameters.len()
+    // The new value of a property is the last parameter.
+    let own = if value.is_some() && count > 0 { count - 1 } else { count }
+    if args.values.len() > own && !(value.is_none() && count > 0 && m.routines[routine.to_u64()].parameters[count - 1].is_list) { fail Fault.new(450) }
+    while m.stack.len() - base - 1 < own { m.stack.push(.Missing) }
+    for n in args.names {
+        let place = own
+        for k in 0..own { if m.names.lower(m.routines[routine.to_u64()].parameters[k].name) == n.name { place = k } }
+        if place == own { fail Fault.with(448, "There is no argument \"${n.name}\".") }
+        m.stack[base + 1 + place] = n.value
+    }
+    if value is .Some(v) { m.stack.push(v) }
+}
+
+/// Runs a procedure whose arguments are on the stack until it ends.
+priv fn run<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Call) -> Value fails { Fault } {
+    let was_inside = A.set_inside(mut m, false)
+    m.inside += 1
+    let depth = m.inside
+    let was_born = m.run_born
+    m.run_born = m.heap.next + 1
+    let result = try run_until_end(mut m, ask, c)
+    m.run_born = was_born
+    m.inside = depth - 1
+    let _ignored = A.set_inside(mut m, was_inside)
+    if result is .Err(fault) {
+        m.stack.truncate(c.base)
+        fail fault
+    }
+    pop(mut m)
+}
+
+priv fn run_until_end<A: Application>(mut m: Machine<A>, ask: Request -> Reply, c: Call) fails { Fault } {
+    if m.inside > MAX_INSIDE { fail Fault.new(28) }
+    let floor = m.frames.len() + 1
+    let ip = enter(mut m, ask, c)?
+    while true {
+        let result = try execute(mut m, ask, floor, mut ip)
+        let .Err(fault) = result else { return }
+        ip = handle(mut m, move fault, floor, ip)?
+    }
+}
+
+/// Finds who takes care of an error, and gives where to go on. Fails when nobody down to the procedure `floor` does.
+priv fn handle<A: Application>(mut m: Machine<A>, move fault: Fault, floor: u64, ip: u32) -> u32 fails { Fault } {
+    if fault.number == 70 && fault.text.starts_with("Macros cannot ") && !m.refused.contains(fault.text) && m.refused.len() < MAX_REFUSED {
+        m.refused.push(fault.text.clone())
+    }
+    let at = ip
+    while m.frames.len() >= floor {
+        let top = m.frames.len() - 1
+        let f = m.frames[top]
+        let routine = f.routine.to_u64()
+        let module = m.routines[routine].module.to_u64()
+        let procedure = m.routines[routine].at.to_u64()
+        let statement = statement_at(m.routines[routine].starts, if at > 0 { at - 1 } else { 0 })
+        if fault.place.is_none() {
+            let steps = m.modules[module].procedures[procedure].steps
+            fault.place = .Some(Place {
+                module: m.names.shown(m.modules[module].name).to_owned(), procedure: m.names.shown(m.modules[module].procedures[procedure].name).to_owned()
+                line: if statement < steps.len() { steps[statement].line } else { 0 }
+            })
+        }
+        // An error while another one is handled goes to the caller.
+        if !fault.can_be_handled() || f.handling != NONE || f.on_error == 0 {
+            m.frames[top].has_result = false
+            cut_to_frame(mut m)
+            leave(mut m)
+            at = f.next
+            continue
+        }
+        cut_to_frame(mut m)
+        let line = line_number(m.modules[module].procedures[procedure].numbers, statement.to_u32())
+        m.error = ErrorState { number: fault.number, text: fault.text.clone(), source: fault.source.clone() ?? "VBAProject", line }
+        if f.on_error == 1 { return m.routines[routine].starts[statement + 1] }
+        m.frames[top].handling = statement.to_u32()
+        return m.routines[routine].starts[f.error_target.to_u64()]
+    }
+    fail fault
+}
+
+/// Forgets unfinished work of the procedure that runs.
+priv fn cut_to_frame<A: Application>(mut m: Machine<A>) {
+    let f = m.frames[m.frames.len() - 1]
+    m.stack.truncate(f.base.to_u64() + m.routines[f.routine.to_u64()].size.to_u64())
+    m.places.truncate(f.places.to_u64())
+    m.arguments.truncate(f.arguments.to_u64())
+}
+
+/// The statement that a step belongs to.
+priv fn statement_at(starts: Vec<u32>, ip: u32) -> u64 {
+    let low: u64 = 0
+    let high = starts.len()
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if starts[middle] <= ip { low = middle } else { high = middle }
+    }
+    low
+}
+
+/// The number of the last line with one that is not after a statement.
+priv fn line_number(numbers: Vec<LineNumber>, statement: u32) -> i32 {
+    let found: i32 = 0
+    for n in numbers {
+        if n.step > statement { break }
+        found = n.number
+    }
+    found
+}

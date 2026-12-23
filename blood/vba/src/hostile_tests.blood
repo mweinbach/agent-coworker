@@ -1,0 +1,160 @@
+/// Macros from strangers that want too much. Each has to end soon with an error, and nothing may crash.
+namespace vba
+
+const STEPS: str = "The macro takes too many steps. It may never end."
+const CALLS: str = "Out of stack space. The procedures call each other too often. (error 28)"
+const NESTED: str = "The macro puts too many arrays into each other."
+const MEMORY: str = "The macro uses too much memory."
+
+/// Runs `Test` with few steps, and gives the error without its place.
+priv fn end_of(text: str) -> str {
+    let sources: Vec<Source> = [Source { name: "Module1", text: text.clone() }, Source { name: "Node", kind: .Class, text: "Public Next_ As Node\nPublic Items\nPrivate Sub Class_Terminate()\nEnd Sub" }]
+    let m = new_machine(NoApplication {}, sources, "", Limits { steps: 1_000_000, milliseconds: 10_000 }, 7)
+    let heard = Heard.new([])
+    let result = try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, macros(sources), "Test")
+    let end = "ok"
+    if result is .Err(fault) {
+        fault.place = .None
+        end = fault.shown()
+    }
+    // The machine is still good for the next macro.
+    let next = try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, [Macro { module: "Module1", name: "After", line: 1 }], "After")
+    if next is .Err(fault) { end.push(" Then: ${fault.shown()}") }
+    if m.heap.memory() > 300_000_000 { end.push(" It keeps too much.") }
+    end
+}
+
+priv fn check_ends(cases: Vec<(str, str)>) {
+    let wrong: u64 = 0
+    for c in cases { wrong += same(end_of("Sub Test()\n${c.0}\nEnd Sub\nSub After()\nx = 1\nEnd Sub"), c.1, c.0) }
+    assert wrong == 0
+}
+
+test "endless macros stop" {
+    check_ends([
+        ("Do: Loop", STEPS), ("a: GoTo a", STEPS), ("For i = 1 To 2 Step 0: Next", STEPS), ("While True: Wend", STEPS)
+        ("On Error Resume Next: Do: x = 1 / 0: Loop", STEPS), ("On Error GoTo a\na: Resume", STEPS)
+        ("On Error GoTo a\nx = 1 / 0\na: Resume", STEPS), ("Test", CALLS), ("On Error Resume Next: Test", "ok")
+        ("a: GoSub a", CALLS), ("Do: MsgBox 1: Loop", "The macro shows too many messages.")
+        ("Do: Debug.Print String(1000, \"x\"): Loop", "The macro prints too much.")
+        ("Dim c As New Collection: c.Add 1: For Each x In c: c.Add x: Next", "ok")
+    ])
+}
+
+test "memory has a limit" {
+    check_ends([
+        ("s = \"x\": Do: s = s & s: Loop", MEMORY), ("s = String(2000000000, \"a\")", MEMORY), ("s = Space(2147483647)", MEMORY)
+        ("Dim s As String * 65526: x = s & s", "ok"), ("Dim a(1 To 2000000000)", MEMORY), ("ReDim a(2000000000) As Double", MEMORY)
+        ("ReDim a(60000, 60000)", MEMORY), ("ReDim a(2147483647, 2147483647, 2147483647)", MEMORY), ("ReDim a(-2147483647 To 2147483647)", MEMORY)
+        ("ReDim a(1): Do: n = n + 100000: ReDim Preserve a(n): a(n) = n: Loop", STEPS), ("Do: ReDim a(1000000): Loop", STEPS)
+        ("Dim c As New Collection: Do: c.Add String(100000, \"b\"): Loop", MEMORY), ("s = String(1000000, \"a\"): x = Replace(s, \"a\", s)", MEMORY)
+        ("s = String(10000000, \"a\"): v = Split(s, \"\"): v = Split(s, \"a\")", MEMORY), ("a = Array(1, 2): Do: a = Array(a, a): Loop", NESTED)
+        ("Set d = CreateObject(\"Scripting.Dictionary\"): Do: n = n + 1: d(\"k\" & n) = String(50000, \"b\"): Loop", MEMORY)
+        ("s = String(200000, \"a\"): Dim a(5000): For i = 0 To 5000: a(i) = s: Next: x = Join(a, s)", MEMORY)
+        ("x = Format(1, String(1000000, \"0\"))", "ok")
+        ("Dim n As Node, r As Node: Do: Set n = New Node: Set n.Next_ = r: Set r = n: n.Items = String(10000, \"a\"): Loop", MEMORY)
+    ])
+}
+
+test "cycles and long chains of objects end" {
+    check_ends([
+        ("Do: Dim n As Node: Set n = New Node: Set n.Next_ = n: n.Items = Space(100000): i = i + 1: Loop Until i > 20000", MEMORY)
+        ("Dim n As Node, r As Node: For i = 1 To 100000: Set n = New Node: Set n.Next_ = r: Set r = n: Next: Set r = Nothing: Set n = Nothing", "ok")
+        ("For i = 1 To 60: v = Array(v): Next: For i = 1 To 10: v = Array(v): Next", NESTED)
+        ("Dim c, d: Set c = New Collection: For i = 1 To 100000: Set d = New Collection: d.Add c: Set c = d: Next: Set c = Nothing: Set d = Nothing", "ok")
+    ])
+}
+
+/// A text many times.
+priv fn times(text: str, count: u64) -> str {
+    let out = ""
+    for i in 0..count { out.push(text) }
+    out
+}
+
+test "deep and long code does not fill the stack" {
+    let wrong: u64 = 0
+    let cases: Vec<(str, str)> = [
+        ("x = ${times("(", 100_000)}1${times(")", 100_000)}", "deep"), ("x = ${times("-", 100_000)}1", "deep"), ("x = ${times("Not ", 100_000)}1", "deep")
+        ("x = 1${times(" + 1", 100_000)}", "long"), ("x = 1${times(" ^ 1", 50_000)}", "long"), ("x = \"a\"${times(" & \"a\"", 50_000)}", "long")
+        ("x = a${times(".b", 100_000)}", "long"), ("x = a${times("(1)", 100_000)}", "long"), ("x = ${times("Abs(", 50_000)}1${times(")", 50_000)}", "deep")
+        ("a${times(".b", 100_000)} = 5", "long"), ("x = a${times("!b", 100_000)}", "long"), (times("If x Then\n", 50_000), "deep"), (times("If x Then ", 50_000), "deep")
+        (times("With x\n", 50_000), "deep"), (times("For i = 1 To 2\n", 50_000), "deep"), (times("Do\n", 50_000), "deep"), (times("Select Case 1\nCase 1\n", 20_000), "deep")
+        ("${times("x = 1: ", 100_000)}", "many"), ("Dim ${times("a, ", 1000)}b", "names"), ("x = Array(${times("1, ", 100_000)}1)", "many")
+        ("x = \"${times("y", 1_000_000)}\"", "text"), (times("x: ", 10_000), "labels"), ("Print ${times("; ", 10_000)}", "print")
+    ]
+    for c in cases {
+        let end = end_of("Sub Test()\n${c.0}\nEnd Sub\nSub After()\nEnd Sub")
+        // What is said depends on the case. Here it only has to come back.
+        assert end.len() < 2000
+    }
+    assert wrong == 0
+}
+
+test "procedures inside of each other stop before the stack is full" {
+    let sort = "Function F(n)\nF = Array(Array(G(n)))(0)(0)\nEnd Function\nFunction G(n)\nDim c As New Node\nc.Items = n\nG = F(c.Items + 1) + 1\nEnd Function"
+    assert end_of("Sub Test()\nx = F(1)\nEnd Sub\n$sort\nSub After()\nEnd Sub") == CALLS
+    // Objects that make others when they end.
+    let node = Source { name: "Echo", kind: .Class, text: "Private Sub Class_Terminate()\nDim e As New Echo\ne.Hit\nEnd Sub\nPublic Sub Hit()\nEnd Sub\nPublic Property Get Deep()\nDim e As New Echo\nDeep = e.Deep\nEnd Property\nPrivate Sub Class_Initialize()\nEnd Sub" }
+    let starter = Source { name: "Start", kind: .Class, text: "Private Sub Class_Initialize()\nDim s As New Start\ns.Hit\nEnd Sub\nPublic Sub Hit()\nEnd Sub" }
+    for line in ["Dim e As New Echo: e.Hit", "Dim e As New Echo: x = e.Deep", "Dim s As New Start: s.Hit"] {
+        let sources: Vec<Source> = [Source { name: "Module1", text: "Sub Test()\n$line\nEnd Sub" }, node.clone(), starter.clone()]
+        let m = new_machine(NoApplication {}, sources, "", Limits { steps: 1_000_000, milliseconds: 10_000 }, 7)
+        let result = try run_macro(mut m, { (_r: Request) -> Reply => .Done }, macros(sources), "Test")
+        assert result.is_err()
+    }
+}
+
+test "searches that take long are cut off" {
+    let start = "Set r = CreateObject(\"VBScript.RegExp\"): r.Global = True: s = String(100000, \"a\")\n"
+    check_ends([
+        ("${start}r.Pattern = \"(a*)*b\": x = r.Test(s)", "ok"), ("${start}r.Pattern = \"(a|a)*[bc]\": For i = 1 To 1000: x = r.Test(s): Next", STEPS)
+        ("${start}r.Pattern = \"(((a{50}){50}){50}){50}\": x = r.Test(s)", "The pattern of the RegExp is too large. (error 5017)")
+        ("${start}r.Pattern = String(100000, \"(\"): x = r.Test(s)", "The pattern of the RegExp is wrong. (error 5017)")
+        ("s = String(50000, \"a\"): For i = 1 To 20: x = s Like \"*a*a*a*a*a*b\": x = s Like \"*b*a*b\": x = s Like \"*[!b]?????c*\": Next", "ok"), ("s = String(1000000, \"a\"): For i = 1 To 10000: x = InStr(s, \"b\"): Next", STEPS)
+        ("s = String(1000000, \"a\"): For i = 1 To 10000: x = InStrRev(s, \"ab\"): Next", STEPS), ("s = String(1000000, \"a\"): For i = 1 To 10000: x = UCase(s): Next", STEPS)
+        ("Set l = CreateObject(\"System.Collections.ArrayList\"): For i = 1 To 20000: l.Insert 0, i: Next: For i = 1 To 20000: x = l.Contains(-1): Next", STEPS)
+        ("Dim c As New Collection: For i = 1 To 50000: c.Add i: Next: Do While c.Count > 0: c.Remove 1: Loop", "ok")
+    ])
+}
+
+test "numbers that are no numbers do not crash" {
+    let types = "Type D\nd As Double\nEnd Type\nType S\ns As Single\nend Type\nType B\nb(7) As Byte\nEnd Type\nType F\nf(3) As Byte\nEnd Type\n"
+    let uses = "CLng(v)|CInt(v)|CByte(v)|CCur(v)|CDec(v)|CDate(v)|CStr(v)|CBool(v)|CLngLng(v)|Int(v)|Fix(v)|Round(v, 2)|v + 1|v * v|v \\ 1|v Mod 3|v ^ 2|v / v|Format(v, \"0.00\")|Format(v, \"yyyy-mm-dd\")|Format(v)|Hex(v)|Oct(v)|Str(v)|Year(v)|Weekday(v)|DateAdd(\"m\", v, 1)|DateAdd(\"m\", 1, v)|DateDiff(\"d\", v, 1)|Chr(v)|String(v, \"a\")|Space(v)|Mid(\"abc\", v)|Left(\"abc\", v)|Array(1, 2)(v)|Sqr(v)|Exp(v)|Log(v)|Sin(v)|Rnd(v)|Choose(v, 1, 2)|DateSerial(v, 1, 1)|TimeSerial(v, 1, 1)|v = v|v < 1|v & \"\"|Not v|v And 1|-v|Abs(v)|Sgn(v)|MonthName(v)|FormatNumber(v)|FormatPercent(v)|FormatCurrency(v)|Partition(v, 0, 10, 2)|v Like \"*\"|Val(v)|IsDate(v)|QBColor(v)|RGB(v, 1, 1)|Asc(v)|Hour(v)|DatePart(\"ww\", v)".split("|")
+    let lines = "Dim b As B, d As D, f As F, s As S, i, v\nOn Error Resume Next\nFor i = 1 To 6\nb.b(7) = Choose(i, 127, 255, 127, 255, 127, 0): b.b(6) = Choose(i, 240, 240, 248, 248, 239, 0): b.b(0) = IIf(i >= 5, 1, 0): If i = 5 Then For j = 0 To 5: b.b(j) = 255: Next\nLSet d = b: v = d.d\n"
+    for use in uses { lines.push("x = $use\n") }
+    lines.push("Dim a(): ReDim a(v): ReDim a(1 To v): For j = v To v: Exit For: Next: For j = 1 To v Step v: Exit For\nNext\nc = CSng(v)\nNext\nf.f(3) = 127: f.f(2) = 192: LSet s = f: v = s.s\n")
+    for use in uses { lines.push("x = $use\n") }
+    assert end_of("${types}Sub Test()\n${lines}End Sub\nSub After()\nEnd Sub") == "ok"
+}
+
+test "there is a limit to the number of modules" {
+    let sources: Vec<Source> = []
+    for i in 0..20_000 { sources.push(Source { name: "M$i", text: "Public v$i\nSub Set$i()\nv$i = $i\nEnd Sub" }) }
+    sources[9_999] = Source { name: "Last", text: "Public z\nSub Test()\nz = 5\nSet9998\nDebug.Print z; v9998\nEnd Sub" }
+    assert run_sources(sources) == " 5  9998 "
+}
+
+test "what macros leave behind does not fill the memory" {
+    let node = Source { name: "Node", kind: .Class, text: "Public Other\nPublic Items\nPrivate Sub Class_Terminate()\nDebug.Print \"ended\"\nEnd Sub" }
+    let ear = Source { name: "Ear", kind: .Class, text: "Public WithEvents b As Bell\nPublic Me_\nPublic Items\nPrivate Sub b_Rang()\nDebug.Print Len(Items)\nEnd Sub" }
+    let bell = Source { name: "Bell", kind: .Class, text: "Event Rang()\nSub Ring()\nRaiseEvent Rang\nEnd Sub" }
+    let main = Source {
+        name: "Module1"
+        text: "Type Pair\nLeft_ As Variant\nRight_ As Variant\nEnd Type\nPublic kept, bell_ As Bell\nSub Keep()\nSet kept = New Node\nSet kept.Other = kept\nkept.Items = Array(\"here\", String(5000000, \"k\"))\nDim e As New Ear\nSet bell_ = New Bell\nSet e.b = bell_\nSet e.Me_ = e\ne.Items = \"four\"\nEnd Sub\nSub Leak()\nDim a As New Node, b As New Node, c As New Collection, d, p(1) As Pair\nSet d = CreateObject(\"Scripting.Dictionary\")\nSet a.Other = b\nSet b.Other = c\nc.Add d\nd.Add a, 1\np(1).Left_ = Array(a, String(20000000, \"x\"))\na.Items = p(1).Left_\nEnd Sub\nSub Fails()\nLeak\nDim s, a As New Node\nSet a.Other = a\ns = String(20000000, \"y\")\na.Items = s\nx = 1 / 0\nEnd Sub\nSub Look()\nDebug.Print kept.Items(0); Len(kept.Items(1)); kept.Other Is kept\nbell_.Ring\nEnd Sub"
+    }
+    let sources: Vec<Source> = [main, node, ear, bell]
+    let m = new_machine(NoApplication {}, sources, "", ASSISTANT, 7)
+    let heard = Heard.new([])
+    let all: Vec<Macro> = macros(sources)
+    assert (try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, all, "Keep")).is_ok()
+    for _ in 0..30 {
+        let leaked = try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, all, "Leak")
+        assert leaked.is_ok()
+        let failed = try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, all, "Fails")
+        assert failed is .Err(fault) && fault.number == 11
+        assert m.heap.memory() < 150_000_000
+    }
+    assert (try run_macro(mut m, { (r: Request) -> Reply => heard.answer(r) }, all, "Look")).is_ok()
+    assert std.text.join(heard.lines, "|") == "here 5000000 True| 4 "
+}

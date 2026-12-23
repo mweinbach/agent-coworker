@@ -1,0 +1,235 @@
+/// The functions that tell what a value is, choose between values, or talk to the person.
+namespace vba
+
+/// More text than fits in a message is not shown.
+const MAX_MESSAGE: u64 = 1024
+
+const QB_COLORS: [i32; 16] = [
+    0x00_0000, 0x80_0000, 0x00_8000, 0x80_8000, 0x00_0080, 0x80_0080, 0x00_8080, 0xc0_c0c0
+    0x80_8080, 0xff_0000, 0x00_ff00, 0xff_ff00, 0x00_00ff, 0xff_00ff, 0x00_ffff, 0xff_ffff
+]
+
+priv fn chosen<A: Application>(mut m: Machine<A>, ask: Request -> Reply, first: u64) -> Value fails { Fault } {
+    let count = m.stack.len() - first
+    if count == 0 { fail Fault.new(450) }
+    let index = plain(mut m, ask, m.stack[first])?
+    let at = to_double(m.heap, index)?.floor()
+    if at < 1.0 || at >= count.to_f64() { return .Null }
+    m.stack[first + at.to_u64()]
+}
+
+priv fn switched<A: Application>(mut m: Machine<A>, ask: Request -> Reply, first: u64) -> Value fails { Fault } {
+    let end = m.stack.len()
+    let at = first
+    while at < end {
+        if at + 1 == end { fail Fault.new(450) }
+        let answer = plain(mut m, ask, m.stack[at])?
+        if to_bool(m.heap, answer)? { return m.stack[at + 1] }
+        at += 2
+    }
+    .Null
+}
+
+priv fn partition(mut h: Heap, a: Value, b: Value, c: Value, d: Value) -> Value fails { Fault } {
+    if a is .Null || b is .Null || c is .Null || d is .Null { return .Null }
+    let number = to_long(h, a)?.to_i64()
+    let start = to_long(h, b)?.to_i64()
+    let stop = to_long(h, c)?.to_i64()
+    let interval = to_long(h, d)?.to_i64()
+    if start < 0 || stop <= start || interval < 1 { fail Fault.new(5) }
+    let low = ""
+    let high = ""
+    if number < start { high = "${start - 1}" } else if number > stop { low = "${stop + 1}" } else {
+        let from = start + (number - start) / interval * interval
+        low = "$from"
+        high = "${std.num.min(from + interval - 1, stop)}"
+    }
+    let width = "${stop + 1}".len()
+    let out = ""
+    push_spaces(mut out, width - std.num.min(width, low.len()))
+    out.push(low)
+    out.push(":")
+    push_spaces(mut out, width - std.num.min(width, high.len()))
+    out.push(high)
+    h.text(move out)
+}
+
+/// Whether a value is an array. A range with many cells has an array as its value.
+priv fn is_array<A: Application>(mut m: Machine<A>, ask: Request -> Reply, v: Value) -> bool {
+    if v is .Object(id) {
+        if m.heap.object_kind(id) != .Thing { return false }
+        let found = plain(mut m, ask, v) catch { Fault { .. } => .Empty }
+        return found is .Array(_)
+    }
+    v is .Array(_)
+}
+
+priv fn dimension_of(h: Heap, v: Value, which: Value) -> Dimension fails { Fault } {
+    let .Array(id) = v else { fail Fault.new(13) }
+    let at = long_or(h, which, 1)?
+    let dimensions = h.arrays[id.to_u64()].value.dimensions
+    if at < 1 || at.to_u64() > dimensions.len() { fail Fault.new(9) }
+    dimensions[at.to_u64() - 1]
+}
+
+priv fn color_part(h: Heap, v: Value) -> i32 fails { Fault } {
+    let part = to_long(h, v)?
+    if part < 0 { fail Fault.new(5) }
+    std.num.min(part, 255)
+}
+
+/// The names of the kinds that always have the same place, and the numbers that VarType gives them.
+const KIND_NAMES: [(str, i16); 13] = [
+    ("Variant", 12), ("Boolean", 11), ("Byte", 17), ("Integer", 2), ("Long", 3), ("LongLong", 20), ("Single", 4), ("Double", 5), ("Currency", 6)
+    ("Decimal", 14), ("Date", 7), ("String", 8), ("Object", 9)
+]
+
+/// The place of a kind in [[KIND_NAMES]].
+priv fn named_kind(h: Heap, kind: Kind) -> u64 {
+    if h.form(kind) == .FixedString { return STRING.at.to_u64() }
+    if kind.at < FIRST_OWN_KIND { kind.at.to_u64() } else { 0 }
+}
+
+priv fn type_number(h: Heap, v: Value) -> i16 {
+    match v {
+        .Empty => 0
+        .Null => 1
+        .Integer(_) => 2
+        .Long(_) => 3
+        .Single(_) => 4
+        .Double(_) => 5
+        .Currency(_) => 6
+        .Date(_) => 7
+        .Text(_) | .Bytes(_) => 8
+        .Nothing | .Object(_) | .Ref(_) => 9
+        .Error(_) | .Missing => 10
+        .Bool(_) => 11
+        .Decimal(_) => 14
+        .Byte(_) => 17
+        .LongLong(_) => 20
+        .Record(_) => 36
+        .Array(at) => 8192 + KIND_NAMES[named_kind(h, h.arrays[at.to_u64()].value.element)].1
+    }
+}
+
+/// The name of the type of a value.
+pub fn type_name<A: Application>(m: Machine<A>, v: Value) -> str {
+    match v {
+        .Empty => "Empty"
+        .Null => "Null"
+        .Bool(_) => "Boolean"
+        .Byte(_) => "Byte"
+        .Integer(_) => "Integer"
+        .Long(_) => "Long"
+        .LongLong(_) => "LongLong"
+        .Single(_) => "Single"
+        .Double(_) => "Double"
+        .Currency(_) => "Currency"
+        .Date(_) => "Date"
+        .Text(_) | .Bytes(_) => "String"
+        .Decimal(_) => "Decimal"
+        .Error(_) | .Missing => "Error"
+        .Nothing => "Nothing"
+        .Record(at) => m.heap.record_types[m.heap.records[at.to_u64()].value.kind.to_u64()].name.clone()
+        .Array(at) => "${KIND_NAMES[named_kind(m.heap, m.heap.arrays[at.to_u64()].value.element)].0}()"
+        .Object(id) => {
+            let object = m.heap.objects[id.to_u64()].value
+            match object.kind {
+                .Instance => m.names.shown(m.modules[object.module.to_u64()].name).to_owned()
+                .Thing => A.type_name(m, object.thing)
+                .Collection => "Collection"
+                .Dictionary => "Dictionary"
+                .ArrayList => "ArrayList"
+                .Pattern => "RegExp"
+                .Matches => "MatchCollection"
+                .Match => "Match"
+                .SubMatches => "SubMatches"
+                .Error => "ErrObject"
+                _ => "Object"
+            }
+        }
+        .Ref(_) => "Object"
+    }
+}
+
+/// CallByName: a member of an object by a name that the macro makes.
+priv fn call_by_name<A: Application>(mut m: Machine<A>, ask: Request -> Reply, first: u64) -> Value fails { Fault } {
+    let count = m.stack.len() - first
+    if count < 3 { fail Fault.new(450) }
+    let .Object(id) = m.stack[first] else { fail Fault.new(424) }
+    let raw = plain(mut m, ask, m.stack[first + 1])?
+    let name = std.text.lower(to_str(m.heap, raw)?)
+    let how = plain(mut m, ask, m.stack[first + 2])?
+    let values: Vec<Value> = []
+    for i in first + 3..m.stack.len() { values.push(m.stack[i]) }
+    match to_long(m.heap, how)? {
+        1 | 2 => { let args = Args.new(values); member_value(mut m, ask, id, name, mut args)? }
+        4 | 8 => {
+            let value = values.pop() catch { NotFound { .. } => { fail Fault.new(450) } }
+            let args = Args.new(values)
+            put_member(mut m, ask, id, name, mut args, value, value.is_object())?
+            .Empty
+        }
+        _ => { fail Fault.new(5) }
+    }
+}
+
+// Messages.
+
+/// A text for a message, without what is too long to show.
+pub fn short(text: str) -> str {
+    let out = ""
+    let count: u64 = 0
+    let is_after_return = false
+    for c in text.chars() {
+        if c == '\n' && is_after_return { is_after_return = false; continue }
+        if count == MAX_MESSAGE { break }
+        is_after_return = c == '\r'
+        out.push_scalar(if c == '\r' { '\n' } else { c })
+        count += 1
+    }
+    out
+}
+
+/// The heading of a message that has none of its own.
+priv fn heading<A: Application>(m: Machine<A>) -> str { if m.title.is_empty() { "Message" } else { m.title.clone() } }
+
+/// Waits where the macro says that a person should look at it, as Stop and Debug.Assert do.
+priv fn pause<A: Application>(mut m: Machine<A>, ask: Request -> Reply, why: str) fails { Fault } {
+    let message = Message { title: heading(m), text: "$why The macro goes on after this message.", icon: .Information, buttons: [.Ok], default: .Ok }
+    let _ignored = answered(mut m, ask, message)?
+}
+
+/// The button that the person chose.
+priv fn answered<A: Application>(mut m: Machine<A>, ask: Request -> Reply, message: Message) -> Button fails { Fault } {
+    if wait_for(mut m, ask, .Message(message.clone()))? is .Button(answer) { if answer is .Some(button) { return button } }
+    fail Fault.stopped()
+}
+
+priv fn show_message<A: Application>(mut m: Machine<A>, ask: Request -> Reply, prompt: Value, style: Value, title: Value) -> Value fails { Fault } {
+    let bits = long_or(m.heap, style, 0)?
+    let buttons: Vec<Button> = match bits & 0xf {
+        1 => [.Ok, .Cancel]
+        2 => [.Abort, .Retry, .Ignore]
+        3 => [.Yes, .No, .Cancel]
+        4 => [.Yes, .No]
+        5 => [.Retry, .Cancel]
+        _ => [.Ok]
+    }
+    let icon: Icon = match (bits >> 4) & 0xf { 1 => .Error, 2 => .Question, 3 => .Warning, 4 => .Information, _ => .None }
+    let default = buttons[std.num.min(((bits >> 8) & 0xf).to_u64(), buttons.len() - 1)]
+    let shown = short(text_or(m.heap, title, heading(m))?)
+    let message = Message { title: shown, text: short(to_str(m.heap, prompt)?), icon, buttons, default }
+    .Long(answered(mut m, ask, message)?.number())
+}
+
+priv fn ask_text<A: Application>(mut m: Machine<A>, ask: Request -> Reply, prompt: Value, title: Value, default: Value) -> Value fails { Fault } {
+    let question = Question {
+        text: short(to_str(m.heap, prompt)?), title: short(text_or(m.heap, title, heading(m))?), default: short(text_or(m.heap, default, "")?)
+    }
+    let answer = ""
+    if wait_for(mut m, ask, .Question(question))? is .Text(given) { if given is .Some(text) { answer = text.clone() } }
+    m.heap.check(answer.len())?
+    // Cancel gives an empty text.
+    m.heap.text(move answer)
+}

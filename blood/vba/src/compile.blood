@@ -1,0 +1,1008 @@
+/// Turns the statements of a procedure into the steps of the machine, when it is called for the first time.
+namespace vba
+
+/// How deep expressions can be inside each other. The parser allows less, but not for `a.b.c.d`.
+const MAX_CHAIN: u32 = 400
+
+/// The procedure that is being compiled.
+priv struct Scope {
+    module: u64
+    at: u64
+    routine: u64
+    /// Variables that had a place before the slots.
+    declared: u32
+    slots: u32
+    /// By local variable: where it is, its kind, and why it cannot be used, counted from 1.
+    operands: Vec<u32>
+    kinds: Vec<Kind>
+    problems: Vec<u32>
+    /// Arrays that are made where they are declared.
+    late: Vec<bool>
+    /// Constants of the procedure by the key of their name.
+    constants: Map<u32, Value>
+    /// How deep the expression is that is being compiled.
+    depth: u32
+    /// The statement that is being compiled.
+    step: u32
+    /// Whether the statement may leave something in the heap.
+    leaves: bool
+}
+
+priv fn emit<A: Application>(mut m: Machine<A>, op: Op) { m.ops.push(op) }
+
+priv fn here<A: Application>(m: Machine<A>) -> u32 { m.ops.len().to_u32() }
+
+priv fn constant_operand<A: Application>(mut m: Machine<A>, v: Value) -> u32 {
+    m.constants.push(pinned(mut m.heap, v))
+    IS_CONSTANT | (m.constants.len() - 1).to_u32()
+}
+
+priv fn problem_of<A: Application>(mut m: Machine<A>, fault: Fault) -> u32 {
+    m.problems.push(fault.clone())
+    (m.problems.len() - 1).to_u32()
+}
+
+/// Makes the steps of a procedure.
+priv fn compile<A: Application>(mut m: Machine<A>, ask: Request -> Reply, routine: u64) fails { Fault } {
+    let s = open_scope(mut m, ask, routine)?
+    let module = s.module
+    let entry = here(m)
+    let starts: Vec<u32> = []
+    let count = m.modules[module].procedures[s.at].steps.len()
+    for i in 0..count {
+        starts.push(here(m))
+        let step = m.modules[module].procedures[s.at].steps[i]
+        s.leaves = false
+        s.depth = 0
+        s.step = i.to_u32()
+        let made = try statement(mut m, ask, mut s, step)
+        if made is .Err(fault) {
+            // What cannot work only matters when the macro gets there.
+            m.ops.truncate(starts[i].to_u64())
+            let a = problem_of(mut m, fault)
+            emit(mut m, Op { code: .Fail, a })
+        } else if s.leaves {
+            emit(mut m, Op { code: .Clean })
+        }
+    }
+    starts.push(here(m))
+    emit(mut m, Op { code: .Exit })
+    // Jumps know their statement, and get its place now.
+    for i in entry.to_u64()..m.ops.len() {
+        match m.ops[i].code {
+            .Jump | .JumpBack | .JumpIf | .JumpUnless | .Compare | .For | .Next | .ForEach | .NextEach | .Case | .CaseRange => {
+                m.ops[i].a = starts[m.ops[i].a.to_u64()]
+            }
+            _ => {}
+        }
+    }
+    m.routines[routine].size = s.operands.len().to_u32() + s.slots * 3
+    // Variables that nothing declares come after the slots.
+    for i in m.routines[routine].first_values.len()..m.routines[routine].size.to_u64() { m.routines[routine].first_values.push(.Empty) }
+    for i in s.declared.to_u64()..s.operands.len() {
+        m.routines[routine].first_values[s.operands[i].to_u64()] = default_of(mut m, s.kinds[i])?
+    }
+    m.routines[routine].starts = starts
+    m.routines[routine].entry = entry
+}
+
+/// Finds out what the variables of a procedure are.
+priv fn open_scope<A: Application>(mut m: Machine<A>, ask: Request -> Reply, routine: u64) -> Scope fails { Fault } {
+    let module = m.routines[routine].module.to_u64()
+    let at = m.routines[routine].at.to_u64()
+    prepare_layout(mut m, ask, module)?
+    // ReDim also declares its array.
+    for i in 0..m.modules[module].procedures[at].steps.len() {
+        let step = m.modules[module].procedures[at].steps[i]
+        if step.kind != .ReDim { continue }
+        let node = m.trees.node(step.a)
+        if node.kind != .Name { continue }
+        let name = Name { at: node.a }
+        let key = m.names.key(name)
+        if m.modules[module].procedures[at].names.contains(key) || module_binding(m, module, name, true) != .Unknown { continue }
+        if shared_binding(m, name) is .Variable { .. } { continue }
+        if m.modules[module].has_explicit { let _ignored = add_local(mut m, module, at, name)? }
+    }
+    let count = m.modules[module].procedures[at].locals.len()
+    let s = Scope {
+        module, at, routine, declared: count.to_u32(), slots: m.modules[module].procedures[at].slots, operands: [], kinds: [], problems: []
+        late: [], constants: Map.new(), depth: 0, step: 0, leaves: false
+    }
+    let values: Vec<Value> = []
+    let parameters = m.modules[module].procedures[at].parameters.len()
+    m.routines[routine].parameters.clear()
+    for i in 0..count {
+        let d = m.modules[module].procedures[at].locals[i].clone()
+        let is_parameter = i > 0 && i <= parameters
+        let operand = i.to_u32()
+        let kind = VARIANT
+        let value: Value = .Empty
+        let problem: u32 = 0
+        let is_late = false
+        match (try local_kind(mut m, ask, mut s, d)) {
+            .Ok(k) => { kind = k }
+            .Err(e) => { problem = problem_of(mut m, e) + 1 }
+        }
+        if problem == 0 && d.constant != NONE {
+            s.constants.insert(m.names.key(d.name), m.constants[(s.operands[i] & PLACE_BITS).to_u64()])
+            s.kinds.push(kind)
+            s.problems.push(0)
+            s.late.push(false)
+            values.push(.Empty)
+            continue
+        }
+        if problem == 0 && !is_parameter {
+            match (try local_value(mut m, ask, s, d, kind)) {
+                .Ok(v) => { value = v }
+                .Err(e) => {
+                    if d.is_array && !d.bounds.is_empty() {
+                        is_late = true
+                        value = m.heap.unsized_array(element_of(m.heap, kind))
+                        value = pinned(mut m.heap, value)
+                    } else {
+                        problem = problem_of(mut m, e) + 1
+                    }
+                }
+            }
+        }
+        if problem == 0 && d.is_static && !is_parameter && i > 0 {
+            let place = add_static(mut m, module, kind, value)?
+            operand = if m.modules[module].is_class() { IS_OWN | place } else { shared_operand(module, place) }
+            value = .Empty
+        }
+        if is_parameter {
+            let p = m.modules[module].procedures[at].parameters[i - 1]
+            let made = RoutineParameter {
+                kind, name: d.name, is_value: p.is_value, is_optional: p.is_optional, is_list: p.is_list, is_array: d.is_array
+                default: .Missing, problem, default_problem: 0
+            }
+            if p.is_optional && problem == 0 {
+                match (try parameter_default(mut m, ask, module, p, kind)) {
+                    .Ok(v) => { made.default = pinned(mut m.heap, v) }
+                    .Err(e) => { made.default_problem = problem_of(mut m, e) + 1 }
+                }
+            }
+            m.routines[routine].parameters.push(made)
+            problem = 0
+        }
+        s.operands.push(operand)
+        s.kinds.push(kind)
+        s.problems.push(problem)
+        s.late.push(is_late)
+        values.push(value)
+    }
+    for i in 0..s.slots * 3 { values.push(.Empty) }
+    m.routines[routine].first_values = values
+    s
+}
+
+/// The kind of a local variable. The value of a constant is among the constants of the machine then.
+priv fn local_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, d: Declaration) -> Kind fails { Fault } {
+    if d.constant == NONE { return declared_kind(mut m, ask, s.module, d)? }
+    let value = constant_value(mut m, ask, s.module, d.constant, s.constants)?
+    let kind = known_kind(mut m, ask, s.module, d.kind)?
+    value = coerce(mut m.heap, value, kind)?
+    let operand = constant_operand(mut m, value)
+    s.operands.push(operand)
+    m.heap.kind_of(.Constant, "", 0, if kind != VARIANT { kind } else if value is .Text(_) { STRING } else if value.is_number() { DOUBLE } else { VARIANT })
+}
+
+/// What a local variable holds at first. An array that is too big to keep a copy of fails.
+priv fn local_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, s: Scope, d: Declaration, kind: Kind) -> Value fails { Fault } {
+    if !d.is_array || d.bounds.is_empty() { return default_of(mut m, kind)? }
+    let dimensions: Vec<Dimension> = []
+    let count: u64 = 1
+    for b in d.bounds {
+        let lower = m.modules[s.module].first_index
+        if b.lower != NONE { lower = to_long(m.heap, constant_value(mut m, ask, s.module, b.lower, s.constants)?)? }
+        let upper = to_long(m.heap, constant_value(mut m, ask, s.module, b.upper, s.constants)?)?
+        let one = Dimension.new(lower, upper)?
+        count = std.num.min(count * one.count.to_u64(), MAX_MEMORY)
+        dimensions.push(one)
+    }
+    if count > MAX_SHARED_ITEMS { fail Fault.new(7) }
+    let v = fixed_array(mut m, dimensions, element_of(m.heap, kind))?
+    pinned(mut m.heap, v)
+}
+
+priv fn parameter_default<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, p: Parameter, kind: Kind) -> Value fails { Fault } {
+    // Only a Variant can say that it is missing.
+    if p.default == NONE { return if kind == VARIANT { .Missing } else { default_of(mut m, kind)? } }
+    let v = constant_value(mut m, ask, module, p.default, Map.new())?
+    coerce(mut m.heap, v, kind)?
+}
+
+/// Adds a variable that the procedure uses without declaring it.
+priv fn add_local<A: Application>(mut m: Machine<A>, module: u64, at: u64, name: Name) -> u32 fails { Fault } {
+    let place = m.modules[module].procedures[at].locals.len()
+    if place > MAX_VARIABLES { fail invalid(m, "The procedure has too many variables.") }
+    let kind = m.modules[module].type_for(m.names, name)
+    m.modules[module].procedures[at].locals.push(Declaration { name, kind: WrittenType { kind } })
+    m.modules[module].procedures[at].names.insert(m.names.key(name), place.to_u32())
+    place.to_u32()
+}
+
+// Names.
+
+/// Finds what a name stands for in the procedure.
+priv fn bind<A: Application>(mut m: Machine<A>, mut s: Scope, name: Name) -> Binding fails { Fault } {
+    let key = m.names.key(name)
+    if m.modules[s.module].procedures[s.at].names.lookup(key) is .Some(at) { return .Local(at) }
+    let found = module_binding(m, s.module, name, true)
+    if found != .Unknown { return found }
+    let kind = m.modules[s.module].kind
+    if kind == .Document || kind == .Form {
+        let lower = m.names.lower(name).to_owned()
+        let module = m.names.shown(m.modules[s.module].name).to_owned()
+        if A.is_own(m, module, lower) { return .Own }
+    }
+    found = shared_binding(m, name)
+    if found != .Unknown { return found }
+    if m.modules[s.module].has_explicit { fail invalid(m, "\"${m.names.shown(name)}\" is not declared.") }
+    let at = add_local(mut m, s.module, s.at, name)?
+    s.operands.push(at + s.slots * 3)
+    s.kinds.push(m.modules[s.module].type_for(m.names, name))
+    s.problems.push(0)
+    s.late.push(false)
+    .Local(at)
+}
+
+@derive(Copy)
+priv struct Variable { operand: u32, kind: Kind }
+
+/// The variable that a name stands for.
+priv fn variable_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, s: Scope, found: Binding) -> Option<Variable> fails { Fault } {
+    match found {
+        .Local(at) => {
+            let problem = s.problems[at.to_u64()]
+            if problem != 0 { fail m.problems[(problem - 1).to_u64()].clone() }
+            .Some(Variable { operand: s.operands[at.to_u64()], kind: s.kinds[at.to_u64()] })
+        }
+        .Variable { module, at } => {
+            prepare_layout(mut m, ask, module.to_u64())?
+            let kind = m.layouts[module.to_u64()].kinds[at.to_u64()]
+            .Some(Variable { operand: if m.modules[module.to_u64()].is_class() { IS_OWN | at } else { shared_operand(module.to_u64(), at) }, kind })
+        }
+        _ => .None
+    }
+}
+
+/// The variable of a node that is only the name of one.
+priv fn plain_variable<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) -> Option<Variable> fails { Fault } {
+    let node = m.trees.node(at)
+    if node.kind != .Name { return .None }
+    let found = bind(mut m, mut s, Name { at: node.a })?
+    let variable = variable_of(mut m, ask, s, found)?
+    if variable is .Some(v) { if m.heap.form(v.kind) == .New { return .None } }
+    variable
+}
+
+/// Whether an expression only names a constant or a variable, so that reading it takes no step.
+priv fn is_direct<A: Application>(mut m: Machine<A>, mut s: Scope, at: u32) -> bool {
+    let node = m.trees.node(at)
+    match node.kind {
+        .Number | .Text => true
+        .Group => is_direct(mut m, mut s, node.a)
+        .Name => {
+            let found = try bind(mut m, mut s, Name { at: node.a })
+            match found {
+                .Ok(.Local(place)) => m.heap.form(s.kinds[place.to_u64()]) != .New
+                .Ok(.Known(_) | .KnownText(_) | .Constant { .. }) => true
+                .Ok(.Variable { module, at: place }) => {
+                    let kinds = m.layouts[module.to_u64()].kinds
+                    m.layouts[module.to_u64()].is_ready && m.heap.form(kinds[place.to_u64()]) != .New
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+// What is known about expressions before they run.
+
+priv fn is_number_kind(kind: Kind) -> bool { kind.at >= BYTE.at && kind.at <= DATE.at }
+
+/// Whether values of a kind need nothing of the heap.
+priv fn is_small_kind(kind: Kind) -> bool { kind.at >= BOOLEAN.at && kind.at <= DATE.at && kind != DECIMAL }
+
+/// The kind that an expression is declared with, or Variant.
+priv fn kind_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32, budget: u32) -> Kind {
+    if budget == 0 { return VARIANT }
+    let node = m.trees.node(at)
+    match node.kind {
+        .Group => kind_of(mut m, ask, mut s, node.a, budget - 1)
+        .Text => STRING
+        .Number => kind_of_number(m.trees.numbers[node.a.to_u64()])
+        .Name => {
+            let found = bind(mut m, mut s, Name { at: node.a }) catch { Fault { .. } => { return VARIANT } }
+            if found is .Procedure { module, at: place } { return result_kind(mut m, ask, module.to_u64(), place) }
+            let variable = variable_of(mut m, ask, s, found) catch { Fault { .. } => { return VARIANT } }
+            if variable is .Some(v) { v.kind } else { VARIANT }
+        }
+        .Call => {
+            let callee = m.trees.node(node.a)
+            let kind = kind_of(mut m, ask, mut s, node.a, budget - 1)
+            if callee.kind == .Name {
+                let found = bind(mut m, mut s, Name { at: callee.a }) catch { Fault { .. } => { return VARIANT } }
+                if found is .Procedure { .. } { return kind }
+            }
+            if node.c == 0 { kind } else { element_of(m.heap, kind) }
+        }
+        .Member => {
+            let base = kind_of(mut m, ask, mut s, node.a, budget - 1)
+            let key = m.names.key(Name { at: node.b })
+            let form = m.heap.form(base)
+            if form == .Record {
+                if field_of(m, base, Name { at: node.b }) is .Some(f) { return f.kind }
+            } else if form == .Class || form == .New {
+                let name = m.heap.kinds[base.at.to_u64()].name.clone()
+                let .Some(name_key) = m.names.find(name) else { return VARIANT }
+                let .Some(module) = class_with_key(m, name_key) else { return VARIANT }
+                let e = members_of(m, module.to_u64(), key)
+                if e.variable != 0 && m.layouts.len() > module.to_u64() && m.layouts[module.to_u64()].is_ready {
+                    return m.layouts[module.to_u64()].kinds[e.variable.to_u64() - 1]
+                }
+            }
+            VARIANT
+        }
+        _ => VARIANT
+    }
+}
+
+priv fn kind_of_number(v: Value) -> Kind {
+    match v {
+        .Bool(_) => BOOLEAN, .Byte(_) => BYTE, .Integer(_) => INTEGER, .Long(_) => LONG, .LongLong(_) => LONG_LONG, .Single(_) => SINGLE
+        .Double(_) => DOUBLE, .Currency(_) => CURRENCY, .Date(_) => DATE, .Decimal(_) => DECIMAL, _ => VARIANT
+    }
+}
+
+/// The kind of what a function gives.
+priv fn result_kind<A: Application>(mut m: Machine<A>, ask: Request -> Reply, module: u64, at: u32) -> Kind {
+    let p = m.modules[module].procedures[at.to_u64()]
+    if !p.has_result() || p.locals.is_empty() || p.locals[0].kind.form != .Plain || p.locals[0].is_array { return VARIANT }
+    p.locals[0].kind.kind
+}
+
+@derive(Copy)
+priv struct FieldPlace { at: u32, kind: Kind }
+
+priv fn field_of<A: Application>(m: Machine<A>, record: Kind, name: Name) -> Option<FieldPlace> {
+    let fields = m.heap.record_types[m.heap.kinds[record.at.to_u64()].count.to_u64()].fields
+    let lower = m.names.lower(name)
+    for i in 0..fields.len() { if fields[i].name == lower { return .Some(FieldPlace { at: i.to_u32(), kind: fields[i].kind }) } }
+    .None
+}
+
+/// Whether an expression is always a text (1), always a number (2), or not known before (0).
+priv fn declared_text<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32, budget: u32) -> u8 {
+    let node = m.trees.node(at)
+    if budget == 0 { return 0 }
+    match node.kind {
+        .Text => 1
+        .Number => if m.trees.numbers[node.a.to_u64()].is_number() { 2 } else { 0 }
+        .Group => declared_text(mut m, ask, mut s, node.a, budget - 1)
+        .Binary => if node.operator == .Join { 1 } else { 0 }
+        .Name => {
+            let found = bind(mut m, mut s, Name { at: node.a }) catch { Fault { .. } => { return 0 } }
+            if found is .Constant { module, at: place } {
+                let v = constant_of(mut m, ask, module.to_u64(), place) catch { Fault { .. } => { return 0 } }
+                return if v is .Text(_) { 1 } else { 2 }
+            }
+            let kind = VARIANT
+            let variable = variable_of(mut m, ask, s, found) catch { Fault { .. } => { return 0 } }
+            if variable is .Some(v) { kind = v.kind }
+            if m.heap.form(kind) == .Constant { kind = m.heap.kinds[kind.at.to_u64()].element }
+            if kind == STRING || m.heap.form(kind) == .FixedString { 1 } else if is_number_kind(kind) || kind == BOOLEAN { 2 } else { 0 }
+        }
+        _ => 0
+    }
+}
+
+/// How declarations say that a number and a text are compared.
+priv fn mixed_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, a: u32, b: u32) -> Mixed {
+    let x = declared_text(mut m, ask, mut s, a, 50)
+    let y = declared_text(mut m, ask, mut s, b, 50)
+    if x == 2 || y == 2 { .AsNumbers } else if x == 1 || y == 1 { .AsText } else { .ByKind }
+}
+
+/// Whether a procedure could change what an expression names.
+priv fn can_be_place<A: Application>(mut m: Machine<A>, mut s: Scope, at: u32) -> bool {
+    let next = at
+    for i in 0..MAX_CHAIN {
+        let node = m.trees.node(next)
+        match node.kind {
+            .Name => {
+                let found = bind(mut m, mut s, Name { at: node.a }) catch { Fault { .. } => { return true } }
+                // A procedure can give an object with variables.
+                return found is .Local(_) | .Variable { .. } | .Module(_) || (next != at && found is .Procedure { .. })
+            }
+            .Me | .With => { return true }
+            .Call | .Member | .Item => { next = node.a }
+            _ => { return false }
+        }
+    }
+    true
+}
+
+// Expressions.
+
+/// Where the value of an expression is. It may be an object.
+priv fn operand<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) -> u32 fails { Fault } {
+    let node = m.trees.node(at)
+    match node.kind {
+        .Number => constant_operand(mut m, m.trees.numbers[node.a.to_u64()])
+        .Text => { let v = m.heap.text(m.trees.texts[node.a.to_u64()].clone()); constant_operand(mut m, v) }
+        .Group => operand(mut m, ask, mut s, node.a)?
+        .Name => {
+            let name = Name { at: node.a }
+            let found = bind(mut m, mut s, name)?
+            if direct_operand(mut m, ask, mut s, found)? is .Some(o) { return o }
+            named(mut m, ask, mut s, name, found, .None)?
+            STACK
+        }
+        _ => { value(mut m, ask, mut s, at)?; STACK }
+    }
+}
+
+/// The place of a constant or a variable.
+priv fn direct_operand<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, found: Binding) -> Option<u32> fails { Fault } {
+    match found {
+        .Constant { module, at } => { let v = constant_of(mut m, ask, module.to_u64(), at)?; .Some(constant_operand(mut m, v)) }
+        .Known(n) => .Some(constant_operand(mut m, .Long(n)))
+        .KnownText(at) => { let v = m.heap.text(text_constant(at)); .Some(constant_operand(mut m, v)) }
+        .Local(_) | .Variable { .. } => {
+            let .Some(v) = variable_of(mut m, ask, s, found)? else { return .None }
+            make_first(mut m, mut s, v)
+            .Some(v.operand)
+        }
+        _ => .None
+    }
+}
+
+/// Makes the object of a variable that was declared with As New.
+priv fn make_first<A: Application>(mut m: Machine<A>, mut s: Scope, v: Variable) {
+    if m.heap.form(v.kind) == .New {
+        s.leaves = true
+        emit(mut m, Op { code: .Make, b: v.operand, y: v.kind.at })
+    }
+}
+
+/// Puts the value of an expression on the stack.
+priv fn value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) fails { Fault } {
+    s.depth += 1
+    if s.depth > MAX_CHAIN { fail invalid(m, "The expression is too long.") }
+    inner_value(mut m, ask, mut s, at)?
+    s.depth -= 1
+}
+
+priv fn inner_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) fails { Fault } {
+    let node = m.trees.node(at)
+    match node.kind {
+        .Number | .Text => { let b = operand(mut m, ask, mut s, at)?; emit(mut m, Op { code: .Push, b }) }
+        .Name => {
+            let name = Name { at: node.a }
+            let found = bind(mut m, mut s, name)?
+            named(mut m, ask, mut s, name, found, .None)?
+        }
+        .Me => { emit(mut m, Op { code: .PushMe, a: s.module.to_u32() }) }
+        .With => { emit(mut m, Op { code: .With, c: slot_place(s, node.a) }) }
+        .Member => { member(mut m, ask, mut s, node, .None)? }
+        .Item => {
+            s.leaves = true
+            value(mut m, ask, mut s, node.a)?
+            push_text(mut m, m.names.shown(Name { at: node.b }).to_owned())
+            let a = add_site(mut m, .None, [], 1, "")
+            emit(mut m, Op { code: .Get, a })
+        }
+        .Call => { call_value(mut m, ask, mut s, node)? }
+        .Group => { value(mut m, ask, mut s, node.a)? }
+        .Not | .Negate => {
+            let b = operand(mut m, ask, mut s, node.a)?
+            if !is_small_kind(kind_of(mut m, ask, mut s, node.a, 50)) { s.leaves = true }
+            emit(mut m, Op { code: if node.kind == .Not { .Not } else { .Negate }, b })
+        }
+        .Binary => { binary(mut m, ask, mut s, at, .None)? }
+        .New => { new_object(mut m, mut s, Name { at: node.a }) }
+        .TypeOf => {
+            s.leaves = true
+            value(mut m, ask, mut s, node.a)?
+            let a = m.names.key(Name { at: node.b })
+            emit(mut m, Op { code: .IsOfClass, a })
+        }
+        .Evaluate => {
+            s.leaves = true
+            let v = m.heap.text(m.trees.texts[node.a.to_u64()].clone())
+            let a = constant_operand(mut m, v)
+            emit(mut m, Op { code: .Evaluate, a })
+        }
+    }
+}
+
+priv fn push_text<A: Application>(mut m: Machine<A>, move text: str) {
+    let v = m.heap.text(move text)
+    let b = constant_operand(mut m, v)
+    emit(mut m, Op { code: .Push, b })
+}
+
+priv fn new_object<A: Application>(mut m: Machine<A>, mut s: Scope, name: Name) {
+    s.leaves = true
+    if class_with_key(m, m.names.key(name)) is .Some(a) { return emit(mut m, Op { code: .New, a }) }
+    emit(mut m, Op { code: .New, x: 1, a: name.at })
+}
+
+priv fn slot_place(s: Scope, slot: u32) -> u32 { s.declared + slot * 3 }
+
+/// Calculates. The variable `into` gets the result, or it goes on the stack.
+priv fn binary<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32, into: Option<Variable>) fails { Fault } {
+    // Many operators in a row are inside each other on the left. This goes along them.
+    let chain: Vec<u32> = []
+    let first = at
+    while m.trees.node(first).kind == .Binary {
+        chain.push(first)
+        first = m.trees.node(first).a
+    }
+    let left: u32 = 0
+    let left_kind = kind_of(mut m, ask, mut s, first, 50)
+    let last = m.trees.node(chain[chain.len() - 1])
+    if is_direct(mut m, mut s, last.b) {
+        left = operand(mut m, ask, mut s, first)?
+    } else {
+        value(mut m, ask, mut s, first)?
+        left = STACK
+    }
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let node = m.trees.node(chain[i])
+        let right = operand(mut m, ask, mut s, node.b)?
+        let right_kind = kind_of(mut m, ask, mut s, node.b, 50)
+        if node.operator == .Is {
+            emit(mut m, Op { code: .Is, b: left, c: right })
+            left_kind = BOOLEAN
+        } else {
+            let mixed: Mixed = if node.operator.compares() { mixed_of(mut m, ask, mut s, node.a, node.b) } else { .ByKind }
+            let x = packed(node.operator, mixed, m.modules[s.module].ignores_case)
+            let is_small = is_small_kind(left_kind) && is_small_kind(right_kind) && node.operator != .Join
+            if !is_small { s.leaves = true }
+            if into is .Some(v) {
+                if i == 0 {
+                    if !is_small_kind(v.kind) { s.leaves = true }
+                    return emit(mut m, Op { code: .BinaryTo, x, y: v.kind.at, a: v.operand, b: left, c: right })
+                }
+            }
+            emit(mut m, Op { code: .Binary, x, b: left, c: right })
+            // Only that it is small matters from here on.
+            left_kind = if is_small { DOUBLE } else { VARIANT }
+        }
+        left = STACK
+        // The next right side must not come between this value and its operator.
+    }
+    if into is .Some(v) { store_from(mut m, mut s, v, STACK, 0) }
+}
+
+priv fn store_from<A: Application>(mut m: Machine<A>, mut s: Scope, v: Variable, from: u32, x: u8) {
+    if !is_small_kind(v.kind) { s.leaves = true }
+    emit(mut m, Op { code: if x == 1 { .Set } else { .Let }, y: v.kind.at, a: v.operand, b: from })
+}
+
+@derive(Copy)
+priv struct Arguments { first: u32, count: u32 }
+
+/// Remembers a name with arguments. Without a name, it's the default member.
+priv fn add_site<A: Application>(mut m: Machine<A>, name: Option<Name>, move written: Vec<SiteArgument>, count: u32, declared: str) -> u32 {
+    let text = if name is .Some(n) { m.names.lower(n).to_owned() } else { "" }
+    let member: LibraryMember = match text { "" | "item" => .Item, "exists" => .Exists, "count" => .Count, "add" => .Add, _ => .Other }
+    m.sites.push(Site { name: name ?? NO_NAME, text, member, written, count, declared: declared.clone() })
+    (m.sites.len() - 1).to_u32()
+}
+
+/// Puts arguments on the stack as values, and gives their site.
+priv fn push_arguments<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, name: Option<Name>, list: Arguments, declared: str) -> u32 fails { Fault } {
+    for i in 0..list.count { push_argument(mut m, ask, mut s, m.trees.written[(list.first + i).to_u64()].node)? }
+    site_for(mut m, name, list, declared)
+}
+
+priv fn push_argument<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, node: u32) fails { Fault } {
+    if node != NONE { return value(mut m, ask, mut s, node)? }
+    let b = constant_operand(mut m, .Missing)
+    emit(mut m, Op { code: .Push, b })
+}
+
+priv fn site_for<A: Application>(mut m: Machine<A>, name: Option<Name>, list: Arguments, declared: str) -> u32 {
+    let is_special = false
+    let written: Vec<SiteArgument> = []
+    for i in 0..list.count {
+        let w = m.trees.written[(list.first + i).to_u64()]
+        if w.name != NO_NAME || w.node == NONE { is_special = true }
+        written.push(SiteArgument { name: w.name, is_omitted: w.node == NONE })
+    }
+    if !is_special { written.clear() }
+    add_site(mut m, name, move written, list.count, declared)
+}
+
+/// Puts arguments on the stack that a procedure may change. Gives how many of them have to be written back.
+priv fn push_changeable<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, list: Arguments) -> u32 fails { Fault } {
+    let count: u32 = 0
+    for i in 0..list.count {
+        let node = m.trees.written[(list.first + i).to_u64()].node
+        if node != NONE && is_changeable(m, node) && can_be_place(mut m, mut s, node) {
+            target(mut m, ask, mut s, node)?
+            emit(mut m, Op { code: .Argument })
+            count += 1
+        } else {
+            push_argument(mut m, ask, mut s, node)?
+        }
+    }
+    count
+}
+
+priv fn is_changeable<A: Application>(m: Machine<A>, node: u32) -> bool {
+    let kind = m.trees.node(node).kind
+    kind == .Name || kind == .Call || kind == .Member
+}
+
+/// `a(1, 2)` as a value.
+priv fn call_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, node: Node) fails { Fault } {
+    let callee = m.trees.node(node.a)
+    let list = Arguments { first: node.b, count: node.c }
+    match callee.kind {
+        .Name => {
+            let name = Name { at: callee.a }
+            let found = bind(mut m, mut s, name)?
+            named(mut m, ask, mut s, name, found, .Some(list))?
+        }
+        .Member => { member(mut m, ask, mut s, callee, .Some(list))? }
+        _ => { value(mut m, ask, mut s, node.a)?; index_top(mut m, ask, mut s, list)? }
+    }
+}
+
+/// An item of what is on the stack.
+priv fn index_top<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, list: Arguments) fails { Fault } {
+    if list.count == 0 { return }
+    s.leaves = true
+    let a = push_arguments(mut m, ask, mut s, .None, list, "")?
+    emit(mut m, Op { code: .Get, a })
+}
+
+/// Whether arguments only have places, and none is left out.
+priv fn is_simple<A: Application>(m: Machine<A>, list: Arguments) -> bool {
+    for i in 0..list.count {
+        let w = m.trees.written[(list.first + i).to_u64()]
+        if w.name != NO_NAME || w.node == NONE { return false }
+    }
+    true
+}
+
+/// The value of what a name stands for, with its arguments when parentheses come after it.
+priv fn named<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, name: Name, found: Binding, arguments: Option<Arguments>) fails { Fault } {
+    let list = arguments ?? Arguments { first: 0, count: 0 }
+    if arguments.is_some() && calls_itself(m, s, found, list) {
+        return call_procedure(mut m, ask, mut s, s.module, s.at.to_u32(), list)?
+    }
+    match found {
+        .Local(_) | .Variable { .. } => {
+            let .Some(v) = variable_of(mut m, ask, s, found)? else { fail Fault.new(51) }
+            if arguments.is_some() && found is .Local(at) {
+                let is_declared = m.modules[s.module].procedures[s.at].locals[at.to_u64()].line != 0
+                if !is_declared { emit(mut m, Op { code: .Called, a: name.at, b: v.operand }) }
+            }
+            make_first(mut m, mut s, v)
+            if list.count == 0 { return emit(mut m, Op { code: .Push, b: v.operand }) }
+            index_variable(mut m, ask, mut s, v, list)?
+        }
+        .Procedure { module, at } => {
+            let kind = m.modules[module.to_u64()].procedures[at.to_u64()].kind
+            if kind == .Sub || kind == .Function { return call_procedure(mut m, ask, mut s, module.to_u64(), at, list)? }
+            if m.modules[module.to_u64()].is_class() {
+                s.leaves = true
+                emit(mut m, Op { code: .PushMe, a: s.module.to_u32() })
+                return get(mut m, ask, mut s, name, list, "")?
+            }
+            // A property of a module, which is read here. Writing one goes another way.
+            let get = members_of(m, module.to_u64(), m.names.key(name)).get
+            if get == 0 { fail Fault.new(451) }
+            call_procedure(mut m, ask, mut s, module.to_u64(), get - 1, list)?
+        }
+        .Constant { .. } => {
+            let b = direct_operand(mut m, ask, mut s, found)? ?? STACK
+            emit(mut m, Op { code: .Push, b })
+            index_top(mut m, ask, mut s, list)?
+        }
+        .Known(_) | .KnownText(_) => {
+            let b = direct_operand(mut m, ask, mut s, found)? ?? STACK
+            emit(mut m, Op { code: .Push, b })
+        }
+        .Module(a) => {
+            s.leaves = true
+            emit(mut m, Op { code: .PushModule, a })
+            index_top(mut m, ask, mut s, list)?
+        }
+        .Function(b) => {
+            s.leaves = true
+            let a = push_arguments(mut m, ask, mut s, .Some(name), list, "")?
+            emit(mut m, Op { code: .Function, a, b, c: list.count })
+        }
+        .ApplicationFunction => {
+            s.leaves = true
+            let a = push_arguments(mut m, ask, mut s, .Some(name), list, "")?
+            emit(mut m, Op { code: .ApplicationFunction, a })
+        }
+        .Global | .Own => {
+            s.leaves = true
+            push_owner(mut m, s, found)
+            get(mut m, ask, mut s, name, list, "")?
+        }
+        .Prefix | .Unknown => { fail Fault.with(424, "\"${m.names.shown(name)}\" is not a value.") }
+    }
+}
+
+/// The object whose member a name is that has no object before it.
+priv fn push_owner<A: Application>(mut m: Machine<A>, s: Scope, found: Binding) {
+    let a = s.module.to_u32()
+    if found != .Own { return emit(mut m, Op { code: .PushApplication }) }
+    emit(mut m, Op { code: if m.modules[s.module].kind == .Form { .PushMe } else { .PushDocument }, a })
+}
+
+/// With arguments, the name of a function calls it again.
+priv fn calls_itself<A: Application>(m: Machine<A>, s: Scope, found: Binding, list: Arguments) -> bool {
+    let p = m.modules[s.module].procedures[s.at]
+    found == .Local(0) && p.has_result() && (list.count == 0 || !p.parameters.is_empty())
+}
+
+priv fn index_variable<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, v: Variable, list: Arguments) fails { Fault } {
+    if !is_small_kind(element_of(m.heap, v.kind)) { s.leaves = true }
+    if !is_simple(m, list) {
+        s.leaves = true
+        emit(mut m, Op { code: .Push, b: v.operand })
+        let a = push_arguments(mut m, ask, mut s, .None, list, "")?
+        return emit(mut m, Op { code: .Get, a })
+    }
+    if list.count == 1 {
+        let node = m.trees.written[list.first.to_u64()].node
+        let a = operand(mut m, ask, mut s, node)?
+        return emit(mut m, Op { code: .Index, a, b: v.operand, c: 1 })
+    }
+    for i in 0..list.count { value(mut m, ask, mut s, m.trees.written[(list.first + i).to_u64()].node)? }
+    emit(mut m, Op { code: .Index, a: STACK, b: v.operand, c: list.count })
+}
+
+/// Asks the object on the stack for a member.
+priv fn get<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, name: Name, list: Arguments, declared: str) fails { Fault } {
+    s.leaves = true
+    if list.count > 0 && m.changing.contains(m.names.key(name)) {
+        let changed = push_changeable(mut m, ask, mut s, list)?
+        let a = site_for(mut m, .Some(name), list, declared)
+        emit(mut m, Op { code: .Get, a })
+        if changed > 0 { emit(mut m, Op { code: .WriteBack, c: changed }) }
+        return
+    }
+    let a = push_arguments(mut m, ask, mut s, .Some(name), list, declared)?
+    emit(mut m, Op { code: .Get, a })
+}
+
+/// The value of `a.b`, with its arguments.
+priv fn member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, node: Node, arguments: Option<Arguments>) fails { Fault } {
+    let name = Name { at: node.b }
+    let list = arguments ?? Arguments { first: 0, count: 0 }
+    if through_prefix(mut m, mut s, node.a, name)? is .Some(found) { return named(mut m, ask, mut s, name, found, arguments)? }
+    let base = kind_of(mut m, ask, mut s, node.a, 50)
+    if m.heap.form(base) == .Record {
+        if field_of(m, base, name) is .Some(field) {
+            let b = operand(mut m, ask, mut s, node.a)?
+            if !is_small_kind(field.kind) { s.leaves = true }
+            emit(mut m, Op { code: .Field, b, c: field.at })
+            return index_top(mut m, ask, mut s, list)?
+        }
+    }
+    value(mut m, ask, mut s, node.a)?
+    get(mut m, ask, mut s, name, list, class_name(m, base))?
+}
+
+/// The class that something is declared with, in lower case.
+priv fn class_name<A: Application>(m: Machine<A>, kind: Kind) -> str {
+    let form = m.heap.form(kind)
+    if form == .Class || form == .New { m.heap.kinds[kind.at.to_u64()].name.clone() } else { "" }
+}
+
+/// Finds a member of a module, a library, or an enumeration that is named before the dot.
+priv fn through_prefix<A: Application>(mut m: Machine<A>, mut s: Scope, base: u32, name: Name) -> Option<Binding> fails { Fault } {
+    let node = m.trees.node(base)
+    let base_name = Name { at: 0 }
+    if node.kind == .Name {
+        base_name = Name { at: node.a }
+        match bind(mut m, mut s, base_name)? {
+            .Prefix => {}
+            .Module(at) => {
+                if m.modules[at.to_u64()].kind != .Standard { return .None }
+                let found = module_binding(m, at.to_u64(), name, s.module == at.to_u64())
+                if found == .Unknown { fail invalid(m, "The module \"${m.names.shown(base_name)}\" has no \"${m.names.shown(name)}\".") }
+                return .Some(found)
+            }
+            _ => { return .None }
+        }
+    } else if node.kind == .Member {
+        // `VBA.Strings.Left` or `Excel.XlDirection.xlUp`
+        let outer = m.trees.node(node.a)
+        if outer.kind != .Name { return .None }
+        if bind(mut m, mut s, Name { at: outer.a })? != .Prefix { return .None }
+        base_name = Name { at: node.b }
+        let is_part = match m.names.lower(base_name) {
+            "strings" | "math" | "datetime" | "interaction" | "information" | "conversion" | "constants" | "filesystem" => true
+            _ => false
+        }
+        if !is_part && !is_enumeration(m.names.lower(base_name)) { return .None }
+    } else {
+        return .None
+    }
+    // An enumeration can be for its own module only.
+    let found: Binding = .Unknown
+    for e in m.modules[s.module].enumerations { if m.names.is_same(e, base_name) { found = module_binding(m, s.module, name, true) } }
+    if found == .Unknown { found = shared_binding(m, name) }
+    if found == .Unknown { fail invalid(m, "\"${m.names.shown(base_name)}.${m.names.shown(name)}\" is not known.") }
+    .Some(found)
+}
+
+/// Calls a procedure that is known before the macro runs.
+priv fn call_procedure<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, module: u64, at: u32, list: Arguments) fails { Fault } {
+    s.leaves = true
+    let p = m.modules[module].procedures[at.to_u64()]
+    let name = p.name
+    if p.is_foreign { fail Fault.with(70, "Macros cannot call ${m.names.shown(name)} from a library here.") }
+    let count = p.parameters.len()
+    let has_list = count > 0 && p.parameters[count - 1].is_list
+    let b = constant_operand(mut m, .Empty)
+    emit(mut m, Op { code: .Push, b })
+    let changed: u32 = 0
+    for i in 0..list.count {
+        let w = m.trees.written[(list.first + i).to_u64()]
+        let place = i.to_u64()
+        if w.name != NO_NAME {
+            place = count
+            for k in 0..count {
+                let locals = m.modules[module].procedures[at.to_u64()].locals
+                if m.names.is_same(locals[k + 1].name, w.name) { place = k }
+            }
+        }
+        let is_value = place >= count || m.modules[module].procedures[at.to_u64()].parameters[place].is_value
+        let is_listed = has_list && place + 1 >= count
+        if w.node == NONE || !is_changeable(m, w.node) || (is_value && !is_listed) || !can_be_place(mut m, mut s, w.node) {
+            push_argument(mut m, ask, mut s, w.node)?
+            continue
+        }
+        if !is_listed {
+            if plain_variable(mut m, ask, mut s, w.node)? is .Some(v) {
+                let d = m.modules[module].procedures[at.to_u64()].locals[place + 1].clone()
+                if m.heap.form(v.kind) == .Constant {
+                    push_argument(mut m, ask, mut s, w.node)?
+                    continue
+                }
+                let fits = d.is_array || d.kind.form == .Named || (d.kind.form == .Plain && (d.kind.kind == VARIANT || d.kind.kind == OBJECT || d.kind.kind == v.kind))
+                if fits {
+                    emit(mut m, Op { code: .PushVariable, b: v.operand, y: v.kind.at })
+                    continue
+                }
+            }
+        }
+        target(mut m, ask, mut s, w.node)?
+        emit(mut m, Op { code: .Argument })
+        changed += 1
+    }
+    let a = site_for(mut m, .Some(name), list, "")
+    let is_same_object = module == s.module && m.modules[module].is_class()
+    emit(mut m, Op { code: .Call, x: if is_same_object { 1 } else { 0 }, a, b: routine_of(m, module, at), c: list.count })
+    if changed > 0 { emit(mut m, Op { code: .WriteBack, c: changed }) }
+}
+
+// Places.
+
+/// Finds what an expression points at, and puts it on the stack of places.
+priv fn target<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) fails { Fault } {
+    s.depth += 1
+    if s.depth > MAX_CHAIN { fail invalid(m, "The expression is too long.") }
+    s.leaves = true
+    let node = m.trees.node(at)
+    match node.kind {
+        .Name => { target_name(mut m, ask, mut s, Name { at: node.a }, .None, at)? }
+        .With => { emit(mut m, Op { code: .PlaceWith, c: slot_place(s, node.a) }) }
+        .Member => { target_member(mut m, ask, mut s, node, .None, at)? }
+        .Item => {
+            target(mut m, ask, mut s, node.a)?
+            push_text(mut m, m.names.shown(Name { at: node.b }).to_owned())
+            let a = add_site(mut m, .None, [], 1, "")
+            emit(mut m, Op { code: .PlaceIndex, a })
+        }
+        .Call => {
+            let callee = m.trees.node(node.a)
+            let list = Arguments { first: node.b, count: node.c }
+            match callee.kind {
+                .Name => { target_name(mut m, ask, mut s, Name { at: callee.a }, .Some(list), at)? }
+                .Member => { target_member(mut m, ask, mut s, callee, .Some(list), at)? }
+                _ => { target(mut m, ask, mut s, node.a)?; index_place(mut m, ask, mut s, list)? }
+            }
+        }
+        _ => { target_value(mut m, ask, mut s, at)? }
+    }
+    s.depth -= 1
+}
+
+priv fn target_value<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) fails { Fault } {
+    value(mut m, ask, mut s, at)?
+    emit(mut m, Op { code: .PlaceValue })
+}
+
+priv fn index_place<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, list: Arguments) fails { Fault } {
+    if list.count == 0 { return }
+    let a = push_arguments(mut m, ask, mut s, .None, list, "")?
+    emit(mut m, Op { code: .PlaceIndex, a })
+}
+
+priv fn target_name<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, name: Name, arguments: Option<Arguments>, at: u32) fails { Fault } {
+    let found = bind(mut m, mut s, name)?
+    let list = arguments ?? Arguments { first: 0, count: 0 }
+    if arguments.is_some() && calls_itself(m, s, found, list) { return target_value(mut m, ask, mut s, at)? }
+    target_binding(mut m, ask, mut s, name, found, arguments)?
+}
+
+priv fn target_binding<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, name: Name, found: Binding, arguments: Option<Arguments>) fails { Fault } {
+    let list = arguments ?? Arguments { first: 0, count: 0 }
+    if variable_of(mut m, ask, s, found)? is .Some(v) {
+        make_first(mut m, mut s, v)
+        emit(mut m, Op { code: .PlaceVariable, b: v.operand, y: v.kind.at })
+        return index_place(mut m, ask, mut s, list)?
+    }
+    if found is .Global | .Own {
+        push_owner(mut m, s, found)
+        emit(mut m, Op { code: .PlaceValue })
+        let a = push_arguments(mut m, ask, mut s, .Some(name), list, "")?
+        return emit(mut m, Op { code: .PlaceMember, a })
+    }
+    named(mut m, ask, mut s, name, found, arguments)?
+    emit(mut m, Op { code: .PlaceValue })
+}
+
+priv fn target_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, node: Node, arguments: Option<Arguments>, at: u32) fails { Fault } {
+    let name = Name { at: node.b }
+    let list = arguments ?? Arguments { first: 0, count: 0 }
+    if through_prefix(mut m, mut s, node.a, name)? is .Some(found) { return target_binding(mut m, ask, mut s, name, found, arguments)? }
+    target(mut m, ask, mut s, node.a)?
+    let declared = class_name(m, kind_of(mut m, ask, mut s, node.a, 50))
+    let a = push_arguments(mut m, ask, mut s, .Some(name), list, declared)?
+    emit(mut m, Op { code: .PlaceMember, a })
+}
+
+/// The same for what a statement gives a value to. The name of a function is its result here.
+priv fn write_target<A: Application>(mut m: Machine<A>, ask: Request -> Reply, mut s: Scope, at: u32) fails { Fault } {
+    if property_of(mut m, mut s, at)? is .Some(p) {
+        s.leaves = true
+        let a = push_arguments(mut m, ask, mut s, .Some(p.name), p.arguments, "")?
+        return emit(mut m, Op { code: .PlaceProperty, a, b: p.module })
+    }
+    target(mut m, ask, mut s, at)?
+}
+
+@derive(Copy)
+priv struct PropertyPlace { module: u32, name: Name, arguments: Arguments }
+
+/// Finds the property that a statement gives a value to, when its module has no objects.
+priv fn property_of<A: Application>(mut m: Machine<A>, mut s: Scope, at: u32) -> Option<PropertyPlace> fails { Fault } {
+    let node = m.trees.node(at)
+    let arguments = Arguments { first: 0, count: 0 }
+    let callee = node
+    if node.kind == .Call {
+        callee = m.trees.node(node.a)
+        arguments = Arguments { first: node.b, count: node.c }
+    }
+    let name = Name { at: if callee.kind == .Name { callee.a } else { callee.b } }
+    let found: Binding = .Unknown
+    if callee.kind == .Name {
+        found = bind(mut m, mut s, name)?
+    } else if callee.kind == .Member {
+        found = through_prefix(mut m, mut s, callee.a, name)? ?? .Unknown
+    }
+    let .Procedure { module, .. } = found else { return .None }
+    let e = members_of(m, module.to_u64(), m.names.key(name))
+    // A function can still give an object that takes the value.
+    if m.modules[module.to_u64()].is_class() || (e.let_ == 0 && e.set == 0 && arguments.count > 0) { return .None }
+    .Some(PropertyPlace { module, name, arguments })
+}

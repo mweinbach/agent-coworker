@@ -1,0 +1,74 @@
+/// Names in the code of a project. Each has a number, so that comparing two of them is cheap.
+namespace vba
+
+/// The number of a name as it is written.
+@derive(Copy, Eq, Show)
+pub struct Name { pub at: u32 }
+
+pub struct Names {
+    shown: Vec<str>
+    lower: Vec<str>
+    /// By number: the number of the same name in lower case.
+    keys: Vec<u32>
+    /// By the number in lower case: the number of the name as it was first written with other letters.
+    written: Vec<u32>
+    /// The names that something was declared with in brackets, by their numbers in lower case.
+    bracketed: Map<u32, bool>
+    index: Index
+}
+
+pub fn Names.new(seed: u64) -> Names { Names { shown: [], lower: [], keys: [], written: [], bracketed: Map.new(), index: new_index(seed) } }
+
+pub fn Names.add(mut n: Names, shown: str) -> Name {
+    if n.find_written(shown) is .Some(at) { return Name { at } }
+    let lower = std.text.lower(shown)
+    if lower == shown { return Name { at: n.push_name(shown, lower, .None) } }
+    let key = n.find_written(lower) ?? n.push_name(lower, lower, .None)
+    Name { at: n.push_name(shown, lower, .Some(key)) }
+}
+
+pub fn Names.push_name(mut n: Names, shown: str, lower: str, key: Option<u32>) -> u32 {
+    let at = n.shown.len().to_u32()
+    n.shown.push(shown.clone())
+    n.lower.push(lower.clone())
+    n.keys.push(key ?? at)
+    n.written.push(at)
+    if key is .Some(k) && n.written[k.to_u64()] == k { n.written[k.to_u64()] = at }
+    add_to_index(mut n.index, hash_text(shown, n.index.seed), at)
+    at
+}
+
+pub fn Names.find_written(n: Names, shown: str) -> Option<u32> {
+    if n.shown.is_empty() { return .None }
+    let slot = first_slot(n.index, hash_text(shown, n.index.seed))
+    while n.index.slots[slot] != 0 {
+        let at = (n.index.slots[slot] & NUMBER) - 1
+        if n.shown[at] == shown { return .Some(at.to_u32()) }
+        slot = next_slot(n.index, slot)
+    }
+    .None
+}
+
+/// The number that all ways to write the name share.
+pub fn Names.key(n: Names, name: Name) -> u32 { n.keys[name.at.to_u64()] }
+
+/// The number that a text in lower case would have as a name, when the code has such a name.
+pub fn Names.find(n: Names, lower: str) -> Option<u32> { n.find_written(lower) }
+
+/// A name in lower case as the code writes it.
+pub fn Names.as_written(n: Names, lower: str) -> str {
+    let .Some(at) = n.find(lower) else { return lower.clone() }
+    n.shown[n.written[at.to_u64()].to_u64()].clone()
+}
+
+pub fn Names.is_same(n: Names, a: Name, b: Name) -> bool { n.keys[a.at.to_u64()] == n.keys[b.at.to_u64()] }
+
+pub fn Names.shown(n: Names, name: Name) -> view str { n.shown[name.at.to_u64()][0..n.shown[name.at.to_u64()].len()] }
+
+pub fn Names.lower(n: Names, name: Name) -> view str { n.lower[name.at.to_u64()][0..n.lower[name.at.to_u64()].len()] }
+
+/// Whether a text is in a list.
+priv fn is_one_of(list: [str], text: str) -> bool {
+    for one in list { if one == text { return true } }
+    false
+}

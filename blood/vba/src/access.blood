@@ -1,0 +1,517 @@
+/// Reads and writes variables, and the parts of what they hold.
+namespace vba
+
+priv fn pop<A: Application>(mut m: Machine<A>) -> Value { m.stack.pop() catch { NotFound { .. } => .Empty } }
+
+/// The object whose procedure runs.
+priv fn current_object<A: Application>(m: Machine<A>) -> u32 { if m.frames.is_empty() { NONE } else { m.frames[m.frames.len() - 1].me } }
+
+/// The value of an operand. `base` is where the values of the procedure start.
+priv fn load<A: Application>(mut m: Machine<A>, base: u64, o: u32) -> Value fails { Fault } {
+    if o < IS_CONSTANT {
+        let v = m.stack[base + o.to_u64()]
+        if v is .Ref(r) { return load_ref(m, r)? }
+        return v
+    }
+    if o == STACK { return pop(mut m) }
+    if o < IS_SHARED { return m.constants[(o & PLACE_BITS).to_u64()] }
+    if o < IS_OWN { return m.heap.objects[m.storages[((o >> 16) & 0x3fff).to_u64()].to_u64()].value.items[(o & 0xffff).to_u64()] }
+    load_ref(m, ref_of(mut m, base, o, VARIANT)?)?
+}
+
+priv fn load_ref<A: Application>(m: Machine<A>, r: Ref) -> Value fails { Fault } {
+    if r.object == NONE { return m.stack[r.at.to_u64()] }
+    let items = m.heap.objects[r.object.to_u64()].value.items
+    if r.at.to_u64() >= items.len() { fail Fault.new(91) }
+    items[r.at.to_u64()]
+}
+
+/// Where the variable of an operand is.
+priv fn ref_of<A: Application>(mut m: Machine<A>, base: u64, o: u32, kind: Kind) -> Ref fails { Fault } {
+    if o < IS_CONSTANT {
+        let at = base + o.to_u64()
+        if m.stack[at] is .Ref(r) { return r }
+        return Ref { kind, at: at.to_u32(), object: NONE }
+    }
+    if o < IS_OWN { return Ref { kind, at: o & 0xffff, object: m.storages[((o >> 16) & 0x3fff).to_u64()] } }
+    let me = current_object(m)
+    if me == NONE { fail Fault.new(91) }
+    let at = o & PLACE_BITS
+    grow_object(mut m, me)
+    Ref { kind, at, object: me }
+}
+
+/// Gives an object the static variables of procedures that were compiled after it was made.
+priv fn grow_object<A: Application>(mut m: Machine<A>, id: u32) {
+    let at = id.to_u64()
+    if m.heap.objects[at].value.kind != .Instance { return }
+    let module = m.heap.objects[at].value.module.to_u64()
+    while m.heap.objects[at].value.items.len() < m.layouts[module].first_values.len() {
+        let v = m.layouts[module].first_values[m.heap.objects[at].value.items.len()]
+        m.heap.hold(v)
+        m.heap.objects[at].value.items.push(v)
+    }
+}
+
+/// Puts a value into a variable as it is.
+priv fn store_ref<A: Application>(mut m: Machine<A>, r: Ref, v: Value) {
+    m.heap.hold(v)
+    let at = r.at.to_u64()
+    if r.object == NONE {
+        let old = m.stack[at]
+        m.stack[at] = v
+        return m.heap.let_go(old)
+    }
+    let id = r.object.to_u64()
+    if at >= m.heap.objects[id].value.items.len() { return m.heap.let_go(v) }
+    let old = m.heap.objects[id].value.items[at]
+    m.heap.objects[id].value.items[at] = v
+    m.heap.let_go(old)
+}
+
+/// The value itself, or that of the default member of an object.
+pub fn plain<A: Application>(mut m: Machine<A>, ask: Request -> Reply, v: Value) -> Value fails { Fault } {
+    if !(v is .Object(_)) { return v }
+    let found = v
+    // An object may give an object again, but not without an end.
+    for i in 0..8 {
+        let .Object(id) = found else { return found }
+        let args = Args.new([])
+        found = member_value(mut m, ask, id, "", mut args)?
+    }
+    fail Fault.new(13)
+}
+
+/// Calculates with values that can be objects.
+priv fn calculate_plain<A: Application>(mut m: Machine<A>, ask: Request -> Reply, x: u8, a: Value, b: Value) -> Value fails { Fault } {
+    let left = plain(mut m, ask, a)?
+    let right = plain(mut m, ask, b)?
+    // How declarations say that a number and a text are compared only matters when it is one of each.
+    let mixed: Mixed = if (left is .Text(_)) != (right is .Text(_)) { unpacked_mixed(x) } else { .ByKind }
+    calculate(mut m.heap, unpacked_operator(x), left, right, x >= 128, mixed)?
+}
+
+priv fn is_true<A: Application>(mut m: Machine<A>, ask: Request -> Reply, v: Value) -> bool fails { Fault } {
+    if v is .Bool(b) { return b }
+    let found = plain(mut m, ask, v)?
+    // Null is not true, and not an error either.
+    if found is .Null { return false }
+    to_bool(m.heap, found)?
+}
+
+// Giving variables a value.
+
+/// An array in a variable is a copy of its own, whose size can change.
+priv fn loose(mut h: Heap, v: Value) -> Value fails { Fault } {
+    let .Array(id) = v else { return v }
+    if !h.arrays[id.to_u64()].value.is_fixed { return v }
+    h.check(h.arrays[id.to_u64()].value.items.len() * VALUE_BYTES)?
+    let copy = h.arrays[id.to_u64()].value.clone()
+    copy.is_fixed = false
+    .Array(add_array(mut h, move copy))
+}
+
+/// Whether variables of a kind hold objects, or records.
+priv fn needs_set(h: Heap, kind: Kind) -> bool {
+    if kind == OBJECT { return true }
+    let form = h.form(kind)
+    form == .Class || form == .New || form == .Record
+}
+
+/// Gives a variable a new value, as `=` or `Set` does.
+priv fn assign_ref<A: Application>(mut m: Machine<A>, ask: Request -> Reply, r: Ref, value: Value, is_set: bool) fails { Fault } {
+    if is_set && !value.is_object() { fail Fault.new(424) }
+    let form = m.heap.form(r.kind)
+    if form == .Constant { fail Fault.with(450, "A constant cannot be changed.") }
+    if form == .List {
+        let .Array(old) = load_ref(m, r)? else { fail Fault.new(13) }
+        if m.heap.arrays[old.to_u64()].value.is_fixed { fail Fault.with(10, "An array with a fixed size cannot be replaced.") }
+        match value {
+            .Array(_) => { store_ref(mut m, r, loose(mut m.heap, value)?) }
+            // An array of bytes takes a text apart.
+            .Text(_) | .Bytes(_) => {
+                if m.heap.arrays[old.to_u64()].value.element != BYTE { fail Fault.new(13) }
+                store_ref(mut m, r, byte_array(mut m.heap, to_bytes(m.heap, value)?)?)
+            }
+            _ => { fail Fault.new(13) }
+        }
+        return
+    }
+    let new = value
+    if is_set {
+        if r.kind != VARIANT && !needs_set(m.heap, r.kind) { fail Fault.new(424) }
+    } else if needs_set(m.heap, r.kind) {
+        match load_ref(m, r)? {
+            // Without Set, the default member of the object gets the value.
+            .Object(id) => {
+                let args = Args.new([])
+                return put_member(mut m, ask, id, "", mut args, value, false)?
+            }
+            .Record(_) => {}
+            _ => { fail Fault.with(91, "Object variable not set. Objects need Set.") }
+        }
+    } else {
+        new = plain(mut m, ask, value)?
+    }
+    new = fit(mut m, ask, new, r.kind)?
+    store_ref(mut m, r, loose(mut m.heap, new)?)
+}
+
+/// A value as a variable or parameter of a kind takes it.
+priv fn fit<A: Application>(mut m: Machine<A>, ask: Request -> Reply, value: Value, kind: Kind) -> Value fails { Fault } {
+    if kind == VARIANT { return value }
+    if kind == OBJECT { if value.is_object() { return value } else { fail Fault.new(424) } }
+    match m.heap.form(kind) {
+        .Class | .New => {
+            let .Object(id) = value else { if value is .Nothing { return value } else { fail Fault.new(424) } }
+            let name = m.heap.kinds[kind.at.to_u64()].name.clone()
+            if !is_a(m, id, name) { fail Fault.with(13, "Type mismatch: this is not a $name.") }
+            value
+        }
+        .Record => {
+            let .Record(id) = value else { fail Fault.new(13) }
+            if m.heap.records[id.to_u64()].value.kind != m.heap.kinds[kind.at.to_u64()].count { fail Fault.new(13) }
+            value
+        }
+        .List => value
+        _ => { let found = plain(mut m, ask, value)?; coerce(mut m.heap, found, kind)? }
+    }
+}
+
+/// Whether an object is of a class, by the name of the class in lower case.
+pub fn is_a<A: Application>(m: Machine<A>, id: u32, name: str) -> bool {
+    let object = m.heap.objects[id.to_u64()].value
+    match object.kind {
+        .Instance => {
+            let module = m.modules[object.module.to_u64()]
+            if m.names.lower(module.name) == name || name == "object" || (object.thing.kind != 0 && name == "userform") { return true }
+            for i in module.implements { if m.names.lower(i) == name { return true } }
+            false
+        }
+        .Thing => A.is_a(m, object.thing, name)
+        .Collection => name == "collection" || name == "object"
+        .Dictionary => name == "dictionary" || name == "object"
+        .ArrayList => name == "arraylist" || name == "object"
+        .Pattern => name == "regexp" || name == "object"
+        .Matches => name == "matchcollection" || name == "object"
+        .Match => name == "match" || name == "object"
+        .SubMatches => name == "submatches" || name == "object"
+        .Error => name == "errobject" || name == "object"
+        _ => false
+    }
+}
+
+/// Whether two values are the same object.
+priv fn is_same_object<A: Application>(m: Machine<A>, a: Value, b: Value) -> bool fails { Fault } {
+    if a is .Nothing && b is .Nothing { return true }
+    if !a.is_object() || !b.is_object() { fail Fault.new(424) }
+    let .Object(x) = a else { return false }
+    let .Object(y) = b else { return false }
+    if x == y { return true }
+    let first = m.heap.objects[x.to_u64()].value
+    let second = m.heap.objects[y.to_u64()].value
+    first.kind == .Thing && second.kind == .Thing && A.is_same(m, first.thing, second.thing)
+}
+
+// Parts of variables.
+
+/// The kind that a part of an array or record has, by the container of it.
+priv fn kind_of_part(h: Heap, container: Value, at: u32) -> Kind {
+    match container {
+        .Array(id) => h.arrays[id.to_u64()].value.element
+        .Record(id) => h.record_types[h.records[id.to_u64()].value.kind.to_u64()].fields[at.to_u64()].kind
+        _ => VARIANT
+    }
+}
+
+priv fn part(h: Heap, container: Value, at: u32) -> Value fails { Fault } {
+    match container {
+        .Array(id) => {
+            let items = h.arrays[id.to_u64()].value.items
+            if at.to_u64() >= items.len() { fail Fault.new(9) }
+            items[at.to_u64()]
+        }
+        .Record(id) => {
+            let items = h.records[id.to_u64()].value.items
+            if at.to_u64() >= items.len() { fail Fault.new(13) }
+            items[at.to_u64()]
+        }
+        _ => { fail Fault.new(13) }
+    }
+}
+
+priv fn set_part(mut h: Heap, container: Value, at: u32, v: Value) fails { Fault } {
+    match container {
+        .Array(id) => { h.set_item(id, at.to_u64(), v)? }
+        .Record(id) => { h.set_field(id, at.to_u64(), v)? }
+        _ => { fail Fault.new(13) }
+    }
+}
+
+/// The container itself when only one variable has it, or else a copy.
+priv fn own_part(mut h: Heap, v: Value) -> Value fails { Fault } {
+    match v {
+        .Array(id) => .Array(own_array(mut h, id)?)
+        .Record(id) => .Record(own_record(mut h, id)?)
+        _ => { fail Fault.new(13) }
+    }
+}
+
+priv fn is_same_part(a: Value, b: Value) -> bool {
+    match a {
+        .Array(x) => if b is .Array(y) { x == y } else { false }
+        .Record(x) => if b is .Record(y) { x == y } else { false }
+        _ => false
+    }
+}
+
+/// Makes sure that nothing else shares the containers on a path, and gives the last one of them.
+priv fn own_path<A: Application>(mut m: Machine<A>, root: Ref, path: Vec<u32>) -> Value fails { Fault } {
+    let old = load_ref(m, root)?
+    let container = own_part(mut m.heap, old)?
+    if !is_same_part(old, container) { store_ref(mut m, root, container) }
+    for i in 0..path.len() - 1 {
+        let inner = part(m.heap, container, path[i])?
+        let own = own_part(mut m.heap, inner)?
+        if !is_same_part(inner, own) { set_part(mut m.heap, container, path[i], own)? }
+        container = own
+    }
+    container
+}
+
+/// Gives a part of a variable a new value of its kind.
+priv fn assign_part<A: Application>(mut m: Machine<A>, ask: Request -> Reply, root: Ref, path: Vec<u32>, value: Value, is_set: bool) fails { Fault } {
+    if is_set && !value.is_object() { fail Fault.new(424) }
+    let new = if is_set { value } else { plain(mut m, ask, value)? }
+    new = loose(mut m.heap, new)?
+    let container = own_path(mut m, root, path)?
+    let last = path[path.len() - 1]
+    // The place must be there before its kind can be known.
+    let _ignored = part(m.heap, container, last)?
+    new = as_part(mut m.heap, new, kind_of_part(m.heap, container, last))?
+    set_part(mut m.heap, container, last, new)?
+}
+
+/// A value as a part of an array or record takes it.
+priv fn as_part(mut h: Heap, v: Value, kind: Kind) -> Value fails { Fault } {
+    if needs_set(h, kind) {
+        if v.is_object() || v is .Record(_) { return v }
+        fail Fault.new(13)
+    }
+    if h.form(kind) == .List { return v }
+    coerce(mut h, v, kind)?
+}
+
+/// Whole numbers for the dimensions of an array.
+priv fn indexes_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, values: Vec<Value>) -> Vec<i32> fails { Fault } {
+    let out: Vec<i32> = Vec.with_capacity(values.len())
+    for v in values {
+        if v is .Long(n) { out.push(n); continue }
+        let p = plain(mut m, ask, v)?
+        out.push(to_long(m.heap, p)?)
+    }
+    out
+}
+
+/// The place of a field by its name in lower case.
+priv fn field_place(h: Heap, id: u32, name: str) -> u64 fails { Fault } {
+    let fields = h.record_types[h.records[id.to_u64()].value.kind.to_u64()].fields
+    for i in 0..fields.len() { if fields[i].name == name { return i } }
+    fail Fault.with(461, "The type has no field \"$name\".")
+}
+
+/// An item of a value: that of an array, or what the default member of an object gives.
+priv fn item_of<A: Application>(mut m: Machine<A>, ask: Request -> Reply, v: Value, mut args: Args) -> Value fails { Fault } {
+    if args.is_empty() { return v }
+    match v {
+        .Array(id) => {
+            let at = m.heap.array_place(id, indexes_of(mut m, ask, args.all())?)?
+            m.heap.arrays[id.to_u64()].value.items[at]
+        }
+        .Object(id) => member_value(mut m, ask, id, "", mut args)?
+        .Nothing => { fail Fault.new(91) }
+        _ => { fail Fault.new(13) }
+    }
+}
+
+// Places.
+
+priv fn pop_place<A: Application>(mut m: Machine<A>) -> PlaceOf fails { Fault } { m.places.pop() catch { NotFound { .. } => { fail Fault.new(51) } } }
+
+priv fn value_place(v: Value) -> PlaceOf { PlaceOf { kind: .Value, value: v } }
+
+/// Reads what an expression points at.
+priv fn read_place<A: Application>(mut m: Machine<A>, ask: Request -> Reply, p: PlaceOf) -> Value fails { Fault } {
+    match p.kind {
+        .Value => p.value
+        .Variable => {
+            let v = load_ref(m, p.root)?
+            for at in p.path { v = part(m.heap, v, at)? }
+            v
+        }
+        .Member => {
+            let .Object(id) = p.value else { fail Fault.new(424) }
+            let args = args_of(m, p.site, p.values)
+            member_value(mut m, ask, id, m.sites[p.site.to_u64()].text.clone(), mut args)?
+        }
+        .Property => {
+            let get = members_of(m, p.module.to_u64(), m.names.key(m.sites[p.site.to_u64()].name)).get
+            if get == 0 { fail Fault.new(451) }
+            let args = args_of(m, p.site, p.values)
+            invoke_with(mut m, ask, routine_of(m, p.module.to_u64(), get - 1), NONE, args, .None)?
+        }
+    }
+}
+
+/// Gives what an expression points at a new value.
+priv fn write_place<A: Application>(mut m: Machine<A>, ask: Request -> Reply, p: PlaceOf, value: Value, is_set: bool) fails { Fault } {
+    if is_set && !value.is_object() { fail Fault.new(424) }
+    match p.kind {
+        .Value => {
+            let .Object(id) = p.value else { fail Fault.with(450, "This cannot be given a value.") }
+            if is_set { fail Fault.with(450, "This cannot be given a value.") }
+            let args = Args.new([])
+            put_member(mut m, ask, id, "", mut args, value, false)?
+        }
+        .Variable => {
+            if p.path.is_empty() { return assign_ref(mut m, ask, p.root, value, is_set)? }
+            assign_part(mut m, ask, p.root, p.path, value, is_set)?
+        }
+        .Member => {
+            let .Object(id) = p.value else { fail Fault.new(424) }
+            let args = args_of(m, p.site, p.values)
+            put_or_default(mut m, ask, id, m.sites[p.site.to_u64()].text.clone(), args, value, is_set)?
+        }
+        .Property => { put_property(mut m, ask, p.site, p.module, args_of(m, p.site, p.values), value, is_set)? }
+    }
+}
+
+/// Gives a member a value, or what the member holds, as in `Range("A1") = 5`.
+priv fn put_or_default<A: Application>(mut m: Machine<A>, ask: Request -> Reply, id: u32, name: str, move args: Args, value: Value, is_set: bool) fails { Fault } {
+    let first = Args { values: args.values.clone(), names: args.names.clone(), is_used: false }
+    let result = try put_member(mut m, ask, id, name, mut first, value, is_set)
+    let .Err(fault) = result else { return }
+    if fault.number == 438 && !is_set && !name.is_empty() {
+        let found = member_value(mut m, ask, id, name, mut args) catch {
+            // The member is there, but not with these arguments, as in `Range("no cell") = 5`.
+            other => { if other.number == 438 { fail fault }; fail other }
+        }
+        if found is .Object(inner) {
+            let none = Args.new([])
+            return put_member(mut m, ask, inner, "", mut none, value, false)?
+        }
+    }
+    fail fault
+}
+
+/// Calls the property of a standard module that takes a value.
+priv fn put_property<A: Application>(mut m: Machine<A>, ask: Request -> Reply, site: u32, module: u32, move args: Args, value: Value, is_set: bool) fails { Fault } {
+    let name = m.sites[site.to_u64()].name
+    let e = members_of(m, module.to_u64(), m.names.key(name))
+    let at = if is_set && e.set != 0 && (e.let_ == 0 || e.set < e.let_) { e.set } else { e.let_ }
+    if at == 0 { fail invalid(m, "\"${m.names.shown(name)}\" cannot be given a value.") }
+    let _ignored = invoke_with(mut m, ask, routine_of(m, module.to_u64(), at - 1), NONE, args, .Some(value))?
+}
+
+/// A site with the same arguments for another member, by the key of its name, or for the default member.
+priv fn other_site<A: Application>(mut m: Machine<A>, site: u32, key: u32) -> u32 {
+    let which = (site.to_u64() << 32) | key.to_u64()
+    if m.other_sites.lookup(which) is .Some(found) { return found }
+    let own = m.sites[site.to_u64()]
+    let made = Site {
+        name: NO_NAME, text: if key == NONE { "" } else { m.names.lower(Name { at: key }).to_owned() }, member: if key == NONE { .Item } else { .Other }
+        written: own.written.clone(), count: own.count, declared: ""
+    }
+    m.sites.push(made)
+    let at = (m.sites.len() - 1).to_u32()
+    m.other_sites.insert(which, at)
+    at
+}
+
+/// An item of what an expression points at.
+priv fn place_index<A: Application>(mut m: Machine<A>, ask: Request -> Reply, move p: PlaceOf, site: u32, move values: Vec<Value>) -> PlaceOf fails { Fault } {
+    if values.is_empty() { return p }
+    let v = read_place(mut m, ask, p)?
+    match v {
+        .Array(id) => {
+            let at = m.heap.array_place(id, indexes_of(mut m, ask, values)?)?
+            if p.kind != .Variable { return value_place(m.heap.arrays[id.to_u64()].value.items[at]) }
+            p.path.push(at.to_u32())
+            p
+        }
+        .Object(_) => {
+            let other = other_site(mut m, site, NONE)
+            PlaceOf { kind: .Member, value: v, site: other, values }
+        }
+        .Nothing => { fail Fault.new(91) }
+        _ => { fail Fault.new(13) }
+    }
+}
+
+/// A member of what an expression points at.
+priv fn place_member<A: Application>(mut m: Machine<A>, ask: Request -> Reply, move p: PlaceOf, site: u32, move values: Vec<Value>) -> PlaceOf fails { Fault } {
+    let v = read_place(mut m, ask, p)?
+    match v {
+        .Record(id) => {
+            let at = field_place(m.heap, id, m.sites[site.to_u64()].text)?
+            if p.kind != .Variable { return place_index(mut m, ask, value_place(m.heap.records[id.to_u64()].value.items[at]), site, move values)? }
+            p.path.push(at.to_u32())
+            place_index(mut m, ask, move p, site, move values)?
+        }
+        .Object(id) => {
+            match find_member(m, id, site)? {
+                .Call(at) => {
+                    let args = args_of(m, site, values)
+                    let module = m.heap.objects[id.to_u64()].value.module.to_u64()
+                    value_place(invoke_with(mut m, ask, routine_of(m, module, at), id, args, .None)?)
+                }
+                .Variable(at) => {
+                    let module = m.heap.objects[id.to_u64()].value.module.to_u64()
+                    let r = Ref { kind: m.layouts[module].kinds[at.to_u64()], at, object: id }
+                    make_object(mut m, ask, r)?
+                    place_index(mut m, ask, PlaceOf { kind: .Variable, root: r }, site, move values)?
+                }
+                .Property(key) => {
+                    let other = other_site(mut m, site, key)
+                    PlaceOf { kind: .Member, value: v, site: other, values }
+                }
+                .Other => {
+                    if document_member(mut m, ask, id, site) is .Some(found) {
+                        return place_of_binding(mut m, ask, found, site, move values)?
+                    }
+                    PlaceOf { kind: .Member, value: v, site, values }
+                }
+            }
+        }
+        .Nothing => { fail Fault.new(91) }
+        _ => { fail Fault.new(424) }
+    }
+}
+
+/// What something in the module of a document points at.
+priv fn place_of_binding<A: Application>(mut m: Machine<A>, ask: Request -> Reply, found: Binding, site: u32, move values: Vec<Value>) -> PlaceOf fails { Fault } {
+    match found {
+        .Variable { module, at } => {
+            let r = Ref { kind: m.layouts[module.to_u64()].kinds[at.to_u64()], at, object: m.storages[module.to_u64()] }
+            make_object(mut m, ask, r)?
+            place_index(mut m, ask, PlaceOf { kind: .Variable, root: r }, site, move values)?
+        }
+        .Constant { module, at } => { let v = constant_of(mut m, ask, module.to_u64(), at)?; place_index(mut m, ask, value_place(v), site, move values)? }
+        .Procedure { module, at } => {
+            let kind = m.modules[module.to_u64()].procedures[at.to_u64()].kind
+            if kind == .Get || kind == .Let || kind == .Set { return PlaceOf { kind: .Property, site, module, values } }
+            let args = args_of(m, site, values)
+            value_place(invoke_with(mut m, ask, routine_of(m, module.to_u64(), at), NONE, args, .None)?)
+        }
+        _ => { fail Fault.new(438) }
+    }
+}
+
+/// Makes the object of a variable that was declared with As New.
+priv fn make_object<A: Application>(mut m: Machine<A>, ask: Request -> Reply, r: Ref) fails { Fault } {
+    if m.heap.form(r.kind) != .New { return }
+    if !(load_ref(m, r)? is .Nothing) { return }
+    let name = m.heap.kinds[r.kind.at.to_u64()].name.clone()
+    let v = new_object_of(mut m, ask, name, name)?
+    store_ref(mut m, r, v)
+}

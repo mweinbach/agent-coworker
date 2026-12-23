@@ -13,8 +13,6 @@
 /// - Each try of a step looks for Bedrock's credentials again, so that they can't run out while it waits. All
 ///   the ways to get them together have a minute. In Rust each has one.
 /// - Bedrock's redirects aren't followed, because the signature is only for one address.
-/// - An address for Bedrock that can't be read is an error. Rust ignores it without a word, and the
-///   conversation goes to AWS instead of the server that the user chose.
 namespace providers
 
 /// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.

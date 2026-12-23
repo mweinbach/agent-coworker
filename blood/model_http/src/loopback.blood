@@ -230,7 +230,7 @@ pub fn Caller.gone(c: Caller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 priv fn head_of(status: u16, headers: [(str, str)]) -> std.bytes.Bytes {
     let out = bytes_of("HTTP/1.1 ${status} ${http.reason(status)}\r\n")
     for (name, value) in headers {
-        if http.is_valid_header(name, value) && !config_core.one_of(std.text.ascii_lower_str(name), OURS) { out.push_str("${name}: ${value}\r\n") }
+        if is_sent(name, value) { out.push_str("${name}: ${value}\r\n") }
     }
     out.push_str("Connection: close\r\n")
     out

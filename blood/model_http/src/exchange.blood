@@ -52,7 +52,7 @@ fn request(url: std.url.Url, method: http.Method, headers: Map<str, str>, body: 
 pub fn is_sent(name: str, value: str) -> bool { http.is_valid_header(name, value) && !config_core.one_of(std.text.ascii_lower_str(name), OURS) }
 
 /// Headers about the connection and the length of the body.
-const OURS: [str; 10] = [
+priv const OURS: [str; 10] = [
     "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "expect",
 ]
 

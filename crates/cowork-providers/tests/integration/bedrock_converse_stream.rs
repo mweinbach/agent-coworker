@@ -1192,3 +1192,41 @@ async fn discovery_lists_on_demand_text_models_and_application_profiles() {
     assert_eq!(team.display_name, "Team Haiku");
     assert_eq!(team.supports_image_input, Some(true));
 }
+
+/// There is no login here, so the test can't reach AWS even when it fails.
+#[tokio::test]
+async fn an_unreadable_address_is_an_error_instead_of_going_to_aws() {
+    let home = tempfile::tempdir().unwrap();
+    let env = HashMap::from([("AWS_EC2_METADATA_DISABLED".into(), "true".into())]);
+    let transport = BedrockConverseTransport::with_isolated_env(home.path().to_path_buf(), env);
+    let mut messages = Vec::new();
+    for address in [
+        "gateway.example/bedrock",
+        "my-server:8080/x",
+        "http://",
+        "https://a b.example",
+        " ",
+    ] {
+        let request = ProviderStepRequest {
+            model_id: "amazon.nova-lite-v1:0".into(),
+            base_url: Some(address.into()),
+            api_key: None,
+            extra_headers: HashMap::new(),
+            system_prompt: String::new(),
+            messages: Vec::new(),
+            tools: Vec::new(),
+            authorized_tool_names: None,
+            provider_options: Map::new(),
+            continuation: None,
+            policy: RequestPolicy::default(),
+            turn_id: "turn-bdrk-address".into(),
+        };
+        let result = transport
+            .stream_step(request, &StepBudget::new(30_000, None), &mut |_| {})
+            .await;
+        messages.push(result.expect_err("there is no login").message);
+    }
+    let blank = messages.pop().unwrap();
+    assert_eq!(messages, vec!["Invalid provider endpoint URL"; 4]);
+    assert_ne!(blank, "Invalid provider endpoint URL");
+}

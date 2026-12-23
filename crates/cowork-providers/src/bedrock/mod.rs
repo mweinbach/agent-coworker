@@ -1231,6 +1231,15 @@ impl ProviderTransport for BedrockConverseTransport {
         budget: &StepBudget,
         on_event: &mut StreamEventCallback<'_>,
     ) -> Result<ProviderStepResult, ProviderTransportError> {
+        // The conversation must not go to AWS because of a typo in the address of another server.
+        if let Some(own) = request.base_url.as_deref().map(str::trim)
+            && !own.is_empty()
+            && !url::Url::parse(own).is_ok_and(|url| url.has_host())
+        {
+            return Err(ProviderTransportError::protocol(
+                "Invalid provider endpoint URL",
+            ));
+        }
         let auth_transport = Self {
             client: self.client.clone(),
             explicit_auth: self.explicit_auth.clone(),

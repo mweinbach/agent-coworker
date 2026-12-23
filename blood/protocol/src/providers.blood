@@ -1,0 +1,522 @@
+/// Model providers: catalog, sign-in, status and models.
+namespace protocol
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum ProviderId {
+    Google,
+    Openai,
+    Anthropic,
+    Bedrock,
+    Baseten,
+    Together,
+    Fireworks,
+    Firepass,
+    Nvidia,
+    Lmstudio,
+    Minimax,
+    OpencodeGo,
+    OpencodeZen,
+    CodexCli,
+    ClaudeSdk,
+    AntigravityAcp,
+}
+
+@derive(wire.Json)
+pub struct ProviderOptions {
+    @wire.Json(optional) pub openai: Option<OpenaiOptions>,
+    @wire.Json(name: "codex-cli", optional) pub codex_cli: Option<CodexOptions>,
+    @wire.Json(optional) pub google: Option<GoogleOptions>,
+    @wire.Json(optional) pub lmstudio: Option<LmstudioOptions>,
+    @wire.Json(optional) pub anthropic: Option<AnthropicOptions>,
+    @wire.Json(optional) pub bedrock: Option<BedrockOptions>,
+    @wire.Json(optional) pub together: Option<BedrockOptions>,
+    @wire.Json(optional) pub fireworks: Option<BedrockOptions>,
+    @wire.Json(optional) pub firepass: Option<BedrockOptions>,
+    @wire.Json(name: "opencode-go", optional) pub opencode_go: Option<BedrockOptions>,
+    @wire.Json(name: "opencode-zen", optional) pub opencode_zen: Option<BedrockOptions>,
+    @wire.Json(name: "claude-sdk", optional) pub claude_sdk: Option<BedrockOptions>,
+    @wire.Json(name: "antigravity-acp", optional) pub antigravity_acp: Option<BedrockOptions>,
+}
+
+/// `cowork/provider/catalog/read`
+@derive(wire.Json)
+pub struct ProviderCatalogReadParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub refresh: Option<bool>,
+    @wire.Json(optional) pub provider: Option<ProviderId>,
+}
+
+/// `cowork/provider/status/refresh`
+@derive(wire.Json)
+pub struct ProviderStatusRefreshParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub refresh_bedrock_discovery: Option<bool>,
+}
+
+/// `cowork/provider/codexAppServer/status`
+@derive(wire.Json)
+pub struct ProviderCodexAppServerStatusParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub check_latest: Option<bool>,
+}
+
+/// `cowork/provider/codexAppServer/update`
+@derive(wire.Json)
+pub struct ProviderCodexAppServerUpdateParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub force: Option<bool>,
+}
+
+/// `cowork/provider/lmstudio/local/status`
+@derive(wire.Json)
+pub struct ProviderLmstudioLocalStatusParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional, non_empty) pub base_url: Option<str>,
+}
+
+/// `cowork/provider/lmstudio/local/start`
+@derive(wire.Json)
+pub struct ProviderLmstudioLocalStartParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional, non_empty) pub base_url: Option<str>,
+    @wire.Json(optional, min: 1, max: 60000) pub timeout_ms: Option<u64>,
+}
+
+/// `cowork/provider/auth/authorize`
+@derive(wire.Json)
+pub struct ProviderAuthorizeParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub method_id: str,
+}
+
+/// `cowork/provider/auth/logout`, `cowork/provider/model/resetEnabled`
+@derive(wire.Json)
+pub struct CwdProviderParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+}
+
+/// `cowork/provider/auth/callback`
+@derive(wire.Json)
+pub struct ProviderAuthCallbackParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub method_id: str,
+    @wire.Json(optional) pub code: Option<str>,
+}
+
+/// `cowork/provider/auth/setApiKey`
+@derive(wire.Json)
+pub struct ProviderAuthSetApiKeyParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub method_id: str,
+    @wire.Json(non_empty) pub api_key: str,
+}
+
+/// `cowork/provider/auth/setConfig`
+@derive(wire.Json)
+pub struct ProviderAuthSetConfigParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub method_id: str,
+    pub values: Map<str, str>,
+}
+
+/// `cowork/provider/auth/copyApiKey`
+@derive(wire.Json)
+pub struct ProviderAuthCopyApiKeyParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    pub source_provider: ProviderId,
+}
+
+/// `cowork/provider/customModel/add`, `cowork/provider/customModel/delete`
+@derive(wire.Json)
+pub struct ProviderCustomModelAddParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub model_id: str,
+}
+
+/// `cowork/provider/model/setEnabled`
+@derive(wire.Json)
+pub struct ProviderModelSetEnabledParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(min_items: 1) pub models: Vec<ModelToggle>,
+}
+
+@derive(wire.Json)
+pub struct ModelToggle {
+    @wire.Json(non_empty) pub id: str,
+    pub enabled: bool,
+}
+
+/// `cowork/provider/capabilities/check`
+@derive(wire.Json)
+pub struct ProviderCapabilitiesCheckParams {
+    @wire.Json(optional) pub cwd: Option<str>,
+    @wire.Json(optional) pub thread_id: Option<str>,
+    @wire.Json(optional) pub provider: Option<str>,
+    @wire.Json(optional) pub model: Option<str>,
+    @wire.Json(optional) pub base_url: Option<str>,
+    @wire.Json(optional) pub strategy: Option<ToolCallingStrategy>,
+    @wire.Json(optional) pub refresh: Option<bool>,
+}
+
+/// `cowork/provider/runtime/status`
+@derive(wire.Json)
+pub struct ProviderRuntimeStatusParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(optional) pub check_latest: Option<bool>,
+}
+
+/// `cowork/provider/runtime/update`
+@derive(wire.Json)
+pub struct ProviderRuntimeUpdateParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(optional) pub force: Option<bool>,
+}
+
+/// `cowork/provider/model/setCompaction`
+@derive(wire.Json)
+pub struct ProviderModelSetCompactionParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub model: str,
+    pub compaction: ModelCompaction,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ModelCompaction { Disabled, Auto }
+
+/// `cowork/provider/catalog/read` and 5 more.
+@derive(wire.Json)
+pub struct ProviderCatalogResult {
+    pub event: ProviderCatalogEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderCatalogEvent {
+    @wire.Json(name: "type", always: "provider_catalog") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub all: Vec<CatalogProvider>,
+    pub default: Map<str, str>,
+    pub connected: Vec<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct CatalogProvider {
+    pub id: ProviderId,
+    pub name: str,
+    pub models: Vec<CatalogModel>,
+    pub default_model: str,
+    @wire.Json(optional) pub state: Option<CatalogProviderState>,
+    @wire.Json(optional) pub message: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct CatalogModel {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(optional) pub model: Option<str>,
+    pub display_name: str,
+    @wire.Json(optional) pub description: Option<str>,
+    pub knowledge_cutoff: str,
+    pub supports_image_input: bool,
+    @wire.Json(optional) pub reasoning: Option<ModelReasoning>,
+    @wire.Json(optional) pub runtime_options: Option<Map<str, std.json.Value>>,
+    @wire.Json(optional) pub runtime_overrides: Option<Map<str, std.json.Value>>,
+    @wire.Json(optional) pub enabled: Option<bool>,
+}
+
+@derive(wire.Json)
+pub struct ModelReasoning {
+    pub default_effort: CatalogEffort,
+    @wire.Json(min_items: 1) pub available_efforts: Vec<CatalogEffort>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum CatalogEffort {
+    @wire.Json(name: "none") Nothing,
+    Dynamic,
+    Minimal,
+    Light,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum CatalogProviderState { Ready, Empty, Unreachable }
+
+/// `cowork/provider/authMethods/read`
+@derive(wire.Json)
+pub struct ProviderAuthMethodsReadResult {
+    pub event: ProviderAuthMethodsEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderAuthMethodsEvent {
+    @wire.Json(name: "type", always: "provider_auth_methods") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub methods: Map<str, Vec<AuthMethod>>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AuthMethod {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(name: "type") pub kind: AuthMethodType,
+    pub label: str,
+    @wire.Json(optional) pub oauth_mode: Option<OauthMode>,
+    @wire.Json(optional) pub fields: Option<Vec<AuthField>>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum AuthMethodType { Api, Oauth }
+
+@derive(wire.Json)
+pub struct AuthField {
+    @wire.Json(non_empty) pub id: str,
+    pub label: str,
+    pub kind: AuthFieldKind,
+    @wire.Json(optional) pub required: Option<bool>,
+    @wire.Json(optional) pub secret: Option<bool>,
+    @wire.Json(optional) pub placeholder: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum AuthFieldKind { Text, Password }
+
+/// `cowork/provider/status/refresh`
+@derive(wire.Json)
+pub struct ProviderStatusRefreshResult {
+    pub event: ProviderStatusEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderStatusEvent {
+    @wire.Json(name: "type", always: "provider_status") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub providers: Vec<ProviderStatus>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderStatus {
+    pub provider: ProviderId,
+    pub authorized: bool,
+    pub verified: bool,
+    pub mode: ProviderStatusMode,
+    pub account: Option<ProviderAccount>,
+    pub message: str,
+    pub checked_at: str,
+    @wire.Json(optional) pub method_id: Option<str>,
+    @wire.Json(optional) pub saved_api_key_masks: Option<Map<str, str>>,
+    @wire.Json(optional) pub saved_field_masks: Option<Map<str, str>>,
+    @wire.Json(optional) pub usage: Option<ProviderUsage>,
+    @wire.Json(optional) pub token_recoverable: Option<bool>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum ProviderStatusMode { Missing, Error, ApiKey, Oauth, OauthPending, Local, Credentials }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderAccount {
+    @wire.Json(optional) pub email: Option<str>,
+    @wire.Json(optional) pub name: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderUsage {
+    @wire.Json(optional) pub account_id: Option<str>,
+    @wire.Json(optional) pub email: Option<str>,
+    @wire.Json(optional) pub plan_type: Option<str>,
+    pub rate_limits: Vec<RateLimit>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct RateLimit {
+    @wire.Json(optional) pub limit_id: Option<str>,
+    @wire.Json(optional) pub limit_name: Option<str>,
+    @wire.Json(optional) pub allowed: Option<bool>,
+    @wire.Json(optional) pub limit_reached: Option<bool>,
+    @wire.Json(optional) pub primary_window: Option<Option<PrimaryWindow>>,
+    @wire.Json(optional) pub secondary_window: Option<Option<PrimaryWindow>>,
+    @wire.Json(optional) pub credits: Option<Option<ProviderCredits>>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PrimaryWindow {
+    pub used_percent: f64,
+    pub window_seconds: f64,
+    @wire.Json(optional) pub reset_after_seconds: Option<f64>,
+    @wire.Json(optional) pub reset_at: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderCredits {
+    pub has_credits: bool,
+    pub unlimited: bool,
+    @wire.Json(optional) pub balance: Option<str>,
+}
+
+/// `cowork/provider/codexAppServer/status`, `cowork/provider/codexAppServer/update`
+@derive(wire.Json)
+pub struct StatusResult {
+    pub status: CodexStatus,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct CodexStatus {
+    pub available: bool,
+    pub source: CodexStatusSource,
+    @wire.Json(optional) pub command: Option<str>,
+    @wire.Json(optional) pub args: Option<Vec<str>>,
+    @wire.Json(optional) pub version: Option<str>,
+    @wire.Json(optional) pub pinned_version: Option<str>,
+    @wire.Json(optional) pub pin_matches_current: Option<bool>,
+    @wire.Json(optional) pub managed_path: Option<str>,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum CodexStatusSource { Override, System, Managed, Missing }
+
+/// `cowork/provider/lmstudio/local/status`
+@derive(wire.Json)
+pub struct ProviderLmstudioLocalStatusResult {
+    pub status: LmstudioStatus,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct LmstudioStatus {
+    pub installed: bool,
+    pub running: bool,
+    @wire.Json(non_empty) pub base_url: str,
+    pub can_auto_start: bool,
+    @wire.Json(optional) pub cli_path: Option<str>,
+    @wire.Json(optional) pub message: Option<str>,
+    pub checked_at: str,
+}
+
+/// `cowork/provider/lmstudio/local/start`
+@derive(wire.Json)
+pub struct ProviderLmstudioLocalStartResult {
+    pub status: ProviderLmstudioLocalStartStatus,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderLmstudioLocalStartStatus {
+    pub ok: bool,
+    pub installed: bool,
+    pub running: bool,
+    @wire.Json(non_empty) pub base_url: str,
+    @wire.Json(optional) pub message: Option<str>,
+}
+
+/// `cowork/provider/auth/authorize`
+@derive(wire.Json)
+pub struct ProviderAuthorizeResult {
+    pub event: ProviderAuthorizeEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type", case: "snake", open)
+pub enum ProviderAuthorizeEvent {
+    ProviderAuthChallenge {
+        @wire.Json(optional, non_empty) session_id: Option<str>,
+        provider: ProviderId,
+        @wire.Json(non_empty) method_id: str,
+        challenge: ProviderAuthChallenge,
+    },
+    ProviderAuthResult(ProviderAuthResultEvent),
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderAuthChallenge {
+    pub method: OauthMode,
+    pub instructions: str,
+    @wire.Json(optional) pub url: Option<str>,
+    @wire.Json(optional) pub command: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ProviderAuthResultEvent {
+    @wire.Json(name: "type", always: "provider_auth_result") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub method_id: str,
+    pub ok: bool,
+    @wire.Json(optional) pub mode: Option<ProviderAuthResultMode>,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum ProviderAuthResultMode { ApiKey, Oauth, OauthPending, Credentials }
+
+/// `cowork/provider/auth/logout` and 4 more.
+@derive(wire.Json)
+pub struct ProviderAuthResult {
+    pub event: ProviderAuthResultEvent,
+}
+
+/// `cowork/provider/capabilities/check`
+@derive(wire.Json)
+pub struct ProviderCapabilitiesCheckResult {
+    @wire.Json(non_empty) pub provider: str,
+    @wire.Json(non_empty) pub model: str,
+    pub strategy: ToolCallingStrategy,
+    pub capabilities: ModelCapabilities,
+}
+
+@derive(wire.Json)
+pub struct ModelCapabilities {
+    pub provider: str,
+    pub model_id: str,
+    @wire.Json(optional) pub endpoint_host: Option<str>,
+    @wire.Json(optional) pub native_tool_search: Option<NativeToolSearch>,
+    @wire.Json(optional) pub native_programmatic_tool_calling: Option<NativeProgrammaticToolCalling>,
+    pub source: ModelCapabilitiesSource,
+    @wire.Json(optional) pub checked_at_ms: Option<u64>,
+    @wire.Json(optional) pub detail: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum NativeToolSearch { OpenAiResponses, OpenRouterResponses, AnthropicBm25, AnthropicRegex }
+
+@derive(Copy, Eq, wire.Json)
+pub enum NativeProgrammaticToolCalling { OpenAiResponses, AnthropicCodeExecution20260120, CodexCodeMode }
+
+@derive(Copy, Eq, wire.Json)
+pub enum ModelCapabilitiesSource { StaticClassifier, EndpointCheck, RuntimeFallback }
+
+/// `cowork/provider/runtime/status`, `cowork/provider/runtime/update`
+@derive(wire.Json)
+pub struct ProviderStatusResult {
+    pub provider: ProviderId,
+    pub status: CodexStatus,
+}

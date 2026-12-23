@@ -1532,7 +1532,7 @@ All JSON-RPC messages are validated before dispatch:
 
 Validation failures produce JSON-RPC error responses.
 
-JSON-RPC notifications and method results can also be validated client-side with the JSON Schema at `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (also exported by `cowork-server __export-jsonrpc-schema`). If a received notification fails validation, clients should ignore/drop that notification rather than treating it as a protocol-level fatal error. Clients may optionally surface diagnostics without changing runtime behavior.
+JSON-RPC notifications and method results can also be validated client-side with the JSON Schema at `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (generated from the types in `blood/protocol/`, also exported by `cowork-server __export-jsonrpc-schema`). If a received notification fails validation, clients should ignore/drop that notification rather than treating it as a protocol-level fatal error. Clients may optionally surface diagnostics without changing runtime behavior.
 
 ## Shared Types
 

@@ -1,0 +1,830 @@
+/// Threads, turns and what they are made of.
+namespace protocol
+
+/// `thread/start`
+@derive(wire.Json)
+pub struct ThreadStartParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional, non_empty) pub client_thread_id: Option<str>,
+    @wire.Json(optional, non_empty) pub provider: Option<str>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional, non_empty) pub creation_key: Option<str>,
+}
+
+/// `thread/resume`
+@derive(wire.Json)
+pub struct ThreadResumeParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional) pub after_seq: Option<u64>,
+}
+
+/// `thread/list`
+@derive(wire.Json)
+pub struct ThreadListParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional, min: 1) pub limit: Option<u64>,
+    @wire.Json(optional) pub offset: Option<u64>,
+    @wire.Json(optional, non_empty) pub project_id: Option<str>,
+}
+
+/// `thread/read`
+@derive(wire.Json)
+pub struct ThreadReadParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional) pub include_turns: Option<bool>,
+}
+
+/// `thread/hydrate`
+@derive(wire.Json)
+pub struct ThreadHydrateParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional) pub after_seq: Option<u64>,
+    @wire.Json(optional) pub include_turns: Option<bool>,
+}
+
+/// `turn/start`
+@derive(wire.Json)
+pub struct TurnStartParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional, non_empty) pub client_message_id: Option<str>,
+    pub input: TurnStartInputs,
+    @wire.Json(optional, max_items: 32) pub references: Option<Vec<TurnReference>>,
+    @wire.Json(optional) pub retry: Option<RetryOptions>,
+    @wire.Json(optional) pub tools: Option<TurnTools>,
+}
+
+@derive(wire.Json)
+@wire.Json(untagged)
+pub enum TurnStartInputs {
+    Text(str),
+    List(Vec<TurnInput>),
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum TurnInput {
+    Text(TextPart),
+    InputText(InputTextPart),
+    File(FilePart),
+    UploadedFile(UploadedFile),
+    @wire.Json(name: "input_text")
+    InputText2 { text: str },
+    Mention { @wire.Json(non_empty) path: str },
+}
+
+@derive(wire.Json)
+pub struct TextPart {
+    @wire.Json(name: "type", always: "text") pub kind: () = (),
+    pub text: str,
+}
+
+@derive(wire.Json)
+pub struct InputTextPart {
+    @wire.Json(name: "type", always: "inputText") pub kind: () = (),
+    pub text: str,
+}
+
+@derive(wire.Json)
+@wire.Json(untagged)
+pub enum FilePart {
+    FileContent(FileContent),
+    FilePath(FilePath),
+}
+
+@derive(wire.Json)
+pub struct FileContent {
+    @wire.Json(name: "type", always: "file") pub kind: () = (),
+    @wire.Json(non_empty) pub filename: str,
+    @wire.Json(non_empty, max: 34952536) pub content_base64: str,
+    @wire.Json(non_empty) pub mime_type: str,
+}
+
+@derive(wire.Json)
+pub struct FilePath {
+    @wire.Json(name: "type", always: "file") pub kind: () = (),
+    @wire.Json(non_empty) pub path: str,
+}
+
+@derive(wire.Json)
+pub struct UploadedFile {
+    @wire.Json(name: "type", always: "uploadedFile") pub kind: () = (),
+    @wire.Json(non_empty) pub filename: str,
+    @wire.Json(non_empty) pub path: str,
+    @wire.Json(non_empty) pub mime_type: str,
+}
+
+@derive(wire.Json)
+pub struct TurnReference {
+    pub kind: TurnReferenceKind,
+    @wire.Json(non_empty) pub name: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum TurnReferenceKind { Skill, Plugin }
+
+@derive(wire.Json)
+pub struct RetryOptions {
+    @wire.Json(non_empty, min_items: 1, max_items: 16) pub tool_item_ids: Vec<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum TurnTools { @wire.Json(name: "none") Nothing }
+
+/// `turn/steer`
+@derive(wire.Json)
+pub struct TurnSteerParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional, non_empty) pub turn_id: Option<str>,
+    @wire.Json(optional, non_empty) pub client_message_id: Option<str>,
+    pub input: TurnSteerInputs,
+    @wire.Json(optional, max_items: 32) pub references: Option<Vec<TurnReference>>,
+}
+
+@derive(wire.Json)
+@wire.Json(untagged)
+pub enum TurnSteerInputs {
+    Text(str),
+    List(Vec<SteerInput>),
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum SteerInput {
+    Text(TextPart),
+    InputText(InputTextPart),
+    File(FileContent),
+    UploadedFile(UploadedFile),
+}
+
+/// `turn/interrupt`
+@derive(wire.Json)
+pub struct TurnInterruptParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional, non_empty) pub turn_id: Option<str>,
+    @wire.Json(optional) pub include_subagents: Option<bool>,
+}
+
+/// `thread/fork`
+@derive(wire.Json)
+pub struct ThreadForkParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional) pub environment: Option<ForkEnvironment>,
+    @wire.Json(optional, non_empty) pub title: Option<str>,
+    @wire.Json(optional, non_empty) pub prompt: Option<str>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional, non_empty) pub thinking: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum ForkEnvironment {
+    Local,
+    Worktree {
+        @wire.Json(optional, non_empty) ref: Option<str>,
+        @wire.Json(optional, non_empty) branch_name: Option<str>,
+        @wire.Json(optional) starting_state: Option<StartingState>,
+    },
+}
+
+@derive(wire.Json)
+pub struct StartingState {
+    @wire.Json(optional, non_empty) pub ref: Option<str>,
+    @wire.Json(optional, non_empty) pub branch_name: Option<str>,
+}
+
+/// `thread/pinned/set`
+@derive(wire.Json)
+pub struct ThreadPinnedSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    pub pinned: bool,
+}
+
+/// `thread/archived/set`
+@derive(wire.Json)
+pub struct ThreadArchivedSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    pub archived: bool,
+}
+
+/// `thread/project/set`
+@derive(wire.Json)
+pub struct ThreadProjectSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub project_id: str,
+}
+
+/// `thread/unread/set`
+@derive(wire.Json)
+pub struct ThreadUnreadSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    pub unread: bool,
+}
+
+/// `thread/section/set`
+@derive(wire.Json)
+pub struct ThreadSectionSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub section_id: Option<str>,
+}
+
+/// `thread/section/upsert`
+@derive(wire.Json)
+pub struct ThreadSectionUpsertParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub project_id: str,
+    @wire.Json(non_empty) pub section_id: str,
+    pub name: str,
+    @wire.Json(optional) pub position: Option<u64>,
+}
+
+/// `thread/section/delete`
+@derive(wire.Json)
+pub struct ThreadSectionDeleteParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub project_id: str,
+    @wire.Json(non_empty) pub section_id: str,
+}
+
+/// `thread/start` and 5 more.
+@derive(wire.Json)
+pub struct ThreadResult {
+    pub thread: Thread,
+}
+
+@derive(wire.Json)
+pub struct Thread {
+    @wire.Json(non_empty) pub id: str,
+    pub title: str,
+    pub preview: str,
+    pub model_provider: str,
+    pub model: str,
+    pub cwd: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub message_count: u64,
+    pub last_event_seq: u64,
+    @wire.Json(optional) pub has_pending_ask: Option<bool>,
+    @wire.Json(optional) pub has_pending_approval: Option<bool>,
+    pub status: ThreadStatus,
+    @wire.Json(optional) pub pinned: Option<bool>,
+    @wire.Json(optional) pub pinned_at: Option<Option<str>>,
+    @wire.Json(optional) pub archived: Option<bool>,
+    @wire.Json(optional) pub archived_at: Option<Option<str>>,
+    @wire.Json(optional, non_empty) pub project_id: Option<Option<str>>,
+    @wire.Json(optional, non_empty) pub section_id: Option<Option<str>>,
+    pub unread: bool,
+}
+
+@derive(wire.Json)
+pub struct ThreadStatus {
+    @wire.Json(name: "type") pub kind: str,
+}
+
+/// `thread/resume`
+@derive(wire.Json)
+pub struct ThreadResumeResult {
+    pub thread: Thread,
+    @wire.Json(optional) pub replay_health: Option<ReplayHealth>,
+}
+
+@derive(Copy, wire.Json)
+pub struct ReplayHealth {
+    pub trusted: bool,
+    pub snapshot_required: bool,
+    pub reason: ReplayHealthReason,
+    pub tail_seq: u64,
+    pub failed_write_count: u64,
+    pub dropped_event_count: u64,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum ReplayHealthReason { Ok, JournalWriteFailed, AfterSeqBeyondTail }
+
+/// `thread/list`
+@derive(wire.Json)
+pub struct ThreadListResult {
+    pub threads: Vec<Thread>,
+    pub total: u64,
+    @wire.Json(non_empty) pub project_id: Option<str>,
+    pub sections: Vec<ThreadSection>,
+}
+
+@derive(wire.Json)
+pub struct ThreadSection {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub project_id: str,
+    pub name: str,
+    pub position: u64,
+}
+
+/// `thread/read`, `thread/hydrate`
+@derive(wire.Json)
+pub struct ThreadReadResult {
+    pub thread: HistoryThread,
+    pub cowork_snapshot: Option<CoworkSnapshot>,
+    @wire.Json(optional) pub journal_tail_seq: Option<u64>,
+    @wire.Json(optional) pub replay_health: Option<ReplayHealth>,
+}
+
+@derive(wire.Json)
+pub struct HistoryThread {
+    @wire.Json(non_empty) pub id: str,
+    pub title: str,
+    pub preview: str,
+    pub model_provider: str,
+    pub model: str,
+    pub cwd: str,
+    pub created_at: str,
+    pub updated_at: str,
+    pub message_count: u64,
+    pub last_event_seq: u64,
+    @wire.Json(optional) pub has_pending_ask: Option<bool>,
+    @wire.Json(optional) pub has_pending_approval: Option<bool>,
+    pub status: ThreadStatus,
+    @wire.Json(optional) pub pinned: Option<bool>,
+    @wire.Json(optional) pub pinned_at: Option<Option<str>>,
+    @wire.Json(optional) pub archived: Option<bool>,
+    @wire.Json(optional) pub archived_at: Option<Option<str>>,
+    @wire.Json(optional) pub turns: Option<Vec<Turn>>,
+    @wire.Json(optional, non_empty) pub project_id: Option<Option<str>>,
+    @wire.Json(optional, non_empty) pub section_id: Option<Option<str>>,
+    pub unread: bool,
+}
+
+@derive(wire.Json)
+pub struct Turn {
+    @wire.Json(non_empty) pub id: str,
+    pub status: str,
+    pub items: Vec<TurnItem>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum TurnItem {
+    UserMessage {
+        @wire.Json(non_empty) id: str,
+        content: Vec<TextPart>,
+        @wire.Json(optional, non_empty) client_message_id: Option<str>,
+        @wire.Json(optional, non_empty) steer_request_id: Option<str>,
+        @wire.Json(optional) annotations: Option<Vec<Map<str, std.json.Value>>>,
+    },
+    AgentMessage {
+        @wire.Json(non_empty) id: str,
+        text: str,
+        @wire.Json(optional) annotations: Option<Vec<Map<str, std.json.Value>>>,
+    },
+    Reasoning { @wire.Json(non_empty) id: str, mode: TurnItemReasoningMode, text: str },
+    ToolCall {
+        @wire.Json(non_empty) id: str,
+        tool_name: str,
+        state: ToolCallState,
+        @wire.Json(optional) args: Option<std.json.Value>,
+        @wire.Json(optional) result: Option<std.json.Value>,
+        @wire.Json(optional, non_empty) retry_of: Option<str>,
+        @wire.Json(optional) input_digest: Option<InputDigest>,
+        @wire.Json(optional) approval: Option<ToolCallApproval>,
+    },
+    System { @wire.Json(non_empty) id: str, line: str },
+    Log { @wire.Json(non_empty) id: str, line: str },
+    Todos { @wire.Json(non_empty) id: str, todos: Vec<Todo> },
+    Error {
+        @wire.Json(non_empty) id: str,
+        message: str,
+        code: TurnItemErrorCode,
+        source: TurnItemErrorSource,
+        @wire.Json(optional) data: Option<TaskLockData>,
+        @wire.Json(optional, non_empty) client_message_id: Option<str>,
+        @wire.Json(optional, non_empty) steer_request_id: Option<str>,
+    },
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum TurnItemReasoningMode { Reasoning, Summary }
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum ToolCallState {
+    InputStreaming,
+    InputAvailable,
+    ApprovalRequested,
+    OutputAvailable,
+    OutputError,
+    OutputDenied,
+}
+
+@derive(wire.Json)
+pub struct InputDigest {
+    @wire.Json(always: "sha256") pub algorithm: () = (),
+    @wire.Json(format: .Sha256) pub value: str,
+    pub canonical_bytes: u64,
+}
+
+@derive(wire.Json)
+pub struct ToolCallApproval {
+    @wire.Json(non_empty) pub approval_id: str,
+    @wire.Json(optional) pub reason: Option<std.json.Value>,
+    @wire.Json(optional) pub tool_call: Option<std.json.Value>,
+}
+
+@derive(wire.Json)
+pub struct Todo {
+    pub content: str,
+    pub status: TodoStatus,
+    pub active_form: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum TodoStatus { Pending, InProgress, Completed }
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum TurnItemErrorCode {
+    InvalidJson,
+    InvalidPayload,
+    MissingType,
+    UnknownType,
+    UnknownSession,
+    Busy,
+    TaskLocked,
+    ValidationFailed,
+    PermissionDenied,
+    ProviderError,
+    BackupError,
+    ObservabilityError,
+    InternalError,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum TurnItemErrorSource { Protocol, Session, Tool, Provider, Backup, Observability, Permissions }
+
+@derive(wire.Json)
+@wire.Json(tag: "lockKind", case: "snake")
+pub enum TaskLockData {
+    TerminalTaskThread {
+        @wire.Json(always: "task_locked") category: () = (),
+        @wire.Json(always: "session") source: () = (),
+        task_id: str,
+        task_status: TerminalTaskThreadTaskStatus,
+    },
+    ActiveSourceChat {
+        @wire.Json(always: "task_locked") category: () = (),
+        @wire.Json(always: "session") source: () = (),
+        task_id: str,
+        task_status: ActiveSourceChatTaskStatus,
+        task_title: str,
+    },
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum TerminalTaskThreadTaskStatus { Completed, Cancelled, Failed }
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum ActiveSourceChatTaskStatus {
+    Draft,
+    Planning,
+    Working,
+    Blocked,
+    AwaitingReview,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+@derive(wire.Json)
+pub struct CoworkSnapshot {
+    @wire.Json(non_empty) pub session_id: str,
+    pub title: str,
+    pub title_source: TitleSource,
+    pub title_model: Option<str>,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub model: str,
+    pub session_kind: SessionKind,
+    @wire.Json(non_empty) pub parent_session_id: Option<str>,
+    pub role: Option<AgentRole>,
+    pub mode: Option<AgentMode>,
+    pub depth: Option<u64>,
+    pub nickname: Option<str>,
+    pub task_type: Option<AgentTaskType>,
+    @wire.Json(non_empty) pub target_paths: Option<Vec<str>>,
+    pub profile: Option<ThreadProfile>,
+    pub requested_model: Option<str>,
+    pub effective_model: Option<str>,
+    pub requested_reasoning_effort: Option<ReasoningEffort>,
+    pub effective_reasoning_effort: Option<ReasoningEffort>,
+    pub execution_state: Option<AgentExecution>,
+    pub last_message_preview: Option<str>,
+    @wire.Json(format: .DateTime) pub created_at: str,
+    @wire.Json(format: .DateTime) pub updated_at: str,
+    pub message_count: u64,
+    pub last_event_seq: u64,
+    pub feed: Vec<FeedItem>,
+    pub agents: Vec<AgentSnapshot>,
+    pub workflow_runs: Vec<WorkflowRun>,
+    pub todos: Vec<Todo>,
+    pub session_usage: Option<SessionUsage>,
+    pub last_turn_usage: Option<LastTurnUsage>,
+    pub has_pending_ask: bool,
+    pub has_pending_approval: bool,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum TitleSource { Default, Model, Heuristic, Manual }
+
+@derive(Copy, Eq, wire.Json)
+pub enum SessionKind { Root, Agent }
+
+@derive(wire.Json)
+pub struct ThreadProfile {
+    @wire.Json(non_empty, max: 80, format: .Slug) pub id: str,
+    @wire.Json(non_empty) pub ref: str,
+    pub scope: ProfileScope,
+    @wire.Json(non_empty) pub display_name: str,
+    pub description: str,
+    pub base_role: AgentRole,
+    pub prompt: str,
+    @wire.Json(non_empty) pub allowed_built_in_tools: Vec<str>,
+    @wire.Json(non_empty) pub allowed_mcp_servers: Vec<str>,
+    @wire.Json(non_empty) pub skill_names: Vec<str>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub default_task_type: Option<AgentTaskType>,
+    @wire.Json(optional) pub default_context_mode: Option<AgentContextMode>,
+    @wire.Json(format: .DateTime) pub resolved_at: str,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "kind")
+pub enum FeedItem {
+    Message {
+        @wire.Json(non_empty) id: str,
+        role: MessageRole,
+        @wire.Json(format: .DateTime) ts: str,
+        text: str,
+        @wire.Json(optional) annotations: Option<Vec<Map<str, std.json.Value>>>,
+    },
+    Reasoning {
+        @wire.Json(non_empty) id: str,
+        mode: TurnItemReasoningMode,
+        @wire.Json(format: .DateTime) ts: str,
+        text: str,
+    },
+    Tool {
+        @wire.Json(non_empty) id: str,
+        @wire.Json(format: .DateTime) ts: str,
+        name: str,
+        state: ToolCallState,
+        @wire.Json(optional) args: Option<std.json.Value>,
+        @wire.Json(optional) result: Option<std.json.Value>,
+        @wire.Json(optional, non_empty) retry_of: Option<str>,
+        @wire.Json(optional) input_digest: Option<InputDigest>,
+        @wire.Json(optional, format: .DateTime) completed_at: Option<str>,
+        @wire.Json(optional) approval: Option<FeedApproval>,
+    },
+    Todos {
+        @wire.Json(non_empty) id: str,
+        @wire.Json(format: .DateTime) ts: str,
+        todos: Vec<Todo>,
+    },
+    Log { @wire.Json(non_empty) id: str, @wire.Json(format: .DateTime) ts: str, line: str },
+    Error {
+        @wire.Json(non_empty) id: str,
+        @wire.Json(format: .DateTime) ts: str,
+        message: str,
+        code: TurnItemErrorCode,
+        source: TurnItemErrorSource,
+        @wire.Json(optional) data: Option<TaskLockData>,
+    },
+    System { @wire.Json(non_empty) id: str, @wire.Json(format: .DateTime) ts: str, line: str },
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum MessageRole { User, Assistant }
+
+@derive(wire.Json)
+pub struct FeedApproval {
+    @wire.Json(non_empty) pub approval_id: str,
+    @wire.Json(optional) pub reason: Option<FeedApprovalReason>,
+    @wire.Json(optional) pub tool_call: Option<std.json.Value>,
+}
+
+@derive(wire.Json)
+@wire.Json(untagged)
+pub enum FeedApprovalReason {
+    Known(KnownReason),
+    Other(std.json.Value),
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum KnownReason {
+    SafeAutoApproved,
+    MatchesDangerousPattern,
+    ContainsShellControlOperator,
+    RequiresManualReview,
+    FileReadCommandRequiresReview,
+    OutsideAllowedScope,
+    SandboxDeniedEscalation,
+}
+
+@derive(wire.Json)
+pub struct WorkflowRun {
+    @wire.Json(non_empty) pub run_id: str,
+    pub name: str,
+    pub phases: Vec<str>,
+    pub current_phase: Option<str>,
+    pub agents: Vec<WorkflowRunAgent>,
+    pub logs: Vec<str>,
+    pub spent_usd: f64,
+    @wire.Json(optional, max: 4000) pub error: Option<str>,
+    @wire.Json(optional) pub outcome: Option<WorkflowRunOutcome>,
+}
+
+@derive(wire.Json)
+pub struct WorkflowRunAgent {
+    pub index: u64,
+    pub label: str,
+    pub phase: Option<str>,
+    pub state: WorkflowRunAgentState,
+    pub agent_id: Option<str>,
+    pub usd_cost: Option<f64>,
+    @wire.Json(optional, max: 4000) pub error: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum WorkflowRunAgentState { Queued, Running, Completed, Errored, Cached }
+
+@derive(Copy, Eq, wire.Json)
+pub enum WorkflowRunOutcome { Completed, Errored, Cancelled }
+
+@derive(wire.Json)
+pub struct LastTurnUsage {
+    @wire.Json(non_empty) pub turn_id: str,
+    pub usage: TurnUsage,
+}
+
+/// `thread/unsubscribe`
+@derive(Copy, wire.Json)
+pub struct ThreadUnsubscribeResult {
+    pub status: ThreadUnsubscribeStatus,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ThreadUnsubscribeStatus { Unsubscribed, NotSubscribed, NotLoaded }
+
+@derive(wire.Json)
+pub struct TurnReplayedTurn {
+    pub id: Option<str>,
+    @wire.Json(non_empty) pub thread_id: str,
+    pub status: str,
+    pub items: Vec<std.json.Value>,
+}
+
+/// `turn/steer`
+@derive(wire.Json)
+pub struct TurnSteerResult {
+    @wire.Json(non_empty) pub turn_id: str,
+    @wire.Json(non_empty) pub steer_request_id: str,
+    @wire.Json(optional) pub replayed: Option<bool>,
+}
+
+/// `turn/interrupt`
+@derive(Copy, wire.Json)
+pub struct TurnInterruptResult {
+    @wire.Json(optional) pub interrupted: Option<bool>,
+}
+
+/// `thread/fork`
+@derive(wire.Json)
+pub struct ThreadForkResult {
+    @wire.Json(non_empty) pub source_thread_id: str,
+    pub thread: Thread,
+    @wire.Json(always_json: "true") pub forked: () = (),
+    pub queued: bool,
+    pub environment: ForkedEnvironment,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum ForkedEnvironment {
+    Local { @wire.Json(non_empty) cwd: str },
+    Worktree {
+        @wire.Json(non_empty) cwd: str,
+        @wire.Json(non_empty) branch_name: str,
+        @wire.Json(non_empty) base_ref: str,
+        @wire.Json(non_empty) base_commit: str,
+    },
+}
+
+/// `thread/project/set`
+@derive(wire.Json)
+pub struct ThreadProjectSetResult {
+    pub thread: Thread,
+    @wire.Json(non_empty) pub previous_project_id: Option<str>,
+}
+
+/// `thread/section/upsert`
+@derive(wire.Json)
+pub struct ThreadSectionUpsertResult {
+    pub section: ThreadSection,
+}
+
+/// `thread/section/delete`
+@derive(wire.Json)
+pub struct ThreadSectionDeleteResult {
+    @wire.Json(non_empty) pub section_id: str,
+    pub deleted: bool,
+}
+
+/// `turn/started`
+@derive(wire.Json)
+pub struct TurnStartedNotice {
+    @wire.Json(non_empty) pub thread_id: str,
+    pub turn: Turn,
+}
+
+/// `item/started`, `item/completed`
+@derive(wire.Json)
+pub struct ItemStartedNotice {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub turn_id: Option<str>,
+    pub item: TurnItem,
+}
+
+/// `item/reasoning/delta`
+@derive(wire.Json)
+pub struct ItemReasoningDeltaNotice {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub turn_id: str,
+    @wire.Json(non_empty) pub item_id: str,
+    pub mode: TurnItemReasoningMode,
+    pub delta: str,
+}
+
+/// `item/agentMessage/delta`
+@derive(wire.Json)
+pub struct ItemAgentMessageDeltaNotice {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub turn_id: str,
+    @wire.Json(non_empty) pub item_id: str,
+    pub delta: str,
+}
+
+/// `turn/completed`
+@derive(wire.Json)
+pub struct TurnCompletedNotice {
+    @wire.Json(non_empty) pub thread_id: str,
+    pub turn: TurnCompletedTurn,
+}
+
+@derive(wire.Json)
+pub struct TurnCompletedTurn {
+    @wire.Json(non_empty) pub id: str,
+    pub status: str,
+}
+
+/// `serverRequest/resolved`
+@derive(wire.Json)
+pub struct ServerRequestResolvedNotice {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub request_id: str,
+    @wire.Json(optional) pub response: Option<ServerRequestResponse>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "kind")
+pub enum ServerRequestResponse {
+    Ask { answer: str },
+    Approval { approved: bool },
+}
+
+/// `item/tool/requestUserInput`
+@derive(wire.Json)
+pub struct ItemToolRequestUserInputAsk {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional, non_empty) pub turn_id: Option<Option<str>>,
+    @wire.Json(non_empty) pub request_id: str,
+    @wire.Json(non_empty) pub item_id: str,
+    pub question: str,
+    @wire.Json(optional) pub options: Option<Vec<str>>,
+}
+
+/// `item/commandExecution/requestApproval`
+@derive(wire.Json)
+pub struct ItemCommandExecutionRequestApprovalAsk {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional, non_empty) pub turn_id: Option<Option<str>>,
+    @wire.Json(non_empty) pub request_id: str,
+    @wire.Json(non_empty) pub item_id: str,
+    @wire.Json(optional) pub title: Option<str>,
+    pub command: str,
+    pub dangerous: bool,
+    pub reason: str,
+    @wire.Json(optional) pub detail: Option<str>,
+    @wire.Json(optional) pub category: Option<ApprovalCategory>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ApprovalCategory { Filesystem, Network }

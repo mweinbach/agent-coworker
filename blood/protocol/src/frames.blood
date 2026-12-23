@@ -1,0 +1,168 @@
+/// The frames that carry the protocol: JSON-RPC 2.0 without its `jsonrpc` key.
+///
+/// [[read]] takes a frame from a client and [[Request.of]] its params. The four writers take typed
+/// messages, so the server can't send one that breaks the schema.
+namespace protocol
+
+/// Pairs an answer with its request.
+@derive(Eq, Hash, wire.Json)
+@wire.Json(untagged)
+pub enum FrameId { Text(str), Number(i64) }
+
+/// Why a request failed.
+@derive(Eq, wire.Json)
+pub struct Fault {
+    /// One of `protocol.error_codes` when the server sends it.
+    @wire.Json(min: -2147483648, max: 2147483647) pub code: i64,
+    pub message: str,
+    @wire.Json(optional) pub data: Option<std.json.Value>,
+}
+
+pub fn Fault.new(code: i32, message: str) -> Fault {
+    Fault { code: code.to_i64(), message: message.clone(), data: .None }
+}
+
+/// A frame from a client.
+pub enum Incoming {
+    Request { id: FrameId, method: str, params: Option<std.json.Value> },
+    Notification { method: str, params: Option<std.json.Value> },
+    /// The client's answer to an [[Ask]].
+    Answer { id: FrameId, answer: Result<std.json.Value, Fault> },
+}
+
+/// A frame that isn't one. Send [[refuse]] with both fields. `id` is there when the frame had a good one.
+pub struct BadFrame {
+    pub id: Option<FrameId>,
+    pub fault: Fault,
+}
+
+@derive(wire.Json)
+priv struct RequestFrame { id: FrameId, @wire.Json(non_empty) method: str, @wire.Json(optional) params: Option<std.json.Value> }
+
+@derive(wire.Json)
+priv struct NotificationFrame { @wire.Json(non_empty) method: str, @wire.Json(optional) params: Option<std.json.Value> }
+
+@derive(wire.Json)
+priv struct ResultFrame { id: FrameId, result: std.json.Value }
+
+@derive(wire.Json)
+priv struct ErrorFrame { id: FrameId, error: Fault }
+
+/// Reads one frame. Batches, unknown keys and an answer with both a result and an error are refused.
+pub fn read(raw: [u8]) -> Incoming fails { BadFrame } {
+    let frame = try { std.json.Value.parse_bytes(raw)? } catch {
+        std.json.Bad { .. } => fail BadFrame { id: .None, fault: Fault.new(protocol.error_codes.PARSE_ERROR, "Invalid JSON") }
+    }
+    if !frame.is_object() { fail BadFrame { id: .None, fault: Fault.new(protocol.error_codes.INVALID_REQUEST, "Expected object") } }
+    try { frame_of(frame)? } catch {
+        e => fail BadFrame {
+            id: good_id(frame),
+            fault: Fault {
+                code: protocol.error_codes.INVALID_REQUEST.to_i64(),
+                message: "Invalid JSON-RPC-lite envelope",
+                data: .Some(where_and_what(e)),
+            },
+        }
+    }
+}
+
+priv fn frame_of(frame: std.json.Value) -> Incoming fails { wire.Invalid } {
+    if frame.get_view("method") is .Some(_) {
+        if frame.get_view("id") is .Some(_) {
+            let RequestFrame { id, method, params } = wire.decode<RequestFrame>(frame)?
+            return Incoming.Request { id, method, params }
+        }
+        let NotificationFrame { method, params } = wire.decode<NotificationFrame>(frame)?
+        return Incoming.Notification { method, params }
+    }
+    if frame.get_view("error") is .Some(_) {
+        let ErrorFrame { id, error } = wire.decode<ErrorFrame>(frame)?
+        return Incoming.Answer { id, answer: .Err(error) }
+    }
+    let ResultFrame { id, result } = wire.decode<ResultFrame>(frame)?
+    Incoming.Answer { id, answer: .Ok(result) }
+}
+
+priv fn good_id(frame: std.json.Value) -> Option<FrameId> {
+    let .Some(id) = frame.get_view("id") else { return .None }
+    try { .Some(wire.decode<FrameId>(id)?) } catch { wire.Invalid { .. } => .None }
+}
+
+priv fn where_and_what(e: wire.Invalid) -> std.json.Value {
+    let o = std.json.object()
+    o.push("path", std.json.Value.Str { value: e.path.clone() })
+    o.push("expected", std.json.Value.Str { value: e.expected.clone() })
+    o.finish()
+}
+
+/// The request for `method`. Missing params are the same as `{}`.
+pub fn Request.of(method: str, params: Option<std.json.Value>) -> Request fails { Fault } {
+    let body = params.clone() ?? std.json.object().finish()
+    let found = try { Request.decode(method, body)? } catch {
+        e => fail Fault {
+            code: protocol.error_codes.INVALID_PARAMS.to_i64(),
+            message: "Invalid $method params: ${e.message()}",
+            data: .Some(where_and_what(e)),
+        }
+    }
+    let .Some(request) = found else { fail Fault.new(protocol.error_codes.METHOD_NOT_FOUND, "Unknown method: $method") }
+    request
+}
+
+/// The frame that answers request `id`.
+pub fn answer(id: FrameId, reply: Reply) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    FrameId.encode(id, mut w)
+    w.key("result")
+    Reply.encode(reply, mut w)
+    w.end_object()
+    w.finish()
+}
+
+/// The frame that turns request `id` down. `id` is `null` when the request had none to read.
+pub fn refuse(id: Option<FrameId>, fault: Fault) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    if id is .Some(known) { FrameId.encode(known, mut w) } else { w.null() }
+    w.key("error")
+    Fault.encode(fault, mut w)
+    w.end_object()
+    w.finish()
+}
+
+/// The frame for a notification.
+pub fn announce(notice: Notice) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("method")
+    w.str(notice.method())
+    w.key("params")
+    Notice.encode(notice, mut w)
+    w.end_object()
+    w.finish()
+}
+
+/// The frame that asks the client something. The client answers with the same `id`.
+pub fn request(id: FrameId, ask: Ask) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    FrameId.encode(id, mut w)
+    w.key("method")
+    w.str(ask.method())
+    w.key("params")
+    Ask.encode(ask, mut w)
+    w.end_object()
+    w.finish()
+}
+
+/// Whether a slow client can do without this. The item's `item/completed` repeats all its text.
+pub fn Notice.can_drop(notice: Notice) -> bool {
+    match notice {
+        Notice.ItemAgentMessageDelta(_) | Notice.ItemReasoningDelta(_) => true
+        _ => false
+    }
+}

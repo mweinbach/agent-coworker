@@ -1,0 +1,444 @@
+/// Skills: catalog, installs and improvement jobs.
+namespace protocol
+
+/// `cowork/skills/read` and 4 more.
+@derive(wire.Json)
+pub struct CwdSkillNameParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub skill_name: str,
+}
+
+/// `cowork/skills/installation/read` and 5 more.
+@derive(wire.Json)
+pub struct CwdInstallationIdParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub installation_id: str,
+}
+
+/// `cowork/skills/install/preview`
+@derive(wire.Json)
+pub struct SkillsInstallPreviewParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub source_input: str,
+    pub target_scope: SkillInstallScope,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum SkillInstallScope { Project, Global }
+
+/// `cowork/skills/install`
+@derive(wire.Json)
+pub struct SkillsInstallParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub source_input: str,
+    pub target_scope: SkillInstallScope,
+    @wire.Json(optional, non_empty) pub selected_skill_names: Option<Vec<str>>,
+    @wire.Json(default_json: "true") pub overwrite: bool,
+}
+
+/// `cowork/skills/installation/copy`
+@derive(wire.Json)
+pub struct SkillsInstallationCopyParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub installation_id: str,
+    pub target_scope: SkillInstallScope,
+}
+
+/// `cowork/skills/improvement/run`
+@derive(wire.Json)
+pub struct SkillsImprovementRunParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional, non_empty) pub skill_name: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillInterface {
+    @wire.Json(optional) pub display_name: Option<str>,
+    @wire.Json(optional) pub short_description: Option<str>,
+    @wire.Json(optional) pub icon_small: Option<str>,
+    @wire.Json(optional) pub icon_large: Option<str>,
+    @wire.Json(optional) pub default_prompt: Option<str>,
+    @wire.Json(optional) pub agents: Option<Vec<str>>,
+}
+
+@derive(wire.Json)
+pub struct InstallDiagnostic {
+    pub code: str,
+    pub severity: InstallDiagnosticSeverity,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum InstallDiagnosticSeverity { Info, Warning, Error }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillsListEvent {
+    @wire.Json(name: "type", always: "skills_list") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub skills: Vec<SkillSummary>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillSummary {
+    @wire.Json(non_empty) pub name: str,
+    pub path: str,
+    pub source: SkillScope,
+    pub enabled: bool,
+    pub triggers: Vec<str>,
+    pub description: str,
+    @wire.Json(name: "interface", optional) pub interface_value: Option<SkillInterface>,
+    @wire.Json(optional) pub plugin: Option<SkillPlugin>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum SkillScope { Project, User, Global, BuiltIn }
+
+@derive(wire.Json)
+pub struct SkillPlugin {
+    @wire.Json(non_empty) pub plugin_id: str,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub display_name: str,
+    pub scope: InstallScope,
+    pub discovery_kind: DiscoveryKind,
+    pub root_dir: str,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillsCatalogEvent {
+    @wire.Json(name: "type", always: "skills_catalog") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub catalog: SkillsCatalog,
+    @wire.Json(optional) pub available_skills_partial: Option<bool>,
+    pub mutation_blocked: bool,
+    @wire.Json(optional) pub cleared_mutation_pending_keys: Option<Vec<str>>,
+    @wire.Json(optional) pub mutation_blocked_reason: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct SkillsCatalog {
+    pub scopes: Vec<CatalogScope>,
+    pub effective_skills: Vec<SkillInstallation>,
+    pub installations: Vec<SkillInstallation>,
+    pub available_skills: Vec<AvailableSkill>,
+}
+
+@derive(wire.Json)
+pub struct CatalogScope {
+    pub scope: SkillScope,
+    pub skills_dir: str,
+    @wire.Json(optional) pub disabled_skills_dir: Option<str>,
+    pub writable: bool,
+    pub readable: bool,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillInstallation {
+    @wire.Json(non_empty) pub installation_id: str,
+    @wire.Json(non_empty) pub name: str,
+    pub description: str,
+    pub scope: SkillScope,
+    pub enabled: bool,
+    pub writable: bool,
+    pub managed: bool,
+    pub effective: bool,
+    pub state: SkillInstallationState,
+    pub root_dir: str,
+    pub skill_path: Option<str>,
+    @wire.Json(optional) pub manifest_path: Option<str>,
+    pub path: str,
+    pub triggers: Vec<str>,
+    pub description_source: DescriptionSource,
+    @wire.Json(name: "interface", optional) pub interface_value: Option<SkillInterface>,
+    pub diagnostics: Vec<InstallDiagnostic>,
+    @wire.Json(optional) pub origin: Option<SkillOrigin>,
+    @wire.Json(optional) pub manifest: Option<SkillManifest>,
+    @wire.Json(optional) pub shadowed_by_installation_id: Option<str>,
+    @wire.Json(optional) pub shadowed_by_scope: Option<SkillScope>,
+    @wire.Json(optional) pub installed_at: Option<str>,
+    @wire.Json(optional) pub updated_at: Option<str>,
+    @wire.Json(optional) pub file_modified_at: Option<str>,
+    @wire.Json(optional) pub plugin: Option<SkillPlugin>,
+    @wire.Json(optional, format: .Sha256Uri) pub installed_source_hash: Option<str>,
+    @wire.Json(optional, format: .Sha256Uri) pub latest_source_hash: Option<str>,
+    @wire.Json(optional) pub update_available: Option<bool>,
+    @wire.Json(optional) pub update_check_reason: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum SkillInstallationState { Effective, Shadowed, Disabled, Invalid }
+
+@derive(Copy, Eq, wire.Json)
+pub enum DescriptionSource { Frontmatter, Directory, Unknown }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillOrigin {
+    pub kind: SkillOriginKind,
+    @wire.Json(optional) pub url: Option<str>,
+    @wire.Json(optional) pub repo: Option<str>,
+    @wire.Json(optional) pub ref: Option<str>,
+    @wire.Json(optional) pub subdir: Option<str>,
+    @wire.Json(optional) pub source_path: Option<str>,
+    @wire.Json(optional) pub source_hash: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum SkillOriginKind { Github, @wire.Json(name: "skills.sh") SkillsSh, Local, Manual, Bootstrap, Unknown }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillManifest {
+    @wire.Json(always_json: "1") pub version: () = (),
+    @wire.Json(non_empty) pub installation_id: str,
+    pub installed_at: str,
+    pub updated_at: str,
+    @wire.Json(optional) pub origin: Option<SkillOrigin>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AvailableSkill {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub display_name: str,
+    pub description: str,
+    pub category: str,
+    @wire.Json(always: "user") pub scope: () = (),
+    @wire.Json(always: "marketplace") pub discovery_kind: () = (),
+    @wire.Json(always_json: "false") pub installed: () = (),
+    @wire.Json(always_json: "false") pub enabled: () = (),
+    @wire.Json(name: "interface", optional) pub interface_value: Option<SkillInterface>,
+    pub marketplace: PluginMarketplace,
+    pub install_source: str,
+    pub warnings: Vec<str>,
+}
+
+/// `cowork/skills/list` and 3 more.
+@derive(wire.Json)
+pub struct SkillsListResult {
+    pub event: SkillsListEvent,
+}
+
+/// `cowork/skills/read`
+@derive(wire.Json)
+pub struct SkillsReadResult {
+    pub event: SkillContentEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillContentEvent {
+    @wire.Json(name: "type", always: "skill_content") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub skill: SkillSummary,
+    pub content: str,
+}
+
+/// `cowork/skills/installation/read`
+@derive(wire.Json)
+pub struct SkillsInstallationReadResult {
+    pub event: SkillInstallationEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillInstallationEvent {
+    @wire.Json(name: "type", always: "skill_installation") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub installation: Option<SkillInstallation>,
+    @wire.Json(optional) pub content: Option<Option<str>>,
+}
+
+/// `cowork/skills/install/preview`
+@derive(wire.Json)
+pub struct SkillsInstallPreviewResult {
+    pub event: SkillInstallPreviewEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillInstallPreviewEvent {
+    @wire.Json(name: "type", always: "skill_install_preview") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub preview: SkillInstallPreview,
+    @wire.Json(optional) pub from_user_preview_request: Option<bool>,
+}
+
+@derive(wire.Json)
+pub struct SkillInstallPreview {
+    pub source: SkillInstallPreviewSource,
+    pub target_scope: SkillInstallScope,
+    pub candidates: Vec<SkillInstallPreviewCandidate>,
+    pub warnings: Vec<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillInstallPreviewSource {
+    pub kind: SkillInstallPreviewSourceKind,
+    pub raw: str,
+    pub display_source: str,
+    @wire.Json(optional) pub url: Option<str>,
+    @wire.Json(optional) pub repo: Option<str>,
+    @wire.Json(optional) pub ref: Option<str>,
+    @wire.Json(optional) pub subdir: Option<str>,
+    @wire.Json(optional) pub ref_path: Option<str>,
+    @wire.Json(optional) pub local_path: Option<str>,
+    @wire.Json(optional) pub requested_skill_name: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum SkillInstallPreviewSourceKind {
+    @wire.Json(name: "skills.sh") SkillsSh,
+    GithubRepo,
+    GithubTree,
+    GithubBlob,
+    GithubRaw,
+    GithubShorthand,
+    LocalPath,
+}
+
+@derive(wire.Json)
+pub struct SkillInstallPreviewCandidate {
+    @wire.Json(non_empty) pub name: str,
+    pub description: str,
+    pub relative_root_path: str,
+    @wire.Json(optional) pub conflicts_with_installation_id: Option<str>,
+    @wire.Json(optional) pub conflicts_with_scope: Option<SkillScope>,
+    pub would_be_effective: bool,
+    pub shadowed_installation_ids: Vec<str>,
+    pub diagnostics: Vec<InstallDiagnostic>,
+}
+
+/// `cowork/skills/installation/checkUpdate`
+@derive(wire.Json)
+pub struct SkillsInstallationCheckUpdateResult {
+    pub event: SkillInstallationUpdateCheckEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillInstallationUpdateCheckEvent {
+    @wire.Json(name: "type", always: "skill_installation_update_check") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub result: SkillInstallationUpdateCheckResult,
+}
+
+@derive(wire.Json)
+pub struct SkillInstallationUpdateCheckResult {
+    @wire.Json(non_empty) pub installation_id: str,
+    pub can_update: bool,
+    @wire.Json(optional) pub reason: Option<str>,
+    @wire.Json(optional) pub preview: Option<SkillInstallPreview>,
+    @wire.Json(optional, format: .Sha256Uri) pub installed_source_hash: Option<str>,
+    @wire.Json(optional, format: .Sha256Uri) pub latest_source_hash: Option<str>,
+}
+
+/// `cowork/skills/improvement/status`, `cowork/skills/improvement/run`, `cowork/skills/improvement/restore`
+@derive(wire.Json)
+pub struct SkillImprovementStatusResult {
+    pub event: SkillImprovementStatusEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillImprovementStatusEvent {
+    @wire.Json(name: "type", always: "skill_improvement_status") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub enabled: bool,
+    @wire.Json(optional) pub model: Option<str>,
+    pub scope: SettingScope,
+    pub excluded_skills: Vec<str>,
+    pub busy: bool,
+    pub block_reason: Option<str>,
+    pub pending_jobs: Vec<PendingJob>,
+    pub run_history: Vec<RunHistory>,
+    pub backups: Vec<SkillBackup>,
+    pub skills: Vec<SkillImprovement>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PendingJob {
+    pub key: str,
+    pub skill_name: str,
+    pub run_at: str,
+    pub last_usage_at: str,
+    pub usage_count: u64,
+    @wire.Json(optional) pub status: Option<PendingJobStatus>,
+    pub sources: Vec<PendingJobSource>,
+    pub kinds: Vec<PendingJobKind>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum PendingJobStatus { Pending, Running }
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum PendingJobSource { SkillTool, AtMention }
+
+@derive(Copy, Eq, wire.Json)
+pub enum PendingJobKind { Tool, Reference }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct RunHistory {
+    pub id: str,
+    pub skill_name: str,
+    pub status: RunHistoryStatus,
+    pub started_at: str,
+    pub finished_at: str,
+    pub message: str,
+    pub usage_count: u64,
+    @wire.Json(optional) pub error: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum RunHistoryStatus { Completed, Failed, Skipped }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillBackup {
+    pub key: str,
+    pub skill_name: str,
+    pub source_root_dir: str,
+    pub backup_root_dir: str,
+    pub created_at: str,
+    pub restore_mode: RestoreMode,
+    @wire.Json(optional) pub shadow_root_dir: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum RestoreMode { CopyBack, DeleteShadow }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SkillImprovement {
+    pub skill_name: str,
+    pub installation_id: str,
+    pub scope: SkillScope,
+    pub enabled: bool,
+    pub effective: bool,
+    pub eligible: bool,
+    pub included: bool,
+    pub excluded: bool,
+    pub writable: bool,
+    pub source_kind: SkillSourceKind,
+    @wire.Json(optional) pub reason: Option<str>,
+    pub root_dir: str,
+    pub skill_path: str,
+    pub has_backup: bool,
+    @wire.Json(optional) pub plugin_name: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum SkillSourceKind { User, Marketplace, Plugin, BuiltIn, Invalid }

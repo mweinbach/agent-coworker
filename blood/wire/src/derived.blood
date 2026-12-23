@@ -1,0 +1,193 @@
+/// What `@derive(wire.Json)` writes calls to. Not for calling by hand.
+namespace wire
+
+/// The schema of an object, one field at a time.
+pub struct Shape {
+    priv open: bool,
+    priv properties: std.json.ObjectBuilder,
+    priv required: Vec<std.json.Value>,
+}
+
+pub fn shape(open: bool) -> Shape {
+    Shape { open, properties: std.json.object(), required: [] }
+}
+
+/// `default` is JSON text, or empty.
+pub fn field(move s: Shape, name: str, move schema: std.json.Value, required: bool, default: str) -> Shape {
+    if required { s.required.push(text(name)) }
+    if default == "" {
+        put(mut s.properties, name, schema)
+        return s
+    }
+    let o = std.json.object()
+    put(mut o, "default", literal(default))
+    if schema is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { o.push(keys[i], values[i]) }
+    }
+    put(mut s.properties, name, o.finish())
+    s
+}
+
+pub fn finish(move s: Shape) -> std.json.Value {
+    let o = std.json.object()
+    put(mut o, "type", text("object"))
+    put(mut o, "properties", std.json.Value.Object { keys: s.properties.keys, values: s.properties.values })
+    if s.required.len() > 0 { put(mut o, "required", list(s.required)) }
+    put(mut o, "additionalProperties", if s.open { std.json.object().finish() } else { std.json.Value.Bool { value: false } })
+    o.finish()
+}
+
+pub fn choice(words: Vec<str>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", text("string"))
+    o.push("enum", list([text(word) for word in words]))
+    o.finish()
+}
+
+pub fn union(options: Vec<std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    o.push("anyOf", list(options))
+    o.finish()
+}
+
+/// The schema of a field that always holds `always`.
+pub fn constant(always: str) -> std.json.Value {
+    let value = literal(always)
+    let o = std.json.object()
+    o.push("type", text(match value {
+        std.json.Value.Str { .. } => "string"
+        std.json.Value.Bool { .. } => "boolean"
+        _ => "number"
+    }))
+    o.push("const", value)
+    o.finish()
+}
+
+priv fn list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items { out.push(item.clone()) }
+    std.json.Value.List { items: out }
+}
+
+/// [[std.json.ObjectBuilder.push]] without its copy, which adds up when schemas nest.
+priv fn put(mut o: std.json.ObjectBuilder, name: str, move value: std.json.Value) {
+    o.keys.push(name.clone())
+    o.values.push(value)
+}
+
+/// JSON text from an attribute. The deriver has already refused text that doesn't parse.
+priv fn literal(json: str) -> std.json.Value {
+    std.json.Value.parse(json) catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// Fails unless `v` is an object. With `open` false it may hold only the keys in `known`.
+pub fn check_keys(v: std.json.Value, open: bool, known: Vec<str>) fails { Invalid } {
+    let std.json.Value.Object { keys, .. } = v else { fail Invalid { expected: "an object" } }
+    if open { return }
+    for i in 0..keys.len() {
+        if !known.contains(keys[i]) { fail Invalid { path: ".${keys[i]}", expected: "left out" } }
+    }
+}
+
+pub fn required<T: Json>(v: std.json.Value, name: str, rules: Rules) -> T fails { Invalid } {
+    let .Some(inner) = v.get_view(name) else { fail Invalid { path: ".$name", expected: "present" } }
+    at_step(".$name", inner, rules)?
+}
+
+pub fn optional<T: Json>(v: std.json.Value, name: str, rules: Rules) -> Option<T> fails { Invalid } {
+    let .Some(inner) = v.get_view(name) else { return .None }
+    .Some(at_step(".$name", inner, rules)?)
+}
+
+pub fn defaulted<T: Json>(v: std.json.Value, name: str, rules: Rules, default: str) -> T fails { Invalid } {
+    let .Some(inner) = v.get_view(name) else { return at_step(".$name", literal(default), rules)? }
+    at_step(".$name", inner, rules)?
+}
+
+/// Checks a field that always holds `always`. It may be missing only when `may_miss`.
+pub fn always(v: std.json.Value, name: str, always: str, may_miss: bool) fails { Invalid } {
+    let .Some(inner) = v.get_view(name) else {
+        if may_miss { return }
+        fail Invalid { path: ".$name", expected: always.clone() }
+    }
+    if !same_scalar(inner, literal(always)) { fail Invalid { path: ".$name", expected: always.clone() } }
+}
+
+/// `1` and `1.0` are the same number.
+priv fn same_scalar(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_f64() is .Some(x) { if b.as_f64() is .Some(y) { return x == y } }
+    a == b
+}
+
+/// The keys of `v` that aren't in `known`, with their values.
+pub fn rest_of(v: std.json.Value, known: Vec<str>) -> Map<str, std.json.Value> {
+    let out = Map.new<str, std.json.Value>()
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if !known.contains(keys[i]) { out.insert(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    out
+}
+
+/// Which of `words` the string `v` is.
+pub fn word_of(v: std.json.Value, words: Vec<str>) -> u64 fails { Invalid } {
+    if v.as_str() is .Some(word) {
+        for i in 0..words.len() { if words[i] == word { return i } }
+    }
+    fail Invalid { expected: "one of ${std.text.join(words, ", ")}" }
+}
+
+/// Which of `tags`, each written as JSON, the object `v` has under `key`.
+pub fn tag_of(v: std.json.Value, key: str, tags: Vec<str>) -> u64 fails { Invalid } {
+    if !v.is_object() { fail Invalid { expected: "an object" } }
+    if v.get_view(key) is .Some(tag) {
+        let json = tag.encode()
+        for i in 0..tags.len() { if tags[i] == json { return i } }
+    }
+    fail Invalid { path: ".$key", expected: "one of ${std.text.join(tags, ", ")}" }
+}
+
+/// One try at an untagged enum's payload.
+pub fn attempt<T: Json>(v: std.json.Value, rules: Rules) -> Option<T> {
+    try { .Some(T.decode(v, rules)?) } catch { Invalid { .. } => .None }
+}
+
+/// Why an untagged enum's payload didn't decode.
+pub fn explain<T: Json>(v: std.json.Value, rules: Rules) -> Invalid {
+    try { let _ = T.decode(v, rules)?; Invalid { expected: "" } } catch { e => e }
+}
+
+/// The error of the payload that got furthest into the value, since that's the one the sender most
+/// likely meant. When none got past the root, says so.
+pub fn furthest(errors: Vec<Invalid>) -> Invalid {
+    let best: u64 = 0
+    for i in 1..errors.len() { if errors[i].path.len() > errors[best].path.len() { best = i } }
+    if errors[best].path != "" { return errors[best].clone() }
+    Invalid { expected: std.text.join([e.expected.clone() for e in errors], " or ") }
+}
+
+pub fn open_object(mut w: std.json.Writer) { w.begin_object() }
+
+pub fn close_object(mut w: std.json.Writer) { w.end_object() }
+
+pub fn put_key(mut w: std.json.Writer, name: str) { w.key(name) }
+
+pub fn put_optional<T: Json>(mut w: std.json.Writer, name: str, x: Option<T>) {
+    if x is .Some(inner) {
+        w.key(name)
+        T.encode(inner, mut w)
+    }
+}
+
+pub fn put_rest(mut w: std.json.Writer, rest: Map<str, std.json.Value>) {
+    rest.for_each { key, value =>
+        w.key(key)
+        w.value<std.json.Value>(value)
+    }
+}
+
+pub fn put_text(mut w: std.json.Writer, s: str) { w.str(s) }
+
+/// Writes JSON text from an attribute.
+pub fn put_literal(mut w: std.json.Writer, json: str) { w.value<std.json.Value>(literal(json)) }

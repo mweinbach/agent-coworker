@@ -20,12 +20,39 @@ blood lint
 blood test
 ```
 
+CI runs the same three on macOS and Linux.
+
 `.blood/` is the compiler's local store. Git ignores it.
 
 ## Packages
 
 | Folder | Package | Ported from | State |
 | --- | --- | --- | --- |
-| `protocol/` | `cowork.protocol` | `crates/cowork-protocol` | Error codes only |
+| `wire/` | `wire` | New. Does the job of serde and schemars | Done |
+| `protocol/` | `protocol` | `crates/cowork-protocol` | Types, schema, envelope and turns. [What's left](../docs/blood-port.md#2-protocol) |
+| `protocol_schema/` | `protocol_schema` | New | Done |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
+
+## Change the protocol
+
+The types in `protocol/src/` are the source of `crates/cowork-protocol/src/ws_jsonrpc_schema.json`. The Rust server, the doc checks and the TypeScript code generator all read that file, so change the types and regenerate it. From `blood/`:
+
+```sh
+blood build protocol_schema.main -o /tmp/protocol-schema --dev
+/tmp/protocol-schema ../crates/cowork-protocol/src/ws_jsonrpc_schema.json
+```
+
+Add `--check` before the file name to see if it's out of date without changing it. CI does this.
+
+A method is one line in an enum in `protocol/src/methods.blood`, and its params are a struct:
+
+```blood
+@wire.Methods(name: "thread/read") ThreadRead(ThreadReadParams),
+```
+
+`wire/src/json.blood` lists every attribute a field can have, such as `optional`, `non_empty` and `max_items`. They end up both in the schema and in the check the server runs.
+
+The `task/*` methods are the exception. Task mode is deprecated, so they have no Blood types and the generator copies them from the old file unchanged.
+
+If you change the protocol, also bump `WEBSOCKET_PROTOCOL_VERSION` in `protocol/src/versions.blood` and in `crates/cowork-protocol/src/lib.rs`.

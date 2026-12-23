@@ -1,0 +1,452 @@
+/// The deriver behind `@derive(wire.Json)`. It writes calls to `derived.blood` and little else, so
+/// the code each type adds stays small.
+namespace wire
+
+/// What a field or a variant says about itself, read once.
+priv struct Said {
+    name: str,
+    optional: bool,
+    /// JSON text, or empty.
+    default: str,
+    /// JSON text, or empty.
+    always: str,
+    rules: std.meta.Expr,
+}
+
+/// An object as the wire sees it: a struct, or one variant of a tagged enum.
+priv struct Record {
+    open: bool,
+    tag: str,
+    tag_json: str,
+    fields: Vec<std.meta.Field>,
+}
+
+@budget(max_steps: 40000000)
+pub fn derive_json(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let attrs = std.meta.def_attrs(s, s.target)
+    let open = std.meta.attr_bool(attrs, "open")?
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { fields, linear: false } => {
+            let r = Record { open, tag: "", tag_json: "", fields }
+            let schema = record_schema(mut b, s, r)?
+            let made = record_values(mut b, s, r)?
+            let value = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: made })
+            let decode = record_decode(mut b, s, r, value)?
+            let x = std.meta.param(mut b, 0)
+            let held: Vec<std.meta.Expr> = [std.meta.field_expr(mut b, x, f.name) for f in r.fields]
+            let encode = record_encode(mut b, s, r, held)?
+            emit(b, schema, decode, encode)
+        }
+        std.meta.DefShape.Enum { variants, linear: false } => {
+            if variants.len() == 0 { fail refused("", "an enum needs a variant") }
+            let tag = std.meta.attr_str(attrs, "tag", "")?
+            let between = case_byte(std.meta.attr_str(attrs, "case", "")?)?
+            if std.meta.attr_bool(attrs, "untagged")? { return untagged(mut b, s, variants)? }
+            if tag != "" { return tagged(mut b, s, variants, tag, between, open)? }
+            words(mut b, s, variants, between)?
+        }
+        _ => fail refused("", "wire.Json is for structs and enums")
+    }
+}
+
+priv fn emit(b: std.meta.Builder, schema: std.meta.Expr, decode: std.meta.Expr, encode: std.meta.Expr) -> std.meta.DerivePlan {
+    let overflow = std.meta.OverflowMode.Default
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "schema", overflow, body: schema },
+        std.meta.ImplFn { name: "decode", overflow, body: decode },
+        std.meta.ImplFn { name: "encode", overflow, body: encode },
+    ])
+}
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+priv fn helper(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } {
+    std.meta.declared_use(s, "wire.".concat(name))?
+}
+
+// Names.
+
+/// The byte between words, or `'A'` for camelCase.
+priv fn case_byte(case: str) -> u8 fails { std.meta.Refused } {
+    match case {
+        "" => 'A'
+        "snake" => '_'
+        "kebab" => '-'
+        _ => fail refused("", "case is \"snake\" or \"kebab\"")
+    }
+}
+
+/// `retry_of` to `retryOf`.
+priv fn camel(snake: str) -> str {
+    let out: Vec<u8> = []
+    let up = false
+    for c in std.bytes.of_str(snake) {
+        if c == '_' { up = true; continue }
+        out.push(if up && 'a' <= c && c <= 'z' { c - 32 } else { c })
+        up = false
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => snake.clone() }
+}
+
+/// `InProgress` to `inProgress`, or to `in_progress` when `between` is `'_'`.
+priv fn word(pascal: str, between: u8) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(pascal) {
+        let upper = 'A' <= c && c <= 'Z'
+        if upper && out.len() > 0 && between != 'A' { out.push(between) }
+        out.push(if upper && (out.len() == 0 || between != 'A') { c + 32 } else { c })
+    }
+    std.text.from_utf8(out) catch { std.Malformed { .. } => pascal.clone() }
+}
+
+priv fn variant_word(v: std.meta.Variant, between: u8) -> str fails { std.meta.Refused } {
+    let name = std.meta.attr_str(v.attrs, "name", "")?
+    if name != "" { name } else { word(v.name, between) }
+}
+
+// Attributes.
+
+priv fn said(mut b: std.meta.Builder, s: std.meta.Schema, f: std.meta.Field) -> Said fails { std.meta.Refused } {
+    let name = std.meta.attr_str(f.attrs, "name", "")?
+    let out = Said {
+        name: if name != "" { name } else { camel(f.name) },
+        optional: std.meta.attr_bool(f.attrs, "optional")?,
+        default: std.meta.attr_str(f.attrs, "default_json", "")?,
+        always: always_of(f)?,
+        rules: rules_of(mut b, s, f.attrs)?,
+    }
+    check_json(f.name, out.default)?
+    check_json(f.name, out.always)?
+    if out.optional && out.default != "" { fail refused(f.name, "a field with a default is never missing, so it can't be optional") }
+    if out.optional && out.always == "" && inner_of(s, f) is .None { fail refused(f.name, "an optional field's type is Option<T>") }
+    out
+}
+
+/// The JSON text a field always holds, or empty.
+priv fn always_of(f: std.meta.Field) -> str fails { std.meta.Refused } {
+    let words = std.meta.attr_str(f.attrs, "always", "")?
+    if words != "" { json_str(words) } else { std.meta.attr_str(f.attrs, "always_json", "")? }
+}
+
+priv fn json_str(s: str) -> str { std.json.Value.Str { value: s.clone() }.encode() }
+
+priv fn check_json(field: str, json: str) fails { std.meta.Refused } {
+    if json == "" { return }
+    try { let _ = std.json.Value.parse(json)?; () } catch {
+        std.json.Bad { .. } => fail refused(field, "`$json` is not JSON")
+    }
+}
+
+priv fn inner_of(s: std.meta.Schema, f: std.meta.Field) -> Option<std.meta.Ty> { std.meta.instance_item(s, f.ty, "std.Option") }
+
+priv fn int_rule(mut b: std.meta.Builder, attrs: Vec<std.meta.AttrArg>, key: str) -> std.meta.Expr fails { std.meta.Refused } {
+    if !std.meta.has_attr(attrs, key)? { return quote { std.Option.None } }
+    some_int(mut b, std.meta.attr_int(attrs, key, 0)?)
+}
+
+priv fn some_int(mut b: std.meta.Builder, value: i64) -> std.meta.Expr {
+    let n = std.meta.push_expr(mut b, std.meta.ExprNode.LitI64 { value })
+    quote { std.Option.Some { value: $n } }
+}
+
+priv fn rules_of(mut b: std.meta.Builder, s: std.meta.Schema, attrs: Vec<std.meta.AttrArg>) -> std.meta.Expr fails { std.meta.Refused } {
+    let min = if std.meta.attr_bool(attrs, "non_empty")? { some_int(mut b, 1) } else { int_rule(mut b, attrs, "min")? }
+    let max = int_rule(mut b, attrs, "max")?
+    let above = int_rule(mut b, attrs, "above")?
+    let min_items = int_rule(mut b, attrs, "min_items")?
+    let max_items = int_rule(mut b, attrs, "max_items")?
+    let unique = std.meta.attr_bool(attrs, "unique")?
+    let named = std.meta.attr_variant(attrs, "format")? ?? "Any"
+    let format = std.meta.enum_unit(mut b, helper(s, "Format")?, named)
+    let rules = helper(s, "rules")?
+    quote { $rules($min, $max, $above, $format, $min_items, $max_items, $unique) }
+}
+
+priv fn text_list(mut b: std.meta.Builder, words: Vec<str>) -> std.meta.Expr {
+    let items: Vec<std.meta.ListItem> = []
+    for w in words {
+        let expr = std.meta.str_lit(mut b, w)
+        items.push(std.meta.ListItem.Value { expr })
+    }
+    std.meta.push_expr(mut b, std.meta.ExprNode.List { items, clause: Option.None })
+}
+
+priv fn expr_list(mut b: std.meta.Builder, exprs: Vec<std.meta.Expr>) -> std.meta.Expr {
+    let items: Vec<std.meta.ListItem> = [std.meta.ListItem.Value { expr } for expr in exprs]
+    std.meta.push_expr(mut b, std.meta.ExprNode.List { items, clause: Option.None })
+}
+
+/// `T.member(args)`, for a type in hand rather than a name.
+priv fn call_on(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty, member: str, args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.trait_call_typed(mut b, s.trait_def, member, [ty], args)
+}
+
+/// `match index { 0 => a, 1 => b, _ => c }`, the last arm taking whatever is left.
+priv fn by_index(mut b: std.meta.Builder, index: std.meta.Expr, bodies: Vec<std.meta.Expr>) -> std.meta.Expr {
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..bodies.len() {
+        let pat = if i + 1 == bodies.len() { std.meta.wild_pat(mut b) } else { std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: i }) }
+        arms.push(std.meta.arm(mut b, pat, bodies[i]))
+    }
+    std.meta.match_expr(mut b, index, arms)
+}
+
+// Objects.
+
+priv fn record_schema(mut b: std.meta.Builder, s: std.meta.Schema, r: Record) -> std.meta.Expr fails { std.meta.Refused } {
+    let (shape, add, finish, constant) = (helper(s, "shape")?, helper(s, "field")?, helper(s, "finish")?, helper(s, "constant")?)
+    let (open, none) = (r.open || has_rest(r)?, "")
+    let out = quote { $shape($open) }
+    if r.tag != "" {
+        let (key, json, yes) = (r.tag.clone(), r.tag_json.clone(), true)
+        out = quote { $add(move $out, $key, move $constant($json), $yes, $none) }
+    }
+    for f in r.fields {
+        if is_rest(f)? { continue }
+        let say = said(mut b, s, f)?
+        let (key, default) = (say.name, say.default)
+        let must = !say.optional && default == ""
+        let schema = if say.always != "" {
+            let json = say.always
+            quote { $constant($json) }
+        } else {
+            let ty = if say.optional { inner_of(s, f) ?? f.ty } else { f.ty }
+            call_on(mut b, s, ty, "schema", [std.meta.read_arg(say.rules)])
+        }
+        out = quote { $add(move $out, $key, move $schema, $must, $default) }
+    }
+    quote { $finish(move $out) }
+}
+
+/// One value per field, each read from the object in parameter 0.
+priv fn record_values(mut b: std.meta.Builder, s: std.meta.Schema, r: Record) -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    let v = std.meta.param(mut b, 0)
+    let out: Vec<std.meta.FieldInit> = []
+    for f in r.fields {
+        if is_rest(f)? {
+            let (rest_of, known) = (helper(s, "rest_of")?, text_list(mut b, keys_of(mut b, s, r)?))
+            out.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $rest_of($v, $known) } })
+            continue
+        }
+        let say = said(mut b, s, f)?
+        let (key, default, rules) = (say.name, say.default, say.rules)
+        let value = if say.always != "" {
+            let (f_always, json, may_miss) = (helper(s, "always")?, say.always, say.optional || default != "")
+            quote { $f_always($v, $key, $json, $may_miss)? }
+        } else if say.optional {
+            let (f_optional, inner) = (helper(s, "optional")?, inner_of(s, f) ?? f.ty)
+            quote { $f_optional::<$inner>($v, $key, $rules)? }
+        } else if default != "" {
+            let f_defaulted = helper(s, "defaulted")?
+            quote { $f_defaulted::<$(f.ty)>($v, $key, $rules, $default)? }
+        } else {
+            let f_required = helper(s, "required")?
+            quote { $f_required::<$(f.ty)>($v, $key, $rules)? }
+        }
+        out.push(std.meta.FieldInit { name: f.name.clone(), value })
+    }
+    out
+}
+
+priv fn record_decode(mut b: std.meta.Builder, s: std.meta.Schema, r: Record, value: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let v = std.meta.param(mut b, 0)
+    let keys = keys_of(mut b, s, r)?
+    let (check, open, known) = (helper(s, "check_keys")?, r.open || has_rest(r)?, text_list(mut b, keys))
+    quote { $check($v, $open, $known)?; $value }
+}
+
+/// The keys `r` names, its tag included.
+priv fn keys_of(mut b: std.meta.Builder, s: std.meta.Schema, r: Record) -> Vec<str> fails { std.meta.Refused } {
+    let keys: Vec<str> = []
+    if r.tag != "" { keys.push(r.tag.clone()) }
+    for f in r.fields {
+        if is_rest(f)? { continue }
+        let key = said(mut b, s, f)?.name
+        if keys.contains(key) { fail refused(f.name, "two fields are named `$key` on the wire") }
+        keys.push(key)
+    }
+    keys
+}
+
+priv fn is_rest(f: std.meta.Field) -> bool fails { std.meta.Refused } { std.meta.attr_bool(f.attrs, "rest")? }
+
+priv fn has_rest(r: Record) -> bool fails { std.meta.Refused } {
+    let count: u64 = 0
+    for f in r.fields { if is_rest(f)? { count += 1 } }
+    if count > 1 { fail refused("", "only one field can be `rest`") }
+    count == 1
+}
+
+/// `held[i]` reads the value of `r.fields[i]`.
+priv fn record_encode(mut b: std.meta.Builder, s: std.meta.Schema, r: Record, held: Vec<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
+    let w = std.meta.param(mut b, 1)
+    let (open_object, close_object, put_key, put_literal) = (helper(s, "open_object")?, helper(s, "close_object")?, helper(s, "put_key")?, helper(s, "put_literal")?)
+    let stmts: Vec<std.meta.Expr> = [quote { $open_object(mut $w) }]
+    if r.tag != "" {
+        let (key, json) = (r.tag.clone(), r.tag_json.clone())
+        stmts.push(quote { $put_key(mut $w, $key) })
+        stmts.push(quote { $put_literal(mut $w, $json) })
+    }
+    for i in 0..r.fields.len() {
+        let f = r.fields[i]
+        if is_rest(f)? {
+            let (put_rest, value) = (helper(s, "put_rest")?, held[i])
+            stmts.push(quote { $put_rest(mut $w, $value) })
+            continue
+        }
+        let say = said(mut b, s, f)?
+        let (key, value) = (say.name, held[i])
+        if say.optional && say.always == "" {
+            let (put_optional, inner) = (helper(s, "put_optional")?, inner_of(s, f) ?? f.ty)
+            stmts.push(quote { $put_optional::<$inner>(mut $w, $key, $value) })
+            continue
+        }
+        stmts.push(quote { $put_key(mut $w, $key) })
+        if say.always != "" {
+            let json = say.always
+            stmts.push(quote { $put_literal(mut $w, $json) })
+        } else {
+            stmts.push(call_on(mut b, s, f.ty, "encode", [std.meta.read_arg(value), std.meta.inout_arg(w)]))
+        }
+    }
+    stmts.push(quote { $close_object(mut $w) })
+    std.meta.block_stmts(mut b, stmts)
+}
+
+// Enums.
+
+/// Refuses two variants with one word, which would never decode as the second.
+priv fn distinct(variants: Vec<std.meta.Variant>, names: Vec<str>) fails { std.meta.Refused } {
+    let seen: Vec<str> = []
+    for i in 0..names.len() {
+        if seen.contains(names[i]) { fail refused(variants[i].name, "another variant is already `${names[i]}` on the wire") }
+        seen.push(names[i].clone())
+    }
+}
+
+/// An enum with no payloads: a string.
+priv fn words(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>, between: u8) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let names: Vec<str> = []
+    let values: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let w = std.meta.param(mut b, 1)
+    let put_text = helper(s, "put_text")?
+    for v in variants {
+        if v.fields.len() > 0 { fail refused(v.name, "an enum with payloads needs `tag` or `untagged`") }
+        let name = variant_word(v, between)?
+        values.push(std.meta.enum_unit(mut b, s.target, v.name))
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "", v.fields)
+        arms.push(std.meta.arm(mut b, pat, quote { $put_text(mut $w, $name) }))
+        names.push(name)
+    }
+    distinct(variants, names)?
+    let (choice, word_of) = (helper(s, "choice")?, helper(s, "word_of")?)
+    let (v, x) = (std.meta.param(mut b, 0), std.meta.param(mut b, 0))
+    let schema_words = text_list(mut b, names)
+    let decode_words = text_list(mut b, names)
+    let decode = by_index(mut b, quote { $word_of($v, $decode_words)? }, values)
+    emit(b, quote { $choice($schema_words) }, decode, std.meta.match_expr(mut b, x, arms))
+}
+
+/// Objects told apart by the value under `tag`.
+priv fn tagged(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>, tag: str, between: u8, open: bool) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let tags: Vec<str> = []
+    let schemas: Vec<std.meta.Expr> = []
+    let values: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    let (v, x, w) = (std.meta.param(mut b, 0), std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    for variant in variants {
+        let json = std.meta.attr_str(variant.attrs, "tag_json", "")?
+        check_json(variant.name, json)?
+        if json == "" { json = json_str(variant_word(variant, between)?) }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, variant.name, "v_", variant.fields)
+        if variant.positional {
+            let payload = only_payload(variant)?
+            let none = rules_of(mut b, s, [])?
+            let held = std.meta.local(mut b, "v_0")
+            schemas.push(call_on(mut b, s, payload.ty, "schema", [std.meta.read_arg(none)]))
+            let read = call_on(mut b, s, payload.ty, "decode", [std.meta.read_arg(v), std.meta.read_arg(none)])
+            values.push(std.meta.positional_variant(mut b, s.target, variant.name, [std.meta.FieldInit { name: "0", value: quote { $read? } }]))
+            let write = call_on(mut b, s, payload.ty, "encode", [std.meta.read_arg(held), std.meta.inout_arg(w)])
+            arms.push(std.meta.arm(mut b, pat, write))
+        } else {
+            let r = Record {
+                open: open || std.meta.attr_bool(variant.attrs, "open")?,
+                tag: tag.clone(),
+                tag_json: json.clone(),
+                fields: variant.fields.clone(),
+            }
+            schemas.push(record_schema(mut b, s, r)?)
+            let made = record_values(mut b, s, r)?
+            let value = if made.len() == 0 {
+                std.meta.enum_unit(mut b, s.target, variant.name)
+            } else {
+                std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: s.target, type_args: [], variant: variant.name.clone(), fields: made })
+            }
+            values.push(record_decode(mut b, s, r, value)?)
+            let held: Vec<std.meta.Expr> = [std.meta.local(mut b, "v_".concat(f.name)) for f in r.fields]
+            arms.push(std.meta.arm(mut b, pat, record_encode(mut b, s, r, held)?))
+        }
+        tags.push(json)
+    }
+    distinct(variants, tags)?
+    let (union, tag_of) = (helper(s, "union")?, helper(s, "tag_of")?)
+    let (options, known) = (expr_list(mut b, schemas), text_list(mut b, tags))
+    let decode = by_index(mut b, quote { $tag_of($v, $tag, $known)? }, values)
+    emit(b, quote { $union($options) }, decode, std.meta.match_expr(mut b, x, arms))
+}
+
+priv fn only_payload(v: std.meta.Variant) -> std.meta.Field fails { std.meta.Refused } {
+    if v.fields.len() != 1 { fail refused(v.name, "expected one payload") }
+    v.fields[0].clone()
+}
+
+/// Payloads told apart by trying each in turn.
+priv fn untagged(mut b: std.meta.Builder, s: std.meta.Schema, variants: Vec<std.meta.Variant>) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let (v, x, w) = (std.meta.param(mut b, 0), std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (attempt, explain, furthest, union) = (helper(s, "attempt")?, helper(s, "explain")?, helper(s, "furthest")?, helper(s, "union")?)
+    let schemas: Vec<std.meta.Expr> = []
+    let reasons: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for variant in variants {
+        let payload = only_payload(variant)?
+        let rules = rules_of(mut b, s, variant.attrs)?
+        schemas.push(call_on(mut b, s, payload.ty, "schema", [std.meta.read_arg(rules)]))
+        reasons.push(quote { $explain::<$(payload.ty)>($v, $rules) })
+        let pat = std.meta.variant_bind_pat(mut b, s.target, variant.name, "v_", variant.fields)
+        let held = std.meta.local(mut b, "v_".concat(payload.name))
+        arms.push(std.meta.arm(mut b, pat, call_on(mut b, s, payload.ty, "encode", [std.meta.read_arg(held), std.meta.inout_arg(w)])))
+    }
+    let why = expr_list(mut b, reasons)
+    let decode = quote { fail $furthest($why) }
+    let i = variants.len()
+    while i > 0 {
+        i -= 1
+        let variant = variants[i]
+        let payload = only_payload(variant)?
+        let rules = rules_of(mut b, s, variant.attrs)?
+        let got = std.meta.local(mut b, "got")
+        let bind = std.meta.bind_pat(mut b, "got")
+        let init = std.meta.FieldInit { name: payload.name.clone(), value: got }
+        let made = if variant.positional {
+            std.meta.positional_variant(mut b, s.target, variant.name, [init])
+        } else {
+            std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: s.target, type_args: [], variant: variant.name.clone(), fields: [init] })
+        }
+        decode = quote {
+            match $attempt::<$(payload.ty)>($v, $rules) {
+                std.Option.Some { value: $bind } => $made,
+                _ => $decode,
+            }
+        }
+    }
+    let options = expr_list(mut b, schemas)
+    emit(b, quote { $union($options) }, decode, std.meta.match_expr(mut b, x, arms))
+}

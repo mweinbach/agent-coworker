@@ -1,0 +1,10 @@
+namespace protocol
+
+/// The version of the methods and their types. Bump it with every change to them, together with
+/// `WEBSOCKET_PROTOCOL_VERSION` in `crates/cowork-protocol/src/lib.rs`.
+pub const WEBSOCKET_PROTOCOL_VERSION: str = "7.53"
+
+/// The version of the frames that carry them.
+pub const JSONRPC_PROTOCOL_VERSION: str = "0.1"
+
+pub const WEBSOCKET_SUBPROTOCOL: str = "cowork.jsonrpc.v1"

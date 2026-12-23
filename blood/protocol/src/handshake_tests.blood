@@ -1,0 +1,25 @@
+namespace protocol
+
+fn greeted(params: str) -> str fails { std.json.Bad } {
+    try {
+        let .Some(Request.Initialize(p)) = Request.decode("initialize", std.json.Value.parse(params)?)? else { return "not initialize" }
+        wire.encode<InitializeParams>(p.trimmed()?)
+    } catch {
+        wire.Invalid { path, expected } => "$path: $expected"
+        _ => ?
+    }
+}
+
+test "initialize takes names without the spaces around them" {
+    let text = r#"{"clientInfo":{"name":"cowork-cli","version":"0.1.0"},"capabilities":{"experimentalApi":true,"toolRetryLineage":true,"optOutNotificationMethods":["item/reasoning/delta"]}}"#
+    assert greeted(text)? == text
+    assert greeted(text.replace("cowork-cli", " cowork-cli "))? == text
+}
+
+test "initialize refuses blank names, unknown keys and wrong types" {
+    assert greeted("{}")? == ".clientInfo: present"
+    assert greeted(r#"{"clientInfo":{"name":"  "}}"#)? == ".clientInfo.name: a non-empty string"
+    assert greeted(r#"{"clientInfo":{"name":"cli"},"unknownField":true}"#)? == ".unknownField: left out"
+    assert greeted(r#"{"clientInfo":{"name":"cli"},"capabilities":{"experimentalApi":"nope"}}"#)? == ".capabilities.experimentalApi: true or false"
+    assert greeted(r#"{"clientInfo":{"name":"cli"},"capabilities":{"optOutNotificationMethods":["a","   "]}}"#)? == ".capabilities.optOutNotificationMethods[1]: a non-empty string"
+}

@@ -1,4 +1,4 @@
-namespace cowork.protocol.error_codes
+namespace protocol.error_codes
 
 test "error codes match the wire contract" {
     assert PARSE_ERROR == -32700i32

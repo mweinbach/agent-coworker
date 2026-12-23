@@ -1,0 +1,10 @@
+namespace protocol
+
+test "the old task methods pass through and nothing else does" {
+    let kept = std.json.Value.parse(r#"{"properties":{"requests":{"properties":{"task/read":{"x":1},"gone":{}}}}}"#)?
+    let requests = schema(kept).get("properties")?.get("requests")?
+    let methods = requests.get("properties")?
+    assert methods.get("task/read")?.encode() == r#"{"x":1}"#
+    assert methods.get_view("gone") is .None
+    assert methods.len() == Request.names().len() + 1
+}

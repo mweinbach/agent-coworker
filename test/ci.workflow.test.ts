@@ -219,6 +219,16 @@ describe("main CI workflow", () => {
     );
   });
 
+  test("checks the Blood port and the schema it generates", () => {
+    const steps = jobs.blood?.steps.map((step) => step.run ?? "") ?? [];
+    expect(steps).toContain("blood check --all-errors");
+    expect(steps).toContain("blood lint");
+    expect(steps).toContain("blood test --all-reaching");
+    expect(steps.join("\n")).toContain(
+      "--check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json",
+    );
+  });
+
   test("runs native shell differential tests with unified workspace features", () => {
     expect(workflow).toContain(
       "run: cargo test --workspace --test native_shell_differential -- --nocapture",

@@ -1,0 +1,109 @@
+namespace protocol
+
+/// How [[read]] takes `raw`, on one line.
+fn seen(raw: str) -> str {
+    let frame = try { read(std.bytes.of_str(raw))? } catch {
+        BadFrame { id, fault } => {
+            let id = if id is .Some(known) { wire.encode<FrameId>(known) } else { "none" }
+            return "bad $id ${fault.code} ${fault.message}"
+        }
+    }
+    match frame {
+        Incoming.Request { id, method, params } => "request ${wire.encode<FrameId>(id)} $method ${shown(params)}"
+        Incoming.Notification { method, params } => "notification $method ${shown(params)}"
+        Incoming.Answer { id, answer: .Ok(result) } => "ok ${wire.encode<FrameId>(id)} ${result.encode()}"
+        Incoming.Answer { id, answer: .Err(fault) } => "error ${wire.encode<FrameId>(id)} ${wire.encode<Fault>(fault)}"
+    }
+}
+
+fn shown(params: Option<std.json.Value>) -> str {
+    let .Some(v) = params else { return "none" }
+    v.encode()
+}
+
+/// Why `method` won't take `params`, or its name when it will.
+fn asked(method: str, params: str) -> str fails { std.json.Bad } {
+    let body: Option<std.json.Value> = if params == "" { .None } else { .Some(std.json.Value.parse(params)?) }
+    try { Request.of(method, body)?.method() } catch { Fault { code, message, .. } => "$code $message" }
+}
+
+test "frames are told apart by their keys" {
+    assert seen(r#"{"id":10,"method":"thread/list","params":{"limit":5}}"#) == r#"request 10 thread/list {"limit":5}"#
+    assert seen(r#"{"id":"a","method":"ping"}"#) == r#"request "a" ping none"#
+    assert seen(r#"{"method":"initialized"}"#) == "notification initialized none"
+    assert seen(r#"{"id":"ask-1","result":null}"#) == r#"ok "ask-1" null"#
+    assert seen(r#"{"id":4,"error":{"code":-1.0,"message":"no"}}"#) == r#"error 4 {"code":-1,"message":"no"}"#
+}
+
+test "text that isn't an object is refused without an id" {
+    assert seen("{not-json") == "bad none -32700 Invalid JSON"
+    for raw in [r#"[{"id":1,"method":"ping"}]"#, "42", r#""hello""#, "null", "true"] { assert seen(raw) == "bad none -32600 Expected object" }
+    let raw: Vec<u8> = [255, 254]
+    let code = try { let _ = read(raw)?; 0 } catch { BadFrame { fault, .. } => fault.code }
+    assert code == -32700
+}
+
+test "a bad envelope keeps its id when the id is good" {
+    let bad = "-32600 Invalid JSON-RPC-lite envelope"
+    assert seen(r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#) == "bad 7 $bad"
+    assert seen(r#"{"method":"initialized","extra":123}"#) == "bad none $bad"
+    assert seen(r#"{"id":"a","method":""}"#) == "bad \"a\" $bad"
+    assert seen(r#"{"id":"a","method":"   "}"#) == "bad \"a\" $bad"
+    assert seen(r#"{"id":"r1"}"#) == "bad \"r1\" $bad"
+    assert seen(r#"{"id":"r1","result":1,"error":{"code":1,"message":""}}"#) == "bad \"r1\" $bad"
+    assert seen(r#"{"id":"r1","error":{"code":1,"message":"","more":1}}"#) == "bad \"r1\" $bad"
+    assert seen(r#"{"id":"r1","error":{"code":3000000000,"message":""}}"#) == "bad \"r1\" $bad"
+    for id in ["1.5", "9007199254740992", "null", "true", "{}"] { assert seen("{\"id\":$id,\"method\":\"ping\"}") == "bad none $bad" }
+}
+
+test "a refused envelope says what was wrong" {
+    let data: Option<std.json.Value> = try { let _ = read(std.bytes.of_str(r#"{"method":"initialized","extra":123}"#))?; Option.None } catch { BadFrame { fault, .. } => fault.data }
+    assert shown(data) == r#"{"path":".extra","expected":"left out"}"#
+}
+
+test "a request's params are checked against its type" {
+    assert asked("ping", "")? == "ping"
+    assert asked("thread/list", "")? == "thread/list"
+    assert asked("cowork/conversationImport/sources/list", "")? == "cowork/conversationImport/sources/list"
+    assert asked("nope", "")? == "-32601 Unknown method: nope"
+    assert asked("thread/read", "")? == "-32602 Invalid thread/read params: threadId must be present"
+    assert asked("thread/read", r#"{"threadId":" "}"#)? == "-32602 Invalid thread/read params: threadId must be a non-empty string"
+    assert asked("thread/list", r#"{"limit":0}"#)? == "-32602 Invalid thread/list params: limit must be a number no less than 1"
+    assert asked("initialized", r#"{"unexpected":1}"#)? == "-32602 Invalid initialized params: unexpected must be left out"
+    assert asked("turn/start", r#"{"threadId":"t","input":[{"type":"text","text":3}]}"#)? == "-32602 Invalid turn/start params: input[0].text must be a string"
+    assert asked("turn/start", r#"{"threadId":"t","input":"hi","tools":"all"}"#)? == "-32602 Invalid turn/start params: tools must be one of none"
+}
+
+test "a file part is a path or the content, and never both" {
+    assert asked("turn/start", r#"{"threadId":"t","input":[{"type":"file","path":"/a"}]}"#)? == "turn/start"
+    assert asked("turn/start", r#"{"threadId":"t","input":[{"type":"file","filename":"a","mimeType":"text/plain","contentBase64":"YQ=="}]}"#)? == "turn/start"
+    assert asked("turn/start", r#"{"threadId":"t","input":[{"type":"file","path":"/a","contentBase64":"YQ=="}]}"#)? != "turn/start"
+}
+
+test "a native spreadsheet edit keeps its arguments" {
+    let text = r#"{"path":"a.xlsx","operations":[{"type":"edit","operation":{"op":"sort","by":["A"],"desc":true}}]}"#
+    let request = try { Request.of("cowork/workspace/spreadsheet/patch", .Some(std.json.Value.parse(text)?))? } catch {
+        Fault { message, .. } => { assert message == ""; return }
+        std.json.Bad { .. } => { assert false; return }
+    }
+    let w = std.json.Writer.new()
+    request.encode(mut w)
+    assert w.finish() == text
+}
+
+test "frames to the client" {
+    let ping = Reply.decode("ping", std.json.object().finish())? ?? { assert false; return }
+    assert answer(FrameId.Number(3), ping) == r#"{"id":3,"result":{}}"#
+    assert refuse(.None, Fault.new(protocol.error_codes.PARSE_ERROR, "Invalid JSON")) == r#"{"id":null,"error":{"code":-32700,"message":"Invalid JSON"}}"#
+    let delta = Notice.ItemAgentMessageDelta(ItemAgentMessageDeltaNotice { thread_id: "t", turn_id: "u", item_id: "i", delta: "hi" })
+    assert announce(delta) == r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"u","itemId":"i","delta":"hi"}}"#
+    assert delta.can_drop()
+    assert !Notice.TurnCompleted(TurnCompletedNotice { thread_id: "t", turn: TurnCompletedTurn { id: "u", status: "completed" } }).can_drop()
+}
+
+test "every request but initialized has a reply" {
+    let asks = Request.names()
+    let replies = Reply.names()
+    for name in asks { assert replies.contains(name) == (name != "initialized") }
+    for name in replies { assert asks.contains(name) }
+}

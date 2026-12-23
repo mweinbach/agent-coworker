@@ -1,0 +1,32 @@
+name: Setup Blood
+description: Install the pinned Blood compiler. To upgrade, change the version and the three checksums, in a pull request of its own.
+
+inputs:
+  host:
+    description: Which release archive to install. One of linux-x86_64, linux-arm64 or macos-arm64.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood
+      shell: bash
+      env:
+        HOST: ${{ inputs.host }}
+        VERSION: 0.0.19
+      run: |
+        set -euo pipefail
+        case "$HOST" in
+          linux-x86_64) sha=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+          linux-arm64) sha=248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90 ;;
+          macos-arm64) sha=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+          *) echo "no Blood archive for $HOST" >&2; exit 1 ;;
+        esac
+        archive="$RUNNER_TEMP/blood.tar.gz"
+        curl -fsSL --retry 3 -o "$archive" \
+          "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$HOST.tar.gz"
+        echo "$sha  $archive" | shasum -a 256 -c -
+        mkdir "$RUNNER_TEMP/blood"
+        tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+        echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/blood/blood" --version

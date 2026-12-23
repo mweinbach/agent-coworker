@@ -1,0 +1,40 @@
+namespace protocol
+
+/// The protocol's JSON Schema: one object per direction, one property per method.
+///
+/// The Rust server reads this schema from `ws_jsonrpc_schema.json`, and still serves the deprecated
+/// `task/*` methods, which have no types here. `kept` is that file as it stands. Its `task/*` entries
+/// pass through unchanged. Drop the parameter when the Rust server goes.
+pub fn schema(kept: std.json.Value) -> std.json.Value {
+    wire.method_table(["requests", "results", "notifications", "serverRequests"], [
+        with_tasks(Request.schema(), kept, "requests"),
+        with_tasks(Reply.schema(), kept, "results"),
+        with_tasks(Notice.schema(), kept, "notifications"),
+        with_tasks(Ask.schema(), kept, "serverRequests"),
+    ])
+}
+
+priv fn with_tasks(table: std.json.Value, kept: std.json.Value, section: str) -> std.json.Value {
+    let names: Vec<str> = []
+    let bodies: Vec<std.json.Value> = []
+    if table.get_view("properties") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            names.push(keys[i].clone())
+            bodies.push(values[i].clone())
+        }
+    }
+    if methods_of(kept, section) is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            if !keys[i].starts_with("task/") { continue }
+            names.push(keys[i].clone())
+            bodies.push(values[i].clone())
+        }
+    }
+    wire.method_table(names, bodies)
+}
+
+priv fn methods_of(schema: std.json.Value, section: str) -> Option<view std.json.Value> {
+    let .Some(sections) = schema.get_view("properties") else { return .None }
+    let .Some(table) = sections.get_view(section) else { return .None }
+    table.get_view("properties")
+}

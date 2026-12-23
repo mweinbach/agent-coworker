@@ -1,0 +1,271 @@
+/// Importing plugins, skills and conversations from other apps.
+namespace protocol
+
+/// `cowork/import/list`
+@derive(wire.Json)
+pub struct ImportListParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub source: ImportListSource,
+    pub kind: ImportListKind,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ImportListSource { Claude, Codex }
+
+@derive(Copy, Eq, wire.Json)
+pub enum ImportListKind { Plugin, Skill }
+
+/// `cowork/import/plugin`
+@derive(wire.Json)
+pub struct ImportPluginParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub source: ImportListSource,
+    @wire.Json(non_empty) pub source_path: str,
+    pub conversion_required: bool,
+    pub target_scope: InstallScope,
+}
+
+/// `cowork/import/skill`
+@derive(wire.Json)
+pub struct ImportSkillParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub source: ImportListSource,
+    @wire.Json(non_empty) pub source_path: str,
+    pub target_scope: InstallScope,
+}
+
+/// `cowork/conversationImport/sources/list`
+@derive(wire.Json)
+pub struct ConversationImportSourcesListParams {
+    @wire.Json(optional) pub sources: Option<Vec<ImportSourceKind>>,
+    @wire.Json(optional) pub include_codex: Option<bool>,
+    @wire.Json(optional) pub include_claude_code: Option<bool>,
+    @wire.Json(optional) pub include_cowork: Option<bool>,
+    @wire.Json(optional, non_empty) pub explicit_paths: Option<Vec<str>>,
+}
+
+@derive(wire.Json)
+pub struct ImportSourceKind {
+    pub source: ConversationSource,
+    @wire.Json(optional, non_empty) pub path: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum ConversationSource { Codex, ClaudeCode, Cowork }
+
+/// `cowork/conversationImport/preview`
+@derive(wire.Json)
+pub struct ConversationImportPreviewParams {
+    @wire.Json(optional) pub sources: Option<Vec<ImportSourceKind>>,
+    @wire.Json(optional) pub include_codex: Option<bool>,
+    @wire.Json(optional) pub include_claude_code: Option<bool>,
+    @wire.Json(optional) pub include_cowork: Option<bool>,
+    @wire.Json(optional, non_empty) pub explicit_paths: Option<Vec<str>>,
+    @wire.Json(optional, min: 1, max: 1000) pub limit: Option<u64>,
+    @wire.Json(optional) pub include_archived: Option<bool>,
+}
+
+/// `cowork/conversationImport/workspaceMappings/validate`
+@derive(wire.Json)
+pub struct WorkspaceMappingsValidateParams {
+    pub mappings: Map<str, WorkspaceMapping>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "kind")
+pub enum WorkspaceMapping {
+    Existing { @wire.Json(non_empty) workspace_id: str },
+    Fallback { @wire.Json(non_empty) workspace_id: str },
+    Create { @wire.Json(non_empty) path: str, @wire.Json(optional, non_empty) name: Option<str> },
+}
+
+/// `cowork/conversationImport/import`
+@derive(wire.Json)
+pub struct ConversationImportParams {
+    @wire.Json(optional) pub sources: Option<Vec<ImportSourceKind>>,
+    @wire.Json(optional) pub include_codex: Option<bool>,
+    @wire.Json(optional) pub include_claude_code: Option<bool>,
+    @wire.Json(optional) pub include_cowork: Option<bool>,
+    @wire.Json(optional, non_empty) pub explicit_paths: Option<Vec<str>>,
+    @wire.Json(min_items: 1) pub selected: Vec<SelectedConversation>,
+    @wire.Json(optional) pub mappings: Option<Map<str, WorkspaceMapping>>,
+    @wire.Json(optional) pub provider: Option<ProviderId>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional) pub default_provider: Option<ProviderId>,
+    @wire.Json(optional, non_empty) pub default_model: Option<str>,
+    @wire.Json(optional, always: "skip-existing") pub mode: () = (),
+    @wire.Json(optional) pub include_archived: Option<bool>,
+}
+
+@derive(wire.Json)
+pub struct SelectedConversation {
+    pub source: ConversationSource,
+    @wire.Json(non_empty) pub fingerprint: str,
+}
+
+/// `cowork/import/list`
+@derive(wire.Json)
+pub struct ImportListResult {
+    pub event: ImportListEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ImportListEvent {
+    @wire.Json(name: "type", always: "import_list") pub type_name: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub source: ImportListSource,
+    pub kind: ImportListKind,
+    pub home_exists: bool,
+    pub items: Vec<ImportItem>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ImportItem {
+    pub kind: ImportListKind,
+    pub source: ImportListSource,
+    pub id: str,
+    pub display_name: str,
+    pub description: str,
+    @wire.Json(optional) pub version: Option<str>,
+    pub source_path: str,
+    pub already_installed_global: bool,
+    pub already_installed_workspace: bool,
+    pub diagnostics: Vec<ImportDiagnostic>,
+    @wire.Json(optional) pub conversion_required: Option<bool>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ImportDiagnostic {
+    pub code: str,
+    pub message: str,
+}
+
+/// `cowork/conversationImport/sources/list`
+@derive(wire.Json)
+pub struct ConversationImportSourcesListResult {
+    pub sources: Vec<ImportSourceInfo>,
+}
+
+@derive(wire.Json)
+pub struct ImportSourceInfo {
+    pub source: ConversationSource,
+    pub id: str,
+    pub path: str,
+    pub available: bool,
+    @wire.Json(optional) pub conversation_count: Option<u64>,
+    @wire.Json(optional) pub warning: Option<str>,
+}
+
+/// `cowork/conversationImport/preview`
+@derive(wire.Json)
+pub struct ConversationImportPreviewResult {
+    pub conversations: Vec<ImportedConversation>,
+}
+
+@derive(wire.Json)
+pub struct ImportedConversation {
+    pub source: ConversationSource,
+    pub source_id: str,
+    pub source_path: Option<str>,
+    pub fingerprint: str,
+    pub title: str,
+    pub cwd: Option<str>,
+    pub created_at: str,
+    pub updated_at: str,
+    pub original_provider: Option<str>,
+    pub original_model: Option<str>,
+    pub message_count: u64,
+    pub tool_count: u64,
+    pub warnings: Vec<ConversationWarning>,
+    pub mapping: ConversationMapping,
+    pub already_imported_thread_id: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct ConversationWarning {
+    pub code: ConversationWarningCode,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum ConversationWarningCode {
+    MissingCwd,
+    MissingWorkspace,
+    UnsupportedModel,
+    Truncated,
+    ReasoningRedacted,
+    ToolProtocolRedacted,
+    ParsePartial,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "status")
+pub enum ConversationMapping {
+    Matched { workspace_id: str, workspace_path: str },
+    Create { workspace_path: str, name: str },
+    Missing { original_path: Option<str>, reason: MissingReason },
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum MissingReason { PathMissing, NoCwd }
+
+/// `cowork/conversationImport/workspaceMappings/validate`
+@derive(wire.Json)
+pub struct WorkspaceMappingsValidateResult {
+    pub valid: bool,
+    pub mappings: Map<str, ConversationMapping>,
+    pub errors: Vec<WorkspaceMappingsValidateError>,
+}
+
+@derive(wire.Json)
+pub struct WorkspaceMappingsValidateError {
+    pub fingerprint: str,
+    pub message: str,
+}
+
+/// `cowork/conversationImport/import`
+@derive(wire.Json)
+pub struct ConversationImportResult {
+    pub imported: Vec<ImportedThread>,
+    pub skipped: Vec<SkippedConversation>,
+    pub failed: Vec<FailedConversation>,
+    pub created_workspaces: Vec<CreatedWorkspace>,
+}
+
+@derive(wire.Json)
+pub struct ImportedThread {
+    pub source: ConversationSource,
+    pub fingerprint: str,
+    pub thread_id: str,
+    pub workspace_id: Option<str>,
+    pub workspace_path: str,
+    pub title: str,
+}
+
+@derive(wire.Json)
+pub struct SkippedConversation {
+    pub source: ConversationSource,
+    pub fingerprint: str,
+    pub existing_thread_id: str,
+    @wire.Json(always: "already_imported") pub reason: () = (),
+}
+
+@derive(wire.Json)
+pub struct FailedConversation {
+    pub source: ConversationSource,
+    pub fingerprint: str,
+    pub message: str,
+}
+
+@derive(wire.Json)
+pub struct CreatedWorkspace {
+    pub workspace_id: str,
+    pub path: str,
+    pub name: str,
+}

@@ -1,0 +1,175 @@
+namespace wire
+
+@derive(Eq, Copy, wire.Json)
+@wire.Json(case: "snake")
+enum Mode { Fast, VerySlow, @wire.Json(name: "HTTP") Http }
+
+@derive(Eq, wire.Json)
+struct Job {
+    @wire.Json(non_empty) id: str,
+    @wire.Json(optional) retry_of: Option<u64>,
+    note: Option<str>,
+    @wire.Json(min: 0, max: 1) share: f64,
+    @wire.Json(min_items: 1, max_items: 2, non_empty) tags: Vec<str>,
+    @wire.Json(default_json: "\"fast\"") mode: Mode,
+    @wire.Json(always_json: "1") version: (),
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(open)
+struct Loose { a: bool, extra: Map<str, i64> }
+
+@derive(wire.Json)
+struct Edit { @wire.Json(non_empty) op: str, @wire.Json(rest) args: Map<str, std.json.Value> }
+
+@derive(Eq, wire.Json)
+struct ByPath { @wire.Json(name: "type", always: "file") kind: (), @wire.Json(non_empty) path: str }
+
+@derive(Eq, wire.Json)
+struct Inline { @wire.Json(name: "type", always: "file") kind: (), content: str }
+
+@derive(Eq, wire.Json)
+@wire.Json(untagged)
+enum FilePart { ByPath(ByPath), Inline(Inline) }
+
+@derive(Eq, wire.Json)
+@wire.Json(tag: "type")
+enum Part {
+    Text { text: str },
+    File(FilePart),
+    @wire.Json(open) Ping,
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(untagged)
+enum Input { Text(str), @wire.Json(max_items: 3) Parts(Vec<Part>) }
+
+@derive(Eq, wire.Json)
+@wire.Json(tag: "ok")
+enum Saved {
+    @wire.Json(tag_json: "true") Done { revision: u64 },
+    @wire.Json(tag_json: "false") Failed { error: str },
+}
+
+@derive(Eq, wire.Json)
+struct Dated {
+    @wire.Json(format: .DateTime) at: str,
+    @wire.Json(optional, format: .Sha256Uri) digest: Option<str>,
+    @wire.Json(optional, unique) order: Option<Vec<u64>>,
+}
+
+/// Why `T` refuses `text`, as `path: expected`, or `ok`.
+fn why<T: Json>(text: str) -> str {
+    try { let _ = parse<T>(text)?; "ok" } catch {
+        Invalid { path, expected } => "$path: $expected"
+        std.json.Bad { .. } => "not JSON"
+    }
+}
+
+/// `text` decoded as `T` and written again.
+fn again<T: Json>(text: str) -> str fails { Invalid, std.json.Bad } { encode<T>(parse<T>(text)?) }
+
+const JOB: str = r#"{"id":"a","note":null,"share":0.5,"tags":["x"],"mode":"very_slow","version":1}"#
+
+test "a struct decodes and encodes" {
+    let job = parse<Job>(JOB)?
+    assert job.retry_of == .None && job.note == .None && job.mode == Mode.VerySlow
+    assert encode<Job>(job) == JOB
+    let full = r#"{"id":"a","retryOf":3,"note":"n","share":0.25,"tags":["x","y"],"mode":"HTTP","version":1}"#
+    assert again<Job>(full)? == full
+}
+
+test "a missing key with a default gets it" {
+    let job = parse<Job>(r#"{"id":"a","note":null,"share":0,"tags":["x"],"version":1.0}"#)?
+    assert job.mode == Mode.Fast
+}
+
+test "a struct refuses what its fields rule out and says where" {
+    assert why<Job>("[]") == ": an object"
+    assert why<Job>("{") == "not JSON"
+    assert why<Job>(JOB.replace(r#""id":"a","#, "")) == ".id: present"
+    assert why<Job>(JOB.replace(r#""note":null,"#, "")) == ".note: present"
+    assert why<Job>(JOB.replace("\"a\"", "\"\"")) == ".id: a non-empty string"
+    assert why<Job>(JOB.replace("\"a\"", "7")) == ".id: a string"
+    assert why<Job>(JOB.replace("0.5", "1.5")) == ".share: a number no more than 1"
+    assert why<Job>(JOB.replace("[\"x\"]", "[]")) == ".tags: a list of at least 1 item"
+    assert why<Job>(JOB.replace("[\"x\"]", "[\"x\",\"\"]")) == ".tags[1]: a non-empty string"
+    assert why<Job>(JOB.replace("[\"x\"]", "[\"x\",\"y\",\"z\"]")) == ".tags: a list of at most 2 items"
+    assert why<Job>(JOB.replace("very_slow", "verySlow")) == ".mode: one of fast, very_slow, HTTP"
+    assert why<Job>(JOB.replace("\"version\":1", "\"version\":2")) == ".version: 1"
+    assert why<Job>(JOB.replace("\"note\"", "\"retryOf\":null,\"note\"")) == ".retryOf: a whole number"
+    assert why<Job>(JOB.replace("\"note\"", "\"retryOf\":1.5,\"note\"")) == ".retryOf: a whole number"
+    assert why<Job>(JOB.replace("\"note\"", "\"retryOf\":-1,\"note\"")) == ".retryOf: a whole number no less than 0"
+    assert why<Job>(JOB.replace("\"note\"", "\"nope\":1,\"note\"")) == ".nope: left out"
+}
+
+test "whole numbers stop where JavaScript's do" {
+    assert parse<u64>("9007199254740991")? == 9007199254740991
+    assert parse<u64>("10.0")? == 10
+    assert why<u64>("9007199254740992") == ": a whole number"
+    assert why<i64>("-9007199254740992") == ": a whole number"
+    assert why<i64>("1e400") != "ok"
+}
+
+test "an open struct ignores keys it doesn't know" {
+    assert again<Loose>(r#"{"a":true,"b":1,"extra":{"x":-1}}"#)? == r#"{"a":true,"extra":{"x":-1}}"#
+    assert why<Loose>(r#"{"a":true,"extra":{"x":"y"}}"#) == ".extra.x: a whole number"
+}
+
+test "a rest field keeps the keys nothing else names" {
+    let text = r#"{"op":"sort","by":["A",1],"descending":true}"#
+    let edit = parse<Edit>(text)?
+    assert edit.args.len() == 2 && edit.args.lookup("descending") == .Some(std.json.Value.Bool { value: true })
+    assert encode<Edit>(edit) == text
+    assert schema<Edit>().encode() == r#"{"type":"object","properties":{"op":{"type":"string","minLength":1}},"required":["op"],"additionalProperties":{}}"#
+}
+
+test "a tagged enum picks its variant by tag" {
+    let parts = r#"[{"type":"text","text":"hi"},{"type":"file","path":"/a"},{"type":"file","content":"c"},{"type":"ping"}]"#
+    assert why<Input>(parts) == ": a string or a list of at most 3 items"
+    assert again<Vec<Part>>(parts)? == parts
+    assert parse<Part>(r#"{"type":"ping","more":1}"#)? == Part.Ping
+    assert why<Part>(r#"{"type":"nope"}"#) == ".type: one of \"text\", \"file\", \"ping\""
+    assert why<Part>("3") == ": an object"
+}
+
+test "an untagged enum reports the payload that got furthest" {
+    assert why<Input>("7") == ": a string or a list"
+    assert why<Input>(r#"[{"type":"text","text":7}]"#) == "[0].text: a string"
+}
+
+test "a tag can be a boolean" {
+    assert parse<Saved>(r#"{"ok":true,"revision":2}"#)? == Saved.Done { revision: 2 }
+    assert again<Saved>(r#"{"ok":false,"error":"x"}"#)? == r#"{"ok":false,"error":"x"}"#
+    assert why<Saved>(r#"{"ok":"true","revision":2}"#) == ".ok: one of true, false"
+}
+
+test "dates, digests and repeats are checked" {
+    for at in ["2024-02-29T23:59:59.123Z", "2026-01-31T09:30Z", "2026-01-31T09:30:00+05:30", "2000-02-29T00:00:00-00:00"] {
+        assert why<Dated>("{\"at\":\"$at\"}") == "ok"
+    }
+    for at in ["2023-02-29T00:00:00Z", "1900-02-29T00:00:00Z", "2026-13-01T00:00:00Z", "2026-04-31T00:00:00Z", "2026-01-01T24:00:00Z",
+        "2026-01-01T00:00:00", "2026-01-01 00:00:00Z", "2026-01-01T00:00:00.Z", "2026-01-01T00:00:00+0530", "2026-01-01T00:00:00Zz", ""] {
+        assert why<Dated>("{\"at\":\"$at\"}") == ".at: an ISO 8601 date and time"
+    }
+    let now = "{\"at\":\"2026-01-31T09:30Z\","
+    assert why<Dated>(now.concat("\"order\":[1,2,1]}")) == ".order: a list with no repeats"
+    assert why<Dated>(now.concat("\"digest\":\"sha256:abc\"}")) == ".digest: `sha256:` and 64 lowercase hex digits"
+}
+
+test "lengths count characters, not bytes" {
+    let r = Rules { max: .Some(2) }
+    assert r.broken_by_text("éé") == .None
+    assert r.broken_by_text("ééé") == .Some("a string of at most 2 characters")
+}
+
+test "the schema says the same as the decoder" {
+    assert schema<Job>().encode() == r#"{"type":"object","properties":{"id":{"type":"string","minLength":1},"retryOf":{"type":"integer","minimum":0,"maximum":9007199254740991},"note":{"anyOf":[{"type":"string"},{"type":"null"}]},"share":{"type":"number","minimum":0,"maximum":1},"tags":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":2},"mode":{"default":"fast","type":"string","enum":["fast","very_slow","HTTP"]},"version":{"type":"number","const":1}},"required":["id","note","share","tags","version"],"additionalProperties":false}"#
+    assert schema<Saved>().encode() == r#"{"anyOf":[{"type":"object","properties":{"ok":{"type":"boolean","const":true},"revision":{"type":"integer","minimum":0,"maximum":9007199254740991}},"required":["ok","revision"],"additionalProperties":false},{"type":"object","properties":{"ok":{"type":"boolean","const":false},"error":{"type":"string"}},"required":["ok","error"],"additionalProperties":false}]}"#
+    assert schema<Loose>().encode() == r#"{"type":"object","properties":{"a":{"type":"boolean"},"extra":{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{"type":"integer","minimum":-9007199254740991,"maximum":9007199254740991}}},"required":["a","extra"],"additionalProperties":{}}"#
+}
+
+test "a refusal reads as a sentence" {
+    assert Invalid { path: ".a[2].b", expected: "a string" }.message() == "a[2].b must be a string"
+    assert Invalid { expected: "an object" }.message() == "the value must be an object"
+}

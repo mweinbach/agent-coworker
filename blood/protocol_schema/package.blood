@@ -1,0 +1,7 @@
+/// `protocol_schema`: the program that writes the protocol's JSON Schema file from the Blood types.
+Package {
+    name: "protocol_schema"
+    src: "src"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [Dep { name: "protocol" }]
+}

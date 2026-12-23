@@ -1,8 +1,9 @@
-/// `cowork.protocol`: the JSON-RPC-lite wire protocol, ported from `crates/cowork-protocol`.
+/// `protocol`: the JSON-RPC-lite wire protocol, ported from `crates/cowork-protocol`.
 ///
 /// Pure code. It gets no capabilities and no FFI, so it can't read a file or open a socket.
 Package {
-    name: "cowork.protocol"
+    name: "protocol"
     src: "src"
     caps: []
+    deps: [Dep { name: "wire" }]
 }

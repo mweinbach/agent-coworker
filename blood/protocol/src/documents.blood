@@ -1,0 +1,584 @@
+/// Documents, spreadsheets and slides opened from a workspace.
+namespace protocol
+
+/// `cowork/workspace/bootstrap`
+@derive(wire.Json)
+pub struct WorkspaceBootstrapParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional, non_empty) pub project_id: Option<str>,
+}
+
+/// `cowork/workspace/document/open`
+@derive(wire.Json)
+pub struct DocumentOpenParams {
+    @wire.Json(non_empty) pub path: str,
+    @wire.Json(non_empty) pub document_id: str,
+    pub generation: u64,
+    @wire.Json(optional, min: 1, max: 5242880) pub max_bytes: Option<u64>,
+}
+
+/// `cowork/workspace/document/revision`, `cowork/workspace/document/close`
+@derive(wire.Json)
+pub struct DocumentIdGenerationParams {
+    @wire.Json(non_empty) pub document_id: str,
+    pub generation: u64,
+}
+
+/// `cowork/workspace/document/save`
+@derive(wire.Json)
+pub struct DocumentSaveParams {
+    @wire.Json(non_empty) pub document_id: str,
+    pub generation: u64,
+    pub edit_revision: u64,
+    @wire.Json(max: 5242880) pub content: str,
+}
+
+/// `cowork/workspace/document/saveAs`
+@derive(wire.Json)
+pub struct DocumentSaveAsParams {
+    @wire.Json(non_empty) pub document_id: str,
+    pub generation: u64,
+    pub edit_revision: u64,
+    @wire.Json(max: 5242880) pub content: str,
+    @wire.Json(non_empty) pub path: str,
+}
+
+/// `cowork/workspace/spreadsheet/workbook`
+@derive(wire.Json)
+pub struct SpreadsheetWorkbookParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub path: str,
+    @wire.Json(optional, non_empty) pub sheet_name: Option<str>,
+}
+
+/// `cowork/workspace/spreadsheet/version`, `cowork/workspace/presentation/preview`
+@derive(wire.Json)
+pub struct CwdPathParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub path: str,
+}
+
+/// `cowork/workspace/spreadsheet/patch`
+@derive(wire.Json)
+pub struct SpreadsheetPatchParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub path: str,
+    @wire.Json(max_items: 50000) pub operations: Vec<SpreadsheetOperation>,
+    @wire.Json(optional) pub expected_file_version: Option<FileVersion>,
+    @wire.Json(optional, non_empty) pub save_as: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum SpreadsheetOperation {
+    Cell {
+        @wire.Json(optional, non_empty) sheet_name: Option<str>,
+        @wire.Json(non_empty) address: str,
+        raw_input: str,
+    },
+    Format {
+        @wire.Json(optional, non_empty) sheet_name: Option<str>,
+        @wire.Json(non_empty) range: str,
+        style: CellFormat,
+    },
+    Merge {
+        @wire.Json(optional, non_empty) sheet_name: Option<str>,
+        @wire.Json(non_empty) range: str,
+        merged: bool,
+    },
+    ColumnWidth {
+        @wire.Json(optional, non_empty) sheet_name: Option<str>,
+        col: u64,
+        @wire.Json(above: 0) width_px: Option<f64>,
+    },
+    Edit { operation: SpreadsheetEdit },
+    Restore { @wire.Json(non_empty) content: str },
+}
+
+@derive(wire.Json)
+pub struct CellFormat {
+    @wire.Json(optional) pub bold: Option<Option<bool>>,
+    @wire.Json(optional) pub italic: Option<Option<bool>>,
+    @wire.Json(optional, above: 0) pub font_size: Option<Option<f64>>,
+    @wire.Json(optional) pub horizontal_align: Option<Option<str>>,
+    @wire.Json(optional) pub fill_color: Option<Option<str>>,
+    @wire.Json(optional) pub text_color: Option<Option<str>>,
+    @wire.Json(optional) pub number_format: Option<Option<str>>,
+}
+
+/// One operation of the native spreadsheet editor. Each `op` has its own arguments.
+@derive(wire.Json)
+pub struct SpreadsheetEdit {
+    @wire.Json(non_empty) pub op: str,
+    @wire.Json(rest) pub args: Map<str, std.json.Value>,
+}
+
+@derive(wire.Json)
+pub struct FileVersion {
+    @wire.Json(min: 0) pub modified_at_ms: f64,
+    @wire.Json(min: 0) pub change_time_ms: f64,
+    pub size: u64,
+    @wire.Json(non_empty) pub fingerprint: str,
+}
+
+/// `cowork/workspace/office/open`
+@derive(wire.Json)
+pub struct OfficeOpenParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub path: str,
+    @wire.Json(optional) pub include_file: Option<bool>,
+}
+
+/// `cowork/workspace/office/save`
+@derive(wire.Json)
+pub struct OfficeSaveParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub path: str,
+    pub expected_file_version: FileVersion,
+    @wire.Json(max_items: 50000) pub changes: Vec<OfficeSaveChange>,
+    @wire.Json(optional, max_items: 10000, unique) pub slide_order: Option<Vec<u64>>,
+    @wire.Json(optional, non_empty) pub save_as: Option<str>,
+    @wire.Json(optional, non_empty) pub file: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct OfficeSaveChange {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(optional) pub text: Option<str>,
+    @wire.Json(optional) pub style: Option<OfficeSaveChangeStyle>,
+    @wire.Json(optional) pub bold: Option<bool>,
+    @wire.Json(optional) pub italic: Option<bool>,
+    @wire.Json(optional) pub underline: Option<bool>,
+    @wire.Json(optional) pub ranges: Option<Vec<OfficeRange>>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum OfficeSaveChangeStyle {
+    @wire.Json(name: "Normal") Normal,
+    @wire.Json(name: "Title") Title,
+    @wire.Json(name: "Heading1") Heading1,
+    @wire.Json(name: "Heading2") Heading2,
+}
+
+@derive(Copy, wire.Json)
+pub struct OfficeRange {
+    pub start: u64,
+    pub end: u64,
+    @wire.Json(optional) pub bold: Option<bool>,
+    @wire.Json(optional) pub italic: Option<bool>,
+    @wire.Json(optional) pub underline: Option<bool>,
+}
+
+/// `cowork/workspace/bootstrap`
+@derive(wire.Json)
+pub struct WorkspaceBootstrapResult {
+    pub threads: Vec<Thread>,
+    pub state: Vec<std.json.Value>,
+    pub sections: Vec<ThreadSection>,
+    @wire.Json(non_empty) pub project_id: Option<str>,
+}
+
+/// `cowork/workspace/document/open`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum DocumentOpenResult {
+    @wire.Json(tag_json: "true")
+    Ok { document: OpenDocument },
+    @wire.Json(tag_json: "false")
+    Failed {
+        @wire.Json(non_empty) document_id: str,
+        generation: u64,
+        @wire.Json(non_empty) path: str,
+        error: DocumentOpenError,
+    },
+}
+
+@derive(wire.Json)
+pub struct OpenDocument {
+    @wire.Json(non_empty) pub document_id: str,
+    pub generation: u64,
+    @wire.Json(non_empty) pub path: str,
+    pub content: str,
+    pub truncated: bool,
+    pub revision: FileVersion,
+}
+
+@derive(wire.Json)
+pub struct DocumentOpenError {
+    pub kind: DocumentOpenErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum DocumentOpenErrorKind { NotFound, OutsideWorkspace, ReadError }
+
+/// `cowork/workspace/document/revision`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum DocumentRevisionResult {
+    @wire.Json(tag_json: "true")
+    Ok {
+        @wire.Json(non_empty) document_id: str,
+        generation: u64,
+        @wire.Json(non_empty) path: str,
+        revision: FileVersion,
+    },
+    @wire.Json(tag_json: "false")
+    Failed { @wire.Json(non_empty) document_id: str, generation: u64, error: DocumentRevisionError },
+}
+
+@derive(wire.Json)
+pub struct DocumentRevisionError {
+    pub kind: DocumentRevisionErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum DocumentRevisionErrorKind { SessionNotFound, OutsideWorkspace, ReadError }
+
+/// `cowork/workspace/document/save`, `cowork/workspace/document/saveAs`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum DocumentSaveResult {
+    @wire.Json(tag_json: "true")
+    Ok {
+        @wire.Json(non_empty) document_id: str,
+        generation: u64,
+        edit_revision: u64,
+        @wire.Json(non_empty) path: str,
+        revision: FileVersion,
+        status: DocumentSaveDoneStatus,
+    },
+    @wire.Json(tag_json: "false")
+    Failed {
+        @wire.Json(non_empty) document_id: str,
+        generation: u64,
+        edit_revision: u64,
+        @wire.Json(optional, non_empty) path: Option<str>,
+        @wire.Json(optional) current_revision: Option<FileVersion>,
+        error: DocumentSaveError,
+    },
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum DocumentSaveDoneStatus { Saved, Superseded }
+
+@derive(wire.Json)
+pub struct DocumentSaveError {
+    pub kind: DocumentSaveErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum DocumentSaveErrorKind { SessionNotFound, OutsideWorkspace, Conflict, WriteError }
+
+/// `cowork/workspace/document/close`
+@derive(wire.Json)
+pub struct DocumentCloseResult {
+    @wire.Json(always_json: "true") pub ok: () = (),
+    @wire.Json(non_empty) pub document_id: str,
+    pub generation: u64,
+}
+
+/// `cowork/workspace/spreadsheet/workbook`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum SpreadsheetWorkbookResult {
+    @wire.Json(tag_json: "true")
+    Ok { workbook: Workbook },
+    @wire.Json(tag_json: "false")
+    Failed { error: SpreadsheetWorkbookError, warnings: Vec<str> },
+}
+
+@derive(wire.Json)
+pub struct Workbook {
+    pub kind: WorkbookKind,
+    @wire.Json(non_empty) pub path: str,
+    @wire.Json(non_empty) pub filename: str,
+    pub file_version: FileVersion,
+    pub sheets: Vec<Sheet>,
+    @wire.Json(non_empty) pub active_sheet_name: str,
+    pub warnings: Vec<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum WorkbookKind { Csv, Xlsx }
+
+@derive(wire.Json)
+pub struct Sheet {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub name: str,
+    pub row_count: u64,
+    pub col_count: u64,
+    @wire.Json(optional) pub loaded_row_count: Option<u64>,
+    @wire.Json(optional) pub loaded_col_count: Option<u64>,
+    @wire.Json(optional) pub truncated_rows: Option<bool>,
+    @wire.Json(optional) pub truncated_cols: Option<bool>,
+    @wire.Json(optional) pub hidden: Option<bool>,
+    pub cells: Vec<SheetCell>,
+    pub merged_cells: Vec<MergedCell>,
+    pub column_widths: Vec<SheetColumnWidth>,
+    pub tables: Vec<SheetTable>,
+    pub charts: Vec<SheetChart>,
+}
+
+@derive(wire.Json)
+pub struct SheetCell {
+    pub row: u64,
+    pub col: u64,
+    @wire.Json(non_empty) pub address: str,
+    pub value: str,
+    @wire.Json(optional) pub formatted_value: Option<str>,
+    @wire.Json(optional) pub raw_value: Option<Option<RawValue>>,
+    @wire.Json(optional) pub formula: Option<str>,
+    @wire.Json(name: "type", optional) pub kind: Option<str>,
+    @wire.Json(optional) pub style: Option<SheetCellStyle>,
+}
+
+@derive(wire.Json)
+@wire.Json(untagged)
+pub enum RawValue {
+    Text(str),
+    Number(f64),
+    Flag(bool),
+}
+
+@derive(wire.Json)
+pub struct SheetCellStyle {
+    @wire.Json(optional) pub bold: Option<bool>,
+    @wire.Json(optional) pub italic: Option<bool>,
+    @wire.Json(optional, above: 0) pub font_size: Option<f64>,
+    @wire.Json(optional) pub horizontal_align: Option<str>,
+    @wire.Json(optional) pub fill_color: Option<str>,
+    @wire.Json(optional) pub text_color: Option<str>,
+    @wire.Json(optional) pub number_format: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct MergedCell {
+    @wire.Json(non_empty) pub ref: str,
+    pub start_row: u64,
+    pub start_col: u64,
+    pub end_row: u64,
+    pub end_col: u64,
+}
+
+@derive(Copy, wire.Json)
+pub struct SheetColumnWidth {
+    pub col: u64,
+    @wire.Json(optional) pub width_chars: Option<f64>,
+    @wire.Json(optional) pub width_px: Option<f64>,
+}
+
+@derive(wire.Json)
+pub struct SheetTable {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub ref: str,
+    pub start_row: u64,
+    pub start_col: u64,
+    pub end_row: u64,
+    pub end_col: u64,
+}
+
+@derive(wire.Json)
+pub struct SheetChart {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(optional) pub title: Option<str>,
+    @wire.Json(name: "type", optional) pub kind: Option<str>,
+    @wire.Json(optional) pub anchor: Option<ChartAnchor>,
+}
+
+@derive(Copy, wire.Json)
+pub struct ChartAnchor {
+    @wire.Json(optional) pub from_row: Option<u64>,
+    @wire.Json(optional) pub from_col: Option<u64>,
+    @wire.Json(optional) pub to_row: Option<u64>,
+    @wire.Json(optional) pub to_col: Option<u64>,
+}
+
+@derive(wire.Json)
+pub struct SpreadsheetWorkbookError {
+    pub kind: SpreadsheetWorkbookErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum SpreadsheetWorkbookErrorKind {
+    UnsupportedFormat,
+    NotFound,
+    OutsideWorkspace,
+    ParseError,
+    EmptyWorkbook,
+}
+
+/// `cowork/workspace/spreadsheet/version`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum SpreadsheetVersionResult {
+    @wire.Json(tag_json: "true")
+    Ok { version: FileVersion },
+    @wire.Json(tag_json: "false")
+    Failed { error: SpreadsheetVersionError, warnings: Vec<str> },
+}
+
+@derive(wire.Json)
+pub struct SpreadsheetVersionError {
+    pub kind: SpreadsheetVersionErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum SpreadsheetVersionErrorKind { UnsupportedFormat, NotFound, OutsideWorkspace, ParseError }
+
+/// `cowork/workspace/spreadsheet/patch`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum SpreadsheetPatchResult {
+    @wire.Json(tag_json: "true")
+    Ok { @wire.Json(optional) version: Option<FileVersion> },
+    @wire.Json(tag_json: "false")
+    Failed { error: SpreadsheetPatchError },
+}
+
+@derive(wire.Json)
+pub struct SpreadsheetPatchError {
+    pub kind: SpreadsheetPatchErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum SpreadsheetPatchErrorKind {
+    UnsupportedFormat,
+    NotFound,
+    OutsideWorkspace,
+    ParseError,
+    WriteError,
+    AlreadyExists,
+}
+
+/// `cowork/workspace/office/open`, `cowork/workspace/office/save`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum OfficeOpenResult {
+    @wire.Json(tag_json: "true")
+    Ok(OfficeOpenDone),
+    @wire.Json(tag_json: "false")
+    Failed { error: OfficeOpenError },
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "kind")
+pub enum OfficeOpenDone {
+    Word {
+        @wire.Json(always_json: "true") ok: () = (),
+        @wire.Json(non_empty) path: str,
+        version: FileVersion,
+        page_count: u64,
+        blocks: Vec<OfficeBlock>,
+        @wire.Json(optional, non_empty) file: Option<str>,
+    },
+    Slides {
+        @wire.Json(always_json: "true") ok: () = (),
+        @wire.Json(non_empty) path: str,
+        version: FileVersion,
+        page_count: u64,
+        blocks: Vec<OfficeBlock>,
+        @wire.Json(optional, non_empty) file: Option<str>,
+    },
+}
+
+@derive(wire.Json)
+pub struct OfficeBlock {
+    @wire.Json(non_empty) pub id: str,
+    pub page: u64,
+    pub label: str,
+    pub text: str,
+    @wire.Json(optional) pub style: Option<str>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    @wire.Json(optional) pub ranges: Option<Vec<OfficeRange>>,
+    @wire.Json(optional) pub rect: Option<OfficeRect>,
+}
+
+@derive(Copy, wire.Json)
+pub struct OfficeRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+@derive(wire.Json)
+pub struct OfficeOpenError {
+    pub kind: OfficeOpenErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum OfficeOpenErrorKind {
+    UnsupportedFormat,
+    NotFound,
+    OutsideWorkspace,
+    ParseError,
+    Conflict,
+    WriteError,
+    TooLarge,
+}
+
+/// `cowork/workspace/presentation/preview`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum PresentationPreviewResult {
+    @wire.Json(tag_json: "true")
+    Ok {
+        @wire.Json(non_empty) dependencies: Vec<str>,
+        @wire.Json(non_empty) path: str,
+        slides: Vec<Slide>,
+        version: FileVersion,
+        @wire.Json(optional) rendering_mode: Option<RenderingMode>,
+        @wire.Json(optional) warnings: Option<Vec<str>>,
+    },
+    @wire.Json(tag_json: "false")
+    Failed { error: PresentationPreviewError },
+}
+
+@derive(wire.Json)
+pub struct Slide {
+    pub slide_index: u64,
+    @wire.Json(optional) pub slide_id: Option<str>,
+    @wire.Json(optional) pub title: Option<str>,
+    pub png_base64: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum RenderingMode { Rendered, Text }
+
+@derive(wire.Json)
+pub struct PresentationPreviewError {
+    pub kind: PresentationPreviewErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum PresentationPreviewErrorKind { UnsupportedFormat, CompileError, NoSlides }
+
+/// `cowork/workspace/fileChanged`
+@derive(wire.Json)
+@wire.Json(tag: "kind")
+pub enum WorkspaceFileChangedNotice {
+    Changed { @wire.Json(non_empty) cwd: str, @wire.Json(non_empty) path: str, version: FileVersion },
+    Deleted {
+        @wire.Json(non_empty) cwd: str,
+        @wire.Json(non_empty) path: str,
+        @wire.Json(always_json: "null") version: () = (),
+    },
+}

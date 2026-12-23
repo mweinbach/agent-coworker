@@ -1,0 +1,50 @@
+/// Connectors that come with a provider account.
+namespace protocol
+
+/// `cowork/connectors/openai-native/setEnabled`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ConnectorsOpenaiNativeSetEnabledParams {
+    @wire.Json(optional) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub connector_id: str,
+    pub enabled: bool,
+}
+
+/// `cowork/connectors/openai-native/list`, `cowork/connectors/openai-native/refresh`, `cowork/connectors/openai-native/setEnabled`
+@derive(wire.Json)
+pub struct OpenaiNativeConnectorsResult {
+    pub event: OpenaiNativeConnectorsEvent,
+}
+
+@derive(wire.Json)
+pub struct OpenaiNativeConnectorsEvent {
+    @wire.Json(name: "type", always: "openai_native_connectors") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub connectors: Vec<OpenaiNativeConnector>,
+    @wire.Json(non_empty) pub enabled_connector_ids: Vec<str>,
+    pub authenticated: bool,
+    @wire.Json(optional) pub message: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct OpenaiNativeConnector {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub description: Option<str>,
+    @wire.Json(optional) pub logo_url: Option<str>,
+    @wire.Json(optional) pub logo_url_dark: Option<str>,
+    @wire.Json(optional) pub distribution_channel: Option<str>,
+    @wire.Json(optional) pub install_url: Option<str>,
+    @wire.Json(optional) pub is_workspace_connector: Option<bool>,
+    @wire.Json(optional) pub is_accessible: Option<bool>,
+    pub is_enabled: bool,
+    @wire.Json(optional) pub app_metadata: Option<Map<str, std.json.Value>>,
+    @wire.Json(optional) pub labels: Option<ConnectorLabels>,
+}
+
+@derive(wire.Json)
+@wire.Json(untagged)
+pub enum ConnectorLabels {
+    List(Vec<str>),
+    Map(Map<str, str>),
+}

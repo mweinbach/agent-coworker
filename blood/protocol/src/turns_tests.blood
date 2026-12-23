@@ -1,0 +1,73 @@
+namespace protocol
+
+fn message(id: str, text: str) -> TurnItem { TurnItem.AgentMessage { id: id.clone(), text: text.clone(), annotations: .None } }
+
+fn thought(id: str, text: str) -> TurnItem { TurnItem.Reasoning { id: id.clone(), mode: TurnItemReasoningMode.Reasoning, text: text.clone() } }
+
+fn line(id: str) -> TurnItem { TurnItem.Log { id: id.clone(), line: "x" } }
+
+fn starts(item: TurnItem) -> Notice { Notice.ItemStarted(ItemStartedNotice { thread_id: "t", turn_id: .Some("u"), item: item.clone() }) }
+
+fn ends(item: TurnItem) -> Notice { Notice.ItemCompleted(ItemStartedNotice { thread_id: "t", turn_id: .Some("u"), item: item.clone() }) }
+
+fn says(id: str, delta: str) -> Notice {
+    Notice.ItemAgentMessageDelta(ItemAgentMessageDeltaNotice { thread_id: "t", turn_id: "u", item_id: id.clone(), delta: delta.clone() })
+}
+
+fn thinks(id: str, delta: str) -> Notice {
+    let mode = TurnItemReasoningMode.Reasoning
+    Notice.ItemReasoningDelta(ItemReasoningDeltaNotice { thread_id: "t", turn_id: "u", item_id: id.clone(), mode, delta: delta.clone() })
+}
+
+/// The items after `notices`, each as `id=text`.
+fn after(notices: Vec<Notice>) -> str {
+    let log = TurnLog.new()
+    for n in notices { log.add(n) }
+    let out: Vec<str> = []
+    for t in log.turns() { for item in t.items { out.push("${item.id()}=${text_of(item)}") } }
+    std.text.join(out, " | ")
+}
+
+test "an id used twice becomes two items" {
+    assert item_id("m", 1) == "m" && item_id("m", 2) == "m:2"
+    assert after([starts(message("m", "")), says("m", "One"), starts(line("l")), starts(message("m", "")), says("m", "Two")]) == "m=One | l= | m:2=Two"
+}
+
+test "a turn has the status of its last start or end" {
+    let log = TurnLog.new()
+    log.add(Notice.TurnStarted(TurnStartedNotice { thread_id: "t", turn: Turn { id: "a", status: "inProgress", items: [] } }))
+    log.add(says("m", "hi"))
+    log.add(Notice.TurnCompleted(TurnCompletedNotice { thread_id: "t", turn: TurnCompletedTurn { id: "a", status: "failed" } }))
+    let turns = log.turns()
+    assert turns.len() == 2 && turns[0].status == "failed" && turns[1].id == "u" && turns[1].status == "inProgress"
+}
+
+test "reasoning splits where something else came between" {
+    assert after([starts(thought("r", "")), thinks("r", "A"), says("m", "hi"), thinks("r", "B")]) == "r=A | m=hi | r:2=B"
+    // Without a start there is nothing to split.
+    assert after([thinks("r", "A"), says("m", "hi"), thinks("r", "B")]) == "r=AB | m=hi"
+}
+
+test "the end of split reasoning doesn't repeat it" {
+    let split: Vec<Notice> = [starts(thought("r", "")), thinks("r", "A"), says("m", "hi"), thinks("r", "B")]
+    let all = split.clone()
+    all.push(ends(thought("r", "A B")))
+    assert after(all) == "r=A | m=hi | r:2=B"
+    split.push(ends(thought("r", "C")))
+    assert after(split) == "r=A | m=hi | r:2=C"
+}
+
+test "repeats and blanks are left out" {
+    assert after([ends(thought("a", "One")), ends(thought("b", " One ")), ends(thought("c", "Two")), ends(thought("d", "One\n\nTwo")), ends(thought("e", " "))]) == "a=One | c=Two"
+    assert after([ends(message("a", "One")), ends(message("b", "One")), ends(message("c", " "))]) == "a=One | b=One"
+    let again: Vec<Notice> = [starts(message("m", "One")), starts(message("m", "")), says("m", "Two"), starts(message("m", "")), ends(message("m", "One Two"))]
+    assert after(again) == "m=One | m:2=Two"
+}
+
+test "an item keeps everything but its id" {
+    let tool = r#"{"type":"toolCall","id":"c","toolName":"read","state":"output-available","args":{"a":1},"result":null}"#
+    let log = TurnLog.new()
+    log.add(ends(wire.parse<TurnItem>(tool)?))
+    let turns = log.turns()
+    assert turns.len() == 1 && wire.encode<Vec<TurnItem>>(turns[0].items) == "[$tool]"
+}

@@ -1,0 +1,158 @@
+/// Workspaces, slash commands and the runtime's health.
+namespace protocol
+
+/// `command/execute`
+@derive(wire.Json)
+pub struct CommandExecuteParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub arguments: Option<str>,
+    @wire.Json(optional, non_empty) pub client_message_id: Option<str>,
+}
+
+/// `workspace/switch`
+@derive(wire.Json)
+pub struct WorkspaceSwitchParams {
+    @wire.Json(non_empty) pub workspace_id: str,
+}
+
+/// `cowork/runtime/diagnostics/read`
+@derive(wire.Json)
+pub struct RuntimeDiagnosticsReadResult {
+    pub diagnostics: RuntimeDiagnostics,
+}
+
+@derive(wire.Json)
+pub struct RuntimeDiagnostics {
+    pub startup: RuntimeStartup,
+    pub send_queue: SendQueueStats,
+    pub journal: JournalStats,
+    pub db_locks: DbLockStats,
+}
+
+@derive(wire.Json)
+pub struct RuntimeStartup {
+    pub ready: bool,
+    @wire.Json(optional) pub error: Option<str>,
+    @wire.Json(optional) pub progress: Option<Option<StartupProgress>>,
+}
+
+@derive(wire.Json)
+pub struct StartupProgress {
+    pub phase: StartupPhase,
+    pub version: str,
+    @wire.Json(min: 0) pub transferred_bytes: Option<f64>,
+    @wire.Json(min: 0) pub total_bytes: Option<f64>,
+    @wire.Json(min: 0, max: 100) pub percent: Option<f64>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum StartupPhase { Waiting, Downloading, Installing, Ready }
+
+@derive(wire.Json)
+pub struct SendQueueStats {
+    pub queued_sends: u64,
+    pub dropped_deltas: u64,
+    pub dropped_important: u64,
+    pub serialization_failures: u64,
+    pub send_failures: u64,
+    pub external_sink_failures: u64,
+    pub max_queue_depth: u64,
+    pub queue_depth_by_connection: Map<str, u64>,
+}
+
+@derive(Copy, wire.Json)
+pub struct JournalStats {
+    pub untrusted_thread_count: u64,
+    pub failed_write_count: u64,
+    pub dropped_event_count: u64,
+    pub pending_thread_count: u64,
+}
+
+@derive(Copy, wire.Json)
+pub struct DbLockStats {
+    pub wait_count: u64,
+    pub timeout_count: u64,
+    pub sqlite_lock_error_count: u64,
+    pub stale_recovery_count: u64,
+    pub last_wait_ms: u64,
+    pub max_wait_ms: u64,
+}
+
+/// `command/list`
+@derive(wire.Json)
+pub struct CommandListResult {
+    pub commands: Vec<CommandInfo>,
+}
+
+@derive(wire.Json)
+pub struct CommandInfo {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub description: Option<str>,
+    pub source: CommandSource,
+    pub hints: Vec<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum CommandSource { Command, Mcp, Skill }
+
+/// `workspace/list`
+@derive(wire.Json)
+pub struct WorkspaceListResult {
+    pub workspaces: Vec<Workspace>,
+    @wire.Json(non_empty) pub active_workspace_id: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct Workspace {
+    @wire.Json(non_empty) pub id: str,
+    pub name: str,
+    @wire.Json(non_empty) pub path: str,
+    pub workspace_kind: WorkspaceKind,
+    @wire.Json(optional) pub created_at: Option<str>,
+    @wire.Json(optional) pub last_opened_at: Option<str>,
+    @wire.Json(optional) pub default_provider: Option<str>,
+    @wire.Json(optional) pub default_model: Option<str>,
+    @wire.Json(optional) pub default_enable_mcp: Option<bool>,
+    @wire.Json(optional) pub yolo: Option<bool>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum WorkspaceKind { Project, OneOffChat }
+
+/// `workspace/switch`
+@derive(wire.Json)
+pub struct WorkspaceSwitchResult {
+    @wire.Json(non_empty) pub workspace_id: str,
+    pub name: str,
+    @wire.Json(non_empty) pub path: str,
+}
+
+/// `cowork/control/event`
+@derive(wire.Json)
+@wire.Json(tag: "type", case: "snake")
+pub enum ControlEventNotice {
+    AgentProfilesCatalog {
+        @wire.Json(non_empty) session_id: str,
+        catalog: ProfileCatalog,
+        @wire.Json(optional) cwd: Option<str>,
+    },
+    SkillsList(SkillsListEvent),
+    SkillsCatalog(SkillsCatalogEvent),
+    PluginsCatalog(PluginsCatalogEvent),
+    McpServers(McpServersEvent),
+    SkillImprovementStatus(SkillImprovementStatusEvent),
+    McpServerAuthResult {
+        @wire.Json(non_empty) session_id: str,
+        @wire.Json(non_empty) name: str,
+        ok: bool,
+        mode: McpAuthMode,
+        message: str,
+    },
+}
+
+/// `workspace/listChanged`
+@derive(Copy, wire.Json)
+pub struct WorkspaceListChangedNotice {
+    pub revision: u64,
+}

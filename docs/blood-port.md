@@ -23,8 +23,8 @@ To compare the two versions, we save inputs and outputs from the Rust tests as f
 
 | Step | What moves | Rust lines today |
 | --- | --- | --- |
-| 1 | Nothing. Set up CI | 0 |
-| 2 | `cowork-protocol` | 7,900 |
+| 1 | Nothing. Set up CI. Done | 0 |
+| 2 | `cowork-protocol`. Under way | 7,900 |
 | 3 | `cowork-js-vm`, and the compiler and runtime in `cowork-visualization`. This replaces oxc | 13,100 for both crates |
 | 4 | AWS credentials and request signing | 1,700 |
 | 5 | `cowork-config`, `cowork-storage`, `cowork-inference` | 44,400 |
@@ -36,9 +36,9 @@ To compare the two versions, we save inputs and outputs from the Rust tests as f
 
 ### 1. Set up CI
 
-Add a CI job that installs the pinned Blood version and runs `blood check`, `blood lint` and `blood test` on macOS arm64, Linux x86-64 and Linux arm64.
+The `Blood` job in `.github/workflows/ci.yml` installs the pinned version and runs `blood check`, `blood lint` and `blood test` on macOS arm64, Linux x86-64 and Linux arm64.
 
-Add a Windows check on Linux. `blood build --emit ir --target x86_64-pc-windows-msvc` works there, and we've tried it on a small program. It doesn't link or run anything, but it fails when code can't compile for Windows, so we find out the day we write it.
+On Linux x86-64 it also compiles for Windows with `blood build --emit ir --target x86_64-pc-windows-msvc`. That doesn't link or run anything, but it fails when code can't compile for Windows, so we find out the day we write it.
 
 What we know about the platforms that come later:
 
@@ -46,15 +46,17 @@ What we know about the platforms that come later:
 - Intel Macs are a cross-compile target only.
 - Blood's x86-64 builds need AVX2, so CPUs older than Intel Haswell or AMD Zen won't run them. That includes Linux.
 
-Done when the job passes on all three and the Windows compile check passes. This is small, so step 2 can start at the same time.
-
 ### 2. Protocol
 
 `cowork-protocol` has no internal dependencies, and we already have a test for it. The Rust `cowork-protocol-manifest` program prints the full JSON Schema and method list, and our doc and test tools accept a replacement through `COWORK_PROTOCOL_MANIFEST_BINARY`.
 
-Port the message envelope first, then the 17 schema namespaces and the item projector, then the schema export.
+**The Blood types are now the source of `ws_jsonrpc_schema.json`.** People used to edit that file by hand. Until we retire Rust, change the protocol in `blood/protocol/` and [regenerate the file](../blood/README.md#change-the-protocol). CI fails if the two don't match.
 
-Done when the Blood program's `--schema` output describes the same protocol as `crates/cowork-protocol/src/ws_jsonrpc_schema.json`, apart from changes we meant to make, its `--manifest` output matches Rust's, and `bun run docs:check` passes with it. If deriving 1.1 MB of schema in Blood turns out to be miserable, the rest of the port will be too, and we'll know early.
+Done so far: the message types and methods, the schema export, the envelope, the `initialize` checks, the turn projector and the code that hides retries from older clients.
+
+Still to port from `cowork-protocol`: `chart`, `office`, `file_change` and `spreadsheet_csv`, which are small, and `code_mode`, `genui` and `html_render`, which are not. The last three are about generated UI and scripts, so port them with step 3.
+
+Done when the generated schema describes the same protocol as the hand-edited one did, apart from changes we meant to make, `bun run docs:check` passes with it, and the modules above are ported. The method list for our doc tools keeps coming from Rust until Rust retires.
 
 ### 3. JavaScript engine and oxc
 
@@ -174,7 +176,7 @@ Done when every screen in the Rust app has a Blood version, it's at least as fas
 | psychoscript (Rust) | psychoscript (Blood) |
 | oxc | Psychoscript's type stripper plus our own JSX and workflow compiler |
 | AWS SDK crates | Our own |
-| serde, schemars | `std.json` derives, plus our own schema export |
+| serde, schemars | Our own `wire` package, which derives the JSON code, the checks and the schema from one type |
 | reqwest, axum, tokio-tungstenite | Blood's `http` |
 | rustls, aws-lc-rs | Blood's `tls` and `std.crypto` for now. System TLS later |
 | rusqlite | Blood's `bsqlite` |
@@ -185,10 +187,10 @@ Done when every screen in the Rust app has a Blood version, it's at least as fas
 
 Names in the right column exist in Blood 0.0.19. We haven't tested most of them against our own inputs, and each step has to.
 
-## Open pull requests that affect this
+## Pull requests that affect this
 
 - [mweinbach/agent-coworker#409](https://github.com/mweinbach/agent-coworker/pull/409) moves HTML visualizations to a web view. Its branch predates the current generated UI compiler, so merge or close it before step 3 touches `cowork-visualization`.
-- [mweinbach/agent-coworker#412](https://github.com/mweinbach/agent-coworker/pull/412) adds about 312,000 lines, including native Office editors. If it merges, redo the sizes above and add that code to steps 7 and 10.
+- [mweinbach/agent-coworker#412](https://github.com/mweinbach/agent-coworker/pull/412) merged and added about 312,000 lines, including native Office editors. The sizes above don't count it. Redo them, and add that code to steps 7 and 10.
 
 ## When to pause
 

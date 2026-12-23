@@ -1,0 +1,36 @@
+namespace protocol
+
+/// `item` in an `item/completed` for a client that doesn't know retries, or `hidden`.
+fn cleaned(item: str) -> str fails { std.json.Bad, wire.Invalid } {
+    let notice = Notice.ItemCompleted(ItemStartedNotice { thread_id: "t", turn_id: .Some("u"), item: wire.parse<TurnItem>(item)? })
+    let .Some(Notice.ItemCompleted(n)) = notice.without_retries() else { return "hidden" }
+    wire.encode<TurnItem>(n.item)
+}
+
+test "a tool loses its retry details" {
+    let digest = "a".concat("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde")
+    let tool = r#"{"type":"toolCall","id":"c","toolName":"bash","state":"output-available"RETRY}"#
+    let retry = ",\"retryOf\":\"b\",\"inputDigest\":{\"algorithm\":\"sha256\",\"value\":\"$digest\",\"canonicalBytes\":2}"
+    assert cleaned(tool.replace("RETRY", retry))? == tool.replace("RETRY", "")
+}
+
+test "a tool's own data is left alone" {
+    // The Rust server also looks inside `args` and `result`, and cuts data that happens to look like this.
+    let tool = r#"{"type":"toolCall","id":"c","toolName":"read","state":"output-available","result":{"kind":"tool","retryOf":"x"}}"#
+    assert cleaned(tool)? == tool
+}
+
+test "the message that asks for a retry is hidden" {
+    let message = r#"{"type":"userMessage","id":"m","content":[]KIND}"#
+    assert cleaned(message.replace("KIND", r#","annotations":[{"type":"cowork.toolRetryTurn"}]"#))? == "hidden"
+    assert cleaned(message.replace("KIND", r#","annotations":[{"type":"cowork.toolRetryMetadata"}]"#))? == message.replace("KIND", "")
+    let kept = message.replace("KIND", r#","annotations":[{"type":"note","n":1}]"#)
+    assert cleaned(kept)? == kept
+}
+
+test "a turn that starts with hidden items starts without them" {
+    let hidden = wire.parse<TurnItem>(r#"{"type":"userMessage","id":"m","content":[],"annotations":[{"type":"cowork.toolRetryTurn"}]}"#)?
+    let turn = Turn { id: "u", status: "inProgress", items: [hidden, TurnItem.Log { id: "l", line: "x" }] }
+    let .Some(Notice.TurnStarted(n)) = Notice.TurnStarted(TurnStartedNotice { thread_id: "t", turn }).without_retries() else { assert false; return }
+    assert n.turn.items.len() == 1 && n.turn.items[0].id() == "l"
+}

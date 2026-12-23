@@ -250,7 +250,7 @@ mod tests {
         }
     }
 
-    /// `crates/cowork-protocol/src/ws_jsonrpc_schema.json` is hand-maintained; every provider
+    /// `crates/cowork-protocol/src/ws_jsonrpc_schema.json` is generated from `blood/protocol`; every provider
     /// enum it carries must list exactly the spec ids in canonical order.
     #[test]
     fn protocol_schema_provider_enums_match_spec_ids() {

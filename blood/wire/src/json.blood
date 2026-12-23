@@ -1,0 +1,117 @@
+/// One derive for everything a type needs on the wire. `@derive(wire.Json)` writes the type's JSON
+/// Schema, a strict decoder and an encoder from the same fields, so the three can't disagree.
+///
+/// Field names go from `snake_case` to `camelCase`. A field is required unless it says otherwise,
+/// and `Option<T>` means the value may be `null`. Unknown keys are refused unless the type is `open`.
+namespace wire
+
+/// Why a value was refused. `path` leads to it from the root (`input[2].path`) and is empty at the
+/// root. `expected` finishes "it must be", so it says what belongs there.
+@derive(Eq, Show)
+pub struct Invalid {
+    pub path: str = "",
+    pub expected: str,
+}
+
+pub fn Invalid.message(e: Invalid) -> str {
+    let path = if e.path.starts_with(".") { e.path[1..e.path.len()].clone() } else { e.path.clone() }
+    "${if path == "" { "the value" } else { path }} must be ${e.expected}"
+}
+
+/// A string shape that JSON Schema writes as a `format` or a `pattern`.
+@derive(Copy, Eq)
+pub enum Format {
+    Any,
+    /// `2026-01-31T09:30:00Z`: a real calendar date, with `Z` or an offset.
+    DateTime,
+    /// 64 lowercase hex digits.
+    Sha256,
+    /// `sha256:` and then 64 lowercase hex digits.
+    Sha256Uri,
+    /// Lowercase letters, digits, `.`, `_` and `-`, starting with a letter or a digit.
+    Slug,
+    /// Named in the schema and not checked here.
+    Uri,
+}
+
+/// What `@wire.Json(..)` may say.
+///
+/// An enum with no payloads is a string. Its words are the variant names in `camelCase`.
+///
+/// On a type:
+/// - `case`: `"snake"` or `"kebab"` where an enum's words or tags aren't in camelCase.
+/// - `open`: ignore unknown keys. Also goes on one variant of a tagged enum.
+/// - `tag`: an enum whose variants are objects told apart by this key. A variant with one unnamed payload
+///   hands the whole object to that type, tag included.
+/// - `untagged`: an enum of one-payload variants, told apart by which one decodes first.
+///
+/// On a field or a variant:
+/// - `name`: the key or tag value, where the automatic one is wrong.
+/// - `tag_json`: a variant's tag value as JSON text, where it isn't a string.
+/// - `optional`: the key may be missing. The field's type is `Option<T>`, and `null` is refused.
+/// - `default_json`: JSON text to use when the key is missing.
+/// - `always`: a string the key always holds, or `always_json` for anything else, as JSON text. The
+///   field's type is `()`.
+/// - `rest`: holds every key no other field names, and so makes the object open. The field's type is
+///   `Map<str, std.json.Value>`. Without it an open object's unknown keys are dropped.
+///
+/// Rules on a value reach through `Option`, `Vec` and `Map` to the string or number inside:
+/// - `min` and `max`: bounds on a number, or on a string's length. `above` excludes the bound.
+/// - `non_empty`: short for `min: 1` on a string. A string of only spaces counts as empty, which the
+///   schema doesn't say.
+/// - `format`: see [[Format]].
+/// - `min_items`, `max_items`, `unique`: rules on the outermost `Vec`.
+pub struct Attrs {
+    pub case: str = "",
+    pub open: bool = false,
+    pub tag: str = "",
+    pub untagged: bool = false,
+    pub name: str = "",
+    pub tag_json: str = "",
+    pub optional: bool = false,
+    pub default_json: str = "",
+    pub always: str = "",
+    pub always_json: str = "",
+    pub rest: bool = false,
+    pub min: i64 = 0,
+    pub max: i64 = 0,
+    pub above: i64 = 0,
+    pub non_empty: bool = false,
+    pub format: Format = Format.Any,
+    pub min_items: i64 = 0,
+    pub max_items: i64 = 0,
+    pub unique: bool = false,
+}
+
+@deriver(wire.derive_json, attrs: wire.Attrs, uses: [
+    wire.rules, wire.shape, wire.field, wire.finish, wire.constant, wire.choice, wire.union,
+    wire.check_keys, wire.required, wire.optional, wire.defaulted, wire.always, wire.rest_of, wire.word_of, wire.tag_of,
+    wire.attempt, wire.explain, wire.furthest,
+    wire.open_object, wire.close_object, wire.put_key, wire.put_optional, wire.put_rest, wire.put_text, wire.put_literal,
+    wire.Format,
+])
+pub trait Json {
+    /// The JSON Schema of this type, narrowed by `rules`.
+    fn schema(rules: Rules) -> std.json.Value from {}
+    fn decode(v: std.json.Value, rules: Rules) -> Self from {} fails { Invalid }
+    fn encode(x: Self, mut w: std.json.Writer)
+}
+
+/// Reads JSON text as `T`.
+pub fn parse<T: Json>(text: str) -> T fails { Invalid, std.json.Bad } {
+    decode<T>(std.json.Value.parse(text)?)?
+}
+
+pub fn decode<T: Json>(v: std.json.Value) -> T fails { Invalid } {
+    T.decode(v, Rules.none())?
+}
+
+pub fn encode<T: Json>(x: T) -> str {
+    let w = std.json.Writer.new()
+    T.encode(x, mut w)
+    w.finish()
+}
+
+pub fn schema<T: Json>() -> std.json.Value {
+    T.schema(Rules.none())
+}

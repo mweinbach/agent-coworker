@@ -270,7 +270,7 @@ Configuration merges across three tiers (each overrides the previous):
 
 ### Adding a WebSocket Message
 
-1. Add JSON-RPC request/result/notification schemas in `crates/cowork-protocol/src/schemas.rs`, register the method in `crates/cowork-protocol/src/ws_jsonrpc_schema.json` (`crates/cowork-protocol/src/methods.rs`), and update client control schemas in `src/shared/jsonrpcControlSchemas.ts`
+1. Add the types in `blood/protocol/src/` and the method in `blood/protocol/src/methods.blood`, then [regenerate](../blood/README.md#change-the-protocol) `crates/cowork-protocol/src/ws_jsonrpc_schema.json`. Don't edit that file by hand. Add the Rust types in `crates/cowork-protocol/src/schemas.rs`, and update client control schemas in `src/shared/jsonrpcControlSchemas.ts`
 2. Add a zod schema in `src/shared/jsonrpcControlSchemas.ts` when the method is consumed by TS clients
 3. Add handler in `crates/cowork-server/src/` or `crates/cowork-harness/`
 4. Document in `docs/websocket-protocol.md` and run `bun run docs:check`
@@ -279,7 +279,7 @@ Configuration merges across three tiers (each overrides the previous):
 
 Static provider metadata lives in `config/providers.json` (Rust: `crates/cowork-config/src/provider_specs.rs`; TypeScript: generated `src/generated/providerSpecs.ts` and the client catalog in `src/providers/catalog.ts`). TypeScript model overlays are registered in `src/models/registry.ts`.
 
-1. OpenAI-compatible Chat Completions provider: add a `config/providers.json` entry, the matching `ProviderName` variant in `crates/cowork-config/src/providers.rs`, `config/models/<provider>/*.json`, optional quirks in `crates/cowork-providers/src/chat_completions/quirks.rs`, and the id in the provider enums of `crates/cowork-protocol/src/ws_jsonrpc_schema.json`; then run `bun run providers:generate`.
+1. OpenAI-compatible Chat Completions provider: add a `config/providers.json` entry, the matching `ProviderName` variant in `crates/cowork-config/src/providers.rs`, `config/models/<provider>/*.json`, optional quirks in `crates/cowork-providers/src/chat_completions/quirks.rs`, and the id in `ProviderId` in `blood/protocol/src/providers.blood`, then [regenerate the schema](../blood/README.md#change-the-protocol); then run `bun run providers:generate`.
 2. New wire protocol: additionally add a `ProviderWireProtocol` variant, a transport module in `crates/cowork-providers/src/` (see `anthropic_messages.rs` / `google_interactions.rs`), its branch in `select_provider_transport` (`crates/cowork-providers/src/connection.rs`, the single transport-selection point), and legacy replay conversion in `crates/cowork-inference/src/legacy_messages.rs` when it carries provider-specific state.
 3. `bun run docs:check` fails when the generated module is stale or provider enums/default models drift.
 

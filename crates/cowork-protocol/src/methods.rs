@@ -1,7 +1,8 @@
 //! Authoritative JSON-RPC-lite method registry and canonical wire JSON Schema export.
 //!
-//! The embedded `ws_jsonrpc_schema.json` (in this crate) is the single source of truth for the wire
-//! schema: `packages/harness/src/generate_provider_specs.ts` reads it directly, and
+//! The embedded `ws_jsonrpc_schema.json` (in this crate) is generated from the types in
+//! `blood/protocol/`. Don't edit it by hand; see `blood/README.md`.
+//! `packages/harness/src/generate_provider_specs.ts` reads it directly, and
 //! `packages/harness/src/protocolManifest.ts` exports the method/schema manifest via the
 //! `cowork-protocol-manifest` bin (or `cowork-server __export-jsonrpc-schema --manifest`) for
 //! `packages/harness/src/check_docs.ts` (`bun run docs:check`).

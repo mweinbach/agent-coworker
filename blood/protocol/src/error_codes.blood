@@ -1,7 +1,7 @@
 /// Error codes the server sends in a JSON-RPC-lite `error` object.
 ///
 /// Must match `error_codes` in `crates/cowork-protocol/src/lib.rs`.
-namespace cowork.protocol.error_codes
+namespace protocol.error_codes
 
 pub const PARSE_ERROR: i32 = -32700i32
 pub const INVALID_REQUEST: i32 = -32600i32

@@ -1,0 +1,255 @@
+/// Rebuilds a thread's turns from its notifications, for `thread/read` and `thread/hydrate`.
+namespace protocol
+
+/// The turns seen so far. Feed it a thread's notifications in order with [[TurnLog.add]].
+///
+/// A provider may use one item id twice in a turn. The second item becomes `id:2`, the third `id:3`.
+/// Reasoning also splits: once another kind of item starts, more reasoning under the same id is a new
+/// item, so the thread keeps the order things happened in.
+pub struct TurnLog {
+    priv turns: Vec<OpenTurn> = [],
+}
+
+priv struct OpenTurn {
+    id: str,
+    status: str = "inProgress",
+    items: Vec<OpenItem> = [],
+    sources: Vec<ItemSource> = [],
+    /// How many times something other than reasoning has begun or gone on.
+    breaks: u64 = 0,
+}
+
+priv struct OpenItem {
+    id: str,
+    item: TurnItem,
+    /// The text of a message or of reasoning. Deltas add to it here and not in `item`.
+    text: str,
+    /// A message under an id used before.
+    repeats_id: bool = false,
+}
+
+/// What an item id from the provider stands for now.
+priv struct ItemSource {
+    id: str,
+    /// Which item it is, by its id in the turn.
+    now: str,
+    times: u64 = 0,
+    /// `breaks` when it last started.
+    started_at: Option<u64> = .None,
+    /// Reasoning went on after a break, so the item that ends it may repeat text already shown.
+    split: bool = false,
+}
+
+pub fn TurnLog.new() -> TurnLog { TurnLog {} }
+
+/// The id of an item whose provider id comes up for the `times`th time in its turn.
+pub fn item_id(id: str, times: u64) -> str { if times <= 1 { id.clone() } else { "$id:$times" } }
+
+/// Takes in one notification. Those that aren't about a turn change nothing.
+pub fn TurnLog.add(mut log: TurnLog, notice: Notice) {
+    match notice {
+        Notice.TurnStarted(n) => {
+            let at = log.turn(n.turn.id)
+            log.turns[at].status = n.turn.status.clone()
+        }
+        Notice.TurnCompleted(n) => {
+            let at = log.turn(n.turn.id)
+            log.turns[at].status = n.turn.status.clone()
+        }
+        Notice.ItemStarted(n) => {
+            let .Some(turn) = n.turn_id else { return }
+            let at = log.turn(turn)
+            log.turns[at].start(n.item)
+        }
+        Notice.ItemCompleted(n) => {
+            let .Some(turn) = n.turn_id else { return }
+            let at = log.turn(turn)
+            log.turns[at].complete(n.item)
+        }
+        Notice.ItemAgentMessageDelta(n) => {
+            let at = log.turn(n.turn_id)
+            log.turns[at].message_delta(n.item_id, n.delta)
+        }
+        Notice.ItemReasoningDelta(n) => {
+            let at = log.turn(n.turn_id)
+            log.turns[at].reasoning_delta(n.item_id, n.mode, n.delta)
+        }
+        _ => {}
+    }
+}
+
+/// The turns, without the repeats a provider's closing items bring.
+pub fn TurnLog.turns(log: TurnLog) -> Vec<Turn> {
+    [Turn { id: t.id.clone(), status: t.status.clone(), items: worth_showing(t.items) } for t in log.turns]
+}
+
+/// Where turn `id` is, adding it if it's new. The newest turn is the likeliest, so it looks there first.
+priv fn TurnLog.turn(mut log: TurnLog, id: str) -> u64 {
+    let i = log.turns.len()
+    while i > 0 {
+        i -= 1
+        if log.turns[i].id == id { return i }
+    }
+    log.turns.push(OpenTurn { id: id.clone() })
+    log.turns.len() - 1
+}
+
+priv fn OpenTurn.start(mut t: OpenTurn, item: TurnItem) {
+    if !is_reasoning(item) { t.breaks += 1 }
+    let at = t.source(item.id())
+    t.begin(at)
+    let id = t.sources[at].now.clone()
+    t.set(id, item)
+}
+
+priv fn OpenTurn.complete(mut t: OpenTurn, item: TurnItem) {
+    if !is_reasoning(item) { t.breaks += 1 }
+    let at = t.source(item.id())
+    let id = t.sources[at].now.clone()
+    if t.sources[at].split && is_reasoning(item) {
+        if t.find(id) is .Some(i) {
+            let (shown, all) = (t.items[i].text.trim(), text_of(item).trim())
+            if shown != "" && all != shown && all.contains(shown) { return }
+        }
+    }
+    t.set(id, item)
+}
+
+priv fn OpenTurn.message_delta(mut t: OpenTurn, source: str, delta: str) {
+    t.breaks += 1
+    let at = t.source(source)
+    let id = t.sources[at].now.clone()
+    let i = t.find(id) ?? t.append(OpenItem { id: id.clone(), item: TurnItem.AgentMessage { id: id.clone(), text: "", annotations: .None }, text: "" })
+    t.items[i].text.push(delta)
+}
+
+priv fn OpenTurn.reasoning_delta(mut t: OpenTurn, source: str, mode: TurnItemReasoningMode, delta: str) {
+    let at = t.source(source)
+    if t.sources[at].started_at is .Some(then) {
+        if t.breaks > then {
+            t.sources[at].split = true
+            t.begin(at)
+        }
+    }
+    let id = t.sources[at].now.clone()
+    let item = TurnItem.Reasoning { id: id.clone(), mode, text: "" }
+    if t.find(id) is .Some(i) {
+        t.items[i].item = item
+        t.items[i].text.push(delta)
+    } else {
+        let _ = t.append(OpenItem { id, item, text: delta.clone() })
+    }
+}
+
+/// Where the provider's item id is in `sources`, adding it if it's new.
+priv fn OpenTurn.source(mut t: OpenTurn, id: str) -> u64 {
+    let i = t.sources.len()
+    while i > 0 {
+        i -= 1
+        if t.sources[i].id == id { return i }
+    }
+    t.sources.push(ItemSource { id: id.clone(), now: id.clone() })
+    t.sources.len() - 1
+}
+
+/// Points a source at its next item.
+priv fn OpenTurn.begin(mut t: OpenTurn, source: u64) {
+    let times = t.sources[source].times + 1
+    t.sources[source].times = times
+    t.sources[source].now = item_id(t.sources[source].id, times)
+    t.sources[source].started_at = .Some(t.breaks)
+}
+
+priv fn OpenTurn.find(t: OpenTurn, id: str) -> Option<u64> {
+    let i = t.items.len()
+    while i > 0 {
+        i -= 1
+        if t.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn OpenTurn.append(mut t: OpenTurn, move item: OpenItem) -> u64 {
+    t.items.push(item)
+    t.items.len() - 1
+}
+
+/// Puts `item` in the turn as `id`, in place of the one that has the id already.
+priv fn OpenTurn.set(mut t: OpenTurn, id: str, item: TurnItem) {
+    let repeats_id = item is TurnItem.AgentMessage { .. } && id != item.id()
+    let new = OpenItem { id: id.clone(), item: item.clone(), text: text_of(item), repeats_id }
+    if t.find(id) is .Some(i) {
+        if t.items[i].repeats_id { new.repeats_id = true }
+        t.items[i] = new
+    } else {
+        let _ = t.append(new)
+    }
+}
+
+/// The items worth showing. Dropped are:
+/// - empty reasoning and empty messages
+/// - reasoning that repeats an earlier block, or all of them together
+/// - a message under a reused id that repeats all the messages before it together
+priv fn worth_showing(items: Vec<OpenItem>) -> Vec<TurnItem> {
+    let out: Vec<TurnItem> = []
+    let thoughts: Vec<str> = []
+    let all_thoughts = ""
+    let all_messages = ""
+    for x in items {
+        match x.item {
+            TurnItem.Reasoning { .. } => {
+                let text = one_space(x.text)
+                if text == "" || thoughts.contains(x.text.trim()) || text == all_thoughts { continue }
+                if all_thoughts != "" { all_thoughts.push(" ") }
+                all_thoughts.push(text)
+                thoughts.push(x.text.trim())
+            }
+            TurnItem.AgentMessage { .. } => {
+                let text = no_space(x.text)
+                if text == "" || x.repeats_id && text == all_messages { continue }
+                all_messages.push(text)
+            }
+            _ => {}
+        }
+        out.push(x.item.renamed(x.id, x.text))
+    }
+    out
+}
+
+priv fn one_space(s: str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
+
+priv fn no_space(s: str) -> str { std.text.join(std.text.split_whitespace(s), "") }
+
+priv fn is_reasoning(item: TurnItem) -> bool { item is TurnItem.Reasoning { .. } }
+
+priv fn text_of(item: TurnItem) -> str {
+    match item {
+        TurnItem.AgentMessage { text, .. } | TurnItem.Reasoning { text, .. } => text.clone()
+        _ => ""
+    }
+}
+
+pub fn TurnItem.id(item: TurnItem) -> str {
+    match item {
+        TurnItem.UserMessage { id, .. } | TurnItem.AgentMessage { id, .. } | TurnItem.Reasoning { id, .. } | TurnItem.ToolCall { id, .. }
+        | TurnItem.System { id, .. } | TurnItem.Log { id, .. } | TurnItem.Todos { id, .. } | TurnItem.Error { id, .. } => id.clone()
+    }
+}
+
+/// `item` as `new_id`. `new_text` replaces the text of a message or of reasoning, and nothing else.
+priv fn TurnItem.renamed(item: TurnItem, new_id: str, new_text: str) -> TurnItem {
+    let (id, text) = (new_id.clone(), new_text.clone())
+    match item.clone() {
+        TurnItem.UserMessage { content, client_message_id, steer_request_id, annotations, .. } =>
+            TurnItem.UserMessage { id, content, client_message_id, steer_request_id, annotations }
+        TurnItem.AgentMessage { annotations, .. } => TurnItem.AgentMessage { id, text, annotations }
+        TurnItem.Reasoning { mode, .. } => TurnItem.Reasoning { id, mode, text }
+        TurnItem.ToolCall { tool_name, state, args, result, retry_of, input_digest, approval, .. } =>
+            TurnItem.ToolCall { id, tool_name, state, args, result, retry_of, input_digest, approval }
+        TurnItem.System { line, .. } => TurnItem.System { id, line }
+        TurnItem.Log { line, .. } => TurnItem.Log { id, line }
+        TurnItem.Todos { todos, .. } => TurnItem.Todos { id, todos }
+        TurnItem.Error { message, code, source, data, client_message_id, steer_request_id, .. } =>
+            TurnItem.Error { id, message, code, source, data, client_message_id, steer_request_id }
+    }
+}

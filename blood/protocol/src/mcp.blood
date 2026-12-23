@@ -1,0 +1,242 @@
+/// MCP servers.
+namespace protocol
+
+/// `cowork/mcp/server/upsert`
+@derive(wire.Json)
+pub struct McpServerUpsertParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub source: Option<InstallScope>,
+    pub server: McpServerInput,
+    @wire.Json(optional) pub previous_name: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct McpServerInput {
+    @wire.Json(non_empty) pub name: str,
+    pub transport: McpServerTransport,
+    @wire.Json(optional) pub enabled: Option<bool>,
+    @wire.Json(optional) pub required: Option<bool>,
+    @wire.Json(optional) pub retries: Option<u64>,
+    @wire.Json(optional) pub auth: Option<McpAuth>,
+    @wire.Json(optional) pub icon: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum McpServerTransport {
+    Stdio {
+        @wire.Json(non_empty) command: str,
+        @wire.Json(optional) args: Option<Vec<str>>,
+        @wire.Json(optional) env: Option<Map<str, str>>,
+        @wire.Json(optional) cwd: Option<str>,
+    },
+    Http { @wire.Json(non_empty) url: str, @wire.Json(optional) headers: Option<Map<str, str>> },
+    Sse { @wire.Json(non_empty) url: str, @wire.Json(optional) headers: Option<Map<str, str>> },
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type", case: "snake")
+pub enum McpAuth {
+    @wire.Json(name: "none")
+    Nothing,
+    ApiKey {
+        @wire.Json(optional) header_name: Option<str>,
+        @wire.Json(optional) prefix: Option<str>,
+        @wire.Json(optional) key_id: Option<str>,
+    },
+    Oauth {
+        @wire.Json(optional) scope: Option<str>,
+        @wire.Json(optional) resource: Option<str>,
+        @wire.Json(optional) oauth_mode: Option<OauthMode>,
+    },
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum OauthMode { Auto, Code }
+
+/// `cowork/mcp/server/delete`
+@derive(wire.Json)
+pub struct McpServerDeleteParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub source: Option<InstallScope>,
+    @wire.Json(non_empty) pub name: str,
+}
+
+/// `cowork/mcp/server/setEnabled`
+@derive(wire.Json)
+pub struct McpServerSetEnabledParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub name: str,
+    pub source: McpServerSource,
+    pub enabled: bool,
+    @wire.Json(optional, non_empty) pub plugin_id: Option<str>,
+    @wire.Json(optional) pub plugin_scope: Option<InstallScope>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum McpServerSource { Workspace, User, System, Plugin }
+
+/// `cowork/mcp/server/validate`, `cowork/mcp/server/auth/authorize`
+@derive(wire.Json)
+pub struct McpServerValidateParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub source: Option<McpServerSource>,
+    @wire.Json(optional, non_empty) pub plugin_id: Option<str>,
+    @wire.Json(optional) pub plugin_scope: Option<InstallScope>,
+}
+
+/// `cowork/mcp/server/auth/callback`
+@derive(wire.Json)
+pub struct McpServerAuthCallbackParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub source: Option<McpServerSource>,
+    @wire.Json(optional, non_empty) pub plugin_id: Option<str>,
+    @wire.Json(optional) pub plugin_scope: Option<InstallScope>,
+    @wire.Json(optional) pub code: Option<str>,
+}
+
+/// `cowork/mcp/server/auth/setApiKey`
+@derive(wire.Json)
+pub struct McpServerAuthSetApiKeyParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub source: Option<McpServerSource>,
+    @wire.Json(optional, non_empty) pub plugin_id: Option<str>,
+    @wire.Json(optional) pub plugin_scope: Option<InstallScope>,
+    pub api_key: str,
+}
+
+/// `cowork/mcp/servers/read` and 3 more.
+@derive(wire.Json)
+pub struct McpServersResult {
+    pub event: McpServersEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct McpServersEvent {
+    @wire.Json(name: "type", always: "mcp_servers") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub servers: Vec<McpServer>,
+    pub files: Vec<McpServersFile>,
+    @wire.Json(optional) pub warnings: Option<Vec<str>>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct McpServer {
+    @wire.Json(non_empty) pub name: str,
+    pub transport: McpServerTransport,
+    @wire.Json(optional) pub enabled: Option<bool>,
+    @wire.Json(optional) pub required: Option<bool>,
+    @wire.Json(optional) pub retries: Option<u64>,
+    @wire.Json(optional) pub auth: Option<McpAuth>,
+    @wire.Json(optional) pub icon: Option<str>,
+    pub source: McpServerSource,
+    pub inherited: bool,
+    pub auth_mode: McpAuthMode,
+    pub auth_scope: InstallScope,
+    pub auth_message: str,
+    @wire.Json(optional) pub plugin_id: Option<str>,
+    @wire.Json(optional) pub plugin_name: Option<str>,
+    @wire.Json(optional) pub plugin_display_name: Option<str>,
+    @wire.Json(optional) pub plugin_scope: Option<InstallScope>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum McpAuthMode { @wire.Json(name: "none") Nothing, Missing, ApiKey, Oauth, OauthPending, Error }
+
+@derive(wire.Json)
+pub struct McpServersFile {
+    pub source: McpServerSource,
+    pub path: str,
+    pub exists: bool,
+    pub editable: bool,
+    pub legacy: bool,
+    @wire.Json(optional) pub parse_error: Option<str>,
+    pub server_count: u64,
+    @wire.Json(optional) pub plugin_id: Option<str>,
+    @wire.Json(optional) pub plugin_name: Option<str>,
+    @wire.Json(optional) pub plugin_display_name: Option<str>,
+    @wire.Json(optional) pub plugin_scope: Option<InstallScope>,
+}
+
+/// `cowork/mcp/server/validate`
+@derive(wire.Json)
+pub struct McpServerValidateResult {
+    pub event: McpServerValidationEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct McpServerValidationEvent {
+    @wire.Json(name: "type", always: "mcp_server_validation") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    @wire.Json(non_empty) pub name: str,
+    pub ok: bool,
+    pub mode: McpAuthMode,
+    pub message: str,
+    @wire.Json(optional) pub tool_count: Option<u64>,
+    @wire.Json(optional) pub tools: Option<Vec<McpServerValidationTool>>,
+    @wire.Json(optional, min: 0) pub latency_ms: Option<f64>,
+}
+
+@derive(wire.Json)
+pub struct McpServerValidationTool {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub description: Option<str>,
+}
+
+/// `cowork/mcp/server/auth/authorize`
+@derive(wire.Json)
+pub struct McpServerAuthorizeResult {
+    pub event: McpServerAuthorizeEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type", case: "snake", open)
+pub enum McpServerAuthorizeEvent {
+    McpServerAuthChallenge {
+        @wire.Json(optional, non_empty) session_id: Option<str>,
+        @wire.Json(non_empty) name: str,
+        challenge: McpAuthChallenge,
+    },
+    McpServerAuthResult(McpServerAuthResultEvent),
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct McpAuthChallenge {
+    pub method: OauthMode,
+    pub instructions: str,
+    @wire.Json(optional) pub url: Option<str>,
+    @wire.Json(optional) pub expires_at: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct McpServerAuthResultEvent {
+    @wire.Json(name: "type", always: "mcp_server_auth_result") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    @wire.Json(non_empty) pub name: str,
+    pub ok: bool,
+    @wire.Json(optional) pub mode: Option<McpAuthMode>,
+    pub message: str,
+}
+
+/// `cowork/mcp/server/auth/callback`, `cowork/mcp/server/auth/setApiKey`
+@derive(wire.Json)
+pub struct McpAuthResult {
+    pub event: McpServerAuthResultEvent,
+}
+
+/// `cowork/mcp/list`
+@derive(wire.Json)
+pub struct McpListResult {
+    pub servers: Vec<Map<str, std.json.Value>>,
+    pub event: Map<str, std.json.Value>,
+}

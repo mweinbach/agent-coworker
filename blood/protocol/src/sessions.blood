@@ -1,0 +1,593 @@
+/// Session settings, usage and state.
+namespace protocol
+
+/// `cowork/session/title/set`
+@derive(wire.Json)
+pub struct SessionTitleSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub title: str,
+}
+
+/// `cowork/session/model/set`
+@derive(wire.Json)
+pub struct SessionModelSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional, non_empty) pub provider: Option<str>,
+    @wire.Json(non_empty) pub model: str,
+}
+
+/// `cowork/session/usageBudget/set`
+@derive(wire.Json)
+pub struct SessionUsageBudgetSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(optional) pub warn_at_usd: Option<Option<f64>>,
+    @wire.Json(optional) pub stop_at_usd: Option<Option<f64>>,
+}
+
+/// `cowork/session/config/set`
+@derive(wire.Json)
+pub struct SessionConfigSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    pub config: Map<str, std.json.Value>,
+}
+
+/// `cowork/session/harnessContext/set`
+@derive(wire.Json)
+pub struct SessionHarnessContextSetParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    pub context: HarnessContext,
+}
+
+@derive(wire.Json)
+pub struct HarnessContext {
+    @wire.Json(non_empty) pub run_id: str,
+    @wire.Json(optional, non_empty) pub task_id: Option<str>,
+    @wire.Json(non_empty) pub objective: str,
+    pub acceptance_criteria: Vec<str>,
+    pub constraints: Vec<str>,
+    @wire.Json(optional) pub metadata: Option<Map<str, str>>,
+}
+
+/// `cowork/session/defaults/apply`
+@derive(wire.Json)
+pub struct SessionDefaultsApplyParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional, non_empty) pub thread_id: Option<str>,
+    @wire.Json(optional) pub provider: Option<ProviderId>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional) pub enable_mcp: Option<bool>,
+    @wire.Json(optional) pub config: Option<SessionDefaults>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionDefaults {
+    @wire.Json(optional) pub backups_enabled: Option<bool>,
+    @wire.Json(optional) pub advanced_memory: Option<bool>,
+    @wire.Json(optional) pub memory_generation_model: Option<str>,
+    @wire.Json(optional) pub clear_memory_generation_model: Option<bool>,
+    @wire.Json(optional) pub skill_improvement_enabled: Option<bool>,
+    @wire.Json(optional) pub skill_improvement_model: Option<str>,
+    @wire.Json(optional) pub clear_skill_improvement_model: Option<bool>,
+    @wire.Json(optional) pub skill_improvement_scope: Option<SettingScope>,
+    @wire.Json(optional) pub skill_improvement_excluded_skills: Option<Vec<str>>,
+    @wire.Json(optional) pub tool_output_overflow_chars: Option<Option<i64>>,
+    @wire.Json(optional) pub clear_tool_output_overflow_chars: Option<bool>,
+    @wire.Json(optional) pub preferred_child_model: Option<str>,
+    @wire.Json(optional) pub child_model_routing_mode: Option<ChildModelRoutingMode>,
+    @wire.Json(optional) pub preferred_child_model_ref: Option<str>,
+    @wire.Json(optional) pub allowed_child_model_refs: Option<Vec<str>>,
+    @wire.Json(optional, min: 1, max: 16) pub workflow_max_concurrent_agents: Option<u64>,
+    @wire.Json(optional) pub provider_options: Option<ProviderOptions>,
+    @wire.Json(optional) pub clear_provider_options: Option<bool>,
+    @wire.Json(optional) pub user_name: Option<str>,
+    @wire.Json(optional) pub user_profile: Option<UserProfile>,
+    @wire.Json(optional) pub feature_flags: Option<FeatureFlags>,
+    @wire.Json(optional) pub tool_calling: Option<ToolCallingDefaults>,
+    @wire.Json(optional) pub clear_tool_calling: Option<bool>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum SettingScope { User, All }
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum ChildModelRoutingMode { SameProvider, CrossProviderAllowlist }
+
+@derive(Copy, wire.Json)
+pub struct OpenaiOptions {
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub reasoning_summary: Option<ReasoningSummary>,
+    @wire.Json(optional) pub text_verbosity: Option<TextVerbosity>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ReasoningEffort { @wire.Json(name: "none") Nothing, Minimal, Light, Low, Medium, High, Xhigh, Max }
+
+@derive(Copy, Eq, wire.Json)
+pub enum ReasoningSummary { Auto, Concise, Detailed }
+
+@derive(Copy, Eq, wire.Json)
+pub enum TextVerbosity { Low, Medium, High }
+
+@derive(wire.Json)
+pub struct CodexOptions {
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub reasoning_summary: Option<ReasoningSummary>,
+    @wire.Json(optional) pub text_verbosity: Option<TextVerbosity>,
+    @wire.Json(optional) pub web_search_backend: Option<WebSearchBackend>,
+    @wire.Json(optional) pub web_search_fallback_backend: Option<WebSearchFallbackBackend>,
+    @wire.Json(optional) pub web_search_mode: Option<WebSearchMode>,
+    @wire.Json(optional) pub web_search: Option<WebSearch>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum WebSearchBackend { Native, Exa, Parallel, Perplexity }
+
+@derive(Copy, Eq, wire.Json)
+pub enum WebSearchFallbackBackend { Exa, Parallel, Perplexity }
+
+@derive(Copy, Eq, wire.Json)
+pub enum WebSearchMode { Disabled, Cached, Live }
+
+@derive(wire.Json)
+pub struct WebSearch {
+    @wire.Json(optional) pub context_size: Option<TextVerbosity>,
+    @wire.Json(optional) pub allowed_domains: Option<Vec<str>>,
+    @wire.Json(optional) pub location: Option<WebSearchLocation>,
+}
+
+@derive(wire.Json)
+pub struct WebSearchLocation {
+    @wire.Json(optional) pub country: Option<str>,
+    @wire.Json(optional) pub r#region: Option<str>,
+    @wire.Json(optional) pub city: Option<str>,
+    @wire.Json(optional) pub timezone: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct GoogleOptions {
+    @wire.Json(optional) pub native_web_search: Option<bool>,
+    @wire.Json(optional) pub native_image_search: Option<bool>,
+    @wire.Json(optional, min_items: 1) pub native_web_search_types: Option<Vec<NativeWebSearchType>>,
+    @wire.Json(optional) pub native_url_context: Option<bool>,
+    @wire.Json(optional) pub native_file_search: Option<FileSearchOption>,
+    @wire.Json(optional) pub native_google_maps: Option<GoogleMapsOption>,
+    @wire.Json(optional) pub thinking_config: Option<GoogleThinking>,
+    @wire.Json(optional) pub response_format: Option<std.json.Value>,
+    @wire.Json(optional, non_empty) pub response_mime_type: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum NativeWebSearchType { WebSearch, ImageSearch }
+
+@derive(wire.Json)
+@wire.Json(untagged)
+pub enum FileSearchOption {
+    @wire.Json(non_empty, min_items: 1) List(Vec<str>),
+    FileSearch(FileSearch),
+}
+
+@derive(wire.Json)
+pub struct FileSearch {
+    @wire.Json(optional) pub enabled: Option<bool>,
+    @wire.Json(optional, non_empty) pub store_names: Option<Vec<str>>,
+    @wire.Json(optional, non_empty) pub file_search_store_names: Option<Vec<str>>,
+    @wire.Json(optional, min: 1) pub top_k: Option<u64>,
+    @wire.Json(optional, non_empty) pub metadata_filter: Option<str>,
+}
+
+@derive(Copy, wire.Json)
+@wire.Json(untagged)
+pub enum GoogleMapsOption {
+    Flag(bool),
+    GoogleMaps(GoogleMaps),
+}
+
+@derive(Copy, wire.Json)
+pub struct GoogleMaps {
+    @wire.Json(optional) pub enabled: Option<bool>,
+    @wire.Json(optional) pub enable_widget: Option<bool>,
+    @wire.Json(optional) pub latitude: Option<f64>,
+    @wire.Json(optional) pub longitude: Option<f64>,
+}
+
+@derive(Copy, wire.Json)
+pub struct GoogleThinking {
+    @wire.Json(optional) pub thinking_level: Option<GoogleThinkingLevel>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum GoogleThinkingLevel { Minimal, Low, Medium, High, Xhigh, Dynamic }
+
+@derive(wire.Json)
+pub struct LmstudioOptions {
+    @wire.Json(optional) pub base_url: Option<str>,
+    @wire.Json(optional, min: 1) pub context_length: Option<u64>,
+    @wire.Json(optional) pub auto_load: Option<bool>,
+    @wire.Json(optional) pub reload_on_context_mismatch: Option<bool>,
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+@derive(Copy, wire.Json)
+pub struct AnthropicOptions {
+    @wire.Json(optional) pub effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub thinking: Option<AnthropicThinking>,
+}
+
+@derive(Copy, wire.Json)
+pub struct AnthropicThinking {
+    @wire.Json(name: "type", optional) pub kind: Option<AnthropicThinkingType>,
+    @wire.Json(optional, min: 1) pub budget_tokens: Option<u64>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum AnthropicThinkingType { Adaptive, Enabled, Disabled }
+
+@derive(Copy, wire.Json)
+pub struct BedrockOptions {
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub effort: Option<ReasoningEffort>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct UserProfile {
+    @wire.Json(optional) pub instructions: Option<str>,
+    @wire.Json(optional) pub work: Option<str>,
+    @wire.Json(optional) pub details: Option<str>,
+}
+
+@derive(Copy, wire.Json)
+@wire.Json(open)
+pub struct FeatureFlags {
+    @wire.Json(optional) pub workspace: Option<FeatureFlagsWorkspace>,
+}
+
+@derive(Copy, wire.Json)
+@wire.Json(open)
+pub struct FeatureFlagsWorkspace {}
+
+@derive(Copy, wire.Json)
+pub struct ToolCallingDefaults {
+    @wire.Json(optional) pub code_mode: Option<bool>,
+    @wire.Json(optional) pub deferred_tool_search: Option<bool>,
+    @wire.Json(optional) pub strategy: Option<ToolCallingStrategy>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ToolCallingStrategy { Auto, Native, Harness }
+
+/// `cowork/session/file/upload`
+@derive(wire.Json)
+pub struct SessionFileUploadParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub filename: str,
+    @wire.Json(non_empty) pub content_base64: str,
+}
+
+/// `cowork/session/delete`
+@derive(wire.Json)
+pub struct SessionDeleteParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub target_session_id: str,
+    @wire.Json(optional, non_empty) pub if_archived_at: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct SessionUsage {
+    @wire.Json(non_empty) pub session_id: str,
+    pub total_turns: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_tokens: u64,
+    @wire.Json(optional) pub total_cached_prompt_tokens: Option<u64>,
+    @wire.Json(optional) pub total_cache_write_prompt_tokens: Option<u64>,
+    @wire.Json(optional) pub total_reasoning_output_tokens: Option<u64>,
+    pub estimated_total_cost_usd: Option<f64>,
+    @wire.Json(optional) pub cost_breakdown: Option<CostBreakdown>,
+    pub cost_tracking_available: bool,
+    pub by_model: Vec<ModelUsage>,
+    pub turns: Vec<UsageTurn>,
+    pub budget_status: BudgetStatus,
+    @wire.Json(format: .DateTime) pub created_at: str,
+    @wire.Json(format: .DateTime) pub updated_at: str,
+}
+
+@derive(Copy, wire.Json)
+pub struct CostBreakdown {
+    pub input_cost_usd: f64,
+    pub cached_input_cost_usd: f64,
+    pub cache_write_input_cost_usd: f64,
+    pub output_cost_usd: f64,
+    pub other_cost_usd: f64,
+}
+
+@derive(wire.Json)
+pub struct ModelUsage {
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub model: str,
+    pub turns: u64,
+    pub total_prompt_tokens: u64,
+    pub total_completion_tokens: u64,
+    pub total_tokens: u64,
+    @wire.Json(optional) pub total_cached_prompt_tokens: Option<u64>,
+    @wire.Json(optional) pub total_cache_write_prompt_tokens: Option<u64>,
+    @wire.Json(optional) pub total_reasoning_output_tokens: Option<u64>,
+    pub estimated_cost_usd: Option<f64>,
+    @wire.Json(optional) pub cost_breakdown: Option<CostBreakdown>,
+}
+
+@derive(wire.Json)
+pub struct UsageTurn {
+    @wire.Json(non_empty) pub turn_id: str,
+    pub turn_index: u64,
+    @wire.Json(format: .DateTime) pub timestamp: str,
+    pub provider: ProviderId,
+    @wire.Json(non_empty) pub model: str,
+    pub usage: TurnUsage,
+    pub estimated_cost_usd: Option<f64>,
+    @wire.Json(optional) pub cost_breakdown: Option<Option<CostBreakdown>>,
+    pub pricing: Option<ModelPricing>,
+}
+
+@derive(wire.Json)
+pub struct TurnUsage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    @wire.Json(optional) pub cached_prompt_tokens: Option<u64>,
+    @wire.Json(optional) pub cache_write_prompt_tokens: Option<u64>,
+    @wire.Json(optional) pub reasoning_output_tokens: Option<u64>,
+    @wire.Json(optional) pub estimated_cost_usd: Option<f64>,
+}
+
+@derive(wire.Json)
+pub struct ModelPricing {
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+    @wire.Json(optional) pub cached_input_per_million: Option<f64>,
+    @wire.Json(optional) pub cache_write_input_per_million: Option<f64>,
+    @wire.Json(optional) pub long_context_threshold_tokens: Option<u64>,
+    @wire.Json(optional) pub long_context_input_per_million: Option<f64>,
+    @wire.Json(optional) pub long_context_output_per_million: Option<f64>,
+    @wire.Json(optional) pub long_context_cached_input_per_million: Option<f64>,
+}
+
+@derive(Copy, wire.Json)
+pub struct BudgetStatus {
+    pub configured: bool,
+    pub warn_at_usd: Option<f64>,
+    pub stop_at_usd: Option<f64>,
+    pub warning_triggered: bool,
+    pub stop_triggered: bool,
+    pub current_cost_usd: Option<f64>,
+}
+
+/// `cowork/session/title/set`
+@derive(wire.Json)
+pub struct SessionTitleSetResult {
+    pub event: SessionInfoNotice,
+}
+
+/// `cowork/session/info`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionInfoNotice {
+    @wire.Json(name: "type", always: "session_info") pub kind: () = (),
+    pub title: str,
+}
+
+/// `cowork/session/state/read`
+@derive(wire.Json)
+pub struct SessionStateReadResult {
+    @wire.Json(min_items: 1) pub events: Vec<SessionStateEvent>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type", case: "snake")
+pub enum SessionStateEvent {
+    ConfigUpdated(SessionConfigUpdatedNotice),
+    SessionSettings(SessionSettingsNotice),
+    SessionConfig(SessionConfigNotice),
+}
+
+/// `cowork/session/configUpdated`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionConfigUpdatedNotice {
+    @wire.Json(name: "type", always: "config_updated") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub config: SessionConfigUpdatedConfig,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionConfigUpdatedConfig {
+    pub provider: str,
+    pub model: str,
+    pub working_directory: str,
+    @wire.Json(optional) pub output_directory: Option<str>,
+    @wire.Json(optional) pub uploads_directory: Option<str>,
+}
+
+/// `cowork/session/settings`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionSettingsNotice {
+    @wire.Json(name: "type", always: "session_settings") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub enable_mcp: bool,
+    pub enable_memory: bool,
+    pub memory_require_approval: bool,
+}
+
+/// `cowork/session/config`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionConfigNotice {
+    @wire.Json(name: "type", always: "session_config") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub config: SessionConfig,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionConfig {
+    @wire.Json(optional) pub yolo: Option<bool>,
+    @wire.Json(optional) pub observability_enabled: Option<bool>,
+    @wire.Json(optional) pub backups_enabled: Option<bool>,
+    @wire.Json(optional) pub default_backups_enabled: Option<bool>,
+    @wire.Json(optional) pub enable_memory: Option<bool>,
+    @wire.Json(optional) pub memory_require_approval: Option<bool>,
+    @wire.Json(optional) pub advanced_memory: Option<bool>,
+    @wire.Json(optional) pub memory_generation_model: Option<str>,
+    @wire.Json(optional) pub skill_improvement_enabled: Option<bool>,
+    @wire.Json(optional) pub skill_improvement_model: Option<str>,
+    @wire.Json(optional) pub skill_improvement_scope: Option<SettingScope>,
+    @wire.Json(optional) pub skill_improvement_excluded_skills: Option<Vec<str>>,
+    @wire.Json(optional) pub preferred_child_model: Option<str>,
+    @wire.Json(optional) pub child_model_routing_mode: Option<ChildModelRoutingMode>,
+    @wire.Json(optional) pub preferred_child_model_ref: Option<str>,
+    @wire.Json(optional) pub allowed_child_model_refs: Option<Vec<str>>,
+    @wire.Json(optional) pub max_steps: Option<u64>,
+    @wire.Json(optional, min: 1, max: 16) pub workflow_max_concurrent_agents: Option<u64>,
+    @wire.Json(optional) pub tool_output_overflow_chars: Option<Option<i64>>,
+    @wire.Json(optional) pub default_tool_output_overflow_chars: Option<Option<i64>>,
+    @wire.Json(optional) pub provider_options: Option<ProviderOptions>,
+    @wire.Json(optional) pub user_name: Option<str>,
+    @wire.Json(optional) pub user_profile: Option<UserProfile>,
+    @wire.Json(optional) pub feature_flags: Option<FeatureFlags>,
+    @wire.Json(optional) pub tool_calling: Option<ToolCallingConfig>,
+    @wire.Json(optional) pub default_tool_calling: Option<Option<ToolCallingConfig>>,
+}
+
+@derive(Copy, wire.Json)
+pub struct ToolCallingConfig {
+    pub code_mode: bool,
+    pub deferred_tool_search: bool,
+    pub strategy: ToolCallingStrategy,
+}
+
+/// `cowork/session/model/set`
+@derive(wire.Json)
+pub struct SessionModelSetResult {
+    pub event: SessionConfigUpdatedNotice,
+}
+
+/// `cowork/session/usageBudget/set`
+@derive(Copy, wire.Json)
+pub struct SessionUsageBudgetSetResult {
+    pub event: SessionUsageNotice,
+}
+
+/// `cowork/session/usage`
+@derive(Copy, wire.Json)
+@wire.Json(open)
+pub struct SessionUsageNotice {
+    @wire.Json(name: "type", always: "session_usage") pub kind: () = (),
+}
+
+/// `cowork/session/config/set`, `cowork/session/defaults/apply`
+@derive(wire.Json)
+pub struct SessionConfigSnapshot {
+    pub event: SessionConfigNotice,
+}
+
+/// `cowork/session/harnessContext/get`, `cowork/session/harnessContext/set`
+@derive(Copy, wire.Json)
+pub struct HarnessContextResult {
+    pub event: HarnessContextEvent,
+}
+
+@derive(Copy, wire.Json)
+@wire.Json(open)
+pub struct HarnessContextEvent {
+    @wire.Json(name: "type", always: "harness_context") pub kind: () = (),
+}
+
+/// `cowork/session/file/upload`
+@derive(wire.Json)
+pub struct SessionFileUploadResult {
+    pub event: FileUploadedEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct FileUploadedEvent {
+    @wire.Json(name: "type", always: "file_uploaded") pub kind: () = (),
+    @wire.Json(non_empty) pub filename: str,
+    @wire.Json(non_empty) pub path: str,
+}
+
+/// `cowork/session/delete`
+@derive(Copy, wire.Json)
+pub struct SessionDeleteResult {
+    pub event: SessionDeletedEvent,
+}
+
+@derive(Copy, wire.Json)
+@wire.Json(open)
+pub struct SessionDeletedEvent {
+    @wire.Json(name: "type", always: "session_deleted") pub kind: () = (),
+}
+
+/// `cowork/session/steerAccepted`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionSteerAcceptedNotice {
+    @wire.Json(name: "type", always: "steer_accepted") pub kind: () = (),
+    @wire.Json(non_empty) pub turn_id: str,
+    pub text: str,
+    @wire.Json(optional, non_empty) pub client_message_id: Option<str>,
+    @wire.Json(optional, non_empty) pub steer_request_id: Option<str>,
+}
+
+/// `cowork/session/turnUsage`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionTurnUsageNotice {
+    @wire.Json(name: "type", always: "turn_usage") pub kind: () = (),
+    @wire.Json(non_empty) pub turn_id: str,
+}
+
+/// `cowork/session/budgetWarning`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionBudgetWarningNotice {
+    @wire.Json(name: "type", always: "budget_warning") pub kind: () = (),
+    pub message: str,
+}
+
+/// `cowork/session/budgetExceeded`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct SessionBudgetExceededNotice {
+    @wire.Json(name: "type", always: "budget_exceeded") pub kind: () = (),
+    pub message: str,
+}
+
+/// `cowork/session/backupState`
+@derive(Copy, wire.Json)
+@wire.Json(open)
+pub struct SessionBackupStateNotice {
+    @wire.Json(name: "type", always: "session_backup_state") pub kind: () = (),
+}
+
+/// `cowork/log`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct LogNotice {
+    @wire.Json(name: "type", always: "log") pub kind: () = (),
+    pub line: str,
+}
+
+/// `cowork/todos`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct TodosNotice {
+    @wire.Json(name: "type", always: "todos") pub kind: () = (),
+    pub todos: Vec<std.json.Value>,
+}

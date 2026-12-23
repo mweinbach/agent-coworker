@@ -1,0 +1,45 @@
+/// Writes the protocol's JSON Schema from the Blood types.
+///
+///     protocol-schema FILE            rewrite FILE
+///     protocol-schema --check FILE    exit 1 if FILE is out of date
+///
+/// FILE has to exist, because its `task/*` methods are carried over. See `protocol.schema`.
+namespace protocol_schema
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let check = args.len() == 2 && args[0] == "--check"
+        if !check && args.len() != 1 || args[args.len() - 1].starts_with("-") {
+            std.sys.Stdio.eprintln("usage: protocol-schema [--check] FILE")
+            return 2
+        }
+        let path = args[args.len() - 1]
+        try { run(path, check)? } catch {
+            std.sys.IoError { .. } => failed("can't read or write $path")
+            std.Malformed { .. } => failed("$path is not UTF-8")
+            std.json.Bad { .. } => failed("$path is not JSON")
+        }
+    }
+}
+
+priv fn run(path: str, check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let old = std.sys.Fs.read_text(path)?
+    let new = updated(old)?
+    if new == old { return 0 }
+    if check { return failed("$path is out of date. Run protocol-schema $path.") }
+    std.sys.write_text(path, new)?
+    0
+}
+
+/// The schema file's new text, given its old text.
+fn updated(old: str) -> str fails { std.json.Bad } {
+    let text = protocol.schema(std.json.Value.parse(old)?).encode()
+    text.push("\n")
+    text
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("protocol-schema: $why")
+    1
+}

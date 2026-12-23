@@ -1,0 +1,25 @@
+namespace wire
+
+@derive(wire.Methods)
+enum Ask {
+    @wire.Methods(name: "job/start") Start(Job),
+    @wire.Methods(name: "job/load") Load(Loose),
+}
+
+test "a method table reads, writes and describes each method" {
+    let body = std.json.Value.parse(r#"{"a":true,"extra":{"x":1}}"#)?
+    let .Some(ask) = Ask.decode("job/load", body)? else { assert false; return }
+    assert ask.method() == "job/load"
+    let w = std.json.Writer.new()
+    ask.encode(mut w)
+    assert w.finish() == body.encode()
+    assert Ask.names() == ["job/start", "job/load"]
+    assert Ask.schema().get("properties")?.get("job/load")? == schema<Loose>()
+}
+
+test "an unknown method is not an error, and a bad body is" {
+    assert Ask.decode("job/stop", std.json.Value.Null)? is .None
+    let empty = std.json.object().finish()
+    let path = try { let _ = Ask.decode("job/start", empty)?; "" } catch { Invalid { path, .. } => path }
+    assert path == ".id"
+}

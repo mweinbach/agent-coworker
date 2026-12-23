@@ -1,0 +1,382 @@
+/// Plugins and marketplaces.
+namespace protocol
+
+@derive(Copy, Eq, wire.Json)
+pub enum InstallScope { Workspace, User }
+
+/// `cowork/plugins/read` and 5 more.
+@derive(wire.Json)
+pub struct PluginsReadParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub plugin_id: str,
+    @wire.Json(optional) pub scope: Option<InstallScope>,
+}
+
+/// `cowork/plugins/install/preview`, `cowork/plugins/install`
+@derive(wire.Json)
+pub struct PluginsInstallPreviewParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub source_input: str,
+    pub target_scope: InstallScope,
+}
+
+/// `cowork/marketplaces/detail`, `cowork/marketplaces/remove`
+@derive(wire.Json)
+pub struct CwdIdParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub id: str,
+}
+
+/// `cowork/marketplaces/add`
+@derive(wire.Json)
+pub struct MarketplacesAddParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub source_input: str,
+}
+
+/// `cowork/plugins/catalog/read`
+@derive(wire.Json)
+pub struct PluginsCatalogReadResult {
+    pub event: PluginsCatalogEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginsCatalogEvent {
+    @wire.Json(name: "type", always: "plugins_catalog") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub catalog: PluginsCatalog,
+    @wire.Json(optional) pub available_plugins_partial: Option<bool>,
+    @wire.Json(optional) pub cleared_mutation_pending_keys: Option<Vec<str>>,
+}
+
+@derive(wire.Json)
+pub struct PluginsCatalog {
+    pub plugins: Vec<CatalogPlugin>,
+    pub available_plugins: Vec<AvailablePlugin>,
+    pub warnings: Vec<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct CatalogPlugin {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub display_name: str,
+    pub description: str,
+    pub scope: InstallScope,
+    pub discovery_kind: DiscoveryKind,
+    @wire.Json(always_json: "true") pub installed: () = (),
+    pub enabled: bool,
+    pub root_dir: str,
+    pub manifest_path: str,
+    pub skills_path: str,
+    @wire.Json(optional) pub mcp_path: Option<str>,
+    @wire.Json(optional) pub app_path: Option<str>,
+    @wire.Json(optional) pub version: Option<str>,
+    @wire.Json(optional) pub author_name: Option<str>,
+    @wire.Json(optional) pub homepage: Option<str>,
+    @wire.Json(optional) pub repository: Option<str>,
+    @wire.Json(optional) pub license: Option<str>,
+    @wire.Json(optional) pub keywords: Option<Vec<str>>,
+    @wire.Json(name: "interface", optional) pub interface_value: Option<PluginInterface>,
+    @wire.Json(optional) pub marketplace: Option<PluginMarketplace>,
+    @wire.Json(optional) pub install_source: Option<str>,
+    @wire.Json(optional, format: .Sha256Uri) pub installed_source_hash: Option<str>,
+    @wire.Json(optional, format: .Sha256Uri) pub latest_source_hash: Option<str>,
+    @wire.Json(optional) pub update_available: Option<bool>,
+    @wire.Json(optional) pub update_check_reason: Option<str>,
+    pub skills: Vec<PluginSkill>,
+    pub mcp_servers: Vec<str>,
+    pub apps: Vec<PluginApp>,
+    pub warnings: Vec<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum DiscoveryKind { Marketplace, Direct }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginInterface {
+    @wire.Json(optional) pub display_name: Option<str>,
+    @wire.Json(optional) pub short_description: Option<str>,
+    @wire.Json(optional) pub long_description: Option<str>,
+    @wire.Json(optional) pub developer_name: Option<str>,
+    @wire.Json(optional) pub category: Option<str>,
+    @wire.Json(optional) pub capabilities: Option<Vec<str>>,
+    @wire.Json(name: "websiteURL", optional) pub website_url: Option<str>,
+    @wire.Json(name: "privacyPolicyURL", optional) pub privacy_policy_url: Option<str>,
+    @wire.Json(name: "termsOfServiceURL", optional) pub terms_of_service_url: Option<str>,
+    @wire.Json(optional) pub default_prompt: Option<Vec<str>>,
+    @wire.Json(optional) pub brand_color: Option<str>,
+    @wire.Json(optional) pub composer_icon: Option<str>,
+    @wire.Json(optional) pub logo: Option<str>,
+    @wire.Json(optional) pub screenshots: Option<Vec<str>>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginMarketplace {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub display_name: Option<str>,
+    @wire.Json(optional) pub category: Option<str>,
+    @wire.Json(optional) pub installation_policy: Option<str>,
+    @wire.Json(optional) pub authentication_policy: Option<str>,
+    @wire.Json(optional, format: .Sha256Uri) pub source_hash: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginSkill {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub raw_name: str,
+    pub description: str,
+    pub enabled: bool,
+    pub root_dir: str,
+    pub skill_path: str,
+    pub triggers: Vec<str>,
+    @wire.Json(name: "interface", optional) pub interface_value: Option<SkillInterface>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginApp {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub display_name: str,
+    @wire.Json(optional) pub description: Option<str>,
+    @wire.Json(optional) pub auth_type: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AvailablePlugin {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub display_name: str,
+    pub description: str,
+    @wire.Json(always: "user") pub scope: () = (),
+    @wire.Json(always: "marketplace") pub discovery_kind: () = (),
+    @wire.Json(always_json: "false") pub installed: () = (),
+    @wire.Json(always_json: "false") pub enabled: () = (),
+    @wire.Json(name: "interface", optional) pub interface_value: Option<PluginInterface>,
+    pub marketplace: PluginMarketplace,
+    pub install_source: str,
+    pub warnings: Vec<str>,
+}
+
+/// `cowork/plugins/read`
+@derive(wire.Json)
+pub struct PluginsReadResult {
+    pub event: PluginDetailEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginDetailEvent {
+    @wire.Json(name: "type", always: "plugin_detail") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub plugin: Option<PluginDetail>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "installed")
+pub enum PluginDetail {
+    @wire.Json(name: "true")
+    Ok(CatalogPlugin),
+    @wire.Json(name: "false")
+    Failed(AvailablePlugin),
+}
+
+/// `cowork/plugins/install/preview`
+@derive(wire.Json)
+pub struct PluginsInstallPreviewResult {
+    pub event: PluginInstallPreviewEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginInstallPreviewEvent {
+    @wire.Json(name: "type", always: "plugin_install_preview") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub preview: PluginInstallPreview,
+    @wire.Json(optional) pub from_user_preview_request: Option<bool>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginInstallPreview {
+    pub source: PluginInstallPreviewSource,
+    pub target_scope: InstallScope,
+    pub candidates: Vec<PluginInstallCandidate>,
+    pub warnings: Vec<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginInstallPreviewSource {
+    pub kind: PluginSourceKind,
+    pub raw: str,
+    pub display_source: str,
+    @wire.Json(optional) pub url: Option<str>,
+    @wire.Json(optional) pub repo: Option<str>,
+    @wire.Json(optional) pub ref: Option<str>,
+    @wire.Json(optional) pub subdir: Option<str>,
+    @wire.Json(optional) pub ref_path: Option<str>,
+    @wire.Json(optional) pub local_path: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum PluginSourceKind { GithubRepo, GithubTree, GithubBlob, GithubRaw, GithubShorthand, LocalPath }
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginInstallCandidate {
+    @wire.Json(non_empty) pub plugin_id: str,
+    pub display_name: str,
+    pub description: str,
+    pub relative_root_path: str,
+    @wire.Json(optional) pub conflicts_with_plugin_id: Option<str>,
+    @wire.Json(optional) pub conflicts_with_scope: Option<InstallScope>,
+    pub would_be_primary: bool,
+    pub diagnostics: Vec<InstallDiagnostic>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type", case: "snake")
+pub enum PluginOrSkillsEvent {
+    PluginInstallPreview(PluginInstallPreviewEvent),
+    SkillsList(SkillsListEvent),
+    SkillsCatalog(SkillsCatalogEvent),
+    PluginsCatalog(PluginsCatalogEvent),
+    McpServers(McpServersEvent),
+    PluginDetail(PluginDetailEvent),
+}
+
+/// `cowork/plugins/enable`, `cowork/plugins/disable`, `cowork/plugins/delete`
+@derive(wire.Json)
+pub struct PluginOrCatalogEventsResult {
+    pub events: Vec<PluginOrCatalogEvent>,
+}
+
+@derive(wire.Json)
+@wire.Json(tag: "type", case: "snake")
+pub enum PluginOrCatalogEvent {
+    SkillsList(SkillsListEvent),
+    SkillsCatalog(SkillsCatalogEvent),
+    PluginsCatalog(PluginsCatalogEvent),
+    McpServers(McpServersEvent),
+}
+
+/// `cowork/plugins/checkUpdate`
+@derive(wire.Json)
+pub struct PluginsCheckUpdateResult {
+    pub event: PluginUpdateCheckEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct PluginUpdateCheckEvent {
+    @wire.Json(name: "type", always: "plugin_update_check") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub result: PluginUpdateCheckResult,
+}
+
+@derive(wire.Json)
+pub struct PluginUpdateCheckResult {
+    @wire.Json(non_empty) pub plugin_id: str,
+    @wire.Json(optional) pub scope: Option<InstallScope>,
+    pub can_update: bool,
+    @wire.Json(optional) pub reason: Option<str>,
+    @wire.Json(optional) pub preview: Option<PluginInstallPreview>,
+    @wire.Json(optional, format: .Sha256Uri) pub installed_source_hash: Option<str>,
+    @wire.Json(optional, format: .Sha256Uri) pub latest_source_hash: Option<str>,
+}
+
+/// `cowork/marketplaces/read`, `cowork/marketplaces/add`, `cowork/marketplaces/remove`
+@derive(wire.Json)
+pub struct MarketplacesListResult {
+    pub event: MarketplacesListEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct MarketplacesListEvent {
+    @wire.Json(name: "type", always: "marketplaces_list") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub marketplaces: Vec<Marketplace>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct Marketplace {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub repo: str,
+    @wire.Json(non_empty) pub ref: str,
+    @wire.Json(non_empty) pub url: str,
+    @wire.Json(non_empty) pub marketplace_path: str,
+    pub built_in: bool,
+    @wire.Json(optional) pub display_name: Option<str>,
+    @wire.Json(optional) pub plugin_count: Option<f64>,
+    @wire.Json(optional) pub skill_count: Option<f64>,
+    @wire.Json(optional) pub fetch_error: Option<str>,
+    @wire.Json(optional) pub added_at: Option<str>,
+}
+
+/// `cowork/marketplaces/detail`
+@derive(wire.Json)
+pub struct MarketplacesDetailResult {
+    pub event: MarketplaceDetailEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct MarketplaceDetailEvent {
+    @wire.Json(name: "type", always: "marketplace_detail") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub detail: MarketplaceDetail,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct MarketplaceDetail {
+    pub source: Marketplace,
+    pub plugins: Vec<MarketplacePlugin>,
+    pub skills: Vec<MarketplaceSkill>,
+    pub connectors: Vec<MarketplaceConnector>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct MarketplacePlugin {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub display_name: str,
+    @wire.Json(optional) pub category: Option<str>,
+    @wire.Json(optional) pub icon: Option<str>,
+    pub installed: bool,
+    @wire.Json(optional) pub enabled: Option<bool>,
+    @wire.Json(optional) pub install_source: Option<str>,
+    pub skills: Vec<str>,
+    pub mcp_servers: Vec<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct MarketplaceSkill {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub display_name: str,
+    @wire.Json(optional) pub category: Option<str>,
+    @wire.Json(optional) pub icon: Option<str>,
+    pub installed: bool,
+    @wire.Json(optional) pub enabled: Option<bool>,
+    @wire.Json(optional) pub install_source: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct MarketplaceConnector {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(non_empty) pub plugin_name: str,
+    @wire.Json(non_empty) pub plugin_display_name: str,
+    pub installed: bool,
+}

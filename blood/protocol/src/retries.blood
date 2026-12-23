@@ -1,0 +1,99 @@
+/// Hides retried tools from clients that don't know about them.
+///
+/// A client that wants to see retries says so with `toolRetryLineage` when it connects. For any other
+/// client, a tool loses `retryOf` and `inputDigest`, and the hidden user message that asks for the retry
+/// goes away.
+namespace protocol
+
+/// The message only exists to ask for a retry.
+const RETRY_TURN: str = "cowork.toolRetryTurn"
+/// Details about a retry, on a message worth showing.
+const RETRY_METADATA: str = "cowork.toolRetryMetadata"
+
+/// `.None` if the whole notification is about something hidden. Don't send it.
+pub fn Notice.without_retries(notice: Notice) -> Option<Notice> {
+    match notice.clone() {
+        Notice.TurnStarted(n) => {
+            n.turn = clean_turn(n.turn)
+            .Some(Notice.TurnStarted(n))
+        }
+        Notice.ItemStarted(n) => {
+            n.item = clean_item(n.item) ?? { return .None }
+            .Some(Notice.ItemStarted(n))
+        }
+        Notice.ItemCompleted(n) => {
+            n.item = clean_item(n.item) ?? { return .None }
+            .Some(Notice.ItemCompleted(n))
+        }
+        other => .Some(other)
+    }
+}
+
+pub fn Reply.without_retries(reply: Reply) -> Reply {
+    match reply.clone() {
+        Reply.ThreadRead(r) => Reply.ThreadRead(clean_thread(r))
+        Reply.ThreadHydrate(r) => Reply.ThreadHydrate(clean_thread(r))
+        other => other
+    }
+}
+
+priv fn clean_thread(r: ThreadReadResult) -> ThreadReadResult {
+    let out = r.clone()
+    if r.thread.turns is .Some(turns) { out.thread.turns = .Some([clean_turn(t) for t in turns]) }
+    if r.cowork_snapshot is .Some(snapshot) {
+        let clean = snapshot.clone()
+        clean.feed = []
+        for item in snapshot.feed { if clean_feed_item(item) is .Some(kept) { clean.feed.push(kept.clone()) } }
+        out.cowork_snapshot = .Some(clean)
+    }
+    out
+}
+
+priv fn clean_turn(t: Turn) -> Turn {
+    let out = Turn { id: t.id.clone(), status: t.status.clone(), items: [] }
+    for item in t.items { if clean_item(item) is .Some(kept) { out.items.push(kept.clone()) } }
+    out
+}
+
+priv fn clean_item(item: TurnItem) -> Option<TurnItem> {
+    .Some(match item.clone() {
+        TurnItem.UserMessage { id, content, client_message_id, steer_request_id, annotations } => {
+            if asks_for_retry(annotations) { return .None }
+            TurnItem.UserMessage { id, content, client_message_id, steer_request_id, annotations: clean_annotations(annotations) }
+        }
+        TurnItem.ToolCall { id, tool_name, state, args, result, approval, .. } =>
+            TurnItem.ToolCall { id, tool_name, state, args, result, retry_of: .None, input_digest: .None, approval }
+        other => other
+    })
+}
+
+priv fn clean_feed_item(item: FeedItem) -> Option<FeedItem> {
+    .Some(match item.clone() {
+        FeedItem.Message { id, role, ts, text, annotations } => {
+            if role == MessageRole.User && asks_for_retry(annotations) { return .None }
+            FeedItem.Message { id, role, ts, text, annotations: clean_annotations(annotations) }
+        }
+        FeedItem.Tool { id, ts, name, state, args, result, completed_at, approval, .. } =>
+            FeedItem.Tool { id, ts, name, state, args, result, retry_of: .None, input_digest: .None, completed_at, approval }
+        other => other
+    })
+}
+
+priv fn asks_for_retry(annotations: Option<Vec<Map<str, std.json.Value>>>) -> bool {
+    let .Some(all) = annotations else { return false }
+    for a in all { if kind_of(a) == RETRY_TURN { return true } }
+    false
+}
+
+/// `.None` when none are left, so the key goes too.
+priv fn clean_annotations(annotations: Option<Vec<Map<str, std.json.Value>>>) -> Option<Vec<Map<str, std.json.Value>>> {
+    let .Some(all) = annotations else { return .None }
+    let kept: Vec<Map<str, std.json.Value>> = []
+    for a in all { if kind_of(a) != RETRY_TURN && kind_of(a) != RETRY_METADATA { kept.push(a.clone()) } }
+    if kept.is_empty() { .None } else { .Some(kept) }
+}
+
+priv fn kind_of(annotation: Map<str, std.json.Value>) -> str {
+    let .Some(kind) = annotation.lookup("type") else { return "" }
+    kind.as_str() ?? ""
+}

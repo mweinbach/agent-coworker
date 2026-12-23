@@ -1,0 +1,351 @@
+/// Child agents, workflows and agent profiles.
+namespace protocol
+
+/// `cowork/session/agent/spawn`
+@derive(wire.Json)
+pub struct SessionAgentSpawnParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub message: str,
+    @wire.Json(optional) pub role: Option<AgentRole>,
+    @wire.Json(optional, non_empty) pub profile_ref: Option<str>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional, non_empty) pub nickname: Option<str>,
+    @wire.Json(optional) pub task_type: Option<AgentTaskType>,
+    @wire.Json(optional, non_empty) pub target_paths: Option<Vec<str>>,
+    @wire.Json(optional) pub context_mode: Option<AgentContextMode>,
+    @wire.Json(optional, non_empty) pub briefing: Option<str>,
+    @wire.Json(optional) pub include_parent_todos: Option<bool>,
+    @wire.Json(optional) pub include_harness_context: Option<bool>,
+    @wire.Json(optional) pub fork_context: Option<bool>,
+    @wire.Json(optional, non_empty) pub system_prompt_suffix: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum AgentRole { Default, Explorer, Research, Worker, Reviewer }
+
+@derive(Copy, Eq, wire.Json)
+pub enum AgentTaskType { Research, Plan, Implement, Verify }
+
+@derive(Copy, Eq, wire.Json)
+pub enum AgentContextMode { @wire.Json(name: "none") Nothing, Brief, Full }
+
+/// `cowork/session/agent/input/send`
+@derive(wire.Json)
+pub struct SessionAgentInputSendParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub agent_id: str,
+    @wire.Json(non_empty) pub message: str,
+    @wire.Json(optional) pub interrupt: Option<bool>,
+}
+
+/// `cowork/session/agent/wait`
+@derive(wire.Json)
+pub struct SessionAgentWaitParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty, min_items: 1) pub agent_ids: Vec<str>,
+    @wire.Json(optional) pub timeout_ms: Option<u64>,
+    @wire.Json(optional) pub mode: Option<SessionAgentWaitMode>,
+    @wire.Json(optional) pub include_final_message: Option<bool>,
+    @wire.Json(optional) pub include_report: Option<bool>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum SessionAgentWaitMode { Any, All }
+
+/// `cowork/session/agent/inspect`, `cowork/session/agent/resume`, `cowork/session/agent/close`
+@derive(wire.Json)
+pub struct ThreadIdAgentIdParams {
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub agent_id: str,
+}
+
+/// `cowork/agentProfiles/upsert`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AgentProfilesUpsertParams {
+    @wire.Json(optional) pub cwd: Option<str>,
+    pub profile: AgentProfileInput,
+}
+
+@derive(wire.Json)
+pub struct AgentProfileInput {
+    @wire.Json(always_json: "1") pub version: () = (),
+    @wire.Json(non_empty, max: 80, format: .Slug) pub id: str,
+    @wire.Json(non_empty, max: 120) pub display_name: str,
+    @wire.Json(max: 2000) pub description: str,
+    pub enabled: bool,
+    pub base_role: AgentRole,
+    @wire.Json(max: 40000) pub prompt: str,
+    @wire.Json(non_empty, max: 160) pub allowed_built_in_tools: Vec<str>,
+    @wire.Json(non_empty, max: 160) pub allowed_mcp_servers: Vec<str>,
+    @wire.Json(non_empty, max: 160) pub skill_names: Vec<str>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub default_task_type: Option<AgentTaskType>,
+    @wire.Json(optional) pub default_context_mode: Option<AgentContextMode>,
+    pub scope: ProfileScope,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ProfileScope { Global, Workspace }
+
+/// `cowork/agentProfiles/delete`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AgentProfilesDeleteParams {
+    @wire.Json(optional) pub cwd: Option<str>,
+    pub scope: ProfileScope,
+    @wire.Json(non_empty) pub id: str,
+}
+
+/// `cowork/agentProfiles/copy`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AgentProfilesCopyParams {
+    @wire.Json(optional) pub cwd: Option<str>,
+    pub copy: AgentProfileCopy,
+}
+
+@derive(wire.Json)
+pub struct AgentProfileCopy {
+    @wire.Json(non_empty) pub source_ref: str,
+    pub target_scope: ProfileScope,
+    @wire.Json(optional, non_empty, max: 80, format: .Slug) pub target_id: Option<str>,
+    @wire.Json(optional, non_empty, max: 120) pub target_display_name: Option<str>,
+}
+
+/// `cowork/agentProfiles/workspaceAvailability/set`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AgentProfilesWorkspaceAvailabilitySetParams {
+    @wire.Json(optional) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub id: str,
+    pub disabled: bool,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum AgentMode { Collaborative, Delegate }
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum AgentExecution { PendingInit, Running, Completed, Errored, Closed }
+
+@derive(wire.Json)
+pub struct AgentSnapshot {
+    @wire.Json(non_empty) pub agent_id: str,
+    @wire.Json(non_empty) pub parent_session_id: str,
+    pub role: AgentRole,
+    pub mode: AgentMode,
+    pub depth: u64,
+    @wire.Json(optional, non_empty) pub nickname: Option<str>,
+    @wire.Json(optional) pub task_type: Option<AgentTaskType>,
+    @wire.Json(optional, non_empty) pub target_paths: Option<Vec<str>>,
+    @wire.Json(optional) pub profile: Option<AgentSnapshotProfile>,
+    @wire.Json(optional, non_empty) pub requested_model: Option<str>,
+    @wire.Json(non_empty) pub effective_model: str,
+    @wire.Json(optional) pub requested_reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub effective_reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(non_empty) pub title: str,
+    pub provider: ProviderId,
+    @wire.Json(format: .DateTime) pub created_at: str,
+    @wire.Json(format: .DateTime) pub updated_at: str,
+    pub lifecycle_state: AgentLifecycle,
+    pub execution_state: AgentExecution,
+    pub busy: bool,
+    @wire.Json(optional, non_empty) pub last_message_preview: Option<str>,
+    @wire.Json(optional) pub session_usage: Option<Option<SessionUsage>>,
+    @wire.Json(optional) pub last_turn_usage: Option<Option<TurnUsage>>,
+}
+
+@derive(wire.Json)
+pub struct AgentSnapshotProfile {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(non_empty) pub ref: str,
+    pub scope: ProfileScope,
+    @wire.Json(non_empty) pub display_name: str,
+    pub description: str,
+    pub base_role: AgentRole,
+    pub prompt: str,
+    @wire.Json(non_empty) pub allowed_built_in_tools: Vec<str>,
+    @wire.Json(non_empty) pub allowed_mcp_servers: Vec<str>,
+    @wire.Json(non_empty) pub skill_names: Vec<str>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub default_task_type: Option<AgentTaskType>,
+    @wire.Json(optional) pub default_context_mode: Option<AgentContextMode>,
+    @wire.Json(format: .DateTime) pub resolved_at: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum AgentLifecycle { Active, Closed }
+
+/// `cowork/session/agent/inspect`
+@derive(wire.Json)
+pub struct SessionAgentInspectResult {
+    pub event: SessionAgentInspectEvent,
+}
+
+@derive(wire.Json)
+pub struct SessionAgentInspectEvent {
+    pub agent: AgentSnapshot,
+    pub latest_assistant_text: Option<str>,
+    pub parsed_report: Option<AgentReport>,
+    pub report_required: bool,
+    pub report_found: bool,
+    pub report_valid: bool,
+    pub report_block_count: u64,
+    pub report_diagnostic: Option<str>,
+    pub session_usage: Option<SessionUsage>,
+    pub last_turn_usage: Option<TurnUsage>,
+}
+
+@derive(wire.Json)
+pub struct AgentReport {
+    pub status: AgentReportStatus,
+    @wire.Json(non_empty) pub summary: str,
+    @wire.Json(optional, non_empty) pub files_changed: Option<Vec<str>>,
+    @wire.Json(optional, non_empty) pub files_read: Option<Vec<str>>,
+    @wire.Json(optional) pub verification: Option<Vec<ReportVerification>>,
+    @wire.Json(optional, non_empty) pub residual_risks: Option<Vec<str>>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum AgentReportStatus { Completed, Blocked, Failed }
+
+@derive(wire.Json)
+pub struct ReportVerification {
+    @wire.Json(non_empty) pub command: str,
+    pub outcome: VerificationOutcome,
+    @wire.Json(optional, non_empty) pub notes: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum VerificationOutcome { Passed, Failed }
+
+/// `cowork/agentProfiles/catalog/read` and 4 more.
+@derive(wire.Json)
+pub struct AgentProfilesCatalogSnapshot {
+    pub event: AgentProfilesCatalogNotice,
+}
+
+/// `cowork/agentProfiles/catalog`
+@derive(wire.Json)
+pub struct AgentProfilesCatalogNotice {
+    @wire.Json(name: "type", always: "agent_profiles_catalog") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub catalog: ProfileCatalog,
+}
+
+@derive(wire.Json)
+pub struct ProfileCatalog {
+    pub profiles: Vec<ProfileEntry>,
+    pub effective_profiles: Vec<ProfileEntry>,
+    pub diagnostics: Vec<ProfileDiagnostic>,
+    pub roots: ProfileRoots,
+}
+
+@derive(wire.Json)
+pub struct ProfileEntry {
+    pub scope: ProfileScope,
+    @wire.Json(optional) pub path: Option<str>,
+    @wire.Json(optional) pub built_in: Option<bool>,
+    @wire.Json(optional) pub locked: Option<bool>,
+    pub effective: bool,
+    pub shadowed: bool,
+    @wire.Json(optional) pub workspace_disabled: Option<bool>,
+    pub profile: AgentProfile,
+}
+
+@derive(wire.Json)
+pub struct AgentProfile {
+    @wire.Json(always_json: "1") pub version: () = (),
+    @wire.Json(non_empty, max: 80, format: .Slug) pub id: str,
+    @wire.Json(non_empty, max: 120) pub display_name: str,
+    @wire.Json(max: 2000) pub description: str,
+    pub enabled: bool,
+    pub base_role: AgentRole,
+    @wire.Json(max: 40000) pub prompt: str,
+    @wire.Json(non_empty, max: 160) pub allowed_built_in_tools: Vec<str>,
+    @wire.Json(non_empty, max: 160) pub allowed_mcp_servers: Vec<str>,
+    @wire.Json(non_empty, max: 160) pub skill_names: Vec<str>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+    @wire.Json(optional) pub reasoning_effort: Option<ReasoningEffort>,
+    @wire.Json(optional) pub default_task_type: Option<AgentTaskType>,
+    @wire.Json(optional) pub default_context_mode: Option<AgentContextMode>,
+}
+
+@derive(wire.Json)
+pub struct ProfileDiagnostic {
+    pub scope: ProfileScope,
+    pub path: str,
+    pub severity: DiagnosticSeverity,
+    @wire.Json(non_empty) pub message: str,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum DiagnosticSeverity { Error, Warning }
+
+@derive(wire.Json)
+pub struct ProfileRoots {
+    pub global_dir: str,
+    pub workspace_dir: str,
+}
+
+/// `cowork/session/agentList`
+@derive(wire.Json)
+pub struct SessionAgentListNotice {
+    @wire.Json(name: "type", always: "agent_list") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub agents: Vec<AgentSnapshot>,
+}
+
+/// `cowork/session/agentSpawned`
+@derive(wire.Json)
+pub struct SessionAgentSpawnedNotice {
+    @wire.Json(name: "type", always: "agent_spawned") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub agent: AgentSnapshot,
+}
+
+/// `cowork/session/agentStatus`
+@derive(wire.Json)
+pub struct SessionAgentStatusNotice {
+    @wire.Json(name: "type", always: "agent_status") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub agent: AgentSnapshot,
+}
+
+/// `cowork/session/agentWaitResult`
+@derive(wire.Json)
+pub struct SessionAgentWaitResultNotice {
+    @wire.Json(name: "type", always: "agent_wait_result") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    @wire.Json(non_empty, min_items: 1) pub agent_ids: Vec<str>,
+    pub timed_out: bool,
+    pub mode: SessionAgentWaitMode,
+    pub agents: Vec<AgentSnapshot>,
+    @wire.Json(non_empty) pub ready_agent_ids: Vec<str>,
+    @wire.Json(non_empty) pub errored_agent_ids: Vec<str>,
+    @wire.Json(optional) pub inspections: Option<Vec<AgentInspection>>,
+}
+
+@derive(wire.Json)
+pub struct AgentInspection {
+    @wire.Json(non_empty) pub agent_id: str,
+    @wire.Json(optional) pub latest_assistant_text: Option<Option<str>>,
+    @wire.Json(optional) pub parsed_report: Option<Option<AgentReport>>,
+    @wire.Json(optional) pub report_required: Option<bool>,
+    @wire.Json(optional) pub report_found: Option<bool>,
+    @wire.Json(optional) pub report_valid: Option<bool>,
+    @wire.Json(optional) pub report_block_count: Option<u64>,
+    @wire.Json(optional) pub report_diagnostic: Option<Option<str>>,
+}
+
+/// `cowork/session/workflowProgress`
+@derive(wire.Json)
+pub struct SessionWorkflowProgressNotice {
+    @wire.Json(name: "type", always: "workflow_progress") pub kind: () = (),
+    @wire.Json(non_empty) pub session_id: str,
+    pub progress: WorkflowRun,
+}

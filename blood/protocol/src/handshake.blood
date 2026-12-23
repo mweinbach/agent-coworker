@@ -1,0 +1,23 @@
+namespace protocol
+
+/// The params of `initialize` with the spaces around names cut off. A blank name is refused.
+pub fn InitializeParams.trimmed(p: InitializeParams) -> InitializeParams fails { wire.Invalid } {
+    let out = p.clone()
+    out.client_info.name = named(p.client_info.name, ".clientInfo.name")?
+    if p.capabilities is .Some(capabilities) {
+        if capabilities.opt_out_notification_methods is .Some(methods) {
+            let kept: Vec<str> = []
+            for i in 0..methods.len() { kept.push(named(methods[i], ".capabilities.optOutNotificationMethods[$i]")?) }
+            let c = capabilities.clone()
+            c.opt_out_notification_methods = .Some(kept)
+            out.capabilities = .Some(c)
+        }
+    }
+    out
+}
+
+priv fn named(s: str, path: str) -> str fails { wire.Invalid } {
+    let name = s.trim()
+    if name == "" { fail wire.Invalid { path: path.clone(), expected: "a non-empty string" } }
+    name
+}

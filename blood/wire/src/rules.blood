@@ -1,0 +1,74 @@
+namespace wire
+
+/// The largest integer JavaScript holds exactly. No integer on the wire may pass it, because the
+/// mobile app and the TypeScript tools would round it.
+pub const MAX_SAFE: i64 = 9007199254740991
+
+/// The rules a field puts on its value. See [[Attrs]].
+@derive(Eq)
+pub struct Rules {
+    pub min: Option<i64> = Option.None,
+    pub max: Option<i64> = Option.None,
+    pub above: Option<i64> = Option.None,
+    pub format: Format = Format.Any,
+    pub min_items: Option<i64> = Option.None,
+    pub max_items: Option<i64> = Option.None,
+    pub unique: bool = false,
+}
+
+pub fn Rules.none() -> Rules { Rules {} }
+
+/// The same rules for one item of a list.
+pub fn Rules.inside(r: Rules) -> Rules {
+    Rules { min_items: .None, max_items: .None, unique: false, ..r }
+}
+
+/// Called by derived code.
+pub fn rules(
+    min: Option<i64>,
+    max: Option<i64>,
+    above: Option<i64>,
+    format: Format,
+    min_items: Option<i64>,
+    max_items: Option<i64>,
+    unique: bool,
+) -> Rules {
+    Rules { min, max, above, format, min_items, max_items, unique }
+}
+
+/// Characters as JavaScript and JSON Schema count them differ from bytes, so length rules count
+/// characters.
+priv fn char_count(s: str) -> i64 {
+    let n: i64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// What `s` breaks, or nothing.
+pub fn Rules.broken_by_text(r: Rules, s: str) -> Option<str> {
+    if r.min is .Some(min) {
+        if min > 0 && s.trim() == "" { return .Some("a non-empty string") }
+        if min > 1 && char_count(s) < min { return .Some("a string of at least ${min} characters") }
+    }
+    if r.max is .Some(max) {
+        // A string never has more characters than bytes, so most need no count.
+        if s.len().to_i64() > max && char_count(s) > max { return .Some("a string of at most ${max} characters") }
+    }
+    if r.format.holds(s) { .None } else { .Some(r.format.describe()) }
+}
+
+pub fn Rules.broken_by_number(r: Rules, n: f64) -> Option<str> {
+    if r.min is .Some(min) { if n < min.to_f64() { return .Some("a number no less than ${min}") } }
+    if r.max is .Some(max) { if n > max.to_f64() { return .Some("a number no more than ${max}") } }
+    if r.above is .Some(above) { if n <= above.to_f64() { return .Some("a number above ${above}") } }
+    .None
+}
+
+pub fn Rules.broken_by_count(r: Rules, count: u64) -> Option<str> {
+    let n = count.to_i64()
+    if r.min_items is .Some(min) { if n < min { return .Some("a list of at least ${items(min)}") } }
+    if r.max_items is .Some(max) { if n > max { return .Some("a list of at most ${items(max)}") } }
+    .None
+}
+
+priv fn items(n: i64) -> str { if n == 1 { "1 item" } else { "$n items" } }

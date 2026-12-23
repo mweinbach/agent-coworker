@@ -1,0 +1,7 @@
+namespace protocol_schema
+
+test "a second run changes nothing" {
+    let first = updated("{}")?
+    assert first.ends_with("}\n")
+    assert updated(first)? == first
+}

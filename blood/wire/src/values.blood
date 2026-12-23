@@ -1,0 +1,189 @@
+/// `wire.Json` for the types a wire value is built from.
+namespace wire
+
+pub impl Json for str {
+    fn schema(rules: Rules) -> std.json.Value {
+        let o = std.json.object()
+        o.push("type", text("string"))
+        if rules.min is .Some(n) { o.push("minLength", std.json.Value.from_i64(n)) }
+        if rules.max is .Some(n) { o.push("maxLength", std.json.Value.from_i64(n)) }
+        let format = rules.format.keyword()
+        if format != "" { o.push("format", text(format)) }
+        let pattern = rules.format.pattern()
+        if pattern != "" { o.push("pattern", text(pattern)) }
+        o.finish()
+    }
+    fn decode(v: std.json.Value, rules: Rules) -> str fails { Invalid } {
+        let .Some(s) = v.as_str() else { fail Invalid { expected: "a string" } }
+        if rules.broken_by_text(s) is .Some(expected) { fail Invalid { expected } }
+        s
+    }
+    fn encode(x: str, mut w: std.json.Writer) { w.str(x) }
+}
+
+pub impl Json for bool {
+    fn schema(rules: Rules) -> std.json.Value { typed("boolean") }
+    fn decode(v: std.json.Value, rules: Rules) -> bool fails { Invalid } {
+        v.as_bool() ?? { fail Invalid { expected: "true or false" } }
+    }
+    fn encode(x: bool, mut w: std.json.Writer) { w.bool(x) }
+}
+
+/// A whole number from 0 to [[MAX_SAFE]].
+pub impl Json for u64 {
+    fn schema(rules: Rules) -> std.json.Value { integer(rules, 0) }
+    fn decode(v: std.json.Value, rules: Rules) -> u64 fails { Invalid } {
+        let n = whole(v, rules)?
+        if n < 0 { fail Invalid { expected: "a whole number no less than 0" } }
+        n.to_u64()
+    }
+    fn encode(x: u64, mut w: std.json.Writer) { w.u64(x) }
+}
+
+/// A whole number from -[[MAX_SAFE]] to [[MAX_SAFE]].
+pub impl Json for i64 {
+    fn schema(rules: Rules) -> std.json.Value { integer(rules, -MAX_SAFE) }
+    fn decode(v: std.json.Value, rules: Rules) -> i64 fails { Invalid } { whole(v, rules)? }
+    fn encode(x: i64, mut w: std.json.Writer) { w.i64(x) }
+}
+
+pub impl Json for f64 {
+    fn schema(rules: Rules) -> std.json.Value {
+        let o = std.json.object()
+        o.push("type", text("number"))
+        push_bounds(mut o, rules)
+        o.finish()
+    }
+    fn decode(v: std.json.Value, rules: Rules) -> f64 fails { Invalid } {
+        let .Some(n) = v.as_f64() else { fail Invalid { expected: "a number" } }
+        if rules.broken_by_number(n) is .Some(expected) { fail Invalid { expected } }
+        n
+    }
+    fn encode(x: f64, mut w: std.json.Writer) { w.f64(x) }
+}
+
+/// Any JSON at all, passed through.
+pub impl Json for std.json.Value {
+    fn schema(rules: Rules) -> std.json.Value { std.json.object().finish() }
+    fn decode(v: std.json.Value, rules: Rules) -> std.json.Value fails { Invalid } { v.clone() }
+    fn encode(x: std.json.Value, mut w: std.json.Writer) { w.value<std.json.Value>(x) }
+}
+
+pub impl<T: Json> Json for Option<T> {
+    fn schema(rules: Rules) -> std.json.Value { union([T.schema(rules), typed("null")]) }
+    fn decode(v: std.json.Value, rules: Rules) -> Option<T> fails { Invalid } {
+        if v.is_null() { .None } else { .Some(T.decode(v, rules)?) }
+    }
+    fn encode(x: Option<T>, mut w: std.json.Writer) {
+        match x {
+            .Some(inner) => T.encode(inner, mut w)
+            .None => w.null()
+        }
+    }
+}
+
+pub impl<T: Json> Json for Vec<T> {
+    fn schema(rules: Rules) -> std.json.Value {
+        let o = std.json.object()
+        o.push("type", text("array"))
+        o.push("items", T.schema(rules.inside()))
+        if rules.min_items is .Some(n) { o.push("minItems", std.json.Value.from_i64(n)) }
+        if rules.max_items is .Some(n) { o.push("maxItems", std.json.Value.from_i64(n)) }
+        if rules.unique { o.push("uniqueItems", std.json.Value.Bool { value: true }) }
+        o.finish()
+    }
+    fn decode(v: std.json.Value, rules: Rules) -> Vec<T> fails { Invalid } {
+        if !v.is_array() { fail Invalid { expected: "a list" } }
+        let n = v.len()
+        if rules.broken_by_count(n) is .Some(expected) { fail Invalid { expected } }
+        if rules.unique && has_repeat(v) { fail Invalid { expected: "a list with no repeats" } }
+        let inside = rules.inside()
+        let out: Vec<T> = Vec.with_capacity<T>(n)
+        for i in 0..n {
+            let .Some(item) = v.at_view(i) else { break }
+            out.push(at_step("[$i]", item, inside)?)
+        }
+        out
+    }
+    fn encode(x: Vec<T>, mut w: std.json.Writer) {
+        w.begin_array()
+        for item in x { T.encode(item, mut w) }
+        w.end_array()
+    }
+}
+
+/// An object with keys the type doesn't know.
+pub impl<T: Json> Json for Map<str, T> {
+    fn schema(rules: Rules) -> std.json.Value {
+        let o = std.json.object()
+        o.push("type", text("object"))
+        o.push("propertyNames", typed("string"))
+        o.push("additionalProperties", T.schema(rules))
+        o.finish()
+    }
+    fn decode(v: std.json.Value, rules: Rules) -> Map<str, T> fails { Invalid } {
+        let std.json.Value.Object { keys, values } = v else { fail Invalid { expected: "an object" } }
+        let out: Map<str, T> = Map.new<str, T>()
+        for i in 0..keys.len() { out.insert(keys[i].clone(), at_step(".${keys[i]}", values[i], rules)?) }
+        out
+    }
+    fn encode(x: Map<str, T>, mut w: std.json.Writer) {
+        w.begin_object()
+        for key in x.keys_view() {
+            if x.get_view(key) is .Some(value) {
+                w.key(key)
+                T.encode(value, mut w)
+            }
+        }
+        w.end_object()
+    }
+}
+
+/// Decodes a value one step down and puts that step in front of the path of any error.
+priv fn at_step<T: Json>(step: str, v: std.json.Value, rules: Rules) -> T fails { Invalid } {
+    try { T.decode(v, rules)? } catch {
+        Invalid { path, expected } => fail Invalid { path: step.concat(path), expected }
+    }
+}
+
+priv fn text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn typed(name: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", text(name))
+    o.finish()
+}
+
+priv fn push_bounds(mut o: std.json.ObjectBuilder, rules: Rules) {
+    if rules.above is .Some(n) { o.push("exclusiveMinimum", std.json.Value.from_i64(n)) }
+    if rules.min is .Some(n) { o.push("minimum", std.json.Value.from_i64(n)) }
+    if rules.max is .Some(n) { o.push("maximum", std.json.Value.from_i64(n)) }
+}
+
+/// An integer's schema always states both ends, `least` and [[MAX_SAFE]] where the rules don't.
+priv fn integer(rules: Rules, least: i64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", text("integer"))
+    let min: Option<i64> = if rules.min is .None && rules.above is .None { .Some(least) } else { rules.min }
+    push_bounds(mut o, Rules { min, max: .Some(rules.max ?? MAX_SAFE), ..rules })
+    o.finish()
+}
+
+/// JSON has one number type, so `10.0` is the whole number 10.
+priv fn whole(v: std.json.Value, rules: Rules) -> i64 fails { Invalid } {
+    let max = MAX_SAFE.to_f64()
+    let .Some(n) = v.as_f64() else { fail Invalid { expected: "a whole number" } }
+    if n < -max || n > max || n.to_i64().to_f64() != n { fail Invalid { expected: "a whole number" } }
+    if rules.broken_by_number(n) is .Some(expected) { fail Invalid { expected } }
+    n.to_i64()
+}
+
+priv fn has_repeat(list: std.json.Value) -> bool {
+    let seen: Set<str> = Set.new<str>()
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            if !seen.insert(item.encode()) { return true }
+        }
+    }
+    false
+}

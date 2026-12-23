@@ -1,0 +1,85 @@
+namespace wire
+
+pub struct MethodAttrs {
+    /// The method name on the wire.
+    pub name: str = "",
+}
+
+/// A table of methods: an enum with one variant per method, holding that method's params (or its
+/// result). `@derive(wire.Methods)`, with `@wire.Methods(name: "thread/start")` on each variant.
+@deriver(wire.derive_methods, attrs: wire.MethodAttrs, uses: [wire.method_table, wire.rules, wire.Format, wire.Json])
+pub trait Methods {
+    /// Every method, in declaration order.
+    fn names() -> Vec<str>
+    /// An object schema with one property per method.
+    fn schema() -> std.json.Value from {}
+    /// Reads `body` as `method`'s. An unknown method is `.None`.
+    fn decode(method: str, body: std.json.Value) -> Option<Self> from {} fails { Invalid }
+    fn method(x: Self) -> str
+    /// Writes the body alone, without its method.
+    fn encode(x: Self, mut w: std.json.Writer)
+}
+
+/// Called by derived code.
+pub fn method_table(names: Vec<str>, move bodies: Vec<std.json.Value>) -> std.json.Value {
+    let properties = std.json.object()
+    for i in 0..names.len() { properties.push(names[i], bodies[i]) }
+    let o = std.json.object()
+    put(mut o, "type", text("object"))
+    put(mut o, "properties", properties.finish())
+    put(mut o, "required", list([text(name) for name in names]))
+    put(mut o, "additionalProperties", std.json.Value.Bool { value: false })
+    o.finish()
+}
+
+@budget(max_steps: 40000000)
+pub fn derive_methods(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { method_plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn method_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Enum { variants, linear: false } = std.meta.def_info(s, s.target).shape else {
+        fail refused("", "wire.Methods is for enums")
+    }
+    let b = std.meta.builder(s)
+    let (json, table) = (helper(s, "Json")?, helper(s, "method_table")?)
+    let (method, x) = (std.meta.param(mut b, 0), std.meta.param(mut b, 0))
+    let (body, w) = (std.meta.param(mut b, 1), std.meta.param(mut b, 1))
+    let names: Vec<str> = []
+    let schemas: Vec<std.meta.Expr> = []
+    let reads: Vec<std.meta.MatchArm> = []
+    let labels: Vec<std.meta.MatchArm> = []
+    let writes: Vec<std.meta.MatchArm> = []
+    for v in variants {
+        let name = std.meta.attr_str(v.attrs, "name", "")?
+        if name == "" { fail refused(v.name, "a method needs a name") }
+        let payload = only_payload(v)?
+        if !v.positional { fail refused(v.name, "a method's payload has no name: `${v.name}(Params)`") }
+        let none = rules_of(mut b, s, [])?
+        schemas.push(std.meta.trait_call_typed(mut b, json, "schema", [payload.ty], [std.meta.read_arg(none)]))
+
+        let read = std.meta.trait_call_typed(mut b, json, "decode", [payload.ty], [std.meta.read_arg(body), std.meta.read_arg(none)])
+        let made = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: "0", value: quote { $read? } }])
+        let on_name = std.meta.str_pat(mut b, name)
+        reads.push(std.meta.arm(mut b, on_name, quote { std.Option.Some { value: $made } }))
+
+        let any = std.meta.variant_bind_pat(mut b, s.target, v.name, "", [])
+        labels.push(std.meta.arm(mut b, any, quote { $name }))
+
+        let held = std.meta.local(mut b, "v_0")
+        let with_payload = std.meta.variant_bind_pat(mut b, s.target, v.name, "v_", v.fields)
+        let write = std.meta.trait_call_typed(mut b, json, "encode", [payload.ty], [std.meta.read_arg(held), std.meta.inout_arg(w)])
+        writes.push(std.meta.arm(mut b, with_payload, write))
+        names.push(name)
+    }
+    distinct(variants, names)?
+    let (every, keys, bodies) = (text_list(mut b, names), text_list(mut b, names), expr_list(mut b, schemas))
+    let overflow = std.meta.OverflowMode.Default
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "names", overflow, body: every },
+        std.meta.ImplFn { name: "schema", overflow, body: quote { $table($keys, move $bodies) } },
+        std.meta.ImplFn { name: "decode", overflow, body: quote { match $method { ..$reads, _ => std.Option.None } } },
+        std.meta.ImplFn { name: "method", overflow, body: std.meta.match_expr(mut b, x, labels) },
+        std.meta.ImplFn { name: "encode", overflow, body: std.meta.match_expr(mut b, x, writes) },
+    ])
+}

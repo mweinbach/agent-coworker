@@ -1,0 +1,116 @@
+namespace wire
+
+pub fn Format.describe(f: Format) -> str {
+    match f {
+        .Any => "a string"
+        .DateTime => "an ISO 8601 date and time"
+        .Sha256 => "64 lowercase hex digits"
+        .Sha256Uri => "`sha256:` and 64 lowercase hex digits"
+        .Slug => "lowercase letters, digits, `.`, `_` or `-`, starting with a letter or digit"
+        .Uri => "a URI"
+    }
+}
+
+/// The JSON Schema `format`, or empty.
+pub fn Format.keyword(f: Format) -> str {
+    match f {
+        .DateTime => "date-time"
+        .Uri => "uri"
+        _ => ""
+    }
+}
+
+/// The JSON Schema `pattern`, or empty.
+pub fn Format.pattern(f: Format) -> str {
+    match f {
+        .DateTime => DATE_TIME
+        .Sha256 => r"^[a-f0-9]{64}$"
+        .Sha256Uri => r"^sha256:[a-f0-9]{64}$"
+        .Slug => r"^[a-z0-9][a-z0-9._-]*$"
+        .Any | .Uri => ""
+    }
+}
+
+pub fn Format.holds(f: Format, s: str) -> bool {
+    match f {
+        .Any | .Uri => true
+        .DateTime => is_date_time(std.bytes.of_str(s))
+        .Sha256 => is_sha256(std.bytes.of_str(s))
+        .Sha256Uri => s.starts_with("sha256:") && is_sha256(std.bytes.of_str(s[7..s.len()]))
+        .Slug => is_slug(std.bytes.of_str(s))
+    }
+}
+
+priv const DATE_TIME: str = r"^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))T(?:(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|([+-](?:[01]\d|2[0-3]):[0-5]\d)))$"
+
+priv fn is_sha256(b: [u8]) -> bool {
+    if b.len != 64 { return false }
+    for c in b {
+        if !is_digit(c) && !('a' <= c && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn is_slug(b: [u8]) -> bool {
+    if b.len == 0 { return false }
+    for i in 0..b.len {
+        let c = b[i]
+        let word = is_digit(c) || ('a' <= c && c <= 'z')
+        if !word && (i == 0 || !(c == '.' || c == '_' || c == '-')) { return false }
+    }
+    true
+}
+
+priv fn is_digit(c: u8) -> bool { '0' <= c && c <= '9' }
+
+/// The number in `b[at..at + n]`, if those are all digits.
+priv fn digits(b: [u8], at: u64, n: u64) -> Option<u64> {
+    if at + n > b.len { return .None }
+    let out: u64 = 0
+    for i in at..at + n {
+        if !is_digit(b[i]) { return .None }
+        out = out * 10 + (b[i] - '0').to_u64()
+    }
+    .Some(out)
+}
+
+/// Two digits at `at`, in `lo..=hi`.
+priv fn two_in(b: [u8], at: u64, lo: u64, hi: u64) -> bool {
+    match digits(b, at, 2) {
+        .Some(n) => lo <= n && n <= hi
+        .None => false
+    }
+}
+
+priv fn byte_is(b: [u8], at: u64, c: u8) -> bool { at < b.len && b[at] == c }
+
+priv fn days_in(year: u64, month: u64) -> u64 {
+    match month {
+        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM[:SS[.fraction]]` and then `Z` or `+HH:MM`: what [[DATE_TIME]] matches.
+priv fn is_date_time(b: [u8]) -> bool {
+    let .Some(year) = digits(b, 0, 4) else { return false }
+    let .Some(month) = digits(b, 5, 2) else { return false }
+    if !byte_is(b, 4, '-') || !byte_is(b, 7, '-') || !byte_is(b, 10, 'T') || !byte_is(b, 13, ':') { return false }
+    if month < 1 || month > 12 || !two_in(b, 8, 1, days_in(year, month)) { return false }
+    if !two_in(b, 11, 0, 23) || !two_in(b, 14, 0, 59) { return false }
+    let at: u64 = 16
+    if byte_is(b, at, ':') {
+        if !two_in(b, at + 1, 0, 59) { return false }
+        at += 3
+        if byte_is(b, at, '.') {
+            let start = at + 1
+            at = start
+            while at < b.len && is_digit(b[at]) { at += 1 }
+            if at == start { return false }
+        }
+    }
+    if byte_is(b, at, 'Z') { return at + 1 == b.len }
+    (byte_is(b, at, '+') || byte_is(b, at, '-')) && at + 6 == b.len &&
+        two_in(b, at + 1, 0, 23) && byte_is(b, at + 3, ':') && two_in(b, at + 4, 0, 59)
+}

@@ -1,0 +1,125 @@
+/// Workspace backups.
+namespace protocol
+
+/// `cowork/backups/workspace/delta/read`, `cowork/backups/workspace/deleteCheckpoint`
+@derive(wire.Json)
+pub struct BackupsWorkspaceDeltaReadParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub target_session_id: str,
+    @wire.Json(non_empty) pub checkpoint_id: str,
+}
+
+/// `cowork/backups/workspace/checkpoint`, `cowork/backups/workspace/deleteEntry`
+@derive(wire.Json)
+pub struct CwdTargetSessionIdParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub target_session_id: str,
+}
+
+/// `cowork/backups/workspace/restore`
+@derive(wire.Json)
+pub struct BackupsWorkspaceRestoreParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub target_session_id: str,
+    @wire.Json(optional) pub checkpoint_id: Option<str>,
+}
+
+/// `cowork/backups/workspace/read` and 4 more.
+@derive(wire.Json)
+pub struct WorkspaceBackupsResult {
+    pub event: WorkspaceBackupsEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct WorkspaceBackupsEvent {
+    @wire.Json(name: "type", always: "workspace_backups") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub workspace_path: str,
+    pub backups: Vec<WorkspaceBackup>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct WorkspaceBackup {
+    @wire.Json(non_empty) pub target_session_id: str,
+    @wire.Json(optional) pub title: Option<Option<str>>,
+    @wire.Json(optional) pub provider: Option<Option<str>>,
+    @wire.Json(optional) pub model: Option<Option<str>>,
+    pub lifecycle: BackupLifecycle,
+    pub status: WorkspaceBackupStatus,
+    pub working_directory: str,
+    pub backup_directory: Option<str>,
+    pub original_snapshot_kind: OriginalSnapshotKind,
+    pub original_snapshot_bytes: Option<u64>,
+    pub checkpoint_bytes_total: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub checkpoints: Vec<BackupCheckpoint>,
+    pub created_at: str,
+    pub updated_at: str,
+    @wire.Json(optional) pub closed_at: Option<str>,
+    @wire.Json(optional) pub failure_reason: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum BackupLifecycle { Active, Closed, Deleted }
+
+@derive(Copy, Eq, wire.Json)
+pub enum WorkspaceBackupStatus { Initializing, Ready, Disabled, Failed }
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum OriginalSnapshotKind { Pending, Directory, TarGz }
+
+@derive(wire.Json)
+pub struct BackupCheckpoint {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(min: 1) pub index: u64,
+    pub created_at: str,
+    pub trigger: CheckpointTrigger,
+    pub changed: bool,
+    pub patch_bytes: u64,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum CheckpointTrigger { Initial, Auto, Manual }
+
+/// `cowork/backups/workspace/delta/read`
+@derive(wire.Json)
+pub struct BackupsWorkspaceDeltaReadResult {
+    pub event: WorkspaceBackupDeltaEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct WorkspaceBackupDeltaEvent {
+    @wire.Json(name: "type", always: "workspace_backup_delta") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    @wire.Json(non_empty) pub target_session_id: str,
+    @wire.Json(non_empty) pub checkpoint_id: str,
+    pub baseline_label: str,
+    pub current_label: str,
+    pub counts: BackupDeltaCounts,
+    pub files: Vec<WorkspaceBackupDeltaFile>,
+    pub truncated: bool,
+}
+
+@derive(Copy, wire.Json)
+pub struct BackupDeltaCounts {
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+}
+
+@derive(wire.Json)
+pub struct WorkspaceBackupDeltaFile {
+    pub path: str,
+    pub change: WorkspaceBackupDeltaFileChange,
+    pub kind: WorkspaceBackupDeltaFileKind,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum WorkspaceBackupDeltaFileChange { Added, Modified, Deleted }
+
+@derive(Copy, Eq, wire.Json)
+pub enum WorkspaceBackupDeltaFileKind { File, Directory, Symlink }

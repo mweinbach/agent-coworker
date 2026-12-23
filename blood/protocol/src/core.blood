@@ -1,0 +1,109 @@
+/// The handshake, and the shapes several areas share.
+namespace protocol
+
+/// `initialize`
+@derive(wire.Json)
+pub struct InitializeParams {
+    pub client_info: ClientInfo,
+    @wire.Json(optional) pub capabilities: Option<ClientCapabilities>,
+}
+
+@derive(wire.Json)
+pub struct ClientInfo {
+    @wire.Json(non_empty) pub name: str,
+    @wire.Json(optional) pub title: Option<str>,
+    @wire.Json(optional) pub version: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct ClientCapabilities {
+    @wire.Json(optional) pub experimental_api: Option<bool>,
+    @wire.Json(optional) pub tool_retry_lineage: Option<bool>,
+    @wire.Json(optional, non_empty) pub opt_out_notification_methods: Option<Vec<str>>,
+}
+
+/// `initialized` and 9 more.
+@derive(Copy, wire.Json)
+pub struct NoParams {}
+
+/// `thread/unsubscribe` and 4 more.
+@derive(wire.Json)
+pub struct ThreadIdParams {
+    @wire.Json(non_empty) pub thread_id: str,
+}
+
+/// `cowork/session/state/read` and 10 more.
+@derive(wire.Json)
+pub struct CwdParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+}
+
+/// `cowork/agentProfiles/catalog/read`, `cowork/connectors/openai-native/list`, `cowork/connectors/openai-native/refresh`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct LooseCwdParams {
+    @wire.Json(optional) pub cwd: Option<str>,
+}
+
+/// `initialize`
+@derive(wire.Json)
+pub struct InitializeResult {
+    pub protocol_version: str,
+    pub server_info: ServerInfo,
+    pub capabilities: ServerCapabilities,
+    pub transport: ServerTransport,
+}
+
+@derive(wire.Json)
+pub struct ServerInfo {
+    pub name: str,
+    @wire.Json(optional) pub subprotocol: Option<str>,
+}
+
+@derive(Copy, wire.Json)
+pub struct ServerCapabilities {
+    pub experimental_api: bool,
+    @wire.Json(optional) pub tool_retry_lineage: Option<bool>,
+}
+
+@derive(Copy, wire.Json)
+pub struct ServerTransport {
+    @wire.Json(name: "type") pub kind: ServerTransportType,
+    pub protocol_mode: ProtocolMode,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum ServerTransportType { Websocket, H3, Http }
+
+@derive(Copy, Eq, wire.Json)
+pub enum ProtocolMode { Jsonrpc, H3 }
+
+/// `turn/start`, `command/execute`
+@derive(wire.Json)
+pub struct TurnReplayedResult {
+    pub turn: TurnReplayedTurn,
+    @wire.Json(optional) pub replayed: Option<bool>,
+}
+
+/// `cowork/plugins/install`, `cowork/plugins/update`, `cowork/import/plugin`
+@derive(wire.Json)
+pub struct PluginOrSkillsEventsResult {
+    pub events: Vec<PluginOrSkillsEvent>,
+}
+
+/// `cowork/skills/catalog/read` and 7 more.
+@derive(wire.Json)
+pub struct SkillsCatalogResult {
+    pub event: SkillsCatalogEvent,
+}
+
+/// `error`
+@derive(wire.Json)
+@wire.Json(open)
+pub struct ErrorNotice {
+    @wire.Json(name: "type", always: "error") pub kind: () = (),
+    pub message: str,
+    pub code: str,
+    pub source: str,
+    @wire.Json(optional) pub data: Option<std.json.Value>,
+}

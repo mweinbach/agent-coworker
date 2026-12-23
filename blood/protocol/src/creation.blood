@@ -1,0 +1,45 @@
+/// Checks made before creating a chat or project.
+namespace protocol
+
+/// `cowork/creation/preflight`
+@derive(wire.Json)
+pub struct CreationPreflightParams {
+    pub kind: CreationPreflightKind,
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub provider: Option<ProviderId>,
+    @wire.Json(optional, non_empty) pub model: Option<str>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum CreationPreflightKind { Chat, Task }
+
+/// `cowork/creation/preflight`
+@derive(wire.Json)
+pub struct CreationPreflightResult {
+    pub ready: bool,
+    pub checks: Vec<CreationPreflightCheck>,
+}
+
+@derive(wire.Json)
+pub struct CreationPreflightCheck {
+    pub id: CreationCheckId,
+    pub status: CreationPreflightCheckStatus,
+    @wire.Json(non_empty) pub message: str,
+    @wire.Json(optional) pub repair_action: Option<RepairAction>,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum CreationCheckId { ProjectAccess, ProviderConnected, ModelAvailable, Credentials, RuntimeReady }
+
+@derive(Copy, Eq, wire.Json)
+pub enum CreationPreflightCheckStatus { Ok, Pending, Blocked }
+
+@derive(wire.Json)
+@wire.Json(tag: "type")
+pub enum RepairAction {
+    ConnectProvider { provider: ProviderId },
+    OpenProviderSettings { provider: ProviderId },
+    StartLmStudio { @wire.Json(format: .Uri) base_url: str, can_auto_start: bool },
+    InstallCodexRuntime,
+}

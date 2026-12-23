@@ -1,0 +1,142 @@
+/// Memories.
+namespace protocol
+
+/// `cowork/memory/list`
+@derive(wire.Json)
+pub struct MemoryListParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub scope: Option<InstallScope>,
+}
+
+/// `cowork/memory/upsert`
+@derive(wire.Json)
+pub struct MemoryUpsertParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub scope: InstallScope,
+    @wire.Json(optional) pub id: Option<str>,
+    pub content: str,
+    @wire.Json(optional) pub mode: Option<MemoryUpsertMode>,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub enum MemoryUpsertMode { Create, Upsert }
+
+/// `cowork/memory/delete`
+@derive(wire.Json)
+pub struct MemoryDeleteParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    pub scope: InstallScope,
+    @wire.Json(non_empty) pub id: str,
+}
+
+/// `cowork/memory/advanced/upsert`
+@derive(wire.Json)
+pub struct MemoryAdvancedUpsertParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub slug: Option<str>,
+    pub name: str,
+    pub description: str,
+    @wire.Json(name: "type", optional) pub kind: Option<str>,
+    pub body: str,
+}
+
+/// `cowork/memory/advanced/delete`
+@derive(wire.Json)
+pub struct MemoryAdvancedDeleteParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub slug: str,
+}
+
+/// `cowork/memory/advanced/generate`
+@derive(wire.Json)
+pub struct MemoryAdvancedGenerateParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub thread_id: str,
+}
+
+/// `cowork/memory/advanced/folder/list`
+@derive(wire.Json)
+pub struct MemoryAdvancedFolderListParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub folder: str,
+}
+
+/// `cowork/memory/advanced/folder/upsert`
+@derive(wire.Json)
+pub struct MemoryAdvancedFolderUpsertParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(optional) pub slug: Option<str>,
+    pub name: str,
+    pub description: str,
+    @wire.Json(name: "type", optional) pub kind: Option<str>,
+    pub body: str,
+    @wire.Json(non_empty) pub folder: str,
+}
+
+/// `cowork/memory/advanced/folder/delete`
+@derive(wire.Json)
+pub struct MemoryAdvancedFolderDeleteParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub slug: str,
+    @wire.Json(non_empty) pub folder: str,
+}
+
+/// `cowork/memory/advanced/folder/generate`
+@derive(wire.Json)
+pub struct MemoryAdvancedFolderGenerateParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub thread_id: str,
+    @wire.Json(non_empty) pub folder: str,
+}
+
+/// `cowork/memory/list`, `cowork/memory/upsert`, `cowork/memory/delete`
+@derive(wire.Json)
+pub struct MemoryListResult {
+    pub event: MemoryListEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct MemoryListEvent {
+    @wire.Json(name: "type", always: "memory_list") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub memories: Vec<Memory>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct Memory {
+    @wire.Json(non_empty) pub id: str,
+    pub scope: InstallScope,
+    pub content: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+/// `cowork/memory/advanced/list` and 7 more.
+@derive(wire.Json)
+pub struct AdvancedMemoryListResult {
+    pub event: AdvancedMemoryListEvent,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AdvancedMemoryListEvent {
+    @wire.Json(name: "type", always: "advanced_memory_list") pub kind: () = (),
+    @wire.Json(optional, non_empty) pub session_id: Option<str>,
+    pub folder: str,
+    pub folders: Vec<str>,
+    pub memories: Vec<AdvancedMemory>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AdvancedMemory {
+    pub slug: str,
+    pub name: str,
+    pub description: str,
+    @wire.Json(name: "type") pub kind: str,
+    @wire.Json(optional) pub origin_session_id: Option<str>,
+    pub body: str,
+    pub updated_at: str,
+}

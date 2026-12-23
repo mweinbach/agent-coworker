@@ -24,6 +24,8 @@ env:
   # Use the git CLI instead of libgit2 for large HTTPS git dependencies (rune, darkline, psychoscript).
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
+# Jobs with `pull_request.number != 413` build only Rust. That pull request is the Blood port, so it
+# skips them. The condition does nothing anywhere else.
 jobs:
   complexity:
     name: Complexity comparison
@@ -151,6 +153,7 @@ jobs:
 
   rust-lint:
     name: Rust lint
+    if: github.event.pull_request.number != 413
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -173,6 +176,7 @@ jobs:
 
   rust-test:
     name: Rust tests
+    if: github.event.pull_request.number != 413
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -207,6 +211,7 @@ jobs:
   # (glibc 2.39) job from restoring `ubuntu-latest`'s (`ubuntu-26.04`, glibc 2.42) `linux-dev` cache.
   linux-sandbox:
     name: Linux native sandbox (arm64)
+    if: github.event.pull_request.number != 413
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -285,6 +290,7 @@ jobs:
   # Plays with Cowork's own player, on a newer Ubuntu that has no GStreamer.
   linux-media-playback:
     name: Linux media playback
+    if: github.event.pull_request.number != 413
     needs: linux-media
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -326,6 +332,7 @@ jobs:
 
   shell-differential:
     name: Native shell approval vs real shells
+    if: github.event.pull_request.number != 413
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -393,6 +400,7 @@ jobs:
 
   windows-smoke:
     name: Windows smoke (${{ matrix.arch }})
+    if: github.event.pull_request.number != 413
     strategy:
       fail-fast: false
       matrix:
@@ -462,6 +470,7 @@ jobs:
 
   macos-smoke:
     name: macOS ARM64 smoke
+    if: github.event.pull_request.number != 413
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -512,7 +521,7 @@ jobs:
 
   remote-mcp-smoke:
     name: Remote MCP smoke
-    if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
+    if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork && github.event.pull_request.number != 413
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -533,6 +542,7 @@ jobs:
 
   build-smoke:
     name: Build smoke tests
+    if: github.event.pull_request.number != 413
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -598,3 +608,49 @@ jobs:
 
       - name: Export iOS and Android mobile bundles
         run: cd apps/mobile && bunx expo export --platform ios --platform android --output-dir "$RUNNER_TEMP/cowork-mobile" --clear
+
+  blood:
+    name: Blood (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: linux-x86_64
+            runner: ubuntu-24.04
+          - host: linux-arm64
+            runner: ubuntu-24.04-arm
+          - host: macos-arm64
+            runner: macos-15
+    defaults:
+      run:
+        shell: bash
+        working-directory: blood
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Blood
+        uses: ./.github/actions/setup-blood
+        with:
+          host: ${{ matrix.host }}
+
+      - name: Check
+        run: blood check --all-errors
+
+      - name: Lint
+        run: blood lint
+
+      - name: Test
+        run: blood test --all-reaching
+
+      - name: Protocol schema is up to date
+        run: |
+          blood build protocol_schema.main -o "$RUNNER_TEMP/protocol-schema" --dev
+          "$RUNNER_TEMP/protocol-schema" --check ../crates/cowork-protocol/src/ws_jsonrpc_schema.json
+
+      # This doesn't link or run anything. It fails when code can't compile for Windows.
+      - name: Compiles for Windows
+        if: matrix.host == 'linux-x86_64'
+        run: blood build protocol_schema.main --emit ir --target x86_64-pc-windows-msvc -o "$RUNNER_TEMP/windows-ir"

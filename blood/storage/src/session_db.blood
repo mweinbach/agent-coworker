@@ -1,0 +1,156 @@
+namespace storage
+
+pub struct OpenOptions {
+    /// `~/.cowork`, where the locks go.
+    pub root_dir: str,
+    /// `<root_dir>/sessions.db` when not given.
+    pub db_path: Option<str> = .None,
+    pub busy_timeout_ms: u64 = 5_000,
+    pub lock: WriteLockOptions = WriteLockOptions {},
+}
+
+/// An open `sessions.db`: one connection that writes and one that only sees committed data.
+pub linear struct SessionDb {
+    priv writer: bsqlite.Database,
+    priv reader: bsqlite.Database,
+    priv root_dir: str,
+    priv lock: WriteLockOptions,
+    pub path: str,
+    /// Where a damaged database was moved, if opening found one.
+    pub quarantined: Option<str>,
+}
+
+priv linear struct Connections { writer: bsqlite.Database, reader: bsqlite.Database }
+
+/// Opens the database under the write lock, creating or migrating it as needed. A damaged file is
+/// kept as `<path>.corrupt.<time>.<id>.bak` and replaced with an empty one.
+pub fn SessionDb.open(options: OpenOptions) -> SessionDb needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let path = options.db_path ?? path_in(options.root_dir, "sessions.db")
+    if path == ":memory:" || path.is_empty() {
+        fail Error.InvalidPath { message: "sessions.db must be a file, so that readers only see committed data" }
+    }
+    ensure_private_dir(options.root_dir)?
+    if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent) {
+        if !parent.is_empty() { ensure_private_dir(parent)? }
+    }
+    let lock = WriteLock.acquire(options.root_dir, "bootstrap_session_db", options.lock)?
+    defer WriteLock.release(move lock)
+
+    let quarantined: Option<str> = .None
+    // Only damage to the file itself. An unsupported feature or a busy database isn't that.
+    // It has to look damaged twice, in case another process was changing it the first time.
+    let opened = connect(path, options.busy_timeout_ms) catch {
+        bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated => {
+            std.sys.Clock.sleep(std.time.millis(200))
+            connect(path, options.busy_timeout_ms) catch {
+                bsqlite.Error.Corrupt | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated => {
+                    quarantined = .Some(quarantine(path)?)
+                    connect(path, options.busy_timeout_ms)?
+                }
+                _ => ?,
+            }
+        }
+        _ => ?,
+    }
+    let Connections { writer, reader } = move opened
+    SessionDb {
+        writer: move writer,
+        reader: move reader,
+        root_dir: options.root_dir.clone(),
+        lock: options.lock,
+        path: path.clone(),
+        quarantined,
+    }
+}
+
+/// Closes the database and moves what's in the `-wal` file into it, as SQLite does. If another process
+/// is using the database, that waits for a later close.
+pub fn SessionDb.close(move db: SessionDb) needs { std.sys.Fs } {
+    let SessionDb { writer, reader, .. } = move db
+    bsqlite.Database.close(move reader)
+    let _ = checkpointed(mut writer)
+    bsqlite.Database.close(move writer)
+}
+
+/// Moves the `-wal` file's content into the database and says whether it did. If not, it stays safe in
+/// the `-wal` file.
+priv fn checkpointed(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } {
+    let done = try run(mut db, "PRAGMA wal_checkpoint(TRUNCATE)")
+    done.is_ok()
+}
+
+/// Runs `body` in one write transaction while holding the write lock. If it fails, nothing is saved.
+pub fn SessionDb.write<T>(
+    mut db: SessionDb,
+    operation: str,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails {
+    Error, bsqlite.Error, std.os.Errno, std.sys.IoError, E
+} {
+    let lock = WriteLock.acquire(db.root_dir, operation, db.lock)?
+    defer WriteLock.release(move lock)
+    db.writer.transaction_immediate(body)?
+}
+
+/// Runs `body` on one snapshot of the committed data.
+pub fn SessionDb.read<T>(
+    mut db: SessionDb,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    db.reader.transaction(body)?
+}
+
+priv fn connect(path: str, busy_timeout_ms: u64) -> Connections needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Random
+} fails { bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    create_private_file(path)?
+    let key = std.crypto.SipKey.random()?
+    let writer = open_when_free(path, true, key, busy_timeout_ms)?
+    errdefer bsqlite.Database.close(move writer)
+    run(mut writer, "PRAGMA busy_timeout=${busy_timeout_ms}")?
+    run(mut writer, "PRAGMA journal_mode=WAL")?
+    run(mut writer, "PRAGMA synchronous=NORMAL")?
+    run(mut writer, "PRAGMA foreign_keys=ON")?
+    let _ = migrate(mut writer)?
+    harden_sqlite_family(path)
+    let reader = open_when_free(path, false, key, busy_timeout_ms)?
+    errdefer bsqlite.Database.close(move reader)
+    run(mut reader, "PRAGMA busy_timeout=${busy_timeout_ms}")?
+    Connections { writer: move writer, reader: move reader }
+}
+
+/// `busy_timeout` only applies once a database is open, so opening waits here.
+priv fn open_when_free(path: str, writable: bool, key: std.crypto.SipKey, timeout_ms: u64) -> bsqlite.Database needs {
+    std.sys.Clock, std.sys.Fs
+} fails { bsqlite.Error } {
+    let started = std.sys.Clock.now()
+    loop {
+        let opened = if writable {
+            try bsqlite.Database.open_rw_with_key(path, key)
+        } else {
+            try bsqlite.Database.open_with_key(path, key)
+        }
+        match move opened {
+            .Ok(db) => return move db,
+            .Err(e) => if !(e is .Busy) || elapsed_ms(started) >= timeout_ms { fail e },
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Moves the database and its sidecars aside. If one can't be moved this fails, so old WAL frames
+/// never replay into the new file and no earlier backup is overwritten.
+priv fn quarantine(path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let stamp = now_iso().replace(":", "-")
+    let backup = "${path}.corrupt.${stamp}.${std.Uuid.v4()?.text().replace("-", "")}.bak"
+    std.sys.Fs.rename(path, backup)?
+    for suffix in ["-wal", "-shm"] {
+        if std.sys.Fs.exists("${path}${suffix}")? {
+            std.sys.Fs.rename("${path}${suffix}", "${backup}${suffix}")?
+        }
+    }
+    harden_sqlite_family(backup)
+    backup
+}

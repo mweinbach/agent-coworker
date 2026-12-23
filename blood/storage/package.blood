@@ -1,0 +1,13 @@
+/// `storage`: the `sessions.db` engine, ported from `crates/cowork-storage`, on Blood's own SQLite.
+///
+/// `.Process` only asks whether the process holding a lock is still alive.
+Package {
+    name: "storage"
+    src: "src"
+    caps: [.Clock, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Env]
+}

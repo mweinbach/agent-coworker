@@ -1,3 +1,4 @@
+mod blood_interop;
 mod legacy_snapshot_role_import;
 mod legacy_tool_retry_snapshot_hydration;
 mod persisted_sandbox_legacy_defaults;

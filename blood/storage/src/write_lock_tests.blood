@@ -1,0 +1,56 @@
+namespace storage
+
+priv const QUICK: WriteLockOptions = WriteLockOptions { acquire_timeout_ms: 60, retry_ms: 5, stale_ms: 30_000 }
+
+priv fn can_lock(root: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let got: Option<WriteLock> = try WriteLock.acquire(root, "test", QUICK)
+    match move got {
+        .None => false,
+        .Some(lock) => {
+            WriteLock.release(move lock)
+            true
+        }
+    }
+}
+
+priv fn plant_owner(root: str, pid: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "locks/session-db-write.lock")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(
+        std.path.join(dir, "owner.json"),
+        "{\"pid\":${pid},\"startedAt\":\"t\",\"updatedAt\":\"t\",\"ownerId\":\"x\",\"operation\":\"rust\"}",
+    )?
+}
+
+test "a held lock keeps others out until it is released" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let held = WriteLock.acquire(tmp.path(), "test", QUICK)?
+        let second = can_lock(tmp.path())
+        WriteLock.release(move held)
+        assert !second
+        assert can_lock(tmp.path())
+    }
+}
+
+test "a dead owner's lock is taken over and a live owner's is not" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-stale")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        plant_owner(tmp.path(), std.sys.Process.pid().to_u64())?
+        assert !can_lock(tmp.path())
+        // Above any real process id on Linux and macOS.
+        plant_owner(tmp.path(), 2_147_483_647)?
+        assert can_lock(tmp.path())
+    }
+}
+
+test "a new lock directory without an owner is left alone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-ownerless")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(std.path.join(tmp.path(), "locks/session-db-write.lock"))?
+        assert !can_lock(tmp.path())
+    }
+}

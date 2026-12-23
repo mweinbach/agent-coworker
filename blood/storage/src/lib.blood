@@ -1,0 +1,99 @@
+/// `storage`: opens, migrates and locks `~/.cowork/sessions.db`, which the Rust build also uses.
+///
+/// Session records, the thread journal and the memory store come after `cowork-config`, whose
+/// provider and sandbox types they need.
+///
+/// Different from Rust on purpose:
+/// - Each migration commits together with its row in `schema_migrations`, so a crash can't leave one
+///   half applied.
+/// - Write transactions start with `BEGIN IMMEDIATE`, so a busy database fails before any work.
+/// - A session's descendants come from a loop, because `bsqlite` has no `WITH RECURSIVE`.
+/// - The write lock has no heartbeat. Neither build treats an old heartbeat as a dead owner.
+namespace storage
+
+/// The failures this package adds to those of `bsqlite` and `std.sys`.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidPath { message: str },
+    LockTimeout { operation: str, waited_ms: u64, details: str },
+    Conflict { message: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidPath { message } => "Invalid database path: ${message}",
+        .LockTimeout { operation, waited_ms, details } =>
+            "Timed out acquiring session DB write lock after ${waited_ms}ms for ${operation}${details}",
+        .Conflict { message } => "Conflict: ${message}",
+    }
+}
+
+priv const PRIVATE_DIR_MODE: u32 = 0o700
+priv const PRIVATE_FILE_MODE: u32 = 0o600
+
+/// Joins paths with the separator of the system this runs on.
+priv fn path_in(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+/// The time now as Rust and TypeScript write it: UTC with exactly three decimals.
+priv fn now_iso() -> str needs { std.sys.Clock } {
+    iso_millis(std.sys.Clock.wall())
+}
+
+priv fn iso_millis(t: std.time.Timestamp) -> str {
+    let ms = t.ns.div_floor(1_000_000)
+    let secs = ms.div_floor(1000)
+    let frac = (ms - secs * 1000).to_u64()
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${whole[0..whole.len() - 1]}.${pad}${frac}Z"
+}
+
+/// Creates `dir` and its parents, readable only by the owner.
+priv fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = set_private(dir, PRIVATE_DIR_MODE)
+}
+
+/// Says whether it worked. Callers go on either way, as in Rust: some file systems have no permission bits.
+priv fn set_private(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes a leftover file or empty directory and says whether it did.
+priv fn removed(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Renames `dir` to `aside` and deletes it there, and says whether the rename worked. Files left in
+/// `aside` do no harm.
+priv fn moved_away(dir: str, aside: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename(dir, aside)? } catch { std.sys.IoError { .. } => return false }
+    try {
+        std.sys.Fs.remove_tree(aside)?
+        true
+    } catch { std.sys.IoError { .. } => true }
+}
+
+/// Creates `path` as an empty private file unless it exists.
+priv fn create_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PRIVATE_FILE_MODE)? } catch {
+        e => if e.kind is .Exists { return } else { fail e },
+    }
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn harden_sqlite_family(db_path: str) needs { std.sys.Fs } {
+    let _ = set_private(db_path, PRIVATE_FILE_MODE)
+    let _ = set_private("${db_path}-wal", PRIVATE_FILE_MODE)
+    let _ = set_private("${db_path}-shm", PRIVATE_FILE_MODE)
+}

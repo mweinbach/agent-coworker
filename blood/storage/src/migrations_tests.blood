@@ -1,0 +1,98 @@
+namespace storage
+
+test "a new database gets every live version once" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        assert migrate(mut db)?.len() == STEPS.len
+        assert applied_versions(mut db)?.view_of() == STEPS[..]
+        assert migrate(mut db)?.is_empty()
+    }
+}
+
+test "timestamps have exactly three decimals" {
+    assert iso_millis(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
+    assert iso_millis(std.time.Timestamp { ns: 1_005_999_999 }) == "1970-01-01T00:00:01.005Z"
+    assert iso_millis(std.time.Timestamp { ns: -1 }) == "1969-12-31T23:59:59.999Z"
+}
+
+test "a version 1 database is upgraded with its rows and forgets unfinished retired versions" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        run(mut db, """
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2025-01-01T00:00:00.000Z');
+            INSERT INTO schema_migrations (version, applied_at) VALUES (13, '2025-01-01T00:00:00.000Z');
+            INSERT INTO schema_migrations (version, applied_at) VALUES (14, '2025-01-01T00:00:00.000Z');
+            CREATE TABLE research (id TEXT PRIMARY KEY);
+            CREATE TABLE sessions (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            title_source TEXT NOT NULL,
+            title_model TEXT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            working_directory TEXT NOT NULL,
+            output_directory TEXT NULL,
+            uploads_directory TEXT NULL,
+            enable_mcp INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            has_pending_ask INTEGER NOT NULL,
+            has_pending_approval INTEGER NOT NULL,
+            message_count INTEGER NOT NULL,
+            last_event_seq INTEGER NOT NULL
+            );
+            CREATE TABLE session_state (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+            system_prompt TEXT NOT NULL,
+            messages_json TEXT NOT NULL,
+            todos_json TEXT NOT NULL,
+            harness_context_json TEXT NULL
+            );
+            CREATE TABLE session_events (
+            session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            ts TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(session_id, seq)
+            );
+            INSERT INTO sessions VALUES (
+            'legacy-v1-row', 'Old Chat', 'default', NULL, 'google', 'gemini-3-flash-preview',
+            '/private/tmp/ws', NULL, NULL, 1, '2025-01-01T00:00:00.000Z', '2025-01-01T00:00:00.000Z',
+            'active', 0, 0, 1, 1
+            );
+            INSERT INTO session_state VALUES ('legacy-v1-row', 'sys', '[]', '[]', NULL);
+            """)?
+        let _ = migrate(mut db)?
+        let versions = applied_versions(mut db)?
+        // The research table is there, so 13 stays. Its plan_pending column is not, so 14 goes.
+        assert versions.contains(13) && !versions.contains(14)
+        assert versions.len() == STEPS.len + 1
+        let row = db.query("SELECT session_kind, execution_state, effective_model FROM sessions WHERE session_id = 'legacy-v1-row'")?
+        assert text_at(row, 0, 0) == .Some("root")
+        assert text_at(row, 0, 1) == .Some("completed")
+        assert text_at(row, 0, 2) == .Some("gemini-3-flash-preview")
+    }
+}
+
+test "settling artifact revisions marks only finished ones beside an active one" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        run(mut db, """
+            CREATE TABLE task_artifact_revisions (task_id TEXT, revision_id TEXT, status TEXT,
+              result_version_id TEXT, settlement_status TEXT);
+            INSERT INTO task_artifact_revisions VALUES
+              ('a', '1', 'completed', 'v', 'none'), ('a', '2', 'active', NULL, 'none'),
+              ('a', '3', 'completed', NULL, 'none'), ('b', '4', 'completed', 'v', 'none');
+            """)?
+        run(mut db, TASK_SETTLEMENT_SQL)?
+        let rows = db.query("SELECT revision_id FROM task_artifact_revisions WHERE settlement_status = 'pending'")?
+        assert rows.len() == 1 && text_at(rows, 0, 0) == .Some("1")
+    }
+}

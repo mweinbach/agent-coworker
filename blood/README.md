@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `regex` and `verify` packages from the same Blood release in `pkg/`. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `regex` and `verify` packages from the same Blood release in `pkg/`. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -22,8 +22,8 @@ Run these from `blood/`:
 
 ```sh
 blood check --all-errors
-blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/
-blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/
+blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ storage/
+blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ storage/
 ```
 
 `lint` and `test` are scoped to our packages so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. CI runs the same three (with `--all-reaching` on `blood test`) on macOS and Linux.
@@ -41,9 +41,22 @@ blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aw
 | `js_vm/` | `js_vm` | `crates/cowork-js-vm` runtime | Done (`journal`, `realm`, `code_mode`, `workflow_vm`; `caps: [.Fs, .Clock]`) |
 | `visualization/` | `visualization` | `crates/cowork-visualization` (SVG sanitizer + GenUI runtime) | Done (`caps: []`; rasterization behind `SvgRasterizer`) |
 | `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
+| `storage/` | `storage` | `crates/cowork-storage` | In progress. Opens, migrates, locks and recovers `sessions.db`, and finds and deletes session trees. Session records, the journal and memory wait for `cowork-config` |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
+
+## Test the database against Rust
+
+`storage/src/interop_tests.blood` and `crates/cowork-storage/tests/integration/blood_interop.rs` each open a database the other build wrote, from `crates/cowork-storage/tests/fixtures/interop`. After a schema change, write both again from `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-storage --test integration write_rust_fixture
+```
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 blood test storage/src/interop_tests.blood
+```
 
 ## Change the protocol
 

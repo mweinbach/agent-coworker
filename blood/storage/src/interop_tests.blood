@@ -1,0 +1,130 @@
+/// Rust and Blood open the same `sessions.db`. `fixtures/interop` in `crates/cowork-storage/tests`
+/// holds one database from each, copied while it was open, so its last session is only in the `-wal`
+/// file, as after a crash. `blood_interop.rs` reads `blood.db`. Set `COWORK_WRITE_INTEROP_FIXTURE=1`
+/// to write `blood.db` again.
+namespace storage
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "../crates/cowork-storage/tests/fixtures/interop"
+    if std.sys.Fs.exists(dir)? { "${dir}/${name}" } else { "../${dir}/${name}" }
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(to, std.sys.Fs.read(from)?)?
+}
+
+/// Every table and index with its SQL on one line, sorted by name.
+priv fn schema_of(mut db: SessionDb) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> Vec<str> {
+        let rows = tx.query("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")?
+        let found: Vec<str> = []
+        for i in 0..rows.len() {
+            let words: Vec<str> = []
+            for word in (text_at(rows, i, 2) ?? "").replace("\n", " ").split(" ") {
+                if !word.is_empty() { words.push(word.clone()) }
+            }
+            found.push("${text_at(rows, i, 0) ?? ""} ${text_at(rows, i, 1) ?? ""}: ${std.text.join(words, " ")}")
+        }
+        found
+    })?
+}
+
+priv fn open_rust_copy(root: str, with_wal: bool) -> SessionDb needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    copy_file(fixture("rust.db")?, "${root}/sessions.db")?
+    if with_wal { copy_file(fixture("rust.db-wal")?, "${root}/sessions.db-wal")? }
+    SessionDb.open(OpenOptions { root_dir: root.clone() })?
+}
+
+/// Checks what Rust's database holds, then writes to it.
+priv fn check_rust_database(mut db: SessionDb, sessions: i64) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    assert db.quarantined is .None
+    assert count(mut db, "SELECT count(*) FROM sessions")? == sessions
+    assert count(mut db, "SELECT count(*) FROM session_state")? == sessions
+    // Rust also ran version 2, which Blood leaves to it.
+    assert count(mut db, "SELECT count(*) FROM schema_migrations")? == STEPS.len.to_i64() + 1
+
+    db.write("test", |mut tx: bsqlite.Database| { add_session(mut tx, "added-by-blood", .Some("rust-closed"))? })?
+    assert db.delete_tree("rust-closed", .None)?.len() == 2
+    assert count(mut db, "SELECT count(*) FROM sessions")? == sessions - 1
+    // Foreign keys took the deleted session's state with it.
+    assert count(mut db, "SELECT count(*) FROM session_state")? == sessions - 1
+}
+
+test "opens a database Rust closed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-interop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_rust_copy(tmp.path(), false)?
+        defer SessionDb.close(move db)
+        check_rust_database(mut db, 1)?
+    }
+}
+
+test "opens a database Rust left behind in a crash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-interop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = open_rust_copy(tmp.path(), true)?
+        defer SessionDb.close(move db)
+        check_rust_database(mut db, 2)?
+    }
+}
+
+test "Rust and Blood create the same tables and indexes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-schema")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ours = SessionDb.open(OpenOptions { root_dir: "${tmp.path()}/blood" })?
+        defer SessionDb.close(move ours)
+        std.sys.Fs.make_dir_all("${tmp.path()}/rust")?
+        let theirs = open_rust_copy("${tmp.path()}/rust", false)?
+        defer SessionDb.close(move theirs)
+        let blood = schema_of(mut ours)?
+        let rust = schema_of(mut theirs)?
+        let different: Vec<str> = []
+        for entry in blood { if !rust.contains(entry) { different.push("only Blood: ${entry}") } }
+        for entry in rust { if !blood.contains(entry) { different.push("only Rust: ${entry}") } }
+        assert std.text.join(different, "\n") == ""
+    }
+}
+
+test "file lock names match Rust" {
+    provide { std.sys.Host } {
+        assert file_lock_path("/No-Such-Dir/Target", "/locks")? == "/locks/41d1524ba40f22cf82a40da61f3ab7eaa9c38cc7c82c580b2d721d39a41da8d1.sqlite"
+    }
+}
+
+test "write blood.db when asked to" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("COWORK_WRITE_INTEROP_FIXTURE") is .None { return }
+        let tmp = std.r#test.TempDir.with_prefix("storage-fixture")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        let saved: Option<()> = try first.write("test", |mut tx: bsqlite.Database| { add_full_session(mut tx, "blood-closed")? })
+        SessionDb.close(move first)
+        assert saved.is_some()
+
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        db.write("test", |mut tx: bsqlite.Database| { add_full_session(mut tx, "blood-crashed")? })?
+        copy_file("${tmp.path()}/sessions.db", fixture("blood.db")?)?
+        copy_file("${tmp.path()}/sessions.db-wal", fixture("blood.db-wal")?)?
+    }
+}
+
+/// A session with the state row Rust needs to read it back.
+priv fn add_full_session(mut tx: bsqlite.Database, id: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    add_session(mut tx, id, .None)?
+    let _ = tx.exec_params(
+        "UPDATE sessions SET title = ?2, created_at = ?3, updated_at = ?3 WHERE session_id = ?1",
+        [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text("Session ${id}"), bsqlite.OwnedVal.text("2026-04-17T12:00:00.000Z")],
+    )?
+    let _ = tx.exec_params(
+        "INSERT INTO session_state (session_id, system_prompt, messages_json, todos_json) VALUES (?1, 'p', '[]', '[]')",
+        [bsqlite.OwnedVal.text(id)],
+    )?
+}

@@ -1,0 +1,55 @@
+namespace storage
+
+test "deleting a tree takes its descendants, their rows and nothing else" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-tree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        db.write("test", |mut tx: bsqlite.Database| {
+            add_session(mut tx, "root", .None)?
+            add_session(mut tx, "child-1", .Some("root"))?
+            add_session(mut tx, "child-2", .Some("root"))?
+            add_session(mut tx, "grandchild", .Some("child-1"))?
+            add_session(mut tx, "other", .None)?
+            let _ = tx.exec("INSERT INTO session_execution_leases VALUES ('grandchild', 1, 't'), ('other', 1, 't')")?
+        })?
+        assert db.descendants("root")?.len() == 3
+        assert db.descendants("grandchild")?.is_empty()
+
+        let deleted = db.delete_tree("root", .None)?
+        assert deleted.len() == 4 && deleted[0] == "root" && deleted[3] == "grandchild"
+        assert count(mut db, "SELECT count(*) FROM sessions")? == 1
+        assert count(mut db, "SELECT count(*) FROM session_execution_leases")? == 1
+        assert db.is_deleted("grandchild")?
+        assert !db.is_deleted("other")?
+    }
+}
+
+test "a parent cycle ends" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-cycle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        db.write("test", |mut tx: bsqlite.Database| {
+            add_session(mut tx, "a", .Some("b"))?
+            add_session(mut tx, "b", .Some("a"))?
+        })?
+        assert db.descendants("a")?.view_of() == ["b"][..]
+    }
+}
+
+test "a session that is no longer archived is not deleted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-archived")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        db.write("test", |mut tx: bsqlite.Database| { add_session(mut tx, "a", .None)? })?
+        let deleted: Option<Vec<str>> = try db.delete_tree("a", .Some("2026-01-01T00:00:00.000Z"))
+        assert deleted is .None
+        assert count(mut db, "SELECT count(*) FROM sessions")? == 1
+        assert !db.is_deleted("a")?
+    }
+}

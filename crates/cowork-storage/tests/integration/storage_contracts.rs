@@ -59,7 +59,7 @@ impl Drop for IsolatedStorageEnv {
     }
 }
 
-fn sample_mutation(
+pub(crate) fn sample_mutation(
     session_id: &str,
     workspace: &str,
     execution_state: Option<AgentExecutionState>,

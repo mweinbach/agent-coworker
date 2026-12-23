@@ -30,4 +30,5 @@
 *.xls binary
 *.ods binary
 *.db binary
+*.db-wal binary
 *.sqlite binary

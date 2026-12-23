@@ -79,7 +79,7 @@ We don't need a general replacement for oxc. We need one parser for the JavaScri
 
 Done for the standalone packages:
 
-- `psychoscript` is used unmodified from the tip of its `dev` branch. `blood/update.sh` checks it out at `blood/vendor/psychoscript` and stages its `pkg/regex` and `pkg/verify` dependencies into `blood/pkg/` (`blood pkg add` rejects it directly because `package.blood` names bare workspace member `regex` while `workspace.blood` lives under `blood/`, and `Workspace.members` forbids `../`).
+- `psychoscript` is used unmodified from the tip of its `dev` branch. `blood/update.sh` checks it out at `blood/vendor/psychoscript` and stages its `pkg/regex` and `pkg/verify` dependencies into `blood/pkg/`, next to our own `pkg/bsqlite` (`blood pkg add` rejects it directly because `package.blood` names bare workspace member `regex` while `workspace.blood` lives under `blood/`, and `Workspace.members` forbids `../`).
 - `blood/js_compile` (`caps: []`) replaces oxc for both `crates/cowork-js-vm/src/transpile.rs` and `crates/cowork-visualization/src/compiler.rs`: a newline-preserving pre-pass lowers `enum` / `const enum`, class constructor parameter properties, and non-ambient `namespace` / `module` declarations (leaving decorators and `<T>value` casts rejected), lowers JSX/TSX to classic `__h` / `__Frag` calls, ports streaming GenUI repair, delegates type stripping and JS syntax checks to `psychoscript`, and reuses `protocol.genui.CompiledUiProgram` and `protocol.genui.MAX_GENUI_SOURCE_BYTES` directly. Because `psychoscript` 0.10.3 implements `Reflect`, `js_compile` allows `Reflect` while still refusing private fields (`#name`), `static {}` blocks, `new.target`, callable `Symbol(...)`, `Proxy`, `new f()` on plain/arrow functions, and `using` / `await using`.
 - `blood/js_vm` (`caps: [.Fs, .Clock]`, giving `psychoscript` `caps: []`) ports `journal`, `realm`, `code_mode` (reusing `protocol.code_mode`), and `workflow_vm` behind `CodeModeCatalog`, `CodeModeCallEventSink`, and `WorkflowVmBridge` services, with Windows-safe `std.sys.Fs` / `std.path` (no POSIX `libc` calls) and a self-contained JSON Schema validator over `pkg/regex`. Execution runs synchronously on the caller's thread via `ps.run_pure` with `HOST_FLAG_SYNC` (no `.Scheduler` or detached-thread preemption): `timeout_ms` and `max_steps` interrupt bytecode loops at VM fuel checks, cancellation is checked before start and cooperatively between host calls, unsettled promises fail fast, and `Promise.all` invokes host calls sequentially in call order. `psychoscript` 0.10.3 exposes `Reflect` (including `Reflect.setPrototypeOf`, not `Object.setPrototypeOf`; frozen when `freeze_intrinsics` is enabled) and `__ps_module` (stripped/shadowed), omits `compile_stack_bytes` and `translate` on `ps.RunSpec` (so console arguments and bridge payloads are formatted/serialized in JS with captured intrinsics and pre-checked against the 8 MiB `LBL_COPY_BYTES` copy-out limit), sets `PROP_WRIT | PROP_FIXED` (`configurable: false`) on native methods (so `code_mode` updates `Object.keys` via `{ value }` without `configurable: true` to cover the `tools` namespace, since `host_ns_keys` returns `[]` for Blood namespaces), and provides no built-in RNG/clock hook (`Seeded` mode wraps `std.sys.Clock.wall()` and patches `Math.random` to host-backed `Xorshift64Star`).
 - `blood/visualization` (`caps: []`) ports `svg` (pure-Blood XML 1.0 parser, `svgtypes`-compatible scanners, `std.SecureMap` keyed from a SHA-256 hash of the markup, conservative static paint-budget pre-check, `svg_markup_hash`, and the `SvgRasterizer` service with fail-closed `SvgRasterizer.Unavailable`) and `runtime` (GenUI harness plus explicit `RunawayGuard`, `evaluate*` needing `std.sys.Clock` and `SvgRasterizer`, synchronous `ps.run_pure`, stripping `__ps_module`, freezing `Reflect`, and deterministic FIFO SVG cache eviction). Two targeted `RUNTIME_JS` adjustments handle `psychoscript` 0.10.3: `__defineMethod` updates writable non-configurable (`PROP_WRIT | PROP_FIXED`) native methods in place with `{ value }` without `configurable: true`, and `__h(type, props, ...raw)` uses a rest parameter instead of `arguments` (which dropped trailing JSX child arguments in 0.10.3).
@@ -114,11 +114,22 @@ For storage we use `bsqlite`, Blood's own SQLite. We tried version 0.0.19 on Lin
 - It wrote a row, and the Rust code then reopened the file. SQLite's own integrity check passed too.
 - It created our full schema, 31 tables and 65 indexes, in a new file.
 
-One thing we use is missing. `bsqlite` has no `WITH RECURSIVE`, and `crates/cowork-storage/src/session_db.rs` uses it twice to find a session's descendants. Replace both with a loop that looks up one level of children at a time, inside the same transaction. If we want more later, we add it on top of `bsqlite` or send it upstream.
+One thing we use is missing. `bsqlite` has no `WITH RECURSIVE`, and `crates/cowork-storage/src/session_db.rs` uses it twice to find a session's descendants. `blood/storage` uses a loop instead, inside the same transaction. If we want more later, we add it on top of `bsqlite` or send it upstream.
 
 On Windows, `bsqlite` writers lock the whole database until they close it. Sort that out before the Windows port.
 
 Done when the Blood and Rust builds can each open a database the other wrote, including one left behind by a crash.
+
+Started. `blood/storage` opens and migrates `sessions.db`, takes the same locks as Rust, moves a damaged database aside, and finds and deletes session trees. Tests on both sides open the other build's database, closed and crashed, and check that both create the same tables and indexes.
+
+What works differently from Rust, on purpose:
+
+- Each migration commits together with its version number. In Rust most don't, so a crash between the two repeats the migration.
+- Migration 2 imports the old JSON sessions and needs the session records. Blood leaves it unmarked, so the Rust build still runs it on a database Blood created.
+- A database has to look damaged twice, 200 ms apart, before Blood moves it aside.
+- The write lock has no heartbeat. Rust writes one, but neither build uses it to decide that an owner is gone.
+
+Next is `cowork-config`. After it come the session records, migration 2, the thread journal and the memory store. The task tables exist, but Blood has no code for them.
 
 ### 6. Providers
 

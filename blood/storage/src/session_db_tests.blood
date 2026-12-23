@@ -1,0 +1,85 @@
+namespace storage
+
+/// Adds a session with only its required columns.
+priv fn add_session(mut tx: bsqlite.Database, id: str, parent: Option<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let above = if parent is .Some(p) { bsqlite.OwnedVal.text(p) } else { bsqlite.OwnedVal.Null }
+    let _ = tx.exec_params(
+        "INSERT INTO sessions (session_id, parent_session_id, title, title_source, provider, model, working_directory,
+           enable_mcp, created_at, updated_at, status, has_pending_ask, has_pending_approval, message_count, last_event_seq)
+         VALUES (?1, ?2, 'T', 'default', 'google', 'm', '/w', 0, 't', 't', 'active', 0, 0, 0, 0)",
+        [bsqlite.OwnedVal.text(id), above],
+    )?
+}
+
+priv fn count(mut db: SessionDb, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> i64 { int_at(tx.query(sql)?, 0, 0) ?? -1 })?
+}
+
+test "data survives closing and reopening, and the lock is released" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-open")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "home")
+        let first = SessionDb.open(OpenOptions { root_dir: root.clone() })?
+        let saved: Option<()> = try first.write("test", |mut tx: bsqlite.Database| { add_session(mut tx, "a", .None)? })
+        SessionDb.close(move first)
+        assert saved.is_some()
+        assert !std.sys.Fs.exists("${root}/locks/session-db-write.lock")?
+        assert std.sys.Fs.read("${root}/sessions.db")?.len() > 4096
+
+        let again = SessionDb.open(OpenOptions { root_dir: root })?
+        defer SessionDb.close(move again)
+        assert again.quarantined is .None
+        assert count(mut again, "SELECT count(*) FROM sessions")? == 1
+    }
+}
+
+test "a failed write saves nothing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-rollback")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let failed: Option<()> = try db.write("test", |mut tx: bsqlite.Database| {
+            add_session(mut tx, "a", .None)?
+            fail Error.Conflict { message: "stop" }
+        })
+        assert failed is .None
+        assert count(mut db, "SELECT count(*) FROM sessions")? == 0
+    }
+}
+
+test "a damaged database is kept beside the new one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-damaged")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = std.path.join(tmp.path(), "sessions.db")
+        let junk = std.text.join([ "not a database, long enough to hold a header", "0123456789012345678901234567890123456789", "0123456789012345678901234567890123456789"], " ")
+        std.sys.write_text(path, junk)?
+        std.sys.write_text("${path}-wal", "old frames")?
+        let db = SessionDb.open(OpenOptions { root_dir: tmp.path() })?
+        defer SessionDb.close(move db)
+        let .Some(backup) = db.quarantined.clone() else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.read_text(backup)? == junk
+        assert std.sys.Fs.read_text("${backup}-wal")? == "old frames"
+        assert count(mut db, "SELECT count(*) FROM schema_migrations")? == STEPS.len.to_i64()
+    }
+}
+
+test "an in-memory path is refused" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("storage-memory")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let opened: Option<SessionDb> = try SessionDb.open(OpenOptions { root_dir: tmp.path(), db_path: .Some(":memory:") })
+        match move opened {
+            .None => {}
+            .Some(db) => {
+                SessionDb.close(move db)
+                assert false
+            }
+        }
+    }
+}

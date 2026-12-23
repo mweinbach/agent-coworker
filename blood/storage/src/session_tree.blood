@@ -1,0 +1,88 @@
+namespace storage
+
+/// The ids of every session below `session_id`, nearest first. It isn't in the list itself.
+pub fn SessionDb.descendants(mut db: SessionDb, session_id: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tree = db.read(|mut tx: bsqlite.Database| -> Vec<str> { session_tree(mut tx, session_id)? })?
+    tree.slice(1, tree.len())
+}
+
+/// Deletes `session_id` with everything below it and returns the deleted ids. With `if_archived_at`
+/// it fails with `Conflict` unless the session is still archived at that time.
+pub fn SessionDb.delete_tree(mut db: SessionDb, session_id: str, if_archived_at: Option<str>) -> Vec<str> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = now_iso()
+    db.write("delete_session", |mut tx: bsqlite.Database| -> Vec<str> {
+        if if_archived_at is .Some(expected) {
+            let archived = tx.query_params(
+                "SELECT 1 FROM thread_metadata m JOIN sessions s ON s.session_id = m.thread_id
+                 WHERE m.thread_id = ?1 AND m.archived = 1 AND m.archived_at = ?2",
+                [bsqlite.OwnedVal.text(session_id), bsqlite.OwnedVal.text(expected)],
+            )?
+            if archived.is_empty() {
+                fail Error.Conflict { message: "Session is no longer archived at ifArchivedAt" }
+            }
+        }
+        let tree = session_tree(mut tx, session_id)?
+        delete_rows(mut tx, tree, now)?
+        tree
+    })?
+}
+
+/// Deletes rows a late writer added for sessions that are already gone. It never looks for more ids.
+pub fn SessionDb.sweep_deleted(mut db: SessionDb, session_ids: [str]) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
+} fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
+    let now = now_iso()
+    db.write("sweep_deleted_session_rows", |mut tx: bsqlite.Database| { delete_rows(mut tx, session_ids, now)? })?
+}
+
+/// Whether `session_id` was deleted. Ids are never reused, so this stays true.
+pub fn SessionDb.is_deleted(mut db: SessionDb, session_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.read(|mut tx: bsqlite.Database| -> bool {
+        !tx.query_params("SELECT 1 FROM deleted_sessions WHERE session_id = ?1", [bsqlite.OwnedVal.text(session_id)])?.is_empty()
+    })?
+}
+
+/// `root` and everything below it, one parent at a time. The caller's transaction keeps the tree
+/// still, and `seen` stops a cycle.
+priv fn session_tree(mut tx: bsqlite.Database, root: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let tree: Vec<str> = [root.clone()]
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(root.clone())
+    let next: u64 = 0
+    while next < tree.len() {
+        let rows = tx.query_params(
+            "SELECT session_id FROM sessions WHERE parent_session_id = ?1",
+            [bsqlite.OwnedVal.text(tree[next])],
+        )?
+        for i in 0..rows.len() {
+            if text_at(rows, i, 0) is .Some(id) {
+                if seen.insert(id.clone()) { tree.push(id) }
+            }
+        }
+        next += 1
+    }
+    tree
+}
+
+priv fn delete_rows(mut tx: bsqlite.Database, session_ids: [str], now: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..session_ids.len {
+        let id = bsqlite.OwnedVal.text(session_ids[i])
+        let _ = tx.exec_params(
+            "INSERT OR REPLACE INTO deleted_sessions (session_id, deleted_at) VALUES (?1, ?2)",
+            [id.clone(), bsqlite.OwnedVal.text(now)],
+        )?
+        for sql in [
+            "DELETE FROM thread_journal_events WHERE thread_id = ?1",
+            "DELETE FROM thread_journal_failures WHERE thread_id = ?1",
+            "DELETE FROM thread_metadata WHERE thread_id = ?1",
+            "DELETE FROM thread_creation_keys WHERE thread_id = ?1",
+            "DELETE FROM task_threads WHERE session_id = ?1 OR thread_id = ?1",
+            "DELETE FROM session_execution_leases WHERE session_id = ?1",
+            "DELETE FROM sessions WHERE session_id = ?1",
+        ] {
+            let _ = tx.exec_params(sql, [id.clone()])?
+        }
+    }
+}

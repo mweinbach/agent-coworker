@@ -1,0 +1,170 @@
+/// The start of a line, where columns count: a tab goes to the next column that is a multiple of 4.
+namespace markdown
+
+@derive(Copy)
+struct Line {
+    at: u64
+    /// After the last tab, or where the line begins. Tabs are counted from here.
+    tab: u64
+    /// Columns of the last tab that nothing has taken yet.
+    left: u64 = 0
+    /// No thematic break begins before this, so that a line of many bullets isn't read again for each.
+    no_rule: u64 = 0
+}
+
+fn Line.at_start(at: u64) -> Line { Line { at, tab: at } }
+
+/// Takes so many columns of spaces, and gives how many weren't there.
+fn Line.missing(mut line: Line, b: [u8], columns: u64) -> u64 {
+    let wanted = columns
+    let from_tab = std.num.min(line.left, wanted)
+    line.left -= from_tab
+    wanted -= from_tab
+    while wanted > 0 && line.at < b.len() {
+        if b[line.at] == ' ' {
+            line.at += 1
+            wanted -= 1
+        } else if b[line.at] == '\t' {
+            let width = 4 - (line.at - line.tab) % 4
+            line.at += 1
+            line.tab = line.at
+            let used = std.num.min(width, wanted)
+            wanted -= used
+            line.left = width - used
+        } else {
+            break
+        }
+    }
+    wanted
+}
+
+/// Takes up to so many columns of spaces, and gives how many there were.
+fn Line.spaces_up_to(mut line: Line, b: [u8], columns: u64) -> u64 { columns - line.missing(b, columns) }
+
+/// Takes all spaces and tabs.
+fn Line.all_spaces(mut line: Line, b: [u8]) {
+    line.left = 0
+    while line.at < b.len() && (b[line.at] == ' ' || b[line.at] == '\t') { line.at += 1 }
+}
+
+fn Line.is_at_end(line: Line, b: [u8]) -> bool { line.at >= b.len() || is_line_end(b[line.at]) }
+
+fn Line.takes(mut line: Line, b: [u8], wanted: u8) -> bool {
+    if line.at >= b.len() || b[line.at] != wanted { return false }
+    line.at += 1
+    true
+}
+
+/// Takes a `>` and the space after it.
+fn Line.quote_mark(mut line: Line, b: [u8]) -> bool {
+    if !line.takes(b, '>') { return false }
+    let _ = line.missing(b, 1)
+    true
+}
+
+/// The start of an item.
+@derive(Copy)
+struct ListMark {
+    /// `-`, `+`, `*`, `.` or `)`.
+    mark: u8
+    /// The number, or 0.
+    number: u64
+    /// Columns before the text of the item.
+    indent: u64
+}
+
+/// Takes a bullet or a number, if there is one after `indent` columns.
+fn Line.list_mark(mut line: Line, b: [u8], indent: u64) -> Option<ListMark> {
+    if line.at >= b.len() { return .None }
+    let before = line
+    let c = b[line.at]
+    if c == '-' || c == '+' || c == '*' {
+        if line.at >= line.no_rule {
+            let rule = read_rule(b, line.at)
+            if rule.is_rule { return .None }
+            line.no_rule = rule.at
+        }
+        line.at += 1
+        if line.missing(b, 1) == 0 || line.is_at_end(b) {
+            return .Some(ListMark { mark: c, number: 0, indent: line.text_indent(b, indent + 2) })
+        }
+    } else if is_digit(c) {
+        let digits = line.at
+        let number: u64 = 0
+        while digits < b.len() && digits < line.at + 9 && is_digit(b[digits]) {
+            number = number * 10 + (b[digits] - '0').to_u64()
+            digits += 1
+        }
+        if digits < b.len() && (b[digits] == '.' || b[digits] == ')') {
+            let width = digits + 1 - line.at
+            line.at = digits + 1
+            if line.missing(b, 1) == 0 || line.is_at_end(b) {
+                return .Some(ListMark { mark: b[digits], number, indent: line.text_indent(b, indent + width + 1) })
+            }
+        }
+    }
+    line = before
+    .None
+}
+
+/// Takes the spaces between a bullet and the text, if they aren't those of indented code.
+fn Line.text_indent(mut line: Line, b: [u8], indent: u64) -> u64 {
+    if blank_line(b, line.at) is .Some(_) { return indent }
+    let before = line
+    let spaces = line.spaces_up_to(b, 4)
+    if spaces < 4 { return indent + spaces }
+    line = before
+    indent
+}
+
+/// Takes the `[ ]` or `[x]` of a task, and gives whether it is done.
+fn Line.task_mark(mut line: Line, b: [u8]) -> Option<bool> {
+    let after = line
+    let _ = after.missing(b, 3)
+    let at = after.at
+    if at + 3 >= b.len() || b[at] != '[' || b[at + 2] != ']' || !is_white(b[at + 3]) { return .None }
+    let c = b[at + 1]
+    let is_done = c == 'x' || c == 'X'
+    if !is_done && !is_blank(c) { return .None }
+    line = after
+    line.at += 3
+    .Some(is_done)
+}
+
+/// Where the next line begins, if a line end is here. The end of the text is one too.
+fn line_end(b: [u8], at: u64) -> Option<u64> {
+    if at >= b.len() { return .Some(at) }
+    if b[at] == '\n' { return .Some(at + 1) }
+    if b[at] != '\r' { return .None }
+    .Some(if at + 1 < b.len() && b[at + 1] == '\n' { at + 2 } else { at + 1 })
+}
+
+/// After the blanks from here on.
+fn past_blanks(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && is_blank(b[at]) { at += 1 }
+    at
+}
+
+/// Where the next line begins, if there is nothing but blanks in the rest of this one.
+fn blank_line(b: [u8], from: u64) -> Option<u64> { line_end(b, past_blanks(b, from)) }
+
+/// After the next `\n`, or the end of the text.
+fn next_line(b: [u8], from: u64) -> u64 {
+    let at = std.bytes.find_byte(b, from, b.len(), '\n')
+    if at < b.len() { at + 1 } else { at }
+}
+
+/// After as many of one character as there are here.
+fn past_all(b: [u8], from: u64, c: u8) -> u64 {
+    let at = from
+    while at < b.len() && b[at] == c { at += 1 }
+    at
+}
+
+/// How many blanks are right before a place, without going before `from`.
+fn blanks_before(b: [u8], from: u64, to: u64) -> u64 {
+    let at = to
+    while at > from && is_blank(b[at - 1]) { at -= 1 }
+    to - at
+}

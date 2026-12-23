@@ -1,0 +1,219 @@
+/// The parts of a document while it is read: a tree of small nodes that only name places in the Markdown.
+///
+/// The first pass makes the blocks, and in each of them one row of text and marks that may mean something. The second
+/// pass then finds out what the marks are. Neither of them calls itself, so that no depth is too much.
+namespace markdown
+
+@derive(Copy, Eq)
+enum Kind {
+    // Marks inside of text that may mean something. None of them is left after the second pass.
+    /// One `*`, `_` or `~`. `value` is how many are left in its row, with this one.
+    MaybeEmphasis
+    /// Backticks, with their number in `value`. The second pass has the next row that ends this one in `child`.
+    MaybeCode
+    MaybeHtml
+    MaybeOpen
+    MaybeImage
+    MaybeClose
+
+    // Inside of text.
+    Text
+    /// A character, and in the upper half of `value` the one after it.
+    Character
+    /// The place is that of the code, without the backticks.
+    Code
+    InlineHtml
+    SoftBreak
+    HardBreak
+    Emphasis
+    Strong
+    Strikethrough
+    /// `value` is the place in `Reader.links`.
+    Link
+    Image
+    TaskListMarker
+
+    // Lines of code and HTML.
+    /// Columns of a tab that belong to the text, as many as `value`.
+    Spaces
+    /// A line of HTML with `value` spaces before it.
+    Html
+
+    // Blocks.
+    Paragraph
+    /// A paragraph in a tight list, of which only the text is seen.
+    TightParagraph
+    Rule
+    /// `value` is the level.
+    Heading
+    IndentedCode
+    /// `value` is the place in `Reader.infos`.
+    FencedCode
+    HtmlBlock
+    BlockQuote
+    /// `value` is the first number, and `mark` what the items have.
+    List
+    /// `value` is how far the text of the item is indented.
+    Item
+    /// `value` is the place in `Reader.tables`.
+    Table
+    TableHead
+    TableRow
+    TableCell
+}
+
+/// Where nothing is, `child` and `next` are 0.
+@derive(Copy)
+struct Node {
+    from: u64 = 0
+    to: u64 = 0
+    child: u64 = 0
+    next: u64 = 0
+    value: u64 = 0
+    kind: Kind = .Text
+    /// The character of a list, or what `ESCAPED` and the others say.
+    mark: u8 = 0
+}
+
+/// Emphasis can begin here, or end.
+const OPENS: u8 = 1
+const CLOSES: u8 = 2
+/// Backticks with a `\` in front of the first one.
+const ESCAPED: u8 = 1
+/// A line end that is written as `\`.
+const BACKSLASH: u8 = 1
+/// A `]` that ended the label of another link, which can't be a label itself.
+const NO_LABEL: u8 = 1
+/// HTML with line ends in it, after which the marks of the containers are left out.
+const HAS_LINES: u8 = 1
+/// A paragraph, heading or cell with marks in it that may mean something.
+const HAS_MARKS: u8 = 1
+/// A task that is done.
+const DONE: u8 = 1
+
+struct Tree {
+    /// The first one is nothing.
+    nodes: Vec<Node> = [Node {}]
+    /// The nodes that are open, from the outside in.
+    spine: Vec<u64> = []
+    /// The last node in the innermost open one, or 0.
+    current: u64 = 0
+}
+
+fn Tree.append(mut tree: Tree, node: Node) -> u64 {
+    let number = tree.nodes.len()
+    tree.nodes.push(node)
+    if tree.current != 0 {
+        tree.nodes[tree.current].next = number
+    } else if tree.spine.len() > 0 {
+        tree.nodes[tree.spine[tree.spine.len() - 1]].child = number
+    }
+    tree.current = number
+    number
+}
+
+/// Adds text, or makes the text before it longer.
+fn Tree.append_text(mut tree: Tree, from: u64, to: u64) {
+    if to <= from { return }
+    let last = tree.current
+    if last != 0 && tree.nodes[last].kind == .Text && tree.nodes[last].to == from {
+        tree.nodes[last].to = to
+        return
+    }
+    let _ = tree.append(Node { from, to })
+}
+
+/// Opens the last node.
+fn Tree.push(mut tree: Tree) {
+    tree.spine.push(tree.current)
+    tree.current = tree.nodes[tree.current].child
+}
+
+/// Closes the innermost open node, and gives it.
+fn Tree.pop(mut tree: Tree) -> u64 {
+    let last = tree.spine.len() - 1
+    tree.current = tree.spine[last]
+    tree.spine.truncate(last)
+    tree.current
+}
+
+/// The innermost open node, or 0.
+fn Tree.parent(tree: Tree) -> u64 {
+    let depth = tree.spine.len()
+    if depth == 0 { 0 } else { tree.spine[depth - 1] }
+}
+
+fn Tree.parent_kind(tree: Tree) -> Kind { tree.nodes[tree.parent()].kind }
+
+/// A quote or an item that is open.
+@derive(Copy)
+struct Container {
+    /// Its place in `Tree.spine`.
+    depth: u64
+    /// Columns that the lines in an item begin with.
+    indent: u64 = 0
+    is_quote: bool = false
+}
+
+struct Containers {
+    all: Vec<Container> = []
+    /// Which of them are quotes.
+    quotes: Vec<u64> = []
+}
+
+fn Containers.push(mut containers: Containers, one: Container) {
+    if one.is_quote { containers.quotes.push(containers.all.len()) }
+    containers.all.push(one)
+}
+
+fn Containers.pop(mut containers: Containers) {
+    let last = containers.all.len() - 1
+    if containers.all[last].is_quote { containers.quotes.truncate(containers.quotes.len() - 1) }
+    containers.all.truncate(last)
+}
+
+/// The first quote from a container on, or the number of all containers.
+fn Containers.quote_from(containers: Containers, first: u64) -> u64 {
+    let from: u64 = 0
+    let to = containers.quotes.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if containers.quotes[middle] < first { from = middle + 1 } else { to = middle }
+    }
+    if from < containers.quotes.len() { containers.quotes[from] } else { containers.all.len() }
+}
+
+/// Reads what the open containers have at the start of a line, and gives how many of them go on in it.
+fn Containers.go_on(containers: Containers, b: [u8], mut line: Line) -> u64 {
+    let count = containers.all.len()
+    for i in 0..count {
+        // An empty line belongs to every item, and to no quote. There can be very many of them.
+        if line.left == 0 && line.is_at_end(b) { return containers.quote_from(i) }
+        let before = line
+        let one = containers.all[i]
+        if one.is_quote {
+            let _ = line.missing(b, 3)
+            if !line.quote_mark(b) {
+                line = before
+                return i
+            }
+        } else if line.missing(b, one.indent) > 0 && !line.is_at_end(b) {
+            line = before
+            return i
+        }
+    }
+    count
+}
+
+/// Whether all open containers go on in a line, whose start this reads.
+fn Containers.all_go_on(containers: Containers, b: [u8], mut line: Line) -> bool {
+    containers.go_on(b, mut line) == containers.all.len()
+}
+
+/// Where the text of a line begins, after what the containers that go on have.
+fn Containers.past(containers: Containers, b: [u8], from: u64) -> u64 {
+    if containers.all.len() == 0 { return from }
+    let line = Line.at_start(from)
+    let _ = containers.go_on(b, mut line)
+    line.at
+}

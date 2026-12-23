@@ -1,0 +1,128 @@
+/// What characters are: punctuation, white space, named characters, and letters without their case.
+namespace markdown
+
+/// Characters that `NAMES` has in one piece.
+const NAMES_PIECE: u64 = 112
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_letter(b: u8) -> bool { b | 0x20 >= 'a' && b | 0x20 <= 'z' }
+
+fn is_letter_or_digit(b: u8) -> bool { is_letter(b) || is_digit(b) }
+
+/// ASCII white space, with line ends.
+fn is_white(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+/// ASCII white space without line ends.
+fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == 11 || b == 12 }
+
+fn is_line_end(b: u8) -> bool { b == '\n' || b == '\r' }
+
+fn is_ascii_punctuation(b: u8) -> bool {
+    b >= '!' && b <= '~' && !is_letter_or_digit(b)
+}
+
+/// What a mark for emphasis looks at in the characters before and after it.
+@derive(Copy, Eq)
+enum Beside { Nothing, White, Punctuation, Other }
+
+fn beside_of(c: u32) -> Beside {
+    if c < 0x80 {
+        let b = c.to_u8()
+        if is_white(b) { .White } else if is_ascii_punctuation(b) { .Punctuation } else { .Other }
+    } else if c >= 0xd800 && c < 0xe000 || c > 0x10_ffff {
+        .Other
+    } else if std.text.is_whitespace(std.text.Char(c)) {
+        .White
+    } else if is_wide_punctuation(c) {
+        .Punctuation
+    } else {
+        .Other
+    }
+}
+
+fn is_wide_punctuation(c: u32) -> bool {
+    let group = c / 16
+    if group > PUNCTUATION_GROUPS[PUNCTUATION_GROUPS.len() - 1].to_u32() { return false }
+    let from: u64 = 0
+    let to = PUNCTUATION_GROUPS.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if PUNCTUATION_GROUPS[middle].to_u32() < group { from = middle + 1 } else { to = middle }
+    }
+    PUNCTUATION_GROUPS[from].to_u32() == group && PUNCTUATION_MASKS[from].to_u32() >> c % 16 & 1 == 1
+}
+
+/// One or two characters, in the lower and the upper half, or 0 if the name isn't one.
+fn named_character(name: [u8]) -> u64 {
+    let from: u64 = 0
+    let to = NAME_CHARACTERS.len()
+    while from < to {
+        let middle = (from + to) / 2
+        match compare_name(name, middle) {
+            .Less => to = middle,
+            .Greater => from = middle + 1,
+            .Equal => return NAME_CHARACTERS[middle],
+        }
+    }
+    0
+}
+
+fn compare_name(name: [u8], number: u64) -> Ordering {
+    let start = NAME_STARTS[number].to_u64()
+    let count = NAME_STARTS[number + 1].to_u64() - start
+    for i in 0..std.num.min(name.len(), count) {
+        let at = start + i
+        let other = NAMES[at / NAMES_PIECE][at % NAMES_PIECE]
+        if name[i] < other { return .Less }
+        if name[i] > other { return .Greater }
+    }
+    if name.len() < count { .Less } else if name.len() > count { .Greater } else { .Equal }
+}
+
+/// Adds a text with all letters as they are without their case, so that equal labels become equal texts.
+fn push_folded(mut out: std.bytes.Bytes, text: str) {
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] < 0x80 {
+            out.push_byte(if b[at] >= 'A' && b[at] <= 'Z' { b[at] | 0x20 } else { b[at] })
+            at += 1
+            continue
+        }
+        let one = std.text.decode_char(text, at)
+        at += one.len
+        push_folded_letter(mut out, one.c)
+    }
+}
+
+@overflow(wrap)
+fn push_folded_letter(mut out: std.bytes.Bytes, c: u32) {
+    let from: u64 = 0
+    let to = FOLDED.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if FOLDED[middle][1] < c { from = middle + 1 } else { to = middle }
+    }
+    if from < FOLDED.len() {
+        let run = FOLDED[from]
+        if c >= run[0] && (c - run[0]) % run[2] == 0 {
+            let _ = out.push_scalar(c + run[3])
+            return
+        }
+    }
+    from = 0
+    to = FOLDED_TO_MANY.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if FOLDED_TO_MANY[middle][0] < c { from = middle + 1 } else { to = middle }
+    }
+    if from < FOLDED_TO_MANY.len() && FOLDED_TO_MANY[from][0] == c {
+        for i in 1..4 {
+            let to = FOLDED_TO_MANY[from][i]
+            if to != 0 { let _ = out.push_scalar(to) }
+        }
+        return
+    }
+    let _ = out.push_scalar(c)
+}

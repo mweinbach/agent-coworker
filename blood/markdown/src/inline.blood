@@ -1,0 +1,439 @@
+/// The second pass: finds out what the possible marks in a block are.
+namespace markdown
+
+/// A `[` or `![` that may begin a link or picture.
+@derive(Copy)
+struct Open { node: u64, kind: OpenKind }
+
+@derive(Copy, Eq)
+enum OpenKind {
+    Link
+    Image
+    /// A `[` with a link after it. Links have no links in them.
+    Off
+}
+
+/// A row of marks that may begin emphasis.
+@derive(Copy)
+struct Opener {
+    /// Its first mark.
+    node: u64
+    /// How many of its marks are left, and how many it had.
+    count: u64
+    length: u64
+    c: u8
+    /// Whether it could end emphasis too.
+    is_both: bool
+}
+
+/// Up to where in the list of openers there is none for a kind of closer: for `*` and `_` by the length of its row
+/// modulo 3, and for those that can't also begin emphasis, and one for `~`.
+const NO_OPENERS: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+const FOR_STAR: u64 = 0
+const FOR_UNDERSCORE: u64 = 4
+const FOR_TILDE: u64 = 8
+const ONLY_CLOSES: u64 = 3
+
+struct Inline {
+    opens: Vec<Open> = []
+    /// All links before this one in `opens` are off.
+    off: u64 = 0
+    openers: Vec<Opener> = []
+    without: [u64; 9] = NO_OPENERS
+    none: NoEnds = NoEnds {}
+    /// How much text references may still add, so that a long address that is used very often doesn't.
+    references: u64
+    /// Used for `find_code_ends`.
+    codes: Vec<u64> = []
+    ends: Vec<u64> = []
+    has_code_ends: bool = false
+}
+
+/// The marks in the row that begins with `first` in a block of which everything up to `end` is known.
+fn Reader.resolve(mut r: Reader, mut inline: Inline, text: str, parent: u64) {
+    let place: Place = if r.tree.nodes[parent].kind == .TableCell { .Cell } else { .Text }
+    r.find_links(mut inline, text[0..r.tree.nodes[parent].to], r.tree.nodes[parent].child, place)
+    r.find_emphasis(mut inline, text, r.tree.nodes[parent].child)
+}
+
+/// Finds HTML, code, links and pictures.
+fn Reader.find_links(mut r: Reader, mut inline: Inline, text: str, first: u64, place: Place) {
+    let b: [u8] = text
+    let node = first
+    let before: u64 = 0
+    inline.has_code_ends = false
+    while node != 0 {
+        match r.tree.nodes[node].kind {
+            .MaybeHtml => r.find_html(mut inline, b, node),
+            .MaybeCode => r.find_code(mut inline, node),
+            .MaybeOpen => {
+                r.tree.nodes[node].kind = .Text
+                inline.opens.push(Open { node, kind: .Link })
+            },
+            .MaybeImage => {
+                r.tree.nodes[node].kind = .Text
+                inline.opens.push(Open { node, kind: .Image })
+            },
+            .MaybeClose => {
+                r.tree.nodes[node].kind = .Text
+                if r.find_link(mut inline, text, Close { node, before, place }) is .Some(link) { node = link }
+            },
+            _ => {},
+        }
+        before = node
+        node = r.tree.nodes[node].next
+    }
+    inline.opens.truncate(0)
+    inline.off = 0
+}
+
+/// The first node from here on that ends after a place.
+fn Reader.node_past(r: Reader, from: u64, at: u64) -> u64 {
+    let node = from
+    while node != 0 && r.tree.nodes[node].to <= at { node = r.tree.nodes[node].next }
+    node
+}
+
+/// Makes everything up to a place a part of a node. What comes next may begin in the middle of a text.
+fn Reader.take_up_to(mut r: Reader, node: u64, end: u64) {
+    let next = r.node_past(r.tree.nodes[node].next, end)
+    r.tree.nodes[node].next = next
+    r.tree.nodes[node].to = end
+    if next != 0 && r.tree.nodes[next].from < end { r.tree.nodes[next].from = end }
+}
+
+/// Finds out what a `<` is: an autolink, HTML, or text.
+fn Reader.find_html(mut r: Reader, mut inline: Inline, b: [u8], node: u64) {
+    r.tree.nodes[node].kind = .Text
+    if r.tree.nodes[node].next == 0 { return }
+    let from = r.tree.nodes[node].from
+    let start = from + 1
+    let web = web_address_end(b, start)
+    let address = if web is .Some(_) { web } else { email_address_end(b, start) }
+    if address is .Some(end) {
+        let mark = r.out.len()
+        r.out.push_bytes(b[start..end])
+        let title = r.out.len()
+        r.links.push(Target {
+            kind: if web is .Some(_) { .Autolink } else { .Email },
+            address: Span { from: mark, to: title },
+            title: Span { from: title, to: title },
+        })
+        r.take_up_to(node, end + 1)
+        let label = r.tree.nodes.len()
+        r.tree.nodes.push(Node { from: start, to: end })
+        r.tree.nodes[node].kind = .Link
+        r.tree.nodes[node].value = r.links.len() - 1
+        r.tree.nodes[node].child = label
+        return
+    }
+    if start >= b.len() { return }
+    if b[start] == '!' || b[start] == '?' {
+        let .Some(end) = special_html_end(b, start, mut inline.none) else { return }
+        r.take_up_to(node, end)
+        r.tree.nodes[node].kind = .InlineHtml
+        return
+    }
+    let .Some(tag) = read_tag(b, from, r.containers) else { return }
+    r.take_up_to(node, tag.end)
+    r.tree.nodes[node].kind = .InlineHtml
+    if tag.has_lines { r.tree.nodes[node].mark = HAS_LINES }
+}
+
+/// Finds out whether a row of backticks begins code.
+fn Reader.find_code(mut r: Reader, mut inline: Inline, node: u64) {
+    if !inline.has_code_ends {
+        r.find_code_ends(mut inline, node)
+        inline.has_code_ends = true
+    }
+    let end = r.tree.nodes[node].child
+    let is_escaped = r.tree.nodes[node].mark == ESCAPED
+    r.tree.nodes[node].kind = .Text
+    r.tree.nodes[node].child = 0
+    if end == 0 { return }
+    let code = node
+    let from = r.tree.nodes[node].to
+    if is_escaped {
+        // The first backtick is text, and what comes after it the code.
+        r.tree.nodes[node].to = r.tree.nodes[node].from + 1
+        r.tree.nodes[node].next = end
+        code = end
+    } else {
+        r.tree.nodes[node].next = r.tree.nodes[end].next
+    }
+    r.tree.nodes[code].kind = .Code
+    r.tree.nodes[code].child = 0
+    r.tree.nodes[code].to = r.tree.nodes[end].from
+    r.tree.nodes[code].from = from
+}
+
+/// Looks for the row that ends each row of backticks from here on: the next one with the same length. If the first
+/// backtick is written as `` \` ``, it is no part of a row that begins code, though it is of one that ends it.
+fn Reader.find_code_ends(mut r: Reader, mut inline: Inline, first: u64) {
+    inline.codes.truncate(0)
+    let longest: u64 = 0
+    let node = first
+    while node != 0 {
+        if r.tree.nodes[node].kind == .MaybeCode {
+            inline.codes.push(node)
+            longest = std.num.max(longest, r.tree.nodes[node].value)
+        }
+        node = r.tree.nodes[node].next
+    }
+    for _ in inline.ends.len()..std.num.max(longest + 1, inline.ends.len()) { inline.ends.push(0) }
+    let i = inline.codes.len()
+    while i > 0 {
+        i -= 1
+        let one = inline.codes[i]
+        let length = r.tree.nodes[one].value
+        let wanted = if r.tree.nodes[one].mark == ESCAPED { length - 1 } else { length }
+        r.tree.nodes[one].child = if wanted == 0 { 0 } else { inline.ends[wanted] }
+        inline.ends[length] = one
+    }
+    for one in inline.codes { inline.ends[r.tree.nodes[one].value] = 0 }
+}
+
+/// A `]`, and what is before it.
+@derive(Copy)
+struct Close { node: u64, before: u64, place: Place }
+
+/// Finds out whether a link or picture ends with a `]`, and gives its node.
+fn Reader.find_link(mut r: Reader, mut inline: Inline, text: str, close: Close) -> Option<u64> {
+    let count = inline.opens.len()
+    if count == 0 { return .None }
+    let open = inline.opens[count - 1]
+    inline.opens.truncate(count - 1)
+    inline.off = std.num.min(inline.off, count - 1)
+    if open.kind == .Off { return .None }
+    let next = r.tree.nodes[close.node].next
+    let end = r.tree.nodes[close.node].to
+    let link: Target = Target { kind: .Inline, address: Span {}, title: Span {} }
+    let after = r.read_inline_target(text, close, mut link)
+    if after is .Some(at) {
+        r.take_up_to(close.node, at)
+    } else {
+        let is_used = r.tree.nodes[close.node].mark == NO_LABEL
+        // What is after the `]` can be the label, or `[]`.
+        let is_known = false
+        let b: [u8] = text
+        if next != 0 && r.tree.nodes[next].kind == .MaybeOpen && r.tree.nodes[next].from == end {
+            if end + 1 < b.len() && b[end + 1] == ']' {
+                link.kind = .Collapsed
+            } else {
+                let place: LabelPlace = if close.place == .Cell { .Cell } else { .Text }
+                if r.read_label(text, end + 1, place) is .Some(at) {
+                    is_known = true
+                    link.kind = .Reference
+                    let last = r.node_past(next, at - 1)
+                    if last == 0 { return .None }
+                    r.tree.nodes[last].mark = NO_LABEL
+                    r.tree.nodes[close.node].next = r.tree.nodes[last].next
+                    if !r.look_up(mut inline, mut link) {
+                        r.tree.nodes[close.node].next = next
+                        return .None
+                    }
+                }
+            }
+        }
+        if !is_known {
+            if is_used { return .None }
+            if link.kind != .Collapsed { link.kind = .Shortcut }
+            let place: LabelPlace = if close.place == .Cell { .Cell } else { .Text }
+            let .Some(at) = r.read_label(text, r.tree.nodes[open.node].to, place) else { return .None }
+            if at != end || !r.look_up(mut inline, mut link) { return .None }
+            if link.kind == .Collapsed { r.tree.nodes[close.node].next = r.tree.nodes[r.tree.nodes[next].next].next }
+        }
+    }
+    r.links.push(link)
+    let last = r.tree.nodes[close.node].next
+    // What is between the brackets goes into the link.
+    if close.before == open.node {
+        r.tree.nodes[open.node].child = 0
+    } else {
+        r.tree.nodes[close.before].next = 0
+        r.tree.nodes[open.node].child = r.tree.nodes[open.node].next
+    }
+    r.tree.nodes[open.node].next = last
+    r.tree.nodes[open.node].kind = if open.kind == .Image { .Image } else { .Link }
+    r.tree.nodes[open.node].value = r.links.len() - 1
+    if open.kind == .Link {
+        for i in inline.off..inline.opens.len() {
+            if inline.opens[i].kind == .Link { inline.opens[i].kind = .Off }
+        }
+        inline.off = inline.opens.len()
+    }
+    .Some(open.node)
+}
+
+/// Gives a link the address and title that belong to `label`, if there are any.
+fn Reader.look_up(mut r: Reader, mut inline: Inline, mut link: Target) -> bool {
+    if inline.references == 0 { return false }
+    let .Some(found) = r.definitions.get_cloned(r.label) else { return false }
+    link.address = found.address
+    link.title = found.title
+    let length = found.address.to - found.address.from + (found.title.to - found.title.from)
+    inline.references -= std.num.min(inline.references, length)
+    true
+}
+
+/// Reads `(address "title")` after a `]`, and gives what is after it.
+fn Reader.read_inline_target(mut r: Reader, text: str, close: Close, mut link: Target) -> Option<u64> {
+    let b: [u8] = text
+    let at = r.tree.nodes[close.node].to
+    if at >= b.len() || b[at] != '(' { return .None }
+    let .Some(address) = read_address(b, r.past_separator(b, at + 1)) else { return .None }
+    let mark = r.out.len()
+    push_unescaped(mut r.out, b, address.from, address.to, close.place)
+    let middle = r.out.len()
+    at = r.past_separator(b, address.end)
+    if r.read_title(b, at, close) is .Some(end) { at = r.past_separator(b, end) } else { r.out.truncate(middle) }
+    if at >= b.len() || b[at] != ')' {
+        r.out.truncate(mark)
+        return .None
+    }
+    link.address = Span { from: mark, to: middle }
+    link.title = Span { from: middle, to: r.out.len() }
+    .Some(at + 1)
+}
+
+/// After white space with at most one line end.
+fn Reader.past_separator(r: Reader, b: [u8], from: u64) -> u64 {
+    let at = past_blanks(b, from)
+    if at >= b.len() { return at }
+    let .Some(end) = line_end(b, at) else { return at }
+    past_blanks(b, r.containers.past(b, end))
+}
+
+/// Reads a title into `out`, and gives what is after it.
+fn Reader.read_title(mut r: Reader, b: [u8], from: u64, close: Close) -> Option<u64> {
+    if from >= b.len() || b[from] != '"' && b[from] != '\'' && b[from] != '(' { return .None }
+    let open = b[from]
+    let end: u8 = if open == '(' { ')' } else { open }
+    let node = r.tree.nodes[close.node].next
+    let start = from + 1
+    let at = start
+    while at < b.len() {
+        let c = b[at]
+        if c == end {
+            r.out.push_bytes(b[start..at])
+            return .Some(at + 1)
+        }
+        if c == open { return .None }
+        if is_line_end(c) {
+            // The next line begins where the text of the paragraph goes on.
+            node = r.node_past(node, at + 1)
+            if node != 0 && r.tree.nodes[node].from > at {
+                r.out.push_bytes(b[start..at])
+                r.out.push_byte('\n')
+                at = r.tree.nodes[node].from
+                start = at
+                continue
+            }
+        } else if c == '&' {
+            if read_entity(b, at) is .Some(entity) {
+                r.out.push_bytes(b[start..at])
+                push_characters(mut r.out, entity.value)
+                at = entity.end
+                start = at
+                continue
+            }
+        } else if c == '\\' && at + 1 < b.len() && is_ascii_punctuation(b[at + 1]) {
+            r.out.push_bytes(b[start..at])
+            let is_pipe = close.place == .Cell && b[at + 1] == '\\' && at + 2 < b.len() && b[at + 2] == '|'
+            start = if is_pipe { at + 2 } else { at + 1 }
+            at = start
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Finds emphasis and strikethrough.
+fn Reader.find_emphasis(mut r: Reader, mut inline: Inline, text: str, first: u64) {
+    let b: [u8] = text
+    let node = first
+    let before: u64 = 0
+    while node != 0 {
+        let one = r.tree.nodes[node]
+        if one.kind != .MaybeEmphasis {
+            // A `\` at the end of a block is text.
+            if one.kind == .HardBreak && one.mark == BACKSLASH && one.next == 0 {
+                r.tree.nodes[node].kind = .Character
+                r.tree.nodes[node].value = 92
+            }
+            before = node
+            node = one.next
+            continue
+        }
+        let row = Opener { node, count: one.value, length: one.value, c: b[one.from], is_both: one.mark == OPENS | CLOSES }
+        while one.mark & CLOSES != 0 && row.count > 0 {
+            let .Some(opener) = r.opener_for(mut inline, row) else { break }
+            if before != 0 { r.tree.nodes[before].next = 0 }
+            let used = std.num.min(row.count, opener.count)
+            // From the inside out. The marks of a row and what is after them were made one after the other.
+            let inner = opener.node + opener.count
+            let left = used
+            while left > 0 {
+                let width: u64 = if left > 1 { 2 } else { 1 }
+                let outer = inner - width
+                r.tree.nodes[outer].kind = if row.c == '~' { .Strikethrough } else if width == 2 { .Strong } else { .Emphasis }
+                r.tree.nodes[outer].child = inner
+                r.tree.nodes[outer].next = 0
+                inner = outer
+                left -= width
+            }
+            before = inner
+            let after = r.tree.nodes[row.node + used - 1].next
+            r.tree.nodes[inner].next = after
+            if opener.count > used { inline.push_opener(Opener { count: opener.count - used, ..opener }) }
+            row.count -= used
+            row.node = after
+        }
+        if row.count > 0 {
+            if one.mark & OPENS != 0 { inline.push_opener(row) } else { r.make_text(row) }
+            before = row.node + row.count - 1
+            row.node = r.tree.nodes[before].next
+        }
+        node = row.node
+    }
+    for opener in inline.openers { r.make_text(opener) }
+    inline.openers.truncate(0)
+    inline.without = NO_OPENERS
+}
+
+/// Makes the marks that are left of a row text.
+fn Reader.make_text(mut r: Reader, row: Opener) {
+    for i in 0..row.count { r.tree.nodes[row.node + i].kind = .Text }
+}
+
+fn Inline.push_opener(mut inline: Inline, opener: Opener) {
+    if opener.c == '~' { inline.without[FOR_TILDE] = std.num.min(inline.without[FOR_TILDE], inline.openers.len()) }
+    inline.openers.push(opener)
+}
+
+/// Takes the last opener that belongs to a closer. The ones after it are text.
+fn Reader.opener_for(mut r: Reader, mut inline: Inline, closer: Opener) -> Option<Opener> {
+    let kind = if closer.c == '_' { FOR_UNDERSCORE } else { FOR_STAR }
+    let slot = if closer.c == '~' { FOR_TILDE } else { kind + closer.length % 3 }
+    let least = inline.without[slot]
+    if closer.c != '~' && !closer.is_both { least = std.num.min(least, inline.without[kind + ONLY_CLOSES]) }
+    let i = inline.openers.len()
+    while i > least {
+        i -= 1
+        let opener = inline.openers[i]
+        if opener.c != closer.c { continue }
+        if closer.c == '~' && opener.length != closer.length { continue }
+        let is_both = opener.is_both || closer.is_both
+        if is_both && (opener.length + closer.length) % 3 == 0 && closer.length % 3 != 0 { continue }
+        for later in i + 1..inline.openers.len() {
+            let other = inline.openers[later]
+            r.make_text(other)
+        }
+        inline.openers.truncate(i)
+        for count in mut inline.without { count = std.num.min(count, i) }
+        return .Some(opener)
+    }
+    inline.without[slot] = inline.openers.len()
+    if closer.c != '~' && !closer.is_both { inline.without[kind + ONLY_CLOSES] = inline.openers.len() }
+    .None
+}

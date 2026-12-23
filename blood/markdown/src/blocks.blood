@@ -1,0 +1,763 @@
+/// The first pass: finds the blocks, and makes a row of text and possible marks of what is in them.
+namespace markdown
+
+/// The address and title of a link, in `Reader.out`.
+@derive(Copy)
+struct Definition { address: Span, title: Span }
+
+struct Reader {
+    tree: Tree = Tree {}
+    containers: Containers = Containers {}
+    /// Where the text of an item would be that has begun with an empty line, or none.
+    empty_item: Option<u64> = .None
+    /// Whether the line before was empty.
+    was_blank: bool = false
+    /// The text of the document that is made. Addresses and titles come into it before the text that they belong to.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    alignments: Vec<Alignment> = []
+    tables: Vec<Columns> = []
+    infos: Vec<Span> = []
+    links: Vec<Target> = []
+    /// By their label without its case.
+    definitions: std.BTreeMap<str, Definition> = std.BTreeMap.new()
+    /// The last label that was read, without its case.
+    label: str = ""
+    max_filled: u64
+    /// Cells that were added to short rows.
+    filled: u64 = 0
+}
+
+fn Reader.read_blocks(mut r: Reader, text: str) {
+    let b: [u8] = text
+    let at: u64 = 0
+    while at < b.len() { at = r.read_block(text, at) }
+    while r.tree.spine.len() > 0 { r.close() }
+}
+
+/// Opens the last node, which is a quote or an item too.
+fn Reader.open_container(mut r: Reader, one: Container) {
+    r.containers.push(Container { depth: r.tree.spine.len(), ..one })
+    r.tree.push()
+}
+
+/// Closes the innermost block.
+fn Reader.close(mut r: Reader) {
+    let node = r.tree.pop()
+    match r.tree.nodes[node].kind {
+        .BlockQuote | .Item => r.containers.pop(),
+        .List => {
+            if r.tree.nodes[node].mark & LOOSE == 0 {
+                r.tighten(node)
+                r.empty_item = .None
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Set in the mark of a list with empty lines between its items or in them. The characters of lists don't have it.
+const LOOSE: u8 = 0x80
+
+/// Makes the paragraphs in the items of a list ones that aren't seen.
+fn Reader.tighten(mut r: Reader, list: u64) {
+    let item = r.tree.nodes[list].child
+    while item != 0 {
+        let node = r.tree.nodes[item].child
+        while node != 0 {
+            if r.tree.nodes[node].kind == .Paragraph { r.tree.nodes[node].kind = .TightParagraph }
+            node = r.tree.nodes[node].next
+        }
+        item = r.tree.nodes[item].next
+    }
+}
+
+/// Closes an item that has nothing in it after an empty line.
+fn Reader.finish_empty_item(mut r: Reader) {
+    if r.empty_item is .Some(_) && r.was_blank && r.tree.parent_kind() == .Item { r.close() }
+    r.empty_item = .None
+}
+
+/// Closes a list when something else than an item comes after it, and makes the list around this block loose if an
+/// empty line was before the block.
+fn Reader.finish_list(mut r: Reader) {
+    r.finish_empty_item()
+    if r.tree.parent_kind() == .List { r.close() }
+    if !r.was_blank { return }
+    let depth = r.tree.spine.len()
+    if depth >= 2 {
+        let list = r.tree.spine[depth - 2]
+        if r.tree.nodes[list].kind == .List { r.tree.nodes[list].mark = r.tree.nodes[list].mark | LOOSE }
+    }
+    r.was_blank = false
+}
+
+/// Goes on with the open list if it has the same marks, or begins one.
+fn Reader.continue_list(mut r: Reader, mark: ListMark) {
+    r.finish_empty_item()
+    let parent = r.tree.parent()
+    if parent != 0 {
+        if r.tree.nodes[parent].kind == .List && r.tree.nodes[parent].mark & ~LOOSE == mark.mark {
+            if r.was_blank {
+                r.tree.nodes[parent].mark = r.tree.nodes[parent].mark | LOOSE
+                r.was_blank = false
+            }
+            return
+        }
+        r.finish_list()
+    }
+    let _ = r.tree.append(Node { kind: .List, mark: mark.mark, value: mark.number })
+    r.tree.push()
+    r.was_blank = false
+}
+
+/// Reads a block, or the line that ends one, and gives where the next one is.
+fn Reader.read_block(mut r: Reader, text: str, from: u64) -> u64 {
+    let b: [u8] = text
+    let line = Line.at_start(from)
+    let count = r.containers.go_on(b, mut line)
+    if count < r.containers.all.len() {
+        let depth = r.containers.all[count].depth
+        while r.tree.spine.len() > depth { r.close() }
+    }
+
+    // Quotes and items that begin here.
+    loop {
+        let before = line
+        let indent = line.spaces_up_to(b, 4)
+        if indent >= 4 {
+            line = before
+            break
+        }
+        if line.list_mark(b, indent) is .Some(mark) {
+            r.continue_list(mark)
+            let _ = r.tree.append(Node { kind: .Item, value: mark.indent })
+            r.open_container(Container { depth: 0, indent: mark.indent })
+            if blank_line(b, line.at) is .Some(end) {
+                r.empty_item = .Some(end)
+                return end
+            }
+            if line.task_mark(b) is .Some(is_done) {
+                let task = Node { kind: .TaskListMarker, mark: if is_done { DONE } else { 0 } }
+                if blank_line(b, line.at) is .Some(end) {
+                    let _ = r.tree.append(task)
+                    r.empty_item = .Some(end)
+                    return end
+                }
+                line.all_spaces(b)
+                return r.read_paragraph(text, line.at, .Some(task))
+            }
+        } else if line.quote_mark(b) {
+            r.finish_list()
+            let _ = r.tree.append(Node { kind: .BlockQuote })
+            r.open_container(Container { depth: 0, is_quote: true })
+        } else {
+            line = before
+            break
+        }
+    }
+
+    if blank_line(b, line.at) is .Some(end) {
+        let parent = r.tree.parent()
+        let kind = r.tree.nodes[parent].kind
+        if parent == 0 || kind != .BlockQuote { r.was_blank = true }
+        if parent != 0 && kind == .Item && r.empty_item is .Some(_) {
+            // The next line can't belong to this item, whatever its indentation is.
+            r.tree.nodes[parent].value = 0
+            let last = r.containers.all.len() - 1
+            r.containers.all[last].indent = 0
+        }
+        return end
+    }
+
+    // Spaces of a tab in front of HTML belong to it.
+    let left = line.left
+    let indent = line.spaces_up_to(b, 4)
+    if indent == 4 {
+        r.finish_list()
+        return r.read_indented_code(b, line)
+    }
+    let at = line.at
+    match b[at] {
+        '<' => {
+            if html_end(b, at) is .Some(end) {
+                r.finish_list()
+                return r.read_html(text, at, std.num.max(left, indent), end)
+            }
+            if begins_html(b, at) || is_tag_line(b, at) {
+                r.finish_list()
+                return r.read_html(text, at, std.num.max(left, indent), "")
+            }
+        },
+        '*' | '-' | '_' => {
+            let rule = read_rule(b, at)
+            if rule.is_rule {
+                r.finish_list()
+                let _ = r.tree.append(Node { kind: .Rule })
+                return rule.at
+            }
+        },
+        '#' => {
+            let level = heading_level(b, at)
+            if level > 0 {
+                r.finish_list()
+                return r.read_heading(text, at, level)
+            }
+        },
+        '`' | '~' => {
+            let length = fence_length(b, at)
+            if length > 0 {
+                r.finish_list()
+                return r.read_fenced_code(b, at, indent, length)
+            }
+        },
+        '[' => {
+            while r.read_definition(text, line.at) is .Some(end) {
+                // The next line is read as if both were in one paragraph.
+                let next = blank_line(b, end) ?? end
+                if next == end && end < b.len() || !r.goes_on(b, next) {
+                    r.finish_list()
+                    return next
+                }
+                line = Line.at_start(next)
+                let _ = r.containers.go_on(b, mut line)
+                line.all_spaces(b)
+            }
+        },
+        _ => {},
+    }
+    r.read_paragraph(text, line.at, .None)
+}
+
+/// Whether a line belongs to the paragraph before it.
+fn Reader.goes_on(mut r: Reader, b: [u8], from: u64) -> bool {
+    let line = Line.at_start(from)
+    let is_inside = r.containers.all_go_on(b, mut line)
+    if line.missing(b, 4) > 0 && r.interrupts(b, line.at, is_inside) { return false }
+    blank_line(b, line.at) is .None
+}
+
+/// Whether a line ends the paragraph before it.
+fn Reader.interrupts(mut r: Reader, b: [u8], from: u64, is_inside: bool) -> bool {
+    line_interrupts(b, from, is_inside) || from < b.len() && b[from] == '|' && r.is_table(b, from)
+}
+
+/// Whether a line that begins with `|` is the head of a table.
+fn Reader.is_table(mut r: Reader, b: [u8], from: u64) -> bool {
+    let end = std.bytes.find_byte2(b, from, b.len(), '\n', '\r')
+    if end >= b.len() { return false }
+    let pipes: u64 = 0
+    let last = from
+    let at = from
+    while at < end {
+        at = std.bytes.find_byte(b, at, end, '|')
+        if at == from || at < end && b[at - 1] != '\\' {
+            pipes += 1
+            last = at
+        }
+        at += 1
+    }
+    let columns = r.alignments.len()
+    let table = r.read_table_head(b, line_end(b, end) ?? end)
+    let count = r.alignments.len() - columns
+    r.alignments.truncate(columns)
+    table is .Some(_) && count == heads(b, from, last, pipes)
+}
+
+/// How many cells the head of a table has, by its `|`.
+fn heads(b: [u8], from: u64, last: u64, pipes: u64) -> u64 {
+    let begins = b[past_blanks(b, from)] == '|'
+    let ends = blank_line(b, last + 1) is .Some(_)
+    if begins && ends { pipes - 1 } else if begins || ends { pipes } else { pipes + 1 }
+}
+
+/// Reads the line under the head of a table, which says how the columns stand. It adds their alignments, and gives
+/// where the next line begins.
+fn Reader.read_table_head(mut r: Reader, b: [u8], from: u64) -> Option<u64> {
+    let line = Line.at_start(from)
+    if !r.containers.all_go_on(b, mut line) { return .None }
+    let at = past_all(b, line.at, ' ')
+    if at - line.at > 3 || at >= b.len() { return .None }
+    let columns = r.alignments.len()
+    let alignment: Alignment = .None
+    let is_new = true
+    let has_pipe = b[at] == '|'
+    // In this column, and in any of them.
+    let has_hyphen = false
+    let has_hyphens = false
+    if has_pipe { at += 1 }
+    let next = b.len()
+    while at < b.len() {
+        if line_end(b, at) is .Some(end) {
+            next = end
+            break
+        }
+        match b[at] {
+            ' ' => {},
+            ':' => {
+                alignment = match alignment {
+                    .None => if is_new { .Left } else { .Right },
+                    .Left => if is_new { .Left } else { .Center },
+                    _ => alignment,
+                }
+                is_new = false
+            },
+            '-' => {
+                is_new = false
+                has_hyphen = true
+                has_hyphens = true
+            },
+            '|' if has_hyphen => {
+                r.alignments.push(alignment)
+                alignment = .None
+                is_new = true
+                has_pipe = true
+                has_hyphen = false
+            },
+            _ => {
+                r.alignments.truncate(columns)
+                return .None
+            },
+        }
+        at += 1
+    }
+    if !is_new { r.alignments.push(alignment) }
+    if !has_pipe || !has_hyphens {
+        r.alignments.truncate(columns)
+        return .None
+    }
+    .Some(next)
+}
+
+/// Reads the rows of a table whose node is open. `head` is where its first row begins, and `body` where the others do.
+fn Reader.read_table(mut r: Reader, text: str, head: u64, body: u64, columns: u64) -> u64 {
+    let b: [u8] = text
+    let _ = r.read_row(text, head, columns, .TableHead)
+    let at = body
+    loop {
+        let line = Line.at_start(at)
+        if !r.containers.all_go_on(b, mut line) { break }
+        line.all_spaces(b)
+        // Every item ends a table, also one that couldn't end a paragraph.
+        if line_interrupts(b, line.at, false) { break }
+        let .Some(end) = r.read_row(text, line.at, columns, .TableRow) else { break }
+        at = end
+    }
+    r.close()
+    at
+}
+
+/// Reads a row, if there is a cell in it. It gets as many cells as the table has columns.
+fn Reader.read_row(mut r: Reader, text: str, from: u64, columns: u64, kind: Kind) -> Option<u64> {
+    let b: [u8] = text
+    let before = r.tree.current
+    let _ = r.tree.append(Node { kind })
+    r.tree.push()
+    let count: u64 = 0
+    let last: u64 = 0
+    let at = from
+    let next = loop {
+        if at < b.len() && b[at] == '|' { at += 1 }
+        at = past_blanks(b, at)
+        if line_end(b, at) is .Some(end) { break end }
+        let cell = r.tree.append(Node { kind: .TableCell })
+        r.tree.push()
+        let line = r.read_line(text, at, .Cell)
+        r.tree.nodes[cell].to = line.at
+        r.close()
+        at = line.at
+        count += 1
+        if count == columns { last = cell }
+    }
+    if count == 0 {
+        r.close()
+        if before != 0 { r.tree.nodes[before].next = 0 }
+        return .None
+    }
+    while count < columns && r.filled < r.max_filled {
+        let _ = r.tree.append(Node { kind: .TableCell })
+        count += 1
+        r.filled += 1
+    }
+    if last != 0 { r.tree.nodes[last].next = 0 }
+    r.close()
+    .Some(next)
+}
+
+/// Reads a paragraph, which may turn out to be a heading with a line under it, or a table.
+fn Reader.read_paragraph(mut r: Reader, text: str, from: u64, task: Option<Node>) -> u64 {
+    let b: [u8] = text
+    r.finish_list()
+    let node = r.tree.append(Node { kind: .Paragraph, from })
+    r.tree.push()
+    if task is .Some(marker) { let _ = r.tree.append(marker) }
+    let at = from
+    loop {
+        let end = r.read_line(text, at, if at == from { .Head } else { .Text })
+        if end.kind == .Table {
+            r.tree.nodes[node].kind = .Table
+            r.tree.nodes[node].mark = 0
+            r.tree.nodes[node].value = end.from
+            // What the first line made is read again as cells.
+            r.tree.nodes[node].child = 0
+            r.tree.current = 0
+            let table = r.tables[end.from]
+            return r.read_table(text, at, end.at, table.to - table.from)
+        }
+        at = end.at
+        let line = Line.at_start(at)
+        let is_inside = r.containers.all_go_on(b, mut line)
+        let is_backslash = end.kind == .HardBreak && end.mark == BACKSLASH
+        let ends = false
+        if line.missing(b, 4) > 0 {
+            if is_inside {
+                if read_underline(b, line.at) is .Some(underline) {
+                    r.end_heading(b, node, underline.level, is_backslash)
+                    if is_backslash { r.tree.append_text(end.from, end.from + 1) }
+                    r.close_text(b, underline.end)
+                    return underline.end
+                }
+            }
+            ends = r.interrupts(b, line.at, is_inside)
+        }
+        line.all_spaces(b)
+        if ends || line.is_at_end(b) {
+            if is_backslash { r.tree.append_text(end.from, end.from + 1) }
+            break
+        }
+        at = line.at
+        if end.kind != .Text { let _ = r.tree.append(Node { kind: end.kind, from: end.from, to: end.at, mark: end.mark }) }
+    }
+    r.close_text(b, at)
+    at
+}
+
+/// Closes a paragraph or heading that ends here.
+fn Reader.close_text(mut r: Reader, b: [u8], to: u64) {
+    r.tree.nodes[r.tree.parent()].to = std.num.min(to, b.len())
+    r.close()
+}
+
+/// Makes a paragraph a heading, without the blanks at its end.
+fn Reader.end_heading(mut r: Reader, b: [u8], node: u64, level: u64, is_backslash: bool) {
+    r.tree.nodes[node].kind = .Heading
+    r.tree.nodes[node].value = level
+    let last = r.tree.current
+    if last != 0 && !is_backslash {
+        let to = r.tree.nodes[last].to
+        if to > r.tree.nodes[node].from { r.tree.nodes[last].to = to - blanks_before(b, r.tree.nodes[node].from, to) }
+    }
+}
+
+/// A heading that begins with `#`.
+fn Reader.read_heading(mut r: Reader, text: str, from: u64, level: u64) -> u64 {
+    let b: [u8] = text
+    let heading = r.tree.append(Node { kind: .Heading, value: level })
+    if line_end(b, from + level) is .Some(end) { return end }
+    let start = past_blanks(b, from + level)
+    r.tree.push()
+    let line = r.read_line(text, start, .Text)
+    if line.kind == .HardBreak && line.mark == BACKSLASH { r.tree.append_text(line.from, line.at) }
+    if r.tree.current != 0 {
+        // The `#` at the end belong to the mark, if a space is in front of them.
+        let end = line.at
+        while end > start && (is_line_end(b[end - 1]) || b[end - 1] == ' ') { end -= 1 }
+        let closer = end
+        while closer > start && b[closer - 1] == '#' { closer -= 1 }
+        let last = r.tree.current
+        if closer == start {
+            r.tree.nodes[heading].child = 0
+        } else {
+            let spaces = closer
+            while spaces > start && b[spaces - 1] == ' ' { spaces -= 1 }
+            r.tree.nodes[last].to = if spaces < closer { spaces } else { end }
+        }
+    }
+    r.close_text(b, line.at)
+    line.at
+}
+
+fn Reader.read_html(mut r: Reader, text: str, from: u64, indent: u64, end: str) -> u64 {
+    let b: [u8] = text
+    let _ = r.tree.append(Node { kind: .HtmlBlock })
+    r.tree.push()
+    let at = from
+    let spaces = indent
+    loop {
+        let start = at
+        at = next_line(b, at)
+        let _ = r.tree.append(Node { kind: .Html, from: start, to: at, value: spaces })
+        let line = Line.at_start(at)
+        if !r.containers.all_go_on(b, mut line) { break }
+        if end != "" {
+            if std.text.find_sub_in(text, start, at, end) is .Some(_) || line.at >= b.len() { break }
+        } else if blank_line(b, line.at) is .Some(_) {
+            break
+        }
+        at = line.at
+        spaces = line.left
+    }
+    r.close()
+    at
+}
+
+/// Adds a line of code, and the spaces of a tab before it. Its end becomes a plain one.
+fn Reader.append_code(mut r: Reader, b: [u8], spaces: u64, from: u64, to: u64) {
+    if spaces > 0 { let _ = r.tree.append(Node { kind: .Spaces, value: spaces }) }
+    if to >= 2 && to - 2 >= from && b[to - 2] == '\r' {
+        r.tree.append_text(from, to - 2)
+        r.tree.append_text(to - 1, to)
+    } else {
+        r.tree.append_text(from, to)
+    }
+}
+
+fn Reader.read_indented_code(mut r: Reader, b: [u8], first: Line) -> u64 {
+    let _ = r.tree.append(Node { kind: .IndentedCode })
+    r.tree.push()
+    let last: u64 = 0
+    let last_end: u64 = 0
+    r.was_blank = false
+    let at = first.at
+    let spaces = first.left
+    loop {
+        let start = at
+        at = next_line(b, at)
+        r.append_code(b, spaces, start, at)
+        if !r.was_blank {
+            last = r.tree.current
+            last_end = at
+        }
+        let line = Line.at_start(at)
+        if !r.containers.all_go_on(b, mut line) { break }
+        if line.missing(b, 4) > 0 && !line.is_at_end(b) || line.at >= b.len() { break }
+        at = line.at
+        spaces = line.left
+        r.was_blank = blank_line(b, at) is .Some(_)
+    }
+    // Empty lines at the end don't belong to the code.
+    if last != 0 {
+        r.tree.nodes[last].next = 0
+        if r.tree.nodes[last].kind == .Text { r.tree.nodes[last].to = last_end }
+    }
+    r.close()
+    at
+}
+
+fn Reader.read_fenced_code(mut r: Reader, b: [u8], from: u64, indent: u64, length: u64) -> u64 {
+    let start = past_blanks(b, from + length)
+    let at = next_line(b, start)
+    let end = at
+    while end > start && is_white(b[end - 1]) { end -= 1 }
+    let info = r.out.len()
+    push_unescaped(mut r.out, b, start, end, .Text)
+    r.infos.push(Span { from: info, to: r.out.len() })
+    let _ = r.tree.append(Node { kind: .FencedCode, value: r.infos.len() - 1 })
+    r.tree.push()
+    loop {
+        let line = Line.at_start(at)
+        if !r.containers.all_go_on(b, mut line) { break }
+        let _ = line.missing(b, indent)
+        let closing = line
+        if closing.missing(b, 4 - indent) > 0 {
+            if closing_fence(b, closing.at, b[from], length) is .Some(end) {
+                at = blank_line(b, end) ?? end
+                break
+            }
+        }
+        at = next_line(b, line.at)
+        r.append_code(b, line.left, line.at, at)
+    }
+    r.close()
+    at
+}
+
+/// Reads a definition of a link that begins with the `[` here, and gives where it ends.
+fn Reader.read_definition(mut r: Reader, text: str, from: u64) -> Option<u64> {
+    let b: [u8] = text
+    if from >= b.len() || b[from] != '[' { return .None }
+    let .Some(colon) = r.read_label(text, from + 1, .Definition) else { return .None }
+    if colon >= b.len() || b[colon] != ':' { return .None }
+    let label = std.mem.take(mut r.label)
+    let .Some(start) = r.past_space(b, colon + 1) else { return .None }
+    let .Some(address) = read_address(b, start.at) else { return .None }
+    if address.end == start.at { return .None }
+    let mark = r.out.len()
+    push_unescaped(mut r.out, b, address.from, address.to, .Text)
+    let middle = r.out.len()
+    let end = address.end
+    if r.past_space(b, address.end) is .Some(space) {
+        if space.at == address.end {
+            r.out.truncate(mark)
+            return .None
+        }
+        let title = r.read_definition_title(b, space.at)
+        let after: Option<u64> = if title is .Some(at) { blank_line(b, at) } else { .None }
+        if after is .Some(_) {
+            end = title ?? end
+        } else {
+            r.out.truncate(middle)
+            if !space.has_line {
+                r.out.truncate(mark)
+                return .None
+            }
+        }
+    }
+    if r.definitions.contains(label) {
+        r.out.truncate(mark)
+    } else {
+        let to = r.out.len()
+        r.definitions.insert(
+            move label,
+            Definition { address: Span { from: mark, to: middle }, title: Span { from: middle, to } }
+        )
+    }
+    .Some(end)
+}
+
+@derive(Copy)
+struct Space { at: u64, has_line: bool }
+
+/// After white space with at most one line end, if the next line belongs to the paragraph.
+fn Reader.past_space(mut r: Reader, b: [u8], from: u64) -> Option<Space> {
+    let at = past_blanks(b, from)
+    let .Some(end) = line_end(b, at) else { return .Some(Space { at, has_line: false }) }
+    let line = Line.at_start(end)
+    let is_inside = r.containers.all_go_on(b, mut line)
+    if line.missing(b, 4) > 0 {
+        if r.interrupts(b, line.at, is_inside) || read_underline(b, line.at) is .Some(_) { return .None }
+    }
+    at = past_blanks(b, line.at)
+    if line_end(b, at) is .Some(_) { .None } else { .Some(Space { at, has_line: true }) }
+}
+
+/// Reads the title in a definition into `out`, and gives where it ends.
+fn Reader.read_definition_title(mut r: Reader, b: [u8], from: u64) -> Option<u64> {
+    if from >= b.len() { return .None }
+    let open = b[from]
+    if open != '"' && open != '\'' && open != '(' { return .None }
+    let close: u8 = if open == '(' { ')' } else { open }
+    let start = from + 1
+    let at = start
+    while at < b.len() {
+        let c = b[at]
+        if c == close {
+            push_unescaped(mut r.out, b, start, at, .Text)
+            return .Some(at + 1)
+        }
+        if c == '(' && open == '(' { return .None }
+        if line_end(b, at) is .Some(end) {
+            push_unescaped(mut r.out, b, start, at, .Text)
+            r.out.push_byte('\n')
+            let line = Line.at_start(end)
+            let is_inside = r.containers.all_go_on(b, mut line)
+            if line.missing(b, 4) > 0 {
+                if r.interrupts(b, line.at, is_inside) || read_underline(b, line.at) is .Some(_) { return .None }
+            }
+            line.all_spaces(b)
+            start = line.at
+            at = start
+            if blank_line(b, at) is .Some(_) { return .None }
+        } else {
+            at += if c == '\\' && at + 1 < b.len() && !is_line_end(b[at + 1]) { 2 } else { 1 }
+        }
+    }
+    .None
+}
+
+/// Where a label is.
+@derive(Copy, Eq)
+enum LabelPlace {
+    /// At the start of a definition, whose lines may not all belong to it.
+    Definition
+    Text
+    Cell
+}
+
+/// Characters of a label that isn't too long. Those of ASCII don't count, as in the crate.
+const MAX_LABEL: u64 = 1000
+
+/// Reads a label after its `[` into `label`, without its case, and gives what is after its `]`.
+fn Reader.read_label(mut r: Reader, text: str, from: u64, place: LabelPlace) -> Option<u64> {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let at = from
+    let start = from
+    let count: u64 = 0
+    let is_empty = true
+    loop {
+        if count >= MAX_LABEL || at >= b.len() { return .None }
+        let c = b[at]
+        if c == ']' { break }
+        if c == '[' { return .None }
+        if is_white(c) {
+            let white = at
+            let has_line = false
+            while at < b.len() && is_white(b[at]) {
+                let .Some(end) = line_end(b, at) else {
+                    at += 1
+                    continue
+                }
+                if has_line { return .None }
+                has_line = true
+                if place != .Definition {
+                    at = r.containers.past(b, end)
+                    continue
+                }
+                let line = Line.at_start(end)
+                let is_inside = r.containers.all_go_on(b, mut line)
+                if line.missing(b, 4) > 0 {
+                    if r.interrupts(b, line.at, is_inside) { return .None }
+                    if is_inside && read_underline(b, line.at) is .Some(_) { return .None }
+                }
+                at = line.at
+            }
+            count += at - white
+            if at - white > 1 || b[white] != ' ' {
+                out.push_bytes(b[start..white])
+                out.push_byte(' ')
+                start = at
+            }
+            continue
+        }
+        is_empty = false
+        if place == .Cell && c == '|' && at > from && b[at - 1] == '\\' {
+            out.push_bytes(b[start..at - 1])
+            out.push_byte('|')
+            at += 1
+            start = at
+        } else if place == .Cell && c == '\\' && at + 1 < b.len() && b[at + 1] == '|' {
+            out.push_bytes(b[start..at])
+            out.push_byte('|')
+            at += 2
+            count += 1
+            start = at
+        } else if c == '\\' {
+            if at + 1 >= b.len() { return .None }
+            if is_ascii_punctuation(b[at + 1]) {
+                at += 2
+                count += 2
+            } else {
+                at += 1
+            }
+        } else {
+            at += 1
+            if c >= 0x80 { count += 1 }
+        }
+    }
+    if is_empty { return .None }
+    out.push_bytes(b[start..at])
+    let label = out.into_str_lossy()
+    let folded = std.bytes.Bytes.with_capacity(label.len())
+    push_folded(mut folded, trim_label(label))
+    r.label = folded.into_str_lossy()
+    .Some(at + 1)
+}
+
+fn trim_label(label: str) -> view str from { label } {
+    let b: [u8] = label
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && (b[from] == ' ' || b[from] == '\t' || is_line_end(b[from])) { from += 1 }
+    while to > from && (b[to - 1] == ' ' || b[to - 1] == '\t' || is_line_end(b[to - 1])) { to -= 1 }
+    label[from..to]
+}

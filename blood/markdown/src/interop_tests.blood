@@ -1,0 +1,174 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/markdown.rs`.
+namespace markdown
+
+/// A text on one line.
+priv fn plain(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = text
+    for i in 0..b.len() {
+        match b[i] {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push_byte(b[i]),
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn link_name(document: Document, target: Target) -> str {
+    let kind = match target.kind {
+        .Inline => "Inline",
+        .Reference => "Reference",
+        .Collapsed => "Collapsed",
+        .Shortcut => "Shortcut",
+        .Autolink => "Autolink",
+        .Email => "Email",
+    }
+    let address = plain(document.text_of(target.address))
+    let title = plain(document.text_of(target.title))
+    "$kind $address | $title"
+}
+
+priv fn start_name(document: Document, tag: Tag) -> str {
+    match tag {
+        .Paragraph => "p",
+        .Heading(level) => "h$level",
+        .BlockQuote => "quote",
+        .IndentedCode => "code",
+        .FencedCode(info) => "fence ${plain(document.text_of(info))}",
+        .HtmlBlock => "html",
+        .List(.None) => "list",
+        .List(.Some(first)) => "list $first",
+        .Item => "item",
+        .Table(columns) => {
+            let out = "table "
+            for alignment in document.alignments_of(columns) {
+                out.push(match alignment { .None => "-", .Left => "<", .Center => "^", .Right => ">" })
+            }
+            out
+        },
+        .TableHead => "head",
+        .TableRow => "row",
+        .TableCell => "cell",
+        .Emphasis => "em",
+        .Strong => "strong",
+        .Strikethrough => "strike",
+        .Link(target) => "link ${link_name(document, target)}",
+        .Image(target) => "image ${link_name(document, target)}",
+    }
+}
+
+priv fn end_name(tag: TagEnd) -> str {
+    match tag {
+        .Paragraph => "p",
+        .Heading(level) => "h$level",
+        .BlockQuote => "quote",
+        .CodeBlock => "code",
+        .HtmlBlock => "html",
+        .List(has_numbers) => "list $has_numbers",
+        .Item => "item",
+        .Table => "table",
+        .TableHead => "head",
+        .TableRow => "row",
+        .TableCell => "cell",
+        .Emphasis => "em",
+        .Strong => "strong",
+        .Strikethrough => "strike",
+        .Link => "link",
+        .Image => "image",
+    }
+}
+
+/// One line for each event.
+priv fn description(text: str) -> str {
+    let document = read(text)
+    let out = std.bytes.Bytes.new()
+    for event in document.events {
+        let line = match event {
+            .Start(tag) => "+${start_name(document, tag)}",
+            .End(tag) => "-${end_name(tag)}",
+            .Text(span) => "\"${plain(document.text_of(span))}",
+            .Code(span) => "`${plain(document.text_of(span))}",
+            .Html(span) => "<${plain(document.text_of(span))}",
+            .InlineHtml(span) => "=${plain(document.text_of(span))}",
+            .SoftBreak => "soft",
+            .HardBreak => "hard",
+            .Rule => "rule",
+            .TaskListMarker(is_done) => "task $is_done",
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+test "all rules give the same events as in Rust" {
+    provide { std.sys.Host } {
+        let groups = office_fixtures.json("interop/markdown/cases.json")?
+        assert groups.len() == 18
+        for i in 0..groups.len() {
+            let .Some(group) = groups.at_view(i) else { continue }
+            let texts = group.get("texts")?
+            assert texts.len() > 1
+            for k in 0..texts.len() {
+                let .Some(one) = texts.at_view(k) else { continue }
+                let made = description(one.get("markdown")?.as_str() ?? "?")
+                assert office_fixtures.difference(made, one.get("events")?.as_str() ?? "?") == ""
+            }
+        }
+    }
+}
+
+struct Random { state: u64, parts: Vec<str> }
+
+@overflow(wrap)
+fn Random.below(mut r: Random, count: u64) -> u64 {
+    r.state = r.state ^ r.state << 13
+    r.state = r.state ^ r.state >> 7
+    r.state = r.state ^ r.state << 17
+    r.state % count
+}
+
+fn Random.text(mut r: Random) -> str {
+    let out = ""
+    let count = 1 + r.below(24)
+    for _ in 0..count {
+        let part = r.below(r.parts.len())
+        out.push(r.parts[part])
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn hashed(hash: u64, text: str) -> u64 {
+    let out = hash
+    let b: [u8] = text
+    for i in 0..b.len() { out = (out ^ b[i].to_u64()) * 0x100_0000_01b3 }
+    (out ^ 0xff) * 0x100_0000_01b3
+}
+
+/// Whether this reads a text as something else than the crate on purpose, or may do so.
+priv fn is_different(text: str) -> bool {
+    text.contains("]\\[") || text.contains("\\\\|") && text.contains("](")
+}
+
+test "random texts give the same events as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/markdown/random.json")?
+        let r = Random { state: std.num.parse_u64_radix(all.get("seed")?.as_str() ?? "", 16)?, parts: [] }
+        let parts = all.get("parts")?
+        for i in 0..parts.len() { r.parts.push(parts.at(i)?.as_str() ?? "?") }
+        let hashes = all.get("hashes")?
+        let count = all.get("group")?.as_u64() ?? 0
+        assert hashes.len() == 100 && count == 100
+        for i in 0..hashes.len() {
+            let hash: u64 = 0xcbf2_9ce4_8422_2325
+            for _ in 0..count {
+                let text = r.text()
+                if !is_different(text) { hash = hashed(hash, description(text)) }
+            }
+            assert hash == std.num.parse_u64_radix(hashes.at(i)?.as_str() ?? "", 16)?
+        }
+    }
+}

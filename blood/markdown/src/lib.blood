@@ -1,5 +1,172 @@
 /// `markdown`: Markdown as events: headings, lists, quotes, code, tables, links and the marks inside of text.
 ///
+/// `read` takes all of CommonMark 0.31, and tables, strikethrough and task lists as GitHub writes them. It gives the
+/// events that the crate `pulldown-cmark` gives in Rust, with the same names. It never fails, and takes time in
+/// proportion to the length of the text, whatever the text is.
+///
+///     let document = markdown.read(text)
+///     for event in document.events {
+///         match event {
+///             .Start(tag) => ...,
+///             .End(tag) => ...,
+///             .Text(span) => out.push(document.text_of(span)),
+///             ...
+///         }
+///     }
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - The texts of the events are places in one text of the document, and the alignments of tables places in one list.
+/// - One run of text is one `Text`, where the crate splits it at escapes, entities and marks that mean nothing. An
+///   empty `Text` is left out. A block of HTML is one `Html` for each line, with its indentation in it.
+/// - An email address in `<` and `>` has its own `LinkKind`, as its address has no `mailto:`.
+/// - The label of a link reference isn't kept.
+/// - `[a]\[b]` is no reference to `b`: the crate reads past the `\`.
+/// - A `|` that is written as `\\|` stays in the title of a link in a table, also in front of punctuation.
+/// - Rows that end early are filled with empty cells up to `MAX_FILLED_CELLS` in a document, or its length if that is
+///   more. After that they stay short. The crate counts for each table, and then puts the rest of the document into
+///   that table.
+/// - Extensions that Rust doesn't turn on aren't there: footnotes, formulas, definition lists and others.
+///
+/// The same as in Rust, though CommonMark says something else:
+/// - The end of an HTML block with `<pre>`, `<script>`, `<style>` or `<textarea>` is only the same tag in lower case.
+/// - A closing tag inside of text can't have a line end in it.
+/// - `<![CDATA[` inside of text ends at the first `]`, which must have a `>` after it or after more `]`.
+/// - A line end of `\r\n` in a code span is two spaces.
+/// - A lone `\r` doesn't end a line in code blocks and blocks of HTML. In the last line, without a line end, it is lost
+///   if only one byte is after it.
+/// - A tab in front of the closing `#` of a heading stays, and so does the `#`.
+/// - The delimiter row of a table has no tabs.
+/// - A `\` in front of the last line end in the text of a link is a `\` if emphasis is in that text, and a break if not.
 namespace markdown
+
+/// Empty cells that rows with too few cells get, in a document that isn't longer than this.
+pub const MAX_FILLED_CELLS: u64 = 1 << 18
+
+/// A place in the text of a document.
+@derive(Copy, Eq)
+pub struct Span { pub from: u64 = 0, pub to: u64 = 0 }
+
+/// A place in the alignments of a document: one for each column of a table.
+@derive(Copy, Eq)
+pub struct Columns { pub from: u64 = 0, pub to: u64 = 0 }
+
+/// How the cells of a column stand.
+@derive(Copy, Eq)
+pub enum Alignment { None, Left, Center, Right }
+
+/// How a link or picture was written.
+@derive(Copy, Eq)
+pub enum LinkKind {
+    /// `[text](address)`
+    Inline
+    /// `[text][label]`
+    Reference
+    /// `[label][]`
+    Collapsed
+    /// `[label]`
+    Shortcut
+    /// `<https://example.com>`
+    Autolink
+    /// `<name@example.com>`. The address has no `mailto:`.
+    Email
+}
+
+/// Where a link goes, or where a picture is.
+@derive(Copy, Eq)
+pub struct Target { pub kind: LinkKind, pub address: Span, pub title: Span }
+
+/// What begins.
+@derive(Copy, Eq)
+pub enum Tag {
+    Paragraph
+    /// The level, from 1 to 6.
+    Heading(u8)
+    BlockQuote
+    /// Code that is indented.
+    IndentedCode
+    /// Code between fences, and what is after the first one.
+    FencedCode(Span)
+    HtmlBlock
+    /// The first number, or nothing for bullets.
+    List(Option<u64>)
+    Item
+    Table(Columns)
+    /// The first row, which has its cells in it.
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    Link(Target)
+    Image(Target)
+}
+
+/// What ends.
+@derive(Copy, Eq)
+pub enum TagEnd {
+    Paragraph
+    Heading(u8)
+    BlockQuote
+    CodeBlock
+    HtmlBlock
+    /// Whether it has numbers.
+    List(bool)
+    Item
+    Table
+    TableHead
+    TableRow
+    TableCell
+    Emphasis
+    Strong
+    Strikethrough
+    Link
+    Image
+}
+
+@derive(Copy, Eq)
+pub enum Event {
+    Start(Tag)
+    End(TagEnd)
+    /// Text, also that of code blocks, where it has all lines at once.
+    Text(Span)
+    /// A code span.
+    Code(Span)
+    /// A line of a block of HTML, with its end.
+    Html(Span)
+    /// A tag, a comment or the like inside of text.
+    InlineHtml(Span)
+    /// A line end that is only a space.
+    SoftBreak
+    /// A line end that is one.
+    HardBreak
+    /// A thematic break.
+    Rule
+    /// At the start of an item, and whether it is done.
+    TaskListMarker(bool)
+}
+
+/// Markdown that was read.
+pub struct Document {
+    pub events: Vec<Event> = []
+    /// The texts of all events.
+    pub text: str = ""
+    /// The alignments of all tables.
+    pub alignments: Vec<Alignment> = []
+}
+
+pub fn Document.text_of(document: Document, span: Span) -> view str from { document } {
+    document.text[span.from..span.to]
+}
+
+pub fn Document.alignments_of(document: Document, columns: Columns) -> [Alignment] from { document } {
+    document.alignments.view_of()[columns.from..columns.to]
+}
+
+/// Reads all of a text.
+pub fn read(text: str) -> Document {
+    let reader = Reader { max_filled: std.num.max(MAX_FILLED_CELLS, text.len()) }
+    reader.out = std.bytes.Bytes.with_capacity(text.len())
+    reader.read_blocks(text)
+    write_events(text, move reader)
+}

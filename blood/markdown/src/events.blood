@@ -1,0 +1,238 @@
+/// Goes through the tree and makes the events, with the second pass for each block when it comes to it.
+namespace markdown
+
+struct Writer {
+    events: Vec<Event> = []
+    /// Where the text begins that has no event yet.
+    from: u64 = 0
+}
+
+/// Ends the text before an event, and adds the event.
+fn Writer.add(mut w: Writer, out: std.bytes.Bytes, event: Event) {
+    w.end_text(out)
+    w.events.push(event)
+}
+
+/// Adds an event for the text since the last one, if there is any.
+fn Writer.end_text(mut w: Writer, out: std.bytes.Bytes) {
+    if out.len() > w.from { w.events.push(.Text(Span { from: w.from, to: out.len() })) }
+    w.from = out.len()
+}
+
+/// The place of what was added to the text since the last event, which isn't text itself.
+fn Writer.taken(mut w: Writer, out: std.bytes.Bytes) -> Span {
+    let from = w.from
+    w.from = out.len()
+    Span { from, to: out.len() }
+}
+
+fn write_events(text: str, move r: Reader) -> Document {
+    let b: [u8] = text
+    let w = Writer { from: r.out.len() }
+    // As in the crate, which always allows about 100 KB.
+    let inline = Inline { references: std.num.max(text.len(), 100_000) }
+    let node: u64 = if r.tree.nodes.len() > 1 { 1 } else { 0 }
+    r.tree.current = 0
+    // `\|` in the code of a cell is `|`.
+    let place: Place = .Text
+    loop {
+        if node == 0 {
+            if r.tree.spine.len() == 0 { break }
+            node = r.tree.pop()
+            let one = r.tree.nodes[node]
+            let end: TagEnd = match one.kind {
+                .Heading => .Heading(one.value.to_u8()),
+                .BlockQuote => .BlockQuote,
+                .IndentedCode | .FencedCode => .CodeBlock,
+                .HtmlBlock => .HtmlBlock,
+                .List => .List(is_number_mark(one.mark)),
+                .Item => .Item,
+                .Table => .Table,
+                .TableHead => .TableHead,
+                .TableRow => .TableRow,
+                .TableCell => .TableCell,
+                .Emphasis => .Emphasis,
+                .Strong => .Strong,
+                .Strikethrough => .Strikethrough,
+                .Link => .Link,
+                .Image => .Image,
+                _ => .Paragraph,
+            }
+            if one.kind == .BlockQuote || one.kind == .Item { r.containers.pop() }
+            if one.kind == .TableCell { place = .Text }
+            if one.kind == .TightParagraph { w.end_text(r.out) } else { w.add(r.out, .End(end)) }
+            node = one.next
+            continue
+        }
+        let one = r.tree.nodes[node]
+        let start: Tag = match one.kind {
+            .Text => {
+                if one.to > one.from { r.out.push_bytes(b[one.from..one.to]) }
+                node = one.next
+                continue
+            },
+            .Character => {
+                push_characters(mut r.out, one.value)
+                node = one.next
+                continue
+            },
+            .Spaces => {
+                push_spaces(mut r.out, one.value)
+                node = one.next
+                continue
+            },
+            .Code => {
+                w.end_text(r.out)
+                push_code(mut r.out, b[0..one.to], one.from, r.containers, place)
+                w.events.push(.Code(w.taken(r.out)))
+                node = one.next
+                continue
+            },
+            .Html => {
+                w.end_text(r.out)
+                push_spaces(mut r.out, one.value)
+                push_html_line(mut r.out, b, one.from, one.to)
+                w.events.push(.Html(w.taken(r.out)))
+                node = one.next
+                continue
+            },
+            .InlineHtml => {
+                w.end_text(r.out)
+                if one.mark == HAS_LINES { push_tag(mut r.out, b[0..one.to], one.from, r.containers) } else { r.out.push_bytes(b[one.from..one.to]) }
+                w.events.push(.InlineHtml(w.taken(r.out)))
+                node = one.next
+                continue
+            },
+            .SoftBreak | .HardBreak | .Rule | .TaskListMarker => {
+                w.add(r.out, match one.kind {
+                    .SoftBreak => .SoftBreak,
+                    .HardBreak => .HardBreak,
+                    .Rule => .Rule,
+                    _ => .TaskListMarker(one.mark == DONE),
+                })
+                node = one.next
+                continue
+            },
+            .Heading => .Heading(one.value.to_u8()),
+            .BlockQuote => .BlockQuote,
+            .IndentedCode => .IndentedCode,
+            .FencedCode => .FencedCode(r.infos[one.value]),
+            .HtmlBlock => .HtmlBlock,
+            .List => .List(if is_number_mark(one.mark) { .Some(one.value) } else { .None }),
+            .Item => .Item,
+            .Table => .Table(r.tables[one.value]),
+            .TableHead => .TableHead,
+            .TableRow => .TableRow,
+            .TableCell => .TableCell,
+            .Emphasis => .Emphasis,
+            .Strong => .Strong,
+            .Strikethrough => .Strikethrough,
+            .Link => .Link(r.links[one.value]),
+            .Image => .Image(r.links[one.value]),
+            .Paragraph | .TightParagraph => .Paragraph,
+            // The second pass leaves none of these.
+            .MaybeEmphasis | .MaybeCode | .MaybeHtml | .MaybeOpen | .MaybeImage | .MaybeClose => {
+                r.tree.nodes[node].kind = .Text
+                continue
+            },
+        }
+        if one.kind == .TightParagraph { w.end_text(r.out) } else { w.add(r.out, .Start(start)) }
+        match one.kind {
+            .BlockQuote => r.containers.push(Container { depth: 0, is_quote: true }),
+            .Item => r.containers.push(Container { depth: 0, indent: one.value }),
+            .TableCell => place = .Cell,
+            .Link | .Image => {
+                if r.has_emphasis(one.child) { r.find_emphasis(mut inline, text, one.child) }
+            },
+            _ => {},
+        }
+        if one.mark == HAS_MARKS && (one.kind == .Paragraph || one.kind == .TightParagraph || one.kind == .Heading || one.kind == .TableCell) {
+            r.resolve(mut inline, text, node)
+            // Addresses and titles that came into the text.
+            w.from = r.out.len()
+        }
+        r.tree.spine.push(node)
+        node = r.tree.nodes[node].child
+    }
+    let events = std.mem.take(mut w.events)
+    let alignments = std.mem.take(mut r.alignments)
+    Document { events, text: std.mem.take(mut r.out).into_str_lossy(), alignments }
+}
+
+fn is_number_mark(mark: u8) -> bool { mark & ~LOOSE == '.' || mark & ~LOOSE == ')' }
+
+fn Reader.has_emphasis(r: Reader, first: u64) -> bool {
+    let node = first
+    while node != 0 {
+        if r.tree.nodes[node].kind == .MaybeEmphasis { return true }
+        node = r.tree.nodes[node].next
+    }
+    false
+}
+
+fn push_spaces(mut out: std.bytes.Bytes, count: u64) { for _ in 0..count { out.push_byte(' ') } }
+
+/// Adds a line of HTML with a plain end.
+fn push_html_line(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64) {
+    if to >= 2 && to - 2 >= from && b[to - 2] == '\r' {
+        out.push_bytes(b[from..to - 2])
+        out.push_byte(b[to - 1])
+    } else {
+        out.push_bytes(b[from..to])
+    }
+}
+
+/// Adds a tag that goes over some lines, without the marks of the containers. The bytes end with the tag.
+fn push_tag(mut out: std.bytes.Bytes, b: [u8], from: u64, containers: Containers) {
+    let start = from
+    let at = from
+    while at < b.len() {
+        let .Some(end) = line_end(b, at) else {
+            at += 1
+            continue
+        }
+        at = containers.past(b, end)
+        if at > end {
+            out.push_bytes(b[start..end])
+            start = at
+        }
+    }
+    out.push_bytes(b[start..b.len()])
+}
+
+/// Adds the text of a code span, in which each line end is a space. A space at both ends isn't a part of it. The bytes
+/// end with the code.
+fn push_code(mut out: std.bytes.Bytes, b: [u8], from: u64, containers: Containers, place: Place) {
+    let mark = out.len()
+    let start = from
+    let at = from
+    while at < b.len() {
+        let c = b[at]
+        if is_line_end(c) {
+            out.push_bytes(b[start..at])
+            out.push_byte(' ')
+            at = containers.past(b, at + 1)
+            start = at
+        } else if c == '\\' && place == .Cell && at + 1 < b.len() && b[at + 1] == '|' {
+            out.push_bytes(b[start..at])
+            out.push_byte('|')
+            at += 2
+            start = at
+        } else {
+            at += 1
+        }
+    }
+    if start < b.len() { out.push_bytes(b[start..b.len()]) }
+    trim_code(mut out, mark)
+}
+
+/// Takes away one space at both ends of what is after `from`, if both are there and there is something else.
+fn trim_code(mut out: std.bytes.Bytes, from: u64) {
+    let end = out.len()
+    let all: [u8] = out.view_of()
+    if end < from + 3 || all[from] != ' ' || all[end - 1] != ' ' || past_all(all, from, ' ') == end { return }
+    let code = std.bytes.Bytes.new()
+    code.push_bytes(all[from + 1..end - 1])
+    out.truncate(from)
+    out.push_bytes(code)
+}

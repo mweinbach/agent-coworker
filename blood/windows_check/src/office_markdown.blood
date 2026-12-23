@@ -1,4 +1,15 @@
 namespace windows_check
 
 /// The biggest entry points of `markdown`, so that they are compiled.
-fn check_markdown() {}
+fn check_markdown() {
+    let document = markdown.read("# Report\n\n1. [x] **a** &amp; [b](/c 'd')\n\n|a|b|\n|:-|-:|\n|<i>|`e`|\n")
+    let count: u64 = 0
+    for event in document.events {
+        match event {
+            .Text(span) => { count += document.text_of(span).len() },
+            .Start(.Table(columns)) => { count += document.alignments_of(columns).len() },
+            _ => {},
+        }
+    }
+    let _ = count
+}

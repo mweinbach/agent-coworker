@@ -1,0 +1,89 @@
+/// What a caller sees, and where this reads a text as something else than the crate. `interop_tests` has all rules.
+namespace markdown
+
+/// The events on one line, with `/` between them.
+priv fn short(text: str) -> str { description(text).trim().replace("\n", "/") }
+
+test "events name places in one text" {
+    let document = read("# A *b*\n\n- [x] c `d`\n")
+    let texts: Vec<str> = []
+    let depth: u64 = 0
+    for event in document.events {
+        match event {
+            .Start(_) => { depth += 1 },
+            .End(_) => { depth -= 1 },
+            .Text(span) => texts.push(document.text_of(span).to_owned()),
+            .Code(span) => texts.push(document.text_of(span).to_owned()),
+            _ => {},
+        }
+    }
+    assert depth == 0
+    assert std.text.join(texts, "|") == "A |b|c |d"
+}
+
+test "nothing gives no events" {
+    assert read("").events.len() == 0
+    assert read("\n \n\t\r\n\r").events.len() == 0
+    assert read("[a]: /x").events.len() == 0
+}
+
+test "a link has its kind, address and title" {
+    assert short("[a](/b 'c')") == "+p/+link Inline /b | c/\"a/-link/-p"
+    assert short("![a][b]\n\n[b]: /c") == "+p/+image Reference /c | /\"a/-image/-p"
+    assert short("[a][] [a]\n\n[A]: /c 'd'") == "+p/+link Collapsed /c | d/\"a/-link/\" /+link Shortcut /c | d/\"a/-link/-p"
+    assert short("<xx:y> <a@b.c>") == "+p/+link Autolink xx:y | /\"xx:y/-link/\" /+link Email a@b.c | /\"a@b.c/-link/-p"
+}
+
+test "a table has an alignment for each column" {
+    let document = read("a|b|c|d\n-|:-|:-:|-:\n1|2\n1|2|3|4|5\n\nx|y\n-:|-\n")
+    let found: Vec<str> = []
+    let cells: u64 = 0
+    for event in document.events {
+        if event is .Start(.Table(columns)) {
+            let marks = ""
+            for alignment in document.alignments_of(columns) {
+                marks.push(match alignment { .None => "-", .Left => "<", .Center => "^", .Right => ">" })
+            }
+            found.push(marks)
+        }
+        if event is .Start(.TableCell) { cells += 1 }
+    }
+    assert std.text.join(found, " ") == "-<^> >-"
+    assert cells == 14
+}
+
+test "one run of text is one event" {
+    assert short("a\\*b &amp; c_d ] [ < ` e") == "+p/\"a*b & c_d ] [ < ` e/-p"
+    assert short("    a\n    b\n\n      c") == "+code/\"a\\nb\\n\\n  c/-code"
+}
+
+/// The crate makes a link to `/b` of both brackets.
+test "an escaped bracket begins no label" {
+    assert short("[a]\\[b]\n\n[b]: /b") == "+p/\"[a][b]/-p"
+    assert short("[a]\\[b]\n\n[a]: /a") == "+p/+link Shortcut /a | /\"a/-link/\"[b]/-p"
+}
+
+/// The crate loses the line in front of punctuation.
+test "a line in the title of a link in a table stays" {
+    assert short("a|b\n-|-\n[x](/y 'c\\\\|!d')|e").contains("+link Inline /y | c|!d/\"x/-link")
+    assert short("a|b\n-|-\n[x](/y 'c\\\\|d')|e").contains("+link Inline /y | c|d/\"x/-link")
+}
+
+test "quirks of the crate that stay" {
+    assert short("<pre>\n</PRE>\n\na") == "+html/<<pre>\\n/<</PRE>\\n/<\\n/<a/-html"
+    assert short("a <![CDATA[ x ] y ]]>") == "+p/\"a <![CDATA[ x ] y ]]>/-p"
+    assert short("`a\r\nb`") == "+p/`a  b/-p"
+    assert short("# a\t#") == "+h1/\"a\t#/-h1"
+    assert short("[a\\\n](/b)") == "+p/+link Inline /b | /\"a/hard/-link/-p"
+    assert short("[a *b*\\\n](/b)") == "+p/+link Inline /b | /\"a /+em/\"b/-em/\"\\\\/-link/-p"
+}
+
+test "names of characters" {
+    assert named_character("amp") == 0x26 && named_character("am") == 0 && named_character("") == 0
+    assert short("&lt;&CounterClockwiseContourIntegral;&ngE;&nope;&#0;&#x1F600;&#x110000;") == "+p/\"<∳≧̸&nope;\u{FFFD}\u{1F600}\u{FFFD}/-p"
+}
+
+test "labels are the same in any case of letters" {
+    assert short("[ẞ]\n\n[SS]: /x") == "+p/+link Shortcut /x | /\"ẞ/-link/-p"
+    assert short("[ΑΓΩ  a]\n\n[αγω\nA]: /x") == "+p/+link Shortcut /x | /\"ΑΓΩ  a/-link/-p"
+}

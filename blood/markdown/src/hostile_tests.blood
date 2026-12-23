@@ -1,0 +1,213 @@
+/// Markdown comes from models and from files of others: no text may stop the program, or take it long.
+namespace markdown
+
+/// What a start says that its end must say too.
+priv fn end_of(tag: Tag) -> TagEnd {
+    match tag {
+        .Paragraph => .Paragraph,
+        .Heading(level) => .Heading(level),
+        .BlockQuote => .BlockQuote,
+        .IndentedCode => .CodeBlock,
+        .FencedCode(_) => .CodeBlock,
+        .HtmlBlock => .HtmlBlock,
+        .List(first) => .List(first.is_some()),
+        .Item => .Item,
+        .Table(_) => .Table,
+        .TableHead => .TableHead,
+        .TableRow => .TableRow,
+        .TableCell => .TableCell,
+        .Emphasis => .Emphasis,
+        .Strong => .Strong,
+        .Strikethrough => .Strikethrough,
+        .Link(_) => .Link,
+        .Image(_) => .Image,
+    }
+}
+
+priv fn is_place(document: Document, span: Span) -> bool {
+    let text: str = document.text
+    span.from <= span.to && span.to <= text.len() && text.is_char_boundary(span.from) && text.is_char_boundary(span.to)
+}
+
+/// Reads a text, and says whether each end belongs to its start and each place is one in the text of the document.
+/// Gives the count of events.
+priv fn events_of(text: str) -> u64 needs { std.test.Asserts } {
+    let document = read(text)
+    let open: Vec<TagEnd> = []
+    let is_sound = true
+    for event in document.events {
+        let is_right = match event {
+            .Start(tag) => {
+                open.push(end_of(tag))
+                match tag {
+                    .Link(target) => is_place(document, target.address) && is_place(document, target.title),
+                    .Image(target) => is_place(document, target.address) && is_place(document, target.title),
+                    .FencedCode(info) => is_place(document, info),
+                    .Table(columns) => columns.from < columns.to && columns.to <= document.alignments.len(),
+                    .Heading(level) => level >= 1 && level <= 6,
+                    _ => true,
+                }
+            },
+            .End(tag) => {
+                let is_same = open.len() > 0 && open[open.len() - 1] == tag
+                if open.len() > 0 { open.truncate(open.len() - 1) }
+                is_same
+            },
+            .Text(span) => span.from < span.to && is_place(document, span),
+            .Code(span) => is_place(document, span),
+            .Html(span) => is_place(document, span),
+            .InlineHtml(span) => is_place(document, span),
+            _ => true,
+        }
+        if !is_right { is_sound = false }
+    }
+    assert is_sound
+    assert open.len() == 0
+    document.events.len()
+}
+
+test "each example cut anywhere" {
+    provide { std.sys.Host } {
+        let groups = office_fixtures.json("interop/markdown/cases.json")?
+        let count: u64 = 0
+        for i in 0..groups.len() {
+            let .Some(group) = groups.at_view(i) else { continue }
+            let texts = group.get("texts")?
+            for k in 0..texts.len() {
+                let .Some(one) = texts.at_view(k) else { continue }
+                let text = one.get("markdown")?.as_str() ?? "?"
+                for at in 0..text.len() + 1 {
+                    if !text.is_char_boundary(at) { continue }
+                    let _ = events_of(text[..at])
+                    let _ = events_of(text[at..])
+                    count += 1
+                }
+            }
+        }
+        assert count > 5000
+    }
+}
+
+/// Few kinds of characters in one text, so that they meet.
+test "random mixes of special characters" {
+    let special: Vec<str> = ["*", "_", "`", "~", "[", "]", "(", ")", "<", ">", "!", "#", "-", "+", "=", "|", ":", "\\", "&", ";", "\"", "'", "\n", "\r", "\t", " ", "1", ".", "a", "x", "/", "?", "é", "\u{0}", "\u{a0}", "\u{1F600}"]
+    let r = Random { state: 0x1234_5678_9abc_def1, parts: [] }
+    for _ in 0..20_000 {
+        r.parts = ["\n", " ", "a"]
+        let count = 1 + r.below(6)
+        for _ in 0..count {
+            let which = r.below(special.len())
+            r.parts.push(special[which].clone())
+        }
+        let _ = events_of(r.text())
+    }
+}
+
+/// The best of three times, in nanoseconds.
+priv fn time_of(text: str) -> u64 {
+    let best = std.u64.MAX
+    for _ in 0..3 {
+        let from = std.perf.now_ns()
+        let _ = read(text).events.len().black_box()
+        best = std.num.min(best, std.perf.now_ns() - from)
+    }
+    best
+}
+
+/// Eight times the text may take about eight times as long. With the square it would be 64 times.
+priv fn check_growth(make: (u64) -> str) needs { std.test.Asserts } {
+    let small = make(8_000)
+    let large = make(64_000)
+    let _ = events_of(large)
+    assert time_of(large) < time_of(small) * 24 + 10_000_000
+}
+
+priv fn check_repeated(parts: [str]) needs { std.test.Asserts } {
+    for i in 0..parts.len() { check_growth() { n => parts[i].repeat(n) } }
+}
+
+test "brackets and links without an end" {
+    check_repeated(["[", "]", "![", "[a](", "[a](<b", "[a](b \"", "[a](b '\n", "![[]()", "[a][b]", "[a\\", "[a\n", "[a]:\n", "[a]: /x\n", "[a]: /x \"\n", "[a]: /x (\n", "[]("])
+    check_growth() { n => "${"[".repeat(n)}a${"]".repeat(n)}" }
+    check_growth() { n => "${"[".repeat(n)}a${"](x)".repeat(n)}" }
+    check_growth() { n => "[a](${"(".repeat(n)}${")".repeat(n)})" }
+    check_growth() { n => "[a](b \"${"x\n".repeat(n)}" }
+}
+
+test "emphasis in emphasis" {
+    check_repeated(["*a _b ", "*a**b_c ", "a**b ", "~a ~~b ", "*_", "***a_ ", "*a ~b _c **d "])
+    check_growth() { n => "${"*".repeat(n)}a${"*".repeat(n)}" }
+    check_growth() { n => "${"*_".repeat(n)}a${"_*".repeat(n)}" }
+    check_growth() { n => "a**b${"c* ".repeat(n)}" }
+}
+
+test "backticks of all lengths" {
+    check_repeated(["`a``b\n", "`", "\\`", "\\|` ", "```\n", "~~~a`\n"])
+    check_growth() { n =>
+        // The sum of the lengths grows with their square.
+        let out = ""
+        let count: u64 = 1
+        while out.len() < n * 2 {
+            out.push("`".repeat(count))
+            out.push(" a ")
+            count += 1
+        }
+        out
+    }
+}
+
+test "tags, comments and characters without an end" {
+    check_repeated(["<", "<a ", "<a b=\"", "<a b\n", "</a ", "a <!-- ", "a <? ", "a <!X ", "a <![CDATA[ ", "<!--\n\n", "<?\n\n", "<pre>\n", "<div>\n\n", "<a:", "<a@a", "<a@a.", "&", "&#1", "&#x", "&aaaaaaaa", "\\", "\u{0}"])
+}
+
+test "deep quotes and lists" {
+    check_repeated([">", "> - ", "- ", "- > ", "1. ", "- a\n", "-\n\n", "* a\n\n", "> a\n>> b\n"])
+    check_growth() { n => "${">".repeat(n)}a\n${"b\n".repeat(n)}" }
+    check_growth() { n => "${"- ".repeat(n)}a\n${"b\n".repeat(n)}" }
+    check_growth() { n => "${"- ".repeat(n)}a\n${"\n".repeat(n)}b" }
+    check_growth() { n => "${"- ".repeat(n)}a\n${">\n".repeat(n)}" }
+    check_growth() { n => "${"${">".repeat(500)}a\n".repeat(n / 250)}" }
+    check_growth() { n => "${"${"- ".repeat(200)}a\n".repeat(n / 200)}" }
+}
+
+test "tables" {
+    check_repeated(["|", "|-", "|a|b\n", "a|b\n-|-|-\n", "a|b\n-|-\n", "a|b\n-|-\n|c|d|e|f\n\n", "\\|"])
+    check_growth() { n => "a|b\n-|-\n${"|x".repeat(n)}" }
+    check_growth() { n => "a|b\n-|-\n${"|\n".repeat(n)}" }
+}
+
+test "spaces and lines" {
+    check_repeated([" ", "\t", " \n", "a\n", "a\n=\n", "a  \n", "a\\\n", "# ", "* ", "- - - a\n", "    a\n", "\r", "\r\n", "a\r"])
+    check_growth() { n => "a${" ".repeat(n)}b" }
+    check_growth() { n => "# a${" ".repeat(n)}#" }
+}
+
+/// Many columns and many short rows would be cells without end.
+test "rows are filled up to a limit" {
+    let document = read("${"|a".repeat(5000)}|\n${"|-".repeat(5000)}|\n${"x\n".repeat(5000)}after\n\nend\n")
+    let cells: u64 = 0
+    let rows: u64 = 0
+    let paragraphs: u64 = 0
+    for event in document.events {
+        match event {
+            .Start(.TableCell) => { cells += 1 },
+            .Start(.TableRow) => { rows += 1 },
+            .Start(.Paragraph) => { paragraphs += 1 },
+            _ => {},
+        }
+    }
+    assert rows == 5001 && paragraphs == 1
+    assert cells > MAX_FILLED_CELLS && cells <= MAX_FILLED_CELLS + 5000 + 5001
+}
+
+/// A long address, and very many links to it.
+test "references give a limited amount of text" {
+    let address = "x".repeat(2000)
+    let few = description("[a]: /$address\n\n${"[a] ".repeat(10)}")
+    assert few.split("+link").len() == 11
+    let document = read("[a]: /$address\n\n${"[a] ".repeat(50_000)}")
+    let links: u64 = 0
+    for event in document.events { if event is .Start(.Link(_)) { links += 1 } }
+    assert links > 50 && links < 200
+    assert document.text.len() < 1_000_000
+}

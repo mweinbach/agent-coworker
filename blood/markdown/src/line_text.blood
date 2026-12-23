@@ -1,0 +1,203 @@
+/// Splits a line of text at everything that may be a mark.
+namespace markdown
+
+/// What a line of text is read for.
+@derive(Copy, Eq)
+enum LinePlace {
+    Text
+    /// The first line of a paragraph, which may be the head of a table.
+    Head
+    /// The cell of a table, which ends at a `|`.
+    Cell
+}
+
+/// How a line ends: with `SoftBreak`, `HardBreak`, `Table` or, at the end of the text or of a cell, `Text`.
+@derive(Copy)
+struct LineEnd {
+    /// Where the next line begins.
+    at: u64
+    kind: Kind = .Text
+    /// Where the line end begins, or for a table its place in `Reader.tables`.
+    from: u64 = 0
+    mark: u8 = 0
+}
+
+// For the bytes that may be a mark: ! & * < [ \ ] _ ` | ~ and line ends. A byte is one of them if the values for its
+// lower and its upper half have a bit in common.
+const STOPS_LOWER: [u8; 16] = [16, 2, 0, 0, 0, 0, 2, 0, 0, 0, 3, 4, 44, 5, 32, 4]
+const STOPS_UPPER: [u8; 16] = [1, 0, 2, 8, 0, 4, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Reads the text of a line, and adds it to the block that is open.
+fn Reader.read_line(mut r: Reader, text: str, from: u64, place: LinePlace) -> LineEnd {
+    let b: [u8] = text
+    let at = from
+    // Where the text begins that isn't added yet.
+    let start = from
+    let pipes: u64 = 0
+    let last_pipe = from
+    let has_marks = false
+    let out = loop {
+        at = std.bytes.find_stop_nibble(b, at, b.len(), STOPS_LOWER, STOPS_UPPER)
+        if at >= b.len() { break LineEnd { at } }
+        let c = b[at]
+        match c {
+            '\n' | '\r' => {
+                if place == .Cell { break LineEnd { at } }
+                break r.end_line(b, LineSoFar { from, start, at, pipes: if place == .Head { pipes } else { 0 }, last_pipe })
+            },
+            '\\' => {
+                if at + 1 >= b.len() || !is_ascii_punctuation(b[at + 1]) {
+                    at += 1
+                    continue
+                }
+                r.tree.append_text(start, at)
+                start = at + 1
+                if b[start] == '`' {
+                    let end = past_all(b, start, '`')
+                    let _ = r.tree.append(Node { kind: .MaybeCode, from: start, to: end, value: end - start, mark: ESCAPED })
+                    has_marks = true
+                    start = end
+                    at = end
+                } else {
+                    // `\\|` in a cell is a `|` too, though not one that ends it.
+                    if place == .Cell && b[start] == '\\' && at + 2 < b.len() && b[at + 2] == '|' { start += 1 }
+                    at = start + 1
+                }
+            },
+            '*' | '_' | '~' => {
+                let end = past_all(b, at, c)
+                let sides = sides_of(text, SideOf { c, from: at, to: end, is_first: at == from, is_cell: place == .Cell })
+                if sides != 0 && (c != '~' || end - at <= 2) {
+                    r.tree.append_text(start, at)
+                    for i in at..end {
+                        let _ = r.tree.append(Node { kind: .MaybeEmphasis, from: i, to: i + 1, value: end - i, mark: sides })
+                    }
+                    has_marks = true
+                    start = end
+                }
+                at = end
+            },
+            '`' => {
+                r.tree.append_text(start, at)
+                let end = past_all(b, at, '`')
+                let _ = r.tree.append(Node { kind: .MaybeCode, from: at, to: end, value: end - at })
+                has_marks = true
+                start = end
+                at = end
+            },
+            '&' => {
+                if read_entity(b, at) is .Some(entity) {
+                    r.tree.append_text(start, at)
+                    let _ = r.tree.append(Node { kind: .Character, from: at, to: entity.end, value: entity.value })
+                    start = entity.end
+                    at = entity.end
+                } else {
+                    at += 1
+                }
+            },
+            '|' => {
+                if at == 0 || b[at - 1] != '\\' {
+                    if place == .Cell { break LineEnd { at } }
+                    last_pipe = at
+                    pipes += 1
+                }
+                at += 1
+            },
+            '!' if at + 1 >= b.len() || b[at + 1] != '[' => at += 1,
+            '<' if at + 1 < b.len() && b[at + 1] == '\\' => at += 1,
+            _ => {
+                r.tree.append_text(start, at)
+                start = if c == '!' { at + 2 } else { at + 1 }
+                let kind: Kind = match c {
+                    '<' => .MaybeHtml,
+                    '!' => .MaybeImage,
+                    '[' => .MaybeOpen,
+                    _ => .MaybeClose,
+                }
+                let _ = r.tree.append(Node { kind, from: at, to: start })
+                has_marks = true
+                at = start
+            },
+        }
+    }
+    if out.kind == .Text && start < out.at { r.tree.append_text(start, out.at - blanks_before(b, start, out.at)) }
+    if has_marks {
+        let parent = r.tree.parent()
+        r.tree.nodes[parent].mark = HAS_MARKS
+    }
+    out
+}
+
+/// A line whose end was found.
+@derive(Copy)
+struct LineSoFar {
+    from: u64
+    /// Where the text begins that isn't added yet.
+    start: u64
+    /// Its end.
+    at: u64
+    /// How many `|` are in it, if it can be the head of a table, and where the last one is.
+    pipes: u64
+    last_pipe: u64
+}
+
+/// Adds the last text of a line, and finds out what its end is.
+fn Reader.end_line(mut r: Reader, b: [u8], line: LineSoFar) -> LineEnd {
+    let next = line_end(b, line.at) ?? line.at
+    let at = line.at
+    if at > 0 && b[at - 1] == '\\' && next < b.len() {
+        let first = at
+        while first > 0 && b[first - 1] == '\\' { first -= 1 }
+        if (at - first) % 2 == 1 {
+            r.tree.append_text(line.start, at - 1)
+            return LineEnd { at: next, kind: .HardBreak, from: at - 1, mark: BACKSLASH }
+        }
+    }
+    if line.pipes > 0 {
+        let columns = r.alignments.len()
+        if r.read_table_head(b, next) is .Some(end) {
+            if r.alignments.len() - columns == heads(b, line.from, line.last_pipe, line.pipes) {
+                r.tables.push(Columns { from: columns, to: r.alignments.len() })
+                return LineEnd { at: end, kind: .Table, from: r.tables.len() - 1 }
+            }
+            r.alignments.truncate(columns)
+        }
+    }
+    let blanks = blanks_before(b, 0, at)
+    r.tree.append_text(line.start, at - blanks)
+    if blanks >= 2 { return LineEnd { at: next, kind: .HardBreak, from: at - blanks } }
+    LineEnd { at: next, kind: .SoftBreak, from: at }
+}
+
+/// A row of `*`, `_` or `~`.
+@derive(Copy)
+struct SideOf { c: u8, from: u64, to: u64, is_first: bool, is_cell: bool }
+
+/// Whether emphasis can begin or end with a row of marks, by what is before and after it: `OPENS` and `CLOSES`.
+fn sides_of(text: str, row: SideOf) -> u8 {
+    let b: [u8] = text
+    let after: Beside = if row.to >= b.len() { .Nothing } else { beside_at(text, row.to) }
+    if row.is_first { return if after == .Nothing || after == .White { 0 } else { OPENS } }
+    let is_pipe = row.is_cell && row.to < b.len() && b[row.to] == '|'
+    let last = b[row.from - 1]
+    let before = if last < 0x80 { beside_of(last.to_u32()) } else { beside_at(text, std.text.char_start_before(text, row.from)) }
+    // `*` and `~~` can be inside of a word, `_` and `~` can't.
+    let is_inner = row.c == '*' || row.c == '~' && row.to - row.from > 1
+    let is_tilde = row.c == '~' && last == '~'
+    let is_outside = before == .White || before == .Punctuation
+    let out: u8 = 0
+    if after != .Nothing && after != .White && !is_pipe {
+        let is_word = after != .Punctuation
+        if is_outside || is_inner && (is_word || row.c == '~') || is_tilde && is_word { out = OPENS }
+    }
+    if before != .White {
+        let is_end = after != .Other || is_pipe
+        if is_end || is_inner && before != .Punctuation || is_tilde { out = out | CLOSES }
+    }
+    out
+}
+
+fn beside_at(text: str, at: u64) -> Beside {
+    let b: [u8] = text
+    if b[at] < 0x80 { beside_of(b[at].to_u32()) } else { beside_of(std.text.decode_char(text, at).c) }
+}

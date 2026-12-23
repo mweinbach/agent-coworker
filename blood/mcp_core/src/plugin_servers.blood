@@ -4,7 +4,7 @@ namespace mcp_core
 /// Reads the text of a plugin's file. It's either `{"mcpServers": {"name": {…}}}`, where a server can also be written
 /// without `transport`, or `{"servers": […]}` like our own.
 pub fn read_plugin_servers(text: str, path: str, plugin: str) -> Listed fails { Error } {
-    let v = std.json.Value.parse(text) catch { e => fail error("Invalid JSON in ${path}: ${std.text.show(e)}") }
+    let v = std.json.Value.parse(text) catch { e => fail error("Invalid JSON in ${path}: ${e.format()}") }
     let out = Listed {}
     let entries: Vec<std.json.Value> = loose.items_of(loose.member(v, "servers") ?? .Null)
     if loose.member(v, "mcpServers") is .Some(.Object { keys, values }) { entries = [with_transport(keys[i], values[i]) for i in 0..keys.len()] }

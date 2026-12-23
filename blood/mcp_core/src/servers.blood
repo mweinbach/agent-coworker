@@ -51,9 +51,15 @@ pub fn read_servers(text: str, path: str) -> Listed fails { Error } {
     out
 }
 
-/// One entry. The name and the settings for a key lose the spaces around them.
+/// One entry.
 pub fn parse_server(v: std.json.Value) -> protocol.McpServerInput fails { Error } {
     let s = wire.decode<protocol.McpServerInput>(without_nulls(v)) catch { e => fail error("the entry${named(v)} isn't valid: ${wire_reason(e)}") }
+    tidy_server(s)?
+}
+
+/// `server` with a name and settings for a key that have no spaces around them, if all is well with it.
+pub fn tidy_server(server: protocol.McpServerInput) -> protocol.McpServerInput fails { Error } {
+    let s = server.clone()
     s.name = s.name.trim().clone()
     if s.auth is .Some(.ApiKey { header_name, prefix, key_id }) {
         s.auth = .Some(.ApiKey {
@@ -176,7 +182,7 @@ pub struct ServersFile {
 }
 
 pub fn ServersFile.read(text: str, path: str) -> ServersFile fails { Error } {
-    let v = std.json.Value.parse(text) catch { e => fail error("Invalid JSON in ${path}: ${std.text.show(e)}") }
+    let v = std.json.Value.parse(text) catch { e => fail error("Invalid JSON in ${path}: ${e.format()}") }
     let root = config_core.object_of(v) ?? Map.new()
     let servers = root.get_cloned("servers") ?? .Null
     if !servers.is_array() { fail error("Expected {\"servers\": [...]} in ${path}") }

@@ -1,0 +1,76 @@
+/// `mcp_files`: the files of the client for MCP servers.
+///
+/// - [[read_catalog]] reads all servers, for the settings, and [[servers_to_start]] the ones for a turn.
+/// - [[put_server]], [[delete_server]], [[enable_server]] and [[set_api_key]] change them.
+/// - [[change_credential]] is for logins.
+/// - [[find_plugins]] finds the installed plugins, also for their skills.
+/// - [[TaskFile]] remembers tasks that still run.
+///
+/// The files are the same as Rust's, and so are their locks, so both can run at once.
+///
+/// A project brings its own `.cowork` folder. Whoever wrote the project must not get at the user's files with it, so nothing
+/// in there is read or written through a link.
+///
+/// Different from Rust on purpose:
+/// - A renamed server takes its key and login with it, whatever was saved under its new name. Rust keeps what was there, and
+///   then sends the key of one server to another. If the credentials can't be changed, the user hears of it.
+/// - A config file of the user's that is a link stays one. Rust puts a file in its place.
+/// - If the credentials can't be read, the catalog and the log say so. Rust only shows the servers as signed out.
+/// - A change that changes nothing doesn't write the file.
+namespace mcp_files
+
+fn error(message: str) -> mcp_core.Error { mcp_core.Error { message: message.clone() } }
+
+/// The most bytes of a config file, and of the credentials.
+priv const MOST_CONFIG: u64 = 10 * 1024 * 1024
+priv const MOST_CREDENTIALS: u64 = 4 * 1024 * 1024
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+fn reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "there is no such file"
+        .Invalid => "it isn't a plain text file, or it's too long"
+        _ => std.text.show(kind)
+    }
+}
+
+/// One of our files.
+struct Place {
+    path: str,
+    /// Whose it is. One of a project isn't trusted.
+    scope: protocol.InstallScope,
+    /// Whether it holds keys. Then even the user's own may not be a link.
+    is_secret: bool = false,
+}
+
+/// Fails if a file of a project's is behind a link. The project's folder itself may be.
+fn check_unlinked(dirs: config.ConfigDirs, anchor: str, path: str) needs { std.sys.Fs } fails { mcp_core.Error } {
+    let root = std.path.parent_in(std.path.host_flavor(), anchor) catch { NotFound { .. } => anchor.clone() }
+    if !config.is_confined_below(root, path) { fail error("Refusing to follow a link in the project's MCP path ${path}") }
+}
+
+/// The text of the file. None if there is no such file.
+fn Place.read(p: Place, dirs: config.ConfigDirs) -> Option<str> needs { std.sys.Fs } fails { mcp_core.Error } {
+    if p.scope is .Workspace { check_unlinked(dirs, dirs.project_cowork, p.path)? }
+    try { .Some(config.read_text_bounded(p.real(), if p.is_secret { MOST_CREDENTIALS } else { MOST_CONFIG })?) } catch {
+        e => if e.kind is .NotFound { .None } else { fail error("Failed to read ${p.path}: ${reason(e.kind)}") }
+    }
+}
+
+/// Where the file is. Some keep their settings in another folder, with links to it.
+priv fn Place.real(p: Place) -> str needs { std.sys.Fs } { if p.scope is .User && !p.is_secret { config.canonicalize(p.path) } else { p.path.clone() } }
+
+/// Changes the file while no other Cowork can. `change` gets its text, or none.
+fn Place.change<E>(p: Place, dirs: config.ConfigDirs, change: (Option<str>) -> str fails E) needs { std.sys.Clock, std.sys.Fs } fails { mcp_core.Error, E } {
+    if p.scope is .Workspace { check_unlinked(dirs, dirs.project_cowork, p.path)? }
+    let lock = config.FileLock.acquire(p.path, config.file_lock_root(dirs.user.root), config.FileLockOptions {}) catch {
+        std.sys.IoError { kind, .. } => fail error("Can't lock ${p.path}: ${reason(kind)}")
+        e => fail error(e.message())
+    }
+    defer config.FileLock.release(move lock)
+    let old = p.read(dirs)?
+    let new = change(old)?
+    if old == .Some(new.clone()) { return }
+    config.write_text_atomic(p.real(), new, .Some(config.PRIVATE_FILE_MODE)) catch { e => fail error("Can't write ${p.path}: ${reason(e.kind)}") }
+}

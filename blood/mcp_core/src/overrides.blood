@@ -23,7 +23,7 @@ pub fn default_plugin(id: str) -> Option<str> { if id.trim() == DEFAULT_PLUGIN |
 pub fn override_key(plugin: str, name: str) -> str { "${plugin.trim()}:${name.trim()}" }
 
 pub fn read_overrides(text: str, path: str) -> Overrides fails { Error } {
-    let v = std.json.Value.parse(text) catch { e => fail error("Invalid plugin overrides at ${path}: ${std.text.show(e)}. Fix or remove the file to continue.") }
+    let v = std.json.Value.parse(text) catch { e => fail error("Invalid plugin overrides at ${path}: ${e.format()}. Fix or remove the file to continue.") }
     let .Some(root) = config_core.object_of(v) else { fail error("Invalid plugin overrides at ${path}: expected a JSON object. Fix or remove the file to continue.") }
     let out = Overrides { skills: switches(root, "skills"), mcp_servers: switches(root, "mcpServers") }
     if config_core.text_at(root, "updatedAt") is .Some(at) { if at.trim() != "" { out.updated_at = .Some(at) } }

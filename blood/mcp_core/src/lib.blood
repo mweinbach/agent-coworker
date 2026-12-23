@@ -76,7 +76,7 @@ fn is_unseen(c: u32) -> bool {
     c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x061c || c == 0x200e || c == 0x200f || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
 }
 
-fn has_control(s: str) -> bool {
+pub fn has_control(s: str) -> bool {
     for c in s.chars() { if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true } }
     false
 }

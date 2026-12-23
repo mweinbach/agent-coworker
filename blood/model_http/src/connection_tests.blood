@@ -154,6 +154,25 @@ test "a connection that the server has closed" {
     }
 }
 
+test "a request that may only run once isn't sent again" {
+    provide { AppleTlsSys, std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(local(), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let one = Ask { method: .Post, url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/", resends: false, headers_timeout_ms: 5_000 }
+        scope {
+            let server = fork { serve_lines(listener, [Line { answers: [SHORT, ""] }, Line { answers: [SHORT] }]) }
+            let said: Vec<str> = []
+            provide { BloodTls, KeptConnections } {
+                for _ in 0..3 {
+                    said.push(match (try fetch(one, 100)) { .Ok(f) => "${f.status}", .Err(e) => e.message.clone() })
+                }
+            }
+            assert said == ["200", "HTTP transport error: the server closed the connection", "200"]
+            assert server.join_ok() == [2, 1]
+        }
+    }
+}
+
 priv fn later(m: Moment, clock_ns: u64, wall_ns: i64) -> Moment {
     Moment { clock_ns: m.clock_ns + clock_ns, wall_ns: m.wall_ns + wall_ns, addresses: m.addresses.clone() }
 }

@@ -9,5 +9,9 @@ Package {
         Dep { name: "sandbox_core" }
     ]
     test_caps: [.Env, .Net]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["cowork_sandbox_*"]
+        macos: Link { c_sources: ["src/c/process.c"], c_flags: ["-std=c11", "-Wall", "-Wextra"] }
+        linux: Link { c_sources: ["src/c/process.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+    }
 }

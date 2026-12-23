@@ -1,0 +1,32 @@
+/// Our own process, and those that a command leaves behind.
+namespace sandbox
+
+/// The functions of `c/process.c`. A program provides it, because Blood lets only programs do that.
+pub shareable extern service SandboxSys {
+    @target(os: "macos", os: "linux")
+    priv fn blank_env(keep: [u8]) = "cowork_sandbox_blank_env";
+    @target(os: "macos", os: "linux")
+    priv fn close_on_exec() = "cowork_sandbox_close_on_exec";
+    @target(os: "macos")
+    priv fn end(mark: [u8]) -> i64 = "cowork_sandbox_end";
+}
+
+/// To be called when the server starts, after `std.sys.Env.snapshot()` and before anything else runs at the same time.
+///
+/// On macOS a command can read the environment that any program of the user was started with, also from inside the
+/// sandbox. So this blanks ours, except for what commands get anyway. Later snapshots don't have it anymore. It also keeps
+/// files that whoever started us left open from the programs that we start.
+pub fn guard_server() needs { SandboxSys } {
+    if std.os.target() is .Windows { return }
+    let keep = std.bytes.Bytes.new()
+    for name in sandbox_core.kept_names() {
+        keep.push_str(name)
+        keep.push_byte('\n')
+    }
+    SandboxSys.blank_env(keep.view_of())
+    SandboxSys.close_on_exec()
+}
+
+/// Ends the processes of commands that ran with `mark`, also those that left their group. Linux needs no help: they end
+/// with the sandbox.
+priv fn end_processes(mark: str) needs { SandboxSys } { if std.os.target() is .MacOs { let _ = SandboxSys.end(std.bytes.of_str(mark)) } }

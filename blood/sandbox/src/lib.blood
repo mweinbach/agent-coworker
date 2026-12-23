@@ -3,19 +3,35 @@
 /// - [[Scope]] turns the settings and the limits of an agent into a [[sandbox_core.Policy]]. Make one for each turn.
 /// - [[run]] runs a command under it, and [[check]] says beforehand if the user has to be asked.
 /// - [[credential_paths]] is what no command may see.
+/// - [[guard_server]] hides the server's own keys from commands. Call it first of all.
+/// - [[end_commands]] ends what the commands of a chat left running.
 /// - [[SandboxState]] is what the runs share. The server provides one [[KeptSandboxState]].
 ///
 /// Different from Rust on purpose, besides what [[sandbox_core]] lists:
 /// - A folder that a command could reach through a link of its own isn't writable, such as an output folder that is a link
-///   in the workspace.
+///   in the workspace. One that isn't there yet is made first, so that a command can't put a link there. If a link is on the
+///   way to the workspace itself, nothing is writable.
 /// - Commands get their own folder for temporary files, one for each set of rights, which goes when the server closes. Rust
 ///   lets them share `/tmp`. They still can, but `TMPDIR` points to their own.
-/// - `~/Library/Keychains` is hidden, too.
+/// - The logins of more programs are hidden: the keychain's files, Git, GitHub, npm, Docker and others. So is the real file
+///   if one in `~/.ssh` is a link.
+/// - On macOS a command that is stopped takes along what it started, even what left its process group.
+/// - On macOS a command can only use terminals that it opened itself. In Rust it can ask for a password in another window.
 ///
 /// What it can't do:
 /// - Windows has no sandbox here yet. Commands need the user's approval there, or are refused.
+/// - Hiding is for the sandbox. With full access and the network there is none.
+/// - Every program of the user can be asked for the environment it was started with on macOS, and no rule prevents it.
+///   [[guard_server]] helps for ours, but not for keys that the user exports in a shell.
+/// - A command can bring a Git folder into the workspace: by moving in a folder that has a `.git`, or by making one that is
+///   itself a repository. If the user runs Git there, it does what the folder's settings say. Cowork's own calls need
+///   `-c safe.bareRepository=explicit -c core.fsmonitor=false`.
+/// - A `.git` that the user makes while commands run may be found late, by up to 20 times as long as the search takes.
+/// - What a command leaves running on macOS keeps its rights until [[end_commands]]. What ran without a sandbox isn't ended.
+/// - Full access without the network still lets a command change files that run later with the network.
 /// - On Linux only the workspace's own `.git` and `.cowork` are kept from being made. For that an empty folder stands in
-///   for each while a command runs, and stays behind if Cowork crashes. Git looks past an empty `.git`.
+///   for each while a command runs. Git looks past it. If a command is stopped, it goes a moment before the last of the
+///   command's processes. It stays behind if Cowork crashes, as do the folders for temporary files in `/var/tmp`.
 /// - On Linux a hidden path that isn't there yet can be made, except in `.cowork`, and a hidden path that is a link can be
 ///   replaced by something else.
 /// - A `.git` in a folder whose name isn't UTF-8 isn't found.

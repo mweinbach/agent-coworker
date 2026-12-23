@@ -4,6 +4,9 @@ namespace sandbox
 pub struct Scope {
     pub settings: config.Sandbox,
     /// Where the agent works. The paths below may be relative to it.
+    ///
+    /// Look up the real path when the user opens the folder, and keep that. If a link is on the way, nothing is writable: an
+    /// agent that works in a folder above may have put it there.
     pub cwd: str,
     /// The project, if the agent works in a part of it.
     pub project: Option<str> = .None,
@@ -38,20 +41,31 @@ pub fn Scope.policy(s: Scope) -> sandbox_core.Policy needs { std.sys.Fs } {
         for f in s.folders() { add_once(mut projects, config.canonicalize(f)) }
         return .NoProjectWrite { projects, network }
     }
-    if !s.targets.is_empty() { return .WorkspaceWrite { roots: roots_of(s.usable_targets()), network } }
+    if s.has_moved() && !(s.targets.is_empty() && (s.yolo || s.settings.mode is .DangerFullAccess)) { return .WorkspaceWrite { roots: [], network } }
+    if !s.targets.is_empty() { return .WorkspaceWrite { roots: roots_of(s.usable_targets(), [s.project_dir()]), network } }
     if s.yolo || s.settings.mode is .DangerFullAccess { return .FullAccess { network } }
     let cwd = config.absolute(s.cwd)
     let project = s.project_dir()
     let wanted: Vec<Wanted> = []
     let all = s.folders()
     for e in s.extra { if e.trim() != "" { all.push(from(cwd, e)) } }
-    for path in all { if !is_protected(path, project) && !is_protected(path, cwd) { wanted.push(Wanted { path: path.clone(), creates: .None }) } }
-    .WorkspaceWrite { roots: roots_of(wanted), network }
+    for path in all {
+        if is_protected(path, project) || is_protected(path, cwd) { continue }
+        // A folder that isn't there yet is made before a command can put a link in its place.
+        let creates: Option<sandbox_core.RootKind> = if path == cwd || path == project { .None } else { .Some(.Folder) }
+        wanted.push(Wanted { path: path.clone(), creates })
+    }
+    .WorkspaceWrite { roots: roots_of(wanted, []), network }
 }
 
 priv fn Scope.project_dir(s: Scope) -> str needs { std.sys.Fs } {
     let cwd = config.absolute(s.cwd)
     if s.project is .Some(p) && p.trim() != "" { from(cwd, p) } else { cwd }
+}
+
+/// Whether a link is on the way to where the agent works.
+priv fn Scope.has_moved(s: Scope) -> bool needs { std.sys.Fs } {
+    [config.absolute(s.cwd), s.project_dir()].any { dir => goes_through_link_in(dir, [top_of(dir)]) }
 }
 
 /// Where the agent works, and what goes with it.
@@ -95,11 +109,12 @@ priv fn made_kind(raw: str, path: str) -> Option<sandbox_core.RootKind> needs { 
 /// The real paths of `wanted`, without those inside another one.
 ///
 /// Leaves out what is reached through a link that a command could change: the next command would then write to
-/// wherever the link points.
-priv fn roots_of(wanted: [Wanted]) -> Vec<sandbox_core.Root> needs { std.sys.Fs } {
+/// wherever the link points. `also_open` are folders where one can, besides `wanted` themselves.
+priv fn roots_of(wanted: [Wanted], also_open: [str]) -> Vec<sandbox_core.Root> needs { std.sys.Fs } {
     let temp = shared_temp()
     // Commands may always write to the first one.
     let open = temp.slice(0, std.num.min(temp.len(), 1))
+    for o in also_open { open.push(config.canonicalize(o)) }
     for w in wanted { open.push(config.canonicalize(w.path)) }
     let safe: Vec<sandbox_core.Root> = []
     for w in wanted {

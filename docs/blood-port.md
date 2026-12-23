@@ -273,9 +273,13 @@ The sandbox is what stops a model's shell command from writing where it shouldn'
 
 The sandbox is ported, in `blood/sandbox_core` and `blood/sandbox`:
 
+- The server calls `sandbox.guard_server` at the very start, right after its snapshot of the environment. Otherwise any command can read the keys that the server was started with, also in Rust.
+- Save the real path of a workspace when the user opens it, and pass that. If a link is on the way later, nothing is writable.
+- Give each request the chat's id, and call `sandbox.end_commands` when the chat closes or its commands may do less than before.
+- Wherever Cowork itself runs Git in a workspace, pass `-c safe.bareRepository=explicit -c core.fsmonitor=false`. A command can't change a `.git`, but it can move in a folder that has one.
 - The server provides one `sandbox.KeptSandboxState` for as long as it runs. For each turn, make a `sandbox.Scope` and keep the `policy()` that it gives, so that a command can't change what the next one may do. `sandbox.run` runs a command, and `sandbox.check` says before that if the user has to be asked.
 - Pass `sandbox.credential_paths` as what to hide, and add any other place where Cowork keeps keys.
-- Trying to break out of the Rust sandbox showed ways that work on macOS: a command can replace the workspace or the output folder with a link, and the next command writes to wherever that points. It can also reach every Unix socket on the Mac, such as Docker's, and some passwords in the keychain. Blood blocks all of these, and `live_tests.blood` tries them. The Rust version still has them.
+- Trying to break out of the Rust sandbox showed ways that work on macOS: a command can replace the workspace or the output folder with a link, and the next command writes to wherever that points. It can also reach every Unix socket on the Mac, such as Docker's, and some passwords in the keychain. Blood blocks all of these, and `live_tests.blood` tries them. The Rust version still has them. A separate security review found more, in both versions. `review_tests.blood` has those that are fixed, and `lib.blood` lists what is left.
 - So `git push` over HTTPS and `gh` can't use a login from the keychain in the sandbox. They need a run that the user approved.
 - Nobody has run it on Linux yet. CI will, and fails there if `bwrap` is missing.
 - Windows has no sandbox in Blood. Commands need approval, or are refused. That stays so until there is a small Rust program around `mxc-sdk`.

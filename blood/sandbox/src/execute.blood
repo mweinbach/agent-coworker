@@ -57,6 +57,8 @@ priv fn execute(s: Start) -> Done needs { std.sys.Process, std.sys.Clock } {
     }
     let options = std.sys.SpawnOptions {
         stdin: if s.input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true,
+        // Else it could read what the user types where they started Cowork.
+        detached: !(std.os.target() is .Windows),
     }
     let child = std.sys.spawn_io(command, options) catch { e => return could_not_start(s.file, e) }
     // If it doesn't read this, its exit code and errors say why.

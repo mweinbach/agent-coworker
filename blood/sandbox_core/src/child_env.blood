@@ -21,6 +21,13 @@ priv const KEPT_ON_WINDOWS: [str; 21] = [
 /// Marks the server that the desktop app started. Another one that sees it would think it is that server.
 pub const PARENT_MANAGED: str = "COWORK_DESKTOP_PARENT_MANAGED"
 
+/// The names that commands get on macOS and Linux.
+pub fn kept_names() -> Vec<str> {
+    let out: Vec<str> = []
+    push_all(mut out, KEPT)
+    out
+}
+
 /// What a command gets of `ours`.
 pub fn minimal_env(ours: std.sys.EnvMap, os: std.os.Os) -> std.sys.EnvMap {
     let out = std.sys.EnvMap.empty_in(ours.case_mode())

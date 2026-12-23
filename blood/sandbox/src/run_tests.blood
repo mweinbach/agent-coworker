@@ -19,7 +19,7 @@ priv fn is_gone(file: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.
 
 test "output, errors and exit codes" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         let w = World.new()?
         defer w.clean_up()
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
@@ -40,7 +40,7 @@ test "output, errors and exit codes" {
 
 test "a time limit ends all that a command started" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         let w = World.new()?
         defer w.clean_up()
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
@@ -57,7 +57,7 @@ test "a time limit ends all that a command started" {
 
 test "what a command leaves running goes on" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         let w = World.new()?
         defer w.clean_up()
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
@@ -75,7 +75,7 @@ test "what a command leaves running goes on" {
 
 test "too much output" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         let w = World.new()?
         defer w.clean_up()
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
@@ -106,7 +106,7 @@ priv fn stop_when_there(file: str, all: std.tasks.CancelToken) needs { std.sys.F
 
 test "the user stops a command" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         let w = World.new()?
         defer w.clean_up()
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
@@ -131,7 +131,7 @@ test "the user stops a command" {
 
 test "the environment of a command" {
     if std.os.target() is .Windows { return }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         let w = World.new()?
         defer w.clean_up()
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {
@@ -152,6 +152,7 @@ priv layer NoSandbox: SandboxState {
     fn protected_in(_root: str) -> Vec<str> { [] }
     fn forget_protected() {}
     fn temp_dir(_rights: str) -> Option<str> { .None }
+    fn end_marked(_mark: str) {}
     fn hold(_path: str, _kind: sandbox_core.RootKind) -> bool { false }
     fn let_go(_path: str) {}
 }

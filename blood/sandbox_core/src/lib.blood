@@ -24,6 +24,8 @@
 /// - An option that is cut short, such as `sort --outpu=x`, counts as the whole one. More options that write files or
 ///   start programs need a look: `rg --hostname-bin`, `ag --pager`, `tree -o`, `uniq IN OUT`, `yq --split-exp`,
 ///   `file -C` and `date -s`.
+/// - Patterns, variables and `{a,b}` need a look where they could stand for an option, as in `sort *`, and so do `<` and
+///   `git remote show`.
 /// - Brackets outside quotes and any `${…}` that does more than name a variable need a look, because a shell may run what's
 ///   in them.
 namespace sandbox_core

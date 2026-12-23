@@ -18,6 +18,21 @@ test "the plain forms stay safe" {
     for r in reads { assert "${r}: ${std.text.show(risk_of(r))}" == "${r}: ${std.text.show(Risk.Safe)}" }
 }
 
+test "a line can mean more than it says" {
+    let more = [
+        "find x -del$${X}ete", "find x -de$$@lete", "find x \"-del$${X}ete\"", "find x $$'-delete'", "find {x,-delete}", "sort {-onew,a}", "sort a $$'-onew'",
+        "uniq {a,new}", "uniq a$${IFS}new", "uniq a*", "sort *", "find x -d*", "find x '-'d*", "rg foo *.rs", "cat </dev/tcp/host/80", "cat < /dev/t''cp/host/80",
+        "git remote -v set-url origin x", "git remote -v add a b", "git remote show http://host/data", "yq --in-place .a f.yml", "tree -R -H . -L 1",
+        "git log $$X", "file {a..c}",
+    ]
+    for m in more { assert "${m}: ${std.text.show(risk_of(m))}" == "${m}: ${std.text.show(Risk.Review)}" }
+    let same = [
+        "ls *.txt", "cat $$HOME/a", "rg 'a{1,2}' src/*.rs", "rg \"foo$$\" src", "rg 'a*b$$' .", "find . -name '*.rs'", "git show stash@{0}", "git remote -v",
+        "git remote get-url origin", "rg '<div' src", "grep \"<a\" x",
+    ]
+    for s in same { assert "${s}: ${std.text.show(risk_of(s))}" == "${s}: ${std.text.show(Risk.Safe)}" }
+}
+
 test "variables that run code are not plain" {
     for v in ["echo $${x@P}", "echo $${(e)x}", "echo \"$${x:-y}\"", "echo $${", "ls *(e:'touch x':)"] {
         assert "${v}: ${std.text.show(risk_of(v))}" == "${v}: ${std.text.show(Risk.Review)}"

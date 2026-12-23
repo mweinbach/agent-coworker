@@ -49,7 +49,7 @@ test "a protected name is refused in any case, below our folders and right insid
 
 test "a policy without writable folders has no rule to write" {
     let text = seatbelt(Plan { network: false }, run()).args[1].clone()
-    assert !text.contains("(allow file-write*") && !text.contains("(deny file")
+    assert !text.contains("(allow file-write*") && !text.contains("(deny file-write-unlink") && !text.contains("(deny file-read* ")
 }
 
 /// Where the three words stand next to each other.

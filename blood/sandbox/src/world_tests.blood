@@ -27,7 +27,7 @@ fn World.request(w: World, scope: Scope, script: str) -> Request needs { std.sys
 }
 
 fn World.sh(w: World, scope: Scope, script: str) -> Outcome
-    needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.Malformed } { run(w.request(scope, script)?, false) }
+    needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random } fails { std.Malformed } { run(w.request(scope, script)?, false) }
 
 /// Only Linux may lack one. CI says when it may not.
 priv fn has_no_sandbox() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {

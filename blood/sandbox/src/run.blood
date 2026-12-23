@@ -13,6 +13,8 @@ pub struct Request {
     pub extra_env: Vec<(str, str)> = [],
     /// What it may neither read nor write, such as [[credential_paths]].
     pub hide: Vec<str> = [],
+    /// Commands of the same chat share this. [[end_commands]] ends what they left running.
+    pub chat: str = "",
     /// 0 is no limit.
     pub timeout_ns: u64 = 0,
     /// For its output and its errors each, in bytes.
@@ -46,7 +48,8 @@ pub fn check(policy: sandbox_core.Policy, how: sandbox_core.Strictness) -> sandb
 /// Runs a command to its end. If the scope is cancelled, it ends with everything it started, and we return what it printed.
 ///
 /// `approved` is whether the user lets it run without a sandbox, if this computer has none.
-pub fn run(r: Request, approved: bool) -> Outcome needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+pub fn run(r: Request, approved: bool) -> Outcome
+    needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let warning: Option<str> = .None
     match check(r.policy, r.how) {
         .Refused { message } => return refused(message, .None)
@@ -66,17 +69,35 @@ pub fn run(r: Request, approved: bool) -> Outcome needs { SandboxState, std.sys.
     Outcome { stdout: done.stdout, stderr: done.stderr, exit_code: done.exit_code, trouble: done.trouble, sandbox: "none", unsandboxed: true, warning }
 }
 
+priv fn chat_mark(chat: str) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str(chat))
+    "cowork.chat.${std.enc.hex_str(h.finish())}"
+}
+
+/// Ends what the commands of a chat left running in the sandbox. To be called when the chat is closed, and when its commands
+/// may do less than before, because what already runs keeps its rights.
+pub fn end_commands(chat: str) needs { SandboxState } { if chat != "" { SandboxState.end_marked(chat_mark(chat)) } }
+
 priv fn refused(message: str, warning: Option<str>) -> Outcome {
     Outcome { stdout: "", stderr: message.clone(), exit_code: 1, trouble: .Some(.Refused), sandbox: "none", warning: warning.clone() }
 }
 
-priv fn run_sandboxed(r: Request, backend: sandbox_core.Backend) -> Outcome needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn run_sandboxed(r: Request, backend: sandbox_core.Backend) -> Outcome
+    needs { SandboxState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let mark = "cowork.run.${std.enc.hex_str(std.sys.Random.bytes(16) catch { std.os.Errno { .. } => return refused("Refusing to run: no random numbers.", .None) })}"
     let held: Vec<str> = []
     let ready = try prepare(r.policy, r.hide, mut held)
     let out = match ready {
         .Err(Unsafe { message }) => Outcome { stdout: "", stderr: "Refusing to run: ${message}", exit_code: 1, trouble: .Some(.NoSandbox), sandbox: "none" }
-        .Ok(plan) => run_planned(r, backend, plan)
+        .Ok(plan) => {
+            plan.marks = [mark.clone()]
+            if r.chat != "" { plan.marks.push(chat_mark(r.chat)) }
+            run_planned(r, backend, plan)
+        }
     }
+    // It may have left its process group. What a command leaves running that ended by itself may go on.
+    if out.trouble.is_some() { SandboxState.end_marked(mark) }
     // What's in a folder goes before the folder.
     while (try held.pop()) is .Ok(path) { SandboxState.let_go(path) }
     out

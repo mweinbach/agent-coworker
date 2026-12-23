@@ -1,0 +1,49 @@
+/// Whether the shell could make other words of a line than those that we read.
+namespace sandbox_core
+
+/// `exact` is for commands with options that matter. There a variable may stand for a part of one, and a pattern for a
+/// whole one, if a file has that name. `no_patterns` if one word more already matters.
+@derive(Copy)
+priv struct Growth { exact: bool, no_patterns: bool }
+
+priv fn can_grow(text: str, g: Growth, os: std.os.Os) -> bool {
+    let quote: u8 = 0
+    // The first letter of the word we're in, or 0 between words.
+    let first: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let next: u8 = if i + 1 < text.len() { text.byte(i + 1) } else { ' ' }
+        i += 1
+        if quote == 0 && (c == ' ' || c == '\t') {
+            first = 0
+            continue
+        }
+        if quote == 0 && (c == '"' || c == '\'') || c == quote {
+            quote = if quote == 0 { c } else { 0 }
+            continue
+        }
+        let starts = first == 0
+        if starts { first = c }
+        if quote == '\'' { continue }
+        if c == '\\' && !(os is .Windows) {
+            if starts { first = next }
+            i += 1
+        } else if c == '$' {
+            // `$$'\x2d'` is another way to write a letter.
+            if quote == 0 && (next == '\'' || next == '"') { return true }
+            let is_text = next == ' ' || next == '\t' || next == '"' || next == '\''
+            if g.exact && !is_text { return true }
+        } else if quote == 0 && c == '<' {
+            // Bash connects to other computers through `/dev/tcp`.
+            return true
+        } else if quote == 0 && c == '{' {
+            let is_variable = i >= 2 && text.byte(i - 2) == '$'
+            let rest = text[i..]
+            if !is_variable && (os is .Windows || rest.contains(",") || rest.contains("..")) { return true }
+        } else if quote == 0 && (c == '*' || c == '?' || c == '[') {
+            if g.exact && (starts || first == '-' || g.no_patterns) { return true }
+        }
+    }
+    false
+}

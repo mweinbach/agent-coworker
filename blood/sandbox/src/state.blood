@@ -18,11 +18,13 @@ pub shareable service SandboxState {
     fn hold(path: str, kind: sandbox_core.RootKind) -> bool;
     /// Removes it after the last command that needs it, unless something else has come to be there.
     fn let_go(path: str);
+    /// Ends what is left of the commands with this mark.
+    fn end_marked(mark: str);
 }
 
 priv struct Walk { root: str, found: Vec<str>, until: u64 }
 
-priv struct Place { path: str, users: u64, made: std.time.Timestamp }
+priv struct Place { path: str, users: u64, made: std.sys.Stat }
 
 priv struct OwnTemp { rights: str, path: str, dev: u64, inode: u64 }
 
@@ -47,13 +49,9 @@ priv const TRY_AGAIN_NS: u64 = 60_000_000_000
 /// twentieth of the time.
 priv const GOOD_FOR: u64 = 20
 
-/// On macOS a command can't make a new `.git` in the workspace, so only the user can. There a rule covers it too,
-/// except for moving a folder that has one.
-priv const AT_LEAST_ON_MACOS_NS: u64 = 60_000_000_000
-
 /// `env` is the server's own environment.
 pub layer KeptSandboxState(env: std.sys.EnvMap): SandboxState
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    needs { SandboxSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let kept: std.sync.Mutex<Kept> = std.sync.Mutex.new(Kept {})
     defer remove_temps(move kept)
 
@@ -77,11 +75,10 @@ pub layer KeptSandboxState(env: std.sys.EnvMap): SandboxState
         let ended = std.sys.Clock.now()
         // Half of them would be worse than none.
         if std.tasks.scope_cancelled() { return found }
-        let good_ns = std.num.max((ended - began) * GOOD_FOR, if std.os.target() is .MacOs { AT_LEAST_ON_MACOS_NS } else { 0 })
         kept.with { mut k =>
             if k.age == age {
                 k.walks = k.walks.filter({ w => w.root != root && w.until > ended })
-                k.walks.push(Walk { root: root.clone(), found: found.clone(), until: ended + good_ns })
+                k.walks.push(Walk { root: root.clone(), found: found.clone(), until: ended + (ended - began) * GOOD_FOR })
             }
         }
         found
@@ -142,6 +139,8 @@ pub layer KeptSandboxState(env: std.sys.EnvMap): SandboxState
             }
         }
     }
+
+    fn end_marked(mark: str) { end_processes(mark) }
 }
 
 priv fn found_before(walks: [Walk], root: str, now: u64) -> Option<Vec<str>> {
@@ -149,19 +148,20 @@ priv fn found_before(walks: [Walk], root: str, now: u64) -> Option<Vec<str>> {
     .None
 }
 
-/// When it was last changed, or none if there is something already.
-priv fn make_empty(path: str, kind: sandbox_core.RootKind) -> Option<std.time.Timestamp> needs { std.sys.Fs } {
+/// None if there is something already.
+priv fn make_empty(path: str, kind: sandbox_core.RootKind) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     let st = try {
         if kind is .Folder { std.sys.Fs.create_dir_mode(path, PRIVATE)? } else { std.sys.Fs.close_quiet(std.sys.Fs.open(path, .CreateNew)?) }
         std.sys.Fs.lstat(path)?
     } catch { std.sys.IoError { .. } => return .None }
-    .Some(st.changed)
+    .Some(st)
 }
 
 /// Leaves a file that a command has touched, even if it's still empty. A folder with something in it can't be removed.
 priv fn remove_empty(p: Place) needs { std.sys.Fs } {
     let st = std.sys.Fs.lstat(p.path) catch { std.sys.IoError { .. } => return }
-    if st.kind is .Dir || (st.kind is .File && st.len == 0 && st.changed == p.made) { std.sys.Fs.remove(p.path) ?? () }
+    let same = st.file_id() == p.made.file_id()
+    if same && (st.kind is .Dir || (st.kind is .File && st.len == 0 && st.changed == p.made.changed)) { std.sys.Fs.remove(p.path) ?? () }
 }
 
 priv const PRIVATE: u32 = 0o700
@@ -192,9 +192,8 @@ priv fn seed_xcrun(env: std.sys.EnvMap, temp: str) needs { std.sys.Fs } {
 }
 
 priv fn copy_xcrun(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let db = config.join(from, "xcrun_db")
-    let st = std.sys.Fs.lstat(db)?
-    if st.kind is .File && st.len <= BIGGEST_XCRUN_DB { std.sys.Fs.write(config.join(to, "xcrun_db"), std.sys.Fs.read(db)?)? }
+    let db = std.sys.Fs.read_regular_bounded_nofollow(config.join(from, "xcrun_db"), BIGGEST_XCRUN_DB)?
+    std.sys.Fs.write(config.join(to, "xcrun_db"), std.bytes.Bytes.into_vec(move db))?
 }
 
 priv fn is_still(t: OwnTemp) -> bool needs { std.sys.Fs } {

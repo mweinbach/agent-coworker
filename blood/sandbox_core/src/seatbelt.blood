@@ -30,9 +30,13 @@ priv const BASE: str = r#"(version 1)
 (allow pseudo-tty)
 (allow file-read-data file-read-metadata file-write-data file-ioctl
   (literal "/dev/ptmx"))
-(allow file-read-data file-read-metadata file-write-data file-ioctl
-  (regex #"^/dev/ttys[0-9]+$"))
 (allow file-read*)
+"#
+
+/// Only terminals that the command opens itself. In others the user types passwords.
+priv const TERMINALS: str = r#"(deny file-read-data file-write* file-ioctl (regex #"^/dev/ttys[0-9]+$"))
+(allow file-read-data file-write-data file-ioctl
+  (require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
 "#
 
 /// Other computers, this one's ports, and what it takes to look up names and check certificates.
@@ -66,12 +70,15 @@ priv fn Profile.param(mut p: Profile, name: str, value: str) -> str {
 pub fn seatbelt(plan: Plan, command: Command) -> Wrapped {
     let p = Profile { text: BASE, params: [] }
     let sockets = write_rules(mut p, plan)
+    p.text.push(TERMINALS)
     pin_rules(mut p, plan.pinned)
     hide_rules(mut p, plan.hidden)
     if plan.network {
         p.text.push(NETWORK)
         p.text.push(sockets)
     }
+    // No program has these names. They only tell processes apart.
+    for i in 0..plan.marks.len() { p.text.push("(allow mach-lookup (global-name ${p.param("MARK_${i}", plan.marks[i])}))\n") }
     let args: Vec<str> = ["-p", p.text.clone()]
     push_all(mut args, p.params)
     args.push("--")

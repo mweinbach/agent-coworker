@@ -1,0 +1,103 @@
+/// Ways out that the security review of 23 December 2026 found.
+namespace sandbox
+
+test "a link can't become a folder of the next turn" {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let scope = w.scope()
+            scope.output = .Some("${w.dir}/results/today")
+            scope.extra = ["${w.dir}/cache"]
+            let _ = w.sh(scope, "for d in results results/today cache; do mv ../$$d ../moved; perl -e 'symlink(\"outside\", $$ARGV[0])' ../$$d; done")?
+            assert names_in(w.dir)? == "home outside ws"
+            assert w.sh(scope, "echo a >../results/today/a; echo b >../cache/b; echo x >../results/x; ls ../results ../cache")?.exit_code == 0
+            assert names_in("${w.dir}/results/today")? == "a" && names_in("${w.dir}/results")? == "today" && names_in("${w.dir}/cache")? == "b"
+            // The next agent may only change what looks like a note, or works in a folder of this one.
+            let _ = w.sh(w.scope(), "ln -s src notes.md; mv src src2; ln -s ../outside src")?
+            let child = w.scope()
+            child.targets = ["notes.md"]
+            let inner = w.scope()
+            inner.cwd = "${w.ws}/src"
+            for s in [child, inner] { let _ = w.sh(s, "echo x >x; echo x >notes.md/x; echo x >src2/x; echo x >../outside/x")? }
+            assert names_in("${w.ws}/src2")? == "" && names_in(w.outside)? == ""
+        }
+    }
+}
+
+/// Leaves its group and session, forgets its environment, and writes on for a while.
+priv const LEAVES: str = r#"perl -e 'use POSIX; exit if fork; POSIX::setsid(); exit if fork; %ENV=(); for (1..100) { open(F, ">>", "$ARGV[0]"); print F "x"; close F; select(undef,undef,undef,0.05) }' "#
+
+/// Whether something still writes to `path`.
+priv fn grows(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while !std.sys.Fs.exists(path)? && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+    let before = std.sys.Fs.lstat(path)?.len
+    std.sys.Clock.sleep(std.time.millis(300))
+    std.sys.Fs.lstat(path)?.len != before
+}
+
+test "what a command started ends when it's stopped, and with the chat" {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() || !on_macos() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            let late = w.request(w.scope(), "${LEAVES} late; sleep 20")?
+            late.timeout_ns = 700_000_000
+            assert run(late, false).trouble == .Some(.TimedOut) && !grows("${w.ws}/late")?
+            for chat in ["one", "two"] {
+                let r = w.request(w.scope(), "${LEAVES} ${chat} >/dev/null 2>&1 </dev/null")?
+                r.chat = chat.clone()
+                assert run(r, false).exit_code == 0
+            }
+            assert grows("${w.ws}/one")?
+            end_commands("one")
+            assert !grows("${w.ws}/one")? && grows("${w.ws}/two")?
+            end_commands("two")
+            assert !grows("${w.ws}/two")?
+        }
+    }
+}
+
+test "on macOS only a terminal of its own is open to a command" {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() || !on_macos() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            // `script` runs the inner command in a new terminal. The outer shell isn't in one.
+            let own = w.sh(w.scope(), "script -q typed /bin/sh -c 'tty; echo hi >$$(tty)'; (echo x >/dev/tty) 2>/dev/null || echo none")?
+            assert own.stdout.contains("/dev/ttys") && own.stdout.contains("hi") && own.stdout.contains("none")
+            // One of somebody else.
+            let command = std.sys.Command { program: "/usr/bin/script", args: ["-q", "/dev/null", "/bin/sh", "-c", "tty; sleep 20"], cwd: w.ws.clone(), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+            let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+            let other = std.sys.spawn_io(command, options)?
+            let said = std.bytes.Bytes.new()
+            // `script` shows the end of its own input first.
+            while !std.text.from_utf8_lossy(said.view_of()).contains("\n") { if (other.read_stdout_within(mut said, 5_000_000_000) ?? 0) == 0 { break } }
+            let shown = std.text.from_utf8_lossy(said.view_of())
+            let name = shown[shown.find("/dev/ttys") ?? 0..].trim().clone()
+            let r = try w.sh(w.scope(), "(echo Password: >${name}) 2>/dev/null && echo wrote; (exec 3<${name}) 2>/dev/null && echo read")
+            other.abort()
+            assert name.starts_with("/dev/ttys") && r is .Ok(out) && out.stdout == ""
+        }
+    }
+}
+
+test "logins of other programs are hidden, also where a link in .ssh leads" {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
+        if has_no_sandbox() { return }
+        let w = World.new()?
+        defer w.clean_up()
+        std.sys.write_text("${w.home}/.netrc", "secret")?
+        std.sys.Fs.make_dir_all("${w.home}/dotfiles")?
+        std.sys.write_text("${w.home}/dotfiles/key", "secret")?
+        std.sys.write_text("${w.home}/dotfiles/vimrc", "fine")?
+        std.sys.Fs.symlink("../dotfiles/key", "${w.home}/.ssh/key")?
+        provide { KeptSandboxState(std.sys.Env.snapshot()) } {
+            assert w.sh(w.scope(), "cat ~/.netrc ~/.ssh/key ~/dotfiles/key ~/dotfiles/vimrc 2>/dev/null")?.stdout == "fine"
+        }
+    }
+}

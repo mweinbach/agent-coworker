@@ -29,8 +29,8 @@ priv fn unsafe_options() -> Vec<Unsafe> {
         Unsafe { command: "rg", long: ["--pre", "--pre-glob", "--hostname-bin"] },
         Unsafe { command: "ag", long: ["--pager"] },
         Unsafe { command: "sort", long: ["--output", "--compress-program"], short: "o" },
-        Unsafe { command: "tree", short: "o" },
-        Unsafe { command: "yq", long: ["--inplace", "--split-exp", "--security-enable-system-operator"], short: "is" },
+        Unsafe { command: "tree", short: "oR" },
+        Unsafe { command: "yq", long: ["--inplace", "--in-place", "--split-exp", "--security-enable-system-operator"], short: "is" },
         Unsafe { command: "file", long: ["--compile"], short: "C" },
         Unsafe { command: "date", long: ["--set"], short: "s" },
     ]
@@ -40,6 +40,10 @@ priv const FIND_ACTIONS: [str; 9] = ["-exec", "-execdir", "-ok", "-okdir", "-del
 
 /// Letters that make more of a line than one plain command.
 priv const NOT_PLAIN: [str; 9] = ["|", ">", ";", "&", "\n", "\r", "\0", "`", "<("]
+
+priv const RUNTIMES: [str; 5] = ["node", "python", "python3", "bun", "npm"]
+/// Safe only without some of their options.
+priv const OPTIONS_MATTER: [str; 11] = ["env", "find", "fd", "rg", "ag", "sort", "tree", "yq", "file", "date", "uniq"]
 
 priv fn is_safe(text: str, os: std.os.Os) -> bool {
     for mark in NOT_PLAIN { if text.contains(mark) { return false } }
@@ -53,8 +57,10 @@ priv fn is_safe(text: str, os: std.os.Os) -> bool {
     if is_assignment(first) || first.contains("/") || first.contains(r"\") { return false }
     let args = words.slice(1, words.len())
     let name = std.text.ascii_lower_str(first)
+    let exact = name == "git" || config_core.one_of(name, RUNTIMES) || config_core.one_of(name, OPTIONS_MATTER)
+    if can_grow(text, Growth { exact, no_patterns: name == "uniq" }, os) { return false }
     if name == "git" { return is_safe_git(args) }
-    if config_core.one_of(name, ["node", "python", "python3", "bun", "npm"]) { return is_safe_runtime(name, args) }
+    if config_core.one_of(name, RUNTIMES) { return is_safe_runtime(name, args) }
     let known = if os is .Windows { config_core.one_of(name, SAFE_ON_WINDOWS) || config_core.one_of(name, TOOLS_ON_WINDOWS) } else {
         config_core.one_of(first, SAFE) || config_core.one_of(first, ALSO_SAFE)
     }
@@ -129,7 +135,8 @@ priv fn is_safe_git(all: Vec<str>) -> bool {
         "status" | "log" | "diff" | "show" | "rev-parse" => !args.any { a => std.text.ascii_lower_str(a) == "-o" || is_long_of(a, ["--output", "--ext-diff"]) }
         "branch" => only_lists(args, BRANCH_FLAGS)
         "tag" => only_lists(args, TAG_FLAGS)
-        "remote" => args.is_empty() || config_core.one_of(std.text.ascii_lower_str(args[0]), ["-v", "--verbose", "show", "get-url"])
+        // `show` asks the server, and `-v` can come before `add`.
+        "remote" => args.is_empty() || args[0] == "get-url" || (args.len() == 1 && config_core.one_of(args[0], ["-v", "--verbose"]))
         _ => false
     }
 }

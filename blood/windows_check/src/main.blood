@@ -30,7 +30,10 @@ pub fn main() -> u8 {
                 check_inference()
                 check_agent_programs()
                 let env = std.sys.Env.snapshot()
-                provide { sandbox.KeptSandboxState(env) } { check_sandbox(env) }
+                provide { sandbox.SandboxSys } {
+                    sandbox.guard_server()
+                    provide { sandbox.KeptSandboxState(env) } { check_sandbox(env) }
+                }
                 if specs is .Some(all) { check_providers(all) }
                 check_agent_runtimes()
             }
@@ -92,13 +95,14 @@ priv fn check_visualization() needs { std.sys.Clock } {
     }
 }
 
-priv fn check_sandbox(env: std.sys.EnvMap) needs { sandbox.SandboxState, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn check_sandbox(env: std.sys.EnvMap) needs { sandbox.SandboxState, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let scope = sandbox.Scope { settings: config.Sandbox {}, cwd: "w" }
     let command = sandbox_core.Command { file: "a", args: [] }
     let _ = sandbox_core.classify("a", .None, .Windows)
     let _ = sandbox.run(sandbox.Request {
         command, policy: scope.policy(), how: scope.strictness(), cwd: "w", env: env.clone(), hide: sandbox.credential_paths(env, "w", .None),
     }, false)
+    sandbox.end_commands("a")
 }
 
 priv fn check_agent_programs() needs {

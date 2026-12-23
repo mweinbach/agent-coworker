@@ -28,6 +28,8 @@ pub struct Plan {
     pub pinned: Vec<str> = [],
     /// Neither to be read nor written.
     pub hidden: Vec<Hidden> = [],
+    /// Names by which macOS can find the command's processes.
+    pub marks: Vec<str> = [],
 }
 
 @derive(Eq, Show)

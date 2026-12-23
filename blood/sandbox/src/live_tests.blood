@@ -2,7 +2,7 @@
 namespace sandbox
 
 test "a command writes in the workspace and to temporary files, and nowhere else" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -27,7 +27,7 @@ priv fn names_in(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError }
 }
 
 test "a command can't make a .git or .cowork in the workspace" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -48,7 +48,7 @@ test "a command can't make a .git or .cowork in the workspace" {
 }
 
 test "a workspace can't be moved or replaced by a link" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -68,7 +68,7 @@ test "a workspace can't be moved or replaced by a link" {
 }
 
 test "folders in /tmp that lead to a workspace stay, too" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -93,7 +93,7 @@ test "folders in /tmp that lead to a workspace stay, too" {
 }
 
 test "logins can't be read, moved or replaced" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -118,7 +118,7 @@ test "logins can't be read, moved or replaced" {
 }
 
 test "without a network there is no connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -138,7 +138,7 @@ test "without a network there is no connection" {
 
 test "on macOS sockets of other programs are out of reach" {
     if !on_macos() { return }
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -160,7 +160,7 @@ test "on macOS sockets of other programs are out of reach" {
 }
 
 test "read-only, scoped and looking agents" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -188,7 +188,7 @@ test "read-only, scoped and looking agents" {
 }
 
 test "linked and shared Git folders are protected, too" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -206,7 +206,7 @@ test "linked and shared Git folders are protected, too" {
 }
 
 test "temporary files last as long as the server" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let w = World.new()?
         defer w.clean_up()
@@ -221,7 +221,7 @@ test "temporary files last as long as the server" {
 }
 
 test "commands with other rights have other temporary files" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { SandboxSys, std.sys.Host, std.tasks.PoolTasks } {
         if has_no_sandbox() { return }
         let (a, b) = (World.new()?, World.new()?)
         provide { KeptSandboxState(std.sys.Env.snapshot()) } {

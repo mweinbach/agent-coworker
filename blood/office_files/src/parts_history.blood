@@ -8,9 +8,9 @@ pub fn Package.version(mut p: Package) -> PackageVersion {
     let parts: Vec<Content> = []
     for i in 0..p.parts.len() { parts.push(p.parts[i].content) }
     if !p.snapshots.is_empty() {
-        if p.snapshots[p.at].parts == parts && p.snapshots[p.at].trees == trees {
-            return PackageVersion { state: p.snapshots[p.at].state }
-        }
+        // Opening a part changes nothing. What was undone can still come back after it.
+        let present = PackageVersion { state: p.snapshots[p.at].state }
+        if p.is_at(present) { return present }
         // What was undone before this change can't be done again.
         p.snapshots.truncate(p.at + 1)
     }
@@ -19,6 +19,23 @@ pub fn Package.version(mut p: Package) -> PackageVersion {
     p.snapshots.push(Snapshot { state, parts, trees })
     p.at = p.snapshots.len() - 1
     PackageVersion { state }
+}
+
+/// Whether every part is as it was at a version. False for a version that is gone.
+pub fn Package.is_at(p: Package, version: PackageVersion) -> bool {
+    let .Some(place) = p.place_of(version) else { return false }
+    for i in 0..p.parts.len() { if !p.is_same_part(place, i) { return false } }
+    true
+}
+
+fn Package.is_same_part(p: Package, place: u64, i: u64) -> bool {
+    let then = if i < p.snapshots[place].parts.len() { p.snapshots[place].parts[i] } else { Content { held: .Gone } }
+    if then != p.parts[i].content { return false }
+    if p.parts[i].tree == NONE { return true }
+    let tree = p.parts[i].tree.to_u64()
+    if tree < p.snapshots[place].trees.len() { return p.trees[tree].is_at(p.snapshots[place].trees[tree]) }
+    // It was made later, from a part that nobody had changed as a tree yet.
+    match p.notes[tree].first { .Some(first) => p.trees[tree].is_at(first), .None => p.trees[tree].is_unchanged() }
 }
 
 fn Package.place_of(p: Package, version: PackageVersion) -> Option<u64> {
@@ -58,19 +75,7 @@ pub fn Package.restore(mut p: Package, version: PackageVersion) -> bool {
 pub fn Package.changed_parts(p: Package, version: PackageVersion) -> Option<Vec<str>> {
     let place = p.place_of(version)?
     let names: Vec<str> = []
-    for i in 0..p.parts.len() {
-        let then = if i < p.snapshots[place].parts.len() { p.snapshots[place].parts[i] } else { Content { held: .Gone } }
-        let is_same = then == p.parts[i].content
-        let tree = p.parts[i].tree.to_u64()
-        if is_same && p.parts[i].tree != NONE {
-            is_same = if tree < p.snapshots[place].trees.len() {
-                p.trees[tree].is_at(p.snapshots[place].trees[tree])
-            } else {
-                p.trees[tree].is_unchanged()
-            }
-        }
-        if !is_same { names.push("${p.parts[i].name}") }
-    }
+    for i in 0..p.parts.len() { if !p.is_same_part(place, i) { names.push("${p.parts[i].name}") } }
     .Some(names)
 }
 

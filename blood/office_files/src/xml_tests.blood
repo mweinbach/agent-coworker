@@ -403,3 +403,18 @@ test "cut and changed trees never trap" {
         }
     }
 }
+
+test "a node that was undone is not in the document" {
+    let x = Xml.parse("<a><b/></a>", .Word)?
+    let start = x.version()
+    let root = x.root()
+    let made = x.element("c")
+    assert !x.is_attached(made)
+    x.append(root, made)
+    assert x.is_attached(made)
+    let later = x.version()
+    assert x.restore(start)
+    assert !x.is_attached(made)
+    assert x.restore(later)
+    assert x.is_attached(made)
+}

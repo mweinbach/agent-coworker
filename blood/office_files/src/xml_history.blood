@@ -40,6 +40,11 @@ fn History.new() -> History {
     }
 }
 
+/// How many nodes the present state has, without those that only come back when a change is done again.
+fn Xml.present_nodes(x: Xml) -> u64 {
+    if !x.history.has_changes && x.history.at < x.history.steps.len() { x.history.steps[x.history.at].nodes } else { x.nodes.len() }
+}
+
 /// Has to come before any change.
 fn Xml.start_change(mut x: Xml) {
     if x.history.has_changes { return }

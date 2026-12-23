@@ -211,8 +211,8 @@ pub fn Xml.is_inside(x: Xml, top: NodeId, id: NodeId) -> bool {
     false
 }
 
-/// Whether a node is part of the document, and not taken out or not inserted yet.
-pub fn Xml.is_attached(x: Xml, id: NodeId) -> bool { x.is_inside(x.root(), id) }
+/// Whether a node is part of the document, and not taken out, not inserted yet, or undone.
+pub fn Xml.is_attached(x: Xml, id: NodeId) -> bool { id.at.to_u64() < x.present_nodes() && x.is_inside(x.root(), id) }
 
 /// The place among all children of the parent.
 pub fn Xml.index_in_parent(x: Xml, id: NodeId) -> u64 {

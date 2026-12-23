@@ -241,6 +241,30 @@ test "an excerpt has only the parts that are wanted, as they are now" {
     assert !Package.empty(.Word).is_same_file(Package.empty(.Word))
 }
 
+test "opening a part keeps what was undone" {
+    let p = Package.open(chart_file()?.save()?, .Word)?
+    let start = p.version()
+    p.set("new.bin", "new")
+    let second = p.version()
+    assert p.restore(start)
+    let chart = p.open_xml("word/charts/chart1.xml")?
+    assert p.version() == start
+    assert p.is_at(start) && !p.is_at(second)
+    assert p.restore(second)
+    assert p.has("new.bin")
+    assert p.restore(start)
+    // The part that was opened in between can be changed, and that change undone.
+    let root = p.trees[chart].root()
+    p.trees[chart].set_attr(root, "a", "1")
+    assert !p.is_at(start)
+    let third = p.version()
+    assert third != start && !p.restore(second)
+    assert p.restore(start)
+    assert p.trees[chart].is_unchanged()
+    assert p.restore(third)
+    assert p.trees[chart].attr(root, "a") == .Some("1")
+}
+
 test "undo and redo of parts and trees" {
     let p = Package.open(chart_file()?.save()?, .Word)?
     let chart = p.open_xml("word/charts/chart1.xml")?

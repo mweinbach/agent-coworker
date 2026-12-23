@@ -674,6 +674,7 @@ pub struct ThreadUnsubscribeResult {
 @derive(Copy, Eq, wire.Json)
 pub enum ThreadUnsubscribeStatus { Unsubscribed, NotSubscribed, NotLoaded }
 
+/// `items` is always empty. The client gets them from the turn's notifications.
 @derive(wire.Json)
 pub struct TurnReplayedTurn {
     pub id: Option<str>,

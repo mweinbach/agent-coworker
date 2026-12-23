@@ -240,15 +240,11 @@ pub struct UserProfile {
     @wire.Json(optional) pub details: Option<str>,
 }
 
-@derive(Copy, wire.Json)
+@derive(wire.Json)
 @wire.Json(open)
 pub struct FeatureFlags {
-    @wire.Json(optional) pub workspace: Option<FeatureFlagsWorkspace>,
+    @wire.Json(optional) pub workspace: Option<Map<str, std.json.Value>>,
 }
-
-@derive(Copy, wire.Json)
-@wire.Json(open)
-pub struct FeatureFlagsWorkspace {}
 
 @derive(Copy, wire.Json)
 pub struct ToolCallingDefaults {

@@ -107,3 +107,21 @@ test "every request but initialized has a reply" {
     for name in asks { assert replies.contains(name) == (name != "initialized") }
     for name in replies { assert asks.contains(name) }
 }
+
+/// `text` read as a `T` and written again.
+fn again<T: wire.Json>(text: str) -> str fails { std.json.Bad } {
+    try { wire.encode<T>(wire.parse<T>(text)?) } catch {
+        wire.Invalid { path, expected } => "$path: $expected"
+        _ => ?
+    }
+}
+
+test "a plugin's detail is told apart by a true or false key" {
+    let text = r#"{"id":"p","name":"p","displayName":"P","description":"","scope":"user","discoveryKind":"marketplace","installed":false,"enabled":false,"marketplace":{"name":"m"},"installSource":"m","warnings":[]}"#
+    assert again<PluginDetail>(text)? == text
+}
+
+test "feature flags keep names this version doesn't know" {
+    let text = r#"{"workspace":{"someFlag":true}}"#
+    assert again<FeatureFlags>(text)? == text
+}

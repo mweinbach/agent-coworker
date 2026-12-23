@@ -56,6 +56,8 @@ Done so far: the message types and methods, the schema export, the envelope, the
 
 Still to port from `cowork-protocol`: `chart`, `office`, `file_change` and `spreadsheet_csv`, which are small, and `code_mode`, `genui` and `html_render`, which are not. The last three are about generated UI and scripts, so port them with step 3.
 
+Also add a test that makes a sample of every message from the schema, reads it with the Blood types and writes it back. We ran that once by hand and it found two bugs that comparing schemas can't: a tag read as text instead of `true` or `false`, and an open object that lost its keys.
+
 Done when the generated schema describes the same protocol as the hand-edited one did, apart from changes we meant to make, `bun run docs:check` passes with it, and the modules above are ported. The method list for our doc tools keeps coming from Rust until Rust retires.
 
 ### 3. JavaScript engine and oxc

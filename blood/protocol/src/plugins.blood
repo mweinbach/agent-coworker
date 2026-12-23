@@ -183,9 +183,9 @@ pub struct PluginDetailEvent {
 @derive(wire.Json)
 @wire.Json(tag: "installed")
 pub enum PluginDetail {
-    @wire.Json(name: "true")
+    @wire.Json(tag_json: "true")
     Ok(CatalogPlugin),
-    @wire.Json(name: "false")
+    @wire.Json(tag_json: "false")
     Failed(AvailablePlugin),
 }
 

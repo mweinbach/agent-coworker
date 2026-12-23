@@ -37,7 +37,7 @@ persist_shell_env() {
   sed -i '/case \$- in/,/esac/d' "$bashrc" 2>/dev/null || true
 
   local bun_export='export BUN_INSTALL="$HOME/.bun"'
-  local path_export='export PATH="$HOME/.bun/bin:$HOME/.blood/bin:$PATH"'
+  local path_export="export PATH=\"\$HOME/.bun/bin:$BLOOD_ROOT/bin:\$PATH\""
   grep -qxF "$bun_export" "$bashrc" || printf '%s\n' "$bun_export" >> "$bashrc"
   grep -qxF "$path_export" "$bashrc" || printf '%s\n' "$path_export" >> "$bashrc"
 
@@ -110,7 +110,8 @@ sync_blood_skill() {
 }
 
 install_blood() {
-  local target_ver="${BLOOD_VERSION:-latest}"
+  # The version the port is pinned to. .github/actions/setup-blood has it too.
+  local target_ver="${BLOOD_VERSION:-0.0.19}"
   echo "[remote-setup] ensuring Blood ($target_ver) in $BLOOD_ROOT..."
   local tmp
   tmp="$(mktemp -d)"
@@ -180,6 +181,16 @@ install_linux_system_deps() {
   run_privileged apt-get update -qq
   run_privileged env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}" >/dev/null
   echo "[remote-setup] Linux packages installed"
+}
+
+# The packages above only add names like clang-20. Blood runs clang, which runs ld.lld.
+link_default_clang() {
+  local name
+  for name in clang clang++ ld.lld; do
+    if ! command -v "$name" >/dev/null 2>&1 && command -v "$name-20" >/dev/null 2>&1; then
+      run_privileged ln -s "$(command -v "$name-20")" "/usr/local/bin/$name"
+    fi
+  done
 }
 
 install_wgpu_native() {
@@ -254,6 +265,7 @@ persist_shell_env
 install_bun
 install_blood
 install_linux_system_deps
+link_default_clang
 install_wgpu_native
 ensure_rust_toolchain
 install_js_deps "$REPO_ROOT"

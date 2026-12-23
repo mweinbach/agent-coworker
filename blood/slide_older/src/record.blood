@@ -1,0 +1,118 @@
+namespace slide_older
+
+/// One of the records that older Office files are made of: a place in the bytes of the file, which every reader takes as
+/// `file`. A length that runs past the end of the parent is cut there.
+@derive(Copy, Eq, Show)
+pub struct Record {
+    pub kind: u16,
+    pub instance: u16,
+    /// Where the content starts and ends.
+    pub start: u64,
+    pub end: u64,
+}
+
+/// A record with text.
+pub const TEXT_RECORD: u16 = 4026
+
+/// The record at `at`, in something that ends at `end`. The next one starts where this one ends.
+pub fn record_at(file: [u8], at: u64, end: u64) -> Option<Record> {
+    let limit = std.num.min(end, file.len)
+    if at > limit || limit - at < 8 { return .None }
+    let start = at + 8
+    let length = std.bytes.load_u32_le(file, at + 4).to_u64()
+    .Some(Record {
+        kind: std.bytes.load_u16_le(file, at + 2), instance: std.bytes.load_u16_le(file, at) >> 4,
+        start, end: start + std.num.min(length, limit - start),
+    })
+}
+
+/// A record that isn't in the file and has nothing in it.
+pub fn Record.empty(kind: u16) -> Record { Record { kind, instance: 0, start: 0, end: 0 } }
+
+/// All bytes of a part of the file, to go through the records in it.
+fn whole(start: u64, end: u64) -> Record { Record { kind: 0, instance: 0, start, end } }
+
+/// The first record in this one, and then the one that follows `last`:
+///
+///     let next = list.first(file)
+///     while next is .Some(r) {
+///         next = list.after(file, r)
+///     }
+pub fn Record.first(r: Record, file: [u8]) -> Option<Record> { record_at(file, r.start, r.end) }
+
+pub fn Record.after(r: Record, file: [u8], last: Record) -> Option<Record> { record_at(file, last.end, r.end) }
+
+pub fn Record.child(r: Record, file: [u8], kind: u16) -> Option<Record> {
+    let next = r.first(file)
+    while next is .Some(one) {
+        if one.kind == kind { return .Some(one) }
+        next = r.after(file, one)
+    }
+    .None
+}
+
+pub fn Record.child_of(r: Record, file: [u8], kind: u16, instance: u16) -> Option<Record> {
+    let next = r.first(file)
+    while next is .Some(one) {
+        if one.kind == kind && one.instance == instance { return .Some(one) }
+        next = r.after(file, one)
+    }
+    .None
+}
+
+/// The records of one kind in this one.
+pub fn Record.named(r: Record, file: [u8], kind: u16) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let next = r.first(file)
+    while next is .Some(one) {
+        if one.kind == kind { out.push(one) }
+        next = r.after(file, one)
+    }
+    out
+}
+
+pub fn Record.len(r: Record) -> u64 { r.end - r.start }
+
+pub fn Record.bytes(r: Record, file: [u8]) -> [u8] { file[r.start..r.end] }
+
+/// Whether `size` bytes are there from `at` on.
+fn Record.has(r: Record, at: u64, size: u64) -> bool { at <= r.len() && r.len() - at >= size }
+
+pub fn Record.u8(r: Record, file: [u8], at: u64) -> Option<u8> {
+    if r.has(at, 1) { .Some(file[r.start + at]) } else { .None }
+}
+
+pub fn Record.u16(r: Record, file: [u8], at: u64) -> Option<u16> {
+    if r.has(at, 2) { .Some(std.bytes.load_u16_le(file, r.start + at)) } else { .None }
+}
+
+pub fn Record.i16(r: Record, file: [u8], at: u64) -> Option<i16> {
+    if r.has(at, 2) { .Some(std.bytes.load_i16_le(file, r.start + at)) } else { .None }
+}
+
+pub fn Record.u32(r: Record, file: [u8], at: u64) -> Option<u32> {
+    if r.has(at, 4) { .Some(std.bytes.load_u32_le(file, r.start + at)) } else { .None }
+}
+
+pub fn Record.i32(r: Record, file: [u8], at: u64) -> Option<i32> {
+    if r.has(at, 4) { .Some(std.bytes.load_i32_le(file, r.start + at)) } else { .None }
+}
+
+/// The record as UTF-16, up to the first zero.
+pub fn Record.text(r: Record, file: [u8]) -> str { utf16_text(r.bytes(file)) }
+
+/// The text of the record of text with this instance number.
+pub fn Record.string(r: Record, file: [u8], instance: u16) -> Option<str> {
+    .Some(r.child_of(file, TEXT_RECORD, instance)?.text(file))
+}
+
+/// UTF-16 up to the first zero. Halves of a pair become U+FFFD.
+pub fn utf16_text(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    for i in 0..bytes.len / 2 {
+        let unit = std.bytes.load_u16_le(bytes, i * 2)
+        if unit == 0 { break }
+        units.push(unit)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}

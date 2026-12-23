@@ -1,0 +1,433 @@
+namespace slide_older
+
+const DOCUMENT_ATOM: u16 = 1001
+const ENVIRONMENT: u16 = 1010
+const FONTS: u16 = 2005
+const FONT: u16 = 4023
+const DRAWING_GROUP: u16 = 1035
+const OBJECTS: u16 = 1033
+const SOUNDS: u16 = 2020
+const INFO_LIST: u16 = 2000
+const FOOTER_LIST: u16 = 4057
+const PAGE_LIST: u16 = 4080
+const PAGE_ENTRY: u16 = 1011
+const MAIN_MASTER: u16 = 1016
+const SLIDE: u16 = 1006
+const NOTES: u16 = 1008
+const NOTES_ATOM: u16 = 1009
+
+const MAIN: str = "ppt/presentation.xml"
+const NOTES_MASTER: str = "ppt/notesMasters/notesMaster1.xml"
+const NOTES_THEME: str = "ppt/theme/themeNotes1.xml"
+const MACRO_PRESENTATION: str = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml"
+
+/// A presentation in the new format, and what did not come along.
+pub struct Converted {
+    pub deck: slide_files.Deck,
+    /// Sentences for people, in a fixed order.
+    pub notes: Vec<str>,
+}
+
+/// Whether these are the bytes of an older file. The new formats are ZIP files.
+pub fn is_old(bytes: [u8]) -> bool { is_compound_file(bytes) }
+
+/// Makes a new presentation from the bytes of a `.ppt`, `.pps` or `.pot`. `today` is the date that fields show until a
+/// program updates them, such as `7/25/2026`.
+pub fn convert(bytes: [u8], today: str) -> Converted fails { office_files.Error } { convert_with(bytes, today, drawing_raster.NoVectors {})? }
+
+/// Like [[convert]]. `vectors` draws the pictures in the format of older Macs (PICT), which Office no longer shows.
+pub fn convert_with<V: drawing_raster.VectorPictures>(bytes: [u8], today: str, vectors: V) -> Converted fails { office_files.Error } {
+    let made = convert_parts(bytes, today)?
+    made.parts.redraw(vectors)
+    Converted { deck: slide_files.Deck.of(made.parts.finish()?)?, notes: made.notes }
+}
+
+/// Opens a presentation of any format. One in an older format becomes a new deck, and the notes say what did not come along.
+pub fn open_any(bytes: [u8], today: str) -> Converted fails { office_files.Error } {
+    if is_old(bytes) { return convert(bytes, today)? }
+    Converted { deck: slide_files.Deck.open(bytes.to_vec())?, notes: [] }
+}
+
+struct ConvertedParts { parts: Parts, notes: Vec<str> }
+
+/// A slide, master or page of notes in one of the file's lists.
+struct Entry {
+    place: u32,
+    number: u32,
+    outline: Vec<Body> = [],
+}
+
+fn entries(file: [u8], document: Record, list: u16) -> Vec<Entry> fails { office_files.Error } {
+    let out: Vec<Entry> = []
+    let .Some(own) = document.child_of(file, PAGE_LIST, list) else { return out }
+    let texts: Vec<Record> = []
+    let next = own.first(file)
+    while next is .Some(record) {
+        next = own.after(file, record)
+        if record.kind != PAGE_ENTRY {
+            texts.push(record)
+            continue
+        }
+        close_entry(mut out, file, mut texts)
+        if out.len() >= slide_files.MAX_SLIDES { fail error("The presentation has more than ${slide_files.MAX_SLIDES} slides.") }
+        out.push(Entry { place: record.u32(file, 0) ?? 0, number: record.u32(file, 12) ?? 0 })
+    }
+    close_entry(mut out, file, mut texts)
+    out
+}
+
+/// The records after an entry are its texts.
+fn close_entry(mut all: Vec<Entry>, file: [u8], mut texts: Vec<Record>) {
+    if all.len() == 0 { return }
+    let last = all.len() - 1
+    all[last].outline = bodies_of(file, texts)
+    texts.clear()
+}
+
+/// Numbering of the texts in outlines, by slide and place in its outline.
+fn newer_outline(file: [u8], document: Record) -> std.BTreeMap<(u32, u64), Record> {
+    let out: std.BTreeMap<(u32, u64), Record> = std.BTreeMap.new()
+    let .Some(info) = document.child(file, INFO_LIST) else { return out }
+    let .Some(tag) = extension(file, info, "___PPT9") else { return out }
+    let .Some(list) = tag.child(file, 4014) else { return out }
+    let at: Option<(u32, u64)> = .None
+    let next = list.first(file)
+    while next is .Some(record) {
+        if record.kind == 4015 {
+            at = .None
+            if record.u32(file, 0) is .Some(slide) { at = .Some((slide, record.instance.to_u64())) }
+        } else if record.kind == NEWER_STYLE {
+            if std.mem.take(mut at) is .Some(place) { out.insert(place, record) }
+        }
+        next = list.after(file, record)
+    }
+    out
+}
+
+/// A length of the page, from one inch to the most that a .pptx allows.
+fn page_length(file: [u8], document: Record, at: u64, usual: i32) -> i32 {
+    let stored: Option<i32> = .None
+    if document.child(file, DOCUMENT_ATOM) is .Some(atom) { stored = atom.i32(file, at) }
+    i32_clamped(stored ?? usual, 576, 32256)
+}
+
+/// A setting of the document. The usual one is 0.
+fn setting_of(file: [u8], document: Record, at: u64) -> u8 {
+    if document.child(file, DOCUMENT_ATOM) is .Some(atom) { atom.u8(file, at) ?? 0 } else { 0 }
+}
+
+fn first_number(file: [u8], document: Record) -> u64 {
+    if document.child(file, DOCUMENT_ATOM) is .Some(atom) { std.num.min((atom.u16(file, 32) ?? 1).to_u64(), 9999) } else { 1 }
+}
+
+fn omits_title_footers(book: Book) -> bool { setting_of(book.source.file, book.document, 37) == 1 }
+
+fn fonts_of(file: [u8], environment: Record) -> Fonts {
+    let names: Vec<str> = []
+    let .Some(list) = environment.child(file, FONTS) else { return Fonts {} }
+    for font in list.named(file, FONT) {
+        while names.len() <= font.instance.to_u64() { names.push("") }
+        names[font.instance.to_u64()] = utf16_text(file[font.start..std.num.min(font.end, font.start + 64)])
+    }
+    Fonts { names }
+}
+
+fn bullets_of(file: [u8], document: Record) -> std.BTreeMap<u16, Record> {
+    let out: std.BTreeMap<u16, Record> = std.BTreeMap.new()
+    let .Some(info) = document.child(file, INFO_LIST) else { return out }
+    let .Some(tag) = extension(file, info, "___PPT9") else { return out }
+    let .Some(list) = tag.child(file, 2040) else { return out }
+    for item in list.named(file, 2041) { if record_at(file, item.start + 2, item.end) is .Some(own) { out.insert(item.instance, own) } }
+    out
+}
+
+fn book_of(move source: Source, document: Record, today: str) -> Book {
+    let file = source.file.view_of()
+    let environment = document.child(file, ENVIRONMENT)
+    let fonts = if environment is .Some(own) { fonts_of(file, own) } else { Fonts {} }
+    let defaults = Props.new()
+    let pictures: Vec<Option<Record>> = []
+    if document.child(file, DRAWING_GROUP) is .Some(group) {
+        if group.child(file, 0xf000) is .Some(own) { if own.child(file, OPTIONS) is .Some(table) { defaults.read(file, table) } }
+        pictures = pictures_of(file, group, whole(source.pictures, file.len()))
+    }
+    let (objects, targets): (std.BTreeMap<u32, Object>, std.BTreeMap<u32, Target>) = (std.BTreeMap.new(), std.BTreeMap.new())
+    if document.child(file, OBJECTS) is .Some(list) {
+        objects = objects_of(file, list)
+        targets = targets_of(file, list)
+    }
+    let sounds: std.BTreeMap<u32, Sound> = std.BTreeMap.new()
+    if document.child(file, SOUNDS) is .Some(list) { sounds = sounds_of(file, list) }
+    let footers = Footers {}
+    if document.child_of(file, FOOTER_LIST, 3) is .Some(own) { footers = footers_of(file, own) }
+    let (width, height) = (page_length(file, document, 0, 5760), page_length(file, document, 4, 4320))
+    let other = other_levels(file, environment)
+    let bullets = bullets_of(file, document)
+    Book { source, document, width, height, fonts, other, defaults, pictures, bullets, sounds, objects, targets, footers, today: today.clone() }
+}
+
+/// Which master a number stands for, and which of its title masters.
+@derive(Copy)
+struct MasterPlace { at: u64, title: Option<u64> }
+
+/// The masters, and which one each number stands for.
+struct AllMasters {
+    list: Vec<Master> = [],
+    numbers: std.BTreeMap<u32, MasterPlace> = std.BTreeMap.new(),
+}
+
+fn Writer.read_masters(mut w: Writer, book: Book) -> AllMasters fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let out = AllMasters {}
+    let titles: Vec<(u32, Record)> = []
+    for entry in entries(file, book.document, 1)? {
+        let .Some(record) = book.source.object(entry.place) else { continue }
+        if record.kind == MAIN_MASTER {
+            out.numbers.insert(entry.number, MasterPlace { at: out.list.len(), title: .None })
+            out.list.push(w.read_master(book, record, out.list.len() + 1))
+        } else if record.kind == SLIDE {
+            titles.push((entry.number, record))
+        }
+    }
+    for (number, record) in titles {
+        let .Some(atom) = record.child(file, SLIDE_ATOM) else { continue }
+        let .Some(main) = out.numbers.get_cloned(atom.u32(file, 12) ?? continue) else { continue }
+        if main.title.is_some() { continue }
+        let title = w.add_title(book, mut out.list[main.at], record)
+        out.numbers.insert(number, MasterPlace { at: main.at, title: .Some(title) })
+    }
+    // Without a master there is still something to stand on.
+    if out.list.len() == 0 { out.list.push(w.read_master(book, Record.empty(MAIN_MASTER), 1)) }
+    out
+}
+
+/// A slide that is written.
+struct Page {
+    number: u32,
+    part: str,
+    /// The number of its page of notes, or 0.
+    notes: u32,
+}
+
+fn convert_parts(bytes: [u8], today: str) -> ConvertedParts fails { office_files.Error } {
+    let source = Source.open(bytes.to_vec())?
+    let document = source.document()?
+    let w = Writer {}
+    let macros: Option<Vec<u8>> = .None
+    match move source.read_macros() {
+        .Damaged => w.note(.DamagedMacros)
+        .Project(project) => {
+            if vba_projects.is_signed(bytes.to_vec()) { w.note(.SignedMacros) }
+            macros = .Some(project)
+        }
+        .Nothing => {}
+    }
+    let slides = entries(source.file, document, 0)?
+    let shows = custom_shows(source.file, document)
+    let book = book_of(source, document, today)
+    book.has_macros = macros.is_some()
+    for i in 0..slides.len() { book.slides.insert(slides[i].number, slide_part(i)) }
+    for show in shows { book.shows.push(show.name.clone()) }
+    let masters = w.read_masters(book)?
+    let layouts = Layouts {}
+    for _ in masters.list { layouts.known.push(std.BTreeMap.new()) }
+    let authors: Vec<Author> = []
+    let pages = w.write_slides(book, masters, mut layouts, slides, mut authors)?
+    let has_notes = w.write_notes(book, masters.list[0], pages)?
+    for master in masters.list { w.finish_master(book, master, mut layouts)? }
+    w.authors(authors)?
+    w.write_main(book, masters.list, pages, has_notes, shows, macros)?
+    w.properties(book.source.summary)?
+    if w.budget.left == 0 { fail error(TOO_LARGE) }
+    let notes: Vec<str> = []
+    for remark in w.remarks.to_vec_cloned() { notes.push(remark.text()) }
+    ConvertedParts { parts: w.parts, notes }
+}
+
+/// The name of a slide, by its place in the show.
+fn slide_part(at: u64) -> str { "ppt/slides/slide${at + 1}.xml" }
+
+fn Writer.write_slides(
+    mut w: Writer, book: Book, masters: AllMasters, mut layouts: Layouts, slides: Vec<Entry>, mut authors: Vec<Author>,
+) -> Vec<Page> fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let newer = newer_outline(file, book.document)
+    let first = first_number(file, book.document)
+    let pages: Vec<Page> = []
+    for i in 0..slides.len() {
+        let entry = slides[i].clone()
+        for at in 0..entry.outline.len() { entry.outline[at].newer = newer.get_cloned((entry.number, at)) }
+        let record = book.source.object_of(entry.place, SLIDE)
+        let own = NewSlide { part: slide_part(i), record, outline: entry.outline, number: i + first }
+        let notes = w.write_slide(book, masters, mut layouts, own)?
+        if record is .Some(slide) { w.comments(book, slide, i + 1, mut authors)? }
+        pages.push(Page { number: entry.number, part: slide_part(i), notes })
+        if w.budget.left == 0 { fail error(TOO_LARGE) }
+    }
+    pages
+}
+
+/// A slide to write.
+struct NewSlide {
+    part: str,
+    /// None when the file has lost it.
+    record: Option<Record>,
+    outline: Vec<Body>,
+    /// The number that people see.
+    number: u64,
+}
+
+/// Writes one slide, and gives the number of its page of notes.
+fn Writer.write_slide(mut w: Writer, book: Book, masters: AllMasters, mut layouts: Layouts, own: NewSlide) -> u32 fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let slide = own.record ?? Record.empty(SLIDE)
+    let (arrangement, main, notes): (u32, u32, u32) = (0, 0, 0)
+    if slide.child(file, SLIDE_ATOM) is .Some(atom) {
+        arrangement = atom.u32(file, 0) ?? 0
+        main = atom.u32(file, 12) ?? 0
+        notes = atom.u32(file, 16) ?? 0
+    }
+    let place = masters.numbers.get_cloned(main) ?? MasterPlace { at: 0, title: .None }
+    let master: view Master = masters.list[place.at]
+    let look: MasterLook = if place.title is .Some(title) { .Title(title) } else { .Arrangement(arrangement) }
+    let at = w.layout(book, master, mut layouts, look)?
+    let layout: view Layout = layouts.all[at]
+    let takes = follows_of(file, slide)
+
+    let drawing = Drawing.of_slide(file, slide, mut w.budget)
+    let on = if slide.child(file, FOOTER_LIST) is .Some(footers) { footers_of(file, footers) } else { book.footers.clone() }
+    on.text.number = .Some(own.number)
+    let s = Sheet {
+        book, part: own.part.clone(), role: .Slide, drawing, masters: master.masters(book, look), styles: master.styles_of(look), slots: layout.slots,
+        outline: own.outline, fields: on.text,
+    }
+    w.start(drawing)
+    let shapes = w.tree(s)
+    shapes.push(w.loose_text(s))
+    if takes.objects && !(layout.is_title && omits_title_footers(book)) { shapes.push(w.footer_shapes(s, master.drawing_of(look), on)) }
+    let background = if takes.background { "" } else { w.background(s) }
+    let usual = master.colors_of(look)
+    let colors = if takes.colors { usual } else { colors_of(file, slide) ?? usual }
+    let map = w.color_override(own.part, colors, master.colors)?
+    let settings = w.slide_settings(s, slide)
+    let attrs = text_if(!takes.objects, " showMasterSp=\"0\"")
+    if settings.is_hidden { attrs.push(" show=\"0\"") }
+    let source = "<p:sld ${slide_files.XMLNS}$attrs><p:cSld>$background<p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld>$map${settings.xml}</p:sld>"
+    w.parts.add(own.part, "$PRESENTATION.slide+xml", source)?
+    let _ = w.parts.relate(own.part, "slideLayout", layout.part)
+    notes
+}
+
+/// The page of notes of each slide that has one.
+fn notes_of(book: Book, pages: Vec<Page>) -> Vec<Option<Record>> fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let by_number: std.BTreeMap<u32, Record> = std.BTreeMap.new()
+    for entry in entries(file, book.document, 2)? { if book.source.object_of(entry.place, NOTES) is .Some(record) { by_number.insert(entry.number, record) } }
+    // Some writers only say it the other way around.
+    let by_slide: std.BTreeMap<u32, Record> = std.BTreeMap.new()
+    by_number.for_each { _, record =>
+        if record.child(file, NOTES_ATOM) is .Some(atom) {
+            if atom.u32(file, 0) is .Some(slide) { if !by_slide.contains(slide) { by_slide.insert(slide, record) } }
+        }
+    }
+    let out: Vec<Option<Record>> = []
+    for page in pages { out.push(if by_number.contains(page.notes) { by_number.get_cloned(page.notes) } else { by_slide.get_cloned(page.number) }) }
+    out
+}
+
+/// Writes the pages of notes and their master. Says whether there are any.
+fn Writer.write_notes(mut w: Writer, book: Book, first: Master, pages: Vec<Page>) -> bool fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let records = notes_of(book, pages)?
+    let count: u64 = 0
+    for record in records { if record.is_some() { count += 1 } }
+    if count == 0 { return false }
+    let master = Record.empty(NOTES)
+    if book.document.child(file, DOCUMENT_ATOM) is .Some(atom) { master = book.source.object_of(atom.u32(file, 24) ?? 0, NOTES) ?? master }
+    let above = Drawing.of_slide(file, master, mut w.budget)
+    let on = if book.document.child_of(file, FOOTER_LIST, 4) is .Some(own) { footers_of(file, own) } else { Footers {} }
+    let shapes = w.notes_shapes(book, first, NotesPage { part: NOTES_MASTER, role: .NotesMaster, drawing: above, above, fields: on.text })
+    let style = w.levels(book, "", first.styles.of(NOTES_TEXT), empty_levels(), ThemeFont {})
+    w.parts.add(NOTES_MASTER, "$PRESENTATION.notesMaster+xml", notes_master_source(shapes, style))?
+    let colors = colors_of(file, master) ?? first.colors
+    w.parts.add(NOTES_THEME, slide_files.THEME_TYPE, theme_source(book, colors, .Some(0), .Some(0)))?
+    let _ = w.parts.relate(NOTES_MASTER, "theme", NOTES_THEME)
+    count = 0
+    for i in 0..pages.len() {
+        let .Some(record) = records[i] else { continue }
+        count += 1
+        let part = "ppt/notesSlides/notesSlide$count.xml"
+        let drawing = Drawing.of_slide(file, record, mut w.budget)
+        let inner = w.notes_shapes(book, first, NotesPage { part: part.clone(), role: .Notes, drawing, above, fields: on.text })
+        let source = "<p:notes ${slide_files.XMLNS}><p:cSld><p:spTree>${slide_files.TREE_HEAD}$inner</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"
+        w.parts.add(part, "$PRESENTATION.notesSlide+xml", source)?
+        let _ = w.parts.relate(part, "notesMaster", NOTES_MASTER)
+        let _ = w.parts.relate(part, "slide", pages[i].part)
+        let _ = w.parts.relate(pages[i].part, "notesSlide", part)
+    }
+    true
+}
+
+/// A page of notes or their master. `above` is what its shapes follow.
+struct NotesPage { part: str, role: Role, drawing: view Drawing, above: view Drawing, fields: view FieldText }
+
+fn Writer.notes_shapes(mut w: Writer, book: Book, first: Master, page: NotesPage) -> str {
+    let (no_slots, no_texts): (Vec<Slot>, Vec<Body>) = ([], [])
+    let masters = Masters { file: book.source.file, drawings: [page.above], defaults: book.defaults }
+    let s = Sheet {
+        book, part: page.part.clone(), role: page.role, drawing: page.drawing, masters, styles: first.styles, slots: no_slots, outline: no_texts,
+        fields: page.fields,
+    }
+    w.start(page.drawing)
+    w.tree(s)
+}
+
+fn Writer.write_main(
+    mut w: Writer, book: Book, masters: Vec<Master>, pages: Vec<Page>, has_notes: bool, shows: Vec<CustomShow>, move macros: Option<Vec<u8>>,
+) fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let document = book.document
+    let first = first_number(file, document)
+    let attrs = text_if(first != 1, " firstSlideNum=\"$first\"")
+    if omits_title_footers(book) { attrs.push(" showSpecialPlsOnTitleSld=\"0\"") }
+    if setting_of(file, document, 38) == 1 { attrs.push(" rtl=\"1\"") }
+    let out = "<p:presentation ${slide_files.XMLNS}$attrs saveSubsetFonts=\"1\"><p:sldMasterIdLst>"
+    for master in masters {
+        let link = w.parts.relate(MAIN, "slideMaster", master.part)
+        out.push("<p:sldMasterId id=\"${w.fresh_master_id()}\" r:id=\"$link\"/>")
+    }
+    out.push("</p:sldMasterIdLst>")
+    if has_notes {
+        let link = w.parts.relate(MAIN, "notesMaster", NOTES_MASTER)
+        out.push("<p:notesMasterIdLst><p:notesMasterId r:id=\"$link\"/></p:notesMasterIdLst>")
+    }
+    out.push("<p:sldIdLst>")
+    // Slides keep their numbers where a .pptx allows them.
+    let taken: std.BTreeSet<u32> = std.BTreeSet.new()
+    let links: std.BTreeMap<u32, str> = std.BTreeMap.new()
+    let spare: u32 = 1000000000
+    for page in pages {
+        let link = w.parts.relate(MAIN, "slide", page.part)
+        let id = page.number
+        while id < 256 || id >= 0x80000000 || !taken.insert(id) {
+            spare += 1
+            id = spare
+        }
+        out.push("<p:sldId id=\"$id\" r:id=\"$link\"/>")
+        links.insert(page.number, link)
+    }
+    let (width, height) = (emu(page_length(file, document, 8, 4320)), emu(page_length(file, document, 12, 5760)))
+    out.push("</p:sldIdLst><p:sldSz cx=\"${emu(book.width)}\" cy=\"${emu(book.height)}\"/><p:notesSz cx=\"$width\" cy=\"$height\"/>")
+    out.push(custom_shows_xml(shows, links))
+    out.push("<p:defaultTextStyle>${w.levels(book, "", book.other, empty_levels(), ThemeFont {})}</p:defaultTextStyle></p:presentation>")
+    let kind = "$PRESENTATION.presentation.main+xml"
+    if move macros is .Some(project) {
+        w.parts.add_bytes(slide_files.MACROS_PART, slide_files.MACROS_TYPE, project)?
+        let _ = w.parts.relate(MAIN, slide_files.MACROS_LINK, slide_files.MACROS_PART)
+        kind = MACRO_PRESENTATION
+    }
+    w.parts.add(MAIN, kind, out)?
+    let _ = w.parts.relate(MAIN, "theme", "ppt/theme/theme1.xml")
+    let _ = w.parts.relate("", "officeDocument", MAIN)
+    w.show_settings(book, MAIN)?
+}

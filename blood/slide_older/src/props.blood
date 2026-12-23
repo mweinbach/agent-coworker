@@ -1,0 +1,183 @@
+namespace slide_older
+
+// Property numbers from the format of the drawings, [MS-ODRAW].
+pub const ROTATION: u16 = 0x04
+pub const TEXT_LEFT: u16 = 0x81
+pub const TEXT_TOP: u16 = 0x82
+pub const TEXT_RIGHT: u16 = 0x83
+pub const TEXT_BOTTOM: u16 = 0x84
+pub const WRAP: u16 = 0x85
+pub const ANCHOR: u16 = 0x87
+pub const TEXT_FLOW: u16 = 0x88
+pub const FONT_ROTATION: u16 = 0x89
+pub const TEXT_FLAGS: u16 = 0xbf
+pub const ART_TEXT: u16 = 0xc0
+pub const ART_ALIGN: u16 = 0xc2
+pub const ART_FONT: u16 = 0xc5
+pub const ART_FLAGS: u16 = 0xff
+pub const CROP_TOP: u16 = 0x100
+pub const CROP_BOTTOM: u16 = 0x101
+pub const CROP_LEFT: u16 = 0x102
+pub const CROP_RIGHT: u16 = 0x103
+pub const PICTURE: u16 = 0x104
+pub const CLEAR_COLOR: u16 = 0x107
+pub const CONTRAST: u16 = 0x108
+pub const BRIGHTNESS: u16 = 0x109
+pub const PICTURE_FLAGS: u16 = 0x13f
+pub const PATH_LEFT: u16 = 0x140
+pub const PATH_KIND: u16 = 0x144
+pub const VERTICES: u16 = 0x145
+pub const SEGMENTS: u16 = 0x146
+pub const ADJUST: u16 = 0x147
+pub const GUIDES: u16 = 0x156
+pub const FILL_KIND: u16 = 0x180
+pub const FILL_COLOR: u16 = 0x181
+pub const FILL_OPACITY: u16 = 0x182
+pub const FILL_BACK: u16 = 0x183
+pub const FILL_BACK_OPACITY: u16 = 0x184
+pub const FILL_PICTURE: u16 = 0x186
+pub const FILL_ANGLE: u16 = 0x18b
+pub const FILL_FOCUS: u16 = 0x18c
+pub const FILL_TO_LEFT: u16 = 0x18d
+pub const FILL_TO_TOP: u16 = 0x18e
+pub const FILL_TO_RIGHT: u16 = 0x18f
+pub const FILL_TO_BOTTOM: u16 = 0x190
+pub const FILL_COLORS: u16 = 0x197
+pub const FILL_FLAGS: u16 = 0x1bf
+pub const LINE_COLOR: u16 = 0x1c0
+pub const LINE_OPACITY: u16 = 0x1c1
+pub const LINE_WIDTH: u16 = 0x1cb
+pub const LINE_STYLE: u16 = 0x1cd
+pub const LINE_DASH: u16 = 0x1ce
+pub const LINE_START: u16 = 0x1d0
+pub const LINE_JOIN: u16 = 0x1d6
+pub const LINE_CAP: u16 = 0x1d7
+pub const LINE_FLAGS: u16 = 0x1ff
+pub const SHADOW_COLOR: u16 = 0x201
+pub const SHADOW_OPACITY: u16 = 0x204
+pub const SHADOW_X: u16 = 0x205
+pub const SHADOW_Y: u16 = 0x206
+pub const SHADOW_BLUR: u16 = 0x21c
+pub const SHADOW_FLAGS: u16 = 0x23f
+pub const MASTER_SHAPE: u16 = 0x301
+pub const NAME: u16 = 0x380
+pub const DESCRIPTION: u16 = 0x381
+pub const TABLE_FLAGS: u16 = 0x39f
+pub const SHAPE_FLAGS: u16 = 0x3bf
+
+/// A number, and the place of the longer value that some properties have.
+@derive(Copy)
+struct Value { number: u32, start: u64, end: u64 }
+
+/// The properties that one shape sets itself.
+pub struct Props { priv values: std.BTreeMap<u16, Value> = std.BTreeMap.new() }
+
+pub fn Props.new() -> Props { Props {} }
+
+/// Adds the properties of a table, which has as many as its instance says.
+pub fn Props.read(mut p: Props, file: [u8], table: Record) {
+    let count = table.instance.to_u64()
+    // Longer values follow the list, in the same order.
+    let extra = table.start + count * 6
+    for i in 0..count {
+        let .Some(head) = table.u16(file, i * 6) else { break }
+        let .Some(number) = table.u32(file, i * 6 + 2) else { break }
+        let id = head & 0x3fff
+        let value = Value { number, start: 0, end: 0 }
+        if head & 0x8000 != 0 {
+            let from = std.num.min(extra, table.end)
+            let rest = whole(from, table.end)
+            let length = number.to_u64()
+            // Some writers don't count the six bytes in front of a list.
+            if is_list(id) && length != 0 && rest.len() >= 6 {
+                let items = (rest.u16(file, 0) ?? 0).to_u64() * item_size(rest.u16(file, 4) ?? 0)
+                if length == items { length += 6 }
+            }
+            value.start = from
+            value.end = from + std.num.min(length, rest.len())
+            extra = value.end
+        }
+        p.values.insert(id, value)
+    }
+}
+
+pub fn Props.get(p: Props, id: u16) -> Option<u32> { .Some(p.values.get_cloned(id)?.number) }
+
+/// The longer value of a property as a record to read from. None when it has none.
+pub fn Props.data(p: Props, id: u16) -> Option<Record> {
+    let value = p.values.get_cloned(id)?
+    if value.end > value.start { .Some(whole(value.start, value.end)) } else { .None }
+}
+
+/// Whether one of the properties from `first` to `last` is set.
+pub fn Props.has_any(p: Props, first: u16, last: u16) -> bool {
+    let found = false
+    p.values.for_each_range(.Included(first), .Included(last)) { _, _ => found = true }
+    found
+}
+
+/// A text that isn't empty.
+pub fn Props.text(p: Props, file: [u8], id: u16) -> Option<str> {
+    let text = p.data(id)?.text(file)
+    if text == "" { .None } else { .Some(text) }
+}
+
+fn is_list(id: u16) -> bool {
+    id == 0x145 || id == 0x146 || (id >= 0x151 && id <= 0x157) || id == 0x197 || id == 0x1cf || id == 0x3a0
+}
+
+fn item_size(stored: u16) -> u64 { if stored == 0xfff0 { 4 } else { stored.to_u64() } }
+
+/// The items of a property that is a list, each `size` bytes long.
+@derive(Copy)
+struct Items { start: u64, size: u64, count: u64 }
+
+fn Items.of(file: [u8], data: Record) -> Items {
+    let size = std.num.max(item_size(data.u16(file, 4) ?? 0), 1)
+    let room = if data.len() > 6 { data.len() - 6 } else { 0 }
+    Items { start: data.start + 6, size, count: std.num.min((data.u16(file, 0) ?? 0).to_u64(), room / size) }
+}
+
+fn Items.item(items: Items, i: u64) -> Record { whole(items.start + i * items.size, items.start + (i + 1) * items.size) }
+
+/// The properties of a shape, then those of the shape of a master that it follows, then the file's defaults.
+pub struct Look {
+    pub file: [u8],
+    /// The first are the shape's own, and the last are the file's defaults.
+    pub layers: Vec<view Props>,
+    /// The colors that a workbook names by number, where a presentation has its color scheme.
+    pub palette: Vec<[u8; 3]> = [],
+}
+
+pub fn Look.own(look: Look) -> view Props { look.layers[0] }
+
+pub fn Look.get(look: Look, id: u16) -> Option<u32> {
+    for i in 0..look.layers.len() { if look.layers[i].get(id) is .Some(value) { return .Some(value) } }
+    .None
+}
+
+pub fn Look.int(look: Look, id: u16) -> Option<i32> { .Some(look.get(id)?.cast_signed()) }
+
+pub fn Look.data(look: Look, id: u16) -> Option<Record> {
+    for i in 0..look.layers.len() { if look.layers[i].data(id) is .Some(value) { return .Some(value) } }
+    .None
+}
+
+/// A yes or no value. The upper half of a group says which of its bits are set.
+pub fn Look.flag(look: Look, group: u16, bit: u32) -> Option<bool> { look.flag_in(look.layers.len(), group, bit) }
+
+/// The same without the file's defaults: pictures have other defaults than shapes.
+pub fn Look.flag_of_picture(look: Look, group: u16, bit: u32) -> Option<bool> { look.flag_in(look.layers.len() - 1, group, bit) }
+
+fn Look.flag_in(look: Look, layers: u64, group: u16, bit: u32) -> Option<bool> {
+    for i in 0..layers {
+        let .Some(value) = look.layers[i].get(group) else { continue }
+        if (value >> (bit + 16)) & 1 != 0 { return .Some((value >> bit) & 1 != 0) }
+    }
+    .None
+}
+
+/// A 16.16 number.
+fn fixed(value: u32) -> f64 { value.cast_signed().to_f64() / 65536.0 }
+
+fn fixed_or_zero(value: Option<u32>) -> f64 { if value is .Some(v) { fixed(v) } else { 0.0 } }

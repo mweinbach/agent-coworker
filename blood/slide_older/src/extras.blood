@@ -1,0 +1,166 @@
+namespace slide_older
+
+const COMMENT: u16 = 0x2ee0
+const COMMENT_ATOM: u16 = 0x2ee1
+
+/// Someone who wrote comments, and how many.
+struct Author { name: str, initials: str, count: u64 = 0 }
+
+/// The place of an author in the list, who has one more comment now.
+fn author_number(mut all: Vec<Author>, name: str, initials: str) -> u64 {
+    let at: u64 = 0
+    while at < all.len() && all[at].name != name { at += 1 }
+    if at == all.len() { all.push(Author { name: name.clone(), initials: initials.clone() }) }
+    all[at].count += 1
+    at
+}
+
+fn Writer.authors(mut w: Writer, all: Vec<Author>) fails { office_files.Error } {
+    if all.len() == 0 { return }
+    let out = "<p:cmAuthorLst ${slide_files.XMLNS}>"
+    for i in 0..all.len() {
+        out.push("<p:cmAuthor id=\"$i\" name=\"${escaped(all[i].name)}\" initials=\"${escaped(all[i].initials)}\" lastIdx=\"${all[i].count}\" clrIdx=\"$i\"/>")
+    }
+    out.push("</p:cmAuthorLst>")
+    let part = "ppt/commentAuthors.xml"
+    w.parts.add(part, "$PRESENTATION.commentAuthors+xml", out)?
+    let _ = w.parts.relate("ppt/presentation.xml", "commentAuthors", part)
+}
+
+/// Writes the comments on a slide, whose number starts at 1.
+fn Writer.comments(mut w: Writer, book: Book, slide: Record, number: u64, mut authors: Vec<Author>) fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let .Some(tag) = extension(file, slide, "___PPT10") else { return }
+    let list = ""
+    for comment in tag.named(file, COMMENT) {
+        let .Some(atom) = comment.child(file, COMMENT_ATOM) else { continue }
+        if !w.budget.spend(1) { break }
+        let author = author_number(mut authors, comment.string(file, 0) ?? "", comment.string(file, 2) ?? "")
+        let time = if comment_time(file, atom) is .Some(t) { " dt=\"$t\"" } else { "" }
+        let place = "x=\"${atom.i32(file, 20) ?? 0}\" y=\"${atom.i32(file, 24) ?? 0}\""
+        list.push("<p:cm authorId=\"$author\"$time idx=\"${authors[author].count}\"><p:pos $place/><p:text>${escaped(comment.string(file, 1) ?? "")}</p:text></p:cm>")
+    }
+    if list == "" { return }
+    let name = "ppt/comments/comment$number.xml"
+    w.parts.add(name, "$PRESENTATION.comments+xml", "<p:cmLst ${slide_files.XMLNS}>$list</p:cmLst>")?
+    let _ = w.parts.relate("ppt/slides/slide$number.xml", "comments", name)
+}
+
+fn padded(number: u64, width: u64) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, number, width, std.text.Char(0x30))
+    out
+}
+
+fn year_text(year: u64) -> str { if year > 9999 { "+$year" } else { padded(year, 4) } }
+
+fn days_of_month(year: u64, month: u64) -> u64 {
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    match month { 2 => if is_leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 }
+}
+
+/// When a comment was written. None when there's no such time.
+fn comment_time(file: [u8], atom: Record) -> Option<str> {
+    let fields: Vec<u64> = []
+    // The third one is the day of the week.
+    for i in 0..8 { fields.push(atom.u16(file, 4 + i * 2)?.to_u64()) }
+    let (year, month, day) = (fields[0], fields[1], fields[3])
+    let (hour, minute, second, part) = (fields[4], fields[5], fields[6], fields[7])
+    if month < 1 || month > 12 || day < 1 || day > days_of_month(year, month) { return .None }
+    if hour > 23 || minute > 59 || second > 59 || part > 999 { return .None }
+    .Some("${year_text(year)}-${padded(month, 2)}-${padded(day, 2)}T${padded(hour, 2)}:${padded(minute, 2)}:${padded(second, 2)}.${padded(part, 3)}")
+}
+
+/// Seconds since the start of 1601 as a date and a time.
+fn time_since_1601(seconds: u64) -> str {
+    let (left, year): (u64, u64) = (seconds / 86400, 1601)
+    // 400 years always have the same number of days.
+    year += left / 146097 * 400
+    left %= 146097
+    while true {
+        let days: u64 = if days_of_month(year, 2) == 29 { 366 } else { 365 }
+        if left < days { break }
+        left -= days
+        year += 1
+    }
+    let month: u64 = 1
+    while left >= days_of_month(year, month) {
+        left -= days_of_month(year, month)
+        month += 1
+    }
+    let clock = "${padded(seconds / 3600 % 24, 2)}:${padded(seconds / 60 % 60, 2)}:${padded(seconds % 60, 2)}"
+    "${year_text(year)}-${padded(month, 2)}-${padded(left + 1, 2)}T${clock}Z"
+}
+
+/// A property of a file: its number, and where its value starts.
+@derive(Copy)
+struct Property { id: u32, value: Record }
+
+fn properties_of(data: [u8]) -> Vec<Property> {
+    let out: Vec<Property> = []
+    let .Some(at) = whole(0, data.len).u32(data, 44) else { return out }
+    if at.to_u64() > data.len { return out }
+    let section = whole(at.to_u64(), data.len)
+    for i in 0..std.num.min((section.u32(data, 4) ?? 0).to_u64(), 256) {
+        let .Some(id) = section.u32(data, 8 + i * 8) else { break }
+        let .Some(place) = section.u32(data, 12 + i * 8) else { break }
+        if place.to_u64() <= section.len() { out.push(Property { id, value: whole(section.start + place.to_u64(), section.end) }) }
+    }
+    out
+}
+
+/// The text of a property. None when it is something else or its characters aren't known.
+fn property_text(data: [u8], value: Record, page: u16) -> Option<str> {
+    let length = value.u32(data, 4)?.to_u64()
+    let kind = value.u32(data, 0)?
+    if kind != 30 && kind != 31 { return .None }
+    let size = if kind == 31 { length * 2 } else { length }
+    if value.len() < 8 || value.len() - 8 < size { return .None }
+    let bytes = data[value.start + 8..value.start + 8 + size]
+    if kind == 31 || page == 1200 { return .Some(utf16_text(bytes)) }
+    let end: u64 = 0
+    while end < size && bytes[end] != 0 { end += 1 }
+    decoded(bytes[0..end], page)
+}
+
+fn property_name(id: u32) -> str {
+    match id { 2 => "dc:title", 3 => "dc:subject", 4 => "dc:creator", 5 => "cp:keywords", 6 => "dc:description", 8 => "cp:lastModifiedBy", _ => "" }
+}
+
+/// Writes the title, the author and other properties of the file.
+fn Writer.properties(mut w: Writer, data: [u8]) fails { office_files.Error } {
+    let out = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+    let all = properties_of(data)
+    let page: u16 = 1252
+    for one in all {
+        if one.id == 1 {
+            page = one.value.u16(data, 4) ?? 1252
+            break
+        }
+    }
+    for one in all {
+        let name = property_name(one.id)
+        if name != "" {
+            let text = property_text(data, one.value, page) ?? ""
+            if text != "" { out.push("<$name>${escaped(text)}</$name>") }
+        } else if (one.id == 12 || one.id == 13) && one.value.u32(data, 0) == .Some(64) {
+            let .Some(low) = one.value.u32(data, 4) else { continue }
+            let .Some(high) = one.value.u32(data, 8) else { continue }
+            // Tenths of a microsecond
+            let ticks = (high.to_u64() << 32) | low.to_u64()
+            let time = if one.id == 12 { "created" } else { "modified" }
+            if ticks != 0 { out.push("<dcterms:$time xsi:type=\"dcterms:W3CDTF\">${time_since_1601(ticks / 10000000)}</dcterms:$time>") }
+        }
+    }
+    out.push("</cp:coreProperties>")
+    let part = "docProps/core.xml"
+    w.parts.add(part, "application/vnd.openxmlformats-package.core-properties+xml", out)?
+    let _ = w.parts.relate("", "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", part)
+}
+
+/// Text in the code page of the file. None when that page isn't known and the text isn't ASCII either.
+fn decoded(bytes: [u8], page: u16) -> Option<str> {
+    if code_pages.Encoding.of_page(page) is .Some(encoding) { return .Some(code_pages.decode(bytes, encoding)) }
+    for byte in bytes { if byte >= 0x80 { return .None } }
+    .Some(std.text.from_utf8_lossy(bytes))
+}

@@ -1,0 +1,185 @@
+namespace slide_older
+
+const MAX_SIDE: u64 = 200
+const MAX_CELLS: u64 = 10000
+/// Edges this close together, in 576ths of an inch, are the same edge.
+const NEAR: i32 = 3
+
+/// A cell with the places of the grid that it covers.
+struct Cell { row: u64, column: u64, rows: u64, columns: u64, body: str, properties: str, fill: str }
+
+/// A part of a table: a box or a line, as a place in the shapes of the drawing.
+@derive(Copy)
+struct TablePart { shape: u64, area: Area }
+
+/// Each place where a box begins or ends, once.
+fn edges_of(move all: Vec<i32>) -> Vec<i32> {
+    all.sort()
+    let out: Vec<i32> = []
+    for value in all { if out.len() == 0 || value - out[out.len() - 1] > NEAR { out.push(value) } }
+    out
+}
+
+fn index_of(edges: Vec<i32>, value: i32) -> Option<u64> {
+    for i in 0..edges.len() { if edges[i] - value <= NEAR && value - edges[i] <= NEAR { return .Some(i) } }
+    .None
+}
+
+/// The table as one element, or nothing when its boxes don't form a grid. Old files store a table as a group of boxes and
+/// lines.
+fn Writer.table(mut w: Writer, s: Sheet, group: Shape, members: Vec<Item>) -> Option<str> {
+    let xml = w.grid(s, group, members)
+    if xml.is_none() { w.note(.LostTables) }
+    xml
+}
+
+/// The lines between columns and between rows of a grid.
+struct Grid { xs: Vec<i32>, ys: Vec<i32> }
+
+fn Grid.columns(g: Grid) -> u64 { g.xs.len() - 1 }
+
+fn Grid.rows(g: Grid) -> u64 { g.ys.len() - 1 }
+
+/// The grid that boxes form. None when it is empty or too large.
+fn grid_of(boxes: Vec<TablePart>) -> Option<Grid> {
+    let (across, down): (Vec<i32>, Vec<i32>) = ([], [])
+    for one in boxes {
+        across.push(one.area.left)
+        across.push(one.area.right)
+        down.push(one.area.top)
+        down.push(one.area.bottom)
+    }
+    let grid = Grid { xs: edges_of(across), ys: edges_of(down) }
+    if grid.xs.len() < 2 || grid.ys.len() < 2 || grid.columns() > MAX_SIDE || grid.rows() > MAX_SIDE { return .None }
+    if grid.columns() * grid.rows() > MAX_CELLS { .None } else { .Some(grid) }
+}
+
+fn Writer.grid(mut w: Writer, s: Sheet, group: Shape, members: Vec<Item>) -> Option<str> {
+    let area = group.area()?
+    let space = group.space?
+    if group.rotation() != 0.0 || space.width() <= 0 || space.height() <= 0 { return .None }
+    let (boxes, lines): (Vec<TablePart>, Vec<TablePart>) = ([], [])
+    for member in members {
+        if member.members.is_some() { return .None }
+        let shape: view Shape = s.drawing.shapes[member.shape]
+        let part = TablePart { shape: member.shape, area: shape.area()? }
+        if shape.kind == 20 { lines.push(part) } else { boxes.push(part) }
+    }
+    let grid = grid_of(boxes)?
+    let columns = grid.columns()
+
+    // Which box covers each place of the grid.
+    let owners: Vec<Option<u64>> = []
+    for _ in 0..columns * grid.rows() { owners.push(.None) }
+    let cells: Vec<Cell> = []
+    for one in boxes {
+        let (left, right) = (index_of(grid.xs, one.area.left)?, index_of(grid.xs, one.area.right)?)
+        let (top, bottom) = (index_of(grid.ys, one.area.top)?, index_of(grid.ys, one.area.bottom)?)
+        if left >= right || top >= bottom { return .None }
+        for row in top..bottom {
+            for column in left..right {
+                if owners[row * columns + column].is_some() { return .None }
+                owners[row * columns + column] = .Some(cells.len())
+            }
+        }
+        let cell = w.cell(s, s.drawing.shapes[one.shape])
+        cell.row = top
+        cell.column = left
+        cell.rows = bottom - top
+        cell.columns = right - left
+        cells.push(cell)
+    }
+
+    let borders = borders_of(s, lines, grid)
+    let role = if w.place_of(s, group) is .Some(place) { place.to_xml() } else { "" }
+    let name = w.name_of(s, group, "Table")
+    let out = "<p:graphicFrame><p:nvGraphicFramePr>$name<p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr>$role</p:nvPr></p:nvGraphicFramePr><p:xfrm>${offsets(area)}</p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr/><a:tblGrid>"
+    for i in 0..columns { out.push("<a:gridCol w=\"${piece_of(area.width(), grid.xs[i + 1] - grid.xs[i], space.width())}\"/>") }
+    out.push("</a:tblGrid>")
+    for row in 0..grid.rows() {
+        out.push("<a:tr h=\"${piece_of(area.height(), grid.ys[row + 1] - grid.ys[row], space.height())}\">")
+        for column in 0..columns {
+            if owners[row * columns + column] is .Some(owner) {
+                push_cell(mut out, cells[owner], GridPlace { row, column }, borders)
+            } else {
+                out.push("<a:tc>$EMPTY_TEXT<a:tcPr/></a:tc>")
+            }
+        }
+        out.push("</a:tr>")
+    }
+    out.push("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
+    .Some(out)
+}
+
+fn piece_of(total: i32, part: i32, of: i32) -> i64 { part.to_i64() * emu(total) / of.to_i64() }
+
+/// The margins of a cell with what they usually are.
+const CELL_MARGINS: [(str, u16, i32); 4] = [("marL", 0x81, 91440), ("marR", 0x83, 91440), ("marT", 0x82, 45720), ("marB", 0x84, 45720)]
+
+fn Writer.cell(mut w: Writer, s: Sheet, shape: Shape) -> Cell {
+    let look = s.masters.look(shape)
+    let body = "<a:lstStyle/><a:p/>"
+    if w.body_of(s, shape) is .Some(own) { body = w.text(s, own, s.styles.of(OTHER), .Usual) }
+    let properties = ""
+    for (name, id, usual) in CELL_MARGINS {
+        let value = i32_clamped(look.int(id) ?? usual, 0, 9144000)
+        if value != usual { properties.push(" $name=\"$value\"") }
+    }
+    let anchor = anchor_of(look.get(ANCHOR) ?? 0)
+    if anchor != "t" { properties.push(" anchor=\"$anchor\"") }
+    let fill = w.fill(s.book, s.part, look, shape.kind) ?? "<a:noFill/>"
+    Cell { row: 0, column: 0, rows: 0, columns: 0, body, properties, fill }
+}
+
+@derive(Copy)
+struct GridPlace { row: u64, column: u64 }
+
+/// Lines by where they are: before a column within a row, or above a row within a column.
+struct Borders { upright: std.BTreeMap<u64, str> = std.BTreeMap.new(), level: std.BTreeMap<u64, str> = std.BTreeMap.new() }
+
+/// A place in a grid as one number.
+fn place_key(row: u64, column: u64) -> u64 { row * 1000 + column }
+
+fn borders_of(s: Sheet, lines: Vec<TablePart>, grid: Grid) -> Borders {
+    let out = Borders {}
+    for line in lines {
+        let shape: view Shape = s.drawing.shapes[line.shape]
+        let xml = line_of(s.masters.look(shape), shape.kind)
+        let area = line.area
+        let (left, top) = (index_of(grid.xs, area.left), index_of(grid.ys, area.top))
+        let (right, bottom) = (index_of(grid.xs, area.right), index_of(grid.ys, area.bottom))
+        // How many places of the grid the line runs along
+        if area.width() <= NEAR && left.is_some() && top.is_some() && bottom.is_some() {
+            for row in (top ?? 0)..(bottom ?? 0) { out.upright.insert(place_key(row, left ?? 0), xml.clone()) }
+        } else if area.height() <= NEAR && top.is_some() && left.is_some() && right.is_some() {
+            for column in (left ?? 0)..(right ?? 0) { out.level.insert(place_key(top ?? 0, column), xml.clone()) }
+        }
+    }
+    out
+}
+
+const EMPTY_TEXT: str = "<a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>"
+
+fn push_cell(mut out: str, cell: Cell, at: GridPlace, borders: Borders) {
+    let attrs = ""
+    if cell.columns > 1 && at.column == cell.column { attrs.push(" gridSpan=\"${cell.columns}\"") }
+    if cell.rows > 1 && at.row == cell.row { attrs.push(" rowSpan=\"${cell.rows}\"") }
+    if at.column > cell.column { attrs.push(" hMerge=\"1\"") }
+    if at.row > cell.row { attrs.push(" vMerge=\"1\"") }
+    let edges = ""
+    push_edge(mut edges, "lnL", borders.upright.get_cloned(place_key(at.row, cell.column)))
+    push_edge(mut edges, "lnR", borders.upright.get_cloned(place_key(at.row, cell.column + cell.columns)))
+    push_edge(mut edges, "lnT", borders.level.get_cloned(place_key(cell.row, at.column)))
+    push_edge(mut edges, "lnB", borders.level.get_cloned(place_key(cell.row + cell.rows, at.column)))
+    if at.row == cell.row && at.column == cell.column {
+        out.push("<a:tc$attrs><a:txBody><a:bodyPr/>${cell.body}</a:txBody><a:tcPr${cell.properties}>$edges${cell.fill}</a:tcPr></a:tc>")
+    } else {
+        out.push("<a:tc$attrs>$EMPTY_TEXT<a:tcPr>$edges${cell.fill}</a:tcPr></a:tc>")
+    }
+}
+
+/// A line with the name that it has at an edge of a cell.
+fn push_edge(mut out: str, name: str, line: Option<str>) {
+    let .Some(xml) = line else { return }
+    if xml.starts_with("<a:ln") && xml.ends_with("</a:ln>") { out.push("<a:$name${xml[5..xml.len() - 7]}</a:$name>") }
+}

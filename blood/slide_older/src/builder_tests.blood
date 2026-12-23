@@ -1,0 +1,409 @@
+/// Writes small older files, byte for byte as [MS-PPT] and [MS-ODRAW] describe them, for the tests of this package.
+namespace slide_older
+
+fn joined(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for item in items { out.push_bytes(item) }
+    out
+}
+
+fn longs(values: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { out.push_u32_le(v) }
+    out
+}
+
+/// Numbers of 16 bits. One below zero is given as such.
+fn shorts(values: Vec<i64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in values { out.push_u16_le((if v < 0 { v + 65536 } else { v }).to_u16()) }
+    out
+}
+
+fn wide(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in text.chars() {
+        if c < 0x10000 {
+            out.push_u16_le(c.to_u16())
+        } else {
+            out.push_u16_le((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push_u16_le((0xdc00 + ((c - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    out
+}
+
+@derive(Copy)
+struct Head { version: u32 = 0, instance: u32 = 0, kind: u16 }
+
+fn written(head: Head, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u16_le((head.instance << 4 | head.version).to_u16())
+    out.push_u16_le(head.kind)
+    out.push_u32_le(data.len.to_u32())
+    out.push_bytes(data)
+    out
+}
+
+fn atom(kind: u16, data: [u8]) -> Vec<u8> { written(Head { kind }, data) }
+
+fn atom_of(kind: u16, instance: u32, data: [u8]) -> Vec<u8> { written(Head { instance, kind }, data) }
+
+fn listed(kind: u16, items: Vec<Vec<u8>>) -> Vec<u8> { written(Head { version: 15, kind }, joined(items)) }
+
+fn listed_of(kind: u16, instance: u32, items: Vec<Vec<u8>>) -> Vec<u8> { written(Head { version: 15, instance, kind }, joined(items)) }
+
+fn text_atom(instance: u32, text: str) -> Vec<u8> { atom_of(4026, instance, wide(text)) }
+
+/// Settings under a name of their own, such as `___PPT9`.
+fn settings_under(name: str, items: Vec<Vec<u8>>) -> Vec<u8> { listed(5000, [listed(5002, [text_atom(0, name), atom(5003, joined(items))])]) }
+
+/// A text with its kind, and its style records after it.
+fn said(kind: u32, words: str, style: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [atom(3999, longs([kind])), atom(4000, wide(words))]
+    if !style.is_empty() { out.push(atom(4001, style)) }
+    out
+}
+
+@derive(Copy)
+struct Prop { id: u32, value: u32 }
+
+fn prop(id: u32, value: u32) -> Prop { Prop { id, value } }
+
+struct PropList { id: u32, data: Vec<u8> }
+
+/// A shape, with its area as left, top, right and bottom in 576ths of an inch.
+struct NewShape {
+    kind: u32,
+    id: u32,
+    area: [i64; 4],
+    flags: u32 = 0xa00,
+    props: Vec<Prop> = [],
+    lists: Vec<PropList> = [],
+    client: Vec<Vec<u8>> = [],
+    text: Vec<Vec<u8>> = [],
+    is_member: bool = false,
+}
+
+fn box_of(kind: u32, id: u32, area: [i64; 4]) -> NewShape { NewShape { kind, id, area } }
+
+fn NewShape.with(move s: NewShape, props: Vec<Prop>) -> NewShape {
+    for own in props { s.props.push(own) }
+    s
+}
+
+fn NewShape.flagged(move s: NewShape, flags: u32) -> NewShape {
+    s.flags = s.flags | flags
+    s
+}
+
+fn NewShape.says(move s: NewShape, move text: Vec<Vec<u8>>) -> NewShape {
+    s.text = text
+    s
+}
+
+fn NewShape.holds(move s: NewShape, move client: Vec<u8>) -> NewShape {
+    s.client.push(client)
+    s
+}
+
+fn NewShape.holds_all(move s: NewShape, client: Vec<Vec<u8>>) -> NewShape {
+    for own in client { s.client.push(own.clone()) }
+    s
+}
+
+/// Makes the shape a placeholder of a kind, at a position on the slide.
+fn NewShape.placed(move s: NewShape, position: u32, kind: u8) -> NewShape {
+    let data = longs([position])
+    data.push_bytes([kind, 0, 0, 0])
+    s.client.push(atom(3011, data))
+    s
+}
+
+fn NewShape.options(s: NewShape) -> Vec<u8> {
+    let all = [p for p in s.props]
+    for own in s.lists { all.push(prop(own.id | 0x8000, own.data.len().to_u32())) }
+    all.sort_by { a, b => (a.id & 0x3fff).cmp(b.id & 0x3fff) }
+    let out: Vec<u8> = []
+    for own in all {
+        out.push_u16_le(own.id.to_u16())
+        out.push_u32_le(own.value)
+    }
+    for own in all {
+        for l in s.lists { if l.id | 0x8000 == own.id { out.push_bytes(l.data) } }
+    }
+    written(Head { version: 3, instance: all.len().to_u32(), kind: 0xf00b }, out)
+}
+
+fn unsigned(area: [i64; 4]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in area { out.push_u32_le((if v < 0 { v + 4294967296 } else { v }).to_u32()) }
+    out
+}
+
+fn NewShape.write(s: NewShape) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = [written(Head { version: 2, instance: s.kind, kind: 0xf00a }, longs([s.id, s.flags]))]
+    if !s.props.is_empty() || !s.lists.is_empty() { items.push(s.options()) }
+    items.push(if s.is_member { atom(0xf00f, unsigned(s.area)) } else { atom(0xf010, shorts([s.area[1], s.area[0], s.area[2], s.area[3]])) })
+    if !s.client.is_empty() { items.push(listed(0xf011, s.client)) }
+    if !s.text.is_empty() { items.push(listed(0xf00d, s.text)) }
+    listed(0xf004, items)
+}
+
+/// A group of shapes. Its members use the group's own area as their space.
+fn grouped(head: NewShape, members: Vec<Vec<u8>>) -> Vec<u8> {
+    let whole = head.write()
+    let first = written(Head { version: 1, kind: 0xf009 }, unsigned(head.area))
+    first.push_bytes(whole.view_of()[8..whole.len()])
+    let items: Vec<Vec<u8>> = [listed(0xf004, [first])]
+    for own in members { items.push(own.clone()) }
+    listed(0xf003, items)
+}
+
+/// A connector between two shapes, and where it holds on to each of them.
+@derive(Copy)
+struct Rule { first: u32, second: u32, link: u32, place: u32, other_place: u32 }
+
+/// The drawing of a slide: its background, shapes and connectors.
+fn drawn(background: Vec<Prop>, shapes: Vec<Vec<u8>>, rules: Vec<Rule>) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = [listed(0xf004, [written(Head { version: 1, kind: 0xf009 }, longs([0, 0, 0, 0])), written(Head { version: 2, kind: 0xf00a }, longs([0x400, 5]))])]
+    for own in shapes { items.push(own.clone()) }
+    let back = NewShape { kind: 1, id: 0x401, area: [0, 0, 0, 0], flags: 0xc00 }.with(background)
+    let parts: Vec<Vec<u8>> = [written(Head { instance: 1, kind: 0xf008 }, longs([shapes.len().to_u32() + 2, 0x4ff])), listed(0xf003, items), back.write()]
+    if !rules.is_empty() {
+        let all: Vec<Vec<u8>> = []
+        for i in 0..rules.len() {
+            let r = rules[i]
+            all.push(written(Head { version: 1, kind: 0xf012 }, longs([i.to_u32() * 2 + 2, r.first, r.second, r.link, r.place, r.other_place])))
+        }
+        parts.push(listed(0xf005, all))
+    }
+    listed(1036, [listed(0xf002, parts)])
+}
+
+fn scheme(colors: [u32; 8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in colors { out.push_bytes([(c >> 16).to_u8(), (c >> 8 & 255).to_u8(), (c & 255).to_u8(), 0]) }
+    atom_of(2032, 1, out)
+}
+
+/// The first atom of a slide or master.
+fn slide_atom(arrangement: u32, master: u32, notes: u32, flags: u16) -> Vec<u8> {
+    let data = longs([arrangement, 0, 0, master, notes])
+    data.push_u16_le(flags)
+    data.push_u16_le(0)
+    written(Head { version: 2, kind: 1007 }, data)
+}
+
+/// A slide, master or page of notes. The outline has the texts that the file keeps for it in the document.
+struct NewPage { number: u32, record: Vec<u8>, outline: Vec<Vec<u8>> = [] }
+
+struct ExtraStream { name: str, bytes: Vec<u8> }
+
+/// The parts of a file. [[NewFile.write]] puts them together.
+struct NewFile {
+    first_number: u16 = 1,
+    masters: Vec<NewPage> = [],
+    slides: Vec<NewPage> = [],
+    notes: Vec<NewPage> = [],
+    /// More children of the document.
+    extra: Vec<Vec<u8>> = [],
+    /// Objects that the document names by number, from 100.
+    objects: Vec<Vec<u8>> = [],
+    pictures: Vec<Vec<u8>> = [],
+    streams: Vec<ExtraStream> = [],
+    is_encrypted: bool = false,
+    /// The object with the macros.
+    macros: Option<Vec<u8>> = .None,
+}
+
+fn pages_of(instance: u32, pages: Vec<NewPage>, first: u32) -> Vec<u8> {
+    let items: Vec<Vec<u8>> = []
+    for i in 0..pages.len() {
+        items.push(atom(1011, longs([first + i.to_u32(), 4, pages[i].outline.len().to_u32(), pages[i].number, 0])))
+        for own in pages[i].outline { items.push(own.clone()) }
+    }
+    listed_of(4080, instance, items)
+}
+
+fn NewFile.document(f: NewFile) -> Vec<u8> {
+    let entries: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for picture in f.pictures {
+        let data: Vec<u8> = [6, 6]
+        for _ in 0..16 { data.push(0) }
+        data.push_u16_le(255)
+        data.push_bytes(longs([picture.len().to_u32(), 1, at.to_u32(), 0]))
+        entries.push(written(Head { version: 2, instance: 6, kind: 0xf007 }, data))
+        at += picture.len()
+    }
+    let store = listed_of(0xf001, entries.len().to_u32(), entries)
+    let head = longs([5760, 4320, 4320, 5760, 5, 10, 0, 0])
+    head.push_u16_le(f.first_number)
+    head.push_bytes([0, 0, 0, 0, 0, 1])
+    let fonts: Vec<Vec<u8>> = []
+    for name in ["Arial", "Georgia"] {
+        let data = wide(name)
+        while data.len() < 68 { data.push(0) }
+        fonts.push(atom_of(4023, fonts.len().to_u32(), data))
+    }
+    // One range of shape numbers for each drawing.
+    let count = (f.masters.len() + f.slides.len() + f.notes.len()).to_u32()
+    let drawings = longs([0x400 * (count + 1), count + 1, 0x100 * count, count])
+    for i in 1..=count { drawings.push_bytes(longs([i, 0x100])) }
+    let items: Vec<Vec<u8>> = [
+        written(Head { version: 1, kind: 1001 }, head),
+        listed(1010, [listed(2005, fonts), master_style(4, [settings_of(0, [], 0x20000, [18, 0])])]),
+        listed(1035, [listed(0xf000, [atom(0xf006, drawings), store])]),
+        pages_of(1, f.masters, 200),
+        pages_of(0, f.slides, 300),
+        pages_of(2, f.notes, 600),
+    ]
+    let info: Vec<Vec<u8>> = []
+    if f.macros.is_some() { info.push(listed(1023, [written(Head { version: 2, kind: 1024 }, longs([950, 1, 2]))])) }
+    items.push(listed(2000, info))
+    for own in f.extra { items.push(own.clone()) }
+    items.push(atom(1002, []))
+    listed(1000, items)
+}
+
+struct Placed { id: u32, bytes: Vec<u8> }
+
+/// The stream with the document, and where its last save is.
+struct NewStream { bytes: Vec<u8>, edit: u64 }
+
+fn NewFile.stream(f: NewFile) -> NewStream {
+    let objects: Vec<Placed> = [Placed { id: 1, bytes: f.document() }]
+    for i in 0..f.masters.len() { objects.push(Placed { id: 200 + i.to_u32(), bytes: f.masters[i].record.clone() }) }
+    for i in 0..f.slides.len() { objects.push(Placed { id: 300 + i.to_u32(), bytes: f.slides[i].record.clone() }) }
+    for i in 0..f.notes.len() { objects.push(Placed { id: 600 + i.to_u32(), bytes: f.notes[i].record.clone() }) }
+    for i in 0..f.objects.len() { objects.push(Placed { id: 100 + i.to_u32(), bytes: f.objects[i].clone() }) }
+    if f.macros is .Some(own) { objects.push(Placed { id: 950, bytes: own.clone() }) }
+    let bytes: Vec<u8> = []
+    let directory: Vec<u8> = []
+    for own in objects {
+        directory.push_bytes(longs([1u32 << 20 | own.id, bytes.len().to_u32()]))
+        bytes.push_bytes(own.bytes)
+    }
+    let at = bytes.len()
+    bytes.push_bytes(atom(6002, directory))
+    let edit = bytes.len()
+    bytes.push_bytes(atom(4085, longs([0, 0x3000000, 0, at.to_u32(), 1, 1000, 1])))
+    NewStream { bytes, edit }
+}
+
+/// A file of these streams.
+fn NewFile.contained(f: NewFile, stream: NewStream) -> Vec<u8> fails { office_files.Error } {
+    let user = longs([20, if f.is_encrypted { 0xf3d1c4df } else { 0xe391c05f }, stream.edit.to_u32()])
+    user.push_bytes([4, 0, 0xf4, 3, 3, 0, 0, 0])
+    user.push_bytes(b"User")
+    user.push_u32_le(8)
+    let out = office_files.CompoundFile.new(.Small)
+    out.put("Current User", atom(4086, user))?
+    out.put("PowerPoint Document", stream.bytes)?
+    if !f.pictures.is_empty() { out.put("Pictures", joined(f.pictures))? }
+    for own in f.streams { out.put(own.name, own.bytes)? }
+    out.write()?
+}
+
+fn NewFile.write(f: NewFile) -> Vec<u8> fails { office_files.Error } { f.contained(f.stream())? }
+
+/// Text settings of one level: marks for paragraphs and letters, each with their values.
+fn settings_of(para: u32, para_values: Vec<i64>, char: u32, char_values: Vec<u8>) -> Vec<u8> {
+    joined([longs([para]), shorts(para_values), longs([char]), char_values.clone()])
+}
+
+/// A style for text of a kind, with one entry for each level.
+fn master_style(kind: u32, levels: Vec<Vec<u8>>) -> Vec<u8> {
+    let data: Vec<u8> = []
+    data.push_u16_le(levels.len().to_u16())
+    for i in 0..levels.len() {
+        if kind >= 5 { data.push_u16_le(i.to_u16()) }
+        data.push_bytes(levels[i])
+    }
+    atom_of(4003, kind, data)
+}
+
+const TEST_COLORS: [u32; 8] = [0xffffff, 0x000000, 0x808080, 0x102030, 0x00cc99, 0x3333cc, 0x0000ff, 0x800080]
+
+/// A main master with a title in Arial 44 and text in Georgia 32, with a bullet on its first level and a dash on its
+/// second. It takes more settings for the place of the text, and for the line below the title.
+fn new_master(body_client: Vec<Vec<u8>>, line_client: Vec<Vec<u8>>, extra: Vec<Vec<u8>>) -> NewPage {
+    // Centered; then the font, size and color.
+    let title = settings_of(0x800, [1], 0x70000, [0, 0, 44, 0, 0, 0, 0, 3])
+    // A bullet, the space between lines and before them, and where text and bullet start.
+    let first = settings_of(0x3581, [1, 0x2022, 100, 20, 216, 0], 0x70000, [1, 0, 32, 0, 0, 0, 0, 1])
+    let second = settings_of(0x581, [1, 0x2013, 468, 288], 0x20000, [28, 0])
+    let plain: Vec<Prop> = [prop(0x1bf, 0x100000), prop(0x1ff, 0x80000)]
+    let title_box = box_of(1, 0x402, [288, 173, 5472, 893]).with([prop(0x87, 1)]).with(plain).placed(0, 1).says(said(0, "Click to edit Master title style", []))
+    let body = box_of(1, 0x403, [288, 1008, 5472, 3859]).with(plain).placed(1, 2).says(said(1, "Click to edit Master text styles\rSecond level", [])).holds_all(body_client)
+    let number = box_of(1, 0x404, [4128, 3936, 5472, 4224]).with(plain).placed(4, 8).says([atom(3999, longs([4])), atom(4000, wide("*")), atom(4056, longs([0]))])
+    let footer = box_of(1, 0x406, [1968, 3936, 3792, 4224]).with(plain).placed(3, 9).says([atom(3999, longs([4])), atom(4000, wide("*")), atom(4090, longs([0]))])
+    let line = box_of(20, 0x405, [288, 900, 5472, 900]).with([prop(0x1c0, 0x8000004)]).holds_all(line_client)
+    let shapes: Vec<Vec<u8>> = [title_box.write(), body.write(), number.write(), footer.write(), line.write()]
+    let items: Vec<Vec<u8>> = [slide_atom(1, 0, 0, 0), master_style(0, [title]), master_style(1, [first, second]), drawn([prop(0x181, 0x8000000)], shapes, []), scheme(TEST_COLORS)]
+    for own in extra { items.push(own.clone()) }
+    NewPage { number: 0x80000000, record: listed(1016, items) }
+}
+
+fn new_page(number: u32, arrangement: u32, move outline: Vec<Vec<u8>>, shapes: Vec<Vec<u8>>, extra: Vec<Vec<u8>>) -> NewPage {
+    // Pages of notes, if any, have the number of their slide.
+    let items: Vec<Vec<u8>> = [slide_atom(arrangement, 0x80000000, number, 7), drawn([], shapes, []), scheme(TEST_COLORS)]
+    for own in extra { items.push(own.clone()) }
+    NewPage { number, record: listed(1006, items), outline }
+}
+
+/// A title and text that follow the master, with their words in the outline, and more settings for both.
+fn placeholders(title_client: Vec<Vec<u8>>, body_client: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let title = box_of(1, 0x802, [288, 173, 5472, 893]).flagged(0x20).with([prop(0x301, 0x402)]).placed(0, 13).says([atom(3998, longs([0]))]).holds_all(title_client)
+    let body = box_of(1, 0x803, [288, 1008, 5472, 3859]).flagged(0x20).with([prop(0x301, 0x403)]).placed(1, 14).says([atom(3998, longs([1]))]).holds_all(body_client)
+    [title.write(), body.write()]
+}
+
+fn words(title: str, body: str, style: Vec<u8>) -> Vec<Vec<u8>> {
+    let out = said(0, title, [])
+    // Texts of the outline are numbered.
+    out.push(atom_of(3999, 1, longs([1])))
+    out.push(atom(4000, wide(body)))
+    if !style.is_empty() { out.push(atom(4001, style)) }
+    out
+}
+
+fn new_file(move slides: Vec<NewPage>) -> NewFile { NewFile { masters: [new_master([], [], [])], slides } }
+
+/// Shapes on an empty slide.
+fn shapes_only(shapes: Vec<Vec<u8>>) -> NewFile { new_file([new_page(256, 16, [], shapes, [])]) }
+
+const NO_NOTES: Vec<str> = []
+
+/// Converts a file, saves the result and opens that, so every test covers all three.
+fn reopened(bytes: [u8]) -> Converted fails { office_files.Error } {
+    let made = convert(bytes, "7/25/2026")?
+    let deck = slide_files.Deck.open(made.deck.save()?)?
+    check_sound(deck)?
+    Converted { deck, notes: made.notes }
+}
+
+/// Every part can be read, and every relation leads to one that is there.
+fn check_sound(deck: slide_files.Deck) fails { office_files.Error } {
+    for name in deck.package.names() {
+        if name.ends_with(".xml") || name.ends_with(".rels") { let _ = office_files.Xml.parse(xml_text(deck, name)?, .Slide)? }
+        if name.ends_with(".rels") { continue }
+        for r in slide_files.relations_of(deck.package, name) { if !r.is_external { assert (r.path == "" || deck.package.has(r.path)) } }
+    }
+}
+
+fn xml_text(deck: slide_files.Deck, part: str) -> str fails { office_files.Error } {
+    let bytes = deck.package.read(part)?
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail error("$part is no text") }
+}
+
+fn first_slide(made: Converted) -> str fails { office_files.Error } { xml_text(made.deck, "ppt/slides/slide1.xml")? }
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// The first of these parts that a text doesn't have.
+fn missing_in(text: str, parts: Vec<str>) -> str {
+    for part in parts { if !text.contains(part) { return part.clone() } }
+    ""
+}

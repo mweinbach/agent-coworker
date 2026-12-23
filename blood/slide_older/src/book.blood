@@ -1,0 +1,193 @@
+namespace slide_older
+
+/// Shapes, paragraphs and runs in the whole file.
+const MAX_PIECES: u64 = 1000000
+/// What all packed pictures and objects of a file may unpack to.
+const MAX_UNPACKED_TOTAL: u64 = 1073741824
+
+const TAGS: u16 = 5000
+const TAG: u16 = 5002
+const TAG_DATA: u16 = 5003
+
+/// Settings that later versions added under a name of their own, such as `___PPT9`.
+fn extension(file: [u8], owner: Record, name: str) -> Option<Record> {
+    let tags = owner.child(file, TAGS)?
+    let next = tags.first(file)
+    while next is .Some(tag) {
+        if tag.kind == TAG && tag.string(file, 0) == .Some(name.clone()) { return tag.child(file, TAG_DATA) }
+        next = tags.after(file, tag)
+    }
+    .None
+}
+
+/// What every slide of a file shares.
+struct Book {
+    source: Source,
+    document: Record,
+    /// The size of a slide.
+    width: i32,
+    height: i32,
+    fonts: Fonts,
+    /// What text outside of placeholders looks like.
+    other: Vec<Level>,
+    defaults: Props,
+    pictures: Vec<Option<Record>>,
+    bullets: std.BTreeMap<u16, Record>,
+    sounds: std.BTreeMap<u32, Sound>,
+    objects: std.BTreeMap<u32, Object>,
+    targets: std.BTreeMap<u32, Target>,
+    /// The part of each slide, by the number that links use.
+    slides: std.BTreeMap<u32, str> = std.BTreeMap.new(),
+    /// The names of the custom shows.
+    shows: Vec<str> = [],
+    /// Whether the macros come along, so that buttons can still run them.
+    has_macros: bool = false,
+    footers: Footers,
+    /// Today's date as fields show it.
+    today: str,
+}
+
+/// The shapes that are written for the slide, layout, master or page of notes at hand.
+struct Marks {
+    /// The new number of each shape by its old one.
+    ids: std.BTreeMap<u32, u64> = std.BTreeMap.new(),
+    /// The old numbers of the shapes that are written.
+    written: std.BTreeSet<u32> = std.BTreeSet.new(),
+    next_id: u64 = 2,
+    /// The places of the layout that are filled.
+    places: Vec<Place> = [],
+    /// The texts of the outline that a shape shows.
+    shown: std.BTreeSet<u64> = std.BTreeSet.new(),
+}
+
+/// The presentation that is being written.
+struct Writer {
+    parts: Parts = Parts {},
+    remarks: std.BTreeSet<Remark> = std.BTreeSet.new(),
+    budget: Budget = Budget { left: MAX_PIECES },
+    /// Media that is written, by its place in the file. None for what can't be read.
+    stored: std.BTreeMap<u64, Option<str>> = std.BTreeMap.new(),
+    /// The names of patterns by the place of their picture. Empty for a picture that is none.
+    patterns: std.BTreeMap<u64, str> = std.BTreeMap.new(),
+    /// Embedded objects that are written, and those that can't be read as an empty name.
+    embedded: std.BTreeMap<u32, str> = std.BTreeMap.new(),
+    embedded_count: u64 = 0,
+    unpacked: u64 = 0,
+    next_layout: u64 = 1,
+    next_override: u64 = 1,
+    /// Masters and layouts share these numbers.
+    next_master_id: u64 = 0x80000000,
+    marks: Marks = Marks {},
+}
+
+fn Writer.note(mut w: Writer, remark: Remark) { let _ = w.remarks.insert(remark) }
+
+fn Writer.fresh_master_id(mut w: Writer) -> u64 {
+    w.next_master_id += 1
+    w.next_master_id - 1
+}
+
+/// How large the next picture or object may be.
+fn Writer.room(w: Writer) -> u64 { std.num.min(MAX_UNPACKED, MAX_UNPACKED_TOTAL - w.unpacked) }
+
+fn Writer.count_unpacked(mut w: Writer, size: u64) { w.unpacked = std.num.min(w.unpacked + size, MAX_UNPACKED_TOTAL) }
+
+/// Unpacks a picture. None when it is damaged.
+fn Writer.unpack_picture(mut w: Writer, book: Book, record: Record) -> Option<NewPicture> {
+    let made = read_picture(book.source.file, record, w.room())
+    w.count_unpacked(if made is .Some(picture) { picture.bytes.len() } else { record.len() })
+    made
+}
+
+/// Adds a picture or sound, and gives its name. None when the file has no room for it.
+fn Writer.add_media(mut w: Writer, name: str, kind: str, move bytes: Vec<u8>) -> Option<str> {
+    w.parts.add_media(name, kind, move bytes) catch { office_files.Error { .. } => return .None }
+    .Some(name.clone())
+}
+
+/// Links `owner` to a picture, and gives the id of the link.
+fn Writer.store(mut w: Writer, book: Book, owner: str, record: Record) -> Option<str> {
+    if !w.stored.contains(record.start) {
+        // Several numbers may stand for the same picture.
+        let part: Option<str> = .None
+        if w.unpack_picture(book, record) is .Some(picture) {
+            part = w.add_media("ppt/media/image${w.stored.len() + 1}.${picture.extension}", picture.kind, picture.bytes)
+        }
+        if part.is_none() { w.note(.BrokenPictures) }
+        w.stored.insert(record.start, part)
+    }
+    let part = (w.stored.get_cloned(record.start)?)?
+    .Some(w.parts.relate(owner, "image", part))
+}
+
+/// Links `owner` to the picture with a number.
+fn Writer.picture(mut w: Writer, book: Book, owner: str, number: u32) -> Option<str> {
+    w.store(book, owner, picture_number(book.pictures, number)?)
+}
+
+/// Links `owner` to the picture of a bullet.
+fn Writer.bullet(mut w: Writer, book: Book, owner: str, number: Option<u16>) -> Option<str> {
+    w.store(book, owner, book.bullets.get_cloned(number?)?)
+}
+
+/// A link to a sound, and the name of the sound.
+struct SoundLink { link: str, name: str }
+
+fn Writer.sound(mut w: Writer, book: Book, owner: str, number: u32) -> Option<SoundLink> {
+    let sound = book.sounds.get_view(number)?
+    let place = sound.data.start
+    if !w.stored.contains(place) {
+        let part: Option<str> = .None
+        let bytes = sound.data.bytes(book.source.file)
+        if has_head(bytes, b"RIFF") { part = w.add_media("ppt/media/audio${w.stored.len() + 1}.wav", "audio/wav", bytes.to_vec()) }
+        w.stored.insert(place, part)
+    }
+    let part = (w.stored.get_cloned(place)?)?
+    .Some(SoundLink { link: w.parts.relate(owner, "audio", part), name: if sound.name == "" { "Sound" } else { sound.name.clone() } })
+}
+
+/// The picture that fills a shape, linked to `owner` when the fill needs it.
+fn Writer.fill_picture(mut w: Writer, book: Book, owner: str, look: Look, of: SurfaceOf) -> FillPicture {
+    let wanted = wanted_picture(look, of)
+    if wanted is .Nothing { return FillPicture {} }
+    let .Some(record) = fill_record(book.pictures, look) else { return FillPicture {} }
+    if wanted is .Pattern {
+        let name = w.pattern_name(book, record)
+        if name != "" { return FillPicture { pattern: name } }
+    }
+    FillPicture { link: w.store(book, owner, record) ?? "" }
+}
+
+fn Writer.pattern_name(mut w: Writer, book: Book, record: Record) -> str {
+    if w.patterns.get_cloned(record.start) is .Some(known) { return known }
+    let name = if w.unpack_picture(book, record) is .Some(picture) { pattern_of(picture) ?? "" } else { "" }
+    w.patterns.insert(record.start, name.clone())
+    name
+}
+
+/// The fill, line and shadow of a shape.
+fn Writer.surface_of(mut w: Writer, book: Book, owner: str, look: Look, of: SurfaceOf) -> Surface {
+    let picture = w.fill_picture(book, owner, look, of)
+    surface(look, of, picture)
+}
+
+/// The fill of a shape. None when it shows the background of the slide.
+fn Writer.fill(mut w: Writer, book: Book, owner: str, look: Look, kind: u16) -> Option<str> {
+    if shows_background(look, kind) { return .None }
+    let picture = w.fill_picture(book, owner, look, SurfaceOf { kind })
+    .Some(fill_of(look, kind, picture))
+}
+
+/// The elements of a list style: what `levels` sets beyond `base`.
+fn Writer.levels(mut w: Writer, book: Book, owner: str, levels: Vec<Level>, base: Vec<Level>, theme: ThemeFont) -> str {
+    let out = ""
+    // The old format has five levels and the new one nine.
+    for n in 0..9 {
+        let at = std.num.min(n, LEVELS - 1)
+        let run = char_xml("defRPr", levels[at].char.beyond(base[at].char), book.fonts, theme, "")
+        let settings = Settings { set: levels[at].para.beyond(base[at].para), all: levels[at].para.clone() }
+        let picture: Option<str> = if owner == "" { .None } else { w.bullet(book, owner, settings.wanted_picture()) }
+        out.push(para_xml("lvl${n + 1}pPr", 0, settings, book.fonts, picture, run))
+    }
+    out
+}

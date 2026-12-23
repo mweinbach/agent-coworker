@@ -1,0 +1,374 @@
+/// Animations of both kinds: the time steps of PowerPoint 2002 and later, and the single effects of the versions before it.
+namespace slide_older
+
+const PAR_STEP: u32 = 0
+const SEQ_STEP: u32 = 1
+const CHANGE_STEP: u32 = 3
+const FOREVER_LONG: u32 = 0xffffffff
+
+fn value_atom(number: u32, kind: u8, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    out.push_bytes(data)
+    atom_of(0xf142, number, out)
+}
+
+fn int_value(number: u32, v: u32) -> Vec<u8> { value_atom(number, 1, longs([v])) }
+
+fn float_value(number: u32, v: f32) -> Vec<u8> { value_atom(number, 2, longs([v.to_bits()])) }
+
+fn text_value(number: u32, v: str) -> Vec<u8> { value_atom(number, 3, joined([wide(v), [0, 0]])) }
+
+fn with_first(first: Vec<Vec<u8>>, items: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out = [own.clone() for own in first]
+    for own in items { out.push(own.clone()) }
+    out
+}
+
+/// A time step. A fill of 3 holds what the step did.
+fn time_step(kind: u32, fill: u32, length: Option<u32>, items: Vec<Vec<u8>>) -> Vec<u8> {
+    let flags = 8u32 | (if fill != 0 { 1 } else { 0 }) | (if length.is_some() { 16 } else { 0 })
+    listed_of(0xf144, 1, with_first([atom(0xf127, longs([0, 0, kind, fill, 0, 0, length ?? 0, flags]))], items))
+}
+
+fn step_settings(items: Vec<Vec<u8>>) -> Vec<u8> { listed(0xf13d, items) }
+
+/// A condition: its kind of list; what it is about, the event, a number and a delay; and its target.
+fn condition(kind: u32, about: [u32; 4], more: Vec<Vec<u8>>) -> Vec<u8> {
+    listed_of(0xf125, kind, with_first([atom(0xf128, longs([about[0], about[1], about[2], about[3]]))], more))
+}
+
+fn after_delay(delay: u32) -> Vec<u8> { condition(1, [0, 0, 0, delay], []) }
+
+fn page_target() -> Vec<u8> { listed(0xf13c, [atom(0x2b01, longs([1]))]) }
+
+/// A part of a shape, and from where to where in its text.
+fn part_target(part: u32, shape: u32, from: u32, to: u32) -> Vec<u8> { listed(0xf13c, [atom(0x2afb, longs([part, 1, shape, from, to]))]) }
+
+fn whole_target(shape: u32) -> Vec<u8> { part_target(0, shape, FOREVER_LONG, FOREVER_LONG) }
+
+/// What a change is about: its target and the names of the properties.
+fn about_target(move target: Vec<u8>, names: Vec<str>) -> Vec<u8> {
+    let all: Vec<Vec<u8>> = []
+    for name in names { all.push(text_value(0, name)) }
+    listed(0xf12a, [atom(0xf133, longs([if names.is_empty() { 0 } else { 4 }, 0, 0, 0])), listed_of(0xf13e, 1, all), target])
+}
+
+/// The change that makes a shape visible.
+fn showing(move target: Vec<u8>) -> Vec<u8> {
+    let set = listed(0xf131, [atom(0xf13a, longs([3, 1])), text_value(1, "visible"), about_target(target, ["style.visibility"])])
+    time_step(CHANGE_STEP, 3, .Some(1), [set, after_delay(0)])
+}
+
+/// An effect with its number, kind and direction, and its changes.
+fn entrance(preset: [u32; 3], items: Vec<Vec<u8>>) -> Vec<u8> {
+    let head = step_settings([int_value(9, preset[0]), int_value(10, preset[2]), int_value(11, preset[1]), int_value(19, 0), int_value(20, 1)])
+    time_step(PAR_STEP, 3, .None, with_first([head, after_delay(0)], items))
+}
+
+fn root_step(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let head: Vec<Vec<u8>> = [atom(0xf127, longs([0, 3, PAR_STEP, 0, 0, 0, FOREVER_LONG, 0x1a])), step_settings([int_value(20, 9)])]
+    listed_of(0xf144, 1, with_first(head, items))
+}
+
+/// The whole tree around effects that a click starts.
+fn on_click(effects: Vec<Vec<u8>>) -> Vec<u8> {
+    let group = time_step(PAR_STEP, 3, .None, with_first([after_delay(0)], effects))
+    let click_step = time_step(PAR_STEP, 3, .None, [after_delay(FOREVER_LONG), group])
+    root_step([time_step(SEQ_STEP, 0, .Some(FOREVER_LONG), [
+        step_settings([int_value(20, 4)]), atom(0xf141, longs([1, 1, 0, 0, 3])), condition(3, [1, 9, 0, 0], [page_target()]),
+        condition(4, [1, 10, 0, 0], [page_target()]), click_step,
+    ])])
+}
+
+/// Letters of a shape that fade in on a click.
+fn fading(shape: u32, from: u32, to: u32) -> Vec<u8> {
+    let fade = listed(0xf12d, [atom(0xf136, longs([3, 0])), text_value(1, "fade"), about_target(part_target(2, shape, from, to), [])])
+    on_click([entrance([10, 1, 0], [showing(part_target(2, shape, from, to)), time_step(CHANGE_STEP, 0, .Some(500), [fade])])])
+}
+
+/// Text that comes in paragraph by paragraph.
+fn building(shape: u32) -> Vec<u8> { listed(0x2b02, [listed(0x2b08, [atom(0x2b03, longs([1, 0, shape, 0x101])), atom(0x2b09, longs([1, 1, 0, 0]))])]) }
+
+/// The settings of an older effect: flags and sound, the order, then the build, effect, direction and what follows, and
+/// the parts that text comes in by.
+fn older_effect(flags: [u32; 2], order: i64, effect: [u8; 4], parts: u8) -> Vec<u8> {
+    let data = joined([longs([0xfe0080ff, flags[0], flags[1], 750]), shorts([order, 1])])
+    data.push_bytes(effect)
+    data.push_bytes([parts, 0, 0, 0])
+    listed(4116, [atom(4081, data)])
+}
+
+fn some_sounds() -> Vec<u8> {
+    let wave: Vec<u8> = []
+    wave.push_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00")
+    wave.push_bytes(longs([8000, 8000]))
+    wave.push_bytes(b"\x01\x00\x08\x00data\x00\x00\x00\x00")
+    listed_of(2020, 5, [atom(2021, longs([1])), listed(2022, [text_atom(0, "ding.wav"), text_atom(1, ".wav"), text_atom(2, "1"), atom(2023, wave)])])
+}
+
+struct Leveled { text: str, level: i64 }
+
+fn at_level(text: str, level: i64) -> Leveled { Leveled { text: text.clone(), level } }
+
+/// Words with a level for each paragraph.
+fn leveled(paragraphs: Vec<Leveled>) -> Vec<Vec<u8>> {
+    let style: Vec<u8> = []
+    let all: Vec<str> = []
+    for own in paragraphs {
+        style.push_bytes(longs([own.text.len().to_u32() + 1]))
+        style.push_bytes(shorts([own.level]))
+        style.push_bytes(longs([0]))
+        all.push(own.text.clone())
+    }
+    let text = std.text.join(all, "\r")
+    style.push_bytes(longs([text.len().to_u32() + 1, 0]))
+    words("Plan", text, style)
+}
+
+struct Timed { xml: str, notes: Vec<str> }
+
+/// The timing of the first slide, without its end. Every step needs a number of its own, and may only wait for one that
+/// is there.
+fn timing_of(made: Converted) -> Timed fails { office_files.Error } {
+    let xml = first_slide(made)?
+    let at = xml.find("<p:timing>") catch { NotFound => return Timed { xml: "", notes: made.notes.clone() } }
+    check_ids(xml)
+    let own = "${xml[at..xml.len()]}"
+    Timed { xml: own.replace("</p:sld>", ""), notes: made.notes.clone() }
+}
+
+fn numbers_after(xml: str, before: str) -> Vec<str> {
+    let parts = xml.split(before)
+    [parts[i].split("\"")[0].clone() for i in 1..parts.len()]
+}
+
+fn check_ids(xml: str) {
+    let ids: Set<str> = Set.new()
+    for id in numbers_after(xml, "<p:cTn id=\"") { assert ids.insert(id.clone()) }
+    for id in numbers_after(xml, "<p:tn val=\"") { assert ids.contains(id) }
+}
+
+/// The timing of a slide with a title and three paragraphs, and what was left out.
+fn timed(items: Vec<Vec<u8>>) -> Timed fails { office_files.Error } {
+    let text = leveled([at_level("One", 0), at_level("More", 1), at_level("Two", 0)])
+    let page = new_page(256, 1, text, placeholders([], []), [settings_under("___PPT10", items)])
+    timing_of(reopened(new_file([page]).write()?)?)?
+}
+
+const LOST: str = "Some animations were too unusual to keep."
+
+test "time steps become the same steps" {
+    let made = timed([fading(0x803, 9, 12), building(0x803)])?
+    assert made.notes == NO_NOTES
+    // New files have the same tree for text that fades in.
+    let target = "<p:tgtEl><p:spTgt spid=\"3\"><p:txEl><p:pRg st=\"2\" end=\"2\"/></p:txEl></p:spTgt></p:tgtEl>"
+    let page = "<p:tgtEl><p:sldTgt/></p:tgtEl>"
+    let start = "<p:stCondLst><p:cond delay=\"0\"/></p:stCondLst>"
+    let show = "<p:set><p:cBhvr><p:cTn id=\"6\" dur=\"1\" fill=\"hold\">$start</p:cTn>$target<p:attrNameLst><p:attrName>style.visibility</p:attrName></p:attrNameLst></p:cBhvr><p:to><p:strVal val=\"visible\"/></p:to></p:set>"
+    let fade = "<p:animEffect transition=\"in\" filter=\"fade\"><p:cBhvr><p:cTn id=\"7\" dur=\"500\"/>$target</p:cBhvr></p:animEffect>"
+    let effect = "<p:par><p:cTn id=\"5\" presetID=\"10\" presetClass=\"entr\" presetSubtype=\"0\" fill=\"hold\" grpId=\"0\" nodeType=\"clickEffect\">$start<p:childTnLst>$show$fade</p:childTnLst></p:cTn></p:par>"
+    let group = "<p:par><p:cTn id=\"4\" fill=\"hold\">$start<p:childTnLst>$effect</p:childTnLst></p:cTn></p:par>"
+    let click_xml = "<p:par><p:cTn id=\"3\" fill=\"hold\"><p:stCondLst><p:cond delay=\"indefinite\"/></p:stCondLst><p:childTnLst>$group</p:childTnLst></p:cTn></p:par>"
+    let turns = "<p:prevCondLst><p:cond evt=\"onPrev\" delay=\"0\">$page</p:cond></p:prevCondLst><p:nextCondLst><p:cond evt=\"onNext\" delay=\"0\">$page</p:cond></p:nextCondLst>"
+    let main = "<p:seq concurrent=\"1\" nextAc=\"seek\"><p:cTn id=\"2\" dur=\"indefinite\" nodeType=\"mainSeq\"><p:childTnLst>$click_xml</p:childTnLst></p:cTn>$turns</p:seq>"
+    let tree = "<p:tnLst><p:par><p:cTn id=\"1\" dur=\"indefinite\" restart=\"never\" nodeType=\"tmRoot\"><p:childTnLst>$main</p:childTnLst></p:cTn></p:par></p:tnLst>"
+    let builds = "<p:bldLst><p:bldP spid=\"3\" grpId=\"0\" uiExpand=\"1\" build=\"p\" bldLvl=\"1\"/></p:bldLst>"
+    let xml = made.xml
+    for name in ["cond", "cTn", "bldP"] { xml = xml.replace("\"></p:$name>", "\"/>") }
+    assert xml.trim() == "<p:timing>$tree$builds</p:timing>"
+}
+
+/// One change to the title, as an effect that a click starts.
+fn changed(kind: u16, head: Vec<u32>, items: Vec<Vec<u8>>, names: Vec<str>) -> str fails { office_files.Error } {
+    let parts = with_first([atom(kind + 9, longs(head))], items)
+    parts.push(about_target(whole_target(0x802), names))
+    let made = timed([on_click([entrance([6, 3, 0], [time_step(CHANGE_STEP, 3, .Some(2000), [listed(kind, parts)])])])])?
+    assert made.notes == NO_NOTES
+    made.xml
+}
+
+test "every kind of change comes along" {
+    let half: f32 = 0.5
+    let (more, less, quarter): (f32, f32, f32) = (150.0, 50.0, 90.0)
+    let grow = changed(0xf130, [1, more.to_bits(), less.to_bits(), 0, 0, 0, 0, 1], [], ["ScaleX", "ScaleY"])?
+    assert missing_in(grow, ["<p:by x=\"150000\" y=\"50000\"/></p:animScale>"]) == ""
+    let spin = changed(0xf12f, [1, quarter.to_bits(), 0, 0, 0], [], ["r"])?
+    assert missing_in(spin, ["<p:animRot by=\"5400000\">"]) == ""
+    let path = changed(0xf12e, [0x18, 0, 0, 0, 0, 0, 0, 2], [text_value(1, "M 0 0 L 0.25 0 E")], [])?
+    assert missing_in(path, ["<p:animMotion origin=\"layout\" path=\"M 0 0 L 0.25 0 E\" pathEditMode=\"relative\">"]) == ""
+    let color = changed(0xf12c, [4, 0, 0, 0, 0, 0, 0, 0, 0, 2, 5, 0, 0], [], ["fillcolor"])?
+    assert missing_in(color, ["<p:to><a:schemeClr val=\"accent2\"/></p:to>"]) == ""
+    let command = changed(0xf132, [3, 1], [text_value(1, "playFrom(0)")], [])?
+    assert missing_in(command, ["<p:cmd type=\"call\" cmd=\"playFrom(0)\">"]) == ""
+    let filled = changed(0xf131, [1, 0], [text_value(1, "#FF8000")], ["fillcolor"])?
+    assert missing_in(filled, ["<p:to><p:clrVal><a:srgbClr val=\"FF8000\"/></p:clrVal></p:to>"]) == ""
+    let points = listed(0xf13f, [
+        atom(0xf143, longs([0])), text_value(0, "0-#ppt_w/2"), atom(0xf143, longs([1000])), float_value(0, half), text_value(1, "#ppt_x*$$"),
+    ])
+    let slide = changed(0xf12b, [1, 0x38, 1], [points], ["ppt_x"])?
+    assert missing_in(slide, [
+        "<p:tav tm=\"0\"><p:val><p:strVal val=\"0-#ppt_w/2\"/></p:val></p:tav><p:tav tm=\"100000\" fmla=\"#ppt_x*$$\"><p:val><p:fltVal val=\"0.5\"/></p:val></p:tav>",
+        "<p:anim calcmode=\"lin\" valueType=\"num\">",
+    ]) == ""
+}
+
+test "a sound starts with its effect" {
+    let sound = listed(0xf13c, [atom(0x2afb, longs([3, 2, 1, 0, 0]))])
+    let sub = listed_of(0xf145, 1, [atom(0xf127, longs([0, 0, 4, 0, 0, 0, 0, 8])), step_settings([int_value(2, 1), int_value(5, 0)]), sound, condition(1, [2, 3, 5, 0], [])])
+    let tree = on_click([entrance([1, 1, 0], [sub, showing(whole_target(0x802))])])
+    let file = new_file([new_page(256, 1, words("Plan", "One", []), placeholders([], []), [settings_under("___PPT10", [tree])])])
+    file.extra = [some_sounds()]
+    let made = reopened(file.write()?)?
+    let own = timing_of(made)?
+    assert own.notes == NO_NOTES
+    assert own.xml.contains("<p:subTnLst><p:audio><p:cMediaNode><p:cTn display=\"0\" masterRel=\"sameClick\"><p:stCondLst><p:cond evt=\"begin\" delay=\"0\"><p:tn val=\"5\"/></p:cond></p:stCondLst></p:cTn><p:tgtEl><p:sndTgt r:embed=")
+    assert made.deck.package.has("ppt/media/audio1.wav")
+}
+
+test "steps for missing shapes are dropped" {
+    let lost = timed([fading(0x999, 0, 3)])?
+    assert lost.xml == "" && lost.notes == [LOST]
+    // The other effect of the same click stays.
+    let half = timed([on_click([entrance([1, 1, 0], [showing(whole_target(0x999))]), entrance([1, 1, 0], [showing(whole_target(0x802))])])])?
+    assert count_of(half.xml, "spTgt spid") == 1 && half.notes == [LOST]
+    // A step that waits for one that is not there would stop PowerPoint from opening the file.
+    let waits = time_step(PAR_STEP, 3, .None, [condition(1, [2, 4, 77, 0], []), showing(whole_target(0x802))])
+    let none = timed([on_click([waits])])?
+    assert none.xml == "" && none.notes == [LOST]
+    // No animations at all are nothing to talk about.
+    let empty = timed([root_step([])])?
+    assert empty.xml == "" && empty.notes == NO_NOTES
+}
+
+test "steps inside steps a thousand times are cut off" {
+    let inner = showing(whole_target(0x802))
+    for _ in 0..1000 { inner = time_step(PAR_STEP, 3, .None, [inner]) }
+    let made = timed([root_step([inner])])?
+    assert made.xml == "" && made.notes.len() == 1
+}
+
+test "a master keeps its animations and their patterns" {
+    let pattern = entrance([1, 1, 0], [showing(whole_target(0x403))])
+    let build = listed(0x2b02, [listed(0x2b08, [atom(0x2b03, longs([1, 0, 0x403, 0])), atom(0x2b09, longs([1, 1, 0, 0])), atom(0x2b0a, longs([1])), pattern.clone()])])
+    let file = new_file([new_page(256, 1, words("Plan", "One", []), placeholders([], []), [])])
+    file.masters = [new_master([], [], [settings_under("___PPT10", [on_click([pattern]), build])])]
+    let made = reopened(file.write()?)?
+    assert made.notes == NO_NOTES
+    let xml = xml_text(made.deck, "ppt/slideMasters/slideMaster1.xml")?
+    assert missing_in(xml, ["</p:sldLayoutIdLst><p:timing><p:tnLst>", "<p:tmplLst><p:tmpl lvl=\"1\"><p:tnLst><p:par><p:cTn id="]) == ""
+    check_ids(xml)
+}
+
+fn older_page(title: Vec<u8>, body: Vec<u8>) -> NewPage {
+    let text = leveled([at_level("One", 0), at_level("More", 1), at_level("", 0), at_level("Two", 0)])
+    new_page(256, 1, text, placeholders([title.clone()], [body.clone()]), [])
+}
+
+/// The timing of a slide whose title and text have older effects.
+fn older(title: Vec<u8>, body: Vec<u8>) -> Timed fails { office_files.Error } {
+    let file = new_file([older_page(title, body)])
+    file.extra = [some_sounds()]
+    timing_of(reopened(file.write()?)?)?
+}
+
+test "older effects become time steps" {
+    // The text comes in first, by its top level. The title follows by itself with a sound.
+    let made = older(older_effect([0x14, 1], 2, [1, 12, 0, 3], 2), older_effect([0, 0], 1, [2, 2, 1, 1], 0))?
+    let xml = made.xml
+    assert made.notes == NO_NOTES
+    // Two clicks: the first paragraph with the one below it, then the last. The empty one is skipped.
+    assert count_of(xml, "nodeType=\"clickEffect\"") == 2 && count_of(xml, "nodeType=\"withEffect\"") == 1 && count_of(xml, "nodeType=\"afterEffect\"") == 1
+    let first = xml.find("<p:pRg st=\"0\" end=\"0\"/>")?
+    let second = xml.find("<p:pRg st=\"1\" end=\"1\"/>")?
+    let last = xml.find("<p:pRg st=\"3\" end=\"3\"/>")?
+    assert first < second && second < last && last < xml.find("<p:spTgt spid=\"2\">")? && !xml.contains("<p:pRg st=\"2\"")
+    assert missing_in(xml, [
+        "presetID=\"3\" presetClass=\"entr\" presetSubtype=\"10\"",
+        "filter=\"blinds(horizontal)\"",
+        "presetID=\"2\" presetClass=\"entr\" presetSubtype=\"8\"",
+        "<p:tav tm=\"0\"><p:val><p:strVal val=\"0-#ppt_w/2\"/></p:val></p:tav>",
+        "<p:iterate type=\"lt\">",
+        // The title waits for the end of the blinds and three quarters of a second more.
+        "<p:cond delay=\"500\"/>",
+        "<p:cond delay=\"750\"/>",
+        "masterRel=\"nextClick\" afterEffect=\"1\"",
+        "<p:to><a:srgbClr val=\"FF8000\"/></p:to></p:animClr>",
+        "<p:strVal val=\"hidden\"/>",
+        "name=\"ding.wav\"",
+        "<p:bldP spid=\"3\" grpId=\"0\" build=\"p\" bldLvl=\"1",
+    ]) == ""
+}
+
+/// The directions of an effect, as the first and the last one.
+@derive(Copy)
+struct Turns { effect: u8, first: u8, last: u8 }
+
+test "every older effect has a new one" {
+    let all = [
+        Turns { effect: 0, first: 0, last: 2 }, Turns { effect: 1, first: 0, last: 0 }, Turns { effect: 2, first: 0, last: 1 },
+        Turns { effect: 3, first: 0, last: 1 }, Turns { effect: 5, first: 0, last: 0 }, Turns { effect: 6, first: 0, last: 0 },
+        Turns { effect: 8, first: 0, last: 1 }, Turns { effect: 9, first: 4, last: 7 }, Turns { effect: 10, first: 0, last: 3 },
+        Turns { effect: 11, first: 0, last: 1 }, Turns { effect: 12, first: 0, last: 28 }, Turns { effect: 13, first: 0, last: 3 },
+        Turns { effect: 14, first: 0, last: 2 }, Turns { effect: 17, first: 0, last: 0 }, Turns { effect: 18, first: 0, last: 0 },
+        Turns { effect: 19, first: 0, last: 0 }, Turns { effect: 26, first: 1, last: 4 }, Turns { effect: 26, first: 8, last: 8 },
+        Turns { effect: 27, first: 0, last: 0 },
+    ]
+    let wrong: Vec<str> = []
+    for own in all {
+        for turn in own.first..=own.last {
+            let made = older(older_effect([0, 0], 1, [1, own.effect, turn, 0], 0), older_effect([0, 0], 2, [0, own.effect, turn, 0], 0))?
+            // A shape without a build does not move.
+            if made.notes != NO_NOTES || !made.xml.contains("presetClass=\"entr\"") || made.xml.contains("spid=\"3\"") { wrong.push("${own.effect} $turn") }
+        }
+    }
+    assert wrong == NO_NOTES
+    // One that PowerPoint never had shows the shape and says so.
+    let made = older(older_effect([0, 0], 1, [1, 99, 0, 0], 0), older_effect([0, 0], 2, [0, 0, 0, 0], 0))?
+    assert made.xml.contains("presetID=\"1\"") && made.notes.len() == 1
+}
+
+/// A deck whose title wipes in, with settings for its text, for that of the master, and for the line of the master.
+fn with_master(body: Vec<u8>, master: Vec<Vec<u8>>, line: Vec<Vec<u8>>) -> Converted fails { office_files.Error } {
+    let file = new_file([older_page(older_effect([0, 0], 1, [1, 10, 2, 0], 0), body)])
+    file.masters = [new_master(master, line, [])]
+    let made = reopened(file.write()?)?
+    assert made.notes == NO_NOTES
+    made
+}
+
+test "shapes do what their master does" {
+    let like_master = older_effect([0, 0], -2, [0xfe, 0, 0, 0], 0)
+    let still = older_effect([0, 0], 1, [0, 0, 0, 0], 0)
+    let wipe = older_effect([0, 0], 3, [2, 10, 3, 0], 0)
+    // The text wipes in by paragraph as the master says, before what the slide does itself.
+    let made = with_master(like_master, [wipe.clone()], [])?
+    let xml = timing_of(made)?.xml
+    assert count_of(xml, "nodeType=\"clickEffect\"") == 3 && count_of(xml, "filter=\"wipe(up)\"") == 3
+    assert xml.find("wipe(up)")? < xml.find("wipe(left)")? && xml.contains("<p:bldP spid=\"3\" grpId=\"0\" build=\"p\" bldLvl=\"1")
+    // The master has it only for the slides, where it would run twice otherwise.
+    assert !xml_text(made.deck, "ppt/slideMasters/slideMaster1.xml")?.contains("<p:timing>")
+    // A shape that says no, and a master that has nothing to say.
+    assert !timing_of(with_master(still, [wipe], [])?)?.xml.contains("spid=\"3\"")
+    assert !timing_of(with_master(like_master, [], [])?)?.xml.contains("spid=\"3\"")
+    // The master's own line comes in on every slide.
+    let grows = with_master(still, [], [older_effect([4, 0], 1, [1, 12, 22, 0], 0)])?
+    assert xml_text(grows.deck, "ppt/slideMasters/slideMaster1.xml")?.contains("presetID=\"17\"")
+    assert count_of(timing_of(grows)?.xml, "presetClass=\"entr\"") == 1
+}
+
+test "a random effect is one of the others" {
+    let made = older(older_effect([0, 0], 1, [1, 1, 0, 0], 0), older_effect([0, 0], 2, [1, 1, 0, 0], 0))?
+    let presets = numbers_after(made.xml, "presetID=\"")
+    assert made.notes == NO_NOTES && presets.len() == 2 && presets[0] != presets[1]
+}
+
+test "effects that take days are added without harm" {
+    // Each one comes after the one before it, and all of them together take longer than 32 bits of milliseconds.
+    let shapes: Vec<Vec<u8>> = []
+    for i in 0..60u32 {
+        let slow = joined([longs([0xfe0080ff, 4, 0, 86399999]), shorts([i.to_i64() + 1, 1]), [1, 10, 2, 0], [0, 0, 0, 0]])
+        shapes.push(box_of(1, 0x801 + i, [100, 100, 700, 700]).holds(listed(4116, [atom(4081, slow)])).write())
+    }
+    let made = timing_of(reopened(shapes_only(shapes).write()?)?)?
+    assert count_of(made.xml, "presetClass=\"entr\"") == 60
+}

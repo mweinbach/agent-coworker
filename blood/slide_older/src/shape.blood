@@ -1,0 +1,273 @@
+namespace slide_older
+
+const GROUP: u16 = 0xf003
+const SHAPE: u16 = 0xf004
+const RULES: u16 = 0xf005
+const GROUP_SPACE: u16 = 0xf009
+const SHAPE_ATOM: u16 = 0xf00a
+const OPTIONS: u16 = 0xf00b
+const TEXT_BOX: u16 = 0xf00d
+const CHILD_ANCHOR: u16 = 0xf00f
+const CLIENT_ANCHOR: u16 = 0xf010
+const CLIENT_DATA: u16 = 0xf011
+const CONNECTION: u16 = 0xf012
+const OPTIONS_2: u16 = 0xf121
+const OPTIONS_3: u16 = 0xf122
+
+/// How deep groups may be nested. What reads the new file has a limit of its own.
+const MAX_DEPTH: u64 = 24
+/// Places far outside of any slide are cut here, so that sums stay in range.
+const FAR: i32 = 1000000
+/// Shapes that follow each other.
+const MAX_FOLLOWED: u64 = 4
+
+/// Counts what a file is made of, so that no file has more than anyone could use.
+@derive(Copy, Show)
+pub struct Budget { pub left: u64 }
+
+/// Takes some of what is left. False when nothing is left then.
+pub fn Budget.spend(mut b: Budget, pieces: u64) -> bool {
+    let is_enough = b.left > pieces
+    b.left = if is_enough { b.left - pieces } else { 0 }
+    is_enough
+}
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+
+/// The rectangle between two corners in any order.
+pub fn Area.new(left: i32, top: i32, right: i32, bottom: i32) -> Area {
+    let (a, b, c, d) = (i32_clamped(left, 0 - FAR, FAR), i32_clamped(top, 0 - FAR, FAR), i32_clamped(right, 0 - FAR, FAR), i32_clamped(bottom, 0 - FAR, FAR))
+    Area { left: std.num.min(a, c), top: std.num.min(b, d), right: std.num.max(a, c), bottom: std.num.max(b, d) }
+}
+
+pub fn Area.width(a: Area) -> i32 { a.right - a.left }
+
+pub fn Area.height(a: Area) -> i32 { a.bottom - a.top }
+
+/// The same middle with the sides swapped.
+fn Area.turned(a: Area) -> Area {
+    let left = (a.left + a.right - a.height()) / 2
+    let top = (a.top + a.bottom - a.width()) / 2
+    Area { left, top, right: left + a.height(), bottom: top + a.width() }
+}
+
+fn is_next_to(a: i32, b: i32) -> bool { a - b <= 1 && b - a <= 1 }
+
+fn Area.is_near(a: Area, b: Area) -> bool {
+    is_next_to(a.left, b.left) && is_next_to(a.top, b.top) && is_next_to(a.right, b.right) && is_next_to(a.bottom, b.bottom)
+}
+
+/// Four long numbers: left, top, right and bottom.
+fn wide_area(file: [u8], r: Record) -> Option<Area> {
+    .Some(Area.new(r.i32(file, 0)?, r.i32(file, 4)?, r.i32(file, 8)?, r.i32(file, 12)?))
+}
+
+/// Shapes directly on a slide store the top first, in short or long numbers.
+fn client_area(file: [u8], r: Record) -> Option<Area> {
+    if r.len() >= 16 { return .Some(Area.new(r.i32(file, 4)?, r.i32(file, 0)?, r.i32(file, 8)?, r.i32(file, 12)?)) }
+    .Some(Area.new(r.i16(file, 2)?.to_i32(), r.i16(file, 0)?.to_i32(), r.i16(file, 4)?.to_i32(), r.i16(file, 6)?.to_i32()))
+}
+
+/// A shape as the file stores it.
+pub struct Shape {
+    pub id: u32 = 0,
+    pub kind: u16 = 0,
+    priv flags: u32 = 0,
+    pub props: Props = Props.new(),
+    priv anchor: Option<Area> = .None,
+    /// The place of the shape as the program that wrote the file stores it.
+    pub client_anchor: Option<Record> = .None,
+    /// What the places of the members of a group are measured in.
+    pub space: Option<Area> = .None,
+    pub client: Option<Record> = .None,
+    pub text: Option<Record> = .None,
+}
+
+fn read_shape(file: [u8], record: Record) -> Shape {
+    let s = Shape {}
+    let next = record.first(file)
+    while next is .Some(part) {
+        match part.kind {
+            SHAPE_ATOM => {
+                s.kind = part.instance
+                s.id = part.u32(file, 0) ?? 0
+                s.flags = part.u32(file, 4) ?? 0
+            }
+            GROUP_SPACE => s.space = wide_area(file, part)
+            OPTIONS | OPTIONS_2 | OPTIONS_3 => s.props.read(file, part)
+            CHILD_ANCHOR => s.anchor = wide_area(file, part)
+            CLIENT_ANCHOR => {
+                s.anchor = client_area(file, part)
+                s.client_anchor = .Some(part)
+            }
+            CLIENT_DATA => s.client = .Some(part)
+            TEXT_BOX => s.text = .Some(part)
+            _ => {}
+        }
+        next = record.after(file, part)
+    }
+    s
+}
+
+pub fn Shape.is_background(s: Shape) -> bool { s.flags & 0x400 != 0 }
+
+pub fn Shape.is_deleted(s: Shape) -> bool { s.flags & 0x8 != 0 }
+
+/// Whether the shape is mirrored from left to right, and from top to bottom.
+pub fn Shape.flips(s: Shape) -> (bool, bool) { (s.flags & 0x40 != 0, s.flags & 0x80 != 0) }
+
+/// Degrees clockwise.
+pub fn Shape.rotation(s: Shape) -> f64 { std.f64.rem_euclid(fixed_or_zero(s.props.get(ROTATION)), 360.0) }
+
+/// Where the shape is before it is turned.
+pub fn Shape.area(s: Shape) -> Option<Area> {
+    let area = s.anchor?
+    // Shapes on their side are stored as they look then.
+    let turn = s.rotation()
+    let is_sideways = (turn >= 45.0 && turn < 135.0) || (turn >= 225.0 && turn < 315.0)
+    .Some(if is_sideways { area.turned() } else { area })
+}
+
+pub fn Shape.client_child(s: Shape, file: [u8], kind: u16) -> Option<Record> { s.client?.child(file, kind) }
+
+/// A shape, or a group with what is in it. `shape` is a place in [[Drawing.shapes]].
+pub struct Item { pub shape: u64, pub members: Option<Vec<Item>> = .None }
+
+/// One end of a connector: the shape, and which of its places the connector holds on to.
+@derive(Copy, Eq, Show)
+pub struct End { pub shape: u32, pub site: u32 }
+
+/// The shapes of a slide, a master, a page of notes or a sheet.
+pub struct Drawing {
+    pub shapes: Vec<Shape> = [],
+    pub items: Vec<Item> = [],
+    pub background: Option<Shape> = .None,
+    /// The ends of each connector.
+    pub ends: std.BTreeMap<u32, (Option<End>, Option<End>)> = std.BTreeMap.new(),
+    /// Every shape as a place in `shapes`, groups before what is in them.
+    pub order: Vec<u64> = [],
+    /// The first shape with each id.
+    priv ids: std.BTreeMap<u32, u64> = std.BTreeMap.new(),
+}
+
+/// Reads the drawing of a slide. `budget` ends it when the file has too many shapes.
+pub fn Drawing.of_slide(file: [u8], slide: Record, mut budget: Budget) -> Drawing {
+    let .Some(own) = slide.child(file, 1036) else { return Drawing {} }
+    let .Some(drawing) = own.child(file, 0xf002) else { return Drawing {} }
+    Drawing.of(file, drawing, mut budget)
+}
+
+/// Reads the container that every program keeps its shapes in.
+pub fn Drawing.of(file: [u8], drawing: Record, mut budget: Budget) -> Drawing {
+    let out = Drawing {}
+    let next = drawing.first(file)
+    while next is .Some(part) {
+        match part.kind {
+            GROUP => {
+                out.shapes = []
+                out.items = out.read_members(file, part, 0, mut budget).members ?? []
+            }
+            SHAPE => {
+                let shape = read_shape(file, part)
+                if shape.is_background() { out.background = .Some(shape) }
+            }
+            RULES => out.read_rules(file, part)
+            _ => {}
+        }
+        next = drawing.after(file, part)
+    }
+    out.note_order()
+    out
+}
+
+fn Drawing.read_rules(mut d: Drawing, file: [u8], rules: Record) {
+    let next = rules.first(file)
+    while next is .Some(rule) {
+        if rule.kind == CONNECTION { if rule.u32(file, 12) is .Some(connector) { d.ends.insert(connector, (end_of(file, rule, 4, 16), end_of(file, rule, 8, 20))) } }
+        next = rules.after(file, rule)
+    }
+}
+
+fn end_of(file: [u8], rule: Record, shape: u64, site: u64) -> Option<End> {
+    let end = End { shape: rule.u32(file, shape)?, site: rule.u32(file, site)? }
+    if end.shape != 0 && end.site != std.u32.MAX { .Some(end) } else { .None }
+}
+
+/// Reads a group and what is in it.
+fn Drawing.read_members(mut d: Drawing, file: [u8], group: Record, depth: u64, mut budget: Budget) -> Item {
+    let own: Option<u64> = .None
+    let members: Vec<Item> = []
+    let next = group.first(file)
+    while next is .Some(part) {
+        if !budget.spend(4) { break }
+        if part.kind == SHAPE {
+            let shape = read_shape(file, part)
+            // The first shape of a group stands for the group.
+            if own.is_none() {
+                own = .Some(d.shapes.len())
+                d.shapes.push(shape)
+            } else if !shape.is_deleted() {
+                members.push(Item { shape: d.shapes.len() })
+                d.shapes.push(shape)
+            }
+        } else if part.kind == GROUP && depth < MAX_DEPTH {
+            members.push(d.read_members(file, part, depth + 1, mut budget))
+        }
+        next = group.after(file, part)
+    }
+    if own is .Some(shape) { return Item { shape, members: .Some(members) } }
+    d.shapes.push(Shape {})
+    Item { shape: d.shapes.len() - 1, members: .Some(members) }
+}
+
+fn Drawing.note_order(mut d: Drawing) {
+    let order: Vec<u64> = []
+    list_items(d.items, mut order)
+    for at in order { if !d.ids.contains(d.shapes[at].id) { d.ids.insert(d.shapes[at].id, at) } }
+    d.order = order
+}
+
+fn list_items(items: Vec<Item>, mut order: Vec<u64>) {
+    for item in items {
+        order.push(item.shape)
+        if item.members is .Some(members) { list_items(members, mut order) }
+    }
+}
+
+/// The first shape with an id.
+pub fn Drawing.find(d: Drawing, id: u32) -> Option<view Shape> {
+    let at = d.ids.get_cloned(id)?
+    d.shapes.get_view(at)
+}
+
+/// Finds the shapes that others follow.
+pub struct Masters {
+    pub file: [u8],
+    /// A shape is looked for in the first of them first.
+    pub drawings: Vec<view Drawing>,
+    /// The properties of shapes that say nothing else.
+    pub defaults: view Props,
+}
+
+pub fn Masters.of_shape(m: Masters, shape: Shape) -> Option<view Shape> {
+    let id = shape.props.get(MASTER_SHAPE)?
+    for i in 0..m.drawings.len() { if m.drawings[i].find(id) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+fn props_of(shape: Shape) -> view Props { shape.props }
+
+fn Masters.last(m: Masters) -> view Props { m.defaults }
+
+pub fn Masters.look(m: Masters, shape: Shape) -> Look {
+    let layers: Vec<view Props> = [shape.props]
+    let next = m.of_shape(shape)
+    while next is .Some(master) {
+        if layers.len() >= MAX_FOLLOWED { break }
+        layers.push(props_of(master))
+        next = m.of_shape(master)
+    }
+    layers.push(m.last())
+    Look { file: m.file, layers }
+}

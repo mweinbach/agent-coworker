@@ -1,0 +1,155 @@
+namespace slide_older
+
+const SLIDE_INFO: u16 = 1017
+const DOCUMENT_INFO: u16 = 1025
+const SHOWS: u16 = 0x410
+const SHOW_SLIDES: u16 = 0x412
+const MAX_SHOWS: u64 = 1000
+const MAX_SHOW_SLIDES: u64 = 100000
+
+/// A show with only some of the slides, by their numbers.
+struct CustomShow { name: str, slides: Vec<u32> = [] }
+
+fn custom_shows(file: [u8], document: Record) -> Vec<CustomShow> {
+    let out: Vec<CustomShow> = []
+    let .Some(list) = document.child(file, SHOWS) else { return out }
+    let left = MAX_SHOW_SLIDES
+    let next = list.first(file)
+    while next is .Some(record) {
+        if out.len() >= MAX_SHOWS { break }
+        let show = CustomShow { name: record.string(file, 0) ?? "" }
+        if record.child(file, SHOW_SLIDES) is .Some(ids) {
+            for i in 0..std.num.min(ids.len() / 4, left) { show.slides.push(ids.u32(file, i * 4) ?? 0) }
+        }
+        left -= show.slides.len()
+        out.push(show)
+        next = list.after(file, record)
+    }
+    out
+}
+
+/// The list of custom shows. `links` has the link to each slide by its old number.
+fn custom_shows_xml(shows: Vec<CustomShow>, links: std.BTreeMap<u32, str>) -> str {
+    if shows.len() == 0 { return "" }
+    let out = "<p:custShowLst>"
+    for i in 0..shows.len() {
+        out.push("<p:custShow name=\"${escaped(shows[i].name)}\" id=\"$i\"><p:sldLst>")
+        for slide in shows[i].slides { if links.get_cloned(slide) is .Some(link) { out.push("<p:sld r:id=\"$link\"/>") } }
+        out.push("</p:sldLst></p:custShow>")
+    }
+    out.push("</p:custShowLst>")
+    out
+}
+
+const SIDES: [str; 8] = ["l", "u", "r", "d", "lu", "ru", "ld", "rd"]
+
+/// One of two directions.
+fn way(turn: u8, first: str, second: str) -> str { if turn == 0 { first.clone() } else { second.clone() } }
+
+/// The element for a kind of transition.
+fn transition_effect(kind: u8, turn: u8) -> str {
+    let side = SIDES[std.num.min(turn.to_u64(), 7)]
+    match kind {
+        0 if turn == 1 => "<p:cut thruBlk=\"1\"/>"
+        1 => "<p:random/>"
+        2 => "<p:blinds dir=\"${way(turn, "vert", "horz")}\"/>"
+        3 => "<p:checker dir=\"${way(turn, "horz", "vert")}\"/>"
+        4 => "<p:cover dir=\"$side\"/>"
+        5 => "<p:dissolve/>"
+        6 => "<p:fade thruBlk=\"1\"/>"
+        7 => "<p:pull dir=\"$side\"/>"
+        8 => "<p:randomBar dir=\"${way(turn, "horz", "vert")}\"/>"
+        9 => "<p:strips dir=\"${if turn < 4 { "lu" } else { side }}\"/>"
+        10 => "<p:wipe dir=\"${if turn < 4 { side } else { "l" }}\"/>"
+        11 => "<p:zoom dir=\"${way(turn, "out", "in")}\"/>"
+        13 => "<p:split orient=\"${if turn < 2 { "horz" } else { "vert" }}\" dir=\"${if turn % 2 == 0 { "out" } else { "in" }}\"/>"
+        17 => "<p:diamond/>"
+        18 => "<p:plus/>"
+        19 => "<p:wedge/>"
+        20 => "<p:push dir=\"${if turn < 4 { side } else { "l" }}\"/>"
+        21 => "<p:comb dir=\"${way(turn, "horz", "vert")}\"/>"
+        22 => "<p:newsflash/>"
+        23 => "<p:fade/>"
+        26 => "<p:wheel spokes=\"${std.num.clamp(turn, 1, 8)}\"/>"
+        27 => "<p:circle/>"
+        _ => ""
+    }
+}
+
+const SPEEDS: [str; 3] = ["slow", "med", "fast"]
+
+/// How a slide comes in. None when it says nothing about it.
+fn Writer.transition(mut w: Writer, book: Book, part: str, info: Record) -> Option<str> {
+    let file = book.source.file.view_of()
+    let flags = info.u16(file, 10)?.to_u32()
+    let turn = info.u8(file, 8)?
+    let effect = transition_effect(info.u8(file, 9)?, turn)
+    let sound = ""
+    if bit(flags, 4) {
+        if w.sound(book, part, info.u32(file, 4)?) is .Some(own) {
+            sound = "<p:sndAc><p:stSnd${text_if(bit(flags, 6), " loop=\"1\"")}><p:snd r:embed=\"${own.link}\" name=\"${escaped(own.name)}\"/></p:stSnd></p:sndAc>"
+        }
+    } else if bit(flags, 8) {
+        sound = "<p:sndAc><p:endSnd/></p:sndAc>"
+    }
+    let attrs = text_if(!bit(flags, 0), " advClick=\"0\"")
+    if bit(flags, 10) { attrs.push(" advTm=\"${std.num.min(info.u32(file, 0)?, 86399000)}\"") }
+    if effect == "" && sound == "" && attrs == "" { return .None }
+    let speed = SPEEDS[std.num.min((info.u8(file, 12) ?? 2).to_u64(), 2)]
+    .Some("<p:transition spd=\"$speed\"$attrs>$effect$sound</p:transition>")
+}
+
+/// What a slide says about itself in the show.
+struct SlideSettings {
+    is_hidden: bool = false,
+    /// The transition and the animations.
+    xml: str = "",
+}
+
+fn Writer.slide_settings(mut w: Writer, s: Sheet, slide: Record) -> SlideSettings {
+    let file = s.book.source.file.view_of()
+    let out = SlideSettings {}
+    if slide.child(file, SLIDE_INFO) is .Some(info) {
+        out.is_hidden = (info.u16(file, 10) ?? 0) & 4 != 0
+        out.xml = w.transition(s.book, s.part, info) ?? ""
+    }
+    out.xml.push(w.timing(s, slide))
+    out
+}
+
+/// Writes the settings of the whole show, such as whether it starts over at the end.
+fn Writer.show_settings(mut w: Writer, book: Book, main: str) fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let .Some(info) = book.document.child(file, DOCUMENT_INFO) else { return }
+    let flags = (info.u16(file, 76) ?? 1).to_u32()
+    let attrs = text_if(bit(flags, 7), " loop=\"1\"")
+    attrs.push(text_if(!bit(flags, 6), " showNarration=\"1\""))
+    attrs.push(text_if(bit(flags, 1), " showAnimation=\"0\""))
+    attrs.push(text_if(!bit(flags, 0), " useTimings=\"0\""))
+    let kind = if bit(flags, 5) {
+        "<p:kiosk restart=\"${info.u32(file, 4) ?? 300000}\"/>"
+    } else if bit(flags, 4) {
+        "<p:browse showScrollbar=\"${if bit(flags, 8) { "0" } else { "1" }}\"/>"
+    } else {
+        "<p:present/>"
+    }
+    let slides = shown_slides(book, info, flags)
+    let pen = ""
+    if Color.of_text(info.u32(file, 0) ?? 0xffffffff) is .Some(color) { pen = "<p:penClr>${color.to_xml()}</p:penClr>" }
+    let part = "ppt/presProps.xml"
+    let source = "<p:presentationPr ${slide_files.XMLNS}><p:showPr$attrs>$kind$slides$pen</p:showPr></p:presentationPr>"
+    w.parts.add(part, "$PRESENTATION.presProps+xml", source)?
+    let _ = w.parts.relate(main, "presProps", part)
+}
+
+/// Which slides the show has: some in a row, a custom show, or all.
+fn shown_slides(book: Book, info: Record, flags: u32) -> str {
+    let file = book.source.file.view_of()
+    let (from, to) = (info.u16(file, 8) ?? 0, info.u16(file, 10) ?? 0)
+    if bit(flags, 2) && from > 0 && from <= to { return "<p:sldRg st=\"$from\" end=\"$to\"/>" }
+    if bit(flags, 3) && info.len() >= 76 {
+        let name = utf16_text(file[info.start + 12..info.start + 76])
+        for i in 0..book.shows.len() { if book.shows[i] == name { return "<p:custShow id=\"$i\"/>" } }
+    }
+    "<p:sldAll/>"
+}

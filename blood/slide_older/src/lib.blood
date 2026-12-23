@@ -1,5 +1,20 @@
-/// `slide_older`: reads presentations from before 2007, and makes new ones of them.
+/// `slide_older`: reads presentations from before 2007 (`.ppt`, `.pps` and `.pot`, as [MS-PPT] and [MS-ODRAW] describe them),
+/// and makes new ones of them. [[convert]] is the way in: it gives a deck, and sentences about what did not come along.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - The date that fields show is a parameter, as this package has no clock.
+/// - Pictures in the format of older Macs (PICT) are kept as they are. [[convert_with]] draws them as PNG, like Rust, when
+///   it gets something that can.
+/// - Bitmaps become PNG files with the same pixels, but not always the same bytes. The macros have the same content, but
+///   their container has another order.
+/// - The title, author and other properties are read in the code page that they name. Rust takes the one of western Windows
+///   for Latin-1, which loses quotes and dashes.
+/// - Control characters in the text of WordArt are left out. Rust writes them as only spreadsheets do (`_x0001_`), so
+///   PowerPoint shows that, and keeps U+FFFF, which no XML may have.
+/// - All packed pictures and objects of a file together unpack to at most 1 GiB, and each only once. Rust unpacks an object
+///   again for every shape that shows it.
+/// - A damaged stream only fails itself. Rust doesn't open such a file, as its reader of containers checks all of it first.
+///   Where both refuse a file, one may say that it is damaged and the other that it is not a PowerPoint file.
+/// - Times of effects are added in 64 bits. In Rust, 50 effects of a day each go over the end of 32 bits.
+/// - A comment whose milliseconds are no time keeps its text, but has no date.
 namespace slide_older

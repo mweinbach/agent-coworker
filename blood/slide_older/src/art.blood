@@ -1,0 +1,74 @@
+namespace slide_older
+
+/// What WordArt is made of.
+struct ArtText {
+    kind: u16,
+    text: str,
+    /// Of the shape, in points.
+    width: f64,
+    height: f64,
+    /// The fill, line and shadow of the letters.
+    surface: str,
+}
+
+/// The content of a text body for WordArt, which keeps its bend.
+fn art_body(look: Look, art: ArtText) -> str {
+    let lines = split_lines(art.text)
+    let longest: u64 = 1
+    for line in lines { longest = std.num.max(longest, count_letters(line)) }
+    // The letters fill the shape, whatever size the file mentions.
+    let height = art.height / 1.2 / lines.len().to_f64()
+    let width = art.width / 0.55 / longest.to_f64()
+    let size = whole_text(std.f64.round(std.f64.clamp(std.f64.min(height, width), 4.0, 400.0)) * 100.0)
+    let font = if look.own().text(look.file, ART_FONT) is .Some(name) { "<a:latin typeface=\"${escaped(name)}\"/>" } else { "" }
+    let align = match look.get(ART_ALIGN) ?? 1 { 2 => "l", 3 => "r", _ => "ctr" }
+    let (bold, italic) = (art_flag(look, 5), art_flag(look, 4))
+    let out = std.bytes.Bytes.new()
+    out.push_str("<a:bodyPr wrap=\"none\" lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\" anchor=\"ctr\" fromWordArt=\"1\"><a:prstTxWarp prst=\"${text_warp(art.kind)}\"><a:avLst/></a:prstTxWarp></a:bodyPr><a:lstStyle/>")
+    let paint = line_first(art.surface)
+    for line in lines {
+        out.push_str("<a:p><a:pPr algn=\"$align\"/><a:r><a:rPr sz=\"$size\" b=\"$bold\" i=\"$italic\">$paint$font</a:rPr><a:t>${escaped(line)}</a:t></a:r></a:p>")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn art_flag(look: Look, bit: u32) -> str { if look.flag(ART_FLAGS, bit) == .Some(true) { "1" } else { "0" } }
+
+/// Lines come before fills inside letters.
+fn line_first(surface: str) -> str {
+    let from = surface.find("<a:ln") catch { NotFound => return surface.clone() }
+    let end = surface.find_from("</a:ln>", from) catch { NotFound => return surface.clone() }
+    let to = end + 7
+    "${surface[from..to]}${surface[..from]}${surface[to..]}"
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b != '\r' && b != '\n' && b != 0x0b { continue }
+        out.push(text[from..i].clone())
+        from = i + 1
+    }
+    out.push(text[from..].clone())
+    out
+}
+
+fn count_letters(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 0xc0 != 0x80 { count += 1 } }
+    count
+}
+
+const WARPS: [str; 40] = [
+    "textPlain", "textStop", "textTriangle", "textTriangleInverted", "textChevron", "textChevronInverted", "textRingInside",
+    "textRingOutside", "textArchUp", "textArchDown", "textCircle", "textButton", "textArchUpPour", "textArchDownPour",
+    "textCirclePour", "textButtonPour", "textCurveUp", "textCurveDown", "textCascadeUp", "textCascadeDown", "textWave1",
+    "textWave2", "textDoubleWave1", "textWave4", "textInflate", "textDeflate", "textInflateBottom", "textDeflateBottom",
+    "textInflateTop", "textDeflateTop", "textDeflateInflate", "textDeflateInflateDeflate", "textFadeRight", "textFadeLeft",
+    "textFadeUp", "textFadeDown", "textSlantUp", "textSlantDown", "textCanUp", "textCanDown",
+]
+
+/// How the text of a kind of WordArt bends.
+fn text_warp(kind: u16) -> str { if kind >= 136 && kind < 176 { "${WARPS[(kind - 136).to_u64()]}" } else { "${WARPS[0]}" } }

@@ -1,0 +1,59 @@
+namespace slide_older
+
+/// What the animations of a slide know about its shapes, and what they have come to.
+struct Cast {
+    /// The shapes as places in the drawing. When several have the same number, the last counts.
+    by_id: std.BTreeMap<u32, u64> = std.BTreeMap.new(),
+    /// The paragraphs of the shapes that something asked for.
+    texts: std.BTreeMap<u32, Vec<Span>> = std.BTreeMap.new(),
+    /// Whether nothing is left out.
+    is_whole: bool = true,
+    /// Steps are numbered in the order they are stored.
+    next_id: u32 = 1,
+    written: std.BTreeSet<u32> = std.BTreeSet.new(),
+    waited_for: std.BTreeSet<u32> = std.BTreeSet.new(),
+}
+
+fn Cast.shape(c: Cast, s: Sheet, id: u32) -> Option<view Shape> {
+    let at = c.by_id.get_cloned(id)?
+    s.drawing.shapes.get_view(at)
+}
+
+/// Whether a shape is an ordinary one with text. Only those have a list of builds.
+fn Cast.has_text(c: Cast, s: Sheet, id: u32) -> bool {
+    let .Some(shape) = c.shape(s, id) else { return false }
+    shape.text.is_some() && shape.client_child(s.book.source.file, REFERENCE).is_none()
+}
+
+/// The element that plays the sound or movie of a shape.
+fn Cast.player(c: Cast, s: Sheet, id: u32) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let number = c.shape(s, id)?.client_child(file, REFERENCE)?.u32(file, 0)?
+    match s.book.objects.get_view(number)? { .Sound(_) | .SoundFile(_) => .Some("audio"), .Movie(_) => .Some("video"), _ => .None }
+}
+
+/// The paragraphs of a shape.
+fn Writer.spans(mut w: Writer, s: Sheet, mut c: Cast, id: u32) -> Vec<Span> {
+    if c.texts.get_cloned(id) is .Some(known) { return known }
+    let found: Vec<Span> = []
+    if c.shape(s, id) is .Some(shape) { if w.body_of(s, shape) is .Some(body) { found = body.paragraphs(s.book.source.file) } }
+    c.texts.insert(id, found.clone())
+    found
+}
+
+/// The `p:timing` element of a slide, or nothing when nothing moves.
+fn Writer.timing(mut w: Writer, s: Sheet, slide: Record) -> str {
+    let file = s.book.source.file.view_of()
+    let c = Cast {}
+    for at in s.drawing.order { c.by_id.insert(s.drawing.shapes[at].id, at) }
+    let made: Option<str> = .None
+    let root: Option<Record> = .None
+    let tag = extension(file, slide, "___PPT10")
+    if tag is .Some(own) { root = own.child(file, TIME_NODE) }
+    if root is .Some(first) { made = w.timeline(s, mut c, tag ?? first, first) } else { made = w.effects(s, mut c) }
+    if !c.is_whole { w.note(.SomeAnimations) }
+    made ?? ""
+}
+
+/// Whole paragraphs of the text of a shape.
+fn paragraphs_xml(first: u64, last: u64) -> str { "<p:txEl><p:pRg st=\"$first\" end=\"$last\"/></p:txEl>" }

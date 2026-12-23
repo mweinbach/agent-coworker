@@ -1,0 +1,369 @@
+namespace slide_older
+
+const TEXT_HEADER: u16 = 3999
+const CHARS: u16 = 4000
+const TEXT_STYLE: u16 = 4001
+const RULER: u16 = 4006
+const BYTES: u16 = 4008
+const NEWER_STYLE: u16 = 4012
+const LINK_RANGE: u16 = 4063
+const SLIDE_NUMBER: u16 = 4056
+const DATE: u16 = 4087
+const FIXED_DATE: u16 = 4088
+const HEADER_FIELD: u16 = 4089
+const FOOTER_FIELD: u16 = 4090
+const RTF_DATE: u16 = 4117
+
+const MAX_UNITS: u64 = 2000000
+const MAX_MARKS: u64 = 20000
+
+/// The kind of text that is none of a placeholder.
+const OTHER: u16 = 4
+
+const PARAGRAPH_END: u16 = 0x0d
+const LINE_END: u16 = 0x0b
+
+/// Something that stands for one character of the text.
+@derive(Copy, Eq, Show)
+enum FieldKind {
+    SlideNumber,
+    /// The date of today, in one of thirteen formats.
+    Date(u8),
+    /// The date in the settings of headers and footers.
+    FixedDate,
+    Header,
+    Footer,
+}
+
+@derive(Copy, Eq, Show)
+struct Field { at: u64, kind: FieldKind }
+
+/// A click on a part of the text.
+@derive(Eq, Show)
+struct TextLink { from: u64, to: u64, click: Click }
+
+/// One text as it is stored.
+struct Body {
+    /// Which text style of the master it has.
+    kind: u16,
+    units: Vec<u16> = [],
+    style: Option<Record> = .None,
+    ruler: Option<Record> = .None,
+    newer: Option<Record> = .None,
+    fields: Vec<Field> = [],
+    links: Vec<TextLink> = [],
+}
+
+/// The records in a record.
+fn children(file: [u8], record: Record) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let next = record.first(file)
+    while next is .Some(one) {
+        out.push(one)
+        next = record.after(file, one)
+    }
+    out
+}
+
+/// Splits a list of records into the texts that they describe.
+fn bodies_of(file: [u8], records: Vec<Record>) -> Vec<Body> {
+    let out: Vec<Body> = []
+    let click: Option<Click> = .None
+    for record in records {
+        if record.kind == TEXT_HEADER {
+            out.push(Body { kind: std.num.min(record.u32(file, 0) ?? 4, 8).to_u16() })
+            continue
+        }
+        if out.len() == 0 {
+            if record.kind != CHARS && record.kind != BYTES { continue }
+            out.push(Body { kind: OTHER })
+        }
+        let last = out.len() - 1
+        match record.kind {
+            // What the pointer does over text isn't kept. The click is.
+            INTERACTION => click = if record.instance == 0 { Click.read(file, record) } else { .None }
+            LINK_RANGE => out[last].add_link(file, record, std.mem.take(mut click))
+            _ => out[last].read(file, record)
+        }
+    }
+    out
+}
+
+fn Body.add_link(mut b: Body, file: [u8], range: Record, click: Option<Click>) {
+    let .Some(does) = click else { return }
+    let .Some(from) = range.u32(file, 0) else { return }
+    let .Some(to) = range.u32(file, 4) else { return }
+    if from < to && b.links.len() < MAX_MARKS { b.links.push(TextLink { from: from.to_u64(), to: to.to_u64(), click: does.clone() }) }
+}
+
+fn Body.read(mut b: Body, file: [u8], record: Record) {
+    match record.kind {
+        CHARS => {
+            b.units = []
+            for i in 0..std.num.min(record.len() / 2, MAX_UNITS) { b.units.push(std.bytes.load_u16_le(file, record.start + i * 2)) }
+        }
+        BYTES => {
+            b.units = []
+            for i in 0..std.num.min(record.len(), MAX_UNITS) { b.units.push(file[record.start + i].to_u16()) }
+        }
+        TEXT_STYLE => b.style = .Some(record)
+        RULER => b.ruler = .Some(record)
+        SLIDE_NUMBER => b.add_field(file, record, .SlideNumber)
+        DATE => b.add_field(file, record, .Date(record.u8(file, 4) ?? 0))
+        RTF_DATE => b.add_field(file, record, .Date(0))
+        FIXED_DATE => b.add_field(file, record, .FixedDate)
+        HEADER_FIELD => b.add_field(file, record, .Header)
+        FOOTER_FIELD => b.add_field(file, record, .Footer)
+        _ => {}
+    }
+}
+
+fn Body.add_field(mut b: Body, file: [u8], record: Record, kind: FieldKind) {
+    if b.fields.len() < MAX_MARKS { b.fields.push(Field { at: (record.u32(file, 0) ?? 0xffffffff).to_u64(), kind }) }
+}
+
+struct ParaRun { end: u64, level: u64, para: Para }
+
+@derive(Copy)
+struct CharRun {
+    end: u64,
+    look: CharLook,
+    /// The low part of the number of its newer settings.
+    tag: u64,
+    newer: Option<u64> = .None,
+}
+
+/// The settings of a text by where they end. The last ones go on without an end.
+struct Runs { paras: Vec<ParaRun> = [], chars: Vec<CharRun> = [] }
+
+/// Neighbouring runs with the same tag share one item of the newer list. Items whose number doesn't fit the tag are skipped.
+fn number_runs(mut runs: Vec<CharRun>, items: u64) {
+    let next: u64 = 0
+    let item: Option<u64> = .None
+    for i in 0..runs.len() {
+        if i == 0 || runs[i - 1].tag != runs[i].tag {
+            item = .None
+            for at in next..std.num.min(items, next + 16) {
+                if at % 16 == runs[i].tag {
+                    item = .Some(at)
+                    next = at + 1
+                    break
+                }
+            }
+        }
+        runs[i].newer = item
+    }
+}
+
+/// The text of fields that comes from the settings of headers and footers.
+@derive(Eq, Show)
+struct FieldText {
+    date: str = "",
+    /// The format of the date when it is always the one of today.
+    today: Option<u8> = .None,
+    header: str = "",
+    footer: str = "",
+    /// The number of the slide. Masters have none.
+    number: Option<u64> = .None,
+}
+
+/// Whether nobody can see any of the text.
+fn Body.is_blank(b: Body) -> bool {
+    for unit in b.units { if unit != PARAGRAPH_END && unit != LINE_END && unit != 0x20 { return false } }
+    true
+}
+
+/// The text's own margins and tabs for each level.
+fn Body.ruler(b: Body, file: [u8]) -> Option<Vec<Para>> { .Some(read_ruler(file, b.ruler?)) }
+
+fn Body.runs(b: Body, file: [u8]) -> Runs {
+    let out = Runs {}
+    // Runs before a damaged place still count.
+    if b.style is .Some(style) { let _ = out.read(file, style, b.units.len() + 1) }
+    out.paras.push(ParaRun { end: std.u64.MAX, level: 0, para: Para {} })
+    out.chars.push(CharRun { end: std.u64.MAX, look: CharLook {}, tag: 0 })
+    out
+}
+
+fn Runs.read(mut runs: Runs, file: [u8], style: Record, total: u64) -> Option<bool> {
+    let r = Reader.of(style)
+    let end: u64 = 0
+    while end < total {
+        end += std.num.min(r.u32(file)?.to_u64(), total)
+        let level = std.num.min(r.u16(file)?.to_u64(), LEVELS - 1)
+        runs.paras.push(ParaRun { end, level, para: r.para(file)? })
+    }
+    end = 0
+    while end < total {
+        end += std.num.min(r.u32(file)?.to_u64(), total)
+        let char = r.char(file)?
+        runs.chars.push(CharRun { end, look: char.look, tag: char.tag })
+    }
+    .Some(true)
+}
+
+/// A paragraph without the mark at its end.
+@derive(Copy, Eq, Show)
+struct Span { start: u64, end: u64, level: u64 }
+
+fn Body.paragraphs(b: Body, file: [u8]) -> Vec<Span> {
+    let runs = b.runs(file)
+    let out: Vec<Span> = []
+    let (run, start): (u64, u64) = (0, 0)
+    for at in 0..=b.units.len() {
+        if at < b.units.len() && b.units[at] != PARAGRAPH_END { continue }
+        while runs.paras[run].end <= start { run += 1 }
+        out.push(Span { start, end: at, level: runs.paras[run].level })
+        start = at + 1
+    }
+    out
+}
+
+/// The settings of the first character and its paragraph.
+fn Body.first_look(b: Body, file: [u8]) -> Level {
+    let runs = b.runs(file)
+    Level { para: runs.paras[0].para.clone(), char: runs.chars[0].look }
+}
+
+/// Numbering that later versions added.
+fn Body.newer_paras(b: Body, file: [u8]) -> Vec<Para> {
+    let out: Vec<Para> = []
+    if b.newer is .Some(record) { let _ = read_newer_paras(file, record, mut out) }
+    out
+}
+
+fn read_newer_paras(file: [u8], record: Record, mut out: Vec<Para>) -> Option<bool> {
+    let r = Reader.of(record)
+    while !r.is_at_end() {
+        out.push(r.newer_para(file)?)
+        if !r.skip_newer_char(file) { return .None }
+        let mask = r.u32(file)?
+        for at in [0u32, 1, 2, 6] { if bit(mask, at) { let _ = r.u16(file)? } }
+        if bit(mask, 5) { let _ = r.u32(file)? }
+        if bit(mask, 9) { for _ in 0..std.num.min(r.u32(file)?, 1000) { let _ = r.u32(file)? } }
+    }
+    .Some(true)
+}
+
+/// Where runs, fields, links and paragraphs begin and end.
+fn Body.cuts(b: Body, chars: Vec<CharRun>) -> Vec<u64> {
+    let end = b.units.len()
+    let all: Vec<u64> = [0, end]
+    for run in chars { all.push(run.end) }
+    for field in b.fields {
+        all.push(field.at)
+        all.push(field.at + 1)
+    }
+    for link in b.links {
+        all.push(link.from)
+        all.push(link.to)
+    }
+    for i in 0..end {
+        if b.units[i] == LINE_END || b.units[i] == PARAGRAPH_END {
+            all.push(i)
+            all.push(i + 1)
+        }
+    }
+    all.sort()
+    let out: Vec<u64> = []
+    for cut in all { if cut <= end && (out.len() == 0 || out[out.len() - 1] != cut) { out.push(cut) } }
+    out
+}
+
+/// What a text needs to know from where it is.
+struct TextPlace {
+    /// The part that its links and pictures belong to.
+    owner: str,
+    /// The settings in force, with the margins of the text box.
+    levels: Vec<Level>,
+    fields: FieldText,
+}
+
+/// The paragraphs as XML. They end early when the file has more pieces than anyone could use.
+fn Writer.paragraphs(mut w: Writer, book: Book, body: Body, place: TextPlace) -> str {
+    let file = book.source.file.view_of()
+    let runs = body.runs(file)
+    let newer = body.newer_paras(file)
+    number_runs(mut runs.chars, newer.len())
+    let fields = body.fields.clone()
+    fields.sort_by { a, b => std.num.by_key(a, b) { f => f.at } }
+    let links = body.links.clone()
+    links.sort_by { a, b => std.num.by_key(a, b) { l => l.from } }
+    let (para_at, char_at, field_at, link_at): (u64, u64, u64, u64) = (0, 0, 0, 0)
+
+    let out = ""
+    let is_start = true
+    let level: u64 = 0
+    let cuts = body.cuts(runs.chars)
+    for i in 0..cuts.len() {
+        let at = cuts[i]
+        // The end of the text closes the last paragraph.
+        let is_last = i + 1 == cuts.len()
+        while runs.paras[para_at].end <= at { para_at += 1 }
+        while runs.chars[char_at].end <= at { char_at += 1 }
+        while field_at < fields.len() && fields[field_at].at < at { field_at += 1 }
+        while link_at < links.len() && links[link_at].to <= at { link_at += 1 }
+        let run: view CharRun = runs.chars[char_at]
+        if is_start {
+            if !w.budget.spend(1) { return out }
+            is_start = false
+            level = runs.paras[para_at].level
+            let own = runs.paras[para_at].para.clone()
+            if newer.get_view(run.newer ?? newer.len()) is .Some(more) { own.apply(more) }
+            let settings = Settings.over(own, place.levels[level].para)
+            let picture = w.bullet(book, place.owner, settings.wanted_picture())
+            out.push("<a:p>")
+            out.push(para_xml("pPr", level, settings, book.fonts, picture, ""))
+        }
+        let set = run.look.beyond(place.levels[level].char)
+        if is_last || body.units[at] == PARAGRAPH_END {
+            out.push(char_xml("endParaRPr", set, book.fonts, ThemeFont {}, ""))
+            out.push("</a:p>")
+            is_start = true
+            continue
+        }
+        let end = cuts[i + 1]
+        if !w.budget.spend(1 + (end - at) / 64) { break }
+        if body.units[at] == LINE_END {
+            out.push("<a:br>${char_xml("rPr", set, book.fonts, ThemeFont {}, "")}</a:br>")
+            continue
+        }
+        let link = ""
+        if link_at < links.len() && links[link_at].from <= at { link = w.click(book, place.owner, links[link_at].click) ?? "" }
+        let props = char_xml("rPr", set, book.fonts, ThemeFont {}, link)
+        if field_at < fields.len() && fields[field_at].at == at {
+            push_field(mut out, fields[field_at].kind, place.fields, props, book.today)
+        } else {
+            push_run(mut out, props, std.utf16.utf16_to_utf8_lossy(body.units.view_of()[at..end]))
+        }
+    }
+    if !is_start { out.push("</a:p>") }
+    out
+}
+
+fn push_field(mut out: str, kind: FieldKind, texts: FieldText, props: str, today: str) {
+    // A date that follows the calendar is a field however the text refers to it.
+    let own = if kind is .FixedDate { if texts.today is .Some(format) { FieldKind.Date(format) } else { kind } } else { kind }
+    match own {
+        .SlideNumber => out.push(field_xml("slidenum", props, if texts.number is .Some(n) { "$n" } else { "‹#›" }))
+        .Date(format) => out.push(field_xml("datetime${std.num.min(format, 12).to_u64() + 1}", props, today))
+        .FixedDate => push_run(mut out, props, texts.date)
+        .Header => push_run(mut out, props, texts.header)
+        .Footer => push_run(mut out, props, texts.footer)
+    }
+}
+
+fn push_run(mut out: str, props: str, text: str) { if text != "" { out.push("<a:r>$props<a:t>${escaped(text)}</a:t></a:r>") } }
+
+fn field_xml(kind: str, props: str, text: str) -> str {
+    "<a:fld id=\"{B6F15528-21DE-4FAA-801E-634DDDAF4B2B}\" type=\"$kind\">$props<a:t>${escaped(text)}</a:t></a:fld>"
+}
+
+/// The first text of a shape's own text box.
+fn own_body(file: [u8], text_box: Record) -> Option<Body> {
+    let all = bodies_of(file, children(file, text_box))
+    if all.len() == 0 { .None } else { .Some(all[0].clone()) }
+}
+
+/// Which of the outline's texts a text box shows.
+fn outline_index(file: [u8], text_box: Record) -> Option<u64> { .Some(text_box.child(file, 3998)?.u32(file, 0)?.to_u64()) }

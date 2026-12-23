@@ -1,0 +1,127 @@
+namespace slide_older
+
+const LINK: u16 = 4055
+const LINK_ATOM: u16 = 4051
+const ACTION: u16 = 4083
+/// What a click on text or on a shape does.
+const INTERACTION: u16 = 4082
+
+/// A click as the file stores it.
+@derive(Eq, Show)
+struct Click {
+    sound: u32,
+    link: u32,
+    action: u8,
+    jump: u8,
+    flags: u8,
+    kind: u8,
+    /// The macro or custom show that it starts.
+    name: str,
+}
+
+fn Click.read(file: [u8], record: Record) -> Option<Click> {
+    let atom = record.child(file, ACTION)?
+    .Some(Click {
+        sound: atom.u32(file, 0)?, link: atom.u32(file, 4)?, action: atom.u8(file, 8)?, jump: atom.u8(file, 10)?,
+        flags: atom.u8(file, 11)?, kind: atom.u8(file, 12)?, name: record.string(file, 2) ?? "",
+    })
+}
+
+/// Where a link leads: a file or a page, and a place in it.
+struct Target { address: str, place: str }
+
+fn targets_of(file: [u8], list: Record) -> std.BTreeMap<u32, Target> {
+    let out: std.BTreeMap<u32, Target> = std.BTreeMap.new()
+    for link in list.named(file, LINK) {
+        let .Some(atom) = link.child(file, LINK_ATOM) else { continue }
+        let .Some(number) = atom.u32(file, 0) else { continue }
+        out.insert(number, Target { address: link.string(file, 1) ?? "", place: link.string(file, 3) ?? "" })
+    }
+    out
+}
+
+/// The link and the action of an `a:hlinkClick`.
+struct Action { link: str = "", action: str = "" }
+
+const JUMPS: [str; 7] = ["", "nextslide", "previousslide", "firstslide", "lastslide", "lastslideviewed", "endshow"]
+
+/// The `a:hlinkClick` for a click, or nothing when it does nothing in the new file.
+fn Writer.click(mut w: Writer, book: Book, owner: str, click: Click) -> Option<str> {
+    let sound = w.sound(book, owner, click.sound)
+    let found = w.action_of(book, owner, click)
+    if found.is_none() && sound.is_none() { return .None }
+    let does = found ?? Action { action: "ppaction://noaction" }
+    let out = "<a:hlinkClick r:id=\"${does.link}\""
+    if does.action != "" { out.push(" action=\"${does.action}\"") }
+    if click.flags & 1 != 0 { out.push(" highlightClick=\"1\"") }
+    if sound is .Some(s) { out.push("><a:snd r:embed=\"${s.link}\" name=\"${escaped(s.name)}\"/></a:hlinkClick>") } else { out.push("/>") }
+    .Some(out)
+}
+
+fn Writer.action_of(mut w: Writer, book: Book, owner: str, click: Click) -> Option<Action> {
+    match click.action {
+        3 if click.jump >= 1 && click.jump <= 6 => .Some(Action { action: "ppaction://hlinkshowjump?jump=${JUMPS[click.jump.to_u64()]}" })
+        3 | 4 => w.follow(book, owner, click)
+        7 => {
+            for i in 0..book.shows.len() { if book.shows[i] == click.name { return .Some(Action { action: "ppaction://customshow?id=$i" }) } }
+            .None
+        }
+        1 if book.has_macros && click.name != "" => .Some(Action { action: "ppaction://macro?name=${escaped(click.name)}" })
+        1 => {
+            w.note(.LostMacro)
+            .None
+        }
+        2 => {
+            w.note(.Programs)
+            .None
+        }
+        6 => .Some(Action { action: "ppaction://media" })
+        _ => .None
+    }
+}
+
+/// The text before the first comma.
+fn before_comma(text: str) -> str { text[0..text.find(",") catch { NotFound => text.len() }].clone() }
+
+fn Writer.follow(mut w: Writer, book: Book, owner: str, click: Click) -> Option<Action> {
+    let target = book.targets.get_view(click.link)?
+    // `256,1,Title` names a slide of this file.
+    if click.kind == 7 || (target.address == "" && target.place != "") {
+        let number = number_of(before_comma(target.place))?
+        let link = w.parts.relate(owner, "slide", book.slides.get_cloned(number)?)
+        return .Some(Action { link, action: "ppaction://hlinksldjump" })
+    }
+    let url = address_of(target.address, target.place)?
+    let action = match click.kind { 9 => "ppaction://hlinkpres?slideindex=1&amp;slidetitle=", 10 => "ppaction://hlinkfile", _ => "" }
+    .Some(Action { link: w.parts.relate_outside(owner, "hyperlink", url), action })
+}
+
+/// The target of a link as an address. Paths from Windows become ones that every reader accepts.
+fn address_of(stored: str, place: str) -> Option<str> {
+    let target = stored.trim().clone()
+    if target == "" || target.len() > 4096 { return .None }
+    let is_path = !target.contains("://") && !target.starts_with("mailto:")
+    let out = if target.len() > 1 && target.byte(1) == ':' { "file:///" } else if target.starts_with("\\\\") { "file:" } else { "" }
+    for c in target.chars() {
+        if c == '\\' && is_path {
+            out.push("/")
+        } else if c == ' ' {
+            out.push("%20")
+        } else if c < 0x80 && "\"<>\\^`{|}".contains(std.text.from_scalar(c)) {
+            out.push("%${hex_color([c.to_u8(), 0, 0])[0..2]}")
+        } else if c >= 0x20 && !(c >= 0x7f && c <= 0x9f) {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    if place != "" && !target.contains("#") && !is_path { out.push("#${place.replace(" ", "%20")}") }
+    .Some(out)
+}
+
+test "windows paths become addresses" {
+    assert address_of("C:\\My Files\\a.doc", "") == .Some("file:///C:/My%20Files/a.doc")
+    assert address_of("\\\\server\\a.xls", "") == .Some("file://server/a.xls")
+    assert address_of("..\\b.ppt", "3") == .Some("../b.ppt")
+    assert address_of("http://example.com/a b", "part") == .Some("http://example.com/a%20b#part")
+    assert address_of("http://example.com/<\"é\x07", "") == .Some("http://example.com/%3C%22é")
+    assert address_of(" ", "x").is_none()
+}

@@ -1,0 +1,35 @@
+namespace slide_older
+
+/// What did not come along into the new format.
+@derive(Copy, Eq, Ord)
+enum Remark {
+    DamagedMacros,
+    SignedMacros,
+    LostMacro,
+    Controls,
+    LinkedMovies,
+    LinkedSounds,
+    LinkedObjects,
+    Programs,
+    BrokenPictures,
+    WordArt,
+    SomeAnimations,
+    LostTables,
+}
+
+fn Remark.text(r: Remark) -> str {
+    match r {
+        .DamagedMacros => "The macros are damaged and are left out. Buttons that ran one do nothing."
+        .SignedMacros => "The macros were signed, and the new file is not. Office may ask before it runs them."
+        .LostMacro => "Buttons for macros that are not in this file do nothing."
+        .Controls => "Form controls became pictures."
+        .LinkedMovies => "Movies are stored outside of this file. They play in PowerPoint as long as they stay where they are."
+        .LinkedSounds => "Some sounds are stored outside of this file. They play in PowerPoint as long as they stay where they are."
+        .LinkedObjects => "Objects linked to another file became pictures and no longer update."
+        .Programs => "Buttons that started another program do nothing."
+        .BrokenPictures => "Some pictures are damaged and could not be read."
+        .WordArt => "WordArt became text. It is drawn straight here and bent in PowerPoint."
+        .SomeAnimations => "Some animations were too unusual to keep."
+        .LostTables => "Some tables are too irregular and became separate shapes."
+    }
+}

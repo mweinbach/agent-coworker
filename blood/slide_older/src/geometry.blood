@@ -1,0 +1,385 @@
+namespace slide_older
+
+const MAX_COMMANDS: u64 = 50000
+const MAX_GUIDES: u64 = 1024
+
+@derive(Copy, Eq)
+struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+
+/// The element with the outline of a shape that is `w` by `h` in any unit.
+pub fn geometry_xml(look: Look, kind: u16, w: f64, h: f64) -> str {
+    if look.own().data(VERTICES).is_some() { if drawn_outline(look) is .Some(drawn) { return drawn } }
+    let side = std.f64.max(std.f64.min(w, h), 1.0)
+    match kind {
+        // The old trapezoid is wider at the top.
+        8 => {
+            let inset = std.f64.clamp((handle_of(look, 0) ?? 5400).to_f64(), 0.0, UNIT / 2.0)
+            return four_corners([Spot {}, Spot { x: UNIT, y: 0.0 }, Spot { x: UNIT - inset, y: UNIT }, Spot { x: inset, y: UNIT }])
+        }
+        19 => return preset_xml("arc", [turn_of(angle_handle(look, 0, -90.0)), turn_of(angle_handle(look, 1, 0.0))])
+        95 => {
+            let from = angle_handle(look, 0, 180.0)
+            let thickness = 0.5 - (handle_of(look, 1) ?? 5400).to_f64() / UNIT
+            return preset_xml("blockArc", [turn_of(from), turn_of(180.0 - from), thousandths(thickness)])
+        }
+        _ => {}
+    }
+    let .Some(own) = built_in(kind) else { return preset_xml("rect", []) }
+    let values = [(handle_of(look, i) ?? own.starts[i]).to_f64() / UNIT for i in 0..own.starts.len()]
+    let converted = own.handles.convert(values, std.f64.max(w, 1.0) / side, std.f64.max(h, 1.0) / side)
+    preset_xml(own.name, [thousandths(v) for v in converted])
+}
+
+fn handle_of(look: Look, index: u64) -> Option<i32> { look.int(ADJUST + index.to_u16()) }
+
+fn angle_handle(look: Look, index: u64, usual: f64) -> f64 {
+    if handle_of(look, index) is .Some(v) { v.to_f64() / 65536.0 } else { usual }
+}
+
+fn preset_xml(name: str, values: Vec<i64>) -> str {
+    let list = ""
+    let is_numbered = values.len() > 1 || name.contains("Connector")
+    for i in 0..values.len() {
+        let handle = if name == "hexagon" { if i == 0 { "adj" } else { "vf" } } else if is_numbered { "adj${i + 1}" } else { "adj" }
+        list.push("<a:gd name=\"$handle\" fmla=\"val ${values[i]}\"/>")
+    }
+    "<a:prstGeom prst=\"$name\"><a:avLst>$list</a:avLst></a:prstGeom>"
+}
+
+fn four_corners(corners: [Spot; 4]) -> str {
+    let pen = Pen {}
+    for i in 0..4 { pen.command(if i == 0 { "moveTo" } else { "lnTo" }, [corners[i]]) }
+    custom_xml("<a:path w=\"21600\" h=\"21600\">${pen.take()}<a:close/></a:path>")
+}
+
+fn custom_xml(paths: str) -> str {
+    "<a:custGeom><a:avLst/><a:gdLst/><a:ahLst/><a:cxnLst/><a:rect l=\"0\" t=\"0\" r=\"r\" b=\"b\"/><a:pathLst>$paths</a:pathLst></a:custGeom>"
+}
+
+/// Writes the commands of paths, from the corner of the drawing.
+struct Pen {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    corner: Spot = Spot {},
+    at: Spot = Spot {},
+    is_open: bool = false,
+    count: u64 = 0,
+}
+
+/// What was written since the last time.
+fn Pen.take(mut pen: Pen) -> str { std.bytes.Bytes.into_str_lossy(std.mem.replace(mut pen.out, std.bytes.Bytes.new())) }
+
+fn Pen.command(mut pen: Pen, name: str, points: [Spot]) {
+    pen.count += 1
+    if pen.count > MAX_COMMANDS { return }
+    pen.out.push_str("<a:$name>")
+    for i in 0..points.len {
+        pen.out.push_str("<a:pt x=\"${rounded(points[i].x - pen.corner.x, 2e9)}\" y=\"${rounded(points[i].y - pen.corner.y, 2e9)}\"/>")
+        pen.at = points[i]
+    }
+    pen.out.push_str("</a:$name>")
+    pen.is_open = true
+}
+
+fn Pen.ensure_open(mut pen: Pen) {
+    let at = pen.at
+    if !pen.is_open { pen.command("moveTo", [at]) }
+}
+
+@derive(Copy)
+struct Arc {
+    center: Spot,
+    radii: Spot,
+    /// In radians, clockwise.
+    from: f64,
+    sweep: f64,
+    /// Whether it starts a new figure instead of going on with a line.
+    starts: bool,
+}
+
+fn Arc.point(arc: Arc, angle: f64) -> Spot {
+    Spot { x: arc.center.x + arc.radii.x * std.f64.cos(angle), y: arc.center.y + arc.radii.y * std.f64.sin(angle) }
+}
+
+/// Part of an ellipse as curves.
+fn Pen.arc(mut pen: Pen, arc: Arc) {
+    let first = arc.point(arc.from)
+    if arc.starts || !pen.is_open { pen.command("moveTo", [first]) } else if first != pen.at { pen.command("lnTo", [first]) }
+    // Points that are too far away have no angles.
+    if std.f64.is_nan(arc.sweep) { return }
+    let steps = std.f64.clamp(std.f64.ceil(std.f64.abs(arc.sweep) / std.f64.HALF_PI), 1.0, 8.0)
+    let step = arc.sweep / steps
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let a = arc.from
+    for _ in 0..steps.to_u64() {
+        let b = a + step
+        let (p, q) = (arc.point(a), arc.point(b))
+        pen.command("cubicBezTo", [
+            Spot { x: p.x - k * arc.radii.x * std.f64.sin(a), y: p.y + k * arc.radii.y * std.f64.cos(a) },
+            Spot { x: q.x + k * arc.radii.x * std.f64.sin(b), y: q.y - k * arc.radii.y * std.f64.cos(b) },
+            q,
+        ])
+        a = b
+    }
+}
+
+/// Values that points can refer to: handles, formulas, and the edges of the drawing.
+struct Formulas {
+    values: Vec<f64> = [],
+    handles: [f64; 10] = [0.0; 10],
+    /// Left, top, right and bottom.
+    edges: [f64; 4],
+}
+
+fn Formulas.read(look: Look, edges: [f64; 4]) -> Formulas {
+    let out = Formulas { edges }
+    for i in 0..10 { out.handles[i] = (handle_of(look, i) ?? 0).to_f64() }
+    let .Some(data) = look.data(GUIDES) else { return out }
+    let items = Items.of(look.file, data)
+    if items.size != 8 { return out }
+    for i in 0..std.num.min(items.count, MAX_GUIDES) {
+        let item = items.item(i)
+        let head = item.u16(look.file, 0) ?? 0
+        let (a, b, c) = (out.operand(look.file, item, 0), out.operand(look.file, item, 1), out.operand(look.file, item, 2))
+        let result = calculate(head & 0x1fff, a, b, c)
+        out.values.push(if std.f64.is_finite(result) { result } else { 0.0 })
+    }
+    out
+}
+
+/// One of the three numbers of a formula, which may be the name of a value.
+fn Formulas.operand(f: Formulas, file: [u8], item: Record, i: u64) -> f64 {
+    let head = item.u16(file, 0) ?? 0
+    let at = 2 + i * 2
+    if (head.to_u64() >> (13 + i)) & 1 != 0 { f.named(item.u16(file, at) ?? 0) } else { (item.i16(file, at) ?? 0).to_f64() }
+}
+
+fn Formulas.named(f: Formulas, name: u16) -> f64 {
+    if name >= 0x140 && name <= 0x143 { return f.edges[(name - 0x140).to_u64()] }
+    if name >= 0x147 && name <= 0x150 { return f.handles[(name - 0x147).to_u64()] }
+    if name >= 0x400 { f.values.get_cloned((name - 0x400).to_u64()) ?? 0.0 } else { 0.0 }
+}
+
+/// A coordinate, which is a number or, with the top bit set, a formula.
+fn Formulas.coordinate(f: Formulas, value: i32) -> f64 {
+    let raw = value.cast_unsigned()
+    if raw >> 16 == 0x8000 { f.values.get_cloned((raw & 0xffff).to_u64()) ?? 0.0 } else { value.to_f64() }
+}
+
+fn ratio(top: f64, bottom: f64) -> f64 { if bottom == 0.0 { 0.0 } else { top / bottom } }
+
+/// 16.16 degrees as radians.
+fn radians_of_fixed(v: f64) -> f64 { radians_of(v / 65536.0) }
+
+fn calculate(formula: u16, a: f64, b: f64, c: f64) -> f64 {
+    match formula {
+        0 => a + b - c
+        1 => ratio(a * b, c)
+        2 => (a + b) / 2.0
+        3 => std.f64.abs(a)
+        4 => std.f64.min(a, b)
+        5 => std.f64.max(a, b)
+        6 => if a > 0.0 { b } else { c }
+        7 => std.f64.sqrt(a * a + b * b + c * c)
+        8 => degrees_of(std.f64.atan2(b, a)) * 65536.0
+        9 => a * std.f64.sin(radians_of_fixed(b))
+        10 => a * std.f64.cos(radians_of_fixed(b))
+        11 => a * std.f64.cos(std.f64.atan2(c, b))
+        12 => a * std.f64.sin(std.f64.atan2(c, b))
+        13 => std.f64.sqrt(std.f64.max(a, 0.0))
+        14 => a + b * 65536.0 - c * 65536.0
+        15 => {
+            let share = ratio(a, b)
+            c * std.f64.sqrt(std.f64.max(1.0 - share * share, 0.0))
+        }
+        16 => a * std.f64.tan(radians_of_fixed(b))
+        _ => 0.0
+    }
+}
+
+fn path_edge(look: Look, i: u16, usual: i32) -> f64 {
+    (if look.own().get(PATH_LEFT + i) is .Some(v) { v.cast_signed() } else { usual }).to_f64()
+}
+
+/// The outline that a shape draws itself.
+fn drawn_outline(look: Look) -> Option<str> {
+    let own = look.own()
+    let edges: [f64; 4] = [path_edge(look, 0, 0), path_edge(look, 1, 0), path_edge(look, 2, 21600), path_edge(look, 3, 21600)]
+    if edges[2] < edges[0] || edges[3] < edges[1] { return .None }
+    let formulas = Formulas.read(look, edges)
+    let items = Items.of(look.file, own.data(VERTICES)?)
+    let points: Vec<Spot> = []
+    for i in 0..items.count {
+        let item = items.item(i)
+        if items.size == 4 {
+            points.push(Spot { x: (item.i16(look.file, 0) ?? 0).to_f64(), y: (item.i16(look.file, 2) ?? 0).to_f64() })
+        } else if items.size == 8 {
+            points.push(Spot { x: formulas.coordinate(item.i32(look.file, 0) ?? 0), y: formulas.coordinate(item.i32(look.file, 4) ?? 0) })
+        }
+    }
+    if points.is_empty() { return .None }
+    // Some programs leave out the size of the drawing.
+    let (low, high) = (points[0], points[0])
+    for p in points {
+        low = Spot { x: std.f64.min(low.x, p.x), y: std.f64.min(low.y, p.y) }
+        high = Spot { x: std.f64.max(high.x, p.x), y: std.f64.max(high.y, p.y) }
+    }
+    if edges[2] == edges[0] {
+        edges[0] = low.x
+        edges[2] = high.x
+    }
+    if edges[3] == edges[1] {
+        edges[1] = low.y
+        edges[3] = high.y
+    }
+    let segments: Vec<u16> = []
+    if own.data(SEGMENTS) is .Some(data) {
+        let list = Items.of(look.file, data)
+        for i in 0..list.count { if list.item(i).u16(look.file, 0) is .Some(segment) { segments.push(segment) } }
+    }
+    if segments.is_empty() { segments = plain_segments(own.get(PATH_KIND) ?? 1, points.len()) }
+    let figure = Figure { points, width: whole_text(edges[2] - edges[0]), height: whole_text(edges[3] - edges[1]) }
+    figure.pen.corner = Spot { x: edges[0], y: edges[1] }
+    let paths = figure.draw(segments)
+    if paths == "" { .None } else { .Some(custom_xml(paths)) }
+}
+
+/// Drawings without segments join all of their points the same way.
+fn plain_segments(kind: u32, points: u64) -> Vec<u16> {
+    let rest = std.num.min(points - std.num.min(points, 1), 0x1fff).to_u16()
+    let out: Vec<u16> = [0x4000, if kind == 2 || kind == 3 { 0x2000 | (rest / 3) } else { rest }]
+    if kind == 1 || kind == 3 { out.push(0x6001) }
+    out.push(0x8000)
+    out
+}
+
+/// A drawing on its way to paths.
+struct Figure {
+    points: Vec<Spot>,
+    /// How many points are used.
+    used: u64 = 0,
+    width: str,
+    height: str,
+    pen: Pen = Pen {},
+    has_fill: bool = true,
+    has_line: bool = true,
+    out: str = "",
+}
+
+fn Figure.next(mut f: Figure) -> Option<Spot> {
+    let point = f.points.get_cloned(f.used)?
+    f.used += 1
+    .Some(point)
+}
+
+fn Figure.left(f: Figure) -> u64 { f.points.len() - f.used }
+
+/// Ends the path that is being drawn.
+fn Figure.finish(mut f: Figure) {
+    let drawn = f.pen.take()
+    if drawn != "" {
+        let fill = text_if(!f.has_fill, " fill=\"none\"")
+        let line = text_if(!f.has_line, " stroke=\"0\"")
+        f.out.push("<a:path w=\"${f.width}\" h=\"${f.height}\"$fill$line>$drawn</a:path>")
+    }
+    f.pen.is_open = false
+    f.has_fill = true
+    f.has_line = true
+}
+
+fn Figure.draw(mut f: Figure, segments: Vec<u16>) -> str {
+    for segment in segments {
+        if f.pen.count > MAX_COMMANDS { break }
+        let count = std.num.max((segment & 0x1fff).to_u64(), 1)
+        match segment >> 13 {
+            0 => for _ in 0..std.num.min(count, f.left()) {
+                let .Some(point) = f.next() else { break }
+                f.pen.ensure_open()
+                f.pen.command("lnTo", [point])
+            }
+            1 => for _ in 0..count {
+                if f.left() < 3 {
+                    f.used = f.points.len()
+                    break
+                }
+                let (a, b, c) = (f.points[f.used], f.points[f.used + 1], f.points[f.used + 2])
+                f.used += 3
+                f.pen.ensure_open()
+                f.pen.command("cubicBezTo", [a, b, c])
+            }
+            2 => if f.next() is .Some(point) { f.pen.command("moveTo", [point]) }
+            3 => if f.pen.is_open {
+                f.pen.out.push_str("<a:close/>")
+                f.pen.is_open = false
+            }
+            4 => f.finish()
+            _ => match (segment >> 8) & 0x1f {
+                10 => f.has_fill = false
+                11 => f.has_line = false
+                escape => {
+                    let until = f.used + std.num.min((segment & 0xff).to_u64(), f.left())
+                    f.draw_escape(escape, until)
+                    f.used = until
+                }
+            }
+        }
+    }
+    f.finish()
+    f.out.clone()
+}
+
+/// The circle's share of a control line.
+const CIRCLE: f64 = 0.552285
+
+/// Arcs, quarters of ellipses, and quadratic curves, from the points before `until`.
+fn Figure.draw_escape(mut f: Figure, kind: u16, until: u64) {
+    match kind {
+        // Around a center, with half the size, then the start and sweep in 16.16 degrees.
+        1 | 2 => while until - f.used >= 3 {
+            let (center, radii, angles) = (f.points[f.used], f.points[f.used + 1], f.points[f.used + 2])
+            f.used += 3
+            f.pen.arc(Arc { center, radii, from: one_turn(angles.x), sweep: one_turn(angles.y), starts: kind == 2 })
+        }
+        3 | 4 | 5 | 6 => while until - f.used >= 4 {
+            let box_arc = arc_in_box(f.points[f.used..f.used + 4], kind >= 5)
+            f.used += 4
+            if box_arc is .Some(arc) { f.pen.arc(Arc { starts: kind == 4 || kind == 6, ..arc }) }
+        }
+        7 | 8 => {
+            let is_across = kind == 7
+            while f.used < until {
+                let to = f.points[f.used]
+                f.used += 1
+                f.pen.ensure_open()
+                let from = f.pen.at
+                let (dx, dy) = ((to.x - from.x) * CIRCLE, (to.y - from.y) * CIRCLE)
+                if is_across {
+                    f.pen.command("cubicBezTo", [Spot { x: from.x + dx, y: from.y }, Spot { x: to.x, y: to.y - dy }, to])
+                } else {
+                    f.pen.command("cubicBezTo", [Spot { x: from.x, y: from.y + dy }, Spot { x: to.x - dx, y: to.y }, to])
+                }
+                is_across = !is_across
+            }
+        }
+        9 => while until - f.used >= 2 {
+            let (a, b) = (f.points[f.used], f.points[f.used + 1])
+            f.used += 2
+            f.pen.ensure_open()
+            f.pen.command("quadBezTo", [a, b])
+        }
+        _ => {}
+    }
+}
+
+/// 16.16 degrees as radians, one turn at most.
+fn one_turn(v: f64) -> f64 { std.f64.clamp(radians_of_fixed(v), 0.0 - std.f64.TAU, std.f64.TAU) }
+
+/// Within a box with the first two points as corners, from the direction of the third to that of the fourth.
+fn arc_in_box(p: [Spot], is_clockwise: bool) -> Option<Arc> {
+    let center = Spot { x: (p[0].x + p[1].x) / 2.0, y: (p[0].y + p[1].y) / 2.0 }
+    let radii = Spot { x: std.f64.abs(p[1].x - p[0].x) / 2.0, y: std.f64.abs(p[1].y - p[0].y) / 2.0 }
+    if radii.x == 0.0 || radii.y == 0.0 { return .None }
+    let start = std.f64.atan2((p[2].y - center.y) / radii.y, (p[2].x - center.x) / radii.x)
+    let end = std.f64.atan2((p[3].y - center.y) / radii.y, (p[3].x - center.x) / radii.x)
+    let sweep = if is_clockwise { std.f64.rem_euclid(end - start, std.f64.TAU) } else { 0.0 - std.f64.rem_euclid(start - end, std.f64.TAU) }
+    .Some(Arc { center, radii, from: start, sweep, starts: false })
+}

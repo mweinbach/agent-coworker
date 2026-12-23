@@ -1,0 +1,192 @@
+namespace slide_older
+
+const MAX_STREAM: u64 = 268435456
+const MAX_PROJECT: u64 = 67108864
+/// Saves that added to the file instead of writing it anew.
+const MAX_EDITS: u64 = 2000
+/// Places read from all of the saves together.
+const MAX_PLACES: u64 = 4000000
+
+const USER_EDIT: u16 = 4085
+const PERSIST_DIRECTORY: u16 = 6002
+const DOCUMENT: u16 = 1000
+const CRYPT_SESSION: u16 = 0x2f14
+/// What the stream `Current User` holds when the rest is encrypted.
+const ENCRYPTED: u32 = 0xf3d1c4df
+const LIST: u16 = 2000
+const MACROS: u16 = 1023
+const MACROS_ATOM: u16 = 1024
+const STORAGE: u16 = 4113
+
+const DAMAGED: str = "This PowerPoint 97-2003 file is damaged."
+const PROTECTED: str = "This file is protected with a password. Remove the password in PowerPoint first."
+const TOO_OLD: str = "This file is from PowerPoint 95 or earlier. Open it in PowerPoint 2003 or earlier, or in LibreOffice, and save it as .pptx."
+const NO_POWERPOINT: str = "This is not a PowerPoint file."
+
+fn error(message: str) -> office_files.Error { office_files.Error { message: message.clone() } }
+
+/// The streams of an older file, and where each of its objects is.
+struct Source {
+    /// The stream with the document, and after it the one with the pictures. Every [[Record]] is a place in here.
+    file: Vec<u8>,
+    /// Where the pictures start.
+    pictures: u64,
+    /// The title, the author and other properties.
+    summary: Vec<u8>,
+    /// The number of the object with the macros.
+    macros: Option<u32> = .None,
+    places: std.BTreeMap<u32, u64> = std.BTreeMap.new(),
+    root: u32 = 0,
+}
+
+/// A stream, or nothing when it isn't there or is damaged.
+fn stream(file: office_files.CompoundFile, name: str) -> Option<Vec<u8>> {
+    if !file.is_stream(name) { return .None }
+    let bytes = file.read(name) catch { office_files.Error { .. } => return .None }
+    bytes.truncate(std.num.min(bytes.len(), MAX_STREAM))
+    .Some(bytes)
+}
+
+fn Source.open(move bytes: Vec<u8>) -> Source fails { office_files.Error } {
+    let file = office_files.CompoundFile.open(bytes) catch { office_files.Error { .. } => fail error(DAMAGED) }
+    if file.has("EncryptedPackage") || file.has("EncryptedSummary") { fail error(PROTECTED) }
+    if file.has("PP40") && !file.has("PowerPoint Document") { fail error(TOO_OLD) }
+    // A file saved for both PowerPoint 95 and 97 keeps the newer one in a folder.
+    let folder = if file.has("PP97_DUALSTORAGE") { "PP97_DUALSTORAGE/" } else { "" }
+    let name = "${folder}PowerPoint Document"
+    if !file.is_stream(name) { fail error(NO_POWERPOINT) }
+    let .Some(all) = stream(file, name) else { fail error(DAMAGED) }
+    let current = stream(file, "${folder}Current User") ?? []
+    let user = whole(0, current.len())
+    if user.u32(current, 12) == .Some(ENCRYPTED) { fail error(PROTECTED) }
+    let pictures = all.len()
+    if stream(file, "${folder}Pictures") is .Some(more) { all.push_bytes(more) }
+    let source = Source { file: all, pictures, summary: stream(file, "\x05SummaryInformation") ?? [] }
+    let start: Option<u64> = .None
+    if user.u32(current, 16) is .Some(at) { if source.edit_at(at.to_u64()).is_some() { start = .Some(at.to_u64()) } }
+    if start.is_none() { start = source.last_edit() }
+    let .Some(from) = start else { fail error(DAMAGED) }
+    source.read_edits(from)?
+    let document = source.document()?
+    source.macros = source.macros_of(document)
+    source
+}
+
+fn Source.edit_at(s: Source, at: u64) -> Option<Record> {
+    let record = record_at(s.file, at, s.pictures)?
+    if record.kind == USER_EDIT { .Some(record) } else { .None }
+}
+
+/// The newest save, found by reading through the file when its start isn't known.
+fn Source.last_edit(s: Source) -> Option<u64> {
+    let all = whole(0, s.pictures)
+    let found: Option<u64> = .None
+    let next = all.first(s.file)
+    while next is .Some(record) {
+        if record.kind == USER_EDIT { found = .Some(record.start - 8) }
+        next = all.after(s.file, record)
+    }
+    found
+}
+
+/// Each save lists where changed objects went. The newest place counts.
+fn Source.read_edits(mut s: Source, start: u64) fails { office_files.Error } {
+    let root: Option<u32> = .None
+    let is_locked = false
+    let left = MAX_PLACES
+    let at = start
+    for _ in 0..MAX_EDITS {
+        let .Some(edit) = s.edit_at(at) else { break }
+        if root.is_none() { root = edit.u32(s.file, 16) }
+        is_locked = is_locked || (edit.u32(s.file, 28) ?? 0) != 0
+        if record_at(s.file, (edit.u32(s.file, 12) ?? 0).to_u64(), s.pictures) is .Some(list) {
+            if list.kind == PERSIST_DIRECTORY { read_directory(s.file, list, mut s.places, mut left) }
+        }
+        let previous = (edit.u32(s.file, 8) ?? 0).to_u64()
+        // Each save is after the ones before it, so this ends.
+        if previous == 0 || previous >= at { break }
+        at = previous
+    }
+    let .Some(number) = root else { fail error(DAMAGED) }
+    s.root = number
+    if !is_locked {
+        s.places.for_each { _, place =>
+            if record_at(s.file, place, s.pictures) is .Some(r) { if r.kind == CRYPT_SESSION { is_locked = true } }
+        }
+    }
+    if is_locked { fail error(PROTECTED) }
+}
+
+fn read_directory(file: [u8], list: Record, mut places: std.BTreeMap<u32, u64>, mut left: u64) {
+    let at: u64 = 0
+    while list.u32(file, at) is .Some(head) {
+        at += 4
+        let first = head & 0xfffff
+        for i in 0..head >> 20 {
+            if left == 0 { return }
+            let .Some(place) = list.u32(file, at) else { return }
+            at += 4
+            left -= 1
+            if !places.contains(first + i) { places.insert(first + i, place.to_u64()) }
+        }
+    }
+}
+
+fn Source.object(s: Source, id: u32) -> Option<Record> { record_at(s.file, s.places.get_cloned(id)?, s.pictures) }
+
+/// An object when it is of this kind.
+fn Source.object_of(s: Source, id: u32, kind: u16) -> Option<Record> {
+    let record = s.object(id)?
+    if record.kind == kind { .Some(record) } else { .None }
+}
+
+fn Source.document(s: Source) -> Record fails { office_files.Error } {
+    let .Some(document) = s.object_of(s.root, DOCUMENT) else { fail error(DAMAGED) }
+    document
+}
+
+fn Source.macros_of(s: Source, document: Record) -> Option<u32> {
+    let atom = document.child(s.file, LIST)?.child(s.file, MACROS)?.child(s.file, MACROS_ATOM)?
+    if atom.u32(s.file, 4)? == 0 { return .None }
+    atom.u32(s.file, 0)
+}
+
+/// The macros of a file.
+enum FoundMacros {
+    Nothing,
+    Damaged,
+    /// The `vbaProject.bin` of a new file.
+    Project(Vec<u8>),
+}
+
+fn Source.read_macros(s: Source) -> FoundMacros {
+    let .Some(id) = s.macros else { return .Nothing }
+    let .Some(project) = s.macro_storage(id) else { return .Damaged }
+    let made = vba_projects.extract_project(project) catch { vba_projects.Error { .. } => return .Damaged }
+    match move made { .Some(bytes) => .Project(bytes), .None => .Damaged }
+}
+
+/// The project is a file of its own, which most programs pack.
+fn Source.macro_storage(s: Source, id: u32) -> Option<Vec<u8>> { unpacked(s.file, s.object_of(id, STORAGE)?, MAX_PROJECT) }
+
+/// The content of an object that is packed when its instance is 1.
+fn unpacked(file: [u8], object: Record, most: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if object.instance != 1 {
+        out.push_bytes(object.bytes(file))
+        return .Some(out)
+    }
+    if object.len() < 4 { return .None }
+    inflate(file[object.start + 4..object.end], most)
+}
+
+/// Unpacks a zlib stream. One that unpacks to more than `most` is cut there, and one that ends too soon is damaged.
+fn inflate(packed: [u8], most: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: most, size_hint: 0, max_blocks: std.u64.MAX }
+    let how = std.compress.deflate.inflate_zlib_prefix_into(packed, options, mut out) catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => return .None
+    }
+    if how is .NeedInput { return .None }
+    .Some(out)
+}

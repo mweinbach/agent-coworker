@@ -1,0 +1,540 @@
+namespace slide_older
+
+/// How many outline levels the file has settings for.
+const LEVELS: u64 = 5
+
+/// Puts a setting on top of another one when it is there.
+fn put<T: Clone>(mut under: Option<T>, top: Option<T>) { if top.is_some() { under = top.clone() } }
+
+/// A setting when it differs from what is in force already.
+fn new_one<T: Clone + Eq>(own: Option<T>, base: Option<T>) -> Option<T> { if own == base { .None } else { own.clone() } }
+
+/// A place where text goes on after a tab, and how it is aligned there.
+@derive(Copy, Eq, Show)
+struct TabStop { at: i16, kind: u16 }
+
+/// The kind of the numbers of a list, and the first of them.
+@derive(Copy, Eq, Show)
+struct Numbering { kind: u16, start: u16 }
+
+/// The settings of a paragraph. Each may be missing, so that one layer can go on top of another. Lengths are in 576ths of
+/// an inch.
+@derive(Eq, Show)
+struct Para {
+    has_bullet: Option<bool> = .None,
+    bullet_has_font: Option<bool> = .None,
+    bullet_has_color: Option<bool> = .None,
+    bullet_has_size: Option<bool> = .None,
+    bullet: Option<u16> = .None,
+    bullet_font: Option<u16> = .None,
+    bullet_size: Option<i16> = .None,
+    bullet_color: Option<Color> = .None,
+    align: Option<u16> = .None,
+    line: Option<i16> = .None,
+    before: Option<i16> = .None,
+    after: Option<i16> = .None,
+    left: Option<i16> = .None,
+    indent: Option<i16> = .None,
+    tab: Option<i16> = .None,
+    tabs: Option<Vec<TabStop>> = .None,
+    font_align: Option<u16> = .None,
+    rtl: Option<bool> = .None,
+    number: Option<Numbering> = .None,
+    picture: Option<u16> = .None,
+}
+
+/// Puts `top` on top.
+fn Para.apply(mut p: Para, top: Para) {
+    put(mut p.has_bullet, top.has_bullet)
+    put(mut p.bullet_has_font, top.bullet_has_font)
+    put(mut p.bullet_has_color, top.bullet_has_color)
+    put(mut p.bullet_has_size, top.bullet_has_size)
+    put(mut p.bullet, top.bullet)
+    put(mut p.bullet_font, top.bullet_font)
+    put(mut p.bullet_size, top.bullet_size)
+    put(mut p.bullet_color, top.bullet_color)
+    put(mut p.align, top.align)
+    put(mut p.line, top.line)
+    put(mut p.before, top.before)
+    put(mut p.after, top.after)
+    put(mut p.left, top.left)
+    put(mut p.indent, top.indent)
+    put(mut p.tab, top.tab)
+    put(mut p.tabs, top.tabs)
+    put(mut p.font_align, top.font_align)
+    put(mut p.rtl, top.rtl)
+    put(mut p.number, top.number)
+    put(mut p.picture, top.picture)
+}
+
+/// The settings that differ from `base`.
+fn Para.beyond(p: Para, base: Para) -> Para {
+    Para {
+        has_bullet: new_one(p.has_bullet, base.has_bullet),
+        bullet_has_font: new_one(p.bullet_has_font, base.bullet_has_font),
+        bullet_has_color: new_one(p.bullet_has_color, base.bullet_has_color),
+        bullet_has_size: new_one(p.bullet_has_size, base.bullet_has_size),
+        bullet: new_one(p.bullet, base.bullet),
+        bullet_font: new_one(p.bullet_font, base.bullet_font),
+        bullet_size: new_one(p.bullet_size, base.bullet_size),
+        bullet_color: new_one(p.bullet_color, base.bullet_color),
+        align: new_one(p.align, base.align),
+        line: new_one(p.line, base.line),
+        before: new_one(p.before, base.before),
+        after: new_one(p.after, base.after),
+        left: new_one(p.left, base.left),
+        indent: new_one(p.indent, base.indent),
+        tab: new_one(p.tab, base.tab),
+        tabs: new_one(p.tabs, base.tabs),
+        font_align: new_one(p.font_align, base.font_align),
+        rtl: new_one(p.rtl, base.rtl),
+        number: new_one(p.number, base.number),
+        picture: new_one(p.picture, base.picture),
+    }
+}
+
+/// The settings of characters.
+@derive(Copy, Eq, Show)
+struct CharLook {
+    bold: Option<bool> = .None,
+    italic: Option<bool> = .None,
+    underline: Option<bool> = .None,
+    shadow: Option<bool> = .None,
+    font: Option<u16> = .None,
+    east_asian: Option<u16> = .None,
+    symbol: Option<u16> = .None,
+    size: Option<u16> = .None,
+    color: Option<Color> = .None,
+    position: Option<i16> = .None,
+}
+
+fn CharLook.apply(mut c: CharLook, top: CharLook) {
+    put(mut c.bold, top.bold)
+    put(mut c.italic, top.italic)
+    put(mut c.underline, top.underline)
+    put(mut c.shadow, top.shadow)
+    put(mut c.font, top.font)
+    put(mut c.east_asian, top.east_asian)
+    put(mut c.symbol, top.symbol)
+    put(mut c.size, top.size)
+    put(mut c.color, top.color)
+    put(mut c.position, top.position)
+}
+
+fn CharLook.beyond(c: CharLook, base: CharLook) -> CharLook {
+    CharLook {
+        bold: new_one(c.bold, base.bold),
+        italic: new_one(c.italic, base.italic),
+        underline: new_one(c.underline, base.underline),
+        shadow: new_one(c.shadow, base.shadow),
+        font: new_one(c.font, base.font),
+        east_asian: new_one(c.east_asian, base.east_asian),
+        symbol: new_one(c.symbol, base.symbol),
+        size: new_one(c.size, base.size),
+        color: new_one(c.color, base.color),
+        position: new_one(c.position, base.position),
+    }
+}
+
+/// The settings of an outline level.
+@derive(Eq, Show)
+struct Level { para: Para = Para {}, char: CharLook = CharLook {} }
+
+/// Puts `top` on top.
+fn Level.apply(mut l: Level, top: Level) {
+    l.para.apply(top.para)
+    l.char.apply(top.char)
+}
+
+/// What text looks like when the file doesn't say.
+fn standard_level() -> Level {
+    Level {
+        para: Para {
+            has_bullet: .Some(false), align: .Some(0), line: .Some(100), before: .Some(0), after: .Some(0), left: .Some(0),
+            indent: .Some(0), tab: .Some(576),
+        },
+        char: CharLook {
+            bold: .Some(false), italic: .Some(false), underline: .Some(false), font: .Some(0), size: .Some(18),
+            color: .Some(.Scheme(1)),
+        },
+    }
+}
+
+fn standard_levels() -> Vec<Level> {
+    let out: Vec<Level> = []
+    for _ in 0..LEVELS { out.push(standard_level()) }
+    out
+}
+
+/// Levels that say nothing.
+fn empty_levels() -> Vec<Level> {
+    let out: Vec<Level> = []
+    for _ in 0..LEVELS { out.push(Level {}) }
+    out
+}
+
+/// Whether a bit of a mask is set.
+fn bit(mask: u32, at: u32) -> bool { (mask >> at) & 1 != 0 }
+
+/// A flag, when the mask says that the file sets it.
+fn flag_of(mask: u32, flags: u16, at: u32) -> Option<bool> { if bit(mask, at) { .Some(bit(flags.to_u32(), at)) } else { .None } }
+
+/// Reads the values of a record one after the other.
+@derive(Copy)
+struct Reader { record: Record, at: u64 = 0 }
+
+fn Reader.of(record: Record) -> Reader { Reader { record } }
+
+fn Reader.is_at_end(r: Reader) -> bool { r.at >= r.record.len() }
+
+fn Reader.u16(mut r: Reader, file: [u8]) -> Option<u16> {
+    let value = r.record.u16(file, r.at)?
+    r.at += 2
+    .Some(value)
+}
+
+fn Reader.i16(mut r: Reader, file: [u8]) -> Option<i16> {
+    let value = r.record.i16(file, r.at)?
+    r.at += 2
+    .Some(value)
+}
+
+fn Reader.u32(mut r: Reader, file: [u8]) -> Option<u32> {
+    let value = r.record.u32(file, r.at)?
+    r.at += 4
+    .Some(value)
+}
+
+fn Reader.tabs(mut r: Reader, file: [u8]) -> Option<Vec<TabStop>> {
+    let out: Vec<TabStop> = []
+    for _ in 0..r.u16(file)? {
+        let at = r.i16(file)?
+        out.push(TabStop { at, kind: r.u16(file)? })
+    }
+    .Some(out)
+}
+
+/// The settings of a paragraph. None when the record ends before them.
+fn Reader.para(mut r: Reader, file: [u8]) -> Option<Para> {
+    let mask = r.u32(file)?
+    let out = Para {}
+    if mask & 0xf != 0 {
+        let flags = r.u16(file)?
+        out.has_bullet = flag_of(mask, flags, 0)
+        out.bullet_has_font = flag_of(mask, flags, 1)
+        out.bullet_has_color = flag_of(mask, flags, 2)
+        out.bullet_has_size = flag_of(mask, flags, 3)
+    }
+    if bit(mask, 7) { out.bullet = .Some(r.u16(file)?) }
+    if bit(mask, 4) { out.bullet_font = .Some(r.u16(file)?) }
+    if bit(mask, 6) { out.bullet_size = .Some(r.i16(file)?) }
+    if bit(mask, 5) { out.bullet_color = Color.of_text(r.u32(file)?) }
+    if bit(mask, 11) { out.align = .Some(r.u16(file)?) }
+    if bit(mask, 12) { out.line = .Some(r.i16(file)?) }
+    if bit(mask, 13) { out.before = .Some(r.i16(file)?) }
+    if bit(mask, 14) { out.after = .Some(r.i16(file)?) }
+    if bit(mask, 8) { out.left = .Some(r.i16(file)?) }
+    if bit(mask, 10) { out.indent = .Some(r.i16(file)?) }
+    if bit(mask, 15) { out.tab = .Some(r.i16(file)?) }
+    if bit(mask, 20) { out.tabs = .Some(r.tabs(file)?) }
+    if bit(mask, 16) { out.font_align = .Some(r.u16(file)?) }
+    if (mask >> 17) & 7 != 0 { let _ = r.u16(file)? }
+    if bit(mask, 21) { out.rtl = .Some(r.u16(file)? == 1) }
+    .Some(out)
+}
+
+/// The settings of a run of characters, and `tag`: the low part of the number of its newer settings.
+@derive(Copy)
+struct TaggedLook { look: CharLook, tag: u64 }
+
+fn Reader.char(mut r: Reader, file: [u8]) -> Option<TaggedLook> {
+    let mask = r.u32(file)?
+    let out = CharLook {}
+    let tag: u64 = 0
+    if mask & 0xffff != 0 {
+        let flags = r.u16(file)?
+        out.bold = flag_of(mask, flags, 0)
+        out.italic = flag_of(mask, flags, 1)
+        out.underline = flag_of(mask, flags, 2)
+        out.shadow = flag_of(mask, flags, 4)
+        tag = ((flags >> 10) & 0xf).to_u64()
+    }
+    if bit(mask, 16) { out.font = .Some(r.u16(file)?) }
+    if bit(mask, 21) { out.east_asian = .Some(r.u16(file)?) }
+    if bit(mask, 22) { let _ = r.u16(file)? }
+    if bit(mask, 23) { out.symbol = .Some(r.u16(file)?) }
+    if bit(mask, 17) { out.size = .Some(std.num.clamp(r.u16(file)?, 1, 4000)) }
+    if bit(mask, 18) { out.color = Color.of_text(r.u32(file)?) }
+    if bit(mask, 19) { out.position = .Some(r.i16(file)?) }
+    .Some(TaggedLook { look: out, tag })
+}
+
+/// Numbering and bullets with pictures, which PowerPoint 2000 added.
+fn Reader.newer_para(mut r: Reader, file: [u8]) -> Option<Para> {
+    let mask = r.u32(file)?
+    let out = Para {}
+    if bit(mask, 23) {
+        out.picture = r.u16(file)
+        if out.picture == .Some(0xffff) { out.picture = .None }
+    }
+    let is_numbered = false
+    if bit(mask, 25) { is_numbered = r.u16(file)? != 0 }
+    if bit(mask, 24) {
+        let kind = r.u16(file)?
+        let start = r.u16(file)?
+        if is_numbered { out.number = .Some(Numbering { kind, start: std.num.max(start, 1) }) }
+    } else if is_numbered {
+        out.number = .Some(Numbering { kind: 3, start: 1 })
+    }
+    .Some(out)
+}
+
+/// Goes past newer settings of characters. False when the record ends in them.
+fn Reader.skip_newer_char(mut r: Reader, file: [u8]) -> bool {
+    let .Some(mask) = r.u32(file) else { return false }
+    !bit(mask, 20) || r.u32(file).is_some()
+}
+
+/// Whether the settings of a master for a kind of text start from those of a kind that is read already.
+@derive(Copy)
+enum Start { FromOwn, FromKind }
+
+/// The level that the settings that follow are for. Newer kinds of text name it.
+fn Reader.level(mut r: Reader, file: [u8], i: u64) -> Option<u64> {
+    if r.record.instance < 5 { return .Some(i) }
+    .Some(std.num.min(r.u16(file)?.to_u64(), LEVELS - 1))
+}
+
+/// Puts the settings of a master for one kind of text on top of `levels`. What comes before a damaged place still counts.
+fn read_master_style(file: [u8], atom: Record, mut levels: Vec<Level>, start: Start) {
+    let r = Reader.of(atom)
+    for i in 0..std.num.min((r.u16(file) ?? 0).to_u64(), LEVELS) {
+        let .Some(at) = r.level(file, i) else { return }
+        if at > 0 && start is .FromOwn { levels[at] = levels[at - 1].clone() }
+        let .Some(para) = r.para(file) else { return }
+        levels[at].para.apply(para)
+        let .Some(char) = r.char(file) else { return }
+        levels[at].char.apply(char.look)
+    }
+}
+
+/// The same for numbering and bullets with pictures.
+fn read_newer_master_style(file: [u8], atom: Record, mut levels: Vec<Level>) {
+    let r = Reader.of(atom)
+    for i in 0..std.num.min((r.u16(file) ?? 0).to_u64(), LEVELS) {
+        let .Some(at) = r.level(file, i) else { return }
+        let .Some(para) = r.newer_para(file) else { return }
+        levels[at].para.apply(para)
+        if !r.skip_newer_char(file) { return }
+    }
+}
+
+/// The margins and tabs of a text box for each level.
+fn read_ruler(file: [u8], atom: Record) -> Vec<Para> {
+    let out: Vec<Para> = []
+    for _ in 0..LEVELS { out.push(Para {}) }
+    let _ = read_ruler_into(file, atom, mut out)
+    out
+}
+
+/// Whether the record has everything that it says. The rest of `out` still counts.
+fn read_ruler_into(file: [u8], atom: Record, mut out: Vec<Para>) -> Option<bool> {
+    let r = Reader.of(atom)
+    let mask = r.u32(file)?
+    if bit(mask, 1) { let _ = r.u16(file)? }
+    if bit(mask, 0) {
+        let tab = r.i16(file)?
+        for i in 0..LEVELS { out[i].tab = .Some(tab) }
+    }
+    if bit(mask, 2) {
+        let tabs = r.tabs(file)?
+        for i in 0..LEVELS { out[i].tabs = .Some(tabs.clone()) }
+    }
+    for i in 0..LEVELS {
+        if bit(mask, 3 + i.to_u32()) { out[i].left = .Some(r.i16(file)?) }
+        if bit(mask, 8 + i.to_u32()) { out[i].indent = .Some(r.i16(file)?) }
+    }
+    .Some(true)
+}
+
+/// The names of the fonts of the file.
+struct Fonts { names: Vec<str> = [] }
+
+fn Fonts.name(f: Fonts, index: Option<u16>) -> Option<str> {
+    let name = f.names.get_cloned(index?.to_u64())?
+    if name == "" { .None } else { .Some(name) }
+}
+
+/// The font that is written as the theme's own, and `mj` or `mn` for the theme's font that it is.
+struct ThemeFont { index: Option<u16> = .None, role: str = "" }
+
+const NUMBERS: [str; 41] = [
+    "alphaLcPeriod", "alphaUcPeriod", "arabicParenR", "arabicPeriod", "romanLcParenBoth", "romanLcParenR", "romanLcPeriod",
+    "romanUcPeriod", "alphaLcParenBoth", "alphaLcParenR", "alphaUcParenBoth", "alphaUcParenR", "arabicParenBoth", "arabicPlain",
+    "romanUcParenBoth", "romanUcParenR", "ea1ChsPlain", "ea1ChsPeriod", "circleNumDbPlain", "circleNumWdWhitePlain",
+    "circleNumWdBlackPlain", "ea1ChtPlain", "ea1ChtPeriod", "arabic1Minus", "arabic2Minus", "hebrew2Minus", "ea1JpnKorPlain",
+    "ea1JpnKorPeriod", "arabicDbPlain", "arabicDbPeriod", "thaiAlphaPeriod", "thaiAlphaParenR", "thaiAlphaParenBoth",
+    "thaiNumPeriod", "thaiNumParenR", "thaiNumParenBoth", "hindiAlphaPeriod", "hindiNumPeriod", "ea1JpnChsDbPeriod",
+    "hindiNumParenR", "hindiAlpha1Period",
+]
+
+/// Space around lines and paragraphs: percent of a line, or eighths of a point below zero.
+fn push_spacing(mut out: str, name: str, value: Option<i16>) {
+    let .Some(own) = value else { return }
+    let size = own.to_i64()
+    // More than this isn't allowed in a .pptx.
+    if size >= 0 {
+        out.push("<a:$name><a:spcPct val=\"${std.num.min(size, 13200) * 1000}\"/></a:$name>")
+    } else {
+        out.push("<a:$name><a:spcPts val=\"${std.num.min((0 - size) * 100 / 8, 158400)}\"/></a:$name>")
+    }
+}
+
+/// The settings to write, and all that are in force.
+struct Settings { set: Para, all: Para }
+
+/// The settings of a paragraph over those of its level.
+fn Settings.over(own: Para, base: Para) -> Settings {
+    let set = own.beyond(base)
+    let all = base.clone()
+    all.apply(set)
+    Settings { set, all }
+}
+
+/// Whether the bullet itself is written, and not only its look.
+fn Settings.has_bullet_text(s: Settings) -> bool {
+    s.set.has_bullet.is_some() || (s.all.has_bullet == .Some(true) && (s.set.bullet.is_some() || s.set.number.is_some() || s.set.picture.is_some()))
+}
+
+/// The number of the picture that is the bullet, when [[para_xml]] needs a link to one.
+fn Settings.wanted_picture(s: Settings) -> Option<u16> {
+    if s.has_bullet_text() && s.all.has_bullet == .Some(true) && s.all.number.is_none() { s.all.picture } else { .None }
+}
+
+const ALIGNS: [str; 7] = ["l", "ctr", "r", "just", "dist", "thaiDist", "justLow"]
+const FONT_ALIGNS: [str; 4] = ["base", "t", "ctr", "b"]
+const TAB_ALIGNS: [str; 4] = ["l", "ctr", "r", "dec"]
+
+fn within(v: i64, low: i64, high: i64) -> i64 { std.num.clamp(v, low, high) }
+
+/// The attributes of an `a:pPr` element.
+fn para_attributes(level: u64, set: Para, all: Para) -> str {
+    let out = ""
+    if set.left.is_some() || set.indent.is_some() {
+        let left = (all.left ?? 0).to_i32()
+        let hang = (all.indent ?? 0).to_i32() - left
+        out.push(" marL=\"${within(emu(left), 0, 51206400)}\" indent=\"${within(emu(hang), -51206400, 51206400)}\"")
+    }
+    if level > 0 { out.push(" lvl=\"$level\"") }
+    if set.align is .Some(align) { out.push(" algn=\"${ALIGNS[if align < 7 { align.to_u64() } else { 0 }]}\"") }
+    if set.tab is .Some(tab) { if tab > 0 { out.push(" defTabSz=\"${emu(tab.to_i32())}\"") } }
+    if set.rtl is .Some(rtl) { out.push(if rtl { " rtl=\"1\"" } else { " rtl=\"0\"" }) }
+    if set.font_align is .Some(align) { out.push(" fontAlgn=\"${FONT_ALIGNS[std.num.min(align.to_u64(), 3)]}\"") }
+    out
+}
+
+/// An `a:pPr` or `a:lvlNpPr` element. `picture` is the link to the picture that is the bullet, see
+/// [[Settings.wanted_picture]], and `inside` goes at the end, for the settings of a level's characters.
+fn para_xml(tag: str, level: u64, settings: Settings, fonts: Fonts, picture: Option<str>, inside: str) -> str {
+    let set: view Para = settings.set
+    let attrs = para_attributes(level, set, settings.all)
+    let body = ""
+    push_spacing(mut body, "lnSpc", set.line)
+    push_spacing(mut body, "spcBef", set.before)
+    push_spacing(mut body, "spcAft", set.after)
+    push_bullet(mut body, settings, fonts, picture)
+    if set.tabs is .Some(tabs) {
+        body.push("<a:tabLst>")
+        for i in 0..std.num.min(tabs.len(), 32) {
+            body.push("<a:tab pos=\"${emu(tabs[i].at.to_i32())}\" algn=\"${TAB_ALIGNS[std.num.min(tabs[i].kind.to_u64(), 3)]}\"/>")
+        }
+        body.push("</a:tabLst>")
+    }
+    body.push(inside)
+    if attrs == "" && body == "" { "" } else { "<a:$tag$attrs>$body</a:$tag>" }
+}
+
+fn push_bullet(mut out: str, settings: Settings, fonts: Fonts, picture: Option<str>) {
+    let all: view Para = settings.all
+    let is_on = all.has_bullet == .Some(true)
+    if is_on { push_bullet_look(mut out, settings, fonts) }
+    if !settings.has_bullet_text() { return }
+    if !is_on {
+        out.push("<a:buNone/>")
+        return
+    }
+    if all.number is .Some(number) {
+        let start = if number.start > 1 { " startAt=\"${std.num.min(number.start, 32767)}\"" } else { "" }
+        out.push("<a:buAutoNum type=\"${if number.kind < 41 { NUMBERS[number.kind.to_u64()] } else { "arabicPeriod" }}\"$start/>")
+        return
+    }
+    if picture is .Some(link) {
+        out.push("<a:buBlip><a:blip r:embed=\"$link\"/></a:buBlip>")
+        return
+    }
+    out.push("<a:buChar char=\"${escaped(bullet_text(all.bullet ?? 0x2022))}\"/>")
+}
+
+fn bullet_text(stored: u16) -> str {
+    // Symbol fonts keep their characters in a private range.
+    let code = if stored >= 0xf000 && stored <= 0xf0ff { stored & 0xff } else { stored }
+    let is_text = code >= 0x20 && !(code >= 0x7f && code <= 0x9f) && !(code >= 0xd800 && code <= 0xdfff)
+    std.utf16.utf16_to_utf8_lossy([if is_text { code } else { 0x2022 }])
+}
+
+/// The color, size and font of a bullet. Levels without bullets don't mention what theirs would have.
+fn push_bullet_look(mut out: str, settings: Settings, fonts: Fonts) {
+    let (set, all): (view Para, view Para) = (settings.set, settings.all)
+    let is_new = set.has_bullet.is_some()
+    if set.bullet_has_color.is_some() || set.bullet_color.is_some() || (is_new && all.bullet_has_color.is_some()) {
+        let color: Option<Color> = if all.bullet_has_color == .Some(true) { all.bullet_color } else { .None }
+        if color is .Some(own) { out.push("<a:buClr>${own.to_xml()}</a:buClr>") } else { out.push("<a:buClrTx/>") }
+    }
+    if set.bullet_has_size.is_some() || set.bullet_size.is_some() || (is_new && all.bullet_has_size.is_some()) {
+        let size = if all.bullet_has_size == .Some(true) { (all.bullet_size ?? 0).to_i64() } else { 0 }
+        out.push(if size >= 25 && size <= 400 {
+            "<a:buSzPct val=\"${size * 1000}\"/>"
+        } else if size >= -4000 && size < 0 {
+            "<a:buSzPts val=\"${0 - size * 100}\"/>"
+        } else {
+            "<a:buSzTx/>"
+        })
+    }
+    if set.bullet_has_font.is_some() || set.bullet_font.is_some() || (is_new && all.bullet_has_font.is_some()) {
+        let font: Option<str> = if all.bullet_has_font == .Some(true) { fonts.name(all.bullet_font) } else { .None }
+        if font is .Some(name) { out.push("<a:buFont typeface=\"${escaped(name)}\"/>") } else { out.push("<a:buFontTx/>") }
+    }
+}
+
+const TEXT_SHADOW: str = "<a:effectLst><a:outerShdw blurRad=\"38100\" dist=\"38100\" dir=\"2700000\" algn=\"tl\"><a:srgbClr val=\"000000\"><a:alpha val=\"43137\"/></a:srgbClr></a:outerShdw></a:effectLst>"
+
+fn push_flag(mut out: str, name: str, is_on: Option<bool>) { if is_on is .Some(on) { out.push(if on { " $name=\"1\"" } else { " $name=\"0\"" }) } }
+
+/// An `a:rPr`, `a:endParaRPr` or `a:defRPr` element. `link` goes at the end.
+fn char_xml(tag: str, set: CharLook, fonts: Fonts, theme: ThemeFont, link: str) -> str {
+    let attrs = ""
+    if set.size is .Some(size) { attrs.push(" sz=\"${size.to_u32() * 100}\"") }
+    push_flag(mut attrs, "b", set.bold)
+    push_flag(mut attrs, "i", set.italic)
+    if set.underline is .Some(on) { attrs.push(if on { " u=\"sng\"" } else { " u=\"none\"" }) }
+    if set.position is .Some(position) { attrs.push(" baseline=\"${position.to_i32() * 1000}\"") }
+    let body = ""
+    if set.color is .Some(color) { body.push("<a:solidFill>${color.to_xml()}</a:solidFill>") }
+    if set.shadow is .Some(on) { body.push(if on { TEXT_SHADOW } else { "<a:effectLst/>" }) }
+    push_fonts(mut body, set, fonts, theme)
+    body.push(link)
+    if attrs == "" && body == "" { "" } else { "<a:$tag$attrs>$body</a:$tag>" }
+}
+
+fn push_fonts(mut out: str, set: CharLook, fonts: Fonts, theme: ThemeFont) {
+    let east = if fonts.name(set.east_asian) is .Some(name) { "<a:ea typeface=\"${escaped(name)}\"/>" } else { "" }
+    if set.font.is_none() {
+        out.push(east)
+    } else if theme.index == set.font {
+        for (tag, script) in [("latin", "lt"), ("ea", "ea"), ("cs", "cs")] { out.push("<a:$tag typeface=\"+${theme.role}-$script\"/>") }
+    } else if fonts.name(set.font) is .Some(own) {
+        let name = escaped(own)
+        out.push("<a:latin typeface=\"$name\"/>$east<a:cs typeface=\"$name\"/>")
+    }
+    if fonts.name(set.symbol) is .Some(name) { out.push("<a:sym typeface=\"${escaped(name)}\"/>") }
+}

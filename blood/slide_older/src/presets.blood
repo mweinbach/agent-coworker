@@ -1,0 +1,246 @@
+namespace slide_older
+
+/// Side of the square that most built-in shapes are drawn in.
+const UNIT: f64 = 21600.0
+
+/// How the handles of a shape were counted, which decides how they are counted now.
+@derive(Copy, Eq)
+enum Handles {
+    None,
+    /// As a share of the shape, as now.
+    Same,
+    /// As a share of the width or the height, and now as one of the shorter side.
+    OfWidth,
+    OfHeight,
+    OfWidthLeft,
+    FromMiddle,
+    FromMiddleRound,
+    InnerRadius,
+    /// Callouts list the points of their lines the other way around, across before down.
+    Callout,
+    RightArrow,
+    LeftArrow,
+    DownArrow,
+    UpArrow,
+    UpDownArrow,
+    Quad,
+    CornerArrow,
+    BentArrow,
+    Hexagon,
+    Ribbon,
+    RibbonUp,
+    Wave,
+    FoldedCorner,
+    LeftCallout,
+    RightCallout,
+    UpCallout,
+    DownCallout,
+    LeftRightCallout,
+    UpDownCallout,
+    QuadCallout,
+    Brace,
+    Smile,
+    CurvedRight,
+    CurvedLeft,
+    CurvedUp,
+    CurvedDown,
+    RibbonBent,
+    RibbonBentUp,
+}
+
+/// A built-in shape: its name now, and where its handles are at first.
+struct BuiltIn { name: str, starts: Vec<i32> = [], handles: Handles = .None }
+
+fn preset(name: str) -> Option<BuiltIn> { .Some(BuiltIn { name: name.clone() }) }
+
+fn with_handles(name: str, handles: Handles, move starts: Vec<i32>) -> Option<BuiltIn> { .Some(BuiltIn { name: name.clone(), starts, handles }) }
+
+fn callout(name: str, points: u64) -> Option<BuiltIn> {
+    let starts: Vec<i32> = match points {
+        1 => [-8280, 24300, -1800, 4050]
+        2 => [-10080, 24300, -3600, 4050, -1800, 4050]
+        _ => [23400, 24400, 25200, 21600, 25200, 4050, 23400, 4050]
+    }
+    with_handles("$name$points", .Callout, move starts)
+}
+
+const FLOW_CHARTS: [str; 27] = [
+    "Process", "Decision", "InputOutput", "PredefinedProcess", "InternalStorage", "Document", "Multidocument", "Terminator",
+    "Preparation", "ManualInput", "ManualOperation", "Connector", "PunchedCard", "PunchedTape", "SummingJunction", "Or", "Collate",
+    "Sort", "Extract", "Merge", "OfflineStorage", "OnlineStorage", "MagneticTape", "MagneticDisk", "MagneticDrum", "Display", "Delay",
+]
+
+const ACTION_BUTTONS: [str; 12] = [
+    "Blank", "Home", "Help", "Information", "ForwardNext", "BackPrevious", "End", "Beginning", "Return", "Document", "Sound", "Movie",
+]
+
+/// The built-in shape with this number.
+fn built_in(kind: u16) -> Option<BuiltIn> {
+    if (kind >= 24 && kind <= 31) || (kind >= 136 && kind <= 175) { return preset("rect") }
+    if kind >= 109 && kind <= 135 { return preset("flowChart${FLOW_CHARTS[(kind - 109).to_u64()]}") }
+    if kind >= 189 && kind <= 200 { return preset("actionButton${ACTION_BUTTONS[(kind - 189).to_u64()]}") }
+    match kind {
+        1 | 75 | 201 | 202 => preset("rect")
+        2 => with_handles("roundRect", .Same, [3600])
+        3 => preset("ellipse")
+        4 => preset("diamond")
+        5 => with_handles("triangle", .Same, [10800])
+        6 => preset("rtTriangle")
+        7 => with_handles("parallelogram", .OfWidth, [5400])
+        9 => with_handles("hexagon", .Hexagon, [5400])
+        10 => with_handles("octagon", .Same, [6326])
+        11 => with_handles("plus", .Same, [5400])
+        12 => preset("star5")
+        13 | 14 => with_handles("rightArrow", .RightArrow, [16200, 5400])
+        15 => with_handles("homePlate", .OfWidthLeft, [16200])
+        16 => with_handles("cube", .Same, [5400])
+        17 | 62 => with_handles("wedgeRoundRectCallout", .FromMiddleRound, [1350, 25920])
+        18 | 59 => with_handles("star16", .InnerRadius, [2700])
+        20 => preset("line")
+        21 => with_handles("plaque", .Same, [3600])
+        22 => with_handles("can", .OfHeight, [5400])
+        23 => with_handles("donut", .Same, [5400])
+        32 => preset("straightConnector1")
+        33 => preset("bentConnector2")
+        34 => with_handles("bentConnector3", .Same, [10800])
+        35 => with_handles("bentConnector4", .Same, [10800, 10800])
+        36 => with_handles("bentConnector5", .Same, [10800, 10800, 10800])
+        37 => preset("curvedConnector2")
+        38 => with_handles("curvedConnector3", .Same, [10800])
+        39 => with_handles("curvedConnector4", .Same, [10800, 10800])
+        40 => with_handles("curvedConnector5", .Same, [10800, 10800, 10800])
+        41 | 90 | 178 => callout("callout", 1)
+        42 => callout("callout", 2)
+        43 => callout("callout", 3)
+        44 | 179 => callout("accentCallout", 1)
+        45 => callout("accentCallout", 2)
+        46 => callout("accentCallout", 3)
+        47 | 180 => callout("borderCallout", 1)
+        48 => callout("borderCallout", 2)
+        49 => callout("borderCallout", 3)
+        50 | 181 => callout("accentBorderCallout", 1)
+        51 => callout("accentBorderCallout", 2)
+        52 => callout("accentBorderCallout", 3)
+        53 => with_handles("ribbon", .Ribbon, [5400, 2700])
+        54 => with_handles("ribbon2", .RibbonUp, [5400, 18900])
+        55 => with_handles("chevron", .OfWidthLeft, [16200])
+        56 => preset("pentagon")
+        57 => with_handles("noSmoking", .Same, [2700])
+        58 => with_handles("star8", .InnerRadius, [2538])
+        60 => with_handles("star32", .InnerRadius, [2700])
+        61 => with_handles("wedgeRectCallout", .FromMiddle, [1350, 25920])
+        63 => with_handles("wedgeEllipseCallout", .FromMiddle, [1350, 25920])
+        64 => with_handles("wave", .Wave, [2809, 10800])
+        65 => with_handles("foldedCorner", .FoldedCorner, [18900])
+        66 => with_handles("leftArrow", .LeftArrow, [5400, 5400])
+        67 => with_handles("downArrow", .DownArrow, [16200, 5400])
+        68 => with_handles("upArrow", .UpArrow, [5400, 5400])
+        69 => with_handles("leftRightArrow", .LeftArrow, [4320, 5400])
+        70 => with_handles("upDownArrow", .UpDownArrow, [5400, 4320])
+        71 => preset("irregularSeal1")
+        72 => preset("irregularSeal2")
+        73 => preset("lightningBolt")
+        74 => preset("heart")
+        76 => with_handles("quadArrow", .Quad, [6480, 8640, 4320])
+        77 => with_handles("leftArrowCallout", .LeftCallout, [7200, 5400, 3600, 8100])
+        78 => with_handles("rightArrowCallout", .RightCallout, [14400, 5400, 18000, 8100])
+        79 => with_handles("upArrowCallout", .UpCallout, [7200, 5400, 3600, 8100])
+        80 => with_handles("downArrowCallout", .DownCallout, [14400, 5400, 18000, 8100])
+        81 => with_handles("leftRightArrowCallout", .LeftRightCallout, [5400, 5400, 2700, 8100])
+        82 => with_handles("upDownArrowCallout", .UpDownCallout, [5400, 5400, 2700, 8100])
+        83 => with_handles("quadArrowCallout", .QuadCallout, [5400, 8100, 2700, 9450])
+        84 => with_handles("bevel", .Same, [2700])
+        85 => with_handles("leftBracket", .OfHeight, [1800])
+        86 => with_handles("rightBracket", .OfHeight, [1800])
+        87 => with_handles("leftBrace", .Brace, [1800, 10800])
+        88 => with_handles("rightBrace", .Brace, [1800, 10800])
+        89 => with_handles("leftUpArrow", .CornerArrow, [9257, 18514, 7200])
+        91 => with_handles("bentArrow", .BentArrow, [15126, 2912])
+        92 => with_handles("star24", .InnerRadius, [2700])
+        93 => with_handles("stripedRightArrow", .RightArrow, [16200, 5400])
+        94 => with_handles("notchedRightArrow", .RightArrow, [16200, 5400])
+        96 => with_handles("smileyFace", .Smile, [17520])
+        97 => with_handles("verticalScroll", .Same, [2700])
+        98 => with_handles("horizontalScroll", .Same, [2700])
+        99 | 100 => preset("circularArrow")
+        101 => preset("uturnArrow")
+        102 => with_handles("curvedRightArrow", .CurvedRight, [12960, 19440, 14400])
+        103 => with_handles("curvedLeftArrow", .CurvedLeft, [12960, 19440, 7200])
+        104 => with_handles("curvedUpArrow", .CurvedUp, [12960, 19440, 7200])
+        105 => with_handles("curvedDownArrow", .CurvedDown, [12960, 19440, 14400])
+        106 => with_handles("cloudCallout", .FromMiddle, [1350, 25920])
+        107 => with_handles("ellipseRibbon", .RibbonBent, [5400, 5400, 18900])
+        108 => with_handles("ellipseRibbon2", .RibbonBentUp, [5400, 16200, 2700])
+        176 => preset("flowChartAlternateProcess")
+        177 => preset("flowChartOffpageConnector")
+        182 => with_handles("leftRightUpArrow", .Quad, [6480, 8640, 6171])
+        183 => with_handles("sun", .Same, [5400])
+        184 => with_handles("moon", .OfWidth, [10800])
+        185 => with_handles("bracketPair", .Same, [3600])
+        186 => with_handles("bracePair", .Same, [1800])
+        187 => with_handles("star4", .InnerRadius, [8100])
+        188 => with_handles("doubleWave", .Wave, [1404, 10800])
+        _ => .None
+    }
+}
+
+/// Lines and brackets, which have no inside unless the file says so.
+fn is_open_shape(kind: u16) -> bool {
+    kind == 19 || kind == 20 || is_line(kind) || kind == PICTURE_SHAPE || (kind >= 85 && kind <= 88) || kind == 185 || kind == 186
+}
+
+/// Where the head of a bent arrow ends.
+const BENT_HEAD: f64 = 0.562870370370370370
+/// Where the mouth of a face starts.
+const MOUTH: f64 = 0.764583333333333333
+
+/// The handles as they are counted now. `v` has them as shares of the shape, whose width and height are `w` and `h` times
+/// its shorter side.
+fn Handles.convert(handles: Handles, v: Vec<f64>, w: f64, h: f64) -> Vec<f64> {
+    match handles {
+        .None => []
+        .Same => v.clone()
+        .OfWidth => [v[0] * w]
+        .OfHeight => [v[0] * h]
+        .OfWidthLeft => [(1.0 - v[0]) * w]
+        .FromMiddle => [v[0] - 0.5, v[1] - 0.5]
+        .FromMiddleRound => [v[0] - 0.5, v[1] - 0.5, 0.16667]
+        .InnerRadius => [0.5 - v[0]]
+        .Callout => {
+            let out: Vec<f64> = []
+            for i in 0..v.len() / 2 {
+                out.push(v[v.len() - 1 - i * 2])
+                out.push(v[v.len() - 2 - i * 2])
+            }
+            out
+        }
+        .RightArrow => [1.0 - 2.0 * v[1], (1.0 - v[0]) * w]
+        .LeftArrow => [1.0 - 2.0 * v[1], v[0] * w]
+        .DownArrow => [1.0 - 2.0 * v[1], (1.0 - v[0]) * h]
+        .UpArrow => [1.0 - 2.0 * v[1], v[0] * h]
+        .UpDownArrow => [1.0 - 2.0 * v[0], v[1] * h]
+        .Quad => [1.0 - 2.0 * v[1], 0.5 - v[0], v[2]]
+        .CornerArrow => [2.0 * (v[1] - (v[0] + 1.0) / 2.0), (1.0 - v[0]) / 2.0, v[2]]
+        .BentArrow => [(BENT_HEAD - 2.0 * v[1]) * h, BENT_HEAD / 2.0 * h, (1.0 - v[0]) * w, 0.4375]
+        .Hexagon => [v[0] * w, 1.15470]
+        .Ribbon => [v[1], 1.0 - 2.0 * v[0]]
+        .RibbonUp => [1.0 - v[1], 1.0 - 2.0 * v[0]]
+        .Wave => [v[0], v[1] - 0.5]
+        .FoldedCorner => [1.0 - v[0]]
+        .LeftCallout => [(1.0 - 2.0 * v[3]) * h, (0.5 - v[1]) * h, v[2] * w, 1.0 - v[0]]
+        .RightCallout => [(1.0 - 2.0 * v[3]) * h, (0.5 - v[1]) * h, (1.0 - v[2]) * w, v[0]]
+        .UpCallout => [(1.0 - 2.0 * v[3]) * w, (0.5 - v[1]) * w, v[2] * h, 1.0 - v[0]]
+        .DownCallout => [(1.0 - 2.0 * v[3]) * w, (0.5 - v[1]) * w, (1.0 - v[2]) * h, v[0]]
+        .LeftRightCallout => [(1.0 - 2.0 * v[3]) * h, (0.5 - v[1]) * h, v[2] * w, 1.0 - 2.0 * v[0]]
+        .UpDownCallout => [(1.0 - 2.0 * v[3]) * w, (0.5 - v[1]) * w, v[2] * h, 1.0 - 2.0 * v[0]]
+        .QuadCallout => [1.0 - 2.0 * v[3], 0.5 - v[1], v[2], 1.0 - 2.0 * v[0]]
+        .Brace => [v[0] * h, v[1]]
+        .Smile => [v[0] - MOUTH]
+        .CurvedRight => [(2.0 * v[1] - v[0] - 1.0) * h, (1.0 - v[0]) * h, (1.0 - v[2]) * w]
+        .CurvedLeft => [(2.0 * v[1] - v[0] - 1.0) * h, (1.0 - v[0]) * h, v[2] * w]
+        .CurvedUp => [(2.0 * v[1] - v[0] - 1.0) * w, (1.0 - v[0]) * w, v[2] * h]
+        .CurvedDown => [(2.0 * v[1] - v[0] - 1.0) * w, (1.0 - v[0]) * w, (1.0 - v[2]) * h]
+        .RibbonBent => [v[1], 1.0 - 2.0 * v[0], 1.0 - v[2]]
+        .RibbonBentUp => [1.0 - v[1], 1.0 - 2.0 * v[0], v[2]]
+    }
+}

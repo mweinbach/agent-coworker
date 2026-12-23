@@ -1,0 +1,477 @@
+namespace slide_older
+
+const MASTER_STYLE: u16 = 4003
+const NEWER_MASTER_STYLE: u16 = 4013
+const COLOR_SCHEME: u16 = 2032
+const SLIDE_ATOM: u16 = 1007
+
+const PRESENTATION: str = "application/vnd.openxmlformats-officedocument.presentationml"
+const COLOR_MAP: str = "bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\""
+const SAME_COLORS: str = "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
+
+// Kinds of text. [[OTHER]] is one more.
+const TITLE: u16 = 0
+const BODY: u16 = 1
+const NOTES_TEXT: u16 = 2
+const CENTER_BODY: u16 = 5
+const CENTER_TITLE: u16 = 6
+const HALF_BODY: u16 = 7
+const QUARTER_BODY: u16 = 8
+
+/// The text settings of a master for each kind of text.
+struct Styles {
+    kinds: Vec<Vec<Level>>,
+    /// What titles and texts on layouts start from: the settings of the main master.
+    title: Vec<Level>,
+    body: Vec<Level>,
+}
+
+fn Styles.new(other: Vec<Level>) -> Styles {
+    let kinds: Vec<Vec<Level>> = []
+    for _ in 0..9 { kinds.push(other.clone()) }
+    Styles { kinds, title: other.clone(), body: other.clone() }
+}
+
+/// A title master keeps the settings of the main master as its base.
+@derive(Copy)
+enum MasterKind { Main, Title }
+
+/// Puts the settings of a master on top.
+fn Styles.read(mut s: Styles, file: [u8], master: Record, own: MasterKind) {
+    let atoms = master.named(file, MASTER_STYLE)
+    let newer = if extension(file, master, "___PPT9") is .Some(tag) { tag.named(file, NEWER_MASTER_STYLE) } else { [] }
+    for kind in [TITLE, BODY, NOTES_TEXT, CENTER_BODY, CENTER_TITLE, HALF_BODY, QUARTER_BODY] {
+        let source = if kind == CENTER_TITLE { TITLE } else if kind >= CENTER_BODY { BODY } else { kind }
+        let at = kind.to_u64()
+        if source != kind && own is .Main { s.kinds[at] = s.kinds[source.to_u64()].clone() }
+        let start: Start = if source == kind && own is .Main { .FromOwn } else { .FromKind }
+        for atom in atoms { if atom.instance == kind { read_master_style(file, atom, mut s.kinds[at], start) } }
+        for atom in newer { if atom.instance == kind { read_newer_master_style(file, atom, mut s.kinds[at]) } }
+    }
+    if own is .Main {
+        s.title = s.kinds[TITLE.to_u64()].clone()
+        s.body = s.kinds[BODY.to_u64()].clone()
+    }
+}
+
+fn Styles.of(s: Styles, kind: u16) -> view Vec<Level> { s.kinds[std.num.min(kind.to_u64(), 8)] }
+
+fn Styles.of_place(s: Styles, role: Role, place: Place) -> view Vec<Level> {
+    if place.is_title() { return s.title }
+    if place.is_footer() { return s.of(OTHER) }
+    if role == .Notes || role == .NotesMaster { return s.of(NOTES_TEXT) }
+    s.body
+}
+
+/// The eight colors of a slide's scheme.
+fn colors_of(file: [u8], slide: Record) -> Option<[[u8; 3]; 8]> {
+    let atom = slide.child_of(file, COLOR_SCHEME, 1)?
+    if atom.len() < 31 { return .None }
+    let out: [[u8; 3]; 8] = PLAIN_COLORS
+    for i in 0..8 { for c in 0..3 { out[i][c] = file[atom.start + i * 4 + c] } }
+    .Some(out)
+}
+
+const PLAIN_COLORS: [[u8; 3]; 8] = [
+    [0xff, 0xff, 0xff], [0, 0, 0], [0x80, 0x80, 0x80], [0, 0, 0], [0xbb, 0xe0, 0xe3], [0x33, 0x33, 0x99], [0, 0x99, 0x99], [0x99, 0xcc, 0],
+]
+
+fn mix(color: [u8; 3], other: u32, share: u32) -> [u8; 3] {
+    let out = color
+    for i in 0..3 { out[i] = ((color[i].to_u32() * (100 - share) + other * share) / 100).to_u8() }
+    out
+}
+
+/// The colors in the order of a theme. The old format has only two accents, so the others are made from the colors that old
+/// charts used.
+fn theme_colors(c: [[u8; 3]; 8]) -> [str; 12] {
+    [
+        hex_color(c[1]), hex_color(c[0]), hex_color(c[3]), hex_color(c[2]), hex_color(c[4]), hex_color(c[5]), hex_color(c[6]), hex_color(c[7]),
+        hex_color(mix(c[4], 0xff, 45)), hex_color(mix(c[5], 0, 25)), hex_color(c[6]), hex_color(c[7]),
+    ]
+}
+
+fn scheme_xml(colors: [[u8; 3]; 8]) -> str {
+    let names = theme_colors(colors)
+    let list = ""
+    for i in 0..12 { list.push("<a:${slide_files.COLOR_SLOTS[i]}><a:srgbClr val=\"${names[i]}\"/></a:${slide_files.COLOR_SLOTS[i]}>") }
+    "<a:clrScheme name=\"Slide\">$list</a:clrScheme>"
+}
+
+/// A theme with these colors and fonts.
+fn theme_source(book: Book, colors: [[u8; 3]; 8], major: Option<u16>, minor: Option<u16>) -> str {
+    slide_files.theme_xml("Office Theme", theme_colors(colors), book.fonts.name(major) ?? "Arial", book.fonts.name(minor) ?? "Arial")
+}
+
+/// A placeholder of a layout, with the text settings that slides start from.
+struct Slot { place: Place, area: Area, levels: Vec<Level> }
+
+struct Layout { part: str, slots: Vec<Slot>, is_title: bool }
+
+/// The layouts of all masters, made when the first slide needs them.
+struct Layouts {
+    all: Vec<Layout> = [],
+    /// The places in `all` for each master, by a number of the look.
+    known: Vec<std.BTreeMap<u32, u64>> = [],
+}
+
+/// A title master: a second look for title slides.
+struct TitleMaster { record: Record, drawing: Drawing, styles: Styles, colors: [[u8; 3]; 8] }
+
+struct Master {
+    record: Record,
+    /// The first is 1.
+    number: u64,
+    part: str,
+    drawing: Drawing,
+    styles: Styles,
+    colors: [[u8; 3]; 8],
+    titles: Vec<TitleMaster> = [],
+}
+
+/// Which look a slide has: an arrangement of its own, or a title master.
+@derive(Copy, Eq, Show)
+enum MasterLook { Arrangement(u32), Title(u64) }
+
+/// What a slide takes from its master.
+@derive(Copy)
+struct Follows { objects: bool, colors: bool, background: bool }
+
+fn follows_of(file: [u8], slide: Record) -> Follows {
+    let flags: u16 = 7
+    if slide.child(file, SLIDE_ATOM) is .Some(atom) { flags = atom.u16(file, 20) ?? 7 }
+    Follows { objects: flags & 1 != 0, colors: flags & 2 != 0, background: flags & 4 != 0 }
+}
+
+fn Writer.read_master(mut w: Writer, book: Book, record: Record, number: u64) -> Master {
+    let file = book.source.file.view_of()
+    let styles = Styles.new(book.other)
+    styles.read(file, record, .Main)
+    Master {
+        record, number, part: "ppt/slideMasters/slideMaster$number.xml", drawing: Drawing.of_slide(file, record, mut w.budget), styles,
+        colors: colors_of(file, record) ?? PLAIN_COLORS,
+    }
+}
+
+/// Reads a title master, and gives its number for the main one.
+fn Writer.add_title(mut w: Writer, book: Book, mut master: Master, record: Record) -> u64 {
+    let file = book.source.file.view_of()
+    let styles = master.styles.clone()
+    styles.read(file, record, .Title)
+    let colors = if follows_of(file, record).colors { master.colors } else { colors_of(file, record) ?? master.colors }
+    master.titles.push(TitleMaster { record, drawing: Drawing.of_slide(file, record, mut w.budget), styles, colors })
+    master.titles.len() - 1
+}
+
+/// The shapes that a slide with this look can follow, nearest first.
+fn Master.masters(m: Master, book: Book, look: MasterLook) -> Masters {
+    match look {
+        .Title(at) => Masters { file: book.source.file, drawings: [m.titles[at].drawing, m.drawing], defaults: book.defaults }
+        .Arrangement(_) => Masters { file: book.source.file, drawings: [m.drawing], defaults: book.defaults }
+    }
+}
+
+fn Master.styles_of(m: Master, look: MasterLook) -> view Styles {
+    if look is .Title(at) { return m.titles[at].styles }
+    m.styles
+}
+
+fn Master.colors_of(m: Master, look: MasterLook) -> [[u8; 3]; 8] { if look is .Title(at) { m.titles[at].colors } else { m.colors } }
+
+fn Master.drawing_of(m: Master, look: MasterLook) -> view Drawing {
+    if look is .Title(at) { return m.titles[at].drawing }
+    m.drawing
+}
+
+/// An arrangement of placeholders that stands for others like it, with its name and its type in a .pptx.
+struct Arrangement { kind: u32, name: str, role: str }
+
+fn arrangement(kind: u32) -> Arrangement {
+    match kind {
+        0 | 2 => Arrangement { kind: 0, name: "Title Slide", role: "title" }
+        7 => Arrangement { kind, name: "Title Only", role: "titleOnly" }
+        8 => Arrangement { kind, name: "Two Content", role: "twoObj" }
+        9 => Arrangement { kind, name: "Two Rows", role: "objOverTx" }
+        0xa => Arrangement { kind, name: "Content and Two Contents", role: "objAndTwoObj" }
+        0xb => Arrangement { kind, name: "Two Contents and Content", role: "twoObjAndObj" }
+        0xd => Arrangement { kind, name: "Two Contents over Content", role: "twoObjOverTx" }
+        0xe => Arrangement { kind, name: "Four Contents", role: "fourObj" }
+        0xf => Arrangement { kind, name: "Content", role: "objOnly" }
+        0x10 => Arrangement { kind, name: "Blank", role: "blank" }
+        0x11 | 0x12 => Arrangement { kind: 0x11, name: "Vertical Title and Text", role: "vertTitleAndTx" }
+        _ => Arrangement { kind: 1, name: "Title and Content", role: "obj" }
+    }
+}
+
+/// The layout for a look as a place in `layouts`.
+fn Writer.layout(mut w: Writer, book: Book, master: Master, mut layouts: Layouts, look: MasterLook) -> u64 fails { office_files.Error } {
+    let key: u32 = match look { .Arrangement(kind) => arrangement(kind).kind, .Title(at) => 0x10000 + at.to_u32() }
+    let own = master.number - 1
+    if layouts.known[own].get_cloned(key) is .Some(at) { return at }
+    let part = "ppt/slideLayouts/slideLayout${w.next_layout}.xml"
+    w.next_layout += 1
+    let made = match look {
+        .Arrangement(kind) => w.plain_layout(book, master, arrangement(kind), part)?
+        .Title(at) => w.title_layout(book, master, at, part)?
+    }
+    layouts.known[own].insert(key, layouts.all.len())
+    layouts.all.push(made)
+    layouts.all.len() - 1
+}
+
+/// The placeholder of a title master that slides fill, with the text settings of its text.
+fn title_slot(file: [u8], title: TitleMaster, kinds: [u8], place: Place, usual: u16) -> Option<Slot> {
+    let shape = find_place(file, title.drawing, kinds)?
+    let area = shape.area()?
+    let kind = usual
+    if shape.text is .Some(text_box) { if own_body(file, text_box) is .Some(body) { kind = body.kind } }
+    let levels = title.styles.of(kind).to_owned()
+    if shape.text is .Some(text_box) {
+        if text_box.child(file, RULER) is .Some(atom) {
+            let ruler = read_ruler(file, atom)
+            for i in 0..LEVELS { levels[i].para.apply(ruler[i]) }
+        }
+    }
+    .Some(Slot { place: place.clone(), area, levels })
+}
+
+fn Writer.title_layout(mut w: Writer, book: Book, master: Master, at: u64, part: str) -> Layout fails { office_files.Error } {
+    let file = book.source.file.view_of()
+    let title: view TitleMaster = master.titles[at]
+    let (no_slots, no_texts): (Vec<Slot>, Vec<Body>) = ([], [])
+    let s = Sheet {
+        book, part: part.clone(), role: .Layout, drawing: title.drawing, masters: master.masters(book, .Title(at)), styles: title.styles,
+        slots: no_slots, outline: no_texts, fields: book.footers.text,
+    }
+    w.start(title.drawing)
+    let background = if follows_of(file, title.record).background { "" } else { w.background(s) }
+    let shapes = w.tree(s)
+    let slots: Vec<Slot> = []
+    if title_slot(file, title, [1, 3], Place { kind: "ctrTitle" }, CENTER_TITLE) is .Some(slot) { slots.push(slot) }
+    if title_slot(file, title, [2, 4], Place { kind: "subTitle", index: 1 }, CENTER_BODY) is .Some(slot) { slots.push(slot) }
+    let colors = w.color_override(part, title.colors, master.colors)?
+    let timing = w.timing(s, title.record)
+    let name = if at == 0 { "Title Slide" } else { "Title Slide ${at + 1}" }
+    let source = "<p:sldLayout ${slide_files.XMLNS} type=\"title\" preserve=\"1\" showMasterSp=\"0\"><p:cSld name=\"$name\">$background<p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld>$colors$timing</p:sldLayout>"
+    w.add_layout(master, part, source)?
+    Layout { part: part.clone(), slots, is_title: true }
+}
+
+fn Writer.add_layout(mut w: Writer, master: Master, part: str, source: str) fails { office_files.Error } {
+    w.parts.add(part, "$PRESENTATION.slideLayout+xml", source)?
+    let _ = w.parts.relate(part, "slideMaster", master.part)
+}
+
+const FOOTERS: [(u8, str); 3] = [(7, "dt"), (9, "ftr"), (8, "sldNum")]
+
+fn Writer.plain_layout(mut w: Writer, book: Book, master: Master, own: Arrangement, part: str) -> Layout fails { office_files.Error } {
+    let slots: Vec<Slot> = []
+    let shapes = ""
+    let plans = plan_of(book, master, own.kind)
+    for n in 0..plans.len() {
+        let plan: view Plan = plans[n]
+        let levels = master.styles.of(plan.text).to_owned()
+        let list = w.levels(book, part, levels, master.styles.of_place(.Slide, plan.place), ThemeFont {})
+        let is_title = plan.place.is_title()
+        let words = if is_title { "Click to edit Master title style" } else { "Click to edit Master text styles" }
+        let flow = text_if(plan.place.is_vertical, " vert=\"eaVert\"")
+        let name = if is_title { "Title" } else { "Content Placeholder" }
+        shapes.push("<p:sp><p:nvSpPr><p:cNvPr id=\"${n + 2}\" name=\"$name ${n + 1}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>${plan.place.to_xml()}</p:nvPr></p:nvSpPr><p:spPr>${plain_frame(plan.area)}</a:xfrm></p:spPr><p:txBody><a:bodyPr$flow/><a:lstStyle>$list</a:lstStyle><a:p><a:r><a:rPr/><a:t>$words</a:t></a:r></a:p></p:txBody></p:sp>")
+        slots.push(Slot { place: plan.place.clone(), area: plan.area, levels })
+    }
+    let id: u64 = 20
+    for (atom, kind) in FOOTERS {
+        if find_place(book.source.file, master.drawing, [atom]).is_some() {
+            let text = if kind == "sldNum" { field_xml("slidenum", "", "‹#›") } else { "" }
+            shapes.push("<p:sp><p:nvSpPr><p:cNvPr id=\"$id\" name=\"Footer Placeholder ${id - 1}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>${footer_place(kind).to_xml()}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p>$text</a:p></p:txBody></p:sp>")
+        }
+        id += 1
+    }
+    let source = "<p:sldLayout ${slide_files.XMLNS} type=\"${own.role}\" preserve=\"1\"><p:cSld name=\"${own.name}\"><p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld>$SAME_COLORS</p:sldLayout>"
+    w.add_layout(master, part, source)?
+    Layout { part: part.clone(), slots, is_title: own.kind == 0 }
+}
+
+/// A placeholder that a layout gets.
+struct Plan { place: Place, area: Area, text: u16 }
+
+/// Thousandths of a length.
+fn thousandths_of(length: i32, part: i32) -> i32 { (length.to_i64() * part.to_i64() / 1000).to_i32() }
+
+/// A part of an area, in thousandths.
+fn part_of(a: Area, left: i32, top: i32, right: i32, bottom: i32) -> Area {
+    let (w, h) = (a.width(), a.height())
+    Area.new(a.left + thousandths_of(w, left), a.top + thousandths_of(h, top), a.left + thousandths_of(w, right), a.top + thousandths_of(h, bottom))
+}
+
+fn area_of_place(file: [u8], drawing: Drawing, kinds: [u8]) -> Option<Area> { find_place(file, drawing, kinds)?.area() }
+
+/// The parts of the text's place that the placeholders of an arrangement have, in thousandths, with the kind of their text.
+fn parts_of_body(kind: u32) -> Vec<([i32; 4], u16)> {
+    match kind {
+        8 => [([0, 0, 490, 1000], HALF_BODY), ([510, 0, 1000, 1000], HALF_BODY)]
+        9 => [([0, 0, 1000, 485], HALF_BODY), ([0, 515, 1000, 1000], HALF_BODY)]
+        0xa => [([0, 0, 490, 1000], HALF_BODY), ([510, 0, 1000, 485], QUARTER_BODY), ([510, 515, 1000, 1000], QUARTER_BODY)]
+        0xb => [([0, 0, 490, 485], QUARTER_BODY), ([0, 515, 490, 1000], QUARTER_BODY), ([510, 0, 1000, 1000], HALF_BODY)]
+        0xd => [([0, 0, 490, 485], QUARTER_BODY), ([510, 0, 1000, 485], QUARTER_BODY), ([0, 515, 1000, 1000], HALF_BODY)]
+        0xe => [
+            ([0, 0, 490, 485], QUARTER_BODY), ([510, 0, 1000, 485], QUARTER_BODY), ([0, 515, 490, 1000], QUARTER_BODY),
+            ([510, 515, 1000, 1000], QUARTER_BODY),
+        ]
+        7 => []
+        _ => [([0, 0, 1000, 1000], BODY)]
+    }
+}
+
+/// Where the placeholders of an arrangement go, from the title and text of the master.
+fn plan_of(book: Book, master: Master, kind: u32) -> Vec<Plan> {
+    let file = book.source.file.view_of()
+    let slide = Area { left: 0, top: 0, right: book.width, bottom: book.height }
+    let title = area_of_place(file, master.drawing, [1, 3]) ?? part_of(slide, 50, 40, 950, 207)
+    let body = area_of_place(file, master.drawing, [2, 4]) ?? part_of(slide, 50, 233, 950, 893)
+    match kind {
+        0 => {
+            // Some programs write a master of its own for title slides.
+            let is_centered = find_place(file, master.drawing, [4]).is_some()
+            [
+                Plan { place: Place { kind: "ctrTitle" }, area: if is_centered { title } else { part_of(slide, 75, 311, 925, 525) }, text: CENTER_TITLE },
+                Plan { place: Place { kind: "subTitle", index: 1 }, area: if is_centered { body } else { part_of(slide, 150, 567, 850, 822) }, text: CENTER_BODY },
+            ]
+        }
+        0xf => [Plan { place: Place { kind: "", index: 1 }, area: Area.new(title.left, title.top, body.right, body.bottom), text: BODY }]
+        0x10 => []
+        0x11 => {
+            let split = body.left + thousandths_of(body.width(), 760)
+            let main = Area.new(body.left, title.top, split - thousandths_of(body.width(), 20), body.bottom)
+            [
+                Plan { place: Place { kind: "title", is_vertical: true }, area: Area.new(split, title.top, body.right, body.bottom), text: TITLE },
+                Plan { place: Place { kind: "", index: 1, is_vertical: true }, area: main, text: BODY },
+            ]
+        }
+        _ => {
+            let out = [Plan { place: Place { kind: "title" }, area: title, text: TITLE }]
+            for (sides, text) in parts_of_body(kind) {
+                out.push(Plan { place: Place { kind: "", index: out.len() }, area: part_of(body, sides[0], sides[1], sides[2], sides[3]), text })
+            }
+            out
+        }
+    }
+}
+
+/// The first shape that is a placeholder of one of these kinds.
+fn find_place(file: [u8], drawing: Drawing, kinds: [u8]) -> Option<view Shape> {
+    for at in drawing.order {
+        let kind: Option<u8> = .None
+        if drawing.shapes[at].client_child(file, PLACEHOLDER) is .Some(atom) { kind = atom.u8(file, 4) }
+        for one in kinds { if kind == .Some(one) { return drawing.shapes.get_view(at) } }
+    }
+    .None
+}
+
+/// Writes the master and its theme, after every layout that slides need is there.
+fn Writer.finish_master(mut w: Writer, book: Book, master: Master, mut layouts: Layouts) fails { office_files.Error } {
+    // What people look for when they add a slide
+    let first: MasterLook = if master.titles.len() == 0 { .Arrangement(0) } else { .Title(0) }
+    for look in [first, .Arrangement(1), .Arrangement(8), .Arrangement(7), .Arrangement(0x10)] { let _ = w.layout(book, master, mut layouts, look)? }
+    let (no_slots, no_texts): (Vec<Slot>, Vec<Body>) = ([], [])
+    let s = Sheet {
+        book, part: master.part.clone(), role: .Master, drawing: master.drawing, masters: master.masters(book, .Arrangement(0)), styles: master.styles,
+        slots: no_slots, outline: no_texts, fields: book.footers.text,
+    }
+    w.start(master.drawing)
+    let background = w.background(s)
+    let shapes = w.tree(s)
+    let timing = w.timing(s, master.record)
+    let major = master.styles.of(TITLE)[0].char.font
+    let minor = master.styles.of(BODY)[0].char.font
+    let styles = ""
+    for (tag, kind, index, role) in [("titleStyle", TITLE, major, "mj"), ("bodyStyle", BODY, minor, "mn"), ("otherStyle", OTHER, minor, "mn")] {
+        let levels = w.levels(book, master.part, master.styles.of(kind), empty_levels(), ThemeFont { index, role: role.clone() })
+        styles.push("<p:$tag>$levels</p:$tag>")
+    }
+    let list = ""
+    for (_, at) in layouts.known[master.number - 1].entries_cloned() {
+        let link = w.parts.relate(master.part, "slideLayout", layouts.all[at].part)
+        list.push("<p:sldLayoutId id=\"${w.fresh_master_id()}\" r:id=\"$link\"/>")
+    }
+    let source = "<p:sldMaster ${slide_files.XMLNS} preserve=\"1\"><p:cSld>$background<p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld><p:clrMap $COLOR_MAP/><p:sldLayoutIdLst>$list</p:sldLayoutIdLst>$timing<p:txStyles>$styles</p:txStyles></p:sldMaster>"
+    w.parts.add(master.part, "$PRESENTATION.slideMaster+xml", source)?
+    let theme = "ppt/theme/theme${master.number}.xml"
+    w.parts.add(theme, slide_files.THEME_TYPE, theme_source(book, master.colors, major, minor))?
+    let _ = w.parts.relate(master.part, "theme", theme)
+}
+
+fn notes_master_source(shapes: str, style: str) -> str {
+    "<p:notesMaster ${slide_files.XMLNS}><p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val=\"bg1\"/></a:solidFill><a:effectLst/></p:bgPr></p:bg><p:spTree>${slide_files.TREE_HEAD}$shapes</p:spTree></p:cSld><p:clrMap $COLOR_MAP/><p:notesStyle>$style</p:notesStyle></p:notesMaster>"
+}
+
+/// The `p:bg` element for the background of a drawing.
+fn Writer.background(mut w: Writer, s: Sheet) -> str {
+    let .Some(shape) = s.drawing.background else { return "" }
+    let fill = w.fill(s.book, s.part, s.masters.look(shape), 1) ?? "<a:noFill/>"
+    if fill == "<a:noFill/>" { fill = "<a:solidFill>${Color.Scheme(0).to_xml()}</a:solidFill>" }
+    "<p:bg><p:bgPr>$fill<a:effectLst/></p:bgPr></p:bg>"
+}
+
+/// The color part of a slide: nothing special, or colors of its own.
+fn Writer.color_override(mut w: Writer, part: str, own: [[u8; 3]; 8], master: [[u8; 3]; 8]) -> str fails { office_files.Error } {
+    if own == master { return SAME_COLORS }
+    let name = "ppt/theme/themeOverride${w.next_override}.xml"
+    w.next_override += 1
+    let source = "<a:themeOverride xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">${scheme_xml(own)}</a:themeOverride>"
+    w.parts.add(name, "application/vnd.openxmlformats-officedocument.themeOverride+xml", source)?
+    let _ = w.parts.relate(part, "themeOverride", name)
+    "<p:clrMapOvr><a:overrideClrMapping $COLOR_MAP/></p:clrMapOvr>"
+}
+
+/// The dates, footers and numbers that slides show.
+struct Footers { text: FieldText = FieldText {}, date: bool = false, number: bool = false, footer: bool = false }
+
+fn footers_of(file: [u8], record: Record) -> Footers {
+    let (format, flags): (u16, u16) = (0, 0)
+    if record.child(file, 4058) is .Some(atom) {
+        format = std.num.min(atom.u16(file, 0) ?? 0, 12)
+        flags = atom.u16(file, 2) ?? 0
+    }
+    let text = FieldText {
+        date: record.string(file, 0) ?? "", header: record.string(file, 1) ?? "", footer: record.string(file, 2) ?? "",
+        today: if flags & 2 != 0 { .Some(format.to_u8()) } else { .None },
+    }
+    Footers { text, date: flags & 1 != 0, number: flags & 8 != 0, footer: flags & 32 != 0 }
+}
+
+/// The dates, footers and numbers of a slide, which the master only has places for.
+fn Writer.footer_shapes(mut w: Writer, s: Sheet, master: Drawing, on: Footers) -> str {
+    let file = s.book.source.file.view_of()
+    let out = ""
+    for (atom, kind) in FOOTERS {
+        let is_on = match kind { "dt" => on.date, "ftr" => on.footer && on.text.footer != "", _ => on.number }
+        if !is_on || w.has_kind(kind) { continue }
+        let .Some(shape) = find_place(file, master, [atom]) else { continue }
+        let .Some(text_box) = shape.text else { continue }
+        let .Some(body) = own_body(file, text_box) else { continue }
+        let number = w.fresh_id()
+        let place = footer_place(kind)
+        let text = w.paragraphs_of(s, body, s.levels(body, .Footer))
+        out.push("<p:sp><p:nvSpPr><p:cNvPr id=\"$number\" name=\"${label_of_place(place)} ${number - 1}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>${place.to_xml()}</p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>$text</p:txBody></p:sp>")
+    }
+    out
+}
+
+/// What text looks like outside of placeholders, as the file's environment says.
+fn other_levels(file: [u8], environment: Option<Record>) -> Vec<Level> {
+    let levels = standard_levels()
+    let .Some(own) = environment else { return levels }
+    let all = Level {}
+    if own.child(file, 4004) is .Some(atom) {
+        let r = Reader.of(atom)
+        if r.char(file) is .Some(char) { all.char = char.look }
+    }
+    if own.child(file, 4005) is .Some(atom) {
+        let r = Reader.of(atom)
+        if r.para(file) is .Some(para) { all.para = para }
+    }
+    for i in 0..LEVELS { levels[i].apply(all) }
+    if own.child_of(file, MASTER_STYLE, OTHER) is .Some(atom) { read_master_style(file, atom, mut levels, .FromOwn) }
+    levels
+}

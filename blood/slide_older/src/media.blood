@@ -1,0 +1,210 @@
+namespace slide_older
+
+const STORE: u16 = 0xf001
+const STORE_ENTRY: u16 = 0xf007
+const NO_PLACE: u32 = 0xffffffff
+const MAX_PICTURES: u64 = 100000
+/// The most that one picture or object may unpack to.
+const MAX_UNPACKED: u64 = 67108864
+
+const EMF: u16 = 0xf01a
+const WMF: u16 = 0xf01b
+const PICT: u16 = 0xf01c
+
+const SOUND: u16 = 2022
+const SOUND_DATA: u16 = 2023
+
+/// A picture ready for a new file.
+@derive(Eq, Show)
+pub struct NewPicture {
+    /// The end of the name of its file, without the dot.
+    pub extension: str,
+    pub kind: str,
+    pub bytes: Vec<u8>,
+}
+
+fn is_picture(kind: u16) -> bool { kind >= 0xf018 && kind <= 0xf117 }
+
+fn picture_at(file: [u8], at: u64, end: u64) -> Option<Record> {
+    let record = record_at(file, at, end)?
+    if is_picture(record.kind) { .Some(record) } else { .None }
+}
+
+/// The pictures of a file by number from zero, from the record with the shared settings of its drawings. `stream` is where
+/// the pictures that aren't in there are: the stream with the pictures of a presentation.
+pub fn pictures_of(file: [u8], group: Record, stream: Record) -> Vec<Option<Record>> {
+    let out: Vec<Option<Record>> = []
+    let .Some(store) = store_of(file, group) else { return out }
+    let next = store.first(file)
+    while next is .Some(entry) {
+        if out.len() >= MAX_PICTURES { break }
+        out.push(if entry.kind == STORE_ENTRY { picture_of(file, entry, stream) } else { picture_at(file, entry.start - 8, entry.end) })
+        next = store.after(file, entry)
+    }
+    out
+}
+
+fn store_of(file: [u8], group: Record) -> Option<Record> {
+    let next = group.first(file)
+    while next is .Some(one) {
+        if one.kind == STORE { return .Some(one) }
+        if one.child(file, STORE) is .Some(inner) { return .Some(inner) }
+        next = group.after(file, one)
+    }
+    .None
+}
+
+/// The picture follows its description, or is in the stream for pictures.
+fn picture_of(file: [u8], entry: Record, stream: Record) -> Option<Record> {
+    let name = (entry.u8(file, 33) ?? 0).to_u64()
+    if picture_at(file, entry.start + 36 + name, entry.end) is .Some(inner) { return .Some(inner) }
+    let place = entry.u32(file, 28)?
+    if place == NO_PLACE { return .None }
+    picture_at(file, stream.start + place.to_u64(), stream.end)
+}
+
+/// The picture that fills a shape, among the pictures of the file.
+pub fn fill_record(pictures: Vec<Option<Record>>, look: Look) -> Option<Record> {
+    if look.data(FILL_PICTURE) is .Some(data) { return data.first(look.file) }
+    picture_number(pictures, look.get(FILL_PICTURE)?)
+}
+
+/// The picture with a number, of which the first is 1.
+pub fn picture_number(pictures: Vec<Option<Record>>, number: u32) -> Option<Record> {
+    if number == 0 { return .None }
+    let at = number.to_u64() - 1
+    if at < pictures.len() { pictures[at] } else { .None }
+}
+
+/// How many bytes of checksums come before a picture. Some have two.
+fn checksum_length(instance: u16) -> u64 {
+    match instance { 0x3d5 | 0x217 | 0x543 | 0x46b | 0x6e3 | 0x6e1 | 0x7a9 | 0x6e5 => 32, _ => 16 }
+}
+
+fn has_head(bytes: [u8], head: [u8]) -> bool { bytes.len >= head.len && std.bytes.eq(bytes[0..head.len], head) }
+
+/// Unpacks a picture for a new file. None when it is damaged. `most` is how large a packed one may be. One that Office
+/// can't show anymore keeps the extension `pict`.
+pub fn read_picture(file: [u8], record: Record, most: u64) -> Option<NewPicture> {
+    let skip = checksum_length(record.instance)
+    if record.kind == EMF || record.kind == WMF || record.kind == PICT { return read_metafile(file, record, skip, most) }
+    if record.len() < skip + 1 { return .None }
+    let bytes = file[record.start + skip + 1..record.end]
+    let extension = if has_head(bytes, b"\x89PNG") {
+        "png"
+    } else if has_head(bytes, b"\xff\xd8") {
+        return .Some(NewPicture { extension: "jpg", kind: "image/jpeg", bytes: bytes.to_vec() })
+    } else if has_head(bytes, b"GIF8") {
+        "gif"
+    } else if has_head(bytes, b"II*\x00") || has_head(bytes, b"MM\x00*") {
+        "tiff"
+    } else if has_head(bytes, b"BM") {
+        "bmp"
+    } else {
+        // A bitmap without its file header.
+        return png_of(decode_bitmap(bytes)?)
+    }
+    .Some(NewPicture { extension, kind: "image/$extension", bytes: bytes.to_vec() })
+}
+
+fn png_of(picture: drawing.Picture) -> Option<NewPicture> {
+    let bytes = drawing_raster.encode_png(picture) catch { drawing_raster.Error { .. } => return .None }
+    .Some(NewPicture { extension: "png", kind: "image/png", bytes })
+}
+
+fn decode_picture(bytes: [u8]) -> Option<drawing.Picture> {
+    .Some(drawing_raster.decode(bytes) catch { drawing_raster.Error { .. } => return .None })
+}
+
+/// Reads a bitmap as programs keep it in memory, without the header of a file.
+fn decode_bitmap(bytes: [u8]) -> Option<drawing.Picture> {
+    let all = whole(0, bytes.len)
+    let length = bitmap_header(bytes, all)?
+    if length > bytes.len { return .None }
+    // A whole PNG or JPEG after the header
+    if all.u32(bytes, 0)? >= 40 {
+        let packing = all.u32(bytes, 16)?
+        if packing == 4 || packing == 5 { return decode_picture(bytes[length..bytes.len]) }
+    }
+    if bytes.len > 0xfffffff0 { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 14)
+    out.push_str("BM")
+    out.push_u32_le((bytes.len + 14).to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le((length + 14).to_u32())
+    out.push_bytes(bytes)
+    decode_picture(out)
+}
+
+/// The length of the header and the colors of a bitmap.
+fn bitmap_header(bytes: [u8], all: Record) -> Option<u64> {
+    let size = all.u32(bytes, 0)?.to_u64()
+    if size == 12 {
+        let bits = all.u16(bytes, 10)?.to_u64()
+        return .Some(if bits <= 8 { 12 + (1u64 << bits) * 3 } else { 12 })
+    }
+    let bits = all.u16(bytes, 14)?.to_u64()
+    let used = all.u32(bytes, 32)?.to_u64()
+    let colors = if used == 0 && bits <= 8 { 1u64 << bits } else { std.num.min(used, 256) }
+    let masks: u64 = if size == 40 && all.u32(bytes, 16)? == 3 { 12 } else { 0 }
+    .Some(size + masks + colors * 4)
+}
+
+fn read_metafile(file: [u8], record: Record, skip: u64, most: u64) -> Option<NewPicture> {
+    if record.len() < skip + 34 { return .None }
+    let header = whole(record.start + skip, record.end)
+    let packed = file[header.start + 34..header.end]
+    let bytes = if header.u8(file, 32)? == 0 { inflate(packed, most)? } else { packed.to_vec() }
+    if record.kind == EMF { return .Some(NewPicture { extension: "emf", kind: "image/x-emf", bytes }) }
+    if record.kind == WMF { return .Some(NewPicture { extension: "wmf", kind: "image/x-wmf", bytes: with_size(file, header, bytes) }) }
+    if decode_picture(bytes) is .Some(picture) { if png_of(picture) is .Some(made) { return .Some(made) } }
+    .Some(NewPicture { extension: "pict", kind: "image/pict", bytes })
+}
+
+/// A Windows metafile with the header that tells its size, which `header` has in another way.
+fn with_size(file: [u8], header: Record, bytes: Vec<u8>) -> Vec<u8> {
+    let key = b"\xd7\xcd\xc6\x9a"
+    if has_head(bytes, key) { return bytes.clone() }
+    let units = (header.i32(file, 12) ?? 0).to_f64() - (header.i32(file, 4) ?? 0).to_f64()
+    let inches = (header.i32(file, 20) ?? 0).to_f64() / 914400.0
+    let per_inch: u16 = if units > 0.0 && inches > 0.0 { std.f64.clamp(std.f64.round(units / inches), 1.0, 65535.0).to_u16() } else { 1440 }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 22)
+    out.push_bytes(key)
+    out.push_u16_le(0)
+    for i in 0..4 { out.push_u16_le((i32_clamped(header.i32(file, 4 + i * 4) ?? 0, -32768, 32767).cast_unsigned() & 0xffff).to_u16()) }
+    out.push_u16_le(per_inch)
+    out.push_u32_le(0)
+    let check: u16 = 0
+    for i in 0..10 { check ^= std.bytes.load_u16_le(out, i * 2) }
+    out.push_u16_le(check)
+    out.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The name of the pattern in two colors that a picture is one of.
+pub fn pattern_of(picture: NewPicture) -> Option<str> {
+    let made = decode_picture(picture.bytes)?
+    if made.width != 8 || made.height != 8 || made.rgba.len() < 256 { return .None }
+    // Black stands for the foreground.
+    let bits: Vec<bool> = []
+    for i in 0..64 { bits.push(made.rgba[i * 4] < 128) }
+    drawing_raster.closest_pattern(bits)
+}
+
+/// A sound that the file holds.
+struct Sound { name: str, data: Record }
+
+fn sounds_of(file: [u8], collection: Record) -> std.BTreeMap<u32, Sound> {
+    let out: std.BTreeMap<u32, Sound> = std.BTreeMap.new()
+    for sound in collection.named(file, SOUND) {
+        let .Some(number) = number_of(sound.string(file, 2) ?? "") else { continue }
+        let .Some(data) = sound.child(file, SOUND_DATA) else { continue }
+        out.insert(number, Sound { name: sound.string(file, 0) ?? "", data })
+    }
+    out
+}
+
+/// A text as a number.
+fn number_of(text: str) -> Option<u32> {
+    .Some(std.num.parse_u32(text.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+}

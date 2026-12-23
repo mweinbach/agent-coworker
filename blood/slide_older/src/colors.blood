@@ -1,0 +1,127 @@
+namespace slide_older
+
+/// A color, as a place in the color scheme when the file names one.
+@derive(Copy, Eq, Show)
+pub enum Color { Scheme(u8), Rgb([u8; 3]) }
+
+/// What the eight colors of a scheme are called in a theme.
+const SLOTS: [str; 8] = ["bg1", "tx1", "bg2", "tx2", "accent1", "accent2", "hlink", "folHlink"]
+
+const WHITE: Color = .Rgb([0xff, 0xff, 0xff])
+const BLACK: Color = .Rgb([0, 0, 0])
+const GRAY: Color = .Rgb([0x80, 0x80, 0x80])
+
+fn byte_of(value: u32, index: u32) -> u8 { ((value >> (index * 8)) & 0xff).to_u8() }
+
+fn rgb_of(value: u32) -> [u8; 3] { [byte_of(value, 0), byte_of(value, 1), byte_of(value, 2)] }
+
+/// A color of text: red, green, blue, and which color of the scheme it is.
+pub fn Color.of_text(value: u32) -> Option<Color> {
+    let index = byte_of(value, 3)
+    if index <= 7 { return .Some(.Scheme(index)) }
+    if index == 0xfe { .Some(.Rgb(rgb_of(value))) } else { .None }
+}
+
+fn hex_color(c: [u8; 3]) -> str {
+    let out = std.bytes.Bytes.with_capacity(6)
+    for i in 0..3 {
+        out.push_byte(std.enc.hex_digit_upper((c[i] >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_upper((c[i] & 15).to_u64()))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn Color.to_xml(c: Color) -> str { c.with("") }
+
+/// The color with changes such as `a:alpha` inside.
+pub fn Color.with(c: Color, inner: str) -> str {
+    let (name, value) = match c {
+        .Scheme(slot) => ("schemeClr", "${SLOTS[std.num.min(slot, 7).to_u64()]}")
+        .Rgb(rgb) => ("srgbClr", hex_color(rgb))
+    }
+    if inner == "" { "<a:$name val=\"$value\"/>" } else { "<a:$name val=\"$value\">$inner</a:$name>" }
+}
+
+/// The color of a shape, with what changes it.
+@derive(Eq, Show)
+pub struct Tone { pub color: Color, priv changes: str = "" }
+
+/// Reads a color that may be made from another one of the same shape.
+pub fn Tone.read(look: Look, id: u16, usual: Color) -> Tone {
+    if look.get(id) is .Some(value) { Tone.of(look, value, usual, 0) } else { Tone { color: usual } }
+}
+
+/// The color that a number stands for. `depth` counts the colors that were made from others on the way here.
+pub fn Tone.of(look: Look, value: u32, usual: Color, depth: u64) -> Tone {
+    let flags = byte_of(value, 3)
+    if flags == 0xff { return Tone { color: usual } }
+    if flags & 0x08 != 0 {
+        let number = byte_of(value, 0)
+        let own = look.palette.get_cloned(number.to_u64())
+        return Tone { color: if own is .Some(rgb) { .Rgb(rgb) } else { .Scheme(number & 7) } }
+    }
+    if flags & 0x10 == 0 { return Tone { color: .Rgb(rgb_of(value)) } }
+    let index = value & 0xffff
+    let source = match index & 0xff {
+        0xf0 | 0xf7 => FILL_COLOR
+        0xf1 | 0xf2 => LINE_COLOR
+        0xf3 => SHADOW_COLOR
+        0xf5 => FILL_BACK
+        0xf6 => 0x1c2
+        system => return Tone { color: system_color(system) }
+    }
+    let out = Tone { color: usual }
+    // A color that is made from itself has no meaning.
+    if depth < 4 { if look.get(source) is .Some(base) { out = Tone.of(look, base, usual, depth + 1) } }
+    let amount = byte_of(value, 2).to_u32() * 100000 / 255
+    match (index >> 8) & 0xf {
+        1 => out.changes.push("<a:lumMod val=\"$amount\"/>")
+        2 => out.changes.push("<a:lumMod val=\"$amount\"/><a:lumOff val=\"${100000 - amount}\"/>")
+        _ => {}
+    }
+    if index & 0x2000 != 0 { out.changes.push("<a:inv/>") }
+    if index & 0x8000 != 0 { out.changes.push("<a:gray/>") }
+    out
+}
+
+/// A 16.16 share of less than everything, in thousandths of a percent.
+fn part_of_all(share: Option<u32>) -> Option<u64> {
+    let own = share?
+    if own < 0x10000 { .Some(own.to_u64() * 100000 / 0x10000) } else { .None }
+}
+
+/// The color as XML. `opacity` is a 16.16 share.
+pub fn Tone.to_xml(tone: Tone, opacity: Option<u32>) -> str {
+    let inner = tone.changes.clone()
+    if part_of_all(opacity) is .Some(share) { inner.push("<a:alpha val=\"$share\"/>") }
+    tone.color.with(inner)
+}
+
+pub fn Tone.solid(tone: Tone, opacity: Option<u32>) -> str { "<a:solidFill>${tone.to_xml(opacity)}</a:solidFill>" }
+
+/// The colors that Windows gives its own parts at first.
+fn system_color(index: u32) -> Color {
+    match index {
+        5 | 14 | 20 | 24 => WHITE
+        2 | 13 => .Rgb([0, 0, 0x80])
+        1 => .Rgb([0, 0x80, 0x80])
+        4 | 10 | 11 | 15 | 22 => .Rgb([0xc0, 0xc0, 0xc0])
+        3 | 12 | 16 | 17 => GRAY
+        _ => BLACK
+    }
+}
+
+/// A color of a gradient, and its place from 0 to 1.
+@derive(Copy)
+struct Stop { color: u32, at: f64 }
+
+fn stops_of(file: [u8], data: Record) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    let items = Items.of(file, data)
+    if items.size != 8 { return out }
+    for i in 0..std.num.min(items.count, 256) {
+        let item = items.item(i)
+        out.push(Stop { color: item.u32(file, 0) ?? 0, at: std.f64.clamp(fixed(item.u32(file, 4) ?? 0), 0.0, 1.0) })
+    }
+    out
+}

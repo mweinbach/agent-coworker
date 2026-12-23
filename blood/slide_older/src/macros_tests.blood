@@ -1,0 +1,63 @@
+namespace slide_older
+
+/// A slide with a button that runs a macro.
+fn with_button(macros: Option<Vec<u8>>) -> NewFile {
+    let data = longs([0, 0])
+    data.push_bytes([1, 0, 0, 0, 0xff, 0, 0, 0])
+    let button = listed(4082, [atom(4083, data), text_atom(2, "Module1.Hello")])
+    let file = shapes_only([box_of(1, 0x801, [100, 100, 700, 700]).holds(button).write()])
+    file.macros = macros.clone()
+    file
+}
+
+const RUN: str = "action=\"ppaction://macro?name=Module1.Hello\""
+
+/// The project of the sample file, as it is inside of it.
+fn sample_project() -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error } {
+    let source = Source.open(fixture("macros.ppt")?)?
+    let .Some(id) = source.macros else { fail error("The sample has no macros.") }
+    let .Some(project) = source.macro_storage(id) else { fail error("The macros of the sample are damaged.") }
+    project
+}
+
+test "macros and their buttons come along" {
+    provide { std.sys.Host } {
+        let project = sample_project()?
+        let .Some(wanted) = vba_projects.extract_project(project.clone())? else { fail error("It is not there.") }
+        for object in [atom_of(4113, 1, packed_with_size(project)), atom_of(4113, 0, project)] {
+            let made = reopened(with_button(.Some(object.clone())).write()?)?
+            assert made.notes == NO_NOTES
+            assert made.deck.package.read("ppt/vbaProject.bin")? == wanted
+            assert first_slide(made)?.contains(RUN)
+            // A name for files with macros keeps them, and another one leaves them out, and what named them.
+            made.deck.fit_file_kind("Deck.pptm")?
+            assert made.deck.package.has("ppt/vbaProject.bin")
+            assert (made.deck.package.type_of("ppt/presentation.xml")? ?? "").ends_with("ms-powerpoint.presentation.macroEnabled.main+xml")
+            made.deck.fit_file_kind("Deck.PPSX")?
+            let plain = slide_files.Deck.open(made.deck.save()?)?
+            check_sound(plain)?
+            assert !plain.package.has("ppt/vbaProject.bin")
+            let slide = xml_text(plain, "ppt/slides/slide1.xml")?
+            assert !slide.contains("macro") && slide.contains("noaction")
+        }
+    }
+}
+
+test "damaged macros are left out and the slides still open" {
+    provide { std.sys.Host } {
+        let whole = atom_of(4113, 1, packed_with_size(sample_project()?))
+        for object in [atom_of(4113, 1, b"no"), atom_of(4113, 0, b"none"), whole.slice(0, 200), atom(1, [])] {
+            let made = reopened(with_button(.Some(object.clone())).write()?)?
+            assert !made.deck.package.has("ppt/vbaProject.bin")
+            assert made.notes == ["The macros are damaged and are left out. Buttons that ran one do nothing.", "Buttons for macros that are not in this file do nothing."]
+        }
+        assert reopened(with_button(.None).write()?)?.notes == ["Buttons for macros that are not in this file do nothing."]
+    }
+}
+
+test "the sample has macros" {
+    provide { std.sys.Host } {
+        let made = reopened(fixture("macros.ppt")?)?
+        assert made.deck.package.has("ppt/vbaProject.bin") && first_slide(made)?.contains(RUN)
+    }
+}

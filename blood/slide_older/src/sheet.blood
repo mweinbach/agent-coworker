@@ -1,0 +1,483 @@
+namespace slide_older
+
+const PLACEHOLDER: u16 = 3011
+/// Marks dates, footers and numbers that later versions put on the slide itself.
+const FOOTER_PLACEHOLDER: u16 = 0x420
+
+const RECTANGLE: str = "<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>"
+
+@derive(Copy, Eq, Show)
+enum Role { Master, Layout, Slide, Notes, NotesMaster }
+
+/// What a placeholder is for.
+@derive(Eq, Show)
+struct Place { kind: str, index: u64 = 0, is_vertical: bool = false }
+
+fn Place.is_title(p: Place) -> bool { p.kind == "title" || p.kind == "ctrTitle" }
+
+fn Place.is_footer(p: Place) -> bool { p.kind == "dt" || p.kind == "ftr" || p.kind == "sldNum" || p.kind == "hdr" }
+
+fn Place.to_xml(p: Place) -> str {
+    let out = "<p:ph"
+    if p.kind != "" { out.push(" type=\"${p.kind}\"") }
+    if p.is_vertical { out.push(" orient=\"vert\"") }
+    if p.is_footer() { out.push(if p.kind == "dt" { " sz=\"half\"" } else { " sz=\"quarter\"" }) }
+    if p.index != 0 { out.push(" idx=\"${p.index}\"") }
+    out.push("/>")
+    out
+}
+
+/// The numbers that dates, footers and slide numbers have in every layout.
+fn footer_place(kind: str) -> Place { Place { kind: kind.clone(), index: match kind { "dt" => 10, "ftr" => 11, _ => 12 } } }
+
+/// What the file says a shape is a placeholder for.
+fn kind_of_place(file: [u8], shape: Shape) -> Option<u8> {
+    if shape.client_child(file, PLACEHOLDER) is .Some(atom) { if (atom.u8(file, 4) ?? 0) != 0 { return atom.u8(file, 4) } }
+    shape.client_child(file, FOOTER_PLACEHOLDER)?.u8(file, 0)
+}
+
+/// What the shapes of one slide, layout, master or page of notes are written with.
+struct Sheet {
+    book: view Book,
+    part: str,
+    role: Role,
+    drawing: view Drawing,
+    masters: Masters,
+    styles: view Styles,
+    /// The placeholders of the layout that a slide uses.
+    slots: view Vec<Slot>,
+    /// Text that the file keeps outside of the drawing.
+    outline: view Vec<Body>,
+    fields: view FieldText,
+}
+
+/// Starts a new drawing: gives each shape a number, so that others can refer to it before it is written.
+fn Writer.start(mut w: Writer, drawing: Drawing) {
+    let marks = Marks {}
+    // Number 1 is the list of shapes itself.
+    for at in drawing.order {
+        let old = drawing.shapes[at].id
+        if !marks.ids.contains(old) {
+            marks.ids.insert(old, marks.next_id)
+            marks.next_id += 1
+        }
+    }
+    w.marks = marks
+}
+
+fn Writer.fresh_id(mut w: Writer) -> u64 {
+    w.marks.next_id += 1
+    w.marks.next_id - 1
+}
+
+/// The new number of a shape. A second shape with the same old number gets one of its own.
+fn Writer.id_for(mut w: Writer, shape: Shape) -> u64 {
+    if w.marks.ids.get_cloned(shape.id) is .Some(id) { if w.marks.written.insert(shape.id) { return id } }
+    w.fresh_id()
+}
+
+/// The new number of a shape that is written already.
+fn Writer.shown_id(w: Writer, old: u32) -> Option<u64> { if w.marks.written.contains(old) { w.marks.ids.get_cloned(old) } else { .None } }
+
+/// Whether a place is filled already.
+fn Writer.has_place(w: Writer, place: Place) -> bool {
+    for own in w.marks.places { if own.index == place.index && own.is_title() == place.is_title() { return true } }
+    false
+}
+
+fn Writer.has_kind(w: Writer, kind: str) -> bool {
+    for own in w.marks.places { if own.kind == kind { return true } }
+    false
+}
+
+/// The shapes of a drawing.
+fn Writer.tree(mut w: Writer, s: Sheet) -> str {
+    let out = ""
+    w.items(s, s.drawing.items, mut out)
+    out
+}
+
+fn Writer.items(mut w: Writer, s: Sheet, items: Vec<Item>, mut out: str) {
+    for item in items {
+        let shape: view Shape = s.drawing.shapes[item.shape]
+        if item.members is .Some(members) { w.group(s, shape, members, mut out) } else { w.shape(s, shape, mut out) }
+    }
+}
+
+fn Writer.group(mut w: Writer, s: Sheet, shape: Shape, members: Vec<Item>, mut out: str) {
+    if shape.is_deleted() { return }
+    if (shape.props.get(TABLE_FLAGS) ?? 0) & 1 != 0 {
+        if w.table(s, shape, members) is .Some(xml) {
+            out.push(xml)
+            return
+        }
+    }
+    let .Some(area) = shape.area() else { return w.items(s, members, mut out) }
+    let .Some(space) = shape.space else { return w.items(s, members, mut out) }
+    let inner = "<a:chOff x=\"${emu(space.left)}\" y=\"${emu(space.top)}\"/><a:chExt cx=\"${emu(space.width())}\" cy=\"${emu(space.height())}\"/>"
+    let name = w.name_of(s, shape, "Group")
+    out.push("<p:grpSp><p:nvGrpSpPr>$name<p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>${frame_of(shape, area)}$inner</a:xfrm></p:grpSpPr>")
+    w.items(s, members, mut out)
+    out.push("</p:grpSp>")
+}
+
+/// The `p:cNvPr` element with the number, name, description and link of a shape.
+fn Writer.name_of(mut w: Writer, s: Sheet, shape: Shape, kind: str) -> str {
+    let file = s.book.source.file.view_of()
+    let number = w.id_for(shape)
+    let name = shape.props.text(file, NAME) ?? "$kind ${number - 1}"
+    let attrs = ""
+    if shape.props.text(file, DESCRIPTION) is .Some(words) { attrs.push(" descr=\"${escaped(words)}\"") }
+    if s.masters.look(shape).flag(SHAPE_FLAGS, 1) == .Some(true) { attrs.push(" hidden=\"1\"") }
+    let click = ""
+    if click_of(file, shape) is .Some(own) { click = w.click(s.book, s.part, own) ?? "" }
+    "<p:cNvPr id=\"$number\" name=\"${escaped(name)}\"$attrs>$click</p:cNvPr>"
+}
+
+fn click_of(file: [u8], shape: Shape) -> Option<Click> { Click.read(file, shape.client?.child_of(file, INTERACTION, 0)?) }
+
+/// The place of the layout that a shape fills, which is taken then. A second shape for it is a shape of its own.
+fn Writer.place_of(mut w: Writer, s: Sheet, shape: Shape) -> Option<Place> {
+    let place = s.wanted_place(shape)?
+    if w.has_place(place) { return .None }
+    w.marks.places.push(place.clone())
+    .Some(place)
+}
+
+fn Sheet.has_slot(s: Sheet, kind: str, index: Option<u64>) -> bool {
+    for i in 0..s.slots.len() { if s.slots[i].place.kind == kind && s.slots[i].place.index == (index ?? s.slots[i].place.index) { return true } }
+    false
+}
+
+fn Sheet.wanted_place(s: Sheet, shape: Shape) -> Option<Place> {
+    let file = s.book.source.file.view_of()
+    let kind = kind_of_place(file, shape)?
+    match s.role {
+        .Master => master_place(kind)
+        .Layout => match kind {
+            1 | 3 => .Some(Place { kind: "ctrTitle" })
+            2 | 4 => .Some(Place { kind: "subTitle", index: 1 })
+            _ => footer_place_of(kind)
+        }
+        .NotesMaster => notes_master_place(kind)
+        .Notes => match kind {
+            11 => .Some(Place { kind: "sldImg" })
+            12 => .Some(Place { kind: "body", index: 1 })
+            10 => .Some(Place { kind: "hdr", index: 9 })
+            _ => footer_place_of(kind)
+        }
+        .Slide => {
+            if kind == 13 || kind == 15 || kind == 17 {
+                return .Some(Place { kind: if s.has_slot("ctrTitle", .None) { "ctrTitle" } else { "title" }, is_vertical: kind == 17 })
+            }
+            if kind != 14 && kind != 16 && (kind < 18 || kind > 26) { return footer_place_of(kind) }
+            let stored: i32 = -1
+            if shape.client_child(file, PLACEHOLDER) is .Some(atom) { stored = atom.i32(file, 0) ?? -1 }
+            let index: u64 = if stored >= 1 && stored < 1000 { stored.to_u64() } else { 1 }
+            .Some(Place { kind: if s.has_slot("subTitle", .Some(index)) { "subTitle" } else { "" }, index, is_vertical: kind == 18 || kind == 25 })
+        }
+    }
+}
+
+fn footer_place_of(kind: u8) -> Option<Place> {
+    match kind { 7 => .Some(footer_place("dt")), 9 => .Some(footer_place("ftr")), 8 => .Some(footer_place("sldNum")), _ => .None }
+}
+
+fn master_place(kind: u8) -> Option<Place> {
+    match kind {
+        1 | 3 => .Some(Place { kind: "title" })
+        2 | 4 => .Some(Place { kind: "body", index: 1 })
+        7 => .Some(Place { kind: "dt", index: 2 })
+        9 => .Some(Place { kind: "ftr", index: 3 })
+        8 => .Some(Place { kind: "sldNum", index: 4 })
+        _ => .None
+    }
+}
+
+fn notes_master_place(kind: u8) -> Option<Place> {
+    match kind {
+        10 => .Some(Place { kind: "hdr" })
+        7 => .Some(Place { kind: "dt", index: 1 })
+        5 => .Some(Place { kind: "sldImg", index: 2 })
+        6 => .Some(Place { kind: "body", index: 3 })
+        9 => .Some(Place { kind: "ftr", index: 4 })
+        8 => .Some(Place { kind: "sldNum", index: 5 })
+        _ => .None
+    }
+}
+
+/// The placeholder of the layout for a place.
+fn Sheet.slot(s: Sheet, place: Place) -> Option<view Slot> {
+    for i in 0..s.slots.len() {
+        if s.slots[i].place.index == place.index && (s.slots[i].place.kind == place.kind || place.index != 0) { return s.slots.get_view(i) }
+    }
+    .None
+}
+
+/// The settings that a text has before its own list style.
+fn Sheet.base(s: Sheet, place: Option<Place>) -> view Vec<Level> {
+    if place is .Some(own) {
+        if s.slot(own) is .Some(slot) { return slot.levels }
+        return s.styles.of_place(s.role, own)
+    }
+    s.styles.of(OTHER)
+}
+
+/// The text of a shape, from the slide or from the outline.
+fn Writer.body_of(mut w: Writer, s: Sheet, shape: Shape) -> Option<Body> {
+    let file = s.book.source.file.view_of()
+    let text_box = shape.text?
+    let body: Option<Body> = .None
+    if outline_index(file, text_box) is .Some(index) {
+        let _ = w.marks.shown.insert(index)
+        body = s.outline.get_cloned(index)
+    } else {
+        body = own_body(file, text_box)
+    }
+    let .Some(own) = move body else { return .None }
+    if shape.client is .Some(client) {
+        if extension(file, client, "___PPT9") is .Some(tag) { if tag.child(file, NEWER_STYLE) is .Some(newer) { own.newer = .Some(newer) } }
+    }
+    .Some(own)
+}
+
+/// Text that no shape on the slide shows. It still belongs to the slide.
+fn Writer.loose_text(mut w: Writer, s: Sheet) -> str {
+    let out = ""
+    for index in 0..s.outline.len() {
+        let body: view Body = s.outline[index]
+        if w.marks.shown.contains(index) || body.is_blank() { continue }
+        let place = if body.kind == 0 || body.kind == 6 { Place { kind: "title" } } else { Place { kind: "", index: std.num.max(index, 1) } }
+        let is_placed = s.slot(place).is_some() && !w.has_place(place)
+        let number = w.fresh_id()
+        let (role, position) = ("", "")
+        if is_placed {
+            w.marks.places.push(place.clone())
+            role = place.to_xml()
+        } else {
+            // Without a place in the layout, texts go below each other.
+            let (width, height) = (s.book.width, s.book.height)
+            let top = (std.num.min(index, 4).to_i32() + 1) * (height / 6)
+            position = "${plain_frame(Area.new(width / 12, top, width * 11 / 12, top + height / 6))}</a:xfrm>$RECTANGLE"
+        }
+        let text = w.text(s, body, s.base(if is_placed { Option.Some(place) } else { Option.None }), .Usual)
+        out.push("<p:sp><p:nvSpPr><p:cNvPr id=\"$number\" name=\"Text ${number - 1}\"/><p:cNvSpPr/><p:nvPr>$role</p:nvPr></p:nvSpPr><p:spPr>$position</p:spPr><p:txBody><a:bodyPr/>$text</p:txBody></p:sp>")
+    }
+    out
+}
+
+/// A footer takes its look from the text that the master has in it.
+@derive(Copy)
+enum TextLook { Usual, Footer }
+
+/// The settings that a text starts from.
+fn Sheet.levels(s: Sheet, body: Body, look: TextLook) -> Vec<Level> {
+    let file = s.book.source.file.view_of()
+    let levels = s.styles.of(body.kind).to_owned()
+    if body.ruler(file) is .Some(ruler) { for i in 0..LEVELS { levels[i].para.apply(ruler[i]) } }
+    if look is .Footer { levels[0].apply(body.first_look(file)) }
+    levels
+}
+
+fn Writer.paragraphs_of(mut w: Writer, s: Sheet, body: Body, levels: Vec<Level>) -> str {
+    w.paragraphs(s.book, body, TextPlace { owner: s.part.clone(), levels: levels.clone(), fields: s.fields.to_owned() })
+}
+
+/// The list style and the paragraphs of a text.
+fn Writer.text(mut w: Writer, s: Sheet, body: Body, base: Vec<Level>, look: TextLook) -> str {
+    let levels = s.levels(body, look)
+    let list = w.levels(s.book, s.part, levels, base, ThemeFont {})
+    let paragraphs = w.paragraphs_of(s, body, levels)
+    "<a:lstStyle>$list</a:lstStyle>$paragraphs"
+}
+
+fn is_text_art(kind: u16) -> bool { (kind >= 24 && kind <= 31) || (kind >= 136 && kind <= 175) }
+
+/// Whether a drawing has places to type in, and not what is typed there.
+fn Role.has_prompts(r: Role) -> bool { r == .Master || r == .Layout || r == .NotesMaster }
+
+fn Writer.shape(mut w: Writer, s: Sheet, shape: Shape, mut out: str) {
+    if shape.is_deleted() || shape.is_background() { return }
+    if w.object(s, shape) is .Some(xml) {
+        out.push(xml)
+        return
+    }
+    let look = s.masters.look(shape)
+    if is_text_art(shape.kind) {
+        if look.own().text(s.book.source.file, ART_TEXT) is .Some(text) {
+            out.push(w.text_art(s, shape, look, text))
+            return
+        }
+    }
+    if shape.kind == PICTURE_SHAPE {
+        if w.picture_shape(s, shape, "") is .Some(xml) {
+            out.push(xml)
+            return
+        }
+    }
+    let place = w.place_of(s, shape)
+    if place.is_none() && s.role.has_prompts() && kind_of_place(s.book.source.file, shape).is_some() { return }
+    w.plain_shape(s, shape, look, place, mut out)
+}
+
+/// A shape with its text, a placeholder, or a line.
+fn Writer.plain_shape(mut w: Writer, s: Sheet, shape: Shape, look: Look, place: Option<Place>, mut out: str) {
+    let slot_area: Option<Area> = .None
+    if place is .Some(own) { if s.slot(own) is .Some(slot) { slot_area = .Some(slot.area) } }
+    let own_area = shape.area()
+    if own_area.is_none() { own_area = slot_area }
+    let .Some(area) = own_area else { return }
+    let body = w.body_of(s, shape)
+    let is_blank = if body is .Some(text) { text.is_blank() } else { true }
+    if (shape.kind == 20 || is_line(shape.kind)) && place.is_none() && is_blank {
+        out.push(w.connector(s, shape, look, area))
+        return
+    }
+    // A placeholder that follows the one of the master only says what is different.
+    let inherits = slot_area.is_some() && s.masters.of_shape(shape).is_some()
+    let (across, down) = shape.flips()
+    let is_turned = shape.rotation() != 0.0 || across || down
+    let properties = ""
+    let is_there = if slot_area is .Some(usual) { usual.is_near(area) && !is_turned } else { false }
+    if !is_there { properties.push("${frame_of(shape, area)}</a:xfrm>") }
+    if !inherits || shape.kind != 1 { properties.push(geometry_xml(look, shape.kind, area.width().to_f64(), area.height().to_f64())) }
+    let surface = w.surface_of(s.book, s.part, look, SurfaceOf { kind: shape.kind, inherits })
+    properties.push(surface.xml)
+    let label = if place is .Some(own) { label_of_place(own) } else { label_of(shape.kind) }
+    let name = w.name_of(s, shape, label)
+    let box = text_if(shape.kind == 202 && place.is_none(), " txBox=\"1\"")
+    let locks = text_if(place.is_some(), "<a:spLocks noGrp=\"1\"/>")
+    let background = text_if(surface.shows_background, " useBgFill=\"1\"")
+    let role = if place is .Some(own) { own.to_xml() } else { "" }
+    out.push("<p:sp$background><p:nvSpPr>$name<p:cNvSpPr$box>$locks</p:cNvSpPr><p:nvPr>$role</p:nvPr></p:nvSpPr><p:spPr>$properties</p:spPr>")
+    let setting = BodySetting { inherits, is_placeholder: place.is_some() }
+    if body is .Some(own) {
+        let is_footer = s.role.has_prompts() && (if place is .Some(p) { p.is_footer() } else { false })
+        let text = w.text(s, own, s.base(place), if is_footer { .Footer } else { .Usual })
+        out.push("<p:txBody>${body_properties(look, setting)}$text</p:txBody>")
+    } else if place is .Some(own) {
+        if own.kind != "sldImg" { out.push("<p:txBody>${body_properties(look, setting)}<a:lstStyle/><a:p/></p:txBody>") }
+    }
+    out.push("</p:sp>")
+}
+
+fn Writer.connector(mut w: Writer, s: Sheet, shape: Shape, look: Look, area: Area) -> str {
+    let held = ""
+    if s.drawing.ends.get_cloned(shape.id) is .Some(ends) {
+        let (start, end) = ends
+        for (name, own) in [("stCxn", start), ("endCxn", end)] {
+            let .Some(held_end) = own else { continue }
+            if w.marks.ids.get_cloned(held_end.shape) is .Some(other) { held.push("<a:$name id=\"$other\" idx=\"${held_end.site}\"/>") }
+        }
+    }
+    let name = w.name_of(s, shape, label_of(shape.kind))
+    let geometry = geometry_xml(look, shape.kind, area.width().to_f64(), area.height().to_f64())
+    "<p:cxnSp><p:nvCxnSpPr>$name<p:cNvCxnSpPr>$held</p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr>${frame_of(shape, area)}</a:xfrm>$geometry${line_of(look, shape.kind)}${shadow_of(look) ?? ""}</p:spPr></p:cxnSp>"
+}
+
+/// A picture element. `media` goes into its last properties, for sounds and movies.
+fn Writer.picture_shape(mut w: Writer, s: Sheet, shape: Shape, media: str) -> Option<str> {
+    let area = shape.area()?
+    let look = s.masters.look(shape)
+    let picture = w.blip_fill(s, look)?
+    let surface = w.surface_of(s.book, s.part, look, SurfaceOf { kind: shape.kind })
+    let name = w.name_of(s, shape, "Picture")
+    .Some("<p:pic><p:nvPicPr>$name<p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr>$media</p:nvPr></p:nvPicPr>$picture<p:spPr>${frame_of(shape, area)}</a:xfrm>$RECTANGLE${surface.xml}</p:spPr></p:pic>")
+}
+
+/// The `p:blipFill` of a shape that shows a picture.
+fn Writer.blip_fill(mut w: Writer, s: Sheet, look: Look) -> Option<str> {
+    let link = w.picture(s.book, s.part, look.get(PICTURE)?)?
+    .Some(picture_fill(look, link, "p"))
+}
+
+/// WordArt as text that keeps its bend.
+fn Writer.text_art(mut w: Writer, s: Sheet, shape: Shape, look: Look, text: str) -> str {
+    let .Some(area) = shape.area() else { return "" }
+    if shape.kind != 24 && shape.kind != 136 { w.note(.WordArt) }
+    let surface = w.surface_of(s.book, s.part, look, SurfaceOf { kind: shape.kind })
+    let art = ArtText {
+        kind: shape.kind, text: text.clone(), width: area.width().to_f64() / 8.0, height: area.height().to_f64() / 8.0,
+        surface: surface.xml.clone(),
+    }
+    let name = w.name_of(s, shape, "WordArt")
+    "<p:sp><p:nvSpPr>$name<p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>${frame_of(shape, area)}</a:xfrm>$RECTANGLE<a:noFill/></p:spPr><p:txBody>${art_body(look, art)}</p:txBody></p:sp>"
+}
+
+fn label_of_place(place: Place) -> str {
+    if place.is_title() { return "Title" }
+    match place.kind {
+        "subTitle" => "Subtitle"
+        "dt" => "Date Placeholder"
+        "ftr" => "Footer Placeholder"
+        "sldNum" => "Slide Number Placeholder"
+        "hdr" => "Header Placeholder"
+        "sldImg" => "Slide Image Placeholder"
+        _ => "Content Placeholder"
+    }
+}
+
+fn label_of(kind: u16) -> str {
+    if is_line(kind) { return "Connector" }
+    match kind { 20 => "Line", 202 => "Text Box", 1 => "Rectangle", 3 => "Oval", 0 => "Freeform", 75 => "Picture", _ => "Shape" }
+}
+
+/// Where a shape is, and its size.
+fn offsets(area: Area) -> str {
+    "<a:off x=\"${emu(area.left)}\" y=\"${emu(area.top)}\"/><a:ext cx=\"${emu(area.width())}\" cy=\"${emu(area.height())}\"/>"
+}
+
+/// The start of an `a:xfrm`, up to where a group adds its own space.
+fn frame_of(shape: Shape, area: Area) -> str {
+    let turn = turn_of(shape.rotation())
+    let (across, down) = shape.flips()
+    let attrs = if turn != 0 { " rot=\"$turn\"" } else { "" }
+    "<a:xfrm$attrs${text_if(across, " flipH=\"1\"")}${text_if(down, " flipV=\"1\"")}>${offsets(area)}"
+}
+
+fn plain_frame(area: Area) -> str { "<a:xfrm>${offsets(area)}" }
+
+/// Whether a text's shape follows another one, and whether it is a placeholder.
+@derive(Copy)
+struct BodySetting { inherits: bool = false, is_placeholder: bool = false }
+
+/// The four margins of a text with what they usually are.
+const MARGINS: [(str, u16, i32); 4] = [("lIns", 0x81, 91440), ("tIns", 0x82, 45720), ("rIns", 0x83, 91440), ("bIns", 0x84, 45720)]
+
+/// How text sits in its shape. Text boxes only say what isn't usual, unless something above them could say otherwise.
+fn body_properties(look: Look, setting: BodySetting) -> str {
+    let out = "<a:bodyPr"
+    if !setting.inherits || look.own().get(TEXT_FLOW).is_some() {
+        let turns = look.get(FONT_ROTATION) ?? 0
+        if turns == 2 { out.push(" rot=\"10800000\"") }
+        let name = text_direction(look.get(TEXT_FLOW) ?? 0, turns)
+        if name != "" { out.push(" vert=\"$name\"") } else if setting.is_placeholder { out.push(" vert=\"horz\"") }
+    }
+    if !setting.inherits || look.own().get(WRAP).is_some() { out.push(if look.get(WRAP) == .Some(2) { " wrap=\"none\"" } else { " wrap=\"square\"" }) }
+    for (name, id, usual) in MARGINS {
+        if setting.inherits && look.own().get(id).is_none() { continue }
+        let value = i32_clamped(look.int(id) ?? usual, -9144000, 9144000)
+        if setting.is_placeholder || value != usual { out.push(" $name=\"$value\"") }
+    }
+    if !setting.inherits || look.own().get(ANCHOR).is_some() {
+        let anchor = look.get(ANCHOR) ?? 0
+        out.push(" anchor=\"${anchor_of(anchor)}\"")
+        if (anchor >= 3 && anchor <= 5) || anchor == 8 || anchor == 9 { out.push(" anchorCtr=\"1\"") }
+    }
+    out.push(if look.flag(TEXT_FLAGS, 1) == .Some(true) && !setting.is_placeholder { "><a:spAutoFit/></a:bodyPr>" } else { "/>" })
+    out
+}
+
+fn anchor_of(anchor: u32) -> str { match anchor { 1 | 4 => "ctr", 2 | 5 | 7 | 9 => "b", _ => "t" } }
+
+/// The way that text runs, or nothing when it is the usual one.
+fn text_direction(flow: u32, turns: u32) -> str {
+    match flow {
+        1 | 5 => "eaVert"
+        2 => "vert270"
+        3 => "vert"
+        0 | 4 if turns == 3 => "vert270"
+        0 | 4 if turns == 1 => "vert"
+        _ => ""
+    }
+}

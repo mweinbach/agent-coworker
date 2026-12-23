@@ -1,0 +1,139 @@
+namespace slide_older
+
+const REFERENCE: u16 = 3009
+const EMBEDDED: u16 = 4044
+const LINKED: u16 = 4046
+const CONTROL: u16 = 4078
+const OBJECT_ATOM: u16 = 4035
+const MEDIA_ATOM: u16 = 4100
+const VIDEO: u16 = 4101
+const AVI_MOVIE: u16 = 4102
+const MCI_MOVIE: u16 = 4103
+const WAVE_EMBEDDED: u16 = 4111
+const WAVE_LINKED: u16 = 4112
+const WAVE_ATOM: u16 = 4115
+
+const OLE_TYPE: str = "application/vnd.openxmlformats-officedocument.oleObject"
+
+/// An object with a file of its own, such as a chart. `place` is the number of the object with that file.
+struct EmbeddedObject { name: str, program: str, place: u32 }
+
+/// What shapes can show besides pictures.
+enum Object {
+    Embedded(EmbeddedObject),
+    /// An object in another file.
+    Linked,
+    Control,
+    Sound(u32),
+    SoundFile(str),
+    Movie(str),
+}
+
+struct NumberedObject { number: u32, object: Object }
+
+/// Everything that shapes can show, by number.
+fn objects_of(file: [u8], list: Record) -> std.BTreeMap<u32, Object> {
+    let out: std.BTreeMap<u32, Object> = std.BTreeMap.new()
+    let next = list.first(file)
+    while next is .Some(item) {
+        if move object_of(file, item) is .Some(found) { out.insert(found.number, found.object) }
+        next = list.after(file, item)
+    }
+    out
+}
+
+fn object_of(file: [u8], item: Record) -> Option<NumberedObject> {
+    match item.kind {
+        EMBEDDED => {
+            let atom = item.child(file, OBJECT_ATOM)?
+            let own = EmbeddedObject { name: item.string(file, 1) ?? "", program: item.string(file, 2) ?? "", place: atom.u32(file, 16)? }
+            .Some(NumberedObject { number: atom.u32(file, 8)?, object: .Embedded(own) })
+        }
+        LINKED => .Some(NumberedObject { number: item.child(file, OBJECT_ATOM)?.u32(file, 8)?, object: .Linked })
+        CONTROL => .Some(NumberedObject { number: item.child(file, OBJECT_ATOM)?.u32(file, 8)?, object: .Control })
+        AVI_MOVIE | MCI_MOVIE => {
+            let video = item.child(file, VIDEO)?
+            let number = video.child(file, MEDIA_ATOM)?.u32(file, 0)?
+            .Some(NumberedObject { number, object: .Movie(video.child(file, TEXT_RECORD)?.text(file)) })
+        }
+        WAVE_EMBEDDED => {
+            let number = item.child(file, MEDIA_ATOM)?.u32(file, 0)?
+            .Some(NumberedObject { number, object: .Sound(item.child(file, WAVE_ATOM)?.u32(file, 0)?) })
+        }
+        WAVE_LINKED => {
+            let media = item.child(file, MEDIA_ATOM)?
+            let path = item.child(file, TEXT_RECORD)?.text(file)
+            .Some(NumberedObject { number: media.u32(file, 0)?, object: .SoundFile(path) })
+        }
+        _ => .None
+    }
+}
+
+/// Whether the bytes are a file that holds other files, as older Office files and embedded objects do.
+fn is_compound_file(bytes: [u8]) -> bool { has_head(bytes, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") }
+
+/// Adds the file of an embedded object once, and gives its name.
+fn Writer.embed(mut w: Writer, book: Book, place: u32) -> Option<str> {
+    if !w.embedded.contains(place) {
+        let part = w.new_object(book, place) ?? ""
+        w.embedded.insert(place, part)
+    }
+    let part = w.embedded.get_cloned(place)?
+    if part == "" { .None } else { .Some(part) }
+}
+
+fn Writer.new_object(mut w: Writer, book: Book, place: u32) -> Option<str> {
+    let record = book.source.object(place)?
+    let found = unpacked(book.source.file, record, w.room())
+    w.count_unpacked(if found is .Some(bytes) { bytes.len() } else { record.len() })
+    let .Some(bytes) = found else { return .None }
+    if !is_compound_file(bytes) { return .None }
+    let part = "ppt/embeddings/oleObject${w.embedded_count + 1}.bin"
+    w.parts.add_bytes(part, OLE_TYPE, bytes.clone()) catch { office_files.Error { .. } => return .None }
+    w.embedded_count += 1
+    .Some(part)
+}
+
+/// A shape that shows an object, or nothing when it is an ordinary one.
+fn Writer.object(mut w: Writer, s: Sheet, shape: Shape) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let number = shape.client_child(file, REFERENCE)?.u32(file, 0)?
+    let media = match s.book.objects.get_view(number)? {
+        .Embedded(object) => return w.embedded_object(s, shape, object)
+        .Linked => {
+            w.note(.LinkedObjects)
+            return .None
+        }
+        .Control => {
+            w.note(.Controls)
+            return .None
+        }
+        .Sound(sound) => {
+            let found = w.sound(s.book, s.part, sound)?
+            "<a:wavAudioFile r:embed=\"${found.link}\" name=\"${escaped(found.name)}\"/>"
+        }
+        .SoundFile(path) => {
+            w.note(.LinkedSounds)
+            "<a:audioFile r:link=\"${w.parts.relate_outside(s.part, "audio", address_of(path, "")?)}\"/>"
+        }
+        .Movie(path) => {
+            w.note(.LinkedMovies)
+            "<a:videoFile r:link=\"${w.parts.relate_outside(s.part, "video", address_of(path, "")?)}\"/>"
+        }
+    }
+    w.picture_shape(s, shape, media)
+}
+
+fn Writer.embedded_object(mut w: Writer, s: Sheet, shape: Shape, object: EmbeddedObject) -> Option<str> {
+    let area = shape.area()?
+    let look = s.masters.look(shape)
+    let picture = w.blip_fill(s, look)?
+    let part = w.embed(s.book, object.place)?
+    let link = w.parts.relate(s.part, "oleObject", part)
+    let role = if w.place_of(s, shape) is .Some(place) { place.to_xml() } else { "" }
+    let frame = offsets(area)
+    let surface = w.surface_of(s.book, s.part, look, SurfaceOf { kind: shape.kind })
+    let name = w.name_of(s, shape, if object.program.contains("Chart") { "Chart" } else { "Object" })
+    let size = "imgW=\"${emu(area.width())}\" imgH=\"${emu(area.height())}\""
+    .Some("<p:graphicFrame><p:nvGraphicFramePr>$name<p:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></p:cNvGraphicFramePr><p:nvPr>$role</p:nvPr></p:nvGraphicFramePr><p:xfrm>$frame</p:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/presentationml/2006/ole\"><p:oleObj name=\"${escaped(object.name)}\" r:id=\"$link\" $size progId=\"${escaped(object.program)}\"><p:embed/><p:pic><p:nvPicPr><p:cNvPr id=\"0\" name=\"\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>$picture<p:spPr><a:xfrm>$frame</a:xfrm>$RECTANGLE${surface.xml}</p:spPr></p:pic></p:oleObj></a:graphicData></a:graphic></p:graphicFrame>")
+}

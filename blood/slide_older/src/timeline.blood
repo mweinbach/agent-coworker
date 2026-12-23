@@ -1,0 +1,667 @@
+namespace slide_older
+
+// Animations as PowerPoint 2002 and later store them: a tree of time steps with almost the same parts as in the new format.
+
+const TIME_NODE: u16 = 0xf144
+const SUB_NODE: u16 = 0xf145
+const NODE_ATOM: u16 = 0xf127
+const CONDITIONS: u16 = 0xf125
+const CONDITION: u16 = 0xf128
+const MODIFIER: u16 = 0xf129
+const BEHAVIOR: u16 = 0xf12a
+const ANIMATE: u16 = 0xf12b
+const COLOR_CHANGE: u16 = 0xf12c
+const EFFECT: u16 = 0xf12d
+const MOTION: u16 = 0xf12e
+const TURN: u16 = 0xf12f
+const SCALE: u16 = 0xf130
+const SET: u16 = 0xf131
+const COMMAND: u16 = 0xf132
+/// The first atom of each behavior has the number of its list plus this.
+const TO_ATOM: u16 = 9
+const TARGET: u16 = 0xf13c
+const PROPERTIES: u16 = 0xf13d
+const NAMES: u16 = 0xf13e
+const KEY_POINTS: u16 = 0xf13f
+const ITERATE: u16 = 0xf140
+const SEQUENCE: u16 = 0xf141
+const TIME_VALUE: u16 = 0xf142
+const KEY_POINT: u16 = 0xf143
+const VISUAL_SHAPE: u16 = 0x2afb
+const VISUAL_PAGE: u16 = 0x2b01
+const BUILDS: u16 = 0x2b02
+const BUILD_ATOM: u16 = 0x2b03
+const TEXT_BUILD: u16 = 0x2b08
+const TEXT_BUILD_ATOM: u16 = 0x2b09
+const BUILD_LEVEL: u16 = 0x2b0a
+
+/// PowerPoint uses six levels.
+const MAX_STEP_DEPTH: u64 = 16
+
+// Kinds of condition lists.
+const BEGIN: u16 = 1
+const END: u16 = 2
+const NEXT: u16 = 3
+const PREVIOUS: u16 = 4
+const END_TOGETHER: u16 = 5
+
+const EVENTS: [str; 12] = ["", "onBegin", "onEnd", "begin", "end", "onClick", "onDblClick", "onMouseOver", "onMouseOut", "onNext", "onPrev", "onStopAudio"]
+const CLASSES: [str; 6] = ["entr", "exit", "emph", "path", "verb", "mediacall"]
+const ROLES: [str; 9] = ["clickEffect", "withEffect", "afterEffect", "mainSeq", "interactiveSeq", "clickPar", "withGroup", "afterGroup", "tmRoot"]
+const RELATIONS: [str; 3] = ["sameClick", "lastClick", "nextClick"]
+
+/// A setting with its own type.
+@derive(Eq, Show)
+enum TimeValue { Bool(bool), Int(i32), Float(f32), Text(str) }
+
+fn TimeValue.read(file: [u8], record: Record) -> Option<TimeValue> {
+    match record.u8(file, 0)? {
+        0 => .Some(.Bool(record.u8(file, 1)? != 0))
+        1 => .Some(.Int(record.i32(file, 1)?))
+        2 => .Some(.Float(float_at(file, record, 1)?))
+        3 => .Some(.Text(utf16_text(file[record.start + 1..record.end])))
+        _ => .None
+    }
+}
+
+/// A number that isn't endless.
+fn float_at(file: [u8], record: Record, at: u64) -> Option<f32> {
+    let value = std.f32.from_bits(record.u32(file, at)?)
+    if std.f32.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// A number with as few digits as it needs, and without an exponent.
+fn float_text(value: f32) -> str {
+    let text = "$value"
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let (digits, point, power) = ("", 0u64, 0i64)
+    let has_point = false
+    for i in sign.len()..text.len() {
+        let c = text.byte(i)
+        if c == 'e' {
+            power = std.num.parse_i64(text[i + 1..text.len()]) catch { std.Malformed { .. } => 0, std.Overflow => 0 }
+            break
+        }
+        if c == '.' {
+            has_point = true
+        } else {
+            digits.push(text[i..i + 1])
+            if !has_point { point += 1 }
+        }
+    }
+    let at = point.to_i64() + power
+    let whole_part = if at <= 0 { "0" } else { "" }
+    let rest = ""
+    let zeros = 0i64
+    while at + zeros < 0 {
+        rest.push("0")
+        zeros += 1
+    }
+    for i in 0..digits.len() { if i.to_i64() < at { whole_part.push(digits[i..i + 1]) } else { rest.push(digits[i..i + 1]) } }
+    for _ in digits.len().to_i64()..std.num.max(at, digits.len().to_i64()) { whole_part.push("0") }
+    let end = rest.len()
+    while end > 0 && rest.byte(end - 1) == '0' { end -= 1 }
+    if end == 0 { "$sign$whole_part" } else { "$sign$whole_part.${rest[0..end]}" }
+}
+
+fn is_hex_color(text: str) -> bool {
+    if text.len() != 7 || text.byte(0) != '#' { return false }
+    for i in 1..7 {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+fn TimeValue.to_xml(v: TimeValue) -> str {
+    match v {
+        .Bool(on) => if on { "<p:boolVal val=\"1\"/>" } else { "<p:boolVal val=\"0\"/>" }
+        .Int(value) => "<p:intVal val=\"$value\"/>"
+        .Float(value) => "<p:fltVal val=\"${float_text(value)}\"/>"
+        .Text(text) => if is_hex_color(text) { "<p:clrVal><a:srgbClr val=\"${text[1..7]}\"/></p:clrVal>" } else { "<p:strVal val=\"${escaped(text)}\"/>" }
+    }
+}
+
+/// The settings of a step, by their numbers.
+@derive(Copy)
+struct TimeSettings { list: Option<Record> }
+
+fn TimeSettings.get(t: TimeSettings, file: [u8], number: u16) -> Option<TimeValue> { TimeValue.read(file, t.list?.child_of(file, TIME_VALUE, number)?) }
+
+fn TimeSettings.int(t: TimeSettings, file: [u8], number: u16) -> Option<i32> { match t.get(file, number)? { .Int(value) => .Some(value), _ => .None } }
+
+fn TimeSettings.is_on(t: TimeSettings, file: [u8], number: u16) -> bool { match t.get(file, number) { .Some(.Bool(on)) => on, .Some(.Int(value)) => value != 0, _ => false } }
+
+fn TimeSettings.text(t: TimeSettings, file: [u8], number: u16) -> Option<str> { match t.get(file, number)? { .Text(text) => .Some(escaped(text)), _ => .None } }
+
+/// One of some names that are numbered from `first`.
+fn TimeSettings.name(t: TimeSettings, file: [u8], number: u16, names: [str], first: i32) -> Option<str> {
+    let at = t.int(file, number)?.to_i64() - first.to_i64()
+    if at >= 0 && at.to_u64() < names.len { .Some(names[at.to_u64()].clone()) } else { .None }
+}
+
+/// Adds an attribute when there is a value for it.
+fn put_text(mut attrs: str, name: str, value: Option<str>) { if value is .Some(own) { attrs.push(" $name=\"$own\"") } }
+
+fn put_int(mut attrs: str, name: str, value: Option<i32>) { if value is .Some(own) { attrs.push(" $name=\"$own\"") } }
+
+/// A number in the finer steps of the new format.
+fn scaled(value: f32, by: f64) -> i64 { std.f64.clamp(std.f64.round(value.to_f64() * by), -2147483648.0, 2147483647.0).to_i64() }
+
+/// A time in milliseconds, or one without an end.
+fn time_text(value: i32) -> str { if value == -1 { "indefinite" } else { "${std.num.max(value, 0)}" } }
+
+fn Writer.timeline(mut w: Writer, s: Sheet, mut c: Cast, tag: Record, root: Record) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    // A slide without animations can still have the root.
+    let _ = root.child(file, TIME_NODE)?
+    let steps = w.time_node(s, mut c, root, 0)?
+    let builds = if tag.child(file, BUILDS) is .Some(list) { w.builds(s, mut c, list) } else { "" }
+    // PowerPoint doesn't open a slide where a step waits for one that isn't there.
+    for id in c.waited_for.to_vec_cloned() {
+        if !c.written.contains(id) {
+            c.is_whole = false
+            return .None
+        }
+    }
+    .Some("<p:timing><p:tnLst>$steps</p:tnLst>$builds</p:timing>")
+}
+
+/// A step with everything inside it. Nothing when it no longer does anything.
+fn Writer.time_node(mut w: Writer, s: Sheet, mut c: Cast, node: Record, depth: u64) -> Option<str> {
+    let id = c.next_id
+    c.next_id += 1
+    let made = w.try_node(s, mut c, node, id, depth)
+    if made.is_some() { let _ = c.written.insert(id) } else { c.is_whole = false }
+    made
+}
+
+fn Writer.try_node(mut w: Writer, s: Sheet, mut c: Cast, node: Record, id: u32, depth: u64) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    if depth > MAX_STEP_DEPTH || !w.budget.spend(4) { return .None }
+    let atom = node.child(file, NODE_ATOM)?
+    let kind: u32 = if atom.u32(file, 28)? & 8 != 0 { atom.u32(file, 8)? } else { 0 }
+    if kind > 1 { return w.action(s, mut c, TimeStep { node, atom, id: .Some(id) }) }
+    let inside = ""
+    let is_empty = true
+    for child in node.named(file, TIME_NODE) {
+        is_empty = false
+        inside.push(w.time_node(s, mut c, child, depth + 1) ?? "")
+    }
+    if inside == "" && !is_empty { return .None }
+    let step = w.step(s, mut c, TimeStep { node, atom, id: .Some(id) }, inside)?
+    if kind == 0 { return .Some("<p:par>$step</p:par>") }
+    let attrs = ""
+    if node.child(file, SEQUENCE) is .Some(order) {
+        let flags = order.u32(file, 16)?
+        if bit(flags, 0) && order.u32(file, 0) == .Some(1) { attrs.push(" concurrent=\"1\"") }
+        if bit(flags, 2) && order.u32(file, 8) == .Some(1) { attrs.push(" prevAc=\"skipTimed\"") }
+        if bit(flags, 1) && order.u32(file, 4) == .Some(1) { attrs.push(" nextAc=\"seek\"") }
+    }
+    let previous = w.conditions(s, mut c, node, PREVIOUS, "prevCondLst")?
+    let next = w.conditions(s, mut c, node, NEXT, "nextCondLst")?
+    .Some("<p:seq$attrs>$step$previous$next</p:seq>")
+}
+
+/// A step: its record, the atom in it, and its number when others may wait for it.
+@derive(Copy)
+struct TimeStep { node: Record, atom: Record, id: Option<u32> = .None }
+
+/// The attributes of a `p:cTn` element. `waits` is whether the step waits for another one.
+fn step_attributes(file: [u8], own: TimeStep, waits: bool) -> Option<str> {
+    let atom = own.atom
+    let settings = TimeSettings { list: own.node.child(file, PROPERTIES) }
+    let flags = atom.u32(file, 28)?
+    let out = ""
+    if own.id is .Some(id) { out.push(" id=\"$id\"") }
+    put_int(mut out, "presetID", settings.int(file, 9))
+    put_text(mut out, "presetClass", settings.name(file, 11, CLASSES, 1))
+    put_int(mut out, "presetSubtype", settings.int(file, 10))
+    if flags & 16 != 0 { out.push(" dur=\"${time_text(atom.i32(file, 24)?)}\"") }
+    for change in own.node.named(file, MODIFIER) { push_modifier(mut out, file, change) }
+    if flags & 2 != 0 { out.push(match atom.u32(file, 4)? { 1 => " restart=\"always\"", 2 => " restart=\"whenNotActive\"", _ => " restart=\"never\"" }) }
+    if flags & 1 != 0 { out.push(match atom.u32(file, 12)? { 1 | 4 => " fill=\"remove\"", 2 => " fill=\"transition\"", _ => " fill=\"hold\"" }) }
+    put_text(mut out, "tmFilter", settings.text(file, 16))
+    put_text(mut out, "evtFilter", settings.text(file, 17))
+    if settings.int(file, 2) == .Some(1) { out.push(" display=\"0\"") }
+    // A step that waits for the effect that it belongs to runs on the same click.
+    if settings.int(file, 5).is_some() && waits { out.push(" masterRel=\"sameClick\"") } else { put_text(mut out, "masterRel", settings.name(file, 5, RELATIONS, 0)) }
+    if settings.int(file, 19) is .Some(group) { if group >= 0 { out.push(" grpId=\"$group\"") } }
+    if settings.is_on(file, 13) { out.push(" afterEffect=\"1\"") }
+    put_text(mut out, "nodeType", settings.name(file, 20, ROLES, 1))
+    if settings.is_on(file, 21) { out.push(" nodePh=\"1\"") }
+    .Some(out)
+}
+
+/// The `p:cTn` element: when a step runs, and for how long.
+fn Writer.step(mut w: Writer, s: Sheet, mut c: Cast, own: TimeStep, inside: str) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let inner = w.conditions(s, mut c, own.node, BEGIN, "stCondLst")?
+    let attrs = step_attributes(file, own, inner.contains("<p:tn "))?
+    inner.push(w.conditions(s, mut c, own.node, END, "endCondLst")?)
+    inner.push(w.conditions(s, mut c, own.node, END_TOGETHER, "endSync")?)
+    if own.node.child(file, ITERATE) is .Some(atom) { inner.push(iterate_xml(file, atom) ?? "") }
+    if inside != "" { inner.push("<p:childTnLst>$inside</p:childTnLst>") }
+    let more = ""
+    for sub in own.node.named(file, SUB_NODE) {
+        if w.sub_node(s, mut c, sub) is .Some(xml) { more.push(xml) } else { c.is_whole = false }
+    }
+    if more != "" { inner.push("<p:subTnLst>$more</p:subTnLst>") }
+    .Some("<p:cTn$attrs>$inner</p:cTn>")
+}
+
+/// What happens along with an effect or after it, such as a sound.
+fn Writer.sub_node(mut w: Writer, s: Sheet, mut c: Cast, node: Record) -> Option<str> {
+    if !w.budget.spend(2) { return .None }
+    let atom = node.child(s.book.source.file, NODE_ATOM)?
+    w.action(s, mut c, TimeStep { node, atom })
+}
+
+/// The conditions of one kind as an element with this name. Nothing when they wait for a shape that is gone.
+fn Writer.conditions(mut w: Writer, s: Sheet, mut c: Cast, node: Record, kind: u16, name: str) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let list = ""
+    let count: u64 = 0
+    for condition in node.named(file, CONDITIONS) {
+        if condition.instance != kind { continue }
+        if count == 1000 { break }
+        count += 1
+        let atom = condition.child(file, CONDITION)?
+        let event = atom.u32(file, 4)?
+        let attrs = if event >= 1 && event < 12 { " evt=\"${EVENTS[event.to_u64()]}\"" } else { "" }
+        attrs.push(" delay=\"${time_text(atom.i32(file, 12)?)}\"")
+        let of = match atom.u32(file, 0)? {
+            1 => w.time_target(s, mut c, condition.child(file, TARGET)?)?
+            2 => {
+                let id = atom.u32(file, 8)?
+                let _ = c.waited_for.insert(id)
+                "<p:tn val=\"$id\"/>"
+            }
+            3 => "<p:rtn val=\"all\"/>"
+            _ => ""
+        }
+        if kind == END_TOGETHER { return .Some("<p:$name$attrs>$of</p:$name>") }
+        list.push("<p:cond$attrs>$of</p:cond>")
+    }
+    .Some(if list == "" { "" } else { "<p:$name>$list</p:$name>" })
+}
+
+/// The `p:tgtEl` element, when its shape is on the slide.
+fn Writer.time_target(mut w: Writer, s: Sheet, mut c: Cast, target: Record) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    if target.child(file, VISUAL_PAGE).is_some() { return .Some("<p:tgtEl><p:sldTgt/></p:tgtEl>") }
+    let atom = target.child(file, VISUAL_SHAPE)?
+    let (part, old) = (atom.u32(file, 0)?, atom.u32(file, 8)?)
+    if atom.u32(file, 4)? == 2 {
+        let sound = w.sound(s.book, s.part, old)?
+        return .Some("<p:tgtEl><p:sndTgt r:embed=\"${sound.link}\" name=\"${escaped(sound.name)}\"/></p:tgtEl>")
+    }
+    let inner = match part {
+        // Charts become one picture, which can only appear as a whole.
+        5 => {
+            if atom.u32(file, 12)? != 0 { return .None }
+            ""
+        }
+        2 => {
+            let (from, to) = (atom.u32(file, 12)?.to_u64(), atom.u32(file, 16)?.to_u64())
+            letters_xml(w.spans(s, mut c, old), from, to)?
+        }
+        6 => "<p:bg/>"
+        8 => {
+            let count = w.spans(s, mut c, old).len()
+            if count == 0 { return .None }
+            paragraphs_xml(0, count - 1)
+        }
+        _ => ""
+    }
+    .Some("<p:tgtEl><p:spTgt spid=\"${w.shown_id(old)?}\">$inner</p:spTgt></p:tgtEl>")
+}
+
+/// The last paragraph that starts at or before a place in the text.
+fn span_at(all: Vec<Span>, place: u64) -> Option<u64> {
+    let (low, high): (u64, u64) = (0, all.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if all[middle].start <= place { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 { .None } else { .Some(low - 1) }
+}
+
+/// A part of a shape's text, as whole paragraphs when it is some.
+fn letters_xml(all: Vec<Span>, from: u64, to: u64) -> Option<str> {
+    let first = span_at(all, from)?
+    let last = span_at(all, std.num.max(if to > 0 { to - 1 } else { 0 }, from))?
+    let end = all[last].end
+    if all[first].start == from && (to == end || to == end + 1) { return .Some(paragraphs_xml(first, last)) }
+    .Some("<p:txEl><p:charRg st=\"$from\" end=\"${std.num.max(std.num.min(to, end), from)}\"/></p:txEl>")
+}
+
+/// A step that changes something, or plays something.
+fn Writer.action(mut w: Writer, s: Sheet, mut c: Cast, own: TimeStep) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let step = w.step(s, mut c, own, "")?
+    if own.atom.u32(file, 8)? == 4 { return w.media_node(s, mut c, own.node, step) }
+    let behavior = behavior_of(file, own.node)?
+    let head = behavior.child(file, behavior.kind + TO_ATOM)?
+    let common = w.common(s, mut c, behavior, step)?
+    match behavior.kind {
+        ANIMATE => animate_xml(file, behavior, head, common)
+        COLOR_CHANGE => color_change_xml(file, behavior, head, common)
+        EFFECT => effect_xml(file, behavior, head, common)
+        MOTION => motion_xml(file, behavior, head, common)
+        TURN => turn_xml(file, head, common)
+        SCALE => scale_xml(file, head, common)
+        SET => set_xml(file, behavior, head, common)
+        _ => command_xml(file, behavior, head, common)
+    }
+}
+
+fn behavior_of(file: [u8], node: Record) -> Option<Record> {
+    let next = node.first(file)
+    while next is .Some(one) {
+        if one.kind >= ANIMATE && one.kind <= COMMAND { return .Some(one) }
+        next = node.after(file, one)
+    }
+    .None
+}
+
+/// What all changes have in common: the shape, and the names of what changes.
+fn Writer.common(mut w: Writer, s: Sheet, mut c: Cast, behavior: Record, step: str) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let common = behavior.child(file, BEHAVIOR)?
+    let atom = common.child(file, BEHAVIOR + TO_ATOM)?
+    let flags = atom.u32(file, 0)?
+    let settings = TimeSettings { list: common.child(file, PROPERTIES) }
+    let attrs = ""
+    if flags & 1 != 0 { attrs.push(if atom.u32(file, 4)? == 1 { " additive=\"sum\"" } else { " additive=\"base\"" }) }
+    put_text(mut attrs, "rctx", settings.text(file, 2))
+    if settings.int(file, 6) == .Some(1) { attrs.push(" override=\"childStyle\"") }
+    let names = ""
+    if flags & 4 != 0 { if common.child(file, NAMES) is .Some(list) { names = names_xml(file, list) } }
+    if names == "" && behavior.kind == MOTION { names = "<p:attrName>ppt_x</p:attrName><p:attrName>ppt_y</p:attrName>" }
+    if names != "" { names = "<p:attrNameLst>$names</p:attrNameLst>" }
+    let target = w.time_target(s, mut c, common.child(file, TARGET)?)?
+    .Some("<p:cBhvr$attrs>$step$target$names</p:cBhvr>")
+}
+
+fn names_xml(file: [u8], list: Record) -> str {
+    let out = ""
+    let all = list.named(file, TIME_VALUE)
+    for i in 0..std.num.min(all.len(), 8) { if TimeValue.read(file, all[i]) is .Some(.Text(name)) { out.push("<p:attrName>${escaped(name)}</p:attrName>") } }
+    out
+}
+
+fn Writer.media_node(mut w: Writer, s: Sheet, mut c: Cast, node: Record, step: str) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let target = node.child(file, TARGET)?
+    let settings = TimeSettings { list: node.child(file, PROPERTIES) }
+    let shape = target.child(file, VISUAL_SHAPE)?
+    let name = if shape.u32(file, 4)? == 2 { "audio" } else { c.player(s, shape.u32(file, 8)?)? }
+    let attrs = ""
+    if settings.get(file, 22) is .Some(.Float(volume)) { attrs.push(" vol=\"${scaled(std.f32.clamp(volume, 0.0, 1.0), 100000.0)}\"") }
+    if settings.is_on(file, 23) { attrs.push(" mute=\"1\"") }
+    if settings.int(file, 15) is .Some(slides) { if slides > 0 { attrs.push(" numSld=\"$slides\"") } }
+    if settings.is_on(file, 18) { attrs.push(" showWhenStopped=\"0\"") }
+    let screen = text_if(name == "video" && settings.is_on(file, 26), " fullScrn=\"1\"")
+    let own = w.time_target(s, mut c, target)?
+    .Some("<p:$name$screen><p:cMediaNode$attrs>$step$own</p:cMediaNode></p:$name>")
+}
+
+/// How the text of each shape is split up.
+fn Writer.builds(mut w: Writer, s: Sheet, mut c: Cast, list: Record) -> str {
+    let out = ""
+    let done: std.BTreeSet<(u32, u32)> = std.BTreeSet.new()
+    for build in list.named(s.book.source.file, TEXT_BUILD) {
+        if !w.budget.spend(1) { break }
+        out.push(w.build(s, mut c, build, mut done) ?? "")
+    }
+    if out == "" { "" } else { "<p:bldLst>$out</p:bldLst>" }
+}
+
+/// `done` has the shape and the group of each build before.
+fn Writer.build(mut w: Writer, s: Sheet, mut c: Cast, build: Record, mut done: std.BTreeSet<(u32, u32)>) -> Option<str> {
+    let file = s.book.source.file.view_of()
+    let (atom, text) = (build.child(file, BUILD_ATOM)?, build.child(file, TEXT_BUILD_ATOM)?)
+    let (group, old) = (atom.u32(file, 4)?, atom.u32(file, 8)?)
+    let shape = w.shown_id(old)?
+    if !c.has_text(s, old) || !done.insert((old, group)) { return .None }
+    let attrs = " spid=\"$shape\" grpId=\"$group\""
+    if atom.u8(file, 13)? != 0 { attrs.push(" uiExpand=\"1\"") }
+    match text.u32(file, 0)? {
+        0 => attrs.push(" build=\"allAtOnce\"")
+        1 => attrs.push(" build=\"p\" bldLvl=\"${std.num.clamp(text.u32(file, 4)?, 1, 9)}\"")
+        2 => attrs.push(" build=\"cust\"")
+        _ => {}
+    }
+    if text.u8(file, 8)? != 0 { attrs.push(" animBg=\"1\"") }
+    if text.u8(file, 9)? != 0 { attrs.push(" rev=\"1\"") }
+    if text.u8(file, 11)? != 0 { attrs.push(" advAuto=\"${text.u32(file, 12)?}\"") }
+    .Some("<p:bldP$attrs>${w.templates(s, mut c, build)}</p:bldP>")
+}
+
+/// The effects that masters give to each level of text.
+fn Writer.templates(mut w: Writer, s: Sheet, mut c: Cast, build: Record) -> str {
+    if s.role == .Slide { return "" }
+    let file = s.book.source.file.view_of()
+    let out = ""
+    let level: Option<u32> = .None
+    let all = children(file, build)
+    for i in 0..std.num.min(all.len(), 64) {
+        if all[i].kind == BUILD_LEVEL {
+            level = all[i].u32(file, 0)
+            if (level ?? 0) > 9 { level = .None }
+        } else if all[i].kind == TIME_NODE {
+            if std.mem.take(mut level) is .Some(own) {
+                if w.time_node(s, mut c, all[i], 1) is .Some(step) { out.push("<p:tmpl lvl=\"$own\"><p:tnLst>$step</p:tnLst></p:tmpl>") }
+            }
+        }
+    }
+    if out == "" { "" } else { "<p:tmplLst>$out</p:tmplLst>" }
+}
+
+/// A count or length. The largest number there is means without end.
+fn push_count(mut attrs: str, name: str, value: f32, by: f64) {
+    if std.f32.is_nan(value) || value <= 0.0 { return }
+    if value > 1000000.0 { attrs.push(" $name=\"indefinite\"") } else { attrs.push(" $name=\"${scaled(value, by)}\"") }
+}
+
+fn push_modifier(mut attrs: str, file: [u8], change: Record) {
+    let .Some(bits) = change.u32(file, 4) else { return }
+    let value = std.f32.from_bits(bits)
+    let is_part = value > 0.0
+    match change.u32(file, 0) ?? 99 {
+        0 => push_count(mut attrs, "repeatCount", value, 1000.0)
+        1 => push_count(mut attrs, "repeatDur", value, 1.0)
+        2 => if is_part && value < 1000.0 { attrs.push(" spd=\"${scaled(value, 100000.0)}\"") }
+        3 => if is_part { attrs.push(" accel=\"${scaled(std.f32.min(value, 1.0), 100000.0)}\"") }
+        4 => if is_part { attrs.push(" decel=\"${scaled(std.f32.min(value, 1.0), 100000.0)}\"") }
+        5 => if bits != 0 { attrs.push(" autoRev=\"1\"") }
+        _ => {}
+    }
+}
+
+/// Effects that run word by word or letter by letter.
+fn iterate_xml(file: [u8], atom: Record) -> Option<str> {
+    let flags = atom.u32(file, 16)?
+    if !bit(flags, 1) { return .None }
+    let kind = match atom.u32(file, 4)? { 1 => "wd", 2 => "lt", _ => return .None }
+    let backwards = text_if(bit(flags, 0) && atom.u32(file, 8) == .Some(0), " backwards=\"1\"")
+    let interval: u32 = if bit(flags, 2) { std.num.min(atom.u32(file, 0) ?? 0, 21474836) } else { 0 }
+    let is_share = bit(flags, 3) && atom.u32(file, 12) == .Some(1)
+    let time = if is_share { "<p:tmPct val=\"${interval * 100}\"/>" } else { "<p:tmAbs val=\"$interval\"/>" }
+    .Some("<p:iterate type=\"$kind\"$backwards>$time</p:iterate>")
+}
+
+/// A value of a property as text.
+fn value_text(file: [u8], behavior: Record, number: u16) -> Option<str> {
+    match TimeValue.read(file, behavior.child_of(file, TIME_VALUE, number)?)? {
+        .Text(text) => .Some(escaped(text))
+        .Int(value) => .Some("$value")
+        .Float(value) => .Some(float_text(value))
+        .Bool(_) => .None
+    }
+}
+
+fn animate_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option<str> {
+    let flags = atom.u32(file, 4)?
+    let points = ""
+    if bit(flags, 4) { if behavior.child(file, KEY_POINTS) is .Some(list) { points = key_points_xml(file, list) } }
+    let attrs = ""
+    if points == "" {
+        if bit(flags, 2) { put_text(mut attrs, "to", value_text(file, behavior, 3)) } else if bit(flags, 0) { put_text(mut attrs, "by", value_text(file, behavior, 1)) }
+        if bit(flags, 1) { put_text(mut attrs, "from", value_text(file, behavior, 2)) }
+    }
+    if bit(flags, 3) { attrs.push(match atom.u32(file, 0)? { 0 => " calcmode=\"discrete\"", 1 => " calcmode=\"lin\"", 2 => " calcmode=\"fmla\"", _ => "" }) }
+    if bit(flags, 5) { attrs.push(match atom.u32(file, 8)? { 0 => " valueType=\"str\"", 1 => " valueType=\"num\"", 2 => " valueType=\"clr\"", _ => "" }) }
+    .Some("<p:anim$attrs>$common$points</p:anim>")
+}
+
+struct KeyPoint { time: i64, formula: str = "", value: str = "" }
+
+/// The values that a property has along the way.
+fn key_points_xml(file: [u8], list: Record) -> str {
+    let points: Vec<KeyPoint> = []
+    let all = children(file, list)
+    for i in 0..std.num.min(all.len(), 3000) {
+        let record = all[i]
+        if record.kind == KEY_POINT {
+            points.push(KeyPoint { time: (record.i32(file, 0) ?? 0).to_i64() })
+        } else if record.kind == TIME_VALUE && points.len() > 0 {
+            let last = points.len() - 1
+            let .Some(value) = TimeValue.read(file, record) else { continue }
+            if record.instance == 0 {
+                points[last].value = "<p:val>${value.to_xml()}</p:val>"
+            } else if record.instance == 1 {
+                if value is .Text(formula) { points[last].formula = " fmla=\"${escaped(formula)}\"" }
+            }
+        }
+    }
+    if points.len() == 0 { return "" }
+    let gaps = std.num.max(points.len() - 1, 1).to_i64()
+    let out = ""
+    for i in 0..points.len() {
+        let time = points[i].time
+        time = if time >= 0 && time <= 1000 { time * 100 } else { i.to_i64() * 100000 / gaps }
+        out.push("<p:tav tm=\"$time\"${points[i].formula}>${points[i].value}</p:tav>")
+    }
+    "<p:tavLst>$out</p:tavLst>"
+}
+
+/// One part of a color, or of a change of one.
+fn color_part(file: [u8], atom: Record, at: u64) -> Option<i64> { .Some(i32_clamped(atom.i32(file, at)?, -255, 255).to_i64()) }
+
+fn color_at(file: [u8], atom: Record, at: u64) -> Option<str> {
+    let (a, b, c) = (color_part(file, atom, at + 4)?, color_part(file, atom, at + 8)?, color_part(file, atom, at + 12)?)
+    let own: Color = match atom.u32(file, at)? {
+        0 => .Rgb([std.num.max(a, 0).to_u8(), std.num.max(b, 0).to_u8(), std.num.max(c, 0).to_u8()])
+        2 => .Scheme(std.num.clamp(a, 0, 7).to_u8())
+        _ => return .None
+    }
+    .Some(own.to_xml())
+}
+
+fn color_change_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option<str> {
+    let flags = atom.u32(file, 0)?
+    let list: Option<Record> = .None
+    if behavior.child(file, BEHAVIOR) is .Some(own) { list = own.child(file, PROPERTIES) }
+    let settings = TimeSettings { list }
+    let space = if bit(flags, 3) && settings.int(file, 4) == .Some(1) { "hsl" } else { "rgb" }
+    let turn = if bit(flags, 4) && settings.int(file, 5) == .Some(1) { "ccw" } else { "cw" }
+    let change = ""
+    if bit(flags, 0) && !bit(flags, 2) {
+        let kind = atom.u32(file, 4)?
+        if kind > 1 { return .None }
+        let (a, b, c) = (color_part(file, atom, 8)?, color_part(file, atom, 12)?, color_part(file, atom, 16)?)
+        let (second, third) = (b * 100000 / 255, c * 100000 / 255)
+        let by = if kind == 0 {
+            "<p:rgb r=\"${a * 100000 / 255}\" g=\"$second\" b=\"$third\"/>"
+        } else {
+            "<p:hsl h=\"${a * 21600000 / 255}\" s=\"$second\" l=\"$third\"/>"
+        }
+        change.push("<p:by>$by</p:by>")
+    }
+    if bit(flags, 1) { change.push("<p:from>${color_at(file, atom, 20)?}</p:from>") }
+    if bit(flags, 2) { change.push("<p:to>${color_at(file, atom, 36)?}</p:to>") }
+    .Some("<p:animClr clrSpc=\"$space\" dir=\"$turn\">$common$change</p:animClr>")
+}
+
+/// A value of a behavior as XML.
+fn value_at(file: [u8], behavior: Record, number: u16) -> Option<TimeValue> { TimeValue.read(file, behavior.child_of(file, TIME_VALUE, number)?) }
+
+fn effect_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option<str> {
+    let flags = atom.u32(file, 0)?
+    let is_out = flags & 1 != 0 && atom.u32(file, 4)? == 1
+    let attrs = if is_out { " transition=\"out\"" } else { " transition=\"in\"" }
+    if flags & 2 != 0 { if value_at(file, behavior, 1) is .Some(.Text(name)) { attrs.push(" filter=\"${escaped(name)}\"") } }
+    let progress = ""
+    if flags & 4 != 0 { if value_at(file, behavior, 2) is .Some(value) { progress = "<p:progress>${value.to_xml()}</p:progress>" } }
+    .Some("<p:animEffect$attrs>$common$progress</p:animEffect>")
+}
+
+fn motion_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option<str> {
+    let flags = atom.u32(file, 0)?
+    // PowerPoint always stores the path. What the other fields measure isn't written down.
+    if flags & 16 == 0 { return .None }
+    let path = match value_at(file, behavior, 1)? { .Text(text) => escaped(text), _ => return .None }
+    let list: Option<Record> = .None
+    if behavior.child(file, BEHAVIOR) is .Some(own) { list = own.child(file, PROPERTIES) }
+    let settings = TimeSettings { list }
+    let is_on_slide = flags & 8 != 0 && atom.u32(file, 28)? < 2
+    let is_fixed = match settings.get(file, 3) { .Some(.Bool(on)) => !on, .Some(.Int(value)) => value == 0, _ => false }
+    let attrs = " origin=\"${if is_on_slide { "parent" } else { "layout" }}\" path=\"$path\" pathEditMode=\"${if is_fixed { "fixed" } else { "relative" }}\""
+    put_text(mut attrs, "ptsTypes", settings.text(file, 10))
+    .Some("<p:animMotion$attrs>$common</p:animMotion>")
+}
+
+/// An angle in the steps of the new format.
+fn angle_at(file: [u8], atom: Record, at: u64) -> Option<i64> { .Some(scaled(float_at(file, atom, at)?, 60000.0)) }
+
+fn turn_xml(file: [u8], atom: Record, common: str) -> Option<str> {
+    let flags = atom.u32(file, 0)?
+    let attrs = ""
+    if flags & 4 != 0 {
+        attrs.push(" to=\"${angle_at(file, atom, 12)?}\"")
+    } else if flags & 1 != 0 {
+        let is_left = flags & 8 != 0 && atom.u32(file, 16)? == 1
+        let by = angle_at(file, atom, 4)?
+        if is_left { by = 0 - std.num.min(if by < 0 { 0 - by } else { by }, 2147483647) }
+        attrs.push(" by=\"$by\"")
+    } else {
+        attrs.push(" to=\"21600000\"")
+    }
+    if flags & 2 != 0 { attrs.push(" from=\"${angle_at(file, atom, 8)?}\"") }
+    .Some("<p:animRot$attrs>$common</p:animRot>")
+}
+
+fn size_xml(file: [u8], atom: Record, name: str, at: u64) -> Option<str> {
+    .Some("<p:$name x=\"${scaled(float_at(file, atom, at)?, 1000.0)}\" y=\"${scaled(float_at(file, atom, at + 4)?, 1000.0)}\"/>")
+}
+
+fn scale_xml(file: [u8], atom: Record, common: str) -> Option<str> {
+    let flags = atom.u32(file, 0)?
+    let change = ""
+    if flags & 5 == 1 { change.push(size_xml(file, atom, "by", 4)?) }
+    if flags & 2 != 0 { change.push(size_xml(file, atom, "from", 12)?) }
+    if flags & 4 != 0 {
+        change.push(size_xml(file, atom, "to", 20)?)
+    } else if flags & 1 == 0 {
+        change.push("<p:to x=\"100000\" y=\"100000\"/>")
+    }
+    let zoom = ""
+    if flags & 8 != 0 { if atom.u8(file, 28)? == 0 { zoom = " zoomContents=\"0\"" } }
+    .Some("<p:animScale$zoom>$common$change</p:animScale>")
+}
+
+fn set_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option<str> {
+    let to = ""
+    if (atom.u32(file, 0) ?? 0) & 1 != 0 { if value_at(file, behavior, 1) is .Some(value) { to = "<p:to>${value.to_xml()}</p:to>" } }
+    .Some("<p:set>$common$to</p:set>")
+}
+
+fn command_xml(file: [u8], behavior: Record, atom: Record, common: str) -> Option<str> {
+    let flags = atom.u32(file, 0)?
+    let stored = atom.u32(file, 4)?
+    let kind = if flags & 1 == 0 { "call" } else if stored == 0 { "evt" } else if stored == 2 { "verb" } else { "call" }
+    let name = match value_at(file, behavior, 1)? { .Text(text) => escaped(text), _ => return .None }
+    .Some("<p:cmd type=\"$kind\" cmd=\"$name\">$common</p:cmd>")
+}

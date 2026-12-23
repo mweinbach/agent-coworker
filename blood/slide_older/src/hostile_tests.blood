@@ -1,0 +1,299 @@
+/// Damaged files and files that lie: they may fail to open, but nothing may trap, hang or grow without end.
+namespace slide_older
+
+/// A small generator, so the same files are tried on every run.
+@derive(Copy)
+struct Noise { state: u64 }
+
+@overflow(wrap)
+fn Noise.next(mut n: Noise) -> u64 {
+    n.state = n.state ^ (n.state << 13)
+    n.state = n.state ^ (n.state >> 7)
+    n.state = n.state ^ (n.state << 17)
+    n.state
+}
+
+fn Noise.below(mut n: Noise, end: u64) -> u64 { n.next() % end }
+
+fn damage(mut bytes: Vec<u8>, mut noise: Noise) {
+    // Where the content is. Damage elsewhere mostly stops the container from opening.
+    let start: u64 = 512
+    let at = start + noise.below(bytes.len() - start)
+    let value = noise.next()
+    let kind = value % 4
+    if kind == 0 { bytes[at] = (value >> 8 & 255).to_u8() }
+    if kind == 1 { bytes[at] = 0xff }
+    if kind == 2 { bytes[at] = ((bytes[at].to_u64() + 1) & 255).to_u8() }
+    if kind == 3 {
+        let from = start + noise.below(bytes.len() - start)
+        let length = std.num.min(noise.below(64), bytes.len() - std.num.max(at, from))
+        let part = bytes.slice(from, from + length)
+        for i in 0..length { bytes[at + i] = part[i] }
+    }
+}
+
+/// How many of the damaged copies of a file open. Each of those has to be a deck that can be saved and opened again.
+fn try_damaged(name: str, seed: u64, rounds: u64) -> u64 needs { std.sys.Fs } fails { office_files.Error } {
+    let good = fixture(name)?
+    let noise = Noise { state: seed }
+    let opened: u64 = 0
+    for round in 0..rounds {
+        let bytes = good.clone()
+        for _ in 0..=round % 12 { damage(mut bytes, mut noise) }
+        if round % 50 == 0 { bytes.truncate(512 + noise.below(bytes.len() - 512)) }
+        let made = convert(bytes, "7/25/2026") catch { office_files.Error { .. } => continue }
+        opened += 1
+        let _ = slide_files.Deck.open(made.deck.save()?)?
+    }
+    opened
+}
+
+test "damaged files do no harm" {
+    provide { std.sys.Host } { assert try_damaged("deck.ppt", 0x5eed123498764321, 1500)? > 500 }
+}
+
+test "damaged animations do no harm" {
+    provide { std.sys.Host } { assert try_damaged("interop/slide_older/source/every_step.ppt", 0x1234567, 150)? > 50 }
+}
+
+test "damaged shapes and pictures do no harm" {
+    provide { std.sys.Host } {
+        for name in ["look", "path", "text", "list", "object", "link"] {
+            assert try_damaged("interop/slide_older/source/every_$name.ppt", 0x7654321, 30)? > 10
+        }
+    }
+}
+
+test "a file that ends anywhere does no harm" {
+    provide { std.sys.Host } {
+        let whole = fixture("deck.ppt")?
+        let at: u64 = 0
+        while at < whole.len() {
+            let made = convert(whole.view_of()[0..at], "7/25/2026") catch { office_files.Error { message } => {
+                assert message != ""
+                at += 97
+                continue
+            } }
+            let _ = made.deck.save()?
+            at += 97
+        }
+    }
+}
+
+/// The document of a small file, cut or changed, in a container that is whole.
+fn small_file() -> NewFile {
+    let grid = grouped(table_head(), [cell_box(0x802, [1000, 1000, 3000, 1400], "Costs"), cell_box(0x803, [1000, 1400, 3000, 2000], "Rent")])
+    let page = new_page(256, 1, words("Plan", "One", []), with_first(placeholders([], [older_effect([0x4000, 1], 2, [2, 2, 1, 3], 1)]), [grid]), [settings_under("___PPT10", [fading(0x803, 0, 3)])])
+    new_file([page])
+}
+
+test "a document that ends anywhere does no harm" {
+    let file = small_file()
+    let stream = file.stream()
+    let opened: u64 = 0
+    let at: u64 = 0
+    while at < stream.bytes.len() {
+        // The list of places is put behind what is left, so the document opens although parts of it are gone.
+        let tail = stream.bytes.slice(stream.edit, stream.bytes.len())
+        let cut = stream.bytes.slice(0, at)
+        cut.push_bytes(tail)
+        let _ = problem_of(file.contained(NewStream { bytes: cut, edit: at })?)
+        let zeros = stream.bytes.clone()
+        for i in at..std.num.min(at + 40, stream.edit) { zeros[i] = 0 }
+        if convert_opens(file.contained(NewStream { bytes: zeros, edit: stream.edit })?) { opened += 1 }
+        at += 41
+    }
+    assert opened > 20
+}
+
+fn convert_opens(bytes: [u8]) -> bool { !problem_of(bytes).ends_with("damaged.") }
+
+test "lengths that go over the end or the parent are cut there" {
+    let file = small_file()
+    let stream = file.stream()
+    let opened: u64 = 0
+    let at: u64 = 0
+    // Every record gets the largest length there is, one after the other.
+    let places: Vec<u64> = []
+    collect_records(stream.bytes, whole(0, stream.edit), mut places)
+    assert places.len() > 100
+    while at < places.len() {
+        for lie in [0xffffffffu32, 0x7fffffff, 0x10000] {
+            let bytes = stream.bytes.clone()
+            for i in 0..4 { bytes[places[at] + 4 + i] = (lie >> (i.to_u32() * 8) & 255).to_u8() }
+            if convert_opens(file.contained(NewStream { bytes, edit: stream.edit })?) { opened += 1 }
+        }
+        at += 1
+    }
+    assert opened > 100
+}
+
+fn collect_records(file: [u8], parent: Record, mut places: Vec<u64>) {
+    let next = parent.first(file)
+    while next is .Some(record) {
+        places.push(record.start - 8)
+        if file[record.start - 8] & 15 == 15 { collect_records(file, record, mut places) }
+        next = parent.after(file, record)
+    }
+}
+
+test "a group inside itself a thousand times is cut off" {
+    let inner = box_of(1, 0x900, [0, 0, 10, 10]).write()
+    for _ in 0..1000 { inner = grouped(box_of(0, 0x901, [0, 0, 10, 10]).flagged(1), [inner]) }
+    let made = reopened(shapes_only([inner]).write()?)?
+    assert made.deck.slides()?.len() == 1
+}
+
+test "one slide listed thousands of times is refused" {
+    let full: Vec<Vec<u8>> = []
+    for i in 0..400u32 { full.push(box_of(1, 0x900 + i, [0, 0, 10, 10]).write()) }
+    let file = shapes_only(full)
+    let all: Vec<Vec<u8>> = []
+    for i in 0..9000u32 { all.push(atom(1011, longs([300, 4, 0, 1000 + i, 0]))) }
+    // The document's own list is the first one, so the slides go there.
+    file.slides[0].outline = all
+    assert problem_of(file.write()?).contains("too large")
+}
+
+test "thousands of slides can share one master" {
+    let all: Vec<Vec<u8>> = []
+    for i in 0..1500u32 { all.push(atom(1011, longs([300, 4, 0, 1000 + i, 0]))) }
+    let file = shapes_only([])
+    file.slides[0].outline = all
+    let made = convert(file.write()?, "7/25/2026")?
+    assert made.deck.slides()?.len() == 1501
+    assert made.deck.package.names().filter { n => n.starts_with("ppt/slideMasters/slideMaster") }.len() == 1
+}
+
+/// Adds more saves to a stream, each as where the save before it is and where its list of places is.
+fn with_edits(stream: NewStream, edits: Vec<[u32; 2]>) -> NewStream {
+    let bytes = stream.bytes.clone()
+    let edit = stream.edit
+    for own in edits {
+        edit = bytes.len()
+        bytes.push_bytes(atom(4085, longs([0, 0x3000000, own[0], own[1], 1, 1000, 1])))
+    }
+    NewStream { bytes, edit }
+}
+
+test "saves and lists of places that point to themselves end" {
+    let file = small_file()
+    let stream = file.stream()
+    let (end, last) = (stream.bytes.len().to_u32(), stream.edit.to_u32())
+    // The save before it is itself, one after it, the end of the file, or nothing; and its list of places is the save.
+    for before in [end, end + 1, end + 36, 0xffffffff, 7] {
+        let edits: Vec<[u32; 2]> = []
+        let own: [u32; 2] = [before, end]
+        edits.push(own)
+        assert problem_of(file.contained(with_edits(stream, edits))?) == DAMAGED
+    }
+    // A thousand saves without a list, and then the first one with everything.
+    let many: Vec<[u32; 2]> = []
+    for i in 0..1000u32 {
+        let own: [u32; 2] = [if i == 0 { last } else { end + (i - 1) * 36 }, 0]
+        many.push(own)
+    }
+    assert convert_opens(file.contained(with_edits(stream, many))?)
+}
+
+test "a list of places that names itself, or a million of them, ends" {
+    let file = small_file()
+    let stream = file.stream()
+    let bytes = stream.bytes.clone()
+    let at = bytes.len().to_u32()
+    // Each number counts for 4,095 places that the list doesn't have.
+    let lies: Vec<u32> = []
+    for i in 0..5000u32 { lies.push(0xfff00000 | i) }
+    bytes.push_bytes(atom(6002, longs(lies)))
+    let edits: Vec<[u32; 2]> = []
+    let own: [u32; 2] = [stream.edit.to_u32(), at]
+    edits.push(own)
+    let _ = problem_of(file.contained(with_edits(NewStream { bytes, edit: 0 }, edits))?)
+    // The document is said to be where the list is, and where the pictures are.
+    for place in [at, 0xffffffff, 4] {
+        let wrong = stream.bytes.clone()
+        wrong.push_bytes(atom(6002, longs([1u32 << 20 | 1, place])))
+        assert problem_of(file.contained(with_edits(NewStream { bytes: wrong, edit: 0 }, edits))?) == DAMAGED
+    }
+}
+
+test "a session of encryption is said, wherever it stands" {
+    let file = small_file()
+    let stream = file.stream()
+    let bytes = stream.bytes.clone()
+    let crypt = bytes.len().to_u32()
+    bytes.push_bytes(atom(12052, [1, 2, 3]))
+    let list = bytes.len().to_u32()
+    bytes.push_bytes(atom(6002, longs([1u32 << 20 | 77, crypt])))
+    let edits: Vec<[u32; 2]> = []
+    let own: [u32; 2] = [stream.edit.to_u32(), list]
+    edits.push(own)
+    assert problem_of(file.contained(with_edits(NewStream { bytes, edit: 0 }, edits))?) == PROTECTED
+}
+
+test "packed objects that lie about their size are cut or left out" {
+    // 80 MB of zeros in a few KB, said to be ten bytes.
+    let zeros: Vec<u8> = Vec.with_capacity(80000000)
+    for _ in 0..80000000 { zeros.push(0) }
+    let bomb = longs([10])
+    bomb.push_bytes(std.compress.deflate.deflate_zlib(zeros))
+    let file = shapes_only([stand_in(0x801, 1).write(), stand_in(0x802, 1).write()])
+    file.pictures = [mac_picture(zeros), atom_of(0xf01e, 0x6e0, [1, 2]), atom_of(0xf01a, 0x3d4, [0])]
+    file.objects = [atom_of(4113, 1, bomb)]
+    file.extra = [listed(1033, [atom(1034, longs([2])), worksheet_record()])]
+    file.macros = .Some(atom_of(4113, 1, bomb))
+    let made = reopened(file.write()?)?
+    assert made.notes.len() > 0
+    assert !made.deck.package.has("ppt/vbaProject.bin")
+}
+
+test "text runs that are longer than the text end with it" {
+    for length in [0xffffffffu32, 0x80000000, 1000, 0] {
+        let style = joined([longs([length]), shorts([4]), longs([0, length, 0x60001]), [1, 0, 40, 0, 0xff, 0, 0, 0xfe], longs([length, 0])])
+        let link = joined([[], click(1, 4, 0, 8)])
+        let text = said(4, "Visit us", style)
+        text.push(link)
+        text.push(atom(4063, longs([length, 0xffffffff])))
+        text.push(atom(4056, longs([length])))
+        let made = reopened(shapes_only([box_of(202, 0x801, [100, 100, 2000, 700]).says(text).write()]).write()?)?
+        let slide = first_slide(made)?
+        let shown = slide.replace("</a:t></a:r>", "").contains("Visit us") || count_of(slide, "<a:t>") > 1
+        assert shown
+    }
+}
+
+test "tables of any grid end" {
+    // Boxes that lie over each other, have no size or are far out, and a grid with more lines than a table may have.
+    let odd = grouped(table_head(), [
+        cell_box(0x802, [0, 0, 32767, 32767], "a"), cell_box(0x803, [-32768, -32768, 32767, 32767], "b"), cell_box(0x804, [5, 5, 5, 5], "c"), cell_box(0x805, [9, 9, 1, 1], "d"),
+    ])
+    let _ = reopened(shapes_only([odd]).write()?)?
+    let cells: Vec<Vec<u8>> = []
+    for n in 0..3000u32 {
+        let i = n.to_i64()
+        cells.push(cell_box(0x900 + n, [i * 10, i * 10, i * 10 + 10, i * 10 + 10], "x"))
+    }
+    let _ = reopened(shapes_only([grouped(table_head(), cells)]).write()?)?
+}
+
+test "shapes with every kind and hostile values are read" {
+    let shapes: Vec<Vec<u8>> = []
+    for kind in 0..204u32 {
+        let props: Vec<Prop> = []
+        for id in 0x140..0x160u32 { props.push(prop(id, 0x80000000)) }
+        for id in [4u32, 0x180, 0x182, 0x18b, 0x18c, 0x1cb, 0x1ce, 0x201, 0x205, 0x206, 0x23f] { props.push(prop(id, 0xffffffff)) }
+        shapes.push(box_of(kind, 0x801 + kind, [32767, -32768, -32768, 32767]).with(props).write())
+    }
+    let made = reopened(shapes_only(shapes).write()?)?
+    assert count_of(first_slide(made)?, "<p:cNvPr ") >= 204
+}
+
+test "drawn shapes whose lists lie are read" {
+    for count in [0u32, 1, 0xffff] {
+        for size in [0u32, 2, 0xfff0, 0xffff] {
+            let head = joined([[(count & 255).to_u8(), (count >> 8).to_u8(), (count & 255).to_u8(), (count >> 8).to_u8()], [(size & 255).to_u8(), (size >> 8).to_u8()], longs([0x80000005, 0x7fffffff, 0, 1])])
+            let own = NewShape { kind: 0, id: 0x801, area: [100, 100, 1000, 1000], lists: [PropList { id: 0x145, data: head.clone() }, PropList { id: 0x146, data: head.clone() }, PropList { id: 0x151, data: head.clone() }, PropList { id: 0x197, data: head }] }
+            let _ = reopened(shapes_only([own.with([prop(0x142, 0), prop(0x143, 0xffffffff), prop(0x180, 7)]).write()]).write()?)?
+        }
+    }
+}

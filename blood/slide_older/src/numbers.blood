@@ -1,0 +1,30 @@
+namespace slide_older
+
+/// The nearest whole number, away from zero in the middle, and at most `most` from zero. 0 for what is no number.
+fn rounded(v: f64, most: f64) -> i64 {
+    if std.f64.is_nan(v) { return 0 }
+    std.f64.clamp(std.f64.round(v), 0.0 - most, most).to_i64()
+}
+
+/// A number without decimals, to the even one in the middle.
+fn whole_text(v: f64) -> str {
+    if std.f64.is_nan(v) { return "0" }
+    "${std.f64.clamp(std.f64.round_ties_even(v), -1e18, 1e18).to_i64()}"
+}
+
+/// A share as thousandths of a percent.
+fn thousandths(share: f64) -> i64 { rounded(share * 100000.0, 1e9) }
+
+/// An angle in degrees as DrawingML counts it.
+fn turn_of(degrees: f64) -> i64 { rounded(std.f64.rem_euclid(degrees, 360.0) * 60000.0, 1e18) % 21600000 }
+
+/// English Metric Units in a length of a presentation, of which 576 make an inch.
+fn emu(units: i32) -> i64 {
+    let doubled = units.to_i64() * 3175 + 1
+    if doubled >= 0 { doubled / 2 } else { (doubled - 1) / 2 }
+}
+
+fn i32_clamped(v: i32, low: i32, high: i32) -> i32 { if v < low { low } else if v > high { high } else { v } }
+
+/// `yes` when it is so, and nothing otherwise.
+fn text_if(is_so: bool, yes: str) -> str { if is_so { yes.clone() } else { "" } }

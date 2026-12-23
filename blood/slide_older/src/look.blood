@@ -1,0 +1,237 @@
+namespace slide_older
+
+/// The kind of shape that holds a picture.
+const PICTURE_SHAPE: u16 = 75
+
+/// What a fill needs from the pictures of the file, see [[wanted_picture]].
+@derive(Copy, Eq, Show)
+pub enum WantedPicture { Nothing, Picture, Pattern }
+
+/// The picture that fills a shape.
+@derive(Eq, Show)
+pub struct FillPicture {
+    /// The name of a pattern in two colors, when the picture is one of the usual ones.
+    pub pattern: str = "",
+    /// The id of the link to the picture, when it can be read.
+    pub link: str = "",
+}
+
+/// A shape's kind, and whether it follows another shape. One that follows only says what it changes.
+@derive(Copy)
+pub struct SurfaceOf { pub kind: u16, pub inherits: bool = false }
+
+/// The fill, line and shadow of a shape.
+pub struct Surface {
+    pub xml: str,
+    /// Whether the shape shows the background of the slide instead of a fill.
+    pub shows_background: bool = false,
+}
+
+fn is_line(kind: u16) -> bool { kind >= 32 && kind <= 40 }
+
+fn is_filled(look: Look, kind: u16) -> bool {
+    if kind == 20 || is_line(kind) { return false }
+    if kind == PICTURE_SHAPE { return look.flag_of_picture(FILL_FLAGS, 4) ?? false }
+    look.flag(FILL_FLAGS, 4) ?? !is_open_shape(kind)
+}
+
+fn writes_fill(look: Look, of: SurfaceOf) -> bool { !of.inherits || look.own().has_any(0x180, 0x1bf) }
+
+/// Which picture [[surface]] needs. For a pattern the name counts first, and the link only when it has none.
+pub fn wanted_picture(look: Look, of: SurfaceOf) -> WantedPicture {
+    if !writes_fill(look, of) || !is_filled(look, of.kind) { return .Nothing }
+    match look.get(FILL_KIND) ?? 0 { 1 => .Pattern, 2 => .Picture, 3 => .Picture, _ => .Nothing }
+}
+
+/// Whether a shape is filled with the background of the slide.
+fn shows_background(look: Look, kind: u16) -> bool { is_filled(look, kind) && look.get(FILL_KIND) == .Some(9) }
+
+pub fn surface(look: Look, of: SurfaceOf, picture: FillPicture) -> Surface {
+    let out = Surface { xml: "" }
+    if writes_fill(look, of) {
+        if shows_background(look, of.kind) { out.shows_background = true } else { out.xml.push(fill_of(look, of.kind, picture)) }
+    }
+    if !of.inherits || look.own().has_any(0x1c0, 0x1ff) { out.xml.push(line_of(look, of.kind)) }
+    if !of.inherits || look.own().has_any(0x200, 0x23f) {
+        // Only a shape that would inherit a shadow has to say that it has none.
+        out.xml.push(shadow_of(look) ?? text_if(of.inherits, "<a:effectLst/>"))
+    }
+    out
+}
+
+const TILE: str = "<a:srcRect/><a:tile tx=\"0\" ty=\"0\" sx=\"100000\" sy=\"100000\" flip=\"none\" algn=\"tl\"/>"
+const STRETCH: str = "<a:srcRect/><a:stretch><a:fillRect/></a:stretch>"
+
+fn fill_of(look: Look, kind: u16, picture: FillPicture) -> str {
+    if !is_filled(look, kind) { return "<a:noFill/>" }
+    let opacity = look.get(FILL_OPACITY)
+    let fill = look.get(FILL_KIND) ?? 0
+    if fill == 1 && (picture.pattern != "" || picture.link != "") { return pattern_of_two(look, picture) }
+    if (fill == 2 || fill == 3) && picture.link != "" {
+        let alpha = if part_of_all(opacity) is .Some(share) { "<a:alphaModFix amt=\"$share\"/>" } else { "" }
+        let way = if fill == 2 { TILE } else { STRETCH }
+        return "<a:blipFill dpi=\"0\" rotWithShape=\"1\"><a:blip r:embed=\"${picture.link}\">$alpha</a:blip>$way</a:blipFill>"
+    }
+    if fill >= 4 && fill <= 8 { return gradient_of(look) }
+    Tone.read(look, FILL_COLOR, WHITE).solid(opacity)
+}
+
+fn pattern_of_two(look: Look, picture: FillPicture) -> str {
+    let front = Tone.read(look, FILL_COLOR, WHITE).to_xml(.None)
+    let back = Tone.read(look, FILL_BACK, WHITE).to_xml(.None)
+    if picture.pattern != "" {
+        return "<a:pattFill prst=\"${picture.pattern}\"><a:fgClr>$front</a:fgClr><a:bgClr>$back</a:bgClr></a:pattFill>"
+    }
+    // A pattern of someone's own: its picture, in the two colors.
+    "<a:blipFill dpi=\"0\" rotWithShape=\"1\"><a:blip r:embed=\"${picture.link}\"><a:duotone>$front$back</a:duotone></a:blip>$TILE</a:blipFill>"
+}
+
+struct Shade { at: f64, xml: str }
+
+/// Numbers from 0 up sort as their bits do.
+fn sort_shades(mut all: Vec<Shade>) { all.sort_by { a, b => std.num.by_key(a, b) { s => std.f64.to_bits(s.at) } } }
+
+/// The opacity between those of the two colors, as a 16.16 share.
+fn opacity_at(look: Look, at: f64) -> Option<u32> {
+    let front = (look.get(FILL_OPACITY) ?? 0x10000).to_f64()
+    let back = (look.get(FILL_BACK_OPACITY) ?? 0x10000).to_f64()
+    .Some(std.f64.clamp(front * (1.0 - at) + back * at, 0.0, 4294967295.0).to_u32())
+}
+
+/// The colors from the shape's own color, at 0, to the other one, at 1.
+fn shades_of(look: Look) -> Vec<Shade> {
+    let out: Vec<Shade> = []
+    if look.data(FILL_COLORS) is .Some(data) {
+        for stop in stops_of(look.file, data) { out.push(Shade { at: stop.at, xml: Tone.of(look, stop.color, WHITE, 0).to_xml(opacity_at(look, stop.at)) }) }
+    }
+    if out.len() < 2 {
+        out = [
+            Shade { at: 0.0, xml: Tone.read(look, FILL_COLOR, WHITE).to_xml(opacity_at(look, 0.0)) },
+            Shade { at: 1.0, xml: Tone.read(look, FILL_BACK, WHITE).to_xml(opacity_at(look, 1.0)) },
+        ]
+    }
+    sort_shades(mut out)
+    out
+}
+
+fn gradient_of(look: Look) -> str {
+    let colors = shades_of(look)
+    // The focus is where the colors turn around.
+    let focus = i32_clamped(look.int(FILL_FOCUS) ?? 0, -100, 100).to_f64() / 100.0
+    let is_rising = focus >= 0.0
+    let middle = if is_rising { 1.0 - focus } else { 0.0 - focus }
+    let places: Vec<Shade> = []
+    for color in colors {
+        let share = if is_rising { color.at } else { 1.0 - color.at }
+        if middle >= 1.0 {
+            places.push(Shade { at: share, xml: color.xml.clone() })
+        } else if middle <= 0.0 {
+            places.push(Shade { at: 1.0 - share, xml: color.xml.clone() })
+        } else {
+            places.push(Shade { at: middle * share, xml: color.xml.clone() })
+            places.push(Shade { at: 1.0 - (1.0 - middle) * share, xml: color.xml.clone() })
+        }
+    }
+    let kind = look.get(FILL_KIND) ?? 0
+    let is_path = kind == 5 || kind == 6
+    // The old format counts from the edge inwards.
+    if is_path { for place in mut places { place.at = 1.0 - place.at } }
+    sort_shades(mut places)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<a:gradFill rotWithShape=\"1\"><a:gsLst>")
+    for place in places { out.push_str("<a:gs pos=\"${whole_text(place.at * 100000.0)}\">${place.xml}</a:gs>") }
+    out.push_str("</a:gsLst>")
+    if is_path {
+        let (left, top) = (share_of(look, FILL_TO_LEFT), share_of(look, FILL_TO_TOP))
+        let (right, bottom) = (100000 - share_of(look, FILL_TO_RIGHT), 100000 - share_of(look, FILL_TO_BOTTOM))
+        out.push_str("<a:path path=\"${if kind == 6 { "shape" } else { "rect" }}\"><a:fillToRect l=\"$left\" t=\"$top\" r=\"$right\" b=\"$bottom\"/></a:path>")
+    } else {
+        // Colors run upwards at first. Angles turn that against the clock.
+        out.push_str("<a:lin ang=\"${turn_of(270.0 - fixed_or_zero(look.get(FILL_ANGLE)))}\" scaled=\"1\"/>")
+    }
+    out.push_str("</a:gradFill>")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn share_of(look: Look, id: u16) -> i64 { thousandths(std.f64.clamp(fixed_or_zero(look.get(id)), 0.0, 1.0)) }
+
+/// The line around a shape.
+pub fn line_of(look: Look, kind: u16) -> str {
+    let is_drawn = if kind == PICTURE_SHAPE { look.flag_of_picture(LINE_FLAGS, 3) ?? false } else { look.flag(LINE_FLAGS, 3) ?? true }
+    if !is_drawn { return "<a:ln><a:noFill/></a:ln>" }
+    let width = std.num.min(look.get(LINE_WIDTH) ?? 9525, 20116800)
+    let style = match look.get(LINE_STYLE) ?? 0 { 1 => "dbl", 2 => "thickThin", 3 => "thinThick", 4 => "tri", _ => "sng" }
+    let cap = match look.get(LINE_CAP) ?? 2 { 0 => "rnd", 1 => "sq", _ => "flat" }
+    let color = Tone.read(look, LINE_COLOR, BLACK).solid(look.get(LINE_OPACITY))
+    let dash = match look.get(LINE_DASH) ?? 0 {
+        1 => "sysDash"
+        2 => "sysDot"
+        3 => "sysDashDot"
+        4 => "sysDashDotDot"
+        5 => "dot"
+        6 => "dash"
+        7 => "lgDash"
+        8 => "dashDot"
+        9 => "lgDashDot"
+        10 => "lgDashDotDot"
+        _ => "solid"
+    }
+    let join = match look.get(LINE_JOIN) ?? 2 { 0 => "<a:bevel/>", 1 => "<a:miter lim=\"800000\"/>", _ => "<a:round/>" }
+    let ends = "${line_end(look, "headEnd", 0)}${line_end(look, "tailEnd", 1)}"
+    "<a:ln w=\"$width\" cap=\"$cap\" cmpd=\"$style\">$color<a:prstDash val=\"$dash\"/>$join$ends</a:ln>"
+}
+
+/// What is at the start (0) or the end (1) of a line.
+fn line_end(look: Look, name: str, at: u16) -> str {
+    let shape = match look.get(LINE_START + at) ?? 0 {
+        1 => "triangle"
+        2 => "stealth"
+        3 => "diamond"
+        4 => "oval"
+        5 => "arrow"
+        _ => return ""
+    }
+    "<a:$name type=\"$shape\" w=\"${end_size(look, LINE_START + 2 + at * 2)}\" len=\"${end_size(look, LINE_START + 3 + at * 2)}\"/>"
+}
+
+fn end_size(look: Look, id: u16) -> str { match look.get(id) ?? 1 { 0 => "sm", 1 => "med", _ => "lg" } }
+
+/// The list of effects of a shape with a shadow.
+fn shadow_of(look: Look) -> Option<str> {
+    if look.flag(SHADOW_FLAGS, 1) != .Some(true) { return .None }
+    let (x, y) = ((look.int(SHADOW_X) ?? 25400).to_f64(), (look.int(SHADOW_Y) ?? 25400).to_f64())
+    let color = Tone.read(look, SHADOW_COLOR, GRAY).to_xml(look.get(SHADOW_OPACITY))
+    let blur = std.num.min(look.get(SHADOW_BLUR) ?? 0, 12700000)
+    let distance = whole_text(std.f64.min(std.f64.hypot(x, y), 27273042.0))
+    let angle = whole_text(std.f64.rem_euclid(degrees_of(std.f64.atan2(y, x)), 360.0) * 60000.0)
+    .Some("<a:effectLst><a:outerShdw blurRad=\"$blur\" dist=\"$distance\" dir=\"$angle\" algn=\"ctr\" rotWithShape=\"0\">$color</a:outerShdw></a:effectLst>")
+}
+
+fn degrees_of(radians: f64) -> f64 { radians * (180.0 / std.f64.PI) }
+
+fn radians_of(degrees: f64) -> f64 { degrees * (std.f64.PI / 180.0) }
+
+/// The element with the picture that a shape shows, cut and changed the way the shape says. `link` is the id of the link to
+/// the picture, and `prefix` the one for the elements of the drawing.
+pub fn picture_fill(look: Look, link: str, prefix: str) -> str {
+    let effects = ""
+    if look.get(CLEAR_COLOR).is_some() {
+        let color = Tone.read(look, CLEAR_COLOR, WHITE)
+        effects.push("<a:clrChange><a:clrFrom>${color.to_xml(.None)}</a:clrFrom><a:clrTo>${color.to_xml(.Some(0))}</a:clrTo></a:clrChange>")
+    }
+    if look.flag(PICTURE_FLAGS, 1) == .Some(true) { effects.push("<a:biLevel thresh=\"50000\"/>") }
+    if look.flag(PICTURE_FLAGS, 2) == .Some(true) { effects.push("<a:grayscl/>") }
+    let brightness = (look.int(BRIGHTNESS) ?? 0).to_f64() / 32768.0
+    let gain = (look.get(CONTRAST) ?? 0x10000).to_f64() / 65536.0
+    let contrast = if gain <= 1.0 { gain - 1.0 } else { 1.0 - 1.0 / gain }
+    if brightness != 0.0 || contrast != 0.0 {
+        effects.push("<a:lum bright=\"${thousandths(std.f64.clamp(brightness, -1.0, 1.0))}\" contrast=\"${thousandths(std.f64.clamp(contrast, -1.0, 1.0))}\"/>")
+    }
+    let (left, top, right, bottom) = (crop_of(look, CROP_LEFT), crop_of(look, CROP_TOP), crop_of(look, CROP_RIGHT), crop_of(look, CROP_BOTTOM))
+    // Cutting off everything is a mistake of the program that wrote the file.
+    let is_all = left + right >= 100000 || top + bottom >= 100000
+    let cut = if is_all { "l=\"0\" t=\"0\" r=\"0\" b=\"0\"" } else { "l=\"$left\" t=\"$top\" r=\"$right\" b=\"$bottom\"" }
+    "<$prefix:blipFill><a:blip r:embed=\"$link\">$effects</a:blip><a:srcRect $cut/><a:stretch><a:fillRect/></a:stretch></$prefix:blipFill>"
+}
+
+fn crop_of(look: Look, id: u16) -> i64 { thousandths(std.f64.clamp(fixed_or_zero(look.get(id)), -10.0, 10.0)) }

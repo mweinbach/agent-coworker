@@ -1,0 +1,338 @@
+namespace slide_older
+
+/// The smallest PNG, with one pixel.
+fn dot() -> Vec<u8> { b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc\xf8\xcf\xc0\xf0\x1f\x00\x05\x00\x01\xff\x89\x99=\x1d\x00\x00\x00\x00IEND\xaeB`\x82".to_vec() }
+
+/// A PNG, and a bitmap without its file header: two by one, 24 bits.
+fn two_pictures() -> Vec<Vec<u8>> {
+    let png: Vec<u8> = []
+    let bitmap: Vec<u8> = []
+    for _ in 0..16 {
+        png.push(1)
+        bitmap.push(2)
+    }
+    png.push(0xff)
+    png.push_bytes(dot())
+    bitmap.push(0xff)
+    bitmap.push_bytes(longs([40, 2, 1, 24u32 << 16 | 1, 0, 0, 0, 0, 0, 0]))
+    bitmap.push_bytes([0, 0, 255, 0, 255, 0, 0, 0])
+    [atom_of(0xf01e, 0x6e0, png), atom_of(0xf01f, 0x7a8, bitmap)]
+}
+
+fn picture_box(id: u32, number: u32) -> Vec<u8> { box_of(75, id, [100, 100, 700, 700]).with([prop(0x102, 0x4000), prop(0x4104, number)]).write() }
+
+/// A click that does an action, for text or a shape.
+fn click(link: u32, action: u8, jump: u8, kind: u8) -> Vec<u8> {
+    let data = longs([0, link])
+    data.push_bytes([action, 0, jump, 0, kind, 0, 0, 0])
+    listed(4082, [atom(4083, data)])
+}
+
+/// A file of the tests of Rust.
+fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { office_files.Error } {
+    office_fixtures.bytes(name) catch { std.sys.IoError { .. } => fail error("$name can't be read.") }
+}
+
+test "text keeps its levels and formatting" {
+    // Two paragraphs, the second one level down; then "One" in bold red 40.
+    let style = joined([longs([4]), shorts([0]), longs([0, 4]), shorts([1]), longs([0, 3, 0x60001]), [1, 0, 40, 0, 0xff, 0, 0, 0xfe], longs([5, 0])])
+    let made = reopened(new_file([new_page(256, 1, words("Plan", "One\rTwo", style), placeholders([], []), [])]).write()?)?
+    assert made.notes == NO_NOTES
+    let slide = first_slide(made)?
+    assert missing_in(slide, ["<a:t>Plan</a:t>", "<a:t>One</a:t>", "<a:t>Two</a:t>", "lvl=\"1\"", "sz=\"4000\" b=\"1\"", "<a:srgbClr val=\"FF0000\"/>"]) == ""
+    // The rest comes from the master, which has the bullets, sizes and fonts.
+    assert !slide.contains("buChar") && count_of(slide, "<a:off") == 1
+    let main = xml_text(made.deck, "ppt/slideMasters/slideMaster1.xml")?
+    assert missing_in(main, ["<a:buChar char=\"•\"/>", "<a:buChar char=\"–\"/>", "sz=\"4400\""]) == ""
+    let theme = xml_text(made.deck, "ppt/theme/theme1.xml")?
+    assert missing_in(theme, ["<a:dk2><a:srgbClr val=\"102030\"/></a:dk2>", "<a:latin typeface=\"Georgia\"/>"]) == ""
+}
+
+test "shapes keep their form and look" {
+    let arrow = box_of(13, 0x801, [576, 576, 1728, 1152]).flagged(0x40).with([
+        prop(0x4, 30u32 << 16), prop(0x147, 10800), prop(0x148, 5400), prop(0x181, 0x3366ff), prop(0x182, 0x8000), prop(0x1bf, 0x100010),
+        prop(0x1c0, 0x8000005), prop(0x1cb, 25400), prop(0x1ce, 6), prop(0x1ff, 0x80008), prop(0x201, 0x808080), prop(0x205, 38100), prop(0x206, 0),
+        prop(0x23f, 0x20002),
+    ])
+    // Red is the first color, and a focus of 100 puts that at the end.
+    let shade = box_of(1, 0x802, [2000, 576, 3000, 1152]).with([prop(0x180, 7), prop(0x181, 0x0000ff), prop(0x183, 0xff0000), prop(0x18b, 0xffa60000), prop(0x18c, 100), prop(0x1bf, 0x100010)])
+    let slide = first_slide(reopened(shapes_only([arrow.write(), shade.write()]).write()?)?)?
+    assert missing_in(slide, [
+        "<a:xfrm rot=\"1800000\" flipH=\"1\"><a:off x=\"914400\" y=\"914400\"/><a:ext cx=\"1828800\" cy=\"914400\"/>",
+        "<a:prstGeom prst=\"rightArrow\"><a:avLst><a:gd name=\"adj1\" fmla=\"val 50000\"/><a:gd name=\"adj2\" fmla=\"val 100000\"/>",
+        "<a:srgbClr val=\"FF6633\"><a:alpha val=\"50000\"/></a:srgbClr>",
+        "<a:ln w=\"25400\"",
+        "<a:schemeClr val=\"accent2\"/></a:solidFill><a:prstDash val=\"dash\"/>",
+        "dist=\"38100\" dir=\"0\"",
+        "<a:gs pos=\"0\"><a:srgbClr val=\"0000FF\"/></a:gs><a:gs pos=\"100000\"><a:srgbClr val=\"FF0000\"/></a:gs></a:gsLst><a:lin ang=\"0\"",
+    ]) == ""
+}
+
+test "drawings, groups and connectors stay editable" {
+    // A drawn shape, a group of two, and a line that holds on to both of them.
+    let free = NewShape { kind: 0, id: 0x801, area: [100, 100, 1000, 1000], lists: [PropList { id: 0x145, data: joined([shorts([3, 3, 8]), longs([0, 100, 50, 0, 100, 100])]) }] }
+    let one = NewShape { kind: 3, id: 0x803, area: [2000, 1000, 2500, 1500], is_member: true }
+    let other = NewShape { kind: 3, id: 0x804, area: [3500, 1500, 4000, 2000], is_member: true }
+    let both = grouped(box_of(0, 0x802, [2000, 1000, 4000, 2000]).flagged(1), [one.write(), other.write()])
+    let link = box_of(32, 0x805, [2500, 1250, 3500, 1750]).with([prop(0x1d1, 1)])
+    let shapes: Vec<Vec<u8>> = [free.with([prop(0x142, 100), prop(0x143, 100)]).write(), both, link.write()]
+    let record = listed(1006, [slide_atom(16, 0x80000000, 0, 7), drawn([], shapes, [Rule { first: 0x803, second: 0x804, link: 0x805, place: 4, other_place: 0 }])])
+    let slide = first_slide(reopened(new_file([NewPage { number: 256, record }]).write()?)?)?
+    assert missing_in(slide, [
+        "<a:path w=\"100\" h=\"100\">", "<a:moveTo><a:pt x=\"0\" y=\"100\"/></a:moveTo><a:lnTo><a:pt x=\"50\" y=\"0\"/></a:lnTo>", "<p:grpSp>",
+        "<a:chOff x=\"3175000\" y=\"1587500\"/>", "<a:tailEnd type=\"triangle\"", "<a:stCxn id=\"4\" idx=\"4\"/><a:endCxn id=\"5\" idx=\"0\"/>",
+    ]) == ""
+}
+
+test "pictures come along" {
+    let file = shapes_only([picture_box(0x801, 1), picture_box(0x802, 2), picture_box(0x803, 1)])
+    file.pictures = two_pictures()
+    let made = reopened(file.write()?)?
+    assert made.notes == NO_NOTES
+    let image = made.deck.package.read("ppt/media/image1.png")?
+    assert image == dot()
+    // The same picture is stored once.
+    assert made.deck.package.names().filter { n => n.starts_with("ppt/media/") }.len() == 2
+    let slide = first_slide(made)?
+    assert count_of(slide, "<p:pic>") == 3 && slide.contains("<a:srcRect l=\"25000\"")
+}
+
+fn link_record(number: u32, target: str, place: str) -> Vec<u8> { listed(4055, [atom(4051, longs([number])), text_atom(1, target), text_atom(3, place)]) }
+
+test "links lead to pages and slides" {
+    let text = said(4, "Visit us", [])
+    text.push(click(1, 4, 0, 8))
+    text.push(atom(4063, longs([0, 5])))
+    let shown = box_of(202, 0x801, [100, 100, 2000, 700]).says(text)
+    let next = box_of(1, 0x802, [100, 1000, 700, 1300]).holds(click(0, 3, 1, 0xff))
+    let there = box_of(1, 0x803, [100, 2000, 700, 2300]).holds(click(2, 4, 0, 7))
+    let file = new_file([
+        new_page(256, 16, [], [shown.write(), next.write(), there.write()], []),
+        new_page(300, 1, words("End", "That is all", []), placeholders([], []), []),
+    ])
+    file.extra.push(listed(1033, [atom(1034, longs([3])), link_record(1, "https://example.com/a?b=1&c=2", ""), link_record(2, "", "300,2,End")]))
+    let made = reopened(file.write()?)?
+    let slide = first_slide(made)?
+    assert missing_in(slide, ["ppaction://hlinkshowjump?jump=nextslide", "ppaction://hlinksldjump", "<a:t>Visit</a:t>"]) == ""
+    let all = made.deck.package.relations("ppt/slides/slide1.xml")?
+    let targets = all.filter { r => (r.is_external && r.target == "https://example.com/a?b=1&c=2") || r.path == "ppt/slides/slide2.xml" }
+    assert targets.len() == 2
+}
+
+test "the addresses of Windows become those of the web" {
+    assert address_of("C:\\My Files\\a.doc", "") == .Some("file:///C:/My%20Files/a.doc")
+    assert address_of("\\\\server\\a.xls", "") == .Some("file://server/a.xls")
+    assert address_of("..\\b.ppt", "3") == .Some("../b.ppt")
+    assert address_of("http://example.com/a b", "part") == .Some("http://example.com/a%20b#part")
+    assert address_of(" ", "x").is_none()
+}
+
+fn cell_box(id: u32, area: [i64; 4], text: str) -> Vec<u8> {
+    let made = NewShape { kind: 1, id, area, is_member: true }
+    made.with([prop(0x181, 0x8000004), prop(0x1bf, 0x100010), prop(0x1ff, 0x80000)]).says(said(4, text, [])).write()
+}
+
+fn table_head() -> NewShape { box_of(0, 0x801, [1000, 1000, 3000, 2000]).flagged(1).with([prop(0x39f, 1)]) }
+
+test "a grid of boxes becomes a table" {
+    let line = NewShape { kind: 20, id: 0x810, area: [1000, 1000, 3000, 1000], is_member: true }.with([prop(0x1c0, 0x0000ff), prop(0x1cb, 12700), prop(0x1ff, 0x80008)])
+    let grid = grouped(table_head(), [
+        cell_box(0x802, [1000, 1000, 3000, 1400], "Costs"), cell_box(0x803, [1000, 1400, 1800, 2000], "Rent"), cell_box(0x804, [1800, 1400, 3000, 2000], "10"), line.write(),
+    ])
+    let made = reopened(shapes_only([grid]).write()?)?
+    assert made.notes == NO_NOTES
+    let slide = first_slide(made)?
+    assert missing_in(slide, ["<a:gridCol w=\"1270000\"/><a:gridCol w=\"1905000\"/>", "gridSpan=\"2\"", "<a:lnT w=\"12700\"", "<a:t>Costs</a:t>", "<a:t>Rent</a:t>", "<a:t>10</a:t>"]) == ""
+    assert count_of(slide, "<a:tr ") == 2
+}
+
+test "the show, comments and notes come along" {
+    provide { std.sys.Host } {
+        let made = reopened(fixture("deck.ppt")?)?
+        assert made.notes == NO_NOTES
+        let slide = first_slide(made)?
+        assert missing_in(slide, ["<p:transition spd=\"med\" advTm=\"2500\"><p:wipe dir=\"u\"/></p:transition>", " show=\"0\"", "For the board", "type=\"slidenum\"><a:t>5</a:t>"]) == ""
+        let comments = xml_text(made.deck, "ppt/comments/comment1.xml")?
+        assert missing_in(comments, ["dt=\"2003-04-09T14:05:06.000\" idx=\"1\"", "And &lt;this&gt;"]) == ""
+        assert made.deck.speaker_notes("ppt/slides/slide2.xml") == "Say hello\nand bye"
+        let main = xml_text(made.deck, "ppt/presentation.xml")?
+        assert missing_in(main, ["firstSlideNum=\"5\"", "<p:custShow name=\"Short\" id=\"0\"><p:sldLst><p:sld r:id="]) == ""
+        assert xml_text(made.deck, "docProps/core.xml")?.contains("<dc:title>Yearly plan</dc:title>")
+        assert made.deck.slides()?.len() == 3
+    }
+}
+
+fn problem_of(bytes: [u8]) -> str {
+    let made = convert(bytes, "7/25/2026") catch { office_files.Error { message } => return message }
+    "opened with ${made.notes.len()} notes"
+}
+
+test "files that cannot be read say why" {
+    let locked = shapes_only([])
+    locked.is_encrypted = true
+    assert problem_of(locked.write()?) == PROTECTED
+    let old = office_files.CompoundFile.new(.Small)
+    old.put("PP40", [])?
+    let bytes = old.write()?
+    assert problem_of(bytes) == TOO_OLD
+    assert problem_of(bytes.view_of()[0..600]) == DAMAGED
+    assert problem_of(office_files.CompoundFile.new(.Small).write()?) == NO_POWERPOINT
+    // The names that newer programs give to what they encrypted.
+    for name in ["EncryptedPackage", "EncryptedSummary"] {
+        let file = office_files.CompoundFile.new(.Small)
+        file.put(name, [1])?
+        assert problem_of(file.write()?) == PROTECTED
+    }
+    // A document that is there but says nothing.
+    let hollow = office_files.CompoundFile.new(.Small)
+    hollow.put("PowerPoint Document", [1, 2, 3])?
+    assert problem_of(hollow.write()?) == DAMAGED
+}
+
+test "a file of any format opens" {
+    let older = open_any(shapes_only([]).write()?, "7/25/2026")?
+    let newer = older.deck.save()?
+    assert is_old(shapes_only([]).write()?) && !is_old(newer)
+    let again = open_any(newer, "7/25/2026")?
+    assert again.notes == NO_NOTES && again.deck.slides()?.len() == 1
+}
+
+test "a file for both PowerPoint 95 and 97 is read from its newer half" {
+    let stream = shapes_only([box_of(1, 0x801, [100, 100, 700, 700]).says(said(4, "newer", [])).write()]).stream()
+    let both = office_files.CompoundFile.new(.Small)
+    both.put("PP40", [1])?
+    both.put("PowerPoint Document", [1, 2, 3])?
+    both.make_storage("PP97_DUALSTORAGE")?
+    both.put("PP97_DUALSTORAGE/PowerPoint Document", stream.bytes)?
+    assert first_slide(reopened(both.write()?)?)?.contains("<a:t>newer</a:t>")
+}
+
+test "a converted deck can be edited" {
+    let made = convert(new_file([new_page(256, 1, words("Plan", "One", []), placeholders([], []), [])]).write()?, "7/25/2026")?
+    let names = made.deck.layouts().map { l => l.name.clone() }
+    assert names.contains("Two Content") && names.contains("Title Slide")
+    let part = "ppt/slides/slide1.xml"
+    let at = made.deck.package.open_xml(part)?
+    let tree = made.deck.package.trees[at].clone()
+    let .Some(first) = tree.find(tree.root(), "t") else { fail error("It is not there.") }
+    tree.set_text(first, "New plan")
+    let _ = made.deck.package.set_xml(part, tree)?
+    let again = slide_files.Deck.open(made.deck.save()?)?
+    assert xml_text(again, part)?.contains("<a:t>New plan</a:t>")
+}
+
+test "numbered lists keep their numbers" {
+    // One paragraph with a bullet. What later versions add: it is numbered, as "1.", from 2 on.
+    let style = joined([longs([7]), shorts([0]), longs([1]), shorts([1]), longs([7, 0])])
+    let newer = joined([longs([0x3000000]), shorts([1, 3, 2]), longs([0, 0])])
+    let own = box_of(202, 0x801, [576, 576, 3000, 1152]).holds(settings_under("___PPT9", [atom(4012, newer)])).says(said(4, "Second", style))
+    assert first_slide(reopened(shapes_only([own.write()]).write()?)?)?.contains("<a:buAutoNum type=\"arabicPeriod\" startAt=\"2\"/>")
+}
+
+/// A shape with a picture that stands for an object of the file.
+fn stand_in(id: u32, object: u32) -> NewShape { box_of(75, id, [100, 100, 700, 700]).with([prop(0x4104, 1)]).holds(atom(3009, longs([object]))) }
+
+test "a sound on a slide can be played" {
+    let sound = listed(4111, [atom(4100, longs([1, 0])), atom(4115, longs([1, 1000]))])
+    // A click plays it, and it also starts by itself.
+    let shape = stand_in(0x801, 1).holds(click(0, 6, 0, 0xff)).holds(older_effect([0x104, 0], 1, [0, 0, 0, 0], 0))
+    let file = shapes_only([shape.write()])
+    file.pictures = two_pictures()
+    file.extra = [some_sounds(), listed(1033, [atom(1034, longs([2])), sound])]
+    let made = reopened(file.write()?)?
+    assert made.notes == NO_NOTES
+    let slide = first_slide(made)?
+    assert missing_in(slide, ["action=\"ppaction://media\"", "<a:wavAudioFile r:embed=", "<p:cmd type=\"call\" cmd=\"playFrom(0.0)\">", "<p:audio><p:cMediaNode vol=\"80000\">"]) == ""
+    let wave = made.deck.package.read("ppt/media/audio1.wav")?
+    assert wave.view_of()[0..4] == b"RIFF"
+}
+
+fn packed_with_size(bytes: [u8]) -> Vec<u8> {
+    let out = longs([bytes.len.to_u32()])
+    out.push_bytes(std.compress.deflate.deflate_zlib(bytes))
+    out
+}
+
+fn worksheet_record() -> Vec<u8> { listed(4044, [atom(4045, longs([0, 0])), atom(4035, longs([1, 0, 1, 3, 100, 0])), text_atom(1, "Worksheet"), text_atom(2, "Excel.Sheet.8")]) }
+
+test "embedded objects keep their file" {
+    let book = office_files.CompoundFile.new(.Small)
+    book.put("Workbook", b"cells")?
+    let inner = book.write()?
+    let file = shapes_only([stand_in(0x801, 1).write(), stand_in(0x802, 9).write()])
+    file.pictures = two_pictures()
+    file.objects = [atom_of(4113, 1, packed_with_size(inner))]
+    file.extra = [listed(1033, [atom(1034, longs([2])), worksheet_record()])]
+    let made = reopened(file.write()?)?
+    assert made.notes == NO_NOTES
+    assert made.deck.package.read("ppt/embeddings/oleObject1.bin")? == inner
+    // The second shape names an object that is not there, and stays a picture.
+    let slide = first_slide(made)?
+    assert slide.contains("progId=\"Excel.Sheet.8\"") && count_of(slide, "<p:graphicFrame>") == 1
+}
+
+test "title masters and own colors come along" {
+    let title = box_of(1, 0xc02, [500, 1300, 5200, 2200]).placed(0, 3).says(said(6, "Click to edit Master title style", []))
+    let band = box_of(1, 0xc03, [0, 0, 5760, 300]).with([prop(0x181, 0x8000004)])
+    let file = new_file([])
+    file.masters.push(NewPage { number: 0x80000001, record: listed(1006, [slide_atom(2, 0x80000000, 0, 6), drawn([], [title.write(), band.write()], []), scheme(TEST_COLORS)]) })
+    let dark = TEST_COLORS
+    dark[0] = 0x000040
+    dark[1] = 0xffffff
+    let shown = box_of(1, 0x802, [500, 1300, 5200, 2200]).flagged(0x20).with([prop(0x301, 0xc02)]).placed(0, 15).says([atom(3998, longs([0]))])
+    // It takes the shapes and the background, but not the colors.
+    file.slides.push(NewPage { number: 256, record: listed(1006, [slide_atom(0, 0x80000001, 0, 5), drawn([], [shown.write()], []), scheme(dark)]), outline: said(6, "Welcome", []) })
+    let made = reopened(file.write()?)?
+    assert made.notes == NO_NOTES
+    let slide = first_slide(made)?
+    assert slide.contains("<a:t>Welcome</a:t>")
+    let chain = made.deck.chain("ppt/slides/slide1.xml")?
+    let remarks = slide_files.Remarks.new()
+    let paint = slide_files.read_background(slide_files.Reading.of(made.deck, chain), mut remarks)
+    let color = if paint is .Solid(own) { own } else { fail error("The slide has no color.") }
+    assert color.r == 0 && color.g == 0 && color.b == 0x40
+    let layout = made.deck.package.related("ppt/slides/slide1.xml", "slideLayout")? ?? ""
+    assert xml_text(made.deck, layout)?.contains("<p:cSld name=\"Title Slide\">")
+    let bands: u64 = 0
+    for name in made.deck.package.names() {
+        if name.starts_with("ppt/slideLayouts/slideLayout") { if xml_text(made.deck, name)?.contains("cx=\"9144000\" cy=\"476250\"") { bands += 1 } }
+    }
+    assert bands == 1
+}
+
+/// Draws the pictures that are long enough to be whole, in black.
+@derive(Copy)
+struct BlackBoxes {}
+
+impl drawing_raster.VectorPictures for BlackBoxes {
+    fn draw(_vectors: BlackBoxes, bytes: [u8]) -> Option<drawing.Picture> fails { drawing_raster.Error } {
+        // A PICT file starts with 512 bytes that say nothing.
+        if bytes.len <= 540 && bytes.len != 26 { return .None }
+        .Some(drawing.Picture { width: 2, height: 1, rgba: [0, 0, 0, 255, 0, 0, 0, 255] })
+    }
+}
+
+fn mac_picture(content: [u8]) -> Vec<u8> {
+    let packed = std.compress.deflate.deflate_zlib(content)
+    let out: Vec<u8> = []
+    for _ in 0..16 { out.push(3) }
+    out.push_bytes(longs([content.len.to_u32(), 0, 0, 20, 10, 254000, 127000, packed.len().to_u32()]))
+    out.push_bytes([0, 0xfe])
+    out.push_bytes(packed)
+    atom_of(0xf01c, 0x542, out)
+}
+
+test "pictures from a Mac are drawn, or kept as they are" {
+    // A black box that fills its picture of 20 by 10.
+    let box: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 10, 0, 20, 0, 0x11, 2, 0xff, 0, 0x31, 0, 0, 0, 0, 0, 10, 0, 20, 0, 0xff]
+    let file = shapes_only([picture_box(0x801, 1), picture_box(0x802, 2)])
+    file.pictures = [mac_picture(box), mac_picture(box.view_of()[0..12])]
+    let bytes = file.write()?
+    let drawn_deck = convert_with(bytes, "7/25/2026", BlackBoxes {})?.deck
+    let image = drawing_raster.decode(drawn_deck.package.read("ppt/media/image1.png")?)?
+    assert image.width == 2 && image.height == 1 && image.rgba.view_of()[0..4] == [0, 0, 0, 255]
+    // One that cannot be drawn is kept as it is.
+    assert drawn_deck.package.read("ppt/media/image2.pict")? == box.slice(0, 12)
+    let plain = reopened(bytes)?
+    assert plain.deck.package.read("ppt/media/image1.pict")? == box
+}

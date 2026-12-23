@@ -1,0 +1,310 @@
+/// Which servers look for tools themselves and let the model's code call ours, and what we found out about them.
+///
+/// [[KnownEndpoints]] answers for a turn. It starts from what the providers' documentation says about a model, then
+/// comes what the server said when it was asked, then the user's setting, and at last what the server refused.
+namespace inference
+
+/// A model at an address.
+@derive(Eq)
+pub struct Endpoint {
+    pub provider: protocol.ProviderId,
+    /// Without a slash at the end.
+    pub url: str,
+    pub model: str,
+}
+
+/// `own_url` is the user's address, if it isn't the provider's usual one.
+pub fn Endpoint.of(spec: config_core.ProviderSpec, own_url: Option<str>, model: str) -> Endpoint {
+    let own = (own_url ?? "").trim()
+    let url = if own == "" { spec.inference_base_url.clone() ?? "" } else { own.clone() }
+    Endpoint { provider: spec.id, url: config_core.without_end_slashes(url), model: model.trim() }
+}
+
+/// What [[KnownEndpoints]] keeps it under. The key of the user isn't part of it.
+priv fn Endpoint.place(e: Endpoint) -> str { std.text.ascii_lower_str("${e.provider.text()} ${e.url} ${e.model}") }
+
+priv fn Endpoint.host(e: Endpoint) -> Option<str> {
+    let url = std.url.parse(e.url) catch { std.Malformed { .. } => return .None }
+    config_core.non_empty(url.host)
+}
+
+/// Whose server it is, as far as its name tells.
+@derive(Copy, Eq)
+priv enum Owner { Openai, Anthropic, Openrouter, Unknown }
+
+priv fn Endpoint.owner(e: Endpoint) -> Owner {
+    let url = std.url.parse(e.url) catch { std.Malformed { .. } => return .Unknown }
+    if url.scheme != "https" { return .Unknown }
+    let host = url.host.clone()
+    if host == "openrouter.ai" || host.ends_with(".openrouter.ai") { return .Openrouter }
+    match e.provider {
+        .Openai => if host == "api.openai.com" || host.ends_with(".api.openai.com") { .Openai } else { .Unknown }
+        .Anthropic => if host.ends_with(".anthropic.com") { .Anthropic } else { .Unknown }
+        _ => .Unknown
+    }
+}
+
+/// What a server does with our tools itself. Cowork does the rest.
+@derive(Copy, Eq)
+pub struct EndpointTools { pub search: Option<NativeToolSearch> = .None, pub code_calls: Option<NativeCodeCalls> = .None }
+
+/// Everything that this kind of server could do, if it's new enough.
+priv fn EndpointTools.all_of(e: Endpoint) -> EndpointTools {
+    let at_openrouter = e.owner() is .Openrouter
+    match e.provider {
+        .Openai => if at_openrouter { EndpointTools { search: .Some(.OpenrouterResponses) } } else {
+            EndpointTools { search: .Some(.OpenaiResponses), code_calls: .Some(.OpenaiResponses) }
+        }
+        // OpenRouter has only the search with regular expressions, and nothing that calls our tools from code.
+        .Anthropic => if at_openrouter { EndpointTools { search: .Some(.AnthropicRegex) } } else {
+            EndpointTools { search: .Some(.AnthropicBm25), code_calls: .Some(.AnthropicCodeExecution20260120) }
+        }
+        .CodexCli => EndpointTools { code_calls: .Some(.CodexCodeMode) }
+        _ => EndpointTools {}
+    }
+}
+
+/// What the documentation says. Nothing is certain about a server that we don't know by name.
+pub fn EndpointTools.documented(e: Endpoint) -> EndpointTools {
+    if e.provider is .CodexCli { return EndpointTools.all_of(e) }
+    match e.owner() {
+        // Its search works with every model.
+        .Openrouter => EndpointTools.all_of(e)
+        .Openai | .Anthropic => EndpointTools.all_of(e).for_model(e, e.model)
+        .Unknown => EndpointTools {}
+    }
+}
+
+/// `t` without what `model` can't do.
+priv fn EndpointTools.for_model(t: EndpointTools, e: Endpoint, model: str) -> EndpointTools {
+    let (search, code) = if e.provider is .Anthropic { claude_can(model) } else { gpt_can(model) }
+    t.only(search, code)
+}
+
+priv fn EndpointTools.only(t: EndpointTools, search: bool, code: bool) -> EndpointTools {
+    let none = EndpointTools {}
+    EndpointTools { search: if search { t.search } else { none.search }, code_calls: if code { t.code_calls } else { none.code_calls } }
+}
+
+/// The name in lower case, without a company before it, as in `openai/gpt-6-sol`.
+priv fn bare_model(model: str) -> str {
+    let parts = model.trim().split("/")
+    std.text.ascii_lower_str(parts[parts.len() - 1])
+}
+
+/// Whether an OpenAI model can search for tools, and whether its programs can call them.
+/// https://developers.openai.com/api/docs/guides/tools-tool-search
+/// https://developers.openai.com/api/docs/changelog says that programs came with GPT-5.6.
+priv fn gpt_can(model: str) -> (bool, bool) {
+    let name = bare_model(model)
+    if !name.starts_with("gpt-") { return (false, false) }
+    let words = name.split("-")
+    let version = version_in(words[1].split("."))
+    // Their pages don't list tool search.
+    let without = name.starts_with("gpt-5.4-nano") || name.starts_with("gpt-5.5-pro")
+    (version >= (5, 4) && !without, version >= (5, 6))
+}
+
+/// Whether a Claude model can search for tools, and whether its code can call them.
+/// https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool#model-compatibility
+/// https://platform.claude.com/docs/en/agents-and-tools/tool-use/programmatic-tool-calling
+priv fn claude_can(model: str) -> (bool, bool) {
+    let name = bare_model(model)
+    if !name.starts_with("claude-") { return (false, false) }
+    let version = version_in(name.replace(".", "-").replace("@", "-").replace(":", "-").split("-"))
+    // Names without a number, such as `claude-mythos-preview`, are newer than the rule.
+    let is_new = version == (0, 0) || version >= (4, 5)
+    (is_new, is_new && !(name.contains("haiku") && version == (4, 5)))
+}
+
+/// The first number in `words` and the one right after it, if any. Longer ones are dates.
+priv fn version_in(words: Vec<str>) -> (u64, u64) {
+    for i in 0..words.len() {
+        if short_number(words[i]) is .Some(major) { return (major, if i + 1 < words.len() { short_number(words[i + 1]) ?? 0 } else { 0 }) }
+    }
+    (0, 0)
+}
+
+priv fn short_number(word: str) -> Option<u64> {
+    if word.len() == 0 || word.len() > 2 { return .None }
+    let n: Option<u64> = try std.num.parse_u64(word)
+    n
+}
+
+/// What a server said when we asked it about a model.
+@derive(Eq)
+pub struct EndpointCheck {
+    pub tools: EndpointTools,
+    pub says: CheckSays,
+    /// For the user.
+    pub detail: str,
+    /// In milliseconds since 1970.
+    pub at_ms: i64,
+}
+
+@derive(Copy, Eq)
+pub enum CheckSays {
+    /// It knows the model, or says that it has none of this name.
+    Something,
+    /// It didn't answer, or not about the model. `tools` is what the documentation says.
+    Nothing,
+    /// We didn't ask, because there is no key or nothing to find out.
+    NotAsked,
+}
+
+/// A check without an answer.
+pub fn EndpointCheck.without(e: Endpoint, says: CheckSays, detail: str, at_ms: i64) -> EndpointCheck {
+    EndpointCheck { tools: EndpointTools.documented(e), says, detail: detail.clone(), at_ms }
+}
+
+/// Reads what the server answers to a GET for the model. The names in `headers` are in lower case.
+pub fn EndpointCheck.read(e: Endpoint, status: u16, headers: Map<str, str>, body: str, at_ms: i64) -> EndpointCheck {
+    if status == 404 { return EndpointCheck { tools: EndpointTools {}, says: .Something, detail: "The server doesn't know this model.", at_ms } }
+    let said = std.json.Value.parse(body) catch { std.json.Bad { .. } => std.json.Value.Null }
+    if status < 200 || status >= 300 || !said.is_object() {
+        // A server that is busy, or a key that may only be used for requests, says nothing about the model.
+        return EndpointCheck.without(e, .Nothing, "The server said nothing about this model (HTTP ${status}).", at_ms)
+    }
+    let all = EndpointTools.all_of(e)
+    // A copy of the API that has the company's own model passes our tools on to it.
+    let rule = if is_companys_own(e, headers, said) { all.for_model(e, text_in(said, "id") ?? e.model) } else { EndpointTools {} }
+    let code_name = if e.provider is .Anthropic { "code_execution" } else { "programmatic_tool_calling" }
+    let tools = all.only(says_supported(said, "tool_search") ?? rule.search.is_some(), says_supported(said, code_name) ?? rule.code_calls.is_some())
+    EndpointCheck { tools, says: .Something, detail: "The server knows this model.", at_ms }
+}
+
+priv fn is_companys_own(e: Endpoint, headers: Map<str, str>, said: std.json.Value) -> bool {
+    if e.owner() is .Openai | .Anthropic { return true }
+    if e.provider is .Anthropic { return text_in(said, "type") == .Some("model") }
+    headers.contains("openai-processing-ms") || config_core.one_of(std.text.ascii_lower_str(text_in(said, "owned_by") ?? ""), ["openai", "system", "openai-internal"])
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    x.as_str()
+}
+
+/// What the model's `capabilities` say about `name`: true or false, or an object with `supported`.
+/// https://platform.claude.com/docs/en/api/models/retrieve
+priv fn says_supported(said: std.json.Value, name: str) -> Option<bool> {
+    let .Some(all) = said.get_view("capabilities") else { return .None }
+    let .Some(one) = all.get_view(name) else { return .None }
+    if one is std.json.Value.Bool { value } { return .Some(value) }
+    if one.get_view("supported") is .Some(std.json.Value.Bool { value }) { .Some(value) } else { .None }
+}
+
+/// What we know about the servers. The caller keeps one for as long as the program runs, for all chats. It's not for a
+/// file, because a server may learn what it refused before.
+pub struct KnownEndpoints { priv all: Map<str, Known> }
+
+priv struct Known {
+    check: Option<EndpointCheck> = .None,
+    /// Stays until [[KnownEndpoints.forget]].
+    refused: RefusedTools = RefusedTools {},
+}
+
+/// How long the answer to a check counts.
+pub const CHECK_COUNTS_MS: i64 = 15 * 60 * 1_000
+
+/// More models than anyone uses. If there are more, the oldest goes.
+priv const MOST_ENDPOINTS: u64 = 512
+
+pub fn KnownEndpoints.new() -> KnownEndpoints { KnownEndpoints { all: Map.new() } }
+
+/// What the server does itself in the next turn, with the user's settings `how`.
+pub fn KnownEndpoints.tools(k: KnownEndpoints, e: Endpoint, how: protocol.ToolCallingConfig, now_ms: i64) -> EndpointTools {
+    let can = match how.strategy {
+        .Harness => EndpointTools {}
+        // The user knows better than we do. Only what the server refused is left out.
+        .Native => EndpointTools.all_of(e)
+        .Auto => if k.check_of(e, now_ms) is .Some(check) { check.tools } else { EndpointTools.documented(e) }
+    }
+    let refused = k.refused(e)
+    can.only(how.deferred_tool_search && !refused.search, how.code_mode && !refused.code)
+}
+
+/// Whether to ask the server about the model before the next turn. `providers.check_endpoint` does it.
+pub fn KnownEndpoints.needs_check(k: KnownEndpoints, e: Endpoint, how: protocol.ToolCallingConfig, now_ms: i64) -> bool {
+    how.strategy is .Auto && (how.deferred_tool_search || how.code_mode) && e.can_be_asked() && !k.is_checked(e, now_ms)
+}
+
+/// Whether the server was asked not long ago.
+pub fn KnownEndpoints.is_checked(k: KnownEndpoints, e: Endpoint, now_ms: i64) -> bool {
+    if k.check_of(e, now_ms) is .Some(check) { !(check.says is .NotAsked) } else { false }
+}
+
+/// Whether asking could tell us something. OpenRouter doesn't say which models can search, because all can.
+pub fn Endpoint.can_be_asked(e: Endpoint) -> bool { e.provider is .Openai | .Anthropic && !(e.owner() is .Openrouter) }
+
+pub fn KnownEndpoints.learn_check(mut k: KnownEndpoints, e: Endpoint, check: EndpointCheck) {
+    k.put(e, Known { check: .Some(check.clone()), refused: k.refused(e) })
+}
+
+/// Takes in `StepResult.refused_tools`. Call it after every step.
+pub fn KnownEndpoints.learn_refused(mut k: KnownEndpoints, e: Endpoint, refused: RefusedTools) {
+    if !refused.any() { return }
+    let known = k.all.get_cloned(e.place()) ?? Known {}
+    known.refused = known.refused.and(refused)
+    k.put(e, known)
+}
+
+/// Forgets what we know about a server, so that everything is tried again. For when the user asks for that, or has
+/// changed the key.
+pub fn KnownEndpoints.forget(mut k: KnownEndpoints, e: Endpoint) { let _ = k.all.shift_remove(e.place()) }
+
+/// What to tell the user about a model, whatever they turned off besides `strategy`.
+pub fn KnownEndpoints.report(k: KnownEndpoints, e: Endpoint, strategy: protocol.ToolCallingStrategy, now_ms: i64) -> protocol.ModelCapabilities {
+    let tools = k.tools(e, protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy }, now_ms)
+    let out = protocol.ModelCapabilities {
+        provider: e.provider.text(), model_id: e.model.clone(), endpoint_host: e.host(), source: .StaticClassifier,
+        native_tool_search: tools.search.map { move s => s.in_protocol() }, native_programmatic_tool_calling: tools.code_calls.map { move c => c.in_protocol() },
+        checked_at_ms: .None, detail: .None,
+    }
+    if k.check_of(e, now_ms) is .Some(check) {
+        if check.says is .Something { out.source = .EndpointCheck }
+        out.checked_at_ms = .Some(std.num.max(check.at_ms, 0).to_u64())
+        out.detail = .Some(check.detail.clone())
+    }
+    if k.refused(e).any() {
+        out.source = .RuntimeFallback
+        out.detail = .Some("The server refused its own tools in an earlier request, so Cowork does this itself.")
+    }
+    out
+}
+
+priv fn KnownEndpoints.refused(k: KnownEndpoints, e: Endpoint) -> RefusedTools {
+    if k.all.get_view(e.place()) is .Some(known) { known.refused } else { RefusedTools {} }
+}
+
+priv fn KnownEndpoints.check_of(k: KnownEndpoints, e: Endpoint, now_ms: i64) -> Option<EndpointCheck> {
+    let .Some(known) = k.all.get_cloned(e.place()) else { return .None }
+    let .Some(check) = known.check else { return .None }
+    // The clock may have been set back.
+    if now_ms < check.at_ms || now_ms - check.at_ms >= CHECK_COUNTS_MS { .None } else { .Some(check.clone()) }
+}
+
+priv fn KnownEndpoints.put(mut k: KnownEndpoints, e: Endpoint, known: Known) {
+    let place = e.place()
+    if !k.all.contains(place) && k.all.len() >= MOST_ENDPOINTS {
+        let oldest = k.all.keys_view()[0].clone()
+        let _ = k.all.shift_remove(oldest)
+    }
+    k.all.insert(place, known.clone())
+}
+
+priv fn NativeToolSearch.in_protocol(s: NativeToolSearch) -> protocol.NativeToolSearch {
+    match s {
+        .OpenaiResponses => .OpenAiResponses
+        .OpenrouterResponses => .OpenRouterResponses
+        .AnthropicBm25 => .AnthropicBm25
+        .AnthropicRegex => .AnthropicRegex
+    }
+}
+
+priv fn NativeCodeCalls.in_protocol(c: NativeCodeCalls) -> protocol.NativeProgrammaticToolCalling {
+    match c {
+        .OpenaiResponses => .OpenAiResponses
+        .AnthropicCodeExecution20260120 => .AnthropicCodeExecution20260120
+        .CodexCodeMode => .CodexCodeMode
+    }
+}

@@ -16,6 +16,15 @@
 /// - `Retry-After` dates accept `GMT`, `UTC`, or `+0000` (with a valid weekday prefix).
 /// - An error text with a number such as 503 right next to a letter outside a to z counts as one that
 ///   passes.
+/// - What a server refused, or said about a model, is in a [[KnownEndpoints]] that the caller keeps.
+/// - Which models search for tools and call them from code follows the current documentation. Claude Haiku 5.5, Fable
+///   and Mythos do both, and Claude 4.1 and older neither. At OpenAI, code calls our tools from GPT-5.6 on, and
+///   GPT-5.4 nano and GPT-5.5 Pro don't search. OpenRouter searches for every model, so it isn't asked.
+/// - A server's own name only counts with `https://`.
+/// - If a server is busy or its answer about a model is broken, what the documentation says stays. Rust turns the
+///   server's own tools off for 15 minutes.
+/// - A check that got no answer doesn't count as the server's word in [[KnownEndpoints.report]].
+/// - If there are too many endpoints, only the oldest is forgotten, not all.
 /// - The incremental parser for tool arguments isn't here, because only its own tests used it.
 namespace inference
 

@@ -1,6 +1,9 @@
 /// A step in Anthropic's Messages format.
 namespace providers
 
+/// What to ask. It changes when the server refuses a part of it, and stays that way for the later tries.
+priv struct AnthropicAsk { request: inference.StepRequest, refused: inference.RefusedTools = inference.RefusedTools {} }
+
 fn anthropic_step(
     spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings,
 ) -> inference.StepResult
@@ -12,25 +15,34 @@ fn anthropic_step(
     }
     let known: Option<config_core.ModelsDevModel> = if catalog.model(spec, request.model) is .Some(m) { .Some(m.to_owned()) } else { .None }
     let limits = anthropic_messages.Limits.of(request.model, known)
-    inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_anthropic(spec, key, request, limits, proxies, mut gate) }?
+    let ask = std.sync.Mutex.new(AnthropicAsk { request: request.clone() })
+    let answer = try inference.run_step<inference.StepResult>(request.policy) { _, gate => try ask_anthropic(spec, key, limits, proxies, ask, mut gate) }
+    let asked = std.sync.Mutex.into_inner(move ask)
+    let result = answer?
+    result.refused_tools = asked.refused
+    result
 }
 
-/// One try. If the server refuses its own tool search or code execution, this asks once more without them.
+/// One try. If the server refuses its own tool search or code execution, this asks again without them.
 priv fn ask_anthropic(
-    spec: config_core.ProviderSpec, key: str, request: inference.StepRequest, limits: anthropic_messages.Limits, proxies: model_http.ProxySettings, mut gate: inference.Gate,
+    spec: config_core.ProviderSpec, key: str, limits: anthropic_messages.Limits, proxies: model_http.ProxySettings, ask: std.sync.Mutex<AnthropicAsk>, mut gate: inference.Gate,
 ) -> inference.StepResult
     needs { inference.StreamOutput, model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { inference.CallError } {
-    let first = try send_to_anthropic(spec, key, request, limits, proxies, mut gate)
-    let e = match first {
-        .Ok(result) => return result
-        .Err(e) => e
+    loop {
+        let now = ask.with { mut a => a.clone() }
+        let read = try send_to_anthropic(spec, key, now.request, limits, proxies, mut gate)
+        let e = match read {
+            .Ok(result) => return result
+            .Err(e) => e
+        }
+        let refused = anthropic_messages.refused_tools(e, now.request.native_tools() ?? inference.NativeTools {})
+        if gate.is_open() || !refused.any() { fail e }
+        now.request = now.request.without_refused(refused)
+        now.refused = now.refused.and(refused)
+        ask.with { mut a => a = now.clone() }
+        gate.forget()
     }
-    let .Some(native) = request.native_tools() else { fail e }
-    let refused = anthropic_messages.refused_tools(e, native)
-    if gate.is_open() || !refused.any() { fail e }
-    gate.forget()
-    send_to_anthropic(spec, key, request.without_refused(refused), limits, proxies, mut gate)?
 }
 
 priv fn send_to_anthropic(

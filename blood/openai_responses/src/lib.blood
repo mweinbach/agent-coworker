@@ -17,8 +17,8 @@
 /// - An answer is over at `response.completed`. Rust reads on until the connection closes.
 /// - A field of the wrong type in a stream counts as missing. In Rust it ends the step.
 ///
-/// Not here yet: remembering that a server refused OpenAI's own tool search or calls from code, or a stored
-/// answer. Rust doesn't try them again. That belongs to the code that chooses them, which comes with the harness.
+/// Not here yet: remembering that a server no longer has a stored answer. Rust doesn't try it again. That belongs to
+/// the code that keeps continuations, which comes with the harness.
 namespace openai_responses
 
 /// The `api` of messages that came through here.

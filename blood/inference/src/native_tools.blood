@@ -33,6 +33,23 @@ pub struct NativeTools {
     @wire.Json(optional) pub codex_code_mode: Option<bool> = .None,
 }
 
+/// What to ask for in a turn with these tools of ours. `can` is what [[KnownEndpoints.tools]] says, and `code_mode` the
+/// user's setting.
+pub fn NativeTools.of(can: EndpointTools, provider: protocol.ProviderId, code_mode: bool, tools: [ToolDefinition]) -> NativeTools {
+    let out = NativeTools { search: can.search }
+    if can.search.is_some() { out.deferred = [t.name.clone() for t in tools if !t.stays_in_request()] }
+    if can.code_calls is .Some(how) && !(how is .CodexCodeMode) {
+        out.code_calls = .Some(how)
+        out.for_code = [t.name.clone() for t in tools if t.suits_code(how)]
+    }
+    // The order must not change between turns, or the provider's cache is of no use.
+    out.deferred.sort()
+    out.for_code.sort()
+    // Codex has to be told if it should not.
+    if provider is .CodexCli && code_mode { out.codex_code_mode = .Some(can.code_calls.is_some()) }
+    out
+}
+
 /// None if the harness chose nothing, or something this version doesn't know.
 pub fn StepRequest.native_tools(r: StepRequest) -> Option<NativeTools> {
     let .Some(raw) = r.options.get_view(NATIVE_TOOLS_OPTION) else { return .None }
@@ -41,6 +58,11 @@ pub fn StepRequest.native_tools(r: StepRequest) -> Option<NativeTools> {
 }
 
 pub fn StepRequest.set_native_tools(mut r: StepRequest, native: NativeTools) {
+    // Without any, the options must be the same as if nobody had thought of it, or no continuation fits.
+    if native == (NativeTools {}) {
+        let _ = r.options.shift_remove(NATIVE_TOOLS_OPTION)
+        return
+    }
     let v = try std.json.Value.parse(wire.encode<NativeTools>(native))
     if v is .Ok(raw) { r.options.insert(NATIVE_TOOLS_OPTION.clone(), raw) }
 }
@@ -51,6 +73,8 @@ pub fn StepRequest.set_native_tools(mut r: StepRequest, native: NativeTools) {
 pub struct RefusedTools { pub search: bool = false, pub code: bool = false }
 
 pub fn RefusedTools.any(r: RefusedTools) -> bool { r.search || r.code }
+
+pub fn RefusedTools.and(a: RefusedTools, b: RefusedTools) -> RefusedTools { RefusedTools { search: a.search || b.search, code: a.code || b.code } }
 
 /// The same request without the native tools that were refused.
 pub fn StepRequest.without_refused(r: StepRequest, refused: RefusedTools) -> StepRequest {
@@ -67,6 +91,12 @@ pub fn StepRequest.without_refused(r: StepRequest, refused: RefusedTools) -> Ste
     out.set_native_tools(native)
     out
 }
+
+/// The tools for almost every turn, and Cowork's own way to run code. The model never has to look for them.
+priv const ALWAYS_THERE: [str; 9] = ["bash", "read", "write", "edit", "glob", "grep", "html_render", "html_preview", "codemode"]
+
+/// Whether the request always has all of `t`, even if the provider looks for the other tools.
+pub fn ToolDefinition.stays_in_request(t: ToolDefinition) -> bool { config_core.one_of(std.text.ascii_lower_str(t.name), ALWAYS_THERE) }
 
 /// Tools that ask the user, only pass a call on, or show the model something it has to see itself.
 priv const NOT_FOR_CODE: [str; 7] = ["askuserquestion", "toolsearch", "toolcall", "mcpcall", "codemode", "html_render", "html_preview"]

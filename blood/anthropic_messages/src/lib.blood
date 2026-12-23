@@ -8,9 +8,6 @@
 ///   what models.dev knows about the model.
 /// - An answer is over at `message_stop`. Rust reads on until the connection closes.
 /// - A field of the wrong type in a stream counts as missing. In Rust it ends the step.
-///
-/// Not here yet: Rust remembers that a server refused Anthropic's own tool search or code execution, and
-/// doesn't offer them to it again. That belongs to the code that chooses them, which comes with the harness.
 namespace anthropic_messages
 
 /// The `api` of messages that came through here.

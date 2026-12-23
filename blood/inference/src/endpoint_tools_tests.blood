@@ -1,0 +1,180 @@
+namespace inference
+
+priv fn place_of(provider: protocol.ProviderId, url: str, model: str) -> Endpoint { Endpoint { provider, url: url.clone(), model: model.clone() } }
+
+priv fn at_openai(model: str) -> Endpoint { place_of(.Openai, "https://api.openai.com/v1", model) }
+
+priv fn at_anthropic(model: str) -> Endpoint { place_of(.Anthropic, "https://api.anthropic.com/v1", model) }
+
+priv fn settings(strategy: protocol.ToolCallingStrategy) -> protocol.ToolCallingConfig {
+    protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy }
+}
+
+/// Whether the documentation says that it searches, and that code calls our tools.
+priv fn can_both(e: Endpoint) -> (bool, bool) {
+    let t = EndpointTools.documented(e)
+    (t.search.is_some(), t.code_calls.is_some())
+}
+
+test "what each model can do" {
+    for (model, search, code) in [
+        ("gpt-6-sol", true, true), ("gpt-5.6", true, true), ("openai/gpt-5.10", true, true), ("gpt-5.5", true, false), ("GPT-5.4-mini", true, false),
+        ("gpt-5.4-nano", false, false), ("gpt-5.5-pro", false, false), ("gpt-5.3-codex", false, false), ("gpt-5-2025-08-07", false, false),
+        ("gpt-4o", false, false), ("o3", false, false), ("gpt-", false, false), ("", false, false),
+    ] { assert can_both(at_openai(model)) == (search, code) }
+    for (model, search, code) in [
+        ("claude-opus-5-6", true, true), ("claude-haiku-5-5", true, true), ("claude-fable-5-2", true, true), ("claude-mythos-5", true, true),
+        ("claude-mythos-preview", true, true), ("claude-opus-4-5-20251101", true, true), ("anthropic/claude-sonnet-4.6", true, true),
+        ("claude-haiku-4-5-20251001", true, false), ("claude-haiku-4.5", true, false), ("claude-opus-4-1-20250805", false, false),
+        ("claude-sonnet-4-20250514", false, false), ("claude-3-5-haiku-20241022", false, false), ("claude-2.1", false, false), ("gpt-6", false, false), ("", false, false),
+    ] { assert can_both(at_anthropic(model)) == (search, code) }
+}
+
+test "whose server it is" {
+    for (url, provider, counts) in [
+        ("https://api.openai.com/v1", protocol.ProviderId.Openai, true), ("https://eu.api.openai.com/v1", .Openai, true), ("http://api.openai.com/v1", .Openai, false),
+        ("https://api.openai.com.example/v1", .Openai, false), ("https://notapi.openai.com", .Openai, false), ("https://api.anthropic.com", .Openai, false),
+        ("https://api.anthropic.com", .Anthropic, true), ("https://notanthropic.com", .Anthropic, false), ("nonsense", .Anthropic, false), ("", .Anthropic, false),
+    ] { assert EndpointTools.documented(place_of(provider, url, if provider is .Openai { "gpt-6" } else { "claude-opus-5" })).search.is_some() == counts }
+    // OpenRouter searches for every model, but calls nothing of ours from code.
+    let router = "https://openrouter.ai/api/v1"
+    assert EndpointTools.documented(place_of(.Openai, router, "meta/llama-4")) == (EndpointTools { search: .Some(.OpenrouterResponses) })
+    assert EndpointTools.documented(place_of(.Anthropic, router, "x")) == (EndpointTools { search: .Some(.AnthropicRegex) })
+    assert EndpointTools.documented(place_of(.CodexCli, "", "x")) == (EndpointTools { code_calls: .Some(.CodexCodeMode) })
+    assert EndpointTools.documented(place_of(.Google, "https://api.openai.com", "gpt-6")) == (EndpointTools {})
+}
+
+test "the address of an endpoint" {
+    let specs = config_core.ProviderSpecs.bundled()?
+    assert Endpoint.of(specs.of(.Openai), .None, " m ") == place_of(.Openai, "https://api.openai.com/v1", "m")
+    assert Endpoint.of(specs.of(.Openai), .Some("  "), "m") == place_of(.Openai, "https://api.openai.com/v1", "m")
+    assert Endpoint.of(specs.of(.Openai), .Some(" https://a.example/v1// "), "m") == place_of(.Openai, "https://a.example/v1", "m")
+}
+
+test "the user's settings" {
+    let known = KnownEndpoints.new()
+    let old = at_openai("gpt-4o")
+    let all = EndpointTools { search: .Some(.OpenaiResponses), code_calls: .Some(.OpenaiResponses) }
+    assert known.tools(old, settings(.Auto), 0) == (EndpointTools {})
+    assert known.tools(old, settings(.Native), 0) == all
+    assert known.tools(place_of(.Openai, "https://a.example", "m"), settings(.Native), 0) == all
+    assert known.tools(at_openai("gpt-6"), settings(.Harness), 0) == (EndpointTools {})
+    let only_code = settings(.Auto)
+    only_code.deferred_tool_search = false
+    assert known.tools(at_openai("gpt-6"), only_code, 0) == (EndpointTools { code_calls: .Some(.OpenaiResponses) })
+    let only_search = settings(.Native)
+    only_search.code_mode = false
+    assert known.tools(old, only_search, 0) == (EndpointTools { search: .Some(.OpenaiResponses) })
+}
+
+test "what a server refused isn't asked for again" {
+    let known = KnownEndpoints.new()
+    let e = at_openai("gpt-6")
+    known.learn_refused(e, RefusedTools {})
+    assert known.report(e, .Auto, 0).source is .StaticClassifier
+    known.learn_refused(e, RefusedTools { search: true })
+    let left = EndpointTools { code_calls: .Some(.OpenaiResponses) }
+    let days = 30 * 24 * CHECK_COUNTS_MS
+    for how in [protocol.ToolCallingStrategy.Auto, .Native] { assert known.tools(e, settings(how), days) == left }
+    // Upper and lower case don't matter, but the model, the address and the provider do.
+    assert known.tools(place_of(.Openai, "https://API.openai.com/v1", "GPT-6"), settings(.Auto), 0) == left
+    for other in [at_openai("gpt-6-sol"), place_of(.Openai, "https://eu.api.openai.com/v1", "gpt-6"), place_of(.Anthropic, "https://api.openai.com/v1", "gpt-6")] {
+        assert known.tools(other, settings(.Native), 0).search.is_some()
+    }
+    // A check doesn't change it, and the second refusal adds to the first.
+    known.learn_check(e, EndpointCheck.read(e, 200, Map.new(), "{\"id\":\"gpt-6\"}", 5))
+    assert known.tools(e, settings(.Auto), 6) == left
+    known.learn_refused(e, RefusedTools { code: true })
+    assert known.tools(e, settings(.Native), 6) == (EndpointTools {})
+    assert known.is_checked(e, 6)
+    let told = known.report(e, .Native, 6)
+    assert told.source is .RuntimeFallback && told.native_tool_search.is_none() && told.native_programmatic_tool_calling.is_none()
+    known.forget(e)
+    assert known.tools(e, settings(.Auto), 6).search.is_some() && !known.is_checked(e, 6)
+}
+
+test "a check counts for a while" {
+    let known = KnownEndpoints.new()
+    let e = place_of(.Openai, "https://a.example/v1", "gpt-6")
+    let auto = settings(.Auto)
+    assert known.needs_check(e, auto, 1_000)
+    known.learn_check(e, EndpointCheck.read(e, 200, Map.new(), "{\"id\":\"gpt-6\",\"owned_by\":\"OpenAI\"}", 1_000))
+    for (now, counts) in [(1_000i64, true), (999 + CHECK_COUNTS_MS, true), (1_000 + CHECK_COUNTS_MS, false), (999, false)] {
+        assert known.is_checked(e, now) == counts && known.needs_check(e, auto, now) == !counts
+        assert known.tools(e, auto, now).search.is_some() == counts
+    }
+    let told = known.report(e, .Auto, 1_000)
+    assert told.source is .EndpointCheck && told.checked_at_ms == .Some(1_000) && told.endpoint_host == .Some("a.example")
+    assert told.native_tool_search == .Some(.OpenAiResponses) && told.provider == "openai" && told.model_id == "gpt-6"
+    // Without a key nothing was asked, so it's tried again as soon as there is one.
+    known.learn_check(e, EndpointCheck.without(e, .NotAsked, "no key", 1_000))
+    assert known.needs_check(e, auto, 1_000)
+    assert known.report(e, .Auto, 1_000).source is .StaticClassifier
+}
+
+test "when there is nothing to ask" {
+    let known = KnownEndpoints.new()
+    let e = at_openai("gpt-6")
+    assert !known.needs_check(e, settings(.Native), 0) && !known.needs_check(e, settings(.Harness), 0)
+    assert !known.needs_check(e, protocol.ToolCallingConfig { code_mode: false, deferred_tool_search: false, strategy: .Auto }, 0)
+    for other in [place_of(.Openai, "https://openrouter.ai/api/v1", "a/b"), place_of(.Google, "https://a.example", "m"), place_of(.CodexCli, "", "m")] {
+        assert !known.needs_check(other, settings(.Auto), 0)
+    }
+}
+
+test "the oldest endpoint goes when there are too many" {
+    let known = KnownEndpoints.new()
+    for i in 0..MOST_ENDPOINTS { known.learn_refused(at_openai("gpt-6-${i}"), RefusedTools { search: true }) }
+    known.learn_refused(at_openai("gpt-6-1"), RefusedTools { code: true })
+    assert known.tools(at_openai("gpt-6-0"), settings(.Auto), 0).search.is_none()
+    known.learn_refused(at_openai("gpt-6-new"), RefusedTools { search: true })
+    assert known.all.len() == MOST_ENDPOINTS
+    assert known.tools(at_openai("gpt-6-0"), settings(.Auto), 0).search.is_some()
+    assert known.tools(at_openai("gpt-6-2"), settings(.Auto), 0).search.is_none()
+}
+
+test "a gateway that has OpenAI's own model" {
+    let e = place_of(.Openai, "https://a.example/v1", "gpt-6")
+    for (owner, passes_on) in [("openai", true), ("System", true), ("openai-internal", true), ("me", false), ("", false)] {
+        assert EndpointCheck.read(e, 200, Map.new(), "{\"owned_by\":\"${owner}\"}", 0).tools.search.is_some() == passes_on
+    }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("openai-processing-ms", "5")
+    assert EndpointCheck.read(e, 200, headers, "{}", 0).tools.search.is_some()
+}
+
+test "answers about a model that only Blood reads this way" {
+    // A server that is busy says nothing about the model, so what the documentation says stays.
+    for status in [429u16, 500, 503, 302] {
+        let e = at_openai("gpt-6")
+        let check = EndpointCheck.read(e, status, Map.new(), "busy", 0)
+        assert check.says is .Nothing && check.tools == EndpointTools.documented(e)
+    }
+    for body in ["", "{", "[]", "null"] { assert EndpointCheck.read(at_anthropic("claude-opus-5"), 200, Map.new(), body, 0).tools.search.is_some() }
+    // An older model that says so itself.
+    let old = EndpointCheck.read(at_anthropic("claude-opus-4-1"), 200, Map.new(), "{\"capabilities\":{\"code_execution\":{\"supported\":true}}}", 0)
+    assert old.tools == (EndpointTools { code_calls: .Some(.AnthropicCodeExecution20260120) })
+}
+
+test "the plan for a turn" {
+    let tools = [ToolDefinition { name: name.clone(), description: "", parameters: std.json.Value.Null } for name in ["webSearch", "read", "codeMode", "askUserQuestion"]]
+    let all = EndpointTools { search: .Some(.OpenaiResponses), code_calls: .Some(.OpenaiResponses) }
+    let plan = NativeTools.of(all, .Openai, true, tools)
+    assert plan == (NativeTools {
+        search: .Some(.OpenaiResponses), deferred: ["askUserQuestion", "webSearch"], code_calls: .Some(.OpenaiResponses), for_code: ["read", "webSearch"],
+    })
+    assert NativeTools.of(EndpointTools {}, .Openai, true, tools) == (NativeTools {})
+    // Codex runs its own code mode, and has to hear if it shouldn't.
+    let codex = EndpointTools { code_calls: .Some(.CodexCodeMode) }
+    assert NativeTools.of(codex, .CodexCli, true, tools) == (NativeTools { codex_code_mode: .Some(true) })
+    assert NativeTools.of(EndpointTools {}, .CodexCli, true, tools) == (NativeTools { codex_code_mode: .Some(false) })
+    assert NativeTools.of(EndpointTools {}, .CodexCli, false, tools) == (NativeTools {})
+}
+
+test "an empty plan leaves no trace in the options" {
+    let r = StepRequest { model: "m", turn_id: "t" }
+    r.set_native_tools(NativeTools { codex_code_mode: .Some(true) })
+    assert r.options.len() == 1
+    r.set_native_tools(NativeTools {})
+    assert r.options.len() == 0
+}

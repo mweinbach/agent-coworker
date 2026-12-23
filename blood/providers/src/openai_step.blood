@@ -2,7 +2,7 @@
 namespace providers
 
 /// What to ask. It changes when OpenAI refuses a part of it, and stays that way for the later tries.
-priv struct OpenaiAsk { request: inference.StepRequest, kept: Option<openai_responses.Kept> }
+priv struct OpenaiAsk { request: inference.StepRequest, kept: Option<openai_responses.Kept>, refused: inference.RefusedTools = inference.RefusedTools {} }
 
 fn openai_step(
     spec: config_core.ProviderSpec, request: inference.StepRequest, catalog: config_core.ModelsDevSnapshot, proxies: model_http.ProxySettings,
@@ -25,6 +25,7 @@ fn openai_step(
     let asked = std.sync.Mutex.into_inner(move ask)
     let result = answer?
     result.continuation = openai_responses.continuation_after(asked.request, result.message, result.message.created_at)
+    result.refused_tools = asked.refused
     result
 }
 
@@ -47,6 +48,7 @@ priv fn ask_openai(empty: model_http.Post, limits: openai_responses.Limits, ask:
             let refused = openai_responses.refused_tools(e, now.request.native_tools() ?? inference.NativeTools {})
             if !refused.any() { fail e }
             now.request = now.request.without_refused(refused)
+            now.refused = now.refused.and(refused)
         }
         // OpenAI made the last answer with these tools, so it can't go on from it without them.
         now.kept = .None

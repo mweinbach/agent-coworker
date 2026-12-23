@@ -1410,3 +1410,6 @@ mod tests {
         server.abort();
     }
 }
+
+#[cfg(test)]
+mod blood_interop_tests;

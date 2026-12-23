@@ -114,6 +114,14 @@ priv fn check_inference() needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks
     let _ = inference.partial_json("{")
     let projector = inference.TurnProjector.new("t", "u")
     let _ = projector.add(inference.StreamEvent.TextDelta { block_index: 0, delta: "a" })
+    let known = inference.KnownEndpoints.new()
+    let e = inference.Endpoint { provider: .Openai, url: "https://a.example", model: "m" }
+    let how = protocol.ToolCallingConfig { code_mode: true, deferred_tool_search: true, strategy: .Auto }
+    known.learn_refused(e, inference.RefusedTools { search: true })
+    let _ = known.needs_check(e, how, 1) || known.is_checked(e, 1)
+    let _ = inference.NativeTools.of(known.tools(e, how, 1), .Openai, true, [])
+    let _ = known.report(e, .Auto, 1)
+    known.forget(e)
     provide { NoStream } {
         reached(try inference.run_step<str>(inference.RequestPolicy {}) { _n, _gate => .Err(inference.CallError.aborted()) })
     }
@@ -129,9 +137,13 @@ priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, 
         let env = std.sys.Env.snapshot()
         let _ = providers.Access.of(specs.of(.Google), config.ConnectionStore.empty(), Map.new(), env, true)
         reached(try providers.step(specs.of(.Lmstudio), request, catalog, model_http.ProxySettings.from_env(env), mut providers.AwsLogin.from_env("", env), providers.Programs {}))
-        let codex = providers.Codex { command: "c", args: [], home: "h", env, version: "1", setup: codex_app_server.Setup { cwd: "." } }
+        let codex = providers.Codex { command: "c", args: [], home: "h", env: env.clone(), version: "1", setup: codex_app_server.Setup { cwd: "." } }
         reached(try providers.read_connectors(codex, "s", false))
         reached(try providers.set_connector(codex, "s", "c", true))
+        let known = inference.KnownEndpoints.new()
+        let e = inference.Endpoint.of(specs.of(.Openai), .None, "m")
+        known.learn_check(e, providers.check_endpoint(e, .None, model_http.ProxySettings.none()))
+        let _ = providers.refresh_models_dev(config.CoworkPaths.of_home("/nowhere"), env, specs, catalog, model_http.ProxySettings.none())
         let _ = providers.probe_google(specs.of(.Google), "m", "k", .None, model_http.ProxySettings.none(), 1_000)
     }
 }

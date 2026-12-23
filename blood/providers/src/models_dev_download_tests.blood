@@ -1,0 +1,161 @@
+/// Downloading the catalog from a server on this computer.
+namespace providers
+
+/// What the refresh in `home` does if models.dev gives `answers`, and what it was asked.
+priv fn refreshed_in(home: str, more: [(str, str)], active: config_core.ModelsDevSnapshot, answers: Vec<str>) -> (ModelsDevRefresh, Vec<str>)
+    needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.json.Bad, wire.Invalid } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let pairs: Vec<(str, str)> = [(MODELS_DEV_URL_VARIABLE.clone(), "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/api.json")]
+    for (name, value) in more { pairs.push((name.clone(), value.clone())) }
+    let env = std.sys.EnvMap.from(pairs)?
+    let specs = config_core.ProviderSpecs.bundled()?
+    scope {
+        let server = fork { serve(listener, answers) }
+        let got = provide { model_http.SystemTls, model_http.KeptConnections } {
+            refresh_models_dev(config.CoworkPaths.of_home(home), env, specs, active, model_http.ProxySettings.none())
+        }
+        (got, server.join_ok())
+    }
+}
+
+/// What models.dev would answer if it had the models of `catalog`, with one more at Google.
+priv fn api_of(catalog: config_core.ModelsDevSnapshot) -> str fails { NotFound, std.json.Bad } {
+    let all = std.json.Value.parse(config_core.snapshot_json(catalog))?.get("providers")?.encode()
+    all.replace("\"google\":{\"models\":{", "\"google\":{\"models\":{\"brand-new\":{\"id\":\"brand-new\",\"name\":\"Brand New\"},")
+}
+
+priv fn catalog_answer(body: str) -> str { "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}" }
+
+priv const SAME: str = "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+
+/// A download from long ago. It's still newer than the built-in catalog, which gets an older date here.
+priv fn old_download() -> (config_core.ModelsDevSnapshot, config_core.ModelsDevSnapshot) fails { wire.Invalid, std.json.Bad } {
+    let built_in = config_core.ModelsDevSnapshot.bundled()?
+    built_in.fetched_at = .Some("2020-01-01T00:00:00Z")
+    let last = built_in.clone()
+    last.fetched_at = .Some("2021-01-01T00:00:00Z")
+    last.etag = .Some("\"v1\"")
+    (built_in, last)
+}
+
+priv fn failure_of(r: ModelsDevRefresh) -> str { if r.outcome is .Failed { why } { why.clone() } else { "" } }
+
+test "a newer catalog is used and kept, and asked for once a day" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (built_in, _) = old_download()?
+        let google = config_core.ProviderSpecs.bundled()?.of(.Google).clone()
+        let (first, seen) = refreshed_in(tmp.path(), [], built_in, [catalog_answer(api_of(built_in)?)])?
+        assert failure_of(first) == ""
+        assert first.outcome == .Updated { models: built_in.model_count() + 1 }
+        assert first.catalog.model(google, "brand-new").is_some() && first.catalog.etag == .Some("\"v2\"")
+        assert seen[0].starts_with("GET /api.json HTTP/1.1\r\n") && seen[0].contains("cowork-models-catalog") && seen[0].contains("application/json")
+        assert !std.text.ascii_lower_str(seen[0]).contains("if-none-match")
+        let kept = config.read_models_dev_cache(config.CoworkPaths.of_home(tmp.path()))
+        assert kept is .Some(k) && config_core.snapshot_json(k) == config_core.snapshot_json(first.catalog)
+        // Nobody asks again today, and a program that starts later has the new catalog too.
+        for more in [[("A", "b")], [(config_core.MODELS_DEV_REFRESH_ENV.clone(), "0")]] {
+            let (again, none) = refreshed_in(tmp.path(), more, built_in, [])?
+            assert none.len() == 0 && again.catalog.fetched_at == first.catalog.fetched_at
+            assert again.outcome == (if more[0].0 == "A" { ModelsDevOutcome.Fresh } else { ModelsDevOutcome.Off })
+        }
+    }
+}
+
+test "models.dev has nothing newer" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = config.CoworkPaths.of_home(tmp.path())
+        let (built_in, last) = old_download()?
+        // Without a download there is nothing that could be the same.
+        let (odd, _) = refreshed_in(tmp.path(), [], built_in, [SAME.clone()])?
+        assert failure_of(odd).contains("no catalog") && odd.catalog.fetched_at == built_in.fetched_at
+        config.write_models_dev_cache(paths, last)?
+        let (same, seen) = refreshed_in(tmp.path(), [], built_in, [SAME.clone()])?
+        assert same.outcome is .Unchanged && std.text.ascii_lower_str(seen[0]).contains("if-none-match: \"v1\"\r\n")
+        assert same.catalog.etag == .Some("\"v1\"") && !(same.catalog.fetched_at == last.fetched_at)
+        assert refreshed_in(tmp.path(), [], same.catalog, [])?.0.outcome is .Fresh
+    }
+}
+
+test "a download that lacks a provider doesn't count" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = config.CoworkPaths.of_home(tmp.path())
+        let (built_in, last) = old_download()?
+        // An older Cowork saved it a moment ago, before it had Google.
+        last.fetched_at = .Some(config_core.iso_millis(std.sys.Clock.wall()))
+        config.write_models_dev_cache(paths, last)?
+        let without = config_core.snapshot_json(last).replace("\"google\":{\"models\"", "\"other\":{\"models\"")
+        std.sys.write_text(config.models_dev_cache_path(paths), without)?
+        let (got, seen) = refreshed_in(tmp.path(), [], built_in, [catalog_answer(api_of(built_in)?)])?
+        assert got.outcome is .Updated { .. }
+        assert seen.len() == 1 && !std.text.ascii_lower_str(seen[0]).contains("if-none-match")
+    }
+}
+
+test "a download that fails changes nothing" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = config.CoworkPaths.of_home(tmp.path())
+        let (built_in, last) = old_download()?
+        config.write_models_dev_cache(paths, last)?
+        let before = std.sys.Fs.read_text(config.models_dev_cache_path(paths))?
+        let too_large = "HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\n\r\n{"
+        for (answer, why) in [
+            (BUSY.clone(), "HTTP 503"), (catalog_answer("{"), "invalid models.dev payload"), (catalog_answer("[]"), "expected an object"),
+            (catalog_answer("{\"google\":{\"models\":{}}}"), "missing models.dev providers"), (too_large, ""), ("", ""), ("nonsense\r\n\r\n", ""),
+            ("HTTP/1.1 302 Moved\r\nLocation: http://a.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", ""),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 90\r\n\r\n{\"google\"", ""),
+        ] {
+            let (got, seen) = refreshed_in(tmp.path(), [], built_in, [answer.clone()])?
+            assert got.outcome is .Failed { .. } && failure_of(got).contains(why)
+            // The last download is still better than what the program was built with.
+            assert seen.len() == 1 && got.catalog.fetched_at == last.fetched_at
+            assert std.sys.Fs.read_text(config.models_dev_cache_path(paths))? == before
+        }
+    }
+}
+
+test "a catalog that can't be saved counts until the program ends" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // A file is where the folder should be.
+        std.sys.write_text(tmp.join(".cowork")?, "")?
+        let (built_in, _) = old_download()?
+        let (got, _) = refreshed_in(tmp.path(), [], built_in, [catalog_answer(api_of(built_in)?)])?
+        assert failure_of(got).contains("couldn't be saved")
+        assert got.catalog.model_count() == built_in.model_count() + 1
+    }
+}
+
+test "the download has a time limit" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks } {
+        let specs = config_core.ProviderSpecs.bundled()?
+        let (built_in, _) = old_download()?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        // Nobody accepts the connection.
+        provide { model_http.SystemTls, model_http.KeptConnections } {
+            let got = try download_catalog(url, specs, built_in, .None, "2026-12-01T00:00:00Z", model_http.ProxySettings.none(), 200)
+            assert got is .Err(Failure { why }) && why.contains("200") && !why.contains("127.0.0.1")
+        }
+    }
+}
+
+test "the address of the catalog" {
+    for (own, used) in [
+        ("", false), ("http://a.example/api.json", false), ("https://me:pw@models.dev/api.json", false), ("http://127.0.0.1@a.example/", false),
+        ("http://localhost.a.example/", false), ("http://[::1]:8080/api.json", true), ("https://mirror.example/api.json", true), (" http://127.0.0.1:9/api.json ", true),
+    ] {
+        let url = catalog_address(std.sys.EnvMap.from([(MODELS_DEV_URL_VARIABLE.clone(), own.clone())])?)
+        assert url == (if used { own.trim() } else { config_core.MODELS_DEV_API_URL })
+    }
+}

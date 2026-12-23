@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="100">
+  <path d="M5 5h20v20h-20z m30 0l20 0 0 20-20 0Z" fill="#c33"/>
+  <path d="M65,5 C65,30 95,30 95,5 S 125 -20 125 20 s 5,5 10 0" fill="none" stroke="#360" stroke-width="2"/>
+  <path d="M140 5 Q150 40 160 5 T180 5 t10 10" fill="none" stroke="#036" stroke-width="2"/>
+  <path d="M10 50 a15 10 0 0 1 30 0 a 15 10 30 1 0 5,5 A1e1 1e1 0 11 60 70" fill="none" stroke="#a0a" stroke-width="1.5"/>
+  <path d="M80 50A20 10 45 0 1 110 60A20,10,45,1,1,80,50z" fill="#fc6"/>
+  <path d="m120 50 10,10 10-10 10 10.5.5-20" fill="none" stroke="#000"/>
+  <path d="M170 50 L190 50 190 70 X 170 70 z" fill="#69c"/>
+  <path d="M20 80 L40 80 L30 95" stroke="red" fill="none"/>
+  <path d="M50 80 T70 95 Q 80 80 90 95 S 100 80 110 95 T 130 80" stroke="green" fill="none"/>
+  <path d="M140 80 a5 5 0 0 0 0 0 a0 5 0 0 1 10 10 a2 2 0 0 1 20 0 L175 80" stroke="blue" fill="none"/>
+  <path d="L10 10 20 20"/>
+  <path d="M1e400 0 L10 10"/>
+</svg>

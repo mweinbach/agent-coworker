@@ -54,10 +54,17 @@ pub fn PictureType.content_type(t: PictureType) -> str {
 
 fn starts_with(bytes: [u8], head: [u8]) -> bool { bytes.len >= head.len && std.bytes.eq(bytes[0..head.len], head) }
 
-/// Draws pictures that are made of shapes: EMF, WMF, PICT and SVG. [[decode_with]] hands them over, without the compression
-/// of `.emz` and `.wmz`.
+/// Decodes a picture made of pixels, chosen by content rather than file name: PNG, JPEG, GIF (first frame), BMP, WebP and TIFF
+/// (first page). `drawing_pictures.decode` reads those made of shapes too.
+pub fn decode(bytes: [u8]) -> drawing.Picture fails { Error } {
+    if unpacked(bytes)? is .Some(inner) { return decode_plain(inner)? }
+    decode_plain(bytes)?
+}
+
+/// Draws pictures that are made of shapes, for [[decode_with]]. Only for packages that have no fonts, such as `slide_older`.
+/// `drawing_pictures.decode` is the better way.
 pub trait VectorPictures {
-    /// Nothing when it isn't one of them.
+    /// Nothing when it isn't one of them. The bytes aren't packed.
     fn draw(vectors: Self, bytes: [u8]) -> Option<drawing.Picture> fails { Error }
 }
 
@@ -69,21 +76,27 @@ impl VectorPictures for NoVectors {
     fn draw(_vectors: NoVectors, _bytes: [u8]) -> Option<drawing.Picture> fails { Error } { .None }
 }
 
-/// Decodes a picture made of pixels, see [[decode_with]].
-pub fn decode(bytes: [u8]) -> drawing.Picture fails { Error } { decode_with(bytes, NoVectors {})? }
-
-/// Decodes a picture, chosen by content rather than file name: PNG, JPEG, GIF (first frame), BMP, WebP and TIFF (first page).
-/// Everything else goes to `vectors`.
+/// Like [[decode]]. What isn't made of pixels goes to `vectors`.
 pub fn decode_with<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.Picture fails { Error } {
-    if starts_with(bytes, b"\x1f\x8b") {
-        let inner = unwrapped(bytes)?
-        return decode_plain(inner, vectors)?
-    }
-    decode_plain(bytes, vectors)?
+    if unpacked(bytes)? is .Some(inner) { return decode_or_draw(inner, vectors)? }
+    decode_or_draw(bytes, vectors)?
 }
 
-/// A compressed metafile (`.emz` or `.wmz`) without its compression.
-fn unwrapped(bytes: [u8]) -> Vec<u8> fails { Error } {
+fn decode_or_draw<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.Picture fails { Error } {
+    if !is_made_of_pixels(bytes) { if vectors.draw(bytes)? is .Some(drawn) { return drawn.clone() } }
+    decode_plain(bytes)?
+}
+
+fn is_made_of_pixels(bytes: [u8]) -> bool {
+    match picture_type(bytes) {
+        .Some(.Tiff) | .Some(.Png) | .Some(.Jpeg) | .Some(.Gif) | .Some(.Bmp) => true
+        _ => bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
+    }
+}
+
+/// A file packed with gzip, such as a metafile in a `.emz` or `.wmz`, without its compression. Nothing when it isn't packed.
+pub fn unpacked(bytes: [u8]) -> Option<Vec<u8>> fails { Error } {
+    if !starts_with(bytes, b"\x1f\x8b") { return .None }
     let out: Vec<u8> = []
     let good = try {
         let decoder = std.compress.gzip.Decoder.new()
@@ -100,19 +113,12 @@ fn unwrapped(bytes: [u8]) -> Vec<u8> fails { Error } {
         std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => false
     }
     if !good || out.len() > MAX_VECTOR_BYTES || starts_with(out, b"\x1f\x8b") { fail Error { message: "The compressed picture is not supported." } }
-    out
+    .Some(out)
 }
 
-fn decode_plain<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.Picture fails { Error } {
-    let webp = bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
-    match picture_type(bytes) {
-        .Some(.Tiff) => { return decode_tiff(bytes)? }
-        .Some(.Png) | .Some(.Jpeg) | .Some(.Gif) | .Some(.Bmp) => { return decode_common(bytes)? }
-        _ => {}
-    }
-    if webp { return decode_common(bytes)? }
-    if vectors.draw(bytes)? is .Some(drawn) { return drawn.clone() }
-    fail Error { message: "The picture format is not supported." }
+fn decode_plain(bytes: [u8]) -> drawing.Picture fails { Error } {
+    if !is_made_of_pixels(bytes) { fail Error { message: "The picture format is not supported." } }
+    if picture_type(bytes) is .Some(.Tiff) { decode_tiff(bytes)? } else { decode_common(bytes)? }
 }
 
 /// A damaged JPEG or PNG gives the part of the picture that is left.
@@ -144,7 +150,7 @@ fn read_common(bytes: [u8]) -> drawing.Picture fails { Error } {
 }
 
 /// Decodes a picture for a layout. It keeps the file of a JPEG that a PDF can show as it is.
-pub fn stored<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.StoredPicture fails { Error } {
+pub fn stored(bytes: [u8]) -> drawing.StoredPicture fails { Error } {
     if picture_type(bytes) == .Some(.Jpeg) {
         let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: MAX_CHUNKS }
         let channels = try { image.inspect(bytes, caps)?.channels } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 0 }
@@ -154,7 +160,7 @@ pub fn stored<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.StoredPictu
             if move whole is .Some(picture) { return drawing.StoredPicture { picture, source: .Jpeg, original: bytes.to_vec() } }
         }
     }
-    drawing.StoredPicture { picture: decode_with(bytes, vectors)? }
+    drawing.StoredPicture { picture: decode(bytes)? }
 }
 
 /// More pixels than this are written by the package `image`.

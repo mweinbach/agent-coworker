@@ -1,0 +1,178 @@
+/// Files from strangers: cut, damaged, or made to take forever.
+namespace drawing_pictures
+
+/// Numbers that look random and are the same each time.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % below
+}
+
+/// Either a page of a sensible size, or an error.
+fn try_page(bytes: [u8], mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    let pictures = drawing.Pictures.new()
+    let page = to_page(bytes, mut fonts, mut pictures) catch { Error { .. } => { return } }
+    if page is .Some(page) { assert page.width <= MAX_SIDE + 1.0 && page.height <= MAX_SIDE + 1.0 && page.ops.len() <= MAX_STEPS }
+}
+
+/// The page of a file that is known to have one, as pixels.
+fn try_pixels(bytes: [u8], mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    let made = decode(bytes, mut fonts) catch { Error { .. } => { return } }
+    assert made.width <= drawing_raster.MAX_VECTOR_SIDE && made.height <= drawing_raster.MAX_VECTOR_SIDE
+    assert made.rgba.len() == made.width * made.height * 4
+}
+
+test "metafiles and PICT with one byte changed" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        for bytes in [sample_emf(), sample_wmf(), sample_pict()] {
+            for end in 0..bytes.len() { try_page(bytes[0..end], mut fonts) }
+            for at in 0..bytes.len() {
+                let old = bytes[at]
+                for value in [0x00u8, 0x7f, 0x80, 0xff] {
+                    let changed = bytes.clone()
+                    changed[at] = value
+                    if value != old { try_page(changed, mut fonts) }
+                }
+            }
+        }
+    }
+}
+
+test "every command of PICT with too little and too much behind it" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        for command in 0..0x100 {
+            for value in [0u8, 1, 0x7f, 0xff] {
+                let more = Vec.zeroed_u8(64)
+                for i in 0..64 { more[i] = value }
+                try_page(pict_of([mac_part(command.to_i64(), [], more)]), mut fonts)
+            }
+        }
+    }
+}
+
+const STEP_FILES: [str; 15] = [
+    "emf-shapes.emf", "emf-pens.emf", "emf-paths.emf", "emf-places.emf", "emf-pictures.emf", "emf-gradients.emf", "emf-text.emf", "wmf-shapes.wmf",
+    "wmf-pictures.wmf", "wmf-text.wmf", "pict-shapes.pict", "pict-regions.pict", "pict-pixels.pict", "pict-first.pict", "pict-text.pict",
+]
+
+test "files with everything, cut and damaged" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let d = Dice { state: 5 }
+        for name in STEP_FILES {
+            let bytes = office_fixtures.bytes("$FIXTURES$name")?
+            for end in 0..bytes.len() { if end % 3 == 0 { try_page(bytes[0..end], mut fonts) } }
+            for round in 0..500 {
+                let bad = bytes.clone()
+                for _ in 0..1 + d.next(6) {
+                    let at = d.next(bad.len())
+                    bad[at] = match d.next(4) { 0 => 0, 1 => 255, 2 => 0x7f, _ => d.next(256).to_u8() }
+                }
+                try_page(bad, mut fonts)
+                if round % 50 == 0 { try_pixels(bad, mut fonts) }
+            }
+        }
+    }
+}
+
+test "records that promise too much" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let huge: i64 = 0xffff_ffff
+        let boxed = emf_part(43, ints([10, 10, 60, 90]))
+        for bad in [
+            // Counts of billions, and lists of them.
+            emf_part(3, ints([0, 0, 0, 0, huge, 1, 1])), emf_part(86, ints([0, 0, 0, 0, 0x4000_0000, 1, 1])), emf_part(8, ints([0, 0, 0, 0, huge, huge, 5])),
+            emf_part(91, ints([0, 0, 0, 0, 2, 2, huge, huge, 1, 1])), emf_part(75, ints([32, 5, 0, 1, huge, 0, 0, 0, 0, 0])),
+            emf_part(118, ints([0, 0, 0, 0, huge, huge, 2, 1])), emf_part(118, ints([0, 0, 0, 0, 0, huge, 0, 0])),
+            emf_part(84, ints([0, 0, 0, 0, 1, 0, 0, 1, 1, huge, 76, 0, 0, 0, 0, 0, huge])), emf_part(95, ints([1, 0, 0, 0, 0, 7, 0, 0, 0, 0, huge])),
+            // Handles that aren't there, and states that were never saved.
+            emf_part(37, ints([12345])), emf_part(40, ints([12345])), emf_part(34, ints([-1])), emf_part(34, ints([0x8000_0000])), emf_part(34, ints([5])),
+            // Windows without a size, and with a ratio by nothing.
+            all_of([emf_part(17, ints([8])), emf_part(9, ints([0, 0])), emf_part(11, ints([0, 0])), boxed.clone()]), emf_part(31, ints([1, 0, 1, 0])),
+            // Bitmaps that lie: no size, 65535 by 65535, and negative ones.
+            emf_part(81, all_of([ints([0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 80, 40, 120, 8, 0, 0x00cc_0020, 9, 9]), ints([40, 0, 0, 0x18_0001, 0, 0, 0, 0, 0, 0, 0, 0])])),
+            emf_part(81, all_of([ints([0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 80, 40, 120, 8, 0, 0x00cc_0020, 9, 9]), ints([40, 65535, 65535, 0x8_0001, 1, 0, 0, 0, 0, 0, 0, 0])])),
+            emf_part(81, all_of([ints([0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 80, 40, 120, 8, 0, 0x00cc_0020, 9, 9]), ints([40, -0x8000_0000, -0x8000_0000, 0x20_0001, 0, 0, 0, 0, 0, 0, 0, 0])])),
+            emf_part(81, all_of([ints([0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 80, 12, 92, 8, 0, 0x00cc_0020, 9, 9]), ints([12, 0xffff_ffff, 0x18_0001, 0, 0])])),
+        ] {
+            // The box before and after it is drawn anyway.
+            let pictures = drawing.Pictures.new()
+            let .Some(page) = to_page(emf_of([boxed.clone(), bad.clone(), emf_part(17, ints([1])), boxed.clone()]), mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+            assert page.ops.len() >= 2
+        }
+    }
+}
+
+test "metafiles that go on and on" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        // Saved without end, and clips in clips that are used again and again.
+        let ring: Vec<i64> = [0, 0, 0, 0, 5000]
+        for i in 0..5000 {
+            ring.push(((i * 7919) % 200).to_i64())
+            ring.push(((i * 104_729) % 100).to_i64())
+        }
+        let clip = [emf_part(59, []), emf_part(3, ints(ring)), emf_part(60, []), emf_part(67, ints([1]))]
+        let records: Vec<Vec<u8>> = []
+        for _ in 0..8 { for c in clip { records.push(c.clone()) } }
+        let more = all_of([emf_part(33, []), emf_part(43, ints([1, 1, 90, 90])), emf_part(30, ints([0, 0, 50, 50]))])
+        for _ in 0..4000 { records.push(more.clone()) }
+        try_page(emf_of(records), mut fonts)
+        // More brushes than there is room for, each with a picture that is packed very well.
+        let runs = Vec.zeroed_u8(8)
+        let brush = all_of([small_ints([0x0142, 3, 0]), ints([40, 8000, 8000, 0x8_0001, 1, 0, 0, 0, 1, 0, 0]), runs])
+        let brushes: Vec<Vec<u8>> = []
+        for _ in 0..100 { brushes.push(brush.clone()) }
+        brushes.push(small_ints([0x020c, 720, 1440]))
+        brushes.push(small_ints([0x041b, 720, 720, 0, 0]))
+        try_page(wmf_of(brushes), mut fonts)
+        // Objects take the lowest free place, which has to be found quickly.
+        let pens = small_ints([0x02fa, 0, 1, 0, 0, 0])
+        let one = all_of([ints([(pens.len() / 2).to_i64() + 2]), pens])
+        let many: Vec<Vec<u8>> = [PLACEABLE.to_vec(), small_ints([0, 0, 0, 1440, 720, 1440, 0, 0, 0]), small_ints([1, 9, 0x300, 0, 0, 2, 0, 0, 0])]
+        for _ in 0..150_000 { many.push(one.clone()) }
+        try_page(all_of(many), mut fonts)
+    }
+}
+
+test "regions with many edges" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        // One row with 30,000 edges, and then rows that repeat it.
+        let row: Vec<i64> = [0, 0, 100, 200, 0]
+        for i in 0..30_000 { row.push(30_000 - i.to_i64()) }
+        row.push(32_767)
+        for i in 1..1000 {
+            row.push(i.to_i64())
+            row.push(32_767)
+        }
+        row.push(32_767)
+        let area = mac_ints(row)
+        let command = all_of([mac_ints([0x81, area.len().to_i64() + 2]), area])
+        let commands: Vec<Vec<u8>> = []
+        for _ in 0..20 { commands.push(command.clone()) }
+        try_page(pict_of(commands), mut fonts)
+    }
+}
+
+test "packed bitmaps with changed bytes" {
+    provide { std.sys.Host } {
+        let bytes = office_fixtures.bytes("${FIXTURES}bitmap.dib")?
+        let d = Dice { state: 9 }
+        for round in 0..20_000 {
+            let bad = bytes.clone()
+            for _ in 0..1 + d.next(4) {
+                // Mostly the header, as it says what the rest means.
+                let at = d.next(if round % 4 == 0 { bad.len() } else { 60 })
+                bad[at] = match d.next(4) { 0 => 0, 1 => 255, 2 => d.next(34).to_u8(), _ => d.next(256).to_u8() }
+            }
+            if decode_bitmap(bad) is .Some(p) { assert p.rgba.len() == p.width * p.height * 4 && p.width * p.height <= MAX_FILE_PIXELS }
+        }
+    }
+}

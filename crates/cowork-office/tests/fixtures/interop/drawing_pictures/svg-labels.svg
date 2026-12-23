@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" font-family="Noto Sans" width="260" height="150" style="font:12px sans-serif;font-family:Noto Sans">
+  <title>Sales</title>
+  <text x="130" y="16" text-anchor="middle" style="font-size:14px;font-weight:600;fill:#111827">Sales by quarter</text>
+  <g font-size="10" fill="#6b7280" text-anchor="end"><g transform="translate(30,120)"><text dy="0.32em" x="-3">0</text></g><g transform="translate(30,75)"><text dy="0.32em" x="-3">50</text></g><g transform="translate(30,30)"><text dy="0.32em" x="-3">100</text></g></g>
+  <g fill="#2563eb"><rect x="40" y="60" width="40" height="60"/><rect x="95" y="45" width="40" height="75"/><rect x="150" y="80" width="40" height="40"/><rect x="205" y="35" width="40" height="85"/></g>
+  <g font-size="10" text-anchor="middle" fill="#374151"><text x="60" y="124" dy="0.71em">Q1</text><text x="115" y="124" dy="0.71em">Q2</text><text x="170" y="124" dy="0.71em">Q3</text><text x="225" y="124" dy="0.71em">Q4</text></g>
+  <g fill="#fff" font-size="9" text-anchor="middle"><text x="60" y="72">67.5</text><text x="115" y="57">84.2</text><text x="170" y="92">44.0</text><text x="225" y="47">95.8</text></g>
+  <text transform="translate(10,75) rotate(-90)" text-anchor="middle" font-size="9">Thousands</text>
+</svg>

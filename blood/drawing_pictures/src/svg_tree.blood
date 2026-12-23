@@ -1,0 +1,492 @@
+/// The elements of an SVG file, with the values of their attributes after all style sheets.
+namespace drawing_pictures
+
+/// The same limits as in Rust.
+const MAX_SVG_BYTES: u64 = 8 * 1024 * 1024
+const MAX_SVG_NODES: u64 = 100_000
+const MAX_SVG_DEPTH: u64 = 1024
+/// How often an element may be compared with a rule.
+const MAX_MATCHES: u64 = 10_000_000
+
+const SVG_SPACE: str = "http://www.w3.org/2000/svg"
+const LINK_SPACE: str = "http://www.w3.org/1999/xlink"
+const XML_SPACE: str = "http://www.w3.org/XML/1998/namespace"
+
+const ELEMENTS: [str; 52] = [
+    "a", "circle", "clipPath", "defs", "ellipse", "feBlend", "feColorMatrix", "feComponentTransfer", "feComposite", "feConvolveMatrix",
+    "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur",
+    "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight", "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence",
+    "filter", "g", "image", "line", "linearGradient", "marker", "mask", "path", "pattern", "polygon", "polyline", "radialGradient", "rect", "stop",
+    "style", "svg", "switch", "symbol", "text", "textPath", "tref", "tspan",
+]
+
+/// What a style sheet may set.
+const PROPERTIES: [str; 64] = [
+    "alignment-baseline", "baseline-shift", "background-color", "clip-path", "clip-rule", "color", "direction", "display", "dominant-baseline", "fill",
+    "fill-opacity", "fill-rule", "filter", "flood-color", "flood-opacity", "font-family", "font-kerning", "font-size", "font-stretch", "font-style",
+    "font-variant", "font-weight", "image-rendering", "isolation", "kerning", "letter-spacing", "lighting-color", "marker-end", "marker-mid",
+    "marker-start", "mask", "mask-type", "mix-blend-mode", "opacity", "overflow", "paint-order", "pointer-events", "shape-rendering", "stop-color",
+    "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity",
+    "stroke-width", "text-anchor", "text-decoration", "text-overflow", "text-rendering", "transform", "transform-box", "transform-origin",
+    "unicode-bidi", "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode", "font-size-adjust", "line-height", "glyph-orientation-vertical",
+]
+
+@derive(Eq, Show)
+struct Attr { name: str, value: str, important: bool = false }
+
+/// An element, or text, which has no name.
+struct Node {
+    name: str
+    /// The first one is its own parent.
+    parent: u64
+    children: Vec<u64> = []
+    attrs: Vec<Attr> = []
+    text: str = ""
+    /// For `:first-child`.
+    is_first: bool = false
+    /// The element before it.
+    before: Option<u64> = .None
+}
+
+struct Tree {
+    nodes: Vec<Node>
+    /// The last element with an id, for links to paint, clips and so on.
+    by_id: std.BTreeMap<str, u64>
+    /// The first one, for `use`.
+    first_by_id: std.BTreeMap<str, u64>
+}
+
+fn Tree.name(t: Tree, node: u64) -> view str { t.nodes[node].name }
+
+/// The value of the element's own attribute.
+fn Tree.get(t: Tree, node: u64, name: str) -> Option<view str> {
+    for i in 0..t.nodes[node].attrs.len() { if t.nodes[node].attrs[i].name == name { return .Some(t.nodes[node].attrs[i].value) } }
+    .None
+}
+
+fn Tree.has(t: Tree, node: u64, name: str) -> bool { t.get(node, name).is_some() }
+
+/// The value of an attribute that children don't inherit unless they ask for it.
+fn Tree.own(t: Tree, node: u64, name: str) -> Option<view str> {
+    let at = node
+    loop {
+        let value = t.get(at, name)?
+        if value != "inherit" { return .Some(value) }
+        if at == t.nodes[at].parent { return .None }
+        at = t.nodes[at].parent
+    }
+}
+
+fn is_in(list: [str], name: str) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+
+fn find_in(text: str, part: str) -> Option<u64> { try { .Some(text.find(part)?) } catch { NotFound => .None } }
+
+/// `#name` or `name` in an address, without its quotes and spaces.
+fn link_name(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.starts_with("#") { .Some(t[1..t.len()].clone()) } else { .None }
+}
+
+/// The name in `url(#name)`.
+fn url_name(text: str) -> Option<str> {
+    let t = text.trim()
+    if !t.starts_with("url(") { return .None }
+    let end = find_in(t, ")")?
+    let inner = t[4..end].trim()
+    if inner.len() >= 2 && (inner.starts_with("'") || inner.starts_with("\"")) { inner = inner[1..inner.len() - 1].trim() }
+    link_name(inner)
+}
+
+/// The element that `href` names.
+fn Tree.linked(t: Tree, node: u64) -> Option<u64> { t.by_id.get_cloned(link_name(t.get(node, "href")?)?) }
+
+fn svg_error(why: str) -> Error { Error { message: "The SVG picture could not be read: $why." } }
+
+/// Names of namespaces, and in which depth they were given.
+struct Space { depth: u64, prefix: str, uri: str }
+
+struct TreeReader {
+    tree: Tree
+    spaces: Vec<Space>
+    /// The open elements, with the names of their tags. One that isn't in the tree has no number.
+    open: Vec<(str, Option<u64>)>
+    /// The number of child elements that every open element has so far, and the last of them in the tree.
+    before: Vec<(u64, Option<u64>)>
+    /// The text of a style sheet that is open.
+    style: Option<str>
+    sheets: Vec<str>
+    count: u64
+    done: bool
+}
+
+fn is_svg(bytes: [u8]) -> bool {
+    let start = if begins_with(bytes, [0xef, 0xbb, 0xbf]) { 3 } else { 0 }
+    let end = std.num.min(bytes.len, 4096)
+    let at: u64 = start
+    while at < end && is_space(bytes[at]) { at += 1 }
+    if at >= end || bytes[at] != '<' { return false }
+    while at + 4 <= end {
+        if std.bytes.eq(bytes[at..at + 4], b"<svg") { return true }
+        at += 1
+    }
+    false
+}
+
+/// A value with its line ends and tabs as spaces.
+fn plain_value(raw: [u8]) -> str {
+    let plain = true
+    for c in raw { if c == '\n' || c == '\r' || c == '\t' { plain = false } }
+    if plain { return xml.decode(raw) }
+    let out = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0..raw.len {
+        let c = raw[i]
+        if c == '\n' && i > 0 && raw[i - 1] == '\r' { continue }
+        out.push_byte(if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+    }
+    xml.decode(out)
+}
+
+fn read_tree(bytes: [u8]) -> Tree fails { Error } {
+    if bytes.len > MAX_SVG_BYTES { fail Error { message: "The SVG picture is too large." } }
+    try { std.bytes.validate_utf8(bytes)? } catch { std.Malformed { .. } => { fail Error { message: "The SVG picture is not UTF-8 text." } } }
+    let r = TreeReader {
+        tree: Tree { nodes: [], by_id: std.BTreeMap.new<str, u64>(), first_by_id: std.BTreeMap.new<str, u64>() },
+        spaces: [Space { depth: 0, prefix: "xml", uri: XML_SPACE }], open: [], before: [(0, .None)], style: .None, sheets: [], count: 0, done: false,
+    }
+    let s = xml.Scanner.new()
+    s.push(if begins_with(bytes, [0xef, 0xbb, 0xbf]) { bytes[3..bytes.len] } else { bytes })
+    s.finish()
+    loop {
+        let step = s.next() catch { _ => { fail svg_error("it is not well-formed XML") } }
+        match step {
+            .Token { token } => r.token(token, s.buffer())?
+            .NeedMore | .Eof => break
+        }
+    }
+    if r.open.len() > 0 { fail svg_error("an element is not closed") }
+    if r.tree.nodes.is_empty() || r.tree.nodes[0].name != "svg" { fail svg_error("it has no element svg") }
+    r.finish()
+}
+
+fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+fn TreeReader.token(mut r: TreeReader, token: xml.Token, b: [u8]) fails { Error } {
+    match token.kind {
+        .StartTag | .EmptyTag => {
+            r.start(token, b)?
+            if token.kind is .EmptyTag { r.end() }
+        }
+        .EndTag => {
+            if r.open.is_empty() || r.open[r.open.len() - 1].0 != text_of(token.qualified(b)) { fail svg_error("an end tag does not fit") }
+            r.end()
+        }
+        .Text => r.text(xml.decode(token.content(b)), token.content(b))?
+        .Cdata => r.text(text_of(token.content(b)), token.content(b))?
+        .Comment => r.counted()?
+        .Declaration => {
+            let what = text_of(token.content(b))
+            if what.contains("ENTITY") { fail svg_error("it declares entities") }
+            if !r.tree.nodes.is_empty() || r.done { fail svg_error("a declaration is in the wrong place") }
+        }
+        .Pi => {}
+    }
+}
+
+fn TreeReader.counted(mut r: TreeReader) fails { Error } {
+    r.count += 1
+    if r.count > MAX_SVG_NODES { fail svg_error("it has too many elements") }
+}
+
+/// The namespace of a prefix.
+fn TreeReader.space(r: TreeReader, prefix: str) -> Option<view str> {
+    let at = r.spaces.len()
+    while at > 0 {
+        at -= 1
+        if r.spaces[at].prefix == prefix { return .Some(r.spaces[at].uri) }
+    }
+    .None
+}
+
+fn is_element(name: str) -> bool { name == "use" || is_in(ELEMENTS, name) }
+
+fn TreeReader.start(mut r: TreeReader, token: xml.Token, b: [u8]) fails { Error } {
+    r.counted()?
+    if r.done { fail svg_error("it has more than one root") }
+    let depth = r.open.len() + 1
+    if depth > MAX_SVG_DEPTH { fail svg_error("its elements are nested too deep") }
+    let attrs = token.attrs(b)
+    loop {
+        let .Some(a) = attrs.next(b) else { break }
+        let (prefix, local) = (text_of(a.prefix(b)), text_of(a.local(b)))
+        if prefix == "xmlns" {
+            r.spaces.push(Space { depth, prefix: local, uri: a.value(b) })
+        } else if prefix.is_empty() && local == "xmlns" {
+            r.spaces.push(Space { depth, prefix: "", uri: a.value(b) })
+        }
+        if r.spaces.len() > 10_000 { fail svg_error("it has too many namespaces") }
+    }
+    let prefix = text_of(token.prefix(b))
+    let uri = ""
+    if r.space(prefix) is .Some(found) { uri = found.to_owned() } else if !prefix.is_empty() { fail svg_error("the namespace $prefix is unknown") }
+    let name = text_of(token.local(b))
+    let level = r.before.len() - 1
+    let (older, before) = r.before[level]
+    r.before[level].0 = older + 1
+    let parent: Option<u64> = if r.open.is_empty() { .Some(0) } else { r.open[r.open.len() - 1].1 }
+    let made: Option<u64> = .None
+    if uri.is_empty() || uri == SVG_SPACE {
+        if name == "style" {
+            r.style = .Some("")
+        } else if is_element(name) && parent is .Some(parent) {
+            let at = r.tree.nodes.len()
+            // A link is a group, or a part of the text that it's in.
+            let in_text = at > 0 && match r.tree.nodes[parent].name { "text" | "tspan" | "textPath" | "a" => true, _ => false }
+            let node = Node { name: if name == "a" && !in_text { "g" } else { name.clone() }, parent, is_first: older == 0, before }
+            r.attributes(token, b, mut node)?
+            if at > 0 { r.tree.nodes[parent].children.push(at) }
+            r.tree.nodes.push(move node)
+            r.before[level].1 = .Some(at)
+            made = .Some(at)
+        }
+        if name == "style" {
+            let kind = if token.attr(b, "type") is .Some(a) { a.value(b) } else { "" }
+            if !kind.is_empty() && kind != "text/css" { r.style = .None }
+        }
+    }
+    if r.tree.nodes.is_empty() { fail svg_error("it has no element svg") }
+    r.open.push((text_of(token.qualified(b)), made))
+    r.before.push((0, .None))
+}
+
+/// Copies the attributes without a prefix, and those of SVG, links and XML itself.
+fn TreeReader.attributes(r: TreeReader, token: xml.Token, b: [u8], mut node: Node) fails { Error } {
+    let attrs = token.attrs(b)
+    loop {
+        let .Some(a) = attrs.next(b) else { break }
+        let (prefix, name) = (text_of(a.prefix(b)), text_of(a.local(b)))
+        let is_link = false
+        if prefix.is_empty() {
+            if name == "xmlns" { continue }
+        } else {
+            if prefix == "xmlns" { continue }
+            let .Some(uri) = r.space(prefix) else { fail svg_error("the namespace $prefix is unknown") }
+            is_link = uri == LINK_SPACE
+            if !is_link && uri != SVG_SPACE && uri != XML_SPACE { continue }
+        }
+        let value = plain_value(a.raw_value(b))
+        if name == "href" {
+            if !prefix.is_empty() && !is_link { continue }
+            // One without a prefix counts more.
+            let known: Option<u64> = .None
+            for i in 0..node.attrs.len() { if node.attrs[i].name == "href" { known = .Some(i) } }
+            if known is .Some(i) {
+                if prefix.is_empty() { node.attrs[i].value = move value }
+                continue
+            }
+        }
+        node.attrs.push(Attr { name, value })
+    }
+}
+
+fn TreeReader.end(mut r: TreeReader) {
+    r.open.truncate(r.open.len() - 1)
+    r.before.truncate(r.before.len() - 1)
+    let depth = r.open.len()
+    while r.spaces.len() > 0 && r.spaces[r.spaces.len() - 1].depth > depth { r.spaces.truncate(r.spaces.len() - 1) }
+    let style = std.mem.replace(mut r.style, .None)
+    if move style is .Some(style) { r.sheets.push(style) }
+    if depth == 0 { r.done = true }
+}
+
+fn TreeReader.text(mut r: TreeReader, move text: str, raw: [u8]) fails { Error } {
+    if r.open.is_empty() {
+        for c in raw { if !is_space(c) { fail svg_error("text is outside of the elements") } }
+        return
+    }
+    if r.style is .Some(_) {
+        let before = std.mem.replace(mut r.style, .None) ?? ""
+        before.push(text)
+        r.style = .Some(move before)
+        return
+    }
+    let .Some(parent) = r.open[r.open.len() - 1].1 else { return }
+    let siblings = r.tree.nodes[parent].children.len()
+    if siblings > 0 {
+        let last = r.tree.nodes[parent].children[siblings - 1]
+        if r.tree.nodes[last].name.is_empty() {
+            r.tree.nodes[last].text.push(text)
+            return
+        }
+    }
+    r.counted()?
+    r.tree.nodes[parent].children.push(r.tree.nodes.len())
+    r.tree.nodes.push(Node { name: "", parent, text })
+}
+
+/// Applies the style sheets.
+fn TreeReader.finish(move r: TreeReader) -> Tree {
+    let TreeReader { tree, sheets, .. } = move r
+    let sheet = Sheet { by_key: std.BTreeMap.new<str, Vec<u64>>() }
+    for text in sheets { sheet.add(text) }
+    sheet.finish()
+    let left = MAX_MATCHES
+    let styled: Vec<(u64, Vec<Attr>)> = []
+    for at in 0..tree.nodes.len() {
+        if tree.nodes[at].name.is_empty() { continue }
+        let id = if tree.get(at, "id") is .Some(id) { id.to_owned() } else { "" }
+        if !id.is_empty() {
+            tree.by_id.insert(id.clone(), at)
+            if !tree.first_by_id.contains(id) { tree.first_by_id.insert(id, at) }
+        }
+        let attrs: Vec<Attr> = []
+        for a in tree.nodes[at].attrs {
+            match a.name {
+                "style" | "class" | "mix-blend-mode" | "isolation" | "font-kerning" => {}
+                "image-rendering" => match a.value { "smooth" | "high-quality" | "crisp-edges" | "pixelated" => {}, _ => attrs.push(a.clone()) }
+                _ => attrs.push(a.clone())
+            }
+        }
+        for i in sheet.found(tree, at, mut left) { for d in sheet.blocks[sheet.rules[i].block] { declare(mut attrs, d) } }
+        let style: Vec<Declaration> = if tree.get(at, "style") is .Some(style) { style_of(style.to_owned()) } else { [] }
+        for d in style { declare(mut attrs, d) }
+        styled.push((at, move attrs))
+    }
+    for (at, attrs) in move styled { tree.nodes[at].attrs = move attrs }
+    tree
+}
+
+fn declare(mut attrs: Vec<Attr>, d: Declaration) {
+    match d.name {
+        "marker" => for name in ["marker-start", "marker-mid", "marker-end"] { put(mut attrs, name, d.value, d.important) }
+        "font" => declare_font(mut attrs, d)
+        _ => if is_in(PROPERTIES, d.name) { put(mut attrs, d.name, d.value, d.important) }
+    }
+}
+
+fn put(mut attrs: Vec<Attr>, name: str, value: str, important: bool) {
+    for a in mut attrs {
+        if a.name == name {
+            if !a.important {
+                a.value = value.clone()
+                a.important = important
+            }
+            return
+        }
+    }
+    attrs.push(Attr { name: name.clone(), value: value.clone(), important })
+}
+
+const SIZE_NAMES: [str; 9] = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "larger", "smaller"]
+
+/// `italic bold 12px/1.5 Arial, sans-serif`
+fn declare_font(mut attrs: Vec<Attr>, d: Declaration) {
+    let s = Scan { s: d.value }
+    let (style, variant, weight, stretch) = ("normal", "normal", "normal", "normal")
+    loop {
+        s.spaces()
+        if s.is_done() { return }
+        let start = s.at
+        while !s.is_done() && !is_space(s.now()) { s.at += 1 }
+        let word = s.s[start..s.at].clone()
+        match word {
+            "normal" => {}
+            "italic" | "oblique" => { style = move word }
+            "small-caps" => { variant = move word }
+            "bold" | "bolder" | "lighter" | "100" | "200" | "300" | "400" | "500" | "600" | "700" | "800" | "900" => { weight = move word }
+            _ => {
+                if word.ends_with("condensed") || word.ends_with("expanded") {
+                    stretch = move word
+                    continue
+                }
+                let size = word.clone()
+                if find_in(word, "/") is .Some(at) { size = word[0..at].clone() }
+                if length_of(size).is_none() && !is_in(SIZE_NAMES, size) { return }
+                s.spaces()
+                // Spaces may be around the height of a line.
+                if s.take('/') {
+                    s.spaces()
+                    while !s.is_done() && !is_space(s.now()) { s.at += 1 }
+                }
+                let family = s.s[s.at..s.s.len()].trim()
+                if family.is_empty() { return }
+                for (name, value) in [
+                    ("font-style", style), ("font-variant", variant), ("font-weight", weight), ("font-stretch", stretch), ("font-kerning", "auto"),
+                    ("font-size", size), ("font-family", family),
+                ] { put(mut attrs, name, value, d.important) }
+                return
+            }
+        }
+    }
+}
+
+/// The rules for an element, from the weakest to the strongest.
+fn Sheet.found(sheet: Sheet, tree: Tree, node: u64, mut left: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if sheet.rules.is_empty() { return out }
+    let keys: Vec<str> = ["*", tree.nodes[node].name.clone()]
+    if tree.get(node, "id") is .Some(id) { keys.push("#$id") }
+    if tree.get(node, "class") is .Some(class) {
+        let class = class.to_owned()
+        for c in class.split(" ") {
+            let key = ".$c"
+            if !c.is_empty() && !keys.contains(key) && keys.len() < 100 { keys.push(key) }
+        }
+    }
+    for key in keys {
+        let .Some(all) = sheet.by_key.get_view(key) else { continue }
+        for i in all.view_of() {
+            if left == 0 { break }
+            left -= 1
+            if tree.fits(node, sheet.rules[i].steps, mut left) { out.push(i) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Whether the last of `steps` fits the element, and the others fit those around it.
+fn Tree.fits(t: Tree, node: u64, steps: [SelectorStep], mut left: u64) -> bool {
+    let n = steps.len
+    if n == 0 { return true }
+    if !t.fits_step(node, steps[n - 1]) { return false }
+    if n == 1 { return true }
+    let more = steps[0..n - 1]
+    match more[n - 2].joined {
+        .Child => node != 0 && t.fits(t.nodes[node].parent, more, mut left)
+        .Next => if t.nodes[node].before is .Some(before) { t.fits(before, more, mut left) } else { false }
+        _ => {
+            let at = node
+            while at != 0 {
+                at = t.nodes[at].parent
+                if left == 0 { return false }
+                left -= 1
+                if t.fits(at, more, mut left) { return true }
+            }
+            false
+        }
+    }
+}
+
+fn Tree.fits_step(t: Tree, node: u64, step: SelectorStep) -> bool {
+    if !step.name.is_empty() && step.name != t.nodes[node].name { return false }
+    for wanted in step.tests {
+        let good = match wanted {
+            .Has(name) => t.has(node, name)
+            .Is { name, value } => if t.get(node, name) is .Some(v) { v == value } else { false }
+            .Word { name, value } => if t.get(node, name) is .Some(v) { has_word(v, value) } else { false }
+            .Language { name, value } => if t.get(node, name) is .Some(v) { v == value || v.starts_with("$value-") } else { false }
+            .FirstChild => t.nodes[node].is_first
+            .Never => false
+        }
+        if !good { return false }
+    }
+    true
+}
+
+fn has_word(text: str, word: str) -> bool {
+    for w in text.split(" ") { if w == word { return true } }
+    false
+}

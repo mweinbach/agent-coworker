@@ -1,0 +1,276 @@
+/// The records of an EMF.
+namespace drawing_pictures
+
+fn per_mm(pixels: f64, mm: f64) -> f64 { if pixels > 0.0 && mm > 0.0 { pixels / mm } else { 96.0 / 25.4 } }
+
+fn start_emf(bytes: [u8]) -> Option<Start> {
+    let (bounds, frame) = (le_sides(bytes, 8)?, le_sides(bytes, 24)?)
+    let (device, size) = (le_pair(bytes, 72)?, le_pair(bytes, 80)?)
+    let unit = drawing.Point.at(per_mm(device.x, size.x), per_mm(device.y, size.y))
+    // The frame is in hundredths of a millimeter.
+    let s = Sides { l: frame.l / 100.0 * unit.x, t: frame.t / 100.0 * unit.y, r: frame.r / 100.0 * unit.x, b: frame.b / 100.0 * unit.y }
+    if s.r - s.l < 1.0 || s.b - s.t < 1.0 { s = Sides { l: bounds.l, t: bounds.t, r: bounds.r + 1.0, b: bounds.b + 1.0 } }
+    let (across, down) = (s.r - s.l, s.b - s.t)
+    if across < 1.0 || down < 1.0 { return .None }
+    let (width, height) = limited(across / unit.x / 25.4 * 72.0, down / unit.y / 25.4 * 72.0)
+    let to_page = drawing.Transform { sx: width / across, sy: height / down, tx: 0.0 - s.l * width / across, ty: 0.0 - s.t * height / down }
+    .Some(Start { player: Player { to_page, per_mm: unit }, width, height, at: 0 })
+}
+
+fn play_emf(mut p: Player, bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
+    let at: u64 = 0
+    for _ in 0..MAX_RECORDS {
+        let (kind, size) = (le_u32(bytes, at) ?? 14, le_u32(bytes, at + 4) ?? 0)
+        if size < 8 || kind == 14 { return }
+        let .Some(record) = part(bytes, at, size) else { return }
+        // A record that makes no sense is skipped, as Windows does.
+        let _ = if kind == 83 || kind == 84 { p.emf_text(kind, record, mut fonts, mut pictures) } else { p.emf_record(kind, record, mut pictures) }
+        at += size
+    }
+}
+
+fn Player.emf_record(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    match kind {
+        2 | 3 | 4 | 5 | 6 => p.emf_shape(kind, le_points(r, 28, le_u32(r, 24)?, .Long)?, mut pictures)
+        85 | 86 | 87 | 88 | 89 => p.emf_shape(kind - 83, le_points(r, 28, le_u32(r, 24)?, .Short)?, mut pictures)
+        7 | 8 | 90 | 91 => {
+            let groups = le_u32(r, 24)?
+            let points = le_points(r, 32 + groups * 4, le_u32(r, 28)?, if kind >= 90 { .Short } else { .Long })?
+            let counts: Vec<u64> = []
+            for i in 0..groups { counts.push(le_u32(r, 32 + i * 4)?) }
+            p.polygons(points, counts, kind == 8 || kind == 91, mut pictures)
+        }
+        9 => p.state.window_size = le_pair(r, 8)?
+        10 => p.state.window = le_pair(r, 8)?
+        11 => p.state.viewport_size = le_pair(r, 8)?
+        12 => p.state.viewport = le_pair(r, 8)?
+        17 => p.state.mode = le_u32(r, 8)?
+        18 => p.state.opaque = le_u32(r, 8)? == 2
+        19 => p.state.even_odd = le_u32(r, 8)? != 2
+        22 => p.state.align = le_u32(r, 8)?
+        24 => p.state.text_color = le_color(r, 8)?
+        25 => p.state.back_color = le_color(r, 8)?
+        27 => p.state.position = le_pair(r, 8)?
+        30 => p.clip_box(le_sides(r, 8)?, mut pictures)
+        31 | 32 => {
+            let (x, y) = (le_pair(r, 8)?, le_pair(r, 16)?)
+            if x.y == 0.0 || y.y == 0.0 { return .None }
+            let size = if kind == 31 { p.state.viewport_size } else { p.state.window_size }
+            let changed = drawing.Point.at(size.x * (x.x / x.y), size.y * (y.x / y.y))
+            if kind == 31 { p.state.viewport_size = changed } else { p.state.window_size = changed }
+        }
+        33 => p.save()
+        34 => p.restore(le_i32(r, 8)?, mut pictures)
+        35 => p.state.world = le_transform(r, 8)?
+        36 => {
+            let change = le_transform(r, 8)?
+            p.state.world = match le_u32(r, 32)? {
+                1 => drawing.Transform {}
+                2 => change.then(p.state.world)
+                3 => p.state.world.then(change)
+                _ => change
+            }
+        }
+        37 => p.select(le_u32(r, 8)?)
+        38 => p.insert(le_u32(r, 8)?, .Pen(Pen.new(le_color(r, 24)?, le_u32(r, 12)?, le_i32(r, 16)?)))
+        39 => p.insert(le_u32(r, 8)?, .Brush(Brush.new(le_u32(r, 12)?, le_color(r, 16)?, le_u32(r, 20)?)))
+        40 => p.remove(le_u32(r, 8)?)
+        42 => p.ellipse(le_sides(r, 8)?, mut pictures)
+        43 => p.rectangle(le_sides(r, 8)?, mut pictures)
+        44 => p.round_rectangle(le_sides(r, 8)?, le_pair(r, 24)?, mut pictures)
+        45 | 46 | 47 => {
+            let shape: ArcShape = match kind { 45 => .Open, 46 => .Chord, _ => .Pie }
+            p.arc(le_sides(r, 8)?, ArcEnds { from: le_pair(r, 24)?, to: le_pair(r, 32)? }, shape, mut pictures)
+        }
+        54 => p.extend([le_pair(r, 8)?], false, mut pictures)
+        59 => p.recording = .Some(Draft {})
+        60 => {
+            let made = std.mem.take(mut p.recording)
+            p.finished = if move made is .Some(d) { (move d).finished(drawing.Transform {}) } else { .None }
+        }
+        61 => {
+            let made = std.mem.take(mut p.recording)
+            if move made is .Some(d) {
+                d.close()
+                p.recording = .Some(d)
+            }
+        }
+        62 | 63 | 64 => {
+            let made = std.mem.take(mut p.finished)
+            if move made is .Some(path) { p.paint(move path, Parts { fill: kind != 64, line: kind != 62 }, mut pictures) }
+        }
+        67 => {
+            let path = std.mem.take(mut p.finished)
+            p.clip(move path, if le_u32(r, 8)? == 5 { .Replace } else { .Add }, mut pictures)
+        }
+        68 => {
+            p.recording = .None
+            p.finished = .None
+        }
+        75 => {
+            let (length, mode) = (le_u32(r, 8)?, le_u32(r, 12)?)
+            let path = Draft {}
+            if length >= 32 {
+                // The boxes are in pixels of the device.
+                for i in 0..std.num.min(le_u32(r, 24)?, 10_000) {
+                    let s = le_sides(r, 48 + i * 16)?
+                    if s.l <= s.r && s.t <= s.b { if s.sorted() is .Some(box) { path.add_box(box) } }
+                }
+            }
+            if mode == 1 || mode == 5 { p.clip((move path).finished(p.to_page), if mode == 5 { .Replace } else { .Add }, mut pictures) }
+        }
+        76 | 77 | 78 | 114 => p.emf_blit(kind, r, mut pictures)?
+        81 => {
+            let picture = p.read_bitmap(part(r, le_u32(r, 48)?, le_u32(r, 52)?)?, part(r, le_u32(r, 56)?, le_u32(r, 60)?)?, .Ignored)?
+            let to = drawing.Rect.new(le_i32(r, 24)?, le_i32(r, 28)?, le_i32(r, 72)?, le_i32(r, 76)?)
+            let (w, h) = (le_i32(r, 40)?, le_i32(r, 44)?)
+            // Rows are counted from the bottom.
+            let crop = source_area(picture, drawing.Rect.new(le_i32(r, 32)?, picture.height.to_f64() - le_i32(r, 36)? - h, w, h))
+            p.picture(move picture, crop, to, le_u32(r, 68)?, mut pictures)
+        }
+        82 => p.insert(le_u32(r, 8)?, .Font(LogFont.read(rest(r, 12)?, .Long)?))
+        93 | 94 => {
+            let picture = p.read_bitmap(part(r, le_u32(r, 16)?, le_u32(r, 20)?)?, part(r, le_u32(r, 24)?, le_u32(r, 28)?)?, .Ignored)?
+            p.insert(le_u32(r, 8)?, .Brush(picture_brush(move picture, mut pictures)))
+        }
+        95 => {
+            let style = le_u32(r, 28)?
+            let pen = Pen.new(le_color(r, 40)?, style, le_i32(r, 32)?)
+            if le_u32(r, 36)? == 1 { pen.color = .None }
+            if style & 0xf == 7 {
+                let width = std.f64.max(pen.width, 1.0)
+                pen.dash = []
+                for i in 0..std.num.min(le_u32(r, 48)?, 16) { pen.dash.push(le_i32(r, 52 + i * 4)? / width) }
+            }
+            p.insert(le_u32(r, 8)?, .Pen(pen))
+        }
+        118 => p.emf_gradient(r, mut pictures)?
+        _ => {}
+    }
+    .Some(())
+}
+
+fn picture_brush(move picture: drawing.Picture, mut pictures: drawing.Pictures) -> Brush {
+    let (w, h) = (picture.width.to_f64(), picture.height.to_f64())
+    .Picture(BrushPicture { id: pictures.add(drawing.StoredPicture { picture }), w, h })
+}
+
+/// Curves, a polygon, a line, and curves and a line from the current point.
+fn Player.emf_shape(mut p: Player, kind: u64, points: [drawing.Point], mut pictures: drawing.Pictures) {
+    match kind {
+        2 => {
+            if points.len == 0 { return }
+            let before = p.state.position
+            p.state.position = points[0]
+            p.extend(points[1..points.len], true, mut pictures)
+            p.state.position = before
+        }
+        3 | 4 => p.polygons(points, [points.len], kind == 3, mut pictures)
+        _ => p.extend(points, kind == 5, mut pictures)
+    }
+}
+
+/// `BitBlt`, `StretchBlt`, `MaskBlt` and `AlphaBlend`.
+fn Player.emf_blit(mut p: Player, kind: u64, r: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    let to = drawing.Rect.new(le_i32(r, 24)?, le_i32(r, 28)?, le_i32(r, 32)?, le_i32(r, 36)?)
+    let how = le_u32(r, 40)?
+    let (at, length) = (le_u32(r, 84)?, le_u32(r, 88)?)
+    let (pixels_at, pixels_length) = (le_u32(r, 92)?, le_u32(r, 96)?)
+    if length == 0 {
+        p.fill_box(to, how, mut pictures)
+        return .Some(())
+    }
+    let (header, pixels) = (part(r, at, length)?, part(r, pixels_at, pixels_length)?)
+    let from = drawing.Rect.new(le_i32(r, 44)?, le_i32(r, 48)?, to.w, to.h)
+    if kind == 77 || kind == 114 {
+        from.w = le_i32(r, 100)?
+        from.h = le_i32(r, 104)?
+    }
+    if kind != 114 {
+        let picture = p.read_bitmap(header, pixels, .Ignored)?
+        let crop = source_area(picture, from)
+        p.picture(move picture, crop, to, how, mut pictures)
+        return .Some(())
+    }
+    // The third byte is the opacity, and the fourth says whether the pixels have an alpha of their own.
+    let picture = p.read_bitmap(header, pixels, if how >> 24 == 1 { .Used } else { .Ignored })?
+    let opacity = (how >> 16) & 0xff
+    for i in 0..picture.rgba.len() / 4 { picture.rgba[i * 4 + 3] = (picture.rgba[i * 4 + 3].to_u64() * opacity / 255).to_u8() }
+    let crop = source_area(picture, from)
+    p.picture(move picture, crop, to, 0, mut pictures)
+    .Some(())
+}
+
+@derive(Copy)
+struct Vertex { at: drawing.Point, color: drawing.Color }
+
+/// `GradientFill`: boxes, and triangles in their mean color.
+fn Player.emf_gradient(mut p: Player, r: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    let (vertices, shapes, mode) = (le_u32(r, 24)?, le_u32(r, 28)?, le_u32(r, 32)?)
+    let list = 36 + vertices * 16
+    let t = p.transform()
+    for i in 0..std.num.min(shapes, MAX_STEPS) {
+        let path = Draft {}
+        let fill: drawing.Fill = if mode == 2 {
+            let at = list + i * 12
+            let (a, b, c) = (vertex(r, vertices, le_u32(r, at)?)?, vertex(r, vertices, le_u32(r, at + 4)?)?, vertex(r, vertices, le_u32(r, at + 8)?)?)
+            path.move_to(a.at)
+            path.line_to(b.at)
+            path.line_to(c.at)
+            .Solid(drawing.Color.rgb(mean(a.color.r, b.color.r, c.color.r), mean(a.color.g, b.color.g, c.color.g), mean(a.color.b, b.color.b, c.color.b)))
+        } else {
+            let (a, b) = (vertex(r, vertices, le_u32(r, list + i * 8)?)?, vertex(r, vertices, le_u32(r, list + i * 8 + 4)?)?)
+            let end = if mode == 0 { drawing.Point.at(b.at.x, a.at.y) } else { drawing.Point.at(a.at.x, b.at.y) }
+            path.move_to(a.at)
+            path.line_to(drawing.Point.at(b.at.x, a.at.y))
+            path.line_to(b.at)
+            path.line_to(drawing.Point.at(a.at.x, b.at.y))
+            let stops = [drawing.GradientStop { offset: 0.0, color: a.color }, drawing.GradientStop { offset: 1.0, color: b.color }]
+            .Linear { from: t.apply(a.at), to: t.apply(end), stops: stops.to_vec() }
+        }
+        path.close()
+        let made = (move path).finished(t)
+        if move made is .Some(path) { p.push(mut pictures, .Path(drawing.PathOp { path, fill: .Some(fill) })) }
+    }
+    .Some(())
+}
+
+fn vertex(r: [u8], vertices: u64, i: u64) -> Option<Vertex> {
+    if i >= vertices { return .None }
+    let four = part(r, 36 + i * 16, 16)?
+    // Colors have 16 bits.
+    .Some(Vertex { at: le_pair(four, 0)?, color: drawing.Color.rgb(four[9], four[11], four[13]) })
+}
+
+fn mean(a: u8, b: u8, c: u8) -> u8 { ((a.to_u64() + b.to_u64() + c.to_u64()) / 3).to_u8() }
+
+fn Player.emf_text(mut p: Player, kind: u64, r: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<()> needs { drawing_fonts.FontFiles } {
+    let at = le_pair(r, 36)?
+    let count = std.num.min(le_u32(r, 44)?, MAX_TEXT)
+    let options = le_u32(r, 52)?
+    let offset = le_u32(r, 48)?
+    // The numbers of glyphs only make sense in the font that the file was made with.
+    if options & 0x10 != 0 { return .None }
+    if options & 2 != 0 { p.fill_back(le_sides(r, 56)?, mut pictures) }
+    let text = if kind == 84 {
+        let bytes = part(r, offset, count * 2)?
+        let units: Vec<u32> = Vec.with_capacity(count)
+        for i in 0..count { units.push(std.bytes.load_u16_le(bytes, i * 2).to_u32()) }
+        text_of_units(units)
+    } else {
+        windows_text(part(r, offset, count)?)
+    }
+    let widths = le_u32(r, 72)?
+    let advance: f64 = 0.0
+    if widths != 0 {
+        for i in 0..count {
+            let .Some(w) = le_i32(r, widths + i * 4) else {
+                advance = 0.0
+                break
+            }
+            advance += w
+        }
+    }
+    p.text(text, at, if advance > 0.0 { .Some(advance) } else { .None }, mut fonts, mut pictures)
+    .Some(())
+}

@@ -1,0 +1,776 @@
+/// Pictures of the old Mac OS (PICT), which presentations from a Mac can hold. Their commands are played into drawing steps.
+namespace drawing_pictures
+
+const MAX_COMMANDS: u64 = 200_000
+/// Files on disk start with this much room for the program that made them.
+const FILE_HEADER: u64 = 512
+
+@derive(Copy)
+struct PictStart {
+    at: u64
+    /// Commands have two bytes.
+    wide: bool
+}
+
+fn is_pict(bytes: [u8]) -> bool { pict_start(bytes).is_some() }
+
+fn pict_start(bytes: [u8]) -> Option<PictStart> {
+    for at in [0u64, FILE_HEADER] {
+        let .Some(head) = part(bytes, at, 14) else { continue }
+        let (top, left) = (std.bytes.load_i16_be(head, 2), std.bytes.load_i16_be(head, 4))
+        if top >= std.bytes.load_i16_be(head, 6) || left >= std.bytes.load_i16_be(head, 8) { continue }
+        if head[10] == 0 && head[11] == 0x11 && head[12] == 2 && head[13] == 0xff { return .Some(PictStart { at, wide: true }) }
+        // Too few bytes to tell this apart from anything else, but for the mark at the end.
+        if head[10] == 0x11 && head[11] == 1 && has_end_mark(bytes) { return .Some(PictStart { at, wide: false }) }
+    }
+    .None
+}
+
+fn has_end_mark(bytes: [u8]) -> bool {
+    for b in bytes { if b == 0xff { return true } }
+    false
+}
+
+fn be_u16(mut r: std.bytes.Reader) -> Option<u64> { .Some(r.u16_be()?.to_u64()) }
+
+fn be_i16(mut r: std.bytes.Reader) -> Option<f64> { .Some(r.i16_be()?.to_f64()) }
+
+fn be_i8(mut r: std.bytes.Reader) -> Option<f64> { .Some(r.i8()?.to_f64()) }
+
+/// A number with 16 bits after the point.
+fn be_fixed(mut r: std.bytes.Reader) -> Option<f64> { .Some(r.i32_be()?.to_f64() / 65_536.0) }
+
+/// A point is stored with its vertical part first.
+fn be_point(mut r: std.bytes.Reader) -> Option<drawing.Point> {
+    let y = be_i16(mut r)?
+    .Some(drawing.Point.at(be_i16(mut r)?, y))
+}
+
+fn be_sides(mut r: std.bytes.Reader) -> Option<Sides> {
+    let first = be_point(mut r)?
+    let second = be_point(mut r)?
+    .Some(Sides { l: first.x, t: first.y, r: second.x, b: second.y })
+}
+
+/// The upper half of each part with 16 bits.
+fn be_color(mut r: std.bytes.Reader) -> Option<drawing.Color> {
+    let six = r.take(6)?
+    .Some(drawing.Color.rgb(six[0], six[2], six[4]))
+}
+
+/// Data that starts with its own size.
+fn be_sized(mut r: std.bytes.Reader) -> Option<[u8]> {
+    let size = be_u16(mut r)?
+    if size < 2 { return .None }
+    r.take(size - 2)
+}
+
+/// Nothing when a side is on the wrong side of the other.
+fn Sides.box(s: Sides) -> Option<drawing.Rect> { if s.l <= s.r && s.t <= s.b { s.sorted() } else { .None } }
+
+/// What a command does with a shape. Each shape has these five commands in this order.
+@derive(Copy, Eq)
+enum Verb { Frame, Paint, Erase, Invert, Fill }
+
+fn Verb.of(command: u64) -> Option<Verb> {
+    match command & 7 {
+        0 => .Some(.Frame)
+        1 => .Some(.Paint)
+        2 => .Some(.Erase)
+        3 => .Some(.Invert)
+        4 => .Some(.Fill)
+        _ => .None
+    }
+}
+
+/// Eight rows of eight dots by how many of them are dark, or a color that stands for something finer.
+@derive(Copy)
+enum Dots {
+    Dark(u64)
+    Mean(drawing.Color)
+}
+
+fn dots_of(rows: [u8]) -> Dots {
+    let n: u64 = 0
+    for row in rows { for bit in 0..8 { n += ((row.to_u64() >> bit) & 1) } }
+    .Dark(n)
+}
+
+const NO_SIDES: Sides = Sides { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }
+
+/// The shape of each kind that was drawn last. Some commands draw it again.
+struct Shapes {
+    rectangle: Sides = NO_SIDES
+    rounded: Sides = NO_SIDES
+    oval: Sides = NO_SIDES
+    arc: Sides = NO_SIDES
+    polygon: Vec<drawing.Point> = []
+    area: Vec<Sides> = []
+}
+
+struct MacPlayer {
+    to_page: drawing.Transform
+    ops: Vec<drawing.Op> = []
+    /// The steps since the clip last changed.
+    pending: Vec<drawing.Op> = []
+    clip: Option<drawing.Path> = .None
+    /// Corners of polygons, and of the boxes that regions are made of.
+    points: u64 = 0
+    /// How many pixels the pictures inside may still have.
+    pixels: u64 = MAX_FILE_PIXELS
+    front: drawing.Color = drawing.BLACK
+    back: drawing.Color = drawing.WHITE
+    pen: drawing.Point = drawing.Point { x: 1.0, y: 1.0 }
+    pen_dots: Dots = .Dark(64)
+    fill_dots: Dots = .Dark(64)
+    back_dots: Dots = .Dark(0)
+    pen_at: drawing.Point = drawing.Point {}
+    corner: drawing.Point = drawing.Point {}
+    fonts: std.BTreeMap<u64, str> = std.BTreeMap.new<u64, str>()
+    font: u64 = 21
+    face: u64 = 0
+    size: f64 = 12.0
+    text_at: drawing.Point = drawing.Point {}
+    last: Shapes = Shapes {}
+}
+
+fn MacPlayer.flush(mut p: MacPlayer) {
+    let ops = std.mem.take(mut p.pending)
+    let clip = std.mem.take(mut p.clip)
+    if ops.is_empty() { return }
+    if clip.is_none() { p.ops.append_move(move ops) } else { p.ops.push(.Group(drawing.GroupOp { clip, ops })) }
+}
+
+fn MacPlayer.push(mut p: MacPlayer, move op: drawing.Op) { if p.ops.len() + p.pending.len() < MAX_STEPS { p.pending.push(move op) } }
+
+/// The color that dots have from far enough away.
+fn MacPlayer.mixed(p: MacPlayer, dots: Dots) -> drawing.Color {
+    match dots {
+        .Mean(color) => color
+        .Dark(n) => drawing.Color.rgb(mixed_part(p.front.r, p.back.r, n), mixed_part(p.front.g, p.back.g, n), mixed_part(p.front.b, p.back.b, n))
+    }
+}
+
+fn mixed_part(a: u8, b: u8, dark: u64) -> u8 { ((a.to_u64() * dark + b.to_u64() * (64 - dark) + 32) / 64).to_u8() }
+
+fn MacPlayer.stroke(p: MacPlayer) -> Option<drawing.Stroke> {
+    let width = (p.pen.x + p.pen.y) / 2.0
+    if width <= 0.0 { return .None }
+    .Some(drawing.Stroke { color: p.mixed(p.pen_dots), width: std.f64.max(width * scales(p.to_page).x, 0.25), cap: .Square, join: .Miter })
+}
+
+fn MacPlayer.draw(mut p: MacPlayer, verb: Verb, move draft: Draft) {
+    // Only screens with two colors can invert well.
+    if verb == .Invert { return }
+    let made = (move draft).finished(p.to_page)
+    let .Some(path) = move made else { return }
+    let fill: Option<drawing.Fill> = match verb {
+        .Paint => .Some(.Solid(p.mixed(p.pen_dots)))
+        .Erase => .Some(.Solid(p.mixed(p.back_dots)))
+        .Fill => .Some(.Solid(p.mixed(p.fill_dots)))
+        _ => .None
+    }
+    let stroke: Option<drawing.Stroke> = if verb == .Frame { p.stroke() } else { .None }
+    if fill.is_some() || stroke.is_some() { p.push(.Path(drawing.PathOp { path, fill, even_odd: true, stroke })) }
+}
+
+/// The pen draws a frame inside of its box.
+fn MacPlayer.framed(p: MacPlayer, verb: Verb, s: Sides) -> Sides {
+    if verb != .Frame { return s }
+    let (x, y) = (p.pen.x / 2.0, p.pen.y / 2.0)
+    Sides { l: s.l + x, t: s.t + y, r: s.r - x, b: s.b - y }
+}
+
+fn MacPlayer.box_shape(mut p: MacPlayer, kind: u64, verb: Verb, s: Sides) {
+    let .Some(box) = p.framed(verb, s).box() else { return }
+    let d = Draft {}
+    match kind {
+        3 => d.add_box(box)
+        4 => {
+            if box.w <= 0.0 || box.h <= 0.0 { return }
+            d.add_round_box(box, std.f64.abs(p.corner.x) / 2.0, std.f64.abs(p.corner.y) / 2.0)
+        }
+        _ => d.add_ellipse(box)
+    }
+    p.draw(verb, move d)
+}
+
+/// Part of an oval. The angles are degrees, clockwise from the top.
+fn MacPlayer.arc(mut p: MacPlayer, verb: Verb, s: Sides, from: f64, sweep: f64) {
+    let .Some(box) = p.framed(verb, s).box() else { return }
+    let (rx, ry) = (box.w / 2.0, box.h / 2.0)
+    let (x, y) = (box.x + rx, box.y + ry)
+    if rx <= 0.0 || ry <= 0.0 { return }
+    let start = from * std.f64.PI / 180.0
+    let step = std.f64.clamp(sweep, -360.0, 360.0) * std.f64.PI / 180.0 / 8.0
+    let reach = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let d = Draft {}
+    let first = drawing.Point.at(x + rx * std.f64.sin(start), y - ry * std.f64.cos(start))
+    if verb == .Frame {
+        d.move_to(first)
+    } else {
+        d.move_to(drawing.Point.at(x, y))
+        d.line_to(first)
+    }
+    for i in 0..8 {
+        let angle = start + step * i.to_f64()
+        let (sin_a, cos_a) = std.f64.sin_cos(angle)
+        let (sin_b, cos_b) = std.f64.sin_cos(angle + step)
+        d.cubic_to(
+            drawing.Point.at(x + rx * (sin_a + cos_a * reach), y - ry * (cos_a - sin_a * reach)),
+            drawing.Point.at(x + rx * (sin_b - cos_b * reach), y - ry * (cos_b + sin_b * reach)),
+            drawing.Point.at(x + rx * sin_b, y - ry * cos_b),
+        )
+    }
+    if verb != .Frame { d.close() }
+    p.draw(verb, move d)
+}
+
+fn MacPlayer.polygon(mut p: MacPlayer, verb: Verb) {
+    let d = Draft {}
+    // The pen hangs to the right of the corners and below them.
+    let (x, y): (f64, f64) = if verb == .Frame { (p.pen.x / 2.0, p.pen.y / 2.0) } else { (0.0, 0.0) }
+    for i in 0..p.last.polygon.len() {
+        let at = drawing.Point.at(p.last.polygon[i].x + x, p.last.polygon[i].y + y)
+        if i == 0 { d.move_to(at) } else { d.line_to(at) }
+    }
+    if verb != .Frame { d.close() }
+    p.points += p.last.polygon.len()
+    p.draw(verb, move d)
+}
+
+fn MacPlayer.paint_area(mut p: MacPlayer, verb: Verb) {
+    // The outline of a region is rare, and its boxes would show lines inside.
+    if verb == .Frame { return }
+    p.points += p.last.area.len() * 4
+    let d = boxes(p.last.area)
+    p.draw(verb, move d)
+}
+
+fn boxes(list: [Sides]) -> Draft {
+    let d = Draft {}
+    for s in list { if s.box() is .Some(box) { d.add_box(box) } }
+    d
+}
+
+fn MacPlayer.line(mut p: MacPlayer, to: drawing.Point) {
+    let (x, y) = (p.pen.x / 2.0, p.pen.y / 2.0)
+    let d = Draft {}
+    d.move_to(drawing.Point.at(p.pen_at.x + x, p.pen_at.y + y))
+    d.line_to(drawing.Point.at(to.x + x, to.y + y))
+    p.pen_at = to
+    p.draw(.Frame, move d)
+}
+
+fn MacPlayer.set_clip(mut p: MacPlayer, area: [Sides]) {
+    p.flush()
+    // Pictures that show everything say so with the largest box there is.
+    if area.len == 1 && area[0].r - area[0].l > 32_000.0 && area[0].b - area[0].t > 32_000.0 { return }
+    let clip = boxes(area).finished(p.to_page)
+    // Nothing on the page is inside of an empty clip.
+    p.clip = if clip.is_some() { clip } else { drawing.Rect.new(-2.0, -2.0, 1.0, 1.0).to_path() }
+}
+
+fn MacPlayer.family(p: MacPlayer) -> str {
+    if p.fonts.get_cloned(p.font) is .Some(name) { return name }
+    match p.font {
+        0 => "Chicago"
+        2 => "New York"
+        4 => "Monaco"
+        20 => "Times"
+        22 => "Courier"
+        23 => "Symbol"
+        _ => "Helvetica"
+    }
+}
+
+fn MacPlayer.text(mut p: MacPlayer, bytes: [u8], mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    let family = p.family()
+    let of_symbols = drawing_raster.is_symbol_family(family)
+    let text = ""
+    for b in bytes {
+        if b < 0x20 { continue }
+        let own: Option<u32> = if of_symbols { drawing_raster.symbol_to_unicode(family, b.to_u32()) } else { .None }
+        std.text.push_scalar(mut text, own ?? mac_char(b))
+    }
+    let size = (if p.size > 0.0 { p.size } else { 12.0 }) * scales(p.to_page).y
+    if text.trim_view().is_empty() || !(size >= 0.1 && size <= MAX_SIDE) { return }
+    let emphasis = drawing_fonts.Emphasis { bold: p.face & 1 != 0, italic: p.face & 2 != 0 }
+    let style = drawing_text.TextStyle { family, size, emphasis, underline: p.face & 4 != 0, color: p.front }
+    let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text, style }], drawing_text.ParagraphOptions {})
+    if layout.lines.is_empty() { return }
+    let place = p.to_page.apply(p.text_at)
+    let ops: Vec<drawing.Op> = []
+    layout.draw(drawing.Point.at(place.x, place.y - layout.lines[0].baseline), mut ops)
+    for op in move ops { p.push(move op) }
+}
+
+/// Draws the part `from` of a picture into the box `to`.
+fn MacPlayer.picture(mut p: MacPlayer, move picture: drawing.Picture, from: Sides, to: Sides, mut pictures: drawing.Pictures) {
+    let crop = source_area(picture, drawing.Rect.new(from.l, from.t, from.r - from.l, from.b - from.t))
+    let place = drawing.Transform { sx: to.r - to.l, sy: to.b - to.t, tx: to.l, ty: to.t }.then(p.to_page)
+    p.push(placed_picture(move picture, place, crop, mut pictures))
+}
+
+/// What ends a row of a region, and the region.
+const LAST: f64 = 32_767.0
+
+/// A region as boxes. Each of its rows lists where it starts and stops, as changes to the row above.
+fn MacPlayer.read_region(mut p: MacPlayer, mut r: std.bytes.Reader) -> Option<Vec<Sides>> {
+    let data = std.bytes.Reader.new(be_sized(mut r)?)
+    let whole = be_sides(mut data)?
+    if data.is_empty() { return .Some([whole]) }
+    let out: Vec<Sides> = []
+    let edges: Vec<f64> = []
+    let top = be_i16(mut data)?
+    while top != LAST {
+        let changes: Vec<f64> = []
+        loop {
+            let x = be_i16(mut data)?
+            if x == LAST { break }
+            changes.push(x)
+        }
+        edges = toggled(edges, move changes)
+        let bottom = be_i16(mut data)?
+        p.points += edges.len() * 2
+        if p.points > MAX_POINTS { return .None }
+        for i in 0..edges.len() / 2 { out.push(Sides { l: edges[i * 2], t: top, r: edges[i * 2 + 1], b: bottom }) }
+        top = bottom
+    }
+    .Some(out)
+}
+
+/// The numbers that are an odd number of times in both lists, in order. `edges` is in order already.
+fn toggled(edges: [f64], move changes: Vec<f64>) -> Vec<f64> {
+    changes.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let out: Vec<f64> = []
+    let (i, k): (u64, u64) = (0, 0)
+    while i < edges.len || k < changes.len() {
+        let from_edges = k >= changes.len() || (i < edges.len && edges[i] <= changes[k])
+        let x = if from_edges { edges[i] } else { changes[k] }
+        if from_edges { i += 1 } else { k += 1 }
+        let n = out.len()
+        if n > 0 && out[n - 1] == x { out.truncate(n - 1) } else { out.push(x) }
+    }
+    out
+}
+
+fn read_polygon(mut r: std.bytes.Reader) -> Option<Vec<drawing.Point>> {
+    let data = std.bytes.Reader.new(be_sized(mut r)?)
+    let _ = be_sides(mut data)?
+    let out: Vec<drawing.Point> = []
+    while be_point(mut data) is .Some(at) { out.push(at) }
+    .Some(out)
+}
+
+/// The modes of a picture in which its white, or its back color, covers nothing.
+const COPY_OR: u64 = 1
+const SEE_THROUGH: u64 = 36
+
+/// The colors and pixels of a picture, with where they come from and go to.
+fn MacPlayer.read_bits(mut p: MacPlayer, mut r: std.bytes.Reader, command: u64, mut pictures: drawing.Pictures) -> Option<()> {
+    let direct = command == 0x9a || command == 0x9b
+    if direct { r.skip(4)? }
+    let map = PixelMap.read(mut r, direct)?
+    let colors: Vec<drawing.Color> = if direct || !map.has_colors { [] } else { color_table(mut r)? }
+    let from = be_sides(mut r)?
+    let to = be_sides(mut r)?
+    let mode = be_u16(mut r)?
+    let mask: Option<Vec<Sides>> = if command & 1 != 0 { .Some(p.read_region(mut r)?) } else { .None }
+    let picture = p.read_pixels(mut r, map, colors, command >= 0x98)?
+    let clear: Option<drawing.Color> = match mode & 0x3f { COPY_OR => .Some(drawing.WHITE), SEE_THROUGH => .Some(p.back), _ => .None }
+    if clear is .Some(c) {
+        for i in 0..picture.rgba.len() / 4 {
+            if picture.rgba[i * 4] == c.r && picture.rgba[i * 4 + 1] == c.g && picture.rgba[i * 4 + 2] == c.b { picture.rgba[i * 4 + 3] = 0 }
+        }
+    }
+    let (x, y) = (map.bounds.l, map.bounds.t)
+    let source = Sides { l: from.l - x, t: from.t - y, r: from.r - x, b: from.b - y }
+    if to.r <= to.l || to.b <= to.t { return .Some(()) }
+    let .Some(mask) = mask else {
+        p.picture(move picture, source, to, mut pictures)
+        return .Some(())
+    }
+    let clip = boxes(mask).finished(p.to_page)
+    let outer = std.mem.take(mut p.pending)
+    p.picture(move picture, source, to, mut pictures)
+    let ops = std.mem.replace(mut p.pending, move outer)
+    p.push(.Group(drawing.GroupOp { clip, ops }))
+    .Some(())
+}
+
+fn MacPlayer.read_pixels(mut p: MacPlayer, mut r: std.bytes.Reader, map: PixelMap, colors: [drawing.Color], packed: bool) -> Option<drawing.Picture> {
+    let (w, h) = (map.bounds.r - map.bounds.l, map.bounds.b - map.bounds.t)
+    if w < 1.0 || h < 1.0 { return .None }
+    let (width, height) = (w.to_u64(), h.to_u64())
+    if width * height > p.pixels { return .None }
+    p.pixels -= width * height
+    let kind: Packing = if packed && map.row >= 8 { map.packing() } else { .Nothing }
+    // All red of a row, then green, then blue. Some have a part before.
+    let split = kind == .Bytes && map.depth == 32
+    if split && map.parts < 3 { return .None }
+    let rgba: Vec<u8> = []
+    let line = std.bytes.Bytes.new()
+    for _ in 0..height {
+        line.clear()
+        match kind {
+            .Nothing => line.push_bytes(r.take(map.row)?)
+            .NoPadding => {
+                let row = r.take(width * 3)?
+                for x in 0..width {
+                    line.push_byte(0)
+                    line.push_bytes(row[x * 3..x * 3 + 3])
+                }
+            }
+            .Bytes | .Words => {
+                let count = if map.row > 250 { be_u16(mut r)? } else { r.u8()?.to_u64() }
+                unpack(r.take(count)?, if kind == .Bytes { 1 } else { 2 }, if map.depth == 32 { width * map.parts } else { map.row }, mut line)
+            }
+        }
+        for x in 0..width {
+            let color = if split {
+                let at = (map.parts - 3) * width + x
+                drawing.Color.rgb(dot(line, at), dot(line, at + width), dot(line, at + width * 2))
+            } else {
+                map.pixel(line, x, colors, p.front, p.back)
+            }
+            rgba.push(color.r)
+            rgba.push(color.g)
+            rgba.push(color.b)
+            rgba.push(255)
+        }
+    }
+    .Some(drawing.Picture { width, height, rgba })
+}
+
+/// A byte of a row. The rest of a damaged one is black.
+@inline
+fn dot(line: [u8], at: u64) -> u8 { if at < line.len { line[at] } else { 0 } }
+
+fn MacPlayer.read_pattern(mut p: MacPlayer, mut r: std.bytes.Reader) -> Option<Dots> {
+    let kind = be_u16(mut r)?
+    let dots = dots_of(r.take(8)?)
+    if kind == 2 { return .Some(.Mean(be_color(mut r)?)) }
+    if kind != 1 { return .Some(dots) }
+    let map = PixelMap.read(mut r, false)?
+    let colors = color_table(mut r)?
+    let picture = p.read_pixels(mut r, map, colors, true)?
+    let (red, green, blue): (u64, u64, u64) = (0, 0, 0)
+    let n = std.num.max(picture.rgba.len() / 4, 1)
+    for i in 0..picture.rgba.len() / 4 {
+        red += picture.rgba[i * 4].to_u64()
+        green += picture.rgba[i * 4 + 1].to_u64()
+        blue += picture.rgba[i * 4 + 2].to_u64()
+    }
+    .Some(.Mean(drawing.Color.rgb((red / n).to_u8(), (green / n).to_u8(), (blue / n).to_u8())))
+}
+
+/// A picture that QuickTime packed.
+fn MacPlayer.read_compressed(mut p: MacPlayer, data: [u8], mut pictures: drawing.Pictures) -> Option<()> {
+    let r = std.bytes.Reader.new(data)
+    r.skip(2)?
+    let m: Vec<f64> = []
+    for _ in 0..9 { m.push(be_fixed(mut r)?) }
+    let matte = r.u32_be()?.to_u64()
+    // The box of the matte, the mode, the source box, and the accuracy.
+    r.skip(8 + 2 + 8 + 4)?
+    let mask = r.u32_be()?.to_u64()
+    if matte > 0 {
+        let head = r.u32_be()?.to_u64()
+        if head < 4 { return .None }
+        r.skip(head - 4 + matte)?
+    }
+    r.skip(mask)?
+    let head = r.u32_be()?.to_u64()
+    if head < 4 { return .None }
+    r.skip(head - 4)?
+    let bytes = r.take(r.remaining())?
+    match drawing_raster.picture_type(bytes) {
+        .Some(.Jpeg) | .Some(.Png) | .Some(.Gif) | .Some(.Tiff) => {}
+        _ => { return .None }
+    }
+    let picture = decoded(bytes)?
+    let (width, height) = (picture.width, picture.height)
+    if width * height > p.pixels { return .None }
+    p.pixels -= width * height
+    let outer = p.to_page
+    p.to_page = drawing.Transform { sx: m[0], ky: m[1], kx: m[3], sy: m[4], tx: m[6], ty: m[7] }.then(outer)
+    let all = Sides { l: 0.0, t: 0.0, r: width.to_f64(), b: height.to_f64() }
+    p.picture(move picture, all, all, mut pictures)
+    p.to_page = outer
+    .Some(())
+}
+
+/// Runs one command. Nothing at the end of the picture, and where it is damaged.
+fn MacPlayer.run(mut p: MacPlayer, command: u64, mut r: std.bytes.Reader, mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<()> needs { drawing_fonts.FontFiles } {
+    if command >= 0x28 && command <= 0x2b {
+        if command == 0x28 { p.text_at = be_point(mut r)? }
+        if command == 0x29 || command == 0x2b { p.text_at.x += r.u8()?.to_f64() }
+        if command == 0x2a || command == 0x2b { p.text_at.y += r.u8()?.to_f64() }
+        let count = r.u8()?.to_u64()
+        p.text(r.take(count)?, mut fonts)
+        return .Some(())
+    }
+    if command >= 0x30 && command < 0x70 { return p.simple_shape(command, mut r) }
+    if command >= 0x70 && command < 0x80 {
+        if command & 8 == 0 { p.last.polygon = read_polygon(mut r)? }
+        if Verb.of(command) is .Some(verb) { p.polygon(verb) }
+        return .Some(())
+    }
+    if command >= 0x80 && command < 0x90 {
+        if command & 8 == 0 { p.last.area = p.read_region(mut r)? }
+        if Verb.of(command) is .Some(verb) { p.paint_area(verb) }
+        return .Some(())
+    }
+    match command {
+        0x01 => {
+            let area = p.read_region(mut r)?
+            p.set_clip(area)
+        }
+        0x02 => p.back_dots = dots_of(r.take(8)?)
+        0x03 => p.font = be_u16(mut r)?
+        0x04 => p.face = r.u8()?.to_u64()
+        0x07 => p.pen = be_point(mut r)?
+        0x09 => p.pen_dots = dots_of(r.take(8)?)
+        0x0a => p.fill_dots = dots_of(r.take(8)?)
+        0x0b => p.corner = be_point(mut r)?
+        0x0d => p.size = be_i16(mut r)?
+        0x0e => p.front = old_color(r.u32_be()?)
+        0x0f => p.back = old_color(r.u32_be()?)
+        0x12 => p.back_dots = p.read_pattern(mut r)?
+        0x13 => p.pen_dots = p.read_pattern(mut r)?
+        0x14 => p.fill_dots = p.read_pattern(mut r)?
+        0x1a => p.front = be_color(mut r)?
+        0x1b => p.back = be_color(mut r)?
+        0x20 | 0x21 => {
+            if command == 0x20 { p.pen_at = be_point(mut r)? }
+            p.line(be_point(mut r)?)
+        }
+        0x22 | 0x23 => {
+            if command == 0x22 { p.pen_at = be_point(mut r)? }
+            let x = be_i8(mut r)?
+            p.line(drawing.Point.at(p.pen_at.x + x, p.pen_at.y + be_i8(mut r)?))
+        }
+        0x2c => {
+            let size = be_u16(mut r)?
+            let data = std.bytes.Reader.new(r.take(size)?)
+            let id = be_u16(mut data)?
+            let length = data.u8()?.to_u64()
+            let name = ""
+            for b in data.take(length)? { std.text.push_scalar(mut name, mac_char(b)) }
+            p.fonts.insert(id, name)
+        }
+        0x90 | 0x91 | 0x98 | 0x99 | 0x9a | 0x9b => p.read_bits(mut r, command, mut pictures)?
+        0xff => { return .None }
+        _ => {
+            if command == 0x8200 {
+                let size = r.u32_be()?.to_u64()
+                // Another program can still have drawn something else for it.
+                let _ = p.read_compressed(r.take(size)?, mut pictures)
+            } else {
+                r.skip(skipped(command, mut r)?)?
+            }
+        }
+    }
+    .Some(())
+}
+
+/// How many bytes come with a command that draws nothing. Some say so themselves.
+fn skipped(command: u64, mut r: std.bytes.Reader) -> Option<u64> {
+    let fixed: u64 = match command {
+        0x05 | 0x08 | 0x15 | 0x16 | 0xa0 => 2
+        0x06 | 0x0c => 4
+        0x10 => 8
+        0x11 => 1
+        0x1d | 0x1f => 6
+        _ => 0
+    }
+    if fixed > 0 { return .Some(fixed) }
+    if command == 0xa1 { r.skip(2)? }
+    if (command >= 0x24 && command < 0x30) || (command >= 0x92 && command < 0xb0) { return be_u16(mut r) }
+    if (command >= 0xd0 && command < 0xff) || command >= 0x8100 { return .Some(r.u32_be()?.to_u64()) }
+    .Some(if command >= 0x100 && command < 0x8000 { (command >> 8) * 2 } else { 0 })
+}
+
+/// Boxes, ovals and arcs. The second half of each group repeats the last one.
+fn MacPlayer.simple_shape(mut p: MacPlayer, command: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let kind = command >> 4
+    let s = if command & 8 == 0 {
+        be_sides(mut r)?
+    } else {
+        match kind { 3 => p.last.rectangle, 4 => p.last.rounded, 5 => p.last.oval, _ => p.last.arc }
+    }
+    match kind {
+        3 => p.last.rectangle = s
+        4 => p.last.rounded = s
+        5 => p.last.oval = s
+        _ => p.last.arc = s
+    }
+    let from = if kind == 6 { be_i16(mut r)? } else { 0.0 }
+    let sweep = if kind == 6 { be_i16(mut r)? } else { 0.0 }
+    let .Some(verb) = Verb.of(command) else { return .Some(()) }
+    if kind == 6 { p.arc(verb, s, from, sweep) } else { p.box_shape(kind, verb, s) }
+    .Some(())
+}
+
+@derive(Copy, Eq)
+enum Packing {
+    Nothing
+    /// Three bytes for each pixel instead of four.
+    NoPadding
+    /// Runs of equal bytes.
+    Bytes
+    /// Runs of equal pairs of bytes.
+    Words
+}
+
+struct PixelMap {
+    row: u64
+    bounds: Sides
+    has_colors: bool
+    packing: u64 = 0
+    depth: u64 = 1
+    /// Parts of a color that are stored one after the other.
+    parts: u64 = 1
+}
+
+fn PixelMap.read(mut r: std.bytes.Reader, direct: bool) -> Option<PixelMap> {
+    let row = be_u16(mut r)?
+    let out = PixelMap { row: row & 0x3fff, bounds: be_sides(mut r)?, has_colors: row & 0x8000 != 0 }
+    if direct || out.has_colors {
+        r.skip(2)?
+        out.packing = be_u16(mut r)?
+        // Sizes and resolutions, and how pixels are stored, which the depth tells too.
+        r.skip(4 + 4 + 4 + 2)?
+        out.depth = be_u16(mut r)?
+        out.parts = be_u16(mut r)?
+        r.skip(2 + 4 + 4 + 4)?
+    }
+    let known = match out.depth { 1 | 2 | 4 | 8 | 16 | 32 => out.parts >= 1 && out.parts <= 4, _ => false }
+    if known && (out.bounds.r - out.bounds.l) * out.depth.to_f64() / 8.0 <= out.row.to_f64() { .Some(out) } else { .None }
+}
+
+fn PixelMap.packing(m: PixelMap) -> Packing {
+    if m.packing == 1 && m.depth >= 16 { return .Nothing }
+    if m.packing == 2 && m.depth == 32 { return .NoPadding }
+    if m.depth == 16 { .Words } else { .Bytes }
+}
+
+fn PixelMap.pixel(m: PixelMap, line: [u8], x: u64, colors: [drawing.Color], front: drawing.Color, back: drawing.Color) -> drawing.Color {
+    if m.depth == 16 {
+        let v = dot(line, x * 2).to_u64() * 256 + dot(line, x * 2 + 1).to_u64()
+        return drawing.Color.rgb(of_five(v >> 10), of_five(v >> 5), of_five(v))
+    }
+    if m.depth == 32 { return drawing.Color.rgb(dot(line, x * 4 + 1), dot(line, x * 4 + 2), dot(line, x * 4 + 3)) }
+    let shift = 8 - m.depth - x * m.depth % 8
+    let i = (dot(line, x * m.depth / 8).to_u64() >> shift) & ((1u64 << m.depth) - 1)
+    if m.has_colors { return if i < colors.len { colors[i] } else { drawing.BLACK } }
+    if i == 1 { front } else { back }
+}
+
+fn of_five(v: u64) -> u8 {
+    let five = v & 0x1f
+    (five << 3 | five >> 2).to_u8()
+}
+
+fn color_table(mut r: std.bytes.Reader) -> Option<Vec<drawing.Color>> {
+    r.skip(4)?
+    let in_order = be_u16(mut r)? & 0x8000 != 0
+    let count = be_u16(mut r)? + 1
+    if count > 256 { return .None }
+    let out: Vec<drawing.Color> = Vec.with_capacity(256)
+    for _ in 0..256 { out.push(drawing.BLACK) }
+    for i in 0..count {
+        let own = be_u16(mut r)?
+        let color = be_color(mut r)?
+        let at = if in_order { i } else { own }
+        if at < 256 { out[at] = color }
+    }
+    .Some(out)
+}
+
+/// Unpacks runs until the row is full. The rest of a damaged one stays as it is.
+fn unpack(data: [u8], unit: u64, full: u64, mut out: std.bytes.Bytes) {
+    let r = std.bytes.Reader.new(data)
+    while out.len() < full {
+        let .Some(count) = r.u8() else { return }
+        if count < 0x80 {
+            let .Some(own) = r.take((count.to_u64() + 1) * unit) else { return }
+            out.push_bytes(own)
+        } else if count > 0x80 {
+            let .Some(own) = r.take(unit) else { return }
+            for _ in 0..257 - count.to_u64() { out.push_bytes(own) }
+        }
+    }
+}
+
+/// The eight colors of the first Macs.
+fn old_color(value: u32) -> drawing.Color {
+    match value {
+        30 => drawing.WHITE
+        205 => drawing.Color.rgb(0xdd, 0x08, 0x06)
+        341 => drawing.Color.rgb(0, 0x80, 0x11)
+        409 => drawing.Color.rgb(0, 0, 0xd4)
+        273 => drawing.Color.rgb(0x02, 0xab, 0xea)
+        137 => drawing.Color.rgb(0xf2, 0x08, 0x84)
+        69 => drawing.Color.rgb(0xfc, 0xf3, 0x05)
+        _ => drawing.BLACK
+    }
+}
+
+/// Mac Roman from 0x80.
+const MAC_HIGH: [u32; 128] = [
+    0x00c4, 0x00c5, 0x00c7, 0x00c9, 0x00d1, 0x00d6, 0x00dc, 0x00e1, 0x00e0, 0x00e2, 0x00e4, 0x00e3, 0x00e5, 0x00e7, 0x00e9, 0x00e8,
+    0x00ea, 0x00eb, 0x00ed, 0x00ec, 0x00ee, 0x00ef, 0x00f1, 0x00f3, 0x00f2, 0x00f4, 0x00f6, 0x00f5, 0x00fa, 0x00f9, 0x00fb, 0x00fc,
+    0x2020, 0x00b0, 0x00a2, 0x00a3, 0x00a7, 0x2022, 0x00b6, 0x00df, 0x00ae, 0x00a9, 0x2122, 0x00b4, 0x00a8, 0x2260, 0x00c6, 0x00d8,
+    0x221e, 0x00b1, 0x2264, 0x2265, 0x00a5, 0x00b5, 0x2202, 0x2211, 0x220f, 0x03c0, 0x222b, 0x00aa, 0x00ba, 0x03a9, 0x00e6, 0x00f8,
+    0x00bf, 0x00a1, 0x00ac, 0x221a, 0x0192, 0x2248, 0x2206, 0x00ab, 0x00bb, 0x2026, 0x00a0, 0x00c0, 0x00c3, 0x00d5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201c, 0x201d, 0x2018, 0x2019, 0x00f7, 0x25ca, 0x00ff, 0x0178, 0x2044, 0x20ac, 0x2039, 0x203a, 0xfb01, 0xfb02,
+    0x2021, 0x00b7, 0x201a, 0x201e, 0x2030, 0x00c2, 0x00ca, 0x00c1, 0x00cb, 0x00c8, 0x00cd, 0x00ce, 0x00cf, 0x00cc, 0x00d3, 0x00d4,
+    0xf8ff, 0x00d2, 0x00da, 0x00db, 0x00d9, 0x0131, 0x02c6, 0x02dc, 0x00af, 0x02d8, 0x02d9, 0x02da, 0x00b8, 0x02dd, 0x02db, 0x02c7,
+]
+
+fn mac_char(b: u8) -> u32 { if b >= 0x80 { MAC_HIGH[b.to_u64() - 0x80] } else { b.to_u32() } }
+
+/// Plays a picture into one page of its own size.
+fn pict_page(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> drawing.Page needs { drawing_fonts.FontFiles } fails { Error } {
+    let made = play_pict(bytes, mut fonts, mut pictures)
+    let .Some(page) = move made else { fail Error { message: "The picture is damaged." } }
+    if page.ops.is_empty() { fail Error { message: "The picture has no drawing that can be shown." } }
+    page
+}
+
+fn play_pict(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<drawing.Page> needs { drawing_fonts.FontFiles } {
+    let start = pict_start(bytes)?
+    let r = std.bytes.Reader.new(rest(bytes, start.at)?)
+    r.skip(2)?
+    let frame = be_sides(mut r)?
+    let source = frame
+    r.skip(if start.wide { 4 } else { 2 })?
+    let more = r
+    if start.wide && more.u16_be() == .Some(0x0c00) {
+        r.skip(2)?
+        // Later files are measured in dots of their own size.
+        let fine = r.u16_be()? == 0xfffe
+        r.skip(2 + 4 + 4)?
+        let own = be_sides(mut r)?
+        r.skip(4)?
+        if fine && own.r > own.l && own.b > own.t { source = own }
+    }
+    let (width, height) = limited(frame.r - frame.l, frame.b - frame.t)
+    let (sx, sy) = (width / (source.r - source.l), height / (source.b - source.t))
+    let p = MacPlayer { to_page: drawing.Transform { sx, sy, tx: 0.0 - source.l * sx, ty: 0.0 - source.t * sy } }
+    for _ in 0..MAX_COMMANDS {
+        if p.points > MAX_POINTS { break }
+        // Commands of two bytes start on even places.
+        let command: Option<u64> = if start.wide {
+            if r.pos() % 2 == 1 { let _ = r.skip(1) }
+            be_u16(mut r)
+        } else if r.u8() is .Some(b) { .Some(b.to_u64()) } else { .None }
+        // What came before a damaged place still counts.
+        let .Some(command) = command else { break }
+        if p.run(command, mut r, mut fonts, mut pictures).is_none() { break }
+    }
+    p.flush()
+    .Some(drawing.Page { width, height, background: CLEAR, ops: std.mem.take(mut p.ops) })
+}

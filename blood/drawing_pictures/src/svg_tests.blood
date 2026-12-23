@@ -1,0 +1,74 @@
+/// Compares SVG with the pixels that `resvg` makes of the same files in Rust.
+namespace drawing_pictures
+
+/// Empty when an SVG has nearly the pixels that Rust gives. `most` is how many of 1000 may differ.
+fn svg_is_wrong(name: str, most: u64) -> str needs { std.sys.Fs, drawing_fonts.FontFiles } fails { std.sys.IoError, Error } {
+    let file = "svg-$name.svg"
+    let fonts = test_fonts()
+    let made = decode(office_fixtures.bytes("$FIXTURES$file")?, mut fonts)?
+    show(file, made)?
+    let wanted = wanted_pixels(file)?
+    if made.width != wanted.width || made.height != wanted.height { return "$name: ${made.width}x${made.height} instead of ${wanted.width}x${wanted.height}\n" }
+    let share = compared(made, wanted, 32)
+    if share > most { "$name: $share of 1000 pixels differ\n" } else { "" }
+}
+
+/// The kept SVG files, and how many of 1000 pixels may differ by more than 32. Edges are smoothed in another way than in
+/// Rust, the lines of `chart` have `crispEdges`, and Rust finds places on a path only roughly.
+const SVG_FILES: [(str, u64); 25] = [
+    ("shapes", 1), ("paths", 2), ("strokes", 2), ("colors", 0), ("css", 0), ("groups", 0), ("bounds", 0), ("ratio", 0), ("gradients", 0), ("patterns", 1),
+    ("clips", 2), ("masks", 0), ("markers", 2), ("use", 3), ("nested", 6), ("images", 4), ("icon", 0), ("illustrator", 1), ("figma", 3), ("inkscape", 2),
+    ("chart", 13), ("text", 2), ("text-paint", 9), ("text-vertical", 1), ("labels", 1),
+]
+
+test "SVG is drawn as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let wrong = ""
+        for (name, most) in SVG_FILES {
+            wrong.push(svg_is_wrong(name, most) catch { Error { message } => "$name: $message\n", std.sys.IoError { .. } => "$name: no file\n" })
+        }
+        assert wrong == ""
+    }
+}
+
+/// The pixels of an SVG that is written in a test.
+fn svg_pixels(svg: str) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = test_fonts()
+    decode(std.bytes.of_str(svg), mut fonts)?
+}
+
+/// Fails if the first pixel of an SVG with a picture from an address doesn't have this alpha.
+fn image_has_alpha(address: str, alpha: u8) needs { drawing_fonts.FontFiles } fails { Error } {
+    let p = svg_pixels("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"20\" height=\"10\"><image width=\"20\" height=\"10\" preserveAspectRatio=\"none\" xlink:href=\"$address\"/></svg>")?
+    assert pixel(p, 0, 0)[3] == alpha
+}
+
+/// The red, green, blue and alpha of one pixel.
+fn pixel(p: drawing.Picture, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * p.width + x) * 4
+    [p.rgba[at], p.rgba[at + 1], p.rgba[at + 2], p.rgba[at + 3]]
+}
+
+test "small SVG is enlarged and keeps transparency" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let p = svg_pixels("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>")?
+        assert (p.width, p.height) == (512, 256)
+        assert pixel(p, 0, 0) == [255, 0, 0, 255]
+        assert pixel(p, 511, 0)[3] == 0
+    }
+}
+
+test "SVG never reads other files, and entities are refused" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let square = drawing.Picture { width: 1, height: 1, rgba: [0, 0, 255, 255] }
+        let png = drawing_raster.encode_png(square) catch { drawing_raster.Error { message } => { fail Error { message: message.clone() } } }
+        let path = "${FIXTURES}svg-images.svg.png"
+        assert office_fixtures.bytes(path)?.len() > 0
+        image_has_alpha(path, 0)?
+        image_has_alpha("file://$path", 0)?
+        image_has_alpha("data:image/png;base64,${std.enc.base64_str(png, .Standard)}", 255)?
+        let bomb = "<!DOCTYPE svg [<!ENTITY a \"aaaa\">]><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"><text>&a;</text></svg>"
+        let refused = try { let _ = svg_pixels(bomb)?; false } catch { Error { .. } => true }
+        assert refused
+    }
+}

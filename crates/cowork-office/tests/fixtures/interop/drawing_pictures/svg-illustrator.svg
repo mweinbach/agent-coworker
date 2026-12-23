@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generator: a drawing program  -->
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px"
+	 viewBox="0 0 120 80" style="enable-background:new 0 0 120 80;" xml:space="preserve">
+<style type="text/css">
+	.st0{fill:#F7F7F7;}
+	.st1{clip-path:url(#SVGID_2_);}
+	.st2{fill:none;stroke:#231F20;stroke-width:2;stroke-miterlimit:10;}
+	.st3{fill:url(#SVGID_3_);}
+	.st4{opacity:0.6;fill:#ED1C24;enable-background:new    ;}
+	.st5{fill:none;stroke:#00A651;stroke-width:3;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:0,6;}
+</style>
+<rect class="st0" width="120" height="80"/>
+<g>
+	<defs>
+		<rect id="SVGID_1_" x="10" y="10" width="45" height="45"/>
+	</defs>
+	<clipPath id="SVGID_2_">
+		<use xlink:href="#SVGID_1_"  style="overflow:visible;"/>
+	</clipPath>
+	<g class="st1">
+		<circle class="st4" cx="15" cy="15" r="30"/>
+		<radialGradient id="SVGID_3_" cx="50" cy="50" r="25" gradientUnits="userSpaceOnUse">
+			<stop  offset="0" style="stop-color:#FFF200"/>
+			<stop  offset="1" style="stop-color:#F7941D"/>
+		</radialGradient>
+		<circle class="st3" cx="50" cy="50" r="25"/>
+	</g>
+</g>
+<polygon class="st2" points="70,60 75,15 80,60 85,15 90,60 "/>
+<path class="st5" d="M100,10v60"/>
+</svg>

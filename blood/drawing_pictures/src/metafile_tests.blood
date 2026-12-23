@@ -1,0 +1,127 @@
+namespace drawing_pictures
+
+/// Numbers of 32 bits.
+fn ints(values: [i64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u32_le((v & 0xffff_ffff).to_u32()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Numbers of 16 bits.
+fn small_ints(values: [i64]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in values { out.push_u16_le((v & 0xffff).to_u16()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn all_of(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_bytes(p) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn emf_part(kind: i64, body: [u8]) -> Vec<u8> { all_of([ints([kind, body.len.to_i64() + 8]), body.to_vec()]) }
+
+/// An EMF whose device has 100 dots in an inch, 200 by 100 of them.
+fn emf_of(records: Vec<Vec<u8>>) -> Vec<u8> {
+    let header = all_of([
+        ints([0, 0, 199, 99, 0, 0, 5080, 2540]), b" EMF".to_vec(), ints([0x10000, 0, 0, 0, 0, 0, 0, 1000, 1000, 254, 254]),
+    ])
+    all_of([emf_part(1, header), all_of(records), emf_part(14, ints([0, 16, 20]))])
+}
+
+fn sample_emf() -> Vec<u8> {
+    let font = all_of([ints([1, -20, 0, 0, 0, 400, 0, 0]), b"A\x00r\x00i\x00a\x00l\x00".to_vec(), Vec.zeroed_u8(54)])
+    let text = all_of([ints([0, 0, 0, 0, 1, 0, 0, 120, 60, 2, 76, 0, 0, 0, 0, 0, 0]), b"H\x00i\x00".to_vec()])
+    // Two pixels: red, then blue.
+    let picture = all_of([
+        ints([0, 0, 0, 0, 100, 0, 0, 0, 2, 1, 80, 40, 120, 8, 0, 0x00cc_0020, 40, 20]), ints([40, 2, 1, 0x18_0001, 0, 8, 0, 0, 0, 0]),
+        [0, 0, 255, 255, 0, 0, 0, 0],
+    ])
+    emf_of([
+        emf_part(39, ints([2, 0, 0x0000_ff00, 0])), emf_part(37, ints([2])), emf_part(37, ints([0x8000_0008])), emf_part(43, ints([10, 10, 60, 90])),
+        emf_part(82, font), emf_part(37, ints([1])), emf_part(18, ints([1])), emf_part(84, text), emf_part(81, picture),
+    ])
+}
+
+fn pixel_at(p: drawing.Picture, x: u64, y: u64) -> Vec<u8> { p.rgba[(y * p.width + x) * 4..(y * p.width + x) * 4 + 4].to_vec() }
+
+test "EMF shapes, text and pictures are drawn in place" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bytes = sample_emf()
+        assert is_emf(bytes)
+        let fonts = test_fonts()
+        let pictures = drawing.Pictures.new()
+        let .Some(page) = to_page(bytes, mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+        assert std.f64.abs(page.width - 144.0) < 0.1 && std.f64.abs(page.height - 72.0) < 0.1
+        assert !has_text() || page.text() == "Hi"
+        let p = decode(bytes, mut fonts)?
+        assert (p.width, p.height) == (512, 256)
+        // Places in the file are hundredths of an inch.
+        for (x, y, channel, value) in [(30u64, 50u64, 1u64, 255u8), (30, 50, 0, 0), (105, 10, 0, 255), (135, 10, 2, 255), (80, 90, 3, 0)] {
+            assert pixel_at(p, x * 512 / 200, y * 256 / 100)[channel] == value
+        }
+    }
+}
+
+fn wmf_of(records: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = all_of([PLACEABLE.to_vec(), small_ints([0, 0, 0, 1440, 720, 1440, 0, 0, 0]), small_ints([1, 9, 0x300, 0, 0, 2, 0, 0, 0])])
+    for r in records { out = all_of([out, ints([(r.len() / 2).to_i64() + 2]), r.clone()]) }
+    all_of([out, small_ints([3, 0, 0])])
+}
+
+fn sample_wmf() -> Vec<u8> {
+    wmf_of([
+        small_ints([0x020b, 0, 0]), small_ints([0x020c, 720, 1440]),
+        // A red brush, no pen, and a box over the left half.
+        small_ints([0x02fc, 0, 0x00ff, 0, 0]), small_ints([0x012d, 0]), small_ints([0x02fa, 5, 0, 0, 0, 0]), small_ints([0x012d, 1]),
+        small_ints([0x041b, 720, 720, 0, 0]), small_ints([0x0521, 2, 0x6b4f, 100, 800]),
+    ])
+}
+
+test "a WMF is scaled to its frame" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bytes = sample_wmf()
+        assert is_wmf(bytes)
+        let fonts = test_fonts()
+        let pictures = drawing.Pictures.new()
+        let .Some(page) = to_page(bytes, mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+        assert (page.width, page.height) == (72.0, 36.0)
+        assert !has_text() || page.text() == "Ok"
+        let p = decode(bytes, mut fonts)?
+        assert pixel_at(p, 100, 128) == [255, 0, 0, 255]
+        assert pixel_at(p, 500, 250)[3] == 0
+    }
+}
+
+test "a packed metafile is read" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let bytes = sample_wmf()
+        let packed = std.compress.gzip.compress(bytes)
+        assert decode(packed, mut fonts)? == decode(bytes, mut fonts)?
+        assert stored(packed, mut fonts)?.source == .Pixels
+        let said = try {
+            decode(std.compress.gzip.compress(packed), mut fonts)?
+            ""
+        } catch { Error { message } => message.clone() }
+        assert said == "The compressed picture is not supported."
+    }
+}
+
+fn said_of(bytes: [u8]) -> str needs { drawing_fonts.FontFiles } {
+    let fonts = test_fonts()
+    try {
+        decode(bytes, mut fonts)?
+        ""
+    } catch { Error { message } => message.clone() }
+}
+
+test "a metafile without a drawing says so" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert said_of(emf_of([])) == "The metafile has no drawing that can be shown."
+        assert said_of(wmf_of([small_ints([0x020c, 0, 1440])])) == "The metafile is damaged."
+        assert said_of(sample_emf()[0..60]) == "The metafile is damaged."
+        assert said_of(b"nothing known") == "The picture format is not supported."
+    }
+}

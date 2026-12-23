@@ -1,0 +1,647 @@
+/// The values in the attributes of an SVG file: numbers, lengths, colors, transforms and paths.
+namespace drawing_pictures
+
+/// Reads a value from its start to its end.
+@derive(Copy)
+struct Scan { s: view str, at: u64 = 0 }
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The next byte, or 0 at the end. No file with a 0 inside gets here.
+@inline
+fn Scan.now(s: Scan) -> u8 { if s.at < s.s.len() { s.s.byte(s.at) } else { 0 } }
+
+fn Scan.ahead(s: Scan, by: u64) -> u8 { if s.at + by < s.s.len() { s.s.byte(s.at + by) } else { 0 } }
+
+fn Scan.is_done(s: Scan) -> bool { s.at >= s.s.len() }
+
+fn Scan.spaces(mut s: Scan) { while s.at < s.s.len() && is_space(s.s.byte(s.at)) { s.at += 1 } }
+
+/// Skips `c`, or says that something else is there.
+fn Scan.take(mut s: Scan, c: u8) -> bool {
+    if s.now() != c || c == 0 { return false }
+    s.at += 1
+    true
+}
+
+fn Scan.comma(mut s: Scan) {
+    s.spaces()
+    let _ = s.take(',')
+}
+
+/// Only spaces are left.
+fn Scan.ends(mut s: Scan) -> bool {
+    s.spaces()
+    s.is_done()
+}
+
+fn Scan.digits(mut s: Scan) { while is_digit(s.now()) { s.at += 1 } }
+
+/// Letters, digits and `-`, in lowercase.
+fn Scan.word(mut s: Scan) -> str {
+    let out = ""
+    while is_letter(s.now()) || is_digit(s.now()) || s.now() == '-' || s.now() == '_' {
+        std.text.push_scalar(mut out, lower(s.now()).to_u32())
+        s.at += 1
+    }
+    out
+}
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+fn lowercase(text: str) -> str {
+    let out = ""
+    for c in text.chars() { std.text.push_scalar(mut out, if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out
+}
+
+/// A number after spaces.
+fn Scan.number(mut s: Scan) -> Option<f64> {
+    s.spaces()
+    let start = s.at
+    if s.now() == '-' || s.now() == '+' { s.at += 1 }
+    let first = s.at
+    s.digits()
+    let digits = s.at - first
+    if s.now() == '.' {
+        s.at += 1
+        let more = s.at
+        s.digits()
+        digits += s.at - more
+    }
+    if digits == 0 { return .None }
+    // `em` and `ex` are units.
+    if lower(s.now()) == 'e' && s.ahead(1) != 'm' && s.ahead(1) != 'x' {
+        s.at += 1
+        if s.now() == '-' || s.now() == '+' { s.at += 1 }
+        if !is_digit(s.now()) { return .None }
+        s.digits()
+    }
+    let value = decimal(s.s[start..s.at])
+    if std.f64.abs(value) <= FARTHEST { .Some(value) } else { .None }
+}
+
+/// Up to 18 digits are kept, which is more than a number of the picture has.
+fn decimal(s: str) -> f64 {
+    let whole: u64 = 0
+    let power: i64 = 0
+    let at: u64 = 0
+    let negative = s.byte(0) == '-'
+    if s.byte(0) == '-' || s.byte(0) == '+' { at = 1 }
+    let after_dot = false
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '.' {
+            after_dot = true
+        } else if is_digit(c) {
+            if whole < 100_000_000_000_000_000 {
+                whole = whole * 10 + (c - '0').to_u64()
+                if after_dot { power -= 1 }
+            } else if !after_dot { power += 1 }
+        } else {
+            break
+        }
+        at += 1
+    }
+    if at < s.len() {
+        at += 1
+        let down = s.byte(at) == '-'
+        if s.byte(at) == '-' || s.byte(at) == '+' { at += 1 }
+        let more: i64 = 0
+        while at < s.len() {
+            if more < 100_000 { more = more * 10 + (s.byte(at) - '0').to_i64() }
+            at += 1
+        }
+        power += if down { 0 - more } else { more }
+    }
+    if whole == 0 { return 0.0 }
+    let value = whole.to_f64()
+    if power > 0 {
+        value *= std.f64.pow(10.0, std.num.min(power, 400).to_f64())
+    } else if power < 0 {
+        // A power beyond 308 would be endless.
+        let down = std.num.min(0 - power, 600)
+        if down > 300 { value /= 1.0e300 }
+        value /= std.f64.pow(10.0, (if down > 300 { down - 300 } else { down }).to_f64())
+    }
+    if negative { 0.0 - value } else { value }
+}
+
+/// A number of a list, and the comma after it.
+fn Scan.item(mut s: Scan) -> Option<f64> {
+    if s.is_done() { return .None }
+    let n = s.number()?
+    s.comma()
+    .Some(n)
+}
+
+/// All numbers up to the first thing that isn't one.
+fn numbers(text: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let s = Scan { s: text }
+    loop {
+        let .Some(n) = s.item() else { break }
+        out.push(n)
+    }
+    out
+}
+
+/// The only number in `text`.
+fn number(text: str) -> Option<f64> {
+    let s = Scan { s: text }
+    let n = s.number()?
+    if s.ends() { .Some(n) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+enum Unit { None, Em, Ex, Px, In, Cm, Mm, Pt, Pc, Percent }
+
+@derive(Copy, Eq, Show)
+struct Length { n: f64, unit: Unit = .None }
+
+const UNITS: [(str, Unit); 9] = [
+    ("%", .Percent), ("em", .Em), ("ex", .Ex), ("px", .Px), ("in", .In), ("cm", .Cm), ("mm", .Mm), ("pt", .Pt), ("pc", .Pc),
+]
+
+fn Scan.length(mut s: Scan) -> Option<Length> {
+    let n = s.number()?
+    for (name, unit) in UNITS {
+        if s.s[s.at..s.s.len()].starts_with(name) {
+            s.at += name.len()
+            return .Some(Length { n, unit })
+        }
+    }
+    .Some(Length { n })
+}
+
+/// The only length in `text`.
+fn length_of(text: str) -> Option<Length> {
+    let s = Scan { s: text }
+    let n = s.length()?
+    if s.ends() { .Some(n) } else { .None }
+}
+
+fn lengths(text: str) -> Vec<Length> {
+    let out: Vec<Length> = []
+    let s = Scan { s: text }
+    loop {
+        s.spaces()
+        if s.is_done() { break }
+        let .Some(n) = s.length() else { break }
+        out.push(n)
+        s.comma()
+    }
+    out
+}
+
+/// How much the units of the width are, or `n` for one that depends on something else.
+fn Length.fixed(l: Length) -> f64 {
+    match l.unit {
+        .In => l.n * 96.0
+        .Cm => l.n * 96.0 / 2.54
+        .Mm => l.n * 96.0 / 25.4
+        .Pt => l.n * 4.0 / 3.0
+        .Pc => l.n * 16.0
+        _ => l.n
+    }
+}
+
+/// From 0 to 1.
+fn opacity_of(text: str) -> Option<f64> {
+    let l = length_of(text)?
+    match l.unit {
+        .None => .Some(std.f64.clamp(l.n, 0.0, 1.0))
+        .Percent => .Some(std.f64.clamp(l.n / 100.0, 0.0, 1.0))
+        _ => .None
+    }
+}
+
+fn hex_digit(letter: u8) -> Option<u8> {
+    let c = lower(letter)
+    if is_digit(c) { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None }
+}
+
+/// 0 to 255.
+fn color_byte(x: f64) -> u8 { std.f64.clamp(std.f64.round(x), 0.0, 255.0).to_u8() }
+
+/// A part of a color from 0 to 1, and the comma after it.
+fn Scan.share(mut s: Scan) -> Option<f64> {
+    s.spaces()
+    let n = s.number()?
+    if s.take('%') { n /= 100.0 }
+    s.comma()
+    .Some(n)
+}
+
+/// A turn in degrees from 0 to 360, and the comma after it.
+fn Scan.turn(mut s: Scan) -> Option<f64> {
+    s.spaces()
+    let n = s.number()?
+    let unit = s.word()
+    let degrees = match unit {
+        "" | "deg" => n
+        "grad" => n * 0.9
+        "rad" => n * 180.0 / std.f64.PI
+        "turn" => n * 360.0
+        _ => { return .None }
+    }
+    s.comma()
+    .Some(std.f64.rem_euclid(degrees, 360.0))
+}
+
+fn hue_part(low: f64, high: f64, hue: f64) -> f64 {
+    let h = if hue < 0.0 { hue + 6.0 } else if hue >= 6.0 { hue - 6.0 } else { hue }
+    if h < 1.0 { (high - low) * h + low } else if h < 3.0 { high } else if h < 4.0 { (high - low) * (4.0 - h) + low } else { low }
+}
+
+/// `hue` goes from 0 to 6.
+fn color_of_hue(hue: f64, saturation: f64, lightness: f64) -> (f64, f64, f64) {
+    let high = if lightness <= 0.5 { lightness * (saturation + 1.0) } else { lightness + saturation - lightness * saturation }
+    let low = lightness * 2.0 - high
+    (hue_part(low, high, hue + 2.0), hue_part(low, high, hue), hue_part(low, high, hue - 2.0))
+}
+
+fn Scan.color(mut s: Scan) -> Option<drawing.Color> {
+    s.spaces()
+    if s.take('#') {
+        let digits: Vec<u8> = []
+        loop {
+            let .Some(d) = hex_digit(s.now()) else { break }
+            if digits.len() == 9 { break }
+            digits.push(d)
+            s.at += 1
+        }
+        let n = digits.len()
+        if n != 3 && n != 4 && n != 6 && n != 8 { return .None }
+        let parts: [u8; 4] = [0, 0, 0, 255]
+        for i in 0..(if n < 6 { n } else { n / 2 }) { parts[i] = if n < 6 { digits[i] * 17 } else { digits[i * 2] * 16 + digits[i * 2 + 1] } }
+        return .Some(drawing.Color { r: parts[0], g: parts[1], b: parts[2], a: parts[3] })
+    }
+    let name = s.word()
+    match name {
+        "rgb" | "rgba" => {
+            if !s.take('(') { return .None }
+            let r = s.number()?
+            let percent = s.take('%')
+            s.comma()
+            let (g, b): (f64, f64) = (0.0, 0.0)
+            if percent {
+                r = r / 100.0 * 255.0
+                g = s.share()? * 255.0
+                b = s.share()? * 255.0
+            } else {
+                g = s.item()?
+                b = s.item()?
+            }
+            .Some(drawing.Color { r: color_byte(r), g: color_byte(g), b: color_byte(b), a: s.alpha()? })
+        }
+        "hsl" | "hsla" => {
+            if !s.take('(') { return .None }
+            let hue = s.turn()?
+            let saturation = std.f64.clamp(s.share()?, 0.0, 1.0)
+            let lightness = std.f64.clamp(s.share()?, 0.0, 1.0)
+            let (r, g, b) = color_of_hue(hue / 60.0, saturation, lightness)
+            .Some(drawing.Color { r: color_byte(r * 255.0), g: color_byte(g * 255.0), b: color_byte(b * 255.0), a: s.alpha()? })
+        }
+        "hwb" => {
+            if !s.take('(') { return .None }
+            let hue = s.turn()?
+            let white = std.f64.clamp(s.share()?, 0.0, 1.0)
+            let black = std.f64.clamp(s.share()?, 0.0, 1.0)
+            let (r, g, b) = color_of_hue(hue / 60.0, 1.0, 0.5)
+            let left = 1.0 - white - black
+            if left <= 0.0 {
+                let gray = white / (white + black)
+                r = gray
+                g = gray
+                b = gray
+            } else {
+                r = r * left + white
+                g = g * left + white
+                b = b * left + white
+            }
+            .Some(drawing.Color { r: color_byte(r * 255.0), g: color_byte(g * 255.0), b: color_byte(b * 255.0), a: s.alpha()? })
+        }
+        "transparent" => .Some(drawing.Color { r: 0, g: 0, b: 0, a: 0 })
+        _ => {
+            for (known, rgb) in COLOR_NAMES {
+                if known == name { return .Some(drawing.Color.rgb((rgb >> 16).to_u8(), (rgb >> 8 & 255).to_u8(), (rgb & 255).to_u8())) }
+            }
+            .None
+        }
+    }
+}
+
+/// The alpha at the end of a color, if there is one, and the bracket.
+fn Scan.alpha(mut s: Scan) -> Option<u8> {
+    let alpha: u8 = 255
+    s.spaces()
+    if s.now() != ')' {
+        s.take('/')
+        alpha = color_byte(s.share()? * 255.0)
+        s.spaces()
+    }
+    if s.take(')') { .Some(alpha) } else { .None }
+}
+
+fn color_of(text: str) -> Option<drawing.Color> {
+    let s = Scan { s: text }
+    let c = s.color()?
+    if s.ends() { .Some(c) } else { .None }
+}
+
+/// The transforms of an attribute, of which the last is done first. Nothing if there is an error in it.
+fn transform_of(text: str) -> Option<drawing.Transform> {
+    let s = Scan { s: text }
+    let t = drawing.Transform {}
+    loop {
+        s.comma()
+        if s.ends() { break }
+        let name = ""
+        while is_letter(s.now()) {
+            std.text.push_scalar(mut name, s.now().to_u32())
+            s.at += 1
+        }
+        s.spaces()
+        if !s.take('(') { return .None }
+        let n: Vec<f64> = []
+        while !s.take(')') {
+            if n.len() == 6 { return .None }
+            n.push(s.item()?)
+            s.spaces()
+        }
+        let count = n.len()
+        let one = match name {
+            "matrix" => if count == 6 { drawing.Transform { sx: n[0], ky: n[1], kx: n[2], sy: n[3], tx: n[4], ty: n[5] } } else { return .None }
+            "translate" => if count == 1 || count == 2 { drawing.Transform.translate(n[0], if count == 2 { n[1] } else { 0.0 }) } else { return .None }
+            "scale" => if count == 1 || count == 2 { drawing.Transform.scale(n[0], if count == 2 { n[1] } else { n[0] }) } else { return .None }
+            "rotate" => if count == 1 {
+                drawing.Transform.rotate(n[0])
+            } else if count == 3 {
+                drawing.Transform.rotate_at(n[0], drawing.Point.at(n[1], n[2]))
+            } else {
+                return .None
+            }
+            "skewX" => if count == 1 { drawing.Transform { kx: std.f64.tan(n[0] * std.f64.PI / 180.0) } } else { return .None }
+            "skewY" => if count == 1 { drawing.Transform { ky: std.f64.tan(n[0] * std.f64.PI / 180.0) } } else { return .None }
+            _ => { return .None }
+        }
+        t = one.then(t)
+    }
+    .Some(t)
+}
+
+/// How to fit a picture into a box.
+@derive(Copy, Eq, Show)
+struct Aspect {
+    /// 0 is at the start, 0.5 in the middle and 1 at the end.
+    x: f64 = 0.5
+    y: f64 = 0.5
+    /// Fill the whole box, instead of showing the whole picture.
+    slice: bool = false
+    /// Press or stretch it.
+    any: bool = false
+}
+
+fn aspect_of(text: str) -> Aspect {
+    let words: Vec<str> = []
+    for w in text.split(" ") { if !w.trim_view().is_empty() { words.push(w.trim()) } }
+    let at: u64 = 0
+    if words.len() > 0 && words[0] == "defer" { at = 1 }
+    if at >= words.len() { return Aspect {} }
+    let slice = at + 1 < words.len() && words[at + 1] == "slice"
+    let align = words[at].clone()
+    if align == "none" { return Aspect { slice, any: true } }
+    if align.len() != 8 { return Aspect {} }
+    Aspect { x: align_share(align[1..4]), y: align_share(align[5..8]), slice }
+}
+
+fn align_share(name: str) -> f64 { match name { "Min" | "min" => 0.0, "Max" | "max" => 1.0, _ => 0.5 } }
+
+/// From the box `from` to one of the size `w`, `h` at 0.
+fn Aspect.fit(a: Aspect, from: drawing.Rect, w: f64, h: f64) -> drawing.Transform {
+    let (sx, sy) = (w / from.w, h / from.h)
+    if !a.any {
+        sx = if a.slice { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }
+        sy = sx
+    }
+    let (x, y) = if a.any { (0.0f64, 0.0f64) } else { ((w - from.w * sx) * a.x, (h - from.h * sy) * a.y) }
+    drawing.Transform { sx, sy, tx: x - from.x * sx, ty: y - from.y * sy }
+}
+
+/// Four numbers with a size.
+fn view_box_of(text: str) -> Option<drawing.Rect> {
+    let s = Scan { s: text }
+    let (x, y, w, h) = (s.item()?, s.item()?, s.item()?, s.item()?)
+    if w > 0.0 && h > 0.0 { .Some(drawing.Rect.new(x, y, w, h)) } else { .None }
+}
+
+/// The points of a polygon, up to the first error.
+fn points_of(text: str) -> Vec<drawing.Point> {
+    let out: Vec<drawing.Point> = []
+    let s = Scan { s: text }
+    loop {
+        let .Some(x) = s.item() else { break }
+        let .Some(y) = s.item() else { break }
+        out.push(drawing.Point.at(x, y))
+    }
+    out
+}
+
+/// The path of an attribute, up to the first error in it.
+fn path_of(text: str) -> Draft {
+    let d = Draft {}
+    let s = Scan { s: text }
+    let p = PathReader {}
+    s.spaces()
+    if lower(s.now()) != 'm' { return d }
+    loop {
+        s.spaces()
+        if s.is_done() { break }
+        if !p.next(mut s, mut d) { break }
+    }
+    d
+}
+
+@derive(Copy)
+struct PathReader {
+    command: u8 = 0
+    /// Whether `control` is one of a cubic curve.
+    cubic: bool = false
+    at: drawing.Point = drawing.Point {}
+    start: drawing.Point = drawing.Point {}
+    /// The control point that a smooth curve mirrors.
+    control: Option<drawing.Point> = .None
+}
+
+fn Scan.point(mut s: Scan, from: drawing.Point) -> Option<drawing.Point> {
+    let x = s.item()?
+    let y = s.item()?
+    .Some(drawing.Point.at(from.x + x, from.y + y))
+}
+
+/// `0` or `1`, which need nothing between them.
+fn Scan.flag(mut s: Scan) -> Option<bool> {
+    s.spaces()
+    let c = s.now()
+    if c != '0' && c != '1' { return .None }
+    s.at += 1
+    s.comma()
+    .Some(c == '1')
+}
+
+fn PathReader.next(mut p: PathReader, mut s: Scan, mut d: Draft) -> bool {
+    if is_letter(s.now()) {
+        p.command = s.now()
+        s.at += 1
+    } else if p.command == 0 || lower(p.command) == 'z' {
+        return false
+    }
+    p.read(mut s, mut d).is_some()
+}
+
+fn PathReader.read(mut p: PathReader, mut s: Scan, mut d: Draft) -> Option<()> {
+    let relative = p.command >= 'a'
+    let from = if relative { p.at } else { drawing.Point {} }
+    let mirrored = if p.control is .Some(c) { drawing.Point.at(2.0 * p.at.x - c.x, 2.0 * p.at.y - c.y) } else { p.at }
+    let was_cubic = p.cubic
+    let control: Option<drawing.Point> = .None
+    match lower(p.command) {
+        'm' => {
+            p.at = s.point(from)?
+            p.start = p.at
+            d.move_to(p.at)
+            // More points are lines.
+            p.command = if relative { 'l' } else { 'L' }
+        }
+        'z' => {
+            d.close()
+            p.at = p.start
+        }
+        'l' => {
+            p.at = s.point(from)?
+            d.line_to(p.at)
+        }
+        'h' => {
+            p.at = drawing.Point.at(from.x + s.item()?, p.at.y)
+            d.line_to(p.at)
+        }
+        'v' => {
+            p.at = drawing.Point.at(p.at.x, from.y + s.item()?)
+            d.line_to(p.at)
+        }
+        'c' | 's' => {
+            let first = if lower(p.command) == 'c' { s.point(from)? } else if was_cubic { mirrored } else { p.at }
+            let second = s.point(from)?
+            p.at = s.point(from)?
+            d.cubic_to(first, second, p.at)
+            control = .Some(second)
+            p.cubic = true
+        }
+        'q' | 't' => {
+            let middle = if lower(p.command) == 'q' { s.point(from)? } else if was_cubic { p.at } else { mirrored }
+            p.at = s.point(from)?
+            d.quad_to(middle, p.at)
+            control = .Some(middle)
+            p.cubic = false
+        }
+        'a' => {
+            let (rx, ry, turned) = (s.item()?, s.item()?, s.item()?)
+            let large = s.flag()?
+            let clockwise = s.flag()?
+            let to = s.point(from)?
+            d.arc_to(p.at, Arc { rx: std.f64.abs(rx), ry: std.f64.abs(ry), turned, large, clockwise }, to)
+            p.at = to
+        }
+        _ => { return .None }
+    }
+    p.control = control
+    .Some(())
+}
+
+@derive(Copy)
+struct Arc { rx: f64, ry: f64, turned: f64, large: bool, clockwise: bool }
+
+/// A part of an ellipse as curves, by the notes on implementation of the standard.
+fn Draft.arc_to(mut d: Draft, from: drawing.Point, a: Arc, to: drawing.Point) {
+    if from == to { return }
+    let (rx, ry) = (a.rx, a.ry)
+    if !(rx > 0.0 && ry > 0.0) {
+        d.line_to(to)
+        return
+    }
+    let (sin, cos) = std.f64.sin_cos(a.turned * std.f64.PI / 180.0)
+    let (hx, hy) = ((from.x - to.x) / 2.0, (from.y - to.y) / 2.0)
+    let (x, y) = ((cos * hx + sin * hy) / rx, (cos * hy - sin * hx) / ry)
+    // Radii that are too short grow until they fit.
+    let far = x * x + y * y
+    if far > 1.0 {
+        let more = std.f64.sqrt(far)
+        rx *= more
+        ry *= more
+        x /= more
+        y /= more
+        far = 1.0
+    }
+    if !(far > 0.0) {
+        d.line_to(to)
+        return
+    }
+    // In a circle of radius 1.
+    let k = std.f64.sqrt(std.f64.max((1.0 - far) / far, 0.0))
+    if a.large == a.clockwise { k = 0.0 - k }
+    let (cx, cy) = (k * y, 0.0 - k * x)
+    let first = std.f64.atan2(y - cy, x - cx)
+    let sweep = std.f64.atan2(0.0 - y - cy, 0.0 - x - cx) - first
+    if a.clockwise && sweep < 0.0 { sweep += 2.0 * std.f64.PI }
+    if !a.clockwise && sweep > 0.0 { sweep -= 2.0 * std.f64.PI }
+    let place = drawing.Transform {
+        sx: rx * cos, ky: rx * sin, kx: 0.0 - ry * sin, sy: ry * cos, tx: (from.x + to.x) / 2.0, ty: (from.y + to.y) / 2.0,
+    }
+    let parts = std.f64.clamp(std.f64.ceil(std.f64.abs(sweep) / (std.f64.PI / 4.0) - 1.0e-6), 1.0, 8.0)
+    let step = sweep / parts
+    let arm = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    for i in 0..parts.to_u64() {
+        let (s0, c0) = std.f64.sin_cos(first + step * i.to_f64())
+        let (s1, c1) = std.f64.sin_cos(first + step * (i + 1).to_f64())
+        let end = if i + 1 == parts.to_u64() { to } else { place.apply(drawing.Point.at(cx + c1, cy + s1)) }
+        d.cubic_to(
+            place.apply(drawing.Point.at(cx + c0 - arm * s0, cy + s0 + arm * c0)), place.apply(drawing.Point.at(cx + c1 + arm * s1, cy + s1 - arm * c1)), end,
+        )
+    }
+}
+
+/// The colors that have a name.
+const COLOR_NAMES: [(str, u32); 147] = [
+    ("aliceblue", 0xf0f8ff), ("antiquewhite", 0xfaebd7), ("aqua", 0x00ffff), ("aquamarine", 0x7fffd4), ("azure", 0xf0ffff), ("beige", 0xf5f5dc),
+    ("bisque", 0xffe4c4), ("black", 0x000000), ("blanchedalmond", 0xffebcd), ("blue", 0x0000ff), ("blueviolet", 0x8a2be2), ("brown", 0xa52a2a),
+    ("burlywood", 0xdeb887), ("cadetblue", 0x5f9ea0), ("chartreuse", 0x7fff00), ("chocolate", 0xd2691e), ("coral", 0xff7f50),
+    ("cornflowerblue", 0x6495ed), ("cornsilk", 0xfff8dc), ("crimson", 0xdc143c), ("cyan", 0x00ffff), ("darkblue", 0x00008b), ("darkcyan", 0x008b8b),
+    ("darkgoldenrod", 0xb8860b), ("darkgray", 0xa9a9a9), ("darkgreen", 0x006400), ("darkgrey", 0xa9a9a9), ("darkkhaki", 0xbdb76b),
+    ("darkmagenta", 0x8b008b), ("darkolivegreen", 0x556b2f), ("darkorange", 0xff8c00), ("darkorchid", 0x9932cc), ("darkred", 0x8b0000),
+    ("darksalmon", 0xe9967a), ("darkseagreen", 0x8fbc8f), ("darkslateblue", 0x483d8b), ("darkslategray", 0x2f4f4f), ("darkslategrey", 0x2f4f4f),
+    ("darkturquoise", 0x00ced1), ("darkviolet", 0x9400d3), ("deeppink", 0xff1493), ("deepskyblue", 0x00bfff), ("dimgray", 0x696969),
+    ("dimgrey", 0x696969), ("dodgerblue", 0x1e90ff), ("firebrick", 0xb22222), ("floralwhite", 0xfffaf0), ("forestgreen", 0x228b22),
+    ("fuchsia", 0xff00ff), ("gainsboro", 0xdcdcdc), ("ghostwhite", 0xf8f8ff), ("gold", 0xffd700), ("goldenrod", 0xdaa520), ("gray", 0x808080),
+    ("green", 0x008000), ("greenyellow", 0xadff2f), ("grey", 0x808080), ("honeydew", 0xf0fff0), ("hotpink", 0xff69b4), ("indianred", 0xcd5c5c),
+    ("indigo", 0x4b0082), ("ivory", 0xfffff0), ("khaki", 0xf0e68c), ("lavender", 0xe6e6fa), ("lavenderblush", 0xfff0f5), ("lawngreen", 0x7cfc00),
+    ("lemonchiffon", 0xfffacd), ("lightblue", 0xadd8e6), ("lightcoral", 0xf08080), ("lightcyan", 0xe0ffff), ("lightgoldenrodyellow", 0xfafad2),
+    ("lightgray", 0xd3d3d3), ("lightgreen", 0x90ee90), ("lightgrey", 0xd3d3d3), ("lightpink", 0xffb6c1), ("lightsalmon", 0xffa07a),
+    ("lightseagreen", 0x20b2aa), ("lightskyblue", 0x87cefa), ("lightslategray", 0x778899), ("lightslategrey", 0x778899), ("lightsteelblue", 0xb0c4de),
+    ("lightyellow", 0xffffe0), ("lime", 0x00ff00), ("limegreen", 0x32cd32), ("linen", 0xfaf0e6), ("magenta", 0xff00ff), ("maroon", 0x800000),
+    ("mediumaquamarine", 0x66cdaa), ("mediumblue", 0x0000cd), ("mediumorchid", 0xba55d3), ("mediumpurple", 0x9370db), ("mediumseagreen", 0x3cb371),
+    ("mediumslateblue", 0x7b68ee), ("mediumspringgreen", 0x00fa9a), ("mediumturquoise", 0x48d1cc), ("mediumvioletred", 0xc71585),
+    ("midnightblue", 0x191970), ("mintcream", 0xf5fffa), ("mistyrose", 0xffe4e1), ("moccasin", 0xffe4b5), ("navajowhite", 0xffdead),
+    ("navy", 0x000080), ("oldlace", 0xfdf5e6), ("olive", 0x808000), ("olivedrab", 0x6b8e23), ("orange", 0xffa500), ("orangered", 0xff4500),
+    ("orchid", 0xda70d6), ("palegoldenrod", 0xeee8aa), ("palegreen", 0x98fb98), ("paleturquoise", 0xafeeee), ("palevioletred", 0xdb7093),
+    ("papayawhip", 0xffefd5), ("peachpuff", 0xffdab9), ("peru", 0xcd853f), ("pink", 0xffc0cb), ("plum", 0xdda0dd), ("powderblue", 0xb0e0e6),
+    ("purple", 0x800080), ("red", 0xff0000), ("rosybrown", 0xbc8f8f), ("royalblue", 0x4169e1), ("saddlebrown", 0x8b4513), ("salmon", 0xfa8072),
+    ("sandybrown", 0xf4a460), ("seagreen", 0x2e8b57), ("seashell", 0xfff5ee), ("sienna", 0xa0522d), ("silver", 0xc0c0c0), ("skyblue", 0x87ceeb),
+    ("slateblue", 0x6a5acd), ("slategray", 0x708090), ("slategrey", 0x708090), ("snow", 0xfffafa), ("springgreen", 0x00ff7f), ("steelblue", 0x4682b4),
+    ("tan", 0xd2b48c), ("teal", 0x008080), ("thistle", 0xd8bfd8), ("tomato", 0xff6347), ("turquoise", 0x40e0d0),
+    ("violet", 0xee82ee), ("wheat", 0xf5deb3), ("white", 0xffffff), ("whitesmoke", 0xf5f5f5), ("yellow", 0xffff00), ("yellowgreen", 0x9acd32),
+]

@@ -1,0 +1,217 @@
+/// SVG from strangers: nested without end, leading to itself, and with numbers that no picture has.
+namespace drawing_pictures
+
+const SVG_HEAD: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"100\" height=\"100\" font-family=\"Noto Sans\">"
+
+fn repeated(text: str, times: u64) -> str {
+    let made = ""
+    for _ in 0..times { made.push(text) }
+    made
+}
+
+/// Reads the inside of an SVG as a page and as pixels. Both may fail, but have to come to an end.
+fn try_svg(inside: str, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    try_svg_file(std.bytes.of_str("$SVG_HEAD$inside</svg>"), mut fonts)
+}
+
+fn try_svg_file(bytes: [u8], mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    let pictures = drawing.Pictures.new()
+    let page = to_page(bytes, mut fonts, mut pictures) catch { Error { .. } => { return } }
+    if page is .Some(page) { assert page.width > 0.0 && page.width < 1.0e9 && page.height > 0.0 && page.height < 1.0e9 }
+    try_pixels(bytes, mut fonts)
+}
+
+/// Something that is seen, after whatever a test puts before it.
+const SEEN: str = "<rect width=\"100\" height=\"100\" fill=\"red\"/>"
+
+test "SVG nested deeply" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        for name in ["g", "svg", "a", "switch", "text", "tspan", "clipPath", "mask", "pattern", "marker", "symbol", "defs"] {
+            for depth in [60u64, 900, 100_000] {
+                try_svg("${repeated("<$name>", depth)}$SEEN${repeated("</$name>", depth)}", mut fonts)
+                try_svg(repeated("<$name>", depth), mut fonts)
+            }
+        }
+        try_svg("<text>${repeated("<tspan x=\"1\" dy=\"1\" opacity=\".9\">a", 900)}${repeated("</tspan>", 900)}</text>", mut fonts)
+        try_svg("${repeated("<g opacity=\".9\" transform=\"scale(1.1)\" clip-path=\"url(#c)\">", 900)}$SEEN${repeated("</g>", 900)}<clipPath id=\"c\">$SEEN</clipPath>", mut fonts)
+    }
+}
+
+test "SVG that leads to itself" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        for inside in [
+            "<g id=\"a\"><use xlink:href=\"#a\"/></g>", "<use id=\"a\" xlink:href=\"#a\"/>", "<g id=\"a\"><use xlink:href=\"#b\"/></g><g id=\"b\"><use xlink:href=\"#a\"/></g>",
+            "<symbol id=\"a\"><use xlink:href=\"#a\"/></symbol><use xlink:href=\"#a\"/>",
+            "<linearGradient id=\"a\" xlink:href=\"#b\"/><linearGradient id=\"b\" xlink:href=\"#a\"/><rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>",
+            "<pattern id=\"a\" width=\"1\" height=\"1\"><rect width=\"9\" height=\"9\" fill=\"url(#a)\"/></pattern><rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>",
+            "<pattern id=\"a\" xlink:href=\"#a\" width=\"1\" height=\"1\"/><rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>",
+            "<clipPath id=\"a\" clip-path=\"url(#a)\"><rect width=\"9\" height=\"9\" clip-path=\"url(#a)\"/></clipPath><rect width=\"9\" height=\"9\" clip-path=\"url(#a)\"/>",
+            "<mask id=\"a\" mask=\"url(#a)\"><rect width=\"9\" height=\"9\" fill=\"white\" mask=\"url(#a)\"/></mask><rect width=\"9\" height=\"9\" mask=\"url(#a)\"/>",
+            "<marker id=\"a\"><path d=\"M0 0L9 9\" marker-end=\"url(#a)\"/></marker><path d=\"M0 0L9 9\" marker-end=\"url(#a)\"/>",
+            "<text id=\"a\">x<tref xlink:href=\"#a\"/></text>", "<text><textPath id=\"a\" xlink:href=\"#a\">x</textPath></text>",
+            "<style>g{fill:inherit}</style><g fill=\"currentColor\" color=\"currentColor\"><rect width=\"9\" height=\"9\"/></g>",
+        ] { try_svg("$inside$SEEN", mut fonts) }
+    }
+}
+
+/// Whether an SVG becomes a picture of the right size, for files that keep the reader busy until it stops.
+fn is_drawn(inside: str, mut fonts: drawing_text.TextFonts) -> bool needs { drawing_fonts.FontFiles } {
+    let made = decode(std.bytes.of_str("$SVG_HEAD$inside</svg>"), mut fonts) catch { Error { .. } => { return false } }
+    made.width == 512 && made.height == 512 && made.rgba.len() == 512 * 512 * 4
+}
+
+/// Ten copies of ten copies, nine times, of something.
+fn copies_are_drawn(leaf: str) -> bool needs { drawing_fonts.FontFiles } {
+    let fonts = test_fonts()
+    let inside = "<defs><linearGradient id=\"g\"><stop/><stop offset=\"1\" stop-color=\"red\"/></linearGradient><clipPath id=\"c\"><circle r=\"30\"/><rect width=\"9\" height=\"9\"/></clipPath><mask id=\"m\"><circle r=\"30\" fill=\"#fff\"/></mask><g id=\"l0\">$leaf</g>"
+    for i in 1..10 { inside.push("<g id=\"l$i\">${repeated("<use xlink:href=\"#l${i - 1}\"/>", 10)}</g>") }
+    is_drawn("$inside</defs><use xlink:href=\"#l9\"/>", mut fonts)
+}
+
+test "SVG with a billion shapes" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert copies_are_drawn(SEEN)
+        assert copies_are_drawn("<g mask=\"url(#m)\">$SEEN</g>")
+    }
+}
+
+test "SVG with a billion texts" { provide { drawing_fonts.FontFiles.Nothing } { assert copies_are_drawn("<text y=\"50\">Many letters</text>") } }
+
+test "SVG with a billion clips" {
+    provide { drawing_fonts.FontFiles.Nothing } { assert copies_are_drawn("<circle r=\"40\" fill=\"url(#g)\" clip-path=\"url(#c)\"/>") }
+}
+
+test "SVG with a billion layers" { provide { drawing_fonts.FontFiles.Nothing } { assert copies_are_drawn("<g opacity=\".5\">$SEEN$SEEN</g>") } }
+
+/// Paints or clips in each other, twelve deep and each used six times.
+fn are_drawn_in_each_other(name: str, use: str) -> bool needs { drawing_fonts.FontFiles } {
+    let fonts = test_fonts()
+    let inside = "<defs>"
+    for i in 0..12 {
+        let shape = "<path d=\"M0 0L9 9 18 0 27 9 90 90 0 90\" $use=\"url(#l${if i == 0 { 99 } else { i - 1 }})\"/>"
+        inside.push("<$name id=\"l$i\" width=\"10\" height=\"10\">${repeated(shape, 6)}</$name>")
+    }
+    is_drawn("$inside</defs><path d=\"M0 0L9 9 18 0 27 9 90 90 0 90\" $use=\"url(#l11)\"/>", mut fonts)
+}
+
+test "SVG with patterns and markers in each other" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert are_drawn_in_each_other("pattern", "fill")
+        assert are_drawn_in_each_other("marker", "marker-mid")
+    }
+}
+
+test "SVG with clips and masks in each other" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert are_drawn_in_each_other("clipPath", "clip-path")
+        assert are_drawn_in_each_other("mask", "mask")
+    }
+}
+
+test "SVG with millions of commands and rules" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        for part in ["l1 1 ", "a9 5 3 0 1 7 8", "q9 5 3 0t1 7", "zm1 1", "c1e9 0 0 1e9 5 5", "h1"] {
+            let path = repeated(part, 1_000_000 / part.len())
+            assert is_drawn("<path d=\"M0 0$path\" stroke=\"red\"/>", mut fonts)
+        }
+        let path = repeated("l9 9 9-9", 20_000)
+        assert is_drawn("<path d=\"M0 0$path\" stroke=\"red\" stroke-width=\"3\" stroke-dasharray=\".001\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>", mut fonts)
+        assert is_drawn("<marker id=\"a\">$SEEN</marker><path d=\"M0 0$path\" marker-mid=\"url(#a)\"/>", mut fonts)
+        assert is_drawn("<style>${repeated("g g > g *:first-child, a[b~=c] + g{fill:red}", 20_000)}</style>${repeated("<g class=\"a\">$SEEN</g>", 5000)}", mut fonts)
+    }
+}
+
+test "SVG with very long text" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let path = repeated("l9 9 9-9", 20_000)
+        let words = repeated("A few words ", 30_000)
+        assert is_drawn("<text y=\"9\">$words</text>", mut fonts)
+        assert is_drawn("<text x=\"${repeated("1 ", 50_000)}\" rotate=\"${repeated("7 ", 50_000)}\">$words</text>", mut fonts)
+        assert is_drawn("<text>${repeated("<tspan>a</tspan>", 40_000)}</text>", mut fonts)
+        assert is_drawn("<text><textPath path=\"M0 0$path\">$words</textPath></text>", mut fonts)
+        assert is_drawn("<text fill=\"none\" stroke=\"red\" text-decoration=\"underline\">$words</text>", mut fonts)
+        assert is_drawn("<polygon points=\"${repeated("1,2 ", 200_000)}\"/>", mut fonts)
+        assert is_drawn("<rect width=\"9\" height=\"9\" transform=\"${repeated("scale(9)", 50_000)}\"/>", mut fonts)
+        assert is_drawn("<linearGradient id=\"a\">${repeated("<stop offset=\".5\"/>", 50_000)}</linearGradient>${repeated("<rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>", 2000)}", mut fonts)
+    }
+}
+
+test "SVG with numbers that make no sense" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        for n in ["1e308", "-1e308", "1e999", "-1", "0", "1e-300", "1e30", "NaN", "", "1e", "-", ".", "1e9%", "1e9em", "99999999999999999999999"] {
+            try_svg_file(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$n\" height=\"$n\">$SEEN</svg>"), mut fonts)
+            try_svg_file(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"$n\" viewBox=\"0 $n $n 9\">$SEEN</svg>"), mut fonts)
+            try_svg_file(std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect x=\"$n\" width=\"9\" height=\"$n\"/><text x=\"$n\" font-size=\"$n\">a</text></svg>"), mut fonts)
+            for inside in [
+                "<rect x=\"$n\" y=\"$n\" width=\"$n\" height=\"$n\" rx=\"$n\"/>", "<circle r=\"$n\" cx=\"$n\"/>", "<path d=\"M$n $n A$n 5 $n 0 1 $n 9 C$n $n 1 1 $n $n\" stroke=\"red\"/>",
+                "<g transform=\"scale($n) rotate($n) skewX($n) matrix(1 $n $n 1 $n 5)\" stroke=\"red\">$SEEN</g>",
+                "<path d=\"M0 0H90V90Q$n 5 9 9\" stroke=\"red\" stroke-width=\"$n\" stroke-miterlimit=\"$n\" stroke-dasharray=\"$n 1\" stroke-dashoffset=\"$n\"/>",
+                "<path d=\"M0 0H90\" stroke=\"red\" stroke-dasharray=\"1 2\" stroke-dashoffset=\"$n\"/>",
+                "<linearGradient id=\"a\" x1=\"$n\" x2=\"$n\" gradientTransform=\"scale($n)\" spreadMethod=\"repeat\"><stop offset=\"$n\"/><stop offset=\"1\"/></linearGradient><rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>",
+                "<linearGradient id=\"a\" x2=\"1e-9\" spreadMethod=\"reflect\"><stop offset=\"$n\"/><stop offset=\"1\"/></linearGradient><rect width=\"90\" height=\"90\" fill=\"url(#a)\"/>",
+                "<radialGradient id=\"a\" r=\"$n\" fx=\"$n\" fr=\"$n\" spreadMethod=\"repeat\"><stop offset=\"0\"/><stop offset=\"1\"/></radialGradient><rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>",
+                "<pattern id=\"a\" width=\"$n\" height=\"1\" patternUnits=\"userSpaceOnUse\" patternTransform=\"scale($n)\">$SEEN</pattern><rect width=\"99\" height=\"99\" fill=\"url(#a)\"/>",
+                "<pattern id=\"a\" width=\".001\" height=\".001\" viewBox=\"0 0 $n 1\">$SEEN</pattern><rect width=\"$n\" height=\"99\" fill=\"url(#a)\"/>",
+                "<mask id=\"a\" x=\"$n\" width=\"$n\" height=\"$n\"><rect width=\"$n\" height=\"9\" fill=\"#fff\"/></mask><rect width=\"$n\" height=\"99\" mask=\"url(#a)\"/>",
+                "<marker id=\"a\" markerWidth=\"$n\" markerHeight=\"9\" refX=\"$n\" orient=\"$n\" viewBox=\"0 0 $n 5\">$SEEN</marker><path d=\"M0 0L9 9\" stroke-width=\"$n\" marker-end=\"url(#a)\"/>",
+                "<text x=\"$n\" dx=\"$n\" rotate=\"$n\" font-size=\"$n\">ab</text>", "<text y=\"9\" letter-spacing=\"$n\" word-spacing=\"$n\" textLength=\"$n\">a b</text>",
+                "<text y=\"9\" textLength=\"$n\" lengthAdjust=\"spacingAndGlyphs\" baseline-shift=\"$n\">a b</text>", "<text y=\"9\" stroke=\"red\" stroke-width=\"$n\" text-decoration=\"underline\" font-weight=\"$n\">a</text>",
+                "<text x=\"$n\"><textPath startOffset=\"$n\" path=\"M0 0H$n V9\">a b</textPath></text>",
+                "<svg x=\"$n\" width=\"$n\" height=\"$n\" viewBox=\"$n $n 5 5\">$SEEN</svg>", "<g opacity=\"$n\" clip-path=\"url(#a)\"><rect width=\"$n\" height=\"5\"/></g><clipPath id=\"a\"><circle r=\"$n\"/></clipPath>",
+                "<filter id=\"a\" width=\"$n\"><feDropShadow dx=\"$n\" dy=\"$n\" stdDeviation=\"$n\"/></filter><rect width=\"9\" height=\"9\" filter=\"url(#a)\"/>",
+            ] { try_svg("$inside$SEEN", mut fonts) }
+        }
+    }
+}
+
+test "SVG files, cut and damaged" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let d = Dice { state: 17 }
+        for (name, _) in SVG_FILES {
+            let bytes = office_fixtures.bytes("${FIXTURES}svg-$name.svg")?
+            for end in 0..bytes.len() { if end % 41 == 0 { try_page_of_svg(bytes[0..end], mut fonts) } }
+            for round in 0..60 {
+                let bad = bytes.clone()
+                for _ in 0..1 + d.next(6) {
+                    let at = d.next(bad.len())
+                    // Mostly letters that mean something in numbers, paths and XML.
+                    let some = "0123456789.-e%<>/\"'#;:{}() aAcCsSmMzZ"
+                    bad[at] = if d.next(5) == 0 { d.next(256).to_u8() } else { some.byte(d.next(some.len())) }
+                }
+                if round % 20 == 0 { try_svg_file(bad, mut fonts) } else { try_page_of_svg(bad, mut fonts) }
+            }
+        }
+    }
+}
+
+fn try_page_of_svg(bytes: [u8], mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    let pictures = drawing.Pictures.new()
+    let _ = to_page(bytes, mut fonts, mut pictures) catch { Error { .. } => .None }
+}
+
+/// Whether an SVG that is nested as deeply as the reader allows comes to an end.
+fn deep_is_read(name: str, more: str) -> bool needs { drawing_fonts.FontFiles } {
+    let fonts = test_fonts()
+    let inside = "<mask id=\"m\"><circle r=\"70\" fill=\"#fff\"/></mask><clipPath id=\"c\"><circle r=\"60\"/></clipPath>"
+    let _ = is_drawn("$inside${repeated("<$name $more>", 1020)}$SEEN${repeated("</$name>", 1020)}", mut fonts)
+    is_drawn("$inside${repeated("<$name $more>", 60)}$SEEN${repeated("</$name>", 60)}", mut fonts)
+}
+
+test "SVG nested deeply fits the stack of a task" {
+    provide { std.tasks.PoolTasks, drawing_fonts.FontFiles.Nothing } {
+        scope(max_concurrency = 3) {
+            let groups = fork { deep_is_read("g", "opacity=\".9\" mask=\"url(#m)\"") }
+            let pages = fork { deep_is_read("svg", "clip-path=\"url(#c)\"") }
+            let texts = fork { deep_is_read("text", "") && deep_is_read("tspan", "") }
+            assert std.tasks.Task.join_ok(move groups)
+            assert std.tasks.Task.join_ok(move pages)
+            assert std.tasks.Task.join_ok(move texts)
+        }
+    }
+}

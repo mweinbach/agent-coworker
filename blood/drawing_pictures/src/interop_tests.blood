@@ -1,0 +1,233 @@
+/// Compares with what Rust makes, see `crates/cowork-office/src/blood_interop/pictures.rs`.
+namespace drawing_pictures
+
+const FIXTURES: str = "interop/drawing_pictures/"
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { try { v.get(name)? } catch { NotFound => std.json.Value.Null } }
+
+fn number_of(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+
+/// Rust counts with fewer digits.
+fn is_same(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= std.f64.max(std.f64.abs(b) * 0.00002, 0.0015) }
+
+/// Empty when the numbers are the same, or else both.
+fn numbers_differ(what: str, made: [f64], wanted: std.json.Value) -> str {
+    let same = made.len == wanted.len()
+    for i in 0..made.len { same = same && is_same(made[i], number_of(wanted, i)) }
+    if same { return "" }
+    let out = "$what:"
+    for x in made { out.push(" $x") }
+    out.push(" instead of")
+    for i in 0..wanted.len() { out.push(" ${number_of(wanted, i)}") }
+    out
+}
+
+fn color_numbers(c: drawing.Color) -> Vec<f64> { [c.r.to_f64(), c.g.to_f64(), c.b.to_f64(), c.a.to_f64()] }
+
+fn rect_numbers(r: drawing.Rect) -> Vec<f64> { [r.x, r.y, r.w, r.h] }
+
+/// The letter of each part of a path, and all of its numbers.
+fn path_differs(made: drawing.Path, wanted: std.json.Value) -> str {
+    let at: u64 = 0
+    for i in 0..made.segments.len() {
+        let (name, points): (str, Vec<drawing.Point>) = match made.segments[i] {
+            .Move(a) => ("M", [a])
+            .Line(a) => ("L", [a])
+            .Quad(a, b) => ("Q", [a, b])
+            .Cubic(a, b, c) => ("C", [a, b, c])
+            .Close => ("Z", [])
+        }
+        let same = if wanted.at_view(at) is .Some(x) { (x.as_str() ?? "?") == name } else { false }
+        at += 1
+        for p in points {
+            same = same && is_same(p.x, number_of(wanted, at)) && is_same(p.y, number_of(wanted, at + 1))
+            at += 2
+        }
+        if !same { return "part $i of the path is $name with ${points.len()} points, starting at ${made.segments[0]}" }
+    }
+    if at == wanted.len() { "" } else { "the path is too short: $at of ${wanted.len()}" }
+}
+
+fn picture_differs(id: drawing.PictureId, pictures: drawing.Pictures, wanted: std.json.Value) -> str {
+    let .Some(kept) = pictures.get_view(id) else { return "no picture" }
+    let size = numbers_differ("size of a picture", [kept.picture.width.to_f64(), kept.picture.height.to_f64()], field(wanted, "size"))
+    if !size.is_empty() { return size }
+    let made = std.text.to_hex(kept.picture.rgba)
+    let rgba = field(wanted, "rgba").as_str() ?? ""
+    if made == rgba { "" } else { "pixels $made instead of $rgba" }
+}
+
+fn stops_differ(made: [drawing.GradientStop], wanted: std.json.Value) -> str {
+    if made.len != wanted.len() { return "number of stops" }
+    for i in 0..made.len {
+        let .Some(s) = wanted.at_view(i) else { return "no stop" }
+        let .Some(color) = s.at_view(1) else { return "no color of a stop" }
+        let differs = numbers_differ("color of a stop", color_numbers(made[i].color), color)
+        if !differs.is_empty() { return differs }
+        if !is_same(made[i].offset, number_of(s, 0)) { return "place of a stop" }
+    }
+    ""
+}
+
+fn first_of(parts: Vec<str>) -> str {
+    for p in parts { if !p.is_empty() { return p.clone() } }
+    ""
+}
+
+fn fill_differs(made: Option<drawing.Fill>, pictures: drawing.Pictures, wanted: std.json.Value) -> str {
+    let .Some(fill) = made else { return if wanted.len() == 0 { "" } else { "no fill" } }
+    match fill {
+        .Solid(c) => numbers_differ("fill", color_numbers(c), field(wanted, "solid"))
+        .Linear { from, to, stops } => first_of([numbers_differ("gradient", [from.x, from.y, to.x, to.y], field(wanted, "linear")), stops_differ(stops, field(wanted, "stops"))])
+        .Radial { center, radius, stops } => first_of([numbers_differ("gradient", [center.x, center.y, radius], field(wanted, "radial")), stops_differ(stops, field(wanted, "stops"))])
+        .Tile { picture, tile, smooth: _ } => first_of([numbers_differ("tile", rect_numbers(tile), field(wanted, "tile")), picture_differs(picture, pictures, field(wanted, "picture"))])
+    }
+}
+
+fn stroke_differs(made: Option<drawing.Stroke>, wanted: std.json.Value) -> str {
+    let .Some(s) = made else { return if wanted.len() == 0 { "" } else { "no line" } }
+    let cap = match s.cap { .Butt => "butt", .Round => "round", .Square => "square" }
+    let join = match s.join { .Miter => "miter", .Round => "round", .Bevel => "bevel" }
+    first_of([
+        numbers_differ("color of the line", color_numbers(s.color), field(wanted, "color")),
+        if is_same(s.width, field(wanted, "width").as_f64() ?? -1.0) { "" } else { "width ${s.width}" },
+        numbers_differ("dashes", s.dash, field(wanted, "dash")),
+        if (field(wanted, "cap").as_str() ?? "") == cap && (field(wanted, "join").as_str() ?? "") == join { "" } else { "ends $cap or corners $join" },
+    ])
+}
+
+fn transform_numbers(t: drawing.Transform) -> Vec<f64> { [t.sx, t.ky, t.kx, t.sy, t.tx, t.ty] }
+
+/// Empty when the steps are the same, or else what differs first.
+fn steps_differ(made: [drawing.Op], pictures: drawing.Pictures, wanted: std.json.Value) -> str {
+    if made.len != wanted.len() { return "${made.len} steps instead of ${wanted.len()}" }
+    for i in 0..made.len {
+        let .Some(w) = wanted.at_view(i) else { return "no step" }
+        let differs = match made[i] {
+            .Path(p) => first_of([
+                path_differs(p.path, field(w, "path")), fill_differs(p.fill, pictures, field(w, "fill")), stroke_differs(p.stroke, field(w, "stroke")),
+                if p.even_odd == (field(w, "evenOdd").as_bool() ?? false) { "" } else { "rule of the fill" },
+            ])
+            .Picture(p) => first_of([
+                picture_differs(p.picture, pictures, field(w, "picture")), numbers_differ("place", rect_numbers(p.rect), field(w, "rect")),
+                if p.crop is .Some(c) { numbers_differ("part", rect_numbers(c), field(w, "crop")) } else if field(w, "crop").len() == 0 { "" } else { "no part" },
+            ])
+            .Group(g) => first_of([
+                numbers_differ("transform", transform_numbers(g.transform), field(w, "transform")),
+                path_differs(g.clip ?? drawing.Path {}, field(w, "clip")), steps_differ(g.ops, pictures, field(w, "group")),
+            ])
+            .Glyphs(run) => first_of([
+                if (field(w, "text").as_str() ?? "?") == run.text { "" } else { "text ${run.text}" },
+                numbers_differ("place of the text", [run.x, run.y], field(w, "at")), numbers_differ("color of the text", color_numbers(run.color), field(w, "color")),
+                if is_same(run.size, field(w, "size").as_f64() ?? -1.0) { "" } else { "size ${run.size}" },
+                if is_same(run.width, field(w, "width").as_f64() ?? -1.0) { "" } else { "width ${run.width}" },
+            ])
+            _ => "a step of another kind"
+        }
+        if !differs.is_empty() { return "step $i: $differs" }
+    }
+    ""
+}
+
+/// How many pixels in a thousand have a color that differs by more than `more`, as they look on white and black.
+fn compared(a: drawing.Picture, b: drawing.Picture, more: u64) -> u64 {
+    if a.width != b.width || a.height != b.height { return 1000 }
+    let count: u64 = 0
+    for i in 0..a.rgba.len() / 4 {
+        let most: u64 = 0
+        let (p, q) = (a.rgba[i * 4 + 3].to_u64(), b.rgba[i * 4 + 3].to_u64())
+        for c in 0..4 {
+            let (x, y) = if c == 3 { (p, q) } else { (a.rgba[i * 4 + c].to_u64() * p / 255, b.rgba[i * 4 + c].to_u64() * q / 255) }
+            most = std.num.max(most, if x > y { x - y } else { y - x })
+        }
+        if most > more { count += 1 }
+    }
+    (count * 1000 + 999) / (a.rgba.len() / 4)
+}
+
+fn test_fonts() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+fn wanted_pixels(name: str) -> drawing.Picture needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = office_fixtures.bytes("$FIXTURES$name.png")?
+    drawing_raster.decode(bytes) catch { drawing_raster.Error { message } => { fail Error { message: message.clone() } } }
+}
+
+/// Writes what was drawn into this folder, if there is one, for a look at it.
+const SHOWN: str = "../target/drawing_pictures"
+
+fn show(name: str, made: drawing.Picture) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(SHOWN)? { return }
+    let png = drawing_raster.encode_png(made) catch { drawing_raster.Error { .. } => { return } }
+    std.sys.Fs.write("$SHOWN/$name.png", png)?
+}
+
+/// Empty when a picture has the steps and pixels that Rust gives.
+fn picture_is_wrong(name: str) -> str needs { std.sys.Fs, drawing_fonts.FontFiles } fails { std.sys.IoError, std.Malformed, std.json.Bad, Error } {
+    let bytes = office_fixtures.bytes("$FIXTURES$name")?
+    let wanted = office_fixtures.json("$FIXTURES$name.json")?
+    let fonts = test_fonts()
+    let pictures = drawing.Pictures.new()
+    let .Some(page) = to_page(bytes, mut fonts, mut pictures)? else { return "$name: no page" }
+    let differs = first_of([numbers_differ("size", [page.width, page.height], field(wanted, "size")), steps_differ(page.ops, pictures, field(wanted, "steps"))])
+    let made = decode(bytes, mut fonts)?
+    show(name, made)?
+    let share = compared(made, wanted_pixels(name)?, 32)
+    if !differs.is_empty() { return "$name: $differs" }
+    if share > 20 { "$name: $share of 1000 pixels differ" } else { "" }
+}
+
+/// Whether `drawing_text` lays out text yet.
+fn has_text() -> bool needs { drawing_fonts.FontFiles } {
+    let fonts = test_fonts()
+    drawing_text.measure(mut fonts, "text", drawing_text.TextStyle {}) > 0.0
+}
+
+test "metafiles and PICT are drawn as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let wrong = ""
+        for name in [
+            "emf-shapes.emf", "emf-pens.emf", "emf-paths.emf", "emf-places.emf", "emf-pictures.emf", "emf-gradients.emf", "wmf-shapes.wmf", "wmf-pictures.wmf",
+            "pict-shapes.pict", "pict-regions.pict", "pict-pixels.pict", "pict-first.pict",
+        ] {
+            let differs = picture_is_wrong(name)?
+            if !differs.is_empty() { wrong.push("$differs\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+test "text in metafiles and PICT is drawn as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        if !has_text() { return }
+        let wrong = ""
+        for name in ["emf-text.emf", "wmf-text.wmf", "pict-text.pict"] {
+            let differs = picture_is_wrong(name)?
+            if !differs.is_empty() { wrong.push("$differs\n") }
+        }
+        assert wrong == ""
+    }
+}
+
+test "packed bitmaps are read as in Rust" {
+    provide { std.sys.Host } {
+        let bytes = office_fixtures.bytes("${FIXTURES}bitmap.dib")?
+        assert decode_bitmap(bytes) == .Some(wanted_pixels("bitmap.dib")?)
+        for n in 0..bytes.len() - 1 { assert decode_bitmap(bytes[0..n]) != .Some(wanted_pixels("bitmap.dib")?) }
+    }
+}
+
+test "the comparison sees what differs" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let pictures = drawing.Pictures.new()
+        let .Some(page) = to_page(office_fixtures.bytes("${FIXTURES}emf-shapes.emf")?, mut fonts, mut pictures)? else { fail Error { message: "no page" } }
+        let wanted = office_fixtures.json("${FIXTURES}emf-shapes.emf.json")?
+        assert steps_differ(page.ops, pictures, field(wanted, "steps")) == ""
+        if page.ops[0] is .Path(p) {
+            let moved = drawing.Transform.translate(0.0, 0.01)
+            page.ops[0] = .Path(drawing.PathOp { path: p.path.transformed(moved), fill: p.fill.clone(), stroke: p.stroke.clone(), even_odd: p.even_odd })
+        }
+        assert steps_differ(page.ops, pictures, field(wanted, "steps")).starts_with("step 0: part 0 of the path")
+        assert compared(wanted_pixels("emf-shapes.emf")?, wanted_pixels("emf-gradients.emf")?, 32) > 100
+    }
+}

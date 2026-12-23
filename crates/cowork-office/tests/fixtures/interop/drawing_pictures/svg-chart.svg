@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="140" viewBox="0 0 240 140" role="img">
+  <defs><clipPath id="plot"><rect x="30" y="10" width="200" height="110"></rect></clipPath></defs>
+  <g class="grid" stroke="#e5e7eb" stroke-width="1" shape-rendering="crispEdges"><path d="M30.5 20.5H230"/><path d="M30.5 53.5H230"/><path d="M30.5 86.5H230"/></g>
+  <g class="axis" stroke="#374151" fill="none"><path class="domain" d="M30.5,10V120.5H230"/><g class="tick" transform="translate(30.5,20.5)"><line x2="-6"></line></g><g class="tick" transform="translate(30.5,86.5)"><line x2="-6"></line></g></g>
+  <g clip-path="url(#plot)">
+    <g fill="#2563eb"><rect x="40" y="60" width="18" height="60"/><rect x="70" y="40" width="18" height="80"/><rect x="100" y="75" width="18" height="45" fill="#93c5fd"/></g>
+    <path fill="rgba(220, 38, 38, 0.2)" d="M130,120L130,90C140,85,150,40,160,50C175,60,180,30,200,35L225,20L225,120Z"/>
+    <path fill="none" stroke="#dc2626" stroke-width="2" stroke-linejoin="round" d="M130,90C140,85,150,40,160,50C175,60,180,30,200,35L225,20"/>
+    <g fill="#fff" stroke="#dc2626" stroke-width="1.5"><circle cx="130" cy="90" r="3"/><circle cx="160" cy="50" r="3"/><circle cx="200" cy="35" r="3"/></g>
+  </g>
+</svg>

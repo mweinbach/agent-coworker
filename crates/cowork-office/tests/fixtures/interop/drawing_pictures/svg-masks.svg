@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="120">
+  <defs>
+    <linearGradient id="fade"><stop stop-color="white"/><stop offset="1" stop-color="black"/></linearGradient>
+    <mask id="a"><rect x="5" y="5" width="50" height="50" fill="url(#fade)"/></mask>
+    <mask id="b" maskUnits="userSpaceOnUse" x="70" y="10" width="30" height="30"><rect x="0" y="0" width="240" height="120" fill="#fff"/></mask>
+    <mask id="c" maskContentUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".4" fill="#0f0"/></mask>
+    <mask id="d" mask-type="alpha"><rect x="185" y="5" width="50" height="50" fill="#000" fill-opacity=".4"/></mask>
+    <mask id="e" mask="url(#e2)"><rect x="5" y="65" width="50" height="50" fill="#fff"/></mask>
+    <mask id="e2"><circle cx="30" cy="90" r="20" fill="#ccc"/></mask>
+    <mask id="empty"/>
+    <mask id="white"><path d="M70 70H110L90 110z" fill="#fff"/></mask>
+    <mask id="self"><rect x="125" y="65" width="50" height="50" fill="#888" mask="url(#self)"/></mask>
+    <mask id="turned"><circle cx="210" cy="90" r="25" fill="white"/><circle cx="210" cy="90" r="10" fill="black"/></mask>
+  </defs>
+  <rect x="5" y="5" width="50" height="50" fill="#c60" mask="url(#a)"/>
+  <rect x="65" y="5" width="50" height="50" fill="#06c" mask="url(#b)"/>
+  <rect x="125" y="5" width="50" height="50" fill="#60c" mask="url(#c)"/>
+  <rect x="185" y="5" width="50" height="50" fill="#c06" mask="url(#d)"/>
+  <rect x="5" y="65" width="50" height="50" fill="#363" mask="url(#e)"/>
+  <g mask="url(#white)"><rect x="65" y="65" width="50" height="50" fill="#633"/></g>
+  <rect x="125" y="65" width="50" height="50" fill="#336" mask="url(#self)"/>
+  <rect x="125" y="65" width="50" height="10" mask="url(#empty)"/>
+  <g transform="rotate(10 210 90)"><rect x="185" y="65" width="50" height="50" fill="#0aa" mask="url(#turned)"/></g>
+</svg>

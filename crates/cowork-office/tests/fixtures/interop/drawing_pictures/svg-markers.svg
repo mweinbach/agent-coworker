@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="140">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z"/></marker>
+    <marker id="dot" markerWidth="4" markerHeight="4" refX="2" refY="2"><circle cx="2" cy="2" r="2" fill="red"/></marker>
+    <marker id="box" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="5" refY="5" orient="45"><rect width="20" height="20" fill="#0a0"/></marker>
+    <marker id="open" overflow="visible" orient="auto"><path d="M-4 -2L0 0L-4 2" fill="none" stroke="context-stroke"/></marker>
+    <marker id="none" markerWidth="0"><rect width="5" height="5"/></marker>
+    <marker id="fill" markerWidth="4" markerHeight="4" refX="2" refY="2"><rect width="4" height="4" fill="context-fill"/></marker>
+  </defs>
+  <path d="M20 20L60 20L60 50" fill="none" stroke="#333" stroke-width="2" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <polyline points="90,20 110,50 130,20 150,50" fill="none" stroke="#339" stroke-width="2" marker-mid="url(#dot)" marker-end="url(#box)"/>
+  <path d="M170 40C170 10 200 10 200 40S230 60 225 20" fill="none" stroke="#c60" stroke-width="2" style="marker:url(#open)"/>
+  <polygon points="20,80 60,80 40,110" fill="#cde" stroke="#456" stroke-width="2" marker-mid="url(#arrow)" marker-start="url(#dot)" marker-end="url(#fill)"/>
+  <line x1="90" y1="80" x2="130" y2="110" stroke="#a0a" stroke-width="3" marker-end="url(#arrow)" marker-start="url(#none)"/>
+  <path d="M150 80H180V110H150z M160 90h10v10" fill="#eee" stroke="#000" marker-mid="url(#fill)" marker-start="url(#fill)" marker-end="url(#dot)" paint-order="markers stroke"/>
+  <rect x="200" y="80" width="30" height="20" fill="#fe9" stroke="#960" marker-mid="url(#dot)"/>
+  <path d="M20 130H60" marker-end="url(#arrow)" fill="none"/>
+</svg>

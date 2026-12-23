@@ -1,0 +1,226 @@
+/// The values that an element of an SVG file has, or takes from those around it.
+namespace drawing_pictures
+
+@derive(Copy, Eq, Show)
+enum Paint {
+    None
+    Color(drawing.Color)
+    /// A gradient or pattern, and the color for a shape that it can't fill.
+    Server { node: u64, instead: Option<drawing.Color> }
+    /// That of the shape with this marker, or of `use`.
+    ContextFill
+    ContextStroke
+}
+
+@derive(Copy, Eq, Show)
+enum PaintStep { Fill, Line, Markers }
+
+@derive(Copy, Eq, Show)
+enum Anchor { Start, Middle, End }
+
+struct Style {
+    color: drawing.Color = drawing.BLACK
+    fill: Paint = .Color(drawing.BLACK)
+    fill_opacity: f64 = 1.0
+    even_odd: bool = false
+    clip_even_odd: bool = false
+    line: Paint = .None
+    line_opacity: f64 = 1.0
+    line_width: f64 = 1.0
+    cap: drawing.LineCap = .Butt
+    corner: Corner = .Miter
+    limit: f64 = 4.0
+    dash: Vec<f64> = []
+    dash_offset: f64 = 0.0
+    marker_start: Option<u64> = .None
+    marker_mid: Option<u64> = .None
+    marker_end: Option<u64> = .None
+    order: [PaintStep; 3] = [.Fill, .Line, .Markers]
+    is_visible: bool = true
+    smooth_pictures: bool = true
+    font_size: f64 = 12.0
+    families: str = ""
+    weight: u64 = 400
+    italic: bool = false
+    small_caps: bool = false
+    kerning: bool = true
+    letter_spacing: f64 = 0.0
+    word_spacing: f64 = 0.0
+    anchor: Anchor = .Start
+    vertical: bool = false
+    keeps_spaces: bool = false
+}
+
+@derive(Copy)
+enum Axis { X, Y, Both }
+
+/// What 100% is in a view box.
+fn full_length(view: drawing.Rect, axis: Axis) -> f64 {
+    match axis { .X => view.w, .Y => view.h, .Both => std.f64.sqrt((view.w * view.w + view.h * view.h) / 2.0) }
+}
+
+fn Length.pixels(l: Length, full: f64, font_size: f64) -> f64 {
+    match l.unit {
+        .Em => l.n * font_size
+        .Ex => l.n * font_size / 2.0
+        .Percent => l.n * full / 100.0
+        _ => l.fixed()
+    }
+}
+
+/// The numbers of an element, whose text has this size.
+fn Tree.pixels(t: Tree, node: u64, name: str, view: drawing.Rect, axis: Axis, font_size: f64) -> Option<f64> {
+    let .Some(text) = t.get(node, name) else { return .None }
+    .Some(length_of(text.to_owned())?.pixels(full_length(view, axis), font_size))
+}
+
+const SIZES: [(str, f64); 7] = [
+    ("xx-small", -3.0), ("x-small", -2.0), ("small", -1.0), ("medium", 0.0), ("large", 1.0), ("x-large", 2.0), ("xx-large", 3.0),
+]
+
+fn font_size_of(text: str, before: f64) -> f64 {
+    if length_of(text) is .Some(l) { return l.pixels(before, before) }
+    for (name, power) in SIZES { if name == text { return 12.0 * std.f64.pow(1.2, power) } }
+    match text { "smaller" => before / 1.2, "larger" => before * 1.2, _ => before }
+}
+
+fn font_weight_of(text: str, before: u64) -> u64 {
+    match text {
+        "bold" => 700
+        "bolder" => if before == 400 { 700 } else { std.num.min(before + 100, 900) }
+        "lighter" => if before == 400 { 200 } else { std.num.max(before, 200) - 100 }
+        _ => if number(text) is .Some(n) { std.f64.clamp(n, 100.0, 900.0).to_u64() } else { 400 }
+    }
+}
+
+/// `none`, a color, or an address with something instead of it.
+fn Tree.paint(t: Tree, value: str, color: drawing.Color) -> Option<Paint> {
+    let text = value.trim()
+    match text {
+        "none" => return .Some(.None)
+        "context-fill" => return .Some(.ContextFill)
+        "context-stroke" => return .Some(.ContextStroke)
+        "currentColor" | "currentcolor" => return .Some(.Color(color))
+        _ => {}
+    }
+    if text.starts_with("url(") {
+        let end = find_in(text, ")")?
+        let rest = text[end + 1..text.len()].trim()
+        let instead: Option<drawing.Color> = if rest == "currentColor" { .Some(color) } else { color_of(rest) }
+        let found: Option<u64> = if url_name(text) is .Some(name) { t.by_id.get_cloned(name) } else { .None }
+        let .Some(node) = found else { return .Some(if instead is .Some(c) { .Color(c) } else { .None }) }
+        return .Some(match t.nodes[node].name { "linearGradient" | "radialGradient" | "pattern" => .Server { node, instead }, _ => .None })
+    }
+    let s = Scan { s: text }
+    let c = s.color()?
+    if s.ends() || begins_at(s, "icc-color(") { .Some(.Color(c)) } else { .None }
+}
+
+/// An element that a property names, if it's of the right kind.
+fn Tree.property_link(t: Tree, text: str, kind: str) -> Option<u64> {
+    let node = t.by_id.get_cloned(url_name(text)?)?
+    if t.nodes[node].name == kind { .Some(node) } else { .None }
+}
+
+/// The style of an element inside one with the style `s`.
+fn Tree.style(t: Tree, node: u64, s: Style, view: drawing.Rect) -> Style {
+    let out = s.clone()
+    let n = t.nodes[node].attrs.len()
+    // Others depend on these two.
+    for i in 0..n {
+        let value = t.nodes[node].attrs[i].value.clone()
+        if value == "inherit" { continue }
+        match t.nodes[node].attrs[i].name {
+            "color" => { out.color = color_of(value) ?? drawing.BLACK }
+            "font-size" => { out.font_size = font_size_of(value, s.font_size) }
+            _ => {}
+        }
+    }
+    let full = full_length(view, .Both)
+    for i in 0..n {
+        let value = t.nodes[node].attrs[i].value.clone()
+        if value == "inherit" { continue }
+        match t.nodes[node].attrs[i].name {
+            "fill" => { out.fill = t.paint(value, out.color) ?? .Color(drawing.BLACK) }
+            "fill-opacity" => { out.fill_opacity = opacity_of(value) ?? 1.0 }
+            "fill-rule" => { out.even_odd = value == "evenodd" }
+            "clip-rule" => { out.clip_even_odd = value == "evenodd" }
+            "stroke" => { out.line = t.paint(value, out.color) ?? .None }
+            "stroke-opacity" => { out.line_opacity = opacity_of(value) ?? 1.0 }
+            "stroke-width" => { out.line_width = if length_of(value) is .Some(l) { l.pixels(full, out.font_size) } else { 1.0 } }
+            "stroke-linecap" => { out.cap = match value { "round" => .Round, "square" => .Square, _ => .Butt } }
+            "stroke-linejoin" => { out.corner = match value { "round" => .Round, "bevel" => .Bevel, "miter-clip" => .MiterClip, _ => .Miter } }
+            "stroke-miterlimit" => { out.limit = std.f64.max(number(value) ?? 4.0, 1.0) }
+            "stroke-dasharray" => { out.dash = dash_of(value, full, out.font_size) }
+            "stroke-dashoffset" => { out.dash_offset = if length_of(value) is .Some(l) { l.pixels(full, out.font_size) } else { 0.0 } }
+            "marker-start" => { out.marker_start = t.property_link(value, "marker") }
+            "marker-mid" => { out.marker_mid = t.property_link(value, "marker") }
+            "marker-end" => { out.marker_end = t.property_link(value, "marker") }
+            "paint-order" => { out.order = order_of(value) }
+            "visibility" => { out.is_visible = value == "visible" }
+            "image-rendering" => { out.smooth_pictures = match value { "optimizeSpeed" | "pixelated" | "crisp-edges" => false, _ => true } }
+            "font-family" => { out.families = move value }
+            "font-weight" => { out.weight = font_weight_of(value, s.weight) }
+            "font-style" => { out.italic = value == "italic" || value.starts_with("oblique") }
+            "font-variant" => { out.small_caps = value == "small-caps" }
+            "kerning" => { out.kerning = length_of(value) != .Some(Length { n: 0.0 }) }
+            "font-kerning" => { out.kerning = value != "none" }
+            "letter-spacing" => { out.letter_spacing = if length_of(value) is .Some(l) { l.pixels(full, out.font_size) } else { 0.0 } }
+            "word-spacing" => { out.word_spacing = if length_of(value) is .Some(l) { l.pixels(full, out.font_size) } else { 0.0 } }
+            "text-anchor" => { out.anchor = match value { "middle" => .Middle, "end" => .End, _ => .Start } }
+            "writing-mode" => { out.vertical = match value { "tb" | "tb-rl" | "vertical-rl" | "vertical-lr" => true, _ => false } }
+            "space" => { out.keeps_spaces = value == "preserve" }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The style of an element where it is in the file.
+fn Tree.style_at(t: Tree, node: u64, view: drawing.Rect) -> Style {
+    let way: Vec<u64> = [node]
+    let at = node
+    while at != 0 {
+        at = t.nodes[at].parent
+        way.push(at)
+    }
+    let s = Style {}
+    for i in 0..way.len() { s = t.style(way[way.len() - 1 - i], s, view) }
+    s
+}
+
+/// An even number of lengths, or none for a line without dashes.
+fn dash_of(text: str, full: f64, font_size: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if text.trim() == "none" { return out }
+    let sum: f64 = 0.0
+    for l in lengths(text) {
+        let n = l.pixels(full, font_size)
+        if n < 0.0 || out.len() >= 1000 { return [] }
+        sum += n
+        out.push(n)
+    }
+    if !(sum > 0.0) { return [] }
+    if out.len() % 2 == 1 {
+        let again = out.clone()
+        out.append_move(move again)
+    }
+    out
+}
+
+fn order_of(text: str) -> [PaintStep; 3] {
+    let out: Vec<PaintStep> = []
+    for w in text.split(" ") {
+        let step: PaintStep = match w.trim() {
+            "fill" => .Fill
+            "stroke" => .Line
+            "markers" => .Markers
+            "" => continue
+            _ => return [.Fill, .Line, .Markers]
+        }
+        if out.contains(step) { return [.Fill, .Line, .Markers] }
+        out.push(step)
+    }
+    for step in [PaintStep.Fill, .Line, .Markers] { if !out.contains(step) { out.push(step) } }
+    [out[0], out[1], out[2]]
+}

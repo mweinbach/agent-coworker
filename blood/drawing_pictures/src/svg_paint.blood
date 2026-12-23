@@ -1,0 +1,248 @@
+/// Gradients of SVG as fills of `drawing`.
+///
+/// `drawing` has gradients that stop at their ends, along a line or from the middle of a circle. A gradient that repeats is
+/// written out as often as it can be seen. One that starts beside the middle is worked out for every pixel.
+namespace drawing_pictures
+
+@derive(Copy, Eq, Show)
+enum Spread { Pad, Reflect, Repeat }
+
+@derive(Copy, Eq, Show)
+enum GradientShape {
+    Linear { from: drawing.Point, to: drawing.Point }
+    /// From the circle around `focus` to the one around `center`.
+    Radial { center: drawing.Point, radius: f64, focus: drawing.Point, first: f64 }
+}
+
+/// A gradient with its own units, which `place` turns into points of the page.
+struct Gradient { shape: GradientShape, spread: Spread, stops: Vec<drawing.GradientStop>, place: drawing.Transform }
+
+/// What a shape is filled with.
+enum Shade {
+    Solid(drawing.Color)
+    Gradient(Gradient)
+    /// A picture that repeats. `tile` has units that `place` turns into points of the page.
+    Pattern { picture: drawing.PictureId, tile: drawing.Rect, place: drawing.Transform }
+}
+
+/// A gradient isn't repeated more often than this.
+const MAX_REPEATS: f64 = 200.0
+/// Offsets that are the same are moved apart by this.
+const STOP_GAP: f64 = 1.1920929e-7
+
+/// The element that has `name`, going along the links of a gradient or pattern. `kinds` may have it.
+fn Tree.lender(t: Tree, node: u64, name: str, kinds: [str]) -> Option<u64> {
+    let at = node
+    for step in 0..64 {
+        if step > 0 && !is_in(kinds, t.nodes[at].name) { return .None }
+        if t.has(at, name) { return .Some(at) }
+        at = t.linked(at)?
+    }
+    .None
+}
+
+const GRADIENTS: [str; 2] = ["linearGradient", "radialGradient"]
+
+fn Tree.lent(t: Tree, node: u64, name: str, kinds: [str]) -> Option<str> {
+    let lender = t.lender(node, name, kinds)?
+    .Some(t.get(lender, name)?.to_owned())
+}
+
+/// Lengths of paint, clips and masks are parts of a shape's box, or like all others.
+@derive(Copy, Eq, Show)
+enum Units { Box, User }
+
+fn units_of(text: Option<str>, usual: Units) -> Units { match text ?? "" { "objectBoundingBox" => .Box, "userSpaceOnUse" => .User, _ => usual } }
+
+/// A length of a gradient, pattern or mask.
+fn in_units(text: Option<str>, usual: Length, units: Units, view: drawing.Rect, axis: Axis) -> f64 {
+    let l = usual
+    if text is .Some(own) { l = length_of(own) ?? usual }
+    if units == .Box && l.unit == .Percent { l.n / 100.0 } else { l.pixels(full_length(view, axis), 12.0) }
+}
+
+fn percent(n: f64) -> Length { Length { n, unit: .Percent } }
+
+/// The colors of a gradient, from its own elements or those of the first linked one that has some.
+fn Tree.stops(t: Tree, gradient: u64) -> Vec<drawing.GradientStop> {
+    let out: Vec<drawing.GradientStop> = []
+    let at = gradient
+    for _ in 0..64 {
+        if !is_in(GRADIENTS, t.nodes[at].name) { return out }
+        let has_stops = false
+        for child in t.nodes[at].children.view_of() { if t.nodes[child].name == "stop" { has_stops = true } }
+        if has_stops { break }
+        let .Some(next) = t.linked(at) else { return out }
+        at = next
+    }
+    let before: f64 = 0.0
+    for child in t.nodes[at].children.view_of() {
+        if t.nodes[child].name != "stop" { continue }
+        if t.get(child, "offset") is .Some(text) {
+            if length_of(text.to_owned()) is .Some(l) {
+                match l.unit { .None => { before = l.n }, .Percent => { before = l.n / 100.0 }, _ => {} }
+            }
+        }
+        let color = drawing.BLACK
+        if t.own(child, "stop-color") is .Some(text) {
+            let text = text.to_owned()
+            if text.trim() == "currentColor" { color = t.style_at(child, drawing.Rect.new(0.0, 0.0, 1.0, 1.0)).color } else { color = color_of(text) ?? drawing.BLACK }
+        }
+        let opacity: f64 = 1.0
+        if t.own(child, "stop-opacity") is .Some(text) { opacity = opacity_of(text.to_owned()) ?? 1.0 }
+        out.push(drawing.GradientStop { offset: std.f64.clamp(before, 0.0, 1.0), color: paler(color, opacity) })
+        if out.len() >= 2000 { break }
+    }
+    sorted_stops(out)
+}
+
+fn paler(c: drawing.Color, opacity: f64) -> drawing.Color { drawing.Color { r: c.r, g: c.g, b: c.b, a: color_byte(c.a.to_f64() * opacity) } }
+
+/// Offsets that only grow. Of three at the same place, the middle one can't be seen.
+fn sorted_stops(stops: [drawing.GradientStop]) -> Vec<drawing.GradientStop> {
+    let out: Vec<drawing.GradientStop> = []
+    for i in 0..stops.len {
+        let n = out.len()
+        let hidden = n > 0 && i + 1 < stops.len && std.f64.abs(out[n - 1].offset - stops[i].offset) < 1.0e-9 && std.f64.abs(stops[i + 1].offset - stops[i].offset) < 1.0e-9
+        if !hidden { out.push(stops[i]) }
+    }
+    for i in 1..out.len() {
+        let before = out[i - 1].offset
+        if out[i].offset > before + STOP_GAP / 2.0 { continue }
+        if before <= 0.0 {
+            out[i].offset = STOP_GAP
+        } else {
+            out[i - 1].offset = before - STOP_GAP
+            out[i].offset = before
+        }
+    }
+    out
+}
+
+/// A gradient for a shape with the box `box`, or its only color. Nothing if it can't be drawn, `NoBox` in a shape without a size.
+enum FoundGradient { Nothing, NoBox, Found(Shade) }
+
+fn Tree.gradient(t: Tree, node: u64, box: Extent, view: drawing.Rect, to_page: drawing.Transform) -> FoundGradient {
+    let stops = t.stops(node)
+    if stops.is_empty() { return .Nothing }
+    if stops.len() == 1 { return .Found(.Solid(stops[0].color)) }
+    let units = units_of(t.lent(node, "gradientUnits", GRADIENTS), .Box)
+    let place = drawing.Transform {}
+    if units == .Box {
+        if !(box.r > box.l && box.b > box.t) { return .NoBox }
+        place = drawing.Transform { sx: box.r - box.l, sy: box.b - box.t, tx: box.l, ty: box.t }
+    }
+    if t.lent(node, "gradientTransform", GRADIENTS) is .Some(text) { place = (transform_of(text) ?? drawing.Transform {}).then(place) }
+    place = place.then(to_page)
+    let spread: Spread = match t.lent(node, "spreadMethod", GRADIENTS) ?? "" { "reflect" => .Reflect, "repeat" => .Repeat, _ => .Pad }
+    if t.nodes[node].name == "linearGradient" {
+        let own: [str; 1] = ["linearGradient"]
+        let from = drawing.Point.at(in_units(t.lent(node, "x1", own), Length { n: 0.0 }, units, view, .X), in_units(t.lent(node, "y1", own), Length { n: 0.0 }, units, view, .Y))
+        let to = drawing.Point.at(in_units(t.lent(node, "x2", own), percent(100.0), units, view, .X), in_units(t.lent(node, "y2", own), Length { n: 0.0 }, units, view, .Y))
+        return .Found(.Gradient(Gradient { shape: .Linear { from, to }, spread, stops, place }))
+    }
+    let own: [str; 1] = ["radialGradient"]
+    let radius = in_units(t.lent(node, "r", own), percent(50.0), units, view, .Both)
+    if !(radius > 0.0) { return .Found(.Solid(stops[stops.len() - 1].color)) }
+    let center = drawing.Point.at(in_units(t.lent(node, "cx", own), percent(50.0), units, view, .X), in_units(t.lent(node, "cy", own), percent(50.0), units, view, .Y))
+    let focus = drawing.Point.at(in_units(t.lent(node, "fx", own), Length { n: center.x }, units, view, .X), in_units(t.lent(node, "fy", own), Length { n: center.y }, units, view, .Y))
+    let first = std.f64.max(in_units(t.lent(node, "fr", own), Length { n: 0.0 }, units, view, .Both), 0.0)
+    .Found(.Gradient(Gradient { shape: .Radial { center, radius, focus, first }, spread, stops, place }))
+}
+
+/// Whether a circle stays one.
+fn is_even(t: drawing.Transform) -> bool {
+    let most = std.f64.max(std.f64.hypot(t.sx, t.ky), std.f64.hypot(t.kx, t.sy))
+    let near = most * 1.0e-6
+    (std.f64.abs(t.sx - t.sy) <= near && std.f64.abs(t.kx + t.ky) <= near) || (std.f64.abs(t.sx + t.sy) <= near && std.f64.abs(t.kx - t.ky) <= near)
+}
+
+/// How far a shape goes along a gradient, where 0 is its start and 1 its end.
+fn Gradient.reach(g: Gradient, area: Extent) -> Option<(f64, f64)> {
+    let back = g.place.inverse()?
+    let (low, high): (f64, f64) = (1.0e300, -1.0e300)
+    for (x, y) in [(area.l, area.t), (area.r, area.t), (area.l, area.b), (area.r, area.b)] {
+        let p = back.apply(drawing.Point.at(x, y))
+        let at = match g.shape {
+            .Linear { from, to } => {
+                let (dx, dy) = (to.x - from.x, to.y - from.y)
+                ((p.x - from.x) * dx + (p.y - from.y) * dy) / (dx * dx + dy * dy)
+            }
+            .Radial { center, radius, .. } => std.f64.hypot(p.x - center.x, p.y - center.y) / radius
+        }
+        low = std.f64.min(low, at)
+        high = std.f64.max(high, at)
+    }
+    if std.f64.abs(low) < 1.0e9 && std.f64.abs(high) < 1.0e9 { .Some((low, high)) } else { .None }
+}
+
+/// The colors of a gradient from `low` to `high` repeats. Those of a pad gradient are as they are.
+fn Gradient.repeated(g: Gradient, low: f64, high: f64) -> Vec<drawing.GradientStop> {
+    let out: Vec<drawing.GradientStop> = []
+    let long = high - low
+    let n = g.stops.len()
+    for i in 0..long.to_u64() {
+        let back = g.spread == .Reflect && std.f64.rem_euclid(low + i.to_f64(), 2.0) == 1.0
+        for j in 0..n {
+            let s = g.stops[if back { n - 1 - j } else { j }]
+            let offset = if back { 1.0 - s.offset } else { s.offset }
+            // The colors at the ends go on up to where the next repeat begins.
+            if j == 0 && offset > 0.0 { out.push(drawing.GradientStop { offset: i.to_f64() / long, color: s.color }) }
+            out.push(drawing.GradientStop { offset: (i.to_f64() + offset) / long, color: s.color })
+            if j == n - 1 && offset < 1.0 { out.push(drawing.GradientStop { offset: (i + 1).to_f64() / long, color: s.color }) }
+        }
+    }
+    out
+}
+
+/// A color between the stops.
+fn color_at(stops: [drawing.GradientStop], at: f64) -> drawing.Color {
+    if !(at > stops[0].offset) { return stops[0].color }
+    for i in 1..stops.len {
+        let (a, b) = (stops[i - 1], stops[i])
+        if at > b.offset { continue }
+        let u = if b.offset > a.offset { (at - a.offset) / (b.offset - a.offset) } else { 1.0 }
+        return drawing.Color { r: between(a.color.r, b.color.r, u), g: between(a.color.g, b.color.g, u), b: between(a.color.b, b.color.b, u), a: between(a.color.a, b.color.a, u) }
+    }
+    stops[stops.len - 1].color
+}
+
+fn between(a: u8, b: u8, u: f64) -> u8 { color_byte(a.to_f64() + (b.to_f64() - a.to_f64()) * u) }
+
+/// Where a point is in a gradient between two circles. Nothing outside of the cone between them.
+fn place_in_cone(p: drawing.Point, center: drawing.Point, radius: f64, focus: drawing.Point, first: f64) -> Option<f64> {
+    // The largest t with |p - focus - t·(center - focus)| = first + t·(radius - first), and a radius that isn't negative.
+    let (dx, dy, dr) = (center.x - focus.x, center.y - focus.y, radius - first)
+    let (px, py) = (p.x - focus.x, p.y - focus.y)
+    let a = dx * dx + dy * dy - dr * dr
+    let b = px * dx + py * dy + first * dr
+    let c = px * px + py * py - first * first
+    if std.f64.abs(a) < 1.0e-9 * radius * radius {
+        if b == 0.0 { return .None }
+        let t = c / (2.0 * b)
+        return if first + t * dr >= 0.0 { .Some(t) } else { .None }
+    }
+    let under = b * b - a * c
+    if !(under >= 0.0) { return .None }
+    let root = std.f64.sqrt(under)
+    let (t1, t2) = ((b + root) / a, (b - root) / a)
+    let (large, small) = (std.f64.max(t1, t2), std.f64.min(t1, t2))
+    if first + large * dr >= 0.0 { .Some(large) } else if first + small * dr >= 0.0 { .Some(small) } else { .None }
+}
+
+/// The color of a point of the page.
+fn Gradient.color(g: Gradient, back: drawing.Transform, seen: drawing.Point) -> drawing.Color {
+    let p = back.apply(seen)
+    let nothing = drawing.Color { r: 0, g: 0, b: 0, a: 0 }
+    let .Radial { center, radius, focus, first } = g.shape else { return nothing }
+    let .Some(at) = place_in_cone(p, center, radius, focus, first) else { return nothing }
+    let at = match g.spread {
+        .Pad => at
+        .Repeat => std.f64.rem_euclid(at, 1.0)
+        .Reflect => {
+            let u = std.f64.rem_euclid(at, 2.0)
+            if u > 1.0 { 2.0 - u } else { u }
+        }
+    }
+    color_at(g.stops, at)
+}

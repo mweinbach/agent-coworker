@@ -1,0 +1,284 @@
+/// The style sheets in an SVG file.
+namespace drawing_pictures
+
+@derive(Eq, Show)
+struct Declaration { name: str, value: str, important: bool }
+
+/// What an element has to be for a rule.
+@derive(Eq, Show)
+enum Test {
+    Has(str)
+    Is { name: str, value: str }
+    /// One of the words of an attribute, such as `class`.
+    Word { name: str, value: str }
+    /// The value, or its start before a `-`.
+    Language { name: str, value: str }
+    FirstChild
+    /// A state that only a page in a browser has.
+    Never
+}
+
+/// How an element has to be placed to the one of the next step.
+@derive(Copy, Eq, Show)
+enum Joined { Last, Inside, Child, Next }
+
+@derive(Eq, Show)
+struct SelectorStep { name: str, tests: Vec<Test>, joined: Joined }
+
+@derive(Eq, Show)
+struct Rule {
+    /// The last one is for the element itself.
+    steps: Vec<SelectorStep>
+    /// Rules with a larger weight win.
+    weight: u64
+    /// Where its declarations are in [[Sheet.blocks]].
+    block: u64
+}
+
+/// The rules of all style sheets of a file, sorted by weight.
+struct Sheet {
+    rules: Vec<Rule> = []
+    blocks: Vec<Vec<Declaration>> = []
+    /// Rules by the id, class or name of the last step, or `*`.
+    by_key: std.BTreeMap<str, Vec<u64>>
+}
+
+const MAX_RULES: u64 = 50_000
+
+fn is_name_byte(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '-' || c == '_' || c >= 128 }
+
+fn Scan.name(mut s: Scan) -> str {
+    let start = s.at
+    while is_name_byte(s.now()) { s.at += 1 }
+    s.s[start..s.at].clone()
+}
+
+/// Skips spaces and comments.
+fn Scan.gap(mut s: Scan) {
+    loop {
+        s.spaces()
+        if s.now() != '/' || s.ahead(1) != '*' { break }
+        s.at += 2
+        while !s.is_done() && !(s.now() == '*' && s.ahead(1) == '/') { s.at += 1 }
+        s.at = std.num.min(s.at + 2, s.s.len())
+    }
+}
+
+/// Goes on to `one` or `other` outside of quotes and brackets, or to the end.
+fn Scan.until(mut s: Scan, one: u8, other: u8) {
+    let quote: u8 = 0
+    let depth: u64 = 0
+    while !s.is_done() {
+        let c = s.now()
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth = if depth > 0 { depth - 1 } else { 0 }
+        } else if (c == one || c == other) && (depth == 0 || c == '}') {
+            return
+        }
+        s.at += 1
+    }
+}
+
+/// The declarations up to `}` or the end.
+fn Scan.declarations(mut s: Scan) -> Vec<Declaration> {
+    let out: Vec<Declaration> = []
+    loop {
+        s.gap()
+        if s.is_done() || s.now() == '}' { break }
+        if s.take(';') { continue }
+        let _ = s.take('*')
+        let name = s.name()
+        s.gap()
+        if name.is_empty() || !s.take(':') {
+            s.until('}', '}')
+            break
+        }
+        s.gap()
+        let start = s.at
+        s.until(';', '}')
+        let value = s.s[start..s.at].trim()
+        let important = false
+        if value.ends_with("important") {
+            let left = value[0..value.len() - 9].trim()
+            if left.ends_with("!") {
+                important = true
+                value = left[0..left.len() - 1].trim()
+            }
+        }
+        if !value.is_empty() { out.push(Declaration { name: lowercase(name), value, important }) }
+    }
+    out
+}
+
+fn style_of(text: str) -> Vec<Declaration> {
+    let s = Scan { s: text }
+    s.declarations()
+}
+
+/// A selector up to `,` or `{`. Nothing if it can't be understood.
+fn Scan.selector(mut s: Scan) -> Option<(Vec<SelectorStep>, u64)> {
+    let steps: Vec<SelectorStep> = []
+    let weight: u64 = 0
+    loop {
+        s.gap()
+        let step = SelectorStep { name: "", tests: [], joined: .Last }
+        let start = s.at
+        if s.take('*') {
+        } else if is_name_byte(s.now()) {
+            step.name = s.name()
+            weight += 1
+        }
+        loop {
+            if s.take('.') {
+                step.tests.push(.Word { name: "class", value: s.name() })
+                weight += 1000
+            } else if s.take('#') {
+                step.tests.push(.Is { name: "id", value: s.name() })
+                weight += 1_000_000
+            } else if s.take('[') {
+                step.tests.push(s.attribute_test()?)
+                weight += 1000
+            } else if s.take(':') {
+                match s.name() {
+                    "first-child" => step.tests.push(.FirstChild)
+                    "link" | "visited" | "hover" | "active" | "focus" => step.tests.push(.Never)
+                    "lang" => {
+                        s.until(')', ')')
+                        if !s.take(')') { return .None }
+                        step.tests.push(.Never)
+                    }
+                    _ => { return .None }
+                }
+                weight += 1000
+            } else {
+                break
+            }
+        }
+        if s.at == start || steps.len() > 64 { return .None }
+        let end = s.at
+        s.gap()
+        let c = s.now()
+        if s.is_done() || c == ',' || c == '{' {
+            steps.push(move step)
+            return .Some((steps, weight))
+        }
+        if s.take('>') {
+            step.joined = .Child
+        } else if s.take('+') {
+            step.joined = .Next
+        } else if s.at > end {
+            step.joined = .Inside
+        } else {
+            return .None
+        }
+        steps.push(move step)
+    }
+}
+
+fn Scan.attribute_test(mut s: Scan) -> Option<Test> {
+    s.spaces()
+    let name = s.name()
+    if name.is_empty() { return .None }
+    s.spaces()
+    if s.take(']') { return .Some(.Has(name)) }
+    let how = s.now()
+    if how == '~' || how == '|' { s.at += 1 }
+    if !s.take('=') { return .None }
+    s.spaces()
+    let quote = s.now()
+    if quote != '"' && quote != '\'' { return .None }
+    s.at += 1
+    let start = s.at
+    while !s.is_done() && s.now() != quote { s.at += 1 }
+    let value = s.s[start..s.at].clone()
+    if !s.take(quote) { return .None }
+    s.spaces()
+    if !s.take(']') { return .None }
+    .Some(match how { '~' => .Word { name, value }, '|' => .Language { name, value }, _ => .Is { name, value } })
+}
+
+/// Adds the rules in `text`.
+fn Sheet.add(mut sheet: Sheet, text: str) {
+    let s = Scan { s: text }
+    loop {
+        s.gap()
+        if s.is_done() || sheet.rules.len() >= MAX_RULES { break }
+        if begins_at(s, "<!--") {
+            s.at += 4
+            continue
+        }
+        if begins_at(s, "-->") {
+            s.at += 3
+            continue
+        }
+        if s.now() == '@' {
+            s.until(';', '{')
+            if s.take(';') { continue }
+            s.block()
+            continue
+        }
+        let found: Vec<(Vec<SelectorStep>, u64)> = []
+        loop {
+            let one = s.selector()
+            if move one is .Some(one) { found.push(one) } else { s.until(',', '{') }
+            if !s.take(',') { break }
+        }
+        if !s.take('{') { break }
+        let block = s.declarations()
+        let _ = s.take('}')
+        for i in 0..std.num.min(found.len(), MAX_RULES - sheet.rules.len()) {
+            let (steps, weight) = found[i].clone()
+            sheet.rules.push(Rule { steps, weight, block: sheet.blocks.len() })
+        }
+        sheet.blocks.push(move block)
+    }
+}
+
+fn begins_at(s: Scan, text: str) -> bool { s.s[s.s.floor_char_boundary(s.at)..s.s.len()].starts_with(text) }
+
+/// Skips a block with everything in it.
+fn Scan.block(mut s: Scan) {
+    let depth: u64 = 0
+    while !s.is_done() {
+        let c = s.now()
+        s.at += 1
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            if depth <= 1 { return }
+            depth -= 1
+        }
+    }
+}
+
+/// Sorts the rules, when all are there.
+fn Sheet.finish(mut sheet: Sheet) {
+    // Rules of the same weight keep their order.
+    for i in 0..sheet.rules.len() { sheet.rules[i].weight = sheet.rules[i].weight * MAX_RULES + i }
+    sheet.rules.sort_by { a, b => if a.weight < b.weight { .Less } else { .Greater } }
+    for i in 0..sheet.rules.len() {
+        let key = rule_key(sheet.rules[i])
+        let known = sheet.by_key.remove(key)
+        let all: Vec<u64> = if move known is .Some(all) { all } else { [] }
+        all.push(i)
+        sheet.by_key.insert(key, move all)
+    }
+}
+
+fn rule_key(r: Rule) -> str {
+    if r.steps.is_empty() { return "*" }
+    let last = r.steps[r.steps.len() - 1]
+    for t in last.tests {
+        match t {
+            .Is { name, value } => if name == "id" { return "#$value" }
+            .Word { name, value } => if name == "class" { return ".$value" }
+            _ => {}
+        }
+    }
+    if last.name.is_empty() { "*" } else { last.name.clone() }
+}

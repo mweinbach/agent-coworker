@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="60">
+  <rect width="20" height="20" fill="rgb(10%, 50%, 90%)"/><rect x="20" width="20" height="20" fill="rgb(300,-5,100)"/>
+  <rect x="40" width="20" height="20" fill="rgba(255,0,0,.5)"/><rect x="60" width="20" height="20" fill="hsl(200,60%,40%)"/>
+  <rect x="80" width="20" height="20" fill="hsla(0.25turn 100% 50% / 50%)"/><rect x="100" width="20" height="20" fill="hwb(120 20% 30%)"/>
+  <rect x="120" width="20" height="20" fill="#ABCDEF80"/><rect x="140" width="20" height="20" fill="#1234"/>
+  <rect x="160" width="20" height="20" fill="LightGoldenrodYellow"/><rect x="180" width="20" height="20" fill="#12345"/>
+  <rect y="20" width="20" height="20" fill="transparent" stroke="grey"/><rect x="20" y="20" width="20" height="20" fill="none"/>
+  <rect x="40" y="20" width="20" height="20" fill="hwb(120 60% 70%)"/><rect x="60" y="20" width="20" height="20" fill="hsl(-30, 150%, 70%)"/>
+  <rect x="80" y="20" width="20" height="20" fill=" rebeccapurple "/><rect x="100" y="20" width="20" height="20" fill="rgb(1,2)"/>
+</svg>

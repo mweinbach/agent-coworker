@@ -1,0 +1,177 @@
+/// Building paths by the rules of Skia, which the pictures of other programs were tested with.
+namespace drawing_pictures
+
+/// Numbers further away than this don't fit into the `f32` that other programs use, and a path with one isn't drawn.
+const FARTHEST: f64 = 3.4e38
+
+fn is_near(p: drawing.Point) -> bool { std.f64.abs(p.x) <= FARTHEST && std.f64.abs(p.y) <= FARTHEST }
+
+/// A path that is being built. Two moves in a row are one, and a line after a closed figure goes on from where that began.
+@derive(Eq, Show)
+struct Draft {
+    path: drawing.Path = drawing.Path {}
+    /// Where the figure began.
+    start: drawing.Point = drawing.Point {}
+    /// No figure is open, so the next line needs a move first.
+    closed: bool = true
+    last: Option<drawing.Point> = .None
+}
+
+fn Draft.move_to(mut d: Draft, p: drawing.Point) {
+    let n = d.path.segments.len()
+    if n > 0 && d.path.segments[n - 1] is .Move(_) {
+        d.path.segments[n - 1] = .Move(p)
+    } else {
+        d.path.segments.push(.Move(p))
+        d.closed = false
+    }
+    d.start = p
+    d.last = .Some(p)
+}
+
+fn Draft.begin(mut d: Draft) {
+    if d.closed {
+        let at = d.start
+        d.move_to(at)
+    }
+}
+
+fn Draft.line_to(mut d: Draft, p: drawing.Point) {
+    d.begin()
+    d.path.segments.push(.Line(p))
+    d.last = .Some(p)
+}
+
+fn Draft.quad_to(mut d: Draft, control: drawing.Point, p: drawing.Point) {
+    d.begin()
+    d.path.segments.push(.Quad(control, p))
+    d.last = .Some(p)
+}
+
+fn Draft.cubic_to(mut d: Draft, first: drawing.Point, second: drawing.Point, p: drawing.Point) {
+    d.begin()
+    d.path.segments.push(.Cubic(first, second, p))
+    d.last = .Some(p)
+}
+
+fn Draft.close(mut d: Draft) {
+    let n = d.path.segments.len()
+    if n > 0 && d.path.segments[n - 1] != .Close { d.path.segments.push(.Close) }
+    d.closed = true
+}
+
+/// Adds all figures of another path.
+fn Draft.add(mut d: Draft, other: drawing.Path) {
+    for s in other.segments {
+        match s {
+            .Move(p) => {
+                d.start = p
+                d.last = .Some(p)
+            }
+            .Line(p) | .Quad(_, p) | .Cubic(_, _, p) => d.last = .Some(p)
+            .Close => {}
+        }
+        d.path.segments.push(s)
+    }
+}
+
+/// An upright box between two corners in any order, or nothing when one isn't a number.
+fn sorted_box(a: drawing.Point, b: drawing.Point) -> Option<drawing.Rect> {
+    if !is_near(a) || !is_near(b) { return .None }
+    let (l, t) = (std.f64.min(a.x, b.x), std.f64.min(a.y, b.y))
+    .Some(drawing.Rect.new(l, t, std.f64.max(a.x, b.x) - l, std.f64.max(a.y, b.y) - t))
+}
+
+/// Also for a box without a width or height, which can still have a line around it.
+fn Draft.add_box(mut d: Draft, r: drawing.Rect) {
+    d.move_to(drawing.Point.at(r.x, r.y))
+    d.line_to(drawing.Point.at(r.x + r.w, r.y))
+    d.line_to(drawing.Point.at(r.x + r.w, r.y + r.h))
+    d.line_to(drawing.Point.at(r.x, r.y + r.h))
+    d.close()
+}
+
+/// The largest ellipse in a box, clockwise from the right.
+fn Draft.add_ellipse(mut d: Draft, r: drawing.Rect) {
+    let (right, bottom) = (r.x + r.w, r.y + r.h)
+    let center = drawing.Point.at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+    d.move_to(drawing.Point.at(right, center.y))
+    d.add_quarter(drawing.Point.at(right, bottom), drawing.Point.at(center.x, bottom))
+    d.add_quarter(drawing.Point.at(r.x, bottom), drawing.Point.at(r.x, center.y))
+    d.add_quarter(drawing.Point.at(r.x, r.y), drawing.Point.at(center.x, r.y))
+    d.add_quarter(drawing.Point.at(right, r.y), drawing.Point.at(right, center.y))
+    d.close()
+}
+
+/// A quarter of an ellipse from the last point around `corner` to `to`.
+fn Draft.add_quarter(mut d: Draft, corner: drawing.Point, to: drawing.Point) { d.conic_to(corner, to, std.f64.sqrt(0.5)) }
+
+@derive(Copy)
+struct Conic { from: drawing.Point, control: drawing.Point, to: drawing.Point, weight: f64 }
+
+/// How far the parabolas may be from a conic, in units of the path.
+const CONIC_TOLERANCE: f64 = 0.25
+
+fn Draft.conic_to(mut d: Draft, control: drawing.Point, to: drawing.Point, weight: f64) {
+    d.begin()
+    let from = d.last ?? d.start
+    let k = (weight - 1.0) / (4.0 * (1.0 + weight))
+    let (x, y) = (k * (from.x - 2.0 * control.x + to.x), k * (from.y - 2.0 * control.y + to.y))
+    let error = std.f64.sqrt(x * x + y * y)
+    let halves: u64 = 0
+    while halves < 4 && error > CONIC_TOLERANCE {
+        error *= 0.25
+        halves += 1
+    }
+    let parts: Vec<Conic> = [Conic { from, control, to, weight }]
+    for _ in 0..std.num.max(halves, 1) {
+        let next: Vec<Conic> = Vec.with_capacity(parts.len() * 2)
+        for c in parts {
+            let (first, second) = c.halves()
+            next.push(first)
+            next.push(second)
+        }
+        parts = next
+    }
+    for c in parts { d.quad_to(c.control, c.to) }
+}
+
+fn Conic.halves(c: Conic) -> (Conic, Conic) {
+    let w = c.weight
+    let scale = 1.0 / (1.0 + w)
+    let weight = std.f64.sqrt(0.5 + w * 0.5)
+    let middle = drawing.Point.at((c.from.x + 2.0 * w * c.control.x + c.to.x) * scale * 0.5, (c.from.y + 2.0 * w * c.control.y + c.to.y) * scale * 0.5)
+    let first = drawing.Point.at((c.from.x + w * c.control.x) * scale, (c.from.y + w * c.control.y) * scale)
+    let second = drawing.Point.at((w * c.control.x + c.to.x) * scale, (w * c.control.y + c.to.y) * scale)
+    (Conic { from: c.from, control: first, to: middle, weight }, Conic { from: middle, control: second, to: c.to, weight })
+}
+
+/// The finished path, moved by `t`. Nothing when there is nothing to draw, or a point is too far away or not a number.
+fn Draft.finished(move d: Draft, t: drawing.Transform) -> Option<drawing.Path> {
+    if d.path.segments.len() < 2 { return .None }
+    let path = std.mem.take(mut d.path.segments)
+    for s in mut path {
+        s = match s {
+            .Move(a) => .Move(t.apply(a))
+            .Line(a) => .Line(t.apply(a))
+            .Quad(a, b) => .Quad(t.apply(a), t.apply(b))
+            .Cubic(a, b, c) => .Cubic(t.apply(a), t.apply(b), t.apply(c))
+            .Close => .Close
+        }
+        let good = match s {
+            .Move(a) | .Line(a) => is_near(a)
+            .Quad(a, b) => is_near(a) && is_near(b)
+            .Cubic(a, b, c) => is_near(a) && is_near(b) && is_near(c)
+            .Close => true
+        }
+        if !good { return .None }
+    }
+    .Some(drawing.Path { segments: path })
+}
+
+/// The box as a path that was moved by `t`.
+fn box_path(r: Option<drawing.Rect>, t: drawing.Transform) -> Option<drawing.Path> {
+    let d = Draft {}
+    d.add_box(r?)
+    d.finished(t)
+}

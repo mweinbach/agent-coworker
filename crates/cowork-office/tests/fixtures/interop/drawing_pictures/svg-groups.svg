@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="120">
+  <g opacity=".5"><rect x="5" y="5" width="30" height="30" fill="red"/><rect x="20" y="20" width="30" height="30" fill="blue"/></g>
+  <rect x="65" y="5" width="30" height="30" fill="green" stroke="black" stroke-width="6" opacity="40%"/>
+  <g transform="translate(110 5) rotate(15) scale(1.5 1)" fill="#a60"><rect width="20" height="20"/><g transform="skewY(20)"><rect x="25" width="20" height="20" fill="#06a"/></g></g>
+  <g transform="matrix(0 0 0 0 0 0)"><rect width="100" height="100"/></g>
+  <rect transform="nonsense(3)" x="190" y="5" width="20" height="20" fill="#ccc"/>
+  <rect style="transform:translate(200px)" x="215" y="5" width="20" height="20" fill="#bbb"/>
+  <g visibility="hidden"><rect x="5" y="60" width="20" height="20"/><rect x="30" y="60" width="20" height="20" visibility="visible"/></g>
+  <g display="none"><rect x="5" y="60" width="20" height="20"/></g>
+  <rect x="60" y="60" width="20" height="20" transform="rotate(45)" transform-origin="70 70" fill="#393"/>
+  <rect x="100" y="60" width="30" height="30" fill="#fc0" stroke="#000" stroke-width="10" paint-order="stroke"/>
+  <switch><rect systemLanguage="de" x="150" y="60" width="20" height="20" fill="red"/><rect systemLanguage="fr, en-GB" x="150" y="60" width="20" height="20" fill="#0c0"/><rect x="150" y="60" width="20" height="20"/></switch>
+  <switch><rect requiredExtensions="x" x="180" y="60" width="20" height="20" fill="red"/><g><rect x="180" y="60" width="20" height="20" fill="#00c"/></g></switch>
+  <rect requiredFeatures="http://www.w3.org/TR/SVG11/feature#Shape" x="210" y="60" width="20" height="20" fill="#0cc"/>
+  <a href="#x"><rect x="5" y="95" width="20" height="20" fill="#f6c"/></a>
+  <unknown><rect x="30" y="95" width="20" height="20"/></unknown>
+  <title>Not drawn</title>
+</svg>

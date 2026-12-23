@@ -347,8 +347,10 @@ fn Tools.picture_row(mut tools: Tools, s: Shade, pixels: [u8], x: u64, y: u64, a
         between[i] = between_pixels(std.bytes.load_u32_le(upper, i * 4), std.bytes.load_u32_le(lower, i * 4), by)
         i += 1
     }
-    // What comes after the last column. It only counts when the picture is repeated.
-    between[count] = if s.repeat && first == 0 { between[0] } else { between[count - 1] }
+    // What comes after the last column that is seen: more of the picture when it is cut there.
+    let after = if last + 1 < s.w { last + 1 } else if s.repeat { 0 } else { last }
+    let (above, below) = ((row * s.w + after) * 4, (next * s.w + after) * 4)
+    between[count] = between_pixels(std.bytes.load_u32_le(pixels, above), std.bytes.load_u32_le(pixels, below), by)
     let columns = tools.columns[at..end]
     let weights = tools.weights[at..end]
     let left = std.simd.u32x8.splat(first.to_u32())

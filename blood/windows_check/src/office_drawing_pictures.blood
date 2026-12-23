@@ -1,4 +1,12 @@
 namespace windows_check
 
 /// The biggest entry points of `drawing_pictures`, so that they are compiled.
-fn check_drawing_pictures() {}
+fn check_drawing_pictures() {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let pictures = drawing.Pictures.new()
+        reached(try drawing_pictures.decode(b"p", mut fonts))
+        reached(try drawing_pictures.stored(b"p", mut fonts))
+        reached(try drawing_pictures.to_page(b"p", mut fonts, mut pictures))
+    }
+}

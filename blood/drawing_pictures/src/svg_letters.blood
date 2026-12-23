@@ -1,0 +1,252 @@
+/// The characters of a text element, with their places and styles.
+namespace drawing_pictures
+
+/// Characters of all texts of a file, with their copies.
+const MAX_LETTERS: u64 = 400_000
+
+/// `text`, or an element in it that has text.
+struct TextPart { node: u64, parent: u64, style: Style, from: u64 = 0, end: u64 = 0 }
+
+/// The text between two tags.
+struct Snippet { part: u64, depth: u64, text: str, keeps: Option<bool> }
+
+@derive(Copy)
+struct Letter { x: Option<f64> = .None, y: Option<f64> = .None, dx: f64 = 0.0, dy: f64 = 0.0, turn: f64 = 0.0 }
+
+/// Characters with the same style. `from` and `end` are bytes in the text of the chunk.
+@derive(Copy)
+struct Span { part: u64, from: u64, end: u64 }
+
+/// A path that text follows, as short lines with how far each is from the start.
+struct Track { lines: Vec<(drawing.Point, drawing.Point, f64)>, length: f64, start: f64 }
+
+/// Text that begins at a place of its own.
+struct Chunk { letter: u64, anchor: Anchor, text: str = "", spans: Vec<Span> = [], track: Option<u64> = .None }
+
+struct Letters { parts: Vec<TextPart> = [], snippets: Vec<Snippet> = [], letters: Vec<Letter> = [], chunks: Vec<Chunk> = [], tracks: Vec<Track> = [] }
+
+fn Tree.space(t: Tree, node: u64) -> Option<bool> { if t.get(node, "space") is .Some(s) { .Some(s == "preserve") } else { .None } }
+
+/// Line ends and tabs are spaces, and many spaces are one.
+fn plain_spaces(text: str, keeps: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let last: u8 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { b = ' ' }
+        if b == ' ' && last == ' ' && !keeps { continue }
+        out.push_byte(b)
+        last = b
+    }
+    out.into_str_lossy()
+}
+
+/// All text in an element, for `tref`.
+fn Tree.text_in(t: Tree, node: u64, mut out: str) {
+    for child in t.nodes[node].children.view_of() { if t.nodes[child].name.is_empty() { out.push(t.nodes[child].text) } else { t.text_in(child, mut out) } }
+}
+
+fn Letters.gather(mut l: Letters, tree: Tree, node: u64, parent: u64, around: Style, view: drawing.Rect, above: u64, kept: bool) {
+    let at = l.parts.len()
+    l.parts.push(TextPart { node, parent, style: if above == 0 { around.clone() } else { tree.style(node, around, view) } })
+    let first = l.snippets.len()
+    let own = tree.space(node)
+    let keeps = own ?? kept
+    let depth = above + 1
+    if tree.nodes[node].name == "tref" {
+        if tree.get(node, "href") is .Some(href) { if link_name(href.to_owned()) is .Some(id) { if tree.first_by_id.get_cloned(id) is .Some(target) {
+            let text = ""
+            tree.text_in(target, mut text)
+            if !text.is_empty() { l.snippets.push(Snippet { part: at, depth, text: plain_spaces(text, keeps), keeps: own }) }
+        } } }
+    } else {
+        for child in tree.nodes[node].children.view_of() {
+            match tree.nodes[child].name {
+                "" => l.snippets.push(Snippet { part: at, depth, text: plain_spaces(tree.nodes[child].text, keeps), keeps: own })
+                "tspan" | "a" | "tref" => l.gather(tree, child, at, l.parts[at].style.clone(), view, depth, keeps)
+                "textPath" => if depth == 1 { l.gather(tree, child, at, l.parts[at].style.clone(), view, depth, keeps) }
+                _ => {}
+            }
+        }
+    }
+    l.parts[at].from = first
+    l.parts[at].end = l.snippets.len()
+}
+
+fn without_first(mut s: str) { s = s[1..s.len()].clone() }
+
+fn without_last(mut s: str) { s = s[0..s.len() - 1].clone() }
+
+/// Spaces at the start and the end of the text don't count, and neither do those that meet others in the next element. This
+/// is what browsers do.
+fn Letters.trim(mut l: Letters, keeps: bool) {
+    let n = l.snippets.len()
+    if n == 0 { return }
+    if n == 1 {
+        if keeps { return }
+        if l.snippets[0].text.starts_with(" ") { without_first(mut l.snippets[0].text) }
+        if l.snippets[0].text.ends_with(" ") { without_last(mut l.snippets[0].text) }
+        return
+    }
+    let filled: Option<u64> = .None
+    for i in 0..n - 1 {
+        let (a, b) = (i, i + 1)
+        if l.snippets[a].text.is_empty() { a = filled ?? a }
+        let (keeps_a, keeps_b) = (l.snippets[a].keeps ?? keeps, l.snippets[b].keeps ?? keeps)
+        let (starts, ends) = (l.snippets[a].text.starts_with(" "), l.snippets[a].text.ends_with(" "))
+        let next = l.snippets[b].text.starts_with(" ")
+        if l.snippets[i].depth < l.snippets[b].depth {
+            if next && !keeps_b { without_first(mut l.snippets[b].text) }
+        } else if ends && next {
+            if !keeps_a && !keeps_b { without_last(mut l.snippets[a].text) } else if keeps_a && !keeps_b { without_first(mut l.snippets[b].text) }
+        }
+        let is_last = i == n - 2
+        if i == 0 && starts && !keeps_a && l.snippets[a].text.starts_with(" ") {
+            without_first(mut l.snippets[a].text)
+        } else if is_last && !keeps_b && l.snippets[b].text.ends_with(" ") {
+            without_last(mut l.snippets[b].text)
+        }
+        if is_last && l.snippets[b].text.is_empty() && l.snippets[a].text.ends_with(" ") { without_last(mut l.snippets[a].text) }
+        if !l.snippets[a].text.trim().is_empty() { filled = .Some(a) }
+    }
+}
+
+fn count_letters(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// Gives each character its place. False if there is too much to do.
+fn Letters.find_places(mut l: Letters, tree: Tree, view: drawing.Rect, mut budget: u64) -> bool {
+    // The number of characters before each snippet.
+    let before: Vec<u64> = [0]
+    for s in l.snippets { before.push(before[before.len() - 1] + count_letters(s.text)) }
+    let total = before[before.len() - 1]
+    if total > budget { return false }
+    budget -= total
+    for _ in 0..total { l.letters.push(Letter {}) }
+    let last_turn: f64 = 0.0
+    for part in l.parts {
+        let (from, end) = (before[part.from], before[part.end])
+        if tree.get(part.node, "rotate") is .Some(text) {
+            let turns = numbers(text.to_owned())
+            if end - from > budget { return false }
+            budget -= end - from
+            if !turns.is_empty() {
+                for i in from..end {
+                    if i - from < turns.len() { last_turn = turns[i - from] }
+                    l.letters[i].turn = last_turn
+                }
+            }
+        }
+        if tree.nodes[part.node].name == "textPath" { continue }
+        let size = part.style.font_size
+        for (name, axis) in [("x", Axis.X), ("y", Axis.Y), ("dx", Axis.X), ("dy", Axis.Y)] {
+            let .Some(text) = tree.get(part.node, name) else { continue }
+            let i = from
+            for n in lengths(text.to_owned()) {
+                if i >= end { break }
+                let v = n.pixels(full_length(view, axis), size)
+                match name { "x" => { l.letters[i].x = .Some(v) }, "y" => { l.letters[i].y = .Some(v) }, "dx" => { l.letters[i].dx = v }, _ => { l.letters[i].dy = v } }
+                i += 1
+            }
+        }
+    }
+    true
+}
+
+/// The path that a `textPath` names or has.
+fn Tree.track(t: Tree, node: u64, view: drawing.Rect, font_size: f64, flat: f64) -> Option<Track> {
+    let path: Option<drawing.Path> = .None
+    if t.get(node, "path") is .Some(d) { path = (move path_of(d.to_owned())).finished(IDENTITY) }
+    if path.is_none() {
+        let target = t.first_by_id.get_cloned(link_name(t.get(node, "href")?.to_owned())?)?
+        let found = t.shape_path(target, view, font_size)?
+        path = .Some(found.transformed(t.transform(target, view, font_size)?))
+    }
+    let .Some(path) = path else { return .None }
+    let track = Track { lines: [], length: 0.0, start: 0.0 }
+    for f in figures(path, flat) {
+        let n = f.points.len()
+        for i in 1..(if f.closed { n + 1 } else { n }) {
+            let (a, b) = (f.points[i - 1].at, f.points[if i == n { 0 } else { i }].at)
+            let long = std.f64.hypot(b.x - a.x, b.y - a.y)
+            if !(long > 0.0) { continue }
+            track.lines.push((a, b, track.length))
+            track.length += long
+        }
+    }
+    if track.lines.is_empty() || !(track.length < 1.0e12) { return .None }
+    if t.own_length(node, "startOffset") is .Some(l) {
+        track.start = if l.unit == .Percent { track.length * l.n / 100.0 } else { l.pixels(view.w, font_size) }
+    }
+    .Some(track)
+}
+
+/// The point on the path after `far`, and the angle there. Nothing beyond its ends.
+fn Track.at(t: Track, far: f64) -> Option<(drawing.Point, f64)> {
+    if !(far >= 0.0 && far <= t.length) { return .None }
+    let (low, high) = (0u64, t.lines.len())
+    while low + 1 < high {
+        let middle = (low + high) / 2
+        if t.lines[middle].2 <= far { low = middle } else { high = middle }
+    }
+    let (a, b, before) = t.lines[low]
+    let long = std.f64.hypot(b.x - a.x, b.y - a.y)
+    .Some((mixed(a, b, std.f64.clamp((far - before) / long, 0.0, 1.0)), std.f64.atan2(b.y - a.y, b.x - a.x) * 180.0 / std.f64.PI))
+}
+
+/// Splits the text where a character has a place, and around text on a path.
+fn Letters.split(mut l: Letters, tree: Tree, view: drawing.Rect, flat: f64) {
+    let skipped: Vec<bool> = []
+    let track: Vec<Option<u64>> = []
+    for i in 0..l.parts.len() {
+        let (node, parent) = (l.parts[i].node, l.parts[i].parent)
+        let gone = !tree.is_shown(node) && i > 0 || (i > 0 && skipped[parent])
+        let own: Option<u64> = if i > 0 { track[parent] } else { .None }
+        if !gone && tree.nodes[node].name == "textPath" {
+            let found = tree.track(node, view, l.parts[i].style.font_size, flat)
+            if move found is .Some(t) {
+                own = .Some(l.tracks.len())
+                l.tracks.push(move t)
+            } else {
+                gone = true
+            }
+        }
+        skipped.push(gone)
+        track.push(own)
+    }
+    let letter: u64 = 0
+    let last_track: Option<u64> = .None
+    for i in 0..l.snippets.len() {
+        let part = l.snippets[i].part
+        let text = std.mem.take(mut l.snippets[i].text)
+        let style = l.parts[part].style.clone()
+        if skipped[part] || !(style.font_size > 0.0 && style.font_size < 1.0e6) {
+            letter += count_letters(text)
+            continue
+        }
+        let is_first = true
+        let at: u64 = 0
+        while at < text.len() {
+            let next = at + 1
+            while next < text.len() && text.byte(next) & 0xc0 == 0x80 { next += 1 }
+            let place = l.letters[letter]
+            if place.x.is_some() || place.y.is_some() || l.chunks.is_empty() || track[part] != last_track {
+                last_track = track[part]
+                l.chunks.push(Chunk { letter, anchor: style.anchor, track: track[part] })
+                is_first = true
+            }
+            let c = l.chunks.len() - 1
+            let from = l.chunks[c].text.len()
+            l.chunks[c].text.push(text[at..next])
+            if is_first { l.chunks[c].spans.push(Span { part, from, end: from }) }
+            let s = l.chunks[c].spans.len() - 1
+            l.chunks[c].spans[s].end = l.chunks[c].text.len()
+            is_first = false
+            at = next
+            letter += 1
+        }
+    }
+}

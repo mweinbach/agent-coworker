@@ -1,0 +1,613 @@
+/// Metafiles of Windows (EMF and WMF), which older Office files hold for charts, formulas and drawings. Their records are
+/// played into drawing steps. EMF+ is skipped: most files that have it repeat the picture in plain EMF.
+namespace drawing_pictures
+
+const MAX_RECORDS: u64 = 200_000
+const MAX_POINTS: u64 = 2_000_000
+const MAX_STEPS: u64 = 100_000
+const MAX_OBJECTS: u64 = 65_536
+const MAX_SAVED: u64 = 256
+const MAX_CLIPS: u64 = 8
+const MAX_TEXT: u64 = 4096
+/// The longest side of a picture in points.
+const MAX_SIDE: f64 = 3000.0
+
+const PLACEABLE: [u8; 4] = [0xd7, 0xcd, 0xc6, 0x9a]
+
+fn is_emf(bytes: [u8]) -> bool { begins_with(bytes, [1, 0, 0, 0]) && bytes.len >= 44 && std.bytes.eq(bytes[40..44], b" EMF") }
+
+fn is_wmf(bytes: [u8]) -> bool {
+    if begins_with(bytes, PLACEABLE) { return true }
+    bytes.len >= 6 && (bytes[0] == 1 || bytes[0] == 2) && bytes[1] == 0 && bytes[2] == 9 && bytes[3] == 0 && bytes[4] == 0 && (bytes[5] == 1 || bytes[5] == 3)
+}
+
+@derive(Eq)
+struct Pen {
+    /// Nothing for a pen that draws nothing.
+    color: Option<drawing.Color>
+    /// In units of the file. Zero for the thinnest line.
+    width: f64
+    /// Times the width of the line.
+    dash: Vec<f64> = []
+    cap: drawing.LineCap = .Round
+    join: drawing.LineJoin = .Round
+}
+
+fn Pen.new(color: drawing.Color, style: u64, width: f64) -> Pen {
+    Pen {
+        color: if style & 0xf == 5 { .None } else { .Some(color) }
+        width: std.f64.abs(width)
+        dash: match style & 0xf {
+            1 => [3.0, 1.0]
+            2 => [1.0, 1.0]
+            3 => [3.0, 1.0, 1.0, 1.0]
+            4 => [3.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+            _ => []
+        }
+        cap: match style & 0xf00 { 0x100 => .Square, 0x200 => .Butt, _ => .Round }
+        join: match style & 0xf000 { 0x1000 => .Bevel, 0x2000 => .Miter, _ => .Round }
+    }
+}
+
+/// The picture of a brush, with its size in pixels.
+@derive(Copy)
+struct BrushPicture { id: drawing.PictureId, w: f64, h: f64 }
+
+@derive(Copy)
+enum Brush {
+    Nothing
+    Solid(drawing.Color)
+    /// The number of a pattern in [[HATCHES]].
+    Hatch(u64, drawing.Color)
+    Picture(BrushPicture)
+}
+
+const HATCHES: [str; 6] = ["horz", "vert", "dnDiag", "upDiag", "cross", "diagCross"]
+
+fn Brush.new(style: u64, color: drawing.Color, hatch: u64) -> Brush {
+    match style {
+        0 => .Solid(color)
+        2 => .Hatch(std.num.min(hatch, 5), color)
+        _ => .Nothing
+    }
+}
+
+struct LogFont {
+    family: str = "Arial"
+    /// In units of the file. Negative for the size of the letters, positive for the height of a line.
+    height: f64 = -12.0
+    emphasis: drawing_fonts.Emphasis = drawing_fonts.Emphasis {}
+    underline: bool = false
+    strike: bool = false
+    /// In degrees, counterclockwise.
+    angle: f64 = 0.0
+}
+
+/// Reads a `LOGFONT` with numbers of 32 bits (EMF) or 16 bits (WMF).
+fn LogFont.read(data: [u8], width: Width) -> Option<LogFont> {
+    let numbers = if width == .Long { (le_i32(data, 0)?, le_i32(data, 8)?, le_i32(data, 16)?) } else { (le_i16(data, 0)?, le_i16(data, 4)?, le_i16(data, 8)?) }
+    let flags: u64 = if width == .Long { 20 } else { 10 }
+    let name = rest(data, flags + 8)?
+    let family = if width == .Long {
+        let units: Vec<u32> = []
+        for i in 0..32 {
+            let u = le_u16(name, i * 2) ?? 0
+            if u == 0 { break }
+            units.push(u.to_u32())
+        }
+        text_of_units(units)
+    } else {
+        let end: u64 = 0
+        while end < 32 && end < name.len && name[end] != 0 { end += 1 }
+        windows_text(name[0..end])
+    }
+    .Some(LogFont {
+        family
+        height: numbers.0
+        angle: numbers.1 / 10.0
+        emphasis: drawing_fonts.Emphasis { bold: numbers.2 >= 600.0, italic: byte_at(data, flags)? != 0 }
+        underline: byte_at(data, flags + 1)? != 0
+        strike: byte_at(data, flags + 2)? != 0
+    })
+}
+
+enum Object {
+    Pen(Pen)
+    Brush(Brush)
+    Font(LogFont)
+    /// Takes a place, but nothing is drawn with it, such as a palette.
+    Other
+}
+
+struct State {
+    world: drawing.Transform = drawing.Transform {}
+    mode: u64 = 1
+    window: drawing.Point = drawing.Point {}
+    window_size: drawing.Point = drawing.Point { x: 1.0, y: 1.0 }
+    viewport: drawing.Point = drawing.Point {}
+    viewport_size: drawing.Point = drawing.Point { x: 1.0, y: 1.0 }
+    pen: Pen
+    brush: Brush = .Solid(drawing.WHITE)
+    font: LogFont = LogFont {}
+    text_color: drawing.Color = drawing.BLACK
+    back_color: drawing.Color = drawing.WHITE
+    opaque: bool = true
+    align: u64 = 0
+    even_odd: bool = true
+    position: drawing.Point = drawing.Point {}
+    /// Places in [[Player.clip_paths]], so that a saved state stays small.
+    clips: Vec<u64> = []
+}
+
+/// A black mask that was drawn last. The picture that belongs to it may come next, and then takes its place.
+struct Mask { place: drawing.Transform, picture: drawing.Picture, crop: Option<drawing.Rect> }
+
+struct Player {
+    /// From pixels of the device to points.
+    to_page: drawing.Transform
+    /// Pixels of the device in a millimeter.
+    per_mm: drawing.Point
+    state: State = State { pen: Pen.new(drawing.BLACK, 0, 0.0) }
+    saved: Vec<State> = []
+    objects: std.BTreeMap<u64, Object> = std.BTreeMap.new<u64, Object>()
+    /// All places in `objects` before this one are taken. Only for WMF.
+    lowest_free: u64 = 0
+    /// Open between the start and end of a path. Its points are already on the page.
+    recording: Option<Draft> = .None
+    finished: Option<drawing.Path> = .None
+    clip_paths: Vec<drawing.Path> = []
+    ops: Vec<drawing.Op> = []
+    /// The steps since the clip last changed.
+    pending: Vec<drawing.Op> = []
+    points: u64 = 0
+    /// The points of clips that were copied into groups.
+    clip_points: u64 = 0
+    pixels: u64 = 0
+    mask: Option<Mask> = .None
+}
+
+/// From units of the file to points.
+fn Player.transform(p: Player) -> drawing.Transform {
+    let s: view State = p.state
+    let (sx, sy): (f64, f64) = match s.mode {
+        2 => (p.per_mm.x * 0.1, p.per_mm.y * -0.1)
+        3 => (p.per_mm.x * 0.01, p.per_mm.y * -0.01)
+        4 => (p.per_mm.x * 0.254, p.per_mm.y * -0.254)
+        5 => (p.per_mm.x * 0.0254, p.per_mm.y * -0.0254)
+        6 => (p.per_mm.x * 25.4 / 1440.0, p.per_mm.y * -25.4 / 1440.0)
+        7 | 8 => {
+            let sx = if s.window_size.x == 0.0 { 1.0 } else { s.viewport_size.x / s.window_size.x }
+            let sy = if s.window_size.y == 0.0 { 1.0 } else { s.viewport_size.y / s.window_size.y }
+            let both = std.f64.min(std.f64.abs(sx), std.f64.abs(sy))
+            if s.mode == 7 { (std.f64.copysign(both, sx), std.f64.copysign(both, sy)) } else { (sx, sy) }
+        }
+        _ => (1.0, 1.0)
+    }
+    let to_device = drawing.Transform { sx, sy, tx: s.viewport.x - s.window.x * sx, ty: s.viewport.y - s.window.y * sy }
+    s.world.then(to_device).then(p.to_page)
+}
+
+/// Puts the steps since the last change of the clip into groups with the clips.
+fn Player.flush(mut p: Player, mut pictures: drawing.Pictures) {
+    p.draw_mask(mut pictures)
+    let ops = std.mem.take(mut p.pending)
+    if ops.is_empty() { return }
+    for i in 0..p.state.clips.len() {
+        let clip = p.clip_paths[p.state.clips[p.state.clips.len() - 1 - i]]
+        // A large clip that is used again and again is too much to copy.
+        p.clip_points += clip.segments.len()
+        if p.clip_points > MAX_POINTS * 2 { return }
+        ops = [.Group(drawing.GroupOp { clip: .Some(clip.clone()), ops })]
+    }
+    p.ops.append_move(move ops)
+}
+
+fn Player.push(mut p: Player, mut pictures: drawing.Pictures, move op: drawing.Op) {
+    p.draw_mask(mut pictures)
+    p.add(move op)
+}
+
+fn Player.add(mut p: Player, move op: drawing.Op) { if p.ops.len() + p.pending.len() < MAX_STEPS { p.pending.push(move op) } }
+
+/// Draws a mask that no picture came for: black, and clear where the mask is white.
+fn Player.draw_mask(mut p: Player, mut pictures: drawing.Pictures) {
+    let mask = std.mem.take(mut p.mask)
+    if move mask is .Some(m) {
+        let Mask { place, picture, crop } = move m
+        for i in 0..picture.rgba.len() / 4 {
+            let light = (picture.rgba[i * 4].to_u64() + picture.rgba[i * 4 + 1].to_u64() + picture.rgba[i * 4 + 2].to_u64()) / 3
+            picture.rgba[i * 4] = 0
+            picture.rgba[i * 4 + 1] = 0
+            picture.rgba[i * 4 + 2] = 0
+            picture.rgba[i * 4 + 3] = (255 - light).to_u8()
+        }
+        p.add(placed_picture(move picture, place, crop, mut pictures))
+    }
+}
+
+/// A picture that fills the box from 0 to 1 of `place`.
+fn placed_picture(move picture: drawing.Picture, place: drawing.Transform, crop: Option<drawing.Rect>, mut pictures: drawing.Pictures) -> drawing.Op {
+    let id = pictures.add(drawing.StoredPicture { picture })
+    .Group(drawing.GroupOp { transform: place, ops: [.Picture(drawing.PictureOp { picture: id, rect: drawing.Rect.new(0.0, 0.0, 1.0, 1.0), crop })] })
+}
+
+fn Player.save(mut p: Player) { if p.saved.len() < MAX_SAVED { p.saved.push(p.state.clone()) } }
+
+/// A negative number counts back from the state that was saved last, and a positive one from the first.
+fn Player.restore(mut p: Player, which: f64, mut pictures: drawing.Pictures) {
+    let len = p.saved.len().to_f64()
+    let keep = if which < 0.0 { len + which } else { which - 1.0 }
+    if keep < 0.0 || keep >= len { return }
+    p.flush(mut pictures)
+    p.saved.truncate(keep.to_u64() + 1)
+    p.state = try { p.saved.pop()? } catch { NotFound => { return } }
+}
+
+fn gray(v: u8) -> Brush { .Solid(drawing.Color.rgb(v, v, v)) }
+
+fn Player.select(mut p: Player, index: u64) {
+    if index >= 0x8000_0000 {
+        match index - 0x8000_0000 {
+            0 => p.state.brush = gray(255)
+            1 => p.state.brush = gray(192)
+            2 => p.state.brush = gray(128)
+            3 => p.state.brush = gray(64)
+            4 | 18 => p.state.brush = gray(0)
+            5 => p.state.brush = .Nothing
+            6 => p.state.pen = Pen.new(drawing.WHITE, 0, 0.0)
+            7 | 19 => p.state.pen = Pen.new(drawing.BLACK, 0, 0.0)
+            8 => p.state.pen = Pen.new(drawing.BLACK, 5, 0.0)
+            _ => {}
+        }
+        return
+    }
+    if p.objects.get_view(index) is .Some(object) {
+        match object {
+            .Pen(pen) => p.state.pen = pen.clone()
+            .Brush(brush) => p.state.brush = brush
+            .Font(font) => p.state.font = font.clone()
+            .Other => {}
+        }
+    }
+}
+
+fn Player.insert(mut p: Player, index: u64, move object: Object) { if p.objects.len() < MAX_OBJECTS { p.objects.insert(index, move object) } }
+
+/// Puts an object into the first free place, as WMF does.
+fn Player.insert_next(mut p: Player, move object: Object) {
+    while p.objects.contains(p.lowest_free) { p.lowest_free += 1 }
+    if p.lowest_free < MAX_OBJECTS { p.insert(p.lowest_free, move object) }
+}
+
+fn Player.remove(mut p: Player, index: u64) {
+    if p.objects.remove(index).is_some() && index < p.lowest_free { p.lowest_free = index }
+}
+
+/// Counts the pixels of a picture. Those of a file that holds too many are skipped.
+fn Player.has_room(mut p: Player, pixels: u64) -> bool {
+    if pixels > MAX_FILE_PIXELS - p.pixels { return false }
+    p.pixels += pixels
+    true
+}
+
+@derive(Copy, Eq)
+enum Alpha { Ignored, Used }
+
+/// Decodes a bitmap of the file if there is room for it.
+fn Player.read_bitmap(mut p: Player, header: [u8], pixels: [u8], alpha: Alpha) -> Option<drawing.Picture> {
+    if promised_pixels(header) is .Some(n) {
+        if !p.has_room(n) { return .None }
+        return if alpha == .Used { bitmap_with_alpha(header, pixels) } else { bitmap(header, pixels) }
+    }
+    let picture = bitmap(header, pixels)?
+    if p.has_room(picture.width * picture.height) { .Some(picture) } else { .None }
+}
+
+fn Player.packed_bitmap(mut p: Player, data: [u8]) -> Option<drawing.Picture> {
+    let length = header_length(data)?
+    p.read_bitmap(part(data, 0, length)?, rest(data, length)?, .Ignored)
+}
+
+/// How much longer lines get, across and down.
+fn scales(t: drawing.Transform) -> drawing.Point {
+    drawing.Point.at(std.f64.sqrt(t.sx * t.sx + t.kx * t.kx), std.f64.sqrt(t.ky * t.ky + t.sy * t.sy))
+}
+
+const CLEAR: drawing.Color = drawing.Color { r: 255, g: 255, b: 255, a: 0 }
+
+fn Player.fill(p: Player, mut pictures: drawing.Pictures) -> Option<drawing.Fill> {
+    match p.state.brush {
+        .Nothing => .None
+        .Solid(color) => .Some(.Solid(color))
+        .Hatch(name, color) => drawing_raster.pattern_fill(HATCHES[name], color, if p.state.opaque { p.state.back_color } else { CLEAR }, mut pictures)
+        .Picture(b) => {
+            let by = scales(p.to_page)
+            .Some(.Tile { picture: b.id, tile: drawing.Rect.new(0.0, 0.0, b.w * by.x, b.h * by.y), smooth: true })
+        }
+    }
+}
+
+fn Player.stroke(p: Player) -> Option<drawing.Stroke> {
+    let pen: view Pen = p.state.pen
+    let color = pen.color?
+    let t = p.transform()
+    let scale = std.f64.sqrt(std.f64.abs(t.sx * t.sy - t.kx * t.ky))
+    let width = std.f64.max(std.f64.max(pen.width * scale, scales(p.to_page).x), 0.25)
+    let dash: Vec<f64> = []
+    for d in pen.dash { dash.push(d * std.f64.max(width, 0.75)) }
+    .Some(drawing.Stroke { color, width, dash, cap: pen.cap, join: pen.join })
+}
+
+@derive(Copy)
+struct Parts { fill: bool = false, line: bool = false }
+
+/// Draws a path in units of the file, or adds it to the one that is being recorded.
+fn Player.draw(mut p: Player, move draft: Draft, parts: Parts, mut pictures: drawing.Pictures) {
+    let made = (move draft).finished(p.transform())
+    let .Some(path) = move made else { return }
+    if p.recording is .Some(_) {
+        let recording = std.mem.take(mut p.recording) ?? Draft {}
+        recording.add(path)
+        p.recording = .Some(recording)
+    } else {
+        p.paint(move path, parts, mut pictures)
+    }
+}
+
+fn Player.paint(mut p: Player, move path: drawing.Path, parts: Parts, mut pictures: drawing.Pictures) {
+    let fill: Option<drawing.Fill> = if parts.fill { p.fill(mut pictures) } else { .None }
+    let stroke: Option<drawing.Stroke> = if parts.line { p.stroke() } else { .None }
+    if fill.is_none() && stroke.is_none() { return }
+    p.push(mut pictures, .Path(drawing.PathOp { path, fill, even_odd: p.state.even_odd, stroke }))
+}
+
+/// Whether `count` more points stay within the limit.
+fn Player.allows(mut p: Player, count: u64) -> bool {
+    p.points = std.num.min(p.points + count, MAX_POINTS + 1)
+    p.points <= MAX_POINTS
+}
+
+/// Lines through each part of `points`, one after the other. `counts` says how long the parts are.
+fn Player.polygons(mut p: Player, points: [drawing.Point], counts: [u64], closed: bool, mut pictures: drawing.Pictures) {
+    let path = Draft {}
+    let at: u64 = 0
+    for count in counts {
+        if count > points.len - at { return }
+        let from = at
+        at += count
+        if count < 2 || !p.allows(count) { continue }
+        path.move_to(points[from])
+        for i in from + 1..at { path.line_to(points[i]) }
+        if closed { path.close() }
+    }
+    p.draw(move path, Parts { fill: closed, line: true }, mut pictures)
+}
+
+/// Goes on from the current point. In a recorded path that keeps the figure in one piece.
+fn Player.extend(mut p: Player, points: [drawing.Point], curves: bool, mut pictures: drawing.Pictures) {
+    if points.len == 0 || !p.allows(points.len) { return }
+    let t = p.transform()
+    let start = t.apply(p.state.position)
+    let records = p.recording.is_some()
+    let path = std.mem.take(mut p.recording) ?? Draft {}
+    if path.last != .Some(start) { path.move_to(start) }
+    if curves {
+        for i in 0..points.len / 3 { path.cubic_to(t.apply(points[i * 3]), t.apply(points[i * 3 + 1]), t.apply(points[i * 3 + 2])) }
+    } else {
+        for q in points { path.line_to(t.apply(q)) }
+    }
+    if records {
+        p.recording = .Some(path)
+    } else {
+        let made = (move path).finished(drawing.Transform {})
+        if move made is .Some(path) { p.paint(move path, Parts { line: true }, mut pictures) }
+    }
+    p.state.position = points[points.len - 1]
+}
+
+fn Player.rectangle(mut p: Player, s: Sides, mut pictures: drawing.Pictures) {
+    let corners = [drawing.Point.at(s.l, s.t), drawing.Point.at(s.r, s.t), drawing.Point.at(s.r, s.b), drawing.Point.at(s.l, s.b)]
+    p.polygons(corners, [4], true, mut pictures)
+}
+
+const FILL_AND_LINE: Parts = Parts { fill: true, line: true }
+
+fn Player.ellipse(mut p: Player, s: Sides, mut pictures: drawing.Pictures) {
+    let path = Draft {}
+    if s.sorted() is .Some(r) { path.add_ellipse(r) }
+    p.draw(move path, FILL_AND_LINE, mut pictures)
+}
+
+fn Player.round_rectangle(mut p: Player, s: Sides, corner: drawing.Point, mut pictures: drawing.Pictures) {
+    let .Some(r) = s.sorted() else { return }
+    let path = Draft {}
+    path.add_round_box(r, std.f64.abs(corner.x) / 2.0, std.f64.abs(corner.y) / 2.0)
+    p.draw(move path, FILL_AND_LINE, mut pictures)
+}
+
+/// A box with round corners of these radii, clockwise from the top left.
+fn Draft.add_round_box(mut d: Draft, box: drawing.Rect, across: f64, down: f64) {
+    let k = 0.447_715
+    let (l, t, r, b) = (box.x, box.y, box.x + box.w, box.y + box.h)
+    let (rx, ry) = (std.f64.min(across, box.w / 2.0), std.f64.min(down, box.h / 2.0))
+    d.move_to(drawing.Point.at(l + rx, t))
+    d.line_to(drawing.Point.at(r - rx, t))
+    d.cubic_to(drawing.Point.at(r - rx * k, t), drawing.Point.at(r, t + ry * k), drawing.Point.at(r, t + ry))
+    d.line_to(drawing.Point.at(r, b - ry))
+    d.cubic_to(drawing.Point.at(r, b - ry * k), drawing.Point.at(r - rx * k, b), drawing.Point.at(r - rx, b))
+    d.line_to(drawing.Point.at(l + rx, b))
+    d.cubic_to(drawing.Point.at(l + rx * k, b), drawing.Point.at(l, b - ry * k), drawing.Point.at(l, b - ry))
+    d.line_to(drawing.Point.at(l, t + ry))
+    d.cubic_to(drawing.Point.at(l, t + ry * k), drawing.Point.at(l + rx * k, t), drawing.Point.at(l + rx, t))
+    d.close()
+}
+
+@derive(Copy, Eq)
+enum ArcShape { Open, Chord, Pie }
+
+/// Where an arc begins and ends: in the directions of two points.
+@derive(Copy)
+struct ArcEnds { from: drawing.Point, to: drawing.Point }
+
+/// An arc in a box, counterclockwise on the screen.
+fn Player.arc(mut p: Player, s: Sides, ends: ArcEnds, shape: ArcShape, mut pictures: drawing.Pictures) {
+    let (cx, cy) = ((s.l + s.r) / 2.0, (s.t + s.b) / 2.0)
+    let (rx, ry) = (std.f64.abs(s.r - s.l) / 2.0, std.f64.abs(s.b - s.t) / 2.0)
+    if rx <= 0.0 || ry <= 0.0 { return }
+    let start = std.f64.atan2((ends.from.y - cy) / ry, (ends.from.x - cx) / rx)
+    let sweep = std.f64.atan2((ends.to.y - cy) / ry, (ends.to.x - cx) / rx) - start
+    if sweep >= -0.0001 { sweep -= std.f64.TAU }
+    let step = sweep / 8.0
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let path = Draft {}
+    let first = drawing.Point.at(cx + rx * std.f64.cos(start), cy + ry * std.f64.sin(start))
+    if shape == .Pie {
+        path.move_to(drawing.Point.at(cx, cy))
+        path.line_to(first)
+    } else {
+        path.move_to(first)
+    }
+    for i in 0..8 {
+        let (sin_a, cos_a) = std.f64.sin_cos(start + step * i.to_f64())
+        let (sin_b, cos_b) = std.f64.sin_cos(start + step * (i + 1).to_f64())
+        path.cubic_to(
+            drawing.Point.at(cx + rx * (cos_a - k * sin_a), cy + ry * (sin_a + k * cos_a)),
+            drawing.Point.at(cx + rx * (cos_b + k * sin_b), cy + ry * (sin_b - k * cos_b)),
+            drawing.Point.at(cx + rx * cos_b, cy + ry * sin_b),
+        )
+    }
+    if shape != .Open { path.close() }
+    p.draw(move path, Parts { fill: shape != .Open, line: true }, mut pictures)
+}
+
+@derive(Copy, Eq)
+enum ClipChange { Add, Replace }
+
+fn Player.clip(mut p: Player, move clip: Option<drawing.Path>, how: ClipChange, mut pictures: drawing.Pictures) {
+    p.flush(mut pictures)
+    if how == .Replace { p.state.clips.clear() }
+    if move clip is .Some(path) {
+        if p.state.clips.len() < MAX_CLIPS {
+            p.state.clips.push(p.clip_paths.len())
+            p.clip_paths.push(move path)
+        }
+    }
+}
+
+fn Player.clip_box(mut p: Player, s: Sides, mut pictures: drawing.Pictures) { p.clip(box_path(s.sorted(), p.transform()), .Add, mut pictures) }
+
+const SRC_AND: u64 = 0x0088_00c6
+const SRC_PAINT: u64 = 0x00ee_0086
+const SRC_INVERT: u64 = 0x0066_0046
+const BLACKNESS: u64 = 0x0000_0042
+const WHITENESS: u64 = 0x00ff_0062
+const PATTERN_COPY: u64 = 0x00f0_0021
+
+/// Draws a picture into the box `to` in units of the file. `how` says how it is mixed with what is below.
+fn Player.picture(mut p: Player, move picture: drawing.Picture, crop: Option<drawing.Rect>, to: drawing.Rect, how: u64, mut pictures: drawing.Pictures) {
+    let place = drawing.Transform { sx: to.w, sy: to.h, tx: to.x, ty: to.y }.then(p.transform())
+    if how == SRC_AND {
+        // A mask that is black where the next picture goes.
+        p.draw_mask(mut pictures)
+        if p.ops.len() + p.pending.len() < MAX_STEPS { p.mask = .Some(Mask { place, picture, crop }) }
+        return
+    }
+    if how == SRC_PAINT || how == SRC_INVERT {
+        let fits = if p.mask is .Some(m) { m.place == place && m.picture.width == picture.width && m.picture.height == picture.height } else { false }
+        if fits {
+            let mask = std.mem.take(mut p.mask)
+            if move mask is .Some(m) { for i in 0..picture.rgba.len() / 4 { picture.rgba[i * 4 + 3] = 255 - m.picture.rgba[i * 4] } }
+        } else {
+            // Black adds nothing to what is below.
+            for i in 0..picture.rgba.len() / 4 {
+                picture.rgba[i * 4 + 3] = std.num.max(std.num.max(picture.rgba[i * 4], picture.rgba[i * 4 + 1]), picture.rgba[i * 4 + 2])
+            }
+        }
+    }
+    p.draw_mask(mut pictures)
+    if p.ops.len() + p.pending.len() < MAX_STEPS { p.add(placed_picture(move picture, place, crop, mut pictures)) }
+}
+
+/// A box that is filled in a way that needs no picture.
+fn Player.fill_box(mut p: Player, to: drawing.Rect, how: u64, mut pictures: drawing.Pictures) {
+    let fill: Option<drawing.Fill> = match how {
+        BLACKNESS => .Some(.Solid(drawing.BLACK))
+        WHITENESS => .Some(.Solid(drawing.WHITE))
+        PATTERN_COPY => p.fill(mut pictures)
+        _ => .None
+    }
+    if fill.is_none() { return }
+    let made = box_path(sorted_box(drawing.Point.at(to.x, to.y), drawing.Point.at(to.x + to.w, to.y + to.h)), p.transform())
+    if move made is .Some(path) { p.push(mut pictures, .Path(drawing.PathOp { path, fill })) }
+}
+
+/// Fills the box behind a text with the color for that.
+fn Player.fill_back(mut p: Player, s: Sides, mut pictures: drawing.Pictures) {
+    let brush = p.state.brush
+    p.state.brush = .Solid(p.state.back_color)
+    p.fill_box(drawing.Rect.new(s.l, s.t, s.r - s.l, s.b - s.t), PATTERN_COPY, mut pictures)
+    p.state.brush = brush
+}
+
+/// Draws one line of text. `advance` is how wide the file says it is.
+fn Player.text(mut p: Player, text: str, at: drawing.Point, advance: Option<f64>, mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
+    if text.trim_view().is_empty() || p.recording.is_some() { return }
+    let t = p.transform()
+    let font: view LogFont = p.state.font
+    let (family, height, angle) = (font.family.clone(), font.height, font.angle)
+    let size = std.f64.abs(height) * std.f64.sqrt(t.kx * t.kx + t.sy * t.sy)
+    if height > 0.0 {
+        let face = fonts.book.face(family, font.emphasis)
+        let lines = fonts.book.get(face).lines
+        size /= std.f64.max(lines.ascent + lines.descent, 0.5)
+    }
+    if height == 0.0 { size = 10.0 }
+    if !(size >= 0.1 && size <= MAX_SIDE) { return }
+    let style = drawing_text.TextStyle {
+        family, size, emphasis: font.emphasis, underline: font.underline, strike: font.strike, color: p.state.text_color,
+    }
+    let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: text.clone(), style }], drawing_text.ParagraphOptions {})
+    if layout.lines.is_empty() { return }
+    let (width, line_height, baseline) = (layout.lines[0].width, layout.lines[0].height, layout.lines[0].baseline)
+    // The widths of the file count more than those of a font that stands in.
+    let natural = std.f64.max(width, 0.01)
+    let across = std.f64.sqrt(t.sx * t.sx + t.ky * t.ky)
+    let stretch = if advance is .Some(a) { a * across / natural } else { 1.0 }
+    if !(stretch >= 0.4 && stretch <= 2.5) { stretch = 1.0 }
+    let align = p.state.align
+    let x = match align & 6 { 2 => 0.0 - natural, 6 => natural / -2.0, _ => 0.0 }
+    let y = match align & 24 { 24 => 0.0 - baseline, 8 => 0.0 - line_height, _ => 0.0 }
+    let ops: Vec<drawing.Op> = []
+    if p.state.opaque { if drawing.Op.fill_rect(drawing.Rect.new(x, y, natural, line_height), p.state.back_color) is .Some(op) { ops.push(op) } }
+    layout.draw(drawing.Point.at(x, y), mut ops)
+    let place = t.apply(if align & 1 != 0 { p.state.position } else { at })
+    // Text on a mirrored page stays readable.
+    let turned = if t.sx < 0.0 && t.ky == 0.0 { 0.0 } else { std.f64.atan2(t.ky, t.sx) * 180.0 / std.f64.PI }
+    let transform = drawing.Transform.scale(stretch, 1.0).then(drawing.Transform.rotate(turned - angle)).then(drawing.Transform.translate(place.x, place.y))
+    p.push(mut pictures, .Group(drawing.GroupOp { transform, ops }))
+    if align & 1 != 0 && across > 0.0 { p.state.position.x += natural * stretch / across }
+}
+
+fn Player.finish(mut p: Player, width: f64, height: f64, mut pictures: drawing.Pictures) -> drawing.Page fails { Error } {
+    p.flush(mut pictures)
+    if p.ops.is_empty() { fail Error { message: "The metafile has no drawing that can be shown." } }
+    drawing.Page { width, height, background: CLEAR, ops: std.mem.take(mut p.ops) }
+}
+
+/// Plays a metafile into one page of its own size.
+fn metafile_page(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> drawing.Page needs { drawing_fonts.FontFiles } fails { Error } {
+    let made = if is_emf(bytes) { start_emf(bytes) } else { start_wmf(bytes) }
+    let .Some(start) = move made else { fail Error { message: "The metafile is damaged." } }
+    let Start { player, width, height, at } = move start
+    if is_emf(bytes) { play_emf(mut player, bytes, mut fonts, mut pictures) } else { play_wmf(mut player, bytes, at, mut fonts, mut pictures) }
+    player.finish(width, height, mut pictures)?
+}
+
+/// A player before the first record, the size of the page, and where the records begin.
+struct Start { player: Player, width: f64, height: f64, at: u64 }
+
+/// A size that no longer side goes over the limit.
+fn limited(width: f64, height: f64) -> (f64, f64) {
+    let shrink = std.f64.min(MAX_SIDE / std.f64.max(width, height), 1.0)
+    (width * shrink, height * shrink)
+}

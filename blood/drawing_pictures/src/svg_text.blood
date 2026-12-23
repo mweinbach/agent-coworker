@@ -1,0 +1,603 @@
+/// Text in SVG.
+///
+/// `drawing_text` lays out what is between two places. Its glyphs are then moved one by one, as `dx`, spacing, turned letters
+/// and text on a path ask for. Text in one color stays text. With gradients and lines it becomes paths.
+namespace drawing_pictures
+
+/// Glyphs that belong together, in the order that they are seen.
+struct Cell {
+    span: u64
+    /// Its number among all cells of the chunk.
+    nth: u64
+    /// Bytes in the text of the chunk.
+    from: u64
+    end: u64
+    /// Its number among all characters of the text.
+    letter: u64
+    width: f64
+    advance: f64
+    /// What `textLength` adds.
+    extra: f64 = 0.0
+    up: f64
+    down: f64
+    /// From its glyphs to the chunk.
+    t: drawing.Transform = drawing.Transform {}
+    /// For glyphs that stand upright in vertical text.
+    upright: drawing.Transform = drawing.Transform {}
+    is_hidden: bool = false
+    /// Whether it isn't where the one before ends.
+    is_apart: bool = false
+    glyphs: Vec<CellGlyph> = []
+}
+
+@derive(Copy)
+struct CellGlyph { face: drawing.FaceId, size: f64, id: u32, x: f64, y: f64, advance: f64 }
+
+/// A finished span, from its units to those of the text.
+struct Placed { part: u64, text: str, start: u64, cells: Vec<Cell>, t: drawing.Transform }
+
+fn SvgPlayer.text(
+    mut p: SvgPlayer, tree: Tree, node: u64, place: Place, style: Style, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) -> Extent needs { drawing_fonts.FontFiles } {
+    let nothing = Extent {}
+    let l = Letters {}
+    let keeps = style.keeps_spaces
+    l.gather(tree, node, 0, style, place.view, 0, keeps)
+    l.trim(keeps)
+    if !l.find_places(tree, place.view, mut p.letters) { return nothing }
+    let size = std.f64.max(std.f64.hypot(place.t.sx, place.t.ky), std.f64.hypot(place.t.kx, place.t.sy)) * p.scale
+    if !(size > 0.0) { return nothing }
+    l.split(tree, place.view, 0.01 / size)
+    let (x, y): (f64, f64) = (0.0, 0.0)
+    let all: Vec<Placed> = []
+    let box = nothing
+    for i in 0..l.chunks.len() {
+        let first = l.letters[l.chunks[i].letter]
+        let on_path = l.chunks[i].track.is_some()
+        let (from_x, from_y): (f64, f64) = if on_path { (0.0, 0.0) } else { (first.x ?? x, first.y ?? y) }
+        let cells = cells_of(l, l.chunks[i], mut fonts)
+        if cells.is_empty() { continue }
+        space(tree, l, l.chunks[i], style.vertical, place, mut cells)
+        let (dx, dy) = l.place(tree, l.chunks[i], style.vertical, mut cells, mut fonts)
+        let turned = if style.vertical && !on_path { drawing.Transform.rotate(90.0) } else { IDENTITY }
+        let rest = std.mem.take(mut cells)
+        let parts: Vec<Vec<Cell>> = []
+        for _ in 0..l.chunks[i].spans.len() { parts.push([]) }
+        for cell in move rest {
+            let s = cell.span
+            parts[s].push(move cell)
+        }
+        for s in 0..parts.len() {
+            let part = l.chunks[i].spans[s].part
+            let shift = if on_path { 0.0 } else { l.baseline(tree, part, style.vertical, mut fonts) }
+            let t = drawing.Transform.translate(0.0, shift).then(turned).then(drawing.Transform.translate(from_x, from_y))
+            let cells = std.mem.take(mut parts[s])
+            for c in cells {
+                if !c.is_hidden { box.join(Extent { l: 0.0, t: 0.0 - c.up, r: if c.advance > 0.0 { c.advance } else { 1.0 }, b: c.down }.moved(c.t.then(t))) }
+            }
+            let span = l.chunks[i].spans[s]
+            all.push(Placed { part, text: l.chunks[i].text[span.from..span.end].clone(), start: span.from, cells, t })
+        }
+        if style.vertical && !on_path {
+            x = from_x + dy
+            y = from_y + dx
+        } else {
+            x = from_x + dx
+            y = from_y + dy
+        }
+    }
+    if p.measures || box.is_empty() { return box }
+    for s in all { p.placed(tree, l, s, box, place, mut out, mut fonts) }
+    box
+}
+
+/// The first family that there is, or else the first one that has a name of its own.
+fn family_of(text: str, book: drawing_fonts.FontBook) -> str {
+    let first = ""
+    for part in text.split(",") {
+        let name = part.trim().replace("\"", "").replace("'", "").trim()
+        if name.is_empty() { continue }
+        let known = match lowercase(name) {
+            "sans-serif" | "system-ui" | "ui-sans-serif" => "Arial"
+            "serif" | "ui-serif" => "Times New Roman"
+            "monospace" | "ui-monospace" => "Courier New"
+            "cursive" => "Comic Sans MS"
+            "fantasy" => "Impact"
+            _ => ""
+        }
+        if !known.is_empty() { return if first.is_empty() { known.clone() } else { first } }
+        if book.has_family(name) { return name }
+        if first.is_empty() { first = move name }
+    }
+    if first.is_empty() { "Arial" } else { first }
+}
+
+fn text_style(s: Style, book: drawing_fonts.FontBook) -> drawing_text.TextStyle {
+    drawing_text.TextStyle {
+        family: family_of(s.families, book), size: s.font_size, emphasis: drawing_fonts.Emphasis { bold: s.weight >= 600, italic: s.italic }, kerning: s.kerning,
+    }
+}
+
+/// Lays out one chunk in one line.
+fn cells_of(l: Letters, chunk: Chunk, mut fonts: drawing_text.TextFonts) -> Vec<Cell> needs { drawing_fonts.FontFiles } {
+    let runs: Vec<drawing_text.TextRun> = []
+    for s in chunk.spans { runs.push(drawing_text.TextRun { text: chunk.text[s.from..s.end].clone(), style: text_style(l.parts[s.part].style, fonts.book) }) }
+    let layout = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions {})
+    let cells: Vec<Cell> = []
+    // The cell of each byte of the text.
+    let cell_at: Vec<u64> = Vec.filled(chunk.text.len(), std.u64.MAX)
+    for i in 0..layout.lines.len() {
+        let line = layout.lines[i]
+        let ops: Vec<drawing.Op> = []
+        layout.draw_lines(i, i + 1, drawing.Point.at(0.0, line.top), mut ops)
+        let order: Vec<u64> = []
+        for c in 0..line.clusters.len() { order.push(c) }
+        order.sort_by { a, b => if line.clusters[a].x < line.clusters[b].x { .Less } else if line.clusters[a].x > line.clusters[b].x { .Greater } else if a < b { .Less } else { .Greater } }
+        let first = cells.len()
+        for c in order {
+            let c = line.clusters[c]
+            for b in c.start..std.num.min(c.end, cell_at.len()) { cell_at[b] = cells.len() }
+            cells.push(Cell { span: 0, nth: cells.len(), from: c.start, end: c.end, letter: 0, width: c.width, advance: c.width, up: 0.0, down: 0.0 })
+        }
+        let at = first
+        for op in ops {
+            let .Glyphs(run) = op else { continue }
+            while at < cells.len() && line.clusters[order[at - first]].x < run.x - 1.0e-6 { at += 1 }
+            let begin = at
+            let bytes: u64 = 0
+            let start: u64 = std.u64.MAX
+            while at < cells.len() && bytes < run.text.len() {
+                bytes += cells[at].end - cells[at].from
+                start = std.num.min(start, cells[at].from)
+                at += 1
+            }
+            let metrics = fonts.book.get(run.face).lines
+            for c in begin..at {
+                cells[c].up = metrics.ascent * run.size
+                cells[c].down = metrics.descent * run.size
+            }
+            if start == std.u64.MAX { continue }
+            for g in run.glyphs {
+                let c = cell_at.get_cloned(start + g.text) ?? std.u64.MAX
+                if c < begin || c >= at { continue }
+                let x = run.x + g.x - line.clusters[order[c - first]].x
+                cells[c].glyphs.push(CellGlyph { face: run.face, size: run.size, id: g.id, x, y: g.y, advance: g.advance })
+            }
+        }
+    }
+    // Characters and spans by where they begin.
+    let numbers: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..chunk.text.len() {
+        if i > 0 && chunk.text.byte(i) & 0xc0 != 0x80 { n += 1 }
+        numbers.push(n)
+    }
+    for c in mut cells {
+        if c.from >= numbers.len() { continue }
+        c.letter = chunk.letter + numbers[c.from]
+        let (low, high) = (0u64, chunk.spans.len())
+        while low + 1 < high {
+            let middle = (low + high) / 2
+            if chunk.spans[middle].from <= c.from { low = middle } else { high = middle }
+        }
+        c.span = low
+        if c.up == 0.0 {
+            // Spaces at the end have no glyphs.
+            let s = l.parts[chunk.spans[low].part].style.clone()
+            c.up = s.font_size * 0.9
+            c.down = s.font_size * 0.25
+        }
+    }
+    cells
+}
+
+/// Letters of these scripts hang together.
+fn is_joined(c: u32) -> bool {
+    (c >= 0x600 && c <= 0x85f) || (c >= 0x8a0 && c <= 0xa7f) || (c >= 0x1680 && c <= 0x169f) || (c >= 0x1800 && c <= 0x18af) || (c >= 0xa840 && c <= 0xa87f)
+        || (c >= 0xfb50 && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff)
+}
+
+fn is_word_end(c: u32) -> bool { c == 0x20 || c == 0xa0 || c == 0x1361 || c == 0x10100 || c == 0x10101 || c == 0x1039f || c == 0x1091f }
+
+/// Letters that stand upright in lines that go down.
+fn is_upright(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x11ff) || (c >= 0x2e80 && c <= 0x2fff) || (c >= 0x3003 && c <= 0x3007) || (c >= 0x3012 && c <= 0x3013) || (c >= 0x3020 && c <= 0x302f)
+        || (c >= 0x3031 && c <= 0xa4cf && c != 0x30fc) || (c >= 0xac00 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xff02 && c <= 0xff07)
+        || (c >= 0xff0a && c <= 0xff0b) || (c >= 0xff0f && c <= 0xff19) || (c >= 0xff20 && c <= 0xff3a) || (c >= 0xff41 && c <= 0xff5a) || (c >= 0x1f000 && c <= 0x3ffff)
+}
+
+/// Adds the space between letters and words, and makes the text as long as it should be.
+fn space(tree: Tree, l: Letters, chunk: Chunk, vertical: bool, place: Place, mut cells: Vec<Cell>) {
+    let count = cells.len()
+    for i in 0..count {
+        let s = l.parts[chunk.spans[cells[i].span].part].style.clone()
+        let c: u32 = std.text.decode_char(chunk.text, cells[i].from).c
+        if vertical {
+            let middle = (cells[i].up - cells[i].down) / 2.0
+            if is_upright(c) {
+                let half = cells[i].width / 2.0
+                cells[i].upright = drawing.Transform.translate(0.0 - half, middle).then(drawing.Transform.rotate(-90.0)).then(drawing.Transform.translate(half, 0.0 - middle)).then(drawing.Transform.translate(0.0, middle))
+                cells[i].up = half
+                cells[i].down = half
+            } else {
+                cells[i].t = drawing.Transform.translate(0.0, middle)
+            }
+        }
+        if s.letter_spacing != 0.0 && !is_joined(c) {
+            if i + 1 < count { cells[i].advance += s.letter_spacing }
+            if !(cells[i].advance > 0.0) {
+                cells[i].width = 0.0
+                cells[i].advance = 0.0
+                cells[i].glyphs = []
+            }
+        }
+        if is_word_end(c) { cells[i].advance += s.word_spacing }
+    }
+    for s in 0..chunk.spans.len() {
+        let part = chunk.spans[s].part
+        let node = l.parts[part].node
+        let .Some(wanted) = tree.pixels(node, "textLength", place.view, .X, l.parts[part].style.font_size) else { continue }
+        if wanted < 0.0 { continue }
+        let (width, n): (f64, u64) = (0.0, 0)
+        for c in cells {
+            if c.span != s { continue }
+            width += c.width
+            n += 1
+        }
+        if n == 0 { continue }
+        if (tree.value(node, "lengthAdjust") ?? "") == "spacingAndGlyphs" {
+            let factor = wanted / width
+            if !(factor >= 0.001 && factor < 1.0e6) { continue }
+            for c in mut cells {
+                if c.span != s { continue }
+                c.t = drawing.Transform.scale(factor, 1.0).then(c.t)
+                if chunk.track.is_some() {
+                    c.advance *= factor
+                    c.width *= factor
+                }
+            }
+        } else {
+            let extra = if n > 1 { (wanted - width) / (n - 1).to_f64() } else { 0.0 }
+            for c in mut cells {
+                if c.span != s { continue }
+                c.advance = c.width + extra
+                c.extra = extra
+            }
+        }
+    }
+}
+
+fn anchor_shift(a: Anchor, width: f64) -> f64 { match a { .Start => 0.0, .Middle => 0.0 - width / 2.0, .End => 0.0 - width } }
+
+/// Moves the cells of a chunk to their places, and says where the next text would go on.
+fn Letters.place(l: Letters, tree: Tree, chunk: Chunk, vertical: bool, mut cells: Vec<Cell>, mut fonts: drawing_text.TextFonts) -> (f64, f64) needs { drawing_fonts.FontFiles } {
+    let count = cells.len()
+    // `dx` and `dy` move everything that is read after them.
+    let order: Vec<u64> = []
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b => if cells[a].from < cells[b].from { .Less } else if cells[a].from > cells[b].from { .Greater } else { .Equal } }
+    let shifts: Vec<(f64, f64)> = Vec.filled(count, (0.0f64, 0.0f64))
+    let (dx, dy): (f64, f64) = (0.0, 0.0)
+    for i in order {
+        dx += l.letters[cells[i].letter].dx
+        dy += l.letters[cells[i].letter].dy
+        shifts[i] = if vertical && chunk.track.is_none() { (dy, 0.0 - dx) } else { (dx, dy) }
+    }
+    if chunk.track is .Some(track) { return l.follow(tree, chunk, l.tracks[track], vertical, shifts, mut cells, mut fonts) }
+    let (left, right, far): (f64, f64, f64) = (1.0e300, -1.0e300, 0.0)
+    for i in 0..count {
+        let start = far + shifts[i].0
+        let end = start + cells[i].advance - cells[i].extra
+        left = std.f64.min(left, std.f64.min(start, end))
+        right = std.f64.max(right, std.f64.max(start, end))
+        far += cells[i].advance
+        if i > 0 && shifts[i] != shifts[i - 1] { cells[i].is_apart = true }
+    }
+    let x = shifts[order[0]].0 - left + anchor_shift(chunk.anchor, right - left)
+    for i in 0..count {
+        cells[i].t = drawing.Transform.translate(x + shifts[i].0, shifts[i].1).then(cells[i].t)
+        let turn = l.letters[cells[i].letter].turn
+        if turn != 0.0 {
+            cells[i].t = drawing.Transform.rotate(turn).then(cells[i].t)
+            cells[i].is_apart = true
+        }
+        x += cells[i].advance
+    }
+    let last = shifts[order[count - 1]]
+    (x + last.0, last.1)
+}
+
+/// Puts the middle of each cell on a path.
+fn Letters.follow(
+    l: Letters, tree: Tree, chunk: Chunk, track: Track, vertical: bool, shifts: [(f64, f64)], mut cells: Vec<Cell>, mut fonts: drawing_text.TextFonts,
+) -> (f64, f64) needs { drawing_fonts.FontFiles } {
+    let width: f64 = 0.0
+    for c in cells { width += c.advance }
+    let first = l.letters[chunk.letter]
+    let far = (if vertical { first.y } else { first.x } ?? 0.0) + track.start + anchor_shift(chunk.anchor, width)
+    let bases: Vec<f64> = []
+    for s in chunk.spans { bases.push(l.baseline(tree, s.part, vertical, mut fonts)) }
+    let (last_x, last_y): (f64, f64) = (0.0, 0.0)
+    for i in 0..cells.len() {
+        let half = cells[i].width / 2.0
+        let found = track.at(far + shifts[i].0 + half)
+        far += cells[i].advance
+        let .Some((at, angle)) = found else {
+            cells[i].is_hidden = true
+            continue
+        }
+        let t = drawing.Transform.translate(0.0 - half, 0.0).then(drawing.Transform.rotate(angle)).then(drawing.Transform.translate(at.x, at.y))
+        t = drawing.Transform.translate(0.0, shifts[i].1 + bases[cells[i].span]).then(t)
+        let turn = l.letters[cells[i].letter].turn
+        if turn != 0.0 { t = drawing.Transform.rotate(turn).then(t) }
+        cells[i].t = cells[i].t.then(t)
+        cells[i].is_apart = true
+        last_x = at.x - half + cells[i].advance
+        last_y = at.y
+    }
+    (last_x, last_y)
+}
+
+/// Measures of a font as fractions of its size, upward.
+@derive(Copy)
+struct Marks { up: f64, down: f64, small: f64, under: f64, thick: f64, through: f64, sub: f64, super_: f64 }
+
+fn small_at(b: [u8], at: u64) -> Option<f64> {
+    if at + 2 > b.len { return .None }
+    let n = b[at].to_i64() * 256 + b[at + 1].to_i64()
+    .Some((if n >= 32768 { n - 65536 } else { n }).to_f64())
+}
+
+fn marks_of(style: Style, mut fonts: drawing_text.TextFonts) -> Marks needs { drawing_fonts.FontFiles } {
+    let s = text_style(style, fonts.book)
+    let face = fonts.book.face(s.family, s.emphasis)
+    let lines = fonts.book.get(face).lines
+    let em = fonts.book.units_per_em(face)
+    let m = Marks { up: lines.ascent, down: lines.descent, small: 0.0, under: -1.0 / 9.0, thick: 1.0 / 12.0, through: 0.0, sub: 0.2, super_: 0.4 }
+    m.small = (m.up + m.down) * 0.45
+    m.through = m.small / 2.0
+    let none: [u8] = []
+    let os2 = fonts.book.font(face).table("OS/2") ?? none
+    let post = fonts.book.font(face).table("post") ?? none
+    if small_at(os2, 0) is .Some(version) { if version >= 2.0 { if small_at(os2, 86) is .Some(x) { if x > 0.0 { m.small = x / em } } } }
+    m.through = m.small / 2.0
+    if small_at(os2, 28) is .Some(y) { m.through = y / em }
+    if small_at(os2, 16) is .Some(y) { m.sub = y / em }
+    if small_at(os2, 24) is .Some(y) { m.super_ = y / em }
+    if small_at(post, 10) is .Some(thick) {
+        m.under = (small_at(post, 8) ?? 0.0) / em
+        if thick > 0.0 { m.thick = thick / em }
+    }
+    m
+}
+
+/// A property that only the element itself or the one around it can set.
+fn Tree.near(t: Tree, node: u64, name: str) -> str { t.value(node, name) ?? t.value(t.nodes[node].parent, name) ?? "" }
+
+/// How far down the text of an element is moved from the line.
+fn Letters.baseline(l: Letters, tree: Tree, part: u64, vertical: bool, mut fonts: drawing_text.TextFonts) -> f64 needs { drawing_fonts.FontFiles } {
+    let own = l.parts[part].node
+    let (align, dominant) = (tree.near(own, "alignment-baseline"), tree.near(own, "dominant-baseline"))
+    let shifted = false
+    let at = part
+    while at != 0 {
+        if tree.has(l.parts[at].node, "baseline-shift") { shifted = true }
+        at = l.parts[at].parent
+    }
+    if !shifted && align.is_empty() && dominant.is_empty() { return 0.0 }
+    let style = l.parts[part].style.clone()
+    let m = marks_of(style, mut fonts)
+    let shift: f64 = 0.0
+    at = part
+    while at != 0 {
+        let size = l.parts[at].style.font_size
+        if tree.value(l.parts[at].node, "baseline-shift") is .Some(text) {
+            match text.trim() {
+                "sub" => { shift += m.sub * style.font_size }
+                "super" => { shift -= m.super_ * style.font_size }
+                _ => if length_of(text) is .Some(n) { shift -= n.pixels(size, size) }
+            }
+        }
+        at = l.parts[at].parent
+    }
+    if vertical { return shift }
+    let line = if align.is_empty() || align == "auto" || align == "baseline" { dominant } else { align }
+    if line == "no-change" { line = tree.near(tree.nodes[own].parent, "dominant-baseline") }
+    shift + style.font_size * match line {
+        "before-edge" | "text-before-edge" | "text-top" => m.up
+        "middle" => m.small / 2.0
+        "central" => m.up - (m.up + m.down) / 2.0
+        "after-edge" | "text-after-edge" | "text-bottom" | "ideographic" => 0.0 - m.down
+        "hanging" => m.up * 0.8
+        "mathematical" => m.up * 0.5
+        _ => 0.0
+    }
+}
+
+/// The element whose colors an underline or another line has.
+fn Letters.line_part(l: Letters, tree: Tree, part: u64, name: str) -> Option<u64> {
+    let at = part
+    loop {
+        if has_word(tree.value(l.parts[at].node, "text-decoration") ?? "", name) { return .Some(at) }
+        if at == 0 { break }
+        at = l.parts[at].parent
+    }
+    // From outside of the text, it has the colors of the text.
+    let node = l.parts[0].node
+    while node != 0 {
+        node = tree.nodes[node].parent
+        if has_word(tree.value(node, "text-decoration") ?? "", name) { return .Some(0) }
+    }
+    .None
+}
+
+/// Draws a finished span with its lines.
+fn SvgPlayer.placed(
+    mut p: SvgPlayer, tree: Tree, l: Letters, s: Placed, box: Extent, place: Place, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) needs { drawing_fonts.FontFiles } {
+    let style = l.parts[s.part].style.clone()
+    if !style.is_visible || s.cells.is_empty() { return }
+    if place.is_clip {
+        if outlines(s, fonts.book) is .Some(path) { p.push(mut out, .Path(drawing.PathOp { path: path.transformed(place.t), fill: .Some(.Solid(drawing.BLACK)) })) }
+        return
+    }
+    let through = l.line_part(tree, s.part, "line-through")
+    for name in ["underline", "overline"] {
+        if l.line_part(tree, s.part, name) is .Some(part) { p.text_line(tree, s, l.parts[part].style, style, name, box, place, mut out, mut fonts) }
+    }
+    let outline: Option<drawing.Path> = .None
+    for step in style.order {
+        if step == .Markers { continue }
+        if step == .Fill {
+            let shade = p.shade(tree, style.fill, box, place, mut fonts)
+            if shade is .Some(kind) { if kind is .Solid(c) {
+                p.glyphs(s, paler(c, style.fill_opacity), place, mut out)
+                continue
+            } }
+        } else if style.line is .None {
+            continue
+        }
+        if outline.is_none() { outline = outlines(s, fonts.book) }
+        if outline is .Some(path) { let _ = p.paint_one(tree, path, box, place, style, step, false, mut out, mut fonts) }
+    }
+    if through is .Some(part) { p.text_line(tree, s, l.parts[part].style, style, "line-through", box, place, mut out, mut fonts) }
+}
+
+/// Draws a line under, over or through a span. `paint` has its colors.
+fn SvgPlayer.text_line(
+    mut p: SvgPlayer, tree: Tree, s: Placed, paint: Style, style: Style, name: str, box: Extent, place: Place, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) needs { drawing_fonts.FontFiles } {
+    let m = marks_of(style, mut fonts)
+    let size = style.font_size
+    let y = size * match name {
+        "underline" => if style.vertical { (m.up + m.down) / 2.0 } else { 0.0 - m.under }
+        "overline" => if style.vertical { 0.0 - (m.up + m.down) / 2.0 } else { 0.0 - m.up }
+        _ => if style.vertical { 0.0 } else { 0.0 - m.through }
+    }
+    let half = m.thick * size / 2.0
+    let path = drawing.Path {}
+    let i: u64 = 0
+    while i < s.cells.len() {
+        let t = s.cells[i].t
+        let first = i
+        let width: f64 = 0.0
+        while i < s.cells.len() && (i == first || (!s.cells[i].is_apart && s.cells[i - 1].nth + 1 == s.cells[i].nth)) {
+            width += s.cells[i].advance
+            i += 1
+        }
+        if s.cells[first].is_hidden || !(width > 0.0) { continue }
+        if drawing.Rect.new(0.0, y - half, width, half * 2.0).to_path() is .Some(line) {
+            let moved = line.transformed(t.then(s.t))
+            path.segments.append_move(move moved.segments)
+        }
+    }
+    if path.segments.is_empty() { return }
+    let _ = p.paint_one(tree, path, box, place, paint, .Fill, false, mut out, mut fonts)
+    let _ = p.paint_one(tree, path, box, place, paint, .Line, false, mut out, mut fonts)
+}
+
+/// The glyphs of a span as one path in the units of the text.
+fn outlines(s: Placed, book: drawing_fonts.FontBook) -> Option<drawing.Path> {
+    let path = drawing.Path {}
+    for c in s.cells {
+        if c.is_hidden { continue }
+        let t = c.upright.then(c.t).then(s.t)
+        for g in c.glyphs {
+            let .Some(outline) = book.outline(g.face, g.id) else { continue }
+            let face = book.get(g.face)
+            let size = g.size / book.units_per_em(g.face)
+            let slant = if face.fake_italic { size * drawing_raster.FAKE_ITALIC_SKEW } else { 0.0 }
+            let moved = outline.transformed(drawing.Transform { sx: size * face.x_scale, ky: 0.0, kx: slant, sy: 0.0 - size, tx: g.x, ty: g.y }.then(t))
+            path.segments.append_move(move moved.segments)
+            if path.segments.len() > MAX_POINTS { return .None }
+        }
+    }
+    if path.segments.is_empty() { .None } else { .Some(path) }
+}
+
+/// Draws the letters of a span in one color. Those that are neither turned nor stretched stay together.
+fn SvgPlayer.glyphs(mut p: SvgPlayer, s: Placed, color: drawing.Color, place: Place, mut out: Vec<drawing.Op>) {
+    let t = place.t
+    let is_plain = t.kx == 0.0 && t.ky == 0.0 && t.sx > 0.0 && std.f64.abs(t.sx - t.sy) <= t.sx * 1.0e-9
+    let ops: Vec<drawing.Op> = []
+    let i: u64 = 0
+    while i < s.cells.len() {
+        let first = i
+        i += 1
+        if s.cells[first].is_hidden || s.cells[first].glyphs.is_empty() { continue }
+        let own = s.cells[first].place(s.t)
+        if !is_moved_only(own) {
+            // Alone, with the turn around it.
+            for run in move run_of(s, first, i, IDENTITY, color) { ops.push(.Group(drawing.GroupOp { transform: own, ops: [.Glyphs(run)] })) }
+            continue
+        }
+        while i < s.cells.len() && !s.cells[i].is_hidden && is_moved_only(s.cells[i].place(s.t)) { i += 1 }
+        for run in move run_of(s, first, i, s.t, color) { ops.push(.Glyphs(run)) }
+    }
+    if is_plain {
+        for op in ops {
+            match op {
+                .Glyphs(run) => p.push(mut out, .Glyphs(scaled_run(run, t)))
+                .Group(g) => p.push(mut out, .Group(drawing.GroupOp { transform: g.transform.then(t), ops: g.ops.clone() }))
+                _ => {}
+            }
+        }
+    } else if !ops.is_empty() {
+        p.steps += ops.len()
+        p.push(mut out, .Group(drawing.GroupOp { transform: t, ops }))
+    }
+}
+
+/// From the glyphs of a cell to the text.
+fn Cell.place(c: Cell, t: drawing.Transform) -> drawing.Transform { c.upright.then(c.t).then(t) }
+
+fn is_moved_only(t: drawing.Transform) -> bool {
+    std.f64.abs(t.sx - 1.0) < 1.0e-12 && std.f64.abs(t.sy - 1.0) < 1.0e-12 && std.f64.abs(t.kx) < 1.0e-12 && std.f64.abs(t.ky) < 1.0e-12
+}
+
+/// The cells from `first` up to `end`, one run for each font. With [[IDENTITY]] the single cell stays where its glyphs are.
+fn run_of(s: Placed, first: u64, end: u64, t: drawing.Transform, color: drawing.Color) -> Vec<drawing.GlyphRun> {
+    let runs: Vec<drawing.GlyphRun> = []
+    let i = first
+    while i < end {
+        let from = i
+        if s.cells[i].glyphs.is_empty() { i += 1; continue }
+        let (face, size) = (s.cells[i].glyphs[0].face, s.cells[i].glyphs[0].size)
+        // The text is in the order that it's read, so each cell has to know where its part of it begins.
+        let order: Vec<u64> = []
+        while i < end && (s.cells[i].glyphs.is_empty() || (s.cells[i].glyphs[0].face == face && s.cells[i].glyphs[0].size == size)) {
+            order.push(i)
+            i += 1
+        }
+        order.sort_by { a, b => if s.cells[a].from < s.cells[b].from { .Less } else if s.cells[a].from > s.cells[b].from { .Greater } else { .Equal } }
+        let text = ""
+        let begins: Vec<u64> = Vec.filled(i - from, 0u64)
+        for c in order {
+            begins[c - from] = text.len()
+            text.push(s.text[s.cells[c].from - s.start..std.num.min(s.cells[c].end - s.start, s.text.len())])
+        }
+        let is_single = first + 1 == end && t == IDENTITY
+        let start = if is_single { IDENTITY } else { s.cells[from].place(t) }
+        let run = drawing.GlyphRun { face, size, color, x: start.tx, y: start.ty, width: 0.0, glyphs: [], text }
+        for c in from..i {
+            let at = if is_single { IDENTITY } else { s.cells[c].place(t) }
+            for g in s.cells[c].glyphs {
+                run.glyphs.push(drawing.Glyph { id: g.id, x: at.tx - start.tx + g.x, y: at.ty - start.ty + g.y, advance: g.advance, text: begins[c - from] })
+            }
+            run.width = std.f64.max(run.width, at.tx - start.tx + s.cells[c].advance)
+        }
+        runs.push(run)
+    }
+    runs
+}
+
+fn scaled_run(run: drawing.GlyphRun, t: drawing.Transform) -> drawing.GlyphRun {
+    let at = t.apply(drawing.Point.at(run.x, run.y))
+    let out = drawing.GlyphRun { x: at.x, y: at.y, size: run.size * t.sx, width: run.width * t.sx, ..run.clone() }
+    for g in mut out.glyphs {
+        g.x *= t.sx
+        g.y *= t.sx
+        g.advance *= t.sx
+    }
+    out
+}

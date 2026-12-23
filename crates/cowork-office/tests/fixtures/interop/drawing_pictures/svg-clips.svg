@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="120">
+  <defs>
+    <clipPath id="a"><circle cx="30" cy="30" r="20"/></clipPath>
+    <clipPath id="b"><rect x="70" y="10" width="20" height="20"/><circle cx="95" cy="35" r="15"/></clipPath>
+    <clipPath id="c" clipPathUnits="objectBoundingBox"><rect x=".2" y=".2" width=".6" height=".6"/></clipPath>
+    <clipPath id="d"><path clip-rule="evenodd" d="M190 10h40v40h-40z M200 20h20v20h-20z"/></clipPath>
+    <clipPath id="e" clip-path="url(#a2)"><rect x="10" y="70" width="40" height="40"/></clipPath>
+    <clipPath id="a2"><circle cx="20" cy="80" r="20"/></clipPath>
+    <clipPath id="f"><rect x="70" y="70" width="40" height="40" clip-path="url(#f2)"/></clipPath>
+    <clipPath id="f2" transform="translate(5 5)"><path d="M70 70h40l-40 40z"/></clipPath>
+    <clipPath id="g"><use href="#shape" x="130" y="70"/><g><rect width="500" height="500"/></g></clipPath>
+    <clipPath id="empty"/>
+    <clipPath id="self" clip-path="url(#self)"><rect x="185" y="65" width="20" height="20"/></clipPath>
+    <clipPath id="hidden"><rect width="300" height="300" display="none"/></clipPath>
+    <path id="shape" d="M0 0L40 20L0 40z"/>
+    <clipPath id="side"><rect x="185" y="90" width="10" height="20"/><rect x="200" y="90" width="10" height="20"/></clipPath>
+  </defs>
+  <rect x="5" y="5" width="50" height="50" fill="#c60" clip-path="url(#a)"/>
+  <g clip-path="url(#b)"><rect x="65" y="5" width="50" height="25" fill="#06c"/><rect x="65" y="30" width="50" height="25" fill="#0c6"/></g>
+  <rect x="125" y="5" width="50" height="50" fill="#60c" stroke="#000" stroke-width="20" clip-path="url(#c)"/>
+  <rect x="185" y="5" width="50" height="50" fill="#c06" clip-path="url(#d)"/>
+  <rect x="5" y="65" width="50" height="50" fill="#363" clip-path="url(#e)"/>
+  <rect x="65" y="65" width="50" height="50" fill="#633" clip-path="url(#f)"/>
+  <rect x="125" y="65" width="50" height="50" fill="#336" clip-path="url(#g)"/>
+  <rect x="125" y="65" width="50" height="10" clip-path="url(#empty)"/>
+  <rect x="125" y="65" width="50" height="10" clip-path="url(#hidden)"/>
+  <rect x="180" y="65" width="50" height="10" fill="#0cc" clip-path="url(#self)"/>
+  <rect x="180" y="100" width="55" height="15" fill="#cc0" clip-path="url(#side)"/>
+  <rect x="215" y="80" width="15" height="10" fill="#aaa" clip-path="url(#missing)"/>
+  <rect x="215" y="95" width="15" height="10" clip-path="url(#shape)"/>
+</svg>

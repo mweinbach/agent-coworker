@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="80">
+  <style type="text/css"><![CDATA[
+    /* a comment } */
+    @media print { rect { fill: red } }
+    @import "x.css";
+    rect { fill: #c00; stroke: black !important }
+    .b { fill: #0a0 } #c.b { fill: #00c }
+    g > rect { fill: orange } g rect.deep { fill: purple; }
+    rect + circle { fill: teal }
+    [data-x] { fill: gray } [data-x="2"] { fill: pink } [data-x~="four"] { fill: brown } [lang|="en"] { fill: olive }
+    circle:first-child { fill: gold } circle:hover { fill: red }
+    .one, .two:bad, .three { stroke: blue; stroke-width: 4 }
+    *.star { opacity: .5; } path{fill:none;stroke:currentColor;stroke-width:3;color:#f0f}
+    .broken { fill red; } .after { fill: lime }
+  ]]></style>
+  <style type="text/less">rect { fill: black }</style>
+  <rect x="5" y="5" width="20" height="20"/>
+  <rect class="b" x="30" y="5" width="20" height="20" stroke="red"/>
+  <rect id="c" class="a b" x="55" y="5" width="20" height="20"/>
+  <circle cx="90" cy="15" r="10"/>
+  <g><rect x="105" y="5" width="20" height="20"/><g><rect class="deep" x="130" y="5" width="20" height="20" fill="red"/></g></g>
+  <g><circle cx="165" cy="15" r="10"/><circle cx="190" cy="15" r="10"/></g>
+  <rect data-x="1" x="205" y="5" width="20" height="20"/>
+  <rect data-x="2" x="5" y="30" width="20" height="20"/>
+  <rect data-x="3 four" x="30" y="30" width="20" height="20"/>
+  <rect lang="en-US" x="55" y="30" width="20" height="20"/>
+  <rect class="one" x="80" y="30" width="20" height="20" style="fill: #abc; stroke-width: 2"/>
+  <rect class="three" x="105" y="30" width="20" height="20" style="fill:#cba;stroke-dasharray:4 2;"/>
+  <rect class="star" x="130" y="30" width="20" height="20"/>
+  <path d="M155 40H175"/>
+  <rect class="after" x="180" y="30" width="20" height="20"/>
+  <g fill="#639" stroke="none" color="#0cc"><path style="stroke:inherit" d="M205 30h20v20h-20z"/><ellipse cx="15" cy="65" rx="10" ry="8" fill="inherit"/><ellipse cx="40" cy="65" rx="10" ry="8" fill="currentColor"/></g>
+  <g opacity=".5"><ellipse cx="65" cy="65" rx="10" ry="8" opacity="inherit"/></g>
+  <ellipse cx="90" cy="65" rx="10" ry="8" fill="nonsense"/>
+  <ellipse cx="115" cy="65" rx="10" ry="8" stroke="nonsense" fill="#ddd"/>
+</svg>

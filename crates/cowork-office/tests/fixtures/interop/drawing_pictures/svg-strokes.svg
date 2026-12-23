@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="120" fill="none" stroke="#246" stroke-width="8">
+  <path d="M10 30 L30 10 L50 30"/>
+  <path d="M65 30 L85 10 L105 30" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M120 30 L140 10 L160 30" stroke-linejoin="bevel" stroke-linecap="square"/>
+  <path d="M175 35 L182 10 L189 35" stroke-miterlimit="10"/>
+  <path d="M205 35 L212 10 L219 35" stroke-miterlimit="2"/>
+  <path d="M10 60 L25 45 L40 60" stroke-linejoin="miter-clip" stroke-miterlimit="1.2"/>
+  <path d="M55 50 H100" stroke-dasharray="10 4"/>
+  <path d="M55 62 H100" stroke-dasharray="5" stroke-width="4"/>
+  <path d="M115 50 H170" stroke-dasharray="10,4,2,4" stroke-dashoffset="6" stroke-width="4"/>
+  <path d="M115 62 H170" stroke-dasharray="1 8" stroke-dashoffset="-3" stroke-linecap="round" stroke-width="5"/>
+  <circle cx="205" cy="55" r="12" stroke-dasharray="6 3" stroke-dashoffset="2" stroke-width="4"/>
+  <path d="M10 80 L30 80" stroke-dasharray="4 -2" stroke-width="3"/>
+  <path d="M10 88 L30 88" stroke-dasharray="0 0" stroke-width="3"/>
+  <path d="M50 85 h0" stroke-linecap="round"/>
+  <path d="M65 85 h0" stroke-linecap="square"/>
+  <path d="M80 85 h0"/>
+  <rect x="100" y="78" width="20" height="14" stroke-width="3" stroke-miterlimit="1"/>
+  <path d="M140 95 C140 70 170 70 170 95 Z" stroke-width="4" stroke-miterlimit="8"/>
+  <g transform="translate(185 80) scale(2 .5)"><path d="M0 0 L20 0 L20 40" stroke-width="4"/></g>
+  <g transform="translate(10 100) skewX(30)"><path d="M0 0 L20 0 L20 14" stroke-width="4" stroke-dasharray="6 2" stroke-dashoffset="1"/></g>
+  <path d="M60 110 L90 110" stroke-width="0"/>
+  <path d="M60 110 L90 110" stroke-width="-1"/>
+  <path d="M100 110 L130 110" stroke-opacity="50%"/>
+</svg>

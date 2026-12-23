@@ -156,7 +156,7 @@ const FORMATS: [str; 25] = [
 
 /// Either a whole picture or an error.
 fn try_picture(bytes: [u8]) {
-    let made = try { stored(bytes, NoVectors {})? } catch { Error { .. } => { return } }
+    let made = try { stored(bytes)? } catch { Error { .. } => { return } }
     assert is_whole(made.picture)
 }
 
@@ -196,10 +196,10 @@ test "what is left of a cut picture shows" {
             // The first rows are all there, except for a unit at the end.
             for y in 0..same - 8 { for x in 0..16 { assert pixel(whole, x, y) == pixel(cut, x, y) } }
             // A PDF needs a whole file.
-            assert stored(bytes[0..bytes.len() * part / 100], NoVectors {})?.source == .Pixels
+            assert stored(bytes[0..bytes.len() * part / 100])?.source == .Pixels
         }
-        assert stored(office_fixtures.bytes("interop/raster/formats/rgb.jpg")?, NoVectors {})?.source == .Jpeg
-        assert stored(office_fixtures.bytes("interop/raster/formats/cmyk.jpg")?, NoVectors {})?.source == .Pixels
+        assert stored(office_fixtures.bytes("interop/raster/formats/rgb.jpg")?)?.source == .Jpeg
+        assert stored(office_fixtures.bytes("interop/raster/formats/cmyk.jpg")?)?.source == .Pixels
     }
 }
 

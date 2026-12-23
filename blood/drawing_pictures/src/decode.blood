@@ -1,0 +1,50 @@
+/// Any picture of a file.
+namespace drawing_pictures
+
+/// Decodes any picture, chosen by content rather than file name: those of `drawing_raster.decode`, and EMF, WMF, SVG and PICT.
+/// All of them may be packed with gzip, as `.emz`, `.wmz` and `.svgz` are.
+pub fn decode(bytes: [u8], mut fonts: drawing_text.TextFonts) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    let inner = inner_bytes(bytes)?
+    if inner is .Some(inner) { decode_inner(inner, mut fonts)? } else { decode_inner(bytes, mut fonts)? }
+}
+
+fn inner_bytes(bytes: [u8]) -> Option<Vec<u8>> fails { Error } {
+    drawing_raster.unpacked(bytes) catch { drawing_raster.Error { message } => { fail Error { message: message.clone() } } }
+}
+
+fn decode_inner(bytes: [u8], mut fonts: drawing_text.TextFonts) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    let pictures = drawing.Pictures.new()
+    let page = page_of(bytes, mut fonts, mut pictures)?
+    if page is .Some(page) { return drawn(page, pictures, mut fonts)? }
+    drawing_raster.decode(bytes) catch { drawing_raster.Error { message } => { fail Error { message: message.clone() } } }
+}
+
+/// Decodes any picture for a layout. It keeps the file of a JPEG that a PDF can show as it is.
+pub fn stored(bytes: [u8], mut fonts: drawing_text.TextFonts) -> drawing.StoredPicture needs { drawing_fonts.FontFiles } fails { Error } {
+    if drawing_raster.picture_type(bytes) == .Some(.Jpeg) {
+        return drawing_raster.stored(bytes) catch { drawing_raster.Error { message } => { fail Error { message: message.clone() } } }
+    }
+    drawing.StoredPicture { picture: decode(bytes, mut fonts)? }
+}
+
+/// The drawing steps of a picture that is made of shapes, with its size in points, for a PDF that stays sharp at any size.
+/// Pictures inside go to `pictures`. Nothing for a picture that is made of pixels.
+pub fn to_page(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<drawing.Page> needs { drawing_fonts.FontFiles } fails { Error } {
+    let inner = inner_bytes(bytes)?
+    if inner is .Some(inner) { page_of(inner, mut fonts, mut pictures)? } else { page_of(bytes, mut fonts, mut pictures)? }
+}
+
+fn page_of(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> Option<drawing.Page> needs { drawing_fonts.FontFiles } fails { Error } {
+    if is_pixels(bytes) { return .None }
+    if is_emf(bytes) || is_wmf(bytes) { return .Some(metafile_page(bytes, mut fonts, mut pictures)?) }
+    if is_svg(bytes) { return .Some(svg_page(bytes, mut fonts, mut pictures)?) }
+    if is_pict(bytes) { return .Some(pict_page(bytes, mut fonts, mut pictures)?) }
+    .None
+}
+
+fn is_pixels(bytes: [u8]) -> bool {
+    match drawing_raster.picture_type(bytes) {
+        .Some(.Emf) | .Some(.Wmf) | .None => begins_with(bytes, b"RIFF") && bytes.len >= 12 && std.bytes.eq(bytes[8..12], b"WEBP")
+        _ => true
+    }
+}

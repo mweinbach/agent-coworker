@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="120">
+  <defs>
+    <pattern id="a" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="5" height="5" fill="#c00"/><rect x="5" y="5" width="5" height="5" fill="#00c"/></pattern>
+    <pattern id="b" x="2" y="3" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(30)"><path d="M0 0H8V4H0z" fill="#390"/></pattern>
+    <pattern id="c" width=".25" height=".5"><circle cx="5" cy="5" r="5" fill="orange"/></pattern>
+    <pattern id="d" width=".25" height=".25" patternContentUnits="objectBoundingBox"><rect width=".1" height=".2" fill="navy"/></pattern>
+    <pattern id="e" width="20" height="10" patternUnits="userSpaceOnUse" viewBox="0 0 4 4"><circle cx="2" cy="2" r="2" fill="#a0a"/></pattern>
+    <pattern id="f" xlink:href="#a" width="16"/>
+    <pattern id="self" width="10" height="10" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="url(#self) teal"/></pattern>
+    <pattern id="g" width="12" height="12" patternUnits="userSpaceOnUse"><rect width="10" height="10" fill="url(#a)"/></pattern>
+    <pattern id="empty" width="10" height="10" patternUnits="userSpaceOnUse"/>
+    <pattern id="flat" width="0" height="10" patternUnits="userSpaceOnUse"><rect width="5" height="5"/></pattern>
+  </defs>
+  <rect x="5" y="5" width="50" height="50" fill="url(#a)"/>
+  <rect x="65" y="5" width="50" height="50" fill="url(#b)"/>
+  <rect x="125" y="5" width="50" height="50" fill="url(#c)"/>
+  <rect x="185" y="5" width="50" height="50" fill="url(#d)"/>
+  <rect x="5" y="65" width="50" height="50" fill="url(#e)"/>
+  <circle cx="90" cy="90" r="20" fill="url(#f)" fill-opacity=".5"/>
+  <rect x="125" y="65" width="24" height="24" fill="url(#self)"/>
+  <rect x="155" y="65" width="36" height="24" fill="url(#g)"/>
+  <rect x="125" y="95" width="20" height="20" fill="url(#empty) #999"/>
+  <rect x="150" y="95" width="20" height="20" fill="url(#flat) #666"/>
+  <path d="M200 70 L230 110" stroke="url(#a)" stroke-width="12"/>
+</svg>

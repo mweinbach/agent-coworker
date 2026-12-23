@@ -1,8 +1,8 @@
 /// `drawing_raster`: a page as pixels, and the pictures of files.
 ///
 /// [[rasterize]] draws one `drawing.Page`. A [[Raster]] draws many pages of a layout, and keeps glyphs and scaled pictures
-/// between them. Text comes from a [[GlyphSource]], so this package knows no fonts. [[decode_with]] reads a picture and
-/// hands what isn't made of pixels (EMF, WMF, SVG, PICT) to [[VectorPictures]].
+/// between them. Text comes from a [[GlyphSource]], so this package knows no fonts. [[decode]] reads a picture made of
+/// pixels. The package `drawing_pictures` reads EMF, WMF, SVG and PICT too, and draws them with [[draw_vector]].
 ///
 /// Different from Rust on purpose:
 /// - Edges are as dark as the exact area that a shape covers. Rust looks at 4 by 4 points in a pixel, so it knows 17 shades.

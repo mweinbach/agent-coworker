@@ -1,0 +1,89 @@
+/// The bitmaps in metafiles: a header with colors, and then the pixels.
+namespace drawing_pictures
+
+/// Pixels of all pictures in one file. More are skipped, as a few packed bytes can stand for millions of them.
+const MAX_FILE_PIXELS: u64 = 64 * 1024 * 1024
+
+/// How many pixels a header promises, or nothing when they are in a PNG or JPEG.
+fn promised_pixels(header: [u8]) -> Option<u64> {
+    if le_u32(header, 0)? == 12 { return .Some(le_u16(header, 4)? * le_u16(header, 6)?) }
+    if is_embedded(header) { return .None }
+    let (w, h) = (std.f64.abs(le_i32(header, 4)?), std.f64.abs(le_i32(header, 8)?))
+    .Some(w.to_u64() * h.to_u64())
+}
+
+/// Whether a PNG or JPEG follows.
+fn is_embedded(header: [u8]) -> bool {
+    let kind = le_u32(header, 16) ?? 0
+    (le_u32(header, 0) ?? 0) >= 40 && (kind == 4 || kind == 5)
+}
+
+/// Decodes a bitmap whose header with colors and whose pixels are in two places.
+fn bitmap(header: [u8], pixels: [u8]) -> Option<drawing.Picture> {
+    if is_embedded(header) { return decoded(pixels) }
+    let _ = le_u32(header, 0)?
+    let start = 14 + header.len
+    let all = start + pixels.len
+    if all > std.u32.MAX.to_u64() { return .None }
+    let file = std.bytes.Bytes.with_capacity(all)
+    file.push_str("BM")
+    file.push_u32_le(all.to_u32())
+    file.push_u32_le(0)
+    file.push_u32_le(start.to_u32())
+    file.push_bytes(header)
+    file.push_bytes(pixels)
+    decoded(file)
+}
+
+fn decoded(bytes: [u8]) -> Option<drawing.Picture> { try { .Some(drawing_raster.decode(bytes)?) } catch { drawing_raster.Error { .. } => .None } }
+
+/// The length of the header and the colors of a packed bitmap.
+fn header_length(data: [u8]) -> Option<u64> {
+    let size = le_u32(data, 0)?
+    if size == 12 {
+        let bits = le_u16(data, 10)?
+        return .Some(12 + if bits <= 8 { (1u64 << bits) * 3 } else { 0 })
+    }
+    let bits = le_u16(data, 14)?
+    let used = le_u32(data, 32)?
+    let colors = if used == 0 && bits <= 8 { 1u64 << bits } else { std.num.min(used, 256) }
+    let masks: u64 = if size == 40 && le_u32(data, 16)? == 3 { 12 } else { 0 }
+    .Some(size + masks + colors * 4)
+}
+
+/// Decodes a bitmap that begins with its header, such as one of the clipboard or in a metafile, or gives nothing.
+pub fn decode_bitmap(bytes: [u8]) -> Option<drawing.Picture> {
+    let length = header_length(bytes)?
+    bitmap(part(bytes, 0, length)?, rest(bytes, length)?)
+}
+
+/// A bitmap whose pixels have their own alpha, multiplied into the colors. The usual decoder ignores it.
+fn bitmap_with_alpha(header: [u8], pixels: [u8]) -> Option<drawing.Picture> {
+    let picture = bitmap(header, pixels)?
+    if le_u16(header, 14)? != 32 || le_u32(header, 16)? != 0 { return .Some(picture) }
+    let from_top = le_i32(header, 8)? < 0.0
+    let (row, height) = (picture.width * 4, picture.height)
+    if pixels.len < row * height { return .None }
+    for y in 0..height {
+        let source = pixels[(if from_top { y } else { height - 1 - y }) * row..pixels.len]
+        for x in 0..picture.width {
+            let a = source[x * 4 + 3]
+            let at = y * row + x * 4
+            picture.rgba[at] = divided(source[x * 4 + 2], a)
+            picture.rgba[at + 1] = divided(source[x * 4 + 1], a)
+            picture.rgba[at + 2] = divided(source[x * 4], a)
+            picture.rgba[at + 3] = a
+        }
+    }
+    .Some(picture)
+}
+
+fn divided(c: u8, a: u8) -> u8 { std.num.min(c.to_u64() * 255 / std.num.max(a.to_u64(), 1), 255).to_u8() }
+
+/// The part of a picture that a box in pixels takes, or nothing for all of it.
+fn source_area(picture: drawing.Picture, r: drawing.Rect) -> Option<drawing.Rect> {
+    let (w, h) = (picture.width.to_f64(), picture.height.to_f64())
+    let whole = r.x == 0.0 && r.y == 0.0 && r.w == w && r.h == h
+    if whole || r.w <= 0.0 || r.h <= 0.0 || r.x < 0.0 || r.y < 0.0 || r.x + r.w > w || r.y + r.h > h { return .None }
+    .Some(drawing.Rect.new(r.x / w, r.y / h, r.w / w, r.h / h))
+}

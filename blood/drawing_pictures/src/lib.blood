@@ -1,5 +1,21 @@
 /// `drawing_pictures`: pictures made of shapes: metafiles of Windows, PICT of the Mac, and SVG.
 ///
+/// `decode` gives the pixels of any picture, `to_page` the steps of one made of shapes (for PDFs), and `stored` keeps the
+/// packed data of a JPEG.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - Limits: all bitmaps of a metafile together have at most 64 million pixels, and a clip that is copied again and again
+///   stops growing. A metafile inside a bitmap of a metafile is not read.
+/// - SVG stops quietly at limits on steps, points, letters, covered area, and pictures for layers, where Rust goes on or
+///   fails. Nothing is drawn deeper than 64 groups, and gradients repeat at most 200 times.
+/// - SVG: filters are left out, except for a simple shadow. Blend modes, isolation, filter functions of CSS and
+///   `shape-rendering` have no effect. A color with an `icc-color` after it is that color, not black.
+/// - SVG: a clip or mask that paths can't express becomes a picture, also in `to_page`.
+/// - Text in SVG is normal or bold (from 600), without small capitals, `font-stretch` and settings of variable fonts. A
+///   family that isn't there gets the stand-in of `drawing_text`, not a serif font. Text on a path is placed exactly,
+///   where Rust is off by up to half a unit. Letters with gradients or lines aren't made bold when the font has no bold.
 namespace drawing_pictures
+
+/// Why a picture can't be read, in plain words.
+@derive(Eq, Show)
+pub struct Error { pub message: str }

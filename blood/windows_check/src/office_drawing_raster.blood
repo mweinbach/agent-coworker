@@ -7,7 +7,7 @@ fn check_drawing_raster() {
     let page = drawing.Page { width: 1.0, height: 1.0 }
     reached(try drawing_raster.rasterize(page, pictures, fonts, drawing_raster.Options {}))
     reached(try drawing_raster.draw_vector(page, pictures, fonts))
-    let picture = try { drawing_raster.stored(b"p", drawing_raster.NoVectors {})?.picture.clone() } catch { drawing_raster.Error { .. } => { return } }
+    let picture = try { drawing_raster.stored(b"p")?.picture.clone() } catch { drawing_raster.Error { .. } => { return } }
     drawing_raster.recolor(mut picture, .Grayscale)
     drawing_raster.hide_color(mut picture, drawing.WHITE)
     reached(try drawing_raster.encode_png(drawing_raster.reduced(picture, 2)))

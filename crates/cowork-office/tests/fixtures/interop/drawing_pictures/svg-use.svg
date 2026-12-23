@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="240" height="120">
+  <defs>
+    <g id="g"><rect width="20" height="20"/><circle cx="25" cy="10" r="8" fill="red"/></g>
+    <symbol id="s" viewBox="0 0 10 10"><rect width="20" height="5" fill="#08c"/><circle cx="5" cy="5" r="3"/></symbol>
+    <symbol id="v" viewBox="0 0 10 10" overflow="visible" preserveAspectRatio="xMinYMax"><rect x="-2" width="14" height="5" fill="#8c0"/></symbol>
+    <symbol id="n"><rect width="50%" height="50%" fill="#c0c"/></symbol>
+    <svg id="in" width="20" height="20" viewBox="0 0 10 10"><rect width="10" height="10" fill="#444"/><rect width="5" height="5" fill="#ff0"/></svg>
+    <use id="loop1" href="#loop2"/><use id="loop2" href="#loop1"/>
+    <g id="twice"><use href="#g" x="3"/><use href="#g" y="25"/></g>
+  </defs>
+  <use href="#g" x="5" y="5" fill="green"/>
+  <use xlink:href="#g" transform="translate(50 5) scale(.5)" opacity=".5"/>
+  <use href="#s" x="80" y="5" width="40" height="30"/>
+  <use href="#v" x="130" y="5" width="40" height="30"/>
+  <use href="#n" x="180" y="5" width="40" height="30"/>
+  <use href="#in" x="5" y="45"/>
+  <use href="#in" x="35" y="45" width="30" height="30"/>
+  <use href="#twice" x="80" y="45" fill="blue" stroke="black"/>
+  <use href="#loop1"/>
+  <use href="#missing"/>
+  <g id="outer"><rect x="130" y="45" width="10" height="10"/><use href="#outer" x="20"/></g>
+  <use href="#late" x="160" y="45"/>
+  <rect id="late" x="0" y="80" width="10" height="10" fill="#a50"/>
+  <use href="#g" x="180" y="60" style="fill:#909" clip-path="url(#cut)"/>
+  <clipPath id="cut"><rect width="15" height="15"/></clipPath>
+</svg>

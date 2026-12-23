@@ -1,0 +1,604 @@
+/// What SVG does to everything inside an element: clips, masks, shadows and opacity. Also patterns, markers and pictures.
+namespace drawing_pictures
+
+/// The element that a property names, if there is one with this id.
+fn Tree.link_of(t: Tree, node: u64, property: str) -> Option<u64> { t.by_id.get_cloned(url_name(t.own(node, property)?.to_owned())?) }
+
+fn has_size(e: Extent) -> bool { e.r > e.l && e.b > e.t }
+
+/// From 0 to 1 to the box.
+fn Extent.unit(e: Extent) -> drawing.Transform { drawing.Transform { sx: e.r - e.l, sy: e.b - e.t, tx: e.l, ty: e.t } }
+
+/// Adds what an element has drawn, as its properties want it. `box` is its box in the units of `place`. False if the element
+/// isn't drawn at all, as a property of it can't be used.
+fn SvgPlayer.layer(
+    mut p: SvgPlayer, tree: Tree, node: u64, place: Place, box: Extent, move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) -> bool needs { drawing_fonts.FontFiles } {
+    if p.measures || ops.is_empty() { return true }
+    if !place.is_clip && tree.own(node, "filter") is .Some(text) {
+        if text.to_owned().trim() != "none" && !p.add_shadow(tree, node, place, box, mut ops) { return false }
+    }
+    if tree.link_of(node, "clip-path") is .Some(link) {
+        if !p.links.contains(link) {
+            let .Some(shapes) = p.clip(tree, link, place, box, mut fonts) else { return false }
+            ops = p.cut(move ops, move shapes, mut fonts)
+        }
+    }
+    if !place.is_clip && tree.link_of(node, "mask") is .Some(link) {
+        if !p.links.contains(link) {
+            let .Some(left) = p.mask(tree, link, place, box, move ops, mut fonts) else { return false }
+            ops = move left
+        }
+    }
+    let opacity: f64 = 1.0
+    if !place.is_clip && tree.own(node, "opacity") is .Some(text) { opacity = opacity_of(text.to_owned()) ?? 1.0 }
+    if ops.is_empty() || opacity <= 0.0 { return true }
+    if opacity < 1.0 {
+        if ops.len() == 1 && faded(mut ops[0], opacity) { out.append_move(move ops) } else { out.push(.Group(drawing.GroupOp { opacity, ops })) }
+    } else {
+        out.append_move(move ops)
+    }
+    true
+}
+
+/// Makes the color of a step paler. False if that isn't the same as making the step see-through.
+fn faded(mut op: drawing.Op, opacity: f64) -> bool {
+    let .Path(o) = op else { return false }
+    if o.fill is .Some(.Solid(c)) {
+        if o.stroke.is_some() { return false }
+        op = .Path(drawing.PathOp { path: o.path.clone(), fill: .Some(.Solid(paler(c, opacity))), even_odd: o.even_odd })
+        return true
+    }
+    if o.fill.is_some() { return false }
+    if o.stroke is .Some(s) {
+        op = .Path(drawing.PathOp { path: o.path.clone(), stroke: .Some(drawing.Stroke { color: paler(s.color, opacity), ..s.clone() }) })
+        return true
+    }
+    false
+}
+
+/// The shapes of a clip path in black. Nothing if it can't be used.
+fn SvgPlayer.clip(
+    mut p: SvgPlayer, tree: Tree, link: u64, place: Place, box: Extent, mut fonts: drawing_text.TextFonts,
+) -> Option<Vec<drawing.Op>> needs { drawing_fonts.FontFiles } {
+    if tree.nodes[link].name != "clipPath" { return .None }
+    let own = tree.transform(link, place.view, 12.0)?
+    if units_of(tree.value(link, "clipPathUnits"), .User) == .Box {
+        if !has_size(box) { return .None }
+        own = box.unit().then(own)
+    }
+    p.links.push(link)
+    let inner = Place { t: own.then(place.t), view: place.view, is_clip: true, depth: place.depth + 1 }
+    let shapes: Vec<drawing.Op> = []
+    p.children(tree, link, inner, tree.style_at(link, place.view), mut shapes, mut fonts)
+    let usable = !shapes.is_empty()
+    if usable && tree.link_of(link, "clip-path") is .Some(next) {
+        if !p.links.contains(next) {
+            let more = p.clip(tree, next, place, box, mut fonts)
+            if move more is .Some(more) { shapes = p.cut(std.mem.take(mut shapes), move more, mut fonts) } else { usable = false }
+        }
+    }
+    p.links.truncate(p.links.len() - 1)
+    if usable { .Some(shapes) } else { .None }
+}
+
+fn Tree.value(t: Tree, node: u64, name: str) -> Option<str> { .Some(t.get(node, name)?.to_owned()) }
+
+/// Whether the figure turns around once and always in the same direction, so that both rules for its inside say the same.
+fn is_convex(path: drawing.Path) -> bool {
+    let points: Vec<drawing.Point> = []
+    for s in path.segments {
+        match s {
+            .Move(a) => {
+                if !points.is_empty() { return false }
+                points.push(a)
+            }
+            .Line(a) => points.push(a)
+            .Quad(a, b) => { for q in [a, b] { points.push(q) } }
+            .Cubic(a, b, c) => { for q in [a, b, c] { points.push(q) } }
+            .Close => {}
+        }
+        if points.len() > 100 { return false }
+    }
+    let ring: Vec<drawing.Point> = []
+    for q in points { if ring.is_empty() || ring[ring.len() - 1] != q { ring.push(q) } }
+    while ring.len() > 1 && ring[ring.len() - 1] == ring[0] { ring.truncate(ring.len() - 1) }
+    let n = ring.len()
+    if n < 3 { return true }
+    let (all, most): (f64, f64) = (0.0, 0.0)
+    for i in 0..n {
+        let d = direction(ring[i], ring[(i + 1) % n])
+        let e = direction(ring[(i + 1) % n], ring[(i + 2) % n])
+        let turn = std.f64.atan2(d.x * e.y - d.y * e.x, d.x * e.x + d.y * e.y)
+        all += turn
+        most += std.f64.abs(turn)
+    }
+    most < 6.3 && std.f64.abs(most - std.f64.abs(all)) < 0.001
+}
+
+/// The paths that have to be used one in another to show only what `shapes` cover, if paths can do that.
+fn clip_paths(shapes: [drawing.Op]) -> Option<Vec<drawing.Path>> {
+    if shapes.len == 1 {
+        match shapes[0] {
+            .Path(o) => {
+                if o.even_odd && !is_convex(o.path) { return .None }
+                return .Some([o.path.clone()])
+            }
+            .Group(g) => {
+                let .Some(clip) = g.clip else { return .None }
+                if g.opacity < 1.0 || g.transform != IDENTITY { return .None }
+                let out: Vec<drawing.Path> = [clip.clone()]
+                out.append_move(clip_paths(g.ops)?)
+                return .Some(move out)
+            }
+            _ => { return .None }
+        }
+    }
+    // Shapes side by side can be one path.
+    if shapes.len > 50 { return .None }
+    let all = drawing.Path {}
+    let boxes: Vec<Extent> = []
+    for s in shapes {
+        let .Path(o) = s else { return .None }
+        if o.even_odd && !is_convex(o.path) { return .None }
+        let e = path_extent(o.path)
+        for b in boxes { if e.l < b.r && b.l < e.r && e.t < b.b && b.t < e.b { return .None } }
+        boxes.push(e)
+        for part in o.path.segments { all.segments.push(part) }
+    }
+    .Some([all])
+}
+
+fn in_clip(move ops: Vec<drawing.Op>, move clip: drawing.Path) -> Vec<drawing.Op> { [.Group(drawing.GroupOp { clip: .Some(clip), ops })] }
+
+/// What is inside the shapes.
+fn SvgPlayer.cut(mut p: SvgPlayer, move ops: Vec<drawing.Op>, move shapes: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts) -> Vec<drawing.Op> needs { drawing_fonts.FontFiles } {
+    if clip_paths(shapes) is .Some(paths) {
+        for path in paths { ops = in_clip(move ops, path.clone()) }
+        return ops
+    }
+    p.masked(move ops, move shapes, .Alpha, p.page, mut fonts)
+}
+
+@derive(Copy, Eq, Show)
+enum MaskKind { Alpha, Luminance }
+
+/// A picture of `ops` where `shapes` are, as see-through as they are or as dark.
+fn SvgPlayer.masked(
+    mut p: SvgPlayer, move ops: Vec<drawing.Op>, move shapes: Vec<drawing.Op>, kind: MaskKind, limit: Extent, mut fonts: drawing_text.TextFonts,
+) -> Vec<drawing.Op> needs { drawing_fonts.FontFiles } {
+    let none: Vec<drawing.Op> = []
+    let .Some(a) = drawing_raster.bounds(ops) else { return none }
+    let .Some(b) = drawing_raster.bounds(shapes) else { return none }
+    let area = Extent {
+        l: std.f64.max(std.f64.max(a.x, b.x), limit.l), t: std.f64.max(std.f64.max(a.y, b.y), limit.t),
+        r: std.f64.min(std.f64.min(a.x + a.w, b.x + b.w), limit.r), b: std.f64.min(std.f64.min(a.y + a.h, b.y + b.h), limit.b),
+    }
+    let .Some(at) = p.pixel_box(area) else { return none }
+    let .Some(content) = p.drawn_part(move ops, at, mut fonts) else { return none }
+    let .Some(mask) = p.drawn_part(move shapes, at, mut fonts) else { return none }
+    let rgba = std.mem.take(mut content.rgba)
+    if mask.rgba.len() != rgba.len() { return none }
+    for i in 0..rgba.len() / 4 {
+        let o = i * 4
+        let alpha = mask.rgba[o + 3].to_u64()
+        if kind == .Luminance {
+            // The weights of the standard, as parts of 10,000.
+            alpha = ((mask.rgba[o].to_u64() * 2125 + mask.rgba[o + 1].to_u64() * 7154 + mask.rgba[o + 2].to_u64() * 721) * alpha + 1_275_000) / 2_550_000
+        }
+        rgba[o + 3] = ((rgba[o + 3].to_u64() * alpha + 127) / 255).to_u8()
+    }
+    let picture = p.pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: at.w, height: at.h, rgba } })
+    [.Picture(drawing.PictureOp { picture, rect: p.on_page(at) })]
+}
+
+/// The pixels of a part of the page.
+fn SvgPlayer.drawn_part(mut p: SvgPlayer, move ops: Vec<drawing.Op>, at: PixelBox, mut fonts: drawing_text.TextFonts) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
+    let place = p.on_page(at)
+    let glyphs = read_glyph_pictures(ops, mut fonts.book, drawing_raster.MAX_GROUP_DEPTH)
+    let page = drawing.Page {
+        width: place.w, height: place.h, background: drawing.Color { r: 0, g: 0, b: 0, a: 0 },
+        ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0 - place.x, 0.0 - place.y), ops })]
+    }
+    let options = drawing_raster.Options { scale: p.scale, max_side: 8192 }
+    let made = drawing_raster.rasterize(page, p.pictures, BookFonts { book: fonts.book, pictures: glyphs }, options) catch { drawing_raster.Error { .. } => { return .None } }
+    if made.width == at.w && made.height == at.h { .Some(made) } else { .None }
+}
+
+/// What a mask leaves. Nothing if it can't be used.
+fn SvgPlayer.mask(
+    mut p: SvgPlayer, tree: Tree, link: u64, place: Place, box: Extent, move ops: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) -> Option<Vec<drawing.Op>> needs { drawing_fonts.FontFiles } {
+    if tree.nodes[link].name != "mask" { return .None }
+    let units = units_of(tree.value(link, "maskUnits"), .Box)
+    let limit = drawing.Rect.new(
+        in_units(tree.value(link, "x"), percent(-10.0), units, place.view, .X), in_units(tree.value(link, "y"), percent(-10.0), units, place.view, .Y),
+        in_units(tree.value(link, "width"), percent(120.0), units, place.view, .X), in_units(tree.value(link, "height"), percent(120.0), units, place.view, .Y),
+    )
+    if !(limit.w > 0.0 && limit.h > 0.0) { return .None }
+    let nothing: Vec<drawing.Op> = []
+    if units == .Box {
+        if !has_size(box) { return .Some(nothing) }
+        limit = extent_of(limit).moved(box.unit()).rect()
+    }
+    let own = IDENTITY
+    if units_of(tree.value(link, "maskContentUnits"), .User) == .Box {
+        if !has_size(box) { return .None }
+        own = box.unit()
+    }
+    p.links.push(link)
+    let shapes: Vec<drawing.Op> = []
+    let inner = Place { t: own.then(place.t), view: place.view, depth: place.depth + 1 }
+    p.children(tree, link, inner, tree.style_at(link, place.view), mut shapes, mut fonts)
+    let usable = !shapes.is_empty()
+    if usable && tree.link_of(link, "mask") is .Some(next) {
+        if !p.links.contains(next) {
+            let left = p.mask(tree, next, place, box, std.mem.take(mut shapes), mut fonts)
+            if move left is .Some(left) { shapes = left } else { usable = false }
+        }
+    }
+    p.links.truncate(p.links.len() - 1)
+    if !usable { return .None }
+    let is_alpha = if tree.own(link, "mask-type") is .Some(kind) { kind == "alpha" } else { false }
+    let whole = extent_of(limit).moved(place.t)
+    let covers = false
+    if drawing_raster.bounds(shapes) is .Some(b) { covers = b.x >= whole.l && b.y >= whole.t && b.x + b.w <= whole.r && b.y + b.h <= whole.b }
+    let upright = place.t.kx == 0.0 && place.t.ky == 0.0
+    // What is all white is only a clip.
+    if is_full(shapes, is_alpha) {
+        if clip_paths(shapes) is .Some(paths) {
+            for path in paths { ops = in_clip(move ops, path.clone()) }
+            if !covers { if box_path(.Some(limit), place.t) is .Some(path) { ops = in_clip(move ops, path) } }
+            return .Some(ops)
+        }
+    }
+    if !covers && !upright { if box_path(.Some(limit), place.t) is .Some(path) { ops = in_clip(move ops, path) } }
+    .Some(p.masked(move ops, move shapes, if is_alpha { .Alpha } else { .Luminance }, if upright { whole } else { p.page }, mut fonts))
+}
+
+/// Whether a mask lets everything through where its shapes are.
+fn is_full(shapes: [drawing.Op], is_alpha: bool) -> bool {
+    for s in shapes {
+        let good = match s {
+            .Path(o) => o.stroke.is_none() && (if o.fill is .Some(.Solid(c)) { c.a == 255 && (is_alpha || (c.r == 255 && c.g == 255 && c.b == 255)) } else { false })
+            .Group(g) => g.opacity >= 1.0 && is_full(g.ops, is_alpha)
+            _ => false
+        }
+        if !good { return false }
+    }
+    true
+}
+
+/// Puts the shadows of a filter under `ops`. Other effects are left out. False if the filter doesn't exist.
+fn SvgPlayer.add_shadow(mut p: SvgPlayer, tree: Tree, node: u64, place: Place, box: Extent, mut ops: Vec<drawing.Op>) -> bool {
+    let .Some(text) = tree.own(node, "filter") else { return true }
+    let text = text.to_owned()
+    if !text.trim().starts_with("url(") { return true }
+    let .Some(filter) = tree.link_of(node, "filter") else { return false }
+    if tree.nodes[filter].name != "filter" { return false }
+    let unit = if units_of(tree.value(filter, "primitiveUnits"), .User) == .Box && has_size(box) { box.unit().then(place.t) } else { place.t }
+    let (dx, dy, blur): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    let color = drawing.BLACK
+    let is_open = false
+    let shadows: Vec<drawing.Op> = []
+    for child in tree.nodes[filter].children.view_of() {
+        match tree.nodes[child].name {
+            "feDropShadow" => shadows.push(shadow_of(ops, unit, [tree.length_or(child, "dx", 2.0), tree.length_or(child, "dy", 2.0)], tree.length_or(child, "stdDeviation", 2.0), tree.flood(child)))
+            "feOffset" => {
+                dx += tree.length_or(child, "dx", 0.0)
+                dy += tree.length_or(child, "dy", 0.0)
+                is_open = true
+            }
+            "feGaussianBlur" => {
+                blur = std.f64.hypot(blur, tree.length_or(child, "stdDeviation", 0.0))
+                is_open = true
+            }
+            "feFlood" => if tree.flood(child).a > 0 { color = tree.flood(child) }
+            "feColorMatrix" => if tree.get(child, "values") is .Some(values) {
+                let v = numbers(values.to_owned())
+                // Every color becomes this one.
+                if v.len() == 20 && v[0] == 0.0 && v[6] == 0.0 && v[12] == 0.0 {
+                    color = drawing.Color { r: color_byte(v[4] * 255.0), g: color_byte(v[9] * 255.0), b: color_byte(v[14] * 255.0), a: color_byte(v[18] * 255.0) }
+                }
+            }
+            "feBlend" | "feMerge" => {
+                if is_open { shadows.push(shadow_of(ops, unit, [dx, dy], blur, color)) }
+                dx = 0.0
+                dy = 0.0
+                blur = 0.0
+                color = drawing.BLACK
+                is_open = false
+            }
+            "feComposite" => if tree.get(child, "operator") is .Some(how) {
+                // Shadows on the inside.
+                if how == "arithmetic" { is_open = false }
+            }
+            "feMergeNode" | "" => {}
+            _ => { return true }
+        }
+        if shadows.len() > 8 { return true }
+    }
+    for i in 0..shadows.len() { p.steps += 1 + ops.len() }
+    if p.steps <= MAX_STEPS && !shadows.is_empty() {
+        shadows.append_move(std.mem.take(mut ops))
+        ops = move shadows
+    }
+    true
+}
+
+fn Tree.length_or(t: Tree, node: u64, name: str, usual: f64) -> f64 {
+    let .Some(text) = t.value(node, name) else { return usual }
+    let all = numbers(text)
+    if all.is_empty() { usual } else { all[0] }
+}
+
+fn Tree.flood(t: Tree, node: u64) -> drawing.Color {
+    let color = drawing.BLACK
+    if t.own(node, "flood-color") is .Some(text) { color = color_of(text.to_owned()) ?? color }
+    let opacity: f64 = 1.0
+    if t.own(node, "flood-opacity") is .Some(text) { opacity = opacity_of(text.to_owned()) ?? 1.0 }
+    paler(color, opacity)
+}
+
+fn shadow_of(ops: Vec<drawing.Op>, t: drawing.Transform, offset: [f64; 2], deviation: f64, color: drawing.Color) -> drawing.Op {
+    let by = drawing.Point.at(t.sx * offset[0] + t.kx * offset[1], t.ky * offset[0] + t.sy * offset[1])
+    let size = (std.f64.hypot(t.sx, t.ky) + std.f64.hypot(t.kx, t.sy)) / 2.0
+    .Shadow(drawing.ShadowOp { ops: ops.clone(), color, offset: by, blur: std.f64.max(deviation, 0.0) * 2.0 * size })
+}
+
+/// A picture for the tiles of a pattern. Nothing if there is nothing to draw.
+fn SvgPlayer.pattern(mut p: SvgPlayer, tree: Tree, node: u64, box: Extent, place: Place, mut fonts: drawing_text.TextFonts) -> Option<Shade> needs { drawing_fonts.FontFiles } {
+    let kinds: [str; 1] = ["pattern"]
+    let owner = node
+    for step in 0..64 {
+        if tree.nodes[owner].name != "pattern" { return .None }
+        if !tree.nodes[owner].children.is_empty() || step == 63 { break }
+        owner = tree.linked(owner)?
+    }
+    let units = units_of(tree.lent(node, "patternUnits", kinds), .Box)
+    let inner_units = units_of(tree.lent(node, "patternContentUnits", kinds), .User)
+    let zero = Length { n: 0.0 }
+    let tile = drawing.Rect.new(
+        in_units(tree.lent(node, "x", kinds), zero, units, place.view, .X), in_units(tree.lent(node, "y", kinds), zero, units, place.view, .Y),
+        in_units(tree.lent(node, "width", kinds), zero, units, place.view, .X), in_units(tree.lent(node, "height", kinds), zero, units, place.view, .Y),
+    )
+    if (units == .Box || inner_units == .Box) && !has_size(box) { return .None }
+    if units == .Box { tile = drawing.Rect.new(box.l + tile.x * (box.r - box.l), box.t + tile.y * (box.b - box.t), tile.w * (box.r - box.l), tile.h * (box.b - box.t)) }
+    if !(tile.w > 0.0 && tile.h > 0.0 && tile.w < 1.0e12 && tile.h < 1.0e12) { return .None }
+    let own = IDENTITY
+    if tree.lent(node, "patternTransform", kinds) is .Some(text) { own = transform_of(text) ?? IDENTITY }
+    let t = own.then(place.t)
+    let size = scales(t)
+    let unseen: Option<Shade> = .Some(.Solid(drawing.Color { r: 0, g: 0, b: 0, a: 0 }))
+    let (w, h) = (std.f64.round(tile.w * size.x * p.scale), std.f64.round(tile.h * size.y * p.scale))
+    if !(w >= 1.0 && h >= 1.0) { return unseen }
+    w = std.f64.min(w, 4000.0)
+    h = std.f64.min(h, 4000.0)
+    let content = IDENTITY
+    let view_box: Option<drawing.Rect> = if tree.lent(node, "viewBox", kinds) is .Some(text) { view_box_of(text) } else { .None }
+    if view_box is .Some(v) {
+        content = aspect_of(tree.lent(node, "preserveAspectRatio", kinds) ?? "").fit(v, tile.w, tile.h)
+    } else if inner_units == .Box {
+        content = drawing.Transform.scale(box.r - box.l, box.b - box.t)
+    }
+    content = content.then(drawing.Transform.scale(w / tile.w, h / tile.h))
+    let key = "$owner $w $h ${content.sx} ${content.sy} ${content.tx} ${content.ty} ${place.view.w} ${place.view.h}"
+    if p.known.get_cloned(key) is .Some((picture, _, _)) { return .Some(.Pattern { picture, tile, place: t }) }
+    p.pixels += w * h
+    if p.pixels > MAX_LAYER_PIXELS { return unseen }
+    // Inside, a point of the page is a pixel of the tile.
+    let (scale, page) = (p.scale, p.page)
+    p.scale = 1.0
+    p.page = Extent { l: 0.0, t: 0.0, r: w, b: h }
+    let ops: Vec<drawing.Op> = []
+    let inner = Place { t: content, view: place.view, depth: place.depth + 1 }
+    p.children(tree, owner, inner, tree.style_at(owner, place.view), mut ops, mut fonts)
+    let made: Option<drawing.Picture> = if ops.is_empty() { .None } else { p.drawn_part(move ops, PixelBox { x: 0.0, y: 0.0, w: w.to_u64(), h: h.to_u64() }, mut fonts) }
+    p.scale = scale
+    p.page = page
+    let .Some(picture) = made else { return .None }
+    let id = p.pictures.add(drawing.StoredPicture { picture })
+    p.known.insert(key, (id, w, h))
+    .Some(.Pattern { picture: id, tile, place: t })
+}
+
+/// The direction in the middle between two directions, in degrees.
+fn middle_angle(d: drawing.Point, e: drawing.Point) -> f64 {
+    let full = 2.0 * std.f64.PI
+    let (a, b) = (std.f64.rem_euclid(std.f64.atan2(d.y, d.x), full), std.f64.rem_euclid(std.f64.atan2(e.y, e.x), full))
+    let half = (b - a) / 2.0
+    let angle = a + half
+    if std.f64.abs(half) > std.f64.PI / 2.0 { angle -= std.f64.PI }
+    std.f64.rem_euclid(angle, full) * 180.0 / std.f64.PI
+}
+
+fn minus(a: drawing.Point, b: drawing.Point) -> drawing.Point { drawing.Point.at(a.x - b.x, a.y - b.y) }
+
+/// A point where a marker can be, with the directions of the path before and after it.
+struct Vertex2 { at: drawing.Point, before: Option<drawing.Point>, after: Option<drawing.Point>, is_close: bool = false }
+
+/// All points of a path, with a last one for every closed figure.
+fn vertices(path: drawing.Path) -> Vec<Vertex2> {
+    let out: Vec<Vertex2> = []
+    let (start, last) = (drawing.Point {}, drawing.Point {})
+    for s in path.segments {
+        // The directions at the start and the end of the part, and its last point.
+        let (leave, arrive, to): (drawing.Point, drawing.Point, drawing.Point) = match s {
+            .Move(a) => {
+                start = a
+                last = a
+                out.push(Vertex2 { at: a, before: .None, after: .None })
+                continue
+            }
+            .Line(a) => (minus(a, last), minus(a, last), a)
+            .Quad(a, b) => (if a == last { minus(b, last) } else { minus(a, last) }, if a == b { minus(b, last) } else { minus(b, a) }, b)
+            .Cubic(a, b, c) => (
+                if a != last { minus(a, last) } else if b != last { minus(b, last) } else { minus(c, last) },
+                if b != c { minus(c, b) } else if a != c { minus(c, a) } else { minus(c, last) }, c,
+            )
+            .Close => (minus(start, last), minus(start, last), start)
+        }
+        let n = out.len()
+        if n == 0 { continue }
+        out[n - 1].after = .Some(leave)
+        let is_close = s is .Close
+        out.push(Vertex2 { at: to, before: .Some(arrive), after: .None, is_close })
+        last = to
+    }
+    out
+}
+
+fn SvgPlayer.markers(
+    mut p: SvgPlayer, tree: Tree, path: drawing.Path, box: Extent, place: Place, style: Style, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) needs { drawing_fonts.FontFiles } {
+    let all = vertices(path)
+    let n = all.len()
+    if n < 2 { return }
+    let before = p.context
+    p.context = Context { fill: style.fill, line: style.line, box, t: place.t }
+    if style.fill is .ContextFill || style.fill is .ContextStroke || style.line is .ContextFill || style.line is .ContextStroke { p.context = before.clone() }
+    if style.marker_start is .Some(m) { p.marker(tree, m, all[0], true, place, style, mut out, mut fonts) }
+    if style.marker_mid is .Some(m) { for i in 1..n - 1 { if !all[i].is_close { p.marker(tree, m, all[i], false, place, style, mut out, mut fonts) } } }
+    if style.marker_end is .Some(m) { p.marker(tree, m, all[n - 1], false, place, style, mut out, mut fonts) }
+    p.context = before
+}
+
+fn SvgPlayer.marker(
+    mut p: SvgPlayer, tree: Tree, node: u64, v: Vertex2, is_start: bool, place: Place, style: Style, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) needs { drawing_fonts.FontFiles } {
+    p.visits += 1
+    if p.links.contains(node) || p.visits > MAX_VISITS { return }
+    let of = LengthsOf { tree, node, view: place.view, font_size: style.font_size }
+    let (w, h) = (of.get("markerWidth", .X) ?? 3.0, of.get("markerHeight", .Y) ?? 3.0)
+    if !(w > 0.0 && h > 0.0) { return }
+    let size = if (tree.value(node, "markerUnits") ?? "") == "userSpaceOnUse" { 1.0 } else { style.line_width }
+    if !(size > 0.0) { return }
+    let fit = if tree.view_box(node) is .Some(b) { tree.aspect(node).fit(b, w, h) } else { IDENTITY }
+    let orient = (tree.value(node, "orient") ?? "").trim()
+    let angle: f64 = 0.0
+    if orient == "auto" || orient == "auto-start-reverse" {
+        let (d, e) = (v.before ?? v.after ?? drawing.Point {}, v.after ?? v.before ?? drawing.Point {})
+        angle = middle_angle(d, e)
+        if is_start && orient == "auto-start-reverse" { angle += 180.0 }
+    } else {
+        let s = Scan { s: orient }
+        angle = s.turn() ?? 0.0
+    }
+    let t = drawing.Transform.translate(0.0 - (of.get("refX", .X) ?? 0.0), 0.0 - (of.get("refY", .Y) ?? 0.0))
+        .then(drawing.Transform.scale(fit.sx * size, fit.sy * size)).then(drawing.Transform.rotate(angle)).then(drawing.Transform.translate(v.at.x, v.at.y)).then(place.t)
+    p.links.push(node)
+    let ops: Vec<drawing.Op> = []
+    p.children(tree, node, Place { t, view: place.view, depth: place.depth + 1 }, tree.style_at(node, place.view), mut ops, mut fonts)
+    p.links.truncate(p.links.len() - 1)
+    let is_cut = if tree.own(node, "overflow") is .Some(o) { o == "hidden" || o == "scroll" } else { true }
+    if is_cut && fit.inverse() is .Some(back) { cut_to(.Some(Extent { l: 0.0, t: 0.0, r: w, b: h }.moved(back).rect()), t, ops, mut out) } else { out.append_move(move ops) }
+}
+
+/// The bytes in an address that begins with `data:`. No other address is followed.
+fn data_of(address: str) -> Option<Vec<u8>> {
+    let text = address.trim()
+    if !lowercase(text[0..text.floor_char_boundary(std.num.min(text.len(), 5))]).starts_with("data:") { return .None }
+    let comma = find_in(text, ",")?
+    let head = lowercase(text[5..comma])
+    let bytes: Vec<u8> = Vec.with_capacity(text.len() - comma)
+    let is_packed = head.ends_with("base64")
+    let at = comma + 1
+    while at < text.len() {
+        let c = text.byte(at)
+        at += 1
+        if c == '%' && at + 1 < text.len() {
+            if hex_digit(text.byte(at)) is .Some(a) {
+                if hex_digit(text.byte(at + 1)) is .Some(b) {
+                    c = a * 16 + b
+                    at += 2
+                }
+            }
+        }
+        if is_packed && (is_space(c) || c == '=') { continue }
+        bytes.push(c)
+    }
+    if !is_packed { return .Some(bytes) }
+    try { .Some(std.enc.base64_decode_vec_with(bytes, .Standard, .Lenient)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The pixels of a picture inside an SVG file, which can't be an SVG file itself.
+fn picture_inside(bytes: [u8], mut fonts: drawing_text.TextFonts) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
+    let unpacked = inner_bytes(bytes) catch { Error { .. } => { return .None } }
+    let inner = unpacked ?? bytes.to_vec()
+    if is_emf(inner) || is_wmf(inner) || (!is_pixels(inner) && !is_svg(inner) && is_pict(inner)) {
+        return .Some(decode_inner(inner, mut fonts) catch { Error { .. } => { return .None } })
+    }
+    decoded(inner)
+}
+
+/// The picture `id` with its outer pixels once more around it, and the size of that.
+fn SvgPlayer.with_border(mut p: SvgPlayer, name: str, id: drawing.PictureId) -> (drawing.PictureId, f64, f64) {
+    let key = "$name with a border"
+    if p.known.get_cloned(key) is .Some(known) { return known }
+    let made = if p.pictures.get_view(id) is .Some(kept) { bordered(kept.picture) } else { drawing.Picture { width: 1, height: 1, rgba: [0, 0, 0, 0] } }
+    let (w, h) = (made.width.to_f64(), made.height.to_f64())
+    let out = (p.pictures.add(drawing.StoredPicture { picture: made }), w, h)
+    p.known.insert(key, out)
+    out
+}
+
+fn bordered(from: drawing.Picture) -> drawing.Picture {
+    let (w, h) = (from.width, from.height)
+    let rgba: Vec<u8> = Vec.with_capacity((w + 2) * (h + 2) * 4)
+    for y in 0..h + 2 {
+        let row = (if y == 0 { 0 } else { std.num.min(y - 1, h - 1) }) * w
+        for x in 0..w + 2 {
+            let at = (row + (if x == 0 { 0 } else { std.num.min(x - 1, w - 1) })) * 4
+            for c in 0..4 { rgba.push(from.rgba[at + c]) }
+        }
+    }
+    drawing.Picture { width: w + 2, height: h + 2, rgba }
+}
+
+fn SvgPlayer.image(
+    mut p: SvgPlayer, tree: Tree, node: u64, place: Place, style: Style, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) -> Extent needs { drawing_fonts.FontFiles } {
+    let nothing = Extent {}
+    let key = "image $node"
+    if !p.known.contains(key) {
+        let made: Option<drawing.Picture> = .None
+        if tree.value(node, "href") is .Some(href) { if data_of(href) is .Some(bytes) { made = picture_inside(bytes, mut fonts) } }
+        let picture = made ?? drawing.Picture { width: 0, height: 0, rgba: [] }
+        let (w, h) = (picture.width, picture.height)
+        p.image_pixels += w * h
+        if p.image_pixels > MAX_IMAGE_PIXELS {
+            picture = drawing.Picture { width: 0, height: 0, rgba: [] }
+            w = 0
+        }
+        p.known.insert(key.clone(), (p.pictures.add(drawing.StoredPicture { picture }), w.to_f64(), h.to_f64()))
+    }
+    let .Some((picture, own_w, own_h)) = p.known.get_cloned(key) else { return nothing }
+    if !(own_w > 0.0 && own_h > 0.0) { return nothing }
+    let of = LengthsOf { tree, node, view: place.view, font_size: style.font_size }
+    let (wide, high) = (of.get("width", .X), of.get("height", .Y))
+    let (w, h) = (wide ?? own_w, high ?? own_h)
+    if high.is_none() && wide.is_some() { h = own_h * w / own_w }
+    if wide.is_none() && high.is_some() { w = own_w * h / own_h }
+    let .Some(box) = sized_box(of.get("x", .X) ?? 0.0, of.get("y", .Y) ?? 0.0, w, h) else { return nothing }
+    let aspect = tree.aspect(node)
+    let fit = aspect.fit(drawing.Rect.new(0.0, 0.0, own_w, own_h), w, h).then(drawing.Transform.translate(box.x, box.y))
+    let rect = extent_of(drawing.Rect.new(0.0, 0.0, own_w, own_h)).moved(fit)
+    let shown = if aspect.slice { extent_of(box) } else { rect }
+    if p.measures || !style.is_visible { return shown }
+    let ops: Vec<drawing.Op> = []
+    let upright = place.t.kx == 0.0 && place.t.ky == 0.0 && place.t.sx > 0.0 && place.t.sy > 0.0
+    let at = if upright { rect.moved(place.t).rect() } else { rect.rect() }
+    p.steps += 1
+    p.covered += p.share(shown.moved(place.t))
+    if p.steps > MAX_STEPS || p.covered > MAX_COVERED { return shown }
+    let op: drawing.Op = .Picture(drawing.PictureOp { picture, rect: at })
+    if !style.smooth_pictures { if at.to_path() is .Some(path) {
+        // With a border, as a tile begins again at its end.
+        let (picture, w, h) = p.with_border(key, picture)
+        let (x, y) = (at.w / own_w, at.h / own_h)
+        op = .Path(drawing.PathOp { path, fill: .Some(.Tile { picture, tile: drawing.Rect.new(at.x - x, at.y - y, x * w, y * h), smooth: false }) })
+    } }
+    ops.push(if upright { op } else { .Group(drawing.GroupOp { transform: place.t, ops: [op] }) })
+    if aspect.slice { cut_to(.Some(box), place.t, ops, mut out) } else { out.append_move(move ops) }
+    shown
+}

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" font-family="Noto Sans" width="300" height="200" font-size="30" font-weight="bold">
+  <defs>
+    <linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient>
+    <pattern id="p" width="6" height="6" patternUnits="userSpaceOnUse"><rect width="3" height="6" fill="#080"/></pattern>
+    <clipPath id="c"><text x="10" y="150">Clipped</text></clipPath>
+    <mask id="m"><text x="160" y="150" fill="white">Mask</text></mask>
+    <path id="wave" d="M10 190 C40 160 80 160 110 180 S180 200 200 170"/>
+  </defs>
+  <text x="10" y="30" fill="url(#g)">Gradient</text>
+  <text x="160" y="30" fill="none" stroke="#c60">Lines</text>
+  <text x="10" y="70" fill="#fc0" stroke="#000" stroke-width="3" paint-order="stroke">Order</text>
+  <text x="130" y="70" fill="url(#p)" text-decoration="underline">Stripes</text>
+  <text x="10" y="110" opacity=".5" fill="#06c">Pale</text>
+  <text transform="translate(100 110) rotate(-10) scale(1.2 .8)">Turned</text>
+  <text x="240" y="110" fill-opacity=".4" stroke="red" stroke-opacity=".5">Ab</text>
+  <rect x="5" y="120" width="140" height="40" fill="url(#g)" clip-path="url(#c)"/>
+  <rect x="150" y="120" width="140" height="40" fill="url(#g)" mask="url(#m)"/>
+  <text font-size="14" font-weight="normal"><textPath href="#wave">Text that goes along a path, and more</textPath></text>
+  <text font-size="12" font-weight="normal" x="5" dy="-3" fill="#090"><textPath path="M210 190H290V130" startOffset="10%">Corner <tspan fill="red">here</tspan></textPath></text>
+  <text font-size="12" font-weight="normal" text-anchor="middle"><textPath href="#none">Nothing</textPath><textPath path="M210 130Q250 100 290 130" startOffset="50%">middle</textPath></text>
+</svg>

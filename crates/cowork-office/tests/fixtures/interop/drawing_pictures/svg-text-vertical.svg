@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" font-family="Noto Sans" width="200" height="120" font-size="16">
+  <text x="20" y="10" writing-mode="tb">Down here</text>
+  <text x="60" y="60" writing-mode="vertical-rl" text-anchor="middle" text-decoration="underline">middle</text>
+  <text x="100" y="10" style="writing-mode:tb" letter-spacing="2" dx="0 3" dy="0 0 4">apart</text>
+  <text x="140" y="20">Α Β Γ δ</text><text x="140" y="40">Привет</text><text x="140" y="60">é ñ ü ő</text>
+</svg>

@@ -86,6 +86,19 @@ test "pictures are cropped" {
     assert decode(encode_png(p)?)? == p
 }
 
+test "a picture that is clipped has the same pixels as a whole one" {
+    let pictures = drawing.Pictures.new()
+    let rgba: Vec<u8> = []
+    for i in 0u64..80 { rgba.push(if i % 4 == 3 { 255 } else { (i * 53 % 251).to_u8() }) }
+    let picture = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 5, height: 4, rgba } })
+    let op: drawing.Op = .Picture(drawing.PictureOp { picture, rect: drawing.Rect.new(0.0, 0.0, 100.0, 100.0) })
+    let whole = shown_with([op.clone()], pictures)?
+    for side in 11u64..=60 {
+        let p = shown_with([within(box_path(3.0, 5.0, side.to_f64(), side.to_f64()), [op.clone()])], pictures)?
+        for y in 5..5 + side { for x in 3..3 + side { assert pixel(p, x, y) == pixel(whole, x, y) } }
+    }
+}
+
 test "a pattern repeats" {
     let pictures = drawing.Pictures.new()
     let fill = pattern_fill("dkVert", drawing.BLACK, drawing.WHITE, mut pictures)

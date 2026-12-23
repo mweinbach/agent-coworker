@@ -1,0 +1,380 @@
+/// The shape of paths: their boxes, and lines with a width or with dashes as outlines.
+///
+/// `drawing.Stroke` has one color, miters up to 4 half widths, and dashes that begin at the start of a path. Everything else
+/// is drawn as an outline.
+namespace drawing_pictures
+
+/// A box that grows with the points in it.
+@derive(Copy, Eq, Show)
+struct Extent { l: f64 = 1.0e300, t: f64 = 1.0e300, r: f64 = -1.0e300, b: f64 = -1.0e300 }
+
+fn Extent.add(mut e: Extent, p: drawing.Point) {
+    e.l = std.f64.min(e.l, p.x)
+    e.t = std.f64.min(e.t, p.y)
+    e.r = std.f64.max(e.r, p.x)
+    e.b = std.f64.max(e.b, p.y)
+}
+
+fn Extent.is_empty(e: Extent) -> bool { !(e.l <= e.r && e.t <= e.b) }
+
+fn Extent.join(mut e: Extent, other: Extent) {
+    if other.is_empty() { return }
+    e.add(drawing.Point.at(other.l, other.t))
+    e.add(drawing.Point.at(other.r, other.b))
+}
+
+/// The upright box around it after `t`.
+fn Extent.moved(e: Extent, t: drawing.Transform) -> Extent {
+    let out = Extent {}
+    if e.is_empty() { return out }
+    for (x, y) in [(e.l, e.t), (e.r, e.t), (e.l, e.b), (e.r, e.b)] { out.add(t.apply(drawing.Point.at(x, y))) }
+    out
+}
+
+fn extent_of(r: drawing.Rect) -> Extent { Extent { l: r.x, t: r.y, r: r.x + r.w, b: r.y + r.h } }
+
+fn Extent.rect(e: Extent) -> drawing.Rect { if e.is_empty() { drawing.Rect.new(0.0, 0.0, 0.0, 0.0) } else { drawing.Rect.new(e.l, e.t, e.r - e.l, e.b - e.t) } }
+
+/// The exact box of a path without its line.
+fn path_extent(path: drawing.Path) -> Extent {
+    let e = Extent {}
+    let last = drawing.Point {}
+    let start = last
+    for s in path.segments {
+        match s {
+            .Move(p) => {
+                e.add(p)
+                last = p
+                start = p
+            }
+            .Line(p) => {
+                e.add(p)
+                last = p
+            }
+            .Quad(c, p) => {
+                e.add(p)
+                for u in [turn_of_quad(last.x, c.x, p.x), turn_of_quad(last.y, c.y, p.y)] { if u > 0.0 && u < 1.0 { e.add(quad_at(last, c, p, u)) } }
+                last = p
+            }
+            .Cubic(c, d, p) => {
+                e.add(p)
+                for (a, b, c2, d2) in [(last.x, c.x, d.x, p.x), (last.y, c.y, d.y, p.y)] {
+                    let (first, second) = turns_of_cubic(a, b, c2, d2)
+                    for u in [first, second] { if u > 0.0 && u < 1.0 { e.add(cubic_at(last, c, d, p, u)) } }
+                }
+                last = p
+            }
+            .Close => last = start
+        }
+    }
+    e
+}
+
+/// Where a curve goes back in one direction, or -1.
+fn turn_of_quad(a: f64, b: f64, c: f64) -> f64 {
+    let k = a - 2.0 * b + c
+    if k == 0.0 { -1.0 } else { (a - b) / k }
+}
+
+fn turns_of_cubic(a: f64, b: f64, c: f64, d: f64) -> (f64, f64) {
+    // The derivative is u²·x + 2u·y + z.
+    let (x, y, z) = (d - a + 3.0 * (b - c), a - 2.0 * b + c, b - a)
+    if std.f64.abs(x) < 1.0e-12 * (std.f64.abs(y) + std.f64.abs(z)) || x == 0.0 { return (if y == 0.0 { -1.0 } else { 0.0 - z / (2.0 * y) }, -1.0) }
+    let under = y * y - x * z
+    if !(under >= 0.0) { return (-1.0, -1.0) }
+    let root = std.f64.sqrt(under)
+    ((0.0 - y - root) / x, (0.0 - y + root) / x)
+}
+
+fn mixed(a: drawing.Point, b: drawing.Point, u: f64) -> drawing.Point { drawing.Point.at(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u) }
+
+fn quad_at(a: drawing.Point, b: drawing.Point, c: drawing.Point, u: f64) -> drawing.Point { mixed(mixed(a, b, u), mixed(b, c, u), u) }
+
+fn cubic_at(a: drawing.Point, b: drawing.Point, c: drawing.Point, d: drawing.Point, u: f64) -> drawing.Point { mixed(quad_at(a, b, c, u), quad_at(b, c, d, u), u) }
+
+@derive(Copy, Eq, Show)
+struct LinePoint {
+    at: drawing.Point
+    /// Inside a curve, where the line has no corner.
+    smooth: bool = false
+}
+
+/// One figure of a path, made of straight lines. No two points that follow each other are the same.
+struct Figure { points: Vec<LinePoint>, closed: bool }
+
+/// The most lines that one curve becomes, and all curves of a picture.
+const MAX_CURVE_LINES: f64 = 200.0
+
+/// How often a curve has to be split so that lines are within `flat` of it.
+fn curve_lines(bend: f64, flat: f64) -> u64 { std.f64.clamp(std.f64.ceil(std.f64.sqrt(bend / flat)), 1.0, MAX_CURVE_LINES).to_u64() }
+
+/// The figures of a path. Lines are within `flat` of its curves.
+fn figures(path: drawing.Path, flat: f64) -> Vec<Figure> {
+    let out: Vec<Figure> = []
+    let now = Figure { points: [], closed: false }
+    let last = drawing.Point {}
+    for s in path.segments {
+        match s {
+            .Move(p) => {
+                keep_figure(mut out, mut now)
+                now.points.push(LinePoint { at: p })
+                last = p
+            }
+            .Line(p) => {
+                now.add(LinePoint { at: p })
+                last = p
+            }
+            .Quad(c, p) => {
+                let bend = std.f64.hypot(last.x - 2.0 * c.x + p.x, last.y - 2.0 * c.y + p.y) / 4.0
+                let n = curve_lines(bend, flat)
+                for i in 1..n { now.add(LinePoint { at: quad_at(last, c, p, i.to_f64() / n.to_f64()), smooth: true }) }
+                now.add(LinePoint { at: p })
+                last = p
+            }
+            .Cubic(c, d, p) => {
+                let bend = std.f64.max(std.f64.hypot(last.x - 2.0 * c.x + d.x, last.y - 2.0 * c.y + d.y), std.f64.hypot(c.x - 2.0 * d.x + p.x, c.y - 2.0 * d.y + p.y))
+                let n = curve_lines(bend * 0.75, flat)
+                for i in 1..n { now.add(LinePoint { at: cubic_at(last, c, d, p, i.to_f64() / n.to_f64()), smooth: true }) }
+                now.add(LinePoint { at: p })
+                last = p
+            }
+            .Close => {
+                if now.points.is_empty() { continue }
+                now.closed = true
+                let start = now.points[0].at
+                let n = now.points.len()
+                if n > 1 && now.points[n - 1].at == start { now.points.truncate(n - 1) }
+                keep_figure(mut out, mut now)
+                now.points.push(LinePoint { at: start })
+                last = start
+            }
+        }
+    }
+    keep_figure(mut out, mut now)
+    out
+}
+
+fn Figure.add(mut f: Figure, p: LinePoint) {
+    let n = f.points.len()
+    if n > 0 && f.points[n - 1].at == p.at {
+        if n > 1 && !p.smooth { f.points[n - 1].smooth = false }
+        return
+    }
+    f.points.push(p)
+}
+
+/// Keeps a figure that has more than a start.
+fn keep_figure(mut out: Vec<Figure>, mut now: Figure) {
+    let points = std.mem.take(mut now.points)
+    if points.len() > 1 || now.closed { out.push(Figure { points, closed: now.closed }) }
+    now.closed = false
+}
+
+@derive(Copy, Eq, Show)
+enum Corner { Miter, MiterClip, Round, Bevel }
+
+/// How a line is drawn.
+struct LineStyle { width: f64, cap: drawing.LineCap, corner: Corner, limit: f64, dash: Vec<f64>, offset: f64 }
+
+/// The most dashes in a picture.
+const MAX_SVG_DASHES: u64 = 100_000
+
+/// The parts of the figures that dashes cover. Nothing if there are too many.
+fn dashed(all: Vec<Figure>, dash: [f64], offset: f64, mut left: u64) -> Option<Vec<Figure>> {
+    let sum: f64 = 0.0
+    for d in dash { sum += d }
+    if !(sum > 0.0) || dash.len == 0 { return .None }
+    let start = std.f64.rem_euclid(offset, sum)
+    if !(start >= 0.0 && start <= sum) { return .None }
+    let first: u64 = 0
+    while first + 1 < dash.len && start >= dash[first] {
+        start -= dash[first]
+        first += 1
+    }
+    let out: Vec<Figure> = []
+    for f in all {
+        let n = f.points.len()
+        if n < 2 { continue }
+        let index = first
+        let rest = dash[index] - start
+        let on = index % 2 == 0
+        let now = Figure { points: [], closed: false }
+        if on { now.points.push(LinePoint { at: f.points[0].at }) }
+        for i in 1..(if f.closed { n + 1 } else { n }) {
+            let (a, b) = (f.points[i - 1].at, f.points[if i == n { 0 } else { i }])
+            let long = std.f64.hypot(b.at.x - a.x, b.at.y - a.y)
+            let done: f64 = 0.0
+            while long - done > rest {
+                done += rest
+                let p = mixed(a, b.at, done / long)
+                if on {
+                    now.points.push(LinePoint { at: p })
+                    keep_figure(mut out, mut now)
+                }
+                if left == 0 { return .None }
+                left -= 1
+                index = if index + 1 == dash.len { 0 } else { index + 1 }
+                rest = dash[index]
+                on = index % 2 == 0
+                if on { now.points.push(LinePoint { at: p }) }
+            }
+            rest -= long - done
+            if on { now.points.push(b) }
+        }
+        keep_figure(mut out, mut now)
+    }
+    .Some(out)
+}
+
+fn figures_path(all: [Figure]) -> drawing.Path {
+    let path = drawing.Path {}
+    for f in all {
+        for i in 0..f.points.len() { path.segments.push(if i == 0 { .Move(f.points[i].at) } else { .Line(f.points[i].at) }) }
+        if f.closed { path.segments.push(.Close) }
+    }
+    path
+}
+
+/// The two sides of a line on the way along it.
+struct Sleeve { half: f64, corner: Corner, limit: f64, turn: f64, left: Vec<drawing.Point>, right: Vec<drawing.Point> }
+
+/// The outline of a line along the figures, for the nonzero rule. All of its parts go around in the same direction.
+fn outline(all: [Figure], width: f64, cap: drawing.LineCap, corner: Corner, limit: f64, flat: f64) -> drawing.Path {
+    let half = width / 2.0
+    let turn = std.f64.clamp(2.0 * std.f64.acos(std.f64.clamp(1.0 - flat / half, -1.0, 1.0)), 0.05, 1.0)
+    let path = drawing.Path {}
+    for f in all {
+        let s = Sleeve { half, corner, limit, turn, left: [], right: [] }
+        let n = f.points.len()
+        if n == 0 { continue }
+        if n == 1 {
+            s.dot(f.points[0].at, cap, mut path)
+            continue
+        }
+        let first = direction(f.points[0].at, f.points[1].at)
+        let last = first
+        for i in 1..n {
+            let d = direction(f.points[i - 1].at, f.points[i].at)
+            if i > 1 { s.bend(f.points[i - 1], last, d) }
+            s.side(f.points[i - 1].at, d)
+            s.side(f.points[i].at, d)
+            last = d
+        }
+        if f.closed {
+            let d = direction(f.points[n - 1].at, f.points[0].at)
+            s.bend(f.points[n - 1], last, d)
+            s.side(f.points[n - 1].at, d)
+            s.side(f.points[0].at, d)
+            s.bend(f.points[0], d, first)
+            add_ring(mut path, s.left, .Forward)
+            add_ring(mut path, s.right, .Back)
+        } else {
+            let ring = std.mem.take(mut s.left)
+            s.end(mut ring, f.points[n - 1].at, last, cap)
+            for i in 0..s.right.len() { ring.push(s.right[s.right.len() - 1 - i]) }
+            s.end(mut ring, f.points[0].at, drawing.Point.at(0.0 - first.x, 0.0 - first.y), cap)
+            add_ring(mut path, ring, .Forward)
+        }
+    }
+    path
+}
+
+fn direction(a: drawing.Point, b: drawing.Point) -> drawing.Point {
+    let long = std.f64.hypot(b.x - a.x, b.y - a.y)
+    if long > 0.0 { drawing.Point.at((b.x - a.x) / long, (b.y - a.y) / long) } else { drawing.Point.at(1.0, 0.0) }
+}
+
+@derive(Copy)
+enum Way { Forward, Back }
+
+fn add_ring(mut path: drawing.Path, ring: [drawing.Point], way: Way) {
+    for i in 0..ring.len {
+        let p = match way { .Forward => ring[i], .Back => ring[ring.len - 1 - i] }
+        path.segments.push(if i == 0 { .Move(p) } else { .Line(p) })
+    }
+    path.segments.push(.Close)
+}
+
+/// The points on both sides of `p` in a line with the direction `d`.
+fn Sleeve.side(mut s: Sleeve, p: drawing.Point, d: drawing.Point) {
+    s.left.push(drawing.Point.at(p.x + d.y * s.half, p.y - d.x * s.half))
+    s.right.push(drawing.Point.at(p.x - d.y * s.half, p.y + d.x * s.half))
+}
+
+/// Points around `p` from the direction `from`, by `angle`, without the first and the last.
+fn Sleeve.around(s: Sleeve, mut out: Vec<drawing.Point>, p: drawing.Point, from: drawing.Point, angle: f64) {
+    let n = std.f64.clamp(std.f64.ceil(std.f64.abs(angle) / s.turn), 1.0, 100.0)
+    for i in 1..n.to_u64() {
+        let (sin, cos) = std.f64.sin_cos(angle * i.to_f64() / n)
+        out.push(drawing.Point.at(p.x + (from.x * cos - from.y * sin) * s.half, p.y + (from.x * sin + from.y * cos) * s.half))
+    }
+}
+
+/// A line that ends at `p` in the direction `d`, from its left side to its right one.
+fn Sleeve.end(s: Sleeve, mut ring: Vec<drawing.Point>, p: drawing.Point, d: drawing.Point, cap: drawing.LineCap) {
+    match cap {
+        .Butt => {}
+        .Round => s.around(mut ring, p, drawing.Point.at(d.y, 0.0 - d.x), std.f64.PI)
+        .Square => {
+            let far = drawing.Point.at(p.x + d.x * s.half, p.y + d.y * s.half)
+            ring.push(drawing.Point.at(far.x + d.y * s.half, far.y - d.x * s.half))
+            ring.push(drawing.Point.at(far.x - d.y * s.half, far.y + d.x * s.half))
+        }
+    }
+}
+
+/// A line without a length.
+fn Sleeve.dot(s: Sleeve, p: drawing.Point, cap: drawing.LineCap, mut path: drawing.Path) {
+    if cap is .Butt { return }
+    let ring: Vec<drawing.Point> = [drawing.Point.at(p.x, p.y - s.half)]
+    s.end(mut ring, p, drawing.Point.at(1.0, 0.0), cap)
+    ring.push(drawing.Point.at(p.x, p.y + s.half))
+    s.end(mut ring, p, drawing.Point.at(-1.0, 0.0), cap)
+    add_ring(mut path, ring, .Forward)
+}
+
+/// Where a line with the direction `d` turns to `e`.
+fn Sleeve.bend(mut s: Sleeve, p: LinePoint, d: drawing.Point, e: drawing.Point) {
+    let (cross, dot) = (d.x * e.y - d.y * e.x, d.x * e.x + d.y * e.y)
+    if dot > 0.0 && std.f64.abs(cross) < (if p.smooth { s.turn } else { 1.0e-6 }) { return }
+    let at = p.at
+    let angle = std.f64.atan2(cross, dot)
+    // The inner side goes through the point itself, so that short lines leave no holes.
+    let outer: Vec<drawing.Point> = []
+    let from = if cross >= 0.0 { drawing.Point.at(d.y, 0.0 - d.x) } else { drawing.Point.at(0.0 - d.y, d.x) }
+    let to = if cross >= 0.0 { drawing.Point.at(e.y, 0.0 - e.x) } else { drawing.Point.at(0.0 - e.y, e.x) }
+    let corner: Corner = if p.smooth { .Round } else { s.corner }
+    match corner {
+        .Round => s.around(mut outer, at, from, angle)
+        .Miter | .MiterClip => {
+            let half_way = (1.0 + dot) / 2.0
+            if half_way * s.limit * s.limit >= 1.0 && half_way > 1.0e-9 {
+                outer.push(drawing.Point.at(at.x + (from.x + to.x) / (1.0 + dot) * s.half, at.y + (from.y + to.y) / (1.0 + dot) * s.half))
+            } else if corner is .MiterClip {
+                s.clipped_miter(mut outer, at, from, to, d, e)
+            }
+        }
+        .Bevel => {}
+    }
+    if cross >= 0.0 {
+        s.left.append_move(move outer)
+        s.right.push(at)
+    } else {
+        s.right.append_move(move outer)
+        s.left.push(at)
+    }
+}
+
+/// A corner that is cut where it gets longer than the limit.
+fn Sleeve.clipped_miter(s: Sleeve, mut outer: Vec<drawing.Point>, at: drawing.Point, from: drawing.Point, to: drawing.Point, d: drawing.Point, e: drawing.Point) {
+    // How far both sides go on, until they are `limit` half widths from the point in the direction of the corner.
+    let (mx, my) = (from.x + to.x, from.y + to.y)
+    let long = std.f64.hypot(mx, my)
+    let out = if long > 1.0e-9 { drawing.Point.at(mx / long, my / long) } else { d }
+    let near = from.x * out.x + from.y * out.y
+    let speed = d.x * out.x + d.y * out.y
+    if !(speed > 1.0e-9) || s.limit <= near { return }
+    let far = (s.limit - near) / speed * s.half
+    outer.push(drawing.Point.at(at.x + from.x * s.half + d.x * far, at.y + from.y * s.half + d.y * far))
+    outer.push(drawing.Point.at(at.x + to.x * s.half - e.x * far, at.y + to.y * s.half - e.y * far))
+}

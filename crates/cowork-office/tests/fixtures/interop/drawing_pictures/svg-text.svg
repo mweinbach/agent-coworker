@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" font-family="Noto Sans" width="300" height="200" font-size="14">
+  <text x="10" y="20">Plain text, AV Ta fi</text>
+  <text x="290" y="20" text-anchor="end" fill="#c00">At the end</text>
+  <text x="150" y="40" text-anchor="middle" font-weight="bold">In the <tspan fill="blue" font-style="italic">middle</tspan> of it</text>
+  <text x="10" y="60">
+    Spaces  and
+    lines <tspan> meet </tspan> here<tspan font-size="70%">small</tspan>
+  </text>
+  <text x="10 30 50" y="80 85">Places</text>
+  <text x="100" y="80" dx="0 5 5" dy="0 -5 5 5">Shifted</text>
+  <text x="190" y="80" rotate="0 20 40">Turned</text>
+  <text x="10" y="100" letter-spacing="3">Spaced</text>
+  <text x="90" y="100" word-spacing="10">a b c</text>
+  <text x="160" y="100" textLength="60">Longer</text>
+  <text x="230" y="100" textLength="60" lengthAdjust="spacingAndGlyphs">Wide</text>
+  <text x="10" y="120" text-decoration="underline">Under <tspan text-decoration="line-through" fill="red">through</tspan></text>
+  <text x="140" y="120" style="text-decoration:overline;fill:green">Over</text>
+  <text x="190" y="120" xml:space="preserve">a   b</text>
+  <text x="230" y="120" font-kerning="none">AV Ta</text>
+  <text x="10" y="140">H<tspan baseline-shift="sub" font-size="10">2</tspan>O m<tspan baseline-shift="super" font-size="10">2</tspan> x<tspan baseline-shift="30%">up</tspan></text>
+  <path d="M100 140H290" stroke="#ccc"/>
+  <text x="100" y="140" dominant-baseline="middle">mid</text>
+  <text x="130" y="140" dominant-baseline="hanging">hang</text>
+  <text x="170" y="140" dominant-baseline="central">centre</text>
+  <text x="220" y="140" alignment-baseline="text-after-edge">after</text>
+  <text x="260" y="140" style="alignment-baseline:text-before-edge">top</text>
+  <text x="10" y="175" font-size="0">None</text>
+  <text x="10" y="175" visibility="hidden">Hidden <tspan visibility="visible">shown</tspan></text>
+  <text x="110" y="175" display="none">Gone</text>
+  <a href="#x"><text x="110" y="175">Link <a><tspan>inside</tspan></a></text></a>
+  <text x="200" y="175" id="t">tref: <tref xlink:href="#u"/></text>
+  <defs><text id="u">from <tspan>there</tspan></text></defs>
+  <text x="10" y="195">One<tspan x="60">two</tspan><tspan dy="-4">three</tspan><tspan x="150" dy="4" text-anchor="middle">four</tspan></text>
+  <use xlink:href="#u" x="200" y="195" fill="#939"/>
+</svg>

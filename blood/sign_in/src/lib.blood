@@ -1,0 +1,85 @@
+/// `sign_in`: how to sign in to each provider, and who is.
+///
+/// - [[methods_of]] says what the user can do, and [[checked_values]] checks what they typed.
+/// - [[key_masks]] and [[value_masks]] show what is saved without giving it away.
+/// - [[Challenge]], [[Account]] and [[login_outcome]] read what Codex says about a ChatGPT account.
+/// - [[statuses]] is what the settings show for every provider.
+///
+/// Different from Rust on purpose:
+/// - The token of a Claude subscription is refused for every provider, wherever it's typed in. One that Rust saved
+///   makes the provider's status an error. Claude's own way to sign in is Claude Code, so the status of a Claude SDK
+///   that isn't connected says how to do that, and the label of its key no longer offers a token.
+/// - Nobody is signed in with OAuth that Cowork does itself. Rust has that behind hidden variables.
+/// - Any way that Claude Code itself is signed in counts, such as an account of the Claude Console. Rust only counts a
+///   subscription, but runs Claude Code with its own sign-in in both cases.
+/// - A value that is left empty isn't saved. Rust saves it, and then shows it as if there was a secret.
+/// - A saved key is an "API key saved." for Claude SDK and Antigravity too. Rust says "Credentials saved." there.
+/// - Whether somebody is signed in to Codex comes from Codex, not from whether it has an `auth.json`. It can keep a login
+///   elsewhere.
+/// - A key in the environment counts for every provider that [[statuses]] is told about. Rust says "Not connected." for
+///   those whose models don't come from an API, though it uses the key.
+/// - The address of a login must be written out in full. Rust also takes short forms such as `http://127.1`, and an
+///   `@` with no name in front of it.
+namespace sign_in
+
+/// Why something can't be done, for the user. There is nothing secret in it.
+pub struct Refused { pub message: str }
+
+fn refused(message: str) -> Refused { Refused { message: message.clone() } }
+
+/// The ways to sign in to a provider, for the app.
+pub fn methods_of(spec: config_core.ProviderSpec) -> Vec<protocol.AuthMethod> { [for_app(spec.id, m) for m in spec.auth_methods] }
+
+/// For `cowork/provider/authMethods/read`.
+pub fn all_methods(specs: config_core.ProviderSpecs) -> Map<str, Vec<protocol.AuthMethod>> {
+    let out: Map<str, Vec<protocol.AuthMethod>> = Map.new()
+    for spec in specs.all() { out.insert(spec.id.text(), methods_of(spec)) }
+    out
+}
+
+pub fn find_method(spec: config_core.ProviderSpec, id: str) -> Option<protocol.AuthMethod> {
+    for m in spec.auth_methods { if m.id == id.trim() { return .Some(for_app(spec.id, m)) } }
+    .None
+}
+
+priv fn for_app(provider: protocol.ProviderId, m: config_core.AuthMethod) -> protocol.AuthMethod {
+    protocol.AuthMethod {
+        id: m.id.clone(), kind: if m.method_type == "oauth" { .Oauth } else { .Api },
+        label: if provider == .ClaudeSdk && m.id == "api_key" { "Anthropic API key" } else { m.label.clone() },
+        oauth_mode: match m.oauth_mode { .Some("auto") => .Some(.Auto), .Some("code") => .Some(.Code), _ => .None },
+        fields: if m.fields is .Some(fields) { .Some([field_for_app(f) for f in fields]) } else { .None },
+    }
+}
+
+priv fn field_for_app(f: config_core.AuthMethodField) -> protocol.AuthField {
+    protocol.AuthField {
+        id: f.id.clone(), label: f.label.clone(), kind: if f.kind == "password" { .Password } else { .Text }, required: f.required, secret: f.secret,
+        placeholder: f.placeholder.clone(),
+    }
+}
+
+/// Whether the method takes several values and not just a key.
+pub fn has_fields(m: protocol.AuthMethod) -> bool { if m.fields is .Some(fields) { !fields.is_empty() } else { false } }
+
+/// What to save of the `values` for the fields of `method`.
+pub fn checked_values(method: protocol.AuthMethod, values: Map<str, str>) -> Map<str, str> fails { Refused } {
+    let out: Map<str, str> = Map.new()
+    for (raw, value) in values.entries() {
+        let text = value.trim()
+        if text == "" { continue }
+        for f in method.fields ?? [] { if f.id == raw.trim() { out.insert(f.id.clone(), text.clone()) } }
+    }
+    for f in method.fields ?? [] { if f.required == .Some(true) && !out.contains(f.id) { fail refused("${f.label} is required.") } }
+    for value in out.values_view() { check_key(value)? }
+    out
+}
+
+/// What to say to the token of a Claude subscription.
+pub const NO_SUBSCRIPTION_TOKENS: str =
+    "This is the token of a Claude subscription, which Cowork may not use. To use your subscription, run `claude auth login` in a terminal, or `/login` in Claude Code. The provider Claude SDK then runs Claude Code with your sign-in, and needs no key."
+
+/// Fails for a key that Cowork must not keep.
+pub fn check_key(key: str) fails { Refused } { if anthropic_messages.is_subscription_token(key) { fail refused(NO_SUBSCRIPTION_TOKENS) } }
+
+/// OpenCode Go and OpenCode Zen take the same key.
+pub fn share_a_key(a: protocol.ProviderId, b: protocol.ProviderId) -> bool { (a == .OpencodeGo && b == .OpencodeZen) || (a == .OpencodeZen && b == .OpencodeGo) }

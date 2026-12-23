@@ -1,0 +1,92 @@
+/// What Blood does differently from Rust, and what Rust has no function for.
+namespace sign_in
+
+priv const TOKEN: str = "sk-ant-oat01-made-up-0123456789"
+
+priv fn facts_with(services: str) -> Facts fails { config.Error } {
+    Facts {
+        saved: config.parse_connections("{\"version\":1,\"updatedAt\":\"2026-01-01T00:00:00Z\",\"services\":{${services}}}", "c")?,
+        lmstudio: .Reached { url: "http://127.0.0.1:1234", models: 2 }, checked_at: "now",
+    }
+}
+
+priv fn saved_key(id: str, key: str) -> str {
+    "\"${id}\":{\"service\":\"${id}\",\"mode\":\"api_key\",\"methodId\":\"api_key\",\"apiKey\":\"${key}\",\"updatedAt\":\"2026-01-01T00:00:00Z\"}"
+}
+
+test "the token of a Claude subscription is refused everywhere" {
+    let specs = config_core.ProviderSpecs.bundled()?
+    assert (try check_key(TOKEN)).is_err() && (try check_key("sk-ant-api03-x")).is_ok()
+    let .Some(keys) = find_method(specs.of(.Bedrock), " aws_keys ") else { fail NotFound {} }
+    let values: Map<str, str> = Map.new()
+    for name in ["accessKeyId", "secretAccessKey", "region"] { values.insert(name.clone(), "x") }
+    assert checked_values(keys, values)?.len() == 3
+    values.insert("sessionToken", TOKEN.clone())
+    let .Err(e) = try checked_values(keys, values) else { fail NotFound {} }
+    assert e.message == NO_SUBSCRIPTION_TOKENS && !e.message.contains("made-up") && e.message.contains("claude auth login")
+}
+
+test "a token that Rust saved doesn't count as a key" {
+    for id in [protocol.ProviderId.Anthropic, .ClaudeSdk] {
+        let facts = facts_with(saved_key(id.text(), TOKEN))?
+        // Its own sign-in doesn't help as long as the token is there.
+        let _ = facts.logins.own.insert(id)
+        let s = status_of(id, facts)
+        assert !s.authorized && s.mode == .Error && s.message == NO_SUBSCRIPTION_TOKENS
+    }
+}
+
+test "a Claude SDK that isn't connected says how to sign in" {
+    let facts = facts_with("")?
+    let s = status_of(.ClaudeSdk, facts)
+    assert !s.authorized && s.mode == .Missing && s.message.contains("`claude auth login`") && s.message.contains("`/login`")
+    assert status_of(.Openai, facts).message == "Not connected."
+}
+
+test "a saved key goes before the program's own login" {
+    let facts = facts_with(saved_key("claude-sdk", "sk-ant-api03-x"))?
+    let _ = facts.logins.own.insert(.ClaudeSdk)
+    let s = status_of(.ClaudeSdk, facts)
+    assert s.authorized && !s.verified && s.mode == .ApiKey && s.message == "API key saved." && s.method_id == .Some("api_key")
+}
+
+test "who needs no key" {
+    let l = Logins { has_codex_account: true }
+    let _ = l.own.insert(.ClaudeSdk)
+    assert l.connected().len() == 2 && l.connected().contains(.CodexCli) && l.own.len() == 1
+    assert Logins {}.connected().is_empty()
+}
+
+test "LM Studio" {
+    let facts = facts_with("")?
+    let s = status_of(.Lmstudio, facts)
+    assert s.authorized && s.verified && s.mode == .Local && s.message == "LM Studio server reachable at http://127.0.0.1:1234."
+    facts.lmstudio = .Reached { url: "u", models: 0 }
+    assert status_of(.Lmstudio, facts).message == "LM Studio server reachable at u, but no LLMs are available."
+    facts.lmstudio = .Failed { message: "refused" }
+    let failed = status_of(.Lmstudio, facts)
+    assert !failed.authorized && failed.mode == .Error && failed.message == "refused"
+}
+
+test "an empty field isn't shown as a secret" {
+    let entry = "\"bedrock\":{\"service\":\"bedrock\",\"mode\":\"credentials\",\"values\":{\"region\":\"r\",\"sessionToken\":\" \"},\"updatedAt\":\"2026-01-01T00:00:00Z\"}"
+    let facts = facts_with(entry)?
+    facts.bedrock = .Some(BedrockLogin { method_id: "aws_keys", is_verified: true })
+    let s = status_of(.Bedrock, facts)
+    assert s.verified && s.saved_field_masks is .Some(m) && m.len() == 1 && m.contains("region")
+}
+
+test "only whole addresses are opened" {
+    for url in ["http://127.1/", "http://2130706433/", "https://a.example\\@b.example/", "http://localhost\\.b.example/", "-https://a.example/", "https://@a.example/"] { assert !may_open(url) }
+    for url in ["http://127.0.0.1:1455/x?y=a@b", "https://a.example/@me"] { assert may_open(url) }
+}
+
+test "what Claude Code says about its login" {
+    assert is_claude_signed_in("{\"loggedIn\": true, \"authMethod\": \"console\"}\n")
+    for text in ["", "x", "null", "{}", "{\"loggedIn\":false}", "{\"loggedIn\":\"true\"}", "[true]"] { assert !is_claude_signed_in(text) }
+}
+
+test "OpenCode's two services share a key" {
+    assert share_a_key(.OpencodeGo, .OpencodeZen) && share_a_key(.OpencodeZen, .OpencodeGo)
+    assert !share_a_key(.OpencodeGo, .OpencodeGo) && !share_a_key(.Openai, .OpencodeGo)
+}

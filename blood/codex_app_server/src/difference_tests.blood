@@ -57,3 +57,13 @@ test "tools in a template that doesn't end count" {
     assert tools_in_script(r"`${tools.find()") == ["find"]
     assert tools_in_script("`tools.find()").is_empty()
 }
+
+test "each server in Codex's own settings is turned off by its name" {
+    let plan = Plan.of(asking(.None), SETUP)
+    plan.config = loose.object([("a", loose.flag(true)), ("mcp_servers", loose.object([]))])
+    let answer = std.json.Value.parse("{\"config\":{\"mcp_servers\":{\"x\":{\"command\":\"c\"},\"y.z\":{\"url\":\"u\"}}}}")?
+    assert plan.without_servers(answer).config.encode() == "{\"a\":true,\"mcp_servers\":{\"x\":{\"enabled\":false},\"y.z\":{\"enabled\":false}}}"
+    for none in ["{}", "{\"config\":{\"mcp_servers\":null}}", "[]"] {
+        assert plan.without_servers(std.json.Value.parse(none)?).config.encode() == "{\"a\":true,\"mcp_servers\":{}}"
+    }
+}

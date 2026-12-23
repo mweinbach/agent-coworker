@@ -23,6 +23,19 @@
 /// - What is different for Antigravity is in `antigravity_acp`, for Claude Code in `claude_sdk`, and for Codex in
 ///   `codex_app_server`. If a step with one of them fails before anyone has seen anything, it's tried again like the
 ///   others. If it's stopped, the program is told, and gets a moment to save its session.
+/// - A Codex that the user signed in to themselves runs without their MCP servers, their hooks, their plugins and their
+///   program for notifications. Rust tries to turn off the servers too, but Codex merges the empty list with theirs.
+///
+/// Signing in has its rules in `sign_in`, and the rest here: [[read_logins]] asks who is signed in with the programs, [[CodexLogin]] and
+/// [[log_out_codex]] are for ChatGPT, [[save_api_key]] and its neighbours for keys, [[disconnect]] for all of it, and [[provider_statuses]] says
+/// what came of it. Different from Rust on purpose:
+/// - `account/read`, `claude auth status` and `agy models` are asked for at the same time, and each may take 8 seconds. One that takes longer
+///   is asked again the next time. Rust remembers Claude Code and Antigravity as a no then.
+/// - Whose home folder it is doesn't matter for that. Rust compares it with the one that Cowork's folder is in.
+/// - Codex signs out with `account/logout` only. Rust then tries `auth/revoke`, which Codex doesn't know. If somebody is still signed in
+///   afterwards, the user hears of it. Rust says that all is well.
+/// - A program that opens the browser may go on running. Rust ends it after ten seconds, and the sign-in fails.
+/// - A provider whose settings can't all be cleaned up is still disconnected, and [[Disconnected]] says what is left.
 namespace providers
 
 /// Asks `spec`'s model for one answer. Its events go to `inference.StreamOutput` as they come in.

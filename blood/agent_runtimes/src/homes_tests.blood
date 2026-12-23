@@ -20,6 +20,10 @@ test "each program gets a home and a login of its own" {
         assert claude.get("DISABLE_AUTOUPDATER") == .Some("1") && claude.get("PATH") == .Some("/bin") && claude.get("CODEX_HOME") == .Some("/me/.codex")
         let codex = codex_env(home, ours, "/work")?
         assert codex.get("CODEX_HOME") == .Some(codex_home(home)) && codex.get("ANTHROPIC_API_KEY").is_none()
+        let own = own_codex_env(ours, "/work")?
+        assert own.get("CODEX_HOME") == .Some("/me/.codex") && own.get("ANTHROPIC_API_KEY").is_none()
+        assert own_codex_env(std.sys.EnvMap.from([("CODEX_SQLITE_HOME", "/x")])?, "/work")?.len() == 0
+        for dir in ["codex", "/work/.codex"] { assert (try own_codex_env(std.sys.EnvMap.from([("CODEX_HOME", dir.clone())])?, "/work")).is_err() }
         let agy = antigravity_env(home, ours, .Some(login()), "/work")?
         assert agy.get("GEMINI_API_KEY") == .Some("placeholder") && agy.get("GOOGLE_GEMINI_BASE_URL") == .Some("http://127.0.0.1:9")
         assert agy.get("AGY_ADC_AUTH").is_none() && agy.get("AGY_X").is_none() && agy.get("GOOGLE_API_KEY").is_none()

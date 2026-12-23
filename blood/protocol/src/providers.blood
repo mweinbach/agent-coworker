@@ -1,7 +1,7 @@
 /// Model providers: catalog, sign-in, status and models.
 namespace protocol
 
-@derive(Copy, Eq, wire.Json)
+@derive(Copy, Eq, Hash, wire.Json)
 @wire.Json(case: "kebab")
 pub enum ProviderId {
     Google,

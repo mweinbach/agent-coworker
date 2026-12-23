@@ -1,13 +1,27 @@
 /// Codex's app server as a program, and the one that waits for the next turn of a session.
 namespace providers
 
+/// Whose folder Codex works in. Its settings, its login and its threads are in there.
+@derive(Copy, Eq)
+pub enum CodexProfile {
+    /// Cowork's, in `~/.cowork`. Signing in and out with Cowork only ever changes this one.
+    Cowork,
+    /// The user's own, usually `~/.codex`. Only turns use it, if the user has signed in with Codex itself.
+    Own,
+}
+
+/// Keeps the user's own hooks, plugins and program for notifications out of our turns. Their MCP servers have to be turned
+/// off by name, see [[codex_app_server.Plan.without_servers]].
+priv const OWN_SETTINGS_OFF: [str; 6] = ["-c", "features.hooks=false", "-c", "features.plugins=false", "-c", "notify=[]"]
+
 /// What it takes to start Codex. [[Programs.ready]] makes one.
 pub struct Codex {
     /// What starts the app server, with all its arguments.
     pub command: str,
     pub args: Vec<str>,
-    /// `~/.cowork`. Codex keeps its settings, its login and its threads in there.
+    /// `~/.cowork`.
     pub home: str,
+    pub profile: CodexProfile = .Cowork,
     /// Our environment. Codex gets it without other providers' keys.
     pub env: std.sys.EnvMap,
     /// Cowork's version.
@@ -18,7 +32,22 @@ pub struct Codex {
 
 priv fn Codex.launch(c: Codex) -> agent_program.Launch needs { std.sys.Fs } fails { inference.CallError } {
     let cwd = c.setup.cwd
-    agent_program.Launch { name: "Codex", command: c.command.clone(), args: c.args.clone(), cwd: cwd.clone(), env: agent_runtimes.codex_env(c.home, c.env, cwd)? }
+    let args = c.args.clone()
+    let env = match c.profile {
+        .Cowork => agent_runtimes.codex_env(c.home, c.env, cwd)?
+        .Own => {
+            for a in OWN_SETTINGS_OFF { args.push(a.clone()) }
+            agent_runtimes.own_codex_env(c.env, cwd)?
+        }
+    }
+    agent_program.Launch { name: "Codex", command: c.command.clone(), args, cwd: cwd.clone(), env }
+}
+
+/// The same program with Cowork's folder.
+fn Codex.for_cowork(c: Codex) -> Codex {
+    let out = c.clone()
+    out.profile = .Cowork
+    out
 }
 
 /// An app server that runs.
@@ -30,9 +59,14 @@ pub linear struct CodexServer {
 
 /// Starts one and greets it.
 fn CodexServer.start(codex: Codex) -> CodexServer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    CodexServer.start_within(codex, agent_program.CALL_MS)?
+}
+
+/// `ms` is how long it may take to greet us back.
+fn CodexServer.start_within(codex: Codex, ms: u64) -> CodexServer needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
     let peer = agent_program.Peer.start(codex.launch()?, false)?
     let greeted = try {
-        let _ = peer.call("initialize", codex_app_server.hello(codex.version), agent_program.CALL_MS)?
+        let _ = peer.call("initialize", codex_app_server.hello(codex.version), ms)?
         peer.tell("initialized", loose.object([]))?
     }
     match greeted {

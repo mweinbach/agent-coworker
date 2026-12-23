@@ -1,0 +1,116 @@
+/// Rust wrote the cases, see `crates/cowork-providers/src/native_login/blood_interop_tests.rs`.
+namespace sign_in
+
+priv fn specs() -> config_core.ProviderSpecs fails { wire.Invalid, std.json.Bad } { config_core.ProviderSpecs.bundled()? }
+
+priv fn same(what: str, blood: std.json.Value, rust: std.json.Value) {
+    assert interop.difference(what, blood, rust) == .None
+}
+
+priv fn texts_of(v: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let all = config_core.object_of(v) ?? Map.new()
+    for (name, value) in all.entries() { out.insert(name.clone(), value.as_str() ?? "") }
+    out
+}
+
+test "the ways to sign in are Rust's" {
+    provide { std.sys.Host } {
+        for case in interop.cases("sign_in", "methods")? {
+            let .Some(id) = protocol.ProviderId.parse(interop.str_in(case, "provider")) else { fail NotFound {} }
+            let rust = interop.get(case, "methods")
+            // The one label that offers what Cowork may not take.
+            if id == .ClaudeSdk { rust = std.json.Value.parse(rust.encode().replace(" or Claude OAuth token", ""))? }
+            same(id.text(), loose.list([interop.json_of<protocol.AuthMethod>(m) for m in methods_of(specs()?.of(id))]), rust)
+        }
+    }
+}
+
+test "masks are Rust's" {
+    provide { std.sys.Host } {
+        for case in interop.cases("sign_in", "masks")? { assert mask(interop.str_in(case, "secret")) == interop.str_in(case, "mask") }
+    }
+}
+
+test "what is saved of the fields is Rust's" {
+    provide { std.sys.Host } {
+        for case in interop.cases("sign_in", "values")? {
+            let .Some(method) = find_method(specs()?.of(.Bedrock), interop.str_in(case, "method")) else { fail NotFound {} }
+            let made = interop.get(case, "made")
+            match (try checked_values(method, texts_of(interop.get(case, "values")))) {
+                .Ok(saved) => {
+                    // Blood leaves out what is empty.
+                    let kept = texts_of(interop.get(made, "saved"))
+                    assert interop.get(made, "error").is_null() && saved.len() <= kept.len()
+                    for (name, value) in kept.entries() { assert (saved.get_cloned(name) ?? "") == value }
+                }
+                .Err(e) => assert e.message == interop.str_in(made, "error")
+            }
+        }
+    }
+}
+
+test "the page to sign in with ChatGPT is Rust's" {
+    provide { std.sys.Host } {
+        for case in interop.cases("sign_in", "challenges")? {
+            let answer = interop.get(case, "answer")
+            let made = match (try Challenge.read(answer)) {
+                .Ok(c) => loose.object([("id", loose.text(c.id)), ("url", loose.text(c.url))])
+                .Err(e) => loose.object([("error", loose.text(e.message))])
+            }
+            same(answer.encode(), made, interop.get(case, "made"))
+        }
+    }
+}
+
+test "how a login with ChatGPT ends is Rust's" {
+    provide { std.sys.Host } {
+        for case in interop.cases("sign_in", "completions")? {
+            let made = interop.get(case, "made")
+            let ended: Option<Result<(), Refused>> = .None
+            for n in loose.items_of(interop.get(case, "notices")) {
+                if ended is .None { ended = login_outcome(interop.str_in(n, "method"), interop.get(n, "params"), "l") }
+            }
+            let .Some(how) = ended else { fail NotFound {} }
+            match how {
+                .Err(e) => assert e.message == interop.str_in(made, "error")
+                .Ok(_) => match Account.read(interop.get(case, "account")) {
+                    .Some(a) => assert interop.get(made, "error").is_null() && (a.email ?? "") == interop.str_in(made, "email") && (a.plan ?? "") == interop.str_in(made, "plan")
+                    .None => assert interop.str_in(made, "error").contains("account/read reported unauthenticated")
+                }
+            }
+        }
+    }
+}
+
+test "the statuses are Rust's" {
+    provide { std.sys.Host } {
+        for case in interop.cases("sign_in", "statuses")? {
+            let env = interop.get(case, "env")
+            let rust = loose.items_of(interop.get(case, "statuses"))
+            let facts = Facts {
+                saved: config.parse_connections(interop.get(case, "store").encode(), "connections.json")?, lmstudio: .Failed { message: "no" }, checked_at: "now",
+                wants_google_cloud: !interop.get(env, "COWORK_ANTIGRAVITY_ADC").is_null(),
+            }
+            if interop.str_in(env, "GEMINI_API_KEY") != "" { for id in [protocol.ProviderId.Google, .AntigravityAcp] { let _ = facts.env_keys.insert(id) } }
+            if interop.get(case, "own").as_bool() == .Some(true) {
+                for id in [protocol.ProviderId.CodexCli, .ClaudeSdk, .AntigravityAcp] {
+                    if id == .AntigravityAcp && (facts.wants_google_cloud || facts.env_keys.contains(id)) { continue }
+                    let _ = facts.logins.own.insert(id)
+                }
+            }
+            facts.logins.has_codex_account = interop.get(case, "codexAccount").as_bool() == .Some(true)
+            // Which credentials there are for Bedrock is up to `aws_auth`, which has its own tests.
+            for s in rust { if interop.str_in(s, "provider") == "bedrock" { facts.bedrock = .Some(BedrockLogin { method_id: interop.str_in(s, "methodId") }) } }
+            let blood: Vec<std.json.Value> = []
+            for s in statuses(specs()?, facts) {
+                if s.provider == .Lmstudio || s.mode == .Missing { continue }
+                assert s.checked_at == "now"
+                let all = config_core.object_of(interop.json_of<protocol.ProviderStatus>(s)) ?? Map.new()
+                let _ = all.shift_remove("checkedAt")
+                blood.push(config_core.object_value(all))
+            }
+            same(case.encode(), loose.list(blood), loose.list(rust))
+        }
+    }
+}

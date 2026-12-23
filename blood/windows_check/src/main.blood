@@ -144,8 +144,39 @@ priv fn check_providers(specs: config_core.ProviderSpecs) needs { std.sys.Host, 
         let e = inference.Endpoint.of(specs.of(.Openai), .None, "m")
         known.learn_check(e, providers.check_endpoint(e, .None, model_http.ProxySettings.none()))
         let _ = providers.refresh_models_dev(config.CoworkPaths.of_home("/nowhere"), env, specs, catalog, model_http.ProxySettings.none())
+        check_sign_in(specs, codex, env)
         let _ = providers.probe_google(specs.of(.Google), "m", "k", .None, model_http.ProxySettings.none(), 1_000)
     }
+}
+
+priv fn check_sign_in(specs: config_core.ProviderSpecs, codex: providers.Codex, env: std.sys.EnvMap)
+    needs { std.sys.Host, model_http.Tls, model_http.Connections, std.tasks.Tasks } {
+    let setup = agent_runtimes.Setup.of_host("/nowhere", env) catch { inference.CallError { .. } => return }
+    let search = providers.LoginSearch { setup, env: env.clone(), roots: [], version: "1" }
+    let saved = config.ConnectionStore.empty()
+    let known = providers.KnownLogins.none()
+    let _ = providers.read_logins(search, specs, saved, mut agent_runtimes.KnownVersions.none(), mut known, 0)
+    let aws = providers.AwsLogin {}
+    aws.use_saved(saved)
+    let bedrock = providers.find_bedrock_login(model_http.ProxySettings.none(), mut aws)
+    let _ = providers.provider_statuses(specs, saved, env, known.recent(), bedrock, .Failed { message: "no" })
+    if (try providers.CodexLogin.start(codex)) is .Ok(login) {
+        let _ = login.event("s")
+        reached(try login.finish_in_browser(env, "s"))
+    }
+    if (try providers.CodexLogin.start(codex)) is .Ok(login) { login.close() }
+    check_saving(specs) ?? ()
+    let _ = sign_in.all_methods(specs)
+}
+
+priv fn check_saving(specs: config_core.ProviderSpecs) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { config.Error, std.sys.IoError } {
+    let paths = config.CoworkPaths.of_home("/nowhere")
+    let key = protocol.ProviderAuthSetApiKeyParams { cwd: .None, provider: .Openai, method_id: "api_key", api_key: "k" }
+    let _ = providers.save_api_key(paths, specs, key, "s")?
+    let fields = protocol.ProviderAuthSetConfigParams { cwd: .None, provider: .Bedrock, method_id: "aws_keys", values: Map.new() }
+    let _ = providers.save_credentials(paths, specs, fields, "s")?
+    let _ = providers.copy_api_key(paths, .OpencodeZen, .OpencodeGo, "s")?
+    let _ = providers.disconnect(paths, specs, .CodexCli, [], .None, "s")?
 }
 
 priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.Tasks } {
@@ -156,7 +187,7 @@ priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.App
         reached(try agent_runtimes.ready_codex(setup, env, [], mut known))
         reached(try agent_runtimes.ready_claude(setup, env, [], mut known))
         reached(try agent_runtimes.ready_antigravity(setup, env, [], mut known))
-        reached(try providers.Programs.ready(.AntigravityAcp, setup, env, [], mut known, "1", "/"))
+        reached(try providers.Programs.ready(.AntigravityAcp, setup, env, [], mut known, "1", "/", Set.new()))
         reached(try agent_runtimes.update_claude(setup, env, [], mut known, true))
         reached(try agent_runtimes.update_antigravity(setup, env, [], mut known, true))
         reached(try agent_runtimes.refresh_antigravity(setup, env))
@@ -165,6 +196,7 @@ priv fn check_agent_runtimes() needs { std.sys.Host, std.os.Libc, model_http.App
     let _ = agent_runtimes.claude_status(setup, env, [], mut known)
     let _ = agent_runtimes.antigravity_status(setup, env, [], mut known)
     reached(try agent_runtimes.codex_env("/nowhere", env, "/"))
+    reached(try agent_runtimes.own_codex_env(env, "/"))
     reached(try agent_runtimes.claude_env("/nowhere", env, agent_runtimes.ClaudeOptions {}, "/"))
     reached(try agent_runtimes.antigravity_env("/nowhere", env, .None, "/"))
     reached(try agent_runtimes.prepare_gemini_dir("/nowhere", false))

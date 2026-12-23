@@ -1,0 +1,211 @@
+/// Asks Codex, Claude Code and Antigravity whether the user has signed in with them. Nothing here reads a token: only the
+/// programs do, and we hear yes or no.
+namespace providers
+
+/// What it takes to find the programs and to ask them.
+pub struct LoginSearch {
+    pub setup: agent_runtimes.Setup,
+    pub env: std.sys.EnvMap,
+    /// The workspaces. No program from in there is asked.
+    pub roots: Vec<str>,
+    /// Cowork's own.
+    pub version: str,
+}
+
+/// What the programs said. The caller keeps it for as long as Cowork runs, behind a lock, so that requests that come
+/// together share an answer. A yes counts for a minute and a no for ten seconds. A program that took too long is asked again the
+/// next time.
+pub struct KnownLogins { priv of: Map<str, KnownLogin> }
+
+@derive(Copy)
+priv struct KnownLogin {
+    whose: LoginOwner,
+    is_yes: bool,
+    /// When we asked, on `Clock.now`.
+    at: u64,
+}
+
+pub fn KnownLogins.none() -> KnownLogins { KnownLogins { of: Map.new() } }
+
+priv const YES_COUNTS_NS: u64 = 60_000_000_000
+priv const NO_COUNTS_NS: u64 = 10_000_000_000
+
+priv fn KnownLogin.counts(k: KnownLogin, now: u64) -> bool { now - k.at < (if k.is_yes { YES_COUNTS_NS } else { NO_COUNTS_NS }) }
+
+/// Who is signed in as far as we know without asking anybody, for when there is no time for it.
+pub fn KnownLogins.recent(known: KnownLogins) -> sign_in.Logins needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let out = sign_in.Logins {}
+    for k in known.of.values_view() { if k.is_yes && k.counts(now) { add_login(mut out, k.whose) } }
+    without_shadowed(mut out)
+    out
+}
+
+@derive(Copy, Eq)
+priv enum LoginOwner { CoworkCodex, OwnCodex, Claude, Antigravity }
+
+priv fn add_login(mut l: sign_in.Logins, whose: LoginOwner) {
+    match whose {
+        .CoworkCodex => l.has_codex_account = true
+        .OwnCodex => { let _ = l.own.insert(.CodexCli) }
+        .Claude => { let _ = l.own.insert(.ClaudeSdk) }
+        .Antigravity => { let _ = l.own.insert(.AntigravityAcp) }
+    }
+}
+
+/// An account that the user signed in through Cowork goes before their own login.
+priv fn without_shadowed(mut l: sign_in.Logins) { if l.has_codex_account { let _ = l.own.remove(.CodexCli) } }
+
+/// How long a program may take. They can be slow the first time.
+priv const LOGIN_CHECK_MS: u64 = 8_000
+
+/// The most that we read of what a program prints.
+priv const MOST_SAID: u64 = 1024 * 1024
+
+/// One program with the folder it looks for a login in.
+priv struct LoginQuestion { whose: LoginOwner, key: str, program: LoginProgram }
+
+priv enum LoginProgram { AppServer { codex: Codex }, Command { command: std.sys.Command } }
+
+/// Who is signed in, for the status of the providers, the catalog and [[Programs.ready]]. It starts the programs that are
+/// installed, all at once, and never downloads one.
+///
+/// A provider with a key isn't asked about, because the key goes first. An answer from before `since` doesn't count, so
+/// give `Clock.now` from when the user asked to look again, and 0 otherwise.
+pub fn read_logins(
+    search: LoginSearch, specs: config_core.ProviderSpecs, saved: config.ConnectionStore, mut programs: agent_runtimes.KnownVersions, mut known: KnownLogins, since: u64,
+) -> sign_in.Logins needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let out = sign_in.Logins {}
+    let open: Vec<LoginQuestion> = []
+    let now = std.sys.Clock.now()
+    for q in questions_for(search, specs, saved, mut programs) {
+        if known.of.get_view(q.key) is .Some(k) {
+            if k.at >= since && k.counts(now) {
+                if k.is_yes { add_login(mut out, q.whose) }
+                continue
+            }
+        }
+        open.push(q.clone())
+    }
+    let answers = std.tasks.for_n_bounded(open.len(), 4) { i => open[i].answer() }
+    for i in 0..open.len() {
+        let .Some(is_yes) = answers[i] else { continue }
+        known.of.insert(open[i].key.clone(), KnownLogin { whose: open[i].whose, is_yes, at: now })
+        if is_yes { add_login(mut out, open[i].whose) }
+    }
+    without_shadowed(mut out)
+    out
+}
+
+/// None if it wasn't done in time.
+priv fn LoginQuestion.answer(q: LoginQuestion) -> Option<bool> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    match q.program {
+        .AppServer { codex } => match (try account_within(codex, LOGIN_CHECK_MS)) {
+            // Only a ChatGPT account of the user's own counts. Theirs could be a key too, which would be billed.
+            .Ok(account) => .Some(if account is .Some(a) { q.whose == .CoworkCodex || a.kind == "chatgpt" } else { false })
+            .Err(e) => if e.kind is .TimedOut | .Aborted || inference.is_cancelled() { .None } else { .Some(false) }
+        }
+        .Command { command } => {
+            let printed = printed_in_time(command) ?? { return .None }
+            let .Some(said) = printed else { return .Some(false) }
+            .Some(if q.whose == .Claude { sign_in.is_claude_signed_in(said) } else { said.trim() != "" })
+        }
+    }
+}
+
+/// It wasn't done in time, or we no longer want to know.
+@derive(Copy)
+priv struct NotDone {}
+
+/// What a program prints, or None if it fails or prints far too much.
+priv fn printed_in_time(command: std.sys.Command) -> Option<str> needs { std.sys.Process } fails { NotDone } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => return .None }
+    let said = std.bytes.Bytes.new()
+    loop {
+        // The command's own limit counts for all of it together.
+        match (try child.read_stdout_within(mut said, command.timeout_ns)) {
+            .Ok(0) => break
+            .Ok(_) => if said.len() > MOST_SAID {
+                child.abort()
+                return .None
+            }
+            .Err(e) => {
+                child.abort()
+                if e.kind is .TimedOut || e.kind.is_interrupted() { fail NotDone {} }
+                return .None
+            }
+        }
+    }
+    let exit = child.wait() catch { e => if e.kind is .TimedOut || e.kind.is_interrupted() { fail NotDone {} } else { return .None } }
+    if exit is .Code { code: 0 } { .Some(std.text.from_utf8_lossy(said)) } else { .None }
+}
+
+priv fn account_within(codex: Codex, ms: u64) -> Option<sign_in.Account> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let server = CodexServer.start_within(codex, ms)?
+    defer server.close()
+    read_account(mut server, false, ms)?
+}
+
+/// `refresh` makes Codex renew its login first.
+fn read_account(mut server: CodexServer, refresh: bool, ms: u64) -> Option<sign_in.Account> needs { std.sys.Clock } fails { inference.CallError } {
+    sign_in.Account.read(server.peer.call("account/read", loose.object([("refreshToken", loose.flag(refresh))]), ms)?)
+}
+
+priv fn questions_for(search: LoginSearch, specs: config_core.ProviderSpecs, saved: config.ConnectionStore, mut programs: agent_runtimes.KnownVersions) -> Vec<LoginQuestion>
+    needs { std.sys.Fs, std.sys.Process } {
+    let LoginSearch { setup, env, roots, version } = search.clone()
+    let out: Vec<LoginQuestion> = []
+    let codex_status = agent_runtimes.codex_status(setup, env, roots, mut programs)
+    if codex_status.command is .Some(command) {
+        let codex = Codex {
+            command: command.clone(), args: codex_status.args ?? [], home: setup.home.clone(), env: env.clone(), version, setup: codex_app_server.Setup { cwd: setup.home.clone() },
+        }
+        // Without that folder nobody has signed in through Cowork, and we don't create it to find out.
+        if is_there(agent_runtimes.codex_home(setup.home)) { add_question(mut out, .CoworkCodex, codex) }
+        codex.profile = .Own
+        if is_outside_all(env, "CODEX_HOME", roots) { add_question(mut out, .OwnCodex, codex) }
+    }
+    if needs_login(.ClaudeSdk, specs, saved, env) {
+        let status = agent_runtimes.claude_status(setup, env, roots, mut programs)
+        // Without the settings of anybody, or one of them could have a command that runs to get a key.
+        let args = ["--setting-sources", "", "auth", "status"]
+        let child = try agent_runtimes.claude_env(setup.home, env, agent_runtimes.ClaudeOptions {}, setup.home)
+        if child is .Ok(own) && is_outside_all(env, "CLAUDE_CONFIG_DIR", roots) { add_command(mut out, .Claude, status, args, own, setup.home) }
+    }
+    if needs_login(.AntigravityAcp, specs, saved, env) && !agent_releases.wants_google_cloud(env) {
+        let status = agent_runtimes.antigravity_status(setup, env, roots, mut programs)
+        // It lists its models only for somebody who has signed in.
+        if (try agent_runtimes.antigravity_env(setup.home, env, .None, setup.home)) is .Ok(own) { add_command(mut out, .Antigravity, status, ["models"], own, setup.home) }
+    }
+    out
+}
+
+priv fn needs_login(id: protocol.ProviderId, specs: config_core.ProviderSpecs, saved: config.ConnectionStore, env: std.sys.EnvMap) -> bool {
+    Access.of(specs.of(id), saved, Map.new(), env, false).api_key is .None
+}
+
+/// A profile in a workspace would be somebody else's login. A turn there fails for the same reason.
+priv fn is_outside_all(env: std.sys.EnvMap, name: str, roots: [str]) -> bool needs { std.sys.Fs } {
+    let dir = config_core.non_empty(env.get(name) ?? "") ?? { return true }
+    for root in roots { if config.is_inside(root, dir) || config.is_inside(root, config.canonicalize_physical(dir)) { return false } }
+    true
+}
+
+priv fn add_question(mut out: Vec<LoginQuestion>, whose: LoginOwner, codex: Codex) needs { std.sys.Fs } {
+    // It fails for a `CODEX_HOME` that isn't an absolute path.
+    let key = codex.key(loose.text("login")) catch { inference.CallError { .. } => return }
+    out.push(LoginQuestion { whose, key, program: .AppServer { codex: codex.clone() } })
+}
+
+priv fn add_command(mut out: Vec<LoginQuestion>, whose: LoginOwner, status: protocol.CodexStatus, args: [str], env: std.sys.EnvMap, cwd: str) {
+    let .Some(program) = status.command else { return }
+    let all = status.args.clone() ?? []
+    for a in args { all.push(a.clone()) }
+    let entries = ["${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}" for e in env.entries_bytes()]
+    let key = loose.list([loose.text(s) for s in [program.clone(), std.text.join(all, "\n"), std.text.join(entries, "\n")]]).encode()
+    let command = std.sys.Command {
+        program: program.clone(), args: all, cwd: cwd.clone(), env: .Some(entries), stdout: .Capture, stderr: .Null, timeout_ns: LOGIN_CHECK_MS * 1_000_000,
+    }
+    out.push(LoginQuestion { whose, key, program: .Command { command } })
+}

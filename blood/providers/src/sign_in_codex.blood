@@ -1,0 +1,122 @@
+/// Signing in with ChatGPT and out again. Codex does it, always in Cowork's own folder, so the user's own Codex stays as it
+/// is. Codex reads its login only when it starts: after each of these, end the servers that wait for a turn with
+/// [[CodexServers.end_idle]], for every session. Then ask [[read_logins]] again, with `since` from now.
+namespace providers
+
+/// A login that has begun. The user has to open its page, and Codex waits for them until this is finished or closed. Two at
+/// once would want the same port, so close one before the next begins.
+pub linear struct CodexLogin {
+    priv server: CodexServer,
+    priv challenge: sign_in.Challenge,
+}
+
+/// How long the user has.
+pub const LOGIN_WAIT_MS: u64 = 300_000
+
+/// Asks Codex to sign somebody in.
+pub fn CodexLogin.start(codex: Codex) -> CodexLogin needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let server = CodexServer.start(codex.for_cowork())?
+    let begun = try begin_login(mut server)
+    match begun {
+        .Ok(challenge) => CodexLogin { server, challenge }
+        .Err(e) => {
+            server.close()
+            fail e
+        }
+    }
+}
+
+priv fn begin_login(mut server: CodexServer) -> sign_in.Challenge needs { std.sys.Clock } fails { inference.CallError } {
+    let answer = server.call("account/login/start", loose.object([("type", loose.text("chatgpt"))]))?
+    sign_in.Challenge.read(answer) catch { e => fail inference.CallError { message: e.message.clone() } }
+}
+
+/// The page to sign in. It has been checked, see [[sign_in.may_open]].
+pub fn CodexLogin.url(l: CodexLogin) -> str { l.challenge.url.clone() }
+
+/// For `cowork/provider/auth/authorize`.
+pub fn CodexLogin.event(l: CodexLogin, session_id: str) -> protocol.ProviderAuthorizeEvent {
+    .ProviderAuthChallenge {
+        session_id: .Some(session_id.clone()), provider: .CodexCli, method_id: "oauth_cli", challenge: protocol.ProviderAuthChallenge {
+            method: .Auto, url: .Some(l.url()), command: .None,
+            instructions: "Continue to browser-based ChatGPT sign-in. Codex app-server owns the official login and local credential storage.",
+        },
+    }
+}
+
+/// Gives up. Codex stops waiting for the user.
+pub fn CodexLogin.close(move l: CodexLogin) needs { std.sys.Clock, std.sys.Process } {
+    let CodexLogin { server, .. } = move l
+    server.close()
+}
+
+/// Waits until the user is done, for at most `ms`. If the scope is cancelled, Codex stops waiting too.
+pub fn CodexLogin.finish(move l: CodexLogin, ms: u64) -> sign_in.Account needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { inference.CallError } {
+    let CodexLogin { server, challenge } = move l
+    let outcome = try wait_for_login(mut server, challenge.id, ms)
+    server.close()
+    outcome?
+}
+
+priv fn wait_for_login(mut server: CodexServer, id: str, ms: u64) -> sign_in.Account needs { std.sys.Clock, std.tasks.Tasks } fails { inference.CallError } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    let outbox = agent_program.Outbox.new(false)
+    defer outbox.close()
+    loop {
+        if inference.is_cancelled() { fail inference.CallError.aborted() }
+        if std.sys.Clock.now() >= until { fail inference.CallError.timed_out("Timed out waiting for Codex login completion.") }
+        // What came since the login began is kept for this.
+        let .Some(.Notice { method, params }) = server.peer.next(outbox)? else { continue }
+        match sign_in.login_outcome(method, params, id) {
+            .None => {}
+            .Some(.Err(e)) => fail inference.CallError { message: e.message.clone() }
+            .Some(.Ok(_)) => break
+        }
+    }
+    read_account(mut server, true, agent_program.CALL_MS)? ?? {
+        fail inference.CallError { message: "Codex app-server login completed, but account/read reported unauthenticated." }
+    }
+}
+
+/// Opens the page in the user's browser and waits until they are done, for `cowork/provider/auth/callback`. `env` is our
+/// environment.
+pub fn CodexLogin.finish_in_browser(move l: CodexLogin, env: std.sys.EnvMap, session_id: str) -> protocol.ProviderAuthResultEvent
+    needs { std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { inference.CallError } {
+    if (try open_in_browser(l.url(), env)) is .Err(e) {
+        l.close()
+        return auth_result(session_id, .CodexCli, "oauth_cli", .Err(e.message))
+    }
+    match (try l.finish(LOGIN_WAIT_MS)) {
+        .Ok(account) => {
+            let of = if account.email is .Some(email) { " for ${email}" } else { "" }
+            auth_result(session_id, .CodexCli, "oauth_cli", .Ok((.Some(.Oauth), "Codex app-server ChatGPT sign-in completed${of}.")))
+        }
+        .Err(e) => {
+            if e.kind is .Aborted { fail e }
+            auth_result(session_id, .CodexCli, "oauth_cli", .Err(e.message))
+        }
+    }
+}
+
+/// Signs out the account that Cowork signed in, if there is one. `codex` is None if it isn't installed. Then the login can only
+/// be removed, and OpenAI doesn't hear of it.
+pub fn log_out_codex(home: str, codex: Option<Codex>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let dir = agent_runtimes.codex_home(home)
+    if !is_there(dir) { return }
+    let asked: Result<(), inference.CallError> = if codex is .Some(c) { try ask_to_log_out(c, home) } else { .Ok(()) }
+    let file = config.join(dir, "auth.json")
+    let was_there = is_there(file)
+    let is_gone = !was_there || config.removed(file)
+    if !is_gone { fail inference.CallError { message: "Codex is still signed in, because ${file} can't be removed." } }
+    // Codex may keep its login elsewhere, which only it can remove.
+    if asked is .Err(e) && !was_there { fail inference.CallError { message: "Codex didn't sign out: ${e.message}", kind: e.kind } }
+}
+
+priv fn ask_to_log_out(codex: Codex, home: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
+    let ours = codex.for_cowork()
+    // Whatever the caller gave, it must be the folder that we look into afterwards.
+    ours.home = home.clone()
+    let server = CodexServer.start(ours)?
+    defer server.close()
+    let _ = server.call("account/logout", loose.object([]))?
+}

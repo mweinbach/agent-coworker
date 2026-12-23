@@ -88,7 +88,7 @@ priv fn message(id: str, role: inference.Role, content: inference.ContentBlock) 
 priv fn programs_for(id: protocol.ProviderId, env: std.sys.EnvMap) -> providers.Programs
     needs { std.sys.Host, std.tasks.Tasks, model_http.Tls, model_http.Connections } fails { inference.CallError } {
     let .Some(home) = env.get("COWORK_LIVE_HOME") else { return providers.Programs {} }
-    providers.Programs.ready(id, agent_runtimes.Setup.of_host(home, env)?, env, [home.clone()], mut agent_runtimes.KnownVersions.none(), "live", home)?
+    providers.Programs.ready(id, agent_runtimes.Setup.of_host(home, env)?, env, [home.clone()], mut agent_runtimes.KnownVersions.none(), "live", home, Set.new())?
 }
 
 /// For the providers that run our tools themselves. The program may do nothing else.

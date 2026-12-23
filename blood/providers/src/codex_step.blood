@@ -75,7 +75,11 @@ priv fn open_thread(codex: Codex, plan: codex_app_server.Plan, kept: Option<code
         CodexServers.end_idle()
     }
     let server = CodexServer.start(codex)?
-    let thread = try find_thread(mut server.peer, plan, kept)
+    let thread = try {
+        // The user set up their own MCP servers for Codex and not for Cowork.
+        let ours = if codex.profile == .Own || plan.bars_servers() { plan.without_servers(server.call("config/read", codex_app_server.settings_for(codex.setup.cwd))?) } else { plan.clone() }
+        find_thread(mut server.peer, ours, kept)?
+    }
     match thread {
         .Ok(t) => (server, t)
         .Err(e) => {

@@ -1,0 +1,60 @@
+/// Opens a page in the user's browser.
+namespace providers
+
+/// What the program that opens it gets of our environment. The rest has keys in it.
+priv const FOR_BROWSER: [str; 25] = [
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "LANG", "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS", "BROWSER", "XAUTHORITY", "SYSTEMROOT", "WINDIR", "LOCALAPPDATA", "APPDATA", "USERPROFILE", "COMSPEC", "PATHEXT", "XPC_FLAGS",
+    "XPC_SERVICE_NAME", "__CF_USER_TEXT_ENCODING",
+]
+
+/// How long to wait for the program to say whether it worked.
+priv const OPENS_NS: u64 = 10_000_000_000
+
+/// Opens `url` if [[sign_in.may_open]] allows it. `COWORK_DISABLE_BROWSER_OPEN` in `env` turns this off, and
+/// `COWORK_BROWSER_OPENER_COMMAND` names another program for it.
+pub fn open_in_browser(url: str, env: std.sys.EnvMap) needs { std.sys.Process } fails { inference.CallError } { open_within(url, env, OPENS_NS)? }
+
+fn open_within(url: str, env: std.sys.EnvMap, wait_ns: u64) needs { std.sys.Process } fails { inference.CallError } {
+    if !sign_in.may_open(url) {
+        fail not_opened("Refused to open an invalid authentication URL (must use https:// or loopback http:// without userinfo or control characters).")
+    }
+    let off = (env.get("COWORK_DISABLE_BROWSER_OPEN") ?? "").trim()
+    if off == "1" || std.text.eq_ignore_ascii_case(off, "true") { return }
+    let entries: Vec<str> = []
+    for e in env.entries_bytes() {
+        let name = std.text.ascii_upper_str(std.text.from_utf8_lossy(e.key))
+        if name.starts_with("LC_") || config_core.one_of(name, FOR_BROWSER) { entries.push("${std.text.from_utf8_lossy(e.key)}=${std.text.from_utf8_lossy(e.value)}") }
+    }
+    let command = opener(url, env)
+    command.env = .Some(entries)
+    // On Linux it can be the browser itself, which goes on for as long as the user likes.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(command, options) catch { e => fail not_opened("Unable to open the ChatGPT login page in a browser: ${std.text.show(e)}") }
+    let ended = child.wait_within(wait_ns) catch { std.sys.IoError { .. } => .None }
+    let .Some(exit) = ended else {
+        match child.detach() {
+            .Ok(_) => {}
+            .Err(std.sys.IoDetachError { child: kept, .. }) => kept.abort()
+        }
+        return
+    }
+    let _ = child.wait() ?? exit
+    if !(exit is .Code { code: 0 }) { fail not_opened("Unable to open the ChatGPT login page in a browser. ${command.program} failed with ${std.text.show(exit)}.") }
+}
+
+priv fn not_opened(message: str) -> inference.CallError { inference.CallError { message: message.clone() } }
+
+priv fn opener(url: str, env: std.sys.EnvMap) -> std.sys.Command {
+    let own = (env.get("COWORK_BROWSER_OPENER_COMMAND") ?? "").trim()
+    let (program, args): (str, Vec<str>) = if own != "" { (own.clone(), [url.clone()]) } else {
+        match std.os.target() {
+            .MacOs => ("/usr/bin/open", ["--", url.clone()])
+            .Windows => ("${env.get("SystemRoot") ?? "C:\\Windows"}\\System32\\rundll32.exe", ["url.dll,FileProtocolHandler", url.clone()])
+            _ => ("xdg-open", [url.clone()])
+        }
+    }
+    let command = std.sys.command(program)
+    command.args = args
+    command
+}

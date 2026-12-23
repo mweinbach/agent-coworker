@@ -341,3 +341,6 @@ mod tests {
         assert!(client.signed_in(&env).await);
     }
 }
+
+#[cfg(all(test, unix))]
+mod blood_interop_tests;

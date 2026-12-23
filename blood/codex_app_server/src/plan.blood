@@ -45,6 +45,25 @@ priv fn Plan.thread(p: Plan) -> Vec<(str, std.json.Value)> {
     ]
 }
 
+/// The parameters of `config/read` for [[Plan.without_servers]]. A project can have MCP servers too.
+pub fn settings_for(cwd: str) -> std.json.Value { loose.object([("includeLayers", loose.flag(false)), ("cwd", loose.text(cwd))]) }
+
+/// Whether the turn may use no MCP server at all. Then call [[Plan.without_servers]].
+pub fn Plan.bars_servers(p: Plan) -> bool { p.config.get_view("mcp_servers").is_some() }
+
+/// The plan for a thread that has none of the MCP servers in Codex's own settings. `answer` is what `config/read` said. Codex
+/// merges what we send with its settings, so an empty list of servers would change nothing.
+pub fn Plan.without_servers(p: Plan, answer: std.json.Value) -> Plan {
+    let off = std.json.object()
+    let servers = config_core.object_of(at(at(answer, "config"), "mcp_servers")) ?? Map.new()
+    for name in servers.keys_view() { off.push(name, loose.object([("enabled", loose.flag(false))])) }
+    let all = config_core.object_of(p.config) ?? Map.new()
+    all.insert("mcp_servers", off.finish())
+    let out = p.clone()
+    out.config = config_core.object_value(all)
+    out
+}
+
 /// `thread/start`. Scripts of code mode only show in raw events.
 pub fn Plan.new_thread(p: Plan) -> std.json.Value {
     let all = p.thread()

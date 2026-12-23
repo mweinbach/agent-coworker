@@ -34,9 +34,9 @@ put end
 priv const NO_OTHERS: str = "other() { ok '{}'; }\n"
 
 /// A folder where the script works.
-priv struct Desk { path: str }
+struct Desk { path: str }
 
-priv fn Desk.codex(d: Desk, turns: str) -> Codex fails { std.Malformed } {
+fn Desk.codex(d: Desk, turns: str) -> Codex fails { std.Malformed } {
     let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("OPENAI_API_KEY", "secret")])?
     let others = if turns.contains("other()") { "" } else { NO_OTHERS }
     Codex {
@@ -47,7 +47,7 @@ priv fn Desk.codex(d: Desk, turns: str) -> Codex fails { std.Malformed } {
 }
 
 /// What the script got, a word for each: the method of a request, or the whole line for the rest.
-priv fn Desk.log(d: Desk) -> Vec<str> needs { std.sys.Fs } {
+fn Desk.log(d: Desk) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     for line in d.lines() {
         let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => {
@@ -59,13 +59,13 @@ priv fn Desk.log(d: Desk) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-priv fn Desk.lines(d: Desk) -> Vec<str> needs { std.sys.Fs } {
+fn Desk.lines(d: Desk) -> Vec<str> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text("${d.path}/log") catch { std.sys.IoError { .. } => return [], std.Malformed { .. } => return [] }
     text.lines()
 }
 
 /// The parameters of the requests for `method`.
-priv fn Desk.asked(d: Desk, method: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+fn Desk.asked(d: Desk, method: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
     let out: Vec<std.json.Value> = []
     for line in d.lines() {
         let v = std.json.Value.parse(line) catch { std.json.Bad { .. } => continue }
@@ -130,9 +130,9 @@ priv fn says(notes: std.sync.Shared<std.sync.Mutex<Notes>>) -> Option<inference.
     .Some(user(text))
 }
 
-priv struct Turn { result: Result<inference.StepResult, inference.CallError>, sent: Vec<str>, heard: Vec<str> }
+struct Turn { result: Result<inference.StepResult, inference.CallError>, sent: Vec<str>, heard: Vec<str> }
 
-priv fn Turn.error(t: Turn) -> str { if t.result is .Err(e) { e.message.clone() } else { "" } }
+fn Turn.error(t: Turn) -> str { if t.result is .Err(e) { e.message.clone() } else { "" } }
 
 /// Runs a step in which the user says `said`. It's cancelled after `cancel_ms` unless that is 0.
 priv fn turn_with(codex: Codex, request: inference.StepRequest, said: Vec<str>, cancel_ms: i64) -> Turn needs { std.sys.Host, std.tasks.Tasks, CodexServers } {
@@ -472,7 +472,7 @@ test "how to start Codex" {
         defer dir.close() ?? ()
         let env = std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("COWORK_CODEX_APP_SERVER_BIN", "/bin/sh")])?
         let found = provide { model_http.SystemTls, model_http.KeptConnections } {
-            Programs.ready(.CodexCli, agent_runtimes.Setup.of_host(dir.path(), env)?, env, [], mut agent_runtimes.KnownVersions.none(), "1", "/")?
+            Programs.ready(.CodexCli, agent_runtimes.Setup.of_host(dir.path(), env)?, env, [], mut agent_runtimes.KnownVersions.none(), "1", "/", Set.new())?
         }
         let .Some(codex) = found.codex else { assert found.codex.is_some(); return }
         assert codex.command == "/bin/sh" && codex.args.is_empty() && codex.setup.rights.is_none()

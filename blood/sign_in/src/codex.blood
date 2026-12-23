@@ -1,0 +1,88 @@
+/// Signing in with ChatGPT, which Codex does. It opens a small server, gives us the address of the page to sign in,
+/// and keeps the login itself.
+namespace sign_in
+
+/// What the user has to open.
+pub struct Challenge {
+    /// Codex's name for this login.
+    pub id: str,
+    pub url: str,
+}
+
+/// Reads the answer to `account/login/start`. Whatever the address is, we're about to open it, so it's checked.
+pub fn Challenge.read(answer: std.json.Value) -> Challenge fails { Refused } {
+    let raw = text_in(answer, "authUrl", "url")
+    let url = raw.trim()
+    if url == "" { fail refused("codex app-server did not return a ChatGPT login URL.") }
+    if has_control(raw) || !may_open(url) { fail refused("codex app-server returned an invalid ChatGPT login URL.") }
+    let id = text_in(answer, "loginId", "id").trim()
+    if id == "" { fail refused("codex app-server did not return a ChatGPT loginId.") }
+    Challenge { id: id.clone(), url: url.clone() }
+}
+
+priv fn text_in(v: std.json.Value, name: str, other: str) -> str {
+    let found = config_core.either(loose.member(v, name), loose.member(v, other)) ?? .Null
+    (found.as_str() ?? "").clone()
+}
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() { if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return true } }
+    false
+}
+
+/// Whether we may open `url` in the user's browser: a page with TLS, or one of a server on this computer. A name or
+/// password in it could make it look like another page.
+pub fn may_open(url: str) -> bool {
+    // A program that opens it could take it for an option, and browsers read `\` as `/`.
+    if url.starts_with("-") || url.contains("\\") || has_control(url) { return false }
+    let u = std.url.parse_view(url) catch { std.Malformed { .. } => return false }
+    if u.host == "" || has_user(url) { return false }
+    if std.text.eq_ignore_ascii_case(u.scheme, "https") { return true }
+    if !std.text.eq_ignore_ascii_case(u.scheme, "http") { return false }
+    for here in ["127.0.0.1", "[::1]", "localhost"] { if std.text.eq_ignore_ascii_case(u.host, here) { return true } }
+    false
+}
+
+/// An `@` before the path means a name, even an empty one.
+priv fn has_user(url: str) -> bool {
+    let from = url.find("://") catch { NotFound => return true }
+    for i in from + 3..url.len() {
+        match url.byte(i) {
+            '/' | '?' | '#' => return false
+            '@' => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Who is signed in to Codex. It has no `Show`, because the email address is the user's.
+pub struct Account {
+    /// `chatgpt`, or `apiKey` and such.
+    pub kind: str,
+    pub email: Option<str>,
+    pub plan: Option<str>,
+}
+
+/// Reads the answer to `account/read`. None if nobody is.
+pub fn Account.read(answer: std.json.Value) -> Option<Account> {
+    let .Some(a) = loose.value_at(answer, "account") else { return .None }
+    if !a.is_object() { return .None }
+    .Some(Account {
+        kind: loose.string_at(a, "type") ?? "", email: config_core.non_empty(loose.string_at(a, "email") ?? ""),
+        plan: config_core.non_empty(text_in(a, "planType", "plan_type")),
+    })
+}
+
+/// How the login `id` ended, if the notification `method` says that it did.
+pub fn login_outcome(method: str, params: std.json.Value, id: str) -> Option<Result<(), Refused>> {
+    if method != "account/login/completed" || loose.string_at(params, "loginId") != .Some(id.clone()) { return .None }
+    if (loose.member(params, "success") ?? .Null).as_bool() == .Some(true) { return .Some(.Ok(())) }
+    .Some(.Err(refused(config_core.non_empty(loose.string_at(params, "error") ?? "") ?? "Codex app-server login failed.")))
+}
+
+/// Reads what `claude auth status` prints. Only that somebody is signed in counts, not who.
+pub fn is_claude_signed_in(printed: str) -> bool {
+    let v = std.json.Value.parse(printed.trim()) catch { std.json.Bad { .. } => return false }
+    (loose.member(v, "loggedIn") ?? .Null).as_bool() == .Some(true)
+}

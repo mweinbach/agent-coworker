@@ -25,6 +25,7 @@ Workspace {
         "antigravity_acp",
         "claude_sdk",
         "codex_app_server",
+        "sign_in",
         "providers",
         "live_turn",
         "windows_check",

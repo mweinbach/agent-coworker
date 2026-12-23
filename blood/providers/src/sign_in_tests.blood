@@ -1,0 +1,666 @@
+/// Signing in and out with small programs that play Codex, Claude Code and Antigravity.
+namespace providers
+
+/// What the fake Codex says to `account/login/start`, and what comes after it.
+priv const BEGINS: str = r#"ok '{"type":"chatgpt","loginId":"L","authUrl":"https://auth.example/authorize?a=1&b=2"}'"#
+priv const DONE: str = r#"say '{"method":"account/login/completed","params":{"loginId":"L","success":true,"error":null}}'"#
+priv const PERSON: str = r#"ok '{"account":{"type":"chatgpt","email":"a@b.example","planType":"plus"},"requiresOpenaiAuth":true}'"#
+priv const NOBODY: str = r#"ok '{"account":null,"requiresOpenaiAuth":true}'"#
+
+/// A Codex that does `login` when it should sign somebody in, `read` when asked who is there, and `out` to sign out.
+priv fn account_script(login: str, read: str, out: str) -> str {
+    "turn() { :; }\nother() {\n  case $$line in\n    *account/login/start*) ${login} ;;\n    *account/read*) ${read} ;;\n    *account/logout*) ${out} ;;\n    *) ok '{}' ;;\n  esac\n}"
+}
+
+/// Signs in with a Codex that does `login` and then says `read`. `ms` is how long the user has.
+priv fn sign_in_with(d: Desk, login: str, read: str, ms: u64) -> Result<sign_in.Account, inference.CallError> needs { std.sys.Host, std.tasks.Tasks } fails { std.Malformed } {
+    let codex = d.codex(account_script(login, read, "ok '{}'"))?
+    try { CodexLogin.start(codex)?.finish(ms)? }
+}
+
+priv fn why<T>(r: Result<T, inference.CallError>) -> str { if r is .Err(e) { e.message.clone() } else { "" } }
+
+/// Whether the last thing that happened is that the program ended.
+priv fn Desk.has_ended(d: Desk) -> bool needs { std.sys.Fs } {
+    let log = d.log()
+    !log.is_empty() && log[log.len() - 1] == "end"
+}
+
+test "signing in to ChatGPT" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        // Some things that Codex says are about something else, or about another login.
+        let others = r#"say '{"method":"account/updated","params":{"authMode":"chatgpt"}}'; say '{"method":"account/login/completed","params":{"loginId":"K","success":false,"error":"old"}}'"#
+        let codex = d.codex(account_script("${BEGINS}; ${others}; ${DONE}", PERSON, "ok '{}'"))?
+        // Even if turns use the user's own Codex, signing in is for Cowork's.
+        codex.profile = .Own
+        let login = CodexLogin.start(codex)?
+        let url = login.url()
+        let event = login.event("s")
+        let account = login.finish(10_000)?
+        assert url == "https://auth.example/authorize?a=1&b=2"
+        assert event is .ProviderAuthChallenge { challenge, method_id, .. } && challenge.url == .Some(url) && method_id == "oauth_cli"
+        assert account.kind == "chatgpt" && account.email == .Some("a@b.example") && account.plan == .Some("plus")
+        assert d.lines()[0] == "start home=${d.path}/auth/codex-cli key=."
+        assert d.log() == ["start", "initialize", "initialized", "account/login/start", "account/read", "end"]
+        assert d.asked("account/login/start")[0].encode() == "{\"type\":\"chatgpt\"}" && d.asked("account/read")[0].encode() == "{\"refreshToken\":true}"
+    }
+}
+
+test "a login that doesn't work" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let cases = [
+            ("${BEGINS}; say '{\"method\":\"account/login/completed\",\"params\":{\"loginId\":\"L\",\"success\":false,\"error\":\"Access denied\"}}'", "Access denied"),
+            ("${BEGINS}; say '{\"method\":\"account/login/completed\",\"params\":{\"loginId\":\"L\"}}'", "Codex app-server login failed."),
+            ("${BEGINS}; ${DONE}", "Codex app-server login completed, but account/read reported unauthenticated."),
+            (BEGINS, "Timed out waiting for Codex login completion."), ("no 'not now'", "not now (code=-32600)"),
+            ("ok '{\"loginId\":\"L\",\"authUrl\":\"http://evil.example/\"}'", "codex app-server returned an invalid ChatGPT login URL."),
+            ("ok '{\"loginId\":\"L\",\"authUrl\":\"file:///etc/passwd\"}'", "codex app-server returned an invalid ChatGPT login URL."),
+            ("ok '{\"loginId\":\"L\"}'", "codex app-server did not return a ChatGPT login URL."),
+            ("ok '{\"authUrl\":\"https://a.example/\"}'", "codex app-server did not return a ChatGPT loginId."),
+            ("exit 1", "Codex ended before it was done."), ("${BEGINS}; echo 'port in use' >&2; exit 1", "Codex ended before it was done. It said: port in use"),
+        ]
+        for (login, message) in cases {
+            let got = sign_in_with(d, login, NOBODY, 700)?
+            assert why(got) == message
+        }
+        // None of them is left running. Those that said `exit` can't say `end`.
+        let log = d.log()
+        assert [line.clone() for line in log if line == "start"].len() == 11 && [line.clone() for line in log if line == "end"].len() == 9
+        assert why(sign_in_with(d, "${BEGINS}; ${DONE}", "no broken", 10_000)?) == "broken (code=-32600)"
+    }
+}
+
+test "giving up on a login" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex(account_script(BEGINS, NOBODY, "ok '{}'"))?
+        CodexLogin.start(codex)?.close()
+        assert d.has_ended()
+        let began = std.sys.Clock.now()
+        let r = scope {
+            let waits = fork { CodexLogin.start(codex)?.finish(LOGIN_WAIT_MS)? }
+            std.sys.Clock.sleep(std.time.millis(500))
+            std.tasks.scope_token().cancel()
+            waits.join()
+        }
+        assert r is .Err(e) && e.kind is .Aborted
+        assert std.sys.Clock.now() - began < 5_000_000_000 && d.has_ended()
+        // There is no answer for a request that was cancelled.
+        let env = with_opener(d, "exit 0")?
+        let asked = scope {
+            let waits = fork { CodexLogin.start(codex)?.finish_in_browser(env, "s")? }
+            std.sys.Clock.sleep(std.time.millis(500))
+            std.tasks.scope_token().cancel()
+            waits.join()
+        }
+        assert asked is .Err(e) && e.kind is .Aborted && d.has_ended()
+    }
+}
+
+/// An environment with a program to open pages, which does `script`.
+priv fn with_opener(d: Desk, script: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let opener = "${d.path}/opener"
+    config.write_text_atomic(opener, "#!/bin/sh\n${script}\n", .Some(0o755))?
+    std.sys.EnvMap.from([("PATH", "/usr/bin:/bin"), ("LC_ALL", "C"), ("OPENAI_API_KEY", "secret"), ("COWORK_BROWSER_OPENER_COMMAND", opener)])?
+}
+
+test "opening the page to sign in" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let url = "https://a.example/?a=1&b=$$(id)"
+        let env = with_opener(d, "echo \"$$# $$1 key=$$OPENAI_API_KEY lc=$$LC_ALL.\" > '${d.path}/opened'")?
+        open_in_browser(url, env)?
+        assert std.sys.Fs.read_text("${d.path}/opened")? == "1 ${url} key= lc=C.\n"
+        // It isn't started for these.
+        std.sys.Fs.remove("${d.path}/opened")?
+        for bad in ["http://a.example/", "file:///etc/passwd", "--help", "https://a@b.example/"] { assert why(try open_in_browser(bad, env)).starts_with("Refused") }
+        for off in ["1", " TRUE "] {
+            env = env.set("COWORK_DISABLE_BROWSER_OPEN", off)?
+            open_in_browser(url, env)?
+        }
+        assert !is_there("${d.path}/opened")
+
+        let failing = with_opener(d, "exit 3")?
+        assert why(try open_in_browser(url, failing)).starts_with("Unable to open the ChatGPT login page in a browser.")
+        failing = failing.set("COWORK_BROWSER_OPENER_COMMAND", "${d.path}/nothing")?
+        assert why(try open_in_browser(url, failing)).starts_with("Unable to open the ChatGPT login page in a browser: ")
+        // A browser that goes on is left alone.
+        let slow = with_opener(d, "sleep 0.6; echo > '${d.path}/opened'")?
+        open_within(url, slow, 100_000_000)?
+        assert !is_there("${d.path}/opened")
+        std.sys.Clock.sleep(std.time.millis(1_500))
+        assert is_there("${d.path}/opened")
+    }
+}
+
+test "signing in with the browser" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex(account_script("${BEGINS}; ${DONE}", PERSON, "ok '{}'"))?
+        let event = CodexLogin.start(codex)?.finish_in_browser(with_opener(d, "exit 0")?, "s")?
+        assert event.ok && event.mode == .Some(.Oauth) && event.provider == .CodexCli && event.method_id == "oauth_cli" && event.session_id == .Some("s")
+        assert event.message == "Codex app-server ChatGPT sign-in completed for a@b.example."
+        let closed = CodexLogin.start(codex)?.finish_in_browser(with_opener(d, "exit 1")?, "s")?
+        assert !closed.ok && closed.mode.is_none() && closed.message.starts_with("Unable to open") && d.has_ended()
+        assert d.asked("account/read").len() == 1
+        let denied = d.codex(account_script("${BEGINS}; ${DONE}", NOBODY, "ok '{}'"))?
+        let failed = CodexLogin.start(denied)?.finish_in_browser(with_opener(d, "exit 0")?, "s")?
+        assert !failed.ok && failed.message.ends_with("reported unauthenticated.")
+    }
+}
+
+test "signing out of ChatGPT" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let codex = d.codex(account_script("no 'no'", NOBODY, "ok '{}'"))?
+        // The user's own Codex, which has to stay as it is.
+        let own = "${d.path}/own"
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.write_text("${own}/auth.json", "theirs")?
+        codex.env = codex.env.clone().set("CODEX_HOME", own)?
+        codex.profile = .Own
+        // Nobody signed in, so there is nothing to do.
+        log_out_codex(d.path, .Some(codex.clone()))?
+        assert d.log().is_empty()
+
+        let home = agent_runtimes.codex_home(d.path)
+        let file = "${home}/auth.json"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.write_text(file, "ours")?
+        let elsewhere = codex.clone()
+        elsewhere.home = "/nowhere"
+        log_out_codex(d.path, .Some(elsewhere))?
+        assert !is_there(file) && d.lines()[0] == "start home=${home} key=."
+        assert d.log() == ["start", "initialize", "initialized", "account/logout", "end"]
+
+        // Codex may keep the login in the keychain, so that it's gone is up to Codex.
+        let stuck = d.codex(account_script("no 'no'", NOBODY, "no 'locked'"))?
+        assert why(try log_out_codex(d.path, .Some(stuck.clone()))) == "Codex didn't sign out: locked (code=-32600)"
+        std.sys.write_text(file, "ours")?
+        log_out_codex(d.path, .Some(stuck))?
+        assert !is_there(file)
+        // It isn't installed.
+        std.sys.write_text(file, "ours")?
+        log_out_codex(d.path, .None)?
+        assert !is_there(file)
+        // A folder with something in it can't be removed.
+        std.sys.Fs.make_dir_all("${file}/x")?
+        assert why(try log_out_codex(d.path, .Some(codex))) == "Codex is still signed in, because ${file} can't be removed."
+        assert std.sys.Fs.read_text("${own}/auth.json")? == "theirs"
+    }
+}
+
+/// Programs to ask who is signed in. Each writes a line to `asked` and then does what its file says.
+priv struct Computer { d: Desk, home: str }
+
+priv fn Computer.open(d: Desk) -> Computer needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = Computer { d: d.clone(), home: "${d.path}/home" }
+    std.sys.Fs.make_dir_all(p.home)?
+    p.set("claude", "echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}'")?
+    p.set("agy", "echo 'Gemini 3 Pro'")?
+    p.set_codex(PERSON, NOBODY)?
+    p
+}
+
+priv fn Computer.set(p: Computer, name: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let note = "echo \"${name} $$* home=$$CODEX_HOME key=$$ANTHROPIC_API_KEY$$GEMINI_API_KEY\" >> '${p.d.path}/asked'"
+    config.write_text_atomic("${p.d.path}/${name}", "#!/bin/sh\n${note}\n${script}\n", .Some(0o755))?
+}
+
+/// `own` is what the user's own Codex says to `account/read`, and `ours` is what Cowork's says.
+priv fn Computer.set_codex(p: Computer, own: str, ours: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    p.set("codex", "${account_script("no", "case $$CODEX_HOME in *codex-cli) ${ours} ;; *) ${own} ;; esac", "no")}\n${FAKE_CODEX}")?
+}
+
+priv fn Computer.env(p: Computer) -> std.sys.EnvMap fails { std.Malformed } {
+    let at = p.d.path
+    std.sys.EnvMap.from([
+        ("PATH", "/usr/bin:/bin"), ("COWORK_CODEX_APP_SERVER_BIN", "${at}/codex"), ("COWORK_CLAUDE_SDK_BIN", "${at}/claude"),
+        ("COWORK_ANTIGRAVITY_ACP_BIN", "${at}/agy"),
+    ])?
+}
+
+/// What was asked since the last time, sorted.
+priv fn Computer.asked(p: Computer) -> Vec<str> needs { std.sys.Fs } {
+    let file = "${p.d.path}/asked"
+    let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } => return [], std.Malformed { .. } => return [] }
+    let _ = config.removed(file)
+    let out = [line.split(" ")[0].clone() for line in text.lines()]
+    out.sort()
+    out
+}
+
+priv fn Computer.search(p: Computer, env: std.sys.EnvMap) -> LoginSearch needs { std.sys.Host } fails { inference.CallError } {
+    LoginSearch { setup: agent_runtimes.Setup.of_host(p.home, env)?, env: env.clone(), roots: ["${p.d.path}/work"], version: "1" }
+}
+
+/// Who is signed in, sorted.
+priv fn Computer.logins(p: Computer, env: std.sys.EnvMap, saved: config.ConnectionStore, mut known: KnownLogins, since: u64) -> str
+    needs { std.sys.Host, std.tasks.Tasks } fails { inference.CallError, wire.Invalid, std.json.Bad } {
+    words_of(read_logins(p.search(env)?, config_core.ProviderSpecs.bundled()?, saved, mut agent_runtimes.KnownVersions.none(), mut known, since))
+}
+
+/// As the server does it, so that others wait for the same answer.
+priv fn ask_behind_lock(search: LoginSearch, specs: config_core.ProviderSpecs, known: std.sync.Mutex<KnownLogins>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    known.with { mut k => {
+        let _ = read_logins(search, specs, config.ConnectionStore.empty(), mut agent_runtimes.KnownVersions.none(), mut k, 0)
+    } }
+}
+
+priv fn words_of(l: sign_in.Logins) -> str {
+    let out = [id.text() for id in l.own.items_view()]
+    if l.has_codex_account { out.push("cowork") }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+/// As if all of it had been learned `ns` earlier.
+priv fn aged(known: KnownLogins, ns: u64) -> KnownLogins {
+    let out = KnownLogins.none()
+    for (key, k) in known.of.entries() { out.of.insert(key.clone(), KnownLogin { whose: k.whose, is_yes: k.is_yes, at: k.at - ns }) }
+    out
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+test "who has signed in with the programs themselves" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let p = Computer.open(Desk { path: dir.path().clone() })?
+        let env = p.env()?
+        env = env.set("ANTHROPIC_API_KEY", "for-others")?
+        let none = config.ConnectionStore.empty()
+        let known = KnownLogins.none()
+        assert p.logins(env, none, mut known, 0)? == "antigravity-acp claude-sdk codex-cli"
+        let text = std.sys.Fs.read_text("${p.d.path}/asked")?
+        assert text.contains("claude --setting-sources  auth status home= key=\n") && text.contains("agy models home= key=\n")
+        assert text.contains("codex -c features.hooks=false -c features.plugins=false -c notify=[] home= key=\n")
+        assert p.asked() == ["agy", "claude", "codex"]
+        // Nobody signed in through Cowork, and asking doesn't create the folder for it.
+        assert !is_there(agent_runtimes.codex_home(p.home))
+
+        // A yes counts for a minute.
+        assert p.logins(env, none, mut known, 0)? == "antigravity-acp claude-sdk codex-cli" && p.asked().is_empty()
+        assert words_of(known.recent()) == "antigravity-acp claude-sdk codex-cli"
+        let older = aged(known, 59 * SECOND)
+        assert p.logins(env, none, mut older, 0)? != "" && p.asked().is_empty()
+        let old = aged(known, 61 * SECOND)
+        assert words_of(old.recent()) == ""
+        assert p.logins(env, none, mut old, 0)? != "" && p.asked().len() == 3
+        // The user wants to know now.
+        assert p.logins(env, none, mut known, std.sys.Clock.now())? != "" && p.asked().len() == 3
+        // Another profile is another login, and the others get to see it too.
+        env = env.set("CODEX_HOME", "${p.d.path}/other")?
+        assert p.logins(env, none, mut known, 0)? != "" && p.asked().len() == 3
+    }
+}
+
+test "who hasn't signed in" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let p = Computer.open(Desk { path: dir.path().clone() })?
+        let env = p.env()?
+        let none = config.ConnectionStore.empty()
+        let known = KnownLogins.none()
+        p.set("claude", "echo '{\"loggedIn\":false}'; exit 1")?
+        p.set("agy", "echo 'Please sign in' >&2; exit 1")?
+        p.set_codex(NOBODY, NOBODY)?
+        assert p.logins(env, none, mut known, 0)? == "" && p.asked().len() == 3
+        assert p.logins(env, none, mut known, 0)? == "" && p.asked().is_empty()
+        // A no only counts for ten seconds.
+        let later = aged(known, 11 * SECOND)
+        assert p.logins(env, none, mut later, 0)? == "" && p.asked().len() == 3
+
+        // What they say isn't what we expect.
+        let flood = "yes | head -c 3000000"
+        for (claude, agy, codex) in [
+            ("echo '{\"loggedIn\":'", "exit 0", "say '{'; exit 1"), ("echo '{\"loggedIn\":\"true\"}'", "echo '  '", "no 'no'"), (flood.clone(), flood, "exit 1"),
+            ("echo '{\"loggedIn\":true}'; exit 1", "echo ok; exit 2", "ok '{\"account\":{\"type\":\"apiKey\"}}'"), ("kill -9 $$$$", "kill -9 $$$$", "ok 1"),
+        ] {
+            p.set("claude", claude)?
+            p.set("agy", agy)?
+            p.set_codex(codex, codex)?
+            assert p.logins(env, none, mut KnownLogins.none(), 0)? == ""
+        }
+        // They aren't installed.
+        for name in ["claude", "agy", "codex"] { std.sys.Fs.remove("${p.d.path}/${name}")? }
+        assert p.logins(env, none, mut KnownLogins.none(), 0)? == ""
+    }
+}
+
+test "a program that takes too long is asked again" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let p = Computer.open(Desk { path: dir.path().clone() })?
+        let none = config.ConnectionStore.empty()
+        let known = KnownLogins.none()
+        p.set("claude", "exec sleep 60")?
+        p.set_codex("exec sleep 60", "exec sleep 60")?
+        // They are asked at the same time, so together they take as long as one.
+        let began = std.sys.Clock.now()
+        assert p.logins(p.env()?, none, mut known, 0)? == "antigravity-acp" && std.sys.Clock.now() - began < 12 * SECOND
+        assert p.asked() == ["agy", "claude", "codex"] && known.of.len() == 1
+
+        // Being cancelled says nothing about who is signed in either.
+        let search = p.search(p.env()?)?
+        let specs = config_core.ProviderSpecs.bundled()?
+        let shared = std.sync.Mutex.new(KnownLogins.none())
+        let before = std.sys.Clock.now()
+        scope {
+            let asks = fork { ask_behind_lock(search, specs, shared) }
+            std.sys.Clock.sleep(std.time.millis(1_000))
+            std.tasks.scope_token().cancel()
+            asks.join_ok()
+        }
+        assert std.sys.Clock.now() - before < 6 * SECOND
+        let after = shared.into_inner()
+        for k in after.of.values_view() { assert k.is_yes }
+    }
+}
+
+test "whom we don't ask" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let p = Computer.open(Desk { path: dir.path().clone() })?
+        let env = p.env()?
+        let none = config.ConnectionStore.empty()
+        // A key goes first.
+        let saved = none.clone()
+        for id in [protocol.ProviderId.ClaudeSdk, .AntigravityAcp] {
+            saved.services.insert(id.text(), config.StoredConnection { service: id, mode: .ApiKey, api_key: .Some("k"), updated_at: config.now_iso() })
+        }
+        assert p.logins(env, saved, mut KnownLogins.none(), 0)? == "codex-cli" && p.asked() == ["codex"]
+        let with_key = env.clone()
+        with_key = with_key.set("GEMINI_API_KEY", "k")?
+        assert p.logins(with_key, none, mut KnownLogins.none(), 0)? == "claude-sdk codex-cli" && p.asked() == ["claude", "codex"]
+        // So does Google Cloud's login, if the user wants that.
+        let cloud = env.clone()
+        cloud = cloud.set("AGY_ADC_AUTH", "1")?
+        assert p.logins(cloud, none, mut KnownLogins.none(), 0)? == "claude-sdk codex-cli" && p.asked() == ["claude", "codex"]
+
+        // A repository can't bring its own login, not even behind a link.
+        std.sys.Fs.make_dir_all("${p.d.path}/work/in")?
+        std.sys.Fs.symlink("${p.d.path}/work/in", "${p.d.path}/link")?
+        for name in ["work/in", "link"] {
+            let theirs = env.clone()
+            theirs = theirs.set("CODEX_HOME", "${p.d.path}/${name}")?
+            theirs = theirs.set("CLAUDE_CONFIG_DIR", "${p.d.path}/${name}")?
+            assert p.logins(theirs, none, mut KnownLogins.none(), 0)? == "antigravity-acp" && p.asked() == ["agy"]
+        }
+
+        // An account that was signed in through Cowork goes before the user's own.
+        std.sys.Fs.make_dir_all(agent_runtimes.codex_home(p.home))?
+        p.set_codex(PERSON, "ok '{\"account\":{\"type\":\"apiKey\"}}'")?
+        let known = KnownLogins.none()
+        assert p.logins(env, none, mut known, 0)? == "antigravity-acp claude-sdk cowork" && p.asked() == ["agy", "claude", "codex", "codex"]
+        assert words_of(known.recent()) == "antigravity-acp claude-sdk cowork"
+        p.set_codex(NOBODY, NOBODY)?
+        assert p.logins(env, none, mut KnownLogins.none(), 0)? == "antigravity-acp claude-sdk"
+    }
+}
+
+test "a turn with the user's own Codex" {
+    if no_shell() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, NoCodexServers } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Desk { path: dir.path().clone() }
+        let turns = "turn() { answer yes; }\nother() {\n  case $$line in\n    *config/read*) ok '{\"config\":{\"mcp_servers\":{\"mine\":{\"command\":\"x\"}}}}' ;;\n    *) ok '{}' ;;\n  esac\n}"
+        let codex = d.codex("printf '%s\\n' \"$$*\" > args\n${turns}")?
+        codex.args.push("sh")
+        codex.profile = .Own
+        codex.env = codex.env.clone().set("CODEX_HOME", "/me/.codex")?
+        let first = asking([user("Hi")])
+        let one = turn_with(codex, first, [], 0)
+        let .Ok(r) = one.result else { assert one.error() == ""; return }
+        assert d.lines()[0] == "start home=/me/.codex key=."
+        // Neither the user's hooks, nor their plugins, nor their MCP servers run.
+        assert std.sys.Fs.read_text("${d.path}/args")? == "-c features.hooks=false -c features.plugins=false -c notify=[]\n"
+        let asked = d.asked("config/read")
+        assert asked.len() == 1 && loose.string_at(asked[0], "cwd") == .Some(d.path.clone())
+        assert turn_with(codex, next_after(first, r, "More"), [], 0).error() == ""
+        for method in ["thread/start", "thread/resume"] {
+            let config = loose.member(d.asked(method)[0], "config") ?? .Null
+            assert (loose.member(config, "mcp_servers") ?? .Null).encode() == "{\"mine\":{\"enabled\":false}}"
+        }
+        // If we can't find out which servers there are, there is no turn.
+        let broken = d.codex("turn() { answer yes; }\nother() { no 'bad config'; }")?
+        broken.profile = .Own
+        assert turn_with(broken, first, [], 0).error() == "bad config (code=-32600)"
+        // Cowork's own folder has nothing of the user's.
+        assert turn_with(d.codex("turn() { answer yes; }")?, first, [], 0).error() == "" && d.asked("config/read").len() >= 2
+        // But a turn without MCP tools asks for the servers there too, because Codex merges an empty list with its own.
+        let bare = first.clone()
+        bare.allowed_tools = .Some(["read"])
+        assert turn_with(d.codex(turns)?, bare, [], 0).error() == ""
+        let started = d.asked("thread/start")
+        let config = loose.member(started[started.len() - 1], "config") ?? .Null
+        assert (loose.member(config, "mcp_servers") ?? .Null).encode() == "{\"mine\":{\"enabled\":false}}"
+        assert d.lines()[d.lines().len() - 1] == "end"
+    }
+}
+
+/// Cowork's folder and what is in it.
+priv struct Files { paths: config.CoworkPaths, specs: config_core.ProviderSpecs }
+
+priv fn Files.open(dir: str) -> Files needs { std.sys.Fs } fails { std.sys.IoError, wire.Invalid, std.json.Bad } {
+    let paths = config.CoworkPaths.of_home(dir)
+    paths.create()?
+    Files { paths, specs: config_core.ProviderSpecs.bundled()? }
+}
+
+priv fn Files.save(d: Files, provider: protocol.ProviderId, method_id: str, key: str) -> protocol.ProviderAuthResultEvent
+    needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    save_api_key(d.paths, d.specs, protocol.ProviderAuthSetApiKeyParams { cwd: .None, provider, method_id: method_id.clone(), api_key: key.clone() }, "s")?
+}
+
+priv fn Files.fill_in(d: Files, method_id: str, values: Map<str, str>) -> protocol.ProviderAuthResultEvent
+    needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    save_credentials(d.paths, d.specs, protocol.ProviderAuthSetConfigParams { cwd: .None, provider: .Bedrock, method_id: method_id.clone(), values: values.clone() }, "s")?
+}
+
+priv fn fields(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for (name, value) in pairs { out.insert(name.clone(), value.clone()) }
+    out
+}
+
+priv const SUBSCRIPTION: str = "sk-ant-oat01-made-up"
+
+test "saving a key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Files.open(dir.path())?
+        let event = d.save(.Openai, " api_key ", " k1 ")?
+        assert event.ok && event.mode == .Some(.ApiKey) && event.method_id == "api_key" && event.message == "Provider key saved." && event.session_id == .Some("s")
+        assert config.read_connections(d.paths)?.api_key(.Openai) == .Some("k1")
+        for (method_id, message) in [
+            ("exa_api_key", "Exa API key saved for web search."), ("parallel_api_key", "Parallel API key saved for web search."),
+            ("perplexity_api_key", "Perplexity API key saved for web and image search."),
+        ] { assert d.save(.Google, method_id, "tool")?.message == message }
+        let saved = config.read_connections(d.paths)?
+        assert saved.api_key(.Google).is_none()
+        assert saved.tool_api_keys == .Some(config.ToolApiKeys { exa: .Some("tool"), parallel: .Some("tool"), perplexity: .Some("tool") })
+
+        // What is refused changes nothing, and the answer doesn't repeat the key.
+        let before = std.sys.Fs.read_text(d.paths.connections_file)?
+        let refused: Vec<(protocol.ProviderId, str, str, str)> = [
+            (.Openai, "api_key", "  ", "API key is required."), (.Openai, "no", "k", "Unsupported auth method \"no\"."),
+            (.Openai, "exa_api_key", "k", "Unsupported auth method \"exa_api_key\"."),
+            (.CodexCli, "oauth_cli", "k", "Method \"oauth_cli\" requires structured credentials via setConfig."),
+            (.Bedrock, "aws_keys", "k", "Method \"aws_keys\" requires structured credentials via setConfig."),
+            (.ClaudeSdk, "api_key", SUBSCRIPTION, sign_in.NO_SUBSCRIPTION_TOKENS), (.Anthropic, "api_key", " ${SUBSCRIPTION} ", sign_in.NO_SUBSCRIPTION_TOKENS),
+            (.Google, "exa_api_key", SUBSCRIPTION, sign_in.NO_SUBSCRIPTION_TOKENS),
+        ]
+        for (provider, method_id, key, message) in refused {
+            let e = d.save(provider, method_id, key)?
+            assert !e.ok && e.mode.is_none() && e.message == message
+        }
+        assert std.sys.Fs.read_text(d.paths.connections_file)? == before
+        assert d.save(.ClaudeSdk, "api_key", "sk-ant-api03-made-up")?.ok
+    }
+}
+
+test "saving credentials with several fields" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Files.open(dir.path())?
+        let values = fields([("accessKeyId", " AKIA1 "), ("secretAccessKey", "s"), ("sessionToken", " "), ("region", "eu-west-1"), ("other", "x")])
+        let event = d.fill_in("aws_keys", values)?
+        assert event.ok && event.mode == .Some(.Credentials) && event.message == "Provider credentials saved."
+        let .Some(c) = config.read_connections(d.paths)?.services.get_cloned("bedrock") else { assert event.message == ""; return }
+        assert c.mode == .Credentials && c.method_id == .Some("aws_keys") && c.api_key.is_none()
+        assert c.values == .Some(fields([("accessKeyId", "AKIA1"), ("secretAccessKey", "s"), ("region", "eu-west-1")]))
+
+        // What Bedrock then uses, and what the settings say.
+        let aws = AwsLogin {}
+        aws.use_saved(config.read_connections(d.paths)?)
+        let .Some(used) = aws.saved else { assert aws.saved.is_some(); return }
+        assert !used.is_api_key_mode && used.method_id == .Some("aws_keys") && used.values.get_cloned("region") == .Some("eu-west-1")
+        aws.use_saved(config.ConnectionStore.empty())
+        assert aws.saved.is_none()
+
+        let _ = values.remove("secretAccessKey")
+        assert !d.fill_in("aws_keys", values)?.ok
+        for (method_id, message) in [
+            ("no", "Unsupported auth method \"no\"."), ("api_key", ""),
+        ] {
+            let e = d.fill_in(method_id, fields([("accessKeyId", "a")]))?
+            assert !e.ok && (message == "" || e.message == message)
+        }
+        assert d.save(.Bedrock, "aws_keys", "k")?.ok == false
+        values.insert("secretAccessKey", SUBSCRIPTION.clone())
+        assert d.fill_in("aws_keys", values)?.message == sign_in.NO_SUBSCRIPTION_TOKENS
+        let .Some(kept) = config.read_connections(d.paths)?.services.get_cloned("bedrock") else { return }
+        assert kept == c
+    }
+}
+
+test "copying a key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Files.open(dir.path())?
+        assert copy_api_key(d.paths, .OpencodeZen, .OpencodeGo, "s")?.message == "No saved API key found for opencode-go."
+        assert d.save(.OpencodeGo, "api_key", "k")?.ok && d.save(.Openai, "api_key", "o")?.ok
+        let event = copy_api_key(d.paths, .OpencodeZen, .OpencodeGo, "s")?
+        assert event.ok && event.provider == .OpencodeZen && event.message == "Copied API key from opencode-go to opencode-zen."
+        assert config.read_connections(d.paths)?.api_key(.OpencodeZen) == .Some("k")
+        assert copy_api_key(d.paths, .OpencodeZen, .OpencodeGo, "s")?.message == "opencode-zen already has a saved API key."
+        let other = copy_api_key(d.paths, .Anthropic, .Openai, "s")?
+        assert !other.ok && other.message == "provider_auth_copy_api_key only supports copying between OpenCode Go and OpenCode Zen."
+        assert config.read_connections(d.paths)?.api_key(.Anthropic).is_none()
+    }
+}
+
+test "disconnecting a provider" {
+    if no_shell() { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("signin")?
+        defer dir.close() ?? ()
+        let d = Files.open(dir.path())?
+        // Nothing is there yet, and nothing gets created.
+        let first = disconnect(d.paths, d.specs, .Together, [], .None, "s")?
+        assert first.event.ok && first.event.message == "Disconnected ${d.specs.of(.Together).display_name}." && first.event.mode.is_none() && first.event.method_id == "logout"
+        assert first.left_over.is_empty() && !is_there(d.paths.connections_file)
+
+        assert d.save(.Together, "api_key", "k")?.ok && d.save(.Openai, "api_key", "o")?.ok
+        let mine = "{\"provider\":\"together\",\"model\":\"m\",\"preferredChildModelRef\":\"openai:x\"}"
+        let works = [config.join(dir.path(), "one"), config.join(dir.path(), "two"), config.join(dir.path(), "three")]
+        let files: Vec<str> = ["${d.paths.config}/config.json"]
+        for w in works {
+            std.sys.Fs.make_dir_all("${w}/.cowork")?
+            files.push("${w}/.cowork/config.json")
+        }
+        for f in files { std.sys.write_text(f, mine)? }
+        // This one leads elsewhere, and what is there isn't ours to change.
+        std.sys.Fs.remove("${works[1]}/.cowork/config.json")?
+        std.sys.write_text("${dir.path()}/else.json", mine)?
+        std.sys.Fs.symlink("${dir.path()}/else.json", "${works[1]}/.cowork/config.json")?
+        // And this one can't be read.
+        std.sys.write_text("${works[2]}/.cowork/config.json", "{")?
+        let tokens = "${d.paths.auth}/oauth-together.json"
+        std.sys.write_text(tokens, "{}")?
+
+        let done = disconnect(d.paths, d.specs, .Together, works, .None, "s")?
+        assert done.event.ok && done.left_over.len() == 1 && !is_there(tokens)
+        let saved = config.read_connections(d.paths)?
+        assert saved.api_key(.Together).is_none() && saved.api_key(.Openai) == .Some("o")
+        for f in [files[0].clone(), files[1].clone()] {
+            let text = std.sys.Fs.read_text(f)?
+            assert !text.contains("together") && text.contains("openai:x")
+        }
+        assert std.sys.Fs.read_text("${dir.path()}/else.json")? == mine
+        // Disconnecting any other provider doesn't start Codex, and an error of Codex is one for the user.
+        let desk = Desk { path: d.paths.root.clone() }
+        std.sys.Fs.make_dir_all(agent_runtimes.codex_home(d.paths.root))?
+        let stuck = desk.codex(account_script("no", "no", "no 'locked'"))?
+        assert disconnect(d.paths, d.specs, .Openai, [], .Some(stuck.clone()), "s")?.event.ok && desk.log().is_empty()
+        let failed = disconnect(d.paths, d.specs, .CodexCli, [], .Some(stuck), "s")?.event
+        assert !failed.ok && failed.message == "Codex didn't sign out: locked (code=-32600)"
+        let codex = desk.codex(account_script("no", "no", "ok '{}'"))?
+        assert disconnect(d.paths, d.specs, .CodexCli, [], .Some(codex), "s")?.event.ok && desk.asked("account/logout").len() == 2
+    }
+}
+
+test "the status of every provider" {
+    provide { std.sys.Host, std.os.Libc, model_http.AppleTlsSys, std.tasks.PoolTasks, model_http.SystemTls, model_http.KeptConnections } {
+        let specs = config_core.ProviderSpecs.bundled()?
+        let saved = config.ConnectionStore.empty()
+        saved.services.insert("openai", config.StoredConnection { service: .Openai, mode: .ApiKey, api_key: .Some("saved-key"), updated_at: config.now_iso() })
+        let env = std.sys.EnvMap.from([
+            ("OPENAI_API_KEY", "k"), ("TOGETHER_API_KEY", "k"), ("ANTHROPIC_API_KEY", SUBSCRIPTION), ("AWS_ACCESS_KEY_ID", "a"), ("AWS_SECRET_ACCESS_KEY", "s"),
+            ("AWS_REGION", "eu-west-1"), ("AWS_EC2_METADATA_DISABLED", "true"),
+        ])?
+        let aws = AwsLogin.from_env("", env)
+        let bedrock = find_bedrock_login(model_http.ProxySettings.none(), mut aws)
+        assert bedrock is .Some(b) && !b.is_verified && b.method_id != ""
+        let logins = sign_in.Logins {}
+        let _ = logins.own.insert(.ClaudeSdk)
+        let all = provider_statuses(specs, saved, env, logins, bedrock, .Failed { message: "No server." })
+        let words: Map<str, str> = Map.new()
+        for s in all {
+            assert s.checked_at != ""
+            words.insert(s.provider.text(), "${if s.authorized { "yes" } else { "no" }} ${s.message}")
+        }
+        assert all.len() == specs.all().len()
+        for (id, want) in [
+            ("openai", "yes API key saved."), ("together", "yes Using an environment API key."), ("anthropic", "no Not connected."),
+            ("bedrock", "yes Amazon Bedrock credentials detected."), ("lmstudio", "no No server."), ("claude-sdk", "yes Signed in through Claude Code."),
+            ("codex-cli", "no Not connected."), ("google", "no Not connected."),
+        ] { assert words.get_cloned(id) == .Some(want.clone()) }
+        let nothing = AwsLogin.from_env("", std.sys.EnvMap.from([("AWS_EC2_METADATA_DISABLED", "true")])?)
+        assert find_bedrock_login(model_http.ProxySettings.none(), mut nothing).is_none()
+    }
+}

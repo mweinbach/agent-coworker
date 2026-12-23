@@ -91,7 +91,7 @@ priv fn project_programs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// True too if we can't tell.
-priv fn is_there(path: str) -> bool needs { std.sys.Fs } {
+fn is_there(path: str) -> bool needs { std.sys.Fs } {
     match (try std.sys.Fs.lstat(path)) { .Ok(_) => true, .Err(e) => !(e.kind is .NotFound) }
 }
 

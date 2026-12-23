@@ -43,23 +43,36 @@ pub fn claude_env(home: str, ours: std.sys.EnvMap, options: ClaudeOptions, works
         set.insert("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1")
         set.insert("ANTHROPIC_BASE_URL", l.base_url.clone())
         set.insert("ANTHROPIC_API_KEY", l.token.clone())
-    } else if config_core.non_empty(ours.get("CLAUDE_CONFIG_DIR") ?? "") is .Some(own) {
-        // A repository could have its own, with the login of somebody else.
-        if dir_in(ours, "CLAUDE_CONFIG_DIR").is_none() || is_in_any(own, [workspace.clone()]) { fail failed("CLAUDE_CONFIG_DIR must be an absolute path outside of the workspace.") }
-        set.insert("CLAUDE_CONFIG_DIR", own)
-    }
+    } else if own_dir(ours, "CLAUDE_CONFIG_DIR", workspace)? is .Some(own) { set.insert("CLAUDE_CONFIG_DIR", own) }
     // Cowork's tools are on this computer too.
     go_directly(mut set, ours)
     agent_program.child_env(ours, ["CLAUDE_", "ANTHROPIC_"], set, workspace)
 }
 
-/// The environment for Codex. It logs in by itself, so there is no key in it.
+/// The environment for Codex. It logs in by itself, so there is no key in it. It's never the user's own login, which
+/// [[own_codex_env]] is for.
 pub fn codex_env(home: str, ours: std.sys.EnvMap, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
     let dir = codex_home(home)
     create_home(dir)?
     let set: Map<str, str> = Map.new()
     set.insert("CODEX_HOME", dir)
     agent_program.child_env(ours, ["CODEX_"], set, workspace)
+}
+
+/// The environment for a Codex that the user has signed in to outside of Cowork. It uses their own folder: the usual one, or
+/// the one that `CODEX_HOME` names in `ours`. We never look into it.
+pub fn own_codex_env(ours: std.sys.EnvMap, workspace: str) -> std.sys.EnvMap needs { std.sys.Fs } fails { inference.CallError } {
+    let set: Map<str, str> = Map.new()
+    if own_dir(ours, "CODEX_HOME", workspace)? is .Some(dir) { set.insert("CODEX_HOME", dir) }
+    agent_program.child_env(ours, ["CODEX_"], set, workspace)
+}
+
+/// The folder that the user chose for a program with the variable `name`, if they did.
+priv fn own_dir(ours: std.sys.EnvMap, name: str, workspace: str) -> Option<str> needs { std.sys.Fs } fails { inference.CallError } {
+    let dir = config_core.non_empty(ours.get(name) ?? "") ?? { return .None }
+    // A repository could have its own, with the login of somebody else.
+    if dir_in(ours, name).is_none() || is_in_any(dir, [workspace.clone()]) { fail failed("${name} must be an absolute path outside of the workspace.") }
+    .Some(dir)
 }
 
 /// The environment for Antigravity. Call [[prepare_gemini_dir]] too, unless it uses the user's own login.

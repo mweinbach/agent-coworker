@@ -6,9 +6,10 @@
 /// - Codex: only one that the user installed. See [[ready_codex]].
 ///
 /// `ready_*` gives what `agent_program.Launch` needs to start the program, and `*_env` gives the environment that
-/// keeps it away from the user's own login. Only Claude Code uses that login, if there is no API key. `*_status` and `update_*` are for the settings. Everything a function
-/// needs to know is in [[Setup]] or its other parameters. What a program said about its version is in
-/// [[KnownVersions]], which the caller keeps.
+/// keeps it away from the user's own login. Claude Code uses that login if there is no API key, and so does a Codex that
+/// got [[own_codex_env]]. `*_status` and `update_*` are for the settings. Everything a function needs to know is in
+/// [[Setup]] or its other parameters. What a program said about its version is in [[KnownVersions]], which the caller
+/// keeps.
 ///
 /// A download goes into a folder that only this install uses, and moves to its place once its checksum is right. So
 /// whatever is in place is whole. The places are the same as in Rust, and Rust can go on with what is there:
@@ -24,6 +25,7 @@
 ///   every turn. Rust only looks for it to use the user's sign-in, and takes any version.
 /// - Without an API key, Claude Code always gets the user's own profile. Rust first asks it whether anybody has signed
 ///   in, and gives it Cowork's profile if not. A `CLAUDE_CONFIG_DIR` that is relative or in the workspace is an error.
+/// - The same goes for the `CODEX_HOME` of a user who has signed in with Codex itself.
 /// - Cowork's server has an API key behind it, never the token of a Claude subscription.
 /// - A download may have 1 GiB, not 512 MiB.
 /// - What an install that was killed left behind is removed by the next one.

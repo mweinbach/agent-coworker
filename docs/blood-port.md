@@ -222,7 +222,29 @@ Known gaps in `model_http`:
 - Looking up a host name can't be cancelled, except by Apple's TLS.
 - Nobody has run the keepalive settings on Windows or Linux. They compile, and the tests check them on macOS.
 
-Still to do: model discovery and sign-in.
+Signing in:
+
+- `blood/sign_in` knows the ways to sign in to each provider, checks what the user typed, masks what is saved and words every provider's status. `providers` does the rest.
+- `providers.read_logins` asks the user's own Codex, Claude Code and Antigravity whether somebody is signed in, all at once and for at most 8 seconds. It never reads their token files. Keep one `KnownLogins` behind a lock for the whole program.
+- Signing in to ChatGPT and out again only changes Cowork's own Codex folder, `~/.cowork/auth/codex-cli`. If nobody signed in there, a turn uses the user's own Codex, without their MCP servers, hooks, plugins and notification program.
+- `PkceOAuthManager` from `oauth.rs` isn't ported. It only runs with hidden `COWORK_OAUTH_…` variables, and no provider needs it.
+- After disconnecting Codex, a user who is signed in to their own Codex still shows as connected through that.
+- With empty homes, the real Codex 0.180.0, Claude Code 2.1.357 and Antigravity 1.6.3 all said that nobody is signed in, and Codex gave its real login page. Nobody has finished a login yet.
+
+What the server (step 8) calls for each request:
+
+| Request | Call |
+|---|---|
+| `authMethods/read` | `sign_in.all_methods` |
+| `status/refresh` | `read_logins`, `AwsLogin.use_saved`, `find_bedrock_login`, then `provider_statuses`. `KnownLogins.recent` answers without waiting |
+| `auth/authorize` | `CodexLogin.start`, then `event`. Keep the login, and close it before another one starts |
+| `auth/callback` | `CodexLogin.finish_in_browser` |
+| `setApiKey`, `setConfig`, `copyApiKey` | `save_api_key`, `save_credentials`, `copy_api_key` |
+| `auth/logout` | `disconnect`, and log its `left_over` |
+
+After a login or logout, call `CodexServers.end_idle()` for every session, then `read_logins` with `since` set to now.
+
+Still to do: model discovery.
 
 Done when recorded streams from every provider produce the same events in both versions, and each provider has completed a live turn.
 

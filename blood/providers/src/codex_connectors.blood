@@ -1,4 +1,5 @@
-/// The connectors of a ChatGPT account, which only Codex can list and turn on or off.
+/// The connectors of a ChatGPT account, which only Codex can list and turn on or off. They are always about the account that
+/// Cowork signed in, because turning one on or off would change the user's own settings of Codex.
 namespace providers
 
 /// How many pages of a list to read.
@@ -7,7 +8,7 @@ priv const MOST_PAGES: u64 = 20
 /// The connectors for the app. `refresh` makes Codex ask ChatGPT for them again.
 pub fn read_connectors(codex: Codex, session_id: str, refresh: bool) -> protocol.OpenaiNativeConnectorsEvent
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
-    let server = CodexServer.start(codex)?
+    let server = CodexServer.start(codex.for_cowork())?
     defer server.close()
     list_connectors(mut server, session_id, refresh)?
 }
@@ -17,7 +18,7 @@ pub fn read_connectors(codex: Codex, session_id: str, refresh: bool) -> protocol
 pub fn set_connector(codex: Codex, session_id: str, connector_id: str, enabled: bool) -> protocol.OpenaiNativeConnectorsEvent
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { inference.CallError } {
     let change = codex_app_server.turn_connector(connector_id, enabled)?
-    let server = CodexServer.start(codex)?
+    let server = CodexServer.start(codex.for_cowork())?
     defer server.close()
     let _ = server.call("config/value/write", change)?
     list_connectors(mut server, session_id, true)?

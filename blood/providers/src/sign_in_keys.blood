@@ -1,0 +1,161 @@
+/// Saves what the user signs in with, and forgets it again.
+///
+/// Each of these is one request of the app, takes its parameters and gives the event to answer with. An event with
+/// `ok: false` says what the user has to do. A failure means that a file couldn't be read or written.
+namespace providers
+
+/// What came of it: how the user is signed in now, if they are, and what to tell them. Or why it didn't work.
+fn auth_result(
+    session_id: str, provider: protocol.ProviderId, method_id: str, result: Result<(Option<protocol.ProviderAuthResultMode>, str), str>,
+) -> protocol.ProviderAuthResultEvent {
+    let event = protocol.ProviderAuthResultEvent { session_id: .Some(session_id.clone()), provider, method_id: method_id.clone(), ok: false, mode: .None, message: "" }
+    match result {
+        .Ok((mode, message)) => {
+            event.ok = true
+            event.mode = mode
+            event.message = message.clone()
+        }
+        .Err(why) => event.message = why.clone()
+    }
+    event
+}
+
+/// For `cowork/provider/auth/setApiKey`.
+pub fn save_api_key(paths: config.CoworkPaths, specs: config_core.ProviderSpecs, asked: protocol.ProviderAuthSetApiKeyParams, session_id: str) -> protocol.ProviderAuthResultEvent
+    needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    let id = asked.method_id.trim()
+    let key = asked.api_key.trim()
+    let refused = if key == "" { "API key is required." } else {
+        match sign_in.find_method(specs.of(asked.provider), id) {
+            .None => "Unsupported auth method \"${id}\"."
+            .Some(m) => if m.kind == .Oauth || sign_in.has_fields(m) { "Method \"${id}\" requires structured credentials via setConfig." } else {
+                if (try sign_in.check_key(key)) is .Err(e) { e.message.clone() } else { "" }
+            }
+        }
+    }
+    if refused != "" { return auth_result(session_id, asked.provider, id, .Err(refused)) }
+    let kept: Option<str> = .Some(key.clone())
+    let message = match id {
+        "exa_api_key" => {
+            let _ = config.save_tool_api_keys(paths, config.ToolApiKeys { exa: kept })?
+            "Exa API key saved for web search."
+        }
+        "parallel_api_key" => {
+            let _ = config.save_tool_api_keys(paths, config.ToolApiKeys { parallel: kept })?
+            "Parallel API key saved for web search."
+        }
+        "perplexity_api_key" => {
+            let _ = config.save_tool_api_keys(paths, config.ToolApiKeys { perplexity: kept })?
+            "Perplexity API key saved for web and image search."
+        }
+        _ => {
+            save_key(paths, asked.provider, id, key)?
+            "Provider key saved."
+        }
+    }
+    auth_result(session_id, asked.provider, id, .Ok((.Some(.ApiKey), message)))
+}
+
+priv fn save_key(paths: config.CoworkPaths, provider: protocol.ProviderId, method_id: str, key: str)
+    needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    let _ = config.save_connection(paths, config.StoredConnection {
+        service: provider, mode: .ApiKey, method_id: .Some(method_id.clone()), api_key: .Some(key.clone()), updated_at: config.now_iso(),
+    })?
+    // Another account can have other models.
+    let _ = config.clear_discovery_cache(paths, provider)
+}
+
+/// For `cowork/provider/auth/setConfig`.
+pub fn save_credentials(
+    paths: config.CoworkPaths, specs: config_core.ProviderSpecs, asked: protocol.ProviderAuthSetConfigParams, session_id: str,
+) -> protocol.ProviderAuthResultEvent needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    let id = asked.method_id.trim()
+    let checked: Result<Map<str, str>, str> = match sign_in.find_method(specs.of(asked.provider), id) {
+        .None => .Err("Unsupported auth method \"${id}\".")
+        .Some(m) => if m.kind == .Oauth { .Err("Method \"${id}\" is not a credential method.") } else if !sign_in.has_fields(m) {
+            .Err("Method \"${id}\" does not define structured fields.")
+        } else {
+            match (try sign_in.checked_values(m, asked.values)) { .Ok(values) => .Ok(values), .Err(e) => .Err(e.message.clone()) }
+        }
+    }
+    match checked {
+        .Err(why) => auth_result(session_id, asked.provider, id, .Err(why))
+        .Ok(values) => {
+            let _ = config.save_connection(paths, config.StoredConnection {
+                service: asked.provider, mode: .Credentials, method_id: .Some(id.clone()), values: .Some(values.clone()), updated_at: config.now_iso(),
+            })?
+            auth_result(session_id, asked.provider, id, .Ok((.Some(.Credentials), "Provider credentials saved.")))
+        }
+    }
+}
+
+/// For `cowork/provider/auth/copyApiKey`.
+pub fn copy_api_key(paths: config.CoworkPaths, to: protocol.ProviderId, from: protocol.ProviderId, session_id: str) -> protocol.ProviderAuthResultEvent
+    needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    let saved = config.read_connections(paths)?
+    let why = if !sign_in.share_a_key(to, from) { "provider_auth_copy_api_key only supports copying between OpenCode Go and OpenCode Zen." } else if saved.api_key(to) is .Some(_) {
+        "${to.text()} already has a saved API key."
+    } else { "No saved API key found for ${from.text()}." }
+    if sign_in.share_a_key(to, from) && saved.api_key(to) is .None && saved.api_key(from) is .Some(key) {
+        save_key(paths, to, "api_key", key)?
+        return auth_result(session_id, to, "api_key", .Ok((.Some(.ApiKey), "Copied API key from ${from.text()} to ${to.text()}.")))
+    }
+    auth_result(session_id, to, "api_key", .Err(why))
+}
+
+/// The answer to a request to disconnect a provider.
+pub struct Disconnected {
+    pub event: protocol.ProviderAuthResultEvent,
+    /// What still names the provider because it couldn't be changed. The user is signed out all the same, so this is for the log.
+    pub left_over: Vec<str>,
+}
+
+/// For `cowork/provider/auth/logout`. Forgets how the user signed in to `provider`, and all that would still choose its models:
+/// the settings of its models, the models the user added, the lists of models, and its name in the user's settings and in
+/// those of `workspaces`.
+///
+/// For Codex this signs out the account that Cowork signed in, and never the user's own Codex. `codex` is as for
+/// [[log_out_codex]], and only Codex needs it.
+pub fn disconnect(
+    paths: config.CoworkPaths, specs: config_core.ProviderSpecs, provider: protocol.ProviderId, workspaces: [str], codex: Option<Codex>, session_id: str,
+) -> Disconnected needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { config.Error, std.sys.IoError } {
+    if is_there(paths.connections_file) { let _ = config.remove_connection(paths, provider)? }
+    let left_over = forget_settings(paths, specs.of(provider), workspaces)
+    let result: Result<(Option<protocol.ProviderAuthResultMode>, str), str> = .Ok((.None, "Disconnected ${specs.of(provider).display_name}."))
+    if provider == .CodexCli && (try log_out_codex(paths.root, codex)) is .Err(e) { result = .Err(e.message.clone()) }
+    Disconnected { event: auth_result(session_id, provider, "logout", result), left_over }
+}
+
+/// What can still name a provider.
+priv enum Mention { Preferences, CustomModels, Settings { dir: str } }
+
+priv fn forget_settings(paths: config.CoworkPaths, spec: config_core.ProviderSpec, workspaces: [str]) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    let id = spec.id
+    let all: Vec<Mention> = [.Settings { dir: paths.config.clone() }]
+    if config_core.supports_model_preferences(id) { all.push(.Preferences) }
+    if config_core.supports_custom_models(id) { all.push(.CustomModels) }
+    for w in workspaces {
+        let dir = config.join(w, ".cowork")
+        if is_there(config.join(dir, "config.json")) && config.is_workspace_config_confined(dir, .Some(paths.root.clone())) { all.push(.Settings { dir }) }
+    }
+    let left_over: Vec<str> = []
+    for m in all {
+        forget_mention(paths, id, m) catch {
+            std.sys.IoError { kind, path } => left_over.push("${path}: ${std.text.show(kind)}")
+            e => left_over.push(e.message())
+        }
+    }
+    let _ = config.clear_discovery_cache(paths, id)
+    // Only Rust has these, for a sign-in that Blood doesn't have.
+    let tokens = config.join(paths.auth, "oauth-${id.text()}.json")
+    if is_there(tokens) && !config.removed(tokens) { left_over.push("${tokens} can't be removed") }
+    left_over
+}
+
+priv fn forget_mention(paths: config.CoworkPaths, id: protocol.ProviderId, m: Mention) needs { std.sys.Clock, std.sys.Fs } fails { config.Error, std.sys.IoError } {
+    match m {
+        .Preferences => config.reset_model_preferences(paths, id)?
+        .CustomModels => { let _ = config.remove_custom_models(paths, id)? }
+        .Settings { dir } => { let _ = config.forget_provider(dir, id, paths)? }
+    }
+}

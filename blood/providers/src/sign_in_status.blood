@@ -1,0 +1,49 @@
+/// Puts together what the settings say about each provider.
+namespace providers
+
+/// The status of every provider, for `cowork/provider/status/refresh`.
+///
+/// `logins` comes from [[read_logins]], or from [[KnownLogins.recent]] if nobody should wait. `bedrock` comes from [[find_bedrock_login]]. The
+/// caller says what LM Studio answered, because asking for its models is how to find out.
+pub fn provider_statuses(
+    specs: config_core.ProviderSpecs, saved: config.ConnectionStore, env: std.sys.EnvMap, logins: sign_in.Logins, bedrock: Option<sign_in.BedrockLogin>,
+    lmstudio: sign_in.LocalServer,
+) -> Vec<protocol.ProviderStatus> needs { std.sys.Clock } {
+    let env_keys: Set<protocol.ProviderId> = Set.new()
+    for spec in specs.all() {
+        // These two have their own ways.
+        if spec.id == .Bedrock || spec.id == .Lmstudio || saved.api_key(spec.id) is .Some(_) { continue }
+        if Access.of(spec, saved, Map.new(), env, false).api_key is .Some(_) { let _ = env_keys.insert(spec.id) }
+    }
+    sign_in.statuses(specs, sign_in.Facts {
+        saved: saved.clone(), env_keys, wants_google_cloud: agent_releases.wants_google_cloud(env), logins: logins.clone(), bedrock: bedrock.clone(),
+        lmstudio: lmstudio.clone(), checked_at: config.now_iso(),
+    })
+}
+
+/// Puts what the user saved for Bedrock into `aws`. Call it again when that changes.
+pub fn AwsLogin.use_saved(mut aws: AwsLogin, saved: config.ConnectionStore) {
+    let old = std.mem.replace(mut aws.saved, .None)
+    if old is .Some(x) {
+        let own = move x
+        own.wipe()
+    }
+    let .Some(c) = saved.services.get_view(protocol.ProviderId.Bedrock.text()) else { return }
+    let key: Option<std.Redacted<str>> = if c.api_key is .Some(k) { .Some(std.Redacted.new(k.clone())) } else { .None }
+    aws.saved = .Some(aws_auth.SavedBedrockConnection {
+        is_api_key_mode: c.mode == .ApiKey, method_id: c.method_id.clone(), api_key: key, values: c.values.clone() ?? Map.new(),
+    })
+}
+
+/// The credentials for Bedrock, if there are any. This can ask AWS and run a command of the user's. Whether AWS takes them is
+/// only known once somebody lists the models, which is up to the caller.
+pub fn find_bedrock_login(proxies: model_http.ProxySettings, mut aws: AwsLogin) -> Option<sign_in.BedrockLogin>
+    needs { model_http.Tls, model_http.Connections, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let found = std.mem.replace(mut aws.credentials, aws_auth.CredentialCache.new())
+    let auth = try log_in(inference.StepRequest { model: "", turn_id: "" }, proxies, aws, mut found)
+    aws.credentials = found
+    let own = move auth.ok() ?? { return .None }
+    let method_id = own.method_id.clone()
+    own.wipe()
+    .Some(sign_in.BedrockLogin { method_id })
+}

@@ -1,0 +1,130 @@
+/// What the settings say about each provider.
+namespace sign_in
+
+/// Who is signed in with a program, without a key of Cowork's.
+pub struct Logins {
+    /// Where the user has signed in with the program itself.
+    pub own: Set<protocol.ProviderId> = Set.new(),
+    /// Whether somebody signed in to ChatGPT through Cowork. Codex then uses that account and not the user's own login.
+    pub has_codex_account: bool = false,
+}
+
+/// The providers that need no key because of them.
+pub fn Logins.connected(l: Logins) -> Set<protocol.ProviderId> {
+    let out = l.own.clone()
+    if l.has_codex_account { let _ = out.insert(.CodexCli) }
+    out
+}
+
+/// What the server of LM Studio said.
+pub enum LocalServer {
+    /// Its address, and how many models it has.
+    Reached { url: str, models: u64 },
+    Failed { message: str },
+}
+
+/// AWS credentials that were found.
+pub struct BedrockLogin {
+    pub method_id: str,
+    /// Whether AWS took them just now.
+    pub is_verified: bool = false,
+}
+
+/// All that decides what to say.
+pub struct Facts {
+    pub saved: config.ConnectionStore,
+    /// The providers that have no saved key but one in the environment.
+    pub env_keys: Set<protocol.ProviderId> = Set.new(),
+    /// Whether Antigravity should use Google Cloud's login.
+    pub wants_google_cloud: bool = false,
+    pub logins: Logins = Logins {},
+    pub bedrock: Option<BedrockLogin> = .None,
+    pub lmstudio: LocalServer,
+    pub checked_at: str,
+}
+
+/// The status of every provider.
+pub fn statuses(specs: config_core.ProviderSpecs, facts: Facts) -> Vec<protocol.ProviderStatus> { [status_of(spec.id, facts) for spec in specs.all()] }
+
+/// A mode with the message for it.
+priv struct Verdict {
+    mode: protocol.ProviderStatusMode,
+    message: str,
+    is_authorized: bool = true,
+    is_verified: bool = false,
+    method_id: Option<str> = .None,
+}
+
+fn status_of(id: protocol.ProviderId, facts: Facts) -> protocol.ProviderStatus {
+    let v = verdict_on(id, facts)
+    protocol.ProviderStatus {
+        provider: id, authorized: v.is_authorized, verified: v.is_verified, mode: v.mode, account: .None, message: v.message.clone(), checked_at: facts.checked_at.clone(),
+        method_id: v.method_id.clone(), saved_api_key_masks: key_masks(id, facts.saved), saved_field_masks: value_masks(id, facts.saved), usage: .None,
+        token_recoverable: .None,
+    }
+}
+
+priv fn verdict_on(id: protocol.ProviderId, facts: Facts) -> Verdict {
+    if id == .Lmstudio { return local_verdict(facts.lmstudio) }
+    let saved = facts.saved.services.get_cloned(id.text())
+    if id == .Bedrock && facts.bedrock is .Some(found) {
+        let mode: protocol.ProviderStatusMode = if saved is .Some(c) { mode_of(c.mode) } else { .Credentials }
+        return Verdict {
+            mode, message: if saved is .Some(_) { "Credentials saved." } else { "Amazon Bedrock credentials detected." }, is_verified: found.is_verified,
+            method_id: .Some(found.method_id.clone()),
+        }
+    }
+    let key = facts.saved.api_key(id)
+    if key is .Some(k) && anthropic_messages.is_subscription_token(k) {
+        return Verdict { mode: .Error, message: NO_SUBSCRIPTION_TOKENS, is_authorized: false, method_id: .Some("api_key") }
+    }
+    if facts.logins.has_codex_account && id == .CodexCli {
+        return Verdict { mode: .Oauth, message: "ChatGPT account verified.", is_verified: true, method_id: .Some("oauth_cli") }
+    }
+    if key is .None && facts.logins.own.contains(id) {
+        return Verdict { mode: .Oauth, message: "Signed in through ${program_of(id)}.", is_verified: true, method_id: .Some("oauth_client") }
+    }
+    if key is .None && facts.env_keys.contains(id) { return Verdict { mode: .ApiKey, message: "Using an environment API key.", method_id: env_method(id) } }
+    if key is .None && id == .AntigravityAcp && facts.wants_google_cloud {
+        return Verdict { mode: .Credentials, message: "Google Cloud application default credentials configured.", method_id: .Some("adc") }
+    }
+    let .Some(c) = saved else {
+        return Verdict { mode: .Missing, message: if id == .ClaudeSdk { NO_CLAUDE } else { "Not connected." }, is_authorized: false }
+    }
+    let message = match c.mode {
+        .ApiKey => if key is .Some(_) { "API key saved." } else { "API key missing." }
+        .OauthPending => "Pending connection (no credentials)."
+        .Oauth => "OAuth connected."
+        .Credentials => "Credentials saved."
+    }
+    Verdict {
+        mode: mode_of(c.mode), message, is_authorized: !(c.mode is .OauthPending) && (key is .Some(_) || !(c.mode is .ApiKey)), method_id: c.method_id.clone(),
+    }
+}
+
+/// How to use Claude Code without a key.
+priv const NO_CLAUDE: str = "Not connected. To use your own Claude account, run `claude auth login` in a terminal, or `/login` in Claude Code."
+
+/// Rust only names a method for the programs.
+priv fn env_method(id: protocol.ProviderId) -> Option<str> { if id == .AntigravityAcp { .Some("api_key") } else { .None } }
+
+priv fn program_of(id: protocol.ProviderId) -> str {
+    match id {
+        .CodexCli => "Codex"
+        .ClaudeSdk => "Claude Code"
+        _ => "Antigravity CLI"
+    }
+}
+
+priv fn mode_of(mode: config.ConnectionMode) -> protocol.ProviderStatusMode {
+    match mode { .ApiKey => .ApiKey, .Oauth => .Oauth, .OauthPending => .OauthPending, .Credentials => .Credentials }
+}
+
+priv fn local_verdict(server: LocalServer) -> Verdict {
+    match server {
+        .Reached { url, models } => Verdict {
+            mode: .Local, message: "LM Studio server reachable at ${url}${if models == 0 { ", but no LLMs are available" } else { "" }}.", is_verified: true,
+        }
+        .Failed { message } => Verdict { mode: .Error, message: message.clone(), is_authorized: false }
+    }
+}

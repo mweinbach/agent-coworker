@@ -1,0 +1,66 @@
+/// What the settings show of a secret, so that the user can tell which one it is.
+namespace sign_in
+
+/// Its two ends if at least 12 characters stay hidden, or else less of it or nothing.
+pub fn mask(secret: str) -> str { masked(secret, "****", "****") }
+
+/// `hides` goes in front of the last two characters, and `nothing` is for a secret that is too short even for that.
+priv fn masked(secret: str, hides: str, nothing: str) -> str {
+    let n = length_of(secret)
+    if n >= 20 { return ends_of(secret) }
+    if n >= 12 { "${hides}...${part(secret, n - 2, n)}" } else { nothing.clone() }
+}
+
+priv fn ends_of(s: str) -> str {
+    let n = length_of(s)
+    "${part(s, 0, 4)}...${part(s, n - 4, n)}"
+}
+
+/// In characters, as people count them.
+priv fn length_of(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+priv fn part(s: str, from: u64, to: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= from && i < to { std.text.push_char(mut out, c) }
+        i += 1
+    }
+    out
+}
+
+/// The masks of a provider's saved keys, by the method that each belongs to.
+pub fn key_masks(id: protocol.ProviderId, saved: config.ConnectionStore) -> Option<Map<str, str>> {
+    let out: Map<str, str> = Map.new()
+    if saved.api_key(id) is .Some(key) { out.insert("api_key", mask(key)) }
+    if id == .Google && saved.tool_api_keys is .Some(tools) {
+        if config_core.non_empty(tools.exa ?? "") is .Some(k) { out.insert("exa_api_key", mask(k)) }
+        if config_core.non_empty(tools.parallel ?? "") is .Some(k) { out.insert("parallel_api_key", mask(k)) }
+        if config_core.non_empty(tools.perplexity ?? "") is .Some(k) { out.insert("perplexity_api_key", mask(k)) }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The masks of what the user typed into the fields for Amazon Bedrock. A region and the name of a profile are no secret.
+pub fn value_masks(id: protocol.ProviderId, saved: config.ConnectionStore) -> Option<Map<str, str>> {
+    if id != .Bedrock { return .None }
+    let .Some(c) = saved.services.get_view(id.text()) else { return .None }
+    if c.mode != .Credentials { return .None }
+    let out: Map<str, str> = Map.new()
+    let values = c.values ?? Map.new()
+    for (name, value) in values.entries() {
+        let v = value.trim()
+        // Rust used to save fields that were left empty.
+        if v == "" { continue }
+        out.insert(name.clone(), match name {
+            "region" | "profile" => v.clone()
+            "accessKeyId" => if length_of(v) <= 8 { v.clone() } else { ends_of(v) }
+            _ => masked(v, "••••", "••••••••")
+        })
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}

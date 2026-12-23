@@ -1,0 +1,36 @@
+namespace office_files
+
+pub const STOPPED: str = "Opening was canceled."
+
+/// How far a long read is, for another task that watches it and may stop it.
+///
+/// Tasks share one by borrowing it: `fork { read(.., progress) }` and then `progress.share()` or `progress.stop()`.
+pub struct Progress {
+    priv expected: std.sync.Atomic<u64>,
+    priv done: std.sync.Atomic<u64>,
+    priv is_stopped: std.sync.Atomic<bool>,
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { expected: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0), is_stopped: std.sync.Atomic.new(false) }
+}
+
+/// Adds work that will be reported with [[Progress.add]].
+pub fn Progress.expect(p: Progress, amount: u64) { let _ = p.expected.fetch_add(amount, .Relaxed) }
+
+/// Reports work that is done. Fails when nobody waits for it anymore.
+pub fn Progress.add(p: Progress, amount: u64) fails { Error } {
+    let _ = p.done.fetch_add(amount, .Relaxed)
+    if p.is_stopped() { fail error(STOPPED) }
+}
+
+pub fn Progress.stop(p: Progress) { p.is_stopped.store(true, .Relaxed) }
+
+pub fn Progress.is_stopped(p: Progress) -> bool { p.is_stopped.load(.Relaxed) }
+
+/// From 0 to 1, or none while the amount of work is not known.
+pub fn Progress.share(p: Progress) -> Option<f64> {
+    let expected = p.expected.load(.Relaxed)
+    if expected == 0 { return .None }
+    .Some(std.num.min(p.done.load(.Relaxed).to_f64() / expected.to_f64(), 1.0))
+}

@@ -1,0 +1,313 @@
+namespace office_files
+
+/// One entry of an [[Archive]].
+pub struct Entry {
+    pub name: str,
+    /// Bytes when unpacked, as the file says. [[Archive.unpack]] checks it.
+    pub size: u64,
+    /// Bytes in the file.
+    pub packed_size: u64,
+    pub is_folder: bool,
+    priv crc: u32,
+    priv method: u16,
+    priv flags: u16,
+    priv time: u32,
+    priv made_by: u16,
+    priv internal: u16,
+    priv external: u32,
+    /// Where the packed bytes start, and where the local header does.
+    priv payload: u64,
+    priv header: u64,
+    /// The name, the extra fields and the comment in the directory.
+    priv name_at: Range,
+    priv extra_at: Range,
+    priv comment_at: Range,
+}
+
+@derive(Copy, Eq, Show)
+struct Range { from: u64 = 0, to: u64 = 0 }
+
+/// A ZIP file that is safe to read: its names stay inside of it, no two entries share bytes, and it unpacks to no more than
+/// its [[Family]] may.
+///
+/// It keeps the bytes of the file, so an entry that nobody changed goes into a new file as it is.
+pub struct Archive {
+    priv bytes: Vec<u8>,
+    priv entries: Vec<Entry>,
+    priv places: std.BTreeMap<str, u64>,
+    priv family: Family,
+    priv comment: Range,
+    priv total_read: u64,
+}
+
+pub fn Archive.empty(family: Family) -> Archive {
+    Archive { bytes: [], entries: [], places: std.BTreeMap.new(), family, comment: Range {}, total_read: 0 }
+}
+
+pub fn Archive.open(move bytes: Vec<u8>, family: Family) -> Archive fails { Error } {
+    if bytes.len() > MAX_PACKAGE { fail error("Office package exceeds the $MAX_PACKAGE-byte compressed-size limit.") }
+    let (entries, comment) = read_directory(bytes)?
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let total: u64 = 0
+    let count: u64 = 0
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        check_entry_name(name)?
+        count += 1
+        if count > MAX_ENTRIES { fail error("Office package exceeds the $MAX_ENTRIES-entry limit.") }
+        if entries[i].is_folder { continue }
+        let size = entries[i].size
+        let limit = family.max_part(name)
+        if size > limit { fail error("Office package part $name exceeds the $limit-byte limit.") }
+        if family.is_bomb(name, size, entries[i].packed_size) {
+            fail error("Office package part $name unpacks to far more than its size in the file.")
+        }
+        total += size
+        if total > family.max_total() {
+            fail error("Office package exceeds the ${family.max_total()}-byte uncompressed-size limit.")
+        }
+        if places.contains(name) { fail error("Office package contains the part $name more than once.") }
+        places.insert(move name, i)
+    }
+    Archive { bytes, entries, places, family, comment, total_read: 0 }
+}
+
+fn invalid(why: str) -> Error { error("Invalid Office ZIP package: $why") }
+
+fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+/// Zero for a number that no file of today needs, which the checks then refuse.
+fn u64_at(b: [u8], at: u64) -> u64 { if u32_at(b, at + 4) == 0 { u32_at(b, at) } else { std.u64.MAX / 4 } }
+
+/// Finds the end record: the last one whose comment fits in the file.
+fn end_record(b: [u8]) -> Option<u64> {
+    if b.len < 22 { return .None }
+    let at = b.len - 22
+    let first: u64 = if b.len > 22 + 65535 + 1024 { b.len - 22 - 65535 - 1024 } else { 0 }
+    loop {
+        if b[at] == 'P' && starts_with(b[at..], b"PK\x05\x06") && at + 22 + u16_at(b, at + 20) <= b.len { return .Some(at) }
+        if at == first { return .None }
+        at -= 1
+    }
+}
+
+/// All entries of an archive, and where its comment is.
+fn read_directory(b: [u8]) -> (Vec<Entry>, Range) fails { Error } {
+    let .Some(end) = end_record(b) else { fail invalid("it has no directory.") }
+    let comment = Range { from: end + 22, to: end + 22 + u16_at(b, end + 20) }
+    let count = u16_at(b, end + 10)
+    let size = u32_at(b, end + 12)
+    let stated = u32_at(b, end + 16)
+    let after = end
+    let is_large = count == 0xffff || size == 0xffffffff || stated == 0xffffffff
+    if is_large && end >= 20 && starts_with(b[end - 20..], b"PK\x06\x07") {
+        // The place of the large record is stated without what stands before the archive, so look right before too.
+        let place = u64_at(b, end - 12)
+        let near: u64 = if end >= 76 { end - 76 } else { 0 }
+        let is_there = place <= near && starts_with(b[place..], b"PK\x06\x06")
+        let at = if is_there { place } else { near }
+        if end < 76 || !starts_with(b[at..], b"PK\x06\x06") { fail invalid("its directory is damaged.") }
+        count = u64_at(b, at + 32)
+        size = u64_at(b, at + 40)
+        stated = u64_at(b, at + 48)
+        after = at
+    }
+    if size > after { fail invalid("its directory is damaged.") }
+    let start = after - size
+    if stated > start { fail invalid("its directory is damaged.") }
+    // Bytes before the archive, such as those of a program that unpacks it.
+    let before = start - stated
+    if count > size / 46 { fail invalid("its directory is damaged.") }
+    let entries: Vec<Entry> = Vec.with_capacity(count)
+    let at = start
+    for _ in 0..count {
+        if at + 46 > after || !starts_with(b[at..], b"PK\x01\x02") { fail invalid("its directory is damaged.") }
+        let name_at = Range { from: at + 46, to: at + 46 + u16_at(b, at + 28) }
+        let extra_at = Range { from: name_at.to, to: name_at.to + u16_at(b, at + 30) }
+        let comment_at = Range { from: extra_at.to, to: extra_at.to + u16_at(b, at + 32) }
+        if comment_at.to > after { fail invalid("its directory is damaged.") }
+        let name = entry_name(b[name_at.from..name_at.to])
+        let packed_size = u32_at(b, at + 20)
+        let unpacked = u32_at(b, at + 24)
+        let header = u32_at(b, at + 42)
+        if packed_size == 0xffffffff || unpacked == 0xffffffff || header == 0xffffffff {
+            // The large numbers stand in this order, and only those that don't fit above.
+            let extra = extra_field(b, extra_at, 1)
+            let from = extra.from
+            if unpacked == 0xffffffff && from + 8 <= extra.to { unpacked = u64_at(b, from); from += 8 }
+            if packed_size == 0xffffffff && from + 8 <= extra.to { packed_size = u64_at(b, from); from += 8 }
+            if header == 0xffffffff && from + 8 <= extra.to { header = u64_at(b, from) }
+        }
+        header += before
+        if header + 30 > start || !starts_with(b[header..], b"PK\x03\x04") { fail invalid("the entry $name is not in the file.") }
+        let payload = header + 30 + u16_at(b, header + 26) + u16_at(b, header + 28)
+        if payload + packed_size > start { fail invalid("the entry $name is not in the file.") }
+        entries.push(Entry {
+            size: unpacked, packed_size, is_folder: name.ends_with("/"), name, crc: u32_at(b, at + 16).to_u32(),
+            method: u16_at(b, at + 10).to_u16(), flags: u16_at(b, at + 8).to_u16(), time: u32_at(b, at + 12).to_u32(),
+            made_by: u16_at(b, at + 4).to_u16(), internal: u16_at(b, at + 36).to_u16(),
+            external: u32_at(b, at + 38).to_u32(), payload, header, name_at, extra_at, comment_at,
+        })
+        at = comment_at.to
+    }
+    refuse_overlap(entries)?
+    (entries, comment)
+}
+
+/// Two entries with the same bytes let a small file unpack to a large one.
+fn refuse_overlap(entries: Vec<Entry>) fails { Error } {
+    let ranges: Vec<Range> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        ranges.push(Range { from: entries[i].header, to: entries[i].payload + entries[i].packed_size })
+    }
+    ranges.sort_by { a, b => a.from.cmp(b.from) }
+    for i in 1..ranges.len() {
+        if ranges[i].from < ranges[i - 1].to { fail invalid("two of its entries overlap.") }
+    }
+}
+
+/// A name in UTF-8, which most programs write without saying so, or in the character set of DOS.
+fn entry_name(raw: [u8]) -> str {
+    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => dos_text(raw) }
+}
+
+priv const DOS_LETTERS: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
+
+fn dos_text(raw: [u8]) -> str {
+    let letters: Vec<u32> = []
+    for letter in DOS_LETTERS.chars() {
+        let c: u32 = letter
+        letters.push(c)
+    }
+    let out = ""
+    for i in 0..raw.len {
+        let c = raw[i]
+        let letter = if c < 0x80 { c.to_u32() } else { letters[c.to_u64() - 0x80] }
+        out.push(std.text.from_scalar(letter))
+    }
+    out
+}
+
+/// The contents of the extra field with this number, or an empty range.
+fn extra_field(b: [u8], extra: Range, id: u64) -> Range {
+    let at = extra.from
+    while at + 4 <= extra.to {
+        let next = at + 4 + u16_at(b, at + 2)
+        if next > extra.to { break }
+        if u16_at(b, at) == id { return Range { from: at + 4, to: next } }
+        at = next
+    }
+    Range {}
+}
+
+pub fn Archive.family(a: Archive) -> Family { a.family }
+
+/// All entries, folders too, in the order of the directory.
+pub fn Archive.entries(a: Archive) -> [Entry] { a.entries }
+
+/// Names of every entry that isn't a folder, in the order of the directory.
+pub fn Archive.names(a: Archive) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..a.entries.len() { if !a.entries[i].is_folder { out.push(a.entries[i].name.clone()) } }
+    out
+}
+
+/// Whether there is a part with exactly this name.
+pub fn Archive.contains(a: Archive, name: str) -> bool { a.places.contains(name) }
+
+/// The place of a part in [[Archive.entries]].
+pub fn Archive.find(a: Archive, name: str) -> Option<u64> { a.places.get_cloned(name) }
+
+pub fn Archive.comment(a: Archive) -> [u8] { a.bytes[a.comment.from..a.comment.to] }
+
+/// The packed bytes of an entry.
+pub fn Archive.packed(a: Archive, at: u64) -> [u8] {
+    let from = a.entries[at].payload
+    a.bytes[from..from + a.entries[at].packed_size]
+}
+
+/// Bytes that the parts with cells unpack to, for [[Progress.expect]].
+pub fn Archive.cell_bytes(a: Archive) -> u64 {
+    let sum: u64 = 0
+    for i in 0..a.entries.len() { if has_cells(a.entries[i].name) { sum += a.entries[i].size } }
+    sum
+}
+
+/// The bytes of an entry, by its place. What comes out has to have the size and the checksum that the file states.
+pub fn Archive.unpack(a: Archive, at: u64) -> Vec<u8> fails { Error } {
+    let name: view str = a.entries[at].name
+    let size = a.entries[at].size
+    let method = a.entries[at].method
+    if a.entries[at].flags & 1 != 0 { fail error("Failed reading Office part $name: it is encrypted.") }
+    let out: Vec<u8> = []
+    if method == 0 {
+        out.push_bytes(a.packed(at))
+    } else if method == 8 {
+        let options = std.compress.deflate.Options { max_out: size, size_hint: size, max_blocks: std.u64.MAX }
+        try { let _ = std.compress.deflate.inflate_consumed_into(a.packed(at), options, std.compress.deflate.WINDOW, mut out)? } catch {
+            std.compress.deflate.Error.OutputTooLarge => fail wrong_size(name)
+            _ => fail error("Failed reading Office part $name: its packed data is damaged.")
+        }
+    } else {
+        fail error("Failed reading Office part $name: compression method $method is not supported.")
+    }
+    if out.len() != size { fail wrong_size(name) }
+    if std.hash.crc32(out) != a.entries[at].crc { fail error("Failed reading Office part $name: its checksum is wrong.") }
+    out
+}
+
+fn wrong_size(name: str) -> Error {
+    error("Office package part $name decompressed size does not match its declared size.")
+}
+
+/// Reads a part. All reads together, repeated ones too, may give no more than twice what the package may unpack to.
+pub fn Archive.read(mut a: Archive, name: str) -> Vec<u8> fails { Error } {
+    check_entry_name(name)?
+    let .Some(at) = a.find(name) else { fail error("Missing Office package part: $name") }
+    let most = a.family.max_total() * 2
+    if a.entries[at].size > most - a.total_read { fail error("Office package exceeds the $most-byte cumulative read limit.") }
+    a.total_read += a.entries[at].size
+    a.unpack(at)?
+}
+
+/// Reads a part with text, or gives none when there is no such part.
+pub fn Archive.read_text(mut a: Archive, name: str) -> Option<str> fails { Error } {
+    if !a.contains(name) { return .None }
+    let limit = a.family.max_text()
+    let text = decode_text(a.read(name)?)?
+    if text.len() > limit && count_chars(text) > limit {
+        fail error("Office package XML part $name exceeds the $limit-character text limit.")
+    }
+    .Some(text)
+}
+
+fn count_chars(text: str) -> u64 {
+    let b: [u8] = text
+    let count: u64 = 0
+    for i in 0..b.len { if b[i] & 0xc0 != 0x80 { count += 1 } }
+    count
+}
+
+/// A picture, sound or film in a package.
+@derive(Eq, Show)
+pub struct Media { pub path: str, pub mime_type: str, pub size_bytes: u64, pub sha256: str }
+
+/// The parts whose names start with `prefix` and that `wants` picks, in the order of their names.
+pub fn Archive.read_media(mut a: Archive, prefix: str, wants: |str| -> bool) -> Vec<Media> fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..a.entries.len() {
+        let name = a.entries[i].name.clone()
+        if !a.entries[i].is_folder && name.starts_with(prefix) && wants(name) { names.push(move name) }
+    }
+    names.sort()
+    let out: Vec<Media> = []
+    for i in 0..names.len() {
+        let bytes = a.read(names[i])?
+        out.push(Media {
+            path: names[i].clone(), mime_type: media_type_of(bytes, names[i]), size_bytes: bytes.len(), sha256: sha256_hex(bytes),
+        })
+    }
+    out
+}
+
+fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }

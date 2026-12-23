@@ -1,0 +1,11 @@
+namespace office_files
+
+/// Why a file cannot be read or written, in words for the person who opened it.
+@derive(Eq)
+pub struct Error { pub message: str }
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.message) }
+}
+
+fn error(message: str) -> Error { Error { message: message.clone() } }

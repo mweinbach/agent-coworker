@@ -1,0 +1,256 @@
+{
+  "edits": [
+    [
+      "nothing",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "change an attribute",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid=\"2 &lt; 3 &amp; &quot;4&quot;\" x:keep=\"a &amp; b\"><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "add an attribute",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid=\"1\" x:keep=\"a &amp; b\" w:new=\"a\nb\"><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "remove an attribute",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p x:keep=\"a &amp; b\"><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "rename",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:q w:rsid=\"1\" x:keep=\"a &amp; b\"><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:q><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "take out",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "unwrap",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "wrap",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:ins w:id=\"1\"><w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p></w:ins><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "insert at the start",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body><w:p><w:r><w:t>new</w:t></w:r></w:p>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "insert before and after",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:a/><w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><w:b/><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "replace",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:a=\"1\"/><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "append a copy",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/><w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p></w:body></w:document>\n"
+    ],
+    [
+      "append a shallow copy",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/><w:p w:rsid = '1'  x:keep=\"a &amp; b\" ></w:p></w:body></w:document>\n"
+    ],
+    [
+      "fill an empty element",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr><w:pgSz w:w=\"1\"/></w:sectPr></w:body></w:document>\n"
+    ],
+    [
+      "put in order",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:pStyle/><w:keepNext/><w:spacing/><w:jc w:val=\"right\"/></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "make sure of a first child",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:pPr/><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "remove all",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <!-- between --><?note this?><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "change a relation",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId9\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "set a text",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>new</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "set a text with spaces",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t xml:space=\"preserve\"> a  b </w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "set a text with signs",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>&lt;&amp;&gt;&quot;'</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "set no text",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t></w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+    ],
+    [
+      "import",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/><w:p xmlns:y=\"urn:other\"><y:own y:a=\"1\"/><w:r/></w:p></w:body></w:document>\n"
+    ]
+  ],
+  "nodes": [
+    {
+      "attrs": [
+        [
+          "w",
+          "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        ],
+        [
+          "rel",
+          "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        ],
+        [
+          "x",
+          "urn:unknown"
+        ]
+      ],
+      "outer": "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>",
+      "tag": "document",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body>",
+      "tag": "body",
+      "text": "\n  "
+    },
+    {
+      "attrs": [],
+      "outer": "\n  ",
+      "tag": "",
+      "text": ""
+    },
+    {
+      "attrs": [
+        [
+          "rsid",
+          "1"
+        ],
+        [
+          "keep",
+          "a & b"
+        ]
+      ],
+      "outer": "<w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p>",
+      "tag": "p",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr>",
+      "tag": "pPr",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:keepNext/>",
+      "tag": "keepNext",
+      "text": ""
+    },
+    {
+      "attrs": [
+        [
+          "val",
+          "left"
+        ]
+      ],
+      "outer": "<w:jc w:val=\"left\"></w:jc>",
+      "tag": "jc",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:r><w:t>One &lt;two&gt;</w:t></w:r>",
+      "tag": "r",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:t>One &lt;two&gt;</w:t>",
+      "tag": "t",
+      "text": "One <two>"
+    },
+    {
+      "attrs": [],
+      "outer": "One &lt;two&gt;",
+      "tag": "",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<x:odd><![CDATA[<raw>]]></x:odd>",
+      "tag": "?:x:odd",
+      "text": "<raw>"
+    },
+    {
+      "attrs": [],
+      "outer": "<![CDATA[<raw>]]>",
+      "tag": "",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<!-- between -->",
+      "tag": "",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<?note this?>",
+      "tag": "",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p>",
+      "tag": "p",
+      "text": ""
+    },
+    {
+      "attrs": [
+        [
+          "id",
+          "rId4"
+        ]
+      ],
+      "outer": "<w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink>",
+      "tag": "hyperlink",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:r><w:t xml:space=\"preserve\"> three </w:t></w:r>",
+      "tag": "r",
+      "text": ""
+    },
+    {
+      "attrs": [
+        [
+          "space",
+          "preserve"
+        ]
+      ],
+      "outer": "<w:t xml:space=\"preserve\"> three </w:t>",
+      "tag": "t",
+      "text": " three "
+    },
+    {
+      "attrs": [],
+      "outer": " three ",
+      "tag": "",
+      "text": ""
+    },
+    {
+      "attrs": [],
+      "outer": "<w:sectPr/>",
+      "tag": "sectPr",
+      "text": ""
+    }
+  ],
+  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<!-- first --><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships' xmlns:x=\"urn:unknown\"><w:body>\n  <w:p w:rsid = '1'  x:keep=\"a &amp; b\" ><w:pPr><w:keepNext/><w:jc w:val=\"left\"></w:jc></w:pPr><w:r><w:t>One &lt;two&gt;</w:t></w:r><x:odd><![CDATA[<raw>]]></x:odd></w:p><!-- between --><?note this?><w:p><w:hyperlink rel:id=\"rId4\"><w:r><w:t xml:space=\"preserve\"> three </w:t></w:r></w:hyperlink></w:p><w:sectPr/></w:body></w:document>\n"
+}

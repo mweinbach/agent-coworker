@@ -1,0 +1,71 @@
+namespace office_files
+
+priv const MIB: u64 = 1048576
+
+/// Largest file that is opened, in bytes.
+pub const MAX_PACKAGE: u64 = 100 * MIB
+pub const MAX_ENTRIES: u64 = 10000
+/// Largest part with something else than XML, such as a picture.
+pub const MAX_BINARY_PART: u64 = 64 * MIB
+/// Largest XML part of a workbook or presentation, and the characters that are read as text from one.
+pub const MAX_XML_PART: u64 = 8 * MIB
+/// Largest XML part of a Word document. A page takes 5 to 20 KB, so this holds a book of 6000 pages even when every word
+/// has a format of its own.
+pub const MAX_DOCUMENT_PART: u64 = 128 * MIB
+/// A sheet with a million rows and ten columns is about half a gigabyte of XML.
+pub const MAX_CELLS_PART: u64 = 1024 * MIB
+/// How much smaller compression can make the cells of a real sheet. Every row and cell has its own address, so even a sheet
+/// full of zeros stays below this. Files made to fill up memory shrink a thousand times.
+priv const MAX_CELLS_RATIO: u64 = 60
+
+/// What a package holds, which decides how much of it is read.
+@derive(Copy, Eq, Show)
+pub enum Family {
+    /// Any file.
+    Office,
+    /// A text document, whose text may be much longer than that of other files.
+    Document,
+    /// A spreadsheet, whose parts with cells may be much larger than any other part. They have to take up space in the
+    /// file too, so a small file cannot fill up memory.
+    Workbook,
+}
+
+/// Bytes that all parts together may unpack to.
+pub fn Family.max_total(family: Family) -> u64 {
+    match family { .Office => 256 * MIB, .Document => 512 * MIB, .Workbook => 1536 * MIB }
+}
+
+/// Bytes that one part may unpack to.
+pub fn Family.max_part(family: Family, name: str) -> u64 {
+    match family {
+        .Office => usual_max_part(name)
+        .Document => if is_xml_part(name) { MAX_DOCUMENT_PART } else { MAX_BINARY_PART }
+        .Workbook => if has_cells(name) { MAX_CELLS_PART } else { usual_max_part(name) }
+    }
+}
+
+/// Characters of a part that is read as text.
+pub fn Family.max_text(family: Family) -> u64 {
+    match family { .Document => MAX_DOCUMENT_PART, .Office | .Workbook => MAX_XML_PART }
+}
+
+/// Whether a part unpacks to more than a real one of its size in the file does.
+fn Family.is_bomb(family: Family, name: str, size: u64, packed: u64) -> bool {
+    family == .Workbook && size > usual_max_part(name) && size / MAX_CELLS_RATIO > packed
+}
+
+fn usual_max_part(name: str) -> u64 {
+    if !is_xml_part(name) || (has_cells(name) && name != "content.xml") { MAX_BINARY_PART } else { MAX_XML_PART }
+}
+
+/// Whether a part holds the cells of a workbook, which are data more than markup. The data of pivot tables is as large as
+/// the cells it came from.
+pub fn has_cells(name: str) -> bool {
+    name.starts_with("xl/worksheets/sheet") || name.starts_with("xl/pivotCache/") || name == "xl/sharedStrings.xml"
+        || name == "content.xml"
+}
+
+pub fn is_xml_part(name: str) -> bool {
+    let extension = lower_extension(name)
+    extension == "xml" || extension == "rels"
+}

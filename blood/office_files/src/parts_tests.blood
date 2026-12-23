@@ -1,0 +1,312 @@
+namespace office_files
+
+test "saving keeps untouched parts and applies changes" {
+    let new = Package.bare(Archive.empty(.Workbook), .Sheet)
+    new.set(CONTENT_TYPES, "<Types><Override PartName=\"/b.xml\" ContentType=\"b\"/></Types>")
+    new.set("a.bin", [0, 159, 146, 150])
+    new.set("b.xml", "<b/>")
+    let p = Package.open(new.save()?, .Sheet)?
+    assert p.is_unchanged()
+    p.remove("b.xml")?
+    p.add_part("x/c1.xml", "c", "<c/>")?
+    assert p.free_name("x/c", "xml") == "x/c2.xml"
+    assert p.add_relation("x/c1.xml", "image", .Part("a.bin"))? == "rId1"
+    assert p.add_relation("x/c1.xml", "hyperlink", .Address("https://example.com/?a=1&b=2"))? == "rId2"
+    let again = Package.open(p.save()?, .Sheet)?
+    assert again.read("a.bin")? == [0, 159, 146, 150]
+    assert !again.has("b.xml")
+    assert again.text(CONTENT_TYPES)? == "<Types><Override PartName=\"/x/c1.xml\" ContentType=\"c\"/></Types>"
+    let links = again.relations("x/c1.xml")?
+    assert links[0].is("image")
+    assert links[0].path == "a.bin"
+    assert links[1].target == "https://example.com/?a=1&b=2"
+    assert links[1].is_external
+}
+
+test "unchanged parts are copied and removed ones disappear" {
+    let p = Package.empty(.Slide)
+    p.set("a/one.xml", "<one  k='1'/>")
+    p.set("a/two.xml", "<two/>")
+    p.set_type("a/two.xml", "text/two")?
+    let first = p.save()?
+    assert Archive.open(first.clone(), .Office)?.names()[0] == CONTENT_TYPES
+    let again = Package.open(first, .Slide)?
+    assert again.type_of("a/two.xml")? == .Some("text/two")
+    again.remove("a/two.xml")?
+    let second = Package.open(again.save()?, .Slide)?
+    assert second.text("a/one.xml")? == "<one  k='1'/>"
+    assert !second.has("a/two.xml")
+    assert second.type_of("a/two.xml")? == .Some("application/xml")
+}
+
+test "a file that nobody changed is saved byte for byte, also after opening its trees" {
+    provide { std.sys.Host } {
+        let bytes = office_fixtures.bytes("macros.xlsb")?
+        let p = Package.open(bytes.clone(), .Sheet)?
+        let types = p.open_xml(CONTENT_TYPES)?
+        assert p.save()? == bytes
+        let root = p.trees[types].root()
+        p.trees[types].set_attr(root, "new", "1")
+        let saved = p.save()?
+        assert saved != bytes
+        let again = Package.open(saved, .Sheet)?
+        assert again.text(CONTENT_TYPES)?.contains(" new=\"1\"")
+        let before = Package.open(bytes, .Sheet)?
+        assert again.names() == before.names()
+        for name in before.names() { if name != CONTENT_TYPES { assert again.read(name)? == before.read(name)? } }
+    }
+}
+
+test "parts are found without regard to case, and keep the name of the file" {
+    let p = Package.open(build_package([("[content_types].xml", "<Types/>"), ("Word/Document.XML", "<d/>")])?, .Word)?
+    assert p.has("word/document.xml")
+    p.set("word/document.xml", "<e/>")
+    assert p.names() == ["Word/Document.XML", "[content_types].xml"]
+    assert p.text("WORD/DOCUMENT.XML")? == "<e/>"
+    p.remove("word/document.xml")?
+    assert !p.has("Word/Document.XML")
+    let doubled = build_package([("a.xml", "<a/>"), ("A.xml", "<a/>")])?
+    let e = try { Package.open(doubled, .Word)? }
+    assert e is .Err(Error { message: "The file contains the same part twice: A.xml" })
+    let none = try { p.read("word/gone.xml")? }
+    assert none is .Err(Error { message: "The file has no part word/gone.xml." })
+}
+
+test "relations are used again only when asked, and written the way each program does" {
+    let doc = Package.empty(.Word)
+    assert doc.relate("word/document.xml", "image", .Part("word/media/a.png"))? == "rId1"
+    assert doc.relate("word/document.xml", "image", .Part("word/media/a.png"))? == "rId1"
+    assert doc.add_relation("word/document.xml", "image", .Part("word/media/a.png"))? == "rId2"
+    assert doc.relate("word/document.xml", "hyperlink", .Address("https://example.com"))? == "rId3"
+    assert doc.relate("word/document.xml", "hyperlink", .Address("https://example.com"))? == "rId3"
+    assert doc.relations("word/document.xml")?[0].target == "/word/media/a.png"
+    doc.remove_relation("word/document.xml", "rId1")?
+    // The first free id.
+    assert doc.relate("word/document.xml", "commentsExtended", .Part("word/x.xml"))? == "rId1"
+    assert doc.relations("word/document.xml")?[2].kind == "http://schemas.microsoft.com/office/2011/relationships/commentsExtended"
+
+    let deck = Package.empty(.Slide)
+    deck.put_relation("ppt/slides/slide1.xml", "rId7", "slideLayout", .Part("ppt/slideLayouts/slideLayout2.xml"))?
+    assert deck.relate("ppt/slides/slide1.xml", "image", .Part("ppt/media/a.png"))? == "rId8"
+    let relations = deck.relations("ppt/slides/slide1.xml")?
+    assert relations[0].target == "../slideLayouts/slideLayout2.xml"
+    assert relations[0].path == "ppt/slideLayouts/slideLayout2.xml"
+    // Only parts that are there count.
+    assert deck.related("ppt/slides/slide1.xml", "image")? == .None
+    deck.set("ppt/media/a.png", "x")
+    assert deck.related("ppt/slides/slide1.xml", "image")? == .Some("ppt/media/a.png")
+    assert deck.is_linked("ppt/media/a.png")
+    let gone = deck.remove_relations("ppt/slides/slide1.xml", ["image", "video"])?
+    assert gone.len() == 1
+    assert !deck.is_linked("ppt/media/a.png")
+    deck.retarget("ppt/slides/slide1.xml", "rId7", .Address("https://example.com/a b"))?
+    assert deck.relation("ppt/slides/slide1.xml", "rId7")?.unwrap_or(gone[0].clone()).is_external
+}
+
+test "places, strict names and damaged lists" {
+    let p = Package.open(build_package([
+        ("_rels/.rels", "<Relationships xmlns='x'><Relationship Id='a' Type='http://purl.oclc.org/ooxml/officeDocument/relationships/officeDocument' Target='xl/workbook.xml'/></Relationships>"),
+        ("xl/workbook.xml", "<w/>"),
+        ("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id='1' Type='t/link' Target='#Data!A1'/><Relationship Id='2' Type='t/slide' Target='Other.xml#x'/><Relationship Id='3'/><Broken/></Relationships>"),
+        ("xl/_rels/bad.xml.rels", "<Relationships><Relationship"),
+    ])?, .Sheet)?
+    assert p.is_strict()
+    let relations = p.relations("xl/workbook.xml")?
+    assert relations.len() == 2
+    assert relations[0].path == ""
+    assert relations[0].target == "#Data!A1"
+    assert relations[1].path == "xl/Other.xml"
+    let bad = try { p.relations("xl/bad.xml")? }
+    assert bad is .Err(Error { .. })
+    // New names are strict too.
+    let id = p.add_relation("xl/workbook.xml", "worksheet", .Part("xl/worksheets/sheet1.xml"))?
+    assert p.relation("xl/workbook.xml", id)?.unwrap_or(relations[0].clone()).kind == "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet"
+    p.copy_part("xl/workbook.xml", "xl/copy.xml")?
+    p.copy_relations("xl/workbook.xml", "xl/copy.xml") { id => if id == "2" { .Some("xl/own.xml") } else { .None } }?
+    let copied = p.relations("xl/copy.xml")?
+    assert copied[0].target == "#Data!A1"
+    assert copied[1].target == "/xl/own.xml#x"
+    assert copied[2].id == id
+    assert p.text("xl/copy.xml")? == "<w/>"
+}
+
+test "all relations of a part at once" {
+    let p = Package.empty(.Sheet)
+    let _ = p.relate("a.xml", "image", .Part("old.png"))?
+    p.set_relations("a.xml", [
+        NewRelation { id: "x", kind: "table", to: .Part("xl/tables/table1.xml") },
+        NewRelation { id: "y", kind: "hyperlink", to: .Address("https://example.com?a&b") },
+    ])?
+    let relations = p.relations("a.xml")?
+    assert relations.len() == 2
+    assert relations[0].target == "/xl/tables/table1.xml"
+    assert relations[1].target == "https://example.com?a&b"
+}
+
+test "lists with prefixes keep them" {
+    let p = Package.open(build_package([
+        (CONTENT_TYPES, "<t:Types xmlns:t='u'><t:Default Extension='XML' ContentType='a/b'/></t:Types><!-- end </t:Types> -->"),
+        ("a.xml", "<a/>"),
+        ("_rels/a.xml.rels", "<r:Relationships xmlns:r='v'/>"),
+    ])?, .Word)?
+    assert p.type_of("a.xml")? == .Some("a/b")
+    p.set_type("a.xml", "c/d")?
+    p.set_default_type("png", "image/png")?
+    p.set_default_type("xml", "no")?
+    assert p.text(CONTENT_TYPES)? == "<t:Types xmlns:t='u'><t:Default Extension='XML' ContentType='a/b'/><t:Default Extension=\"png\" ContentType=\"image/png\"/><t:Override PartName=\"/a.xml\" ContentType=\"c/d\"/></t:Types><!-- end </t:Types> -->"
+    let _ = p.relate("a.xml", "image", .Part("b.png"))?
+    assert p.text("_rels/a.xml.rels")? == "<r:Relationships xmlns:r='v'><r:Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"/b.png\"/></r:Relationships>"
+}
+
+test "pictures are stored once" {
+    let png: Vec<u8> = []
+    png.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x02\x00\x00\x00\x03")
+    let p = Package.empty(.Word)
+    let name = p.add_image("word/media/", png)?
+    assert p.add_image("word/media/", png)? == name
+    assert name == "word/media/image-${sha256_hex(png)[..12]}.png"
+    assert p.type_of(name)? == .Some("image/png")
+    assert image_size(png) == .Some(PixelSize { width: 258, height: 3 })
+    let e = try { p.add_image("word/media/", "BM")? }
+    assert e is .Err(Error { message: "Only PNG, JPEG, and GIF pictures can be added." })
+}
+
+test "sizes of pictures, and of damaged ones" {
+    assert image_size(b"GIF89a\x05\x00\x07\x01") == .Some(PixelSize { width: 5, height: 263 })
+    let jpeg: Vec<u8> = []
+    jpeg.push_bytes(b"\xff\xd8\xff\xe0\x00\x04ab\xff\xff\xff\xc4\x00\x02\xff\xc2\x00\x0b\x08\x00\x10\x00\x20\x03")
+    assert image_size(jpeg) == .Some(PixelSize { width: 32, height: 16 })
+    for i in 0..jpeg.len() - 1 { assert image_size(jpeg[..i]) == .None }
+    assert image_size(b"\xff\xd8\xff\xe0\x00\x00") == .None
+    assert image_size(b"GIF89a\x00\x00\x07\x01") == .None
+    assert image_size("") == .None
+}
+
+fn chart_file() -> Package fails { Error } {
+    let from = Package.empty(.Word)
+    from.add_part("word/charts/chart1.xml", "chart", "<c/>")?
+    from.add_part("word/embeddings/book.xlsx", "book", "PK")?
+    from.set("word/media/a.png", "png")
+    from.set_default_type("png", "image/png")?
+    let _ = from.relate("word/charts/chart1.xml", "package", .Part("word/embeddings/book.xlsx"))?
+    let _ = from.relate("word/charts/chart1.xml", "image", .Part("word/media/a.png"))?
+    let _ = from.relate("word/charts/chart1.xml", "hyperlink", .Address("https://example.com"))?
+    let _ = from.relate("word/charts/chart1.xml", "image", .Part("word/media/gone.png"))?
+    // A circle.
+    let _ = from.relate("word/media/a.png", "chart", .Part("word/charts/chart1.xml"))?
+    from
+}
+
+test "importing a part brings all that it needs" {
+    let from = Package.open(chart_file()?.save()?, .Word)?
+    let to = Package.empty(.Word)
+    to.set("word/charts/chart1.xml", "<mine/>")
+    let name = to.import_part(from, "word/charts/chart1.xml")?
+    assert name == "word/charts/chart1-2.xml"
+    let saved = Package.open(to.save()?, .Word)?
+    assert saved.text(name)? == "<c/>"
+    assert saved.type_of(name)? == .Some("chart")
+    assert saved.type_of("word/embeddings/book.xlsx")? == .Some("book")
+    assert saved.type_of("word/media/a.png")? == .Some("image/png")
+    let relations = saved.relations(name)?
+    assert relations[0].path == "word/embeddings/book.xlsx"
+    assert relations[1].target == "/word/media/a.png"
+    assert relations[2].target == "https://example.com"
+    assert relations[3].target == "/word/media/gone.png"
+    assert saved.relations("word/media/a.png")?[0].path == name
+    assert saved.text("word/charts/chart1.xml")? == "<mine/>"
+}
+
+test "too many parts are not imported" {
+    let from = Package.empty(.Slide)
+    for i in 0..201 {
+        from.set("p$i.xml", "<p/>")
+        let _ = from.relate("p$i.xml", "next", .Part("p${i + 1}.xml"))?
+    }
+    let to = Package.empty(.Slide)
+    let e = try { to.import_part(from, "p0.xml")? }
+    assert e is .Err(Error { message: "What you copied is made of too many parts." })
+}
+
+test "an excerpt has only the parts that are wanted, as they are now" {
+    let from = chart_file()?
+    from.origin = 7
+    let tree = from.open_xml("word/charts/chart1.xml")?
+    let root = from.trees[tree].root()
+    from.trees[tree].set_attr(root, "k", "v")
+    let part = from.excerpt() { name => name.starts_with("word/charts/") }?
+    assert part.names() == ["word/charts/_rels/chart1.xml.rels", "word/charts/chart1.xml"]
+    assert part.text("word/charts/chart1.xml")? == "<c k=\"v\"/>"
+    assert part.is_same_file(from)
+    assert !Package.empty(.Word).is_same_file(Package.empty(.Word))
+}
+
+test "undo and redo of parts and trees" {
+    let p = Package.open(chart_file()?.save()?, .Word)?
+    let chart = p.open_xml("word/charts/chart1.xml")?
+    let start = p.version()
+    assert p.version() == start
+    let root = p.trees[chart].root()
+    p.trees[chart].set_attr(root, "a", "1")
+    p.set("new.bin", "new")
+    let second = p.version()
+    assert second != start
+    assert p.changed_parts(start) == .Some(["word/charts/chart1.xml", "new.bin"])
+    // A tree that is made after the first version.
+    let types = p.open_xml(CONTENT_TYPES)?
+    p.set_type("new.bin", "new/type")?
+    p.remove("word/media/a.png")?
+    p.set("new.bin", "newer")
+    let third = p.version()
+    let last = p.save()?
+    assert p.cost_since(start) > 0
+
+    assert p.restore(start)
+    assert p.is_unchanged()
+    assert p.trees[types].is_unchanged()
+    assert p.changed_parts(start) == .Some([])
+    assert p.restore(third)
+    assert p.save()? == last
+    assert p.restore(second)
+    assert p.text("new.bin")? == "new"
+    assert p.has("word/media/a.png")
+    assert p.type_of("new.bin")? == .None
+    assert p.open_xml(CONTENT_TYPES)? == types
+
+    // After a change, what was undone is gone.
+    p.trees[chart].set_attr(root, "a", "2")
+    let other = p.version()
+    assert !p.restore(third)
+    assert p.restore(start)
+    assert p.restore(other)
+    assert p.text("word/charts/chart1.xml")? == "<c a=\"2\"/>"
+    p.forget_before(second)
+    assert !p.restore(start)
+    assert p.restore(second)
+    assert p.text("word/charts/chart1.xml")? == "<c a=\"1\"/>"
+    p.forget_before(other)
+    assert p.restore(other)
+    assert p.text("new.bin")? == "new"
+}
+
+test "a tree that replaces a part, and packed content" {
+    let p = Package.empty(.Sheet)
+    let tree = p.set_xml("a.xml", Xml.parse("<a>1</a>", .Sheet)?)?
+    let root = p.trees[tree].root()
+    p.trees[tree].set_text(root, "2")
+    let packed = Packed.new("<b>")
+    packed.append(Packed.new("text"))
+    packed.close("</b>")
+    p.set_packed("b.xml", packed)
+    let again = Package.open(p.save()?, .Sheet)?
+    assert again.text("a.xml")? == "<a>2</a>"
+    assert again.text("b.xml")? == "<b>text</b>"
+    assert p.text("b.xml")? == "<b>text</b>"
+}
+
+test "a part that could not be read again is not saved" {
+    let p = Package.empty(.Sheet)
+    p.set("xl/styles.xml", Vec.filled<u8>(MAX_XML_PART + 1, 32))
+    let e = try { p.save()? }
+    assert e is .Err(Error { message: "The file would become too large to open again." })
+}

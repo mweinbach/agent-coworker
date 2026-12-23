@@ -1,0 +1,186 @@
+{
+  "entities": [
+    [
+      "a &amp;&lt;&gt;&quot;&apos;",
+      "a &<>\"'"
+    ],
+    [
+      "&#65;&#x42;&#x1F600;",
+      "AB😀"
+    ],
+    [
+      "plain",
+      "plain"
+    ],
+    [
+      "",
+      ""
+    ],
+    [
+      "a&#10;b",
+      "a\nb"
+    ]
+  ],
+  "entries": [
+    [
+      "word/document.xml",
+      true
+    ],
+    [
+      "",
+      {
+        "error": "Office package contains an empty or NUL-terminated entry path."
+      }
+    ],
+    [
+      "a\u0000b",
+      {
+        "error": "Office package contains an empty or NUL-terminated entry path."
+      }
+    ],
+    [
+      "/a",
+      {
+        "error": "Office package contains unsafe path separator or root prefix: /a"
+      }
+    ],
+    [
+      "a\\b",
+      {
+        "error": "Office package contains unsafe path separator or root prefix: a\\b"
+      }
+    ],
+    [
+      "C:a",
+      {
+        "error": "Office package contains drive-prefixed entry path: C:a"
+      }
+    ],
+    [
+      "a/../b",
+      {
+        "error": "Office package contains path traversal segment in entry: a/../b"
+      }
+    ],
+    [
+      "..",
+      {
+        "error": "Office package contains path traversal segment in entry: .."
+      }
+    ],
+    [
+      "a..b",
+      true
+    ],
+    [
+      "folder/",
+      true
+    ],
+    [
+      "ü/日本.xml",
+      true
+    ]
+  ],
+  "paths": [
+    {
+      "list": "_rels/.rels",
+      "owner": "",
+      "to": [
+        "media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "b/c",
+        "a/b",
+        ""
+      ]
+    },
+    {
+      "list": "word/_rels/document.xml.rels",
+      "owner": "word/document.xml",
+      "to": [
+        "word/media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "word/b/c",
+        "word/a/b",
+        "word"
+      ]
+    },
+    {
+      "list": "word/_rels/document.xml.rels",
+      "owner": "/word/document.xml",
+      "to": [
+        "word/media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "word/b/c",
+        "word/a/b",
+        "word"
+      ]
+    },
+    {
+      "list": "ppt/slides/_rels/slide1.xml.rels",
+      "owner": "ppt/slides/slide1.xml",
+      "to": [
+        "ppt/slides/media/a.png",
+        "ppt/media/a.png",
+        "xl/a.xml",
+        "x",
+        "ppt/slides/b/c",
+        "ppt/slides/a/b",
+        "ppt/slides"
+      ]
+    },
+    {
+      "list": "b/_rels/c.xml.rels",
+      "owner": "a/../b/c.xml",
+      "to": [
+        "b/media/a.png",
+        "media/a.png",
+        "xl/a.xml",
+        "x",
+        "b/b/c",
+        "b/a/b",
+        "b"
+      ]
+    }
+  ],
+  "spaces": [
+    [
+      "",
+      ""
+    ],
+    [
+      " a ",
+      "a"
+    ],
+    [
+      "a\n\t b",
+      "a b"
+    ],
+    [
+      "a b 　c",
+      "a b c"
+    ],
+    [
+      "​a",
+      "​a"
+    ],
+    [
+      "a\u001fb",
+      "a\u001fb"
+    ]
+  ],
+  "targets": [
+    "media/a.png",
+    "../media/a.png",
+    "/xl/a.xml",
+    "../../../x",
+    "./b//c",
+    "a\\b",
+    ""
+  ]
+}

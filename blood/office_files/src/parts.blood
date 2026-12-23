@@ -1,0 +1,479 @@
+namespace office_files
+
+/// Where the content of a part is.
+@derive(Copy, Eq)
+enum Held {
+    /// There is no such part, or not anymore.
+    Gone,
+    /// In an entry of the archive.
+    Entry,
+    /// In [[Package.blobs]].
+    Bytes,
+    /// In [[Package.packed]].
+    Packed,
+}
+
+@derive(Copy, Eq)
+struct Content { held: Held, at: u32 = 0 }
+
+struct Part {
+    name: str,
+    content: Content,
+    /// The tree in [[Package.trees]] that was made from this content, or [[NONE]].
+    tree: u32 = NONE,
+}
+
+/// What a tree was made from.
+@derive(Copy)
+struct TreeNote {
+    part: u32,
+    content: Content,
+    /// The tree as it was read. Kept only for trees that were made after the first version of the package.
+    first: Option<XmlVersion>,
+}
+
+/// A state of a [[Package]] that it can go back to.
+@derive(Copy, Eq, Hash, Show)
+pub struct PackageVersion { priv state: u64 }
+
+struct Snapshot { state: u64, parts: Vec<Content>, trees: Vec<XmlVersion> }
+
+/// An open Office file: its parts, their relations, and their types.
+///
+/// Parts are found by their name without regard to its case. They stay packed until they are read, and a part that nobody
+/// changes goes into the saved file with its packed bytes.
+///
+/// [[Package.open_xml]] makes a part into a tree once, and gives its place in [[Package.trees]]. Changes to that tree are
+/// changes to the part, so nothing has to be put back:
+///
+///     let main = package.open_xml("word/document.xml")?
+///     package.trees[main].set_text(node, "New")
+///     let file = package.save()?
+///
+/// For undo, [[Package.version]] marks a state of all parts and [[Package.restore]] goes back to it, or forward again. That
+/// needs memory only for what changed. A copy of the whole package is a real copy with all bytes of the file, so it is for
+/// when two of them have to live on.
+pub struct Package {
+    /// The trees that [[Package.open_xml]] made. None is ever taken out.
+    pub trees: Vec<Xml>,
+    /// A number that the caller gives to a file that it opened. Copies have the same.
+    pub origin: u64 = 0,
+    priv dialect: Dialect,
+    priv archive: Archive,
+    /// The entries of the archive in their order, and then the new parts. None is ever taken out.
+    priv parts: Vec<Part>,
+    /// By name in small letters.
+    priv places: std.BTreeMap<str, u32>,
+    priv blobs: Vec<Vec<u8>>,
+    priv packed: Vec<Packed>,
+    priv notes: Vec<TreeNote>,
+    priv snapshots: Vec<Snapshot>,
+    /// The last snapshot that was made or restored.
+    priv at: u64 = 0,
+    priv next_state: u64 = 1,
+}
+
+pub const CONTENT_TYPES: str = "[Content_Types].xml"
+
+/// Opens a file. The dialect says what it is: a document, a workbook or a presentation, which also sets how large its parts
+/// may be.
+pub fn Package.open(move bytes: Vec<u8>, dialect: Dialect) -> Package fails { Error } {
+    Package.from_archive(Archive.open(move bytes, dialect.family())?, dialect)?
+}
+
+/// How much is read from a file of this kind.
+fn Dialect.family(dialect: Dialect) -> Family {
+    match dialect { .Word => .Document, .Sheet => .Workbook, .Slide => .Office }
+}
+
+/// A package with nothing in it.
+fn Package.bare(move archive: Archive, dialect: Dialect) -> Package {
+    Package {
+        trees: [], dialect, archive, parts: [], places: std.BTreeMap.new(), blobs: [], packed: [], notes: [], snapshots: [],
+    }
+}
+
+fn Package.from_archive(move archive: Archive, dialect: Dialect) -> Package fails { Error } {
+    let p = Package.bare(move archive, dialect)
+    for i in 0..p.archive.entries.len() {
+        let name = "${p.archive.entries[i].name}"
+        let key = std.text.ascii_lower_str(name)
+        if p.places.contains(key) { fail error("The file contains the same part twice: $name") }
+        p.places.insert(key, i.to_u32())
+        p.parts.push(Part { name, content: Content { held: .Entry, at: i.to_u32() } })
+    }
+    p
+}
+
+/// A package with only a list of types, which knows those of relations and XML.
+pub fn Package.empty(dialect: Dialect) -> Package {
+    let p = Package.bare(Archive.empty(dialect.family()), dialect)
+    p.set(CONTENT_TYPES, "$XML_START<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>")
+    p
+}
+
+pub fn Package.dialect(p: Package) -> Dialect { p.dialect }
+
+/// Whether both are copies of the same opened file, whatever changed since. The caller tells files apart with
+/// [[Package.origin]].
+pub fn Package.is_same_file(p: Package, other: Package) -> bool { p.origin != 0 && p.origin == other.origin }
+
+fn Package.find(p: Package, name: str) -> Option<u64> {
+    let at = p.places.get_cloned(std.text.ascii_lower_str(name))?.to_u64()
+    if p.parts[at].content.held == .Gone { .None } else { .Some(at) }
+}
+
+fn missing(name: str) -> Error { error("The file has no part $name.") }
+
+fn Package.must_find(p: Package, name: str) -> u64 fails { Error } {
+    let .Some(at) = p.find(name) else { fail missing(name) }
+    at
+}
+
+pub fn Package.has(p: Package, name: str) -> bool { p.find(name).is_some() }
+
+/// How the file writes the name of a part, or `name` for a part that isn't there.
+pub fn Package.spelled(p: Package, name: str) -> str {
+    match p.places.get_cloned(std.text.ascii_lower_str(name)) { .Some(at) => "${p.parts[at.to_u64()].name}", .None => "$name" }
+}
+
+/// The names of all parts, sorted.
+pub fn Package.names(p: Package) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..p.parts.len() {
+        if p.parts[i].content.held != .Gone && !p.parts[i].name.ends_with("/") { names.push("${p.parts[i].name}") }
+    }
+    names.sort()
+    names
+}
+
+/// Whether the file has a digital signature, which any change would break.
+pub fn Package.is_signed(p: Package) -> bool {
+    for i in 0..p.parts.len() {
+        if p.parts[i].content.held != .Gone && p.parts[i].name.starts_with("_xmlsignatures/") { return true }
+    }
+    false
+}
+
+/// Bytes that the parts with cells unpack to, for [[Progress.expect]].
+pub fn Package.cell_bytes(p: Package) -> u64 { p.archive.cell_bytes() }
+
+/// The content of a part, with all changes.
+pub fn Package.read(p: Package, name: str) -> Vec<u8> fails { Error } { p.bytes_at(p.must_find(name)?)? }
+
+fn Package.is_edited(p: Package, at: u64) -> bool {
+    let tree = p.parts[at].tree
+    tree != NONE && !p.trees[tree.to_u64()].is_unchanged()
+}
+
+fn Package.bytes_at(p: Package, at: u64) -> Vec<u8> fails { Error } {
+    if p.is_edited(at) { return std.bytes.of_str(p.trees[p.parts[at].tree.to_u64()].write()?) }
+    let place = p.parts[at].content.at.to_u64()
+    match p.parts[at].content.held {
+        .Entry => p.archive.unpack(place)?
+        .Bytes => p.blobs[place].clone()
+        .Packed => p.packed[place].unpack()
+        .Gone => fail missing(p.parts[at].name)
+    }
+}
+
+/// The content of a part as text.
+pub fn Package.text(p: Package, name: str) -> str fails { Error } {
+    let at = p.must_find(name)?
+    if p.is_edited(at) { return p.trees[p.parts[at].tree.to_u64()].write()? }
+    p.text_at(at)?
+}
+
+fn Package.text_at(p: Package, at: u64) -> str fails { Error } {
+    decode_text(p.bytes_at(at)?) catch { Error { message } => fail error("${p.parts[at].name}: $message") }
+}
+
+/// A tree of its own from a part, for reading from a package that can't be changed. [[Package.open_xml]] is quicker when a
+/// part is needed more than once.
+pub fn Package.read_xml(p: Package, name: str) -> Xml fails { Error } {
+    let at = p.must_find(name)?
+    let text = p.text(name)?
+    p.parse(at, move text)?
+}
+
+fn Package.parse(p: Package, at: u64, move text: str) -> Xml fails { Error } {
+    // Lists of relations and types have the same names in every file, and the local ones are easiest.
+    let is_list = p.parts[at].name.ends_with(".rels") || p.parts[at].name == CONTENT_TYPES
+    let dialect: Dialect = if is_list { .Sheet } else { p.dialect }
+    Xml.parse(move text, dialect) catch { Error { message } => fail error("${p.parts[at].name}: $message") }
+}
+
+/// The place of a part's tree in [[Package.trees]]. A part has one tree, so changes that others made to it are there.
+pub fn Package.open_xml(mut p: Package, name: str) -> u64 fails { Error } {
+    let at = p.must_find(name)?
+    if p.parts[at].tree != NONE { return p.parts[at].tree.to_u64() }
+    let text = p.text_at(at)?
+    let tree = p.parse(at, move text)?
+    p.attach(at, move tree)
+}
+
+/// Makes a tree that of a part.
+fn Package.attach(mut p: Package, at: u64, move tree: Xml) -> u64 {
+    let first: Option<XmlVersion> = if p.snapshots.is_empty() { .None } else { .Some(tree.version()) }
+    let place = p.trees.len()
+    p.trees.push(tree)
+    p.notes.push(TreeNote { part: at.to_u32(), content: p.parts[at].content, first })
+    p.parts[at].tree = place.to_u32()
+    place
+}
+
+/// The place of a part, which is there from now on.
+fn Package.make_part(mut p: Package, name: str) -> u64 {
+    let key = std.text.ascii_lower_str(name)
+    if p.places.get_cloned(key) is .Some(at) { return at.to_u64() }
+    let at = p.parts.len()
+    p.places.insert(key, at.to_u32())
+    p.parts.push(Part { name: "$name", content: Content { held: .Gone } })
+    at
+}
+
+fn Package.set_content(mut p: Package, name: str, content: Content) -> u64 {
+    let at = p.make_part(name)
+    p.parts[at].content = content
+    p.parts[at].tree = NONE
+    at
+}
+
+/// Replaces the content of a part, or adds it. Its tree is a new one from then on.
+pub fn Package.set(mut p: Package, name: str, bytes: [u8]) {
+    let own: Vec<u8> = []
+    own.push_bytes(bytes)
+    p.blobs.push(own)
+    let _ = p.set_content(name, Content { held: .Bytes, at: (p.blobs.len() - 1).to_u32() })
+}
+
+/// Replaces the content of a part with bytes that are packed already.
+pub fn Package.set_packed(mut p: Package, name: str, move content: Packed) requires content.is_closed {
+    p.packed.push(content)
+    let _ = p.set_content(name, Content { held: .Packed, at: (p.packed.len() - 1).to_u32() })
+}
+
+/// Replaces the content of a part with a tree, and gives its place in [[Package.trees]].
+pub fn Package.set_xml(mut p: Package, name: str, move tree: Xml) -> u64 fails { Error } {
+    let text = tree.write()?
+    p.set(name, text)
+    let at = p.make_part(name)
+    p.attach(at, move tree)
+}
+
+/// Adds a part with its type.
+pub fn Package.add_part(mut p: Package, name: str, mime_type: str, bytes: [u8]) fails { Error } {
+    p.set(name, bytes)
+    p.set_type(name, mime_type)?
+}
+
+/// Takes out a part with its own relations and its type. Relations that lead to it stay.
+pub fn Package.remove(mut p: Package, name: str) fails { Error } {
+    for gone in [name.clone(), relations_path(name)] {
+        if p.find(gone) is .Some(at) {
+            p.parts[at].content = Content { held: .Gone }
+            p.parts[at].tree = NONE
+        }
+    }
+    p.remove_type(name)?
+}
+
+/// Gives another part the same content, and the same type. No bytes are copied when the part is unchanged. Relations are
+/// for [[Package.copy_relations]].
+pub fn Package.copy_part(mut p: Package, from: str, to: str) fails { Error } {
+    let at = p.must_find(from)?
+    if p.is_edited(at) {
+        let bytes = p.bytes_at(at)?
+        p.set(to, bytes)
+    } else {
+        let content = p.parts[at].content
+        let _ = p.set_content(to, content)
+    }
+    if p.type_of(from)? is .Some(mime_type) { p.set_type(to, mime_type)? }
+}
+
+/// The first free name such as `ppt/slides/slide7.xml`, counted from 1.
+pub fn Package.free_name(p: Package, stem: str, extension: str) -> str {
+    loop (n: u64 = 1) {
+        let name = "$stem$n.$extension"
+        if !p.has(name) { return name }
+        continue(n + 1)
+    }
+}
+
+/// A free name for a copy of a part: its own, or `image-2.png` and so on.
+pub fn Package.free_copy_name(p: Package, name: str) -> str {
+    if !p.has(name) { return "$name" }
+    let extension = extension_of(name)
+    let stem = if extension == "" { "$name" } else { "${name[..name.len() - extension.len() - 1]}" }
+    let ending = if extension == "" { "bin" } else { "$extension" }
+    loop (n: u64 = 2) {
+        let free = "$stem-$n.$ending"
+        if !p.has(free) { return free }
+        continue(n + 1)
+    }
+}
+
+/// Stores a picture in a folder such as `word/media/`, and gives the name of its part. The same picture is stored once.
+pub fn Package.add_image(mut p: Package, folder: str, bytes: [u8]) -> str fails { Error } {
+    let .Some(kind) = image_type(bytes) else { fail error("Only PNG, JPEG, and GIF pictures can be added.") }
+    let hash = sha256_hex(bytes)
+    let name = "${folder}image-${hash[..12]}.${kind.extension}"
+    if !p.has(name) { p.set(name, bytes) }
+    p.set_default_type(kind.extension, kind.mime_type)?
+    name
+}
+
+priv const MAX_IMPORTED_PARTS: u64 = 200
+
+/// Copies a part of another package, and all parts that it leads to. Gives its name here. Parts keep their name when it is
+/// free.
+pub fn Package.import_part(mut p: Package, from: Package, name: str) -> str fails { Error } {
+    let _ = from.must_find(name)?
+    let names: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let first = p.reserve_copy(from.spelled(name))
+    names.insert(from.spelled(name), "$first")
+    let queue: Vec<str> = [from.spelled(name)]
+    while queue.try_pop() is .Some(old) {
+        let new = names.get_cloned(old) ?? ""
+        p.take_content(from, from.must_find(old)?, new)?
+        p.set_type(new, from.type_of(old)? ?? "application/octet-stream")?
+        let list = relations_path(old)
+        if !from.has(list) { continue }
+        let xml = from.read_xml(list)?
+        for node in xml.elements(xml.root()) {
+            if xml.attr_is(node, "TargetMode", "External") { continue }
+            let target = xml.attr(node, "Target") ?? ""
+            let place = place_in(target)
+            let written = "${target[..target.len() - place.len()]}"
+            let part = from.spelled(resolve_target(old, written))
+            if written == "" || !from.has(part) { continue }
+            if !names.contains(part) {
+                if names.len() >= MAX_IMPORTED_PARTS { fail error("What you copied is made of too many parts.") }
+                names.insert("$part", p.reserve_copy(part))
+                queue.push("$part")
+            }
+            xml.set_attr(node, "Target", "/${names.get_cloned(part) ?? ""}$place")
+        }
+        p.set(relations_path(new), xml.write()?)
+    }
+    first
+}
+
+/// A free name, taken from now on.
+fn Package.reserve_copy(mut p: Package, name: str) -> str {
+    let free = p.free_copy_name(name)
+    p.set(free, "")
+    free
+}
+
+/// The content of a part of another package, packed as it is there.
+fn Package.take_content(mut p: Package, from: Package, at: u64, name: str) fails { Error } {
+    let place = from.parts[at].content.at.to_u64()
+    if !from.is_edited(at) {
+        if from.parts[at].content.held == .Packed {
+            p.set_packed(name, from.packed[place].clone())
+            return
+        }
+        if from.entry_packed(at) is .Some(packed) {
+            p.set_packed(name, packed)
+            return
+        }
+    }
+    p.set(name, from.bytes_at(at)?)
+}
+
+/// The packed bytes of an unchanged part. None when they aren't packed the usual way.
+fn Package.entry_packed(p: Package, at: u64) -> Option<Packed> {
+    let place = p.parts[at].content.at.to_u64()
+    if p.parts[at].content.held != .Entry || p.archive.entries[place].method != 8 { return .None }
+    let deflated: Vec<u8> = []
+    deflated.push_bytes(p.archive.packed(place))
+    .Some(Packed { deflated, crc: p.archive.entries[place].crc, size: p.archive.entries[place].size, is_closed: true })
+}
+
+/// A package with only some of the parts, as they are now: what a clipboard needs. It is of the same [[Package.origin]].
+pub fn Package.excerpt(p: Package, wants: |str| -> bool) -> Package fails { Error } {
+    let out = Package.bare(Archive.empty(p.dialect.family()), p.dialect)
+    out.origin = p.origin
+    for name in p.names() { if wants(name) { out.take_content(p, p.must_find(name)?, name)? } }
+    out
+}
+
+/// Whether the file is as it was opened.
+pub fn Package.is_unchanged(p: Package) -> bool {
+    let entries = p.archive.entries.len()
+    if p.archive.bytes.is_empty() { return false }
+    for i in 0..p.parts.len() {
+        let content = p.parts[i].content
+        if i >= entries {
+            if content.held != .Gone { return false }
+        } else if content.held != .Entry || content.at.to_u64() != i || p.is_edited(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// The package as a file. Parts keep their order and new ones follow. A package that nobody changed is written as it was
+/// read, byte for byte. What this gives can be opened again.
+pub fn Package.save(p: Package) -> Vec<u8> fails { Error } {
+    if p.is_unchanged() { return p.archive.bytes.clone() }
+    let w = ArchiveWriter.new()
+    let entries = p.archive.entries.len()
+    for i in 0..entries { p.write_part(mut w, i)? }
+    // Readers expect the types first.
+    if p.places.get_cloned(std.text.ascii_lower_str(CONTENT_TYPES)) is .Some(at) {
+        if at.to_u64() >= entries { p.write_part(mut w, at.to_u64())? }
+    }
+    let added: Vec<(str, u64)> = []
+    for i in entries..p.parts.len() { if p.parts[i].name != CONTENT_TYPES { added.push(("${p.parts[i].name}", i)) } }
+    added.sort()
+    for i in 0..added.len() { p.write_part(mut w, added[i].1)? }
+    let archive = Archive.open(w.finish(p.archive.comment())?, p.archive.family())?
+    move archive.bytes
+}
+
+fn Package.write_part(p: Package, mut w: ArchiveWriter, at: u64) fails { Error } {
+    let name: view str = p.parts[at].name
+    let content = p.parts[at].content
+    let place = content.at.to_u64()
+    if content.held == .Gone { return }
+    if !p.is_edited(at) {
+        if content.held == .Packed {
+            p.check_size(name, p.packed[place].len())?
+            w.add_packed(name, p.packed[place])
+            return
+        }
+        if content.held == .Entry && place == at {
+            w.add_entry(p.archive, place)
+            return
+        }
+        if p.entry_packed(at) is .Some(packed) {
+            w.add_packed(name, packed)
+            return
+        }
+    }
+    let bytes = p.bytes_at(at)?
+    p.check_size(name, bytes.len())?
+    w.add(name, bytes, !is_packed_format(name))
+}
+
+fn Package.check_size(p: Package, name: str, size: u64) fails { Error } {
+    if size > p.archive.family().max_part(name) { fail error("The file would become too large to open again.") }
+}
+
+/// Whether files of this name are packed already, so that packing them again is only slow.
+fn is_packed_format(name: str) -> bool {
+    match lower_extension(name) {
+        "png" | "jpg" | "jpeg" | "gif" | "xlsx" | "mp4" | "m4v" | "mov" | "m4a" | "mp3" | "wmv" | "webm" | "aac" => true
+        _ => false
+    }
+}
+
+/// A file from parts with text, in this order.
+pub fn build_package(parts: [(str, str)]) -> Vec<u8> fails { Error } {
+    let w = ArchiveWriter.new()
+    for i in 0..parts.len { w.add(parts[i].0, parts[i].1, true) }
+    w.finish("")?
+}

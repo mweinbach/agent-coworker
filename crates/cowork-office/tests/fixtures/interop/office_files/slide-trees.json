@@ -1,0 +1,25 @@
+{
+  "edits": [
+    [
+      "nothing",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld name=\"One\"><p:spTree><p:sp><p:txBody><a:bodyPr wrap=\"none\"/><a:p><a:r><a:t>Text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr/></p:sld>"
+    ],
+    [
+      "insert after",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:first/><p:cSld name=\"One\"><p:spTree><p:sp><p:txBody><a:bodyPr wrap=\"none\"/><a:p><a:r><a:t>Text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr/><p:transition/></p:sld>"
+    ],
+    [
+      "make sure",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld name=\"Two &amp; &lt;three&gt;\"><p:spTree><p:sp><p:txBody><a:bodyPr wrap=\"none\"/><a:p><a:r><a:t>Text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr/><p:timing a=\"1\"/></p:sld>"
+    ],
+    [
+      "change",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld name=\"One\"><p:spTree><p:sp><p:txBody><a:bodyPr/><a:p><a:r><a:t>a\tb &amp; \"c\"</a:t></a:r></a:p><a:p><a:endParaRPr lang=\"de\"/></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr/></p:sld>"
+    ],
+    [
+      "remove",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld name=\"One\"/></p:sld>"
+    ]
+  ],
+  "source": "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld name=\"One\"><p:spTree><p:sp><p:txBody><a:bodyPr wrap=\"none\"/><a:p><a:r><a:t>Text</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr/></p:sld>"
+}

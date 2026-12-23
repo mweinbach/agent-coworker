@@ -1,0 +1,252 @@
+namespace office_files
+
+/// A part that is packed in pieces, so that a change packs only its own piece again. Pieces that follow each other make up
+/// one packed part.
+pub struct Packed {
+    priv deflated: Vec<u8>,
+    priv crc: u32,
+    priv size: u64,
+    /// Nothing can follow.
+    priv is_closed: bool = false,
+}
+
+/// Packs a piece that does not depend on the ones before it.
+pub fn Packed.new(text: [u8]) -> Packed { pack(text, 6) }
+
+/// Takes less time but more memory, for text that will change again.
+pub fn Packed.quick(text: [u8]) -> Packed { pack(text, 1) }
+
+/// Bytes when unpacked.
+pub fn Packed.len(p: Packed) -> u64 { p.size }
+
+/// Bytes that it takes up.
+pub fn Packed.packed_len(p: Packed) -> u64 { p.deflated.len() }
+
+/// Puts a piece at the end.
+pub fn Packed.append(mut p: Packed, piece: Packed) requires !p.is_closed {
+    p.deflated.push_bytes(piece.deflated)
+    p.crc = joined_crc(p.crc, piece.crc, piece.size)
+    p.size += piece.size
+    p.is_closed = piece.is_closed
+}
+
+/// Puts the last text at the end, which makes it a part that [[Package.set_packed]] takes.
+pub fn Packed.close(mut p: Packed, tail: [u8]) requires !p.is_closed {
+    std.compress.deflate.deflate_level_into(tail, 6, mut p.deflated)
+    p.crc = joined_crc(p.crc, std.hash.crc32(tail), tail.len)
+    p.size += tail.len
+    p.is_closed = true
+}
+
+pub fn Packed.unpack(p: Packed) -> Vec<u8> {
+    let options = std.compress.deflate.Options { max_out: p.size, size_hint: p.size, max_blocks: std.u64.MAX }
+    if p.is_closed { return std.compress.deflate.inflate(p.deflated, options) ?? [] }
+    let whole = p.deflated.clone()
+    whole.push_bytes(LAST_BLOCK)
+    std.compress.deflate.inflate(whole, options) ?? []
+}
+
+/// An empty block that ends a stream, from the start of a byte.
+priv const LAST_BLOCK: [u8; 5] = [1, 0, 0, 255, 255]
+
+fn pack(text: [u8], level: u8) -> Packed {
+    let deflated: Vec<u8> = []
+    if text.len > 0 {
+        std.compress.deflate.deflate_level_into(text, level, mut deflated)
+        if !open_end(mut deflated) { deflated = stored_blocks(text) }
+    }
+    Packed { deflated, crc: std.hash.crc32(text), size: text.len }
+}
+
+/// Makes a finished stream one that more blocks can follow: its last block isn't marked as the last anymore, and an empty
+/// block fills up its last byte. False when the stream isn't understood.
+fn open_end(mut stream: Vec<u8>) -> bool {
+    let .Some((last, end)) = find_last_block(stream) else { return false }
+    let at = last / 8
+    stream[at] = stream[at] & (255 - (1u64 << (last % 8))).to_u8()
+    // The empty block needs 3 bits for its head.
+    let size = (end + 3 + 7) / 8
+    Vec.resize_u8(mut stream, size, 0)
+    stream.push_bytes(LAST_BLOCK[1..])
+    true
+}
+
+/// Text that isn't packed, in blocks that others can follow.
+fn stored_blocks(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len + text.len / 8192 + 8)
+    let at: u64 = 0
+    while at < text.len {
+        let size = std.num.min(text.len - at, 65535)
+        out.push(0)
+        out.push_u16_le(size.to_u16())
+        out.push_u16_le((65535 - size).to_u16())
+        out.push_bytes(text[at..at + size])
+        at += size
+    }
+    out
+}
+
+/// Bits of a packed stream.
+@derive(Copy)
+struct BitReader { data: [u8], at: u64 = 0 }
+
+/// The next 32 bits or more. After the end come zeros.
+@inline
+fn BitReader.peek(r: BitReader) -> u64 {
+    let at = r.at / 8
+    if at + 8 <= r.data.len { return std.bytes.load_u64_le(r.data, at) >> (r.at % 8) }
+    let bits: u64 = 0
+    for i in at..r.data.len { bits = bits | (r.data[i].to_u64() << ((i - at) * 8)) }
+    bits >> (r.at % 8)
+}
+
+@inline
+fn BitReader.take(mut r: BitReader, count: u64) -> u64 {
+    let bits = r.peek() & ((1u64 << count) - 1)
+    r.at += count
+    bits
+}
+
+/// The symbol and the length of each code, by the next 15 bits: `symbol * 16 + length`.
+struct Codes { table: Vec<u16>, mask: u64 }
+
+fn Codes.new(lengths: [u8]) -> Codes {
+    let counts: [u64; 16] = [0; 16]
+    let longest: u64 = 1
+    for i in 0..lengths.len {
+        let length = lengths[i].to_u64()
+        counts[length] += 1
+        longest = std.num.max(longest, length)
+    }
+    counts[0] = 0
+    let next: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    for length in 1..16 {
+        code = (code + counts[length - 1]) << 1
+        next[length] = code
+    }
+    let size = 1u64 << longest
+    let table: Vec<u16> = Vec.filled(size, 0)
+    for symbol in 0..lengths.len {
+        let length = lengths[symbol].to_u64()
+        if length == 0 { continue }
+        let own = next[length]
+        next[length] += 1
+        // Codes come with their first bit first.
+        let at: u64 = 0
+        for bit in 0..length { if own & (1u64 << bit) != 0 { at = at | (1u64 << (length - 1 - bit)) } }
+        while at < size {
+            table[at] = (symbol * 16 + length).to_u16()
+            at += 1u64 << length
+        }
+    }
+    Codes { table, mask: size - 1 }
+}
+
+/// None for bits that are no code.
+@inline
+fn Codes.next(codes: Codes, mut r: BitReader) -> Option<u64> {
+    let found = codes.table[r.peek() & codes.mask].to_u64()
+    if found == 0 { return .None }
+    r.at += found & 15
+    .Some(found >> 4)
+}
+
+priv const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const LENGTH_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The bit where the last block of a stream starts, and the bit after it.
+fn find_last_block(stream: [u8]) -> Option<(u64, u64)> {
+    let r = BitReader { data: stream }
+    let most = stream.len * 8
+    while r.at + 3 <= most {
+        let start = r.at
+        let is_last = r.take(1) == 1
+        let kind = r.take(2)
+        if kind == 0 {
+            r.at = (r.at + 7) / 8 * 8
+            r.at += 32 + (r.peek() & 0xffff) * 8
+        } else if kind == 1 {
+            let lengths: Vec<u8> = Vec.with_capacity(288)
+            for i in 0..288 { lengths.push(if i < 144 { 8u8 } else if i < 256 { 9u8 } else if i < 280 { 7u8 } else { 8u8 }) }
+            let distances: Vec<u8> = Vec.filled(30, 5)
+            skip_block(mut r, Codes.new(lengths), Codes.new(distances), most)?
+        } else if kind == 2 {
+            let literals = r.take(5) + 257
+            let distances = r.take(5) + 1
+            let count = r.take(4) + 4
+            let own: [u8; 19] = [0; 19]
+            for i in 0..count { own[LENGTH_ORDER[i].to_u64()] = r.take(3).to_u8() }
+            let codes = Codes.new(own)
+            let lengths: Vec<u8> = Vec.with_capacity(320)
+            while lengths.len() < literals + distances {
+                let symbol = codes.next(mut r)?
+                if symbol < 16 {
+                    lengths.push(symbol.to_u8())
+                    continue
+                }
+                let again: u8 = 0
+                let times: u64 = 0
+                if symbol == 16 {
+                    if lengths.is_empty() { return .None }
+                    again = lengths[lengths.len() - 1]
+                    times = r.take(2) + 3
+                } else if symbol == 17 {
+                    times = r.take(3) + 3
+                } else {
+                    times = r.take(7) + 11
+                }
+                for _ in 0..times { lengths.push(again) }
+            }
+            if lengths.len() != literals + distances { return .None }
+            let all: [u8] = lengths
+            skip_block(mut r, Codes.new(all[..literals]), Codes.new(all[literals..]), most)?
+        } else {
+            return .None
+        }
+        if r.at > most { return .None }
+        if is_last { return .Some((start, r.at)) }
+    }
+    .None
+}
+
+/// Goes to the end of a block with codes.
+fn skip_block(mut r: BitReader, literals: Codes, distances: Codes, most: u64) -> Option<()> {
+    while r.at < most {
+        let symbol = literals.next(mut r)?
+        if symbol < 256 { continue }
+        if symbol == 256 { return .Some(()) }
+        if symbol > 285 { return .None }
+        r.at += LENGTH_BITS[symbol - 257].to_u64()
+        let distance = distances.next(mut r)?
+        if distance > 3 { r.at += distance / 2 - 1 }
+    }
+    .None
+}
+
+/// The checksum of two texts after each other, from the checksum of each and the length of the second.
+fn joined_crc(first: u32, second: u32, second_size: u64) -> u32 {
+    // Moves the first checksum past the bits of the second text: a multiplication by x^(8 * size).
+    let power: u32 = 0x80000000
+    let square: u32 = 0x00800000
+    let left = second_size
+    while left > 0 {
+        if left & 1 == 1 { power = crc_product(square, power) }
+        square = crc_product(square, square)
+        left = left >> 1
+    }
+    crc_product(power, first) ^ second
+}
+
+/// Product of two polynomials modulo that of the checksum, with the first coefficient in the highest bit.
+fn crc_product(a: u32, b: u32) -> u32 {
+    let sum: u32 = 0
+    let shifted = b
+    let bits = a
+    for _ in 0..32 {
+        if bits & 0x80000000 != 0 { sum = sum ^ shifted }
+        bits = bits << 1
+        shifted = if shifted & 1 == 1 { (shifted >> 1) ^ 0xedb88320 } else { shifted >> 1 }
+    }
+    sum
+}

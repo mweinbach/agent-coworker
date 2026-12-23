@@ -1,0 +1,56 @@
+namespace office_files
+
+/// A kind of picture that every Office program shows.
+pub struct ImageType { pub extension: str, pub mime_type: str }
+
+/// The type of a picture by its first bytes. None for anything but PNG, JPEG and GIF.
+pub fn image_type(bytes: [u8]) -> Option<ImageType> {
+    if starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return .Some(ImageType { extension: "png", mime_type: "image/png" }) }
+    if starts_with(bytes, b"\xff\xd8\xff") { return .Some(ImageType { extension: "jpeg", mime_type: "image/jpeg" }) }
+    if starts_with(bytes, b"GIF8") { return .Some(ImageType { extension: "gif", mime_type: "image/gif" }) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct PixelSize { pub width: u32, pub height: u32 }
+
+/// Width and height in pixels, read from the start of a PNG, JPEG or GIF.
+pub fn image_size(bytes: [u8]) -> Option<PixelSize> {
+    let kind = image_type(bytes)?
+    let size = match kind.extension {
+        "png" => PixelSize {
+            width: (big_u16(bytes, 16)? << 16) | big_u16(bytes, 18)?, height: (big_u16(bytes, 20)? << 16) | big_u16(bytes, 22)?,
+        }
+        "gif" => {
+            if bytes.len < 10 { return .None }
+            PixelSize { width: u16_at(bytes, 6).to_u32(), height: u16_at(bytes, 8).to_u32() }
+        }
+        _ => jpeg_size(bytes)?
+    }
+    if size.width > 0 && size.height > 0 { .Some(size) } else { .None }
+}
+
+fn big_u16(b: [u8], at: u64) -> Option<u32> {
+    if at + 2 > b.len { return .None }
+    .Some((b[at].to_u32() << 8) | b[at + 1].to_u32())
+}
+
+fn jpeg_size(b: [u8]) -> Option<PixelSize> {
+    let at: u64 = 2
+    while at + 1 < b.len {
+        if b[at] != 0xff { return .None }
+        let marker = b[at + 1]
+        // The start of a frame. Three tables share the range.
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            return .Some(PixelSize { width: big_u16(b, at + 7)?, height: big_u16(b, at + 5)? })
+        }
+        if marker == 0xff {
+            // A byte that only fills.
+            at += 1
+            continue
+        }
+        at += 2
+        if marker != 0x01 && (marker < 0xd0 || marker > 0xd8) { at += big_u16(b, at)?.to_u64() }
+    }
+    .None
+}

@@ -1,5 +1,35 @@
 /// `office_files`: the containers of Office files. ZIP with limits, parts and their relations, an XML tree that keeps what it doesn't know, and compound files.
 ///
+/// - [[Package]] is a `.docx`, `.xlsx` or `.pptx` file: its parts, their relations and their types. Most callers need only it.
+/// - [[Xml]] is a tree of one part. [[Package.open_xml]] opens one for changes, and [[Package.read_xml]] one for reading.
+/// - [[XmlReader]] goes through a big part, such as a sheet, without a tree.
+/// - [[Packed]] is the text of a big part that is made in pieces, already packed.
+/// - [[CompoundFile]] is an older file (`.doc`, `.xls`, `.ppt`, `vbaProject.bin`).
+/// - [[Archive]] and [[ArchiveWriter]] are the ZIP files below a package, also for formats that aren't from Microsoft.
+///
+/// To undo, keep a [[Package.version]] or an [[Xml.version]] and restore it. A copy of a package copies all its bytes.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - One [[Package]], one [[Xml]] and one [[Error]] serve all three formats. A [[Dialect]] says how names, new relations
+///   and new text are written. Messages don't name the format.
+/// - The package keeps its versions itself. Rust keeps copies that share their parts with `Arc`, and Blood has no such copies.
+/// - Whether two packages came from the same file is known from `Package.origin`, which the caller sets.
+/// - [[Progress]] is a parameter of who does the long work, not a state of the thread. A stop is seen between two reports, not
+///   while one part is unpacked.
+/// - Archives where two names are the same are refused, also when only their case differs, and so are entries that overlap.
+///   Rust takes the last of two equal names. Names in UTF-8 are read as such, also without the mark for it.
+/// - An archive or package lists no folders, but they count for the limit.
+/// - An entity that isn't known stays as it is, and the others in the same text are read. In Rust one bad entity leaves
+///   the whole text as it was.
+/// - A changed tag keeps the quotes and spaces of its other attributes, and an element that lost its content keeps its end tag.
+/// - [[Xml.text]] is the text directly in an element, and [[Xml.all_text]] all below it. `text` for sheets and slides is the
+///   second one in Rust.
+/// - A name such as `r:id` finds an attribute by its namespace, also when the file has another prefix for it.
+/// - A bad attribute is an error in [[XmlReader]].
+/// - Files in the strict form get relations with strict names in all formats. In Rust only presentations do.
+/// - [[Package.remove]] always takes the type and the relations of the part too.
+/// - A package without a list of types opens.
+/// - A compound file is always written anew, without gaps. When a stream is damaged, only that stream fails, while the crate
+///   `cfb` refuses the whole file. The order of names in a folder isn't checked, and there are at most
+///   [[MAX_COMPOUND_ENTRIES]] entries in [[MAX_COMPOUND_DEPTH]] levels.
 namespace office_files

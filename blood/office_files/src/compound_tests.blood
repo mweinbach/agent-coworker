@@ -1,0 +1,234 @@
+namespace office_files
+
+fn bytes_of_size(count: u64, start: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    for i in 0..count { out.push((start.to_u64() + i * 7 % 251).to_u8()) }
+    out
+}
+
+fn sample(sectors: Sectors) -> CompoundFile fails { Error } {
+    let f = CompoundFile.new(sectors)
+    f.make_storage("VBA")?
+    f.make_storage("/Form1/f")?
+    f.put("VBA/dir", bytes_of_size(100, 1))?
+    f.put("VBA/_VBA_PROJECT", bytes_of_size(4096, 2))?
+    f.put("PROJECT", bytes_of_size(4095, 3))?
+    f.put("PROJECTwm", "")?
+    f.put("Form1/\x01CompObj", bytes_of_size(64, 4))?
+    f.put("Form1/f/big", bytes_of_size(20000, 5))?
+    let clsid: [u8; 16] = [0; 16]
+    clsid[0] = 7
+    f.set_clsid("Form1", clsid)?
+    f.set_clsid("", clsid)?
+    f.set_times("Form1", 5, 6)?
+    f.set_state_bits("VBA/dir", 9)?
+    f
+}
+
+/// Everything that a file says and holds, in lines.
+fn listing(f: CompoundFile) -> str {
+    let out = ""
+    for e in f.walk("") {
+        out.push("${e.path} ${e.size} ${e.state_bits} ${e.created} ${e.modified} ")
+        for i in 0..16 { out.push("${e.clsid[i]},") }
+        out.push(if e.is_storage { "folder" } else { content_hash(f, e.path) })
+        out.push("\n")
+    }
+    out
+}
+
+fn content_hash(f: CompoundFile, path: str) -> str {
+    let bytes = f.read(path) catch { Error { .. } => return "broken" }
+    "${std.hash.crc32(bytes)}"
+}
+
+fn names_in(f: CompoundFile, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in f.children(path) { out.push("${e.path}") }
+    out
+}
+
+fn check_written(sectors: Sectors) fails { Error } {
+    let made = sample(sectors)?
+    let f = CompoundFile.open(made.write()?)?
+    assert f.sectors() == sectors
+    assert listing(f) == listing(made)
+    assert f.read("VBA/dir")? == bytes_of_size(100, 1)
+    assert f.read("/vba/DIR")? == bytes_of_size(100, 1)
+    assert f.read("VBA/_VBA_PROJECT")? == bytes_of_size(4096, 2)
+    assert f.read("PROJECT")? == bytes_of_size(4095, 3)
+    assert f.read("PROJECTwm")?.is_empty()
+    assert f.read("Form1/f/big")? == bytes_of_size(20000, 5)
+    let .Some(form) = f.entry("form1") else { fail error("no form") }
+    assert form.path == "Form1"
+    assert form.clsid[0] == 7
+    assert form.created == 5
+    assert form.modified == 6
+    let .Some(dir) = f.entry("VBA/dir") else { fail error("no dir") }
+    assert dir.state_bits == 9
+    assert f.is_storage("VBA")
+    assert f.is_stream("PROJECT")
+    assert !f.is_stream("VBA")
+    assert !f.has("nothing")
+    // Short names come first.
+    assert names_in(f, "") == ["VBA", "Form1", "PROJECT", "PROJECTwm"]
+    assert names_in(f, "form1") == ["Form1/f", "Form1/\x01CompObj"]
+    assert f.write()? == made.write()?
+}
+
+test "what is written is read again, with small and with large sectors" {
+    check_written(.Small)?
+    check_written(.Large)?
+}
+
+test "an empty file and one with many entries" {
+    let empty = CompoundFile.open(CompoundFile.new(.Small).write()?)?
+    assert empty.walk("").is_empty()
+    let f = CompoundFile.new(.Small)
+    for i in 0..1000 { f.put("Stream $i", bytes_of_size(i % 90, 0))? }
+    let again = CompoundFile.open(f.write()?)?
+    assert again.walk("").len() == 1000
+    for i in 0..1000 { assert again.read("stream $i")? == bytes_of_size(i % 90, 0) }
+}
+
+test "files so large that their list of sectors needs sectors of its own" {
+    let f = CompoundFile.new(.Small)
+    let big = bytes_of_size(9 * MIB + 3, 1)
+    f.put("big", big)?
+    f.put("small", "x")?
+    let again = CompoundFile.open(f.write()?)?
+    assert again.read("big")? == big
+    assert again.read("small")? == ['x']
+}
+
+test "streams and folders are replaced, renamed and taken out" {
+    let f = CompoundFile.open(sample(.Small)?.write()?)?
+    f.put("project", "new")?
+    f.put("VBA/dir", "other")?
+    assert f.remove("Form1")
+    assert !f.remove("Form1/f/big")
+    assert !f.remove("")
+    f.rename("VBA/_VBA_PROJECT", "Module")?
+    let taken = try { f.rename("VBA/Module", "DIR")? }
+    assert taken.err() == .Some(error("The compound file has DIR already."))
+    f.rename("VBA/dir", "Dir")?
+    let again = CompoundFile.open(f.write()?)?
+    assert names_in(again, "") == ["VBA", "PROJECT", "PROJECTwm"]
+    assert names_in(again, "VBA") == ["VBA/Dir", "VBA/Module"]
+    assert again.read("PROJECT")? == std.bytes.of_str("new")
+    assert again.read("VBA/dir")? == std.bytes.of_str("other")
+    let .Some(dir) = again.entry("VBA/dir") else { fail error("no dir") }
+    assert dir.state_bits == 9
+}
+
+fn message_of(move r: Result<(), Error>) -> str { match r.err() { .Some(e) => e.message, .None => "fine" } }
+
+test "what can't be done is refused" {
+    let f = sample(.Small)?
+    assert message_of(try { f.put("Nothing/x", "")? }) == "The compound file has no Nothing/."
+    assert message_of(try { f.put("PROJECT/x", "")? }) == "PROJECT/ is not a folder in the compound file."
+    assert message_of(try { f.put("VBA", "")? }) == "VBA is a folder in the compound file."
+    assert message_of(try { f.put("a:b", "")? }) == "a:b can't be a name in a compound file."
+    assert message_of(try { f.put("12345678901234567890123456789012", "")? }) == "12345678901234567890123456789012 can't be a name in a compound file."
+    assert message_of(try { f.put("1234567890123456789012345678901", "")? }) == "fine"
+    assert message_of(try { f.make_storage("PROJECT/x")? }) == "PROJECT is not a folder in the compound file."
+    let e = try { f.read("VBA")? }
+    assert e.err() == .Some(error("VBA is a folder in the compound file."))
+    let other = try { CompoundFile.open(bytes_of_size(5000, 0))? }
+    assert other.err() == .Some(error("This is not a compound file."))
+}
+
+/// Reads all of a file that may be damaged, and writes it again.
+fn use_all(move bytes: Vec<u8>) -> bool {
+    let f = CompoundFile.open(move bytes) catch { Error { .. } => return false }
+    let before = listing(f)
+    let whole = !before.contains("broken")
+    let written = f.write() catch { Error { .. } => return false }
+    let again = CompoundFile.open(written) catch { Error { .. } => return false }
+    // What could be read is the same after writing it.
+    whole && listing(again) == before
+}
+
+test "files that are cut off anywhere do no harm" {
+    let f = CompoundFile.new(.Small)
+    f.make_storage("a")?
+    f.put("a/b", bytes_of_size(70, 1))?
+    f.put("c", bytes_of_size(4100, 1))?
+    let whole = f.write()?
+    let fine: u64 = 0
+    for i in 0..whole.len() {
+        let part: Vec<u8> = []
+        part.push_bytes(whole[..i])
+        if use_all(move part) { fine += 1 }
+    }
+    // The list of sectors is last and is needed in full, but its end holds only free ones.
+    assert fine < 512
+}
+
+test "files with changed bytes do no harm" {
+    let whole = sample(.Small)?.write()?
+    let refused: u64 = 0
+    for i in 0..whole.len() {
+        // The contents of streams are of no interest.
+        if i > 600 && i % 7 != 0 { continue }
+        let bytes = whole.clone()
+        bytes[i] = bytes[i] ^ (if i % 2 == 0 { 0xff } else { 1 })
+        if !use_all(move bytes) { refused += 1 }
+    }
+    assert refused > 100
+}
+
+test "circles and shared sectors end" {
+    let f = CompoundFile.new(.Small)
+    f.put("one", bytes_of_size(5000, 1))?
+    f.put("two", bytes_of_size(5000, 2))?
+    let whole = f.write()?
+    // The streams have sectors 0 to 9 and 10 to 19, the directory is 20 and the list 21.
+    let list: u64 = 512 * 22
+    assert std.bytes.load_u32_le(whole, list) == 1
+    let circle = whole.clone()
+    circle.put_u32_le(list + 4, 0)
+    let g = CompoundFile.open(circle)?
+    let e = try { g.read("one")? }
+    assert e.err() == .Some(error("one is damaged in the compound file."))
+    assert g.read("two")? == bytes_of_size(5000, 2)
+    // Both start at the same sector.
+    let shared = whole.clone()
+    shared.put_u32_le(512 * 21 + 128 * 2 + 116, 0)
+    let h = CompoundFile.open(shared)?
+    assert content_hash(h, "one") == "broken" || content_hash(h, "two") == "broken"
+    // A folder that is in itself.
+    let nested = CompoundFile.new(.Small)
+    nested.make_storage("a")?
+    let bytes = nested.write()?
+    bytes.put_u32_le(512 + 128 + 76, 1)
+    let circled = try { CompoundFile.open(bytes)? }
+    assert circled.err() == .Some(error("The compound file is damaged: its directory goes in circles."))
+}
+
+test "folders can't be in each other without end" {
+    let f = CompoundFile.new(.Small)
+    let deep = "a"
+    for _ in 1..MAX_COMPOUND_DEPTH { deep.push("/a") }
+    f.make_storage(deep)?
+    assert CompoundFile.open(f.write()?)?.is_storage(deep)
+    deep.push("/a")
+    assert message_of(try { f.make_storage(deep)? }) == "The compound file has too many folders and files."
+}
+
+test "older Office files" {
+    provide { std.sys.Host } {
+        for name in ["macros.xls", "workbook.xls", "macros.doc", "made-by-textutil.doc", "macros.ppt", "deck.ppt"] {
+            let bytes = office_fixtures.bytes(name)?
+            let f = CompoundFile.open(bytes)?
+            assert !listing(f).contains("broken")
+            let again = CompoundFile.open(f.write()?)?
+            assert listing(again) == listing(f)
+        }
+        let doc = CompoundFile.open(office_fixtures.bytes("macros.doc")?)?
+        assert doc.is_stream("WordDocument")
+        assert doc.is_stream("Macros/VBA/dir")
+        assert CompoundFile.open(office_fixtures.bytes("macros.xls")?)?.is_stream("_VBA_PROJECT_CUR/VBA/dir")
+        assert CompoundFile.open(office_fixtures.bytes("deck.ppt")?)?.is_stream("PowerPoint Document")
+    }
+}

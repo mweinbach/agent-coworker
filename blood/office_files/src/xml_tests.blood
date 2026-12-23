@@ -1,0 +1,405 @@
+namespace office_files
+
+priv const SOURCE: str = "<?xml version=\"1.0\"?>\n<x:document xmlns:x=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:q='urn:other' ><!-- kept --><x:body><x:p  x:rsid='1'><x:r><x:t>a &amp; b</x:t></x:r><q:odd k=\"&lt;\"/></x:p></x:body></x:document>\n"
+
+priv fn word(text: str) -> Xml { parsed(text, .Word) }
+priv fn sheet(text: str) -> Xml { parsed(text, .Sheet) }
+priv fn slide(text: str) -> Xml { parsed(text, .Slide) }
+
+priv fn parsed(text: str, dialect: Dialect) -> Xml {
+    try { Xml.parse(text.clone(), dialect)? } catch { Error { message } => { assert message == ""; parsed("<a/>", dialect) } }
+}
+
+priv fn why_not_parsed(text: str) -> str {
+    try { let _ = Xml.parse(text.clone(), .Word)?; "" } catch { Error { message } => message }
+}
+
+/// The part without the namespace that a tree without one gets with its first new name.
+priv fn plainly(x: Xml) -> str {
+    let text = x.write() ?? ""
+    text.replace(" xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"", "")
+}
+
+/// The node at the end of a path from the root.
+priv fn at_path(x: Xml, tags: [str]) -> NodeId { x.path(x.root(), tags) ?? x.root() }
+
+test "unchanged documents are written byte for byte" {
+    for text in [
+        SOURCE,
+        "\u{feff}<?xml version='1.0'?><!-- a --><a\n b = 'x\"y'\tc=\"&#10;'\"  ><![CDATA[<x>&]]>t&amp;<?pi x?><b /><c></c ></a\n><!-- z -->\n",
+        "<a>\r\n  <b/>\r\n</a>",
+    ] {
+        for dialect in [Dialect.Word, .Sheet, .Slide] {
+            let x = Xml.parse(text.clone(), dialect)?
+            assert x.write()? == text
+            assert x.is_unchanged()
+        }
+    }
+}
+
+test "names have the usual prefix in Word only" {
+    let x = word(SOURCE)
+    let p = at_path(x, ["body", "p"])
+    assert x.tag(p) == "p" && x.full_name(p) == "x:p" && x.local(p) == "p"
+    let odd = x.last_child(p) ?? p
+    assert x.tag(odd) == "?:q:odd"
+    assert x.attr(odd, "k") == .Some("<")
+    assert x.attr(p, "rsid") == .Some("1")
+    assert x.attr(p, "w:rsid") == .Some("1")
+    assert x.attr(p, "x:rsid") == .Some("1")
+    let x = slide(SOURCE)
+    let p = at_path(x, ["body", "p"])
+    assert x.tag(p) == "p"
+    assert x.tag(x.last_child(p) ?? p) == "odd"
+    assert x.attr(p, "rsid") == .None
+    assert x.rel_id(p, "rsid") == .Some("1")
+    // Declared further down, for a while.
+    let x = word("<doc><a:b/><z:b xmlns:z='http://schemas.openxmlformats.org/drawingml/2006/main'><z:c/></z:b><z:b/><a:b xmlns:a='urn:x'/><a:b/><p xmlns='http://purl.oclc.org/ooxml/wordprocessingml/main'/></doc>")
+    let tags: Vec<str> = []
+    for e in x.elements(x.root()) { tags.push("${x.tag(e)}") }
+    assert x.tag(x.root()) == "?:doc"
+    assert tags == ["a:b", "a:b", "?:z:b", "?:a:b", "a:b", "p"]
+}
+
+test "edits use the prefix of the file and leave the rest alone" {
+    let x = word(SOURCE)
+    let p = at_path(x, ["body", "p"])
+    assert x.text(at_path(x, ["body", "p", "r", "t"])) == "a & b"
+    let new = x.fragment("<w:p><w:r><w:t w:a='1'>new</w:t></w:r></w:p>")?
+    x.insert_after(p, new)
+    x.set_attr(new, "w14:paraId", "00000001")
+    let out = x.write()?
+    assert out.contains("<x:p  x:rsid='1'><x:r><x:t>a &amp; b</x:t></x:r><q:odd k=\"&lt;\"/></x:p><x:p w14:paraId=\"00000001\"><x:r><x:t x:a='1'>new</x:t></x:r></x:p></x:body>")
+    assert out.contains("xmlns:q='urn:other' xmlns:w14=\"http://schemas.microsoft.com/office/word/2010/wordml\" xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\" mc:Ignorable=\"w14\" >")
+    assert why_not_parsed(out) == ""
+    assert !x.is_unchanged()
+}
+
+test "damaged and hostile input is an error" {
+    assert why_not_parsed("<a><b></a>") == "The XML is damaged at byte 6: </a> ends <b>."
+    assert why_not_parsed("") == "The XML has no root element."
+    assert why_not_parsed("<!DOCTYPE a [<!ENTITY x \"y\">]><a>&x;</a>") == "The XML has a document type, which is not allowed."
+    assert why_not_parsed(std.text.join(Vec.filled(5000, "<a>"), "")) == "The XML is nested too deeply."
+    assert why_not_parsed("<a>") == "The XML ends too early."
+    assert why_not_parsed("<a/><b/>") == "The XML has more than one root element."
+    assert why_not_parsed("<a b='1' b='2'/>") == "The XML is damaged: an element has the same attribute twice."
+    let many = "<a"
+    for i in 0..3000 { many.push(" b$i=''") }
+    assert why_not_parsed("$many/>") == ""
+    assert why_not_parsed("$many b17=''/>") == "The XML is damaged: an element has the same attribute twice."
+}
+
+test "attributes change in place" {
+    let x = sheet("<c  r='A1'  s = \"1\"\n/>")
+    let c = x.root()
+    x.set_attr(c, "s", "a\"<\n\t'&\u{1}")
+    assert x.write()? == "<c  r='A1'  s = \"a&quot;&lt;&#10;&#9;'&amp;_x0001_\"\n/>"
+    assert x.attr(c, "s") == .Some("a\"<\n\t'&_x0001_")
+    x.set_attr(c, "r", "it's")
+    assert x.write()?.starts_with("<c  r=\"it's\"  s")
+    x.remove_attr(c, "s")
+    x.set_attr(c, "t", "")
+    assert x.write()? == "<c  r=\"it's\" t=\"\"\n/>"
+    x.remove_attr(c, "r")
+    x.remove_attr(c, "r")
+    assert x.write()? == "<c t=\"\"\n/>"
+    x.remove_attr(c, "t")
+    assert x.write()? == "<c\n/>"
+    assert x.attrs(c).is_empty()
+    let x = slide("<p:sldId id=\"256\" r:id=\"rId2\"/>")
+    x.set_attr(x.root(), "id", "257")
+    x.set_attr(x.root(), "r:id", "rId3\u{1}\u{fffe}é\u{fffd}\u{10000}")
+    assert x.write()? == "<p:sldId id=\"257\" r:id=\"rId3é\u{fffd}\u{10000}\"/>"
+    x.remove_attr(x.root(), "id")
+    assert x.write()? == "<p:sldId r:id=\"rId3é\u{fffd}\u{10000}\"/>"
+}
+
+test "attributes with the prefix of an inner element" {
+    let x = word("<w:a><w:b xmlns:z='http://schemas.openxmlformats.org/wordprocessingml/2006/main' z:val='1' val2='3'/></w:a>")
+    let b = x.child(x.root(), "b") ?? x.root()
+    x.set_attr(b, "w:val", "2")
+    assert x.outer(b) == "<w:b xmlns:z='http://schemas.openxmlformats.org/wordprocessingml/2006/main' z:val=\"2\" val2='3'/>"
+}
+
+test "numbers and flags" {
+    let x = sheet("<a n=' 1.5 ' w='12' m='-3' e='1e3' i='inf' b='nan' t='on' f='0' u='maybe'/>")
+    let a = x.root()
+    assert x.number(a, "n") == .Some(1.5)
+    assert x.number(a, "e") == .Some(1000.0)
+    assert x.number(a, "m") == .Some(-3.0)
+    assert x.number(a, "i") == .None
+    assert x.number(a, "b") == .None
+    assert x.number(a, "none") == .None
+    assert x.whole(a, "w") == .Some(12)
+    assert x.whole(a, "m") == .None
+    assert x.flag(a, "t") == .Some(true)
+    assert x.flag(a, "f") == .Some(false)
+    assert x.flag(a, "u") == .None
+}
+
+test "text in every form" {
+    let x = word("<a>x &#65;&#x42;<![CDATA[<&amp;>]]>\r\ny<b>in</b>&unknown;<!-- no -->&gt;</a>")
+    assert x.text(x.root()) == "x AB<&amp;>\ny&unknown;>"
+    assert x.all_text(x.root()) == "x AB<&amp;>\nyin&unknown;>"
+    assert x.child_count(x.root()) == 5
+}
+
+test "text is set" {
+    let x = word("<w:t>a</w:t>")
+    let t = x.root()
+    let inner = x.first_child(t)
+    x.set_text(t, "a < b")
+    assert x.write()? == "<w:t>a &lt; b</w:t>"
+    assert x.first_child(t) == inner
+    x.set_text(t, " two  spaces\u{1}\r")
+    assert x.write()? == "<w:t xml:space=\"preserve\"> two  spaces\r</w:t>"
+    x.set_text(t, "")
+    assert x.write()? == "<w:t xml:space=\"preserve\"/>"
+    let x = sheet("<t><b/>a</t>")
+    x.set_text(x.root(), " \"a\"\r\u{b}")
+    assert x.write()? == "<t> &quot;a&quot;&#13;_x000B_</t>"
+    let x = slide("<t/>")
+    x.set_text(x.root(), " \"a\"\r\u{b}")
+    assert x.write()? == "<t> \"a\"&#13;</t>"
+}
+
+test "nodes move" {
+    let x = sheet("<a><b/>text<c><d/></c><e/></a>")
+    let a = x.root()
+    let kids = x.children(a)
+    let (b, text, c, e) = (kids[0], kids[1], kids[2], kids[3])
+    x.insert_before(b, e)
+    assert x.write()? == "<a><e/><b/>text<c><d/></c></a>"
+    x.insert_after(c, text)
+    assert x.write()? == "<a><e/><b/><c><d/></c>text</a>"
+    x.unwrap(c)
+    assert x.write()? == "<a><e/><b/><d/>text</a>"
+    assert !x.is_attached(c)
+    x.wrap(b, c)
+    assert x.write()? == "<a><e/><c><b/></c><d/>text</a>"
+    // A node can't go into itself.
+    x.append(b, c)
+    x.append(c, c)
+    x.insert_before(b, c)
+    assert x.write()? == "<a><e/><c><b/></c><d/>text</a>"
+    x.replace(e, b)
+    assert x.write()? == "<a><b/><c></c><d/>text</a>"
+    x.insert(a, 1, e)
+    x.insert(a, 100, b)
+    assert x.write()? == "<a><e/><c></c><d/>text<b/></a>"
+    assert x.index_in_parent(b) == 4
+    x.insert_after(e, e)
+    x.insert_after(e, c)
+    x.detach(a)
+    x.clear(a)
+    assert x.write()? == "<a></a>"
+}
+
+test "copies and other names" {
+    let x = word("<w:p w:a='1'><w:t>x<w:b/></w:t><!-- c --></w:p>")
+    let p = x.root()
+    let t = x.child(p, "t") ?? p
+    x.set_attr(t, "w:n", "1")
+    let twin = x.clone_subtree(t)?
+    x.append(p, twin)
+    x.set_attr(twin, "w:n", "2")
+    x.rename(twin, "delText")
+    let empty = x.clone_shallow(t)
+    x.insert(p, 0, empty)
+    assert plainly(x) == "<w:p w:a='1'><w:t w:n=\"1\"/><w:t w:n=\"1\">x<w:b/></w:t><!-- c --><w:delText w:n=\"2\">x<w:b/></w:delText></w:p>"
+    assert x.is(twin, "delText")
+    let whole = x.clone_subtree(p)?
+    assert x.outer(whole) == x.outer(p)
+    let x = sheet("<x:a><x:b k='1'></x:b></x:a>")
+    let b = x.child(x.root(), "b") ?? x.root()
+    x.rename(b, "c")
+    assert plainly(x) == "<x:a><x:c k='1'/></x:a>"
+}
+
+test "elements from another document" {
+    let other = word("<z:document xmlns:z='http://schemas.openxmlformats.org/wordprocessingml/2006/main' xmlns:q='urn:q' xmlns:n='urn:n'><z:p><z:r q:a='1'/>t<n:x/></z:p><mc:Choice Requires='q n' xmlns:mc='m'/></z:document>")
+    let x = word("<w:document xmlns:w='http://schemas.openxmlformats.org/wordprocessingml/2006/main' xmlns:q='urn:q'/>")
+    let p = x.import(other, other.child(other.root(), "p") ?? other.root())?
+    x.append(x.root(), p)
+    assert x.outer(p) == "<z:p xmlns:n=\"urn:n\" xmlns:z=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><z:r q:a='1'/>t<n:x/></z:p>"
+    assert x.is(p, "p")
+    assert why_not_parsed(x.write()?) == ""
+    let choice = x.import(other, other.last_child(other.root()) ?? other.root())?
+    assert x.outer(choice) == "<mc:Choice Requires='q n' xmlns:mc='m' xmlns:n=\"urn:n\"/>"
+}
+
+test "relationships in a tree" {
+    let x = word("<w:a xmlns:q='http://schemas.openxmlformats.org/officeDocument/2006/relationships'><w:b q:id='1' id='2'/><w:c r:embed='3'/></w:a>")
+    let uses = x.relation_uses(x.root())
+    assert uses.len() == 2
+    assert uses[0].name == "q:id" && uses[0].id == "1"
+    assert uses[1].name == "r:embed" && uses[1].id == "3"
+    x.change_attr(uses[0].node, uses[0].name, "9")
+    assert x.write()?.contains("<w:b q:id=\"9\" id='2'/>")
+}
+
+test "properties go where the schema wants them" {
+    let order = ["pStyle", "keepNext", "jc", "rPr"]
+    let x = word("<w:pPr><w:keepNext/><w:odd/><w:rPr/></w:pPr>")
+    let p = x.root()
+    let jc = x.fragment("<w:jc w:val=\"center\"/>")?
+    x.put(p, jc, order)
+    let style = x.element("pStyle")
+    x.put(p, style, order)
+    assert plainly(x) == "<w:pPr><w:pStyle/><w:keepNext/><w:jc w:val=\"center\"/><w:odd/><w:rPr/></w:pPr>"
+    let left = x.fragment("<w:jc w:val=\"left\"/>")?
+    x.put(p, left, order)
+    assert x.val(p, "jc") == .Some("left")
+    assert x.ensure_first(p, "tabs") == (x.first_child(p) ?? p)
+    x.remove_all(p, ["tabs", "odd", "rPr"])
+    assert plainly(x) == "<w:pPr><w:pStyle/><w:keepNext/><w:jc w:val=\"left\"/></w:pPr>"
+}
+
+test "sheets put elements in their order" {
+    let order = ["sheetPr", "dimension", "cols", "sheetData", "mergeCells"]
+    let x = sheet("<x:worksheet><x:odd/><x:sheetPr/><x:sheetData/><x:last/></x:worksheet>")
+    let root = x.root()
+    let cols = x.ensure(root, "cols", order)
+    assert x.ensure(root, "cols", order) == cols
+    let _ = x.ensure(root, "mergeCells", order)
+    assert x.write()? == "<x:worksheet><x:odd/><x:sheetPr/><x:cols/><x:sheetData/><x:last/><x:mergeCells/></x:worksheet>"
+    let x = slide("<a:spPr><a:xfrm/><a:ln/></a:spPr>")
+    let fill = x.ensure_after(x.root(), "a:solidFill", ["xfrm", "custGeom", "prstGeom"])
+    let _ = x.ensure_after(x.root(), "first", ["none"])
+    assert x.is(fill, "solidFill")
+    assert x.ensure_after(x.root(), "a:solidFill", []) == fill
+    assert x.write()? == "<a:spPr><a:first/><a:xfrm/><a:solidFill/><a:ln/></a:spPr>"
+}
+
+test "searching" {
+    let x = sheet("<a><b><c i='1'/></b><c i='2'><c i='3'/></c></a>")
+    let all = x.find_all(x.root(), "c")
+    assert all.len() == 3
+    assert x.attr(x.find(x.root(), "c") ?? x.root(), "i") == .Some("1")
+    assert x.find(all[1], "b") is .None
+    assert x.ancestor(all[0], "a") == .Some(x.root())
+    assert x.ancestors(all[2]) == [all[1], x.root()]
+    assert x.descendants(all[1]) == [all[1], all[2]]
+}
+
+test "undo and redo" {
+    let x = word(SOURCE)
+    let start = x.version()
+    let p = at_path(x, ["body", "p"])
+    let t = at_path(x, ["body", "p", "r", "t"])
+    assert x.differences(start) == .Some([])
+    x.set_text(t, "one")
+    x.set_attr(p, "w:rsid", "2")
+    let one = x.version()
+    let first = x.write()?
+    assert x.version() == one
+    let new = x.fragment("<a:p><w:t>two</w:t></a:p>")?
+    x.insert_before(p, new)
+    x.set_text(t, "two")
+    x.set_text(t, "three")
+    let second = x.write()?
+    let two = x.version()
+    assert x.cost_since(start) > x.cost_since(one)
+    assert x.cost_since(two) == 0
+
+    assert x.restore(start)
+    assert x.write()? == SOURCE
+    assert x.is_unchanged()
+    assert x.restore(two)
+    assert x.write()? == second
+    assert !x.is_unchanged()
+    assert x.restore(one)
+    assert x.write()? == first
+    let changed = x.differences(start) ?? []
+    assert changed == [p, x.first_child(t) ?? t]
+    assert x.restore(start)
+    assert x.differences(one) == .Some(changed)
+    assert x.restore(one)
+
+    // The namespace that the second change added is gone, so it is added again.
+    let again = x.fragment("<a:q/>")?
+    x.append(p, again)
+    assert x.write()?.contains("xmlns:a=")
+    assert !x.restore(two)
+    assert x.restore(one)
+    assert x.write()? == first
+    assert x.restore(start)
+    assert x.write()? == SOURCE
+}
+
+test "old versions are forgotten" {
+    let x = sheet("<a><b/></a>")
+    let b = x.first_child(x.root()) ?? x.root()
+    let versions: Vec<XmlVersion> = []
+    for i in 0..10 {
+        x.set_attr(b, "n", "$i")
+        versions.push(x.version())
+    }
+    x.forget_before(versions[4])
+    assert !x.restore(versions[3])
+    for i in 4..10 {
+        assert x.restore(versions[i])
+        assert x.write()? == "<a><b n=\"$i\"/></a>"
+    }
+    x.forget_before(versions[9])
+    assert x.cost_since(versions[9]) == 0
+    x.set_attr(b, "n", "x")
+    assert x.restore(versions[9])
+    assert x.write()? == "<a><b n=\"9\"/></a>"
+}
+
+test "changes at random come back" {
+    let x = sheet("<a><b><c/>t</b><d k='1'/></a>")
+    let seed: u64 = 7
+    let states: Vec<(XmlVersion, str)> = []
+    for _ in 0..60 {
+        for _ in 0..random(mut seed, 5) {
+            let id = NodeId { at: random(mut seed, x.node_count()).to_u32() }
+            let other = NodeId { at: random(mut seed, x.node_count()).to_u32() }
+            match random(mut seed, 9) {
+                0 => x.append(id, other)
+                1 => x.insert_before(id, other)
+                2 => x.insert_after(id, other)
+                3 => if id != x.root() { x.detach(id) }
+                4 => x.set_attr(id, "k", "$seed")
+                5 => x.set_text(id, "$seed")
+                6 => if x.node_count() < 300 { x.append(id, x.clone_subtree(other)?) }
+                7 => x.unwrap(id)
+                _ => x.append(id, x.element("e"))
+            }
+        }
+        states.push((x.version(), x.write()?))
+        assert Xml.parse(x.write()?, .Sheet)?.write()? == x.write()?
+        let place = random(mut seed, states.len())
+        assert x.restore(states[place].0)
+        assert x.write()? == states[place].1
+        // From here on, the later ones are gone when something changes.
+        if random(mut seed, 3) == 0 { x.set_attr(x.root(), "k", "$seed"); states.truncate(place + 1) } else {
+            assert x.restore(states[states.len() - 1].0)
+        }
+    }
+}
+
+priv fn random(mut seed: u64, below: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (seed >> 33) % below
+}
+
+test "cut and changed trees never trap" {
+    let bytes = std.bytes.of_str(SOURCE)
+    for size in 0..bytes.len() { let _ = why_not_parsed(std.text.from_utf8_lossy(bytes[..size])) }
+    for at in 0..bytes.len() {
+        for c in b"<>/&'\"=! ?:x" {
+            let changed = bytes.clone()
+            changed[at] = c
+            let text = std.text.from_utf8(changed)?
+            let x = try { Xml.parse(text.clone(), .Word)? } catch { Error { .. } => continue }
+            assert x.write()? == text
+            for id in x.descendants(x.root()) {
+                x.set_attr(id, "w:val", "1")
+                x.remove_attr(id, "val")
+            }
+            assert why_not_parsed(x.write()?) == ""
+        }
+    }
+}

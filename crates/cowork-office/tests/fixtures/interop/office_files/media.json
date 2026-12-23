@@ -1,0 +1,280 @@
+{
+  "bytes": [
+    {
+      "bytes": [
+        137,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10,
+        0,
+        0,
+        0,
+        13,
+        73,
+        72,
+        68,
+        82,
+        0,
+        0,
+        1,
+        2,
+        0,
+        0,
+        0,
+        3
+      ],
+      "size": [
+        258,
+        3
+      ],
+      "type": "image/png"
+    },
+    {
+      "bytes": [
+        255,
+        216,
+        255,
+        224,
+        0,
+        4,
+        97,
+        98,
+        255,
+        255,
+        255,
+        196,
+        0,
+        2,
+        255,
+        194,
+        0,
+        11,
+        8,
+        0,
+        16,
+        0,
+        32,
+        3
+      ],
+      "size": [
+        32,
+        16
+      ],
+      "type": "image/jpeg"
+    },
+    {
+      "bytes": [
+        71,
+        73,
+        70,
+        56,
+        57,
+        97,
+        5,
+        0,
+        7,
+        1
+      ],
+      "size": [
+        5,
+        263
+      ],
+      "type": "image/gif"
+    },
+    {
+      "bytes": [
+        71,
+        73,
+        70,
+        56,
+        55,
+        97,
+        5,
+        0,
+        0,
+        0
+      ],
+      "size": null,
+      "type": "image/gif"
+    },
+    {
+      "bytes": [
+        71,
+        73,
+        70,
+        56,
+        48,
+        97,
+        5,
+        0,
+        7,
+        1
+      ],
+      "size": [
+        5,
+        263
+      ],
+      "type": "application/octet-stream"
+    },
+    {
+      "bytes": [
+        82,
+        73,
+        70,
+        70,
+        48,
+        48,
+        48,
+        48,
+        87,
+        69,
+        66,
+        80
+      ],
+      "size": null,
+      "type": "image/webp"
+    },
+    {
+      "bytes": [
+        82,
+        73,
+        70,
+        70,
+        48,
+        48,
+        48,
+        48,
+        87,
+        65,
+        86,
+        69
+      ],
+      "size": null,
+      "type": "application/octet-stream"
+    },
+    {
+      "bytes": [
+        66,
+        77
+      ],
+      "size": null,
+      "type": "image/bmp"
+    },
+    {
+      "bytes": [],
+      "size": null,
+      "type": "application/octet-stream"
+    },
+    {
+      "bytes": [
+        255,
+        216,
+        255,
+        224,
+        0,
+        0
+      ],
+      "size": null,
+      "type": "image/jpeg"
+    },
+    {
+      "bytes": [
+        255,
+        216,
+        255,
+        217,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "size": null,
+      "type": "image/jpeg"
+    },
+    {
+      "bytes": [
+        137,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10,
+        0
+      ],
+      "size": null,
+      "type": "image/png"
+    }
+  ],
+  "names": [
+    [
+      "a.png",
+      "image/png"
+    ],
+    [
+      "a.JPG",
+      "image/jpeg"
+    ],
+    [
+      "a.jpeg",
+      "image/jpeg"
+    ],
+    [
+      "a.svg",
+      "image/svg+xml"
+    ],
+    [
+      "a.webp",
+      "image/webp"
+    ],
+    [
+      "a.mp3",
+      "audio/mpeg"
+    ],
+    [
+      "a.wav",
+      "audio/wav"
+    ],
+    [
+      "a.mp4",
+      "video/mp4"
+    ],
+    [
+      "a.emf",
+      "image/emf"
+    ],
+    [
+      "a.wmf",
+      "image/wmf"
+    ],
+    [
+      "a.bmp",
+      "image/bmp"
+    ],
+    [
+      "a.gif",
+      "image/gif"
+    ],
+    [
+      "a",
+      "application/octet-stream"
+    ],
+    [
+      "a.bin",
+      "application/octet-stream"
+    ],
+    [
+      "png",
+      "application/octet-stream"
+    ]
+  ]
+}

@@ -1,0 +1,209 @@
+namespace office_files
+
+/// A state of an [[Xml]] that it can go back to.
+@derive(Copy, Eq, Hash, Show)
+pub struct XmlVersion { priv state: u64 }
+
+/// What changed between two versions.
+struct Step {
+    /// Nodes as they are on the other side of this step.
+    others: Vec<(u32, Node)>,
+    /// How many nodes and texts there were before it.
+    nodes: u64,
+    texts: u64,
+    /// Texts that no node has after it.
+    dropped: Vec<u32>,
+}
+
+/// The states that a tree can go to, in a line. The changes between them are in both directions, so going back and going
+/// forward both take as long as the changes were large.
+struct History {
+    /// One more than there are steps, and always growing. The first state of a tree is 0.
+    states: Vec<u64>,
+    steps: Vec<Step>,
+    /// The place of the present state.
+    at: u64,
+    /// Whether anybody asked for a version. Until then nothing is kept.
+    is_kept: bool,
+    /// Changes since the present state.
+    now: Step,
+    has_changes: bool,
+    epoch: u32,
+    next_state: u64,
+}
+
+fn Step.new(nodes: u64, texts: u64) -> Step { Step { others: [], nodes, texts, dropped: [] } }
+
+fn History.new() -> History {
+    History {
+        states: [0], steps: [], at: 0, is_kept: false, now: Step.new(0, 0), has_changes: false, epoch: 0, next_state: 1,
+    }
+}
+
+/// Has to come before any change.
+fn Xml.start_change(mut x: Xml) {
+    if x.history.has_changes { return }
+    x.history.has_changes = true
+    let at = x.history.at
+    if at < x.history.steps.len() {
+        // What was undone can't be done again after this. Its nodes and texts are in no tree.
+        x.nodes.truncate(x.history.steps[at].nodes)
+        x.texts.truncate(x.history.steps[at].texts)
+        x.history.steps.truncate(at)
+        x.history.states.truncate(at + 1)
+    }
+    x.history.now = Step.new(x.nodes.len(), x.texts.len())
+}
+
+/// Has to come before a node is changed.
+fn Xml.touch(mut x: Xml, node: u32) {
+    x.start_change()
+    let epoch = x.history.epoch
+    if x.nodes[node.to_u64()].epoch == epoch { return }
+    x.history.now.others.push((node, x.nodes[node.to_u64()]))
+    x.nodes[node.to_u64()].epoch = epoch
+}
+
+/// Whether the tree is as it was read.
+pub fn Xml.is_unchanged(x: Xml) -> bool { !x.history.has_changes && x.history.states[x.history.at] == 0 }
+
+/// Marks the present state, to go back to it with [[Xml.restore]]. This takes no time, and keeping it takes only the memory
+/// for the nodes that change afterwards.
+pub fn Xml.version(mut x: Xml) -> XmlVersion {
+    if x.history.has_changes {
+        let state = x.history.next_state
+        x.history.next_state += 1
+        if x.history.is_kept {
+            let step = std.mem.replace(mut x.history.now, Step.new(0, 0))
+            x.history.steps.push(move step)
+            x.history.states.push(state)
+            x.history.at += 1
+        } else {
+            x.history.states[0] = state
+            x.history.now = Step.new(0, 0)
+        }
+        x.history.has_changes = false
+    }
+    x.history.epoch += 1
+    x.history.is_kept = true
+    XmlVersion { state: x.history.states[x.history.at] }
+}
+
+/// The place of a version among the states.
+fn Xml.place_of(x: Xml, version: XmlVersion) -> Option<u64> {
+    let at = x.history.states.binary_search(version.state) catch { std.NotFound { .. } => return .None }
+    .Some(at)
+}
+
+/// Whether [[Xml.restore]] can still go to a version.
+pub fn Xml.has_version(x: Xml, version: XmlVersion) -> bool { x.place_of(version).is_some() }
+
+/// Whether the tree is as it was at a version.
+pub fn Xml.is_at(x: Xml, version: XmlVersion) -> bool {
+    !x.history.has_changes && x.history.states[x.history.at] == version.state
+}
+
+/// Goes to a version, back or forward. Changes since the last version are lost, unless [[Xml.version]] marks them first.
+/// Nodes keep their ids. False for a version that is gone: after a change, those that were undone can't come back.
+pub fn Xml.restore(mut x: Xml, version: XmlVersion) -> bool {
+    let .Some(place) = x.place_of(version) else { return false }
+    if x.history.has_changes {
+        swap_nodes(mut x.nodes, mut x.history.now.others)
+        x.nodes.truncate(x.history.now.nodes)
+        x.texts.truncate(x.history.now.texts)
+        x.history.now = Step.new(0, 0)
+        x.history.has_changes = false
+    }
+    while x.history.at > place {
+        x.history.at -= 1
+        swap_nodes(mut x.nodes, mut x.history.steps[x.history.at].others)
+    }
+    while x.history.at < place {
+        swap_nodes(mut x.nodes, mut x.history.steps[x.history.at].others)
+        x.history.at += 1
+    }
+    x.history.epoch += 1
+    x.read_root()
+    true
+}
+
+fn swap_nodes(mut nodes: Vec<Node>, mut others: Vec<(u32, Node)>) {
+    for entry in mut others {
+        let (id, other) = entry
+        entry = (id, nodes[id.to_u64()])
+        nodes[id.to_u64()] = other
+    }
+}
+
+/// Frees what only versions before this one need. Those can't be restored anymore.
+pub fn Xml.forget_before(mut x: Xml, version: XmlVersion) {
+    let .Some(place) = x.place_of(version) else { return }
+    let count = std.num.min(place, x.history.at)
+    for i in 0..count {
+        for text in x.history.steps[i].dropped { x.texts[text.to_u64()] = "" }
+    }
+    x.history.steps.drop_front(count)
+    x.history.states.drop_front(count)
+    x.history.at -= count
+}
+
+/// Roughly the bytes that are kept for going from this version to the present state and back.
+pub fn Xml.cost_since(x: Xml, version: XmlVersion) -> u64 {
+    let .Some(place) = x.place_of(version) else { return 0 }
+    let at = x.history.at
+    let sum = if x.history.has_changes { x.step_cost(x.history.now, x.nodes.len(), x.texts.len()) } else { 0 }
+    for i in std.num.min(place, at)..std.num.max(place, at) {
+        let is_last = i + 1 == x.history.steps.len()
+        let nodes = if !is_last { x.history.steps[i + 1].nodes } else if x.history.has_changes { x.history.now.nodes } else { x.nodes.len() }
+        let texts = if !is_last { x.history.steps[i + 1].texts } else if x.history.has_changes { x.history.now.texts } else { x.texts.len() }
+        sum += x.step_cost(x.history.steps[i], nodes, texts)
+    }
+    sum
+}
+
+fn Xml.step_cost(x: Xml, step: Step, nodes: u64, texts: u64) -> u64 {
+    let sum = step.others.len() * 56 + (nodes - step.nodes) * 48
+    for i in step.texts..texts { sum += x.texts[i].len() + 24 }
+    sum
+}
+
+/// The elements and texts that are not the same as in another version: those whose own tag or text changed, that got or lost
+/// a child, or that are new. None for a version that is gone.
+pub fn Xml.differences(x: Xml, version: XmlVersion) -> Option<Vec<NodeId>> {
+    let place = x.place_of(version)?
+    let at = x.history.at
+    let seen: std.BTreeSet<u32> = std.BTreeSet.new()
+    let out: std.BTreeSet<u32> = std.BTreeSet.new()
+    let count = x.nodes.len()
+    if place <= at {
+        // What a node was then is in the first step that has it.
+        for i in place..at { x.compare(x.history.steps[i].others, mut seen, mut out) }
+        if x.history.has_changes { x.compare(x.history.now.others, mut seen, mut out) }
+        let before = if place < at { x.history.steps[place].nodes } else if x.history.has_changes { x.history.now.nodes } else { count }
+        let present = if at < x.history.steps.len() { x.history.steps[at].nodes } else { count }
+        for i in before..present { out.insert(i.to_u32()) }
+    } else {
+        if x.history.has_changes { return .None }
+        for i in 0..place - at { x.compare(x.history.steps[place - 1 - i].others, mut seen, mut out) }
+        count = x.history.steps[at].nodes
+    }
+    let ids: Vec<NodeId> = []
+    for id in out.to_vec_cloned() { if id.to_u64() < count { ids.push(NodeId { at: id }) } }
+    .Some(ids)
+}
+
+/// Adds the nodes that aren't what they were.
+fn Xml.compare(x: Xml, others: Vec<(u32, Node)>, mut seen: std.BTreeSet<u32>, mut out: std.BTreeSet<u32>) {
+    for i in 0..others.len() {
+        let (id, then) = others[i]
+        if !seen.insert(id) { continue }
+        let now = x.nodes[id.to_u64()]
+        if now.name != then.name || now.from != then.from || now.to != then.to || now.first != then.first || now.last != then.last {
+            out.insert(id)
+        }
+        if now.parent != then.parent || now.next != then.next || now.before != then.before {
+            if now.parent != NONE { out.insert(now.parent) }
+            if then.parent != NONE { out.insert(then.parent) }
+        }
+    }
+}

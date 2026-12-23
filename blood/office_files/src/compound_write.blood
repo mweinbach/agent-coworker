@@ -1,0 +1,297 @@
+namespace office_files
+
+/// The storage that a path is in, and the last name of the path.
+fn CompoundFile.parent_of(f: CompoundFile, path: str) -> (u64, str) fails { Error } {
+    let name = file_of(path).to_owned()
+    if name == "" { fail error("A name in a compound file can't be empty.") }
+    let folder = folder_of(path).to_owned()
+    let parent = f.must_find(folder)?
+    if !f.items[parent].is_storage { fail error("$folder is not a folder in the compound file.") }
+    (parent, name)
+}
+
+fn check_item_name(name: str) fails { Error } {
+    if name == "" || count_units(name) > 31 || has_bad_letter(name) || name.contains("\0") {
+        fail error("$name can't be a name in a compound file.")
+    }
+}
+
+fn CompoundFile.add_item(mut f: CompoundFile, parent: u64, name: str, is_storage: bool) -> u64 fails { Error } {
+    check_item_name(name)?
+    if f.items.len() > MAX_COMPOUND_ENTRIES { fail error("The compound file has too many folders and files.") }
+    let at = f.items.len()
+    f.places.insert(item_key(parent.to_u32(), name), at.to_u32())
+    f.items.push(Item { name: "$name", parent: parent.to_u32(), is_storage })
+    at
+}
+
+/// Writes a stream, in place of the one with this path. Its storage has to be there.
+pub fn CompoundFile.put(mut f: CompoundFile, path: str, bytes: [u8]) fails { Error } {
+    let at = match f.find(path) {
+        .Some(at) => at
+        .None => {
+            let (parent, name) = f.parent_of(path)?
+            f.add_item(parent, name, false)?
+        }
+    }
+    if f.items[at].is_storage { fail error("$path is a folder in the compound file.") }
+    let own: Vec<u8> = []
+    own.push_bytes(bytes)
+    if f.items[at].place == .Own {
+        f.own[f.items[at].start.to_u64()] = own
+    } else {
+        f.items[at].place = .Own
+        f.items[at].start = f.own.len().to_u32()
+        f.own.push(own)
+    }
+    f.items[at].size = bytes.len
+}
+
+/// Makes a storage, and those that it is in. Nothing happens when it is there.
+pub fn CompoundFile.make_storage(mut f: CompoundFile, path: str) fails { Error } {
+    let at: u64 = 0
+    let depth: u64 = 0
+    for name in path.split("/") {
+        if name == "" { continue }
+        depth += 1
+        if depth > MAX_COMPOUND_DEPTH { fail error("The compound file has too many folders and files.") }
+        at = match f.places.get_cloned(item_key(at.to_u32(), name)) {
+            .Some(known) => known.to_u64()
+            .None => f.add_item(at, name, true)?
+        }
+        if !f.items[at].is_storage { fail error("$name is not a folder in the compound file.") }
+    }
+}
+
+/// Takes out a stream, or a storage with all that is in it. False when it isn't there.
+pub fn CompoundFile.remove(mut f: CompoundFile, path: str) -> bool {
+    let .Some(top) = f.find(path) else { return false }
+    if top == 0 { return false }
+    let children = f.all_children()
+    let pending: Vec<u32> = [top.to_u32()]
+    while pending.try_pop() is .Some(next) {
+        let at = next.to_u64()
+        let _ = f.places.remove(item_key(f.items[at].parent, f.items[at].name))
+        f.items[at].is_gone = true
+        if f.items[at].place == .Own { f.own[f.items[at].start.to_u64()] = [] }
+        for child in children[at] { pending.push(child) }
+    }
+    true
+}
+
+/// Gives a stream or a storage another name in the same storage.
+pub fn CompoundFile.rename(mut f: CompoundFile, path: str, name: str) fails { Error } {
+    let at = f.must_find(path)?
+    if at == 0 { fail no_entry(path) }
+    check_item_name(name)?
+    let key = item_key(f.items[at].parent, name)
+    if (f.places.get_cloned(key) ?? at.to_u32()) != at.to_u32() { fail error("The compound file has $name already.") }
+    let _ = f.places.remove(item_key(f.items[at].parent, f.items[at].name))
+    f.places.insert(key, at.to_u32())
+    f.items[at].name = "$name"
+}
+
+/// Says which program a storage belongs to. The bytes are as the file has them: of the first three groups, the last byte is
+/// first.
+pub fn CompoundFile.set_clsid(mut f: CompoundFile, path: str, clsid: [u8; 16]) fails { Error } {
+    let at = f.must_find(path)?
+    if !f.items[at].is_storage { fail error("$path is not a folder in the compound file.") }
+    f.items[at].clsid = clsid
+}
+
+pub fn CompoundFile.set_state_bits(mut f: CompoundFile, path: str, bits: u32) fails { Error } {
+    let at = f.must_find(path)?
+    f.items[at].state_bits = bits
+}
+
+/// Sets when a storage was made and changed, in steps of 100 nanoseconds since 1601. Streams have no times.
+pub fn CompoundFile.set_times(mut f: CompoundFile, path: str, created: u64, modified: u64) fails { Error } {
+    let at = f.must_find(path)?
+    if !f.items[at].is_storage { return }
+    f.items[at].created = created
+    f.items[at].modified = modified
+}
+
+/// An entry as it is written.
+@derive(Copy)
+struct Slot { item: u32, left: u32 = FREE_SECTOR, right: u32 = FREE_SECTOR, child: u32 = FREE_SECTOR, is_red: bool = false, start: u32 = 0 }
+
+/// The file, written anew. It has no sectors that nothing needs.
+pub fn CompoundFile.write(f: CompoundFile) -> Vec<u8> fails { Error } {
+    let size = f.sectors.bytes()
+    let slots = f.slots()
+    // The bytes after the header, and which sector follows which.
+    let body = std.bytes.Bytes.new()
+    let fat: Vec<u32> = []
+    let mini = std.bytes.Bytes.new()
+    let mini_fat: Vec<u32> = []
+    for i in 1..slots.len() {
+        let item = slots[i].item.to_u64()
+        if f.items[item].is_storage { continue }
+        if f.items[item].size == 0 {
+            slots[i].start = END_OF_CHAIN
+            continue
+        }
+        let bytes = f.bytes_of(item)?
+        slots[i].start = if bytes.len() < MINI_LIMIT {
+            push_sectors(mut mini, mut mini_fat, bytes, MINI_SECTOR, 0)
+        } else {
+            push_sectors(mut body, mut fat, bytes, size, 0)
+        }
+        if body.len() > 2048 * MIB - 64 * MIB { fail error("The compound file would become too large.") }
+    }
+    slots[0].start = push_sectors(mut body, mut fat, mini, size, 0)
+    let mini_list = std.bytes.Bytes.new()
+    for i in 0..mini_fat.len() { mini_list.push_u32_le(mini_fat[i]) }
+    let mini_list_count = sectors_of(mini_list.len(), size)
+    let mini_list_start = push_sectors(mut body, mut fat, mini_list, size, 0xff)
+    let directory = std.bytes.Bytes.new()
+    for i in 0..slots.len() { f.push_slot(mut directory, slots[i], mini.len()) }
+    while directory.len() % size != 0 { push_empty_slot(mut directory) }
+    let directory_count = directory.len() / size
+    let directory_start = push_sectors(mut body, mut fat, directory, size, 0)
+
+    // The list of sectors is in sectors too, which are in the list.
+    let fat_count: u64 = 0
+    let difat_count: u64 = 0
+    loop {
+        let all = fat.len() + fat_count + difat_count
+        let needed = sectors_of(all * 4, size)
+        let more = if needed > DIFAT_IN_HEADER { sectors_of((needed - DIFAT_IN_HEADER) * 4, size - 4) } else { 0 }
+        if needed == fat_count && more == difat_count { break }
+        fat_count = needed
+        difat_count = more
+    }
+    let fat_start = fat.len()
+    let difat_start = fat_start + fat_count
+    for _ in 0..fat_count { fat.push(FAT_SECTOR) }
+    for _ in 0..difat_count { fat.push(DIFAT_SECTOR) }
+    for _ in fat.len()..fat_count * size / 4 { fat.push(FREE_SECTOR) }
+    for i in 0..fat.len() { body.push_u32_le(fat[i]) }
+    let per_sector = size / 4 - 1
+    for i in 0..difat_count {
+        for k in 0..per_sector {
+            let n = DIFAT_IN_HEADER + i * per_sector + k
+            body.push_u32_le(if n < fat_count { (fat_start + n).to_u32() } else { FREE_SECTOR })
+        }
+        body.push_u32_le(if i + 1 < difat_count { (difat_start + i + 1).to_u32() } else { END_OF_CHAIN })
+    }
+
+    let out = std.bytes.Bytes.with_capacity(size + body.len())
+    out.push_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1")
+    push_zeros(mut out, 16)
+    out.push_u16_le(0x3e)
+    out.push_u16_le(if f.sectors == .Small { 3 } else { 4 })
+    out.push_u16_le(0xfffe)
+    out.push_u16_le(if f.sectors == .Small { 9 } else { 12 })
+    out.push_u16_le(6)
+    push_zeros(mut out, 6)
+    out.push_u32_le(if f.sectors == .Small { 0 } else { directory_count.to_u32() })
+    out.push_u32_le(fat_count.to_u32())
+    out.push_u32_le(directory_start)
+    out.push_u32_le(0)
+    out.push_u32_le(MINI_LIMIT.to_u32())
+    out.push_u32_le(mini_list_start)
+    out.push_u32_le(mini_list_count.to_u32())
+    out.push_u32_le(if difat_count > 0 { difat_start.to_u32() } else { END_OF_CHAIN })
+    out.push_u32_le(difat_count.to_u32())
+    for i in 0..DIFAT_IN_HEADER { out.push_u32_le(if i < fat_count { (fat_start + i).to_u32() } else { FREE_SECTOR }) }
+    push_zeros(mut out, size - 512)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn sectors_of(bytes: u64, size: u64) -> u64 { (bytes + size - 1) / size }
+
+fn push_zeros(mut out: std.bytes.Bytes, count: u64) { for _ in 0..count { out.push_byte(0) } }
+
+/// Adds bytes as one chain, fills up its last sector, and gives its first one.
+fn push_sectors(mut out: std.bytes.Bytes, mut fat: Vec<u32>, bytes: [u8], size: u64, filler: u8) -> u32 {
+    if bytes.len == 0 { return END_OF_CHAIN }
+    let start = fat.len().to_u32()
+    let count = sectors_of(bytes.len, size)
+    out.push_bytes(bytes)
+    for _ in bytes.len..count * size { out.push_byte(filler) }
+    for i in 0..count { fat.push(if i + 1 < count { start + i.to_u32() + 1 } else { END_OF_CHAIN }) }
+    start
+}
+
+/// The entries of the directory in their order, with the root first. Those of each storage make a balanced tree.
+fn CompoundFile.slots(f: CompoundFile) -> Vec<Slot> {
+    let children = f.all_children()
+    let slots: Vec<Slot> = [Slot { item: 0 }]
+    // Each storage gives its entries numbers that follow each other, in their sorted order.
+    let done: u64 = 0
+    while done < slots.len() {
+        let item = slots[done].item.to_u64()
+        let first = slots.len().to_u32()
+        let count = children[item].len()
+        for child in children[item] { slots.push(Slot { item: child }) }
+        slots[done].child = balance(mut slots, first, count)
+        done += 1
+    }
+    slots
+}
+
+/// A part of a sorted list that becomes a tree under `up`.
+@derive(Copy)
+struct Span { from: u32, to: u32, up: u32, is_left: bool, depth: u64 }
+
+/// Links sorted entries into a tree in which each has the lower ones on its left. Gives the top one.
+///
+/// All levels but the last are full, so with that one in red, every way down has as many black entries.
+fn balance(mut slots: Vec<Slot>, first: u32, count: u64) -> u32 {
+    if count == 0 { return FREE_SECTOR }
+    let last_level = 63 - count.leading_zeros()
+    let top = FREE_SECTOR
+    let pending: Vec<Span> = [Span { from: first, to: first + count.to_u32(), up: FREE_SECTOR, is_left: false, depth: 0 }]
+    while pending.try_pop() is .Some(span) {
+        let mid = span.from + (span.to - span.from) / 2
+        slots[mid.to_u64()].is_red = span.depth == last_level && span.depth > 0
+        if span.up == FREE_SECTOR {
+            top = mid
+        } else if span.is_left {
+            slots[span.up.to_u64()].left = mid
+        } else {
+            slots[span.up.to_u64()].right = mid
+        }
+        if span.from < mid { pending.push(Span { from: span.from, to: mid, up: mid, is_left: true, depth: span.depth + 1 }) }
+        if mid + 1 < span.to { pending.push(Span { from: mid + 1, to: span.to, up: mid, is_left: false, depth: span.depth + 1 }) }
+    }
+    top
+}
+
+fn CompoundFile.push_slot(f: CompoundFile, mut out: std.bytes.Bytes, slot: Slot, mini_size: u64) {
+    let at = slot.item.to_u64()
+    let is_root = at == 0
+    let start = out.len()
+    for c in f.items[at].name.chars() {
+        if c > 0xffff {
+            out.push_u16_le((0xd7c0 + (c >> 10)).to_u16())
+            out.push_u16_le((0xdc00 + (c & 0x3ff)).to_u16())
+        } else {
+            out.push_u16_le(c.to_u16())
+        }
+    }
+    let name_size = out.len() - start
+    push_zeros(mut out, 64 - name_size)
+    out.push_u16_le((name_size + 2).to_u16())
+    out.push_byte(if is_root { 5 } else if f.items[at].is_storage { 1 } else { 2 })
+    out.push_byte(if slot.is_red { 0 } else { 1 })
+    out.push_u32_le(slot.left)
+    out.push_u32_le(slot.right)
+    out.push_u32_le(slot.child)
+    for i in 0..16 { out.push_byte(f.items[at].clsid[i]) }
+    out.push_u32_le(f.items[at].state_bits)
+    out.push_u64_le(f.items[at].created)
+    out.push_u64_le(f.items[at].modified)
+    out.push_u32_le(slot.start)
+    out.push_u64_le(if is_root { sectors_of(mini_size, MINI_SECTOR) * MINI_SECTOR } else { f.items[at].size })
+}
+
+/// An entry that nothing uses.
+fn push_empty_slot(mut out: std.bytes.Bytes) {
+    push_zeros(mut out, 68)
+    for _ in 0..3 { out.push_u32_le(FREE_SECTOR) }
+    push_zeros(mut out, 48)
+}

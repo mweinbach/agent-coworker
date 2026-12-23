@@ -1,0 +1,230 @@
+namespace office_files
+
+priv fn zip_of(parts: Vec<(str, str)>) -> Vec<u8> {
+    let w = ArchiveWriter.new()
+    for i in 0..parts.len() { w.add(parts[i].0, parts[i].1, true) }
+    ArchiveWriter.finish(move w, b"") ?? []
+}
+
+priv fn open_error(bytes: Vec<u8>, family: Family) -> str {
+    try { let _ = Archive.open(bytes.clone(), family)?; "" } catch { Error { message } => message }
+}
+
+test "an archive keeps its parts" {
+    let long = std.text.join(Vec.filled(500, "some text "), "")
+    let bytes = zip_of([("[Content_Types].xml", "<Types/>"), ("word/document.xml", long.clone()), ("word/media/bild ä.png", ""), ("a/", "")])
+    let a = Archive.open(move bytes, .Office)?
+    assert a.names() == ["[Content_Types].xml", "word/document.xml", "word/media/bild ä.png"]
+    assert a.entries().len == 4
+    assert a.read_text("word/document.xml")? == .Some(long)
+    assert a.read_text("word/none.xml")? == .None
+    assert a.read("word/media/bild ä.png")?.is_empty()
+    assert a.entries()[1].packed_size < 100
+    assert why_read(mut a, "word/none.xml") == "Missing Office package part: word/none.xml"
+    assert why_read(mut a, "../x") == "Office package contains path traversal segment in entry: ../x"
+}
+
+priv fn why_read(mut a: Archive, name: str) -> str {
+    try { let _ = a.read(name)?; "" } catch { Error { message } => message }
+}
+
+test "copied entries keep everything" {
+    let made = zip_of([("a.txt", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), ("b.txt", "b")])
+    let first = Archive.open(made.clone(), .Office)?
+    let w = ArchiveWriter.new()
+    for i in 0..2 { w.add_entry(first, i) }
+    let again = ArchiveWriter.finish(move w, b"")?
+    assert std.bytes.eq(again, made)
+    let w = ArchiveWriter.new()
+    w.add_entry(first, 1)
+    let commented = ArchiveWriter.finish(move w, b"PK\x05\x06 a comment that looks like an end record")?
+    let last = Archive.open(move commented, .Office)?
+    assert last.names() == ["b.txt"]
+    assert std.bytes.starts_with(last.comment(), b"PK\x05\x06 a comment")
+}
+
+test "large sheets open as workbooks unless they are bombs" {
+    let cells = std.bytes.Bytes.with_capacity(MAX_BINARY_PART + 100)
+    let row: u64 = 0
+    while cells.len() <= MAX_BINARY_PART {
+        cells.push_str("<row r=\"")
+        cells.push_u64(row)
+        cells.push_str("\"><c r=\"A")
+        cells.push_u64(row)
+        cells.push_str("\"><v>0</v></c></row>")
+        row += 1
+    }
+    let w = ArchiveWriter.new()
+    w.add("xl/worksheets/sheet1.xml", cells, true)
+    let sheet = ArchiveWriter.finish(move w, b"")?
+    assert open_error(sheet, .Office) == "Office package part xl/worksheets/sheet1.xml exceeds the 67108864-byte limit."
+    let a = Archive.open(move sheet, .Workbook)?
+    assert a.read("xl/worksheets/sheet1.xml")?.len() == cells.len()
+    assert a.cell_bytes() == cells.len()
+
+    let spaces: Vec<u8> = Vec.filled(MAX_BINARY_PART + 1, ' ')
+    let w = ArchiveWriter.new()
+    w.add("xl/worksheets/sheet1.xml", spaces, true)
+    let bomb = ArchiveWriter.finish(move w, b"")?
+    assert open_error(bomb, .Workbook) == "Office package part xl/worksheets/sheet1.xml unpacks to far more than its size in the file."
+    let w = ArchiveWriter.new()
+    w.add("xl/media/image1.png", spaces, true)
+    let other = ArchiveWriter.finish(move w, b"")?
+    assert open_error(other, .Workbook) == "Office package part xl/media/image1.png exceeds the 67108864-byte limit."
+}
+
+test "repeated reads have a limit" {
+    let a = Archive.open(zip_of([("word/media/a.bin", "abcdef")]), .Office)?
+    a.total_read = Family.max_total(.Office) * 2 - 10
+    assert std.bytes.eq(a.read("word/media/a.bin")?, b"abcdef")
+    assert why_read(mut a, "word/media/a.bin") == "Office package exceeds the 536870912-byte cumulative read limit."
+}
+
+test "names that leave the package are refused" {
+    for (name, why) in [
+        ("", "Office package contains an empty or NUL-terminated entry path."),
+        ("a\0b", "Office package contains an empty or NUL-terminated entry path."),
+        ("/a", "Office package contains unsafe path separator or root prefix: /a"),
+        ("a\\b", "Office package contains unsafe path separator or root prefix: a\\b"),
+        ("c:a", "Office package contains drive-prefixed entry path: c:a"),
+        ("a/../../b", "Office package contains path traversal segment in entry: a/../../b"),
+    ] {
+        assert open_error(zip_of([(name.clone(), "x")]), .Office) == why
+    }
+    assert open_error(zip_of([("a..b", "x")]), .Office) == ""
+}
+
+test "hostile archives are refused" {
+    // The same name twice.
+    let twice = zip_of([("a.xml", "one"), ("a.xml", "two")])
+    assert open_error(twice, .Office) == "Office package contains the part a.xml more than once."
+    // Too many entries.
+    let w = ArchiveWriter.new()
+    for i in 0..MAX_ENTRIES + 1 { w.add("p$i", b"", false) }
+    w.count = 1
+    let many = ArchiveWriter.finish(move w, b"")?
+    let end = many.len() - 22
+    many.put_u16_le(end + 8, 10001)
+    many.put_u16_le(end + 10, 10001)
+    assert open_error(many, .Office) == "Office package exceeds the 10000-entry limit."
+
+    // Two entries that share the bytes of one.
+    let shared = zip_of([("a.xml", "one"), ("b.xml", "one")])
+    let at = std.bytes.find(shared, 0, shared.len(), b"b.xml") - 30
+    let directory = std.bytes.rfind(shared, b"PK\x01\x02") ?? 0
+    assert std.bytes.eq(shared[at..at + 4], b"PK\x03\x04")
+    shared.put_u32_le(directory + 42, 0)
+    assert open_error(shared, .Office) == "Invalid Office ZIP package: two of its entries overlap."
+}
+
+test "sizes that lie are noticed" {
+    let text = std.text.join(Vec.filled(100, "0123456789"), "")
+    let bytes = zip_of([("a.xml", text)])
+    let directory = std.bytes.rfind(bytes, b"PK\x01\x02") ?? 0
+    for size in [0u32, 1, 999, 1001, 5000000] {
+        let lying = bytes.clone()
+        lying.put_u32_le(directory + 24, size)
+        let a = Archive.open(move lying, .Office)?
+        assert why_read(mut a, "a.xml") == "Office package part a.xml decompressed size does not match its declared size."
+    }
+    let huge = bytes.clone()
+    huge.put_u32_le(directory + 24, 0xffffffff)
+    assert open_error(huge, .Office) == "Office package part a.xml exceeds the 8388608-byte limit."
+    let wrong = bytes.clone()
+    wrong.put_u32_le(directory + 16, 1)
+    let a = Archive.open(move wrong, .Office)?
+    assert why_read(mut a, "a.xml") == "Failed reading Office part a.xml: its checksum is wrong."
+    let locked = bytes.clone()
+    locked[directory + 8] = 1
+    let a = Archive.open(move locked, .Office)?
+    assert why_read(mut a, "a.xml") == "Failed reading Office part a.xml: it is encrypted."
+    let strange = bytes.clone()
+    strange[directory + 10] = 14
+    let a = Archive.open(move strange, .Office)?
+    assert why_read(mut a, "a.xml") == "Failed reading Office part a.xml: compression method 14 is not supported."
+}
+
+test "large numbers and bytes before the archive" {
+    let bytes = zip_of([("a.xml", "text")])
+    let directory = std.bytes.rfind(bytes, b"PK\x01\x02") ?? 0
+    let end = bytes.len() - 22
+    let out: Vec<u8> = []
+    out.push_str("#!/bin/sh\n")
+    out.push_bytes(bytes[..directory])
+    out.push_bytes(bytes[directory..directory + 20])
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(0xffffffff)
+    out.push_u16_le(5)
+    out.push_u16_le(28)
+    out.push_bytes(bytes[directory + 32..directory + 42])
+    out.push_u32_le(0xffffffff)
+    out.push_str("a.xml")
+    out.push_u16_le(1)
+    out.push_u16_le(24)
+    out.push_u64_le(4)
+    out.push_u64_le(4)
+    out.push_u64_le(0)
+    let after = out.len()
+    out.push_str("PK\x06\x06")
+    out.push_u64_le(44)
+    for _ in 0..3 { out.push_u32_le(0) }
+    out.push_u64_le(1)
+    out.push_u64_le(1)
+    out.push_u64_le(after - directory - 10)
+    out.push_u64_le(directory)
+    out.push_str("PK\x06\x07")
+    out.push_u32_le(0)
+    out.push_u64_le(after - 10)
+    out.push_u32_le(1)
+    out.push_bytes(bytes[end..end + 8])
+    out.push_u16_le(0xffff)
+    out.push_u16_le(0xffff)
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(0xffffffff)
+    out.push_u16_le(0)
+    let a = Archive.open(move out, .Office)?
+    assert a.read_text("a.xml")? == .Some("text")
+    // It is written the usual way.
+    let w = ArchiveWriter.new()
+    w.add_entry(a, 0)
+    assert std.bytes.eq(ArchiveWriter.finish(move w, b"")?, bytes)
+}
+
+test "cut and changed archives give the right text or an error" {
+    let texts = ["some text and some text", "<b/>", ""]
+    let bytes = zip_of([("a.xml", "some text and some text"), ("word/b.xml", "<b/>"), ("c", "")])
+    for size in 0..bytes.len() { assert (try { Archive.open(bytes.slice(0, size), .Office)? }).is_err() }
+    for at in 0..bytes.len() {
+        for change in [0u8, 1, 0x7f, 0x80, 0xff] {
+            let changed = bytes.clone()
+            changed[at] = changed[at] ^ change
+            let .Ok(a) = (try { Archive.open(move changed, .Office)? }) else { continue }
+            for i in 0..a.entries().len {
+                let .Ok(content) = (try { a.unpack(i)? }) else { continue }
+                let text = std.text.from_utf8(content)?
+                assert texts[0] == text || texts[1] == text || texts[2] == text
+            }
+        }
+    }
+}
+
+test "names without a mark" {
+    let bytes = zip_of([("ä.xml", "x")])
+    let directory = std.bytes.rfind(bytes, b"PK\x01\x02") ?? 0
+    bytes[directory + 9] = 0
+    assert Archive.open(bytes.clone(), .Office)?.names() == ["ä.xml"]
+    // A name in the character set of DOS: `Çé`.
+    bytes[directory + 46] = 0x80
+    bytes[directory + 47] = 0x82
+    assert Archive.open(move bytes, .Office)?.names() == ["Çé.xml"]
+}
+
+test "media are listed with their types" {
+    let a = Archive.open(zip_of([("ppt/media/b.jpg", "x"), ("ppt/media/a.bin", "GIF89a"), ("ppt/c.png", "")]), .Office)?
+    let all = a.read_media("ppt/media/") { _ => true }?
+    assert all.len() == 2
+    assert all[0].path == "ppt/media/a.bin" && all[0].mime_type == "image/gif" && all[0].size_bytes == 6
+    assert all[1].mime_type == "image/jpeg"
+    assert all[1].sha256 == "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+    assert a.read_media("ppt/media/") { name => name.ends_with("b.jpg") }?.len() == 1
+}

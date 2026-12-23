@@ -1,0 +1,561 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/office_files.rs`.
+namespace office_files
+
+const INTEROP: str = "interop/office_files/"
+
+fn text_at(v: std.json.Value, i: u64) -> str {
+    let .Some(item) = v.at_view(i) else { return "?" }
+    "${item.as_str() ?? "?"}"
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(item) = v.get_view(key) else { return "?" }
+    "${item.as_str() ?? "?"}"
+}
+
+/// A list of texts as JSON.
+fn encoded(texts: [str]) -> str {
+    let out = "["
+    for i in 0..texts.len { out.push("${if i > 0 { "," } else { "" }}${std.json.encode(texts[i])}") }
+    out.push("]")
+    out
+}
+
+fn encoded_or_null(text: Option<str>) -> str { match text { .Some(t) => std.json.encode(t), .None => "null" } }
+
+test "names and texts are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}names.json")?
+        let targets = all.get("targets")?
+        let paths = all.get("paths")?
+        for i in 0..paths.len() {
+            let owner = text_of(paths.at(i)?, "owner")
+            assert relations_path(owner) == text_of(paths.at(i)?, "list")
+            let to = paths.at(i)?.get("to")?
+            for k in 0..to.len() { assert resolve_target(owner, text_at(targets, k)) == text_at(to, k) }
+        }
+        let entries = all.get("entries")?
+        for i in 0..entries.len() {
+            let name = text_at(entries.at(i)?, 0)
+            let refused = try { check_entry_name(name)? }
+            let made = match refused.err() { .Some(e) => "{\"error\":${std.json.encode(e.message)}}", .None => "true" }
+            assert made == entries.at(i)?.at(1)?.encode()
+        }
+        let spaces = all.get("spaces")?
+        for i in 0..spaces.len() { assert normalize_whitespace(text_at(spaces.at(i)?, 0)) == text_at(spaces.at(i)?, 1) }
+        let entities = all.get("entities")?
+        for i in 0..entities.len() { assert unescape(text_at(entities.at(i)?, 0)) == text_at(entities.at(i)?, 1) }
+    }
+}
+
+test "types and sizes of media are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}media.json")?
+        let samples = all.get("bytes")?
+        for i in 0..samples.len() {
+            let sample = samples.at(i)?
+            let list = sample.get("bytes")?
+            let bytes: Vec<u8> = []
+            for k in 0..list.len() { bytes.push((list.at(k)?.as_u64() ?? 0).to_u8()) }
+            assert media_type_of(bytes, "a.xyz") == text_of(sample, "type")
+            let size = match image_size(bytes) { .Some(s) => "[${s.width},${s.height}]", .None => "null" }
+            assert size == sample.get("size")?.encode()
+        }
+        let names = all.get("names")?
+        for i in 0..names.len() { assert media_type_of("x", text_at(names.at(i)?, 0)) == text_at(names.at(i)?, 1) }
+    }
+}
+
+/// The part of a message that isn't from the library that reads ZIP files in Rust.
+fn own_part(outcome: str) -> str {
+    for start in ["Invalid Office ZIP package:", "Failed reading Office part a.xml:"] {
+        let at = outcome.find(start) catch { std.NotFound { .. } => continue }
+        return "${outcome[..at + start.len()]}"
+    }
+    "$outcome"
+}
+
+fn archive_outcome(bytes: Vec<u8>, family: Family) -> str {
+    let a = Archive.open(bytes.clone(), family) catch {
+        Error { message } => return "{\"error\":${std.json.encode(message)}}"
+    }
+    let out = "{\"parts\":["
+    // Rust lists folders too.
+    let names: Vec<str> = []
+    for i in 0..a.entries().len { names.push("${a.entries()[i].name}") }
+    for name in names {
+        if out.len() > 10 { out.push(",") }
+        if name.ends_with("/") {
+            out.push("[${std.json.encode(name)},\"${sha256_hex("")}\"]")
+            continue
+        }
+        let content = try { a.read(name)? }
+        let hash = match content { .Ok(b) => std.json.encode(sha256_hex(b)), .Err(e) => "{\"error\":${std.json.encode(e.message)}}" }
+        out.push("[${std.json.encode(name)},$hash]")
+    }
+    out.push("]}")
+    out
+}
+
+test "archives are read and refused as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}limits.json")?
+        let report = ""
+        for i in 0..all.len() {
+            let name = text_of(all.at(i)?, "name")
+            let bytes = office_fixtures.bytes("${INTEROP}archives/$name.zip")?
+            let kinds = all.at(i)?.get("kinds")?
+            for k in 0..3 {
+                let family: Family = if k == 0 { .Office } else if k == 1 { .Document } else { .Workbook }
+                let made = own_part(archive_outcome(bytes, family))
+                let wanted = own_part(kinds.at(k)?.encode())
+                if made != wanted { report.push("$name $k\n  made   $made\n  wanted $wanted\n") }
+            }
+        }
+        assert report == ""
+    }
+}
+
+/// What a tree says, without how its tags are written: which quotes they have, and which spaces between their attributes.
+fn canonical(text: str) -> str fails { Error } {
+    let x = Xml.parse(text.clone(), .Sheet)?
+    let out = ""
+    for id in x.descendants(x.root()) {
+        for _ in x.ancestors(id) { out.push(" ") }
+        if x.is_element(id) {
+            out.push("${x.full_name(id)}")
+            for a in x.attrs(id) { out.push(" ${a.name}=${std.json.encode(a.value)}") }
+        } else {
+            out.push("${x.raw(id)}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn first(x: Xml, tag: str) -> NodeId { x.find(x.root(), tag) ?? x.root() }
+
+/// The same changes as `document_trees` in Rust.
+fn edit_document(mut x: Xml, name: str) fails { Error } {
+    let body = first(x, "body")
+    let p = first(x, "p")
+    let t = first(x, "t")
+    match name {
+        "change an attribute" => x.set_attr(p, "w:rsid", "2 < 3 & \"4\"")
+        "add an attribute" => x.set_attr(p, "w:new", "a\nb")
+        "remove an attribute" => x.remove_attr(p, "rsid")
+        "rename" => x.rename(p, "q")
+        "take out" => x.detach(p)
+        "unwrap" => x.unwrap(p)
+        "wrap" => {
+            let own = x.fragment("<w:ins w:id=\"1\"/>")?
+            x.wrap(p, own)
+        }
+        "insert at the start" => {
+            let own = x.fragment("<w:p><w:r><w:t>new</w:t></w:r></w:p>")?
+            x.insert(body, 0, own)
+        }
+        "insert before and after" => {
+            let before = x.fragment("<w:a/>")?
+            x.insert_before(p, before)
+            let after = x.fragment("<w:b/>")?
+            x.insert_after(p, after)
+        }
+        "replace" => {
+            let own = x.fragment("<w:p w:a=\"1\"/>")?
+            x.replace(p, own)
+        }
+        "append a copy" => {
+            let own = x.clone_subtree(p)?
+            x.append(body, own)
+        }
+        "append a shallow copy" => {
+            let own = x.clone_shallow(p)
+            x.append(body, own)
+        }
+        "fill an empty element" => {
+            let own = x.fragment("<w:pgSz w:w=\"1\"/>")?
+            x.append(first(x, "sectPr"), own)
+        }
+        "put in order" => {
+            for item in ["<w:spacing/>", "<w:jc w:val=\"right\"/>", "<w:pStyle/>"] {
+                let own = x.fragment(item)?
+                x.put(first(x, "pPr"), own, ["pStyle", "keepNext", "spacing", "jc"])
+            }
+        }
+        "make sure of a first child" => for q in x.all(body, "p") { let _ = x.ensure_first(q, "pPr") }
+        "remove all" => x.remove_all(body, ["p"])
+        "change a relation" => for r in x.relation_uses(body) { x.change_attr(r.node, r.name, "rId9") }
+        "set a text" => x.set_text(t, "new")
+        "set a text with spaces" => x.set_text(t, " a  b ")
+        "set a text with signs" => x.set_text(t, "<&>\"'")
+        "set no text" => x.set_text(t, "")
+        "import" => {
+            let other = Xml.parse("<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:y=\"urn:other\"><w:p><y:own y:a=\"1\"/><w:r/></w:p></w:document>", .Word)?
+            let own = x.import(other, first(other, "p"))?
+            x.append(body, own)
+        }
+        _ => {}
+    }
+}
+
+test "trees of documents after each change are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}document-trees.json")?
+        let edits = all.get("edits")?
+        let report = ""
+        for i in 0..edits.len() {
+            let name = text_at(edits.at(i)?, 0)
+            let x = Xml.parse(text_of(all, "source"), .Word)?
+            edit_document(mut x, name)?
+            let made = x.write()?
+            let wanted = text_at(edits.at(i)?, 1)
+            // Rust writes a changed tag anew, and here only the attribute changes.
+            let difference = office_fixtures.difference(canonical(made)?, canonical(wanted)?)
+            if difference != "" { report.push("$name: $difference\n") }
+            if name == "nothing" { assert made == wanted }
+        }
+        assert report == ""
+        let x = Xml.parse(text_of(all, "source"), .Word)?
+        let nodes = all.get("nodes")?
+        let own = x.descendants(x.root())
+        assert own.len() == nodes.len()
+        for i in 0..own.len() {
+            let attrs = "["
+            for a in x.attrs(own[i]) { attrs.push("${if attrs.len() > 1 { "," } else { "" }}[${std.json.encode("${a.local()}")},${std.json.encode(a.value)}]") }
+            attrs.push("]")
+            assert attrs == nodes.at(i)?.get("attrs")?.encode()
+            assert x.tag(own[i]) == text_of(nodes.at(i)?, "tag")
+            assert x.text(own[i]) == text_of(nodes.at(i)?, "text")
+            assert x.outer(own[i]) == text_of(nodes.at(i)?, "outer")
+        }
+    }
+}
+
+const SHEET_ORDER: [str; 6] = ["sheetPr", "dimension", "sheetData", "hyperlinks", "pageMargins", "drawing"]
+
+/// The same changes as `sheet_trees` in Rust.
+fn edit_sheet(mut x: Xml, name: str) {
+    let root = x.root()
+    match name {
+        "insert in order" => {
+            let links = x.element_like(root, "hyperlinks")
+            x.set_attr(links, "a", "<\"&'>")
+            x.insert_ordered(root, links, SHEET_ORDER)
+            let dimension = x.element_like(root, "dimension")
+            x.set_attr(dimension, "ref", "A1")
+            x.insert_ordered(root, dimension, SHEET_ORDER)
+        }
+        "make sure" => {
+            let links = x.ensure(root, "hyperlinks", SHEET_ORDER)
+            x.set_attr(links, "b", "2")
+            let margins = x.ensure(root, "pageMargins", SHEET_ORDER)
+            x.set_attr(margins, "left", "1")
+        }
+        "change" => {
+            let row = first(x, "row")
+            x.set_attr(row, "r", "2")
+            x.set_attr(row, "ht", "3")
+            x.remove_attr(first(x, "c"), "t")
+            x.set_text(first(x, "v"), " <new> ")
+        }
+        "remove" => {
+            x.remove_all(root, ["pageMargins"])
+            x.remove_all(first(x, "sheetData"), ["row"])
+        }
+        _ => {}
+    }
+}
+
+fn number_text(n: Option<f64>) -> str { match n { .Some(v) => std.json.Value.from_f64(v).encode(), .None => "null" } }
+
+test "trees of sheets are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}sheet-trees.json")?
+        let edits = all.get("edits")?
+        let report = ""
+        for i in 0..edits.len() {
+            let name = text_at(edits.at(i)?, 0)
+            let x = Xml.parse(text_of(all, "source"), .Sheet)?
+            edit_sheet(mut x, name)
+            // An element that lost its children keeps its end tag here.
+            let made = x.write()?.replace("<x:sheetData></x:sheetData>", "<x:sheetData/>")
+            let wanted = text_at(edits.at(i)?, 1)
+            if made != wanted { report.push("$name: ${office_fixtures.difference(made, wanted)}\n") }
+        }
+        assert report == ""
+        let x = Xml.parse(text_of(all, "source"), .Sheet)?
+        let nodes = all.get("nodes")?
+        let at: u64 = 0
+        for id in x.descendants(x.root()) {
+            if !x.is_element(id) { continue }
+            let node = nodes.at(at)?
+            at += 1
+            assert x.local(id) == text_of(node, "local")
+            assert x.all_text(id) == text_of(node, "text")
+            assert encoded_or_null(x.attr(id, "r")) == node.get("r")?.encode()
+            assert encoded_or_null(x.rel_id(id, "id")) == node.get("id")?.encode()
+            assert number_text(x.number(id, "left")) == node.get("left")?.encode()
+            assert (match x.whole(id, "r") { .Some(n) => "$n", .None => "null" }) == node.get("row")?.encode()
+            assert "[${x.flag(id, "on") ?? false},${x.flag(id, "off") ?? true},${x.flag(id, "none") ?? true}]" == node.get("flags")?.encode()
+        }
+        assert at == nodes.len()
+    }
+}
+
+/// The same changes as `slide_trees` in Rust.
+fn edit_slide(mut x: Xml, name: str) fails { Error } {
+    let root = x.root()
+    match name {
+        "insert after" => {
+            let transition = x.element_like(root, "transition")
+            x.insert_after_tags(root, transition, ["cSld", "clrMapOvr"])
+            let start = x.element_like(root, "first")
+            x.insert_after_tags(root, start, ["none"])
+        }
+        "make sure" => {
+            let timing = x.ensure_after(root, "p:timing", ["cSld", "clrMapOvr", "transition"])
+            x.set_attr(timing, "a", "1")
+            let slide = x.ensure_after(root, "p:cSld", [])
+            x.set_attr(slide, "name", "Two & <three>")
+        }
+        "change" => {
+            x.remove_attr(first(x, "bodyPr"), "wrap")
+            x.set_text(first(x, "t"), "a\tb & \"c\"")
+            let own = x.fragment("<a:p><a:endParaRPr lang=\"de\"/></a:p>")?
+            x.append(first(x, "txBody"), own)
+        }
+        "remove" => {
+            x.remove_all(root, ["clrMapOvr", "none"])
+            x.remove_all(first(x, "cSld"), ["spTree"])
+        }
+        _ => {}
+    }
+}
+
+test "trees of slides are the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}slide-trees.json")?
+        let edits = all.get("edits")?
+        let report = ""
+        for i in 0..edits.len() {
+            let name = text_at(edits.at(i)?, 0)
+            let x = Xml.parse(text_of(all, "source"), .Slide)?
+            edit_slide(mut x, name)?
+            // An element that lost its children keeps its end tag here.
+            let made = x.write()?.replace("\"One\"></p:cSld>", "\"One\"/>")
+            let wanted = text_at(edits.at(i)?, 1)
+            if made != wanted { report.push("$name: ${office_fixtures.difference(made, wanted)}\n") }
+        }
+        assert report == ""
+    }
+}
+
+/// The parts of a file in their order, as Rust lists them.
+fn package_contents(move bytes: Vec<u8>) -> str fails { Error } {
+    let a = Archive.open(move bytes, .Office)?
+    let out = "["
+    for i in 0..a.entries().len {
+        let content = a.unpack(i)?
+        let hash = sha256_hex(content)
+        let text = decode_text(move content) catch { Error { .. } => hash }
+        out.push("${if i > 0 { "," } else { "" }}[${std.json.encode(a.entries()[i].name)},${std.json.encode(text)}]")
+    }
+    out.push("]")
+    out
+}
+
+fn relations_text(relations: Vec<Relation>, is_word: bool) -> str {
+    let out = "["
+    for i in 0..relations.len() {
+        let kind = if is_word { "${relations[i].word()}" } else { "${relations[i].kind}" }
+        let target = if relations[i].is_external { "${relations[i].target}" } else { "${relations[i].path}" }
+        out.push(if i > 0 { "," } else { "" })
+        out.push("[${std.json.encode(relations[i].id)},${std.json.encode(kind)},${std.json.encode(target)},${relations[i].is_external}]")
+    }
+    out.push("]")
+    out
+}
+
+fn same(made: str, wanted: std.json.Value) -> str { office_fixtures.difference(made, wanted.encode()) }
+
+test "a document with changed parts is saved as in Rust" {
+    provide { std.sys.Host } {
+        let bytes = office_fixtures.bytes("${INTEROP}package.zip")?
+        let wanted = office_fixtures.json("${INTEROP}packages.json")?.get("document")?
+        let png = Package.open(bytes.clone(), .Word)?.read("media/a.png")?
+        let owner = "main/a.xml"
+        let p = Package.open(bytes.clone(), .Word)?
+        assert same(relations_text(p.relations(owner)?, true), wanted.get("relations")?) == ""
+        let ids: Vec<str> = []
+        ids.push(p.relate(owner, "image", .Part("media/a.png"))?)
+        ids.push(p.relate(owner, "image", .Part("media/b.png"))?)
+        ids.push(p.relate(owner, "hyperlink", .Address("https://example.com/<x>"))?)
+        ids.push(p.relate("main/b.xml", "commentsExtended", .Part("main/c.xml"))?)
+        assert encoded(ids) == wanted.get("ids")?.encode()
+        p.add_part("main/c.xml", "type/c", "<c/>")?
+        assert p.add_image("word/media/", png)? == text_of(wanted, "image")
+        p.set_type("main/a.xml", "type/new")?
+        let gone = p.remove_relations(owner, ["slide"])?
+        assert encoded(["${gone[0].path}"]) == wanted.get("gone")?.encode()
+        p.remove("main/b.xml")?
+        assert p.import_part(Package.open(bytes.clone(), .Word)?, "main/a.xml")? == text_of(wanted, "copied")
+        assert p.free_name("main/header", "xml") == text_of(wanted, "free")
+        assert encoded_or_null(p.type_of("main/a.xml")?) == wanted.get("type")?.encode()
+        let saved = Package.open(p.save()?, .Word)?
+        let parts = wanted.get("saved")?
+        assert saved.names().len() == parts.len()
+        // The types are in another order: Rust adds all at the end.
+        assert sorted_types(saved.text(CONTENT_TYPES)?)? == sorted_types(text_at(parts.at(0)?, 1))?
+        for i in 1..parts.len() {
+            let name = text_at(parts.at(i)?, 0)
+            let made = saved.read(name)?
+            let hash = sha256_hex(made)
+            let text = decode_text(move made) catch { Error { .. } => hash }
+            assert office_fixtures.difference(text, text_at(parts.at(i)?, 1)) == ""
+        }
+    }
+}
+
+fn sorted_types(text: str) -> Vec<str> fails { Error } {
+    let x = Xml.parse(text.clone(), .Sheet)?
+    let out: Vec<str> = []
+    for node in x.elements(x.root()) { out.push(x.outer(node)) }
+    out.sort()
+    out
+}
+
+test "a workbook with changed parts is saved as in Rust" {
+    provide { std.sys.Host } {
+        let bytes = office_fixtures.bytes("${INTEROP}package.zip")?
+        let wanted = office_fixtures.json("${INTEROP}packages.json")?.get("workbook")?
+        let owner = "main/a.xml"
+        let p = Package.open(bytes.clone(), .Sheet)?
+        assert same(relations_text(p.relations(owner)?, false), wanted.get("relations")?) == ""
+        let ids: Vec<str> = []
+        ids.push(p.add_relation(owner, "image", .Part("media/a.png"))?)
+        ids.push(p.add_relation(owner, "hyperlink", .Address("https://example.com"))?)
+        ids.push(p.add_relation(owner, "hyperlink", .Place("#Data!A1"))?)
+        assert encoded(ids) == wanted.get("ids")?.encode()
+        p.add_part("main/table1.xml", "type/table", "<t/>")?
+        p.remove_relation(owner, "rId3")?
+        p.copy_relations(owner, "main/copy.xml") { id => if id == "rId1" { .Some("media/own.png") } else { .None } }?
+        let types = "["
+        for name in ["main/a.xml", "main/A.XML", "x.XML", "x.bin"] {
+            types.push("${if types.len() > 1 { "," } else { "" }}${encoded_or_null(p.type_of(name)?)}")
+        }
+        types.push("]")
+        assert types == wanted.get("types")?.encode()
+        assert p.free_name("main/table", "xml") == text_of(wanted, "free")
+        assert same(package_contents(p.save()?)?, wanted.get("saved")?) == ""
+        check_made("package.zip", p.save()?)?
+    }
+}
+
+test "a presentation with changed parts is saved as in Rust" {
+    provide { std.sys.Host } {
+        let bytes = office_fixtures.bytes("${INTEROP}package.zip")?
+        let wanted = office_fixtures.json("${INTEROP}packages.json")?.get("presentation")?
+        let owner = "main/a.xml"
+        let p = Package.open(bytes.clone(), .Slide)?
+        assert same(relations_text(p.relations(owner)?, false), wanted.get("relations")?) == ""
+        let ids: Vec<str> = []
+        ids.push(p.relate(owner, "image", .Part("media/a.png"))?)
+        ids.push(p.relate(owner, "image", .Part("main/b.xml"))?)
+        ids.push(p.relate(owner, "hyperlink", .Address("https://example.com"))?)
+        assert encoded(ids) == wanted.get("ids")?.encode()
+        p.set("main/slide1.xml", "<s/>")
+        p.set_type("main/slide1.xml", "type/slide")?
+        p.set_default_type("png", "image/png")?
+        p.remove_relation(owner, "rId7")?
+        assert "[${p.is_linked("main/b.xml")},${p.is_linked("main/a.xml")}]" == wanted.get("isLinked")?.encode()
+        p.remove("main/b.xml")?
+        let related = "[${encoded_or_null(p.related(owner, "image")?)},${encoded_or_null(p.related(owner, "slide")?)}]"
+        assert related == wanted.get("related")?.encode()
+        assert p.free_name("main/slide", "xml") == text_of(wanted, "free")
+        assert same(package_contents(p.save()?)?, wanted.get("saved")?) == ""
+    }
+}
+
+/// A line of JSON for each entry, as Rust lists them. None when some of it can't be read.
+fn compound_lines(f: CompoundFile) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let .Some(root) = f.entry("") else { return .None }
+    let all = f.walk("")
+    out.push(compound_line(f, root)?)
+    for i in 0..all.len() { out.push(compound_line(f, all[i])?) }
+    .Some(out)
+}
+
+fn compound_line(f: CompoundFile, e: CompoundEntry) -> Option<str> {
+    let clsid = ""
+    for i in 0..16 { std.text.push_hex_u64(mut clsid, e.clsid[i].to_u64(), 2) }
+    let hash = "null"
+    if !e.is_storage {
+        let bytes = f.read(e.path) catch { Error { .. } => return .None }
+        hash = "\"${sha256_hex(bytes)[..16]}\""
+    }
+    .Some("[${std.json.encode(e.path)},$hash,\"$clsid\",${e.state_bits},\"${e.created}\",\"${e.modified}\"]")
+}
+
+test "compound files hold the same as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("${INTEROP}compound.json")?
+        for i in 0..all.len() {
+            let name = text_at(all.at(i)?, 0)
+            let f = CompoundFile.open(office_fixtures.bytes(name)?)?
+            let .Some(lines) = compound_lines(f) else { fail error("$name can't be read") }
+            // Rust refuses this file, in which the mini stream has a mistake.
+            if name == "made-by-textutil.doc" { continue }
+            assert same("[${std.text.join(lines, ",")}]", all.at(i)?.at(1)?) == ""
+        }
+    }
+}
+
+/// Rust opens the files in this folder, so what is written has to stay the same as they are. To replace one, write `made` to
+/// it here, and run the test in Rust again.
+fn check_made(name: str, made: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert made == office_fixtures.bytes("${INTEROP}made-by-blood/$name")?
+}
+
+test "compound files that Rust opens are still written the same" {
+    provide { std.sys.Host } {
+        for name in ["${INTEROP}compound-small.bin", "${INTEROP}compound-large.bin", "made-by-textutil.doc"] {
+            let f = CompoundFile.open(office_fixtures.bytes(name)?)?
+            check_made(file_of(name), f.write()?)?
+        }
+    }
+}
+
+test "damaged compound files that Rust reads are read the same way" {
+    provide { std.sys.Host } {
+        let source = office_fixtures.bytes("${INTEROP}compound-small.bin")?
+        let all = office_fixtures.json("${INTEROP}compound-damaged.json")?
+        let at: u64 = 0
+        let more: u64 = 0
+        let report = ""
+        for i in 0..all.len() {
+            let run = all.at(i)?
+            let wanted = run.at(1)?.as_str()
+            for _ in 0..run.at(0)?.as_u64() ?? 0 {
+                let bytes = source.clone()
+                bytes[at] = bytes[at] ^ 0xff
+                let opened = try { CompoundFile.open(move bytes)? }
+                let lines: Option<Vec<str>> = if opened is .Ok(f) { compound_lines(f) } else { .None }
+                let made: Option<str> = if lines is .Some(l) {
+                    l.sort()
+                    .Some("${sha256_hex(std.text.join(l, "\n"))[..8]}")
+                } else {
+                    .None
+                }
+                if wanted.is_some() && made != wanted { report.push("$at ") }
+                if wanted.is_none() && made.is_some() { more += 1 }
+                at += 1
+            }
+        }
+        assert at == source.len()
+        assert report == ""
+        // This one accepts a little more.
+        assert more < 2000
+    }
+}

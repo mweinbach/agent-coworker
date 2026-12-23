@@ -1,0 +1,96 @@
+namespace office_files
+
+test "names of entries" {
+    let fine = ["word/document.xml", "[Content_Types].xml", "a..b/c", "folder/"]
+    for name in fine { check_entry_name(name)? }
+    let bad = [
+        ("", "Office package contains an empty or NUL-terminated entry path."),
+        ("a\0b", "Office package contains an empty or NUL-terminated entry path."),
+        ("/a", "Office package contains unsafe path separator or root prefix: /a"),
+        ("a\\b", "Office package contains unsafe path separator or root prefix: a\\b"),
+        ("C:a", "Office package contains drive-prefixed entry path: C:a"),
+        ("a/../b", "Office package contains path traversal segment in entry: a/../b"),
+    ]
+    for i in 0..bad.len() {
+        let refused = try { check_entry_name(bad[i].0)? }
+        assert refused.err() == .Some(error(bad[i].1))
+    }
+}
+
+test "paths" {
+    assert clean_path("a/../b//c/./d") == "b/c/d"
+    assert clean_path("../../a") == "a"
+    assert folder_of("a/b.xml") == "a/"
+    assert folder_of("b.xml") == ""
+    assert file_of("a/b.xml") == "b.xml"
+    assert extension_of("a.b/c") == ""
+    assert extension_of("a.b/c.d.PNG") == "PNG"
+    assert relations_path("") == "_rels/.rels"
+    assert relations_path("ppt/slides/slide1.xml") == "ppt/slides/_rels/slide1.xml.rels"
+    assert owner_of_relations("_rels/.rels") == .Some("")
+    assert owner_of_relations("ppt/slides/_rels/slide1.xml.rels") == .Some("ppt/slides/slide1.xml")
+    assert owner_of_relations("my_rels/a.rels") == .None
+    assert resolve_target("ppt/slides/slide1.xml", "../media/a.png") == "ppt/media/a.png"
+    assert resolve_target("ppt/slides/slide1.xml", "/ppt/a.xml") == "ppt/a.xml"
+    assert resolve_target("", "word/document.xml") == "word/document.xml"
+    assert relative_target("ppt/slides/slide1.xml", "ppt/media/a.png") == "../media/a.png"
+    assert relative_target("ppt/presentation.xml", "ppt/slides/slide1.xml") == "slides/slide1.xml"
+    assert relative_target("", "ppt/presentation.xml") == "ppt/presentation.xml"
+}
+
+test "types of media" {
+    assert media_type_of(b"\x89PNG\r\n\x1a\n", "a.gif") == "image/png"
+    assert media_type_of("RIFF0000WEBP", "") == "image/webp"
+    assert media_type_of("RIFF0000WAVE", "a.WAV") == "audio/wav"
+    assert media_type_of("", "a.JPG") == "image/jpeg"
+    assert media_type_of("x", "a.bin") == "application/octet-stream"
+}
+
+test "white space becomes one space" {
+    assert normalize_whitespace("  a \n\t b\u{a0}c\u{2003} ") == "a b c"
+    assert normalize_whitespace(" \n ") == ""
+}
+
+test "text of XML" {
+    assert unescape("a &amp;&lt;&#65;&#x42;&apos; &nbsp; &bad; & b") == "a &<AB' &nbsp; &bad; & b"
+    assert plain_text("a\r\nb<![CDATA[<&amp;]]>&gt;\r") == "a\nb<&amp;>\n"
+    assert local_name("w:p") == "p"
+    assert local_name("p") == "p"
+    assert number_of("1.5e2") == .Some(150.0)
+    assert number_of("x") == .None
+    assert decode_text([0xef, 0xbb, 0xbf, 'a'])? == "a"
+    assert decode_text([0xff, 0xfe, 'a', 0, 0x3d, 0xd8, 0, 0xde])? == "a\u{1f600}"
+    assert decode_text([0xfe, 0xff, 0, 'a'])? == "a"
+    let e = try { decode_text(['a', 0xff])? }
+    assert e is .Err(Error { message: "Invalid UTF-8 text at byte 1." })
+}
+
+test "progress of a read" {
+    let p = Progress.new()
+    assert p.share() == .None
+    p.expect(200)
+    p.add(50)?
+    assert p.share() == .Some(0.25)
+    p.stop()
+    assert p.is_stopped()
+    let e = try { p.add(1)? }
+    assert e.err() == .Some(error(STOPPED))
+}
+
+/// Work that goes on until another task stops it.
+fn work_until_stopped(p: Progress) -> str {
+    loop { p.add(1) catch { Error { message } => return message } }
+}
+
+test "another task sees the progress and stops the work" {
+    provide { std.tasks.PoolTasks } {
+        let p = Progress.new()
+        p.expect(4)
+        scope {
+            let work = fork { work_until_stopped(p) }
+            while (p.share() ?? 0.0) < 1.0 {}
+            p.stop()
+            assert work.join_ok() == STOPPED
+        }
+    }
+}

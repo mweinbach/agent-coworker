@@ -1,0 +1,209 @@
+{
+  "document": {
+    "copied": "main/a-2.xml",
+    "free": "main/header1.xml",
+    "gone": [
+      "main/b.xml"
+    ],
+    "ids": [
+      "rId1",
+      "rId2",
+      "rId4",
+      "rId1"
+    ],
+    "image": "word/media/image-45be77d35000.png",
+    "relations": [
+      [
+        "rId1",
+        "image",
+        "media/a.png",
+        false
+      ],
+      [
+        "rId3",
+        "slide",
+        "main/b.xml",
+        false
+      ],
+      [
+        "rId7",
+        "hyperlink",
+        "https://example.com/?a=1&b=2",
+        true
+      ]
+    ],
+    "saved": [
+      [
+        "[Content_Types].xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/main/a.xml\" ContentType=\"type/new\"/><Override PartName=\"/main/c.xml\" ContentType=\"type/c\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Override PartName=\"/main/a-2.xml\" ContentType=\"type/a\"/><Override PartName=\"/main/b.xml\" ContentType=\"type/b\"/><Override PartName=\"/media/a-2.png\" ContentType=\"application/octet-stream\"/></Types>"
+      ],
+      [
+        "main/a.xml",
+        "<a/>"
+      ],
+      [
+        "main/_rels/a.xml.rels",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/a.png\"/><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"/media/b.png\"/><Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/&lt;x&gt;\" TargetMode=\"External\"/></Relationships>"
+      ],
+      [
+        "main/b.xml",
+        "<b/>"
+      ],
+      [
+        "media/a.png",
+        "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+      ],
+      [
+        "main/_rels/a-2.xml.rels",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"/media/a-2.png\"/><Relationship Id=\"rId3\" Type=\"http://purl.oclc.org/ooxml/officeDocument/relationships/slide\" Target=\"/main/b.xml\"/><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/></Relationships>"
+      ],
+      [
+        "main/a-2.xml",
+        "<a/>"
+      ],
+      [
+        "main/c.xml",
+        "<c/>"
+      ],
+      [
+        "media/a-2.png",
+        "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+      ],
+      [
+        "word/media/image-45be77d35000.png",
+        "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+      ]
+    ],
+    "type": "type/new"
+  },
+  "errors": [
+    {
+      "error": "The presentation has no part nothing.xml."
+    },
+    {
+      "error": "Invalid Office ZIP package: invalid Zip archive: Could not find EOCD"
+    }
+  ],
+  "presentation": {
+    "free": "main/slide2.xml",
+    "ids": [
+      "rId1",
+      "rId8",
+      "rId9"
+    ],
+    "isLinked": [
+      true,
+      false
+    ],
+    "related": [
+      "media/a.png",
+      null
+    ],
+    "relations": [
+      [
+        "rId1",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+        "media/a.png",
+        false
+      ],
+      [
+        "rId3",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships/slide",
+        "main/b.xml",
+        false
+      ],
+      [
+        "rId7",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+        "https://example.com/?a=1&b=2",
+        true
+      ]
+    ],
+    "saved": [
+      [
+        "[Content_Types].xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"png\" ContentType=\"image/png\"/><Override PartName=\"/main/a.xml\" ContentType=\"type/a\"/><Override PartName=\"/main/slide1.xml\" ContentType=\"type/slide\"/></Types>"
+      ],
+      [
+        "main/a.xml",
+        "<a/>"
+      ],
+      [
+        "main/_rels/a.xml.rels",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/a.png\"/><Relationship Id=\"rId3\" Type=\"http://purl.oclc.org/ooxml/officeDocument/relationships/slide\" Target=\"/main/b.xml\"/><Relationship Id=\"rId8\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"b.xml\"/><Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com\" TargetMode=\"External\"/></Relationships>"
+      ],
+      [
+        "media/a.png",
+        "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+      ],
+      [
+        "main/slide1.xml",
+        "<s/>"
+      ]
+    ]
+  },
+  "workbook": {
+    "free": "main/table2.xml",
+    "ids": [
+      "rId2",
+      "rId4",
+      "rId5"
+    ],
+    "relations": [
+      [
+        "rId1",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+        "media/a.png",
+        false
+      ],
+      [
+        "rId3",
+        "http://purl.oclc.org/ooxml/officeDocument/relationships/slide",
+        "main/b.xml",
+        false
+      ],
+      [
+        "rId7",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+        "https://example.com/?a=1&b=2",
+        true
+      ]
+    ],
+    "saved": [
+      [
+        "[Content_Types].xml",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/main/a.xml\" ContentType=\"type/a\"/><Override PartName=\"/main/b.xml\" ContentType=\"type/b\"/><Override PartName=\"/main/table1.xml\" ContentType=\"type/table\"/></Types>"
+      ],
+      [
+        "main/a.xml",
+        "<a/>"
+      ],
+      [
+        "main/_rels/a.xml.rels",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/a.png\"/><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"/media/a.png\"/><Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com\" TargetMode=\"External\"/><Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"#Data!A1\"/></Relationships>"
+      ],
+      [
+        "main/b.xml",
+        "<b/>"
+      ],
+      [
+        "media/a.png",
+        "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+      ],
+      [
+        "main/_rels/copy.xml.rels",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"/media/own.png\"/><Relationship Id=\"rId7\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com/?a=1&amp;b=2\" TargetMode=\"External\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"/media/a.png\"/><Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"https://example.com\" TargetMode=\"External\"/><Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"#Data!A1\"/></Relationships>"
+      ],
+      [
+        "main/table1.xml",
+        "<t/>"
+      ]
+    ],
+    "types": [
+      "type/a",
+      "type/a",
+      "application/xml",
+      null
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+namespace office_files
+
+/// Text that packs badly, always the same for the same seed.
+priv fn noise(mut seed: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..size {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(11)
+        out.push(' ' + ((seed >> 40) % 90).to_u8())
+    }
+    out
+}
+
+test "pieces make one part" {
+    let seed: u64 = 1
+    let sizes: Vec<Vec<u64>> = [[], [0], [1, 0, 70000], [400000, 3], [5, 2, 3, 1000, 30]]
+    for list in sizes {
+        for is_quick in [false, true] {
+            let whole: Vec<u8> = std.bytes.of_str("<a>")
+            let part = Packed.new(whole)
+            for size in list {
+                let text = noise(mut seed, size)
+                let piece = if is_quick { Packed.quick(text) } else { Packed.new(text) }
+                assert std.bytes.eq(piece.unpack(), text)
+                assert piece.len() == size
+                part.append(piece)
+                whole.push_bytes(text)
+            }
+            part.close(b"</a>")
+            whole.push_str("</a>")
+            assert std.bytes.eq(part.unpack(), whole)
+            assert part.crc == std.hash.crc32(whole)
+        }
+    }
+}
+
+test "pieces of text that packs well" {
+    let text = "<row r=\"1\"><c r=\"A1\"><v>12</v></c></row>"
+    let piece: Vec<u8> = []
+    for i in 0..5000 { piece.push_str("$text$i") }
+    let part = Packed.quick(b"<a>")
+    let whole: Vec<u8> = std.bytes.of_str("<a>")
+    for _ in 0..3 {
+        part.append(Packed.new(piece))
+        whole.push_bytes(piece)
+    }
+    part.close(b"")
+    assert std.bytes.eq(part.unpack(), whole)
+    assert part.packed_len() < whole.len() / 5
+}

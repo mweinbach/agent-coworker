@@ -1,0 +1,465 @@
+namespace office_files
+
+/// Storages and streams of one file.
+pub const MAX_COMPOUND_ENTRIES: u64 = 50000
+/// Storages in storages.
+pub const MAX_COMPOUND_DEPTH: u64 = 32
+
+priv const MINI_SECTOR: u64 = 64
+/// Streams shorter than this are in the mini stream.
+priv const MINI_LIMIT: u64 = 4096
+priv const LAST_SECTOR: u32 = 0xfffffffa
+priv const DIFAT_SECTOR: u32 = 0xfffffffc
+priv const FAT_SECTOR: u32 = 0xfffffffd
+priv const END_OF_CHAIN: u32 = 0xfffffffe
+priv const FREE_SECTOR: u32 = 0xffffffff
+priv const DIFAT_IN_HEADER: u64 = 109
+priv const DIRECTORY_ENTRY: u64 = 128
+
+/// The two versions of the format, which differ in how large the sectors are.
+@derive(Copy, Eq, Show)
+pub enum Sectors {
+    /// Version 3 with 512 bytes, which Office writes.
+    Small,
+    /// Version 4 with 4096 bytes.
+    Large,
+}
+
+fn Sectors.bytes(sectors: Sectors) -> u64 { match sectors { .Small => 512, .Large => 4096 } }
+
+/// Where the bytes of a stream are.
+@derive(Copy, Eq)
+enum Place {
+    /// It has none.
+    Empty,
+    /// In sectors of the file.
+    Sectors,
+    /// In the mini stream.
+    Mini,
+    /// In [[CompoundFile.own]].
+    Own,
+    /// In sectors that aren't there, that go in circles, or that belong to another stream.
+    Broken,
+}
+
+struct Item {
+    name: str,
+    parent: u32,
+    is_storage: bool,
+    is_gone: bool = false,
+    clsid: [u8; 16] = [0; 16],
+    state_bits: u32 = 0,
+    created: u64 = 0,
+    modified: u64 = 0,
+    place: Place = .Empty,
+    /// The first sector, or the place in [[CompoundFile.own]].
+    start: u32 = 0,
+    size: u64 = 0,
+}
+
+/// What a compound file says about a storage or a stream.
+pub struct CompoundEntry {
+    /// Such as `VBA/dir`. That of the file itself is empty.
+    pub path: str,
+    pub name: str,
+    pub is_storage: bool,
+    /// Bytes of a stream.
+    pub size: u64,
+    pub clsid: [u8; 16],
+    pub state_bits: u32,
+    /// In steps of 100 nanoseconds since 1601, and 0 when the file doesn't say.
+    pub created: u64,
+    pub modified: u64,
+}
+
+/// A file with folders and files inside, called storages and streams: what Word, Excel and PowerPoint wrote before 2007, and
+/// what macros and embedded objects are still in.
+///
+/// Paths such as `VBA/dir` are followed without regard to case, and may start with a slash. The path of the file itself is
+/// `""`. Streams stay in the file until they are read. A damaged stream fails when it is read, and the others don't.
+pub struct CompoundFile {
+    priv source: Vec<u8>,
+    /// Bytes of the source without what fills its last sector.
+    priv source_size: u64,
+    priv sectors: Sectors,
+    priv fat: Vec<u32>,
+    priv mini_fat: Vec<u32>,
+    /// The sectors of the mini stream in their order.
+    priv mini_sectors: Vec<u32>,
+    /// The first is the file itself. None is ever taken out.
+    priv items: Vec<Item>,
+    /// By the number of the parent and the name in capitals.
+    priv places: std.BTreeMap<str, u32>,
+    priv own: Vec<Vec<u8>>,
+}
+
+/// Whether these are the first bytes of a compound file.
+pub fn is_compound(bytes: [u8]) -> bool { starts_with(bytes, b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") }
+
+fn broken(why: str) -> Error { error("The compound file is damaged: $why") }
+
+/// An empty file.
+pub fn CompoundFile.new(sectors: Sectors) -> CompoundFile {
+    CompoundFile {
+        source: [], source_size: 0, sectors, fat: [], mini_fat: [], mini_sectors: [],
+        items: [Item { name: "Root Entry", parent: 0, is_storage: true }], places: std.BTreeMap.new(), own: [],
+    }
+}
+
+/// Opens a file. What isn't as the format says is accepted where it leaves no doubt, as other readers do.
+pub fn CompoundFile.open(move bytes: Vec<u8>) -> CompoundFile fails { Error } {
+    if !is_compound(bytes) { fail error("This is not a compound file.") }
+    if bytes.len() < 512 { fail broken("it is too short.") }
+    if u16_at(bytes, 28) != 0xfffe { fail broken("its byte order is unknown.") }
+    let sectors: Sectors = match u16_at(bytes, 26) {
+        3 => .Small
+        4 => .Large
+        _ => fail broken("its version is unknown.")
+    }
+    let size = sectors.bytes()
+    if u16_at(bytes, 30) != (if sectors == .Small { 9 } else { 12 }) || u16_at(bytes, 32) != 6 || u32_at(bytes, 56) != MINI_LIMIT {
+        fail broken("its sectors have an unknown size.")
+    }
+    if bytes.len() < size { fail broken("it is too short.") }
+    if bytes.len() > 4096 * MIB { fail broken("it is too large.") }
+    let f = CompoundFile.new(sectors)
+    f.source_size = bytes.len()
+    while bytes.len() % size != 0 { bytes.push(0) }
+    f.source = bytes
+    let taken = Vec.filled(f.sector_count(), false)
+    f.read_fat(mut taken)?
+    let mini_fat = f.chain(u32_at(f.source, 60).to_u32(), std.u64.MAX, mut taken) ?? []
+    f.mini_fat = f.read_numbers(mini_fat)
+    f.read_directory(mut taken)?
+    f
+}
+
+fn CompoundFile.sector_count(f: CompoundFile) -> u64 { f.source.len() / f.sectors.bytes() - 1 }
+
+/// Where a sector starts in the file. The header takes up the place of one.
+fn CompoundFile.sector_at(f: CompoundFile, sector: u32) -> u64 { (sector.to_u64() + 1) * f.sectors.bytes() }
+
+/// The numbers in some sectors.
+fn CompoundFile.read_numbers(f: CompoundFile, sectors: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(sectors.len() * f.sectors.bytes() / 4)
+    for i in 0..sectors.len() {
+        let at = f.sector_at(sectors[i])
+        for k in 0..f.sectors.bytes() / 4 { out.push(std.bytes.load_u32_le(f.source, at + k * 4)) }
+    }
+    out
+}
+
+/// Reads which sector follows which. Every sector is taken once at most, so this ends however the numbers lie.
+fn CompoundFile.read_fat(mut f: CompoundFile, mut taken: Vec<bool>) fails { Error } {
+    let count = f.sector_count()
+    let per_sector = f.sectors.bytes() / 4
+    let list: Vec<u32> = []
+    // What follows the first free entry in the header means nothing.
+    let is_over = false
+    for i in 0..DIFAT_IN_HEADER {
+        let sector = std.bytes.load_u32_le(f.source, 76 + i * 4)
+        is_over = is_over || sector == FREE_SECTOR
+        list.push(if is_over { FREE_SECTOR } else { sector })
+    }
+    let more = std.bytes.load_u32_le(f.source, 68)
+    while more != END_OF_CHAIN && more != FREE_SECTOR {
+        if more.to_u64() >= count || taken[more.to_u64()] { fail broken("the list of its sectors goes wrong.") }
+        taken[more.to_u64()] = true
+        let at = f.sector_at(more)
+        for k in 0..per_sector - 1 { list.push(std.bytes.load_u32_le(f.source, at + k * 4)) }
+        more = std.bytes.load_u32_le(f.source, at + (per_sector - 1) * 4)
+    }
+    // Some programs fill up the list with zeros.
+    let named = u32_at(f.source, 44)
+    while list.len() > DIFAT_IN_HEADER && list.len() > named && list[list.len() - 1] == 0 { list.truncate(list.len() - 1) }
+    while !list.is_empty() && list[list.len() - 1] == FREE_SECTOR { list.truncate(list.len() - 1) }
+    for i in 0..list.len() {
+        if list[i].to_u64() >= count || taken[list[i].to_u64()] { fail broken("the list of its sectors goes wrong.") }
+        taken[list[i].to_u64()] = true
+    }
+    f.fat = f.read_numbers(list)
+    f.fat.truncate(std.num.min(count, f.fat.len()))
+    for _ in f.fat.len()..count { f.fat.push(FREE_SECTOR) }
+}
+
+/// The sectors from `start` on, as many as `most` bytes need. None when they are too few for that, when one isn't in the
+/// file, or when one is taken already. They are taken then.
+fn CompoundFile.chain(f: CompoundFile, start: u32, most: u64, mut taken: Vec<bool>) -> Option<Vec<u32>> {
+    let out: Vec<u32> = []
+    let size = f.sectors.bytes()
+    let sector = start
+    while out.len() * size < most && sector != END_OF_CHAIN {
+        // Those that aren't in the file end a chain without a known length, and break the others.
+        if sector.to_u64() >= f.fat.len() || taken[sector.to_u64()] {
+            if most == std.u64.MAX { break }
+            return .None
+        }
+        taken[sector.to_u64()] = true
+        out.push(sector)
+        sector = f.fat[sector.to_u64()]
+    }
+    if most != std.u64.MAX {
+        if out.len() * size < most { return .None }
+        // The last sector may be cut off after what is used of it.
+        for i in 0..out.len() {
+            let used = std.num.min(size, most - i * size)
+            if f.sector_at(out[i]) + used > f.source_size { return .None }
+        }
+    }
+    .Some(out)
+}
+
+/// The same for the mini stream. Checks only.
+fn CompoundFile.has_mini_chain(f: CompoundFile, start: u32, size: u64, mut taken: Vec<bool>) -> bool {
+    let sector = start
+    let left = size
+    while left > 0 {
+        let at = sector.to_u64()
+        if at >= f.mini_fat.len() || at >= taken.len() || taken[at] { return false }
+        taken[at] = true
+        let used = std.num.min(left, MINI_SECTOR)
+        if f.mini_at(sector) + used > f.source_size { return false }
+        left -= used
+        sector = f.mini_fat[at]
+    }
+    true
+}
+
+/// Where a mini sector starts in the file.
+fn CompoundFile.mini_at(f: CompoundFile, sector: u32) -> u64 {
+    let offset = sector.to_u64() * MINI_SECTOR
+    f.sector_at(f.mini_sectors[offset / f.sectors.bytes()]) + offset % f.sectors.bytes()
+}
+
+/// An entry of the directory that is still to be read.
+@derive(Copy)
+struct Pending { entry: u32, parent: u32, depth: u64 }
+
+fn CompoundFile.read_directory(mut f: CompoundFile, mut taken: Vec<bool>) fails { Error } {
+    let sectors = f.chain(u32_at(f.source, 48).to_u32(), std.u64.MAX, mut taken) ?? []
+    let per_sector = f.sectors.bytes() / DIRECTORY_ENTRY
+    let count = sectors.len() * per_sector
+    if count == 0 { fail broken("it has no directory.") }
+    let root = f.sector_at(sectors[0])
+    if f.source[root + 66] != 5 { fail broken("its directory has no root.") }
+    f.items[0] = f.read_item(root, 0)?
+    f.items[0].name = "Root Entry"
+    f.items[0].is_storage = true
+    f.items[0].size = 0
+    let root_size = f.size_at(root)
+    f.mini_sectors = f.chain(u32_at(f.source, root + 116).to_u32(), std.u64.MAX, mut taken) ?? []
+    let mini_count = std.num.min(root_size, f.mini_sectors.len() * f.sectors.bytes()) / MINI_SECTOR
+    let mini_taken = Vec.filled(mini_count, false)
+
+    let seen = Vec.filled(count, false)
+    seen[0] = true
+    let pending: Vec<Pending> = []
+    f.push_entry(mut pending, root + 76, count, 0, 1)?
+    while pending.try_pop() is .Some(next) {
+        let entry = next.entry.to_u64()
+        if seen[entry] { fail broken("its directory goes in circles.") }
+        seen[entry] = true
+        if f.items.len() > MAX_COMPOUND_ENTRIES || next.depth > MAX_COMPOUND_DEPTH {
+            fail error("The compound file has too many folders and files.")
+        }
+        let at = f.sector_at(sectors[entry / per_sector]) + entry % per_sector * DIRECTORY_ENTRY
+        let item = f.read_item(at, next.parent)?
+        let place = f.items.len().to_u32()
+        if !item.is_storage && item.size > 0 {
+            let is_whole = if item.size < MINI_LIMIT {
+                item.place = .Mini
+                f.has_mini_chain(item.start, item.size, mut mini_taken)
+            } else {
+                item.place = .Sectors
+                f.chain(item.start, item.size, mut taken).is_some()
+            }
+            if !is_whole { item.place = .Broken }
+        }
+        let key = item_key(next.parent, item.name)
+        if f.places.contains(key) { fail broken("a folder has the same name twice.") }
+        f.places.insert(key, place)
+        let is_storage = item.is_storage
+        f.items.push(item)
+        f.push_entry(mut pending, at + 68, count, next.parent, next.depth)?
+        f.push_entry(mut pending, at + 72, count, next.parent, next.depth)?
+        if is_storage { f.push_entry(mut pending, at + 76, count, place, next.depth + 1)? }
+    }
+}
+
+/// Notes the entry whose number is at `at`.
+fn CompoundFile.push_entry(f: CompoundFile, mut pending: Vec<Pending>, at: u64, count: u64, parent: u32, depth: u64) fails { Error } {
+    let entry = std.bytes.load_u32_le(f.source, at)
+    if entry == FREE_SECTOR { return }
+    if entry.to_u64() >= count { fail broken("its directory leads out of the file.") }
+    pending.push(Pending { entry, parent, depth })
+}
+
+/// The size in an entry of the directory. The upper half means nothing in small files, and some programs leave garbage there.
+fn CompoundFile.size_at(f: CompoundFile, at: u64) -> u64 {
+    if f.sectors == .Small { u32_at(f.source, at + 120) } else { u64_at(f.source, at + 120) }
+}
+
+fn CompoundFile.read_item(f: CompoundFile, at: u64, parent: u32) -> Item fails { Error } {
+    let kind = f.source[at + 66]
+    if kind != 1 && kind != 2 && kind != 5 { fail broken("its directory has an unknown entry.") }
+    let name_size = u16_at(f.source, at + 64)
+    if name_size > 64 || name_size % 2 != 0 { fail broken("its directory has a broken name.") }
+    let units: Vec<u16> = []
+    for i in 0..std.num.max(name_size, 2) / 2 - 1 { units.push(u16_at(f.source, at + i * 2).to_u16()) }
+    let name = std.utf16.utf16_to_utf8_lossy(units)
+    if kind != 5 && has_bad_letter(name) { fail broken("its directory has a broken name.") }
+    let item = Item { name, parent, is_storage: kind == 1 }
+    item.state_bits = std.bytes.load_u32_le(f.source, at + 96)
+    // Streams have no class and no times. Some programs leave garbage there.
+    if kind == 2 {
+        item.start = std.bytes.load_u32_le(f.source, at + 116)
+        item.size = f.size_at(at)
+    } else {
+        for i in 0..16 { item.clsid[i] = f.source[at + 80 + i] }
+        item.created = std.bytes.load_u64_le(f.source, at + 100)
+        item.modified = std.bytes.load_u64_le(f.source, at + 108)
+    }
+    item
+}
+
+/// Letters that can't be in a name.
+fn has_bad_letter(name: str) -> bool {
+    let b: [u8] = name
+    for i in 0..b.len { if b[i] == '/' || b[i] == '\\' || b[i] == ':' || b[i] == '!' { return true } }
+    false
+}
+
+/// Names are compared by their capitals.
+fn capitals(name: str) -> str {
+    let out = ""
+    for c in name.chars() { out.push(std.text.from_scalar(std.text.upper_char(c))) }
+    out
+}
+
+fn item_key(parent: u32, name: str) -> str { "$parent/${capitals(name)}" }
+
+fn CompoundFile.find(f: CompoundFile, path: str) -> Option<u64> {
+    let at: u32 = 0
+    for name in path.split("/") {
+        if name == "" { continue }
+        at = f.places.get_cloned(item_key(at, name))?
+    }
+    .Some(at.to_u64())
+}
+
+fn no_entry(path: str) -> Error { error("The compound file has no $path.") }
+
+fn CompoundFile.must_find(f: CompoundFile, path: str) -> u64 fails { Error } {
+    let .Some(at) = f.find(path) else { fail no_entry(path) }
+    at
+}
+
+pub fn CompoundFile.sectors(f: CompoundFile) -> Sectors { f.sectors }
+
+pub fn CompoundFile.has(f: CompoundFile, path: str) -> bool { f.find(path).is_some() }
+
+pub fn CompoundFile.is_stream(f: CompoundFile, path: str) -> bool {
+    match f.find(path) { .Some(at) => !f.items[at].is_storage, .None => false }
+}
+
+pub fn CompoundFile.is_storage(f: CompoundFile, path: str) -> bool {
+    match f.find(path) { .Some(at) => f.items[at].is_storage, .None => false }
+}
+
+pub fn CompoundFile.entry(f: CompoundFile, path: str) -> Option<CompoundEntry> {
+    let at = f.find(path)?
+    let names: Vec<str> = []
+    let up = at
+    while up != 0 {
+        names.push("${f.items[up].name}")
+        up = f.items[up].parent.to_u64()
+    }
+    names.reverse()
+    .Some(f.entry_of(at, std.text.join(names, "/")))
+}
+
+fn CompoundFile.entry_of(f: CompoundFile, at: u64, move path: str) -> CompoundEntry {
+    CompoundEntry {
+        path, name: "${f.items[at].name}", is_storage: f.items[at].is_storage, size: f.items[at].size, clsid: f.items[at].clsid,
+        state_bits: f.items[at].state_bits, created: f.items[at].created, modified: f.items[at].modified,
+    }
+}
+
+/// What is in a storage, in the order of the format: short names first, and then by their capitals. Nothing for what is no
+/// storage.
+pub fn CompoundFile.children(f: CompoundFile, path: str) -> Vec<CompoundEntry> {
+    let out: Vec<CompoundEntry> = []
+    let .Some(top) = f.find(path) else { return out }
+    let start = match f.entry(path) { .Some(e) if e.path != "" => "${e.path}/", _ => "" }
+    for at in f.all_children()[top] { out.push(f.entry_of(at.to_u64(), "$start${f.items[at.to_u64()].name}")) }
+    out
+}
+
+/// Everything in a storage and in the storages in it. Each storage comes before what is in it.
+pub fn CompoundFile.walk(f: CompoundFile, path: str) -> Vec<CompoundEntry> {
+    let out: Vec<CompoundEntry> = []
+    let .Some(top) = f.entry(path) else { return out }
+    let children = f.all_children()
+    let pending: Vec<(u32, str)> = []
+    push_reversed(mut pending, children[f.find(path) ?? 0], top.path)
+    while pending.try_pop() is .Some((at, folder)) {
+        let own = if folder == "" { "${f.items[at.to_u64()].name}" } else { "$folder/${f.items[at.to_u64()].name}" }
+        push_reversed(mut pending, children[at.to_u64()], own)
+        out.push(f.entry_of(at.to_u64(), own))
+    }
+    out
+}
+
+fn push_reversed(mut pending: Vec<(u32, str)>, list: Vec<u32>, folder: str) {
+    for i in 0..list.len() { pending.push((list[list.len() - 1 - i], "$folder")) }
+}
+
+/// The entries in each one, sorted.
+fn CompoundFile.all_children(f: CompoundFile) -> Vec<Vec<u32>> {
+    let sorted: Vec<(u32, u64, str, u32)> = []
+    for i in 1..f.items.len() {
+        if f.items[i].is_gone { continue }
+        sorted.push((f.items[i].parent, count_units(f.items[i].name), capitals(f.items[i].name), i.to_u32()))
+    }
+    sorted.sort()
+    let out: Vec<Vec<u32>> = []
+    for _ in 0..f.items.len() { out.push([]) }
+    for i in 0..sorted.len() { out[sorted[i].0.to_u64()].push(sorted[i].3) }
+    out
+}
+
+/// How long a name is in UTF-16.
+fn count_units(name: str) -> u64 {
+    let count: u64 = 0
+    for c in name.chars() { count += if c > 0xffff { 2 } else { 1 } }
+    count
+}
+
+/// The bytes of a stream.
+pub fn CompoundFile.read(f: CompoundFile, path: str) -> Vec<u8> fails { Error } {
+    let at = f.must_find(path)?
+    if f.items[at].is_storage { fail error("$path is a folder in the compound file.") }
+    f.bytes_of(at)?
+}
+
+fn CompoundFile.bytes_of(f: CompoundFile, at: u64) -> Vec<u8> fails { Error } {
+    let size = f.items[at].size
+    let out: Vec<u8> = []
+    match f.items[at].place {
+        .Empty => {}
+        .Broken => fail error("${f.items[at].name} is damaged in the compound file.")
+        .Own => out.push_bytes(f.own[f.items[at].start.to_u64()])
+        .Mini | .Sectors => {
+            let is_mini = f.items[at].place == .Mini
+            let step = if is_mini { MINI_SECTOR } else { f.sectors.bytes() }
+            let sector = f.items[at].start
+            out.reserve(size)
+            while out.len() < size {
+                let from = if is_mini { f.mini_at(sector) } else { f.sector_at(sector) }
+                out.push_bytes(f.source[from..from + std.num.min(step, size - out.len())])
+                sector = if is_mini { f.mini_fat[sector.to_u64()] } else { f.fat[sector.to_u64()] }
+            }
+        }
+    }
+    out
+}

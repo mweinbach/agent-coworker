@@ -1,0 +1,136 @@
+namespace office_files
+
+/// Refuses the name of an entry that could name a file outside of the package.
+pub fn check_entry_name(name: str) fails { Error } {
+    let b: [u8] = name
+    if b.len == 0 || name.contains("\0") { fail error("Office package contains an empty or NUL-terminated entry path.") }
+    if b[0] == '/' || name.contains("\\") {
+        fail error("Office package contains unsafe path separator or root prefix: $name")
+    }
+    if b.len > 1 && b[1] == ':' { fail error("Office package contains drive-prefixed entry path: $name") }
+    if name.contains("..") {
+        for part in name.split("/") {
+            if part == ".." { fail error("Office package contains path traversal segment in entry: $name") }
+        }
+    }
+}
+
+/// `a/../b//c` as `b/c`. A path never leaves the package.
+pub fn clean_path(path: str) -> str {
+    let kept: Vec<str> = []
+    for part in path.replace("\\", "/").split("/") {
+        if part == ".." { let _ = kept.pop() ?? "" } else if part != "" && part != "." { kept.push(part.clone()) }
+    }
+    std.text.join(kept, "/")
+}
+
+/// The folder of a part with its slash, or nothing.
+pub fn folder_of(path: str) -> view str {
+    match std.bytes.rfind_byte(path, '/') { .Some(at) => path[..at + 1], .None => path[..0] }
+}
+
+/// The last name in a path.
+pub fn file_of(path: str) -> view str {
+    match std.bytes.rfind_byte(path, '/') { .Some(at) => path[at + 1..], .None => path[..] }
+}
+
+/// What follows the last dot of the file's name, or nothing.
+pub fn extension_of(path: str) -> view str {
+    let from = folder_of(path).len()
+    match std.bytes.rfind_byte(path, '.') { .Some(at) if at >= from => path[at + 1..], _ => path[..0] }
+}
+
+/// The part that lists the relationships of `owner`. The package itself is `""`.
+pub fn relations_path(owner: str) -> str {
+    if owner == "" { return "_rels/.rels" }
+    let path = clean_path(owner)
+    "${folder_of(path)}_rels/${file_of(path)}.rels"
+}
+
+/// The part that owns a list of relationships, `""` for the package itself. None for any other part.
+pub fn owner_of_relations(path: str) -> Option<str> {
+    if !path.ends_with(".rels") { return .None }
+    let folder = folder_of(path)
+    if folder != "_rels/" && !folder.ends_with("/_rels/") { return .None }
+    let file = file_of(path)
+    .Some("${folder[..folder.len() - 6]}${file[..file.len() - 5]}")
+}
+
+/// The part that a relationship of `owner` leads to.
+pub fn resolve_target(owner: str, target: str) -> str {
+    if target.starts_with("/") { return clean_path(target) }
+    clean_path("${folder_of(clean_path(owner))}$target")
+}
+
+/// How a relationship of `owner` names `part`: `../media/image1.png`.
+pub fn relative_target(owner: str, part: str) -> str {
+    let from: [u8] = folder_of(owner)
+    let to: [u8] = part
+    let same: u64 = 0
+    for i in 0..std.num.min(from.len, to.len) {
+        if from[i] != to[i] { break }
+        if from[i] == '/' { same = i + 1 }
+    }
+    let out = ""
+    for i in same..from.len { if from[i] == '/' { out.push("../") } }
+    out.push(part[same..])
+    out
+}
+
+/// The type of a picture, sound or film, by its first bytes and then by its name.
+pub fn media_type_of(bytes: [u8], name: str) -> str {
+    if starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return "image/png" }
+    if starts_with(bytes, b"\xff\xd8\xff") { return "image/jpeg" }
+    if starts_with(bytes, b"GIF87a") || starts_with(bytes, b"GIF89a") { return "image/gif" }
+    if bytes.len >= 12 && starts_with(bytes, b"RIFF") && starts_with(bytes[8..], b"WEBP") { return "image/webp" }
+    if starts_with(bytes, b"BM") { return "image/bmp" }
+    let extension = lower_extension(name)
+    match extension {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "svg" => "image/svg+xml"
+        "webp" => "image/webp"
+        "bmp" => "image/bmp"
+        "mp3" => "audio/mpeg"
+        "wav" => "audio/wav"
+        "mp4" => "video/mp4"
+        "emf" => "image/emf"
+        "wmf" => "image/wmf"
+        _ => "application/octet-stream"
+    }
+}
+
+/// The extension in small letters.
+fn lower_extension(name: str) -> str {
+    let extension = extension_of(name).to_owned()
+    std.text.ascii_lower_str(extension)
+}
+
+fn starts_with(bytes: [u8], start: [u8]) -> bool {
+    bytes.len >= start.len && std.bytes.eq(bytes[..start.len], start)
+}
+
+/// The text with one space for each run of white space, and none at its ends.
+pub fn normalize_whitespace(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    let at: u64 = 0
+    let is_apart = false
+    while at < b.len {
+        let c = std.text.decode_char(text, at)
+        let next = at + c.len
+        if std.text.is_whitespace(c.c) {
+            is_apart = !out.is_empty()
+        } else {
+            if is_apart { out.push_byte(' ') }
+            is_apart = false
+            out.push_bytes(b[at..next])
+        }
+        at = next
+    }
+    finished(move out)
+}
+
+/// Bytes that are known to be text.
+fn finished(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str_lossy(move out) }

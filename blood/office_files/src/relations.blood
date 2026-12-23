@@ -1,0 +1,258 @@
+namespace office_files
+
+priv const RELATION_BASE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
+priv const STRICT_RELATION_BASE: str = "http://purl.oclc.org/ooxml/officeDocument/relationships/"
+priv const EMPTY_RELATIONS: str = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>"
+
+/// What connects a part to another one, or to something outside. XML names it by its id.
+@derive(Eq, Show)
+pub struct Relation {
+    pub id: str,
+    /// The whole type, a URI. [[Relation.is]] compares its last word, which is the same in strict and transitional files.
+    pub kind: str,
+    /// As the file writes it.
+    pub target: str,
+    /// The part that this leads to, whether it is there or not. Empty for what is outside, and for a place in the part itself.
+    pub path: str,
+    pub is_external: bool,
+}
+
+/// Whether the relation is of a kind such as `image`.
+pub fn Relation.is(r: Relation, kind: str) -> bool { r.word() == kind }
+
+/// The last word of the type, such as `image`.
+pub fn Relation.word(r: Relation) -> view str { file_of(r.kind) }
+
+/// The place that follows a part in a target: `#Data!A1` in `book.xlsx#Data!A1`, or nothing.
+fn place_in(target: str) -> view str { target[std.bytes.find_byte(target, 0, target.len(), '#')..] }
+
+/// What a new relation leads to.
+pub enum To {
+    /// A part of this package.
+    Part(str),
+    /// An address outside, such as `https://example.com`.
+    Address(str),
+    /// A place in the same file, such as `#Data!A1`.
+    Place(str),
+}
+
+/// The type of a new relation from its last word. A whole type stays as it is.
+pub fn relation_type(kind: str, is_strict: bool) -> str {
+    if kind.contains("://") { return "$kind" }
+    match kind {
+        "commentsExtended" => "http://schemas.microsoft.com/office/2011/relationships/$kind"
+        "core-properties" => "http://schemas.openxmlformats.org/package/2006/relationships/metadata/$kind"
+        _ => if is_strict { "$STRICT_RELATION_BASE$kind" } else { "$RELATION_BASE$kind" }
+    }
+}
+
+/// The relations of a part, or of the package itself for `""`. A part without a list has none, and a damaged list fails.
+pub fn Package.relations(p: Package, owner: str) -> Vec<Relation> fails { Error } {
+    let list = relations_path(owner)
+    if !p.has(list) { return [] }
+    let relations = read_relations(p.text(list)?, owner) catch { Error { message } => fail error("$list: $message") }
+    for i in 0..relations.len() { if relations[i].path != "" { relations[i].path = p.spelled(relations[i].path) } }
+    relations
+}
+
+/// The relations in the text of a list.
+pub fn read_relations(text: str, owner: str) -> Vec<Relation> fails { Error } {
+    let out: Vec<Relation> = []
+    let r = XmlReader.new(text)
+    loop {
+        let event = r.next()?
+        if event == .Done { return out }
+        if (event != .Start && event != .Empty) || r.local() != "Relationship" { continue }
+        let .Some(id) = r.attr("Id") else { continue }
+        let .Some(target) = r.attr("Target") else { continue }
+        let is_external = (r.attr("TargetMode") ?? "") == "External"
+        let place = place_in(target).len()
+        let part = "${target[..target.len() - place]}"
+        let path = if is_external || part == "" { "" } else { resolve_target(owner, part) }
+        out.push(Relation { id, kind: r.attr("Type") ?? "", target, path, is_external })
+    }
+}
+
+pub fn Package.relation(p: Package, owner: str, id: str) -> Option<Relation> fails { Error } {
+    let all = p.relations(owner)?
+    for i in 0..all.len() { if all[i].id == id { return .Some(all[i].clone()) } }
+    .None
+}
+
+/// The first part of a kind such as `slideLayout` that a part leads to. None when there is no such relation, or no such part.
+pub fn Package.related(p: Package, owner: str, kind: str) -> Option<str> fails { Error } {
+    for r in p.relations(owner)? { if r.path != "" && r.is(kind) && p.has(r.path) { return .Some("${r.path}") } }
+    .None
+}
+
+/// All parts of a kind that a part leads to, in the order of its list.
+pub fn Package.all_related(p: Package, owner: str, kind: str) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for r in p.relations(owner)? { if r.path != "" && r.is(kind) && p.has(r.path) { out.push("${r.path}") } }
+    out
+}
+
+/// Whether the file uses the names of the strict variant of the format.
+pub fn Package.is_strict(p: Package) -> bool {
+    let relations = p.relations("") catch { Error { .. } => return false }
+    for i in 0..relations.len() { if relations[i].kind.starts_with(STRICT_RELATION_BASE) { return true } }
+    false
+}
+
+/// Whether any part leads to this one. Damaged lists lead nowhere.
+pub fn Package.is_linked(p: Package, name: str) -> bool {
+    let wanted = p.spelled(name)
+    for list in p.names() {
+        let .Some(owner) = owner_of_relations(list) else { continue }
+        let relations = p.relations(owner) catch { Error { .. } => continue }
+        for i in 0..relations.len() { if relations[i].path == wanted { return true } }
+    }
+    false
+}
+
+/// Connects a part, and gives the id of the relation. An equal one is used again, so this is for what is never taken out for
+/// one user alone.
+pub fn Package.relate(mut p: Package, owner: str, kind: str, to: To) -> str fails { Error } {
+    let wanted = p.written_target(owner, to)
+    for r in p.relations(owner)? {
+        if !(if kind.contains("://") { r.kind == kind } else { r.is(kind) }) || r.is_external != wanted.is_external { continue }
+        let is_equal = if wanted.path == "" { r.target == wanted.target } else { r.path == wanted.path }
+        if is_equal { return "${r.id}" }
+    }
+    p.add_relation(owner, kind, to)?
+}
+
+/// Connects a part with a relation of its own, and gives its id.
+pub fn Package.add_relation(mut p: Package, owner: str, kind: str, to: To) -> str fails { Error } {
+    let list = p.open_relations(owner)?
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    let last: u64 = 0
+    for node in p.trees[list].elements(p.trees[list].root()) {
+        let .Some(id) = p.trees[list].attr(node, "Id") else { continue }
+        if id.starts_with("rId") { last = std.num.max(last, std.num.parse_u64(id[3..]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }) }
+        used.insert(id)
+    }
+    let is_after = p.dialect == .Slide && last < 4294967295
+    let n = if is_after { last + 1 } else { 1 }
+    while used.contains("rId$n") { n += 1 }
+    let id = "rId$n"
+    p.write_relation(list, owner, id, kind, to)
+    id
+}
+
+/// Connects a part with a relation that has this id, in place of the one that had it. For XML that came from elsewhere and
+/// uses the id.
+pub fn Package.put_relation(mut p: Package, owner: str, id: str, kind: str, to: To) fails { Error } {
+    let list = p.open_relations(owner)?
+    p.drop_id(list, id)
+    p.write_relation(list, owner, id, kind, to)
+}
+
+/// A relation of a new part.
+pub struct NewRelation { pub id: str, pub kind: str, pub to: To }
+
+/// Writes all relations of a part at once, in place of those that it had.
+pub fn Package.set_relations(mut p: Package, owner: str, all: [NewRelation]) fails { Error } {
+    p.set(relations_path(owner), "$XML_START$EMPTY_RELATIONS")
+    let list = p.open_relations(owner)?
+    for i in 0..all.len { p.write_relation(list, owner, all[i].id, all[i].kind, all[i].to) }
+}
+
+/// Changes where a relation leads. Nothing happens without it.
+pub fn Package.retarget(mut p: Package, owner: str, id: str, to: To) fails { Error } {
+    let list = p.open_relations(owner)?
+    let wanted = p.written_target(owner, to)
+    for node in p.trees[list].elements(p.trees[list].root()) {
+        if !p.trees[list].attr_is(node, "Id", id) { continue }
+        p.trees[list].set_attr(node, "Target", wanted.target)
+        if wanted.is_external {
+            p.trees[list].set_attr(node, "TargetMode", "External")
+        } else {
+            p.trees[list].remove_attr(node, "TargetMode")
+        }
+    }
+}
+
+pub fn Package.remove_relation(mut p: Package, owner: str, id: str) fails { Error } {
+    if !p.has(relations_path(owner)) { return }
+    let list = p.open_relations(owner)?
+    p.drop_id(list, id)
+}
+
+/// Takes the relations of these kinds out of a part, and gives them.
+pub fn Package.remove_relations(mut p: Package, owner: str, kinds: [str]) -> Vec<Relation> fails { Error } {
+    let gone: Vec<Relation> = []
+    let all = p.relations(owner)?
+    for i in 0..all.len() { if is_one_of(all[i].word(), kinds) { gone.push(all[i].clone()) } }
+    if gone.is_empty() { return gone }
+    let list = p.open_relations(owner)?
+    for i in 0..gone.len() { p.drop_id(list, gone[i].id) }
+    gone
+}
+
+fn is_one_of(name: str, names: [str]) -> bool {
+    for i in 0..names.len { if names[i] == name { return true } }
+    false
+}
+
+/// Connects a copy of a part to what the original is connected to, with the same ids. `own` gives the part that the copy has
+/// for itself in place of the one with this id.
+pub fn Package.copy_relations(mut p: Package, from: str, to: str, own: |str| -> Option<str>) fails { Error } {
+    let relations = p.relations(from)?
+    if !p.has(relations_path(from)) { return }
+    p.set(relations_path(to), "$XML_START$EMPTY_RELATIONS")
+    let list = p.open_relations(to)?
+    for i in 0..relations.len() {
+        let target: To = if relations[i].is_external {
+            .Address("${relations[i].target}")
+        } else if relations[i].path == "" {
+            .Place("${relations[i].target}")
+        } else {
+            let part = own(relations[i].id) ?? "${relations[i].path}"
+            .Part("$part${place_in(relations[i].target)}")
+        }
+        p.write_relation(list, to, relations[i].id, relations[i].kind, target)
+    }
+}
+
+struct Written { target: str, path: str, is_external: bool }
+
+/// How the file names a target. Presentations name parts from where the owner is, as PowerPoint does, and others from the
+/// root.
+fn Package.written_target(p: Package, owner: str, to: To) -> Written {
+    match to {
+        .Part(name) => {
+            let place = place_in(name)
+            let path = p.spelled(name[..name.len() - place.len()])
+            let target = if p.dialect == .Slide { relative_target(owner, path) } else { "/$path" }
+            Written { target: "$target$place", path, is_external: false }
+        }
+        .Address(address) => Written { target: "$address", path: "", is_external: true }
+        .Place(place) => Written { target: "$place", path: "", is_external: false }
+    }
+}
+
+/// The tree of a part's list, which is made when there is none.
+fn Package.open_relations(mut p: Package, owner: str) -> u64 fails { Error } {
+    let list = relations_path(owner)
+    if !p.has(list) { p.set(list, "$XML_START$EMPTY_RELATIONS") }
+    p.open_xml(list)?
+}
+
+fn Package.write_relation(mut p: Package, list: u64, owner: str, id: str, kind: str, to: To) {
+    let wanted = p.written_target(owner, to)
+    let kind_uri = relation_type(kind, !kind.contains("://") && p.is_strict())
+    let root = p.trees[list].root()
+    let node = p.trees[list].element_like(root, "Relationship")
+    p.trees[list].set_attr(node, "Id", id)
+    p.trees[list].set_attr(node, "Type", kind_uri)
+    p.trees[list].set_attr(node, "Target", wanted.target)
+    if wanted.is_external { p.trees[list].set_attr(node, "TargetMode", "External") }
+    p.trees[list].append(root, node)
+}
+
+fn Package.drop_id(mut p: Package, list: u64, id: str) {
+    for node in p.trees[list].elements(p.trees[list].root()) {
+        if p.trees[list].attr_is(node, "Id", id) { p.trees[list].detach(node) }
+    }
+}

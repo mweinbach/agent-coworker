@@ -1,0 +1,299 @@
+[
+  {
+    "kinds": [
+      {
+        "parts": [
+          [
+            "a.xml",
+            "29114363f749a0226b6988dda3ca2492a954117ab6b5f382706c20300dabc079"
+          ],
+          [
+            "b/c.bin",
+            "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "a.xml",
+            "29114363f749a0226b6988dda3ca2492a954117ab6b5f382706c20300dabc079"
+          ],
+          [
+            "b/c.bin",
+            "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "a.xml",
+            "29114363f749a0226b6988dda3ca2492a954117ab6b5f382706c20300dabc079"
+          ],
+          [
+            "b/c.bin",
+            "45be77d35000738b4f0684990eb5832050ad3332ed0bc29d5d77e743e040e4ca"
+          ]
+        ]
+      }
+    ],
+    "name": "fine"
+  },
+  {
+    "kinds": [
+      {
+        "parts": [
+          [
+            "b/",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          ],
+          [
+            "b/c.xml",
+            "4d78e80acca87d024f2176d961d202cde30d0bd8b59e84a767b96da97aa94055"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "b/",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          ],
+          [
+            "b/c.xml",
+            "4d78e80acca87d024f2176d961d202cde30d0bd8b59e84a767b96da97aa94055"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "b/",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          ],
+          [
+            "b/c.xml",
+            "4d78e80acca87d024f2176d961d202cde30d0bd8b59e84a767b96da97aa94055"
+          ]
+        ]
+      }
+    ],
+    "name": "folder"
+  },
+  {
+    "kinds": [
+      {
+        "parts": [
+          [
+            "ü/日本.xml",
+            "821daec888075551d04b9a2655234306c16e761c2bec18a58a1c2c0aaa73f107"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "ü/日本.xml",
+            "821daec888075551d04b9a2655234306c16e761c2bec18a58a1c2c0aaa73f107"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "ü/日本.xml",
+            "821daec888075551d04b9a2655234306c16e761c2bec18a58a1c2c0aaa73f107"
+          ]
+        ]
+      }
+    ],
+    "name": "letters"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Office package contains path traversal segment in entry: ../a.xml"
+      },
+      {
+        "error": "Office package contains path traversal segment in entry: ../a.xml"
+      },
+      {
+        "error": "Office package contains path traversal segment in entry: ../a.xml"
+      }
+    ],
+    "name": "traversal"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Office package contains unsafe path separator or root prefix: /a.xml"
+      },
+      {
+        "error": "Office package contains unsafe path separator or root prefix: /a.xml"
+      },
+      {
+        "error": "Office package contains unsafe path separator or root prefix: /a.xml"
+      }
+    ],
+    "name": "root"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Office package contains drive-prefixed entry path: C:a.xml"
+      },
+      {
+        "error": "Office package contains drive-prefixed entry path: C:a.xml"
+      },
+      {
+        "error": "Office package contains drive-prefixed entry path: C:a.xml"
+      }
+    ],
+    "name": "drive"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Office package part a.xml exceeds the 8388608-byte limit."
+      },
+      {
+        "parts": [
+          [
+            "a.xml",
+            "2ca8fcbc792536e27e825874d6d7f20bb252e8b72e0d611e0c6d2705b3ff50be"
+          ]
+        ]
+      },
+      {
+        "error": "Office package part a.xml exceeds the 8388608-byte limit."
+      }
+    ],
+    "name": "large-xml"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Office package part xl/worksheets/sheet1.xml exceeds the 67108864-byte limit."
+      },
+      {
+        "parts": [
+          [
+            "xl/worksheets/sheet1.xml",
+            "da1e163f52822512f0da375c2f91b99d50d1afaea7f632d0b19f434a99ef8354"
+          ]
+        ]
+      },
+      {
+        "error": "Office package part xl/worksheets/sheet1.xml unpacks to far more than its size in the file."
+      }
+    ],
+    "name": "large-cells"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Could not find EOCD"
+      },
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Could not find EOCD"
+      },
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Could not find EOCD"
+      }
+    ],
+    "name": "nothing"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Could not find EOCD"
+      },
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Could not find EOCD"
+      },
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Could not find EOCD"
+      }
+    ],
+    "name": "no-archive"
+  },
+  {
+    "kinds": [
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Unexpected end of zip::format::blocks::Zip32CDEBlock"
+      },
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Unexpected end of zip::format::blocks::Zip32CDEBlock"
+      },
+      {
+        "error": "Invalid Office ZIP package: invalid Zip archive: Unexpected end of zip::format::blocks::Zip32CDEBlock"
+      }
+    ],
+    "name": "cut"
+  },
+  {
+    "kinds": [
+      {
+        "parts": [
+          [
+            "a.xml",
+            {
+              "error": "Failed reading Office part a.xml: Invalid checksum"
+            }
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "a.xml",
+            {
+              "error": "Failed reading Office part a.xml: Invalid checksum"
+            }
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "a.xml",
+            {
+              "error": "Failed reading Office part a.xml: Invalid checksum"
+            }
+          ]
+        ]
+      }
+    ],
+    "name": "changed"
+  },
+  {
+    "kinds": [
+      {
+        "parts": [
+          [
+            "a.xml",
+            "59270bc72346a979d83522927d0415efa5df7ff54f4081c9f5095692fffe0f39"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "a.xml",
+            "59270bc72346a979d83522927d0415efa5df7ff54f4081c9f5095692fffe0f39"
+          ]
+        ]
+      },
+      {
+        "parts": [
+          [
+            "a.xml",
+            "59270bc72346a979d83522927d0415efa5df7ff54f4081c9f5095692fffe0f39"
+          ]
+        ]
+      }
+    ],
+    "name": "not-text"
+  }
+]

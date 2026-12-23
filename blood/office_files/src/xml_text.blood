@@ -1,0 +1,224 @@
+namespace office_files
+
+/// Whose XML it is. The formats name elements and write text in ways that differ a little, and what is written here has to
+/// look like what the program would have written.
+@derive(Copy, Eq, Show)
+pub enum Dialect {
+    /// Names have the usual prefix of their namespace, whatever the file calls it: `p` for WordprocessingML, `a:blip` for
+    /// DrawingML, and `?:odd` for what isn't known.
+    Word,
+    /// Names have no prefix. Characters that XML cannot hold are written as `_x000B_`.
+    Sheet,
+    /// Names have no prefix. Characters that XML cannot hold are left out.
+    Slide,
+}
+
+/// Text as it stands between tags.
+pub fn escape(text: str, dialect: Dialect) -> str {
+    if !needs_escape(text) { return "${text}" }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32)
+    push_escaped(mut out, text, dialect, false)
+    finished(move out)
+}
+
+/// The value of an attribute as it stands between double quotes.
+pub fn escape_attribute(text: str, dialect: Dialect) -> str {
+    if !needs_escape(text) { return "${text}" }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32)
+    push_escaped(mut out, text, dialect, true)
+    finished(move out)
+}
+
+/// Quickly answers for the texts that need nothing, which are most.
+fn needs_escape(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len {
+        let c = b[i]
+        if c < 0x20 || c == '&' || c == '<' || c == '>' || c == '"' || c == 0xef { return true }
+    }
+    false
+}
+
+/// Adds text in the form that a file holds.
+pub fn push_escaped(mut out: std.bytes.Bytes, text: str, dialect: Dialect, is_attribute: bool) {
+    let b: [u8] = text
+    // What is before `from` is written.
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < b.len {
+        let c = b[at]
+        let size: u64 = 1
+        let is_kept = false
+        let start = at
+        if c == '&' || c == '<' || c == '>' || c == '"' || c < 0x20 || c == 0xef {
+            out.push_bytes(b[from..at])
+            if c == '&' {
+                out.push_str("&amp;")
+            } else if c == '<' {
+                out.push_str("&lt;")
+            } else if c == '>' {
+                out.push_str("&gt;")
+            } else if c == '"' {
+                if is_attribute || dialect != .Slide { out.push_str("&quot;") } else { is_kept = true }
+            } else if c == '\n' {
+                if is_attribute && dialect != .Word { out.push_str("&#10;") } else { is_kept = true }
+            } else if c == '\t' {
+                if is_attribute && dialect != .Word { out.push_str("&#9;") } else { is_kept = true }
+            } else if c == '\r' {
+                if dialect != .Word { out.push_str("&#13;") } else { is_kept = true }
+            } else if c == 0xef {
+                // U+FFFE and U+FFFF are the only other characters that XML cannot hold.
+                size = 3
+                is_kept = dialect == .Sheet || b[at + 1] != 0xbf || b[at + 2] < 0xbe
+            } else if dialect == .Sheet {
+                out.push_str("_x00")
+                out.push_byte(std.enc.hex_digit_upper((c >> 4).to_u64()))
+                out.push_byte(std.enc.hex_digit_upper((c & 15).to_u64()))
+                out.push_byte('_')
+            }
+            from = if is_kept { start } else { at + size }
+        }
+        at += size
+    }
+    out.push_bytes(b[from..])
+}
+
+/// The value of an attribute without its entities. An entity that isn't known stays as it is.
+pub fn unescape(raw: str) -> str {
+    let b: [u8] = raw
+    let first = std.bytes.find_byte(b, 0, b.len, '&')
+    if first == b.len { return "${raw}" }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    out.push_bytes(b[..first])
+    push_unescaped(mut out, b, first, b.len)
+    finished(move out)
+}
+
+/// What the text between tags says: without entities, with the contents of CDATA, and with one `\n` for each end of a line.
+pub fn plain_text(raw: str) -> str {
+    let b: [u8] = raw
+    if !has_markup(b) { return "${raw}" }
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    push_plain_text(mut out, b)
+    finished(move out)
+}
+
+fn has_markup(b: [u8]) -> bool {
+    for i in 0..b.len { if b[i] == '&' || b[i] == '<' || b[i] == '\r' { return true } }
+    false
+}
+
+/// Adds what [[plain_text]] gives.
+fn push_plain_text(mut out: std.bytes.Bytes, b: [u8]) {
+    if !has_markup(b) {
+        out.push_bytes(b)
+        return
+    }
+    let at: u64 = 0
+    while at < b.len {
+        let open = std.bytes.find_byte(b, at, b.len, '<')
+        push_lines(mut out, b, at, open, true)
+        if open == b.len { return }
+        if !starts_with(b[open..], b"<![CDATA[") {
+            out.push_byte('<')
+            at = open + 1
+            continue
+        }
+        let end = std.bytes.find(b, open + 9, b.len, b"]]>")
+        push_lines(mut out, b, open + 9, end, false)
+        at = std.num.min(end + 3, b.len)
+    }
+}
+
+/// Adds `b[from..to]` with the ends of its lines as `\n`.
+fn push_lines(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64, has_entities: bool) {
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte(b, at, to, '\r')
+        if has_entities { push_unescaped(mut out, b, at, end) } else { out.push_bytes(b[at..end]) }
+        if end == to { return }
+        out.push_byte('\n')
+        at = if end + 1 < to && b[end + 1] == '\n' { end + 2 } else { end + 1 }
+    }
+}
+
+/// Adds `b[from..to]` without its entities.
+fn push_unescaped(mut out: std.bytes.Bytes, b: [u8], from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let start = std.bytes.find_byte(b, at, to, '&')
+        out.push_bytes(b[at..start])
+        if start == to { return }
+        // The longest entity is `&#x10FFFF;`, and zeros may come before the number.
+        let end = std.bytes.find_byte(b, start, std.num.min(to, start + 40), ';')
+        match entity(b[start + 1..end]) {
+            .Some(c) => {
+                let text = std.text.from_scalar(c)
+                out.push_str(text)
+                at = end + 1
+            }
+            .None => {
+                out.push_byte('&')
+                at = start + 1
+            }
+        }
+    }
+}
+
+/// The character that an entity stands for, by the text between `&` and `;`.
+fn entity(name: [u8]) -> Option<u32> {
+    if name.len < 2 { return .None }
+    if name[0] == '#' {
+        let is_hex = name[1] == 'x'
+        let value: u32 = 0
+        let from: u64 = if is_hex { 2 } else { 1 }
+        if from == name.len { return .None }
+        for i in from..name.len {
+            let .Some(digit) = std.enc.hex_nibble(name[i]) else { return .None }
+            if !is_hex && digit > 9 { return .None }
+            value = value * (if is_hex { 16u32 } else { 10u32 }) + digit.to_u32()
+            if value > 0x10ffff { return .None }
+        }
+        if value == 0 || (value >= 0xd800 && value < 0xe000) { return .None }
+        return .Some(value)
+    }
+    if std.bytes.eq(name, b"amp") { return .Some(0x26) }
+    if std.bytes.eq(name, b"lt") { return .Some(0x3c) }
+    if std.bytes.eq(name, b"gt") { return .Some(0x3e) }
+    if std.bytes.eq(name, b"quot") { return .Some(0x22) }
+    if std.bytes.eq(name, b"apos") { return .Some(0x27) }
+    .None
+}
+
+/// The name without its prefix.
+pub fn local_name(name: str) -> view str {
+    match std.bytes.rfind_byte(name, ':') { .Some(at) => name[at + 1..], .None => name[..] }
+}
+
+/// Finds a number in text like `parse::<f64>` in Rust does, but never infinity or something that isn't a number.
+pub fn number_of(text: str) -> Option<f64> {
+    let value = try { std.num.parse_f64(text.trim())? } catch { std.Malformed { .. } => return .None }
+    if value - value == 0.0 { .Some(value) } else { .None }
+}
+
+/// The text of a part, which is UTF-8, or UTF-16 with a mark at its start.
+pub fn decode_text(move bytes: Vec<u8>) -> str fails { Error } {
+    let b: [u8] = bytes
+    if starts_with(b, b"\xef\xbb\xbf") {
+        return try { std.text.from_utf8_slice(b[3..])? } catch { std.Malformed { at } => fail not_text(at + 3) }
+    }
+    if starts_with(b, b"\xff\xfe") || starts_with(b, b"\xfe\xff") {
+        let is_little = b[0] == 0xff
+        let units: Vec<u16> = Vec.with_capacity(b.len / 2)
+        let at: u64 = 2
+        while at + 1 < b.len {
+            let (low, high) = if is_little { (b[at], b[at + 1]) } else { (b[at + 1], b[at]) }
+            units.push(high.to_u16() * 256 + low.to_u16())
+            at += 2
+        }
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    try { Vec.into_str(move bytes)? } catch { std.Malformed { at } => fail not_text(at) }
+}
+
+fn not_text(at: u64) -> Error { error("Invalid UTF-8 text at byte $at.") }

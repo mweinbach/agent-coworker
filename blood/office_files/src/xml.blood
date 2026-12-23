@@ -1,0 +1,446 @@
+namespace office_files
+
+/// Largest part that is made into a tree, or written from one.
+pub const MAX_XML_BYTES: u64 = 256 * MIB
+/// Elements, texts and comments of one tree.
+pub const MAX_XML_NODES: u64 = 10000000
+/// The usual first line of a part.
+pub const XML_START: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+
+/// Names an element, a text or a comment of one [[Xml]], as long as that lives.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct NodeId { priv at: u32 }
+
+priv const NONE: u32 = 4294967295
+
+@derive(Copy, Eq)
+enum Kind { Element, Text, Other }
+
+@derive(Copy)
+struct Node {
+    kind: Kind,
+    /// The place of an element's name in the list of names.
+    name: u32 = 0,
+    parent: u32 = NONE,
+    first: u32 = NONE,
+    last: u32 = NONE,
+    next: u32 = NONE,
+    before: u32 = NONE,
+    /// The start tag, text or comment: a range of the source, or a place in the list of texts when `to` is [[NONE]].
+    from: u32,
+    to: u32,
+    /// Where the end tag stands in the source.
+    end: u32 = NONE,
+    /// The last version that kept what this node was before.
+    epoch: u32 = 0,
+}
+
+struct Name {
+    /// As written, with the prefix of the file.
+    full: str,
+    /// What [[Xml.tag]] gives.
+    tag: str,
+}
+
+/// An XML tree that writes back what it read, byte for byte, except for the nodes that were changed.
+///
+/// Office files carry extensions that nobody here knows about. So each node keeps its source text: spaces, quotes, entities,
+/// comments, CDATA and instructions. An attribute is looked up in the text of its tag.
+///
+/// Nodes are named by a number, so a caller can keep them while it changes the tree. A new node stands nowhere until it is
+/// inserted. [[Dialect]] says how elements are named and how text is written.
+///
+/// Undo doesn't need copies: [[Xml.version]] marks a state and [[Xml.restore]] goes back to it, or forward again.
+pub struct Xml {
+    priv source: str,
+    priv dialect: Dialect,
+    priv nodes: Vec<Node>,
+    /// Tags and texts that aren't in the source.
+    priv texts: Vec<str>,
+    priv names: Vec<Name>,
+    priv name_places: std.BTreeMap<str, u32>,
+    priv root: u32,
+    /// Where the root element stands in the source.
+    priv root_at: Range,
+    /// The file's prefix for each of the [[SPACES]], and nothing for those it doesn't declare.
+    priv prefixes: Vec<str>,
+    priv is_strict: bool,
+    priv history: History,
+}
+
+/// A namespace with a fixed short name here.
+struct Space { short: str, uri: str, strict_uri: str = "" }
+
+priv const SPACES: [Space; 18] = [
+    Space {
+        short: "w", uri: "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        strict_uri: "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    },
+    Space {
+        short: "r", uri: "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        strict_uri: "http://purl.oclc.org/ooxml/officeDocument/relationships",
+    },
+    Space {
+        short: "wp", uri: "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+        strict_uri: "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing",
+    },
+    Space {
+        short: "a", uri: "http://schemas.openxmlformats.org/drawingml/2006/main",
+        strict_uri: "http://purl.oclc.org/ooxml/drawingml/main",
+    },
+    Space {
+        short: "pic", uri: "http://schemas.openxmlformats.org/drawingml/2006/picture",
+        strict_uri: "http://purl.oclc.org/ooxml/drawingml/picture",
+    },
+    Space {
+        short: "m", uri: "http://schemas.openxmlformats.org/officeDocument/2006/math",
+        strict_uri: "http://purl.oclc.org/ooxml/officeDocument/math",
+    },
+    Space { short: "mc", uri: "http://schemas.openxmlformats.org/markup-compatibility/2006" },
+    Space { short: "v", uri: "urn:schemas-microsoft-com:vml" },
+    Space { short: "o", uri: "urn:schemas-microsoft-com:office:office" },
+    Space { short: "w14", uri: "http://schemas.microsoft.com/office/word/2010/wordml" },
+    Space { short: "w15", uri: "http://schemas.microsoft.com/office/word/2012/wordml" },
+    Space { short: "wps", uri: "http://schemas.microsoft.com/office/word/2010/wordprocessingShape" },
+    Space { short: "wpg", uri: "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" },
+    Space {
+        short: "c", uri: "http://schemas.openxmlformats.org/drawingml/2006/chart",
+        strict_uri: "http://purl.oclc.org/ooxml/drawingml/chart",
+    },
+    Space { short: "cp", uri: "http://schemas.openxmlformats.org/package/2006/metadata/core-properties" },
+    Space { short: "dc", uri: "http://purl.org/dc/elements/1.1/" },
+    Space { short: "dcterms", uri: "http://purl.org/dc/terms/" },
+    Space { short: "xsi", uri: "http://www.w3.org/2001/XMLSchema-instance" },
+]
+
+/// No [[Space]] that is known here.
+priv const NO_SPACE: u64 = 18
+
+fn space_of_uri(uri: str) -> u64 {
+    for i in 0..NO_SPACE { if SPACES[i].uri == uri || (SPACES[i].strict_uri != "" && SPACES[i].strict_uri == uri) { return i } }
+    NO_SPACE
+}
+
+fn space_of_short(short: str) -> u64 {
+    for i in 0..NO_SPACE { if SPACES[i].short == short { return i } }
+    NO_SPACE
+}
+
+/// What a prefix means from some depth on.
+struct Scoped { depth: u64, prefix: str, space: u64 }
+
+/// The namespaces and names while XML is read.
+struct Scope {
+    list: Vec<Scoped>,
+    /// Changes with the list, so that names found before aren't used after.
+    turn: u64,
+    /// Names that were found lately, and the turn they are from.
+    found: Vec<(u64, u32)>,
+}
+
+priv const FOUND_NAMES: u64 = 256
+
+fn Scope.new() -> Scope {
+    let list: Vec<Scoped> = []
+    // Files that never declare a usual prefix still mean the usual thing by it.
+    for i in 0..NO_SPACE { list.push(Scoped { depth: 0, prefix: SPACES[i].short.clone(), space: i }) }
+    Scope { list, turn: 1, found: Vec.filled(FOUND_NAMES, (0, 0)) }
+}
+
+fn Scope.lookup(s: Scope, prefix: str) -> u64 {
+    let at = s.list.len()
+    while at > 0 {
+        at -= 1
+        if s.list[at].prefix == prefix { return s.list[at].space }
+    }
+    NO_SPACE
+}
+
+/// Ends what was declared at this depth and deeper.
+fn Scope.leave(mut s: Scope, depth: u64) {
+    let left = s.list.len()
+    while left > 0 && s.list[left - 1].depth >= depth { left -= 1 }
+    if left < s.list.len() {
+        s.list.truncate(left)
+        s.turn += 1
+    }
+}
+
+/// Reads a whole part.
+pub fn Xml.parse(move source: str, dialect: Dialect) -> Xml fails { Error } {
+    if source.len() > MAX_XML_BYTES { fail error("The XML is too large.") }
+    let x = Xml {
+        source: "", dialect, nodes: [], texts: [], names: [], name_places: std.BTreeMap.new(), root: 0, root_at: Range {},
+        prefixes: Vec.filled(NO_SPACE, ""), is_strict: false, history: History.new(),
+    }
+    // About one node for each 40 bytes.
+    x.nodes.reserve(source.len() / 40 + 8)
+    x.names.push(Name { full: "", tag: "" })
+    let (root, root_at) = x.read(source, true)?
+    x.root = root
+    x.root_at = root_at
+    x.source = source
+    x.read_root()
+    x
+}
+
+/// Adds the nodes in `text`, and gives the one that isn't in another and where it stands. Places in the text are kept only
+/// for the source of the tree.
+fn Xml.read(mut x: Xml, text: str, is_source: bool) -> (u32, Range) fails { Error } {
+    let r = XmlReader.new(text)
+    let scope = Scope.new()
+    let open: Vec<u32> = []
+    let root = NONE
+    let root_at = Range {}
+    loop {
+        let event = r.next()?
+        if event == .Done { break }
+        if x.nodes.len() >= MAX_XML_NODES { fail error("The XML has too many elements.") }
+        if event == .End {
+            scope.leave(open.len())
+            let node = open.pop() ?? NONE
+            if is_source && node != NONE { x.nodes[node.to_u64()].end = r.from.to_u32() }
+            if open.is_empty() { root_at.to = r.to }
+            continue
+        }
+        let parent = if open.is_empty() { NONE } else { open[open.len() - 1] }
+        let is_tag = event == .Start || event == .Empty
+        // Text around the root element stays in the source.
+        if parent == NONE && !is_tag { continue }
+        let is_text = event == .Text || event == .CData
+        if is_text {
+            let last = x.nodes[parent.to_u64()].last
+            if last != NONE && x.nodes[last.to_u64()].kind == .Text {
+                if is_source { x.nodes[last.to_u64()].to = r.to.to_u32() } else {
+                    x.texts[x.nodes[last.to_u64()].from.to_u64()].push(r.raw())
+                }
+                continue
+            }
+        }
+        let node = Node {
+            kind: if is_tag { .Element } else if is_text { .Text } else { .Other }, from: r.from.to_u32(), to: r.to.to_u32(),
+        }
+        if !is_source {
+            node.from = x.texts.len().to_u32()
+            node.to = NONE
+            x.texts.push(r.raw().to_owned())
+        }
+        if is_tag {
+            let depth = open.len() + 1
+            declare_spaces(r.raw(), depth, mut scope)?
+            node.name = x.name_in(mut scope, r.name())
+            if event == .Empty { scope.leave(depth) }
+        }
+        let id = x.push_node(node)
+        if parent == NONE {
+            if root != NONE { fail error("The XML has more than one root element.") }
+            root = id
+            root_at = Range { from: r.from, to: r.to }
+        } else {
+            x.link_last(parent, id)
+        }
+        if event == .Start { open.push(id) }
+    }
+    if root == NONE { fail error("The XML has no root element.") }
+    (root, root_at)
+}
+
+fn Xml.push_node(mut x: Xml, node: Node) -> u32 {
+    let id = x.nodes.len().to_u32()
+    x.nodes.push(node)
+    x.nodes[id.to_u64()].epoch = x.history.epoch
+    id
+}
+
+/// Puts a node that stands nowhere after the last child, without a note in the history.
+fn Xml.link_last(mut x: Xml, parent: u32, id: u32) {
+    let last = x.nodes[parent.to_u64()].last
+    x.nodes[id.to_u64()].parent = parent
+    x.nodes[id.to_u64()].before = last
+    x.nodes[parent.to_u64()].last = id
+    if last == NONE { x.nodes[parent.to_u64()].first = id } else { x.nodes[last.to_u64()].next = id }
+}
+
+/// Notes the namespaces that a tag declares, and refuses one with the same attribute twice.
+fn declare_spaces(tag: view str, depth: u64, mut scope: Scope) fails { Error } {
+    let b: [u8] = tag
+    let a = Attributes.new(b)
+    let keys: Vec<Range> = []
+    while a.next() {
+        keys.push(a.key)
+        if b[a.key.from] != 'x' || !starts_with(b[a.key.from..a.key.to], b"xmlns") { continue }
+        let size = a.key.to - a.key.from
+        if size != 5 && b[a.key.from + 5] != ':' { continue }
+        let prefix = if size == 5 { "" } else { "${tag[a.key.from + 6..a.key.to]}" }
+        let uri = unescape(tag[a.value.from..a.value.to])
+        scope.list.push(Scoped { depth, prefix, space: space_of_uri(uri) })
+        scope.turn += 1
+    }
+    let is_double = if keys.len() > 24 { has_double_name(b, keys) } else { has_double(b, keys) }
+    if is_double { fail error("The XML is damaged: an element has the same attribute twice.") }
+}
+
+fn has_double(b: [u8], keys: Vec<Range>) -> bool {
+    for i in 1..keys.len() {
+        for j in 0..i { if std.bytes.eq(b[keys[i].from..keys[i].to], b[keys[j].from..keys[j].to]) { return true } }
+    }
+    false
+}
+
+/// The same for a tag with many attributes.
+fn has_double_name(b: [u8], keys: Vec<Range>) -> bool {
+    let sorted: Vec<Vec<u8>> = Vec.with_capacity(keys.len())
+    for key in keys { sorted.push(b[key.from..key.to].to_vec()) }
+    sorted.sort()
+    for i in 1..sorted.len() { if std.bytes.eq(sorted[i], sorted[i - 1]) { return true } }
+    false
+}
+
+/// The place of a name as the file writes it, with what its prefix means here.
+fn Xml.name_in(mut x: Xml, mut scope: Scope, full: view str) -> u32 {
+    let b: [u8] = full
+    let slot = (b.len * 37 + b[0].to_u64() * 7 + b[b.len - 1].to_u64() * 31 + b[b.len / 2].to_u64()) % FOUND_NAMES
+    let (turn, place) = scope.found[slot]
+    if turn == scope.turn && x.names[place.to_u64()].full == full { return place }
+    let place = x.intern(full.to_owned(), x.tag_of(full, scope.lookup(prefix_of(full))))
+    scope.found[slot] = (scope.turn, place)
+    place
+}
+
+/// The prefix of a name, or nothing.
+fn prefix_of(name: str) -> view str {
+    let at = std.bytes.find_byte(name, 0, name.len(), ':')
+    if at == name.len() { name[..0] } else { name[..at] }
+}
+
+/// What a name whose prefix means this namespace is called here.
+fn Xml.tag_of(x: Xml, full: str, space: u64) -> str {
+    if x.dialect != .Word { return local_name(full).to_owned() }
+    if space == NO_SPACE { return "?:$full" }
+    let at = std.bytes.find_byte(full, 0, full.len(), ':')
+    let plain = if at == full.len() { full[..] } else { full[at + 1..] }
+    if space == 0 { "$plain" } else { "${SPACES[space].short}:$plain" }
+}
+
+fn Xml.intern(mut x: Xml, move full: str, move tag: str) -> u32 {
+    let key = "$full $tag"
+    match x.name_places.get_cloned(key) {
+        .Some(place) => place
+        .None => {
+            let place = x.names.len().to_u32()
+            x.names.push(Name { full, tag })
+            x.name_places.insert(move key, place)
+            place
+        }
+    }
+}
+
+/// Finds out which prefixes the root element declares, for names that are added later.
+fn Xml.read_root(mut x: Xml) {
+    let prefixes: Vec<str> = Vec.filled(NO_SPACE, "")
+    let is_strict = false
+    let tag = x.raw_at(x.root)
+    let a = Attributes.new(tag)
+    while a.next() {
+        let key = tag[a.key.from..a.key.to]
+        if !key.starts_with("xmlns:") { continue }
+        let uri = unescape(tag[a.value.from..a.value.to])
+        let space = space_of_uri(uri)
+        if space == NO_SPACE { continue }
+        if prefixes[space] == "" { prefixes[space] = "${key[6..]}" }
+        if uri.starts_with("http://purl.oclc.org/ooxml/") { is_strict = true }
+    }
+    x.prefixes = prefixes
+    x.is_strict = is_strict
+}
+
+/// The source text of a node: a start tag, or all of a text or comment.
+fn Xml.raw_at(x: Xml, node: u32) -> view str {
+    let from = x.nodes[node.to_u64()].from.to_u64()
+    if x.nodes[node.to_u64()].to == NONE { x.texts[from] } else { x.source[from..x.nodes[node.to_u64()].to.to_u64()] }
+}
+
+/// The whole part.
+pub fn Xml.write(x: Xml) -> str fails { Error } {
+    if x.nodes.len() > MAX_XML_NODES { fail error("The XML has too many elements to edit.") }
+    let source: [u8] = x.source
+    let out = std.bytes.Bytes.with_capacity(source.len + 1024)
+    out.push_bytes(source[..x.root_at.from])
+    if !x.write_node(x.root, mut out) { fail error("The XML is nested too deeply.") }
+    out.push_bytes(source[x.root_at.to..])
+    if out.len() > MAX_XML_BYTES { fail error("The edited XML is too large.") }
+    finished(move out)
+}
+
+/// One node with everything in it, as it is written in the file.
+pub fn Xml.outer(x: Xml, id: NodeId) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = x.write_node(id.at, mut out)
+    finished(move out)
+}
+
+/// Adds a node with everything in it. False when it is deeper than what can be read again.
+fn Xml.write_node(x: Xml, top: u32, mut out: std.bytes.Bytes) -> bool {
+    let at = top
+    let depth: u64 = 1
+    let deepest: u64 = 1
+    loop {
+        if x.write_start(at, mut out) {
+            at = x.nodes[at.to_u64()].first
+            depth += 1
+            deepest = std.num.max(deepest, depth)
+            continue
+        }
+        while at != top && x.nodes[at.to_u64()].next == NONE {
+            at = x.nodes[at.to_u64()].parent
+            depth -= 1
+            x.write_end(at, mut out)
+        }
+        if at == top { break }
+        at = x.nodes[at.to_u64()].next
+    }
+    // A text can be one deeper than the last element.
+    deepest <= MAX_XML_DEPTH + 1
+}
+
+/// Adds a node up to its first child. True when it has one.
+fn Xml.write_start(x: Xml, at: u32, mut out: std.bytes.Bytes) -> bool {
+    let raw: [u8] = x.raw_at(at)
+    if x.nodes[at.to_u64()].kind != .Element {
+        out.push_bytes(raw)
+        return false
+    }
+    let is_closed = raw[raw.len - 2] == '/'
+    if x.nodes[at.to_u64()].first != NONE {
+        if is_closed {
+            out.push_bytes(raw[..raw.len - 2])
+            out.push_byte('>')
+        } else {
+            out.push_bytes(raw)
+        }
+        return true
+    }
+    if is_closed {
+        out.push_bytes(raw)
+    } else if x.nodes[at.to_u64()].to == NONE {
+        out.push_bytes(raw[..raw.len - 1])
+        out.push_str("/>")
+    } else {
+        out.push_bytes(raw)
+        x.write_end(at, mut out)
+    }
+    false
+}
+
+fn Xml.write_end(x: Xml, at: u32, mut out: std.bytes.Bytes) {
+    let end = x.nodes[at.to_u64()].end
+    if end != NONE {
+        let b: [u8] = x.source
+        let from = end.to_u64()
+        out.push_bytes(b[from..std.bytes.find_byte(b, from, b.len, '>') + 1])
+        return
+    }
+    out.push_str("</")
+    out.push_str(x.names[x.nodes[at.to_u64()].name.to_u64()].full)
+    out.push_byte('>')
+}

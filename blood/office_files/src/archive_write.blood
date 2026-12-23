@@ -1,0 +1,150 @@
+namespace office_files
+
+/// Writes a ZIP file, one entry after the other.
+pub struct ArchiveWriter {
+    priv out: std.bytes.Bytes,
+    priv directory: std.bytes.Bytes,
+    priv count: u64,
+    priv scratch: std.compress.deflate.CompressScratch,
+}
+
+/// What the directory and the entry itself both say.
+@derive(Copy)
+struct EntryHead { flags: u16, method: u16, time: u32, crc: u32, packed_size: u64, size: u64 }
+
+/// The first day that a ZIP file can name, so that the same parts always give the same file.
+priv const FIRST_DAY: u32 = 0x00210000
+
+pub fn ArchiveWriter.new() -> ArchiveWriter {
+    ArchiveWriter {
+        out: std.bytes.Bytes.new(), directory: std.bytes.Bytes.new(), count: 0,
+        scratch: std.compress.deflate.CompressScratch.new(),
+    }
+}
+
+/// Adds a part. A part that wouldn't get smaller is only stored, like those that readers want to find without packing.
+pub fn ArchiveWriter.add(mut w: ArchiveWriter, name: str, data: [u8], is_packed: bool) {
+    let deflated: Vec<u8> = []
+    if is_packed && data.len > 0 {
+        let _ = std.compress.deflate.deflate_level_with_scratch_into(data, 6, mut w.scratch, mut deflated)
+    }
+    let is_smaller = !deflated.is_empty() && deflated.len() < data.len
+    let crc = std.hash.crc32(data)
+    if is_smaller { w.add_raw(name, deflated, 8, crc, data.len) } else { w.add_raw(name, data, 0, crc, data.len) }
+}
+
+/// Adds a part that is packed already.
+pub fn ArchiveWriter.add_packed(mut w: ArchiveWriter, name: str, part: Packed) requires part.is_closed {
+    w.add_raw(name, part.deflated, 8, part.crc, part.size)
+}
+
+fn ArchiveWriter.add_raw(mut w: ArchiveWriter, name: str, data: [u8], method: u16, crc: u32, size: u64) {
+    let flags: u16 = if is_ascii(name) { 0 } else { 0x800 }
+    let head = EntryHead { flags, method, time: FIRST_DAY, crc, packed_size: data.len, size }
+    let at = w.out.len()
+    w.out.push_str("PK\x03\x04")
+    push_head(mut w.out, head)
+    w.out.push_u16_le(name.len().to_u16())
+    w.out.push_u16_le(0)
+    w.out.push_str(name)
+    w.out.push_bytes(data)
+    // Made by version 2.0 on Unix, a file that its owner can write.
+    w.directory.push_str("PK\x01\x02\x14\x03")
+    push_head(mut w.directory, head)
+    w.directory.push_u16_le(name.len().to_u16())
+    for _ in 0..4 { w.directory.push_u16_le(0) }
+    w.directory.push_u32_le(0x81a40000)
+    w.directory.push_u32_le((at & 0xffffffff).to_u32())
+    w.directory.push_str(name)
+    w.count += 1
+}
+
+/// Copies an entry with its packed bytes, name, time, comment and extra fields.
+pub fn ArchiveWriter.add_entry(mut w: ArchiveWriter, from: Archive, at: u64) {
+    let b: [u8] = from.bytes
+    let flags = from.entries[at].flags
+    // The sizes go before the data, so none have to follow it.
+    let head = EntryHead {
+        flags: flags & 0xfff7, method: from.entries[at].method, time: from.entries[at].time, crc: from.entries[at].crc,
+        packed_size: from.entries[at].packed_size, size: from.entries[at].size,
+    }
+    let name: [u8] = b[from.entries[at].name_at.from..from.entries[at].name_at.to]
+    let header = from.entries[at].header
+    let start = w.out.len()
+    let own_name_end = header + 30 + u16_at(b, header + 26)
+    let own_extra = other_extra(b, Range { from: own_name_end, to: from.entries[at].payload })
+    w.out.push_str("PK\x03\x04")
+    push_head(mut w.out, head)
+    w.out.push_u16_le(name.len.to_u16())
+    w.out.push_u16_le(own_extra.len().to_u16())
+    w.out.push_bytes(name)
+    w.out.push_bytes(own_extra)
+    w.out.push_bytes(from.packed(at))
+    let extra = other_extra(b, from.entries[at].extra_at)
+    let comment = from.entries[at].comment_at
+    w.directory.push_str("PK\x01\x02")
+    w.directory.push_u16_le(from.entries[at].made_by)
+    push_head(mut w.directory, head)
+    w.directory.push_u16_le(name.len.to_u16())
+    w.directory.push_u16_le(extra.len().to_u16())
+    w.directory.push_u16_le((comment.to - comment.from).to_u16())
+    w.directory.push_u16_le(0)
+    w.directory.push_u16_le(from.entries[at].internal)
+    w.directory.push_u32_le(from.entries[at].external)
+    w.directory.push_u32_le((start & 0xffffffff).to_u32())
+    w.directory.push_bytes(name)
+    w.directory.push_bytes(extra)
+    w.directory.push_bytes(b[comment.from..comment.to])
+    w.count += 1
+}
+
+fn push_head(mut out: std.bytes.Bytes, head: EntryHead) {
+    out.push_u16_le(20)
+    out.push_u16_le(head.flags)
+    out.push_u16_le(head.method)
+    out.push_u32_le(head.time)
+    out.push_u32_le(head.crc)
+    out.push_u32_le((head.packed_size & 0xffffffff).to_u32())
+    out.push_u32_le((head.size & 0xffffffff).to_u32())
+}
+
+/// The extra fields without the one for large sizes, which are written the usual way.
+fn other_extra(b: [u8], extra: Range) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = extra.from
+    while at + 4 <= extra.to {
+        let next = at + 4 + u16_at(b, at + 2)
+        if next > extra.to { break }
+        if u16_at(b, at) != 1 { out.push_bytes(b[at..next]) }
+        at = next
+    }
+    out
+}
+
+fn is_ascii(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len { if b[i] >= 0x80 { return false } }
+    true
+}
+
+/// Bytes that the file has so far.
+pub fn ArchiveWriter.len(w: ArchiveWriter) -> u64 { w.out.len() + w.directory.len() + 22 }
+
+/// The whole file, with a comment that is usually empty.
+pub fn ArchiveWriter.finish(move w: ArchiveWriter, comment: [u8]) -> Vec<u8> fails { Error } {
+    if w.count > MAX_ENTRIES { fail error("The file has too many parts.") }
+    if w.len() + comment.len > MAX_PACKAGE { fail error("The file would become too large to open again.") }
+    let start = w.out.len().to_u32()
+    let size = w.directory.len().to_u32()
+    let count = w.count.to_u16()
+    w.out.push_bytes(w.directory)
+    w.out.push_str("PK\x05\x06")
+    w.out.push_u32_le(0)
+    w.out.push_u16_le(count)
+    w.out.push_u16_le(count)
+    w.out.push_u32_le(size)
+    w.out.push_u32_le(start)
+    w.out.push_u16_le(comment.len.to_u16())
+    w.out.push_bytes(comment)
+    std.bytes.Bytes.into_vec(move w.out)
+}

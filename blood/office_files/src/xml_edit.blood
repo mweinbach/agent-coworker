@@ -1,0 +1,527 @@
+namespace office_files
+
+/// Gives a node its own text instead of the one in the source.
+fn Xml.set_raw(mut x: Xml, node: u32, move text: str) {
+    x.touch(node)
+    let at = node.to_u64()
+    if x.nodes[at].to == NONE {
+        let place = x.nodes[at].from
+        // A text that came after the last version is in none of them.
+        if !x.history.is_kept || place.to_u64() >= x.history.now.texts {
+            x.texts[place.to_u64()] = text
+            return
+        }
+        x.history.now.dropped.push(place)
+    }
+    x.nodes[at].from = x.texts.len().to_u32()
+    x.nodes[at].to = NONE
+    x.texts.push(text)
+}
+
+/// A new node that stands nowhere yet.
+fn Xml.new_node(mut x: Xml, kind: Kind, name: u32, move text: str) -> NodeId {
+    x.start_change()
+    let from = x.texts.len().to_u32()
+    x.texts.push(text)
+    NodeId { at: x.push_node(Node { kind, name, from, to: NONE }) }
+}
+
+/// The name as the file writes it, for one with the usual prefix. A namespace that is new is declared on the root element.
+fn Xml.file_name(mut x: Xml, name: str) -> str {
+    let space = space_of_short(prefix_of(name))
+    if space == NO_SPACE { return "$name" }
+    let plain = local_name(name)
+    if x.prefixes[space] != "" { return "${x.prefixes[space]}:$plain" }
+    if x.dialect != .Word { return "$name" }
+    let actual = SPACES[space].short.clone()
+    while find_value(x.raw_at(x.root), "xmlns:$actual", .Full).is_some() { actual.push("x") }
+    let uri = if x.is_strict && SPACES[space].strict_uri != "" { SPACES[space].strict_uri.clone() } else { SPACES[space].uri.clone() }
+    x.write_attr(x.root, "xmlns:$actual", uri, .None)
+    x.prefixes[space] = actual.clone()
+    // Readers that do not know these must be told to skip them.
+    if SPACES[space].short == "w14" || SPACES[space].short == "w15" {
+        let known = x.attr(x.root(), "Ignorable") ?? ""
+        x.set_attr(x.root(), "mc:Ignorable", "$known $actual".trim())
+    }
+    "$actual:$plain"
+}
+
+/// Writes an attribute into the text of a tag, over the value in `old` or after the last attribute.
+fn Xml.write_attr(mut x: Xml, node: u32, full: str, value: str, old: Option<Range>) {
+    let tag: [u8] = x.raw_at(node)
+    let out = std.bytes.Bytes.with_capacity(tag.len + full.len() + value.len() + 8)
+    let rest: u64 = 0
+    match old {
+        .Some(at) => {
+            // The old quotes can be single ones.
+            out.push_bytes(tag[..at.from - 1])
+            rest = at.to + 1
+        }
+        .None => {
+            let a = Attributes.new(tag)
+            while a.next() {}
+            rest = a.at
+            out.push_bytes(tag[..rest])
+            out.push_byte(' ')
+            out.push_str(full)
+            out.push_byte('=')
+        }
+    }
+    out.push_byte('"')
+    push_escaped(mut out, value, x.dialect, true)
+    out.push_byte('"')
+    out.push_bytes(tag[rest..])
+    x.set_raw(node, finished(move out))
+}
+
+/// Sets an attribute, by a name like in [[Xml.attr]]. A new one needs the usual prefix of its namespace: `w:val`.
+pub fn Xml.set_attr(mut x: Xml, id: NodeId, name: str, value: str) {
+    if !x.is_element(id) { return }
+    let old = x.find_attr(id, name)
+    if old is .None && x.dialect == .Word { old = x.find_same_attr(id, name) }
+    let full = if old is .None { x.file_name(name) } else { "" }
+    // A new namespace may have changed the tag when it is that of the root.
+    if old is .None { old = find_value(x.raw_at(id.at), full, .Full) }
+    x.write_attr(id.at, full, value, old)
+}
+
+/// An attribute whose prefix means the same as that of `name`, though the root element doesn't declare it.
+fn Xml.find_same_attr(x: Xml, id: NodeId, name: str) -> Option<Range> {
+    let space = space_of_short(prefix_of(name))
+    if space == NO_SPACE { return .None }
+    let tag = x.raw_at(id.at)
+    let plain = local_name(name)
+    let a = Attributes.new(tag)
+    while a.next() {
+        let key = tag[a.key.from..a.key.to]
+        if local_name(key) != plain || key.starts_with("xmlns") { continue }
+        if x.space_at(id, prefix_of(key)) == space { return .Some(a.value) }
+    }
+    .None
+}
+
+/// What a prefix means at an element.
+fn Xml.space_at(x: Xml, id: NodeId, prefix: str) -> u64 {
+    let name = "xmlns:$prefix"
+    let at = id.at
+    while at != NONE {
+        if find_value(x.raw_at(at), name, .Full) is .Some(value) {
+            return space_of_uri(unescape(x.raw_at(at)[value.from..value.to]))
+        }
+        at = x.nodes[at.to_u64()].parent
+    }
+    space_of_short(prefix)
+}
+
+/// Changes an attribute that is there, by its name as written. For the ones from [[Xml.relation_uses]].
+pub fn Xml.change_attr(mut x: Xml, id: NodeId, full: str, value: str) {
+    if !x.is_element(id) { return }
+    let old = find_value(x.raw_at(id.at), full, .Full)
+    if old.is_some() { x.write_attr(id.at, full, value, old) }
+}
+
+/// Removes an attribute, by a name like in [[Xml.attr]].
+pub fn Xml.remove_attr(mut x: Xml, id: NodeId, name: str) {
+    while x.find_attr(id, name) is .Some(value) {
+        let tag: [u8] = x.raw_at(id.at)
+        // From the end of what is before the name.
+        let from = std.bytes.rfind_byte(tag[..value.from - 1], '=') ?? 0
+        while from > 0 && is_blank(tag[from - 1]) { from -= 1 }
+        while from > 0 && !is_blank(tag[from - 1]) && tag[from - 1] != '"' && tag[from - 1] != '\'' { from -= 1 }
+        while from > 0 && is_blank(tag[from - 1]) { from -= 1 }
+        let out = std.bytes.Bytes.with_capacity(tag.len)
+        out.push_bytes(tag[..from])
+        out.push_bytes(tag[value.to + 1..])
+        x.set_raw(id.at, finished(move out))
+    }
+}
+
+/// The name as written for a name as [[Xml.tag]] gives it. In the dialects without prefixes, it gets the one of `like`.
+fn Xml.element_name(mut x: Xml, name: str, like: Option<NodeId>) -> str {
+    if prefix_of(name) != "" { return x.file_name(name) }
+    if x.dialect == .Word { return x.file_name("w:$name") }
+    let .Some(id) = like else { return "$name" }
+    "${prefix_with_colon(x.full_name(id))}$name"
+}
+
+fn prefix_with_colon(name: str) -> view str { name[..name.len() - local_name(name).len()] }
+
+fn Xml.name_place(mut x: Xml, name: str, full: str) -> u32 {
+    let space = if prefix_of(name) == "" { 0 } else { space_of_short(prefix_of(name)) }
+    let tag = x.tag_of(if space == NO_SPACE { name } else { full }, space)
+    x.intern("$full", tag)
+}
+
+/// Gives an element another name, such as `delText` instead of `t`. Its attributes and contents stay.
+pub fn Xml.rename(mut x: Xml, id: NodeId, name: str) {
+    if !x.is_element(id) || x.is(id, name) { return }
+    let full = x.element_name(name, .Some(id))
+    let place = x.name_place(name, full)
+    let tag: [u8] = x.raw_at(id.at)
+    let rest = name_end(tag, 1)
+    let out = std.bytes.Bytes.with_capacity(tag.len + full.len())
+    out.push_byte('<')
+    out.push_str(full)
+    out.push_bytes(tag[rest..])
+    x.set_raw(id.at, finished(move out))
+    x.nodes[id.at.to_u64()].name = place
+    x.nodes[id.at.to_u64()].end = NONE
+}
+
+/// A new element, by a name as [[Xml.tag]] gives it: `p`, or `a:blip`. In the dialects without prefixes the name is written
+/// as it is given, so see [[Xml.element_like]] too.
+pub fn Xml.element(mut x: Xml, name: str) -> NodeId { x.new_element(name, .None) }
+
+/// A new element with the prefix of another one.
+pub fn Xml.element_like(mut x: Xml, like: NodeId, name: str) -> NodeId { x.new_element(name, .Some(like)) }
+
+fn Xml.new_element(mut x: Xml, name: str, like: Option<NodeId>) -> NodeId {
+    let full = x.element_name(name, like)
+    let place = x.name_place(name, full)
+    x.new_node(.Element, place, "<$full/>")
+}
+
+/// A new text.
+pub fn Xml.text_node(mut x: Xml, text: str) -> NodeId { x.new_node(.Text, 0, escape(text, x.dialect)) }
+
+/// Reads a new element with everything in it, written with the usual prefixes: `<w:p><w:r/></w:p>`. They become those that
+/// the file uses.
+pub fn Xml.fragment(mut x: Xml, text: str) -> NodeId fails { Error } {
+    if text.len() > MAX_XML_BYTES { fail error("The XML is too large.") }
+    x.start_change()
+    let first = x.nodes.len()
+    let (root, _) = x.read(text, false)?
+    for i in first..x.nodes.len() { if x.nodes[i].kind == .Element { x.adopt_prefixes(i.to_u32()) } }
+    .{ at: root }
+}
+
+/// Writes the names in a new tag with the prefixes of the file.
+fn Xml.adopt_prefixes(mut x: Xml, node: u32) {
+    let tag = "${x.raw_at(node)}"
+    let old = "${x.names[x.nodes[node.to_u64()].name.to_u64()].full}"
+    let full = x.file_name(old)
+    let out = "<$full"
+    let is_same = full == old
+    let a = Attributes.new(tag)
+    let from = a.at
+    while a.next() {
+        let key = tag[a.key.from..a.key.to]
+        let own = if prefix_of(key) == "" { "$key" } else { x.file_name(key) }
+        if own == key { continue }
+        is_same = false
+        out.push(tag[from..a.key.from])
+        out.push(own)
+        from = a.key.to
+    }
+    if is_same { return }
+    out.push(tag[from..])
+    x.set_raw(node, move out)
+    let short = "${x.names[x.nodes[node.to_u64()].name.to_u64()].tag}"
+    x.nodes[node.to_u64()].name = x.intern(move full, move short)
+}
+
+/// Takes a node out of its parent, with everything in it. It can be inserted again.
+pub fn Xml.detach(mut x: Xml, id: NodeId) {
+    let node = x.node(id)
+    if node.parent == NONE { return }
+    x.touch(id.at)
+    x.nodes[id.at.to_u64()].parent = NONE
+    x.nodes[id.at.to_u64()].before = NONE
+    x.nodes[id.at.to_u64()].next = NONE
+    if node.before == NONE || node.next == NONE { x.touch(node.parent) }
+    if node.before == NONE { x.nodes[node.parent.to_u64()].first = node.next } else {
+        x.touch(node.before)
+        x.nodes[node.before.to_u64()].next = node.next
+    }
+    if node.next == NONE { x.nodes[node.parent.to_u64()].last = node.before } else {
+        x.touch(node.next)
+        x.nodes[node.next.to_u64()].before = node.before
+    }
+}
+
+/// Puts a node into an element before one of its children, or at its end.
+fn Xml.link(mut x: Xml, parent: NodeId, follower: u32, id: NodeId) {
+    if follower == id.at || !x.is_element(parent) { return }
+    // A node can't be inside of itself.
+    if x.node(id).first != NONE && x.is_inside(id, parent) || id == parent { return }
+    x.detach(id)
+    let before = if follower == NONE { x.node(parent).last } else { x.nodes[follower.to_u64()].before }
+    x.touch(id.at)
+    x.nodes[id.at.to_u64()].parent = parent.at
+    x.nodes[id.at.to_u64()].before = before
+    x.nodes[id.at.to_u64()].next = follower
+    if before == NONE || follower == NONE { x.touch(parent.at) }
+    if before == NONE { x.nodes[parent.at.to_u64()].first = id.at } else {
+        x.touch(before)
+        x.nodes[before.to_u64()].next = id.at
+    }
+    if follower == NONE { x.nodes[parent.at.to_u64()].last = id.at } else {
+        x.touch(follower)
+        x.nodes[follower.to_u64()].before = id.at
+    }
+}
+
+/// Moves a node to the end of an element.
+pub fn Xml.append(mut x: Xml, parent: NodeId, id: NodeId) { x.link(parent, NONE, id) }
+
+/// Moves a node to a place among the children of an element, or to its end when there are fewer.
+pub fn Xml.insert(mut x: Xml, parent: NodeId, index: u64, id: NodeId) {
+    x.detach(id)
+    let follower = x.child_at(parent, index)
+    x.link(parent, if follower is .Some(n) { n.at } else { NONE }, id)
+}
+
+pub fn Xml.insert_before(mut x: Xml, sibling: NodeId, id: NodeId) {
+    if x.parent(sibling) is .Some(parent) { x.link(parent, sibling.at, id) }
+}
+
+pub fn Xml.insert_after(mut x: Xml, sibling: NodeId, id: NodeId) {
+    if sibling == id { return }
+    let next = x.node(sibling).next
+    // When it is the next one already, it stays.
+    if next == id.at { return }
+    if x.parent(sibling) is .Some(parent) { x.link(parent, next, id) }
+}
+
+/// Puts `id` in the place of `old`, which is taken out.
+pub fn Xml.replace(mut x: Xml, old: NodeId, id: NodeId) {
+    if old == id { return }
+    x.insert_before(old, id)
+    x.detach(old)
+}
+
+/// Puts the children of an element in its place.
+pub fn Xml.unwrap(mut x: Xml, id: NodeId) {
+    if x.parent(id) is .None { return }
+    for child in x.children(id) { x.insert_before(id, child) }
+    x.detach(id)
+}
+
+/// Puts a new element around a node, in its place.
+pub fn Xml.wrap(mut x: Xml, id: NodeId, wrapper: NodeId) {
+    x.insert_before(id, wrapper)
+    x.append(wrapper, id)
+}
+
+/// Takes out everything in an element.
+pub fn Xml.clear(mut x: Xml, id: NodeId) { for child in x.children(id) { x.detach(child) } }
+
+/// Replaces everything inside an element with text.
+pub fn Xml.set_text(mut x: Xml, id: NodeId, text: str) {
+    if !x.is_element(id) { return }
+    if x.dialect == .Word && needs_space_mark(text) && !x.has_attr(id, "xml:space") { x.set_attr(id, "xml:space", "preserve") }
+    let written = escape(text, x.dialect)
+    let first = x.node(id).first
+    if first != NONE && x.node(id).last == first && x.nodes[first.to_u64()].kind == .Text && written != "" {
+        if x.raw_at(first) != written { x.set_raw(first, move written) }
+        return
+    }
+    x.clear(id)
+    if written == "" { return }
+    let node = x.new_node(.Text, 0, move written)
+    x.append(id, node)
+}
+
+/// Whether Word would drop some of the spaces in a text.
+fn needs_space_mark(text: str) -> bool { text != "" && (text.trim() != text || text.contains("  ")) }
+
+fn Xml.check_room(x: Xml, more: u64) fails { Error } {
+    if x.nodes.len() + more > MAX_XML_NODES { fail error("The XML has too many elements to edit.") }
+}
+
+/// A copy of one node, which stands nowhere.
+fn Xml.twin(mut x: Xml, id: u32) -> u32 {
+    let old = x.nodes[id.to_u64()]
+    let node = Node { kind: old.kind, name: old.name, from: old.from, to: old.to, end: old.end }
+    if old.to == NONE {
+        let text = x.texts[old.from.to_u64()].clone()
+        node.from = x.texts.len().to_u32()
+        x.texts.push(move text)
+    }
+    x.push_node(node)
+}
+
+/// A copy of an element and its attributes, without what is in it.
+pub fn Xml.clone_shallow(mut x: Xml, id: NodeId) -> NodeId {
+    x.start_change()
+    .{ at: x.twin(id.at) }
+}
+
+/// A copy of a node with everything in it.
+pub fn Xml.clone_subtree(mut x: Xml, id: NodeId) -> NodeId fails { Error } {
+    x.check_room(x.descendants(id).len())?
+    x.start_change()
+    let top = x.twin(id.at)
+    let at = id.at
+    let made = top
+    loop {
+        let first = x.nodes[at.to_u64()].first
+        if first != NONE {
+            at = first
+            let child = x.twin(at)
+            x.link_last(made, child)
+            made = child
+            continue
+        }
+        while at != id.at && x.nodes[at.to_u64()].next == NONE {
+            at = x.nodes[at.to_u64()].parent
+            made = x.nodes[made.to_u64()].parent
+        }
+        if at == id.at { break }
+        at = x.nodes[at.to_u64()].next
+        let child = x.twin(at)
+        x.link_last(x.nodes[made.to_u64()].parent, child)
+        made = child
+    }
+    .{ at: top }
+}
+
+/// Copies an element with everything in it from another tree. The copy stands nowhere yet, and declares the prefixes that
+/// mean something else in this file. Relationships are not looked at: see [[Package.import_part]].
+pub fn Xml.import(mut x: Xml, other: Xml, id: NodeId) -> NodeId fails { Error } {
+    let all = other.descendants(id)
+    x.check_room(all.len())?
+    x.start_change()
+    let names: Vec<u32> = Vec.filled(other.names.len(), NONE)
+    // The copy of each node, in the same order.
+    let made: Vec<u32> = Vec.with_capacity(all.len())
+    let open: Vec<(u32, u32)> = []
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for n in all {
+        let from = other.node(n)
+        let name: u32 = 0
+        if from.kind == .Element {
+            let place = from.name.to_u64()
+            if names[place] == NONE { names[place] = x.intern(other.names[place].full.clone(), other.names[place].tag.clone()) }
+            name = names[place]
+            other.note_prefixes(n, mut used)
+        }
+        let copy = x.new_node(from.kind, name, "${other.raw(n)}")
+        while !open.is_empty() && open[open.len() - 1].0 != from.parent { let _ = open.pop() ?? (0, 0) }
+        if !open.is_empty() { x.link_last(open[open.len() - 1].1, copy.at) }
+        if from.first != NONE { open.push((n.at, copy.at)) }
+        made.push(copy.at)
+    }
+    let copy = NodeId { at: made[0] }
+    if x.is_element(copy) { x.declare_used(copy, other, id, used) }
+    copy
+}
+
+/// Adds the prefixes that a tag uses, `""` for a name without one. `Requires` lists prefixes too.
+fn Xml.note_prefixes(x: Xml, id: NodeId, mut used: std.BTreeSet<str>) {
+    let tag = x.raw_at(id.at)
+    used.insert("${prefix_of(x.full_name(id))}")
+    let a = Attributes.new(tag)
+    while a.next() {
+        let key = tag[a.key.from..a.key.to]
+        if prefix_of(key) != "" { used.insert("${prefix_of(key)}") }
+        if key == "Requires" {
+            for prefix in unescape(tag[a.value.from..a.value.to]).split(" ") { if prefix != "" { used.insert(prefix.clone()) } }
+        }
+    }
+}
+
+fn Xml.declare_used(mut x: Xml, copy: NodeId, other: Xml, id: NodeId, used: std.BTreeSet<str>) {
+    for prefix in used.to_vec_cloned() {
+        if prefix == "xml" || prefix == "xmlns" { continue }
+        let name = if prefix == "" { "xmlns" } else { "xmlns:$prefix" }
+        let .Some(uri) = other.declared(id, name) else { continue }
+        if x.declared(x.root(), name) is .Some(own) { if own == uri { continue } }
+        if find_value(x.raw_at(copy.at), name, .Full).is_none() { x.write_attr(copy.at, name, uri, .None) }
+    }
+}
+
+/// The namespace that an attribute such as `xmlns:a` declares, here or further up.
+fn Xml.declared(x: Xml, id: NodeId, name: str) -> Option<str> {
+    let at = id.at
+    while at != NONE {
+        if find_value(x.raw_at(at), name, .Full) is .Some(value) { return .Some(unescape(x.raw_at(at)[value.from..value.to])) }
+        at = x.nodes[at.to_u64()].parent
+    }
+    .None
+}
+
+fn rank_of(order: [str], tag: str) -> u64 {
+    for i in 0..order.len { if order[i] == tag { return i } }
+    order.len
+}
+
+/// Puts a property into its container, over one with the same name. `order` lists the names in the order of the schema,
+/// which Word insists on for some. Names that aren't in it come last.
+pub fn Xml.put(mut x: Xml, parent: NodeId, id: NodeId, order: [str]) {
+    let tag = "${x.tag(id)}"
+    if x.child(parent, tag) is .Some(old) {
+        x.replace(old, id)
+        return
+    }
+    let own = rank_of(order, tag)
+    let at = x.first_element(parent)
+    while at is .Some(e) {
+        if rank_of(order, x.tag(e)) > own {
+            x.insert_before(e, id)
+            return
+        }
+        at = x.next_element(e)
+    }
+    x.append(parent, id)
+}
+
+/// Puts an element where `order` says it belongs among its siblings. Elements that aren't in the order stay in front of it.
+pub fn Xml.insert_ordered(mut x: Xml, parent: NodeId, id: NodeId, order: [str]) {
+    let own = rank_of(order, x.tag(id))
+    let at = x.first_element(parent)
+    while at is .Some(e) {
+        let rank = rank_of(order, x.tag(e))
+        if rank > own && rank < order.len {
+            x.insert_before(e, id)
+            return
+        }
+        at = x.next_element(e)
+    }
+    x.append(parent, id)
+}
+
+/// Puts an element after the last of the siblings that may come before it, or first of all.
+pub fn Xml.insert_after_tags(mut x: Xml, parent: NodeId, id: NodeId, before: [str]) {
+    let at = x.last_child(parent)
+    while at is .Some(n) {
+        if x.is_element(n) && rank_of(before, x.tag(n)) < before.len {
+            x.insert_after(n, id)
+            return
+        }
+        at = x.previous(n)
+    }
+    x.insert(parent, 0, id)
+}
+
+/// The child with this name, put in its place by [[Xml.insert_ordered]] when it is missing.
+pub fn Xml.ensure(mut x: Xml, parent: NodeId, name: str, order: [str]) -> NodeId {
+    if x.child(parent, x.tag_for(name)) is .Some(child) { return child }
+    let child = x.element_like(parent, name)
+    x.insert_ordered(parent, child, order)
+    child
+}
+
+/// The child with this name, put in its place by [[Xml.insert_after_tags]] when it is missing.
+pub fn Xml.ensure_after(mut x: Xml, parent: NodeId, name: str, before: [str]) -> NodeId {
+    if x.child(parent, x.tag_for(name)) is .Some(child) { return child }
+    let child = x.element_like(parent, name)
+    x.insert_after_tags(parent, child, before)
+    child
+}
+
+/// The child with this name, put in front of all others when it is missing.
+pub fn Xml.ensure_first(mut x: Xml, parent: NodeId, name: str) -> NodeId {
+    if x.child(parent, x.tag_for(name)) is .Some(child) { return child }
+    let child = x.element_like(parent, name)
+    x.insert(parent, 0, child)
+    child
+}
+
+/// The name as [[Xml.tag]] gives it for one that may have a prefix.
+fn Xml.tag_for(x: Xml, name: str) -> str { if x.dialect == .Word { "$name" } else { "${local_name(name)}" } }
+
+/// Takes out every child with one of these names.
+pub fn Xml.remove_all(mut x: Xml, parent: NodeId, tags: [str]) {
+    for child in x.elements(parent) { if rank_of(tags, x.tag(child)) < tags.len { x.detach(child) } }
+}

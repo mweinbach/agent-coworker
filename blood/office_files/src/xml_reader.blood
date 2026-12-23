@@ -1,0 +1,298 @@
+namespace office_files
+
+/// Elements inside of each other.
+pub const MAX_XML_DEPTH: u64 = 400
+
+/// What [[XmlReader.next]] came to.
+@derive(Copy, Eq, Show)
+pub enum XmlEvent {
+    /// `<a>`
+    Start,
+    /// `<a/>`
+    Empty,
+    /// `</a>`
+    End,
+    /// Text with its entities, up to the next `<`.
+    Text,
+    /// `<![CDATA[text]]>`
+    CData,
+    Comment,
+    /// `<?name text?>`, also at the start of the file.
+    Instruction,
+    /// The end of the text.
+    Done,
+}
+
+/// Reads XML one piece after the other, without a tree and without a copy of anything. It is meant for parts with millions
+/// of elements.
+///
+/// The text stays the property of the caller, and `from` and `to` are where the piece stands in it.
+pub struct XmlReader {
+    priv text: view str,
+    priv data: [u8],
+    pub from: u64,
+    pub to: u64,
+    /// The end of the name of a tag.
+    priv name_to: u64,
+    /// Where the names of the open elements stand.
+    priv open: Vec<Range>,
+    /// The text starts or ends in the middle of an element.
+    priv is_piece: bool,
+}
+
+pub fn XmlReader.new(text: str) -> XmlReader {
+    let start: u64 = if text.starts_with("\u{feff}") { 3 } else { 0 }
+    XmlReader { text, data: text, from: start, to: start, name_to: 0, open: [], is_piece: false }
+}
+
+/// Reads on from a place between two pieces, such as a row in the middle of a sheet. Ends of elements that started before it
+/// are fine.
+pub fn XmlReader.from_place(text: str, at: u64) -> XmlReader {
+    XmlReader { text, data: text, from: at, to: at, name_to: 0, open: [], is_piece: true }
+}
+
+fn damaged(at: u64, why: str) -> Error { error("The XML is damaged at byte $at: $why") }
+
+/// Goes to the next piece.
+pub fn XmlReader.next(mut r: XmlReader) -> XmlEvent fails { Error } {
+    let b: [u8] = r.data
+    let from = r.to
+    r.from = from
+    if from >= b.len {
+        if !r.is_piece && !r.open.is_empty() { fail error("The XML ends too early.") }
+        return .Done
+    }
+    if b[from] != '<' {
+        r.to = std.bytes.find_byte(b, from, b.len, '<')
+        check_entities(b, from, r.to)?
+        return .Text
+    }
+    if from + 1 >= b.len { fail damaged(from, "a tag has no end.") }
+    let kind = b[from + 1]
+    if kind == '/' { return r.end_tag()? }
+    if kind == '?' {
+        r.to = after(b, from, from + 2, b"?>")?
+        return .Instruction
+    }
+    if kind == '!' {
+        if starts_with(b[from..], b"<!--") {
+            r.to = after(b, from, from + 4, b"-->")?
+            return .Comment
+        }
+        if starts_with(b[from..], b"<![CDATA[") {
+            r.to = after(b, from, from + 9, b"]]>")?
+            return .CData
+        }
+        fail error("The XML has a document type, which is not allowed.")
+    }
+    r.start_tag()?
+}
+
+/// The place after `end`, which has to come.
+fn after(b: [u8], from: u64, at: u64, end: [u8]) -> u64 fails { Error } {
+    if at > b.len { fail damaged(from, "a tag has no end.") }
+    let found = std.bytes.find(b, at, b.len, end)
+    if found == b.len { fail damaged(from, "a tag has no end.") }
+    found + end.len
+}
+
+/// An `&` always starts an entity.
+fn check_entities(b: [u8], from: u64, to: u64) fails { Error } {
+    let at = std.bytes.find_byte(b, from, to, '&')
+    while at < to {
+        let end = std.bytes.find_byte(b, at, to, ';')
+        let next = std.bytes.find_byte(b, at + 1, to, '&')
+        if end == to || next < end { fail damaged(at, "an entity has no end.") }
+        at = next
+    }
+}
+
+@inline
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// The end of a name that starts at `at`.
+@inline
+fn name_end(b: [u8], at: u64) -> u64 {
+    let end = at
+    while end < b.len {
+        let c = b[end]
+        if is_blank(c) || c == '>' || c == '/' || c == '=' || c == '"' || c == '\'' || c == '<' { break }
+        end += 1
+    }
+    end
+}
+
+@inline
+fn after_blanks(b: [u8], at: u64) -> u64 {
+    let end = at
+    while end < b.len && is_blank(b[end]) { end += 1 }
+    end
+}
+
+fn XmlReader.end_tag(mut r: XmlReader) -> XmlEvent fails { Error } {
+    let b: [u8] = r.data
+    let name = Range { from: r.from + 2, to: name_end(b, r.from + 2) }
+    let end = after_blanks(b, name.to)
+    if end >= b.len || b[end] != '>' { fail damaged(r.from, "a tag has no end.") }
+    r.to = end + 1
+    r.name_to = name.to
+    if r.open.is_empty() {
+        if !r.is_piece { fail damaged(r.from, "a tag ends nothing.") }
+        return .End
+    }
+    let start = r.open[r.open.len() - 1]
+    if !std.bytes.eq(b[start.from..start.to], b[name.from..name.to]) {
+        fail damaged(r.from, "</${r.text[name.from..name.to]}> ends <${r.text[start.from..start.to]}>.")
+    }
+    r.open.truncate(r.open.len() - 1)
+    .End
+}
+
+fn XmlReader.start_tag(mut r: XmlReader) -> XmlEvent fails { Error } {
+    let b: [u8] = r.data
+    let from = r.from
+    r.name_to = name_end(b, from + 1)
+    if r.name_to == from + 1 { fail damaged(from, "a tag has no name.") }
+    let at = r.name_to
+    loop {
+        at = after_blanks(b, at)
+        if at >= b.len { fail damaged(from, "a tag has no end.") }
+        if b[at] == '>' {
+            r.to = at + 1
+            if r.open.len() >= MAX_XML_DEPTH { fail error("The XML is nested too deeply.") }
+            r.open.push(Range { from: from + 1, to: r.name_to })
+            return .Start
+        }
+        if b[at] == '/' {
+            if at + 1 >= b.len || b[at + 1] != '>' { fail damaged(at, "a tag has no end.") }
+            r.to = at + 2
+            return .Empty
+        }
+        let key_end = name_end(b, at)
+        if key_end == at { fail damaged(at, "an attribute has no name.") }
+        let quote = after_blanks(b, key_end)
+        if quote >= b.len || b[quote] != '=' { fail damaged(at, "an attribute has no value.") }
+        quote = after_blanks(b, quote + 1)
+        if quote >= b.len || (b[quote] != '"' && b[quote] != '\'') { fail damaged(at, "an attribute has no quotes.") }
+        at = std.bytes.find_byte(b, quote + 1, b.len, b[quote])
+        if at == b.len { fail damaged(quote, "an attribute has no end.") }
+        at += 1
+    }
+}
+
+/// The name of a tag with its prefix.
+pub fn XmlReader.name(r: XmlReader) -> view str {
+    let start = if r.data[r.from + 1] == '/' { r.from + 2 } else { r.from + 1 }
+    r.text[start..r.name_to]
+}
+
+/// The name of a tag without its prefix.
+pub fn XmlReader.local(r: XmlReader) -> view str {
+    let from = if r.data[r.from + 1] == '/' { r.from + 2 } else { r.from + 1 }
+    let at = std.bytes.find_byte(r.data, from, r.name_to, ':')
+    if at == r.name_to { r.text[from..r.name_to] } else { r.text[at + 1..r.name_to] }
+}
+
+/// Elements that are open: 1 after the first start.
+pub fn XmlReader.depth(r: XmlReader) -> u64 { r.open.len() }
+
+/// The piece as written.
+pub fn XmlReader.raw(r: XmlReader) -> view str { r.text[r.from..r.to] }
+
+/// Any part of the text.
+pub fn XmlReader.slice(r: XmlReader, from: u64, to: u64) -> view str { r.text[from..to] }
+
+/// What a piece of text or CDATA says.
+pub fn XmlReader.plain(r: XmlReader) -> str { plain_text(r.text[r.from..r.to]) }
+
+/// The attributes of a tag, one after the other. The tag is one that was read or written here, so it is well-formed.
+@derive(Copy)
+struct Attributes { tag: [u8], at: u64, key: Range = Range { from: 0, to: 0 }, value: Range = Range { from: 0, to: 0 } }
+
+fn Attributes.new(tag: [u8]) -> Attributes { Attributes { tag, at: name_end(tag, 1) } }
+
+fn Attributes.next(mut a: Attributes) -> bool {
+    let from = after_blanks(a.tag, a.at)
+    let end = name_end(a.tag, from)
+    if end == from { return false }
+    let quote = after_blanks(a.tag, after_blanks(a.tag, end) + 1)
+    if quote >= a.tag.len { return false }
+    let last = std.bytes.find_byte(a.tag, quote + 1, a.tag.len, a.tag[quote])
+    a.key = Range { from, to: end }
+    a.value = Range { from: quote + 1, to: last }
+    a.at = std.num.min(last + 1, a.tag.len)
+    true
+}
+
+/// Which attribute a name means.
+@derive(Copy, Eq)
+enum Match {
+    /// The one with exactly this name.
+    Full,
+    /// The one with this name after any prefix.
+    AnyPrefix,
+    /// The one with this name after a prefix that it must have.
+    Prefixed,
+}
+
+fn matches(tag: [u8], key: Range, name: [u8], how: Match) -> bool {
+    let size = key.to - key.from
+    if size < name.len || !std.bytes.eq(tag[key.to - name.len..key.to], name) { return false }
+    if size == name.len { return how != .Prefixed }
+    how != .Full && tag[key.to - name.len - 1] == ':' && !starts_with(tag[key.from..key.to], b"xmlns")
+}
+
+/// Where the value of an attribute stands in its tag.
+fn find_value(tag: [u8], name: [u8], how: Match) -> Option<Range> {
+    let a = Attributes.new(tag)
+    while a.next() { if matches(tag, a.key, name, how) { return .Some(a.value) } }
+    .None
+}
+
+/// The value of an attribute as written, by its full name.
+pub fn XmlReader.raw_attr(r: XmlReader, name: str) -> Option<view str> {
+    match find_value(r.data[r.from..r.to], name, .Full) {
+        .Some(at) => .Some(r.text[r.from + at.from..r.from + at.to])
+        .None => .None
+    }
+}
+
+/// An attribute by its full name.
+pub fn XmlReader.attr(r: XmlReader, name: str) -> Option<str> {
+    let at = find_value(r.data[r.from..r.to], name, .Full)?
+    .Some(unescape(r.text[r.from + at.from..r.from + at.to]))
+}
+
+/// The id of a relationship, whatever prefix its namespace has.
+pub fn XmlReader.rel_id(r: XmlReader, name: str) -> Option<str> {
+    let at = find_value(r.data[r.from..r.to], name, .Prefixed)?
+    .Some(unescape(r.text[r.from + at.from..r.from + at.to]))
+}
+
+/// After a start, goes to the end of that element. After anything else it stays.
+pub fn XmlReader.skip(mut r: XmlReader) fails { Error } {
+    if !r.is_at_start() { return }
+    let depth = r.open.len()
+    while r.open.len() >= depth { if r.next()? == .Done { return } }
+}
+
+fn XmlReader.is_at_start(r: XmlReader) -> bool {
+    let from = r.from
+    r.to > from + 2 && r.data[from] == '<' && r.data[r.to - 2] != '/' && r.data[from + 1] != '/' && r.data[from + 1] != '!'
+        && r.data[from + 1] != '?'
+}
+
+/// After a start, all text inside of that element. The reader is at its end then.
+pub fn XmlReader.inner_text(mut r: XmlReader) -> str fails { Error } {
+    if !r.is_at_start() { return "" }
+    let depth = r.open.len()
+    let out = std.bytes.Bytes.new()
+    while r.open.len() >= depth {
+        match r.next()? {
+            .Text | .CData => push_plain_text(mut out, r.data[r.from..r.to])
+            .Done => break
+            _ => {}
+        }
+    }
+    finished(move out)
+}

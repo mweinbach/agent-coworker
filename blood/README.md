@@ -76,6 +76,7 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `system_fonts/` | `system_fonts` | `crates/cowork-office/src/render/fonts.rs`, `fontdb` | Done (`caps: [.Fs]`). Lists the installed fonts and reads their files |
 | `drawing_raster/` | `drawing_raster` | `crates/cowork-office/src/render/`: `raster.rs`, `image.rs`, `pattern.rs`, `symbols.rs`, `bounds.rs`, `tiny-skia` | Done (`caps: []`). Draws a page as pixels, and reads, recolors and writes pictures |
 | `drawing_pdf/` | `drawing_pdf` | `crates/cowork-office/src/render/pdf.rs`, `krilla` | Done (`caps: []`). Writes pages as a PDF: text with only the glyphs that are used, pictures, gradients, shadows and links |
+| `office_files/` | `office_files` | `crates/cowork-office/src/`: `zip_guard.rs`, `progress.rs`, the `xml.rs` and `package.rs` of `docs/`, `sheets/` and `slides/`, `sheets/packed.rs`, `cfb` | Done (`caps: []`). Containers of Office files: ZIP with limits, parts and relations, an XML tree that keeps what it doesn't know, a streaming XML reader, and compound files (OLE2) |
 | `office_fixtures/` | `office_fixtures` | New | Reads the files that Rust wrote for the tests of the Office packages. Only tests use it |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |

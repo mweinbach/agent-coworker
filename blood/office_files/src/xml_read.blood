@@ -1,0 +1,355 @@
+namespace office_files
+
+/// An attribute of an element.
+@derive(Eq, Show)
+pub struct Attr {
+    /// As written in the file, with its prefix.
+    pub name: str,
+    pub value: str,
+}
+
+pub fn Attr.local(a: Attr) -> view str { local_name(a.name) }
+
+/// An attribute that names a relationship: where it is, its name as written, and the id.
+@derive(Eq, Show)
+pub struct RelationUse { pub node: NodeId, pub name: str, pub id: str }
+
+pub fn Xml.root(x: Xml) -> NodeId { NodeId { at: x.root } }
+
+pub fn Xml.dialect(x: Xml) -> Dialect { x.dialect }
+
+/// Whether the part uses the namespaces of the strict standard.
+pub fn Xml.is_strict(x: Xml) -> bool { x.is_strict }
+
+/// How many nodes the tree ever had. Ids are below it.
+pub fn Xml.node_count(x: Xml) -> u64 { x.nodes.len() }
+
+pub fn NodeId.index(id: NodeId) -> u64 { id.at.to_u64() }
+
+fn Xml.node(x: Xml, id: NodeId) -> Node { x.nodes[id.at.to_u64()] }
+
+fn some_node(at: u32) -> Option<NodeId> { if at == NONE { .None } else { .Some(NodeId { at }) } }
+
+pub fn Xml.is_element(x: Xml, id: NodeId) -> bool { x.node(id).kind == .Element }
+
+pub fn Xml.is_text(x: Xml, id: NodeId) -> bool { x.node(id).kind == .Text }
+
+/// The name of an element as [[Dialect]] says, or nothing for a text or comment.
+pub fn Xml.tag(x: Xml, id: NodeId) -> view str { x.names[x.node(id).name.to_u64()].tag }
+
+/// The name of an element as written, with its prefix.
+pub fn Xml.full_name(x: Xml, id: NodeId) -> view str { x.names[x.node(id).name.to_u64()].full }
+
+/// The name of an element without a prefix, in every dialect.
+pub fn Xml.local(x: Xml, id: NodeId) -> view str { local_name(x.names[x.node(id).name.to_u64()].full) }
+
+pub fn Xml.is(x: Xml, id: NodeId, tag: str) -> bool { x.names[x.node(id).name.to_u64()].tag == tag }
+
+/// The source text of one node: a start tag, or all of a text or comment.
+pub fn Xml.raw(x: Xml, id: NodeId) -> view str { x.raw_at(id.at) }
+
+pub fn Xml.parent(x: Xml, id: NodeId) -> Option<NodeId> { some_node(x.node(id).parent) }
+pub fn Xml.first_child(x: Xml, id: NodeId) -> Option<NodeId> { some_node(x.node(id).first) }
+pub fn Xml.last_child(x: Xml, id: NodeId) -> Option<NodeId> { some_node(x.node(id).last) }
+pub fn Xml.next(x: Xml, id: NodeId) -> Option<NodeId> { some_node(x.node(id).next) }
+pub fn Xml.previous(x: Xml, id: NodeId) -> Option<NodeId> { some_node(x.node(id).before) }
+
+/// The first element inside, for a loop without a list: `let at = x.first_element(id)`, then [[Xml.next_element]].
+pub fn Xml.first_element(x: Xml, id: NodeId) -> Option<NodeId> { x.element_from(x.node(id).first) }
+
+pub fn Xml.next_element(x: Xml, id: NodeId) -> Option<NodeId> { x.element_from(x.node(id).next) }
+
+fn Xml.element_from(x: Xml, start: u32) -> Option<NodeId> {
+    let at = start
+    while at != NONE && x.nodes[at.to_u64()].kind != .Element { at = x.nodes[at.to_u64()].next }
+    some_node(at)
+}
+
+/// Elements, texts and comments right inside of an element. A copy, so they can be moved meanwhile.
+pub fn Xml.children(x: Xml, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let at = x.node(id).first
+    while at != NONE {
+        out.push(NodeId { at })
+        at = x.nodes[at.to_u64()].next
+    }
+    out
+}
+
+/// The elements right inside of an element.
+pub fn Xml.elements(x: Xml, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let at = x.first_element(id)
+    while at is .Some(e) {
+        out.push(e)
+        at = x.next_element(e)
+    }
+    out
+}
+
+/// The elements with this name right inside of an element.
+pub fn Xml.all(x: Xml, id: NodeId, tag: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let at = x.first_element(id)
+    while at is .Some(e) {
+        if x.is(e, tag) { out.push(e) }
+        at = x.next_element(e)
+    }
+    out
+}
+
+pub fn Xml.has_children(x: Xml, id: NodeId) -> bool { x.node(id).first != NONE }
+
+pub fn Xml.child_count(x: Xml, id: NodeId) -> u64 {
+    let count: u64 = 0
+    let at = x.node(id).first
+    while at != NONE {
+        count += 1
+        at = x.nodes[at.to_u64()].next
+    }
+    count
+}
+
+/// The first element with this name right inside of an element.
+pub fn Xml.child(x: Xml, id: NodeId, tag: str) -> Option<NodeId> {
+    let at = x.first_element(id)
+    while at is .Some(e) {
+        if x.is(e, tag) { return at }
+        at = x.next_element(e)
+    }
+    .None
+}
+
+/// Follows one child for each name.
+pub fn Xml.path(x: Xml, id: NodeId, tags: [str]) -> Option<NodeId> {
+    let at = id
+    for i in 0..tags.len { at = x.child(at, tags[i])? }
+    .Some(at)
+}
+
+/// The `val` of a child, the way most settings are stored.
+pub fn Xml.val(x: Xml, id: NodeId, tag: str) -> Option<str> { x.attr(x.child(id, tag)?, "val") }
+
+/// The node after this one in the order of the file, inside of `top`.
+pub fn Xml.next_inside(x: Xml, top: NodeId, id: NodeId) -> Option<NodeId> {
+    let first = x.node(id).first
+    if first != NONE { return some_node(first) }
+    x.next_after(top, id)
+}
+
+/// The same, without what is inside of `id`.
+pub fn Xml.next_after(x: Xml, top: NodeId, id: NodeId) -> Option<NodeId> {
+    let at = id.at
+    while at != top.at && at != NONE {
+        let next = x.nodes[at.to_u64()].next
+        if next != NONE { return some_node(next) }
+        at = x.nodes[at.to_u64()].parent
+    }
+    .None
+}
+
+/// The node and everything in it, in the order of the file.
+pub fn Xml.descendants(x: Xml, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = [id]
+    let at = x.next_inside(id, id)
+    while at is .Some(n) {
+        out.push(n)
+        at = x.next_inside(id, n)
+    }
+    out
+}
+
+/// The first element with this name, starting with the node itself and going down.
+pub fn Xml.find(x: Xml, id: NodeId, tag: str) -> Option<NodeId> {
+    let at: Option<NodeId> = .Some(id)
+    while at is .Some(n) {
+        if x.is_element(n) && x.is(n, tag) { return at }
+        at = x.next_inside(id, n)
+    }
+    .None
+}
+
+/// All elements with this name, at any depth, starting with the node itself.
+pub fn Xml.find_all(x: Xml, id: NodeId, tag: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let at: Option<NodeId> = .Some(id)
+    while at is .Some(n) {
+        if x.is_element(n) && x.is(n, tag) { out.push(n) }
+        at = x.next_inside(id, n)
+    }
+    out
+}
+
+/// The elements around a node, the closest first.
+pub fn Xml.ancestors(x: Xml, id: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let at = x.node(id).parent
+    while at != NONE {
+        out.push(NodeId { at })
+        at = x.nodes[at.to_u64()].parent
+    }
+    out
+}
+
+/// The closest element around a node with this name.
+pub fn Xml.ancestor(x: Xml, id: NodeId, tag: str) -> Option<NodeId> {
+    let at = x.parent(id)
+    while at is .Some(n) {
+        if x.is(n, tag) { return at }
+        at = x.parent(n)
+    }
+    .None
+}
+
+/// Whether `id` is `top` or somewhere in it.
+pub fn Xml.is_inside(x: Xml, top: NodeId, id: NodeId) -> bool {
+    let at = id.at
+    while at != NONE {
+        if at == top.at { return true }
+        at = x.nodes[at.to_u64()].parent
+    }
+    false
+}
+
+/// Whether a node is part of the document, and not taken out or not inserted yet.
+pub fn Xml.is_attached(x: Xml, id: NodeId) -> bool { x.is_inside(x.root(), id) }
+
+/// The place among all children of the parent.
+pub fn Xml.index_in_parent(x: Xml, id: NodeId) -> u64 {
+    let count: u64 = 0
+    let at = x.node(id).before
+    while at != NONE {
+        count += 1
+        at = x.nodes[at.to_u64()].before
+    }
+    count
+}
+
+/// The child at a place, counting texts and comments too.
+pub fn Xml.child_at(x: Xml, id: NodeId, index: u64) -> Option<NodeId> {
+    let at = x.node(id).first
+    let left = index
+    while at != NONE && left > 0 {
+        left -= 1
+        at = x.nodes[at.to_u64()].next
+    }
+    some_node(at)
+}
+
+/// Text right inside of an element.
+pub fn Xml.text(x: Xml, id: NodeId) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = x.node(id).first
+    while at != NONE {
+        if x.nodes[at.to_u64()].kind == .Text { push_plain_text(mut out, x.raw_at(at)) }
+        at = x.nodes[at.to_u64()].next
+    }
+    finished(move out)
+}
+
+/// All text inside of an element and the elements in it.
+pub fn Xml.all_text(x: Xml, id: NodeId) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: Option<NodeId> = .Some(id)
+    while at is .Some(n) {
+        if x.is_text(n) { push_plain_text(mut out, x.raw_at(n.at)) }
+        at = x.next_inside(id, n)
+    }
+    finished(move out)
+}
+
+/// What a text node says.
+pub fn Xml.plain(x: Xml, id: NodeId) -> str { if x.is_text(id) { plain_text(x.raw_at(id.at)) } else { "" } }
+
+/// The value of an attribute, by its name.
+///
+/// In [[Dialect.Word]], a name without a prefix fits an attribute with any, and a prefix is the usual one whatever the file
+/// calls it. In the others, the name is the full one, so `id` is not `r:id`: see [[Xml.rel_id]].
+pub fn Xml.attr(x: Xml, id: NodeId, name: str) -> Option<str> {
+    let at = x.find_attr(id, name)?
+    .Some(unescape(x.raw_at(id.at)[at.from..at.to]))
+}
+
+/// Whether an attribute is there with this value.
+pub fn Xml.attr_is(x: Xml, id: NodeId, name: str, value: str) -> bool {
+    match x.attr(id, name) { .Some(found) => found == value, .None => false }
+}
+
+pub fn Xml.has_attr(x: Xml, id: NodeId, name: str) -> bool { x.find_attr(id, name).is_some() }
+
+fn Xml.find_attr(x: Xml, id: NodeId, name: str) -> Option<Range> {
+    if !x.is_element(id) { return .None }
+    let tag: [u8] = x.raw_at(id.at)
+    if x.dialect != .Word { return find_value(tag, name, .Full) }
+    let prefix = prefix_of(name)
+    if prefix == "" { return find_value(tag, name, .AnyPrefix) }
+    let space = space_of_short(prefix)
+    if space != NO_SPACE && x.prefixes[space] != "" && x.prefixes[space] != prefix {
+        let own = "${x.prefixes[space]}:${local_name(name)}"
+        let found = find_value(tag, own, .Full)
+        if found.is_some() { return found }
+    }
+    find_value(tag, name, .Full)
+}
+
+/// An attribute with this name after any prefix, such as the `id` in `r:id`.
+pub fn Xml.rel_id(x: Xml, id: NodeId, name: str) -> Option<str> {
+    if !x.is_element(id) { return .None }
+    let at = find_value(x.raw_at(id.at), name, .Prefixed)?
+    .Some(unescape(x.raw_at(id.at)[at.from..at.to]))
+}
+
+/// An attribute that is a number, and not infinite.
+pub fn Xml.number(x: Xml, id: NodeId, name: str) -> Option<f64> { number_of(x.attr(id, name)?) }
+
+/// An attribute that is a whole number from 0.
+pub fn Xml.whole(x: Xml, id: NodeId, name: str) -> Option<u64> {
+    let value = x.attr(id, name)?
+    try { .Some(std.num.parse_u64(value.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// An attribute that is true or false. None when it is missing, or says something else.
+pub fn Xml.flag(x: Xml, id: NodeId, name: str) -> Option<bool> { flag_of(x.attr(id, name)?) }
+
+/// What `1`, `true`, `on` and `0`, `false`, `off` mean.
+pub fn flag_of(text: str) -> Option<bool> {
+    match text.trim() {
+        "1" | "true" | "on" => .Some(true)
+        "0" | "false" | "off" => .Some(false)
+        _ => .None
+    }
+}
+
+/// The attributes in the order of the file, with the namespaces that the tag declares.
+pub fn Xml.attrs(x: Xml, id: NodeId) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    if !x.is_element(id) { return out }
+    let tag = x.raw_at(id.at)
+    let a = Attributes.new(tag)
+    while a.next() {
+        let value = unescape(tag[a.value.from..a.value.to])
+        out.push(Attr { name: "${tag[a.key.from..a.key.to]}", value })
+    }
+    out
+}
+
+/// The attributes in an element, and in what is inside of it, that name a relationship.
+pub fn Xml.relation_uses(x: Xml, id: NodeId) -> Vec<RelationUse> {
+    let own: view str = if x.prefixes[1] == "" { "r" } else { x.prefixes[1] }
+    let out: Vec<RelationUse> = []
+    let at: Option<NodeId> = .Some(id)
+    while at is .Some(n) {
+        if x.is_element(n) {
+            let tag = x.raw_at(n.at)
+            let a = Attributes.new(tag)
+            while a.next() {
+                let name = tag[a.key.from..a.key.to]
+                let prefix = prefix_of(name)
+                if prefix != own && prefix != "r" { continue }
+                out.push(RelationUse { node: n, name: "$name", id: unescape(tag[a.value.from..a.value.to]) })
+            }
+        }
+        at = x.next_inside(id, n)
+    }
+    out
+}

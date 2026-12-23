@@ -1,0 +1,83 @@
+namespace office_files
+
+/// The pieces of some XML, or why it can't be read.
+priv fn pieces(text: str) -> str {
+    let r = XmlReader.new(text)
+    let out = ""
+    try {
+        loop {
+            let event = r.next()?
+            if event == .Done { break }
+            out.push("${"$event".replace("XmlEvent.", "")} ${r.raw()}|")
+        }
+    } catch { Error { message } => out.push("! $message") }
+    out
+}
+
+test "pieces in order" {
+    assert pieces("\u{feff}<?xml version='1.0'?>\n<a:b x = '>' y=\"/>\" ><!-- < -->t &amp; u<c/><![CDATA[<x>]]></a:b >\n")
+        == "Instruction <?xml version='1.0'?>|Text \n|Start <a:b x = '>' y=\"/>\" >|Comment <!-- < -->|Text t &amp; u|Empty <c/>|CData <![CDATA[<x>]]>|End </a:b >|Text \n|"
+}
+
+test "damaged xml is an error" {
+    for text in [
+        "<a><b></a></b>", "<a", "<a ", "<", "</a>", "<a></a", "<a b></a>", "<a b=c></a>", "<a b='c></a>", "<a =''/>", "< a/>",
+        "<a>&amp</a>", "<a>& b;c&d</a>", "<a><!-- </a>", "<a><![CDATA[</a>", "<?xml ", "<a>", "<!DOCTYPE a><a/>", "<a/ >", "<a/", "<!-->",
+    ] {
+        assert pieces(text).contains("! ")
+    }
+    assert pieces(std.text.join(Vec.filled(500, "<a>"), "")).ends_with("! The XML is nested too deeply.")
+}
+
+test "attributes of a tag" {
+    let text = "<c r=\"A1\" xmlns:id='n' r:id='rId&#x31;' s = '2' t='&lt;&bad;'/>"
+    let r = XmlReader.new(text)
+    assert r.next()? == .Empty
+    assert r.name() == "c"
+    assert r.attr("r") == .Some("A1")
+    assert r.attr("id") == .None
+    assert r.attr("r:id") == .Some("rId1")
+    assert r.rel_id("id") == .Some("rId1")
+    assert r.rel_id("s") == .None
+    let raw = r.raw_attr("s") ?? ""
+    assert raw == "2"
+    assert r.attr("t") == .Some("<&bad;")
+    assert r.attr("x") == .None
+}
+
+test "a sheet is read without a tree" {
+    let text = "<x:row r='1'><x:c><x:is><x:t>a&amp;</x:t><x:t>b</x:t></x:is></x:c><x:c/></x:row><x:row r='2'><x:c><x:v>1</x:v></x:c></x:row></x:sheetData>"
+    let r = XmlReader.from_place(text, 0)
+    assert r.next()? == .Start
+    assert r.local() == "row" && r.name() == "x:row"
+    r.skip()?
+    assert r.next()? == .Start
+    assert r.attr("r") == .Some("2")
+    assert r.next()? == .Start
+    assert r.inner_text()? == "1"
+    assert r.next()? == .End
+    assert r.next()? == .End
+    assert r.local() == "sheetData"
+    assert r.next()? == .Done
+    let r = XmlReader.from_place(text, 0)
+    let _ = r.next()?
+    assert r.inner_text()? == "a&b"
+    let r = XmlReader.new("<a/>")
+    let _ = r.next()?
+    r.skip()?
+    assert r.inner_text()? == ""
+    assert r.next()? == .Done
+}
+
+test "cut and changed xml never traps" {
+    let text = "<?xml version='1.0'?><a:b x='1' y=\"&quot;\"><!-- c -->t &amp; u<c/><![CDATA[x]]></a:b>"
+    for size in 0..text.len() { let _ = pieces("${text[..size]}") }
+    let bytes = std.bytes.of_str(text)
+    for at in 0..bytes.len() {
+        for c in b"<>/&'\"=! ?" {
+            let changed = bytes.clone()
+            changed[at] = c
+            let _ = pieces(std.text.from_utf8(changed)?)
+        }
+    }
+}

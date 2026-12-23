@@ -1,4 +1,37 @@
 namespace windows_check
 
 /// The biggest entry points of `office_files`, so that they are compiled.
-fn check_office_files() {}
+fn check_office_files() {
+    check_office_package() catch { office_files.Error { .. } => return }
+    check_compound_file() catch { office_files.Error { .. } => return }
+}
+
+priv fn check_office_package() fails { office_files.Error } {
+    let bytes = office_files.build_package([("word/document.xml", "<a><b/></a>")])?
+    let archive = office_files.Archive.open(bytes.clone(), .Office)?
+    let _ = archive.read_media("word/media/") { _ => true }?
+    let p = office_files.Package.open(move bytes, .Word)?
+    let before = p.version()
+    let tree = p.open_xml("word/document.xml")?
+    let root = p.trees[tree].root()
+    let added = p.trees[tree].fragment("<c/>")?
+    p.trees[tree].put(root, added, ["b", "c"])
+    let _ = p.relate("word/document.xml", "hyperlink", .Address("https://example.com"))?
+    let _ = p.add_image("word/media", b"GIF89a")?
+    let other = p.excerpt() { _ => true }?
+    let _ = p.import_part(other, "word/document.xml")?
+    let _ = p.changed_parts(before)
+    let _ = p.save()?
+    let _ = p.restore(before)
+    let text = p.text("word/document.xml")?
+    let r = office_files.XmlReader.new(text)
+    r.skip()?
+}
+
+priv fn check_compound_file() fails { office_files.Error } {
+    let f = office_files.CompoundFile.new(.Small)
+    f.put("a/b", b"text")?
+    let g = office_files.CompoundFile.open(f.write()?)?
+    let _ = g.walk("")
+    let _ = g.read("a/b")?
+}

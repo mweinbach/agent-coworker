@@ -1,0 +1,72 @@
+namespace office_files
+
+/// The type of a part: its own, or that of its extension. None when the file doesn't say, or has no list of types.
+pub fn Package.type_of(p: Package, name: str) -> Option<str> fails { Error } {
+    if !p.has(CONTENT_TYPES) { return .None }
+    let text = p.text(CONTENT_TYPES)?
+    let r = XmlReader.new(text)
+    let by_extension: Option<str> = .None
+    let path = "/$name"
+    let extension = extension_of(name)
+    loop {
+        let event = r.next() catch { Error { message } => fail error("$CONTENT_TYPES: $message") }
+        if event == .Done { return by_extension }
+        if event != .Start && event != .Empty { continue }
+        if r.local() == "Override" {
+            if is_same_name(r.attr("PartName") ?? "", path) { return r.attr("ContentType") }
+        } else if r.local() == "Default" && by_extension.is_none() && is_same_name(r.attr("Extension") ?? "", extension) {
+            by_extension = r.attr("ContentType")
+        }
+    }
+}
+
+fn is_same_name(a: str, b: str) -> bool { a.len() == b.len() && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// The tree of the list of types. Files that were made by hand sometimes come without one, and then there is nothing to
+/// keep up to date.
+fn Package.open_types(mut p: Package) -> Option<u64> fails { Error } {
+    if p.has(CONTENT_TYPES) { .Some(p.open_xml(CONTENT_TYPES)?) } else { .None }
+}
+
+/// The entries of a part's own type.
+fn Package.own_types(p: Package, types: u64, name: str) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    let path = "/$name"
+    for node in p.trees[types].elements(p.trees[types].root()) {
+        if p.trees[types].attr(node, "PartName") is .Some(part) { if is_same_name(part, path) { out.push(node) } }
+    }
+    out
+}
+
+/// Gives a part a type. A part gets an entry of its own only when its extension doesn't say the same.
+pub fn Package.set_type(mut p: Package, name: str, mime_type: str) fails { Error } {
+    if (p.type_of(name)? ?? "") == mime_type { return }
+    let .Some(types) = p.open_types()? else { return }
+    let own = p.own_types(types, name)
+    for node in own { p.trees[types].set_attr(node, "ContentType", mime_type) }
+    if !own.is_empty() { return }
+    let root = p.trees[types].root()
+    let node = p.trees[types].element_like(root, "Override")
+    p.trees[types].set_attr(node, "PartName", "/$name")
+    p.trees[types].set_attr(node, "ContentType", mime_type)
+    p.trees[types].append(root, node)
+}
+
+/// Takes out a part's own type.
+pub fn Package.remove_type(mut p: Package, name: str) fails { Error } {
+    let .Some(types) = p.open_types()? else { return }
+    for node in p.own_types(types, name) { p.trees[types].detach(node) }
+}
+
+/// Gives an extension a type, unless it has one.
+pub fn Package.set_default_type(mut p: Package, extension: str, mime_type: str) fails { Error } {
+    let .Some(types) = p.open_types()? else { return }
+    let root = p.trees[types].root()
+    for node in p.trees[types].elements(root) {
+        if is_same_name(p.trees[types].attr(node, "Extension") ?? "", extension) { return }
+    }
+    let node = p.trees[types].element_like(root, "Default")
+    p.trees[types].set_attr(node, "Extension", extension)
+    p.trees[types].set_attr(node, "ContentType", mime_type)
+    p.trees[types].insert_after_tags(root, node, ["Default"])
+}

@@ -1,0 +1,217 @@
+/// The saved sign-ins and API keys, in `connections.json`.
+///
+/// None of these types can be shown or printed, so a key can't end up in a log.
+namespace config
+
+/// The largest store or cache file we read.
+const MAX_STORE_BYTES: u64 = 16_777_216
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "snake")
+pub enum ConnectionMode { ApiKey, Oauth, OauthPending, Credentials }
+
+@derive(Eq, wire.Json)
+@wire.Json(open)
+pub struct StoredConnection {
+    pub service: protocol.ProviderId,
+    pub mode: ConnectionMode,
+    @wire.Json(optional) pub method_id: Option<str> = .None,
+    @wire.Json(optional) pub api_key: Option<str> = .None,
+    /// What the user typed into the fields of a method that has several, secrets included.
+    @wire.Json(optional) pub values: Option<Map<str, str>> = .None,
+    pub updated_at: str,
+}
+
+/// Keys for the web search services.
+@derive(Eq, wire.Json)
+pub struct ToolApiKeys {
+    @wire.Json(optional) pub exa: Option<str> = .None,
+    @wire.Json(optional) pub parallel: Option<str> = .None,
+    @wire.Json(optional) pub perplexity: Option<str> = .None,
+}
+
+@derive(Eq, wire.Json)
+pub struct ConnectionStore {
+    @wire.Json(always_json: "1") priv version: () = (),
+    pub updated_at: str,
+    /// By provider id.
+    pub services: Map<str, StoredConnection> = Map.new(),
+    @wire.Json(optional) pub tool_api_keys: Option<ToolApiKeys> = .None,
+}
+
+pub fn ConnectionStore.empty() -> ConnectionStore needs { std.sys.Clock } {
+    ConnectionStore { updated_at: now_iso() }
+}
+
+/// The saved API key of a provider that is signed in with one.
+pub fn ConnectionStore.api_key(s: ConnectionStore, p: protocol.ProviderId) -> Option<str> {
+    let .Some(c) = s.services.get_view(p.text()) else { return .None }
+    if c.mode != .ApiKey { return .None }
+    let .Some(key) = c.api_key else { return .None }
+    non_empty(key)
+}
+
+/// Reads the text of `connections.json`. Providers we don't know are skipped. Anything else that's
+/// wrong fails the whole store.
+pub fn parse_connections(text: str, path: str) -> ConnectionStore fails { Error } {
+    let root = object_of(parse_store_json(text, path)?) ?? { fail bad_connections("root must be object") }
+    for key in root.keys_view() {
+        if !one_of(key, ["version", "updatedAt", "services", "toolApiKeys"]) {
+            fail bad_connections("unrecognized key ${key}")
+        }
+    }
+    if !is_version_1(root) { fail bad_connections("version must be 1") }
+    let updated_at = time_at(root, "updatedAt") ?? { fail bad_connections("invalid updatedAt") }
+    let saved = section(root, "services") ?? { fail bad_connections("services must be object") }
+    let services: Map<str, StoredConnection> = Map.new()
+    for (key, value) in saved.entries() {
+        if protocol.ProviderId.parse(key) is .Some(p) { services.insert(p.text(), parse_connection(key, p, value)?) }
+    }
+    ConnectionStore { updated_at, services, tool_api_keys: parse_tool_keys(root)? }
+}
+
+priv fn parse_connection(key: str, p: protocol.ProviderId, v: std.json.Value) -> StoredConnection fails { Error } {
+    let c = object_of(v) ?? { fail invalid("Invalid connection entry for ${key}") }
+    if protocol.ProviderId.parse(text_at(c, "service") ?? "") != .Some(p) {
+        fail invalid("Connection service mismatch for key ${key}")
+    }
+    // Old files may have spaces around the id.
+    c.insert("service", text_value(p.text()))
+    let out = try { wire.decode<StoredConnection>(without_nulls(c))? } catch {
+        e => fail invalid("Invalid connection entry for ${key}: ${e.message()}"),
+    }
+    if !is_rfc3339(out.updated_at) { fail invalid("Invalid updatedAt for ${key}") }
+    out
+}
+
+priv fn parse_tool_keys(root: Map<str, std.json.Value>) -> Option<ToolApiKeys> fails { Error } {
+    let .Some(v) = root.get_view("toolApiKeys") else { return .None }
+    if v.is_null() { return .None }
+    let plain = if object_of(v) is .Some(m) { without_nulls(m) } else { v.to_owned() }
+    try { .Some(wire.decode<ToolApiKeys>(plain)?) } catch {
+        e => fail invalid("Invalid toolApiKeys: ${e.message()}"),
+    }
+}
+
+priv fn bad_connections(what: str) -> Error { invalid("Invalid connection store schema: ${what}") }
+
+/// Reads `connections.json` to look something up. A missing or broken store is empty, and nothing is
+/// created. A file that can't be read at all still fails.
+pub fn read_connections(paths: CoworkPaths) -> ConnectionStore needs {
+    std.sys.Clock, std.sys.Fs
+} fails { std.sys.IoError } {
+    let .Some(text) = read_store_text(paths.connections_file)? else { return ConnectionStore.empty() }
+    parse_connections(text, paths.connections_file) ?? ConnectionStore.empty()
+}
+
+/// Reads `connections.json` to change it. A broken store fails here, because writing an empty one back
+/// would lose every key it still holds.
+priv fn connections_to_change(paths: CoworkPaths) -> ConnectionStore needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    let path = paths.connections_file.clone()
+    let .Some(text) = read_store_text(path)? else { return ConnectionStore.empty() }
+    try { parse_connections(text, path)? } catch {
+        e => fail invalid("Refusing to update unreadable connection store at ${path}: ${e.message()}"),
+    }
+}
+
+/// Changes `connections.json` while holding its lock.
+priv fn change_connections(
+    paths: CoworkPaths,
+    change: (mut ConnectionStore) -> (),
+) -> ConnectionStore needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let lock = lock_store(paths, paths.connections_file)?
+    defer FileLock.release(move lock)
+    let store = connections_to_change(paths)?
+    store.updated_at = now_iso()
+    change(mut store)
+    write_store(paths, paths.connections_file, wire.encode<ConnectionStore>(store))?
+    store
+}
+
+/// Saves a connection in place of the provider's old one.
+pub fn save_connection(paths: CoworkPaths, connection: StoredConnection) -> ConnectionStore needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    let id = connection.service.text()
+    // The store would be unreadable with it.
+    if !is_rfc3339(connection.updated_at) { fail invalid("Invalid updatedAt for ${id}") }
+    change_connections(paths) { mut s =>
+        s.updated_at = connection.updated_at.clone()
+        s.services.insert(id.clone(), connection.clone())
+    }?
+}
+
+pub fn remove_connection(paths: CoworkPaths, p: protocol.ProviderId) -> ConnectionStore needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    change_connections(paths) { mut s => let _ = s.services.shift_remove(p.text()) }?
+}
+
+/// Saves the keys that are set in `keys` and keeps the others as they were.
+pub fn save_tool_api_keys(paths: CoworkPaths, keys: ToolApiKeys) -> ConnectionStore needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    change_connections(paths) { mut s =>
+        let old = s.tool_api_keys.clone() ?? ToolApiKeys {}
+        s.tool_api_keys = .Some(ToolApiKeys {
+            exa: newer(keys.exa, old.exa),
+            parallel: newer(keys.parallel, old.parallel),
+            perplexity: newer(keys.perplexity, old.perplexity),
+        })
+    }?
+}
+
+priv fn newer(new: Option<str>, old: Option<str>) -> Option<str> {
+    if new is .None { old.clone() } else { new.clone() }
+}
+
+// What the JSON stores share.
+
+/// The text of a store, or none if there is no file.
+fn read_store_text(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(read_text_bounded(path, MAX_STORE_BYTES)?) } catch {
+        e => if e.kind is .NotFound { .None } else { fail e },
+    }
+}
+
+/// Writes `json`, indented, to a store only its owner can read. Creates the Cowork folders if needed.
+fn write_store(paths: CoworkPaths, path: str, json: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    paths.create()?
+    write_text_atomic(path, pretty_text(json)?, .Some(PRIVATE_FILE_MODE))?
+}
+
+fn pretty_text(json: str) -> str fails { Error } {
+    try { std.json.format_pretty(json)? } catch { e => fail invalid(e.format()) }
+}
+
+fn lock_store(paths: CoworkPaths, path: str) -> FileLock needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    FileLock.acquire(path, file_lock_root(paths.root), FileLockOptions {})?
+}
+
+fn parse_store_json(text: str, path: str) -> std.json.Value fails { Error } {
+    try { std.json.Value.parse(text)? } catch {
+        e => fail Error.InvalidJson { path: path.clone(), message: e.format() },
+    }
+}
+
+fn is_version_1(root: Map<str, std.json.Value>) -> bool {
+    let .Some(v) = root.get_view("version") else { return false }
+    v.as_u64() == .Some(1)
+}
+
+/// The date and time at `key`, as written.
+fn time_at(m: Map<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(raw) = text_at(m, key) else { return .None }
+    if is_rfc3339(raw) { .Some(raw) } else { .None }
+}
+
+/// The object without its null members. Rust reads null like a missing key, and `wire` refuses it.
+fn without_nulls(m: Map<str, std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    m.for_each { key, value => if !value.is_null() { o.push(key, value) } }
+    o.finish()
+}

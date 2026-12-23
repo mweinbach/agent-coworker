@@ -10,12 +10,6 @@ test "a new database gets every live version once" {
     }
 }
 
-test "timestamps have exactly three decimals" {
-    assert iso_millis(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
-    assert iso_millis(std.time.Timestamp { ns: 1_005_999_999 }) == "1970-01-01T00:00:01.005Z"
-    assert iso_millis(std.time.Timestamp { ns: -1 }) == "1969-12-31T23:59:59.999Z"
-}
-
 test "a version 1 database is upgraded with its rows and forgets unfinished retired versions" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?

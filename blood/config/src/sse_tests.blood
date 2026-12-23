@@ -1,0 +1,65 @@
+namespace config
+
+priv fn events(chunks: Vec<str>) -> Vec<SseEvent> {
+    let p = SseParser.new()
+    let out: Vec<SseEvent> = []
+    for c in chunks {
+        for e in move p.push(c) { out.push(e) }
+    }
+    out
+}
+
+priv fn data_of(chunks: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for e in events(chunks) { out.push(e.data.clone()) }
+    std.text.join(out, "|")
+}
+
+test "events survive any split of the stream" {
+    let got = events([
+        "data: Hel", "", "lo\n", "data: world\n\n", "event: custom\ndata: one\ndata: two\n\n", "data: unterminated\n",
+    ])
+    assert got == [SseEvent { data: "Hello\nworld" }, SseEvent { event: "custom", data: "one\ntwo" }]
+}
+
+test "every line ending works, also split across chunks" {
+    assert data_of([
+        "data: lf\n\n", "data: crlf\r\n\r\n", "data: split\r", "\ndata: line2\r", "\n\r", "\n", "data: cr\r\r",
+        "data: mixed\r\n\n",
+    ]) == "lf|crlf|split\nline2|cr|mixed"
+    assert data_of(["data: a\rdata: b", "\n\n"]) == "a\nb"
+    assert data_of(["data: a\r\rdata: b", "\n\n"]) == "a|b"
+    assert data_of(["data: a\rdata: b", "\ndata: c\n\n"]) == "a\nb\nc"
+    assert data_of(["data: a\r", "", "\n\n"]) == "a"
+    assert data_of(["data: a\r", "\n", "\n"]) == "a"
+    assert data_of(["data: a\r\n", "\n"]) == "a"
+}
+
+test "one byte order mark at the start is dropped" {
+    assert data_of(["\u{feff}data: ok\n\n"]) == "ok"
+    assert data_of(["", "\u{feff}", "data: split\n\n"]) == "split"
+    assert data_of(["\u{feff}\u{feff}data: ignored\n\ndata: after\n\n"]) == "after"
+    assert events(["\u{feff}"]).is_empty()
+}
+
+test "comments, bare fields and one leading space" {
+    assert data_of([
+        ": comment line\n\n", "data:no-space\n\n", "data: one-space\n\n", "data:  two-spaces\n\n", "data\n\n",
+        "data\ndata\n\n", "event: stale\n\ndata: reset\n\n", "unknown: ignored\ndata: kept\n\n",
+    ]) == "no-space|one-space| two-spaces||\n|reset|kept"
+    assert events(["event: stale\n\ndata: reset\n\n"])[0].event == "message"
+}
+
+test "the id stays until replaced and retry takes only digits" {
+    let got = events([
+        "id: 1\nretry: 2500\ndata: first\n\n", "id: bad\0id\nretry: +100\ndata: second\n\n",
+        "retry: 12ms\nretry: \ndata: third\n\n", "id\ndata: fourth\n\n", "id: 9\n\ndata: fifth\n\n",
+    ])
+    assert got == [
+        SseEvent { data: "first", id: "1", retry_ms: .Some(2500) },
+        SseEvent { data: "second", id: "1" },
+        SseEvent { data: "third", id: "1" },
+        SseEvent { data: "fourth" },
+        SseEvent { data: "fifth", id: "9" },
+    ]
+}

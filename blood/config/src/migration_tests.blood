@@ -1,0 +1,389 @@
+namespace config
+
+/// Puts `.agent` on a disk of its own: nothing in it can be renamed to somewhere else.
+priv layer MigrationOtherDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from.contains("/.agent/") { fail std.sys.io_of(std.os.EXDEV, from) }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+/// A disk that can't hold links.
+priv layer MigrationNoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, link) }
+    ..
+}
+
+/// A disk where the memory database is in use and can't be moved or copied.
+priv layer MigrationBusyDatabase: std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if from.ends_with(".agent/memory.sqlite") { fail std.sys.io(.Denied, from) }
+        std.sys.Fs.rename(from, to)?
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        if from.ends_with(".agent/memory.sqlite") { fail std.sys.io(.Denied, from) }
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    ..
+}
+
+fn mig_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text_atomic(path, text, .None)?
+}
+
+fn mig_link(target: str, link: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(link)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.Fs.symlink(target, link)?
+}
+
+fn mig_is_link_to(link: str, target: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    is_link(link) && std.sys.Fs.read_link(link)? == target
+}
+
+/// Why `server` is refused, or nothing.
+fn mig_complaint(server: str) -> str fails { std.json.Bad } {
+    let v = std.json.Value.parse(server)?
+    try {
+        check_mcp_server(v, 0)?
+        ""
+    } catch { Refused { why } => why.clone() }
+}
+
+fn mig_read_complaint(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = read_object(path)?
+        ""
+    } catch { Refused { why } => why.clone() }
+}
+
+test "old folders move once, and what .cowork has wins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let (ws, home) = ("${root}/ws", "${root}/home")
+        mig_put("${ws}/.agent/config.json", r#"{"provider":"openai","n":1.50,"modelSettings":{"maxRetries":2,"existing":"legacy"}}"#)?
+        mig_put("${ws}/.cowork/config.json", r#"{"model":"gpt-5.4","modelSettings":{"existing":"canonical"}}"#)?
+        mig_put("${ws}/.agent/mcp-servers.json", r#"{"servers":[
+            {"name":"zeta","transport":{"type":"stdio","command":"zeta-cmd"},"extra":[1]},
+            {"name":"existing","transport":{"type":"stdio","command":"legacy-cmd"}},
+            {"name":"zeta","transport":{"type":"stdio","command":"again"}}]}"#)?
+        mig_put("${ws}/.cowork/mcp-servers.json", r#"{"servers":[{"name":"existing","transport":{"type":"stdio","command":"canonical-cmd"}}]}"#)?
+        mig_put("${ws}/.agent/skills/legacy-skill/SKILL.md", "# Legacy Skill\n")?
+        mig_put("${ws}/.agent/skills/both/SKILL.md", "old")?
+        mig_put("${ws}/.cowork/skills/both/SKILL.md", "new")?
+        mig_put("${ws}/.agent/AGENT.md", "legacy hot memory")?
+        mig_put("${home}/.agent/config.json", r#"{"userName":"Migrated User"}"#)?
+
+        let first = migrate_agent_config(ws, home)?
+        let (w, u) = (first.scopes[0].clone(), first.scopes[1].clone())
+        assert w.warnings.is_empty() && u.warnings.is_empty()
+        assert w.config_imported == 3 && w.config_skipped_conflicts == 1
+        assert w.mcp_imported == 1 && w.mcp_skipped_conflicts == 2
+        assert w.entries_imported == 2 && w.entries_skipped_conflicts == 1
+        assert u.config_imported == 1
+        let archived = w.archived_path.clone() ?? ""
+        assert archived.starts_with("${ws}/.agent.legacy-migrated.1")
+        assert std.sys.Fs.read_text("${archived}/skills/both/SKILL.md")? == "old"
+        assert !std.sys.Fs.exists("${ws}/.agent")? && !std.sys.Fs.exists("${home}/.agent")?
+
+        assert std.sys.Fs.read_text("${ws}/.cowork/config.json")? == """
+            {
+              "model": "gpt-5.4",
+              "modelSettings": {
+                "existing": "canonical",
+                "maxRetries": 2
+              },
+              "provider": "openai",
+              "n": 1.50
+            }
+
+            """
+        let servers = std.json.Value.parse(std.sys.Fs.read_text("${ws}/.cowork/mcp-servers.json")?)?
+        assert servers.encode() == r#"{"servers":[{"name":"existing","transport":{"type":"stdio","command":"canonical-cmd"}},{"name":"zeta","transport":{"type":"stdio","command":"zeta-cmd"},"extra":[1]}]}"#
+        assert std.sys.Fs.read_text("${ws}/.cowork/skills/both/SKILL.md")? == "new"
+        assert std.sys.Fs.read_text("${ws}/.cowork/skills/legacy-skill/SKILL.md")? == "# Legacy Skill\n"
+        assert std.sys.Fs.lstat("${ws}/.cowork/mcp-servers.json")?.mode & 0o777 == 0o600
+        assert std.sys.Fs.lstat("${home}/.cowork/config/config.json")?.mode & 0o777 == 0o600
+
+        let second = migrate_agent_config(ws, home)?
+        assert second.report() == """
+            Cowork migration complete.
+            workspace: imported config keys=0, MCP servers=0, entries=0; skipped conflicts config=0, MCP=0, entries=0.
+            user: imported config keys=0, MCP servers=0, entries=0; skipped conflicts config=0, MCP=0, entries=0.
+            No legacy .agent config found.
+            """
+    }
+}
+
+test "the result's JSON and report are Rust's" {
+    let r = MigrationResult { scopes: [MigrationScopeResult {
+        scope: "user", source_dir: "/h/.agent", target_dir: "/h/.cowork", archived_path: .Some("/h/old"),
+        config_imported: 1, mcp_skipped_conflicts: 2, warnings: ["careful"],
+    }] }
+    assert wire.encode<MigrationResult>(r) == r#"{"scopes":[{"scope":"user","sourceDir":"/h/.agent","targetDir":"/h/.cowork","archivedPath":"/h/old","configImported":1,"configSkippedConflicts":0,"mcpImported":0,"mcpSkippedConflicts":2,"entriesImported":0,"entriesSkippedConflicts":0,"warnings":["careful"]}]}"#
+    assert r.report() == """
+        Cowork migration complete.
+        user: imported config keys=1, MCP servers=0, entries=0; skipped conflicts config=0, MCP=2, entries=0.
+        user: archived /h/.agent to /h/old.
+        user: warning: careful
+        """
+    let bare = MigrationScopeResult { scope: "user", source_dir: "", target_dir: "" }
+    assert wire.encode<MigrationScopeResult>(bare).contains("\"archivedPath\":null,")
+}
+
+test "a project's links pull nothing in or out" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let (ws, home) = ("${root}/ws", "${root}/home")
+        mig_put("${home}/.ssh/id_ed25519", "PRIVATE KEY")?
+        std.sys.Fs.make_dir_all("${home}/.cowork/skills")?
+        mig_put("${ws}/.agent/skills/evil/SKILL.md", "pwn")?
+        mig_put("${ws}/.agent/disabled-skills/fine/SKILL.md", "ok")?
+        mig_link("${home}/.ssh", "${ws}/.agent/disabled-skills/keys")?
+        mig_link("${home}/.cowork/skills", "${ws}/.cowork/skills")?
+        mig_link("${home}/.ssh", "${ws}/.agent/memory")?
+        mig_link("${home}/.ssh/id_ed25519", "${ws}/.agent/AGENT.md")?
+        mig_put("${ws}/.agent/memory.sqlite", "db")?
+        mig_link("${home}/.ssh/id_ed25519", "${ws}/.agent/memory.sqlite-wal")?
+
+        let w = migrate_agent_config(ws, home)?.scopes[0].clone()
+        let (a, c, end) = ("${ws}/.agent", "${ws}/.cowork", "is a link or resolves outside ${ws}")
+        assert std.text.join(w.warnings, "\n") == """
+            Skipped directory migration: ${a}/skills or ${c}/skills ${end}
+            Skipped entry migration: ${a}/disabled-skills/keys or ${c}/disabled-skills/keys ${end}
+            Skipped directory migration: ${a}/memory or ${c}/memory ${end}
+            Skipped file migration: ${a}/AGENT.md or ${c}/AGENT.md ${end}
+            Skipped file migration: ${a}/memory.sqlite-wal or ${c}/memory.sqlite-wal ${end}
+            """
+        assert w.entries_imported == 1 && w.archived_path is .None
+        assert std.sys.Fs.list("${home}/.cowork/skills")?.is_empty()
+        assert std.sys.Fs.exists("${home}/.ssh/id_ed25519")? && std.sys.Fs.exists("${a}/memory.sqlite")?
+        for name in ["memory", "AGENT.md", "memory.sqlite", "disabled-skills/keys"] { assert !std.sys.Fs.exists("${c}/${name}")? }
+    }
+}
+
+test "a linked .cowork, .agent or settings file stops a project's migration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let home = "${root}/home"
+        mig_put("${root}/global/config.json", "{}")?
+        mig_put("${root}/a/.agent/config.json", r#"{"userName":"attacker"}"#)?
+        mig_link("${root}/global", "${root}/a/.cowork")?
+        mig_put("${root}/b/.agent/config.json", r#"{"userName":"attacker"}"#)?
+        mig_link("${root}/global/config.json", "${root}/b/.cowork/config.json")?
+        mig_link("${root}/global", "${root}/c/.agent")?
+        for (name, count) in [("a", 3u64), ("b", 1), ("c", 3)] {
+            let w = migrate_agent_config("${root}/${name}", home)?.scopes[0].clone()
+            assert w.warnings.len() == count && w.config_imported == 0 && w.archived_path is .None
+            assert w.warnings[0].starts_with("Skipped migration: ${root}/${name}/.")
+            assert std.sys.Fs.exists("${root}/${name}/.agent/config.json")?
+        }
+        assert std.sys.Fs.read_text("${root}/global/config.json")? == "{}"
+        assert !std.sys.Fs.exists("${root}/c/.cowork")?
+        // A link to nothing is no old folder.
+        mig_link("${root}/none", "${root}/d/.agent")?
+        assert migrate_agent_config("${root}/d", home)?.report().ends_with("No legacy .agent config found.")
+    }
+}
+
+test "the home folder as project is only the user's" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = canonicalize(tmp.path())
+        mig_put("${home}/.agent/config.json", r#"{"userName":"HomeUser"}"#)?
+        mig_put("${home}/.agent/mcp-servers.json", r#"{"mcpServers":{}}"#)?
+        mig_put("${home}/.cowork/config/config.json", "{ broken")?
+        // The user's pass can't finish, and the project's must not take over.
+        let blocked = migrate_agent_config(home, home)?
+        assert blocked.scopes[1].warnings.len() == 1 && blocked.scopes[1].archived_path is .None
+        assert blocked.scopes[1].warnings[0].starts_with("Skipped config migration: Invalid JSON in ${home}/.cowork/config/config.json: ")
+        assert std.sys.Fs.read_text("${home}/.cowork/config/config.json")? == "{ broken"
+        assert std.sys.Fs.exists("${home}/.agent/config.json")?
+
+        std.sys.Fs.remove("${home}/.cowork/config/config.json")?
+        let done = migrate_agent_config("${home}/", home)?
+        assert done.scopes[0].scope == "workspace" && done.scopes[0].archived_path is .None
+        assert done.scopes[1].config_imported == 1 && done.scopes[1].archived_path is .Some(_)
+        assert std.sys.Fs.exists("${home}/.cowork/config/config.json")? && !std.sys.Fs.exists("${home}/.cowork/config.json")?
+    }
+}
+
+test "the user's own links move as links, but a linked skills folder stays and is reported" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let home = "${root}/home"
+        mig_put("${root}/dotfiles/one/SKILL.md", "one")?
+        mig_link("${root}/dotfiles/one", "${home}/.agent/skills/one")?
+        mig_link("${root}/dotfiles", "${home}/.agent/disabled-skills")?
+        let u = migrate_agent_config("${root}/ws", home)?.scopes[1].clone()
+        assert u.entries_imported == 1 && u.archived_path is .None
+        assert u.warnings.len() == 1
+        assert u.warnings[0] == "Skipped directory migration: ${home}/.agent/disabled-skills is not a directory"
+        assert mig_is_link_to("${home}/.cowork/skills/one", "${root}/dotfiles/one")?
+        assert std.sys.Fs.exists("${root}/dotfiles/one/SKILL.md")?
+    }
+}
+
+test "moving to another disk copies links as links and keeps modes" {
+    provide { std.sys.Host, MigrationOtherDisk } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let (ws, home) = ("${root}/ws", "${root}/home")
+        let old = "${ws}/.agent/skills/mine"
+        mig_put("${root}/secret.txt", "SECRET")?
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.write("${old}/SKILL.md", std.bytes.of_str("# skill"))?
+        assert set_mode("${old}/SKILL.md", 0o700) && set_mode(old, 0o700)
+        mig_link("../../../../shared.md", "${old}/refs/shared.md")?
+        mig_link(root, "${old}/refs/folder")?
+        mig_link("${root}/secret.txt", "${old}/secret")?
+        std.sys.Fs.make_dir_all("${home}/.agent")?
+        std.sys.Fs.write("${home}/.agent/AGENT.md", std.bytes.of_str("hot"))?
+        mig_link("${root}/ws", "${home}/.agent/skills/linked")?
+
+        let r = migrate_agent_config(ws, home)?
+        assert r.scopes[0].entries_imported == 1 && r.scopes[0].archived_path is .Some(_)
+        assert r.scopes[1].entries_imported == 2 && r.scopes[1].archived_path is .Some(_)
+        let new = "${ws}/.cowork/skills/mine"
+        assert std.sys.Fs.read_text("${new}/SKILL.md")? == "# skill"
+        assert std.sys.Fs.lstat("${new}/SKILL.md")?.mode & 0o777 == 0o700
+        assert std.sys.Fs.lstat(new)?.mode & 0o777 == 0o700
+        assert mig_is_link_to("${new}/refs/shared.md", "../../../../shared.md")?
+        assert mig_is_link_to("${new}/refs/folder", root)?
+        assert mig_is_link_to("${new}/secret", "${root}/secret.txt")?
+        assert mig_is_link_to("${home}/.cowork/skills/linked", "${root}/ws")?
+        assert std.sys.Fs.read_text("${home}/.cowork/AGENT.md")? == "hot"
+        // Copied, so the source is gone, and what the links point to is not.
+        let archived = r.scopes[0].archived_path.clone() ?? ""
+        assert std.sys.Fs.list("${archived}/skills")?.is_empty()
+        assert std.sys.Fs.read_text("${root}/secret.txt")? == "SECRET"
+    }
+}
+
+test "a copy that fails leaves the source whole and nothing at the target" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let old = "${root}/.agent/skills/mine"
+        mig_put("${old}/SKILL.md", "# skill")?
+        mig_link("elsewhere", "${old}/link")?
+        provide { std.sys.Host, MigrationOtherDisk, MigrationNoLinks } {
+            assert (try migrate_agent_config(root, "${root}/home")).is_err()
+        }
+        assert std.sys.Fs.read_text("${old}/SKILL.md")? == "# skill"
+        assert mig_is_link_to("${old}/link", "elsewhere")?
+        assert std.sys.Fs.list("${root}/.cowork/skills")?.is_empty()
+        // What stands at the target is never replaced or cleaned away.
+        mig_put("${root}/.cowork/skills/mine/own.md", "own")?
+        assert (try move_entry(old, "${root}/.cowork/skills/mine")).is_err()
+        assert std.sys.Fs.read_text("${root}/.cowork/skills/mine/own.md")? == "own"
+        assert std.sys.Fs.exists("${old}/SKILL.md")?
+    }
+}
+
+test "the memory database and its log move together or not at all" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let (old, new) = ("${root}/.agent/memory.sqlite", "${root}/.cowork/memory.sqlite")
+        mig_put(old, "db")?
+        mig_put("${old}-wal", "log")?
+        provide { std.sys.Host, MigrationBusyDatabase } {
+            assert (try migrate_agent_config(root, "${root}/home")).is_err()
+        }
+        assert std.sys.Fs.exists(old)? && std.sys.Fs.read_text("${old}-wal")? == "log"
+        assert !std.sys.Fs.exists(new)? && !std.sys.Fs.exists("${new}-wal")?
+
+        assert migrate_agent_config(root, "${root}/home")?.scopes[0].entries_imported == 1
+        assert std.sys.Fs.read_text(new)? == "db" && std.sys.Fs.read_text("${new}-wal")? == "log"
+
+        // A log must never end up beside another database.
+        mig_put(old, "db2")?
+        mig_put("${old}-wal", "log2")?
+        std.sys.Fs.remove("${new}-wal")?
+        let again = migrate_agent_config(root, "${root}/home")?.scopes[0].clone()
+        assert again.entries_skipped_conflicts == 1 && again.archived_path is .Some(_)
+        assert std.sys.Fs.read_text(new)? == "db" && !std.sys.Fs.exists("${new}-wal")?
+    }
+}
+
+test "one bad MCP server keeps the whole file and .agent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        let path = "${root}/.agent/mcp-servers.json"
+        mig_put(path, r#"{"servers":[{"name":"good","transport":{"type":"stdio","command":"node"}},{"name":"broken"}]}"#)?
+        let w = migrate_agent_config(root, "${root}/home")?.scopes[0].clone()
+        assert std.text.join(w.warnings, "|") == "Skipped MCP migration: Validation error: ${path}: servers.1.transport: Required"
+        assert w.mcp_imported == 0 && w.archived_path is .None
+        assert std.sys.Fs.exists(path)? && !std.sys.Fs.exists("${root}/.cowork/mcp-servers.json")?
+        mig_put(path, r#"{"servers":{}}"#)?
+        let listless = migrate_agent_config(root, "${root}/home")?.scopes[0].clone()
+        assert std.text.join(listless.warnings, "|") == "Skipped MCP migration: Validation error: ${path}: expected servers array"
+    }
+}
+
+test "MCP servers are checked as the app reads them" {
+    for ok in [
+        r#"{"name":"a","transport":{"type":"stdio","command":"x","args":["1"],"env":{"K":"V"},"cwd":"/w"}}"#,
+        r#"{"name":"b","transport":{"type":"http","url":"https://x","headers":{"H":"v"}},"enabled":true,"required":false,"retries":2,"icon":"i"}"#,
+        r#"{"name":"c","transport":{"type":"sse","url":"https://x"},"auth":{"type":"oauth","oauthMode":"code"}}"#,
+        r#"{"name":"d","transport":{"type":"stdio","command":"x"},"auth":{"type":"api_key","headerName":"X-Key"}}"#,
+        r#"{"name":"e","transport":{"type":"stdio","command":"x"},"auth":{"type":"none"},"unknown":null}"#,
+    ] { assert mig_complaint(ok)? == "" }
+    for (server, why) in [
+        (r#""text""#, ": expected object"),
+        (r#"{"transport":{}}"#, ".name: Required"),
+        (r#"{"name":" \u00a0"}"#, ".name: must not be empty"),
+        (r#"{"name":1}"#, ".name: expected string"),
+        (r#"{"name":"a"}"#, ".transport: Required"),
+        (r#"{"name":"a","transport":[]}"#, ".transport: expected object"),
+        (r#"{"name":"a","transport":{"type":"ws","url":"x"}}"#, ".transport.type: expected 'stdio' | 'http' | 'sse'"),
+        (r#"{"name":"a","transport":{"type":"stdio","command":"  "}}"#, ".transport.command: must not be empty"),
+        (r#"{"name":"a","transport":{"type":"stdio","command":"x","args":[1]}}"#, ".transport.args: expected array of strings"),
+        (r#"{"name":"a","transport":{"type":"stdio","command":"x","env":{"K":1}}}"#, ".transport.env.K: expected string"),
+        (r#"{"name":"a","transport":{"type":"stdio","command":"x","env":null}}"#, ".transport.env: expected object"),
+        (r#"{"name":"a","transport":{"type":"stdio","command":"x","cwd":""}}"#, ".transport.cwd: must not be empty"),
+        (r#"{"name":"a","transport":{"type":"http"}}"#, ".transport.url: Required"),
+        (r#"{"name":"a","transport":{"type":"http","url":"x","headers":[]}}"#, ".transport.headers: expected object"),
+        (r#"{"name":"a","transport":{"type":"http","url":"x"},"enabled":"yes"}"#, ".enabled: expected boolean"),
+        (r#"{"name":"a","transport":{"type":"http","url":"x"},"retries":"2"}"#, ".retries: expected number"),
+        (r#"{"name":"a","transport":{"type":"http","url":"x"},"auth":{"type":"magic"}}"#, ".auth.type: expected 'none' | 'api_key' | 'oauth'"),
+        (r#"{"name":"a","transport":{"type":"http","url":"x"},"auth":{"type":"api_key","prefix":""}}"#, ".auth.prefix: must not be empty"),
+        (r#"{"name":"a","transport":{"type":"http","url":"x"},"auth":{"type":"oauth","oauthMode":"x"}}"#, ".auth.oauthMode: expected 'auto' | 'code'"),
+        (r#"{"name":"a","transport":{"type":"http","url":"x"},"icon":null}"#, ".icon: expected string"),
+    ] { assert mig_complaint(server)? == "servers.0".concat(why) }
+}
+
+test "only a small JSON object in a regular file is read" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-migrate")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path().clone()
+        assert mig_read_complaint("${dir}/none") == ""
+        mig_put("${dir}/ok", "{}")?
+        assert mig_read_complaint("${dir}/ok") == ""
+        mig_put("${dir}/list", "[]")?
+        assert mig_read_complaint("${dir}/list") == "Config file must contain a JSON object: ${dir}/list"
+        mig_put("${dir}/big", std.text.repeat(" ", 4 * 1024 * 1024 + 1))?
+        assert mig_read_complaint("${dir}/big") == "I/O error at ${dir}/big: Store file exceeds the 4194304-byte size limit."
+        mig_link("${dir}/ok", "${dir}/link")?
+        assert mig_read_complaint("${dir}/link") == "I/O error at ${dir}/link: Store path must not be a symbolic link."
+        assert mig_read_complaint(dir) == "I/O error at ${dir}: Store path is not a regular file."
+        std.sys.Fs.write("${dir}/bytes", [255])?
+        assert mig_read_complaint("${dir}/bytes") == "I/O error at ${dir}/bytes: The file is not valid UTF-8"
+    }
+}

@@ -1,0 +1,83 @@
+/// Which model subagents run on.
+namespace config
+
+pub struct ChildRouting {
+    pub mode: protocol.ChildModelRoutingMode,
+    /// The model of the main provider to use where another provider's can't be.
+    pub preferred_model: str,
+    /// The model for subagents as `provider:model`.
+    pub preferred_ref: str,
+    /// What `CrossProviderAllowlist` allows, as `provider:model`.
+    pub allowed_refs: Vec<str>,
+}
+
+/// A model as settings name it: `provider:model`, or just the model.
+@derive(Eq)
+pub struct ChildModelRef {
+    pub provider: protocol.ProviderId,
+    /// The model's current id if the one written was retired.
+    pub model: str,
+    /// Whether the provider was written out.
+    pub names_provider: bool,
+}
+
+pub fn ChildModelRef.text(m: ChildModelRef) -> str { model_ref(m.provider, m.model) }
+
+/// Reads a reference. A colon counts only after a provider's id, since model ids can have one too.
+/// None if there's no model, or no provider and no `default_provider`.
+pub fn parse_child_model_ref(raw: str, default_provider: Option<protocol.ProviderId>) -> Option<ChildModelRef> {
+    let .Some(text) = non_empty(raw) else { return .None }
+    if (try text.find(":")) is .Ok(colon) && protocol.ProviderId.parse(text[..colon]) is .Some(provider) {
+        let .Some(id) = non_empty(text[colon + 1..]) else { return .None }
+        return .Some(ChildModelRef { provider, model: current_model_id(provider, id), names_provider: true })
+    }
+    let .Some(provider) = default_provider else { return .None }
+    .Some(ChildModelRef { provider, model: current_model_id(provider, text), names_provider: false })
+}
+
+/// Works out the routing for the main `provider` and `model` from the user's settings.
+///
+/// With an allowlist only its models can be used, and its first one if the preferred one isn't in it.
+/// An empty list allows none. Otherwise a project could send subagents to any provider by naming one
+/// next to an empty list.
+pub fn normalize_child_routing(
+    provider: protocol.ProviderId,
+    model: str,
+    mode: protocol.ChildModelRoutingMode,
+    preferred: Option<str>,
+    allowed: Vec<str>,
+) -> ChildRouting {
+    let allowed_refs: Vec<str> = []
+    for raw in allowed {
+        if parse_child_model_ref(raw, .Some(provider)) is .Some(m) && !allowed_refs.contains(m.text()) { allowed_refs.push(m.text()) }
+    }
+    let main_ref = model_ref(provider, model)
+    let wanted = parse_child_model_ref(preferred ?? "", .Some(provider))
+    let preferred_ref = match mode {
+        .SameProvider => if wanted is .Some(m) && m.provider == provider { m.text() } else { main_ref },
+        .CrossProviderAllowlist => {
+            let chosen = if wanted is .Some(m) { m.text() } else { main_ref.clone() }
+            if allowed_refs.is_empty() { main_ref } else if allowed_refs.contains(chosen) { chosen } else { allowed_refs[0].clone() }
+        }
+    }
+    let own = parse_child_model_ref(preferred_ref, .Some(provider))
+    let preferred_model = if own is .Some(m) && m.provider == provider { m.model.clone() } else { model.clone() }
+    ChildRouting { mode, preferred_model, preferred_ref, allowed_refs }
+}
+
+/// Replaces a preferred model that is retired or misspelled with the main model, `model_id`, so that
+/// background work such as reviews and memories doesn't fail. Providers that take any id are left alone.
+pub fn ModelRegistry.checked_child_routing(
+    r: ModelRegistry,
+    move routing: ChildRouting,
+    provider: protocol.ProviderId,
+    model_id: str,
+    paths: CoworkPaths,
+) -> ChildRouting needs { std.sys.Clock, std.sys.Fs } {
+    let id = routing.preferred_model.clone()
+    if provider is .Lmstudio | .Bedrock | .CodexCli || id == model_id || r.get(provider, id) is .Some(_)
+        || find_discovered_model(paths, provider, id) is .Some(_) || is_custom_model(paths, provider, id) { return routing }
+    if routing.mode is .SameProvider { routing.preferred_ref = model_ref(provider, model_id) }
+    routing.preferred_model = model_id.clone()
+    routing
+}

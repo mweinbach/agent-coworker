@@ -1,3 +1,4 @@
+mod blood_interop;
 mod config_contracts;
 mod discovered_model_config_resolution;
 mod lmstudio_default_model_scope;

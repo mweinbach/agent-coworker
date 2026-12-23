@@ -1,0 +1,616 @@
+/// The settings a workspace runs with, merged from the built-in defaults, the user's config, the
+/// workspace's config and the environment, from weakest to strongest.
+///
+/// Anyone who can add a file to a project controls the workspace's config, so some settings are never
+/// read from it and others it can only make stricter. Each such place says so.
+namespace config
+
+pub const DEFAULT_TOOL_OUTPUT_LIMIT: u64 = 25_000
+pub const DEFAULT_WORKFLOW_AGENTS: u64 = 4
+pub const MAX_WORKFLOW_AGENTS: u64 = 16
+priv const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024
+/// Rust keeps the retry count in 32 bits.
+priv const MAX_U32: u64 = 4_294_967_295
+
+@derive(Copy, Eq)
+pub struct ToolCalling {
+    pub code_mode: bool = true,
+    pub deferred_tool_search: bool = true,
+    pub strategy: protocol.ToolCallingStrategy = .Auto,
+}
+
+/// Lays a session's own `providerOptions` on top, for sessions saved when the tool-calling settings
+/// lived there. Don't pass merged options: `load_config` has already read those.
+pub fn ToolCalling.with_session_options(t: ToolCalling, options: Map<str, std.json.Value>) -> ToolCalling {
+    ToolCalling {
+        code_mode: plain_bool(options, "codeMode") ?? t.code_mode,
+        deferred_tool_search: plain_bool(options, "deferredToolSearch") ?? t.deferred_tool_search,
+        strategy: strategy_word(text_at(options, "toolCallingStrategy")) ?? t.strategy,
+    }
+}
+
+/// What the user says about themself. It goes into the system prompt.
+@derive(Eq)
+pub struct Profile { pub instructions: str = "", pub work: str = "", pub details: str = "" }
+
+/// Where traces go and what they hold. There's no `Show`, because it has the Langfuse secret key.
+@derive(Eq)
+pub struct Observability {
+    pub enabled: bool,
+    pub base_url: str,
+    pub traces_url: str,
+    pub public_key: Option<str>,
+    pub secret_key: Option<str>,
+    pub environment: Option<str>,
+    pub release: Option<str>,
+    pub record_inputs: bool,
+    pub record_outputs: bool,
+}
+
+@derive(Copy, Eq)
+pub struct HarnessGates { pub report_only: bool = true, pub strict_mode: bool = false }
+
+@derive(Copy, Eq, wire.Json)
+pub enum CommandSource { Command, Mcp, Skill }
+
+@derive(Eq)
+pub struct CommandTemplate { pub template: str, pub description: Option<str>, pub source: CommandSource }
+
+/// How many characters of a tool's output the model gets. The rest goes to a file.
+@derive(Copy, Eq)
+pub enum OutputLimit { Unlimited, Chars { count: u64 } }
+
+pub struct AgentConfig {
+    pub provider: protocol.ProviderId,
+    pub runtime: Runtime,
+    pub model: str,
+    pub knowledge_cutoff: str,
+    pub provider_options: Map<str, std.json.Value>,
+    pub child_routing: ChildRouting,
+    pub sandbox: Sandbox,
+    pub tool_calling: ToolCalling,
+    pub tool_output_limit: OutputLimit,
+    /// The limit without the workspace's own setting, to go back to when that is cleared.
+    pub inherited_tool_output_limit: OutputLimit,
+    pub project_tool_output_limit: Option<OutputLimit>,
+    pub workflow_max_agents: u64,
+    pub max_retries: Option<u64>,
+    pub user_name: str,
+    pub user_profile: Profile,
+    pub enable_mcp: bool,
+    pub trust_workspace_mcp: bool,
+    pub enable_memory: bool,
+    pub memory_require_approval: bool,
+    pub advanced_memory: bool,
+    pub memory_generation_model: Option<str>,
+    pub skill_improvement_enabled: bool,
+    pub skill_improvement_model: Option<str>,
+    pub skill_improvement_scope: protocol.SettingScope,
+    pub skill_improvement_excluded_skills: Vec<str>,
+    pub include_raw_chunks: bool,
+    pub backups_enabled: bool,
+    pub feature_flags: FeatureFlags,
+    pub openai_native_connectors: bool,
+    pub observability: Observability,
+    pub harness: HarnessGates,
+    pub commands: Map<str, CommandTemplate>,
+    pub dirs: ConfigDirs,
+}
+
+/// Lists go from the strongest to the weakest place.
+@derive(Eq)
+pub struct ConfigDirs {
+    pub working: str,
+    pub output: Option<str>,
+    pub uploads: Option<str>,
+    pub built_in: str,
+    pub user: CoworkPaths,
+    pub project_cowork: str,
+    pub project_memory: str,
+    pub project_memory_db: str,
+    pub workspace_agents: str,
+    pub user_agents: str,
+    pub workspace_plugins: str,
+    pub user_plugins: str,
+    pub skills: Vec<str>,
+    pub memory: Vec<str>,
+    pub config: Vec<str>,
+}
+
+/// Finds the folder with our own `config/` and `skills/`. It never looks at the project or the current
+/// folder. `executable` is the path of the running program.
+///
+/// A program with no resources beside it gets its own path back. Nothing exists below a file, so every
+/// lookup there misses and the embedded defaults apply.
+pub fn find_built_in_dir(env: std.sys.EnvMap, executable: str) -> str needs { std.sys.Fs } fails { Error } {
+    for name in ["COWORK_BUILTIN_DIR", "COWORK_REPO_ROOT"] {
+        let .Some(dir) = env_text(env, name) else { continue }
+        if is_abs(dir) && is_dir(dir) { return dir }
+        fail invalid("${name} must point to an existing absolute directory")
+    }
+    let dir = try { std.path.parent_in(std.path.host_flavor(), executable)? } catch { NotFound => return executable.clone() }
+    if is_file(join(dir, "config/defaults.json")) { dir.clone() } else { executable.clone() }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(canonicalize(path))
+    if st is .Ok(s) { s.kind is .Dir } else { false }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(canonicalize(path))
+    if st is .Ok(s) { s.kind is .File } else { false }
+}
+
+/// Reads a config file. A missing one is empty, and anything but a JSON object fails.
+fn read_config_object(path: str) -> Map<str, std.json.Value> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    (read_config_if_any(path)?) ?? Map.new()
+}
+
+priv fn read_config_if_any(path: str) -> Option<Map<str, std.json.Value>> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let text = read_text_bounded(path, MAX_CONFIG_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => ?,
+    }
+    .Some(parse_config_object(text, path)?)
+}
+
+priv fn parse_config_object(text: str, path: str) -> Map<str, std.json.Value> fails { Error } {
+    match (try std.json.Value.parse(text)) {
+        .Ok(v) => object_of(v) ?? fail Error.NotJsonObject { path: path.clone() },
+        .Err(e) => fail Error.InvalidJson { path: path.clone(), message: std.text.show(e) },
+    }
+}
+
+/// Whether `path`, in the workspace's `.cowork`, may be used as workspace config: no link on the way
+/// from the workspace down to it. Otherwise a project could point `.cowork` at the user's own config.
+///
+/// If the workspace is the home folder, its `.cowork` is the user's own, and they may link it anywhere.
+pub fn is_workspace_config_confined(project_cowork: str, user_root: Option<str>) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let own = std.path.normalize_in(flavor, project_cowork)
+    if user_root is .Some(root) && std.path.normalize_in(flavor, root) == own { return true }
+    let workspace = try { std.path.parent_in(flavor, project_cowork)? } catch { NotFound => return false }
+    is_confined_below(workspace, join(project_cowork, "config.json"))
+}
+
+pub struct LoadOptions {
+    pub cwd: str,
+    pub home: str,
+    pub built_in_dir: str,
+    pub env: std.sys.EnvMap,
+}
+
+priv struct Tiers {
+    env: std.sys.EnvMap,
+    project: Map<str, std.json.Value>,
+    /// Workspace, user, built-in.
+    all: Vec<Map<str, std.json.Value>>,
+    /// User, built-in.
+    trusted: Vec<Map<str, std.json.Value>>,
+    /// `trusted`, merged.
+    inherited: Map<str, std.json.Value>,
+    /// `all`, merged.
+    merged: Map<str, std.json.Value>,
+}
+
+/// Loads the settings for a workspace. A malformed file fails, so that nobody saves over it.
+pub fn load_config(o: LoadOptions, specs: ProviderSpecs, registry: ModelRegistry) -> AgentConfig
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let paths = CoworkPaths.of_home(o.home)
+    let project_cowork = join(o.cwd, ".cowork")
+    let t = read_tiers(o, paths, project_cowork)?
+
+    let provider = provider_word(env_text(t.env, "AGENT_PROVIDER")) ?? provider_in(t.all) ?? .Google
+    // The built-in model goes with the built-in provider.
+    let built_in = t.all[2].clone()
+    let built_in_model: Option<str> = .None
+    if provider_word(text_at(built_in, "provider")) == .Some(provider) { built_in_model = text_at_full(built_in, "model") }
+    let wanted = either(env_text(t.env, "AGENT_MODEL"), either(text_in([t.project.clone(), t.all[1].clone()], "model"), move built_in_model))
+    let configured = section(t.merged, "providerOptions") ?? Map.new()
+    let model = registry.resolve(specs, provider, wanted, paths, t.env, configured)
+    let saved_retries = count_at(section(t.merged, "modelSettings") ?? Map.new(), "maxRetries")
+
+    AgentConfig {
+        provider,
+        runtime: runtime_for(specs.of(provider)),
+        provider_options: with_model_defaults(configured, provider, model.provider_options_defaults),
+        child_routing: child_routing_of(t, provider, model.id, registry, paths),
+        // The workspace never decides what shell commands may do.
+        sandbox: sandbox_of(t.env, section(t.inherited, "sandbox") ?? Map.new()),
+        tool_calling: tool_calling_of(t),
+        tool_output_limit: output_limit_at(t.merged) ?? .Chars { count: DEFAULT_TOOL_OUTPUT_LIMIT },
+        inherited_tool_output_limit: output_limit_at(t.inherited) ?? .Chars { count: DEFAULT_TOOL_OUTPUT_LIMIT },
+        project_tool_output_limit: output_limit_at(t.project),
+        workflow_max_agents: workflow_agents(count_at(t.merged, "workflowMaxConcurrentAgents") ?? DEFAULT_WORKFLOW_AGENTS),
+        max_retries: either(env_u32(t.env, "AGENT_MODEL_MAX_RETRIES"), saved_retries.map() { move n => std.num.min(n, MAX_U32) }),
+        user_name: (t.env.get("AGENT_USER_NAME") ?? text_at(t.merged, "userName") ?? "").trim(),
+        user_profile: profile_of(t),
+        enable_mcp: t.flag("AGENT_ENABLE_MCP", "enableMcp", true),
+        // The workspace can't vouch for its own servers.
+        trust_workspace_mcp: t.trusted_flag("AGENT_TRUST_WORKSPACE_MCP", "trustWorkspaceMcp", false),
+        enable_memory: t.flag("AGENT_ENABLE_MEMORY", "enableMemory", true),
+        // The workspace can ask for approval but can't switch it off.
+        memory_require_approval: env_bool(t.env, "AGENT_MEMORY_REQUIRE_APPROVAL")
+            ?? ((bool_in(t.trusted, "memoryRequireApproval") ?? false)
+                || (bool_like_at(t.project, "memoryRequireApproval") ?? false)),
+        // Memory and skill improvement work across workspaces, so no single one sets them.
+        advanced_memory: t.trusted_flag("AGENT_ADVANCED_MEMORY", "advancedMemory", false),
+        memory_generation_model: either(env_text(t.env, "AGENT_MEMORY_MODEL"), text_in(t.trusted, "memoryGenerationModel")),
+        skill_improvement_enabled: t.trusted_flag("AGENT_SKILL_IMPROVEMENT", "skillImprovementEnabled", false),
+        skill_improvement_model: either(
+            env_text(t.env, "AGENT_SKILL_IMPROVEMENT_MODEL"), text_in(t.trusted, "skillImprovementModel")),
+        skill_improvement_scope: scope_word(t.env.get("AGENT_SKILL_IMPROVEMENT_SCOPE"))
+            ?? scope_word(text_at(t.trusted[0], "skillImprovementScope"))
+            ?? scope_word(text_at(t.trusted[1], "skillImprovementScope")) ?? .User,
+        skill_improvement_excluded_skills: excluded_skills_of(t),
+        include_raw_chunks: t.flag("AGENT_INCLUDE_RAW_CHUNKS", "includeRawChunks", true),
+        backups_enabled: t.flag("AGENT_BACKUPS_ENABLED", "backupsEnabled", false),
+        feature_flags: resolve_feature_flags(t.env, FlagOverrides {}, t.env.get("COWORK_IS_PACKAGED") == .Some("true")),
+        openai_native_connectors: openai_native_connectors_enabled(t.env),
+        observability: observability_of(t),
+        harness: harness_of(t),
+        commands: commands_of(t.merged)?,
+        dirs: dirs_of(o, t, paths, project_cowork),
+        knowledge_cutoff: model.knowledge_cutoff,
+        model: model.id,
+    }
+}
+
+priv fn read_tiers(o: LoadOptions, paths: CoworkPaths, project_cowork: str) -> Tiers
+    needs { std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    let defaults_file = join(o.built_in_dir, "config/defaults.json")
+    let built_in = (read_config_if_any(defaults_file)?) ?? parse_config_object(DEFAULTS_JSON, "config/defaults.json")?
+    let user = read_config_object(join(paths.config, "config.json"))?
+    let project = if is_workspace_config_confined(project_cowork, .Some(paths.root.clone())) {
+        read_config_object(join(project_cowork, "config.json"))?
+    } else {
+        Map.new()
+    }
+    if section(project, "providerOptions") is .Some(own) {
+        project.insert("providerOptions", object_value(strip_endpoints(own)))
+    }
+
+    let inherited = merge_objects(built_in, user)
+    if section(inherited, "providerOptions") is .Some(options) {
+        // An address outside any provider's section belongs to the provider configured beside it, not to
+        // whichever one a workspace or session picks later.
+        let owner = provider_word(text_at(user, "provider")) ?? provider_word(env_text(o.env, "AGENT_PROVIDER"))
+            ?? provider_word(text_at(built_in, "provider")) ?? .Google
+        inherited.insert("providerOptions", object_value(with_owned_address(options, owner)))
+    }
+    Tiers {
+        env: o.env.clone(),
+        merged: merge_objects(inherited, project),
+        inherited,
+        trusted: [user.clone(), built_in.clone()],
+        all: [project.clone(), user, built_in],
+        project,
+    }
+}
+
+priv fn with_owned_address(options: Map<str, std.json.Value>, owner: protocol.ProviderId) -> Map<str, std.json.Value> {
+    let out = options.clone()
+    let camel = out.shift_remove("baseUrl")
+    let snake = out.shift_remove("base_url")
+    let .Some(url) = either(move camel, move snake) else { return out }
+    let own = section(out, owner.text()) ?? Map.new()
+    // A section that isn't an object stays as it is.
+    if out.contains(owner.text()) && section(out, owner.text()) is .None { return out }
+    if !own.contains("baseUrl") && !own.contains("base_url") { own.insert("baseUrl", url) }
+    out.insert(owner.text(), object_value(own))
+    out
+}
+
+priv fn Tiers.flag(t: Tiers, name: str, key: str, fallback: bool) -> bool {
+    env_bool(t.env, name) ?? bool_in(t.all, key) ?? fallback
+}
+
+priv fn Tiers.trusted_flag(t: Tiers, name: str, key: str, fallback: bool) -> bool {
+    env_bool(t.env, name) ?? bool_in(t.trusted, key) ?? fallback
+}
+
+priv fn env_bool(env: std.sys.EnvMap, name: str) -> Option<bool> {
+    let .Some(raw) = env.get(name) else { return .None }
+    bool_like_text(raw)
+}
+
+priv fn env_u32(env: std.sys.EnvMap, name: str) -> Option<u64> {
+    let .Some(raw) = env.get(name) else { return .None }
+    let n: Option<u64> = try std.text.parse_u64(raw.trim())
+    n.filter() { v => v <= MAX_U32 }
+}
+
+priv fn bool_in(tiers: [Map<str, std.json.Value>], key: str) -> Option<bool> {
+    for t in tiers {
+        if bool_like_at(t, key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+priv fn text_in(tiers: [Map<str, std.json.Value>], key: str) -> Option<str> {
+    for t in tiers {
+        if text_at_full(t, key) is .Some(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Trimmed text at `key`, or none if nothing is left.
+priv fn text_at_full(m: Map<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = text_at(m, key) else { return .None }
+    non_empty(v)
+}
+
+/// Texts at `key`: a list, or one string with commas.
+priv fn texts_in(tiers: [Map<str, std.json.Value>], key: str) -> Option<Vec<str>> {
+    for t in tiers {
+        let .Some(v) = t.get_view(key) else { continue }
+        match v {
+            .Str { value } => return .Some(comma_list(value)),
+            .List { items } => {
+                let out: Vec<str> = []
+                for i in 0..items.len() {
+                    let item = items[i]
+                    if non_empty(item.as_str() ?? "") is .Some(s) { out.push(s) }
+                }
+                return .Some(out)
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn comma_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        if non_empty(part) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// A whole number at `key`, rounded down. Strings count, negative numbers don't.
+priv fn count_at(m: Map<str, std.json.Value>, key: str) -> Option<u64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    let n: Option<f64> = match v {
+        .Number { .. } => v.as_f64(),
+        .Str { value } => (try std.num.parse_f64(value.trim())).ok(),
+        _ => .None,
+    }
+    let .Some(f) = n else { return .None }
+    if !(f >= 0.0) || f > 1.0e300 { return .None }
+    .Some(if f >= 1.8e19 { std.u64.MAX } else { f.floor().to_u64() })
+}
+
+/// `null` means no limit. None if the key is missing or unusable.
+priv fn output_limit_at(m: Map<str, std.json.Value>) -> Option<OutputLimit> {
+    let .Some(v) = m.get_view("toolOutputOverflowChars") else { return .None }
+    if v.is_null() { return .Some(.Unlimited) }
+    let .Some(count) = count_at(m, "toolOutputOverflowChars") else { return .None }
+    .Some(.Chars { count })
+}
+
+fn workflow_agents(n: u64) -> u64 { std.num.clamp(n, 1, MAX_WORKFLOW_AGENTS) }
+
+priv fn provider_word(raw: Option<str>) -> Option<protocol.ProviderId> {
+    let .Some(s) = raw else { return .None }
+    protocol.ProviderId.parse(s)
+}
+
+priv fn provider_in(tiers: [Map<str, std.json.Value>]) -> Option<protocol.ProviderId> {
+    for t in tiers {
+        if provider_word(text_at(t, "provider")) is .Some(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// Reads `local` as `harness`, its old name.
+fn strategy_word(raw: Option<str>) -> Option<protocol.ToolCallingStrategy> {
+    let .Some(s) = raw else { return .None }
+    let w = std.text.ascii_lower_str(s.trim())
+    if w == "local" { .Some(.Harness) } else { word<protocol.ToolCallingStrategy>(w) }
+}
+
+priv fn scope_word(raw: Option<str>) -> Option<protocol.SettingScope> {
+    let .Some(s) = raw else { return .None }
+    word<protocol.SettingScope>(std.text.ascii_lower_str(s))
+}
+
+priv fn plain_bool(m: Map<str, std.json.Value>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn sandbox_of(env: std.sys.EnvMap, saved: Map<str, std.json.Value>) -> Sandbox {
+    let d = Sandbox {}
+    let from_env: Option<SandboxMode> = if env.get("AGENT_SANDBOX") is .Some(raw) { word<SandboxMode>(raw) } else { .None }
+    Sandbox {
+        mode: from_env ?? word_at<SandboxMode>(saved, "mode") ?? d.mode,
+        network: plain_bool(saved, "network") ?? d.network,
+        require_backend: plain_bool(saved, "requireBackend") ?? d.require_backend,
+    }
+}
+
+/// Each file's `toolCalling` comes first, then its `providerOptions`, where these settings once lived.
+priv fn tool_calling_of(t: Tiers) -> ToolCalling {
+    let places: Vec<Map<str, std.json.Value>> = []
+    for tier in t.all {
+        let own = section(tier, "toolCalling") ?? Map.new()
+        // The strategy has another name in the old place.
+        if own.shift_remove("strategy") is .Some(s) { own.insert("toolCallingStrategy", s) }
+        places.push(own)
+        places.push(section(tier, "providerOptions") ?? Map.new())
+    }
+    let strategy = strategy_word(t.env.get("COWORK_TOOL_CALLING_STRATEGY"))
+    for p in places {
+        if strategy is .Some(_) { break }
+        strategy = strategy_word(text_at(p, "toolCallingStrategy"))
+    }
+    ToolCalling {
+        code_mode: env_bool(t.env, "COWORK_CODE_MODE") ?? bool_in(places, "codeMode") ?? true,
+        deferred_tool_search: env_bool(t.env, "COWORK_DEFERRED_TOOL_SEARCH") ?? bool_in(places, "deferredToolSearch")
+            ?? true,
+        strategy: strategy ?? .Auto,
+    }
+}
+
+/// Fills in what the model's own defaults add to its provider's section.
+priv fn with_model_defaults(
+    options: Map<str, std.json.Value>,
+    provider: protocol.ProviderId,
+    defaults: Map<str, std.json.Value>,
+) -> Map<str, std.json.Value> {
+    let out = options.clone()
+    let own = merge_objects(defaults, section(options, provider.text()) ?? Map.new())
+    if own.is_empty() {
+        let _ = out.shift_remove(provider.text())
+    } else {
+        out.insert(provider.text(), object_value(own))
+    }
+    reconcile_reasoning_options(out, provider, defaults)
+}
+
+priv fn child_routing_of(
+    t: Tiers,
+    provider: protocol.ProviderId,
+    model: str,
+    registry: ModelRegistry,
+    paths: CoworkPaths,
+) -> ChildRouting needs { std.sys.Clock, std.sys.Fs } {
+    let mode: Option<protocol.ChildModelRoutingMode> = .None
+    for tier in t.all {
+        if mode is .Some(_) { break }
+        mode = word_at<protocol.ChildModelRoutingMode>(tier, "childModelRoutingMode")
+    }
+    // The later names are older.
+    let old_name = either(text_in(t.all, "preferredChildModel"), text_in(t.all, "subAgentModel"))
+    let preferred = either(text_in(t.all, "preferredChildModelRef"), move old_name)
+    let allowed = texts_in(t.all, "allowedChildModelRefs") ?? []
+    let routing = normalize_child_routing(provider, model, mode ?? .SameProvider, preferred, allowed)
+    registry.checked_child_routing(move routing, provider, model, paths)
+}
+
+priv fn profile_of(t: Tiers) -> Profile {
+    let trusted = section(t.inherited, "userProfile") ?? Map.new()
+    let any = section(t.merged, "userProfile") ?? Map.new()
+    Profile {
+        // These go into every system prompt, so a project can't write them.
+        instructions: text_at(trusted, "instructions") ?? "",
+        work: text_at(any, "work") ?? "",
+        details: text_at(any, "details") ?? "",
+    }
+}
+
+priv fn excluded_skills_of(t: Tiers) -> Vec<str> {
+    if t.env.get("AGENT_SKILL_IMPROVEMENT_EXCLUDED_SKILLS") is .Some(raw) { return comma_list(raw) }
+    texts_in(t.trusted, "skillImprovementExcludedSkills") ?? []
+}
+
+/// Whether the user switched off everything that reports over the network.
+pub fn network_telemetry_disabled(env: std.sys.EnvMap) -> bool {
+    env_bool(env, "COWORK_DISABLE_NETWORK_TELEMETRY") ?? false
+}
+
+/// The workspace can switch tracing off and label traces. It can't switch it on or say where they go.
+priv fn observability_of(t: Tiers) -> Observability {
+    let own = section(t.project, "observability") ?? Map.new()
+    let trusted = section(t.inherited, "observability") ?? Map.new()
+    let labels = [own.clone(), trusted.clone()]
+    let base_url = without_end_slashes(
+        env_text(t.env, "LANGFUSE_BASE_URL") ?? text_at_full(trusted, "baseUrl") ?? "https://cloud.langfuse.com")
+    let traces_url = "${base_url}/api/public/otel/v1/traces"
+    if network_telemetry_disabled(t.env) {
+        return Observability {
+            enabled: false, base_url, traces_url, public_key: .None, secret_key: .None, environment: .None,
+            release: .None, record_inputs: false, record_outputs: false,
+        }
+    }
+    let allowed = bool_like_at(t.project, "observabilityEnabled") ?? true
+    let record_all = env_bool(t.env, "AGENT_OBSERVABILITY_RECORD_PAYLOADS")
+    Observability {
+        enabled: env_bool(t.env, "AGENT_OBSERVABILITY_ENABLED")
+            ?? (allowed && (bool_in(t.trusted, "observabilityEnabled") ?? false)),
+        base_url,
+        traces_url,
+        public_key: either(env_text(t.env, "LANGFUSE_PUBLIC_KEY"), text_at_full(trusted, "publicKey")),
+        secret_key: either(env_text(t.env, "LANGFUSE_SECRET_KEY"), text_at_full(trusted, "secretKey")),
+        environment: either(env_text(t.env, "LANGFUSE_TRACING_ENVIRONMENT"), text_in(labels, "tracingEnvironment")),
+        release: either(env_text(t.env, "LANGFUSE_RELEASE"), text_in(labels, "release")),
+        record_inputs: env_bool(t.env, "AGENT_OBSERVABILITY_RECORD_INPUTS") ?? record_all
+            ?? ((bool_like_at(own, "recordInputs") ?? true) && (bool_like_at(trusted, "recordInputs") ?? false)),
+        record_outputs: env_bool(t.env, "AGENT_OBSERVABILITY_RECORD_OUTPUTS") ?? record_all
+            ?? ((bool_like_at(own, "recordOutputs") ?? true) && (bool_like_at(trusted, "recordOutputs") ?? false)),
+    }
+}
+
+/// The workspace can only make these stricter: `report_only` off, `strict_mode` on.
+priv fn harness_of(t: Tiers) -> HarnessGates {
+    let own = section(t.project, "harness") ?? Map.new()
+    let trusted = section(t.inherited, "harness") ?? Map.new()
+    HarnessGates {
+        report_only: env_bool(t.env, "AGENT_HARNESS_REPORT_ONLY")
+            ?? ((bool_like_at(trusted, "reportOnly") ?? true) && (bool_like_at(own, "reportOnly") ?? true)),
+        strict_mode: env_bool(t.env, "AGENT_HARNESS_STRICT_MODE")
+            ?? ((bool_like_at(trusted, "strictMode") ?? false) || (bool_like_at(own, "strictMode") ?? false)),
+    }
+}
+
+priv fn commands_of(merged: Map<str, std.json.Value>) -> Map<str, CommandTemplate> fails { Error } {
+    let out: Map<str, CommandTemplate> = Map.new()
+    if !merged.contains("command") { return out }
+    let all = section(merged, "command") ?? fail invalid("Invalid command config: expected object")
+    for (raw_name, value) in all.entries() {
+        let name = non_empty(raw_name) ?? fail invalid("Invalid command config: empty command name")
+        let entry = object_of(value) ?? fail invalid("Invalid command config: ${name} must be an object")
+        let template = text_at(entry, "template") ?? ""
+        let source: Option<CommandSource> = try wire.decode<CommandSource>(entry.get_cloned("source") ?? .Null)
+        if template.trim().is_empty() || source is .None {
+            fail invalid("Invalid command config: invalid template or source")
+        }
+        let note = entry.get_view("description")
+        if note is .Some(v) && !v.is_str() && !v.is_null() {
+            fail invalid("Invalid command config: the description of ${name} must be text")
+        }
+        out.insert(name, CommandTemplate { template, description: text_at(entry, "description"), source: source ?? .Command })
+    }
+    out
+}
+
+priv fn dirs_of(o: LoadOptions, t: Tiers, paths: CoworkPaths, project_cowork: str) -> ConfigDirs needs { std.sys.Fs } {
+    let memory_root = project_memory_dir(o.cwd, o.home)
+    let project_memory = join(memory_root, "memory")
+    let built_in_config = join(o.built_in_dir, "config")
+    let skills = [join(project_cowork, "skills"), paths.skills.clone()]
+    let all_skills: Vec<str> = []
+    for s in skills { all_skills.push(s.clone()) }
+    if !(env_bool(t.env, "COWORK_DISABLE_BUILTIN_SKILLS") ?? false) { all_skills.push(join(o.built_in_dir, "skills")) }
+    let cwd = canonicalize(o.cwd)
+    ConfigDirs {
+        working: env_text(t.env, "AGENT_WORKING_DIR") ?? o.cwd.clone(),
+        output: inside_workspace(either(env_text(t.env, "AGENT_OUTPUT_DIR"), text_in(t.all, "outputDirectory")), cwd),
+        uploads: inside_workspace(either(env_text(t.env, "AGENT_UPLOADS_DIR"), text_in(t.all, "uploadsDirectory")), cwd),
+        built_in: o.built_in_dir.clone(),
+        project_memory_db: join(memory_root, MEMORY_DB_NAME),
+        workspace_agents: join(o.cwd, ".agents"),
+        user_agents: join(o.home, ".agents"),
+        workspace_plugins: join(project_cowork, "plugins"),
+        user_plugins: join(paths.root, "plugins"),
+        skills: all_skills,
+        memory: [project_memory.clone(), join(paths.root, "memory")],
+        config: [project_cowork.clone(), paths.config.clone(), built_in_config],
+        project_cowork: project_cowork.clone(),
+        project_memory,
+        user: paths.clone(),
+    }
+}
+
+/// A folder setting, resolved from the workspace. One outside it becomes the workspace itself.
+priv fn inside_workspace(raw: Option<str>, cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(dir) = raw else { return .None }
+    let full = if is_abs(dir) { dir.clone() } else { join(cwd, dir) }
+    .Some(if is_inside(cwd, full) { full } else { cwd.clone() })
+}

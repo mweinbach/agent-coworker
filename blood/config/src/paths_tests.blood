@@ -1,0 +1,99 @@
+namespace config
+
+fn env_of(pairs: Vec<(str, str)>) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+test "windows_compare_key ignores the verbatim prefix and case" {
+    assert windows_compare_key(r"\\?\C:\Repo\A.txt") == windows_compare_key(r"c:\repo\a.txt")
+}
+
+test "plain_windows_path gives drive and share paths their plain form" {
+    assert plain_windows_path(r"\\?\C:\Users\me\project") == .Some(r"C:\Users\me\project")
+    assert plain_windows_path(r"\\?\d:\work\") == .Some(r"d:\work\")
+    assert plain_windows_path(r"\\?\C:\") == .Some(r"C:\")
+    assert plain_windows_path(r"\\?\UNC\server\share\dir") == .Some(r"\\server\share\dir")
+    assert plain_windows_path(r"\\?\UNC\server\share") == .Some(r"\\server\share")
+    assert plain_windows_path(r"\\?\C:\My Docs\notes.v2.md") == .Some(r"C:\My Docs\notes.v2.md")
+    assert plain_windows_path(r"\\?\C:\console\conf\com10\lpt") is .Some(_)
+    let fits = r"\\?\C:\".concat(std.text.repeat("a", 256))
+    assert plain_windows_path(fits).unwrap_or("").len() == 259
+    assert plain_windows_path(fits.concat("a")) == .None
+}
+
+test "plain_windows_path keeps the prefix where dropping it changes the meaning" {
+    for raw in [
+        r"C:\already\plain", r"\\server\share", r"\\?\Volume{0f2c5c1e-0000-0000-0000-100000000000}\dir",
+        r"\\?\GLOBALROOT\Device\HarddiskVolume1", r"\\?\C:", r"\\?\UNC\server", r"\\?\UNC\\share",
+        r"\\?\C:\dir\..\secret", r"\\?\C:\dir\.\file", r"\\?\C:\dir\\file", r"\\?\C:\dir/file",
+        r"\\?\C:\trailing.", r"\\?\C:\trailing ", r"\\?\C:\bad<name", r"\\?\C:\ads:stream",
+        r"\\?\C:\dir\CON", r"\\?\C:\dir\nul.txt", r"\\?\C:\dir\com1", r"\\?\C:\dir\COM²", r"\\?\C:\dir\LPT9.log",
+        r"\\?\UNC\server\share\aux",
+    ] {
+        assert plain_windows_path(raw) == .None
+    }
+}
+
+test "the home folder is the override, then HOME" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-home")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let other = tmp.join("other")?
+        let home = tmp.join("home")?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.Fs.make_dir_all(home)?
+        assert home_dir(env_of([("COWORK_HOME_OVERRIDE", " ${other} "), ("HOME", home.clone())])?) == canonicalize(other)
+        assert home_dir(env_of([("COWORK_HOME_OVERRIDE", "  "), ("HOME", home.clone())])?) == canonicalize(home)
+        assert home_dir(env_of([])?) == "."
+        let p = CoworkPaths.of_env(env_of([("HOME", home.clone())])?)
+        p.create()?
+        assert std.sys.Fs.lstat(p.auth)?.mode & 0o777 == 0o700
+        assert p.connections_file.ends_with("home/.cowork/auth/connections.json")
+        assert project_memory_dir(join(p.chats, "one"), canonicalize(home)) == join(p.chats, ".cowork")
+        assert project_memory_dir(other, canonicalize(home)) == join(other, ".cowork")
+    }
+}
+
+test "real paths follow links, keep missing parts and use the stored case" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-paths")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = canonicalize(tmp.path())
+        std.sys.Fs.make_dir_all("${root}/Real/inner")?
+        std.sys.Fs.symlink("${root}/Real/inner", "${root}/link")?
+        assert canonicalize("${root}/link/new/file") == "${root}/Real/inner/new/file"
+        assert canonicalize("${root}/link/../x") == "${root}/x"
+        assert canonicalize_physical("${root}/link/../x") == "${root}/Real/x"
+        assert canonicalize_physical("${root}/none/../x") == "${root}/x"
+        if std.os.target() is .MacOs { assert canonicalize("${root}/REAL/Inner/New") == "${root}/Real/inner/New" }
+
+        assert has_link("${root}/link/x")
+        assert !has_link("${root}/Real/inner/none")
+        assert is_inside("${root}/Real", "${root}/link/new")
+        assert is_inside("${root}/Real", "${root}/Real")
+        assert !is_strictly_inside("${root}/Real", "${root}/Real/")
+        assert !is_inside("${root}/Real", "${root}/Realm")
+        assert same_workspace(" ${root}/link ", "${root}/Real/inner")
+        assert !same_workspace("", "")
+
+        assert is_confined_below(root, "${root}/Real/inner/none/deeper")
+        assert !is_confined_below(root, "${root}/link/config.json")
+        assert !is_confined_below(root, "${root}/Real/../../x")
+        assert !is_confined_below("${root}/Real", "${root}/Realm")
+        // The root itself may be reached through a link.
+        assert is_confined_below("${root}/link", "${root}/link/a")
+    }
+}
+
+test "protected folders are found by name, whatever the case where case doesn't count" {
+    assert crosses_protected_in("/ws", "/ws/a/.git/config", .Linux)
+    assert !crosses_protected_in("/ws", "/ws/a/.GIT/config", .Linux)
+    assert crosses_protected_in("/ws", "/WS/a/.GIT/config", .MacOs)
+    assert crosses_protected_in("/ws", "/ws/.cowork", .MacOs)
+    assert !crosses_protected_in("/ws/.git", "/ws/.git", .Linux)
+    assert !crosses_protected_in("/ws", "/ws/.gitignore", .Linux)
+    assert !crosses_protected_in("/ws", "/other/.git", .Linux)
+}
+
+test "the page token is Rust's" {
+    assert html_render_token("tok", "att") == sha256_hex("cowork-html-render-v1:tok:att")
+    assert html_render_token("tok", "att").len() == 64
+}

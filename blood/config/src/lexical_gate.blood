@@ -1,0 +1,197 @@
+/// Path checks that read only the text, for use before any call to the file system.
+///
+/// Just resolving an untrusted path can leak: a Windows `\\server` path sends the user's credentials
+/// to that server, and `/net` on macOS mounts a remote disk. So these come first, and the caller checks
+/// the real path afterwards.
+namespace config
+
+/// Path forms that reach another machine or a raw device as soon as they're opened.
+@derive(Copy, Eq, Show)
+pub enum SpecialPath {
+    /// `\\server\share`, also as `//server/share` and `\\?\UNC\server\share`.
+    Unc,
+    /// `\\.\name`: pipes and raw disks.
+    Device,
+    /// `\\?\name` other than a plain drive.
+    Verbatim,
+    /// `/net/...` and `/Network/...`.
+    Automount,
+}
+
+/// A path split into its root and names, with `.` and `..` folded and Windows spellings unified.
+@derive(Eq, Show)
+pub struct LexicalPath {
+    pub kind: Option<SpecialPath>,
+    /// `/`, `c:\`, `c:` (relative to that drive's folder), `\` (on the current drive),
+    /// `\\server\share`, `\\.\name`, `\\?\name`, or nothing for a relative path.
+    pub root: str,
+    pub names: Vec<str>,
+}
+
+pub fn LexicalPath.parse(raw: str, flavor: std.path.PathFlavor) -> LexicalPath {
+    if flavor == .Windows { return parse_windows(raw) }
+    let rooted = raw.starts_with("/")
+    let names = folded_names(raw, "/")
+    let far = rooted && names.len() >= 2 && one_of(std.text.ascii_lower_str(names[0]), ["net", "network"])
+    LexicalPath {
+        kind: if far { .Some(.Automount) } else { .None },
+        root: if rooted { "/" } else { "" },
+        names,
+    }
+}
+
+priv fn parse_windows(raw: str) -> LexicalPath {
+    let s = std.text.lower(raw.replace("/", r"\"))
+    if s.starts_with(r"\\?\") || s.starts_with(r"\??\") {
+        let after = s[4..].clone()
+        if is_drive(after) { return on_drive(after) }
+        if after == "unc" || after.starts_with(r"unc\") { return on_share(after[3..]) }
+        return on_named(.Verbatim, r"\\?\", after)
+    }
+    if s.starts_with(r"\\.\") { return on_named(.Device, r"\\.\", s[4..]) }
+    if s.starts_with(r"\\") { return on_share(s[2..]) }
+    if is_drive(s) { return on_drive(s) }
+    LexicalPath {
+        kind: .None,
+        root: if s.starts_with(r"\") { r"\" } else { "" },
+        names: folded_names(s, r"\"),
+    }
+}
+
+priv fn on_drive(s: str) -> LexicalPath {
+    let root = if s.len() > 2 && s.byte(2) == '\\' { s[0..3] } else { s[0..2] }
+    LexicalPath { kind: .None, root: root.clone(), names: folded_names(s[root.len()..].clone(), r"\") }
+}
+
+priv fn on_named(kind: SpecialPath, prefix: str, after: str) -> LexicalPath {
+    let end = after.find(r"\") ?? after.len()
+    LexicalPath {
+        kind: .Some(kind),
+        root: prefix.concat(after[0..end]),
+        names: folded_names(after[end..].clone(), r"\"),
+    }
+}
+
+/// `..` can't climb out of the share, so server and share are part of the root.
+priv fn on_share(s: str) -> LexicalPath {
+    let root = r"\\"
+    let at: u64 = 0
+    for i in 0..2 {
+        while at < s.len() && s.byte(at) == '\\' { at += 1 }
+        if at == s.len() { break }
+        let end = s.find_from(r"\", at) ?? s.len()
+        if i == 1 { root.push(r"\") }
+        root.push(s[at..end])
+        at = end
+    }
+    LexicalPath { kind: .Some(.Unc), root, names: folded_names(s[at..].clone(), r"\") }
+}
+
+priv fn folded_names(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in s.split(sep) {
+        if name.is_empty() || name == "." { continue }
+        if name != ".." { out.push(name.clone()) } else if !out.is_empty() { out.truncate(out.len() - 1) }
+    }
+    out
+}
+
+/// Whether `p` is `root` or below it, name by name.
+pub fn LexicalPath.is_inside(p: LexicalPath, root: LexicalPath) -> bool {
+    if p.root != root.root || root.names.len() > p.names.len() { return false }
+    for i in 0..root.names.len() {
+        if p.names[i] != root.names[i] { return false }
+    }
+    true
+}
+
+/// `is_inside` ignoring case, for refusing paths: blocking too much is safe there.
+pub fn LexicalPath.is_inside_any_case(p: LexicalPath, root: LexicalPath) -> bool {
+    lower_path(p).is_inside(lower_path(root))
+}
+
+priv fn lower_path(p: LexicalPath) -> LexicalPath {
+    let names: Vec<str> = []
+    for n in p.names { names.push(std.text.ascii_lower_str(n)) }
+    LexicalPath { kind: p.kind, root: std.text.ascii_lower_str(p.root), names }
+}
+
+/// The names of `p` below `root`, or none if it isn't there.
+pub fn LexicalPath.names_below(p: LexicalPath, root: LexicalPath) -> Option<Vec<str>> {
+    if !p.is_inside(root) { return .None }
+    .Some(p.names.slice(root.names.len(), p.names.len()))
+}
+
+@derive(Copy, Eq, Show)
+pub enum LexicalVerdict {
+    Inside,
+    /// Reaches another machine or a device, and no root of the same form contains it.
+    Special { kind: SpecialPath },
+    Outside,
+}
+
+/// Judges the absolute path `target` against `roots`, which are trusted. Pass each root as written and
+/// as its real path (see `root_spellings`).
+pub fn lexical_verdict(target: str, roots: [str], flavor: std.path.PathFlavor) -> LexicalVerdict {
+    let path = LexicalPath.parse(target, flavor)
+    let found = false
+    for raw in roots {
+        let root = LexicalPath.parse(raw, flavor)
+        if root.root.is_empty() || !path.is_inside(root) { continue }
+        // `/` holds `/net/host` too, but doesn't vouch for it.
+        if path.kind is .Some(_) && root.kind is .None { continue }
+        found = true
+    }
+    if found { return .Inside }
+    if path.kind is .Some(kind) { .Special { kind } } else { .Outside }
+}
+
+/// Each root as written and as its real path.
+pub fn root_spellings(roots: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for root in roots {
+        if root.is_empty() { continue }
+        let written = std.path.normalize_in(std.path.host_flavor(), root)
+        out.push(canonicalize_physical(written))
+        out.push(written)
+    }
+    out
+}
+
+/// Joins an untrusted `raw` onto the absolute `base` by text alone. Anything with a root of its own
+/// comes back unchanged for `lexical_verdict` to judge.
+pub fn resolve_lexically(base: str, raw: str, flavor: std.path.PathFlavor) -> str {
+    let root = LexicalPath.parse(raw, flavor).root
+    if flavor == .Posix { return if root.is_empty() { "${base}/${raw}" } else { raw.clone() } }
+    if root.is_empty() { return base.concat(r"\").concat(raw) }
+    let of_base = LexicalPath.parse(base, .Windows).root
+    // Only a base like `c:\` says which drive `\x` and `c:x` mean.
+    if of_base.len() != 3 || !is_drive(of_base) { return raw.clone() }
+    if root == r"\" { return base[0..2].concat(raw) }
+    if root.len() == 2 && of_base.starts_with(root) { return base.concat(r"\").concat(raw[2..]) }
+    raw.clone()
+}
+
+/// Whether it's safe to touch the file system for the untrusted absolute `target`, which has to end up
+/// inside `root`. The caller must still check the real path.
+///
+/// A path on the same drive that only looks to be outside passes, because one folder can have two
+/// spellings on Windows (`RUNNER~1`, junctions).
+pub fn may_resolve(target: str, root: str) -> bool needs { std.sys.Fs } {
+    may_resolve_in(target, root_spellings([root.clone()]), std.path.host_flavor())
+}
+
+pub fn may_resolve_in(target: str, spellings: [str], flavor: std.path.PathFlavor) -> bool {
+    match lexical_verdict(target, spellings, flavor) {
+        .Inside => return true,
+        .Special { .. } => return false,
+        .Outside => {}
+    }
+    let path = LexicalPath.parse(target, flavor)
+    if path.root.is_empty() { return false }
+    for raw in spellings {
+        let root = LexicalPath.parse(raw, flavor)
+        if root.kind is .None && root.root == path.root { return true }
+    }
+    false
+}

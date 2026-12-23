@@ -1,0 +1,31 @@
+namespace config
+
+test "the specs list every provider in order" {
+    let specs = ProviderSpecs.bundled()?
+    assert specs.all().len() == protocol.ALL_PROVIDERS.len()
+    for i in 0..16 {
+        let p = protocol.ALL_PROVIDERS[i]
+        assert specs.all()[i].id == p
+        assert specs.of(p).id == p
+        assert protocol.ProviderId.parse(" ${p.text()} ") == .Some(p)
+        assert wire.encode<protocol.ProviderId>(p) == "\"${p.text()}\""
+    }
+    assert protocol.ProviderId.parse("unknown") == .None
+}
+
+test "each spec has what its transport and discovery need" {
+    for s in ProviderSpecs.bundled()?.all() {
+        assert !s.display_name.trim().is_empty()
+        assert !s.auth_methods.is_empty()
+        if s.discovery == .Api { assert s.discovery_base_url is .Some(_) && !s.api_key_env_vars.is_empty() }
+        if s.transport == .ChatCompletions { assert s.inference_base_url is .Some(_) }
+    }
+}
+
+test "a stored sandbox policy needs only its mode" {
+    assert wire.parse<Sandbox>("{\"mode\":\"read-only\"}")? == Sandbox { mode: .ReadOnly }
+    assert wire.parse<Sandbox>("{\"mode\":\"workspace-write\",\"network\":false}")? == Sandbox { network: false }
+    let none: Option<Sandbox> = try wire.parse<Sandbox>("{\"network\":false}")
+    assert none is .None
+    assert wire.encode<Sandbox>(Sandbox {}) == "{\"mode\":\"workspace-write\",\"network\":true,\"requireBackend\":false}"
+}

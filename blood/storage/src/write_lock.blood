@@ -30,18 +30,18 @@ pub linear struct WriteLock {
 pub fn WriteLock.acquire(root_dir: str, operation: str, options: WriteLockOptions) -> WriteLock needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, std.os.Errno, std.sys.IoError } {
-    let locks = path_in(root_dir, "locks")
-    ensure_private_dir(locks)?
-    let dir = path_in(locks, "session-db-write.lock")
+    let locks = config.join(root_dir, "locks")
+    config.ensure_private_dir(locks)?
+    let dir = config.join(locks, "session-db-write.lock")
     let owner_id = std.Uuid.v4()?.text()
     let started = std.sys.Clock.now()
     loop {
-        match (try std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR_MODE)) {
+        match (try std.sys.Fs.create_dir_mode(dir, config.PRIVATE_DIR_MODE)) {
             .Ok(_) => {
                 let wrote = try write_owner(dir, owner_id, operation)
                 if wrote is .Err(e) {
                     // Only an empty directory goes, so this can't remove another writer's lock.
-                    let _ = removed(dir)
+                    let _ = config.removed(dir)
                     fail e
                 }
                 return WriteLock { dir, owner_id }
@@ -81,16 +81,17 @@ priv fn clear_abandoned(locks: str, dir: str, options: WriteLockOptions) -> bool
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } {
     if !is_abandoned(dir, options.stale_ms) { return false }
-    let recovery: Option<FileLock> = try FileLock.acquire(
-        path_in(locks, "session-db-write.recovery"),
-        path_in(locks, "files"),
-        std.num.clamp(options.acquire_timeout_ms, 50, 5_000),
-        std.num.min(std.num.max(options.retry_ms, 1), 25),
+    let recovery: Option<config.FileLock> = try config.FileLock.acquire(
+        config.join(locks, "session-db-write.recovery"),
+        config.join(locks, "files"),
+        config.FileLockOptions {
+            timeout_ms: std.num.clamp(options.acquire_timeout_ms, 50, 5_000), retry_ms: std.num.min(options.retry_ms, 25),
+        },
     )
     match move recovery {
         .None => false,
         .Some(held) => {
-            defer FileLock.release(move held)
+            defer config.FileLock.release(move held)
             if !is_abandoned(dir, options.stale_ms) { return false }
             let id = try { std.Uuid.v4()?.text() } catch { std.os.Errno { .. } => return false }
             moved_away(dir, "${dir}.stale.${id}")
@@ -114,7 +115,7 @@ priv fn blocking_owner(dir: str) -> str needs { std.sys.Fs } {
 
 priv fn read_owner(dir: str) -> Option<LockOwner> needs { std.sys.Fs } {
     let read: Option<LockOwner> = try {
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path_in(dir, "owner.json"), 65_536)?
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(config.join(dir, "owner.json"), 65_536)?
         wire.parse<LockOwner>(bytes.to_str()?)?
     }
     let .Some(owner) = move read else { return .None }
@@ -126,7 +127,7 @@ priv fn read_owner(dir: str) -> Option<LockOwner> needs { std.sys.Fs } {
 priv fn write_owner(dir: str, owner_id: str, operation: str) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process
 } fails { std.sys.IoError } {
-    let now = now_iso()
+    let now = config.now_iso()
     let owner = LockOwner {
         pid: std.sys.Process.pid().to_u64(),
         started_at: now.clone(),
@@ -134,8 +135,8 @@ priv fn write_owner(dir: str, owner_id: str, operation: str) needs {
         owner_id: .Some(owner_id.clone()),
         operation: .Some(operation.clone()),
     }
-    let tmp = path_in(dir, ".owner.${owner_id}.tmp")
-    create_private_file(tmp)?
+    let tmp = config.join(dir, ".owner.${owner_id}.tmp")
+    config.create_private_file(tmp)?
     let saved = try {
         let fd = std.sys.Fs.open(tmp, .WriteOnlyNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -143,10 +144,10 @@ priv fn write_owner(dir: str, owner_id: str, operation: str) needs {
     }
     let placed = try {
         if saved is .Err(e) { fail e }
-        std.sys.Fs.rename(tmp, path_in(dir, "owner.json"))?
+        std.sys.Fs.rename(tmp, config.join(dir, "owner.json"))?
     }
     if placed is .Err(e) {
-        let _ = removed(tmp)
+        let _ = config.removed(tmp)
         fail e
     }
 }

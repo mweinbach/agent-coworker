@@ -1,0 +1,486 @@
+/// The models each provider offers. `config/models/<provider>/<model>.json` lists the ones we picked,
+/// and models.dev adds the rest and fills in what those files leave out.
+namespace config
+
+@derive(Eq)
+pub struct SupportedModel {
+    pub id: str,
+    pub provider: protocol.ProviderId,
+    pub display_name: str,
+    /// For people and prompts, such as `January 2026`.
+    pub knowledge_cutoff: str,
+    pub supports_image_input: bool,
+    /// The system prompt's file, or `default`.
+    pub prompt_template: str,
+    pub provider_options_defaults: Map<str, std.json.Value>,
+    /// None if the model has no efforts or we don't know them.
+    pub supported_reasoning_efforts: Option<Vec<str>>,
+    pub is_default: bool,
+    /// Where the entry comes from. Not for clients.
+    pub origin: ModelOrigin,
+}
+
+@derive(Eq)
+pub struct ModelOrigin {
+    /// Only models.dev lists it. We have no file for it.
+    pub catalog_only: bool = false,
+    /// models.dev's name for the line of models it belongs to, such as `claude-opus`.
+    pub family: Option<str> = .None,
+    pub release_date: Option<str> = .None,
+    /// Its id on models.dev, if a file says it's another one.
+    pub models_dev_id: Option<str> = .None,
+}
+
+/// One file in `config/models`. What it says beats models.dev, so it can also correct it.
+@derive(Eq, wire.Json)
+pub struct ModelOverlay {
+    pub id: str,
+    pub provider: protocol.ProviderId,
+    @wire.Json(default_json: "null") pub display_name: Option<str>,
+    @wire.Json(default_json: "null") pub knowledge_cutoff: Option<str>,
+    @wire.Json(default_json: "null") pub supports_image_input: Option<bool>,
+    @wire.Json(default_json: "null") pub prompt_template: Option<str>,
+    @wire.Json(default_json: "null") pub provider_options_defaults: Option<Map<str, std.json.Value>>,
+    @wire.Json(default_json: "null") pub supported_reasoning_efforts: Option<Vec<str>>,
+    @wire.Json(default_json: "null") pub is_default: Option<bool>,
+    @wire.Json(default_json: "null") pub models_dev_id: Option<str>,
+}
+
+/// The files of a `config/models` folder.
+pub struct ModelOverlays {
+    /// Sorted by provider and id.
+    pub items: Vec<ModelOverlay>,
+    /// Why files were skipped, in the order they were read. A build that must be complete checks this.
+    pub problems: Vec<str>,
+}
+
+/// Reads `<models_root>/<provider>/*.json`. Skips a file that can't be read, has a field we don't know,
+/// is in another provider's folder or repeats a model.
+pub fn ModelOverlays.read(models_root: str) -> ModelOverlays needs { std.sys.Fs } {
+    let out = ModelOverlays { items: [], problems: [] }
+    let folders = try { std.sys.Fs.list(models_root)? } catch {
+        e => {
+            out.problems.push("Failed to read model registry directory ${models_root}: ${e.kind.message()}")
+            return out
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for folder in folders {
+        let dir = join(models_root, folder.name)
+        if !is_folder(dir) { continue }
+        let files = try { std.sys.Fs.list(dir)? } catch {
+            e => {
+                out.problems.push("Failed to read provider model directory ${dir}: ${e.kind.message()}")
+                continue
+            }
+        }
+        for f in files {
+            if !f.name.ends_with(".json") || f.name == ".json" { continue }
+            let path = join(dir, f.name)
+            match (try read_overlay(path, folder.name)) {
+                .Ok(overlay) => {
+                    if seen.insert(model_ref(overlay.provider, std.text.ascii_lower_str(overlay.id))) {
+                        out.items.push(overlay.clone())
+                    } else {
+                        out.problems.push("Duplicate model manifest for (${overlay.provider.text()}, ${overlay.id}) at ${path}")
+                    }
+                }
+                .Err(e) => out.problems.push(e.why.clone()),
+            }
+        }
+    }
+    out.items.sort_by { a, b =>
+        let by_provider = a.provider.text().cmp(b.provider.text())
+        if by_provider is .Equal { a.id.cmp(b.id) } else { by_provider }
+    }
+    out
+}
+
+/// Follows links, so a provider's folder may be one.
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if st is .Ok(s) { s.kind is .Dir } else { false }
+}
+
+priv struct BadOverlay { why: str }
+
+priv fn read_overlay(path: str, folder: str) -> ModelOverlay needs { std.sys.Fs } fails { BadOverlay } {
+    let unread = "Failed to read model manifest ${path}"
+    let wrong = "Invalid model manifest ${path}"
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail BadOverlay { why: "${unread}: ${e.kind.message()}" } }
+    let text = try { std.text.from_utf8(bytes)? } catch { e => fail BadOverlay { why: "${unread}: not UTF-8" } }
+    let json = try { std.json.Value.parse(text)? } catch {
+        e => fail BadOverlay { why: "${wrong}: ${e.format_in(std.bytes.of_str(text))}" }
+    }
+    let overlay = try { wire.decode<ModelOverlay>(json)? } catch { e => fail BadOverlay { why: "${wrong}: ${e.message()}" } }
+    let provider = overlay.provider.text()
+    if provider != folder {
+        fail BadOverlay { why: "Model manifest ${path} declares provider \"${provider}\" inside directory \"${folder}\"" }
+    }
+    overlay
+}
+
+/// The model a file describes. models.dev fills the gaps.
+pub fn ModelOverlay.resolve(o: ModelOverlay, spec: ProviderSpec, catalog: ModelsDevSnapshot) -> SupportedModel {
+    let m = if catalog.model(spec, o.models_dev_id ?? o.id) is .Some(known) { catalog_model(known, spec) } else {
+        SupportedModel {
+            knowledge_cutoff: UNKNOWN_CUTOFF, supports_image_input: false, is_default: false, ..unlisted_model(o.provider, o.id)
+        }
+    }
+    m.id = o.id.clone()
+    m.origin.catalog_only = false
+    m.origin.models_dev_id = o.models_dev_id.clone()
+    if o.display_name is .Some(name) { m.display_name = name.clone() }
+    if o.knowledge_cutoff is .Some(cutoff) { m.knowledge_cutoff = cutoff.clone() }
+    if o.supports_image_input is .Some(yes) { m.supports_image_input = yes }
+    if o.prompt_template is .Some(template) { m.prompt_template = template.clone() }
+    if o.provider_options_defaults is .Some(options) { m.provider_options_defaults = options.clone() }
+    if o.supported_reasoning_efforts is .Some(efforts) { m.supported_reasoning_efforts = .Some(efforts.clone()) }
+    if o.is_default is .Some(yes) { m.is_default = yes }
+    m
+}
+
+priv const UNKNOWN_CUTOFF: str = "Unknown"
+
+/// What models.dev alone says about a model.
+priv fn catalog_model(known: ModelsDevModel, spec: ProviderSpec) -> SupportedModel {
+    SupportedModel {
+        display_name: known.name.clone(),
+        knowledge_cutoff: format_knowledge_cutoff(known.knowledge ?? "") ?? UNKNOWN_CUTOFF,
+        supports_image_input: known.takes_input("image"),
+        supported_reasoning_efforts: known.reasoning_efforts(spec),
+        is_default: false,
+        origin: ModelOrigin { catalog_only: true, family: known.family.clone(), release_date: known.release_date.clone() },
+        ..unlisted_model(spec.id, known.id)
+    }
+}
+
+/// A model we know only the id of. For Bedrock that is common, and we promise little about it.
+priv fn unlisted_model(provider: protocol.ProviderId, id: str) -> SupportedModel {
+    let bedrock = provider is .Bedrock
+    SupportedModel {
+        id: id.clone(),
+        provider,
+        display_name: id.clone(),
+        knowledge_cutoff: if bedrock { UNKNOWN_CUTOFF } else { "End of May 2025" },
+        supports_image_input: provider is .Google | .Openai | .Anthropic | .CodexCli | .ClaudeSdk | .AntigravityAcp,
+        prompt_template: if bedrock { "system.md" } else { "default" },
+        provider_options_defaults: Map.new(),
+        supported_reasoning_efforts: .None,
+        is_default: !bedrock,
+        origin: ModelOrigin {},
+    }
+}
+
+/// `curated` and then every models.dev model a provider offers that none of them covers.
+pub fn with_catalog_models(
+    curated: Vec<SupportedModel>,
+    specs: ProviderSpecs,
+    catalog: ModelsDevSnapshot,
+) -> Vec<SupportedModel> {
+    let out = curated.clone()
+    for spec in specs.all() {
+        let .Some(listed) = catalog.provider(spec) else { continue }
+        let own = curated.filter { m => m.provider == spec.id }
+        let covered: Set<str> = Set.new()
+        for m in own {
+            covered.insert(std.text.ascii_lower_str(m.id))
+            if m.origin.models_dev_id is .Some(id) { covered.insert(std.text.ascii_lower_str(id)) }
+        }
+        for known in listed.all() {
+            if !known.is_listable(spec) || covered.contains(std.text.ascii_lower_str(known.id)) { continue }
+            if legacy_model_alias(spec.id, known.id) is .Some(_) { continue }
+            out.push(like_curated(catalog_model(known, spec), known.can_reason(), own))
+        }
+    }
+    out
+}
+
+/// Gives a models.dev model what only our own files have: the prompt of the newest model in its family
+/// and the options of the provider's default model, as far as it takes them.
+priv fn like_curated(move m: SupportedModel, reasons: bool, curated: Vec<SupportedModel>) -> SupportedModel {
+    let newest: Option<str> = .None
+    let options: Option<Map<str, std.json.Value>> = .None
+    for c in curated {
+        if options is .None && c.is_default { options = .Some(c.provider_options_defaults.clone()) }
+        if m.origin.family is .None || c.origin.family != m.origin.family { continue }
+        let date = c.origin.release_date.clone() ?? ""
+        if newest is .Some(best) && date < best { continue }
+        newest = .Some(date)
+        m.prompt_template = c.prompt_template.clone()
+    }
+    let defaults = borrowed_option_defaults(m.provider, m.id, options ?? Map.new(), .Some(reasons))
+    if m.supported_reasoning_efforts is .Some(efforts) {
+        for key in ["reasoningEffort", "effort"] {
+            let .Some(usual) = text_at(defaults, key) else { continue }
+            if allowed_effort(usual, efforts) is .Some(effort) {
+                defaults.insert(key.clone(), text_value(effort))
+            } else { let _ = defaults.shift_remove(key) }
+        }
+    }
+    m.provider_options_defaults = defaults
+    m
+}
+
+/// The models to show before the user picks any: our own, and for each family of theirs the newest
+/// models.dev model that came out after them. So a new Opus shows up without everything else a
+/// provider lists.
+pub fn default_enabled_model_ids(models: [SupportedModel]) -> Set<str> {
+    let enabled: Set<str> = Set.new()
+    // The newest release of each family.
+    let curated: Map<str, str> = Map.new()
+    for m in models {
+        if m.origin.catalog_only { continue }
+        enabled.insert(m.id.clone())
+        let .Some((family, date)) = release_of(m) else { continue }
+        if date > (curated.get_cloned(family) ?? "") { curated.insert(family, date) }
+    }
+    let successors: Map<str, (str, str)> = Map.new()
+    for m in models {
+        if !m.origin.catalog_only { continue }
+        let .Some((family, date)) = release_of(m) else { continue }
+        let .Some(newest) = curated.get_view(family) else { continue }
+        let (best, id) = successors.get_cloned(family) ?? (newest.to_owned(), "")
+        if date > best || id != "" && date == best && m.id > id { successors.insert(family, (date, m.id.clone())) }
+    }
+    for (_, id) in successors.values() { enabled.insert(id.clone()) }
+    enabled
+}
+
+/// The model's family, as a key that differs between providers, and its release date.
+priv fn release_of(m: SupportedModel) -> Option<(str, str)> {
+    let (.Some(family), .Some(date)) = (m.origin.family.clone(), m.origin.release_date.clone()) else { return .None }
+    .Some((model_ref(m.provider, family), date))
+}
+
+/// Every model we know, by provider and id. Build a new one when the models.dev catalog changes.
+pub struct ModelRegistry {
+    priv models: Vec<SupportedModel>,
+    /// By `provider:id`.
+    priv by_ref: Map<str, u64>,
+    /// Each provider's default model, by provider id.
+    priv defaults: Map<str, u64>,
+}
+
+/// The registry for the `config/models` folder in `built_in_dir`. Unusable files are skipped.
+pub fn ModelRegistry.load(built_in_dir: str, specs: ProviderSpecs, catalog: ModelsDevSnapshot) -> ModelRegistry needs {
+    std.sys.Fs
+} {
+    let files = ModelOverlays.read(join(join(built_in_dir, "config"), "models"))
+    ModelRegistry.of_overlays(files.items, specs, catalog)
+}
+
+pub fn ModelRegistry.of_overlays(items: Vec<ModelOverlay>, specs: ProviderSpecs, catalog: ModelsDevSnapshot) -> ModelRegistry {
+    ModelRegistry.of_models(with_catalog_models([o.resolve(specs.of(o.provider), catalog) for o in items], specs, catalog))
+}
+
+/// Of two models with one id the first counts, and so does a provider's first default.
+pub fn ModelRegistry.of_models(models: Vec<SupportedModel>) -> ModelRegistry {
+    let out = ModelRegistry { models: [], by_ref: Map.new(), defaults: Map.new() }
+    for m in models {
+        let key = model_ref(m.provider, m.id)
+        if out.by_ref.contains(key) { continue }
+        let at = out.models.len()
+        out.by_ref.insert(key, at)
+        let provider = m.provider.text()
+        if m.is_default && !m.origin.catalog_only && !out.defaults.contains(provider) { out.defaults.insert(provider, at) }
+        out.models.push(m.clone())
+    }
+    out
+}
+
+pub fn ModelRegistry.all(r: ModelRegistry) -> [SupportedModel] { r.models.view_of() }
+
+/// A provider's models as lists show them: our own with the default first, then those only models.dev has.
+pub fn ModelRegistry.provider_models(r: ModelRegistry, provider: protocol.ProviderId) -> Vec<SupportedModel> {
+    let out = r.models.filter { m => m.provider == provider }
+    out.sort_by { a, b =>
+        let (x, y) = (list_rank(a), list_rank(b))
+        if x == y { a.id.cmp(b.id) } else { x.cmp(y) }
+    }
+    out
+}
+
+priv fn list_rank(m: SupportedModel) -> u64 { if m.origin.catalog_only { 2 } else if m.is_default { 0 } else { 1 } }
+
+/// The model with this id, or the one that took its place.
+pub fn ModelRegistry.get(r: ModelRegistry, provider: protocol.ProviderId, id: str) -> Option<view SupportedModel> {
+    let at = r.by_ref.get_cloned(model_ref(provider, current_model_id(provider, id))) ?? r.models.len()
+    r.models.get_view(at)
+}
+
+pub fn ModelRegistry.default_for(r: ModelRegistry, specs: ProviderSpecs, provider: protocol.ProviderId) -> SupportedModel {
+    if r.defaults.get_cloned(provider.text()) is .Some(at) { return r.models[at].clone() }
+    unlisted_model(provider, specs.of(provider).default_model)
+}
+
+/// The model to use when none is set. LM Studio has no fixed models, so its default is the one the
+/// server at the configured address and key listed last time. This never asks the server or writes
+/// anything.
+///
+/// `options` must be the trusted provider options, from which an address set by the project has
+/// already been taken out.
+pub fn ModelRegistry.default_model(
+    r: ModelRegistry,
+    specs: ProviderSpecs,
+    provider: protocol.ProviderId,
+    paths: CoworkPaths,
+    env: std.sys.EnvMap,
+    options: Map<str, std.json.Value>,
+) -> SupportedModel needs { std.sys.Clock, std.sys.Fs } {
+    if specs.of(provider).discovery != .Local { return r.default_for(specs, provider) }
+    let scope: Option<str> = .None
+    if provider is .Lmstudio { scope = .Some(lmstudio_endpoint(env, options, saved_api_key(paths, provider)).cache_scope()) }
+    let .Some(cache) = read_discovery_cache(paths, provider, scope) else { return r.default_for(specs, provider) }
+    for m in cache.models {
+        if m.is_default ?? false { return unlisted_model(provider, m.id) }
+    }
+    if cache.models.is_empty() { r.default_for(specs, provider) } else { unlisted_model(provider, cache.models[0].id) }
+}
+
+priv fn saved_api_key(paths: CoworkPaths, provider: protocol.ProviderId) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let store: Option<ConnectionStore> = try read_connections(paths)
+    if store is .Some(s) { s.api_key(provider) } else { .None }
+}
+
+/// The model for a configured id, or the default one if none is set or nobody knows the id.
+///
+/// An id that isn't in the registry can come from the provider's own list or from the models the user
+/// added. The provider's list wins, since it says more. For `options` see `default_model`.
+pub fn ModelRegistry.resolve(
+    r: ModelRegistry,
+    specs: ProviderSpecs,
+    provider: protocol.ProviderId,
+    requested: Option<str>,
+    paths: CoworkPaths,
+    env: std.sys.EnvMap,
+    options: Map<str, std.json.Value>,
+) -> SupportedModel needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(wanted) = non_empty(requested ?? "") else { return r.default_model(specs, provider, paths, env, options) }
+    let id = current_model_id(provider, wanted)
+    if r.get(provider, id) is .Some(known) { return known.to_owned() }
+    let spec = specs.of(provider)
+    // Local servers run whatever model the user has.
+    if spec.discovery == .Local { return unlisted_model(provider, id) }
+    if find_discovered_model(paths, provider, id) is .Some(found) { return r.discovered_model(specs, spec, found) }
+    if is_custom_model(paths, provider, id) {
+        let m = unlisted_model(provider, id)
+        m.provider_options_defaults = r.unlisted_option_defaults(specs, spec, id, .None)
+        return m
+    }
+    // Bedrock runs models no list names, such as those behind an inference profile.
+    if provider is .Bedrock { return unlisted_model(provider, id) }
+    r.default_for(specs, provider)
+}
+
+priv fn ModelRegistry.discovered_model(
+    r: ModelRegistry,
+    specs: ProviderSpecs,
+    spec: ProviderSpec,
+    found: CachedModel,
+) -> SupportedModel {
+    let m = unlisted_model(spec.id, found.id)
+    if found.knowledge_cutoff is .Some(cutoff) { m.knowledge_cutoff = cutoff.clone() }
+    if found.supports_image_input is .Some(yes) { m.supports_image_input = yes }
+    m.provider_options_defaults = r.unlisted_option_defaults(specs, spec, found.id, .Some(found.clone()))
+    if !lists_reasoning(spec) && !(spec.id is .CodexCli) { return m }
+    if non_empty(found.display_name) is .Some(_) { m.display_name = found.display_name.clone() }
+    if found.reasoning is .Some(reasoning) && reasoning.available_efforts is .Some(efforts) {
+        m.supported_reasoning_efforts = .Some(efforts.clone())
+    }
+    m
+}
+
+/// Whether the provider's list of models also says which ones reason.
+priv fn lists_reasoning(spec: ProviderSpec) -> bool { spec.discovery == .Api || spec.id is .AntigravityAcp }
+
+/// The default options of any model id, known or not.
+pub fn ModelRegistry.option_defaults(
+    r: ModelRegistry,
+    specs: ProviderSpecs,
+    provider: protocol.ProviderId,
+    id: str,
+    paths: CoworkPaths,
+) -> Map<str, std.json.Value> needs { std.sys.Fs } {
+    if r.get(provider, id) is .Some(known) { return known.provider_options_defaults.clone() }
+    let spec = specs.of(provider)
+    let found: Option<CachedModel> = if lists_reasoning(spec) { find_discovered_model(paths, provider, id) } else { .None }
+    r.unlisted_option_defaults(specs, spec, id, found)
+}
+
+priv fn ModelRegistry.unlisted_option_defaults(
+    r: ModelRegistry,
+    specs: ProviderSpecs,
+    spec: ProviderSpec,
+    id: str,
+    found: Option<CachedModel>,
+) -> Map<str, std.json.Value> {
+    let usual = r.default_for(specs, spec.id).provider_options_defaults
+    if found is .Some(m) && lists_reasoning(spec) { return m.option_defaults(spec.id, usual) }
+    borrowed_option_defaults(spec.id, id, usual, .None)
+}
+
+/// A model from the list the provider gave last time, by its id or its `model` name.
+///
+/// Bedrock's lists are saved per account and region, and the caller doesn't know which one applies, so
+/// the newest one that has the model counts.
+pub fn find_discovered_model(paths: CoworkPaths, provider: protocol.ProviderId, id: str) -> Option<CachedModel> needs { std.sys.Fs } {
+    let .Some(wanted) = non_empty(id) else { return .None }
+    if read_discovery_cache(paths, provider, .None) is .Some(cache) && model_in(cache, wanted) is .Some(m) { return .Some(m) }
+    if !(provider is .Bedrock) { return .None }
+    let dir = std.path.parent_in(std.path.host_flavor(), discovery_cache_path(paths, provider, .None)) ?? ""
+    let entries = std.sys.Fs.list(dir) ?? []
+    let files: Vec<(std.time.Timestamp, str)> = []
+    for e in entries {
+        if !e.name.starts_with("${provider.text()}-") || !e.name.ends_with(".json") { continue }
+        let path = join(dir, e.name)
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) { files.push((st.modified, path)) }
+    }
+    files.sort_by { a, b => b.0.cmp(a.0) }
+    for (_, path) in files {
+        let .Ok(text) = try read_text_bounded(path, MAX_STORE_BYTES) else { continue }
+        if parse_discovery_cache(text) is .Some(cache) && model_in(cache, wanted) is .Some(m) { return .Some(m) }
+    }
+    .None
+}
+
+priv fn model_in(cache: DiscoveryCache, id: str) -> Option<CachedModel> {
+    for m in cache.models {
+        if m.id == id || m.model == .Some(id.clone()) { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Whether the user added this id. If the store can't be read, nothing was added.
+fn is_custom_model(paths: CoworkPaths, provider: protocol.ProviderId, id: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let .Some(wanted) = non_empty(id) else { return false }
+    if !supports_custom_models(provider) { return false }
+    let store: Option<CustomModelStore> = try read_custom_models(paths)
+    if store is .Some(s) { s.has(provider, wanted) } else { false }
+}
+
+/// How settings name a model of any provider.
+fn model_ref(provider: protocol.ProviderId, id: str) -> str { "${provider.text()}:${id}" }
+
+/// The model that replaced `model_id`, if it was retired.
+pub fn legacy_model_alias(provider: protocol.ProviderId, model_id: str) -> Option<str> {
+    let id = model_id.trim()
+    match provider {
+        .Openai => if one_of(id, ["gpt-5.1", "gpt-5.2-codex"]) { .Some("gpt-5.4") } else { .None },
+        .CodexCli => {
+            let retired: [str; 6] = [
+                "gpt-5-codex", "gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-max", "gpt-5.1-codex-mini", "gpt-5.2-codex",
+            ]
+            if one_of(id, retired) { .Some("gpt-5.4") } else { .None }
+        }
+        .Google => match id {
+            "gemini-3-pro-preview" => .Some("gemini-3.1-pro-preview-customtools"),
+            "gemini-3.1-flash-lite-preview" => .Some("gemini-3.1-flash-lite"),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The trimmed id, or the one that replaced it.
+fn current_model_id(provider: protocol.ProviderId, id: str) -> str { legacy_model_alias(provider, id) ?? id.trim() }

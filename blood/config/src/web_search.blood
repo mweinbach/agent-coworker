@@ -1,0 +1,33 @@
+/// Which web search a turn uses. The prompt and the tools both ask here, so they always agree.
+namespace config
+
+/// Who answers Codex's web searches.
+@derive(Copy, Eq, wire.Json)
+pub enum WebSearchBackend { Native, Exa, Parallel, Perplexity }
+
+/// `codex-cli.webSearchBackend` in the provider options.
+pub fn codex_web_search_backend(options: Map<str, std.json.Value>) -> Option<WebSearchBackend> {
+    backend_at(options, "webSearchBackend")
+}
+
+/// The service Cowork's own search tool calls. Never `Native`.
+pub fn local_web_search_provider(options: Map<str, std.json.Value>) -> WebSearchBackend {
+    if codex_web_search_backend(options) is .Some(b) && b != .Native { return b }
+    if backend_at(options, "webSearchFallbackBackend") is .Some(b) && b != .Native { return b }
+    .Exa
+}
+
+/// Whether Gemini searches by itself: `google.nativeWebSearch` if set, otherwise unless Codex was
+/// given another backend.
+pub fn google_native_web_search(options: Map<str, std.json.Value>) -> bool {
+    if section(options, "google") is .Some(google) && bool_like_at(google, "nativeWebSearch") is .Some(on) {
+        return on
+    }
+    (codex_web_search_backend(options) ?? .Native) == .Native
+}
+
+priv fn backend_at(options: Map<str, std.json.Value>, key: str) -> Option<WebSearchBackend> {
+    let .Some(codex) = section(options, "codex-cli") else { return .None }
+    let .Some(raw) = codex.get_view(key) else { return .None }
+    try wire.decode<WebSearchBackend>(raw)
+}

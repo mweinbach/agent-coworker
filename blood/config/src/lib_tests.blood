@@ -1,0 +1,14 @@
+namespace config
+
+test "timestamps have exactly three decimals" {
+    assert iso_millis(std.time.Timestamp { ns: 0 }) == "1970-01-01T00:00:00.000Z"
+    assert iso_millis(std.time.Timestamp { ns: 1_005_999_999 }) == "1970-01-01T00:00:01.005Z"
+    assert iso_millis(std.time.Timestamp { ns: -1 }) == "1969-12-31T23:59:59.999Z"
+}
+
+test "space around a value goes, whatever kind it is" {
+    for (raw, want) in [(" a b\n", "a b"), ("\u{a0}sk-é\u{2003}", "sk-é"), ("x", "x")] {
+        assert non_empty(raw) == .Some(want.clone())
+    }
+    for raw in ["", " \t", "\u{a0}"] { assert non_empty(raw) is .None }
+}

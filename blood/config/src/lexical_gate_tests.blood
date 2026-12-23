@@ -1,0 +1,91 @@
+namespace config
+
+fn special(kind: SpecialPath) -> LexicalVerdict { LexicalVerdict.Special { kind } }
+
+test "Windows forms that reach other machines or devices are refused" {
+    let roots = [r"C:\Users\me\ws", r"\\?\C:\Users\me\ws"]
+    for (raw, kind) in [
+        (r"\\attacker.example\s\x", SpecialPath.Unc),
+        ("//attacker.example/s/x", .Unc),
+        (r"\/attacker.example\s", .Unc),
+        (r"\\attacker.example", .Unc),
+        (r"\\?\UNC\attacker.example\s\x", .Unc),
+        (r"\??\UNC\attacker.example\s\x", .Unc),
+        (r"\\.\pipe\attacker", .Device),
+        (r"\\.\UNC\attacker.example\s\x", .Device),
+        (r"\\.\C:\Users\me\ws\x", .Device),
+        (r"\\?\GLOBALROOT\Device\Mup\attacker.example\s\x", .Verbatim),
+        (r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x", .Verbatim),
+    ] {
+        assert lexical_verdict(raw, roots, .Windows) == special(kind)
+        assert !may_resolve_in(raw, roots, .Windows)
+    }
+}
+
+test "a share is allowed only inside a root on that share" {
+    let roots = [r"\\fileserver\proj"]
+    for raw in [
+        r"\\FileServer\Proj\src\a.rs", "//fileserver/proj/src/a.rs", r"\\?\UNC\fileserver\proj\a.rs",
+        r"\\fileserver\proj\..\..\a.rs",
+    ] {
+        assert lexical_verdict(raw, roots, .Windows) == .Inside
+    }
+    for raw in [r"\\fileserver\proj2\a", r"\\attacker\proj\a", r"\\fileserver\other"] {
+        assert lexical_verdict(raw, roots, .Windows) == special(.Unc)
+    }
+    assert lexical_verdict(r"C:\proj\a", roots, .Windows) == .Outside
+}
+
+test "Windows drive paths ignore case and the verbatim prefix" {
+    let roots = [r"\\?\C:\Users\me\ws"]
+    for raw in [
+        r"C:\Users\me\ws", r"c:\users\ME\WS\src\a.rs", "C:/Users/me/ws/src/a.rs", r"\\?\C:\Users\me\ws\a.rs",
+        r"C:\Users\me\ws\sub\..\a.rs",
+    ] {
+        assert lexical_verdict(raw, roots, .Windows) == .Inside
+    }
+    for raw in [
+        r"C:\Users\me\ws\..\.ssh\id_rsa", r"C:\Users\me\wsx\a", r"D:\Users\me\ws\a", r"C:Users\me\ws\a",
+        r"\Users\me\ws\a",
+    ] {
+        assert lexical_verdict(raw, roots, .Windows) == .Outside
+    }
+    // Another spelling on the same drive goes on to the real check. Another drive doesn't.
+    assert may_resolve_in(r"C:\USERS\RUNNER~1\ws\a", roots, .Windows)
+    assert !may_resolve_in(r"D:\x", roots, .Windows)
+}
+
+test "automounts are refused and containment goes name by name" {
+    let roots = ["/Users/me/ws"]
+    for raw in [
+        "/net/attacker.example/share/x", "/Network/Servers/attacker.example/x", "/NET/attacker/x",
+        "/Users/me/ws/../../../net/attacker/x",
+    ] {
+        assert lexical_verdict(raw, roots, .Posix) == special(.Automount)
+        assert lexical_verdict(raw, ["/"], .Posix) == special(.Automount)
+    }
+    assert lexical_verdict("/Users/me/ws/src/a.rs", roots, .Posix) == .Inside
+    assert lexical_verdict("/Users/me/ws/./src/../a.rs", roots, .Posix) == .Inside
+    for raw in ["/Users/me/.zshrc", "/Users/me/ws/../.zshrc", "/Users/me/wsx/a", "/net", "relative/path"] {
+        assert lexical_verdict(raw, roots, .Posix) == .Outside
+    }
+    assert lexical_verdict("/net/fileserver/proj/a.rs", ["/net/fileserver/proj"], .Posix) == .Inside
+    assert LexicalPath.parse(r"\\attacker\s\x", .Posix).kind == .None
+}
+
+test "raw paths join onto the base by text" {
+    assert resolve_lexically("/ws", "a/b", .Posix) == "/ws/a/b"
+    assert resolve_lexically("/ws", "/x", .Posix) == "/x"
+    assert resolve_lexically(r"C:\ws", r"a\b", .Windows) == r"C:\ws\a\b"
+    assert resolve_lexically(r"C:\ws", r"\x", .Windows) == r"C:\x"
+    assert resolve_lexically("C:/ws", "c:x", .Windows) == r"C:/ws\x"
+    assert resolve_lexically(r"C:\ws", "D:x", .Windows) == "D:x"
+    assert resolve_lexically(r"C:\ws", r"\\s\t", .Windows) == r"\\s\t"
+}
+
+test "names_below and is_inside_any_case" {
+    let root = LexicalPath.parse("/a/B", .Posix)
+    assert LexicalPath.parse("/a/B/c/d", .Posix).names_below(root) == .Some(["c", "d"])
+    assert LexicalPath.parse("/a/b/c", .Posix).names_below(root) == .None
+    assert LexicalPath.parse("/A/b/c", .Posix).is_inside_any_case(root)
+}

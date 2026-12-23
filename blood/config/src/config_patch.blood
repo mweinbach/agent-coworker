@@ -1,0 +1,294 @@
+/// Changes to the config files that a client asks for, and to the settings already loaded.
+namespace config
+
+@derive(Copy, Eq, wire.Json)
+pub struct ToolCallingPatch {
+    @wire.Json(optional) pub code_mode: Option<bool> = .None,
+    @wire.Json(optional) pub deferred_tool_search: Option<bool> = .None,
+    @wire.Json(optional) pub strategy: Option<protocol.ToolCallingStrategy> = .None,
+}
+
+@derive(Eq, wire.Json)
+pub struct ProfilePatch {
+    @wire.Json(optional) pub instructions: Option<str> = .None,
+    @wire.Json(optional) pub work: Option<str> = .None,
+    @wire.Json(optional) pub details: Option<str> = .None,
+}
+
+/// New values for settings, by the names they have in the config file. A field that is none changes
+/// nothing. To remove a setting, see `ConfigPatch.clear`.
+@derive(wire.Json)
+pub struct ConfigChanges {
+    @wire.Json(optional) pub provider: Option<protocol.ProviderId> = .None,
+    @wire.Json(optional) pub model: Option<str> = .None,
+    @wire.Json(optional) pub preferred_child_model: Option<str> = .None,
+    @wire.Json(optional) pub child_model_routing_mode: Option<protocol.ChildModelRoutingMode> = .None,
+    @wire.Json(optional) pub preferred_child_model_ref: Option<str> = .None,
+    @wire.Json(optional) pub allowed_child_model_refs: Option<Vec<str>> = .None,
+    @wire.Json(optional) pub enable_mcp: Option<bool> = .None,
+    @wire.Json(optional) pub enable_memory: Option<bool> = .None,
+    @wire.Json(optional) pub memory_require_approval: Option<bool> = .None,
+    @wire.Json(optional) pub advanced_memory: Option<bool> = .None,
+    @wire.Json(optional) pub memory_generation_model: Option<str> = .None,
+    @wire.Json(optional) pub skill_improvement_enabled: Option<bool> = .None,
+    @wire.Json(optional) pub skill_improvement_model: Option<str> = .None,
+    @wire.Json(optional) pub skill_improvement_scope: Option<protocol.SettingScope> = .None,
+    @wire.Json(optional) pub skill_improvement_excluded_skills: Option<Vec<str>> = .None,
+    @wire.Json(optional) pub observability_enabled: Option<bool> = .None,
+    @wire.Json(optional) pub backups_enabled: Option<bool> = .None,
+    @wire.Json(optional) pub workflow_max_concurrent_agents: Option<u64> = .None,
+    /// `.Some(.None)` is `null` in the file: no limit.
+    @wire.Json(optional) pub tool_output_overflow_chars: Option<Option<u64>> = .None,
+    @wire.Json(optional) pub user_name: Option<str> = .None,
+    @wire.Json(optional) pub feature_flags: Option<FeatureFlags> = .None,
+    @wire.Json(optional) pub user_profile: Option<ProfilePatch> = .None,
+    @wire.Json(optional) pub tool_calling: Option<ToolCallingPatch> = .None,
+    @wire.Json(optional) pub provider_options: Option<Map<str, std.json.Value>> = .None,
+}
+
+/// Settings a client can remove, so that the ones below apply again.
+@derive(Copy, Eq, Show)
+pub enum Clearable { MemoryGenerationModel, SkillImprovementModel, ToolOutputLimit, ToolCalling, ProviderOptions }
+
+/// `ToolCalling` and `ProviderOptions` are cleared before `set` applies, the others after.
+pub struct ConfigPatch {
+    pub set: ConfigChanges = ConfigChanges {},
+    pub clear: Vec<Clearable> = [],
+}
+
+/// Settings that hold for all workspaces, so they go into the user's config.
+priv const USER_KEYS: [str; 7] = [
+    "observabilityEnabled", "advancedMemory", "memoryGenerationModel", "skillImprovementEnabled", "skillImprovementModel",
+    "skillImprovementScope", "skillImprovementExcludedSkills",
+]
+
+/// Saves a patch to the workspace's config and, for settings in `USER_KEYS`, the user's config.
+pub fn save_config_patch(patch: ConfigPatch, project_cowork: str, user: CoworkPaths)
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    // Checked before anything is written, so a refused patch changes no file.
+    if !is_workspace_config_confined(project_cowork, .Some(user.root.clone())) {
+        fail Error.OutsidePermittedRoots { path: join(project_cowork, "config.json") }
+    }
+    let own = object_of(json_of<ConfigChanges>(patch.set)) ?? Map.new()
+    let shared: Map<str, std.json.Value> = Map.new()
+    for key in USER_KEYS {
+        if own.shift_remove(key) is .Some(v) { shared.insert(key.clone(), v) }
+    }
+    let user_clear: Vec<Clearable> = [c for c in patch.clear if is_user_setting(c)]
+    let own_clear: Vec<Clearable> = [c for c in patch.clear if !is_user_setting(c)]
+    // The user's config goes first, so that a workspace never acts on consent that isn't saved there.
+    if !shared.is_empty() || !user_clear.is_empty() {
+        let _ = change_config_file(user.config, user) { now => patched(now, shared, user_clear) }?
+    }
+    let consents = shared.contains("observabilityEnabled")
+    if own.is_empty() && own_clear.is_empty() && !consents { return }
+    let _ = change_config_file(project_cowork, user) { now =>
+        let next = patched(now, own, own_clear)
+        // Otherwise an old `false` here would keep winning.
+        if consents { let _ = next.shift_remove("observabilityEnabled") }
+        next
+    }?
+}
+
+priv fn is_user_setting(c: Clearable) -> bool { c is .MemoryGenerationModel | .SkillImprovementModel }
+
+priv fn json_of<T: wire.Json>(x: T) -> std.json.Value {
+    // `wire.encode` always writes valid JSON.
+    let v: Option<std.json.Value> = (try std.json.Value.parse(wire.encode<T>(x))).ok()
+    v ?? .Null
+}
+
+/// Rewrites the `config.json` in `dir` under its lock and says whether it changed. Only the user can read
+/// their own config.
+priv fn change_config_file(
+    dir: str,
+    user: CoworkPaths,
+    change: |Map<str, std.json.Value>| -> Map<str, std.json.Value>,
+) -> bool needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = join(dir, "config.json")
+    let lock = FileLock.acquire(path, file_lock_root(user.root), FileLockOptions {})?
+    defer FileLock.release(move lock)
+    let before = object_value(read_config_object(path)?)
+    let after = object_value(change(object_of(before) ?? Map.new()))
+    if after == before { return false }
+    let private = same_path(dir, user.config)
+    if private { ensure_private_dir(dir)? }
+    let mode: Option<u32> = if private { Option.Some(PRIVATE_FILE_MODE) } else { Option.None }
+    write_text_atomic(path, "${pretty(after)}\n", mode)?
+    true
+}
+
+/// `now` with the changes in `set` and without what `clear` names.
+fn patched(
+    now: Map<str, std.json.Value>,
+    set: Map<str, std.json.Value>,
+    clear: [Clearable],
+) -> Map<str, std.json.Value> {
+    let out = now.clone()
+    for c in clear {
+        match c {
+            .ToolCalling => {
+                let _ = out.shift_remove("toolCalling")
+                put_options(mut out, without_tool_calling(section(out, "providerOptions") ?? Map.new()))
+            }
+            .ProviderOptions => put_options(mut out, without_sections(section(out, "providerOptions") ?? Map.new())),
+            .MemoryGenerationModel | .SkillImprovementModel | .ToolOutputLimit => {}
+        }
+    }
+    for (key, value) in set.entries() {
+        match key {
+            "providerOptions" => {
+                let options = section(out, key) ?? Map.new()
+                put_options(mut out, with_sections(options, object_of(value) ?? Map.new()))
+            }
+            "userProfile" | "featureFlags" | "toolCalling" => {
+                let merged = merge_objects(section(out, key) ?? Map.new(), object_of(value) ?? Map.new())
+                if !merged.is_empty() { out.insert(key.clone(), object_value(merged)) }
+            }
+            _ => out.insert(key.clone(), value.clone()),
+        }
+    }
+    for c in clear {
+        match c {
+            .MemoryGenerationModel => { let _ = out.shift_remove("memoryGenerationModel") }
+            .SkillImprovementModel => { let _ = out.shift_remove("skillImprovementModel") }
+            .ToolOutputLimit => { let _ = out.shift_remove("toolOutputOverflowChars") }
+            .ToolCalling | .ProviderOptions => {}
+        }
+    }
+    out
+}
+
+priv fn put_options(mut m: Map<str, std.json.Value>, options: Map<str, std.json.Value>) {
+    if options.is_empty() {
+        let _ = m.shift_remove("providerOptions")
+    } else {
+        m.insert("providerOptions", object_value(options))
+    }
+}
+
+/// Lays the patch's editable sections on `options`. Each field replaces the old one whole, so
+/// `thinkingConfig: {}` clears it.
+priv fn with_sections(
+    options: Map<str, std.json.Value>,
+    patch: Map<str, std.json.Value>,
+) -> Map<str, std.json.Value> {
+    let out = options.clone()
+    for (name, value) in editable_sections(patch).entries() {
+        let new = object_of(value) ?? Map.new()
+        if new.is_empty() { continue }
+        let own = section(options, name) ?? Map.new()
+        for (key, v) in new.entries() { own.insert(key.clone(), v.clone()) }
+        out.insert(name.clone(), object_value(own))
+    }
+    out
+}
+
+/// The settings as they are once the patch applies, without reading the files again. They match what
+/// the next `load_config` returns, except for what `clear` lets through from the user's config.
+pub fn AgentConfig.with_patch(c: AgentConfig, patch: ConfigPatch, specs: ProviderSpecs) -> AgentConfig {
+    let s = patch.set.clone()
+    let d = c.clone()
+    let provider = s.provider ?? c.provider
+    let routing = c.child_routing.clone()
+    let options = c.provider_options.clone()
+    let tools = c.tool_calling
+    if patch.clear.contains(.ToolCalling) { tools = ToolCalling {} }
+    if patch.clear.contains(.ProviderOptions) { options = without_sections(options) }
+    let tool_patch = s.tool_calling ?? ToolCallingPatch {}
+    let profile = s.user_profile ?? ProfilePatch {}
+    let limit: Option<OutputLimit> = match s.tool_output_overflow_chars {
+        .Some(.Some(count)) => .Some(.Chars { count }),
+        .Some(.None) => .Some(.Unlimited),
+        .None => .None,
+    }
+    let clears_limit = patch.clear.contains(.ToolOutputLimit)
+    AgentConfig {
+        provider,
+        runtime: if provider == c.provider { c.runtime } else { runtime_for(specs.of(provider)) },
+        model: s.model ?? d.model,
+        child_routing: ChildRouting {
+            mode: s.child_model_routing_mode ?? routing.mode,
+            preferred_model: s.preferred_child_model ?? routing.preferred_model,
+            preferred_ref: s.preferred_child_model_ref ?? routing.preferred_ref,
+            allowed_refs: s.allowed_child_model_refs ?? routing.allowed_refs,
+        },
+        provider_options: with_sections(options, s.provider_options ?? Map.new()),
+        tool_calling: ToolCalling {
+            code_mode: tool_patch.code_mode ?? tools.code_mode,
+            deferred_tool_search: tool_patch.deferred_tool_search ?? tools.deferred_tool_search,
+            strategy: tool_patch.strategy ?? tools.strategy,
+        },
+        tool_output_limit: if clears_limit { c.inherited_tool_output_limit } else { limit ?? c.tool_output_limit },
+        project_tool_output_limit: if clears_limit { .None } else { either(limit, c.project_tool_output_limit) },
+        workflow_max_agents: workflow_agents(s.workflow_max_concurrent_agents ?? c.workflow_max_agents),
+        user_name: s.user_name ?? d.user_name,
+        user_profile: Profile {
+            instructions: profile.instructions ?? d.user_profile.instructions,
+            work: profile.work ?? d.user_profile.work,
+            details: profile.details ?? d.user_profile.details,
+        },
+        enable_mcp: s.enable_mcp ?? c.enable_mcp,
+        enable_memory: s.enable_memory ?? c.enable_memory,
+        memory_require_approval: s.memory_require_approval ?? c.memory_require_approval,
+        advanced_memory: s.advanced_memory ?? c.advanced_memory,
+        memory_generation_model: if patch.clear.contains(.MemoryGenerationModel) { .None }
+            else { either(s.memory_generation_model, d.memory_generation_model) },
+        skill_improvement_enabled: s.skill_improvement_enabled ?? c.skill_improvement_enabled,
+        skill_improvement_model: if patch.clear.contains(.SkillImprovementModel) { .None }
+            else { either(s.skill_improvement_model, d.skill_improvement_model) },
+        skill_improvement_scope: s.skill_improvement_scope ?? c.skill_improvement_scope,
+        skill_improvement_excluded_skills: s.skill_improvement_excluded_skills ?? d.skill_improvement_excluded_skills,
+        backups_enabled: s.backups_enabled ?? c.backups_enabled,
+        feature_flags: s.feature_flags ?? c.feature_flags,
+        observability: Observability { enabled: s.observability_enabled ?? c.observability.enabled, ..d.observability },
+        ..d
+    }
+}
+
+/// Settings that can hold a `provider:model` name.
+priv const MODEL_REF_KEYS: [str; 5] = [
+    "preferredChildModelRef", "preferredChildModel", "subAgentModel", "memoryGenerationModel", "skillImprovementModel",
+]
+
+/// Takes everything that names `provider` out of a config, so a disconnected provider no longer decides
+/// any default. Says whether the file changed. For a workspace, check `is_workspace_config_confined` first.
+pub fn forget_provider(dir: str, provider: protocol.ProviderId, user: CoworkPaths) -> bool
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError }
+{
+    change_config_file(dir, user) { now => without_provider(now, provider) }?
+}
+
+fn without_provider(now: Map<str, std.json.Value>, provider: protocol.ProviderId) -> Map<str, std.json.Value> {
+    let id = provider.text()
+    let prefix = "${id}:"
+    let out = now.clone()
+    if text_at(out, "provider") == .Some(id.clone()) {
+        let _ = out.shift_remove("provider")
+        let _ = out.shift_remove("model")
+    }
+    // The child model goes with its ref: it's the same model without the provider's name.
+    if (text_at(out, "preferredChildModelRef") ?? "").starts_with(prefix) { let _ = out.shift_remove("preferredChildModel") }
+    for key in MODEL_REF_KEYS {
+        if (text_at(out, key) ?? "").starts_with(prefix) { let _ = out.shift_remove(key) }
+    }
+    if out.get_view("allowedChildModelRefs") is .Some(.List { items }) {
+        let kept: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            if !(items[i].as_str() ?? "").starts_with(prefix) { kept.push(items[i].clone()) }
+        }
+        if kept.is_empty() {
+            let _ = out.shift_remove("allowedChildModelRefs")
+        } else {
+            out.insert("allowedChildModelRefs", json_of<Vec<std.json.Value>>(kept))
+        }
+    }
+    if section(out, "providerOptions") is .Some(options) {
+        let _ = options.shift_remove(id)
+        put_options(mut out, options)
+    }
+    out
+}

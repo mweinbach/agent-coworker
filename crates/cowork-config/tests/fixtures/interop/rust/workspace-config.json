@@ -1,0 +1,21 @@
+{
+  "allowedChildModelRefs": [
+    "openai:gpt-5.4"
+  ],
+  "model": "gpt-5.4",
+  "provider": "openai",
+  "providerOptions": {
+    "openai": {
+      "reasoningEffort": "high"
+    }
+  },
+  "toolCalling": {
+    "codeMode": true
+  },
+  "toolOutputOverflowChars": null,
+  "userName": "Zoë",
+  "userProfile": {
+    "work": "Research"
+  },
+  "workflowMaxConcurrentAgents": 4
+}

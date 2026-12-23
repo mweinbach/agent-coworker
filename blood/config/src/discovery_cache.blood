@@ -1,0 +1,264 @@
+/// The models each provider said it has, in `cache/models/<provider>[-<scope hash>].json`.
+namespace config
+
+/// How long a list counts as fresh: a day.
+pub const DISCOVERY_TTL_MS: i64 = 86_400_000
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum DiscoverySource { Api, LocalHttp, LocalCli, AppServer, Filesystem, Static }
+
+@derive(Eq, wire.Json)
+@wire.Json(open)
+pub struct CachedReasoning {
+    @wire.Json(optional) pub default_effort: Option<str> = .None,
+    @wire.Json(optional) pub available_efforts: Option<Vec<str>> = .None,
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(open)
+pub struct CachedModel {
+    pub id: str,
+    @wire.Json(optional) pub model: Option<str> = .None,
+    pub display_name: str,
+    @wire.Json(optional) pub description: Option<str> = .None,
+    @wire.Json(optional) pub knowledge_cutoff: Option<str> = .None,
+    @wire.Json(optional) pub supports_image_input: Option<bool> = .None,
+    @wire.Json(optional) pub is_default: Option<bool> = .None,
+    @wire.Json(optional) pub reasoning: Option<CachedReasoning> = .None,
+    /// Members that look like secrets are never kept.
+    @wire.Json(optional) pub runtime_options: Option<Map<str, std.json.Value>> = .None,
+    @wire.Json(optional) pub runtime_overrides: Option<Map<str, std.json.Value>> = .None,
+}
+
+@derive(Eq, wire.Json)
+@wire.Json(open)
+pub struct DiscoveryCache {
+    @wire.Json(always_json: "1") priv version: () = (),
+    pub provider: protocol.ProviderId,
+    pub source: DiscoverySource,
+    pub updated_at: str,
+    @wire.Json(optional) pub expires_at: Option<str> = .None,
+    pub models: Vec<CachedModel>,
+}
+
+/// What asking a provider for its models gave.
+pub struct Discovered {
+    pub source: DiscoverySource,
+    pub models: Vec<CachedModel>,
+    /// Now, if not set.
+    pub updated_at: Option<str> = .None,
+    /// Worked out from the time to live, if not set.
+    pub expires_at: Option<str> = .None,
+}
+
+priv fn discovery_dir(paths: CoworkPaths) -> str { join(join(paths.root, "cache"), "models") }
+
+/// `scope` tells apart the lists of one provider, such as those of two LM Studio servers. It may hold
+/// a key, so only its hash is in the name.
+pub fn discovery_cache_path(paths: CoworkPaths, p: protocol.ProviderId, scope: Option<str>) -> str {
+    let suffix = if scope is .Some(s) { "-${sha256_hex(s)}" } else { "" }
+    join(discovery_dir(paths), "${p.text()}${suffix}.json")
+}
+
+/// Reads the text of a cache file. None if anything about it is wrong.
+pub fn parse_discovery_cache(text: str) -> Option<DiscoveryCache> {
+    let json: Option<std.json.Value> = try std.json.Value.parse(text)
+    let root = object_of(json?)?
+    if !is_version_1(root) { return .None }
+    let models: Vec<std.json.Value> = []
+    let std.json.Value.List { items } = root.lookup("models")? else { return .None }
+    for i in 0..items.len() {
+        let m = object_of(items[i])?
+        if section(m, "reasoning") is .Some(r) { m.insert("reasoning", without_nulls(r)) }
+        models.push(without_nulls(m))
+    }
+    root.insert("models", std.json.Value.List { items: models.items })
+    let read: Option<DiscoveryCache> = try wire.decode<DiscoveryCache>(without_nulls(root))
+    let cache = read?
+    if !is_rfc3339(cache.updated_at) { return .None }
+    if cache.expires_at is .Some(at) && !is_rfc3339(at) { cache.expires_at = .None }
+    cache.models = tidy_models(cache.models)
+    .Some(cache)
+}
+
+pub fn read_discovery_cache(paths: CoworkPaths, p: protocol.ProviderId, scope: Option<str>) -> Option<DiscoveryCache> needs {
+    std.sys.Fs
+} {
+    let text: Option<str> = try read_text_bounded(discovery_cache_path(paths, p, scope), MAX_STORE_BYTES)
+    let cache = parse_discovery_cache(text?)?
+    if cache.provider == p { .Some(cache) } else { .None }
+}
+
+/// Whether the list hasn't expired. One without a date to expire on never counts as fresh.
+pub fn DiscoveryCache.is_fresh(c: DiscoveryCache, now: std.time.Timestamp) -> bool {
+    let .Some(at) = c.expires_at else { return false }
+    let expires: Option<std.time.Timestamp> = try std.time.parse_rfc3339(at)
+    if expires is .Some(t) { t.ns > now.ns } else { false }
+}
+
+/// Saves a list and returns it as saved. With `ttl_ms` 0 or less it is never fresh, unless `found`
+/// says when it expires.
+pub fn write_discovery_cache(
+    paths: CoworkPaths,
+    p: protocol.ProviderId,
+    scope: Option<str>,
+    found: Discovered,
+    ttl_ms: i64,
+) -> DiscoveryCache needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let cache = DiscoveryCache {
+        provider: p,
+        source: found.source,
+        updated_at: found.updated_at.clone() ?? iso_millis(now),
+        expires_at: found.expires_at.clone(),
+        models: tidy_models(found.models),
+    }
+    if cache.expires_at is .None && ttl_ms > 0 {
+        cache.expires_at = .Some(iso_millis(std.time.Timestamp { ns: now.ns + ttl_ms * 1_000_000 }))
+    }
+    ensure_private_dir(discovery_dir(paths))?
+    let text = pretty_text(wire.encode<DiscoveryCache>(cache))?
+    write_text_atomic(discovery_cache_path(paths, p, scope), "${text}\n", .Some(PRIVATE_FILE_MODE))?
+    cache
+}
+
+/// Deletes all of a provider's lists, whatever their scope, and says how many there were.
+pub fn clear_discovery_cache(paths: CoworkPaths, p: protocol.ProviderId) -> u64 needs { std.sys.Fs } {
+    let dir = discovery_dir(paths)
+    let count: u64 = 0
+    for file in std.sys.Fs.list(dir) ?? [] {
+        if is_cache_of(p, file.name) && removed(join(dir, file.name)) { count += 1 }
+    }
+    count
+}
+
+priv fn is_cache_of(p: protocol.ProviderId, name: str) -> bool {
+    if name == "${p.text()}.json" { return true }
+    let prefix = "${p.text()}-"
+    if !name.starts_with(prefix) || !name.ends_with(".json") { return false }
+    wire.Format.Sha256.holds(name[prefix.len()..name.len() - 5].clone())
+}
+
+/// Trims the models' texts and drops repeats, models without an id, and what mustn't be saved.
+priv fn tidy_models(models: Vec<CachedModel>) -> Vec<CachedModel> {
+    let out: Vec<CachedModel> = []
+    let seen: Set<str> = Set.new()
+    for m in models {
+        let id = m.id.trim()
+        if id.is_empty() || !seen.insert(id.clone()) { continue }
+        out.push(CachedModel {
+            model: non_empty(m.model.clone() ?? ""),
+            display_name: non_empty(m.display_name) ?? id.clone(),
+            description: non_empty(m.description.clone() ?? ""),
+            knowledge_cutoff: non_empty(m.knowledge_cutoff.clone() ?? ""),
+            supports_image_input: m.supports_image_input,
+            is_default: if m.is_default == .Some(true) { .Some(true) } else { .None },
+            reasoning: m.reasoning.clone(),
+            runtime_options: safe_record(m.runtime_options),
+            runtime_overrides: safe_record(m.runtime_overrides),
+            id,
+        })
+    }
+    out
+}
+
+// Runtime options come from the provider's server, so they are cut to size and lose their secrets.
+
+priv const MAX_DEPTH: u64 = 4
+priv const MAX_ITEMS: u64 = 100
+priv const MAX_CHARS: u64 = 4096
+
+priv fn safe_record(m: Option<Map<str, std.json.Value>>) -> Option<Map<str, std.json.Value>> {
+    let .Some(all) = m else { return .None }
+    let safe = safe_members(all, 0)
+    if safe.is_empty() { .None } else { .Some(safe) }
+}
+
+priv fn safe_members(m: Map<str, std.json.Value>, depth: u64) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    let keys = m.keys_view()
+    for i in 0..std.num.min(keys.len(), MAX_ITEMS) {
+        if keys[i].trim().is_empty() || is_secret_key(keys[i]) { continue }
+        let .Some(value) = m.get_view(keys[i]) else { continue }
+        if safe_value(value, depth + 1) is .Some(safe) { out.insert(keys[i].clone(), safe) }
+    }
+    out
+}
+
+priv fn safe_value(v: std.json.Value, depth: u64) -> Option<std.json.Value> {
+    if depth > MAX_DEPTH { return .None }
+    match v {
+        .Null | .Bool { .. } => .Some(v.clone()),
+        .Number { .. } => if v.as_f64() is .Some(_) { .Some(v.clone()) } else { .None },
+        .Str { value } => .Some(text_value(first_chars(value, MAX_CHARS))),
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..std.num.min(items.len(), MAX_ITEMS) {
+                if safe_value(items[i], depth + 1) is .Some(safe) { out.push(safe) }
+            }
+            .Some(std.json.Value.List { items: out })
+        }
+        .Object { .. } => .Some(object_value(safe_members(object_of(v) ?? Map.new(), depth))),
+    }
+}
+
+priv fn first_chars(s: str, n: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..n {
+        if at >= s.len() { break }
+        at += std.text.scalar_len(s.byte(at))
+    }
+    s[0..at].clone()
+}
+
+/// Whether a value under this key is probably a secret. Counts of tokens, such as `maxTokens`, aren't.
+/// The second look is for odd spellings such as `PassWord`.
+fn is_secret_key(key: str) -> bool {
+    has_secret_word(words_of_key(key)) || has_secret_word(words_of_key(std.text.lower(key)))
+}
+
+priv fn has_secret_word(words: Vec<str>) -> bool {
+    for i in 0..words.len() {
+        let before = if i > 0 { words[i - 1].clone() } else { "" }
+        if one_of(words[i], [
+            "authorization", "auth", "bearer", "credential", "credentials", "password", "passwords", "passwd",
+            "passphrase", "secret", "secrets", "apikey", "apikeys", "header", "headers", "cookie", "cookies", "jwt",
+            "privatekey",
+        ]) { return true }
+        if one_of(words[i], ["token", "tokens"]) && !one_of(before, [
+            "max", "min", "output", "input", "context", "budget", "prompt", "completion", "reasoning", "thinking",
+            "cache", "cached", "total", "limit", "window", "per", "default",
+        ]) { return true }
+        if one_of(words[i], ["key", "keys"]) && one_of(before, [
+            "api", "access", "private", "secret", "signing", "client", "encryption",
+        ]) { return true }
+    }
+    false
+}
+
+/// `openaiApiKey`, `openai_api_key` and `OpenAI-API-Key` as lower case words.
+priv fn words_of_key(key: str) -> Vec<str> {
+    let chars: Vec<std.text.Char> = []
+    for c in key.chars() { chars.push(std.text.Char(c)) }
+    let out: Vec<str> = []
+    let word = ""
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let is_part = std.text.is_alphanumeric(c)
+        // A capital starts a word after a small letter or a digit, or before a small letter.
+        let starts = is_capital(c) && i > 0 &&
+            (!is_capital(chars[i - 1]) || i + 1 < chars.len() && is_small(chars[i + 1]))
+        if (!is_part || starts) && !word.is_empty() {
+            out.push(word)
+            word = ""
+        }
+        if is_part { word.push_char(std.text.lower_char(c)) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn is_capital(c: std.text.Char) -> bool { std.text.lower_char(c) != c }
+
+priv fn is_small(c: std.text.Char) -> bool { std.text.upper_char(c) != c }

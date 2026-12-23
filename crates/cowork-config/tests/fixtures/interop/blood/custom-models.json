@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-23T03:09:25.821Z",
+  "providers": {
+    "openai": [
+      {
+        "id": "a-model",
+        "updatedAt": "2026-12-23T03:09:25.821Z"
+      },
+      {
+        "id": "org/modèle:1",
+        "updatedAt": "2026-12-23T03:09:25.816Z"
+      }
+    ]
+  }
+}

@@ -3,7 +3,8 @@
 #   - the Blood compiler, from its latest release, in ${BLOOD_HOME:-~/.blood}
 #   - vendor/psychoscript, from the tip of its `dev` branch
 #   - pkg/bsqlite, pkg/regex and pkg/verify, from the compiler's own release
-# Git ignores all three. Set BLOOD_VERSION=X.Y.Z to try an older compiler.
+# It also turns the JSON files in ../config into Blood code for the `config` package.
+# Git ignores all of it. Set BLOOD_VERSION=X.Y.Z to try an older compiler.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -35,5 +36,7 @@ for name in bsqlite regex verify; do
   rm -rf "pkg/$name"
   mv "$tmp/blood-$version/pkg/$name" pkg/
 done
+
+config/embed.sh
 
 echo "Blood $version, psychoscript $(git -C "$psychoscript" rev-parse --short HEAD)"

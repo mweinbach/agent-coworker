@@ -1,0 +1,359 @@
+namespace config
+
+pub const HOME_OVERRIDE_ENV: str = "COWORK_HOME_OVERRIDE"
+/// Folders that stay read-only even inside a writable root.
+pub const PROTECTED_DIRS: [str; 2] = [".git", ".cowork"]
+/// Existing installs keep their memories in files with this name.
+pub const MEMORY_DB_NAME: str = "memory.sqlite"
+
+/// The name Node gives this system, as stored data and prompts use it.
+pub fn host_platform() -> str {
+    match std.os.target() {
+        .Windows => "win32",
+        .MacOs => "darwin",
+        _ => "linux",
+    }
+}
+
+/// Whether file names on `os` normally ignore case.
+fn ignores_case(os: std.os.Os) -> bool { os is .MacOs | .Windows }
+
+pub fn join(dir: str, name: str) -> str {
+    std.path.join_in(std.path.host_flavor(), dir, name)
+}
+
+priv fn parent(path: str) -> Option<str> { try std.path.parent_in(std.path.host_flavor(), path) }
+
+priv fn is_abs(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// Makes `path` absolute and folds `.` and `..` without looking at links.
+pub fn absolute(path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let full = if is_abs(path) { path.clone() } else { join(try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { .. } => "/"
+    }, path) }
+    std.path.normalize_in(flavor, full)
+}
+
+/// The real path of `path`, with links followed. Parts that don't exist yet are kept as written.
+///
+/// Like Rust, `..` is folded before links are followed. `canonicalize_physical` does it after.
+pub fn canonicalize(path: str) -> str needs { std.sys.Fs } { resolve_existing(absolute(path)) }
+
+/// Like `canonicalize`, but `link/..` is the parent of what `link` points to, as the kernel sees it.
+pub fn canonicalize_physical(path: str) -> str needs { std.sys.Fs } {
+    let whole = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => physical_parts(path) }
+    resolve_existing(whole)
+}
+
+/// For a path `resolve` refuses, such as one with `..` after a missing folder.
+priv fn physical_parts(path: str) -> str needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let at = if is_abs(path) { root_of(path) } else { "" }
+    for part in parts_of(path[at.len()..]) {
+        if part == ".." {
+            let real = try { std.sys.Fs.resolve(at)? } catch { std.sys.IoError { .. } => at.clone() }
+            at = parent(real) ?? real
+        } else {
+            at = if at.is_empty() { part.clone() } else { std.path.join_in(flavor, at, part) }
+        }
+    }
+    at
+}
+
+priv fn root_of(path: str) -> str {
+    let at = path.clone()
+    while parent(at) is .Some(up) { at = up }
+    at
+}
+
+/// Non-empty parts of a path, without `.`.
+priv fn parts_of(path: str) -> Vec<str> {
+    let flavor = std.path.host_flavor()
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && !std.path.is_sep_in(flavor, path.byte(i)) { continue }
+        let part = path[from..i].clone()
+        if !part.is_empty() && part != "." { out.push(part) }
+        from = i + 1
+    }
+    out
+}
+
+priv fn resolve_existing(path: str) -> str needs { std.sys.Fs } {
+    let tail: Vec<str> = []
+    let at = path.clone()
+    loop {
+        if (try std.sys.Fs.resolve(at)) is .Ok(real) {
+            let out = stored_spelling(plain_windows_path(real) ?? real)
+            while tail.len() > 0 { out = join(out, tail.pop() ?? "") }
+            return out
+        }
+        let name = try { std.path.file_name_in(std.path.host_flavor(), at)? } catch { NotFound => return path.clone() }
+        let .Some(up) = parent(at) else { return path.clone() }
+        tail.push(name)
+        at = up
+    }
+}
+
+/// Spells the folders of a real path the way macOS stores them, as Rust's `canonicalize` does.
+/// Without it `/users/me` and `/Users/me` would be two workspaces. A file's own name keeps the case
+/// it was given.
+priv fn stored_spelling(real: str) -> str needs { std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return real.clone() }
+    let tail: Vec<str> = []
+    let at = real.clone()
+    loop {
+        if std.sys.pal_watch_darwin_canonical(at) is .Some(stored) {
+            while tail.len() > 0 { stored = join(stored, tail.pop() ?? "") }
+            return stored
+        }
+        let name = try { std.path.file_name(at)? } catch { NotFound => return real.clone() }
+        let .Some(up) = parent(at) else { return real.clone() }
+        tail.push(name)
+        at = up
+    }
+}
+
+priv fn starts_at(path: str, dir: str, os: std.os.Os) -> bool {
+    if os is .Windows {
+        let (p, d) = (std.text.lower(path), std.text.lower(dir))
+        return p == d || std.path.is_under_in(.Windows, p, d)
+    }
+    path == dir || std.path.is_under_in(.Posix, path, dir)
+}
+
+/// Whether `child` is `parent` or inside it, once links are followed.
+pub fn is_inside(parent: str, child: str) -> bool needs { std.sys.Fs } {
+    starts_at(canonicalize(child), canonicalize(parent), std.os.target())
+}
+
+/// Whether `child` is inside `parent` and not `parent` itself.
+pub fn is_strictly_inside(parent: str, child: str) -> bool needs { std.sys.Fs } {
+    is_inside(parent, child) && !same_path(parent, child)
+}
+
+pub fn same_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let (x, y) = (canonicalize(a), canonicalize(b))
+    if std.os.target() is .Windows { std.text.eq_ignore_ascii_case(x, y) } else { x == y }
+}
+
+/// `same_path` for workspaces a client names. A blank one matches nothing.
+pub fn same_workspace(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let (.Some(x), .Some(y)) = (non_empty(a), non_empty(b)) else { return false }
+    same_path(x, y)
+}
+
+/// One key for all spellings of a path, for finding duplicates.
+pub fn canonical_key(path: str) -> str needs { std.sys.Fs } {
+    let real = canonicalize(path)
+    if ignores_case(std.os.target()) { std.text.lower(real) } else { real }
+}
+
+/// Whether a link stands anywhere in `path`.
+pub fn has_link(path: str) -> bool needs { std.sys.Fs } {
+    let at = path.clone()
+    loop {
+        if is_link(at) { return true }
+        let .Some(up) = parent(at) else { return false }
+        if up == at || up.is_empty() { return false }
+        at = up
+    }
+}
+
+fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(s) { s.kind is .Symlink } else { false }
+}
+
+/// Whether `path` is inside `root` with no link on the way down from it. `root` itself may be reached
+/// through one. Parts that don't exist yet are fine.
+///
+/// An untrusted project must not point `<cwd>/.cowork` at the user's own settings.
+pub fn is_confined_below(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !starts_at(path, root, std.os.target()) { return false }
+    let at = root.clone()
+    for part in parts_of(path[root.len()..]) {
+        if part == ".." { return false }
+        at = join(at, part)
+        match (try std.sys.Fs.lstat(at)) {
+            .Ok(st) => if st.kind is .Symlink { return false },
+            .Err(e) => {
+                if !(e.kind is .NotFound) { return false }
+                break
+            }
+        }
+    }
+    is_inside(root, path)
+}
+
+/// Whether `target` goes through `.git` or `.cowork` below `base`. Looks only at the text.
+pub fn crosses_protected_dir(base: str, target: str) -> bool needs { std.sys.Fs } {
+    crosses_protected_in(absolute(base), absolute(target), std.os.target())
+}
+
+fn crosses_protected_in(base: str, target: str, os: std.os.Os) -> bool {
+    let fold = ignores_case(os)
+    let (b, t) = if fold { (std.text.lower(base), std.text.lower(target)) } else { (base.clone(), target.clone()) }
+    if b == t || !starts_at(t, b, os) { return false }
+    for part in parts_of(t[b.len()..]) {
+        if one_of(part, PROTECTED_DIRS) { return true }
+    }
+    false
+}
+
+/// The longest path Windows takes without the `\\?\` prefix.
+priv const WINDOWS_MAX_PLAIN_PATH: u64 = 259
+
+/// Lower case and without a `\\?\` prefix, so all of Windows's spellings of a path compare equal.
+pub fn windows_compare_key(path: str) -> str { std.text.lower(plain_windows_path(path) ?? path) }
+
+/// `\\?\C:\dir` as `C:\dir`, and `\\?\UNC\server\share` as `\\server\share`. None when the plain form
+/// would mean something else or there isn't one.
+pub fn plain_windows_path(raw: str) -> Option<str> {
+    let plain = ""
+    let rest = ""
+    if raw.starts_with(r"\\?\UNC\") {
+        rest = raw[8..].clone()
+        let names = rest.split(r"\")
+        if names.len() < 2 || names[0].is_empty() || names[1].is_empty() { return .None }
+        plain = r"\\".concat(rest)
+    } else {
+        if !raw.starts_with(r"\\?\") { return .None }
+        plain = raw[4..].clone()
+        if plain.len() < 3 || !is_drive(plain) || plain.byte(2) != '\\' { return .None }
+        rest = plain[3..].clone()
+    }
+    if plain.len() > WINDOWS_MAX_PLAIN_PATH || rest.contains("/") { return .None }
+    if rest.ends_with(r"\") { rest = rest[0..rest.len() - 1].clone() }
+    if rest.is_empty() { return .Some(plain) }
+    for name in rest.split(r"\") {
+        if !is_plain_windows_name(name) { return .None }
+    }
+    .Some(plain)
+}
+
+fn is_drive(s: str) -> bool {
+    if s.len() < 2 || s.byte(1) != ':' { return false }
+    let c = std.text.ascii_lower(s.byte(0))
+    c >= 'a' && c <= 'z'
+}
+
+priv fn is_plain_windows_name(name: str) -> bool {
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || "<>:\"|?*".contains(std.text.from_scalar(c.to_u32())) && c < 128 { return false }
+    }
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim_end())
+    if one_of(stem, ["con", "prn", "aux", "nul", "conin$", "conout$"]) { return false }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return true }
+    // COM1 to COM9, also with superscript digits.
+    let port = stem[3..].clone()
+    !(port.len() == 1 && port.byte(0) >= '0' && port.byte(0) <= '9' || one_of(port, ["¹", "²", "³"]))
+}
+
+/// The user's home folder: `COWORK_HOME_OVERRIDE` if set, then `HOME` (`USERPROFILE` on Windows).
+pub fn home_dir(env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
+    if env_text(env, HOME_OVERRIDE_ENV) is .Some(dir) { return canonicalize(dir) }
+    let name = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+    if env_text(env, name) is .Some(dir) { return canonicalize(dir) }
+    "."
+}
+
+/// A trimmed variable, or none if it's unset or blank.
+fn env_text(env: std.sys.EnvMap, name: str) -> Option<str> {
+    let .Some(v) = env.get(name) else { return .None }
+    non_empty(v)
+}
+
+/// Where this system keeps settings of applications.
+pub fn system_config_dir(env: std.sys.EnvMap) -> Option<str> {
+    SystemDir { windows: "APPDATA", mac: "Library/Application Support", xdg: "XDG_CONFIG_HOME", other: ".config" }.find(env)
+}
+
+pub fn system_data_dir(env: std.sys.EnvMap) -> Option<str> {
+    SystemDir { windows: "LOCALAPPDATA", mac: "Library/Application Support", xdg: "XDG_DATA_HOME", other: ".local/share" }.find(env)
+}
+
+pub fn system_cache_dir(env: std.sys.EnvMap) -> Option<str> {
+    SystemDir { windows: "LOCALAPPDATA", mac: "Library/Caches", xdg: "XDG_CACHE_HOME", other: ".cache" }.find(env)
+}
+
+/// What a system folder is called on each system: a variable on Windows, a folder in the home folder
+/// on macOS, and on Linux a variable with a folder in the home folder to fall back on.
+priv struct SystemDir { windows: str, mac: str, xdg: str, other: str }
+
+priv fn SystemDir.find(d: SystemDir, env: std.sys.EnvMap) -> Option<str> {
+    let os = std.os.target()
+    if os is .Windows { return env_text(env, d.windows) }
+    if !(os is .MacOs) && env_text(env, d.xdg) is .Some(dir) && is_abs(dir) { return .Some(dir) }
+    let .Some(home) = env_text(env, "HOME") else { return .None }
+    .Some(join(home, if os is .MacOs { d.mac } else { d.other }))
+}
+
+/// Everything under `~/.cowork`.
+@derive(Eq, Show)
+pub struct CoworkPaths {
+    pub root: str,
+    pub auth: str,
+    pub codex_auth: str,
+    pub config: str,
+    pub sessions: str,
+    pub logs: str,
+    pub skills: str,
+    pub memories: str,
+    pub runtime: str,
+    pub bin: str,
+    pub chats: str,
+    pub connections_file: str,
+}
+
+pub fn CoworkPaths.of_home(home: str) -> CoworkPaths {
+    let root = join(home, ".cowork")
+    let auth = join(root, "auth")
+    CoworkPaths {
+        codex_auth: join(auth, "codex-cli"),
+        connections_file: join(auth, "connections.json"),
+        auth,
+        config: join(root, "config"),
+        sessions: join(root, "sessions"),
+        logs: join(root, "logs"),
+        skills: join(root, "skills"),
+        memories: join(root, "memories"),
+        runtime: join(root, "runtime"),
+        bin: join(root, "bin"),
+        chats: join(root, "chats"),
+        root,
+    }
+}
+
+pub fn CoworkPaths.of_env(env: std.sys.EnvMap) -> CoworkPaths needs { std.sys.Fs } {
+    CoworkPaths.of_home(home_dir(env))
+}
+
+/// Creates the folders every install has, readable only by the owner.
+pub fn CoworkPaths.create(p: CoworkPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_private_dir(p.root)?
+    ensure_private_dir(p.auth)?
+    ensure_private_dir(p.config)?
+    ensure_private_dir(p.sessions)?
+    ensure_private_dir(p.logs)?
+    ensure_private_dir(p.skills)?
+    ensure_private_dir(p.memories)?
+}
+
+/// The `.cowork` folder that holds a workspace's memories. All one-off chats share one.
+pub fn project_memory_dir(cwd: str, home: str) -> str needs { std.sys.Fs } {
+    let chats = CoworkPaths.of_home(home).chats
+    join(if is_strictly_inside(chats, cwd) { chats } else { cwd.clone() }, ".cowork")
+}
+
+/// A token that opens one attachment's page and nothing else, so an embedded page never sees the
+/// server's own token.
+pub fn html_render_token(browser_token: str, attachment_id: str) -> str {
+    sha256_hex("cowork-html-render-v1:${browser_token}:${attachment_id}")
+}
+
+fn sha256_hex(s: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s))) }

@@ -1,0 +1,12 @@
+/// `config`: Cowork's paths, settings, provider catalog and JSON stores, ported from `crates/cowork-config`.
+Package {
+    name: "config"
+    src: "src"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "protocol" }
+        Dep { name: "wire" }
+    ]
+    test_caps: [.Env]
+}

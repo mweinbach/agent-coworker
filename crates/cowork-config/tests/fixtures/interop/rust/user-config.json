@@ -1,0 +1,5 @@
+{
+  "memoryGenerationModel": "gpt-5.4-mini",
+  "observabilityEnabled": true,
+  "skillImprovementScope": "all"
+}

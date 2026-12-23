@@ -1,0 +1,191 @@
+namespace config
+
+/// Why `parse_connections` refuses `text`, or `read`.
+fn connections_refusal(text: str) -> str {
+    try {
+        let _ = parse_connections(text, "c.json")?
+        "read"
+    } catch { e => e.message() }
+}
+
+/// `connections.json` with one entry under `key`.
+fn one_connection(key: str, entry: str) -> str {
+    "{\"version\":1,\"updatedAt\":\"2026-01-01T00:00:00Z\",\"services\":{\"${key}\":${entry}}}"
+}
+
+/// Whether `try f()` failed, for an `f` with several failure types. `T` must be written out.
+fn store_failed<T>(got: Option<T>) -> bool { got is .None }
+
+fn anthropic_connection() -> StoredConnection {
+    StoredConnection {
+        service: .Anthropic, mode: .ApiKey, api_key: .Some("sk-ant-new"), updated_at: "2026-01-02T00:00:00.000Z",
+    }
+}
+
+/// Puts a file over the size limit at `path` without writing all of it.
+fn write_oversized(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, std.text.repeat(" ", MAX_STORE_BYTES + 1))?
+}
+
+const LEGACY_CONNECTIONS: str = r#"{
+  "version": 1,
+  "updatedAt": "2026-01-01T00:00:00.123456+00:00",
+  "services": {
+    " openai ": {
+      "service": " openai ",
+      "mode": "api_key",
+      "methodId": null,
+      "apiKey": " sk-openai ",
+      "somethingNew": 1,
+      "updatedAt": "2026-01-01T00:00:00.123456789+00:00"
+    },
+    "retired-provider": { "service": "retired-provider", "apiKey": 7 },
+    "google": { "service": "google", "mode": "oauth", "apiKey": "not-in-use", "updatedAt": "2026-01-01T00:00:00Z" }
+  },
+  "toolApiKeys": { "exa": "exa-key", "parallel": null }
+}"#
+
+test "connections: old spellings and null members are read, and unknown providers skipped" {
+    let s = parse_connections(LEGACY_CONNECTIONS, "c.json")?
+    assert s.services.len() == 2
+    assert s.api_key(.Openai) == .Some("sk-openai")
+    // Only a connection in API-key mode has a key to use.
+    assert s.api_key(.Google) == .None
+    assert s.api_key(.Anthropic) == .None
+    assert s.tool_api_keys == .Some(ToolApiKeys { exa: .Some("exa-key") })
+}
+
+test "connections: anything wrong fails the whole store" {
+    assert connections_refusal("{ not json").starts_with("Invalid JSON in c.json: ")
+    let schema = "Validation error: Invalid connection store schema: "
+    assert connections_refusal("[]") == "${schema}root must be object"
+    assert connections_refusal(r#"{"version":1,"more":1}"#) == "${schema}unrecognized key more"
+    assert connections_refusal(r#"{"version":2}"#) == "${schema}version must be 1"
+    assert connections_refusal(r#"{"version":1.0}"#) == "${schema}version must be 1"
+    assert connections_refusal(r#"{"version":1,"updatedAt":"yesterday"}"#) == "${schema}invalid updatedAt"
+    assert connections_refusal(r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z"}"#) == "${schema}services must be object"
+    for (entry, want) in [
+        ("3", "Invalid connection entry for openai"),
+        (r#"{"service":"google"}"#, "Connection service mismatch for key openai"),
+        (r#"{"service":"openai","mode":"api_key","updatedAt":"x"}"#, "Invalid updatedAt for openai"),
+        (r#"{"service":"openai","mode":"api_key"}"#, "Invalid connection entry for openai: updatedAt must be present"),
+        (
+            r#"{"service":"openai","mode":"apiKey","updatedAt":"2026-01-01T00:00:00Z"}"#,
+            "Invalid connection entry for openai: mode must be one of api_key, oauth, oauth_pending, credentials",
+        ),
+    ] {
+        assert connections_refusal(one_connection("openai", entry)) == "Validation error: ${want}"
+    }
+    let tools = r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","services":{},"toolApiKeys":{"bing":"x"}}"#
+    assert connections_refusal(tools) == "Validation error: Invalid toolApiKeys: bing must be left out"
+}
+
+test "connections: the file looks like Rust's" {
+    let s = ConnectionStore { updated_at: "2026-01-02T00:00:00.000Z" }
+    let values: Map<str, str> = Map.new()
+    values.insert("region", "us-east-1")
+    s.services.insert("bedrock", StoredConnection {
+        service: .Bedrock, mode: .Credentials, method_id: .Some("aws_keys"),
+        values: .Some(values), updated_at: "2026-01-02T00:00:00.000Z",
+    })
+    assert pretty_text(wire.encode<ConnectionStore>(s))? == r#"{
+  "version": 1,
+  "updatedAt": "2026-01-02T00:00:00.000Z",
+  "services": {
+    "bedrock": {
+      "service": "bedrock",
+      "mode": "credentials",
+      "methodId": "aws_keys",
+      "values": {
+        "region": "us-east-1"
+      },
+      "updatedAt": "2026-01-02T00:00:00.000Z"
+    }
+  }
+}"#
+}
+
+test "connections: a change keeps the rest of the store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-connections")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        assert read_connections(paths)?.services.is_empty()
+        // Reading creates nothing.
+        assert !std.sys.Fs.exists(paths.root)?
+
+        assert save_connection(paths, anthropic_connection())?.services.len() == 1
+        assert std.sys.Fs.lstat(paths.connections_file)?.mode & 0o777 == 0o600
+        assert read_connections(paths)?.updated_at == "2026-01-02T00:00:00.000Z"
+
+        std.sys.write_text(paths.connections_file, LEGACY_CONNECTIONS)?
+        let _ = save_connection(paths, anthropic_connection())?
+        let _ = save_tool_api_keys(paths, ToolApiKeys { perplexity: .Some("pplx") })?
+        let after = remove_connection(paths, .Google)?
+        assert read_connections(paths)? == after
+        assert after.api_key(.Openai) == .Some("sk-openai")
+        assert after.api_key(.Anthropic) == .Some("sk-ant-new")
+        assert after.services.len() == 2
+        assert after.tool_api_keys == .Some(ToolApiKeys { exa: .Some("exa-key"), perplexity: .Some("pplx") })
+        assert std.sys.Fs.read_text(paths.connections_file)?.contains("\"service\": \"openai\"")
+    }
+}
+
+test "connections: a store we can't read is never overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-connections")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        paths.create()?
+        let bad_mode = one_connection("openai", r#"{"service":"openai","mode":"new-mode","apiKey":"sk-keep","updatedAt":"2026-01-01T00:00:00Z"}"#)
+        for text in ["{ not json", bad_mode] {
+            std.sys.write_text(paths.connections_file, text)?
+            assert read_connections(paths)?.services.is_empty()
+            let why = try {
+                let _ = save_connection(paths, anthropic_connection())?
+                "saved"
+            } catch { Error.Validation { message } => message, _ => ? }
+            assert why.starts_with("Refusing to update unreadable connection store at ${paths.connections_file}: ")
+            assert store_failed<ConnectionStore>(try remove_connection(paths, .Openai))
+            assert store_failed<ConnectionStore>(try save_tool_api_keys(paths, ToolApiKeys {}))
+            assert std.sys.Fs.read_text(paths.connections_file)? == text
+        }
+        // A date that would make the store unreadable is refused before it gets there.
+        std.sys.write_text(paths.connections_file, LEGACY_CONNECTIONS)?
+        let undated = anthropic_connection()
+        undated.updated_at = "now"
+        assert store_failed<ConnectionStore>(try save_connection(paths, undated))
+        assert std.sys.Fs.read_text(paths.connections_file)? == LEGACY_CONNECTIONS
+    }
+}
+
+test "stores: a link or an oversized file fails and stays as it is" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-stores")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        paths.create()?
+        let cache = discovery_cache_path(paths, .Openai, .None)
+        std.sys.Fs.make_dir_all(join(join(paths.root, "cache"), "models"))?
+        let files = [paths.connections_file.clone(), custom_models_path(paths), model_preferences_path(paths.root), cache]
+        for linked in [false, true] {
+            for file in files {
+                if linked {
+                    std.sys.Fs.remove(file)?
+                    std.sys.write_text("${file}.real", "{}")?
+                    std.sys.Fs.symlink("${file}.real", file)?
+                } else {
+                    write_oversized(file)?
+                }
+            }
+            assert store_failed<ConnectionStore>(try read_connections(paths))
+            assert store_failed<ConnectionStore>(try save_connection(paths, anthropic_connection()))
+            assert store_failed<CustomModelStore>(try read_custom_models(paths))
+            assert store_failed<CustomModel>(try add_custom_model(paths, .Openai, "m1"))
+            assert store_failed<ModelPreferences>(try read_model_preferences(paths))
+            assert store_failed<()>(try set_models_enabled(paths, .Openai, [protocol.ModelToggle { id: "m1", enabled: true }]))
+            assert read_discovery_cache(paths, .Openai, .None) is .None
+            for file in files { assert is_link(file) == linked }
+        }
+    }
+}

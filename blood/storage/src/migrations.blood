@@ -34,7 +34,7 @@ pub fn migrate(mut db: bsqlite.Database) -> Vec<u32> needs { std.sys.Clock, std.
     let added: Vec<u32> = []
     for version in STEPS {
         if applied.contains(version) { continue }
-        let now = now_iso()
+        let now = config.now_iso()
         db.transaction_immediate(|mut tx: bsqlite.Database| {
             apply(mut tx, version)?
             let _ = tx.exec_params(

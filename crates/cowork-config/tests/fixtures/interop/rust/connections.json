@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "updatedAt": "2026-04-17T12:00:00.000Z",
+  "services": {
+    "bedrock": {
+      "service": "bedrock",
+      "mode": "credentials",
+      "values": {
+        "region": "us-east-1",
+        "note": "a \"quoted\" \\ line\nand é 🦀"
+      },
+      "updatedAt": "2026-04-17T12:00:00.000Z"
+    },
+    "openai": {
+      "service": "openai",
+      "mode": "api_key",
+      "methodId": "api_key",
+      "apiKey": "openai-test-key",
+      "updatedAt": "2026-04-17T12:00:00.000Z"
+    },
+    "google": {
+      "service": "google",
+      "mode": "oauth",
+      "updatedAt": "2026-04-17T12:00:00.000Z"
+    }
+  },
+  "toolApiKeys": {
+    "exa": "exa-test-key"
+  }
+}

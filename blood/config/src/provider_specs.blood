@@ -1,0 +1,109 @@
+/// What `config/providers.json` says about each provider. Behaviour stays in code.
+namespace config
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum Transport {
+    ChatCompletions,
+    OpenaiResponses,
+    AnthropicMessages,
+    GeminiInteractions,
+    BedrockConverse,
+    CodexAppServer,
+    ClaudeSdk,
+    AntigravityAcp,
+}
+
+/// Where a provider's list of models comes from.
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum Discovery {
+    /// Asked for over HTTP with an API key.
+    Api,
+    /// The bundled list, plus what the provider's own code finds.
+    Static,
+    /// Only what a local server reports.
+    Local,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AuthMethodField {
+    pub id: str,
+    pub label: str,
+    pub kind: str,
+    @wire.Json(optional) pub required: Option<bool>,
+    @wire.Json(optional) pub secret: Option<bool>,
+    @wire.Json(optional) pub placeholder: Option<str>,
+}
+
+@derive(wire.Json)
+@wire.Json(open)
+pub struct AuthMethod {
+    pub id: str,
+    @wire.Json(name: "type") pub method_type: str,
+    pub label: str,
+    @wire.Json(optional) pub oauth_mode: Option<str>,
+    @wire.Json(optional) pub fields: Option<Vec<AuthMethodField>>,
+}
+
+/// The models.dev provider that fills in what our own model files leave out.
+@derive(wire.Json)
+pub struct ModelsDevMapping {
+    pub provider: str,
+    /// Whether models that only models.dev knows are offered too.
+    pub list_models: bool,
+}
+
+@derive(wire.Json)
+pub struct ProviderSpec {
+    pub id: protocol.ProviderId,
+    pub display_name: str,
+    /// The name for system prompts, if it isn't `display_name`.
+    @wire.Json(optional) pub prompt_display_name: Option<str>,
+    pub transport: Transport,
+    pub user_facing: bool,
+    pub discovery: Discovery,
+    /// Environment variables that may hold the API key, first match wins.
+    pub api_key_env_vars: Vec<str>,
+    pub inference_base_url: Option<str>,
+    pub discovery_base_url: Option<str>,
+    pub default_model: str,
+    pub title_model: Option<str>,
+    @wire.Json(optional) pub models_dev: Option<ModelsDevMapping>,
+    pub auth_methods: Vec<AuthMethod>,
+}
+
+@derive(wire.Json)
+priv struct SpecFile { providers: Vec<ProviderSpec> }
+
+/// The spec of every provider, in the order of `protocol.ALL_PROVIDERS`. Load it once and pass it on.
+pub struct ProviderSpecs { priv items: Vec<ProviderSpec> }
+
+/// The specs built into the program. A test makes sure this can't fail and no provider is missing.
+pub fn ProviderSpecs.bundled() -> ProviderSpecs fails { wire.Invalid, std.json.Bad } {
+    let SpecFile { providers } = wire.parse<SpecFile>(PROVIDERS_JSON)?
+    ProviderSpecs { items: providers }
+}
+
+pub fn ProviderSpecs.all(s: ProviderSpecs) -> [ProviderSpec] { s.items.view_of() }
+
+pub fn ProviderSpecs.of(s: ProviderSpecs, p: protocol.ProviderId) -> view ProviderSpec from { s } {
+    let at: u64 = 0
+    while s.items[at].id != p { at += 1 }
+    s.items[at]
+}
+
+/// The provider's name in system prompts.
+pub fn ProviderSpec.prompt_name(s: ProviderSpec) -> str { s.prompt_display_name.clone() ?? s.display_name.clone() }
+
+/// Whether users may add their own model ids.
+pub fn supports_custom_models(p: protocol.ProviderId) -> bool {
+    !(p is .Lmstudio | .CodexCli | .ClaudeSdk | .AntigravityAcp)
+}
+
+/// Whether users may turn models on and off.
+pub fn supports_model_preferences(p: protocol.ProviderId) -> bool { !(p is .Lmstudio) }
+
+/// Whether the provider can compact a long context itself.
+pub fn supports_compaction(p: protocol.ProviderId) -> bool { p is .Google }

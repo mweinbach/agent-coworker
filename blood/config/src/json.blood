@@ -1,0 +1,53 @@
+namespace config
+
+/// The members of a JSON object, so they can be changed. None for any other value.
+fn object_of(v: std.json.Value) -> Option<Map<str, std.json.Value>> {
+    let std.json.Value.Object { keys, values } = v else { return .None }
+    let out: Map<str, std.json.Value> = Map.new()
+    for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) }
+    .Some(out)
+}
+
+fn object_value(m: Map<str, std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    for (key, value) in m.entries() { o.push(key, value) }
+    o.finish()
+}
+
+fn text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// JSON as serde's `to_string_pretty` writes it: two spaces, and no newline at the end.
+fn pretty(v: std.json.Value) -> str { std.json.encode_pretty<std.json.Value>(v) }
+
+/// The object at `key`, or none if it's missing or something else.
+fn section(m: Map<str, std.json.Value>, key: str) -> Option<Map<str, std.json.Value>> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    object_of(v)
+}
+
+fn text_at(m: Map<str, std.json.Value>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_str()
+}
+
+/// Reads a boolean, or a string that spells one.
+pub fn bool_like(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        .Str { value } => bool_like_text(value),
+        _ => .None,
+    }
+}
+
+pub fn bool_like_text(raw: str) -> Option<bool> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "1" | "true" | "yes" | "y" | "on" => .Some(true),
+        "0" | "false" | "no" | "n" | "off" => .Some(false),
+        _ => .None,
+    }
+}
+
+fn bool_like_at(m: Map<str, std.json.Value>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    bool_like(v)
+}

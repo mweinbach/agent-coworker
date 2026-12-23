@@ -1,0 +1,48 @@
+/// Settings the config files, the session database and the running server share.
+namespace config
+
+/// The program that runs a provider's turns.
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum Runtime {
+    Pi,
+    OpenaiResponses,
+    GoogleInteractions,
+    CodexAppServer,
+    ClaudeSdk,
+    AntigravityAcp,
+}
+
+/// The runtime for a provider. Its transport decides, so a saved runtime name never matters: `pi` is
+/// the only one a provider without its own runtime can use.
+pub fn runtime_for(spec: ProviderSpec) -> Runtime {
+    match spec.transport {
+        .CodexAppServer => .CodexAppServer,
+        .ClaudeSdk => .ClaudeSdk,
+        .AntigravityAcp => .AntigravityAcp,
+        .OpenaiResponses => .OpenaiResponses,
+        .GeminiInteractions => .GoogleInteractions,
+        .ChatCompletions | .AnthropicMessages | .BedrockConverse => .Pi,
+    }
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum SandboxMode { Auto, ReadOnly, WorkspaceWrite, DangerFullAccess }
+
+/// What shell commands may do. A stored policy can leave out all but `mode`.
+@derive(Copy, Eq, wire.Json)
+@wire.Json(open)
+pub struct Sandbox {
+    pub mode: SandboxMode = .WorkspaceWrite,
+    @wire.Json(default_json: "true") pub network: bool = true,
+    @wire.Json(default_json: "false") pub require_backend: bool = false,
+}
+
+/// Reads an enum from the word JSON uses for it, ignoring space around it.
+fn word<T: wire.Json>(raw: str) -> Option<T> { try wire.decode<T>(text_value(raw.trim())) }
+
+fn word_at<T: wire.Json>(m: Map<str, std.json.Value>, key: str) -> Option<T> {
+    let .Some(raw) = text_at(m, key) else { return .None }
+    word<T>(raw)
+}

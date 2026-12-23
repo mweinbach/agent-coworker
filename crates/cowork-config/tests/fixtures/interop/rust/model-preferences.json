@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-23T03:09:20.536452+00:00",
+  "providers": {
+    "google": [
+      {
+        "id": "flash",
+        "compaction": "auto",
+        "updatedAt": "2026-12-23T03:09:20.536452+00:00"
+      }
+    ],
+    "openai": [
+      {
+        "id": "gpt-a",
+        "enabled": true,
+        "updatedAt": "2026-12-23T03:09:20.531432+00:00"
+      },
+      {
+        "id": "gpt-b",
+        "enabled": false,
+        "updatedAt": "2026-12-23T03:09:20.531432+00:00"
+      }
+    ]
+  }
+}

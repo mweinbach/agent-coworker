@@ -106,7 +106,7 @@ Done for the pure package. `blood/aws_auth` (`caps: []`, `deps: []`, no `test_ca
 
 ### 5. Config, storage and inference
 
-`cowork-config` comes first because almost everything depends on it. `cowork-inference` is mostly pure code: stream parsing, partial JSON and pricing.
+`cowork-config` came first because almost everything depends on it. `cowork-inference` is mostly pure code: stream parsing, partial JSON and pricing.
 
 For storage we use `bsqlite`, Blood's own SQLite. We tried version 0.0.19 on Linux against a database that `cowork-storage` had just created, with all 29 schema versions applied:
 
@@ -129,7 +129,11 @@ What works differently from Rust, on purpose:
 - A database has to look damaged twice, 200 ms apart, before Blood moves it aside.
 - The write lock has no heartbeat. Rust writes one, but neither build uses it to decide that an owner is gone.
 
-Next is `cowork-config`. After it come the session records, migration 2, the thread journal and the memory store. The task tables exist, but Blood has no code for them.
+`blood/config` is done: paths, settings, provider specs, the model catalog, file locks, the JSON stores and the move from `.agent` to `.cowork`. `blood/storage` uses its locks and file helpers. Tests on both sides make the same changes to every store and config file, then read and change what the other build wrote. Its two JSON sources and the models.dev catalog are generated into Blood code by `blood/config/embed.sh`, because Blood can't embed files.
+
+It has no globals. Provider specs, the models.dev catalog, the model registry and the environment are values that the server loads once and passes in. `blood/config/src/lib.blood` and `migration.blood` list what else works differently from Rust.
+
+Next are the session records, migration 2, the thread journal and the memory store. The task tables exist, but Blood has no code for them. `cowork-inference` can start alongside them.
 
 ### 6. Providers
 

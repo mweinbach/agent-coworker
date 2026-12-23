@@ -1,0 +1,62 @@
+namespace config
+
+test "a model reference names its provider or gets the default one" {
+    for (raw, want) in [
+        (" anthropic : claude-x ", "anthropic:claude-x"), ("gpt-5.1", "openai:gpt-5.4"), ("codex-cli:gpt-5-codex", "codex-cli:gpt-5.4"),
+        // A colon after anything but a provider is part of the id.
+        ("typo:x", "openai:typo:x"), ("openai:", "-"), (" ", "-"),
+    ] {
+        let m = parse_child_model_ref(raw, .Some(.Openai))
+        assert (if m is .Some(r) { r.text() } else { "-" }) == want
+    }
+    assert parse_child_model_ref("gpt-x", .None) is .None
+    assert parse_child_model_ref("openai:gpt-x", .None) is .Some(m) && m.names_provider
+}
+
+priv const OPUS_REF: str = "anthropic:claude-opus-4-8"
+
+test "routing keeps to the main provider or to the allowed models" {
+    for (mode, preferred, allowed, want_ref, want_model) in [
+        (protocol.ChildModelRoutingMode.SameProvider, "gpt-5.4-mini", "", "openai:gpt-5.4-mini", "gpt-5.4-mini"),
+        (.SameProvider, OPUS_REF, OPUS_REF, "openai:main", "main"),
+        (.SameProvider, "", "", "openai:main", "main"),
+        // An empty list allows nothing, whatever is preferred.
+        (.CrossProviderAllowlist, OPUS_REF, "", "openai:main", "main"),
+        (.CrossProviderAllowlist, OPUS_REF, OPUS_REF, OPUS_REF, "main"),
+        (.CrossProviderAllowlist, "gpt-x", OPUS_REF, OPUS_REF, "main"),
+        (.CrossProviderAllowlist, "", "openai:gpt-5.1 openai:gpt-5.4", "openai:gpt-5.4", "gpt-5.4"),
+    ] {
+        let list: Vec<str> = if allowed == "" { [] } else { [w.clone() for w in std.text.split(allowed, " ")] }
+        let r = normalize_child_routing(.Openai, "main", mode, .Some(preferred.clone()), list)
+        assert r.preferred_ref == want_ref && r.preferred_model == want_model
+        // Two names of one model count once.
+        assert r.allowed_refs.len() == (if allowed == "" { 0 } else { 1 })
+    }
+}
+
+test "a preferred model nobody knows gives way to the main one" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("child-routing")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(tmp.path())
+        write_custom_model_file(paths, "openai", ["my-finetune"])?
+        write_discovery_file(paths, .Google, .None, r#"[{"id":"gemini-new","displayName":"New"}]"#)?
+        let registry = repo_registry()?
+        for (p, mode, preferred, want) in [
+            (protocol.ProviderId.Openai, protocol.ChildModelRoutingMode.SameProvider, "gpt-retired-typo", "main openai:main"),
+            (.Openai, .SameProvider, "openai:gpt-5.4-mini", "gpt-5.4-mini openai:gpt-5.4-mini"),
+            (.Openai, .SameProvider, "my-finetune", "my-finetune openai:my-finetune"),
+            (.Google, .SameProvider, "gemini-new", "gemini-new google:gemini-new"),
+            (.Google, .SameProvider, "my-finetune", "main google:main"),
+            // The reference must stay within the allowlist, so only the fallback changes.
+            (.Openai, .CrossProviderAllowlist, "gpt-typo", "main openai:gpt-typo"),
+            // These take any id.
+            (.Lmstudio, .SameProvider, "typo", "typo lmstudio:typo"), (.Bedrock, .SameProvider, "typo", "typo bedrock:typo"),
+            (.CodexCli, .SameProvider, "typo", "typo codex-cli:typo"),
+        ] {
+            let r = normalize_child_routing(p, "main", mode, .Some(preferred.clone()), ["openai:gpt-typo"])
+            let checked = registry.checked_child_routing(move r, p, "main", paths)
+            assert "${checked.preferred_model} ${checked.preferred_ref}" == want
+        }
+    }
+}

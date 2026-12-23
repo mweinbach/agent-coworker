@@ -1,0 +1,76 @@
+namespace config
+
+/// A model as a discovery cache lists it, from its id and `reasoning` as JSON.
+fn cached_model(id: str, reasoning: str) -> CachedModel fails { Error } {
+    let models = "[{\"id\":\"${id}\",\"displayName\":\"${id}\",\"reasoning\":${reasoning}}]"
+    let cache = parse_discovery_cache(discovery_file_json(.Openai, models))
+    if cache is .Some(c) && c.models.len() == 1 { c.models[0].clone() } else { fail invalid("not a cache: ${models}") }
+}
+
+test "options without reasoning are taken out of the user's settings, and the rest stays" {
+    let options = json_map(r#"{
+        "codex-cli": {"reasoningEffort": "high", "reasoningSummary": "detailed", "textVerbosity": "medium"},
+        "anthropic": {"effort": "low"}, "google": "text"
+    }"#)?
+    for (p, defaults, want) in [
+        (protocol.ProviderId.CodexCli, r#"{"textVerbosity":"medium"}"#,
+            r#"{"codex-cli":{"textVerbosity":"medium"},"anthropic":{"effort":"low"},"google":"text"}"#),
+        (.CodexCli, r#"{"reasoningEffort":"medium"}"#,
+            r#"{"codex-cli":{"reasoningEffort":"high","textVerbosity":"medium"},"anthropic":{"effort":"low"},"google":"text"}"#),
+        // A section left empty goes away.
+        (.Anthropic, "{}",
+            r#"{"codex-cli":{"reasoningEffort":"high","reasoningSummary":"detailed","textVerbosity":"medium"},"google":"text"}"#),
+    ] {
+        assert object_value(reconcile_reasoning_options(options, p, json_map(defaults)?)).encode() == want
+    }
+    for p in [protocol.ProviderId.Google, .Openai, .Together] {
+        assert reconcile_reasoning_options(options, p, Map.new()) == options
+    }
+}
+
+test "a listed model gets reasoning options only if it reasons, with an effort it takes" {
+    let openai = json_map(r#"{"reasoningEffort":"high","reasoningSummary":"detailed","textVerbosity":"medium"}"#)?
+    for (id, reasoning, want) in [
+        // Only GPT-5 models take a verbosity.
+        ("gpt-4.9", r#"{"defaultEffort":"low","availableEfforts":["low","medium"]}"#, r#"{"reasoningEffort":"low","reasoningSummary":"detailed"}"#),
+        // Neither the listed default nor ours is among the choices.
+        ("gpt-5-x", r#"{"defaultEffort":"max","availableEfforts":["minimal","low"]}"#,
+            r#"{"reasoningEffort":"minimal","reasoningSummary":"detailed","textVerbosity":"medium"}"#),
+        ("gpt-4.9", r#"{"defaultEffort":"odd","availableEfforts":["odd","high"]}"#, r#"{"reasoningEffort":"high","reasoningSummary":"detailed"}"#),
+        // The provider's word counts for more than the id.
+        ("o9-plain", "null", "{}"), ("o9-plain", r#"{"availableEfforts":[]}"#, "{}"),
+    ] {
+        assert object_value(cached_model(id, reasoning)?.option_defaults(.Openai, openai)).encode() == want
+    }
+    let google = json_map(r#"{"thinkingConfig":{"includeThoughts":true}}"#)?
+    assert cached_model("gemini-x", r#"{"defaultEffort":"high"}"#)?.option_defaults(.Google, google) == google
+    assert cached_model("gemini-y", r#"{"availableEfforts":["low"]}"#)?.option_defaults(.Google, google) == google
+    assert cached_model("gemini-3-z", "null")?.option_defaults(.Google, google).is_empty()
+}
+
+test "for an unlisted model the id tells whether it reasons" {
+    let all = json_map(r#"{"reasoningEffort":1,"reasoningSummary":1,"textVerbosity":1,"thinkingConfig":1,"thinking":1,"effort":1}"#)?
+    for (p, id, want) in [
+        (protocol.ProviderId.Openai, " O9-custom ", "reasoningEffort reasoningSummary thinkingConfig thinking effort"),
+        (.Openai, "gpt-5.9", "reasoningEffort reasoningSummary textVerbosity thinkingConfig thinking effort"),
+        (.Openai, "gpt-4o", "thinkingConfig thinking effort"),
+        (.Google, "gemini-custom", "reasoningEffort reasoningSummary textVerbosity thinking effort"),
+        (.Anthropic, "my-claude", "reasoningEffort reasoningSummary textVerbosity thinkingConfig thinking effort"),
+        (.Anthropic, "mine", "reasoningEffort reasoningSummary textVerbosity thinkingConfig"),
+        (.Together, "x", "reasoningSummary textVerbosity thinkingConfig thinking effort"),
+        (.CodexCli, "x", "reasoningEffort reasoningSummary textVerbosity thinkingConfig thinking effort"),
+    ] {
+        let kept = borrowed_option_defaults(p, id, all, .None)
+        assert std.text.join([k.clone() for (k, _) in kept.entries()], " ") == want
+    }
+}
+
+test "an effort outside a model's list becomes a usual one" {
+    for (effort, efforts, want) in [
+        ("max", "", "max"), ("max", "low max", "max"), ("max", "low high", "high"), ("high", "none low xhigh", "xhigh"),
+        ("high", "none minimal", "minimal"), ("high", "none", "-"),
+    ] {
+        let list: Vec<str> = if efforts == "" { [] } else { [w.clone() for w in std.text.split(efforts, " ")] }
+        assert (allowed_effort(effort, list) ?? "-") == want
+    }
+}

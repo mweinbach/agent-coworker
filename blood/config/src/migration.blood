@@ -1,0 +1,527 @@
+/// Moves the `.agent` folder of older versions to `.cowork`, for a project and for the user.
+///
+/// What `.cowork` already has always wins. The old folder is renamed, not deleted, and only once
+/// everything in it was dealt with. Otherwise it stays, and the next run tries the rest again.
+///
+/// Different from Rust on purpose:
+/// - If the project is the home folder, only the user's settings move. Rust can put them where nobody
+///   reads them.
+/// - The user's `config.json` becomes readable only by its owner.
+/// - The memory database moves together with its `-wal` file, which can hold the latest memories.
+/// - Files are changed under their lock, and a failed copy to another disk leaves nothing half done.
+/// - A folder that was skipped keeps `.agent` in place instead of being archived with it.
+namespace config
+
+priv const MAX_LEGACY_JSON_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Eq, Show, wire.Json)
+pub struct MigrationScopeResult {
+    /// `workspace` or `user`.
+    pub scope: str,
+    pub source_dir: str,
+    pub target_dir: str,
+    /// The old folder's new name, if everything in it was dealt with.
+    pub archived_path: Option<str> = .None,
+    pub config_imported: u64 = 0,
+    pub config_skipped_conflicts: u64 = 0,
+    pub mcp_imported: u64 = 0,
+    pub mcp_skipped_conflicts: u64 = 0,
+    pub entries_imported: u64 = 0,
+    pub entries_skipped_conflicts: u64 = 0,
+    pub warnings: Vec<str> = [],
+}
+
+@derive(Eq, Show, wire.Json)
+pub struct MigrationResult { pub scopes: Vec<MigrationScopeResult> }
+
+/// Moves `<cwd>/.agent` and `<home>/.agent`. Running it again is harmless.
+pub fn migrate_agent_config(cwd: str, home: str) -> MigrationResult needs { std.sys.Clock, std.sys.Fs } fails {
+    std.sys.IoError
+} {
+    let user = LegacyScope.of_user(home)
+    let workspace = LegacyScope.of_workspace(cwd, home)
+    // In the home folder both are the same `.agent`, and it holds the user's settings. Taking what the
+    // user's pass left behind for a project's would put it where nobody looks.
+    let from_workspace = if same_path(cwd, home) { workspace.untouched() } else { workspace.migrate()? }
+    let from_user = user.migrate()?
+    MigrationResult { scopes: [from_workspace, from_user] }
+}
+
+/// The result as text for a terminal.
+pub fn MigrationResult.report(r: MigrationResult) -> str {
+    let lines: Vec<str> = ["Cowork migration complete."]
+    let found = false
+    for s in r.scopes {
+        found = found || s.found_something()
+        lines.push("${s.scope}: imported config keys=${s.config_imported}, MCP servers=${s.mcp_imported}, entries=${s.entries_imported}; skipped conflicts config=${s.config_skipped_conflicts}, MCP=${s.mcp_skipped_conflicts}, entries=${s.entries_skipped_conflicts}.")
+        if s.archived_path is .Some(to) { lines.push("${s.scope}: archived ${s.source_dir} to ${to}.") }
+        for w in s.warnings { lines.push("${s.scope}: warning: ${w}") }
+    }
+    if !found { lines.push("No legacy .agent config found.") }
+    std.text.join(lines, "\n")
+}
+
+priv fn MigrationScopeResult.found_something(s: MigrationScopeResult) -> bool {
+    let imported = s.config_imported + s.mcp_imported + s.entries_imported
+    let skipped = s.config_skipped_conflicts + s.mcp_skipped_conflicts + s.entries_skipped_conflicts
+    s.archived_path is .Some(_) || imported + skipped > 0 || !s.warnings.is_empty()
+}
+
+priv struct LegacyScope {
+    name: str,
+    /// The project folder, which no path may leave through a link: a project from a stranger could
+    /// otherwise write to the user's own settings or pull private files in. None for the home folder,
+    /// where links are the user's own.
+    confine: Option<str>,
+    source: str,
+    target: str,
+    /// Where `config.json` and `mcp-servers.json` go.
+    settings: str,
+    config_mode: Option<u32>,
+    lock_root: str,
+}
+
+priv fn LegacyScope.of_workspace(cwd: str, home: str) -> LegacyScope needs { std.sys.Fs } {
+    let target = join(cwd, ".cowork")
+    LegacyScope {
+        name: "workspace",
+        confine: .Some(cwd.clone()),
+        source: join(cwd, ".agent"),
+        settings: target.clone(),
+        target,
+        config_mode: .None,
+        lock_root: file_lock_root(CoworkPaths.of_home(home).root),
+    }
+}
+
+priv fn LegacyScope.of_user(home: str) -> LegacyScope needs { std.sys.Fs } {
+    let paths = CoworkPaths.of_home(home)
+    LegacyScope {
+        name: "user",
+        confine: .None,
+        source: join(home, ".agent"),
+        target: paths.root.clone(),
+        settings: paths.config.clone(),
+        config_mode: .Some(PRIVATE_FILE_MODE),
+        lock_root: file_lock_root(paths.root),
+    }
+}
+
+priv fn LegacyScope.untouched(s: LegacyScope) -> MigrationScopeResult {
+    MigrationScopeResult { scope: s.name.clone(), source_dir: s.source.clone(), target_dir: s.target.clone() }
+}
+
+priv fn LegacyScope.allows(s: LegacyScope, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(root) = s.confine else { return true }
+    is_confined_below(root, path)
+}
+
+/// How a warning ends when `allows` said no.
+priv fn LegacyScope.outside(s: LegacyScope) -> str {
+    "is a link or resolves outside ${s.confine.clone() ?? s.source.clone()}"
+}
+
+priv fn LegacyScope.migrate(s: LegacyScope) -> MigrationScopeResult needs { std.sys.Clock, std.sys.Fs } fails {
+    std.sys.IoError
+} {
+    let out = s.untouched()
+    let there = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(s.source))
+    if there.is_err() { return out }
+
+    let (config, mcp) = ("config.json", "mcp-servers.json")
+    for path in [
+        s.source.clone(), s.target.clone(), join(s.source, config), join(s.settings, config),
+        join(s.source, mcp), join(s.settings, mcp),
+    ] {
+        if !s.allows(path) { out.warnings.push("Skipped migration: ${path} ${s.outside()}") }
+    }
+    if !out.warnings.is_empty() { return out }
+
+    match (try s.merge_file(config, .Settings)) {
+        .Ok(t) => {
+            out.config_imported = t.imported
+            out.config_skipped_conflicts = t.skipped
+        }
+        .Err(e) => out.warnings.push("Skipped config migration: ${e.why}"),
+    }
+    match (try s.merge_file(mcp, .McpServers)) {
+        .Ok(t) => {
+            out.mcp_imported = t.imported
+            out.mcp_skipped_conflicts = t.skipped
+        }
+        .Err(e) => out.warnings.push("Skipped MCP migration: ${e.why}"),
+    }
+    for name in ["skills", "disabled-skills", "memory"] { s.move_folder_entries(name, mut out)? }
+    s.move_file("AGENT.md", .None, mut out)?
+    // The newest memories can still be in the database's log.
+    s.move_file(MEMORY_DB_NAME, .Some(MEMORY_DB_NAME.concat("-wal")), mut out)?
+
+    if out.warnings.is_empty() { out.archived_path = .Some(archive(s.source)?) }
+    out
+}
+
+/// Gives the old folder a name that nothing has yet.
+priv fn archive(source: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let base = "${source}.legacy-migrated.${std.sys.Clock.wall().ns.div_floor(1_000_000)}"
+    let to = base.clone()
+    let n: u64 = 1
+    while std.sys.Fs.exists(to)? {
+        to = "${base}.${n}"
+        n += 1
+    }
+    std.sys.Fs.rename(source, to)?
+    to
+}
+
+// JSON files.
+
+@derive(Copy)
+priv struct Tally { imported: u64 = 0, skipped: u64 = 0 }
+
+@derive(Copy)
+priv enum MergeKind { Settings, McpServers }
+
+/// Why a file was left as it is, in words for a warning.
+priv struct Refused { why: str }
+
+priv fn refused(e: Error) -> Refused { Refused { why: e.message() } }
+
+priv fn LegacyScope.merge_file(s: LegacyScope, name: str, kind: MergeKind) -> Tally needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Refused } {
+    let (from, to) = (join(s.source, name), join(s.settings, name))
+    let .Some(source) = read_object(from)? else { return Tally {} }
+    // A running app changes the same files.
+    let lock = try { FileLock.acquire(to, s.lock_root, FileLockOptions {})? } catch {
+        std.sys.IoError { kind: cause, path } => fail Refused { why: io_text(cause, path) }
+        e => fail refused(e)
+    }
+    let done = try {
+        let target = read_object(to)? ?? Map.new()
+        match kind {
+            .Settings => {
+                let tally = add_missing(source, mut target)
+                write_object(to, target, s.config_mode)?
+                tally
+            }
+            .McpServers => {
+                let servers = servers_of(target, to)?
+                let tally = add_missing_servers(servers_of(source, from)?, mut servers)
+                let doc: Map<str, std.json.Value> = Map.new()
+                doc.insert("servers", std.json.Value.List { items: servers.items.clone() })
+                write_object(to, doc, .Some(PRIVATE_FILE_MODE))?
+                tally
+            }
+        }
+    }
+    FileLock.release(move lock)
+    match move done {
+        .Ok(t) => t,
+        .Err(e) => fail Refused { why: e.why.clone() },
+    }
+}
+
+/// None if there is no file. Everything else that isn't a small JSON object is refused.
+fn read_object(path: str) -> Option<Map<str, std.json.Value>> needs { std.sys.Fs } fails { Refused } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound { return .None }
+            fail Refused { why: io_text(kind, at) }
+        }
+    }
+    let problem = if st.kind is .Symlink {
+        "Store path must not be a symbolic link."
+    } else if !(st.kind is .File) {
+        "Store path is not a regular file."
+    } else if st.len > MAX_LEGACY_JSON_BYTES {
+        "Store file exceeds the ${MAX_LEGACY_JSON_BYTES}-byte size limit."
+    } else { "" }
+    if problem != "" { fail Refused { why: "I/O error at ${path}: ${problem}" } }
+    let text = try { read_text_bounded(path, MAX_LEGACY_JSON_BYTES)? } catch {
+        std.sys.IoError { kind, path: at } => fail Refused {
+            why: if kind is .Invalid { "I/O error at ${path}: The file is not valid UTF-8" } else { io_text(kind, at) },
+        }
+    }
+    let value = try { std.json.Value.parse(text)? } catch {
+        e => fail refused(Error.InvalidJson { path: path.clone(), message: e.format_in(std.bytes.of_str(text)) })
+    }
+    let .Some(object) = object_of(value) else { fail refused(Error.NotJsonObject { path: path.clone() }) }
+    .Some(object)
+}
+
+priv fn write_object(path: str, object: Map<str, std.json.Value>, mode: Option<u32>) needs { std.sys.Fs } fails { Refused } {
+    try { write_text_atomic(path, pretty(object_value(object)).concat("\n"), mode)? } catch {
+        std.sys.IoError { kind, path: at } => fail Refused { why: io_text(kind, at) }
+    }
+}
+
+priv fn io_text(kind: std.sys.IoKind, path: str) -> str {
+    let why = match kind {
+        .NotFound => "No such file or directory",
+        .Denied => "Permission denied",
+        .Exists => "File exists",
+        .NotDir => "Not a directory",
+        .IsDir => "Is a directory",
+        .NotEmpty => "Directory not empty",
+        .Invalid => "Invalid argument",
+        .Other { code } => std.os.Errno { code }.message(),
+        .TimedOut | .BrokenPipe | .UnexpectedEof | .WouldBlock => "The file could not be read or written",
+    }
+    "I/O error at ${path}: ${why}"
+}
+
+/// Adds the members `target` doesn't have, also inside objects both have. Counts single members.
+priv fn add_missing(source: Map<str, std.json.Value>, mut target: Map<str, std.json.Value>) -> Tally {
+    let out = Tally {}
+    for (key, value) in source.entries() {
+        let .Some(have) = target.get_cloned(key) else {
+            target.insert(key.clone(), value.clone())
+            out.imported += 1
+            continue
+        }
+        if object_of(value) is .Some(theirs) && object_of(have) is .Some(ours) {
+            let inner = add_missing(theirs, mut ours)
+            target.insert(key.clone(), object_value(ours))
+            out.imported += inner.imported
+            out.skipped += inner.skipped
+        } else {
+            out.skipped += 1
+        }
+    }
+    out
+}
+
+/// Adds the servers whose names `target` doesn't have, and sorts by name.
+priv fn add_missing_servers(source: Vec<std.json.Value>, mut target: Vec<std.json.Value>) -> Tally {
+    let out = Tally {}
+    let names: Set<str> = Set.new()
+    for server in target { let _ = names.insert(server_name(server)) }
+    for server in source {
+        if names.insert(server_name(server)) {
+            target.push(server.clone())
+            out.imported += 1
+        } else {
+            out.skipped += 1
+        }
+    }
+    target.sort_by { a, b => std.text.cmp(server_name(a), server_name(b)) }
+    out
+}
+
+priv fn server_name(server: std.json.Value) -> str {
+    let .Some(name) = server.get_view("name") else { return "" }
+    name.as_str() ?? ""
+}
+
+/// The servers of an MCP file. One bad server refuses the whole file: the app would ignore it, so
+/// calling it migrated would lose it.
+priv fn servers_of(doc: Map<str, std.json.Value>, path: str) -> Vec<std.json.Value> fails { Refused } {
+    let .Some(list) = doc.get_view("servers") else { return [] }
+    let std.json.Value.List { items } = list else { fail refused(invalid("${path}: expected servers array")) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        try { check_mcp_server(items[i], i)? } catch {
+            Refused { why } => fail refused(invalid("${path}: ${why}"))
+        }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+fn check_mcp_server(server: std.json.Value, index: u64) fails { Refused } {
+    let at = "servers.${index}"
+    check_object(server, at)?
+    check_text(server, "name", at, true)?
+    let .Some(transport) = server.get_view("transport") else { fail Refused { why: "${at}.transport: Required" } }
+    check_transport(transport, "${at}.transport")?
+    for key in ["enabled", "required"] {
+        if server.get_view(key) is .Some(v) && !v.is_bool() { fail Refused { why: "${at}.${key}: expected boolean" } }
+    }
+    if server.get_view("retries") is .Some(v) && !v.is_number() { fail Refused { why: "${at}.retries: expected number" } }
+    if server.get_view("auth") is .Some(auth) { check_auth(auth, "${at}.auth")? }
+    check_text(server, "icon", at, false)?
+}
+
+priv fn check_transport(v: std.json.Value, at: str) fails { Refused } {
+    check_object(v, at)?
+    match type_of(v) {
+        "stdio" => {
+            check_text(v, "command", at, true)?
+            if v.get_view("args") is .Some(args) && !is_text_list(args) {
+                fail Refused { why: "${at}.args: expected array of strings" }
+            }
+            check_text_map(v, "env", at)?
+            check_text(v, "cwd", at, false)?
+        }
+        "http" | "sse" => {
+            check_text(v, "url", at, true)?
+            check_text_map(v, "headers", at)?
+        }
+        _ => fail Refused { why: "${at}.type: expected 'stdio' | 'http' | 'sse'" },
+    }
+}
+
+priv fn check_auth(v: std.json.Value, at: str) fails { Refused } {
+    check_object(v, at)?
+    match type_of(v) {
+        "none" => {}
+        "api_key" => for key in ["headerName", "prefix", "keyId"] { check_text(v, key, at, false)? }
+        "oauth" => {
+            for key in ["scope", "resource"] { check_text(v, key, at, false)? }
+            if v.get_view("oauthMode") is .Some(mode) && !one_of(mode.as_str() ?? "", ["auto", "code"]) {
+                fail Refused { why: "${at}.oauthMode: expected 'auto' | 'code'" }
+            }
+        }
+        _ => fail Refused { why: "${at}.type: expected 'none' | 'api_key' | 'oauth'" },
+    }
+}
+
+priv fn type_of(v: std.json.Value) -> str {
+    let .Some(t) = v.get_view("type") else { return "" }
+    t.as_str() ?? ""
+}
+
+priv fn check_object(v: std.json.Value, at: str) fails { Refused } {
+    if !v.is_object() { fail Refused { why: "${at}: expected object" } }
+}
+
+/// A string at `key` that isn't blank.
+priv fn check_text(v: std.json.Value, key: str, at: str, needed: bool) fails { Refused } {
+    let .Some(found) = v.get_view(key) else {
+        if needed { fail Refused { why: "${at}.${key}: Required" } }
+        return
+    }
+    let .Some(text) = found.as_str() else { fail Refused { why: "${at}.${key}: expected string" } }
+    if is_blank(text) { fail Refused { why: "${at}.${key}: must not be empty" } }
+}
+
+/// Blank as Rust sees it, which counts spaces beyond ASCII too.
+priv fn is_blank(s: str) -> bool {
+    for c in s.chars() {
+        if !std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn is_text_list(v: std.json.Value) -> bool {
+    let std.json.Value.List { items } = v else { return false }
+    for i in 0..items.len() {
+        if !items[i].is_str() { return false }
+    }
+    true
+}
+
+priv fn check_text_map(v: std.json.Value, key: str, at: str) fails { Refused } {
+    let .Some(found) = v.get_view(key) else { return }
+    check_object(found, "${at}.${key}")?
+    let .Some(members) = object_of(found) else { return }
+    for (name, value) in members.entries() {
+        if !value.is_str() { fail Refused { why: "${at}.${key}.${name}: expected string" } }
+    }
+}
+
+// Folders and other files.
+
+priv fn LegacyScope.move_folder_entries(s: LegacyScope, name: str, mut out: MigrationScopeResult) needs { std.sys.Fs } fails {
+    std.sys.IoError
+} {
+    let (from, to) = (join(s.source, name), join(s.target, name))
+    if !std.sys.Fs.exists(from)? { return }
+    if !s.allows(from) || !s.allows(to) {
+        out.warnings.push("Skipped directory migration: ${from} or ${to} ${s.outside()}")
+        return
+    }
+    if !(std.sys.Fs.lstat(from)?.kind is .Dir) {
+        out.warnings.push("Skipped directory migration: ${from} is not a directory")
+        return
+    }
+    std.sys.Fs.make_dir_all(to)?
+    if !s.allows(to) {
+        out.warnings.push("Skipped directory migration: ${to} ${s.outside()}")
+        return
+    }
+    let listing = std.sys.Fs.list_lossless(from)?
+    for entry in listing.entries {
+        let (a, b) = (join(from, entry.name), join(to, entry.name))
+        if !s.allows(a) || !s.allows(b) {
+            out.warnings.push("Skipped entry migration: ${a} or ${b} ${s.outside()}")
+            continue
+        }
+        if std.sys.Fs.exists(b)? {
+            out.entries_skipped_conflicts += 1
+            continue
+        }
+        move_entry(a, b)?
+        out.entries_imported += 1
+    }
+    if !listing.invalid.is_empty() {
+        out.warnings.push("Skipped entry migration: ${from} has names that are not valid UTF-8")
+    }
+}
+
+/// Moves one file. `companion` is a second file that only makes sense beside it.
+priv fn LegacyScope.move_file(s: LegacyScope, name: str, companion: Option<str>, mut out: MigrationScopeResult) needs {
+    std.sys.Fs
+} fails { std.sys.IoError } {
+    let (from, to) = (join(s.source, name), join(s.target, name))
+    if !std.sys.Fs.exists(from)? { return }
+    let pairs: Vec<(str, str)> = [(from.clone(), to.clone())]
+    if companion is .Some(extra) && std.sys.Fs.exists(join(s.source, extra))? {
+        pairs.push((join(s.source, extra), join(s.target, extra)))
+    }
+    for (a, b) in pairs {
+        if !s.allows(a) || !s.allows(b) {
+            out.warnings.push("Skipped file migration: ${a} or ${b} ${s.outside()}")
+            return
+        }
+    }
+    for (_, b) in pairs {
+        if std.sys.Fs.exists(b)? {
+            out.entries_skipped_conflicts += 1
+            return
+        }
+    }
+    // The companion goes first. If the file itself then can't follow, the companion goes back.
+    if pairs.len() == 2 { move_entry(pairs[1].0, pairs[1].1)? }
+    let moved = try move_entry(from, to)
+    if moved is .Err(e) {
+        if pairs.len() == 2 { move_entry(pairs[1].1, pairs[1].0)? }
+        fail e
+    }
+    out.entries_imported += 1
+}
+
+/// Moves a file, folder or link to a place where nothing is yet. A link moves as a link. The source
+/// goes away only once all of it is at `to`.
+fn move_entry(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent_in(std.path.host_flavor(), to)) is .Ok(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let renamed = try std.sys.Fs.rename(from, to)
+    if renamed.is_ok() { return }
+    // A rename can't reach another disk.
+    if std.sys.Fs.exists(to)? { fail std.sys.io(.Exists, to) }
+    let copied = try copy_entry(from, to)
+    if copied is .Err(e) {
+        // The next run would take half a copy for a finished one.
+        std.sys.Fs.remove_tree(to)?
+        fail e
+    }
+    std.sys.Fs.remove_tree(from)?
+}
+
+/// Copies links as links: what they point to can be a private file outside the folder.
+priv fn copy_entry(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(from)?
+    match st.kind {
+        .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?,
+        .Dir => {
+            // Nobody may read more than before, and we have to write in it.
+            std.sys.Fs.create_dir_mode(to, st.mode.to_u32() & 0o777 | 0o700)?
+            let listing = std.sys.Fs.list_lossless(from)?
+            if !listing.invalid.is_empty() { fail std.sys.io(.Invalid, from) }
+            for entry in listing.entries { copy_entry(join(from, entry.name), join(to, entry.name))? }
+        }
+        .File => { let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists })? }
+        // Reading a pipe could wait forever.
+        .Other => fail std.sys.io(.Invalid, from),
+    }
+}

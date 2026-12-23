@@ -1,0 +1,106 @@
+namespace config
+
+test "model ids: trimmed, short and without control characters" {
+    assert model_id("  ft:gpt:a ")? == "ft:gpt:a"
+    for (raw, want) in [
+        ("  ", "model id is required."),
+        ("bad\nmodel", "model id cannot contain control characters."),
+        ("bad\u{7f}model", "model id cannot contain control characters."),
+        (std.text.repeat("a", 2049), "model id must be 2048 characters or fewer."),
+        (std.text.repeat("é", 1025), "model id must be 2048 characters or fewer."),
+    ] {
+        let got = try { model_id(raw)? } catch { e => e.message() }
+        assert got == "Validation error: ${want}"
+    }
+    assert model_id(std.text.repeat("a", 2048))?.len() == 2048
+}
+
+test "custom models: entries that make no sense are skipped, and the last of a repeated id wins" {
+    let s = parse_custom_models(r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","providers":{
+        " openai ":[
+            {"id":"z","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":" a ","displayName":" First ","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"a","displayName":7,"updatedAt":"2026-01-02T00:00:00+00:00"},
+            {"id":"undated"}, {"id":"bad\nid","updatedAt":"2026-01-01T00:00:00Z"}, "text", null
+        ],
+        "google":[], "anthropic":{"id":"a"},
+        "lmstudio":[{"id":"a","updatedAt":"2026-01-01T00:00:00Z"}],
+        "retired":[{"id":"a","updatedAt":"2026-01-01T00:00:00Z"}]
+    }}"#, "m.json")?
+    assert s.providers.keys() == ["openai"]
+    assert s.providers.get("openai")? == [
+        CustomModel { id: "a", updated_at: "2026-01-02T00:00:00+00:00" },
+        CustomModel { id: "z", updated_at: "2026-01-01T00:00:00Z" },
+    ]
+    assert s.has(.Openai, "a") && !s.has(.Openai, "b") && !s.has(.Google, "a")
+}
+
+test "custom models: the messages for a broken store" {
+    for (text, want) in [
+        ("3", "Invalid custom model store: root must be object"),
+        (r#"{"more":1}"#, "Invalid custom model store key: more"),
+        ("{}", "Invalid custom model store version"),
+        (r#"{"version":1}"#, "Invalid custom model store updatedAt"),
+        (r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","providers":[]}"#, "Invalid custom model store providers"),
+    ] {
+        let got = try {
+            let _ = parse_custom_models(text, "m.json")?
+            "read"
+        } catch { e => e.message() }
+        assert got == "Validation error: ${want}"
+    }
+}
+
+test "custom models: add, renew and delete" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        let refused = try {
+            let _ = add_custom_model(paths, .Lmstudio, "m")?
+            "added"
+        } catch { Error.UnsupportedProvider { provider, what } => "${provider}: ${what}", _ => ? }
+        assert refused == "lmstudio: custom model IDs"
+        assert store_failed<()>(try delete_custom_model(paths, .CodexCli, "m"))
+        assert store_failed<CustomModel>(try add_custom_model(paths, .Openai, "bad\nmodel"))
+        assert read_custom_models(paths)?.providers.is_empty()
+
+        let file = custom_models_path(paths)
+        paths.create()?
+        std.sys.write_text(file, r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","providers":{"openai":[{"id":"zeta","displayName":"Zeta","updatedAt":"2026-01-01T00:00:00Z"}]}}"#)?
+        assert add_custom_model(paths, .Openai, " alpha ")?.id == "alpha"
+        let renewed = add_custom_model(paths, .Openai, "zeta")?
+        assert renewed.display_name == .Some("Zeta") && renewed.updated_at != "2026-01-01T00:00:00Z"
+        assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600
+        let ids = [m.id.clone() for m in read_custom_models(paths)?.providers.get("openai")?]
+        assert ids == ["alpha", "zeta"]
+
+        delete_custom_model(paths, .Openai, "alpha")?
+        let before = std.sys.Fs.read_text(file)?
+        delete_custom_model(paths, .Openai, "alpha")?
+        delete_custom_model(paths, .Google, "alpha")?
+        assert std.sys.Fs.read_text(file)? == before
+        delete_custom_model(paths, .Openai, "zeta")?
+        assert read_custom_models(paths)?.providers.is_empty()
+
+        let _ = add_custom_model(paths, .Google, "g")?
+        assert remove_custom_models(paths, .Google)?
+        assert !remove_custom_models(paths, .Google)?
+    }
+}
+
+test "custom models: a broken store reads as empty and is never overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-models")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        paths.create()?
+        let broken = "{ not valid json !!"
+        std.sys.write_text(custom_models_path(paths), broken)?
+        assert read_custom_models(paths)?.providers.is_empty()
+        assert store_failed<CustomModel>(try add_custom_model(paths, .Openai, "m"))
+        assert store_failed<()>(try delete_custom_model(paths, .Openai, "m"))
+        assert store_failed<bool>(try remove_custom_models(paths, .Openai))
+        assert std.sys.Fs.read_text(custom_models_path(paths))? == broken
+    }
+}

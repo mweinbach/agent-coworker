@@ -1,0 +1,9 @@
+namespace config
+
+test "the embedded JSON files match the ones in config/" {
+    provide { std.sys.Host } {
+        for (name, text) in [("defaults", DEFAULTS_JSON), ("providers", PROVIDERS_JSON), ("models-dev", MODELS_DEV_JSON)] {
+            assert std.sys.Fs.read_text("../config/${name}.json")? == text
+        }
+    }
+}

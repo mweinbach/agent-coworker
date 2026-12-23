@@ -1,0 +1,109 @@
+/// The `providerOptions` of a config: merging them, and taking out what an untrusted source mustn't set.
+namespace config
+
+/// Lays `over` on `base`. Objects merge member by member, anything else is replaced.
+pub fn merge_objects(base: Map<str, std.json.Value>, over: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out = base.clone()
+    for (key, value) in over.entries() {
+        let merged = match (section(base, key), object_of(value)) {
+            (.Some(old), .Some(new)) => object_value(merge_objects(old, new)),
+            _ => value.clone(),
+        }
+        out.insert(key.clone(), merged)
+    }
+    out
+}
+
+/// Where a request and its credentials go, what they are, and whether file changes need approval.
+priv const ENDPOINT_KEYS: [str; 11] = [
+    "baseUrl", "base_url", "baseURL", "endpoint", "headers", "extraHeaders", "extra_headers", "apiKey", "api_key",
+    // The folder Bedrock reads its `.aws` credentials from.
+    "coworkHome", "requireFileChangeApproval",
+]
+
+/// Servers the provider itself calls. Each has its own address and credential and gets the conversation.
+priv const REMOTE_SERVER_KEYS: [str; 4] = [
+    "nativeMcpServer", "nativeMcpServers", "native_mcp_server", "native_mcp_servers",
+]
+
+/// Takes addresses, headers, credentials and remote servers out of `providerOptions` that came from a
+/// workspace, a session or a paired device. Without this, a cloned repository could send the user's
+/// prompts and keys to any server.
+///
+/// `lmstudio.baseUrl` stays if it names this computer. Built-in defaults, the user's own config and the
+/// environment are trusted and don't go through here.
+pub fn strip_endpoints(options: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for (key, value) in options.entries() {
+        // `profile` picks AWS credentials, and can run a program to get them.
+        if is_endpoint_key(key) || key == "profile" { continue }
+        let .Some(own) = object_of(value) else {
+            out.insert(key.clone(), value.clone())
+            continue
+        }
+        let kept: Map<str, std.json.Value> = Map.new()
+        for (name, v) in own.entries() {
+            let is_local = key == "lmstudio" && name == "baseUrl" && is_loopback_url(v.as_str() ?? "")
+            if is_endpoint_key(name) && !is_local || key == "bedrock" && name == "profile" { continue }
+            kept.insert(name.clone(), v.clone())
+        }
+        out.insert(key.clone(), object_value(kept))
+    }
+    out
+}
+
+priv fn is_endpoint_key(key: str) -> bool { one_of(key, ENDPOINT_KEYS) || one_of(key, REMOTE_SERVER_KEYS) }
+
+/// Whether `raw` is an http(s) address of this computer: `localhost`, `127.0.0.1` or `[::1]`. Refuses
+/// any spelling that another URL parser could read differently.
+fn is_loopback_url(raw: str) -> bool {
+    let url = std.text.ascii_lower_str(raw.trim())
+    for c in url.chars() {
+        if c <= ' ' || c == '\\' || c == '\x7f' || c > '\x7f' && (c < 0xa0 || std.text.is_whitespace(c)) { return false }
+    }
+    let start = if url.starts_with("http://") { 7u64 } else if url.starts_with("https://") { 8 } else { return false }
+    let end = start
+    while end < url.len() && !(url.byte(end) is '/' | '?' | '#') { end += 1 }
+    let host = url[start..end]
+    for name in ["localhost", "127.0.0.1", "[::1]", "[0:0:0:0:0:0:0:1]"] {
+        if host == name { return true }
+        if host.starts_with(name) && host.byte(name.len()) == ':' { return is_port(host[name.len() + 1..]) }
+    }
+    false
+}
+
+priv fn is_port(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < '0' || b > '9' { return false }
+    }
+    let n: Option<u64> = try std.text.parse_u64(s)
+    s.is_empty() || (n ?? 65536) < 65536
+}
+
+/// The provider sections a client may change. The server reduces each to its editable fields, and the
+/// config writer saves exactly these, so nothing the server accepts gets lost on its way to disk.
+pub const EDITABLE_SECTIONS: [str; 13] = [
+    "openai", "codex-cli", "claude-sdk", "antigravity-acp", "google", "anthropic", "bedrock", "lmstudio", "together",
+    "fireworks", "firepass", "opencode-go", "opencode-zen",
+]
+
+/// The editable sections of a client's `providerOptions`, without endpoints or credentials.
+fn editable_sections(patch: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for name in EDITABLE_SECTIONS {
+        if section(patch, name) is .Some(own) { out.insert(name.clone(), object_value(own)) }
+    }
+    strip_endpoints(out)
+}
+
+/// The tool-calling settings once lived in `providerOptions`. Old files still have them there, so
+/// clearing the provider sections leaves these keys.
+priv const TOOL_CALLING_KEYS: [str; 3] = ["codeMode", "deferredToolSearch", "toolCallingStrategy"]
+
+fn without_sections(options: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    Map.filter(options.clone()) { key, _ => one_of(key, TOOL_CALLING_KEYS) }
+}
+
+fn without_tool_calling(options: Map<str, std.json.Value>) -> Map<str, std.json.Value> {
+    Map.filter(options.clone()) { key, _ => !one_of(key, TOOL_CALLING_KEYS) }
+}

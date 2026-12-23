@@ -1,0 +1,45 @@
+namespace config
+
+fn read_kind(path: str, max: u64) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    match (try read_text_bounded(path, max)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.kind),
+    }
+}
+
+test "a bounded read refuses all but a small regular UTF-8 file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-read")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        assert read_kind("${dir}/none", 64) == .Some(.NotFound)
+        std.sys.write_text("${dir}/ok", "{}")?
+        assert read_text_bounded("${dir}/ok", 2)? == "{}"
+        assert read_kind("${dir}/ok", 1) is .Some(_)
+        std.sys.Fs.write("${dir}/bad", [255, 254])?
+        assert read_kind("${dir}/bad", 64) is .Some(.Invalid)
+        assert read_kind(dir, 64) is .Some(_)
+        std.sys.Fs.symlink("${dir}/ok", "${dir}/link")?
+        std.sys.Fs.symlink("${dir}/none", "${dir}/dangling")?
+        assert read_kind("${dir}/link", 64) is .Some(_)
+        let dangling = read_kind("${dir}/dangling", 64)
+        assert dangling is .Some(_) && dangling != .Some(.NotFound)
+    }
+}
+
+test "an atomic write creates folders, sets the mode and leaves no temporary file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-write")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("a/b/store.json")?
+        write_text_atomic(path, "one", .Some(PRIVATE_FILE_MODE))?
+        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600
+        write_text_atomic(path, "two", .Some(PRIVATE_FILE_MODE))?
+        assert std.sys.Fs.read_text(path)? == "two"
+        assert std.sys.Fs.list(tmp.join("a/b")?)?.len() == 1
+        // A folder in the way fails and stays.
+        std.sys.Fs.make_dir_all(tmp.join("a/dir/x")?)?
+        assert (try write_text_atomic(tmp.join("a/dir")?, "x", .None)).is_err()
+        assert std.sys.Fs.list(tmp.join("a")?)?.len() == 2
+    }
+}

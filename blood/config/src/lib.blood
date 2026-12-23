@@ -1,0 +1,86 @@
+/// `config`: Cowork's paths, settings, provider catalog and JSON stores. The Rust build reads and
+/// writes the same files, so their formats can't change.
+///
+/// Different from Rust on purpose:
+/// - Provider ids and the settings enums come from `protocol`, so there is one of each.
+/// - Nothing is kept in globals. Provider specs, the models.dev catalog and the environment are
+///   values the caller loads once and passes in.
+/// - Changing a store keeps the order of its JSON keys, where Rust moves the last key into the
+///   place of a removed one. A change that changes nothing doesn't write the file.
+/// - Changing `providerOptions` gives the same result in memory as after loading the file again.
+/// - Forgetting a provider also removes its models from `preferredChildModel` and `subAgentModel`.
+/// - A connection with a bad `updatedAt` isn't saved, because it would make every saved key unreadable.
+/// - `migration.blood` lists what the move from `.agent` to `.cowork` does better.
+namespace config
+
+/// The failures this package adds to `std.sys.IoError`. The messages are Rust's.
+@derive(Eq, Show)
+pub enum Error {
+    InvalidJson { path: str, message: str },
+    NotJsonObject { path: str },
+    Validation { message: str },
+    UnsupportedProvider { provider: str, what: str },
+    OutsidePermittedRoots { path: str },
+    LockTimeout { path: str, waited_ms: u64 },
+    LockFailed { path: str, message: str },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .InvalidJson { path, message } => "Invalid JSON in ${path}: ${message}",
+        .NotJsonObject { path } => "Config file must contain a JSON object: ${path}",
+        .Validation { message } => "Validation error: ${message}",
+        .UnsupportedProvider { provider, what } => "${provider} does not support ${what}.",
+        .OutsidePermittedRoots { path } => "Path is outside the permitted roots: ${path}",
+        .LockTimeout { path, waited_ms } => "Timed out acquiring file lock at ${path} after ${waited_ms}ms",
+        .LockFailed { path, message } => "SQLite file lock error at ${path}: ${message}",
+    }
+}
+
+fn invalid(message: str) -> Error { Error.Validation { message: message.clone() } }
+
+/// The time now as Rust and TypeScript write it: UTC with exactly three decimals.
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    iso_millis(std.sys.Clock.wall())
+}
+
+pub fn iso_millis(t: std.time.Timestamp) -> str {
+    let ms = t.ns.div_floor(1_000_000)
+    let secs = ms.div_floor(1000)
+    let frac = (ms - secs * 1000).to_u64()
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${whole[0..whole.len() - 1]}.${pad}${frac}Z"
+}
+
+fn is_rfc3339(s: str) -> bool {
+    let t = try std.time.parse_rfc3339(s)
+    t.is_ok()
+}
+
+/// The value without the space around it, or none if nothing is left. A pasted key or model id can end
+/// in a no-break space, which `str.trim` keeps.
+fn non_empty(s: str) -> Option<str> {
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next = at + std.text.scalar_len(s.byte(at))
+        if !std.text.is_whitespace(c) {
+            if start is .None { start = .Some(at) }
+            end = next
+        }
+        at = next
+    }
+    start.map() { move from_byte => s[from_byte..end].clone() }
+}
+
+/// `a`, or `b` if there is no `a`.
+fn either<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { if a.is_some() { a } else { b } }
+
+fn one_of(s: str, words: [str]) -> bool {
+    for w in words {
+        if w == s { return true }
+    }
+    false
+}

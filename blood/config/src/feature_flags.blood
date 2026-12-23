@@ -1,0 +1,151 @@
+namespace config
+
+@derive(Copy, Eq, wire.Json)
+pub enum FlagId {
+    MenuBar,
+    RemoteAccess,
+    WorkspacePicker,
+    WorkspaceLifecycle,
+    OpenAiNativeConnectors,
+    Canvas,
+    Tasks,
+    Workflows,
+}
+
+@derive(Copy, Eq, wire.Json)
+pub struct FeatureFlags {
+    pub menu_bar: bool = true,
+    pub remote_access: bool = false,
+    pub workspace_picker: bool = true,
+    pub workspace_lifecycle: bool = true,
+    pub open_ai_native_connectors: bool = false,
+    pub canvas: bool = false,
+    /// Task mode is on its way out.
+    pub tasks: bool = false,
+    pub workflows: bool = false,
+}
+
+/// The user's saved choices.
+@derive(Copy, Eq, wire.Json)
+@wire.Json(open)
+pub struct FlagOverrides {
+    @wire.Json(optional) pub menu_bar: Option<bool> = .None,
+    @wire.Json(optional) pub remote_access: Option<bool> = .None,
+    @wire.Json(optional) pub workspace_picker: Option<bool> = .None,
+    @wire.Json(optional) pub workspace_lifecycle: Option<bool> = .None,
+    @wire.Json(optional) pub open_ai_native_connectors: Option<bool> = .None,
+    @wire.Json(optional) pub canvas: Option<bool> = .None,
+    @wire.Json(optional) pub tasks: Option<bool> = .None,
+    @wire.Json(optional) pub workflows: Option<bool> = .None,
+}
+
+/// How the settings page describes a flag.
+@derive(Eq, wire.Json)
+pub struct FlagInfo {
+    pub id: FlagId,
+    pub label: str,
+    pub description: str,
+    pub default_enabled: bool,
+    @wire.Json(optional) pub env_override: Option<str> = .None,
+    @wire.Json(optional) pub packaged_availability: Option<PackagedAvailability> = .None,
+    @wire.Json(optional) pub restart_required: Option<bool> = .None,
+}
+
+@derive(Copy, Eq, wire.Json)
+@wire.Json(case: "kebab")
+pub enum PackagedAvailability { Normal, ForcedOff }
+
+/// All flags, in the order the settings page shows them.
+pub fn feature_flag_infos() -> Vec<FlagInfo> {
+    [
+        FlagInfo {
+            id: .MenuBar,
+            label: "Menu bar / tray",
+            description: "Keep Cowork available from the macOS menu bar or Windows system tray, including the quick chat global shortcut.",
+            default_enabled: true,
+        },
+        FlagInfo {
+            id: .RemoteAccess,
+            label: "Remote access",
+            description: "Enable phone pairing and relay access while the desktop app is open.",
+            default_enabled: false,
+            env_override: .Some("COWORK_ENABLE_REMOTE_ACCESS"),
+            packaged_availability: .Some(.Normal),
+            restart_required: .Some(true),
+        },
+        FlagInfo {
+            id: .WorkspacePicker,
+            label: "Workspace picker",
+            description: "Show multi-workspace switching UI in desktop settings, onboarding, and sidebar flows.",
+            default_enabled: true,
+        },
+        FlagInfo {
+            id: .WorkspaceLifecycle,
+            label: "Workspace lifecycle actions",
+            description: "Allow adding, removing, reordering, and restarting workspaces from the desktop UI.",
+            default_enabled: true,
+        },
+        FlagInfo {
+            id: .OpenAiNativeConnectors,
+            label: "OpenAI native connectors",
+            description: "Enable the OpenAI Native Connectors settings view and Codex apps tooling.",
+            default_enabled: false,
+            packaged_availability: .Some(.Normal),
+            restart_required: .Some(true),
+        },
+        FlagInfo {
+            id: .Canvas,
+            label: "Canvas",
+            description: "Work alongside the agent on documents in the right sidebar. Allows real-time edits, commenting, and collaborative writing.",
+            default_enabled: false,
+            env_override: .Some("COWORK_ENABLE_CANVAS"),
+        },
+        FlagInfo {
+            id: .Tasks,
+            label: "Tasks",
+            description: "Enable the durable Tasks workspace surfaces (task list, task view, new task), the createTask agent tool, and the task/* routes.",
+            default_enabled: false,
+            env_override: .Some("COWORK_ENABLE_TASKS"),
+            restart_required: .Some(true),
+        },
+        FlagInfo {
+            id: .Workflows,
+            label: "Workflows",
+            description: "Enable the `workflow` agent tool: deterministic multi-agent orchestration driven by a sandboxed script.",
+            default_enabled: false,
+            env_override: .Some("COWORK_ENABLE_WORKFLOWS"),
+            restart_required: .Some(true),
+        },
+    ]
+}
+
+/// The flags in effect. For remote access, canvas and tasks the environment beats the saved choice.
+/// The other saved choices count only in development builds, where they beat the environment.
+pub fn resolve_feature_flags(env: std.sys.EnvMap, saved: FlagOverrides, packaged: bool) -> FeatureFlags {
+    let d = FeatureFlags {}
+    let dev = if packaged { FlagOverrides {} } else { saved }
+    FeatureFlags {
+        menu_bar: dev.menu_bar ?? d.menu_bar,
+        workspace_picker: dev.workspace_picker ?? d.workspace_picker,
+        workspace_lifecycle: dev.workspace_lifecycle ?? d.workspace_lifecycle,
+        open_ai_native_connectors: dev.open_ai_native_connectors ?? d.open_ai_native_connectors,
+        workflows: dev.workflows ?? env_flag(env, "COWORK_ENABLE_WORKFLOWS") ?? d.workflows,
+        remote_access: env_flag(env, "COWORK_ENABLE_REMOTE_ACCESS") ?? saved.remote_access ?? d.remote_access,
+        canvas: env_flag(env, "COWORK_ENABLE_CANVAS") ?? saved.canvas ?? d.canvas,
+        tasks: env_flag(env, "COWORK_ENABLE_TASKS") ?? saved.tasks ?? d.tasks,
+    }
+}
+
+/// A variable that turns something on or off. Unlike `bool_like_text`, `y` and `n` don't count.
+pub fn env_flag(env: std.sys.EnvMap, name: str) -> Option<bool> {
+    let .Some(raw) = env.get(name) else { return .None }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "1" | "true" | "yes" | "on" => .Some(true),
+        "0" | "false" | "no" | "off" => .Some(false),
+        _ => .None,
+    }
+}
+
+pub fn openai_native_connectors_enabled(env: std.sys.EnvMap) -> bool {
+    env_flag(env, "COWORK_EXPERIMENTAL_OPENAI_NATIVE_CONNECTORS") ?? false
+}

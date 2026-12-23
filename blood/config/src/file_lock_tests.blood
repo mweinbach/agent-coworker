@@ -1,0 +1,40 @@
+namespace config
+
+priv const QUICK: FileLockOptions = FileLockOptions { timeout_ms: 60, retry_ms: 5 }
+
+fn can_lock_file(target: str, root: str) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let got: Option<FileLock> = try FileLock.acquire(target, root, QUICK)
+    match move got {
+        .None => false,
+        .Some(lock) => {
+            FileLock.release(move lock)
+            true
+        }
+    }
+}
+
+test "a held file lock keeps others out, whichever way they spell the path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = canonicalize(tmp.path())
+        std.sys.Fs.make_dir_all("${dir}/real")?
+        std.sys.Fs.symlink("${dir}/real", "${dir}/link")?
+        let root = file_lock_root(dir)
+        let held = FileLock.acquire("${dir}/link/a.json", root, QUICK)?
+        let through_link = can_lock_file("${dir}/link/a.json", root)
+        let real = can_lock_file("${dir}/real/A.json", root)
+        let other = can_lock_file("${dir}/real/b.json", root)
+        // Failed attempts must not have dropped the lock.
+        let again = can_lock_file("${dir}/real/a.json", root)
+        FileLock.release(move held)
+        assert !through_link && !real && other && !again
+        assert can_lock_file("${dir}/link/a.json", root)
+        assert std.sys.Fs.lstat(lock_path("${dir}/real/a.json", root))?.mode & 0o777 == 0o600
+    }
+}
+
+test "lock files have Rust's names" {
+    assert lock_path("/No-Such-Dir/Target", "/locks")
+        == "/locks/41d1524ba40f22cf82a40da61f3ab7eaa9c38cc7c82c580b2d721d39a41da8d1.sqlite"
+}

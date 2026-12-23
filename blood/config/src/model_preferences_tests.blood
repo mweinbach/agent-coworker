@@ -1,0 +1,104 @@
+namespace config
+
+fn toggles(on: str, off: str) -> Vec<protocol.ModelToggle> {
+    [protocol.ModelToggle { id: on.clone(), enabled: true }, protocol.ModelToggle { id: off.clone(), enabled: false }]
+}
+
+test "model preferences: entries that say nothing or make no sense are skipped" {
+    let s = parse_model_preferences(r#"{"version":1,"updatedAt":"2026-01-01T00:00:00Z","providers":{
+        "google":[
+            {"id":"on","enabled":true,"compaction":" AUTO ","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"compacts","compaction":"auto","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"off","enabled":false,"compaction":"disabled","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"nothing","compaction":"disabled","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"null","enabled":null,"compaction":"auto","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"odd","enabled":true,"compaction":"sometimes","updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"number","enabled":true,"compaction":1,"updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"undated","enabled":true}
+        ],
+        "openai":[
+            {"id":"m","enabled":true,"compaction":1,"updatedAt":"2026-01-01T00:00:00Z"},
+            {"id":"n","compaction":"auto","updatedAt":"2026-01-01T00:00:00Z"}
+        ],
+        "lmstudio":[{"id":"m","enabled":true,"updatedAt":"2026-01-01T00:00:00Z"}]
+    }}"#, "p.json")?
+    let at = "2026-01-01T00:00:00Z"
+    assert s.providers.keys() == ["google", "openai"]
+    assert s.providers.get("google")? == [
+        ModelPreference { id: "compacts", compaction: .Some(.Auto), updated_at: at.clone() },
+        ModelPreference { id: "off", enabled: .Some(false), updated_at: at.clone() },
+        ModelPreference { id: "on", enabled: .Some(true), compaction: .Some(.Auto), updated_at: at.clone() },
+    ]
+    assert s.providers.get("openai")? == [ModelPreference { id: "m", enabled: .Some(true), updated_at: at.clone() }]
+    assert s.compaction(.Google, " on ") == .Auto
+    assert s.compaction(.Google, "off") == .Disabled
+    assert s.compaction(.Openai, "m") == .Disabled
+}
+
+test "model preferences: compaction and on or off don't touch each other" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-prefs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        let pro = "gemini-2.5-pro"
+        assert store_failed<()>(try set_model_compaction(paths, .Openai, "gpt-5", .Auto))
+        assert saved_compaction(paths.root, .Google, pro) == .Disabled
+
+        set_model_compaction(paths, .Google, pro, .Auto)?
+        assert read_model_preferences(paths)?.providers.get("google")?[0].enabled == .None
+        assert saved_compaction(paths.root, .Google, pro) == .Auto
+        assert std.sys.Fs.lstat(model_preferences_path(paths.root))?.mode & 0o777 == 0o600
+
+        set_models_enabled(paths, .Google, [protocol.ModelToggle { id: pro.clone(), enabled: false }])?
+        let both = read_model_preferences(paths)?
+        assert both.compaction(.Google, pro) == .Auto
+        assert both.providers.get("google")?[0].enabled == .Some(false)
+
+        set_model_compaction(paths, .Google, pro, .Disabled)?
+        let off = read_model_preferences(paths)?
+        assert off.compaction(.Google, pro) == .Disabled
+        assert off.providers.get("google")?[0].enabled == .Some(false)
+
+        // An entry that no longer says anything goes away.
+        set_model_compaction(paths, .Google, "flash", .Auto)?
+        set_model_compaction(paths, .Google, "flash", .Disabled)?
+        assert read_model_preferences(paths)?.providers.get("google")?.len() == 1
+    }
+}
+
+test "model preferences: set and reset one provider" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-prefs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        assert store_failed<()>(try set_models_enabled(paths, .Lmstudio, toggles("a", "b")))
+        set_models_enabled(paths, .Openai, [])?
+        assert !std.sys.Fs.exists(paths.root)?
+        set_models_enabled(paths, .CodexCli, toggles("gpt-5.5", "gpt-5.3-codex-spark"))?
+        set_models_enabled(paths, .Openai, toggles("a", "b"))?
+        // One bad id refuses the whole change.
+        assert store_failed<()>(try set_models_enabled(paths, .Openai, toggles("c", " ")))
+        let s = read_model_preferences(paths)?
+        assert [e.id.clone() for e in s.providers.get("codex-cli")?] == ["gpt-5.3-codex-spark", "gpt-5.5"]
+        assert s.providers.get("openai")?.len() == 2
+        reset_model_preferences(paths, .CodexCli)?
+        assert read_model_preferences(paths)?.providers.keys() == ["openai"]
+    }
+}
+
+test "model preferences: a broken store reads as empty and is never overwritten" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-prefs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        paths.create()?
+        let broken = "{ not valid json !!"
+        std.sys.write_text(model_preferences_path(paths.root), broken)?
+        assert read_model_preferences(paths)?.providers.is_empty()
+        assert saved_compaction(paths.root, .Google, "m") == .Disabled
+        assert store_failed<()>(try set_models_enabled(paths, .Openai, toggles("a", "b")))
+        assert store_failed<()>(try set_model_compaction(paths, .Google, "m", .Auto))
+        assert store_failed<()>(try reset_model_preferences(paths, .Openai))
+        assert std.sys.Fs.read_text(model_preferences_path(paths.root))? == broken
+    }
+}

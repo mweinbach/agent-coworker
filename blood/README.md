@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `regex` and `verify` packages from the same Blood release in `pkg/`. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `regex` and `verify` packages from the same Blood release in `pkg/`. It also runs `config/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -22,13 +22,13 @@ Run these from `blood/`:
 
 ```sh
 blood check --all-errors
-blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ storage/
-blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ storage/
+blood lint wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/
+blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aws_auth/ config/ storage/
 ```
 
 `lint` and `test` are scoped to our packages so upstream advice and test suites in `vendor/` and `pkg/` stay out of our run. CI runs the same three (with `--all-reaching` on `blood test`) on macOS and Linux.
 
-`.blood/` is the compiler's local store. `vendor/` and `pkg/` come from `update.sh`. Git ignores all three.
+`.blood/` is the compiler's local store. `vendor/`, `pkg/` and `config/src/bundled.blood` come from `update.sh`. Git ignores all four.
 
 ## Packages
 
@@ -41,7 +41,8 @@ blood test wire/ protocol/ protocol_schema/ js_compile/ js_vm/ visualization/ aw
 | `js_vm/` | `js_vm` | `crates/cowork-js-vm` runtime | Done (`journal`, `realm`, `code_mode`, `workflow_vm`; `caps: [.Fs, .Clock]`) |
 | `visualization/` | `visualization` | `crates/cowork-visualization` (SVG sanitizer + GenUI runtime) | Done (`caps: []`; rasterization behind `SvgRasterizer`) |
 | `aws_auth/` | `aws_auth` | `crates/cowork-providers/src/bedrock/auth.rs` | Done (pure SigV4 + credential state machine; `caps: []`) |
-| `storage/` | `storage` | `crates/cowork-storage` | In progress. Opens, migrates, locks and recovers `sessions.db`, and finds and deletes session trees. Session records, the journal and memory wait for `cowork-config` |
+| `config/` | `config` | `crates/cowork-config` | Done. Paths, settings, provider specs, the model catalog, file locks, the JSON stores and the move from `.agent` to `.cowork` |
+| `storage/` | `storage` | `crates/cowork-storage` | In progress. Opens, migrates, locks and recovers `sessions.db`, and finds and deletes session trees. Next are session records, the journal and memory |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
@@ -56,6 +57,26 @@ COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-storage --test integration w
 
 ```sh
 COWORK_WRITE_INTEROP_FIXTURE=1 blood test storage/src/interop_tests.blood
+```
+
+## Test the config files against Rust
+
+`config/src/interop_tests.blood` and `crates/cowork-config/tests/integration/blood_interop.rs` make the same changes to the connections, custom models, model preferences, discovery cache and config files. Each reads and changes what the other wrote, from `crates/cowork-config/tests/fixtures/interop`, and the Rust test checks that both wrote the same. After a format change, write both again from `blood/`:
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-config --test integration write_rust_fixture
+```
+
+```sh
+COWORK_WRITE_INTEROP_FIXTURE=1 blood test config/src/interop_tests.blood
+```
+
+## Change the built-in settings, providers or models.dev catalog
+
+Rust embeds `config/defaults.json`, `config/providers.json` and `config/models-dev.json` from the repository root. Blood can't embed files, so `config/embed.sh` writes them into `config/src/bundled.blood`. Run it after you change one of them or run `bun run models:sync`. A test fails if you forget:
+
+```sh
+config/embed.sh
 ```
 
 ## Change the protocol

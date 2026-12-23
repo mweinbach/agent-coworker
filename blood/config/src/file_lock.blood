@@ -1,0 +1,83 @@
+namespace config
+
+@derive(Copy)
+pub struct FileLockOptions {
+    pub timeout_ms: u64 = 10_000,
+    pub retry_ms: u64 = 25,
+}
+
+/// The lock Rust's `with_file_lock` takes: a write transaction on `<lock_root>/<sha256>.sqlite`,
+/// named after the target's path in lower case. It ends with the process that holds it.
+///
+/// Rust locks both the path as written and the real path, in sorted order, and so does this. It isn't
+/// reentrant.
+pub linear struct FileLock {
+    priv first: bsqlite.Database,
+    priv second: Option<bsqlite.Database>,
+}
+
+/// The folder for the lock files of the Cowork home `root`.
+pub fn file_lock_root(root: str) -> str needs { std.sys.Fs } { join(join(canonicalize(root), "locks"), "files") }
+
+pub fn FileLock.acquire(target: str, lock_root: str, options: FileLockOptions) -> FileLock needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    let root = canonicalize(lock_root)
+    ensure_private_dir(root)?
+    let written = lock_path(absolute(target), root)
+    let real = lock_path(canonicalize(target), root)
+    let started = std.sys.Clock.now()
+    if written == real { return FileLock { first: lock_one(real, started, options)?, second: .None } }
+    let swap = real < written
+    let first = lock_one(if swap { real } else { written }, started, options)?
+    errdefer bsqlite.Database.close(move first)
+    let second = lock_one(if swap { written } else { real }, started, options)?
+    FileLock { first: move first, second: .Some(move second) }
+}
+
+pub fn FileLock.release(move lock: FileLock) needs { std.sys.Fs } {
+    let FileLock { first, second } = move lock
+    // Closing rolls the empty transaction back.
+    match move second {
+        .Some(db) => bsqlite.Database.close(move db),
+        .None => {}
+    }
+    bsqlite.Database.close(move first)
+}
+
+fn lock_path(path: str, lock_root: str) -> str { join(lock_root, "${sha256_hex(std.text.lower(path))}.sqlite") }
+
+priv fn lock_one(path: str, started: u64, options: FileLockOptions) -> bsqlite.Database needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    create_private_file(path)?
+    loop {
+        match move (try open_locked(path)) {
+            .Ok(db) => return move db,
+            .Err(e) => {
+                if !(e is .Busy) { fail Error.LockFailed { path: path.clone(), message: std.text.show(e) } }
+                let waited = (std.sys.Clock.now() - started) / 1_000_000
+                if waited >= options.timeout_ms { fail Error.LockTimeout { path: path.clone(), waited_ms: waited } }
+                std.sys.Clock.sleep(std.time.millis(std.num.max(options.retry_ms, 1).to_i64()))
+            }
+        }
+    }
+}
+
+priv fn open_locked(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    let begun = try db.exec("BEGIN IMMEDIATE")
+    if begun is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    move db
+}
+
+/// Creates `path` as an empty private file unless it exists.
+pub fn create_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PRIVATE_FILE_MODE)? } catch {
+        e => if e.kind is .Exists { return } else { fail e },
+    }
+    std.sys.Fs.close(move fd)?
+}

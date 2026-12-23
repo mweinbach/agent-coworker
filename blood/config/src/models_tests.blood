@@ -1,0 +1,281 @@
+namespace config
+
+/// The registry of the repository's own files. Tests run in `blood/`.
+fn repo_registry() -> ModelRegistry needs { std.sys.Fs } fails { wire.Invalid, std.json.Bad } {
+    ModelRegistry.load("..", ProviderSpecs.bundled()?, ModelsDevSnapshot.bundled()?)
+}
+
+/// What a provider's list of models looks like on disk. `models` is JSON.
+fn discovery_file_json(p: protocol.ProviderId, models: str) -> str {
+    let head = "\"version\":1,\"provider\":\"${p.text()}\",\"source\":\"api\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\""
+    "{${head},\"models\":${models}}"
+}
+
+fn write_discovery_file(paths: CoworkPaths, p: protocol.ProviderId, scope: Option<str>, models: str) needs { std.sys.Fs } fails {
+    std.sys.IoError
+} {
+    write_text_atomic(discovery_cache_path(paths, p, scope), discovery_file_json(p, models), .None)?
+}
+
+fn write_custom_model_file(paths: CoworkPaths, provider: str, ids: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let items = std.text.join([
+        "{\"id\":\"${id}\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}" for id in ids
+    ], ",")
+    write_text_atomic(
+        join(paths.config, "custom-models.json"),
+        "{\"version\":1,\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"providers\":{\"${provider}\":[${items}]}}",
+        .None,
+    )?
+}
+
+priv struct CatalogFixture {
+    specs: ProviderSpecs,
+    registry: ModelRegistry,
+    paths: CoworkPaths,
+    env: std.sys.EnvMap,
+}
+
+priv fn catalog_fixture(home: str) -> CatalogFixture needs { std.sys.Fs } fails { wire.Invalid, std.json.Bad, std.Malformed } {
+    CatalogFixture {
+        specs: ProviderSpecs.bundled()?, registry: repo_registry()?, paths: CoworkPaths.of_home(home), env: env_of([])?,
+    }
+}
+
+priv fn CatalogFixture.resolve(f: CatalogFixture, p: protocol.ProviderId, id: str) -> SupportedModel needs {
+    std.sys.Clock, std.sys.Fs
+} {
+    f.registry.resolve(f.specs, p, .Some(id.clone()), f.paths, f.env, Map.new())
+}
+
+test "every default and title model has a file in config/models" {
+    provide { std.sys.Host } {
+        let files = ModelOverlays.read("../config/models")
+        assert files.problems.is_empty()
+        assert files.items.len() > 100
+        let ids: Set<str> = Set.new()
+        for o in files.items { ids.insert(model_ref(o.provider, o.id)) }
+        let registry = repo_registry()?
+        let specs = ProviderSpecs.bundled()?
+        for spec in specs.all() {
+            // LM Studio's models are the user's.
+            if spec.discovery == .Local { continue }
+            assert ids.contains(model_ref(spec.id, spec.default_model))
+            if spec.title_model is .Some(title) { assert ids.contains(model_ref(spec.id, title)) }
+            assert !registry.default_for(specs, spec.id).origin.catalog_only
+        }
+    }
+}
+
+test "models.dev adds models, with the prompt and options of ours, and our files win over it" {
+    provide { std.sys.Host } {
+        let registry = repo_registry()?
+        let .Some(opus) = registry.get(.Anthropic, " claude-opus-5-5 ") else { fail invalid("models.dev lists claude-opus-5-5") }
+        assert opus.origin.catalog_only && !opus.is_default && opus.supports_image_input
+        assert opus.display_name == "Claude Opus 5.5"
+        assert opus.prompt_template == "system-models/claude-opus-4-8.md"
+        // It can't stop thinking.
+        let efforts = opus.supported_reasoning_efforts.clone() ?? []
+        assert !efforts.contains("none") && efforts.contains("xhigh")
+        assert text_at(opus.provider_options_defaults, "effort") == .Some("high")
+
+        // models.dev calls this one "Claude Haiku 4.5 (latest)".
+        let .Some(haiku) = registry.get(.Anthropic, "claude-haiku-4-5") else { fail invalid("we have a file for it") }
+        assert !haiku.origin.catalog_only && haiku.display_name == "Claude Haiku 4.5"
+        assert haiku.supports_image_input && haiku.knowledge_cutoff != "Unknown"
+
+        // Agent programs offer only what our files name.
+        assert registry.get(.ClaudeSdk, "claude-opus-5-5") is .None
+        assert registry.get(.Openai, "gpt-5.1") is .Some(m) && m.id == "gpt-5.4"
+    }
+}
+
+test "models shown at first are ours and the newest successor in each family" {
+    provide { std.sys.Host } {
+        let list = repo_registry()?.provider_models(.Anthropic)
+        let enabled = default_enabled_model_ids(list)
+        assert list[0].is_default
+        let catalog_began = false
+        for m in list {
+            if m.origin.catalog_only { catalog_began = true } else { assert !catalog_began && enabled.contains(m.id) }
+        }
+        assert catalog_began && enabled.contains("claude-opus-5-5") && !enabled.contains("claude-opus-5")
+    }
+}
+
+test "a file that names its models.dev model takes its place" {
+    let specs = ProviderSpecs.bundled()?
+    let catalog = ModelsDevSnapshot.bundled()?
+    let overlay = wire.parse<ModelOverlay>(
+        r#"{"id":"my-alias","provider":"anthropic","modelsDevId":"claude-opus-5-5","displayName":null,"isDefault":true}"#
+    )?
+    let ours = overlay.resolve(specs.of(.Anthropic), catalog)
+    assert ours.id == "my-alias" && ours.display_name == "Claude Opus 5.5" && ours.is_default && !ours.origin.catalog_only
+    let registry = ModelRegistry.of_models(with_catalog_models([ours], specs, catalog))
+    assert registry.get(.Anthropic, "my-alias") is .Some(_)
+    assert registry.get(.Anthropic, "claude-opus-5-5") is .None
+    assert registry.get(.Anthropic, "claude-opus-5") is .Some(_)
+}
+
+test "unusable model files are skipped and reported" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("overlays")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for (name, text) in [
+            ("openai/a.json", r#"{"id":"dup","provider":"openai","displayName":"A"}"#),
+            ("openai/b.json", r#"{"id":"DUP","provider":"openai","displayName":"B"}"#),
+            ("openai/typo.json", r#"{"id":"x","provider":"openai","displayname":"typo"}"#),
+            ("openai/moved.json", r#"{"id":"m1","provider":"anthropic"}"#),
+            ("openai/notes.txt", "not a model"), ("openai/.json", "{"), ("readme.json", "{"),
+            ("real/c.json", r#"{"id":"c","provider":"google"}"#),
+        ] {
+            write_text_atomic(tmp.join(name)?, text, .None)?
+        }
+        std.sys.Fs.symlink(tmp.join("real")?, tmp.join("google")?)?
+        let files = ModelOverlays.read(tmp.path())
+        assert std.text.join([o.id.clone() for o in files.items], " ") == "c dup"
+        assert files.items[1].display_name == .Some("A")
+        let root = tmp.path()
+        assert files.problems.len() == 4
+        assert files.problems[0] == "Duplicate model manifest for (openai, DUP) at ${root}/openai/b.json"
+        assert files.problems[1] == "Model manifest ${root}/openai/moved.json declares provider \"anthropic\" inside directory \"openai\""
+        assert files.problems[2].starts_with("Invalid model manifest ${root}/openai/typo.json: ")
+        assert files.problems[3].contains("declares provider \"google\" inside directory \"real\"")
+        let none = ModelOverlays.read(tmp.join("none")?)
+        assert none.items.is_empty() && none.problems[0].starts_with("Failed to read model registry directory ")
+        // What neither the file nor models.dev says.
+        let m = files.items[1].resolve(ProviderSpecs.bundled()?.of(.Openai), ModelsDevSnapshot.bundled()?)
+        assert m.knowledge_cutoff == "Unknown" && !m.supports_image_input && !m.is_default && m.prompt_template == "default"
+    }
+}
+
+test "an unknown id becomes the default model, except on Bedrock and LM Studio" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("resolve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = catalog_fixture(tmp.path())?
+        for id in ["definitely-not-a-model", " "] { assert f.resolve(.Openai, id) == f.registry.default_for(f.specs, .Openai) }
+        assert f.resolve(.Google, "gemini-3-pro-preview").id == "gemini-3.1-pro-preview-customtools"
+        let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-x"
+        for id in [arn, "meta.llama4-maverick-17b-instruct-v1:0"] {
+            let m = f.resolve(.Bedrock, "  ${id} ")
+            assert m.id == id && m.display_name == id && m.knowledge_cutoff == "Unknown" && m.prompt_template == "system.md"
+            assert !m.supports_image_input && m.supported_reasoning_efforts is .None && m.provider_options_defaults.is_empty()
+        }
+        let nova = f.resolve(.Bedrock, "amazon.nova-micro-v1:0")
+        assert nova.display_name == "Amazon Nova Micro" && !nova.is_default
+        assert f.resolve(.Lmstudio, "my-model").id == "my-model"
+        // Looking a model up leaves no trace.
+        assert f.registry.default_model(f.specs, .Lmstudio, f.paths, f.env, Map.new()).id == "local-model"
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+test "a model the provider listed keeps its name, efforts and matching options" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("discovered")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = catalog_fixture(tmp.path())?
+        write_discovery_file(f.paths, .Google, .None, r#"[
+            {"id":"gemini-9","displayName":"Gemini 9","model":"models/gemini-9-001","knowledgeCutoff":"May 2026","supportsImageInput":false,
+             "reasoning":{"defaultEffort":"high","availableEfforts":["low","high"]}},
+            {"id":"gemini-9-plain","displayName":" "}
+        ]"#)?
+        // The user added it too, but the provider's list says more.
+        write_custom_model_file(f.paths, "google", ["gemini-9"])?
+        for id in ["gemini-9", "models/gemini-9-001"] {
+            let m = f.resolve(.Google, id)
+            assert m.id == "gemini-9" && m.display_name == "Gemini 9" && m.knowledge_cutoff == "May 2026" && !m.supports_image_input
+            assert m.supported_reasoning_efforts == .Some(["low", "high"])
+            assert m.provider_options_defaults.contains("thinkingConfig")
+            assert m.provider_options_defaults == f.registry.option_defaults(f.specs, .Google, id, f.paths)
+        }
+        let plain = f.resolve(.Google, "gemini-9-plain")
+        assert plain.display_name == "gemini-9-plain" && !plain.provider_options_defaults.contains("thinkingConfig")
+        assert find_discovered_model(f.paths, .Google, "other") is .None
+        assert find_discovered_model(f.paths, .Openai, "gemini-9") is .None
+
+        write_discovery_file(f.paths, .AntigravityAcp, .None, r#"[
+            {"id":"agy-a","displayName":"Gemini A","reasoning":{"defaultEffort":"high","availableEfforts":["low","high","xhigh"]}},
+            {"id":"agy-b","displayName":"B"}
+        ]"#)?
+        let agy = f.resolve(.AntigravityAcp, "agy-a")
+        assert agy.display_name == "Gemini A" && agy.supported_reasoning_efforts == .Some(["low", "high", "xhigh"])
+        assert text_at(agy.provider_options_defaults, "reasoningEffort") == .Some("high")
+        assert !f.resolve(.AntigravityAcp, "agy-b").provider_options_defaults.contains("reasoningEffort")
+
+        // Codex's list doesn't say which models don't reason, so its models keep the usual options.
+        write_discovery_file(f.paths, .CodexCli, .None, r#"[{"id":"gpt-9-codex","displayName":"GPT-9"}]"#)?
+        let codex = f.resolve(.CodexCli, "gpt-9-codex")
+        assert codex.display_name == "GPT-9"
+        assert codex.provider_options_defaults == f.registry.default_for(f.specs, .CodexCli).provider_options_defaults
+    }
+}
+
+test "saved reasoning settings survive only for models that reason" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("reconcile")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = catalog_fixture(tmp.path())?
+        write_discovery_file(f.paths, .Openai, .None, r#"[
+            {"id":"gpt-4.9-thinker","displayName":"T","reasoning":{"defaultEffort":"medium","availableEfforts":["low","medium"]}},
+            {"id":"gpt-4.9-plain","displayName":"P"}
+        ]"#)?
+        write_custom_model_file(f.paths, "openai", ["o9-custom", "gpt-5.9-custom", "gpt-4o-custom"])?
+        let saved = json_map(r#"{"openai":{"reasoningEffort":"low","textVerbosity":"high"}}"#)?
+        for (id, want) in [
+            ("gpt-4.9-thinker", r#"{"openai":{"reasoningEffort":"low"}}"#), ("gpt-4.9-plain", "{}"),
+            ("o9-custom", r#"{"openai":{"reasoningEffort":"low"}}"#),
+            ("gpt-5.9-custom", r#"{"openai":{"reasoningEffort":"low","textVerbosity":"high"}}"#), ("gpt-4o-custom", "{}"),
+        ] {
+            let m = f.resolve(.Openai, id)
+            assert m.id == id
+            assert object_value(reconcile_reasoning_options(saved, .Openai, m.provider_options_defaults)).encode() == want
+        }
+        let seeded = f.resolve(.Openai, "gpt-4.9-thinker").provider_options_defaults
+        assert text_at(seeded, "reasoningEffort") == .Some("medium")
+    }
+}
+
+test "a Bedrock model comes from the newest list that has it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bedrock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = catalog_fixture(tmp.path())?
+        for (scope, modified, models) in [
+            ("new", "2033-05-18T03:33:20Z", r#"[{"id":"x","displayName":"X","knowledgeCutoff":"new"}]"#),
+            ("old", "2001-09-09T01:46:40Z", r#"[{"id":"x","displayName":"X"},{"id":"y","displayName":"Y","knowledgeCutoff":"old"}]"#),
+        ] {
+            write_discovery_file(f.paths, .Bedrock, .Some(scope.clone()), models)?
+            let time = std.time.parse_rfc3339(modified)?
+            std.sys.Fs.set_times(discovery_cache_path(f.paths, .Bedrock, .Some(scope.clone())), .Omit, .At { value: time })?
+        }
+        write_text_atomic(join(join(join(f.paths.root, "cache"), "models"), "bedrock-bad.json"), "{", .None)?
+        assert f.resolve(.Bedrock, "x").knowledge_cutoff == "new"
+        assert f.resolve(.Bedrock, "y").knowledge_cutoff == "old"
+    }
+}
+
+test "LM Studio's default is what the configured server listed for the saved key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lmstudio")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let f = catalog_fixture(tmp.path())?
+        write_text_atomic(f.paths.connections_file, r#"{"version":1,"updatedAt":"2026-01-01T00:00:00.000Z","services":{"lmstudio":
+            {"service":"lmstudio","mode":"api_key","apiKey":"lm-secret","updatedAt":"2026-01-01T00:00:00.000Z"}}}"#, .None)?
+        // Lists for no address, another address and no key don't count.
+        write_discovery_file(f.paths, .Lmstudio, .None, r#"[{"id":"unscoped","displayName":"U","isDefault":true}]"#)?
+        for (base, key, id) in [
+            ("http://127.0.0.1:9999", "lm-secret", "other"), ("http://127.0.0.1:4321", "", "keyless"),
+        ] {
+            write_discovery_file(f.paths, .Lmstudio, .Some("[\"${base}\",\"${key}\"]"), "[{\"id\":\"${id}\",\"displayName\":\"X\"}]")?
+        }
+        let options = json_map(r#"{"lmstudio":{"baseUrl":"http://127.0.0.1:4321/v1/"}}"#)?
+        assert f.registry.resolve(f.specs, .Lmstudio, .None, f.paths, f.env, options).id == "local-model"
+        write_discovery_file(f.paths, .Lmstudio, .Some(r#"["http://127.0.0.1:4321","lm-secret"]"#),
+            r#"[{"id":"first","displayName":"F"},{"id":"qwen","displayName":"Q","isDefault":true}]"#)?
+        assert f.registry.resolve(f.specs, .Lmstudio, .None, f.paths, f.env, options).id == "qwen"
+        assert f.registry.resolve(f.specs, .Lmstudio, .Some("my-model"), f.paths, f.env, options).id == "my-model"
+        let other = json_map(r#"{"lmstudio":{"baseUrl":"http://127.0.0.1:9999"}}"#)?
+        assert f.registry.default_model(f.specs, .Lmstudio, f.paths, f.env, other).id == "other"
+    }
+}

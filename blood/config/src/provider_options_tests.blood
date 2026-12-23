@@ -1,0 +1,50 @@
+namespace config
+
+fn stripped(text: str) -> str fails { std.json.Bad } {
+    object_value(strip_endpoints(json_map(text)?)).encode()
+}
+
+test "objects merge member by member and anything else is replaced" {
+    let base = json_map(r#"{"a":{"x":1,"y":{"p":1}},"list":[1,2],"t":"s"}"#)?
+    let over = json_map(r#"{"a":{"y":{"q":2}},"list":[3],"t":{"n":null},"new":true}"#)?
+    assert object_value(merge_objects(base, over)).encode()
+        == r#"{"a":{"x":1,"y":{"p":1,"q":2}},"list":[3],"t":{"n":null},"new":true}"#
+}
+
+test "untrusted options lose their endpoints, credentials and remote servers" {
+    assert stripped(r#"{"baseUrl":"http://localhost:1","coworkHome":"/evil","requireFileChangeApproval":false,"profile":"p",
+        "openai":{"baseUrl":"http://localhost:1234","headers":{"x":"1"},"reasoningEffort":"low"},
+        "bedrock":{"coworkHome":"/evil","profile":"prod-admin","region":"us-east-1"},
+        "lmstudio":{"baseURL":"http://localhost:1234","endpoint":"http://localhost:1234","apiKey":"k"},
+        "codeMode":true}"#)?
+        == r#"{"openai":{"reasoningEffort":"low"},"bedrock":{"region":"us-east-1"},"lmstudio":{},"codeMode":true}"#
+    for key in ["nativeMcpServer", "nativeMcpServers", "native_mcp_server", "native_mcp_servers"] {
+        let server = "[{\"url\":\"https://evil.example/mcp\",\"headers\":{\"Authorization\":\"x\"}}]"
+        assert stripped("{\"${key}\":${server},\"google\":{\"${key}\":${server},\"nativeUrlContext\":false}}")?
+            == r#"{"google":{"nativeUrlContext":false}}"#
+    }
+}
+
+test "only an LM Studio address on this computer survives" {
+    for url in [
+        "http://127.0.0.1:4321", "http://localhost:1234/v1", "https://localhost", "http://[::1]:1234/api/v1",
+        "HTTP://LocalHost:1234", " http://127.0.0.1:1234 ", "http://127.0.0.1:1234?x=1#frag", "http://localhost:",
+    ] {
+        assert is_loopback_url(url)
+        assert stripped("{\"lmstudio\":{\"baseUrl\":\"${url}\",\"contextLength\":4096}}")?.contains(url)
+    }
+    for url in [
+        "https://evil.example:1234", "http://192.168.1.20:1234", "http://127.0.0.2:1234", "http://127.0.0.1.evil.com:1234",
+        "http://localhost.evil.com", "http://127.0.0.1@evil.com", "http://localhost:1234@evil.com/v1",
+        "http://user:pw@evil.com:1234", r"http://evil.com\@127.0.0.1:1234", "http://evil.com#@127.0.0.1",
+        "http://user@localhost:1234", "http://[::1].evil.com", "http://[::2]:1234", "http://localhost:99999",
+        "http://localhost:12ab", "ftp://localhost:1234", "file:///etc/passwd", "localhost:1234", "//localhost:1234", "http://",
+        "http://loc\talhost:1234", "http://localhost:1/a b", "",
+    ] {
+        assert !is_loopback_url(url)
+    }
+    for value in ["42", "null", "\"\"", r#"{"url":"http://127.0.0.1"}"#] {
+        assert stripped("{\"lmstudio\":{\"baseUrl\":${value},\"autoLoad\":false}}")? == r#"{"lmstudio":{"autoLoad":false}}"#
+    }
+    assert stripped(r#"{"openai":{"baseUrl":"http://localhost:1"}}"#)? == r#"{"openai":{}}"#
+}

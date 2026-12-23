@@ -1,0 +1,189 @@
+/// Model ids the user added by hand, in `custom-models.json`.
+namespace config
+
+priv const MAX_MODEL_ID_BYTES: u64 = 2048
+
+@derive(Eq, wire.Json)
+pub struct CustomModel {
+    pub id: str,
+    @wire.Json(optional) pub display_name: Option<str> = .None,
+    pub updated_at: str,
+}
+
+@derive(Eq, wire.Json)
+pub struct CustomModelStore {
+    @wire.Json(always_json: "1") priv version: () = (),
+    pub updated_at: str,
+    /// By provider id, each list sorted by model id and never empty.
+    pub providers: Map<str, Vec<CustomModel>> = Map.new(),
+}
+
+pub fn CustomModelStore.has(s: CustomModelStore, p: protocol.ProviderId, id: str) -> bool {
+    let .Some(models) = s.providers.get_view(p.text()) else { return false }
+    for m in models.view_of() {
+        if m.id == id { return true }
+    }
+    false
+}
+
+fn custom_models_path(paths: CoworkPaths) -> str { join(paths.config, "custom-models.json") }
+
+/// A missing or broken store is empty. A file that can't be read at all fails.
+pub fn read_custom_models(paths: CoworkPaths) -> CustomModelStore needs {
+    std.sys.Clock, std.sys.Fs
+} fails { std.sys.IoError } {
+    let path = custom_models_path(paths)
+    let empty = CustomModelStore { updated_at: now_iso() }
+    let .Some(text) = read_store_text(path)? else { return empty }
+    parse_custom_models(text, path) ?? empty
+}
+
+/// Like `read_custom_models`, but a broken store fails, so a change can't wipe it.
+priv fn custom_models_to_change(paths: CoworkPaths) -> CustomModelStore needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    let path = custom_models_path(paths)
+    let .Some(text) = read_store_text(path)? else { return CustomModelStore { updated_at: now_iso() } }
+    parse_custom_models(text, path)?
+}
+
+/// Skips entries that make no sense and providers that can't have custom models.
+fn parse_custom_models(text: str, path: str) -> CustomModelStore fails { Error } {
+    let file = parse_model_store(text, path, "custom model store")?
+    let providers: Map<str, Vec<CustomModel>> = Map.new()
+    for (key, value) in file.providers.entries() {
+        let .Some(p) = protocol.ProviderId.parse(key) else { continue }
+        if !supports_custom_models(p) { continue }
+        let by_id: Map<str, CustomModel> = Map.new()
+        for entry in objects_in(value) {
+            if custom_model_of(entry) is .Some(m) { by_id.insert(m.id.clone(), m.clone()) }
+        }
+        if !by_id.is_empty() { providers.insert(p.text(), sorted_values(by_id)) }
+    }
+    CustomModelStore { updated_at: file.updated_at, providers }
+}
+
+priv fn custom_model_of(m: Map<str, std.json.Value>) -> Option<CustomModel> {
+    let .Some(id) = model_id_at(m) else { return .None }
+    let .Some(updated_at) = time_at(m, "updatedAt") else { return .None }
+    .Some(CustomModel { id, display_name: non_empty(text_at(m, "displayName") ?? ""), updated_at })
+}
+
+/// Adds a model, or renews the date of one that is there.
+pub fn add_custom_model(paths: CoworkPaths, p: protocol.ProviderId, id: str) -> CustomModel needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    needs_custom_models(p)?
+    let wanted = model_id(id)?
+    let lock = lock_store(paths, custom_models_path(paths))?
+    defer FileLock.release(move lock)
+    let store = custom_models_to_change(paths)?
+    let now = now_iso()
+    let by_id = models_by_id(store, p)
+    let added = CustomModel { id: wanted.clone(), updated_at: now.clone() }
+    if by_id.get_view(wanted) is .Some(old) { added.display_name = old.display_name.clone() }
+    by_id.insert(wanted, added.clone())
+    store.providers.insert(p.text(), sorted_values(by_id))
+    store.updated_at = now
+    write_store(paths, custom_models_path(paths), wire.encode<CustomModelStore>(store))?
+    added
+}
+
+pub fn delete_custom_model(paths: CoworkPaths, p: protocol.ProviderId, id: str) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    needs_custom_models(p)?
+    let unwanted = model_id(id)?
+    let lock = lock_store(paths, custom_models_path(paths))?
+    defer FileLock.release(move lock)
+    let store = custom_models_to_change(paths)?
+    let by_id = models_by_id(store, p)
+    if by_id.remove(unwanted) is .None { return }
+    if by_id.is_empty() {
+        let _ = store.providers.shift_remove(p.text())
+    } else {
+        store.providers.insert(p.text(), sorted_values(by_id))
+    }
+    store.updated_at = now_iso()
+    write_store(paths, custom_models_path(paths), wire.encode<CustomModelStore>(store))?
+}
+
+/// Drops all of a provider's custom models, so they don't come back after the user disconnects it.
+/// Says whether there were any.
+pub fn remove_custom_models(paths: CoworkPaths, p: protocol.ProviderId) -> bool needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    let lock = lock_store(paths, custom_models_path(paths))?
+    defer FileLock.release(move lock)
+    let store = custom_models_to_change(paths)?
+    if store.providers.shift_remove(p.text()) is .None { return false }
+    store.updated_at = now_iso()
+    write_store(paths, custom_models_path(paths), wire.encode<CustomModelStore>(store))?
+    true
+}
+
+priv fn needs_custom_models(p: protocol.ProviderId) fails { Error } {
+    if !supports_custom_models(p) {
+        fail Error.UnsupportedProvider { provider: p.text(), what: "custom model IDs" }
+    }
+}
+
+priv fn models_by_id(s: CustomModelStore, p: protocol.ProviderId) -> Map<str, CustomModel> {
+    let out: Map<str, CustomModel> = Map.new()
+    for m in s.providers.lookup(p.text()) ?? [] { out.insert(m.id.clone(), m.clone()) }
+    out
+}
+
+// What `custom-models.json` and `model-preferences.json` share.
+
+/// The outside of a store that holds a list of entries for each provider.
+struct ModelStoreFile { updated_at: str, providers: Map<str, std.json.Value> }
+
+/// `what` names the store in messages.
+fn parse_model_store(text: str, path: str, what: str) -> ModelStoreFile fails { Error } {
+    let root = object_of(parse_store_json(text, path)?) ?? { fail invalid("Invalid ${what}: root must be object") }
+    for key in root.keys_view() {
+        if !one_of(key, ["version", "updatedAt", "providers"]) { fail invalid("Invalid ${what} key: ${key}") }
+    }
+    if !is_version_1(root) { fail invalid("Invalid ${what} version") }
+    let updated_at = time_at(root, "updatedAt") ?? { fail invalid("Invalid ${what} updatedAt") }
+    let providers = section(root, "providers") ?? { fail invalid("Invalid ${what} providers") }
+    ModelStoreFile { updated_at, providers }
+}
+
+/// The objects in a JSON list. Skips other items, and has none for anything but a list.
+fn objects_in(v: std.json.Value) -> Vec<Map<str, std.json.Value>> {
+    let out: Vec<Map<str, std.json.Value>> = []
+    let std.json.Value.List { items } = v else { return out }
+    for i in 0..items.len() {
+        if object_of(items[i]) is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+/// The values in the order of their keys.
+fn sorted_values<T: Clone>(m: Map<str, T>) -> Vec<T> {
+    let keys = m.keys()
+    keys.sort()
+    let out: Vec<T> = []
+    for key in keys {
+        if m.lookup(key) is .Some(value) { out.push(value.clone()) }
+    }
+    out
+}
+
+/// A model id without the space around it.
+fn model_id(raw: str) -> str fails { Error } {
+    let id = non_empty(raw) ?? { fail invalid("model id is required.") }
+    for c in std.bytes.of_str(id) {
+        if c < 32 || c == 127 { fail invalid("model id cannot contain control characters.") }
+    }
+    // Rust counts bytes too, and would skip a longer id when it reads the store.
+    if id.len() > MAX_MODEL_ID_BYTES { fail invalid("model id must be ${MAX_MODEL_ID_BYTES} characters or fewer.") }
+    id
+}
+
+fn model_id_at(m: Map<str, std.json.Value>) -> Option<str> {
+    let .Some(raw) = text_at(m, "id") else { return .None }
+    try model_id(raw)
+}

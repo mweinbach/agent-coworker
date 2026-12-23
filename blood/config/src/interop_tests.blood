@@ -1,0 +1,128 @@
+/// Rust and Blood read and change the same JSON files. `fixtures/interop` in
+/// `crates/cowork-config/tests` holds what each writes for the same changes. `blood_interop.rs` makes
+/// those changes in Rust and reads `blood/`. Set `COWORK_WRITE_INTEROP_FIXTURE=1` to write `blood/` again.
+namespace config
+
+priv const LM_STUDIO: str = "http://127.0.0.1:1234"
+priv const NOTE: str = "a \"quoted\" \\ line\nand é 🦀"
+
+priv fn interop_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "../crates/cowork-config/tests/fixtures/interop"
+    if std.sys.Fs.exists(dir)? { "${dir}/${name}" } else { "../${dir}/${name}" }
+}
+
+/// Each fixture and where it belongs.
+priv fn TestHome.interop_files(t: TestHome) -> Vec<(str, str)> {
+    let paths = t.paths()
+    [
+        ("connections.json", paths.connections_file.clone()),
+        ("custom-models.json", custom_models_path(paths)),
+        ("model-preferences.json", model_preferences_path(paths.root)),
+        ("discovery-cache.json", discovery_cache_path(paths, .Lmstudio, .Some(LM_STUDIO))),
+        ("user-config.json", join(paths.config, "config.json")),
+        ("workspace-config.json", join(t.workspace, ".cowork/config.json")),
+    ]
+}
+
+test "reads and changes what Rust wrote" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-interop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        let paths = t.paths()
+        paths.create()?
+        std.sys.Fs.make_dir_all(discovery_dir(paths))?
+        std.sys.Fs.make_dir_all(join(t.workspace, ".cowork"))?
+        for (name, path) in t.interop_files() {
+            std.sys.write_text(path, std.sys.Fs.read_text(interop_fixture("rust/${name}")?)?)?
+        }
+
+        let store = connections_to_change(paths)?
+        assert store.services.len() == 3
+        assert store.api_key(.Openai) == .Some("openai-test-key")
+        assert (store.services.get("bedrock")?.values ?? Map.new()).lookup("note") == .Some(NOTE)
+        let left = remove_connection(paths, .Google)?
+        assert left.services.len() == 2
+        assert left.tool_api_keys == .Some(ToolApiKeys { exa: .Some("exa-test-key") })
+
+        let _ = add_custom_model(paths, .Openai, "b-model")?
+        let custom = read_custom_models(paths)?.providers.get("openai")?
+        assert [m.id.clone() for m in custom] == ["a-model", "b-model", "org/modèle:1"]
+
+        assert saved_compaction(paths.root, .Google, "flash") == .Auto
+        set_models_enabled(paths, .Openai, [protocol.ModelToggle { id: "gpt-a", enabled: false }])?
+        assert saved_compaction(paths.root, .Google, "flash") == .Auto
+        let preferences = read_model_preferences(paths)?.providers.get("openai")?
+        assert [p.enabled for p in preferences] == [.Some(false), .Some(false)]
+
+        let cache = read_discovery_cache(paths, .Lmstudio, .Some(LM_STUDIO)) ?? { fail NotFound {} }
+        assert cache.models[0].display_name == "Ornith" && cache.expires_at.is_some()
+
+        let expected = json_map(std.sys.Fs.read_text(interop_fixture("rust/workspace-config.json")?)?)?
+        t.save(ConfigPatch { set: ConfigChanges { enable_mcp: .Some(true) }, clear: [.ToolOutputLimit] })?
+        expected.insert("enableMcp", std.json.Value.Bool { value: true })
+        assert expected.shift_remove("toolOutputOverflowChars") == .Some(.Null)
+        assert t.project_text()? == object_value(expected).encode()
+    }
+}
+
+test "write blood/ when asked to" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("COWORK_WRITE_INTEROP_FIXTURE") is .None { return }
+        let tmp = std.r#test.TempDir.with_prefix("config-fixture")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        let paths = t.paths()
+        let at = "2026-04-17T12:00:00.000Z"
+
+        let _ = save_connection(paths, StoredConnection {
+            service: .Openai, mode: .ApiKey, method_id: .Some("api_key"), api_key: .Some("openai-test-key"), updated_at: at.clone(),
+        })?
+        let _ = save_connection(paths, StoredConnection { service: .Google, mode: .Oauth, updated_at: at.clone() })?
+        let values: Map<str, str> = Map.new()
+        values.insert("region", "us-east-1")
+        values.insert("note", NOTE.clone())
+        let _ = save_connection(paths, StoredConnection {
+            service: .Bedrock, mode: .Credentials, values: .Some(values), updated_at: at.clone(),
+        })?
+        let _ = save_tool_api_keys(paths, ToolApiKeys { exa: .Some("exa-test-key") })?
+
+        let _ = add_custom_model(paths, .Openai, " org/modèle:1 ")?
+        let _ = add_custom_model(paths, .Openai, "a-model")?
+
+        set_models_enabled(paths, .Openai, [
+            protocol.ModelToggle { id: "gpt-b", enabled: false }, protocol.ModelToggle { id: "gpt-a", enabled: true },
+        ])?
+        set_model_compaction(paths, .Google, "flash", .Auto)?
+
+        let found = Discovered {
+            source: .LocalHttp,
+            models: [CachedModel {
+                id: "ornith@q4", display_name: "Ornith", is_default: .Some(true), supports_image_input: .Some(false),
+                reasoning: .Some(CachedReasoning { available_efforts: .Some(["low", "high"]) }),
+                runtime_options: .Some(json_map(r#"{"contextLength":131072,"temperature":0.5,"apiKey":"never saved"}"#)?),
+            }],
+        }
+        let _ = write_discovery_cache(paths, .Lmstudio, .Some(LM_STUDIO), found, DISCOVERY_TTL_MS)?
+
+        t.save(ConfigPatch { set: ConfigChanges {
+            provider: .Some(.Openai),
+            model: .Some("gpt-5.4"),
+            allowed_child_model_refs: .Some(["openai:gpt-5.4"]),
+            memory_generation_model: .Some("gpt-5.4-mini"),
+            observability_enabled: .Some(true),
+            skill_improvement_scope: .Some(.All),
+            workflow_max_concurrent_agents: .Some(4),
+            tool_output_overflow_chars: .Some(.None),
+            user_name: .Some("Zoë"),
+            user_profile: .Some(ProfilePatch { work: .Some("Research") }),
+            tool_calling: .Some(ToolCallingPatch { code_mode: .Some(true) }),
+            provider_options: .Some(json_map(r#"{"openai":{"reasoningEffort":"high","baseUrl":"https://never.saved"}}"#)?),
+        } })?
+
+        std.sys.Fs.make_dir_all(interop_fixture("blood")?)?
+        for (name, path) in t.interop_files() {
+            std.sys.write_text(interop_fixture("blood/${name}")?, std.sys.Fs.read_text(path)?)?
+        }
+    }
+}

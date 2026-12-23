@@ -22,6 +22,43 @@ pub enum ProviderId {
     AntigravityAcp,
 }
 
+/// Every provider, in the order of `config/providers.json`.
+pub const ALL_PROVIDERS: [ProviderId; 16] = [
+    .Google, .Openai, .Anthropic, .Bedrock, .Baseten, .Together, .Fireworks, .Firepass,
+    .Nvidia, .Lmstudio, .Minimax, .OpencodeGo, .OpencodeZen, .CodexCli, .ClaudeSdk, .AntigravityAcp,
+]
+
+/// The id as it is written in JSON and in `provider:model` references.
+pub fn ProviderId.text(p: ProviderId) -> str {
+    match p {
+        .Google => "google",
+        .Openai => "openai",
+        .Anthropic => "anthropic",
+        .Bedrock => "bedrock",
+        .Baseten => "baseten",
+        .Together => "together",
+        .Fireworks => "fireworks",
+        .Firepass => "firepass",
+        .Nvidia => "nvidia",
+        .Lmstudio => "lmstudio",
+        .Minimax => "minimax",
+        .OpencodeGo => "opencode-go",
+        .OpencodeZen => "opencode-zen",
+        .CodexCli => "codex-cli",
+        .ClaudeSdk => "claude-sdk",
+        .AntigravityAcp => "antigravity-acp",
+    }
+}
+
+/// Reads a provider id, ignoring space around it.
+pub fn ProviderId.parse(raw: str) -> Option<ProviderId> {
+    let id = raw.trim()
+    for p in ALL_PROVIDERS {
+        if p.text() == id { return .Some(p) }
+    }
+    .None
+}
+
 @derive(wire.Json)
 pub struct ProviderOptions {
     @wire.Json(optional) pub openai: Option<OpenaiOptions>,

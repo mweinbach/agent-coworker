@@ -1,0 +1,53 @@
+/// Where the LM Studio server is. The catalog writes its cache under this address and key and model
+/// lookup reads it, so both must work them out here.
+namespace config
+
+pub const DEFAULT_LM_STUDIO_URL: str = "http://localhost:1234"
+
+@derive(Eq)
+pub struct LmStudioEndpoint {
+    pub base_url: str,
+    pub api_key: Option<str>,
+}
+
+/// The server's root address, without `/v1` or `/api/v1`.
+pub fn normalize_lmstudio_url(raw: str) -> str {
+    let url = raw.trim()
+    if url.is_empty() { url = DEFAULT_LM_STUDIO_URL }
+    url = without_end_slashes(url)
+    if url.ends_with("/api/v1") { url = url[0..url.len() - 7].clone() }
+    else if url.ends_with("/v1") { url = url[0..url.len() - 3].clone() }
+    if url.is_empty() { DEFAULT_LM_STUDIO_URL } else { url }
+}
+
+fn without_end_slashes(s: str) -> str { s[0..std.text.rskip_bytes(s, s.len()) { c => c == '/' }].clone() }
+
+/// The name of the endpoint's cache, `JSON.stringify([baseUrl, apiKey])`.
+pub fn LmStudioEndpoint.cache_scope(e: LmStudioEndpoint) -> str {
+    wire.encode<Vec<str>>([e.base_url.clone(), (e.api_key.clone() ?? "").trim()])
+}
+
+/// The endpoint to list models from. `options` must be the trusted provider options, from which an
+/// address set by the project has already been taken out.
+pub fn lmstudio_endpoint(
+    env: std.sys.EnvMap,
+    options: Map<str, std.json.Value>,
+    saved_key: Option<str>,
+) -> LmStudioEndpoint {
+    let own = section(options, "lmstudio")
+    let url: Option<str> = .None
+    if own is .Some(lm) { url = address_in(lm, "baseUrl", "base_url") }
+    if url is .None { url = env_text(env, "LM_STUDIO_BASE_URL") }
+    if url is .None && own is .None { url = address_in(options, "baseUrl", "baseUrl") }
+    let key: Option<str> = .None
+    if saved_key is .Some(k) { key = non_empty(k) }
+    if key is .None { key = env_text(env, "LM_STUDIO_API_KEY") }
+    if key is .None { key = env_text(env, "LM_STUDIO_API_TOKEN") }
+    LmStudioEndpoint { base_url: normalize_lmstudio_url(url ?? ""), api_key: key }
+}
+
+/// `second` counts only when `first` is missing, even if `first` is blank.
+priv fn address_in(m: Map<str, std.json.Value>, first: str, second: str) -> Option<str> {
+    let .Some(raw) = text_at(m, if m.contains(first) { first } else { second }) else { return .None }
+    non_empty(raw)
+}

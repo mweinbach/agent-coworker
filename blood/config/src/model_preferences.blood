@@ -1,0 +1,186 @@
+/// Which models the user turned on or off and how they compact, in `model-preferences.json`.
+namespace config
+
+/// At least one of `enabled` and `compaction` is set.
+@derive(Eq, wire.Json)
+pub struct ModelPreference {
+    pub id: str,
+    @wire.Json(optional) pub enabled: Option<bool> = .None,
+    /// Only ever `Auto`. `Disabled` is the default and isn't kept.
+    @wire.Json(optional) pub compaction: Option<protocol.ModelCompaction> = .None,
+    pub updated_at: str,
+}
+
+@derive(Eq, wire.Json)
+pub struct ModelPreferences {
+    @wire.Json(always_json: "1") priv version: () = (),
+    pub updated_at: str,
+    /// By provider id, each list sorted by model id.
+    pub providers: Map<str, Vec<ModelPreference>> = Map.new(),
+}
+
+pub fn ModelPreferences.compaction(
+    s: ModelPreferences,
+    p: protocol.ProviderId,
+    model: str,
+) -> protocol.ModelCompaction {
+    if !supports_compaction(p) { return .Disabled }
+    let id = model.trim()
+    let .Some(entries) = s.providers.get_view(p.text()) else { return .Disabled }
+    for e in entries.view_of() {
+        if e.id == id { return e.compaction ?? .Disabled }
+    }
+    .Disabled
+}
+
+fn model_preferences_path(root: str) -> str { join(join(root, "config"), "model-preferences.json") }
+
+/// A missing or broken store is empty. A file that can't be read at all fails.
+pub fn read_model_preferences(paths: CoworkPaths) -> ModelPreferences needs {
+    std.sys.Clock, std.sys.Fs
+} fails { std.sys.IoError } {
+    let path = model_preferences_path(paths.root)
+    let empty = ModelPreferences { updated_at: now_iso() }
+    let .Some(text) = read_store_text(path)? else { return empty }
+    parse_model_preferences(text, path) ?? empty
+}
+
+/// The saved compaction of one model, for code that knows only the `.cowork` folder. `Disabled` if
+/// the store can't be read.
+pub fn saved_compaction(root: str, p: protocol.ProviderId, model: str) -> protocol.ModelCompaction needs { std.sys.Fs } {
+    let path = model_preferences_path(root)
+    let text = (read_store_text(path) ?? .None) ?? ""
+    let store: Option<ModelPreferences> = try parse_model_preferences(text, path)
+    if store is .Some(s) { s.compaction(p, model) } else { .Disabled }
+}
+
+/// Like `read_model_preferences`, but a broken store fails, so a change can't wipe it.
+priv fn preferences_to_change(paths: CoworkPaths) -> ModelPreferences needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    let path = model_preferences_path(paths.root)
+    let .Some(text) = read_store_text(path)? else { return ModelPreferences { updated_at: now_iso() } }
+    parse_model_preferences(text, path)?
+}
+
+/// Skips entries that make no sense or say nothing.
+fn parse_model_preferences(text: str, path: str) -> ModelPreferences fails { Error } {
+    let file = parse_model_store(text, path, "model preferences store")?
+    let providers: Map<str, Vec<ModelPreference>> = Map.new()
+    for (key, value) in file.providers.entries() {
+        let .Some(p) = protocol.ProviderId.parse(key) else { continue }
+        if !supports_model_preferences(p) { continue }
+        let by_id: Map<str, ModelPreference> = Map.new()
+        for entry in objects_in(value) {
+            if preference_of(p, entry) is .Some(e) { by_id.insert(e.id.clone(), e.clone()) }
+        }
+        if !by_id.is_empty() { providers.insert(p.text(), sorted_values(by_id)) }
+    }
+    ModelPreferences { updated_at: file.updated_at, providers }
+}
+
+priv fn preference_of(p: protocol.ProviderId, m: Map<str, std.json.Value>) -> Option<ModelPreference> {
+    let .Some(id) = model_id_at(m) else { return .None }
+    let .Some(updated_at) = time_at(m, "updatedAt") else { return .None }
+    let out = ModelPreference { id, updated_at }
+    if m.get_view("enabled") is .Some(v) {
+        let .Some(on) = v.as_bool() else { return .None }
+        out.enabled = .Some(on)
+    }
+    if supports_compaction(p) && m.contains("compaction") {
+        let raw = text_at(m, "compaction") ?? ""
+        let .Some(mode) = word<protocol.ModelCompaction>(std.text.ascii_lower_str(raw)) else { return .None }
+        if mode == .Auto { out.compaction = .Some(.Auto) }
+    }
+    if out.enabled is .None && out.compaction is .None { return .None }
+    .Some(out)
+}
+
+/// Turns models on or off.
+pub fn set_models_enabled(paths: CoworkPaths, p: protocol.ProviderId, models: Vec<protocol.ModelToggle>) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    needs_preferences(p)?
+    if models.is_empty() { return }
+    let lock = lock_store(paths, model_preferences_path(paths.root))?
+    defer FileLock.release(move lock)
+    let store = preferences_to_change(paths)?
+    let by_id = preferences_by_id(store, p)
+    let now = now_iso()
+    for m in models {
+        let id = model_id(m.id)?
+        let entry = by_id.lookup(id) ?? ModelPreference { id: id.clone(), updated_at: "" }
+        entry.enabled = .Some(m.enabled)
+        entry.updated_at = now.clone()
+        by_id.insert(id, entry)
+    }
+    save_preferences(paths, store, p, by_id, now)?
+}
+
+/// Sets how one model compacts and keeps whether it's on or off.
+pub fn set_model_compaction(
+    paths: CoworkPaths,
+    p: protocol.ProviderId,
+    model: str,
+    compaction: protocol.ModelCompaction,
+) needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !supports_compaction(p) {
+        fail Error.UnsupportedProvider { provider: p.text(), what: "context compaction" }
+    }
+    let id = model_id(model)?
+    let lock = lock_store(paths, model_preferences_path(paths.root))?
+    defer FileLock.release(move lock)
+    let store = preferences_to_change(paths)?
+    let by_id = preferences_by_id(store, p)
+    let now = now_iso()
+    let entry = by_id.lookup(id) ?? ModelPreference { id: id.clone(), updated_at: "" }
+    entry.compaction = if compaction == .Auto { .Some(.Auto) } else { .None }
+    entry.updated_at = now.clone()
+    if entry.enabled is .None && entry.compaction is .None {
+        let _ = by_id.remove(id)
+    } else {
+        by_id.insert(id, entry)
+    }
+    save_preferences(paths, store, p, by_id, now)?
+}
+
+/// Forgets everything the user set for a provider's models.
+pub fn reset_model_preferences(paths: CoworkPaths, p: protocol.ProviderId) needs {
+    std.sys.Clock, std.sys.Fs
+} fails { Error, std.sys.IoError } {
+    needs_preferences(p)?
+    let lock = lock_store(paths, model_preferences_path(paths.root))?
+    defer FileLock.release(move lock)
+    let store = preferences_to_change(paths)?
+    if store.providers.contains(p.text()) { save_preferences(paths, store, p, Map.new(), now_iso())? }
+}
+
+/// Writes `store` with `by_id` as the entries of `p`.
+priv fn save_preferences(
+    paths: CoworkPaths,
+    store: ModelPreferences,
+    p: protocol.ProviderId,
+    by_id: Map<str, ModelPreference>,
+    now: str,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let next = store.clone()
+    next.updated_at = now.clone()
+    if by_id.is_empty() {
+        let _ = next.providers.shift_remove(p.text())
+    } else {
+        next.providers.insert(p.text(), sorted_values(by_id))
+    }
+    write_store(paths, model_preferences_path(paths.root), wire.encode<ModelPreferences>(next))?
+}
+
+priv fn needs_preferences(p: protocol.ProviderId) fails { Error } {
+    if !supports_model_preferences(p) {
+        fail Error.UnsupportedProvider { provider: p.text(), what: "model preferences" }
+    }
+}
+
+priv fn preferences_by_id(s: ModelPreferences, p: protocol.ProviderId) -> Map<str, ModelPreference> {
+    let out: Map<str, ModelPreference> = Map.new()
+    for e in s.providers.lookup(p.text()) ?? [] { out.insert(e.id.clone(), e.clone()) }
+    out
+}

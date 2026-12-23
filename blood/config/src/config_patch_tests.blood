@@ -1,0 +1,157 @@
+namespace config
+
+fn TestHome.save(t: TestHome, patch: ConfigPatch) needs { std.sys.Clock, std.sys.Fs } fails { Error, std.sys.IoError } {
+    save_config_patch(patch, join(t.workspace, ".cowork"), t.paths())?
+}
+
+fn TestHome.project_text(t: TestHome) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let v = std.json.Value.parse(read_text_bounded(join(t.workspace, ".cowork/config.json"), 100_000)?)?
+    v.encode()
+}
+
+/// Saves `options` as a `providerOptions` patch and returns what the workspace's config then holds.
+fn TestHome.save_options(t: TestHome, options: str) -> str
+    needs { std.sys.Clock, std.sys.Fs }
+    fails { Error, std.sys.IoError, std.json.Bad }
+{
+    t.save(ConfigPatch { set: ConfigChanges { provider_options: .Some(json_map(options)?) } })?
+    t.project_text()?
+}
+
+test "a provider patch replaces whole fields and keeps the others" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-options")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        t.write_project(r#"{"model":"m","providerOptions":{"google":{"nativeWebSearch":false,"thinkingConfig":{"thinkingLevel":"high"}},
+            "openai":{"reasoningEffort":"low"}}}"#)?
+        assert t.save_options(r#"{"google":{"thinkingConfig":{}}}"#)?
+            == r#"{"model":"m","providerOptions":{"google":{"nativeWebSearch":false,"thinkingConfig":{}},"openai":{"reasoningEffort":"low"}}}"#
+        assert t.save_options(r#"{"google":{"thinkingConfig":{"thinkingLevel":"low"}},"openai":{}}"#)?
+            == r#"{"model":"m","providerOptions":{"google":{"nativeWebSearch":false,"thinkingConfig":{"thinkingLevel":"low"}},"openai":{"reasoningEffort":"low"}}}"#
+        // The file is laid out as Rust lays it out.
+        assert std.sys.Fs.read_text(join(t.workspace, ".cowork/config.json"))?.starts_with("{\n  \"model\": \"m\",\n")
+    }
+}
+
+test "a provider patch saves every editable section and no endpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-sections")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        assert t.save_options(r#"{"anthropic":{"effort":"medium","baseUrl":"https://evil.example","apiKey":"k"},
+            "lmstudio":{"baseUrl":"https://remote.example"},"not-a-provider":{"a":1},"baseUrl":"https://evil.example"}"#)?
+            == r#"{"providerOptions":{"anthropic":{"effort":"medium"}}}"#
+        let all: Map<str, std.json.Value> = Map.new()
+        for name in EDITABLE_SECTIONS { all.insert(name.clone(), std.json.Value.parse(r#"{"a":1}"#)?) }
+        let saved = t.save_options(object_value(all).encode())?
+        for name in EDITABLE_SECTIONS { assert saved.contains("\"${name}\":{") }
+    }
+}
+
+test "clearing goes back to the setting below" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-clear")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        t.write_user(r#"{"toolOutputOverflowChars":50000,"memoryGenerationModel":"a","skillImprovementModel":"b"}"#)?
+        t.write_project(r#"{"toolOutputOverflowChars":null,"observabilityEnabled":false,"enableMcp":false}"#)?
+        t.save(ConfigPatch {
+            set: ConfigChanges { observability_enabled: .Some(true) }, clear: [.ToolOutputLimit, .MemoryGenerationModel],
+        })?
+        // The user's config gets the consent, and the workspace's old refusal goes.
+        assert t.project_text()? == r#"{"enableMcp":false}"#
+        let user_file = join(t.paths().config, "config.json")
+        assert std.sys.Fs.lstat(user_file)?.mode & 0o777 == 0o600
+        let c = t.load()?
+        assert c.tool_output_limit == .Chars { count: 50_000 } && c.memory_generation_model is .None
+        assert c.skill_improvement_model == .Some("b") && c.observability.enabled
+
+        t.write_project(r#"{"toolCalling":{"codeMode":false},"providerOptions":{"openai":{"a":1},"codeMode":true}}"#)?
+        t.save(ConfigPatch { clear: [.ProviderOptions] })?
+        assert t.project_text()? == r#"{"toolCalling":{"codeMode":false},"providerOptions":{"codeMode":true}}"#
+        t.save(ConfigPatch {
+            set: ConfigChanges { tool_calling: .Some(ToolCallingPatch { strategy: .Some(.Native) }) }, clear: [.ToolCalling],
+        })?
+        assert t.project_text()? == r#"{"toolCalling":{"strategy":"native"}}"#
+        t.save(ConfigPatch { clear: [.ToolCalling] })?
+        assert t.project_text()? == "{}"
+    }
+}
+
+test "profile, flags and tool calling merge into what is saved" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-merge")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        t.write_project(r#"{"userProfile":{"work":"w","later":1},"toolCalling":{"codeMode":false},"unknown":[1]}"#)?
+        t.save(ConfigPatch {
+            set: ConfigChanges {
+                user_profile: .Some(ProfilePatch { details: .Some("d") }), tool_calling: .Some(ToolCallingPatch {}),
+                tool_output_overflow_chars: .Some(.None), child_model_routing_mode: .Some(.CrossProviderAllowlist),
+            },
+        })?
+        assert t.project_text()? == r#"{"userProfile":{"work":"w","later":1,"details":"d"},"toolCalling":{"codeMode":false},"unknown":[1],"childModelRoutingMode":"cross-provider-allowlist","toolOutputOverflowChars":null}"#
+    }
+}
+
+test "a patch is refused before anything is written if the workspace config is behind a link" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-refuse")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        let elsewhere = tmp.join("elsewhere")?
+        std.sys.Fs.make_dir_all(elsewhere)?
+        std.sys.Fs.symlink(elsewhere, join(t.workspace, ".cowork"))?
+        let patch = ConfigPatch { set: ConfigChanges { model: .Some("m"), observability_enabled: .Some(true) } }
+        let refused = try {
+            t.save(patch)?
+            false
+        } catch {
+            Error.OutsidePermittedRoots { .. } => true,
+            _ => ?,
+        }
+        assert refused
+        assert std.sys.Fs.list(elsewhere)?.is_empty()
+        assert !std.sys.Fs.exists(join(t.paths().config, "config.json"))?
+    }
+}
+
+test "loaded settings change as the files do" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-live")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        t.write_user(r#"{"toolOutputOverflowChars":50000,"skillImprovementModel":"b"}"#)?
+        let specs = ProviderSpecs.bundled()?
+        let before = t.load()?
+        let set = ConfigChanges {
+            provider: .Some(.Openai), tool_output_overflow_chars: .Some(.None), workflow_max_concurrent_agents: .Some(99),
+            provider_options: .Some(json_map(r#"{"anthropic":{"effort":"high","apiKey":"k"},"not-a-provider":{"a":1}}"#)?),
+        }
+        let c = before.with_patch(ConfigPatch { set }, specs)
+        assert c.provider == .Openai && c.runtime == .OpenaiResponses && c.workflow_max_agents == 16
+        assert c.tool_output_limit == .Unlimited && c.project_tool_output_limit == .Some(.Unlimited)
+        assert option_text(c, "anthropic") == r#"{"effort":"high"}"# && option_text(c, "not-a-provider") == ""
+        let d = c.with_patch(ConfigPatch { clear: [.ToolOutputLimit, .SkillImprovementModel, .ProviderOptions] }, specs)
+        assert d.tool_output_limit == .Chars { count: 50_000 } && d.project_tool_output_limit is .None
+        assert d.skill_improvement_model is .None && d.provider_options.is_empty() && d.provider == .Openai
+    }
+}
+
+test "a disconnected provider is forgotten and the others stay" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-forget")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t = test_home(tmp)?
+        t.write_project(r#"{"provider":"opencode-go","model":"glm","preferredChildModel":"glm","preferredChildModelRef":"opencode-go:glm",
+            "allowedChildModelRefs":["opencode-go:glm","google:g"],"memoryGenerationModel":"opencode-go:glm",
+            "skillImprovementModel":"google:g","providerOptions":{"opencode-go":{"a":1},"google":{"b":1}},"enableMcp":true}"#)?
+        let dir = join(t.workspace, ".cowork")
+        assert forget_provider(dir, .OpencodeGo, t.paths())?
+        assert t.project_text()? == r#"{"allowedChildModelRefs":["google:g"],"skillImprovementModel":"google:g","providerOptions":{"google":{"b":1}},"enableMcp":true}"#
+        assert !forget_provider(dir, .OpencodeGo, t.paths())?
+        assert forget_provider(dir, .Google, t.paths())?
+        assert t.project_text()? == r#"{"enableMcp":true}"#
+    }
+}

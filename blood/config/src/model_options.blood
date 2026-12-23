@@ -1,0 +1,118 @@
+/// Which reasoning options a model gets. A setting the model doesn't take makes the provider refuse
+/// the whole request, so options are only carried over when the model is known to reason.
+namespace config
+
+/// Every reasoning effort, from least to most.
+pub const REASONING_EFFORTS: [str; 8] = ["none", "minimal", "light", "low", "medium", "high", "xhigh", "max"]
+
+pub fn is_reasoning_effort(word: str) -> bool { one_of(word, REASONING_EFFORTS) }
+
+/// Takes a previous model's reasoning settings out of the user's `options` where the new model, whose
+/// defaults are `defaults`, doesn't have them.
+pub fn reconcile_reasoning_options(
+    options: Map<str, std.json.Value>,
+    provider: protocol.ProviderId,
+    defaults: Map<str, std.json.Value>,
+) -> Map<str, std.json.Value> {
+    let out = options.clone()
+    let keys: Vec<str> = match provider {
+        .Openai => ["reasoningEffort", "reasoningSummary", "textVerbosity"],
+        .CodexCli => ["reasoningEffort", "reasoningSummary"],
+        .AntigravityAcp => ["reasoningEffort"],
+        .Google => ["thinkingConfig"],
+        .Anthropic => ["thinking", "effort"],
+        _ => return out,
+    }
+    let .Some(own) = section(options, provider.text()) else { return out }
+    for key in keys {
+        if !defaults.contains(key) { let _ = own.shift_remove(key) }
+    }
+    if own.is_empty() { let _ = out.shift_remove(provider.text()) } else { out.insert(provider.text(), object_value(own)) }
+    out
+}
+
+/// The options that make a provider's requests ask for reasoning.
+priv fn reasoning_keys(provider: protocol.ProviderId) -> Vec<str> {
+    match provider {
+        .Openai => ["reasoningEffort", "reasoningSummary"],
+        .Google => ["thinkingConfig"],
+        .Anthropic => ["thinking", "effort"],
+        .Bedrock => ["reasoningEffort", "effort", "reasoning"],
+        .Fireworks | .Firepass | .Together | .Lmstudio | .OpencodeGo | .OpencodeZen | .ClaudeSdk | .AntigravityAcp => {
+            ["reasoningEffort"]
+        }
+        .Baseten | .Nvidia | .Minimax | .CodexCli => [],
+    }
+}
+
+/// A guess from the id alone, for models nobody describes.
+priv fn id_suggests_reasoning(provider: protocol.ProviderId, id: str) -> bool {
+    match provider {
+        .Openai => id.starts_with("o") || id.starts_with("gpt-5") || id.starts_with("gpt-6"),
+        .Anthropic | .Bedrock => id.contains("claude"),
+        .Google => id.starts_with("gemini-3") || id.starts_with("gemini-4"),
+        _ => false,
+    }
+}
+
+/// Default options for a model without its own: those of the provider's default model, less what this
+/// one doesn't take. Without `reasons` the id has to tell.
+pub fn borrowed_option_defaults(
+    provider: protocol.ProviderId,
+    model_id: str,
+    provider_defaults: Map<str, std.json.Value>,
+    reasons: Option<bool>,
+) -> Map<str, std.json.Value> {
+    let out = provider_defaults.clone()
+    let id = std.text.ascii_lower_str(model_id.trim())
+    if !(reasons ?? id_suggests_reasoning(provider, id)) {
+        for key in reasoning_keys(provider) { let _ = out.shift_remove(key) }
+    }
+    // Only GPT-5 models take a verbosity.
+    if provider is .Openai && !id.starts_with("gpt-5") { let _ = out.shift_remove("textVerbosity") }
+    out
+}
+
+/// Whether the provider said the model reasons.
+pub fn CachedModel.can_reason(m: CachedModel) -> bool {
+    let .Some(r) = m.reasoning else { return false }
+    r.default_effort is .Some(_) || !(r.available_efforts.clone() ?? []).is_empty()
+}
+
+/// Default options for a model the provider listed. Its effort is the first of these that the model
+/// lists and we know: its own default, the one we usually use and any other. If we know none of its
+/// efforts, ours stays.
+pub fn CachedModel.option_defaults(
+    m: CachedModel,
+    provider: protocol.ProviderId,
+    provider_defaults: Map<str, std.json.Value>,
+) -> Map<str, std.json.Value> {
+    let out = borrowed_option_defaults(provider, m.id, provider_defaults, .Some(m.can_reason()))
+    if !out.contains("reasoningEffort") { return out }
+    let .Some(r) = m.reasoning else { return out }
+    let listed = r.available_efforts.clone() ?? []
+    let wishes: Vec<str> = []
+    if r.default_effort is .Some(own) { wishes.push(own.clone()) }
+    if text_at(out, "reasoningEffort") is .Some(usual) { wishes.push(usual) }
+    wishes.append_cloned(listed)
+    for effort in wishes {
+        if is_reasoning_effort(effort) && (listed.is_empty() || listed.contains(effort)) {
+            out.insert("reasoningEffort", text_value(effort))
+            break
+        }
+    }
+    out
+}
+
+/// `effort` if it's among `efforts` or those are unknown, otherwise a sensible one that is. None if only
+/// `none` is.
+fn allowed_effort(effort: str, efforts: Vec<str>) -> Option<str> {
+    if efforts.is_empty() { return .Some(effort.clone()) }
+    for word in [effort.clone(), "high", "medium", "xhigh", "low"] {
+        if efforts.contains(word) { return .Some(word.clone()) }
+    }
+    for word in efforts {
+        if word != "none" { return .Some(word.clone()) }
+    }
+    .None
+}

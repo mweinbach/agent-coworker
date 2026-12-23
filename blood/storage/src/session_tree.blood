@@ -11,7 +11,7 @@ pub fn SessionDb.descendants(mut db: SessionDb, session_id: str) -> Vec<str> nee
 pub fn SessionDb.delete_tree(mut db: SessionDb, session_id: str, if_archived_at: Option<str>) -> Vec<str> needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
-    let now = now_iso()
+    let now = config.now_iso()
     db.write("delete_session", |mut tx: bsqlite.Database| -> Vec<str> {
         if if_archived_at is .Some(expected) {
             let archived = tx.query_params(
@@ -33,7 +33,7 @@ pub fn SessionDb.delete_tree(mut db: SessionDb, session_id: str, if_archived_at:
 pub fn SessionDb.sweep_deleted(mut db: SessionDb, session_ids: [str]) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random
 } fails { Error, bsqlite.Error, std.os.Errno, std.sys.IoError } {
-    let now = now_iso()
+    let now = config.now_iso()
     db.write("sweep_deleted_session_rows", |mut tx: bsqlite.Database| { delete_rows(mut tx, session_ids, now)? })?
 }
 

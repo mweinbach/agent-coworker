@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "provider": "lmstudio",
+  "source": "local-http",
+  "updatedAt": "2026-12-23T03:09:25.834Z",
+  "expiresAt": "2026-12-24T03:09:25.834Z",
+  "models": [
+    {
+      "id": "ornith@q4",
+      "displayName": "Ornith",
+      "supportsImageInput": false,
+      "isDefault": true,
+      "reasoning": {
+        "availableEfforts": [
+          "low",
+          "high"
+        ]
+      },
+      "runtimeOptions": {
+        "contextLength": 131072,
+        "temperature": 0.5
+      }
+    }
+  ]
+}

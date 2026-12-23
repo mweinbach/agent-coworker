@@ -1,0 +1,116 @@
+namespace config
+
+/// A cache file for LM Studio with these models.
+fn cache_text(models: str) -> str {
+    "{\"version\":1,\"provider\":\"lmstudio\",\"source\":\"local-http\",\"updatedAt\":\"2026-01-01T00:00:00Z\",\"models\":${models}}"
+}
+
+/// The options of the only model in `cache_text`, once read.
+fn options_read(options: str) -> Map<str, std.json.Value> {
+    let models = "[{\"id\":\"m\",\"displayName\":\"M\",\"runtimeOptions\":${options}}]"
+    let .Some(cache) = parse_discovery_cache(cache_text(models)) else { return Map.new() }
+    cache.models[0].runtime_options.clone() ?? Map.new()
+}
+
+test "secret keys are found in any spelling, and counts of tokens aren't secrets" {
+    for key in [
+        "apiKey", "api_key", "API-KEYS", "openaiApiKey", "OPENAI_API_KEY", "xAPIKey", "aPi_KEY", "accessToken",
+        "access_token", "refreshToken", "refresh_tokens", "idToken", "sessionToken", "token", "bearer_token",
+        "clientSecret", "secretKey", "client.key", "privateKey", "privatekey", "credentials", "headers", "extraHeaders",
+        "Set-Cookie", "PassWord", "jwt", "authHeader", "x\u{2014}token", "\u{e9}Token",
+    ] {
+        assert is_secret_key(key)
+    }
+    for key in [
+        "contextLength", "maxTokens", "maxOutputTokens", "MAX_TOKENS", "max_tokens", "max_output_tokens", "max_input_tokens",
+        "budget_tokens", "context_tokens", "cachedTokens", "tokenizer", "author", "keyboard", "primaryKey", "",
+    ] {
+        assert !is_secret_key(key)
+    }
+}
+
+test "runtime options are cut to size" {
+    let many = std.text.join(["\"k${i}\":${i}" for i in 0..150], ",")
+    assert options_read("{\"token\":1,${many}}").len() == 99
+    let list = options_read("{\"list\":[${std.text.join(["${i}" for i in 0..150], ",")}]}")
+    assert list.get("list")?.len() == 100
+    let long = options_read("{\"text\":\"${std.text.repeat("é", 5000)}\"}")
+    assert text_at(long, "text") == .Some(std.text.repeat("é", 4096))
+    let deep = object_value(options_read(r#"{"a":{"b":{"c":{"d":{"e":1},"n":null}}},"x":[{"secret":1,"y":2}]," ":1}"#))
+    assert deep.encode() == r#"{"a":{"b":{"c":{"d":{},"n":null}}},"x":[{"y":2}]}"#
+    assert options_read(r#"{"apiKey":"x"}"#).is_empty()
+}
+
+test "a cached list is tidied when read" {
+    let .Some(cache) = parse_discovery_cache(cache_text(r#"[
+        {"id":" a ","displayName":" ","model":" ","description":null,"isDefault":false,"extra":1,
+         "reasoning":{"defaultEffort":null,"availableEfforts":["low"]},"runtimeOptions":{}},
+        {"id":"a","displayName":"Again"}, {"id":" ","displayName":"None"},
+        {"id":"b","displayName":" B ","isDefault":true,"supportsImageInput":false,"knowledgeCutoff":" 2025 "}
+    ]"#)) else { assert false; return }
+    assert cache.provider == .Lmstudio && cache.source == .LocalHttp && cache.expires_at is .None
+    assert cache.models == [
+        CachedModel {
+            id: "a", display_name: "a", reasoning: .Some(CachedReasoning { available_efforts: .Some(["low"]) }),
+        },
+        CachedModel {
+            id: "b", display_name: "B", is_default: .Some(true), supports_image_input: .Some(false),
+            knowledge_cutoff: .Some("2025"),
+        },
+    ]
+    let undated = cache_text("[]").replace("\"models\"", "\"expiresAt\":\"soon\",\"models\"")
+    let .Some(no_end) = parse_discovery_cache(undated) else { assert false; return }
+    assert no_end.expires_at is .None && !no_end.is_fresh(std.time.Timestamp { ns: 0 })
+}
+
+test "a cache with anything wrong is no cache" {
+    let good = cache_text("[]")
+    assert parse_discovery_cache(good) is .Some(_)
+    for (from, to) in [
+        ("\"version\":1", "\"version\":2"), ("local-http", "guess"), ("lmstudio", " lmstudio "), ("2026-01-01T00:00:00Z", "today"),
+        ("[]", "null"), ("[]", "[3]"), ("[]", "[{\"id\":\"a\"}]"), ("[]", "[{\"id\":\"a\",\"displayName\":\"A\",\"isDefault\":\"yes\"}]"),
+        ("}", ""),
+    ] {
+        assert parse_discovery_cache(good.replace(from, to)) is .None
+    }
+}
+
+test "a list is saved, read back by scope, expires and is cleared" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("config-cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let paths = CoworkPaths.of_home(canonicalize(tmp.path()))
+        assert clear_discovery_cache(paths, .Lmstudio) == 0
+        let scope: Option<str> = .Some("http://127.0.0.1:1234")
+        let found = Discovered {
+            source: .LocalHttp,
+            models: [CachedModel {
+                id: "ornith@q4", display_name: "Ornith", is_default: .Some(true),
+                runtime_options: .Some(json_map(r#"{"contextLength":131072,"apiKey":"MUST_GO"}"#)?),
+            }],
+        }
+        let written = write_discovery_cache(paths, .Lmstudio, scope, found, DISCOVERY_TTL_MS)?
+        assert read_discovery_cache(paths, .Lmstudio, scope) == .Some(written.clone())
+        assert read_discovery_cache(paths, .Lmstudio, .None) is .None
+        let now = std.sys.Clock.wall()
+        assert written.is_fresh(now)
+        assert !written.is_fresh(std.time.Timestamp { ns: now.ns + 2 * DISCOVERY_TTL_MS * 1_000_000 })
+
+        let file = discovery_cache_path(paths, .Lmstudio, scope)
+        assert file.ends_with("/cache/models/lmstudio-${sha256_hex("http://127.0.0.1:1234")}.json")
+        assert std.sys.Fs.lstat(file)?.mode & 0o777 == 0o600
+        let text = std.sys.Fs.read_text(file)?
+        assert text.starts_with("{\n  \"version\": 1,\n  \"provider\": \"lmstudio\",\n  \"source\": \"local-http\",")
+        assert text.ends_with("}\n") && !text.contains("MUST_GO")
+
+        // A file that says it's another provider's isn't used.
+        std.sys.write_text(discovery_cache_path(paths, .Openai, .None), text)?
+        assert read_discovery_cache(paths, .Openai, .None) is .None
+
+        let forever = write_discovery_cache(paths, .Lmstudio, .None, found, 0)?
+        assert forever.expires_at is .None && !forever.is_fresh(now)
+        std.sys.write_text(join(discovery_dir(paths), "lmstudio-notes.json"), "{}")?
+        assert clear_discovery_cache(paths, .Lmstudio) == 2
+        assert std.sys.Fs.list(discovery_dir(paths))?.len() == 2
+    }
+}

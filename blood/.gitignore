@@ -2,6 +2,7 @@
 bin/
 pkg/
 vendor/
+config/src/bundled.blood
 *.o
 *.a
 *.so

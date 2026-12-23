@@ -1,0 +1,58 @@
+namespace config
+
+fn json_map(text: str) -> Map<str, std.json.Value> fails { std.json.Bad } {
+    object_of(std.json.Value.parse(text)?) ?? Map.new()
+}
+
+test "flags: the environment beats saved choices for optional features, and only there" {
+    let env = env_of([("COWORK_ENABLE_CANVAS", "off"), ("COWORK_ENABLE_WORKFLOWS", " ON ")])?
+    let saved = FlagOverrides {
+        canvas: .Some(true), remote_access: .Some(true), workflows: .Some(false), menu_bar: .Some(false),
+    }
+    let dev = resolve_feature_flags(env, saved, false)
+    assert dev == FeatureFlags { menu_bar: false, remote_access: true }
+    let packaged = resolve_feature_flags(env, saved, true)
+    assert packaged == FeatureFlags { remote_access: true, workflows: true }
+    assert resolve_feature_flags(env_of([])?, FlagOverrides {}, true) == FeatureFlags {}
+    assert feature_flag_infos().len() == 8
+    assert wire.encode<FlagInfo>(feature_flag_infos()[4]).contains("\"id\":\"openAiNativeConnectors\"")
+}
+
+test "Gemini searches by itself unless told not to" {
+    assert google_native_web_search(Map.new())
+    for (raw, want) in [("false", false), ("\"off\"", false), ("\" No \"", false), ("\"1\"", true), ("true", true)] {
+        assert google_native_web_search(json_map("{\"google\":{\"nativeWebSearch\":${raw}}}")?) == want
+    }
+    assert google_native_web_search(json_map(r#"{"google":{"nativeWebSearch":"maybe"},"nativeWebSearch":false}"#)?)
+    assert !google_native_web_search(json_map(r#"{"codex-cli":{"webSearchBackend":"parallel"}}"#)?)
+    assert google_native_web_search(json_map(r#"{"codex-cli":{"webSearchBackend":"Exa"}}"#)?)
+}
+
+test "the local search service is Codex's, then the fallback, then Exa" {
+    assert local_web_search_provider(Map.new()) == .Exa
+    for (codex, want) in [
+        (r#"{"webSearchBackend":"native","webSearchFallbackBackend":"parallel"}"#, WebSearchBackend.Parallel),
+        (r#"{"webSearchBackend":"exa","webSearchFallbackBackend":"parallel"}"#, .Exa),
+        (r#"{"webSearchFallbackBackend":"bing"}"#, .Exa),
+        (r#"{"webSearchFallbackBackend":"native"}"#, .Exa),
+        (r#"{"webSearchBackend":"perplexity"}"#, .Perplexity),
+    ] {
+        assert local_web_search_provider(json_map("{\"codex-cli\":${codex}}")?) == want
+    }
+}
+
+test "the LM Studio address comes from settings, then the environment, and its key from the saved one first" {
+    let env = env_of([("LM_STUDIO_BASE_URL", "http://127.0.0.1:2222/v1"), ("LM_STUDIO_API_TOKEN", "tok")])?
+    let options = json_map(r#"{"lmstudio":{"baseUrl":"http://localhost:3333/api/v1/"}}"#)?
+    let a = lmstudio_endpoint(env, options, .None)
+    assert a == LmStudioEndpoint { base_url: "http://localhost:3333", api_key: .Some("tok") }
+    let b = lmstudio_endpoint(env, Map.new(), .Some(" saved "))
+    assert b == LmStudioEndpoint { base_url: "http://127.0.0.1:2222", api_key: .Some("saved") }
+    let none = env_of([])?
+    let c = lmstudio_endpoint(none, Map.new(), .None)
+    assert c.cache_scope() == "[\"http://localhost:1234\",\"\"]"
+    // An address outside `lmstudio` counts only without an `lmstudio` section.
+    assert lmstudio_endpoint(none, json_map(r#"{"baseUrl":"http://a:1"}"#)?, .None).base_url == "http://a:1"
+    assert lmstudio_endpoint(none, json_map(r#"{"baseUrl":"http://a:1","lmstudio":{}}"#)?, .None).base_url
+        == DEFAULT_LM_STUDIO_URL
+}

@@ -1,0 +1,208 @@
+namespace config
+
+/// A snapshot with one provider and one model.
+fn one_model_catalog(provider: str, model: str) -> ModelsDevSnapshot fails { wire.Invalid, std.json.Bad } {
+    ModelsDevSnapshot.parse("{\"providers\":{\"${provider}\":{\"models\":{\"key\":${model}}}}}")?
+}
+
+test "the built-in catalog has every provider we map" {
+    let bundled = ModelsDevSnapshot.bundled()?
+    let specs = ProviderSpecs.bundled()?
+    assert instant_ms(bundled)? > 0
+    assert bundled.model_count() > 500
+    for spec in specs.all() {
+        let provider = bundled.provider(spec)
+        if spec.models_dev is .None { assert provider is .None } else {
+            assert provider is .Some(p) && !p.all().is_empty()
+        }
+    }
+}
+
+priv fn instant_ms(s: ModelsDevSnapshot) -> i64 fails { std.Malformed } {
+    std.time.parse_rfc3339(s.fetched_at ?? "")?.ns.div_floor(1_000_000)
+}
+
+test "knowledge cutoffs are written out" {
+    for (iso, want) in [
+        ("2026-01", "January 2026"), ("2025-12-01", "December 01, 2025"), ("2025-13", ""), ("2025-00", ""), ("soon", ""),
+        ("2025-1", ""), ("2025-12-1", ""), ("2025/12", ""), ("", ""),
+    ] {
+        assert (format_knowledge_cutoff(iso) ?? "") == want
+    }
+}
+
+test "the efforts to offer depend on how the provider is reached" {
+    let specs = ProviderSpecs.bundled()?
+    let models: Map<str, str> = Map.new()
+    models.insert("full", r#"{"id":"claude-x","name":"X","reasoning":true,"reasoning_options":[{"type":"toggle"},{"type":"effort","values":["low","high","max"]}]}"#)
+    models.insert("toggle", r#"{"id":"claude-y","name":"Y","reasoning":true,"reasoning_options":[{"type":"toggle"}]}"#)
+    models.insert("listed none", r#"{"id":"m","name":"M","reasoning":true,"reasoning_options":[{"type":"effort","values":["none","low"]}]}"#)
+    models.insert("never", r#"{"id":"claude-z","name":"Z","reasoning":false,"reasoning_options":[{"type":"toggle"}]}"#)
+    for (p, name, want) in [
+        (protocol.ProviderId.Anthropic, "full", "none low high max"), (.Anthropic, "toggle", "none low medium high"),
+        (.Anthropic, "listed none", "low"), (.Anthropic, "never", "-"),
+        (.ClaudeSdk, "toggle", "none low medium high"), (.Bedrock, "toggle", "none low medium high"), (.Bedrock, "listed none", "-"),
+        (.Openai, "full", "low high max"), (.Openai, "toggle", "-"), (.CodexCli, "listed none", "none low"),
+        (.OpencodeZen, "full", "-"), (.Google, "full", "-"),
+    ] {
+        let m = wire.parse<ModelsDevModel>(models.get_cloned(name) ?? "")?
+        let efforts = m.reasoning_efforts(specs.of(p))
+        assert (if efforts is .Some(e) { std.text.join(e, " ") } else { "-" }) == want
+    }
+}
+
+test "values that make no sense are dropped" {
+    let catalog = one_model_catalog("openai", r#"{
+        "id": " gpt-x ", "name": "GPT X", "reasoning": true, "extra": [1], "description": " ", "family": null,
+        "reasoning_options": [
+            {"type": "effort", "values": ["low", "turbo", "low"]}, {"type": "weird", "values": 3}, {"type": "effort"}
+        ],
+        "knowledge": "last year", "release_date": " 2026-01-02 ",
+        "modalities": {"input": ["text", "smell", "pdf"]},
+        "cost": {"input": -1, "output": 2}, "limit": {"context": 0, "output": 1000}
+    }"#)?
+    let .Some(m) = catalog.model(ProviderSpecs.bundled()?.of(.Openai), "gpt-x") else { fail invalid("not found") }
+    assert m.id == "gpt-x"
+    assert m.reasoning_options == [ReasoningOption.Effort { values: ["low"] }]
+    assert m.description is .None && m.family is .None && m.knowledge is .None && m.cost is .None
+    assert m.release_date == .Some("2026-01-02")
+    assert m.modalities == .Some(ModelsDevModalities { input: ["text", "pdf"], output: [] })
+    assert m.limit == .Some(ModelsDevLimit { context: .None, output: .Some(1000) })
+    assert m.takes_input("pdf") && !m.takes_input("image")
+    // Without a main price there's no price list, but other bad prices only drop themselves.
+    let priced = one_model_catalog("openai", r#"{"id":"p","name":"P","cost":{"input":0,"output":2.5,"cache_read":-1,"cache_write":10000}}"#)?
+    let .Some(p) = priced.model(ProviderSpecs.bundled()?.of(.Openai), "p") else { fail invalid("not found") }
+    assert p.cost == .Some(ModelsDevCost { input: 0.0, output: 2.5, cache_read: .None, cache_write: .None, context_over_200k: .None })
+}
+
+test "models without an id or name are dropped and long texts are cut between characters" {
+    let long = std.text.repeat("é", 130)
+    for (json, kept) in [
+        (r#"{"id":" ","name":"X"}"#, false), (r#"{"id":"x","name":" "}"#, false),
+        ("{\"id\":\"${std.text.repeat("x", 201)}\",\"name\":\"X\"}", false), ("{\"id\":\"x\",\"name\":\"${long}\"}", true),
+    ] {
+        let catalog = one_model_catalog("openai", json)?
+        assert (catalog.model_count() == 1) == kept
+        if catalog.model(ProviderSpecs.bundled()?.of(.Openai), "x") is .Some(m) { assert m.name == std.text.repeat("é", 120) }
+    }
+}
+
+test "a model is found in any case and, on Bedrock, with its region" {
+    let specs = ProviderSpecs.bundled()?
+    let minimax = one_model_catalog("minimax", r#"{"id":"MiniMax-M3","name":"MiniMax M3"}"#)?
+    for id in ["MiniMax-M3", "minimax-m3", " MINIMAX-M3 "] {
+        assert minimax.model(specs.of(.Minimax), id) is .Some(m) && m.id == "MiniMax-M3"
+    }
+    for id in ["unknown", "", "us.MiniMax-M3"] { assert minimax.model(specs.of(.Minimax), id) is .None }
+    let bedrock = one_model_catalog("amazon-bedrock", r#"{"id":"anthropic.claude-z","name":"Claude Z"}"#)?
+    for id in ["us.anthropic.claude-z", "global.anthropic.claude-z", "ANTHROPIC.CLAUDE-Z"] {
+        assert bedrock.model(specs.of(.Bedrock), id) is .Some(_)
+    }
+    assert bedrock.model(specs.of(.Bedrock), "us.eu.anthropic.claude-z") is .None
+    assert bedrock.model(specs.of(.Anthropic), "anthropic.claude-z") is .None
+    // An exact id wins over one that differs in case.
+    let twins = ModelsDevSnapshot.parse(
+        r#"{"providers":{"minimax":{"models":{"a":{"id":"m-a","name":"lower"},"b":{"id":"M-A","name":"upper"}}}}}"#
+    )?
+    assert twins.model(specs.of(.Minimax), "m-a") is .Some(m) && m.name == "lower"
+    assert twins.model(specs.of(.Minimax), "m-A") is .Some(m) && m.name == "upper"
+}
+
+test "only a complete and newer catalog replaces the current one" {
+    let specs = ProviderSpecs.bundled()?
+    let bundled = ModelsDevSnapshot.bundled()?
+    let next = bundled.clone()
+    let earlier = std.time.format_rfc3339(std.time.Timestamp { ns: (instant_ms(bundled)? - 3_600_000) * 1_000_000 })
+    // An hour earlier, but written with an offset that makes the text sort later.
+    let shifted = std.time.format_rfc3339(std.time.Timestamp { ns: (instant_ms(bundled)? + 14_400_000) * 1_000_000 })
+    let offset = "${shifted[0..19]}+05:00"
+    assert offset > (bundled.fetched_at ?? "")
+    for (time, want) in [
+        (bundled.fetched_at.clone() ?? "", ModelsDevRejection.NotNewer), (earlier, .NotNewer), (offset, .NotNewer),
+        ("zzzz", .Incomplete { why: "missing or invalid RFC 3339 fetchedAt" }),
+    ] {
+        next.fetched_at = .Some(time.clone())
+        assert (try bundled.refreshed(next, specs)) is .Err(why) && why == want
+    }
+    next.fetched_at = .Some("2099-01-01T00:00:00Z")
+    let newer = bundled.refreshed(next, specs)?
+    assert newer.fetched_at == next.fetched_at && newer.model_count() == bundled.model_count()
+
+    let empty = ModelsDevSnapshot.parse(r#"{"fetchedAt":"2100-01-01T00:00:00Z","providers":{}}"#)?
+    assert (try newer.refreshed(empty, specs)) is .Err(.Incomplete { why }) && why.starts_with("missing models.dev providers amazon-bedrock, anthropic")
+    // Each provider is there, but without models.
+    let providers = std.json.object()
+    for spec in specs.all() {
+        if spec.models_dev is .Some(m) { providers.push(m.provider, std.json.Value.parse("{}")?) }
+    }
+    let hollow = ModelsDevSnapshot.parse("{\"fetchedAt\":\"2100-01-01T00:00:00Z\",\"providers\":${providers.finish().encode()}}")?
+    let refused = ModelsDevRejection.Incomplete { why: "0 models, bundled snapshot has ${bundled.model_count()}" }
+    assert (try newer.refreshed(hollow, specs)) is .Err(why) && why == refused
+    assert refused.message().starts_with("incomplete catalog: 0 models")
+}
+
+test "a download keeps only the providers we map and the models we can read" {
+    let specs = ProviderSpecs.bundled()?
+    let raw = r#"{
+        "anthropic": {"id": "anthropic", "models": {
+            "claude-a": {"id": "claude-a", "name": "Claude A", "extra": 1}, "bad": {"id": "bad", "name": 7}, "worse": null
+        }},
+        "openai": {"models": []},
+        "unmapped": {"id": "unmapped", "models": {"m": {"id": "m", "name": "M"}}}
+    }"#
+    let s = parse_models_dev_api(raw, "2099-01-01T00:00:00Z", .Some(" W/\"tag\" "), specs)?
+    assert s.model_count() == 1
+    assert s.model(specs.of(.Anthropic), "claude-a") is .Some(_)
+    assert s.provider(specs.of(.Openai)) is .None
+    assert s.source == MODELS_DEV_API_URL && s.etag == .Some("W/\"tag\"")
+    for bad in ["[]", "not json", ""] {
+        let r = try parse_models_dev_api(bad, "2099-01-01T00:00:00Z", .None, specs)
+        assert r is .Err(why) && why.message().starts_with("invalid models.dev payload: ")
+    }
+}
+
+test "the download can be switched off and is repeated after a day" {
+    assert !models_dev_refresh_disabled(env_of([])?)
+    for (value, off) in [("off", true), ("0", true), ("False", true), ("no", true), ("1", false), ("maybe", false)] {
+        assert models_dev_refresh_disabled(env_of([(MODELS_DEV_REFRESH_ENV, value.clone())])?) == off
+    }
+    let s = ModelsDevSnapshot.bundled()?
+    let at = instant_ms(s)?
+    assert s.is_fresh(at) && s.is_fresh(at + MODELS_DEV_CACHE_TTL_MS - 1)
+    assert !s.is_fresh(at + MODELS_DEV_CACHE_TTL_MS) && !s.is_fresh(at - 1)
+    s.fetched_at = .None
+    assert !s.is_fresh(at)
+}
+
+test "the cache is private, and links and broken files count as none" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("models-dev")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let specs = ProviderSpecs.bundled()?
+        let bundled = ModelsDevSnapshot.bundled()?
+        let paths = CoworkPaths.of_home(tmp.path())
+        let path = models_dev_cache_path(paths)
+        assert path.ends_with(".cowork/cache/models-dev.json")
+        assert read_models_dev_cache(paths) is .None
+        assert ModelsDevSnapshot.load(paths, specs)?.fetched_at == bundled.fetched_at
+
+        let newer = bundled.clone()
+        newer.fetched_at = .Some("2099-01-01T00:00:00Z")
+        write_models_dev_cache(paths, newer)?
+        assert std.sys.Fs.lstat(path)?.mode & 0o777 == 0o600
+        let text = std.sys.Fs.read_text(path)?
+        assert !text.contains("null") && text.contains("\"tool_call\":true") && text.contains("\"fetchedAt\":\"2099")
+        assert read_models_dev_cache(paths) is .Some(back) && snapshot_json(back) == text
+        assert ModelsDevSnapshot.load(paths, specs)?.fetched_at == newer.fetched_at
+
+        // An old or partial download doesn't hide the built-in catalog.
+        for bad in [r#"{"fetchedAt":"2099-01-01T00:00:00Z","providers":{}}"#, "{", snapshot_json(bundled)] {
+            write_text_atomic(path, bad, .None)?
+            assert ModelsDevSnapshot.load(paths, specs)?.fetched_at == bundled.fetched_at
+        }
+        write_text_atomic(tmp.join("outside.json")?, text, .None)?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(tmp.join("outside.json")?, path)?
+        assert read_models_dev_cache(paths) is .None
+    }
+}

@@ -92,12 +92,6 @@ test "Rust and Blood create the same tables and indexes" {
     }
 }
 
-test "file lock names match Rust" {
-    provide { std.sys.Host } {
-        assert file_lock_path("/No-Such-Dir/Target", "/locks")? == "/locks/41d1524ba40f22cf82a40da61f3ab7eaa9c38cc7c82c580b2d721d39a41da8d1.sqlite"
-    }
-}
-
 test "write blood.db when asked to" {
     provide { std.sys.Host } {
         if std.sys.Env.var("COWORK_WRITE_INTEROP_FIXTURE") is .None { return }

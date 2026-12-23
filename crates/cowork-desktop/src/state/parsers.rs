@@ -746,6 +746,15 @@ pub(super) fn parse_plugin_summary(v: &Value) -> Option<PluginSummary> {
         .map(|n| n as usize)
         .or_else(|| v.get("skills").and_then(Value::as_array).map(Vec::len))
         .unwrap_or(0);
+    let built_in_skill_count = v
+        .get("skills")
+        .and_then(Value::as_array)
+        .map_or(0, |skills| {
+            skills
+                .iter()
+                .filter(|skill| skill["replacedBy"].is_string())
+                .count()
+        });
     let mcp_count = v
         .get("mcpCount")
         .and_then(Value::as_u64)
@@ -770,6 +779,7 @@ pub(super) fn parse_plugin_summary(v: &Value) -> Option<PluginSummary> {
         update_available,
         error,
         skill_count,
+        built_in_skill_count,
         mcp_count,
         subagent_count,
     })

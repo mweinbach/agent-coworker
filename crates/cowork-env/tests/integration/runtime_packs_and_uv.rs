@@ -799,6 +799,18 @@ pub(crate) fn build_exact_published_ts_v1_zip(
     key_id: &str,
     signing_key: &[u8; 32],
 ) -> String {
+    build_published_v1_zip(out_zip, version, asset, key_id, signing_key, true)
+}
+
+/// `converters` says whether the release has LibreOffice and Poppler, as those up to 2026-06-22 do.
+pub(crate) fn build_published_v1_zip(
+    out_zip: &Path,
+    version: &str,
+    asset: &str,
+    key_id: &str,
+    signing_key: &[u8; 32],
+    converters: bool,
+) -> String {
     use aws_lc_rs::signature::Ed25519KeyPair;
     use data_encoding::{BASE64, HEXLOWER};
     use sha2::{Digest, Sha256};
@@ -866,6 +878,13 @@ pub(crate) fn build_exact_published_ts_v1_zip(
             b"{\"schemaVersion\":1,\"version\":\"26.2.3\"}\n".to_vec(),
         ),
     ];
+    if !converters {
+        payload_files.retain(|(path, _)| {
+            !["libreoffice", "poppler", "soffice", "pdftoppm", "pdfinfo"]
+                .iter()
+                .any(|name| path.contains(name))
+        });
+    }
     // Make payload large enough (> 1.2 MiB) when testing chunked progress events too!
     payload_files.push((
         "dependencies/node/node_modules/large-bundle.js",
@@ -876,7 +895,7 @@ pub(crate) fn build_exact_published_ts_v1_zip(
     let host_platform = cowork_sandbox::host_platform();
     let host_arch = cowork_sandbox::host_arch();
 
-    let manifest_val = serde_json::json!({
+    let mut manifest_val = serde_json::json!({
         "schemaVersion": 2,
         "version": version,
         "createdAt": format!("{version}T00:00:00.000Z"),
@@ -928,6 +947,21 @@ pub(crate) fn build_exact_published_ts_v1_zip(
             "signature": "runtime-integrity.sig"
         }
     });
+    if !converters {
+        let paths = manifest_val["paths"].as_object_mut().unwrap();
+        for key in [
+            "popplerBin",
+            "pdftoppm",
+            "pdfinfo",
+            "soffice",
+            "libreOffice",
+            "libreOfficeBinary",
+        ] {
+            paths.remove(key).unwrap();
+        }
+        let versions = manifest_val["versions"].as_object_mut().unwrap();
+        versions.remove("libreOffice").unwrap();
+    }
     let manifest_bytes =
         format!("{}\n", serde_json::to_string_pretty(&manifest_val).unwrap()).into_bytes();
 

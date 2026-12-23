@@ -1,0 +1,114 @@
+namespace protocol.chart
+
+fn is_valid(c: Chart) -> bool {
+    try { c.validate()?; true } catch { wire.Invalid { .. } => false }
+}
+
+fn bad_path(c: Chart) -> str {
+    try { c.validate()?; "" } catch { wire.Invalid { path, .. } => path }
+}
+
+test "chart allows omitted title and horizontal bar and stacked aliases" {
+    let h_aliases = ["horizontal", "hbar", "horizontalBar", "horizontal_bar", "horizontal-bar"]
+    for i in 0..h_aliases.len() {
+        let alias = h_aliases[i]
+        let raw = r#"{"kind":""#.concat(alias).concat(r#"","labels":["A","B"],"series":[{"name":"S","values":[1,2]}]}"#)
+        let chart = wire.parse<Chart>(raw)?
+        assert chart.title == ""
+        assert chart.unit == ""
+        assert chart.kind == Kind.HorizontalBar
+        assert chart.target is .None
+        assert is_valid(chart)
+        assert wire.encode<Kind>(chart.kind) == r#""horizontal""#
+    }
+
+    let whitespace_title = wire.parse<Chart>(r#"{"title":"   ","labels":["A"],"series":[{"name":"S","values":[1]}]}"#)?
+    assert bad_path(whitespace_title) == ".title"
+
+    let s_aliases = ["stacked", "stackedBar", "stacked_bar", "stacked-bar"]
+    for i in 0..s_aliases.len() {
+        let alias = s_aliases[i]
+        let raw = r#"{"kind":""#.concat(alias).concat(r#"","labels":["A","B"],"series":[{"name":"S","values":[1,2]}]}"#)
+        let chart = wire.parse<Chart>(raw)?
+        assert chart.kind == Kind.Stacked
+        assert is_valid(chart)
+        assert wire.encode<Kind>(chart.kind) == r#""stacked""#
+    }
+
+    let area = wire.parse<Chart>(r#"{"kind":"area","labels":["A","B"],"series":[{"name":"S","values":[1,2]}]}"#)?
+    assert area.kind == Kind.Area
+    assert is_valid(area)
+
+    let default_kind = wire.parse<Chart>(r#"{"labels":["A"],"series":[{"name":"S","values":[1]}]}"#)?
+    assert default_kind.kind == Kind.Bar
+}
+
+test "chart rejects unknown fields, control chars, mismatched series, and out-of-range values" {
+    let unknown = try { let _ = wire.parse<Chart>(r#"{"extra":1,"labels":["A"],"series":[{"name":"S","values":[1]}]}"#)?; false } catch {
+        wire.Invalid { .. } => true
+        std.json.Bad { .. } => false
+    }
+    assert unknown
+
+    let base = Chart { labels: ["A", "B"], series: [Series { name: "S", values: [1.0, 2.0] }] }
+    assert is_valid(base)
+
+    let ctrl = Chart { title: "ok\nbad", ..base.clone() }
+    assert bad_path(ctrl) == ".title"
+
+    let unit_long = Chart { unit: "12345678901234567", ..base.clone() }
+    assert bad_path(unit_long) == ".unit"
+
+    let no_labels = Chart { labels: [], series: [Series { name: "S", values: [] }] }
+    assert bad_path(no_labels) == ".labels"
+
+    let mismatch = Chart { labels: ["A", "B"], series: [Series { name: "S", values: [1.0] }] }
+    assert bad_path(mismatch) == ".series[0].values"
+
+    let huge = Chart { labels: ["A"], series: [Series { name: "S", values: [1e13] }] }
+    assert bad_path(huge) == ".series[0].values[0]"
+
+    let bad_target = Chart { target: .Some(std.f64.NAN), ..base.clone() }
+    assert bad_path(bad_target) == ".target"
+
+    let null_target = wire.parse<Chart>(r#"{"labels":["A"],"series":[{"name":"S","values":[1]}],"target":null}"#)?
+    assert null_target.target is .None
+    assert is_valid(null_target)
+}
+
+test "chart bounds anchor zero and avoid negative zero" {
+    let flat = Chart { labels: ["A"], series: [Series { name: "S", values: [0.0] }] }
+    assert flat.bounds() == (0.0, 1.0)
+
+    let pos = Chart { labels: ["A", "B"], series: [Series { name: "S", values: [12.0, 39.0] }] }
+    let (lo, hi) = pos.bounds()
+    assert lo == 0.0 && std.f64.to_bits(lo) == std.f64.to_bits(0.0)
+    assert hi == 40.0
+
+    let neg = Chart { labels: ["A"], series: [Series { name: "S", values: [-39.0] }] }
+    let (nlo, nhi) = neg.bounds()
+    assert nlo == -40.0
+    assert nhi == 0.0 && std.f64.to_bits(nhi) == std.f64.to_bits(0.0)
+
+    let mixed = Chart { labels: ["A", "B"], series: [Series { name: "S", values: [-10.0, 30.0] }] }
+    assert mixed.bounds() == (-10.0, 30.0)
+
+    let with_target = Chart { labels: ["A"], series: [Series { name: "S", values: [10.0] }], target: .Some(95.0) }
+    assert with_target.bounds() == (0.0, 100.0)
+}
+
+test "tick formats zeros, scaled numbers, and scientific notation" {
+    assert tick(0.0) == "0"
+    assert tick(-0.0) == "0"
+    assert tick(42.0) == "42"
+    assert tick(12.5) == "12.5"
+    assert tick(0.125) == "0.125"
+    assert tick(0.001) == "0.001"
+    assert tick(1500.0) == "1.5k"
+    assert tick(2000.0) == "2k"
+    assert tick(2500000.0) == "2.5M"
+    assert tick(-3400.0) == "-3.4k"
+    assert tick(1.2e9) == "1.20e9"
+    assert tick(0.0005) == "5.00e-4"
+    assert tick(1.25e12) == "1.25e12"
+}

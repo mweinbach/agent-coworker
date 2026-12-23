@@ -1,0 +1,127 @@
+/// Shared CSV addressing rules. Desktop previews and the patch writer must count the same rows,
+/// including blank records and Excel `sep=` separator directives.
+namespace protocol.csv
+
+pub const COMMA: u32 = 44
+
+pub struct Dialect {
+    pub delimiter: u32,
+    pub preamble: str,
+    pub content: str,
+}
+
+/// Detects the delimiter and strips an optional UTF-8 BOM and leading Excel `sep=<char>` line.
+pub fn read_dialect(raw: str) -> Dialect {
+    let content = std.text.strip_prefix(raw, "\u{feff}") catch { NotFound { .. } => raw.clone() }
+    if content.starts_with("sep=") && content.len() > 4 {
+        let first = std.text.decode_char(content, 4)
+        let delim: u32 = first.c
+        if delim != 13 && delim != 10 && delim != 34 {
+            let after_delim = 4 + first.len
+            let body_start: Option<u64> = if after_delim + 1 < content.len() && content.byte(after_delim) == '\r' && content.byte(after_delim + 1) == '\n' {
+                .Some(after_delim + 2)
+            } else if after_delim < content.len() && (content.byte(after_delim) == '\n' || content.byte(after_delim) == '\r') {
+                .Some(after_delim + 1)
+            } else {
+                .None
+            }
+            if body_start is .Some(start) {
+                return Dialect {
+                    delimiter: delim,
+                    preamble: content[0..start].clone(),
+                    content: content[start..content.len()].clone(),
+                }
+            }
+        }
+    }
+
+    let c_comma: u64 = 0
+    let c_tab: u64 = 0
+    let c_semi: u64 = 0
+    let c_pipe: u64 = 0
+    let in_quotes = false
+    let seen: u64 = 0
+    for ch in content.chars() {
+        if seen >= 1024 { break }
+        seen += 1
+        if ch == 34 {
+            in_quotes = !in_quotes
+        } else if !in_quotes {
+            if ch == 44 { c_comma += 1 }
+            else if ch == 9 { c_tab += 1 }
+            else if ch == 59 { c_semi += 1 }
+            else if ch == 124 { c_pipe += 1 }
+        }
+    }
+    let delimiter: u32 = 44
+    let largest = c_comma
+    if c_tab > largest { largest = c_tab; delimiter = 9 }
+    if c_semi > largest { largest = c_semi; delimiter = 59 }
+    if c_pipe > largest { delimiter = 124 }
+    Dialect { delimiter, preamble: "", content }
+}
+
+/// Streams decoded records, retaining at most `column_limit` cells per row.
+/// The second callback argument is the column count before clipping.
+///
+/// Unlike Rust's `visit_rows`, also emits a trailing single-column row when it consists of an empty
+/// quoted field (`""`) or when `column_limit` is `0`.
+pub fn visit_rows(
+    text: str,
+    delimiter: u32,
+    column_limit: u64,
+    visit: (move Vec<str>, u64) -> (),
+) {
+    let row: Vec<str> = []
+    let field = ""
+    let in_quotes = false
+    let saw_field = false
+    let columns: u64 = 0
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let dec = std.text.decode_char(text, i)
+        let ch: u32 = dec.c
+        let next = i + dec.len
+        if ch == 34 {
+            saw_field = true
+            if in_quotes && next < n && text.byte(next) == '"' {
+                if columns < column_limit { field.push("\"") }
+                i = next + 1
+            } else {
+                in_quotes = !in_quotes
+                i = next
+            }
+        } else if !in_quotes && (ch == delimiter || ch == 13 || ch == 10) {
+            if columns < column_limit {
+                row.push(std.mem.take(mut field))
+            }
+            columns += 1
+            if ch != delimiter {
+                if ch == 13 && next < n && text.byte(next) == '\n' {
+                    i = next + 1
+                } else {
+                    i = next
+                }
+                visit(std.mem.take(mut row), columns)
+                columns = 0
+                saw_field = false
+            } else {
+                saw_field = true
+                i = next
+            }
+        } else {
+            saw_field = true
+            if columns < column_limit {
+                field.push(text[i..next])
+            }
+            i = next
+        }
+    }
+    if saw_field || columns != 0 {
+        if columns < column_limit {
+            row.push(field)
+        }
+        visit(move row, columns + 1)
+    }
+}

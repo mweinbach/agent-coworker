@@ -1,0 +1,59 @@
+namespace protocol.csv
+
+test "capped preview preserves patch coordinates" {
+    let d = read_dialect("\u{feff}sep=;\r\nname;comment;hidden\r\n\r\nAda;\"one;two\nthree\";last")
+    assert d.delimiter == 59
+    assert d.preamble == "sep=;\r\n"
+    let rows: Vec<Vec<str>> = []
+    let counts: Vec<u64> = []
+    visit_rows(d.content, d.delimiter, 2) { move row, count =>
+        rows.push(move row)
+        counts.push(count)
+    }
+    assert rows.len() == 3
+    assert counts[0] == 3
+    assert rows[0].len() == 2 && rows[0][0] == "name" && rows[0][1] == "comment"
+    assert counts[1] == 1 && rows[1].len() == 1 && rows[1][0] == ""
+    assert counts[2] == 3 && rows[2].len() == 2 && rows[2][0] == "Ada" && rows[2][1] == "one;two\nthree"
+}
+
+test "dialect sniffs delimiters ignoring quoted text and defaults to comma" {
+    assert read_dialect("a,b\n1,2").delimiter == COMMA
+    assert read_dialect("a\tb\tc\n1\t2\t3").delimiter == 9
+    assert read_dialect("a;b;c\n\"1,2,3,4,5\";6;7").delimiter == 59
+    assert read_dialect("a|b|c").delimiter == 124
+    assert read_dialect("plain").delimiter == COMMA
+    // Ties prefer the earlier candidate (comma before tab before semicolon before pipe).
+    assert read_dialect("a,b;c").delimiter == COMMA
+    // Non-sensical sep= values are ignored as directives and fall back to sniffing.
+    let q_sep = read_dialect("sep=\"\na;b")
+    assert q_sep.preamble == "" && q_sep.delimiter != 34
+    let nl_sep = read_dialect("sep=\n\na;b")
+    assert nl_sep.preamble == "" && nl_sep.delimiter == 59
+    // Bare CR separator directive is accepted.
+    let cr = read_dialect("sep=|\ra|b")
+    assert cr.delimiter == 124 && cr.preamble == "sep=|\r" && cr.content == "a|b"
+}
+
+test "visit_rows handles escaped quotes, empty input, trailing quoted empty field, and zero cap" {
+    let empty_count: u64 = 0
+    visit_rows("", COMMA, 10) { move _, _ => empty_count += 1 }
+    assert empty_count == 0
+
+    let rows: Vec<Vec<str>> = []
+    let counts: Vec<u64> = []
+    visit_rows("a,\"he\"\"llo\"\n\"\"", COMMA, 10) { move row, count =>
+        rows.push(move row)
+        counts.push(count)
+    }
+    assert rows.len() == 2
+    assert rows[0][1] == "he\"llo"
+    assert rows[1].len() == 1 && rows[1][0] == "" && counts[1] == 1
+
+    let zero_counts: Vec<u64> = []
+    visit_rows("only\none,two\nlast", COMMA, 0) { move row, count =>
+        assert row.len() == 0
+        zero_counts.push(count)
+    }
+    assert zero_counts.len() == 3 && zero_counts[0] == 1 && zero_counts[1] == 2 && zero_counts[2] == 1
+}

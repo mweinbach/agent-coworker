@@ -52,11 +52,11 @@ What we know about the platforms that come later:
 
 **The Blood types are now the source of `ws_jsonrpc_schema.json`.** People used to edit that file by hand. Until we retire Rust, change the protocol in `blood/protocol/` and [regenerate the file](../blood/README.md#change-the-protocol). CI fails if the two don't match.
 
-Done so far: the message types and methods, the schema export, the envelope, the `initialize` checks, the turn projector and the code that hides retries from older clients.
+Done so far: the message types and methods, the schema export, the schema round-trip test (`protocol_schema/src/roundtrip_tests.blood`), the envelope, the `initialize` checks, the turn projector, the code that hides retries from older clients, `chart`, `office`, `file_change` and `spreadsheet_csv`.
 
-Still to port from `cowork-protocol`: `chart`, `office`, `file_change` and `spreadsheet_csv`, which are small, and `code_mode`, `genui` and `html_render`, which are not. The last three are about generated UI and scripts, so port them with step 3.
+Still to port from `cowork-protocol`: `code_mode`, `genui` and `html_render`. They are about generated UI and scripts, so port them with step 3.
 
-Also add a test that makes a sample of every message from the schema, reads it with the Blood types and writes it back. We ran that once by hand and it found two bugs that comparing schemas can't: a tag read as text instead of `true` or `false`, and an open object that lost its keys.
+The round-trip test builds valid samples for every non-`task/*` message shape in `ws_jsonrpc_schema.json`, decodes them with the Blood types, encodes them back, and fails on any change other than schema defaults (or optional `const` fields) being filled in.
 
 Done when the generated schema describes the same protocol as the hand-edited one did, apart from changes we meant to make, `bun run docs:check` passes with it, and the modules above are ported. The method list for our doc tools keeps coming from Rust until Rust retires.
 

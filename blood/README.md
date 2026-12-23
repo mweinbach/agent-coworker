@@ -29,7 +29,7 @@ CI runs the same three on macOS and Linux.
 | Folder | Package | Ported from | State |
 | --- | --- | --- | --- |
 | `wire/` | `wire` | New. Does the job of serde and schemars | Done |
-| `protocol/` | `protocol` | `crates/cowork-protocol` | Types, schema, envelope and turns. [What's left](../docs/blood-port.md#2-protocol) |
+| `protocol/` | `protocol` | `crates/cowork-protocol` | Types, schema, envelope, turns, chart, office, file change, CSV. [What's left](../docs/blood-port.md#2-protocol) |
 | `protocol_schema/` | `protocol_schema` | New | Done |
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood`, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.

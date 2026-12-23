@@ -1,0 +1,199 @@
+/// Editable Word paragraphs and PowerPoint text blocks. Block IDs are scoped to the exact
+/// archive revision returned by the workspace. A slide editor works on the whole presentation.
+namespace protocol
+
+/// Which Office editor owns an open document or snapshot.
+@derive(Copy, Eq, Show, wire.Json)
+pub enum OfficeKind { Word, Slides }
+
+/// Parsed document body returned by the Office reader and embedded flat in [[OfficeOpenDone]].
+@derive(wire.Json)
+pub struct OfficeContent {
+    pub kind: OfficeKind,
+    pub page_count: u64,
+    pub blocks: Vec<OfficeBlock>,
+}
+
+/// `cowork/workspace/office/open`
+@derive(wire.Json)
+pub struct OfficeOpenParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub path: str,
+    /// Asks for the whole file as base64 in place of its blocks.
+    @wire.Json(optional) pub include_file: Option<bool>,
+}
+
+pub fn OfficeOpenParams.wants_file(p: OfficeOpenParams) -> bool {
+    p.include_file ?? false
+}
+
+/// `cowork/workspace/office/save`
+@derive(wire.Json)
+pub struct OfficeSaveParams {
+    @wire.Json(optional, non_empty) pub cwd: Option<str>,
+    @wire.Json(non_empty) pub path: str,
+    pub expected_file_version: FileVersion,
+    @wire.Json(max_items: 50000) pub changes: Vec<OfficeSaveChange>,
+    @wire.Json(optional, max_items: 10000, unique) pub slide_order: Option<Vec<u64>>,
+    @wire.Json(optional, non_empty) pub save_as: Option<str>,
+    /// The whole edited file as base64, in place of `changes` and `slide_order`.
+    @wire.Json(optional, non_empty) pub file: Option<str>,
+}
+
+@derive(wire.Json)
+pub struct OfficeSaveChange {
+    @wire.Json(non_empty) pub id: str,
+    @wire.Json(optional) pub text: Option<str>,
+    @wire.Json(optional) pub style: Option<OfficeSaveChangeStyle>,
+    @wire.Json(optional) pub bold: Option<bool>,
+    @wire.Json(optional) pub italic: Option<bool>,
+    @wire.Json(optional) pub underline: Option<bool>,
+    @wire.Json(optional) pub ranges: Option<Vec<OfficeRange>>,
+}
+
+@derive(Copy, Eq, Show, wire.Json)
+pub enum OfficeSaveChangeStyle {
+    @wire.Json(name: "Normal") Normal,
+    @wire.Json(name: "Title") Title,
+    @wire.Json(name: "Heading1") Heading1,
+    @wire.Json(name: "Heading2") Heading2,
+}
+
+/// Half-open UTF-8 byte offsets in the updated text.
+@derive(Copy, Eq, wire.Json)
+pub struct OfficeRange {
+    pub start: u64,
+    pub end: u64,
+    @wire.Json(optional) pub bold: Option<bool>,
+    @wire.Json(optional) pub italic: Option<bool>,
+    @wire.Json(optional) pub underline: Option<bool>,
+}
+
+/// `cowork/workspace/office/open`, `cowork/workspace/office/save`
+@derive(wire.Json)
+@wire.Json(tag: "ok")
+pub enum OfficeOpenResult {
+    @wire.Json(tag_json: "true")
+    Ok(OfficeOpenDone),
+    @wire.Json(tag_json: "false")
+    Failed { error: OfficeOpenError },
+}
+
+/// Successful snapshot returned by `office/open` and `office/save`, with `ok: true` enforced at
+/// the type level and [[OfficeContent]] flattened onto the wire object.
+@derive(wire.Json)
+@wire.Json(tag: "kind")
+pub enum OfficeOpenDone {
+    Word {
+        @wire.Json(always_json: "true") ok: () = (),
+        @wire.Json(non_empty) path: str,
+        version: FileVersion,
+        page_count: u64,
+        blocks: Vec<OfficeBlock>,
+        @wire.Json(optional, non_empty) file: Option<str>,
+    },
+    Slides {
+        @wire.Json(always_json: "true") ok: () = (),
+        @wire.Json(non_empty) path: str,
+        version: FileVersion,
+        page_count: u64,
+        blocks: Vec<OfficeBlock>,
+        @wire.Json(optional, non_empty) file: Option<str>,
+    },
+}
+
+pub fn OfficeOpenDone.from_content(
+    move path: str,
+    move version: FileVersion,
+    move content: OfficeContent,
+    move file: Option<str>,
+) -> OfficeOpenDone {
+    match content.kind {
+        .Word => OfficeOpenDone.Word {
+            path,
+            version,
+            page_count: content.page_count,
+            blocks: content.blocks,
+            file,
+        }
+        .Slides => OfficeOpenDone.Slides {
+            path,
+            version,
+            page_count: content.page_count,
+            blocks: content.blocks,
+            file,
+        }
+    }
+}
+
+pub fn OfficeOpenDone.kind(d: OfficeOpenDone) -> OfficeKind {
+    match d {
+        .Word { .. } => OfficeKind.Word
+        .Slides { .. } => OfficeKind.Slides
+    }
+}
+
+pub fn OfficeOpenDone.path(d: OfficeOpenDone) -> str {
+    match d {
+        .Word { path, .. } | .Slides { path, .. } => path.clone()
+    }
+}
+
+pub fn OfficeOpenDone.version(d: OfficeOpenDone) -> FileVersion {
+    match d {
+        .Word { version, .. } | .Slides { version, .. } => version.clone()
+    }
+}
+
+pub fn OfficeOpenDone.content(d: OfficeOpenDone) -> OfficeContent {
+    match d {
+        .Word { page_count, blocks, .. } => OfficeContent { kind: OfficeKind.Word, page_count, blocks: blocks.clone() }
+        .Slides { page_count, blocks, .. } => OfficeContent { kind: OfficeKind.Slides, page_count, blocks: blocks.clone() }
+    }
+}
+
+pub fn OfficeOpenDone.file(d: OfficeOpenDone) -> Option<str> {
+    match d {
+        .Word { file, .. } | .Slides { file, .. } => file.clone()
+    }
+}
+
+@derive(wire.Json)
+pub struct OfficeBlock {
+    @wire.Json(non_empty) pub id: str,
+    pub page: u64,
+    pub label: str,
+    pub text: str,
+    @wire.Json(optional) pub style: Option<str>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    @wire.Json(optional) pub ranges: Option<Vec<OfficeRange>>,
+    @wire.Json(optional) pub rect: Option<OfficeRect>,
+}
+
+@derive(Copy, wire.Json)
+pub struct OfficeRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+@derive(wire.Json)
+pub struct OfficeOpenError {
+    pub kind: OfficeOpenErrorKind,
+    pub message: str,
+}
+
+@derive(Copy, Eq, Show, wire.Json)
+@wire.Json(case: "snake")
+pub enum OfficeOpenErrorKind {
+    UnsupportedFormat,
+    NotFound,
+    OutsideWorkspace,
+    ParseError,
+    Conflict,
+    WriteError,
+    TooLarge,
+}

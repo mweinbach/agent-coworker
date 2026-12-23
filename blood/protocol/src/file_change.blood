@@ -1,0 +1,44 @@
+/// Version captured from a file read by desktop and server previews.
+/// Preserve fractional milliseconds when constructing the optimistic write precondition.
+namespace protocol
+
+@derive(wire.Json)
+pub struct FileVersion {
+    @wire.Json(min: 0) pub modified_at_ms: f64,
+    @wire.Json(min: 0) pub change_time_ms: f64,
+    pub size: u64,
+    @wire.Json(non_empty) pub fingerprint: str,
+}
+
+/// Builds a [[FileVersion]] from cross-platform file metadata.
+///
+/// Uses Rust's `dev:inode:modifiedAtMs:changeTimeMs:size` fingerprint layout when `inode_hi` is 0,
+/// and includes `inode_hi` on 128-bit file IDs (such as Windows ReFS) so distinct files do not
+/// collide. Falls back `change_time_ms` to `modified_at_ms` when a filesystem reports no change
+/// timestamp, and clamps pre-epoch timestamps to `0` to match the wire schema's `min: 0`.
+pub fn FileVersion.from_stat(st: std.sys.Stat) -> FileVersion {
+    let modified_at_ms = timestamp_to_ms(st.modified.ns)
+    let change_time_ms = if st.changed.ns == 0 { modified_at_ms } else { timestamp_to_ms(st.changed.ns) }
+    let size = st.len
+    let mod_text = format_ms(modified_at_ms)
+    let chg_text = format_ms(change_time_ms)
+    let fingerprint = if st.inode_hi == 0 {
+        "${st.dev}:${st.inode}:${mod_text}:${chg_text}:${size}"
+    } else {
+        "${st.dev}:${st.inode_hi}:${st.inode}:${mod_text}:${chg_text}:${size}"
+    }
+    FileVersion { modified_at_ms, change_time_ms, size, fingerprint }
+}
+
+priv fn timestamp_to_ms(ns: i64) -> f64 {
+    if ns <= 0 { return 0.0 }
+    let secs = ns / 1_000_000_000
+    let subsec = ns % 1_000_000_000
+    secs.to_f64() * 1000.0 + subsec.to_f64() / 1_000_000.0
+}
+
+priv fn format_ms(ms: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest_compact(mut out, ms)
+    out
+}

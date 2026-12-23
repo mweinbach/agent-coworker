@@ -1,0 +1,73 @@
+namespace protocol
+
+test "OfficeOpenDone converts to and from OfficeContent and matches wire format" {
+    let version = FileVersion {
+        modified_at_ms: 100.5,
+        change_time_ms: 200.0,
+        size: 512,
+        fingerprint: "1:2:100.5:200:512",
+    }
+    let block = OfficeBlock {
+        id: "p1",
+        page: 1,
+        label: "Paragraph 1",
+        text: "Hello world",
+        style: .Some("Heading1"),
+        bold: true,
+        italic: false,
+        underline: false,
+        ranges: .Some([OfficeRange { start: 0, end: 5, bold: .Some(true), italic: .None, underline: .None }]),
+        rect: .Some(OfficeRect { x: 1.0, y: 2.0, width: 100.0, height: 20.0 }),
+    }
+    let content = OfficeContent { kind: OfficeKind.Slides, page_count: 3, blocks: [block] }
+    let done = OfficeOpenDone.from_content("deck.pptx", move version, move content, .Some("AQID"))
+
+    assert done.kind() == OfficeKind.Slides
+    assert done.path() == "deck.pptx"
+    assert done.version().fingerprint == "1:2:100.5:200:512"
+    assert done.file() is .Some(_)
+
+    let back = done.content()
+    assert back.kind == OfficeKind.Slides && back.page_count == 3 && back.blocks.len() == 1
+    assert back.blocks[0].id == "p1"
+
+    let json = wire.encode<OfficeOpenResult>(OfficeOpenResult.Ok(done))
+    let parsed = std.json.Value.parse(json)?
+    assert parsed.get("ok")?.as_bool() is .Some(true)
+    assert parsed.get("kind")?.as_str() is .Some("slides")
+    assert parsed.get("pageCount")?.as_u64() is .Some(3)
+    assert parsed.get("file")?.as_str() is .Some("AQID")
+
+    let decoded = wire.parse<OfficeOpenResult>(json)?
+    assert decoded is OfficeOpenResult.Ok(OfficeOpenDone.Slides { page_count: 3, .. })
+}
+
+test "OfficeOpenParams.wants_file defaults to false and OfficeSaveParams enforces schema rules" {
+    let p_default = wire.parse<OfficeOpenParams>(r#"{"path":"doc.docx"}"#)?
+    assert !p_default.wants_file()
+
+    let p_full = wire.parse<OfficeOpenParams>(r#"{"path":"doc.docx","includeFile":true}"#)?
+    assert p_full.wants_file()
+
+    let bad_style = try {
+        let _ = wire.parse<OfficeSaveChange>(r#"{"id":"p1","style":"Bogus"}"#)?
+        false
+    } catch {
+        wire.Invalid { path, .. } => path == ".style"
+        std.json.Bad { .. } => false
+    }
+    assert bad_style
+
+    let ok_save = wire.parse<OfficeSaveParams>(r#"{"path":"deck.pptx","expectedFileVersion":{"modifiedAtMs":1,"changeTimeMs":1,"size":1,"fingerprint":"f"},"changes":[{"id":"b1","style":"Title"}],"slideOrder":[1,0]}"#)?
+    assert ok_save.changes.len() == 1
+    assert ok_save.changes[0].style is .Some(OfficeSaveChangeStyle.Title)
+
+    let dup_slides = try {
+        let _ = wire.parse<OfficeSaveParams>(r#"{"path":"deck.pptx","expectedFileVersion":{"modifiedAtMs":1,"changeTimeMs":1,"size":1,"fingerprint":"f"},"changes":[],"slideOrder":[0,0]}"#)?
+        false
+    } catch {
+        wire.Invalid { path, .. } => path == ".slideOrder"
+        std.json.Bad { .. } => false
+    }
+    assert dup_slides
+}

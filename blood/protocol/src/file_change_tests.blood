@@ -1,0 +1,70 @@
+namespace protocol
+
+test "FileVersion.from_stat preserves fractional milliseconds and matches POSIX fingerprint format" {
+    let st = std.sys.Stat {
+        kind: std.sys.FileKind.File,
+        len: 4096,
+        modified: std.time.Timestamp { ns: 1_700_000_000_500_000_000 },
+        inode: 99,
+        dev: 7,
+        changed: std.time.Timestamp { ns: 1_700_000_001_250_000_000 },
+    }
+    let v = FileVersion.from_stat(st)
+    assert v.modified_at_ms == 1_700_000_000_500.0
+    assert v.change_time_ms == 1_700_000_001_250.0
+    assert v.size == 4096
+    assert v.fingerprint == "7:99:1700000000500:1700000001250:4096"
+
+    let frac = std.sys.Stat {
+        kind: std.sys.FileKind.File,
+        len: 12,
+        modified: std.time.Timestamp { ns: 1_500_000 },
+        inode: 2,
+        dev: 1,
+        changed: std.time.Timestamp { ns: 2_250_000 },
+    }
+    let fv = FileVersion.from_stat(frac)
+    assert fv.modified_at_ms == 1.5
+    assert fv.change_time_ms == 2.25
+    assert fv.fingerprint == "1:2:1.5:2.25:12"
+
+    let round = wire.parse<FileVersion>(wire.encode<FileVersion>(fv))?
+    assert round.fingerprint == fv.fingerprint && round.size == 12
+}
+
+test "FileVersion.from_stat handles missing ctime, pre-epoch timestamps, and 128-bit file IDs" {
+    let no_ctime = std.sys.Stat {
+        kind: std.sys.FileKind.File,
+        len: 10,
+        modified: std.time.Timestamp { ns: 5_000_000_000 },
+        inode: 3,
+        dev: 4,
+    }
+    let v1 = FileVersion.from_stat(no_ctime)
+    assert v1.change_time_ms == 5000.0
+    assert v1.fingerprint == "4:3:5000:5000:10"
+
+    let pre_epoch = std.sys.Stat {
+        kind: std.sys.FileKind.File,
+        len: 0,
+        modified: std.time.Timestamp { ns: -5_000_000 },
+        inode: 1,
+        dev: 0,
+        changed: std.time.Timestamp { ns: -1_000_000 },
+    }
+    let v2 = FileVersion.from_stat(pre_epoch)
+    assert v2.modified_at_ms == 0.0 && v2.change_time_ms == 0.0
+    assert v2.fingerprint == "0:1:0:0:0"
+
+    let refs = std.sys.Stat {
+        kind: std.sys.FileKind.File,
+        len: 8,
+        modified: std.time.Timestamp { ns: 1_000_000_000 },
+        inode: 20,
+        inode_hi: 10,
+        dev: 5,
+        changed: std.time.Timestamp { ns: 1_000_000_000 },
+    }
+    let v3 = FileVersion.from_stat(refs)
+    assert v3.fingerprint == "5:10:20:1000:1000:8"
+}

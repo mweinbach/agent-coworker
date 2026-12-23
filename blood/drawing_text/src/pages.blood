@@ -1,0 +1,140 @@
+// Pages with text as pixels and as a PDF.
+
+namespace drawing_text
+
+/// Bytes of pictures of glyphs that are kept from one page to the next.
+const MAX_PICTURE_BYTES: u64 = 64 * 1024 * 1024
+
+/// A page as pixels, such as for the screen.
+///
+/// For many pages, this is faster, as a `Raster` also keeps the shapes of the letters:
+///
+/// ```blood
+/// let raster = drawing_raster.Raster.new()
+/// for p in laid_out.pages {
+///     fonts.read_pictures(p.page.ops)
+///     let picture = raster.draw(p.page, laid_out.pictures, fonts, options)?
+/// }
+/// ```
+pub fn page_to_picture(
+    mut fonts: TextFonts, page: drawing.Page, pictures: drawing.Pictures, options: drawing_raster.Options,
+) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { drawing_raster.Error } {
+    fonts.read_pictures(page.ops)
+    drawing_raster.rasterize(page, pictures, fonts, options)?
+}
+
+/// A page as a PNG file.
+pub fn page_to_png(
+    mut fonts: TextFonts, page: drawing.Page, pictures: drawing.Pictures, options: drawing_raster.Options,
+) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { drawing_raster.Error } {
+    drawing_raster.encode_png(page_to_picture(mut fonts, page, pictures, options)?)?
+}
+
+/// Pages as one PDF file.
+pub fn pages_to_pdf(
+    mut fonts: TextFonts, pages: [drawing.LaidOutPage], pictures: drawing.Pictures, info: drawing_pdf.Info,
+) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { drawing_pdf.Error } {
+    for p in pages { fonts.read_pictures(p.page.ops) }
+    let shadows = PageShadows { raster: drawing_raster.Raster.new(), fonts, pictures }
+    drawing_pdf.write(pages, pictures, fonts, mut shadows, info)?
+}
+
+fn picture_key(face: drawing.FaceId, glyph: u32) -> u64 { ((face.at & 0xffff_ffff) << 32) | glyph.to_u64() }
+
+/// Reads the glyphs that are pictures, such as emoji, from the files of their fonts. Drawing can't read files, so do this before
+/// `ops` are drawn with these fonts. The functions for pages do it themselves.
+pub fn TextFonts.read_pictures(mut f: TextFonts, ops: [drawing.Op]) needs { drawing_fonts.FontFiles } {
+    if f.picture_bytes > MAX_PICTURE_BYTES {
+        f.pictures = std.BTreeMap.new<u64, Option<drawing_fonts.GlyphPicture>>()
+        f.picture_bytes = 0
+    }
+    f.read_pictures_of(ops, 0)
+}
+
+fn TextFonts.read_pictures_of(mut f: TextFonts, ops: [drawing.Op], depth: u64) needs { drawing_fonts.FontFiles } {
+    if depth > drawing_raster.MAX_GROUP_DEPTH { return }
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                if !f.book.font(run.face).has_pictures() { continue }
+                for g in run.glyphs {
+                    let key = picture_key(run.face, g.id)
+                    if f.pictures.contains(key) { continue }
+                    let found = f.book.picture(run.face, g.id)
+                    if found is .Some(p) { f.picture_bytes += match p.data { .Png(bytes) => bytes.len(), .Pixels(picture) => picture.rgba.len() } }
+                    f.pictures.insert(key, move found)
+                }
+            }
+            .Group(g) => f.read_pictures_of(g.ops, depth + 1)
+            .Shadow(s) => f.read_pictures_of(s.ops, depth + 1)
+            _ => {}
+        }
+    }
+}
+
+/// The pixels of a glyph that was read before.
+fn TextFonts.picture_of(f: TextFonts, face: drawing.FaceId, glyph: u32) -> Option<(drawing.Picture, drawing.Rect)> {
+    let .Some(kept) = f.pictures.get_view(picture_key(face, glyph)) else { return .None }
+    let .Some(found) = kept else { return .None }
+    match found.data {
+        .Png(bytes) => .Some((drawing_raster.decode(bytes) catch { drawing_raster.Error { .. } => return .None }, found.place))
+        .Pixels(picture) => .Some((picture.clone(), found.place))
+    }
+}
+
+pub impl drawing_raster.GlyphSource for TextFonts {
+    fn style(f: TextFonts, face: drawing.FaceId) -> Option<drawing_raster.FaceStyle> {
+        let one = f.book.get(face)
+        .Some(drawing_raster.FaceStyle {
+            units_per_em: f.book.units_per_em(face), x_scale: one.x_scale, fake_bold: one.fake_bold, fake_italic: one.fake_italic,
+            has_pictures: f.book.font(face).has_pictures(),
+        })
+    }
+
+    fn outline(f: TextFonts, face: drawing.FaceId, glyph: u32) -> Option<drawing.Path> { f.book.outline(face, glyph) }
+
+    fn picture(f: TextFonts, face: drawing.FaceId, glyph: u32) -> Option<drawing_raster.GlyphPicture> {
+        let (picture, place) = f.picture_of(face, glyph)?
+        .Some(drawing_raster.GlyphPicture { picture, place })
+    }
+}
+
+pub impl drawing_pdf.Fonts for TextFonts {
+    fn face(f: TextFonts, id: drawing.FaceId) -> Option<drawing_pdf.Face> {
+        let one = f.book.get(id)
+        // A face that laid out no text has a number of its own.
+        let file = if id.at < f.places.len() && f.places[id.at] != NOT_READ { f.maps[f.places[id.at]].file } else { NOT_READ + 1 + id.at }
+        .Some(drawing_pdf.Face {
+            file, index: f.book.font(id).index(), x_scale: one.x_scale, fake_bold: one.fake_bold, fake_italic: one.fake_italic,
+            units_per_em: f.book.units_per_em(id), varied: one.look.is_varied(),
+        })
+    }
+
+    fn file(f: TextFonts, id: drawing.FaceId) -> [u8] { f.book.font(id).bytes() }
+
+    fn outline(f: TextFonts, id: drawing.FaceId, glyph: u32) -> Option<drawing.Path> { f.book.outline(id, glyph) }
+
+    fn advance(f: TextFonts, id: drawing.FaceId, glyph: u32) -> f64 { f.book.advance(id, glyph) }
+
+    fn picture(f: TextFonts, id: drawing.FaceId, glyph: u32) -> Option<drawing_pdf.GlyphPicture> {
+        let (picture, rect) = f.picture_of(id, glyph)?
+        .Some(drawing_pdf.GlyphPicture { picture, rect })
+    }
+}
+
+/// Draws the shadows of a PDF.
+struct PageShadows { raster: drawing_raster.Raster, fonts: view TextFonts, pictures: view drawing.Pictures }
+
+impl drawing_pdf.Shadows for PageShadows {
+    fn shadow(mut s: PageShadows, op: drawing.ShadowOp, scale: f64, max_side: u64) -> Option<drawing_pdf.ShadowPicture> {
+        let step = drawing.Op.Shadow(op.clone())
+        let area = drawing_raster.op_area(step)?
+        let page = drawing.Page {
+            width: area.w, height: area.h, background: drawing.Color { a: 0, ..drawing.WHITE },
+            ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0 - area.x, 0.0 - area.y), ops: [step] })],
+        }
+        let options = drawing_raster.Options { scale, max_side }
+        let picture = s.raster.draw(page, s.pictures, s.fonts, options) catch { drawing_raster.Error { .. } => return .None }
+        .Some(drawing_pdf.ShadowPicture { area, picture })
+    }
+}

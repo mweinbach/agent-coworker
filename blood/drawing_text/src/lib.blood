@@ -1,7 +1,22 @@
 /// `drawing_text`: lays out paragraphs: fonts, line breaks, tabs, alignment and text from right to left, and gives fonts to pixels and PDFs.
 ///
+/// ```blood
+/// let fonts = TextFonts.new(drawing_fonts.FontBook.new(system_fonts.list(places)))
+/// let layout = layout_paragraph(mut fonts, [TextRun { text: "Hello", style: TextStyle {} }], ParagraphOptions { width: .Some(200.0) })
+/// layout.draw(drawing.Point.at(20.0, 20.0), mut page.ops)
+/// ```
+///
+/// Keep [[TextFonts]] for as long as possible: it knows the fonts that it has read. [[measure]] is the fast way to only know how
+/// wide a text is. [[page_to_picture]], [[page_to_png]] and [[pages_to_pdf]] draw finished pages.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - The bytes of lines and clusters are those of the text that was given. Rust is off by one or two after U+0085, U+2028 and U+2029.
+/// - The text of a run from right to left is in the order of reading, and not of its glyphs.
+/// - A tab has the leader of the stop that it went to, also in lines from right to left.
+/// - A font with several scripts shapes each of them by its own rules. Rust takes the rules of the first for all.
+/// - Text that can't be shaped is shown with the plain glyphs of its characters. Rust leaves it out.
+/// - Old Arabic symbol fonts are used for their own letters.
+/// - Numbers that make no sense count as nothing, and leaders have a limit.
 namespace drawing_text
 
 /// Stands for an object in the text of a run, see [[InlineObject]].
@@ -123,26 +138,3 @@ pub struct ParagraphLayout {
     pub width: f64 = 0.0,
     priv styles: Vec<TextStyle> = [],
 }
-
-/// The fonts that text is laid out with, and what was read of them. Make one and keep it.
-pub struct TextFonts { pub book: drawing_fonts.FontBook }
-
-pub fn TextFonts.new(move book: drawing_fonts.FontBook) -> TextFonts { TextFonts { book } }
-
-/// Lays out one paragraph.
-pub fn layout_paragraph(mut fonts: TextFonts, runs: [TextRun], options: ParagraphOptions) -> ParagraphLayout needs { drawing_fonts.FontFiles } {
-    let _ = fonts.book.face(options.empty_style.family, options.empty_style.emphasis)
-    ParagraphLayout {}
-}
-
-/// The width of a text in one line.
-pub fn measure(mut fonts: TextFonts, text: str, style: TextStyle) -> f64 needs { drawing_fonts.FontFiles } {
-    let run = TextRun { text: text.clone(), style: style.clone() }
-    layout_paragraph(mut fonts, [run], ParagraphOptions {}).width
-}
-
-/// Adds the steps that draw the paragraph with its top left corner at a point.
-pub fn ParagraphLayout.draw(p: ParagraphLayout, at: drawing.Point, mut out: Vec<drawing.Op>) { p.draw_lines(0, p.lines.len(), at, mut out) }
-
-/// Draws lines `first` up to and without `end`, for a paragraph that goes over two pages. The first one starts at `at`.
-pub fn ParagraphLayout.draw_lines(p: ParagraphLayout, first: u64, end: u64, at: drawing.Point, mut out: Vec<drawing.Op>) {}

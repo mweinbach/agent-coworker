@@ -1,0 +1,186 @@
+// The fonts of a text: what is read of a face once, and how its characters become glyphs.
+
+namespace drawing_text
+
+/// The first characters, whose glyphs are looked up once for each face: Latin, and everything that is on most keyboards.
+const COMMON_CHARS: u64 = 0x250
+/// Families of styles that are remembered with their faces.
+const RECENT_FAMILIES: u64 = 16
+/// Room for this many clusters, glyphs and so on is kept from one paragraph to the next.
+const KEPT_ROOM: u64 = 16384
+const NOT_READ: u64 = 0xffff_ffff
+
+/// The fonts that text is laid out with, and what was read of them. Make one and keep it. It belongs to its book: for
+/// another book, make another one.
+pub struct TextFonts {
+    pub book: drawing_fonts.FontBook
+    /// The place in `shapers` and `maps` for each face of the book.
+    priv places: Vec<u64>
+    priv shapers: Vec<drawing_shaping.Face>
+    priv maps: Vec<FaceMap>
+    priv recent: Vec<KnownFace>
+    priv features: Vec<drawing_shaping.ShapeOptions>
+    priv work: Work
+    /// Glyphs that are pictures, see [[TextFonts.read_pictures]]. The keys are from [[picture_key]].
+    priv pictures: std.BTreeMap<u64, Option<drawing_fonts.GlyphPicture>>
+    /// The size of all of them.
+    priv picture_bytes: u64
+}
+
+/// What is asked of a face over and over.
+struct FaceMap {
+    id: drawing.FaceId
+    /// The glyphs of the first characters, or 0.
+    common: Vec<u32>
+    old_arabic: OldArabic
+    has_pictures: bool
+    /// The place in the maps of the first face with the same file, which can be this one.
+    file: u64
+}
+
+struct KnownFace { family: str, emphasis: drawing_fonts.Emphasis, face: drawing.FaceId }
+
+pub fn TextFonts.new(move book: drawing_fonts.FontBook) -> TextFonts {
+    let features: Vec<drawing_shaping.ShapeOptions> = []
+    for (is_spaced, has_kerning) in [(false, true), (true, true), (false, false), (true, false)] {
+        let options = drawing_shaping.ShapeOptions {}
+        // Spaced text can't have ligatures, or the space inside them would be lost.
+        if is_spaced { options.features.push(drawing_shaping.feature("liga", 0)) }
+        if !has_kerning { options.features.push(drawing_shaping.feature("kern", 0)) }
+        features.push(options)
+    }
+    TextFonts { book, places: [], shapers: [], maps: [], recent: [], features, work: Work {}, pictures: std.BTreeMap.new<u64, Option<drawing_fonts.GlyphPicture>>(), picture_bytes: 0 }
+}
+
+/// The face for a family, which is asked for with every style of every text.
+fn TextFonts.face(mut f: TextFonts, family: str, emphasis: drawing_fonts.Emphasis) -> drawing.FaceId needs { drawing_fonts.FontFiles } {
+    for k in f.recent { if k.emphasis == emphasis && k.family == family { return k.face } }
+    let face = f.book.face(family, emphasis)
+    if f.recent.len() >= RECENT_FAMILIES { f.recent.clear() }
+    f.recent.push(KnownFace { family: family.clone(), emphasis, face })
+    face
+}
+
+/// The place of a face in `shapers` and `maps`. Its tables are read the first time.
+fn TextFonts.place(mut f: TextFonts, id: drawing.FaceId) -> u64 {
+    if id.at < f.places.len() && f.places[id.at] != NOT_READ { return f.places[id.at] }
+    if id.at >= f.places.len() {
+        f.places.reserve(id.at + 1 - f.places.len())
+        while f.places.len() <= id.at { f.places.push(NOT_READ) }
+    }
+    let font = f.book.font(id)
+    let face = f.book.get(id)
+    let tables = drawing_shaping.Tables {
+        gsub: table_bytes(font, "GSUB"), gpos: table_bytes(font, "GPOS"), gdef: table_bytes(font, "GDEF"), kern: table_bytes(font, "kern"),
+        morx: table_bytes(font, "morx"), kerx: table_bytes(font, "kerx"), ankr: table_bytes(font, "ankr"), feat: table_bytes(font, "feat"),
+        trak: table_bytes(font, "trak"), has_stat: font.table("STAT").is_some(), units_per_em: font.units_per_em.to_u32(),
+        coords: [std.f64.round(c * 16384.0).to_i32() for c in face.look.coords],
+    }
+    let old = OldArabic.No
+    if font.table("OS/2") is .Some(os2) && font.table("cmap") is .Some(cmap) && has_symbol_map(cmap) { old = old_arabic(os2) }
+    let map = FaceMap { id, common: Vec.with_capacity(COMMON_CHARS), old_arabic: old, has_pictures: font.has_pictures(), file: f.first_with(font) }
+    for c in 0..COMMON_CHARS { map.common.push(find_glyph(font, old, c.to_u32())) }
+    let at = f.maps.len()
+    f.shapers.push(drawing_shaping.read_face(move tables))
+    f.maps.push(map)
+    f.places[id.at] = at
+    at
+}
+
+/// The place that a face will have, or that of an earlier one with the same file. Faces of a font differ in how they're drawn.
+fn TextFonts.first_with(f: TextFonts, font: drawing_fonts.Font) -> u64 {
+    let bytes = font.bytes()
+    for i in 0..f.maps.len() {
+        let other = f.book.font(f.maps[i].id)
+        if other.bytes().len == bytes.len && other.index() == font.index() && other.bytes() == bytes { return i }
+    }
+    f.maps.len()
+}
+
+fn table_bytes(font: drawing_fonts.Font, tag: str) -> Vec<u8> { if font.table(tag) is .Some(t) { t.to_vec() } else { [] } }
+
+/// Whether the font lists its characters as symbols (platform 3, encoding 0).
+fn has_symbol_map(cmap: [u8]) -> bool {
+    let at: u64 = 4
+    while at + 8 <= cmap.len {
+        if at >= 4 + (cmap[2].to_u64() * 256 + cmap[3].to_u64()) * 8 { return false }
+        if cmap[at] == 0 && cmap[at + 1] == 3 && cmap[at + 2] == 0 && cmap[at + 3] == 0 { return true }
+        at += 8
+    }
+    false
+}
+
+/// The glyph of a character, or 0.
+fn find_glyph(font: drawing_fonts.Font, old: OldArabic, c: u32) -> u32 {
+    if font.glyph_of(c) is .Some(glyph) { return glyph }
+    let private = old.private_letter(c)
+    if private == 0 { 0 } else { font.glyph_of(private) ?? 0 }
+}
+
+/// The glyph of a character in the face at this place, or 0.
+@inline
+fn TextFonts.glyph(f: TextFonts, place: u64, c: u32) -> u32 {
+    let map = f.maps[place]
+    if c.to_u64() < map.common.len() { return map.common[c.to_u64()] }
+    find_glyph(f.book.font(map.id), map.old_arabic, c)
+}
+
+/// A face as shaping wants it.
+@derive(Copy)
+struct FaceGlyphs { font: view drawing_fonts.Font, look: view drawing_fonts.Look, map: view FaceMap }
+
+impl drawing_shaping.Glyphs for FaceGlyphs {
+    fn glyph(f: FaceGlyphs, c: u32) -> u32 {
+        if c.to_u64() < f.map.common.len() { return f.map.common[c.to_u64()] }
+        find_glyph(f.font, f.map.old_arabic, c)
+    }
+
+    fn variant(f: FaceGlyphs, c: u32, selector: u32) -> u32 { f.font.variant_of(c, selector) ?? 0 }
+
+    fn advance(f: FaceGlyphs, glyph: u32) -> i32 { std.f64.round(f.font.advance(f.look, glyph)).to_i32() }
+
+    /// Only asked for when a font doesn't say itself where its marks go.
+    fn extents(f: FaceGlyphs, glyph: u32) -> Option<drawing_shaping.Extents> {
+        let path = f.font.outline(f.look, glyph)?
+        let (left, right, low, high) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        let first = true
+        let points: [drawing.Point; 3] = [drawing.Point {}; 3]
+        for s in path.segments {
+            let count: u64 = 0
+            match s {
+                .Move(a) => { points[0] = a; count = 1 }
+                .Line(a) => { points[0] = a; count = 1 }
+                .Quad(a, b) => { points[0] = a; points[1] = b; count = 2 }
+                .Cubic(a, b, c) => { points[0] = a; points[1] = b; points[2] = c; count = 3 }
+                .Close => {}
+            }
+            for i in 0..count {
+                let p = points[i]
+                if first {
+                    left = p.x
+                    right = p.x
+                    low = p.y
+                    high = p.y
+                    first = false
+                }
+                left = std.f64.min(left, p.x)
+                right = std.f64.max(right, p.x)
+                low = std.f64.min(low, p.y)
+                high = std.f64.max(high, p.y)
+            }
+        }
+        let (x, y) = (whole(std.f64.floor(left)), whole(std.f64.ceil(high)))
+        .Some(drawing_shaping.Extents { x_bearing: x, y_bearing: y, width: whole(std.f64.ceil(right)) - x, height: whole(std.f64.floor(low)) - y })
+    }
+}
+
+/// A number of a font as a whole one, however broken the font is.
+fn whole(x: f64) -> i32 { clean(x, -1000000.0, 1000000.0, 0.0).to_i32() }
+
+/// The number between two others, and `other` for what isn't a number.
+fn clean(x: f64, low: f64, high: f64, other: f64) -> f64 {
+    if x >= low && x <= high { return x }
+    if x < low { return low }
+    if x > high { return high }
+    other
+}

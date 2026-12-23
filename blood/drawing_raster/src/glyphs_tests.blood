@@ -64,6 +64,9 @@ test "glyphs that are pictures" {
     assert pixel(p, 20, 70) == RED_PIXEL && pixel(p, 20, 50) == WHITE_PIXEL && pixel(p, 50, 60)[0] == 0
     // Without the flag, nobody asks for them.
     assert pixel(typed(letters([2], drawing.BLACK), FaceStyle { units_per_em: 1000.0 })?, 20, 70) == WHITE_PIXEL
+    // They fade with the text.
+    let pale = pixel(typed(letters([2], drawing.Color { a: 51, ..drawing.BLACK }), FaceStyle { units_per_em: 1000.0, has_pictures: true })?, 20, 70)
+    assert pale == [255, 204, 204, 255]
 }
 
 test "strange fonts and sizes" {

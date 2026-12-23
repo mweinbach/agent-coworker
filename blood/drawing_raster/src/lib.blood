@@ -14,6 +14,7 @@
 /// - A scaled picture is kept, so one that is used often, or shown in parts, is only made smaller once.
 /// - Dashes shorter than half a pixel become a paler line. Rust draws nothing when there are too many of them.
 /// - See-through text of a font without a bold face has one color. In Rust the lines around the letters overlap them.
+/// - Glyphs that are pictures fade with the color of their text, as in our PDFs. Rust always draws them opaque.
 /// - TIFF: also palettes, gray with 2 and 4 bits or with alpha, JPEG with luma and chroma, fax with one or two dimensions,
 ///   and colors that were multiplied by alpha are divided again. A damaged strip leaves the others.
 /// - A cut or damaged JPEG or PNG shows what is left of it. Rust can do so for most cut JPEGs, but not when a

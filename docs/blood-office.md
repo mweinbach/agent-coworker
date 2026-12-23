@@ -20,7 +20,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_model` | `sheets/`: `model.rs`, `numfmt.rs`, `input.rs`, `measure.rs`, and the types that `model.rs` uses from `pivot`, `slicers`, `charts`, `filter`, `protection` and `properties` | Done |
 | `sheet_formulas` | `sheets/formula/` | Done |
 | `vba` | `sheets/vba/`: the language itself (lexer, parser, values, statements, functions, limits), without anything of Excel or forms | Done |
-| `drawing_text` | `render/text.rs`, and glyphs in `drawing_raster` and `drawing_pdf` | 2 |
+| `drawing_text` | `render/text.rs`, and glyphs in `drawing_raster` and `drawing_pdf` | Done |
 | `drawing_pictures` | `render/metafile.rs`, `pict.rs`, `svg.rs`, and what `resvg` does | 2 |
 | `vba_projects` | `vba/` (the folder beside `sheets/`), and `code`, `project`, `designer` in `sheets/vba/` | Done |
 | `sheet_parts` | `sheets/`: `styles`, `charts`, `shapes`, `notes`, `protection`, `filter`, what `drawings` reads, `csv`, `text`, `describe`, `find`, and small helpers for all others (`format_number`, `split_range`, `escape_text`, `theme_xml`) | 2 |

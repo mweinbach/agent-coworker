@@ -1,0 +1,228 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/text.rs`.
+namespace drawing_text
+
+// Cases with the fonts of this computer, which are only there after
+// `COWORK_WRITE_TEXT_CASES=1 cargo test -p cowork-office blood_interop::text`.
+const INSTALLED: str = "../target/drawing_text/"
+
+/// Rust has numbers of 32 bits, and rounded these.
+const SLACK: f64 = 0.02
+
+priv fn number(v: std.json.Value) -> f64 { v.as_f64() ?? 0.0 }
+
+priv fn count(v: std.json.Value) -> u64 { v.as_u64() ?? 0 }
+
+priv fn is_set(v: std.json.Value, name: str) -> bool fails { std.NotFound } { v.get(name)?.as_bool() ?? false }
+
+priv fn align_of(name: str) -> Align {
+    match name {
+        "center" => .Center
+        "right" => .Right
+        "justify" => .Justify
+        _ => .Left
+    }
+}
+
+priv fn tab_of(v: std.json.Value) -> TabStop fails { std.NotFound } {
+    let align: TabAlign = match v.at(1)?.as_str() ?? "" {
+        "center" => .Center
+        "right" => .Right
+        "decimal" => .Decimal
+        _ => .Left
+    }
+    let leader: Option<u32> = if v.at(2)?.as_u64() is .Some(c) { .Some(c.to_u32()) } else { .None }
+    TabStop { position: number(v.at(0)?), align, leader }
+}
+
+priv fn read_run(v: std.json.Value, nth: u64) -> TextRun fails { std.NotFound } {
+    let style = TextStyle {
+        family: v.get("family")?.as_str() ?? "", east_asian_family: v.get("asian")?.as_str(), size: number(v.get("size")?),
+        emphasis: drawing_fonts.Emphasis { bold: is_set(v, "bold")?, italic: is_set(v, "italic")? }, underline: is_set(v, "underline")?,
+        strike: is_set(v, "strike")?, baseline_shift: number(v.get("shift")?), letter_spacing: number(v.get("spacing")?),
+        kerning: is_set(v, "kerning")?, link: v.get("link")?.as_str(),
+    }
+    if is_set(v, "highlight")? { style.highlight = .Some(drawing.Color.rgb(255, 255, 0)) }
+    let size = v.get("object")?
+    let object: Option<InlineObject> = if size.len() == 2 { .Some(InlineObject { id: nth, width: number(size.at(0)?), height: number(size.at(1)?) }) } else { .None }
+    TextRun { text: v.get("text")?.as_str() ?? "", style, object }
+}
+
+priv fn read_options(v: std.json.Value) -> ParagraphOptions fails { std.NotFound } {
+    let height = v.get("lineHeight")?
+    let n = number(height.at(1)?)
+    let line_height: LineHeight = match height.at(0)?.as_str() ?? "" {
+        "exact" => .Exact(n)
+        "atLeast" => .AtLeast(n)
+        _ => .Multiple(n)
+    }
+    let tabs: Vec<TabStop> = []
+    for i in 0..v.get("tabs")?.len() { tabs.push(tab_of(v.get("tabs")?.at(i)?)?) }
+    ParagraphOptions {
+        width: v.get("width")?.as_f64(), align: align_of(v.get("align")?.as_str() ?? ""), indent: number(v.get("indent")?),
+        first_line_indent: number(v.get("first")?), indent_right: number(v.get("right")?), line_height, tabs,
+        default_tab: number(v.get("defaultTab")?), right_to_left: is_set(v, "rtl")?,
+    }
+}
+
+/// What differs, in words. Nothing if all numbers are close.
+priv fn apart(what: str, made: [f64], wanted: std.json.Value) -> str {
+    let out = ""
+    if made.len != wanted.len() { return "$what: ${made.len} for ${wanted.len()} numbers; " }
+    for i in 0..made.len {
+        let w = if wanted.at_view(i) is .Some(v) { number(v) } else { 0.0 }
+        if !((made[i] - w).abs() <= SLACK) { out.push("$what $i: ${made[i]} for $w; ") }
+    }
+    out
+}
+
+priv fn reads_backwards(text: str) -> bool {
+    for c in text.chars() { if (c >= 0x590 && c < 0x900) || (c >= 0xfb1d && c < 0xff00) { return true } }
+    false
+}
+
+priv fn lines_apart(layout: ParagraphLayout, wanted: std.json.Value) -> str fails { std.NotFound } {
+    if layout.lines.len() != wanted.len() { return "${layout.lines.len()} for ${wanted.len()} lines; " }
+    for i in 0..layout.lines.len() {
+        let l = layout.lines[i]
+        let w = wanted.at(i)?
+        let out = ""
+        if l.start != count(w.get("bytes")?.at(0)?) || l.end != count(w.get("bytes")?.at(1)?) { out.push("bytes ${l.start}..${l.end}; ") }
+        out.push(apart("place", [l.top, l.height, l.baseline, l.x, l.width], w.get("place")?))
+        let clusters = w.get("clusters")?
+        if clusters.len() != l.clusters.len() { return "line $i: $out${l.clusters.len()} for ${clusters.len()} clusters; " }
+        for k in 0..l.clusters.len() {
+            let c = l.clusters[k]
+            out.push(apart("cluster $k", [c.start.to_f64(), c.end.to_f64(), c.x, c.width, if c.right_to_left { 1.0 } else { 0.0 }], clusters.at(k)?))
+        }
+        let objects = w.get("objects")?
+        if objects.len() != l.objects.len() { out.push("${l.objects.len()} objects; ") }
+        for k in 0..std.num.min(objects.len(), l.objects.len()) {
+            let r = l.objects[k].rect
+            out.push(apart("object $k", [r.x, r.y, r.w, r.h], objects.at(k)?))
+        }
+        if !out.is_empty() { return "line $i: $out" }
+    }
+    ""
+}
+
+priv fn steps_apart(fonts: TextFonts, layout: ParagraphLayout, wanted: std.json.Value) -> str fails { std.NotFound } {
+    let ops: Vec<drawing.Op> = []
+    layout.draw(drawing.Point.at(3.0, 5.0), mut ops)
+    if ops.len() != wanted.len() { return "${ops.len()} for ${wanted.len()} steps; " }
+    for i in 0..ops.len() {
+        let w = wanted.at(i)?
+        let out = ""
+        match ops[i] {
+            .Glyphs(run) => {
+                out.push(apart("place", [run.x, run.y, run.width, run.size], w.get("place") catch { std.NotFound { .. } => return "step $i is no text; " }))
+                let family = w.get("family")?.as_str() ?? ""
+                if fonts.book.get(run.face).family != family { out.push("${fonts.book.get(run.face).family} for $family; ") }
+                let text = w.get("text")?.as_str() ?? ""
+                // Rust has the text of these in the order of the glyphs.
+                let is_turned = reads_backwards(text) || (run.glyphs.len() > 1 && run.glyphs[0].text > run.glyphs[run.glyphs.len() - 1].text)
+                if (if is_turned { text.len() != run.text.len() } else { text != run.text }) { out.push("text ${run.text} for $text; ") }
+                let glyphs = w.get("glyphs")?
+                if glyphs.len() != run.glyphs.len() { return "step $i: $out${run.glyphs.len()} for ${glyphs.len()} glyphs; " }
+                for k in 0..run.glyphs.len() {
+                    let g = run.glyphs[k]
+                    let place = if is_turned { number(glyphs.at(k)?.at(4)?) } else { g.text.to_f64() }
+                    out.push(apart("glyph $k", [g.id.to_f64(), g.x, g.y, g.advance, place], glyphs.at(k)?))
+                }
+            }
+            .Link(l) => out.push(apart("link", [l.rect.x, l.rect.y, l.rect.w, l.rect.h], w.get("link")?))
+            .Path(p) => {
+                let (left, top, right, bottom): (f64, f64, f64, f64) = (1.0e9, 1.0e9, -1.0e9, -1.0e9)
+                for s in p.path.segments {
+                    let a = match s {
+                        .Move(a) => a
+                        .Line(a) => a
+                        _ => continue
+                    }
+                    left = left.min(a.x)
+                    top = top.min(a.y)
+                    right = right.max(a.x)
+                    bottom = bottom.max(a.y)
+                }
+                out.push(apart("path", [left, top, right, bottom], w.get("path")?))
+            }
+            _ => out.push("unexpected; ")
+        }
+        if !out.is_empty() { return "step $i: $out" }
+    }
+    ""
+}
+
+/// Lays out all cases, and says which are different.
+priv fn compare(mut fonts: TextFonts, cases: std.json.Value) -> str needs { drawing_fonts.FontFiles } fails { std.NotFound } {
+    let out = ""
+    let bad: u64 = 0
+    for i in 0..cases.len() {
+        let case = cases.at(i)?
+        let runs: Vec<TextRun> = []
+        for k in 0..case.get("runs")?.len() { runs.push(read_run(case.get("runs")?.at(k)?, k)?) }
+        let options = read_options(case.get("options")?)?
+        if runs.is_empty() { options.empty_style = TextStyle { family: "Noto Sans", size: 20.0 } }
+        let layout = layout_paragraph(mut fonts, runs, options)
+        let wanted = case.get("layout")?
+        let found = apart("size", [layout.width, layout.height], wanted.get("size")?)
+        found.push(lines_apart(layout, wanted.get("lines")?)?)
+        if found.is_empty() { found.push(steps_apart(fonts, layout, wanted.get("ops")?)?) }
+        if found.is_empty() { continue }
+        bad += 1
+        if bad <= 40 { out.push("\n${case.get("name")?.as_str() ?? ""}: ${found[0..found.floor_char_boundary(std.num.min(found.len(), 300))]}") }
+    }
+    if bad > 0 { out.push("\n$bad of ${cases.len()} cases differ") }
+    out
+}
+
+test "paragraphs are laid out as in Rust" {
+    provide { std.sys.SystemFs } {
+        let cases = office_fixtures.json("interop/drawing_text/paragraphs.json")?
+        assert cases.len() > 80
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+            assert compare(mut fonts, cases)? == ""
+        }
+    }
+}
+
+/// The widths for which a text isn't broken at the same places.
+priv fn broken_elsewhere(mut fonts: TextFonts, all: std.json.Value) -> str needs { drawing_fonts.FontFiles } fails { std.NotFound } {
+    let runs = [TextRun { text: all.get("text")?.as_str() ?? "", style: TextStyle { family: all.get("family")?.as_str() ?? "", size: 12.0 } }]
+    let widths = all.get("widths")?
+    let found = ""
+    for i in 0..widths.len() {
+        let width = number(widths.at(i)?.at(0)?)
+        let ends = widths.at(i)?.at(1)?
+        let layout = layout_paragraph(mut fonts, runs, ParagraphOptions { width: .Some(width) })
+        let is_same = layout.lines.len() == ends.len()
+        if is_same { for k in 0..ends.len() { is_same = is_same && layout.lines[k].end == count(ends.at(k)?) } }
+        if !is_same { found.push("$width ") }
+    }
+    found
+}
+
+test "a long text is broken at the same places for all widths" {
+    provide { std.sys.SystemFs } {
+        let all = office_fixtures.json("interop/drawing_text/widths.json")?
+        assert all.get("widths")?.len() == 600
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+            assert broken_elsewhere(mut fonts, all)? == ""
+        }
+    }
+}
+
+test "paragraphs with the fonts of this computer are laid out as in Rust" {
+    provide { std.sys.Host } {
+        if !std.sys.Fs.exists("${INSTALLED}widths.json")? { return }
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("${INSTALLED}installed.json")?)?
+        let widths = std.json.Value.parse(std.sys.Fs.read_text("${INSTALLED}widths.json")?)?
+        let places = system_fonts.Places { system: .Mac, home: std.sys.Env.var("HOME") }
+        provide { system_fonts.Files } {
+            let fonts = TextFonts.new(drawing_fonts.FontBook.new(system_fonts.list(places)))
+            assert compare(mut fonts, cases)? == ""
+            assert broken_elsewhere(mut fonts, widths)? == ""
+        }
+    }
+}

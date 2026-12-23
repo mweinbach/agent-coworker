@@ -1,0 +1,86 @@
+// What single characters do in a paragraph.
+
+namespace drawing_text
+
+fn is_east_asian(c: u32) -> bool {
+    if c < 0x1100 { return false }
+    c <= 0x11ff || (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xa960 && c <= 0xa97f) || (c >= 0xac00 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xffef) || (c >= 0x20000 && c <= 0x3ffff)
+}
+
+/// Marks and joiners, which stay with the face of the character before them.
+fn joins_previous(c: u32) -> bool {
+    if c < 0x300 { return false }
+    c <= 0x36f || c == 0x200c || c == 0x200d || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x1f3fb && c <= 0x1f3ff)
+        || (c >= 0xe0100 && c <= 0xe01ef)
+}
+
+/// White space, also the kinds that don't end a line.
+fn is_white(c: u32) -> bool {
+    if c < 0x85 { return c == 32 || (c >= 9 && c <= 13) }
+    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+
+fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+
+/// Whether all of it is space that may hang out at the end of a line.
+fn is_space(b: [u8], text: str, from: u64, end: u64) -> bool {
+    if end == from + 1 { return b[from] == ' ' || (b[from] >= 9 && b[from] <= 13) }
+    if end <= from { return false }
+    let at = from
+    while at < end {
+        let d = std.text.decode_char(text, at)
+        if d.c == 0xa0 || !is_white(d.c) { return false }
+        at += d.len
+    }
+    true
+}
+
+/// Where the piece of the text ends that starts at `from`, and where the next one starts, as some characters start a new
+/// line. Both are the end of the text when none comes.
+fn next_piece(b: [u8], from: u64) -> (u64, u64) {
+    for i in from..b.len {
+        let c = b[i]
+        if c <= '\r' && c >= '\n' { return (i, i + 1) }
+        if c == 0x85 && i > from && b[i - 1] == 0xc2 { return (i - 1, i + 1) }
+        if (c == 0xa8 || c == 0xa9) && i > from + 1 && b[i - 1] == 0x80 && b[i - 2] == 0xe2 { return (i - 2, i + 1) }
+    }
+    (b.len, b.len)
+}
+
+/// Whether some of the text may run from right to left, though all around it runs to the right.
+fn needs_levels(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        // Everything before U+0590 stays as it is.
+        if c < 0xd6 { i += 1; continue }
+        if c < 0xe0 { return true }
+        if i + 2 >= b.len { return true }
+        let next = b[i + 1]
+        if c == 0xe0 && next < 0xa4 { return true }
+        // Marks and orders of direction, in U+2000 to U+207F.
+        if c == 0xe2 && ((next == 0x80 && b[i + 2] >= 0x8e && b[i + 2] <= 0xae) || next == 0x81) { return true }
+        // The forms of Hebrew and Arabic, from U+FB00.
+        if c == 0xef && next >= 0xac { return true }
+        if c == 0xf0 && (next == 0x90 || next == 0x9e) { return true }
+        i += if c < 0xf0 { 3 } else { 4 }
+    }
+    false
+}
+
+/// The kinds of writing that a face shapes in one go.
+const NO_WRITING: u32 = 0
+/// Latin, Greek, Cyrillic, Chinese and everything else that needs no rules of its own.
+const PLAIN_WRITING: u32 = 1
+
+/// [[NO_WRITING]] for what goes with every script, [[PLAIN_WRITING]], or the script.
+fn writing_of(c: u32) -> u32 {
+    if c < 0x80 { return if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { PLAIN_WRITING } else { NO_WRITING } }
+    if c >= 0x3400 && c <= 0x9fff { return PLAIN_WRITING }
+    let script = drawing_shaping.text_script([drawing_shaping.TextChar { c, at: 0 }])
+    if script == 0 { return NO_WRITING }
+    let has_rules = (c >= 0x590 && c <= 0x109f) || (c >= 0x1100 && c <= 0x1dbf) || (c >= 0xa800 && c <= 0xabff) || (c >= 0xac00 && c <= 0xd7ff)
+        || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff) || (c >= 0x10800 && c <= 0x16fff) || (c >= 0x1e000 && c <= 0x1efff)
+    if has_rules { script } else { PLAIN_WRITING }
+}

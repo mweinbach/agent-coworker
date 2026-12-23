@@ -1,0 +1,334 @@
+/// The first tests are those of `render/tests.rs` in Rust that lay out text.
+namespace drawing_text
+
+priv fn plain() -> TextStyle { TextStyle { family: "Noto Sans", size: 20.0 } }
+
+priv fn run_of(text: str) -> TextRun { TextRun { text: text.clone(), style: plain() } }
+
+/// Lays out runs with only the bundled fonts.
+priv fn laid(runs: [TextRun], options: ParagraphOptions) -> ParagraphLayout {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        layout_paragraph(mut fonts, runs, options)
+    }
+}
+
+priv fn width_of(text: str) -> f64 {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        measure(mut fonts, text, plain())
+    }
+}
+
+/// The text of each line, with `|` between them.
+priv fn lines_of(layout: ParagraphLayout, text: str) -> str { std.text.join([text[l.start..l.end].trim() for l in layout.lines], "|") }
+
+priv fn is_near(a: f64, b: f64, slack: f64) -> bool { (a - b).abs() < slack }
+
+priv fn drawn(layout: ParagraphLayout) -> Vec<drawing.Op> {
+    let ops: Vec<drawing.Op> = []
+    layout.draw(drawing.Point.at(0.0, 0.0), mut ops)
+    ops
+}
+
+test "wraps between words and breaks long ones" {
+    let text = "The quick brown fox jumps"
+    let width = width_of("The quick brown") + 1.0
+    let layout = laid([run_of(text)], ParagraphOptions { width: .Some(width) })
+    assert(lines_of(layout, text) == "The quick brown|fox jumps")
+    for l in layout.lines { assert(l.width <= width) }
+
+    let long = "Pneumonoultramicroscopic"
+    let broken = laid([run_of(long)], ParagraphOptions { width: .Some(60.0) })
+    assert(broken.lines.len() > 2)
+    assert(lines_of(broken, long).replace("|", "") == long)
+}
+
+test "a word split across runs stays together" {
+    let bold = TextStyle { emphasis: drawing_fonts.Emphasis { bold: true }, ..plain() }
+    let runs = [run_of("one two"), TextRun { text: "three", style: bold }]
+    let layout = laid(runs, ParagraphOptions { width: .Some(width_of("one twoth")) })
+    assert(lines_of(layout, "one twothree") == "one|twothree")
+}
+
+test "alignment moves and stretches lines" {
+    let natural = width_of("aa bb cc")
+    let place = [laid([run_of("aa bb cc dd")], ParagraphOptions { width: .Some(natural + 12.0), align: a }) for a in [Align.Left, .Center, .Right, .Justify]]
+    assert(place[0].lines[0].x == 0.0)
+    assert(is_near(place[1].lines[0].x, 6.0, 0.001))
+    assert(is_near(place[2].lines[0].x, 12.0, 0.001))
+    assert(is_near(place[3].lines[0].width, natural + 12.0, 0.001))
+    // The last line isn't stretched.
+    assert(is_near(place[3].lines[1].width, width_of("dd"), 0.001))
+}
+
+test "tabs reach their stops" {
+    let tabs: Vec<TabStop> = [TabStop { position: 200.0, align: .Right, leader: .Some('.') }]
+    let layout = laid([run_of("Intro\t12")], ParagraphOptions { width: .Some(300.0), tabs })
+    assert(is_near(layout.lines[0].width, 200.0, 0.001))
+    // The dots stand between the words, and aren't text.
+    let dots: Vec<f64> = []
+    for op in drawn(layout) {
+        if op is .Glyphs(run) && run.text.is_empty() { for g in run.glyphs { dots.push(run.x + g.x) } }
+    }
+    assert(dots.len() > 15 && dots[0] >= width_of("Intro") && dots[dots.len() - 1] < 200.0 - width_of("12"))
+    for l in laid([run_of("a\tb")], ParagraphOptions { tabs: [TabStop { position: 100.0 }] }).lines { assert(l.clusters[2].x == 100.0) }
+    for l in laid([run_of("a\tb")], ParagraphOptions {}).lines { assert(l.clusters[2].x == 36.0) }
+    let center = laid([run_of("\tbb")], ParagraphOptions { tabs: [TabStop { position: 100.0, align: .Center }] })
+    assert(is_near(center.lines[0].clusters[1].x + width_of("bb") / 2.0, 100.0, 0.001))
+    let decimal = laid([run_of("\t12.5")], ParagraphOptions { tabs: [TabStop { position: 100.0, align: .Decimal }] })
+    assert(is_near(decimal.lines[0].clusters[1].x + width_of("12"), 100.0, 0.001))
+}
+
+test "hard breaks and empty paragraphs keep their height" {
+    let layout = laid([run_of("a\n\nb")], ParagraphOptions {})
+    assert(layout.lines.len() == 3)
+    let one = layout.lines[0].height
+    assert(is_near(layout.height, one * 3.0, 0.001))
+    let empty = laid([], ParagraphOptions { empty_style: plain() })
+    assert(empty.lines.len() == 1)
+    assert(is_near(empty.height, one, 0.001))
+}
+
+test "line heights and shifted text" {
+    let one = laid([run_of("a")], ParagraphOptions {}).height
+    assert(is_near(laid([run_of("a")], ParagraphOptions { line_height: .Multiple(2.0) }).height, one * 2.0, 0.001))
+    assert(laid([run_of("a")], ParagraphOptions { line_height: .Exact(50.0) }).height == 50.0)
+    assert(laid([run_of("a")], ParagraphOptions { line_height: .AtLeast(50.0) }).height == 50.0)
+    assert(is_near(laid([run_of("a")], ParagraphOptions { line_height: .AtLeast(5.0) }).height, one, 0.001))
+    let high = laid([run_of("a"), TextRun { text: "2", style: TextStyle { baseline_shift: 10.0, ..plain() } }], ParagraphOptions {})
+    assert(high.height > one + 5.0)
+}
+
+test "text from right to left is reordered" {
+    let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc"
+    let layout = laid([run_of(text)], ParagraphOptions { width: .Some(300.0), align: .Right, right_to_left: true })
+    let latin: Option<f64> = .None
+    let others: Vec<f64> = []
+    for op in drawn(layout) {
+        if op is .Glyphs(run) {
+            if run.text.trim() == "abc" { latin = .Some(run.x) } else if !run.text.trim().is_empty() { others.push(run.x) }
+        }
+    }
+    let .Some(x) = latin else {
+        assert(false)
+        return
+    }
+    assert(others.len() == 1)
+    assert(others[0] > x)
+    // In the order of reading, the first letter is the one on the right.
+    let c = layout.lines[0].clusters
+    assert(c[0].start == 0)
+    assert(c[0].right_to_left && !c[c.len() - 1].right_to_left && c[0].x > c[1].x)
+    assert(is_near(c[0].x + c[0].width, 300.0, 0.001))
+}
+
+test "objects take space in the line" {
+    let object = InlineObject { id: 7, width: 40.0, height: 80.0 }
+    let runs = [run_of("a"), TextRun { text: "\u{fffc}", style: plain(), object: .Some(object) }, run_of("b")]
+    let line = laid(runs, ParagraphOptions {}).lines[0].clone()
+    assert(line.height >= 80.0)
+    assert(line.objects.len() == 1)
+    assert(line.objects[0].object.id == 7)
+    assert(is_near(line.objects[0].rect.y + 80.0, line.baseline, 0.001))
+    assert(is_near(line.clusters[2].x - line.clusters[1].x, 40.0, 0.001))
+}
+
+test "symbol fonts are drawn without the font" {
+    // Noto Sans has the bullet and the Greek letter, but no private codes.
+    let layout = laid([TextRun { text: "\u{f0b7}a", style: TextStyle { family: "Symbol", ..plain() } }], ParagraphOptions {})
+    assert((layout.lines[0].start, layout.lines[0].end) == (0, 4))
+    let page = drawing.Page { width: 10.0, height: 10.0, ops: drawn(layout) }
+    assert(page.text() == "\u{2022}\u{3b1}")
+    let .Glyphs(run) = page.ops[0] else {
+        assert(false)
+        return
+    }
+    for g in run.glyphs { assert(g.id != 0) }
+}
+
+test "rules, highlights and links belong to their text" {
+    let style = TextStyle { underline: true, strike: true, highlight: .Some(drawing.Color.rgb(255, 255, 0)), link: .Some("https://example.com"), ..plain() }
+    let ops = drawn(laid([TextRun { text: "abc", style }], ParagraphOptions {}))
+    assert(ops.len() == 5)
+    assert(ops[0] is .Path(_))
+    assert(ops[1] is .Glyphs(_))
+    let .Link(link) = ops[4] else {
+        assert(false)
+        return
+    }
+    assert(is_near(link.rect.w, width_of("abc"), 0.001))
+}
+
+test "some of the lines of a paragraph" {
+    let layout = laid([run_of("a\nb\nc")], ParagraphOptions {})
+    let ops: Vec<drawing.Op> = []
+    layout.draw_lines(1, 9, drawing.Point.at(5.0, 7.0), mut ops)
+    assert(ops.len() == 2)
+    let .Glyphs(run) = ops[0] else {
+        assert(false)
+        return
+    }
+    assert(run.x == 5.0)
+    assert(is_near(run.y, 7.0 + layout.lines[0].baseline, 0.001))
+    layout.draw_lines(5, 2, drawing.Point {}, mut ops)
+    assert(ops.len() == 2)
+}
+
+test "text whose font asks for too much has the plain glyphs of its characters" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let face = fonts.face("Noto Sans", drawing_fonts.PLAIN)
+        let w = Work {}
+        for (i, c) in [(0u32, 0x56u32), (1u32, 0x69u32)] { w.chars.push(drawing_shaping.TextChar { c, at: i }) }
+        let place = fonts.place(face)
+        fonts.push_plain(mut w, OpenItem { start: 0, face, place, level: 0, writing: 0 }, plain(), 20.0 / fonts.book.units_per_em(face))
+        assert(w.glyphs.len() == 2 && w.groups.len() == 2 && w.groups[1].at == 1)
+        assert(w.glyphs[0].id == fonts.glyph(place, 'V') && w.glyphs[0].id != 0)
+        assert(is_near(w.groups[0].advance + w.groups[1].advance, width_of("V") + width_of("i"), 0.001))
+    }
+}
+
+test "old Arabic fonts have their letters at private places" {
+    let os2: Vec<u8> = Vec.zeroed_u8(78)
+    assert(old_arabic(os2) == .No)
+    os2[62] = 0xb2
+    let simplified = old_arabic(os2)
+    os2[62] = 0xb3
+    let traditional = old_arabic(os2)
+    assert(simplified == .Simplified && traditional == .Traditional)
+    for o in [simplified, traditional] {
+        let beh = o.private_letter(0x628)
+        assert(beh >= 0xf000 && beh < 0xf900)
+        assert(o.private_letter('a') == 0)
+    }
+    // Newer tables say something else there.
+    os2[1] = 1
+    assert(old_arabic(os2) == .No && old_arabic([]) == .No)
+}
+
+test "characters that end a line keep the bytes of the text right" {
+    for sign in ["\n", "\u{85}", "\u{2028}", "\u{2029}", "\r"] {
+        let text = "ab${sign}cd"
+        let lines = laid([run_of(text)], ParagraphOptions {}).lines
+        assert(lines.len() == 2)
+        assert(lines[0].start == 0 && lines[1].start == 2 + sign.len() && lines[1].end == text.len())
+    }
+}
+
+/// Everything that has to be true for any text: each byte is in one cluster of one line, and all numbers are numbers.
+priv fn assert_sound(layout: ParagraphLayout, length: u64) {
+    assert(!layout.lines.is_empty())
+    assert(drawing.is_finite(layout.width) && drawing.is_finite(layout.height) && layout.height >= 0.0)
+    let at: u64 = 0
+    for l in layout.lines {
+        assert(l.start >= at && l.end >= l.start && l.end <= length)
+        assert(drawing.is_finite(l.top) && drawing.is_finite(l.height) && drawing.is_finite(l.baseline) && drawing.is_finite(l.x) && drawing.is_finite(l.width))
+        at = l.start
+        for c in l.clusters {
+            assert(c.start == at)
+            assert(c.end > c.start && drawing.is_finite(c.x) && drawing.is_finite(c.width))
+            at = c.end
+        }
+        assert(at == l.end)
+        for o in l.objects { assert(drawing.is_finite(o.rect.x) && drawing.is_finite(o.rect.y) && drawing.is_finite(o.rect.h)) }
+    }
+    for op in drawn(layout) {
+        let .Glyphs(run) = op else { continue }
+        assert(drawing.is_finite(run.x) && drawing.is_finite(run.y) && drawing.is_finite(run.width) && drawing.is_finite(run.size))
+        for g in run.glyphs { assert(drawing.is_finite(g.x) && drawing.is_finite(g.y) && g.text <= run.text.len()) }
+    }
+}
+
+test "numbers that make no sense" {
+    let bad: Vec<f64> = [0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0, -5.0, 0.0, 1.0e300, -1.0e300, 1.0e-300]
+    let text = "ab c\td\u{5d0}\u{fffc} e\nf"
+    for n in bad {
+        for which in 0u64..12 {
+            let style = plain()
+            let o = ParagraphOptions { width: .Some(100.0), tabs: [TabStop { position: 50.0, align: .Right, leader: .Some('.') }] }
+            let object = InlineObject { id: 1, width: 5.0, height: 5.0 }
+            match which {
+                0 => { style.size = n }
+                1 => { style.letter_spacing = n }
+                2 => { style.baseline_shift = n }
+                3 => { o.width = .Some(n) }
+                4 => { o.indent = n }
+                5 => { o.first_line_indent = n }
+                6 => { o.indent_right = n }
+                7 => { o.default_tab = n; o.tabs = [] }
+                8 => { o.tabs = [TabStop { position: n, align: .Center, leader: .Some('_') }, TabStop { position: 1.0 }] }
+                9 => { o.line_height = .Multiple(n) }
+                10 => { o.line_height = .Exact(n) }
+                _ => { object = InlineObject { id: 1, width: n, height: n } }
+            }
+            for align in [Align.Left, .Right, .Justify] {
+                o.align = align
+                assert_sound(laid([TextRun { text: text.clone(), style: style.clone(), object: .Some(object) }], o), text.len())
+            }
+        }
+    }
+}
+
+test "leaders and tab stops have limits" {
+    let wide = laid([run_of("a\tb")], ParagraphOptions { tabs: [TabStop { position: 1.0e6, align: .Right, leader: .Some('.') }] })
+    let glyphs: u64 = 0
+    for op in drawn(wide) { if op is .Glyphs(run) { glyphs += run.glyphs.len() } }
+    assert(glyphs < 5000)
+    let stops = [TabStop { position: (i % 977).to_f64(), align: .Decimal } for i in 0u64..5000]
+    let text = "1.5\t".repeat(2000)
+    assert_sound(laid([run_of(text)], ParagraphOptions { width: .Some(500.0), tabs: stops }), text.len())
+}
+
+test "texts of strangers" {
+    let texts = [
+        "", "\n", "\n\n", "\r\n", "\t", " ", "   \n  ", "\u{301}\u{302}\u{303}", "\u{0}\u{1}\u{7f}", "\u{200b}\u{200d}\u{feff}", "\u{202e}abc\u{202c}",
+        "\u{2066}\u{2067}\u{2068}", "a\u{85}b\u{2028}c\u{2029}d", "\u{fffc}\u{fffc}", "\u{10ffff}\u{e000}\u{fffd}", "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        "\u{5d0}\u{5b8}\t\u{5d1} 12 a", "\u{e33}\u{e33}", "\u{1100}\u{1161}\u{11a8}", "\u{ad}\u{ad}a\u{ad}", "\u{4e00}\u{4e8c}\u{3002}\u{4e09}",
+    ]
+    for text in texts {
+        for width in [Option<f64>.None, .Some(30.0), .Some(0.0)] {
+            for rtl in [false, true] {
+                assert_sound(laid([run_of(text), run_of(""), run_of(text)], ParagraphOptions { width, right_to_left: rtl, align: .Justify }), text.len() * 2)
+            }
+        }
+    }
+}
+
+test "random texts and options" (seed: u64) {
+    let pieces = [
+        "a", "word ", "\t", "\n", " ", "\u{5d0}\u{5d1}", "\u{627}\u{644}", "12.5", "\u{301}", "\u{4e00}", "\u{fffc}", "\u{202e}", "\u{2029}", "\u{85}", "(", "\u{1f680}\u{200d}",
+        "-", "\u{ad}", "\u{0}", "\u{f0b7}",
+    ]
+    let state = seed | 1
+    let numbers: Vec<f64> = [0.0, 1.0, 12.0, 40.0, 200.0, -3.0, 1.0e9, 0.001]
+    let runs: Vec<TextRun> = []
+    let length: u64 = 0
+    for _ in 0..next(mut state, 5) {
+        let text = ""
+        for _ in 0..next(mut state, 12) { text.push(pieces[next(mut state, pieces.len())]) }
+        length += text.len()
+        let style = TextStyle {
+            family: if next(mut state, 6) == 0 { "Symbol" } else { "Noto Sans" }, size: numbers[next(mut state, numbers.len())],
+            letter_spacing: numbers[next(mut state, 4)] / 10.0, underline: next(mut state, 2) == 0,
+        }
+        let object: Option<InlineObject> = if next(mut state, 2) == 0 { .Some(InlineObject { id: 1, width: numbers[next(mut state, 8)], height: 9.0 }) } else { .None }
+        runs.push(TextRun { text, style, object })
+    }
+    let tabs = [TabStop {
+        position: numbers[next(mut state, 8)], align: [TabAlign.Left, .Center, .Right, .Decimal][next(mut state, 4)],
+        leader: if next(mut state, 2) == 0 { .Some('.') } else { .None },
+    } for _ in 0..next(mut state, 4)]
+    let options = ParagraphOptions {
+        width: if next(mut state, 4) == 0 { .None } else { .Some(numbers[next(mut state, 8)]) }, align: [Align.Left, .Center, .Right, .Justify][next(mut state, 4)],
+        indent: numbers[next(mut state, 6)], first_line_indent: numbers[next(mut state, 6)], tabs, right_to_left: next(mut state, 2) == 0,
+    }
+    assert_sound(laid(runs, options), length)
+}
+
+/// A number below `end`, and never the same twice in a row for long.
+@overflow(wrap)
+priv fn next(mut state: u64, end: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    (state >> 33) % end
+}

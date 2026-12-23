@@ -1,0 +1,220 @@
+/// The tests of `render/tests.rs` in Rust that draw pages with text.
+namespace drawing_text
+
+priv fn bundled() -> TextFonts { TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+priv fn holds(data: Vec<u8>, text: str) -> bool {
+    let wanted: [u8] = text
+    if data.len() < wanted.len { return false }
+    for i in 0..data.len() - wanted.len + 1 { if data[i] == wanted[0] && data[i..i + wanted.len] == wanted { return true } }
+    false
+}
+
+/// A PDF with what is packed in its streams at the end.
+priv fn unpacked(pdf: Vec<u8>) -> Vec<u8> {
+    let out = pdf.clone()
+    let at: u64 = 0
+    while at + 8 < pdf.len() {
+        // A stream of zlib starts with two bytes of its own.
+        if pdf[at] == 's' && pdf[at..at + 7] == b"stream\n" && pdf[at + 7] == 0x78 {
+            let found = try std.compress.deflate.inflate_consumed(pdf[at + 9..pdf.len()], std.compress.deflate.Options {}, std.compress.deflate.WINDOW)
+            if found is .Ok(one) { for b in one.bytes { out.push(b) } }
+        }
+        at += 1
+    }
+    out
+}
+
+priv fn dark_pixels(p: drawing.Picture) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.width * p.height { if p.rgba[i * 4] < 128 { n += 1 } }
+    n
+}
+
+priv fn page_of(move page: drawing.Page) -> drawing.LaidOutPage { drawing.LaidOutPage { index: 0, label: "Page", page } }
+
+priv fn circle(x: f64, y: f64, r: f64) -> drawing.Path {
+    let p = drawing.Path {}
+    let k = r * 0.5522847498
+    p.move_to(x + r, y)
+    p.cubic_to(drawing.Point.at(x + r, y + k), drawing.Point.at(x + k, y + r), drawing.Point.at(x, y + r))
+    p.cubic_to(drawing.Point.at(x - k, y + r), drawing.Point.at(x - r, y + k), drawing.Point.at(x - r, y))
+    p.cubic_to(drawing.Point.at(x - r, y - k), drawing.Point.at(x - k, y - r), drawing.Point.at(x, y - r))
+    p.cubic_to(drawing.Point.at(x + k, y - r), drawing.Point.at(x + r, y - k), drawing.Point.at(x + r, y))
+    p.close()
+    p
+}
+
+/// Text of all kinds, as `sample_page` in Rust.
+priv fn sample_text(mut fonts: TextFonts) -> drawing.Page needs { drawing_fonts.FontFiles } {
+    let page = drawing.Page { width: 400.0, height: 330.0 }
+    let y: f64 = 10.0
+    let paragraphs: Vec<(Vec<TextRun>, ParagraphOptions)> = []
+    for family in ["Calibri", "Aptos", "Cambria", "Times New Roman"] {
+        let base = TextStyle { family: family.clone(), size: 13.0 }
+        let bold = TextStyle { emphasis: drawing_fonts.BOLD, underline: true, ..base.clone() }
+        let italic = TextStyle { emphasis: drawing_fonts.ITALIC, highlight: .Some(drawing.Color.rgb(255, 240, 130)), ..base.clone() }
+        paragraphs.push(([
+            TextRun { text: "$family: office affluent ", style: base.clone() }, TextRun { text: "bold underline", style: bold },
+            TextRun { text: " and ", style: base }, TextRun { text: "italic", style: italic },
+        ], ParagraphOptions {}))
+    }
+    let text = "Justified text spreads its words so that both edges line up, apart from the last line of the paragraph."
+    paragraphs.push(([TextRun { text, style: TextStyle { family: "Georgia", size: 13.0 } }], ParagraphOptions { align: .Justify }))
+    let arial = TextStyle { size: 13.0 }
+    let mixed = "\u{65e5}\u{672c}\u{8a9e} \u{d55c}\u{ad6d}\u{c5b4} \u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629} \u{1f680}\u{2705} \u{3b1}\u{3b2}"
+    paragraphs.push(([TextRun { text: mixed, style: arial.clone() }], ParagraphOptions {}))
+    let tabs: Vec<TabStop> = [TabStop { position: 380.0, align: .Right, leader: .Some('.') }]
+    paragraphs.push(([TextRun { text: "Chapter one\t12", style: arial }], ParagraphOptions { tabs }))
+    for (runs, options) in paragraphs {
+        let layout = layout_paragraph(mut fonts, runs, ParagraphOptions { width: .Some(380.0), ..options.clone() })
+        layout.draw(drawing.Point.at(10.0, y), mut page.ops)
+        y += layout.height + 6.0
+    }
+    page
+}
+
+/// One of everything that isn't text, and a link that is turned, as `sample_drawing` in Rust.
+priv fn sample_drawing(mut fonts: TextFonts, mut pictures: drawing.Pictures) -> drawing.Page needs { drawing_fonts.FontFiles } {
+    let page = drawing.Page { width: 400.0, height: 330.0, background: drawing.Color.rgb(250, 248, 240) }
+    let blue = drawing.Color.rgb(30, 90, 200)
+    if drawing.Op.fill_rect(drawing.Rect.new(20.0, 20.0, 100.0, 60.0), drawing.WHITE) is .Some(card) {
+        page.ops.push(.Shadow(drawing.ShadowOp { ops: [card.clone()], color: drawing.BLACK.with_alpha(0.5), offset: drawing.Point.at(4.0, 4.0), blur: 8.0 }))
+        page.ops.push(card)
+    }
+    let x: f64 = 140.0
+    for name in ["pct25", "wdUpDiag", "smGrid", "horzBrick"] {
+        let path = drawing.Rect.new(x, 20.0, 50.0, 60.0).to_path() ?? drawing.Path {}
+        let fill = drawing_raster.pattern_fill(name, blue, drawing.Color.rgb(255, 230, 160), mut pictures)
+        page.ops.push(.Path(drawing.PathOp { path, fill, stroke: .Some(drawing.Stroke { color: blue, width: 1.0 }) }))
+        x += 60.0
+    }
+    let orange = drawing.Color.rgb(240, 120, 40)
+    let faded: Vec<drawing.GradientStop> = [drawing.GradientStop { offset: 0.0, color: blue }, drawing.GradientStop { offset: 1.0, color: orange.with_alpha(0.1) }]
+    let full: Vec<drawing.GradientStop> = [drawing.GradientStop { offset: 0.0, color: blue }, drawing.GradientStop { offset: 1.0, color: orange }]
+    let path = drawing.Rect.new(20.0, 100.0, 100.0, 80.0).to_path() ?? drawing.Path {}
+    page.ops.push(.Path(drawing.PathOp { path, fill: .Some(.Linear { from: drawing.Point.at(20.0, 100.0), to: drawing.Point.at(120.0, 180.0), stops: faded }) }))
+    let round = circle(180.0, 140.0, 38.0)
+    page.ops.push(.Path(drawing.PathOp {
+        path: round.clone(), fill: .Some(.Radial { center: drawing.Point.at(180.0, 140.0), radius: 38.0, stops: full }),
+        stroke: .Some(drawing.Stroke { color: drawing.BLACK, width: 2.0, dash: [6.0, 3.0] }),
+    }))
+    let rgba: Vec<u8> = []
+    for i in 0u64..200 * 160 {
+        let (px, py) = (i % 200, i / 200)
+        for v in [px, py * 3 / 2, px * py / 160, 255] { rgba.push((v & 0xff).to_u8()) }
+    }
+    let gray = drawing.Picture { width: 200, height: 160, rgba: rgba.clone() }
+    drawing_raster.recolor(mut gray, .Grayscale)
+    let photo = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 200, height: 160, rgba } })
+    let shown = drawing.Op.Picture(drawing.PictureOp { picture: photo, rect: drawing.Rect.new(130.0, 100.0, 100.0, 80.0) })
+    page.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(100.0, 0.0), clip: .Some(round), opacity: 0.6, ops: [shown] }))
+    page.ops.push(.Picture(drawing.PictureOp {
+        picture: photo, rect: drawing.Rect.new(330.0, 100.0, 60.0, 40.0), crop: .Some(drawing.Rect.new(0.5, 0.25, 0.5, 0.5)),
+    }))
+    page.ops.push(.Picture(drawing.PictureOp { picture: pictures.add(drawing.StoredPicture { picture: gray }), rect: drawing.Rect.new(330.0, 145.0, 60.0, 40.0) }))
+    let style = TextStyle { size: 16.0, link: .Some("https://example.com/"), color: blue, underline: true }
+    let ops: Vec<drawing.Op> = []
+    layout_paragraph(mut fonts, [TextRun { text: "A turned link", style }], ParagraphOptions {}).draw(drawing.Point {}, mut ops)
+    page.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.rotate(-20.0).then(drawing.Transform.translate(30.0, 280.0)), ops }))
+    page
+}
+
+test "draws text, and a PNG has the same pixels" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let page = drawing.Page { width: 100.0, height: 100.0 }
+        let run = TextRun { text: "HHHH", style: TextStyle { family: "Noto Sans", size: 20.0 } }
+        layout_paragraph(mut fonts, [run], ParagraphOptions {}).draw(drawing.Point.at(5.0, 5.0), mut page.ops)
+        let options = drawing_raster.Options { scale: 1.0, max_side: 1000 }
+        let shown = page_to_picture(mut fonts, page, drawing.Pictures.new(), options)?
+        assert(dark_pixels(shown) > 100)
+        let png = page_to_png(mut fonts, page, drawing.Pictures.new(), options)?
+        assert(drawing_raster.decode(png)?.rgba == shown.rgba)
+    }
+}
+
+test "sample pages as pixels and as a PDF" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let pictures = drawing.Pictures.new()
+        let pages = [page_of(sample_text(mut fonts)), page_of(sample_drawing(mut fonts, mut pictures))]
+        for p in pages {
+            let shown = page_to_picture(mut fonts, p.page, pictures, drawing_raster.Options { scale: 2.0 })?
+            assert(shown.width == 800 && shown.height == 660 && dark_pixels(shown) > 2000)
+        }
+        let pdf = unpacked(pages_to_pdf(mut fonts, pages, pictures, drawing_pdf.Info {})?)
+        assert(holds(pdf, "/Count 2"))
+    }
+}
+
+test "every kind of step can be written as a PDF" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let pictures = drawing.Pictures.new()
+        let page = sample_drawing(mut fonts, mut pictures)
+        let info = drawing_pdf.Info { title: .Some("Sample") }
+        let pdf = pages_to_pdf(mut fonts, [page_of(page.clone()), page_of(page.clone())], pictures, info)?
+        let all = unpacked(pdf)
+        assert(holds(pdf, "%PDF-") && holds(all, "https://example.com/"))
+        // The photo is a JPEG, and patterns stay shapes.
+        assert(holds(all, "/DCTDecode") && holds(all, "/PatternType 1"))
+        // Pictures and fonts that are used twice are stored once.
+        let once = pages_to_pdf(mut fonts, [page_of(page)], pictures, info)?
+        assert(pdf.len() < once.len() * 3 / 2)
+        let none = try pages_to_pdf(mut fonts, [], pictures, info)
+        assert(none.is_err())
+    }
+}
+
+test "odd numbers do not break the PDF" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let pictures = drawing.Pictures.new()
+        let ops = sample_drawing(mut fonts, mut pictures).ops
+        let dot = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 1, height: 1, rgba: [9, 9, 9, 9] } })
+        let page = drawing.Page { width: std.f64.NAN, height: 1.0e9 }
+        if ops[ops.len() - 1] is .Group(g) {
+            page.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform { sx: std.f64.INFINITY, ..g.transform }, ops: g.ops.clone() }))
+        }
+        let crop = drawing.Rect.new(0.0, 0.0, 0.0, std.f64.NAN)
+        page.ops.push(.Picture(drawing.PictureOp { picture: dot, rect: drawing.Rect.new(0.0, 0.0, 10.0, 10.0), crop: .Some(crop), opacity: std.f64.NAN }))
+        page.ops.push(.Link(drawing.LinkOp { rect: drawing.Rect.new(0.0, 0.0, 10.0, 10.0), url: "javascript:alert(1)" }))
+        assert(!holds(unpacked(pages_to_pdf(mut fonts, [page_of(page)], pictures, drawing_pdf.Info {})?), "javascript"))
+    }
+}
+
+test "glyphs that are pictures are read before a page is drawn, and fade with their text" {
+    provide { std.sys.SystemFs } {
+        let all = office_fixtures.json("interop/fonts/small.json")?
+        let files = std.BTreeMap.new<str, Vec<u8>>()
+        for i in 0..all.len() {
+            let one = all.at(i)?
+            if one.get("name")?.as_str() == .Some("listed pixels") { files.insert("a.ttf", std.text.from_hex(one.get("font")?.as_str() ?? "")?) }
+        }
+        assert files.len() == 1
+        provide { drawing_fonts.FontFiles.Memory(files) } {
+            let emoji = drawing_fonts.Installed {
+                path: "a.ttf", index: 0, families: ["Pixels"], weight: 400, style: .Normal, width: 5, characters: drawing_fonts.Part { at: 0, len: 0 },
+            }
+            let fonts = TextFonts.new(drawing_fonts.FontBook.new([emoji]))
+            let face = fonts.book.face("Pixels", drawing_fonts.PLAIN)
+            let place = fonts.book.picture_place(face, 1) ?? drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
+            assert place.w > 0.0 && place.h > 0.0
+            // The left pixel of the picture is (30, 20, 10), and opaque.
+            let glyph = drawing.Glyph { id: 1, x: 0.0, y: 0.0, advance: 40.0, text: 0 }
+            let size = 40.0 / place.w
+            let run = drawing.GlyphRun {
+                face, size, color: drawing.BLACK, x: 5.0 - place.x * size, y: 5.0 - place.y * size, width: 40.0, glyphs: [glyph], text: "a",
+            }
+            let options = drawing_raster.Options { scale: 1.0 }
+            for (alpha, wanted) in [(255u8, 30u8), (51u8, 210u8)] {
+                let step = drawing.Op.Glyphs(drawing.GlyphRun { color: drawing.Color { a: alpha, ..drawing.BLACK }, ..run.clone() })
+                let page = drawing.Page { width: 50.0, height: 50.0, ops: [.Group(drawing.GroupOp { ops: [step] })] }
+                let shown = page_to_picture(mut fonts, page, drawing.Pictures.new(), options)?
+                assert shown.rgba[(7 * 50 + 7) * 4] == wanted
+                assert holds(unpacked(pages_to_pdf(mut fonts, [page_of(page)], drawing.Pictures.new(), drawing_pdf.Info {})?), "/Subtype/Image")
+            }
+        }
+    }
+}

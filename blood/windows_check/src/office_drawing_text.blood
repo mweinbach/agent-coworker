@@ -1,4 +1,16 @@
 namespace windows_check
 
 /// The biggest entry points of `drawing_text`, so that they are compiled.
-fn check_drawing_text() {}
+fn check_drawing_text() {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let run = drawing_text.TextRun { text: "Text", style: drawing_text.TextStyle {} }
+        let page = drawing.Page { width: drawing_text.measure(mut fonts, run.text, run.style) + 10.0, height: 20.0 }
+        let layout = drawing_text.layout_paragraph(mut fonts, [run], drawing_text.ParagraphOptions {})
+        layout.draw(drawing.Point {}, mut page.ops)
+        let pictures = drawing.Pictures.new()
+        let _ = drawing_text.page_to_png(mut fonts, page, pictures, drawing_raster.Options {}) catch { drawing_raster.Error { .. } => [] }
+        let pages = [drawing.LaidOutPage { index: 0, label: "", page }]
+        let _ = drawing_text.pages_to_pdf(mut fonts, pages, pictures, drawing_pdf.Info {}) catch { drawing_pdf.Error { .. } => [] }
+    }
+}

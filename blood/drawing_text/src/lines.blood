@@ -1,0 +1,437 @@
+// Breaks clusters into lines, and puts them in their places.
+
+namespace drawing_text
+
+/// Longer or bigger than anything on a page. Numbers from broken files are cut to these.
+const MAX_LENGTH: f64 = 10_000_000.0
+const MAX_SIZE: f64 = 100_000.0
+/// Fills of the gaps of tabs stop at these many characters, in one gap and in one paragraph.
+const MAX_LEADERS: u64 = 4000
+const MAX_PARAGRAPH_LEADERS: u64 = 10_000
+/// Lengths that differ by less are the same.
+const NEARLY: f64 = 0.01
+
+fn clean_length(x: f64) -> f64 { clean(x, 0.0, MAX_LENGTH, 0.0) }
+
+/// The style with numbers that can be worked with.
+fn cleaned(style: TextStyle) -> TextStyle {
+    let s = style.clone()
+    s.size = clean(s.size, 0.0, MAX_SIZE, 0.0)
+    s.baseline_shift = clean(s.baseline_shift, 0.0 - MAX_SIZE, MAX_SIZE, 0.0)
+    s.letter_spacing = clean(s.letter_spacing, 0.0 - MAX_SIZE, MAX_SIZE, 0.0)
+    s
+}
+
+/// The numbers of the options, cleaned.
+@derive(Copy)
+struct Frame {
+    /// None for text that isn't wrapped.
+    limit: Option<f64>
+    indent: f64
+    first_line_indent: f64
+    default_tab: f64
+}
+
+fn frame_of(o: ParagraphOptions) -> Frame {
+    let indent = clean(o.indent, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0)
+    let limit: Option<f64> = .None
+    if o.width is .Some(width) {
+        // A width without an end is none at all, and so is what isn't a number.
+        if width <= MAX_LENGTH { limit = .Some(clean(width, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0) - clean(o.indent_right, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0)) }
+    }
+    let default_tab = if o.default_tab > 1.0 { std.f64.min(o.default_tab, MAX_LENGTH) } else { 36.0 }
+    Frame { limit, indent, first_line_indent: clean(o.first_line_indent, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0), default_tab }
+}
+
+/// Lays out one paragraph.
+pub fn layout_paragraph(mut fonts: TextFonts, runs: [TextRun], options: ParagraphOptions) -> ParagraphLayout needs { drawing_fonts.FontFiles } {
+    let source = read_source(runs)
+    let styles: Vec<TextStyle> = Vec.with_capacity(runs.len + 1)
+    for run in runs { styles.push(cleaned(run.style)) }
+    styles.push(cleaned(options.empty_style))
+    let frame = frame_of(options)
+    let layout = ParagraphLayout {}
+    let work = std.mem.replace(mut fonts.work, Work {})
+    work.reach.clear()
+    work.leader_room = MAX_PARAGRAPH_LEADERS
+    let from: u64 = 0
+    loop {
+        let (end, next) = next_piece(source.text, from)
+        fonts.shape_piece(mut work, source, styles, runs, from, end, options.right_to_left)
+        wrap_piece(mut fonts, mut work, source, styles, runs, options, frame, from, mut layout)
+        if end == source.text.len() { break }
+        from = next
+    }
+    fonts.keep_work(move work)
+    layout.styles = move styles
+    layout
+}
+
+/// The width of a text in one line.
+pub fn measure(mut fonts: TextFonts, text: str, style: TextStyle) -> f64 needs { drawing_fonts.FontFiles } {
+    let run = TextRun { text: text.clone(), style: cleaned(style) }
+    let runs: [TextRun; 1] = [run]
+    let styles: [TextStyle; 1] = [runs[0].style.clone()]
+    let source = read_source(runs)
+    let options = ParagraphOptions {}
+    let frame = frame_of(options)
+    let work = std.mem.replace(mut fonts.work, Work {})
+    let widest: f64 = 0.0
+    let from: u64 = 0
+    loop {
+        let (end, next) = next_piece(source.text, from)
+        fonts.shape_piece(mut work, source, styles, runs, from, end, false)
+        let x: f64 = 0.0
+        for i in 0..work.clusters.len() {
+            if work.clusters[i].kind == .Tab { work.set_tab(i, x, source, options, frame) }
+            x += work.clusters[i].advance
+            if work.clusters[i].kind != .Space { widest = std.f64.max(widest, x) }
+        }
+        if end == source.text.len() { break }
+        from = next
+    }
+    fonts.keep_work(move work)
+    widest
+}
+
+/// The next tab stop after `x`.
+fn Work.next_tab(mut w: Work, x: f64, options: ParagraphOptions, frame: Frame) -> TabStop {
+    let count = options.tabs.len()
+    if w.reach.len() != count {
+        // The first stop after a place is where the farthest stop so far passes it, in whatever order they are.
+        let farthest: f64 = 0.0 - MAX_LENGTH
+        w.reach.clear()
+        for tab in options.tabs {
+            farthest = std.f64.max(farthest, clean(tab.position, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0 - MAX_LENGTH))
+            w.reach.push(farthest)
+        }
+    }
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        if w.reach[middle] > x + NEARLY { high = middle } else { low = middle + 1 }
+    }
+    if low < count { return TabStop { position: w.reach[low], ..options.tabs[low] } }
+    let step = frame.default_tab
+    let next = std.f64.floor((x + NEARLY) / step) * step + step
+    // An indent that hangs out is a stop for the text after the number of a list.
+    if frame.first_line_indent < 0.0 && x + NEARLY < frame.indent { next = frame.indent }
+    TabStop { position: next }
+}
+
+/// Works out how far the tab at `at` goes, which starts at `x`.
+fn Work.set_tab(mut w: Work, at: u64, x: f64, s: Source, options: ParagraphOptions, frame: Frame) {
+    let stop = w.next_tab(x, options, frame)
+    let shift: f64 = 0.0
+    if stop.align != .Left {
+        let b: [u8] = s.text
+        for i in at + 1..w.clusters.len() {
+            let c = w.clusters[i]
+            if c.kind == .Tab { break }
+            if stop.align == .Decimal && c.start < c.end && (b[c.start] == '.' || b[c.start] == ',') { break }
+            shift += c.advance
+        }
+        if stop.align == .Center { shift /= 2.0 }
+    }
+    w.clusters[at].advance = std.f64.max(stop.position - x - shift, 0.0)
+    w.clusters[at].leader = stop.leader ?? 0
+}
+
+/// Whether the whole piece goes on one line that starts at `x`. A tab may need more to be known.
+fn Work.fits(w: Work, x: f64, limit: Option<f64>) -> bool {
+    let .Some(end) = limit else { return true }
+    let at = x
+    for c in w.clusters {
+        if c.kind == .Tab { return false }
+        at += c.advance
+        if at > end + NEARLY && c.kind != .Space { return false }
+    }
+    true
+}
+
+/// Finds out after which clusters a line may end.
+fn Work.find_breaks(mut w: Work, s: Source, from: u64) {
+    if w.clusters.is_empty() { return }
+    let end = w.clusters[w.clusters.len() - 1].end
+    let breaks = drawing_shaping.line_breaks(s.text[from..end])
+    let next: u64 = 0
+    for c in mut w.clusters {
+        let after = c.end - from
+        while next < breaks.len() && breaks[next].at < after { next += 1 }
+        c.can_break = c.kind == .Tab || (next < breaks.len() && breaks[next].at == after && !breaks[next].mandatory)
+    }
+}
+
+/// Breaks the clusters of a piece into lines.
+fn wrap_piece(
+    mut fonts: TextFonts, mut w: Work, s: Source, styles: [TextStyle], runs: [TextRun], options: ParagraphOptions, frame: Frame, from: u64,
+    mut layout: ParagraphLayout,
+) needs { drawing_fonts.FontFiles } {
+    let count = w.clusters.len()
+    let start: u64 = 0
+    let is_known = false
+    loop {
+        let left = frame.indent + (if layout.lines.is_empty() { frame.first_line_indent } else { 0.0 })
+        let end = count
+        if !is_known && !w.fits(left, frame.limit) {
+            w.find_breaks(s, from)
+            is_known = true
+        }
+        if is_known || frame.limit.is_none() {
+            let limit = frame.limit ?? 1.0e300
+            let x = left
+            let last_break: Option<u64> = .None
+            let i = start
+            while i < count {
+                if w.clusters[i].kind == .Tab { w.set_tab(i, x, s, options, frame) }
+                let c = w.clusters[i]
+                // Spaces at the end hang out instead of going to the next line.
+                if c.kind != .Space && x + c.advance > limit + NEARLY && i > start {
+                    end = last_break ?? i
+                    break
+                }
+                x += c.advance
+                i += 1
+                if c.can_break { last_break = .Some(i) }
+            }
+        }
+        place_line(mut fonts, mut w, s, styles, runs, options, frame, Part { from: start, end, text: from, left, is_last: end == count }, mut layout)
+        if end == count { break }
+        start = end
+    }
+}
+
+/// A line that isn't placed yet: its clusters, and the text of the piece that it's from.
+@derive(Copy)
+struct Part { from: u64, end: u64, text: u64, left: f64, is_last: bool }
+
+/// How far text goes up and down from the baseline.
+@derive(Copy)
+struct Extent { ascent: f64 = 0.0, descent: f64 = 0.0, gap: f64 = 0.0 }
+
+fn Extent.add(mut e: Extent, m: drawing_fonts.LineMetrics, style: TextStyle) {
+    e.ascent = std.f64.max(e.ascent, m.ascent * style.size + style.baseline_shift)
+    e.descent = std.f64.max(e.descent, m.descent * style.size - style.baseline_shift)
+    e.gap = std.f64.max(e.gap, m.line_gap * style.size)
+}
+
+/// The height of a line, and how much of it is above the baseline. `objects` is the height of the highest object.
+fn line_height(e: Extent, objects: f64, wanted: LineHeight) -> (f64, f64) {
+    let ascent = std.f64.max(e.ascent, objects)
+    let natural = ascent + e.descent + e.gap
+    match wanted {
+        // More room goes above the text, where Word and PowerPoint put it.
+        .Multiple(raw) => {
+            let times = clean(raw, 0.0, 10_000.0, 1.0)
+            let height = if objects >= ascent && objects > 0.0 { natural + (natural - objects) * std.f64.max(times - 1.0, 0.0) } else { natural * times }
+            (height, height - e.descent - e.gap)
+        }
+        .Exact(raw) => {
+            let height = clean_length(raw)
+            (height, height - e.descent - std.f64.min(height - ascent - e.descent, 0.0) * 0.2)
+        }
+        .AtLeast(raw) => {
+            let height = std.f64.max(natural, clean_length(raw))
+            (height, height - e.descent - e.gap)
+        }
+    }
+}
+
+/// Puts the clusters into the order that they're seen in, and says whether that is another one than that of reading.
+fn Work.find_order(mut w: Work, p: Part) -> bool {
+    let (highest, lowest): (u8, u8) = (0, 255)
+    for i in p.from..p.end {
+        let level = w.clusters[i].level
+        highest = std.num.max(highest, level)
+        if level & 1 == 1 { lowest = std.num.min(lowest, level) }
+    }
+    if lowest > highest { return false }
+    w.order.clear()
+    for i in p.from..p.end { w.order.push(i) }
+    let count = w.order.len()
+    let level = highest
+    while level >= lowest {
+        let i: u64 = 0
+        while i < count {
+            if w.clusters[w.order[i]].level < level { i += 1; continue }
+            let first = i
+            while i < count && w.clusters[w.order[i]].level >= level { i += 1 }
+            let (a, b) = (first, i - 1)
+            while a < b {
+                let kept = w.order[a]
+                w.order[a] = w.order[b]
+                w.order[b] = kept
+                a += 1
+                b -= 1
+            }
+        }
+        level -= 1
+    }
+    true
+}
+
+/// A glyph run while its clusters are added. `item` is [[NO_ITEM]] while there's none.
+struct OpenRun { item: u64 = NO_ITEM, x: f64 = 0.0, width: f64 = 0.0, start: u64 = 0, end: u64 = 0, glyphs: Vec<drawing.Glyph> = [] }
+
+const NO_ITEM: u64 = 0xffff_ffff_ffff_ffff
+
+/// Ends the open run, if there's one. Its text has real characters in place of those of symbol fonts, and its glyphs name
+/// their places in that.
+fn finish_run(mut runs: Vec<PlacedRun>, mut open: OpenRun, w: Work, styles: [TextStyle], s: Source, baseline: f64) {
+    if open.item == NO_ITEM { return }
+    let item = w.items[open.item]
+    let style = styles[item.style]
+    let OpenRun { x, width, start, end, glyphs, .. } = std.mem.replace(mut open, OpenRun {})
+    let text = s.text[start..end].clone()
+    if drawing_raster.is_symbol_family(style.family) {
+        let made = std.bytes.Bytes.new()
+        let places: Vec<u64> = Vec.filled(end - start + 1, 0u64)
+        let at: u64 = 0
+        while at < text.len() {
+            let d = std.text.decode_char(text, at)
+            for i in at..at + d.len { places[i] = made.len() }
+            let c: u32 = d.c
+            made.push_scalar(drawing_raster.symbol_to_unicode(style.family, c) ?? c)
+            at += d.len
+        }
+        for g in mut glyphs { g.text = places[g.text - start] }
+        text = made.into_str_lossy()
+    } else {
+        for g in mut glyphs { g.text -= start }
+    }
+    runs.push(PlacedRun {
+        glyphs: drawing.GlyphRun { face: item.face, size: style.size, color: style.color, x, y: baseline, width, glyphs, text }, style: item.style,
+    })
+}
+
+fn place_line(
+    mut fonts: TextFonts, mut w: Work, s: Source, styles: [TextStyle], text_runs: [TextRun], options: ParagraphOptions, frame: Frame, p: Part,
+    mut layout: ParagraphLayout,
+) needs { drawing_fonts.FontFiles } {
+    let visible = p.end
+    while visible > p.from && w.clusters[visible - 1].kind == .Space { visible -= 1 }
+    let (width, hanging, spaces, has_tab): (f64, f64, u64, bool) = (0.0, 0.0, 0, false)
+    let (extent, objects, last_item): (Extent, f64, u64) = (Extent {}, 0.0, std.u64.MAX)
+    for i in p.from..p.end {
+        let c = w.clusters[i]
+        if i < visible {
+            width += c.advance
+            if c.kind == .Space { spaces += 1 }
+        } else {
+            hanging += c.advance
+        }
+        if c.kind == .Tab { has_tab = true }
+        if c.kind == .Object {
+            if text_runs[w.items[c.item].style].object is .Some(o) { objects = std.f64.max(objects, clean_length(o.height)) }
+        } else if c.item != last_item {
+            last_item = c.item
+            let item = w.items[c.item]
+            extent.add(fonts.book.get(item.face).lines, styles[item.style])
+        }
+    }
+    if p.from == p.end {
+        // An empty line is as high as the text that would be there.
+        let style = if text_runs.len == 0 { 0 } else { s.run_at(p.text) }
+        let face = fonts.face(styles[style].family, styles[style].emphasis)
+        extent.add(fonts.book.get(face).lines, styles[style])
+    }
+    let room = if frame.limit is .Some(limit) { std.f64.max(limit - p.left - width, 0.0) } else { 0.0 }
+    let stretch = if options.align == .Justify && !p.is_last && spaces > 0 && !has_tab { room / spaces.to_f64() } else { 0.0 }
+    // `align` is the side that is seen, also for text from right to left. Text that isn't stretched is where reading starts.
+    let offset = match options.align {
+        .Center => room / 2.0
+        .Right => room
+        .Justify => if stretch == 0.0 && options.right_to_left { room } else { 0.0 }
+        .Left => 0.0
+    }
+    let (height, above) = line_height(extent, objects, options.line_height)
+    let top = layout.height
+    let baseline = top + above
+    let is_turned = w.find_order(p)
+    let x = p.left + offset
+    // Spaces at the end of a line from right to left are on its left, and would push the text away.
+    if options.right_to_left { x -= hanging }
+    let runs: Vec<PlacedRun> = []
+    let placed_objects: Vec<PlacedObject> = []
+    let placed: Vec<PlacedCluster> = Vec.with_capacity(p.end - p.from)
+    for i in p.from..p.end {
+        let c = w.clusters[i]
+        placed.push(PlacedCluster { start: c.start, end: c.end, x: 0.0, width: c.advance, right_to_left: c.level & 1 == 1 })
+    }
+    let open = OpenRun {}
+    for k in 0..p.end - p.from {
+        let i = if is_turned { w.order[k] } else { p.from + k }
+        let c = w.clusters[i]
+        placed[i - p.from].x = x
+        if c.kind == .Object || c.kind == .Tab {
+            finish_run(mut runs, mut open, w, styles, s, baseline)
+            let item = w.items[c.item]
+            if c.kind == .Object {
+                if text_runs[item.style].object is .Some(object) {
+                    let (wide, high) = (clean_length(object.width), clean_length(object.height))
+                    placed_objects.push(PlacedObject { object, rect: drawing.Rect.new(x, baseline - high, wide, high) })
+                }
+            } else if c.leader != 0 {
+                fonts.push_leaders(mut runs, mut w, c, item, styles[item.style], drawing.Point.at(x, baseline))
+            } else if styles[item.style].underline || styles[item.style].highlight.is_some() {
+                runs.push(PlacedRun { glyphs: empty_run(item.face, styles[item.style], x, baseline, c.advance), style: item.style })
+            }
+            x += c.advance
+            continue
+        }
+        if i >= visible && c.kind == .Space && !options.right_to_left {
+            x += c.advance
+            continue
+        }
+        let extra = if c.kind == .Space && i < visible { stretch } else { 0.0 }
+        if open.item != c.item {
+            finish_run(mut runs, mut open, w, styles, s, baseline)
+            open = OpenRun { item: c.item, x, start: c.start, end: c.end }
+        }
+        let pen = x - open.x
+        for g in c.glyphs..c.glyphs_end {
+            let glyph = w.glyphs[g]
+            open.glyphs.push(drawing.Glyph { x: pen + glyph.x, text: c.start, ..glyph })
+            pen += glyph.advance
+        }
+        open.width = x + c.advance + extra - open.x
+        open.start = std.num.min(open.start, c.start)
+        open.end = std.num.max(open.end, c.end)
+        placed[i - p.from].width += extra
+        x += c.advance + extra
+    }
+    finish_run(mut runs, mut open, w, styles, s, baseline)
+    let (start, end) = if p.from < p.end { (w.clusters[p.from].start, w.clusters[p.end - 1].end) } else { (p.text, p.text) }
+    layout.width = std.f64.max(layout.width, p.left + width)
+    layout.height = top + height
+    layout.lines.push(Line {
+        start, end, top, height, baseline, x: p.left + offset, width: width + stretch * spaces.to_f64(), objects: placed_objects, clusters: placed, runs,
+    })
+}
+
+fn empty_run(face: drawing.FaceId, style: TextStyle, x: f64, y: f64, width: f64) -> drawing.GlyphRun {
+    drawing.GlyphRun { face, size: style.size, color: style.color, x, y, width, glyphs: [], text: "" }
+}
+
+/// Fills the gap of a tab with a character. Each is where it would be in the line above, too.
+fn TextFonts.push_leaders(
+    mut f: TextFonts, mut runs: Vec<PlacedRun>, mut w: Work, c: Cluster, item: Item, style: TextStyle, at: drawing.Point,
+) needs { drawing_fonts.FontFiles } {
+    let face = f.face(style.family, drawing_fonts.PLAIN)
+    let place = f.place(face)
+    let glyph = f.glyph(place, c.leader)
+    let step = style.size * (if c.leader == '.' { 0.28 } else { 0.5 })
+    if glyph == 0 || !(step > 0.0) { return }
+    let run = empty_run(face, style, at.x, at.y, c.advance)
+    let first = std.f64.ceil(at.x / step)
+    let most = std.num.min(MAX_LEADERS, w.leader_room)
+    let i: u64 = 0
+    while i < most {
+        let x = (first + i.to_f64()) * step
+        if x + step > at.x + c.advance { break }
+        run.glyphs.push(drawing.Glyph { id: glyph, x: x - at.x, y: 0.0, advance: step, text: 0 })
+        i += 1
+    }
+    w.leader_room -= i
+    runs.push(PlacedRun { glyphs: run, style: item.style })
+}

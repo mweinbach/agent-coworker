@@ -519,6 +519,7 @@ fn Raster.run<F: GlyphSource>(mut r: Raster, mut target: Target, run: drawing.Gl
     let found = std.mem.take(mut r.found)
     found.clear()
     let area = NO_AREA
+    let fade = run.color.a.to_f64() / 255.0
     for glyph in run.glyphs {
         let (x, y) = (run.x + glyph.x, run.y + glyph.y)
         if style.has_pictures {
@@ -526,7 +527,7 @@ fn Raster.run<F: GlyphSource>(mut r: Raster, mut target: Target, run: drawing.Gl
             if at != NOTHING {
                 let place = r.glyphs.pictures[at].place
                 let rect = drawing.Rect.new(x + place.x * run.size, y + place.y * run.size, place.w * run.size, place.h * run.size)
-                draw_picture(mut r.tools, mut r.store, mut target, r.glyphs.pictures[at].picture, at * 2 + 1, rect, .None, 1.0, t, clip, r.masks[clip.mask])
+                draw_picture(mut r.tools, mut r.store, mut target, r.glyphs.pictures[at].picture, at * 2 + 1, rect, .None, fade, t, clip, r.masks[clip.mask])
                 continue
             }
         }

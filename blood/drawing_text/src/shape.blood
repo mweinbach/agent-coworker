@@ -1,0 +1,289 @@
+// From the text of a line, before it's wrapped, to clusters with their glyphs.
+
+namespace drawing_text
+
+@derive(Copy, Eq)
+enum Kind { Text, Space, Tab, Object }
+
+/// The smallest part that can go to another line.
+@derive(Copy)
+struct Cluster {
+    /// Bytes in the text of the paragraph.
+    start: u64
+    end: u64
+    advance: f64
+    item: u64
+    /// Glyphs in [[Work.glyphs]].
+    glyphs: u64
+    glyphs_end: u64
+    kind: Kind
+    level: u8
+    /// Whether a line may start after it.
+    can_break: bool = false
+    /// What fills the gap of a tab, or 0.
+    leader: u32 = 0
+}
+
+/// Clusters that were shaped together: with one style, one face and one direction.
+@derive(Copy)
+struct Item { style: u64, face: drawing.FaceId }
+
+/// Glyphs that belong to the characters from `at`.
+@derive(Copy)
+struct Group { at: u64, first: u64, end: u64, advance: f64 }
+
+/// What a paragraph needs while it's laid out. It's kept, so that the next one needs no memory.
+struct Work {
+    clusters: Vec<Cluster> = []
+    items: Vec<Item> = []
+    glyphs: Vec<drawing.Glyph> = []
+    chars: Vec<drawing_shaping.TextChar> = []
+    groups: Vec<Group> = []
+    order: Vec<u64> = []
+    /// For each tab stop, the farthest one up to it.
+    reach: Vec<f64> = []
+    leader_room: u64 = 0
+}
+
+fn Work.clear(mut w: Work) {
+    w.clusters.clear()
+    w.items.clear()
+    w.glyphs.clear()
+}
+
+/// Gives back what a paragraph worked with, unless that has grown a lot.
+fn TextFonts.keep_work(mut f: TextFonts, move w: Work) {
+    if w.clusters.cap() > KEPT_ROOM || w.glyphs.cap() > KEPT_ROOM || w.chars.cap() > KEPT_ROOM || w.reach.cap() > KEPT_ROOM { return }
+    f.work = move w
+}
+
+/// The text of a paragraph.
+struct Source {
+    text: str
+    /// Where each run ends in it.
+    ends: Vec<u64>
+}
+
+fn read_source(runs: [TextRun]) -> Source {
+    let s = Source { text: "", ends: Vec.with_capacity(runs.len) }
+    for run in runs {
+        // These separate paragraphs for the direction of text. They're drawn as spaces.
+        if has_separators(run.text) {
+            s.text.push(run.text.replace("\u{1c}", " ").replace("\u{1d}", " ").replace("\u{1e}", " "))
+        } else {
+            s.text.push(run.text)
+        }
+        s.ends.push(s.text.len())
+    }
+    s
+}
+
+fn has_separators(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if c >= 0x1c && c <= 0x1e { return true } }
+    false
+}
+
+/// The run that has the byte at `at`, or the last one.
+fn Source.run_at(s: Source, at: u64) -> u64 {
+    let (low, high) = (0u64, s.ends.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if s.ends[middle] <= at { low = middle + 1 } else { high = middle }
+    }
+    if low < s.ends.len() || low == 0 { low } else { low - 1 }
+}
+
+/// How the characters of one run find their faces.
+@derive(Copy)
+struct RunLook {
+    style: u64
+    face: drawing.FaceId
+    place: u64
+    /// The face for Chinese, Japanese and Korean, if that's another one.
+    asian: Option<(drawing.FaceId, u64)> = .None
+    is_symbols: bool
+    features: u64
+}
+
+fn TextFonts.look_of(mut f: TextFonts, style: TextStyle, at: u64) -> RunLook needs { drawing_fonts.FontFiles } {
+    let face = f.face(style.family, style.emphasis)
+    let asian: Option<(drawing.FaceId, u64)> = .None
+    if style.east_asian_family is .Some(family) {
+        let other = f.face(family, style.emphasis)
+        if other != face { asian = .Some((other, f.place(other))) }
+    }
+    let features: u64 = (if style.letter_spacing != 0.0 { 1 } else { 0 }) + (if style.kerning { 0 } else { 2 })
+    RunLook { style: at, face, place: f.place(face), asian, is_symbols: drawing_raster.is_symbol_family(style.family), features }
+}
+
+/// The character to draw for one that is written in a symbol font: its private code if the face is that font, or the real
+/// character that it stands for.
+fn TextFonts.drawn_symbol(f: TextFonts, face: drawing.FaceId, place: u64, style: TextStyle, c: u32) -> u32 {
+    if std.text.lower(f.book.get(face).family) == std.text.lower(style.family.trim()) {
+        if drawing_raster.private_symbol(c) is .Some(private) && f.glyph(place, private) != 0 { return private }
+    }
+    drawing_raster.symbol_to_unicode(style.family, c) ?? c
+}
+
+/// The face that draws a character, and its place.
+fn TextFonts.face_of(mut f: TextFonts, look: RunLook, style: TextStyle, c: u32) -> (drawing.FaceId, u64) needs { drawing_fonts.FontFiles } {
+    let (face, place) = (look.face, look.place)
+    if look.asian is .Some(other) && is_east_asian(c) {
+        face = other.0
+        place = other.1
+    }
+    let drawn = if look.is_symbols { f.drawn_symbol(face, place, style, c) } else { c }
+    if f.glyph(place, drawn) != 0 || is_white(drawn) || is_control(drawn) { return (face, place) }
+    let .Some(other) = f.book.fallback(drawn, style.emphasis) else { return (face, place) }
+    (other, f.place(other))
+}
+
+/// Text that will be shaped in one go. Its characters are in [[Work.chars]].
+@derive(Copy)
+struct OpenItem { start: u64, face: drawing.FaceId, place: u64, level: u8, writing: u32 }
+
+/// Makes the clusters of `from..to`, a part of the text without line breaks of its own.
+fn TextFonts.shape_piece(
+    mut f: TextFonts, mut w: Work, s: Source, styles: [TextStyle], runs: [TextRun], from: u64, to: u64, right_to_left: bool,
+) needs { drawing_fonts.FontFiles } {
+    w.clear()
+    if from >= to { return }
+    let b: [u8] = s.text
+    let levels: Vec<u8> = if right_to_left || needs_levels(b[from..to]) {
+        drawing_shaping.bidi(s.text[from..to], .Some(if right_to_left { drawing_shaping.LEVEL_RTL } else { drawing_shaping.LEVEL_LTR })).levels
+    } else {
+        []
+    }
+    let run = s.run_at(from)
+    let look = f.look_of(styles[run], run)
+    let open: Option<OpenItem> = .None
+    let at = from
+    while at < to {
+        let (c, size): (u32, u64) = (b[at].to_u32(), 1)
+        if c >= 0x80 {
+            let d = std.text.decode_char(s.text, at)
+            let wide: u32 = d.c
+            c = wide
+            size = d.len
+        }
+        if at >= s.ends[run] {
+            if open is .Some(item) { f.shape_item(mut w, s, styles[run], look, item, at) }
+            open = .None
+            while s.ends[run] <= at { run += 1 }
+            look = f.look_of(styles[run], run)
+        }
+        let level: u8 = if levels.is_empty() { 0 } else { levels[at - from] }
+        let is_object = c == OBJECT_CHAR && runs[run].object.is_some()
+        if is_object || c == '\t' {
+            if open is .Some(item) { f.shape_item(mut w, s, styles[run], look, item, at) }
+            open = .None
+            let width = if is_object && runs[run].object is .Some(o) { clean_length(o.width) } else { 0.0 }
+            w.clusters.push(Cluster {
+                start: at, end: at + size, advance: width, item: w.items.len(), glyphs: 0, glyphs_end: 0, kind: if is_object { .Object } else { .Tab }, level,
+            })
+            w.items.push(Item { style: run, face: look.face })
+            at += size
+            continue
+        }
+        let joined = false
+        if open is .Some(item) {
+            let (face, place, writing) = (item.face, item.place, item.writing)
+            joined = item.level == level && at - item.start < 0x4000_0000
+            if joined && !joins_previous(c) {
+                let found = f.face_of(look, styles[run], c)
+                face = found.0
+                place = found.1
+                joined = face == item.face
+                // A face with several scripts shapes each by its own rules.
+                if joined && (writing != PLAIN_WRITING || c >= 0x590) {
+                    let own = writing_of(c)
+                    if writing == NO_WRITING { writing = own }
+                    joined = own == NO_WRITING || own == writing
+                }
+            }
+            if joined { open = .Some(OpenItem { writing, ..item }) } else { f.shape_item(mut w, s, styles[run], look, item, at) }
+        }
+        if !joined {
+            let (face, place) = f.face_of(look, styles[run], c)
+            open = .Some(OpenItem { start: at, face, place, level, writing: writing_of(c) })
+            w.chars.clear()
+        }
+        if open is .Some(item) {
+            let drawn = if look.is_symbols { f.drawn_symbol(item.face, item.place, styles[run], c) } else { c }
+            w.chars.push(drawing_shaping.TextChar { c: drawn, at: (at - item.start).to_u32() })
+        }
+        at += size
+    }
+    if open is .Some(item) { f.shape_item(mut w, s, styles[run], look, item, to) }
+}
+
+/// Adds a glyph for each character, without the rules of a font that asked for too much.
+fn TextFonts.push_plain(f: TextFonts, mut w: Work, item: OpenItem, style: TextStyle, x_scale: f64) {
+    for c in w.chars {
+        let glyph = f.glyph(item.place, c.c)
+        let advance = f.book.advance(item.face, glyph) * x_scale
+        let at = w.glyphs.len()
+        w.glyphs.push(drawing.Glyph { id: glyph, x: 0.0, y: 0.0 - style.baseline_shift, advance, text: 0 })
+        w.groups.push(Group { at: c.at.to_u64(), first: at, end: at + 1, advance })
+    }
+}
+
+/// Adds the clusters of an item that ends at `end`.
+fn TextFonts.shape_item(mut f: TextFonts, mut w: Work, s: Source, style: TextStyle, look: RunLook, item: OpenItem, end: u64) needs { drawing_fonts.FontFiles } {
+    let is_rtl = item.level & 1 == 1
+    let face = f.book.get(item.face)
+    let scale = style.size / f.book.units_per_em(item.face)
+    let x_scale = scale * face.x_scale
+    let shaped = drawing_shaping.shape(
+        mut f.shapers[item.place], FaceGlyphs { font: f.book.font(item.face), look: face.look, map: f.maps[item.place] }, w.chars, is_rtl, f.features[look.features],
+    )
+    let first = w.glyphs.len()
+    w.groups.clear()
+    let has_pictures = f.maps[item.place].has_pictures
+    let (is_up, is_down) = (true, true)
+    let group = Group { at: std.u64.MAX, first, end: first, advance: 0.0 }
+    if shaped.ok {
+        for g in shaped.glyphs {
+            let advance = g.x_advance.to_f64() * x_scale
+            if has_pictures && advance > 0.0 {
+                // Fonts of emoji leave far more room than the pictures need.
+                if f.book.picture_advance(item.face, g.glyph) is .Some(drawn) { advance = std.f64.min(advance, drawn * style.size) }
+            }
+            let at = g.cluster.to_u64()
+            if at != group.at {
+                if group.end > group.first {
+                    w.groups.push(group)
+                    if at < group.at { is_up = false } else { is_down = false }
+                }
+                group = Group { at, first: w.glyphs.len(), end: w.glyphs.len(), advance: 0.0 }
+            }
+            group.advance += advance
+            group.end += 1
+            w.glyphs.push(drawing.Glyph {
+                id: g.glyph, x: g.x_offset.to_f64() * x_scale, y: 0.0 - g.y_offset.to_f64() * scale - style.baseline_shift, advance, text: 0,
+            })
+        }
+        if group.end > group.first { w.groups.push(group) }
+    } else {
+        f.push_plain(mut w, item, style, x_scale)
+    }
+    let count = w.groups.len()
+    if !is_up {
+        if is_down { w.groups.reverse() } else { w.groups.sort_by { a, b => a.at.cmp(b.at) } }
+    }
+    // Characters that a font leaves out keep a place in the text.
+    if count == 0 { w.groups.push(Group { at: 0, first, end: first, advance: 0.0 - style.letter_spacing }) }
+    let b: [u8] = s.text
+    let nth = w.items.len()
+    for i in 0..w.groups.len() {
+        let g = w.groups[i]
+        let start = if i == 0 { item.start } else { item.start + g.at }
+        let after = if i + 1 < w.groups.len() { item.start + w.groups[i + 1].at } else { end }
+        w.clusters.push(Cluster {
+            start, end: after, advance: g.advance + style.letter_spacing, item: nth, glyphs: g.first, glyphs_end: g.end,
+            kind: if is_space(b, s.text, start, after) { .Space } else { .Text }, level: item.level,
+        })
+    }
+    w.items.push(Item { style: look.style, face: item.face })
+}

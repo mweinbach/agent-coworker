@@ -1,0 +1,5 @@
+/// `code_pages`: text in the encodings that came before UTF-8.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace code_pages

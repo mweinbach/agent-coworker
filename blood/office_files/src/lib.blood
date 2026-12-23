@@ -1,0 +1,5 @@
+/// `office_files`: the containers of Office files. ZIP with limits, parts and their relations, an XML tree that keeps what it doesn't know, and compound files.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace office_files

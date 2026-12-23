@@ -1,0 +1,8 @@
+/// `office_fixtures`: reads the files that Rust wrote for the tests of the Office packages, and shows how a result differs.
+/// Only tests use it.
+Package {
+    name: "office_fixtures"
+    src: "src"
+    caps: [.Fs]
+    deps: []
+}

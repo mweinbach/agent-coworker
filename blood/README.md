@@ -12,7 +12,7 @@ You need Clang 16 or newer. Then run this from the repository root, and again wh
 blood/update.sh
 ```
 
-It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `regex`, `schedule`, `tar`, `tls`, `verify` and `yaml` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
+It installs the latest Blood in `~/.blood` (put `~/.blood/bin` on your `PATH`), checks out the tip of psychoscript's `dev` branch in `vendor/psychoscript`, and stages the `bsqlite`, `http`, `image`, `regex`, `schedule`, `tar`, `tls`, `verify`, `xml`, `yaml` and `zip` packages from the same Blood release in `pkg/`. It also runs `config_core/embed.sh`, described below. We don't pin any of them, and CI runs the same script. If a new release breaks the port, fix the port. To find out whether a release is the cause, run it with `BLOOD_VERSION=X.Y.Z`.
 
 On Linux, `clang` and `lld` must be the same major version. Clang 20 with lld 18 fails at link time with `Invalid attribute group entry` (pass `BLOOD_CC=clang-20` if `/usr/bin/clang` is older).
 
@@ -69,9 +69,12 @@ That runs `blood check --all-errors`, plus `blood lint` and `blood test` scoped 
 | `mcp_core/` | `mcp_core` | Pure parts of `crates/cowork-mcp` | Done (`caps: []`). The config and credential files, how the layers and plugins merge, names and schemas of tools, the messages of the protocol, tasks, skills and OAuth. Also what is checked of all that servers send |
 | `mcp_files/` | `mcp_files` | `crates/cowork-mcp` (registry, credentials, plugins, tasks) | Done. Reads and changes the config, credentials and overrides, finds plugins, and remembers tasks that still run |
 | `mcp/` | `mcp` | `crates/cowork-mcp` | Done. Connects to MCP servers that are programs or on HTTP, keeps the connections between turns, calls their tools, and signs the user in |
+| `drawing/` | `drawing` | `crates/cowork-office/src/render/mod.rs` | Done (`caps: []`). Pages as lists of drawing steps, which every Office format lays out and every output draws |
 | `live_turn/` | `live_turn` | New | A tool to try a provider, described below |
 | `windows_check/` | `windows_check` | New | Umbrella entry referencing every first-party package for the Linux → Windows `--emit ir` CI check |
 | `vendor/psychoscript/` | `psychoscript` | [psychoscript](https://github.com/anomalyco/psychoscript), `dev` branch | Unmodified. `update.sh` keeps it at the latest commit |
+
+The packages for Office are listed in [docs/blood-office.md](../docs/blood-office.md), with who does what. They get a row here when they are done.
 
 To add one, create a folder with a `package.blood`, list it in `workspace.blood` (which `./packages.sh` and CI pick up automatically), import a reachable entry point in `windows_check/` so Windows cross-compilation checks it, and add a row here. Set `caps` to the least the package needs. Pure code gets `caps: []`, which stops it from touching files, the network or the clock.
 

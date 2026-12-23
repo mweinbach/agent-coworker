@@ -1,0 +1,33 @@
+/// `office_fixtures`: reads the files that Rust wrote for the tests of the Office packages, and shows how a result differs.
+///
+/// The files are in `crates/cowork-office/tests/fixtures/`, and those that Rust writes in `interop/<area>/` there. Run
+/// tests from `blood/`.
+namespace office_fixtures
+
+const FOLDER: str = "../crates/cowork-office/tests/fixtures/"
+
+/// A file by its path in the folder of the fixtures, such as `workbook.xls` or `interop/raster/lines.json`.
+pub fn bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("$FOLDER$path")? }
+
+pub fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text("$FOLDER$path")? }
+
+pub fn json(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.Value.parse(text(path)?)?
+}
+
+/// Empty if both texts are the same, or else where they first differ, with some of what comes before.
+pub fn difference(made: str, wanted: str) -> str {
+    if made == wanted { return "" }
+    let at: u64 = 0
+    while at < made.len() && at < wanted.len() && made.byte(at) == wanted.byte(at) { at += 1 }
+    let line: u64 = 1
+    for i in 0..at { if made.byte(i) == '\n' { line += 1 } }
+    "They differ in line $line, at byte $at.\nmade:   ${around(made, at)}\nwanted: ${around(wanted, at)}"
+}
+
+fn around(text: str, at: u64) -> str {
+    let from = text.floor_char_boundary(if at > 60 { at - 60 } else { 0 })
+    let to = text.floor_char_boundary(std.num.min(at + 100, text.len()))
+    let part: str = text[from..to].clone()
+    part.replace("\n", "\\n").clone()
+}

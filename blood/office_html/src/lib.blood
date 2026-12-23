@@ -1,0 +1,5 @@
+/// `office_html`: text with formatting as HTML, for the clipboard.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace office_html

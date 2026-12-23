@@ -1,0 +1,5 @@
+/// `sheet_formulas`: reads, calculates and rewrites formulas.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_formulas

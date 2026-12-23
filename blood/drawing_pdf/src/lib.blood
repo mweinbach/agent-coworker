@@ -1,0 +1,5 @@
+/// `drawing_pdf`: writes pages as a PDF.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace drawing_pdf

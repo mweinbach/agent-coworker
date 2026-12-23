@@ -1,0 +1,16 @@
+/// `office_files`: the containers of Office files. ZIP with limits, parts and their relations, an XML tree that keeps what it doesn't know, and compound files.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "office_files"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "xml" }
+        Dep { name: "zip" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

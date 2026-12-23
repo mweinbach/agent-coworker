@@ -1,0 +1,15 @@
+/// `office_html`: text with formatting as HTML, for the clipboard.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "office_html"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

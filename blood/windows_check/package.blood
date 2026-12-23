@@ -7,6 +7,18 @@ Package {
     entry: "windows_check.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
+        Dep { name: "office_files" }
+        Dep { name: "code_pages" }
+        Dep { name: "office_html" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "system_fonts", caps: [.Fs] }
+        Dep { name: "drawing_shaping" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "drawing_pdf" }
+        Dep { name: "sheet_model" }
+        Dep { name: "sheet_formulas" }
+        Dep { name: "vba" }
+        Dep { name: "drawing" }
         Dep { name: "wire" }
         Dep { name: "protocol" }
         Dep { name: "protocol_schema", caps: [.Env, .Fs, .Stdio] }

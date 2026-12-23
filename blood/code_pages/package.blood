@@ -1,0 +1,13 @@
+/// `code_pages`: text in the encodings that came before UTF-8.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "code_pages"
+    src: "src"
+    caps: []
+    deps: []
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

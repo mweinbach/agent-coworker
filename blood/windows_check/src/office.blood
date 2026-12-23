@@ -1,0 +1,15 @@
+namespace windows_check
+
+priv fn check_office() {
+    check_office_files()
+    check_code_pages()
+    check_office_html()
+    check_drawing_fonts()
+    check_system_fonts()
+    check_drawing_shaping()
+    check_drawing_raster()
+    check_drawing_pdf()
+    check_sheet_model()
+    check_sheet_formulas()
+    check_vba()
+}

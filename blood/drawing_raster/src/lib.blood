@@ -1,0 +1,5 @@
+/// `drawing_raster`: draws pages as pixels, and reads pictures.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace drawing_raster

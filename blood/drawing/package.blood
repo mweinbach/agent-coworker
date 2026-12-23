@@ -1,0 +1,12 @@
+/// `drawing`: pages as lists of drawing steps, which every Office format lays out and every output draws. Ported from
+/// `crates/cowork-office/src/render/mod.rs`.
+Package {
+    name: "drawing"
+    src: "src"
+    caps: []
+    deps: []
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

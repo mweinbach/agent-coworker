@@ -1,0 +1,15 @@
+/// `drawing_pdf`: writes pages as a PDF.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "drawing_pdf"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

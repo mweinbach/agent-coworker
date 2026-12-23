@@ -269,7 +269,7 @@ Done when recorded streams from every provider produce the same events in both v
 
 The sandbox is what stops a model's shell command from writing where it shouldn't, so it gets its own security review. On Windows we use Microsoft's `mxc-sdk`, which is a Rust crate. When Windows comes up, keep that part as a small Rust program that Blood starts, unless Microsoft ships a C library.
 
-`cowork-office` reads, edits, draws and writes Word, Excel and PowerPoint files. It's the biggest crate we have, and more than half of it (146,000 lines) is spreadsheets. `cowork-tools`, `cowork-harness`, `cowork-server` and the desktop's editors all use it. Port it format by format, each with the same sample files in both versions, and start with what the tools need. The formats are the user's own documents, so what we don't understand in a file has to survive an edit.
+`cowork-office` reads, edits, draws and writes Word, Excel and PowerPoint files. It's the biggest crate we have, and more than half of it (146,000 lines) is spreadsheets. `cowork-tools`, `cowork-harness`, `cowork-server` and the desktop's editors all use it. Port it format by format, each with the same sample files in both versions, and start with what the tools need. The formats are the user's own documents, so what we don't understand in a file has to survive an edit. The packages, the rules and the order are in [blood-office.md](blood-office.md).
 
 The sandbox is ported, in `blood/sandbox_core` and `blood/sandbox`:
 

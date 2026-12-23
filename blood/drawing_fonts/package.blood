@@ -1,0 +1,15 @@
+/// `drawing_fonts`: finds a face for a family, and reads fonts.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "drawing_fonts"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

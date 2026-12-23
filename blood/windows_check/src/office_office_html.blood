@@ -1,0 +1,4 @@
+namespace windows_check
+
+/// The biggest entry points of `office_html`, so that they are compiled.
+fn check_office_html() {}

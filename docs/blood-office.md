@@ -1,0 +1,91 @@
+# Porting Office to Blood
+
+How step 7b of [blood-port.md](blood-port.md) is split. `crates/cowork-office` is 259,000 lines, so many people or agents work on it at once. Each owns whole packages, and nobody changes another's.
+
+## Packages
+
+Everything here is pure code (`caps: []`), except `system_fonts`. A package may depend on those above it, never on those below.
+
+| Package | Ported from `crates/cowork-office/src/` | Wave |
+| --- | --- | --- |
+| `drawing` | `render/mod.rs`. Pages, steps, paths, pictures. The contract between layouts and outputs | Done |
+| `office_files` | `zip_guard.rs`, the three `xml.rs` and three `package.rs` of `docs/`, `sheets/` and `slides/`, `sheets/packed.rs`, `progress.rs`, and what the `cfb` crate does (compound files, read and written) | 1 |
+| `code_pages` | What `encoding_rs` does, `codepage.rs` in `docs/`, `from_windows`/`to_windows` in `sheets/package.rs` | 1 |
+| `office_html` | `html.rs`, `html/` | 1 |
+| `drawing_fonts` | `render/fonts.rs`, and what `skrifa` and `fontdb` do | 1 |
+| `system_fonts` | The font folders of each system | 1 |
+| `drawing_shaping` | What `harfrust`, `unicode-bidi`, `unicode-linebreak` and `unicode-segmentation` do | 1 |
+| `drawing_raster` | `render/raster.rs`, `image.rs`, `pattern.rs`, `symbols.rs`, `bounds.rs`, and what `tiny-skia` does | 1 |
+| `drawing_pdf` | `render/pdf.rs`, and what `krilla` does | 1 |
+| `sheet_model` | `sheets/`: `model.rs`, `numfmt.rs`, `input.rs`, `measure.rs`, and the types that `model.rs` uses from `pivot`, `slicers`, `charts`, `filter`, `protection` and `properties` | 1 |
+| `sheet_formulas` | `sheets/formula/` | 1 |
+| `vba` | `sheets/vba/`: the language itself (lexer, parser, values, statements, functions, limits), without anything of Excel or forms | 1 |
+| `drawing_text` | `render/text.rs`, and glyphs in `drawing_raster` and `drawing_pdf` | 2 |
+| `drawing_pictures` | `render/metafile.rs`, `pict.rs`, `svg.rs`, and what `resvg` does | 2 |
+| `vba_projects` | `vba.rs`, `vba/`, and `code`, `project`, `designer`, `buttons`, `record_bytes`, `guard` in `sheets/vba/` | 2 |
+| `sheet_files` | The rest of `sheets/*.rs`: reading and writing `.xlsx`, styles, CSV, notes, filters, looks, charts, slicers | 2 |
+| `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `read`, `reading`, `create`, `markdown`, `plain`, `convert`, `macros` | 2 |
+| `slide_files` | `slides/`: `deck`, `theme`, `themes`, `text`, `geometry`, `table`, `words`, `letters`, `number`, `read`, `create`, `check`, `macros` | 2 |
+| `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `spreadsheet.rs`, `spreadsheet_staging.rs`, `office_edit.rs` | 2 |
+| `sheet_edit`, `sheet_pivots`, `sheet_layout`, `sheet_older` | The folders of the same name in `sheets/` | 3 |
+| `doc_edit`, `doc_layout`, `doc_older`, `doc_rtf`, `doc_odt` | The folders `edit` and `session`, `layout`, `doc`, `rtf`, `odt` in `docs/` | 3 |
+| `slide_edit`, `slide_layout`, `slide_motion`, `slide_older` | `slides/edit`, `slides/draw` and `chart`, `slides/motion` and `morph`, `slides/ppt` | 3 |
+| `sheet_macros` | `sheets/vba/excel`, `forms`, `book`, `run`, `session` | 4 |
+
+## Rules
+
+The rules of [blood-port.md](blood-port.md) apply. These matter most here:
+
+- **What we don't understand in a file survives an edit.** An element, attribute, part or record that nothing changed is written back byte for byte.
+- **Rust is the reference for behavior, not for the code.** Read the Rust and its tests, and then write what Blood wants. If Rust has a bug, or a better way is clear, do it right in Blood, add a test, and list it in the package's `lib.blood` under "Different from Rust on purpose". Don't fix Rust.
+- **Port all of it.** Nothing is left out quietly, stubbed, or "simplified for now". If something can't be done yet because another package isn't there, say so in the report. Unfinished work that is named is fine. Unfinished work that isn't named is the worst outcome.
+- **Files come from strangers.** No input may crash, loop, or use memory without a limit. Blood traps on overflow, on an index past the end and on a cut inside a character, and a trap ends the server. So check every number from a file before you add, multiply, index or allocate with it. Limit depth, counts and sizes as Rust does. Test with cut, damaged and hostile input: cut a valid file at every length, and change bytes of it.
+- **A map with keys from a file is a `std.BTreeMap`** (or `BTreeSet`), as colliding keys make a `Map` slow. A `Map` is fine for keys of our own.
+- **Speed matters.** A workbook can have a million rows. Don't copy big values (`.clone()`), don't search a list inside a loop over the same list, and build output in one `std.bytes.Bytes`.
+- **Errors are for the user**, in the plain words that Rust uses. A package has one error, `struct Error { message: str }` with `Show` and `Eq`, unless a caller has to tell cases apart.
+- **No globals, no effects.** What Rust keeps in a `static` or reads from the system comes in as a parameter, or as a `service` with a layer.
+- **Text is measured in characters where the format says so.** Office counts UTF-16 units. Blood's `str` is UTF-8 bytes.
+
+## Contracts
+
+- `drawing` holds what a page is made of. Read it first. A layout adds pictures to one `drawing.Pictures`, and steps name them by `PictureId`. Faces are `FaceId`s of one `FontBook`.
+- `drawing_fonts` gives, for a `FaceId`: the family, `x_scale`, whether bold and italic are faked, line metrics, `glyph_of(char)`, the advance, the outline as a `drawing.Path` in font units with y up, the picture of a glyph (emoji), and the raw tables. It loads a font file through a service, `FontFiles`, so that it stays pure. The bundled Noto Sans is always there.
+- `drawing_shaping` works on the raw tables of one face (`GSUB`, `GPOS`, `GDEF`, `kern`, ...) and its glyph lookup and advances, so it doesn't depend on `drawing_fonts`.
+- `drawing_raster` and `drawing_pdf` take glyphs as outlines or as the bytes of a font file with the glyphs used. `drawing_text` joins them with `drawing_fonts` in wave 2.
+- `office_files` has one XML tree for all three formats, with nodes in one list and named by a number, as in the `xml.rs` for Word files. Blood can't hold a borrow into a tree while it changes it.
+- `sheet_model` holds every type that describes a workbook. It doesn't read files.
+- `vba` runs a macro on objects that it knows nothing about, through a trait that `sheet_macros` implements.
+
+## Set up a worktree
+
+A worktree has none of the files that Git ignores. Copy them from the main checkout. Don't run `blood/update.sh`, as it changes the compiler for everyone.
+
+```sh
+main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
+for d in blood/pkg blood/vendor blood/.blood blood/config_core/src/bundled.blood; do [ -e "$d" ] || cp -Rc "$main/$d" "$d"; done
+```
+
+`cp -c` makes copies that take no room on APFS. Never share `target/` or `.blood/` with another checkout.
+
+## Compare with Rust
+
+Both versions must give the same for the same file. Rust writes what it gives, and a Blood test compares.
+
+- The Rust side is in `crates/cowork-office/src/blood_interop/<area>.rs`, one file for each area, already declared. It's inside the crate, so it can use private functions. Each test makes the expected output, and compares it with the file in the repository, or writes that file if `COWORK_WRITE_INTEROP_FIXTURE=1` is set:
+
+  ```sh
+  COWORK_WRITE_INTEROP_FIXTURE=1 cargo test -p cowork-office blood_interop::<area>
+  ```
+
+- The files are in `crates/cowork-office/tests/fixtures/interop/<area>/`. Keep an area under 1 MB. Only use content that was made for the test: no fonts, documents or pictures of others.
+- The Blood side is `<package>/src/interop_tests.blood`, with the helpers of `blood/office_fixtures`. `drawing` has a small example of both sides.
+- Port the Rust unit tests too. They say what matters.
+
+## While you work
+
+- Touch only your packages, your file in `blood_interop/`, your fixtures, and your `blood/windows_check/src/office_<package>.blood`. Call the biggest entry points of your package there, so that the Windows build compiles them.
+- `workspace.blood`, `README.md`, `update.sh`, `windows_check/package.blood` and this file are changed by whoever merges. Say in your report what they need.
+- If a package of someone else lacks something, write what you need in your own package and say so in the report.
+- Blood takes no comments of the form `/* */`, has no `and`/`or` (`&&`, `||`), no range patterns in `match`, and no closures in variables. `$` in a string starts an expression (`$$` for the sign itself). `self`, `region` and `linear` are keywords. An element of a `for` is borrowed, so `.clone()` it to keep it. Private names share one namespace in a package, tests included. Non-linear types have `.clone()` without a `derive`. A default of a field must be a constant or a call that needs nothing. A `const` list can't be returned as a view. `std.f64` has the math functions. Look at `blood guide language`, `blood guide list`, and the `std` sources when something is unclear.
+- Run one `blood` command at a time in a checkout.
+- Before you finish: `blood check --all-errors`, `blood lint <your packages>`, `blood test <your packages>`, `blood build windows_check.main --emit ir --target x86_64-pc-windows-msvc -o <temporary file>`, and the same with `x86_64-unknown-linux-gnu`. For Rust: your interop tests, `cargo clippy -p cowork-office --all-targets -- -D warnings`, and `cargo fmt --all --check`.

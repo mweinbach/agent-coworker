@@ -1,0 +1,5 @@
+/// `vba`: runs Visual Basic for Applications, without knowing Excel.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace vba

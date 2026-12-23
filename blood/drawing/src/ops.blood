@@ -1,0 +1,218 @@
+namespace drawing
+
+/// A picture of a layout, by its place in [[Pictures]].
+@derive(Copy, Eq, Hash, Show)
+pub struct PictureId { pub at: u64 }
+
+/// A face of the `FontBook` that a layout used, with what makes it stand in for the family that was asked for.
+@derive(Copy, Eq, Hash, Show)
+pub struct FaceId { pub at: u64 }
+
+/// Pixels from left to right and top to bottom: red, green, blue and alpha, not premultiplied.
+@derive(Eq)
+pub struct Picture { pub width: u64, pub height: u64, pub rgba: Vec<u8> }
+
+/// What a picture was made of, for outputs that can store the original instead of the pixels.
+@derive(Copy, Eq, Show)
+pub enum PictureSource { Pixels, Jpeg }
+
+@derive(Eq)
+pub struct StoredPicture {
+    pub picture: Picture
+    pub source: PictureSource = .Pixels
+    /// The bytes of the file when `source` isn't `Pixels`, and nothing about the picture was changed since.
+    pub original: Vec<u8> = []
+}
+
+/// The pictures of a layout. A picture that is used twice is added once.
+///
+/// The keys come from files. A sorted map stays fast whatever they are, and a `Map` doesn't.
+pub struct Pictures { all: Vec<StoredPicture>, by_key: std.BTreeMap<str, PictureId> }
+
+pub fn Pictures.new() -> Pictures { Pictures { all: [], by_key: std.BTreeMap.new<str, PictureId>() } }
+
+pub fn Pictures.add(mut p: Pictures, move picture: StoredPicture) -> PictureId {
+    let id = PictureId { at: p.all.len() }
+    p.all.push(move picture)
+    id
+}
+
+/// The picture that was added with this key, such as the name of its part in the file and how it was recolored.
+pub fn Pictures.known(p: Pictures, key: str) -> Option<PictureId> { p.by_key.get_cloned(key) }
+
+/// Adds a picture that [[Pictures.known]] finds from now on.
+pub fn Pictures.keep(mut p: Pictures, key: str, move picture: StoredPicture) -> PictureId {
+    let id = p.add(move picture)
+    p.by_key.insert(key.clone(), id)
+    id
+}
+
+pub fn Pictures.get_view(p: Pictures, id: PictureId) -> Option<view StoredPicture> { p.all.get_view(id.at) }
+
+pub fn Pictures.len(p: Pictures) -> u64 { p.all.len() }
+
+@derive(Copy, Eq, Show)
+pub struct GradientStop {
+    /// From 0 to 1.
+    pub offset: f64
+    pub color: Color
+}
+
+@derive(Eq, Show)
+pub enum Fill {
+    Solid(Color)
+    /// The ends are in the same space as the path.
+    Linear { from: Point, to: Point, stops: Vec<GradientStop> }
+    Radial { center: Point, radius: f64, stops: Vec<GradientStop> }
+    /// A repeated picture. `tile` is one copy of it, and the others line up with that. `smooth` blends pixels when it is
+    /// scaled; turn it off for patterns.
+    Tile { picture: PictureId, tile: Rect, smooth: bool }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineCap { Butt, Round, Square }
+
+@derive(Copy, Eq, Show)
+pub enum LineJoin { Miter, Round, Bevel }
+
+@derive(Eq, Show)
+pub struct Stroke {
+    pub color: Color
+    pub width: f64
+    /// Lengths of on and off in points. Empty for a solid line.
+    pub dash: Vec<f64> = []
+    pub cap: LineCap = .Butt
+    pub join: LineJoin = .Miter
+}
+
+@derive(Copy, Eq, Show)
+pub struct Glyph {
+    pub id: u32
+    /// From the start of the run.
+    pub x: f64
+    pub y: f64
+    pub advance: f64
+    /// Where the characters that it draws start in the text of the run, in bytes.
+    pub text: u64
+}
+
+/// Glyphs with the same face, size and color. `x` and `y` place the start of the baseline.
+@derive(Eq, Show)
+pub struct GlyphRun {
+    pub face: FaceId
+    pub size: f64
+    pub color: Color
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub glyphs: Vec<Glyph>
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct PathOp { pub path: Path, pub fill: Option<Fill> = .None, pub even_odd: bool = false, pub stroke: Option<Stroke> = .None }
+
+@derive(Eq, Show)
+pub struct PictureOp {
+    pub picture: PictureId
+    pub rect: Rect
+    /// The part of the picture to show, as fractions of its size.
+    pub crop: Option<Rect> = .None
+    pub opacity: f64 = 1.0
+}
+
+@derive(Eq, Show)
+pub struct GroupOp { pub transform: Transform = Transform {}, pub clip: Option<Path> = .None, pub opacity: f64 = 1.0, pub ops: Vec<Op> }
+
+/// The outline of `ops` in one color, blurred. Put it before the steps that it belongs to, which it doesn't draw. With no
+/// offset it makes a glow. `blur` is the points over which the edge fades.
+@derive(Eq, Show)
+pub struct ShadowOp { pub ops: Vec<Op>, pub color: Color, pub offset: Point = Point {}, pub blur: f64 = 0.0 }
+
+/// An area to click, with a web address, or `#` and the name of a [[Page]]. Draws nothing.
+@derive(Eq, Show)
+pub struct LinkOp { pub rect: Rect, pub url: str }
+
+/// One step. Later steps paint over earlier ones.
+@derive(Eq, Show)
+pub enum Op {
+    Path(PathOp)
+    Glyphs(GlyphRun)
+    Picture(PictureOp)
+    Group(GroupOp)
+    Shadow(ShadowOp)
+    Link(LinkOp)
+}
+
+pub fn Op.fill_rect(rect: Rect, color: Color) -> Option<Op> {
+    let .Some(path) = rect.to_path() else { return .None }
+    .Some(.Path(PathOp { path, fill: .Some(.Solid(color)) }))
+}
+
+pub fn Op.line(from: Point, to: Point, stroke: Stroke) -> Op {
+    let path = Path {}
+    path.move_to(from.x, from.y)
+    path.line_to(to.x, to.y)
+    .Path(PathOp { path, stroke: .Some(stroke.clone()) })
+}
+
+/// One finished page, slide or picture of a sheet. Sizes are in points.
+@derive(Eq, Show)
+pub struct Page {
+    pub width: f64
+    pub height: f64
+    pub background: Color = WHITE
+    pub ops: Vec<Op> = []
+    /// A link to `#name` goes to the page with this name.
+    pub name: Option<str> = .None
+}
+
+/// The text on the page in the order of drawing, for tests and search.
+pub fn Page.text(p: Page) -> str {
+    let out = ""
+    collect_text(p.ops, mut out)
+    out
+}
+
+fn collect_text(ops: [Op], mut out: str) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                let last: u8 = if out.is_empty() { ' ' } else { out.byte(out.len() - 1) }
+                if last != ' ' && last != '\t' && last != '\n' { out.push(" ") }
+                out.push(run.text)
+            }
+            .Group(g) => collect_text(g.ops, mut out)
+            _ => {}
+        }
+    }
+}
+
+/// Which pages to lay out, counted from zero.
+@derive(Copy, Eq, Show)
+pub struct PageSelection { pub first: u64 = 0, pub count: u64 = std.u64.MAX }
+
+pub fn PageSelection.all() -> PageSelection { PageSelection {} }
+
+pub fn PageSelection.one(index: u64) -> PageSelection { PageSelection { first: index, count: 1 } }
+
+pub fn PageSelection.contains(s: PageSelection, index: u64) -> bool { index >= s.first && index - s.first < s.count }
+
+/// A page and its place in the file.
+@derive(Eq, Show)
+pub struct LaidOutPage {
+    pub index: u64
+    /// For people and models, such as `Slide 3` or `Budget, page 2`.
+    pub label: str
+    pub page: Page
+}
+
+/// What the layout of a format gives.
+pub struct LaidOut {
+    pub pages: Vec<LaidOutPage> = []
+    pub pictures: Pictures
+    /// Pages in the whole file, with those that weren't selected.
+    pub total: u64 = 0
+    /// What the drawing leaves out or replaces, in plain words.
+    pub notes: Vec<str> = []
+}

@@ -1,0 +1,62 @@
+[
+  {
+    "halfAlpha": 128,
+    "raw": "#1a2B3c",
+    "read": [
+      26,
+      43,
+      60,
+      255
+    ]
+  },
+  {
+    "halfAlpha": 128,
+    "raw": "801A2B3C",
+    "read": [
+      26,
+      43,
+      60,
+      128
+    ]
+  },
+  {
+    "halfAlpha": 128,
+    "raw": " ffffff ",
+    "read": [
+      255,
+      255,
+      255,
+      255
+    ]
+  },
+  {
+    "halfAlpha": null,
+    "raw": "",
+    "read": null
+  },
+  {
+    "halfAlpha": null,
+    "raw": "#",
+    "read": null
+  },
+  {
+    "halfAlpha": null,
+    "raw": "12345",
+    "read": null
+  },
+  {
+    "halfAlpha": null,
+    "raw": "1234567",
+    "read": null
+  },
+  {
+    "halfAlpha": null,
+    "raw": "12345g",
+    "read": null
+  },
+  {
+    "halfAlpha": null,
+    "raw": "ü1234",
+    "read": null
+  }
+]

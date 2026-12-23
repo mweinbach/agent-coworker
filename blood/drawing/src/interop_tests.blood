@@ -1,0 +1,15 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/drawing.rs`.
+namespace drawing
+
+test "colors are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("interop/drawing/colors.json")?
+        assert all.len() > 5
+        for i in 0..all.len() {
+            let .Some(c) = all.at_view(i) else { continue }
+            let read = Color.from_hex(c.get("raw")?.as_str() ?? "?")
+            let made = if read is .Some(v) { "[${v.r},${v.g},${v.b},${v.a}]" } else { "null" }
+            assert made == c.get("read")?.encode()
+        }
+    }
+}

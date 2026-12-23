@@ -1,0 +1,53 @@
+namespace drawing
+
+test "colors are read from hex" {
+    assert Color.from_hex(" #1a2B3c ") == .Some(Color.rgb(0x1a, 0x2b, 0x3c))
+    assert Color.from_hex("801A2B3C") == .Some(Color { r: 0x1a, g: 0x2b, b: 0x3c, a: 0x80 })
+    for bad in ["", "#", "12345", "1234567", "12345g", "##12345", "ü1234"] { assert Color.from_hex(bad).is_none() }
+    assert BLACK.with_alpha(0.5).a == 128
+    assert BLACK.with_alpha(7.0).a == 255
+    assert BLACK.with_alpha(0.0 / 0.0).a == 0
+}
+
+test "an empty or endless rectangle has no path" {
+    assert Rect.new(1.0, 2.0, 3.0, 4.0).to_path().is_some()
+    for r in [Rect.new(0.0, 0.0, 0.0, 1.0), Rect.new(0.0, 0.0, 1.0, -1.0), Rect.new(1.0 / 0.0, 0.0, 1.0, 1.0), Rect.new(0.0, 0.0 / 0.0, 1.0, 1.0)] {
+        assert r.to_path().is_none()
+    }
+}
+
+fn is_near(a: Point, b: Point) -> bool { std.f64.abs(a.x - b.x) < 1e-9 && std.f64.abs(a.y - b.y) < 1e-9 }
+
+test "transforms go one after the other, and back" {
+    let t = Transform.scale(2.0, 3.0).then(Transform.translate(10.0, 20.0))
+    assert is_near(t.apply(Point.at(1.0, 1.0)), Point.at(12.0, 23.0))
+    assert is_near(Transform.rotate(90.0).apply(Point.at(1.0, 0.0)), Point.at(0.0, 1.0))
+    let turned = Transform.rotate_at(30.0, Point.at(5.0, 6.0)).then(t)
+    assert is_near(Transform.rotate_at(30.0, Point.at(5.0, 6.0)).apply(Point.at(5.0, 6.0)), Point.at(5.0, 6.0))
+    let .Some(back) = turned.inverse() else { assert false; return }
+    assert is_near(back.apply(turned.apply(Point.at(-3.0, 8.0))), Point.at(-3.0, 8.0))
+    assert Transform.scale(0.0, 1.0).inverse().is_none()
+}
+
+test "the text of a page is read through its groups" {
+    let run = GlyphRun { face: FaceId { at: 0 }, size: 1.0, color: BLACK, x: 0.0, y: 0.0, width: 0.0, glyphs: [], text: "one" }
+    let two = run.clone()
+    two.text = "two"
+    let inner: Vec<Op> = [.Glyphs(two)]
+    let page = Page { width: 1.0, height: 1.0, ops: [.Glyphs(run), .Group(GroupOp { ops: inner })] }
+    assert page.text() == "one two"
+}
+
+test "a picture is kept once" {
+    let pictures = Pictures.new()
+    let id = pictures.keep("media/a.png", StoredPicture { picture: Picture { width: 1, height: 1, rgba: [1, 2, 3, 4] } })
+    assert pictures.known("media/a.png") == .Some(id)
+    assert pictures.known("media/b.png").is_none()
+    assert pictures.len() == 1
+}
+
+test "pages are selected by their place" {
+    assert PageSelection.all().contains(std.u64.MAX - 1)
+    let one = PageSelection.one(2)
+    assert !one.contains(1) && one.contains(2) && !one.contains(3)
+}

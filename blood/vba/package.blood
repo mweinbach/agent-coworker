@@ -1,0 +1,13 @@
+/// `vba`: runs Visual Basic for Applications, without knowing Excel.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "vba"
+    src: "src"
+    caps: []
+    deps: []
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

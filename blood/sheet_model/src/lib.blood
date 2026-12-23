@@ -1,0 +1,5 @@
+/// `sheet_model`: what a workbook is made of, and how its numbers are shown.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace sheet_model

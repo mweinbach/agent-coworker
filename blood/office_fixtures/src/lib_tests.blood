@@ -1,0 +1,7 @@
+namespace office_fixtures
+
+test "a difference is shown where it is" {
+    assert difference("same", "same") == ""
+    assert difference("a\nbc", "a\nbd") == "They differ in line 2, at byte 3.\nmade:   a\\nbc\nwanted: a\\nbd"
+    assert difference("é", "è").starts_with("They differ in line 1, at byte 1.")
+}

@@ -1,0 +1,13 @@
+/// `sheet_model`: what a workbook is made of, and how its numbers are shown.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_model"
+    src: "src"
+    caps: []
+    deps: []
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

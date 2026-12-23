@@ -1,0 +1,5 @@
+/// `system_fonts`: the fonts that are installed on the computer.
+///
+/// Different from Rust on purpose:
+/// - Nothing yet.
+namespace system_fonts

@@ -3,6 +3,8 @@
 //! Nothing here starts another program. Archives are opened through [`zip_guard`], which bounds
 //! entry counts and sizes, and [`render`] lays out and draws pages without an Office install.
 
+#[cfg(test)]
+mod blood_interop;
 pub mod docs;
 pub mod docx;
 pub mod html;

@@ -1,0 +1,15 @@
+/// `sheet_formulas`: reads, calculates and rewrites formulas.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "sheet_formulas"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "sheet_model" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

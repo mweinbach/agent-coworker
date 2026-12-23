@@ -1,0 +1,169 @@
+/// `drawing`: a page as a list of steps in points (1/72 inch, y down).
+///
+/// A layout turns a file into [[Page]]s that hold [[Op]]s. `drawing_raster` makes pixels of them and `drawing_pdf` a PDF.
+/// Knowledge of a file format stays out of the outputs, and pixels stay out of the layouts.
+///
+/// Different from Rust on purpose:
+/// - Pictures are in one [[Pictures]] for a whole layout, and a step names its picture with a [[PictureId]]. Rust shares them
+///   with `Arc`. So a picture that is on every slide is stored once, also in a PDF.
+/// - A glyph run names its face with a [[FaceId]] of the `FontBook` that it was laid out with.
+/// - Numbers are `f64`.
+namespace drawing
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 = 255 }
+
+pub const BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 255 } }
+
+/// Reads `RRGGBB` or `AARRGGBB`, with or without `#`.
+pub fn Color.from_hex(raw: str) -> Option<Color> {
+    let hex = raw.trim()
+    let start: u64 = if hex.starts_with("#") { 1 } else { 0 }
+    let digits = hex.len() - start
+    if digits != 6 && digits != 8 { return .None }
+    let value: u32 = 0
+    for i in start..hex.len() {
+        let .Some(digit) = hex_digit(hex.byte(i)) else { return .None }
+        value = value * 16 + digit
+    }
+    let a: u32 = if digits == 8 { value >> 24 } else { 255 }
+    .Some(Color { r: low_byte(value >> 16), g: low_byte(value >> 8), b: low_byte(value), a: low_byte(a) })
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+fn low_byte(value: u32) -> u8 { (value & 0xff).to_u8() }
+
+/// `alpha` is from 0 to 1.
+pub fn Color.with_alpha(c: Color, alpha: f64) -> Color {
+    let part = if alpha > 0.0 { std.num.min(alpha, 1.0) } else { 0.0 }
+    Color { r: c.r, g: c.g, b: c.b, a: (part * 255.0 + 0.5).to_u8() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64 = 0.0, pub y: f64 = 0.0 }
+
+pub fn Point.at(x: f64, y: f64) -> Point { Point { x, y } }
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+pub fn Rect.new(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+
+/// The rectangle as a path, or nothing when it is empty or not finite.
+pub fn Rect.to_path(r: Rect) -> Option<Path> {
+    let (right, bottom) = (r.x + r.w, r.y + r.h)
+    if !(r.w > 0.0 && r.h > 0.0 && is_finite(r.x) && is_finite(r.y) && is_finite(right) && is_finite(bottom)) {
+        return .None
+    }
+    let p = Path {}
+    p.move_to(r.x, r.y)
+    p.line_to(right, r.y)
+    p.line_to(right, bottom)
+    p.line_to(r.x, bottom)
+    p.close()
+    .Some(p)
+}
+
+pub fn is_finite(x: f64) -> bool { x - x == 0.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Segment {
+    Move(Point)
+    Line(Point)
+    /// The control point, and the end.
+    Quad(Point, Point)
+    /// The two control points, and the end.
+    Cubic(Point, Point, Point)
+    Close
+}
+
+@derive(Eq, Show)
+pub struct Path { pub segments: Vec<Segment> = [] }
+
+pub fn Path.move_to(mut p: Path, x: f64, y: f64) { p.segments.push(.Move(Point.at(x, y))) }
+
+pub fn Path.line_to(mut p: Path, x: f64, y: f64) { p.segments.push(.Line(Point.at(x, y))) }
+
+pub fn Path.quad_to(mut p: Path, control: Point, end: Point) { p.segments.push(.Quad(control, end)) }
+
+pub fn Path.cubic_to(mut p: Path, first: Point, second: Point, end: Point) { p.segments.push(.Cubic(first, second, end)) }
+
+pub fn Path.close(mut p: Path) { p.segments.push(.Close) }
+
+pub fn Path.is_empty(p: Path) -> bool { p.segments.is_empty() }
+
+/// The path with every point moved by `t`.
+pub fn Path.transformed(p: Path, t: Transform) -> Path {
+    let out: Vec<Segment> = Vec.with_capacity(p.segments.len())
+    for s in p.segments {
+        out.push(match s {
+            .Move(a) => .Move(t.apply(a))
+            .Line(a) => .Line(t.apply(a))
+            .Quad(a, b) => .Quad(t.apply(a), t.apply(b))
+            .Cubic(a, b, c) => .Cubic(t.apply(a), t.apply(b), t.apply(c))
+            .Close => .Close
+        })
+    }
+    Path { segments: out }
+}
+
+/// `x' = sx*x + kx*y + tx` and `y' = ky*x + sy*y + ty`.
+@derive(Copy, Eq, Show)
+pub struct Transform {
+    pub sx: f64 = 1.0
+    pub ky: f64 = 0.0
+    pub kx: f64 = 0.0
+    pub sy: f64 = 1.0
+    pub tx: f64 = 0.0
+    pub ty: f64 = 0.0
+}
+
+pub fn Transform.identity() -> Transform { Transform {} }
+
+pub fn Transform.translate(x: f64, y: f64) -> Transform { Transform { tx: x, ty: y } }
+
+pub fn Transform.scale(x: f64, y: f64) -> Transform { Transform { sx: x, sy: y } }
+
+/// Clockwise, as y goes down.
+pub fn Transform.rotate(degrees: f64) -> Transform {
+    let angle = degrees * std.f64.PI / 180.0
+    let (s, c) = (std.f64.sin(angle), std.f64.cos(angle))
+    Transform { sx: c, ky: s, kx: 0.0 - s, sy: c }
+}
+
+pub fn Transform.rotate_at(degrees: f64, center: Point) -> Transform {
+    Transform.translate(0.0 - center.x, 0.0 - center.y).then(Transform.rotate(degrees)).then(Transform.translate(center.x, center.y))
+}
+
+/// Does `t` first, and then `next`.
+pub fn Transform.then(t: Transform, next: Transform) -> Transform {
+    Transform {
+        sx: next.sx * t.sx + next.kx * t.ky,
+        ky: next.ky * t.sx + next.sy * t.ky,
+        kx: next.sx * t.kx + next.kx * t.sy,
+        sy: next.ky * t.kx + next.sy * t.sy,
+        tx: next.sx * t.tx + next.kx * t.ty + next.tx,
+        ty: next.ky * t.tx + next.sy * t.ty + next.ty,
+    }
+}
+
+pub fn Transform.apply(t: Transform, p: Point) -> Point {
+    Point { x: t.sx * p.x + t.kx * p.y + t.tx, y: t.ky * p.x + t.sy * p.y + t.ty }
+}
+
+/// Nothing when it flattens everything to a line or a point.
+pub fn Transform.inverse(t: Transform) -> Option<Transform> {
+    let det = t.sx * t.sy - t.kx * t.ky
+    if det == 0.0 || !is_finite(det) || !is_finite(1.0 / det) { return .None }
+    let (sx, ky, kx, sy) = (t.sy / det, 0.0 - t.ky / det, 0.0 - t.kx / det, t.sx / det)
+    .Some(Transform { sx, ky, kx, sy, tx: 0.0 - (sx * t.tx + kx * t.ty), ty: 0.0 - (ky * t.tx + sy * t.ty) })
+}

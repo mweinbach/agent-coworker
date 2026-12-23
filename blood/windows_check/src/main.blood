@@ -10,6 +10,7 @@ pub fn main() -> u8 {
             let _ = protocol.WEBSOCKET_PROTOCOL_VERSION
             let _ = protocol_schema.run_cli(args.view_of())
             check_js()
+            check_office()
             check_code_mode()
             check_visualization()
             check_aws()

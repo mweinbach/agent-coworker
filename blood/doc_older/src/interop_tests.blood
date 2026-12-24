@@ -60,6 +60,7 @@ fn build(bytes: [u8]) -> Built fails { office_files.Error } {
 
 fn build_as(bytes: [u8], scope: Scope) -> Built fails { office_files.Error } {
     let made = read_as(bytes, scope) catch { doc_files.Error { message } => fail office_files.Error { message } }
+    made.parts.leaves_marks = scope == .LikeRust
     let whole = made.parts.build() catch { doc_files.Error { message } => fail office_files.Error { message } }
     let archive = office_files.Archive.open(whole.clone(), .Document)?
     let out = Built { bytes: whole, notes: made.notes }

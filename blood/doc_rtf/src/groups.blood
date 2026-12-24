@@ -220,6 +220,20 @@ fn Reader.place_comment(mut r: Reader, name: str) {
     r.stories[top].comment = id
 }
 
+/// Links to bookmarks whose names are too long for Word need the names that these get.
+fn with_short_names(code: str) -> str {
+    if code.len() <= 40 { return code.clone() }
+    let parts = code.split("\"")
+    for i in 0..parts.len() {
+        // What stands in quotes.
+        if i % 2 == 0 { continue }
+        let is_place = std.text.trim(parts[i - 1]).ends_with(r"\l")
+        let is_reference = i == 1 && (parts[0].trim().ends_with("REF"))
+        if is_place || is_reference { parts[i] = doc_files.wml.bookmark_name(parts[i]) }
+    }
+    std.text.join(parts, "\"")
+}
+
 /// Knows what kind of field it is, now that its code is read.
 fn Reader.end_code(mut r: Reader, code: str) {
     let at = r.made_look()
@@ -260,7 +274,7 @@ fn Reader.end_code(mut r: Reader, code: str) {
     if name.is_empty() || doc_files.wml.is_plain_field(name) { return }
     r.stories[top].fields[count - 1].is_kept = true
     r.stories[top].story.begin_field(r.texts[at].made)
-    r.stories[top].story.text(code, r.texts[at].made)
+    r.stories[top].story.text(with_short_names(code), r.texts[at].made)
 }
 
 fn Reader.begin_result(mut r: Reader) {

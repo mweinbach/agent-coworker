@@ -35,6 +35,9 @@
 ///   deeper than 64 are left out, and [[MAX_BODY]] is for every part. [[wml.StyleIds]] takes the same time for each name.
 /// - It writes no values that Word doesn't open a file with: sizes and spaces of frames below zero, days that the month
 ///   doesn't have, more than 63 cells in a row (the last one gets the text of the others), or two styles `TableNormal`.
+/// - Notes in notes, headers and comments become text in brackets, and comments in headers or in other comments stand at the start of
+///   the document: Word doesn't take them there. Each comment has one mark, bookmarks have both ends, and names of fonts, bookmarks
+///   and styles are no longer than Word takes them.
 /// - Text in a cell that is joined with the one to its left is put at the end of that one. Rust loses it.
 /// - Restrictions of the author are read, and [[wml.Parts.protection]] writes them. Rust doesn't know them.
 /// - A style with `w:default="false"` or `"off"` isn't the default one.

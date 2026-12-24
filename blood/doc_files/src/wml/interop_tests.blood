@@ -575,6 +575,7 @@ fn written(i: u64, mut file: Vec<u8>) -> str fails { office_files.Error, doc_fil
     under.mirror = .None
     out.push(para.beyond(under).xml())
     let parts = m.parts()
+    parts.leaves_marks = true
     file = parts.build()?
     out.push("\n")
     out.push(parts_text(file)?)

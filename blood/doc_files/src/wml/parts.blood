@@ -149,6 +149,8 @@ pub struct Parts {
     pub macros: Option<Macros> = .None
     /// What others may change.
     pub protection: doc_files.Protection = doc_files.Protection {}
+    /// Leaves notes in notes and comments in headers as they are, which Word doesn't take. Only to compare with what Rust writes.
+    pub leaves_marks: bool = false
 }
 
 /// The parts so far, with their types and relations.
@@ -215,12 +217,14 @@ fn Media.write_relations(m: Media, file: str, used: std.BTreeSet<u64>, mut f: Fi
 /// Adds what is in `more`.
 fn join_media(mut all: std.BTreeSet<u64>, more: std.BTreeSet<u64>) { for at in more.to_vec_cloned() { let _ = all.insert(at) } }
 
-fn Files.add_notes(mut f: Files, kind: NoteKind, notes: Vec<Finished>, media: Media) fails { doc_files.Error } {
+/// `inside` has the notes that nothing refers to any more, from [[Parts.tidy]].
+fn Files.add_notes(mut f: Files, kind: NoteKind, notes: Vec<Finished>, inside: std.BTreeSet<(bool, u64)>, media: Media) fails { doc_files.Error } {
     if notes.is_empty() { return }
     let tag = kind.name()
     let used: std.BTreeSet<u64> = std.BTreeSet.new()
     let out = "$HEAD<w:${tag}s $NAMESPACES><w:$tag w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:$tag><w:$tag w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:$tag>"
     for i in 0..notes.len() {
+        if inside.contains((kind == .Endnote, i + 1)) { continue }
         out.push("<w:$tag w:id=\"${i + 1}\">")
         out.push(notes[i].xml)
         out.push("</w:$tag>")
@@ -303,6 +307,7 @@ priv fn with_id_at_end(xml: str, key: str) -> str {
 
 /// The document as a file: a `.docx`, or a `.docm` when it has macros.
 pub fn Parts.build(move p: Parts) -> Vec<u8> fails { doc_files.Error } {
+    let inside: std.BTreeSet<(bool, u64)> = if p.leaves_marks { std.BTreeSet.new() } else { p.tidy() }
     if p.body.xml.len() > doc_files.MAX_BODY - 10000 { fail doc_files.Error { message: "${doc_files.TOO_LONG}" } }
     let f = Files { package: office_files.Package.empty(.Word), types: "", relations: "", idle: [] }
     // Text goes from left to right without a word about it. The readers of Apple take these elements for right to left,
@@ -337,8 +342,8 @@ pub fn Parts.build(move p: Parts) -> Vec<u8> fails { doc_files.Error } {
         f.relate(PartUse { id: "rIdB$i", kind: "$kind", name: "$file" }, kind, move text)?
         p.media.write_relations(file, p.bands[i].text.media, mut f)
     }
-    f.add_notes(.Footnote, p.footnotes, p.media)?
-    f.add_notes(.Endnote, p.endnotes, p.media)?
+    f.add_notes(.Footnote, p.footnotes, inside, p.media)?
+    f.add_notes(.Endnote, p.endnotes, inside, p.media)?
     f.add_comments(p.comments, p.media)?
     f.package.set("word/_rels/document.xml.rels", relation_list("${f.relations}${p.media.relations(p.body.media)}"))
     f.add("docProps/core.xml", "application/vnd.openxmlformats-package.core-properties+xml", p.properties.xml())?

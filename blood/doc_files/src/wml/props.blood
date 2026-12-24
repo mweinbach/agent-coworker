@@ -174,7 +174,10 @@ pub struct Chars {
 /// A value inside what a file takes.
 fn within(value: Option<i64>, low: i64, high: i64) -> Option<i64> { .Some(between(value?, low, high)) }
 
-fn write_font(mut out: str, name: str, font: Option<str>) { if font is .Some(f) { attribute(mut out, name, f) } }
+/// As in the tables of fonts themselves.
+priv const MAX_FONT_NAME: u64 = 31
+
+fn write_font(mut out: str, name: str, font: Option<str>) { if font is .Some(f) { attribute(mut out, name, cut_to(f, MAX_FONT_NAME)) } }
 
 /// What goes in `w:rPr`, in the order that the format asks for.
 pub fn Chars.xml(c: Chars) -> str {

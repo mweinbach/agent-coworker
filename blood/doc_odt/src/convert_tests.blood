@@ -117,6 +117,14 @@ test "notes, comments, bookmarks and changes come along" {
     }
 }
 
+test "of two comments with one name, the first goes on to its end" {
+    let one = "<office:annotation office:name=\"x\"><text:p>1</text:p></office:annotation>"
+    let xml = body_of("", "<text:p>${one}a${one}b<office:annotation-end office:name=\"x\"/>c<office:annotation-end office:name=\"x\"/></text:p>")?
+    let marks = ""
+    for piece in xml.split("<w:comment")[1..] { marks.push("${piece[..piece.find("/>")?]} ") }
+    assert marks == "RangeStart w:id=\"0\" Reference w:id=\"1\" RangeEnd w:id=\"0\" Reference w:id=\"0\" "
+}
+
 test "text deleted over two paragraphs stays in two" {
     let changes = "<text:tracked-changes><text:changed-region text:id=\"a\"><text:deletion><office:change-info><dc:creator>Ada</dc:creator></office:change-info><text:p>end one</text:p><text:p>start two</text:p></text:deletion></text:changed-region></text:tracked-changes>"
     let xml = body_of("", "$changes<text:p>Kept <text:change text:change-id=\"a\"/>rest</text:p>")?

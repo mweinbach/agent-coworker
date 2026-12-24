@@ -12,6 +12,26 @@ fn length(twips: i64) -> i64 { std.num.clamp(twips, -MAX_TWIPS, MAX_TWIPS) }
 
 fn escaped(text: str) -> str { office_files.escape_attribute(text, .Word) }
 
+/// The start of a text, up to this many UTF-16 units: Word counts the length of names in these.
+fn cut_to(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let units: u64 = 0
+    let end: u64 = 0
+    for c in text.chars() {
+        units += if c > 0xffff { 2 } else { 1 }
+        if units > limit { return text[..end].clone() }
+        end += std.text.from_scalar(c).len()
+    }
+    text.clone()
+}
+
+/// The name of a bookmark, or what stands for a longer one than the 40 characters that Word takes. Links to it need the same.
+pub fn bookmark_name(name: str) -> str {
+    if cut_to(name, 40).len() == name.len() { return name.clone() }
+    let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(name)))
+    "${cut_to(name, 31)}_${digest[..8]}"
+}
+
 fn between(n: i64, low: i64, high: i64) -> i64 { std.num.clamp(n, low, high) }
 
 /// ` name="value"`. All that is not a number goes through here, so that nothing from a file can add elements.

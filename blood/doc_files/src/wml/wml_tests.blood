@@ -176,3 +176,126 @@ test "marks without text in a joined cell go to the paragraph before them" {
     add_marks(mut table, end)
     assert table == "<w:tbl></w:tbl><w:p>$end</w:p>"
 }
+
+/// A paragraph with a mark for a note after its text.
+fn noted(text: str, kind: NoteKind, id: u64, mark: NoteMark) -> Finished {
+    let story = Story.new(100)
+    let raised = Look.new(Chars { vertical: .Some("superscript") }, Change {})
+    story.text(text, Look.plain())
+    story.note_reference(kind, id, mark, raised)
+    if mark == .Custom { story.text("*", raised) }
+    story.text(".", Look.plain())
+    story.end_para(0, Para {}, Look.plain(), .None)
+    story.finish()
+}
+
+fn part_of(file: Vec<u8>, name: str) -> str fails { office_files.Error, std.Malformed } {
+    let package = office_files.Package.open(file.clone(), .Word)?
+    std.text.from_utf8(package.read(name)?)?
+}
+
+test "notes where Word takes none become text in brackets" {
+    let parts = Parts { body: noted("Body", .Footnote, 1, .Number) }
+    parts.footnotes = [noted("One & all", .Footnote, 2, .Number), noted("two", .Endnote, 1, .Number)]
+    // The first one again, in itself.
+    parts.endnotes = [noted("end", .Footnote, 1, .Number)]
+    parts.bands = [Band { kind: .Header, text: noted("Top", .Footnote, 2, .Custom) }]
+    let file = parts.build()?
+    let body = part_of(file, "word/document.xml")?
+    assert body.contains("<w:footnoteReference w:id=\"1\"/>")
+    let notes = part_of(file, "word/footnotes.xml")?
+    assert !notes.contains("noteReference ")
+    assert notes.contains(">One &amp; all</w:t></w:r><w:r><w:t xml:space=\"preserve\"> [two [end.].]</w:t></w:r><w:r><w:t xml:space=\"preserve\">.</w:t>")
+    // It is only in other text now.
+    assert notes.contains("<w:footnote w:id=\"1\">") && !notes.contains("<w:footnote w:id=\"2\">")
+    let header = part_of(file, "word/header1.xml")?
+    assert header.contains(">*</w:t></w:r><w:r><w:t xml:space=\"preserve\"> [two [end [One &amp; all.].].]</w:t></w:r><w:r><w:t xml:space=\"preserve\">.</w:t>")
+    assert !header.contains("noteReference ")
+}
+
+test "a note in deleted text is deleted too" {
+    let story = Story.new(100)
+    story.note_reference(.Footnote, 1, .Number, Look.new(Chars {}, Change { deleted: .Some(Stamp { author: "A" }) }))
+    story.end_para(0, Para {}, Look.plain(), .None)
+    let parts = Parts { body: noted("Body", .Footnote, 1, .Number) }
+    parts.footnotes = [noted("one", .Footnote, 9, .Number)]
+    parts.bands = [Band { kind: .Footer, text: story.finish() }]
+    let footer = part_of(parts.build()?, "word/footer1.xml")?
+    assert footer.contains("w:author=\"A\"><w:r><w:delText xml:space=\"preserve\"> [one.]</w:delText></w:r></w:del>")
+}
+
+test "notes that name each other over and over end somewhere" {
+    let parts = Parts { body: noted("Body", .Footnote, 1, .Number) }
+    for i in 0..60 {
+        let story = Story.new(100)
+        for j in 1..=60 { story.note_reference(.Footnote, j, .Number, Look.plain()) }
+        story.text("note $i", Look.plain())
+        parts.footnotes.push(story.finish())
+    }
+    let notes = part_of(parts.build()?, "word/footnotes.xml")?
+    assert notes.contains("note 59") && !notes.contains("noteReference ") && notes.len() < 20_000_000
+}
+
+fn said(text: str) -> Comment { Comment { by: Stamp { author: "A" }, text: noted_plain(text) } }
+
+fn noted_plain(text: str) -> Finished {
+    let story = Story.new(100)
+    story.text(text, Look.plain())
+    story.end_para(0, Para {}, Look.plain(), .None)
+    story.finish()
+}
+
+test "each comment has one mark, in the text" {
+    let story = Story.new(100)
+    // One without an end, one with two marks, and one that there isn't.
+    story.begin_comment(0)
+    story.text("a", Look.plain())
+    story.begin_comment(1)
+    story.text("b", Look.plain())
+    story.end_comment(1)
+    story.end_comment(1)
+    story.comment_reference(1)
+    story.comment_reference(1)
+    story.comment_reference(7)
+    story.end_comment(4)
+    story.end_para(0, Para { keep_next: .Some(true) }, Look.plain(), .None)
+    let header = Story.new(200)
+    header.begin_comment(2)
+    header.text("top", Look.plain())
+    header.end_comment(2)
+    header.comment_reference(2)
+    header.end_para(0, Para {}, Look.plain(), .None)
+    let parts = Parts { body: story.finish(), comments: [said("no end"), said("twice"), said("in a header")] }
+    parts.bands = [Band { kind: .Header, text: header.finish() }]
+    let file = parts.build()?
+    let body = part_of(file, "word/document.xml")?
+    let wanted = "<w:p><w:pPr><w:keepNext/></w:pPr>${reference_run(2)}${reference_run(0)}<w:r><w:t xml:space=\"preserve\">a</w:t></w:r><w:commentRangeStart w:id=\"1\"/>"
+    wanted.push("<w:r><w:t xml:space=\"preserve\">b</w:t></w:r><w:commentRangeEnd w:id=\"1\"/>${reference_run(1)}</w:p>")
+    assert body.contains(wanted)
+    assert !part_of(file, "word/header1.xml")?.contains("comment")
+}
+
+test "bookmarks have both ends, and names that Word takes" {
+    let story = Story.new(100)
+    let long = std.text.repeat("n", 50)
+    story.begin_bookmark(0, long)
+    story.end_bookmark(1)
+    story.end_bookmark(0)
+    story.end_bookmark(0)
+    story.begin_bookmark(2, "open")
+    story.text("a", Look.plain())
+    story.end_para(0, Para {}, Look.plain(), .None)
+    let body = part_of(Parts { body: story.finish() }.build()?, "word/document.xml")?
+    let name = bookmark_name(long)
+    assert name.len() == 40 && bookmark_name("short") == "short" && name != bookmark_name("${long}n")
+    assert body.contains("<w:p><w:bookmarkStart w:id=\"0\" w:name=\"$name\"/><w:bookmarkEnd w:id=\"0\"/><w:bookmarkStart w:id=\"2\" w:name=\"open\"/><w:bookmarkEnd w:id=\"2\"/><w:r>")
+}
+
+test "names are no longer than Word takes them" {
+    assert Chars { fonts: Fonts.all(std.text.repeat("f", 40)) }.xml().contains("w:ascii=\"${std.text.repeat("f", 31)}\"")
+    let ids = StyleIds.new()
+    let first = ids.next(std.text.repeat("s", 400))
+    let second = ids.next(std.text.repeat("s", 400))
+    assert first.len() == 230 && second == "${first}2"
+    assert cut_to("a\u{1f600}b", 2) == "a" && cut_to("a\u{1f600}b", 3) == "a\u{1f600}"
+}

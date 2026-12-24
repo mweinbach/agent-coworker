@@ -310,12 +310,26 @@ fn without_files(all: str, names: [str]) -> str {
     out
 }
 
+/// Differences without those that have one of these texts.
+fn without_words(all: str, words: [str]) -> str {
+    let out = ""
+    for line in all.lines() {
+        let is_left_out = false
+        for word in words { is_left_out = is_left_out || line.contains(word) }
+        if !is_left_out { out.push("$line\n") }
+    }
+    out
+}
+
 test "rich text reads as in Rust" {
     provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let files: Vec<Sample> = []
         for name in names_of("doc_rtf.txt")? { files.push(Sample { name: name.clone(), bytes: office_fixtures.bytes("${INTEROP}doc_rtf/source/$name.rtf")? }) }
         // Equations, the text of merged cells, and text after a group that is left out.
-        assert without_files(without_boxes(all_differences("doc_rtf.txt", files, true)?), ["equations", "rust_equation", "skipped", "tables"]) == ""
+        let differs = without_files(without_boxes(all_differences("doc_rtf.txt", files, true)?), ["equations", "rust_equation", "skipped", "tables"])
+        // Notes in notes, and a comment in a comment, which Word doesn't take. The comment is at the start of the document now.
+        differs = without_words(differs, ["] a [b [c [d]]]", "[^5]: a [b [c [d]]]", "[1CAB5559] xyinauthortimenoxyin"])
+        assert differs == "comments_and_changes, from 0 count 0: line 6 is \n"
     }
 }
 
@@ -401,7 +415,9 @@ fn odt_files() -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.
 test "OpenDocument text reads as in Rust" {
     provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         // Deletions, forms and shapes with all of their text.
-        assert without_files(all_differences("doc_odt.txt", odt_files()?, true)?, ["deleted", "fields", "shapes"]) == ""
+        let differs = without_files(all_differences("doc_odt.txt", odt_files()?, true)?, ["deleted", "fields", "shapes"])
+        // Notes in a note and in a footer.
+        assert without_words(differs, [" starred [inner]", "foot first 3 [note in a footer]"]) == ""
     }
 }
 

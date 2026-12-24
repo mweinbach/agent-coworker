@@ -79,6 +79,7 @@ struct Made { parts: std.BTreeMap<str, str>, notes: Vec<str> }
 fn made_of(given: [u8]) -> Made fails { doc_files.Error } {
     let converted = read(given)?
     let notes = converted.notes.clone()
+    converted.parts.leaves_marks = true
     let bytes = doc_files.wml.Parts.build(move converted.parts)?
     let archive = office_files.Archive.open(move bytes, .Document) catch { office_files.Error { message, .. } => fail doc_files.Error { message } }
     let parts: std.BTreeMap<str, str> = std.BTreeMap.new()

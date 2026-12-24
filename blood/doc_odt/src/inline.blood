@@ -214,8 +214,11 @@ fn Reader.comment(mut r: Reader, node: Node, nesting: u64) {
     if r.files.attr(node, "parent-name") is .Some(parent) { let _ = r.answers.insert(id, parent) }
     let has_end = r.found.comment_ends.contains(name) && r.files.attr(node, "name").is_some()
     let is_open = r.comment_ids.contains(name)
-    if has_end { let _ = r.comment_ids.insert(name, id) }
-    if has_end && !is_open { r.story.begin_comment(id) } else { r.story.comment_reference(id) }
+    // Only the first of those with one name goes on until the end that has it.
+    if has_end && !is_open {
+        let _ = r.comment_ids.insert(name, id)
+        r.story.begin_comment(id)
+    } else { r.story.comment_reference(id) }
     r.check_size()
 }
 

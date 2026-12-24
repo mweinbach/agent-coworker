@@ -459,3 +459,11 @@ test "small text over other text says how it is spoken" {
     let xml = body(r"{\field{\*\fldinst{EQ \\* jc2 \\* \'22Font:MS Mincho\'22 \\* hps10 \\o\\ad(\\s\\up 9(over),under)}}{\fldrslt }} text\par")?
     assert missing(xml, ["<w:ruby>", ">over</w:t></w:r></w:rt>", ">under</w:t></w:r></w:rubyBase></w:ruby></w:r>", " text"]) == "" && !xml.contains("EQ ")
 }
+
+test "links to a bookmark with a long name still lead there" {
+    let name = std.text.repeat("Name", 12)
+    let short = doc_files.wml.bookmark_name(name)
+    assert with_short_names("HYPERLINK \\l \"$name\" \\o \"$name\"") == "HYPERLINK \\l \"$short\" \\o \"$name\""
+    assert with_short_names("PAGEREF \"$name\" \\h") == "PAGEREF \"$short\" \\h"
+    assert with_short_names("HYPERLINK \"$name\"") == "HYPERLINK \"$name\""
+}

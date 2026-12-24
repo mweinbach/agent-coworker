@@ -1,0 +1,327 @@
+/// What Word takes only in some places, put right in the whole document before it is written.
+///
+/// Older formats let a note have notes of its own, and headers have notes and comments. Word refuses such a file. Marks that
+/// come in pairs need both halves too, and other formats don't ask for that.
+namespace doc_files.wml
+
+/// How much XML is read for the text of notes that go into other text. Notes can name each other over and over.
+priv const MAX_NESTED: u64 = 8388608
+priv const MAX_NOTE_DEPTH: u64 = 4
+
+@derive(Copy, Eq)
+enum MarkKind { CommentStart, CommentEnd, CommentReference, BookmarkStart, BookmarkEnd, Footnote, Endnote }
+
+/// An element with an id, as [[Story]] writes it.
+@derive(Copy)
+struct Mark { kind: MarkKind, id: u64, at: u64, end: u64, is_custom: bool }
+
+/// The mark that starts here, if there is one.
+fn mark_at(b: [u8], at: u64) -> Option<Mark> {
+    let rest = b[at..]
+    if rest.len < 12 || rest[1] != 'w' || rest[2] != ':' { return .None }
+    let (kind, size): (MarkKind, u64) = match rest[3] {
+        'c' => if std.bytes.starts_with(rest, b"<w:commentRangeStart ") { (.CommentStart, 20) } else if std.bytes.starts_with(rest, b"<w:commentRangeEnd ") {
+            (.CommentEnd, 18)
+        } else if std.bytes.starts_with(rest, b"<w:commentReference ") { (.CommentReference, 19) } else { return .None }
+        'b' => if std.bytes.starts_with(rest, b"<w:bookmarkStart ") { (.BookmarkStart, 16) } else if std.bytes.starts_with(rest, b"<w:bookmarkEnd ") {
+            (.BookmarkEnd, 14)
+        } else { return .None }
+        'f' => if std.bytes.starts_with(rest, b"<w:footnoteReference ") { (.Footnote, 20) } else { return .None }
+        'e' => if std.bytes.starts_with(rest, b"<w:endnoteReference ") { (.Endnote, 19) } else { return .None }
+        _ => return .None
+    }
+    let custom = b" w:customMarkFollows=\"1\""
+    let is_custom = std.bytes.starts_with(rest[size..], custom)
+    if is_custom { size += custom.len }
+    if !std.bytes.starts_with(rest[size..], b" w:id=\"") { return .None }
+    size += 7
+    let id: u64 = 0
+    while size < rest.len {
+        let c = rest[size]
+        if c < '0' || c > '9' || id > std.u64.MAX / 20 { break }
+        id = id * 10 + (c - '0').to_u64()
+        size += 1
+    }
+    while size < rest.len {
+        size += 1
+        if rest[size - 1] == '>' { return .Some(Mark { kind, id, at, end: at + size, is_custom }) }
+    }
+    .None
+}
+
+fn marks_in(text: str) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    let b: [u8] = text
+    let at: u64 = 0
+    while std.text.find_byte_from(text, at, |c| c == '<') is .Some(found) {
+        at = found + 1
+        if mark_at(b, found) is .Some(mark) {
+            out.push(mark)
+            at = mark.end
+        }
+    }
+    out
+}
+
+/// Where the halves of a pair are among the marks of a text.
+@derive(Copy)
+struct Pair { start: u64, end: Option<u64> }
+
+/// The pairs of one kind, by id.
+fn pairs_of(marks: Vec<Mark>, start: MarkKind, end: MarkKind, mut used: std.BTreeSet<u64>) -> std.BTreeMap<u64, Pair> {
+    let out: std.BTreeMap<u64, Pair> = std.BTreeMap.new()
+    for i in 0..marks.len() {
+        let id = marks[i].id
+        if marks[i].kind == start {
+            if used.insert(id) { let _ = out.insert(id, Pair { start: i, end: .None }) }
+        } else if marks[i].kind == end {
+            if out.get_cloned(id) is .Some(pair) { if pair.end.is_none() { let _ = out.insert(id, Pair { start: pair.start, end: .Some(i) }) } }
+        }
+    }
+    out
+}
+
+fn reference_run(id: u64) -> str { "<w:r><w:commentReference w:id=\"$id\"/></w:r>" }
+
+/// Looks after the marks of a whole document.
+struct Tidy {
+    comment_count: u64,
+    /// The comments that have a mark in the text.
+    marked: std.BTreeSet<u64>,
+    comments: std.BTreeSet<u64>,
+    bookmarks: std.BTreeSet<u64>,
+}
+
+fn Tidy.new(comment_count: u64) -> Tidy {
+    Tidy { comment_count, marked: std.BTreeSet.new(), comments: std.BTreeSet.new(), bookmarks: std.BTreeSet.new() }
+}
+
+/// Leaves each mark once, with its other half. A bookmark without an end is only a place, and so is a comment. Where a comment
+/// can't be, nothing of it stays.
+fn Tidy.set_marks(mut t: Tidy, mut text: str, takes_comments: bool) {
+    let marks = marks_in(text)
+    if marks.is_empty() { return }
+    let nowhere: std.BTreeMap<u64, Pair> = std.BTreeMap.new()
+    let comments = if takes_comments { pairs_of(marks, .CommentStart, .CommentEnd, mut t.comments) } else { move nowhere }
+    let bookmarks = pairs_of(marks, .BookmarkStart, .BookmarkEnd, mut t.bookmarks)
+    let here: std.BTreeSet<u64> = std.BTreeSet.new()
+    for mark in marks { if mark.kind == .CommentReference { let _ = here.insert(mark.id) } }
+    let out = ""
+    let done: u64 = 0
+    for i in 0..marks.len() {
+        let mark = marks[i]
+        let is_known = takes_comments && mark.id < t.comment_count
+        let stays = false
+        // What comes in its place, or after it.
+        let more = ""
+        match mark.kind {
+            .CommentStart => if comments.get_cloned(mark.id) is .Some(pair) {
+                if is_known && pair.start == i {
+                    stays = pair.end.is_some()
+                    if !stays && !here.contains(mark.id) && t.marked.insert(mark.id) { more = reference_run(mark.id) }
+                }
+            }
+            .CommentEnd => if comments.get_cloned(mark.id) is .Some(pair) {
+                if is_known && pair.end == .Some(i) {
+                    stays = true
+                    if !here.contains(mark.id) && t.marked.insert(mark.id) { more = reference_run(mark.id) }
+                }
+            }
+            .CommentReference => { stays = is_known && t.marked.insert(mark.id) }
+            .BookmarkStart => if bookmarks.get_cloned(mark.id) is .Some(pair) {
+                stays = pair.start == i
+                if stays && pair.end.is_none() { more = "<w:bookmarkEnd w:id=\"${mark.id}\"/>" }
+            }
+            .BookmarkEnd => if bookmarks.get_cloned(mark.id) is .Some(pair) { stays = pair.end == .Some(i) }
+            .Footnote | .Endnote => { stays = true }
+        }
+        if stays && more.is_empty() { continue }
+        out.push(text[done..if stays { mark.end } else { mark.at }])
+        out.push(more)
+        done = mark.end
+    }
+    if done == 0 { return }
+    out.push(text[done..])
+    text = out.replace("<w:r></w:r>", "").clone()
+}
+
+/// Puts the comments that have no mark at the start of the document.
+fn Tidy.place_rest(t: Tidy, mut body: str) {
+    let runs = ""
+    for id in 0..t.comment_count { if !t.marked.contains(id) { runs.push(reference_run(id)) } }
+    if runs.is_empty() { return }
+    let start = body.find("<w:p>") catch { NotFound { .. } => {
+        body = "<w:p>$runs</w:p>$body"
+        return
+    } }
+    start += 5
+    if std.bytes.starts_with(std.bytes.of_str(body[start..]), b"<w:pPr>") {
+        start = std.text.find_from(body, "</w:pPr>", start) catch { NotFound { .. } => start - 8 }
+        start += 8
+    }
+    body = "${body[..start]}$runs${body[start..]}"
+}
+
+/// The notes of a document, for text that can't have a mark for one.
+struct NestedNotes { footnotes: Vec<str>, endnotes: Vec<str>, budget: u64 }
+
+/// The words of a note in one line, still escaped. `way` has the notes around it.
+fn NestedNotes.words(mut n: NestedNotes, kind: MarkKind, id: u64, way: Vec<(bool, u64)>) -> Option<str> {
+    let is_endnote = kind == .Endnote
+    let count = if is_endnote { n.endnotes.len() } else { n.footnotes.len() }
+    if id == 0 || id > count || way.len() >= MAX_NOTE_DEPTH { return .None }
+    for (other, at) in way { if other == is_endnote && at == id { return .None } }
+    let xml = if is_endnote { n.endnotes[id - 1].clone() } else { n.footnotes[id - 1].clone() }
+    if xml.len() > n.budget { return .None }
+    n.budget -= xml.len()
+    let inner = way.clone()
+    inner.push((is_endnote, id))
+    let b: [u8] = xml
+    let out = ""
+    let at: u64 = 0
+    while std.text.find_byte_from(xml, at, |c| c == '<') is .Some(found) {
+        at = found + 1
+        let rest = b[found..]
+        if std.bytes.starts_with(rest, b"<w:t xml:space=\"preserve\">") {
+            let end = std.text.find_from(xml, "</w:t>", found) catch { NotFound { .. } => xml.len() }
+            out.push(xml[found + 26..end])
+            at = end
+        } else if std.bytes.starts_with(rest, b"</w:p>") || std.bytes.starts_with(rest, b"<w:tab/>") || std.bytes.starts_with(rest, b"<w:br") {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+        } else if mark_at(b, found) is .Some(mark) {
+            if mark.kind != .Footnote && mark.kind != .Endnote { continue }
+            if n.words(mark.kind, mark.id, inner) is .Some(more) {
+                if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+                out.push("[$more]")
+            }
+        }
+    }
+    let words = std.text.trim(out)
+    if words.is_empty() { .None } else { .Some(words) }
+}
+
+/// The formatting of a run without what makes it a mark.
+fn plain_look(look: str) -> str {
+    let out = look.replace("<w:vertAlign w:val=\"superscript\"/>", "").clone()
+    let at = out.find("<w:rStyle ") catch { NotFound { .. } => return out }
+    let end = std.text.find_from(out, "/>", at) catch { NotFound { .. } => return out }
+    "${out[..at]}${out[end + 2..]}"
+}
+
+/// A run that isn't closed yet: where it starts in the new text, its `w:rPr`, and what comes after it.
+struct OpenRun { start: u64, look: str, is_deleted: bool, is_split: bool, after: str }
+
+/// Puts notes in brackets where a mark for them was. `found` gets the notes, with true for endnotes.
+fn NestedNotes.write_out(mut n: NestedNotes, mut text: str, way: Vec<(bool, u64)>, mut found: std.BTreeSet<(bool, u64)>) {
+    if !text.contains("noteReference ") { return }
+    let b: [u8] = text
+    let out = ""
+    let done: u64 = 0
+    let at: u64 = 0
+    let runs: Vec<OpenRun> = []
+    while std.text.find_byte_from(text, at, |c| c == '<') is .Some(place) {
+        at = place + 1
+        let rest = b[place..]
+        if std.bytes.starts_with(rest, b"<w:r>") {
+            out.push(text[done..place])
+            done = place
+            let look = ""
+            if std.bytes.starts_with(rest[5..], b"<w:rPr>") {
+                let end = std.text.find_from(text, "</w:rPr>", place) catch { NotFound { .. } => continue }
+                end += 8
+                look = text[place + 5..end].clone()
+                at = end
+            }
+            let before = std.text.rfind(out, "<") catch { NotFound { .. } => out.len() }
+            let is_deleted = out[before..].starts_with("<w:del ")
+            runs.push(OpenRun { start: out.len(), look, is_deleted, is_split: false, after: "" })
+        } else if std.bytes.starts_with(rest, b"</w:r>") {
+            let run = runs.pop() catch { NotFound { .. } => continue }
+            at = place + 6
+            if run.after.is_empty() && !run.is_split { continue }
+            out.push(text[done..place])
+            // Nothing is left of a run that had only the mark.
+            if out[run.start..] == "<w:r>${run.look}" { out = out[..run.start].clone() } else { out.push("</w:r>") }
+            out.push(run.after)
+            done = at
+        } else if mark_at(b, place) is .Some(mark) {
+            if (mark.kind != .Footnote && mark.kind != .Endnote) || runs.is_empty() { continue }
+            out.push(text[done..place])
+            at = mark.end
+            done = at
+            let last = runs.len() - 1
+            let words = n.words(mark.kind, mark.id, way) ?? continue
+            let _ = found.insert((mark.kind == .Endnote, mark.id))
+            let tag = if runs[last].is_deleted { "delText" } else { "t" }
+            let space = if mark.is_custom || !out[..runs[last].start].ends_with(" </w:t></w:r>") { " " } else { "" }
+            let more = "<w:r>${plain_look(runs[last].look).replace("<w:rPr></w:rPr>", "")}<w:$tag xml:space=\"preserve\">$space[$words]</w:$tag></w:r>"
+            if mark.is_custom {
+                // Its sign comes first.
+                runs[last].after.push(more)
+                continue
+            }
+            let head = "<w:r>${runs[last].look}"
+            if out[runs[last].start..] == head { out = out[..runs[last].start].clone() } else { out.push("</w:r>") }
+            out.push(more)
+            runs[last].start = out.len()
+            runs[last].is_split = true
+            out.push(head)
+        }
+    }
+    if done == 0 { return }
+    out.push(text[done..])
+    text = out
+}
+
+/// The largest number of a line that Word takes, where `.doc` files have some up to twice that.
+priv const MAX_LINE: i64 = 32767
+
+fn limit_line_numbers(mut text: str) {
+    let out = ""
+    let done: u64 = 0
+    loop {
+        let at = std.text.find_from(text, "<w:lnNumType ", done) catch { NotFound { .. } => break }
+        let start = std.text.find_from(text, " w:start=\"", at) catch { NotFound { .. } => break }
+        start += 10
+        let end = std.text.find_from(text, "\"", start) catch { NotFound { .. } => break }
+        let number = std.num.parse_i64(text[start..end]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+        out.push(text[done..start])
+        out.push("${std.num.min(number, MAX_LINE)}")
+        done = end
+    }
+    if done == 0 { return }
+    out.push(text[done..])
+    text = out
+}
+
+/// Puts right what the older formats allow and Word doesn't. The notes that are only in other text now, true for endnotes, come back.
+fn Parts.tidy(mut p: Parts) -> std.BTreeSet<(bool, u64)> {
+    let inside: std.BTreeSet<(bool, u64)> = std.BTreeSet.new()
+    let is_nested = false
+    for note in p.footnotes { if note.xml.contains("noteReference ") { is_nested = true } }
+    for note in p.endnotes { if note.xml.contains("noteReference ") { is_nested = true } }
+    for band in p.bands { if band.text.xml.contains("noteReference ") { is_nested = true } }
+    for comment in p.comments { if comment.text.xml.contains("noteReference ") { is_nested = true } }
+    if is_nested {
+        let notes = NestedNotes { footnotes: [], endnotes: [], budget: MAX_NESTED }
+        for note in p.footnotes { notes.footnotes.push(note.xml.clone()) }
+        for note in p.endnotes { notes.endnotes.push(note.xml.clone()) }
+        for i in 0..p.footnotes.len() { notes.write_out(mut p.footnotes[i].xml, [(false, i + 1)], mut inside) }
+        for i in 0..p.endnotes.len() { notes.write_out(mut p.endnotes[i].xml, [(true, i + 1)], mut inside) }
+        for band in mut p.bands { notes.write_out(mut band.text.xml, [], mut inside) }
+        for comment in mut p.comments { notes.write_out(mut comment.text.xml, [], mut inside) }
+        for mark in marks_in(p.body.xml) {
+            if mark.kind == .Footnote || mark.kind == .Endnote { let _ = inside.remove((mark.kind == .Endnote, mark.id)) }
+        }
+    }
+    limit_line_numbers(mut p.section)
+    limit_line_numbers(mut p.body.xml)
+    let t = Tidy.new(p.comments.len())
+    t.set_marks(mut p.body.xml, true)
+    for i in 0..p.footnotes.len() { if !inside.contains((false, i + 1)) { t.set_marks(mut p.footnotes[i].xml, true) } }
+    for i in 0..p.endnotes.len() { if !inside.contains((true, i + 1)) { t.set_marks(mut p.endnotes[i].xml, true) } }
+    for band in mut p.bands { t.set_marks(mut band.text.xml, false) }
+    for comment in mut p.comments { t.set_marks(mut comment.text.xml, false) }
+    t.place_rest(mut p.body.xml)
+    inside
+}

@@ -304,7 +304,7 @@ pub fn Story.begin_comment(mut s: Story, id: u64) { s.mark("<w:commentRangeStart
 
 pub fn Story.end_comment(mut s: Story, id: u64) { s.mark("<w:commentRangeEnd w:id=\"$id\"/>") }
 
-pub fn Story.begin_bookmark(mut s: Story, id: u64, name: str) { s.mark("<w:bookmarkStart w:id=\"$id\" w:name=\"${escaped(name)}\"/>") }
+pub fn Story.begin_bookmark(mut s: Story, id: u64, name: str) { s.mark("<w:bookmarkStart w:id=\"$id\" w:name=\"${escaped(bookmark_name(name))}\"/>") }
 
 pub fn Story.end_bookmark(mut s: Story, id: u64) { s.mark("<w:bookmarkEnd w:id=\"$id\"/>") }
 

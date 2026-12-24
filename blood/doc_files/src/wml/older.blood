@@ -36,6 +36,9 @@ pub fn date(value: u32) -> Option<str> {
     moment(1900 + ((value >> 20) & 511), month, day, hour, minute, 0)
 }
 
+/// An id has at most 253 characters, with the number at its end.
+priv const MAX_STEM: u64 = 230
+
 /// Ids for styles.
 pub struct StyleIds {
     priv used: std.BTreeSet<str>,
@@ -65,6 +68,7 @@ pub fn StyleIds.next(mut s: StyleIds, name: str) -> str {
         is_start = false
     }
     if stem.is_empty() { stem.push("Style") }
+    stem = cut_to(stem, MAX_STEM)
     if s.used.insert(stem.clone()) { return stem }
     let number = s.numbers.get_cloned(stem) ?? 1
     let id = ""

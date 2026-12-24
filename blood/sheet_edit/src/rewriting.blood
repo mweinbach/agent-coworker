@@ -1,0 +1,276 @@
+/// Changes formulas wherever a workbook has them.
+namespace sheet_edit
+
+const RELATION_SPACE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+const STRICT_RELATION_SPACE: str = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+
+/// Whether cells are calculated again when their formula is another one now.
+@derive(Copy, Eq, Show)
+enum Effect { SameValues, NewValues }
+
+const COLUMN_FORMULAS: [str; 2] = ["calculatedColumnFormula", "totalsRowFormula"]
+
+/// Changes the formulas of the whole workbook: in cells, names, rules, tables, text boxes, and charts. `change` gets the
+/// sheet a formula is on, if any, and gives nothing for one that stays.
+fn Editor.rewrite_formulas(mut e: Editor, effect: Effect, change: |Option<u64>, str| -> Option<str>) fails { Error } {
+    e.rewrite_sheets(effect) { sheet, text => change(.Some(sheet), text) }?
+    e.rewrite_shared() { text => change(.None, text) }?
+}
+
+fn Editor.rewrite_sheets(mut e: Editor, effect: Effect, change: |u64, str| -> Option<str>) fails { Error } {
+    for sheet in 0..e.file.sheets.len() {
+        if e.file.sheets[sheet].has_grid { e.rewrite_sheet(sheet, effect) { text => change(sheet, text) }? }
+    }
+}
+
+/// The same for what belongs to no sheet: names and charts.
+fn Editor.rewrite_shared(mut e: Editor, change: |str| -> Option<str>) fails { Error } {
+    e.rewrite_names() { text => change(text) }
+    e.rewrite_charts() { text => change(text) }?
+}
+
+/// The same for all that belongs to one sheet.
+fn Editor.rewrite_sheet(mut e: Editor, sheet: u64, effect: Effect, change: |str| -> Option<str>) fails { Error } {
+    e.rewrite_cells(sheet, effect) { text => change(text) }?
+    e.rewrite_rules(sheet) { text => change(text) }?
+    e.rewrite_sheet_parts(sheet) { text => change(text) }?
+}
+
+/// The same for the tables and text boxes of a sheet.
+fn Editor.rewrite_sheet_parts(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+    for table in e.tables(sheet)? { e.rewrite_part(sheet, table.part, COLUMN_FORMULAS) { text => change(text) }? }
+    e.rewrite_text_links(sheet) { text => change(text) }?
+}
+
+/// Changes the formulas in the cells of a sheet, in the file and the model.
+fn Editor.rewrite_cells(mut e: Editor, sheet: u64, effect: Effect, change: |str| -> Option<str>) fails { Error } {
+    if e.book.sheets[sheet].rows.formula_count() == 0 { return }
+    let at = e.own_text(sheet)?
+    e.split_groups(sheet, at) { text => change(text) }?
+    let news: Vec<str> = []
+    let changed = e.file.texts[at].change_formulas() { old =>
+        match change(old) {
+            .Some(new) => {
+                if new != old { news.push(new.clone()) }
+                .Some(new)
+            }
+            .None => .None
+        }
+    } catch { sheet_files.Error { message } => fail error(message) }
+    for i in 0..changed.len() {
+        let (row, col) = changed[i]
+        e.show_formula(sheet, row, col, news[i])?
+        if effect == .NewValues { e.touch(sheet, sheet_model.Area.cell(row, col)) }
+    }
+}
+
+/// Gives the model a formula that the file has.
+fn Editor.show_formula(mut e: Editor, sheet: u64, row: u32, col: u32, text: str) fails { Error } {
+    let .Some(cell) = e.model_cell(sheet, row, col) else { return }
+    let shown = e.shown_formula(sheet, row, col, text)?
+    cell.formula_id = e.book.sheets[sheet].rows.add_text(shown)
+    e.book.sheets[sheet].rows.put(row, cell)
+}
+
+/// Writes out the shared formulas that a change does something to. A group can only stay together when nothing in it changes.
+/// `at` is the place of the sheet's text.
+fn Editor.split_groups(mut e: Editor, sheet: u64, at: u64, change: |str| -> Option<str>) fails { Error } {
+    e.know_marks(sheet)?
+    let ids: Vec<str> = []
+    if e.states[sheet].marks is .Some(marks) { ids = marks.groups.keys_cloned() }
+    for id in ids {
+        let cells: Vec<(u32, u32)> = []
+        if e.states[sheet].marks is .Some(marks) { cells = marks.groups.get_cloned(id) ?? [] }
+        for place in cells {
+            let found = e.file.texts[at].cell(place.0, place.1) catch { sheet_files.Error { message } => fail error(message) }
+            let .Some(text) = found else { continue }
+            let .Some(formula) = text.formula else { continue }
+            if formula.attr("t") != .Some("shared") || sheet_model.trim(formula.text).is_empty() { continue }
+            // The first formula names the same sheets as all the others.
+            if change(formula.text) is .Some(_) { e.expand_shared(sheet, .Some(id.clone()))? }
+            break
+        }
+    }
+}
+
+/// Changes the formulas of the rules of a sheet.
+fn Editor.rewrite_rules(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+    let at = e.text(sheet)?
+    let news = new_formulas(e.file.texts[at].frame, RULE_FORMULAS) { text => change(text) }
+    if news.is_empty() { return }
+    let _ = e.change_frame(sheet)?
+    for (node, text) in news { e.file.texts[at].frame.set_text(node, text) }
+}
+
+/// Changes the formulas in a part that belongs to a sheet.
+fn Editor.rewrite_part(mut e: Editor, sheet: u64, part: str, names: [str], change: |str| -> Option<str>) fails { Error } {
+    let at = e.tree(part)?
+    let news = new_formulas(e.file.package.trees[at], names) { text => change(text) }
+    if news.is_empty() { return }
+    e.states[sheet].is_old = true
+    for (node, text) in news { e.file.package.trees[at].set_text(node, text) }
+}
+
+/// The elements with one of these names whose formula becomes another one, with that.
+fn new_formulas(x: office_files.Xml, names: [str], change: |str| -> Option<str>) -> Vec<(office_files.NodeId, str)> {
+    let news: Vec<(office_files.NodeId, str)> = []
+    for node in formulas_in(x, x.root(), names) {
+        let old = x.text(node)
+        if change(old) is .Some(new) { if new != old { news.push((node, new)) } }
+    }
+    news
+}
+
+/// Text boxes and shapes can show what a cell has.
+fn Editor.rewrite_text_links(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+    for part in e.drawings_of(sheet)? {
+        let at = e.tree(part)?
+        let news: Vec<(office_files.NodeId, str)> = []
+        let x: view office_files.Xml = e.file.package.trees[at]
+        for node in x.descendants(x.root()) {
+            if !x.is_element(node) { continue }
+            let .Some(old) = x.attr(node, "textlink") else { continue }
+            if old.is_empty() { continue }
+            if change(old) is .Some(new) { if new != old { news.push((node, new)) } }
+        }
+        if news.is_empty() { continue }
+        e.states[sheet].is_old = true
+        for (node, text) in news { e.file.package.trees[at].set_attr(node, "textlink", text) }
+    }
+}
+
+/// The parts with the drawings of a sheet.
+fn Editor.drawings_of(e: Editor, sheet: u64) -> Vec<str> fails { Error } {
+    let parts: Vec<str> = []
+    for link in e.relations(e.file.sheets[sheet].part)? {
+        if link.is("drawing") && !link.is_external && e.file.package.has(link.path) { parts.push(link.path.clone()) }
+    }
+    parts
+}
+
+/// Changes the formulas of the defined names.
+fn Editor.rewrite_names(mut e: Editor, change: |str| -> Option<str>) {
+    let at = e.file.workbook
+    let news = new_formulas(e.file.package.trees[at], ["definedName"]) { text => change(text) }
+    if news.is_empty() { return }
+    e.old.frame = true
+    for (node, text) in news { e.file.package.trees[at].set_text(node, text) }
+}
+
+/// Changes the references of all charts, also of those on chart sheets.
+fn Editor.rewrite_charts(mut e: Editor, change: |str| -> Option<str>) fails { Error } {
+    let holders: Option<std.BTreeMap<str, Vec<u64>>> = .None
+    for part in e.file.package.names() {
+        if !part.contains("/charts/") || !part.ends_with(".xml") || part.contains("_rels") { continue }
+        let at = e.tree(part)?
+        let news = new_formulas(e.file.package.trees[at], ["f"]) { text => change(text) }
+        if news.is_empty() { continue }
+        for (node, text) in news { e.file.package.trees[at].set_text(node, text) }
+        e.charts = .None
+        let known = holders ?? e.chart_sheets()?
+        for sheet in known.get_cloned(part) ?? [] { e.states[sheet].is_old = true }
+        holders = .Some(known)
+    }
+}
+
+/// The sheets that show each chart, by its part.
+fn Editor.chart_sheets(e: Editor) -> std.BTreeMap<str, Vec<u64>> fails { Error } {
+    let found: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    for sheet in 0..e.file.sheets.len() {
+        for drawing in e.drawings_of(sheet)? {
+            for link in e.relations(drawing)? {
+                if link.is_external || !link.path.contains("/charts/") { continue }
+                let sheets = found.remove(link.path) ?? []
+                sheets.push(sheet)
+                found.insert(link.path.clone(), sheets)
+            }
+        }
+    }
+    found
+}
+
+/// Changes where pivot tables read their data from a sheet: `change` gets the elements that name it.
+fn Editor.rewrite_pivots(mut e: Editor, sheet: str, change: |mut office_files.Xml, office_files.NodeId| -> ()) fails { Error } {
+    for part in e.file.package.names() {
+        if !part.contains("pivotCacheDefinition") || !part.ends_with(".xml") || part.contains("_rels") { continue }
+        let at = e.tree(part)?
+        let places: Vec<office_files.NodeId> = []
+        let x: view office_files.Xml = e.file.package.trees[at]
+        if x.child(x.root(), "cacheSource") is .Some(source) {
+            for node in x.descendants(source) {
+                if !x.is_element(node) || !is_one_of(x.local(node), ["worksheetSource", "rangeSet"]) { continue }
+                // With a link it is a sheet of another workbook.
+                if x.rel_id(node, "id").is_some() { continue }
+                if sheet_formulas.same_name(x.attr(node, "sheet") ?? "", sheet) { places.push(node) }
+            }
+        }
+        for node in places {
+            change(mut e.file.package.trees[at], node)
+            e.old.pivots = true
+        }
+    }
+}
+
+/// Reads the formulas again that can leave out the name of a table, after the tables of a sheet changed.
+fn Editor.show_table_formulas(mut e: Editor, sheet: u64, before: [sheet_model.Table]) fails { Error } {
+    let places: Vec<(u32, u32)> = []
+    let areas: Vec<sheet_model.Area> = []
+    for i in 0..before.len { areas.push(before[i].area) }
+    for table in e.book.sheets[sheet].tables { areas.push(table.area) }
+    let seen = AreaIndex.new(areas)
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    if rows.formula_count() == 0 { return }
+    for place in rows.range(0, sheet_model.MAX_ROWS - 1) {
+        for cell in rows.row(place).cells {
+            if !cell.has_formula() { continue }
+            if (rows.formula(cell) ?? "").contains("[@") && seen.at(place.number, cell.column()).is_some() { places.push((place.number, cell.column())) }
+        }
+    }
+    for at in places {
+        let .Some(cell) = e.model_cell(sheet, at.0, at.1) else { continue }
+        let .Some(formula) = e.own_formula(sheet, at.0, cell)? else { continue }
+        e.show_formula(sheet, at.0, at.1, formula)?
+    }
+}
+
+// XML with the prefixes of the file
+
+/// Reads a new element whose names without a prefix belong to the namespace of `like`. All of `text` is made here.
+fn fragment_like(mut x: office_files.Xml, like: office_files.NodeId, text: str) -> office_files.NodeId fails { office_files.Error } {
+    let name = "${x.full_name(like)}"
+    let end = name.find(":") catch { std.NotFound => return x.fragment(text)? }
+    let out = ""
+    let from: u64 = 0
+    for at in 0..text.len() {
+        if text.byte(at) != '<' { continue }
+        let start = if at + 1 < text.len() && text.byte(at + 1) == '/' { at + 2 } else { at + 1 }
+        let stop = start
+        while stop < text.len() && !is_one_of(text[stop..text.floor_char_boundary(stop + 1)], [" ", ">", "/", ":"]) { stop += 1 }
+        if stop < text.len() && text.byte(stop) == ':' { continue }
+        out.push(text[from..start])
+        out.push(name[0..end + 1])
+        from = start
+    }
+    out.push(text[from..text.len()])
+    x.fragment(out)?
+}
+
+/// Says which relation an element has, with a prefix that the part declares.
+fn set_relation(mut x: office_files.Xml, item: office_files.NodeId, id: str) {
+    let root = x.root()
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for attr in x.attrs(root) {
+        if !attr.name.starts_with("xmlns:") { continue }
+        let prefix = attr.name[6..attr.name.len()].clone()
+        if attr.value == RELATION_SPACE || attr.value == STRICT_RELATION_SPACE {
+            x.set_attr(item, "$prefix:id", id)
+            return
+        }
+        taken.insert(prefix)
+    }
+    let prefix = "r"
+    while taken.contains(prefix) { prefix.push("x") }
+    x.set_attr(root, "xmlns:$prefix", if x.is_strict() { STRICT_RELATION_SPACE } else { RELATION_SPACE })
+    x.set_attr(item, "$prefix:id", id)
+}

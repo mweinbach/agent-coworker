@@ -1,0 +1,325 @@
+/// Rules and small charts follow the cells that they are for when some of these go to another place.
+namespace sheet_edit
+
+/// Lists among the extensions of a sheet that hold rules or small charts for some cells.
+const EXTENDED: [str; 3] = ["conditionalFormattings", "dataValidations", "sparklineGroups"]
+
+/// What a rule is, which says where it belongs on its new sheet.
+@derive(Copy, Eq, Show)
+enum RuleKind { Format, Check, Extended }
+
+/// A rule and what a move does to it.
+struct MovedRule {
+    kind: RuleKind
+    item: office_files.NodeId
+    /// The first cell of its areas, which its formulas are written for.
+    top: u32 = 0
+    left: u32 = 0
+    stays: Vec<sheet_model.Area> = []
+    goes: Vec<sheet_model.Area> = []
+    /// Whether its areas are other ones now.
+    is_split: bool = false
+    /// The formulas that change in the part that stays.
+    news: Vec<(office_files.NodeId, str)> = []
+}
+
+/// A rule that goes to another place, still where it was. An extended one is inside of `lists`, from the outside in.
+struct Piece { kind: RuleKind, lists: Vec<office_files.NodeId>, item: office_files.NodeId }
+
+/// The formula of a rule after the move. `rows` and `cols` say how far its first cell is from the one it was written for.
+fn followed(text: str, relocation: sheet_formulas.Relocation, sheet: str, moves: bool, part: RulePart) -> str {
+    let out = ""
+    let start = if sheet_formulas.wrapping_shift_into(mut out, text, part.rows, part.cols) { out } else { text.clone() }
+    let reader = sheet_formulas.Reader { sheet: .Some(sheet.clone()), moves, more_rows: part.more_rows, more_cols: part.more_cols }
+    relocation.follow(start, reader)
+}
+
+/// Some of the cells of a rule: the distance to its old first cell, and how many rows and columns share its formulas.
+@derive(Copy)
+struct RulePart { rows: i64 = 0, cols: i64 = 0, more_rows: u32 = 0, more_cols: u32 = 0 }
+
+fn MovedRule.part(r: MovedRule, areas: [sheet_model.Area]) -> RulePart {
+    let .Some(all) = around(areas) else { return RulePart {} }
+    RulePart {
+        rows: all.top.to_i64() - r.top.to_i64(), cols: all.left.to_i64() - r.left.to_i64()
+        more_rows: all.rows() - 1, more_cols: all.cols() - 1
+    }
+}
+
+/// The items of a sheet's lists of rules and small charts.
+fn rule_items(x: office_files.Xml) -> Vec<(RuleKind, office_files.NodeId)> {
+    let found: Vec<(RuleKind, office_files.NodeId)> = []
+    let root = x.root()
+    for item in x.all(root, "conditionalFormatting") { found.push((.Format, item)) }
+    if x.child(root, "dataValidations") is .Some(list) { for item in x.elements(list) { found.push((.Check, item)) } }
+    let .Some(extensions) = x.child(root, "extLst") else { return found }
+    for ext in x.elements(extensions) {
+        for list in x.elements(ext) {
+            if !is_one_of(x.local(list), EXTENDED) { continue }
+            for item in x.elements(list) {
+                if x.local(list) != "sparklineGroups" {
+                    found.push((.Extended, item))
+                    continue
+                }
+                if x.child(item, "sparklines") is .Some(own) { for one in x.elements(own) { found.push((.Extended, one)) } }
+            }
+        }
+    }
+    found
+}
+
+/// What a move does to the rules of a sheet. Those that stay as they are aren't in the list.
+fn Cut.moved_rules(cut: Cut, x: office_files.Xml, sheet: u64, relocation: sheet_formulas.Relocation, name: str) -> Vec<MovedRule> {
+    let found: Vec<MovedRule> = []
+    for (kind, item) in rule_items(x) {
+        let own = MovedRule { kind, item }
+        if rule_areas(x, item) is .Some(list) {
+            let areas = areas_in(list)
+            let .Some(all) = around(areas) else { continue }
+            own.top = all.top
+            own.left = all.left
+            own.stays = areas.clone()
+            if sheet == cut.source {
+                for area in areas { if area.intersect(cut.from) is .Some(part) { own.goes.push(part) } }
+                own.stays = without(own.stays, cut.from)
+            }
+            if sheet == cut.target { own.stays = without(own.stays, cut.to) }
+            own.is_split = own.stays != areas
+        }
+        let part = own.part(own.stays)
+        for node in formulas_in(x, item, RULE_FORMULAS) {
+            let old = x.text(node)
+            let new = followed(old, relocation, name, false, part)
+            if new != old { own.news.push((node, new)) }
+        }
+        if own.is_split || !own.news.is_empty() { found.push(own) }
+    }
+    found
+}
+
+fn without(areas: [sheet_model.Area], cut: sheet_model.Area) -> Vec<sheet_model.Area> {
+    let left: Vec<sheet_model.Area> = []
+    for i in 0..areas.len { for part in subtract(areas[i], cut) { left.push(part) } }
+    left
+}
+
+/// Changes the rules of a sheet, and gives those that go along with the cells.
+fn Editor.split_rules(mut e: Editor, cut: Cut, sheet: u64, relocation: sheet_formulas.Relocation) -> Vec<Piece> fails { Error } {
+    let name = e.file.sheets[sheet].name.clone()
+    let at = e.text(sheet)?
+    let rules = cut.moved_rules(e.file.texts[at].frame, sheet, relocation, name)
+    if rules.is_empty() { return [] }
+    let _ = e.change_frame(sheet)?
+    cut.apply_rules(mut e.file.texts[at].frame, rules, relocation, name) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn Cut.apply_rules(
+    cut: Cut, mut x: office_files.Xml, rules: [MovedRule], relocation: sheet_formulas.Relocation, name: str,
+) -> Vec<Piece> fails { office_files.Error } {
+    // Data bars have a second half among the extensions, which they know by a number.
+    let linked: std.BTreeSet<str> = std.BTreeSet.new()
+    for node in formulas_in(x, x.root(), ["id"]) { let _ = linked.insert(x.text(node)) }
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in linked.to_vec_cloned() { let _ = used.insert(id.clone()) }
+    for (_, item) in rule_items(x) { for rule in x.elements(item) { if x.attr(rule, "id") is .Some(id) { let _ = used.insert(id) } } }
+    let next: u64 = 1
+    let pieces: Vec<Piece> = []
+    for i in 0..rules.len {
+        let own: view MovedRule = rules[i]
+        let is_whole = own.stays.is_empty()
+        let going = own.item
+        if !own.goes.is_empty() {
+            if !is_whole {
+                going = x.clone_subtree(own.item)?
+                x.insert_after(own.item, going)
+            }
+            let part = own.part(own.goes)
+            for node in formulas_in(x, going, RULE_FORMULAS) {
+                let old = x.text(node)
+                let new = followed(old, relocation, name, true, part)
+                if new != old { x.set_text(node, new) }
+            }
+            let moved: Vec<sheet_model.Area> = []
+            for area in own.goes { moved.push(cut.moved(area)) }
+            set_rule_areas(mut x, going, list_of(moved))
+        }
+        if !own.is_split || !is_whole {
+            for (node, text) in own.news { x.set_text(node, text) }
+            if own.is_split { set_rule_areas(mut x, own.item, list_of(own.stays)) }
+        }
+        if own.goes.is_empty() {
+            if own.is_split && is_whole { drop_rule(mut x, own.item) }
+            continue
+        }
+        // A rule that goes as a whole keeps its place in the order when it stays on its sheet.
+        if is_whole && cut.is_same_sheet() { continue }
+        if !is_whole && own.kind == .Format { for rule in x.elements(going) { x.remove_all(rule, ["extLst"]) } }
+        if !is_whole && own.kind == .Extended {
+            let is_half = false
+            for rule in x.elements(going) {
+                if x.local(rule) != "cfRule" { continue }
+                let .Some(id) = x.attr(rule, "id") else { continue }
+                if linked.contains(id) { is_half = true }
+                x.set_attr(rule, "id", free_id(id, mut used, mut next))
+            }
+            if is_half {
+                x.detach(going)
+                continue
+            }
+        }
+        pieces.push(Piece { kind: own.kind, lists: if own.kind == .Extended { lists_around(x, going) } else { [] }, item: going })
+    }
+    pieces
+}
+
+/// The extension that an item is in, and the lists between them, from the outside in.
+fn lists_around(x: office_files.Xml, item: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let lists: Vec<office_files.NodeId> = []
+    let at = x.parent(item)
+    while at is .Some(node) {
+        if x.local(node) == "extLst" { break }
+        lists.push(node)
+        at = x.parent(node)
+    }
+    lists.reverse()
+    lists
+}
+
+/// A number like `{…-000000000001}` that no other rule has.
+fn free_id(old: str, mut used: std.BTreeSet<str>, mut next: u64) -> str {
+    let start = old[..match std.bytes.rfind(old, "-") { .Some(at) => at + 1, .None => 0 }]
+    loop {
+        let id = "$start${long_hex(next)}}"
+        next += 1
+        if used.insert(id.clone()) { return id }
+    }
+}
+
+const HEX: str = "0123456789ABCDEF"
+
+/// A number with twelve digits, as at the end of a GUID.
+fn long_hex(n: u64) -> str {
+    let out = ""
+    for i in 0..12u64 {
+        let digit = (n >> ((11 - i) * 4)) & 15
+        out.push(HEX[digit..digit + 1])
+    }
+    out
+}
+
+/// Takes a rule or small chart out, with the extension that has nothing else. The list of the usual input rules stays for
+/// [[count_checks]].
+fn drop_rule(mut x: office_files.Xml, item: office_files.NodeId) {
+    let holder = x.parent(item)
+    x.detach(item)
+    let .Some(list) = holder else { return }
+    if x.first_element(list).is_some() || !is_one_of(x.local(list), RULE_LISTS) { return }
+    if x.local(list) == "dataValidations" && x.parent(list) == .Some(x.root()) { return }
+    drop_rule(mut x, list)
+}
+
+const RULE_LISTS: [str; 7] = [
+    "dataValidations", "conditionalFormattings", "sparklines", "sparklineGroup", "sparklineGroups", "ext", "extLst",
+]
+
+/// Puts rules that go along where they belong on their new sheet.
+fn Editor.put_rules(mut e: Editor, cut: Cut, pieces: [Piece]) fails { Error } {
+    let from = e.text(cut.source)?
+    if pieces.len > 0 {
+        let to = e.change_frame(cut.target)?
+        if cut.is_same_sheet() {
+            for piece in pieces { put_rule(mut e.file.texts[to].frame, piece) }
+        } else {
+            let own = e.import_rules(from, to, pieces) catch { office_files.Error { message } => fail error(message) }
+            for piece in own { put_rule(mut e.file.texts[to].frame, piece) }
+        }
+    }
+    for sheet in [cut.source, cut.target] {
+        let at = e.text(sheet)?
+        if e.states[sheet].is_old { count_checks(mut e.file.texts[at].frame) }
+    }
+}
+
+/// Copies rules into the tree of another sheet, with the names that this sheet gives to things. The old ones go away.
+fn Editor.import_rules(mut e: Editor, from: u64, to: u64, pieces: [Piece]) -> Vec<Piece> fails { office_files.Error } {
+    let spare = office_files.Xml.parse("<a/>", .Sheet)?
+    let source = std.mem.replace(mut e.file.texts[from].frame, spare)
+    let result: Result<Vec<Piece>, office_files.Error> = try import_pieces(mut source, mut e.file.texts[to].frame, pieces)
+    e.file.texts[from].frame = source
+    result?
+}
+
+fn import_pieces(
+    mut source: office_files.Xml, mut target: office_files.Xml, pieces: [Piece],
+) -> Vec<Piece> fails { office_files.Error } {
+    let made: Vec<Piece> = []
+    for i in 0..pieces.len {
+        let own = Piece { kind: pieces[i].kind, lists: [], item: target.import(source, pieces[i].item)? }
+        drop_marks(mut target, own.item)
+        for list in pieces[i].lists {
+            // Only the list itself, but where it stands, as names can be declared further up.
+            let shell = source.clone_shallow(list)
+            source.insert_after(list, shell)
+            let copy = target.import(source, shell)?
+            source.detach(shell)
+            drop_marks(mut target, copy)
+            own.lists.push(copy)
+        }
+        made.push(own)
+    }
+    for i in 0..pieces.len { drop_rule(mut source, pieces[i].item) }
+    made
+}
+
+/// The numbers that Excel gives to parts for its own use belong to the original.
+fn drop_marks(mut x: office_files.Xml, root: office_files.NodeId) {
+    for node in x.descendants(root) {
+        if !x.is_element(node) { continue }
+        for attr in x.attrs(node) { if attr.name.ends_with(":uid") { x.remove_attr(node, attr.name) } }
+    }
+}
+
+fn put_rule(mut x: office_files.Xml, piece: Piece) {
+    let root = x.root()
+    // On the same sheet it is still in its old list.
+    let lists: Vec<office_files.NodeId> = []
+    for list in piece.lists { lists.push(if x.parent(list).is_some() { x.clone_shallow(list) } else { list }) }
+    if x.parent(piece.item).is_some() { drop_rule(mut x, piece.item) }
+    match piece.kind {
+        .Format => x.insert_ordered(root, piece.item, sheet_files.ORDER)
+        .Check => {
+            let list = x.ensure(root, "dataValidations", sheet_files.ORDER)
+            x.append(list, piece.item)
+        }
+        .Extended => {
+            let parent = x.ensure(root, "extLst", sheet_files.ORDER)
+            for depth in 0..lists.len() {
+                let known: Option<office_files.NodeId> = .None
+                for own in x.elements(parent) {
+                    // A small chart keeps a group of its own, with its look.
+                    let is_same = match depth {
+                        0 => x.attr(own, "uri") == x.attr(lists[depth], "uri")
+                        1 => x.local(own) == x.local(lists[depth])
+                        _ => false
+                    }
+                    if is_same {
+                        known = .Some(own)
+                        break
+                    }
+                }
+                if known.is_none() { x.append(parent, lists[depth]) }
+                parent = known ?? lists[depth]
+            }
+            x.append(parent, piece.item)
+        }
+    }
+}
+
+/// Brings the numbers of input rules in their lists up to date, and takes an empty list out.
+fn count_checks(mut x: office_files.Xml) {
+    for list in x.descendants(x.root()) {
+        if !x.is_element(list) || x.local(list) != "dataValidations" { continue }
+        let count = x.elements(list).len()
+        if count == 0 && x.parent(list) == .Some(x.root()) { x.detach(list) } else { x.set_attr(list, "count", "$count") }
+    }
+}

@@ -1,0 +1,179 @@
+/// The title of a workbook and similar texts, properties that people add, and whether a workbook can hold macros.
+namespace sheet_edit
+
+const MAX_PROPERTY: u64 = 32_767
+const MAX_CUSTOM: u64 = 1_000
+const MAX_PROPERTY_NAME: u64 = 255
+const CORE_LINK: str = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+const CORE_TYPE: str = "application/vnd.openxmlformats-package.core-properties+xml"
+const CORE_SPACE: str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+const DC_SPACE: str = "http://purl.org/dc/elements/1.1/"
+const CORE_ROOT: str = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>"
+const CUSTOM_TYPE: str = "application/vnd.openxmlformats-officedocument.custom-properties+xml"
+const CUSTOM_ROOT: str = "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"/>"
+/// Marks properties that people add.
+const CUSTOM_FORMAT: str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
+const VALUE_SPACE: str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"
+
+@derive(Copy, Eq)
+enum PropertyPart { Core, Custom }
+
+/// The place of the part with properties of one kind, which is made when it is missing.
+fn Editor.properties_part(mut e: Editor, kind: PropertyPart) -> u64 fails { Error } {
+    let word = if kind == .Core { "core-properties" } else { "custom-properties" }
+    for link in e.relations("")? { if link.is(word) && !link.is_external && e.file.package.has(link.path) { return e.tree(link.path)? } }
+    let stem = if kind == .Core { "docProps/core" } else { "docProps/custom" }
+    let part = "$stem.xml"
+    if e.file.package.has(part) { part = e.file.package.free_name(stem, "xml") }
+    let (mime, root) = if kind == .Core { (CORE_TYPE, CORE_ROOT) } else { (CUSTOM_TYPE, CUSTOM_ROOT) }
+    e.file.package.add_part(part, mime, "${office_files.XML_START}$root") catch { office_files.Error { message } => fail error(message) }
+    let _ = e.file.package.relate("", if kind == .Core { CORE_LINK } else { word }, .Part(part.clone())) catch {
+        office_files.Error { message } => fail error(message)
+    }
+    e.tree(part)?
+}
+
+fn Editor.change_properties(mut e: Editor, op: PropertyChange) -> str fails { Error } {
+    e.old.frame = true
+    let texts: [view Option<str>; 5] = [op.title, op.subject, op.keywords, op.comments, op.category]
+    let has_texts = false
+    for text in texts { if text.is_some() { has_texts = true } }
+    if has_texts {
+        let at = e.properties_part(.Core)?
+        for i in 0..texts.len() { if texts[i] is .Some(text) { set_property_text(mut e.file.package.trees[at], sheet_model.PROPERTY_TEXTS[i].element, text)? } }
+    }
+    if op.custom is .Some(custom) {
+        let at = e.properties_part(.Custom)?
+        set_custom(mut e.file.package.trees[at], custom)?
+    }
+    "Changed the properties of the workbook."
+}
+
+/// Sets one of the usual texts, by its element such as `dc:title`. An empty one goes away.
+fn set_property_text(mut x: office_files.Xml, name: str, text: str) fails { Error } {
+    if std.text.char_count(text) > MAX_PROPERTY { fail error("A property has at most $MAX_PROPERTY characters.") }
+    let root = x.root()
+    for item in x.all(root, office_files.local_name(name)) { x.detach(item) }
+    if text.is_empty() { return }
+    let (prefix, space) = if name.starts_with("dc:") { ("dc", DC_SPACE) } else { ("cp", CORE_SPACE) }
+    let item = x.fragment("<$name xmlns:$prefix=\"$space\">${office_files.escape(text, .Sheet)}</$name>") catch {
+        office_files.Error { message } => fail error(message)
+    }
+    x.append(root, item)
+}
+
+/// The type and text of a property that people add. `.None` stands for one to remove.
+fn custom_value(value: std.json.Value) -> Option<(str, str)> fails { Error } {
+    match value {
+        .Null => .None
+        .Str { value: text } => {
+            if std.text.char_count(text) > MAX_PROPERTY { fail error("A property has at most $MAX_PROPERTY characters.") }
+            .Some(("lpwstr", text.clone()))
+        }
+        .Bool { value: is_on } => .Some(("bool", if is_on { "true" } else { "false" }))
+        .Number { .. } => {
+            if whole_of(value) is .Some(n) { if n >= I32.low && n <= I32.high { return .Some(("i4", "$n")) } }
+            let number = value.as_f64() ?? fail error("A property is a text, a number, or true or false.")
+            if !(number - number == 0.0) { fail error("A property is a text, a number, or true or false.") }
+            .Some(("r8", sheet_parts.format_number(number)))
+        }
+        _ => fail error("A property is a text, a number, or true or false.")
+    }
+}
+
+/// The highest number of a property. The first one that the format leaves to people is 2.
+fn last_number(x: office_files.Xml) -> u64 {
+    let out: u64 = 1
+    for item in x.elements(x.root()) { if x.whole(item, "pid") is .Some(own) { out = std.num.max(out, std.num.min(own, 0x7fff_0000)) } }
+    out
+}
+
+fn set_custom(mut x: office_files.Xml, custom: [NamedValue]) fails { Error } {
+    let root = x.root()
+    let known: std.BTreeMap<str, Vec<office_files.NodeId>> = std.BTreeMap.new()
+    let count: u64 = 0
+    let last: Option<u64> = .None
+    for item in x.elements(root) {
+        count += 1
+        let name = x.attr(item, "name") ?? continue
+        let same = known.remove(name) ?? []
+        same.push(item)
+        known.insert(name, same)
+    }
+    for own in custom {
+        if sheet_model.trim(own.name).is_empty() || std.text.char_count(own.name) > MAX_PROPERTY_NAME {
+            fail error("The name of a property has between 1 and $MAX_PROPERTY_NAME characters.")
+        }
+        let same = known.remove(own.name) ?? []
+        let .Some((kind, text)) = custom_value(own.value)? else {
+            for item in same { x.detach(item) }
+            count -= same.len()
+            if !same.is_empty() { last = .None }
+            continue
+        }
+        let value = x.fragment("<vt:$kind xmlns:vt=\"$VALUE_SPACE\">${office_files.escape(text, .Sheet)}</vt:$kind>") catch {
+            office_files.Error { message } => fail error(message)
+        }
+        if !same.is_empty() {
+            x.clear(same[0])
+            x.append(same[0], value)
+            known.insert(own.name.clone(), same)
+            continue
+        }
+        if count >= MAX_CUSTOM { fail error("The workbook has too many properties.") }
+        count += 1
+        let number = (last ?? last_number(x)) + 1
+        last = .Some(number)
+        let item = x.element_like(root, "property")
+        x.set_attr(item, "fmtid", CUSTOM_FORMAT)
+        x.set_attr(item, "pid", "$number")
+        x.set_attr(item, "name", own.name)
+        x.append(item, value)
+        x.append(root, item)
+        known.insert(own.name.clone(), [item])
+    }
+}
+
+// Macros
+
+/// A type of workbook without macros, and the same with them.
+struct MainType { plain: str, with_macros: str }
+
+const MAIN_TYPES: [MainType; 2] = [
+    MainType {
+        plain: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+        with_macros: "application/vnd.ms-excel.sheet.macroEnabled.main+xml"
+    }
+    MainType {
+        plain: "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"
+        with_macros: "application/vnd.ms-excel.template.macroEnabled.main+xml"
+    }
+]
+
+/// Whether a workbook with one extension becomes one with the other by getting macros.
+pub fn gets_macros(from: str, to: str) -> bool { (from == "xlsx" && to == "xlsm") || (from == "xltx" && to == "xltm") }
+
+/// The same workbook with the type that can hold macros.
+pub fn allow_macros(move xlsx: Vec<u8>) -> Vec<u8> fails { Error } {
+    try {
+        let package = office_files.Package.open(move xlsx, .Sheet)?
+        let main = package.related("", "officeDocument")? ?? fail error("This is not a workbook.")
+        let own = package.type_of(main)? ?? ""
+        for kind in MAIN_TYPES { if own == kind.plain { package.set_type(main, kind.with_macros)? } }
+        package.save()?
+    } catch {
+        office_files.Error { message } => fail error(message)
+        Error { message } => fail error(message)
+    }
+}
+
+/// Whether the macros of a workbook carry a digital signature.
+pub fn has_signed_macros(move xlsx: Vec<u8>) -> bool {
+    if office_files.is_compound(xlsx) { return vba_projects.is_signed(move xlsx) }
+    let links: Result<Vec<office_files.Relation>, office_files.Error> = try {
+        let package = office_files.Package.open(move xlsx, .Sheet)?
+        match vba_projects.project_part(package)? { .Some(part) => package.relations(part)?, .None => [] }
+    }
+    if links is .Ok(all) { for link in all { if link.word().starts_with("vbaProjectSignature") { return true } } }
+    false
+}

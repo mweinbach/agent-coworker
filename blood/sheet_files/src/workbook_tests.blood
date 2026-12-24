@@ -200,6 +200,36 @@ test "an added text can be undone and is not written twice" {
     assert f.add_string("c")? == 0 && !f.restore(changed)
 }
 
+test "saving after going back keeps what was undone" {
+    let f = open_file(book_with(sheet_with("<row r=\"1\"><c r=\"A1\"><v>1</v></c></row>"), [])?)?
+    let _ = lines_of(mut f)?
+    // Saving puts the new list of texts into the relations, which the next step changes too.
+    assert f.add_string("a")? == 0
+    let first = f.version()
+    let _ = f.package.relate(f.workbook_part, "theme", .Address("other.xml"))?
+    let second = f.version()
+    let after = f.save()?
+    assert f.restore(first)
+    let before = f.save()?
+    assert before != after && f.restore(second) && f.save()? == after
+    assert f.restore(first) && f.save()? == before
+}
+
+test "a sheet that was undone changes nothing when the file is saved" {
+    let order = PartText { name: "xl/calcChain.xml", text: "<calcChain><c r=\"A1\" i=\"1\"/></calcChain>" }
+    let f = open_file(book_with(sheet_with("<row r=\"1\"><c r=\"A1\"><f>1</f><v>1</v></c></row>"), [order])?)?
+    let _ = lines_of(mut f)?
+    let first = f.version()
+    let before = f.save()?
+    assert f.package.has("xl/calcChain.xml")
+    let made = SheetText.from_text(sheet_with(""))?
+    f.texts.push(made)
+    f.sheets.push(SheetFile { name: "New", part: "xl/worksheets/new.xml", text: .Some(f.texts.len() - 1) })
+    let second = f.version()
+    assert !f.package.has("xl/calcChain.xml")
+    assert f.restore(first) && f.save()? == before && f.package.has("xl/calcChain.xml") && f.restore(second)
+}
+
 test "plain and unusual lists give the same texts" {
     let list = "<?xml version=\"1.0\"?><sst count=\"4\"><si><t>one &amp; two</t></si><si/>\n<si><t xml:space=\"preserve\"> _x000D_</t></si><si><r><rPr><b/></rPr><t>a</t></r><r><t>b</t></r></si><si><t/></si></sst>"
     let theme = sheet_model.Theme.usual()
@@ -354,4 +384,14 @@ test "a workbook that is stopped says only that" {
     progress.stop()
     let made = try { f.read(progress)? }
     assert made.err() == .Some(error(office_files.STOPPED))
+}
+
+test "a new text that looks like a code stays as it is" {
+    let bytes = book_with("<worksheet xmlns=\"m\"><sheetData/></worksheet>", [])?
+    let f = open_file(bytes)?
+    let cell = CellText {}
+    cell.set_shared(f.add_string("_x0041_")?)
+    let place = f.open_text(0)?
+    f.texts[place].set_cell(0, 0, cell)?
+    assert read_book(f.save()?)?.sheets[0].rows.value_at(0, 0) == .Text("_x0041_")
 }

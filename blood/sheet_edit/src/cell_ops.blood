@@ -1,0 +1,320 @@
+/// Operations on the content of cells: set, clear, copy, and replace.
+namespace sheet_edit
+
+/// Why Replace leaves a date, time, or percentage alone.
+const NOT_AS_TYPED: str = "the text is only in its stored number or its look, not in the value as it is typed, such as 2026-01-31 or 25%. Set such cells instead."
+const NOT_A_DATE: str = "the result would not be a date, time, or percentage."
+
+/// Reads a JSON value for a cell, whose number format decides what text means.
+fn Editor.read_for(mut e: Editor, sheet: u64, row: u32, col: u32, value: std.json.Value, typing: Typing) -> Content fails { Error } {
+    let place = if value is .Str { .. } { e.format_at(sheet, row, col)? } else { e.formats.place("General") }
+    read_content(value, typing, e.formats.at(place), e.book.date1904)?
+}
+
+fn Editor.set(mut e: Editor, op: SetCells) -> str fails { Error } {
+    if op.array { return e.set_array(op)? }
+    let typing: Typing = if op.as_typed { .ByPerson } else { .ByModel }
+    let is_one = op.value.is_some()
+    let is_many = op.values.is_some()
+    if op.range is .None && !is_one && !is_many {
+        if op.cells is .Some(cells) { return e.set_named(cells, op.sheet, typing)? }
+    }
+    if op.range is .Some(range) {
+        if is_one && !is_many && op.cells.is_none() {
+            let value: std.json.Value = op.value ?? .Null
+            return e.set_all(range, op.sheet, value, typing)?
+        }
+        if is_many && !is_one && op.cells.is_none() {
+            if op.values is .Some(values) { return e.set_rows(range, op.sheet, values, typing)? }
+        }
+    }
+    fail error("Give \"cells\", or \"range\" with \"value\" or \"values\".")
+}
+
+/// Sets cells by their addresses.
+fn Editor.set_named(mut e: Editor, cells: [NamedValue], sheet: Option<str>, typing: Typing) -> str fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..cells.len {
+        let (own, area) = e.place(cells[i].name, sheet)?
+        if !area.is_cell() { fail error("\"${cells[i].name}\" in \"cells\" has to be a single cell.") }
+        let content = e.read_for(own, area.top, area.left, cells[i].value, typing)?
+        e.set_cell(own, area.top, area.left, content)?
+        if i == 0 || i + 1 == cells.len { names.push(e.name_of(own, area)) }
+    }
+    match cells.len {
+        0 => fail error("\"cells\" is empty.")
+        1 => "Set ${names[0]}."
+        n => "Set $n cells from ${names[0]} to ${names[1]}."
+    }
+}
+
+/// Sets all cells of a range to one value. A formula is shifted for each.
+fn Editor.set_all(mut e: Editor, range: str, sheet: Option<str>, value: std.json.Value, typing: Typing) -> str fails { Error } {
+    let (own, area) = e.place(range, sheet)?
+    check_size(area)?
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            let content = e.read_for(own, row, col, value, typing)?
+            if content is .Formula(formula) {
+                content = .Formula(sheet_formulas.copy_shift(formula, (row - area.top).to_i64(), (col - area.left).to_i64()))
+            }
+            e.set_cell(own, row, col, content)?
+        }
+    }
+    "Set ${e.name_of(own, area)}."
+}
+
+/// Sets a value for each cell.
+fn Editor.set_rows(
+    mut e: Editor, range: str, sheet: Option<str>, values: [Vec<std.json.Value>], typing: Typing,
+) -> str fails { Error } {
+    let (own, area) = e.place(range, sheet)?
+    let rows = values.len
+    let cols: u64 = 0
+    for i in 0..rows { cols = std.num.max(cols, values[i].len()) }
+    if rows == 0 || cols == 0 { fail error("\"values\" is empty.") }
+    if !area.is_cell() && (area.rows().to_u64() != rows || area.cols().to_u64() != cols) {
+        fail error(
+            "\"values\" has $rows rows and $cols columns, and $area has ${area.rows()} and ${area.cols()}. Give only the top left cell, or make them the same size.",
+        )
+    }
+    if area.top.to_u64() + rows > sheet_model.MAX_ROWS.to_u64() || area.left.to_u64() + cols > sheet_model.MAX_COLS.to_u64() {
+        fail error("\"values\" runs past the edge of the sheet.")
+    }
+    let filled = sheet_model.Area.new(area.top, area.left, area.top + rows.to_u32() - 1, area.left + cols.to_u32() - 1)
+    check_size(filled)?
+    for r in 0..rows {
+        for c in 0..values[r].len() {
+            let (row, col) = (area.top + r.to_u32(), area.left + c.to_u32())
+            let content = e.read_for(own, row, col, values[r][c], typing)?
+            e.set_cell(own, row, col, content)?
+        }
+    }
+    "Set ${e.name_of(own, filled)} ($rows rows, $cols columns)."
+}
+
+fn Editor.clear(mut e: Editor, op: ClearCells) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    if op.what == .Validation { e.clear_rules(sheet, "dataValidation", area)? }
+    let empties = op.what == .All || op.what == .Contents || op.what == .Values
+    if empties { let _ = e.clear_pivots(sheet, area)? }
+    let _ = e.text(sheet)?
+    let cells = e.cells_in(sheet, area)
+    if empties {
+        for at in cells {
+            // Results inside the area go with their formula.
+            if e.formula_area_at(sheet, at.0, at.1)? is .Some(own) {
+                if (own.row != at.0 || own.col != at.1) && area.contains(own.row, own.col) { continue }
+            }
+            e.set_cell(sheet, at.0, at.1, .Empty)?
+        }
+    }
+    if op.what == .All || op.what == .Formats {
+        // Cells that hide the style of their row or column can go after that.
+        if area.is_all_rows() { e.style_columns(sheet, area, mut Restyler.plain(area))? }
+        if area.is_all_cols() { e.clear_row_styles(sheet, area)? }
+        for at in cells { e.set_style(sheet, at.0, at.1, 0)? }
+    }
+    let label = match op.what {
+        .All => "Cleared"
+        .Contents | .Values => "Cleared the content of"
+        .Formats => "Cleared the formats of"
+        .Validation => "Cleared the input rules of"
+    }
+    "$label ${e.name_of(sheet, area)}."
+}
+
+/// How often a copy fits into its target, in one direction.
+fn tiles(target: u32, source: u32) -> u32 { if target % source == 0 { target / source } else { 1 } }
+
+/// A cell to copy, counted from the corner of its area.
+struct CopiedCell { row: u32, col: u32, content: Content, style: u32 }
+
+/// Whole columns and rows as far as there is something in them. What is empty before the first filled cell counts, so that
+/// everything keeps its place.
+fn Editor.filled_part(e: Editor, sheet: u64, area: sheet_model.Area) -> sheet_model.Area {
+    let (all_rows, all_cols) = (area.is_all_rows(), area.is_all_cols())
+    if !all_rows && !all_cols { return area }
+    let filled: Option<sheet_model.Area> = .None
+    if e.used_area(sheet) is .Some(used) { filled = used.intersect(area) }
+    let own = filled ?? sheet_model.Area.cell(area.top, area.left)
+    sheet_model.Area.new(area.top, area.left, if all_rows { own.bottom } else { area.bottom }, if all_cols { own.right } else { area.right })
+}
+
+fn Editor.copy_cells(mut e: Editor, op: CopyCells) -> str fails { Error } {
+    let (source_sheet, named) = e.place(op.from, op.sheet)?
+    let (target_sheet, target) = e.place(op.to, op.sheet)?
+    let _ = e.text(source_sheet)?
+    let source = e.filled_part(source_sheet, named)
+    if op.what == .Validation { return e.copy_checks(source_sheet, source, target_sheet, target)? }
+    check_size(source)?
+    let is_whole = target.is_all_rows() || target.is_all_cols()
+    let down = if is_whole { 1 } else { tiles(target.rows(), source.rows()) }
+    let across = if is_whole { 1 } else { tiles(target.cols(), source.cols()) }
+    let bottom = target.top.to_u64() + down.to_u64() * source.rows().to_u64() - 1
+    let right = target.left.to_u64() + across.to_u64() * source.cols().to_u64() - 1
+    if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() {
+        fail error("The copy runs past the edge of the sheet.")
+    }
+    let filled = sheet_model.Area.new(target.top, target.left, bottom.to_u32(), right.to_u32())
+    check_size(filled)?
+    let cells = e.taken_cells(source_sheet, source, op.what)?
+    let merges: Vec<sheet_model.Area> = []
+    if op.what == .All { for merge in e.merges(source_sheet)? { if source.covers(merge) { merges.push(merge) } } }
+    let merged = AreaIndex {}
+    for tile in 0..down.to_u64() * across.to_u64() {
+        let top = target.top + (tile / across.to_u64()).to_u32() * source.rows()
+        let left = target.left + (tile % across.to_u64()).to_u32() * source.cols()
+        for own in cells {
+            let (row, col) = (top + own.row, left + own.col)
+            if target_sheet == source_sheet && row == source.top + own.row && col == source.left + own.col { continue }
+            if op.what != .Formats { e.paste_cell(target_sheet, row, col, own, source)? }
+            if op.what == .All || op.what == .Formats { e.set_style(target_sheet, row, col, own.style)? }
+        }
+        for merge in merges {
+            let area = sheet_model.Area.new(
+                merge.top - source.top + top, merge.left - source.left + left, merge.bottom - source.top + top, merge.right - source.left + left,
+            )
+            if !e.has_merges(target_sheet, area)? && !merged.touches(area) { let _ = merged.add(area) }
+        }
+    }
+    e.add_merges(target_sheet, merged.list())?
+    "Copied ${e.name_of(source_sheet, source)} to ${e.name_of(target_sheet, filled)}."
+}
+
+/// Puts the content of a copied cell in its new place, unless merged cells hide that.
+fn Editor.paste_cell(mut e: Editor, sheet: u64, row: u32, col: u32, own: CopiedCell, source: sheet_model.Area) fails { Error } {
+    if e.merge_at(sheet, row, col)? is .Some(merge) { if merge.top != row || merge.left != col { return } }
+    if own.content is .Formula(formula) {
+        let rows = row.to_i64() - source.top.to_i64() - own.row.to_i64()
+        let cols = col.to_i64() - source.left.to_i64() - own.col.to_i64()
+        e.set_cell(sheet, row, col, .Formula(sheet_formulas.copy_shift(formula, rows, cols)))?
+    } else {
+        e.set_cell(sheet, row, col, own.content)?
+    }
+}
+
+/// All cells of an area to copy, also the empty ones.
+fn Editor.taken_cells(mut e: Editor, sheet: u64, area: sheet_model.Area, what: What) -> Vec<CopiedCell> fails { Error } {
+    let cells: Vec<CopiedCell> = Vec.with_capacity(area.cells())
+    if what == .Values {
+        e.look_ahead(sheet, area) { mut now =>
+            let rows: view sheet_model.Rows = now.book.sheets[sheet].rows
+            for row in area.top..=area.bottom {
+                for col in area.left..=area.right {
+                    let value = rows.value_at(row, col)
+                    let content: Content = if value.is_empty() { .Empty } else { .Value(value) }
+                    cells.push(CopiedCell { row: row - area.top, col: col - area.left, content, style: 0 })
+                }
+            }
+        }?
+        return cells
+    }
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            let content: Content = if what == .Formats { .Empty } else { e.content_of(sheet, row, col, .Formula)? }
+            let style = e.style_of(sheet, row, col)?
+            cells.push(CopiedCell { row: row - area.top, col: col - area.left, content, style })
+        }
+    }
+    cells
+}
+
+// Replace
+
+/// Cells that Replace leaves alone for a reason: how many, and the first one.
+struct Skipped { count: u64 = 0, first: str = "" }
+
+fn Skipped.add(mut s: Skipped, name: str) {
+    if s.count == 0 { s.first = name.clone() }
+    s.count += 1
+}
+
+fn Skipped.tell(s: Skipped, reason: str, mut step: str) {
+    if s.count > 0 { step.push(" Skipped ${s.count} with a date, time, or percentage, such as ${s.first}: $reason") }
+}
+
+/// Replaces text in formulas and in values as they are typed: dates as 2026-01-31, and percentages as 25%.
+fn Editor.replace(mut e: Editor, op: ReplaceText) -> str fails { Error } {
+    if op.find.is_empty() { fail error("\"find\" is empty.") }
+    let everywhere = sheet_model.Area.whole_sheet()
+    let places: Vec<(u64, sheet_model.Area)> = []
+    if op.range is .Some(range) {
+        places.push(e.place(range, op.sheet)?)
+    } else if op.sheet is .Some(name) {
+        places.push((e.find_sheet(name)?, everywhere))
+    } else {
+        for i in 0..e.file.sheets.len() { if e.file.sheets[i].has_grid { places.push((i, everywhere)) } }
+    }
+    let finder = Finder.new(op.find, if op.match_case { .Exact } else { .Folded })
+    let count: u64 = 0
+    // Reasons to leave a cell alone, in the order of their words.
+    let (not_a_date, not_as_typed) = (Skipped {}, Skipped {})
+    for (sheet, area) in places {
+        let _ = e.text(sheet)?
+        let pivots = e.pivots(sheet)?
+        for at in e.cells_in(sheet, area) {
+            let (row, col) = at
+            // Pivot tables take their text from their data.
+            let is_own = false
+            for pivot in pivots { if pivot.frame.touches(sheet_model.Area.cell(row, col)) { is_own = true } }
+            if is_own { continue }
+            let content = e.content_of(sheet, row, col, .Formula)?
+            let typed = false
+            let old = match content {
+                .Value(value) => match value {
+                    .Text(text) => text
+                    .Number(number) => {
+                        let place = e.format_at(sheet, row, col)?
+                        match sheet_model.formatted_input(number, e.formats.at(place), e.book.date1904) {
+                            .Some(text) => {
+                                typed = true
+                                text
+                            }
+                            .None => sheet_parts.format_number(number)
+                        }
+                    }
+                    _ => continue
+                }
+                .Formula(formula) => formula
+                _ => continue
+            }
+            if !finder.fits(old, op.whole_cell) {
+                if !typed { continue }
+                let .Some(cell) = e.model_cell(sheet, row, col) else { continue }
+                let plain = sheet_parts.format_number(cell.number() ?? 0.0)
+                let shown = e.book.shown(e.book.sheets[sheet], cell, mut e.formats).text
+                if finder.fits(plain, op.whole_cell) || finder.fits(shown, op.whole_cell) {
+                    not_as_typed.add(e.name_of(sheet, sheet_model.Area.cell(row, col)))
+                }
+                continue
+            }
+            let new = finder.replaced(old, op.replace)
+            let next: Content = .Empty
+            if content is .Formula(_) {
+                next = .Formula(new)
+            } else if typed {
+                let place = e.format_at(sheet, row, col)?
+                let read: Option<f64> = .None
+                if sheet_model.parse_typed(new, e.formats.at(place), e.book.date1904) is .Value { value, .. } {
+                    if value is .Number(number) { read = .Some(number) }
+                }
+                let .Some(number) = read else {
+                    not_a_date.add(e.name_of(sheet, sheet_model.Area.cell(row, col)))
+                    continue
+                }
+                next = .Value(.Number(number))
+            } else if content is .Value(.Number(_)) {
+                next = match office_files.number_of(new) { .Some(number) => .Value(.Number(number)), .None => .Value(.Text(new)) }
+            } else {
+                next = .Value(.Text(new))
+            }
+            e.set_cell(sheet, row, col, next)?
+            count += 1
+        }
+    }
+    let step = "Replaced \"${op.find}\" in $count cells."
+    not_a_date.tell(NOT_A_DATE, mut step)
+    not_as_typed.tell(NOT_AS_TYPED, mut step)
+    step
+}

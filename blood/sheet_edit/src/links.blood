@@ -1,0 +1,66 @@
+/// Links on cells, to addresses and to places in the workbook.
+namespace sheet_edit
+
+const MAX_TIP: u64 = 255
+
+/// The place in the workbook that a link names, or nothing for an address outside.
+fn Editor.check_link(e: Editor, address: str) -> Option<str> fails { Error } {
+    if address.starts_with("#") {
+        let target = address[1..].clone()
+        let parts = sheet_parts.split_range(target) catch { sheet_parts.Error { message } => fail error(message) }
+        if parts.sheet is .Some(name) { let _ = e.find_sheet(name)? }
+        if sheet_model.Area.parse(parts.cells.replace("$$", "")).is_none() && !is_name(parts.cells) {
+            fail error("\"$address\" is not a place in the workbook. Write it like \"#Data!A1\".")
+        }
+        return .Some(target)
+    }
+    let small = std.text.lower(address)
+    let is_known = small.starts_with("https://") || small.starts_with("http://") || small.starts_with("mailto:")
+    for c in address.chars() { if std.text.is_whitespace(c) { is_known = false } }
+    if !is_known { fail error("A link starts with https://, http://, mailto:, or # for a place in the workbook.") }
+    .None
+}
+
+/// Takes away the links on cells of an area.
+fn Editor.remove_links(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    let at = e.text(sheet)?
+    let gone: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let list = x.child(x.root(), "hyperlinks") ?? return
+    for link in x.elements(list) {
+        if sheet_model.Area.parse(x.attr(link, "ref") ?? "") is .Some(own) { if own.touches(area) { gone.push(link) } }
+    }
+    if gone.is_empty() { return }
+    let _ = e.change_frame(sheet)?
+    for link in gone { e.file.texts[at].frame.detach(link) }
+    if e.file.texts[at].frame.first_element(list).is_none() { e.file.texts[at].frame.detach(list) }
+}
+
+fn Editor.link(mut e: Editor, op: LinkChange) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    let address = op.address ?? fail error("Give the \"address\", or null to remove a link.")
+    let _ = e.own_text(sheet)?
+    e.remove_links(sheet, area)?
+    let place = e.name_of(sheet, area)
+    let .Some(target) = address else { return "Removed the links of $place." }
+    let inside = e.check_link(target)?
+    let id = ""
+    if inside.is_none() {
+        let owner = e.file.sheets[sheet].part.clone()
+        id = e.file.package.relate(owner, "hyperlink", .Address(target.clone())) catch { office_files.Error { message } => fail error(message) }
+    }
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    let list = e.file.texts[at].frame.ensure(root, "hyperlinks", sheet_files.ORDER)
+    let item = e.file.texts[at].frame.element_like(list, "hyperlink")
+    e.file.texts[at].frame.set_attr(item, "ref", "$area")
+    if inside is .Some(location) { e.file.texts[at].frame.set_attr(item, "location", location) } else {
+        set_relation(mut e.file.texts[at].frame, item, id)
+    }
+    if op.tip is .Some(tip) { if !tip.is_empty() { e.file.texts[at].frame.set_attr(item, "tooltip", first_chars(tip, MAX_TIP)) } }
+    e.file.texts[at].frame.append(list, item)
+    if op.text is .Some(text) { e.set_cell(sheet, area.top, area.left, .Value(.Text(text.clone())))? }
+    let look = Look { underline: .Some(true), color: .Some("#0563C1") }
+    let _ = e.format(FormatCells { cells: CellRange { range: place.clone() }, look })?
+    "Linked $place to $target."
+}

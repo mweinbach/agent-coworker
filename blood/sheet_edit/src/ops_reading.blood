@@ -1,0 +1,996 @@
+/// Reads operations from JSON.
+///
+/// The words about what is wrong are the ones that models know from the app: they come from a common way to read JSON in Rust,
+/// which goes through the fields in the order of their names and stops at the first one that is wrong.
+namespace sheet_edit
+
+/// What is wrong with the fields of an object.
+struct Faults {
+    /// The first field in the order of names that is wrong.
+    key: str = ""
+    message: str = ""
+    /// The first field that is missing. It counts only when nothing else is wrong.
+    missing: str = ""
+}
+
+fn Faults.note(mut f: Faults, key: str, message: str) {
+    if !f.message.is_empty() && f.key.cmp(key) != .Greater { return }
+    f.key = key.clone()
+    f.message = message.clone()
+}
+
+fn Faults.settle(f: Faults) fails { Error } {
+    if !f.message.is_empty() { fail Error { message: f.message.clone() } }
+    if !f.missing.is_empty() { fail error("missing field `${f.missing}`") }
+}
+
+/// Notes the keys that don't belong here. `others` are fine too, but nobody is told about them.
+fn Faults.know(mut f: Faults, v: std.json.Value, keys: [str], others: [str]) {
+    let std.json.Value.Object { keys: names, .. } = v else { return }
+    for i in 0..names.len() {
+        if contains_text(keys, names[i]) || contains_text(others, names[i]) { continue }
+        f.note(names[i], unknown_word("field", names[i], keys))
+    }
+}
+
+fn contains_text(list: [str], text: str) -> bool {
+    for own in list { if own == text { return true } }
+    false
+}
+
+fn unknown_word(kind: str, word: str, allowed: [str]) -> str {
+    if allowed.len == 0 { return "unknown $kind `$word`, there are no ${kind}s" }
+    let out = "unknown $kind `$word`, expected ${if allowed.len > 2 { "one of " } else { "" }}"
+    for i in 0..allowed.len {
+        if i > 0 { out.push(if allowed.len == 2 { " or " } else { ", " }) }
+        out.push("`${allowed[i]}`")
+    }
+    out
+}
+
+/// A field that is there and isn't null.
+fn given(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    if found.is_null() { .None } else { .Some(found) }
+}
+
+/// Text as Rust shows it for people who write programs.
+fn quoted(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            0 => out.push("\\0")
+            _ => if c < 32 || c == 127 { out.push("\\u{${hex_digits(c)}}") } else { std.text.push_char(mut out, c) }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn hex_digits(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let high = (c / 16).to_u64()
+    let low = (c % 16).to_u64()
+    if high == 0 { digits[low..low + 1].clone() } else { "${digits[high..high + 1]}${digits[low..low + 1]}" }
+}
+
+fn is_whole_text(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b < '0' || b > '9') && (i > 0 || b != '-') { return false }
+    }
+    text.len() < 20 && text != "-0"
+}
+
+fn words_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => "boolean `$value`"
+        .Number { value } => {
+            if is_whole_text(value.text) { "integer `${value.text}`" } else {
+                let shown = "${v.as_f64() ?? 0.0}"
+                if is_whole_text(shown) { shown.push(".0") }
+                "floating point `$shown`"
+            }
+        }
+        .Str { value } => "string ${quoted(value)}"
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+fn wrong_type(v: std.json.Value, expected: str) -> str { "invalid type: ${words_of(v)}, expected $expected" }
+
+fn whole_of(v: std.json.Value) -> Option<i64> {
+    let std.json.Value.Number { value } = v else { return .None }
+    if !is_whole_text(value.text) { return .None }
+    let n: Option<i64> = try std.num.parse_i64(value.text)
+    n
+}
+
+/// The bounds of a kind of whole number, with its name.
+struct Whole { name: str, low: i64, high: i64 }
+
+const U8: Whole = Whole { name: "u8", low: 0, high: 255 }
+const I16: Whole = Whole { name: "i16", low: -32_768, high: 32_767 }
+const I32: Whole = Whole { name: "i32", low: -2_147_483_648, high: 2_147_483_647 }
+const U32: Whole = Whole { name: "u32", low: 0, high: 4_294_967_295 }
+const USIZE: Whole = Whole { name: "usize", low: 0, high: 9_223_372_036_854_775_807 }
+
+fn whole_from(v: std.json.Value, kind: Whole) -> i64 fails { Error } {
+    let .Some(n) = whole_of(v) else { fail error(wrong_type(v, kind.name)) }
+    if n < kind.low || n > kind.high { fail error("invalid value: integer `$n`, expected ${kind.name}") }
+    n
+}
+
+fn Faults.need(mut f: Faults, v: std.json.Value, key: str) -> bool {
+    if v.get_view(key).is_some() { return true }
+    if f.missing.is_empty() { f.missing = key.clone() }
+    false
+}
+
+fn Faults.text(mut f: Faults, v: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = given(v, key) else { return .None }
+    let text = found.as_str()
+    if text.is_none() { f.note(key, wrong_type(found, "a string")) }
+    text
+}
+
+/// A text that has to be there.
+fn Faults.need_text(mut f: Faults, v: std.json.Value, key: str) -> str {
+    if !f.need(v, key) { return "" }
+    let .Some(found) = v.get_view(key) else { return "" }
+    found.as_str() ?? {
+        f.note(key, wrong_type(found, "a string"))
+        return ""
+    }
+}
+
+/// A text for which null means something.
+fn Faults.text_or_null(mut f: Faults, v: std.json.Value, key: str) -> Option<Option<str>> {
+    if v.get_view(key).is_none() { return .None }
+    .Some(f.text(v, key))
+}
+
+fn Faults.bit(mut f: Faults, v: std.json.Value, key: str) -> Option<bool> {
+    let .Some(found) = given(v, key) else { return .None }
+    let bit = found.as_bool()
+    if bit.is_none() { f.note(key, wrong_type(found, "a boolean")) }
+    bit
+}
+
+/// A yes or no that is no when it is missing, but can't be null.
+fn Faults.is_on(mut f: Faults, v: std.json.Value, key: str) -> bool {
+    let .Some(found) = v.get_view(key) else { return false }
+    found.as_bool() ?? {
+        f.note(key, wrong_type(found, "a boolean"))
+        return false
+    }
+}
+
+fn Faults.number(mut f: Faults, v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(found) = given(v, key) else { return .None }
+    let number = found.as_f64()
+    if number.is_none() { f.note(key, wrong_type(found, "f64")) }
+    number
+}
+
+fn Faults.whole(mut f: Faults, v: std.json.Value, key: str, kind: Whole) -> Option<i64> {
+    let .Some(found) = given(v, key) else { return .None }
+    .Some(whole_from(found, kind) catch { Error { message } => {
+        f.note(key, message)
+        return .None
+    } })
+}
+
+fn Faults.count(mut f: Faults, v: std.json.Value, key: str) -> Option<u32> {
+    let .Some(n) = f.whole(v, key, U32) else { return .None }
+    .Some(n.to_u32())
+}
+
+/// A count that is 0 when it is missing, but can't be null.
+fn Faults.count_or_zero(mut f: Faults, v: std.json.Value, key: str) -> u32 {
+    if v.get_view(key) is .Some(found) { if found.is_null() { f.note(key, wrong_type(found, "u32")) } }
+    f.count(v, key) ?? 0
+}
+
+fn Faults.need_whole(mut f: Faults, v: std.json.Value, key: str, kind: Whole) -> i64 {
+    if !f.need(v, key) { return 0 }
+    if v.get_view(key) is .Some(found) { if found.is_null() { f.note(key, wrong_type(found, kind.name)) } }
+    f.whole(v, key, kind) ?? 0
+}
+
+fn Faults.position(mut f: Faults, v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(n) = f.whole(v, key, USIZE) else { return .None }
+    .Some(n.to_u64())
+}
+
+/// Any value, or none for null.
+fn some_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let .Some(found) = given(v, key) else { return .None }
+    .Some(found.to_owned())
+}
+
+/// A list of texts. `misses` says what a field that isn't there is: nothing at all, or an empty list.
+fn Faults.texts(mut f: Faults, v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(found) = given(v, key) else { return .None }
+    let std.json.Value.List { items } = found else {
+        f.note(key, wrong_type(found, "a sequence"))
+        return .None
+    }
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() {
+        let .Some(text) = items[i].as_str() else {
+            f.note(key, wrong_type(items[i], "a string"))
+            return .None
+        }
+        out.push(text)
+    }
+    .Some(out)
+}
+
+/// A list of texts that is empty when it is missing, but can't be null.
+fn Faults.texts_or_none(mut f: Faults, v: std.json.Value, key: str) -> Vec<str> {
+    if v.get_view(key) is .Some(found) { if found.is_null() { f.note(key, wrong_type(found, "a sequence")) } }
+    f.texts(v, key) ?? []
+}
+
+/// The values of an object in the order of their names, each name once.
+fn Faults.named(mut f: Faults, v: std.json.Value, key: str) -> Option<Vec<NamedValue>> {
+    let .Some(found) = given(v, key) else { return .None }
+    let std.json.Value.Object { keys, values } = found else {
+        f.note(key, wrong_type(found, "a map"))
+        return .None
+    }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..keys.len() { places.insert(keys[i].clone(), i) }
+    let out: Vec<NamedValue> = Vec.with_capacity<NamedValue>(keys.len())
+    places.for_each() { name, place => out.push(NamedValue { name: name.clone(), value: values[place].clone() }) }
+    .Some(out)
+}
+
+/// A number or a word.
+fn Faults.size(mut f: Faults, v: std.json.Value, key: str) -> Option<Size> {
+    let .Some(found) = given(v, key) else { return .None }
+    if found.as_f64() is .Some(number) { return .Some(.Number(number)) }
+    if found.as_str() is .Some(word) { return .Some(.Word(word)) }
+    f.note(key, "data did not match any variant of untagged enum Size")
+    .None
+}
+
+fn column_from(v: std.json.Value) -> Column fails { Error } {
+    if whole_of(v) is .Some(n) { if n >= 0 && n <= U32.high { return .Number(n.to_u32()) } }
+    if v.as_str() is .Some(letters) { return .Letters(letters) }
+    fail error("data did not match any variant of untagged enum Column")
+}
+
+fn Faults.need_column(mut f: Faults, v: std.json.Value) -> Column {
+    if !f.need(v, "at") { return .Number(0) }
+    let .Some(found) = v.get_view("at") else { return .Number(0) }
+    column_from(found) catch { Error { message } => {
+        f.note("at", message)
+        return .Number(0)
+    } }
+}
+
+/// A list of objects.
+fn Faults.items<T>(mut f: Faults, v: std.json.Value, key: str, read: std.json.Value -> Result<T, Error>) -> Option<Vec<T>> {
+    let .Some(found) = given(v, key) else { return .None }
+    let std.json.Value.List { items } = found else {
+        f.note(key, wrong_type(found, "a sequence"))
+        return .None
+    }
+    let out: Vec<T> = []
+    for i in 0..items.len() {
+        match (read(items[i])) {
+            .Ok(item) => out.push(item)
+            .Err(Error { message }) => {
+                f.note(key, message)
+                return .None
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn Faults.cells(mut f: Faults, v: std.json.Value) -> CellRange { CellRange { range: f.need_text(v, "range"), sheet: f.text(v, "sheet") } }
+
+const WHATS: [str; 5] = ["all", "contents", "values", "formats", "validation"]
+
+fn Faults.what(mut f: Faults, v: std.json.Value) -> What {
+    let .Some(found) = v.get_view("what") else { return .All }
+    let .Some(word) = found.as_str() else {
+        f.note("what", wrong_type(found, "string or map"))
+        return .All
+    }
+    match word {
+        "all" => .All
+        "contents" => .Contents
+        "values" => .Values
+        "formats" => .Formats
+        "validation" => .Validation
+        _ => {
+            f.note("what", unknown_word("variant", word, WHATS))
+            .All
+        }
+    }
+}
+
+const BORDERS: [str; 9] = ["all", "outline", "inside", "inside_horizontal", "inside_vertical", "top", "bottom", "left", "right"]
+
+fn borders_from(v: std.json.Value) -> BorderSpec fails { Error } {
+    if !v.is_object() { fail error(wrong_type(v, "struct BorderSpec")) }
+    let f = Faults {}
+    f.know(v, BORDERS, [])
+    let spec = BorderSpec {
+        all: f.text(v, "all")
+        outline: f.text(v, "outline")
+        inside: f.text(v, "inside")
+        inside_horizontal: f.text(v, "inside_horizontal")
+        inside_vertical: f.text(v, "inside_vertical")
+        top: f.text(v, "top")
+        bottom: f.text(v, "bottom")
+        left: f.text(v, "left")
+        right: f.text(v, "right")
+    }
+    f.settle()?
+    spec
+}
+
+fn gradient_from(v: std.json.Value) -> Gradient fails { Error } {
+    if !v.is_object() { fail error(wrong_type(v, "struct Gradient")) }
+    let f = Faults {}
+    f.know(v, ["angle", "colors"], [])
+    if v.get_view("angle") is .Some(angle) { if angle.is_null() { f.note("angle", wrong_type(angle, "f64")) } }
+    if v.get_view("colors") is .Some(colors) { if colors.is_null() { f.note("colors", wrong_type(colors, "a sequence")) } }
+    let _ = f.need(v, "colors")
+    let gradient = Gradient { angle: f.number(v, "angle") ?? 0.0, colors: f.texts(v, "colors") ?? [] }
+    f.settle()?
+    gradient
+}
+
+const LOOKS: [str; 22] = [
+    "number_format", "bold", "italic", "underline", "strike", "font", "size", "color", "script", "fill", "align", "valign", "wrap",
+    "shrink", "indent", "rotation", "borders", "locked", "hide_formula", "pattern", "pattern_color", "gradient",
+]
+
+/// Reads a look. `others` are fields of the operation that it stands in.
+fn look_from(v: std.json.Value, others: [str]) -> Look fails { Error } {
+    if !v.is_object() { fail error(wrong_type(v, "struct Look")) }
+    let f = Faults {}
+    f.know(v, LOOKS, others)
+    let look = Look {
+        number_format: f.text(v, "number_format")
+        bold: f.bit(v, "bold")
+        italic: f.bit(v, "italic")
+        underline: f.bit(v, "underline")
+        strike: f.bit(v, "strike")
+        font: f.text(v, "font")
+        size: f.number(v, "size")
+        color: f.text(v, "color")
+        script: f.text(v, "script")
+        fill: f.text(v, "fill")
+        align: f.text(v, "align")
+        valign: f.text(v, "valign")
+        wrap: f.bit(v, "wrap")
+        shrink: f.bit(v, "shrink")
+        rotation: f.whole(v, "rotation", I16)
+        locked: f.bit(v, "locked")
+        hide_formula: f.bit(v, "hide_formula")
+        pattern: f.text(v, "pattern")
+        pattern_color: f.text(v, "pattern_color")
+    }
+    if f.whole(v, "indent", U8) is .Some(n) { look.indent = .Some(n.to_u32()) }
+    if given(v, "borders") is .Some(found) {
+        match (try borders_from(found)) {
+            .Ok(spec) => { look.borders = .Some(spec) }
+            .Err(Error { message }) => f.note("borders", message)
+        }
+    }
+    if given(v, "gradient") is .Some(found) {
+        match (try gradient_from(found)) {
+            .Ok(gradient) => { look.gradient = .Some(gradient) }
+            .Err(Error { message }) => f.note("gradient", message)
+        }
+    }
+    f.settle()?
+    look
+}
+
+/// The look of an operation whose looks stand next to the rest.
+fn Faults.look(mut f: Faults, v: std.json.Value, others: [str]) -> Look {
+    look_from(v, others) catch { Error { message } => {
+        f.note("look", message)
+        return Look {}
+    } }
+}
+
+const RULES: [str; 11] = ["cell", "formula", "text", "top", "average", "duplicates", "blanks", "errors", "color_scale", "data_bar", "icons"]
+
+fn condition_from(v: std.json.Value) -> Condition fails { Error } {
+    if !v.is_object() { fail error(wrong_type(v, "internally tagged enum Rule")) }
+    let .Some(tag) = v.get_view("type") else { fail error("missing field `type`") }
+    let kind = tag.as_str() ?? fail error(wrong_type(tag, "variant identifier"))
+    let f = Faults {}
+    let rule: Condition = match kind {
+        "cell" => {
+            f.know(v, ["operator", "value", "value2"], ["type"])
+            let operator = f.need_text(v, "operator")
+            let _ = f.need(v, "value")
+            let value: std.json.Value = .Null
+            if v.get_view("value") is .Some(found) { value = found.to_owned() }
+            .Cell { operator, value, value2: some_value(v, "value2") }
+        }
+        "formula" => {
+            f.know(v, ["formula"], ["type"])
+            .Formula { formula: f.need_text(v, "formula") }
+        }
+        "text" => {
+            f.know(v, ["operator", "text"], ["type"])
+            .Text { operator: f.text(v, "operator"), text: f.need_text(v, "text") }
+        }
+        "top" => {
+            f.know(v, ["count", "percent", "bottom"], ["type"])
+            .Top { count: f.count(v, "count"), percent: f.bit(v, "percent") ?? false, bottom: f.bit(v, "bottom") ?? false }
+        }
+        "average" => {
+            f.know(v, ["below"], ["type"])
+            .Average { below: f.bit(v, "below") ?? false }
+        }
+        "duplicates" => {
+            f.know(v, ["unique"], ["type"])
+            .Duplicates { unique: f.bit(v, "unique") ?? false }
+        }
+        "blanks" => {
+            f.know(v, ["filled"], ["type"])
+            .Blanks { filled: f.bit(v, "filled") ?? false }
+        }
+        "errors" => {
+            f.know(v, [], ["type"])
+            .Errors
+        }
+        "color_scale" => {
+            f.know(v, ["colors"], ["type"])
+            let _ = f.need(v, "colors")
+            .ColorScale { colors: f.texts_or_none(v, "colors") }
+        }
+        "data_bar" => {
+            f.know(v, ["color"], ["type"])
+            .DataBar { color: f.text(v, "color") }
+        }
+        "icons" => {
+            f.know(v, ["set", "reverse"], ["type"])
+            .Icons { set: f.text(v, "set"), reverse: f.bit(v, "reverse") ?? false }
+        }
+        _ => fail error(unknown_word("variant", kind, RULES))
+    }
+    f.settle()?
+    rule
+}
+
+const SORT_KEYS: [str; 7] = ["column", "row", "descending", "order", "fill", "font_color", "text_as_numbers"]
+
+fn sort_key_from(v: std.json.Value) -> SortKey fails { Error } {
+    if !v.is_object() { fail error(wrong_type(v, "struct SortKey")) }
+    let f = Faults {}
+    f.know(v, SORT_KEYS, [])
+    let key = SortKey {
+        row: f.count(v, "row")
+        descending: f.is_on(v, "descending")
+        order: f.texts_or_none(v, "order")
+        fill: f.text(v, "fill")
+        font_color: f.text(v, "font_color")
+        text_as_numbers: f.is_on(v, "text_as_numbers")
+    }
+    if given(v, "column") is .Some(found) {
+        match (try column_from(found)) {
+            .Ok(column) => { key.column = .Some(column) }
+            .Err(Error { message }) => f.note("column", message)
+        }
+    }
+    f.settle()?
+    key
+}
+
+const FILTERS: [str; 14] = ["column", "values", "dates", "blanks", "where", "any", "top", "bottom", "percent", "fill", "font_color", "average", "period", "hide_button"]
+
+fn column_filter_from(v: std.json.Value) -> ColumnFilter fails { Error } {
+    if !v.is_object() { fail error(wrong_type(v, "struct ColumnFilter")) }
+    let f = Faults {}
+    f.know(v, FILTERS, [])
+    let column: Column = .Number(0)
+    if f.need(v, "column") {
+        if v.get_view("column") is .Some(found) {
+            match (try column_from(found)) {
+                .Ok(own) => { column = own }
+                .Err(Error { message }) => f.note("column", message)
+            }
+        }
+    }
+    let filter = ColumnFilter {
+        column
+        values: f.texts_or_none(v, "values")
+        dates: f.texts_or_none(v, "dates")
+        blanks: f.is_on(v, "blanks")
+        conditions: f.texts_or_none(v, "where")
+        any: f.is_on(v, "any")
+        top: f.count(v, "top")
+        bottom: f.count(v, "bottom")
+        percent: f.is_on(v, "percent")
+        fill: f.text(v, "fill")
+        font_color: f.text(v, "font_color")
+        average: f.text(v, "average")
+        period: f.text(v, "period")
+        hide_button: f.bit(v, "hide_button")
+    }
+    f.settle()?
+    filter
+}
+
+fn margins_from(v: std.json.Value) -> PageMargins fails { Error } {
+    if !v.is_object() { fail error(wrong_type(v, "struct Margins")) }
+    let f = Faults {}
+    f.know(v, ["left", "right", "top", "bottom", "header", "footer"], [])
+    let margins = PageMargins {
+        left: f.number(v, "left")
+        right: f.number(v, "right")
+        top: f.number(v, "top")
+        bottom: f.number(v, "bottom")
+        header: f.number(v, "header")
+        footer: f.number(v, "footer")
+    }
+    f.settle()?
+    margins
+}
+
+const VIEW: [str; 6] = ["op", "sheet", "hidden", "tab_color", "gridlines", "active"]
+const VIEW_MORE: [str; 8] = ["very_hidden", "zoom", "headings", "zeros", "formulas", "mode", "corner", "tabs"]
+
+fn view_from(v: std.json.Value) -> ViewChange fails { Error } {
+    let more = Faults {}
+    more.know(v, VIEW_MORE, VIEW)
+    let f = Faults {}
+    let change = ViewChange {
+        sheet: f.text(v, "sheet")
+        hidden: f.bit(v, "hidden")
+        tab_color: f.text(v, "tab_color")
+        gridlines: f.bit(v, "gridlines")
+        active: f.bit(v, "active")
+        very_hidden: more.bit(v, "very_hidden")
+        zoom: more.count(v, "zoom")
+        headings: more.bit(v, "headings")
+        zeros: more.bit(v, "zeros")
+        formulas: more.bit(v, "formulas")
+        mode: more.text(v, "mode")
+        corner: more.text(v, "corner")
+        tabs: more.bit(v, "tabs")
+    }
+    if !more.message.is_empty() { f.note("view", more.message) }
+    f.settle()?
+    change
+}
+
+const CHECK: [str; 10] = ["op", "range", "sheet", "type", "list", "operator", "value", "value2", "message", "allow_other"]
+const CHECK_MORE: [str; 7] = ["title", "error_title", "error", "style", "ignore_blank", "dropdown", "show_message"]
+
+fn check_from(v: std.json.Value) -> NewCheck fails { Error } {
+    let more = Faults {}
+    more.know(v, CHECK_MORE, CHECK)
+    let f = Faults {}
+    let cells = f.cells(v)
+    let check = NewCheck {
+        cells
+        kind: f.need_text(v, "type")
+        list: some_value(v, "list")
+        operator: f.text(v, "operator")
+        value: some_value(v, "value")
+        value2: some_value(v, "value2")
+        message: f.text(v, "message")
+        allow_other: f.is_on(v, "allow_other")
+        title: more.text(v, "title")
+        error_title: more.text(v, "error_title")
+        error: more.text(v, "error")
+        style: more.text(v, "style")
+        ignore_blank: more.bit(v, "ignore_blank")
+        dropdown: more.bit(v, "dropdown")
+        show_message: more.bit(v, "show_message")
+    }
+    if !more.message.is_empty() { f.note("more", more.message) }
+    f.settle()?
+    check
+}
+
+const PAGE: [str; 14] = [
+    "op", "sheet", "orientation", "paper", "fit_width", "fit_height", "scale", "print_area", "repeat_rows", "repeat_columns", "gridlines", "center",
+    "header", "footer",
+]
+const PAGE_MORE: [str; 10] = [
+    "margins", "center_vertically", "headings", "black_and_white", "draft", "across_first", "first_page", "row_breaks", "column_breaks", "no_fit",
+]
+
+fn page_from(v: std.json.Value) -> PageChange fails { Error } {
+    let more = Faults {}
+    more.know(v, PAGE_MORE, PAGE)
+    let f = Faults {}
+    let page = PageChange {
+        sheet: f.text(v, "sheet")
+        orientation: f.text(v, "orientation")
+        paper: f.text(v, "paper")
+        fit_width: f.count(v, "fit_width")
+        fit_height: f.count(v, "fit_height")
+        scale: f.count(v, "scale")
+        print_area: f.text(v, "print_area")
+        repeat_rows: f.text(v, "repeat_rows")
+        repeat_columns: f.text(v, "repeat_columns")
+        gridlines: f.bit(v, "gridlines")
+        center: f.bit(v, "center")
+        header: f.text(v, "header")
+        footer: f.text(v, "footer")
+        center_vertically: more.bit(v, "center_vertically")
+        headings: more.bit(v, "headings")
+        black_and_white: more.bit(v, "black_and_white")
+        draft: more.bit(v, "draft")
+        across_first: more.bit(v, "across_first")
+        row_breaks: more.items(v, "row_breaks") { item => try row_from(item) }
+        column_breaks: more.texts(v, "column_breaks")
+        no_fit: more.is_on(v, "no_fit")
+    }
+    if v.get_view("first_page").is_some() { page.first_page = .Some(more.count(v, "first_page")) }
+    if given(v, "margins") is .Some(found) {
+        match (try margins_from(found)) {
+            .Ok(margins) => { page.margins = .Some(margins) }
+            .Err(Error { message }) => more.note("margins", message)
+        }
+    }
+    if !more.message.is_empty() { f.note("more", more.message) }
+    f.settle()?
+    page
+}
+
+fn row_from(v: std.json.Value) -> u32 fails { Error } { whole_from(v, U32)?.to_u32() }
+
+fn values_from(v: std.json.Value) -> Vec<std.json.Value> fails { Error } {
+    let std.json.Value.List { items } = v else { fail error(wrong_type(v, "a sequence")) }
+    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(items.len())
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+/// Reads the fields of an operation whose name is known.
+fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
+    let f = Faults {}
+    let op: [str; 1] = ["op"]
+    let action: Action = match name {
+        "set" => {
+            f.know(v, ["range", "sheet", "value", "values", "cells", "as_typed", "array"], op)
+            let value: Option<std.json.Value> = if v.get_view("value") is .Some(found) { .Some(found.to_owned()) } else { .None }
+            .Set(SetCells {
+                range: f.text(v, "range")
+                sheet: f.text(v, "sheet")
+                value
+                values: f.items(v, "values") { row => try values_from(row) }
+                cells: f.named(v, "cells")
+                as_typed: f.is_on(v, "as_typed")
+                array: f.is_on(v, "array")
+            })
+        }
+        "clear" => {
+            f.know(v, ["range", "sheet", "what"], op)
+            .Clear(ClearCells { cells: f.cells(v), what: f.what(v) })
+        }
+        "copy" => {
+            f.know(v, ["from", "to", "sheet", "what"], op)
+            .Copy(CopyCells { from: f.need_text(v, "from"), to: f.need_text(v, "to"), sheet: f.text(v, "sheet"), what: f.what(v) })
+        }
+        "move" => {
+            f.know(v, ["from", "to", "sheet"], op)
+            .Move(MoveCells { from: f.need_text(v, "from"), to: f.need_text(v, "to"), sheet: f.text(v, "sheet") })
+        }
+        "replace" => {
+            f.know(v, ["find", "replace", "range", "sheet", "whole_cell", "match_case"], op)
+            .Replace(ReplaceText {
+                find: f.need_text(v, "find")
+                replace: f.need_text(v, "replace")
+                range: f.text(v, "range")
+                sheet: f.text(v, "sheet")
+                whole_cell: f.is_on(v, "whole_cell")
+                match_case: f.is_on(v, "match_case")
+            })
+        }
+        "sort" => {
+            f.know(v, ["range", "sheet", "by", "header", "match_case", "across"], op)
+            let cells = f.cells(v)
+            if f.need(v, "by") { if v.get_view("by") is .Some(by) { if by.is_null() { f.note("by", wrong_type(by, "a sequence")) } } }
+            .Sort(SortCells {
+                cells
+                by: f.items(v, "by") { key => try sort_key_from(key) } ?? []
+                header: f.is_on(v, "header")
+                match_case: f.is_on(v, "match_case")
+                across: f.is_on(v, "across")
+            })
+        }
+        "insert_rows" | "delete_rows" => {
+            f.know(v, ["sheet", "at", "count"], op)
+            let change = RowChange { sheet: f.text(v, "sheet"), at: f.need_whole(v, "at", U32).to_u32(), count: f.count(v, "count") }
+            if name == "insert_rows" { .InsertRows(change) } else { .DeleteRows(change) }
+        }
+        "insert_columns" | "delete_columns" => {
+            f.know(v, ["sheet", "at", "count"], op)
+            let change = ColumnChange { sheet: f.text(v, "sheet"), at: f.need_column(v), count: f.count(v, "count") }
+            if name == "insert_columns" { .InsertColumns(change) } else { .DeleteColumns(change) }
+        }
+        "add_sheet" => {
+            f.know(v, ["name", "position"], op)
+            .AddSheet(NewSheet { name: f.need_text(v, "name"), position: f.position(v, "position") })
+        }
+        "rename_sheet" => {
+            f.know(v, ["sheet", "name"], op)
+            .RenameSheet(SheetRename { sheet: f.need_text(v, "sheet"), name: f.need_text(v, "name") })
+        }
+        "delete_sheet" => {
+            f.know(v, ["sheet"], op)
+            .DeleteSheet(f.need_text(v, "sheet"))
+        }
+        "move_sheet" => {
+            f.know(v, ["sheet", "position"], op)
+            .MoveSheet(SheetMove { sheet: f.need_text(v, "sheet"), position: f.need_whole(v, "position", USIZE).to_u64() })
+        }
+        "sheet_view" => .SheetView(view_from(v)?)
+        "copy_sheet" => {
+            f.know(v, ["sheet", "name", "position"], op)
+            .CopySheet(SheetCopy { sheet: f.need_text(v, "sheet"), name: f.text(v, "name"), position: f.position(v, "position") })
+        }
+        "protect_sheet" => {
+            f.know(v, ["sheet", "password", "allow"], op)
+            .ProtectSheet(SheetLock { sheet: f.text(v, "sheet"), password: f.text(v, "password"), allow: f.texts(v, "allow") })
+        }
+        "unprotect_sheet" => {
+            f.know(v, ["sheet", "password"], op)
+            .UnprotectSheet(SheetUnlock { sheet: f.text(v, "sheet"), password: f.text(v, "password") })
+        }
+        "protect_workbook" | "unprotect_workbook" => {
+            f.know(v, ["password"], op)
+            let password = f.text(v, "password")
+            if name == "protect_workbook" { .ProtectWorkbook(password) } else { .UnprotectWorkbook(password) }
+        }
+        "allow_edits" => {
+            f.know(v, ["sheet", "name", "range", "password"], op)
+            .AllowEdits(OpenCells { sheet: f.text(v, "sheet"), name: f.need_text(v, "name"), range: f.text(v, "range"), password: f.text(v, "password") })
+        }
+        "document_properties" => {
+            f.know(v, ["title", "subject", "keywords", "comments", "category", "custom"], op)
+            .DocumentProperties(PropertyChange {
+                title: f.text(v, "title")
+                subject: f.text(v, "subject")
+                keywords: f.text(v, "keywords")
+                comments: f.text(v, "comments")
+                category: f.text(v, "category")
+                custom: f.named(v, "custom")
+            })
+        }
+        "note" => {
+            f.know(v, ["range", "sheet", "text", "author", "visible", "width", "height"], op)
+            .Note(NoteChange {
+                cells: f.cells(v)
+                text: f.text_or_null(v, "text")
+                author: f.text(v, "author")
+                visible: f.bit(v, "visible")
+                width: f.number(v, "width")
+                height: f.number(v, "height")
+            })
+        }
+        "format" => {
+            let cells = f.cells(v)
+            .Format(FormatCells { cells, look: f.look(v, ["op", "range", "sheet"]) })
+        }
+        "format_text" => {
+            let cells = f.cells(v)
+            let look = f.look(v, ["op", "range", "sheet", "start", "length"])
+            .FormatText(FormatLetters { cells, start: f.count(v, "start"), length: f.count(v, "length"), look })
+        }
+        "merge" => {
+            f.know(v, ["range", "sheet", "across"], op)
+            .Merge(MergeCells { cells: f.cells(v), across: f.is_on(v, "across") })
+        }
+        "unmerge" | "clear_conditional_formats" | "clear_validation" => {
+            f.know(v, ["range", "sheet"], op)
+            let cells = f.cells(v)
+            match name {
+                "unmerge" => .Unmerge(cells)
+                "clear_validation" => .ClearValidation(cells)
+                _ => .ClearConditionalFormats(cells)
+            }
+        }
+        "columns" => {
+            f.know(v, ["columns", "sheet", "width", "hidden"], op)
+            .Columns(ColumnLook { columns: f.need_text(v, "columns"), sheet: f.text(v, "sheet"), width: f.size(v, "width"), hidden: f.bit(v, "hidden") })
+        }
+        "rows" => {
+            f.know(v, ["rows", "sheet", "height", "hidden"], op)
+            .Rows(RowLook { rows: f.need_text(v, "rows"), sheet: f.text(v, "sheet"), height: f.size(v, "height"), hidden: f.bit(v, "hidden") })
+        }
+        "outline" => {
+            f.know(
+                v
+                ["rows", "columns", "sheet", "by", "level", "collapsed", "show_rows", "show_columns", "summary_below", "summary_right", "clear"]
+                op
+            )
+            .Outline(OutlineChange {
+                rows: f.text(v, "rows")
+                columns: f.text(v, "columns")
+                sheet: f.text(v, "sheet")
+                by: f.whole(v, "by", I32)
+                level: small(f.whole(v, "level", U8))
+                collapsed: f.bit(v, "collapsed")
+                show_rows: small(f.whole(v, "show_rows", U8))
+                show_columns: small(f.whole(v, "show_columns", U8))
+                summary_below: f.bit(v, "summary_below")
+                summary_right: f.bit(v, "summary_right")
+                clear: f.is_on(v, "clear")
+            })
+        }
+        "freeze" => {
+            f.know(v, ["sheet", "rows", "columns"], op)
+            .Freeze(FrozenPart { sheet: f.text(v, "sheet"), rows: f.count_or_zero(v, "rows"), columns: f.count_or_zero(v, "columns") })
+        }
+        "auto_filter" => {
+            f.know(v, ["range", "sheet", "remove", "columns"], op)
+            .AutoFilter(FilterChange {
+                range: f.text(v, "range")
+                sheet: f.text(v, "sheet")
+                remove: f.is_on(v, "remove")
+                columns: f.items(v, "columns") { column => try column_filter_from(column) }
+            })
+        }
+        "add_table" => {
+            f.know(v, ["range", "sheet", "name", "style"], op)
+            .AddTable(NewTable { cells: f.cells(v), name: f.text(v, "name"), style: f.text(v, "style") })
+        }
+        "resize_table" => {
+            f.know(v, ["name", "range"], op)
+            .ResizeTable(TableSize { name: f.need_text(v, "name"), range: f.need_text(v, "range") })
+        }
+        "change_table" => {
+            f.know(
+                v
+                ["name", "new_name", "style", "row_stripes", "column_stripes", "first_column", "last_column", "filter_button", "totals", "column_totals"]
+                op
+            )
+            .ChangeTable(TableChange {
+                name: f.need_text(v, "name")
+                new_name: f.text(v, "new_name")
+                style: f.text(v, "style")
+                row_stripes: f.bit(v, "row_stripes")
+                column_stripes: f.bit(v, "column_stripes")
+                first_column: f.bit(v, "first_column")
+                last_column: f.bit(v, "last_column")
+                filter_button: f.bit(v, "filter_button")
+                totals: f.bit(v, "totals")
+                column_totals: f.totals(v)
+            })
+        }
+        "add_table_column" => {
+            f.know(v, ["name", "at", "header"], op)
+            .AddTableColumn(NewTableColumn { name: f.need_text(v, "name"), at: f.count(v, "at"), header: f.text(v, "header") })
+        }
+        "delete_table_column" => {
+            f.know(v, ["name", "column"], op)
+            .DeleteTableColumn(TableColumnName { name: f.need_text(v, "name"), column: f.need_text(v, "column") })
+        }
+        "delete_table" => {
+            f.know(v, ["name"], op)
+            .DeleteTable(f.need_text(v, "name"))
+        }
+        "conditional_format" => {
+            f.know(v, ["range", "sheet", "rule", "format"], op)
+            let cells = f.cells(v)
+            let rule: Condition = .Errors
+            if f.need(v, "rule") { if v.get_view("rule") is .Some(found) {
+                match (try condition_from(found)) {
+                    .Ok(own) => { rule = own }
+                    .Err(Error { message }) => f.note("rule", message)
+                }
+            } }
+            let format: Option<Look> = .None
+            if given(v, "format") is .Some(found) {
+                match (try look_from(found, [])) {
+                    .Ok(look) => { format = .Some(look) }
+                    .Err(Error { message }) => f.note("format", message)
+                }
+            }
+            .ConditionalFormat(NewCondition { cells, rule, format })
+        }
+        "validation" => .Validation(check_from(v)?)
+        "define_name" => {
+            f.know(v, ["name", "refers_to", "sheet", "hidden", "comment"], op)
+            .DefineName(NameChange {
+                name: f.need_text(v, "name")
+                refers_to: f.text(v, "refers_to")
+                sheet: f.text(v, "sheet")
+                hidden: f.bit(v, "hidden")
+                comment: f.text(v, "comment")
+            })
+        }
+        "delete_name" => {
+            f.know(v, ["name", "sheet"], op)
+            .DeleteName(NamePlace { name: f.need_text(v, "name"), sheet: f.text(v, "sheet") })
+        }
+        "link" => {
+            f.know(v, ["range", "sheet", "address", "text", "tip"], op)
+            .Link(LinkChange { cells: f.cells(v), address: f.text_or_null(v, "address"), text: f.text(v, "text"), tip: f.text(v, "tip") })
+        }
+        "page_setup" => .PageSetup(page_from(v)?)
+        _ => .Later(v.clone())
+    }
+    f.settle()?
+    action
+}
+
+fn small(n: Option<i64>) -> Option<u32> { if n is .Some(own) { .Some(own.to_u32()) } else { .None } }
+
+fn Faults.totals(mut f: Faults, v: std.json.Value) -> Option<Vec<ColumnTotal>> {
+    let .Some(named) = f.named(v, "column_totals") else { return .None }
+    let out: Vec<ColumnTotal> = []
+    for own in named {
+        let .Some(total) = own.value.as_str() else {
+            f.note("column_totals", wrong_type(own.value, "a string"))
+            return .None
+        }
+        out.push(ColumnTotal { column: own.name.clone(), total })
+    }
+    .Some(out)
+}
+
+fn usage_of(name: str) -> Option<Usage> {
+    for own in USAGE { if own.name == name { return .Some(own.clone()) } }
+    if name == PASTE.name { return .Some(PASTE) }
+    if name == MACROS.name { return .Some(MACROS) }
+    .None
+}
+
+/// The fields of the operations that have a look next to them.
+fn has_look(v: std.json.Value, outer: [str]) -> bool {
+    let std.json.Value.Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() { if !contains_text(outer, keys[i]) { return true } }
+    false
+}
+
+fn op_name(v: std.json.Value) -> Option<str> {
+    let .Some(name) = v.get_view("op") else { return .None }
+    name.as_str()
+}
+
+fn op_from(v: std.json.Value) -> EditOp fails { Error } {
+    if !v.is_object() { fail error("An operation has to be an object with an \"op\".") }
+    let name = op_name(v) ?? fail error("\"op\" is missing. It names the operation, such as \"set\".")
+    let .Some(usage) = usage_of(name) else {
+        let names: Vec<str> = []
+        for own in USAGE { names.push(own.name.clone()) }
+        fail error("There is no operation \"$name\". Use one of: ${std.text.join(names, ", ")}.")
+    }
+    let is_plain = match name {
+        "format" => !has_look(v, ["op", "range", "sheet"])
+        "format_text" => !has_look(v, ["op", "range", "sheet", "start", "length"])
+        _ => false
+    }
+    if is_plain { fail error("Say what to change, such as \"bold\": true.") }
+    let action = action_from(name, v) catch { Error { message } => fail error("$message. It is written like this: ${usage.example} ${usage.more}") }
+    EditOp { name, action }
+}
+
+/// Reads a list of operations.
+pub fn parse_ops(v: std.json.Value) -> Vec<EditOp> fails { Error } {
+    let std.json.Value.List { items } = v else { fail error("\"operations\" has to be a list.") }
+    let out: Vec<EditOp> = Vec.with_capacity<EditOp>(items.len())
+    for i in 0..items.len() {
+        out.push(op_from(items[i]) catch { Error { message } => {
+            fail error("Operation ${i + 1} (${op_name(items[i]) ?? "?"}): $message Nothing was changed.")
+        } })
+    }
+    out
+}

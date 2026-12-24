@@ -1,0 +1,131 @@
+/// Defined names.
+namespace sheet_edit
+
+const FILTER_NAME: str = "_xlnm._FilterDatabase"
+
+/// Sets, replaces, or removes a defined name, and says whether it was there. `target` is in the form of the file.
+fn Editor.set_name(mut e: Editor, name: str, sheet: Option<u64>, target: Option<str>) -> bool {
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    if target.is_none() && e.file.package.trees[at].child(root, "definedNames").is_none() { return false }
+    let list = e.file.package.trees[at].ensure(root, "definedNames", sheet_files.WORKBOOK_ORDER)
+    let known: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.file.package.trees[at]
+    for item in x.elements(list) {
+        if x.whole(item, "localSheetId") == sheet && sheet_formulas.same_name(x.attr(item, "name") ?? "", name) { known.push(item) }
+    }
+    if target is .Some(formula) {
+        if known.is_empty() {
+            let item = e.file.package.trees[at].element_like(list, "definedName")
+            e.file.package.trees[at].set_attr(item, "name", name)
+            if sheet is .Some(own) { e.file.package.trees[at].set_attr(item, "localSheetId", "$own") }
+            if name == FILTER_NAME { e.file.package.trees[at].set_attr(item, "hidden", "1") }
+            e.file.package.trees[at].set_text(item, formula)
+            e.file.package.trees[at].append(list, item)
+        } else {
+            e.file.package.trees[at].set_text(known[0], formula)
+        }
+        e.old.frame = true
+    } else {
+        for item in known { e.file.package.trees[at].detach(item) }
+        if !known.is_empty() { e.old.frame = true }
+    }
+    if e.file.package.trees[at].first_element(list).is_none() { e.file.package.trees[at].detach(list) }
+    !known.is_empty()
+}
+
+const MAX_NAME: u64 = 255
+const MAX_COMMENT: u64 = 255
+
+/// The first characters of a text.
+fn first_chars(text: str, count: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..count {
+        if at >= text.len() { return text.clone() }
+        at += std.text.decode_char(text, at).len
+    }
+    text[0..at].clone()
+}
+
+/// A range with dollar signs, which stays where it is when a formula with it is copied.
+fn absolute(area: sheet_model.Area) -> str {
+    let (left, right) = (sheet_model.col_name(area.left), sheet_model.col_name(area.right))
+    if area.is_all_rows() { return "$$$left:$$$right" }
+    if area.is_all_cols() { return "$$${area.top + 1}:$$${area.bottom + 1}" }
+    let first = "$$$left$$${area.top + 1}"
+    if area.is_cell() { first } else { "$first:$$$right$$${area.bottom + 1}" }
+}
+
+/// Whether a text can be the name of a range or a table.
+fn is_name(name: str) -> bool {
+    if name.is_empty() || std.text.char_count(name) > MAX_NAME { return false }
+    let is_first = true
+    for c in name.chars() {
+        let is_fine = c == '_' || (if is_first { std.text.is_alphabetic(c) } else { c == '.' || std.text.is_alphanumeric(c) })
+        if !is_fine { return false }
+        is_first = false
+    }
+    if is_one_of(name, ["R", "C", "r", "c"]) || sheet_model.Area.parse(name).is_some() { return false }
+    // Words such as TRUE are something else in a formula.
+    sheet_formulas.uses_name(name, name)
+}
+
+fn Editor.define_name(mut e: Editor, op: NameChange) -> str fails { Error } {
+    if !is_name(op.name) {
+        fail error(
+            "\"${op.name}\" cannot be a name. Start with a letter, use letters, digits, and _, and do not look like a cell address.",
+        )
+    }
+    let scope: Option<u64> = .None
+    if op.sheet is .Some(sheet) { scope = .Some(e.find_sheet(sheet)?) }
+    if op.refers_to is .Some(refers_to) { let _ = e.set_name(op.name, scope, .Some(e.name_target(refers_to)?)) }
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    let entry: Option<office_files.NodeId> = .None
+    let x: view office_files.Xml = e.file.package.trees[at]
+    if x.child(root, "definedNames") is .Some(list) {
+        for item in x.elements(list) {
+            if entry.is_none() && x.whole(item, "localSheetId") == scope && sheet_formulas.same_name(x.attr(item, "name") ?? "", op.name) {
+                entry = .Some(item)
+            }
+        }
+    }
+    let item = entry ?? fail error("There is no name \"${op.name}\". Say what it stands for with \"refers_to\".")
+    if op.hidden.is_some() || op.comment.is_some() { e.old.frame = true }
+    set_flag(mut e.file.package.trees[at], item, "hidden", op.hidden, .Off)
+    if op.comment is .Some(text) {
+        if text.is_empty() { e.file.package.trees[at].remove_attr(item, "comment") } else {
+            e.file.package.trees[at].set_attr(item, "comment", first_chars(text, MAX_COMMENT))
+        }
+    }
+    let target = e.file.package.trees[at].text(item)
+    if op.refers_to.is_some() { e.touch_users() { formula => sheet_formulas.uses_name(formula, op.name) } }
+    "Defined the name \"${op.name}\" as $target."
+}
+
+/// What a name stands for, in the form of the file.
+fn Editor.name_target(e: Editor, refers_to: str) -> str fails { Error } {
+    let text = sheet_model.trim(refers_to)
+    while text.starts_with("=") { text = text[1..] }
+    let parts = sheet_parts.split_range(text) catch { sheet_parts.Error { message } => fail error(message) }
+    // Without dollar signs a name would count from the cell that uses it.
+    if sheet_model.Area.parse(parts.cells.replace("$$", "")) is .Some(area) {
+        let sheet = parts.sheet ?? fail error("Say which sheet ${parts.cells} is on, as in \"Data!${parts.cells}\".")
+        return "${e.quoted_name(e.find_sheet(sheet)?)}!${absolute(area)}"
+    }
+    sheet_formulas.check(text) catch { sheet_formulas.Error { message } => fail error(message) }
+    sheet_formulas.to_file(text.to_owned(), .None)
+}
+
+fn Editor.delete_name(mut e: Editor, op: NamePlace) -> str fails { Error } {
+    let scope: Option<u64> = .None
+    if op.sheet is .Some(sheet) { scope = .Some(e.find_sheet(sheet)?) }
+    if op.name.starts_with("_xlnm") || !e.set_name(op.name, scope, .None) {
+        if op.sheet is .Some(sheet) { fail error("There is no name \"${op.name}\" for sheet \"$sheet\".") }
+        fail error(
+            "There is no name \"${op.name}\" for the whole workbook. Say which \"sheet\" it belongs to if it is one of a sheet.",
+        )
+    }
+    e.touch_users() { formula => sheet_formulas.uses_name(formula, op.name) }
+    "Deleted the name \"${op.name}\"."
+}

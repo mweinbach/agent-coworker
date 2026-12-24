@@ -1,0 +1,302 @@
+/// The tests that Rust has for cells that are cut and put in another place.
+namespace sheet_edit
+
+fn moved(mut e: Editor, start: str, to: str) fails { Error } {
+    let _ = e.does("{\"op\":\"move\",\"from\":\"$start\",\"to\":\"$to\"}")?
+}
+
+fn refusal(mut e: Editor, start: str, to: str) -> str { e.failure("{\"op\":\"move\",\"from\":\"$start\",\"to\":\"$to\"}") }
+
+test "formulas on every sheet follow moved cells" {
+    let e = budget()?
+    let start = e.version()
+    moved(mut e, "Budget!D2:D5", "F3")?
+    assert e.formula(0, "F3") == "B2*C2" && e.formula(0, "F6") == "SUM(F3:F5)" && e.formula(1, "A1") == "Budget!F6"
+    assert e.row("Budget", "F3:F6") == "201|200|20|421" && e.row("Budget", "D2:D5") == "|||" && e.row("Notes", "A1") == "421"
+    assert e.restore(start)
+    // The two places can overlap.
+    moved(mut e, "Budget!B2:C4", "C3")?
+    assert e.row("Budget", "C3:C5") == "2|4|1" && e.formula(0, "D2") == "C3*D3"
+}
+
+test "formulas keep their cells when either side goes to another sheet" {
+    let e = budget()?
+    let start = e.version()
+    moved(mut e, "Budget!B2:B4", "Notes!C7")?
+    assert e.formula(0, "D3") == "Notes!C8*C3" && e.row("Budget", "D2:D5") == "201|200|20|421"
+    assert e.restore(start)
+    moved(mut e, "Budget!D2:D4", "Notes!B1")?
+    assert e.formula(1, "B1") == "Budget!B2*Budget!C2" && e.formula(0, "D5") == "SUM(Notes!B1:B3)"
+    assert e.row("Notes", "A1:B1") == "421|201"
+    assert e.restore(start)
+    // A formula that arrives where its cells are needs no name for them.
+    moved(mut e, "Budget!D5", "Notes!D5")?
+    moved(mut e, "Budget!D2:D4", "Notes!D2")?
+    assert e.formula(1, "D5") == "SUM(Notes!D2:D4)" && e.row("Notes", "D5") == "421"
+}
+
+test "ranges grow with their end and lose what is replaced" {
+    let e = budget()?
+    let start = e.version()
+    for (from, to, wanted) in [("Budget!D4", "D8", "SUM(D2:D8)"), ("Budget!D2", "D1", "SUM(D1:D4)"), ("Budget!D3", "F3", "SUM(D2:D4)"), ("Budget!A2:A4", "D2", "SUM(#REF!)")] {
+        moved(mut e, from, to)?
+        assert e.formula(0, "D5") == wanted
+        assert e.restore(start)
+    }
+    moved(mut e, "Budget!A2", "B2")?
+    assert e.formula(0, "D2") == "#REF!*C2" && e.row("Budget", "D2") == "#REF!"
+}
+
+test "names and rules follow moved cells" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"define_name","name":"Prices","refers_to":"Budget!$C$2:$C$4"},{"op":"conditional_format","range":"Budget!C2:C4","rule":{"type":"formula","formula":"=C2>$B2"},"format":{"fill":"#FF0000"}},{"op":"validation","range":"Budget!B2:B4","type":"list","list":"=$C$2:$C$4"},{"op":"set","range":"Notes!A2","value":"=SUM(Prices)"}"##)?
+    let start = e.version()
+    for (to, name, part, away) in [("Budget!F12", r"Budget!$F$12:$F$14", SHEET1, r"$B2"), ("Notes!F12", r"Notes!$F$12:$F$14", SHEET2, r"Budget!$B2")] {
+        moved(mut e, "Budget!C2:C4", to)?
+        assert e.row("Notes", "A2") == "170.5"
+        assert e.part("xl/workbook.xml")?.contains(">$name</definedName>")
+        assert e.texts(SHEET1, "formula1")? == name
+        assert e.part(part)?.contains(r#"sqref="F12:F14""#)
+        assert e.texts(part, "formula")? == "F12>$away"
+        assert e.restore(start)
+    }
+}
+
+test "charts follow moved cells and their sheet" {
+    provide { std.sys.Host } {
+        let e = open_book(result_book("full")?)?
+        let start = e.version()
+        for (to, name) in [("Budget!J12", r"Budget!$J$12:$J$14"), ("Notes!J12", r"Notes!$J$12:$J$14")] {
+            moved(mut e, "Budget!C2:C4", to)?
+            assert e.part("xl/charts/chart1.xml")?.contains("<c:f>$name</c:f>")
+            assert e.restore(start)
+        }
+        moved(mut e, "Budget!A1:G25", "Budget!C11")?
+        let drawing = e.book.sheets[0].drawings[0].clone()
+        assert drawing.anchor.start.row == 12 && drawing.anchor.start.col == 7
+        assert e.part(SHEET1)?.contains(r#"<autoFilter ref="C11:F14""#)
+        assert e.part("xl/workbook.xml")?.contains(r"Budget!$C$11:$F$14")
+        assert e.restore(start)
+        // Text boxes follow the cell that they show.
+        let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":2},{"op":"rename_sheet","sheet":"Budget","name":"Plan 2"}"#)?
+        assert e.part("xl/drawings/drawing1.xml")?.contains(r#"textlink="'Plan 2'!$D$6""#)
+        assert e.part("xl/charts/chart1.xml")?.contains(r"<c:f>'Plan 2'!$C$3:$C$5</c:f>")
+    }
+}
+
+test "a part of a rule moves and the rest stays" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"formula","formula":"=B2>1"},"format":{"bold":true}}"#)?
+    moved(mut e, "Budget!B2", "Budget!G9")?
+    let xml = e.part(SHEET1)?
+    assert xml.contains(r#"sqref="B3:B4""#) && xml.contains(r#"sqref="G9""#)
+    let rules = e.texts(SHEET1, "formula")?.split("|")
+    rules.sort()
+    assert rules.len() == 2 && rules[0].starts_with("B3") && rules[1].starts_with("G9")
+}
+
+test "looks merges links and notes go along" {
+    let e = annotated()?
+    let _ = e.does(r##"{"op":"format","range":"Budget!A2","fill":"#00FF00"},{"op":"merge","range":"Budget!A7:B8"},{"op":"set","range":"Budget!A7","value":"Wide"}"##)?
+    moved(mut e, "Budget!A2:B8", "Budget!H12")?
+    let xml = e.part(SHEET1)?
+    assert xml.contains(r#"<mergeCell ref="H17:I18""#) && xml.contains(r#"<hyperlink ref="H12""#)
+    assert e.part("xl/comments1.xml")?.contains(r#"ref="H12""#)
+    let box = e.part("xl/drawings/vmlDrawing1.vml")?
+    assert box.contains("<x:Row>11</x:Row>") && box.contains("<x:Column>7</x:Column>")
+    let cell = e.book.sheets[0].cell(11, 7) ?? return
+    let extra = e.book.sheets[0].rows.extra(cell) ?? return
+    assert extra.rich.len() == 2 && cell.style != 0
+    assert e.book.sheets[0].style_at(1, 0) == 0
+    assert e.row("Budget", "H17") == "Wide"
+}
+
+fn notes_of(s: sheet_model.Sheet) -> str {
+    let out: Vec<str> = []
+    for c in s.comments { out.push("${sheet_model.cell_name(c.row, c.col)} ${c.author} ${c.text}") }
+    std.text.join(out, "|")
+}
+
+test "links and notes reach another sheet" {
+    let linked = budget()?
+    let _ = linked.does(r#"{"op":"link","range":"Budget!A2","address":"https://example.com/desk"}"#)?
+    moved(mut linked, "Budget!A2", "Notes!C3")?
+    assert !linked.part(SHEET1)?.contains("hyperlink ")
+    let xml = linked.part(SHEET2)?
+    assert xml.contains(r#"ref="C3""#) && xml.contains("r:id=")
+    assert linked.part("xl/worksheets/_rels/sheet2.xml.rels")?.contains("https://example.com/desk")
+
+    let e = annotated()?
+    moved(mut e, "Budget!A2:B2", "Notes!B5")?
+    assert notes_of(e.book.sheets[0]) == "" && notes_of(e.book.sheets[1]) == "B5 A About the desk"
+    assert e.part("xl/drawings/vmlDrawing2.vml")?.contains("<x:Row>4</x:Row><x:Column>1</x:Column>")
+    assert !e.part("xl/drawings/vmlDrawing1.vml")?.contains("ClientData")
+    assert e.part(SHEET2)?.contains("legacyDrawing")
+    let talk = e.part("xl/threadedComments/threadedComment2.xml")?
+    assert talk.contains(r#"ref="B5""#) && talk.contains(r#"id="{1}""#)
+    let away = e.version()
+    // Back again, in the parts that are there now. A note under the cells is replaced.
+    moved(mut e, "Notes!B5", "Budget!A2")?
+    assert notes_of(e.book.sheets[0]) == "A2 A About the desk"
+    assert count_of(e.part("xl/drawings/vmlDrawing1.vml")?, "ClientData>") == 1
+    let count: u64 = 0
+    for name in e.part_list()? { if name.contains("omments") { count += 1 } }
+    assert count == 4
+    assert e.restore(away)
+    moved(mut e, "Budget!A3", "Notes!B5")?
+    assert notes_of(e.book.sheets[1]) == ""
+}
+
+test "a whole table moves with what uses it" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"clear","range":"Budget!A5:D5"},{"op":"add_table","range":"Budget!A1:D4","name":"Costs"},{"op":"set","range":"Notes!A1","value":"=SUM(Costs[Total])"}"#)?
+    let start = e.version()
+    for (to, sheet, first, second) in [("Budget!F3", "Budget", 1u64, 0u64), ("Notes!F3", "Notes", 0u64, 1u64)] {
+        moved(mut e, "Budget!A1:D4", to)?
+        let table = e.part("xl/tables/table1.xml")?
+        assert table.contains(r#"ref="F3:I6""#) && !table.contains("A1:D4")
+        assert e.row("Notes", "A1") == "421" && e.formula_in(sheet, "I4") == "G4*H4"
+        assert count_of(e.part(SHEET1)?, "<tablePart ") == first && count_of(e.part(SHEET2)?, "<tablePart ") == second
+        assert e.restore(start)
+    }
+    assert refusal(mut e, "Budget!A1:D2", "Budget!J1").contains("only a part of table \"Costs\"")
+    assert refusal(mut e, "Notes!A1:D9", "Budget!A1").contains("in the way")
+    // Cells between the header and the end of the table are cells like any other.
+    moved(mut e, "Budget!B3", "Budget!B9")?
+    assert e.formula(0, "D3") == "B9*C3"
+}
+
+test "moves that would tear something apart are refused" {
+    let old = budget()?
+    let _ = old.run_text(r#"{"op":"merge","range":"Budget!F1:G2"},{"op":"set","range":"Budget!I1:I3","value":1}"#)?
+    let xml = old.part(SHEET1)?
+    let e = old.reopened([Swap { part: SHEET1, old: r#"<c r="I1"><v>1</v></c>"#, new: r#"<c r="I1"><f t="array" ref="I1:I3">B2:B4*2</f><v>1</v></c>"# }])?
+    assert xml.contains(r#"<c r="I2">"#)
+    for (from, to, wanted) in [
+        ("Budget!F1", "Budget!K1", "part of the merged cells F1:G2"), ("Budget!A1", "Budget!G2", "part of the merged cells F1:G2")
+        ("Budget!I2", "Budget!K1", "fills I1:I3"), ("Budget!A1", "Budget!I3", "fills I1:I3")
+        ("Budget!A1:B2", "Budget!XFD1", "past the edge"), ("Budget!A1:B2", "Budget!K1:K9", "does not fit")
+    ] { assert refusal(mut e, from, to).contains(wanted) }
+    moved(mut e, "Budget!F1:I3", "Budget!K5")?
+    assert e.row("Budget", "N5:N7") == "4|8|2"
+    let after = e.part(SHEET1)?
+    assert after.contains(r#"ref="N5:N7""#) && after.contains(r#"ref="K5:L6""#)
+}
+
+test "arrays that fill by themselves fill again at the new place" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"set","range":"Budget!F1","value":"=SORT(B2:B4)"},{"op":"set","range":"Budget!G1","value":"=SUM(F1#)"}"#)?
+    moved(mut e, "Budget!F1", "Notes!B4")?
+    assert e.row("Notes", "B4:B6") == "1|2|4" && e.row("Budget", "F1:G1") == "|7" && e.row("Budget", "F2:F3") == "|"
+}
+
+test "whole columns move with their width" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"columns","sheet":"Budget","columns":"B","width":30}"#)?
+    moved(mut e, "Budget!B:B", "Budget!H:H")?
+    assert e.formula(0, "D2") == "H2*C2" && e.row("Budget", "D5") == "421"
+    let old = e.book.sheets[0].column(1)
+    assert old is .None
+    let span = e.book.sheets[0].column(7) ?? return
+    assert span.width == .Some(30.0)
+}
+
+test "large blocks move quickly" {
+    let e = budget()?
+    let _ = e.run_text(r#"{"op":"set","range":"Budget!F1:J4000","value":"=B2*2"}"#)?
+    moved(mut e, "Budget!F1:J4000", "Notes!F1")?
+    assert e.formula(1, "F1") == "Budget!B2*2"
+}
+
+test "what a move does not touch stays as it was" {
+    let old = budget()?
+    let e = old.reopened([Swap { part: SHEET1, old: "</worksheet>", new: "$ODD</worksheet>" }])?
+    let start = e.version()
+    let before = e.part(SHEET1)?
+    for to in ["Budget!H1", "Notes!H1"] {
+        moved(mut e, "Budget!A1", to)?
+        assert e.part(SHEET1)?.contains(ODD)
+        assert e.restore(start)
+    }
+    moved(mut e, "Budget!A1:B2", "Budget!A1")?
+    assert e.part(SHEET1)? == before
+}
+
+test "small charts and newer rules follow to another sheet" {
+    let ext = r#"<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="expression" priority="3" id="{00000000-0001-0000-0000-000000000001}"><xm:f>Notes!A1&gt;B2</xm:f></x14:cfRule><xm:sqref>B2:B4</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext><ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroup type="column"><x14:sparklines><x14:sparkline><xm:f>Budget!B2:C2</xm:f><xm:sqref>F2</xm:sqref></x14:sparkline><x14:sparkline><xm:f>Budget!B3:C3</xm:f><xm:sqref>F3</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>"#
+    let old = budget()?
+    let e = old.reopened([Swap { part: SHEET1, old: "</worksheet>", new: "$ext</worksheet>" }])?
+    moved(mut e, "Budget!B2:F2", "Notes!B5")?
+    assert e.texts(SHEET1, "sqref")? == "B3:B4|F3"
+    assert e.texts(SHEET2, "sqref")? == "B5|F5"
+    assert e.texts(SHEET2, "f")?.ends_with("Notes!B5:C5")
+    assert e.part(SHEET2)?.contains(r#"type="column""#)
+}
+
+test "many notes move to another sheet quickly" {
+    let (authors, notes, boxes) = ("", "", "")
+    for i in 0..20000 {
+        authors.push("<author>Desk $i</author>")
+        notes.push("<comment ref=\"F${i + 1}\" authorId=\"$i\"><text><t>Note $i</t></text></comment>")
+        boxes.push(DESK_BOX[DESK_BOX.find("<v:shape ") ?? 0..DESK_BOX.find("</xml>") ?? 0].replace("<x:Row>1<", "<x:Row>$i<").replace("<x:Column>0<", "<x:Column>5<"))
+    }
+    let old = annotated()?
+    let whole = DESK_BOX[DESK_BOX.find("<v:shape ") ?? 0..DESK_BOX.find("</xml>") ?? 0].clone()
+    // The last number that a box can have must not stop the count.
+    let odd = r#"<v:shape id="_x0000_s18446744073709551615"/>"#
+    let e = old.reopened([
+        Swap { part: "xl/comments1.xml", old: DESK_NOTE, new: "<comments xmlns=\"$MAIN\"><authors>$authors</authors><commentList>$notes</commentList></comments>" }
+        Swap { part: "xl/drawings/vmlDrawing1.vml", old: whole, new: "$odd$boxes" }
+    ])?
+    let _ = e.run_text(r#"{"op":"move","from":"Budget!F1:F20000","to":"Notes!B1"}"#)?
+    assert e.stale()? == ""
+    let all = e.book.sheets[1].comments.clone()
+    assert all.len() == 20000
+    for c in all { if c.row == 19999 { assert c.col == 1 && c.author == "Desk 19999" } }
+    assert count_of(e.part("xl/drawings/vmlDrawing2.vml")?, "</x:ClientData>") == 20000
+}
+
+/// Bytes with a few of them changed, taken out, or repeated.
+fn damaged(whole: [u8], mut r: Random) -> Vec<u8> {
+    let bytes = whole.to_vec()
+    for _ in 0..1 + r.below(3) {
+        if bytes.is_empty() { break }
+        let at = r.below(bytes.len())
+        let out: Vec<u8> = bytes[0..at].to_vec()
+        let kind = r.below(3)
+        let end = std.num.min(at + r.below(60), bytes.len())
+        if kind == 0 { out.push((32 + r.below(90)).to_u8()) }
+        if kind == 2 { for b in bytes[at..end] { out.push(b) } }
+        let rest = if kind == 0 { at + 1 } else if kind == 1 { end } else { at }
+        for b in bytes[rest..bytes.len()] { out.push(b) }
+        bytes = move out
+    }
+    bytes
+}
+
+/// The parts of a file, one of them damaged.
+fn with_damage(file: [u8], pick: str, mut r: Random) -> Vec<u8> fails { Error } {
+    let a = office_files.Archive.open(file.to_vec(), .Workbook) catch { office_files.Error { message } => fail error(message) }
+    let w = office_files.ArchiveWriter.new()
+    for name in a.names() {
+        let own = a.read(name) catch { office_files.Error { message } => fail error(message) }
+        w.add(name, if name == pick { damaged(own, mut r) } else { own }, false)
+    }
+    w.finish([]) catch { office_files.Error { message } => fail error(message) }
+}
+
+test "broken notes are refused or leave a sound file" {
+    let old = annotated()?
+    let bytes = old.save()?
+    let r = Random { state: 5 }
+    let made: u64 = 0
+    for i in 0..300 {
+        let part = ["xl/comments1.xml", "xl/drawings/vmlDrawing1.vml", "xl/threadedComments/threadedComment1.xml"][i % 3]
+        let e = open_book(with_damage(bytes, part, mut r)?) catch { Error { .. } => continue }
+        if !e.failure(r#"{"op":"move","from":"Budget!A2:B2","to":"Notes!B5"}"#).is_empty() { continue }
+        let stale = e.stale()?
+        assert stale == ""
+        made += 1
+    }
+    assert made > 20
+}

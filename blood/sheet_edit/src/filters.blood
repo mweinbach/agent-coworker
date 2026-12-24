@@ -1,0 +1,372 @@
+/// The filters of sheets and tables.
+namespace sheet_edit
+
+const MAX_CONDITION: u64 = 255
+/// Values that a message lists.
+const MOST_NAMED: u64 = 40
+const BLANK: str = "(blank)"
+
+/// Where a filter is kept: with the sheet, or in the part of a table. Both have the place of the tree.
+@derive(Copy)
+enum FilterHome { Sheet(u64), Table(u64) }
+
+fn filter_color(text: str) -> Option<drawing.Color> fails { Error } {
+    if text == "none" { return .None }
+    .Some(sheet_parts.hex(text) ?? fail error("\"$text\" is not a color. Write it such as \"#FFFF00\", or \"none\"."))
+}
+
+/// The rule that an operation gives a column, or none to show all.
+fn ColumnFilter.rule(f: ColumnFilter) -> Option<sheet_model.Rule> fails { Error } {
+    let rules: Vec<sheet_model.Rule> = []
+    if !f.values.is_empty() || !f.dates.is_empty() || f.blanks {
+        if f.values.len() + f.dates.len() > sheet_model.MAX_FILTER_VALUES {
+            fail error("A filter can list at most ${sheet_model.MAX_FILTER_VALUES} values.")
+        }
+        let values: Vec<str> = []
+        for value in f.values { values.push(sheet_model.trim(value).to_owned()) }
+        let dates: Vec<Vec<u32>> = []
+        for text in f.dates {
+            dates.push(sheet_model.read_filter_date(text) ?? fail error("\"$text\" is not a date. Write 2024, 2024-05, or 2024-05-17."))
+        }
+        rules.push(.Values { values, dates, has_blanks: f.blanks })
+    }
+    if !f.conditions.is_empty() {
+        if f.conditions.len() > 2 { fail error("A column can have at most two conditions in \"where\".") }
+        for own in f.conditions { if std.text.char_count(own) > MAX_CONDITION { fail error("A condition has at most 255 characters.") } }
+        rules.push(.Conditions { conditions: f.conditions.clone(), is_any: f.any })
+    }
+    for (wanted, is_top) in [(f.top, true), (f.bottom, false)] {
+        let .Some(count) = wanted else { continue }
+        let most: u32 = if f.percent { 100 } else { 1_000_000 }
+        if count < 1 || count > most { fail error("\"top\" and \"bottom\" are between 1 and $most.") }
+        rules.push(.Top { count, is_top, is_percent: f.percent })
+    }
+    if f.fill is .Some(text) { rules.push(.Fill(filter_color(text)?)) }
+    if f.font_color is .Some(text) { rules.push(.FontColor(filter_color(text)?)) }
+    if f.average is .Some(side) {
+        if side != "above" && side != "below" { fail error("\"average\" is \"above\" or \"below\".") }
+        rules.push(.Average { is_above: side == "above" })
+    }
+    if f.period is .Some(name) {
+        rules.push(.Period(sheet_model.Period.from_op(name) ?? fail error("There is no period \"$name\". Use one of: ${period_names()}.")))
+    }
+    if rules.len() > 1 { fail error("A column of a filter has one kind of rule. Give only one.") }
+    rules.try_pop()
+}
+
+fn period_names() -> str {
+    let names = ""
+    for i in 0..sheet_model.PERIOD_COUNT {
+        if i > 0 { names.push(", ") }
+        names.push(sheet_model.Period.at(i).op_name())
+    }
+    names
+}
+
+fn Editor.filter(mut e: Editor, op: FilterChange) -> str fails { Error } {
+    if op.columns is .Some(columns) { if !op.remove { return e.filter_columns(op.range, op.sheet, columns)? } }
+    e.auto_filter(op.range, op.sheet, op.remove)?
+}
+
+/// Adds a filter to a sheet, or takes it away.
+fn Editor.auto_filter(mut e: Editor, range: Option<str>, name: Option<str>, remove: bool) -> str fails { Error } {
+    let (sheet, wanted) = e.filter_place(range, name)?
+    if remove {
+        let at = e.change_frame(sheet)?
+        let root = e.file.texts[at].frame.root()
+        let area = area_of_filter(e.file.texts[at].frame)
+        e.file.texts[at].frame.remove_all(root, ["autoFilter"])
+        if area is .Some(own) {
+            // Rows a filter hid would stay out of sight for good.
+            e.show_rows(sheet, own)?
+            // Totals leave out the rows a filter hides.
+            e.touch(sheet, own)
+        }
+        let _ = e.set_name(FILTER_NAME, .Some(sheet), .None)
+        return "Removed the filter of sheet \"${e.file.sheets[sheet].name}\"."
+    }
+    let area = wanted ?? fail error("Give the \"range\" with its header row.")
+    if e.has_table(sheet, area)? { fail error("The range has a table, which comes with its own filter.") }
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    e.file.texts[at].frame.remove_all(root, ["autoFilter"])
+    add_filter(mut e.file.texts[at].frame, area, sheet_files.ORDER)
+    e.touch(sheet, area)
+    let _ = e.set_name(FILTER_NAME, .Some(sheet), .Some("${e.quoted_name(sheet)}!${absolute(area)}"))
+    "Added a filter to ${e.name_of(sheet, area)}."
+}
+
+fn Editor.filter_place(e: Editor, range: Option<str>, name: Option<str>) -> (u64, Option<sheet_model.Area>) fails { Error } {
+    if range is .Some(own) {
+        let (sheet, area) = e.place(own, name)?
+        return (sheet, .Some(area))
+    }
+    (e.sheet_for(name)?, .None)
+}
+
+/// The filter right inside of a sheet or table, and its area.
+fn filter_in(x: office_files.Xml) -> Option<office_files.NodeId> { x.child(x.root(), "autoFilter") }
+
+fn area_of_filter(x: office_files.Xml) -> Option<sheet_model.Area> { sheet_model.Area.parse(x.attr(filter_in(x)?, "ref")?) }
+
+fn add_filter(mut x: office_files.Xml, area: sheet_model.Area, order: [str]) {
+    let root = x.root()
+    let filter = x.element_like(root, "autoFilter")
+    x.set_attr(filter, "ref", "$area")
+    x.insert_ordered(root, filter, order)
+}
+
+/// Shows the rows under the header of a filter.
+fn Editor.show_rows(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    if area.top >= area.bottom { return }
+    let hidden: Vec<u32> = []
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    for place in rows.range(area.top + 1, area.bottom) { if rows.row(place).hidden { hidden.push(place.number) } }
+    for row in hidden { e.hide_row(sheet, row, false)? }
+}
+
+fn Editor.hide_row(mut e: Editor, sheet: u64, row: u32, is_hidden: bool) fails { Error } {
+    let at = e.own_text(sheet)?
+    e.set_row(at, row, "hidden", if is_hidden { .Some("1") } else { .None })?
+    e.book.sheets[sheet].rows.edit_row(row) { mut own => { own.hidden = is_hidden } }
+}
+
+/// Changes what a filter shows. Columns that are not named stay as they are, and all rows are looked at again.
+fn Editor.filter_columns(mut e: Editor, range: Option<str>, name: Option<str>, columns: [ColumnFilter]) -> str fails { Error } {
+    let (sheet, wanted) = e.filter_place(range, name)?
+    if wanted is .Some(area) {
+        for table in e.tables(sheet)? {
+            if !table.area.touches(area) { continue }
+            if table.header_rows == 0 { fail error("Table \"${table.name}\" has no header row to filter by.") }
+            let _ = e.text(sheet)?
+            let data = table.filter_area()
+            let at = e.change_table_part(sheet, table.part)?
+            if filter_in(e.file.package.trees[at]).is_none() { add_filter(mut e.file.package.trees[at], data, TABLE_ORDER) }
+            e.put_rules_of_columns(.Table(at), data, columns)?
+            e.hide_filtered(sheet, .Table(at), data)?
+            return "Filtered ${e.name_of(sheet, data)}."
+        }
+    }
+    let at = e.text(sheet)?
+    let old = area_of_filter(e.file.texts[at].frame)
+    let area = wanted ?? old ?? fail error("The sheet has no filter. Give the \"range\".")
+    if old != .Some(area) {
+        // Its rows would stay hidden, and a sheet has one filter only.
+        if old.is_some() { let _ = e.auto_filter(.None, .Some(e.file.sheets[sheet].name.clone()), true)? }
+        let _ = e.auto_filter(.Some("$area"), .Some(e.file.sheets[sheet].name.clone()), false)?
+    }
+    let _ = e.change_frame(sheet)?
+    e.put_rules_of_columns(.Sheet(at), area, columns)?
+    e.hide_filtered(sheet, .Sheet(at), area)?
+    let _ = e.set_name(FILTER_NAME, .Some(sheet), .Some("${e.quoted_name(sheet)}!${absolute(area)}"))
+    "Filtered ${e.name_of(sheet, area)}."
+}
+
+/// Puts rules into a filter.
+fn Editor.put_rules_of_columns(mut e: Editor, home: FilterHome, area: sheet_model.Area, columns: [ColumnFilter]) fails { Error } {
+    for i in 0..columns.len {
+        let col = column_index(columns[i].column)?
+        if col < area.left || col > area.right { fail error("Column ${sheet_model.col_name(col)} is outside of the filter $area.") }
+        e.put_filter_rule(home, area, col - area.left, columns[i].rule()?, columns[i].hide_button)?
+    }
+}
+
+/// Gives a column of a filter another rule, or none. The filter gets its area again too.
+fn Editor.put_filter_rule(
+    mut e: Editor, home: FilterHome, area: sheet_model.Area, column: u32, rule: Option<sheet_model.Rule>, hide_button: Option<bool>,
+) fails { Error } {
+    let text: Option<str> = .None
+    if rule is .Some(own) {
+        let prefix = match home {
+            .Sheet(at) => prefix_of_root(e.file.texts[at].frame)
+            .Table(at) => prefix_of_root(e.file.package.trees[at])
+        }
+        let styles = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+        let setting = sheet_parts.RuleSetting { now: e.moment.now, date1904: e.book.date1904 }
+        text = sheet_parts.write_rule(own, prefix, mut e.file.styles, mut e.file.package.trees[styles], setting) catch {
+            sheet_parts.Error { message } => fail error(message)
+        }
+    }
+    match home {
+        .Sheet(at) => write_filter_rule(mut e.file.texts[at].frame, area, column, text, hide_button) catch {
+            office_files.Error { message } => fail error(message)
+        }
+        .Table(at) => write_filter_rule(mut e.file.package.trees[at], area, column, text, hide_button) catch {
+            office_files.Error { message } => fail error(message)
+        }
+    }
+}
+
+/// The prefix of the names in a part, with its colon.
+fn prefix_of_root(x: office_files.Xml) -> str {
+    let name = x.full_name(x.root())
+    let end = std.bytes.rfind(name, ":") ?? return ""
+    name[0..end + 1].clone()
+}
+
+fn write_filter_rule(
+    mut x: office_files.Xml, area: sheet_model.Area, column: u32, text: Option<str>, hide_button: Option<bool>,
+) fails { office_files.Error } {
+    let .Some(filter) = filter_in(x) else { return }
+    x.set_attr(filter, "ref", "$area")
+    let id = column.to_u64()
+    let hides_button: Option<bool> = hide_button
+    let all: Vec<office_files.NodeId> = []
+    for own in x.all(filter, "filterColumn") {
+        x.detach(own)
+        if x.whole(own, "colId") != .Some(id) {
+            all.push(own)
+            continue
+        }
+        if hides_button.is_none() { hides_button = .Some((x.flag(own, "hiddenButton") ?? false) || !(x.flag(own, "showButton") ?? true)) }
+    }
+    if text.is_some() || (hides_button ?? false) {
+        let new = x.element_like(filter, "filterColumn")
+        x.set_attr(new, "colId", "$id")
+        if hides_button ?? false { x.set_attr(new, "hiddenButton", "1") }
+        if text is .Some(rule) {
+            let inside = fragment_like(mut x, filter, rule)?
+            x.append(new, inside)
+        }
+        all.push(new)
+    }
+    // The columns are in order, before how the filter is sorted.
+    let places: Vec<(u64, office_files.NodeId)> = []
+    for own in all { places.push((match x.whole(own, "colId") { .Some(n) => n.saturating_add(1), .None => 0 }, own)) }
+    places.sort_by() { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let next = x.first_child(filter)
+    for (_, own) in places { if next is .Some(sibling) { x.insert_before(sibling, own) } else { x.append(filter, own) } }
+}
+
+/// Whether each row from one to another is hidden.
+fn Editor.hidden_rows(e: Editor, sheet: u64, first: u32, last: u32) -> Vec<bool> {
+    let found: Vec<bool> = Vec.filled((last - first).to_u64() + 1, false)
+    for place in e.book.sheets[sheet].rows.range(first, last) {
+        found[(place.number - first).to_u64()] = e.book.sheets[sheet].rows.row(place).hidden
+    }
+    found
+}
+
+/// Shows the rows that fit all rules of a filter and hides the others.
+fn Editor.hide_filtered(mut e: Editor, sheet: u64, home: FilterHome, area: sheet_model.Area) fails { Error } {
+    if area.top >= area.bottom { return }
+    let styles = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    let rules: Vec<sheet_model.FilterColumn> = []
+    match home {
+        .Sheet(at) => {
+            if filter_in(e.file.texts[at].frame) is .Some(filter) {
+                rules = sheet_parts.read_columns(e.file.texts[at].frame, filter, mut e.file.styles, e.file.package.trees[styles])
+            }
+        }
+        .Table(at) => {
+            if filter_in(e.file.package.trees[at]) is .Some(filter) {
+                rules = sheet_parts.read_columns(e.file.package.trees[at], filter, mut e.file.styles, e.file.package.trees[styles])
+            }
+        }
+    }
+    let fits: Vec<bool> = Vec.filled((area.bottom - area.top).to_u64(), true)
+    if !rules.is_empty() {
+        let filtered = sheet_model.Table { area, header_rows: 1, filter_rules: rules }
+        e.look_ahead(sheet, area) { mut now =>
+            fits = sheet_parts.passing(now.book, now.book.sheets[sheet], filtered, now.moment.now) { _ => true }
+        }?
+    }
+    let is_hidden = e.hidden_rows(sheet, area.top + 1, area.bottom)
+    let row = area.top
+    for i in 0..fits.len() {
+        row += 1
+        if is_hidden[i] == fits[i] { e.hide_row(sheet, row, !fits[i])? }
+    }
+    // Totals leave out the rows a filter hides.
+    e.touch(sheet, area)
+}
+
+/// Shows only the rows of a table with one of these values in a column, or all without any. The filters of the other
+/// columns stay. This is what slicers of tables do.
+fn Editor.filter_table(mut e: Editor, name: str, column: str, labels: [str]) fails { Error } {
+    let (sheet, table) = e.find_table(name)?
+    let at = place_in(table.columns, column) ?? fail error("The table has no column \"$column\".")
+    e.refresh()?
+    let own: Option<sheet_model.Table> = .None
+    for other in e.book.sheets[sheet].tables { if other.part == table.part { own = .Some(other.clone()) } }
+    let shown = own ?? fail error("There is no table \"$name\".")
+    let data = shown.data_area() ?? fail error("The table has no rows.")
+    for rule in shown.filter_rules {
+        if rule.col.to_u64() == at || rule.rule != .Other { continue }
+        let other = table.columns.get_cloned(rule.col.to_u64()) ?? ""
+        fail error("The column \"$other\" has a filter that only Excel can work out. Remove that one in Excel first.")
+    }
+    let choice = Choice { is_wanted: std.BTreeMap.new() }
+    for i in 0..labels.len { choice.is_wanted.insert(std.text.lower(sheet_model.trim(labels[i])), false) }
+    let col = data.left + at.to_u32()
+    e.look_ahead(sheet, data) { mut now => choice.look(now.book, now.book.sheets[sheet], data, col, mut now.formats) }?
+    for label in choice.is_wanted.keys_cloned() {
+        if choice.is_wanted.get_cloned(label) ?? true { continue }
+        let known = ""
+        for i in 0..choice.known.len() {
+            if i > 0 { known.push(", ") }
+            known.push("\"${choice.known[i]}\"")
+        }
+        fail error("\"$column\" has no value \"$label\". It has $known.")
+    }
+    let rule: Option<sheet_model.Rule> = .None
+    if labels.len > 0 && !choice.is_all { rule = .Some(.Values { values: choice.texts.clone(), dates: choice.dates.clone(), has_blanks: choice.has_blanks }) }
+    let area = table.filter_area()
+    let part = e.change_table_part(sheet, table.part)?
+    if filter_in(e.file.package.trees[part]).is_none() { add_filter(mut e.file.package.trees[part], area, TABLE_ORDER) }
+    e.put_filter_rule(.Table(part), area, at.to_u32(), rule, .None)?
+    e.hide_filtered(sheet, .Table(part), area)?
+}
+
+/// Which values of a column are wanted.
+struct Choice {
+    /// The wanted ones in small letters, and whether the column has them.
+    is_wanted: std.BTreeMap<str, bool>
+    texts: Vec<str> = []
+    dates: Vec<Vec<u32>> = []
+    has_blanks: bool = false
+    /// Whether every value is wanted.
+    is_all: bool = true
+    /// The first values of the column, for messages.
+    known: Vec<str> = []
+}
+
+fn Choice.look(mut c: Choice, book: sheet_model.Workbook, sheet: sheet_model.Sheet, data: sheet_model.Area, col: u32, mut formats: sheet_model.FormatCache) {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let next = data.top
+    for place in sheet.rows.range(data.top, data.bottom) {
+        // Rows without anything are not in the list.
+        if place.number > next { c.add(book, sheet, .None, mut seen, mut formats) }
+        next = place.number + 1
+        c.add(book, sheet, sheet.rows.row(place).cell(col), mut seen, mut formats)
+    }
+    if next <= data.bottom { c.add(book, sheet, .None, mut seen, mut formats) }
+}
+
+fn Choice.add(
+    mut c: Choice, book: sheet_model.Workbook, sheet: sheet_model.Sheet, cell: Option<sheet_model.Cell>, mut seen: std.BTreeSet<str>,
+    mut formats: sheet_model.FormatCache,
+) {
+    let text = sheet_parts.shown(book, sheet, cell, mut formats)
+    let lower = std.text.lower(text)
+    if !seen.insert(lower.clone()) { return }
+    if c.known.len() < MOST_NAMED { c.known.push(if text.is_empty() { BLANK.clone() } else { lower.clone() }) }
+    let key = if text.is_empty() { BLANK.clone() } else { lower }
+    if !c.is_wanted.contains(key) {
+        c.is_all = false
+        return
+    }
+    c.is_wanted.insert(key, true)
+    if text.is_empty() {
+        c.has_blanks = true
+        return
+    }
+    let .Some(date) = sheet_parts.date_of(book, cell, mut formats) else {
+        c.texts.push(text)
+        return
+    }
+    let count: u64 = if date[3] == 0 && date[4] == 0 && date[5] == 0 { 3 } else { 6 }
+    let parts: Vec<u32> = []
+    for i in 0..count { parts.push(date[i]) }
+    c.dates.push(parts)
+}

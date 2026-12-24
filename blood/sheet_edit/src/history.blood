@@ -1,0 +1,387 @@
+/// Going back and forward over many calls, without copies of the workbook.
+///
+/// The file keeps its own versions. For the model, each call of [[Editor.edit]] leaves a [[Change]]: the blocks of rows, and
+/// the other parts of the model, that the call replaced. Going over a change puts these in place and makes the change that
+/// leads the other way out of what was there.
+namespace sheet_edit
+
+/// A state of an [[Editor]], for [[Editor.restore]].
+@derive(Copy, Eq, Show)
+pub struct EditorVersion { id: u64 }
+
+/// The states that the editor can go to, one after the other, and the changes between them.
+struct History {
+    points: Vec<Point> = []
+    /// The change at a place leads from the point there to the next one, or back when it was gone over last.
+    changes: Vec<Change> = []
+    /// The present point.
+    at: u64 = 0
+    next_id: u64 = 2
+}
+
+@derive(Copy)
+struct Point { id: u64, file: sheet_files.FileVersion, is_wanted: bool = false }
+
+/// What to put into the model to get to another state.
+struct Change {
+    /// The sheets by their numbers, in their order.
+    order: Vec<u64> = []
+    /// Sheets that are only there in the other state.
+    gone: Vec<KeptSheet> = []
+    sheets: std.BTreeMap<u64, SheetChange>
+    /// The workbook without its sheets and pivot caches.
+    frame: Option<sheet_model.Workbook> = .None
+    pivots: Option<PivotsBefore> = .None
+    /// How many cell styles there are, and those at the end that are only in the other state.
+    style_count: u64 = 0
+    styles: Vec<sheet_model.Style> = []
+    /// While operations run: sheets with a number from here on are new.
+    first_new: u64 = 0
+    /// Whether slicers have to be read again, and whether arrays or shared formulas are other ones.
+    has_slicers: bool = false
+    has_marks: bool = false
+}
+
+struct KeptSheet { state: SheetState, sheet: sheet_model.Sheet }
+
+/// The caches of the pivot tables and the notes of the workbook, which are read together.
+struct PivotsBefore { caches: Vec<sheet_model.PivotCache>, notes: Vec<str> }
+
+@derive(Default)
+struct SheetChange {
+    /// What rows were, from the first change to the last.
+    rows: Vec<sheet_model.RowsBefore> = []
+    /// The sheet without its rows and pivot tables.
+    shell: Option<sheet_model.Sheet> = .None
+    pivots: Option<Vec<sheet_model.Pivot>> = .None
+}
+
+fn Change.new() -> Change { Change { sheets: std.BTreeMap.new() } }
+
+/// The record of a sheet to change, which starts empty.
+fn Change.take_sheet(mut c: Change, id: u64) -> SheetChange { c.sheets.remove(id) ?? SheetChange {} }
+
+// While operations run
+
+/// Gets ready to keep what the operations change.
+fn Editor.start(mut e: Editor) {
+    let change = Change.new()
+    for state in e.states { change.order.push(state.id) }
+    change.style_count = e.book.styles.len()
+    change.first_new = e.next_id
+    e.change = change
+    e.old = OldParts {}
+    e.touched.clear()
+    e.synced = 0
+    e.typed = std.BTreeSet.new()
+    e.fit.clear()
+    e.spins = 0
+    // Going back can have taken these out of the file.
+    e.mark = .None
+    e.last_format = .None
+    for state in mut e.states { state.changed = .None }
+    for sheet in mut e.book.sheets { sheet.rows.start_watching() }
+}
+
+/// Keeps what changed in the rows of a sheet since they are watched.
+fn Editor.keep_rows(mut e: Editor, sheet: u64) {
+    let .Some(before) = e.book.sheets[sheet].rows.stop_watching() else { return }
+    let id = e.states[sheet].id
+    // A new sheet goes away as a whole.
+    if id >= e.change.first_new { return }
+    let own = e.change.take_sheet(id)
+    own.rows.push(before)
+    e.change.sheets.insert(id, own)
+}
+
+/// Makes the operations a step in the history.
+fn Editor.finish(mut e: Editor) {
+    for i in 0..e.book.sheets.len() { e.keep_rows(i) }
+    let change = std.mem.replace(mut e.change, Change.new())
+    let version = e.file.version()
+    let h = e.history.at
+    e.history.points.truncate(h + 1)
+    e.history.changes.truncate(h)
+    let is_wanted = false
+    for point in e.history.points { if point.is_wanted { is_wanted = true } }
+    if is_wanted {
+        e.history.changes.push(change)
+    } else {
+        // Nobody can go back to these.
+        e.history.points.clear()
+        e.history.changes.clear()
+        e.file.forget_before(version)
+    }
+    e.history.points.push(Point { id: e.history.next_id, file: version })
+    e.history.next_id += 1
+    e.history.at = e.history.points.len() - 1
+}
+
+/// Puts everything back after an operation failed.
+fn Editor.give_up(mut e: Editor) {
+    for i in 0..e.book.sheets.len() { e.keep_rows(i) }
+    let change = std.mem.replace(mut e.change, Change.new())
+    change.has_marks = true
+    let _ = e.go_over(move change, e.history.at)
+    e.drop_lost_points()
+    e.old = OldParts {}
+    e.touched.clear()
+    e.typed = std.BTreeSet.new()
+    e.fit.clear()
+    e.charts = .None
+    for state in mut e.states { state.forget() }
+}
+
+/// The file loses the states that were undone as soon as anything changes, also when that is taken back. Points that it
+/// can't go to any more are gone here too.
+fn Editor.drop_lost_points(mut e: Editor) {
+    let at = e.history.at
+    let count = at + 1
+    while count < e.history.points.len() {
+        if !e.file.restore(e.history.points[count].file) { break }
+        count += 1
+    }
+    if at + 1 < e.history.points.len() { let _ = e.file.restore(e.history.points[at].file) }
+    e.history.points.truncate(count)
+    e.history.changes.truncate(count - 1)
+}
+
+/// Forgets what was found out about a sheet.
+fn SheetState.forget(mut s: SheetState) {
+    s.is_old = false
+    s.marks = .None
+    s.forget_around()
+}
+
+/// The same without its formulas.
+fn SheetState.forget_around(mut s: SheetState) {
+    s.merges = .None
+    s.columns = .None
+    s.tables = .None
+    s.pivots = .None
+}
+
+/// Puts a change into the model and the version of a point into the file, and gives the change that leads back.
+fn Editor.go_over(mut e: Editor, move change: Change, point: u64) -> Change {
+    let Change { order, gone, sheets, frame, pivots, style_count, styles, has_slicers, has_marks, .. } = change
+    e.shared = .None
+    let back = Change.new()
+    for state in e.states { back.order.push(state.id) }
+    back.has_slicers = has_slicers
+    back.has_marks = has_marks
+    // Every sheet that is here now, and those that come back.
+    let pool: Vec<KeptSheet> = []
+    let places: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    let present = std.mem.take(mut e.book.sheets)
+    let states = std.mem.take(mut e.states)
+    for i in 0..present.len() {
+        places.insert(states[i].id, pool.len())
+        pool.push(KeptSheet {
+            state: std.mem.replace(mut states[i], SheetState { id: 0 }), sheet: std.mem.replace(mut present[i], sheet_model.Sheet {})
+        })
+    }
+    for own in mut gone {
+        places.insert(own.state.id, pool.len())
+        pool.push(std.mem.replace(mut own, KeptSheet { state: SheetState { id: 0 }, sheet: sheet_model.Sheet {} }))
+    }
+    loop {
+        let .Some((id, own)) = sheets.pop_first() else { break }
+        let .Some(place) = places.get_cloned(id) else { continue }
+        let kept = std.mem.replace(mut pool[place], KeptSheet { state: SheetState { id: 0 }, sheet: sheet_model.Sheet {} })
+        if has_marks { kept.state.marks = .None }
+        if own.shell.is_some() || own.pivots.is_some() { kept.state.forget_around() }
+        back.sheets.insert(id, swap_sheet(mut kept.sheet, move own))
+        pool[place] = kept
+    }
+    for id in order {
+        let .Some(place) = places.remove(id) else { continue }
+        let kept = std.mem.replace(mut pool[place], KeptSheet { state: SheetState { id: 0 }, sheet: sheet_model.Sheet {} })
+        let KeptSheet { state, sheet } = kept
+        // A sheet with the same part may be back.
+        state.is_alone = false
+        e.states.push(state)
+        e.book.sheets.push(sheet)
+    }
+    for i in 0..pool.len() {
+        if pool[i].state.id == 0 { continue }
+        back.gone.push(std.mem.replace(mut pool[i], KeptSheet { state: SheetState { id: 0 }, sheet: sheet_model.Sheet {} }))
+    }
+    back.style_count = e.book.styles.len()
+    if frame is .Some(_) {
+        let new = frame ?? sheet_model.Workbook.new(.Xlsx)
+        new.sheets = std.mem.take(mut e.book.sheets)
+        new.pivot_caches = std.mem.take(mut e.book.pivot_caches)
+        new.notes = std.mem.take(mut e.book.notes)
+        back.frame = .Some(std.mem.replace(mut e.book, new))
+    } else {
+        while e.book.styles.len() > style_count {
+            let .Some(style) = e.book.styles.try_pop() else { break }
+            back.styles.push(style)
+        }
+        back.styles.reverse()
+        for style in styles { e.book.styles.push(style.clone()) }
+    }
+    if pivots is .Some(_) {
+        let new = pivots ?? PivotsBefore { caches: [], notes: [] }
+        back.pivots = .Some(PivotsBefore {
+            caches: std.mem.replace(mut e.book.pivot_caches, new.caches), notes: std.mem.replace(mut e.book.notes, new.notes)
+        })
+    }
+    let _ = e.file.restore(e.history.points[point].file)
+    if has_slicers {
+        // They were read in that state before. If it fails nevertheless, the next call reads them.
+        e.file.reread_slicers(mut e.book) catch { sheet_files.Error { .. } => e.old.slicers = true }
+    }
+    e.charts = .None
+    back
+}
+
+/// Puts what a change has of a sheet in place, and gives what was there.
+fn swap_sheet(mut sheet: sheet_model.Sheet, move own: SheetChange) -> SheetChange {
+    let SheetChange { rows, shell, pivots } = own
+    let back = SheetChange {}
+    while rows.len() > 0 {
+        let .Some(before) = rows.try_pop() else { break }
+        if sheet.rows.go_back(before) is .Some(now) { back.rows.push(now) }
+    }
+    if shell is .Some(_) {
+        let new = shell ?? sheet_model.Sheet {}
+        new.rows = std.mem.take(mut sheet.rows)
+        new.pivots = std.mem.take(mut sheet.pivots)
+        back.shell = .Some(std.mem.replace(mut sheet, new))
+    }
+    if pivots is .Some(_) { back.pivots = .Some(std.mem.replace(mut sheet.pivots, pivots ?? [])) }
+    back
+}
+
+// Versions
+
+/// Marks the present state, to go back to it with [[Editor.restore]]. This copies nothing.
+pub fn Editor.version(mut e: Editor) -> EditorVersion {
+    let at = e.history.at
+    e.history.points[at].is_wanted = true
+    EditorVersion { id: e.history.points[at].id }
+}
+
+fn History.place_of(h: History, version: EditorVersion) -> Option<u64> {
+    let (low, high) = (0u64, h.points.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if h.points[middle].id < version.id { low = middle + 1 } else { high = middle }
+    }
+    if low < h.points.len() && h.points[low].id == version.id { .Some(low) } else { .None }
+}
+
+/// Whether everything is as it was at a version.
+pub fn Editor.is_at(e: Editor, version: EditorVersion) -> bool { e.history.points[e.history.at].id == version.id }
+
+/// Goes to a version, back or forward. False, with nothing changed, for one that is gone: [[Editor.forget_before]] was called
+/// for a later one, or something else was done after going back from it, even if that failed.
+pub fn Editor.restore(mut e: Editor, version: EditorVersion) -> bool {
+    let .Some(to) = e.history.place_of(version) else { return false }
+    while e.history.at != to {
+        let from = e.history.at
+        let next = if to < from { from - 1 } else { from + 1 }
+        let place = std.num.min(from, next)
+        let change = std.mem.replace(mut e.history.changes[place], Change.new())
+        let back = e.go_over(move change, next)
+        e.history.changes[place] = back
+        e.history.at = next
+    }
+    true
+}
+
+/// Frees what only versions before this one need.
+pub fn Editor.forget_before(mut e: Editor, version: EditorVersion) {
+    let .Some(place) = e.history.place_of(version) else { return }
+    if place == 0 || place > e.history.at { return }
+    e.file.forget_before(e.history.points[place].file)
+    let points: Vec<Point> = []
+    let changes: Vec<Change> = []
+    for i in place..e.history.points.len() {
+        points.push(std.mem.replace(mut e.history.points[i], Point { id: 0, file: version_of(e.history.points[place].file) }))
+        if i < e.history.changes.len() { changes.push(std.mem.replace(mut e.history.changes[i], Change.new())) }
+    }
+    e.history.points = points
+    e.history.changes = changes
+    e.history.at -= place
+}
+
+fn version_of(v: sheet_files.FileVersion) -> sheet_files.FileVersion { v }
+
+/// Roughly the bytes that are kept to go to other versions.
+pub fn Editor.history_bytes(e: Editor) -> u64 {
+    let n: u64 = 0
+    for change in e.history.changes {
+        change.sheets.for_each() { _, own => for rows in own.rows { n += rows.bytes() } }
+    }
+    if e.history.points.is_empty() { n } else { n + e.file.cost_since(e.history.points[0].file) }
+}
+
+// Reading parts of the model again
+
+/// Reads the parts of the model that are older than the file, and keeps what they were.
+fn Editor.refresh(mut e: Editor) fails { Error } {
+    if e.old.frame { e.refresh_frame()? }
+    for i in 0..e.states.len() { if e.states[i].is_old { e.refresh_sheet(i)? } }
+    if e.old.pivots { e.refresh_pivots()? } else if e.old.slicers { e.refresh_slicers()? }
+}
+
+fn Editor.refresh_frame(mut e: Editor) fails { Error } {
+    let new = sheet_model.Workbook.new(.Xlsx)
+    e.file.reread_frame(mut new) catch { sheet_files.Error { message } => fail error(message) }
+    new.sheets = std.mem.take(mut e.book.sheets)
+    new.pivot_caches = std.mem.take(mut e.book.pivot_caches)
+    new.notes = std.mem.take(mut e.book.notes)
+    let was = std.mem.replace(mut e.book, new)
+    if e.change.frame.is_none() {
+        was.styles.truncate(e.change.style_count)
+        e.change.frame = .Some(was)
+    }
+    e.old.frame = false
+}
+
+fn Editor.refresh_sheet(mut e: Editor, i: u64) fails { Error } {
+    let was = std.mem.replace(mut e.book.sheets[i], sheet_model.Sheet {})
+    let new = sheet_model.Sheet { rows: std.mem.take(mut was.rows), pivots: std.mem.take(mut was.pivots), truncated: was.truncated }
+    let result: Result<(), sheet_files.Error> = try e.file.reread_sheet(i, mut new)
+    if result is .Err(why) {
+        was.rows = std.mem.take(mut new.rows)
+        was.pivots = std.mem.take(mut new.pivots)
+        e.book.sheets[i] = was
+        fail of_file(why)
+    }
+    e.book.sheets[i] = new
+    e.states[i].is_old = false
+    if has_slicer(was) || has_slicer(e.book.sheets[i]) || was.tables != e.book.sheets[i].tables { e.old.slicers = true }
+    if was.tables != e.book.sheets[i].tables { e.show_table_formulas(i, was.tables)? }
+    let id = e.states[i].id
+    if id >= e.change.first_new { return }
+    let own = e.change.take_sheet(id)
+    if own.shell.is_none() { own.shell = .Some(was) }
+    e.change.sheets.insert(id, own)
+}
+
+fn Editor.refresh_pivots(mut e: Editor) fails { Error } {
+    let is_first = e.change.pivots.is_none()
+    if is_first {
+        e.change.pivots = .Some(PivotsBefore { caches: std.mem.take(mut e.book.pivot_caches), notes: e.book.notes.clone() })
+        for i in 0..e.states.len() {
+            let id = e.states[i].id
+            if id >= e.change.first_new { continue }
+            let own = e.change.take_sheet(id)
+            own.pivots = .Some(std.mem.take(mut e.book.sheets[i].pivots))
+            e.change.sheets.insert(id, own)
+        }
+    }
+    e.change.has_slicers = true
+    e.file.reread_pivots(mut e.book) catch { sheet_files.Error { message } => fail error(message) }
+    e.old.pivots = false
+    e.old.slicers = false
+}
+
+fn Editor.refresh_slicers(mut e: Editor) fails { Error } {
+    e.change.has_slicers = true
+    e.file.reread_slicers(mut e.book) catch { sheet_files.Error { message } => fail error(message) }
+    e.old.slicers = false
+}

@@ -1,0 +1,720 @@
+/// Inserting and deleting rows and columns, and everything that has to follow.
+namespace sheet_edit
+
+/// New columns and rows that get cells with the look of the ones before them.
+const MAX_STYLED_COLUMNS: u32 = 1_000
+const MAX_STYLED_ROWS: u32 = 10_000
+const LOST: str = "#REF!"
+
+// Areas in attributes
+
+/// Moves a list of areas such as `A1:B2 D4`, or gives nothing when nothing is left of it.
+fn moved_list(list: str, shift: sheet_formulas.Shift) -> Option<str> {
+    let out = ""
+    let is_any = false
+    for word in words_in(list) {
+        let new = word.clone()
+        if sheet_model.Area.parse(word) is .Some(area) {
+            let .Some(moved) = shift.area(area) else { continue }
+            new = "$moved"
+        }
+        if is_any { out.push(" ") }
+        out.push(new)
+        is_any = true
+    }
+    if is_any { .Some(out) } else { .None }
+}
+
+/// Moves an attribute with areas, and says whether the element still stands for something.
+fn move_attr(mut x: office_files.Xml, node: office_files.NodeId, name: str, shift: sheet_formulas.Shift) -> bool {
+    let .Some(old) = x.attr(node, name) else { return true }
+    let .Some(new) = moved_list(old, shift) else { return false }
+    if new != old { x.set_attr(node, name, new) }
+    true
+}
+
+/// Moves the elements in a list and drops those whose cells are gone.
+fn move_items(mut x: office_files.Xml, root: office_files.NodeId, list: str, attr: str, shift: sheet_formulas.Shift) {
+    let .Some(items) = x.child(root, list) else { return }
+    let is_gone = false
+    let count: u64 = 0
+    for item in x.elements(items) {
+        if move_attr(mut x, item, attr, shift) {
+            count += 1
+        } else {
+            x.detach(item)
+            is_gone = true
+        }
+    }
+    if count == 0 { x.detach(items) } else if is_gone && x.has_attr(items, "count") { x.set_attr(items, "count", "$count") }
+}
+
+/// Moves a filter with its columns, and says whether it still covers cells.
+fn move_filter(mut x: office_files.Xml, filter: office_files.NodeId, shift: sheet_formulas.Shift) -> bool {
+    let old = sheet_model.Area.parse(x.attr(filter, "ref") ?? "")
+    if !move_attr(mut x, filter, "ref", shift) { return false }
+    let new = sheet_model.Area.parse(x.attr(filter, "ref") ?? "")
+    if shift.columns && old.is_some() && new.is_some() {
+        let (from, to) = ((old ?? sheet_model.Area.cell(0, 0)).left, (new ?? sheet_model.Area.cell(0, 0)).left)
+        for column in x.all(filter, "filterColumn") {
+            let place: Option<u32> = .None
+            if x.whole(column, "colId") is .Some(id) {
+                if id < sheet_model.MAX_COLS.to_u64() { place = shift.position(from + id.to_u32()) }
+            }
+            match place {
+                .Some(own) => if own >= to { x.set_attr(column, "colId", "${own - to}") } else { x.detach(column) }
+                .None => x.detach(column)
+            }
+        }
+    }
+    if x.child(filter, "sortState") is .Some(sort) { if !move_sort(mut x, sort, shift) { x.detach(sort) } }
+    true
+}
+
+fn move_sort(mut x: office_files.Xml, sort: office_files.NodeId, shift: sheet_formulas.Shift) -> bool {
+    if !move_attr(mut x, sort, "ref", shift) { return false }
+    for condition in x.elements(sort) { if !move_attr(mut x, condition, "ref", shift) { x.detach(condition) } }
+    x.first_element(sort).is_some()
+}
+
+/// Moves the filter and the sort order right inside of an element.
+fn move_filter_in(mut x: office_files.Xml, root: office_files.NodeId, shift: sheet_formulas.Shift) {
+    if x.child(root, "autoFilter") is .Some(filter) { if !move_filter(mut x, filter, shift) { x.detach(filter) } }
+    if x.child(root, "sortState") is .Some(sort) { if !move_sort(mut x, sort, shift) { x.detach(sort) } }
+}
+
+// The operations
+
+fn Editor.change_rows(mut e: Editor, op: RowChange, delete: bool) -> str fails { Error } {
+    let sheet = e.sheet_for(op.sheet)?
+    e.change_structure(sheet, op.at, op.count, sheet_formulas.Shift { at: 0, count: 0, delete })?
+}
+
+fn Editor.change_columns(mut e: Editor, op: ColumnChange, delete: bool) -> str fails { Error } {
+    let at = column_index(op.at)? + 1
+    let sheet = e.sheet_for(op.sheet)?
+    e.change_structure(sheet, at, op.count, sheet_formulas.Shift { columns: true, at: 0, count: 0, delete })?
+}
+
+/// `at` is counted from 1, and `kind` says what happens.
+fn Editor.change_structure(
+    mut e: Editor, sheet: u64, at: u32, given: Option<u32>, kind: sheet_formulas.Shift,
+) -> str fails { Error } {
+    let count = given ?? 1
+    let limit = (if kind.columns { sheet_model.MAX_COLS } else { sheet_model.MAX_ROWS }).to_u64()
+    if at == 0 || count == 0 || at.to_u64() + count.to_u64() - 1 > limit {
+        fail error("\"at\" and \"count\" have to stay inside the sheet. Rows count from 1.")
+    }
+    let shift = sheet_formulas.Shift { columns: kind.columns, at: at - 1, count, delete: kind.delete }
+    e.sync_tables()?
+    e.check_shift(sheet, shift)?
+    let gone: Vec<PivotPart> = []
+    for pivot in e.pivots(sheet)? { if shift.area(pivot.frame.whole()).is_none() { gone.push(pivot.clone()) } }
+    let _ = e.delete_pivots(sheet, gone)?
+    e.shift_sheet(sheet, shift)?
+    let end = at + count - 1
+    let what = if shift.columns {
+        if count == 1 { "column ${sheet_model.col_name(at - 1)}" } else { "columns ${sheet_model.col_name(at - 1)} to ${sheet_model.col_name(end - 1)}" }
+    } else if count == 1 { "row $at" } else { "rows $at to $end" }
+    let verb = if shift.delete { "Deleted" } else { "Inserted" }
+    "$verb $what on sheet \"${e.sheet_name(sheet)}\"."
+}
+
+/// Whether an area would change its size without going away.
+fn splits(area: sheet_model.Area, shift: sheet_formulas.Shift) -> bool {
+    let new = shift.area(area) ?? return false
+    new.rows() != area.rows() || new.cols() != area.cols()
+}
+
+/// Refuses changes that would tear something apart.
+fn Editor.check_shift(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fails { Error } {
+    let _ = e.text(sheet)?
+    if !shift.delete {
+        // The cells that would end up past the last row or column.
+        let end = sheet_model.Area.whole_sheet()
+        if shift.columns {
+            end.left = std.num.max(sheet_model.MAX_COLS.saturating_sub(shift.count), shift.at)
+        } else {
+            end.top = std.num.max(sheet_model.MAX_ROWS.saturating_sub(shift.count), shift.at)
+        }
+        for at in e.cells_in(sheet, end) {
+            let .Some(cell) = e.model_cell(sheet, at.0, at.1) else { continue }
+            if !cell.is_empty() || cell.has_formula() { fail error("${sheet_model.Area.cell(at.0, at.1)} would be pushed off the sheet.") }
+        }
+    }
+    let cut: Option<FilledArea> = .None
+    for own in e.formula_areas(sheet)? {
+        if !splits(own.area, shift) { continue }
+        let is_first = match cut { .Some(first) => (own.row, own.col) < (first.row, first.col), .None => true }
+        if is_first { cut = .Some(own) }
+    }
+    if cut is .Some(own) {
+        fail error("The formula in ${sheet_model.Area.cell(own.row, own.col)} fills ${own.area}, which cannot be split. Clear it first.")
+    }
+    for table in e.tables(sheet)? {
+        let area = table.area
+        if shift.columns || !shift.delete || shift.area(area).is_none() { continue }
+        let end = shift.at + shift.count
+        if table.header_rows > 0 && shift.at <= area.top && end > area.top {
+            fail error("Row ${area.top + 1} is the header of table \"${table.name}\". Delete the whole table, or leave its header.")
+        }
+        if shift.at <= area.top + table.header_rows && end >= area.bottom + 1 - table.totals_rows {
+            fail error("Table \"${table.name}\" needs at least one row of data.")
+        }
+    }
+    for pivot in e.pivots(sheet)? {
+        let place = pivot.frame.whole()
+        if !splits(place, shift) { continue }
+        fail error("The pivot table \"${pivot.name}\" in $place cannot be split. Change its fields instead, or delete all of it.")
+    }
+}
+
+/// Writes out the shared formulas on a sheet and those that name it. Followers of a shared formula can cross a change while
+/// its first cell does not.
+fn Editor.expand_users(mut e: Editor, sheet: u64) fails { Error } {
+    let name = e.file.sheets[sheet].name.clone()
+    for i in 0..e.file.sheets.len() {
+        if !e.file.sheets[i].has_grid || e.book.sheets[i].rows.formula_count() == 0 { continue }
+        if i == sheet {
+            e.expand_shared(i, .None)?
+        } else {
+            let at = e.text(i)?
+            let out = ""
+            e.split_groups(i, at) { text => if sheet_formulas.rename_sheet_into(mut out, text, name, .None) { .Some("") } else { .None } }?
+        }
+    }
+}
+
+fn Editor.shift_sheet(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fails { Error } {
+    let name = e.file.sheets[sheet].name.clone()
+    e.expand_users(sheet)?
+    let rules = e.shifted_rules(sheet, shift)?
+    e.rewrite_formulas(.NewValues) { own, formula =>
+        let out = ""
+        if sheet_formulas.structure_shift_into(mut out, formula, name, own == .Some(sheet), shift) { .Some(out) } else { .None }
+    }?
+    e.store_rules(sheet, rules)?
+    e.shift_touched(sheet, shift)
+    e.shift_cells(sheet, shift)?
+    e.shift_frame(sheet, shift)?
+    e.shift_parts(sheet, shift)?
+    e.rewrite_pivots(name) { mut x, source =>
+        // Without its cells, a pivot table keeps the values it has.
+        if !move_attr(mut x, source, "ref", shift) { x.remove_attr(source, "ref") }
+    }?
+    e.forget()
+    // Whatever reads below or right of the change can have another result.
+    let rest = sheet_model.Area.whole_sheet()
+    if shift.columns { rest.left = shift.at } else { rest.top = shift.at }
+    e.touch(sheet, rest)
+    e.note_area(sheet, sheet_model.Area.whole_sheet())
+}
+
+/// The formulas of rules in the frame of a sheet, and those in the parts of its tables.
+struct ShiftedRules { frame: Vec<(office_files.NodeId, str)> = [], tables: Vec<(str, office_files.NodeId, str)> = [] }
+
+/// What the formulas of rules and table columns on a sheet are after rows or columns are gone. They count from the first
+/// cell of their area, which can be one of those that go.
+fn Editor.shifted_rules(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) -> ShiftedRules fails { Error } {
+    let found = ShiftedRules {}
+    if !shift.delete { return found }
+    let name = e.file.sheets[sheet].name.clone()
+    let at = e.text(sheet)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    for rule in rules_in(x, x.root(), RULES_WITH_AREAS) {
+        let areas = rule_areas(x, rule) ?? ""
+        let .Some(old) = around(areas_in(areas)) else { continue }
+        let .Some(new) = around(areas_in(moved_list(areas, shift) ?? "")) else { continue }
+        for formula in formulas_in(x, rule, RULE_FORMULAS) {
+            found.frame.push((formula, sheet_formulas.anchored_shift(x.text(formula), name, shift, old.top, old.left, new)))
+        }
+    }
+    if shift.columns { return found }
+    for table in e.tables(sheet)? {
+        let data = table.area
+        data.top += table.header_rows
+        if data.bottom < data.top + table.totals_rows { continue }
+        data.bottom -= table.totals_rows
+        let .Some(new) = shift.area(data) else { continue }
+        // Only the row counts: the column of the formula stays the same.
+        new.right = new.left
+        let tree = e.tree(table.part)?
+        let own: view office_files.Xml = e.file.package.trees[tree]
+        for formula in formulas_in(own, own.root(), ["calculatedColumnFormula"]) {
+            let text = sheet_formulas.anchored_shift(own.text(formula), name, shift, data.top, data.left, new)
+            found.tables.push((table.part.clone(), formula, text))
+        }
+    }
+    found
+}
+
+fn Editor.store_rules(mut e: Editor, sheet: u64, rules: ShiftedRules) fails { Error } {
+    if !rules.frame.is_empty() {
+        let at = e.change_frame(sheet)?
+        for (node, text) in rules.frame { if e.file.texts[at].frame.text(node) != text { e.file.texts[at].frame.set_text(node, text) } }
+    }
+    for (part, node, text) in rules.tables {
+        let at = e.change_part(sheet, part)?
+        if e.file.package.trees[at].text(node) != text { e.file.package.trees[at].set_text(node, text) }
+    }
+}
+
+fn Editor.shift_touched(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) {
+    let own = sheet.to_u32()
+    e.touched = shifted_places(e.touched, own, shift)
+    e.synced = e.touched.len()
+    e.fit = shifted_places(e.fit, own, shift)
+    let typed: std.BTreeSet<(u32, u32, u32)> = std.BTreeSet.new()
+    for at in e.typed.to_vec_cloned() {
+        if at.0 != own {
+            let _ = typed.insert(at)
+            continue
+        }
+        if shift.area(sheet_model.Area.cell(at.1, at.2)) is .Some(new) { let _ = typed.insert((own, new.top, new.left)) }
+    }
+    e.typed = typed
+}
+
+fn shifted_places(places: [sheet_formulas.Place], sheet: u32, shift: sheet_formulas.Shift) -> Vec<sheet_formulas.Place> {
+    let new: Vec<sheet_formulas.Place> = []
+    for i in 0..places.len {
+        if places[i].sheet != sheet { new.push(places[i]) }
+        else if shift.area(places[i].area) is .Some(area) { new.push(sheet_formulas.Place { sheet, area }) }
+    }
+    new
+}
+
+// Cells
+
+/// How the model shows the formula of a what-if table, as [[sheet_files.XlsxFile.read]] does it.
+fn table_formula(formula: sheet_files.FormulaText) -> str {
+    let first = formula.attr("r1") ?? ""
+    if office_files.flag_of(formula.attr("dt2D") ?? "") ?? false { return "TABLE($first,${formula.attr("r2") ?? ""})" }
+    if office_files.flag_of(formula.attr("dtr") ?? "") ?? false { "TABLE($first,)" } else { "TABLE(,$first)" }
+}
+
+/// Puts a formula with other areas in its attributes into its cell.
+fn Editor.store_filled(mut e: Editor, sheet: u64, row: u32, col: u32, move text: sheet_files.CellText) fails { Error } {
+    let .Some(cell) = e.model_cell(sheet, row, col) else { return }
+    if text.formula is .Some(formula) {
+        if formula.attr("t") == .Some("dataTable") {
+            cell.formula_id = e.book.sheets[sheet].rows.add_text(table_formula(formula))
+        } else if sheet_model.Area.parse(formula.attr("ref") ?? "") is .Some(area) {
+            let extra = sheet_model.CellExtra {}
+            if e.book.sheets[sheet].rows.extra(cell) is .Some(own) { extra = own.to_owned() }
+            extra.array = .Some(area)
+            cell.extra_id = e.book.sheets[sheet].rows.add_extra(extra)
+        }
+    }
+    let at = e.own_text(sheet)?
+    e.file.texts[at].set_cell(row, col, text) catch { sheet_files.Error { message } => fail error(message) }
+    e.book.sheets[sheet].rows.put(row, cell)
+}
+
+fn Editor.shift_cells(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fails { Error } {
+    // Areas inside array formulas and what-if tables are attributes of the formula.
+    for own in e.formula_areas(sheet)? {
+        let .Some(text) = e.cell_text(sheet, own.row, own.col)? else { continue }
+        let .Some(formula) = text.formula else { continue }
+        let next = formula.clone()
+        let is_other = false
+        for name in ["ref", "r1", "r2"] {
+            let .Some(old) = next.attr(name) else { continue }
+            let new = moved_list(old, shift) ?? LOST
+            if new == old { continue }
+            next.set_attr(name, new)
+            is_other = true
+        }
+        if !is_other { continue }
+        text.formula = .Some(next)
+        e.store_filled(sheet, own.row, own.col, move text)?
+    }
+    let at = e.own_text(sheet)?
+    if shift.columns {
+        if shift.delete { e.file.texts[at].delete_cols(shift.at, shift.count) catch { sheet_files.Error { message } => fail error(message) } }
+        else { e.file.texts[at].insert_cols(shift.at, shift.count) catch { sheet_files.Error { message } => fail error(message) } }
+        if shift.delete { e.book.sheets[sheet].rows.delete_cols(shift.at, shift.count) } else { e.book.sheets[sheet].rows.insert_cols(shift.at, shift.count) }
+    } else {
+        if shift.delete { e.file.texts[at].delete_rows(shift.at, shift.count) catch { sheet_files.Error { message } => fail error(message) } }
+        else { e.file.texts[at].insert_rows(shift.at, shift.count) catch { sheet_files.Error { message } => fail error(message) } }
+        if shift.delete { e.book.sheets[sheet].rows.delete_rows(shift.at, shift.count) } else { e.book.sheets[sheet].rows.insert_rows(shift.at, shift.count) }
+    }
+    e.states[sheet].columns = .None
+    if shift.delete || shift.at == 0 { return }
+    // New cells look like the ones before them.
+    if shift.columns { e.style_new_columns(sheet, shift)? } else { e.style_new_rows(sheet, shift)? }
+}
+
+/// Puts a cell without content in a place that has none.
+fn Editor.add_styled(mut e: Editor, sheet: u64, row: u32, col: u32, style: u32) fails { Error } {
+    let at = e.own_text(sheet)?
+    let text = sheet_files.CellText {}
+    text.set_style(style)
+    e.file.texts[at].set_cell(row, col, text) catch { sheet_files.Error { message } => fail error(message) }
+    let cell = sheet_model.Cell.at(col)
+    cell.style = style
+    e.book.sheets[sheet].rows.put(row, cell)
+}
+
+fn Editor.style_new_columns(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fails { Error } {
+    let before = shift.at - 1
+    let styles: Vec<(u32, u32)> = []
+    for at in e.cells_in(sheet, sheet_model.Area.new(0, before, sheet_model.MAX_ROWS - 1, before)) {
+        if e.model_cell(sheet, at.0, at.1) is .Some(cell) { if cell.style > 0 { styles.push((at.0, cell.style)) } }
+    }
+    for (row, style) in styles {
+        for col in shift.at..shift.at + std.num.min(shift.count, MAX_STYLED_COLUMNS) { e.add_styled(sheet, row, col, style)? }
+    }
+}
+
+const ROW_LOOK: [str; 4] = ["s", "customFormat", "ht", "customHeight"]
+
+fn Editor.style_new_rows(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fails { Error } {
+    let before = shift.at - 1
+    let look = sheet_model.Row {}
+    let styles: Vec<(u32, u32)> = []
+    let level: u8 = 0
+    if e.book.sheets[sheet].rows.get(before) is .Some(own) {
+        look = sheet_model.Row { height: own.height, custom_height: own.custom_height, style: own.style }
+        level = own.level
+        for cell in own.cells { if cell.style > 0 { styles.push((cell.column(), cell.style)) } }
+    } else {
+        return
+    }
+    // Rows added inside of a group belong to it.
+    let after = shift.at.to_u64() + shift.count.to_u64()
+    let next: u8 = 0
+    if after < sheet_model.MAX_ROWS.to_u64() { if e.book.sheets[sheet].rows.get(after.to_u32()) is .Some(own) { next = own.level } }
+    look.level = std.num.min(level, next)
+    let at = e.own_text(sheet)?
+    let attrs: Vec<(str, str)> = []
+    for name in ROW_LOOK {
+        let found = e.file.texts[at].row_attr(before, name) catch { sheet_files.Error { message } => fail error(message) }
+        if found is .Some(value) { attrs.push((name.clone(), value)) }
+    }
+    if look.level > 0 { attrs.push(("outlineLevel", "${look.level}")) }
+    if styles.is_empty() && attrs.is_empty() { return }
+    for row in shift.at..shift.at + std.num.min(shift.count, MAX_STYLED_ROWS) {
+        for (name, value) in attrs { e.set_row(at, row, name, .Some(value.clone()))? }
+        e.book.sheets[sheet].rows.edit_row(row) { mut own =>
+            own.height = look.height
+            own.custom_height = look.custom_height
+            own.style = look.style
+            own.level = look.level
+        }
+        for (col, style) in styles { e.add_styled(sheet, row, col, style)? }
+    }
+}
+
+// What is around the cells
+
+/// Everything in the sheet's part besides the cells.
+fn Editor.shift_frame(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fails { Error } {
+    let at = e.change_frame(sheet)?
+    shift_around(mut e.file.texts[at].frame, shift)
+}
+
+fn shift_around(mut x: office_files.Xml, shift: sheet_formulas.Shift) {
+    let root = x.root()
+    if shift.columns { if x.child(root, "cols") is .Some(cols) { shift_column_entries(mut x, cols, shift) } }
+    if x.child(root, "sheetViews") is .Some(views) { for node in x.elements(views) { shift_view(mut x, node, shift) } }
+    if x.child(root, "mergeCells") is .Some(merges) {
+        for item in x.elements(merges) {
+            let new: Option<sheet_model.Area> = .None
+            if sheet_model.Area.parse(x.attr(item, "ref") ?? "") is .Some(area) { new = shift.area(area) }
+            let is_kept = match new { .Some(area) => !area.is_cell(), .None => false }
+            if is_kept { continue }
+            x.detach(item)
+            if x.has_attr(merges, "count") { x.set_attr(merges, "count", "${x.elements(merges).len()}") }
+        }
+    }
+    move_items(mut x, root, "mergeCells", "ref", shift)
+    move_items(mut x, root, "dataValidations", "sqref", shift)
+    move_items(mut x, root, "hyperlinks", "ref", shift)
+    move_items(mut x, root, "ignoredErrors", "sqref", shift)
+    move_items(mut x, root, "protectedRanges", "sqref", shift)
+    move_items(mut x, root, "cellWatches", "r", shift)
+    move_filter_in(mut x, root, shift)
+    for rules in x.all(root, "conditionalFormatting") { if !move_attr(mut x, rules, "sqref", shift) { x.detach(rules) } }
+    if x.child(root, if shift.columns { "colBreaks" } else { "rowBreaks" }) is .Some(list) { shift_breaks(mut x, list, shift) }
+    // Newer rules, checks, and sparklines keep their areas as text.
+    if x.child(root, "extLst") is .Some(extensions) {
+        for node in x.descendants(extensions) {
+            if !x.is_element(node) || x.local(node) != "sqref" { continue }
+            let old = x.text(node)
+            if moved_list(old, shift) is .Some(new) {
+                if new != old { x.set_text(node, new) }
+            } else if x.parent(node) is .Some(item) {
+                drop_rule(mut x, item)
+            }
+        }
+    }
+}
+
+fn shift_breaks(mut x: office_files.Xml, list: office_files.NodeId, shift: sheet_formulas.Shift) {
+    for item in x.elements(list) {
+        let place: Option<u32> = .None
+        if x.whole(item, "id") is .Some(id) { if id <= sheet_model.MAX_ROWS.to_u64() { place = shift.position(id.to_u32()) } }
+        if place is .Some(own) { x.set_attr(item, "id", "$own") } else { x.detach(item) }
+    }
+}
+
+fn shift_column_entries(mut x: office_files.Xml, cols: office_files.NodeId, shift: sheet_formulas.Shift) {
+    let limit = sheet_model.MAX_COLS.to_u64()
+    for entry in x.elements(cols) {
+        let .Some(min) = x.whole(entry, "min") else { continue }
+        let .Some(max) = x.whole(entry, "max") else { continue }
+        if min == 0 || max < min || min > limit { continue }
+        let (first, last) = ((min - 1).to_u32(), (std.num.min(max, limit) - 1).to_u32())
+        let span = shift.span(sheet_formulas.Span { first, last })
+        // New columns look like the one before them.
+        if !shift.delete && shift.at == last + 1 {
+            span = .Some(sheet_formulas.Span { first, last: std.num.min(last.to_u64() + shift.count.to_u64(), limit - 1).to_u32() })
+        }
+        if span is .Some(own) { set_span(mut x, entry, own.first.to_u64() + 1, own.last.to_u64() + 1) } else { x.detach(entry) }
+    }
+    if x.first_element(cols).is_none() { x.detach(cols) }
+}
+
+fn shift_view(mut x: office_files.Xml, node: office_files.NodeId, shift: sheet_formulas.Shift) {
+    let split = if shift.columns { "xSplit" } else { "ySplit" }
+    if x.child(node, "pane") is .Some(pane) {
+        let frozen = x.whole(pane, split) ?? 0
+        if (x.attr(pane, "state") ?? "").starts_with("frozen") && frozen > shift.at.to_u64() {
+            let count = shift.count.to_u64()
+            let new = if shift.delete { frozen - std.num.min(count, frozen - shift.at.to_u64()) } else { frozen.saturating_add(count) }
+            // A pane without any frozen rows or columns is not valid.
+            x.set_attr(pane, split, "${std.num.max(new, 1)}")
+        }
+    }
+    for selection in x.all(node, "selection") {
+        if move_attr(mut x, selection, "sqref", shift) && move_attr(mut x, selection, "activeCell", shift) { continue }
+        x.remove_attr(selection, "sqref")
+        x.remove_attr(selection, "activeCell")
+    }
+}
+
+/// The parts that belong to the sheet: tables, comments, drawings, and pivot tables.
+fn Editor.shift_parts(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fails { Error } {
+    for link in e.relations(e.file.sheets[sheet].part)? {
+        if link.is_external || !e.file.package.has(link.path) { continue }
+        if link.is("table") {
+            e.shift_table(sheet, link, shift)?
+        } else if link.is("drawing") {
+            let at = e.change_part(sheet, link.path)?
+            let root = e.file.package.trees[at].root()
+            for anchor in e.file.package.trees[at].elements(root) { shift_anchor(mut e.file.package.trees[at], anchor, shift) }
+        } else if link.is("pivotTable") {
+            let at = e.tree(link.path)?
+            let root = e.file.package.trees[at].root()
+            let .Some(place) = e.file.package.trees[at].child(root, "location") else { continue }
+            if e.file.package.trees[at].attr(place, "ref") is .Some(old) {
+                if moved_list(old, shift) is .Some(new) {
+                    if new == old { continue }
+                    e.file.package.trees[at].set_attr(place, "ref", new)
+                    e.old.pivots = true
+                }
+            }
+        }
+    }
+    e.move_comments(sheet) { row, col =>
+        if shift.columns {
+            match shift.position(col) { .Some(new) => .Some((row, new)), .None => .None }
+        } else {
+            match shift.position(row) { .Some(new) => .Some((new, col)), .None => .None }
+        }
+    }?
+}
+
+/// Moves notes and comments to where `place` says their cell is now. Without a place they go away.
+fn Editor.move_comments(mut e: Editor, sheet: u64, place: |u32, u32| -> Option<(u32, u32)>) fails { Error } {
+    for link in e.relations(e.file.sheets[sheet].part)? {
+        if link.is_external || !e.file.package.has(link.path) { continue }
+        if link.is("vmlDrawing") {
+            let at = e.tree(link.path)?
+            let is_changed = move_notes(mut e.file.package.trees[at]) { row, col => place(row, col) }
+            if is_changed { e.states[sheet].is_old = true }
+            continue
+        }
+        if !link.is("comments") && !link.is("threadedComment") { continue }
+        let at = e.tree(link.path)?
+        let root = e.file.package.trees[at].root()
+        let list = if link.is("comments") { e.file.package.trees[at].child(root, "commentList") ?? continue } else { root }
+        for comment in e.file.package.trees[at].elements(list) {
+            let .Some(own) = sheet_model.Area.parse(e.file.package.trees[at].attr(comment, "ref") ?? "") else { continue }
+            let new = place(own.top, own.left)
+            if new == .Some((own.top, own.left)) { continue }
+            e.states[sheet].is_old = true
+            if new is .Some(cell) {
+                e.file.package.trees[at].set_attr(comment, "ref", "${sheet_model.Area.cell(cell.0, cell.1)}")
+            } else {
+                e.file.package.trees[at].detach(comment)
+            }
+        }
+    }
+}
+
+/// Moves the boxes that show notes to where `place` says their cell is now, and says whether any did.
+fn move_notes(mut x: office_files.Xml, place: |u32, u32| -> Option<(u32, u32)>) -> bool {
+    let is_changed = false
+    for shape in x.elements(x.root()) {
+        let .Some((row, col)) = cell_of_box(x, shape) else { continue }
+        let new = place(row, col)
+        if new == .Some((row, col)) { continue }
+        is_changed = true
+        if new is .Some(cell) { move_box(mut x, shape, cell.0, cell.1) } else { x.detach(shape) }
+    }
+    is_changed
+}
+
+/// The cell that the box of a note belongs to.
+fn cell_of_box(x: office_files.Xml, shape: office_files.NodeId) -> Option<(u32, u32)> {
+    let data = x.child(shape, "ClientData")?
+    let row = small_number(x.text(x.child(data, "Row")?))?
+    let col = small_number(x.text(x.child(data, "Column")?))?
+    .Some((row, col))
+}
+
+/// Moves a box to another cell.
+fn move_box(mut x: office_files.Xml, shape: office_files.NodeId, row: u32, col: u32) {
+    let .Some((old_row, old_col)) = cell_of_box(x, shape) else { return }
+    let .Some(data) = x.child(shape, "ClientData") else { return }
+    if x.child(data, "Row") is .Some(node) { x.set_text(node, "$row") }
+    if x.child(data, "Column") is .Some(node) { x.set_text(node, "$col") }
+    let .Some(anchor) = x.child(data, "Anchor") else { return }
+    let numbers: Vec<i64> = []
+    for word in x.text(anchor).split(",") {
+        let own: Option<i64> = try std.num.parse_i64(word.trim())
+        if own is .Some(n) { numbers.push(n) }
+    }
+    if numbers.len() != 8 { return }
+    // Left, top, right, and bottom, each followed by an offset.
+    let (down, across) = (row.to_i64() - old_row.to_i64(), col.to_i64() - old_col.to_i64())
+    for i in 0..4 {
+        let by = if i % 2 == 0 { across } else { down }
+        numbers[i * 2] = std.num.max(numbers[i * 2].saturating_add(by), 0)
+    }
+    let texts: Vec<str> = []
+    for n in numbers { texts.push("$n") }
+    x.set_text(anchor, std.text.join(texts, ", "))
+}
+
+/// A row or column that is written as text.
+fn small_number(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(sheet_model.trim(text)) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if n > std.u32.MAX.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+/// Moves a picture or chart with the cells it stands on.
+fn shift_anchor(mut x: office_files.Xml, anchor: office_files.NodeId, shift: sheet_formulas.Shift) {
+    let fixed = x.attr(anchor, "editAs") ?? ""
+    if fixed == "absolute" || !is_one_of(x.local(anchor), ["oneCellAnchor", "twoCellAnchor"]) { return }
+    let (index, offset) = if shift.columns { ("col", "colOff") } else { ("row", "rowOff") }
+    let .Some(from) = corner_at(x, anchor, "from", index) else { return }
+    let new_from = shift.position(from)
+    set_corner(mut x, anchor, "from", index, offset, new_from, shift.at)
+    let .Some(to) = corner_at(x, anchor, "to", index) else { return }
+    if fixed == "oneCell" {
+        let end = (new_from ?? shift.at).to_u64() + (to.saturating_sub(from)).to_u64()
+        set_corner(mut x, anchor, "to", index, offset, .Some(std.num.min(end, std.u32.MAX.to_u64()).to_u32()), shift.at)
+    } else {
+        // The end of a drawing can touch a cell without covering any of it.
+        set_corner(mut x, anchor, "to", index, offset, shift.position(to), shift.at)
+    }
+}
+
+fn corner_at(x: office_files.Xml, anchor: office_files.NodeId, corner: str, index: str) -> Option<u32> {
+    let node = x.path(anchor, [corner.clone(), index.clone()]) ?? return .None
+    small_number(x.text(node))
+}
+
+/// Puts a corner on a row or column. One that is gone is at the start of the one that took its place, which is `gone`.
+fn set_corner(
+    mut x: office_files.Xml, anchor: office_files.NodeId, corner: str, index: str, offset: str, new: Option<u32>, gone: u32,
+) {
+    let .Some(node) = x.child(anchor, corner) else { return }
+    if x.child(node, index) is .Some(own) {
+        let text = "${new ?? gone}"
+        if x.text(own) != text { x.set_text(own, text) }
+    }
+    if new.is_some() { return }
+    if x.child(node, offset) is .Some(own) { x.set_text(own, "0") }
+}
+
+// Tables
+
+/// Takes a table off a sheet and leaves its part alone.
+fn Editor.unlink_table(mut e: Editor, sheet: u64, id: str) fails { Error } {
+    let owner = e.file.sheets[sheet].part.clone()
+    e.unrelate(owner, id)?
+    let at = e.change_frame(sheet)?
+    e.states[sheet].tables = .None
+    let root = e.file.texts[at].frame.root()
+    let .Some(list) = e.file.texts[at].frame.child(root, "tableParts") else { return }
+    for item in e.file.texts[at].frame.elements(list) {
+        if e.file.texts[at].frame.rel_id(item, "id") == .Some(id.clone()) { e.file.texts[at].frame.detach(item) }
+    }
+    let count = e.file.texts[at].frame.elements(list).len()
+    if count == 0 { e.file.texts[at].frame.detach(list) } else { e.file.texts[at].frame.set_attr(list, "count", "$count") }
+}
+
+fn Editor.shift_table(mut e: Editor, sheet: u64, link: office_files.Relation, shift: sheet_formulas.Shift) fails { Error } {
+    let at = e.change_part(sheet, link.path)?
+    let root = e.file.package.trees[at].root()
+    let old = sheet_model.Area.parse(e.file.package.trees[at].attr(root, "ref") ?? "") ?? sheet_model.Area.cell(0, 0)
+    let .Some(new) = shift.area(old) else {
+        e.remove_part(link.path)?
+        return e.unlink_table(sheet, link.id)?
+    }
+    e.file.package.trees[at].set_attr(root, "ref", "$new")
+    move_filter_in(mut e.file.package.trees[at], root, shift)
+    let headers: Vec<(u32, str)> = []
+    if shift.columns && new.cols() != old.cols() {
+        headers = resize_columns(mut e.file.package.trees[at], old, new) { col => shift.position(col) }?
+    }
+    e.states[sheet].tables = .None
+    if e.file.package.trees[at].whole(root, "headerRowCount") == .Some(0) { return }
+    for (col, name) in headers { e.set_cell(sheet, new.top, col, .Value(.Text(name.clone())))? }
+}
+
+/// Fits a table's list of columns to its new area and gives the columns that are new, with the names they got.
+fn resize_columns(
+    mut x: office_files.Xml, old: sheet_model.Area, new: sheet_model.Area, place: |u32| -> Option<u32>,
+) -> Vec<(u32, str)> fails { Error } {
+    let list = x.child(x.root(), "tableColumns") ?? fail error("A table has no list of columns.")
+    let slots: Vec<Option<office_files.NodeId>> = Vec.filled(new.cols().to_u64(), .None)
+    let next: u64 = 1
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    let columns = x.elements(list)
+    for i in 0..columns.len() {
+        next = std.num.max(next, (x.whole(columns[i], "id") ?? 0).saturating_add(1))
+        x.detach(columns[i])
+        if old.left.to_u64() + i >= sheet_model.MAX_COLS.to_u64() { continue }
+        let .Some(col) = place(old.left + i.to_u32()) else { continue }
+        if col < new.left || col > new.right { continue }
+        slots[(col - new.left).to_u64()] = .Some(columns[i])
+    }
+    for slot in slots { if slot is .Some(own) { let _ = used.insert(std.text.lower(x.attr(own, "name") ?? "")) } }
+    let added: Vec<(u32, str)> = []
+    let number: u64 = 1
+    for i in 0..slots.len() {
+        if slots[i] is .Some(own) {
+            x.append(list, own)
+            continue
+        }
+        while used.contains("column$number") { number += 1 }
+        let name = "Column$number"
+        let _ = used.insert("column$number")
+        let item = x.element_like(list, "tableColumn")
+        x.set_attr(item, "id", "$next")
+        x.set_attr(item, "name", name)
+        x.append(list, item)
+        next = next.saturating_add(1)
+        added.push((new.left + i.to_u32(), name))
+    }
+    x.set_attr(list, "count", "${new.cols()}")
+    added
+}

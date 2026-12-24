@@ -1,0 +1,51 @@
+/// What is read again is what a whole new reading gives.
+namespace sheet_files
+
+/// Reads all that can be read again into a model that has only the rows.
+fn reread_all(mut f: XlsxFile, book: sheet_model.Workbook) -> sheet_model.Workbook fails { Error } {
+    let bare = sheet_model.Workbook.new(.Xlsx)
+    bare.notes = book.notes.clone()
+    for i in 0..book.sheets.len() {
+        let own = sheet_model.Sheet.named("Old name")
+        own.rows = book.sheets[i].rows.clone()
+        own.truncated = book.sheets[i].truncated
+        f.reread_sheet(i, mut own)?
+        bare.sheets.push(own)
+    }
+    f.reread_frame(mut bare)?
+    f.reread_pivots(mut bare)?
+    bare
+}
+
+test "all but the rows can be read again" {
+    provide { std.sys.Host } {
+        let books: Vec<Vec<u8>> = []
+        for name in ["features", "messy"] { books.push(packed_parts(parts_of(office_fixtures.text("$CASES/books/$name.txt")?))?) }
+        for name in MADE { books.push(office_fixtures.bytes("$CASES/made/$name.xlsx")?) }
+        for bytes in books {
+            let f = open_file(bytes.clone())?
+            let book = f.read(office_files.Progress.new())?
+            let wanted = std.text.join(book_lines(book), "\n")
+            let again = reread_all(mut f, book)?
+            assert std.text.join(book_lines(again), "\n") == wanted
+            // Twice changes nothing either.
+            f.reread_slicers(mut again)?
+            f.reread_pivots(mut again)?
+            assert std.text.join(book_lines(again), "\n") == wanted
+            assert f.save()? == bytes
+        }
+    }
+}
+
+test "a change to the frame of a sheet is read again without its rows" {
+    let bytes = book_with("<worksheet xmlns=\"m\"><sheetData><row r=\"1\"><c r=\"A1\"><v>5</v></c></row></sheetData></worksheet>", [])?
+    let f = open_file(bytes)?
+    let book = f.read(office_files.Progress.new())?
+    let place = f.open_text(0)?
+    set_scale(mut f.texts[place].frame, 70)
+    f.sheets[0].name = "B"
+    f.reread_sheet(0, mut book.sheets[0])?
+    assert book.sheets[0].page.scale == 70
+    assert book.sheets[0].name == "B"
+    assert book.sheets[0].rows.value_at(0, 0) == .Number(5.0)
+}

@@ -1,0 +1,309 @@
+/// Takes out pivot tables, slicers, and timelines that go with cells or sheets, and keeps their names right.
+///
+/// Making and changing them has its own operations, which are not here yet.
+namespace sheet_edit
+
+// Pivot tables
+
+/// Deletes the pivot tables that lie completely in an area that is emptied.
+fn Editor.clear_pivots(mut e: Editor, sheet: u64, area: sheet_model.Area) -> Vec<str> fails { Error } {
+    let gone: Vec<PivotPart> = []
+    for pivot in e.pivots(sheet)? { if area.covers(pivot.frame.whole()) { gone.push(pivot.clone()) } }
+    e.delete_pivots(sheet, gone)?
+}
+
+/// Deletes pivot tables of a sheet with their cells, and gives their names.
+fn Editor.delete_pivots(mut e: Editor, sheet: u64, gone: [PivotPart]) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    let owner = e.file.sheets[sheet].part.clone()
+    for i in 0..gone.len {
+        e.drop_from_slicers(sheet, gone[i].name)?
+        for link in e.relations(owner)? {
+            if link.is("pivotTable") && link.path == gone[i].part { e.unrelate(owner, link.id)? }
+        }
+        e.remove_part(gone[i].part)?
+        e.vacate(sheet, gone[i].frame)?
+        names.push(gone[i].name.clone())
+    }
+    if gone.len > 0 {
+        e.states[sheet].pivots = .None
+        e.states[sheet].is_old = true
+        e.old.pivots = true
+        e.drop_unused_caches()?
+    }
+    names
+}
+
+/// Empties the cells of a pivot table.
+fn Editor.vacate(mut e: Editor, sheet: u64, frame: sheet_model.PivotFrame) fails { Error } {
+    let areas: Vec<sheet_model.Area> = [frame.area]
+    if frame.page_area() is .Some(pages) { areas.push(pages) }
+    let _ = e.text(sheet)?
+    for area in areas {
+        for at in e.cells_in(sheet, area) {
+            if frame.touches(sheet_model.Area.cell(at.0, at.1)) { e.drop_cell(sheet, at.0, at.1)? }
+        }
+        e.touch(sheet, area)
+    }
+}
+
+/// Removes the copies of data that no pivot table uses any more.
+fn Editor.drop_unused_caches(mut e: Editor) fails { Error } {
+    let owner = e.file.workbook_part.clone()
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for part in e.file.package.names() {
+        if !part.contains("pivotTables/") || part.contains("_rels/") { continue }
+        for link in e.relations(part)? { let _ = used.insert(link.path.clone()) }
+    }
+    for link in e.relations(owner)? {
+        if !link.is("pivotCacheDefinition") || used.contains(link.path) { continue }
+        e.unrelate(owner, link.id)?
+        e.remove_with_children(link.path)?
+        e.old.pivots = true
+        let at = e.file.workbook
+        let root = e.file.package.trees[at].root()
+        let .Some(list) = e.file.package.trees[at].child(root, "pivotCaches") else { continue }
+        for item in e.file.package.trees[at].elements(list) {
+            if e.file.package.trees[at].rel_id(item, "id") == .Some(link.id.clone()) { e.file.package.trees[at].detach(item) }
+        }
+        if e.file.package.trees[at].first_element(list).is_none() { e.file.package.trees[at].detach(list) }
+    }
+}
+
+// Parts
+
+fn Editor.unrelate(mut e: Editor, owner: str, id: str) fails { Error } {
+    e.file.package.remove_relation(owner, id) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Takes a part out, if it is there.
+fn Editor.remove_part(mut e: Editor, part: str) fails { Error } {
+    if !e.file.package.has(part) { return }
+    e.file.package.remove(part) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Removes a part and the parts that only it uses.
+fn Editor.remove_with_children(mut e: Editor, part: str) fails { Error } {
+    let open: Vec<str> = [part.clone()]
+    loop {
+        let .Some(own) = open.try_pop() else { break }
+        if !e.file.package.has(own) { continue }
+        let links = e.relations(own)?
+        e.remove_part(own)?
+        for link in links { if !link.is_external && !link.path.is_empty() && !e.file.package.is_linked(link.path) { open.push(link.path.clone()) } }
+    }
+}
+
+// Slicers and timelines
+
+/// The parts of the workbook that slicers and timelines keep their choices in.
+fn Editor.slicer_caches(e: Editor) -> Vec<str> fails { Error } {
+    let parts: Vec<str> = []
+    for link in e.relations(e.file.workbook_part)? {
+        if link.is_external || !e.file.package.has(link.path) { continue }
+        if link.is("slicerCache") || link.is("timelineCache") { parts.push(link.path.clone()) }
+    }
+    parts
+}
+
+/// The number that slicers use for a sheet.
+fn Editor.sheet_id(e: Editor, sheet: u64) -> str {
+    let found = ""
+    sheet_files.sheet_ids(e.file.package.trees[e.file.workbook]).for_each() { id, name =>
+        if found.is_empty() && name == e.file.sheets[sheet].name { found = id.clone() }
+    }
+    found
+}
+
+fn plain_attr(x: office_files.Xml, node: office_files.NodeId, name: str) -> str { sheet_parts.unescape_text(x.attr(node, name) ?? "") }
+
+/// Slicers name a pivot table by its sheet and name, which follow it when these change.
+fn Editor.repoint_slicers(mut e: Editor, sheet: u64, name: str, new_sheet: u64, new_name: str) fails { Error } {
+    let (id, new_id) = (e.sheet_id(sheet), e.sheet_id(new_sheet))
+    for part in e.slicer_caches()? {
+        let at = e.tree(part)?
+        let entries: Vec<(office_files.NodeId, str, str)> = []
+        let x: view office_files.Xml = e.file.package.trees[at]
+        if local_child(x, x.root(), "pivotTables") is .Some(list) {
+            for entry in x.elements(list) { entries.push((entry, "tabId", "name")) }
+        }
+        if local_child(x, x.root(), "state") is .Some(state) { entries.push((state, "filterTabId", "filterPivotName")) }
+        for (entry, tab, pivot) in entries {
+            if !e.file.package.trees[at].attr_is(entry, tab, id) { continue }
+            if !sheet_formulas.same_name(plain_attr(e.file.package.trees[at], entry, pivot), name) { continue }
+            e.file.package.trees[at].set_attr(entry, tab, new_id)
+            e.file.package.trees[at].set_attr(entry, pivot, sheet_parts.escape_text(new_name))
+            e.old.slicers = true
+        }
+    }
+}
+
+/// Takes a pivot table that goes away out of its slicers. One that filters nothing else goes too.
+fn Editor.drop_from_slicers(mut e: Editor, sheet: u64, name: str) fails { Error } {
+    let id = e.sheet_id(sheet)
+    for part in e.slicer_caches()? {
+        let at = e.tree(part)?
+        let gone: Vec<office_files.NodeId> = []
+        let left: u64 = 0
+        let x: view office_files.Xml = e.file.package.trees[at]
+        let .Some(list) = local_child(x, x.root(), "pivotTables") else { continue }
+        for entry in x.elements(list) {
+            if x.attr_is(entry, "tabId", id) && x.has_attr(entry, "name") && sheet_formulas.same_name(plain_attr(x, entry, "name"), name) {
+                gone.push(entry)
+            } else {
+                left += 1
+            }
+        }
+        if gone.is_empty() { continue }
+        e.old.slicers = true
+        if left == 0 { e.remove_slicer_cache(part)? } else { for entry in gone { e.file.package.trees[at].detach(entry) } }
+    }
+}
+
+/// Removes slicers whose table or column is gone, and renames those whose column was. `lost` are caches that had no data
+/// before the operations either.
+fn Editor.settle_slicers(mut e: Editor, lost: [str]) fails { Error } {
+    for part in e.slicer_caches()? {
+        let at = e.tree(part)?
+        let x: view office_files.Xml = e.file.package.trees[at]
+        let .Some(own) = sheet_files.extension(x, x.root(), "tableSlicerCache") else { continue }
+        let (table, column) = (x.whole(own, "tableId"), x.whole(own, "column"))
+        if e.table_column(table, column)? is .Some(name) {
+            let root = e.file.package.trees[at].root()
+            let stored = sheet_parts.escape_text(name)
+            if e.file.package.trees[at].attr_is(root, "sourceName", stored) { continue }
+            e.file.package.trees[at].set_attr(root, "sourceName", stored)
+            e.old.slicers = true
+        } else if !is_one_of(part, lost) {
+            e.remove_slicer_cache(part)?
+        }
+    }
+}
+
+/// The name of a column by the numbers of its table and itself.
+fn Editor.table_column(mut e: Editor, table: Option<u64>, column: Option<u64>) -> Option<str> fails { Error } {
+    if table.is_none() || column.is_none() { return .None }
+    for sheet in 0..e.file.sheets.len() {
+        for own in e.tables(sheet)? {
+            let at = e.tree(own.part)?
+            let x: view office_files.Xml = e.file.package.trees[at]
+            if x.whole(x.root(), "id") != table { continue }
+            let list = x.child(x.root(), "tableColumns") ?? return .None
+            for item in x.elements(list) {
+                if x.whole(item, "id") == column && x.has_attr(item, "name") { return .Some(plain_attr(x, item, "name")) }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Removes one of the parts with what is known of it: its relation and its entry in a list of the sheet or the workbook.
+fn Editor.remove_listed(mut e: Editor, sheet: Option<u64>, part: str) fails { Error } {
+    let owner = match sheet { .Some(own) => e.file.sheets[own].part.clone(), .None => e.file.workbook_part.clone() }
+    for link in e.relations(owner)? {
+        if link.path != part { continue }
+        e.unrelate(owner, link.id)?
+        if sheet is .Some(own) {
+            let at = e.change_frame(own)?
+            sheet_files.remove_entries(mut e.file.texts[at].frame, link.id)
+        } else {
+            sheet_files.remove_entries(mut e.file.package.trees[e.file.workbook], link.id)
+        }
+    }
+    e.old.slicers = true
+    e.remove_part(part)?
+}
+
+/// Which boxes of slicers and timelines to take off the sheets.
+enum GoneViews { Named(str), OfCache(str) }
+
+fn Editor.remove_views(mut e: Editor, which: GoneViews) fails { Error } {
+    for sheet in 0..e.file.sheets.len() {
+        let names: std.BTreeSet<str> = std.BTreeSet.new()
+        for link in e.relations(e.file.sheets[sheet].part)? {
+            if link.is_external || !(link.is("slicer") || link.is("timeline")) || !e.file.package.has(link.path) { continue }
+            let at = e.tree(link.path)?
+            let root = e.file.package.trees[at].root()
+            let count: u64 = 0
+            for item in e.file.package.trees[at].elements(root) {
+                let name = plain_attr(e.file.package.trees[at], item, "name")
+                let is_gone = match which {
+                    .Named(own) => sheet_formulas.same_name(name, own)
+                    .OfCache(own) => e.file.package.trees[at].attr_is(item, "cache", own)
+                }
+                if !is_gone { continue }
+                e.file.package.trees[at].detach(item)
+                let _ = names.insert(std.text.lower(name))
+                count += 1
+            }
+            if count > 0 && e.file.package.trees[at].first_element(root).is_none() { e.remove_listed(.Some(sheet), link.path)? }
+        }
+        if names.len() > 0 { e.remove_boxes(sheet, names)? }
+    }
+}
+
+/// Takes the boxes with these names, in small letters, out of the drawings of a sheet.
+fn Editor.remove_boxes(mut e: Editor, sheet: u64, names: std.BTreeSet<str>) fails { Error } {
+    e.old.slicers = true
+    e.states[sheet].is_old = true
+    for part in e.drawings_of(sheet)? {
+        let at = e.tree(part)?
+        let root = e.file.package.trees[at].root()
+        for anchor in e.file.package.trees[at].elements(root) {
+            let .Some(own) = sheet_parts.slicer_name(e.file.package.trees[at], anchor) else { continue }
+            if names.contains(std.text.lower(own)) { e.file.package.trees[at].detach(anchor) }
+        }
+    }
+}
+
+fn Editor.remove_slicer_cache(mut e: Editor, part: str) fails { Error } {
+    let at = e.tree(part)?
+    let root = e.file.package.trees[at].root()
+    if e.file.package.trees[at].attr(root, "name") is .Some(name) {
+        e.remove_views(.OfCache(name.clone()))?
+        let _ = e.set_name(name, .None, .None)
+    }
+    e.remove_listed(.None, part)?
+}
+
+/// Takes away the slicers that are on a sheet, and those that filter one of its tables.
+fn Editor.drop_slicers_of_sheet(mut e: Editor, sheet: u64) fails { Error } {
+    if e.slicer_caches()?.is_empty() { return }
+    e.refresh()?
+    let names: Vec<(u64, str)> = []
+    for i in 0..e.book.sheets.len() {
+        for drawing in e.book.sheets[i].drawings {
+            let .Slicer(slicer) = drawing.kind else { continue }
+            let filters_own = false
+            if slicer.view().targets is .Table(name) { for table in e.book.sheets[sheet].tables { if table.name == name { filters_own = true } } }
+            if i == sheet || filters_own { names.push((i, slicer.view().name.clone())) }
+        }
+    }
+    for (place, name) in names { e.delete_slicer(place, name)? }
+    for pivot in e.pivots(sheet)? { e.drop_from_slicers(sheet, pivot.name)? }
+}
+
+/// Deletes a slicer or timeline with its box.
+fn Editor.delete_slicer(mut e: Editor, sheet: u64, name: str) fails { Error } {
+    e.refresh()?
+    let cache = ""
+    let shared: u64 = 0
+    for own in e.book.sheets {
+        for drawing in own.drawings {
+            let .Slicer(slicer) = drawing.kind else { continue }
+            if cache.is_empty() && sheet_formulas.same_name(slicer.view().name, name) { cache = slicer.view().cache_part.clone() }
+        }
+    }
+    if cache.is_empty() {
+        // Without its parts there is only the box.
+        let names: std.BTreeSet<str> = std.BTreeSet.new()
+        let _ = names.insert(std.text.lower(name))
+        e.remove_boxes(sheet, names)?
+        return
+    }
+    for own in e.book.sheets {
+        for drawing in own.drawings { if drawing.kind is .Slicer(slicer) { if slicer.view().cache_part == cache { shared += 1 } } }
+    }
+    if shared > 1 { e.remove_views(.Named(name.clone()))? } else { e.remove_slicer_cache(cache)? }
+}

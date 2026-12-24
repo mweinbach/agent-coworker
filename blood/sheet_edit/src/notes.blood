@@ -1,0 +1,236 @@
+/// Notes on cells: their text, their author, and the box that shows them.
+namespace sheet_edit
+
+const MAX_NOTE_CHARS: u64 = 32_767
+const MAX_AUTHOR_CHARS: u64 = 255
+/// Points, as Excel makes a new box.
+const USUAL_WIDTH: f64 = 108.0
+const USUAL_HEIGHT: f64 = 59.25
+const PIXELS_PER_POINT: f64 = 4.0 / 3.0
+const NOTES_ROOT: str = "<comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><authors/><commentList/></comments>"
+const BOX_ROOT: str = "<xml xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\"><o:shapelayout v:ext=\"edit\"><o:idmap v:ext=\"edit\" data=\"1\"/></o:shapelayout><v:shapetype id=\"_x0000_t202\" coordsize=\"21600,21600\" o:spt=\"202\" path=\"m,l,21600r21600,l21600,xe\"><v:stroke joinstyle=\"miter\"/><v:path gradientshapeok=\"t\" o:connecttype=\"rect\"/></v:shapetype></xml>"
+const NEW_BOX: str = "<v:shape xmlns:v=\"urn:schemas-microsoft-com:vml\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:x=\"urn:schemas-microsoft-com:office:excel\" type=\"#_x0000_t202\" style=\"position:absolute;z-index:1;visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\"><v:fill color2=\"#ffffe1\"/><v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/><v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"/></v:textbox><x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor/><x:AutoFill>False</x:AutoFill><x:Row/><x:Column/></x:ClientData></v:shape>"
+
+/// What an operation says about a note. What is missing stays.
+struct NewNote { text: Option<str>, author: Option<str>, visible: Option<bool>, width: Option<f64>, height: Option<f64> }
+
+fn Editor.change_note(mut e: Editor, op: NoteChange) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    let place = e.name_of(sheet, area)
+    let _ = e.text(sheet)?
+    let text: Option<str> = .None
+    if op.text is .Some(own) {
+        if own.is_none() {
+            for kind in [NotePart.Texts, NotePart.Talks, NotePart.Boxes] { e.drop_notes(sheet, kind, area)? }
+            return "Removed the notes of $place."
+        }
+        text = own.clone()
+    }
+    let cell = sheet_model.Area.cell(area.top, area.left)
+    if area.cells() > 1 && e.merge_at(sheet, area.top, area.left)? != .Some(area) {
+        fail error("A note belongs to one cell. Give one cell as \"range\".")
+    }
+    for size in [op.width, op.height] {
+        if size is .Some(points) { if !(points >= 5.0 && points <= 2000.0) { fail error("\"width\" and \"height\" are points between 5 and 2000.") } }
+    }
+    if std.text.char_count(text ?? "") > MAX_NOTE_CHARS { fail error("A note has at most $MAX_NOTE_CHARS characters.") }
+    if e.has_talk(sheet, cell)? {
+        fail error("$place has a comment with replies, which cannot be changed here. Remove it with \"text\": null, or change it in Excel.")
+    }
+    let note = NewNote { text, author: op.author.clone(), visible: op.visible, width: op.width, height: op.height }
+    e.write_note(sheet, cell, note)?
+    e.write_box(sheet, cell, note)?
+    "Changed the note of $place."
+}
+
+fn Editor.has_talk(mut e: Editor, sheet: u64, cell: sheet_model.Area) -> bool fails { Error } {
+    let .Some(part) = e.notes_part(sheet, .Talks)? else { return false }
+    let at = e.tree(part)?
+    !notes_in(e.file.package.trees[at], e.file.package.trees[at].root(), cell).is_empty()
+}
+
+fn Editor.write_note(mut e: Editor, sheet: u64, cell: sheet_model.Area, note: NewNote) fails { Error } {
+    let missing = "There is no note on ${e.name_of(sheet, cell)}. Give its \"text\"."
+    let known = e.notes_part(sheet, .Texts)?
+    if known.is_none() && note.text.is_none() { fail error(missing) }
+    let part = known ?? e.add_notes_part(sheet, .Texts, NOTES_ROOT)?
+    let at = e.tree(part)?
+    e.states[sheet].is_old = true
+    write_note_text(mut e.file.package.trees[at], cell, note, missing)?
+}
+
+fn write_note_text(mut x: office_files.Xml, cell: sheet_model.Area, note: NewNote, missing: str) fails { Error } {
+    let root = x.root()
+    let list = x.ensure(root, "commentList", TEXT_PARTS)
+    let own = notes_in(x, list, cell)
+    let is_new = own.is_empty()
+    if is_new {
+        if note.text.is_none() { fail error(missing) }
+        // Excel expects them in the order of the rows.
+        let all = x.elements(list)
+        let before: u64 = 0
+        for item in all {
+            let .Some(area) = sheet_model.Area.parse(x.attr(item, "ref") ?? "") else {
+                before += 1
+                continue
+            }
+            if area.top < cell.top || (area.top == cell.top && area.left < cell.left) { before += 1 }
+        }
+        let made = x.element_like(root, "comment")
+        x.set_attr(made, "ref", "$cell")
+        if before < all.len() { x.insert_before(all[before], made) } else { x.append(list, made) }
+        own.push(made)
+    }
+    if is_new || note.author.is_some() {
+        let author = first_chars(note.author ?? "", MAX_AUTHOR_CHARS)
+        let authors = x.ensure(root, "authors", TEXT_PARTS)
+        let names = author_names(x)
+        let index = names.len()
+        for i in 0..names.len() {
+            if names[i] == author {
+                index = i
+                break
+            }
+        }
+        if index == names.len() {
+            let made = x.element_like(root, "author")
+            x.set_text(made, author)
+            x.append(authors, made)
+        }
+        for item in own { x.set_attr(item, "authorId", "$index") }
+    }
+    if note.text is .Some(text) { for item in own { set_note_text(mut x, item, text) } }
+}
+
+/// Gives a note another text in the letters that it had.
+fn set_note_text(mut x: office_files.Xml, item: office_files.NodeId, text: str) {
+    let run = x.element_like(item, "r")
+    let letters: Option<office_files.NodeId> = .None
+    if x.path(item, ["text", "r", "rPr"]) is .Some(old) {
+        x.detach(old)
+        letters = .Some(old)
+    }
+    let own = letters ?? {
+        let made = x.element_like(item, "rPr")
+        for part in [("sz", "val", "9"), ("color", "indexed", "81"), ("rFont", "val", "Tahoma"), ("family", "val", "2")] {
+            let node = x.element_like(item, part.0)
+            x.set_attr(node, part.1, part.2)
+            x.append(made, node)
+        }
+        made
+    }
+    x.append(run, own)
+    let shown = text_item(mut x, item, text)
+    x.append(run, shown)
+    let body = x.element_like(item, "text")
+    x.append(body, run)
+    x.remove_all(item, ["text"])
+    x.insert_ordered(item, body, ["text", "commentPr"])
+}
+
+/// A new `t` with a text, which loses spaces at its ends unless it says otherwise.
+fn text_item(mut x: office_files.Xml, like: office_files.NodeId, text: str) -> office_files.NodeId {
+    let made = x.element_like(like, "t")
+    if sheet_model.trim(text).len != text.len() || text.contains("\n") { x.set_attr(made, "xml:space", "preserve") }
+    x.set_text(made, sheet_parts.escape_text(text))
+    made
+}
+
+fn Editor.write_box(mut e: Editor, sheet: u64, cell: sheet_model.Area, note: NewNote) fails { Error } {
+    let part = e.notes_part(sheet, .Boxes)? ?? {
+        let block = e.free_block()?
+        let made = e.add_notes_part(sheet, .Boxes, BOX_ROOT)?
+        let at = e.tree(made)?
+        let root = e.file.package.trees[at].root()
+        if e.file.package.trees[at].path(root, ["shapelayout", "idmap"]) is .Some(map) { e.file.package.trees[at].set_attr(map, "data", "$block") }
+        made
+    }
+    let at = e.tree(part)?
+    e.states[sheet].is_old = true
+    let own = boxes_in(e.file.package.trees[at], cell).get_cloned(0)
+    let is_new = own.is_none()
+    let shape = own ?? add_box(mut e.file.package.trees[at], cell) catch { office_files.Error { message } => fail error(message) }
+    if note.visible is .Some(is_shown) { show_box(mut e.file.package.trees[at], shape, is_shown) }
+    if !is_new && note.width.is_none() && note.height.is_none() { return }
+    let width = note.width ?? points_of_box(e.file.package.trees[at], shape, "width") ?? USUAL_WIDTH
+    let height = note.height ?? points_of_box(e.file.package.trees[at], shape, "height") ?? USUAL_HEIGHT
+    set_box_style(mut e.file.package.trees[at], shape, "width", "${sheet_parts.format_number(width)}pt")
+    set_box_style(mut e.file.package.trees[at], shape, "height", "${sheet_parts.format_number(height)}pt")
+    let .Some(anchor) = e.file.package.trees[at].path(shape, ["ClientData", "Anchor"]) else { return }
+    let place = e.box_anchor(sheet, cell, width, height)?
+    e.file.package.trees[at].set_text(anchor, place)
+}
+
+/// Adds a hidden box for the note on a cell.
+fn add_box(mut x: office_files.Xml, cell: sheet_model.Area) -> office_files.NodeId fails { office_files.Error } {
+    let id = free_shape(x)
+    let shape = x.fragment(NEW_BOX)?
+    x.set_attr(shape, "id", "_x0000_s$id")
+    if x.path(shape, ["ClientData", "Row"]) is .Some(node) { x.set_text(node, "${cell.top}") }
+    if x.path(shape, ["ClientData", "Column"]) is .Some(node) { x.set_text(node, "${cell.left}") }
+    let root = x.root()
+    x.append(root, shape)
+    shape
+}
+
+fn show_box(mut x: office_files.Xml, shape: office_files.NodeId, is_shown: bool) {
+    set_box_style(mut x, shape, "visibility", if is_shown { "visible" } else { "hidden" })
+    let .Some(data) = x.child(shape, "ClientData") else { return }
+    x.remove_all(data, ["Visible"])
+    if !is_shown { return }
+    let mark = x.element_like(data, "Visible")
+    x.append(data, mark)
+}
+
+/// Changes one setting in the style of a box.
+fn set_box_style(mut x: office_files.Xml, shape: office_files.NodeId, name: str, value: str) {
+    let parts: Vec<str> = []
+    for part in (x.attr(shape, "style") ?? "").split(";") {
+        let key = sheet_model.trim(part.split(":").get_cloned(0) ?? "").to_owned()
+        if !key.is_empty() && key != name { parts.push(part.clone()) }
+    }
+    parts.push("$name:$value")
+    x.set_attr(shape, "style", std.text.join(parts, ";"))
+}
+
+/// A size in the style of a box, within what a sheet can have.
+fn points_of_box(x: office_files.Xml, shape: office_files.NodeId, name: str) -> Option<f64> {
+    let text = sheet_parts.style_of(x, shape, name)?
+    if !text.ends_with("pt") { return .None }
+    let points = office_files.number_of(sheet_model.trim(text[..text.len() - 2]).to_owned())?
+    if points < 0.0 { .Some(0.0) } else if points > 100_000.0 { .Some(100_000.0) } else { .Some(points) }
+}
+
+/// The columns and rows that a box next to its cell covers, each with an offset in pixels.
+fn Editor.box_anchor(mut e: Editor, sheet: u64, cell: sheet_model.Area, width: f64, height: f64) -> str fails { Error } {
+    // As many rows as the largest box can cover.
+    let rows: Vec<u32> = []
+    for row in cell.top.saturating_sub(1)..=std.num.min(cell.top + 200, sheet_model.MAX_ROWS - 1) { rows.push(row) }
+    let metrics = e.metrics(sheet, rows)?
+    let left = metrics.x(cell.left + 1) + 11.25
+    let top = std.f64.max(metrics.y(cell.top) - 7.5, 1.5)
+    let numbers: Vec<str> = []
+    for (x, y) in [(left, top), (left + width, top + height)] {
+        let (col, row) = (metrics.col_at(x), metrics.row_at(y))
+        numbers.push("$col")
+        numbers.push("${whole_pixels(x - metrics.x(col))}")
+        numbers.push("$row")
+        numbers.push("${whole_pixels(y - metrics.y(row))}")
+    }
+    std.text.join(numbers, ", ")
+}
+
+fn whole_pixels(points: f64) -> u64 { sheet_model.to_u64_sat(std.f64.round(std.f64.max(points, 0.0) * PIXELS_PER_POINT)) }
+
+/// Where the columns of a sheet are, and its rows as far as they are in the list or have the usual height.
+fn Editor.metrics(mut e: Editor, sheet: u64, move rows: Vec<u32>) -> sheet_layout.Metrics fails { Error } {
+    let book = e.file.frame(sheet, rows) catch { sheet_files.Error { message } => fail error(message) }
+    let metrics = sheet_layout.Metrics.new()
+    let formats = sheet_model.FormatCache.new()
+    // There are no cells, so no text is measured.
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        metrics.update(book, book.sheets[0], mut fonts, mut formats)
+    }
+    metrics
+}

@@ -1,0 +1,552 @@
+/// Operations on whole sheets.
+namespace sheet_edit
+
+const SHEET_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+const MAX_NAME_CHARS: u64 = 31
+/// As many as [[sheet_files.XlsxFile]] reads.
+const MAX_SHEETS: u64 = 1_000
+const EMPTY_SHEET: str = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><dimension ref=\"A1\"/><sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/><sheetData/><pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/></worksheet>"
+
+fn utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += if c > 0xFFFF { 2 } else { 1 } }
+    n
+}
+
+/// Refuses names that Excel does not accept.
+fn check_sheet_name(name: str) fails { Error } {
+    if sheet_model.trim(name).is_empty() { fail error("A sheet needs a name.") }
+    if utf16_len(name) > MAX_NAME_CHARS { fail error("\"$name\" is too long. A sheet name has at most $MAX_NAME_CHARS characters.") }
+    for c in name.chars() {
+        let is_bad = match c {
+            ':' | '\\' | '/' | '?' | '*' | '[' | ']' => true
+            _ => c < 32 || (c >= 127 && c < 160)
+        }
+        if is_bad { fail error("\"$name\" has a character that sheet names cannot have: : \\ / ? * [ ]") }
+    }
+    if name.starts_with("'") || name.ends_with("'") { fail error("A sheet name cannot start or end with an apostrophe.") }
+    if std.text.lower(name) == "history" { fail error("Excel keeps the name \"History\" for itself. Choose another one.") }
+}
+
+fn Editor.check_new_name(e: Editor, name: str, except: Option<u64>) fails { Error } {
+    check_sheet_name(name)?
+    for i in 0..e.file.sheets.len() {
+        if except != .Some(i) && sheet_formulas.same_name(e.file.sheets[i].name, name) { fail error("There is already a sheet \"$name\".") }
+    }
+}
+
+/// The names of all sheets in their order.
+fn Editor.sheet_names(e: Editor) -> Vec<str> {
+    let names: Vec<str> = []
+    for sheet in e.file.sheets { names.push(sheet.name.clone()) }
+    names
+}
+
+/// The list of sheets in the workbook, whose model has to be read again.
+fn Editor.sheet_list(mut e: Editor) -> office_files.NodeId fails { Error } {
+    e.old.frame = true
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    x.child(x.root(), "sheets") ?? fail error("The workbook has no list of sheets.")
+}
+
+/// The entry of a sheet in that list.
+fn Editor.sheet_entry(mut e: Editor, sheet: u64) -> Option<office_files.NodeId> fails { Error } {
+    let list = e.sheet_list()?
+    let all = e.file.package.trees[e.file.workbook].all(list, "sheet")
+    all.get_cloned(sheet)
+}
+
+fn Editor.add_sheet(mut e: Editor, op: NewSheet) -> str fails { Error } {
+    e.check_new_name(op.name, .None)?
+    let part = e.free_sheet_part()
+    let text = sheet_files.SheetText.from_text("${office_files.XML_START}$EMPTY_SHEET") catch { sheet_files.Error { message } => fail error(message) }
+    let last = e.enter_sheet(op.name, part, move text)?
+    if op.position is .Some(position) { e.reorder(last, position)? }
+    "Added sheet \"${op.name}\"."
+}
+
+/// Puts a new sheet at the end of the list, and gives its place.
+fn Editor.enter_sheet(mut e: Editor, name: str, part: str, move text: sheet_files.SheetText) -> u64 fails { Error } {
+    if e.file.sheets.len() >= MAX_SHEETS { fail error("A workbook holds at most $MAX_SHEETS sheets here.") }
+    let owner = e.file.workbook_part.clone()
+    e.file.package.add_part(part, SHEET_TYPE, "") catch { office_files.Error { message } => fail error(message) }
+    let link = e.file.package.relate(owner, "worksheet", .Part("$part")) catch { office_files.Error { message } => fail error(message) }
+    let list = e.sheet_list()?
+    let at = e.file.workbook
+    let next: u64 = 1
+    for item in e.file.package.trees[at].all(list, "sheet") {
+        let id = e.file.package.trees[at].whole(item, "sheetId") ?? 0
+        if id >= next { next = id.saturating_add(1) }
+    }
+    let item = e.file.package.trees[at].element_like(list, "sheet")
+    set_relation(mut e.file.package.trees[at], item, link)
+    e.file.package.trees[at].set_attr(item, "name", name)
+    e.file.package.trees[at].set_attr(item, "sheetId", "$next")
+    e.file.package.trees[at].append(list, item)
+    let place = e.file.add_text(move text)
+    e.file.sheets.push(sheet_files.SheetFile { name: "$name", part: "$part", text: .Some(place) })
+    e.book.sheets.push(sheet_model.Sheet.named("$name"))
+    e.add_state()
+    let last = e.file.sheets.len() - 1
+    e.states[last].is_old = true
+    e.states[last].is_alone = true
+    e.charts = .None
+    last
+}
+
+/// Moves a sheet to a place counted from 1.
+fn Editor.reorder(mut e: Editor, from: u64, position: u64) fails { Error } {
+    let count = e.file.sheets.len()
+    if position == 0 || position > count { fail error("\"position\" is between 1 and $count.") }
+    let to = position - 1
+    if from == to { return }
+    let list = e.sheet_list()?
+    let at = e.file.workbook
+    let entries = e.file.package.trees[at].all(list, "sheet")
+    if from < entries.len() {
+        move_item(mut entries, from, to)
+        for entry in entries { e.file.package.trees[at].detach(entry) }
+        for entry in entries { e.file.package.trees[at].append(list, entry) }
+    }
+    move_item(mut e.file.sheets, from, to)
+    move_item(mut e.book.sheets, from, to)
+    move_item(mut e.states, from, to)
+    // The data of pivot tables is listed in the order of the sheets that use it.
+    if e.book.pivot_caches.len() > 1 { e.old.pivots = true }
+    let places: Vec<Option<u64>> = []
+    for old in 0..count {
+        let new = old
+        if old == from { new = to } else if from < to && old > from && old <= to { new = old - 1 } else if to < from && old >= to && old < from { new = old + 1 }
+        places.push(.Some(new))
+    }
+    e.renumber(places)?
+}
+
+/// Moves something in a list to another place.
+fn move_item<T>(mut all: Vec<T>, from: u64, to: u64) {
+    let at = from
+    while at < to && at + 1 < all.len() {
+        all.swap(at, at + 1)
+        at += 1
+    }
+    while at > to {
+        all.swap(at, at - 1)
+        at -= 1
+    }
+}
+
+/// Follows sheets to their new place everywhere they are known by number. `places` has the new number of each old one.
+fn Editor.renumber(mut e: Editor, places: [Option<u64>]) fails { Error } {
+    let touched: Vec<sheet_formulas.Place> = []
+    let synced: u64 = 0
+    for i in 0..e.touched.len() {
+        let own = e.touched[i]
+        let .Some(new) = places[own.sheet.to_u64()] else { continue }
+        if i < e.synced { synced += 1 }
+        touched.push(sheet_formulas.Place { sheet: new.to_u32(), area: own.area })
+    }
+    e.touched = touched
+    e.synced = synced
+    let typed: std.BTreeSet<(u32, u32, u32)> = std.BTreeSet.new()
+    for own in e.typed.to_vec_cloned() {
+        if places[own.0.to_u64()] is .Some(new) { let _ = typed.insert((new.to_u32(), own.1, own.2)) }
+    }
+    e.typed = typed
+    let fit: Vec<sheet_formulas.Place> = []
+    for own in e.fit { if places[own.sheet.to_u64()] is .Some(new) { fit.push(sheet_formulas.Place { sheet: new.to_u32(), area: own.area }) } }
+    e.fit = fit
+    e.charts = .None
+    e.old.frame = true
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    if e.file.package.trees[at].child(root, "definedNames") is .Some(names) {
+        for name in e.file.package.trees[at].elements(names) {
+            let .Some(old) = e.file.package.trees[at].whole(name, "localSheetId") else { continue }
+            let new: Option<u64> = if old < places.len { places[old] } else { .None }
+            if new is .Some(own) { e.file.package.trees[at].set_attr(name, "localSheetId", "$own") } else { e.file.package.trees[at].detach(name) }
+        }
+        if e.file.package.trees[at].first_element(names).is_none() { e.file.package.trees[at].detach(names) }
+    }
+    e.link_sheets()?
+    e.look_at_notes()
+    let last = e.file.sheets.len().saturating_sub(1)
+    if e.file.package.trees[at].child(root, "bookViews") is .Some(views) {
+        for view_node in e.file.package.trees[at].elements(views) {
+            for attr in ["activeTab", "firstSheet"] {
+                let .Some(old) = e.file.package.trees[at].whole(view_node, attr) else { continue }
+                let new: Option<u64> = if old < places.len { places[old] } else { .None }
+                e.file.package.trees[at].set_attr(view_node, attr, "${new ?? std.num.min(old, last)}")
+            }
+        }
+    }
+}
+
+/// The notes of the workbook name its sheets in their order.
+fn Editor.look_at_notes(mut e: Editor) { if !e.book.notes.is_empty() { e.old.pivots = true } }
+
+/// Without a relation, a sheet has the part that its place suggests. Once places change, it needs one.
+fn Editor.link_sheets(mut e: Editor) fails { Error } {
+    let owner = e.file.workbook_part.clone()
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for link in e.relations(owner)? { if !link.is_external { let _ = known.insert(link.id.clone()) } }
+    let at = e.file.workbook
+    let list = e.sheet_list()?
+    let entries = e.file.package.trees[at].all(list, "sheet")
+    for i in 0..std.num.min(entries.len(), e.file.sheets.len()) {
+        if known.contains(e.file.package.trees[at].rel_id(entries[i], "id") ?? "") { continue }
+        let part = e.file.sheets[i].part.clone()
+        let id = e.file.package.relate(owner, "worksheet", .Part(part)) catch { office_files.Error { message } => fail error(message) }
+        set_relation(mut e.file.package.trees[at], entries[i], id)
+    }
+}
+
+/// A name for the part of a new sheet, which no sheet has, not even one whose part is missing.
+fn Editor.free_sheet_part(e: Editor) -> str {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for sheet in e.file.sheets { let _ = used.insert(sheet.part.clone()) }
+    let n: u64 = 1
+    while used.contains("xl/worksheets/sheet$n.xml") || e.file.package.has("xl/worksheets/sheet$n.xml") { n += 1 }
+    "xl/worksheets/sheet$n.xml"
+}
+
+fn Editor.move_sheet(mut e: Editor, op: SheetMove) -> str fails { Error } {
+    let index = e.find_sheet(op.sheet)?
+    let name = e.file.sheets[index].name.clone()
+    // A sheet can move into or out of references that run across sheets.
+    let order = e.sheet_names()
+    e.touch_users() { formula => is_across(formula, order) }
+    e.reorder(index, op.position)?
+    "Moved sheet \"$name\" to position ${op.position}."
+}
+
+/// Whether a formula has a reference that runs across sheets.
+fn is_across(formula: str, order: [str]) -> bool {
+    if !formula.contains(":") || !formula.contains("!") { return false }
+    for place in 0..order.len { if sheet_formulas.runs_across(formula, place, order) { return true } }
+    false
+}
+
+fn Editor.rename_sheet(mut e: Editor, op: SheetRename) -> str fails { Error } {
+    let index = e.find_sheet(op.sheet)?
+    e.check_new_name(op.name, .Some(index))?
+    let old = e.file.sheets[index].name.clone()
+    if e.sheet_entry(index)? is .Some(entry) { e.file.package.trees[e.file.workbook].set_attr(entry, "name", op.name) }
+    e.file.sheets[index].name = op.name.clone()
+    e.states[index].is_old = true
+    e.old.slicers = true
+    e.look_at_notes()
+    let new: Option<str> = .Some(op.name.clone())
+    e.rewrite_formulas(.SameValues) { _, formula =>
+        let out = ""
+        if sheet_formulas.rename_sheet_into(mut out, formula, old, new) { .Some(out) } else { .None }
+    }?
+    e.rewrite_pivots(old) { mut x, node => x.set_attr(node, "sheet", op.name) }?
+    // Links inside the workbook name the sheet too.
+    for i in 0..e.file.sheets.len() {
+        if !e.file.sheets[i].has_grid { continue }
+        let at = e.text(i)?
+        let news: Vec<(office_files.NodeId, str)> = []
+        let x: view office_files.Xml = e.file.texts[at].frame
+        let .Some(links) = x.child(x.root(), "hyperlinks") else { continue }
+        for link in x.elements(links) {
+            let .Some(location) = x.attr(link, "location") else { continue }
+            let out = ""
+            if sheet_formulas.rename_sheet_into(mut out, location, old, new) { if out != location { news.push((link, out)) } }
+        }
+        if news.is_empty() { continue }
+        let _ = e.change_frame(i)?
+        for (link, location) in news { e.file.texts[at].frame.set_attr(link, "location", location) }
+    }
+    "Renamed sheet \"$old\" to \"${op.name}\"."
+}
+
+fn Editor.delete_sheet(mut e: Editor, sheet: str) -> str fails { Error } {
+    let index = e.find_sheet(sheet)?
+    if !e.has_visible_besides(index) { fail error("A workbook needs at least one visible sheet.") }
+    e.drop_slicers_of_sheet(index)?
+    let name = e.file.sheets[index].name.clone()
+    let order = e.sheet_names()
+    e.touch_users() { formula =>
+        let out = ""
+        sheet_formulas.delete_sheet_into(mut out, formula, name, order) || sheet_formulas.runs_across(formula, index, order)
+    }
+    let at = e.file.workbook
+    let link: Option<str> = .None
+    if e.sheet_entry(index)? is .Some(entry) {
+        link = e.file.package.trees[at].rel_id(entry, "id")
+        e.file.package.trees[at].detach(entry)
+    }
+    let owner = e.file.workbook_part.clone()
+    if link is .Some(id) { e.unrelate(owner, id)? }
+    // The model of the sheet goes into the history.
+    e.keep_rows(index)
+    let .Some(gone) = e.file.sheets.try_remove(index) else { return "" }
+    let .Some(model) = e.book.sheets.try_remove(index) else { return "" }
+    let .Some(state) = e.states.try_remove(index) else { return "" }
+    let has_pivots = !model.pivots.is_empty()
+    if state.id < e.change.first_new { e.change.gone.push(KeptSheet { state, sheet: model }) }
+    let is_shared = false
+    for other in e.file.sheets { if other.part == gone.part { is_shared = true } }
+    if !is_shared { e.remove_with_children(gone.part)? }
+    e.drop_unused_caches()?
+    if has_pivots { e.old.pivots = true }
+    e.old.slicers = true
+    let places: Vec<Option<u64>> = []
+    for old in 0..order.len() { places.push(if old == index { .None } else if old > index { .Some(old - 1) } else { .Some(old) }) }
+    e.renumber(places)?
+    e.rewrite_formulas(.NewValues) { _, formula =>
+        let out = ""
+        if sheet_formulas.delete_sheet_into(mut out, formula, name, order) { .Some(out) } else { .None }
+    }?
+    "Deleted sheet \"$name\"."
+}
+
+fn Editor.has_visible_besides(e: Editor, sheet: u64) -> bool {
+    for i in 0..e.file.sheets.len() { if i != sheet && e.file.sheets[i].visibility == .Visible { return true } }
+    false
+}
+
+/// Calculates formulas again that are `wanted`, or that use a name whose formula is.
+fn Editor.touch_users(mut e: Editor, wanted: |str| -> bool) { e.touch_users_in("") { formula => wanted(formula) } }
+
+/// Calculates the formulas again that use a table.
+fn Editor.touch_table_users(mut e: Editor, table: str) { e.touch_users_in(table) { formula => sheet_formulas.uses_name(formula, table) } }
+
+/// The same as [[Editor.touch_users]]. With the name of a table, formulas in it that leave out this name are users too.
+fn Editor.touch_users_in(mut e: Editor, table: str, wanted: |str| -> bool) {
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    let names: Vec<(str, str)> = []
+    if x.child(x.root(), "definedNames") is .Some(list) {
+        for item in x.elements(list) { if x.attr(item, "name") is .Some(name) { names.push((name, x.text(item))) } }
+    }
+    let found: Vec<str> = []
+    let is_found: Vec<bool> = Vec.filled(names.len(), false)
+    // Names can use other names. Each round looks for those that use one of the last round.
+    let from: u64 = 0
+    loop (round: u64 = 0) {
+        let until = found.len()
+        for i in 0..names.len() {
+            if is_found[i] { continue }
+            let is_hit = round == 0 && wanted(names[i].1)
+            for k in from..until { if !is_hit && sheet_formulas.uses_name(names[i].1, found[k]) { is_hit = true } }
+            if !is_hit { continue }
+            is_found[i] = true
+            found.push(names[i].0.clone())
+        }
+        if found.len() == until && round > 0 { break }
+        from = until
+        continue(round + 1)
+    }
+    for sheet in 0..e.book.sheets.len() {
+        let users: Vec<(u32, u32)> = []
+        let known: std.BTreeMap<u32, bool> = std.BTreeMap.new()
+        // The tables that the names were left out for.
+        let areas: Vec<sheet_model.Area> = []
+        for own in e.book.sheets[sheet].tables { areas.push(own.area) }
+        let seen = AreaIndex.new(areas)
+        let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+        if rows.formula_count() == 0 { continue }
+        for place in rows.range(0, sheet_model.MAX_ROWS - 1) {
+            for cell in rows.row(place).cells {
+                if !cell.has_formula() { continue }
+                let is_user = false
+                if known.get_cloned(cell.formula_id) is .Some(answer) {
+                    is_user = answer
+                } else {
+                    let formula = "${rows.formula(cell) ?? ""}"
+                    is_user = wanted(formula)
+                    for name in found { if !is_user && sheet_formulas.uses_name(formula, name) { is_user = true } }
+                    known.insert(cell.formula_id, is_user)
+                }
+                if !is_user && !table.is_empty() && (rows.formula(cell) ?? "").contains("[@") {
+                    is_user = match seen.first(sheet_model.Area.cell(place.number, cell.column())) {
+                        .Some(own) => sheet_formulas.same_name(e.book.sheets[sheet].tables[own].name, table)
+                        .None => true
+                    }
+                }
+                if is_user { users.push((place.number, cell.column())) }
+            }
+        }
+        for at in users { e.touch(sheet, sheet_model.Area.cell(at.0, at.1)) }
+    }
+}
+
+// How a sheet is shown
+
+fn Editor.sheet_view(mut e: Editor, op: ViewChange) -> str fails { Error } {
+    let sheet = e.sheet_for(op.sheet)?
+    let name = e.file.sheets[sheet].name.clone()
+    let at = e.file.workbook
+    if op.hidden is .Some(is_hidden) {
+        if is_hidden && !e.has_visible_besides(sheet) { fail error("A workbook needs at least one visible sheet.") }
+        e.set_visibility(sheet, if is_hidden { .Hidden } else { .Visible })?
+    }
+    if op.active == .Some(true) || (op.hidden == .Some(true) && e.active_sheet() == sheet) {
+        let target = sheet
+        if op.active != .Some(true) {
+            target = 0
+            for i in 0..e.file.sheets.len() {
+                if e.file.sheets[i].visibility == .Visible {
+                    target = i
+                    break
+                }
+            }
+        }
+        e.set_active(target)?
+    }
+    if op.tab_color is .Some(color) {
+        let change = read_color(color)?
+        let text = e.change_frame(sheet)?
+        let root = e.file.texts[text].frame.root()
+        let properties = e.file.texts[text].frame.ensure(root, "sheetPr", sheet_files.ORDER)
+        if e.file.texts[text].frame.child(properties, "tabColor") is .Some(old) { e.file.texts[text].frame.detach(old) }
+        if change is .Set(new) {
+            let tab = e.file.texts[text].frame.element_like(properties, "tabColor")
+            e.file.texts[text].frame.set_attr(tab, "rgb", "FF${sheet_parts.to_hex(new)[1..]}")
+            e.file.texts[text].frame.insert_ordered(properties, tab, ["tabColor", "outlinePr", "pageSetUpPr"])
+        }
+    }
+    if op.gridlines is .Some(is_shown) {
+        let (text, node) = e.view_node(sheet)?
+        if is_shown { e.file.texts[text].frame.remove_attr(node, "showGridLines") } else { e.file.texts[text].frame.set_attr(node, "showGridLines", "0") }
+    }
+    if changes_sheet_view(op) {
+        let (text, node) = e.view_node(sheet)?
+        change_view(mut e.file.texts[text].frame, node, op)?
+    }
+    if op.tabs is .Some(is_shown) {
+        let node = e.window_node()
+        if is_shown { e.file.package.trees[at].remove_attr(node, "showSheetTabs") } else { e.file.package.trees[at].set_attr(node, "showSheetTabs", "0") }
+    }
+    if op.very_hidden == .Some(true) {
+        if e.file.sheets[sheet].visibility == .Visible { fail error("\"very_hidden\" needs \"hidden\": true as well.") }
+        e.set_visibility(sheet, .VeryHidden)?
+    }
+    "Changed the view of sheet \"$name\"."
+}
+
+fn Editor.set_visibility(mut e: Editor, sheet: u64, new: sheet_model.Visibility) fails { Error } {
+    let at = e.file.workbook
+    if e.sheet_entry(sheet)? is .Some(entry) {
+        match new {
+            .Visible => e.file.package.trees[at].remove_attr(entry, "state")
+            .Hidden => e.file.package.trees[at].set_attr(entry, "state", "hidden")
+            .VeryHidden => e.file.package.trees[at].set_attr(entry, "state", "veryHidden")
+        }
+    }
+    e.file.sheets[sheet].visibility = new
+    e.states[sheet].is_old = true
+}
+
+/// The element with the window of the workbook.
+fn Editor.window_node(mut e: Editor) -> office_files.NodeId {
+    e.old.frame = true
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    let views = e.file.package.trees[at].ensure(root, "bookViews", sheet_files.WORKBOOK_ORDER)
+    e.file.package.trees[at].ensure(views, "workbookView", ["workbookView"])
+}
+
+fn Editor.active_sheet(e: Editor) -> u64 {
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    let views = x.child(x.root(), "bookViews") ?? return 0
+    let window = x.child(views, "workbookView") ?? return 0
+    x.whole(window, "activeTab") ?? 0
+}
+
+fn Editor.set_active(mut e: Editor, sheet: u64) fails { Error } {
+    let window = e.window_node()
+    e.file.package.trees[e.file.workbook].set_attr(window, "activeTab", "$sheet")
+    for i in 0..e.file.sheets.len() {
+        if !e.file.sheets[i].has_grid { continue }
+        let at = e.text(i)?
+        let is_selected = false
+        let x: view office_files.Xml = e.file.texts[at].frame
+        if x.child(x.root(), "sheetViews") is .Some(views) {
+            if x.child(views, "sheetView") is .Some(own) { is_selected = is_flag_set(x, own, "tabSelected") }
+        }
+        if is_selected == (i == sheet) { continue }
+        let (text, node) = e.view_node(i)?
+        if i == sheet { e.file.texts[text].frame.set_attr(node, "tabSelected", "1") } else { e.file.texts[text].frame.remove_attr(node, "tabSelected") }
+    }
+}
+
+fn is_flag_set(x: office_files.Xml, node: office_files.NodeId, name: str) -> bool {
+    match x.attr(node, name) { .Some(value) => is_one_of(value, ["1", "true", "on"]), .None => false }
+}
+
+/// The place of a sheet's text, and the element in it that says how the sheet is shown.
+fn Editor.view_node(mut e: Editor, sheet: u64) -> (u64, office_files.NodeId) fails { Error } {
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    let views = e.file.texts[at].frame.ensure(root, "sheetViews", sheet_files.ORDER)
+    let node = e.file.texts[at].frame.ensure(views, "sheetView", ["sheetView"])
+    if !e.file.texts[at].frame.has_attr(node, "workbookViewId") { e.file.texts[at].frame.set_attr(node, "workbookViewId", "0") }
+    (at, node)
+}
+
+fn changes_sheet_view(op: ViewChange) -> bool {
+    op.zoom.is_some() || op.headings.is_some() || op.zeros.is_some() || op.formulas.is_some() || op.mode.is_some() || op.corner.is_some()
+}
+
+fn change_view(mut x: office_files.Xml, node: office_files.NodeId, op: ViewChange) fails { Error } {
+    if op.zoom is .Some(zoom) {
+        if zoom < 10 || zoom > 400 { fail error("\"zoom\" is between 10 and 400 percent.") }
+        for name in ["zoomScale", "zoomScaleNormal"] { if zoom == 100 { x.remove_attr(node, name) } else { x.set_attr(node, name, "$zoom") } }
+    }
+    set_flag(mut x, node, "showRowColHeaders", op.headings, .On)
+    set_flag(mut x, node, "showZeros", op.zeros, .On)
+    set_flag(mut x, node, "showFormulas", op.formulas, .Off)
+    if op.mode is .Some(mode) {
+        match mode {
+            "normal" => x.remove_attr(node, "view")
+            "page_breaks" => x.set_attr(node, "view", "pageBreakPreview")
+            "page_layout" => x.set_attr(node, "view", "pageLayout")
+            _ => fail error("\"$mode\" is not a view. Use normal, page_breaks, or page_layout.")
+        }
+    }
+    if op.corner is .Some(corner) {
+        let cell = sheet_model.Area.parse(corner) ?? fail error("\"corner\" is a cell such as \"A20\".")
+        if !cell.is_cell() { fail error("\"corner\" is a cell such as \"A20\".") }
+        // With frozen panes the part that scrolls has its own corner.
+        let holder = x.child(node, "pane") ?? node
+        if cell.top == 0 && cell.left == 0 { x.remove_attr(holder, "topLeftCell") } else { x.set_attr(holder, "topLeftCell", "$cell") }
+    }
+}
+
+/// What a flag means when it isn't there.
+@derive(Copy, Eq)
+enum Usual { On, Off }
+
+/// Sets a flag, and leaves it out when it says what is usual. Nothing happens without a value.
+fn set_flag(mut x: office_files.Xml, node: office_files.NodeId, name: str, value: Option<bool>, usual: Usual) {
+    let .Some(is_on) = value else { return }
+    if is_on == (usual == .On) { x.remove_attr(node, name) } else { x.set_attr(node, name, if is_on { "1" } else { "0" }) }
+}
+
+const VIEW_ORDER: [str; 4] = ["pane", "selection", "pivotSelection", "extLst"]
+
+fn Editor.freeze(mut e: Editor, op: FrozenPart) -> str fails { Error } {
+    let sheet = e.sheet_for(op.sheet)?
+    let (rows, columns) = (op.rows, op.columns)
+    if rows >= sheet_model.MAX_ROWS || columns >= sheet_model.MAX_COLS { fail error("There are not that many rows or columns.") }
+    let name = e.file.sheets[sheet].name.clone()
+    let (at, node) = e.view_node(sheet)?
+    // Selections name the pane they are in.
+    for item in e.file.texts[at].frame.elements(node) {
+        if is_one_of(e.file.texts[at].frame.local(item), ["pane", "selection"]) { e.file.texts[at].frame.detach(item) }
+    }
+    if rows == 0 && columns == 0 { return "Unfroze the panes of sheet \"$name\"." }
+    let active = if rows == 0 { "topRight" } else if columns == 0 { "bottomLeft" } else { "bottomRight" }
+    let pane = e.file.texts[at].frame.element_like(node, "pane")
+    if columns > 0 { e.file.texts[at].frame.set_attr(pane, "xSplit", "$columns") }
+    if rows > 0 { e.file.texts[at].frame.set_attr(pane, "ySplit", "$rows") }
+    e.file.texts[at].frame.set_attr(pane, "topLeftCell", "${sheet_model.Area.cell(rows, columns)}")
+    e.file.texts[at].frame.set_attr(pane, "activePane", active)
+    e.file.texts[at].frame.set_attr(pane, "state", "frozen")
+    e.file.texts[at].frame.insert_ordered(node, pane, VIEW_ORDER)
+    let selection = e.file.texts[at].frame.element_like(node, "selection")
+    e.file.texts[at].frame.set_attr(selection, "pane", active)
+    e.file.texts[at].frame.insert_ordered(node, selection, VIEW_ORDER)
+    "Froze $rows rows and $columns columns of sheet \"$name\"."
+}

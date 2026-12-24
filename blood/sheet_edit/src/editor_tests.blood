@@ -1,0 +1,219 @@
+/// The model of an editor against its file, undo, and calls that fail.
+namespace sheet_edit
+
+const MOMENT: sheet_formulas.Moment = sheet_formulas.Moment { now: 46000.5, seed: 7 }
+
+fn typical_width(text: str, font: sheet_model.Font) -> f64 { std.text.char_count(text).to_f64() * font.size * 0.55 }
+
+fn ops_of(text: str) -> Vec<EditOp> fails { Error } {
+    let v = std.json.Value.parse("[$text]") catch { _ => fail error("not JSON: $text") }
+    parse_ops(v)?
+}
+
+fn Editor.run_text(mut e: Editor, text: str) -> EditReport fails { Error } {
+    e.edit(ops_of(text)?, MOMENT) { text, font => typical_width(text, font) }?
+}
+
+/// The error that operations give, or an empty text.
+fn Editor.failure(mut e: Editor, text: str) -> str {
+    let _ = e.run_text(text) catch { Error { message } => return message }
+    ""
+}
+
+struct TestPart { name: str, text: str }
+
+fn packed(parts: [TestPart]) -> Vec<u8> fails { Error } {
+    let w = office_files.ArchiveWriter.new()
+    for i in 0..parts.len { w.add(parts[i].name, std.bytes.of_str(parts[i].text), false) }
+    w.finish([]) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Parts written one after the other, each after a line such as `@@ xl/workbook.xml`.
+fn parts_in(text: str) -> Vec<TestPart> {
+    let out: Vec<TestPart> = []
+    let pieces = text.split("@@ ")
+    for i in 1..pieces.len() {
+        let piece = pieces[i].clone()
+        let end = piece.find("\n") catch { std.NotFound => continue }
+        let last = piece.len()
+        while last > end + 1 && piece.byte(last - 1) == '\n' { last -= 1 }
+        out.push(TestPart { name: piece[0..end].clone(), text: piece[end + 1..last].clone() })
+    }
+    out
+}
+
+const MAIN: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const LINKS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// A workbook with sheets that have this XML in place of `sheetData`, named `Page1`, `Page2`, and so on.
+fn sheets_with(sheets: [str]) -> Vec<u8> fails { Error } {
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+    let book = "<workbook xmlns=\"$MAIN\" xmlns:r=\"$LINKS\"><sheets>"
+    let links = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    let parts: Vec<TestPart> = []
+    for i in 0..sheets.len {
+        let n = i + 1
+        book.push("<sheet name=\"Page$n\" sheetId=\"$n\" r:id=\"rId$n\"/>")
+        links.push("<Relationship Id=\"rId$n\" Type=\"$LINKS/worksheet\" Target=\"worksheets/sheet$n.xml\"/>")
+        types.push("<Override PartName=\"/xl/worksheets/sheet$n.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        parts.push(TestPart { name: "xl/worksheets/sheet$n.xml", text: "<worksheet xmlns=\"$MAIN\" xmlns:r=\"$LINKS\">${sheets[i]}</worksheet>" })
+    }
+    parts.push(TestPart { name: "xl/workbook.xml", text: "$book</sheets></workbook>" })
+    parts.push(TestPart { name: "xl/_rels/workbook.xml.rels", text: "$links</Relationships>" })
+    parts.push(TestPart { name: "[Content_Types].xml", text: "$types</Types>" })
+    parts.push(TestPart {
+        name: "_rels/.rels"
+        text: "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$LINKS/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+    })
+    packed(parts)?
+}
+
+fn open_book(move bytes: Vec<u8>) -> Editor fails { Error } { Editor.open(move bytes, MOMENT.now, office_files.Progress.new())? }
+
+/// An editor with empty sheets `Page1`, `Page2`, and so on.
+fn blank(count: u64) -> Editor fails { Error } {
+    let sheets: Vec<str> = []
+    for _ in 0..count { sheets.push("<sheetData/>") }
+    open_book(sheets_with(sheets)?)?
+}
+
+fn Editor.lines(e: Editor) -> str { std.text.join(book_lines(e.book), "\n") }
+
+fn Editor.shown(mut e: Editor, sheet: u64, name: str) -> str {
+    let area = sheet_model.Area.parse(name) ?? sheet_model.Area.cell(0, 0)
+    match e.book.sheets[sheet].cell(area.top, area.left) {
+        .Some(cell) => e.book.shown(e.book.sheets[sheet], cell, mut e.formats).text
+        .None => ""
+    }
+}
+
+/// The formula of a cell, or an empty text.
+fn Editor.formula(e: Editor, sheet: u64, name: str) -> str {
+    let area = sheet_model.Area.parse(name) ?? sheet_model.Area.cell(0, 0)
+    let cell = e.book.sheets[sheet].cell(area.top, area.left) ?? return ""
+    match e.book.sheets[sheet].rows.formula(cell) { .Some(text) => "$text", .None => "" }
+}
+
+/// What differs between the model and a new reading of the saved file, or an empty text.
+fn Editor.stale(mut e: Editor) -> str fails { Error } {
+    let bytes = e.save()?
+    let file = sheet_files.XlsxFile.open(move bytes, office_files.Progress.new()) catch { sheet_files.Error { message } => fail error(message) }
+    file.now = MOMENT.now
+    let fresh = file.read(office_files.Progress.new()) catch { sheet_files.Error { message } => fail error(message) }
+    let lines = office_fixtures.difference(e.lines(), std.text.join(book_lines(fresh), "\n"))
+    if !lines.is_empty() { return lines }
+    let styles = office_fixtures.difference("${e.book.styles}", "${fresh.styles}")
+    if !styles.is_empty() { return "styles: $styles" }
+    if e.book.named_styles != fresh.named_styles { return "named styles" }
+    if e.book.properties != fresh.properties { return "properties" }
+    if e.book.pivot_caches != fresh.pivot_caches { return "pivot caches" }
+    for i in 0..e.book.sheets.len() {
+        let (own, new) = (e.book.sheets[i].clone(), fresh.sheets[i].clone())
+        if own.rows != new.rows { return "rows of ${own.name}" }
+        if own.drawings != new.drawings { return "drawings of ${own.name}: ${office_fixtures.difference("${own.drawings}", "${new.drawings}")}" }
+        if own.pivots != new.pivots { return "pivot tables of ${own.name}" }
+    }
+    ""
+}
+
+/// The first name in the saved file whose prefix is declared nowhere in its part.
+fn Editor.odd_name(mut e: Editor) -> str fails { Error } {
+    let bytes = e.save()?
+    let a = office_files.Archive.open(move bytes, .Workbook) catch { office_files.Error { message } => fail error(message) }
+    for part in a.names() {
+        if part.starts_with("xl/unknown/") || part.starts_with("customXml/") { continue }
+        let bytes = a.read(part) catch { office_files.Error { message } => fail error(message) }
+        let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => continue }
+        let x = office_files.Xml.parse(text, .Sheet) catch { office_files.Error { .. } => continue }
+        let known: std.BTreeSet<str> = std.BTreeSet.new()
+        known.insert("xml")
+        // The boxes of notes stand in an element without a namespace.
+        if x.full_name(x.root()) == "xml" { known.insert("") }
+        let nodes = x.descendants(x.root())
+        nodes.push(x.root())
+        for node in nodes {
+            if !x.is_element(node) { continue }
+            for attr in x.attrs(node) {
+                if attr.name == "xmlns" { known.insert("") }
+                if attr.name.starts_with("xmlns:") { known.insert(attr.name[6..attr.name.len()].clone()) }
+            }
+        }
+        for node in nodes {
+            if !x.is_element(node) { continue }
+            if !known.contains(prefix_in(x.full_name(node))) { return "$part: ${x.full_name(node)}" }
+            for attr in x.attrs(node) {
+                let prefix = prefix_in(attr.name)
+                if !prefix.is_empty() && prefix != "xmlns" && !known.contains(prefix) { return "$part: ${x.full_name(node)} ${attr.name}" }
+            }
+        }
+    }
+    ""
+}
+
+fn prefix_in(name: str) -> str {
+    let end = name.find(":") catch { std.NotFound => return "" }
+    name[0..end].clone()
+}
+
+/// Formulas whose value is another one when everything is calculated, or an empty text.
+fn Editor.uncalculated(e: Editor) -> str {
+    let book = e.book.clone()
+    let formulas = sheet_formulas.Formulas.new()
+    let outcome = sheet_formulas.recalculate_all(mut book, MOMENT, mut formulas)
+    let out = ""
+    for i in 0..std.num.min(outcome.changed.len(), 5) {
+        let key = outcome.changed[i]
+        let at = sheet_model.Area.cell(key.row, key.col)
+        let now = book.sheets[key.sheet.to_u64()].rows.value_at(key.row, key.col)
+        out.push("${e.name_of_key(key)} is ${e.book.sheets[key.sheet.to_u64()].rows.value_at(key.row, key.col)} and not $now (${e.formula(key.sheet.to_u64(), "$at")}); ")
+    }
+    out
+}
+
+/// Checks everything that has to hold after each call.
+fn Editor.check(mut e: Editor) fails { Error } {
+    let stale = e.stale()?
+    assert stale == ""
+    let old = e.uncalculated()
+    assert old == ""
+}
+
+test "values and formulas go into the file and the model" {
+    let e = blank(2)?
+    let first = e.version()
+    let start = e.lines()
+    let report = e.run_text(r#"{"op":"set","range":"Page1!A1:B3","values":[[1,"x"],[2,"=A1+A2"],[3,"=SUM(A1:A3)"]]},{"op":"set","range":"Page2!A1","value":"=Page1!B3*2"}"#)?
+    assert report.steps == ["Set Page1!A1:B3 (3 rows, 2 columns).", "Set Page2!A1."]
+    assert e.shown(0, "B2") == "3"
+    assert e.shown(1, "A1") == "12"
+    assert report.recalculated_total == 3
+    e.check()?
+    let second = e.version()
+    let made = e.lines()
+    let next = e.run_text(r#"{"op":"set","range":"Page1!A1","value":10}"#)?
+    assert next.recalculated[0] == ValueChange { cell: "Page1!B2", before: "3", after: "12" }
+    e.check()?
+    let last = e.version()
+    let end = e.lines()
+    assert e.restore(first) && e.lines() == start
+    e.check()?
+    assert e.restore(last) && e.lines() == end
+    e.check()?
+    assert e.restore(second) && e.lines() == made
+    e.check()?
+}
+
+test "a call that fails changes nothing" {
+    let e = blank(1)?
+    let _ = e.run_text(r#"{"op":"set","range":"A1:A3","values":[[1],[2],["=A1+A2"]]}"#)?
+    let before = e.lines()
+    let bytes = e.save()?
+    let why = e.failure(r#"{"op":"set","range":"A1","value":5},{"op":"format","range":"A1:C3","bold":true},{"op":"clear","range":"Nope!A1"}"#)
+    assert why == "Operation 3 (clear): There is no sheet \"Nope\". The sheets are \"Page1\". Nothing was changed."
+    assert e.lines() == before
+    assert e.save()? == bytes
+    e.check()?
+    let _ = e.run_text(r#"{"op":"set","range":"A2","value":7}"#)?
+    assert e.shown(0, "A3") == "8"
+    e.check()?
+}

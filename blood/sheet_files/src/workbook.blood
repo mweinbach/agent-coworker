@@ -344,7 +344,7 @@ fn XlsxFile.read_rows(
         f.is_cut = true
         sheet.truncated = true
     }
-    if r.has_too_many_formulas() { notes.push("Sheet \"${sheet.name}\" has too many formulas. Some show only their value.") }
+    if r.has_too_many_formulas() { notes.push("Sheet \"${sheet.name}\" $TOO_MANY_FORMULAS") }
     reading.left = r.left
     reading.known = std.mem.take(mut r.known)
     reading.copied_runs = r.copied_runs

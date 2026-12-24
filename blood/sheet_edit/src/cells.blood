@@ -1,0 +1,533 @@
+/// Changes single cells, in the file and in the model at once.
+namespace sheet_edit
+
+/// What a cell is set to.
+@derive(Eq, Show)
+enum Content {
+    Empty
+    Value(sheet_model.Value)
+    /// Without the equals sign.
+    Formula(str)
+    /// A value that brings a number format, such as a date.
+    Formatted(FormattedValue)
+}
+
+@derive(Eq, Show)
+struct FormattedValue { value: sheet_model.Value, code: str }
+
+// Reading what a cell gets
+
+/// Reads a JSON value for a cell with a number format. Text that starts with an equals sign is a formula, and an ISO date is
+/// a date, unless the cell is for text.
+fn read_content(value: std.json.Value, typing: Typing, format: sheet_model.NumberFormat, date1904: bool) -> Content fails { Error } {
+    match value {
+        .Null => .Empty
+        .Bool { value: is_on } => .Value(.Bool(is_on))
+        .Number { .. } => {
+            let number = value.as_f64() ?? std.f64.INFINITY
+            if !std.f64.is_finite(number) { fail error("The number is too large.") }
+            .Value(.Number(number))
+        }
+        .Str { value: text } => if typing == .ByPerson { typed_content(text, format, date1904) } else { text_content(text, format, date1904) }
+        _ => fail error("A cell takes text, a number, true, false, or null.")
+    }
+}
+
+/// Whether text is read as if a person had typed it, or as models write it.
+@derive(Copy, Eq, Show)
+enum Typing { ByPerson, ByModel }
+
+fn typed_content(text: str, format: sheet_model.NumberFormat, date1904: bool) -> Content {
+    match sheet_model.parse_typed(text, format, date1904) {
+        .Empty => .Empty
+        .Formula(formula) => .Formula(formula)
+        .Value { value, format: code } => match code {
+            .Some(own) => .Formatted(FormattedValue { value, code: own })
+            .None => .Value(value)
+        }
+        .Text(own) => .Value(.Text(own))
+    }
+}
+
+fn text_content(text: str, format: sheet_model.NumberFormat, date1904: bool) -> Content {
+    if text.starts_with("=") {
+        let formula = sheet_model.trim(text[1..])
+        if !formula.is_empty() { return .Formula(formula.to_owned()) }
+    }
+    if text.starts_with("'") { return .Value(.Text(text[1..].clone())) }
+    if text.is_empty() { return .Empty }
+    if !format.is_text() { if iso_date(text, date1904) is .Some(date) { return .Formatted(date) } }
+    .Value(.Text(text.clone()))
+}
+
+/// A date written as `2026-01-31`, also with a time.
+fn iso_date(text: str, date1904: bool) -> Option<FormattedValue> {
+    if text.len() < 10 { return .None }
+    let b: [u8] = text
+    for i in 0..10 {
+        let is_right = if i == 4 || i == 7 { b[i] == '-' } else { b[i] >= '0' && b[i] <= '9' }
+        if !is_right { return .None }
+    }
+    if text.len() == 10 {
+        let typed = sheet_model.parse_date_time(text, date1904) ?? return .None
+        return .Some(FormattedValue { value: .Number(typed.value), code: "yyyy-mm-dd" })
+    }
+    if b[10] != ' ' && b[10] != 'T' { return .None }
+    let typed = sheet_model.parse_date_time(text.replace("T", " "), date1904) ?? return .None
+    .Some(FormattedValue { value: .Number(typed.value), code: "yyyy-mm-dd hh:mm" })
+}
+
+/// Refuses what Excel would not accept.
+fn check_content(content: Content) fails { Error } {
+    match content {
+        .Formula(formula) => sheet_formulas.check(formula) catch { sheet_formulas.Error { message } => fail error(message) }
+        .Value(value) => check_value(value)?
+        .Formatted(own) => check_value(own.value)?
+        .Empty => {}
+    }
+}
+
+fn check_value(value: sheet_model.Value) fails { Error } {
+    if value is .Text(text) {
+        if text.len() > sheet_model.MAX_CELL_CHARS && std.text.char_count(text) > sheet_model.MAX_CELL_CHARS {
+            fail error("A cell holds at most ${sheet_model.MAX_CELL_CHARS} characters.")
+        }
+    }
+}
+
+// Cells
+
+fn Editor.model_cell(e: Editor, sheet: u64, row: u32, col: u32) -> Option<sheet_model.Cell> { e.book.sheets[sheet].rows.cell(row, col) }
+
+/// A cell in the form of the file. The model knows which cells there are.
+fn Editor.cell_text(mut e: Editor, sheet: u64, row: u32, col: u32) -> Option<sheet_files.CellText> fails { Error } {
+    if e.model_cell(sheet, row, col).is_none() { return .None }
+    let at = e.own_text(sheet)?
+    let text = e.file.texts[at].cell(row, col) catch { sheet_files.Error { message } => fail error(message) }
+    let .Some(own) = text else { return .None }
+    let .Some(formula) = own.formula else { return .Some(own) }
+    if formula.attr("t") != .Some("array") { return .Some(own) }
+    let name = "${area_of(formula, row, col) ?? sheet_model.Area.cell(row, col)}"
+    if (formula.attr("ref") ?? "") == name { return .Some(own) }
+    let known = formula.clone()
+    known.set_attr("ref", name)
+    own.formula = .Some(known)
+    .Some(own)
+}
+
+/// Puts a cell into the file and the model. A cell with nothing in it goes away, unless it hides the style of its row or
+/// column.
+fn Editor.put(mut e: Editor, sheet: u64, row: u32, text: sheet_files.CellText, cell: sheet_model.Cell) fails { Error } {
+    let at = e.own_text(sheet)?
+    e.note_change(sheet, row, cell.column())
+    if text.is_blank() {
+        if e.outer_style(sheet, row, cell.column())? == 0 {
+            if e.model_cell(sheet, row, cell.column()).is_none() { return }
+            e.file.texts[at].remove_cell(row, cell.column()) catch { sheet_files.Error { message } => fail error(message) }
+            let _ = e.book.sheets[sheet].rows.remove_cell(row, cell.column())
+            return
+        }
+    }
+    e.file.texts[at].set_cell(row, cell.column(), text) catch { sheet_files.Error { message } => fail error(message) }
+    e.book.sheets[sheet].rows.put(row, cell)
+}
+
+fn Editor.note_change(mut e: Editor, sheet: u64, row: u32, col: u32) {
+    let cell = sheet_model.Area.cell(row, col)
+    e.states[sheet].changed = .Some(match e.states[sheet].changed { .Some(area) => area.union(cell), .None => cell })
+}
+
+/// Takes a cell out with its style.
+fn Editor.drop_cell(mut e: Editor, sheet: u64, row: u32, col: u32) fails { Error } {
+    if e.model_cell(sheet, row, col).is_none() { return }
+    let at = e.own_text(sheet)?
+    e.note_change(sheet, row, col)
+    e.file.texts[at].remove_cell(row, col) catch { sheet_files.Error { message } => fail error(message) }
+    let _ = e.book.sheets[sheet].rows.remove_cell(row, col)
+}
+
+/// The rows and columns of the cells that are in an area.
+fn Editor.cells_in(e: Editor, sheet: u64, area: sheet_model.Area) -> Vec<(u32, u32)> {
+    let found: Vec<(u32, u32)> = []
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    for place in rows.range(area.top, area.bottom) {
+        for cell in rows.row(place).cells {
+            if cell.column() > area.right { break }
+            if cell.column() >= area.left { found.push((place.number, cell.column())) }
+        }
+    }
+    found
+}
+
+/// The area from the first to the last cell of a sheet, also of those that only have a style.
+fn Editor.used_area(e: Editor, sheet: u64) -> Option<sheet_model.Area> { e.book.sheets[sheet].rows.stored_area() }
+
+/// The style that a cell shows, which can come from its row or column.
+fn Editor.style_of(mut e: Editor, sheet: u64, row: u32, col: u32) -> u32 fails { Error } {
+    if e.model_cell(sheet, row, col) is .Some(cell) { return cell.style }
+    e.outer_style(sheet, row, col)?
+}
+
+/// The style that the row or column of a cell has.
+fn Editor.outer_style(mut e: Editor, sheet: u64, row: u32, col: u32) -> u32 fails { Error } {
+    if e.book.sheets[sheet].rows.get(row) is .Some(own) { if own.style is .Some(style) { return style } }
+    e.know_columns(sheet)?
+    match e.states[sheet].columns { .Some(styles) => styles.get_cloned(col.to_u64()) ?? 0, .None => 0 }
+}
+
+/// The place in [[Editor.formats]] of the number format that a cell shows.
+fn Editor.format_at(mut e: Editor, sheet: u64, row: u32, col: u32) -> u64 fails { Error } {
+    let style = e.style_of(sheet, row, col)?
+    e.formats.place(e.book.style(style).number_format)
+}
+
+/// Gives a cell a style.
+fn Editor.set_style(mut e: Editor, sheet: u64, row: u32, col: u32, style: u32) fails { Error } {
+    if e.model_cell(sheet, row, col) is .Some(cell) {
+        if cell.style == style { return }
+        let text = e.cell_text(sheet, row, col)? ?? sheet_files.CellText {}
+        text.set_style(style)
+        cell.style = style
+        e.put(sheet, row, text, cell)?
+        return
+    }
+    let text = sheet_files.CellText {}
+    text.set_style(style)
+    let cell = sheet_model.Cell.at(col)
+    cell.style = style
+    e.put(sheet, row, text, cell)?
+}
+
+/// The style that is another one with some changes.
+fn Editor.patched(mut e: Editor, base: u32, patch: sheet_parts.StylePatch) -> u32 fails { Error } {
+    let tree = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    let style = e.file.styles.patched(mut e.file.package.trees[tree], base.to_u64(), patch) catch {
+        sheet_parts.Error { message } => fail error(message)
+    }
+    // The model gets the styles that are new in the file.
+    while e.book.styles.len() <= style {
+        let next = e.book.styles.len()
+        let own = e.file.styles.cell_style(e.file.package.trees[tree], next)
+        e.book.styles.push(own)
+    }
+    style.to_u32()
+}
+
+/// Puts something in a cell and keeps its look.
+fn Editor.set_cell(mut e: Editor, sheet: u64, row: u32, col: u32, content: Content) fails { Error } {
+    check_content(content) catch { Error { message } => fail error("${e.name_of(sheet, sheet_model.Area.cell(row, col))}: $message") }
+    let clears = content is .Empty
+    e.release_cell(sheet, row, col, clears)?
+    let cell = sheet_model.Cell.at(col)
+    let text = sheet_files.CellText {}
+    if e.model_cell(sheet, row, col) is .Some(old) {
+        cell.style = old.style
+        text = e.cell_text(sheet, row, col)? ?? text
+        text.clear()
+    } else {
+        // An empty cell that isn't there has nothing to lose.
+        if clears {
+            e.touch(sheet, sheet_model.Area.cell(row, col))
+            return
+        }
+        // A new cell looks like the row or column it is in.
+        cell.style = e.outer_style(sheet, row, col)?
+        text.set_style(cell.style)
+    }
+    match content {
+        .Empty => {}
+        .Formula(formula) => {
+            let table = e.table_around(sheet, row, col, formula)?
+            let own = sheet_formulas.to_file(formula, table)
+            let shown = e.shown_formula(sheet, row, col, own)?
+            cell.formula_id = e.book.sheets[sheet].rows.add_text(shown)
+            text.formula = .Some(sheet_files.FormulaText { text: own })
+            let _ = e.typed.insert((sheet.to_u32(), row, col))
+        }
+        .Value(value) => e.put_value(sheet, mut text, mut cell, value)?
+        .Formatted(own) => {
+            e.put_value(sheet, mut text, mut cell, own.value)?
+            if e.book.style(cell.style).number_format == "General" {
+                cell.style = e.with_format(cell.style, own.code)?
+                text.set_style(cell.style)
+            }
+        }
+    }
+    e.put(sheet, row, text, cell)?
+    e.touch(sheet, sheet_model.Area.cell(row, col))
+}
+
+/// Puts a value into both forms of a cell.
+fn Editor.put_value(
+    mut e: Editor, sheet: u64, mut text: sheet_files.CellText, mut cell: sheet_model.Cell, value: sheet_model.Value,
+) fails { Error } {
+    match value {
+        .Empty => {}
+        .Number(number) => {
+            text.set_number(number)
+            cell.set_number(number)
+        }
+        .Text(own) => {
+            let index = e.file.add_string(own) catch { sheet_files.Error { message } => fail error(message) }
+            text.set_shared(index)
+            cell.set_text(e.book.sheets[sheet].rows.add_text(own))
+        }
+        .Bool(is_on) => {
+            text.set_bool(is_on)
+            cell.set_bool(is_on)
+        }
+        .Error(kind) => {
+            text.set_error(kind)
+            cell.set_error(kind)
+        }
+    }
+}
+
+/// The style with a number format in place of the general one.
+fn Editor.with_format(mut e: Editor, style: u32, code: str) -> u32 fails { Error } {
+    // Long lists of dates ask for the same again and again.
+    if e.last_format is .Some(last) { if last.base == style && last.code == code { return last.made } }
+    let made = e.patched(style, sheet_parts.StylePatch { number_format: .Some(code.clone()) })?
+    e.last_format = .Some(MadeFormat { base: style, code: code.clone(), made })
+    made
+}
+
+/// The name of the table that a formula is in, when the formula leaves it out.
+fn Editor.table_around(mut e: Editor, sheet: u64, row: u32, col: u32, formula: str) -> Option<str> fails { Error } {
+    if !formula.contains("[") || !sheet_formulas.needs_table(formula) { return .None }
+    e.know_tables(sheet)?
+    if e.states[sheet].tables is .Some(tables) {
+        for table in tables { if table.area.contains(row, col) { return .Some(table.name.clone()) } }
+    }
+    let name = e.name_of(sheet, sheet_model.Area.cell(row, col))
+    fail error("$name is not in a table, so its formula has to name the table, as in Sales[@Price]. Or add the table first.")
+}
+
+/// How the model shows a formula of the file, as [[sheet_files.XlsxFile.read]] does it.
+fn Editor.shown_formula(mut e: Editor, sheet: u64, row: u32, col: u32, text: str) -> str fails { Error } {
+    let plain = sheet_model.trim(text)
+    while plain.starts_with("=") { plain = plain[1..] }
+    let shown = sheet_formulas.from_file(plain.to_owned())
+    if !shown.contains("[@") { return shown }
+    e.know_tables(sheet)?
+    if e.states[sheet].tables is .Some(tables) {
+        for table in tables {
+            if table.area.contains(row, col) && shown.contains("[@") { shown = sheet_formulas.inside_table(shown, table.name) }
+        }
+    }
+    shown
+}
+
+// What a cell belongs to
+
+/// Makes sure that a cell can change without breaking what it belongs to: merged cells, pivot tables, array formulas, and
+/// shared formulas.
+fn Editor.release_cell(mut e: Editor, sheet: u64, row: u32, col: u32, clears: bool) fails { Error } {
+    if !clears {
+        if e.merge_at(sheet, row, col)? is .Some(merge) {
+            if merge.top != row || merge.left != col {
+                let name = e.name_of(sheet, sheet_model.Area.cell(row, col))
+                let first = sheet_model.Area.cell(merge.top, merge.left)
+                fail error("$name is hidden under the merged cells $merge. Use $first instead, or unmerge first.")
+            }
+        }
+    }
+    e.check_no_pivot(sheet, sheet_model.Area.cell(row, col))?
+    e.release_formula(sheet, row, col)?
+}
+
+fn Editor.formula_area_at(mut e: Editor, sheet: u64, row: u32, col: u32) -> Option<FilledArea> fails { Error } {
+    e.know_marks(sheet)?
+    match e.states[sheet].marks { .Some(marks) => marks.at(row, col), .None => .None }
+}
+
+fn Editor.release_formula(mut e: Editor, sheet: u64, row: u32, col: u32) fails { Error } {
+    loop {
+        let .Some(own) = e.formula_area_at(sheet, row, col)? else { break }
+        if own.row != row || own.col != col {
+            let name = e.name_of(sheet, sheet_model.Area.cell(row, col))
+            let first = sheet_model.Area.cell(own.row, own.col)
+            fail error("$name is filled by the formula in $first. Change or clear $first instead.")
+        }
+        // The other cells only show results of this formula.
+        if !own.area.is_cell() {
+            for at in e.cells_in(sheet, own.area) {
+                if at.0 == row && at.1 == col { continue }
+                e.empty_cell(sheet, at.0, at.1)?
+            }
+        }
+        e.touch(sheet, own.area)
+        e.change.has_marks = true
+        if e.states[sheet].marks is .Some(_) {
+            let marks = std.mem.replace(mut e.states[sheet].marks, .None) ?? Marks.new()
+            marks.remove(row, col)
+            e.states[sheet].marks = .Some(marks)
+        }
+    }
+    e.detach_shared(sheet, row, col)?
+}
+
+/// Takes away what is in a cell without a look at what it belongs to.
+fn Editor.empty_cell(mut e: Editor, sheet: u64, row: u32, col: u32) fails { Error } {
+    let .Some(cell) = e.model_cell(sheet, row, col) else { return }
+    let text = e.cell_text(sheet, row, col)? ?? sheet_files.CellText {}
+    text.clear()
+    let empty = sheet_model.Cell.at(col)
+    empty.style = cell.style
+    e.put(sheet, row, text, empty)?
+}
+
+/// Gives the followers of a shared formula their own text when its first cell changes.
+fn Editor.detach_shared(mut e: Editor, sheet: u64, row: u32, col: u32) fails { Error } {
+    let .Some(cell) = e.model_cell(sheet, row, col) else { return }
+    if !cell.has_formula() { return }
+    e.know_marks(sheet)?
+    if e.states[sheet].marks is .Some(marks) { if marks.groups.len() == 0 { return } }
+    let .Some(text) = e.cell_text(sheet, row, col)? else { return }
+    let .Some(formula) = text.formula else { return }
+    if formula.attr("t") != .Some("shared") || sheet_model.trim(formula.text).is_empty() { return }
+    e.expand_shared(sheet, .Some(formula.attr("si") ?? ""))?
+}
+
+/// Writes shared formulas out in each cell that uses them: those with one id, or all. The model has them written out.
+fn Editor.expand_shared(mut e: Editor, sheet: u64, id: Option<str>) fails { Error } {
+    e.know_marks(sheet)?
+    let marks = std.mem.replace(mut e.states[sheet].marks, .None) ?? Marks.new()
+    let groups: Vec<Vec<(u32, u32)>> = []
+    if id is .Some(own) {
+        if marks.groups.remove(own) is .Some(cells) { groups.push(cells) }
+    } else {
+        loop {
+            let .Some((_, cells)) = marks.groups.pop_first() else { break }
+            groups.push(cells)
+        }
+    }
+    e.states[sheet].marks = .Some(marks)
+    if groups.is_empty() { return }
+    e.change.has_marks = true
+    let at = e.own_text(sheet)?
+    for cells in groups { e.write_out(at, cells)? }
+}
+
+/// The cells of a shared formula: those with text of their own, and those that follow `first`, the last of them in the sheet.
+struct GroupMembers { owners: Vec<(u32, u32)> = [], followers: Vec<(u32, u32)> = [], first: Option<sheet_files.FileFormula> = .None }
+
+fn Editor.group_members(mut e: Editor, at: u64, cells: [(u32, u32)]) -> GroupMembers fails { Error } {
+    let out = GroupMembers {}
+    for place in cells {
+        let found = e.file.texts[at].cell(place.0, place.1) catch { sheet_files.Error { message } => fail error(message) }
+        let .Some(text) = found else { continue }
+        let .Some(formula) = text.formula else { continue }
+        if formula.attr("t") != .Some("shared") { continue }
+        if sheet_model.trim(formula.text).is_empty() {
+            out.followers.push(place)
+            continue
+        }
+        out.owners.push(place)
+        let is_later = match out.first { .Some(last) => (last.row, last.col) < place, .None => true }
+        if is_later { out.first = .Some(sheet_files.FileFormula { row: place.0, col: place.1, formula: formula.clone() }) }
+    }
+    out
+}
+
+/// Writes out the shared formula of some cells. `at` is the place of the sheet's text.
+fn Editor.write_out(mut e: Editor, at: u64, cells: [(u32, u32)]) fails { Error } {
+    let group = e.group_members(at, cells)?
+    let .Some(first) = group.first else { return }
+    for place in group.owners { e.write_out_cell(at, place, .None)? }
+    for place in group.followers {
+        let (rows, cols) = (place.0.to_i64() - first.row.to_i64(), place.1.to_i64() - first.col.to_i64())
+        e.write_out_cell(at, place, .Some(sheet_formulas.copy_shift(first.formula.text, rows, cols)))?
+    }
+}
+
+/// Makes a shared formula one of the cell alone, with another text if there is one.
+fn Editor.write_out_cell(mut e: Editor, at: u64, place: (u32, u32), move new: Option<str>) fails { Error } {
+    let found = e.file.texts[at].cell(place.0, place.1) catch { sheet_files.Error { message } => fail error(message) }
+    let .Some(text) = found else { return }
+    let .Some(formula) = text.formula else { return }
+    let own = formula.clone()
+    for name in ["t", "si", "ref"] { own.remove_attr(name) }
+    if new is .Some(changed) { own.text = changed }
+    text.formula = .Some(own)
+    e.file.texts[at].set_cell(place.0, place.1, text) catch { sheet_files.Error { message } => fail error(message) }
+}
+
+// Taking what a cell has
+
+/// Whether a copy of a cell takes its formula or only its value.
+@derive(Copy, Eq, Show)
+enum Taken { Formula, Value }
+
+/// What is in a cell, as something that can be put in another one.
+fn Editor.content_of(mut e: Editor, sheet: u64, row: u32, col: u32, taken: Taken) -> Content fails { Error } {
+    let .Some(cell) = e.model_cell(sheet, row, col) else { return .Empty }
+    if taken == .Formula && cell.has_formula() {
+        if e.own_formula(sheet, row, cell)? is .Some(formula) { return .Formula(formula) }
+    }
+    if cell.is_empty() { return .Empty }
+    .Value(e.book.sheets[sheet].rows.value(cell))
+}
+
+/// The formula of a cell with the name of its table, and none for a what-if table, which can't stand in other cells.
+fn Editor.own_formula(mut e: Editor, sheet: u64, row: u32, cell: sheet_model.Cell) -> Option<str> fails { Error } {
+    let shown = e.book.sheets[sheet].rows.formula(cell) ?? ""
+    if !shown.contains("[@") && !shown.starts_with("TABLE(") { return .Some(shown.to_owned()) }
+    let copy = shown.to_owned()
+    let .Some(text) = e.cell_text(sheet, row, cell.column())? else { return .None }
+    let .Some(formula) = text.formula else { return .None }
+    if !sheet_model.trim(formula.text).is_empty() { return .Some(sheet_formulas.from_file(formula.text)) }
+    if formula.attr("t") != .Some("shared") { return .None }
+    // It follows a formula elsewhere, which can't leave out the table.
+    let .Some(first) = e.shared_formula(sheet, formula.attr("si") ?? "")? else { return .Some(copy) }
+    let (rows, cols) = (row.to_i64() - first.row.to_i64(), cell.column().to_i64() - first.col.to_i64())
+    .Some(sheet_formulas.from_file(sheet_formulas.copy_shift(first.formula.text, rows, cols)))
+}
+
+/// The formula that the cells of a group follow. The last answer is kept, as many cells of a group come one after the other.
+fn Editor.shared_formula(mut e: Editor, sheet: u64, id: str) -> Option<sheet_files.FileFormula> fails { Error } {
+    let own = e.states[sheet].id
+    if e.shared is .Some(last) { if last.state == own && last.id == id { return .Some(last.formula.clone()) } }
+    e.know_marks(sheet)?
+    let cells: Vec<(u32, u32)> = []
+    if e.states[sheet].marks is .Some(marks) { cells = marks.groups.get_cloned(id) ?? [] }
+    let at = e.text(sheet)?
+    let .Some(first) = e.group_members(at, cells)?.first else { return .None }
+    e.shared = .Some(SharedFormula { state: own, id: id.clone(), formula: first.clone() })
+    .Some(first)
+}
+
+/// Shows `look` the workbook with the values that its formulas have after the operations so far, when those in `area` can
+/// be other ones than the model has. Everything is as before afterwards.
+fn Editor.look_ahead(mut e: Editor, sheet: u64, area: sheet_model.Area, look: |mut Editor| -> ()) fails { Error } {
+    let needs = false
+    if !e.touched.is_empty() {
+        let own = sheet.to_u32()
+        for at in e.typed.to_vec_cloned() { if at.0 == own { needs = true } }
+        if !needs { needs = e.has_formulas(sheet, area) || !e.formula_areas(sheet)?.is_empty() }
+    }
+    if !needs {
+        look(mut e)
+        return
+    }
+    e.refresh()?
+    for i in 0..e.book.sheets.len() {
+        e.keep_rows(i)
+        e.book.sheets[i].rows.start_watching()
+    }
+    e.mark_arrays()
+    let _ = e.calculate()
+    look(mut e)
+    for own in mut e.book.sheets {
+        if own.rows.stop_watching() is .Some(before) { let _ = own.rows.go_back(before) }
+        own.rows.start_watching()
+    }
+}
+
+fn Editor.has_formulas(e: Editor, sheet: u64, area: sheet_model.Area) -> bool {
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    for place in rows.range(area.top, area.bottom) {
+        for cell in rows.row(place).cells { if cell.has_formula() && cell.column() >= area.left && cell.column() <= area.right { return true } }
+    }
+    false
+}

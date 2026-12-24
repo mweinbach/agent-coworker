@@ -1,0 +1,339 @@
+/// Rust applied lists of operations to workbooks, see `crates/cowork-office/src/blood_interop/sheet_edit.rs`.
+namespace sheet_edit
+
+const RESULTS: str = "interop/sheet_edit"
+
+/// Prefixes that the tidy form uses for the usual namespaces.
+const TIDY_PREFIXES: [(str, str); 12] = [
+    ("http://schemas.openxmlformats.org/spreadsheetml/2006/main", ""), ("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "r:"),
+    ("http://schemas.openxmlformats.org/package/2006/relationships", ""), ("http://schemas.openxmlformats.org/package/2006/content-types", ""),
+    ("http://schemas.microsoft.com/office/spreadsheetml/2009/9/main", "x14:"), ("http://schemas.microsoft.com/office/excel/2006/main", "xm:"),
+    ("http://schemas.openxmlformats.org/drawingml/2006/chart", "c:"), ("http://schemas.openxmlformats.org/drawingml/2006/main", "a:"),
+    ("http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing", "xdr:"), ("urn:schemas-microsoft-com:vml", "v:"),
+    ("urn:schemas-microsoft-com:office:excel", "x:"), ("urn:schemas-microsoft-com:office:office", "o:"),
+]
+
+fn hash_of(text: [u8]) -> str {
+    let out: u64 = 0xcbf2_9ce4_8422_2325
+    for byte in text { out = mix(out, byte) }
+    std.text.fmt_hex_u64(out, 16)
+}
+
+@overflow(wrap)
+fn mix(hash: u64, byte: u8) -> u64 { (hash ^ byte.to_u64()) * 0x0000_0100_0000_01b3 }
+
+/// Every text in braces that looks like the id of an object.
+fn ids_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.len() < 38 { return out }
+    for at in 0..text.len() - 37 {
+        if text.byte(at) != '{' || text.byte(at + 37) != '}' { continue }
+        let fits = true
+        for i in 0..36 {
+            let b = text.byte(at + 1 + i)
+            let is_dash = i == 8 || i == 13 || i == 18 || i == 23
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if if is_dash { b != '-' } else { !is_hex } { fits = false }
+        }
+        if fits { out.push(text[at..at + 38].clone()) }
+    }
+    out
+}
+
+struct Tidy { known: std.BTreeSet<str>, spaces: Vec<(str, str)>, out: Vec<str> }
+
+/// Texts with ids that the workbook did not have from the start, which differ in every run.
+fn Tidy.words(t: Tidy, text: str) -> str {
+    let out = text.clone()
+    for id in ids_in(text) { if !t.known.contains(id) { out = out.replace(id, "{new}").clone() } }
+    std.json.encode(out)
+}
+
+fn Tidy.name(t: Tidy, name: str, is_attr: bool) -> str {
+    let end = name.find(":") catch { std.NotFound => name.len() }
+    let prefix = if end < name.len() { name[0..end].clone() } else { "" }
+    if prefix == "xml" || (is_attr && prefix.is_empty()) { return name.clone() }
+    let own = if end < name.len() { name[end + 1..name.len()].clone() } else { name.clone() }
+    let space = ""
+    for s in t.spaces { if s.0 == prefix { space = s.1.clone() } }
+    for i in 0..TIDY_PREFIXES.len { if TIDY_PREFIXES[i].0 == space { return "${TIDY_PREFIXES[i].1}$own" } }
+    "{$space}$own"
+}
+
+const BOX_TYPE: str = "application/vnd.openxmlformats-officedocument.vmlDrawing"
+
+const HOLDERS: [str; 6] = ["extLst", "ext", "x14:conditionalFormattings", "x14:sparklineGroups", "x14:sparklineGroup", "x14:sparklines"]
+
+/// What says nothing, or what Rust and Blood write in another way on purpose: see the Rust side.
+fn is_told(name: str, attrs: [str], has_children: bool) -> bool {
+    if name == "dimension" { return false }
+    if name == "row" { return has_children || attrs.len > 1 }
+    if name == "commentList" { return has_children }
+    if name == "Override" { return !is_one_of(" ContentType=\"application/xml\"", attrs) && !is_one_of(" ContentType=\"$BOX_TYPE\"", attrs) }
+    if name != "c" || has_children { return true }
+    for a in attrs { if a.starts_with(" s=") && a != " s=\"0\"" { return true } }
+    false
+}
+
+/// One line for each start of an element, text, and end.
+fn Tidy.add(mut t: Tidy, x: office_files.Xml, id: office_files.NodeId) {
+    let count = t.spaces.len()
+    let own: Vec<office_files.Attr> = []
+    for a in x.attrs(id) {
+        if a.name == "xmlns" {
+            t.spaces.push(("", a.value.clone()))
+        } else if a.name.starts_with("xmlns:") {
+            t.spaces.push((a.name[6..a.name.len()].clone(), a.value.clone()))
+        } else {
+            own.push(a.clone())
+        }
+    }
+    let element = t.name("${x.full_name(id)}", false)
+    let attrs: Vec<str> = []
+    for a in own {
+        let name = t.name(a.name, true)
+        if element == "row" && name == "spans" { continue }
+        let is_made = is_one_of(name, ["hashValue", "saltValue", "workbookHashValue", "workbookSaltValue"]) || (element == "x14:cfRule" && name == "id")
+        attrs.push(if is_made { " $name=?" } else { " $name=${t.words(a.value)}" })
+    }
+    attrs.sort()
+    if is_told(element, attrs, x.has_children(id)) {
+        t.out.push("<$element${std.text.join(attrs, "")}")
+        let before = t.out.len()
+        let has_elements = x.first_element(id) is .Some(_)
+        let text = ""
+        for child in x.children(id) {
+            if x.is_element(child) {
+                t.flush(mut text, has_elements)
+                t.add(x, child)
+            } else if x.is_text(child) {
+                text.push(x.plain(child))
+            }
+        }
+        t.flush(mut text, has_elements)
+        // Rust leaves lists behind that have nothing any more, which the format does not allow.
+        let needs_more = (element == "row" && attrs.len() == 1) || is_one_of(element, HOLDERS)
+        if needs_more && t.out.len() == before { t.out.truncate(before - 1) } else { t.out.push(">") }
+    }
+    t.spaces.truncate(count)
+}
+
+fn Tidy.flush(mut t: Tidy, mut text: str, has_elements: bool) {
+    if !text.is_empty() && !(has_elements && text.trim().is_empty()) { t.out.push(t.words(text)) }
+    text = ""
+}
+
+/// The parts of a file by their names, each in a tidy form.
+fn tidy_file(bytes: [u8], known: std.BTreeSet<str>) -> std.BTreeMap<str, Vec<str>> fails { Error } {
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let a = office_files.Archive.open(bytes.to_vec(), .Workbook) catch { office_files.Error { message } => fail error(message) }
+    for name in a.names() {
+        let own = a.read(name) catch { office_files.Error { message } => fail error(message) }
+        let lines: Vec<str> = [hash_of(own)]
+        let tree = try office_files.Xml.parse(std.text.from_utf8_slice(own) ?? "", .Sheet)
+        if tree is .Ok(x) {
+            let t = Tidy { known: known.clone(), spaces: [], out: [] }
+            t.add(x, x.root())
+            lines = t.out.clone()
+        }
+        out.insert(name.clone(), lines)
+    }
+    out
+}
+
+fn known_ids(bytes: [u8]) -> std.BTreeSet<str> fails { Error } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    let a = office_files.Archive.open(bytes.to_vec(), .Workbook) catch { office_files.Error { message } => fail error(message) }
+    for name in a.names() {
+        let own = a.read(name) catch { office_files.Error { message } => fail error(message) }
+        for id in ids_in(std.text.from_utf8_slice(own) ?? "") { out.insert(id.clone()) }
+    }
+    out
+}
+
+fn number_at(v: std.json.Value, i: u64) -> u64 {
+    let .Some(own) = v.at_view(i) else { return 0 }
+    own.as_u64() ?? 0
+}
+
+/// The lines that Rust made of `old`, see `steps` there.
+fn rebuilt(old: Vec<str>, steps: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..steps.len() {
+        let .Some(step) = steps.at_view(i) else { break }
+        if step.as_str() is .Some(text) {
+            for line in text.split("\n") { out.push(line.clone()) }
+        } else {
+            for at in number_at(step, 0)..number_at(step, 1) { out.push(old[at].clone()) }
+        }
+    }
+    out
+}
+
+/// A report as Rust wrote it down.
+fn report_lines(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["steps", "changed", "changed_total", "kept", "kept_total", "errors"] {
+        if v.get_view(key) is .Some(own) { out.push("$key ${std.json.encode(own.clone())}") }
+    }
+    out
+}
+
+fn cell_note_lines(all: Vec<CellNote>) -> str {
+    let out: Vec<str> = []
+    for n in all { out.push("[${std.json.encode(n.cell)},${std.json.encode(n.text)}]") }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn EditReport.lines(r: EditReport) -> Vec<str> {
+    let steps: Vec<str> = []
+    for s in r.steps { steps.push(std.json.encode(s)) }
+    let changed: Vec<str> = []
+    for c in r.recalculated { changed.push("[${std.json.encode(c.cell)},${std.json.encode(c.before)},${std.json.encode(c.after)}]") }
+    [
+        "steps [${std.text.join(steps, ",")}]", "changed [${std.text.join(changed, ",")}]", "changed_total ${r.recalculated_total}"
+        "kept ${cell_note_lines(r.kept)}", "kept_total ${r.kept_total}", "errors ${cell_note_lines(r.new_errors)}"
+    ]
+}
+
+/// What a call gives that is not what it gave in Rust. `parts` goes from the file before to that after it.
+fn compare_call(mut e: Editor, ops: std.json.Value, wanted: std.json.Value, known: std.BTreeSet<str>, mut parts: std.BTreeMap<str, Vec<str>>) -> str fails { Error } {
+    let failure = ""
+    let report = run_value(mut e, ops) catch {
+        Error { message } => {
+            failure = message
+            EditReport {}
+        }
+    }
+    let wanted_error = if wanted.get_view("error") is .Some(own) { own.as_str() ?? "" } else { "" }
+    if failure != wanted_error { return "error: ${office_fixtures.difference(failure, "$wanted_error")}" }
+    if !failure.is_empty() { return "" }
+    let d = office_fixtures.difference(std.text.join(report.lines(), "\n"), std.text.join(report_lines(wanted), "\n"))
+    if !d.is_empty() { return "report: $d" }
+    let changes = wanted.get_view("parts") ?? return "no parts"
+    if changes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Null { parts.remove(keys[i]) } else {
+                let old: Vec<str> = parts.get_cloned(keys[i]) ?? []
+                parts.insert(keys[i].clone(), rebuilt(old, values[i]))
+            }
+        }
+    }
+    let made = tidy_file(e.save()?, known)?
+    let out = ""
+    made.for_each() { name, lines =>
+        let own: Vec<str> = parts.get_cloned(name) ?? []
+        let d = office_fixtures.difference(std.text.join(lines, "\n"), std.text.join(own, "\n"))
+        if !d.is_empty() { out.push("$name: $d\n") }
+    }
+    parts.for_each() { name, _ => if !made.contains(name) { out.push("$name is missing\n") } }
+    out
+}
+
+fn result_book(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    if name == "features" { return sample(name)? }
+    office_fixtures.bytes("$RESULTS/books/$name.xlsx")?
+}
+
+/// The cases of one workbook that give something else than in Rust.
+fn different_cases(name: str) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cases = office_fixtures.json("$RESULTS/cases.json")?
+    let results = office_fixtures.json("$RESULTS/made_$name.json")?
+    let bytes = result_book(name)?
+    let known = known_ids(bytes)?
+    let start = tidy_file(bytes, known)?
+    let out: Vec<str> = []
+    let next: u64 = 0
+    for i in 0..cases.len() {
+        let case = cases.at_view(i) ?? continue
+        let book = case.get_view("book") ?? continue
+        if (book.as_str() ?? "") != name { continue }
+        let wanted = results.at_view(next) ?? continue
+        next += 1
+        let calls = case.get_view("calls") ?? continue
+        let e = open_book(bytes.clone())?
+        let parts = start.clone()
+        for c in 0..calls.len() {
+            let ops = calls.at_view(c) ?? continue
+            let result = wanted.at_view(c) ?? continue
+            // Rust stops at a check of its own.
+            if result is .Null { break }
+            let d = compare_call(mut e, ops, result, known, mut parts)?
+            if !d.is_empty() {
+                out.push("${std.json.encode(ops.clone())}\n$d")
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Says what is different.
+fn is_same(differences: Vec<str>) -> bool needs { std.sys.Stdio } {
+    for own in differences { std.sys.Stdio.eprintln(own) }
+    differences.is_empty()
+}
+
+test "an empty workbook changes as in Rust" { provide { std.sys.Host } { assert is_same(different_cases("empty")?) } }
+
+test "a budget changes as in Rust" { provide { std.sys.Host } { assert is_same(different_cases("budget")?) } }
+
+test "a workbook with a bit of everything changes as in Rust" { provide { std.sys.Host } { assert is_same(different_cases("full")?) } }
+
+test "tables change as in Rust" { provide { std.sys.Host } { assert is_same(different_cases("costs")?) } }
+
+test "a workbook with pivot tables changes as in Rust" { provide { std.sys.Host } { assert is_same(different_cases("pivots")?) } }
+
+test "a workbook from another program changes as in Rust" { provide { std.sys.Host } { assert is_same(different_cases("features")?) } }
+
+/// The random lists of the workbooks with these names whose calls give something else than in Rust.
+fn different_lists(names: [str]) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let cases = office_fixtures.json("$RESULTS/random.json")?
+    let results = office_fixtures.json("$RESULTS/made_random.json")?
+    let out: Vec<str> = []
+    for n in 0..names.len {
+        let name = names[n].clone()
+        let bytes = result_book(name)?
+        let known = known_ids(bytes)?
+        for i in 0..cases.len() {
+            let case = cases.at_view(i) ?? continue
+            let book = case.get_view("book") ?? continue
+            if (book.as_str() ?? "") != name { continue }
+            let calls = case.get_view("calls") ?? continue
+            let wanted = results.at_view(i) ?? continue
+            let e = open_book(bytes.clone())?
+            for c in 0..calls.len() {
+                let ops = calls.at_view(c) ?? continue
+                let hash = wanted.at_view(c) ?? continue
+                if hash.as_str() == .Some(hash_of(std.bytes.of_str(result_text(mut e, ops, known)?))) { continue }
+                out.push("list $i, call $c: ${std.json.encode(ops.clone())}")
+                break
+            }
+        }
+    }
+    out
+}
+
+/// What a call gives as one text: its error, or its report and the whole file.
+fn result_text(mut e: Editor, ops: std.json.Value, known: std.BTreeSet<str>) -> str fails { Error } {
+    let report: Result<EditReport, Error> = try run_value(mut e, ops)
+    let done = match report {
+        .Ok(own) => own
+        .Err(problem) => return problem.message
+    }
+    let out = std.text.join(done.lines(), "\n")
+    tidy_file(e.save()?, known)?.for_each() { name, lines => out.push("\n@@ $name\n${std.text.join(lines, "\n")}") }
+    out
+}
+
+fn run_value(mut e: Editor, ops: std.json.Value) -> EditReport fails { Error } {
+    e.edit(parse_ops(ops)?, MOMENT) { text, font => typical_width(text, font) }?
+}
+
+test "random lists change an empty workbook and a budget as in Rust" {
+    provide { std.sys.Host } { assert is_same(different_lists(["empty", "budget"])?) }
+}
+
+test "random lists change larger workbooks as in Rust" { provide { std.sys.Host } { assert is_same(different_lists(["full", "features"])?) } }
+
+test "random lists change tables and pivot tables as in Rust" { provide { std.sys.Host } { assert is_same(different_lists(["costs", "pivots"])?) } }

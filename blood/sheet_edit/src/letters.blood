@@ -1,0 +1,213 @@
+/// The look of a part of the text in a cell.
+namespace sheet_edit
+
+/// Parts with a look of their own that one text may have.
+const MAX_RUNS: u64 = 2_000
+
+/// A stretch of a text, and its look as the file writes it: nothing for one that looks like its cell.
+struct Letters { text: str, look: str }
+
+/// The shared texts of the file whose parts look different, as they are written, by their number.
+struct RichTexts { items: std.BTreeMap<u64, str> }
+
+/// Whether a look has something, and only what letters can have.
+fn is_for_letters(look: Look) -> bool {
+    let letters = Look {
+        bold: look.bold, italic: look.italic, underline: look.underline, strike: look.strike, font: look.font.clone(), size: look.size
+        color: look.color.clone(), script: look.script.clone()
+    }
+    letters == look && letters != Look {}
+}
+
+fn Editor.format_text(mut e: Editor, op: FormatLetters) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    let (row, col) = (area.top, area.left)
+    let name = e.name_of(sheet, area)
+    if area.cells() != 1 { fail error("\"format_text\" works on the text of one cell.") }
+    if !is_for_letters(op.look) {
+        fail error("Letters can have \"bold\", \"italic\", \"underline\", \"strike\", \"font\", \"size\", \"color\", and \"script\".")
+    }
+    let patch = read_look(op.look)?
+    let _ = e.text(sheet)?
+    let none = "$name has no text of its own. Only parts of a typed text can have another look."
+    if e.formula_area_at(sheet, row, col)?.is_some() { fail error(none) }
+    let .Value(.Text(text)) = e.content_of(sheet, row, col, .Formula)? else { fail error(none) }
+    let count = std.text.char_count(text)
+    let start = std.num.max(op.start ?? 1, 1).to_u64() - 1
+    let end = match op.length { .Some(length) => std.num.min(start + length.to_u64(), count), .None => count }
+    if start >= end { fail error("The text of $name has $count characters.") }
+    let runs = cut_at(cut_at(e.letters_of(sheet, row, col, text)?, start), end)
+    if runs.len() > MAX_RUNS { fail error("The text of $name has too many parts.") }
+    let style = e.style_of(sheet, row, col)?.to_u64()
+    let at = e.own_text(sheet)?
+    let prefix = "${e.file.texts[at].prefix()}"
+    let tree = e.file.change_styles() catch { sheet_files.Error { message } => fail error(message) }
+    let item = "<${prefix}is>"
+    let plain = sheet_parts.StylePatch {}
+    let from: u64 = 0
+    for run in runs {
+        let length = std.text.char_count(run.text)
+        let is_inside = from >= start && from + length <= end
+        from += length
+        item.push("<${prefix}r>")
+        if is_inside || !run.look.is_empty() {
+            // A look from another part can have another prefix.
+            let change: view sheet_parts.StylePatch = if is_inside { patch } else { plain }
+            item.push(
+                e.file.styles.run_font(e.file.package.trees[tree], style, run.look, change, prefix) catch {
+                    sheet_parts.Error { message } => fail error(message)
+                },
+            )
+        }
+        let written = sheet_parts.escape_text(run.text)
+        let space = if written.trim().len() != written.len() || written.contains("\n") { " xml:space=\"preserve\"" } else { "" }
+        item.push("<${prefix}t$space>${office_files.escape(written, .Sheet)}</${prefix}t></${prefix}r>")
+    }
+    item.push("</${prefix}is>")
+    e.put_letters(sheet, row, col, item)?
+    "Changed the look of a part of the text in $name."
+}
+
+/// Puts a text with looks into a cell. `item` is its `is` element.
+fn Editor.put_letters(mut e: Editor, sheet: u64, row: u32, col: u32, item: str) fails { Error } {
+    let text = e.cell_text(sheet, row, col)? ?? sheet_files.CellText {}
+    let x = office_files.Xml.parse(item.clone(), .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let shown = sheet_files.read_text_item(x, x.root(), e.file.styles)
+    text.clear()
+    text.set_attr("t", "inlineStr")
+    text.rest = item.clone()
+    let cell = sheet_model.Cell.at(col)
+    if e.model_cell(sheet, row, col) is .Some(old) { cell.style = old.style }
+    cell.set_text(e.book.sheets[sheet].rows.add_text(shown.text))
+    if !shown.runs.is_empty() { cell.extra_id = e.book.sheets[sheet].rows.add_extra(sheet_model.CellExtra { rich: shown.runs }) }
+    e.put(sheet, row, text, cell)?
+    e.touch(sheet, sheet_model.Area.cell(row, col))
+}
+
+/// Cuts the stretch in two that has a place inside. Places count characters.
+fn cut_at(runs: [Letters], at: u64) -> Vec<Letters> {
+    let out: Vec<Letters> = []
+    let start: u64 = 0
+    for run in runs {
+        let count = std.text.char_count(run.text)
+        if at > start && at < start + count {
+            let first = first_chars(run.text, at - start)
+            let rest = run.text[first.len()..].clone()
+            out.push(Letters { text: first, look: run.look.clone() })
+            out.push(Letters { text: rest, look: run.look.clone() })
+        } else {
+            out.push(run.clone())
+        }
+        start += count
+    }
+    out
+}
+
+/// The stretches that the text of a cell has already.
+fn Editor.letters_of(mut e: Editor, sheet: u64, row: u32, col: u32, text: str) -> Vec<Letters> fails { Error } {
+    let plain: Vec<Letters> = [Letters { text: text.clone(), look: "" }]
+    let .Some(cell) = e.cell_text(sheet, row, col)? else { return plain }
+    let item = ""
+    if cell.attr("t") == .Some("s") {
+        let index: Option<u64> = try std.num.parse_u64((cell.value ?? "").trim())
+        let .Some(own) = index else { return plain }
+        e.know_rich_texts()?
+        if e.rich_texts is .Some(known) { item = known.items.get_cloned(own) ?? "" }
+    } else {
+        let holder = office_files.Xml.parse("<a>${cell.rest}</a>", .Sheet) catch { office_files.Error { .. } => return plain }
+        if holder.child(holder.root(), "is") is .Some(own) { item = holder.outer(own) }
+    }
+    if item.is_empty() { return plain }
+    let x = office_files.Xml.parse(item, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let runs: Vec<Letters> = []
+    for r in x.all(x.root(), "r") {
+        let own = Letters { text: "", look: "" }
+        if x.child(r, "t") is .Some(t) { own.text = sheet_parts.unescape_text(x.text(t)) }
+        if x.child(r, "rPr") is .Some(look) { own.look = x.outer(look) }
+        runs.push(own)
+    }
+    if runs.is_empty() { plain } else { runs }
+}
+
+/// Finds the shared texts that have looks. The model has these only in a form for reading. Texts that are added later
+/// never have any.
+fn Editor.know_rich_texts(mut e: Editor) fails { Error } {
+    if e.rich_texts.is_some() { return }
+    let found = RichTexts { items: std.BTreeMap.new() }
+    for link in e.relations(e.file.workbook_part)? {
+        if !link.is("sharedStrings") || link.is_external || !e.file.package.has(link.path) { continue }
+        let text = e.file.package.text(link.path) catch { office_files.Error { message } => fail error(message) }
+        if text.contains("rPr") { find_rich_texts(text, mut found) catch { office_files.Error { message } => fail error(message) } }
+        break
+    }
+    e.rich_texts = .Some(found)
+}
+
+fn find_rich_texts(text: str, mut found: RichTexts) fails { office_files.Error } {
+    let r = office_files.XmlReader.new(text)
+    let is_inside = false
+    let index: u64 = 0
+    loop {
+        let event = r.next()?
+        if event == .Done { return }
+        if event != .Start && event != .Empty { continue }
+        if !is_inside {
+            is_inside = true
+            continue
+        }
+        let from = r.from
+        let is_item = r.local() == "si"
+        if event == .Start { r.skip()? }
+        if !is_item { continue }
+        let item = text[from..r.to]
+        if item.contains("rPr") { found.items.insert(index, item.clone()) }
+        index += 1
+    }
+}
+
+// The look of a cell in a model that isn't in a file
+
+/// Which sides of a cell are at the edge of the area that gets a look.
+@derive(Copy, Eq, Show, Default)
+pub struct CellEdges { pub top: bool = false, pub bottom: bool = false, pub left: bool = false, pub right: bool = false }
+
+/// A style with a look as the "format" operation takes it, for macros that show what they do before the file has it.
+pub fn restyled(old: sheet_model.Style, look: std.json.Value, edges: CellEdges) -> sheet_model.Style fails { Error } {
+    let own = look_from(look, [])?
+    let patch = read_look(own)?
+    let style = old.clone()
+    style.fill = patch.filled(style.fill)
+    style.font.bold = patch.bold ?? style.font.bold
+    style.font.italic = patch.italic ?? style.font.italic
+    style.font.underline = patch.underline ?? style.font.underline
+    style.font.strike = patch.strike ?? style.font.strike
+    if patch.font is .Some(name) { style.font.name = name.clone() }
+    style.font.size = patch.size ?? style.font.size
+    match patch.color {
+        .Keep => {}
+        .Clear => { style.font.color = .None }
+        .Set(color) => { style.font.color = .Some(color) }
+    }
+    style.font.script = patch.script ?? style.font.script
+    if patch.locked is .Some(is_locked) { style.unlocked = !is_locked }
+    style.hides_formula = patch.hides_formula ?? style.hides_formula
+    if patch.number_format is .Some(code) { style.number_format = code.clone() }
+    style.align.horizontal = patch.horizontal ?? style.align.horizontal
+    style.align.vertical = patch.vertical ?? style.align.vertical
+    style.align.wrap = patch.wrap ?? style.align.wrap
+    style.align.shrink = patch.shrink ?? style.align.shrink
+    style.align.indent = patch.indent ?? style.align.indent
+    style.align.rotation = patch.rotation ?? style.align.rotation
+    if own.borders is .Some(spec) {
+        BorderSides.read(spec)?.apply(mut patch, AtEdge { top: edges.top, bottom: edges.bottom, left: edges.left, right: edges.right })
+        style.borders.top = changed_edge(style.borders.top, patch.top)
+        style.borders.bottom = changed_edge(style.borders.bottom, patch.bottom)
+        style.borders.left = changed_edge(style.borders.left, patch.left)
+        style.borders.right = changed_edge(style.borders.right, patch.right)
+    }
+    style
+}
+
+fn changed_edge(old: Option<sheet_model.Edge>, change: sheet_parts.Change<sheet_model.Edge>) -> Option<sheet_model.Edge> {
+    match change { .Keep => old, .Clear => .None, .Set(new) => .Some(new) }
+}

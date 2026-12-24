@@ -1,5 +1,43 @@
 /// `sheet_edit`: changes to an open workbook by operations, all or nothing, with new values for its formulas.
 ///
+/// [[Editor.edit]] does a list of operations. Each of them has a function that changes the file and the model together,
+/// which [[Editor.apply]] calls, and [[Editor.settle]] does what is left after all of them: tables, formulas, arrays, charts,
+/// and the report. A new operation needs a type in `ops`, a reader in `ops_reading`, an example in `usage`, and an arm in
+/// `apply`. It marks parts of the model as old in `Editor.old` when it doesn't bring them up to date itself; `refresh` reads
+/// those again: a sheet without its rows, the frame of the workbook, pivot tables, or slicers. Rows are never read again.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - The workbook stays open. Nothing is copied or read again for a call, and `restyled` stands for `LiveEdit`: a macro does
+///   one operation after the other.
+/// - A list in place of an object is refused in operations. Rust takes its items as the fields in their order.
+/// - `1e999` is a text, not infinity. Custom properties outside of 32 bits are written as decimal numbers.
+/// - `format_text` is refused for the text of a formula, also where an array fills the cell. Rust takes the looks of any shared
+///   text with that number. Escapes such as `_x0041_` are read for each part of a text.
+/// - Cells with nothing in them go away unless they hide the style of their row or column. `dimension` is what the cells fill,
+///   and `spans` stay on rows whose cells stay. Columns that overlap in a file are divided.
+/// - A copy of cells of a what-if table gives values, and `t="d"` stays a date wherever it goes.
+/// - Only formulas that use a name, a table or a sheet are written again when it changes. Rust also takes apart all shared
+///   formulas and what-if tables.
+/// - Copied input rules can't reach past the edge of the sheet. Their texts are escaped, and a choice such as 3.0 is a 3.
+/// - A conditional format has all borders that were asked for.
+/// - A table that gets other cells: the filter leaves out the totals, columns of the filter move along, merged cells and the
+///   edge of the sheet are in the way, and a formula in the totals is kept as Excel writes it. A table can't lose its totals
+///   when it has nothing else. The names of columns follow their headers after every call.
+/// - A formula that is sorted into a table or out of it is shown with or without the name of the table, as after reading.
+/// - A print area can name sheets with a comma, and has at most 100 parts.
+/// - Names of cells that may change on a protected sheet are the same in any case, also with other letters than A to Z.
+/// - Passwords are tried with at most 20,000,000 rounds in a call. New salts and the ids of copied comments come from the time
+///   and the seed, as nothing here is random.
+/// - Links with the same address share one relation, which stays while one of them uses it.
+/// - Lists of newer rules and small charts go away with their last item. Ids of new rules are ones that nothing has.
+/// - A workbook has at most 1,000 sheets. Two sheets that share a part can't be changed.
+/// - A file with a damaged list of parts is refused when it is opened. Rust fails when it saves.
+/// - Boxes of old notes are 0 to 100,000 points large.
+/// - Drawings, new pivot tables, slicers and macros are not here yet: [[NOT_YET]].
 namespace sheet_edit
+
+/// What went wrong, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }

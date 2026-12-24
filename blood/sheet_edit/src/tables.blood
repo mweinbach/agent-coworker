@@ -1,0 +1,578 @@
+/// Tables: adding and changing them, their totals and columns, and turning one into plain cells.
+namespace sheet_edit
+
+const TABLE_ORDER: [str; 5] = ["autoFilter", "sortState", "tableColumns", "tableStyleInfo", "extLst"]
+const TABLE_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"
+const TABLE_START: str = "<table xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" totalsRowShown=\"0\"><autoFilter/><tableColumns/><tableStyleInfo showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"1\" showColumnStripes=\"0\"/></table>"
+const USUAL_TABLE_STYLE: str = "TableStyleMedium2"
+
+/// What a cell with totals can show: its name in operations, its name in the file, and the number that SUBTOTAL has for it.
+struct TotalKind { name: str, stored: str, code: u32 }
+
+const TOTALS: [TotalKind; 8] = [
+    TotalKind { name: "sum", stored: "sum", code: 109 }, TotalKind { name: "average", stored: "average", code: 101 },
+    TotalKind { name: "count", stored: "count", code: 103 }, TotalKind { name: "count_numbers", stored: "countNums", code: 102 },
+    TotalKind { name: "max", stored: "max", code: 104 }, TotalKind { name: "min", stored: "min", code: 105 },
+    TotalKind { name: "std_dev", stored: "stdDev", code: 107 }, TotalKind { name: "var", stored: "var", code: 110 },
+]
+
+/// What a cell of a totals row gets.
+@derive(Eq, Show)
+enum Total {
+    Nothing
+    /// The place in [[TOTALS]].
+    Kind(u64)
+    /// Without the equals sign.
+    Formula(str)
+    Label(str)
+}
+
+fn read_total(text: str) -> Total {
+    for i in 0..TOTALS.len() { if TOTALS[i].name == text { return .Kind(i) } }
+    if text.starts_with("=") { return .Formula(text[1..].clone()) }
+    if text.is_empty() || text == "none" { return .Nothing }
+    .Label(text.clone())
+}
+
+/// What a column of a totals row had when it was shown before.
+fn old_total(x: office_files.Xml, column: office_files.NodeId) -> Option<Total> {
+    if x.child(column, "totalsRowFormula") is .Some(formula) { return .Some(.Formula(sheet_formulas.from_file(x.text(formula)))) }
+    if x.attr(column, "totalsRowFunction") is .Some(own) {
+        for i in 0..TOTALS.len() { if TOTALS[i].stored == own { return .Some(.Kind(i)) } }
+    }
+    .Some(.Label(sheet_parts.unescape_text(x.attr(column, "totalsRowLabel")?)))
+}
+
+/// The header and the data, which a filter covers.
+fn TableFile.filter_area(t: TableFile) -> sheet_model.Area {
+    let area = t.area
+    area.bottom = std.num.max(area.top, area.bottom.saturating_sub(t.totals_rows))
+    area
+}
+
+/// The place of a column in a list of names.
+fn place_in(names: [str], wanted: str) -> Option<u64> {
+    for i in 0..names.len { if sheet_formulas.same_name(names[i], wanted) { return .Some(i) } }
+    .None
+}
+
+fn Editor.find_table(mut e: Editor, name: str) -> (u64, TableFile) fails { Error } {
+    e.sync_tables()?
+    for sheet in 0..e.file.sheets.len() {
+        for table in e.tables(sheet)? { if sheet_formulas.same_name(table.name, name) { return (sheet, table.clone()) } }
+    }
+    fail error("There is no table \"$name\".")
+}
+
+/// The place of a table's part, to change it.
+fn Editor.change_table_part(mut e: Editor, sheet: u64, part: str) -> u64 fails { Error } {
+    let at = e.change_part(sheet, part)?
+    e.states[sheet].tables = .None
+    e.old.slicers = true
+    at
+}
+
+// Adding and resizing
+
+fn Editor.add_table(mut e: Editor, op: NewTable) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    check_size(area)?
+    if area.rows() < 2 { fail error("A table needs a header row and at least one row of data.") }
+    if e.has_table(sheet, area)? { fail error("The range overlaps another table.") }
+    e.check_no_pivot(sheet, area)?
+    if e.has_merges(sheet, area)? { fail error("The range has merged cells, which a table cannot have.") }
+    let (taken, last) = e.taken_names()?
+    let name = ""
+    if op.name is .Some(own) {
+        if !is_name(own) { fail error("\"$own\" cannot be a table name. Use letters, digits, and _.") }
+        if taken.contains(std.text.lower(own)) { fail error("The name \"$own\" is already in use.") }
+        name = own.clone()
+    } else {
+        let n: u64 = 1
+        while taken.contains("table$n") { n += 1 }
+        name = "Table$n"
+    }
+    let bytes = new_table(name, last.saturating_add(1), area, op.style ?? USUAL_TABLE_STYLE) catch { office_files.Error { message } => fail error(message) }
+    let part = e.file.package.free_name("xl/tables/table", "xml")
+    e.file.package.add_part(part, TABLE_TYPE, bytes) catch { office_files.Error { message } => fail error(message) }
+    e.link_table(sheet, part)?
+    e.old.slicers = true
+    // The table brings its own filter.
+    let at = e.change_frame(sheet)?
+    if area_of_filter(e.file.texts[at].frame) is .Some(filter) {
+        if filter.touches(area) {
+            let root = e.file.texts[at].frame.root()
+            e.file.texts[at].frame.remove_all(root, ["autoFilter"])
+            let _ = e.set_name(FILTER_NAME, .Some(sheet), .None)
+        }
+    }
+    e.touch(sheet, sheet_model.Area.new(area.top, area.left, area.top, area.right))
+    e.sync_tables()?
+    e.touch_table_users(name)
+    "Added table \"$name\" at ${e.name_of(sheet, area)}."
+}
+
+/// The part of a table whose columns get their names from the cells later.
+fn new_table(name: str, id: u64, area: sheet_model.Area, style: str) -> Vec<u8> fails { office_files.Error } {
+    let x = office_files.Xml.parse(TABLE_START.clone(), .Sheet)?
+    let root = x.root()
+    for (attr, value) in [("id", "$id"), ("name", name.clone()), ("displayName", name.clone()), ("ref", "$area")] { x.set_attr(root, attr, value) }
+    if filter_in(x) is .Some(filter) { x.set_attr(filter, "ref", "$area") }
+    if x.child(root, "tableColumns") is .Some(list) {
+        x.set_attr(list, "count", "${area.cols()}")
+        for i in 1..=area.cols() {
+            let item = x.element_like(list, "tableColumn")
+            x.set_attr(item, "id", "$i")
+            x.set_attr(item, "name", "")
+            x.append(list, item)
+        }
+    }
+    if style != "none" { if x.child(root, "tableStyleInfo") is .Some(look) { x.set_attr(look, "name", style) } }
+    let text = x.write()?
+    std.bytes.of_str(text)
+}
+
+fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let (place, area) = e.place(op.range, .Some(e.file.sheets[sheet].name.clone()))?
+    check_size(area)?
+    let old = table.area
+    if place != sheet || area.top != old.top || !area.touches(old) {
+        fail error("The header row of table \"${op.name}\" has to stay in row ${old.top + 1}.")
+    }
+    if table.totals_rows > 0 && area.bottom != old.bottom { fail error("The table has a totals row. Insert rows inside the table instead.") }
+    if area.rows() < 1 + table.header_rows { fail error("A table needs at least one row of data.") }
+    for other in e.tables(sheet)? { if other.part != table.part && other.area.touches(area) { fail error("The range overlaps another table.") } }
+    if e.has_merges(sheet, area)? { fail error("The range has merged cells, which a table cannot have.") }
+    e.check_no_pivot(sheet, area)?
+    let at = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].set_attr(root, "ref", "$area")
+    let filtered = area
+    filtered.bottom = std.num.max(area.top, area.bottom.saturating_sub(table.totals_rows))
+    let added = refit_table(mut e.file.package.trees[at], old, area, filtered) { col => if area.left <= col && col <= area.right { .Some(col) } else { .None } }?
+    if table.header_rows > 0 {
+        for (col, name) in added {
+            if e.content_of(sheet, area.top, col, .Formula)? is .Empty { e.set_cell(sheet, area.top, col, .Value(.Text(name.clone())))? } else {
+                e.touch(sheet, sheet_model.Area.cell(area.top, col))
+            }
+        }
+        e.sync_tables()?
+    }
+    e.touch_table_users(table.name)
+    "Table \"${table.name}\" now covers ${e.name_of(sheet, area)}."
+}
+
+/// Fits the columns and the filter of a table to its new area. `place` says where a column of the sheet goes. Gives the
+/// columns that are new, with the names they got.
+fn refit_table(
+    mut x: office_files.Xml, old: sheet_model.Area, new: sheet_model.Area, filtered: sheet_model.Area, place: |u32| -> Option<u32>,
+) -> Vec<(u32, str)> fails { Error } {
+    if filter_in(x) is .Some(filter) {
+        x.set_attr(filter, "ref", "$filtered")
+        for own in x.all(filter, "filterColumn") {
+            let .Some(id) = x.whole(own, "colId") else { continue }
+            let goes: Option<u32> = if id < old.cols().to_u64() { place(old.left + id.to_u32()) } else { .None }
+            if goes is .Some(col) { if col >= new.left && col <= new.right {
+                x.set_attr(own, "colId", "${col - new.left}")
+                continue
+            } }
+            x.detach(own)
+        }
+        if new.cols() != old.cols() || new.left != old.left { x.remove_all(filter, ["sortState"]) }
+    }
+    // How it was sorted last says nothing about other columns.
+    let root = x.root()
+    if new.cols() != old.cols() || new.left != old.left { x.remove_all(root, ["sortState"]) }
+    resize_columns(mut x, old, new) { col => place(col) }?
+}
+
+// Changing
+
+fn Editor.change_table(mut e: Editor, op: TableChange) -> str fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let _ = e.text(sheet)?
+    let flags = [
+        ("showFirstColumn", op.first_column), ("showLastColumn", op.last_column), ("showRowStripes", op.row_stripes),
+        ("showColumnStripes", op.column_stripes),
+    ]
+    let has_flag = false
+    for (_, value) in flags { if value.is_some() { has_flag = true } }
+    if op.style.is_some() || has_flag {
+        let at = e.change_table_part(sheet, table.part)?
+        let root = e.file.package.trees[at].root()
+        let look = e.file.package.trees[at].ensure(root, "tableStyleInfo", TABLE_ORDER)
+        if op.style is .Some(style) {
+            if style.is_empty() || style == "none" { e.file.package.trees[at].remove_attr(look, "name") } else {
+                e.file.package.trees[at].set_attr(look, "name", style)
+            }
+        }
+        for (name, value) in flags { if value is .Some(is_on) { e.file.package.trees[at].set_attr(look, name, if is_on { "1" } else { "0" }) } }
+    }
+    if op.filter_button is .Some(shows) { e.show_table_filter(sheet, table, shows)? }
+    if op.totals is .Some(shows) { e.show_totals(sheet, table, shows)? }
+    if op.column_totals is .Some(columns) {
+        let wanted: Vec<(str, Total)> = []
+        for own in columns { wanted.push((own.column.clone(), read_total(own.total))) }
+        e.set_totals(op.name, wanted)?
+    }
+    if op.new_name is .Some(new) {
+        if new != table.name {
+            e.rename_table(sheet, table, new)?
+            return "Changed table \"${op.name}\", which is now \"$new\"."
+        }
+    }
+    "Changed table \"${op.name}\"."
+}
+
+fn Editor.rename_table(mut e: Editor, sheet: u64, table: TableFile, new: str) fails { Error } {
+    if !is_name(new) { fail error("\"$new\" cannot be a table name. Use letters, digits, and _.") }
+    let is_same = sheet_formulas.same_name(table.name, new)
+    if !is_same && e.taken_names()?.0.contains(std.text.lower(new)) { fail error("The name \"$new\" is already in use.") }
+    let at = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].set_attr(root, "name", new)
+    e.file.package.trees[at].set_attr(root, "displayName", new)
+    e.rewrite_formulas(.SameValues) { _, text =>
+        let out = ""
+        if sheet_formulas.rename_table_into(mut out, text, table.name, new) { .Some(out) } else { .None }
+    }?
+    // Pivot tables can read a table by its name.
+    for part in e.file.package.names() {
+        if !part.contains("pivotCacheDefinition") || !part.ends_with(".xml") || part.contains("_rels") { continue }
+        let place = e.tree(part)?
+        let found: Option<office_files.NodeId> = .None
+        let x: view office_files.Xml = e.file.package.trees[place]
+        if x.child(x.root(), "cacheSource") is .Some(holder) {
+            if x.child(holder, "worksheetSource") is .Some(source) {
+                if x.rel_id(source, "id").is_none() && sheet_formulas.same_name(x.attr(source, "name") ?? "", table.name) { found = .Some(source) }
+            }
+        }
+        let .Some(source) = found else { continue }
+        e.file.package.trees[place].set_attr(source, "name", new)
+        e.old.pivots = true
+    }
+}
+
+fn Editor.show_table_filter(mut e: Editor, sheet: u64, table: TableFile, shows: bool) fails { Error } {
+    let at = e.tree(table.part)?
+    if filter_in(e.file.package.trees[at]).is_some() == shows { return }
+    if shows && table.header_rows == 0 { fail error("A table without a header row has no filter.") }
+    let _ = e.change_table_part(sheet, table.part)?
+    let area = table.filter_area()
+    if shows {
+        add_filter(mut e.file.package.trees[at], area, TABLE_ORDER)
+        return
+    }
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].remove_all(root, ["autoFilter"])
+    if area.top < area.bottom {
+        // Rows that the filter hid would stay out of sight for good.
+        e.show_rows(sheet, area)?
+        e.touch(sheet, area)
+    }
+}
+
+// Totals
+
+fn Editor.show_totals(mut e: Editor, sheet: u64, table: TableFile, shows: bool) fails { Error } {
+    if (table.totals_rows > 0) == shows { return }
+    let area = table.area
+    if !shows {
+        if area.top == area.bottom { fail error("The table has no row besides its totals.") }
+        e.strip_cells(sheet, sheet_model.Area.new(area.bottom, area.left, area.bottom, area.right))?
+        let at = e.change_table_part(sheet, table.part)?
+        let root = e.file.package.trees[at].root()
+        e.file.package.trees[at].set_attr(root, "ref", "${sheet_model.Area.new(area.top, area.left, area.bottom - 1, area.right)}")
+        e.file.package.trees[at].remove_attr(root, "totalsRowCount")
+        e.touch_table_users(table.name)
+        return
+    }
+    if area.bottom + 1 >= sheet_model.MAX_ROWS { fail error("The sheet has no room for another row.") }
+    let row = sheet_model.Area.new(area.bottom + 1, area.left, area.bottom + 1, area.right)
+    if !e.cells_in(sheet, row).is_empty() {
+        let last = row.bottom
+        if e.used_area(sheet) is .Some(used) { last = std.num.max(last, used.bottom) }
+        e.push_cells(sheet, sheet_model.Area.new(row.top, row.left, last, row.right), Step { rows: 1 }, .None)?
+    }
+    let at = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].set_attr(root, "ref", "${area.union(row)}")
+    e.file.package.trees[at].set_attr(root, "totalsRowCount", "1")
+    e.file.package.trees[at].remove_attr(root, "totalsRowShown")
+    // What it had when the row was shown before comes back.
+    let wanted: Vec<(str, Total)> = []
+    let is_new = true
+    let x: view office_files.Xml = e.file.package.trees[at]
+    if x.child(root, "tableColumns") is .Some(list) {
+        let columns = x.elements(list)
+        for i in 0..std.num.min(columns.len(), table.columns.len()) {
+            if x.has_attr(columns[i], "totalsRowLabel") || x.has_attr(columns[i], "totalsRowFunction") { is_new = false }
+            if old_total(x, columns[i]) is .Some(own) { wanted.push((table.columns[i].clone(), own)) }
+        }
+    }
+    if is_new && !table.columns.is_empty() {
+        // Excel starts with a total of the last column.
+        wanted.clear()
+        wanted.push((table.columns[0].clone(), .Label("Total")))
+        if table.columns.len() > 1 {
+            let value = e.content_of(sheet, area.bottom, area.right, .Value)?
+            let is_number = false
+            if value is .Value(own) { if own is .Number(_) { is_number = true } }
+            wanted.push((table.columns[table.columns.len() - 1].clone(), read_total(if is_number { "sum" } else { "count" })))
+        }
+    }
+    e.set_totals(table.name, wanted)?
+    e.touch_table_users(table.name)
+}
+
+/// Writes cells of the totals row, by the names of their columns.
+fn Editor.set_totals(mut e: Editor, name: str, columns: [(str, Total)]) fails { Error } {
+    let (sheet, table) = e.find_table(name)?
+    if table.totals_rows == 0 { fail error("Table \"$name\" has no totals row. Add one with \"totals\": true.") }
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..table.columns.len() {
+        let key = std.text.lower(table.columns[i])
+        if !places.contains(key) { places.insert(key, i) }
+    }
+    for i in 0..columns.len {
+        let column = columns[i].0.clone()
+        let place = places.get_cloned(std.text.lower(column)) ?? fail error("Table \"$name\" has no column \"$column\".")
+        let content: Content = .Empty
+        let (label, function, own): (Option<str>, Option<str>, Option<str>) = (.None, .None, .None)
+        match columns[i].1 {
+            .Nothing => {}
+            .Kind(kind) => {
+                content = .Formula("SUBTOTAL(${TOTALS[kind].code},${table.name}[${sheet_formulas.escape_column(table.columns[place])}])")
+                function = .Some(TOTALS[kind].stored.clone())
+            }
+            .Formula(formula) => {
+                sheet_formulas.check(formula) catch { sheet_formulas.Error { message } => fail error(message) }
+                content = .Formula(formula.clone())
+                function = .Some("custom")
+                own = .Some(sheet_formulas.to_file(formula, .Some(table.name.clone())))
+            }
+            .Label(text) => {
+                content = .Value(.Text(text.clone()))
+                label = .Some(sheet_parts.escape_text(text))
+            }
+        }
+        let at = e.change_table_part(sheet, table.part)?
+        write_total(mut e.file.package.trees[at], place, label, function, own)
+        e.set_cell(sheet, table.area.bottom, table.area.left + place.to_u32(), content)?
+    }
+}
+
+fn write_total(mut x: office_files.Xml, place: u64, label: Option<str>, function: Option<str>, formula: Option<str>) {
+    let .Some(list) = x.child(x.root(), "tableColumns") else { return }
+    let .Some(column) = x.elements(list).get_cloned(place) else { return }
+    for (name, value) in [("totalsRowLabel", label.clone()), ("totalsRowFunction", function.clone())] {
+        if value is .Some(text) { x.set_attr(column, name, text) } else { x.remove_attr(column, name) }
+    }
+    x.remove_all(column, ["totalsRowFormula"])
+    let .Some(text) = formula else { return }
+    let item = x.element_like(column, "totalsRowFormula")
+    x.set_text(item, text)
+    x.insert_ordered(column, item, ["calculatedColumnFormula", "totalsRowFormula", "xmlColumnPr"])
+}
+
+// Columns
+
+/// Takes the contents and the looks of some cells away.
+fn Editor.strip_cells(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    for at in e.cells_in(sheet, area) {
+        e.set_cell(sheet, at.0, at.1, .Empty)?
+        e.drop_cell(sheet, at.0, at.1)?
+    }
+    e.touch(sheet, area)
+}
+
+/// How far cells go.
+@derive(Copy)
+struct Step { rows: i64 = 0, cols: i64 = 0 }
+
+/// Moves cells by some rows and columns to make room, or to fill a gap. `own` is the part of the table that they belong to,
+/// which the caller takes care of.
+fn Editor.push_cells(mut e: Editor, sheet: u64, from: sheet_model.Area, by: Step, own: Option<str>) fails { Error } {
+    check_size(from)?
+    let (top, left) = (from.top.to_i64() + by.rows, from.left.to_i64() + by.cols)
+    let (bottom, right) = (from.bottom.to_i64() + by.rows, from.right.to_i64() + by.cols)
+    if top < 0 || left < 0 || bottom >= sheet_model.MAX_ROWS.to_i64() || right >= sheet_model.MAX_COLS.to_i64() {
+        fail error("The cells would run past the edge of the sheet.")
+    }
+    let to = sheet_model.Area.new(top.to_u32(), left.to_u32(), bottom.to_u32(), right.to_u32())
+    for area in e.merges(sheet)? { if splits_block(from, area) { fail error("The merged cells $area are in the way. Unmerge them first.") } }
+    for table in e.tables(sheet)? {
+        if own == .Some(table.part.clone()) || !splits_block(from, table.area) { continue }
+        fail error("Table \"${table.name}\" in ${table.area} is in the way. Move it first.")
+    }
+    for filled in e.formula_areas(sheet)? {
+        if splits_block(from, filled.area) { fail error("One formula fills ${filled.area}, which is in the way. Clear it first.") }
+    }
+    e.check_no_pivot(sheet, from)?
+    let cut = Cut { source: sheet, target: sheet, from, to }
+    e.check_what_if(sheet, cut)?
+    e.relocate(cut)?
+}
+
+/// Whether only a part of an area is in a block.
+fn splits_block(block: sheet_model.Area, area: sheet_model.Area) -> bool { block.touches(area) && !block.covers(area) }
+
+/// Adds a column to a table. The cells to its right make room.
+fn Editor.add_table_column(mut e: Editor, op: NewTableColumn) -> str fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let old = table.area
+    let place = op.at ?? old.cols() + 1
+    if place == 0 || place > old.cols() + 1 { fail error("\"at\" is between 1 and ${old.cols() + 1}.") }
+    if old.right + 1 >= sheet_model.MAX_COLS { fail error("The sheet has no room for another column.") }
+    check_size(old)?
+    let col = old.left + place - 1
+    let new = old
+    new.right = old.right + 1
+    let last = old.right
+    if e.used_area(sheet) is .Some(used) { last = std.num.max(last, used.right) }
+    if col <= last {
+        let block = sheet_model.Area.new(old.top, col, old.bottom, last)
+        if col <= old.right || !e.cells_in(sheet, block).is_empty() { e.push_cells(sheet, block, Step { cols: 1 }, .Some(table.part.clone()))? }
+    }
+    let at = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].set_attr(root, "ref", "$new")
+    let filtered = new
+    filtered.bottom = table.filter_area().bottom
+    let added = refit_table(mut e.file.package.trees[at], old, new, filtered) { c => .Some(if c < col { c } else { c + 1 }) }?
+    // It looks like the column before it.
+    let model = if col > old.left { col - 1 } else { col + 1 }
+    for row in old.top..=old.bottom {
+        let style = e.style_of(sheet, row, model)?
+        if style != 0 { e.set_style(sheet, row, col, style)? }
+    }
+    let text = ""
+    if op.header is .Some(header) { text = header.clone() } else if !added.is_empty() { text = added[0].1.clone() }
+    if table.header_rows > 0 {
+        e.set_cell(sheet, new.top, col, .Value(.Text(text.clone())))?
+        e.sync_tables()?
+    }
+    e.touch_table_users(table.name)
+    "Added column \"$text\" to table \"${table.name}\", which now covers ${e.name_of(sheet, new)}."
+}
+
+/// Deletes a column of a table with its cells. The cells to its right close the gap.
+fn Editor.delete_table_column(mut e: Editor, op: TableColumnName) -> str fails { Error } {
+    let (sheet, table) = e.find_table(op.name)?
+    let old = table.area
+    let place = place_in(table.columns, op.column) ?? fail error("Table \"${op.name}\" has no column \"${op.column}\".")
+    if table.columns.len() == 1 || old.cols() == 1 { fail error("A table needs at least one column. Use delete_table instead.") }
+    if place >= old.cols().to_u64() { fail error("Table \"${op.name}\" has no column \"${op.column}\".") }
+    let col = old.left + place.to_u32()
+    let gone = table.columns[place].clone()
+    let lost = sheet_formulas.LostColumn { sheet: e.file.sheets[sheet].name.clone(), first_row: old.top, last_row: old.bottom, col }
+    e.rewrite_formulas(.NewValues) { own, text =>
+        let (first, second) = ("", "")
+        let is_lost = sheet_formulas.lose_column_into(mut first, text, table.name, gone)
+        let is_narrow = sheet_formulas.narrow_into(mut second, if is_lost { first } else { text }, own == .Some(sheet), lost)
+        if is_narrow { .Some(second) } else if is_lost { .Some(first) } else { .None }
+    }?
+    let last = old.right
+    if e.used_area(sheet) is .Some(used) { last = std.num.max(last, used.right) }
+    if col < last {
+        e.push_cells(sheet, sheet_model.Area.new(old.top, col + 1, old.bottom, last), Step { cols: -1 }, .Some(table.part.clone()))?
+    } else {
+        e.strip_cells(sheet, sheet_model.Area.new(old.top, col, old.bottom, col))?
+    }
+    let new = old
+    new.right = old.right - 1
+    let at = e.change_table_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    e.file.package.trees[at].set_attr(root, "ref", "$new")
+    let filtered = new
+    filtered.bottom = table.filter_area().bottom
+    let _ = refit_table(mut e.file.package.trees[at], old, new, filtered) { c => if c < col { .Some(c) } else if c == col { .None } else { .Some(c - 1) } }?
+    e.touch_table_users(table.name)
+    "Deleted column \"$gone\" of table \"${table.name}\", which now covers ${e.name_of(sheet, new)}."
+}
+
+// Plain cells
+
+/// Turns a table into plain cells. Formulas that named it name the cells instead.
+fn Editor.delete_table(mut e: Editor, name: str) -> str fails { Error } {
+    let (sheet, table) = e.find_table(name)?
+    e.refresh()?
+    // Only the tables say what cells a formula means.
+    let book = sheet_model.Workbook.new(.Xlsx)
+    for own in e.book.sheets {
+        let shell = sheet_model.Sheet.named(own.name)
+        shell.tables = own.tables.clone()
+        book.sheets.push(shell)
+    }
+    let key = sheet_formulas.Key.new(sheet.to_u32(), 0, 0)
+    e.rewrite_formulas(.NewValues) { own, text =>
+        if !sheet_formulas.uses_name(text, table.name) { .None } else {
+            let new = sheet_formulas.plain_table(text, table.name) { columns =>
+                if is_this_row(columns) { .None } else { .Some(place_text(book, own, key, table.name, columns)) }
+            }
+            if new == text { .None } else { .Some(new) }
+        }
+    }?
+    // What is left is about the row of each cell.
+    for i in 0..e.file.sheets.len() { if e.file.sheets[i].has_grid { e.plain_rows(i, book, table.name)? } }
+    e.rewrite_formulas(.NewValues) { _, text =>
+        if !sheet_formulas.uses_name(text, table.name) { .None } else {
+            .Some(sheet_formulas.plain_table(text, table.name) { _ => .Some(LOST) })
+        }
+    }?
+    let owner = e.file.sheets[sheet].part.clone()
+    for link in e.relations(owner)? { if !link.is_external && link.path == table.part { e.unlink_table(sheet, link.id)? } }
+    e.remove_part(table.part)?
+    e.old.slicers = true
+    e.forget()
+    "Table \"${table.name}\" is plain cells now, at ${e.name_of(sheet, table.area)}."
+}
+
+/// Whether a part of a table is about the row that the formula is in.
+fn is_this_row(columns: str) -> bool { columns.starts_with("[@") || std.text.lower(columns).contains("[#this row]") }
+
+/// Replaces what formulas in the cells of a sheet say about their own row of a table.
+fn Editor.plain_rows(mut e: Editor, sheet: u64, book: sheet_model.Workbook, table: str) fails { Error } {
+    let places: Vec<(u32, u32)> = []
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    if rows.formula_count() == 0 { return }
+    for place in rows.iter() {
+        for cell in rows.row(place).cells {
+            // A column of the table is always in brackets.
+            if rows.formula(cell) is .Some(text) { if text.contains("[") { places.push((place.number, cell.column())) } }
+        }
+    }
+    let at = e.own_text(sheet)?
+    for place in places {
+        let .Some(text) = e.cell_text(sheet, place.0, place.1)? else { continue }
+        let .Some(formula) = text.formula else { continue }
+        if formula.attr("t") == .Some("shared") {
+            e.expand_shared(sheet, .Some(formula.attr("si") ?? ""))?
+            text = e.cell_text(sheet, place.0, place.1)? ?? continue
+            formula = text.formula ?? continue
+        }
+        if !sheet_formulas.uses_name(formula.text, table) { continue }
+        let key = sheet_formulas.Key.new(sheet.to_u32(), place.0, place.1)
+        let own = formula.clone()
+        own.text = sheet_formulas.plain_table(formula.text, table) { columns => .Some(place_text(book, .Some(sheet), key, table, columns)) }
+        text.formula = .Some(own.clone())
+        e.file.texts[at].set_cell(place.0, place.1, text) catch { sheet_files.Error { message } => fail error(message) }
+        e.show_formula(sheet, place.0, place.1, own.text)?
+        e.touch(sheet, sheet_model.Area.cell(place.0, place.1))
+    }
+}
+
+/// The cells that a part of a table stands for, as a formula on sheet `own` names them.
+fn place_text(book: sheet_model.Workbook, own: Option<u64>, key: sheet_formulas.Key, table: str, columns: str) -> str {
+    let .Some(place) = sheet_formulas.table_cells(book, key, table, columns) else { return LOST }
+    let area = place.area
+    let text = absolute(area)
+    if is_this_row(columns) {
+        // It counts from the row it is in, so that it can be filled down.
+        text = "$$${sheet_model.col_name(area.left)}${area.top + 1}"
+        if area.left != area.right { text = "$text:$$${sheet_model.col_name(area.right)}${area.top + 1}" }
+    }
+    let sheet = place.sheet.to_u64()
+    if own == .Some(sheet) { text } else { "${sheet_formulas.quote_sheet(book.sheets[sheet].name)}!$text" }
+}

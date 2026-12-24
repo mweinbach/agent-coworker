@@ -1,0 +1,217 @@
+/// How a sheet is printed.
+namespace sheet_edit
+
+const MAX_BREAKS: u64 = 1_000
+const MAX_PRINT_AREAS: u64 = 100
+
+struct NamedPaper { name: str, number: u32 }
+
+/// The papers of the format that have a name here, with their number in the file.
+const NAMED_PAPERS: [NamedPaper; 16] = [
+    NamedPaper { name: "letter", number: 1 }
+    NamedPaper { name: "tabloid", number: 3 }
+    NamedPaper { name: "ledger", number: 4 }
+    NamedPaper { name: "legal", number: 5 }
+    NamedPaper { name: "statement", number: 6 }
+    NamedPaper { name: "executive", number: 7 }
+    NamedPaper { name: "a3", number: 8 }
+    NamedPaper { name: "a4", number: 9 }
+    NamedPaper { name: "a5", number: 11 }
+    NamedPaper { name: "b4", number: 12 }
+    NamedPaper { name: "b5", number: 13 }
+    NamedPaper { name: "folio", number: 14 }
+    NamedPaper { name: "envelope_10", number: 20 }
+    NamedPaper { name: "envelope_dl", number: 27 }
+    NamedPaper { name: "envelope_c5", number: 28 }
+    NamedPaper { name: "envelope_monarch", number: 37 }
+]
+
+fn paper_number(name: str) -> u32 fails { Error } {
+    let names: Vec<str> = []
+    for paper in NAMED_PAPERS {
+        if paper.name == name { return paper.number }
+        names.push(paper.name.clone())
+    }
+    fail error("\"$name\" is not a paper. Use one of: ${std.text.join(names, ", ")}.")
+}
+
+fn Editor.page_setup(mut e: Editor, op: PageChange) -> str fails { Error } {
+    let sheet = e.sheet_for(op.sheet)?
+    let paper: Option<u32> = .None
+    if op.paper is .Some(name) { paper = .Some(paper_number(name)?) }
+    if op.orientation is .Some(turn) { if turn != "portrait" && turn != "landscape" { fail error("\"orientation\" is portrait or landscape.") } }
+    if op.scale is .Some(scale) { if scale < 10 || scale > 400 { fail error("\"scale\" is a percentage between 10 and 400.") } }
+    let at = e.change_frame(sheet)?
+    set_page(mut e.file.texts[at].frame, op, paper)?
+    if op.print_area is .Some(area) {
+        let target: Option<str> = .None
+        if area != "none" { target = .Some(e.print_area(area, sheet)?) }
+        let _ = e.set_name("_xlnm.Print_Area", .Some(sheet), target)
+    }
+    if op.repeat_rows.is_some() || op.repeat_columns.is_some() {
+        let name = e.quoted_name(sheet)
+        let parts: Vec<str> = []
+        if op.repeat_columns is .Some(columns) {
+            if columns != "none" {
+                let area = sheet_model.Area.parse(if columns.contains(":") { columns.clone() } else { "$columns:$columns" })
+                if area is .Some(own) && own.is_all_rows() { parts.push("$name!${absolute(own)}") } else {
+                    fail error("\"repeat_columns\" is written like \"A:B\".")
+                }
+            }
+        }
+        if op.repeat_rows is .Some(rows) {
+            if rows != "none" {
+                let area = sheet_model.Area.parse(if rows.contains(":") { rows.clone() } else { "$rows:$rows" })
+                if area is .Some(own) && own.is_all_cols() { parts.push("$name!${absolute(own)}") } else {
+                    fail error("\"repeat_rows\" is written like \"1:2\".")
+                }
+            }
+        }
+        let _ = e.set_name("_xlnm.Print_Titles", .Some(sheet), if parts.is_empty() { .None } else { .Some(std.text.join(parts, ",")) })
+    }
+    "Changed the page setup of sheet \"${e.sheet_name(sheet)}\"."
+}
+
+/// The areas to print in the form of the file.
+fn Editor.print_area(e: Editor, text: str, sheet: u64) -> str fails { Error } {
+    let own: Option<str> = .Some("${e.sheet_name(sheet)}")
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let is_quoted = false
+    for i in 0..text.len() + 1 {
+        if i < text.len() {
+            if text.byte(i) == '\'' { is_quoted = !is_quoted }
+            if is_quoted || text.byte(i) != ',' { continue }
+        }
+        if parts.len() == MAX_PRINT_AREAS { fail error("A sheet has at most $MAX_PRINT_AREAS areas to print.") }
+        let part = sheet_model.trim(text[from..i])
+        while part.starts_with("=") { part = part[1..] }
+        let (place, area) = e.place(part, own)?
+        parts.push("${e.quoted_name(place)}!${absolute(area)}")
+        from = i + 1
+    }
+    std.text.join(parts, ",")
+}
+
+const PROPERTY_PARTS: [str; 3] = ["tabColor", "outlinePr", "pageSetUpPr"]
+const HEADER_PARTS: [str; 6] = ["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"]
+
+/// Changes what a sheet says about its pages. `paper` is the number of the new one.
+fn set_page(mut x: office_files.Xml, op: PageChange, paper: Option<u32>) fails { Error } {
+    let root = x.root()
+    let fits = op.fit_width.is_some() || op.fit_height.is_some()
+    if fits || op.scale.is_some() {
+        let properties = x.ensure(root, "sheetPr", sheet_files.ORDER)
+        let page = x.ensure(properties, "pageSetUpPr", PROPERTY_PARTS)
+        if fits { x.set_attr(page, "fitToPage", "1") } else { x.remove_attr(page, "fitToPage") }
+    }
+    if fits || op.scale.is_some() || paper.is_some() || op.orientation.is_some() {
+        let page = x.ensure(root, "pageSetup", sheet_files.ORDER)
+        // The settings of a printer driver would win over these.
+        for own in x.attrs(page) { if own.name.contains(":") && !own.name.starts_with("xmlns") { x.remove_attr(page, own.name) } }
+        if paper is .Some(number) { x.set_attr(page, "paperSize", "$number") }
+        if op.orientation is .Some(turn) { x.set_attr(page, "orientation", turn) }
+        if op.scale is .Some(scale) { x.set_attr(page, "scale", "$scale") }
+        if fits {
+            x.set_attr(page, "fitToWidth", "${op.fit_width ?? 1}")
+            x.set_attr(page, "fitToHeight", "${op.fit_height ?? 0}")
+        }
+    }
+    set_print_option(mut x, "gridLines", op.gridlines)
+    set_print_option(mut x, "horizontalCentered", op.center)
+    set_header(mut x, "oddHeader", op.header)
+    set_header(mut x, "oddFooter", op.footer)
+    if op.margins is .Some(margins) { set_margins(mut x, margins)? }
+    set_print_option(mut x, "verticalCentered", op.center_vertically)
+    set_print_option(mut x, "headings", op.headings)
+    if op.black_and_white.is_some() || op.draft.is_some() || op.across_first.is_some() || op.first_page.is_some() {
+        let page = x.ensure(root, "pageSetup", sheet_files.ORDER)
+        set_flag(mut x, page, "blackAndWhite", op.black_and_white, .Off)
+        set_flag(mut x, page, "draft", op.draft, .Off)
+        if op.across_first is .Some(is_across) {
+            if is_across { x.set_attr(page, "pageOrder", "overThenDown") } else { x.remove_attr(page, "pageOrder") }
+        }
+        if op.first_page is .Some(first) {
+            if first is .Some(number) {
+                x.set_attr(page, "firstPageNumber", "$number")
+                x.set_attr(page, "useFirstPageNumber", "1")
+            } else {
+                x.remove_attr(page, "firstPageNumber")
+                x.remove_attr(page, "useFirstPageNumber")
+            }
+        }
+    }
+    if op.no_fit { if x.path(root, ["sheetPr", "pageSetUpPr"]) is .Some(page) { x.remove_attr(page, "fitToPage") } }
+    if op.row_breaks is .Some(rows) {
+        // The number of the row above, counted from 1, is that of the new page counted from 0.
+        let at: Vec<u32> = []
+        for row in rows {
+            if row.saturating_sub(1) >= sheet_model.MAX_ROWS { fail error("There are not that many rows.") }
+            at.push(row.saturating_sub(1))
+        }
+        set_breaks(mut x, "rowBreaks", move at, sheet_model.MAX_COLS)?
+    }
+    if op.column_breaks is .Some(columns) {
+        let at: Vec<u32> = []
+        for i in 0..std.num.min(columns.len(), MAX_BREAKS + 1) {
+            let area = sheet_model.Area.parse("${columns[i]}1") ?? fail error("\"${columns[i]}\" is not a column. Write it in letters, such as \"D\".")
+            at.push(area.left)
+        }
+        set_breaks(mut x, "colBreaks", move at, sheet_model.MAX_ROWS)?
+    }
+}
+
+fn set_print_option(mut x: office_files.Xml, name: str, value: Option<bool>) {
+    let .Some(is_on) = value else { return }
+    let options = x.ensure(x.root(), "printOptions", sheet_files.ORDER)
+    x.set_attr(options, name, if is_on { "1" } else { "0" })
+}
+
+/// Sets what stands at the top or bottom of pages. Text without codes stands in the middle.
+fn set_header(mut x: office_files.Xml, name: str, text: Option<str>) {
+    let .Some(own) = text else { return }
+    let list = x.ensure(x.root(), "headerFooter", sheet_files.ORDER)
+    x.remove_all(list, [name.clone()])
+    if own.is_empty() { return }
+    let node = x.element_like(list, name)
+    x.set_text(node, if own.contains("&") { own.clone() } else { "&C$own" })
+    x.insert_ordered(list, node, HEADER_PARTS)
+}
+
+fn set_margins(mut x: office_files.Xml, margins: PageMargins) fails { Error } {
+    let own = x.ensure(x.root(), "pageMargins", sheet_files.ORDER)
+    for (name, value, usual) in [
+        ("left", margins.left, "0.7"), ("right", margins.right, "0.7"), ("top", margins.top, "0.75"), ("bottom", margins.bottom, "0.75")
+        ("header", margins.header, "0.3"), ("footer", margins.footer, "0.3")
+    ] {
+        if value is .Some(inches) {
+            if !(inches >= 0.0 && inches <= 20.0) { fail error("Margins are between 0 and 20 inches.") }
+            x.set_attr(own, name, sheet_parts.format_number(inches))
+        } else if !x.has_attr(own, name) {
+            // The file needs all of them.
+            x.set_attr(own, name, usual)
+        }
+    }
+}
+
+/// Writes a list of page breaks, or none for an empty one. `end` is how many cells a break is long.
+fn set_breaks(mut x: office_files.Xml, name: str, move all: Vec<u32>, end: u32) fails { Error } {
+    let root = x.root()
+    x.remove_all(root, [name.clone()])
+    all.sort()
+    let at: Vec<u32> = []
+    for place in all { if place > 0 && (at.is_empty() || at[at.len() - 1] != place) { at.push(place) } }
+    if at.len() > MAX_BREAKS { fail error("A sheet has at most $MAX_BREAKS page breaks.") }
+    if at.is_empty() { return }
+    let list = x.element_like(root, name)
+    x.set_attr(list, "count", "${at.len()}")
+    x.set_attr(list, "manualBreakCount", "${at.len()}")
+    for id in at {
+        let item = x.element_like(list, "brk")
+        x.set_attr(item, "id", "$id")
+        x.set_attr(item, "max", "${end - 1}")
+        x.set_attr(item, "man", "1")
+        x.append(list, item)
+    }
+    x.insert_ordered(root, list, sheet_files.ORDER)
+}

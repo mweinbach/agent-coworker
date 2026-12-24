@@ -1,0 +1,161 @@
+/// Protecting sheets and the list of sheets, with or without a password.
+///
+/// The app itself doesn't keep to it, so other operations still work. Excel and macros do.
+namespace sheet_edit
+
+const WRONG_PASSWORD: str = "The password is not right. Capital letters count."
+const MAX_OPEN_RANGES: u64 = 1_000
+const MAX_RANGE_NAME: u64 = 255
+/// How often a new password is hashed.
+const NEW_SPINS: u64 = 100_000
+/// How often all passwords of one call may be hashed, which takes some seconds.
+const MAX_SPINS: u64 = 20_000_000
+
+/// Counts the work for a password.
+fn Editor.spend(mut e: Editor, spins: u64) fails { Error } {
+    e.spins += spins
+    if e.spins > MAX_SPINS { fail error("There are too many passwords for one call.") }
+}
+
+/// The form of a new password that the file keeps, or none for one that is left out or empty.
+fn Editor.new_password(mut e: Editor, text: Option<str>) -> Option<sheet_model.Password> fails { Error } {
+    let own = text ?? ""
+    if own.is_empty() { return .None }
+    e.spend(NEW_SPINS)?
+    // A salt has to be another one each time, but it is no secret.
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("${e.moment.seed} ${e.moment.now} ${e.spins} ${e.history.next_id}"))
+    let salt = h.finish()
+    .Some(sheet_parts.new_password(own, salt[..sheet_parts.SALT_SIZE]) catch { sheet_parts.Error { message } => fail error(message) })
+}
+
+/// Checks the password of something that is protected.
+fn Editor.check_password(
+    mut e: Editor, own: Option<sheet_model.Password>, given: Option<str>, what: str,
+) fails { Error } {
+    let .Some(password) = own else { return }
+    let .Some(text) = given else { fail error("$what is protected with a password. Give it as \"password\".") }
+    if password is .Salted { spins, .. } { e.spend(std.num.min(spins.to_u64(), MAX_SPINS / 4))? }
+    let fits = sheet_parts.fits_password(password, text) catch { sheet_parts.Error { message } => fail error(message) }
+    if !fits { fail error(WRONG_PASSWORD) }
+}
+
+/// Puts an element into a sheet, in place of all others with its name.
+fn Editor.put_in_frame(mut e: Editor, at: u64, name: str, text: str) fails { Error } {
+    let root = e.file.texts[at].frame.root()
+    let node = fragment_like(mut e.file.texts[at].frame, root, text) catch { office_files.Error { message } => fail error(message) }
+    e.file.texts[at].frame.remove_all(root, [name.clone()])
+    e.file.texts[at].frame.insert_ordered(root, node, sheet_files.ORDER)
+}
+
+fn Editor.protection_of(mut e: Editor, sheet: u64) -> Option<sheet_model.Protection> fails { Error } {
+    let at = e.text(sheet)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    sheet_parts.read_protection(x, x.root())
+}
+
+fn Editor.protect_sheet(mut e: Editor, op: SheetLock) -> str fails { Error } {
+    let sheet = e.sheet_for(op.sheet)?
+    let name = "${e.sheet_name(sheet)}"
+    if e.protection_of(sheet)? is .Some(old) {
+        if old.password.is_some() { fail error("Sheet \"$name\" is already protected with a password. Use unprotect_sheet first.") }
+    }
+    let new = sheet_model.Protection {}
+    for i in 0..sheet_model.PROTECTION_PARTS.len() {
+        // What Excel allows when nothing else is said.
+        new.allowed[i] = op.allow.is_none() && is_one_of(sheet_model.PROTECTION_PARTS[i].name, ["select_locked", "select_unlocked"])
+    }
+    if op.allow is .Some(allow) {
+        for part in allow {
+            let known: Option<u64> = .None
+            for i in 0..sheet_model.PROTECTION_PARTS.len() { if sheet_model.PROTECTION_PARTS[i].name == part { known = .Some(i) } }
+            let .Some(place) = known else {
+                let names: Vec<str> = []
+                for own in sheet_model.PROTECTION_PARTS { names.push(own.name.clone()) }
+                fail error("\"$part\" cannot be allowed. Use some of: ${std.text.join(names, ", ")}.")
+            }
+            new.allowed[place] = true
+        }
+    }
+    new.password = e.new_password(op.password)?
+    let at = e.change_frame(sheet)?
+    e.put_in_frame(at, "sheetProtection", sheet_parts.write_protection(new, ""))?
+    "Protected sheet \"$name\"."
+}
+
+fn Editor.unprotect_sheet(mut e: Editor, op: SheetUnlock) -> str fails { Error } {
+    let sheet = e.sheet_for(op.sheet)?
+    let name = "${e.sheet_name(sheet)}"
+    let own: Option<sheet_model.Password> = .None
+    if e.protection_of(sheet)? is .Some(old) { own = old.password.clone() }
+    e.check_password(own, op.password, "Sheet \"$name\"")?
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    e.file.texts[at].frame.remove_all(root, ["sheetProtection"])
+    "Sheet \"$name\" is not protected any more."
+}
+
+fn Editor.workbook_lock(e: Editor) -> sheet_model.WorkbookLock {
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    sheet_parts.read_lock(x, x.root())
+}
+
+fn Editor.protect_workbook(mut e: Editor, password: Option<str>) -> str fails { Error } {
+    if e.workbook_lock().structure { fail error("The workbook is already protected. Use unprotect_workbook first.") }
+    let lock = sheet_model.WorkbookLock { structure: true, password: e.new_password(password)? }
+    let at = e.file.workbook
+    let root = e.file.package.trees[at].root()
+    let node = e.file.package.trees[at].ensure(root, "workbookProtection", sheet_files.WORKBOOK_ORDER)
+    sheet_parts.write_lock(mut e.file.package.trees[at], node, lock)
+    e.old.frame = true
+    "Protected the list of sheets."
+}
+
+fn Editor.unprotect_workbook(mut e: Editor, password: Option<str>) -> str fails { Error } {
+    e.check_password(e.workbook_lock().password, password, "The workbook")?
+    let at = e.file.workbook
+    if e.file.package.trees[at].child(e.file.package.trees[at].root(), "workbookProtection") is .Some(node) {
+        sheet_parts.write_lock(mut e.file.package.trees[at], node, sheet_model.WorkbookLock {})
+        if e.file.package.trees[at].attrs(node).is_empty() { e.file.package.trees[at].detach(node) }
+        e.old.frame = true
+    }
+    "The list of sheets is not protected any more."
+}
+
+/// Names cells that can be changed while the sheet is protected, or takes the name away.
+fn Editor.allow_edits(mut e: Editor, op: OpenCells) -> str fails { Error } {
+    if sheet_model.trim(op.name).is_empty() || std.text.char_count(op.name) > MAX_RANGE_NAME {
+        fail error("\"name\" has between 1 and $MAX_RANGE_NAME characters.")
+    }
+    let sheet: u64 = 0
+    let area: Option<sheet_model.Area> = .None
+    if op.range is .Some(range) {
+        let (own, place) = e.place(range, op.sheet)?
+        sheet = own
+        area = .Some(place)
+    } else {
+        sheet = e.sheet_for(op.sheet)?
+    }
+    let password = e.new_password(op.password)?
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    let count: u64 = 0
+    if e.file.texts[at].frame.child(root, "protectedRanges") is .Some(list) {
+        let wanted = std.text.lower(op.name)
+        let gone: Vec<office_files.NodeId> = []
+        for item in e.file.texts[at].frame.elements(list) {
+            if std.text.lower(e.file.texts[at].frame.attr(item, "name") ?? "") == wanted { gone.push(item) } else { count += 1 }
+        }
+        if area.is_none() && gone.is_empty() { fail error("There is no range \"${op.name}\" that can be edited.") }
+        for item in gone { e.file.texts[at].frame.detach(item) }
+        if area.is_none() && count == 0 { e.file.texts[at].frame.detach(list) }
+    }
+    let .Some(place) = area else { return "Removed the range \"${op.name}\"." }
+    if count >= MAX_OPEN_RANGES { fail error("The sheet has too many such ranges.") }
+    let list = e.file.texts[at].frame.ensure(root, "protectedRanges", sheet_files.ORDER)
+    let item = fragment_like(mut e.file.texts[at].frame, list, sheet_parts.write_edit_range(op.name, place, password, "")) catch {
+        office_files.Error { message } => fail error(message)
+    }
+    e.file.texts[at].frame.append(list, item)
+    "${e.name_of(sheet, place)} can be changed while the sheet is protected."
+}

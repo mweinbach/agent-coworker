@@ -1,0 +1,304 @@
+/// Finds sheets, ranges, and what lies on them.
+namespace sheet_edit
+
+const MAX_NAMED_SHEETS: u64 = 30
+
+fn unknown_sheet(name: str, sheets: [sheet_files.SheetFile]) -> Error {
+    let names = ""
+    for i in 0..std.num.min(sheets.len, MAX_NAMED_SHEETS) {
+        if i > 0 { names.push(", ") }
+        names.push("\"${sheets[i].name}\"")
+    }
+    error("There is no sheet \"$name\". The sheets are $names.")
+}
+
+fn Editor.sheet_name(e: Editor, sheet: u64) -> view str { e.file.sheets[sheet].name }
+
+fn Editor.name_of(e: Editor, sheet: u64, area: sheet_model.Area) -> str { sheet_parts.full_name(e.file.sheets[sheet].name, area) }
+
+fn Editor.quoted_name(e: Editor, sheet: u64) -> str { sheet_formulas.quote_sheet(e.file.sheets[sheet].name) }
+
+fn Editor.find_sheet(e: Editor, name: str) -> u64 fails { Error } {
+    for i in 0..e.file.sheets.len() { if e.file.sheets[i].name == name { return i } }
+    let wanted = std.text.lower(name)
+    for i in 0..e.file.sheets.len() { if std.text.lower(e.file.sheets[i].name) == wanted { return i } }
+    fail unknown_sheet(name, e.file.sheets)
+}
+
+/// The sheet that an operation means when it does not have to name a range.
+fn Editor.sheet_for(e: Editor, name: Option<str>) -> u64 fails { Error } {
+    if name is .Some(own) { return e.find_sheet(own)? }
+    if e.file.sheets.len() == 1 { return 0 }
+    fail error("Say which sheet with \"sheet\".")
+}
+
+/// Reads `Budget!A1:C9`, or `A1:C9` with the sheet given apart.
+fn Editor.place(e: Editor, range: str, sheet: Option<str>) -> (u64, sheet_model.Area) fails { Error } {
+    let parts = sheet_parts.split_range(range) catch { sheet_parts.Error { message } => fail error(message) }
+    let own: u64 = 0
+    if parts.sheet is .Some(name) {
+        own = e.find_sheet(name)?
+    } else if sheet.is_none() && e.file.sheets.len() > 1 {
+        fail error("Say which sheet \"$range\" is on, as in \"${e.name_of(0, sheet_model.Area.cell(0, 0))}\".")
+    } else {
+        own = e.sheet_for(sheet)?
+    }
+    let area = sheet_model.Area.parse(parts.cells) ?? fail error("\"${parts.cells}\" is not a range. Write it like \"A1:C9\".")
+    (own, area)
+}
+
+fn Editor.place_of(e: Editor, cells: CellRange) -> (u64, sheet_model.Area) fails { Error } { e.place(cells.range, cells.sheet)? }
+
+/// Refuses an area with more cells than one operation may touch.
+fn check_size(area: sheet_model.Area) fails { Error } {
+    if area.cells() > MAX_AREA { fail error("$area has too many cells for one operation. Give the exact range.") }
+}
+
+/// The place of a sheet's part in the file, to look at it.
+fn Editor.text(mut e: Editor, sheet: u64) -> u64 fails { Error } {
+    if !e.file.sheets[sheet].has_grid { fail error("Sheet \"${e.file.sheets[sheet].name}\" is a chart, not a grid of cells.") }
+    if e.file.sheets[sheet].text is .Some(at) { if e.file.texts[at].is_loaded() { return at } }
+    e.file.open_text(sheet) catch { sheet_files.Error { message } => fail error(message) }
+}
+
+/// The same to change something. Refuses a part that is two sheets at once.
+fn Editor.own_text(mut e: Editor, sheet: u64) -> u64 fails { Error } {
+    let at = e.text(sheet)?
+    e.shared = .None
+    if e.states[sheet].is_alone { return at }
+    for i in 0..e.file.sheets.len() {
+        if i != sheet && e.file.sheets[i].part == e.file.sheets[sheet].part {
+            fail error("Two sheets of the workbook share one part, so it cannot be changed here.")
+        }
+    }
+    e.states[sheet].is_alone = true
+    at
+}
+
+/// The same for a change in the frame around the rows, which has to be read again.
+fn Editor.change_frame(mut e: Editor, sheet: u64) -> u64 fails { Error } {
+    let at = e.own_text(sheet)?
+    e.states[sheet].is_old = true
+    at
+}
+
+/// The place of a part's tree, to look at it.
+fn Editor.tree(mut e: Editor, part: str) -> u64 fails { Error } {
+    if !e.file.package.has(part) { fail error("The file is missing its part $part.") }
+    e.file.package.open_xml(part) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// The same for a change in a part that belongs to a sheet, which has to be read again.
+fn Editor.change_part(mut e: Editor, sheet: u64, part: str) -> u64 fails { Error } {
+    let at = e.tree(part)?
+    e.states[sheet].is_old = true
+    at
+}
+
+/// The relations of a part.
+fn Editor.relations(e: Editor, owner: str) -> Vec<office_files.Relation> fails { Error } {
+    e.file.package.relations(owner) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Notes that cells have another value or formula, or that something looks at them in another way.
+fn Editor.touch(mut e: Editor, sheet: u64, area: sheet_model.Area) {
+    let own = sheet.to_u32()
+    let n = e.touched.len()
+    // Neighbors in a column or row are one area, so long lists stay short.
+    if n > 0 && e.touched[n - 1].sheet == own {
+        let last = e.touched[n - 1].area
+        let is_below = last.left == area.left && last.right == area.right && area.top == last.bottom + 1
+        let is_beside = last.top == area.top && last.bottom == area.bottom && area.left == last.right + 1
+        if is_below || is_beside || last.covers(area) {
+            e.touched[n - 1].area = last.union(area)
+            e.synced = std.num.min(e.synced, n - 1)
+            return
+        }
+    }
+    // Several columns that change row by row become one area too.
+    if n > 1 && e.touched[n - 1].sheet == e.touched[n - 2].sheet {
+        let (first, next) = (e.touched[n - 2].area, e.touched[n - 1].area)
+        if first.left == next.left && first.right == next.right && first.bottom + 1 == next.top {
+            e.touched[n - 2].area = first.union(next)
+            let _ = e.touched.try_pop()
+            e.synced = std.num.min(e.synced, n - 2)
+        }
+    }
+    e.touched.push(sheet_formulas.Place { sheet: own, area })
+}
+
+// What lies on a sheet. It is found once, and again after it changed.
+
+/// Finds the merged cells of a sheet, for [[Editor.merge_at]].
+fn Editor.know_merges(mut e: Editor, sheet: u64) fails { Error } {
+    if e.states[sheet].merges.is_some() { return }
+    if !e.states[sheet].is_old {
+        e.states[sheet].merges = .Some(AreaIndex.new(e.book.sheets[sheet].merges))
+        return
+    }
+    let areas: Vec<sheet_model.Area> = []
+    let at = e.text(sheet)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    if x.child(x.root(), "mergeCells") is .Some(list) {
+        for item in x.elements(list) {
+            if sheet_model.Area.parse(x.attr(item, "ref") ?? "") is .Some(area) { areas.push(area) }
+        }
+    }
+    e.states[sheet].merges = .Some(AreaIndex.new(areas))
+}
+
+fn Editor.merges(mut e: Editor, sheet: u64) -> Vec<sheet_model.Area> fails { Error } {
+    let _ = e.text(sheet)?
+    e.know_merges(sheet)?
+    match e.states[sheet].merges { .Some(known) => known.list(), .None => [] }
+}
+
+/// Whether an area has merged cells.
+fn Editor.has_merges(mut e: Editor, sheet: u64, area: sheet_model.Area) -> bool fails { Error } {
+    let _ = e.text(sheet)?
+    e.know_merges(sheet)?
+    match e.states[sheet].merges { .Some(known) => known.touches(area), .None => false }
+}
+
+fn Editor.merge_at(mut e: Editor, sheet: u64, row: u32, col: u32) -> Option<sheet_model.Area> fails { Error } {
+    e.know_merges(sheet)?
+    match e.states[sheet].merges { .Some(known) => known.at(row, col), .None => .None }
+}
+
+/// Finds the tables of a sheet, for [[SheetState.tables]].
+fn Editor.know_tables(mut e: Editor, sheet: u64) fails { Error } {
+    if e.states[sheet].tables.is_some() { return }
+    let tables: Vec<TableFile> = []
+    for link in e.relations(e.file.sheets[sheet].part)? {
+        if link.is_external || !link.is("table") || !e.file.package.has(link.path) { continue }
+        let at = e.tree(link.path)?
+        let x: view office_files.Xml = e.file.package.trees[at]
+        let root = x.root()
+        let area = sheet_model.Area.parse(x.attr(root, "ref") ?? "") ?? continue
+        let name = x.attr(root, "displayName") ?? x.attr(root, "name") ?? continue
+        let columns: Vec<str> = []
+        if x.child(root, "tableColumns") is .Some(list) {
+            for item in x.elements(list) { columns.push(sheet_parts.unescape_text(x.attr(item, "name") ?? "")) }
+        }
+        tables.push(TableFile {
+            part: link.path.clone(), name, area, columns
+            header_rows: std.num.min(x.whole(root, "headerRowCount") ?? 1, 1).to_u32()
+            totals_rows: std.num.min(x.whole(root, "totalsRowCount") ?? 0, 1).to_u32()
+        })
+    }
+    e.states[sheet].tables = .Some(tables)
+}
+
+fn Editor.tables(mut e: Editor, sheet: u64) -> Vec<TableFile> fails { Error } {
+    e.know_tables(sheet)?
+    match e.states[sheet].tables { .Some(known) => known.clone(), .None => [] }
+}
+
+/// Whether an area has cells of a table.
+fn Editor.has_table(mut e: Editor, sheet: u64, area: sheet_model.Area) -> bool fails { Error } {
+    e.know_tables(sheet)?
+    if e.states[sheet].tables is .Some(known) { for table in known { if table.area.touches(area) { return true } } }
+    false
+}
+
+/// Finds the pivot tables of a sheet, for [[SheetState.pivots]].
+fn Editor.know_pivots(mut e: Editor, sheet: u64) fails { Error } {
+    if e.states[sheet].pivots.is_some() { return }
+    let pivots: Vec<PivotPart> = []
+    for link in e.relations(e.file.sheets[sheet].part)? {
+        if link.is_external || !link.is("pivotTable") { continue }
+        let at = e.tree(link.path)?
+        let x: view office_files.Xml = e.file.package.trees[at]
+        if sheet_pivots.read_frame(x) is .Some(frame) {
+            pivots.push(PivotPart { part: link.path.clone(), name: x.attr(x.root(), "name") ?? "", frame })
+        }
+    }
+    e.states[sheet].pivots = .Some(pivots)
+}
+
+fn Editor.pivots(mut e: Editor, sheet: u64) -> Vec<PivotPart> fails { Error } {
+    e.know_pivots(sheet)?
+    match e.states[sheet].pivots { .Some(known) => known.clone(), .None => [] }
+}
+
+/// Refuses to change cells that a pivot table fills.
+fn Editor.check_no_pivot(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    e.know_pivots(sheet)?
+    let found: Option<str> = .None
+    if e.states[sheet].pivots is .Some(known) {
+        for pivot in known {
+            if !pivot.frame.touches(area) { continue }
+            found = .Some(pivot.name.clone())
+            break
+        }
+    }
+    let .Some(name) = found else { return }
+    let what = if area.is_cell() { "${e.name_of(sheet, area)} is" } else { "${e.name_of(sheet, area)} has cells that are" }
+    fail error("$what part of the pivot table \"$name\", which fills its cells itself. Change its fields or its data instead.")
+}
+
+/// Finds the arrays and shared formulas of a sheet, for [[SheetState.marks]].
+fn Editor.know_marks(mut e: Editor, sheet: u64) fails { Error } {
+    if e.states[sheet].marks.is_some() { return }
+    let at = e.text(sheet)?
+    let formulas = e.file.texts[at].formulas(.Marked) catch { sheet_files.Error { message } => fail error(message) }
+    e.states[sheet].marks = .Some(Marks.read(formulas))
+}
+
+/// Areas filled by one formula: arrays and what-if tables.
+fn Editor.formula_areas(mut e: Editor, sheet: u64) -> Vec<FilledArea> fails { Error } {
+    e.know_marks(sheet)?
+    match e.states[sheet].marks { .Some(known) => known.all(), .None => [] }
+}
+
+/// Whether an area has cells that one formula fills.
+fn Editor.has_arrays(mut e: Editor, sheet: u64, area: sheet_model.Area) -> bool fails { Error } {
+    e.know_marks(sheet)?
+    match e.states[sheet].marks { .Some(known) => known.touches(area), .None => false }
+}
+
+/// Notes that a formula fills an area now.
+fn Editor.mark_area(mut e: Editor, sheet: u64, own: FilledArea) fails { Error } {
+    e.know_marks(sheet)?
+    e.change.has_marks = true
+    let marks = std.mem.replace(mut e.states[sheet].marks, .None) ?? Marks.new()
+    marks.remove(own.row, own.col)
+    marks.add(own)
+    e.states[sheet].marks = .Some(marks)
+}
+
+/// Finds the styles of the columns of a sheet, for [[Editor.outer_style]].
+fn Editor.know_columns(mut e: Editor, sheet: u64) fails { Error } {
+    if e.states[sheet].columns.is_some() { return }
+    let at = e.text(sheet)?
+    let styles: Vec<u32> = []
+    let is_set: Vec<bool> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    if x.child(x.root(), "cols") is .Some(list) {
+        for item in x.elements(list) {
+            let (first, last) = (x.whole(item, "min") ?? 0, std.num.min(x.whole(item, "max") ?? 0, sheet_model.MAX_COLS.to_u64()))
+            if first == 0 || last < first { continue }
+            while styles.len() < last {
+                styles.push(0)
+                is_set.push(false)
+            }
+            // The first entry of a column counts.
+            for col in first - 1..last {
+                if is_set[col] { continue }
+                is_set[col] = true
+                styles[col] = low_u32(x.whole(item, "style") ?? 0)
+            }
+        }
+    }
+    e.states[sheet].columns = .Some(styles)
+}
+
+/// Forgets everything that was found about the sheets, after they changed as a whole.
+fn Editor.forget(mut e: Editor) {
+    e.change.has_marks = true
+    e.charts = .None
+    for state in mut e.states {
+        state.marks = .None
+        state.forget_around()
+    }
+}

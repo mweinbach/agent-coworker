@@ -1,0 +1,495 @@
+/// Long random sessions: after every call the model is what a new reading of the saved file gives, and all values are right.
+namespace sheet_edit
+
+@derive(Copy)
+struct Random { state: u64 }
+
+@overflow(wrap)
+fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state ^ (r.state << 13)
+    r.state = r.state ^ (r.state >> 7)
+    r.state = r.state ^ (r.state << 17)
+    r.state
+}
+
+fn Random.below(mut r: Random, count: u64) -> u64 { r.next() % count }
+
+fn Random.one_in(mut r: Random, count: u64) -> bool { r.next() % count == 0 }
+
+fn Random.pick(mut r: Random, all: [str]) -> str { all[r.below(all.len)].clone() }
+
+const VALUES: [str; 24] = [
+    "1", "2.5", "-3", "0", "1000000", "true", "false", "null", "\"\"", "\"text\"", "\"Name\"", "\"a & <b>\"", "\"_x0041_\"", "\"'7\"", "\"2026-01-31\"",
+    "\" spaces \"", "\"line\\nbreak\"", "\"25%\"", "\"=1/0\"", "\"é漢\"", "0.1", "1e300", "\"North\"", "\"=NA()\"",
+]
+
+const FORMULAS: [str; 26] = [
+    "A1+B2", "SUM(A1:C5)", "SUM(A:A)", "SUM($$B$$2:$$B$$9)*2", "IF(A1>2,\\\"yes\\\",\\\"no\\\")", "A1&\\\"-\\\"&B1", "COUNTIF(A1:D9,\\\">1\\\")", "VLOOKUP(2,A1:C9,2,FALSE)",
+    "AVERAGE(1:3)", "Page2!A1+Page1!B2", "SUM(Page2!A1:B3)", "SEQUENCE(3,2)", "A1:A3*2", "TRANSPOSE(A1:B2)", "ROW()", "C3", "MAX(B:C)", "SUM(D4:D4)",
+    "IFERROR(A1/B1,0)", "INDEX(A1:D9,2,3)", "E5#", "SORT(A1:A5)", "LEN(B2)", "ROUND(A3/3,2)", "Rate*2", "SUM(Total)+COUNT(MyList)",
+]
+
+@derive(Copy, Eq)
+enum WholeLines { With, Without }
+
+/// Some cells. Whole columns and rows are left out where an operation fills them cell by cell.
+fn random_cells(mut r: Random, whole: WholeLines) -> str {
+    let (top, left) = (r.below(12).to_u32(), r.below(7).to_u32())
+    match if whole == .Without { 2 + r.below(10) } else { r.below(12) } {
+        0 => "${sheet_model.col_name(left)}:${sheet_model.col_name(left + r.below(2).to_u32())}"
+        1 => "${top + 1}:${top + 1 + r.below(2).to_u32()}"
+        2 | 3 | 4 | 5 => "${sheet_model.Area.cell(top, left)}"
+        _ => "${sheet_model.Area.new(top, left, top + r.below(4).to_u32(), left + r.below(3).to_u32())}"
+    }
+}
+
+fn Editor.random_range(e: Editor, mut r: Random, whole: WholeLines) -> str {
+    let name = sheet_formulas.quote_sheet(e.random_sheet(mut r))
+    "$name!${random_cells(mut r, whole)}"
+}
+
+fn random_value(mut r: Random) -> str { if r.one_in(3) { "\"=${r.pick(FORMULAS)}\"" } else { r.pick(VALUES) } }
+
+const LOOKS_TO_TRY: [str; 16] = [
+    "\"bold\":true", "\"italic\":true,\"color\":\"#FF0000\"", "\"fill\":\"#00FF00\"", "\"number_format\":\"0.00\"", "\"number_format\":\"yyyy-mm-dd\"",
+    "\"align\":\"center\",\"wrap\":true", "\"borders\":{\"all\":\"thin\"}", "\"borders\":{\"bottom\":\"double #0000FF\"}", "\"size\":14,\"font\":\"Arial\"",
+    "\"bold\":false", "\"fill\":null", "\"indent\":2", "\"rotation\":45", "\"underline\":true,\"strike\":true", "\"valign\":\"top\"", "\"number_format\":\"0%\"",
+]
+
+/// One operation as a text. Many of them are refused, which has to change nothing.
+fn Editor.random_op(e: Editor, mut r: Random) -> str {
+    let range = e.random_range(mut r, .With)
+    match r.below(35) {
+        0 | 1 | 2 => {
+            let range = e.random_range(mut r, .Without)
+            if r.one_in(3) {
+                let rows: Vec<str> = []
+                for _ in 0..1 + r.below(4) { rows.push("[${random_value(mut r)},${random_value(mut r)}]") }
+                return "{\"op\":\"set\",\"range\":\"$range\",\"values\":[${std.text.join(rows, ",")}]}"
+            }
+            let more = r.pick(["", "", "", ",\"as_typed\":true", ",\"array\":true"])
+            "{\"op\":\"set\",\"range\":\"$range\",\"value\":${random_value(mut r)}$more}"
+        }
+        3 => "{\"op\":\"clear\",\"range\":\"$range\",\"what\":\"${r.pick(["all", "contents", "values", "formats", "validation"])}\"}"
+        4 | 5 => {
+            let what = r.pick(["all", "contents", "values", "formats", "validation"])
+            "{\"op\":\"copy\",\"from\":\"$range\",\"to\":\"${e.random_range(mut r, .Without)}\",\"what\":\"$what\"}"
+        }
+        // Without the name of its function, "=SUM(A:A)" fills cells as far as its sheet goes and makes that longer.
+        6 => if r.below(5) == 0 {
+            "{\"op\":\"replace\",\"find\":\"SUM\",\"replace\":\"${r.pick(["2", "b", "B2", "MIN", "MAX"])}\"}"
+        } else {
+            "{\"op\":\"replace\",\"find\":\"${r.pick(["1", "a", "A1", "text"])}\",\"replace\":\"${r.pick(["2", "b", "B2", "", "MAX"])}\"}"
+        }
+        7 => e.random_sheet_op(mut r)
+        8 => {
+            let op = r.pick(["merge", "merge", "unmerge"])
+            let range = e.random_range(mut r, .Without)
+            "{\"op\":\"$op\",\"range\":\"$range\"${if op == "merge" { r.pick(["", ",\"across\":true"]) } else { "" }}}"
+        }
+        9 => e.random_size_op(mut r)
+        10 | 11 | 12 => e.random_line_op(mut r)
+        13 => e.random_sort(mut r)
+        14 => e.random_name_op(mut r)
+        15 | 16 => e.random_move(mut r)
+        17 | 18 => e.random_note(mut r)
+        19 | 20 | 21 | 22 | 23 => e.random_table_op(mut r)
+        24 | 25 => e.random_filter(mut r)
+        26 | 27 => e.random_rule(mut r)
+        28 | 29 | 30 => e.random_outline(mut r)
+        31 => e.random_letters(mut r)
+        32 => e.random_setting(mut r)
+        _ => "{\"op\":\"format\",\"range\":\"$range\",${r.pick(LOOKS_TO_TRY)}}"
+    }
+}
+
+/// The name of a sheet, ready to stand in quotation marks.
+fn Editor.random_sheet(e: Editor, mut r: Random) -> str {
+    let i = r.below(e.file.sheets.len())
+    // Now and then it is one without cells.
+    if !e.file.sheets[i].has_grid && !r.one_in(4) { i = 0 }
+    e.file.sheets[i].name.clone()
+}
+
+fn Editor.random_sheet_op(e: Editor, mut r: Random) -> str {
+    let sheet = e.random_sheet(mut r)
+    let place = 1 + r.below(4)
+    match r.below(9) {
+        7 | 8 => "{\"op\":\"copy_sheet\",\"sheet\":\"$sheet\"${r.pick(["", "", ",\"position\":1", ",\"name\":\"Copied\""])}}"
+        0 => "{\"op\":\"add_sheet\",\"name\":\"${r.pick(["New", "Page3", "It's", "A b"])}\"${r.pick(["", ",\"position\":1", ",\"position\":2"])}}"
+        1 => "{\"op\":\"rename_sheet\",\"sheet\":\"$sheet\",\"name\":\"${r.pick(["Page1", "Page2", "Other", "Q1 26", "A1"])}\"}"
+        2 => "{\"op\":\"delete_sheet\",\"sheet\":\"$sheet\"}"
+        3 => "{\"op\":\"move_sheet\",\"sheet\":\"$sheet\",\"position\":$place}"
+        4 => "{\"op\":\"freeze\",\"sheet\":\"$sheet\",\"rows\":${r.below(3)},\"columns\":${r.below(3)}}"
+        _ => {
+            let what = r.pick([
+                "\"hidden\":true", "\"hidden\":false", "\"active\":true", "\"tab_color\":\"#336699\"", "\"tab_color\":\"none\"", "\"gridlines\":false",
+                "\"zoom\":150", "\"zeros\":false,\"headings\":false", "\"formulas\":true", "\"mode\":\"page_layout\"", "\"corner\":\"B7\"", "\"tabs\":false",
+                "\"hidden\":true,\"very_hidden\":true", "\"gridlines\":true,\"zoom\":100",
+            ])
+            "{\"op\":\"sheet_view\",\"sheet\":\"$sheet\",$what}"
+        }
+    }
+}
+
+/// Rows and columns come and go.
+fn Editor.random_line_op(e: Editor, mut r: Random) -> str {
+    let sheet = e.random_sheet(mut r)
+    let count = r.pick(["", ",\"count\":2", ",\"count\":3"])
+    if r.one_in(2) { return "{\"op\":\"${r.pick(["insert_rows", "delete_rows"])}\",\"sheet\":\"$sheet\",\"at\":${1 + r.below(13)}$count}" }
+    "{\"op\":\"${r.pick(["insert_columns", "delete_columns"])}\",\"sheet\":\"$sheet\",\"at\":\"${sheet_model.col_name(r.below(8).to_u32())}\"$count}"
+}
+
+fn Editor.random_sort(e: Editor, mut r: Random) -> str {
+    let range = e.random_range(mut r, .With)
+    if r.one_in(2) { range = "${sheet_formulas.quote_sheet(e.random_sheet(mut r))}!A${1 + r.below(3)}:F${6 + r.below(6)}" }
+    let more = r.pick(["", "", ",\"header\":true", ",\"match_case\":true"])
+    if r.one_in(4) { return "{\"op\":\"sort\",\"range\":\"$range\",\"across\":true,\"by\":[{\"row\":${1 + r.below(12)}}]$more}" }
+    let key = r.pick(["", "", ",\"descending\":true", ",\"fill\":\"#00FF00\"", ",\"text_as_numbers\":true", ",\"order\":[\"text\",\"2.5\"]", ",\"font_color\":\"#FF0000\""])
+    "{\"op\":\"sort\",\"range\":\"$range\",\"by\":[{\"column\":\"${sheet_model.col_name(r.below(7).to_u32())}\"$key}]$more}"
+}
+
+fn Editor.random_note(e: Editor, mut r: Random) -> str {
+    let cells = e.random_range(mut r, .Without)
+    if r.one_in(4) { return "{\"op\":\"note\",\"range\":\"$cells\",\"text\":null}" }
+    let more = r.pick(["", "", ",\"visible\":true", ",\"visible\":false", ",\"width\":200", ",\"width\":90.5,\"height\":30", ",\"author\":\"Someone\""])
+    let text = r.pick(["\"text\":\"Look here\"", "\"text\":\" two\\nlines \"", "\"text\":\"_x0041_ & <b>\"", "\"author\":\"Me\""])
+    "{\"op\":\"note\",\"range\":\"$cells\",$text$more}"
+}
+
+fn Editor.random_move(e: Editor, mut r: Random) -> str {
+    let from = e.random_range(mut r, .With)
+    let sheet = sheet_formulas.quote_sheet(e.random_sheet(mut r))
+    let to = r.pick(["${sheet_model.Area.cell(r.below(12).to_u32(), r.below(7).to_u32())}", "${sheet_model.col_name(r.below(8).to_u32())}1", "A${1 + r.below(12)}"])
+    "{\"op\":\"move\",\"from\":\"$from\",\"to\":\"$sheet!$to\"}"
+}
+
+/// The name of a table that is there, mostly, and of one of its columns.
+fn Editor.random_table(e: Editor, mut r: Random) -> (str, str) {
+    let found: Vec<(str, str)> = []
+    for sheet in e.book.sheets {
+        for table in sheet.tables { for column in table.columns { found.push((table.name.clone(), column.clone())) } }
+    }
+    if found.is_empty() || r.one_in(12) { return ("Table9", "Column1") }
+    found[r.below(found.len())].clone()
+}
+
+fn Editor.random_table_op(e: Editor, mut r: Random) -> str {
+    let (name, column) = e.random_table(mut r)
+    let own = "\"name\":${std.json.encode(name)}"
+    let block = "${sheet_formulas.quote_sheet(e.random_sheet(mut r))}!${sheet_model.Area.new(r.below(6).to_u32(), r.below(4).to_u32(), 6 + r.below(5).to_u32(), 4 + r.below(3).to_u32())}"
+    match r.below(16) {
+        0 | 1 | 2 | 3 => {
+            let headers: Vec<str> = []
+            for i in 0..3 { headers.push("\"${r.pick(["Name", "Sum", "Q[1]", "It's #", "a b", "é"])}$i\"") }
+            let (top, left) = (r.below(9).to_u32(), r.below(5).to_u32())
+            let sheet = sheet_formulas.quote_sheet(e.random_sheet(mut r))
+            let area = sheet_model.Area.new(top, left, top + 1 + r.below(4).to_u32(), left + 2)
+            let more = r.pick(["", "", ",\"name\":\"Sales\"", ",\"style\":\"none\"", ",\"name\":\"Total\""])
+            "{\"op\":\"set\",\"range\":\"$sheet!${sheet_model.Area.cell(top, left)}\",\"values\":[[${std.text.join(headers, ",")}]]},{\"op\":\"add_table\",\"range\":\"$sheet!$area\"$more}"
+        }
+        4 => "{\"op\":\"add_table\",\"range\":\"$block\"}"
+        5 => "{\"op\":\"resize_table\",$own,\"range\":\"${random_cells(mut r, .Without)}\"}"
+        6 => {
+            let range = "A1:D9"
+            for sheet in e.book.sheets {
+                for table in sheet.tables {
+                    if table.name != name { continue }
+                    let area = table.area
+                    area.right += r.below(3).to_u32()
+                    area.left -= std.num.min(area.left, r.below(2).to_u32())
+                    if r.one_in(2) { area.bottom += r.below(3).to_u32() }
+                    range = "$area"
+                }
+            }
+            "{\"op\":\"resize_table\",$own,\"range\":\"$range\"}"
+        }
+        7 | 8 => {
+            let more = r.pick(["\"new_name\":\"Sales\"", "\"new_name\":\"Other_1\"", "\"style\":\"TableStyleLight1\",\"row_stripes\":false", "\"first_column\":true", "\"filter_button\":false", "\"filter_button\":true"])
+            "{\"op\":\"change_table\",$own,$more}"
+        }
+        9 | 10 => "{\"op\":\"change_table\",$own,\"totals\":${r.pick(["true", "true", "false"])}}"
+        11 => {
+            let total = r.pick(["sum", "count", "std_dev", "none", "Words", "=1+2", "=SUM([@])", "=MAX(A1:B3)"])
+            "{\"op\":\"change_table\",$own,\"totals\":true,\"column_totals\":{${std.json.encode(column)}:\"$total\"}}"
+        }
+        12 | 13 => "{\"op\":\"add_table_column\",$own${r.pick(["", ",\"at\":1", ",\"at\":2", ",\"at\":3"])}${r.pick(["", ",\"header\":\"New one\""])}}"
+        14 => "{\"op\":\"delete_table_column\",$own,\"column\":${std.json.encode(column)}}"
+        _ => {
+            if r.one_in(3) { return "{\"op\":\"delete_table\",$own}" }
+            let formula = r.pick(["SUM(T[C])", "T[[#Totals],[C]]", "COUNTA(T)", "SUM(T[[#All],[C]])", "T[@[C]]&1", "ROWS(T[#Data])", "SUBTOTAL(109,T[C])"])
+            let text = formula.replace("C]", "${sheet_formulas.escape_column(column)}]").replace("T[", "$name[").replace("(T)", "($name)")
+            "{\"op\":\"set\",\"range\":\"${e.random_range(mut r, .Without)}\",\"value\":${std.json.encode("=$text")}}"
+        }
+    }
+}
+
+const COLUMN_RULES: [str; 16] = [
+    "\"values\":[\"1\",\"text\"]", "\"values\":[\"Name\"],\"blanks\":true", "\"blanks\":true", "\"dates\":[\"2026\"]", "\"dates\":[\"2026-01-31\"],\"values\":[\"0\"]",
+    "\"where\":[\">0\"]", "\"where\":[\"=t*\",\"<>1\"],\"any\":true", "\"top\":2", "\"bottom\":50,\"percent\":true", "\"fill\":\"#00FF00\"", "\"font_color\":\"#FF0000\"",
+    "\"average\":\"above\"", "\"period\":\"this_year\"", "\"period\":\"january\",\"hide_button\":true", "\"hide_button\":true", "\"hide_button\":false",
+]
+
+fn Editor.random_filter(e: Editor, mut r: Random) -> str {
+    let sheet = e.random_sheet(mut r)
+    if r.one_in(5) { return "{\"op\":\"auto_filter\",\"sheet\":\"$sheet\",\"remove\":true}" }
+    let (left, width) = (r.below(4).to_u32(), 1 + r.below(4).to_u32())
+    let place = "\"range\":\"${sheet_formulas.quote_sheet(sheet)}!${sheet_model.Area.new(r.below(3).to_u32(), left, 4 + r.below(9).to_u32(), left + width)}\""
+    if r.one_in(3) { place = "\"sheet\":\"$sheet\"" }
+    if r.one_in(4) { return "{\"op\":\"auto_filter\",$place}" }
+    let columns: Vec<str> = []
+    for _ in 0..1 + r.below(2) { columns.push("{\"column\":\"${sheet_model.col_name(left + r.below(width.to_u64() + 1).to_u32())}\",${r.pick(COLUMN_RULES)}}") }
+    "{\"op\":\"auto_filter\",$place,\"columns\":[${std.text.join(columns, ",")}]}"
+}
+
+const CONDITIONS: [str; 15] = [
+    "\"type\":\"cell\",\"operator\":\">\",\"value\":2", "\"type\":\"cell\",\"operator\":\"between\",\"value\":\"=B2\",\"value2\":\"=Page2!A1*2\"",
+    "\"type\":\"formula\",\"formula\":\"=A1>$$B$$2\"", "\"type\":\"text\",\"text\":\"a \\\"b\\\"\"", "\"type\":\"text\",\"operator\":\"ends_with\",\"text\":\"x\"",
+    "\"type\":\"top\",\"count\":3,\"percent\":true", "\"type\":\"average\",\"below\":true", "\"type\":\"duplicates\"", "\"type\":\"duplicates\",\"unique\":true",
+    "\"type\":\"blanks\"", "\"type\":\"errors\"", "\"type\":\"color_scale\",\"colors\":[\"#FF0000\",\"#FFFF00\",\"#00FF00\"]", "\"type\":\"data_bar\"",
+    "\"type\":\"icons\",\"set\":\"5Arrows\",\"reverse\":true", "\"type\":\"icons\"",
+]
+
+const CHECKS: [str; 10] = [
+    "\"type\":\"list\",\"list\":[\"Yes\",\"No\",3]", "\"type\":\"list\",\"list\":\"Page2!A1:A5\"", "\"type\":\"list\",\"list\":\"=MyList\",\"dropdown\":false",
+    "\"type\":\"whole\",\"value\":1,\"value2\":\"=B3\"", "\"type\":\"decimal\",\"operator\":\">=\",\"value\":0.5,\"message\":\"More\"",
+    "\"type\":\"date\",\"operator\":\"<\",\"value\":\"2026-01-31\",\"style\":\"warning\"", "\"type\":\"text_length\",\"value\":1,\"value2\":5,\"allow_other\":true",
+    "\"type\":\"custom\",\"value\":\"=LEN(A1)>$$C$$3\",\"error\":\"No\",\"error_title\":\"Wrong\"", "\"type\":\"any\",\"message\":\"Any <b>\",\"title\":\"T\"",
+    "\"type\":\"list\",\"list\":[\"a,b\"]",
+]
+
+fn Editor.random_rule(e: Editor, mut r: Random) -> str {
+    let place = "\"range\":\"${e.random_range(mut r, .With)}\""
+    match r.below(8) {
+        0 => "{\"op\":\"clear_conditional_formats\",$place}"
+        1 => "{\"op\":\"clear_validation\",$place}"
+        2 | 3 | 4 => "{\"op\":\"validation\",$place,${r.pick(CHECKS)}}"
+        _ => "{\"op\":\"conditional_format\",$place,\"rule\":{${r.pick(CONDITIONS)}},\"format\":{${r.pick(LOOKS_TO_TRY)}}}"
+    }
+}
+
+fn Editor.random_outline(e: Editor, mut r: Random) -> str {
+    let sheet = "\"sheet\":\"${e.random_sheet(mut r)}\""
+    let what = r.pick([
+        "", ",\"level\":2", ",\"level\":0", ",\"by\":1", ",\"by\":-1", ",\"collapsed\":true", ",\"collapsed\":true", ",\"collapsed\":false", ",\"clear\":true"
+        ",\"level\":1,\"collapsed\":true", ",\"level\":3,\"summary_below\":false", ",\"summary_right\":false", ",\"summary_below\":true,\"summary_right\":true"
+    ])
+    match r.below(8) {
+        0 => "{\"op\":\"outline\",$sheet,\"show_rows\":${1 + r.below(4)}}"
+        1 => "{\"op\":\"outline\",$sheet,\"show_columns\":${1 + r.below(4)},\"show_rows\":${1 + r.below(3)}}"
+        2 => "{\"op\":\"outline\",$sheet,\"clear\":true}"
+        3 | 4 => "{\"op\":\"outline\",$sheet,\"columns\":\"${r.pick(["A:B", "C", "B:F", "D:E", "XFC:XFD"])}\"$what}"
+        _ => "{\"op\":\"outline\",$sheet,\"rows\":\"${r.pick(["1:2", "3", "2:7", "5:6", "8:12", "1048575:1048576"])}\"$what}"
+    }
+}
+
+fn Editor.random_letters(e: Editor, mut r: Random) -> str {
+    // One of the cells with a text, since most have none.
+    let cells: Vec<str> = []
+    for i in 0..e.book.sheets.len() {
+        for place in e.book.sheets[i].rows.iter() {
+            for cell in e.book.sheets[i].rows.row(place).cells {
+                if !cell.has_formula() && e.book.sheets[i].rows.text(cell).len > 0 && cells.len() < 100 {
+                    cells.push("${sheet_formulas.quote_sheet(e.book.sheets[i].name)}!${sheet_model.Area.cell(place.number, cell.column())}")
+                }
+            }
+        }
+    }
+    let range = if cells.is_empty() { "A1" } else { cells[r.below(cells.len())].clone() }
+    let look = r.pick(["\"bold\":true", "\"color\":\"#FF0000\"", "\"italic\":true,\"size\":8", "\"script\":\"super\"", "\"font\":\"Arial\"", "\"bold\":false"])
+    "{\"op\":\"format_text\",\"range\":${std.json.encode(range)},\"start\":${1 + r.below(4)},\"length\":${1 + r.below(4)},$look}"
+}
+
+const PAGES: [str; 14] = [
+    "\"orientation\":\"landscape\",\"paper\":\"a4\"", "\"fit_width\":1", "\"scale\":80", "\"print_area\":\"A1:C9,E1:F2\"", "\"print_area\":\"none\"", "\"repeat_rows\":\"1:2\""
+    "\"repeat_columns\":\"A\",\"repeat_rows\":\"1\"", "\"repeat_rows\":\"none\"", "\"gridlines\":true,\"center\":true", "\"header\":\"Page &P\",\"footer\":\"a < b\""
+    "\"margins\":{\"left\":0.5,\"top\":1}", "\"row_breaks\":[5,3,9],\"column_breaks\":[\"C\"]", "\"row_breaks\":[]", "\"no_fit\":true,\"first_page\":3,\"draft\":true"
+]
+
+/// Something that is around the cells of a sheet, or belongs to the whole workbook.
+fn Editor.random_setting(e: Editor, mut r: Random) -> str {
+    let sheet = "\"sheet\":\"${e.random_sheet(mut r)}\""
+    match r.below(8) {
+        0 => "{\"op\":\"protect_sheet\",$sheet${r.pick(["", ",\"allow\":[\"sort\",\"insert_rows\"]"])}}"
+        1 => "{\"op\":\"unprotect_sheet\",$sheet}"
+        2 => r.pick(["{\"op\":\"protect_workbook\"}", "{\"op\":\"unprotect_workbook\"}"])
+        3 => "{\"op\":\"allow_edits\",$sheet,\"name\":\"${r.pick(["Open", "open", "Mine"])}\"${r.pick(["", ",\"range\":\"B2:C4\"", ",\"range\":\"D:D\""])}}"
+        4 => "{\"op\":\"document_properties\",${r.pick(["\"title\":\"A < B\"", "\"custom\":{\"Client\":\"Me\",\"n\":3}", "\"custom\":{\"n\":null,\"x\":1.5,\"y\":true}", "\"title\":\"\",\"category\":\"c\""])}}"
+        _ => "{\"op\":\"page_setup\",$sheet,${r.pick(PAGES)}}"
+    }
+}
+
+fn Editor.random_name_op(e: Editor, mut r: Random) -> str {
+    let range = e.random_range(mut r, .With)
+    let name = r.pick(["Total", "Rate", "MyList", "R1C1", "_x"])
+    let scope = if r.one_in(3) { ",\"sheet\":\"${e.random_sheet(mut r)}\"" } else { "" }
+    match r.below(5) {
+        0 => "{\"op\":\"delete_name\",\"name\":\"$name\"$scope}"
+        1 => "{\"op\":\"define_name\",\"name\":\"$name\"$scope,\"refers_to\":\"=${r.pick(FORMULAS)}\"}"
+        2 | 3 => {
+            let address = r.pick(["\"https://example.com/?a=1&b=2\"", "\"#Page1!A1\"", "null", "\"mailto:a@example.com\""])
+            "{\"op\":\"link\",\"range\":\"${e.random_range(mut r, .Without)}\",\"address\":$address${r.pick(["", ",\"text\":\"Go\"", ",\"tip\":\"Tip\""])}}"
+        }
+        _ => "{\"op\":\"define_name\",\"name\":\"$name\"$scope,\"refers_to\":\"$range\"${r.pick(["", ",\"hidden\":true", ",\"comment\":\"why\""])}}"
+    }
+}
+
+fn Editor.random_size_op(e: Editor, mut r: Random) -> str {
+    let sheet = e.random_sheet(mut r)
+    if r.one_in(2) {
+        let what = r.pick(["\"width\":20", "\"width\":\"auto\"", "\"width\":\"default\"", "\"hidden\":true", "\"hidden\":false", "\"width\":3.5,\"hidden\":true"])
+        return "{\"op\":\"columns\",\"sheet\":\"$sheet\",\"columns\":\"${r.pick(["A", "B:D", "C", "E:F", "A:XFD"])}\",$what}"
+    }
+    let what = r.pick(["\"height\":30", "\"height\":\"auto\"", "\"hidden\":true", "\"hidden\":false", "\"height\":12.75,\"hidden\":false"])
+    "{\"op\":\"rows\",\"sheet\":\"$sheet\",\"rows\":\"${r.pick(["1", "2:4", "7", "9:12"])}\",$what}"
+}
+
+/// What a session has to look like at a version.
+struct Seen { version: EditorVersion, lines: str }
+
+/// Runs random calls and checks everything after each. `calculates` says that the file started with the right values.
+fn session(mut e: Editor, seed: u64, calls: u64, calculates: bool) -> str fails { Error } {
+    let r = Random { state: seed * 0x9e37_79b9 + 1 }
+    let seen: Vec<Seen> = [Seen { version: e.version(), lines: e.lines() }]
+    let at: u64 = 0
+    let log = ""
+    for call in 0..calls {
+        if r.one_in(4) {
+            let to = r.below(seen.len())
+            if !e.restore(seen[to].version) {
+                // Only what was undone before a call can be gone.
+                if to <= at { return "seed $seed call $call: version $to is gone$log" }
+                seen.truncate(to)
+                continue
+            }
+            let d = office_fixtures.difference(e.lines(), seen[to].lines)
+            if d != "" { return "seed $seed call $call, going from $at to $to: $d$log" }
+            log.push("\nfrom $at to $to")
+            at = to
+        } else {
+            let ops: Vec<str> = []
+            for _ in 0..1 + r.below(3) { ops.push(e.random_op(mut r)) }
+            let text = std.text.join(ops, ",")
+            let why = e.failure(text)
+            if why.is_empty() {
+                log.push("\n$text")
+                seen.truncate(at + 1)
+                seen.push(Seen { version: e.version(), lines: e.lines() })
+                at += 1
+            } else {
+                let d = office_fixtures.difference(e.lines(), seen[at].lines)
+                if d != "" { return "seed $seed call $call, after \"$why\": $d$log\n$text" }
+                log.push("\n// $text")
+            }
+        }
+        let stale = e.stale()?
+        if stale != "" { return "seed $seed call $call: $stale$log" }
+        let odd = e.odd_name()?
+        if odd != "" { return "seed $seed call $call: $odd has an unknown prefix$log" }
+        if calculates {
+            let old = e.uncalculated()
+            if old != "" { return "seed $seed call $call: $old$log" }
+        }
+    }
+    ""
+}
+
+fn new_book_sessions(first: u64) -> Vec<str> fails { Error } {
+    for seed in first..first + 25 {
+        let e = blank(2)?
+        let problem = session(mut e, seed, 20, true)?
+        if problem != "" { return [problem.clone()] }
+    }
+    []
+}
+
+test "random sessions 1 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(1)?) } }
+
+test "random sessions 2 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(101)?) } }
+
+test "random sessions 3 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(201)?) } }
+
+test "random sessions 4 on new workbooks" { provide { std.sys.Host } { assert is_same(new_book_sessions(301)?) } }
+
+const SAMPLES: str = "interop/sheet_files"
+
+/// A workbook of the package that reads them.
+fn sample(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    if name == "prefixed" { return packed(with_prefixes(parts_in(office_fixtures.text("$SAMPLES/books/features.txt")?)))? }
+    if name == "features" || name == "messy" { return packed(parts_in(office_fixtures.text("$SAMPLES/books/$name.txt")?))? }
+    if name.starts_with("edit-") { return result_book(name[5..name.len()])? }
+    office_fixtures.bytes("$SAMPLES/made/$name.xlsx")?
+}
+
+/// The same workbook as another program might write it, with a prefix for the names that have none.
+fn with_prefixes(move parts: Vec<TestPart>) -> Vec<TestPart> {
+    for part in mut parts {
+        if !part.name.starts_with("xl/") || !part.text.contains("xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"") { continue }
+        let out = ""
+        let pieces = part.text.split("<")
+        for i in 0..pieces.len() {
+            if i > 0 { out.push("<") }
+            let piece = pieces[i].clone()
+            let is_end = piece.starts_with("/")
+            let name = if is_end { piece[1..piece.len()].clone() } else { piece.clone() }
+            let stop: u64 = 0
+            while stop < name.len() && !is_one_of(name[stop..name.floor_char_boundary(stop + 1)], [" ", ">", "/", ":"]) { stop += 1 }
+            if i == 0 || name.starts_with("?") || name.starts_with("!") || (stop < name.len() && name.byte(stop) == ':') {
+                out.push(piece)
+                continue
+            }
+            out.push(if is_end { "/m:$name" } else { "m:$name" })
+        }
+        part.text = out.replace("xmlns=\"http://schemas.openxmlformats.org/spreadsheetml", "xmlns:m=\"http://schemas.openxmlformats.org/spreadsheetml").clone()
+    }
+    parts
+}
+
+fn sample_sessions(name: str, first: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let bytes = sample(name) catch {
+        Error { message } => fail error(message)
+        _ => fail error("$name cannot be read")
+    }
+    for seed in first..first + 25 {
+        let e = open_book(bytes.clone())?
+        let problem = session(mut e, seed, 15, false)?
+        if problem != "" { return ["$name $problem"] }
+    }
+    []
+}
+
+test "random sessions on a workbook with many features" { provide { std.sys.Host } { assert is_same(sample_sessions("features", 1)?) } }
+
+test "random sessions on a workbook with prefixes" { provide { std.sys.Host } { assert is_same(sample_sessions("prefixed", 81)?) } }
+
+test "random sessions on a messy workbook" { provide { std.sys.Host } { assert is_same(sample_sessions("messy", 11)?) } }
+
+test "random sessions on a workbook with pivot tables" { provide { std.sys.Host } { assert is_same(sample_sessions("pivots", 21)?) } }
+
+test "random sessions on a workbook with a table" { provide { std.sys.Host } { assert is_same(sample_sessions("table", 31)?) } }
+
+test "random sessions on a budget" { provide { std.sys.Host } { assert is_same(sample_sessions("budget", 41)?) } }
+
+test "random sessions on a workbook from an older file" { provide { std.sys.Host } { assert is_same(sample_sessions("xls", 51)?) } }
+
+test "random sessions on a workbook from a binary file" { provide { std.sys.Host } { assert is_same(sample_sessions("xlsb", 61)?) } }
+
+test "random sessions on a workbook from OpenDocument" { provide { std.sys.Host } { assert is_same(sample_sessions("ods", 71)?) } }
+
+test "random sessions on a workbook with a bit of everything" { provide { std.sys.Host } { assert is_same(sample_sessions("edit-full", 91)?) } }
+
+test "random sessions on tables with a slicer" { provide { std.sys.Host } { assert is_same(sample_sessions("edit-costs", 101)?) } }
+
+test "random sessions on two pivot tables with a slicer" { provide { std.sys.Host } { assert is_same(sample_sessions("edit-pivots", 111)?) } }
+
+test "two sheets with one part stay locked after a failed call that deleted one of them" {
+    provide { std.sys.Host } {
+        let e = open_book(sample("messy")?)?
+        let shared = "Two sheets of the workbook share one part, so it cannot be changed here. Nothing was changed."
+        let own = "{\"op\":\"note\",\"range\":\"One!E8\",\"text\":\"a\"}"
+        assert e.failure(own) == "Operation 1 (note): $shared"
+        assert e.failure("{\"op\":\"delete_sheet\",\"sheet\":\"Same\"},$own,{\"op\":\"delete_sheet\",\"sheet\":\"?\"}").contains("Operation 3")
+        assert e.failure(own) == "Operation 1 (note): $shared"
+        assert e.stale()? == ""
+    }
+}

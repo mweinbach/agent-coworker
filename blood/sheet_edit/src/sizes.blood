@@ -1,0 +1,133 @@
+/// Merged cells, and the sizes of columns and rows.
+namespace sheet_edit
+
+fn Editor.merge(mut e: Editor, op: MergeCells) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    if area.cells() < 2 { fail error("Merging needs at least two cells.") }
+    check_size(area)?
+    let _ = e.text(sheet)?
+    if e.has_table(sheet, area)? { fail error("Cells in a table cannot be merged.") }
+    e.check_no_pivot(sheet, area)?
+    for other in e.merges(sheet)? {
+        if other.touches(area) && !area.covers(other) { fail error("$area overlaps the merged cells $other. Unmerge them first.") }
+    }
+    let _ = e.remove_merges(sheet, area)?
+    // Excel keeps only the first cell's content, so anything else would be out of sight.
+    for at in e.cells_in(sheet, area) {
+        if at.1 == area.left && (op.across || at.0 == area.top) { continue }
+        let .Some(cell) = e.model_cell(sheet, at.0, at.1) else { continue }
+        if cell.is_empty() && !cell.has_formula() { continue }
+        let place = e.name_of(sheet, sheet_model.Area.cell(at.0, at.1))
+        fail error("$place has content that merging would hide. Clear it or move it first.")
+    }
+    if !op.across {
+        e.add_merges(sheet, [area])?
+    } else if area.cols() > 1 {
+        let lines: Vec<sheet_model.Area> = []
+        for row in area.top..=area.bottom { lines.push(sheet_model.Area.new(row, area.left, row, area.right)) }
+        e.add_merges(sheet, lines)?
+    }
+    "Merged ${e.name_of(sheet, area)}."
+}
+
+fn Editor.unmerge(mut e: Editor, op: CellRange) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op)?
+    let count = e.remove_merges(sheet, area)?
+    if count == 0 { fail error("${e.name_of(sheet, area)} has no merged cells.") }
+    "Unmerged $count areas in ${e.name_of(sheet, area)}."
+}
+
+/// What comes after the last `!`, which is the range without its sheet.
+fn after_sheet(range: str) -> view str {
+    let at = std.bytes.rfind(range, "!") ?? return range
+    range[at + 1..]
+}
+
+const BAD_WIDTH: str = "\"width\" is a number of characters up to 255, \"auto\", or \"default\"."
+const BAD_HEIGHT: str = "\"height\" is a number of points up to 409, or \"auto\"."
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+fn Editor.size_columns(mut e: Editor, op: ColumnLook) -> str fails { Error } {
+    let columns = op.columns.clone()
+    let n = columns.len()
+    // A single letter stands for the whole column.
+    if !columns.contains(":") && !(n > 0 && is_digit(columns.byte(n - 1))) { columns = "$columns:${after_sheet(op.columns)}" }
+    let (sheet, area) = e.place(columns, op.sheet)?
+    let chars: Option<str> = .None
+    let is_default = false
+    if op.width is .Some(width) {
+        match width {
+            .Number(number) => {
+                if !(number >= 0.0 && number <= 255.0) { fail error(BAD_WIDTH) }
+                chars = .Some(sheet_parts.format_number(number))
+            }
+            .Word(word) => {
+                if word == "auto" { e.fit.push(sheet_formulas.Place { sheet: sheet.to_u32(), area }) }
+                else if word == "default" { is_default = true }
+                else { fail error(BAD_WIDTH) }
+            }
+        }
+    } else if op.hidden.is_none() {
+        fail error("Give \"width\" or \"hidden\".")
+    }
+    let at = e.change_frame(sheet)?
+    let default = sheet_parts.format_number(e.default_width(sheet))
+    for own in e.split_columns(sheet, area.left, area.right)? {
+        let x = own.entry
+        if chars is .Some(number) {
+            e.file.texts[at].frame.set_attr(x, "width", number)
+            e.file.texts[at].frame.set_attr(x, "customWidth", "1")
+        }
+        if is_default {
+            e.file.texts[at].frame.remove_attr(x, "width")
+            e.file.texts[at].frame.remove_attr(x, "customWidth")
+        }
+        if !e.file.texts[at].frame.has_attr(x, "width") { e.file.texts[at].frame.set_attr(x, "width", default) }
+        set_flag(mut e.file.texts[at].frame, x, "hidden", op.hidden, .Off)
+    }
+    "Changed columns ${e.name_of(sheet, area)}."
+}
+
+fn Editor.size_rows(mut e: Editor, op: RowLook) -> str fails { Error } {
+    let rows = op.rows.clone()
+    let n = rows.len()
+    if !rows.contains(":") && !(n > 0 && is_letter(rows.byte(n - 1))) { rows = "$rows:${after_sheet(op.rows)}" }
+    let (sheet, area) = e.place(rows, op.sheet)?
+    let points: Option<f64> = .None
+    if op.height is .Some(height) {
+        match height {
+            .Number(number) => {
+                if !(number >= 0.0 && number <= 409.0) { fail error(BAD_HEIGHT) }
+                points = .Some(number)
+            }
+            .Word(word) => if word != "auto" { fail error(BAD_HEIGHT) }
+        }
+    } else if op.hidden.is_none() {
+        fail error("Give \"height\" or \"hidden\".")
+    }
+    check_size(sheet_model.Area.new(area.top, 0, area.bottom, 0))?
+    let at = e.own_text(sheet)?
+    for row in area.top..=area.bottom {
+        if op.height.is_some() {
+            // Without a height, the row follows its content.
+            let text: Option<str> = match points { .Some(number) => .Some(sheet_parts.format_number(number)), .None => .None }
+            e.set_row(at, row, "ht", text)?
+            e.set_row(at, row, "customHeight", if points.is_some() { .Some("1") } else { .None })?
+        }
+        if op.hidden is .Some(is_hidden) { e.set_row(at, row, "hidden", if is_hidden { .Some("1") } else { .None })? }
+        e.book.sheets[sheet].rows.edit_row(row) { mut own =>
+            if op.height.is_some() {
+                own.height = points
+                own.custom_height = points.is_some()
+            }
+            if op.hidden is .Some(is_hidden) { own.hidden = is_hidden }
+        }
+    }
+    let whole = sheet_model.Area.new(area.top, 0, area.bottom, sheet_model.MAX_COLS - 1)
+    // Totals can leave out hidden rows.
+    if op.hidden.is_some() { e.touch(sheet, whole) }
+    "Changed rows ${e.name_of(sheet, whole)}."
+}

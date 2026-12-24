@@ -1,0 +1,382 @@
+/// Sorting rows, or columns from left to right.
+namespace sheet_edit
+
+/// Items of an own order, as many as Excel's lists have.
+const MAX_ORDER: u64 = 254
+
+/// One thing to compare. A key of an operation can need two: an own order, and then the values that are not in it.
+struct Criterion {
+    /// The column, or the row when columns are sorted.
+    line: u32
+    descending: bool
+    by: SortBy
+    /// The places in an own order, in lower case.
+    places: std.BTreeMap<str, u64>
+}
+
+@derive(Copy, Eq, Show)
+enum SortBy {
+    Value
+    /// Text such as "12" counts as a number.
+    Number
+    Order
+    /// Small letters come before capitals when the text is the same otherwise.
+    Case
+    Fill(Option<drawing.Color>)
+    FontColor(Option<drawing.Color>)
+}
+
+fn column_index(column: Column) -> u32 fails { Error } {
+    let index: Option<u32> = match column {
+        .Number(n) => if n > 0 && n <= sheet_model.MAX_COLS { .Some(n - 1) } else { .None }
+        .Letters(text) => sheet_model.parse_col(sheet_model.trim(text))
+    }
+    index ?? fail error("A column is written as a letter, such as \"C\".")
+}
+
+/// The color that cells are sorted by, where `none` stands for cells without one.
+fn sorted_color(text: str) -> Option<drawing.Color> fails { Error } {
+    if text == "none" { return .None }
+    .Some(sheet_parts.hex(text) ?? fail error("\"$text\" is not a color. Write it such as \"#FFFF00\"."))
+}
+
+fn read_criteria(op: SortCells) -> Vec<Criterion> fails { Error } {
+    let criteria: Vec<Criterion> = []
+    for key in op.by {
+        let line: u32 = 0
+        if op.across {
+            let row = key.row ?? 0
+            if key.column.is_some() || row == 0 || row > sheet_model.MAX_ROWS {
+                fail error("To sort columns, every item of \"by\" needs a \"row\".")
+            }
+            line = row - 1
+        } else {
+            if key.row.is_some() || key.column.is_none() { fail error("Every item of \"by\" needs a \"column\".") }
+            if key.column is .Some(column) { line = column_index(column)? }
+        }
+        let start = criteria.len()
+        if key.fill is .Some(text) { criteria.push(criterion(line, key, .Fill(sorted_color(text)?))) }
+        if key.font_color is .Some(text) { criteria.push(criterion(line, key, .FontColor(sorted_color(text)?))) }
+        if criteria.len() > start { continue }
+        if key.order.len() > MAX_ORDER { fail error("An own order has at most $MAX_ORDER items.") }
+        if !key.order.is_empty() {
+            let own = criterion(line, key, .Order)
+            for i in 0..key.order.len() {
+                let word = std.text.lower(sheet_model.trim(key.order[i]))
+                if !own.places.contains(word) { own.places.insert(word, i) }
+            }
+            criteria.push(own)
+        }
+        criteria.push(criterion(line, key, if key.text_as_numbers { .Number } else { .Value }))
+        if op.match_case { criteria.push(criterion(line, key, .Case)) }
+    }
+    criteria
+}
+
+fn criterion(line: u32, key: SortKey, by: SortBy) -> Criterion {
+    Criterion { line, descending: key.descending, by, places: std.BTreeMap.new() }
+}
+
+/// What is compared for a cell. Cells without it go to the end.
+fn Criterion.value(c: Criterion, mut e: Editor, sheet: u64, row: u32, col: u32) -> sheet_model.Value {
+    let found = e.model_cell(sheet, row, col)
+    let own: sheet_model.Value = match found { .Some(cell) => e.book.sheets[sheet].rows.value(cell), .None => .Empty }
+    match c.by {
+        .Value => own
+        .Number => {
+            if own is .Text(text) { if sheet_formulas.text_to_number(text) is .Some(number) { return .Number(number) } }
+            own
+        }
+        .Order => {
+            let .Some(cell) = found else { return .Empty }
+            if own.is_empty() { return .Empty }
+            let shown = e.book.shown(e.book.sheets[sheet], cell, mut e.formats).text
+            // Whatever is not in the order comes after it.
+            let place = c.places.get_cloned(std.text.lower(sheet_model.trim(shown))) ?? MAX_ORDER
+            .Number(place.to_f64())
+        }
+        .Case => {
+            let .Text(text) = own else { return own }
+            let marks = ""
+            for letter in text.chars() { marks.push(if is_capital(letter) { "1" } else { "0" }) }
+            .Text(marks)
+        }
+        .Fill(wanted) => {
+            let color: Option<drawing.Color> = .None
+            if found is .Some(cell) { if e.book.style(cell.style).fill is .Some(fill) { color = fill.color() } }
+            .Number(if color == wanted { 0.0 } else { 1.0 })
+        }
+        .FontColor(wanted) => {
+            let color: Option<drawing.Color> = .None
+            if found is .Some(cell) { color = e.book.style(cell.style).font.color }
+            .Number(if (color ?? drawing.BLACK) == (wanted ?? drawing.BLACK) { 0.0 } else { 1.0 })
+        }
+    }
+}
+
+fn is_capital(letter: std.text.Char) -> bool {
+    if letter < 128 { return letter >= 'A' && letter <= 'Z' }
+    let own = ""
+    own.push_scalar(letter)
+    std.text.lower(own) != own
+}
+
+/// The values of lines that are sorted: one list for each criterion.
+struct SortValues { lists: Vec<Vec<sheet_model.Value>> = [] }
+
+/// The lines in their new order, counted from 0. Those that are alike stay as they are.
+fn SortValues.order(s: SortValues, criteria: [Criterion], count: u64) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(count)
+    for i in 0..count { order.push(i.to_u32()) }
+    order.sort_by() { a, b =>
+        let result: Ordering = .Equal
+        for k in 0..criteria.len {
+            let x = s.lists[k][a.to_u64()]
+            let y = s.lists[k][b.to_u64()]
+            if x.is_empty() || y.is_empty() {
+                if x.is_empty() && y.is_empty() { continue }
+                result = if x.is_empty() { .Greater } else { .Less }
+            } else {
+                result = if criteria[k].descending { sheet_formulas.compare(y, x) } else { sheet_formulas.compare(x, y) }
+            }
+            if !(result is .Equal) { break }
+        }
+        result
+    }
+    order
+}
+
+fn Editor.sort(mut e: Editor, op: SortCells) -> str fails { Error } {
+    let criteria = read_criteria(op)?
+    let (sheet, area) = e.place_of(op.cells)?
+    if criteria.is_empty() { fail error("\"by\" needs at least one column.") }
+    if area.is_all_rows() {
+        let _ = e.text(sheet)?
+        let used: Option<sheet_model.Area> = .None
+        if e.used_area(sheet) is .Some(own) { used = own.intersect(area) }
+        area = used ?? fail error("The range is empty.")
+    }
+    check_size(area)?
+    if op.header {
+        if op.across { area.left += 1 } else { area.top += 1 }
+    }
+    if op.across && area.left >= area.right { fail error("The range has fewer than two columns to sort.") }
+    if !op.across && area.top >= area.bottom { fail error("The range has fewer than two rows to sort.") }
+    let _ = e.text(sheet)?
+    if e.has_merges(sheet, area)? { fail error("The range has merged cells. Unmerge them first.") }
+    if e.has_arrays(sheet, area)? { fail error("The range has an array formula, which cannot be sorted.") }
+    e.check_no_pivot(sheet, area)?
+    if op.across {
+        e.sort_columns(sheet, area, criteria)?
+        return "Sorted the columns of ${e.name_of(sheet, area)}."
+    }
+    for key in criteria {
+        if key.line < area.left || key.line > area.right { fail error("Column ${sheet_model.col_name(key.line)} is outside $area.") }
+    }
+    let count = area.rows().to_u64()
+    let values = SortValues {}
+    e.look_ahead(sheet, area) { mut now =>
+        for key in criteria {
+            let list: Vec<sheet_model.Value> = Vec.with_capacity(count)
+            for row in area.top..=area.bottom { list.push(key.value(mut now, sheet, row, key.line)) }
+            values.lists.push(list)
+        }
+    }?
+    let rows = values.order(criteria, count)
+    for row in mut rows { row += area.top }
+    e.reorder_rows(sheet, area, sheet_files.Order.new(area.top, rows))?
+    "Sorted ${e.name_of(sheet, area)}."
+}
+
+/// Writes out the shared formulas of cells that move.
+fn Editor.split_shared_in(mut e: Editor, sheet: u64, moves: |u32, u32| -> bool) fails { Error } {
+    e.know_marks(sheet)?
+    let ids: Vec<str> = []
+    if e.states[sheet].marks is .Some(marks) {
+        marks.groups.for_each() { id, cells =>
+            for at in cells {
+                if !moves(at.0, at.1) { continue }
+                ids.push(id.clone())
+                break
+            }
+        }
+    }
+    for id in ids { e.expand_shared(sheet, .Some(id.clone()))? }
+}
+
+/// Moves cells inside an area with what belongs to them: looks, rich text, links, notes, and comments.
+fn Editor.reorder_rows(mut e: Editor, sheet: u64, area: sheet_model.Area, order: sheet_files.Order) fails { Error } {
+    e.reorder_links(sheet, area, order)?
+    e.split_shared_in(sheet) { row, col => area.contains(row, col) && order.moves(row) }?
+    let at = e.own_text(sheet)?
+    e.file.texts[at].reorder(area, order) { formula, rows => sheet_formulas.copy_shift(formula, rows, 0) } catch {
+        sheet_files.Error { message } => fail error(message)
+    }
+    reorder_model(mut e.book.sheets[sheet].rows, area, order)
+    e.show_moved(sheet, area)?
+    e.note_area(sheet, area)
+    let typed: std.BTreeSet<(u32, u32, u32)> = std.BTreeSet.new()
+    for own in e.typed.to_vec_cloned() {
+        let is_inside = own.0.to_u64() == sheet && area.contains(own.1, own.2)
+        let _ = typed.insert((own.0, if is_inside { order.place(own.1) } else { own.1 }, own.2))
+    }
+    e.typed = typed
+    for moved in order.moved() { e.touch(sheet, sheet_model.Area.new(moved.0, area.left, moved.0, area.right)) }
+    e.move_comments(sheet) { row, col => .Some((if area.contains(row, col) { order.place(row) } else { row }, col)) }?
+}
+
+/// Reads formulas again that came into a table or out of one: only inside can they leave out its name.
+fn Editor.show_moved(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    e.know_tables(sheet)?
+    let is_mixed = false
+    if e.states[sheet].tables is .Some(tables) {
+        for table in tables { if table.area.touches(area) && !table.area.covers(area) { is_mixed = true } }
+    }
+    if !is_mixed { return }
+    let places: Vec<(u32, u32)> = []
+    for own in e.cells_in(sheet, area) {
+        let .Some(cell) = e.model_cell(sheet, own.0, own.1) else { continue }
+        if cell.has_formula() && (e.book.sheets[sheet].rows.formula(cell) ?? "").contains("[@") { places.push(own) }
+    }
+    for at in places {
+        let .Some(cell) = e.model_cell(sheet, at.0, at.1) else { continue }
+        let .Some(formula) = e.own_formula(sheet, at.0, cell)? else { continue }
+        e.show_formula(sheet, at.0, at.1, formula)?
+    }
+}
+
+/// Notes that anything in an area can be another cell now.
+fn Editor.note_area(mut e: Editor, sheet: u64, area: sheet_model.Area) {
+    e.note_change(sheet, area.top, area.left)
+    e.note_change(sheet, area.bottom, area.right)
+}
+
+fn Editor.reorder_links(mut e: Editor, sheet: u64, area: sheet_model.Area, order: sheet_files.Order) fails { Error } {
+    let at = e.text(sheet)?
+    let news: Vec<(office_files.NodeId, sheet_model.Area)> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let list = x.child(x.root(), "hyperlinks") ?? return
+    for link in x.elements(list) {
+        let own = sheet_model.Area.parse(x.attr(link, "ref") ?? "") ?? continue
+        if !own.touches(area) { continue }
+        if own.rows() > 1 || !area.covers(own) {
+            fail error(
+                "The link on $own covers several rows or reaches out of $area, so it cannot move with a row. Remove it with the link operation and link each cell on its own, or sort a range that has all of it.",
+            )
+        }
+        let row = order.place(own.top)
+        if row != own.top { news.push((link, sheet_model.Area.new(row, own.left, row, own.right))) }
+    }
+    if news.is_empty() { return }
+    let _ = e.change_frame(sheet)?
+    for (link, new) in news { e.file.texts[at].frame.set_attr(link, "ref", "$new") }
+}
+
+/// The cells of a row that go to another one.
+struct GoingCells { from: u32, to: u32, cells: Vec<sheet_model.Cell> }
+
+/// The same in the model.
+fn reorder_model(mut rows: sheet_model.Rows, area: sheet_model.Area, order: sheet_files.Order) {
+    let going: Vec<GoingCells> = []
+    for place in rows.range(area.top, area.bottom) {
+        if !order.moves(place.number) { continue }
+        let own: view sheet_model.Row = rows.row(place)
+        let cells: Vec<sheet_model.Cell> = []
+        for i in own.place(area.left)..own.cells.len() {
+            if own.cells[i].column() > area.right { break }
+            cells.push(own.cells[i])
+        }
+        if !cells.is_empty() { going.push(GoingCells { from: place.number, to: order.place(place.number), cells }) }
+    }
+    for own in mut going {
+        for i in 0..own.cells.len() {
+            if !own.cells[i].has_formula() { continue }
+            let text = sheet_formulas.copy_shift("${rows.formula(own.cells[i]) ?? ""}", own.to.to_i64() - own.from.to_i64(), 0)
+            own.cells[i].formula_id = rows.add_text(text)
+        }
+    }
+    going.sort_by() { a, b => a.to.cmp(b.to) }
+    rows.edit_rows(area.top, area.bottom) { row, mut data => { if order.moves(row) { take_cells(mut data, area) } } }
+    for own in going { rows.edit_row(own.to) { mut data => put_cells(mut data, own.cells) } }
+}
+
+/// Takes the cells out of a row that are in the columns of an area.
+fn take_cells(mut row: sheet_model.Row, area: sheet_model.Area) {
+    let (from, to) = (row.place(area.left), row.place(area.right + 1))
+    if from == to { return }
+    let n = row.cells.len()
+    for i in to..n { row.cells[from + i - to] = row.cells[i] }
+    row.cells.truncate(n - (to - from))
+}
+
+/// Puts cells into a row that has none from the first to the last of them.
+fn put_cells(mut row: sheet_model.Row, cells: [sheet_model.Cell]) {
+    if cells.len == 0 { return }
+    let from = row.place(cells[0].column())
+    let rest: Vec<sheet_model.Cell> = []
+    for i in from..row.cells.len() { rest.push(row.cells[i]) }
+    row.cells.truncate(from)
+    for i in 0..cells.len { row.cells.push(cells[i]) }
+    for cell in rest { row.cells.push(cell) }
+}
+
+/// Sorts columns by the values in some of their rows.
+fn Editor.sort_columns(mut e: Editor, sheet: u64, area: sheet_model.Area, criteria: [Criterion]) fails { Error } {
+    for i in 0..criteria.len {
+        if criteria[i].line < area.top || criteria[i].line > area.bottom { fail error("Row ${criteria[i].line + 1} is outside $area.") }
+    }
+    e.refresh()?
+    let is_held = false
+    for link in e.book.sheets[sheet].links { if link.area.touches(area) { is_held = true } }
+    for comment in e.book.sheets[sheet].comments { if area.contains(comment.row, comment.col) { is_held = true } }
+    if is_held { fail error("Notes and links cannot move with their column. Remove them first, or sort by rows.") }
+    let count = area.cols().to_u64()
+    let values = SortValues {}
+    e.look_ahead(sheet, area) { mut now =>
+        for i in 0..criteria.len {
+            let list: Vec<sheet_model.Value> = Vec.with_capacity(count)
+            for col in area.left..=area.right { list.push(criteria[i].value(mut now, sheet, criteria[i].line, col)) }
+            values.lists.push(list)
+        }
+    }?
+    let order = values.order(criteria, count)
+    // The new column of each old one.
+    let places: Vec<u32> = Vec.filled(count, 0)
+    for i in 0..count { places[order[i].to_u64()] = area.left + i.to_u32() }
+    e.split_shared_in(sheet) { row, col => area.contains(row, col) }?
+    let at = e.own_text(sheet)?
+    let moved: Vec<(u32, sheet_model.Cell, sheet_files.CellText)> = []
+    for own in e.cells_in(sheet, area) {
+        let to = places[(own.1 - area.left).to_u64()]
+        if to == own.1 { continue }
+        let .Some(cell) = e.model_cell(sheet, own.0, own.1) else { continue }
+        let text = e.cell_text(sheet, own.0, own.1)? ?? sheet_files.CellText {}
+        let by = to.to_i64() - own.1.to_i64()
+        if text.formula is .Some(formula) {
+            let next = formula.clone()
+            next.text = sheet_formulas.copy_shift(formula.text, 0, by)
+            text.formula = .Some(next)
+        }
+        if cell.has_formula() {
+            let shown = sheet_formulas.copy_shift("${e.book.sheets[sheet].rows.formula(cell) ?? ""}", 0, by)
+            cell.formula_id = e.book.sheets[sheet].rows.add_text(shown)
+        }
+        e.file.texts[at].remove_cell(own.0, own.1) catch { sheet_files.Error { message } => fail error(message) }
+        let _ = e.book.sheets[sheet].rows.remove_cell(own.0, own.1)
+        cell.col = to.to_u16()
+        moved.push((own.0, cell, text))
+    }
+    for (row, cell, text) in moved {
+        e.file.texts[at].set_cell(row, cell.column(), text) catch { sheet_files.Error { message } => fail error(message) }
+        e.book.sheets[sheet].rows.put(row, cell)
+    }
+    e.note_area(sheet, area)
+    let typed: std.BTreeSet<(u32, u32, u32)> = std.BTreeSet.new()
+    for own in e.typed.to_vec_cloned() {
+        let is_inside = own.0.to_u64() == sheet && area.contains(own.1, own.2)
+        let _ = typed.insert((own.0, own.1, if is_inside { places[(own.2 - area.left).to_u64()] } else { own.2 }))
+    }
+    e.typed = typed
+    e.show_moved(sheet, area)?
+    e.touch(sheet, area)
+}

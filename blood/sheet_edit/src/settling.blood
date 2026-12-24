@@ -1,0 +1,371 @@
+/// What is brought in line once after all operations: tables, arrays, the values that charts keep, and widths.
+namespace sheet_edit
+
+/// Makes the column names of tables follow the text in their header cells.
+fn Editor.sync_tables(mut e: Editor) fails { Error } {
+    if e.synced >= e.touched.len() { return }
+    let sheets: std.BTreeSet<u32> = std.BTreeSet.new()
+    for i in e.synced..e.touched.len() { let _ = sheets.insert(e.touched[i].sheet) }
+    let start = e.synced
+    for own in sheets.to_vec_cloned() {
+        let sheet = own.to_u64()
+        for table in e.tables(sheet)? {
+            if table.header_rows == 0 { continue }
+            let header = sheet_model.Area.new(table.area.top, table.area.left, table.area.top, table.area.right)
+            let is_touched = false
+            for i in start..e.touched.len() { if e.touched[i].sheet == own && e.touched[i].area.touches(header) { is_touched = true } }
+            if is_touched { e.sync_table(sheet, table)? }
+        }
+    }
+    e.synced = e.touched.len()
+}
+
+fn Editor.sync_table(mut e: Editor, sheet: u64, table: TableFile) fails { Error } {
+    let names: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let top = table.area.top
+    for col in table.area.left..=table.area.right {
+        let content = e.content_of(sheet, top, col, .Formula)?
+        let name = ""
+        if content is .Value(value) {
+            name = match value {
+                .Text(text) => text.clone()
+                .Number(number) => sheet_parts.format_number(number)
+                .Bool(is_on) => if is_on { "TRUE" } else { "FALSE" }
+                _ => ""
+            }
+            if (value is .Number(_)) || (value is .Bool(_)) { e.set_cell(sheet, top, col, .Value(.Text(name.clone())))? }
+        }
+        let place = e.name_of(sheet, sheet_model.Area.cell(top, col))
+        if sheet_model.trim(name).is_empty() { fail error("$place is a header of table \"${table.name}\" and needs plain text.") }
+        if !seen.insert(std.text.lower(name)) {
+            fail error("$place repeats the header \"$name\". The columns of table \"${table.name}\" need different names.")
+        }
+        names.push(name)
+    }
+    if names == table.columns { return }
+    let at = e.change_part(sheet, table.part)?
+    let root = e.file.package.trees[at].root()
+    if e.file.package.trees[at].child(root, "tableColumns") is .Some(list) {
+        let columns = e.file.package.trees[at].elements(list)
+        for i in 0..std.num.min(columns.len(), names.len()) {
+            if sheet_parts.unescape_text(e.file.package.trees[at].attr(columns[i], "name") ?? "") == names[i] { continue }
+            e.file.package.trees[at].set_attr(columns[i], "name", sheet_parts.escape_text(names[i]))
+        }
+    }
+    let renamed: Vec<sheet_formulas.ColumnRename> = []
+    for i in 0..std.num.min(names.len(), table.columns.len()) {
+        if table.columns[i] == names[i] || table.columns[i].is_empty() { continue }
+        renamed.push(sheet_formulas.ColumnRename { old: table.columns[i].clone(), new: names[i].clone() })
+    }
+    e.states[sheet].tables = .None
+    e.old.slicers = true
+    if renamed.is_empty() { return }
+    e.rewrite_formulas(.SameValues) { own, text =>
+        let out = ""
+        if sheet_formulas.rename_columns_into(mut out, text, table.name, own == .Some(sheet), renamed) { .Some(out) } else { .None }
+    }?
+}
+
+// Formulas that spill
+
+/// Stores a formula that fills an area, and marks it as one that grows with its result.
+fn Editor.store_array(mut e: Editor, sheet: u64, key: sheet_formulas.Key, area: sheet_model.Area) fails { Error } {
+    let mark = e.dynamic_mark()?
+    let .Some(text) = e.cell_text(sheet, key.row, key.col)? else { return }
+    let .Some(cell) = e.model_cell(sheet, key.row, key.col) else { return }
+    let own = text.formula ?? return
+    own.set_attr("t", "array")
+    own.set_attr("ref", "$area")
+    text.formula = .Some(own)
+    text.set_attr("cm", "$mark")
+    e.put(sheet, key.row, text, cell)?
+    e.mark_area(sheet, FilledArea { area, row: key.row, col: key.col })?
+}
+
+const METADATA_ORDER: [str; 7] = [
+    "metadataTypes", "metadataStrings", "mdxMetadata", "futureMetadata", "cellMetadata", "valueMetadata", "extLst",
+]
+const METADATA_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml"
+const EMPTY_METADATA: str = "<metadata xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"/>"
+const SPILL_TYPE: str = "<metadataType name=\"XLDAPR\" minSupportedVersion=\"120000\" copy=\"1\" pasteAll=\"1\" pasteValues=\"1\" merge=\"1\" splitFirst=\"1\" rowColShift=\"1\" clearFormats=\"1\" clearComments=\"1\" assign=\"1\" coerce=\"1\" cellMeta=\"1\"/>"
+const SPILL_FUTURE: str = "<futureMetadata name=\"XLDAPR\" count=\"1\"><bk><extLst><ext uri=\"{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}\"><xda:dynamicArrayProperties xmlns:xda=\"http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray\" fDynamic=\"1\" fCollapsed=\"0\"/></ext></extLst></bk></futureMetadata>"
+
+/// The number of the cell metadata that tells Excel that a formula spills. It is added when it is missing.
+fn Editor.dynamic_mark(mut e: Editor) -> u64 fails { Error } {
+    if e.mark is .Some(known) { return known }
+    let found = e.find_mark() catch { office_files.Error { message } => fail error(message) }
+    e.mark = .Some(found)
+    found
+}
+
+fn Editor.find_mark(mut e: Editor) -> u64 fails { office_files.Error } {
+    let owner = e.file.workbook_part.clone()
+    let part = ""
+    for link in e.file.package.relations(owner)? {
+        if part.is_empty() && link.is("sheetMetadata") && !link.is_external && e.file.package.has(link.path) { part = link.path.clone() }
+    }
+    if part.is_empty() {
+        part = e.file.package.free_name("xl/metadata", "xml")
+        e.file.package.add_part(part, METADATA_TYPE, "${office_files.XML_START}$EMPTY_METADATA")?
+        let _ = e.file.package.relate(owner, "sheetMetadata", .Part(part.clone()))?
+    }
+    let at = e.file.package.open_xml(part)?
+    if known_mark(e.file.package.trees[at]) is .Some(known) { return known }
+    add_mark(mut e.file.package.trees[at])?
+}
+
+/// The number of the type for spilling, counted from 1.
+fn spill_type(x: office_files.Xml) -> Option<u64> {
+    let types = x.child(x.root(), "metadataTypes") ?? return .None
+    let count: u64 = 0
+    for own in x.elements(types) {
+        count += 1
+        if x.attr_is(own, "name", "XLDAPR") { return .Some(count) }
+    }
+    .None
+}
+
+fn known_mark(x: office_files.Xml) -> Option<u64> {
+    let kind = spill_type(x) ?? return .None
+    let marks = x.child(x.root(), "cellMetadata") ?? return .None
+    let count: u64 = 0
+    for own in x.elements(marks) {
+        count += 1
+        let .Some(rc) = x.child(own, "rc") else { continue }
+        if x.whole(rc, "t") == .Some(kind) && x.whole(rc, "v") == .Some(0) { return .Some(count) }
+    }
+    .None
+}
+
+fn add_mark(mut x: office_files.Xml) -> u64 fails { office_files.Error } {
+    let root = x.root()
+    let kind = spill_type(x) ?? 0
+    if kind == 0 {
+        let future = fragment_like(mut x, root, SPILL_FUTURE)?
+        x.insert_ordered(root, future, METADATA_ORDER)
+        let types = x.ensure(root, "metadataTypes", METADATA_ORDER)
+        let own = fragment_like(mut x, root, SPILL_TYPE)?
+        kind = add_counted(mut x, types, own)
+    }
+    let marks = x.ensure(root, "cellMetadata", METADATA_ORDER)
+    let mark = fragment_like(mut x, root, "<bk><rc t=\"$kind\" v=\"0\"/></bk>")?
+    add_counted(mut x, marks, mark)
+}
+
+/// Adds an element to a list that says how many it has, and gives their new number.
+fn add_counted(mut x: office_files.Xml, list: office_files.NodeId, item: office_files.NodeId) -> u64 {
+    x.append(list, item)
+    let count = x.elements(list).len()
+    x.set_attr(list, "count", "$count")
+    count
+}
+
+// Charts
+
+/// More values than anyone can tell apart in a chart.
+const MAX_POINTS: u64 = 20_000
+/// With more changed places than this all charts are looked at.
+const MAX_COMPARED: u64 = 4_096
+
+/// A chart with the cells whose values it keeps.
+struct ChartUse { part: str, places: Vec<sheet_formulas.Place>, sheets: Vec<u64> }
+
+/// What a chart keeps of the cells that a reference names, for programs that can't calculate.
+@derive(Eq, Show)
+struct ChartValues { code: Option<str>, count: u64, points: Vec<(u64, str)> }
+
+fn is_chart_part(part: str) -> bool { part.contains("/charts/chart") && part.ends_with(".xml") }
+
+/// Finds the charts of the workbook with their references.
+fn Editor.find_charts(mut e: Editor) -> Vec<ChartUse> fails { Error } {
+    let found: Vec<ChartUse> = []
+    let holders: Option<std.BTreeMap<str, Vec<u64>>> = .None
+    for part in e.file.package.names() {
+        if !is_chart_part(part) { continue }
+        let known = holders ?? e.chart_sheets()?
+        let at = e.tree(part)?
+        let own = ChartUse { part: part.clone(), places: [], sheets: known.get_cloned(part) ?? [] }
+        holders = .Some(known)
+        for node in chart_references(e.file.package.trees[at]) {
+            if e.chart_place(e.file.package.trees[at], node) is .Some(place) { own.places.push(place) }
+        }
+        found.push(own)
+    }
+    found
+}
+
+fn chart_references(x: office_files.Xml) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    for node in x.descendants(x.root()) { if x.is_element(node) { if is_one_of(x.local(node), ["numRef", "strRef"]) { found.push(node) } } }
+    found
+}
+
+/// The cells of a reference in a chart, unless there are too many.
+fn Editor.chart_place(e: Editor, x: office_files.Xml, node: office_files.NodeId) -> Option<sheet_formulas.Place> {
+    let formula = local_child(x, node, "f") ?? return .None
+    let range: Option<sheet_parts.RangeText> = try sheet_parts.split_range(x.text(formula))
+    let .Some(own) = range else { return .None }
+    let name = own.sheet ?? return .None
+    let sheet = e.book.sheet_index(name) ?? return .None
+    let area = sheet_model.Area.parse(own.cells) ?? return .None
+    if area.cells() > MAX_POINTS { return .None }
+    .Some(sheet_formulas.Place { sheet, area })
+}
+
+fn local_child(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    for own in x.elements(node) { if x.local(own) == name { return .Some(own) } }
+    .None
+}
+
+/// Brings the values that charts keep up to date. After the first time only charts of cells that changed are looked at.
+fn Editor.refresh_charts(mut e: Editor, changed: [sheet_formulas.Key]) fails { Error } {
+    let all = e.charts.is_none() || e.touched.len() + changed.len > MAX_COMPARED
+    let charts = std.mem.replace(mut e.charts, .None) ?? e.find_charts()?
+    for own in charts {
+        let is_hit = all
+        for place in own.places {
+            if is_hit { break }
+            // The number format of the first cell is kept too.
+            if e.states[place.sheet.to_u64()].changed is .Some(area) { if area.touches(place.area) { is_hit = true } }
+            for other in e.touched { if other.sheet == place.sheet && other.area.touches(place.area) { is_hit = true } }
+            for i in 0..changed.len {
+                if changed[i].sheet == place.sheet && place.area.contains(changed[i].row, changed[i].col) { is_hit = true }
+            }
+        }
+        if !is_hit { continue }
+        let at = e.tree(own.part)?
+        let is_changed = false
+        for node in chart_references(e.file.package.trees[at]) {
+            let .Some(place) = e.chart_place(e.file.package.trees[at], node) else { continue }
+            let new = e.chart_values(place, e.file.package.trees[at].local(node) == "numRef")
+            if store_values(mut e.file.package.trees[at], node, new) { is_changed = true }
+        }
+        if is_changed { for sheet in own.sheets { e.states[sheet].is_old = true } }
+    }
+    e.charts = .Some(charts)
+}
+
+fn Editor.chart_values(mut e: Editor, place: sheet_formulas.Place, is_numbers: bool) -> ChartValues {
+    let sheet: view sheet_model.Sheet = e.book.sheets[place.sheet.to_u64()]
+    let area = place.area
+    let made = ChartValues { code: .None, count: area.cells(), points: [] }
+    if is_numbers { made.code = .Some(e.book.style(sheet.style_at(area.top, area.left)).number_format.clone()) }
+    let index: u64 = 0
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            if sheet.rows.cell(row, col) is .Some(cell) {
+                if is_numbers {
+                    if cell.number() is .Some(number) { made.points.push((index, sheet_parts.format_number(number))) }
+                } else if !cell.is_empty() {
+                    made.points.push((index, e.book.shown(sheet, cell, mut e.formats).text))
+                }
+            }
+            index += 1
+        }
+    }
+    made
+}
+
+const REFERENCE_ORDER: [str; 4] = ["f", "numCache", "strCache", "extLst"]
+
+/// The values that a reference in a chart keeps now.
+fn kept_values(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<ChartValues> {
+    let cache = local_child(x, node, name) ?? return .None
+    let own = ChartValues { code: .None, count: 0, points: [] }
+    for item in x.elements(cache) {
+        match x.local(item) {
+            "formatCode" => { own.code = .Some(x.text(item)) }
+            "ptCount" => { own.count = x.whole(item, "val") ?? 0 }
+            "pt" => {
+                let value = local_child(x, item, "v") ?? return .None
+                own.points.push((x.whole(item, "idx") ?? 0, x.text(value)))
+            }
+            _ => return .None
+        }
+    }
+    .Some(own)
+}
+
+/// Puts values into a reference of a chart, and says whether they are other ones than before.
+fn store_values(mut x: office_files.Xml, node: office_files.NodeId, new: ChartValues) -> bool {
+    let name = if x.local(node) == "numRef" { "numCache" } else { "strCache" }
+    if kept_values(x, node, name) is .Some(old) { if old == new { return false } }
+    let cache = x.element_like(node, name)
+    if new.code is .Some(code) {
+        let format = x.element_like(node, "formatCode")
+        x.set_text(format, code)
+        x.append(cache, format)
+    }
+    let count = x.element_like(node, "ptCount")
+    x.set_attr(count, "val", "${new.count}")
+    x.append(cache, count)
+    for (index, text) in new.points {
+        let point = x.element_like(node, "pt")
+        x.set_attr(point, "idx", "$index")
+        let value = x.element_like(node, "v")
+        x.set_text(value, text)
+        x.append(point, value)
+        x.append(cache, point)
+    }
+    for own in x.elements(node) { if is_one_of(x.local(own), ["numCache", "strCache"]) { x.detach(own) } }
+    if local_child(x, node, "f") is .Some(formula) { x.insert_after(formula, cache) } else { x.append(node, cache) }
+    true
+}
+
+// Slicers
+
+fn has_slicer(sheet: sheet_model.Sheet) -> bool {
+    for drawing in sheet.drawings { if drawing.kind is .Slicer(_) { return true } }
+    false
+}
+
+/// The buttons of a slicer are what its column of a table shows, so they are read again when that changed.
+fn Editor.look_at_slicers(mut e: Editor) {
+    if e.old.slicers { return }
+    for sheet in e.book.sheets {
+        for drawing in sheet.drawings {
+            let .Slicer(slicer) = drawing.kind else { continue }
+            let .Table(name) = slicer.view().targets else { continue }
+            for i in 0..e.book.sheets.len() {
+                let .Some(changed) = e.states[i].changed else { continue }
+                for table in e.book.sheets[i].tables {
+                    if table.name != name || !table.area.touches(changed) { continue }
+                    // Filters of other columns decide which buttons have no data.
+                    let is_hit = !table.filter_rules.is_empty()
+                    for col in changed.left..=changed.right {
+                        if !table.area.contains(table.area.top, col) { continue }
+                        if table.columns.get_cloned((col - table.area.left).to_u64()) == .Some(slicer.view().field.clone()) { is_hit = true }
+                    }
+                    if is_hit {
+                        e.old.slicers = true
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Widths
+
+const MAX_TOLD_WIDTHS: u64 = 30
+
+/// Gives columns the width of what they show now.
+fn Editor.fit_columns(mut e: Editor, mut report: EditReport, measure: |str, sheet_model.Font| -> f64) fails { Error } {
+    for own in std.mem.take(mut e.fit) {
+        let sheet = own.sheet.to_u64()
+        let widths = sheet_model.fitting_widths(e.book, own.sheet, own.area) { text, font => measure(text, font) }
+        let told: Vec<str> = []
+        let at = e.change_frame(sheet)?
+        for width in widths {
+            let chars = sheet_parts.format_number(width.chars)
+            for entry in e.split_columns(sheet, width.col, width.col)? {
+                e.file.texts[at].frame.set_attr(entry.entry, "width", chars)
+                e.file.texts[at].frame.set_attr(entry.entry, "customWidth", "1")
+            }
+            if told.len() < MAX_TOLD_WIDTHS { told.push("${sheet_model.col_name(width.col)} $chars") }
+        }
+        if !told.is_empty() { report.steps.push("Widths in ${e.name_of(sheet, own.area)}: ${std.text.join(told, ", ")}.") }
+    }
+}

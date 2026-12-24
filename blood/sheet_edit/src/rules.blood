@@ -1,0 +1,180 @@
+/// Conditional formats and the rules about what people may type, as the frame of a sheet has them.
+namespace sheet_edit
+
+/// The elements of conditional formats and input rules.
+const RULES_WITH_AREAS: [str; 2] = ["conditionalFormatting", "dataValidation"]
+
+/// The areas of a list such as `A1:B2 D4`.
+fn areas_in(list: str) -> Vec<sheet_model.Area> {
+    let found: Vec<sheet_model.Area> = []
+    for word in words_in(list) { if sheet_model.Area.parse(word) is .Some(area) { found.push(area) } }
+    found
+}
+
+fn list_of(areas: [sheet_model.Area]) -> str {
+    let out = ""
+    for i in 0..areas.len {
+        if i > 0 { out.push(" ") }
+        out.push("${areas[i]}")
+    }
+    out
+}
+
+/// The area around several others. Formulas of rules are written for its first cell.
+fn around(areas: [sheet_model.Area]) -> Option<sheet_model.Area> {
+    if areas.len == 0 { return .None }
+    let all = areas[0]
+    for i in 1..areas.len { all = all.union(areas[i]) }
+    .Some(all)
+}
+
+/// What is left of an area after another one is cut out.
+fn subtract(area: sheet_model.Area, other: sheet_model.Area) -> Vec<sheet_model.Area> {
+    let .Some(cut) = area.intersect(other) else { return [area] }
+    let left: Vec<sheet_model.Area> = []
+    if area.top < cut.top { left.push(sheet_model.Area.new(area.top, area.left, cut.top - 1, area.right)) }
+    if cut.bottom < area.bottom { left.push(sheet_model.Area.new(cut.bottom + 1, area.left, area.bottom, area.right)) }
+    if area.left < cut.left { left.push(sheet_model.Area.new(cut.top, area.left, cut.bottom, cut.left - 1)) }
+    if cut.right < area.right { left.push(sheet_model.Area.new(cut.top, cut.right + 1, cut.bottom, area.right)) }
+    left
+}
+
+/// The areas of a rule as they are written: in an attribute, or in an element in newer rules.
+fn rule_areas(x: office_files.Xml, rule: office_files.NodeId) -> Option<str> {
+    if x.attr(rule, "sqref") is .Some(list) { return .Some(list) }
+    for e in x.elements(rule) { if x.local(e) == "sqref" { return .Some(x.text(e)) } }
+    .None
+}
+
+fn set_rule_areas(mut x: office_files.Xml, rule: office_files.NodeId, list: str) {
+    if x.has_attr(rule, "sqref") {
+        x.set_attr(rule, "sqref", list)
+        return
+    }
+    for e in x.elements(rule) {
+        if x.local(e) == "sqref" {
+            x.set_text(e, list)
+            return
+        }
+    }
+}
+
+/// The rules of some kinds in a tree, old and new ones, that have areas.
+fn rules_in(x: office_files.Xml, root: office_files.NodeId, kinds: [str]) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    let at: Option<office_files.NodeId> = .Some(root)
+    while at is .Some(e) {
+        if x.is_element(e) { if is_one_of(x.local(e), kinds) && rule_areas(x, e).is_some() { found.push(e) } }
+        at = x.next_inside(root, e)
+    }
+    found
+}
+
+fn is_one_of(name: str, names: [str]) -> bool {
+    for i in 0..names.len { if names[i] == name { return true } }
+    false
+}
+
+const RULE_FORMULAS: [str; 4] = ["formula", "formula1", "formula2", "f"]
+
+/// The elements with a formula in a rule, or anything else.
+fn formulas_in(x: office_files.Xml, root: office_files.NodeId, names: [str]) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    let at: Option<office_files.NodeId> = .Some(root)
+    while at is .Some(e) {
+        if x.is_element(e) { if is_one_of(x.local(e), names) && x.first_element(e).is_none() { found.push(e) } }
+        at = x.next_inside(root, e)
+    }
+    found
+}
+
+/// Takes an element out of its list, and the list too when nothing is left in it.
+fn drop_item(mut x: office_files.Xml, item: office_files.NodeId) {
+    let holder = x.parent(item)
+    x.detach(item)
+    let .Some(list) = holder else { return }
+    if x.first_element(list).is_none() {
+        // An extension without content is not one that others can read.
+        if is_one_of(x.local(list), ["dataValidations", "conditionalFormattings", "ext", "extLst"]) { drop_item(mut x, list) }
+        return
+    }
+    if x.whole(list, "count") is .Some(count) { x.set_attr(list, "count", "${count.saturating_sub(1)}") }
+}
+
+/// Takes an area out of the rules of one kind, and drops rules that have nothing left.
+fn Editor.clear_rules(mut e: Editor, sheet: u64, kind: str, area: sheet_model.Area) fails { Error } {
+    let at = e.text(sheet)?
+    let changed: Vec<(office_files.NodeId, Vec<sheet_model.Area>, sheet_model.Area)> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    for rule in rules_in(x, x.root(), [kind.clone()]) {
+        let old = areas_in(rule_areas(x, rule) ?? "")
+        let left: Vec<sheet_model.Area> = []
+        let is_hit = false
+        for own in old {
+            if own.touches(area) { is_hit = true }
+            for part in subtract(own, area) { left.push(part) }
+        }
+        if is_hit { if around(old) is .Some(first) { changed.push((rule, left, first)) } }
+    }
+    if changed.is_empty() { return }
+    let _ = e.change_frame(sheet)?
+    for (rule, left, first) in changed {
+        let .Some(now) = around(left) else {
+            drop_item(mut e.file.texts[at].frame, rule)
+            continue
+        }
+        // Formulas are written for the first cell of a rule, which can be cut out.
+        shift_rule(mut e.file.texts[at].frame, rule, now.top.to_i64() - first.top.to_i64(), now.left.to_i64() - first.left.to_i64())
+        set_rule_areas(mut e.file.texts[at].frame, rule, list_of(left))
+    }
+}
+
+/// Rewrites the formulas of a rule whose first cell is another one now.
+fn shift_rule(mut x: office_files.Xml, rule: office_files.NodeId, rows: i64, cols: i64) {
+    if rows == 0 && cols == 0 { return }
+    for formula in formulas_in(x, rule, RULE_FORMULAS) {
+        let new = ""
+        if sheet_formulas.wrapping_shift_into(mut new, x.text(formula), rows, cols) { x.set_text(formula, new) }
+    }
+}
+
+// Merged cells
+
+/// Merges the cells of each area. They must not lie over others.
+fn Editor.add_merges(mut e: Editor, sheet: u64, areas: [sheet_model.Area]) fails { Error } {
+    if areas.len == 0 { return }
+    let count = e.merges(sheet)?.len() + areas.len
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    let list = e.file.texts[at].frame.ensure(root, "mergeCells", sheet_files.ORDER)
+    for i in 0..areas.len {
+        let item = e.file.texts[at].frame.element_like(list, "mergeCell")
+        e.file.texts[at].frame.set_attr(item, "ref", "${areas[i]}")
+        e.file.texts[at].frame.append(list, item)
+    }
+    e.file.texts[at].frame.set_attr(list, "count", "$count")
+    e.states[sheet].merges = .None
+}
+
+/// Takes the merged cells apart that touch an area, and gives their number.
+fn Editor.remove_merges(mut e: Editor, sheet: u64, area: sheet_model.Area) -> u64 fails { Error } {
+    if !e.has_merges(sheet, area)? { return 0 }
+    let at = e.change_frame(sheet)?
+    e.states[sheet].merges = .None
+    let root = e.file.texts[at].frame.root()
+    let .Some(list) = e.file.texts[at].frame.child(root, "mergeCells") else { return 0 }
+    let gone: u64 = 0
+    let left: u64 = 0
+    for item in e.file.texts[at].frame.elements(list) {
+        let own = sheet_model.Area.parse(e.file.texts[at].frame.attr(item, "ref") ?? "")
+        let is_gone = match own { .Some(found) => found.touches(area), .None => false }
+        if is_gone {
+            e.file.texts[at].frame.detach(item)
+            gone += 1
+        } else {
+            left += 1
+        }
+    }
+    if left == 0 { e.file.texts[at].frame.detach(list) } else { e.file.texts[at].frame.set_attr(list, "count", "$left") }
+    gone
+}

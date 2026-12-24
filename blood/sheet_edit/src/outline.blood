@@ -1,0 +1,367 @@
+/// Groups of rows and columns that can be closed.
+///
+/// The file gives each row and column a level. A group is the lines next to each other with a higher level than the one beside
+/// them, and that one is marked when its group is closed.
+namespace sheet_edit
+
+/// The deepest level. The buttons of Excel count one more, since lines without a group are 1.
+const MAX_LEVEL: u8 = 7
+
+/// What the file says about a row, or about columns that look the same.
+@derive(Copy, Eq, Show)
+struct Line { first: u32, last: u32, level: u8 = 0, hidden: bool = false, collapsed: bool = false }
+
+fn Line.is_plain(l: Line) -> bool { l.level == 0 && !l.hidden && !l.collapsed }
+
+/// Lines in order, with those left out that the file says nothing about.
+struct Lines { all: Vec<Line> }
+
+/// Whether lines are rows or columns.
+@derive(Copy, Eq, Show)
+enum LineKind { Rows, Columns }
+
+/// How far lines go that the file says nothing about.
+@derive(Copy, Eq)
+enum Gaps { Single, Together }
+
+fn LineKind.count(k: LineKind) -> u32 { if k == .Rows { sheet_model.MAX_ROWS } else { sheet_model.MAX_COLS } }
+
+/// The place of the first line that ends at `line` or after it.
+fn Lines.place(own: Lines, line: u32) -> u64 {
+    let (low, high) = (0u64, own.all.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if own.all[middle].last < line { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn Lines.at(own: Lines, line: u32) -> Option<Line> {
+    let found = own.all.get_cloned(own.place(line))?
+    if found.first <= line { .Some(found) } else { .None }
+}
+
+fn Lines.level(own: Lines, line: u32) -> u8 { match own.at(line) { .Some(found) => found.level, .None => 0 } }
+
+/// The highest level of the lines next to this one whose group it closes, or 0.
+fn Lines.group_of(own: Lines, line: u32, is_after: bool) -> u8 {
+    if is_after && line == 0 { return 0 }
+    let level = own.level(if is_after { line - 1 } else { line + 1 })
+    if level > own.level(line) { level } else { 0 }
+}
+
+/// The lines from one to another, with those that the file says nothing about.
+fn Lines.within(own: Lines, first: u32, last: u32, gaps: Gaps) -> Vec<Line> {
+    let found: Vec<Line> = []
+    let next = first
+    for i in own.place(first)..own.all.len() {
+        let line = own.all[i]
+        if line.first > last { break }
+        line.first = std.num.max(line.first, first)
+        line.last = std.num.min(line.last, last)
+        if line.first > next { fill_gap(mut found, next, line.first - 1, gaps) }
+        found.push(line)
+        next = line.last + 1
+    }
+    if next <= last { fill_gap(mut found, next, last, gaps) }
+    found
+}
+
+fn fill_gap(mut found: Vec<Line>, first: u32, last: u32, gaps: Gaps) {
+    if gaps == .Together { found.push(Line { first, last }) } else { for at in first..=last { found.push(Line { first: at, last: at }) } }
+}
+
+fn Editor.change_outline(mut e: Editor, op: OutlineChange) -> str fails { Error } {
+    if op.rows.is_some() && op.columns.is_some() { fail error("Give \"rows\" or \"columns\", not both.") }
+    if (op.level ?? 0) > MAX_LEVEL.to_u32() { fail error("\"level\" is 0 for no group, up to $MAX_LEVEL.") }
+    if op.level.is_some() && op.by.is_some() { fail error("Give \"level\" or \"by\", not both.") }
+    let kind: LineKind = if op.columns.is_some() { .Columns } else { .Rows }
+    let sheet: u64 = 0
+    let area: Option<sheet_model.Area> = .None
+    let lines = if op.rows.is_some() { op.rows.clone() } else { op.columns.clone() }
+    if lines is .Some(text) {
+        // One line can be written alone.
+        let (own, place) = e.place(if text.contains(":") { text.clone() } else { "$text:${after_sheet(text)}" }, op.sheet)?
+        sheet = own
+        area = .Some(place)
+    } else {
+        sheet = e.sheet_for(op.sheet)?
+    }
+    let _ = e.text(sheet)?
+    let steps: Vec<str> = []
+    if op.summary_below.is_some() || op.summary_right.is_some() {
+        let at = e.change_frame(sheet)?
+        let properties = e.file.texts[at].frame.ensure(e.file.texts[at].frame.root(), "sheetPr", sheet_files.ORDER)
+        let own = e.file.texts[at].frame.ensure(properties, "outlinePr", PROPERTY_PARTS)
+        set_flag(mut e.file.texts[at].frame, own, "summaryBelow", op.summary_below, .On)
+        set_flag(mut e.file.texts[at].frame, own, "summaryRight", op.summary_right, .On)
+        steps.push("Changed where totals stand.")
+    }
+    if area is .Some(place) {
+        let (first, last) = if kind == .Columns { (place.left, place.right) } else { (place.top, place.bottom) }
+        // Naming the lines is enough to group them.
+        let by = op.by
+        if by.is_none() && op.level.is_none() && op.collapsed.is_none() { by = .Some(1) }
+        let level = op.level
+        if op.clear { level = .Some(0) }
+        e.group_lines(sheet, kind, (first, last), by, level)?
+        if op.collapsed is .Some(is_closed) { e.close_group(sheet, kind, (first, last), is_closed)? }
+        steps.push("Changed the groups of ${e.name_of(sheet, place)}.")
+    } else if op.clear {
+        for own in [LineKind.Rows, LineKind.Columns] {
+            let changed: Vec<Line> = []
+            for line in e.lines_of(sheet, own, (0, own.count() - 1))?.all {
+                if line.level == 0 && !line.collapsed { continue }
+                changed.push(Line { first: line.first, last: line.last, hidden: line.hidden && line.level == 0 })
+            }
+            e.write_lines(sheet, own, changed)?
+            e.set_depth(sheet, own, 0)?
+        }
+        steps.push("Took all groups apart.")
+    } else if op.by.is_some() || op.level.is_some() || op.collapsed.is_some() {
+        fail error("Name the lines with \"rows\" or \"columns\".")
+    }
+    if op.show_rows is .Some(shown) {
+        e.show_levels(sheet, .Rows, shown)?
+        steps.push("Showed $shown levels.")
+    }
+    if op.show_columns is .Some(shown) {
+        e.show_levels(sheet, .Columns, shown)?
+        steps.push("Showed $shown levels.")
+    }
+    if steps.is_empty() { fail error("Say what to group, such as \"rows\": \"2:5\".") }
+    std.text.join(steps, " ")
+}
+
+/// Whether the line with the total stands after its group.
+fn Editor.is_total_after(mut e: Editor, sheet: u64, kind: LineKind) -> bool fails { Error } {
+    let at = e.text(sheet)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    match x.path(x.root(), ["sheetPr", "outlinePr"]) {
+        .Some(own) => x.flag(own, if kind == .Columns { "summaryRight" } else { "summaryBelow" }) ?? true
+        .None => true
+    }
+}
+
+/// The lines that the file has settings for: those from one to another, and one more on each side.
+fn Editor.lines_of(mut e: Editor, sheet: u64, kind: LineKind, near: (u32, u32)) -> Lines fails { Error } {
+    let found = Lines { all: [] }
+    if kind == .Rows {
+        let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+        for place in rows.range(near.0.saturating_sub(1), std.num.min(near.1 + 1, sheet_model.MAX_ROWS - 1)) {
+            let row = rows.row(place)
+            found.all.push(Line { first: place.number, last: place.number, level: row.level, hidden: row.hidden, collapsed: row.collapsed })
+        }
+        return found
+    }
+    let at = e.text(sheet)?
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let .Some(list) = x.child(x.root(), "cols") else { return found }
+    let nodes = x.elements(list)
+    let entries: Vec<(u64, u64, u64)> = []
+    for i in 0..nodes.len() {
+        let (min, max) = (x.whole(nodes[i], "min") ?? 0, std.num.min(x.whole(nodes[i], "max") ?? 0, sheet_model.MAX_COLS.to_u64()))
+        if min > 0 && min <= max { entries.push((min, i, max)) }
+    }
+    entries.sort()
+    let next: u64 = 1
+    for (min, i, max) in entries {
+        // As in [[split_entries]], one that lies over others loses what those have.
+        let start = std.num.max(min, next)
+        if start > max { continue }
+        let item = nodes[i]
+        found.all.push(Line {
+            first: (start - 1).to_u32(), last: (max - 1).to_u32()
+            level: std.num.min(x.whole(item, "outlineLevel") ?? 0, MAX_LEVEL.to_u64()).to_u8()
+            hidden: x.flag(item, "hidden") ?? false, collapsed: x.flag(item, "collapsed") ?? false
+        })
+        next = max + 1
+    }
+    found
+}
+
+/// Puts lines into the file and the model. They are in order.
+fn Editor.write_lines(mut e: Editor, sheet: u64, kind: LineKind, lines: [Line]) fails { Error } {
+    if lines.len == 0 { return }
+    if kind == .Columns {
+        e.write_columns(sheet, lines)?
+        return
+    }
+    let at = e.own_text(sheet)?
+    for i in 0..lines.len {
+        let line = lines[i]
+        let old = Line { first: line.first, last: line.last }
+        if e.book.sheets[sheet].rows.get(line.first) is .Some(row) {
+            old.level = row.level
+            old.hidden = row.hidden
+            old.collapsed = row.collapsed
+        }
+        if old == line { continue }
+        let level: Option<str> = if line.level == 0 { .None } else { .Some("${line.level}") }
+        let on: Option<str> = .Some("1")
+        if old.level != line.level { e.set_row(at, line.first, "outlineLevel", level)? }
+        if old.hidden != line.hidden { e.set_row(at, line.first, "hidden", if line.hidden { on } else { .None })? }
+        if old.collapsed != line.collapsed { e.set_row(at, line.first, "collapsed", if line.collapsed { on } else { .None })? }
+        e.book.sheets[sheet].rows.edit_row(line.first) { mut own =>
+            own.level = line.level
+            own.hidden = line.hidden
+            own.collapsed = line.collapsed
+        }
+    }
+    // Totals can leave out hidden rows.
+    e.touch(sheet, sheet_model.Area.new(lines[0].first, 0, lines[lines.len - 1].last, sheet_model.MAX_COLS - 1))
+}
+
+fn Editor.write_columns(mut e: Editor, sheet: u64, lines: [Line]) fails { Error } {
+    let width = sheet_parts.format_number(e.default_width(sheet))
+    let entries = e.split_columns(sheet, lines[0].first, lines[lines.len - 1].last)?
+    let at = e.text(sheet)?
+    let k: u64 = 0
+    for own in entries {
+        while k < lines.len && lines[k].last < own.first { k += 1 }
+        if k < lines.len && lines[k].first <= own.first && lines[k].last >= own.last {
+            write_line(mut e.file.texts[at].frame, own.entry, lines[k], width)
+            continue
+        }
+        // Only an entry that was made for columns without one can be larger than the lines in it.
+        if e.file.texts[at].frame.attrs(own.entry).len() > 2 { continue }
+        let i = k
+        while i < lines.len && lines[i].first <= own.last {
+            let entry = e.file.texts[at].frame.element_like(own.entry, "col")
+            set_span(
+                mut e.file.texts[at].frame, entry, std.num.max(lines[i].first, own.first).to_u64() + 1
+                std.num.min(lines[i].last, own.last).to_u64() + 1,
+            )
+            write_line(mut e.file.texts[at].frame, entry, lines[i], width)
+            e.file.texts[at].frame.insert_before(own.entry, entry)
+            i += 1
+        }
+        e.file.texts[at].frame.detach(own.entry)
+    }
+}
+
+fn write_line(mut x: office_files.Xml, entry: office_files.NodeId, line: Line, width: str) {
+    if line.level == 0 { x.remove_attr(entry, "outlineLevel") } else { x.set_attr(entry, "outlineLevel", "${line.level}") }
+    set_flag(mut x, entry, "hidden", .Some(line.hidden), .Off)
+    set_flag(mut x, entry, "collapsed", .Some(line.collapsed), .Off)
+    if !x.has_attr(entry, "width") { x.set_attr(entry, "width", width) }
+}
+
+/// Changes the level of lines, deeper or less deep by a number or to a given one.
+fn Editor.group_lines(
+    mut e: Editor, sheet: u64, kind: LineKind, lines: (u32, u32), by: Option<i64>, level: Option<u32>,
+) fails { Error } {
+    if by.is_none() && level.is_none() { return }
+    let is_after = e.is_total_after(sheet, kind)?
+    let new = e.lines_of(sheet, kind, lines)?.within(lines.0, lines.1, if kind == .Rows { .Single } else { .Together })
+    let deepest: u8 = 0
+    for line in mut new {
+        let old = line.level
+        if level is .Some(own) { line.level = own.to_u8() } else {
+            let sum = std.num.max(old.to_i64() + (by ?? 0), 0)
+            if sum > MAX_LEVEL.to_i64() { fail error("Groups can be at most $MAX_LEVEL levels deep.") }
+            line.level = sum.to_u8()
+        }
+        deepest = std.num.max(deepest, line.level)
+        // Nothing is left to open them with, so lines without a group are shown again.
+        line.hidden = line.hidden && (old == 0 || line.level > 0)
+    }
+    e.write_lines(sheet, kind, new)?
+    if deepest > 0 { e.set_depth(sheet, kind, deepest)? }
+    if !is_after && lines.0 == 0 || is_after && lines.1 + 1 == kind.count() { return }
+    let beside = if is_after { lines.1 + 1 } else { lines.0 - 1 }
+    let now = e.lines_of(sheet, kind, lines)?
+    // The line beside them may have closed a group that is not there any more.
+    if now.group_of(beside, is_after) > 0 { return }
+    if now.at(beside) is .Some(line) {
+        if !line.collapsed { return }
+        line.collapsed = false
+        if line.first != beside { line.first = beside; line.last = beside }
+        e.write_lines(sheet, kind, [line])?
+    }
+}
+
+/// Notes how many levels the sheet has at least, which is how much room Excel leaves for them. 0 takes the note away.
+fn Editor.set_depth(mut e: Editor, sheet: u64, kind: LineKind, depth: u8) fails { Error } {
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    let format = e.file.texts[at].frame.ensure(root, "sheetFormatPr", sheet_files.ORDER)
+    if !e.file.texts[at].frame.has_attr(format, "defaultRowHeight") { e.file.texts[at].frame.set_attr(format, "defaultRowHeight", "15") }
+    let name = if kind == .Columns { "outlineLevelCol" } else { "outlineLevelRow" }
+    if depth == 0 { e.file.texts[at].frame.remove_attr(format, name) }
+    else if (e.file.texts[at].frame.whole(format, name) ?? 0) < depth.to_u64() { e.file.texts[at].frame.set_attr(format, name, "$depth") }
+}
+
+/// Closes or opens a group. Groups inside of it that are closed stay closed.
+fn Editor.close_group(mut e: Editor, sheet: u64, kind: LineKind, span: (u32, u32), is_closed: bool) fails { Error } {
+    let is_after = e.is_total_after(sheet, kind)?
+    let known = e.lines_of(sheet, kind, span)?
+    let lines = known.within(span.0, span.1, if kind == .Rows { .Single } else { .Together })
+    let has_group = false
+    let own: u8 = MAX_LEVEL
+    for line in lines {
+        if line.level > 0 { has_group = true }
+        own = std.num.min(own, line.level)
+    }
+    if !has_group { fail error("These lines are not a group. Group them first.") }
+    if is_closed {
+        for line in mut lines { line.hidden = true }
+    } else {
+        // From the line with the total on. The level of the closed group that the next lines belong to.
+        if is_after { lines.reverse() }
+        let closed: Option<u8> = .None
+        for line in mut lines {
+            if closed is .Some(level) { if line.level < level { closed = .None } }
+            if line.collapsed && closed.is_none() {
+                line.hidden = false
+                closed = .Some(line.level + 1)
+                continue
+            }
+            line.hidden = closed.is_some() && line.level > own
+        }
+        if is_after { lines.reverse() }
+    }
+    let changed: Vec<Line> = []
+    if !is_after && span.0 > 0 { changed.push(known.beside(span.0 - 1, is_closed)) }
+    for line in lines { changed.push(line) }
+    if is_after && span.1 + 1 < kind.count() { changed.push(known.beside(span.1 + 1, is_closed)) }
+    e.write_lines(sheet, kind, changed)?
+}
+
+/// The line beside a group, marked for one that is closed or open.
+fn Lines.beside(own: Lines, line: u32, is_closed: bool) -> Line {
+    let known = own.at(line) ?? Line { first: line, last: line }
+    known.first = line
+    known.last = line
+    known.collapsed = is_closed
+    known
+}
+
+/// Shows the lines up to a level, as the numbered buttons of Excel do.
+fn Editor.show_levels(mut e: Editor, sheet: u64, kind: LineKind, shown: u32) fails { Error } {
+    let most = MAX_LEVEL.to_u32() + 1
+    if shown < 1 || shown > most { fail error("There are 1 to $most levels to show.") }
+    let level = shown.to_u8()
+    let is_after = e.is_total_after(sheet, kind)?
+    let known = e.lines_of(sheet, kind, (0, kind.count() - 1))?
+    let changed: Vec<Line> = []
+    for i in 0..known.all.len() {
+        let line = known.all[i]
+        if line.level > 0 {
+            line.hidden = line.level >= level
+            if !is_after && line.first > 0 && known.at(line.first - 1).is_none() { known.close_beside(mut changed, line.first - 1, is_after, level) }
+        }
+        let group = known.group_of(if is_after { line.first } else { line.last }, is_after)
+        line.collapsed = group > 0 && group >= level
+        if line != known.all[i] { changed.push(line) }
+        if line.level > 0 && is_after && line.last + 1 < kind.count() && known.at(line.last + 1).is_none() {
+            known.close_beside(mut changed, line.last + 1, is_after, level)
+        }
+    }
+    e.write_lines(sheet, kind, changed)?
+}
+
+/// Marks a line that the file doesn't have yet as one whose group is closed. A total can stand on it.
+fn Lines.close_beside(own: Lines, mut changed: Vec<Line>, line: u32, is_after: bool, shown: u8) {
+    if own.group_of(line, is_after) >= shown { changed.push(Line { first: line, last: line, collapsed: true }) }
+}

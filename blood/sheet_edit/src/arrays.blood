@@ -1,0 +1,98 @@
+/// Formulas that fill a fixed area together, and input rules that are copied to other cells.
+namespace sheet_edit
+
+/// Puts one formula into an area, whose cells show the parts of its result.
+fn Editor.set_array(mut e: Editor, op: SetCells) -> str fails { Error } {
+    let (sheet, area) = e.place(op.range ?? "", op.sheet)?
+    check_size(area)?
+    let formula = ""
+    if op.value is .Some(value) {
+        let text = sheet_model.trim(value.as_str() ?? "")
+        if text.starts_with("=") { formula = text[1..].clone() }
+    }
+    if formula.is_empty() { fail error("Give one formula as \"value\" for the whole \"range\" of an array.") }
+    if e.has_merges(sheet, area)? { fail error("Merged cells cannot be part of an array formula. Unmerge them first.") }
+    if !area.is_cell() && e.has_table(sheet, area)? { fail error("A table cannot have a formula that fills several cells.") }
+    for row in area.top..=area.bottom { for col in area.left..=area.right { e.set_cell(sheet, row, col, .Empty)? } }
+    let (row, col) = (area.top, area.left)
+    e.set_cell(sheet, row, col, .Formula(formula))?
+    // Its area is given, so it does not grow with its result.
+    let _ = e.typed.remove((sheet.to_u32(), row, col))
+    let text = e.cell_text(sheet, row, col)? ?? sheet_files.CellText {}
+    let own = text.formula ?? sheet_files.FormulaText { text: "" }
+    own.set_attr("t", "array")
+    own.set_attr("ref", "$area")
+    text.formula = .Some(own)
+    let cell = e.book.sheets[sheet].rows.cell_or_new(row, col)
+    cell.extra_id = e.book.sheets[sheet].rows.add_extra(sheet_model.CellExtra { array: .Some(area) })
+    e.put(sheet, row, text, cell)?
+    e.mark_area(sheet, FilledArea { area, row, col })?
+    e.touch(sheet, area)
+    "Set ${e.name_of(sheet, area)} to one formula."
+}
+
+/// Gives cells the input rules of others. Cells without a rule take theirs away.
+fn Editor.copy_checks(
+    mut e: Editor, from: u64, source: sheet_model.Area, to: u64, target: sheet_model.Area,
+) -> str fails { Error } {
+    let down = tiles(target.rows(), source.rows())
+    let across = tiles(target.cols(), source.cols())
+    check_size(sheet_model.Area.new(0, 0, down - 1, across - 1))?
+    let bottom = target.top.to_u64() + down.to_u64() * source.rows().to_u64() - 1
+    let right = target.left.to_u64() + across.to_u64() * source.cols().to_u64() - 1
+    if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() {
+        fail error("The copy runs past the edge of the sheet.")
+    }
+    let filled = sheet_model.Area.new(target.top, target.left, bottom.to_u32(), right.to_u32())
+    let at = e.text(from)?
+    let new: Vec<str> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let places_left = MAX_COPIED_PLACES
+    if x.child(x.root(), "dataValidations") is .Some(list) {
+        for check in x.elements(list) {
+            let old = areas_in(x.attr(check, "sqref") ?? "")
+            let parts: Vec<sheet_model.Area> = []
+            for own in old { if own.intersect(source) is .Some(part) { parts.push(part) } }
+            let .Some(first) = around(old) else { continue }
+            if parts.is_empty() { continue }
+            let count = parts.len() * down.to_u64() * across.to_u64()
+            if count > places_left { fail error("The input rules would lie in too many places. Copy them to fewer cells.") }
+            places_left -= count
+            let places: Vec<sheet_model.Area> = Vec.with_capacity(count)
+            for tile in 0..down.to_u64() * across.to_u64() {
+                let top = target.top + (tile / across.to_u64()).to_u32() * source.rows()
+                let left = target.left + (tile % across.to_u64()).to_u32() * source.cols()
+                for part in parts {
+                    places.push(sheet_model.Area.new(
+                        part.top - source.top + top, part.left - source.left + left, part.bottom - source.top + top, part.right - source.left + left,
+                    ))
+                }
+            }
+            // Formulas are written for the corner of all cells of a rule.
+            let own = around(places) ?? continue
+            let copy = office_files.Xml.parse("<rules/>", .Sheet) catch { office_files.Error { message } => fail error(message) }
+            let root = copy.root()
+            let node = copy.import(x, check) catch { office_files.Error { message } => fail error(message) }
+            copy.append(root, node)
+            shift_rule(mut copy, node, own.top.to_i64() - first.top.to_i64(), own.left.to_i64() - first.left.to_i64())
+            copy.set_attr(node, "sqref", list_of(places))
+            for attr in copy.attrs(node) { if attr.local() == "uid" { copy.remove_attr(node, attr.name) } }
+            new.push(copy.outer(node))
+        }
+    }
+    e.clear_rules(to, "dataValidation", filled)?
+    if !new.is_empty() {
+        let own = e.change_frame(to)?
+        let root = e.file.texts[own].frame.root()
+        let list = e.file.texts[own].frame.ensure(root, "dataValidations", sheet_files.ORDER)
+        for text in new {
+            let node = fragment_like(mut e.file.texts[own].frame, list, text) catch { office_files.Error { message } => fail error(message) }
+            e.file.texts[own].frame.append(list, node)
+        }
+        e.file.texts[own].frame.set_attr(list, "count", "${e.file.texts[own].frame.elements(list).len()}")
+    }
+    "Copied ${new.len()} input rules to ${e.name_of(to, filled)}."
+}
+
+/// Areas that copied input rules may have, all together.
+const MAX_COPIED_PLACES: u64 = 1_000_000

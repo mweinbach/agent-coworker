@@ -1,0 +1,179 @@
+/// What is done otherwise than in Rust on purpose, as the list in `lib.blood` says, and operations and files that ask for
+/// too much.
+namespace sheet_edit
+
+test "a totals row stays out of the filter when a table grows sideways" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"set","range":"A1","values":[["Item","Cost"],["Desk",5],["Lamp",3]]},{"op":"add_table","range":"A1:B3","name":"Costs"}"#)?
+    e.does(r#"{"op":"change_table","name":"Costs","totals":true,"column_totals":{"Item":"Total","Cost":"sum"}}"#)?
+    e.does(r#"{"op":"resize_table","name":"Costs","range":"S!A1:C4"}"#)?
+    let table = e.part("xl/tables/table1.xml")?
+    assert table.contains(" ref=\"A1:C4\"") && table.contains("<autoFilter ref=\"A1:C3\"")
+    assert e.row("S", "A4:C4") == "Total|8|"
+    // Without the row and with it again, a label is still a label.
+    e.does(r#"{"op":"change_table","name":"Costs","totals":false}"#)?
+    e.does(r#"{"op":"change_table","name":"Costs","totals":true}"#)?
+    assert e.row("S", "A4:C4") == "Total|8|"
+}
+
+test "a table that loses its first columns keeps the filters of the others" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"set","range":"A1","values":[["A","B","C"],[1,2,3],[4,5,6]]},{"op":"add_table","range":"A1:C3","name":"T"}"#)?
+    e.does(r#"{"op":"auto_filter","range":"A1:C3","columns":[{"column":"A","where":[">0"]},{"column":"C","values":["6"]}]}"#)?
+    assert e.part("xl/tables/table1.xml")?.contains("colId=\"2\"")
+    e.does(r#"{"op":"resize_table","name":"T","range":"S!B1:C3"}"#)?
+    let table = e.part("xl/tables/table1.xml")?
+    assert count_of(table, "<filterColumn") == 1 && table.contains("colId=\"1\"")
+}
+
+test "a conditional format has the borders that were asked for" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"conditional_format","range":"B2:B4","rule":{"type":"cell","operator":">","value":2},"format":{"borders":{"top":"thin #FF0000","bottom":"thin #00FF00"}}}"#)?
+    let styles = e.part("xl/styles.xml")?
+    let own = styles[styles.find("<dxf")?..]
+    assert own.contains("FFFF0000") && own.contains("FF00FF00")
+    e.does(r#"{"op":"clear_conditional_formats","range":"A:XFD"}"#)?
+    assert !e.part(SHEET1)?.contains("conditionalFormatting")
+}
+
+test "choices and messages of an input rule are written as they are read" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"validation","range":"B2","type":"list","list":["Open",3.0,2.5],"message":"a_x000A_b"}"#)?
+    let sheet = e.part(SHEET1)?
+    assert sheet.contains("Open,3,2.5") && sheet.contains("prompt=\"a_x005F_x000A_b\"")
+    let failed = e.failure(r#"{"op":"copy","from":"B2:B4","to":"E1048575","what":"validation"}"#)
+    assert failed == "Operation 1 (copy): The copy runs past the edge of the sheet. Nothing was changed."
+}
+
+test "print areas can have commas in their names" {
+    let e = new_book(["a,b"])?
+    e.does(r#"{"op":"page_setup","sheet":"a,b","print_area":"'a,b'!A1:B2,'a,b'!D4"}"#)?
+    assert e.part("xl/workbook.xml")?.contains("'a,b'!$$A$$1:$$B$$2,'a,b'!$$D$$4")
+    let many = "A1"
+    for i in 1u32..101 { many.push(",A${i * 2 + 1}") }
+    assert !e.failure("{\"op\":\"page_setup\",\"sheet\":\"a,b\",\"print_area\":\"$many\"}").is_empty()
+}
+
+test "only letters of a typed text get a look of their own" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"set","range":"A1","values":[["a_x0041_b","=\"text\""],["other",null]]},{"op":"set","range":"D1","value":"=SEQUENCE(3)&\"x\""}"#)?
+    let refused = "has no text of its own. Only parts of a typed text can have another look. Nothing was changed."
+    for (cell, letter) in [("B1", "S!B1"), ("D2", "S!D2")] {
+        assert e.failure("{\"op\":\"format_text\",\"range\":\"$cell\",\"start\":1,\"length\":1,\"bold\":true}") == "Operation 1 (format_text): $letter $refused"
+    }
+    e.does(r#"{"op":"format_text","range":"A1","start":2,"length":7,"bold":true}"#)?
+    assert e.row("S", "A1") == "a_x0041_b"
+    assert e.part(SHEET1)?.contains("<t>_x005F_x0041_</t>")
+}
+
+test "numbers that are no numbers are texts" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"set","range":"A1","value":"1e999","as_typed":true}"#)?
+    assert e.row("S", "A1") == "1e999"
+    e.does(r#"{"op":"document_properties","custom":{"Big":3000000000,"Part":2.5,"Small":3}}"#)?
+    let own = e.part("docProps/custom.xml")?
+    assert own.contains(">3000000000</vt:r8>") && own.contains(">2.5</vt:r8>") && own.contains(">3</vt:i4>")
+}
+
+test "names of cells to change are the same in any case" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"allow_edits","name":"ÄB","range":"B2:B9"}"#)?
+    e.does(r#"{"op":"allow_edits","name":"äb","range":"B2:B5"}"#)?
+    let sheet = e.part(SHEET1)?
+    assert count_of(sheet, "<protectedRange ") == 1 && sheet.contains("sqref=\"B2:B5\"")
+}
+
+test "cells with the same address share its relation" {
+    let e = open_book(sheets_with(["<sheetData/>"])?)?
+    e.does(r#"{"op":"link","range":"A1:A2","address":"https://example.com"},{"op":"link","range":"A4","address":"https://example.com"}"#)?
+    let links = "xl/worksheets/_rels/sheet1.xml.rels"
+    assert count_of(e.part(links)?, "https://example.com") == 1
+    e.does(r#"{"op":"link","range":"A4","address":null}"#)?
+    assert count_of(e.part(links)?, "https://example.com") == 1
+    assert count_of(e.part(SHEET1)?, "<hyperlink ") == 1
+}
+
+test "a sheet without the prefix for links can get one" {
+    let plain = blank(1)?
+    let e = plain.reopened([Swap { part: SHEET1, old: " xmlns:r=\"$LINKS\"", new: "" }])?
+    e.does(r#"{"op":"link","range":"A1","address":"https://example.com"},{"op":"note","range":"B2","text":"Note"}"#)?
+    e.does(r#"{"op":"set","range":"A1","values":[["A","B"],[1,2]]},{"op":"add_table","range":"A1:B2","name":"T"}"#)?
+    assert e.part(SHEET1)?.contains("r:id=")
+}
+
+test "only formulas that use a sheet change with it" {
+    let e = open_book(sheets_with([
+        "<sheetData><row r=\"1\"><c r=\"A1\"><f t=\"shared\" ref=\"A1:A3\" si=\"0\">B1+1</f><v>1</v></c></row><row r=\"2\"><c r=\"A2\"><f t=\"shared\" si=\"0\"/><v>1</v></c></row><row r=\"3\"><c r=\"A3\"><f t=\"shared\" si=\"0\"/><v>1</v></c></row></sheetData>"
+        "<sheetData/>", "<sheetData/>"
+    ])?)?
+    for op in [
+        r#"{"op":"rename_sheet","sheet":"Page2","name":"New"}"#, r#"{"op":"move_sheet","sheet":"New","position":1}"#
+        r#"{"op":"delete_sheet","sheet":"New"}"#, r#"{"op":"define_name","name":"Rate","refers_to":"=Page3!$A$1"}"#
+    ] { e.does(op)? }
+    let sheet = e.part(SHEET1)?
+    assert count_of(sheet, "t=\"shared\"") == 3
+}
+
+test "groups of columns that overlap are tidied" {
+    let e = open_book(sheets_with(["<cols><col min=\"1\" max=\"4\" width=\"9\" customWidth=\"1\"/><col min=\"3\" max=\"6\" width=\"20\" customWidth=\"1\"/></cols><sheetData/>"])?)?
+    e.does(r#"{"op":"outline","columns":"B:E"}"#)?
+    e.does(r#"{"op":"outline","columns":"C:D"}"#)?
+    e.does(r#"{"op":"outline","sheet":"Page1","clear":true}"#)?
+    assert !e.part(SHEET1)?.contains("outlineLevel")
+}
+
+test "sparklines that lose their cells leave no empty groups" {
+    let ext = r#"<sheetData/><extLst><ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:sparklineGroup type="column"><x14:sparklines><x14:sparkline><xm:f>Page1!B2:C2</xm:f><xm:sqref>F2</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup></x14:sparklineGroups></ext></extLst>"#
+    let e = open_book(sheets_with([ext])?)?
+    e.does(r#"{"op":"delete_rows","sheet":"Page1","at":2}"#)?
+    assert !e.part(SHEET1)?.contains("sparkline")
+}
+
+test "filters by time follow the clock that is given" {
+    let e = new_book(["S"])?
+    e.does(r#"{"op":"set","range":"A1","values":[["Day"],["2025-12-09"],["2025-12-10"],["2026-01-01"]]}"#)?
+    e.does(r#"{"op":"auto_filter","range":"A1:A4","columns":[{"column":"A","period":"this_month"}]}"#)?
+    let hidden = e.hidden_rows(0, 0, 3)
+    assert hidden == [false, false, false, true]
+}
+
+test "a damaged list of parts is refused before anything can be lost" {
+    for part in ["xl/_rels/workbook.xml.rels", "[Content_Types].xml"] {
+        let old = if part == "[Content_Types].xml" { "</Types>" } else { "</Relationships>" }
+        let e = blank(1)?
+        let made = try e.reopened([Swap { part: part.clone(), old, new: "" }])
+        assert made.is_err()
+    }
+}
+
+test "a file that is cut off anywhere is refused" {
+    let bytes = sheets_with(["<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData>"])?
+    for n in 0..bytes.len() {
+        let e = open_book(bytes.slice(0, n)) catch { Error { .. } => continue }
+        let _ = e.failure(r#"{"op":"set","range":"A1","value":2}"#)
+        let _ = try e.save()
+    }
+}
+
+test "operations that ask for too much are refused at once" {
+    let e = new_book(["S"])?
+    let before = e.lines()
+    let taken: Vec<str> = []
+    for op in [
+        r#"{"op":"set","range":"A:XFD","value":1}"#
+        r#"{"op":"insert_rows","sheet":"S","at":1,"count":4294967295}"#, r#"{"op":"insert_rows","sheet":"S","at":1048577}"#
+        r#"{"op":"delete_columns","sheet":"S","at":"XFD","count":99}"#, r#"{"op":"insert_columns","sheet":"S","at":"XFE"}"#
+        r#"{"op":"rows","rows":"1:99999999","height":5}"#, r#"{"op":"rows","rows":"1:1","height":-5}"#, r#"{"op":"rows","rows":"1:1","height":1e300}"#
+        r#"{"op":"columns","columns":"A:A","width":1e300}"#, r#"{"op":"set","cells":{"ZZZZ1":1}}"#, r#"{"op":"set","range":"","value":1}"#
+        r#"{"op":"set","range":"é!A1","value":1}"#, r#"{"op":"set","range":"'S!A1","value":1}"#, r#"{"op":"freeze","sheet":"S","rows":4294967295}"#
+        r#"{"op":"page_setup","sheet":"S","scale":100000}"#
+        r#"{"op":"note","range":"A1","text":"x","width":1e300}"#, r#"{"op":"sheet_view","sheet":"S","zoom":100000}"#
+        r#"{"op":"outline","rows":"1:5","level":200}"#, r#"{"op":"move_sheet","sheet":"S","position":4294967295}"#
+        r#"{"op":"define_name","name":"A1","refers_to":"=1"}"#, r#"{"op":"add_sheet","name":""}"#, r#"{"op":"merge","range":"A1"}"#
+    ] {
+        if e.failure(op).is_empty() { taken.push(op.clone()) }
+        assert e.stale()? == ""
+    }
+    assert std.text.join(taken, "|") == ""
+    assert e.lines() == before
+}

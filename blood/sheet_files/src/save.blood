@@ -64,7 +64,8 @@ fn XlsxFile.pack_strings(mut f: XlsxFile) -> office_files.Packed fails { Error }
     let out = std.bytes.Bytes.new()
     for i in f.saved_strings..f.string_count {
         out.push_str("<${start.prefix}si>")
-        push_text_element(mut out, start.prefix, ElementText { name: "t", attrs: space_of(f.strings.get(i) ?? "") }, f.strings.get(i) ?? "")
+        let text = sheet_parts.escape_text(f.strings.get(i) ?? "")
+        push_text_element(mut out, start.prefix, ElementText { name: "t", attrs: space_of(text) }, text)
         out.push_str("</${start.prefix}si>")
     }
     let packed = start.head.clone()
@@ -134,6 +135,8 @@ fn XlsxFile.add_styles(mut f: XlsxFile) -> u64 fails { office_files.Error } {
 /// Marks the present state of everything, to go back to it with [[XlsxFile.restore]]. This copies nothing large. Without a
 /// change since the last version it gives that one.
 pub fn XlsxFile.version(mut f: XlsxFile) -> FileVersion {
+    // Where this fails, saving does too, and says why.
+    let _ = f.can_settle()
     let package = f.package.version()
     let texts: Vec<SheetVersion> = Vec.with_capacity(f.texts.len())
     for text in mut f.texts { texts.push(text.version()) }
@@ -244,11 +247,10 @@ fn XlsxFile.write_file(mut f: XlsxFile) -> Vec<u8> fails { Error } {
         parts.push(NewPart { name: sheet.part.clone(), content: f.texts[place].pack()? })
     }
     if parts.is_empty() && f.string_count == f.saved_strings && f.package.is_unchanged() { return f.saved()? }
-    f.remove_order() catch { office_files.Error { message } => fail error(message) }
+    f.settle_package() catch { office_files.Error { message } => fail error(message) }
     if f.string_count > f.saved_strings {
         let part = (f.strings_part ?? USUAL_STRINGS).clone()
-        parts.push(NewPart { name: part.clone(), content: f.pack_strings()? })
-        if !f.package.has(part) { f.add_string_part(part) catch { office_files.Error { message } => fail error(message) } }
+        parts.push(NewPart { name: part, content: f.pack_strings()? })
     }
     let bytes = f.saved()?
     if parts.is_empty() { return bytes }
@@ -270,6 +272,24 @@ fn XlsxFile.remove_order(mut f: XlsxFile) fails { office_files.Error } {
         if link.path != "" && f.package.has(link.path) { f.package.remove(link.path)? }
     }
     if f.package.has("xl/calcChain.xml") { f.package.remove("xl/calcChain.xml")? }
+}
+
+/// Does what the package needs before the workbook can be saved. If saving changed the package after going back to a version,
+/// what was undone would be gone, so each version has this already.
+fn XlsxFile.settle_package(mut f: XlsxFile) fails { office_files.Error } {
+    let has_strings = f.string_count > f.saved_strings
+    let is_changed = has_strings || !f.package.is_unchanged()
+    // Sheets that were added and undone still have their texts.
+    for sheet in f.sheets { if sheet.text is .Some(place) && f.texts[place].is_ahead() { is_changed = true } }
+    if !is_changed { return }
+    f.remove_order()?
+    let part = (f.strings_part ?? USUAL_STRINGS).clone()
+    if has_strings && !f.package.has(part) { f.add_string_part(part)? }
+}
+
+fn XlsxFile.can_settle(mut f: XlsxFile) -> bool {
+    let result: Result<(), office_files.Error> = try f.settle_package()
+    result.is_ok()
 }
 
 /// A file with other contents for some of its parts.

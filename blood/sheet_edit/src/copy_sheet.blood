@@ -1,0 +1,256 @@
+/// A copy of a whole sheet, with its tables, drawings, notes, and settings.
+namespace sheet_edit
+
+/// Parts that every sheet needs for itself. Others, such as pictures, are used by both.
+const OWN_PARTS: [str; 14] = [
+    "drawing", "chart", "chartEx", "chartStyle", "chartColorStyle", "themeOverride", "chartUserShapes", "comments", "threadedComment", "vmlDrawing",
+    "table", "pivotTable", "ctrlProp", "namedSheetView",
+]
+/// How far parts may lead to other parts.
+const MAX_PART_DEPTH: u64 = 8
+const MAX_COPIED_PARTS: u64 = 10_000
+
+fn Editor.copy_sheet(mut e: Editor, op: SheetCopy) -> str fails { Error } {
+    e.sync_tables()?
+    let source = e.find_sheet(op.sheet)?
+    let old_name = e.file.sheets[source].name.clone()
+    let name = op.name ?? e.copy_name(old_name)
+    e.check_new_name(name, .None)?
+    let old_part = e.file.sheets[source].part.clone()
+    for link in e.relations(old_part)? {
+        if link.is("slicer") || link.is("timeline") { fail error("Sheet \"$old_name\" has slicers or timelines, so it can only be copied in Excel.") }
+    }
+    let at = e.text(source)?
+    let cells = e.book.sheets[source].rows.cell_count()
+    for sheet in e.book.sheets { cells += sheet.rows.cell_count() }
+    if cells > sheet_files.MAX_CELLS { fail error("The workbook would have too many cells.") }
+    let own = e.file.texts[at].to_text() catch { sheet_files.Error { message } => fail error(message) }
+    let text = sheet_files.SheetText.from_text(move own) catch { sheet_files.Error { message } => fail error(message) }
+    clean_copy(mut text.frame)
+    let part = e.free_sheet_part()
+    let last = e.enter_sheet(name, part, move text)?
+    e.book.sheets[last].rows = e.book.sheets[source].rows.clone()
+    e.book.sheets[last].truncated = e.book.sheets[source].truncated
+    e.look_at_notes()
+    let copied: std.BTreeMap<str, str> = std.BTreeMap.new()
+    e.copy_parts(old_part, part, mut copied, 0)?
+    let parts: Vec<str> = []
+    copied.for_each() { _, own_part => parts.push(own_part.clone()) }
+    for own_part in parts { if own_part.contains("pivotTable") { e.old.pivots = true } }
+    e.copy_talks(parts)?
+    let renamed = e.rename_copies(parts)?
+    // Charts show the cells of their own sheet, and so do names that belong to it.
+    for chart in parts {
+        if !chart.contains("/charts/") || !chart.ends_with(".xml") { continue }
+        e.rewrite_part(last, chart, ["f"]) { formula => .Some(sheet_formulas.rename_sheet(formula, old_name, .Some(name.clone()))) }?
+    }
+    if !renamed.is_empty() {
+        e.rewrite_cells(last, .SameValues) { formula => renamed.follow(formula) }?
+        e.rewrite_rules(last) { formula => renamed.follow(formula) }?
+    }
+    e.copy_names(source, last, old_name, name)
+    e.forget()
+    if e.used_area(last) is .Some(used) { e.touch(last, used) }
+    if op.position is .Some(position) { e.reorder(last, position)? }
+    "Copied sheet \"$old_name\" as \"$name\"."
+}
+
+/// Takes out what belongs to the original alone.
+fn clean_copy(mut x: office_files.Xml) {
+    let root = x.root()
+    drop_marks(mut x, root)
+    if x.child(root, "sheetPr") is .Some(own) { x.remove_attr(own, "codeName") }
+    if x.child(root, "sheetViews") is .Some(list) { for item in x.elements(list) { x.remove_attr(item, "tabSelected") } }
+}
+
+/// A name such as `Budget (2)`, as Excel gives it.
+fn Editor.copy_name(e: Editor, old: str) -> str {
+    let n: u64 = 2
+    loop {
+        let end = " ($n)"
+        let name = ""
+        let length = end.len()
+        for c in old.chars() {
+            length += if c > 0xFFFF { 2 } else { 1 }
+            if length > MAX_NAME_CHARS { break }
+            std.text.push_char(mut name, c)
+        }
+        name.push(end)
+        let is_taken = false
+        for sheet in e.file.sheets { if sheet_formulas.same_name(sheet.name, name) { is_taken = true } }
+        if !is_taken { return name }
+        n += 1
+    }
+}
+
+/// Copies the parts that belong to one part and connects them to its copy in the same way.
+fn Editor.copy_parts(mut e: Editor, from: str, to: str, mut copied: std.BTreeMap<str, str>, depth: u64) fails { Error } {
+    if depth > MAX_PART_DEPTH || copied.len() > MAX_COPIED_PARTS { fail error("The sheet has too many parts to copy.") }
+    let news: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for link in e.relations(from)? {
+        if link.is_external || !e.file.package.has(link.path) { continue }
+        let is_own = false
+        for kind in OWN_PARTS { if link.is(kind) { is_own = true } }
+        if !is_own { continue }
+        if copied.get_cloned(link.path) is .Some(known) {
+            news.insert(link.id.clone(), known)
+            continue
+        }
+        let extension = office_files.extension_of(link.path)
+        let stem = if extension.len == 0 { link.path.clone() } else { link.path[..link.path.len() - extension.len - 1].clone() }
+        let ending = if extension.len == 0 { "xml" } else { "$extension" }
+        let part = e.file.package.free_name(without_digits(stem), ending)
+        e.file.package.copy_part(link.path, part) catch { office_files.Error { message } => fail error(message) }
+        copied.insert(link.path.clone(), part.clone())
+        e.copy_parts(link.path, part, mut copied, depth + 1)?
+        news.insert(link.id.clone(), part)
+    }
+    e.file.package.copy_relations(from, to) { id => news.get_cloned(id) } catch { office_files.Error { message } => fail error(message) }
+}
+
+/// A text without the digits at its end.
+fn without_digits(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) >= '0' && text.byte(end - 1) <= '9' { end -= 1 }
+    text[..end].clone()
+}
+
+/// Gives the comments of the copy numbers of their own. Their notes name them too.
+fn Editor.copy_talks(mut e: Editor, parts: [str]) fails { Error } {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    let has_talks = false
+    for i in 0..parts.len { if parts[i].contains("/threadedComments/") { has_talks = true } }
+    if !has_talks { return }
+    for part in e.file.package.names() {
+        if !part.contains("/threadedComments/") || !part.ends_with(".xml") { continue }
+        let at = e.tree(part)?
+        for node in e.file.package.trees[at].elements(e.file.package.trees[at].root()) {
+            if e.file.package.trees[at].attr(node, "id") is .Some(id) { let _ = used.insert(id) }
+        }
+    }
+    let numbers: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let next: u64 = 1
+    for i in 0..parts.len {
+        if !parts[i].contains("/threadedComments/") { continue }
+        let at = e.tree(parts[i])?
+        for node in e.file.package.trees[at].descendants(e.file.package.trees[at].root()) {
+            if !e.file.package.trees[at].is_element(node) { continue }
+            for name in ["id", "parentId"] {
+                let .Some(old) = e.file.package.trees[at].attr(node, name) else { continue }
+                let new = numbers.get_cloned(old) ?? free_id("{00000000-0000-4000-8000-", mut used, mut next)
+                e.file.package.trees[at].set_attr(node, name, new)
+                numbers.insert(old, new)
+            }
+        }
+    }
+    for i in 0..parts.len {
+        if !parts[i].contains("comments") || parts[i].contains("/threadedComments/") || !parts[i].ends_with(".xml") { continue }
+        let at = e.tree(parts[i])?
+        let root = e.file.package.trees[at].root()
+        drop_marks(mut e.file.package.trees[at], root)
+        let .Some(authors) = e.file.package.trees[at].child(root, "authors") else { continue }
+        for author in e.file.package.trees[at].elements(authors) {
+            let old = e.file.package.trees[at].text(author)
+            if !old.starts_with("tc=") { continue }
+            if numbers.get_cloned(old[3..].clone()) is .Some(new) { e.file.package.trees[at].set_text(author, "tc=$new") }
+        }
+    }
+}
+
+/// The names that copied tables had, in small letters, with the old and new names.
+struct RenamedTables { names: std.BTreeMap<str, (str, str)> }
+
+fn RenamedTables.is_empty(r: RenamedTables) -> bool { r.names.len() == 0 }
+
+/// A formula with the new names of the tables that it names, or nothing when there are none.
+fn RenamedTables.follow(r: RenamedTables, formula: str) -> Option<str> {
+    let from: u64 = 0
+    // The tables in the order in which the formula names them.
+    let used: Vec<str> = []
+    let done: std.BTreeSet<str> = std.BTreeSet.new()
+    for at in 0..formula.len() + 1 {
+        if at < formula.len() && is_name_byte(formula.byte(at)) { continue }
+        if at > from {
+            let word = std.text.lower(formula[from..at].clone())
+            if r.names.contains(word) && done.insert(word.clone()) { used.push(word) }
+        }
+        from = at + 1
+    }
+    if used.is_empty() { return .None }
+    let new = formula.clone()
+    for word in used { if r.names.get_view(word) is .Some(names) { new = sheet_formulas.rename_table(new, names.0, names.1) } }
+    .Some(new)
+}
+
+fn is_name_byte(b: u8) -> bool {
+    b >= 0x80 || b == '_' || b == '.' || b == '\\' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_table_part(part: str) -> bool { part.contains("/tables/") && part.ends_with(".xml") && !part.contains("_rels") }
+
+/// The names of all tables and defined names in small letters, and the largest number of a table.
+fn Editor.taken_names(mut e: Editor) -> (std.BTreeSet<str>, u64) fails { Error } {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    let last: u64 = 0
+    for part in e.file.package.names() {
+        if !is_table_part(part) { continue }
+        let at = e.tree(part)?
+        let x: view office_files.Xml = e.file.package.trees[at]
+        if x.attr(x.root(), "displayName") is .Some(name) { let _ = taken.insert(std.text.lower(name)) }
+        last = std.num.max(last, x.whole(x.root(), "id") ?? 0)
+    }
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    if x.child(x.root(), "definedNames") is .Some(list) {
+        for item in x.elements(list) { if x.attr(item, "name") is .Some(name) { let _ = taken.insert(std.text.lower(name)) } }
+    }
+    (taken, last)
+}
+
+/// Gives copied tables names and numbers of their own.
+fn Editor.rename_copies(mut e: Editor, parts: [str]) -> RenamedTables fails { Error } {
+    let renamed = RenamedTables { names: std.BTreeMap.new() }
+    let own: Vec<str> = []
+    for i in 0..parts.len { if is_table_part(parts[i]) { own.push(parts[i].clone()) } }
+    if own.is_empty() { return renamed }
+    own.sort()
+    let (taken, last) = e.taken_names()?
+    let numbers: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for part in own {
+        let at = e.tree(part)?
+        let root = e.file.package.trees[at].root()
+        let old = e.file.package.trees[at].attr(root, "displayName") ?? ""
+        let stem = without_digits(old)
+        let n = numbers.get_cloned(stem) ?? 1
+        while taken.contains(std.text.lower("$stem$n")) { n += 1 }
+        let new = "$stem$n"
+        numbers.insert(stem, n + 1)
+        last = last.saturating_add(1)
+        drop_marks(mut e.file.package.trees[at], root)
+        e.file.package.trees[at].set_attr(root, "id", "$last")
+        e.file.package.trees[at].set_attr(root, "name", new)
+        e.file.package.trees[at].set_attr(root, "displayName", new)
+        let _ = taken.insert(std.text.lower(new))
+        renamed.names.insert(std.text.lower(old), (old, new))
+    }
+    for part in own {
+        let at = e.tree(part)?
+        let news = new_formulas(e.file.package.trees[at], COLUMN_FORMULAS) { formula => renamed.follow(formula) }
+        for (node, text) in news { e.file.package.trees[at].set_text(node, text) }
+    }
+    renamed
+}
+
+/// Copies the names that belong to a sheet, such as its print area.
+fn Editor.copy_names(mut e: Editor, source: u64, target: u64, old: str, new: str) {
+    let at = e.file.workbook
+    let .Some(list) = e.file.package.trees[at].child(e.file.package.trees[at].root(), "definedNames") else { return }
+    e.old.frame = true
+    for item in e.file.package.trees[at].elements(list) {
+        if e.file.package.trees[at].whole(item, "localSheetId") != .Some(source) { continue }
+        let text = sheet_formulas.rename_sheet(e.file.package.trees[at].text(item), old, .Some(new.clone()))
+        let made = e.file.package.trees[at].clone_shallow(item)
+        e.file.package.trees[at].set_attr(made, "localSheetId", "$target")
+        e.file.package.trees[at].set_text(made, text)
+        e.file.package.trees[at].append(list, made)
+    }
+}

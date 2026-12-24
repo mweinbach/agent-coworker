@@ -1,0 +1,543 @@
+/// The operations that a caller can ask for.
+///
+/// What is left out of one stays as it is. [[parse_ops]] reads them from JSON.
+namespace sheet_edit
+
+/// One operation, with the name that it was asked for by.
+@derive(Eq)
+pub struct EditOp {
+    pub name: str
+    pub action: Action
+}
+
+/// What an operation does.
+@derive(Eq)
+pub enum Action {
+    Set(SetCells)
+    Clear(ClearCells)
+    Copy(CopyCells)
+    Move(MoveCells)
+    Replace(ReplaceText)
+    Sort(SortCells)
+    InsertRows(RowChange)
+    DeleteRows(RowChange)
+    InsertColumns(ColumnChange)
+    DeleteColumns(ColumnChange)
+    AddSheet(NewSheet)
+    RenameSheet(SheetRename)
+    DeleteSheet(str)
+    MoveSheet(SheetMove)
+    SheetView(ViewChange)
+    /// Another copy with its tables, drawings, and notes.
+    CopySheet(SheetCopy)
+    ProtectSheet(SheetLock)
+    UnprotectSheet(SheetUnlock)
+    ProtectWorkbook(Option<str>)
+    UnprotectWorkbook(Option<str>)
+    /// Names cells that a protected sheet lets people change.
+    AllowEdits(OpenCells)
+    DocumentProperties(PropertyChange)
+    Note(NoteChange)
+    Format(FormatCells)
+    FormatText(FormatLetters)
+    Merge(MergeCells)
+    Unmerge(CellRange)
+    Columns(ColumnLook)
+    Rows(RowLook)
+    /// Groups of rows and columns that can be closed.
+    Outline(OutlineChange)
+    Freeze(FrozenPart)
+    AutoFilter(FilterChange)
+    AddTable(NewTable)
+    ResizeTable(TableSize)
+    ChangeTable(TableChange)
+    AddTableColumn(NewTableColumn)
+    DeleteTableColumn(TableColumnName)
+    /// Leaves the cells and takes the table away.
+    DeleteTable(str)
+    ConditionalFormat(NewCondition)
+    ClearConditionalFormats(CellRange)
+    Validation(NewCheck)
+    ClearValidation(CellRange)
+    DefineName(NameChange)
+    DeleteName(NamePlace)
+    Link(LinkChange)
+    PageSetup(PageChange)
+    /// One that isn't here yet, with its fields as they were written.
+    Later(std.json.Value)
+}
+
+/// Cells of a sheet. The range can name the sheet too.
+@derive(Eq)
+pub struct CellRange {
+    pub range: str
+    pub sheet: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct SetCells {
+    pub range: Option<str> = .None
+    pub sheet: Option<str> = .None
+    /// One value for all cells. `Null` empties them.
+    pub value: Option<std.json.Value> = .None
+    /// One list for each row.
+    pub values: Option<Vec<Vec<std.json.Value>>> = .None
+    /// Values by the address of their cell, in the order of the addresses.
+    pub cells: Option<Vec<NamedValue>> = .None
+    pub as_typed: bool = false
+    /// Whether one formula fills the whole range.
+    pub array: bool = false
+}
+
+@derive(Eq)
+pub struct NamedValue { pub name: str, pub value: std.json.Value }
+
+@derive(Copy, Eq, Show)
+pub enum What {
+    All
+    Contents
+    Values
+    Formats
+    /// The rules about what people may type.
+    Validation
+}
+
+@derive(Eq)
+pub struct ClearCells { pub cells: CellRange, pub what: What = .All }
+
+@derive(Eq)
+pub struct CopyCells {
+    pub from: str
+    pub to: str
+    pub sheet: Option<str> = .None
+    pub what: What = .All
+}
+
+@derive(Eq)
+pub struct MoveCells {
+    pub from: str
+    pub to: str
+    pub sheet: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct ReplaceText {
+    pub find: str
+    pub replace: str
+    pub range: Option<str> = .None
+    pub sheet: Option<str> = .None
+    pub whole_cell: bool = false
+    pub match_case: bool = false
+}
+
+@derive(Eq)
+pub struct SortCells {
+    pub cells: CellRange
+    pub by: Vec<SortKey>
+    pub header: bool = false
+    pub match_case: bool = false
+    /// Sorts columns from left to right.
+    pub across: bool = false
+}
+
+@derive(Eq)
+pub struct SortKey {
+    pub column: Option<Column> = .None
+    pub row: Option<u32> = .None
+    pub descending: bool = false
+    /// Values in an own order, before all others.
+    pub order: Vec<str> = []
+    /// Cells with this color come first.
+    pub fill: Option<str> = .None
+    pub font_color: Option<str> = .None
+    pub text_as_numbers: bool = false
+}
+
+/// A size in points or characters, or a word such as `auto`.
+@derive(Eq)
+pub enum Size { Number(f64), Word(str) }
+
+/// A column by its number from 1, or its letters.
+@derive(Eq)
+pub enum Column { Number(u32), Letters(str) }
+
+@derive(Eq)
+pub struct RowChange {
+    pub sheet: Option<str> = .None
+    pub at: u32
+    pub count: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct ColumnChange {
+    pub sheet: Option<str> = .None
+    pub at: Column
+    pub count: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct NewSheet { pub name: str, pub position: Option<u64> = .None }
+
+@derive(Eq)
+pub struct SheetRename { pub sheet: str, pub name: str }
+
+@derive(Eq)
+pub struct SheetMove { pub sheet: str, pub position: u64 }
+
+@derive(Eq)
+pub struct SheetCopy {
+    pub sheet: str
+    pub name: Option<str> = .None
+    pub position: Option<u64> = .None
+}
+
+@derive(Eq)
+pub struct ViewChange {
+    pub sheet: Option<str> = .None
+    pub hidden: Option<bool> = .None
+    pub tab_color: Option<str> = .None
+    pub gridlines: Option<bool> = .None
+    pub active: Option<bool> = .None
+    /// Hidden so that only a macro shows it again.
+    pub very_hidden: Option<bool> = .None
+    pub zoom: Option<u32> = .None
+    pub headings: Option<bool> = .None
+    pub zeros: Option<bool> = .None
+    pub formulas: Option<bool> = .None
+    pub mode: Option<str> = .None
+    pub corner: Option<str> = .None
+    /// What applies to the window and not to one sheet.
+    pub tabs: Option<bool> = .None
+}
+
+@derive(Eq)
+pub struct SheetLock {
+    pub sheet: Option<str> = .None
+    pub password: Option<str> = .None
+    pub allow: Option<Vec<str>> = .None
+}
+
+@derive(Eq)
+pub struct SheetUnlock { pub sheet: Option<str> = .None, pub password: Option<str> = .None }
+
+@derive(Eq)
+pub struct OpenCells {
+    pub sheet: Option<str> = .None
+    pub name: str
+    pub range: Option<str> = .None
+    pub password: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct PropertyChange {
+    pub title: Option<str> = .None
+    pub subject: Option<str> = .None
+    pub keywords: Option<str> = .None
+    pub comments: Option<str> = .None
+    pub category: Option<str> = .None
+    /// Those that people add, in the order of their names. `Null` removes one.
+    pub custom: Option<Vec<NamedValue>> = .None
+}
+
+@derive(Eq)
+pub struct NoteChange {
+    pub cells: CellRange
+    /// `.Some(.None)` removes the notes.
+    pub text: Option<Option<str>> = .None
+    pub author: Option<str> = .None
+    pub visible: Option<bool> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+}
+
+@derive(Eq)
+pub struct BorderSpec {
+    pub all: Option<str> = .None
+    pub outline: Option<str> = .None
+    pub inside: Option<str> = .None
+    pub inside_horizontal: Option<str> = .None
+    pub inside_vertical: Option<str> = .None
+    pub top: Option<str> = .None
+    pub bottom: Option<str> = .None
+    pub left: Option<str> = .None
+    pub right: Option<str> = .None
+}
+
+/// Every part is optional, and what is left out stays as it is.
+@derive(Eq)
+pub struct Look {
+    pub number_format: Option<str> = .None
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    pub strike: Option<bool> = .None
+    pub font: Option<str> = .None
+    pub size: Option<f64> = .None
+    pub color: Option<str> = .None
+    /// Small letters above or below the line: super, sub, or none.
+    pub script: Option<str> = .None
+    pub fill: Option<str> = .None
+    pub align: Option<str> = .None
+    pub valign: Option<str> = .None
+    pub wrap: Option<bool> = .None
+    pub shrink: Option<bool> = .None
+    pub indent: Option<u32> = .None
+    pub rotation: Option<i64> = .None
+    pub borders: Option<BorderSpec> = .None
+    /// Whether the cell stays as it is while its sheet is protected.
+    pub locked: Option<bool> = .None
+    pub hide_formula: Option<bool> = .None
+    /// Lines or dots over the fill, by their name in the file.
+    pub pattern: Option<str> = .None
+    pub pattern_color: Option<str> = .None
+    pub gradient: Option<Gradient> = .None
+}
+
+/// Colors that run into each other.
+@derive(Eq)
+pub struct Gradient {
+    /// Degrees clockwise from left to right.
+    pub angle: f64 = 0.0
+    pub colors: Vec<str>
+}
+
+@derive(Eq)
+pub struct FormatCells { pub cells: CellRange, pub look: Look }
+
+@derive(Eq)
+pub struct FormatLetters {
+    pub cells: CellRange
+    /// Counted in letters from one.
+    pub start: Option<u32> = .None
+    pub length: Option<u32> = .None
+    pub look: Look
+}
+
+@derive(Eq)
+pub struct MergeCells { pub cells: CellRange, pub across: bool = false }
+
+@derive(Eq)
+pub struct ColumnLook {
+    pub columns: str
+    pub sheet: Option<str> = .None
+    pub width: Option<Size> = .None
+    pub hidden: Option<bool> = .None
+}
+
+@derive(Eq)
+pub struct RowLook {
+    pub rows: str
+    pub sheet: Option<str> = .None
+    pub height: Option<Size> = .None
+    pub hidden: Option<bool> = .None
+}
+
+/// What is different about groups. It names rows or columns, or means the whole sheet.
+@derive(Eq)
+pub struct OutlineChange {
+    pub rows: Option<str> = .None
+    pub columns: Option<str> = .None
+    pub sheet: Option<str> = .None
+    pub by: Option<i64> = .None
+    pub level: Option<u32> = .None
+    pub collapsed: Option<bool> = .None
+    pub show_rows: Option<u32> = .None
+    pub show_columns: Option<u32> = .None
+    pub summary_below: Option<bool> = .None
+    pub summary_right: Option<bool> = .None
+    pub clear: bool = false
+}
+
+@derive(Eq)
+pub struct FrozenPart {
+    pub sheet: Option<str> = .None
+    pub rows: u32 = 0
+    pub columns: u32 = 0
+}
+
+@derive(Eq)
+pub struct FilterChange {
+    pub range: Option<str> = .None
+    pub sheet: Option<str> = .None
+    pub remove: bool = false
+    pub columns: Option<Vec<ColumnFilter>> = .None
+}
+
+/// What one column of a filter shows. Without anything but the column it shows all.
+@derive(Eq)
+pub struct ColumnFilter {
+    pub column: Column
+    pub values: Vec<str> = []
+    pub dates: Vec<str> = []
+    pub blanks: bool = false
+    /// Written as `where`.
+    pub conditions: Vec<str> = []
+    pub any: bool = false
+    pub top: Option<u32> = .None
+    pub bottom: Option<u32> = .None
+    pub percent: bool = false
+    pub fill: Option<str> = .None
+    pub font_color: Option<str> = .None
+    pub average: Option<str> = .None
+    pub period: Option<str> = .None
+    pub hide_button: Option<bool> = .None
+}
+
+@derive(Eq)
+pub struct NewTable {
+    pub cells: CellRange
+    pub name: Option<str> = .None
+    pub style: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct TableSize { pub name: str, pub range: str }
+
+@derive(Eq)
+pub struct TableChange {
+    pub name: str
+    pub new_name: Option<str> = .None
+    pub style: Option<str> = .None
+    pub row_stripes: Option<bool> = .None
+    pub column_stripes: Option<bool> = .None
+    pub first_column: Option<bool> = .None
+    pub last_column: Option<bool> = .None
+    pub filter_button: Option<bool> = .None
+    pub totals: Option<bool> = .None
+    /// What the cells of the totals row say, in the order of the names of their columns.
+    pub column_totals: Option<Vec<ColumnTotal>> = .None
+}
+
+@derive(Eq)
+pub struct ColumnTotal { pub column: str, pub total: str }
+
+@derive(Eq)
+pub struct NewTableColumn {
+    pub name: str
+    /// Counted from 1. Without it the column goes to the end.
+    pub at: Option<u32> = .None
+    pub header: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct TableColumnName { pub name: str, pub column: str }
+
+/// When a conditional format is shown.
+@derive(Eq)
+pub enum Condition {
+    /// Operators: >, >=, <, <=, =, <>, between, not_between.
+    Cell { operator: str, value: std.json.Value, value2: Option<std.json.Value> }
+    Formula { formula: str }
+    Text { operator: Option<str>, text: str }
+    Top { count: Option<u32>, percent: bool, bottom: bool }
+    Average { below: bool }
+    Duplicates { unique: bool }
+    Blanks { filled: bool }
+    Errors
+    ColorScale { colors: Vec<str> }
+    DataBar { color: Option<str> }
+    Icons { set: Option<str>, reverse: bool }
+}
+
+@derive(Eq)
+pub struct NewCondition {
+    pub cells: CellRange
+    pub rule: Condition
+    pub format: Option<Look> = .None
+}
+
+@derive(Eq)
+pub struct NewCheck {
+    pub cells: CellRange
+    /// Written as `type`.
+    pub kind: str
+    pub list: Option<std.json.Value> = .None
+    pub operator: Option<str> = .None
+    pub value: Option<std.json.Value> = .None
+    pub value2: Option<std.json.Value> = .None
+    pub message: Option<str> = .None
+    pub allow_other: bool = false
+    /// The title of the message that a chosen cell shows.
+    pub title: Option<str> = .None
+    /// What a wrong value is answered with.
+    pub error_title: Option<str> = .None
+    pub error: Option<str> = .None
+    pub style: Option<str> = .None
+    pub ignore_blank: Option<bool> = .None
+    pub dropdown: Option<bool> = .None
+    pub show_message: Option<bool> = .None
+}
+
+@derive(Eq)
+pub struct NameChange {
+    pub name: str
+    pub refers_to: Option<str> = .None
+    /// The sheet it belongs to, when it is not for the whole workbook.
+    pub sheet: Option<str> = .None
+    pub hidden: Option<bool> = .None
+    pub comment: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct NamePlace { pub name: str, pub sheet: Option<str> = .None }
+
+@derive(Eq)
+pub struct LinkChange {
+    pub cells: CellRange
+    /// `.Some(.None)` removes the links.
+    pub address: Option<Option<str>> = .None
+    pub text: Option<str> = .None
+    pub tip: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct PageChange {
+    pub sheet: Option<str> = .None
+    pub orientation: Option<str> = .None
+    pub paper: Option<str> = .None
+    pub fit_width: Option<u32> = .None
+    pub fit_height: Option<u32> = .None
+    pub scale: Option<u32> = .None
+    pub print_area: Option<str> = .None
+    pub repeat_rows: Option<str> = .None
+    pub repeat_columns: Option<str> = .None
+    pub gridlines: Option<bool> = .None
+    pub center: Option<bool> = .None
+    pub header: Option<str> = .None
+    pub footer: Option<str> = .None
+    /// In inches.
+    pub margins: Option<PageMargins> = .None
+    pub center_vertically: Option<bool> = .None
+    pub headings: Option<bool> = .None
+    pub black_and_white: Option<bool> = .None
+    pub draft: Option<bool> = .None
+    pub across_first: Option<bool> = .None
+    pub first_page: Option<Option<u32>> = .None
+    /// Rows and columns that start a new page. They replace the ones before.
+    pub row_breaks: Option<Vec<u32>> = .None
+    pub column_breaks: Option<Vec<str>> = .None
+    /// Prints with `scale` again instead of fitting pages.
+    pub no_fit: bool = false
+}
+
+@derive(Eq)
+pub struct PageMargins {
+    pub left: Option<f64> = .None
+    pub right: Option<f64> = .None
+    pub top: Option<f64> = .None
+    pub bottom: Option<f64> = .None
+    pub header: Option<f64> = .None
+    pub footer: Option<f64> = .None
+}
+
+/// How many rows a list of `rows` has once the operation added or removed some.
+pub fn EditOp.rows_after(op: EditOp, rows: u64) -> u64 {
+    match op.action {
+        .InsertRows(change) => if change.at.to_u64() <= rows { rows.saturating_add((change.count ?? 1).to_u64()) } else { rows }
+        .DeleteRows(change) => {
+            let left = rows.saturating_add(1).saturating_sub(change.at.to_u64())
+            rows - std.num.min(std.num.min(left, (change.count ?? 1).to_u64()), rows)
+        }
+        _ => rows
+    }
+}

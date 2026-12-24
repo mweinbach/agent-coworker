@@ -1,0 +1,93 @@
+/// Finds a text in others, also when only the case is another one.
+namespace sheet_edit
+
+@derive(Copy, Eq, Show)
+enum CaseRule { Exact, Folded }
+
+/// A text to look for. The time this takes grows only with the length of the texts.
+struct Finder {
+    rule: CaseRule
+    chars: Vec<u32>
+    /// For each number of characters that fit so far, how many still fit when the next one doesn't.
+    back: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+struct Match { from: u64, to: u64 }
+
+fn Finder.new(find: str, rule: CaseRule) -> Finder {
+    let chars: Vec<u32> = []
+    for c in find.chars() { chars.push(if rule == .Folded { folded(c) } else { c }) }
+    let back: Vec<u64> = Vec.filled(chars.len() + 1, 0)
+    let fits: u64 = 0
+    for i in 1..chars.len() {
+        while fits > 0 && chars[i] != chars[fits] { fits = back[fits] }
+        if chars[i] == chars[fits] { fits += 1 }
+        back[i + 1] = fits
+    }
+    Finder { rule, chars, back }
+}
+
+/// A character without its case. Those that become several characters stay as they are.
+fn folded(c: u32) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    // The dotless i is a letter of its own.
+    if c == 0x131 { return c }
+    let high = only_char(std.text.upper(std.text.from_scalar(c))) ?? c
+    only_char(std.text.lower(std.text.from_scalar(high))) ?? high
+}
+
+fn only_char(text: str) -> Option<u32> {
+    let found: Option<u32> = .None
+    for c in text.chars() {
+        if found.is_some() { return .None }
+        found = .Some(c)
+    }
+    found
+}
+
+/// All places with the text, from left to right, up to a number of them. They don't lie over each other.
+fn Finder.matches(f: Finder, text: str, limit: u64) -> Vec<Match> {
+    let found: Vec<Match> = []
+    if f.chars.is_empty() { return found }
+    let fits: u64 = 0
+    let at: u64 = 0
+    // Where the characters that fit start.
+    let starts: Vec<u64> = Vec.filled(f.chars.len(), 0)
+    let index: u64 = 0
+    while at < text.len() {
+        let one = std.text.decode_char(text, at)
+        let own: u32 = one.c
+        let c = if f.rule == .Folded { folded(own) } else { own }
+        starts[index % f.chars.len()] = at
+        while fits > 0 && f.chars[fits] != c { fits = f.back[fits] }
+        if f.chars[fits] == c { fits += 1 }
+        at += one.len
+        index += 1
+        if fits == f.chars.len() {
+            found.push(Match { from: starts[index % f.chars.len()], to: at })
+            if found.len() == limit { return found }
+            fits = 0
+        }
+    }
+    found
+}
+
+/// Whether the text is in another one, or is all of it.
+fn Finder.fits(f: Finder, text: str, is_whole: bool) -> bool {
+    let found = f.matches(text, 1)
+    if found.is_empty() { return false }
+    !is_whole || found[0].to - found[0].from == text.len()
+}
+
+fn Finder.replaced(f: Finder, text: str, new: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for one in f.matches(text, std.u64.MAX) {
+        out.push(text[from..one.from])
+        out.push(new)
+        from = one.to
+    }
+    out.push(text[from..])
+    out
+}

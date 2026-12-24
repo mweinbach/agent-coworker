@@ -1,0 +1,54 @@
+/// Files with damage and operations that ask for too much: nothing may trap, and what was changed is what the file says.
+namespace sheet_edit
+
+/// Damages one part after the other of a workbook, and changes what can still be opened.
+fn damage_sessions(name: str, seed: u64, rounds: u64) -> Vec<str> needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let bytes = if name == "features" || name == "messy" { sample(name)? } else { result_book(name)? }
+    let a = office_files.Archive.open(bytes.clone(), .Workbook) catch { office_files.Error { message } => fail error(message) }
+    let names: Vec<str> = []
+    for own in a.names() { if own.ends_with(".xml") || own.ends_with(".rels") || own.ends_with(".vml") { names.push(own.clone()) } }
+    let r = Random { state: seed }
+    let opened: u64 = 0
+    for round in 0..rounds {
+        let part = names[round % names.len()].clone()
+        let file = with_damage(bytes, part, mut r)?
+        let e = open_book(move file) catch { Error { .. } => continue }
+        opened += 1
+        let first = e.version()
+        let start = e.lines()
+        let done = ""
+        for _ in 0..4 {
+            let text = e.random_op(mut r)
+            let why = e.failure(text)
+            done.push("\n$text -> $why")
+            // A new text can take the number that a cell names without there being one.
+            if part == "xl/sharedStrings.xml" { continue }
+            let stale = e.stale() catch { Error { message } => message }
+            if !stale.is_empty() { return ["$name round $round, $part: $stale$done"] }
+        }
+        if e.restore(first) && e.lines() != start { return ["$name round $round, $part: not undone$done"] }
+    }
+    if opened * 10 < rounds { return ["only $opened of $rounds could be opened"] }
+    []
+}
+
+test "damaged workbooks 1" { provide { std.sys.Host } { assert is_same(damage_sessions("full", 11, 400)?) } }
+
+test "damaged workbooks 2" { provide { std.sys.Host } { assert is_same(damage_sessions("pivots", 12, 400)?) } }
+
+test "damaged workbooks 3" { provide { std.sys.Host } { assert is_same(damage_sessions("costs", 13, 400)?) } }
+
+test "damaged workbooks 4" { provide { std.sys.Host } { assert is_same(damage_sessions("features", 14, 400)?) } }
+
+test "damaged workbooks 5" { provide { std.sys.Host } { assert is_same(damage_sessions("messy", 15, 400)?) } }
+
+test "an array formula that names other cells fills only its own" {
+    let e = open_book(sheets_with(["<sheetData><row r=\"3\"><c r=\"T3\"><f t=\"array\" ref=\"A1:B1\">1</f></c><c r=\"U3\"><f t=\"array\">2</f></c></row></sheetData>"])?)?
+    for op in [
+        r#"{"op":"delete_columns","sheet":"Page1","at":"D","count":3}"#, r#"{"op":"insert_rows","sheet":"Page1","at":1}"#
+        r#"{"op":"move","from":"Q4:R4","to":"C2"}"#, r#"{"op":"copy","from":"C2:D2","to":"C8"}"#
+    ] {
+        assert e.failure(op) == ""
+        assert e.stale()? == ""
+    }
+}

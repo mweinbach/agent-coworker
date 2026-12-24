@@ -1,0 +1,224 @@
+/// Finds areas of a sheet by the cells in them.
+namespace sheet_edit
+
+/// How many new areas are looked through one by one before they go into the tree. With many areas it is a part of them, so
+/// that a long list doesn't build the tree again and again.
+const MAX_LOOSE: u64 = 64
+const LOOSE_PART: u64 = 100
+
+/// A list of areas with a quick way to those that touch some cells. An area keeps its place in the list for good.
+struct AreaIndex {
+    areas: Vec<sheet_model.Area> = []
+    is_gone: Vec<bool> = []
+    gone: u64 = 0
+    /// How many of them are in the tree.
+    count: u64 = 0
+    /// The places of these, sorted by the first row, and where each place is in this list.
+    order: Vec<u32> = []
+    spots: Vec<u32> = []
+    /// One more than the last row of a stretch of `order`, for each node of a tree over it. The root is at 1.
+    lowest: Vec<u32> = []
+    size: u64 = 0
+}
+
+fn AreaIndex.new(areas: [sheet_model.Area]) -> AreaIndex {
+    let x = AreaIndex {}
+    for i in 0..areas.len {
+        x.areas.push(areas[i])
+        x.is_gone.push(false)
+    }
+    x.build()
+    x
+}
+
+/// Puts all areas into the tree.
+fn AreaIndex.build(mut x: AreaIndex) {
+    let n = x.areas.len()
+    x.count = n
+    x.order.clear()
+    x.spots = Vec.filled(n, 0)
+    x.size = 0
+    if n == 0 { return }
+    let keys: Vec<(u32, u32)> = Vec.with_capacity(n)
+    for i in 0..n { keys.push((x.areas[i].top, i.to_u32())) }
+    keys.sort()
+    for key in keys {
+        x.spots[key.1.to_u64()] = x.order.len().to_u32()
+        x.order.push(key.1)
+    }
+    x.size = 1
+    while x.size < n { x.size *= 2 }
+    x.lowest = Vec.filled(x.size * 2, 0)
+    for i in 0..n {
+        let place = x.order[i].to_u64()
+        x.lowest[x.size + i] = if x.is_gone[place] { 0 } else { x.areas[place].bottom + 1 }
+    }
+    let at = x.size - 1
+    while at > 0 {
+        x.lowest[at] = std.num.max(x.lowest[at * 2], x.lowest[at * 2 + 1])
+        at -= 1
+    }
+}
+
+/// Adds an area, and gives its place.
+fn AreaIndex.add(mut x: AreaIndex, area: sheet_model.Area) -> u64 {
+    x.areas.push(area)
+    x.is_gone.push(false)
+    if x.areas.len() - x.count > MAX_LOOSE + x.count / LOOSE_PART { x.build() }
+    x.areas.len() - 1
+}
+
+/// Takes the area at a place out.
+fn AreaIndex.remove(mut x: AreaIndex, place: u64) {
+    if x.is_gone[place] { return }
+    x.is_gone[place] = true
+    x.gone += 1
+    if place >= x.count { return }
+    let at = x.size + x.spots[place].to_u64()
+    x.lowest[at] = 0
+    while at > 1 {
+        at = at / 2
+        x.lowest[at] = std.num.max(x.lowest[at * 2], x.lowest[at * 2 + 1])
+    }
+}
+
+/// The place of the first area in the list that touches this one.
+fn AreaIndex.first(x: AreaIndex, area: sheet_model.Area) -> Option<u64> {
+    let best: Option<u64> = .None
+    if x.size > 0 {
+        let open: Vec<(u64, u64, u64)> = [(1, 0, x.size)]
+        loop {
+            let .Some((node, from, to)) = open.try_pop() else { break }
+            // Nothing here reaches down to the first row, or all of it starts below the last one.
+            if x.lowest[node] <= area.top || from >= x.order.len() { continue }
+            if x.areas[x.order[from].to_u64()].top > area.bottom { continue }
+            if to - from == 1 {
+                let own = x.order[from].to_u64()
+                if x.areas[own].touches(area) && own < (best ?? std.u64.MAX) { best = .Some(own) }
+                continue
+            }
+            let middle = (from + to) / 2
+            open.push((node * 2 + 1, middle, to))
+            open.push((node * 2, from, middle))
+        }
+    }
+    if best.is_some() { return best }
+    for i in x.count..x.areas.len() { if !x.is_gone[i] && x.areas[i].touches(area) { return .Some(i) } }
+    .None
+}
+
+fn AreaIndex.touches(x: AreaIndex, area: sheet_model.Area) -> bool { x.first(area).is_some() }
+
+/// The first area with a cell.
+fn AreaIndex.at(x: AreaIndex, row: u32, col: u32) -> Option<sheet_model.Area> {
+    match x.first(sheet_model.Area.cell(row, col)) { .Some(at) => .Some(x.areas[at]), .None => .None }
+}
+
+/// How many areas there are.
+fn AreaIndex.len(x: AreaIndex) -> u64 { x.areas.len() - x.gone }
+
+/// The areas in the order of the list.
+fn AreaIndex.list(x: AreaIndex) -> Vec<sheet_model.Area> {
+    let all: Vec<sheet_model.Area> = Vec.with_capacity(x.areas.len())
+    for i in 0..x.areas.len() { if !x.is_gone[i] { all.push(x.areas[i]) } }
+    all
+}
+
+/// An area that is filled by one formula, and the cell that holds the formula.
+@derive(Copy, Eq, Show)
+struct FilledArea { area: sheet_model.Area, row: u32, col: u32 }
+
+/// The formulas of a sheet that are more than the text in their cell: arrays, what-if tables, and those that cells share.
+/// Most arrays fill only their own cell, so those are kept apart.
+struct Marks {
+    single: std.BTreeSet<(u32, u32)>
+    large: AreaIndex = AreaIndex {}
+    /// The cell with the formula for each place in `large`, and the other way around.
+    holders: Vec<(u32, u32)> = []
+    places: std.BTreeMap<(u32, u32), u64>
+    /// The cells that share a formula, by its id.
+    groups: std.BTreeMap<str, Vec<(u32, u32)>>
+}
+
+/// The cells that an array formula or a what-if table fills. An array formula that names no cells, or not its own, fills only
+/// its cell.
+fn area_of(formula: sheet_files.FormulaText, row: u32, col: u32) -> Option<sheet_model.Area> {
+    let area = sheet_model.Area.parse(formula.attr("ref") ?? "")
+    if formula.attr("t") != .Some("array") { return area }
+    if area is .Some(own) { if own.contains(row, col) { return area } }
+    .Some(sheet_model.Area.cell(row, col))
+}
+
+fn Marks.new() -> Marks { Marks { single: std.BTreeSet.new(), places: std.BTreeMap.new(), groups: std.BTreeMap.new() } }
+
+fn Marks.read(formulas: [sheet_files.FileFormula]) -> Marks {
+    let marks = Marks.new()
+    let groups: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let lists: Vec<Vec<(u32, u32)>> = []
+    let large: Vec<sheet_model.Area> = []
+    for own in formulas {
+        let kind = own.formula.attr("t") ?? ""
+        if kind == "shared" {
+            let id = own.formula.attr("si") ?? ""
+            let place = groups.get_cloned(id) ?? lists.len()
+            if place == lists.len() {
+                groups.insert(id, place)
+                lists.push([])
+            }
+            lists[place].push((own.row, own.col))
+        } else if kind == "array" || kind == "dataTable" {
+            let area = area_of(own.formula, own.row, own.col) ?? continue
+            if area == sheet_model.Area.cell(own.row, own.col) {
+                let _ = marks.single.insert((own.row, own.col))
+            } else {
+                marks.places.insert((own.row, own.col), large.len())
+                marks.holders.push((own.row, own.col))
+                large.push(area)
+            }
+        }
+    }
+    marks.large = AreaIndex.new(large)
+    groups.for_each() { id, place => marks.groups.insert(id.clone(), lists[place].clone()) }
+    marks
+}
+
+fn Marks.add(mut m: Marks, own: FilledArea) {
+    if own.area == sheet_model.Area.cell(own.row, own.col) {
+        let _ = m.single.insert((own.row, own.col))
+        return
+    }
+    m.places.insert((own.row, own.col), m.large.add(own.area))
+    m.holders.push((own.row, own.col))
+}
+
+fn Marks.filled(m: Marks, place: u64) -> FilledArea {
+    let at = m.holders[place]
+    FilledArea { area: m.large.areas[place], row: at.0, col: at.1 }
+}
+
+fn Marks.at(m: Marks, row: u32, col: u32) -> Option<FilledArea> {
+    if m.single.contains((row, col)) { return .Some(FilledArea { area: sheet_model.Area.cell(row, col), row, col }) }
+    match m.large.first(sheet_model.Area.cell(row, col)) { .Some(place) => .Some(m.filled(place)), .None => .None }
+}
+
+/// All areas: first those of one cell.
+fn Marks.all(m: Marks) -> Vec<FilledArea> {
+    let all: Vec<FilledArea> = []
+    m.single.for_each() { at => all.push(FilledArea { area: sheet_model.Area.cell(at.0, at.1), row: at.0, col: at.1 }) }
+    for place in 0..m.holders.len() { if !m.large.is_gone[place] { all.push(m.filled(place)) } }
+    all
+}
+
+/// Whether an area has a cell that is filled by a formula with settings.
+fn Marks.touches(m: Marks, area: sheet_model.Area) -> bool {
+    if m.large.touches(area) { return true }
+    if area.is_cell() { return m.single.contains((area.top, area.left)) }
+    for at in m.single.to_vec_cloned() { if area.contains(at.0, at.1) { return true } }
+    false
+}
+
+/// Forgets the formula in a cell.
+fn Marks.remove(mut m: Marks, row: u32, col: u32) {
+    if m.single.remove((row, col)) { return }
+    if m.places.remove((row, col)) is .Some(place) { m.large.remove(place) }
+}

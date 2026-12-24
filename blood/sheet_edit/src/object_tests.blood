@@ -1,0 +1,301 @@
+/// The tests that Rust has for notes, tables, names, pages, protection, macros and sheets as a whole.
+namespace sheet_edit
+
+fn note_at(s: sheet_model.Sheet, row: u32, col: u32) -> sheet_model.Comment {
+    for c in s.comments { if c.row == row && c.col == col { return c.clone() } }
+    sheet_model.Comment {}
+}
+
+test "notes are added changed and removed" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"note","range":"Budget!B2","text":"Two desks","author":"Ann"},{"op":"note","range":"Budget!B3","text":"Four\nchairs","visible":true,"width":150,"height":60}"#)?
+    let s = e.book.sheets[0].clone()
+    assert s.comments.len() == 2 && note_at(s, 1, 1).author == "Ann"
+    let second = note_at(s, 2, 1)
+    assert second.is_shown && second.text == "Four\nchairs"
+    let size = second.size ?? return
+    assert std.f64.abs(size.width - 150.0) < 1.5 && std.f64.abs(size.height - 60.0) < 1.5
+    let _ = e.does(r#"{"op":"note","range":"Budget!B2","text":"Three desks"},{"op":"note","range":"Budget!B3","text":null}"#)?
+    let now = e.book.sheets[0].clone()
+    assert now.comments.len() == 1 && note_at(now, 1, 1).text == "Three desks" && note_at(now, 1, 1).author == "Ann"
+    for name in e.part_list()? { if name.contains("vmlDrawing") { assert count_of(e.part(name)?, "ObjectType=\"Note\"") == 1 } }
+}
+
+fn costs() -> Editor fails { Error } {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"add_table","range":"Budget!A1:D4","name":"Costs"},{"op":"set","range":"Budget!F2","value":"=SUM(Costs[Total])"},{"op":"set","range":"Budget!F1","value":"right"},{"op":"clear","range":"Budget!A5:D5"}"#)?
+    e
+}
+
+test "tables change their name look and totals" {
+    let e = costs()?
+    let _ = e.does(r#"{"op":"change_table","name":"Costs","new_name":"Spending","style":"TableStyleLight9","row_stripes":false,"first_column":true,"totals":true,"column_totals":{"Item":"All","Total":"sum","Qty":"average"}}"#)?
+    assert e.formula(0, "F2") == "SUM(Spending[Total])"
+    assert e.row("Budget", "A5:D5") == "All|2.333333333||421"
+    assert e.formula(0, "D5").starts_with("SUBTOTAL(109,")
+    let table = e.book.sheets[0].tables[0].clone()
+    assert table.name == "Spending" && "${table.area}" == "A1:D5"
+    let _ = e.does(r#"{"op":"change_table","name":"Spending","totals":false}"#)?
+    assert e.row("Budget", "A5:D5") == "|||" && "${e.book.sheets[0].tables[0].area}" == "A1:D4"
+}
+
+test "table columns come and go" {
+    let e = costs()?
+    let _ = e.does(r#"{"op":"add_table_column","name":"Costs","at":2,"header":"Room"}"#)?
+    assert e.row("Budget", "A1:E1") == "Item|Room|Qty|Price|Total" && e.formula(0, "E2") == "C2*D2"
+    assert e.row("Budget", "G1:G2") == "right|421"
+    let _ = e.does(r#"{"op":"delete_table_column","name":"Costs","column":"Room"}"#)?
+    assert e.row("Budget", "A1:D1") == "Item|Qty|Price|Total" && e.row("Budget", "F1:F2") == "right|421"
+    let _ = e.does(r#"{"op":"delete_table","name":"Costs"}"#)?
+    assert e.book.sheets[0].tables.is_empty() && e.row("Budget", "F2") == "421" && e.formula(0, "F2").contains(r"D$4")
+}
+
+test "names belong to a sheet or to all" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"define_name","name":"Rate","refers_to":"=Budget!$B$2","comment":"All"},{"op":"define_name","name":"Rate","refers_to":"=Budget!$B$3","sheet":"Notes","hidden":true},{"op":"set","range":"Budget!G1","value":"=Rate"},{"op":"set","range":"Notes!G1","value":"=Rate"}"#)?
+    assert e.row("Budget", "G1") == "2" && e.row("Notes", "G1") == "4"
+    let _ = e.does(r#"{"op":"define_name","name":"Rate","sheet":"Notes","hidden":false},{"op":"delete_name","name":"Rate"}"#)?
+    assert e.book.names.len() == 1 && e.book.names[0].sheet == .Some(1)
+}
+
+test "pages are set up in full" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"page_setup","sheet":"Budget","orientation":"landscape","paper":"a3","margins":{"left":0.5,"right":0.5,"header":0.25},"center_vertically":true,"headings":true,"black_and_white":true,"draft":true,"across_first":true,"first_page":3,"row_breaks":[3],"column_breaks":["C"],"repeat_rows":"1:1"}"#)?
+    let page = e.book.sheets[0].page.clone()
+    assert page.landscape && page.paper == 8 && page.center_vertically && page.headings && page.black_and_white && page.draft && page.over_then_down
+    assert page.first_page == .Some(3) && page.row_breaks == [2] && page.col_breaks == [2]
+    let xml = e.part(SHEET1)?
+    assert xml.contains("<rowBreaks") && xml.contains("<colBreaks")
+    let _ = e.does(r#"{"op":"page_setup","sheet":"Budget","row_breaks":[],"column_breaks":[],"repeat_rows":"none","first_page":null}"#)?
+    let after = e.book.sheets[0].page.clone()
+    assert after.row_breaks.is_empty() && after.first_page is .None
+    assert !e.part("xl/workbook.xml")?.contains("Print_Titles")
+}
+
+test "protection needs its password to end" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"format","range":"Budget!B2:B4","locked":false},{"op":"protect_sheet","sheet":"Budget","password":"seal","allow":["sort"]},{"op":"protect_workbook","password":"seal"},{"op":"allow_edits","sheet":"Budget","name":"Input","range":"C2:C4"}"#)?
+    let s = e.book.sheets[0].clone()
+    let lock = s.protection ?? return
+    assert lock.allows("sort") && s.edit_ranges.len() == 1 && e.book.lock.structure
+    let xml = e.part(SHEET1)?
+    assert xml.contains("hashValue") && xml.contains("spinCount") && !xml.contains("seal")
+    assert e.failure(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"wrong"}"#).contains("password")
+    assert e.failure(r#"{"op":"unprotect_workbook"}"#).contains("password")
+    let _ = e.does(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"seal"},{"op":"unprotect_workbook","password":"seal"}"#)?
+    assert e.book.sheets[0].protection is .None && !e.book.lock.structure
+}
+
+test "passwords of a file cannot take forever" {
+    let old = budget()?
+    let lock = r#"<sheetProtection sheet="1" algorithmName="SHA-512" hashValue="AAAA" saltValue="AAAA" spinCount="4000000000"/>"#
+    let e = old.reopened([Swap { part: SHEET1, old: "</sheetData>", new: "</sheetData>$lock" }])?
+    assert !e.failure(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"x"}"#).is_empty()
+    e.check()?
+}
+
+test "a copied sheet has everything of its own" {
+    provide { std.sys.Host } {
+        let e = costs()?
+        let _ = e.does(r#"{"op":"note","range":"Budget!B2","text":"Two desks"},{"op":"set","range":"Budget!E2","value":"=SUM(Costs[Qty])+Budget!B2"},{"op":"page_setup","sheet":"Budget","print_area":"A1:D4"},{"op":"copy_sheet","sheet":"Budget","name":"Plan","position":1},{"op":"set","range":"Plan!B2","value":10}"#)?
+        assert e.book.sheets[0].name == "Plan" && e.book.sheets[1].name == "Budget" && e.book.sheets[2].name == "Notes"
+        assert e.book.sheets[1].tables[0].name == "Costs" && e.book.sheets[0].tables[0].name != "Costs"
+        assert e.book.sheets[0].comments.len() == 1
+        for name in e.book.names { if name.sheet == .Some(0) { assert name.formula == r"Plan!$A$1:$D$4" } }
+        // The formulas of the copy use its own table and cells.
+        assert e.row("Plan", "D2:F2") == "1005|17|1225" && e.row("Budget", "E2:F2") == "9|421"
+        // Without a name it gets the usual one.
+        let _ = e.does(r#"{"op":"copy_sheet","sheet":"Notes"}"#)?
+        assert e.book.sheets[3].name == "Notes (2)"
+
+        let full = open_book(result_book("full")?)?
+        let count = full.book.sheets[0].drawings.len()
+        let _ = full.does(r#"{"op":"copy_sheet","sheet":"Budget","name":"Plan"}"#)?
+        assert full.book.sheets[3].drawings.len() == count && count >= 4
+        let charts: u64 = 0
+        let own: u64 = 0
+        for name in full.part_list()? {
+            if !name.starts_with("xl/charts/chart") { continue }
+            charts += 1
+            if full.part(name)?.contains("<c:f>Plan!") { own += 1 }
+        }
+        assert charts == 3 && own == 1
+    }
+}
+
+test "properties views rules and fills are read back" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"document_properties","title":"Plan & more","subject":"Costs","custom":{"Version":3,"Done":true,"Owner":"Team"}},{"op":"sheet_view","sheet":"Budget","zoom":85,"headings":false,"zeros":false,"mode":"page_breaks","corner":"A3"},{"op":"sheet_view","sheet":"Notes","hidden":true,"very_hidden":true},{"op":"validation","range":"Budget!B2:B4","type":"whole","operator":"between","value":1,"value2":9,"message":"One to nine","title":"Number","error":"Too much","error_title":"Stop","style":"warning","ignore_blank":false},{"op":"format","range":"Budget!A1","gradient":{"angle":90,"colors":["#FFFFFF","#1F3864"]}},{"op":"format","range":"Budget!B1","fill":"#FFFF00","pattern":"gray125","pattern_color":"#FF0000"},{"op":"format","range":"Budget!C1","hide_formula":true}"##)?
+    assert e.book.properties.texts[0] == "Plan & more" && e.book.properties.custom.len() == 3
+    let view = e.book.sheets[0].view.clone()
+    assert view.zoom == .Some(85) && view.hide_headings && view.hide_zeros
+    assert e.book.sheets[1].visibility == .VeryHidden
+    let rule = e.book.sheets[0].validations[0].clone()
+    assert rule.error == "Too much" && rule.error_title == "Stop"
+    let first = e.book.style(e.book.sheets[0].style_at(0, 0)).to_owned()
+    let is_gradient = if first.fill is .Some(.Gradient { degrees, stops }) { degrees == 90.0 && stops.len() == 2 } else { false }
+    assert is_gradient
+    let second = e.book.style(e.book.sheets[0].style_at(0, 1)).to_owned()
+    let fill = second.fill ?? return
+    assert sheet_parts.to_hex(fill.color() ?? return) == "#FFDF00"
+    assert e.book.style(e.book.sheets[0].style_at(0, 2)).hides_formula
+    let _ = e.does(r#"{"op":"document_properties","title":"","custom":{"Version":null,"Done":false}},{"op":"sheet_view","sheet":"Notes","hidden":false}"#)?
+    assert e.book.properties.texts[0] == "" && e.book.properties.custom.len() == 2 && e.book.sheets[1].visibility == .Visible
+}
+
+fn pivot_book() -> Editor needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } { open_book(result_book("pivots")?)? }
+
+test "cells of a pivot table cannot be edited" {
+    provide { std.sys.Host } {
+        let e = pivot_book()?
+        for op in [
+            r#"{"op":"set","range":"Pivot!B5","value":1}"#, r#"{"op":"clear","range":"Pivot!B5:C6"}"#, r#"{"op":"merge","range":"Pivot!A5:B5"}"#
+            r#"{"op":"sort","range":"Pivot!A5:D6","by":[{"column":"A"}]}"#, r#"{"op":"copy","from":"Data!A1","to":"Pivot!A5"}"#
+            r#"{"op":"add_table","range":"Pivot!A4:D7"}"#
+        ] { assert e.failure(op).contains("PivotTable1") }
+        assert e.failure(r#"{"op":"insert_rows","sheet":"Pivot","at":5}"#).contains("cannot be split")
+        // Looks are the person's own.
+        let _ = e.does(r#"{"op":"format","range":"Pivot!A6:D6","bold":true}"#)?
+        assert e.book.style(e.book.sheets[1].style_at(5, 3)).font.bold || e.book.style(e.book.sheets[2].style_at(5, 3)).font.bold
+    }
+}
+
+fn Editor.pivot(e: Editor, name: str) -> sheet_model.Pivot {
+    for s in e.book.sheets { for p in s.pivots { if p.name == name { return p.clone() } } }
+    sheet_model.Pivot {}
+}
+
+fn Editor.slicer_box(e: Editor, name: str) -> Option<sheet_model.Slicer> {
+    for s in e.book.sheets { for d in s.drawings { if d.kind is .Slicer(own) { if own.view().name == name { return .Some(own.view().to_owned()) } } } }
+    .None
+}
+
+test "a pivot table goes with its cells" {
+    provide { std.sys.Host } {
+        let e = pivot_book()?
+        let start = e.version()
+        assert "${e.pivot("PivotTable1").area}" == "A3:D7"
+        let _ = e.does(r#"{"op":"insert_rows","sheet":"Pivot","at":1,"count":2}"#)?
+        assert "${e.pivot("PivotTable1").area}" == "A5:D9"
+        let _ = e.does(r#"{"op":"insert_rows","sheet":"Data","at":1}"#)?
+        let _ = e.does(r#"{"op":"rename_sheet","sheet":"Data","name":"Raw data"}"#)?
+        let cache = e.part("xl/pivotCache/pivotCacheDefinition1.xml")?
+        assert cache.contains(r#"ref="A2:E7""#) && cache.contains(r#"sheet="Raw data""#)
+        assert e.restore(start)
+        let _ = e.does(r#"{"op":"move","from":"Pivot!A3:D7","to":"Notes!J4"}"#)?
+        assert e.row("Notes", "J8:M8") == "Grand Total|350|70|420" && e.row("Pivot", "A7:D7") == "|||"
+        assert "${e.pivot("PivotTable1").area}" == "J4:M8"
+        assert e.restore(start)
+        assert e.failure(r#"{"op":"move","from":"Pivot!A3:B7","to":"Notes!J4"}"#).contains("only a part of the pivot table")
+        // Without its data it keeps its last values.
+        let _ = e.does(r#"{"op":"delete_rows","sheet":"Data","at":1,"count":6}"#)?
+        assert e.row("Pivot", "A7:D7") == "Grand Total|350|70|420"
+        assert e.restore(start)
+        let _ = e.does(r#"{"op":"delete_sheet","sheet":"Pivot"}"#)?
+        for name in e.part_list()? { assert !name.contains("licer") }
+    }
+}
+
+test "slicers follow their pivot table and their column" {
+    provide { std.sys.Host } {
+        let e = pivot_book()?
+        let _ = e.does(r#"{"op":"move","from":"Pivot!A3:D7","to":"Notes!J4"},{"op":"rename_sheet","sheet":"Notes","name":"New"}"#)?
+        let own = e.slicer_box("Region") ?? return
+        let targets = if own.targets is .Pivots(all) { "${all.len()} ${all[0].name}" } else { "" }
+        assert targets == "1 PivotTable1" && own.obstacle is .None
+
+        let t = open_book(result_book("costs")?)?
+        let _ = t.does(r#"{"op":"set","range":"Budget!A1","value":"Goods"},{"op":"insert_columns","sheet":"Budget","at":"A"}"#)?
+        let next = t.slicer_box("Item") ?? return
+        assert next.field == "Goods" && next.obstacle is .None
+        let _ = t.does(r#"{"op":"delete_columns","sheet":"Budget","at":"B"}"#)?
+        assert t.slicer_box("Item") is .None
+        for name in t.part_list()? { assert !name.contains("licer") }
+    }
+}
+
+test "the type for macros and their signature" {
+    assert gets_macros("xlsx", "xlsm") && gets_macros("xltx", "xltm") && !gets_macros("xlsx", "xltm") && !gets_macros("xlsm", "xlsx")
+    let e = budget()?
+    let plain = e.save()?
+    let own = open_book(allow_macros(plain.clone())?)?
+    assert own.part("[Content_Types].xml")?.contains("application/vnd.ms-excel.sheet.macroEnabled.main+xml")
+    own.check()?
+    assert allow_macros(own.save()?)? == own.save()?
+    let kinds = "http://schemas.microsoft.com/office/2006/relationships"
+    let types = r#"<Override PartName="/xl/vbaProject.bin" ContentType="application/vnd.ms-office.vbaProject"/><Override PartName="/xl/vbaProjectSignature.bin" ContentType="application/vnd.ms-office.vbaProjectSignature"/></Types>"#
+    let signed = own.reopened([
+        Swap { part: "xl/vbaProject.bin", old: "", new: "code" }
+        Swap { part: "xl/vbaProjectSignature.bin", old: "", new: "signed" }
+        Swap { part: "xl/_rels/vbaProject.bin.rels", old: "", new: "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$kinds/vbaProjectSignature\" Target=\"vbaProjectSignature.bin\"/></Relationships>" }
+        Swap { part: "xl/_rels/workbook.xml.rels", old: "</Relationships>", new: "<Relationship Id=\"rId99\" Type=\"$kinds/vbaProject\" Target=\"vbaProject.bin\"/></Relationships>" }
+        Swap { part: "[Content_Types].xml", old: "</Types>", new: types }
+    ])?
+    assert has_signed_macros(signed.save()?) && !has_signed_macros(plain)
+    let _ = signed.does(r#"{"op":"set","range":"Budget!A1","value":1}"#)?
+    assert has_signed_macros(signed.save()?)
+    assert !has_signed_macros([]) && !has_signed_macros(std.bytes.of_str("PK\x03\x04 nothing"))
+}
+
+test "a look for macros is the look of the operation" {
+    let e = budget()?
+    let look = r##"{"bold":true,"fill":"#DDEBF7","borders":{"outline":"thin #FF0000"},"align":"right","number_format":"0.0","size":14}"##
+    let old = e.book.style(e.book.sheets[0].style_at(1, 1)).to_owned()
+    let _ = e.does("{\"op\":\"format\",\"range\":\"Budget!B2\",${look[1..look.len()]}")?
+    let own = std.json.Value.parse(look) ?? return
+    let made = restyled(old, own, CellEdges { top: true, bottom: true, left: true, right: true })?
+    assert made == e.book.style(e.book.sheets[0].style_at(1, 1))
+    let inner = restyled(old, own, CellEdges {})?
+    assert inner.borders == old.borders && inner.font.bold
+    let wrong = std.json.Value.parse("{\"bald\":true}") ?? return
+    let refused: Result<sheet_model.Style, Error> = try restyled(old, wrong, CellEdges {})
+    assert refused is .Err(_)
+}
+
+/// Filters a table as the slicers of the drawings do, with everything that follows an operation.
+fn Editor.choose(mut e: Editor, table: str, column: str, labels: [str]) fails { Error } {
+    e.start()
+    let before = e.look_before()
+    let report = EditReport {}
+    e.filter_table(table, column, labels)?
+    e.settle(before, mut report) { text, font => typical_width(text, font) }?
+    e.finish()
+    e.check()?
+}
+
+fn Editor.hidden_list(e: Editor, sheet: u64) -> str {
+    let out = ""
+    for row in 0u32..40 { if e.book.sheets[sheet].rows.get(row) is .Some(own) { if own.hidden { out.push("${row + 1} ") } } }
+    out
+}
+
+test "a table shows the rows with chosen values" {
+    provide { std.sys.Host } {
+        let e = open_book(result_book("costs")?)?
+        let start = e.version()
+        e.choose("Costs", "Item", ["Desk"])?
+        assert e.hidden_list(0) == "3 4 "
+        assert e.part("xl/tables/table1.xml")?.contains(r#"<filter val="Desk"/>"#)
+        let chosen = e.version()
+        // A second one leaves what the first one hides.
+        e.choose("Costs", "Qty", ["2", "4"])?
+        assert e.hidden_list(0) == "3 4 "
+        e.choose("Costs", "Item", [])?
+        assert e.hidden_list(0) == "4 "
+        e.choose("Costs", "Qty", [])?
+        assert e.hidden_list(0) == ""
+        assert e.restore(chosen) && e.hidden_list(0) == "3 4 "
+        assert e.restore(start) && e.hidden_list(0) == ""
+        e.check()?
+    }
+}
+
+test "a formula that is sorted out of its table names it" {
+    let e = new_book(["Page1"])?
+    assert e.failure(r#"{"op":"set","range":"A1","values":[["Item","Price","Tax"],["a",5,null],["b",3,null],["c",4,null]]}"#) == ""
+    assert e.failure(r#"{"op":"add_table","range":"A1:C3","name":"Costs"}"#) == ""
+    assert e.failure(r#"{"op":"set","range":"C2","value":"=[@Price]*2"}"#) == ""
+    assert e.failure(r#"{"op":"sort","range":"B2:C4","by":[{"column":"B"}]}"#) == ""
+    assert e.failure(r#"{"op":"sort","range":"B3:D4","across":true,"by":[{"row":3,"descending":true}]}"#) == ""
+    assert e.stale()? == ""
+}

@@ -1,0 +1,74 @@
+/// Reads some of a workbook again after a change to its file, for a model that has the rest.
+///
+/// A change to cells goes into the file and the model at once. For what stands around the rows, and for what belongs to the
+/// workbook, it is enough to change the file and to read that part of it again. None of this looks at rows.
+namespace sheet_files
+
+const TOO_MANY_FORMULAS: str = "has too many formulas. Some show only their value."
+
+/// Reads everything of a sheet but its rows and pivot tables, in place of what the model has. Slicers among its drawings are
+/// empty until [[XlsxFile.reread_slicers]].
+pub fn XlsxFile.reread_sheet(mut f: XlsxFile, index: u64, mut sheet: sheet_model.Sheet) fails { Error } {
+    let new = sheet_model.Sheet.named(f.sheets[index].name)
+    new.visibility = f.sheets[index].visibility
+    new.part = f.sheets[index].part.clone()
+    new.truncated = sheet.truncated
+    if f.sheets[index].has_grid {
+        let place = f.open_text(index)?
+        let changes = f.changes()
+        read_settings(f.texts[place].frame, f.styles.palette, mut new)
+        read_rules(f.texts[place].frame, f.styles.palette, changes, mut new)
+        f.read_filter(place, mut new)
+        f.read_parts(mut new)?
+        f.read_links(place, mut new)?
+    } else {
+        f.read_parts(mut new)?
+    }
+    new.rows = std.mem.take(mut sheet.rows)
+    new.pivots = std.mem.take(mut sheet.pivots)
+    sheet = new
+}
+
+/// Reads what isn't in a sheet: names, styles, properties and so on, but no pivot tables.
+pub fn XlsxFile.reread_frame(mut f: XlsxFile, mut book: sheet_model.Workbook) fails { Error } {
+    let new = sheet_model.Workbook.new(.Xlsx)
+    f.read_frame(mut new)?
+    new.sheets = std.mem.take(mut book.sheets)
+    new.pivot_caches = std.mem.take(mut book.pivot_caches)
+    new.notes = std.mem.take(mut book.notes)
+    book = new
+}
+
+/// Reads the pivot tables of all sheets, and then the slicers. The notes of the workbook are made anew.
+pub fn XlsxFile.reread_pivots(mut f: XlsxFile, mut book: sheet_model.Workbook) fails { Error } {
+    let old = std.mem.take(mut book.notes)
+    for i in 0..book.sheets.len() {
+        book.sheets[i].pivots.clear()
+        let own = "Sheet \"${book.sheets[i].name}\" $TOO_MANY_FORMULAS"
+        if !f.sheets[i].has_grid && book.sheets[i].drawings.is_empty() {
+            book.notes.push("Sheet \"${book.sheets[i].name}\" is not a grid of cells.")
+        } else if old.contains(own) {
+            book.notes.push(own)
+        }
+    }
+    book.pivot_caches.clear()
+    empty_slicers(mut book)
+    f.read_pivots(mut book)?
+    if f.is_cut { book.notes.push("Only the first ${f.most_cells} cells were read.") }
+}
+
+/// Reads the slicers and timelines, which show the values of tables and the fields of pivot tables.
+pub fn XlsxFile.reread_slicers(f: XlsxFile, mut book: sheet_model.Workbook) fails { Error } {
+    for sheet in mut book.sheets { for pivot in mut sheet.pivots { pivot.sliced.clear() } }
+    empty_slicers(mut book)
+    read_slicers(f.package, f.package.trees[f.workbook], f.workbook_part, mut book, f.now)?
+}
+
+fn empty_slicers(mut book: sheet_model.Workbook) {
+    for sheet in mut book.sheets {
+        for drawing in mut sheet.drawings {
+            let .Slicer(own) = drawing.kind else { continue }
+            drawing.kind = .Slicer(std.Box.new(sheet_model.Slicer.named(own.view().name)))
+        }
+    }
+}

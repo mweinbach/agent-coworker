@@ -1,0 +1,699 @@
+/// Moving cells, and everything that has to follow them.
+namespace sheet_edit
+
+/// Cells that go from one place to another of the same size.
+@derive(Copy)
+struct Cut { source: u64, target: u64, from: sheet_model.Area, to: sheet_model.Area }
+
+fn Cut.is_same_sheet(c: Cut) -> bool { c.source == c.target }
+
+/// Whether whole rows or columns move.
+fn Cut.is_line(c: Cut) -> bool { c.from.is_all_rows() || c.from.is_all_cols() }
+
+/// Where a part of the cells goes.
+fn Cut.moved(c: Cut, area: sheet_model.Area) -> sheet_model.Area {
+    let (top, left) = (c.to.top + (area.top - c.from.top), c.to.left + (area.left - c.from.left))
+    sheet_model.Area.new(top, left, top + (area.bottom - area.top), left + (area.right - area.left))
+}
+
+/// Where a cell of the first sheet is on the same sheet, or none when it is gone from there.
+fn Cut.place(c: Cut, row: u32, col: u32) -> Option<(u32, u32)> {
+    if c.from.contains(row, col) {
+        if !c.is_same_sheet() { return .None }
+        return .Some((c.to.top + (row - c.from.top), c.to.left + (col - c.from.left)))
+    }
+    if c.is_same_sheet() && c.to.contains(row, col) { .None } else { .Some((row, col)) }
+}
+
+/// Moves areas in attributes, such as those of a filter and how it is sorted, and says whether there were any.
+fn Cut.move_refs(c: Cut, mut x: office_files.Xml, root: office_files.NodeId) -> bool {
+    let is_changed = false
+    for node in x.descendants(root) {
+        if !x.is_element(node) { continue }
+        let .Some(area) = sheet_model.Area.parse(x.attr(node, "ref") ?? "") else { continue }
+        if !c.from.covers(area) { continue }
+        x.set_attr(node, "ref", "${c.moved(area)}")
+        is_changed = true
+    }
+    is_changed
+}
+
+fn Editor.move_cells(mut e: Editor, op: MoveCells) -> str fails { Error } {
+    let (source, from) = e.place(op.from, op.sheet)?
+    // A new place without a sheet is on the same one.
+    let (target, to) = e.place(op.to, .Some(e.file.sheets[source].name.clone()))?
+    let _ = e.own_text(source)?
+    let _ = e.own_text(target)?
+    let is_line = (from.is_all_rows() && to.is_all_rows()) || (from.is_all_cols() && to.is_all_cols())
+    if to.cells() > 1 && !is_line && (to.rows() != from.rows() || to.cols() != from.cols()) {
+        fail error("$from does not fit into $to. Give only the top left cell of the new place.")
+    }
+    let bottom = to.top.to_u64() + from.rows().to_u64() - 1
+    let right = to.left.to_u64() + from.cols().to_u64() - 1
+    if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() {
+        fail error("The cells would run past the edge of the sheet.")
+    }
+    let cut = Cut { source, target, from, to: sheet_model.Area.new(to.top, to.left, bottom.to_u32(), right.to_u32()) }
+    let done = "Moved ${e.name_of(source, from)} to ${e.name_of(target, cut.to)}."
+    if cut.is_same_sheet() && cut.from == cut.to { return done }
+    e.sync_tables()?
+    e.check_move(cut)?
+    e.relocate(cut)?
+    done
+}
+
+/// Whether something is in the way at the new place, and is not all replaced.
+fn Cut.splits(c: Cut, area: sheet_model.Area) -> bool { c.to.touches(area) && !c.to.covers(area) }
+
+/// Whether something on the new sheet goes along itself.
+fn Cut.takes(c: Cut, area: sheet_model.Area) -> bool { c.is_same_sheet() && c.from.covers(area) }
+
+/// Refuses moves that would tear something apart.
+fn Editor.check_move(mut e: Editor, cut: Cut) fails { Error } {
+    let (from, to) = (cut.from, cut.to)
+    let merges = e.merges(cut.source)?
+    for area in merges {
+        if from.touches(area) && !from.covers(area) {
+            fail error("$from has only a part of the merged cells $area. Move all of them, or unmerge them first.")
+        }
+    }
+    for area in e.merges(cut.target)? {
+        if cut.splits(area) && !cut.takes(area) {
+            fail error("The new place $to has only a part of the merged cells $area. Unmerge them first.")
+        }
+    }
+    for own in e.formula_areas(cut.source)? {
+        if !from.touches(own.area) { continue }
+        if from.contains(own.row, own.col) { if e.is_dynamic(cut.source, own)? { continue } }
+        if !from.covers(own.area) {
+            let first = sheet_model.Area.cell(own.row, own.col)
+            fail error("The formula in $first fills ${own.area}, and $from has only a part of that. Move all of it.")
+        }
+    }
+    for own in e.formula_areas(cut.target)? {
+        if cut.splits(own.area) && !(cut.is_same_sheet() && from.contains(own.row, own.col)) {
+            let first = sheet_model.Area.cell(own.row, own.col)
+            fail error("The formula in $first fills ${own.area}, and a part of that would be replaced. Clear it first.")
+        }
+    }
+    e.check_what_if(cut.source, cut)?
+    e.check_what_if(cut.target, cut)?
+    let has_pivot = false
+    for pivot in e.pivots(cut.source)? {
+        if !pivot.frame.touches(from) { continue }
+        let area = pivot.frame.whole()
+        if !from.covers(area) { fail error("$from has only a part of the pivot table \"${pivot.name}\" in $area. Move all of it.") }
+        has_pivot = true
+    }
+    for pivot in e.pivots(cut.target)? {
+        let area = pivot.frame.whole()
+        if pivot.frame.touches(to) && !cut.takes(area) {
+            fail error("The pivot table \"${pivot.name}\" in $area is in the way. Choose another place.")
+        }
+    }
+    let has_table = false
+    for table in e.tables(cut.source)? {
+        let area = table.area
+        if from.covers(area) {
+            has_table = true
+            continue
+        }
+        let .Some(part) = from.intersect(area) else { continue }
+        let (top, bottom) = (area.top + table.header_rows, area.bottom.to_i64() - table.totals_rows.to_i64())
+        if part.top < top || part.bottom.to_i64() > bottom {
+            fail error(
+                "$from has only a part of table \"${table.name}\" in $area with its header or totals. Move the whole table, or only cells between them.",
+            )
+        }
+    }
+    let has_merge = false
+    for area in merges { if from.covers(area) { has_merge = true } }
+    for table in e.tables(cut.target)? {
+        if !to.touches(table.area) || cut.takes(table.area) { continue }
+        if to.covers(table.area) || has_table || has_merge || has_pivot {
+            fail error("Table \"${table.name}\" in ${table.area} is in the way. Choose another place.")
+        }
+    }
+}
+
+/// Whether a formula fills as many cells as its result needs.
+fn Editor.is_dynamic(mut e: Editor, sheet: u64, own: FilledArea) -> bool fails { Error } {
+    match e.cell_text(sheet, own.row, own.col)? { .Some(text) => text.attr("cm").is_some(), .None => false }
+}
+
+/// What-if tables name the cells they try values in.
+fn Editor.check_what_if(mut e: Editor, sheet: u64, cut: Cut) fails { Error } {
+    for own in e.formula_areas(sheet)? {
+        let .Some(text) = e.cell_text(sheet, own.row, own.col)? else { continue }
+        let .Some(formula) = text.formula else { continue }
+        if formula.attr("t") != .Some("dataTable") { continue }
+        let places: Vec<sheet_model.Area> = [own.area]
+        for name in ["r1", "r2"] { if sheet_model.Area.parse(formula.attr(name) ?? "") is .Some(area) { places.push(area) } }
+        for place in places {
+            if (sheet == cut.source && place.touches(cut.from)) || (sheet == cut.target && place.touches(cut.to)) {
+                fail error("The what-if table in ${own.area} uses these cells, so they cannot be moved here.")
+            }
+        }
+    }
+}
+
+/// Moves the cells after [[Editor.check_move]].
+fn Editor.relocate(mut e: Editor, cut: Cut) fails { Error } {
+    let names = e.sheet_names()
+    let relocation = sheet_formulas.Relocation {
+        from_sheet: names[cut.source].clone(), to_sheet: names[cut.target].clone(), from: cut.from, to: cut.to
+        local_names: e.names_of_sheet(cut.source)
+    }
+    e.expand_users(cut.source)?
+    if !cut.is_same_sheet() { e.expand_users(cut.target)? }
+    // Rules cover many cells with one formula, so they are followed on their own.
+    let pieces: Vec<Piece> = []
+    for sheet in 0..e.file.sheets.len() {
+        if !e.file.sheets[sheet].has_grid { continue }
+        let own = e.split_rules(cut, sheet, relocation)?
+        if !own.is_empty() { pieces = own }
+    }
+    e.release_spills(cut)?
+    let going = e.take_moving(cut)?
+    for sheet in 0..e.file.sheets.len() {
+        if !e.file.sheets[sheet].has_grid { continue }
+        let reader = sheet_formulas.Reader { sheet: .Some(names[sheet].clone()) }
+        e.rewrite_cells(sheet, .NewValues) { text => follow_formula(relocation, text, reader) }?
+        e.rewrite_sheet_parts(sheet) { text => follow_formula(relocation, text, reader) }?
+    }
+    e.follow_names(cut, relocation)
+    e.rewrite_charts() { text => follow_formula(relocation, text, sheet_formulas.Reader {}) }?
+    e.put_rules(cut, pieces)?
+    e.move_frame(cut)?
+    e.move_links(cut)?
+    e.move_tables(cut)?
+    e.put_moving(cut, going, relocation)?
+    e.move_pivots(cut)?
+    if cut.is_same_sheet() {
+        e.move_comments(cut.source) { row, col => cut.place(row, col) }?
+        e.move_anchors(cut)?
+    } else {
+        e.move_notes_across(cut)?
+    }
+    e.rewrite_pivots(names[cut.source]) { mut x, source =>
+        let area = sheet_model.Area.parse(x.attr(source, "ref") ?? "")
+        if area is .Some(own) {
+            if cut.from.covers(own) {
+                x.set_attr(source, "ref", "${cut.moved(own)}")
+                x.set_attr(source, "sheet", names[cut.target])
+            }
+        }
+    }?
+    let typed: std.BTreeSet<(u32, u32, u32)> = std.BTreeSet.new()
+    for own in e.typed.to_vec_cloned() {
+        let sheet = own.0.to_u64()
+        if sheet == cut.source && cut.from.contains(own.1, own.2) {
+            let area = cut.moved(sheet_model.Area.cell(own.1, own.2))
+            let _ = typed.insert((cut.target.to_u32(), area.top, area.left))
+        } else if !(sheet == cut.target && cut.to.contains(own.1, own.2)) {
+            let _ = typed.insert(own)
+        }
+    }
+    e.typed = typed
+    e.forget()
+    e.touch(cut.source, cut.from)
+    e.touch(cut.target, cut.to)
+}
+
+fn follow_formula(relocation: sheet_formulas.Relocation, text: str, reader: sheet_formulas.Reader) -> Option<str> {
+    let out = ""
+    if relocation.follow_into(mut out, text, reader) { .Some(out) } else { .None }
+}
+
+/// The names that belong to one sheet.
+fn Editor.names_of_sheet(e: Editor, sheet: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let x: view office_files.Xml = e.file.package.trees[e.file.workbook]
+    let .Some(list) = x.child(x.root(), "definedNames") else { return found }
+    for item in x.elements(list) {
+        if x.whole(item, "localSheetId") == .Some(sheet) { if x.attr(item, "name") is .Some(name) { found.push(name) } }
+    }
+    found
+}
+
+/// Follows the move in the defined names. Those that count from the cell they are used in do not follow cells, and neither
+/// do print areas and filters to another sheet.
+fn Editor.follow_names(mut e: Editor, cut: Cut, relocation: sheet_formulas.Relocation) {
+    let at = e.file.workbook
+    let news: Vec<(office_files.NodeId, str)> = []
+    let x: view office_files.Xml = e.file.package.trees[at]
+    let list = x.child(x.root(), "definedNames") ?? return
+    for item in x.elements(list) {
+        let old = x.text(item)
+        let .Some(new) = follow_formula(relocation, old, sheet_formulas.Reader {}) else { continue }
+        if new == old || sheet_formulas.has_relative(old) { continue }
+        let is_own = (x.attr(item, "name") ?? "").starts_with("_xlnm.")
+        if is_own && (!cut.is_same_sheet() || (new.contains(LOST) && !old.contains(LOST))) { continue }
+        news.push((item, new))
+    }
+    if news.is_empty() { return }
+    e.old.frame = true
+    for (item, text) in news { e.file.package.trees[at].set_text(item, text) }
+}
+
+// Cells
+
+/// Takes away the results that moving formulas put into other cells. They are filled again.
+fn Editor.release_spills(mut e: Editor, cut: Cut) fails { Error } {
+    for own in e.formula_areas(cut.source)? {
+        if own.area.is_cell() || !cut.from.contains(own.row, own.col) { continue }
+        if !e.is_dynamic(cut.source, own)? { continue }
+        for at in e.cells_in(cut.source, own.area) {
+            if at.0 != own.row || at.1 != own.col { e.empty_cell(cut.source, at.0, at.1)? }
+        }
+        let .Some(text) = e.cell_text(cut.source, own.row, own.col)? else { continue }
+        if text.formula is .Some(formula) {
+            let next = formula.clone()
+            next.set_attr("ref", "${sheet_model.Area.cell(own.row, own.col)}")
+            text.formula = .Some(next)
+            e.store_filled(cut.source, own.row, own.col, move text)?
+        }
+        e.touch(cut.source, own.area)
+    }
+}
+
+/// A cell on its way, in the form of the file and of the model.
+struct MovingCell { row: u32, col: u32, text: sheet_files.CellText, data: sheet_model.CellData }
+
+/// The part of a cut that has to be looked at cell by cell.
+fn Editor.filled_cut(e: Editor, cut: Cut) -> sheet_model.Area fails { Error } {
+    let area = cut.from
+    let nothing = sheet_model.Area.cell(0, 0)
+    let (a, b) = (e.used_area(cut.source) ?? nothing, e.used_area(cut.target) ?? nothing)
+    if cut.from.is_all_rows() { area.bottom = std.num.max(a.bottom, b.bottom) }
+    if cut.from.is_all_cols() { area.right = std.num.max(a.right, b.right) }
+    check_size(area)?
+    area
+}
+
+/// The cells of an area that the file doesn't have, but that show the look of their row or column.
+fn Editor.outer_styled(mut e: Editor, sheet: u64, area: sheet_model.Area) -> Vec<(u32, u32)> fails { Error } {
+    e.know_columns(sheet)?
+    let columns: Vec<u32> = []
+    if e.states[sheet].columns is .Some(styles) {
+        for col in area.left..=area.right { if (styles.get_cloned(col.to_u64()) ?? 0) != 0 { columns.push(col) } }
+    }
+    let found: Vec<(u32, u32)> = []
+    let rows: view sheet_model.Rows = e.book.sheets[sheet].rows
+    let next = area.top
+    for place in rows.range(area.top, area.bottom) {
+        for row in next..place.number { for col in columns { found.push((row, col)) } }
+        next = place.number + 1
+        let own: view sheet_model.Row = rows.row(place)
+        if own.style is .Some(style) {
+            if style != 0 { for col in area.left..=area.right { if own.cell(col).is_none() { found.push((place.number, col)) } } }
+        } else {
+            for col in columns { if own.cell(col).is_none() { found.push((place.number, col)) } }
+        }
+    }
+    for row in next..=area.bottom { for col in columns { found.push((row, col)) } }
+    found
+}
+
+/// Empties the cells that move and those they replace, and gives what goes along.
+fn Editor.take_moving(mut e: Editor, cut: Cut) -> Vec<MovingCell> fails { Error } {
+    let from = e.filled_cut(cut)?
+    let going: Vec<MovingCell> = []
+    for at in e.cells_in(cut.source, from) {
+        let .Some(cell) = e.model_cell(cut.source, at.0, at.1) else { continue }
+        let text = e.cell_text(cut.source, at.0, at.1)? ?? sheet_files.CellText {}
+        going.push(MovingCell { row: at.0, col: at.1, text, data: e.book.sheets[cut.source].rows.data(cell) })
+    }
+    if !cut.is_line() {
+        // Whole rows and columns bring their look along themselves.
+        for at in e.outer_styled(cut.source, from)? {
+            let style = e.outer_style(cut.source, at.0, at.1)?
+            let text = sheet_files.CellText {}
+            text.set_style(style)
+            going.push(MovingCell { row: at.0, col: at.1, text, data: sheet_model.CellData { style } })
+        }
+    }
+    for side in [(cut.source, from), (cut.target, cut.moved(from))] {
+        for at in e.cells_in(side.0, side.1) { e.drop_cell(side.0, at.0, at.1)? }
+        if cut.is_line() { continue }
+        // The look of the whole row or column would show.
+        for at in e.outer_styled(side.0, side.1)? { e.set_style(side.0, at.0, at.1, 0)? }
+    }
+    going
+}
+
+fn Editor.put_moving(mut e: Editor, cut: Cut, going: [MovingCell], relocation: sheet_formulas.Relocation) fails { Error } {
+    let to = e.own_text(cut.target)?
+    let from = e.own_text(cut.source)?
+    let has_same_names = e.file.texts[from].prefix() == e.file.texts[to].prefix()
+    let reader = sheet_formulas.Reader { sheet: .Some(relocation.from_sheet.clone()), moves: true }
+    for i in 0..going.len {
+        let place = cut.moved(sheet_model.Area.cell(going[i].row, going[i].col))
+        let text = going[i].text.clone()
+        let data = going[i].data.clone()
+        if text.formula is .Some(formula) {
+            let next = formula.clone()
+            next.text = relocation.follow(formula.text, reader)
+            if sheet_model.Area.parse(formula.attr("ref") ?? "") is .Some(area) {
+                if cut.from.covers(area) { next.set_attr("ref", "${cut.moved(area)}") }
+            }
+            if formula.attr("t") != .Some("dataTable") { data.formula = .Some(e.shown_formula(cut.target, place.top, place.left, next.text)?) }
+            text.formula = .Some(next)
+        }
+        if data.extra is .Some(extra) {
+            let own = extra.clone()
+            if extra.array is .Some(area) { if cut.from.covers(area) { own.array = .Some(cut.moved(area)) } }
+            data.extra = .Some(own)
+        }
+        if !text.rest.is_empty() && !has_same_names {
+            // What is written with the names of another sheet cannot be taken over, but its text can.
+            text.rest = ""
+            if data.value is .Text(own) && text.formula.is_none() {
+                let index = e.file.add_string(own) catch { sheet_files.Error { message } => fail error(message) }
+                text.set_shared(index)
+                data.extra = .None
+            }
+        }
+        let cell = e.book.sheets[cut.target].rows.pack(place.left, data)
+        e.put(cut.target, place.top, text, cell)?
+    }
+}
+
+// What is around the cells
+
+/// Merged cells, the filter, and the size and look of whole rows and columns.
+fn Editor.move_frame(mut e: Editor, cut: Cut) fails { Error } {
+    let going: Vec<sheet_model.Area> = []
+    for area in e.merges(cut.source)? { if cut.from.covers(area) { going.push(cut.moved(area)) } }
+    e.drop_merges(cut.source, cut.from)?
+    e.drop_merges(cut.target, cut.to)?
+    e.add_merges(cut.target, going)?
+    if cut.is_same_sheet() {
+        let at = e.change_frame(cut.source)?
+        let root = e.file.texts[at].frame.root()
+        for name in ["autoFilter", "sortState"] {
+            if e.file.texts[at].frame.child(root, name) is .Some(node) { let _ = cut.move_refs(mut e.file.texts[at].frame, node) }
+        }
+    }
+    if cut.from.is_all_rows() { e.move_columns(cut)? }
+    if cut.from.is_all_cols() { e.move_rows(cut)? }
+}
+
+/// Takes the merged cells away that are all in an area.
+fn Editor.drop_merges(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    if !e.has_merges(sheet, area)? { return }
+    let at = e.change_frame(sheet)?
+    e.states[sheet].merges = .None
+    let root = e.file.texts[at].frame.root()
+    let .Some(list) = e.file.texts[at].frame.child(root, "mergeCells") else { return }
+    let left: u64 = 0
+    for item in e.file.texts[at].frame.elements(list) {
+        let own = sheet_model.Area.parse(e.file.texts[at].frame.attr(item, "ref") ?? "")
+        let is_gone = match own { .Some(found) => area.covers(found), .None => false }
+        if is_gone { e.file.texts[at].frame.detach(item) } else { left += 1 }
+    }
+    if left == 0 { e.file.texts[at].frame.detach(list) } else { e.file.texts[at].frame.set_attr(list, "count", "$left") }
+}
+
+/// An entry in the list of columns, counted from 0, without its prefixed attributes.
+struct ColumnLine { first: u32, last: u32, attrs: Vec<office_files.Attr> }
+
+fn column_lines(x: office_files.Xml) -> Vec<ColumnLine> {
+    let found: Vec<ColumnLine> = []
+    let .Some(list) = x.child(x.root(), "cols") else { return found }
+    let limit = sheet_model.MAX_COLS.to_u64()
+    for item in x.elements(list) {
+        let .Some(min) = x.whole(item, "min") else { continue }
+        let .Some(max) = x.whole(item, "max") else { continue }
+        if min == 0 || max < min || min > limit { continue }
+        let attrs: Vec<office_files.Attr> = []
+        for attr in x.attrs(item) { if attr.name != "min" && attr.name != "max" && !attr.name.contains(":") { attrs.push(attr.clone()) } }
+        found.push(ColumnLine { first: (min - 1).to_u32(), last: (std.num.min(max, limit) - 1).to_u32(), attrs })
+    }
+    found
+}
+
+fn Editor.move_columns(mut e: Editor, cut: Cut) fails { Error } {
+    let moved: Vec<ColumnLine> = []
+    let from = e.change_frame(cut.source)?
+    for own in column_lines(e.file.texts[from].frame) {
+        let (first, last) = (std.num.max(own.first, cut.from.left), std.num.min(own.last, cut.from.right))
+        if first > last { continue }
+        moved.push(ColumnLine {
+            first: cut.to.left + (first - cut.from.left), last: cut.to.left + (last - cut.from.left), attrs: own.attrs.clone()
+        })
+    }
+    for (sheet, area, is_new) in [(cut.source, cut.from, false), (cut.target, cut.to, true)] {
+        let at = e.change_frame(sheet)?
+        let new: Vec<ColumnLine> = []
+        for own in column_lines(e.file.texts[at].frame) {
+            if own.first < area.left {
+                new.push(ColumnLine { first: own.first, last: std.num.min(own.last, area.left - 1), attrs: own.attrs.clone() })
+            }
+            if own.last > area.right {
+                new.push(ColumnLine { first: std.num.max(own.first, area.right + 1), last: own.last, attrs: own.attrs.clone() })
+            }
+        }
+        if is_new { for own in moved { new.push(ColumnLine { first: own.first, last: own.last, attrs: own.attrs.clone() }) } }
+        new.sort_by() { a, b => a.first.cmp(b.first) }
+        write_columns(mut e.file.texts[at].frame, new)
+        e.states[sheet].columns = .None
+    }
+}
+
+fn write_columns(mut x: office_files.Xml, lines: [ColumnLine]) {
+    let root = x.root()
+    if lines.len == 0 {
+        x.remove_all(root, ["cols"])
+        return
+    }
+    let list = x.ensure(root, "cols", sheet_files.ORDER)
+    for item in x.elements(list) { x.detach(item) }
+    for i in 0..lines.len {
+        let item = x.element_like(list, "col")
+        set_span(mut x, item, lines[i].first.to_u64() + 1, lines[i].last.to_u64() + 1)
+        for attr in lines[i].attrs { x.set_attr(item, attr.name, attr.value) }
+        x.append(list, item)
+    }
+}
+
+/// A row without its cells, in the form of the file and of the model.
+struct MovingRow { row: u32, attrs: str, look: sheet_model.Row }
+
+fn look_of(row: sheet_model.Row) -> sheet_model.Row {
+    sheet_model.Row {
+        height: row.height, custom_height: row.custom_height, hidden: row.hidden, collapsed: row.collapsed, level: row.level, style: row.style
+    }
+}
+
+fn Editor.move_rows(mut e: Editor, cut: Cut) fails { Error } {
+    let going: Vec<MovingRow> = []
+    let from = e.own_text(cut.source)?
+    for row in e.rows_in(cut.source, cut.from.top, cut.from.bottom) {
+        let attrs = e.file.texts[from].row_attrs(row) catch { sheet_files.Error { message } => fail error(message) }
+        let .Some(own) = e.book.sheets[cut.source].rows.get(row) else { continue }
+        going.push(MovingRow { row: cut.to.top + (row - cut.from.top), attrs: plain_attrs(attrs ?? ""), look: look_of(own) })
+    }
+    for side in [(cut.source, cut.from), (cut.target, cut.to)] {
+        let at = e.own_text(side.0)?
+        for row in e.rows_in(side.0, side.1.top, side.1.bottom) { e.set_row_look(side.0, at, MovingRow { row, attrs: "", look: sheet_model.Row {} })? }
+    }
+    let to = e.own_text(cut.target)?
+    for own in going { e.set_row_look(cut.target, to, own)? }
+}
+
+/// Gives a row other settings. `at` is the place of the sheet's text.
+fn Editor.set_row_look(mut e: Editor, sheet: u64, at: u64, new: MovingRow) fails { Error } {
+    e.file.texts[at].set_row_attrs(new.row, new.attrs) catch { sheet_files.Error { message } => fail error(message) }
+    e.book.sheets[sheet].rows.edit_row(new.row) { mut own =>
+        own.height = new.look.height
+        own.custom_height = new.look.custom_height
+        own.hidden = new.look.hidden
+        own.collapsed = new.look.collapsed
+        own.level = new.look.level
+        own.style = new.look.style
+    }
+}
+
+/// The attributes of a row that mean the same everywhere.
+fn plain_attrs(attrs: str) -> str {
+    let own = sheet_files.CellText { attrs: attrs.clone() }
+    let out = sheet_files.CellText {}
+    for name in ["s", "customFormat", "ht", "hidden", "customHeight", "outlineLevel", "collapsed", "thickTop", "thickBot", "ph"] {
+        if own.attr(name) is .Some(value) { out.set_attr(name, value) }
+    }
+    out.attrs
+}
+
+fn Editor.move_links(mut e: Editor, cut: Cut) fails { Error } {
+    let going = e.links_in(cut.source, cut.from)?
+    let gone = e.links_in(cut.target, cut.to)?
+    if going.is_empty() && gone.is_empty() { return }
+    let from = e.change_frame(cut.source)?
+    let to = e.change_frame(cut.target)?
+    if cut.is_same_sheet() {
+        for item in gone { if !going.contains(item) { e.file.texts[to].frame.detach(item) } }
+        for item in going { let _ = cut.move_refs(mut e.file.texts[to].frame, item) }
+        // Those that moved come last, as if they were new.
+        let root = e.file.texts[to].frame.root()
+        let list = e.file.texts[to].frame.ensure(root, "hyperlinks", sheet_files.ORDER)
+        for item in going { e.file.texts[to].frame.append(list, item) }
+        return drop_empty_list(mut e.file.texts[to].frame, "hyperlinks")
+    }
+    for item in gone { e.file.texts[to].frame.detach(item) }
+    let owners = (e.file.sheets[cut.source].part.clone(), e.file.sheets[cut.target].part.clone())
+    let links = e.relations(owners.0)?
+    let items = e.import_items(from, to, going) catch { office_files.Error { message } => fail error(message) }
+    let left: std.BTreeSet<str> = std.BTreeSet.new()
+    let x: view office_files.Xml = e.file.texts[from].frame
+    if x.child(x.root(), "hyperlinks") is .Some(list) {
+        for item in x.elements(list) { if x.rel_id(item, "id") is .Some(id) { let _ = left.insert(id) } }
+    }
+    let root = e.file.texts[to].frame.root()
+    let list = if items.is_empty() { root } else { e.file.texts[to].frame.ensure(root, "hyperlinks", sheet_files.ORDER) }
+    for item in items {
+        if e.file.texts[to].frame.rel_id(item, "id") is .Some(old) {
+            for attr in e.file.texts[to].frame.attrs(item) {
+                if attr.name.contains(":") && attr.local() == "id" { e.file.texts[to].frame.remove_attr(item, attr.name) }
+            }
+            for link in links {
+                if link.id != old { continue }
+                let target: office_files.To = if link.is_external { .Address(link.target.clone()) }
+                    else if link.path.is_empty() { .Place(link.target.clone()) } else { .Part(link.path.clone()) }
+                let id = e.file.package.relate(owners.1, "hyperlink", target) catch { office_files.Error { message } => fail error(message) }
+                set_relation(mut e.file.texts[to].frame, item, id)
+                // Several links can use one relation.
+                if !left.contains(old) { e.unrelate(owners.0, old)? }
+                let _ = left.insert(old.clone())
+                break
+            }
+        }
+        let _ = cut.move_refs(mut e.file.texts[to].frame, item)
+        e.file.texts[to].frame.append(list, item)
+    }
+    drop_empty_list(mut e.file.texts[from].frame, "hyperlinks")
+    drop_empty_list(mut e.file.texts[to].frame, "hyperlinks")
+}
+
+/// The links whose cells are all in an area.
+fn Editor.links_in(mut e: Editor, sheet: u64, area: sheet_model.Area) -> Vec<office_files.NodeId> fails { Error } {
+    let at = e.text(sheet)?
+    let found: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let list = x.child(x.root(), "hyperlinks") ?? return found
+    for item in x.elements(list) {
+        if sheet_model.Area.parse(x.attr(item, "ref") ?? "") is .Some(own) { if area.covers(own) { found.push(item) } }
+    }
+    found
+}
+
+fn drop_empty_list(mut x: office_files.Xml, name: str) {
+    if x.child(x.root(), name) is .Some(list) { if x.first_element(list).is_none() { x.detach(list) } }
+}
+
+/// Moves elements from the tree of one sheet to that of another. They stand nowhere there yet.
+fn Editor.import_items(
+    mut e: Editor, from: u64, to: u64, items: [office_files.NodeId],
+) -> Vec<office_files.NodeId> fails { office_files.Error } {
+    let spare = office_files.Xml.parse("<a/>", .Sheet)?
+    let source = std.mem.replace(mut e.file.texts[from].frame, spare)
+    let result: Result<Vec<office_files.NodeId>, office_files.Error> = try take_items(mut source, mut e.file.texts[to].frame, items)
+    e.file.texts[from].frame = source
+    result?
+}
+
+fn take_items(
+    mut source: office_files.Xml, mut target: office_files.Xml, items: [office_files.NodeId],
+) -> Vec<office_files.NodeId> fails { office_files.Error } {
+    let made: Vec<office_files.NodeId> = []
+    for i in 0..items.len {
+        let copy = target.import(source, items[i])?
+        drop_marks(mut target, copy)
+        source.detach(items[i])
+        made.push(copy)
+    }
+    made
+}
+
+// Parts
+
+fn Editor.move_tables(mut e: Editor, cut: Cut) fails { Error } {
+    let owners = (e.file.sheets[cut.source].part.clone(), e.file.sheets[cut.target].part.clone())
+    for table in e.tables(cut.source)? {
+        if !cut.from.covers(table.area) { continue }
+        let at = e.change_part(cut.source, table.part)?
+        let root = e.file.package.trees[at].root()
+        let _ = cut.move_refs(mut e.file.package.trees[at], root)
+        e.states[cut.source].tables = .None
+        if cut.is_same_sheet() { continue }
+        for link in e.relations(owners.0)? { if !link.is_external && link.path == table.part { e.unlink_table(cut.source, link.id)? } }
+        e.link_table(cut.target, table.part)?
+    }
+}
+
+/// Puts a table's part on a sheet.
+fn Editor.link_table(mut e: Editor, sheet: u64, part: str) fails { Error } {
+    let owner = e.file.sheets[sheet].part.clone()
+    let id = e.file.package.relate(owner, "table", .Part(part.clone())) catch { office_files.Error { message } => fail error(message) }
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    let list = e.file.texts[at].frame.ensure(root, "tableParts", sheet_files.ORDER)
+    let item = e.file.texts[at].frame.element_like(list, "tablePart")
+    set_relation(mut e.file.texts[at].frame, item, id)
+    e.file.texts[at].frame.append(list, item)
+    e.file.texts[at].frame.set_attr(list, "count", "${e.file.texts[at].frame.elements(list).len()}")
+    e.states[sheet].tables = .None
+}
+
+fn Editor.move_pivots(mut e: Editor, cut: Cut) fails { Error } {
+    let owners = (e.file.sheets[cut.source].part.clone(), e.file.sheets[cut.target].part.clone())
+    for pivot in e.pivots(cut.source)? {
+        if !cut.from.covers(pivot.frame.whole()) { continue }
+        let at = e.tree(pivot.part)?
+        let root = e.file.package.trees[at].root()
+        if e.file.package.trees[at].child(root, "location") is .Some(place) { let _ = cut.move_refs(mut e.file.package.trees[at], place) }
+        e.old.pivots = true
+        if cut.is_same_sheet() { continue }
+        e.repoint_slicers(cut.source, pivot.name, cut.target, pivot.name)?
+        for link in e.relations(owners.0)? { if !link.is_external && link.path == pivot.part { e.unrelate(owners.0, link.id)? } }
+        let _ = e.file.package.relate(owners.1, "pivotTable", .Part(pivot.part.clone())) catch {
+            office_files.Error { message } => fail error(message)
+        }
+    }
+}
+
+/// Moves the pictures and charts that lie on the cells that move.
+fn Editor.move_anchors(mut e: Editor, cut: Cut) fails { Error } {
+    for part in e.drawings_of(cut.source)? {
+        let at = e.tree(part)?
+        let root = e.file.package.trees[at].root()
+        for anchor in e.file.package.trees[at].elements(root) {
+            if move_anchor(mut e.file.package.trees[at], anchor, cut) { e.states[cut.source].is_old = true }
+        }
+    }
+}
+
+fn move_anchor(mut x: office_files.Xml, anchor: office_files.NodeId, cut: Cut) -> bool {
+    if x.attr_is(anchor, "editAs", "absolute") || !is_one_of(x.local(anchor), ["oneCellAnchor", "twoCellAnchor"]) { return false }
+    let .Some(top) = corner_at(x, anchor, "from", "row") else { return false }
+    let .Some(left) = corner_at(x, anchor, "from", "col") else { return false }
+    // The end can touch the next cell without covering any of it.
+    let bottom = corner_at(x, anchor, "to", "row")
+    let right = corner_at(x, anchor, "to", "col")
+    if bottom.is_none() || right.is_none() {
+        bottom = .None
+        right = .None
+    }
+    let is_inside = cut.from.contains(top, left) && (bottom ?? top).to_u64() <= cut.from.bottom.to_u64() + 1
+        && (right ?? left).to_u64() <= cut.from.right.to_u64() + 1
+    if !is_inside { return false }
+    let (first, start): (Option<u32>, Option<u32>) = (.Some(top), .Some(left))
+    let places = [("from", "row", first), ("from", "col", start), ("to", "row", bottom), ("to", "col", right)]
+    for (corner, index, old) in places {
+        let .Some(own) = old else { continue }
+        let new = if index == "row" { own.to_i64() + cut.to.top.to_i64() - cut.from.top.to_i64() }
+            else { own.to_i64() + cut.to.left.to_i64() - cut.from.left.to_i64() }
+        set_corner(mut x, anchor, corner, index, "", .Some(std.num.max(new, 0).to_u32()), 0)
+    }
+    true
+}

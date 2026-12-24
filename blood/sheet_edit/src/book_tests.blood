@@ -1,0 +1,663 @@
+/// The tests that Rust has for operations, on the model and on the parts of the saved file.
+namespace sheet_edit
+
+const SHEET1: str = "xl/worksheets/sheet1.xml"
+const SHEET2: str = "xl/worksheets/sheet2.xml"
+
+fn new_book(sheets: [str]) -> Editor fails { Error } {
+    let bytes = sheet_files.blank_xlsx(sheets) catch { sheet_files.Error { message } => fail error(message) }
+    open_book(move bytes)?
+}
+
+/// Applies operations and checks everything that has to hold afterwards.
+fn Editor.does(mut e: Editor, text: str) -> EditReport fails { Error } {
+    let report = e.run_text(text)?
+    e.check()?
+    let odd = e.odd_name()?
+    assert odd == ""
+    let broken = e.broken_link()?
+    assert broken == ""
+    report
+}
+
+/// A link in the saved file that leads nowhere, or a part that is not well-formed.
+fn Editor.broken_link(mut e: Editor) -> str fails { Error } {
+    let bytes = e.save()?
+    let p = office_files.Package.open(move bytes, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    for part in p.names() {
+        if part.ends_with(".xml") || part.ends_with(".rels") {
+            let _ = p.read_xml(part) catch { office_files.Error { message } => return "$part: $message" }
+        }
+        let links = p.relations(part) catch { office_files.Error { message } => return "$part: $message" }
+        for link in links { if !link.path.is_empty() && !p.has(link.path) { return "$part links to ${link.path}" } }
+    }
+    ""
+}
+
+/// What the cells of an area show, with `|` in between.
+fn Editor.row(mut e: Editor, sheet: str, area: str) -> str {
+    let index = (e.book.sheet_index(sheet) ?? return "no sheet $sheet").to_u64()
+    let own = sheet_model.Area.parse(area) ?? return "no area $area"
+    let out: Vec<str> = []
+    for row in own.top..=own.bottom {
+        for col in own.left..=own.right { out.push(e.shown(index, sheet_model.cell_name(row, col))) }
+    }
+    std.text.join(out, "|")
+}
+
+fn Editor.formula_in(e: Editor, sheet: str, cell: str) -> str {
+    let index = e.book.sheet_index(sheet) ?? return "no sheet $sheet"
+    e.formula(index.to_u64(), cell)
+}
+
+/// The text of a part of the saved file, or an empty one.
+fn Editor.part(mut e: Editor, name: str) -> str fails { Error } {
+    let bytes = e.save()?
+    let a = office_files.Archive.open(move bytes, .Workbook) catch { office_files.Error { message } => fail error(message) }
+    let own = a.read(name) catch { office_files.Error { .. } => return "" }
+    std.text.from_utf8_slice(own) ?? ""
+}
+
+/// The names of the parts of the saved file.
+fn Editor.part_list(mut e: Editor) -> Vec<str> fails { Error } {
+    let bytes = e.save()?
+    let a = office_files.Archive.open(move bytes, .Workbook) catch { office_files.Error { message } => fail error(message) }
+    a.names()
+}
+
+struct Swap { part: str, old: str, new: str }
+
+/// The same workbook opened again, after changing texts of its parts. A part that is not there is added, with `new` as its text.
+fn Editor.reopened(mut e: Editor, swaps: [Swap]) -> Editor fails { Error } {
+    let bytes = e.save()?
+    let a = office_files.Archive.open(move bytes, .Workbook) catch { office_files.Error { message } => fail error(message) }
+    let parts: Vec<TestPart> = []
+    for name in a.names() {
+        let own = a.read(name) catch { office_files.Error { message } => fail error(message) }
+        parts.push(TestPart { name: name.clone(), text: std.text.from_utf8_slice(own) ?? "" })
+    }
+    for swap in swaps {
+        let found = false
+        for part in mut parts {
+            if part.name != swap.part { continue }
+            found = true
+            if !part.text.contains(swap.old) { fail error("${swap.part} has no ${swap.old}: ${part.text}") }
+            part.text = part.text.replace(swap.old, swap.new).clone()
+        }
+        if !found { parts.push(TestPart { name: swap.part.clone(), text: swap.new.clone() }) }
+    }
+    open_book(packed(parts)?)?
+}
+
+fn count_of(text: str, piece: str) -> u64 { text.split(piece).len() - 1 }
+
+/// The texts of all elements with this name in a part.
+fn Editor.texts(mut e: Editor, part: str, name: str) -> str fails { Error } {
+    let own = e.part(part)?
+    let x = office_files.Xml.parse(own, .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let out: Vec<str> = []
+    for node in x.descendants(x.root()) { if x.is_element(node) && x.local(node) == name { out.push(x.text(node)) } }
+    std.text.join(out, "|")
+}
+
+const BUDGET: str = r#"{"op":"set","range":"Budget!A1","values":[["Item","Qty","Price","Total"],["Desk",2,100.5,"=B2*C2"],["Chair",4,50,"=B3*C3"],["Lamp",1,20,"=B4*C4"],["Sum",null,null,"=SUM(D2:D4)"]]},{"op":"set","range":"Notes!A1","value":"=Budget!D5"}"#
+
+fn budget() -> Editor fails { Error } {
+    let e = new_book(["Budget", "Notes"])?
+    let _ = e.run_text(BUDGET)?
+    e
+}
+
+fn changes_in(report: EditReport) -> str {
+    let out: Vec<str> = []
+    for c in report.recalculated { out.push("${c.cell} ${c.before} ${c.after}") }
+    std.text.join(out, "|")
+}
+
+test "values and formulas are stored with their results" {
+    let e = budget()?
+    e.check()?
+    assert e.row("Budget", "D2:D5") == "201|200|20|421"
+    assert e.row("Notes", "A1") == "421"
+    let report = e.does(r#"{"op":"set","cells":{"Budget!B2":3,"Budget!A2":"Big desk"}}"#)?
+    assert changes_in(report) == "Budget!D2 201 301.5|Budget!D5 421 521.5|Notes!A1 421 521.5"
+    assert e.row("Budget", "A2:B2") == "Big desk|3"
+}
+
+test "typed values become what they look like only when asked" {
+    let values = r#""values":[["1,250.50","2024-03-01","12%","'007","true"]]}"#
+    let e = new_book(["S"])?
+    let _ = e.does("{\"op\":\"set\",\"range\":\"A1\",\"as_typed\":false,$values")?
+    assert e.row("S", "A1:E1") == "1,250.50|2024-03-01|12%|007|true"
+    let cell = e.book.sheets[0].cell(0, 0) ?? return
+    assert cell.text_id() > 0
+    assert e.book.sheets[0].rows.value_at(0, 1) == .Number(45352.0)
+    let _ = e.does("{\"op\":\"clear\",\"range\":\"A:E\"},{\"op\":\"set\",\"range\":\"A1\",\"as_typed\":true,$values")?
+    assert e.book.sheets[0].rows.value_at(0, 0) == .Number(1250.5)
+    assert e.book.sheets[0].rows.value_at(0, 2) == .Number(0.12)
+    assert e.book.sheets[0].rows.value_at(0, 4) == .Bool(true)
+}
+
+test "a failing operation says which one and how to fix it" {
+    let e = budget()?
+    let start = e.version()
+    assert e.failure(r#"{"op":"set","range":"Budget!A1","value":1},{"op":"set","range":"Bugdet!A1","value":1}"#).starts_with("Operation 2 (set): There is no sheet \"Bugdet\". The sheets are \"Budget\", \"Notes\".")
+    assert e.failure(r#"{"op":"set","range":"A1","value":1}"#).contains("Say which sheet")
+    assert e.failure(r#"{"op":"set","range":"Budget!A1","value":"=SUM(1"}"#).contains("Budget!A1:")
+    assert e.failure(r#"{"op":"paint"}"#).contains("There is no operation \"paint\"")
+    assert e.failure(r#"{"op":"format","range":"Budget!A1","bald":true}"#).contains("bald")
+    assert e.failure(r#"{"op":"rename_sheet","sheet":"Notes","name":"a/b"}"#).contains("character")
+    assert e.failure(r#"{"op":"add_sheet","name":"budget"}"#).contains("already")
+    assert e.failure("").contains("at least one")
+    assert e.is_at(start)
+    e.check()?
+}
+
+test "inserted and deleted rows take everything along" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"format","range":"Budget!A5:D5","bold":true},{"op":"merge","range":"Budget!A7:C8"},{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"cell","operator":">","value":"=$B$4"},"format":{"fill":"#FFC7CE"}},{"op":"validation","range":"Budget!B2:B4","type":"whole","operator":">=","value":0},{"op":"auto_filter","range":"Budget!A1:D4"},{"op":"define_name","name":"Total","refers_to":"Budget!D5"},{"op":"link","range":"Budget!A3","address":"https://example.com/a?b=1&c=2"}"##)?
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":3,"count":2},{"op":"delete_columns","sheet":"Budget","at":"A"}"#)?
+    assert e.formula(0, "C2") == "A2*B2" && e.formula(0, "C7") == "SUM(C2:C6)" && e.formula(1, "A1") == "Budget!C7"
+    assert e.shown(0, "C7") == "421"
+    let s = e.book.sheets[0].clone()
+    assert "${s.merges[0]}" == "A9:B10"
+    assert "${s.auto_filter ?? sheet_model.Area {}}" == "A1:C6"
+    assert "${s.conditional[0].areas[0]}" == "C2:C6"
+    assert s.conditional[0].kind == .CellIs { operator: "greaterThan", formulas: [r"$A$6"] }
+    assert "${s.validations[0].areas[0]}" == "A2:A6"
+    assert s.links.is_empty()
+    for name in e.book.names { if name.name == "Total" { assert name.formula == r"Budget!$C$7" } }
+    assert e.book.style(s.style_at(6, 0)).font.bold
+}
+
+test "a reference to deleted cells is reported as a new error" {
+    let e = budget()?
+    let report = e.does(r#"{"op":"delete_columns","sheet":"Budget","at":"C"}"#)?
+    assert report.new_errors.contains(CellNote { cell: "Budget!C2", text: "#REF!" })
+    assert report.new_errors.contains(CellNote { cell: "Notes!A1", text: "#REF!" })
+}
+
+test "sheets can be added renamed moved and deleted" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"add_sheet","name":"Plan","position":1},{"op":"set","range":"Plan!A1","value":"=Notes!A1*2"},{"op":"rename_sheet","sheet":"Budget","name":"Costs 2024"},{"op":"move_sheet","sheet":"Notes","position":1},{"op":"sheet_view","sheet":"Plan","active":true,"gridlines":false,"tab_color":"#00B050"}"##)?
+    assert e.book.sheets[0].name == "Notes" && e.book.sheets[1].name == "Plan" && e.book.sheets[2].name == "Costs 2024"
+    assert e.formula(0, "A1") == "'Costs 2024'!D5"
+    assert e.row("Plan", "A1") == "842"
+    assert e.book.active == 1 && e.book.sheets[1].hide_gridlines
+    assert e.book.sheets[1].tab_color is .Some(_)
+    let _ = e.does(r#"{"op":"delete_sheet","sheet":"Costs 2024"}"#)?
+    assert e.row("Notes", "A1") == "#REF!"
+    assert e.failure(r#"{"op":"delete_sheet","sheet":"Notes"},{"op":"delete_sheet","sheet":"Plan"}"#).contains("at least one visible sheet")
+    e.check()?
+}
+
+test "copies shift formulas and fill larger areas" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"format","range":"Budget!D2","number_format":"$#,##0.00","fill":"#DDEBF7"},{"op":"copy","from":"Budget!D2","to":"Budget!D3:D4"},{"op":"copy","from":"Budget!A1:D2","to":"Notes!B3"},{"op":"copy","from":"Budget!D5","to":"Notes!A9","what":"values"},{"op":"clear","range":"Budget!A5:C5"}"##)?
+    assert e.formula(0, "D4") == "B4*C4"
+    assert e.row("Budget", "D3:D4") == r"$200.00|$20.00"
+    assert e.formula(1, "E4") == "C4*D4"
+    assert e.row("Notes", "B3:E4") == r"Item|Qty|Price|Total|Desk|2|100.5|$201.00"
+    assert e.formula(1, "A9") == "" && e.row("Notes", "A9") == "421"
+}
+
+test "rows are sorted with their formulas and looks" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"format","range":"Budget!A4:D4","italic":true},{"op":"sort","range":"Budget!A1:D4","by":[{"column":"D","descending":true}],"header":true},{"op":"sort","range":"Budget!A1:D4","by":[{"column":"A"}],"header":true}"#)?
+    assert e.row("Budget", "A1:A5") == "Item|Chair|Desk|Lamp|Sum"
+    assert e.formula(0, "D2") == "B2*C2"
+    assert e.row("Budget", "D2:D5") == "200|201|20|421"
+    assert e.book.style(e.book.sheets[0].style_at(3, 0)).font.italic
+}
+
+test "looks and sizes are applied" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"format","range":"Budget!A1:D1","bold":true,"font":"Arial","size":12,"color":"#FFFFFF","fill":"#1F4E78","align":"center","wrap":true,"borders":{"all":"thin #BFBFBF","bottom":"medium #000000"}},{"op":"format","range":"Budget!C:C","number_format":"0.0"},{"op":"columns","columns":"Budget!A:B","width":22},{"op":"columns","columns":"D","sheet":"Budget","hidden":true},{"op":"columns","columns":"Budget!C","width":"auto"},{"op":"rows","rows":"Budget!1","height":30},{"op":"freeze","sheet":"Budget","rows":1,"columns":1}"##)?
+    let s = e.book.sheets[0].clone()
+    let style = e.book.style(s.style_at(0, 1))
+    assert style.font.name == "Arial" && style.font.size == 12.0 && style.font.bold
+    assert style.align.horizontal == .Center && style.align.wrap
+    let bottom = style.borders.bottom ?? return
+    assert bottom.style == .Medium
+    let left = style.borders.left ?? return
+    assert sheet_parts.to_hex(left.color) == "#BFBFBF"
+    assert e.row("Budget", "C2:C3") == "100.5|50.0"
+    assert e.book.style(s.style_at(500, 2)).number_format == "0.0"
+    for col in [0u32, 1] {
+        let span = s.column(col) ?? return
+        assert span.width == .Some(22.0)
+    }
+    let last = s.column(3) ?? return
+    assert last.hidden
+    let fitted = s.column(2) ?? return
+    assert (fitted.width ?? 0.0) >= 5.0 && (fitted.width ?? 0.0) < 12.0
+    let first = s.rows.get(0) ?? return
+    assert first.height == .Some(30.0)
+    assert s.frozen_rows == 1 && s.frozen_cols == 1
+}
+
+test "tables follow their headers and columns" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"add_table","range":"Budget!A1:D4","name":"Costs"},{"op":"set","range":"Budget!F1","value":"=SUM(Costs[Total])"},{"op":"set","range":"Budget!F2","value":"=Costs[@Price]*2"}"#)?
+    assert e.row("Budget", "F1:F2") == "421|201"
+    let _ = e.does(r#"{"op":"set","range":"Budget!D1","value":"Cost [EUR]"},{"op":"insert_columns","sheet":"Budget","at":"B"},{"op":"insert_rows","sheet":"Budget","at":4},{"op":"set","range":"Budget!A4","values":[["Rug","red",1,9,"=C4*D4"]]}"#)?
+    let table = e.book.sheets[0].tables[0].clone()
+    assert "${table.area}" == "A1:E5"
+    assert std.text.join(table.columns, "|") == "Item|Column1|Qty|Price|Cost [EUR]"
+    assert e.row("Budget", "B1") == "Column1"
+    assert e.formula(0, "G1") == "SUM(Costs[Cost '[EUR']])"
+    assert e.row("Budget", "G1") == "430"
+    let version = e.version()
+    let _ = e.does(r#"{"op":"resize_table","name":"Costs","range":"A1:E4"}"#)?
+    assert e.row("Budget", "G1") == "410"
+    assert e.restore(version)
+    assert e.failure(r#"{"op":"set","range":"Budget!A1","value":"Qty"}"#).contains("repeats the header")
+    assert e.failure(r#"{"op":"delete_rows","sheet":"Budget","at":1}"#).contains("header of table")
+    assert e.failure(r#"{"op":"merge","range":"Budget!A2:B2"}"#).contains("table")
+    assert e.failure(r#"{"op":"add_table","range":"Budget!A3:B9"}"#).contains("overlaps")
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Budget","at":1,"count":5}"#)?
+    assert e.book.sheets[0].tables.is_empty()
+}
+
+test "formulas that fill several cells are marked for Excel" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"set","range":"Notes!C1","value":"=SORT(Budget!A2:A4)"},{"op":"set","range":"Notes!E1","value":"=SUM(Budget!B2:B4*Budget!C2:C4)"},{"op":"set","range":"Notes!F1","value":"=XLOOKUP(\"Lamp\",Budget!A:A,Budget!C:C)"}"#)?
+    assert e.row("Notes", "C1:C3") == "Chair|Desk|Lamp" && e.row("Notes", "E1:F1") == "421|20"
+    let xml = e.part(SHEET2)?
+    assert xml.contains(r#"<f t="array" ref="C1:C3">_xlfn._xlws.SORT(Budget!A2:A4)</f>"#)
+    assert !xml.contains(r#"<f t="array" ref="F1"#) && xml.contains("_xlfn.XLOOKUP(")
+    let is_told = false
+    for name in e.part_list()? { if name.starts_with("xl/metadata") { is_told = e.part(name)?.contains("XLDAPR") } }
+    assert is_told
+    assert e.failure(r#"{"op":"set","range":"Notes!C2","value":1}"#).contains("filled by the formula in C1")
+    let version = e.version()
+    let _ = e.does(r#"{"op":"set","range":"Notes!C1","value":null}"#)?
+    assert e.row("Notes", "C1:C3") == "||"
+    assert e.restore(version)
+    // A shorter result gives its cells back.
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Budget","at":2}"#)?
+    assert e.row("Notes", "C1:C3") == "Chair|Lamp|"
+}
+
+test "unknown functions keep their value and are reported" {
+    let old = budget()?
+    let e = old.reopened([Swap { part: SHEET2, old: "</row>", new: r#"<c r="B1"><f>CUBEVALUE("x",A1)</f><v>77</v></c></row>"# }])?
+    let report = e.run_text(r#"{"op":"set","range":"Budget!B2","value":9}"#)?
+    assert e.row("Notes", "B1") == "77"
+    assert report.kept[0].cell == "Notes!B1"
+    assert e.part("xl/workbook.xml")?.contains("fullCalcOnLoad=\"1\"")
+}
+
+const ODD: str = r#"<extLst><ext uri="{odd}" xmlns:o="urn:odd"><o:thing a="1"/></ext></extLst>"#
+
+test "everything the editor does not know stays" {
+    let old = budget()?
+    let e = old.reopened([
+        Swap { part: SHEET1, old: "</worksheet>", new: "$ODD</worksheet>" }
+        Swap { part: SHEET1, old: r#"<row r="4">"#, new: r#"<row r="4" xmlns:q="urn:q" q:note="keep">"# }
+        Swap { part: "customXml/item1.xml", old: "", new: "<mine/>" }
+        Swap { part: "xl/vbaProject.bin", old: "", new: "binary" }
+    ])?
+    let _ = e.does(r#"{"op":"set","range":"Budget!A2","value":"x"},{"op":"format","range":"Budget!A4","bold":true},{"op":"insert_rows","sheet":"Budget","at":1}"#)?
+    let xml = e.part(SHEET1)?
+    assert xml.contains(ODD) && xml.contains(r#"q:note="keep""#)
+    assert e.part("customXml/item1.xml")? == "<mine/>" && e.part("xl/vbaProject.bin")? == "binary"
+}
+
+test "shared formulas survive changes to their first cell" {
+    let old = budget()?
+    let e = old.reopened([
+        Swap { part: SHEET1, old: "<f>B2*C2</f>", new: r#"<f t="shared" ref="D2:D4" si="0">B2*C2</f>"# }
+        Swap { part: SHEET1, old: "<f>B3*C3</f>", new: r#"<f t="shared" si="0"/>"# }
+        Swap { part: SHEET1, old: "<f>B4*C4</f>", new: r#"<f t="shared" si="0"/>"# }
+    ])?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"set","range":"Budget!D2","value":5},{"op":"set","range":"Budget!B4","value":2}"#)?
+    assert e.formula(0, "D4") == "B4*C4"
+    assert e.row("Budget", "D2:D5") == "5|200|40|245"
+    assert e.restore(start)
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":3},{"op":"copy","from":"Budget!D4","to":"Budget!D3"}"#)?
+    assert e.formula(0, "D3") == "B3*C3" && e.formula(0, "D5") == "B5*C5"
+}
+
+test "rules and page settings can be read back" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"conditional_format","range":"Budget!D2:D4","rule":{"type":"color_scale","colors":["#F8696B","#FFEB84","#63BE7B"]}},{"op":"conditional_format","range":"Budget!B2:B4","rule":{"type":"data_bar"}},{"op":"conditional_format","range":"Budget!C2:C4","rule":{"type":"icons","set":"3Arrows"}},{"op":"conditional_format","range":"Budget!A2:A4","rule":{"type":"text","text":"a\"b"},"format":{"bold":true}},{"op":"validation","range":"Budget!A2:A4","type":"list","list":["Desk","Chair"]},{"op":"validation","range":"Budget!A3","type":"list","list":"Notes!A1:A9"},{"op":"page_setup","sheet":"Budget","orientation":"landscape","paper":"a4","fit_width":1,"repeat_rows":"1","print_area":"A1:D5","footer":"Page &P"}"##)?
+    let s = e.book.sheets[0].clone()
+    assert s.conditional.len() == 4
+    let texts: u64 = 0
+    let wanted: sheet_model.CondKind = .Text { operator: "contains", text: "a\"b" }
+    for rule in s.conditional { if rule.kind == wanted { texts += 1 } }
+    assert texts == 1
+    assert s.validations.len() == 2 && s.validations[0].areas.len() == 2 && s.validations[1].areas.len() == 1
+    assert (s.validations[0].formula1 ?? "") == "\"Desk,Chair\"" && (s.validations[1].formula1 ?? "") == r"Notes!$A$1:$A$9"
+    assert s.page.landscape && s.page.paper == 9
+    let fit = s.page.fit ?? return
+    assert fit.across == 1 && fit.down == 0
+    let _ = e.does(r#"{"op":"clear_conditional_formats","range":"Budget!A1:D3"}"#)?
+    assert e.book.sheets[0].conditional[0].areas[0].top == 3
+}
+
+test "replaced text reaches values and formulas" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"replace","find":"desk","replace":"Table $1"},{"op":"replace","find":"D2","replace":"D3","sheet":"Budget"}"#)?
+    assert e.row("Budget", "A2") == r"Table $1"
+    assert e.formula(0, "D5") == "SUM(D3:D4)" && e.row("Budget", "D5") == "220"
+}
+
+test "the example of every operation works" {
+    let e = new_book(["Budget", "Notes"])?
+    let _ = e.run_text(r#"{"op":"set","range":"Budget!A1","values":[["Item","Cost","Note","Left","State","Month"]]},{"op":"set","range":"Budget!A2:F41","value":2025},{"op":"add_sheet","name":"Data"},{"op":"set","range":"Data!A1","values":[["Region","Product","Quarter","Sales","Costs","Units"],["North","Desk","Q1",10,5,1],["South","Lamp","Q2",20,5,2]]}"#)?
+    let done: u64 = 0
+    for i in 0..USAGE.len() {
+        let ops = ops_of(USAGE[i].example)?
+        assert ops[0].name == USAGE[i].name
+        if ops[0].action is .Later(_) {
+            assert e.failure(USAGE[i].example) == "Operation 1 (${USAGE[i].name}): $NOT_YET Nothing was changed."
+            continue
+        }
+        let _ = e.does(USAGE[i].example)?
+        done += 1
+    }
+    assert done >= 45
+}
+
+test "text typed into a cell for text stays as it is" {
+    let e = new_book(["Main"])?
+    let _ = e.does(r##"{"op":"format","range":"Main!A:A","number_format":"@"},{"op":"format","range":"Main!B1:B9","number_format":"@"}"##)?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"set","range":"Main!A1","as_typed":true,"values":[["00099","00099"],["1234567890123456789","1234567890123456789"],["=1+1","=1+1"],["2026-01-31","2026-01-31"],["5%","5%"]]}"#)?
+    for col in ["A1:A5", "B1:B5"] { assert e.row("Main", col) == "00099|1234567890123456789|=1+1|2026-01-31|5%" }
+    assert e.formula(0, "A3") == ""
+    // What the cell holds can be typed again.
+    let cell = e.book.sheets[0].cell(2, 0) ?? return
+    assert e.book.input(e.book.sheets[0], cell, mut e.formats) == "=1+1"
+    assert e.restore(start)
+    // Without as_typed a formula is still a formula, as the format says how text is read.
+    let _ = e.does(r#"{"op":"set","range":"Main!A1","values":[["2026-01-31","=1+1"]]}"#)?
+    assert e.row("Main", "A1") == "2026-01-31" && e.formula(0, "B1") == "1+1"
+}
+
+test "numbers typed into a percent cell are percentages" {
+    let e = new_book(["Main"])?
+    let _ = e.does(r#"{"op":"format","range":"A1:A5","number_format":"0.0%"},{"op":"set","range":"A1","as_typed":true,"values":[["7"],["0.07"],["12%"],["-150"],["=1+1"]]},{"op":"set","range":"A6","value":"7","as_typed":true}"#)?
+    assert e.row("Main", "A1:A6") == "7.0%|7.0%|12.0%|-150.0%|200.0%|7"
+}
+
+test "dates follow the date system of the workbook" {
+    let old = new_book(["Main"])?
+    let e = old.reopened([Swap { part: "xl/workbook.xml", old: "<workbookPr/>", new: r#"<workbookPr date1904="1"/>"# }])?
+    let _ = e.does(r#"{"op":"set","range":"A1","values":[["2026-01-31","=DATE(2026,1,31)","=DATEVALUE(\"2026-01-31\")","2026-01-31 12:00"]]},{"op":"set","range":"A2","value":"1/31/2026","as_typed":true},{"op":"validation","range":"A3","type":"date","operator":">","value":"2026-01-31"}"#)?
+    assert e.book.date1904
+    let rows = e.book.sheets[0].rows.clone()
+    for col in [0u32, 1, 2] { assert rows.value_at(0, col) == .Number(44591.0) }
+    assert rows.value_at(0, 3) == .Number(44591.5) && rows.value_at(1, 0) == .Number(44591.0)
+    assert e.row("Main", "A1:A2") == "2026-01-31|1/31/2026"
+    assert (e.book.sheets[0].validations[0].formula1 ?? "") == "44591"
+}
+
+test "replace matches dates and percentages as they are typed" {
+    let e = new_book(["Main"])?
+    let _ = e.does(r#"{"op":"set","range":"A1","values":[["2025-01-20",0.25,45678,"in 2025"]]},{"op":"format","range":"B1","number_format":"0%"}"#)?
+    let start = e.version()
+    let report = e.does(r#"{"op":"replace","find":"45","replace":"46"},{"op":"replace","find":"0.2","replace":"0.3"}"#)?
+    assert e.row("Main", "A1:D1") == "2025-01-20|25%|46678|in 2025"
+    assert report.steps[0].starts_with("Replaced \"45\" in 1 cells. Skipped 1 with a date, time, or percentage, such as Main!A1:")
+    assert report.steps[1].contains("such as Main!B1:")
+    assert e.restore(start)
+    let next = e.does(r#"{"op":"replace","find":"2025","replace":"2026"},{"op":"replace","find":"5%","replace":"6%"},{"op":"replace","find":"2026-01","replace":"2026-13"}"#)?
+    assert e.row("Main", "A1:D1") == "2026-01-20|26%|45678|in 2026"
+    assert next.steps[2].contains("would not be a date")
+}
+
+const DESK_NOTE: str = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>A</author></authors><commentList><comment ref="A2" authorId="0"><text><t>About the desk</t></text></comment></commentList></comments>"#
+const DESK_TALK: str = r#"<ThreadedComments xmlns="http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments"><threadedComment ref="A2" id="{1}"><text>Hi</text></threadedComment></ThreadedComments>"#
+const DESK_BOX: str = r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="s1"><x:ClientData ObjectType="Note"><x:Anchor>1, 15, 1, 2, 3, 31, 5, 1</x:Anchor><x:Row>1</x:Row><x:Column>0</x:Column></x:ClientData></v:shape></xml>"#
+
+/// The budget with a partly bold A2 that has a link, a note, and a comment.
+fn annotated() -> Editor fails { Error } {
+    let e = budget()?
+    let _ = e.run_text(r#"{"op":"link","range":"Budget!A2","address":"https://example.com/desk"}"#)?
+    let xml = e.part(SHEET1)?
+    let at = xml.find(r#"r="A2""#) catch { std.NotFound => fail error("no A2") }
+    let start = at
+    while start > 0 && !xml[start..at].starts_with("<c ") { start -= 1 }
+    let end = xml.find_from("</c>", at) catch { std.NotFound => fail error("no end") }
+    let rich = r#"<c r="A2" t="inlineStr"><is><r><rPr><b/></rPr><t>De</t></r><r><t>sk</t></r></is></c>"#
+    let kinds = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let links = r#"<Relationship Id="rId71" Type="$K/comments" Target="../comments1.xml"/><Relationship Id="rId72" Type="$K/threadedComment" Target="../threadedComments/threadedComment1.xml"/><Relationship Id="rId73" Type="$K/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/></Relationships>"#
+    e.reopened([
+        Swap { part: SHEET1, old: xml[start..end + 4].clone(), new: rich }
+        Swap { part: "xl/worksheets/_rels/sheet1.xml.rels", old: "</Relationships>", new: links.replace(r"$K", kinds).clone() }
+        Swap { part: "[Content_Types].xml", old: "<Override ", new: r#"<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/><Override "# }
+        Swap { part: "xl/comments1.xml", old: "", new: DESK_NOTE }
+        Swap { part: "xl/threadedComments/threadedComment1.xml", old: "", new: DESK_TALK }
+        Swap { part: "xl/drawings/vmlDrawing1.vml", old: "", new: DESK_BOX }
+    ])?
+}
+
+test "sorting moves rich text links and notes with their row" {
+    let sort = r#"{"op":"sort","range":"Budget!A1:D4","by":[{"column":"B"}],"header":true}"#
+    let e = annotated()?
+    let _ = e.does(sort)?
+    assert e.row("Budget", "A2:A4") == "Lamp|Desk|Chair" && e.row("Budget", "D2:D5") == "20|201|200|421"
+    assert e.formula(0, "D3") == "B3*C3"
+    let cell = e.book.sheets[0].cell(2, 0) ?? return
+    let extra = e.book.sheets[0].rows.extra(cell) ?? return
+    assert extra.rich.len() == 2
+    assert e.part(SHEET1)?.contains(r#"<hyperlink ref="A3""#)
+    for part in ["xl/comments1.xml", "xl/threadedComments/threadedComment1.xml"] { assert e.part(part)?.contains(r#"ref="A3""#) }
+    let box = e.part("xl/drawings/vmlDrawing1.vml")?
+    assert box.contains("<x:Row>2</x:Row>") && box.contains("1, 15, 2, 2, 3, 31, 6, 1")
+    let wide = budget()?
+    let _ = wide.does(r#"{"op":"link","range":"Budget!A2:A3","address":"https://example.com"}"#)?
+    let why = wide.failure(sort)
+    assert why.contains("The link on A2:A3") && why.contains("link each cell on its own")
+}
+
+test "removing a filter shows only the rows it covered" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"auto_filter","range":"Budget!A1:D3"},{"op":"rows","rows":"Budget!3","hidden":true},{"op":"rows","rows":"Budget!20","hidden":true},{"op":"auto_filter","sheet":"Budget","remove":true}"#)?
+    let hidden = ""
+    for row in 0u32..30 { if e.book.sheets[0].rows.get(row) is .Some(own) { if own.hidden { hidden.push("$row ") } } }
+    assert hidden == "19 "
+}
+
+test "many array formulas can be overwritten at once" {
+    let rows = ""
+    for r in 1..=5000 { rows.push("<row r=\"$r\"><c r=\"A$r\"><f t=\"array\" ref=\"A$r\">1+1</f><v>2</v></c><c r=\"B$r\"><f t=\"shared\" si=\"$r\" ref=\"B$r\">A$r</f><v>2</v></c></row>") }
+    let e = open_book(sheets_with(["<sheetData>$rows</sheetData>"])?)?
+    let _ = e.does(r#"{"op":"set","range":"A1:B5000","value":7}"#)?
+    assert e.shown(0, "A5000") == "7" && e.shown(0, "B5000") == "7"
+}
+
+test "rules count from the next cell when their first one goes" {
+    let newer = r#"<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="expression" id="{1}"><xm:f>$B2&gt;1</xm:f></x14:cfRule><xm:sqref>A2:A9</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>"#
+    let old = new_book(["Main"])?
+    let _ = old.does(r#"{"op":"conditional_format","range":"A2:C10","rule":{"type":"formula","formula":"=$C2=\"Late\""},"format":{"bold":true}},{"op":"conditional_format","range":"A2:A10","rule":{"type":"formula","formula":"=$A2<>$A1"},"format":{"bold":true}},{"op":"validation","range":"E2:E10","type":"custom","value":"=AND(E2>0,$A2<>\"\",E2<$H$1)"}"#)?
+    let e = old.reopened([Swap { part: SHEET1, old: "</worksheet>", new: "$newer</worksheet>" }])?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Main","at":2,"count":2}"#)?
+    assert e.texts(SHEET1, "formula")? == r#"$C2="Late"|$A2<>$A1"#
+    assert e.texts(SHEET1, "formula1")? == r#"AND(E2>0,$A2<>"",E2<$H$1)"#
+    assert e.texts(SHEET1, "f")? == r"$B2>1"
+    assert e.restore(start)
+    // Rows cut out of a rule are gone from it in the same way.
+    let _ = e.does(r#"{"op":"clear_validation","range":"E2:E4"}"#)?
+    assert e.texts(SHEET1, "formula1")? == r#"AND(E5>0,$A5<>"",E5<$H$1)"#
+    let columns = new_book(["Main"])?
+    let _ = columns.does(r#"{"op":"conditional_format","range":"B2:D9","rule":{"type":"formula","formula":"=B2>B$1"},"format":{"bold":true}}"#)?
+    let _ = columns.does(r#"{"op":"delete_columns","sheet":"Main","at":"B"}"#)?
+    assert columns.texts(SHEET1, "formula")? == r"B2>B$1"
+}
+
+test "the formula of a table column survives its first row" {
+    let old = budget()?
+    let _ = old.run_text(r#"{"op":"add_table","range":"Budget!A1:D4","name":"Costs"}"#)?
+    let xml = old.part("xl/tables/table1.xml")?
+    let at = xml.find(r#"name="Total""#) catch { std.NotFound => fail error(xml) }
+    let end = xml.find_from("/>", at) catch { std.NotFound => fail error(xml) }
+    let whole = xml[at..end + 2].clone()
+    let e = old.reopened([Swap { part: "xl/tables/table1.xml", old: whole.clone(), new: "${whole[0..whole.len() - 2]}><calculatedColumnFormula>B2*C2</calculatedColumnFormula></tableColumn>" }])?
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Budget","at":2}"#)?
+    assert e.texts("xl/tables/table1.xml", "calculatedColumnFormula")? == "B2*C2"
+}
+
+test "references across sheets follow a deleted sheet" {
+    let e = new_book(["Sum", "Jan", "Feb", "Mar"])?
+    let _ = e.does(r#"{"op":"set","cells":{"Jan!A1":1,"Feb!A1":2,"Mar!A1":4}},{"op":"define_name","name":"Year","refers_to":"=SUM(Jan:Mar!$A$1)"},{"op":"set","range":"Sum!A1","values":[["=SUM(Jan:Mar!A1)","=Year"]]}"#)?
+    let start = e.version()
+    for (sheet, value, wanted) in [("Jan", "6", "SUM('Feb:Mar'!A1)"), ("Mar", "3", "SUM('Jan:Feb'!A1)"), ("Feb", "5", "SUM(Jan:Mar!A1)")] {
+        let report = e.does("{\"op\":\"delete_sheet\",\"sheet\":\"$sheet\"}")?
+        assert e.formula(0, "A1") == wanted
+        assert e.row("Sum", "A1:B1") == "$value|$value"
+        assert report.recalculated_total == 2
+        assert e.book.names[0].formula == wanted.replace("A1", r"$A$1")
+        assert e.restore(start)
+    }
+    let _ = e.does(r#"{"op":"move_sheet","sheet":"Feb","position":4}"#)?
+    assert e.row("Sum", "A1:B1") == "5|5"
+}
+
+test "new style formulas are stored as Excel does and shown as typed" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"add_table","range":"Budget!A1:D4","name":"Costs"},{"op":"set","range":"Budget!D2:D4","value":"=[@Qty]*[@Price]"},{"op":"set","range":"Budget!G1","value":"=SEQUENCE(3)"},{"op":"set","range":"Budget!H1","values":[["=SUM(G1#)"],["=@G1:G3"],["=Costs[@Qty]"]]}"#)?
+    let xml = e.part(SHEET1)?
+    for stored in ["Costs[[#This Row],[Qty]]*Costs[[#This Row],[Price]]", "SUM(_xlfn.ANCHORARRAY(G1))", "_xlfn.SINGLE(G1:G3)"] { assert xml.contains(stored) }
+    assert e.formula(0, "D3") == "[@Qty]*[@Price]" && e.formula(0, "H1") == "SUM(G1#)"
+    assert e.formula(0, "H2") == "@G1:G3" && e.formula(0, "H3") == "Costs[@Qty]"
+    assert e.row("Budget", "D2:D4") == "201|200|20" && e.row("Budget", "H1:H3") == "6|2|4"
+    // Copies keep the stored form, and cells nobody touched stay as they were.
+    let _ = e.does(r#"{"op":"copy","from":"Budget!H1:H2","to":"Budget!I1"},{"op":"copy","from":"Budget!D3","to":"Budget!J3"}"#)?
+    let after = e.part(SHEET1)?
+    for stored in ["SUM(_xlfn.ANCHORARRAY(H1))", "_xlfn.SINGLE(H1:H3)", "SUM(_xlfn.ANCHORARRAY(G1))", "_xlfn.SINGLE(G1:G3)"] { assert after.contains(stored) }
+    assert e.formula(0, "J3") == "Costs[@Qty]*Costs[@Price]"
+    assert e.failure(r#"{"op":"set","range":"Budget!K9","value":"=[@Qty]"}"#).contains("Budget!K9 is not in a table")
+}
+
+test "cells that an array newly fills reach what uses them" {
+    let e = new_book(["S"])?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"set","cells":{"A1":"=B2","A2":"=SUM(B:B)","A3":"=VLOOKUP(3,B:B,1,FALSE)","B1":"=SEQUENCE(3)"}}"#)?
+    assert e.row("S", "A1:A3") == "2|6|3"
+    assert e.restore(start)
+    // The array grows later, over cells that a formula already uses.
+    let _ = e.does(r#"{"op":"set","cells":{"D1":1,"B1":"=SEQUENCE(D1)","A1":"=B3+10"}}"#)?
+    assert e.row("S", "A1") == "10"
+    let _ = e.does(r#"{"op":"set","cells":{"D1":4}}"#)?
+    assert e.row("S", "A1") == "13"
+}
+
+test "an array that changes its own size is reported" {
+    let e = new_book(["S"])?
+    let report = e.run_text(r#"{"op":"set","cells":{"A1":"=COUNT(B:B)+1","B1":"=SEQUENCE(A1)"}}"#)?
+    assert report.kept_total > 0
+}
+
+test "names with changing results are calculated again" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","cells":{"A1":5}},{"op":"define_name","name":"Inner","refers_to":"=INDIRECT(\"S!$A$1\")"},{"op":"define_name","name":"Outer","refers_to":"=Inner*2"},{"op":"set","cells":{"B1":"=Outer"}}"#)?
+    assert e.row("S", "B1") == "10"
+    let _ = e.does(r#"{"op":"set","cells":{"A1":7}}"#)?
+    assert e.row("S", "B1") == "14"
+}
+
+test "formulas of the same call are sorted and copied by their values" {
+    let rest = r#"{"op":"sort","range":"A1:B2","by":[{"column":"B"}]},{"op":"copy","from":"B1:B2","to":"D1","what":"values"}"#
+    let e = new_book(["S"])?
+    let _ = e.does("{\"op\":\"set\",\"range\":\"A1\",\"values\":[[2,\"=A1\"],[1,\"=A2\"]]},$rest")?
+    assert e.row("S", "A1:B2") == "1|1|2|2" && e.row("S", "D1:D2") == "1|2" && e.formula(0, "D1") == ""
+    // Values that are stored but out of date
+    let _ = e.does("{\"op\":\"set\",\"cells\":{\"A1\":9}},$rest")?
+    assert e.row("S", "A1:B2") == "2|2|9|9" && e.row("S", "D1:D2") == "2|9"
+}
+
+test "whole columns and rows are copied in place" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","cells":{"C5":"x"}},{"op":"copy","from":"C:C","to":"E:E"},{"op":"copy","from":"5:5","to":"8:8"}"#)?
+    assert e.row("S", "E1:E5") == "||||x" && e.row("S", "A8:E8") == "||x||x"
+}
+
+test "cleared formats do not return from rows and columns" {
+    for (range, cell) in [("2:2", "A2"), ("B:B", "B3")] {
+        let e = new_book(["S"])?
+        let _ = e.does("{\"op\":\"format\",\"range\":\"$range\",\"number_format\":\"0%\"},{\"op\":\"clear\",\"range\":\"$range\",\"what\":\"formats\"},{\"op\":\"set\",\"range\":\"$cell\",\"value\":\"7\",\"as_typed\":true}")?
+        assert e.row("S", cell) == "7"
+    }
+    // One cell of a row that keeps its format
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"format","range":"2:2","number_format":"0%"},{"op":"set","cells":{"A2":1}},{"op":"clear","range":"A2","what":"all"},{"op":"set","range":"A2:B2","values":[["7","7"]],"as_typed":true}"#)?
+    assert e.row("S", "A2:B2") == "7|7%"
+}
+
+test "random numbers change with every edit" {
+    let e = new_book(["S"])?
+    let _ = e.run_text(r#"{"op":"set","cells":{"A1":"=RAND()","B1":"=A1*2","C1":"=SEQUENCE(RANDBETWEEN(1,40))"}}"#)?
+    let seen: std.BTreeSet<u64> = std.BTreeSet.new()
+    for i in 0..8 {
+        let report = e.edit(ops_of("{\"op\":\"set\",\"range\":\"F1\",\"value\":$i}")?, sheet_formulas.Moment { now: 46000.5, seed: 100 + i }) { text, font => typical_width(text, font) }?
+        assert report.kept_total == 0
+        let source = e.book.sheets[0].cell(0, 0) ?? return
+        let double = e.book.sheets[0].cell(0, 1) ?? return
+        let first = source.number() ?? return
+        assert double.number() == .Some(first * 2.0)
+        seen.insert(first.to_bits())
+        let stale = e.stale()?
+        assert stale == ""
+    }
+    assert seen.len() == 8
+}
+
+test "names can fill several cells" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"define_name","name":"Nums","refers_to":"=LAMBDA(n,SEQUENCE(n))"},{"op":"define_name","name":"Three","refers_to":"=SEQUENCE(3)"},{"op":"define_name","name":"Rate","refers_to":"=0.5"},{"op":"set","cells":{"A1":"=Nums(3)","B1":"=Three","C1":"=Rate*2","D1":"=SUM(Nums(4))"}}"#)?
+    assert e.row("S", "A1:A3") == "1|2|3" && e.row("S", "B1:B3") == "1|2|3" && e.row("S", "C1:D1") == "1|10"
+    let arrays = ""
+    for col in [0u32, 1, 2, 3] {
+        let cell = e.book.sheets[0].cell(0, col) ?? return
+        arrays.push(if e.book.sheets[0].rows.array(cell) is .Some(_) { "1" } else { "0" })
+    }
+    assert arrays == "1100"
+}
+
+test "a blocked array fills its cells once they are free" {
+    let e = new_book(["S"])?
+    let _ = e.does(r#"{"op":"set","cells":{"B2":"taken","D1":"=SUM(B1:B2)"}},{"op":"set","cells":{"B1":"=SEQUENCE(2)"}}"#)?
+    assert e.row("S", "B1:B2") == "#SPILL!|taken"
+    let _ = e.does(r#"{"op":"clear","range":"B2"}"#)?
+    assert e.row("S", "B1:B2") == "1|2" && e.row("S", "D1") == "3"
+}
+
+test "sheet numbers follow the order of the sheets" {
+    let e = new_book(["A", "B", "C"])?
+    let _ = e.does(r#"{"op":"set","cells":{"C!A1":"=SHEET()","C!A2":"=A1*10","B!A1":"=SHEET(C!A1)"}}"#)?
+    assert e.row("C", "A1:A2") == "3|30"
+    let start = e.version()
+    for (op, wanted) in [
+        (r#"{"op":"move_sheet","sheet":"C","position":1}"#, "1"), (r#"{"op":"add_sheet","name":"New","position":1}"#, "4"), (r#"{"op":"delete_sheet","sheet":"A"}"#, "2")
+    ] {
+        let _ = e.does(op)?
+        assert e.row("C", "A1:A2") == "$wanted|${wanted}0" && e.row("B", "A1") == wanted
+        assert e.restore(start)
+        e.check()?
+    }
+}
+
+fn Editor.totals(mut e: Editor) -> str { "${e.row("S", "C5:C7")}|${e.row("T", "A1")}" }
+
+test "totals without hidden rows follow what is hidden" {
+    let e = new_book(["S", "T"])?
+    let _ = e.does(r#"{"op":"set","range":"S!A1","values":[[10],[20],[30]]},{"op":"set","cells":{"S!C5":"=SUBTOTAL(109,A1:A3)","S!C6":"=AGGREGATE(9,5,A1:A3)","S!C7":"=SUBTOTAL(9,A1:A3)","T!A1":"=S!C5*2"}}"#)?
+    assert e.totals() == "60|60|60|120"
+    let _ = e.does(r#"{"op":"rows","rows":"S!2","hidden":true}"#)?
+    assert e.totals() == "40|40|60|80"
+    let hidden = e.version()
+    // A filter leaves its hidden rows out of every subtotal.
+    let _ = e.does(r#"{"op":"auto_filter","range":"S!A1:A3"}"#)?
+    assert e.totals() == "40|40|40|80"
+    let _ = e.does(r#"{"op":"auto_filter","sheet":"S","remove":true}"#)?
+    assert e.totals() == "60|60|60|120"
+    assert e.restore(hidden)
+    let _ = e.does(r#"{"op":"rows","rows":"S!2","hidden":false}"#)?
+    assert e.totals() == "60|60|60|120"
+}

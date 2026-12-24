@@ -1,0 +1,378 @@
+/// The look of cells: reading how operations describe it, and giving it to cells, rows, and columns.
+namespace sheet_edit
+
+/// Colors in one gradient.
+const MAX_STOPS: u64 = 10
+
+fn read_color(text: str) -> sheet_parts.Change<drawing.Color> fails { Error } {
+    let plain = sheet_model.trim(text)
+    if plain == "none" || plain.is_empty() { return .Clear }
+    if sheet_parts.hex(text) is .Some(color) { return .Set(color) }
+    fail error("\"$text\" is not a color. Write it like \"#1F4E78\", or \"none\".")
+}
+
+fn color_change(text: Option<str>) -> sheet_parts.Change<drawing.Color> fails { Error } {
+    match text { .Some(own) => read_color(own)?, .None => .Keep }
+}
+
+/// A color that can't be left out, in the form of files.
+fn required_color(text: str) -> str fails { Error } {
+    if read_color(text)? is .Set(color) { return "FF${sheet_parts.to_hex(color)[1..]}" }
+    fail error("A color is needed here, such as \"#1F4E78\".")
+}
+
+fn not_one_of(name: str, value: str, names: str) -> Error { error("\"$value\" is not a value for \"$name\". Use $names.") }
+
+fn read_align(text: str) -> sheet_model.HAlign fails { Error } {
+    match text {
+        "general" => .General
+        "left" => .Left
+        "center" => .Center
+        "right" => .Right
+        "justify" => .Justify
+        "fill" => .Fill
+        "center_across" => .CenterAcross
+        _ => fail not_one_of("align", text, "general, left, center, right, justify, fill, or center_across")
+    }
+}
+
+fn read_valign(text: str) -> sheet_model.VAlign fails { Error } {
+    match text {
+        "top" => .Top
+        "center" | "middle" => .Center
+        "bottom" => .Bottom
+        _ => fail not_one_of("valign", text, "top, center, or bottom")
+    }
+}
+
+/// What a look changes about a style. Its borders are apart, see [[BorderSides]].
+fn read_look(look: Look) -> sheet_parts.StylePatch fails { Error } {
+    if look.size is .Some(size) { if !(size >= 1.0 && size <= 409.0) { fail error("A font size is between 1 and 409.") } }
+    if look.rotation is .Some(turn) {
+        if (turn < -90 || turn > 90) && turn != 255 { fail error("\"rotation\" is between -90 and 90 degrees.") }
+    }
+    let patch = sheet_parts.StylePatch {
+        bold: look.bold, italic: look.italic, underline: look.underline, strike: look.strike, size: look.size
+        wrap: look.wrap, shrink: look.shrink, locked: look.locked, hides_formula: look.hide_formula
+    }
+    if look.align is .Some(text) { patch.horizontal = .Some(read_align(text)?) }
+    if look.valign is .Some(text) { patch.vertical = .Some(read_valign(text)?) }
+    if look.font is .Some(font) { if !sheet_model.trim(font).is_empty() { patch.font = .Some(font.clone()) } }
+    patch.color = color_change(look.color)?
+    patch.fill = color_change(look.fill)?
+    if look.number_format is .Some(code) { patch.number_format = .Some(if code.is_empty() { "General" } else { code.clone() }) }
+    if look.indent is .Some(steps) { patch.indent = .Some(std.num.min(steps, 250).to_u8()) }
+    if look.rotation is .Some(turn) { patch.rotation = .Some(turn.to_i16()) }
+    if look.script is .Some(script) {
+        patch.script = .Some(match script {
+            "super" => 1
+            "sub" => -1
+            "none" => 0
+            _ => fail error("\"script\" is super, sub, or none.")
+        })
+    }
+    patch.pattern = read_pattern(look)?
+    if look.gradient is .Some(gradient) { patch.gradient = .Some(read_gradient(gradient)?) }
+    patch
+}
+
+/// The lines or dots over a fill, with their color.
+fn read_pattern(look: Look) -> Option<sheet_parts.Pattern> fails { Error } {
+    let .Some(name) = look.pattern else { return .None }
+    let is_known = false
+    for own in sheet_parts.PATTERNS { if own == name { is_known = true } }
+    if !is_known {
+        let names: Vec<str> = []
+        for own in sheet_parts.PATTERNS { names.push(own.clone()) }
+        fail error("There is no pattern \"$name\". Use one of: ${std.text.join(names, ", ")}.")
+    }
+    let color = match color_change(look.pattern_color)? { .Set(own) => own, _ => drawing.BLACK }
+    .Some(sheet_parts.Pattern { name: name.clone(), color })
+}
+
+fn read_gradient(gradient: Gradient) -> sheet_parts.GradientFill fails { Error } {
+    let colors: Vec<drawing.Color> = []
+    let n = gradient.colors.len()
+    for i in 0..std.num.min(n, MAX_STOPS + 1) { if sheet_parts.hex(gradient.colors[i]) is .Some(color) { colors.push(color) } }
+    if colors.len() != n || n < 2 || n > MAX_STOPS {
+        fail error("\"gradient\" needs 2 to $MAX_STOPS \"colors\", such as \"#1F4E78\".")
+    }
+    if !(gradient.angle >= -360.0 && gradient.angle <= 360.0) { fail error("\"angle\" is a number of degrees up to 360.") }
+    sheet_parts.GradientFill { degrees: gradient.angle, colors }
+}
+
+/// Reads a border such as `thin`, `medium #1F4E78`, or `none`.
+fn read_edge(text: str) -> sheet_parts.Change<sheet_model.Edge> fails { Error } {
+    let edge = sheet_model.Edge { style: .Thin, color: drawing.BLACK }
+    for word in words_in(text) {
+        if word == "none" { return .Clear }
+        if sheet_model.LineStyle.parse(word) is .Some(style) {
+            edge.style = style
+        } else if sheet_parts.hex(word) is .Some(color) {
+            edge.color = color
+        } else {
+            let names = "hair, dotted, dashed, dashDot, dashDotDot, thin, medium, mediumDashed, mediumDashDot, mediumDashDotDot, slantDashDot, double, thick"
+            fail error(
+                "\"$text\" is not a border. Write a style and a color, such as \"thin #BFBFBF\", or \"none\". Styles: $names.",
+            )
+        }
+    }
+    .Set(edge)
+}
+
+/// The words of a text, without the white space around them.
+fn words_in(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if std.text.is_whitespace(c.c) {
+            if at > from { words.push(text[from..at].clone()) }
+            from = at + c.len
+        }
+        at += c.len
+    }
+    if text.len() > from { words.push(text[from..].clone()) }
+    words
+}
+
+/// The borders that a range gets around it and between its cells.
+@derive(Copy, Eq, Show)
+struct BorderSides {
+    top: sheet_parts.Change<sheet_model.Edge>
+    bottom: sheet_parts.Change<sheet_model.Edge>
+    left: sheet_parts.Change<sheet_model.Edge>
+    right: sheet_parts.Change<sheet_model.Edge>
+    horizontal: sheet_parts.Change<sheet_model.Edge>
+    vertical: sheet_parts.Change<sheet_model.Edge>
+}
+
+/// The first border of these that is given.
+fn first_edge(a: Option<str>, b: Option<str>, c: Option<str>) -> sheet_parts.Change<sheet_model.Edge> fails { Error } {
+    if a is .Some(text) { return read_edge(text)? }
+    if b is .Some(text) { return read_edge(text)? }
+    if c is .Some(text) { return read_edge(text)? }
+    .Keep
+}
+
+fn BorderSides.read(spec: BorderSpec) -> BorderSides fails { Error } {
+    let top = first_edge(spec.top, spec.outline, spec.all)?
+    let bottom = first_edge(spec.bottom, spec.outline, spec.all)?
+    let left = first_edge(spec.left, spec.outline, spec.all)?
+    let right = first_edge(spec.right, spec.outline, spec.all)?
+    BorderSides {
+        top, bottom, left, right
+        horizontal: first_edge(spec.inside_horizontal, spec.inside, spec.all)?
+        vertical: first_edge(spec.inside_vertical, spec.inside, spec.all)?
+    }
+}
+
+/// Which sides of a cell are at the edge of the range.
+@derive(Copy, Eq, Ord, Show, Default)
+struct AtEdge { top: bool = false, bottom: bool = false, left: bool = false, right: bool = false }
+
+fn BorderSides.apply(sides: BorderSides, mut patch: sheet_parts.StylePatch, at: AtEdge) {
+    patch.top = if at.top { sides.top } else { sides.horizontal }
+    patch.bottom = if at.bottom { sides.bottom } else { sides.horizontal }
+    patch.left = if at.left { sides.left } else { sides.vertical }
+    patch.right = if at.right { sides.right } else { sides.vertical }
+}
+
+/// Finds the new styles for the cells of a range, each only once.
+struct Restyler {
+    area: sheet_model.Area
+    /// Without it, all styles are taken away.
+    patch: Option<sheet_parts.StylePatch>
+    sides: Option<BorderSides> = .None
+    known: std.BTreeMap<(u32, u32), u32>
+}
+
+fn Restyler.new(area: sheet_model.Area, look: Look) -> Restyler fails { Error } {
+    let patch = read_look(look)?
+    let sides: Option<BorderSides> = .None
+    if look.borders is .Some(spec) { sides = .Some(BorderSides.read(spec)?) }
+    Restyler { area, patch: .Some(patch), sides, known: std.BTreeMap.new() }
+}
+
+fn Restyler.plain(area: sheet_model.Area) -> Restyler { Restyler { area, patch: .None, known: std.BTreeMap.new() } }
+
+/// The style for a cell that has another one now. Cells at the edges of the range can get other borders than those inside.
+fn Restyler.style(mut r: Restyler, mut e: Editor, old: u32, row: u32, col: u32) -> u32 fails { Error } {
+    let .Some(patch) = r.patch else { return 0 }
+    let at = AtEdge {}
+    let mark: u32 = 0
+    if r.sides.is_some() {
+        at = AtEdge { top: row == r.area.top, bottom: row == r.area.bottom, left: col == r.area.left, right: col == r.area.right }
+        if at.top { mark += 1 }
+        if at.bottom { mark += 2 }
+        if at.left { mark += 4 }
+        if at.right { mark += 8 }
+    }
+    if r.known.get_cloned((old, mark)) is .Some(style) { return style }
+    let own = patch.clone()
+    if r.sides is .Some(sides) { sides.apply(mut own, at) }
+    let style = e.patched(old, own)?
+    r.known.insert((old, mark), style)
+    style
+}
+
+fn Editor.format(mut e: Editor, op: FormatCells) -> str fails { Error } {
+    let (sheet, area) = e.place_of(op.cells)?
+    let restyler = Restyler.new(area, op.look)?
+    let _ = e.text(sheet)?
+    if area.is_all_rows() || area.is_all_cols() {
+        for at in e.cells_in(sheet, area) {
+            let old = e.style_of(sheet, at.0, at.1)?
+            e.set_style(sheet, at.0, at.1, restyler.style(mut e, old, at.0, at.1)?)?
+        }
+        if area.is_all_rows() { e.style_columns(sheet, area, mut restyler)? } else { e.style_rows(sheet, area, mut restyler)? }
+        // Charts keep the number format of a cell, which can be that of its column or row.
+        e.charts = .None
+    } else {
+        check_size(area)?
+        for row in area.top..=area.bottom {
+            for col in area.left..=area.right {
+                let old = e.style_of(sheet, row, col)?
+                e.set_style(sheet, row, col, restyler.style(mut e, old, row, col)?)?
+            }
+        }
+    }
+    "Formatted ${e.name_of(sheet, area)}."
+}
+
+/// Changes the style of whole columns, without the cells that are in the file.
+fn Editor.style_columns(mut e: Editor, sheet: u64, area: sheet_model.Area, mut restyler: Restyler) fails { Error } {
+    let at = e.change_frame(sheet)?
+    let default = e.default_width(sheet)
+    for span in e.split_columns(sheet, area.left, area.right)? {
+        let old = low_u32(e.file.texts[at].frame.whole(span.entry, "style") ?? 0)
+        let new = restyler.style(mut e, old, 1, span.first)?
+        let entry = span.entry
+        if new == 0 { e.file.texts[at].frame.remove_attr(entry, "style") } else { e.file.texts[at].frame.set_attr(entry, "style", "$new") }
+        // Excel wants a width on every column entry.
+        if !e.file.texts[at].frame.has_attr(entry, "width") {
+            e.file.texts[at].frame.set_attr(entry, "width", sheet_parts.format_number(default))
+        }
+    }
+    e.states[sheet].columns = .None
+}
+
+fn low_u32(n: u64) -> u32 { if n > std.u32.MAX.to_u64() { 0 } else { n.to_u32() } }
+
+/// The same for whole rows.
+fn Editor.style_rows(mut e: Editor, sheet: u64, area: sheet_model.Area, mut restyler: Restyler) fails { Error } {
+    let at = e.own_text(sheet)?
+    for row in area.top..=area.bottom {
+        let old: u32 = 0
+        if e.book.sheets[sheet].rows.get(row) is .Some(own) { old = own.style ?? 0 }
+        let new = restyler.style(mut e, old, row, 1)?
+        e.set_row(at, row, "s", .Some("$new"))?
+        e.set_row(at, row, "customFormat", .Some("1"))?
+        e.book.sheets[sheet].rows.edit_row(row) { mut own => { own.style = .Some(new) } }
+    }
+}
+
+/// Sets an attribute of a row in the file, or takes it away. `at` is the place of the sheet's text.
+fn Editor.set_row(mut e: Editor, at: u64, row: u32, name: str, value: Option<str>) fails { Error } {
+    e.file.texts[at].set_row_attr(row, name, value) catch { sheet_files.Error { message } => fail error(message) }
+}
+
+/// The numbers of the rows that are stored from one row to another.
+fn Editor.rows_in(e: Editor, sheet: u64, first: u32, last: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for place in e.book.sheets[sheet].rows.range(first, last) { found.push(place.number) }
+    found
+}
+
+/// Takes the styles of rows away.
+fn Editor.clear_row_styles(mut e: Editor, sheet: u64, area: sheet_model.Area) fails { Error } {
+    let at = e.own_text(sheet)?
+    for row in e.rows_in(sheet, area.top, area.bottom) {
+        e.set_row(at, row, "s", .None)?
+        e.set_row(at, row, "customFormat", .None)?
+        e.book.sheets[sheet].rows.edit_row(row) { mut own => { own.style = .None } }
+    }
+}
+
+// Entries of columns
+
+/// An entry in the list of columns that lies in the wanted ones.
+@derive(Copy)
+struct ColumnEntry { first: u32, last: u32, entry: office_files.NodeId }
+
+fn Editor.default_width(e: Editor, sheet: u64) -> f64 {
+    let .Some(at) = e.file.sheets[sheet].text else { return sheet_model.DEFAULT_COLUMN_CHARS }
+    let x: view office_files.Xml = e.file.texts[at].frame
+    let .Some(format) = x.child(x.root(), "sheetFormatPr") else { return sheet_model.DEFAULT_COLUMN_CHARS }
+    x.number(format, "defaultColWidth") ?? sheet_model.DEFAULT_COLUMN_CHARS
+}
+
+/// Makes sure that the columns from `first` to `last` have entries of their own, and gives these from left to right.
+fn Editor.split_columns(mut e: Editor, sheet: u64, first: u32, last: u32) -> Vec<ColumnEntry> fails { Error } {
+    let at = e.change_frame(sheet)?
+    e.states[sheet].columns = .None
+    split_entries(mut e.file.texts[at].frame, first.to_u64() + 1, last.to_u64() + 1) catch {
+        office_files.Error { message } => fail error(message)
+    }
+}
+
+/// `first` and `last` are counted from 1.
+fn split_entries(mut x: office_files.Xml, first: u64, last: u64) -> Vec<ColumnEntry> fails { office_files.Error } {
+    let root = x.root()
+    let list = x.ensure(root, "cols", sheet_files.ORDER)
+    let old: Vec<(u64, u64, u64)> = []
+    let nodes = x.elements(list)
+    for i in 0..nodes.len() {
+        let (min, max) = (x.whole(nodes[i], "min"), x.whole(nodes[i], "max"))
+        if min is .Some(from) { if max is .Some(to) { if to >= from { old.push((from, i, to)) } } }
+        x.detach(nodes[i])
+    }
+    old.sort()
+    let found: Vec<ColumnEntry> = []
+    let next = first
+    for (min, i, max) in old {
+        let node = nodes[i]
+        if max < first || min > last {
+            if min > last && next <= last {
+                add_entry(mut x, list, x.element_like(list, "col"), next, last, mut found)
+                next = last + 1
+            }
+            x.append(list, node)
+            continue
+        }
+        // Entries that lie over others lose what those have.
+        let start = std.num.max(std.num.max(min, first), next)
+        let end = std.num.min(max, last)
+        if start > end { continue }
+        if min < first {
+            let part = x.clone_subtree(node)?
+            set_span(mut x, part, min, first - 1)
+            x.append(list, part)
+        }
+        if next < start { add_entry(mut x, list, x.element_like(list, "col"), next, start - 1, mut found) }
+        let rest: Option<office_files.NodeId> = .None
+        if max > last { rest = .Some(x.clone_subtree(node)?) }
+        add_entry(mut x, list, node, start, end, mut found)
+        next = end + 1
+        if rest is .Some(part) {
+            set_span(mut x, part, last + 1, max)
+            x.append(list, part)
+        }
+    }
+    if next <= last { add_entry(mut x, list, x.element_like(list, "col"), next, last, mut found) }
+    found
+}
+
+fn set_span(mut x: office_files.Xml, node: office_files.NodeId, min: u64, max: u64) {
+    x.set_attr(node, "min", "$min")
+    x.set_attr(node, "max", "$max")
+}
+
+fn add_entry(
+    mut x: office_files.Xml, list: office_files.NodeId, node: office_files.NodeId, min: u64, max: u64, mut found: Vec<ColumnEntry>,
+) {
+    set_span(mut x, node, min, max)
+    x.append(list, node)
+    found.push(ColumnEntry { first: (min - 1).to_u32(), last: (max - 1).to_u32(), entry: node })
+}

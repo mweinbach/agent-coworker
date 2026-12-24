@@ -1,0 +1,489 @@
+/// An open workbook that operations change.
+///
+/// The editor has the file and the model of the workbook side by side, and every change goes into both:
+///
+/// - Values, formulas, styles and rows change in both at once, with the functions of `cells.blood`.
+/// - Everything else changes in the trees of the file. The part of the model that shows it is marked as old, and
+///   [[Editor.refresh]] reads that part again before the operations are done.
+///
+/// To add an operation, give it an arm in [[Editor.apply]]. What has to happen once after all operations of a call is in
+/// [[Editor.settle]].
+namespace sheet_edit
+
+/// Operations in one call.
+pub const MAX_OPS: u64 = 50_000
+/// Cells one operation may touch.
+const MAX_AREA: u64 = 12_000_000
+const MAX_LISTED: u64 = sheet_formulas.MAX_OLD
+/// How many cells the search for the kind of a typed formula may look at.
+const ARRAY_WORK: u64 = 1_000_000
+
+/// An open workbook with everything that changes to it need to know.
+pub struct Editor {
+    pub file: sheet_files.XlsxFile
+    /// The workbook as the file has it now. Only the editor may change it.
+    pub book: sheet_model.Workbook
+    formulas: sheet_formulas.Formulas
+    formats: sheet_model.FormatCache
+    /// In the order of the sheets.
+    states: Vec<SheetState> = []
+    next_id: u64 = 1
+    /// Cells with a new value or formula.
+    touched: Vec<sheet_formulas.Place> = []
+    /// How many of these [[Editor.sync_tables]] has seen.
+    synced: u64 = 0
+    /// Formulas typed in this call, which can fill several cells: sheet, row, and column.
+    typed: std.BTreeSet<(u32, u32, u32)>
+    /// Columns that take the width of their content once that is calculated.
+    fit: Vec<sheet_formulas.Place> = []
+    /// What of the model is older than the file. For sheets this is in their states.
+    old: OldParts = OldParts {}
+    charts: Option<Vec<ChartUse>> = .None
+    /// Cells with errors, by the number of their block of rows.
+    errors: std.BTreeMap<u64, Vec<ErrorCell>>
+    /// The number of the cell metadata that says that a formula spills, once it is known.
+    mark: Option<u64> = .None
+    last_format: Option<MadeFormat> = .None
+    /// Found once and kept, as nothing changes them.
+    rich_texts: Option<RichTexts> = .None
+    shared: Option<SharedFormula> = .None
+    /// How often passwords were hashed in this call.
+    spins: u64 = 0
+    moment: sheet_formulas.Moment = sheet_formulas.Moment {}
+    change: Change
+    history: History = History {}
+}
+
+/// The formula that the cells of a group follow, by the number of the sheet's state and the group's id.
+struct SharedFormula { state: u64, id: str, formula: sheet_files.FileFormula }
+
+/// The style that another one became with a number format.
+struct MadeFormat { base: u32, code: str, made: u32 }
+
+/// Parts of the model that have to be read again.
+@derive(Copy, Eq, Show)
+struct OldParts { frame: bool = false, pivots: bool = false, slicers: bool = false }
+
+/// What is known about a sheet besides its model. All but the number is found again when it is missing.
+struct SheetState {
+    /// Stays the same while sheets move.
+    id: u64
+    /// Whether the model of what is around the rows is older than the file.
+    is_old: bool = false
+    marks: Option<Marks> = .None
+    merges: Option<AreaIndex> = .None
+    /// The style of each column that has one, or 0.
+    columns: Option<Vec<u32>> = .None
+    /// Whether no other sheet has the same part.
+    is_alone: bool = false
+    /// An area around all cells that this call changed in any way.
+    changed: Option<sheet_model.Area> = .None
+    tables: Option<Vec<TableFile>> = .None
+    pivots: Option<Vec<PivotPart>> = .None
+}
+
+/// What the editor has to know about a table.
+@derive(Eq, Show)
+struct TableFile {
+    part: str
+    name: str
+    area: sheet_model.Area
+    header_rows: u32
+    totals_rows: u32
+    columns: Vec<str>
+}
+
+/// Where a pivot table is.
+@derive(Eq, Show)
+struct PivotPart { part: str, name: str, frame: sheet_model.PivotFrame }
+
+@derive(Eq, Show)
+pub struct ValueChange {
+    /// With the sheet name, as in `Budget!B7`.
+    pub cell: str
+    pub before: str
+    pub after: str
+}
+
+/// A cell and what there is to say about it.
+@derive(Eq, Show)
+pub struct CellNote { pub cell: str, pub text: str }
+
+@derive(Eq, Show, Default)
+pub struct EditReport {
+    /// What each operation did.
+    pub steps: Vec<str> = []
+    /// Formulas whose value changed, at most a couple of hundred.
+    pub recalculated: Vec<ValueChange> = []
+    pub recalculated_total: u64 = 0
+    /// Formulas that kept their old value, with the reason.
+    pub kept: Vec<CellNote> = []
+    pub kept_total: u64 = 0
+    /// Cells that show an error now and did not before, with the error.
+    pub new_errors: Vec<CellNote> = []
+}
+
+pub struct Edited { pub bytes: Vec<u8>, pub report: EditReport }
+
+/// Applies operations to the bytes of a file, or none when one of them fails. `measure` is as in [[Editor.edit]].
+pub fn edit_xlsx(
+    move bytes: Vec<u8>, ops: [EditOp], moment: sheet_formulas.Moment, measure: |str, sheet_model.Font| -> f64,
+) -> Edited fails { Error } {
+    let e = Editor.open(move bytes, moment.now, office_files.Progress.new())?
+    let report = e.edit(ops, moment) { text, font => measure(text, font) }?
+    Edited { bytes: e.save()?, report }
+}
+
+fn of_file(e: sheet_files.Error) -> Error { Error { message: e.message.clone() } }
+
+fn of_package(e: office_files.Error) -> Error { Error { message: e.message.clone() } }
+
+/// Opens a file. `now` is the time as [[sheet_formulas.now_serial]] gives it, for filters such as "this month".
+pub fn Editor.open(move bytes: Vec<u8>, now: f64, progress: office_files.Progress) -> Editor fails { Error } {
+    let file = sheet_files.XlsxFile.open(move bytes, progress) catch { sheet_files.Error { message } => fail error(message) }
+    file.now = now
+    let book = file.read(progress) catch { sheet_files.Error { message } => fail error(message) }
+    Editor.new(move file, move book)?
+}
+
+/// Takes an open file and the workbook that [[sheet_files.XlsxFile.read]] gave for it, with no change since.
+pub fn Editor.new(move file: sheet_files.XlsxFile, move book: sheet_model.Workbook) -> Editor fails { Error } {
+    if file.is_cut { fail error("The workbook has more than ${sheet_files.MAX_CELLS} cells, which is too large to edit here.") }
+    // Every change touches these, so a file that has them damaged is refused at once and not when it is saved.
+    for part in [office_files.relations_path(file.workbook_part), "[Content_Types].xml"] {
+        if !file.package.has(part) { continue }
+        let _ = file.package.read_xml(part) catch { office_files.Error { message } => fail error(message) }
+    }
+    let e = Editor {
+        file, book, formulas: sheet_formulas.Formulas.new(), formats: sheet_model.FormatCache.new(), typed: std.BTreeSet.new()
+        errors: std.BTreeMap.new(), change: Change.new()
+    }
+    for _ in 0..e.book.sheets.len() { e.add_state() }
+    let version = e.file.version()
+    e.history.points.push(Point { id: 1, file: version })
+    e
+}
+
+fn Editor.add_state(mut e: Editor) {
+    e.states.push(SheetState { id: e.next_id })
+    e.next_id += 1
+}
+
+/// Applies all operations, or none when one of them fails. `moment` is the time for formulas and filters, and `measure`
+/// gives the width of a text in points, for columns that take the width of their content.
+pub fn Editor.edit(
+    mut e: Editor, ops: [EditOp], moment: sheet_formulas.Moment, measure: |str, sheet_model.Font| -> f64,
+) -> EditReport fails { Error } {
+    if ops.len == 0 { fail error("There are no operations. Give at least one.") }
+    if ops.len > MAX_OPS { fail error("At most $MAX_OPS operations fit in one call.") }
+    e.start()
+    // On another day, filters by time can show other rows in slicers.
+    if std.f64.floor(e.file.now) != std.f64.floor(moment.now) { e.old.slicers = true }
+    e.moment = moment
+    e.file.now = moment.now
+    let report = e.run(ops) { text, font => measure(text, font) } catch {
+        Error { message } => {
+            e.give_up()
+            fail Error { message }
+        }
+    }
+    e.finish()
+    report
+}
+
+fn Editor.run(mut e: Editor, ops: [EditOp], measure: |str, sheet_model.Font| -> f64) -> EditReport fails { Error } {
+    let before = e.look_before()
+    let report = EditReport {}
+    for i in 0..ops.len {
+        let step = e.apply(ops[i].action) catch {
+            Error { message } => fail error("Operation ${i + 1} (${ops[i].name}): $message Nothing was changed.")
+        }
+        report.steps.push(step)
+    }
+    e.settle(before, mut report) { text, font => measure(text, font) }?
+    report
+}
+
+/// The file as it is now.
+pub fn Editor.save(mut e: Editor) -> Vec<u8> fails { Error } {
+    e.file.save() catch { sheet_files.Error { message } => fail error(message) }
+}
+
+/// Does one operation, and says what it did.
+fn Editor.apply(mut e: Editor, action: Action) -> str fails { Error } {
+    match action {
+        .Set(op) => e.set(op)?
+        .Clear(op) => e.clear(op)?
+        .Copy(op) => e.copy_cells(op)?
+        .Move(op) => e.move_cells(op)?
+        .Replace(op) => e.replace(op)?
+        .AddSheet(op) => e.add_sheet(op)?
+        .RenameSheet(op) => e.rename_sheet(op)?
+        .DeleteSheet(sheet) => e.delete_sheet(sheet)?
+        .MoveSheet(op) => e.move_sheet(op)?
+        .SheetView(op) => e.sheet_view(op)?
+        .Format(op) => e.format(op)?
+        .Merge(op) => e.merge(op)?
+        .Unmerge(op) => e.unmerge(op)?
+        .Columns(op) => e.size_columns(op)?
+        .Rows(op) => e.size_rows(op)?
+        .Freeze(op) => e.freeze(op)?
+        .Sort(op) => e.sort(op)?
+        .InsertRows(op) => e.change_rows(op, false)?
+        .DeleteRows(op) => e.change_rows(op, true)?
+        .InsertColumns(op) => e.change_columns(op, false)?
+        .DeleteColumns(op) => e.change_columns(op, true)?
+        .DefineName(op) => e.define_name(op)?
+        .DeleteName(op) => e.delete_name(op)?
+        .Link(op) => e.link(op)?
+        .Note(op) => e.change_note(op)?
+        .CopySheet(op) => e.copy_sheet(op)?
+        .AutoFilter(op) => e.filter(op)?
+        .AddTable(op) => e.add_table(op)?
+        .ResizeTable(op) => e.resize_table(op)?
+        .ChangeTable(op) => e.change_table(op)?
+        .AddTableColumn(op) => e.add_table_column(op)?
+        .DeleteTableColumn(op) => e.delete_table_column(op)?
+        .DeleteTable(name) => e.delete_table(name)?
+        .ConditionalFormat(op) => e.add_condition(op)?
+        .ClearConditionalFormats(cells) => e.clear_conditions(cells)?
+        .Validation(op) => e.add_check(op)?
+        .ClearValidation(cells) => e.clear_checks(cells)?
+        .FormatText(op) => e.format_text(op)?
+        .Outline(op) => e.change_outline(op)?
+        .PageSetup(op) => e.page_setup(op)?
+        .ProtectSheet(op) => e.protect_sheet(op)?
+        .UnprotectSheet(op) => e.unprotect_sheet(op)?
+        .ProtectWorkbook(password) => e.protect_workbook(password)?
+        .UnprotectWorkbook(password) => e.unprotect_workbook(password)?
+        .AllowEdits(op) => e.allow_edits(op)?
+        .DocumentProperties(op) => e.change_properties(op)?
+        .Later(_) => fail error(NOT_YET)
+    }
+}
+
+/// Drawings, charts, pivot tables, slicers, and changes to macros.
+const NOT_YET: str = "This operation is not supported yet."
+
+/// What has to happen once after all operations: headers of tables, slicers, formulas, charts, and widths.
+fn Editor.settle(
+    mut e: Editor, before: Before, mut report: EditReport, measure: |str, sheet_model.Font| -> f64,
+) fails { Error } {
+    e.sync_tables() catch { Error { message } => fail error("$message Nothing was changed.") }
+    e.settle_slicers(before.lost_slicers)?
+    e.refresh()?
+    e.mark_arrays()
+    let outcome = e.calculate()
+    e.settle_arrays()?
+    for key in outcome.changed { e.store_value(key)? }
+    e.refresh_charts(outcome.changed)?
+    if !outcome.kept.is_empty() { e.ask_for_calculation() }
+    e.fit_columns(mut report) { text, font => measure(text, font) }?
+    e.look_at_slicers()
+    e.refresh()?
+    e.fill_report(outcome, before, mut report)
+}
+
+/// Calculates what depends on the changes so far, in the model.
+fn Editor.calculate(mut e: Editor) -> sheet_formulas.Outcome {
+    let touched = std.mem.take(mut e.touched)
+    e.synced = 0
+    let outcome = sheet_formulas.recalculate(mut e.book, touched, e.moment, mut e.formulas)
+    e.touched = touched
+    outcome
+}
+
+/// Tells Excel to calculate everything when it opens the file.
+fn Editor.ask_for_calculation(mut e: Editor) {
+    let x = e.file.workbook
+    let root = e.file.package.trees[x].root()
+    let settings = e.file.package.trees[x].ensure(root, "calcPr", sheet_files.WORKBOOK_ORDER)
+    if e.file.package.trees[x].attr_is(settings, "fullCalcOnLoad", "1") { return }
+    e.file.package.trees[x].set_attr(settings, "fullCalcOnLoad", "1")
+}
+
+/// Typed formulas that work on whole areas are calculated as array formulas.
+fn Editor.mark_arrays(mut e: Editor) {
+    let calc = sheet_formulas.Calculator.new(ARRAY_WORK, e.moment)
+    for at in e.typed.to_vec_cloned() {
+        let sheet = at.0.to_u64()
+        let .Some(cell) = e.book.sheets[sheet].rows.cell(at.1, at.2) else { continue }
+        let .Some(formula) = e.formula_at(sheet, cell) else { continue }
+        if calc.array_need(e.book, sheet_formulas.Key.new(at.0, at.1, at.2), formula) == .No { continue }
+        let extra = sheet_model.CellExtra { array: .Some(sheet_model.Area.cell(at.1, at.2)), spills: true }
+        cell.extra_id = e.book.sheets[sheet].rows.add_extra(extra)
+        e.book.sheets[sheet].rows.put(at.1, cell)
+    }
+}
+
+fn Editor.formula_at(e: Editor, sheet: u64, cell: sheet_model.Cell) -> Option<str> {
+    match e.book.sheets[sheet].rows.formula(cell) { .Some(text) => .Some("$text"), .None => .None }
+}
+
+/// Stores the typed formulas that turned out to fill an area.
+fn Editor.settle_arrays(mut e: Editor) fails { Error } {
+    let calc = sheet_formulas.Calculator.new(ARRAY_WORK, e.moment)
+    let typed = std.mem.replace(mut e.typed, std.BTreeSet.new())
+    for at in typed.to_vec_cloned() {
+        let sheet = at.0.to_u64()
+        let .Some(cell) = e.book.sheets[sheet].rows.cell(at.1, at.2) else { continue }
+        let .Some(area) = e.book.sheets[sheet].rows.array(cell) else { continue }
+        let .Some(formula) = e.formula_at(sheet, cell) else { continue }
+        let need = calc.array_need(e.book, sheet_formulas.Key.new(at.0, at.1, at.2), formula)
+        if area.is_cell() && need != .Yes && cell.error() != .Some(.Spill) {
+            cell.extra_id = 0
+            e.book.sheets[sheet].rows.put(at.1, cell)
+            continue
+        }
+        e.store_array(sheet, sheet_formulas.Key.new(at.0, at.1, at.2), area)?
+    }
+}
+
+/// Writes a calculated value next to its formula.
+fn Editor.store_value(mut e: Editor, key: sheet_formulas.Key) fails { Error } {
+    let sheet = key.sheet.to_u64()
+    let text = e.cell_text(sheet, key.row, key.col)? ?? sheet_files.CellText {}
+    let cell = e.book.sheets[sheet].rows.cell(key.row, key.col) ?? sheet_model.Cell.at(key.col)
+    text.rest = ""
+    if cell.number() is .Some(number) { text.set_number(number) }
+    else if cell.bool() is .Some(is_on) { text.set_bool(is_on) }
+    else if cell.error() is .Some(kind) { text.set_error(kind) }
+    else if cell.is_empty() {
+        text.remove_attr("t")
+        text.value = .None
+    } else { text.set_result_text(e.book.sheets[sheet].rows.text(cell)) }
+    if e.book.sheets[sheet].rows.array(cell) is .Some(area) {
+        if text.formula is .Some(own) {
+            if own.attr("t") == .Some("array") {
+                own.set_attr("ref", "$area")
+                text.formula = .Some(own.clone())
+                e.mark_area(sheet, FilledArea { area, row: key.row, col: key.col })?
+            }
+        }
+    }
+    e.put(sheet, key.row, text, cell)?
+}
+
+// The report
+
+/// An error in a cell: its row counted from the first one of its block, its column, and its formula if it has one.
+struct ErrorCell { row: u32, col: u32, kind: sheet_model.ErrorKind, formula: Option<str> }
+
+/// The errors and slicers of the workbook before the operations.
+struct Before { sheets: Vec<SheetErrors> = [], lost_slicers: Vec<str> = [] }
+
+/// A block of rows with errors: its number and its first row.
+struct SheetErrors { name: str, blocks: Vec<(u64, u32)> }
+
+fn Editor.look_before(mut e: Editor) -> Before {
+    let before = Before { sheets: e.error_blocks() }
+    for sheet in e.book.sheets {
+        for drawing in sheet.drawings {
+            if drawing.kind is .Slicer(own) { if own.view().targets == .None { before.lost_slicers.push(own.view().cache_part.clone()) } }
+        }
+    }
+    before
+}
+
+/// The blocks of rows with errors in each sheet. Those that were not seen before are looked through.
+fn Editor.error_blocks(mut e: Editor) -> Vec<SheetErrors> {
+    let all: Vec<SheetErrors> = []
+    let count: u64 = 0
+    for sheet in e.book.sheets {
+        let own = SheetErrors { name: sheet.name.clone(), blocks: [] }
+        for block in sheet.rows.blocks() {
+            if block.error_count() == 0 { continue }
+            own.blocks.push((block.id(), block.first()))
+            count += 1
+            if e.errors.contains(block.id()) { continue }
+            let found: Vec<ErrorCell> = []
+            for at in 0..block.len() {
+                let row = block.number(at) - block.first()
+                for cell in block.row(at).cells {
+                    let .Some(kind) = cell.error() else { continue }
+                    let formula: Option<str> = match sheet.rows.formula(cell) { .Some(text) => .Some("$text"), .None => .None }
+                    found.push(ErrorCell { row, col: cell.column(), kind, formula })
+                }
+            }
+            e.errors.insert(block.id(), found)
+        }
+        all.push(own)
+    }
+    if e.errors.len() > count * 2 + 64 {
+        // Most of these are of earlier states.
+        let kept: std.BTreeMap<u64, Vec<ErrorCell>> = std.BTreeMap.new()
+        for own in all {
+            for block in own.blocks { if e.errors.remove(block.0) is .Some(found) { kept.insert(block.0, found) } }
+        }
+        e.errors = kept
+    }
+    all
+}
+
+/// Cells that show an error and did not show one at the same place before. After rows moved, the formula decides.
+fn Editor.new_errors(mut e: Editor, before: Before) -> Vec<CellNote> {
+    let found: Vec<CellNote> = []
+    for i in 0..e.book.sheets.len() {
+        let old: Option<u64> = .None
+        for k in 0..before.sheets.len() { if before.sheets[k].name == e.book.sheets[i].name { old = .Some(k) } }
+        let known: std.BTreeSet<(u64, u32)> = std.BTreeSet.new()
+        if old is .Some(k) { for block in before.sheets[k].blocks { known.insert(block) } }
+        let was: std.BTreeMap<(u32, u32), sheet_model.ErrorKind> = std.BTreeMap.new()
+        let formulas: std.BTreeSet<str> = std.BTreeSet.new()
+        let has_looked = false
+        let sheet: view sheet_model.Sheet = e.book.sheets[i]
+        for block in sheet.rows.blocks() {
+            if block.error_count() == 0 || known.contains((block.id(), block.first())) { continue }
+            if !has_looked {
+                has_looked = true
+                if old is .Some(k) {
+                    for own in before.sheets[k].blocks {
+                        let .Some(list) = e.errors.get_view(own.0) else { continue }
+                        for cell in list.view_of() {
+                            was.insert((own.1 + cell.row, cell.col), cell.kind)
+                            if cell.formula is .Some(text) { formulas.insert(text.clone()) }
+                        }
+                    }
+                }
+            }
+            for at in 0..block.len() {
+                let row = block.number(at)
+                for cell in block.row(at).cells {
+                    let .Some(kind) = cell.error() else { continue }
+                    if was.get_cloned((row, cell.column())) == .Some(kind) { continue }
+                    if sheet.rows.formula(cell) is .Some(text) { if formulas.contains(text) { continue } }
+                    if found.len() == MAX_LISTED { return found }
+                    found.push(CellNote { cell: sheet_parts.full_name(sheet.name, sheet_model.Area.cell(row, cell.column())), text: kind.name() })
+                }
+            }
+        }
+    }
+    found
+}
+
+fn Editor.name_of_key(e: Editor, key: sheet_formulas.Key) -> str {
+    sheet_parts.full_name(e.book.sheets[key.sheet.to_u64()].name, sheet_model.Area.cell(key.row, key.col))
+}
+
+fn Editor.fill_report(mut e: Editor, outcome: sheet_formulas.Outcome, before: Before, mut report: EditReport) {
+    report.recalculated_total = outcome.changed.len()
+    let old: std.BTreeMap<sheet_formulas.Key, u64> = std.BTreeMap.new()
+    for i in 0..outcome.old.len() { old.insert(outcome.old[i].key, i) }
+    for i in 0..std.num.min(outcome.changed.len(), MAX_LISTED) {
+        let key = outcome.changed[i]
+        let was = ""
+        if old.get_cloned(key) is .Some(at) {
+            if outcome.old[at].cell is .Some(data) {
+                was = e.formats.format(e.book.style(data.style).number_format, data.value, e.book.date1904).text
+            }
+        }
+        let sheet: view sheet_model.Sheet = e.book.sheets[key.sheet.to_u64()]
+        let after = match sheet.cell(key.row, key.col) { .Some(cell) => e.book.shown(sheet, cell, mut e.formats).text, .None => "" }
+        report.recalculated.push(ValueChange { cell: e.name_of_key(key), before: was, after })
+    }
+    report.kept_total = outcome.kept.len()
+    for i in 0..std.num.min(outcome.kept.len(), MAX_LISTED) {
+        report.kept.push(CellNote { cell: e.name_of_key(outcome.kept[i].key), text: outcome.kept[i].reason.clone() })
+    }
+    report.new_errors = e.new_errors(before)
+}

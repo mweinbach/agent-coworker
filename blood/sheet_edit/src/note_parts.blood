@@ -1,0 +1,318 @@
+/// The parts of a sheet that hold its notes, and notes that go to another sheet together with their cells.
+///
+/// A note is in two or three places: its text, the box that shows it, and for comments also the conversation.
+namespace sheet_edit
+
+/// Excel numbers the boxes of a sheet from its block on, and each block has this many.
+const BOX_BLOCK: u64 = 1024
+/// Blocks past this one are not counted on, so that numbers stay small.
+const LAST_BLOCK: u64 = 1_048_576
+const TEXT_PARTS: [str; 2] = ["authors", "commentList"]
+const TALK_KIND: str = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment"
+
+/// The parts of a sheet that hold notes: their texts, the conversations of comments, and the boxes that show them.
+@derive(Copy, Eq, Show)
+enum NotePart { Texts, Talks, Boxes }
+
+/// The last word of the relation.
+fn NotePart.name(k: NotePart) -> str {
+    match k { .Texts => "comments", .Talks => "threadedComment", .Boxes => "vmlDrawing" }
+}
+
+/// The part of a sheet that holds notes of one kind.
+fn Editor.notes_part(mut e: Editor, sheet: u64, kind: NotePart) -> Option<str> fails { Error } {
+    let own: Option<str> = .None
+    let header: Option<str> = .None
+    if kind == .Boxes {
+        // A sheet can have a second drawing of this kind, for its header.
+        let at = e.text(sheet)?
+        let x: view office_files.Xml = e.file.texts[at].frame
+        if x.child(x.root(), "legacyDrawing") is .Some(node) { own = x.rel_id(node, "id") }
+        if x.child(x.root(), "legacyDrawingHF") is .Some(node) { header = x.rel_id(node, "id") }
+    }
+    for link in e.relations(e.file.sheets[sheet].part)? {
+        if link.is_external || !link.is(kind.name()) || !e.file.package.has(link.path) { continue }
+        let is_wanted = match own { .Some(id) => link.id == id, .None => header.is_none() || link.id != (header ?? "") }
+        if is_wanted { return .Some(link.path.clone()) }
+    }
+    .None
+}
+
+/// Adds a part for notes with this content.
+fn Editor.add_notes_part(mut e: Editor, sheet: u64, kind: NotePart, text: str) -> str fails { Error } {
+    let (stem, extension, mime) = match kind {
+        .Texts => ("xl/comments", "xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml")
+        .Talks => ("xl/threadedComments/threadedComment", "xml", "application/vnd.ms-excel.threadedcomments+xml")
+        .Boxes => ("xl/drawings/vmlDrawing", "vml", "application/vnd.openxmlformats-officedocument.vmlDrawing")
+    }
+    let owner = e.file.sheets[sheet].part.clone()
+    let part = e.file.package.free_name(stem, extension)
+    // Older programs do not expect a declaration in the part with the boxes.
+    let start = if kind == .Boxes { "" } else { office_files.XML_START }
+    e.file.package.add_part(part, mime, "$start$text") catch { office_files.Error { message } => fail error(message) }
+    let id = e.file.package.relate(owner, if kind == .Talks { TALK_KIND } else { kind.name() }, .Part(part.clone())) catch {
+        office_files.Error { message } => fail error(message)
+    }
+    e.states[sheet].is_old = true
+    if kind != .Boxes { return part }
+    let at = e.change_frame(sheet)?
+    let root = e.file.texts[at].frame.root()
+    e.file.texts[at].frame.remove_all(root, ["legacyDrawing"])
+    let node = e.file.texts[at].frame.element_like(root, "legacyDrawing")
+    set_relation(mut e.file.texts[at].frame, node, id)
+    e.file.texts[at].frame.insert_ordered(root, node, sheet_files.ORDER)
+    part
+}
+
+/// The block of numbers that the boxes of a sheet have.
+fn block_of(x: office_files.Xml) -> Option<u64> {
+    let list = x.attr(x.path(x.root(), ["shapelayout", "idmap"])?, "data")?
+    let first = list.split(",").get_cloned(0) ?? ""
+    let block: Option<u64> = try std.num.parse_u64(first.trim())
+    block
+}
+
+/// The first number that no box of a sheet has.
+fn free_shape(x: office_files.Xml) -> u64 {
+    let last = std.num.min(block_of(x) ?? 1, LAST_BLOCK) * BOX_BLOCK
+    for node in x.descendants(x.root()) {
+        if !x.is_element(node) { continue }
+        let id = x.attr(node, "id") ?? ""
+        if !id.starts_with("_x0000_s") { continue }
+        if small_number(id[8..].clone()) is .Some(n) { last = std.num.max(last, n.to_u64()) }
+    }
+    last + 1
+}
+
+/// A block of numbers that the boxes of no other sheet have.
+fn Editor.free_block(mut e: Editor) -> u64 fails { Error } {
+    let last: u64 = 0
+    for part in e.file.package.names() {
+        if !part.ends_with(".vml") { continue }
+        let at = e.tree(part)?
+        last = std.num.max(last, block_of(e.file.package.trees[at]) ?? 0)
+    }
+    std.num.min(last, LAST_BLOCK) + 1
+}
+
+/// The notes of a list whose cells are all in an area.
+fn notes_in(x: office_files.Xml, list: office_files.NodeId, area: sheet_model.Area) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    for item in x.elements(list) {
+        if sheet_model.Area.parse(x.attr(item, "ref") ?? "") is .Some(own) { if area.covers(own) { found.push(item) } }
+    }
+    found
+}
+
+/// The boxes of notes on cells of an area.
+fn boxes_in(x: office_files.Xml, area: sheet_model.Area) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    for shape in x.elements(x.root()) { if cell_of_box(x, shape) is .Some(at) { if area.contains(at.0, at.1) { found.push(shape) } } }
+    found
+}
+
+/// The list of notes in a part with their texts or conversations.
+fn note_list(x: office_files.Xml, kind: NotePart) -> Option<office_files.NodeId> {
+    if kind == .Texts { x.child(x.root(), "commentList") } else { .Some(x.root()) }
+}
+
+/// Takes the notes of one kind away that are on cells of an area.
+fn Editor.drop_notes(mut e: Editor, sheet: u64, kind: NotePart, area: sheet_model.Area) fails { Error } {
+    let .Some(part) = e.notes_part(sheet, kind)? else { return }
+    let at = e.tree(part)?
+    let gone: Vec<office_files.NodeId> = []
+    if kind == .Boxes {
+        gone = boxes_in(e.file.package.trees[at], area)
+    } else if note_list(e.file.package.trees[at], kind) is .Some(list) {
+        gone = notes_in(e.file.package.trees[at], list, area)
+    }
+    if gone.is_empty() { return }
+    e.states[sheet].is_old = true
+    for item in gone { e.file.package.trees[at].detach(item) }
+}
+
+/// The start tag of a tree's root as an element without content.
+fn empty_root(x: office_files.Xml) -> str {
+    let tag = "${x.raw(x.root())}"
+    if tag.ends_with("/>") { tag } else { "${tag[..tag.len() - 1]}/>" }
+}
+
+/// Moves the notes of cells that go to another sheet. Those of the cells that they replace go away.
+fn Editor.move_notes_across(mut e: Editor, cut: Cut) fails { Error } {
+    for kind in [NotePart.Texts, NotePart.Talks, NotePart.Boxes] { e.drop_notes(cut.target, kind, cut.to)? }
+    e.move_note_texts(cut)?
+    e.move_talks(cut)?
+    e.move_boxes(cut)?
+}
+
+/// Moves elements from the tree of one part to that of another. They stand nowhere there yet.
+fn Editor.import_nodes(
+    mut e: Editor, from: u64, to: u64, items: [office_files.NodeId],
+) -> Vec<office_files.NodeId> fails { Error } {
+    let spare = office_files.Xml.parse("<a/>", .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let source = std.mem.replace(mut e.file.package.trees[from], spare)
+    let result: Result<Vec<office_files.NodeId>, office_files.Error> = try take_items(mut source, mut e.file.package.trees[to], items)
+    e.file.package.trees[from] = source
+    match result { .Ok(made) => made, .Err(why) => fail of_package(why) }
+}
+
+fn author_names(x: office_files.Xml) -> Vec<str> {
+    let found: Vec<str> = []
+    if x.child(x.root(), "authors") is .Some(list) { for item in x.all(list, "author") { found.push(x.text(item)) } }
+    found
+}
+
+fn Editor.move_note_texts(mut e: Editor, cut: Cut) fails { Error } {
+    let .Some(source) = e.notes_part(cut.source, .Texts)? else { return }
+    let from = e.tree(source)?
+    let .Some(list) = note_list(e.file.package.trees[from], .Texts) else { return }
+    let going = notes_in(e.file.package.trees[from], list, cut.from)
+    if going.is_empty() { return }
+    let authors = author_names(e.file.package.trees[from])
+    let part = match e.notes_part(cut.target, .Texts)? {
+        .Some(known) => known
+        .None => {
+            let empty = empty_root(e.file.package.trees[from])
+            e.add_notes_part(cut.target, .Texts, empty)?
+        }
+    }
+    let to = e.tree(part)?
+    e.states[cut.source].is_old = true
+    e.states[cut.target].is_old = true
+    let items = e.import_nodes(from, to, going)?
+    let root = e.file.package.trees[to].root()
+    let new_authors = e.file.package.trees[to].ensure(root, "authors", TEXT_PARTS)
+    let new_list = e.file.package.trees[to].ensure(root, "commentList", TEXT_PARTS)
+    let places: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let count: u64 = 0
+    for name in author_names(e.file.package.trees[to]) {
+        if !places.contains(name) { places.insert(name.clone(), count) }
+        count += 1
+    }
+    for item in items {
+        let author = authors.get_cloned(e.file.package.trees[to].whole(item, "authorId") ?? std.u64.MAX) ?? ""
+        let index = places.get_cloned(author) ?? count
+        if index == count {
+            let node = e.file.package.trees[to].element_like(new_authors, "author")
+            e.file.package.trees[to].set_text(node, author)
+            e.file.package.trees[to].append(new_authors, node)
+            places.insert(author, count)
+            count += 1
+        }
+        e.file.package.trees[to].set_attr(item, "authorId", "$index")
+        // Numbers of boxes from older files, which the new sheet counts by itself.
+        if e.file.package.trees[to].has_attr(item, "shapeId") { e.file.package.trees[to].set_attr(item, "shapeId", "0") }
+        let _ = cut.move_refs(mut e.file.package.trees[to], item)
+        e.file.package.trees[to].append(new_list, item)
+    }
+}
+
+fn Editor.move_talks(mut e: Editor, cut: Cut) fails { Error } {
+    let .Some(source) = e.notes_part(cut.source, .Talks)? else { return }
+    let from = e.tree(source)?
+    let going = notes_in(e.file.package.trees[from], e.file.package.trees[from].root(), cut.from)
+    if going.is_empty() { return }
+    let part = match e.notes_part(cut.target, .Talks)? {
+        .Some(known) => known
+        .None => {
+            let empty = empty_root(e.file.package.trees[from])
+            e.add_notes_part(cut.target, .Talks, empty)?
+        }
+    }
+    let to = e.tree(part)?
+    e.states[cut.source].is_old = true
+    e.states[cut.target].is_old = true
+    let root = e.file.package.trees[to].root()
+    for item in e.import_nodes(from, to, going)? {
+        let _ = cut.move_refs(mut e.file.package.trees[to], item)
+        e.file.package.trees[to].append(root, item)
+    }
+}
+
+fn Editor.move_boxes(mut e: Editor, cut: Cut) fails { Error } {
+    let .Some(source) = e.notes_part(cut.source, .Boxes)? else { return }
+    let from = e.tree(source)?
+    let going = boxes_in(e.file.package.trees[from], cut.from)
+    if going.is_empty() { return }
+    let part = match e.notes_part(cut.target, .Boxes)? {
+        .Some(known) => known
+        .None => {
+            let empty = empty_root(e.file.package.trees[from])
+            let made = e.add_notes_part(cut.target, .Boxes, empty)?
+            let block = e.free_block()?
+            let to = e.tree(made)?
+            e.copy_box_start(from, to, block)?
+            made
+        }
+    }
+    let to = e.tree(part)?
+    e.states[cut.source].is_old = true
+    e.states[cut.target].is_old = true
+    e.copy_outlines(from, to)?
+    let links = e.relations(source)?
+    let next = free_shape(e.file.package.trees[to])
+    let root = e.file.package.trees[to].root()
+    for item in e.import_nodes(from, to, going)? {
+        e.file.package.trees[to].set_attr(item, "id", "_x0000_s$next")
+        next += 1
+        // Boxes can be filled with a picture.
+        for node in e.file.package.trees[to].descendants(item) {
+            let .Some(old) = e.file.package.trees[to].rel_id(node, "relid") else { continue }
+            for link in links {
+                if link.id != old || link.is_external { continue }
+                let id = e.file.package.relate(part, link.kind, .Part(link.path.clone())) catch {
+                    office_files.Error { message } => fail error(message)
+                }
+                for attr in e.file.package.trees[to].attrs(node) {
+                    if attr.name.contains(":") && attr.local() == "relid" { e.file.package.trees[to].set_attr(node, attr.name, id) }
+                }
+                break
+            }
+        }
+        if cell_of_box(e.file.package.trees[to], item) is .Some(at) {
+            let new = cut.moved(sheet_model.Area.cell(at.0, at.1))
+            move_box(mut e.file.package.trees[to], item, new.top, new.left)
+        }
+        e.file.package.trees[to].append(root, item)
+    }
+}
+
+/// Gives a new part for boxes everything of another one that isn't a box, with a block of numbers of its own.
+fn Editor.copy_box_start(mut e: Editor, from: u64, to: u64, block: u64) fails { Error } {
+    let shapes: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.file.package.trees[from]
+    for shape in x.elements(x.root()) { if cell_of_box(x, shape).is_none() { shapes.push(shape) } }
+    let root = e.file.package.trees[to].root()
+    for item in e.copy_nodes(from, to, shapes)? { e.file.package.trees[to].append(root, item) }
+    if e.file.package.trees[to].path(root, ["shapelayout", "idmap"]) is .Some(map) { e.file.package.trees[to].set_attr(map, "data", "$block") }
+}
+
+/// Copies the outlines that boxes are drawn with, if they aren't there.
+fn Editor.copy_outlines(mut e: Editor, from: u64, to: u64) fails { Error } {
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    let new: view office_files.Xml = e.file.package.trees[to]
+    for item in new.all(new.root(), "shapetype") { let _ = known.insert(new.attr(item, "id") ?? "") }
+    let missing: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = e.file.package.trees[from]
+    for item in x.all(x.root(), "shapetype") { if !known.contains(x.attr(item, "id") ?? "") { missing.push(item) } }
+    let root = e.file.package.trees[to].root()
+    for item in e.copy_nodes(from, to, missing)? { e.file.package.trees[to].append(root, item) }
+}
+
+/// Copies elements from the tree of one part to that of another. They stand nowhere there yet.
+fn Editor.copy_nodes(mut e: Editor, from: u64, to: u64, items: [office_files.NodeId]) -> Vec<office_files.NodeId> fails { Error } {
+    let made: Vec<office_files.NodeId> = []
+    if items.len == 0 { return made }
+    let spare = office_files.Xml.parse("<a/>", .Sheet) catch { office_files.Error { message } => fail error(message) }
+    let source = std.mem.replace(mut e.file.package.trees[from], spare)
+    for i in 0..items.len {
+        let copy: Result<office_files.NodeId, office_files.Error> = try e.file.package.trees[to].import(source, items[i])
+        if copy is .Err(why) {
+            e.file.package.trees[from] = source
+            fail of_package(why)
+        }
+        if copy is .Ok(node) { made.push(node) }
+    }
+    e.file.package.trees[from] = source
+    made
+}

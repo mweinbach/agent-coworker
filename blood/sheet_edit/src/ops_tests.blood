@@ -1,0 +1,58 @@
+/// How operations are read.
+namespace sheet_edit
+
+fn read_op(text: str) -> EditOp fails { Error } {
+    let v = std.json.Value.parse("[$text]") catch { _ => fail error("not JSON") }
+    parse_ops(v)?[0].clone()
+}
+
+fn read_failure(text: str) -> str {
+    let _ = read_op(text) catch { Error { message } => return message }
+    "nothing is wrong"
+}
+
+fn refuses(text: str, wanted: str) {
+    let message = read_failure(text)
+    if !message.contains(wanted) { assert message == wanted }
+}
+
+test "all examples are read" {
+    for own in USAGE {
+        let op = read_op(own.example)?
+        assert op.name == own.name
+    }
+}
+
+test "what is wrong is said in the words that models know" {
+    refuses("5", "Operation 1 (?): An operation has to be an object with an \"op\". Nothing was changed.")
+    refuses("{\"range\":\"A1\"}", "\"op\" is missing. It names the operation, such as \"set\".")
+    refuses("{\"op\":\"jump\"}", "There is no operation \"jump\". Use one of: set, clear, copy,")
+    refuses("{\"op\":\"clear\"}", "Operation 1 (clear): missing field `range`. It is written like this: {\"op\":\"clear\"")
+    refuses("{\"op\":\"clear\",\"range\":\"A1\",\"wat\":1}", "unknown field `wat`, expected one of `range`, `sheet`, `what`.")
+    refuses("{\"op\":\"clear\",\"range\":5}", "invalid type: integer `5`, expected a string.")
+    refuses("{\"op\":\"clear\",\"range\":\"A1\",\"what\":\"x\"}", "unknown variant `x`, expected one of `all`, `contents`, `values`, `formats`, `validation`.")
+    refuses("{\"op\":\"format\",\"range\":\"A1\"}", "Say what to change, such as \"bold\": true. Nothing was changed.")
+    refuses("{\"op\":\"format\",\"range\":\"A1\",\"rotation\":70000}", "invalid value: integer `70000`, expected i16.")
+    refuses("{\"op\":\"insert_rows\",\"at\":-1}", "invalid value: integer `-1`, expected u32.")
+    refuses("{\"op\":\"insert_rows\",\"at\":1.5}", "invalid type: floating point `1.5`, expected u32.")
+    refuses("{\"op\":\"delete_sheet\",\"sheet\":\"a\",\"b\":1}", "unknown field `b`, expected `sheet`.")
+    refuses("{\"op\":\"insert_columns\",\"at\":true}", "data did not match any variant of untagged enum Column.")
+    refuses("{\"op\":\"conditional_format\",\"range\":\"A1\",\"rule\":{\"type\":\"errors\",\"x\":1}}", "unknown field `x`, there are no fields.")
+}
+
+test "null is not the same as nothing where it matters" {
+    let .Set(gone) = read_op("{\"op\":\"set\",\"range\":\"A1\"}")?.action else { fail error("another one") }
+    assert gone.value.is_none()
+    let .Set(null) = read_op("{\"op\":\"set\",\"range\":\"A1\",\"value\":null}")?.action else { fail error("another one") }
+    assert null.value.is_some()
+    let .Note(note) = read_op("{\"op\":\"note\",\"range\":\"A1\",\"text\":null}")?.action else { fail error("another one") }
+    assert note.text.is_some()
+}
+
+test "rows after an operation" {
+    assert read_op("{\"op\":\"insert_rows\",\"at\":3,\"count\":2}")?.rows_after(5) == 7
+    assert read_op("{\"op\":\"insert_rows\",\"at\":9}")?.rows_after(5) == 5
+    assert read_op("{\"op\":\"delete_rows\",\"at\":4,\"count\":9}")?.rows_after(5) == 3
+    assert read_op("{\"op\":\"delete_rows\",\"at\":0,\"count\":4294967295}")?.rows_after(5) == 0
+    assert read_op("{\"op\":\"clear\",\"range\":\"A1\"}")?.rows_after(5) == 5
+}

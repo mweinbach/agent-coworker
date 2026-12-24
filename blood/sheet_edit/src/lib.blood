@@ -55,8 +55,8 @@
 ///   leaves the old value.
 /// - The box of a new slicer is placed with the fonts of the app. A pivot table on another workbook reads .xls, .xlsb and .ods
 ///   only when the caller gives it with [[Editor.give_book]].
-/// - A name can't be that of a table, nor a cell in the other notation, such as R1C1. Texts in formulas, headers and footers have
-///   at most 255 characters, and characters outside of the first plane count twice, also in cells. Excel repairs such files.
+/// - A name can't be that of a table, nor a cell in the other notation, such as R1C1. Texts in formulas, number formats, headers and
+///   footers have at most 255 characters, and characters outside of the first plane count twice, also in cells. Excel repairs such files.
 /// - When frozen rows or columns change, the first cell behind them does too. Rust leaves it, so that rows show twice.
 /// - Page breaks that go away are not counted any more.
 /// - A table that grows into the filter of its sheet takes it away, as a new one does, and the rows that it hid are shown.

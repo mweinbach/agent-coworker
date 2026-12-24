@@ -4,6 +4,12 @@ namespace sheet_model
 /// The longest text a cell can hold.
 pub const MAX_CELL_CHARS: u64 = 32_767
 
+/// The most characters of a number format that Excel takes.
+pub const MAX_FORMAT_CHARS: u64 = 255
+
+/// Whether a number format is longer than Excel allows.
+pub fn is_format_too_long(code: str) -> bool { code.len() > MAX_FORMAT_CHARS && std.text.char_count(code) > MAX_FORMAT_CHARS }
+
 @derive(Eq, Show)
 pub enum Input {
     Empty

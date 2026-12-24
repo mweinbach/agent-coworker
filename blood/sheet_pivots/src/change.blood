@@ -278,7 +278,10 @@ fn make_value(
     own.name = name
     own.function = function
     change_show_as(mut pivot, cache, mut own, full)?
-    if full.number_format is .Some(format) { own.format = format.clone() }
+    if full.number_format is .Some(format) {
+        if sheet_model.is_format_too_long(format ?? "") { fail error("A number format has at most ${sheet_model.MAX_FORMAT_CHARS} characters.") }
+        own.format = format.clone()
+    }
     own
 }
 

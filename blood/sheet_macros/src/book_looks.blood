@@ -4,12 +4,15 @@ namespace sheet_macros
 /// Styles that are compared when a new one is made. Another copy of one does no harm in a draft.
 const MAX_COMPARED: u64 = 2_000
 
+fn format_too_long() -> vba.Fault { vba.Fault.application("A number format has at most ${sheet_model.MAX_FORMAT_CHARS} characters.") }
+
 /// Changes the looks of an area, with the keys of the "format" operation.
 fn Book.look(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, move look: std.json.Value) fails { vba.Fault } {
     let index = b.index(id)?
     b.guard_part(id, "format_cells")?
     b.guard_lock(index, area, look)?
     if field_text(look, "number_format") is .Some(format) {
+        if sheet_model.is_format_too_long(format) { fail format_too_long() }
         let at = b.formats.place(format)
         // A formula in a cell for text is text, so formulas from before have to go first.
         if b.formats.at(at).is_text() { b.flush() }

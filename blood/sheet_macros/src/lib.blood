@@ -69,7 +69,7 @@
 /// - `PivotTable.AddFields` takes a field out of the list where it was. In Rust this fails.
 /// - The place of the data for a pivot table can start with the name of the file in brackets.
 /// - A change of the values of a pivot table that fails changes nothing. In Rust a part of it can stay.
-/// - Number formats of values have at most 255 characters, like in Excel, and a macro can give at most 10,000 of them a name.
+/// - Number formats have at most 255 characters, like in Excel, and a macro can give at most 10,000 values another name.
 /// - What a message names, such as an address that is no range, is cut like the text of a message box.
 ///
 /// And with the other things of a sheet:

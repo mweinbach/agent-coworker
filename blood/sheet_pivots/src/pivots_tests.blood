@@ -136,6 +136,13 @@ test "a file keeps what was asked for when it is read again" {
     assert s.pivot() == first
     assert first.data.len() == 2
     assert s.rows() == rows
+    let long = "{\"values\": [{\"field\": \"Units\", \"number_format\": \"${std.text.repeat("0", 256)}\"}]}"
+    let why = try { s.change(long)?
+        "" } catch {
+        Error { message } => message
+        e => fail e
+    }
+    assert why == "A number format has at most 255 characters." && s.pivot() == first
     s.shows([
         "Day|(All)", "", "Region|Product|Sum of Sales|Mean", "South|Desk|200|2.00", "|Lamp|40|4.00", "South Total||240|3.00"
         "North|Desk|150|3.00", "|Lamp|30|3.00", "North Total||180|3.00", "Grand Total||420|3.00"

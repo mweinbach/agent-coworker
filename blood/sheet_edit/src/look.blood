@@ -60,6 +60,9 @@ fn read_look(look: Look) -> sheet_parts.StylePatch fails { Error } {
     if look.font is .Some(font) { if !sheet_model.trim(font).is_empty() { patch.font = .Some(font.clone()) } }
     patch.color = color_change(look.color)?
     patch.fill = color_change(look.fill)?
+    if look.number_format is .Some(code) {
+        if sheet_model.is_format_too_long(code) { fail error("A number format has at most ${sheet_model.MAX_FORMAT_CHARS} characters.") }
+    }
     if look.number_format is .Some(code) { patch.number_format = .Some(if code.is_empty() { "General" } else { code.clone() }) }
     if look.indent is .Some(steps) { patch.indent = .Some(std.num.min(steps, 250).to_u8()) }
     if look.rotation is .Some(turn) { patch.rotation = .Some(turn.to_i16()) }

@@ -58,6 +58,8 @@ test "things of all cells get an answer" {
             ("Cells.AutoOutline", "No outline can be made, since no formulas add up rows or columns next to them.")
             ("ActiveSheet.PageSetup.PrintArea = Cells.Address: ActiveSheet.ResetAllPageBreaks", "fine with 2")
             ("For i = 1 To 14: s = s & \"&P\" & s: Next: ActiveSheet.PageSetup.CenterHeader = s", "A header or footer has at most 255 characters.")
+            ("Range(\"A1\").NumberFormat = String(256, \"0\")", "A number format has at most 255 characters.")
+            ("Range(\"A1\").NumberFormat = String(255, \"0\")", "fine with 1")
             ("ActiveSheet.HPageBreaks.Add Cells: ActiveSheet.VPageBreaks.Add Cells", "A page break needs a cell with something before it.")
             ("ActiveSheet.Protection.AllowEditRanges.Add \"a\", Cells: ActiveSheet.Protect: Cells(5, 5).Value = 1", "fine with 3")
             ("Range(\"A1\").AddComment String(100000, \"x\")", "A note has at most 32767 characters.")

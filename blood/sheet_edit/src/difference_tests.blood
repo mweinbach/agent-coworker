@@ -185,6 +185,7 @@ test "texts that are too long for Excel are refused" {
         "{\"op\":\"set\",\"range\":\"A1\",\"value\":\"=LEN(\\\"$long\\\")\"}", "{\"op\":\"define_name\",\"name\":\"Own\",\"refers_to\":\"=\\\"$long\\\"\"}"
         "{\"op\":\"conditional_format\",\"range\":\"A1:A9\",\"rule\":{\"type\":\"text\",\"text\":\"$long\"},\"format\":{\"bold\":true}}"
         "{\"op\":\"conditional_format\",\"range\":\"A1:A9\",\"rule\":{\"type\":\"cell\",\"operator\":\"=\",\"value\":\"$long\"},\"format\":{\"bold\":true}}"
+        "{\"op\":\"format\",\"range\":\"A1\",\"number_format\":\"$long\"}"
         "{\"op\":\"page_setup\",\"sheet\":\"S\",\"header\":\"$long\"}", "{\"op\":\"page_setup\",\"sheet\":\"S\",\"footer\":\"&L$long\"}"
     ] {
         let why = e.failure(op)

@@ -1,9 +1,6 @@
 /// The fields of a pivot table, its values, and the items of a field.
 namespace sheet_macros
 
-/// The longest number format, as in Excel.
-const MAX_FORMAT: u64 = 255
-
 /// The functions with their numbers in Excel, in the order that PivotField.Subtotals has them after the automatic one.
 const FUNCTION_NUMBERS: [(i32, sheet_model.PivotFunction); 11] = [
     (-4157, .Sum)
@@ -672,9 +669,7 @@ fn pivot_value_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, par
         }
         "calculation" => full.show_as = .Some(meant_calculation(number)?.op_name())
         "numberformat" => {
-            let length: u64 = 0
-            for _ in text.chars() { length += 1 }
-            if length > MAX_FORMAT { fail vba.Fault.application("A number format has at most $MAX_FORMAT characters.") }
+            if sheet_model.is_format_too_long(text) { fail format_too_long() }
             full.number_format = .Some(if is_same_text(text, "general") { .None } else { .Some(text) })
         }
         "basefield" => {

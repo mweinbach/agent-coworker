@@ -1,0 +1,235 @@
+/// Slicers and timelines: where their buttons are, and how they look.
+///
+/// An editor puts its own buttons at the same places in the same colors, so that a page and the screen show the same.
+namespace sheet_layout
+
+/// Space between the edge of the box and what is in it, in points.
+pub const SLICER_PAD: f64 = 6.0
+/// Space between two buttons.
+pub const SLICER_GAP: f64 = 2.5
+pub const SLICER_HEADER: f64 = 24.0
+/// The line of a timeline with the chosen days and the size of its steps.
+pub const SLICER_SUMMARY: f64 = 18.0
+/// The lines with the names above the tiles of a timeline.
+pub const SLICER_LABEL: f64 = 13.0
+pub const TILE_WIDTH: f64 = 38.0
+pub const TILE_HEIGHT: f64 = 16.0
+pub const SLICER_TEXT: f64 = 10.5
+pub const SLICER_SMALL_TEXT: f64 = 8.0
+/// Accent colors in a theme.
+const FIRST_ACCENT: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub struct ButtonColors { pub fill: drawing.Color, pub text: drawing.Color }
+
+/// The colors of one style.
+@derive(Copy, Eq, Show)
+pub struct SlicerColors {
+    pub ground: drawing.Color
+    pub frame: drawing.Color
+    pub text: drawing.Color
+    /// The line below the caption, and the sign that something is chosen.
+    pub accent: drawing.Color
+    pub chosen: ButtonColors
+    pub other: ButtonColors
+    pub edge: drawing.Color
+    /// The text of a button without data.
+    pub faint: drawing.Color
+}
+
+/// The number at the end of the name of a style.
+fn style_number(name: str, start: str) -> Option<u64> {
+    if !name.starts_with(start) || name.len() != start.len() + 1 { return .None }
+    let digit = name.byte(start.len())
+    if digit >= '1' && digit <= '6' { .Some((digit - '0').to_u64()) } else { .None }
+}
+
+pub fn slicer_colors(style: Option<str>, theme: sheet_model.Theme) -> SlicerColors {
+    let name = style ?? ""
+    while name.starts_with("Time") { name = "${name[4..name.len()]}" }
+    let dark = style_number(name, "SlicerStyleDark")
+    let number = style_number(name, "SlicerStyleLight") ?? dark ?? 1
+    let accent = if name.starts_with("SlicerStyleOther") { sheet_parts.tint(theme.colors[1], 0.5) } else { theme.colors[FIRST_ACCENT - 1 + number] }
+    let (ground, text) = (theme.colors[0], theme.colors[1])
+    let chosen = ButtonColors { fill: sheet_parts.tint(accent, 0.6), text }
+    let other = ButtonColors { fill: ground, text }
+    if dark.is_some() {
+        chosen = ButtonColors { fill: accent, text: ground }
+        other = ButtonColors { fill: sheet_parts.tint(accent, 0.8), text }
+    }
+    SlicerColors { ground, frame: sheet_parts.tint(accent, 0.4), text, accent, chosen, other, edge: sheet_parts.tint(text, 0.8), faint: sheet_parts.tint(text, 0.5) }
+}
+
+/// The places in a box, in points from its corner.
+@derive(Eq, Show)
+pub struct SlicerPlaces {
+    /// The line with the caption, when it has one.
+    pub header: Option<drawing.Rect> = .None
+    /// The sign that clears the filter.
+    pub clear: Option<drawing.Rect> = .None
+    /// What is left for the buttons or tiles.
+    pub body: drawing.Rect
+}
+
+pub fn slicer_places(slicer: sheet_model.Slicer, size: sheet_model.Size) -> SlicerPlaces {
+    let (width, height) = (size.width, size.height)
+    let (header, clear): (Option<drawing.Rect>, Option<drawing.Rect>) = (.None, .None)
+    let top = SLICER_PAD
+    if slicer.shows_caption {
+        let h = std.f64.min(SLICER_HEADER, height)
+        header = .Some(drawing.Rect.new(0.0, 0.0, width, h))
+        clear = .Some(drawing.Rect.new(std.f64.max(width - SLICER_PAD - 14.0, 0.0), h / 2.0 - 7.0, 14.0, 14.0))
+        top += h
+    }
+    if slicer.is_timeline() { top += SLICER_SUMMARY }
+    let body = drawing.Rect.new(SLICER_PAD, top, std.f64.max(width - 2.0 * SLICER_PAD, 1.0), std.f64.max(height - top - SLICER_PAD, 1.0))
+    SlicerPlaces { header, clear, body }
+}
+
+/// The width of a button when `columns` of them stand next to each other.
+pub fn button_width(columns: u32, width: f64) -> f64 {
+    let count = std.num.max(columns, 1).to_f64()
+    std.f64.max((width - SLICER_GAP * (count - 1.0)) / count, 1.0)
+}
+
+/// The tile at the left edge. The tiles do not start later than needed to fill the box.
+pub fn first_tile(timeline: sheet_model.Timeline, tiles: [sheet_model.TimelineTile], width: f64) -> u64 {
+    let fitting = within(std.f64.floor(width / TILE_WIDTH), 1.0, 1e9, 1.0).to_u64()
+    let wanted: u64 = 0
+    for i in 0..tiles.len {
+        if tiles[i].days.last >= timeline.scroll {
+            wanted = i
+            break
+        }
+    }
+    std.num.min(wanted, tiles.len.saturating_sub(fitting))
+}
+
+struct SlicerPainter { colors: SlicerColors, family: str, ops: Vec<drawing.Op> = [] }
+
+fn SlicerPainter.style(p: SlicerPainter, size: f64, color: drawing.Color) -> drawing_text.TextStyle { drawing_text.TextStyle { family: p.family.clone(), size, color } }
+
+/// One line of text in the middle of the height of `rect`, cut at its edges.
+fn SlicerPainter.text(
+    mut p: SlicerPainter
+    mut fonts: drawing_text.TextFonts
+    text: str
+    rect: drawing.Rect
+    move style: drawing_text.TextStyle
+) needs { drawing_fonts.FontFiles } {
+    if text.trim().is_empty() || !(rect.w > 0.0 && rect.h > 0.0) { return }
+    // Nothing past the edge is seen, however long the text is.
+    let run = drawing_text.TextRun { text: "${text_start(text, LONG_TEXT)}".replace("\n", ""), style }
+    let layout = drawing_text.layout_paragraph(mut fonts, [run], plain_options())
+    let ops: Vec<drawing.Op> = []
+    layout.draw(drawing.Point.at(rect.x, rect.y + (rect.h - layout.height) / 2.0), mut ops)
+    if !ops.is_empty() { p.ops.push(clipped(rect, ops)) }
+}
+
+fn SlicerPainter.area(mut p: SlicerPainter, rect: drawing.Rect, fill: drawing.Color, edge: Option<drawing.Color>) {
+    let .Some(path) = rect.to_path() else { return }
+    let op = drawing.PathOp { path, fill: .Some(.Solid(fill)) }
+    if edge is .Some(color) { op.stroke = .Some(solid(color, 0.75)) }
+    p.ops.push(.Path(op))
+}
+
+fn SlicerPainter.header(mut p: SlicerPainter, mut fonts: drawing_text.TextFonts, slicer: sheet_model.Slicer, places: SlicerPlaces) needs { drawing_fonts.FontFiles } {
+    let .Some(header) = places.header else { return }
+    let .Some(clear) = places.clear else { return }
+    let room = drawing.Rect.new(header.x + SLICER_PAD, header.y, std.f64.max(clear.x - header.x - SLICER_PAD - 4.0, 0.0), header.h)
+    let style = p.style(SLICER_TEXT, p.colors.text)
+    style.emphasis = drawing_fonts.Emphasis { bold: true }
+    p.text(mut fonts, slicer.caption, room, style)
+    let y = header.y + header.h
+    add_line(drawing.Point.at(header.x + SLICER_PAD, y), drawing.Point.at(header.x + header.w - SLICER_PAD, y), solid(p.colors.accent, 1.0), mut p.ops)
+    // A funnel, with a cross once there is something to clear.
+    let is_on = slicer.is_filtering()
+    let funnel: [(f64, f64); 6] = [(1.0, 2.0), (11.0, 2.0), (7.2, 6.8), (7.2, 11.5), (4.8, 10.0), (4.8, 6.8)]
+    let path = drawing.Path {}
+    for i in 0..funnel.len() {
+        let (dx, dy) = funnel[i]
+        if i == 0 { path.move_to(clear.x + dx, clear.y + dy) } else { path.line_to(clear.x + dx, clear.y + dy) }
+    }
+    path.close()
+    add_filled(path, if is_on { p.colors.accent } else { p.colors.edge }, mut p.ops)
+    if is_on {
+        let stroke = solid(p.colors.text, 1.0)
+        add_line(drawing.Point.at(clear.x + 9.0, clear.y + 8.5), drawing.Point.at(clear.x + 13.0, clear.y + 12.5), stroke, mut p.ops)
+        add_line(drawing.Point.at(clear.x + 13.0, clear.y + 8.5), drawing.Point.at(clear.x + 9.0, clear.y + 12.5), stroke, mut p.ops)
+    }
+}
+
+fn SlicerPainter.buttons(mut p: SlicerPainter, mut fonts: drawing_text.TextFonts, own: sheet_model.SlicerButtons, body: drawing.Rect) needs { drawing_fonts.FontFiles } {
+    let columns = std.num.max(own.columns, 1).to_u64()
+    let width = button_width(own.columns, body.w)
+    let height = within(own.row_height, 1.0, MAX_CELL_SIZE, sheet_model.SLICER_ROW_HEIGHT)
+    for at in 0..own.items.len() {
+        let item = own.items[at]
+        let (row, col) = (at / columns, at % columns)
+        let rect = drawing.Rect.new(body.x + col.to_f64() * (width + SLICER_GAP), body.y + row.to_f64() * (height + SLICER_GAP), width, height)
+        if rect.y >= body.y + body.h { break }
+        if rect.x >= body.x + body.w { continue }
+        let colors = if item.chosen { p.colors.chosen } else { p.colors.other }
+        // Without data a chosen button is paler as well.
+        if item.empty {
+            if item.chosen { colors.fill = sheet_parts.tint(colors.fill, 0.6) }
+            colors.text = p.colors.faint
+        }
+        p.area(rect, colors.fill, .Some(p.colors.edge))
+        p.text(mut fonts, item.text, drawing.Rect.new(rect.x + 5.0, rect.y, rect.w - 7.0, rect.h), p.style(SLICER_TEXT, colors.text))
+    }
+}
+
+fn SlicerPainter.timeline(mut p: SlicerPainter, mut fonts: drawing_text.TextFonts, own: sheet_model.Timeline, body: drawing.Rect) needs { drawing_fonts.FontFiles } {
+    let top = body.y - SLICER_SUMMARY
+    let level = std.text.ascii_upper_str(own.level.name())
+    let small = p.style(SLICER_SMALL_TEXT, p.colors.text)
+    let width = drawing_text.measure(mut fonts, level, small) + 2.0
+    p.text(mut fonts, own.words(), drawing.Rect.new(body.x, top, std.f64.max(body.w - width - 6.0, 0.0), SLICER_SUMMARY), p.style(SLICER_TEXT, p.colors.text))
+    p.text(mut fonts, level, drawing.Rect.new(body.x + body.w - width, top, width, SLICER_SUMMARY), small.clone())
+    let tiles = own.tiles()
+    let start = first_tile(own, tiles, body.w)
+    for at in start..tiles.len() {
+        let x = body.x + (at - start).to_f64() * TILE_WIDTH
+        if x >= body.x + body.w { break }
+        let tile = tiles[at]
+        let above = tile.above.clone()
+        if above.is_none() && at == start {
+            // The first tile in view says which year it is in.
+            for back in 0..at {
+                if tiles[at - 1 - back].above is .Some(text) {
+                    above = .Some(text.clone())
+                    break
+                }
+            }
+        }
+        if above is .Some(text) { p.text(mut fonts, text, drawing.Rect.new(x, body.y, body.x + body.w - x, SLICER_LABEL), small.clone()) }
+        p.text(mut fonts, tile.text, drawing.Rect.new(x, body.y + SLICER_LABEL, TILE_WIDTH - 1.0, SLICER_LABEL), small.clone())
+        p.area(drawing.Rect.new(x, body.y + 2.0 * SLICER_LABEL, TILE_WIDTH - 1.0, TILE_HEIGHT), if own.is_chosen(tile) { p.colors.accent } else { p.colors.edge }, .None)
+    }
+}
+
+/// Draws a slicer or timeline with its frame at `rect`.
+pub fn draw_slicer(
+    slicer: sheet_model.Slicer
+    theme: sheet_model.Theme
+    mut fonts: drawing_text.TextFonts
+    rect: drawing.Rect
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let p = SlicerPainter { colors: slicer_colors(slicer.style, theme), family: theme.minor_font.clone() }
+    p.area(drawing.Rect.new(0.0, 0.0, rect.w, rect.h), p.colors.ground, .Some(p.colors.frame))
+    let places = slicer_places(slicer, sheet_model.Size { width: rect.w, height: rect.h })
+    p.header(mut fonts, slicer, places)
+    let inside = std.mem.take(mut p.ops)
+    let body = places.body
+    let above: f64 = if slicer.is_timeline() { SLICER_SUMMARY } else { 0.0 }
+    match slicer.face {
+        .Buttons(own) => p.buttons(mut fonts, own, body)
+        .Timeline(own) => p.timeline(mut fonts, own, body)
+    }
+    // The edge of a button may lie on that of the room for them.
+    inside.push(clipped(drawing.Rect.new(body.x - 1.0, body.y - 1.0 - above, body.w + 2.0, body.h + 2.0 + above), std.mem.take(mut p.ops)))
+    let clip = clip_of(drawing.Rect.new(-0.5, -0.5, rect.w + 1.0, rect.h + 1.0))
+    out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(rect.x, rect.y), clip, ops: inside }))
+}

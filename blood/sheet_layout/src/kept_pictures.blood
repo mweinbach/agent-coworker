@@ -1,0 +1,74 @@
+/// The pictures of a workbook, decoded once.
+namespace sheet_layout
+
+/// All pictures of a drawing together. More aren't drawn.
+const MAX_PICTURE_PIXELS: u64 = 150_000_000
+
+/// Where the pictures of a workbook come from: the parts of its file.
+pub trait PictureFiles {
+    /// The bytes of a part. Nothing when it isn't there.
+    fn read(files: Self, part: str) -> Option<Vec<u8>>
+    /// A number that is another one after every change of the part. It is asked for in every drawing, so it has to be cheap.
+    fn version(files: Self, part: str) -> u64
+}
+
+/// For workbooks without pictures.
+@derive(Copy)
+pub struct NoPictures {}
+
+impl PictureFiles for NoPictures {
+    fn read(_files: NoPictures, _part: str) -> Option<Vec<u8>> { .None }
+    fn version(_files: NoPictures, _part: str) -> u64 { 0 }
+}
+
+@derive(Copy)
+struct KnownPicture { version: u64, id: Option<drawing.PictureId> }
+
+struct KeptPictures {
+    all: drawing.Pictures = drawing.Pictures.new()
+    known: std.BTreeMap<str, KnownPicture> = std.BTreeMap.new<str, KnownPicture>()
+    pixels: u64 = 0
+    /// How many of them belong to older versions of a part.
+    old_pixels: u64 = 0
+}
+
+fn pixels_of(pictures: drawing.Pictures, id: Option<drawing.PictureId>) -> u64 {
+    let .Some(own) = id else { return 0 }
+    let .Some(stored) = pictures.get_view(own) else { return 0 }
+    stored.picture.width * stored.picture.height
+}
+
+/// Forgets everything once too much of it is old. Do this only between drawings. Gives whether it did.
+fn KeptPictures.make_room(mut k: KeptPictures) -> bool {
+    if k.old_pixels == 0 || k.pixels < MAX_PICTURE_PIXELS / 2 { return false }
+    k.all = drawing.Pictures.new()
+    k.known = std.BTreeMap.new<str, KnownPicture>()
+    k.pixels = 0
+    k.old_pixels = 0
+    true
+}
+
+fn KeptPictures.find<S: PictureFiles>(
+    mut k: KeptPictures
+    mut fonts: drawing_text.TextFonts
+    files: S
+    part: str
+) -> Option<drawing.PictureId> needs { drawing_fonts.FontFiles } {
+    let version = files.version(part)
+    if k.known.get_view(part) is .Some(known) {
+        if known.version == version { return known.id }
+        k.old_pixels += pixels_of(k.all, known.id)
+    }
+    let id: Option<drawing.PictureId> = .None
+    if k.pixels < MAX_PICTURE_PIXELS {
+        if files.read(part) is .Some(bytes) {
+            let found = try drawing_pictures.stored(bytes, mut fonts)
+            if found is .Ok(stored) {
+                k.pixels += stored.picture.width * stored.picture.height
+                id = .Some(k.all.add(stored))
+            }
+        }
+    }
+    k.known.insert(part.clone(), KnownPicture { version, id })
+    id
+}

@@ -1,4 +1,26 @@
 namespace windows_check
 
+fn draw_sheets(book: sheet_model.Workbook) -> u64 needs { drawing_fonts.FontFiles } fails { sheet_layout.Error } {
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let formats = sheet_model.FormatCache.new()
+    let files = sheet_layout.NoPictures {}
+    let moment = sheet_formulas.Moment {}
+    let area = sheet_model.Area.cell(0, 0)
+    let canvas = sheet_layout.SheetCanvas.new(0)
+    canvas.update(book, mut fonts, moment)?
+    let made = canvas.draw(book, mut fonts, files, moment, sheet_layout.Piece { width: 10.0, height: 10.0 })?
+    let _ = canvas.draw_drawing(book, mut fonts, files, moment, 0, sheet_layout.PictureSize {})?
+    let _ = canvas.html(book, area)
+    let _ = canvas.look(book, 0, 0)
+    let _ = canvas.notes()
+    let _ = sheet_layout.drawing_rect(canvas.metrics(), sheet_model.Anchor {})
+    let _ = sheet_layout.draw_pages(book, mut fonts, files, "a.xlsx", drawing.PageSelection.all(), moment)
+    let _ = sheet_layout.draw_range(book, mut fonts, files, .None, .Some(area), drawing.PageSelection.all(), moment)?
+    let chart = sheet_layout.resolve_chart(sheet_model.Chart {}, book, mut formats)
+    let ops: Vec<drawing.Op> = []
+    sheet_layout.draw_chart(chart, book.theme, mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 10.0, 10.0), mut ops)
+    made.width + ops.len()
+}
+
 /// The biggest entry points of `sheet_layout`, so that they are compiled.
-fn check_sheet_layout() {}
+fn check_sheet_layout() { provide { drawing_fonts.FontFiles.Nothing } { let _ = draw_sheets(sheet_model.Workbook.new(.Xlsx)) catch { sheet_layout.Error { .. } => 0 } } }

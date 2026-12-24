@@ -1,0 +1,83 @@
+/// The icons that conditional formats put into cells, and which one a value gets.
+namespace sheet_layout
+
+/// A bar inside a cell. The ends are parts of the cell's width.
+@derive(Copy, Eq, Show)
+pub struct Bar { pub start: f64, pub end: f64, pub color: drawing.Color }
+
+@derive(Copy, Eq, Show)
+pub enum IconShape {
+    /// Degrees up from pointing right.
+    Arrow(f64)
+    Circle
+    Flag
+    Triangle
+    Diamond
+    Check
+    Exclamation
+    Cross
+    /// How much of it is filled, from 0 to 1.
+    Star(f64)
+    Pie(f64)
+    /// Filled bars out of a number of them.
+    Bars { filled: u64, count: u64 }
+    /// How many of four boxes are filled.
+    Boxes(u64)
+    Dash
+}
+
+@derive(Copy, Eq, Show)
+pub struct Icon { pub shape: IconShape, pub color: drawing.Color }
+
+const ICON_RED: drawing.Color = drawing.Color { r: 0xE0, g: 0x3C, b: 0x31, a: 255 }
+const ICON_YELLOW: drawing.Color = drawing.Color { r: 0xF2, g: 0xB2, b: 0x1B, a: 255 }
+const ICON_GREEN: drawing.Color = drawing.Color { r: 0x3F, g: 0x9C, b: 0x46, a: 255 }
+const ICON_GRAY: drawing.Color = drawing.Color { r: 0x80, g: 0x80, b: 0x80, a: 255 }
+const ICON_BLUE: drawing.Color = drawing.Color { r: 0x3B, g: 0x76, b: 0xC0, a: 255 }
+const ICON_BLACK: drawing.Color = drawing.Color { r: 0x26, g: 0x26, b: 0x26, a: 255 }
+const ICON_SILVER: drawing.Color = drawing.Color { r: 0xA6, g: 0xA6, b: 0xA6, a: 255 }
+const ICON_PINK: drawing.Color = drawing.Color { r: 0xF4, g: 0xB1, b: 0x9C, a: 255 }
+
+/// More icons than Excel has in a set.
+const MAX_ICONS: u64 = 32
+
+/// The icon at a place in a set, such as `3Arrows`, that has `count` of them.
+fn pick_icon(set: str, place: u64, count: u64) -> Icon {
+    let top = std.num.max(count, 2) - 1
+    let part = place.to_f64() / top.to_f64()
+    let color = if place == 0 { ICON_RED } else if place >= top { ICON_GREEN } else { ICON_YELLOW }
+    let start: u64 = 0
+    while start < set.len() && set.byte(start) >= '0' && set.byte(start) <= '9' { start += 1 }
+    let third = std.num.min(place, 2)
+    match set[start..set.len()] {
+        "Arrows" => Icon { shape: .Arrow(part * 180.0 - 90.0), color }
+        "ArrowsGray" => Icon { shape: .Arrow(part * 180.0 - 90.0), color: ICON_GRAY }
+        "Flags" => Icon { shape: .Flag, color }
+        "Signs" => {
+            let shapes: [IconShape; 3] = [.Diamond, .Triangle, .Circle]
+            Icon { shape: shapes[third], color }
+        }
+        "Symbols" | "Symbols2" => {
+            let shapes: [IconShape; 3] = [.Cross, .Exclamation, .Check]
+            Icon { shape: shapes[third], color }
+        }
+        "Stars" => Icon { shape: .Star(part), color: ICON_YELLOW }
+        "Triangles" => {
+            let shapes: [IconShape; 3] = [.Arrow(-90.0), .Dash, .Arrow(90.0)]
+            Icon { shape: shapes[third], color }
+        }
+        "Rating" => Icon { shape: .Bars { filled: place + 1, count }, color: ICON_BLUE }
+        "Quarters" => Icon { shape: .Pie(1.0 - part), color: ICON_GRAY }
+        "Boxes" => Icon { shape: .Boxes(place), color: ICON_BLUE }
+        "RedToBlack" => {
+            let colors: [drawing.Color; 4] = [ICON_BLACK, ICON_SILVER, ICON_PINK, ICON_RED]
+            Icon { shape: .Circle, color: colors[std.num.min(place, 3)] }
+        }
+        _ => {
+            let own = color
+            if count == 4 && place == 0 { own = ICON_BLACK }
+            if count == 4 && place == 1 { own = ICON_RED }
+            Icon { shape: .Circle, color: own }
+        }
+    }
+}

@@ -1,0 +1,117 @@
+/// Draws the bars and icons of conditional formats.
+namespace sheet_layout
+
+const ICON_EMPTY: drawing.Color = drawing.Color { r: 0xC8, g: 0xC8, b: 0xC8, a: 255 }
+const FLAG_POLE: drawing.Color = drawing.Color { r: 0x59, g: 0x59, b: 0x59, a: 255 }
+
+/// A rough estimate would do for a bar, but the ends have to touch the lines of the cell.
+fn draw_bar(bar: Bar, rect: drawing.Rect, mut out: Vec<drawing.Op>) {
+    let width = std.f64.max(rect.w - 2.0, 0.0)
+    let area = drawing.Rect.new(rect.x + 1.0 + bar.start * width, rect.y + 1.0, (bar.end - bar.start) * width, rect.h - 2.0)
+    add_rect(area, sheet_parts.tint(bar.color, 0.45), mut out)
+}
+
+/// The square that an icon is drawn in, with places from -1 to 1.
+@derive(Copy)
+struct IconFrame { x: f64, y: f64, half: f64 }
+
+fn IconFrame.at(f: IconFrame, p: drawing.Point) -> drawing.Point { drawing.Point.at(f.x + p.x * f.half, f.y + p.y * f.half) }
+
+fn IconFrame.polygon(f: IconFrame, points: [(f64, f64)], color: drawing.Color, mut out: Vec<drawing.Op>) {
+    let path = drawing.Path {}
+    for i in 0..points.len {
+        let p = f.at(drawing.Point.at(points[i].0, points[i].1))
+        if i == 0 { path.move_to(p.x, p.y) } else { path.line_to(p.x, p.y) }
+    }
+    path.close()
+    add_filled(path, color, mut out)
+}
+
+fn IconFrame.circle(f: IconFrame, color: drawing.Color, mut out: Vec<drawing.Op>) {
+    let path = drawing.Path {}
+    add_circle(mut path, f.x, f.y, f.half * 0.92)
+    add_filled(path, color, mut out)
+}
+
+/// White lines on the icon.
+fn IconFrame.mark(f: IconFrame, points: [(f64, f64)], mut out: Vec<drawing.Op>) {
+    for i in 1..points.len {
+        let (a, b) = (points[i - 1], points[i])
+        add_line(f.at(drawing.Point.at(a.0, a.1)), f.at(drawing.Point.at(b.0, b.1)), solid(drawing.WHITE, f.half * 0.3), mut out)
+    }
+}
+
+fn draw_icon(icon: Icon, r: drawing.Rect, mut out: Vec<drawing.Op>) {
+    let color = icon.color
+    let f = IconFrame { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, half: r.w / 2.0 }
+    match icon.shape {
+        .Arrow(degrees) => {
+            let (sin, cos) = std.f64.sin_cos(radians(degrees))
+            let points: [(f64, f64); 7] = [(0.95, 0.0), (0.1, 0.8), (0.1, 0.3), (-0.9, 0.3), (-0.9, -0.3), (0.1, -0.3), (0.1, -0.8)]
+            let turned: Vec<(f64, f64)> = []
+            for p in points { turned.push((p.0 * cos + p.1 * sin, p.1 * cos - p.0 * sin)) }
+            f.polygon(turned, color, mut out)
+        }
+        .Circle => f.circle(color, mut out)
+        .Flag => {
+            f.polygon([(-0.6, -0.9), (0.8, -0.45), (-0.6, 0.1)], color, mut out)
+            f.polygon([(-0.75, -0.95), (-0.55, -0.95), (-0.55, 0.95), (-0.75, 0.95)], FLAG_POLE, mut out)
+        }
+        .Triangle => f.polygon([(0.0, -0.9), (0.95, 0.8), (-0.95, 0.8)], color, mut out)
+        .Diamond => f.polygon([(0.0, -0.95), (0.95, 0.0), (0.0, 0.95), (-0.95, 0.0)], color, mut out)
+        .Check => {
+            f.circle(color, mut out)
+            f.mark([(-0.45, 0.0), (-0.1, 0.4), (0.5, -0.35)], mut out)
+        }
+        .Exclamation => {
+            f.circle(color, mut out)
+            f.mark([(0.0, -0.6), (0.0, 0.15)], mut out)
+            f.mark([(0.0, 0.32), (0.0, 0.6)], mut out)
+        }
+        .Cross => {
+            f.circle(color, mut out)
+            f.mark([(-0.4, -0.4), (0.4, 0.4)], mut out)
+            f.mark([(-0.4, 0.4), (0.4, -0.4)], mut out)
+        }
+        .Star(part) => {
+            let points: Vec<(f64, f64)> = []
+            for i in 0..10u64 {
+                let (sin, cos) = std.f64.sin_cos(i.to_f64() * std.f64.PI / 5.0)
+                let size = if i % 2 == 0 { 0.98 } else { 0.42 }
+                points.push((sin * size, 0.0 - cos * size))
+            }
+            f.polygon(points, ICON_EMPTY, mut out)
+            let star: Vec<drawing.Op> = []
+            f.polygon(points, color, mut star)
+            out.push(clipped(drawing.Rect.new(r.x, r.y, r.w * part, r.h), star))
+        }
+        .Pie(part) => {
+            f.circle(ICON_EMPTY, mut out)
+            let steps = within(std.f64.round(part * 24.0), 0.0, 24.0, 0.0).to_u64()
+            if steps == 0 { return }
+            let points: Vec<(f64, f64)> = [(0.0, 0.0)]
+            for i in 0..=steps {
+                let (sin, cos) = std.f64.sin_cos(i.to_f64() * std.f64.TAU / 24.0)
+                points.push((sin * 0.92, cos * -0.92))
+            }
+            f.polygon(points, color, mut out)
+        }
+        .Bars { filled, count } => {
+            let step = 2.0 / std.num.max(count, 1).to_f64()
+            for i in 0..std.num.min(count, MAX_ICONS) {
+                let left = step * i.to_f64() - 1.0
+                let top = 0.9 - 1.8 * (i + 1).to_f64() / count.to_f64()
+                let right = left + step * 0.75
+                f.polygon([(left, top), (right, top), (right, 0.9), (left, 0.9)], if i < filled { color } else { ICON_EMPTY }, mut out)
+            }
+        }
+        .Boxes(filled) => {
+            let corners: [(f64, f64); 4] = [(-0.9, 0.05), (0.05, 0.05), (-0.9, -0.9), (0.05, -0.9)]
+            for i in 0..corners.len() {
+                let (x, y) = corners[i]
+                f.polygon([(x, y), (x + 0.85, y), (x + 0.85, y + 0.85), (x, y + 0.85)], if i < filled { color } else { ICON_EMPTY }, mut out)
+            }
+        }
+        .Dash => f.polygon([(-0.8, -0.2), (0.8, -0.2), (0.8, 0.2), (-0.8, 0.2)], color, mut out)
+    }
+}

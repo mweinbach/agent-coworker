@@ -1,0 +1,83 @@
+/// Lines between cells, joined where they continue so that dashes stay even.
+namespace sheet_layout
+
+const NO_LINE: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy)
+struct CellLine { across: bool, at: f64, from: f64, to: f64, edge: sheet_model.Edge }
+
+struct CellLines {
+    done: Vec<CellLine> = []
+    /// The last lines above and below the row that is drawn, by their places in `done`.
+    row: u32 = 0
+    above: u64 = NO_LINE
+    below: u64 = NO_LINE
+    /// The same for the left side of each column, from the first one on.
+    first: u32 = 0
+    down: Vec<u64> = []
+}
+
+fn CellLines.new(first: u32, columns: u32) -> CellLines { CellLines { first, down: Vec.filled(columns.to_u64() + 1, NO_LINE) } }
+
+fn CellLines.go_to(mut l: CellLines, row: u32) {
+    l.above = if row == l.row + 1 { l.below } else { NO_LINE }
+    l.below = NO_LINE
+    l.row = row
+}
+
+/// Adds a line or makes the last one longer. Gives its place.
+fn CellLines.add(mut l: CellLines, last: u64, line: CellLine) -> u64 {
+    if last != NO_LINE && l.done[last].edge == line.edge && line.from <= l.done[last].to + 0.01 {
+        l.done[last].to = std.f64.max(l.done[last].to, line.to)
+        return last
+    }
+    l.done.push(line)
+    l.done.len() - 1
+}
+
+/// The four lines around a cell of the row.
+fn CellLines.add_cell(mut l: CellLines, col: u32, r: drawing.Rect, edges: sheet_model.Borders) {
+    let (right, bottom) = (r.x + r.w, r.y + r.h)
+    if edges.top is .Some(edge) { l.above = l.add(l.above, CellLine { across: true, at: r.y, from: r.x, to: right, edge }) }
+    if edges.bottom is .Some(edge) { l.below = l.add(l.below, CellLine { across: true, at: bottom, from: r.x, to: right, edge }) }
+    let at = (col - l.first).to_u64()
+    if edges.left is .Some(edge) { l.down[at] = l.add(l.down[at], CellLine { across: false, at: r.x, from: r.y, to: bottom, edge }) }
+    if edges.right is .Some(edge) { l.down[at + 1] = l.add(l.down[at + 1], CellLine { across: false, at: right, from: r.y, to: bottom, edge }) }
+}
+
+fn CellLine.draw(l: CellLine, at: f64, from: f64, to: f64, stroke: drawing.Stroke, mut out: Vec<drawing.Op>) {
+    if l.across { add_line(drawing.Point.at(from, at), drawing.Point.at(to, at), stroke, mut out) }
+    else { add_line(drawing.Point.at(at, from), drawing.Point.at(at, to), stroke, mut out) }
+}
+
+fn CellLines.draw(l: CellLines, mut out: Vec<drawing.Op>) {
+    for line in l.done {
+        let stroke = edge_stroke(line.edge)
+        if line.edge.style == .Double {
+            line.draw(line.at - 0.75, line.from - 0.75, line.to + 0.75, stroke, mut out)
+            line.draw(line.at + 0.75, line.from - 0.75, line.to + 0.75, stroke, mut out)
+        } else {
+            // Thick lines meet in the corners.
+            let extra = stroke.width / 2.0
+            line.draw(line.at, line.from - extra, line.to + extra, stroke, mut out)
+        }
+    }
+}
+
+fn edge_stroke(edge: sheet_model.Edge) -> drawing.Stroke {
+    let (width, dash): (f64, Vec<f64>) = match edge.style {
+        .Hair => (0.4, [0.75, 0.75])
+        .Dotted => (0.75, [0.75, 1.5])
+        .Dashed => (0.75, [2.25, 1.5])
+        .DashDot => (0.75, [4.5, 1.5, 1.5, 1.5])
+        .DashDotDot => (0.75, [4.5, 1.5, 1.5, 1.5, 1.5, 1.5])
+        .Thin => (0.75, [])
+        .Double => (0.6, [])
+        .Medium => (1.5, [])
+        .MediumDashed => (1.5, [6.0, 2.25])
+        .MediumDashDot | .SlantDashDot => (1.5, [6.0, 2.25, 2.25, 2.25])
+        .MediumDashDotDot => (1.5, [6.0, 2.25, 2.25, 2.25, 2.25, 2.25])
+        .Thick => (2.25, [])
+    }
+    drawing.Stroke { color: edge.color, width, dash }
+}

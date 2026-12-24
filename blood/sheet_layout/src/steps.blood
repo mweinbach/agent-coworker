@@ -1,0 +1,46 @@
+/// Small steps that everything here is drawn with.
+namespace sheet_layout
+
+/// A clip for a rectangle. An empty one would let everything through, so it always has a size.
+fn clip_of(rect: drawing.Rect) -> Option<drawing.Path> {
+    drawing.Rect.new(rect.x, rect.y, std.f64.max(rect.w, 0.01), std.f64.max(rect.h, 0.01)).to_path()
+}
+
+fn clipped(rect: drawing.Rect, move ops: Vec<drawing.Op>) -> drawing.Op { .Group(drawing.GroupOp { clip: clip_of(rect), ops }) }
+
+fn moved(x: f64, y: f64, move ops: Vec<drawing.Op>) -> drawing.Op { .Group(drawing.GroupOp { transform: drawing.Transform.translate(x, y), ops }) }
+
+fn add_filled(path: drawing.Path, color: drawing.Color, mut out: Vec<drawing.Op>) {
+    if path.is_empty() { return }
+    out.push(.Path(drawing.PathOp { path: path.clone(), fill: .Some(.Solid(color)) }))
+}
+
+fn add_rect(rect: drawing.Rect, color: drawing.Color, mut out: Vec<drawing.Op>) {
+    if drawing.Op.fill_rect(rect, color) is .Some(op) { out.push(op) }
+}
+
+fn solid(color: drawing.Color, width: f64) -> drawing.Stroke { drawing.Stroke { color, width } }
+
+fn add_line(from: drawing.Point, to: drawing.Point, stroke: drawing.Stroke, mut out: Vec<drawing.Op>) {
+    if !drawing.is_finite(from.x + from.y + to.x + to.y) { return }
+    out.push(drawing.Op.line(from, to, stroke))
+}
+
+/// How far the control points of a quarter of a circle are from its ends.
+const CIRCLE: f64 = 0.552_284_749_830_793_4
+
+/// Adds a circle, clockwise from the right.
+fn add_circle(mut path: drawing.Path, x: f64, y: f64, radius: f64) {
+    let c = radius * CIRCLE
+    path.move_to(x + radius, y)
+    path.cubic_to(drawing.Point.at(x + radius, y + c), drawing.Point.at(x + c, y + radius), drawing.Point.at(x, y + radius))
+    path.cubic_to(drawing.Point.at(x - c, y + radius), drawing.Point.at(x - radius, y + c), drawing.Point.at(x - radius, y))
+    path.cubic_to(drawing.Point.at(x - radius, y - c), drawing.Point.at(x - c, y - radius), drawing.Point.at(x, y - radius))
+    path.cubic_to(drawing.Point.at(x + c, y - radius), drawing.Point.at(x + radius, y - c), drawing.Point.at(x + radius, y))
+    path.close()
+}
+
+fn radians(degrees: f64) -> f64 { degrees * std.f64.PI / 180.0 }
+
+/// The first characters of a text, which end before `bytes`.
+fn text_start(text: str, bytes: u64) -> view str { text[0..text.floor_char_boundary(std.num.min(bytes, text.len()))] }

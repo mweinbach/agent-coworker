@@ -1,0 +1,160 @@
+/// How quick large sheets are. `blood bench -k sheet_layout`. The `speed` test in
+/// `crates/cowork-office/src/blood_interop/sheet_layout.rs` measures the same in Rust.
+namespace sheet_layout
+
+const BENCH_ROWS: u32 = 1_000_000
+const BENCH_MOMENT: sheet_formulas.Moment = sheet_formulas.Moment { now: 46000.0 }
+
+/// 60 rows of 25 columns.
+const BENCH_WIDTH: f64 = 1200.0
+const BENCH_HEIGHT: f64 = 900.0
+
+/// Four columns of numbers and one of text, in a million rows. The next twenty columns have something in the first rows and at row 900,000.
+fn bench_sheet() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.styles[0].font.name = "Noto Sans"
+    let sheet = sheet_model.Sheet.named("Data")
+    for row in 0..BENCH_ROWS {
+        for col in 0u32..4 { sheet.rows.set_value(row, col, .Number(((row.to_u64() * 7919 + col.to_u64() * 31) % 100_003).to_f64())) }
+        sheet.rows.set_value(row, 4, .Text("Item ${row % 1000}"))
+    }
+    for start in [0u32, 900_000] { for row in start..start + 60 { for col in 5u32..25 { sheet.rows.set_value(row, col, .Number((row % 100 * col).to_f64() / 4.0)) } } }
+    book.sheets.push(sheet)
+    book
+}
+
+/// 50 rules over whole columns, and a table style.
+fn add_bench_rules(mut book: sheet_model.Workbook) {
+    let sheet = book.sheets[0].clone()
+    for i in 0u32..50 {
+        let kind: sheet_model.CondKind = match i % 5 {
+            0 => .ColorScale([sheet_model.ColorPoint { at: .Min, color: drawing.WHITE }, sheet_model.ColorPoint { at: .Max, color: drawing.BLACK }])
+            1 => .Top { rank: 10, percent: false, bottom: false }
+            2 => .Duplicates { unique: false }
+            3 => .Expression("AND(A1>${i * 100},MOD(ROW(),3)=0)")
+            _ => .CellIs { operator: "greaterThan", formulas: ["$$B$$1+$i"] }
+        }
+        let col = i % 2
+        let rule = sheet_model.CondRule { areas: [sheet_model.Area { top: 0, left: col, bottom: BENCH_ROWS - 1, right: col }], kind }
+        rule.change.fill = .Some(.Solid(drawing.Color.rgb(255, 235, i.to_u8())))
+        sheet.conditional.push(rule)
+    }
+    sheet.tables.push(sheet_model.Table { name: "T", area: sheet_model.Area { top: 0, left: 0, bottom: BENCH_ROWS - 1, right: 4 }, header_rows: 1, row_stripes: true, style: .Some("TableStyleMedium2") })
+    book.sheets[0] = sheet
+}
+
+fn bench_piece(row: u32) -> Piece { Piece { x: 0.0, y: row.to_f64() * 15.0, width: BENCH_WIDTH, height: BENCH_HEIGHT } }
+
+fn bench_draw(mut c: SheetCanvas, mut fonts: drawing_text.TextFonts, book: sheet_model.Workbook, row: u32) -> u64 needs { drawing_fonts.FontFiles } {
+    let made = c.draw(book, mut fonts, NoPictures {}, BENCH_MOMENT, bench_piece(row)) catch { Error { .. } => return 0 }
+    made.rgba.len()
+}
+
+@derive(Copy)
+enum BenchUse { First, Again, AfterChange }
+
+fn bench_screen(mut b: std.perf.Bencher, row: u32, has_rules: bool, use: BenchUse) -> u64 {
+    let book = bench_sheet()
+    if has_rules { add_bench_rules(mut book) }
+    let acc: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bench_fonts()
+        let kept = SheetCanvas.new(0)
+        acc = bench_draw(mut kept, mut fonts, book, row)
+        let value: f64 = 0.0
+        while b.step() {
+            if use is .First { kept = SheetCanvas.new(0) }
+            if use is .AfterChange {
+                value += 1.0
+                book.sheets[0].rows.set_value(row + 5, 0, .Number(value))
+            }
+            acc = acc.wrapping_add(bench_draw(mut kept, mut fonts, book, row))
+        }
+    }
+    acc
+}
+
+fn bench_fonts() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+pub fn bench_screen_at_the_top_first(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 0, false, .First) }
+
+pub fn bench_screen_at_the_top_again(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 0, false, .Again) }
+
+pub fn bench_screen_far_down_first(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 900_000, false, .First) }
+
+pub fn bench_screen_far_down_again(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 900_000, false, .Again) }
+
+pub fn bench_screen_after_a_change(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 900_000, false, .AfterChange) }
+
+pub fn bench_rules_at_the_top_first(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 0, true, .First) }
+
+pub fn bench_rules_at_the_top_again(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 0, true, .Again) }
+
+pub fn bench_rules_far_down_again(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 900_000, true, .Again) }
+
+pub fn bench_rules_after_a_change(mut b: std.perf.Bencher) -> u64 { bench_screen(mut b, 900_000, true, .AfterChange) }
+
+fn bench_metrics(mut b: std.perf.Bencher, is_kept: bool) -> u64 {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    for row in 0..BENCH_ROWS { sheet.rows.put_row(row, sheet_model.Row { height: .Some((row % 40).to_f64() + 5.0) }) }
+    book.sheets.push(sheet)
+    let acc: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bench_fonts()
+        let formats = sheet_model.FormatCache.new()
+        let m = Metrics.new()
+        while b.step() {
+            if !is_kept { m = Metrics.new() }
+            m.update(book, book.sheets[0], mut fonts, mut formats)
+            acc = acc.wrapping_add(m.row_at(m.y(777_777)).to_u64())
+        }
+    }
+    acc
+}
+
+pub fn bench_places_of_a_million_rows(mut b: std.perf.Bencher) -> u64 { bench_metrics(mut b, false) }
+
+pub fn bench_places_of_a_million_rows_again(mut b: std.perf.Bencher) -> u64 { bench_metrics(mut b, true) }
+
+/// A line through 100,000 cells, with names from as many.
+fn bench_chart(mut b: std.perf.Bencher, has_names: bool) -> u64 {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    for row in 0u32..100_000 {
+        sheet.rows.set_value(row, 0, .Number((row.to_u64() * 7919 % 1009).to_f64()))
+        sheet.rows.set_value(row, 1, .Text("Item $row"))
+    }
+    book.sheets.push(sheet)
+    let series = sheet_model.Series { values_ref: .Some("Data!$$A$$1:$$A$$100000") }
+    if has_names { series.categories_ref = .Some("Data!$$B$$1:$$B$$100000") }
+    let chart = sheet_model.Chart { title: "Points", plots: [sheet_model.Plot { kind: .Line(.None), series: [series] }] }
+    let acc: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bench_fonts()
+        let formats = sheet_model.FormatCache.new()
+        while b.step() {
+            let ops: Vec<drawing.Op> = []
+            draw_chart(resolve_chart(chart, book, mut formats), book.theme, mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 400.0, 250.0), mut ops)
+            acc = acc.wrapping_add(ops.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_chart_with_many_points(mut b: std.perf.Bencher) -> u64 { bench_chart(mut b, false) }
+
+pub fn bench_chart_with_many_names(mut b: std.perf.Bencher) -> u64 { bench_chart(mut b, true) }
+
+/// 10,000 rows of five columns.
+pub fn bench_html(mut b: std.perf.Bencher) -> u64 {
+    let book = bench_sheet()
+    let acc: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bench_fonts()
+        let kept = SheetCanvas.new(0)
+        kept.update(book, mut fonts, BENCH_MOMENT) catch { Error { .. } => return 0 }
+        while b.step() { acc = acc.wrapping_add((kept.html(book, sheet_model.Area { top: 0, left: 0, bottom: 9_999, right: 4 }) ?? "").len()) }
+    }
+    acc
+}

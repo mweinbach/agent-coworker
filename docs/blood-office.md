@@ -30,7 +30,8 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `doc_files` | `docs/`: `wml`, `content`, `document`, `props`, `styles`, `numbering`, `theme`, `look`, `reading`, `shared`, `macros` | Done |
 | `slide_files` | `slides/`: `deck`, `theme`, `themes`, `geometry`, `number`, `macros`, and what `text`, `table`, `paint`, `words`, `chart` and `draw` read from a file before they draw it | Done |
 | `office_previews` | `xlsx.rs`, `docx.rs`, `pptx.rs`, `office_edit.rs`, `office_edit/` | Done |
-| `sheet_edit` (with `session` and `text_file`), `sheet_layout` (with `looks` and `html`), `sheet_xls`, `sheet_ods` | The folders of the same name in `sheets/`, and `older/xls/`, `older/ods/` | 3 |
+| `sheet_layout` | `looks`, `html` and the folder `layout` in `sheets/` | Done |
+| `sheet_edit` (with `session` and `text_file`), `sheet_xls`, `sheet_ods` | The folders of the same name in `sheets/`, and `older/xls/`, `older/ods/` | 3 |
 | `markdown` | What `pulldown-cmark` does: CommonMark with tables, strikethrough and task lists, as events | Done |
 | `doc_rtf` | The folder `rtf` in `docs/` | Done |
 | `doc_older` | The folder `doc` in `docs/` | Done |

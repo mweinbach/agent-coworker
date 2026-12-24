@@ -1,0 +1,487 @@
+/// Makes a workbook from its description in JSON. The tests that compare with Rust get theirs from
+/// `crates/cowork-office/src/blood_interop/sheet_layout/describe.rs`. What isn't there is as usual.
+namespace sheet_layout
+
+fn num_in(v: std.json.Value, key: str, usual: f64) -> f64 { maybe_num(v, key) ?? usual }
+
+fn maybe_num(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(own) = v.get_view(key) else { return .None }
+    own.as_f64()
+}
+
+fn count_in(v: std.json.Value, key: str) -> u32 { maybe_count(v, key) ?? 0 }
+
+fn maybe_count(v: std.json.Value, key: str) -> Option<u32> {
+    let .Some(own) = v.get_view(key) else { return .None }
+    let .Some(n) = own.as_u64() else { return .None }
+    .Some(n.to_u32())
+}
+
+fn text_in(v: std.json.Value, key: str) -> str { maybe_text(v, key) ?? "" }
+
+fn maybe_text(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(own) = v.get_view(key) else { return .None }
+    own.as_str()
+}
+
+fn flag_in(v: std.json.Value, key: str) -> bool {
+    let .Some(own) = v.get_view(key) else { return false }
+    own.as_bool() ?? false
+}
+
+fn color_of(text: str) -> Option<drawing.Color> { drawing.Color.from_hex(text) }
+
+fn color_in(v: std.json.Value, key: str) -> Option<drawing.Color> { if maybe_text(v, key) is .Some(text) { color_of(text) } else { .None } }
+
+/// The parts of a list, or none.
+fn len_in(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(own) { own.len() } else { 0 } }
+
+fn text_at(v: std.json.Value, i: u64) -> str { if v.at_view(i) is .Some(own) { own.as_str() ?? "" } else { "" } }
+
+fn num_at(v: std.json.Value, i: u64) -> f64 { if v.at_view(i) is .Some(own) { own.as_f64() ?? 0.0 } else { 0.0 } }
+
+fn count_at(v: std.json.Value, i: u64) -> u32 { if v.at_view(i) is .Some(own) { (own.as_u64() ?? 0).to_u32() } else { 0 } }
+
+fn flag_at(v: std.json.Value, i: u64) -> bool { if v.at_view(i) is .Some(own) { own.as_bool() ?? false } else { false } }
+
+fn texts_in(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(all) { for i in 0..all.len() { out.push(text_at(all, i)) } }
+    out
+}
+
+fn counts_in(v: std.json.Value, key: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if v.get_view(key) is .Some(all) { for i in 0..all.len() { out.push(count_at(all, i)) } }
+    out
+}
+
+fn areas_in(v: std.json.Value, key: str) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    for text in texts_in(v, key) { out.push(area_of(text)) }
+    out
+}
+
+fn area_of(text: str) -> sheet_model.Area { sheet_model.Area.parse(text) ?? sheet_model.Area {} }
+
+fn size_in(v: std.json.Value, key: str) -> Option<sheet_model.Size> {
+    let .Some(own) = v.get_view(key) else { return .None }
+    if own.len() == 2 { .Some(sheet_model.Size { width: num_at(own, 0), height: num_at(own, 1) }) } else { .None }
+}
+
+fn edge_in(v: std.json.Value, key: str) -> Option<sheet_model.Edge> {
+    let .Some(own) = v.get_view(key) else { return .None }
+    let .Some(style) = sheet_model.LineStyle.parse(text_at(own, 0)) else { return .None }
+    .Some(sheet_model.Edge { style: style, color: color_of(text_at(own, 1)) ?? drawing.BLACK })
+}
+
+fn borders_in(v: std.json.Value) -> sheet_model.Borders {
+    let .Some(b) = v.get_view("borders") else { return sheet_model.Borders {} }
+    sheet_model.Borders {
+        left: edge_in(b, "left"), right: edge_in(b, "right"), top: edge_in(b, "top"), bottom: edge_in(b, "bottom"),
+        diagonal_up: edge_in(b, "up"), diagonal_down: edge_in(b, "down"),
+    }
+}
+
+fn fill_in(v: std.json.Value) -> Option<sheet_model.CellFill> {
+    let .Some(own) = v.get_view("fill") else { return .None }
+    if own.as_str() is .Some(text) { return if color_of(text) is .Some(c) { .Some(.Solid(c)) } else { .None } }
+    let stops: Vec<sheet_model.GradientStop> = []
+    if own.get_view("stops") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(s) { stops.push(sheet_model.GradientStop { at: num_at(s, 0), color: color_of(text_at(s, 1)) ?? drawing.BLACK }) }
+        }
+    }
+    .Some(.Gradient { degrees: num_in(own, "degrees", 0.0), stops: stops })
+}
+
+fn font_from(v: std.json.Value) -> sheet_model.Font {
+    sheet_model.Font {
+        name: maybe_text(v, "name") ?? "Calibri", size: num_in(v, "size", 11.0), bold: flag_in(v, "bold"), italic: flag_in(v, "italic"),
+        underline: flag_in(v, "underline"), strike: flag_in(v, "strike"), script: num_in(v, "script", 0.0).to_i64().to_i8(), color: color_in(v, "color"),
+    }
+}
+
+fn h_align_of(name: str) -> sheet_model.HAlign {
+    match name {
+        "Left" => .Left
+        "Center" => .Center
+        "Right" => .Right
+        "Fill" => .Fill
+        "Justify" => .Justify
+        "CenterAcross" => .CenterAcross
+        _ => .General
+    }
+}
+
+fn style_from(v: std.json.Value) -> sheet_model.Style {
+    let vertical: sheet_model.VAlign = match text_in(v, "v") {
+        "Top" => .Top
+        "Center" => .Center
+        _ => .Bottom
+    }
+    sheet_model.Style {
+        font: if v.get_view("font") is .Some(f) { font_from(f) } else { sheet_model.Font {} }
+        fill: fill_in(v)
+        borders: borders_in(v)
+        align: sheet_model.Alignment {
+            horizontal: h_align_of(text_in(v, "h")), vertical: vertical, wrap: flag_in(v, "wrap"), shrink: flag_in(v, "shrink"),
+            indent: count_in(v, "indent").to_u8(), rotation: num_in(v, "rotation", 0.0).to_i64().to_i16(),
+        }
+        number_format: maybe_text(v, "format") ?? "General"
+    }
+}
+
+fn switch_in(v: std.json.Value, key: str) -> Option<bool> { if maybe_count(v, key) is .Some(n) { .Some(n != 0) } else { .None } }
+
+fn change_from(v: std.json.Value) -> sheet_model.StyleChange {
+    sheet_model.StyleChange {
+        bold: switch_in(v, "bold"), italic: switch_in(v, "italic"), underline: switch_in(v, "underline"), strike: switch_in(v, "strike"),
+        color: color_in(v, "color"), fill: fill_in(v), borders: borders_in(v), number_format: maybe_text(v, "format"),
+    }
+}
+
+fn limit_from(v: std.json.Value) -> sheet_model.CondValue {
+    match text_at(v, 0) {
+        "max" => .Max
+        "number" => .Number(num_at(v, 1))
+        "percent" => .Percent(num_at(v, 1))
+        "percentile" => .Percentile(num_at(v, 1))
+        "formula" => .Formula(text_at(v, 1))
+        _ => .Min
+    }
+}
+
+fn limit_at(v: std.json.Value, i: u64) -> sheet_model.CondValue { if v.at_view(i) is .Some(own) { limit_from(own) } else { .Min } }
+
+fn kind_from(v: std.json.Value) -> sheet_model.CondKind {
+    match text_at(v, 0) {
+        "cell" => {
+            let formulas: Vec<str> = []
+            if v.at_view(2) is .Some(all) { for i in 0..all.len() { formulas.push(text_at(all, i)) } }
+            .CellIs { operator: text_at(v, 1), formulas: formulas }
+        }
+        "formula" => .Expression(text_at(v, 1))
+        "scale" => {
+            let points: Vec<sheet_model.ColorPoint> = []
+            if v.at_view(1) is .Some(all) {
+                for i in 0..all.len() {
+                    if all.at_view(i) is .Some(p) { points.push(sheet_model.ColorPoint { at: limit_at(p, 0), color: color_of(text_at(p, 1)) ?? drawing.BLACK }) }
+                }
+            }
+            .ColorScale(points)
+        }
+        "bar" => .DataBar { low: limit_at(v, 1), high: limit_at(v, 2), color: color_of(text_at(v, 3)) ?? drawing.BLACK, show_value: flag_at(v, 4) }
+        "icons" => {
+            let limits: Vec<sheet_model.CondValue> = []
+            if v.at_view(2) is .Some(all) { for i in 0..all.len() { limits.push(limit_at(all, i)) } }
+            .IconSet { name: text_at(v, 1), thresholds: limits, reverse: flag_at(v, 3), show_value: flag_at(v, 4) }
+        }
+        "top" => .Top { rank: count_at(v, 1), percent: flag_at(v, 2), bottom: flag_at(v, 3) }
+        "average" => .AboveAverage { above: flag_at(v, 1), or_equal: flag_at(v, 2), deviations: count_at(v, 3) }
+        "duplicates" => .Duplicates { unique: flag_at(v, 1) }
+        "text" => .Text { operator: text_at(v, 1), text: text_at(v, 2) }
+        "blanks" => .Blanks(flag_at(v, 1))
+        "errors" => .Errors(flag_at(v, 1))
+        _ => .Other(text_at(v, 1))
+    }
+}
+
+fn axis_in(v: std.json.Value, key: str) -> sheet_model.ChartAxis {
+    let .Some(a) = v.get_view(key) else { return sheet_model.ChartAxis {} }
+    sheet_model.ChartAxis {
+        title: text_in(a, "title"), min: maybe_num(a, "min"), max: maybe_num(a, "max"), step: maybe_num(a, "step"), log: maybe_num(a, "log"),
+        format: text_in(a, "format"), hidden: flag_in(a, "hidden"), bare: flag_in(a, "bare"), gridlines: flag_in(a, "gridlines"), reversed: flag_in(a, "reversed"),
+    }
+}
+
+fn values_in(v: std.json.Value, key: str) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    if v.get_view(key) is .Some(all) {
+        for i in 0..all.len() { out.push(if all.at_view(i) is .Some(one) { one.as_f64() } else { .None }) }
+    }
+    out
+}
+
+fn stacking_of(name: str) -> sheet_model.Stacking {
+    match name {
+        "Stacked" => .Stacked
+        "Percent" => .Percent
+        _ => .None
+    }
+}
+
+fn series_from(v: std.json.Value) -> sheet_model.Series {
+    let points: Vec<sheet_model.PointColor> = []
+    if v.get_view("points") is .Some(all) {
+        for i in 0..all.len() {
+            if all.at_view(i) is .Some(p) { points.push(sheet_model.PointColor { at: count_at(p, 0).to_u64(), color: color_of(text_at(p, 1)) ?? drawing.BLACK }) }
+        }
+    }
+    sheet_model.Series {
+        name: text_in(v, "name"), name_ref: maybe_text(v, "name_ref"), categories: texts_in(v, "categories"), categories_ref: maybe_text(v, "categories_ref"),
+        xs: values_in(v, "xs"), values: values_in(v, "values"), values_ref: maybe_text(v, "values_ref"), format: text_in(v, "format"), color: color_in(v, "color"),
+        point_colors: points, markers: flag_in(v, "markers"), smooth: flag_in(v, "smooth"), width: maybe_num(v, "width"), labels: flag_in(v, "labels"),
+        percent_labels: flag_in(v, "percent_labels"),
+    }
+}
+
+fn plot_from(v: std.json.Value) -> sheet_model.Plot {
+    let kind: sheet_model.PlotKind = .Column(.None)
+    if v.get_view("kind") is .Some(k) {
+        let stacking = stacking_of(text_at(k, 1))
+        kind = match text_at(k, 0) {
+            "bar" => .Bar(stacking)
+            "line" => .Line(stacking)
+            "area" => .Area(stacking)
+            "pie" => .Pie(num_at(k, 1))
+            "scatter" => .Scatter(flag_at(k, 1))
+            _ => .Column(stacking)
+        }
+    }
+    let series: Vec<sheet_model.Series> = []
+    if v.get_view("series") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(s) { series.push(series_from(s)) } } }
+    sheet_model.Plot { kind: kind, series: series, secondary: flag_in(v, "secondary"), gap: num_in(v, "gap", 150.0) }
+}
+
+fn chart_from(v: std.json.Value) -> sheet_model.Chart {
+    let plots: Vec<sheet_model.Plot> = []
+    if v.get_view("plots") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(p) { plots.push(plot_from(p)) } } }
+    let legend: Option<sheet_model.LegendPlace> = match text_in(v, "legend") {
+        "Top" => .Some(.Top)
+        "Bottom" => .Some(.Bottom)
+        "Left" => .Some(.Left)
+        "Right" => .Some(.Right)
+        _ => .None
+    }
+    sheet_model.Chart {
+        title: text_in(v, "title"), plots: plots, legend: legend, category_axis: axis_in(v, "category_axis"), value_axis: axis_in(v, "value_axis"),
+        second_axis: axis_in(v, "second_axis"), missing: texts_in(v, "missing"),
+    }
+}
+
+fn slicer_from(v: std.json.Value) -> sheet_model.Slicer {
+    let face: sheet_model.SlicerFace = .Buttons(sheet_model.SlicerButtons {})
+    if v.get_view("face") is .Some(f) {
+        if maybe_text(f, "level") is .Some(level) {
+            let chosen: Option<sheet_model.DaySpan> = .None
+            if f.get_view("chosen") is .Some(c) { chosen = .Some(sheet_model.DaySpan { first: num_at(c, 0), last: num_at(c, 1) }) }
+            face = .Timeline(sheet_model.Timeline {
+                level: sheet_model.TimelineLevel.parse(std.text.lower(level)) ?? .Months, chosen: chosen,
+                first: num_in(f, "first", 0.0), end: num_in(f, "end", 0.0), scroll: num_in(f, "scroll", 0.0),
+            })
+        } else {
+            let items: Vec<sheet_model.SlicerChoice> = []
+            if f.get_view("items") is .Some(all) {
+                for i in 0..all.len() {
+                    if all.at_view(i) is .Some(one) { items.push(sheet_model.SlicerChoice { text: text_at(one, 0), chosen: flag_at(one, 1), empty: flag_at(one, 2) }) }
+                }
+            }
+            face = .Buttons(sheet_model.SlicerButtons { columns: count_in(f, "columns"), row_height: num_in(f, "row_height", 0.0), items: items })
+        }
+    }
+    sheet_model.Slicer { name: text_in(v, "name"), caption: text_in(v, "caption"), shows_caption: flag_in(v, "shows_caption"), style: maybe_text(v, "style"), face: face }
+}
+
+fn shape_from(v: std.json.Value) -> sheet_model.Shape {
+    let handles: Vec<sheet_model.ShapeHandle> = []
+    if v.get_view("handles") is .Some(all) {
+        for i in 0..all.len() { if all.at_view(i) is .Some(h) { handles.push(sheet_model.ShapeHandle { name: text_at(h, 0), value: num_at(h, 1) }) } }
+    }
+    sheet_model.Shape {
+        outline: text_in(v, "outline"), handles: handles, is_text_box: flag_in(v, "is_text_box"), is_line: flag_in(v, "is_line"), text: text_in(v, "text"),
+        font: maybe_text(v, "font"), size: maybe_num(v, "size"), bold: flag_in(v, "bold"), italic: flag_in(v, "italic"), underline: flag_in(v, "underline"),
+        color: color_in(v, "color"), align: h_align_of(text_in(v, "align")), is_centered: flag_in(v, "is_centered"), is_at_bottom: flag_in(v, "is_at_bottom"),
+        fill: color_in(v, "fill"), transparency: num_in(v, "transparency", 0.0), line: color_in(v, "line"), weight: num_in(v, "weight", 0.0), dash: maybe_text(v, "dash"),
+        arrow_at_start: flag_in(v, "arrow_at_start"), arrow_at_end: flag_in(v, "arrow_at_end"),
+    }
+}
+
+fn anchor_in(v: std.json.Value, key: str) -> Option<sheet_model.AnchorPoint> {
+    let .Some(p) = v.get_view(key) else { return .None }
+    .Some(sheet_model.AnchorPoint { row: count_at(p, 0), col: count_at(p, 1), dx: num_at(p, 2), dy: num_at(p, 3) })
+}
+
+fn drawing_from(v: std.json.Value) -> sheet_model.Drawing {
+    let kind: sheet_model.DrawingKind = .Other("")
+    if v.get_view("kind") is .Some(k) {
+        if k.get_view("chart") is .Some(own) { kind = .Chart(std.Box.new(chart_from(own))) }
+        if k.get_view("shape") is .Some(own) { kind = .Shape(std.Box.new(shape_from(own))) }
+        if k.get_view("slicer") is .Some(own) { kind = .Slicer(std.Box.new(slicer_from(own))) }
+        if maybe_text(k, "other") is .Some(what) { kind = .Other(what) }
+        if maybe_text(k, "picture") is .Some(part) {
+            let crop: Option<sheet_model.Crop> = .None
+            if k.get_view("crop") is .Some(c) { crop = .Some(sheet_model.Crop { left: num_at(c, 0), top: num_at(c, 1), right: num_at(c, 2), bottom: num_at(c, 3) }) }
+            kind = .Picture { part: part, crop: crop }
+        }
+    }
+    let link: Option<sheet_model.DrawingLink> = if maybe_text(v, "link") is .Some(target) { .Some(sheet_model.DrawingLink { target: target }) } else { .None }
+    sheet_model.Drawing {
+        name: text_in(v, "name")
+        anchor: sheet_model.Anchor { start: anchor_in(v, "start") ?? sheet_model.AnchorPoint {}, end: anchor_in(v, "end"), size: size_in(v, "size") }
+        kind: kind
+        setup: sheet_model.DrawingSetup { rotation: num_in(v, "rotation", 0.0), flip_across: flag_in(v, "flip_across"), flip_down: flag_in(v, "flip_down"), link: link }
+    }
+}
+
+fn page_from(v: std.json.Value) -> sheet_model.PageSetup {
+    let page = sheet_model.PageSetup {
+        landscape: flag_in(v, "landscape"), paper: maybe_count(v, "paper") ?? 1, scale: maybe_count(v, "scale") ?? 100, gridlines: flag_in(v, "gridlines"),
+        headings: flag_in(v, "headings"), center_horizontally: flag_in(v, "center_horizontally"), center_vertically: flag_in(v, "center_vertically"),
+        over_then_down: flag_in(v, "over_then_down"), black_and_white: flag_in(v, "black_and_white"), draft: flag_in(v, "draft"),
+        first_page: maybe_count(v, "first_page"), row_breaks: counts_in(v, "row_breaks"), col_breaks: counts_in(v, "col_breaks"),
+        header: text_in(v, "header"), footer: text_in(v, "footer"),
+    }
+    if v.get_view("fit") is .Some(f) { page.fit = .Some(sheet_model.PageFit { across: count_at(f, 0), down: count_at(f, 1) }) }
+    if v.get_view("margins") is .Some(m) {
+        page.margins.left = num_at(m, 0)
+        page.margins.right = num_at(m, 1)
+        page.margins.top = num_at(m, 2)
+        page.margins.bottom = num_at(m, 3)
+    }
+    if v.get_view("edges") is .Some(e) {
+        page.margins.header = num_at(e, 0)
+        page.margins.footer = num_at(e, 1)
+    }
+    page
+}
+
+fn put_cell(mut rows: sheet_model.Rows, row: u32, v: std.json.Value) {
+    let data = sheet_model.CellData { style: count_at(v, 2) }
+    if v.at_view(1) is .Some(value) {
+        if value.as_f64() is .Some(n) { data.value = .Number(n) }
+        if value.as_str() is .Some(t) { data.value = .Text(t) }
+        if value.as_bool() is .Some(b) { data.value = .Bool(b) }
+        if value.is_array() { data.value = .Error(sheet_model.ErrorKind.parse(text_at(value, 0)) ?? .Value) }
+    }
+    if v.at_view(3) is .Some(more) {
+        data.formula = maybe_text(more, "formula")
+        let extra = sheet_model.CellExtra { shown: maybe_text(more, "shown") }
+        if more.get_view("rich") is .Some(all) {
+            for i in 0..all.len() {
+                let .Some(run) = all.at_view(i) else { continue }
+                let font: Option<sheet_model.Font> = if run.get_view("font") is .Some(f) { .Some(font_from(f)) } else { .None }
+                extra.rich.push(sheet_model.RichRun { text: text_in(run, "text"), font: font })
+            }
+        }
+        if !extra.is_empty() { data.extra = .Some(extra) }
+    }
+    rows.set(row, count_at(v, 0), data)
+}
+
+fn sheet_from(v: std.json.Value) -> sheet_model.Sheet {
+    let s = sheet_model.Sheet.named(text_in(v, "name"))
+    match text_in(v, "visibility") {
+        "Hidden" => s.visibility = .Hidden
+        "VeryHidden" => s.visibility = .VeryHidden
+        _ => {}
+    }
+    s.default_col_width = maybe_num(v, "width")
+    s.default_row_height = maybe_num(v, "height")
+    s.merges = areas_in(v, "merges")
+    s.hide_gridlines = flag_in(v, "hide_gridlines")
+    s.right_to_left = flag_in(v, "right_to_left")
+    s.view.hide_zeros = flag_in(v, "hide_zeros")
+    s.view.show_formulas = flag_in(v, "show_formulas")
+    s.view.hide_headings = flag_in(v, "hide_headings")
+    if maybe_text(v, "auto_filter") is .Some(text) { s.auto_filter = sheet_model.Area.parse(text) }
+    if v.get_view("page") is .Some(page) { s.page = page_from(page) }
+    each(v, "columns") { c =>
+        s.columns.push(sheet_model.ColumnSpan {
+            first: count_in(c, "first"), last: count_in(c, "last"), width: maybe_num(c, "width"), hidden: flag_in(c, "hidden"), style: maybe_count(c, "style"),
+        })
+    }
+    each(v, "tables") { t =>
+        s.tables.push(sheet_model.Table {
+            name: text_in(t, "name"), area: area_of(text_in(t, "area")), header_rows: count_in(t, "header_rows"), totals_rows: count_in(t, "totals_rows"),
+            style: maybe_text(t, "style"), row_stripes: flag_in(t, "row_stripes"), col_stripes: flag_in(t, "col_stripes"),
+            first_column: flag_in(t, "first_column"), last_column: flag_in(t, "last_column"), shows_filter: flag_in(t, "shows_filter"),
+        })
+    }
+    each(v, "pivots") { p => s.pivots.push(pivot_from(p)) }
+    each(v, "rules") { r =>
+        s.conditional.push(sheet_model.CondRule {
+            areas: areas_in(r, "areas"), kind: if r.get_view("kind") is .Some(k) { kind_from(k) } else { .Other("") },
+            priority: num_in(r, "priority", 0.0).to_i64(), stop: flag_in(r, "stop"),
+            change: if r.get_view("change") is .Some(c) { change_from(c) } else { sheet_model.StyleChange {} },
+        })
+    }
+    each(v, "drawings") { d => s.drawings.push(drawing_from(d)) }
+    each(v, "links") { l => s.links.push(sheet_model.AreaText { area: area_of(text_at(l, 0)), text: text_at(l, 1) }) }
+    each(v, "comments") { c =>
+        s.comments.push(sheet_model.Comment {
+            row: count_in(c, "row"), col: count_in(c, "col"), author: text_in(c, "author"), text: text_in(c, "text"), is_shown: flag_in(c, "is_shown"), size: size_in(c, "size"),
+        })
+    }
+    each(v, "rows") { r =>
+        let at = count_in(r, "at")
+        let own = sheet_model.Row { height: maybe_num(r, "height"), hidden: flag_in(r, "hidden"), style: maybe_count(r, "style") }
+        s.rows.put_row(at, own)
+        each(r, "cells") { c => put_cell(mut s.rows, at, c) }
+    }
+    s
+}
+
+/// Does something with every part of a list.
+fn each(v: std.json.Value, key: str, take: |std.json.Value| -> ()) {
+    let .Some(all) = v.get_view(key) else { return }
+    for i in 0..all.len() { if all.at_view(i) is .Some(one) { take(one) } }
+}
+
+fn book_from(v: std.json.Value) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.date1904 = flag_in(v, "date1904")
+    book.active = count_in(v, "active")
+    book.notes = texts_in(v, "notes")
+    if v.get_view("styles") is .Some(_) { book.styles = [] }
+    each(v, "styles") { one => book.styles.push(style_from(one)) }
+    each(v, "names") { n =>
+        book.names.push(sheet_model.DefinedName { name: text_in(n, "name"), sheet: maybe_count(n, "sheet"), formula: text_in(n, "formula") })
+    }
+    if maybe_text(v, "major_font") is .Some(name) { book.theme.major_font = name }
+    if maybe_text(v, "minor_font") is .Some(name) { book.theme.minor_font = name }
+    let colors = texts_in(v, "colors")
+    for i in 0..std.num.min(colors.len(), 12) { book.theme.colors[i] = color_of(colors[i]) ?? drawing.BLACK }
+    each(v, "sheets") { one => book.sheets.push(sheet_from(one)) }
+    book
+}
+
+/// A workbook from a description that is written in a test.
+fn book_of(text: str) -> sheet_model.Workbook fails { std.json.Bad } { book_from(std.json.Value.parse(text)?) }
+
+test "a description becomes a workbook" {
+    let book = book_of("""
+        {"minor_font": "Noto Sans", "styles": [{}, {"font": {"bold": true}, "fill": "ff0000"}], "sheets": [{"name": "Data", "merges": ["A1:B2"],
+         "rows": [{"at": 2, "height": 20, "cells": [[0, 5, 1], [1, "x"], [2, ["#N/A"]]]}]}]}
+        """)?
+    let s = book.sheets[0]
+    assert s.value(2, 0) == .Number(5.0)
+    assert s.value(2, 2) == .Error(.Na)
+    assert book.styles[1].font.bold
+    if s.rows.get(2) is .Some(row) { assert row.height == .Some(20.0) } else { assert false }
+    assert s.merges == [sheet_model.Area.new(0, 0, 1, 1)]
+}
+
+/// Only what matters for its looks.
+fn pivot_from(v: std.json.Value) -> sheet_model.Pivot {
+    let pivot = sheet_model.Pivot {
+        area: area_of(text_in(v, "area")), first_data_row: count_in(v, "first_data_row"), first_data_col: count_in(v, "first_data_col"),
+        page_wrap: count_in(v, "wrap"), page_across: flag_in(v, "across"),
+        style: sheet_model.PivotStyle {
+            name: maybe_text(v, "style"), row_headers: flag_in(v, "row_headers"), column_headers: flag_in(v, "column_headers"),
+            row_stripes: flag_in(v, "row_stripes"), column_stripes: flag_in(v, "column_stripes"),
+        },
+    }
+    for _ in 0..count_in(v, "levels") { pivot.rows.push(.Field(0)) }
+    for _ in 0..count_in(v, "pages") { pivot.pages.push(sheet_model.PivotPage { field: 0 }) }
+    each(v, "lines") { l =>
+        let kind: sheet_model.LineKind = match text_at(l, 0) {
+            "subtotal" => .Subtotal(.None)
+            "grand" => .Grand
+            "blank" => .Blank
+            _ => .Item
+        }
+        pivot.row_lines.push(sheet_model.PivotLine { kind, path: Vec.filled(count_at(l, 1).to_u64(), 0) })
+    }
+    pivot
+}

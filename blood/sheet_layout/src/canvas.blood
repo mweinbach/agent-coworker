@@ -1,0 +1,165 @@
+/// Draws one sheet of an open workbook a piece at a time, for an editor that scrolls through it.
+namespace sheet_layout
+
+/// Columns after a piece whose text may reach back into it.
+const REACH: u32 = 4
+/// The longest side of a piece, in pixels.
+const MAX_PIECE_SIDE: u64 = 4096
+
+/// Everything that is known about a sheet: how its cells look, where they are, and its pictures. Keep one for each sheet that
+/// is on the screen. Each drawing first finds out what changed in the workbook, which costs next to nothing when that is
+/// nothing, and little after a small change.
+pub struct SheetCanvas {
+    painter: Painter = Painter {}
+    raster: drawing_raster.Raster = drawing_raster.Raster.new()
+    sheet: u32
+    /// What the notes of the painter are about.
+    drawings: Vec<sheet_model.Drawing> = []
+}
+
+/// Part of a sheet, in points from its corner, and how many pixels each point has.
+@derive(Copy, Eq, Show)
+pub struct Piece { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64, pub height: f64, pub scale: f64 = 1.0 }
+
+/// How large one drawing gets: the pixels for each point, and the most pixels on a side.
+@derive(Copy, Eq, Show)
+pub struct PictureSize { pub scale: f64 = 1.0, pub max_side: u64 = 2400 }
+
+pub fn SheetCanvas.new(sheet: u32) -> SheetCanvas { SheetCanvas { sheet } }
+
+/// The place of the sheet in its workbook.
+pub fn SheetCanvas.sheet(c: SheetCanvas) -> u32 { c.sheet }
+
+/// Finds out what changed in the workbook. Everything that draws does this by itself. Do it before you ask for
+/// [[SheetCanvas.metrics]] or [[SheetCanvas.look]].
+///
+/// `moment` is the time for formulas of rules such as `TODAY()`. Rules whose limits are formulas are worked out again whenever
+/// it is another one, so use the same one until something changes.
+pub fn SheetCanvas.update(
+    mut c: SheetCanvas
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    moment: sheet_formulas.Moment
+) needs { drawing_fonts.FontFiles } fails { Error } {
+    if c.sheet.to_u64() >= book.sheets.len() { fail Error { message: "The sheet is missing." } }
+    let sheet = book.sheets[c.sheet.to_u64()]
+    c.painter.update(book, c.sheet, mut fonts, moment)
+    if c.drawings != sheet.drawings {
+        c.drawings = sheet.drawings.clone()
+        c.painter.notes = std.BTreeSet.new()
+    }
+    if c.painter.pictures.make_room() { c.raster = drawing_raster.Raster.new() }
+}
+
+fn Painter.update(
+    mut p: Painter
+    book: sheet_model.Workbook
+    sheet: u32
+    mut fonts: drawing_text.TextFonts
+    moment: sheet_formulas.Moment
+) needs { drawing_fonts.FontFiles } {
+    p.looks.update(book, sheet, moment)
+    p.metrics.update(book, book.sheets[sheet.to_u64()], mut fonts, mut p.looks.formats)
+}
+
+/// Where the rows and columns are.
+pub fn SheetCanvas.metrics(c: SheetCanvas) -> view Metrics { c.painter.metrics }
+
+/// How a cell looks, or nothing when there is nothing to see.
+pub fn SheetCanvas.look(mut c: SheetCanvas, book: sheet_model.Workbook, row: u32, col: u32) -> Option<CellLook> { c.painter.looks.at(book, row, col) }
+
+/// What the pieces drawn so far leave out, in plain words.
+pub fn SheetCanvas.notes(c: SheetCanvas) -> Vec<str> {
+    let all = c.painter.looks.notes.clone()
+    for note in c.painter.notes.to_vec_cloned() { all.insert(note.clone()) }
+    all.to_vec_cloned()
+}
+
+/// Cells as an HTML table, see [[html_table]].
+pub fn SheetCanvas.html(mut c: SheetCanvas, book: sheet_model.Workbook, area: sheet_model.Area) -> Option<str> {
+    html_table(mut c.painter.looks, c.painter.metrics, book, area)
+}
+
+/// The cells that a piece shows, and a few after it whose text may reach back into it.
+fn Metrics.area_of(m: Metrics, piece: Piece) -> sheet_model.Area {
+    let bottom = std.num.min(m.row_at(piece.y + piece.height), sheet_model.MAX_ROWS - 1)
+    let right = std.num.min(m.col_at(piece.x + piece.width), sheet_model.MAX_COLS - 1)
+    sheet_model.Area {
+        top: std.num.min(m.row_at(piece.y), bottom)
+        left: std.num.min(m.col_at(piece.x), right)
+        bottom
+        right: std.num.min(right + REACH, sheet_model.MAX_COLS - 1)
+    }
+}
+
+/// The steps that draw a piece of the sheet, on a page of its size.
+fn SheetCanvas.page_of<S: PictureFiles>(
+    mut c: SheetCanvas
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    piece: Piece
+) -> drawing.Page needs { drawing_fonts.FontFiles } {
+    let area = c.painter.metrics.area_of(piece)
+    let options = DrawOptions { gridlines: !book.sheets[c.sheet.to_u64()].hide_gridlines, comments: true, pixel: .Some(1.0 / piece.scale) }
+    let ops: Vec<drawing.Op> = []
+    c.painter.draw(book, mut fonts, files, area, options, mut ops)
+    let page = drawing.Page { width: piece.width, height: piece.height }
+    page.ops.push(moved(c.painter.metrics.x(area.left) - piece.x, c.painter.metrics.y(area.top) - piece.y, ops))
+    page
+}
+
+fn SheetCanvas.pixels(
+    mut c: SheetCanvas
+    mut fonts: drawing_text.TextFonts
+    page: drawing.Page
+    size: PictureSize
+) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    fonts.read_pictures(page.ops)
+    c.raster.draw(page, c.painter.pictures.all, fonts, drawing_raster.Options { scale: size.scale, max_side: size.max_side }) catch {
+        drawing_raster.Error { message } => fail Error { message }
+    }
+}
+
+/// Draws a piece of the sheet.
+pub fn SheetCanvas.draw<S: PictureFiles>(
+    mut c: SheetCanvas
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    moment: sheet_formulas.Moment
+    piece: Piece
+) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    c.update(book, mut fonts, moment)?
+    let far = MAX_CELL_SIZE * sheet_model.MAX_ROWS.to_f64()
+    let own = Piece {
+        x: within(piece.x, 0.0 - far, far, 0.0)
+        y: within(piece.y, 0.0 - far, far, 0.0)
+        width: within(piece.width, 0.0, 100_000.0, 0.0)
+        height: within(piece.height, 0.0, 100_000.0, 0.0)
+        scale: within(piece.scale, 0.01, 100.0, 1.0)
+    }
+    let page = c.page_of(book, mut fonts, files, own)
+    c.pixels(mut fonts, page, PictureSize { scale: own.scale, max_side: MAX_PIECE_SIDE })?
+}
+
+/// Draws one chart, picture or shape by itself.
+pub fn SheetCanvas.draw_drawing<S: PictureFiles>(
+    mut c: SheetCanvas
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    moment: sheet_formulas.Moment
+    index: u64
+    size: PictureSize
+) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    c.update(book, mut fonts, moment)?
+    let sheet = book.sheets[c.sheet.to_u64()]
+    if index >= sheet.drawings.len() { fail Error { message: "The drawing is missing." } }
+    let place = drawing_rect(c.painter.metrics, sheet.drawings[index].anchor)
+    let ops: Vec<drawing.Op> = []
+    c.painter.drawing(book, mut fonts, files, sheet.drawings[index], drawing.Rect.new(0.0, 0.0, place.w, place.h), mut ops)
+    if ops.is_empty() { fail Error { message: "This drawing cannot be shown as a picture." } }
+    let page = drawing.Page { width: place.w, height: place.h, background: drawing.WHITE.with_alpha(0.0), ops }
+    c.pixels(mut fonts, page, size)?
+}

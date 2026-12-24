@@ -1,0 +1,239 @@
+/// Cells as an HTML table, for programs that keep the look of what is pasted.
+namespace sheet_layout
+
+/// Cells that one table may have. Larger blocks are copied as text only.
+pub const MAX_HTML_CELLS: u64 = 50_000
+/// The same for the text of a table.
+const MAX_HTML_BYTES: u64 = 64_000_000
+
+/// The first of some rows or columns from `first` on, and how many there are up to `last`.
+fn strips_in(strips: [Strip], first: u32, last: u32) -> (u64, u64) {
+    let from = strip_from(strips, first)
+    (from, strip_from(strips, last.saturating_add(1)) - from)
+}
+
+/// The place of the first strip that isn't before `index`.
+fn strip_from(strips: [Strip], index: u32) -> u64 {
+    let (low, high) = (0u64, strips.len)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if strips[middle].index < index { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+/// The cells of an area as they are shown, without hidden rows and columns. Nothing when there are too many of them, or none
+/// is in view. Links aren't in it. [[Looks.update]] and [[Metrics.update]] have to come before.
+pub fn html_table(mut looks: Looks, metrics: Metrics, book: sheet_model.Workbook, wanted: sheet_model.Area) -> Option<str> {
+    let sheet = book.sheets[looks.sheet.to_u64()]
+    // Whole rows and columns end where the content does.
+    let used = sheet.used_area() ?? sheet_model.Area {}
+    let area = wanted
+    area.bottom = std.num.min(wanted.bottom, std.num.max(used.bottom, wanted.top))
+    area.right = std.num.min(wanted.right, std.num.max(used.right, wanted.left))
+    if area.cells() > MAX_HTML_CELLS { return .None }
+    let rows = metrics.visible_rows(area.top, area.bottom, metrics.y(area.top))
+    let cols = metrics.visible_cols(area.left, area.right, metrics.x(area.left))
+    if rows.is_empty() || cols.is_empty() { return .None }
+    let merges = Merges.new(sheet.merges, area)
+    let normal = book.styles[0].font.clone()
+    let html = "<meta charset=\"utf-8\"><table style=\"border-collapse:collapse;"
+    push_font_css(mut html, normal, .None)
+    html.push("\"><colgroup>")
+    for col in cols {
+        html.push("<col style=\"width:")
+        push_tenths(mut html, col.size)
+        html.push("pt\">")
+    }
+    html.push("</colgroup><tbody>")
+    for row in rows {
+        if html.len() > MAX_HTML_BYTES { return .None }
+        html.push("<tr>")
+        merges.go_to(row.index)
+        for col in cols {
+            let cell = HtmlCell { row: row.index, col: col.index }
+            if merges.at(col.index) is .Some(m) {
+                // The first cell in view of a merge stands for all of it.
+                let (top, down) = strips_in(rows, m.top, m.bottom)
+                let (left, across) = strips_in(cols, m.left, m.right)
+                if rows[top].index != row.index || cols[left].index != col.index { continue }
+                cell = HtmlCell { row: m.top, col: m.left, down, across, last: .Some(m) }
+            }
+            push_cell(mut html, mut looks, book, cell, normal)
+        }
+        html.push("</tr>")
+    }
+    html.push("</tbody></table>")
+    .Some(html)
+}
+
+/// A cell of the table, with the one of the sheet that it shows.
+@derive(Copy)
+struct HtmlCell {
+    row: u32
+    col: u32
+    down: u64 = 1
+    across: u64 = 1
+    /// All of a merged cell.
+    last: Option<sheet_model.Area> = .None
+}
+
+fn borders_at(mut looks: Looks, book: sheet_model.Workbook, row: u32, col: u32) -> sheet_model.Borders {
+    if looks.at(book, row, col) is .Some(look) { look.style.borders } else { sheet_model.Borders {} }
+}
+
+fn push_cell(mut html: str, mut looks: Looks, book: sheet_model.Workbook, c: HtmlCell, normal: sheet_model.Font) {
+    html.push("<td")
+    if c.down > 1 { html.push(" rowspan=\"${c.down}\"") }
+    if c.across > 1 { html.push(" colspan=\"${c.across}\"") }
+    let .Some(look) = looks.at(book, c.row, c.col) else {
+        html.push("></td>")
+        return
+    }
+    let kind: sheet_model.CellKind = if book.sheets[looks.sheet.to_u64()].cell(c.row, c.col) is .Some(cell) { cell.kind } else { .Empty }
+    let css = ""
+    push_cell_css(mut css, look.style, kind, look.text.color, normal)
+    let edges = look.style.borders
+    if c.last is .Some(m) {
+        // The far sides of a merge are those of its last cells.
+        if c.down > 1 || c.across > 1 {
+            edges.right = borders_at(mut looks, book, m.top, m.right).right
+            edges.bottom = borders_at(mut looks, book, m.bottom, m.left).bottom
+        }
+    }
+    push_border_css(mut css, "top", edges.top)
+    push_border_css(mut css, "right", edges.right)
+    push_border_css(mut css, "bottom", edges.bottom)
+    push_border_css(mut css, "left", edges.left)
+    if !css.is_empty() {
+        html.push(" style=\"")
+        html.push(css)
+        html.push("\"")
+    }
+    html.push(">")
+    push_escaped(mut html, look.text.text)
+    html.push("</td>")
+}
+
+/// A number with one digit after the point.
+fn push_tenths(mut out: str, value: f64) {
+    let tenths = sheet_model.to_u64_sat(std.f64.round_ties_even(value * 10.0))
+    std.text.push_u64(mut out, tenths / 10)
+    out.push(".")
+    std.text.push_u64(mut out, tenths % 10)
+}
+
+const HEX_DIGITS: str = "0123456789abcdef"
+
+fn push_hex_color(mut css: str, color: drawing.Color) {
+    css.push("#")
+    for part in [color.r, color.g, color.b] {
+        css.push_scalar(HEX_DIGITS.byte((part >> 4).to_u64()).to_u32())
+        css.push_scalar(HEX_DIGITS.byte((part & 15).to_u64()).to_u32())
+    }
+}
+
+/// What a font sets, or only what is different from the one around it.
+fn push_font_css(mut css: str, font: sheet_model.Font, around: Option<sheet_model.Font>) {
+    let (has_name, has_size) = (true, true)
+    if around is .Some(a) {
+        has_name = a.name != font.name
+        has_size = a.size != font.size
+    }
+    if has_name {
+        // The name comes from the file, so nothing that could end the value stays in it.
+        css.push("font-family:'")
+        for c in font.name.chars() { if std.text.is_alphanumeric(c) || c == ' ' || c == '-' || c == '_' { css.push_scalar(c) } }
+        css.push("';")
+    }
+    if has_size { css.push("font-size:${sheet_model.general(within(font.size, 1.0, 409.0, 11.0))}pt;") }
+}
+
+/// The line at one side. Widths are those on a screen, which is what other spreadsheet programs tell lines apart by.
+fn push_border_css(mut css: str, side: str, edge: Option<sheet_model.Edge>) {
+    let .Some(own) = edge else { return }
+    let look = match own.style {
+        .Thin => "1px solid"
+        .Medium => "2px solid"
+        .Thick => "3px solid"
+        .Double => "3px double"
+        .Hair | .Dotted => "1px dotted"
+        .Dashed | .DashDot | .DashDotDot => "1px dashed"
+        .MediumDashed | .MediumDashDot | .MediumDashDotDot | .SlantDashDot => "2px dashed"
+    }
+    css.push("border-$side:$look ")
+    push_hex_color(mut css, own.color)
+    css.push(";")
+}
+
+fn push_cell_css(mut css: str, style: sheet_model.Style, kind: sheet_model.CellKind, own: Option<drawing.Color>, normal: sheet_model.Font) {
+    let font = style.font
+    push_font_css(mut css, font, .Some(normal.clone()))
+    if font.bold { css.push("font-weight:bold;") }
+    if font.italic { css.push("font-style:italic;") }
+    if font.underline && font.strike { css.push("text-decoration:underline line-through;") }
+    else if font.underline { css.push("text-decoration:underline;") }
+    else if font.strike { css.push("text-decoration:line-through;") }
+    let color = first_color(own, font.color)
+    if color is .Some(c) {
+        if c.r != 0 || c.g != 0 || c.b != 0 {
+            css.push("color:")
+            push_hex_color(mut css, c)
+            css.push(";")
+        }
+    }
+    if style.fill is .Some(fill) {
+        if fill.color() is .Some(c) {
+            css.push("background-color:")
+            push_hex_color(mut css, c)
+            css.push(";")
+        }
+    }
+    let across = match style.align.horizontal {
+        .Center | .CenterAcross => "center"
+        .Right => "right"
+        .Justify => "justify"
+        .General => match kind {
+            .Number => "right"
+            .Bool | .Error => "center"
+            _ => ""
+        }
+        _ => ""
+    }
+    if !across.is_empty() { css.push("text-align:$across;") }
+    // Cells of an HTML table have their text in the middle, and those of a sheet at the bottom.
+    match style.align.vertical {
+        .Top => css.push("vertical-align:top;")
+        .Center => {}
+        .Bottom => css.push("vertical-align:bottom;")
+    }
+    if !style.align.wrap { css.push("white-space:nowrap;") }
+}
+
+fn push_escaped(mut html: str, text: str) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        let is_plain = b >= ' ' && b != '&' && b != '<' && b != '>' && b != '"' && b != 0x7f && b != 0xc2
+        // Control characters after the first 128 take two bytes and begin with 0xC2.
+        let is_far = b == 0xc2 && text.byte(at + 1) < 0xa0
+        if is_plain || (b == 0xc2 && !is_far) {
+            at += 1
+            continue
+        }
+        html.push(text[from..at])
+        html.push(match b {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            '\n' => "<br>"
+            '\t' => " "
+            _ => ""
+        })
+        at += if is_far { 2 } else { 1 }
+        from = at
+    }
+    html.push(text[from..text.len()])
+}

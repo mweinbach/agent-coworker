@@ -1,5 +1,41 @@
 /// `sheet_layout`: draws sheets: cells with the looks that rules, tables and pivot tables give them, charts, shapes and slicers, as pictures and as HTML.
 ///
+/// - [[SheetCanvas]] is one sheet on a screen. Keep it, and the [[drawing_text.TextFonts]] that it draws with: it draws pieces as
+///   someone scrolls ([[SheetCanvas.draw]]), single drawings ([[SheetCanvas.draw_drawing]]) and HTML for the clipboard
+///   ([[SheetCanvas.html]]), and says where rows and columns are ([[SheetCanvas.metrics]]). It is told nothing about edits: it
+///   compares the workbook with what it saw last, block by block, and works out only what changed.
+/// - [[draw_pages]] draws a workbook as it is printed, and [[draw_range]] some cells with their headings.
+/// - [[Looks]] and [[Metrics]] are the same facts without anything drawn. Both have an `update` to call after each change.
+/// - [[resolve_chart]] gives a chart the values that its cells have now, [[draw_chart]] draws it, [[chart_scale]] and
+///   [[chart_colors]] say what its axes and series look like. [[slicer_places]] and [[first_tile]] say where the parts of a
+///   slicer are, for clicks.
+/// - Pictures are read through [[PictureFiles]], and again only when their version is another one.
+///
+/// What is kept is bounded: 150 million pixels of pictures, the numbers of at most 3 million cells for rules, and one number for
+/// each stored row.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - The caller gives the time, for `TODAY()` in rules and for the date in headers and footers, and gives each picture part a version.
+/// - Links that run code (`javascript:`, `vbscript:`, `data:`) are left out.
+/// - Text knows of merged cells left of the drawn area. When merged cells overlap, the last ones count.
+/// - Rules with the same areas read their cells once, so more of them fit below the limit. Searching for text in rules ends after 400 MB
+///   for one picture, and icon sets have at most 32 icons.
+/// - Rows lower than a tenth of a point aren't drawn, and one drawing has at most a million cells. After 4 MB of text in one drawing,
+///   each further cell shows its first 1000 bytes. Text that can't be seen isn't laid out.
+/// - Charts follow references to up to 1,048,576 cells instead of 20,000. Above that, both keep the values of the file, which don't change with
+///   an edit. All references of a chart have at most two million cells, and 2,000 names and labels are drawn.
+/// - Rows that are hidden leave out the names of a chart too, not only the values, so that they stay together.
+/// - Values of charts end at ±1e300, and those that aren't numbers are gaps. Limits of an axis that are the wrong way round, steps that
+///   aren't above zero and bases of logarithms up to 1 are ignored.
+/// - A page scale of 0 counts as 100 %, and others are kept between 10 and 400 %. Titles that leave less than 36 points for the sheet
+///   aren't repeated. Page breaks don't have to be sorted. Pages are counted without listing them all, and print areas with more than two
+///   million strips are cut off with a note.
+/// - Headers know the theme colors (`&K04-025`).
+/// - HTML of more than 64 MB isn't made.
+/// - Circles are four curves instead of eight, and nothing is drawn for empty groups and outlines without color.
+/// - [[Metrics.row_at]] and [[Metrics.col_at]] give another number for places far behind the last one.
 namespace sheet_layout
+
+/// Why something can't be drawn, in plain words.
+@derive(Eq, Show)
+pub struct Error { pub message: str }

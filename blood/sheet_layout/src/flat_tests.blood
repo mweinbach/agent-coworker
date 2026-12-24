@@ -1,0 +1,354 @@
+/// The steps of a drawing without their groups, to compare them with those of Rust.
+namespace sheet_layout
+
+/// Rust has numbers of 32 bits and rounded these.
+const FLAT_SLACK: f64 = 0.03
+
+@derive(Copy)
+struct FlatClip { left: f64, top: f64, right: f64, bottom: f64 }
+
+struct FlatStep {
+    /// What has to be the same.
+    label: str
+    /// What has to be close.
+    numbers: Vec<f64>
+    clip: Option<FlatClip> = .None
+}
+
+fn clip_with(a: Option<FlatClip>, b: FlatClip) -> FlatClip {
+    let .Some(own) = a else { return b }
+    FlatClip { left: own.left.max(b.left), top: own.top.max(b.top), right: own.right.min(b.right), bottom: own.bottom.min(b.bottom) }
+}
+
+fn bounds_of(points: [f64]) -> FlatClip {
+    let out = FlatClip { left: 1.0e18, top: 1.0e18, right: -1.0e18, bottom: -1.0e18 }
+    let i: u64 = 0
+    while i + 1 < points.len {
+        out = FlatClip { left: out.left.min(points[i]), top: out.top.min(points[i + 1]), right: out.right.max(points[i]), bottom: out.bottom.max(points[i + 1]) }
+        i += 2
+    }
+    out
+}
+
+fn path_points(path: drawing.Path, t: drawing.Transform, mut kinds: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for segment in path.segments {
+        match segment {
+            .Move(a) => {
+                kinds.push("M")
+                add_point(mut out, t.apply(a))
+            }
+            .Line(a) => {
+                kinds.push("L")
+                add_point(mut out, t.apply(a))
+            }
+            .Quad(a, b) => {
+                kinds.push("Q")
+                add_point(mut out, t.apply(a))
+                add_point(mut out, t.apply(b))
+            }
+            .Cubic(a, b, c) => {
+                kinds.push("C")
+                add_point(mut out, t.apply(a))
+                add_point(mut out, t.apply(b))
+                add_point(mut out, t.apply(c))
+            }
+            .Close => kinds.push("Z")
+        }
+    }
+    out
+}
+
+fn add_point(mut out: Vec<f64>, p: drawing.Point) {
+    out.push(p.x)
+    out.push(p.y)
+}
+
+fn hex_of(c: drawing.Color) -> str {
+    let out = ""
+    for part in [c.r, c.g, c.b, c.a] {
+        if out.len() == 6 && part == 255 { break }
+        for digit in [part / 16, part % 16] { out.push("0123456789abcdef"[digit.to_u64()..digit.to_u64() + 1]) }
+    }
+    out
+}
+
+fn length_of(t: drawing.Transform) -> f64 { (t.sx * t.sx + t.ky * t.ky).sqrt() }
+
+fn add_stops(mut label: str, mut numbers: Vec<f64>, stops: [drawing.GradientStop]) {
+    for s in stops {
+        label.push(" ${hex_of(s.color)}")
+        numbers.push(s.offset)
+    }
+}
+
+fn path_step(p: drawing.PathOp, t: drawing.Transform) -> FlatStep {
+    let label = ""
+    let numbers = path_points(p.path, t, mut label)
+    if p.fill is .Some(fill) {
+        label.push(" fill")
+        match fill {
+            .Solid(color) => label.push(" ${hex_of(color)}")
+            .Linear { from, to, stops } => {
+                label.push(" linear")
+                add_point(mut numbers, t.apply(from))
+                add_point(mut numbers, t.apply(to))
+                add_stops(mut label, mut numbers, stops)
+            }
+            .Radial { center, radius, stops } => {
+                label.push(" radial")
+                add_point(mut numbers, t.apply(center))
+                numbers.push(radius * length_of(t))
+                add_stops(mut label, mut numbers, stops)
+            }
+            .Tile { .. } => label.push(" tile")
+        }
+    }
+    if p.stroke is .Some(stroke) {
+        label.push(" stroke ${hex_of(stroke.color)}")
+        numbers.push(stroke.width * length_of(t))
+        if !stroke.dash.is_empty() || stroke.cap != .Butt || stroke.join != .Miter { label.push(" ${last_word("${stroke.cap}")} ${last_word("${stroke.join}")} ${stroke.dash.len()}") }
+        for d in stroke.dash { numbers.push(d * length_of(t)) }
+    }
+    FlatStep { label: label, numbers: numbers }
+}
+
+fn glyphs_step(run: drawing.GlyphRun, t: drawing.Transform) -> FlatStep {
+    let place = t.apply(drawing.Point.at(run.x, run.y))
+    let sum = run.glyphs.len().to_u32()
+    for g in run.glyphs { sum = sum.wrapping_mul(31).wrapping_add(g.id) }
+    FlatStep { label: "text ${run.text}|${hex_of(run.color)}|$sum", numbers: [place.x, place.y, run.width, run.size, t.sx, t.ky] }
+}
+
+fn rect_points(r: drawing.Rect, t: drawing.Transform) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for p in [drawing.Point.at(r.x, r.y), drawing.Point.at(r.x + r.w, r.y), drawing.Point.at(r.x, r.y + r.h), drawing.Point.at(r.x + r.w, r.y + r.h)] {
+        add_point(mut out, t.apply(p))
+    }
+    let b = bounds_of(out)
+    [b.left, b.top, b.right, b.bottom]
+}
+
+fn flatten(ops: [drawing.Op], t: drawing.Transform, clip: Option<FlatClip>, opacity: f64, mut out: Vec<FlatStep>) {
+    for op in ops {
+        let step = match op {
+            .Group(g) => {
+                let own = g.transform.then(t)
+                let inner = clip
+                if g.clip is .Some(path) {
+                    let kinds = ""
+                    inner = .Some(clip_with(clip, bounds_of(path_points(path, own, mut kinds))))
+                }
+                flatten(g.ops, own, inner, opacity * g.opacity, mut out)
+                continue
+            }
+            .Path(p) => {
+                if p.fill.is_none() && p.stroke.is_none() { continue }
+                path_step(p, t)
+            }
+            .Glyphs(run) => glyphs_step(run, t)
+            .Picture(p) => {
+                let numbers = rect_points(p.rect, t)
+                if p.crop is .Some(c) { for x in [c.x, c.y, c.w, c.h] { numbers.push(x) } }
+                FlatStep { label: "image", numbers: numbers }
+            }
+            .Shadow(_) => FlatStep { label: "shadow", numbers: [] }
+            .Link(l) => FlatStep { label: "link ${l.url}", numbers: rect_points(l.rect, t) }
+        }
+        if opacity < 0.999 { step.label.push(" at ${(opacity * 100.0).round()}%") }
+        step.clip = clip
+        out.push(step)
+    }
+}
+
+fn numbers_of(v: std.json.Value) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..v.len() { out.push(num_at(v, i)) }
+    out
+}
+
+fn numbers_in(v: std.json.Value, key: str) -> Vec<f64> { if v.get_view(key) is .Some(own) { numbers_of(own) } else { [] } }
+
+fn wanted_fill(fill: std.json.Value, mut step: FlatStep) {
+    step.label.push(" fill")
+    if fill.as_str() is .Some(color) {
+        step.label.push(" $color")
+        return
+    }
+    step.label.push(" ${text_at(fill, 0)}")
+    let count = fill.len()
+    if count < 2 { return }
+    for i in 1..count - 1 { step.numbers.push(num_at(fill, i)) }
+    let .Some(stops) = fill.at_view(count - 1) else { return }
+    for i in 0..stops.len() {
+        let .Some(s) = stops.at_view(i) else { continue }
+        step.label.push(" ${text_at(s, 1)}")
+        step.numbers.push(num_at(s, 0))
+    }
+}
+
+fn wanted_step(v: std.json.Value) -> FlatStep {
+    let step = FlatStep { label: "", numbers: numbers_in(v, "at") }
+    if maybe_text(v, "path") is .Some(kinds) {
+        step.label = kinds
+        if v.get_view("fill") is .Some(fill) { wanted_fill(fill, mut step) }
+        if v.get_view("stroke") is .Some(pen) {
+            step.label.push(" stroke ${text_at(pen, 0)}")
+            step.numbers.push(num_at(pen, 1))
+            if pen.len() > 2 {
+                let dash = if pen.at_view(2) is .Some(d) { numbers_of(d) } else { [] }
+                step.label.push(" ${text_at(pen, 3)} ${dash.len()}")
+                for d in dash { step.numbers.push(d) }
+            }
+        }
+    } else if maybe_text(v, "color") is .Some(color) {
+        step.label = "text ${text_in(v, "text")}|$color|${count_in(v, "ids")}"
+        if step.numbers.is_empty() { step.label = "text ${text_in(v, "text")}|$color|" } else {
+            let turn = numbers_in(v, "turn")
+            step.numbers.push(if turn.len() == 2 { turn[0] } else { 1.0 })
+            step.numbers.push(if turn.len() == 2 { turn[1] } else { 0.0 })
+        }
+    } else if v.get_view("image") is .Some(place) {
+        step.label = "image"
+        step.numbers = numbers_of(place)
+        for x in numbers_in(v, "crop") { step.numbers.push(x) }
+    } else if maybe_text(v, "link") is .Some(url) {
+        step.label = "link $url"
+    } else if v.get_view("shadow") is .Some(_) { step.label = "shadow" }
+    if maybe_num(v, "opacity") is .Some(o) { step.label.push(" at ${(o * 100.0).round()}%") }
+    let clip = numbers_in(v, "clip")
+    if clip.len() == 4 { step.clip = .Some(FlatClip { left: clip[0], top: clip[1], right: clip[2], bottom: clip[3] }) }
+    step
+}
+
+/// How many numbers from the start of a step are places, as x and y.
+fn FlatStep.place_count(s: FlatStep) -> u64 {
+    if s.label.starts_with("text ") { return 0 }
+    if s.label.starts_with("circle") || s.label.starts_with("image") || s.label.starts_with("link ") { return 4 }
+    let count: u64 = 0
+    for i in 0..s.label.len() {
+        match s.label.byte(i) {
+            'M' | 'L' => count += 2
+            'Q' => count += 4
+            'C' => count += 6
+            'Z' => {}
+            _ => break
+        }
+    }
+    std.num.min(count, s.numbers.len())
+}
+
+/// The name of a case without that of its type.
+fn last_word(name: str) -> str {
+    let at: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '.' { at = i + 1 } }
+    "${name[at..name.len()]}"
+}
+
+/// A circle of eight curves in Rust has four here, and points that nothing is drawn from aren't there.
+fn FlatStep.simplify(mut s: FlatStep) {
+    let count = s.place_count()
+    for kinds in ["MQQQQQQQQZ", "MCCCCZ"] {
+        if !s.label.starts_with(kinds) || count == 0 { continue }
+        let b = bounds_of(s.numbers.view_of()[0..count])
+        let numbers: Vec<f64> = [b.left, b.top, b.right, b.bottom]
+        for n in s.numbers.view_of()[count..s.numbers.len()] { numbers.push(n) }
+        s.numbers = numbers
+        s.label = "circle${s.label[kinds.len()..s.label.len()]}"
+        return
+    }
+    if s.label.starts_with("MM") {
+        s.numbers.drop_front(2)
+        s.label = "${s.label[1..s.label.len()]}"
+        s.simplify()
+    }
+}
+
+/// Whether it is an area without a width or a height.
+fn FlatStep.is_flat(s: FlatStep) -> bool {
+    let count = s.place_count()
+    if !s.label.contains(" fill") || s.label.contains(" stroke") || count == 0 { return false }
+    let b = bounds_of(s.numbers.view_of()[0..count])
+    b.right - b.left < 0.006 || b.bottom - b.top < 0.006
+}
+
+/// Takes away what can't be seen, and clips that cut nothing.
+fn settled(move steps: Vec<FlatStep>) -> Vec<FlatStep> {
+    let out: Vec<FlatStep> = []
+    for step in steps {
+        let own = step.clone()
+        if own.is_flat() { continue }
+        own.simplify()
+        if own.clip is .Some(c) {
+            if c.right - c.left < 0.01 || c.bottom - c.top < 0.01 { continue }
+            let count = own.place_count()
+            let b = if count > 0 { bounds_of(own.numbers.view_of()[0..count]) } else if own.numbers.len() == 6 {
+                // A text reaches this far at most, whichever way it is turned.
+                let (x, y, reach) = (own.numbers[0], own.numbers[1], own.numbers[2] + own.numbers[3] * 1.5)
+                if own.numbers[4] > 0.999 { FlatClip { left: x - own.numbers[3], top: y - own.numbers[3] * 1.2, right: x + reach, bottom: y + own.numbers[3] * 0.5 } }
+                else { FlatClip { left: x - reach, top: y - reach, right: x + reach, bottom: y + reach } }
+            } else { FlatClip { left: -1.0e18, top: -1.0e18, right: 1.0e18, bottom: 1.0e18 } }
+            if b.right < c.left || b.left > c.right || b.bottom < c.top || b.top > c.bottom { continue }
+            if b.left >= c.left - 0.02 && b.right <= c.right + 0.02 && b.top >= c.top - 0.02 && b.bottom <= c.bottom + 0.02 { own.clip = .None }
+        }
+        out.push(own)
+    }
+    out
+}
+
+fn is_close(made: FlatStep, wanted: FlatStep) -> bool {
+    // Texts in fonts of the computer that Rust ran on.
+    if wanted.numbers.is_empty() && wanted.label.ends_with("|") { return made.label.starts_with(wanted.label) }
+    if made.label != wanted.label || made.numbers.len() != wanted.numbers.len() || made.clip.is_some() != wanted.clip.is_some() { return false }
+    for i in 0..made.numbers.len() { if !((made.numbers[i] - wanted.numbers[i]).abs() <= FLAT_SLACK) { return false } }
+    if made.clip is .Some(a) {
+        if wanted.clip is .Some(b) {
+            return (a.left - b.left).abs() <= FLAT_SLACK && (a.top - b.top).abs() <= FLAT_SLACK && (a.right - b.right).abs() <= FLAT_SLACK && (a.bottom - b.bottom).abs() <= FLAT_SLACK
+        }
+    }
+    true
+}
+
+fn FlatStep.words(s: FlatStep) -> str {
+    let out = s.label.clone()
+    for n in s.numbers { out.push(" ${(n * 100.0).round() / 100.0}") }
+    if s.clip is .Some(c) { out.push(" in ${c.left}..${c.right}, ${c.top}..${c.bottom}") }
+    out
+}
+
+/// What is different, in words. Nothing if the steps are the same, one after the other.
+fn steps_differ(ops: [drawing.Op], wanted: std.json.Value) -> str {
+    let flat: Vec<FlatStep> = []
+    flatten(ops, drawing.Transform.identity(), .None, 1.0, mut flat)
+    let made = settled(move flat)
+    let read: Vec<FlatStep> = []
+    for i in 0..wanted.len() { if wanted.at_view(i) is .Some(v) { read.push(wanted_step(v)) } }
+    let other = settled(move read)
+    let is_used = Vec.filled(made.len(), false)
+    let out = ""
+    let (missing, last, turned): (u64, u64, u64) = (0, 0, 0)
+    for w in other {
+        let found: Option<u64> = .None
+        for i in 0..made.len() {
+            if !is_used[i] && is_close(made[i], w) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(at) = found else {
+            missing += 1
+            if missing <= 4 { out.push("\n    wanted ${w.words()}") }
+            continue
+        }
+        is_used[at] = true
+        if at < last { turned += 1 } else { last = at }
+    }
+    let extra: u64 = 0
+    for i in 0..made.len() {
+        if is_used[i] { continue }
+        extra += 1
+        if extra <= 4 { out.push("\n    made   ${made[i].words()}") }
+    }
+    if missing + extra + turned == 0 { return "" }
+    "$missing missing, $extra more, $turned in another order, of ${other.len()}$out"
+}

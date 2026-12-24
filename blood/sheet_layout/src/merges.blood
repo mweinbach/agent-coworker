@@ -1,0 +1,145 @@
+/// Merged cells, however many there are and however they overlap in a broken file.
+namespace sheet_layout
+
+/// Columns that start or stop to be covered at a row.
+@derive(Copy)
+struct MergeEvent { row: u32, left: u32, right: u32, starts: bool }
+
+/// Tells whether cells are merged when they are asked for from top to bottom.
+@derive(Default)
+struct MergeSweep {
+    events: Vec<MergeEvent> = []
+    next: u64 = 0
+    is_ready: bool = false
+    /// Sums over columns, as a tree: how many merged areas start before a column and end after it.
+    tree: Vec<i32> = []
+}
+
+/// `row` never goes back.
+fn MergeSweep.covers(mut s: MergeSweep, merges: [sheet_model.Area], row: u32, col: u32) -> bool {
+    if merges.len == 0 { return false }
+    if !s.is_ready {
+        s.is_ready = true
+        s.tree = Vec.filled(sheet_model.MAX_COLS.to_u64() + 2, 0i32)
+        for m in merges {
+            if m.right < m.left || m.bottom < m.top { continue }
+            s.events.push(MergeEvent { row: m.top, left: m.left, right: m.right, starts: true })
+            s.events.push(MergeEvent { row: m.bottom.saturating_add(1), left: m.left, right: m.right, starts: false })
+        }
+        s.events.sort_unstable_by() { a, b => a.row.cmp(b.row) }
+    }
+    while s.next < s.events.len() && s.events[s.next].row <= row {
+        let e = s.events[s.next]
+        let by: i32 = if e.starts { 1 } else { -1 }
+        s.add(e.left, by)
+        s.add(e.right.saturating_add(1), 0 - by)
+        s.next += 1
+    }
+    let at = std.num.min(col.to_u64() + 1, s.tree.len() - 1)
+    let sum: i32 = 0
+    while at > 0 {
+        sum += s.tree[at]
+        at = at & at - 1
+    }
+    sum > 0
+}
+
+fn MergeSweep.add(mut s: MergeSweep, col: u32, by: i32) {
+    let at = col.to_u64() + 1
+    while at < s.tree.len() {
+        s.tree[at] += by
+        at += at & (~at + 1)
+    }
+}
+
+/// Merged areas that are looked at in one drawing. A page has room for fewer.
+const MAX_MERGES: u64 = 50_000
+
+/// The merged areas in what is drawn, asked for from top to bottom. Where some overlap, the last one counts.
+struct Merges {
+    area: sheet_model.Area
+    /// Those that touch the area.
+    all: Vec<sheet_model.Area>
+    /// For each column of the area the merged area in the row, by its place plus one.
+    owners: Vec<u32>
+    /// Whether an area has a cell of its own.
+    is_seen: Vec<bool>
+    /// Columns to the next one without an owner, while the owners are found.
+    skips: Vec<u32>
+    /// The places of all in the order of their first rows, and the next one of them.
+    order: Vec<u32>
+    next: u64 = 0
+    /// The places of those in the row, the last one first, and the first row where one of them ends.
+    open: Vec<u32> = []
+    next_end: u32 = 0
+}
+
+fn Merges.new(merges: [sheet_model.Area], area: sheet_model.Area) -> Merges {
+    let all: Vec<sheet_model.Area> = []
+    for m in merges { if m.right >= m.left && m.bottom >= m.top && m.touches(area) { all.push(m) } }
+    if all.len() > MAX_MERGES { all.drop_front(all.len() - MAX_MERGES) }
+    let order: Vec<u32> = []
+    for i in 0..all.len() { order.push(i.to_u32()) }
+    order.sort_unstable_by() { a, b => all[a.to_u64()].top.cmp(all[b.to_u64()].top) }
+    let seen: Vec<bool> = Vec.filled(all.len(), false)
+    Merges { area, all, owners: [], is_seen: seen, skips: [], order }
+}
+
+/// Goes to a row of the area, which is never above the one before.
+fn Merges.go_to(mut m: Merges, row: u32) {
+    if m.all.is_empty() { return }
+    let changed = m.owners.is_empty()
+    if !m.open.is_empty() && m.next_end < row {
+        let kept: Vec<u32> = []
+        for i in m.open { if m.all[i.to_u64()].bottom >= row { kept.push(i) } }
+        m.open = kept
+        changed = true
+    }
+    let is_new = false
+    while m.next < m.order.len() && m.all[m.order[m.next].to_u64()].top <= row {
+        if m.all[m.order[m.next].to_u64()].bottom >= row {
+            m.open.push(m.order[m.next])
+            is_new = true
+        }
+        m.next += 1
+    }
+    if is_new { m.open.sort_unstable_by() { a, b => b.cmp(a) } }
+    if !is_new && !changed { return }
+    m.next_end = std.u32.MAX
+    for i in m.open { m.next_end = std.num.min(m.next_end, m.all[i.to_u64()].bottom) }
+    m.find_owners()
+}
+
+fn Merges.find_owners(mut m: Merges) {
+    let count = m.area.cols().to_u64()
+    m.owners = Vec.filled(count, 0u32)
+    m.skips = Vec.filled(count + 1, 0u32)
+    for at in m.open {
+        let own = m.all[at.to_u64()]
+        let col = (std.num.max(own.left, m.area.left) - m.area.left).to_u64()
+        let end = (std.num.min(own.right, m.area.right) - m.area.left).to_u64()
+        let from = col
+        while col <= end {
+            if m.owners[col] == 0 {
+                m.owners[col] = at + 1
+                m.is_seen[at.to_u64()] = true
+                col += 1
+            } else {
+                // Everything from here to the end of the owner that is there is taken.
+                col += std.num.max(m.skips[col].to_u64(), 1)
+            }
+        }
+        // The next one that comes here jumps over all of it.
+        m.skips[from] = std.num.max(m.skips[from], (end + 1 - from).to_u32())
+    }
+}
+
+/// The place of the merged area that a cell of the row belongs to.
+fn Merges.place(m: Merges, col: u32) -> Option<u64> {
+    if m.all.is_empty() || col < m.area.left || col > m.area.right { return .None }
+    let owner = m.owners[(col - m.area.left).to_u64()]
+    if owner == 0 { .None } else { .Some((owner - 1).to_u64()) }
+}
+
+/// The merged area that a cell of the row belongs to.
+fn Merges.at(m: Merges, col: u32) -> Option<sheet_model.Area> { if m.place(col) is .Some(at) { .Some(m.all[at]) } else { .None } }

@@ -1,0 +1,402 @@
+/// The cells that a conditional format is for: their numbers and their contents in order, kept for each block of rows.
+namespace sheet_layout
+
+/// Pairs of blocks and areas that one list of areas may have. More is a file that wants to be slow.
+const MAX_SET_PARTS: u64 = 1_000_000
+
+/// What the rules of a set ask for.
+@derive(Copy, Eq, Default)
+struct Wanted {
+    numbers: bool = false
+    /// The keys of [[content_key]].
+    keys: bool = false
+}
+
+/// What one block of rows adds to a [[CellSet]].
+@derive(Default)
+struct SetPart {
+    /// The [[sheet_model.Block.id]] that it was read from.
+    id: u64 = 0
+    /// Which cells of the block are in the set, whatever rows it is at.
+    shape: u64 = 0
+    count: u64 = 0
+    /// What was read. The lists are sorted.
+    has: Wanted = Wanted {}
+    numbers: Vec<u64> = []
+    keys: Vec<u64> = []
+}
+
+/// The cells in a list of areas. Rules with the same areas share one.
+@derive(Default)
+struct CellSet {
+    areas: Vec<sheet_model.Area> = []
+    parts: Vec<SetPart> = []
+    count: u64 = 0
+    /// Whether the areas are cut into more pieces than is sane.
+    is_scattered: bool = false
+    wanted: Wanted = Wanted {}
+    /// The numbers in the form of [[order_bits]], sorted.
+    numbers: Vec<u64> = []
+    keys: Vec<u64> = []
+    average: Option<Average> = .None
+}
+
+@derive(Copy)
+struct Average { mean: f64, spread: f64 }
+
+/// The blocks and which cells of them belong to a set, in the order of the blocks.
+@derive(Copy)
+struct SetPlace { block: u32, area: u32 }
+
+/// Numbers as bits that have the same order: negative zero comes before zero, and what is not a number at the ends.
+@inline
+fn order_bits(v: f64) -> u64 {
+    let bits = v.to_bits()
+    if bits >> 63 != 0 { ~bits } else { bits | SIGN_BIT }
+}
+
+@inline
+fn from_order_bits(bits: u64) -> f64 { std.f64.from_bits(if bits >> 63 != 0 { bits ^ SIGN_BIT } else { ~bits }) }
+
+const SIGN_BIT: u64 = 0x8000_0000_0000_0000
+
+@inline
+@overflow(wrap)
+fn blend_hash(h: u64, x: u64) -> u64 {
+    let v = (h ^ x) * 0x9E37_79B9_7F4A_7C15
+    (v ^ v >> 29) * 0xBF58_476D_1CE4_E5B9
+}
+
+/// Cells with the same key have the same content for people who look for duplicates: numbers that are shown with the same
+/// digits, and texts in any case. Empty cells have none.
+fn content_key(rows: sheet_model.Rows, cell: sheet_model.Cell) -> Option<u64> {
+    match cell.kind {
+        .Empty => .None
+        .Number => .Some(blend_hash(1, shown_number(cell.number() ?? 0.0).to_bits()))
+        .Text => .Some(blend_hash(2, lower_hash(rows.text(cell))))
+        .Bool => .Some(blend_hash(3, if cell.bool() ?? false { 1 } else { 0 }))
+        .Error => {
+            let name = (cell.error() ?? sheet_model.ErrorKind.Value).name()
+            .Some(blend_hash(4, lower_hash(name)))
+        }
+    }
+}
+
+/// The number that the digits stand for that the General format shows.
+fn shown_number(v: f64) -> f64 {
+    let size = v.abs()
+    // Whole numbers are shown with all of their digits up to here. Adding zero makes a zero of a negative one.
+    if size < 1e11 && v.trunc() == v { return v + 0.0 }
+    if !v.is_finite() { return std.f64.INFINITY }
+    sheet_model.parse_float(sheet_model.general(v)) ?? v
+}
+
+/// A hash of the text in small letters.
+fn lower_hash(text: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 0x80 { return hash_bytes(std.text.lower(text)) }
+        h = hash_byte(h, sheet_model.ascii_lower(b))
+    }
+    blend_hash(h, text.len())
+}
+
+fn hash_bytes(text: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..text.len() { h = hash_byte(h, text.byte(i)) }
+    blend_hash(h, text.len())
+}
+
+@inline
+@overflow(wrap)
+fn hash_byte(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 0x100_0000_01b3 }
+
+/// The places where the areas touch blocks. Nothing when there are too many.
+fn CellSet.places(s: CellSet, rows: sheet_model.Rows) -> Option<Vec<SetPlace>> {
+    let found: Vec<u64> = []
+    let blocks = rows.blocks()
+    if blocks.len == 0 { return .Some([]) }
+    for i in 0..s.areas.len() {
+        let area = s.areas[i]
+        if area.bottom < area.top || area.right < area.left { continue }
+        for b in rows.block_of(area.top)..=rows.block_of(area.bottom) {
+            if blocks[b].first() > area.bottom || blocks[b].last() < area.top { continue }
+            if found.len() == MAX_SET_PARTS { return .None }
+            found.push(b << 32 | i)
+        }
+    }
+    if s.areas.len() > 1 { sort_bits(mut found) }
+    .Some([SetPlace { block: (f >> 32).to_u32(), area: (f & 0xffff_ffff).to_u32() } for f in found])
+}
+
+/// How `area` lies in a block, as a number.
+fn piece_shape(h: u64, area: sheet_model.Area, first: u32) -> u64 {
+    let top: u64 = if area.top <= first { 0 } else { (area.top - first).to_u64() }
+    // A block is never longer than a sheet, so what goes on below it is all the same.
+    let bottom = area.bottom.to_u64() + 1 - first.to_u64()
+    blend_hash(blend_hash(h, top << 32 | bottom), area.left.to_u64() << 32 | area.right.to_u64())
+}
+
+/// The areas of a block with their last rows cut, so that its shape doesn't depend on what lies below.
+fn cut_area(area: sheet_model.Area, block: sheet_model.Block) -> sheet_model.Area {
+    sheet_model.Area { top: std.num.max(area.top, block.first()), bottom: std.num.min(area.bottom, block.last()), ..area }
+}
+
+/// Reads the cells again whose blocks changed. Gives false, and keeps no values, when there are more cells than `limit`.
+fn CellSet.update(mut s: CellSet, rows: sheet_model.Rows, limit: u64, wanted: Wanted) -> bool {
+    let places = s.places(rows)
+    let old = std.mem.take(mut s.parts)
+    s.count = 0
+    s.is_scattered = places.is_none()
+    let gone = SetPart {}
+    let next_old: u64 = 0
+    if places is .Some(all) {
+        let blocks = rows.blocks()
+        let at: u64 = 0
+        while at < all.len() && s.count <= limit {
+            let block = blocks[all[at].block.to_u64()]
+            let end = at
+            let shape: u64 = 7
+            while end < all.len() && all[end].block == all[at].block {
+                shape = piece_shape(shape, cut_area(s.areas[all[end].area.to_u64()], block), block.first())
+                end += 1
+            }
+            let same = next_old
+            while same < old.len() && (old[same].id != block.id() || old[same].shape != shape) { same += 1 }
+            let part = SetPart { id: block.id(), shape }
+            if same < old.len() {
+                while next_old < same {
+                    gone.add_values(old[next_old])
+                    next_old += 1
+                }
+                part = std.mem.take(mut old[same])
+                next_old = same + 1
+            } else {
+                for i in at..end { part.count += count_piece(block, s.areas[all[i].area.to_u64()]) }
+            }
+            s.count += part.count
+            s.parts.push(part)
+            at = end
+        }
+    }
+    while next_old < old.len() {
+        gone.add_values(old[next_old])
+        next_old += 1
+    }
+    if s.is_scattered || s.count > limit {
+        for part in mut s.parts { part = SetPart { id: part.id, shape: part.shape, count: part.count } }
+        s.numbers = []
+        s.keys = []
+        s.average = .None
+        return false
+    }
+    let fresh = SetPart {}
+    let all = places ?? []
+    let at: u64 = 0
+    for p in 0..s.parts.len() {
+        let from = at
+        while at < all.len() && all[at].block == all[from].block { at += 1 }
+        let has = s.parts[p].has
+        if (has.numbers || !wanted.numbers) && (has.keys || !wanted.keys) { continue }
+        let block = rows.blocks()[all[from].block.to_u64()]
+        let made = SetPart { has: Wanted { numbers: wanted.numbers && !has.numbers, keys: wanted.keys && !has.keys } }
+        for i in from..at { made.read_piece(rows, block, s.areas[all[i].area.to_u64()]) }
+        sort_bits(mut made.numbers)
+        sort_bits(mut made.keys)
+        fresh.add_values(made)
+        if made.has.numbers { s.parts[p].numbers = std.mem.take(mut made.numbers) }
+        if made.has.keys { s.parts[p].keys = std.mem.take(mut made.keys) }
+        s.parts[p].has = Wanted { numbers: has.numbers || wanted.numbers, keys: has.keys || wanted.keys }
+    }
+    if !wanted.numbers && s.wanted.numbers { s.forget_numbers() }
+    if !wanted.keys && s.wanted.keys { s.forget_keys() }
+    s.wanted = wanted
+    if wanted.numbers && !(gone.numbers.is_empty() && fresh.numbers.is_empty()) {
+        s.average = .None
+        if gone.numbers.len() + fresh.numbers.len() > s.numbers.len() / 8 {
+            s.numbers.clear()
+            for part in s.parts { s.numbers.append_copy(part.numbers) }
+            sort_bits(mut s.numbers)
+        } else {
+            replace_sorted(mut s.numbers, mut gone.numbers, mut fresh.numbers)
+        }
+    }
+    if wanted.keys && !(gone.keys.is_empty() && fresh.keys.is_empty()) {
+        if gone.keys.len() + fresh.keys.len() > s.keys.len() / 8 {
+            s.keys.clear()
+            for part in s.parts { s.keys.append_copy(part.keys) }
+            sort_bits(mut s.keys)
+        } else {
+            replace_sorted(mut s.keys, mut gone.keys, mut fresh.keys)
+        }
+    }
+    true
+}
+
+fn CellSet.forget_numbers(mut s: CellSet) {
+    s.numbers = []
+    s.average = .None
+    for part in mut s.parts {
+        part.numbers = []
+        part.has.numbers = false
+    }
+}
+
+fn CellSet.forget_keys(mut s: CellSet) {
+    s.keys = []
+    for part in mut s.parts {
+        part.keys = []
+        part.has.keys = false
+    }
+}
+
+fn SetPart.add_values(mut p: SetPart, other: SetPart) {
+    p.numbers.append_copy(other.numbers)
+    p.keys.append_copy(other.keys)
+}
+
+/// How many cells of a block are in an area.
+fn count_piece(block: sheet_model.Block, area: sheet_model.Area) -> u64 {
+    if block.stored() is .Some(stored) {
+        if area.covers(stored) { return block.cell_count() }
+        if !area.touches(stored) { return 0 }
+    } else {
+        return 0
+    }
+    let count: u64 = 0
+    for i in 0..block.len() {
+        let row = block.number(i)
+        if row >= area.top && row <= area.bottom { count += block.row(i).cells_in(area.left, area.right).len }
+    }
+    count
+}
+
+fn SetPart.read_piece(mut p: SetPart, rows: sheet_model.Rows, block: sheet_model.Block, area: sheet_model.Area) {
+    for i in 0..block.len() {
+        let row = block.number(i)
+        if row < area.top || row > area.bottom { continue }
+        for cell in block.row(i).cells_in(area.left, area.right) {
+            if p.has.numbers {
+                if cell.number() is .Some(v) { p.numbers.push(order_bits(v)) }
+            }
+            if p.has.keys {
+                if content_key(rows, cell) is .Some(key) { p.keys.push(key) }
+            }
+        }
+    }
+}
+
+/// Takes `gone` out of a sorted list, which has all of it, and puts `fresh` in.
+fn replace_sorted(mut list: Vec<u64>, mut gone: Vec<u64>, mut fresh: Vec<u64>) {
+    sort_bits(mut gone)
+    sort_bits(mut fresh)
+    let made: Vec<u64> = Vec.with_capacity(list.len() + fresh.len())
+    let (g, f) = (0u64, 0u64)
+    for x in list {
+        if g < gone.len() && gone[g] == x {
+            g += 1
+            continue
+        }
+        while f < fresh.len() && fresh[f] <= x {
+            made.push(fresh[f])
+            f += 1
+        }
+        made.push(x)
+    }
+    while f < fresh.len() {
+        made.push(fresh[f])
+        f += 1
+    }
+    list = made
+}
+
+/// Sorts numbers by their bytes, from the last one to the first.
+fn sort_bits(mut list: Vec<u64>) {
+    let n = list.len()
+    if n < 256 {
+        list.sort_unstable()
+        return
+    }
+    let is_sorted = true
+    let (all_or, all_and) = (0u64, std.u64.MAX)
+    let before: u64 = 0
+    for x in list {
+        if x < before { is_sorted = false }
+        before = x
+        all_or |= x
+        all_and &= x
+    }
+    if is_sorted { return }
+    let differs = all_or ^ all_and
+    let other: Vec<u64> = Vec.filled(n, 0u64)
+    for turn in 0..8u64 {
+        let shift = turn * 8
+        if (differs >> shift & 0xff) == 0 { continue }
+        let starts: [u64; 257] = [0u64; 257]
+        for x in list { starts[(x >> shift & 0xff) + 1] += 1 }
+        for i in 1..257u64 { starts[i] += starts[i - 1] }
+        for x in list {
+            let digit = x >> shift & 0xff
+            other[starts[digit]] = x
+            starts[digit] += 1
+        }
+        std.mem.swap(mut list, mut other)
+    }
+}
+
+/// Where `x` is or would be in a sorted list.
+fn lower_place(list: [u64], x: u64) -> u64 {
+    let (low, high) = (0u64, list.len)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if list[middle] < x { low = middle + 1 } else { high = middle }
+    }
+    low
+}
+
+fn CellSet.number(s: CellSet, at: u64) -> f64 { from_order_bits(s.numbers[at]) }
+
+/// The mean of the numbers, and the sum of the squares of what they are away from it.
+fn CellSet.averages(mut s: CellSet) -> Average {
+    if s.average is .Some(known) { return known }
+    let sum: f64 = 0.0
+    for bits in s.numbers { sum += from_order_bits(bits) }
+    let mean = sum / std.num.max(s.numbers.len(), 1).to_f64()
+    let spread: f64 = 0.0
+    for bits in s.numbers {
+        let away = from_order_bits(bits) - mean
+        spread += away * away
+    }
+    let made = Average { mean, spread }
+    s.average = .Some(made)
+    made
+}
+
+/// How often a key is there: not at all, once, or more often.
+fn CellSet.times(s: CellSet, key: u64) -> u64 {
+    let at = lower_place(s.keys, key)
+    if at >= s.keys.len() || s.keys[at] != key { return 0 }
+    if at + 1 < s.keys.len() && s.keys[at + 1] == key { 2 } else { 1 }
+}
+
+/// The value at a part of the sorted numbers, between its two neighbors when it falls between them.
+fn CellSet.percentile(s: CellSet, part: f64) -> Option<f64> {
+    if s.numbers.is_empty() { return .None }
+    let last = s.numbers.len() - 1
+    let at = within(part, 0.0, 1.0, 0.0) * last.to_f64()
+    let whole = std.num.min(at.to_u64(), last)
+    let between = at - at.trunc()
+    let low = s.number(whole)
+    if between == 0.0 { return .Some(low) }
+    .Some(low + (s.number(std.num.min(whole + 1, last)) - low) * between)
+}
+
+/// The number between two others, and `other` for what isn't a number.
+@inline
+fn within(x: f64, low: f64, high: f64, other: f64) -> f64 {
+    if x >= low && x <= high { return x }
+    if x < low { return low }
+    if x > high { return high }
+    other
+}

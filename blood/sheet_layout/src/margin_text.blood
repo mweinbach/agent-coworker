@@ -1,0 +1,143 @@
+/// Headers and footers of pages.
+namespace sheet_layout
+
+const HEADER_MARGIN: f64 = 21.6
+/// The most bytes of a header or footer that are read. Excel allows 255 characters.
+const MAX_MARGIN_TEXT: u64 = 10_000
+
+@derive(Copy, Eq)
+enum MarginPlace { Header, Footer }
+
+/// What the codes in headers stand for.
+struct MarginFacts {
+    page: u64
+    pages: u64
+    sheet: str
+    file: str
+    /// The time of the drawing as a serial number.
+    now: f64
+}
+
+/// The name of a file without its folders.
+fn base_name(path: str) -> view str {
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != '/' && path.byte(at - 1) != '\\' { at -= 1 }
+    path[at..path.len()]
+}
+
+/// What a code is replaced with, or nothing for one that changes how the text looks.
+fn MarginFacts.text_for(f: MarginFacts, code: u32, date1904: bool) -> Option<str> {
+    match code {
+        '&' => .Some("&")
+        'P' => .Some("${f.page}")
+        'N' => .Some("${f.pages}")
+        'D' => .Some(sheet_model.format_value("m/d/yyyy", .Number(f.now), date1904).text)
+        'T' => .Some(sheet_model.format_value("h:mm AM/PM", .Number(f.now), date1904).text)
+        'A' => .Some(f.sheet.clone())
+        'F' => .Some("${base_name(f.file)}")
+        _ => .None
+    }
+}
+
+/// Takes a header apart while it is read.
+struct MarginReader { text: str, at: u64 = 0 }
+
+fn MarginReader.next(mut r: MarginReader) -> Option<u32> {
+    if r.at >= r.text.len() { return .None }
+    let c = std.text.decode_char(r.text, r.at)
+    r.at += c.len
+    .Some(c.c)
+}
+
+/// The next characters while they are digits, at most `most`.
+fn MarginReader.digits(mut r: MarginReader, most: u64, is_hex: bool) -> str {
+    let from = r.at
+    while r.at < r.text.len() && r.at - from < most {
+        let b = r.text.byte(r.at)
+        let is_digit = (b >= '0' && b <= '9') || (is_hex && ((b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')))
+        if !is_digit { break }
+        r.at += 1
+    }
+    "${r.text[from..r.at]}"
+}
+
+/// The color after `&K`: six hex digits, or a color of the theme with its tint, such as `04-025`.
+fn MarginReader.color(mut r: MarginReader, theme: sheet_model.Theme) -> Option<drawing.Color> {
+    let hex = r.digits(6, true)
+    if hex.len() != 2 || r.at >= r.text.len() { return drawing.Color.from_hex(hex) }
+    let sign = r.text.byte(r.at)
+    if sign != '+' && sign != '-' { return .None }
+    r.at += 1
+    let tint = (sheet_model.parse_float(r.digits(3, false)) ?? 0.0) / 100.0
+    let index = sheet_model.parse_count(hex) ?? return .None
+    if index >= theme.colors.len() { return .None }
+    .Some(sheet_parts.tint(theme.colors[index], within(if sign == '-' { 0.0 - tint } else { tint }, -1.0, 1.0, 0.0)))
+}
+
+/// Draws a header or footer, whose text has codes such as `&C` for its middle part.
+fn draw_margin_text(
+    text: str
+    place: MarginPlace
+    paper: Paper
+    book: sheet_model.Workbook
+    facts: MarginFacts
+    mut fonts: drawing_text.TextFonts
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let base = drawing_text.TextStyle { family: "Calibri" }
+    // Left, middle and right.
+    let parts: [Vec<drawing_text.TextRun>; 3] = [[], [], []]
+    let part: u64 = 1
+    let style = base.clone()
+    let run = ""
+    let r = MarginReader { text: "${text_start(text, MAX_MARGIN_TEXT)}" }
+    while r.next() is .Some(c) {
+        if c != '&' {
+            run.push_scalar(c)
+            continue
+        }
+        let .Some(code) = r.next() else { break }
+        if facts.text_for(code, book.date1904) is .Some(own) {
+            run.push(own)
+            continue
+        }
+        if !run.is_empty() { parts[part].push(drawing_text.TextRun { text: std.mem.replace(mut run, ""), style: style.clone() }) }
+        match code {
+            'L' | 'C' | 'R' => {
+                part = if code == 'L' { 0 } else if code == 'C' { 1 } else { 2 }
+                style = base.clone()
+            }
+            'B' => style.emphasis.bold = !style.emphasis.bold
+            'I' => style.emphasis.italic = !style.emphasis.italic
+            'U' | 'E' => style.underline = !style.underline
+            'S' => style.strike = !style.strike
+            '"' => {
+                let font = ""
+                while r.next() is .Some(own) {
+                    if own == '"' { break }
+                    font.push_scalar(own)
+                }
+                let comma = font.find(",") ?? font.len()
+                let look = font[comma..font.len()]
+                if font[0..comma] != "-" { style.family = "${font[0..comma]}" }
+                style.emphasis = drawing_fonts.Emphasis { bold: look.contains("Bold"), italic: look.contains("Italic") }
+            }
+            'K' => style.color = r.color(book.theme) ?? style.color
+            _ => {
+                if code >= '0' && code <= '9' {
+                    r.at -= 1
+                    style.size = within(sheet_model.parse_float(r.digits(MAX_MARGIN_TEXT, false)) ?? 11.0, 1.0, 100.0, 11.0)
+                }
+            }
+        }
+    }
+    if !run.is_empty() { parts[part].push(drawing_text.TextRun { text: run, style }) }
+    let aligns: [drawing_text.Align; 3] = [.Left, .Center, .Right]
+    for i in 0..3u64 {
+        if parts[i].is_empty() { continue }
+        let options = drawing_text.ParagraphOptions { width: .Some(paper.width - paper.left - paper.right), align: aligns[i] }
+        let layout = drawing_text.layout_paragraph(mut fonts, parts[i], options)
+        let y = if place == .Header { HEADER_MARGIN } else { paper.height - HEADER_MARGIN - layout.height }
+        layout.draw(drawing.Point.at(paper.left, y), mut out)
+    }
+}

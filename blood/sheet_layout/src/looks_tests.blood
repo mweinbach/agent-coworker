@@ -1,0 +1,111 @@
+namespace sheet_layout
+
+fn grey(x: u8) -> drawing.Color { drawing.Color.rgb(x, x, x) }
+
+fn rule_on(area: str, move kind: sheet_model.CondKind, nth: u8) -> sheet_model.CondRule {
+    sheet_model.CondRule {
+        areas: [area_of(area)], kind: kind, priority: nth.to_i64(),
+        change: sheet_model.StyleChange { fill: .Some(.Solid(grey(nth + 1))) },
+    }
+}
+
+fn numbers_book() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    let row: u32 = 0
+    for v in [1.0f64, 2.0, 3.0, 4.0, 4.0] {
+        sheet.rows.set_value(row, 0, .Number(v))
+        row += 1
+    }
+    sheet.rows.set_value(0, 1, .Text("Late order"))
+    sheet.rows.set_value(1, 1, .Error(.Na))
+    book.sheets.push(sheet)
+    book
+}
+
+fn looks_of(book: sheet_model.Workbook) -> Looks {
+    let looks = Looks.new()
+    looks.update(book, 0, sheet_formulas.Moment {})
+    looks
+}
+
+fn fill_at(mut looks: Looks, book: sheet_model.Workbook, row: u32, col: u32) -> Option<sheet_model.CellFill> {
+    let .Some(look) = looks.at(book, row, col) else { return .None }
+    look.style.fill.clone()
+}
+
+/// The numbers of the rows that a rule fills.
+fn filled_rows(move kind: sheet_model.CondKind, area: str) -> Vec<u32> {
+    let book = numbers_book()
+    book.sheets[0].conditional.push(rule_on(area, kind, 0))
+    let looks = looks_of(book)
+    let own = area_of(area)
+    let out: Vec<u32> = []
+    for row in own.top..=own.bottom { if fill_at(mut looks, book, row, own.left).is_some() { out.push(row + 1) } }
+    out
+}
+
+test "rules pick the right cells" {
+    assert filled_rows(.CellIs { operator: "greaterThan", formulas: ["2"] }, "A1:A5") == [3, 4, 5]
+    assert filled_rows(.CellIs { operator: "between", formulas: ["3", "2"] }, "A1:A5") == [2, 3]
+    assert filled_rows(.CellIs { operator: "equal", formulas: ["$$A$$4"] }, "A1:A5") == [4, 5]
+    assert filled_rows(.Expression("A1>A2-0.5"), "A1:A5") == [4, 5]
+    assert filled_rows(.Top { rank: 2, percent: false, bottom: false }, "A1:A5") == [4, 5]
+    assert filled_rows(.Top { rank: 40, percent: true, bottom: true }, "A1:A5") == [1, 2]
+    assert filled_rows(.AboveAverage { above: true, or_equal: false, deviations: 0 }, "A1:A5") == [3, 4, 5]
+    assert filled_rows(.Duplicates { unique: false }, "A1:A5") == [4, 5]
+    assert filled_rows(.Duplicates { unique: true }, "A1:A5") == [1, 2, 3]
+    assert filled_rows(.Text { operator: "contains", text: "LATE" }, "B1:B3") == [1]
+    assert filled_rows(.Errors(true), "B1:B3") == [2]
+    assert filled_rows(.Blanks(true), "B1:B3") == [3]
+}
+
+test "the first rule wins, and stop ends the list" {
+    let book = numbers_book()
+    for nth in [0u8, 1] { book.sheets[0].conditional.push(rule_on("A1:A5", .Expression("TRUE"), nth)) }
+    book.sheets[0].conditional[1].change.bold = .Some(true)
+    let looks = looks_of(book)
+    assert fill_at(mut looks, book, 0, 0) == .Some(.Solid(grey(1)))
+    if looks.at(book, 0, 0) is .Some(look) { assert look.style.font.bold } else { assert false }
+    book.sheets[0].conditional[0].stop = true
+    looks.update(book, 0, sheet_formulas.Moment {})
+    if looks.at(book, 0, 0) is .Some(look) { assert !look.style.font.bold } else { assert false }
+}
+
+test "scales, bars and icons follow the values" {
+    let book = numbers_book()
+    let points: Vec<sheet_model.ColorPoint> = [sheet_model.ColorPoint { at: .Min, color: grey(0) }, sheet_model.ColorPoint { at: .Max, color: grey(240) }]
+    book.sheets[0].conditional = [
+        rule_on("A1:A5", .ColorScale(points), 0), rule_on("A1:A5", .DataBar { low: .Min, high: .Max, color: grey(9), show_value: true }, 1),
+        rule_on("A1:A5", .IconSet { name: "3Arrows", thresholds: [.Percent(0.0), .Percent(33.0), .Percent(67.0)], reverse: false, show_value: false }, 2),
+    ]
+    let looks = looks_of(book)
+    if looks.at(book, 1, 0) is .Some(look) {
+        assert look.style.fill == .Some(.Solid(grey(80)))
+        assert look.bar == .Some(Bar { start: 0.0, end: 0.5, color: grey(9) })
+        if look.icon is .Some(icon) { assert icon.shape == .Arrow(0.0) } else { assert false }
+        assert look.text.text == ""
+    } else { assert false }
+}
+
+test "table styles stay below the style of the cell" {
+    let book = numbers_book()
+    book.styles.push(sheet_model.Style { fill: .Some(.Solid(grey(7))) })
+    book.sheets[0].rows.set_style(1, 0, 1)
+    book.sheets[0].tables.push(sheet_model.Table { area: area_of("A1:B5"), header_rows: 1, row_stripes: true, style: .Some("TableStyleMedium2") })
+    let looks = looks_of(book)
+    if looks.at(book, 0, 0) is .Some(header) {
+        assert header.style.fill == .Some(.Solid(book.theme.colors[4]))
+        assert header.style.font.bold
+        assert header.style.font.color == .Some(drawing.WHITE)
+    } else { assert false }
+    assert fill_at(mut looks, book, 1, 0) == .Some(.Solid(grey(7)))
+    assert fill_at(mut looks, book, 1, 1).is_some()
+    assert fill_at(mut looks, book, 2, 1) == .None
+    for n in 1..=28 {
+        assert TableParts.named("TableStyleMedium$n", book.theme).is_some()
+        if n <= 21 { assert TableParts.named("TableStyleLight$n", book.theme).is_some() }
+        if n <= 11 { assert TableParts.named("TableStyleDark$n", book.theme).is_some() }
+    }
+    assert TableParts.named("Mine", book.theme).is_none()
+}

@@ -1,0 +1,142 @@
+/// Draws shapes, text boxes and lines.
+namespace sheet_layout
+
+/// Space around the text of a shape.
+const SHAPE_PAD_ACROSS: f64 = 7.2
+const SHAPE_PAD_DOWN: f64 = 3.6
+/// The size of text that the file gives no size for.
+const SHAPE_TEXT_SIZE: f64 = 11.0
+/// The most bytes that are drawn of a text in a shape.
+const MAX_SHAPE_TEXT: u64 = 100_000
+
+/// On and off lengths of a dashed line, in points.
+fn shape_dashes(name: str, width: f64) -> Vec<f64> {
+    let lengths: Vec<f64> = match name {
+        "dot" | "sysDot" => [1.0, 1.0]
+        "sysDash" => [3.0, 1.0]
+        "dash" => [4.0, 3.0]
+        "lgDash" => [8.0, 3.0]
+        "dashDot" | "sysDashDot" => [4.0, 3.0, 1.0, 3.0]
+        "lgDashDot" => [8.0, 3.0, 1.0, 3.0]
+        "lgDashDotDot" | "sysDashDotDot" => [8.0, 3.0, 1.0, 3.0, 1.0, 3.0]
+        _ => []
+    }
+    for own in mut lengths { own *= std.f64.max(width, 0.25) }
+    lengths
+}
+
+fn mix_part(v: u8, to: f64, share: f64) -> u8 { within(std.f64.round(v.to_f64() + (to - v.to_f64()) * share), 0.0, 255.0, 0.0).to_u8() }
+
+fn mix_toward(c: drawing.Color, to: f64, share: f64) -> drawing.Color {
+    drawing.Color { r: mix_part(c.r, to, share), g: mix_part(c.g, to, share), b: mix_part(c.b, to, share), a: c.a }
+}
+
+/// The fill of a part of the outline that is lighter or darker than the rest.
+fn shaded(color: drawing.Color, shade: slide_files.Shade) -> Option<drawing.Color> {
+    match shade {
+        .Normal => .Some(color)
+        .None => .None
+        .Lighten => .Some(mix_toward(color, 255.0, 0.4))
+        .LightenLess => .Some(mix_toward(color, 255.0, 0.2))
+        .Darken => .Some(mix_toward(color, 0.0, 0.4))
+        .DarkenLess => .Some(mix_toward(color, 0.0, 0.2))
+    }
+}
+
+/// The tip of an arrow at a point, for a line that comes from another one.
+fn add_arrow(at: drawing.Point, from: drawing.Point, width: f64, color: drawing.Color, mut out: Vec<drawing.Op>) {
+    let (dx, dy) = (at.x - from.x, at.y - from.y)
+    let length = std.f64.hypot(dx, dy)
+    if !(length > 0.0) { return }
+    dx /= length
+    dy /= length
+    let size = 3.0 * std.f64.max(width, 1.5)
+    let back = drawing.Point.at(at.x - dx * size, at.y - dy * size)
+    let half = size / 2.0
+    let path = drawing.Path {}
+    path.move_to(at.x, at.y)
+    path.line_to(back.x - dy * half, back.y + dx * half)
+    path.line_to(back.x + dy * half, back.y - dx * half)
+    path.close()
+    add_filled(path, color, mut out)
+}
+
+/// Draws a shape with its frame at `rect`. `family` is the font of its text when it has none of its own.
+pub fn draw_shape(
+    shape: sheet_model.Shape
+    setup: sheet_model.DrawingSetup
+    rect: drawing.Rect
+    family: str
+    mut fonts: drawing_text.TextFonts
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let ops: Vec<drawing.Op> = []
+    let whole = drawing.Rect.new(0.0, 0.0, rect.w, rect.h)
+    let adjusts: Vec<slide_files.Adjust> = []
+    for h in shape.handles { adjusts.push(slide_files.Adjust { name: h.name.clone(), value: h.value }) }
+    let geometry = slide_files.preset_shape(shape.outline, adjusts, rect.w, rect.h) ?? slide_files.rectangle(rect.w, rect.h)
+    let weight = within(shape.weight, 0.0, 1584.0, 0.0)
+    let fill: Option<drawing.Color> = .None
+    if shape.fill is .Some(own) { fill = .Some(drawing.Color { r: own.r, g: own.g, b: own.b, a: within(std.f64.round((1.0 - shape.transparency) * 255.0), 0.0, 255.0, 255.0).to_u8() }) }
+    for outline in geometry.outlines {
+        if outline.path.is_empty() { continue }
+        let own = drawing.PathOp { path: outline.path.clone() }
+        if fill is .Some(color) { if shaded(color, outline.shade) is .Some(c) { own.fill = .Some(.Solid(c)) } }
+        if outline.has_stroke {
+            if shape.line is .Some(color) { own.stroke = .Some(drawing.Stroke { color, width: std.f64.max(weight, 0.25), dash: shape_dashes(shape.dash ?? "", weight) }) }
+        }
+        if own.fill.is_some() || own.stroke.is_some() { ops.push(.Path(own)) }
+    }
+    if shape.is_line {
+        if shape.line is .Some(color) {
+            let (start, end) = (drawing.Point.at(0.0, 0.0), drawing.Point.at(rect.w, rect.h))
+            if shape.arrow_at_start { add_arrow(start, end, weight, color, mut ops) }
+            if shape.arrow_at_end { add_arrow(end, start, weight, color, mut ops) }
+        }
+    }
+    // Text is not mirrored together with its shape.
+    let middle = drawing.Point.at(rect.w / 2.0, rect.h / 2.0)
+    if setup.flip_across || setup.flip_down {
+        let across: f64 = if setup.flip_across { -1.0 } else { 1.0 }
+        let down: f64 = if setup.flip_down { -1.0 } else { 1.0 }
+        let transform = drawing.Transform { sx: across, sy: down, tx: middle.x - across * middle.x, ty: middle.y - down * middle.y }
+        ops = [.Group(drawing.GroupOp { transform, ops })]
+    }
+    add_shape_text(shape, geometry.text ?? whole, family, mut fonts, mut ops)
+    let turned = drawing.Transform.translate(rect.x, rect.y)
+    let degrees = within(setup.rotation, -36_000.0, 36_000.0, 0.0)
+    if degrees != 0.0 { turned = drawing.Transform.rotate_at(degrees, middle).then(turned) }
+    out.push(.Group(drawing.GroupOp { transform: turned, ops }))
+}
+
+fn add_shape_text(
+    shape: sheet_model.Shape
+    area: drawing.Rect
+    family: str
+    mut fonts: drawing_text.TextFonts
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    if shape.text.trim().is_empty() { return }
+    let style = drawing_text.TextStyle {
+        family: "${shape.font ?? family}"
+        size: within(shape.size ?? SHAPE_TEXT_SIZE, 1.0, 4000.0, SHAPE_TEXT_SIZE)
+        emphasis: drawing_fonts.Emphasis { bold: shape.bold, italic: shape.italic }
+        underline: shape.underline
+        color: shape.color ?? drawing.BLACK
+    }
+    let options = drawing_text.ParagraphOptions {
+        width: .Some(std.f64.max(area.w - 2.0 * SHAPE_PAD_ACROSS, 1.0))
+        align: match shape.align {
+            .Center => .Center
+            .Right => .Right
+            .Justify => .Justify
+            _ => .Left
+        }
+    }
+    let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: "${text_start(shape.text, MAX_SHAPE_TEXT)}", style }], options)
+    let free = area.h - 2.0 * SHAPE_PAD_DOWN - layout.height
+    let down = if shape.is_centered { free / 2.0 } else if shape.is_at_bottom { free } else { 0.0 }
+    let ops: Vec<drawing.Op> = []
+    layout.draw(drawing.Point.at(area.x + SHAPE_PAD_ACROSS, area.y + SHAPE_PAD_DOWN + std.f64.max(down, 0.0)), mut ops)
+    out.push(clipped(area, ops))
+}

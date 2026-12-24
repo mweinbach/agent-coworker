@@ -1,0 +1,637 @@
+/// How cells look once table styles and conditional formats are added to their own style.
+namespace sheet_layout
+
+/// Cells that the rules of one sheet may read to find their lowest, highest, and repeated values.
+const MAX_RULE_CELLS: u64 = 3_000_000
+/// About how many cells the formulas of rules may read for one picture.
+const CALCULATION_BUDGET: u64 = 50_000_000
+/// Bytes that rules may search for texts for one picture.
+const SEARCH_BUDGET: u64 = 400_000_000
+const NEGATIVE_BAR: drawing.Color = drawing.Color { r: 255, g: 0, b: 0, a: 255 }
+/// Rows and columns that the rules are picked for at once, when nobody says which cells come next.
+const FOCUS_ROWS: u32 = 64
+const FOCUS_COLS: u32 = 32
+
+const NOTE_OTHER_RULES: str = "Some conditional formats are not shown."
+const NOTE_LARGE_RULES: str = "Some conditional formats cover too many cells to be shown."
+
+/// A cell as it is shown.
+@derive(Eq, Show)
+pub struct CellLook {
+    pub style: sheet_model.Style
+    pub text: sheet_model.Formatted
+    pub bar: Option<Bar> = .None
+    pub icon: Option<Icon> = .None
+}
+
+@derive(Copy)
+struct ScaleStop { at: f64, color: drawing.Color }
+
+/// What a rule needs to know about all of its cells.
+enum Facts {
+    /// The rule looks at one cell at a time.
+    None
+    Scale(Vec<ScaleStop>)
+    Bar { low: f64, high: f64 }
+    Icons(Vec<f64>)
+    AtLeast(f64)
+    AtMost(f64)
+    /// How often each content is there, in the set with this number.
+    Counts(u32)
+}
+
+struct KnownRule {
+    /// Its place in the sheet's list.
+    index: u32
+    bounds: sheet_model.Area
+    facts: Facts
+}
+
+/// A rule with those of its areas that are near the cells that are asked for.
+struct NearRule { rule: u32, areas: Vec<sheet_model.Area> }
+
+struct KnownTable { index: u32, parts: TableParts }
+
+struct KnownPivot { index: u32, parts: sheet_pivots.PivotParts }
+
+/// What a sheet had when its rules were worked out.
+struct SeenRules {
+    rules: Vec<sheet_model.CondRule> = []
+    /// The set of cells of each rule, if it needs one.
+    sets: Vec<Option<u32>> = []
+    /// All blocks of rows, as one number.
+    cells: u64 = 0
+    /// Everything that a formula can look at. 0 when no limit is a formula.
+    formulas: u64 = 0
+    table_styles: Vec<Option<str>> = []
+    pivot_styles: Vec<Option<str>> = []
+    theme: sheet_model.Theme = sheet_model.Theme.usual()
+}
+
+/// The looks of the cells of one sheet. Keep it from one drawing to the next: [[Looks.update]] works out only what changed,
+/// where a new one has to read every cell that has a conditional format.
+pub struct Looks {
+    rules: Vec<KnownRule> = []
+    sets: Vec<CellSet> = []
+    tables: Vec<KnownTable> = []
+    pivots: Vec<KnownPivot> = []
+    notes: std.BTreeSet<str> = std.BTreeSet.new()
+    seen: SeenRules = SeenRules {}
+    sheet: u32 = 0
+    is_new: bool = true
+    moment: sheet_formulas.Moment = sheet_formulas.Moment {}
+    calculator: sheet_formulas.Calculator
+    search_left: u64 = SEARCH_BUDGET
+    formats: sheet_model.FormatCache = sheet_model.FormatCache.new()
+    /// The cells that the lists below are for.
+    focus: Option<sheet_model.Area> = .None
+    near_rules: Vec<NearRule> = []
+    near_tables: Vec<u32> = []
+    near_pivots: Vec<u32> = []
+}
+
+pub fn Looks.new() -> Looks { Looks { calculator: sheet_formulas.Calculator.new(CALCULATION_BUDGET, sheet_formulas.Moment {}) } }
+
+/// What is left out, in plain words.
+pub fn Looks.notes(l: Looks) -> Vec<str> { l.notes.to_vec_cloned() }
+
+/// Finds out what changed in the workbook since the last time. Do this after every change, and before the first question.
+/// `moment` is the time for formulas such as `TODAY()`.
+///
+/// Formulas of rules share an amount of work from here to the next update.
+pub fn Looks.update(mut l: Looks, book: sheet_model.Workbook, sheet: u32, moment: sheet_formulas.Moment) {
+    l.moment = moment
+    l.calculator = sheet_formulas.Calculator.new(CALCULATION_BUDGET, moment)
+    l.search_left = SEARCH_BUDGET
+    l.focus = .None
+    let own = book.sheets[sheet.to_u64()]
+    let is_new = l.is_new || l.sheet != sheet
+    l.sheet = sheet
+    l.is_new = false
+    let cells = blocks_hash(own.rows)
+    let same_rules = !is_new && l.seen.rules == own.conditional
+    if !same_rules {
+        l.seen.rules = own.conditional.clone()
+        l.seen.sets = l.find_sets()
+    }
+    let formulas: u64 = if l.has_formula_limits() { workbook_hash(book, moment) } else { 0 }
+    let same_facts = same_rules && l.seen.cells == cells && l.seen.formulas == formulas
+    let same_tables = !is_new && l.seen.theme == book.theme && same_styles(l.seen.table_styles, own) && same_pivot_styles(l.seen.pivot_styles, own)
+    if same_facts && same_tables { return }
+    l.seen.cells = cells
+    l.seen.formulas = formulas
+    l.notes = std.BTreeSet.new()
+    l.find_facts(book, own)
+    l.find_tables(book, own)
+}
+
+/// All blocks of rows as one number, which is another one after every change.
+fn blocks_hash(rows: sheet_model.Rows) -> u64 {
+    let h: u64 = 11
+    for b in rows.blocks() { h = blend_hash(blend_hash(h, b.id()), b.first().to_u64()) }
+    h
+}
+
+/// The same for everything that a formula can look at. It is never 0.
+fn workbook_hash(book: sheet_model.Workbook, moment: sheet_formulas.Moment) -> u64 {
+    let h = blend_hash(moment.now.to_bits(), moment.seed)
+    if book.date1904 { h += 1 }
+    for s in book.sheets {
+        h = blend_hash(blend_hash(h, hash_bytes(s.name)), blocks_hash(s.rows))
+        for t in s.tables {
+            h = blend_hash(blend_hash(h, hash_bytes(t.name)), hash_bytes("${t.area} ${t.header_rows} ${t.totals_rows}"))
+            for name in t.columns { h = blend_hash(h, hash_bytes(name)) }
+        }
+        for p in s.pivots { h = blend_hash(h, hash_bytes("${p.frame().area} ${p.name}")) }
+    }
+    for n in book.names { h = blend_hash(blend_hash(h, hash_bytes(n.name)), hash_bytes("${n.formula} ${n.sheet ?? std.u32.MAX}")) }
+    h | 1
+}
+
+fn same_styles(seen: [Option<str>], sheet: sheet_model.Sheet) -> bool {
+    if seen.len != sheet.tables.len() { return false }
+    for i in 0..seen.len { if seen[i] != sheet.tables[i].style { return false } }
+    true
+}
+
+fn same_pivot_styles(seen: [Option<str>], sheet: sheet_model.Sheet) -> bool {
+    if seen.len != sheet.pivots.len() { return false }
+    for i in 0..seen.len { if seen[i] != sheet.pivots[i].style.name { return false } }
+    true
+}
+
+fn Looks.has_formula_limits(l: Looks) -> bool {
+    for rule in l.seen.rules {
+        match rule.kind {
+            .ColorScale(stops) => for s in stops { if s.at is .Formula(_) { return true } }
+            .DataBar { low, high, .. } => if low is .Formula(_) || high is .Formula(_) { return true }
+            .IconSet { thresholds, .. } => for t in thresholds { if t is .Formula(_) { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What a rule wants to know about its cells, or nothing when it looks at them one by one.
+fn wanted_by(kind: sheet_model.CondKind) -> Option<Wanted> {
+    match kind {
+        .ColorScale(_) | .DataBar { .. } | .IconSet { .. } | .Top { .. } | .AboveAverage { .. } => .Some(Wanted { numbers: true })
+        .Duplicates { .. } => .Some(Wanted { keys: true })
+        _ => .None
+    }
+}
+
+/// Gives each rule its set of cells. Sets that are known already stay.
+fn Looks.find_sets(mut l: Looks) -> Vec<Option<u32>> {
+    let old = std.mem.take(mut l.sets)
+    let by_areas: std.BTreeMap<Vec<sheet_model.Area>, u32> = std.BTreeMap.new()
+    let kept: std.BTreeMap<Vec<sheet_model.Area>, u32> = std.BTreeMap.new()
+    for i in 0..old.len() { kept.insert(old[i].areas.clone(), i.to_u32()) }
+    let found: Vec<Option<u32>> = []
+    for i in 0..l.seen.rules.len() {
+        if wanted_by(l.seen.rules[i].kind).is_none() {
+            found.push(.None)
+            continue
+        }
+        let areas = l.seen.rules[i].areas
+        let known = by_areas.get_cloned(areas)
+        if known.is_none() {
+            let at = l.sets.len().to_u32()
+            let set = if kept.get_cloned(areas) is .Some(place) { std.mem.take(mut old[place.to_u64()]) } else { CellSet { areas: areas.clone() } }
+            l.sets.push(set)
+            by_areas.insert(areas.clone(), at)
+            known = .Some(at)
+        }
+        found.push(known)
+    }
+    found
+}
+
+fn Looks.find_facts(mut l: Looks, book: sheet_model.Workbook, sheet: sheet_model.Sheet) {
+    l.rules.clear()
+    let wanted: Vec<Wanted> = Vec.filled(l.sets.len(), Wanted {})
+    for i in 0..l.seen.rules.len() {
+        let .Some(own) = wanted_by(l.seen.rules[i].kind) else { continue }
+        let .Some(set) = l.seen.sets[i] else { continue }
+        let all = wanted[set.to_u64()]
+        wanted[set.to_u64()] = Wanted { numbers: all.numbers || own.numbers, keys: all.keys || own.keys }
+    }
+    // Whether each set was read, once that is known.
+    let fits: Vec<Option<bool>> = Vec.filled(l.sets.len(), .None)
+    let room = MAX_RULE_CELLS
+    for i in 0..l.seen.rules.len() {
+        if l.seen.rules[i].areas.is_empty() { continue }
+        if l.seen.rules[i].kind is .Other(_) {
+            let _ = l.notes.insert(NOTE_OTHER_RULES.clone())
+            continue
+        }
+        let bounds = l.seen.rules[i].areas[0]
+        for area in l.seen.rules[i].areas { bounds = bounds.union(area) }
+        if l.seen.sets[i] is .Some(set) {
+            let at = set.to_u64()
+            let fit = fits[at] ?? {
+                let is_read = l.sets[at].update(sheet.rows, room, wanted[at])
+                room = if is_read { room - l.sets[at].count } else { 0 }
+                is_read
+            }
+            fits[at] = .Some(fit)
+            if !fit {
+                let _ = l.notes.insert(NOTE_LARGE_RULES.clone())
+                continue
+            }
+        }
+        let made = l.facts(book, i, bounds)
+        if move made is .Some(facts) { l.rules.push(KnownRule { index: i.to_u32(), bounds, facts }) }
+    }
+}
+
+/// The number that a limit stands for.
+fn Looks.limit(mut l: Looks, book: sheet_model.Workbook, value: sheet_model.CondValue, set: u64, key: sheet_formulas.Key) -> Option<f64> {
+    let count = l.sets[set].numbers.len()
+    if count == 0 { return .None }
+    match value {
+        .Min => .Some(l.sets[set].number(0))
+        .Max => .Some(l.sets[set].number(count - 1))
+        .Number(v) => .Some(v)
+        .Percent(p) => {
+            let (min, max) = (l.sets[set].number(0), l.sets[set].number(count - 1))
+            .Some(min + (max - min) * p / 100.0)
+        }
+        .Percentile(p) => l.sets[set].percentile(p / 100.0)
+        .Formula(formula) => {
+            let made = l.calculator.value(book, key, formula)?
+            made.as_number()
+        }
+    }
+}
+
+/// Finds out what a rule needs. None when it never applies.
+fn Looks.facts(mut l: Looks, book: sheet_model.Workbook, rule: u64, bounds: sheet_model.Area) -> Option<Facts> {
+    let key = sheet_formulas.Key.new(l.sheet, bounds.top, bounds.left)
+    let .Some(number) = l.seen.sets[rule] else { return .Some(.None) }
+    let set = number.to_u64()
+    let kind = l.seen.rules[rule].kind.clone()
+    let count = l.sets[set].numbers.len()
+    match kind {
+        .ColorScale(points) => {
+            let stops: Vec<ScaleStop> = []
+            for p in points { stops.push(ScaleStop { at: l.limit(book, p.at, set, key)?, color: p.color }) }
+            .Some(.Scale(stops))
+        }
+        .DataBar { low, high, .. } => {
+            let (low_value, high_value) = (l.limit(book, low, set, key)?, l.limit(book, high, set, key)?)
+            // Bars start from zero, so that their length is in proportion.
+            if low is .Min { low_value = std.f64.min(low_value, 0.0) }
+            if high is .Max { high_value = std.f64.max(high_value, 0.0) }
+            if high_value > low_value { .Some(.Bar { low: low_value, high: high_value }) } else { .None }
+        }
+        .IconSet { thresholds, .. } => {
+            let limits: Vec<f64> = []
+            for i in 0..std.num.min(thresholds.len(), MAX_ICONS) { limits.push(l.limit(book, thresholds[i], set, key)?) }
+            .Some(.Icons(limits))
+        }
+        .Top { rank, percent, bottom } => {
+            let wanted = if percent { std.num.max(count * rank.to_u64() / 100, 1) } else { rank.to_u64() }
+            let shown = std.num.min(wanted, count)
+            if shown == 0 { return .None }
+            if bottom { .Some(.AtMost(l.sets[set].number(shown - 1))) } else { .Some(.AtLeast(l.sets[set].number(count - shown))) }
+        }
+        .AboveAverage { above, deviations, .. } => {
+            let a = l.sets[set].averages()
+            let away = if deviations > 0 { deviations.to_f64() * std.f64.sqrt(a.spread / std.f64.max(count.to_f64() - 1.0, 1.0)) } else { 0.0 }
+            if above { .Some(.AtLeast(a.mean + away)) } else { .Some(.AtMost(a.mean - away)) }
+        }
+        .Duplicates { .. } => .Some(.Counts(number))
+        _ => .Some(.None)
+    }
+}
+
+fn Looks.find_tables(mut l: Looks, book: sheet_model.Workbook, sheet: sheet_model.Sheet) {
+    l.tables.clear()
+    l.pivots.clear()
+    l.seen.table_styles.clear()
+    l.seen.pivot_styles.clear()
+    l.seen.theme = book.theme.clone()
+    for i in 0..sheet.tables.len() {
+        l.seen.table_styles.push(sheet.tables[i].style.clone())
+        let .Some(name) = sheet.tables[i].style else { continue }
+        if TableParts.named(name, book.theme) is .Some(parts) {
+            l.tables.push(KnownTable { index: i.to_u32(), parts })
+        } else {
+            let _ = l.notes.insert("The table style \"$name\" is not shown.")
+        }
+    }
+    for i in 0..sheet.pivots.len() {
+        l.seen.pivot_styles.push(sheet.pivots[i].style.name.clone())
+        let .Some(name) = sheet.pivots[i].style.name else { continue }
+        let made = sheet_pivots.PivotParts.named(name, book.theme)
+        if move made is .Some(parts) {
+            l.pivots.push(KnownPivot { index: i.to_u32(), parts })
+        } else {
+            let _ = l.notes.insert("The pivot table style \"$name\" is not shown.")
+        }
+    }
+}
+
+/// Says which cells will be asked for next, so that rules, tables and pivot tables elsewhere are skipped.
+fn Looks.focus_on(mut l: Looks, sheet: sheet_model.Sheet, area: sheet_model.Area) {
+    l.focus = .Some(area)
+    l.near_rules.clear()
+    l.near_tables.clear()
+    l.near_pivots.clear()
+    for i in 0..l.rules.len() {
+        if !l.rules[i].bounds.touches(area) { continue }
+        let near = NearRule { rule: i.to_u32(), areas: [] }
+        for a in l.seen.rules[l.rules[i].index.to_u64()].areas {
+            if a.touches(area) {
+                near.areas.push(a)
+                // Nothing more can come after an area that has everything.
+                if a.covers(area) { break }
+            }
+        }
+        if !near.areas.is_empty() { l.near_rules.push(near) }
+    }
+    for i in 0..l.tables.len() {
+        if sheet.tables[l.tables[i].index.to_u64()].area.touches(area) { l.near_tables.push(i.to_u32()) }
+    }
+    for i in 0..l.pivots.len() {
+        if sheet.pivots[l.pivots[i].index.to_u64()].frame().touches(area) { l.near_pivots.push(i.to_u32()) }
+    }
+}
+
+fn NearRule.contains(n: NearRule, row: u32, col: u32) -> bool {
+    for a in n.areas { if a.contains(row, col) { return true } }
+    false
+}
+
+/// The value that a rule's formula has for one cell.
+fn Looks.value_for(mut l: Looks, book: sheet_model.Workbook, bounds: sheet_model.Area, formula: str, row: u32, col: u32) -> Option<sheet_model.Value> {
+    let origin = sheet_formulas.Key.new(l.sheet, bounds.top, bounds.left)
+    l.calculator.value_from(book, sheet_formulas.Key.new(l.sheet, row, col), origin, formula)
+}
+
+fn is_true(value: Option<sheet_model.Value>) -> bool {
+    let .Some(v) = value else { return false }
+    match v {
+        .Bool(on) => on
+        .Number(n) => n != 0.0
+        _ => false
+    }
+}
+
+/// A cell while its rules are looked at. What is slow to get is worked out when the first rule wants it.
+struct Subject {
+    row: u32
+    col: u32
+    cell: sheet_model.Cell
+    number: Option<f64>
+    value: Option<sheet_model.Value> = .None
+    key: Option<Option<u64>> = .None
+    /// The text that is shown, in small letters.
+    lower: Option<str> = .None
+}
+
+/// Whether the text is found, as long as there is still time to search.
+fn Looks.finds(mut l: Looks, mut s: Subject, shown: str, operator: str, wanted: str) -> bool {
+    let need = shown.len() + 16
+    if l.search_left < need {
+        l.search_left = 0
+        return false
+    }
+    l.search_left -= need
+    if s.lower.is_none() { s.lower = .Some(std.text.lower(shown)) }
+    let text = s.lower ?? ""
+    let part = std.text.lower(wanted)
+    match operator {
+        "contains" => text.contains(part)
+        "notContains" => !text.contains(part)
+        "beginsWith" => text.starts_with(part)
+        _ => text.ends_with(part)
+    }
+}
+
+fn Looks.compares(mut l: Looks, book: sheet_model.Workbook, rows: sheet_model.Rows, bounds: sheet_model.Area, mut s: Subject, operator: str, formulas: [str]) -> bool {
+    if formulas.len == 0 { return false }
+    let .Some(first) = l.value_for(book, bounds, formulas[0], s.row, s.col) else { return false }
+    if s.cell.kind == .Error || first is .Error(_) { return false }
+    if s.value.is_none() { s.value = .Some(rows.value(s.cell)) }
+    let value = s.value.clone() ?? sheet_model.Value.Empty
+    if operator == "between" || operator == "notBetween" {
+        let is_between = false
+        if formulas.len > 1 {
+            if l.value_for(book, bounds, formulas[1], s.row, s.col) is .Some(second) {
+                let turned = sheet_formulas.compare(first, second) is .Greater
+                let low = if turned { second.clone() } else { first.clone() }
+                let high = if turned { first } else { second }
+                is_between = !(sheet_formulas.compare(value, low) is .Less) && !(sheet_formulas.compare(value, high) is .Greater)
+            }
+        }
+        return is_between == (operator == "between")
+    }
+    let order = sheet_formulas.compare(value, first)
+    match operator {
+        "lessThan" => order is .Less
+        "lessThanOrEqual" => !(order is .Greater)
+        "equal" => order is .Equal
+        "notEqual" => !(order is .Equal)
+        "greaterThanOrEqual" => !(order is .Less)
+        "greaterThan" => order is .Greater
+        _ => false
+    }
+}
+
+/// Whether a rule that only changes the style applies.
+fn Looks.matches(
+    mut l: Looks
+    book: sheet_model.Workbook
+    rows: sheet_model.Rows
+    known: KnownRule
+    kind: sheet_model.CondKind
+    mut s: Subject
+    shown: str
+) -> bool {
+    match kind {
+        .Expression(formula) => return is_true(l.value_for(book, known.bounds, formula, s.row, s.col))
+        .CellIs { operator, formulas } => return l.compares(book, rows, known.bounds, mut s, operator, formulas)
+        .Text { operator, text } => return l.finds(mut s, shown, operator, text)
+        .Blanks(blank) => return sheet_model.trim(shown).is_empty() == blank
+        .Errors(error) => return (s.cell.kind == .Error) == error
+        .AboveAverage { or_equal, deviations, .. } => {
+            let .Some(v) = s.number else { return false }
+            let same = or_equal || deviations > 0
+            return match known.facts {
+                .AtLeast(limit) => v > limit || (same && v == limit)
+                .AtMost(limit) => v < limit || (same && v == limit)
+                _ => false
+            }
+        }
+        .Duplicates { unique } => {
+            let .Counts(set) = known.facts else { return false }
+            if s.key.is_none() { s.key = .Some(content_key(rows, s.cell)) }
+            let .Some(key) = s.key ?? .None else { return false }
+            let times = l.sets[set.to_u64()].times(key)
+            return times > 0 && (times == 1) == unique
+        }
+        _ => {}
+    }
+    let .Some(v) = s.number else { return false }
+    match known.facts {
+        .AtLeast(limit) => v >= limit
+        .AtMost(limit) => v <= limit
+        _ => false
+    }
+}
+
+/// How far `v` is from `low` to `high`, from 0 to 1.
+fn share(v: f64, low: f64, high: f64) -> f64 {
+    let inside = within(v, low, high, low)
+    let part = (inside - low) / (high - low)
+    // The distance between very large numbers has no number.
+    if !drawing.is_finite(high - low) { part = (inside / 4.0 - low / 4.0) / (high / 4.0 - low / 4.0) }
+    within(part, 0.0, 1.0, 0.0)
+}
+
+fn mix_channel(a: u8, b: u8, part: f64) -> u8 { within(std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * part), 0.0, 255.0, 0.0).to_u8() }
+
+fn mix_colors(a: drawing.Color, b: drawing.Color, part: f64) -> drawing.Color {
+    drawing.Color.rgb(mix_channel(a.r, b.r, part), mix_channel(a.g, b.g, part), mix_channel(a.b, b.b, part))
+}
+
+fn scale_color(stops: [ScaleStop], value: f64) -> Option<drawing.Color> {
+    if stops.len == 0 { return .None }
+    if value <= stops[0].at { return .Some(stops[0].color) }
+    for i in 1..stops.len {
+        let (low, high) = (stops[i - 1], stops[i])
+        if value <= high.at { return .Some(mix_colors(low.color, high.color, if high.at > low.at { share(value, low.at, high.at) } else { 1.0 })) }
+    }
+    .Some(stops[stops.len - 1].color)
+}
+
+/// What rules add to a cell.
+@derive(Default)
+struct Added {
+    changes: Vec<sheet_model.StyleChange> = []
+    bar: Option<Bar> = .None
+    icon: Option<Icon> = .None
+    hides_value: bool = false
+}
+
+/// Applies one rule. Gives whether it is one for this cell.
+fn Looks.apply(
+    mut l: Looks
+    book: sheet_model.Workbook
+    rows: sheet_model.Rows
+    known: KnownRule
+    source: sheet_model.CondRule
+    mut s: Subject
+    shown: str
+    mut out: Added
+) -> bool {
+    if s.number is .Some(v) {
+        match known.facts {
+            .Scale(stops) => {
+                out.changes.push(sheet_model.StyleChange { fill: solid_fill(scale_color(stops, v)) })
+                return true
+            }
+            .Bar { low, high } => {
+                let .DataBar { color, show_value, .. } = source.kind else { return false }
+                let (zero, end) = (share(0.0, low, high), share(v, low, high))
+                if out.bar.is_none() {
+                    out.bar = .Some(Bar { start: std.f64.min(zero, end), end: std.f64.max(zero, end), color: if v < 0.0 { NEGATIVE_BAR } else { color } })
+                }
+                if !show_value { out.hides_value = true }
+                return true
+            }
+            .Icons(limits) => {
+                let .IconSet { name, reverse, show_value, .. } = source.kind else { return false }
+                let place: u64 = 0
+                for i in 0..limits.len() { if v >= limits[i] { place = i } }
+                if reverse { place = limits.len().saturating_sub(1) - place }
+                if out.icon.is_none() { out.icon = .Some(pick_icon(name, place, limits.len())) }
+                if !show_value { out.hides_value = true }
+                return true
+            }
+            _ => {}
+        }
+    }
+    if !l.matches(book, rows, known, source.kind, mut s, shown) { return false }
+    out.changes.push(source.change.clone())
+    true
+}
+
+/// The look of a cell, or none when there is nothing to draw. [[Looks.update]] has to come before.
+pub fn Looks.at(mut l: Looks, book: sheet_model.Workbook, row: u32, col: u32) -> Option<CellLook> {
+    let sheet = book.sheets[l.sheet.to_u64()]
+    let is_near = if l.focus is .Some(area) { area.contains(row, col) } else { false }
+    if !is_near {
+        let (top, left) = (row / FOCUS_ROWS * FOCUS_ROWS, col / FOCUS_COLS * FOCUS_COLS)
+        l.focus_on(sheet, sheet_model.Area { top, left, bottom: top + FOCUS_ROWS - 1, right: left + FOCUS_COLS - 1 })
+    }
+    let data = sheet.rows.get(row)
+    let stored: Option<sheet_model.Cell> = if data is .Some(own) { own.cell(col) } else { .None }
+    let number: u32 = if stored is .Some(cell) { cell.style } else { sheet.style_at(row, col) }
+    let under: Option<sheet_model.StyleChange> = .None
+    for i in l.near_tables {
+        let known = l.tables[i.to_u64()]
+        let table = sheet.tables[known.index.to_u64()]
+        if table.area.contains(row, col) {
+            under = .Some(known.parts.at(table, row, col))
+            break
+        }
+    }
+    if under.is_none() {
+        for i in l.near_pivots {
+            let pivot = sheet.pivots[l.pivots[i.to_u64()].index.to_u64()]
+            if pivot.contains(row, col) {
+                under = .Some(l.pivots[i.to_u64()].parts.at(pivot, row, col))
+                break
+            }
+        }
+    }
+    if stored.is_none() && number == 0 && under.is_none() && !l.has_rule(row, col) { return .None }
+    let style = book.style(number).to_owned()
+    if under is .Some(change) { put_under(mut style, change, book.styles[0]) }
+    let cell = stored ?? sheet_model.Cell.at(col)
+    let text = book.shown(sheet, cell, mut l.formats)
+    let added = Added {}
+    let subject = Subject { row, col, cell, number: cell.number() }
+    // They are taken out for a moment, as the formulas of rules need the rest.
+    let sources = std.mem.take(mut l.seen.rules)
+    let rules = std.mem.take(mut l.rules)
+    for i in 0..l.near_rules.len() {
+        if !l.near_rules[i].contains(row, col) { continue }
+        let known = rules[l.near_rules[i].rule.to_u64()]
+        let source = sources[known.index.to_u64()]
+        if l.apply(book, sheet.rows, known, source, mut subject, text.text, mut added) && source.stop { break }
+    }
+    l.seen.rules = sources
+    l.rules = rules
+    let (has_format, has_color) = (false, false)
+    // The first rule wins, so it is applied last.
+    for i in 0..added.changes.len() {
+        let change = added.changes[added.changes.len() - 1 - i]
+        change.apply(mut style)
+        if change.number_format.is_some() { has_format = true }
+        if change.color.is_some() { has_color = true }
+    }
+    if has_format { text = l.formats.format(style.number_format, sheet.rows.value(cell), book.date1904) }
+    if has_color { text.color = .None }
+    if added.hides_value { text = sheet_model.Formatted {} }
+    .Some(CellLook { style, text, bar: added.bar, icon: added.icon })
+}
+
+fn Looks.has_rule(l: Looks, row: u32, col: u32) -> bool {
+    for n in l.near_rules { if n.contains(row, col) { return true } }
+    false
+}
+
+/// Adds what a table or pivot table gives the cell. What the cell itself sets wins.
+fn put_under(mut style: sheet_model.Style, change: sheet_model.StyleChange, normal: sheet_model.Style) {
+    if style.fill.is_none() { style.fill = change.fill.clone() }
+    if style.font.color == normal.font.color { style.font.color = first_color(change.color, style.font.color) }
+    if change.bold == .Some(true) { style.font.bold = true }
+    style.borders.left = first_edge(style.borders.left, change.borders.left)
+    style.borders.right = first_edge(style.borders.right, change.borders.right)
+    style.borders.top = first_edge(style.borders.top, change.borders.top)
+    style.borders.bottom = first_edge(style.borders.bottom, change.borders.bottom)
+}

@@ -1,0 +1,295 @@
+/// Sheets that nobody makes by accident. Nothing here may trap, hang or fill the memory.
+namespace sheet_layout
+
+fn hostile_numbers() -> Vec<f64> {
+    [
+        0.0, 1.0, -1.0, 15.0, 1e-300, 1e9, -1e9, 1e15, 1e100, 1e308, -1e308, std.f64.MAX, 0.0 - std.f64.MAX, std.f64.NAN, std.f64.INFINITY, 0.0 - std.f64.INFINITY, 5e-324,
+        4294967296.0, 9223372036854775807.0, -9223372036854775808.0,
+    ]
+}
+
+const LAST_ROW: u32 = sheet_model.MAX_ROWS - 1
+const LAST_COL: u32 = sheet_model.MAX_COLS - 1
+
+/// Draws a sheet in every way there is: pieces, printed pages, a part, HTML, and each drawing. Gives how many pages there are.
+fn draw_all(book: sheet_model.Workbook) -> u64 {
+    let count: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled()
+        let moment = sheet_formulas.Moment { now: 46000.0 }
+        let canvas = SheetCanvas.new(0)
+        let pieces = [
+            Piece { width: 300.0, height: 150.0 }
+            Piece { x: 1e6, y: 1.35e7, width: 300.0, height: 150.0, scale: 0.5 }
+            Piece { x: std.f64.NAN, y: std.f64.INFINITY, width: 1e300, height: -4.0, scale: std.f64.NAN }
+        ]
+        for piece in pieces { let _ = try canvas.draw(book, mut fonts, NoPictures {}, moment, piece) }
+        for i in 0..std.num.min(book.sheets[0].drawings.len(), 40) { let _ = try canvas.draw_drawing(book, mut fonts, NoPictures {}, moment, i, PictureSize { max_side: 200 }) }
+        let _ = canvas.html(book, area_of("A1:H20"))
+        let _ = canvas.html(book, sheet_model.Area.whole_sheet())
+        let _ = canvas.notes()
+        let _ = canvas.metrics().row_at(std.f64.NAN)
+        let _ = canvas.metrics().col_at(std.f64.INFINITY)
+        count = draw_pages(book, mut fonts, NoPictures {}, "x.xlsx", drawing.PageSelection { first: 0, count: 2 }, moment).total
+        let _ = try draw_range(book, mut fonts, NoPictures {}, .None, .None, drawing.PageSelection { first: 0, count: 2 }, moment)
+    }
+    count
+}
+
+fn Dice.any_number(mut d: Dice) -> f64 { if d.is(60) { d.number(hostile_numbers()) } else { d.next(100).to_f64() } }
+
+fn Dice.any_row(mut d: Dice) -> u32 { if d.is(20) { LAST_ROW - d.next(3).to_u32() } else { d.next(20).to_u32() } }
+
+fn Dice.any_col(mut d: Dice) -> u32 { if d.is(20) { LAST_COL - d.next(3).to_u32() } else { d.next(10).to_u32() } }
+
+fn Dice.any_area(mut d: Dice) -> sheet_model.Area {
+    match d.next(6) {
+        0 => sheet_model.Area.whole_sheet()
+        1 => sheet_model.Area { top: 0, left: d.any_col(), bottom: LAST_ROW, right: LAST_COL }
+        _ => sheet_model.Area.new(d.any_row(), d.any_col(), d.any_row(), d.any_col())
+    }
+}
+
+fn Dice.any_limit(mut d: Dice) -> sheet_model.CondValue {
+    match d.next(5) {
+        0 => .Number(d.any_number())
+        1 => .Percent(d.any_number())
+        2 => .Percentile(d.any_number())
+        3 => .Formula(d.word(["1/0", "((((", "A1", "\"x\"", "1E308*10", "SUM(A:XFD)", "", "Data!A1:B9"]))
+        _ => if d.is(50) { .Min } else { .Max }
+    }
+}
+
+fn Dice.any_rule(mut d: Dice) -> sheet_model.CondRule {
+    let limits: Vec<sheet_model.CondValue> = []
+    for _ in 0..d.next(5) { limits.push(d.any_limit()) }
+    let points: Vec<sheet_model.ColorPoint> = []
+    for _ in 0..d.next(4) { points.push(sheet_model.ColorPoint { at: d.any_limit(), color: d.color() }) }
+    let kind: sheet_model.CondKind = match d.next(7) {
+        0 => .ColorScale(points)
+        1 => .DataBar { low: d.any_limit(), high: d.any_limit(), color: d.color(), show_value: d.is(50) }
+        2 => .IconSet { name: d.word(["3Arrows", "", "5Quarters", "nothing"]), thresholds: limits, reverse: d.is(50), show_value: d.is(50) }
+        3 => .Top { rank: if d.is(50) { std.u32.MAX } else { 0 }, percent: d.is(50), bottom: d.is(50) }
+        4 => .AboveAverage { above: d.is(50), or_equal: d.is(50), deviations: if d.is(50) { std.u32.MAX } else { 1 } }
+        5 => .CellIs { operator: d.word(["", "between", "nothing", "equal"]), formulas: if d.is(50) { [] } else { ["((", "A1"] } }
+        _ => .Expression(d.word(["", "A1", "SUM($$1:$$1048576)>0", "INDIRECT(\"A1:XFD1048576\")", "REPT(\"x\",32767)=A1", "T[", "OFFSET(A1,-9,-9)"]))
+    }
+    let areas: Vec<sheet_model.Area> = []
+    for _ in 0..d.next(4) { areas.push(d.any_area()) }
+    sheet_model.CondRule { areas, kind }
+}
+
+fn Dice.any_series(mut d: Dice) -> sheet_model.Series {
+    let s = sheet_model.Series {
+        labels: d.is(50), percent_labels: d.is(20), smooth: d.is(40), markers: d.is(50), format: d.word(["General", "0.00", "", "[$$-409]"]), width: .Some(d.any_number()),
+    }
+    for _ in 0..d.next(6) {
+        s.values.push(if d.is(20) { .None } else { .Some(d.any_number()) })
+        s.xs.push(if d.is(20) { .None } else { .Some(d.any_number()) })
+        if d.is(60) { s.categories.push(d.word(["a", "", "a much longer name of a category"])) }
+    }
+    if d.is(30) { s.values_ref = .Some(d.word(["Data!A:XFD", "Data!$$A$$1:$$A$$9", "Gone!A1", "((", ""])) }
+    if d.is(30) { s.point_colors.push(sheet_model.PointColor { at: std.u64.MAX, color: d.color() }) }
+    s
+}
+
+fn Dice.any_axis(mut d: Dice) -> sheet_model.ChartAxis {
+    let a = sheet_model.ChartAxis { gridlines: d.is(70), reversed: d.is(30), hidden: d.is(20), title: d.word(["", "Axis"]) }
+    if d.is(40) { a.min = .Some(d.any_number()) }
+    if d.is(40) { a.max = .Some(d.any_number()) }
+    if d.is(40) { a.step = .Some(d.any_number()) }
+    if d.is(30) { a.log = .Some(d.any_number()) }
+    a
+}
+
+fn Dice.any_chart(mut d: Dice) -> sheet_model.Chart {
+    let c = sheet_model.Chart { title: d.word(["", "A title"]), value_axis: d.any_axis(), category_axis: d.any_axis(), second_axis: d.any_axis() }
+    for _ in 0..d.next(3) {
+        let stacking: sheet_model.Stacking = if d.is(50) { .None } else if d.is(50) { .Stacked } else { .Percent }
+        let kind: sheet_model.PlotKind = match d.next(6) {
+            0 => .Column(stacking)
+            1 => .Bar(stacking)
+            2 => .Line(stacking)
+            3 => .Area(stacking)
+            4 => .Pie(d.any_number())
+            _ => .Scatter(d.is(50))
+        }
+        let plot = sheet_model.Plot { kind, secondary: d.is(30), gap: d.any_number() }
+        for _ in 0..d.next(4) { plot.series.push(d.any_series()) }
+        c.plots.push(plot)
+    }
+    if d.is(60) { c.legend = .Some(if d.is(50) { .Right } else { .Top }) }
+    c
+}
+
+fn Dice.any_drawing(mut d: Dice) -> sheet_model.Drawing {
+    let kind: sheet_model.DrawingKind = match d.next(4) {
+        0 | 1 => .Chart(std.Box.new(d.any_chart()))
+        2 => .Shape(std.Box.new(sheet_model.Shape {
+            outline: d.word(["roundRect", "star5", "nothing", "", "rightArrow", "gear9"]), text: d.word(["", "A text in a shape", "x\ny\nz"]), size: .Some(d.any_number()), weight: d.any_number(),
+            transparency: d.any_number(), line: .Some(d.color()), fill: .Some(d.color()), is_line: d.is(30), arrow_at_start: d.is(30), arrow_at_end: d.is(30),
+            handles: [sheet_model.ShapeHandle { name: "adj", value: d.any_number() }], dash: .Some("dash"),
+        }))
+        _ => .Picture { part: "gone.png", crop: .Some(sheet_model.Crop { left: d.any_number(), right: d.any_number() }) }
+    }
+    let start = sheet_model.AnchorPoint { row: d.any_row(), col: d.any_col(), dx: d.any_number(), dy: d.any_number() }
+    let anchor = sheet_model.Anchor { start }
+    if d.is(50) { anchor.end = .Some(sheet_model.AnchorPoint { row: d.any_row(), col: d.any_col(), dx: d.any_number(), dy: d.any_number() }) }
+    if d.is(50) { anchor.size = .Some(sheet_model.Size { width: d.any_number(), height: d.any_number() }) }
+    sheet_model.Drawing { anchor, kind, setup: sheet_model.DrawingSetup { rotation: d.any_number(), flip_across: d.is(50) } }
+}
+
+fn Dice.any_book(mut d: Dice) -> sheet_model.Workbook {
+    let book = d.book()
+    for _ in 0..3 {
+        let style = d.style()
+        style.font.size = d.any_number()
+        style.align.indent = if d.is(30) { std.u8.MAX } else { 1 }
+        style.align.rotation = d.next(400).to_i16() - 200
+        style.number_format = d.word(["", "[", "0.0000000000000000000000000000000000000000", "#,##0.00_);[Red](#,##0.00)", "yyyy", "* x", "\"", "?/????????????"])
+        book.styles.push(style)
+    }
+    let sheet = book.sheets[0].clone()
+    for _ in 0..12 {
+        let (row, col) = (d.any_row(), d.any_col())
+        sheet.rows.set_value(row, col, .Number(d.any_number()))
+        sheet.rows.set_style(row, col, if d.is(10) { std.u32.MAX - 1 } else { d.next(10).to_u32() })
+    }
+    for _ in 0..d.next(4) { sheet.conditional.push(d.any_rule()) }
+    for _ in 0..d.next(4) { sheet.merges.push(d.any_area()) }
+    for _ in 0..d.next(3) { sheet.drawings.push(d.any_drawing()) }
+    for _ in 0..d.next(3) { sheet.columns.push(sheet_model.ColumnSpan { first: d.any_col(), last: d.any_col(), width: .Some(d.any_number()), style: .Some(d.next(20).to_u32()) }) }
+    if d.is(50) {
+        let height = d.any_number()
+        sheet.rows.edit_row(d.any_row()) { row => row.height = .Some(height) }
+    }
+    if d.is(30) { sheet.default_col_width = .Some(d.any_number()) }
+    if d.is(30) { sheet.default_row_height = .Some(d.any_number()) }
+    if d.is(50) { sheet.tables.push(sheet_model.Table { area: d.any_area(), header_rows: if d.is(50) { std.u32.MAX } else { 1 }, totals_rows: if d.is(50) { std.u32.MAX } else { 0 }, style: .Some("TableStyleDark3"), row_stripes: true }) }
+    if d.is(50) {
+        let pivot = sheet_model.Pivot { area: d.any_area(), first_data_row: if d.is(30) { std.u32.MAX } else { 1 }, first_data_col: if d.is(30) { std.u32.MAX } else { 1 }, page_wrap: d.next(3).to_u32() }
+        for _ in 0..d.next(4) { pivot.pages.push(sheet_model.PivotPage { field: 7 }) }
+        pivot.style.column_stripes = true
+        sheet.pivots.push(pivot)
+    }
+    let page = sheet_model.PageSetup { scale: if d.is(50) { d.next(3).to_u32() } else { std.u32.MAX }, landscape: d.is(50), paper: d.next(300).to_u32(), headings: d.is(50), gridlines: d.is(50) }
+    page.margins = sheet_model.Margins { left: d.any_number(), right: d.any_number(), top: d.any_number(), bottom: d.any_number(), header: d.any_number(), footer: d.any_number() }
+    if d.is(40) { page.fit = .Some(sheet_model.PageFit { across: d.next(3).to_u32(), down: if d.is(50) { std.u32.MAX } else { 1 } }) }
+    if d.is(40) { page.row_breaks = [std.u32.MAX, 0, 5, 5, 3] }
+    page.header = d.word(["", "&", "&&&", "&L&C&R&P&N&D&T&A&F&\"", "&99999999999X", "&K", "&\"Arial,Bold\"&12x"])
+    if d.is(30) { page.first_page = .Some(std.u32.MAX) }
+    sheet.page = page
+    book.sheets[0] = sheet
+    if d.is(30) { book.names.push(sheet_model.DefinedName { name: "_xlnm.Print_Titles", sheet: .Some(0), formula: d.word(["Data!$$1:$$1048576", "Data!$$A:$$XFD", "Data!$$1:$$2,Data!$$A:$$A", "(("]) }) }
+    if d.is(30) { book.names.push(sheet_model.DefinedName { name: "_xlnm.Print_Area", sheet: .Some(0), formula: d.word(["Data!$$A$$1:$$XFD$$1048576", "Data!A1,Data!C3:D9", "((", ""]) }) }
+    book
+}
+
+/// Whether all of them have pages.
+fn draw_hostile(first: u64, count: u64) -> bool {
+    let all_drawn = true
+    for seed in first..first + count {
+        let d = Dice { state: seed * 104729 + 7 }
+        if draw_all(d.any_book()) == 0 { all_drawn = false }
+    }
+    all_drawn
+}
+
+test "random hostile sheets do no harm, 1" { assert draw_hostile(0, 25) }
+
+test "random hostile sheets do no harm, 2" { assert draw_hostile(500, 25) }
+
+fn data_book() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.sheets.push(sheet_model.Sheet.named("Data"))
+    book
+}
+
+test "a thousand rules over the whole sheet end" {
+    let book = data_book()
+    for row in 0u32..3000 { for col in 0u32..20 { book.sheets[0].rows.set_value(row, col, .Number((row * col % 97).to_f64())) } }
+    let d = Dice { state: 5 }
+    for i in 0..1000 {
+        let kind: sheet_model.CondKind = match i % 5 {
+            0 => .Expression("SUM($$A$$1:$$T$$3000)>$i")
+            1 => .Duplicates { unique: true }
+            2 => .ColorScale([sheet_model.ColorPoint { at: .Min, color: d.color() }, sheet_model.ColorPoint { at: .Percentile(90.0), color: d.color() }])
+            3 => .Text { operator: "contains", text: "9" }
+            _ => .CellIs { operator: "equal", formulas: ["COUNTIF($$A$$1:$$T$$3000,A1)"] }
+        }
+        book.sheets[0].conditional.push(sheet_model.CondRule { areas: [sheet_model.Area.whole_sheet()], kind })
+    }
+    assert draw_all(book) > 0
+}
+
+test "the longest text in every cell ends" {
+    let book = data_book()
+    let long = ""
+    while long.len() < 32_767 { long.push("many words ") }
+    book.styles.push(sheet_model.Style { align: sheet_model.Alignment { wrap: true } })
+    book.styles.push(sheet_model.Style { align: sheet_model.Alignment { shrink: true, rotation: 45 } })
+    for row in 0u32..150 {
+        for col in 0u32..12 {
+            book.sheets[0].rows.set_value(row, col, .Text(long.clone()))
+            book.sheets[0].rows.set_style(row, col, (row + col) % 3)
+        }
+    }
+    assert draw_all(book) > 0
+}
+
+test "a million rows with their own heights and merged cells over everything end" {
+    let book = data_book()
+    for row in 0..60_000 {
+        let at = (row * 17).to_u32()
+        book.sheets[0].rows.put_row(at, sheet_model.Row { height: .Some(if row % 5 == 0 { 1e9 } else { 0.01 }) })
+    }
+    for _ in 0..60_000 { book.sheets[0].merges.push(sheet_model.Area.whole_sheet()) }
+    assert draw_all(book) > 0
+}
+
+test "names and values can't add anything to the HTML" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = data_book()
+        book.styles.push(sheet_model.Style { font: sheet_model.Font { name: "x\"><script>alert(1)</script>" }, number_format: "\"<script>\"0\"</script>\"" })
+        book.sheets[0].name = "<script>"
+        book.sheets[0].rows.set_value(0, 0, .Number(1.0))
+        book.sheets[0].rows.set_style(0, 0, 1)
+        let extra = sheet_model.CellExtra { rich: [sheet_model.RichRun { text: "<script>", font: .Some(sheet_model.Font { name: "';}</style><script>" }) }] }
+        book.sheets[0].rows.set_value(1, 0, .Text("<script>"))
+        book.sheets[0].rows.set_extra(1, 0, extra)
+        book.sheets[0].links.push(sheet_model.AreaText { area: area_of("A2"), text: "javascript:alert(1)" })
+        let html = html_of(book, "A1:C3")? ?? ""
+        assert html.contains("&lt;script&gt;")
+        for bad in ["<script", "</style", "javascript"] { assert !html.contains(bad) }
+    }
+}
+
+fn has_link(ops: [drawing.Op]) -> bool {
+    for op in ops {
+        match op {
+            .Link(_) => return true
+            .Group(g) => if has_link(g.ops) { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+test "links that run code are left out" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for (address, stays) in [("https://example.com", true), ("javascript:alert(1)", false), (" JavaScript:x", false), ("data:text/html,x", false), ("vbscript:x", false)] {
+            let book = block_book(2, 2)
+            book.sheets[0].links.push(sheet_model.AreaText { area: area_of("A1"), text: address.clone() })
+            assert has_link(printed(book).pages[0].page.ops) == stays
+        }
+    }
+}
+
+test "rich text whose parts don't fit is drawn" {
+    let book = data_book()
+    book.sheets[0].rows.set_value(0, 0, .Text("short"))
+    let runs: Vec<sheet_model.RichRun> = []
+    for i in 0..2_000 { runs.push(sheet_model.RichRun { text: if i % 2 == 0 { "" } else { "ä long part " }, font: .Some(sheet_model.Font { size: if i % 3 == 0 { std.f64.INFINITY } else { 9.0 } }) }) }
+    book.sheets[0].rows.set_extra(0, 0, sheet_model.CellExtra { rich: runs })
+    assert draw_all(book) > 0
+}

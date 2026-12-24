@@ -1,0 +1,443 @@
+/// Charts: the values that their cells have now, their colors and their scales.
+namespace sheet_layout
+
+/// Cells of one reference in a chart: a whole column. References to more count as far as they are used.
+const MAX_POINTS: u64 = 1_048_576
+/// Cells of all references in a chart. Series after that keep the values in the file.
+const MAX_CHART_CELLS: u64 = 2_000_000
+const MAX_TICKS: u64 = 40
+/// Larger numbers count as this one, so that sums and differences stay finite.
+const MAX_VALUE: f64 = 1e300
+
+/// A number that can be drawn.
+fn plotted(value: Option<f64>) -> Option<f64> {
+    let .Some(v) = value else { return .None }
+    if !(v - v == 0.0) { return .None }
+    .Some(std.f64.clamp(v, 0.0 - MAX_VALUE, MAX_VALUE))
+}
+
+fn value_at(values: [Option<f64>], index: u64) -> Option<f64> { if index < values.len { plotted(values[index]) } else { .None } }
+
+fn series_color(theme: sheet_model.Theme, index: u64) -> drawing.Color {
+    let base = theme.colors[4 + index % 6]
+    match index / 6 % 3 {
+        0 => base
+        1 => sheet_parts.tint(base, -0.4)
+        _ => sheet_parts.tint(base, 0.4)
+    }
+}
+
+/// Cells that a chart names, in order.
+@derive(Copy)
+struct ChartCells { sheet: u64, area: sheet_model.Area }
+
+fn cells_of(book: sheet_model.Workbook, reference: str, mut left: u64) -> Option<ChartCells> {
+    let parts = try sheet_parts.split_range(reference)
+    let .Ok(range) = parts else { return .None }
+    let .Some(name) = range.sheet else { return .None }
+    let .Some(sheet) = book.sheet_index(name) else { return .None }
+    let .Some(area) = sheet_model.Area.parse(range.cells) else { return .None }
+    if area.cells() > MAX_POINTS {
+        let .Some(used) = book.sheets[sheet.to_u64()].used_area() else { return .None }
+        let .Some(part) = area.intersect(used) else { return .None }
+        area = part
+    }
+    if area.cells() > std.num.min(MAX_POINTS, left) { return .None }
+    left -= area.cells()
+    .Some(ChartCells { sheet: sheet.to_u64(), area })
+}
+
+fn is_hidden_row(rows: sheet_model.Rows, row: u32) -> bool {
+    let .Some(data) = rows.get(row) else { return false }
+    data.hidden
+}
+
+fn shown_cell(book: sheet_model.Workbook, sheet: sheet_model.Sheet, row: u32, col: u32, mut formats: sheet_model.FormatCache) -> str {
+    let .Some(cell) = sheet.cell(row, col) else { return "" }
+    book.shown(sheet, cell, mut formats).text
+}
+
+/// The texts in one column of the cells, or in all.
+fn texts_of(book: sheet_model.Workbook, cells: ChartCells, from: u32, mut formats: sheet_model.FormatCache) -> Vec<str> {
+    let sheet = book.sheets[cells.sheet]
+    let out: Vec<str> = []
+    for row in cells.area.top..=cells.area.bottom {
+        if is_hidden_row(sheet.rows, row) { continue }
+        for col in from..=cells.area.right { out.push(shown_cell(book, sheet, row, col, mut formats)) }
+    }
+    out
+}
+
+fn values_of(book: sheet_model.Workbook, cells: ChartCells) -> Vec<Option<f64>> {
+    let rows = book.sheets[cells.sheet].rows
+    let out: Vec<Option<f64>> = []
+    for row in cells.area.top..=cells.area.bottom {
+        if is_hidden_row(rows, row) { continue }
+        for col in cells.area.left..=cells.area.right {
+            out.push(if rows.cell(row, col) is .Some(cell) { rows.value(cell).as_number() } else { .None })
+        }
+    }
+    out
+}
+
+/// The chart with the values that its cells have now. Those in the file stay where a reference can't be followed. Rows that
+/// are hidden have no points.
+pub fn resolve_chart(chart: sheet_model.Chart, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache) -> sheet_model.Chart {
+    let own = chart.clone()
+    let left = MAX_CHART_CELLS
+    for p in 0..own.plots.len() {
+        for s in 0..own.plots[p].series.len() {
+            resolve_series(mut own.plots[p].series[s], book, mut formats, mut left)
+        }
+    }
+    own
+}
+
+fn resolve_series(mut s: sheet_model.Series, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache, mut left: u64) {
+    if s.name_ref is .Some(reference) {
+        if cells_of(book, reference, mut left) is .Some(cells) {
+            s.name = std.text.join(texts_of(book, cells, cells.area.left, mut formats), " ").trim()
+        }
+    }
+    if s.values_ref is .Some(reference) {
+        if cells_of(book, reference, mut left) is .Some(cells) {
+            s.values = values_of(book, cells)
+            if s.format.is_empty() {
+                let sheet = book.sheets[cells.sheet]
+                s.format = book.style(sheet.style_at(cells.area.top, cells.area.left)).number_format.clone()
+            }
+        }
+    }
+    if s.categories_ref is .Some(reference) {
+        if cells_of(book, reference, mut left) is .Some(cells) {
+            let xs = values_of(book, cells)
+            // Labels in several columns are shown by the innermost one.
+            let columns = cells.area.cols().to_u64()
+            let is_deep = columns > 1 && xs.len() / columns == s.values.len()
+            s.categories = texts_of(book, cells, if is_deep { cells.area.right } else { cells.area.left }, mut formats)
+            s.xs = xs
+        }
+    }
+}
+
+/// The values along one axis.
+struct Scale {
+    min: f64
+    max: f64
+    step: f64
+    /// The base of a scale with even factors. Its limits and steps are powers of it then.
+    log: Option<f64> = .None
+    format: str
+}
+
+/// The lowest and highest value of what an axis has to show.
+@derive(Copy, Eq, Show)
+struct Extent { low: f64 = MAX_VALUE, high: f64 = -1e300, starts_at_zero: bool = false }
+
+fn Extent.add(mut e: Extent, value: f64) {
+    e.low = std.f64.min(e.low, value)
+    e.high = std.f64.max(e.high, value)
+}
+
+fn log_of(value: f64, base: f64) -> f64 { std.f64.ln(value) / std.f64.ln(base) }
+
+fn Scale.new(axis: sheet_model.ChartAxis, extent: Extent, room: f64, format: str) -> Scale {
+    let (low, high): (f64, f64) = if extent.low <= extent.high { (extent.low, extent.high) } else { (0.0, 1.0) }
+    let starts_at_zero = extent.starts_at_zero
+    if starts_at_zero || (high > 0.0 && low > 0.0 && (high - low) / high > 1.0 / 6.0) { low = std.f64.min(low, 0.0) }
+    if starts_at_zero || (high < 0.0 && (high - low) / std.f64.abs(low) > 1.0 / 6.0) { high = std.f64.max(high, 0.0) }
+    if high - low <= std.f64.EPSILON * std.f64.abs(high) { high = low + std.f64.max(std.f64.abs(low), 1.0) }
+    let own_format = if axis.format.is_empty() { format.clone() } else { axis.format.clone() }
+    let (own_min, own_max) = (plotted(axis.min), plotted(axis.max))
+    // Zero and less have no place among factors.
+    if axis.log is .Some(base) {
+        if base > 1.000_001 && base <= 1_000_000.0 && high > 0.0 {
+            let least = if low > 0.0 { std.f64.min(low, 1.0) } else { 1.0 }
+            let most = high
+            if own_min is .Some(v) { if v > 0.0 { least = v } }
+            if own_max is .Some(v) { if v > 0.0 { most = v } }
+            let min = std.f64.floor(log_of(least, base) + 1e-9)
+            let max = std.f64.ceil(log_of(most, base) - 1e-9)
+            return Scale { min, max: std.f64.max(max, min + 1.0), step: 1.0, log: .Some(base), format: own_format }
+        }
+    }
+    low = own_min ?? low
+    high = std.f64.max(own_max ?? high, low)
+    // Limits that are the wrong way round leave a little room.
+    if !(high - low > std.f64.abs(low) * 1e-12) { high = low + std.f64.max(std.f64.abs(low) * 0.1, 1e-290) }
+    let count = std.f64.clamp(room / 28.0, 2.0, 10.0)
+    let raw = std.f64.max((high - low) * 1.05 / count, 1e-300)
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+    let step = 10.0 * power
+    for s in [1.0f64, 2.0, 5.0] {
+        if s * power >= raw {
+            step = s * power
+            break
+        }
+    }
+    // More marks than can be told apart are not drawn.
+    if axis.step is .Some(own) { if own > 0.0 && own <= MAX_VALUE && (high - low) / own <= MAX_TICKS.to_f64() - 3.0 { step = own } }
+    let around = (high - low) * 0.05
+    let min = own_min ?? {
+        let edge = if low < 0.0 || (!starts_at_zero && low != 0.0) { low - around } else { low }
+        std.f64.floor(edge / step) * step
+    }
+    let max = own_max ?? {
+        let edge = if high > 0.0 { high + around } else { high }
+        std.f64.ceil(edge / step) * step
+    }
+    Scale { min, max: if max > min { max } else { std.f64.max(min + step, high) }, step, format: own_format }
+}
+
+/// How far along the axis a value is, from 0 to 1.
+fn Scale.part(s: Scale, value: f64) -> f64 {
+    let own = value
+    if s.log is .Some(base) { own = if value > 0.0 { log_of(value, base) } else { s.min } }
+    within((own - s.min) / (s.max - s.min), 0.0, 1.0, 0.0)
+}
+
+fn Scale.ticks(s: Scale) -> Vec<f64> {
+    let first = std.f64.ceil(s.min / s.step - 1e-9)
+    let out: Vec<f64> = []
+    for i in 0..MAX_TICKS {
+        let v = (first + i.to_f64()) * s.step
+        if !(v <= s.max + s.step * 1e-6) { break }
+        out.push(if s.log is .Some(base) { std.f64.pow(base, v) } else { v })
+    }
+    out
+}
+
+fn Scale.label(s: Scale, value: f64, mut formats: sheet_model.FormatCache) -> str {
+    // Rounds away what adding steps leaves behind.
+    let own = if s.log.is_none() && std.f64.abs(value) < s.step * 1e-6 { 0.0 } else { value }
+    show_value(own, s.format, mut formats)
+}
+
+fn show_value(value: f64, format: str, mut formats: sheet_model.FormatCache) -> str {
+    let rounded = sheet_model.parse_float(sheet_model.general(value)) ?? value
+    "${formats.format(if format.is_empty() { "General" } else { format }, .Number(rounded), false).text.trim()}"
+}
+
+fn stacking(kind: sheet_model.PlotKind) -> sheet_model.Stacking {
+    match kind {
+        .Column(s) => s
+        .Bar(s) => s
+        .Line(s) => s
+        .Area(s) => s
+        .Pie(_) | .Scatter(_) => .None
+    }
+}
+
+fn is_sideways(kind: sheet_model.PlotKind) -> bool { kind is .Bar(_) }
+
+fn is_scatter(kind: sheet_model.PlotKind) -> bool { kind is .Scatter(_) }
+
+/// How many points the longest series has.
+fn point_count(plot: sheet_model.Plot) -> u64 {
+    let count: u64 = 0
+    for s in plot.series { count = std.num.max(count, s.values.len()) }
+    count
+}
+
+/// Adds what the plots on one axis show, with stacked values added up.
+fn Extent.add_plot(mut e: Extent, plot: sheet_model.Plot) {
+    e.starts_at_zero = e.starts_at_zero || !(plot.kind is .Line(.None) || is_scatter(plot.kind))
+    match stacking(plot.kind) {
+        .None => {
+            for s in plot.series { for i in 0..s.values.len() { if value_at(s.values, i) is .Some(v) { e.add(v) } } }
+        }
+        .Stacked => {
+            let count = point_count(plot)
+            let up: Vec<f64> = Vec.filled(count, 0.0)
+            let down: Vec<f64> = Vec.filled(count, 0.0)
+            for s in plot.series {
+                for i in 0..s.values.len() {
+                    if value_at(s.values, i) is .Some(v) { if v > 0.0 { up[i] += v } else { down[i] += v } }
+                }
+            }
+            for i in 0..count {
+                e.add(plotted(.Some(up[i])) ?? MAX_VALUE)
+                e.add(plotted(.Some(down[i])) ?? 0.0 - MAX_VALUE)
+            }
+        }
+        .Percent => {
+            let is_negative = false
+            for s in plot.series { for i in 0..s.values.len() { if value_at(s.values, i) is .Some(v) { is_negative = is_negative || v < 0.0 } } }
+            e.add(if is_negative { -1.0 } else { 0.0 })
+            e.add(1.0)
+        }
+    }
+}
+
+/// Where a point starts and ends.
+@derive(Copy, Eq, Show)
+struct PointSpan { start: f64, end: f64 }
+
+/// Where each point of each series starts and ends.
+fn spans_of(plot: sheet_model.Plot) -> Vec<Vec<Option<PointSpan>>> {
+    let how = stacking(plot.kind)
+    let count = if how == .None { 0 } else { point_count(plot) }
+    let up: Vec<f64> = Vec.filled(count, 0.0)
+    let down: Vec<f64> = Vec.filled(count, 0.0)
+    let totals: Vec<f64> = Vec.filled(count, 0.0)
+    if how == .Percent {
+        for s in plot.series { for i in 0..s.values.len() { totals[i] += std.f64.abs(value_at(s.values, i) ?? 0.0) } }
+    }
+    let out: Vec<Vec<Option<PointSpan>>> = []
+    for s in plot.series {
+        let own: Vec<Option<PointSpan>> = []
+        for i in 0..s.values.len() {
+            let .Some(value) = value_at(s.values, i) else {
+                own.push(.None)
+                continue
+            }
+            if how == .None {
+                own.push(.Some(PointSpan { start: 0.0, end: value }))
+                continue
+            }
+            if how == .Percent { value = if totals[i] > 0.0 { value / totals[i] } else { 0.0 } }
+            let start = if value < 0.0 { down[i] } else { up[i] }
+            let end = start + value
+            if value < 0.0 { down[i] = end } else { up[i] = end }
+            own.push(.Some(PointSpan { start, end }))
+        }
+        out.push(own)
+    }
+    out
+}
+
+/// Colors of single points that are found quickly.
+struct PointColors { all: Vec<sheet_model.PointColor> }
+
+fn PointColors.of(series: sheet_model.Series) -> PointColors {
+    let all = series.point_colors.clone()
+    // The first one for a point counts, so their order stays.
+    all.sort_by() { a, b => a.at.cmp(b.at) }
+    PointColors { all }
+}
+
+fn PointColors.at(c: PointColors, index: u64) -> Option<drawing.Color> {
+    let (low, high) = (0u64, c.all.len())
+    while low < high {
+        let middle = low + (high - low) / 2
+        if c.all[middle].at < index { low = middle + 1 } else { high = middle }
+    }
+    if low < c.all.len() && c.all[low].at == index { .Some(c.all[low].color) } else { .None }
+}
+
+/// The color of each series of each plot.
+fn colors_of(chart: sheet_model.Chart, theme: sheet_model.Theme) -> Vec<Vec<drawing.Color>> {
+    let out: Vec<Vec<drawing.Color>> = []
+    let index: u64 = 0
+    for plot in chart.plots {
+        let own: Vec<drawing.Color> = []
+        for s in plot.series {
+            own.push(s.color ?? series_color(theme, index))
+            index += 1
+        }
+        out.push(own)
+    }
+    out
+}
+
+/// A series, or a slice of a round chart, with its color.
+@derive(Eq, Show)
+pub struct NamedColor {
+    pub name: str
+    pub color: drawing.Color
+    /// Whether it is drawn as a line.
+    pub is_line: bool = false
+}
+
+/// Slices of a round chart that have names.
+const MAX_SLICES: u64 = 60
+
+fn entries_of(chart: sheet_model.Chart, theme: sheet_model.Theme) -> Vec<NamedColor> {
+    let out: Vec<NamedColor> = []
+    if chart.plots.is_empty() { return out }
+    if chart.plots[0].kind is .Pie(_) {
+        if chart.plots[0].series.is_empty() { return out }
+        let s = chart.plots[0].series[0]
+        let own = PointColors.of(s)
+        for i in 0..std.num.min(s.values.len(), MAX_SLICES) {
+            let name = if i < s.categories.len() { s.categories[i].clone() } else { "${i + 1}" }
+            out.push(NamedColor { name, color: own.at(i) ?? series_color(theme, i) })
+        }
+        return out
+    }
+    let colors = colors_of(chart, theme)
+    for p in 0..chart.plots.len() {
+        let plot = chart.plots[p]
+        for s in 0..plot.series.len() {
+            let name = plot.series[s].name.trim()
+            out.push(NamedColor {
+                name: if name.is_empty() { "Series${out.len() + 1}" } else { "$name" }
+                color: colors[p][s]
+                is_line: plot.kind is .Line(_) || plot.kind is .Scatter(true)
+            })
+        }
+    }
+    out
+}
+
+/// The name and color of each series, or of each slice of a round chart.
+pub fn chart_colors(chart: sheet_model.Chart, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache) -> Vec<NamedColor> {
+    entries_of(resolve_chart(chart, book, mut formats), book.theme)
+}
+
+fn has_second(chart: sheet_model.Chart) -> bool {
+    let has = false
+    for p in chart.plots {
+        if is_sideways(p.kind) { return false }
+        has = has || p.secondary
+    }
+    has
+}
+
+/// The axes of a chart.
+@derive(Copy, Eq, Show)
+pub enum AxisPlace { Categories, Values, SecondValues }
+
+/// The scale of the values on one side.
+fn value_scale(chart: sheet_model.Chart, place: AxisPlace, room: f64) -> Scale {
+    let splits = has_second(chart)
+    let extent = Extent {}
+    let format = ""
+    let is_first = true
+    for p in chart.plots {
+        if splits && p.secondary != (place == .SecondValues) { continue }
+        if is_first {
+            if stacking(p.kind) == .Percent { format = "0%" } else if !p.series.is_empty() { format = p.series[0].format.clone() }
+            is_first = false
+        }
+        extent.add_plot(p)
+    }
+    if place == .SecondValues { Scale.new(chart.second_axis, extent, room, format) } else { Scale.new(chart.value_axis, extent, room, format) }
+}
+
+fn x_of(s: sheet_model.Series, index: u64) -> f64 { value_at(s.xs, index) ?? index.to_f64() + 1.0 }
+
+/// The scale along the bottom of a chart with points.
+fn across_scale(chart: sheet_model.Chart, width: f64) -> Scale {
+    let extent = Extent {}
+    for p in chart.plots { for s in p.series { for i in 0..s.values.len() { extent.add(x_of(s, i)) } } }
+    Scale.new(chart.category_axis, extent, width / 2.0, "General")
+}
+
+/// The ends of an axis, and the distance between its marks. For a scale with even factors that is the factor.
+@derive(Copy, Eq, Show)
+pub struct AxisScale { pub min: f64, pub max: f64, pub step: f64 }
+
+/// How an axis is divided in a chart of a size in points. Axes with names have no scale. The chart comes from
+/// [[resolve_chart]].
+pub fn chart_scale(chart: sheet_model.Chart, place: AxisPlace, size: sheet_model.Size) -> Option<AxisScale> {
+    let (sideways, scatter) = (false, false)
+    for p in chart.plots {
+        sideways = sideways || is_sideways(p.kind)
+        scatter = scatter || is_scatter(p.kind)
+    }
+    if place == .Categories && !scatter { return .None }
+    let scale = if place == .Categories { across_scale(chart, size.width) } else { value_scale(chart, place, if sideways { size.width * 0.45 } else { size.height * 0.6 }) }
+    if scale.log is .Some(base) { return .Some(AxisScale { min: std.f64.pow(base, scale.min), max: std.f64.pow(base, scale.max), step: base }) }
+    .Some(AxisScale { min: scale.min, max: scale.max, step: scale.step })
+}

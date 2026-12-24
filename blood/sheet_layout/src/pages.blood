@@ -1,0 +1,516 @@
+/// Draws sheets as printed pages, or as pictures of a range.
+namespace sheet_layout
+
+/// Pages drawn at once.
+const MAX_PAGES: u64 = 2_000
+/// Rows and columns of pages in one sheet. The rest of a print area that is cut into more isn't drawn.
+const MAX_STRIPS: u64 = 2_000_000
+const MAX_PRINT_AREAS: u64 = 1_000
+/// The longest sides of one picture of a range, before its headings.
+const RANGE_WIDTH: f64 = 1100.0
+const RANGE_HEIGHT: f64 = 900.0
+/// A range that is a little too large is made smaller instead of split.
+const RANGE_SHRINK: f64 = 0.7
+/// Less room than this next to titles that repeat isn't worth a page.
+const LEAST_ROOM: f64 = 36.0
+const HEADING_HEIGHT: f64 = 15.0
+const HEADING_FILL: drawing.Color = drawing.Color { r: 0xF0, g: 0xF0, b: 0xF0, a: 255 }
+const HEADING_LINE: drawing.Color = drawing.Color { r: 0xC6, g: 0xC6, b: 0xC6, a: 255 }
+const HEADING_TEXT: drawing.Color = drawing.Color { r: 0x50, g: 0x50, b: 0x50, a: 255 }
+
+/// Rows or columns next to each other.
+@derive(Copy, Eq, Show)
+struct Span { first: u32, last: u32 }
+
+/// Paper size in points, upright.
+fn paper_size(number: u32) -> sheet_model.Size {
+    let (width, height): (f64, f64) = match number {
+        3 | 17 => (792.0, 1224.0)
+        5 => (612.0, 1008.0)
+        6 => (396.0, 612.0)
+        7 => (522.0, 756.0)
+        8 => (841.9, 1190.6)
+        9 | 10 => (595.3, 841.9)
+        11 => (419.5, 595.3)
+        12 => (728.5, 1031.8)
+        13 => (515.9, 728.5)
+        _ => (612.0, 792.0)
+    }
+    sheet_model.Size { width, height }
+}
+
+/// A sheet of paper with its margins, in points.
+@derive(Copy)
+struct Paper { width: f64, height: f64, left: f64, right: f64, top: f64, bottom: f64 }
+
+fn margin(inches: f64) -> f64 { within(inches, 0.0, 100.0, 0.7) * 72.0 }
+
+fn Paper.new(page: sheet_model.PageSetup) -> Paper {
+    let size = paper_size(page.paper)
+    let (width, height) = if page.landscape { (size.height, size.width) } else { (size.width, size.height) }
+    let p = Paper { width, height, left: margin(page.margins.left), right: margin(page.margins.right), top: margin(page.margins.top), bottom: margin(page.margins.bottom) }
+    if p.left + p.right > width - 36.0 {
+        p.left = 18.0
+        p.right = 18.0
+    }
+    if p.top + p.bottom > height - 36.0 {
+        p.top = 18.0
+        p.bottom = 18.0
+    }
+    p
+}
+
+/// The areas of one sheet that a name such as the print area stands for.
+fn named_areas(book: sheet_model.Workbook, sheet: u32, name: str) -> Vec<sheet_model.Area> {
+    let out: Vec<sheet_model.Area> = []
+    let wanted = std.text.ascii_lower_str(name)
+    for n in book.names {
+        if n.sheet != .Some(sheet) || std.text.ascii_lower_str(n.name) != wanted { continue }
+        let (from, is_quoted) = (0u64, false)
+        for i in 0..=n.formula.len() {
+            let is_end = i == n.formula.len() || (n.formula.byte(i) == ',' && !is_quoted)
+            if i < n.formula.len() && n.formula.byte(i) == '\'' { is_quoted = !is_quoted }
+            if !is_end { continue }
+            let part = try sheet_parts.split_range(n.formula[from..i])
+            from = i + 1
+            if part is .Ok(range) { if sheet_model.Area.parse(range.cells) is .Some(area) { out.push(area) } }
+            if out.len() >= MAX_PRINT_AREAS { break }
+        }
+        return out
+    }
+    out
+}
+
+fn has_look(s: sheet_model.Style) -> bool {
+    let b = s.borders
+    s.fill.is_some() || b.left.is_some() || b.right.is_some() || b.top.is_some() || b.bottom.is_some() || b.diagonal_up.is_some() || b.diagonal_down.is_some()
+}
+
+fn joined_area(found: Option<sheet_model.Area>, area: sheet_model.Area) -> sheet_model.Area { if found is .Some(own) { own.union(area) } else { area } }
+
+/// The area with something to see, including drawings.
+fn visible_area(book: sheet_model.Workbook, sheet: sheet_model.Sheet, metrics: Metrics) -> Option<sheet_model.Area> {
+    let shows: Vec<bool> = []
+    for s in book.styles { shows.push(has_look(s)) }
+    let found: Option<sheet_model.Area> = .None
+    for block in sheet.rows.blocks() {
+        for i in 0..block.len() {
+            let cells = block.row(i).cells
+            let (first, end) = (0u64, cells.len())
+            while first < end && !is_seen_cell(cells[first], shows) { first += 1 }
+            while end > first && !is_seen_cell(cells[end - 1], shows) { end -= 1 }
+            if first < end { found = .Some(joined_area(found, sheet_model.Area.new(block.number(i), cells[first].column(), block.number(i), cells[end - 1].column()))) }
+        }
+    }
+    for t in sheet.tables { found = .Some(joined_area(found, t.area)) }
+    for d in sheet.drawings {
+        let r = drawing_rect(metrics, d.anchor)
+        if !(r.w > 0.0 && r.h > 0.0) { continue }
+        let (bottom, right) = (metrics.row_at(r.y + r.h - 0.01), metrics.col_at(r.x + r.w - 0.01))
+        if bottom < sheet_model.MAX_ROWS && right < sheet_model.MAX_COLS { found = .Some(joined_area(found, sheet_model.Area.new(metrics.row_at(r.y), metrics.col_at(r.x), bottom, right))) }
+    }
+    let .Some(area) = found else { return .None }
+    for m in sheet.merges { if m.touches(area) { area = area.union(m) } }
+    .Some(area)
+}
+
+fn is_seen_cell(cell: sheet_model.Cell, shows: [bool]) -> bool { cell.has_content() || (cell.style.to_u64() < shows.len && shows[cell.style.to_u64()]) }
+
+/// How rows or columns are cut into pages.
+struct Cutter {
+    across: bool
+    /// The room on a page.
+    room: f64
+    /// Rows or columns that repeat on each page after them.
+    title: Option<Span> = .None
+    /// The first ones of pages, in order.
+    breaks: Vec<u32> = []
+    most: u64 = MAX_STRIPS
+}
+
+fn Metrics.edge(m: Metrics, across: bool, index: u32) -> f64 { if across { m.x(index) } else { m.y(index) } }
+
+/// The title when it goes on a page that starts with `start`, and leaves room there.
+fn Cutter.title_at(c: Cutter, m: Metrics, start: u32) -> Option<Span> {
+    let .Some(t) = c.title else { return .None }
+    if start <= t.last || c.room - (m.edge(c.across, t.last + 1) - m.edge(c.across, t.first)) < LEAST_ROOM { return .None }
+    .Some(t)
+}
+
+/// Cuts rows or columns into pages.
+fn Cutter.cut(c: Cutter, m: Metrics, first: u32, last: u32) -> Vec<Span> {
+    let pages: Vec<Span> = []
+    let start = first
+    let next_break: u64 = 0
+    while start <= last && pages.len() < c.most {
+        let room = c.room
+        if c.title_at(m, start) is .Some(t) { room -= m.edge(c.across, t.last + 1) - m.edge(c.across, t.first) }
+        let limit = m.edge(c.across, start) + room + 0.01
+        // The number of whole ones that fit, but at least one.
+        let (low, high) = (start, last)
+        while low < high {
+            let middle = low + (high - low + 1) / 2
+            if m.edge(c.across, middle + 1) <= limit { low = middle } else { high = middle - 1 }
+        }
+        while next_break < c.breaks.len() && c.breaks[next_break] <= start { next_break += 1 }
+        let end = if next_break < c.breaks.len() { std.num.min(low, c.breaks[next_break] - 1) } else { low }
+        // Hidden ones do not make a page.
+        if m.edge(c.across, end + 1) > m.edge(c.across, start) { pages.push(Span { first: start, last: end }) }
+        start = end + 1
+    }
+    pages
+}
+
+fn sorted_breaks(breaks: [u32]) -> Vec<u32> {
+    let out = breaks.to_vec()
+    out.sort_unstable()
+    out
+}
+
+/// Width of the row numbers. The height of the column letters is always the same.
+fn heading_width(last_row: u32) -> f64 { std.num.max("${last_row + 1}".len(), 2).to_f64() * 6.0 + 8.0 }
+
+/// One area of a sheet, cut into pages.
+struct AreaPlan { rows: Vec<Span>, cols: Vec<Span>, scale: f64 }
+
+struct SheetPlan {
+    sheet: u32
+    areas: Vec<AreaPlan> = []
+    title_rows: Option<Span> = .None
+    title_cols: Option<Span> = .None
+    pages: u64 = 0
+    is_cut_off: bool = false
+}
+
+/// One printed page.
+@derive(Copy)
+struct PlannedPage { rows: Span, cols: Span, scale: f64 }
+
+fn SheetPlan.page(s: SheetPlan, index: u64, over_then_down: bool) -> Option<PlannedPage> {
+    let left = index
+    for a in s.areas {
+        let (rows, cols) = (a.rows.len(), a.cols.len())
+        if left >= rows * cols {
+            left -= rows * cols
+            continue
+        }
+        let (r, c) = if over_then_down { (left / cols, left % cols) } else { (left % rows, left / rows) }
+        return .Some(PlannedPage { rows: a.rows[r], cols: a.cols[c], scale: a.scale })
+    }
+    .None
+}
+
+/// The two ways that an area is cut at a size.
+struct AreaCutters { rows: Cutter, cols: Cutter }
+
+fn cutters_of(setup: sheet_model.PageSetup, plan: SheetPlan, area: sheet_model.Area, scale: f64) -> AreaCutters {
+    let paper = Paper.new(setup)
+    let (width, height) = ((paper.width - paper.left - paper.right) / scale, (paper.height - paper.top - paper.bottom) / scale)
+    if setup.headings {
+        let side = heading_width(area.bottom)
+        if width - side >= LEAST_ROOM { width -= side }
+        if height - HEADING_HEIGHT >= LEAST_ROOM { height -= HEADING_HEIGHT }
+    }
+    AreaCutters { rows: Cutter { across: false, room: height, title: plan.title_rows }, cols: Cutter { across: true, room: width, title: plan.title_cols } }
+}
+
+fn plan_sheet(book: sheet_model.Workbook, index: u32, metrics: Metrics) -> SheetPlan {
+    let sheet = book.sheets[index.to_u64()]
+    let setup = sheet.page
+    let visible = visible_area(book, sheet, metrics)
+    let areas = named_areas(book, index, "_xlnm.Print_Area")
+    // A print area of whole rows or columns ends where the content does.
+    for i in 0..areas.len() {
+        if !areas[i].is_all_cols() && !areas[i].is_all_rows() { continue }
+        if visible is .Some(seen) { if seen.intersect(areas[i]) is .Some(part) { areas[i] = part } }
+    }
+    if areas.is_empty() { if visible is .Some(seen) { areas.push(seen) } }
+    let plan = SheetPlan { sheet: index }
+    for t in named_areas(book, index, "_xlnm.Print_Titles") {
+        if t.is_all_cols() && plan.title_rows.is_none() { plan.title_rows = .Some(Span { first: t.top, last: t.bottom }) }
+        if t.is_all_rows() && plan.title_cols.is_none() { plan.title_cols = .Some(Span { first: t.left, last: t.right }) }
+    }
+    let strips: u64 = 0
+    for area in areas {
+        let percent = if setup.scale == 0 { 100 } else { std.num.clamp(setup.scale, 10, 400) }
+        if setup.fit is .Some(fit) {
+            // The largest size that fits, down to a tenth.
+            let (low, high) = (10u32, 100u32)
+            while low < high {
+                let middle = (low + high + 1) / 2
+                if fits(metrics, cutters_of(setup, plan, area, middle.to_f64() / 100.0), area, fit) { low = middle } else { high = middle - 1 }
+            }
+            percent = low
+        }
+        let scale = percent.to_f64() / 100.0
+        let cutters = cutters_of(setup, plan, area, scale)
+        if setup.fit.is_none() {
+            cutters.rows.breaks = sorted_breaks(setup.row_breaks)
+            cutters.cols.breaks = sorted_breaks(setup.col_breaks)
+        }
+        let (rows, cols) = (cutters.rows.cut(metrics, area.top, area.bottom), cutters.cols.cut(metrics, area.left, area.right))
+        strips += rows.len() + cols.len()
+        if strips > MAX_STRIPS {
+            plan.is_cut_off = true
+            break
+        }
+        plan.pages += rows.len() * cols.len()
+        plan.areas.push(AreaPlan { rows, cols, scale })
+    }
+    plan
+}
+
+fn fits(metrics: Metrics, move cutters: AreaCutters, area: sheet_model.Area, fit: sheet_model.PageFit) -> bool {
+    // One more than allowed is enough to know.
+    cutters.cols.most = fit.across.to_u64() + 1
+    cutters.rows.most = fit.down.to_u64() + 1
+    (fit.across == 0 || cutters.cols.cut(metrics, area.left, area.right).len() <= fit.across.to_u64())
+        && (fit.down == 0 || cutters.rows.cut(metrics, area.top, area.bottom).len() <= fit.down.to_u64())
+}
+
+/// Lays out the selected pages of a workbook as they would be printed. `file_name` is for headers and footers, and `moment` is
+/// the time of the drawing.
+pub fn draw_pages<S: PictureFiles>(
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    file_name: str
+    selection: drawing.PageSelection
+    moment: sheet_formulas.Moment
+) -> drawing.LaidOut needs { drawing_fonts.FontFiles } {
+    let notes: std.BTreeSet<str> = std.BTreeSet.new()
+    for note in book.notes { notes.insert(note.clone()) }
+    let hidden: u64 = 0
+    for s in book.sheets { if s.visibility != .Visible { hidden += 1 } }
+    if hidden > 0 { notes.insert("$hidden hidden sheet(s) are not drawn.") }
+    let out = drawing.LaidOut { pictures: drawing.Pictures.new() }
+    let painter = Painter { notes }
+    let plans: Vec<SheetPlan> = []
+    for index in 0..book.sheets.len() {
+        let sheet = book.sheets[index]
+        if sheet.visibility != .Visible { continue }
+        let metrics = Metrics.new()
+        metrics.update(book, sheet, mut fonts, mut painter.looks.formats)
+        let plan = plan_sheet(book, index.to_u32(), metrics)
+        if plan.is_cut_off { painter.notes.insert("Only a part of ${sheet.name} is drawn, as its print area is too large.") }
+        out.total += plan.pages
+        plans.push(plan)
+    }
+    let is_empty = out.total == 0
+    if is_empty {
+        out.total = 1
+        painter.notes.insert("The workbook has nothing to draw.")
+        if selection.contains(0) { out.pages.push(drawing.LaidOutPage { index: 0, label: "Empty workbook", page: drawing.Page { width: 612.0, height: 792.0 } }) }
+    }
+    let first: u64 = 0
+    let is_full = false
+    for plan in plans {
+        let sheet = book.sheets[plan.sheet.to_u64()]
+        let start = if selection.first > first { std.num.min(selection.first - first, plan.pages) } else { 0 }
+        let is_ready = false
+        for i in start..plan.pages {
+            if !selection.contains(first + i) { break }
+            if out.pages.len() >= MAX_PAGES {
+                is_full = true
+                break
+            }
+            let .Some(planned) = plan.page(i, sheet.page.over_then_down) else { break }
+            if !is_ready {
+                painter.looks = Looks.new()
+                painter.metrics = Metrics.new()
+                painter.update(book, plan.sheet, mut fonts, moment)
+                for note in painter.looks.notes() { painter.notes.insert(note.clone()) }
+                is_ready = true
+            }
+            let facts = MarginFacts { page: first + i + 1, pages: out.total, sheet: sheet.name.clone(), file: file_name.clone(), now: moment.now }
+            let area = sheet_model.Area.new(planned.rows.first, planned.cols.first, planned.rows.last, planned.cols.last)
+            out.pages.push(drawing.LaidOutPage {
+                index: first + i
+                label: "${sheet.name}, page ${i + 1} ($area)"
+                page: painter.draw_page(book, mut fonts, files, plan, planned, facts)
+            })
+        }
+        if is_full { break }
+        first += plan.pages
+    }
+    if is_full { painter.notes.insert("Only $MAX_PAGES pages are drawn at once.") }
+    out.notes = painter.notes.to_vec_cloned()
+    out.pictures = std.mem.replace(mut painter.pictures.all, drawing.Pictures.new())
+    out
+}
+
+fn Painter.draw_page<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    plan: SheetPlan
+    planned: PlannedPage
+    facts: MarginFacts
+) -> drawing.Page needs { drawing_fonts.FontFiles } {
+    let setup = book.sheets[plan.sheet.to_u64()].page
+    let paper = Paper.new(setup)
+    let area = sheet_model.Area.new(planned.rows.first, planned.cols.first, planned.rows.last, planned.cols.last)
+    let cutters = cutters_of(setup, plan, area, planned.scale)
+    let (rows, cols): (Vec<Span>, Vec<Span>) = ([], [])
+    if cutters.rows.title_at(p.metrics, planned.rows.first) is .Some(t) { rows.push(t) }
+    if cutters.cols.title_at(p.metrics, planned.cols.first) is .Some(t) { cols.push(t) }
+    rows.push(planned.rows)
+    cols.push(planned.cols)
+    let ops: Vec<drawing.Op> = []
+    let size = p.parts(book, mut fonts, files, rows, cols, DrawOptions { gridlines: setup.gridlines }, setup.headings, mut ops)
+    let page = drawing.Page { width: paper.width, height: paper.height }
+    let left = paper.left
+    let (width, room) = (size.width * planned.scale, paper.width - paper.left - paper.right)
+    if setup.center_horizontally && width < room { left += (room - width) / 2.0 }
+    let transform = drawing.Transform.scale(planned.scale, planned.scale).then(drawing.Transform.translate(left, paper.top))
+    page.ops.push(.Group(drawing.GroupOp { transform, ops }))
+    if !setup.header.is_empty() { draw_margin_text(setup.header, .Header, paper, book, facts, mut fonts, mut page.ops) }
+    if !setup.footer.is_empty() { draw_margin_text(setup.footer, .Footer, paper, book, facts, mut fonts, mut page.ops) }
+    page
+}
+
+/// Draws blocks of rows and columns next to each other, and gives their size.
+fn Painter.parts<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    rows: [Span]
+    cols: [Span]
+    options: DrawOptions
+    has_headings: bool
+    mut out: Vec<drawing.Op>
+) -> sheet_model.Size needs { drawing_fonts.FontFiles } {
+    let left = if has_headings { heading_width(rows[rows.len - 1].last) } else { 0.0 }
+    let top = if has_headings { HEADING_HEIGHT } else { 0.0 }
+    let (width, y) = (left, top)
+    for i in 0..rows.len {
+        let r = rows[i]
+        let height = p.metrics.y(r.last + 1) - p.metrics.y(r.first)
+        let x = left
+        for c in cols {
+            let own = p.metrics.x(c.last + 1) - p.metrics.x(c.first)
+            let ops: Vec<drawing.Op> = []
+            p.draw(book, mut fonts, files, sheet_model.Area.new(r.first, c.first, r.last, c.last), options, mut ops)
+            // Borders on the outside lie half beyond the cells.
+            let clip = clip_of(drawing.Rect.new(-1.5, -1.5, own + 3.0, height + 3.0))
+            out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(x, y), clip, ops }))
+            if has_headings && i == 0 { draw_headings(p.metrics, true, c, x, top, mut fonts, mut out) }
+            x += own
+        }
+        width = x
+        if has_headings { draw_headings(p.metrics, false, r, y, left, mut fonts, mut out) }
+        y += height
+    }
+    if has_headings { add_rect(drawing.Rect.new(0.0, 0.0, left, top), HEADING_FILL, mut out) }
+    sheet_model.Size { width, height: y }
+}
+
+/// The letters above columns, or the numbers next to rows. `depth` is the size of the strip.
+fn draw_headings(
+    metrics: Metrics
+    across: bool
+    span: Span
+    start: f64
+    depth: f64
+    mut fonts: drawing_text.TextFonts
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let origin = metrics.edge(across, span.first)
+    let length = metrics.edge(across, span.last + 1) - origin
+    let strips = if across { metrics.visible_cols(span.first, span.last, origin) } else { metrics.visible_rows(span.first, span.last, origin) }
+    add_rect(if across { drawing.Rect.new(start, 0.0, length, depth) } else { drawing.Rect.new(0.0, start, depth, length) }, HEADING_FILL, mut out)
+    let line = solid(HEADING_LINE, 0.5)
+    for s in strips {
+        let (middle, end) = (start + s.start + s.size / 2.0, start + s.start + s.size)
+        // No letter fits into less.
+        if s.size >= 3.0 {
+            let text = if across { sheet_model.col_name(s.index) } else { "${s.index + 1}" }
+            let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text, style: drawing_text.TextStyle { size: 8.0, color: HEADING_TEXT } }], plain_options())
+            if (if across { layout.width } else { layout.height * 0.7 }) <= s.size {
+                let (x, y) = if across { (middle, depth / 2.0) } else { (depth / 2.0, middle) }
+                layout.draw(drawing.Point.at(x - layout.width / 2.0, y - layout.height / 2.0), mut out)
+            }
+        }
+        if across { add_line(drawing.Point.at(end, 0.0), drawing.Point.at(end, depth), line, mut out) }
+        else { add_line(drawing.Point.at(0.0, end), drawing.Point.at(depth, end), line, mut out) }
+    }
+    if across { add_line(drawing.Point.at(start, depth), drawing.Point.at(start + length, depth), line, mut out) }
+    else { add_line(drawing.Point.at(depth, start), drawing.Point.at(depth, start + length), line, mut out) }
+}
+
+/// Lays out part of a sheet as it looks on a screen, with column letters and row numbers. A large area is split into several
+/// pictures. Without `sheet` it is the one that is open, and without `area` all of it.
+pub fn draw_range<S: PictureFiles>(
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    sheet: Option<str>
+    area: Option<sheet_model.Area>
+    selection: drawing.PageSelection
+    moment: sheet_formulas.Moment
+) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { Error } {
+    if book.sheets.is_empty() { fail Error { message: "The workbook has no sheets." } }
+    let index = std.num.min(book.active, (book.sheets.len() - 1).to_u32())
+    if sheet is .Some(name) { index = book.sheet_index(name) ?? fail Error { message: unknown_sheet(book, name) } }
+    let own = book.sheets[index.to_u64()]
+    let painter = Painter {}
+    painter.update(book, index, mut fonts, moment)
+    for note in book.notes { painter.notes.insert(note.clone()) }
+    for note in painter.looks.notes() { painter.notes.insert(note.clone()) }
+    let visible = visible_area(book, own, painter.metrics) ?? sheet_model.Area.new(0, 0, 19, 9)
+    let shown = visible
+    if area is .Some(wanted) {
+        // Whole rows and columns end where the content does, and other areas soon after it.
+        if wanted.is_all_rows() || wanted.is_all_cols() {
+            shown = wanted.intersect(visible) ?? fail Error { message: "That part of the sheet is empty." }
+        } else {
+            shown = wanted
+            shown.bottom = std.num.min(wanted.bottom, std.num.max(visible.bottom, wanted.top) + 40)
+            shown.right = std.num.min(wanted.right, std.num.max(visible.right, wanted.left) + 20)
+        }
+    }
+    let width = painter.metrics.x(shown.right + 1) - painter.metrics.x(shown.left)
+    let height = painter.metrics.y(shown.bottom + 1) - painter.metrics.y(shown.top)
+    if !(width > 0.0 && height > 0.0) { fail Error { message: "Every row or column in that range is hidden." } }
+    let scale = std.f64.min(shrunk(width, RANGE_WIDTH), shrunk(height, RANGE_HEIGHT))
+    let cols = Cutter { across: true, room: RANGE_WIDTH / scale }.cut(painter.metrics, shown.left, shown.right)
+    let rows = Cutter { across: false, room: RANGE_HEIGHT / scale }.cut(painter.metrics, shown.top, shown.bottom)
+    let out = drawing.LaidOut { pictures: drawing.Pictures.new(), total: rows.len() * cols.len() }
+    let options = DrawOptions { gridlines: !own.hide_gridlines, comments: true }
+    let next = selection.first
+    while next < out.total && selection.contains(next) {
+        if out.pages.len() >= MAX_PAGES {
+            painter.notes.insert("Only $MAX_PAGES pages are drawn at once.")
+            break
+        }
+        let (r, c) = (rows[next / cols.len()], cols[next % cols.len()])
+        let ops: Vec<drawing.Op> = []
+        let size = painter.parts(book, mut fonts, files, [r], [c], options, true, mut ops)
+        let page = drawing.Page { width: size.width * scale + 2.0, height: size.height * scale + 2.0 }
+        page.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.scale(scale, scale), ops }))
+        out.pages.push(drawing.LaidOutPage { index: next, label: "${own.name}!${sheet_model.Area.new(r.first, c.first, r.last, c.last)}", page })
+        next += 1
+    }
+    out.notes = painter.notes.to_vec_cloned()
+    out.pictures = std.mem.replace(mut painter.pictures.all, drawing.Pictures.new())
+    out
+}
+
+/// How much smaller something is drawn that is a little too large.
+fn shrunk(size: f64, room: f64) -> f64 { if size > room && size * RANGE_SHRINK <= room { room / size } else { 1.0 } }
+
+fn unknown_sheet(book: sheet_model.Workbook, name: str) -> str {
+    let names: Vec<str> = []
+    for s in book.sheets {
+        if names.len() == 30 { break }
+        names.push("\"${s.name}\"")
+    }
+    "There is no sheet \"$name\". The sheets are ${std.text.join(names, ", ")}."
+}
+
+/// The width of text in a cell's font, for editors that draw the grid themselves.
+pub fn text_width(mut fonts: drawing_text.TextFonts, text: str, font: sheet_model.Font) -> f64 needs { drawing_fonts.FontFiles } {
+    drawing_text.measure(mut fonts, text, text_style(font))
+}

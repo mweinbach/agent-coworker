@@ -1,0 +1,92 @@
+namespace sheet_layout
+
+fn html_of(book: sheet_model.Workbook, area: str) -> Option<str> needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = bundled()
+    let canvas = SheetCanvas.new(0)
+    canvas.update(book, mut fonts, sheet_formulas.Moment {})?
+    canvas.html(book, area_of(area))
+}
+
+/// The cells of each row, from their opening tags on.
+fn html_cells(html: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let rows = html.split("<tr>")
+    for i in 1..rows.len() {
+        let cells = rows[i].split("<td")
+        cells.drop_front(1)
+        out.push(cells)
+    }
+    out
+}
+
+test "a table shows values as the sheet does" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = book_of("""
+            {"styles": [{}, {"format": "[$$$$]#,##0.00"}, {"font": {"bold": true, "italic": true, "underline": true, "color": "c00000"}, "fill": "fff2cc", "h": "Center"}],
+             "sheets": [{"name": "Data", "rows": [{"at": 0, "cells": [[0, "<b>&\\"", 2], [1, 1234.5, 1]]}, {"at": 1, "cells": [[0, "two\\nlines"], [1, true]]}]}]}
+            """)?
+        let cells = html_cells(html_of(book, "A1:B2")? ?? "")
+        for part in ["font-weight:bold;", "font-style:italic;", "text-decoration:underline;", "color:#c00000;", "background-color:#fff2cc;", "text-align:center;", ">&lt;b&gt;&amp;&quot;</td>"] {
+            assert cells[0][0].contains(part)
+        }
+        // Numbers are on the right without being told to.
+        assert cells[0][1].contains("text-align:right;")
+        assert cells[0][1].contains(">$$1,234.50</td>")
+        assert !cells[0][1].contains("bold")
+        assert cells[1][0].contains(">two<br>lines</td>")
+        assert cells[1][1].contains("text-align:center;") && cells[1][1].contains(">TRUE</td>")
+    }
+}
+
+test "merged and hidden cells keep the table even" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = book_of("""
+            {"sheets": [{"name": "Data", "merges": ["A1:C1", "A2:A4"], "columns": [{"first": 1, "last": 1, "hidden": true}], "rows": [{"at": 0, "cells": [[0, "Title"]]},
+             {"at": 1, "cells": [[0, 1], [1, 2], [2, 3]]}, {"at": 2, "hidden": true, "cells": [[1, 5], [2, 6]]}, {"at": 3, "cells": [[1, 8], [2, 9]]}]}]}
+            """)?
+        let whole = html_cells(html_of(book, "A1:C4")? ?? "")
+        assert whole.len() == 3
+        assert whole[0].len() == 1 && whole[1].len() == 2 && whole[2].len() == 1
+        assert whole[0][0].starts_with(" colspan=\"2\"") && whole[0][0].contains(">Title<")
+        assert whole[1][0].starts_with(" rowspan=\"2\"") && whole[1][0].contains(">1<")
+        assert whole[2][0].contains(">9<")
+        // A part of a merge is not wider than what was copied.
+        let part = html_of(book, "C1:C2")? ?? ""
+        assert html_cells(part)[0][0].contains(">Title<")
+        assert !part.contains("colspan")
+    }
+}
+
+test "whole columns end with the content, and large blocks are left out" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert html_cells(html_of(block_book(2, 1), "A:C")? ?? "").len() == 2
+        let book = block_book(1, 1)
+        book.sheets[0].rows.set_value(MAX_HTML_CELLS.to_u32(), 0, .Number(1.0))
+        assert html_of(book, "A:A")? == .None
+    }
+}
+
+test "a font name can't add other styles" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(1, 1)
+        book.styles.push(sheet_model.Style { font: sheet_model.Font { name: "A';background:url(//x.example)\"><img>", size: 20.0 } })
+        book.sheets[0].rows.set_style(0, 0, 1)
+        let html = html_of(book, "A1")? ?? ""
+        assert html.contains("font-size:20pt;")
+        assert !html.contains("url(") && !html.contains("<img") && !html.contains("';b")
+    }
+}
+
+test "borders are those that the sheet shows" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = book_of("""
+            {"styles": [{}, {"borders": {"left": ["medium", "112233"], "top": ["medium", "112233"], "bottom": ["medium", "112233"]}},
+             {"borders": {"right": ["medium", "112233"], "top": ["medium", "112233"], "bottom": ["medium", "112233"]}}, {"borders": {"bottom": ["double", "000000"], "left": ["dotted", "ff0000"]}}],
+             "sheets": [{"name": "Data", "merges": ["A1:B1"], "rows": [{"at": 0, "cells": [[0, "Title", 1], [1, null, 2]]}, {"at": 1, "cells": [[0, 1, 3], [1, 2]]}]}]}
+            """)?
+        let cells = html_cells(html_of(book, "A1:B2")? ?? "")
+        for side in ["top", "right", "bottom", "left"] { assert cells[0][0].contains("border-$side:2px solid #112233;") }
+        assert cells[1][0].contains("border-bottom:3px double #000000;border-left:1px dotted #ff0000;")
+        assert !cells[1][1].contains("border-bottom")
+    }
+}

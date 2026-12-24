@@ -1,0 +1,293 @@
+/// Draws an area of cells with everything that lies on it.
+namespace sheet_layout
+
+const GRIDLINE: drawing.Color = drawing.Color { r: 0xD4, g: 0xD4, b: 0xD4, a: 255 }
+const COMMENT: drawing.Color = drawing.Color { r: 0xC0, g: 0, b: 0, a: 255 }
+/// Cells in one drawing. Nobody can tell more of them apart.
+const MAX_DRAWN_CELLS: u64 = 1_000_000
+
+/// How an area is drawn.
+@derive(Copy)
+struct DrawOptions {
+    gridlines: bool = false
+    /// Whether cells with comments get a mark in their corner.
+    comments: bool = false
+    /// The size of a pixel in points, for a screen where gridlines are one pixel wide.
+    pixel: Option<f64> = .None
+}
+
+/// What drawings of a sheet have in common.
+struct Painter {
+    looks: Looks = Looks.new()
+    metrics: Metrics = Metrics.new()
+    pictures: KeptPictures = KeptPictures {}
+    notes: std.BTreeSet<str> = std.BTreeSet.new()
+    /// How much text the drawing has so far.
+    text_bytes: u64 = 0
+}
+
+/// The last cell with content before a column that is close enough for its text to come into view.
+fn cell_before(row: sheet_model.Row, col: u32) -> Option<sheet_model.Cell> {
+    let at = row.place(col)
+    while at > 0 {
+        at -= 1
+        let cell = row.cells[at]
+        if col - cell.column() > MAX_OVERFLOW { return .None }
+        if cell.has_content() { return .Some(cell) }
+    }
+    .None
+}
+
+/// Draws `area` with its top left corner at the origin.
+fn Painter.draw<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    area: sheet_model.Area
+    options: DrawOptions
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    p.text_bytes = 0
+    let sheet = book.sheets[p.looks.sheet.to_u64()]
+    let (x0, y0) = (p.metrics.x(area.left), p.metrics.y(area.top))
+    let cols = p.metrics.visible_cols(area.left, area.right, x0)
+    let rows = p.metrics.visible_rows(area.top, area.bottom, y0)
+    let most = MAX_DRAWN_CELLS / std.num.max(cols.len(), 1)
+    if rows.len() > most {
+        p.notes.insert("There are too many cells to draw all of them at once.")
+        rows.truncate(most)
+    }
+    let (width, height) = (p.metrics.x(area.right + 1) - x0, p.metrics.y(area.bottom + 1) - y0)
+    // Text from the left may reach into the area, and it has to know which cells are merged there.
+    let wide = sheet_model.Area { top: area.top, left: area.left.saturating_sub(MAX_OVERFLOW), bottom: area.bottom, right: area.right }
+    let merges = Merges.new(sheet.merges, wide)
+    let layers = Layers {}
+    let lines = CellLines.new(area.left, area.cols())
+    for row in rows {
+        merges.go_to(row.index)
+        lines.go_to(row.index)
+        if area.left > 0 {
+            if sheet.rows.get(row.index) is .Some(data) {
+                if cell_before(data, area.left) is .Some(cell) {
+                    if merges.at(cell.column()).is_none() { p.text_before(book, mut fonts, cell, row, x0, width, merges, mut layers) }
+                }
+            }
+        }
+        for col in cols {
+            let .Some(look) = p.looks.at(book, row.index, col.index) else { continue }
+            let rect = drawing.Rect.new(col.start, row.start, col.size, row.size)
+            let merge = merges.at(col.index)
+            let edges = look.style.borders
+            if merge is .Some(m) {
+                if row.index > m.top { edges.top = .None }
+                if row.index < m.bottom { edges.bottom = .None }
+                if col.index > m.left { edges.left = .None }
+                if col.index < m.right { edges.right = .None }
+            }
+            lines.add_cell(col.index, rect, edges)
+            if merge.is_none() { p.cell(book, mut fonts, row.index, col.index, look, rect, false, width, merges, mut layers) }
+        }
+    }
+    for i in 0..merges.all.len() {
+        let m = merges.all[i]
+        if !merges.is_seen[i] || !m.touches(area) { continue }
+        let rect = p.metrics.rect_of(m, x0, y0)
+        if !(rect.w > 0.0 && rect.h > 0.0) { continue }
+        layers.covers.push(rect)
+        if p.looks.at(book, m.top, m.left) is .Some(look) { p.cell(book, mut fonts, m.top, m.left, look, rect, true, width, merges, mut layers) }
+    }
+    if options.gridlines {
+        draw_gridlines(rows, cols, options.pixel, drawing.Rect.new(x0, y0, width, height), mut out)
+        // Merged cells and text over empty cells have no lines inside.
+        for r in layers.covers { add_rect(drawing.Rect.new(r.x + 0.3, r.y + 0.3, r.w - 0.6, r.h - 0.6), drawing.WHITE, mut out) }
+    }
+    out.append_move(std.mem.take(mut layers.fills))
+    out.append_move(std.mem.take(mut layers.texts))
+    lines.draw(mut out)
+    for link in sheet.links {
+        if runs_code(link.text) { continue }
+        if link.area.intersect(area) is .Some(part) { out.push(.Link(drawing.LinkOp { rect: p.metrics.rect_of(part, x0, y0), url: link.text.clone() })) }
+    }
+    if options.comments {
+        for comment in sheet.comments {
+            if !area.contains(comment.row, comment.col) { continue }
+            let r = p.metrics.rect_of(sheet_model.Area.cell(comment.row, comment.col), x0, y0)
+            let corner = drawing.Path {}
+            corner.move_to(r.x + r.w - 5.0, r.y)
+            corner.line_to(r.x + r.w, r.y)
+            corner.line_to(r.x + r.w, r.y + 5.0)
+            corner.close()
+            add_filled(corner, COMMENT, mut out)
+        }
+    }
+    p.drawings(book, mut fonts, files, area, drawing.Rect.new(x0, y0, width, height), mut out)
+}
+
+/// Whether a link is a program instead of an address.
+fn runs_code(url: str) -> bool {
+    let start = ""
+    // Browsers skip spaces and control characters in the name of a protocol.
+    for c in url.chars() {
+        if c <= ' ' { continue }
+        if c == ':' { break }
+        if c >= 0x7f || start.len() > 12 { return false }
+        start.push_scalar(c)
+    }
+    let name = std.text.ascii_lower_str(start)
+    name == "javascript" || name == "vbscript" || name == "data"
+}
+
+fn draw_gridlines(rows: [Strip], cols: [Strip], pixel: Option<f64>, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    let stroke = solid(GRIDLINE, 0.5)
+    for row in rows {
+        let y = row.start + row.size
+        if pixel is .Some(px) { add_rect(drawing.Rect.new(0.0, pixel_before(y, area.y, px), area.w, px), GRIDLINE, mut out) }
+        else { add_line(drawing.Point.at(0.0, y), drawing.Point.at(area.w, y), stroke, mut out) }
+    }
+    for col in cols {
+        let x = col.start + col.size
+        if pixel is .Some(px) { add_rect(drawing.Rect.new(pixel_before(x, area.x, px), 0.0, px, area.h), GRIDLINE, mut out) }
+        else { add_line(drawing.Point.at(x, 0.0), drawing.Point.at(x, area.h), stroke, mut out) }
+    }
+}
+
+/// The start of the last pixel before an edge. Pixels count from the corner of the sheet, so that every piece of it has the
+/// same ones.
+fn pixel_before(edge: f64, origin: f64, pixel: f64) -> f64 { std.f64.round((origin + edge) / pixel) * pixel - origin - pixel }
+
+/// Text of a cell to the left of the area.
+fn Painter.text_before(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    cell: sheet_model.Cell
+    row: Strip
+    x0: f64
+    width: f64
+    merges: Merges
+    mut layers: Layers
+) needs { drawing_fonts.FontFiles } {
+    let col = cell.column()
+    let .Some(look) = p.looks.at(book, row.index, col) else { return }
+    if look.text.text.is_empty() || !can_overflow(cell, look.style.align) { return }
+    let left = p.metrics.x(col)
+    let rect = drawing.Rect.new(left - x0, row.start, p.metrics.x(col + 1) - left, row.size)
+    p.text(book, mut fonts, TextCell { row: row.index, col, cell, rect, is_merged: false, room_right: width }, look, merges, mut layers)
+}
+
+/// Draws everything in a cell but the lines around it.
+fn Painter.cell(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    row: u32
+    col: u32
+    look: CellLook
+    rect: drawing.Rect
+    is_merged: bool
+    room_right: f64
+    merges: Merges
+    mut layers: Layers
+) needs { drawing_fonts.FontFiles } {
+    if look.style.fill is .Some(fill) {
+        if rect.to_path() is .Some(path) { layers.fills.push(.Path(drawing.PathOp { path, fill: .Some(cell_fill(fill, rect)) })) }
+    }
+    if look.bar is .Some(bar) { draw_bar(bar, rect, mut layers.fills) }
+    let inner = rect
+    if look.icon is .Some(icon) {
+        let size = std.f64.max(std.f64.min(within(look.style.font.size, 1.0, 409.0, 11.0) * 0.95, rect.h - 1.0), 4.0)
+        let top = std.f64.max(rect.y + rect.h - size - 1.5, rect.y)
+        draw_icon(icon, drawing.Rect.new(rect.x + PAD, top, size, size), mut layers.texts)
+        inner.x += size + PAD
+        inner.w = std.f64.max(inner.w - size - PAD, 1.0)
+    }
+    let (right, bottom) = (rect.x + rect.w, rect.y + rect.h)
+    let borders = look.style.borders
+    if borders.diagonal_down is .Some(edge) { add_line(drawing.Point.at(rect.x, rect.y), drawing.Point.at(right, bottom), edge_stroke(edge), mut layers.texts) }
+    if borders.diagonal_up is .Some(edge) { add_line(drawing.Point.at(rect.x, bottom), drawing.Point.at(right, rect.y), edge_stroke(edge), mut layers.texts) }
+    if look.text.text.is_empty() { return }
+    let .Some(cell) = book.sheets[p.looks.sheet.to_u64()].cell(row, col) else { return }
+    p.text(book, mut fonts, TextCell { row, col, cell, rect: inner, is_merged, room_right }, look, merges, mut layers)
+}
+
+fn cell_fill(fill: sheet_model.CellFill, rect: drawing.Rect) -> drawing.Fill {
+    match fill {
+        .Solid(color) => .Solid(color)
+        .Gradient { degrees, stops } => {
+            let (sin, cos) = std.f64.sin_cos(radians(within(degrees, -3600.0, 3600.0, 0.0)))
+            let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+            let half = (rect.w * std.f64.abs(cos) + rect.h * std.f64.abs(sin)) / 2.0
+            let own: Vec<drawing.GradientStop> = []
+            for s in stops { own.push(drawing.GradientStop { offset: within(s.at, 0.0, 1.0, 0.0), color: s.color }) }
+            .Linear { from: drawing.Point.at(cx - cos * half, cy - sin * half), to: drawing.Point.at(cx + cos * half, cy + sin * half), stops: own }
+        }
+    }
+}
+
+/// Draws what lies on the cells.
+fn Painter.drawings<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    area: sheet_model.Area
+    room: drawing.Rect
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let sheet = book.sheets[p.looks.sheet.to_u64()]
+    for d in sheet.drawings {
+        let r = drawing_rect(p.metrics, d.anchor)
+        r.x -= room.x
+        r.y -= room.y
+        // A line across or down has no height or no width.
+        let is_line = if d.kind is .Shape(shape) { shape.view().is_line } else { false }
+        if !(r.x < room.w && r.y < room.h && r.x + r.w > 0.0 && r.y + r.h > 0.0) || (!is_line && !(r.w > 0.0 && r.h > 0.0)) { continue }
+        let ops: Vec<drawing.Op> = []
+        p.drawing(book, mut fonts, files, d, r, mut ops)
+        if r.x >= -1.0 && r.y >= -1.0 && r.x + r.w <= room.w + 1.0 && r.y + r.h <= room.h + 1.0 {
+            out.append_move(ops)
+        } else if !ops.is_empty() {
+            // A drawing may reach beyond the last cells, where the page has room for it.
+            let is_last = area.right + 1 >= sheet_model.MAX_COLS || area.bottom + 1 >= sheet_model.MAX_ROWS
+            out.push(if is_last { moved(0.0, 0.0, ops) } else { clipped(drawing.Rect.new(0.0, 0.0, room.w, room.h), ops) })
+        }
+    }
+}
+
+/// Draws one thing with its frame at `rect`.
+fn Painter.drawing<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    d: sheet_model.Drawing
+    rect: drawing.Rect
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let place = "${book.sheets[p.looks.sheet.to_u64()].name}!${sheet_model.cell_name(d.anchor.start.row, d.anchor.start.col)}"
+    match d.kind {
+        .Picture { part, crop } => {
+            let .Some(picture) = p.pictures.find(mut fonts, files, part) else {
+                p.notes.insert("The picture at $place cannot be drawn.")
+                return
+            }
+            let shown: Option<drawing.Rect> = .None
+            if crop is .Some(c) {
+                let (left, top) = (within(c.left, -100.0, 100.0, 0.0), within(c.top, -100.0, 100.0, 0.0))
+                let (right, bottom) = (within(c.right, -100.0, 100.0, 0.0), within(c.bottom, -100.0, 100.0, 0.0))
+                shown = .Some(drawing.Rect.new(left, top, std.f64.max(1.0 - left - right, 0.01), std.f64.max(1.0 - top - bottom, 0.01)))
+            }
+            out.push(.Picture(drawing.PictureOp { picture, rect, crop: shown }))
+        }
+        .Chart(boxed) => {
+            let chart = boxed.view()
+            for missing in chart.missing { p.notes.insert("Not drawn at $place: $missing.") }
+            let live = resolve_chart(chart, book, mut p.looks.formats)
+            draw_chart(live, book.theme, mut fonts, mut p.looks.formats, rect, mut out)
+        }
+        .Shape(shape) => draw_shape(shape.view(), d.setup, rect, book.theme.minor_font, mut fonts, mut out)
+        .Slicer(slicer) => draw_slicer(slicer.view(), book.theme, mut fonts, rect, mut out)
+        .Other(what) => { let _ = p.notes.insert("Not drawn at $place: $what.") }
+    }
+}

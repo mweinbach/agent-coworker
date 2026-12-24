@@ -1,0 +1,278 @@
+namespace sheet_layout
+
+fn add_text(ops: [drawing.Op], mut out: str) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+                out.push(run.text)
+            }
+            .Group(g) => add_text(g.ops, mut out)
+            _ => {}
+        }
+    }
+}
+
+/// What a page says, in the order of the drawing.
+fn text_of(ops: [drawing.Op]) -> str {
+    let out = ""
+    add_text(ops, mut out)
+    out
+}
+
+/// A sheet "Data" whose cells say where they are.
+fn block_book(rows: u32, cols: u32) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    for row in 0..rows { for col in 0..cols { sheet.rows.set_value(row, col, .Text("r${row + 1}c${col + 1}")) } }
+    book.sheets.push(sheet)
+    book
+}
+
+fn bundled() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+fn printed(book: sheet_model.Workbook) -> drawing.LaidOut needs { drawing_fonts.FontFiles } {
+    let fonts = bundled()
+    draw_pages(book, mut fonts, NoPictures {}, "book.xlsx", drawing.PageSelection {}, sheet_formulas.Moment {})
+}
+
+fn range_of(book: sheet_model.Workbook, sheet: Option<str>, area: str) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = bundled()
+    draw_range(book, mut fonts, NoPictures {}, sheet, sheet_model.Area.parse(area), drawing.PageSelection {}, sheet_formulas.Moment {})?
+}
+
+fn why_not(book: sheet_model.Workbook, sheet: Option<str>, area: str) -> str needs { drawing_fonts.FontFiles } {
+    try {
+        let _ = range_of(book, sheet, area)?
+        ""
+    } catch { Error { message } => message }
+}
+
+fn title_name(formula: str) -> sheet_model.DefinedName { sheet_model.DefinedName { name: "_xlnm.Print_Titles", sheet: .Some(0), formula: formula.clone() } }
+
+test "long sheets are cut into pages that repeat their titles" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(120, 3)
+        book.names.push(title_name("Data!$$1:$$1"))
+        book.sheets[0].page.header = "&L&A&R&P/&N"
+        let all = printed(book)
+        assert all.pages.len() == 3
+        assert all.total == 3
+        assert all.pages[0].label == "Data, page 1 (A1:C45)"
+        let second = text_of(all.pages[1].page.ops)
+        assert second.contains("r1c1") && second.contains("r46c1") && !second.contains("r45c1")
+        assert second.contains("Data") && second.contains("2/3")
+        // Choosing a page gives the same page.
+        let fonts = bundled()
+        let one = draw_pages(book, mut fonts, NoPictures {}, "book.xlsx", drawing.PageSelection { first: 1, count: 1 }, sheet_formulas.Moment {})
+        assert one.total == 3
+        assert one.pages.len() == 1
+        assert one.pages[0].index == 1
+        assert text_of(one.pages[0].page.ops) == second
+    }
+}
+
+test "a wide sheet can be fitted to one page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(5, 20)
+        assert printed(book).total == 2
+        book.sheets[0].page.fit = .Some(sheet_model.PageFit { across: 1, down: 0 })
+        let all = printed(book)
+        assert all.total == 1
+        assert text_of(all.pages[0].page.ops).contains("r5c20")
+    }
+}
+
+test "print areas, hidden rows and hidden sheets are respected" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(6, 4)
+        book.names.push(sheet_model.DefinedName { name: "_xlnm.Print_Area", sheet: .Some(0), formula: "Data!$$A$$1:$$B$$4" })
+        book.sheets[0].rows.edit_row(1) { row => row.hidden = true }
+        let secret = sheet_model.Sheet.named("Secret")
+        secret.rows.set_value(0, 0, .Text("secret"))
+        secret.visibility = .Hidden
+        book.sheets.push(secret)
+        let all = printed(book)
+        let text = ""
+        for p in all.pages { text.push(text_of(p.page.ops)) }
+        assert text.contains("r4c2")
+        for hidden in ["r2c1", "r5c1", "r1c3", "secret"] { assert !text.contains(hidden) }
+        assert all.notes == ["1 hidden sheet(s) are not drawn."]
+    }
+}
+
+test "numbers that don't fit never look like other numbers" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(0, 0)
+        book.styles.push(sheet_model.Style { number_format: "#,##0.00" })
+        for row in [0u32, 1] { book.sheets[0].rows.set_value(row, 0, .Number(1234567.891)) }
+        book.sheets[0].rows.set_style(1, 0, 1)
+        book.sheets[0].columns.push(sheet_model.ColumnSpan { first: 0, last: 0, width: .Some(8.0) })
+        let words = text_of(printed(book).pages[0].page.ops).split(" ")
+        assert words[0] == "1234568"
+        assert words.len() == 2
+        for i in 0..words[1].len() { assert words[1].byte(i) == '#' }
+    }
+}
+
+fn add_sizes(ops: [drawing.Op], mut out: Vec<f64>) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => out.push(run.size)
+            .Group(g) => add_sizes(g.ops, mut out)
+            _ => {}
+        }
+    }
+}
+
+test "general numbers are rounded to their column at full size" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let values = [193435.618019f64, 46321.999004, 3705.75992, 236048.089737, 0.123456789123]
+        let book = block_book(0, 0)
+        // The bundled font is wider than the usual ones.
+        book.sheets[0].columns.push(sheet_model.ColumnSpan { first: 1, last: 1, width: .Some(10.0) })
+        for i in 0..values.len() {
+            book.sheets[0].rows.set_value(i.to_u32(), 0, .Text("x"))
+            book.sheets[0].rows.set_value(i.to_u32(), 1, .Number(values[i]))
+        }
+        let all = printed(book)
+        let shown: Vec<f64> = []
+        for word in text_of(all.pages[0].page.ops).split(" ") { if sheet_model.parse_float(word) is .Some(n) { shown.push(n) } }
+        assert shown.len() == values.len()
+        for i in 0..values.len() { assert (shown[i] - values[i]).abs() < 0.06 }
+        let sizes: Vec<f64> = []
+        add_sizes(all.pages[0].page.ops, mut sizes)
+        assert sizes.len() >= 10
+        for s in sizes { assert s == sizes[0] }
+    }
+}
+
+fn pixel_of(picture: drawing.Picture, x: f64, y: f64) -> drawing.Color {
+    let at = (y.floor().to_u64() * picture.width + x.floor().to_u64()) * 4
+    drawing.Color.rgb(picture.rgba[at], picture.rgba[at + 1], picture.rgba[at + 2])
+}
+
+test "fills, borders and merged cells are where they belong" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let red = sheet_model.Edge { style: .Thick, color: drawing.Color.rgb(255, 0, 0) }
+        let green: Option<sheet_model.CellFill> = .Some(.Solid(drawing.Color.rgb(0, 255, 0)))
+        let book = block_book(0, 0)
+        // Each cell has the outer lines that lie on it.
+        for row in 1u32..3 {
+            for col in 1u32..3 {
+                let style = sheet_model.Style { fill: green.clone() }
+                if row == 1 { style.borders.top = .Some(red) } else { style.borders.bottom = .Some(red) }
+                if col == 1 { style.borders.left = .Some(red) } else { style.borders.right = .Some(red) }
+                book.styles.push(style)
+                book.sheets[0].rows.set_style(row, col, book.styles.len().to_u32() - 1)
+            }
+        }
+        book.sheets[0].rows.set_value(1, 1, .Text("x"))
+        book.sheets[0].merges.push(area_of("B2:C3"))
+        let laid = range_of(book, .Some("data"), "A1:D5")?
+        assert laid.pages[0].label == "Data!A1:D5"
+        let width = sheet_model.chars_to_points(9.140625)
+        let fonts = bundled()
+        let canvas = SheetCanvas.new(0)
+        // The middle of the merged cells, where a line would be if they were not merged.
+        let made = canvas.draw(book, mut fonts, NoPictures {}, sheet_formulas.Moment {}, Piece { x: 0.0, y: 0.0, width: 220.0, height: 80.0 })?
+        assert pixel_of(made, width * 2.0, 20.0) == drawing.Color.rgb(0, 255, 0)
+        assert pixel_of(made, width, 30.0) == drawing.Color.rgb(255, 0, 0)
+        assert pixel_of(made, width / 2.0, 7.0) == drawing.WHITE
+    }
+}
+
+test "a width for many columns counts beyond the last filled one" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(1, 1)
+        book.sheets[0].columns = [
+            sheet_model.ColumnSpan { first: 0, last: 5, width: .Some(20.0) }, sheet_model.ColumnSpan { first: 7, last: sheet_model.MAX_COLS - 1, hidden: true },
+        ]
+        let fonts = bundled()
+        let canvas = SheetCanvas.new(0)
+        canvas.update(book, mut fonts, sheet_formulas.Moment {})?
+        let m = canvas.metrics()
+        assert m.x(6) - m.x(5) == m.x(1)
+        assert m.x(7) - m.x(6) < m.x(1)
+        assert m.x(7) > m.x(6)
+        assert m.x(8) == m.x(7)
+        assert m.x(sheet_model.MAX_COLS) == m.x(7)
+        assert m.col_at(m.x(5) + 1.0) == 5
+    }
+}
+
+test "ranges are bounded and wrong ones are explained" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(3, 3)
+        assert range_of(book, .None, "A:B")?.pages[0].label == "Data!A1:B3"
+        assert range_of(book, .None, "A1:AZ900")?.pages[0].label == "Data!A1:W43"
+        assert why_not(book, .None, "Z:Z") == "That part of the sheet is empty."
+        assert why_not(book, .Some("Dat"), "A1").contains("The sheets are \"Data\"")
+        assert why_not(sheet_model.Workbook.new(.Xlsx), .None, "A1") != ""
+    }
+}
+
+test "charts show what their cells have now" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(0, 0)
+        let names = ["Kind", "Tea", "Milk"]
+        for i in 0..3 { book.sheets[0].rows.set_value(i.to_u32(), 0, .Text("${names[i]}")) }
+        book.sheets[0].rows.set_value(0, 1, .Text("Sales"))
+        book.sheets[0].rows.set_value(1, 1, .Number(4.0))
+        book.sheets[0].rows.set_value(2, 1, .Number(77.0))
+        let series = sheet_model.Series { name_ref: .Some("Data!$$B$$1"), categories_ref: .Some("Data!$$A$$2:$$A$$3"), values_ref: .Some("Data!$$B$$2:$$B$$3"), values: [.Some(4.0), .Some(9.0)], labels: true }
+        let chart = sheet_model.Chart { title: "Drinks", plots: [sheet_model.Plot { kind: .Column(.None), series: [series] }] }
+        let anchor = sheet_model.Anchor { start: sheet_model.AnchorPoint { row: 0, col: 3 }, size: .Some(sheet_model.Size { width: 300.0, height: 200.0 }) }
+        book.sheets[0].drawings.push(sheet_model.Drawing { anchor, kind: .Chart(std.Box.new(chart)) })
+        let text = text_of(range_of(book, .None, "")?.pages[0].page.ops)
+        assert text.contains("Drinks") && text.contains("Milk")
+        assert text.split("77").len() == 3
+    }
+}
+
+test "an empty workbook still has a page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let all = printed(block_book(0, 0))
+        assert all.pages.len() == 1
+        assert all.total == 1
+        assert printed(sheet_model.Workbook.new(.Xlsx)).pages.len() == 1
+    }
+}
+
+test "a sheet drawn in pieces has no seams" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(30, 8)
+        for col in 1u32..8 { let _ = book.sheets[0].rows.remove_cell(2, col) }
+        book.sheets[0].rows.set_value(2, 0, .Text("A text that is much longer than its own column and runs on"))
+        let line = sheet_model.Edge { style: .Thin, color: drawing.BLACK }
+        book.styles.push(sheet_model.Style { fill: .Some(.Solid(drawing.Color.rgb(255, 204, 0))), borders: sheet_model.Borders { left: .Some(line), right: .Some(line), top: .Some(line), bottom: .Some(line) } })
+        for row in 4u32..9 { for col in 1u32..3 { book.sheets[0].rows.set_style(row, col, 1) } }
+        let fonts = bundled()
+        let canvas = SheetCanvas.new(0)
+        let moment = sheet_formulas.Moment {}
+        let whole = canvas.draw(book, mut fonts, NoPictures {}, moment, Piece { x: 0.0, y: 0.0, width: 300.0, height: 200.0, scale: 2.0 })?
+        let corners: [(u64, u64); 4] = [(0, 0), (150, 0), (0, 100), (150, 100)]
+        for (x, y) in corners {
+            let piece = canvas.draw(book, mut fonts, NoPictures {}, moment, Piece { x: x.to_f64(), y: y.to_f64(), width: 150.0, height: 100.0, scale: 2.0 })?
+            let in_rows: Vec<u64> = Vec.filled(piece.height, 0)
+            let in_columns: Vec<u64> = Vec.filled(piece.width, 0)
+            for row in 0..piece.height {
+                for column in 0..piece.width {
+                    let differs: u64 = 0
+                    for c in 0..3 {
+                        let own = piece.rgba[(row * piece.width + column) * 4 + c].to_i64()
+                        let all = whole.rgba[((y * 2 + row) * whole.width + x * 2 + column) * 4 + c].to_i64()
+                        differs = std.num.max(differs, (own - all).abs().to_u64())
+                    }
+                    // The edges of letters come out slightly different where a piece ends.
+                    assert differs <= 96
+                    in_rows[row] += differs
+                    in_columns[column] += differs
+                }
+            }
+            // A seam is a whole line that differs.
+            for sum in in_rows { assert sum / piece.width < 8 }
+            for sum in in_columns { assert sum / piece.height < 8 }
+        }
+    }
+}

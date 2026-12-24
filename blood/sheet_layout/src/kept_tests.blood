@@ -1,0 +1,215 @@
+/// What is kept from one drawing to the next never shows something old: after random edits, a sheet looks as if it was drawn for the first time.
+namespace sheet_layout
+
+/// Numbers that look random and are the same each time.
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut d: Dice, below: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % below
+}
+
+fn Dice.is(mut d: Dice, percent: u64) -> bool { d.next(100) < percent }
+
+fn Dice.number(mut d: Dice, all: [f64]) -> f64 { all[d.next(all.len)] }
+
+fn Dice.word(mut d: Dice, all: [str]) -> str { all[d.next(all.len)].clone() }
+
+fn Dice.color(mut d: Dice) -> drawing.Color {
+    let n = d.next(4096)
+    drawing.Color.rgb((n % 16 * 17).to_u8(), (n / 16 % 16 * 17).to_u8(), (n / 256 * 17).to_u8())
+}
+
+fn Dice.area(mut d: Dice, rows: u64, cols: u64) -> sheet_model.Area { sheet_model.Area.new(d.next(rows).to_u32(), d.next(cols).to_u32(), d.next(rows).to_u32(), d.next(cols).to_u32()) }
+
+const EDIT_ROWS: u64 = 14
+const EDIT_COLS: u64 = 6
+
+fn Dice.value(mut d: Dice) -> sheet_model.Value {
+    match d.next(8) {
+        0 | 1 | 2 | 3 => .Number(d.number([0.0, 1.0, -2.5, 3.0, 40.0, 1234567.891, 0.125, 45000.5, 7.0]))
+        4 => .Bool(d.is(50))
+        5 => .Error(.Na)
+        6 => .Empty
+        _ => .Text(d.word(["Late", "a much longer text that runs over into the next cells", "two\nlines", "7", "Tea", "late order"]))
+    }
+}
+
+fn Dice.style(mut d: Dice) -> sheet_model.Style {
+    let s = sheet_model.Style { font: sheet_model.Font { name: "Noto Sans", size: d.number([8.0, 11.0, 11.0, 20.0]), bold: d.is(20) } }
+    if d.is(40) { s.fill = .Some(.Solid(d.color())) }
+    if d.is(30) { s.borders.bottom = .Some(sheet_model.Edge { style: .Medium, color: d.color() }) }
+    if d.is(30) { s.borders.left = .Some(sheet_model.Edge { style: .Double, color: d.color() }) }
+    s.align.wrap = d.is(40)
+    if d.is(20) { s.align.horizontal = .Center }
+    if d.is(10) { s.align.rotation = 45 }
+    s.number_format = d.word(["General", "0.00", "yyyy-mm-dd", "[Red]0.0;-0.0", "0%"])
+    s
+}
+
+fn Dice.limit(mut d: Dice) -> sheet_model.CondValue {
+    match d.next(6) {
+        0 => .Min
+        1 => .Max
+        2 => .Number(d.next(9).to_f64())
+        3 => .Percent(d.next(100).to_f64())
+        4 => .Percentile(d.next(100).to_f64())
+        _ => .Formula(d.word(["Other!$$A$$1", "SUM(B1:B4)", "$$A$$2*2", "Limit"]))
+    }
+}
+
+fn Dice.rule_kind(mut d: Dice) -> sheet_model.CondKind {
+    match d.next(11) {
+        0 => .CellIs { operator: d.word(["greaterThan", "equal", "between", "notBetween", "lessThanOrEqual"]), formulas: [d.word(["2", "Other!A1", "$$B$$2"]), "7"] }
+        1 | 2 => .Expression(d.word(["A1>B1", "COUNTIF($$A$$1:$$C$$9,A1)>1", "Other!$$A$$1>3", "MOD(ROW(),2)=0", "A1=Limit", "SUM(T[Two])>9"]))
+        3 => .ColorScale([sheet_model.ColorPoint { at: d.limit(), color: d.color() }, sheet_model.ColorPoint { at: d.limit(), color: d.color() }])
+        4 => .DataBar { low: d.limit(), high: d.limit(), color: d.color(), show_value: d.is(70) }
+        5 => .IconSet { name: d.word(["3Arrows", "4Rating", "3TrafficLights1"]), thresholds: [d.limit(), d.limit(), d.limit()], reverse: d.is(30), show_value: d.is(70) }
+        6 => .Top { rank: d.next(4).to_u32() + 1, percent: d.is(30), bottom: d.is(40) }
+        7 => .AboveAverage { above: d.is(50), or_equal: d.is(50), deviations: d.next(2).to_u32() }
+        8 => .Duplicates { unique: d.is(40) }
+        9 => .Text { operator: d.word(["contains", "beginsWith", "notContains"]), text: "la" }
+        _ => if d.is(50) { .Blanks(d.is(60)) } else { .Errors(d.is(60)) }
+    }
+}
+
+fn Dice.rule(mut d: Dice) -> sheet_model.CondRule {
+    let r = sheet_model.CondRule { areas: [d.area(EDIT_ROWS, EDIT_COLS)], kind: d.rule_kind(), stop: d.is(20) }
+    if d.is(30) { r.areas.push(d.area(EDIT_ROWS, EDIT_COLS)) }
+    r.change.fill = .Some(.Solid(d.color()))
+    if d.is(30) { r.change.bold = .Some(true) }
+    if d.is(20) { r.change.number_format = .Some("0.0") }
+    r
+}
+
+fn Dice.table(mut d: Dice) -> sheet_model.Table {
+    sheet_model.Table {
+        name: "T", area: d.area(EDIT_ROWS, EDIT_COLS), columns: ["One", "Two", "Three"], header_rows: d.next(2).to_u32(), row_stripes: d.is(70), last_column: d.is(40),
+        style: .Some("TableStyle${d.word(["Light", "Medium", "Dark"])}${d.next(12) + 1}"),
+    }
+}
+
+fn Dice.chart(mut d: Dice) -> sheet_model.Drawing {
+    let series = sheet_model.Series { name_ref: .Some("Data!$$A$$1"), values_ref: .Some(d.word(["Data!$$A$$1:$$A$$6", "Other!$$A$$1:$$A$$4", "Data!$$B$$2:$$D$$2"])), labels: d.is(50) }
+    let chart = sheet_model.Chart { title: d.word(["", "Sales"]), plots: [sheet_model.Plot { kind: if d.is(50) { .Column(.None) } else { .Line(.None) }, series: [series] }] }
+    let start = sheet_model.AnchorPoint { row: d.next(EDIT_ROWS).to_u32(), col: d.next(EDIT_COLS).to_u32() }
+    sheet_model.Drawing { anchor: sheet_model.Anchor { start, size: .Some(sheet_model.Size { width: 120.0, height: 90.0 }) }, kind: .Chart(std.Box.new(chart)) }
+}
+
+fn Dice.book(mut d: Dice) -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    book.styles[0].font.name = "Noto Sans"
+    for _ in 0..6 { book.styles.push(d.style()) }
+    let (data, other) = (sheet_model.Sheet.named("Data"), sheet_model.Sheet.named("Other"))
+    for _ in 0..40 {
+        let (row, col) = (d.next(EDIT_ROWS).to_u32(), d.next(EDIT_COLS).to_u32())
+        data.rows.set_value(row, col, d.value())
+        data.rows.set_style(row, col, d.next(7).to_u32())
+    }
+    for row in 0u32..4 { other.rows.set_value(row, 0, .Number(d.next(9).to_f64())) }
+    for _ in 0..4 { data.conditional.push(d.rule()) }
+    data.tables.push(d.table())
+    data.drawings.push(d.chart())
+    book.sheets = [data, other]
+    book.names.push(sheet_model.DefinedName { name: "Limit", formula: "Other!$$A$$2" })
+    book
+}
+
+/// One change of the kind that people make.
+fn Dice.edit(mut d: Dice, mut book: sheet_model.Workbook, mut moment: sheet_formulas.Moment) -> str {
+    let (row, col) = (d.next(EDIT_ROWS).to_u32(), d.next(EDIT_COLS).to_u32())
+    let count = d.next(2).to_u32() + 1
+    let which = d.next(30)
+    match which {
+        0 | 1 | 2 | 3 | 4 => book.sheets[0].rows.set_value(row, col, d.value())
+        5 | 6 => book.sheets[0].rows.set_style(row, col, d.next(7).to_u32())
+        7 => { let _ = book.sheets[0].rows.remove_cell(row, col) }
+        8 => book.sheets[0].rows.insert_rows(row, count)
+        9 => book.sheets[0].rows.delete_rows(row, count)
+        10 => if d.is(50) { book.sheets[0].rows.insert_cols(col, 1) } else { book.sheets[0].rows.delete_cols(col, 1) }
+        11 | 12 => book.sheets[1].rows.set_value(d.next(4).to_u32(), 0, .Number(d.next(9).to_f64()))
+        13 => book.sheets[0].conditional.push(d.rule())
+        14 | 15 => {
+            let rules = book.sheets[0].conditional.len()
+            if rules > 0 {
+                let at = d.next(rules)
+                book.sheets[0].conditional[at] = d.rule()
+            }
+        }
+        16 => if book.sheets[0].conditional.len() > 0 { book.sheets[0].conditional.drop_front(1) }
+        17 => book.sheets[0].merges = if d.is(60) { [d.area(EDIT_ROWS, EDIT_COLS)] } else { [] }
+        18 => book.sheets[0].columns = [sheet_model.ColumnSpan { first: col, last: col + 1, width: .Some(d.number([2.0, 9.0, 15.0])), hidden: d.is(20) }]
+        19 => {
+            let height = d.number([6.0, 15.0, 33.0])
+            let hidden = d.is(25)
+            let automatic = d.is(30)
+            book.sheets[0].rows.edit_row(row) { own =>
+                own.height = if automatic { .None } else { .Some(height) }
+                own.hidden = hidden
+            }
+        }
+        20 => {
+            let at = d.next(7)
+            book.styles[at] = d.style()
+        }
+        21 => book.sheets[0].tables = if d.is(80) { [d.table()] } else { [] }
+        22 => book.theme.colors[4 + d.next(4)] = d.color()
+        23 => book.sheets[0].drawings = if d.is(80) { [d.chart()] } else { [] }
+        24 => book.names[0].formula = d.word(["Other!$$A$$2", "3", "Data!$$A$$1"])
+        25 => book.sheets[0].default_col_width = .Some(d.number([7.0, 11.0]))
+        26 => book.sheets[0].default_row_height = if d.is(50) { .Some(18.0) } else { .None }
+        27 => if d.is(50) { book.date1904 = !book.date1904 } else { book.sheets[0].view.hide_zeros = !book.sheets[0].view.hide_zeros }
+        28 => {
+            let pivot = sheet_model.Pivot { area: d.area(EDIT_ROWS, EDIT_COLS), first_data_row: 1, rows: [.Field(0)] }
+            pivot.style = sheet_model.PivotStyle { name: .Some("PivotStyleMedium${d.next(28) + 1}"), row_stripes: d.is(50) }
+            pivot.row_lines = [sheet_model.PivotLine { path: [0] }, sheet_model.PivotLine { path: [1] }, sheet_model.PivotLine { kind: .Grand }]
+            book.sheets[0].pivots = [pivot]
+        }
+        _ => moment.now += 1.0
+    }
+    "$which"
+}
+
+/// What is different between a sheet that was kept and a new one.
+fn first_old(mut kept: SheetCanvas, mut fonts: drawing_text.TextFonts, book: sheet_model.Workbook, moment: sheet_formulas.Moment, piece: Piece) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let fresh = SheetCanvas.new(0)
+    let new_fonts = bundled()
+    let seen = kept.draw(book, mut fonts, NoPictures {}, moment, piece)?
+    let wanted = fresh.draw(book, mut new_fonts, NoPictures {}, moment, piece)?
+    for col in 0u32..12 { if kept.metrics().x(col) != fresh.metrics().x(col) { return "column $col" } }
+    for row in 0u32..40 { if kept.metrics().y(row) != fresh.metrics().y(row) { return "row $row: ${kept.metrics().y(row)}, not ${fresh.metrics().y(row)}" } }
+    for row in 0u32..17 {
+        for col in 0u32..8 { if kept.look(book, row, col) != fresh.look(book, row, col) { return "look of ${sheet_model.cell_name(row, col)}" } }
+    }
+    if kept.notes() != fresh.notes() { return "notes ${kept.notes()}, not ${fresh.notes()}" }
+    if seen.rgba != wanted.rgba { return "pixels" }
+    if kept.html(book, area_of("A1:F12")) != fresh.html(book, area_of("A1:F12")) { return "HTML" }
+    ""
+}
+
+/// Edits books, each `edits` times.
+fn first_old_of(seeds: u64, first: u64, edits: u64) -> str {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for seed in first..first + seeds {
+            let d = Dice { state: seed * 7919 + 13 }
+            let book = d.book()
+            let kept = SheetCanvas.new(0)
+            let fonts = bundled()
+            let moment = sheet_formulas.Moment { now: 46000.0 }
+            let done = ""
+            for _ in 0..edits {
+                for _ in 0..=d.next(2) { done.push(" ${d.edit(mut book, mut moment)}") }
+                let piece = Piece { x: d.next(60).to_f64(), y: d.next(60).to_f64(), width: 200.0, height: 130.0 }
+                let found = first_old(mut kept, mut fonts, book, moment, piece) catch { Error { message } => message }
+                if !found.is_empty() { return "seed $seed after$done: $found" }
+            }
+        }
+        ""
+    }
+}
+
+test "a kept sheet is as a new one after random edits" { assert first_old_of(12, 0, 25) == "" }
+
+test "a kept sheet is as a new one after many random edits" { assert first_old_of(4, 100, 90) == "" }

@@ -1,0 +1,376 @@
+/// Draws the text of cells: numbers that have to fit, texts that run over their neighbors, and turned text.
+namespace sheet_layout
+
+/// How much smaller a number can get. The replacement for a missing font may be a little wider than the real one, and a number
+/// that fits in Excel has to fit here too.
+const MIN_NUMBER_SCALE: f64 = 0.87
+const INDENT: f64 = 6.75
+/// How many columns text may run over.
+const MAX_OVERFLOW: u32 = 200
+/// Texts longer than this are cut where nobody can see it, and all of them once so many bytes are drawn.
+const LONG_TEXT: u64 = 1000
+const MAX_TEXT_BYTES: u64 = 4_000_000
+
+/// What is drawn below each other: the colors of cells, the places without lines, and the texts.
+@derive(Default)
+struct Layers { fills: Vec<drawing.Op> = [], covers: Vec<drawing.Rect> = [], texts: Vec<drawing.Op> = [] }
+
+/// A cell with a text that is drawn.
+struct TextCell {
+    row: u32
+    col: u32
+    cell: sheet_model.Cell
+    rect: drawing.Rect
+    is_merged: bool
+    /// Where the drawing ends.
+    room_right: f64
+}
+
+fn side_of(kind: sheet_model.CellKind, align: sheet_model.HAlign) -> sheet_model.HAlign {
+    if align != .General { return align }
+    match kind {
+        .Number => .Right
+        .Bool | .Error => .Center
+        _ => .Left
+    }
+}
+
+fn can_overflow(cell: sheet_model.Cell, align: sheet_model.Alignment) -> bool {
+    cell.kind == .Text && !align.wrap && !align.shrink && align.rotation == 0 && align.horizontal != .Fill && align.horizontal != .Justify
+}
+
+/// A text of a cell, or the start of it.
+struct CellRuns { runs: Vec<drawing_text.TextRun>, is_cut: bool }
+
+/// The look of a run of a cell's text.
+fn run_style(font: sheet_model.Font, color: Option<drawing.Color>, scale: f64) -> drawing_text.TextStyle {
+    let style = text_style(font)
+    style.size *= scale
+    if color is .Some(own) { style.color = own }
+    if font.script != 0 {
+        style.baseline_shift = style.size * (if font.script > 0 { 0.33 } else { -0.14 })
+        style.size *= 0.66
+    }
+    style
+}
+
+/// `text` with the fonts and colors of the cell. Of rich text, all is taken instead. It ends after `limit` bytes.
+fn cell_runs(rows: sheet_model.Rows, cell: sheet_model.Cell, look: CellLook, text: str, scale: f64, limit: u64) -> CellRuns {
+    let out = CellRuns { runs: [], is_cut: false }
+    let room = limit
+    if cell.kind == .Text {
+        if rows.extra(cell) is .Some(extra) {
+            if !extra.rich.is_empty() {
+                for r in extra.rich {
+                    if r.text.len() > room { out.is_cut = true }
+                    let part = text_start(r.text, room)
+                    room -= part.len()
+                    let style = if r.font is .Some(font) { run_style(font, look.text.color, scale) } else { run_style(look.style.font, look.text.color, scale) }
+                    out.runs.push(drawing_text.TextRun { text: shown_part(part, look.style.align.wrap), style })
+                    if out.is_cut { break }
+                }
+                return out
+            }
+        }
+    }
+    out.is_cut = text.len() > room
+    out.runs.push(drawing_text.TextRun { text: shown_part(text_start(text, room), look.style.align.wrap), style: run_style(look.style.font, look.text.color, scale) })
+    out
+}
+
+/// Only wrapped text goes on in a new line.
+fn shown_part(text: str, wrap: bool) -> str {
+    let own = "$text"
+    if wrap || !(own.contains("\n") || own.contains("\r")) { return own }
+    own.replace("\n", "").replace("\r", "")
+}
+
+fn plain_options() -> drawing_text.ParagraphOptions { drawing_text.ParagraphOptions {} }
+
+/// Puts a paragraph into a cell.
+fn put_text(layout: drawing_text.ParagraphLayout, x: f64, rect: drawing.Rect, vertical: sheet_model.VAlign, clips: bool, mut out: Vec<drawing.Op>) {
+    let spare = rect.h - layout.height
+    let y: f64 = match vertical {
+        .Top => 0.0
+        .Center => spare / 2.0
+        .Bottom => spare
+    }
+    // Text that is too tall starts at the top, and the end is cut. One line may touch the edges.
+    if layout.lines.len() > 1 { y = std.f64.max(y, 0.0) }
+    let at = drawing.Point.at(x, rect.y + y)
+    if clips || layout.height > rect.h + 2.0 {
+        let ops: Vec<drawing.Op> = []
+        layout.draw(at, mut ops)
+        if !ops.is_empty() { out.push(clipped(rect, ops)) }
+    } else {
+        layout.draw(at, mut out)
+    }
+}
+
+/// A general number with as many digits as fit in `room`. Only the digits before the point are worth making it smaller.
+fn shorter_number(value: f64, room: f64, mut fonts: drawing_text.TextFonts, style: drawing_text.TextStyle) -> Option<str> needs { drawing_fonts.FontFiles } {
+    for i in 0..=16u64 {
+        let smallest: f64 = 1.0
+        let text: str = if i < 10 {
+            let power = sheet_model.powi(10.0, 9 - i.to_i64())
+            let rounded = std.f64.round(value * power) / power
+            // Large numbers have no digits to leave out here.
+            if !drawing.is_finite(rounded) { continue }
+            sheet_model.general(rounded)
+        } else if i == 10 {
+            smallest = MIN_NUMBER_SCALE
+            sheet_model.general(std.f64.round(value))
+        } else {
+            sheet_model.format_value(SHORT_FORMATS[i - 11], .Number(value), false).text
+        }
+        if text == "0" && value != 0.0 { continue }
+        if fit_scale(mut fonts, text, room, style) >= smallest { return .Some(text) }
+    }
+    .None
+}
+
+const SHORT_FORMATS: [str; 6] = ["0.00000E+0", "0.0000E+0", "0.000E+0", "0.00E+0", "0.0E+0", "0E+0"]
+
+/// How much smaller a text has to be to fit.
+fn fit_scale(mut fonts: drawing_text.TextFonts, text: str, room: f64, style: drawing_text.TextStyle) -> f64 needs { drawing_fonts.FontFiles } {
+    room / std.f64.max(drawing_text.measure(mut fonts, text, style), 0.1)
+}
+
+/// As many of a text as fit, but at least one.
+fn repeated(text: str, room: f64, width: f64, most: u64) -> str {
+    let count = within(room / std.f64.max(width, 0.1), 1.0, most.to_f64(), 1.0).to_u64()
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+/// Draws the text of a cell.
+fn Painter.text(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    t: TextCell
+    look: CellLook
+    merges: Merges
+    mut layers: Layers
+) needs { drawing_fonts.FontFiles } {
+    let sheet = book.sheets[p.looks.sheet.to_u64()]
+    let rows = sheet.rows
+    let align = look.style.align
+    let side = side_of(t.cell.kind, align.horizontal)
+    let indent = align.indent.to_f64() * INDENT
+    let rect = t.rect
+    p.text_bytes += look.text.text.len()
+    // Once there was too much text, each cell gets only a little.
+    let most = if p.text_bytes > MAX_TEXT_BYTES { LONG_TEXT } else { std.u64.MAX }
+    if align.rotation != 0 {
+        draw_turned(mut fonts, rows, t, look, side, most, mut layers.texts)
+        return
+    }
+    let size = within(look.style.font.size, 1.0, 409.0, 11.0)
+    let room = std.f64.max(rect.w - PAD * 2.0 - indent, 1.0)
+    if align.wrap || side == .Justify {
+        let options = drawing_text.ParagraphOptions {
+            width: .Some(room)
+            align: match side {
+                .Center | .CenterAcross => .Center
+                .Right => .Right
+                .Justify => .Justify
+                _ => .Left
+            }
+        }
+        // Lines below the cell can't be seen. Letters are hardly ever narrower than a tenth of their height.
+        let lines = rect.h / size + 2.0
+        let runs = cell_runs(rows, t.cell, look, look.text.text, 1.0, std.num.min(most, sheet_model.to_u64_sat(lines * (room / size * 10.0 + 2.0)) + LONG_TEXT))
+        let layout = drawing_text.layout_paragraph(mut fonts, runs.runs, options)
+        let x = rect.x + PAD + (if side == .Right { 0.0 } else { indent })
+        let is_long = runs.is_cut || layout.height > rect.h + 1.0
+        put_text(layout, x, rect, if runs.is_cut { .Top } else { align.vertical }, is_long, mut layers.texts)
+        return
+    }
+    let limit = most
+    if side == .Left && t.cell.kind == .Text && !align.shrink {
+        limit = std.num.min(most, sheet_model.to_u64_sat((t.room_right - rect.x) / size * 10.0) + LONG_TEXT)
+    }
+    let runs = cell_runs(rows, t.cell, look, look.text.text, 1.0, limit)
+    let layout = drawing_text.layout_paragraph(mut fonts, runs.runs, plain_options())
+    if look.text.fill is .Some(filler) {
+        draw_filled(mut fonts, rows, t, look, filler, room, mut layers.texts)
+        return
+    }
+    if t.cell.number() is .Some(value) {
+        if layout.width > room && !t.is_merged {
+            layout = p.fitted_number(mut fonts, rows, t, look, value, std.f64.max(rect.w - PAD - 0.5, 1.0))
+        }
+    } else if align.shrink && layout.width > room {
+        let scale = std.f64.max(room / layout.width, 0.1)
+        layout = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, look.text.text, scale, limit).runs, plain_options())
+    }
+    if side == .Fill {
+        // Texts that are wider than the drawing need no copies.
+        let text = repeated(look.text.text, room, std.f64.max(layout.width, 1.0), 500)
+        let filled = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, text, 1.0, limit).runs, plain_options())
+        put_text(filled, rect.x + PAD, rect, align.vertical, true, mut layers.texts)
+        return
+    }
+    // Text runs over empty cells next to it, and stops at the first one with content.
+    let (left, right) = (rect.x, rect.x + rect.w)
+    if side == .CenterAcross && !t.is_merged {
+        let next = t.col + 1
+        while next - t.col < MAX_OVERFLOW && next < sheet_model.MAX_COLS && is_free(rows, merges, t.row, next) {
+            if book.style(sheet.style_at(t.row, next)).align.horizontal != .CenterAcross { break }
+            right += p.metrics.x(next + 1) - p.metrics.x(next)
+            next += 1
+        }
+    }
+    let width = layout.width
+    let x: f64 = match side {
+        .Right => right - PAD - indent - width
+        .Center | .CenterAcross => (left + right - width) / 2.0
+        _ => left + PAD + indent
+    }
+    if can_overflow(t.cell, align) && !t.is_merged {
+        let next = t.col + 1
+        while x + width > right - PAD && right < t.room_right && next - t.col < MAX_OVERFLOW && next < sheet_model.MAX_COLS && is_free(rows, merges, t.row, next) {
+            right += p.metrics.x(next + 1) - p.metrics.x(next)
+            next += 1
+        }
+        let before = t.col
+        while x < left + PAD && before > 0 && t.col - before < MAX_OVERFLOW && is_free(rows, merges, t.row, before - 1) {
+            before -= 1
+            left -= p.metrics.x(before + 1) - p.metrics.x(before)
+        }
+    }
+    let whole = drawing.Rect.new(left, rect.y, right - left, rect.h)
+    if whole.w > rect.w {
+        // The lines between the cells that it runs over are not drawn.
+        let (from, to) = (std.f64.max(x - PAD, left), std.f64.min(x + width + PAD, right))
+        layers.covers.push(drawing.Rect.new(from, rect.y, to - from, rect.h))
+    }
+    put_text(layout, x, whole, align.vertical, x < left - 0.5 || x + width > right + 0.5, mut layers.texts)
+}
+
+fn is_free(rows: sheet_model.Rows, merges: Merges, row: u32, col: u32) -> bool {
+    if merges.at(col).is_some() { return false }
+    let .Some(cell) = rows.cell(row, col) else { return true }
+    !cell.has_content()
+}
+
+/// A number that is too wide: with fewer digits, a little smaller, or as hashes.
+fn Painter.fitted_number(
+    mut p: Painter
+    mut fonts: drawing_text.TextFonts
+    rows: sheet_model.Rows
+    t: TextCell
+    look: CellLook
+    value: f64
+    room: f64
+) -> drawing_text.ParagraphLayout needs { drawing_fonts.FontFiles } {
+    let style = text_style(look.style.font)
+    let format = p.looks.formats.place(look.style.number_format)
+    let text = "${text_start(look.text.text, LONG_TEXT)}"
+    let shorter: Option<str> = if p.looks.formats.at(format).is_general() { shorter_number(value, room, mut fonts, style) } else { .None }
+    let scale = fit_scale(mut fonts, text, room, style)
+    if shorter is .Some(own) {
+        text = own
+        scale = fit_scale(mut fonts, text, room, style)
+    } else if scale < MIN_NUMBER_SCALE {
+        text = repeated("#", room, std.f64.max(drawing_text.measure(mut fonts, "#", style), 1.0), 250)
+        scale = fit_scale(mut fonts, text, room, style)
+    }
+    let runs = cell_runs(rows, t.cell, look, text, within(scale, MIN_NUMBER_SCALE, 1.0, 1.0), std.u64.MAX)
+    drawing_text.layout_paragraph(mut fonts, runs.runs, plain_options())
+}
+
+/// Accounting formats keep the currency sign at one side and the number at the other, and fill the room between.
+fn draw_filled(
+    mut fonts: drawing_text.TextFonts
+    rows: sheet_model.Rows
+    t: TextCell
+    look: CellLook
+    filler: sheet_model.Filler
+    room: f64
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let (rect, vertical) = (t.rect, look.style.align.vertical)
+    let text = text_start(look.text.text, std.num.max(filler.at, LONG_TEXT))
+    let cut = text.floor_char_boundary(std.num.min(filler.at, text.len()))
+    let first = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, text[0..cut], 1.0, LONG_TEXT).runs, plain_options())
+    let last = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, text[cut..text.len()], 1.0, LONG_TEXT).runs, plain_options())
+    let gap = room - first.width - last.width
+    if gap < room * -0.1 && !t.is_merged {
+        let hash = std.f64.max(drawing_text.measure(mut fonts, "#", text_style(look.style.font)), 1.0)
+        let hashes = cell_runs(rows, t.cell, look, repeated("#", room, hash, 250), 1.0, LONG_TEXT)
+        put_text(drawing_text.layout_paragraph(mut fonts, hashes.runs, plain_options()), rect.x + PAD, rect, vertical, false, mut out)
+        return
+    }
+    let clips = gap < -1.0
+    put_text(first, rect.x + PAD, rect, vertical, clips, mut out)
+    put_text(last, rect.x + rect.w - PAD - last.width, rect, vertical, clips, mut out)
+    if filler.char == ' ' { return }
+    let one = ""
+    one.push_scalar(filler.char)
+    let width = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, one, 1.0, LONG_TEXT).runs, plain_options()).width
+    if width > 0.1 && gap > width {
+        let between = cell_runs(rows, t.cell, look, repeated(one, gap, width, 500), 1.0, LONG_TEXT * 4)
+        put_text(drawing_text.layout_paragraph(mut fonts, between.runs, plain_options()), rect.x + PAD + first.width, rect, vertical, false, mut out)
+    }
+}
+
+/// Text at an angle, or with letters on top of each other.
+fn draw_turned(
+    mut fonts: drawing_text.TextFonts
+    rows: sheet_model.Rows
+    t: TextCell
+    look: CellLook
+    side: sheet_model.HAlign
+    most: u64
+    mut out: Vec<drawing.Op>
+) needs { drawing_fonts.FontFiles } {
+    let (rect, align) = (t.rect, look.style.align)
+    if align.rotation == 255 {
+        // Letters below the cell can't be seen.
+        let limit = std.num.min(most, sheet_model.to_u64_sat(rect.h / within(look.style.font.size, 1.0, 409.0, 11.0)) + 3)
+        let text = ""
+        let count: u64 = 0
+        let is_cut = for c in look.text.text.chars() {
+            if count == limit { break true }
+            if count > 0 { text.push("\n") }
+            text.push_scalar(c)
+            count += 1
+        } else { false }
+        let run = drawing_text.TextRun { text, style: run_style(look.style.font, look.text.color, 1.0) }
+        let layout = drawing_text.layout_paragraph(mut fonts, [run], drawing_text.ParagraphOptions { width: .Some(rect.w), align: .Center })
+        put_text(layout, rect.x, rect, if is_cut { .Top } else { align.vertical }, is_cut || layout.height > rect.h, mut out)
+        return
+    }
+    let angle = align.rotation.to_f64()
+    let (sin, cos) = std.f64.sin_cos(radians(angle))
+    let is_upright = align.rotation == 90 || align.rotation == -90
+    let options = plain_options()
+    if align.wrap && is_upright { options.width = .Some(std.f64.max(rect.h - PAD * 2.0, 1.0)) }
+    let layout = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, look.text.text, 1.0, most).runs, options)
+    let (w, h) = (layout.width, layout.height)
+    let (bw, bh) = (w * std.f64.abs(cos) + h * std.f64.abs(sin), w * std.f64.abs(sin) + h * std.f64.abs(cos))
+    let x: f64 = match side {
+        .Center | .CenterAcross => rect.x + rect.w / 2.0
+        .Right => rect.x + rect.w - PAD - bw / 2.0
+        _ => rect.x + PAD + bw / 2.0
+    }
+    let y: f64 = match align.vertical {
+        .Top => rect.y + PAD + bh / 2.0
+        .Center => rect.y + rect.h / 2.0
+        .Bottom => rect.y + rect.h - PAD - bh / 2.0
+    }
+    let ops: Vec<drawing.Op> = []
+    layout.draw(drawing.Point.at(w / -2.0, h / -2.0), mut ops)
+    if ops.is_empty() { return }
+    let turned: drawing.Op = .Group(drawing.GroupOp { transform: drawing.Transform.rotate(0.0 - angle).then(drawing.Transform.translate(x, y)), ops })
+    if bh > rect.h + 1.0 || (is_upright && bw > rect.w + 1.0) {
+        // Slanted headings may lean over the next column.
+        let width = if is_upright { rect.w } else { rect.w + bw }
+        out.push(clipped(drawing.Rect.new(rect.x, rect.y, width, rect.h), [turned]))
+    } else {
+        out.push(turned)
+    }
+}

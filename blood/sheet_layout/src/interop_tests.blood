@@ -1,0 +1,352 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/sheet_layout.rs`.
+namespace sheet_layout
+
+/// The pictures of a case.
+struct TestFiles { parts: std.json.Value }
+
+impl PictureFiles for TestFiles {
+    fn read(files: TestFiles, part: str) -> Option<Vec<u8>> {
+        let .Some(text) = maybe_text(files.parts, part) else { return .None }
+        try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?) } catch { std.Malformed { .. } => .None }
+    }
+    fn version(_files: TestFiles, _part: str) -> u64 { 1 }
+}
+
+fn icon_words(i: Icon) -> str {
+    let shape = match i.shape {
+        .Arrow(x) => "Arrow($x)"
+        .Star(x) => "Star($x)"
+        .Pie(x) => "Pie($x)"
+        .Bars { filled, count } => "Bars($filled, $count)"
+        .Boxes(n) => "Boxes($n)"
+        _ => last_word("${i.shape}")
+    }
+    "$shape ${hex_of(i.color)}"
+}
+
+fn look_differs(l: CellLook, w: std.json.Value) -> str {
+    let out = ""
+    let style = style_from(w)
+    let own = l.style.clone()
+    own.cell_style = .None
+    if own != style { out.push("\n  made   $own\n  wanted $style") }
+    let bar = w.get_view("bar")
+    if bar.is_some() != l.bar.is_some() { out.push(" bar: ${l.bar.is_some()}") }
+    if bar is .Some(b) {
+        if l.bar is .Some(made) {
+            if (made.start - num_at(b, 0)).abs() > 0.011 || (made.end - num_at(b, 1)).abs() > 0.011 || hex_of(made.color) != text_at(b, 2) { out.push(" bar $made for ${b.encode()}") }
+        }
+    }
+    let icon = if l.icon is .Some(i) { icon_words(i) } else { "" }
+    if icon.replace(".0)", ")") != text_in(w, "icon").replace(".0)", ")") { out.push(" icon $icon for ${text_in(w, "icon")}") }
+    if l.text.color != color_in(w, "text_color") { out.push(" text color") }
+    let filler = if l.text.fill is .Some(f) { "[${f.at},${f.char}]" } else { "" }
+    let other = if w.get_view("filler") is .Some(f) { f.encode() } else { "" }
+    if filler != other { out.push(" filler $filler for $other") }
+    out
+}
+
+/// What is different about looks, places, notes and the HTML of a sheet.
+fn facts_differ(book: sheet_model.Workbook, wanted: std.json.Value) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let out = ""
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let canvas = SheetCanvas.new(0)
+    canvas.update(book, mut fonts, sheet_formulas.Moment {})?
+    let area = area_of(text_in(wanted, "area"))
+    let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    if wanted.get_view("looks") is .Some(looks) {
+        let texts = looks.get_view("texts")
+        if looks.get_view("groups") is .Some(groups) {
+            for i in 0..groups.len() {
+                let .Some(group) = groups.at_view(i) else { continue }
+                let .Some(look) = group.at_view(0) else { continue }
+                for name in text_at(group, 1).split(" ") {
+                    let _ = seen.insert(name.clone())
+                    let cell = area_of(name)
+                    let .Some(made) = canvas.look(book, cell.top, cell.left) else {
+                        out.push("\n  $name has no look")
+                        continue
+                    }
+                    let different = look_differs(made, look)
+                    if !different.is_empty() { out.push("\n  $name:$different") }
+                    let text = if texts is .Some(t) { text_in(t, name) } else { "" }
+                    if made.text.text != text { out.push("\n  $name is ${made.text.text} for $text") }
+                }
+            }
+        }
+    }
+    for row in area.top..=area.bottom {
+        for col in area.left..=area.right {
+            let name = sheet_model.cell_name(row, col)
+            if canvas.look(book, row, col).is_some() && !seen.contains(name) { out.push("\n  $name has a look") }
+        }
+    }
+    let metrics = canvas.metrics()
+    if wanted.get_view("places") is .Some(places) {
+        for (is_across, last) in [(true, sheet_model.MAX_COLS), (false, sheet_model.MAX_ROWS)] {
+            let list = numbers_in(places, if is_across { "xs" } else { "ys" })
+            let i: u64 = 0
+            for at in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 99, last / 2, last - 1, last] {
+                let made = if is_across { metrics.x(at) } else { metrics.y(at) }
+                // Rust adds up a million rows of 32 bits.
+                if (made - list[i]).abs() > 0.02 + list[i] * 1.0e-6 { out.push("\n  ${if is_across { "column" } else { "row" }} $at is at $made for ${list[i]}") }
+                i += 1
+            }
+        }
+        let find = numbers_in(places, "find")
+        let (cols, rows) = (counts_in(places, "cols"), counts_in(places, "rows"))
+        for i in 0..find.len() {
+            // Both say something behind the last one for places that are far too large.
+            let (last_col, last_row) = (sheet_model.MAX_COLS, sheet_model.MAX_ROWS)
+            if std.num.min(metrics.col_at(find[i]), last_col) != std.num.min(cols[i], last_col) { out.push("\n  column ${metrics.col_at(find[i])} is at ${find[i]}, not ${cols[i]}") }
+            if std.num.min(metrics.row_at(find[i]), last_row) != std.num.min(rows[i], last_row) { out.push("\n  row ${metrics.row_at(find[i])} is at ${find[i]}, not ${rows[i]}") }
+        }
+    }
+    let drawings = wanted.get_view("drawings")
+    if drawings is .Some(all) {
+        for i in 0..all.len() {
+            let r = drawing_rect(metrics, book.sheets[0].drawings[i].anchor)
+            let w = if all.at_view(i) is .Some(v) { numbers_of(v) } else { [] }
+            if (r.x - w[0]).abs() + (r.y - w[1]).abs() + (r.w - w[2]).abs() + (r.h - w[3]).abs() > 0.02 { out.push("\n  drawing $i is at $r for $w") }
+        }
+    }
+    let notes = std.text.join(canvas.notes(), "|")
+    let other = std.text.join(texts_in(wanted, "notes"), "|")
+    if notes != other { out.push("\n  notes: $notes\n  wanted: $other") }
+    let html = canvas.html(book, area)
+    let html_wanted = maybe_text(wanted, "html")
+    if html.is_some() != html_wanted.is_some() { out.push("\n  HTML ${html.is_some()}") }
+    let different = office_fixtures.difference(html ?? "", html_wanted ?? "")
+    if !different.is_empty() { out.push("\n  $different") }
+    out
+}
+
+/// What is different about pages.
+fn pages_differ(made: drawing.LaidOut, wanted: std.json.Value) -> str {
+    let out = ""
+    if maybe_text(wanted, "error") is .Some(e) { return "no error: $e" }
+    if made.total != count_in(wanted, "total").to_u64() { out.push("\n  ${made.total} pages for ${count_in(wanted, "total")}") }
+    let notes = std.text.join(made.notes, "|")
+    let other = std.text.join(texts_in(wanted, "notes"), "|")
+    if notes != other { out.push("\n  notes: $notes\n  wanted: $other") }
+    let .Some(pages) = wanted.get_view("pages") else { return out }
+    if pages.len() != made.pages.len() { return "$out\n  ${made.pages.len()} drawn for ${pages.len()}" }
+    for i in 0..pages.len() {
+        let .Some(w) = pages.at_view(i) else { continue }
+        let own = made.pages[i]
+        let size = numbers_in(w, "size")
+        if own.label != text_in(w, "label") || own.index != count_in(w, "index").to_u64() { out.push("\n  ${own.label} for ${text_in(w, "label")}") }
+        if (own.page.width - size[0]).abs() + (own.page.height - size[1]).abs() > 0.02 { out.push("\n  size ${own.page.width} ${own.page.height} for $size") }
+        if w.get_view("steps") is .Some(steps) {
+            let different = steps_differ(own.page.ops, steps)
+            if !different.is_empty() { out.push("\n  ${own.label}: $different") }
+        }
+    }
+    out
+}
+
+fn files_of(case: std.json.Value) -> TestFiles {
+    TestFiles { parts: case.get("parts") ?? std.json.Value.Null }
+}
+
+/// The differences of many cases together, but not more than can be read.
+struct Findings { text: str = "", bad: u64 = 0 }
+
+fn Findings.add(mut f: Findings, name: str, different: str) {
+    if different.is_empty() { return }
+    f.bad += 1
+    if f.text.len() < 9_000 { f.text.push("\n$name: ${different[0..different.floor_char_boundary(std.num.min(different.len(), 1_500))]}") }
+}
+
+fn Findings.words(f: Findings) -> str {
+    if f.bad == 0 { return "" }
+    dbg("${f.bad} cases differ${f.text}")
+}
+
+fn looks_differ(cases: std.json.Value) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let found = Findings {}
+    for i in 0..cases.len() {
+        let case = cases.at_view(i) ?? break
+        let .Some(facts) = case.get_view("facts") else { continue }
+        let .Some(book) = case.get_view("book") else { continue }
+        found.add(text_in(case, "name"), facts_differ(book_from(book), facts)?)
+    }
+    found.words()
+}
+
+fn drawings_differ(cases: std.json.Value) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let found = Findings {}
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    for i in 0..cases.len() {
+        let case = cases.at_view(i) ?? break
+        let .Some(described) = case.get_view("book") else { continue }
+        let book = book_from(described)
+        let name = "$i ${text_in(case, "name")}"
+        if case.get_view("facts") is .Some(facts) { found.add("$name, facts", facts_differ(book, facts)?) }
+        let moment = sheet_formulas.Moment {}
+        if case.get_view("range") is .Some(range) {
+            let area: Option<sheet_model.Area> = if maybe_text(case, "range_area") is .Some(a) { sheet_model.Area.parse(a) } else { .None }
+            let made = try draw_range(book, mut fonts, files_of(case), .None, area, drawing.PageSelection {}, moment)
+            match made {
+                .Ok(all) => found.add("$name, range", pages_differ(all, range))
+                .Err(Error { message }) => if message != text_in(range, "error") { found.add("$name, range", message) }
+            }
+        }
+        if case.get_view("pages") is .Some(pages) {
+            let chosen = drawing.PageSelection { first: 0, count: count_in(case, "page_count").to_u64() }
+            found.add("$name, pages", pages_differ(draw_pages(book, mut fonts, files_of(case), "book.xlsx", chosen, moment), pages))
+        }
+    }
+    found.words()
+}
+
+test "looks, places and HTML of random sheets are as in Rust" {
+    provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
+        let cases = office_fixtures.json("interop/sheet_layout/looks.json")?
+        assert cases.len() == 8
+        assert looks_differ(cases)? == ""
+    }
+}
+
+test "sheets are drawn as in Rust" {
+    provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
+        let cases = office_fixtures.json("interop/sheet_layout/drawn.json")?
+        assert cases.len() > 30
+        assert drawings_differ(cases)? == ""
+    }
+}
+
+/// Many more of them, if Rust wrote them on this computer.
+const MANY_SHEETS: str = "../target/sheet_layout/"
+
+test "looks of many random sheets are as in Rust" {
+    provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
+        if std.sys.Fs.exists("${MANY_SHEETS}looks.json")? {
+            assert looks_differ(std.json.Value.parse(std.sys.Fs.read_text("${MANY_SHEETS}looks.json")?)?)? == ""
+        }
+    }
+}
+
+test "many random sheets are drawn as in Rust" {
+    provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
+        if std.sys.Fs.exists("${MANY_SHEETS}drawn.json")? {
+            assert drawings_differ(std.json.Value.parse(std.sys.Fs.read_text("${MANY_SHEETS}drawn.json")?)?)? == ""
+        }
+    }
+}
+
+test "charts are drawn as in Rust" {
+    provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
+        let cases = office_fixtures.json("interop/sheet_layout/charts.json")?
+        assert cases.len() > 20
+        let found = Findings {}
+        let theme = sheet_parts.new_theme()
+        theme.minor_font = "Noto Sans"
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let formats = sheet_model.FormatCache.new()
+        for i in 0..cases.len() {
+            let case = cases.at_view(i) ?? break
+            let .Some(own) = case.get_view("chart") else { continue }
+            let chart = chart_from(own)
+            let ops: Vec<drawing.Op> = []
+            draw_chart(chart, theme, mut fonts, mut formats, drawing.Rect.new(10.0, 20.0, 320.0, 200.0), mut ops)
+            if case.get_view("steps") is .Some(steps) { found.add(text_in(case, "name"), steps_differ(ops, steps)) }
+            let places: [AxisPlace; 3] = [.Values, .SecondValues, .Categories]
+            if case.get_view("scales") is .Some(scales) {
+                for k in 0..3 {
+                    let made = chart_scale(chart, places[k], sheet_model.Size { width: 320.0, height: 200.0 })
+                    let wanted = if scales.at_view(k) is .Some(s) { numbers_of(s) } else { [] }
+                    if made.is_some() != (wanted.len() == 3) { found.add(text_in(case, "name"), "scale $k: $made for $wanted") }
+                    if made is .Some(s) {
+                        if wanted.len() == 3 && ((s.min - wanted[0]).abs() + (s.max - wanted[1]).abs() + (s.step - wanted[2]).abs()) > 1.0e-6 { found.add(text_in(case, "name"), "scale $k: $s for $wanted") }
+                    }
+                }
+            }
+        }
+        assert found.words() == ""
+    }
+}
+
+test "slicers are drawn as in Rust" {
+    provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
+        let cases = office_fixtures.json("interop/sheet_layout/slicers.json")?
+        assert cases.len() > 10
+        let found = Findings {}
+        let theme = sheet_parts.new_theme()
+        theme.minor_font = "Noto Sans"
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        for i in 0..cases.len() {
+            let case = cases.at_view(i) ?? break
+            let .Some(own) = case.get_view("slicer") else { continue }
+            let slicer = slicer_from(own)
+            let size = size_in(case, "size") ?? sheet_model.Size {}
+            let ops: Vec<drawing.Op> = []
+            draw_slicer(slicer, theme, mut fonts, drawing.Rect.new(5.0, 7.0, size.width, size.height), mut ops)
+            if case.get_view("steps") is .Some(steps) { found.add(text_in(case, "name"), steps_differ(ops, steps)) }
+            let places = slicer_places(slicer, size)
+            let made = [places.header, places.clear, .Some(places.body)]
+            if case.get_view("places") is .Some(all) {
+                for k in 0..3 {
+                    let w = if all.at_view(k) is .Some(v) { numbers_of(v) } else { [] }
+                    let r = made[k] ?? drawing.Rect {}
+                    if made[k].is_some() != (w.len() == 4) { found.add(text_in(case, "name"), "place $k: ${made[k]} for $w") } else if w.len() == 4 {
+                        if (r.x - w[0]).abs() + (r.y - w[1]).abs() + (r.w - w[2]).abs() + (r.h - w[3]).abs() > 0.03 { found.add(text_in(case, "name"), "place $k: $r for $w") }
+                    }
+                }
+            }
+        }
+        assert found.words() == ""
+    }
+}
+
+/// How far the colors of a picture are from others on average, and how many of them are far away.
+@derive(Copy, Show)
+struct PixelGap { mean: f64, far: f64 }
+
+fn pixel_gap(made: drawing.Picture, wanted: [u8], step: u64) -> PixelGap {
+    let (sum, far, count): (u64, u64, u64) = (0, 0, 0)
+    let y: u64 = 0
+    while y < made.height {
+        let x: u64 = 0
+        while x < made.width {
+            let at = (y * made.width + x) * 4
+            let worst: u64 = 0
+            for c in 0..3 {
+                let (a, b) = (made.rgba[at + c].to_i64(), wanted[count * 3 + c].to_i64())
+                worst = std.num.max(worst, (a - b).abs().to_u64())
+            }
+            sum += worst
+            if worst > 48 { far += 1 }
+            count += 1
+            x += step
+        }
+        y += step
+    }
+    PixelGap { mean: sum.to_f64() / count.to_f64(), far: far.to_f64() / count.to_f64() }
+}
+
+test "sheets have the same pixels as in Rust" {
+    provide { std.sys.SystemFs, drawing_fonts.FontFiles.Nothing } {
+        let cases = office_fixtures.json("interop/sheet_layout/drawn.json")?
+        let all = office_fixtures.json("interop/sheet_layout/pixels.json")?
+        assert all.len() > 5
+        let found = Findings {}
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        for i in 0..all.len() {
+            let wanted = all.at_view(i) ?? break
+            for k in 0..cases.len() {
+                let case = cases.at_view(k) ?? break
+                if text_in(case, "name") != text_in(wanted, "name") { continue }
+                let .Some(described) = case.get_view("book") else { continue }
+                let canvas = SheetCanvas.new(0)
+                let made = canvas.draw(book_from(described), mut fonts, files_of(case), sheet_formulas.Moment {}, Piece { x: 20.0, y: 10.0, width: 240.0, height: 160.0, scale: 1.5 })?
+                let size = numbers_in(wanted, "size")
+                assert made.width.to_f64() == size[0]
+                assert made.height.to_f64() == size[1]
+                let gap = pixel_gap(made, std.enc.base64_decode_vec(std.bytes.of_str(text_in(wanted, "colors")), .Standard)?, 6)
+                if gap.mean > 2.0 || gap.far > 0.005 { found.add(text_in(case, "name"), "$gap") }
+            }
+        }
+        assert found.words() == ""
+    }
+}

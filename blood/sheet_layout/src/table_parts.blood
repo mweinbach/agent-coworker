@@ -1,0 +1,215 @@
+/// The look of a built-in table style, in the parts that Excel's gallery shows.
+namespace sheet_layout
+
+/// Lines around something and inside of it.
+@derive(Copy, Default)
+struct LinePair { across: Option<sheet_model.Edge> = .None, down: Option<sheet_model.Edge> = .None }
+
+@derive(Default)
+struct TableParts {
+    body: Option<drawing.Color> = .None
+    stripe: Option<drawing.Color> = .None
+    text: Option<drawing.Color> = .None
+    header: Option<drawing.Color> = .None
+    header_text: Option<drawing.Color> = .None
+    header_edge: Option<sheet_model.Edge> = .None
+    total: Option<drawing.Color> = .None
+    total_text: Option<drawing.Color> = .None
+    total_edge: Option<sheet_model.Edge> = .None
+    /// Around the table: at the top and bottom, and at the sides.
+    outside: LinePair = LinePair {}
+    /// Between rows, and between columns.
+    inside: LinePair = LinePair {}
+    /// Whether the first and last column look like the header instead of only being bold.
+    strong_columns: bool = false
+}
+
+@derive(Copy, Eq)
+enum TableFamily { Light, Medium, Dark }
+
+/// The colors that the styles of one theme color are made of.
+@derive(Copy)
+struct TableColors { number: u64, accent: drawing.Color, dark: drawing.Color }
+
+fn gray_of(amount: f64) -> drawing.Color { sheet_parts.tint(drawing.WHITE, 0.0 - amount) }
+
+fn TableColors.shade(c: TableColors, amount: f64) -> drawing.Color {
+    if c.number == 0 && amount > 0.7 { return gray_of(0.15) }
+    if c.number == 0 && amount > 0.5 { return gray_of(0.35) }
+    sheet_parts.tint(c.accent, amount)
+}
+
+fn line_of(style: sheet_model.LineStyle, color: drawing.Color) -> Option<sheet_model.Edge> { .Some(sheet_model.Edge { style, color }) }
+
+/// The parts of a style by its name, such as `TableStyleMedium2`.
+fn TableParts.named(name: str, theme: sheet_model.Theme) -> Option<TableParts> {
+    if std.text.lower(name) == "none" { return .Some(TableParts {}) }
+    if !name.starts_with("TableStyle") { return .None }
+    let rest = name[10..name.len()]
+    let (family, start, count): (TableFamily, u64, u64) = if rest.starts_with("Light") {
+        (.Light, 5, 21)
+    } else if rest.starts_with("Medium") {
+        (.Medium, 6, 28)
+    } else if rest.starts_with("Dark") {
+        (.Dark, 4, 11)
+    } else {
+        return .None
+    }
+    let number = sheet_model.parse_count(rest[start..rest.len()]) ?? return .None
+    if number == 0 || number > count { return .None }
+    let (kind, color) = ((number - 1) / 7, (number - 1) % 7)
+    let dark = theme.colors[1]
+    let c = TableColors { number: color, accent: if color == 0 { dark } else { theme.colors[3 + color] }, dark }
+    .Some(match family {
+        .Light => light_parts(kind, c)
+        .Medium => medium_parts(kind, c)
+        .Dark => dark_parts(kind, c, theme)
+    })
+}
+
+fn light_parts(kind: u64, c: TableColors) -> TableParts {
+    let thin = line_of(.Thin, c.accent)
+    if kind == 0 {
+        return TableParts {
+            stripe: .Some(c.shade(0.8))
+            text: .Some(if c.number == 0 { c.dark } else { sheet_parts.tint(c.accent, -0.25) })
+            header_edge: thin
+            total_edge: thin
+            outside: LinePair { across: thin }
+        }
+    }
+    if kind == 1 {
+        return TableParts {
+            header: .Some(c.accent)
+            header_text: .Some(drawing.WHITE)
+            total_edge: line_of(.Double, c.accent)
+            outside: LinePair { across: thin, down: thin }
+            inside: LinePair { across: thin }
+        }
+    }
+    TableParts {
+        stripe: .Some(c.shade(0.8))
+        header_edge: line_of(.Medium, c.accent)
+        total_edge: line_of(.Double, c.accent)
+        outside: LinePair { across: thin, down: thin }
+        inside: LinePair { across: thin, down: thin }
+    }
+}
+
+fn medium_parts(kind: u64, c: TableColors) -> TableParts {
+    let soft = line_of(.Thin, c.shade(0.4))
+    if kind == 0 {
+        return TableParts {
+            stripe: .Some(c.shade(0.8))
+            header: .Some(c.accent)
+            header_text: .Some(drawing.WHITE)
+            total_edge: line_of(.Double, c.accent)
+            outside: LinePair { across: soft, down: soft }
+            inside: LinePair { across: soft }
+        }
+    }
+    if kind == 1 {
+        let gap = line_of(.Thin, drawing.WHITE)
+        return TableParts {
+            body: .Some(c.shade(0.8))
+            stripe: .Some(c.shade(0.6))
+            header: .Some(c.accent)
+            header_text: .Some(drawing.WHITE)
+            header_edge: line_of(.Thick, drawing.WHITE)
+            total: .Some(c.accent)
+            total_text: .Some(drawing.WHITE)
+            total_edge: line_of(.Thick, drawing.WHITE)
+            inside: LinePair { across: gap, down: gap }
+            strong_columns: true
+        }
+    }
+    if kind == 2 {
+        let strong = line_of(.Medium, c.dark)
+        return TableParts {
+            stripe: .Some(gray_of(0.15))
+            header: .Some(c.accent)
+            header_text: .Some(drawing.WHITE)
+            header_edge: strong
+            total_edge: line_of(.Double, c.dark)
+            outside: LinePair { across: strong }
+            strong_columns: true
+        }
+    }
+    TableParts {
+        body: .Some(c.shade(0.8))
+        stripe: .Some(c.shade(0.6))
+        total_edge: line_of(.Medium, c.accent)
+        outside: LinePair { across: soft, down: soft }
+        inside: LinePair { across: soft, down: soft }
+    }
+}
+
+fn dark_parts(kind: u64, c: TableColors, theme: sheet_model.Theme) -> TableParts {
+    if kind == 0 {
+        let gap = line_of(.Medium, drawing.WHITE)
+        let body = if c.number == 0 { sheet_parts.tint(c.dark, 0.45) } else { c.accent }
+        return TableParts {
+            body: .Some(body)
+            stripe: .Some(sheet_parts.tint(body, -0.25))
+            text: .Some(drawing.WHITE)
+            header: .Some(c.dark)
+            header_text: .Some(drawing.WHITE)
+            header_edge: gap
+            total: .Some(sheet_parts.tint(body, -0.5))
+            total_text: .Some(drawing.WHITE)
+            total_edge: gap
+        }
+    }
+    // The last ones have two theme colors each: one for the cells and one for the header.
+    let plain = c.number == 0
+    let own = if plain { c.dark } else { theme.colors[2 + c.number * 2] }
+    TableParts {
+        body: .Some(if plain { gray_of(0.15) } else { sheet_parts.tint(own, 0.8) })
+        stripe: .Some(if plain { gray_of(0.35) } else { sheet_parts.tint(own, 0.6) })
+        header: .Some(if plain { c.dark } else { theme.colors[3 + c.number * 2] })
+        header_text: .Some(drawing.WHITE)
+        total_edge: line_of(.Double, c.dark)
+    }
+}
+
+fn first_edge(a: Option<sheet_model.Edge>, b: Option<sheet_model.Edge>) -> Option<sheet_model.Edge> { if a.is_some() { a } else { b } }
+
+fn first_color(a: Option<drawing.Color>, b: Option<drawing.Color>) -> Option<drawing.Color> { if a.is_some() { a } else { b } }
+
+fn solid_fill(color: Option<drawing.Color>) -> Option<sheet_model.CellFill> { if color is .Some(c) { .Some(.Solid(c)) } else { .None } }
+
+/// What the style changes about one cell of the table.
+fn TableParts.at(p: TableParts, table: sheet_model.Table, row: u32, col: u32) -> sheet_model.StyleChange {
+    let area = table.area
+    let borders = sheet_model.Borders {
+        top: if row == area.top { p.outside.across } else { p.inside.across }
+        bottom: if row == area.bottom { p.outside.across } else { p.inside.across }
+        left: if col == area.left { p.outside.down } else { p.inside.down }
+        right: if col == area.right { p.outside.down } else { p.inside.down }
+    }
+    let down = (row - area.top).to_u64()
+    let header_rows = table.header_rows.to_u64()
+    if down < header_rows {
+        borders.bottom = first_edge(p.header_edge, borders.bottom)
+        return sheet_model.StyleChange {
+            bold: .Some(true), color: first_color(p.header_text, p.text), fill: solid_fill(first_color(p.header, p.body)), borders,
+        }
+    }
+    if row.to_u64() + table.totals_rows.to_u64() > area.bottom.to_u64() {
+        borders.top = first_edge(p.total_edge, borders.top)
+        return sheet_model.StyleChange {
+            bold: .Some(true), color: first_color(p.total_text, p.text), fill: solid_fill(first_color(p.total, p.body)), borders,
+        }
+    }
+    let is_strong = (table.first_column && col == area.left) || (table.last_column && col == area.right)
+    if is_strong && p.strong_columns {
+        return sheet_model.StyleChange { bold: .Some(true), color: p.header_text, fill: solid_fill(p.header), borders }
+    }
+    let on_stripe = (table.row_stripes && (down - header_rows) % 2 == 0) || (table.col_stripes && (col - area.left) % 2 == 0)
+    sheet_model.StyleChange {
+        bold: if is_strong { .Some(true) } else { .None }
+        color: p.text
+        fill: solid_fill(if on_stripe { first_color(p.stripe, p.body) } else { p.body })
+        borders
+    }
+}

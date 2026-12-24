@@ -4,9 +4,9 @@ namespace doc_layout
 
 /// Draws rows that are together on a page, with their top left corner at a point.
 fn Painter.rows(
-    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, t: doc_files.Table, size: TableSize, first: u64, part: RowsPart, x: f64, y: f64,
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, t: doc_files.Table, size: TableSize, first: u64, part: RowsPart, x: f64, y: f64,
     context: Context,
-) needs { drawing_fonts.FontFiles } {
+) {
     let count = part.heights.len()
     if first + count > t.rows.len() || first + count > size.rows.len() { return }
     let carried = part.carried.clone()

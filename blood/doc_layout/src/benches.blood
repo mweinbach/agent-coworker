@@ -1,0 +1,39 @@
+/// How quick pages follow an edit. `blood bench -k doc_layout`.
+namespace doc_layout
+
+/// A table with 50,000 cells.
+priv fn large_table() -> Vec<u8> {
+    let out = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:tbl><w:tblGrid>"
+    for _ in 0..10 { out.push("<w:gridCol w:w=\"900\"/>") }
+    out.push("</w:tblGrid>")
+    for n in 0..5000 {
+        out.push("<w:tr>")
+        for i in 0..10 { out.push("<w:tc><w:tcPr><w:tcW w:w=\"900\" w:type=\"dxa\"/></w:tcPr><w:p><w:r><w:t>$n.$i</w:t></w:r></w:p></w:tc>") }
+        out.push("</w:tr>")
+    }
+    out.push("</w:tbl><w:p/></w:body></w:document>")
+    office_files.build_package([("word/document.xml", out)]) catch { office_files.Error { .. } => [] }
+}
+
+/// The time from a key in a cell of a large table to the pages.
+pub fn bench_key_in_a_large_table(mut b: std.perf.Bencher) -> u64 {
+    let docx = doc_files.Docx.open(large_table()) catch { doc_files.Error { .. } => return 0 }
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    let (reading, pages) = (doc_files.Reading.new(), Pages.new())
+    let texts = docx.package.trees[docx.main].descendants(docx.body())
+    let cells = [node for node in texts if docx.package.trees[docx.main].is(node, "t")]
+    let acc: u64 = 0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        reading.update(mut docx)
+        pages.update(mut fonts, mut docx, reading.content, Options { places: true })
+        pages.finish(mut fonts, docx, reading.content)
+        while b.step() {
+            docx.package.trees[docx.main].set_text(cells[cells.len() / 2], "${acc % 10}")
+            reading.update(mut docx)
+            pages.update(mut fonts, mut docx, reading.content, Options { places: true })
+            pages.finish(mut fonts, docx, reading.content)
+            acc = acc.wrapping_add(pages.len())
+        }
+    }
+    acc
+}

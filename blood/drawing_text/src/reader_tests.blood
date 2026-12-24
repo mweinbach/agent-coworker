@@ -1,0 +1,66 @@
+/// Text that several threads lay out, and PDF files that are written page by page.
+namespace drawing_text
+
+@derive(Copy)
+struct DrawTexts {}
+
+impl FontWork<(str, str), Vec<drawing.Op>> for DrawTexts {
+    fn run(w: DrawTexts, mut r: FontReader, item: (str, str)) -> Vec<drawing.Op> {
+        let ops: Vec<drawing.Op> = []
+        r.layout([TextRun { text: item.0.clone(), style: TextStyle { family: item.1.clone(), size: 12.0 } }], ParagraphOptions { width: .Some(150.0) }).draw(drawing.Point {}, mut ops)
+        ops
+    }
+}
+
+/// Texts of all scripts in many fonts, and the same ones again and again.
+fn many_texts() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let texts = ["office affluent words", "\u{65e5}\u{672c}\u{8a9e} and", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "\u{1f680}\u{2705} up", "\u{3b1}\u{3b2}", "\u{915}\u{94d}\u{937}", ""]
+    for family in ["Calibri", "Aptos", "Cambria", "Courier New", "No such font"] { for text in texts { for _ in 0..3 { out.push((text.clone(), family.clone())) } } }
+    out
+}
+
+test "texts are the same on several threads, with fonts that weren't read" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let texts = many_texts()
+        let wanted: Vec<Vec<drawing.Op>> = []
+        let one = bundled()
+        for t in texts { wanted.push(one.with_reader() { mut r => DrawTexts {}.run(mut r, t) }) }
+        for together in [0u64, 1, 5, 1000] {
+            let fonts = bundled()
+            let made: Vec<Vec<drawing.Op>> = fonts.each(texts, together, DrawTexts {})
+            assert made == wanted
+            // And once more, when all is there.
+            let again: Vec<Vec<drawing.Op>> = fonts.each(texts, together, DrawTexts {})
+            assert again == wanted
+        }
+        let nothing_read = bundled()
+        let none: Vec<Vec<drawing.Op>> = nothing_read.each([], 4, DrawTexts {})
+        assert none.is_empty()
+    }
+}
+
+test "a PDF that is written page by page is the same" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let fonts = bundled()
+        let pictures = drawing.Pictures.new()
+        let pages: Vec<drawing.LaidOutPage> = []
+        for _ in 0..6 {
+            pages.push(page_of(sample_text(mut fonts)))
+            pages.push(page_of(sample_drawing(mut fonts, mut pictures)))
+        }
+        let info = drawing_pdf.Info { title: .Some("Sample") }
+        let wanted = pages_to_pdf(mut fonts, pages, pictures, info)?
+        for together in [1u64, 5, 100] {
+            let w = PdfPages.new(pages.len())
+            w.name_pages(pages)
+            for i in 0..pages.len() {
+                w.add(mut fonts, pages[i].page, pictures)
+                if (i + 1) % together == 0 { w.compress() }
+            }
+            // The rest is written with or without this.
+            if together == 5 { while w.write_rest(fonts, pictures) {} }
+            assert PdfPages.finish(move w, fonts, pictures, info)? == wanted
+        }
+    }
+}

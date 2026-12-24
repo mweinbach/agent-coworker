@@ -7,7 +7,7 @@ fn repeated(text: str, times: u64) -> str {
 }
 
 test "a heading stays with the text after it" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         // Text that leaves room for one more line or so at the bottom of the page.
         for lines in 24..34 {
             let file = document("${repeated("x\n\n", lines)}# Head\n\nfirst\n\n# Other")?
@@ -20,7 +20,7 @@ test "a heading stays with the text after it" {
 }
 
 test "headings of tables repeat on every page" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let rows = ""
         for n in 0..90 { rows.push("| row $n | $n |\n") }
         let fonts = new_fonts()
@@ -37,7 +37,7 @@ test "headings of tables repeat on every page" {
 }
 
 test "a cell inside a cell inside a cell ends somewhere" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let body = "<w:p/>"
         for _ in 0..80 { body = "<w:tbl><w:tr><w:tc>$body<w:p/></w:tc></w:tr></w:tbl>" }
         let file = with_body(body)?
@@ -55,7 +55,7 @@ fn chapters(count: u64) -> str {
 }
 
 test "pages read alone are the same as those of the whole document" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let rows = ""
         for n in 0..150 { rows.push("| row $n | $n |\n") }
@@ -82,7 +82,7 @@ test "pages read alone are the same as those of the whole document" {
 }
 
 test "long work ends when somebody cancels it" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let file = document(chapters(3))?
         let stopped = quiet()

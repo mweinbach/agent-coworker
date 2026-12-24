@@ -1,0 +1,34 @@
+// The PDF of pages with text, page by page.
+
+namespace drawing_text
+
+/// A PDF that is written page by page, with the text and the shadows of the pages. The bytes are the same as those of
+/// [[pages_to_pdf]]. See [[drawing_pdf.PageWriter]] for the order of the calls.
+pub struct PdfPages { priv writer: drawing_pdf.PageWriter, priv raster: drawing_raster.Raster }
+
+/// A PDF with this many pages.
+pub fn PdfPages.new(count: u64) -> PdfPages { PdfPages { writer: drawing_pdf.PageWriter.new(count), raster: drawing_raster.Raster.new() } }
+
+/// See [[drawing_pdf.PageWriter.name_pages]].
+pub fn PdfPages.name_pages(mut w: PdfPages, pages: [drawing.LaidOutPage]) { w.writer.name_pages(pages) }
+
+/// Writes the next page.
+pub fn PdfPages.add(mut w: PdfPages, mut fonts: TextFonts, page: drawing.Page, pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
+    fonts.read_pictures(page.ops)
+    let shadows = PageShadows { raster: std.mem.replace(mut w.raster, drawing_raster.Raster.new()), fonts, pictures }
+    w.writer.add(page, pictures, fonts, mut shadows)
+    let PageShadows { raster, .. } = move shadows
+    w.raster = raster
+}
+
+/// Compresses what was written so far on several threads. The file is the same without this.
+pub fn PdfPages.compress(mut w: PdfPages) needs { std.tasks.Tasks } { w.writer.compress() }
+
+/// After the last page, writes one of the pictures and fonts that the pages use. False when all are written.
+pub fn PdfPages.write_rest(mut w: PdfPages, fonts: TextFonts, pictures: drawing.Pictures) -> bool { w.writer.write_rest(pictures, fonts) }
+
+/// Writes what is left, and gives the bytes of the file.
+pub fn PdfPages.finish(move w: PdfPages, fonts: TextFonts, pictures: drawing.Pictures, info: drawing_pdf.Info) -> Vec<u8> fails { drawing_pdf.Error } {
+    let PdfPages { writer, .. } = move w
+    drawing_pdf.PageWriter.finish(move writer, pictures, fonts, info)?
+}

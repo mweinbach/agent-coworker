@@ -59,7 +59,7 @@ fn damage_bytes(mut bytes: Vec<u8>, mut dice: Dice) {
 }
 
 /// Puts a file through all that this package does. Gives how many of the calls did something.
-fn run_through(mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, seed: u64) -> u64 needs { drawing_fonts.FontFiles } fails { doc_edit.Error, std.json.Bad } {
+fn run_through(mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, seed: u64) -> u64 needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { doc_edit.Error, std.json.Bad } {
     let done: u64 = 0
     let none = quiet()
     let _ = is_convertible(bytes)
@@ -85,7 +85,7 @@ fn run_through(mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, seed: 
 }
 
 test "nothing in a damaged .docx stops the program" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let spec = doc_edit.NewDocument {
             table_of_contents: true, header: .Some(doc_edit.BandSpec { left: .Some("{PAGE}") }),
@@ -114,7 +114,7 @@ test "nothing in a damaged .docx stops the program" {
 }
 
 test "nothing in a damaged .doc stops the program" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let archive = office_files.Archive.open(office_fixtures.bytes("interop/doc_older/files.zip")?, .Document)?
         let files: Vec<Vec<u8>> = [office_fixtures.bytes("made-by-textutil.doc")?]
@@ -130,7 +130,7 @@ test "nothing in a damaged .doc stops the program" {
 }
 
 test "nothing in a damaged .rtf stops the program" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let done: u64 = 0
         for round in 0u64..200u64 {
@@ -148,7 +148,7 @@ test "nothing in a damaged .rtf stops the program" {
 }
 
 test "nothing in a damaged .odt stops the program" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let files = odt_files()?
         let done: u64 = 0
@@ -165,7 +165,7 @@ test "nothing in a damaged .odt stops the program" {
 }
 
 test "random bytes after the start of each format do no harm" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let starts: Vec<Vec<u8>> = [
             [], bytes_of("PK\x03\x04"), bytes_of("{\\rtf1 "), [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], [0xec, 0xa5, 0xc1, 0], [0x31, 0xbe, 0, 0], [0xdb, 0xa5, 0x2d, 0],

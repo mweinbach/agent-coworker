@@ -7,7 +7,11 @@
 /// ```
 ///
 /// Keep [[TextFonts]] for as long as possible: it knows the fonts that it has read. [[measure]] is the fast way to only know how
-/// wide a text is. [[page_to_picture]], [[page_to_png]] and [[pages_to_pdf]] draw finished pages.
+/// wide a text is. [[page_to_picture]], [[page_to_png]] and [[pages_to_pdf]] draw finished pages. [[PdfPages]] writes a PDF page by
+/// page, so that whoever does that can stop in between, doesn't have to keep all pages, and can compress on several threads.
+///
+/// Reading a font changes [[TextFonts]], so only one thread can have it. With [[TextFonts.each]] several threads lay out text with
+/// the same fonts: each gets a [[FontReader]], and what is missing is read when all of them are done.
 ///
 /// Different from Rust on purpose:
 /// - The bytes of lines and clusters are those of the text that was given. Rust is off by one or two after U+0085, U+2028 and U+2029.

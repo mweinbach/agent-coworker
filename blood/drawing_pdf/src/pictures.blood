@@ -56,18 +56,16 @@ fn spare_pixels(p: drawing.Picture, width: f64, height: f64) -> u64 {
     if spare > 1.0 { std.f64.min(spare, MOST_REDUCED).to_u64() } else { 1 }
 }
 
-fn Writer.write_pictures(mut w: Writer, pictures: drawing.Pictures) {
-    for i in 0..w.pictures.len() {
-        let (id, factor) = (w.pictures[i].id, w.pictures[i].factor)
-        let .Some(stored) = pictures.get_view(w.pictures[i].source) else { continue }
-        let original: Option<CleanJpeg> = if stored.source == .Jpeg { clean_jpeg(stored.original, stored.picture.width, stored.picture.height) } else { .None }
-        if factor > 1 {
-            write_pixels(mut w.file, id, reduced(stored.picture, factor), original)
-        } else if original is .Some(jpeg) {
-            write_jpeg(mut w.file, id, jpeg, stored.picture.width, stored.picture.height)
-        } else {
-            write_pixels(mut w.file, id, stored.picture, .None)
-        }
+fn Writer.write_picture(mut w: Writer, at: u64, pictures: drawing.Pictures) {
+    let (id, factor) = (w.pictures[at].id, w.pictures[at].factor)
+    let .Some(stored) = pictures.get_view(w.pictures[at].source) else { return }
+    let original: Option<CleanJpeg> = if stored.source == .Jpeg { clean_jpeg(stored.original, stored.picture.width, stored.picture.height) } else { .None }
+    if factor > 1 {
+        write_pixels(mut w.file, id, reduced(stored.picture, factor), original)
+    } else if original is .Some(jpeg) {
+        write_jpeg(mut w.file, id, jpeg, stored.picture.width, stored.picture.height)
+    } else {
+        write_pixels(mut w.file, id, stored.picture, .None)
     }
 }
 

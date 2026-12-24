@@ -1,7 +1,7 @@
 namespace documents
 
 test "only files of these formats are converted" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         assert to_docx(bytes_of("plain"))?.is_none()
         assert to_docx(bytes_of("PK\x03\x04"))?.is_none()
         assert !is_convertible(bytes_of("plain")) && is_convertible(bytes_of("{\\rtf1}"))
@@ -59,7 +59,7 @@ test "numbering, fields and changes read as people see them" {
 
 // Some programs write only the one part, or leave out the namespace.
 test "the smallest documents open" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         for declared in [r#" xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#, ""] {
             let out = office_files.ArchiveWriter.new()
             out.add("word/document.xml", bytes_of("<w:document$declared><w:body><w:p><w:r><w:t>Only text</w:t></w:r></w:p></w:body></w:document>"), true)

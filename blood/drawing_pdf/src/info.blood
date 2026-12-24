@@ -1,7 +1,7 @@
 namespace drawing_pdf
 
 /// Writes what the file says about itself, and closes it.
-fn finish(move w: Writer, tree: u64, info: Info, pages: u64) -> Vec<u8> {
+fn close_file(move w: Writer, tree: u64, info: Info, pages: u64) -> Vec<u8> {
     let Writer { file: f, .. } = move w
     // Both come from what's in the file, as the same pages have to give the same bytes.
     let instance = short_hash(f.out, f.small)

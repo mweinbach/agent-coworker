@@ -1,4 +1,4 @@
-/// `drawing_pdf`: writes pages as a PDF.
+/// `drawing_pdf`: writes pages as a PDF. [[write]] does that for all of them, and [[PageWriter]] for one after the other.
 ///
 /// Different from Rust on purpose:
 /// - Each picture is in the file once, as large as its largest use needs. Rust stores one for each size.
@@ -78,26 +78,14 @@ pub impl Shadows for NoShadows {
     fn shadow(mut s: NoShadows, op: drawing.ShadowOp, scale: f64, max_side: u64) -> Option<ShadowPicture> { .None }
 }
 
-/// Writes the pages as one PDF. The same pages always give the same bytes.
+/// Writes the pages as one PDF. The same pages always give the same bytes. [[PageWriter]] does this page by page.
 pub fn write<F: Fonts, S: Shadows>(
     pages: [drawing.LaidOutPage], pictures: drawing.Pictures, fonts: F, mut shadows: S, info: Info
 ) -> Vec<u8> fails { Error } {
-    if pages.is_empty() { fail Error { message: "There are no pages to write." } }
-    let w = Writer {}
-    for i in 0..pages.len {
-        if pages[i].page.name is .Some(name) && !w.names.contains(name) { w.names.insert(name.clone(), i) }
-    }
-    for i in 0..pages.len { w.page_ids.push(w.file.new_id()) }
-    let tree = w.file.new_id()
-    for i in 0..pages.len { write_page(mut w, pages[i].page, i, tree, pages, pictures, fonts, mut shadows) }
-    w.write_pictures(pictures)
-    write_fonts(mut w, fonts)
-    let body = std.bytes.Bytes.new()
-    body.push_str("<</Type/Pages/Count ")
-    body.push_u64(pages.len)
-    body.push_str("/Kids[")
-    for id in w.page_ids { push_ref(mut body, id); body.push_byte(' ') }
-    body.push_str("]>>")
-    w.file.object(tree, body)
-    finish(move w, tree, info, pages.len)
+    let w = PageWriter.new(pages.len)
+    // Nobody compresses on other threads here, so nothing has to wait for that.
+    w.writer.file.most_waiting = 0
+    w.name_pages(pages)
+    for p in pages { w.add(p.page, pictures, fonts, mut shadows) }
+    PageWriter.finish(move w, pictures, fonts, info)?
 }

@@ -4,11 +4,14 @@ namespace documents
 
 /// How much is laid out between two looks at whether somebody cancelled it, see [[doc_layout.Pages.go_on]].
 priv const STEP: u64 = 50000
+/// How many pages are drawn and written between two such looks.
+priv const PAGES_TOGETHER: u64 = 64
 
 /// A document with its pages.
 ///
 /// [[Layout.go_on]] lays out some of it at a time. The functions that get a [[office_files.Progress]] do that on their own, only
-/// as far as they have to, and fail with [[office_files.STOPPED]] soon after another task stopped it.
+/// as far as they have to, and fail with [[office_files.STOPPED]] soon after another task stopped it. Those that need all pages work on
+/// several threads, and give the same for any number of them.
 pub struct Layout {
     pub docx: doc_files.Docx
     pub content: doc_files.Content
@@ -32,8 +35,9 @@ pub fn Layout.go_on(mut l: Layout, mut fonts: drawing_text.TextFonts, work: u64)
 }
 
 /// Lays out all that is left.
-pub fn Layout.finish(mut l: Layout, mut fonts: drawing_text.TextFonts, progress: office_files.Progress) needs { drawing_fonts.FontFiles } fails { Error } {
+pub fn Layout.finish(mut l: Layout, mut fonts: drawing_text.TextFonts, progress: office_files.Progress) needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     look(progress)?
+    while !l.pages.look_ahead(mut fonts, l.docx, l.content) { look(progress)? }
     while !l.go_on(mut fonts, STEP) { look(progress)? }
 }
 
@@ -41,7 +45,7 @@ pub fn Layout.finish(mut l: Layout, mut fonts: drawing_text.TextFonts, progress:
 fn look(progress: office_files.Progress) fails { Error } { if progress.is_stopped() { fail error(office_files.STOPPED) } }
 
 /// What the document holds: headings with their ids and pages, sections, headers, and counts.
-pub fn Layout.outline(mut l: Layout, mut fonts: drawing_text.TextFonts, progress: office_files.Progress) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+pub fn Layout.outline(mut l: Layout, mut fonts: drawing_text.TextFonts, progress: office_files.Progress) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     l.finish(mut fonts, progress)?
     write_outline(l.docx, l.content.blocks, l.pages.len(), l.pages.starts(l.content))
 }
@@ -55,7 +59,7 @@ pub fn Layout.blocks(l: Layout, part: Part, options: ReadOptions) -> str fails {
 /// how many there are.
 pub fn Layout.blocks_on_pages(
     mut l: Layout, mut fonts: drawing_text.TextFonts, first: u64, last: u64, options: ReadOptions, progress: office_files.Progress,
-) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     if first > 0 && first <= last {
         let starts = l.reach(mut fonts, last, progress)?
         if first <= l.pages.done() { return read_blocks(l.docx, l.content.blocks, on_pages(l.content.blocks, starts, first, last), options) }
@@ -121,12 +125,24 @@ priv fn on_pages(blocks: [doc_files.Block], starts: std.BTreeMap<str, u64>, firs
 /// Draws some pages, counted from 0. All pages are laid out for that, as some may say how many there are.
 pub fn Layout.paint(
     mut l: Layout, mut fonts: drawing_text.TextFonts, selection: drawing.PageSelection, progress: office_files.Progress,
-) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { Error } {
+) -> drawing.LaidOut needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     l.finish(mut fonts, progress)?
-    let placed = l.pages.paint(mut fonts, l.docx, l.content, selection)
-    let out = placed.into_laid_out()
-    for note in l.notes { out.notes.push(note.clone()) }
-    out
+    let total = l.pages.len()
+    let first = std.num.min(selection.first, total)
+    let chosen = [i for i in first..first + std.num.min(selection.count, total - first)]
+    let painting = doc_layout.Painting.new()
+    let pages: Vec<drawing.LaidOutPage> = Vec.with_capacity(chosen.len())
+    let at: u64 = 0
+    while at < chosen.len() {
+        look(progress)?
+        let end = std.num.min(at + PAGES_TOGETHER, chosen.len())
+        let painted = painting.paint(mut l.pages, mut fonts, l.docx, l.content, chosen[at..end])
+        for placed in move painted { pages.push(doc_layout.PlacedPage.into_page(move placed)) }
+        at = end
+    }
+    let notes = l.pages.notes()
+    for note in l.notes { notes.push(note.clone()) }
+    drawing.LaidOut { pages, total, pictures: doc_layout.Painting.into_pictures(move painting), notes }
 }
 
 /// A page as a picture.
@@ -141,7 +157,7 @@ pub struct DrawnPage {
 /// Draws one page as a PNG file. None when there is no such page.
 pub fn Layout.page_png(
     mut l: Layout, mut fonts: drawing_text.TextFonts, index: u64, scale: f64, progress: office_files.Progress,
-) -> Option<DrawnPage> needs { drawing_fonts.FontFiles } fails { Error } {
+) -> Option<DrawnPage> needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     l.finish(mut fonts, progress)?
     if index >= l.pages.len() { return .None }
     let placed = l.pages.paint(mut fonts, l.docx, l.content, drawing.PageSelection.one(index)).into_laid_out()
@@ -154,32 +170,31 @@ pub fn Layout.page_png(
 /// Writes pages as a PDF, in the order of `chosen`, whose pages count from 0.
 pub fn Layout.to_pdf(
     mut l: Layout, mut fonts: drawing_text.TextFonts, chosen: [u64], info: drawing_pdf.Info, progress: office_files.Progress,
-) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+) -> Vec<u8> needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     l.finish(mut fonts, progress)?
-    let (first, end): (u64, u64) = (std.u64.MAX, 0)
-    let is_in_order = true
-    for i in 0..chosen.len() {
-        if chosen[i] >= l.pages.len() { fail Error { message: "There is no page ${chosen[i] + 1}: the document has ${plural(l.pages.len(), "page")}." } }
-        first = std.num.min(first, chosen[i])
-        end = std.num.max(end, chosen[i] + 1)
-        if chosen[i] != chosen[0] + i { is_in_order = false }
-    }
+    for i in chosen { if i >= l.pages.len() { fail Error { message: "There is no page ${i + 1}: the document has ${plural(l.pages.len(), "page")}." } } }
     if chosen.is_empty() { fail error("No page is chosen.") }
-    let placed = l.pages.paint(mut fonts, l.docx, l.content, drawing.PageSelection { first, count: end - first }).into_laid_out()
-    look(progress)?
-    let pages = std.mem.take(mut placed.pages)
-    if !is_in_order {
-        let sorted: Vec<drawing.LaidOutPage> = []
-        for at in chosen { sorted.push(pages[at - first].clone()) }
-        pages = sorted
+    let painting = doc_layout.Painting.new()
+    let pdf = drawing_text.PdfPages.new(chosen.len())
+    let at: u64 = 0
+    while at < chosen.len() {
+        let end = std.num.min(at + PAGES_TOGETHER, chosen.len())
+        for placed in painting.paint(mut l.pages, mut fonts, l.docx, l.content, chosen[at..end]) { pdf.add(mut fonts, placed.page, painting.pictures()) }
+        look(progress)?
+        pdf.compress()
+        look(progress)?
+        at = end
     }
-    drawing_text.pages_to_pdf(mut fonts, pages, placed.pictures, info) catch { drawing_pdf.Error { message } => fail Error { message } }
+    while pdf.write_rest(fonts, painting.pictures()) { look(progress)? }
+    drawing_text.PdfPages.finish(move pdf, fonts, painting.pictures(), info) catch { drawing_pdf.Error { message } => fail Error { message } }
 }
 
 /// Lays out a file of any format and draws the pages that were asked for.
 pub fn lay_out(
     mut fonts: drawing_text.TextFonts, bytes: [u8], selection: drawing.PageSelection, options: doc_layout.Options, progress: office_files.Progress,
-) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { Error } {
-    let l = Layout.new(mut fonts, open(bytes)?, options)
+) -> drawing.LaidOut needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    let opened = open(bytes)?
+    look(progress)?
+    let l = Layout.new(mut fonts, move opened, options)
     l.paint(mut fonts, selection, progress)?
 }

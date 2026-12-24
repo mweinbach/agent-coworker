@@ -42,7 +42,42 @@ struct UsedFont {
     picture_fonts: Vec<u64> = []
     /// Which glyphs are pictures, as far as known.
     known: std.BTreeMap<u32, bool> = std.BTreeMap.new<u32, bool>()
+    /// The code that each glyph had last, by the glyph. In most texts a glyph always stands for the same letter.
+    recent: Vec<RecentCode> = []
 }
+
+/// The last code of a glyph that isn't a picture, and the text that it stood for as [[packed]] has it.
+@derive(Copy)
+struct RecentCode { text: u64 = NOT_PACKED, code: u64 = 0 }
+
+const NOT_PACKED: u64 = 0xffff_ffff_ffff_ffff
+
+/// A short text as one number.
+fn packed(text: [u8]) -> u64 {
+    if text.len > 7 { return NOT_PACKED }
+    let all: u64 = text.len
+    for c in text { all = (all << 8) | c.to_u64() }
+    all
+}
+
+fn UsedFont.recent_code(f: UsedFont, glyph: u32, text: u64) -> Option<u64> {
+    let at = glyph.to_u64()
+    if text == NOT_PACKED || at >= f.recent.len() || f.recent[at].text != text { .None } else { .Some(f.recent[at].code) }
+}
+
+fn UsedFont.keep_recent(mut f: UsedFont, glyph: u32, text: u64, code: u64) {
+    let at = glyph.to_u64()
+    if text == NOT_PACKED || at > 0xffff { return }
+    if at >= f.recent.len() {
+        let missing = at + 1 - f.recent.len()
+        f.recent.reserve(missing)
+        for _ in 0..missing { f.recent.push(RecentCode {}) }
+    }
+    f.recent[at] = RecentCode { text, code }
+}
+
+/// What the writing of runs works with. It's kept, so that the next run needs no memory.
+struct RunWork { placed: Vec<Placed> = [], clusters: Vec<ClusterText> = [], ends: Vec<u64> = [] }
 
 /// The place of a glyph with this text, and whether the font has the text for it. Nothing if the font is full.
 fn Codes.place(mut c: Codes, glyph: u32, text: str, width: i64) -> Option<(u64, bool)> {
@@ -88,31 +123,39 @@ fn write_run<F: Fonts>(mut w: Writer, mut c: Canvas, run: drawing.GlyphRun, t: d
     if run.text.is_empty() { draw_shapes(mut w, mut c, run, run.glyphs, info, t, fonts); return }
     let at = w.use_font(run.face, info)
     let scale = mean_scale(t)
-    let ends = text_ends(run)
-    let placed: Vec<Placed> = []
+    let work = std.mem.replace(mut w.work, RunWork {})
+    work.placed.clear()
+    work.clusters.clear()
+    find_ends(run, mut work.ends)
     let shapes: Vec<drawing.Glyph> = []
-    let clusters: Vec<ClusterText> = []
     let last = std.u64.MAX
     for i in 0..run.glyphs.len() {
         let glyph = run.glyphs[i]
         if !drawing.is_finite(glyph.x + glyph.y) { continue }
-        let first = clusters.is_empty() || glyph.text != last
+        let first = work.clusters.is_empty() || glyph.text != last
         last = glyph.text
-        if first { clusters.push(ClusterText { text: clean_text(run.text, glyph.text, ends[i]) }) }
-        let cluster = clusters.len() - 1
-        clusters[cluster].glyphs += 1
-        let meaning = if first && clusters[cluster].text.len() <= LONGEST_MEANING { clusters[cluster].text.clone() } else { "" }
-        let picture = is_picture_glyph(mut w.fonts[at], glyph.id, fonts)
-        let place: Option<(u64, bool)> = if picture {
-            let width = thousandths_of_em(fonts.advance(run.face, glyph.id), info.units_per_em)
-            w.fonts[at].pictures.place(glyph.id, meaning, width)
-        } else if w.fonts[at].codes.places.get_cloned((glyph.id, meaning.clone())) is .Some(known) {
-            .Some((known, true))
-        } else {
-            w.fonts[at].codes.place(glyph.id, meaning, thousandths_of_em(fonts.advance(run.face, glyph.id), info.units_per_em))
+        if first { work.clusters.push(cluster_text(run.text, glyph.text, work.ends[i])) }
+        let cluster = work.clusters.len() - 1
+        work.clusters[cluster].glyphs += 1
+        let text: view str = if first { work.clusters[cluster].shown(run.text) } else { "" }
+        let is_short = text.len() <= LONGEST_MEANING
+        let meaning: view str = if is_short { text } else { "" }
+        let short = packed(meaning)
+        if w.fonts[at].recent_code(glyph.id, short) is .Some(code) {
+            // Not a picture, and the font has an object already.
+            work.placed.push(Placed {
+                font: w.fonts[at].id, size: run.size * scale, code, bytes: 2, width: w.fonts[at].codes.list[code].width, x: glyph.x, y: glyph.y,
+                picture: false, cluster,
+            })
+            if !is_short { work.clusters[cluster].spelled = true }
+            continue
         }
+        let own: str = "$meaning"
+        let picture = is_picture_glyph(mut w.fonts[at], glyph.id, fonts)
+        let width = thousandths_of_em(fonts.advance(run.face, glyph.id), info.units_per_em)
+        let place = if picture { w.fonts[at].pictures.place(glyph.id, own, width) } else { w.fonts[at].codes.place(glyph.id, own, width) }
         let .Some(place) = place else { shapes.push(glyph); continue }
-        if !place.1 || meaning.len() < clusters[cluster].text.len() && first { clusters[cluster].spelled = true }
+        if !place.1 || !is_short { work.clusters[cluster].spelled = true }
         let (font, code, bytes, width): (u64, u64, u64, i64) = if picture {
             let largest = std.f64.max(w.fonts[at].pictures.list[place.0].largest, run.size * scale)
             w.fonts[at].pictures.list[place.0].largest = largest
@@ -120,15 +163,33 @@ fn write_run<F: Fonts>(mut w: Writer, mut c: Canvas, run: drawing.GlyphRun, t: d
             (w.fonts[at].picture_fonts[place.0 / 256], place.0 % 256, 1, w.fonts[at].pictures.list[place.0].width)
         } else {
             if w.fonts[at].id == 0 { w.fonts[at].id = w.file.new_id() }
+            if place.1 { w.fonts[at].keep_recent(glyph.id, short, place.0) }
             (w.fonts[at].id, place.0, 2, w.fonts[at].codes.list[place.0].width)
         }
-        placed.push(Placed { font, size: run.size * scale, code, bytes, width, x: glyph.x, y: glyph.y, picture, cluster })
+        work.placed.push(Placed { font, size: run.size * scale, code, bytes, width, x: glyph.x, y: glyph.y, picture, cluster })
     }
-    if !placed.is_empty() { c.write_text(mut w.file, run, info, t, placed, clusters) }
+    if !work.placed.is_empty() { c.write_text(mut w.file, run, info, t, work.placed, work.clusters) }
+    if work.placed.cap() <= KEPT_GLYPHS && work.clusters.cap() <= KEPT_GLYPHS && work.ends.cap() <= KEPT_GLYPHS { w.work = move work }
     if !shapes.is_empty() { draw_shapes(mut w, mut c, run, shapes, info, t, fonts) }
 }
 
-struct ClusterText { text: str, glyphs: u64 = 0, spelled: bool = false }
+/// Room for this many glyphs is kept from one run to the next.
+const KEPT_GLYPHS: u64 = 16384
+
+/// What to copy for the glyphs of a letter: a part of the text of the run, or `other` if some characters are left out.
+struct ClusterText { from: u64, to: u64, other: Option<str> = .None, glyphs: u64 = 0, spelled: bool = false }
+
+fn cluster_text(text: str, from: u64, to: u64) -> ClusterText {
+    if from >= to || to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) { return ClusterText { from: 0, to: 0 } }
+    let bytes: [u8] = text
+    // All characters that are left out start with one of these.
+    for i in from..to {
+        if bytes[i] == 0 || bytes[i] == 0xef { return ClusterText { from, to, other: .Some(clean_text(text[from..to])) } }
+    }
+    ClusterText { from, to }
+}
+
+fn ClusterText.shown(c: ClusterText, text: str) -> view str from { c, text } { if c.other is .Some(other) { other } else { text[c.from..c.to] } }
 
 fn is_picture_glyph<F: Fonts>(mut font: UsedFont, glyph: u32, fonts: F) -> bool {
     if font.known.get_cloned(glyph) is .Some(known) { return known }
@@ -138,23 +199,39 @@ fn is_picture_glyph<F: Fonts>(mut font: UsedFont, glyph: u32, fonts: F) -> bool 
 }
 
 /// Where the text of each glyph ends. It goes on to where that of the next letter starts.
-fn text_ends(run: drawing.GlyphRun) -> Vec<u64> {
+fn find_ends(run: drawing.GlyphRun, mut ends: Vec<u64>) {
+    let glyphs: [drawing.Glyph] = run.glyphs
+    let (is_up, is_down) = (true, true)
+    for i in 1..glyphs.len {
+        if glyphs[i].text < glyphs[i - 1].text { is_up = false }
+        if glyphs[i].text > glyphs[i - 1].text { is_down = false }
+    }
+    ends.clear()
+    for _ in 0..glyphs.len { ends.push(run.text.len()) }
+    if is_up {
+        for k in 1..glyphs.len {
+            let i = glyphs.len - 1 - k
+            ends[i] = if glyphs[i].text == glyphs[i + 1].text { ends[i + 1] } else { glyphs[i + 1].text }
+        }
+        return
+    }
+    if is_down {
+        for i in 1..glyphs.len { ends[i] = if glyphs[i].text == glyphs[i - 1].text { ends[i - 1] } else { glyphs[i - 1].text } }
+        return
+    }
     let starts = [g.text for g in run.glyphs]
     starts.sort_unstable()
     starts.dedup()
-    let out: Vec<u64> = Vec.with_capacity(run.glyphs.len())
-    for g in run.glyphs {
-        let at = starts.binary_search(g.text) catch { std.NotFound { .. } => starts.len() }
-        out.push(starts.get_cloned(at + 1) ?? run.text.len())
+    for i in 0..glyphs.len {
+        let at = starts.binary_search(glyphs[i].text) catch { std.NotFound { .. } => starts.len() }
+        ends[i] = starts.get_cloned(at + 1) ?? run.text.len()
     }
-    out
 }
 
-/// The text in a range, without characters that say nothing. Empty if there's no such range.
-fn clean_text(text: str, from: u64, to: u64) -> str {
-    if from >= to || to > text.len() || !text.is_char_boundary(from) || !text.is_char_boundary(to) { return "" }
+/// A text without characters that say nothing.
+fn clean_text(text: str) -> str {
     let out = std.bytes.Bytes.new()
-    for c in text[from..to].chars() {
+    for c in text.chars() {
         if c != 0 && c != 0xfeff && c != 0xfffe && c != 0xffff { out.push_scalar(c) }
     }
     out.into_str_lossy()
@@ -162,7 +239,7 @@ fn clean_text(text: str, from: u64, to: u64) -> str {
 
 /// Writes glyphs as text. One `TJ` has all that share a font and a line.
 fn Canvas.write_text(
-    mut c: Canvas, mut f: File, run: drawing.GlyphRun, info: Face, t: drawing.Transform, placed: Vec<Placed>, clusters: Vec<ClusterText>
+    mut c: Canvas, mut f: File, run: drawing.GlyphRun, info: Face, t: drawing.Transform, placed: [Placed], clusters: [ClusterText]
 ) {
     let scale = mean_scale(t)
     if !(scale > 0.0) || !drawing.is_finite(scale) { return }
@@ -220,7 +297,7 @@ fn Canvas.write_text(
                 if open.is_some() { c.out.push_str("EMC\n"); open = .None }
                 if starts {
                     c.out.push_str("/Span<</ActualText")
-                    push_actual_text(mut c.out, clusters[one.cluster].text)
+                    push_actual_text(mut c.out, clusters[one.cluster].shown(run.text))
                     c.out.push_str(">>BDC\n")
                     open = .Some(one.cluster)
                 }
@@ -233,7 +310,7 @@ fn Canvas.write_text(
                 pen += gap
             }
             if !in_text { c.out.push_byte('<'); in_text = true }
-            c.out.push_hex(one.code, one.bytes * 2, .Upper)
+            push_code(mut c.out, one.code, one.bytes)
             pen += one.width.to_f64()
             i += 1
         }
@@ -252,6 +329,15 @@ fn Canvas.write_text(
     }
     let room = run.size * 2.0
     c.cover(Bounds { left: run.x + left - room, low: run.y + top - room, right: run.x + right + room, high: run.y + low + room }, t)
+}
+
+const DIGITS: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
+
+/// Writes the number of a glyph, which has one or two bytes.
+fn push_code(mut out: std.bytes.Bytes, code: u64, bytes: u64) {
+    let low: [u8; 2] = [DIGITS[(code >> 4) & 15], DIGITS[code & 15]]
+    if bytes == 1 { out.push_bytes(low); return }
+    out.push_bytes([DIGITS[(code >> 12) & 15], DIGITS[(code >> 8) & 15], low[0], low[1]])
 }
 
 fn push_actual_text(mut out: std.bytes.Bytes, text: str) {

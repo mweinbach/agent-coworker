@@ -61,7 +61,7 @@ priv fn page_span(raw: str) -> (u64, u64) fails { Error } {
 /// Reads a file of any format as models do before they edit it. `name` is its name, which says whether it can be written.
 pub fn read_file(
     mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, request: ReadRequest, progress: office_files.Progress,
-) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let block = given(request.block)
     let pages: Option<(u64, u64)> = .None
     if given(request.pages) is .Some(raw) { pages = .Some(page_span(raw)?) }
@@ -187,7 +187,7 @@ priv fn push_report(mut out: str, edited: doc_edit.Edited) {
 /// Makes a new file. The report is its outline.
 pub fn create_file(
     mut fonts: drawing_text.TextFonts, spec: doc_edit.NewDocument, move options: doc_edit.EditOptions, progress: office_files.Progress,
-) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
+) -> SavedFile needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let doc_edit.Edited { bytes, notes, docx, .. } = create(mut fonts, spec, options, progress)?
     let l = Layout.new(mut fonts, Opened { docx, notes: [] }, doc_layout.Options {})
     let report = l.outline(mut fonts, progress)?
@@ -217,8 +217,10 @@ pub struct DrawnPages {
 /// Draws some pages of a file of any format, at most [[MAX_DRAWN_PAGES]].
 pub fn draw_pages(
     mut fonts: drawing_text.TextFonts, bytes: [u8], request: DrawRequest, progress: office_files.Progress,
-) -> DrawnPages needs { drawing_fonts.FontFiles } fails { Error } {
-    let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options { show_changes: request.show_changes })
+) -> DrawnPages needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    let opened = open(bytes)?
+    look(progress)?
+    let l = Layout.new(mut fonts, move opened, doc_layout.Options { show_changes: request.show_changes })
     l.finish(mut fonts, progress)?
     let total = l.pages.len()
     let chosen: Vec<u64> = []
@@ -251,8 +253,10 @@ pub struct PdfFile {
 /// [[parse_pages]].
 pub fn to_pdf(
     mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, pages: str, progress: office_files.Progress,
-) -> PdfFile needs { drawing_fonts.FontFiles } fails { Error } {
-    let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options {})
+) -> PdfFile needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    let opened = open(bytes)?
+    look(progress)?
+    let l = Layout.new(mut fonts, move opened, doc_layout.Options {})
     l.finish(mut fonts, progress)?
     let chosen = find_pages(pages, l.pages.len()) catch { PagesError { message, is_outside } => {
         let e = PagesError { message, is_outside }

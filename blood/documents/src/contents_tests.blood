@@ -1,7 +1,7 @@
 namespace documents
 
 /// The first entry of a table of contents that says another page than the one that its heading is on, or nothing. With fewer than `least` headings, that is the difference.
-fn wrong_entry(bytes: [u8], least: u64) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+fn wrong_entry(bytes: [u8], least: u64) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let docx = open(bytes)?.docx
     let starts = starts_of(bytes.to_vec())?
     let fonts = new_fonts()
@@ -28,7 +28,7 @@ fn wrong_entry(bytes: [u8], least: u64) -> str needs { drawing_fonts.FontFiles }
 }
 
 test "a new document has the right pages in its table of contents" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let spec = doc_edit.NewDocument { title: .Some("Plan"), cover: true, table_of_contents: true, markdown: .Some(chapters(30)) }
         let made = create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?
@@ -38,7 +38,7 @@ test "a new document has the right pages in its table of contents" {
 }
 
 test "a changed document has the right pages in its table of contents" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(chapters(12)) }
         let made = create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?
@@ -53,7 +53,7 @@ test "a changed document has the right pages in its table of contents" {
 
 // Two headings whose entries get longer than a line when their numbers have more digits, which moves all that follows.
 test "the pages are right when their numbers make the table longer" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         for width in 50..76 {
             let text = ""
@@ -65,7 +65,7 @@ test "the pages are right when their numbers make the table longer" {
 }
 
 test "the pages in a table of contents are written as on the pages" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(chapters(5)) }
         let made = create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?
@@ -80,7 +80,7 @@ test "the pages in a table of contents are written as on the pages" {
 }
 
 test "an editor gets the pages when it is done" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(chapters(4)) }
         let docx = open(create_file(mut fonts, spec, doc_edit.EditOptions {}, quiet())?.bytes)?.docx.clone()

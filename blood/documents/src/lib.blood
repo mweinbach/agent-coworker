@@ -14,8 +14,11 @@
 /// - [[apply]], [[create]] and [[finish_edits]] are those of `doc_edit` with the right pages in tables of contents.
 ///
 /// The formats are told apart by what is in a file, and its name only says what can be written. Everything that lays out needs
-/// [[drawing_fonts.FontFiles]], and ends early when the [[office_files.Progress]] is stopped. Drawing and writing a PDF only look
-/// at that between their stages.
+/// [[drawing_fonts.FontFiles]], and ends early when the [[office_files.Progress]] is stopped: some 20 ms later while it lays out,
+/// draws or writes a PDF. Opening a file and reading its blocks can't be stopped, which takes 0.1 s each for the largest ones.
+///
+/// What needs all pages works on the threads of `std.tasks.Tasks`, and gives the same for any number of them. Provide
+/// `std.tasks.PoolTasks` for that. Changes and [[page_numbers]] don't need it.
 ///
 /// Different from Rust on purpose:
 /// - An email address that is a link comes back in Markdown as `<name@example.com>`, so that Markdown stays the same when it

@@ -34,14 +34,14 @@ fn with_part(file: Vec<u8>, name: str, part: Vec<u8>) -> Vec<u8> fails { office_
     out.finish(bytes_of(""))?
 }
 
-fn starts_of(bytes: Vec<u8>) -> std.BTreeMap<str, u64> needs { drawing_fonts.FontFiles } fails { Error } {
+fn starts_of(bytes: Vec<u8>) -> std.BTreeMap<str, u64> needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let fonts = new_fonts()
     let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options {})
     l.finish(mut fonts, quiet())?
     l.pages.starts(l.content)
 }
 
-fn page_count(bytes: [u8]) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+fn page_count(bytes: [u8]) -> u64 needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let fonts = new_fonts()
     let l = Layout.new(mut fonts, open(bytes)?, doc_layout.Options {})
     l.finish(mut fonts, quiet())?

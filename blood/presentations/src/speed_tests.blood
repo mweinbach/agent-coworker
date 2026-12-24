@@ -82,7 +82,7 @@ fn long_older() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
 @derive(Copy, Eq)
 enum Work { Create, Text, Outline, OneSlide, Issues, Draw, Edit, Pdf }
 
-fn work_on(mut fonts: drawing_text.TextFonts, bytes: [u8], work: Work, change: std.json.Value) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+fn work_on(mut fonts: drawing_text.TextFonts, bytes: [u8], work: Work, change: std.json.Value) -> u64 needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let nobody = quiet()
     match work {
         .Create => long_deck()?.len()
@@ -99,7 +99,7 @@ fn work_on(mut fonts: drawing_text.TextFonts, bytes: [u8], work: Work, change: s
 const WORKS: [(str, Work); 8] = [("create", .Create), ("text", .Text), ("outline", .Outline), ("one slide", .OneSlide), ("issues", .Issues), ("draw slide 100", .Draw), ("edit", .Edit), ("pdf", .Pdf)]
 
 test "how quick whole files are" {
-    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let older = open(long_older()?, TODAY)?
         assert older.deck.slides()?.len() == 200 && older.notes.is_empty()
         let .Some(only) = std.sys.Env.var("COWORK_SPEED") else { return }

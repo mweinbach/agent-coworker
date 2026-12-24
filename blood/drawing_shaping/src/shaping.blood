@@ -97,6 +97,14 @@ pub struct Shaped {
 
 priv const MAX_PLANS: u64 = 64
 
+/// What the way to shape a text depends on, besides its font and the [[ShapeOptions]].
+@derive(Copy, Eq)
+pub struct TextKind { priv script: u32, priv rtl: bool }
+
+pub fn kind_of(chars: [TextChar], rtl: bool, options: ShapeOptions) -> TextKind {
+    TextKind { script: if options.script != 0 { options.script } else { text_script(chars) }, rtl }
+}
+
 pub fn read_face(move t: Tables) -> Face {
     let wrong_gdef = false
     for row in WRONG_GDEF {
@@ -146,13 +154,35 @@ pub fn shape_text<G: Glyphs>(mut face: Face, g: G, text: str, rtl: bool, options
 /// Shapes a text that has one direction and one script.
 pub fn shape<G: Glyphs>(mut face: Face, g: G, chars: [TextChar], rtl: bool, options: ShapeOptions) -> Shaped {
     if chars.len() == 0 { return Shaped { glyphs: [], ok: true } }
-    let script = if options.script != 0 { options.script } else { text_script(chars) }
-    let index = plan_for(mut face, g, script, rtl, options)
+    let kind = kind_of(chars, rtl, options)
+    if place_of_plan(face, kind, options).is_none() { face.forget_most() }
+    face.prepare(g, kind, options)
+    shape_with(face, face.plans[place_of_plan(face, kind, options) ?? 0], g, chars, kind)
+}
+
+/// The same as [[shape]] with a face that several threads can use. None when it isn't prepared for this kind of text.
+pub fn shape_prepared<G: Glyphs>(face: Face, g: G, chars: [TextChar], rtl: bool, options: ShapeOptions) -> Option<Shaped> {
+    if chars.len() == 0 { return .Some(Shaped { glyphs: [], ok: true }) }
+    let kind = kind_of(chars, rtl, options)
+    .Some(shape_with(face, face.plans[place_of_plan(face, kind, options)?], g, chars, kind))
+}
+
+/// Gets ready for [[shape_prepared]]. This never forgets another kind of text, which [[Face.forget_most]] does.
+pub fn Face.prepare<G: Glyphs>(mut face: Face, g: G, kind: TextKind, options: ShapeOptions) {
+    if place_of_plan(face, kind, options).is_some() { return }
+    let plan = make_plan(face, g, kind.script, kind.rtl, options.language, options.features)
+    face.plans.push(plan)
+}
+
+/// Forgets how texts are shaped when that is known for a lot of kinds, as files decide how many there are.
+pub fn Face.forget_most(mut face: Face) { if face.plans.len() >= MAX_PLANS { face.plans.clear() } }
+
+priv fn shape_with<G: Glyphs>(face: Face, plan: Plan, g: G, chars: [TextChar], kind: TextKind) -> Shaped {
     let b = new_buffer(chars.len())
-    b.rtl = rtl
-    b.script = script
+    b.rtl = kind.rtl
+    b.script = kind.script
     for char in chars { push_char_info(mut b, char.c, char.at) }
-    run_plan(face, face.plans[index], g, mut b)
+    run_plan(face, plan, g, mut b)
     let glyphs: Vec<ShapedGlyph> = Vec.with_capacity(b.len)
     for i in 0..b.len {
         let (info, pos) = (b.info[i], b.pos[i])
@@ -168,14 +198,9 @@ pub fn shape<G: Glyphs>(mut face: Face, g: G, chars: [TextChar], rtl: bool, opti
     Shaped { glyphs, ok: b.ok }
 }
 
-priv fn plan_for<G: Glyphs>(mut face: Face, g: G, script: u32, rtl: bool, options: ShapeOptions) -> u64 {
-    for i in 0..face.plans.len() {
-        if is_plan_for(face.plans[i], script, rtl, options) { return i }
-    }
-    let plan = make_plan(face, g, script, rtl, options.language, options.features)
-    if face.plans.len() >= MAX_PLANS { face.plans.clear() }
-    face.plans.push(plan)
-    face.plans.len() - 1
+priv fn place_of_plan(face: Face, kind: TextKind, options: ShapeOptions) -> Option<u64> {
+    for i in 0..face.plans.len() { if is_plan_for(face.plans[i], kind.script, kind.rtl, options) { return .Some(i) } }
+    .None
 }
 
 priv fn is_plan_for(p: Plan, script: u32, rtl: bool, options: ShapeOptions) -> bool {

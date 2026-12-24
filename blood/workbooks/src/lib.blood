@@ -13,7 +13,8 @@
 /// [[text_file]] when the output is a text file. Only [[Draft.is_text]] has a way of its own: it changes the text itself.
 ///
 /// The time, the first of the random numbers, and what can stop the work are parameters, see [[Clock]] and
-/// `office_files.Progress`. Only functions that measure or draw text need the service `drawing_fonts.FontFiles`.
+/// `office_files.Progress`. Only functions that measure or draw text need the service `drawing_fonts.FontFiles`, and only
+/// [[OpenBook.to_pdf]] needs `std.tasks.Tasks`.
 ///
 /// Different from Rust on purpose:
 /// - A Word document, slides, a PDF and other files that are no workbook get a sentence that says what they are. [[kind]] fails

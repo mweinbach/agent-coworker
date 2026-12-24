@@ -16,11 +16,15 @@ const LONGEST_ADDRESS: u64 = 2048
 /// Acrobat's limit for the side of a page.
 const LARGEST_PAGE: f64 = 14400.0
 
+/// A page that links can go to, counted from zero, and its height.
+@derive(Copy)
+struct NamedPage { at: u64, height: f64 }
+
 struct Writer {
     file: File = File.new()
     page_ids: Vec<u64> = []
-    /// Pages by name, counted from zero.
-    names: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    /// The places of pages by their names.
+    names: std.BTreeMap<str, NamedPage> = std.BTreeMap.new<str, NamedPage>()
     pictures: Vec<UsedPicture> = []
     /// Places in `pictures`, by the number of a picture and by what's in it.
     picture_places: std.BTreeMap<u64, u64> = std.BTreeMap.new<u64, u64>()
@@ -31,12 +35,13 @@ struct Writer {
     font_places: std.BTreeMap<(u64, u64, u64), u64> = std.BTreeMap.new<(u64, u64, u64), u64>()
     /// The links of the page that's being written.
     links: Vec<(Bounds, str)> = []
+    work: RunWork = RunWork {}
 }
 
 fn page_side(v: f64) -> f64 { if drawing.is_finite(v) { std.f64.clamp(v, 1.0, LARGEST_PAGE) } else { 1.0 } }
 
 fn write_page<F: Fonts, S: Shadows>(
-    mut w: Writer, page: drawing.Page, at: u64, tree: u64, pages: [drawing.LaidOutPage], pictures: drawing.Pictures, fonts: F, mut shadows: S
+    mut w: Writer, page: drawing.Page, at: u64, tree: u64, pictures: drawing.Pictures, fonts: F, mut shadows: S
 ) {
     let (width, height) = (page_side(page.width), page_side(page.height))
     // From here on y goes up.
@@ -63,23 +68,23 @@ fn write_page<F: Fonts, S: Shadows>(
     let links = std.mem.take(mut w.links)
     if !links.is_empty() {
         body.push_str("/Annots[")
-        for link in links { push_ref(mut body, w.annotation(link.0, link.1, pages)); body.push_byte(' ') }
+        for link in links { push_ref(mut body, w.annotation(link.0, link.1)); body.push_byte(' ') }
         body.push_byte(']')
     }
     body.push_str(">>")
     w.file.object(w.page_ids[at], body)
 }
 
-fn Writer.annotation(mut w: Writer, area: Bounds, url: str, pages: [drawing.LaidOutPage]) -> u64 {
+fn Writer.annotation(mut w: Writer, area: Bounds, url: str) -> u64 {
     let body = std.bytes.Bytes.new()
     body.push_str("<</Type/Annot/Subtype/Link/F 4/Border[0 0 0]/Rect")
     push_box(mut body, area)
     if url.starts_with("#") {
-        let at = w.names.get_cloned(url[1..url.len()].clone()) ?? 0
+        let page = w.names.get_cloned(url[1..url.len()].clone()) ?? NamedPage { at: 0, height: 1.0 }
         body.push_str("/Dest[")
-        push_ref(mut body, w.page_ids[at])
+        push_ref(mut body, w.page_ids[page.at])
         body.push_str("/XYZ 0 ")
-        push_number(mut body, page_side(pages[at].page.height), 4)
+        push_number(mut body, page_side(page.height), 4)
         body.push_str(" 0]")
     } else {
         body.push_str("/A<</S/URI/URI")

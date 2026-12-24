@@ -178,7 +178,7 @@ test "some of the lines of a paragraph" {
 test "text whose font asks for too much has the plain glyphs of its characters" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
-        let face = fonts.face("Noto Sans", drawing_fonts.PLAIN)
+        let face = fonts.book.face("Noto Sans", drawing_fonts.PLAIN)
         let w = Work {}
         for (i, c) in [(0u32, 0x56u32), (1u32, 0x69u32)] { w.chars.push(drawing_shaping.TextChar { c, at: i }) }
         let place = fonts.place(face)

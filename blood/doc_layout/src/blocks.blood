@@ -62,8 +62,8 @@ fn find_place<T>(list: Vec<(u64, T)>, block: u64) -> Option<u64> {
 
 /// Lays out blocks below each other.
 fn measure_blocks(
-    mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, blocks: Vec<doc_files.Block>, width: f64, context: Context, depth: u64,
-) -> BlocksSize needs { drawing_fonts.FontFiles } {
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, blocks: Vec<doc_files.Block>, width: f64, context: Context, depth: u64,
+) -> BlocksSize {
     let out = BlocksSize { strips: Vec.with_capacity(blocks.len()) }
     for i in 0..blocks.len() {
         let edges = edges_inside(env, blocks, i)

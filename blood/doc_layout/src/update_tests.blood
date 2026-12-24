@@ -156,9 +156,9 @@ fn other_than_new(
     ""
 }
 
-/// Edits a document again and again, and compares.
+/// Edits a document again and again, and compares. Some of it is laid out ahead.
 fn random_edits(file: Vec<u8>, seed: u64, rounds: u64) -> str
-    needs { drawing_fonts.FontFiles } fails { doc_files.Error, office_files.Error } {
+    needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { doc_files.Error, office_files.Error } {
     let random = Random { state: (seed * 7919).to_u32() }
     let d = doc_files.Docx.open(file.clone())?
     let r = doc_files.Reading.new()
@@ -196,6 +196,7 @@ fn random_edits(file: Vec<u8>, seed: u64, rounds: u64) -> str
         d.name_new_paragraphs(d.main)
         r.update(mut d)
         pages.update(mut made, mut d, r.content, options)
+        for _ in 0..random.next(3) { if pages.look_ahead(mut made, d, r.content) { break } }
         if random.next(4) == 0 {
             // Another edit comes before all pages are there.
             for _ in 0..random.next(4) { let _ = pages.go_on(mut made, d, r.content, random.next(20000)) }
@@ -211,7 +212,7 @@ fn random_edits(file: Vec<u8>, seed: u64, rounds: u64) -> str
 
 test "pages after random edits are as new ones: short" {
     provide { std.sys.Host } {
-        provide { drawing_fonts.FontFiles.Nothing } {
+        provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
             let file = mixed_document("")?
             for seed in 1..=4 { assert random_edits(file, seed, 40)? == "" }
         }
@@ -220,9 +221,90 @@ test "pages after random edits are as new ones: short" {
 
 test "pages after random edits are as new ones: long" {
     provide { std.sys.Host } {
-        provide { drawing_fonts.FontFiles.Nothing } {
+        provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
             let file = mixed_document(long_middle())?
             for seed in 5..=6 { assert random_edits(file, seed, 8)? == "" }
+        }
+    }
+}
+
+/// Changes something about the rows of a table, and says what.
+fn change_rows(mut x: office_files.Xml, table: office_files.NodeId, mut random: Random, what: str) -> str fails { office_files.Error } {
+    let rows = [node for node in x.elements(table) if x.is(node, "tr")]
+    let place = if rows.is_empty() { 0 } else { random.next(rows.len()) }
+    let cells = if rows.is_empty() { rows.clone() } else { [node for node in x.elements(rows[place]) if x.is(node, "tc")] }
+    let kind = random.next(14)
+    if cells.is_empty() || kind == 0 {
+        let new = x.fragment(row_of(times(3, cell_of(para("new $what")))))?
+        if rows.is_empty() { x.append(table, new) } else { x.insert_before(rows[place], new) }
+        return "a new row at $place"
+    }
+    if kind == 1 {
+        x.detach(rows[place])
+        return "without row $place"
+    }
+    if kind == 2 {
+        let other = rows[random.next(rows.len())]
+        if other != rows[place] {
+            x.detach(rows[place])
+            x.insert_before(other, rows[place])
+        }
+        return "moved row $place"
+    }
+    let cell = cells[random.next(cells.len())]
+    if kind <= 6 {
+        let inner = ["<w:vMerge w:val=\"restart\"/>", "<w:vMerge/>", "", "<w:gridSpan w:val=\"2\"/>"][random.next(4)]
+        let size = random.next(5) * 12
+        let side = ["top", "bottom", "left"][random.next(3)]
+        let looks = "<w:tcPr>$inner<w:tcBorders><w:$side w:val=\"single\" w:sz=\"$size\"/></w:tcBorders>${if random.next(3) == 0 { "<w:shd w:val=\"clear\" w:fill=\"AABBCC\"/>" } else { "" }}</w:tcPr>"
+        if x.child(cell, "tcPr") is .Some(old) { x.detach(old) }
+        let new = x.fragment(looks)?
+        let first = x.elements(cell)
+        if first.is_empty() { x.append(cell, new) } else { x.insert_before(first[0], new) }
+        return "looks of a cell in row $place"
+    }
+    if kind == 7 {
+        let props = ["<w:tblInd w:w=\"${random.next(900)}\" w:type=\"dxa\"/>", "<w:jc w:val=\"center\"/>", "<w:bidiVisual/>", "<w:tblW w:w=\"6000\" w:type=\"dxa\"/>", "<w:shd w:val=\"clear\" w:fill=\"DDEEFF\"/>"][random.next(5)]
+        if x.child(table, "tblPr") is .Some(old) { x.detach(old) }
+        x.insert_before(x.elements(table)[0], x.fragment("<w:tblPr>$props</w:tblPr>")?)
+        return "the table has $props"
+    }
+    if kind == 8 {
+        if x.child(rows[place], "trPr") is .Some(old) { x.detach(old) }
+        x.insert_before(x.elements(rows[place])[0], x.fragment("<w:trPr>${["<w:cantSplit/>", "<w:tblHeader/>", "<w:trHeight w:val=\"900\"/>"][random.next(3)]}</w:trPr>")?)
+        return "looks of row $place"
+    }
+    let text = times(1 + random.next(40), "text ")
+    x.append(cell, x.fragment(if random.next(6) == 0 { "<w:p>${run(text)}<w:r><w:footnoteReference w:id=\"2\"/></w:r></w:p>" } else { para(text) })?)
+    "text in row $place"
+}
+
+test "rows that didn't change are kept, whatever happens next to them" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for seed in 1..=6 {
+            // Small tables are fitted to what is in them, and large ones aren't.
+            let rows = if seed % 2 == 0 { 30u64 } else { 520 }
+            let grid = if seed % 3 == 0 { "" } else { "<w:tblGrid><w:gridCol w:w=\"2000\"/><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"2500\"/></w:tblGrid>" }
+            let body = grid.clone()
+            for i in 0..rows { body.push(row_of("${cell_of(para("row $i"))}${cell_of(para(times(i % 5, "words of a cell ")))}${cell_of(para("end"))}")) }
+            let o = opened("${para("before")}${table_of(body)}${para("after")}")?
+            o.finish()
+            let random = Random { state: (seed * 104729).to_u32() }
+            for round in 0..40 {
+                let main = o.d.main
+                let table = o.d.package.trees[main].elements(o.d.body())[1]
+                let what = change_rows(mut o.d.package.trees[main], table, mut random, "$round")?
+                if random.next(3) == 0 { what = "$what, ${change_rows(mut o.d.package.trees[main], table, mut random, "$round")?}" }
+                o.d.name_new_paragraphs(main)
+                o.r.update(mut o.d)
+                o.pages.update(mut o.fonts, mut o.d, o.r.content, WITH_PLACES)
+                // Sometimes the next edit comes in the middle of the table.
+                if random.next(3) == 0 { let _ = o.go_on(random.next(30_000)) } else {
+                    o.finish()
+                    let other = o.difference()
+                    if other != "" { assert "seed $seed, round $round, $what: $other" == "" }
+                }
+            }
         }
     }
 }

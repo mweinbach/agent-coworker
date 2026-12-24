@@ -152,6 +152,12 @@ pub fn FontBook.face(mut b: FontBook, family: str, emphasis: Emphasis) -> drawin
     id
 }
 
+/// What [[FontBook.face]] gives, if it was asked for this family before. This changes nothing, so several threads can ask.
+pub fn FontBook.known_face(b: FontBook, family: str, emphasis: Emphasis) -> Option<drawing.FaceId> {
+    let name = std.text.lower(family.trim())
+    b.by_name.get_cloned("${emphasis.nth()}$name")
+}
+
 fn FontBook.find_face(mut b: FontBook, name: str, emphasis: Emphasis) -> drawing.FaceId needs { FontFiles } {
     if b.try_family(name, emphasis, 1.0) is .Some(id) { return id }
     for (other, x_scale) in substitutes(name) {
@@ -226,6 +232,11 @@ pub fn FontBook.fallback(mut b: FontBook, char: u32, emphasis: Emphasis) -> Opti
     found
 }
 
+/// What [[FontBook.fallback]] gives, if it was asked for this character before.
+pub fn FontBook.known_fallback(b: FontBook, char: u32, emphasis: Emphasis) -> Option<Option<drawing.FaceId>> {
+    b.by_character.get_cloned((char.to_u64() << 2) | emphasis.nth())
+}
+
 fn FontBook.find_fallback(mut b: FontBook, char: u32, emphasis: Emphasis) -> Option<drawing.FaceId> needs { FontFiles } {
     for family in FALLBACKS {
         let .Some(nth) = b.find(family, emphasis) else { continue }
@@ -295,6 +306,14 @@ pub fn FontBook.picture_place(mut b: FontBook, id: drawing.FaceId, glyph: u32) -
 /// picture, and then [[FontBook.advance]] is right.
 pub fn FontBook.picture_advance(mut b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<f64> needs { FontFiles } {
     .Some(advance_of_picture(b.picture_place(id, glyph)?))
+}
+
+/// What [[FontBook.picture_advance]] gives, if it was asked for this glyph before.
+pub fn FontBook.known_picture_advance(b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<Option<f64>> {
+    let at = b.get(id).font
+    if !b.fonts[at].has_pictures() { return .Some(.None) }
+    let place = b.places.get_cloned((at << 32) | glyph.to_u64())?
+    .Some(if place is .Some(p) { .Some(advance_of_picture(p)) } else { .None })
 }
 
 /// The picture of a glyph. None when the glyph isn't a picture.

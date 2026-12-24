@@ -134,6 +134,7 @@ pub fn Pages.update(
     if !p.dirty.is_empty() || p.sheets.is_empty() { p.is_complete = false }
     if p.sheets.is_empty() { p.is_anew = true }
     p.reached = 0
+    p.ahead = 0
     p.seen = .Some(now)
     p.last_section = docx.package.trees[docx.main].child(docx.body(), "sectPr")
     p.is_end_section = ends_with_section(content)

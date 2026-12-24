@@ -4,6 +4,7 @@ namespace doc_layout
 
 /// Tables with more cells aren't fitted to what is in them.
 const MAX_FITTED_CELLS: u64 = 1500
+const SIDEWAYS: str = "Sideways text in table cells is drawn across."
 /// No cell.
 const NOWHERE: CellPlace = CellPlace { row: 0xffff_ffff, cell: 0xffff_ffff }
 
@@ -31,6 +32,14 @@ struct RowSize {
     can_split: bool
     is_exact: bool
     cells: Vec<CellSize>
+    /// The [[doc_files.Row.stamp]] of the row that this is for. 0 when nobody knows, or when this can't be kept.
+    stamp: u64
+    /// Whether no cell in it is one with others above or below.
+    is_plain: bool
+    has_vertical: bool
+    has_notes: bool
+    /// Whether cells of it are in the table after a change now. When that change isn't laid out to its end, they are missing here.
+    is_taken: bool = false
 }
 
 /// The least and the most room that a cell asks for.
@@ -47,8 +56,16 @@ struct TableSize {
     rows: Vec<RowSize> = []
     /// Where each row ends, from the top. There as soon as all rows are.
     ends: Vec<f64> = []
-    /// For each edge, the last cell so far that begins there and isn't a part of one above.
+    /// For each edge, the last cell that begins there and isn't a part of one above, in the first rows.
     origins: Vec<CellPlace> = []
+    /// How many rows count for that so far.
+    seen: u64 = 0
+    /// How many rows the table has, the color behind it, and which way it goes.
+    count: u64 = 0
+    background: Option<drawing.Color> = .None
+    is_rtl: bool = false
+    /// The sizes of the cells of the next row, when other threads found them.
+    ahead: Vec<BlocksSize> = []
     /// By the order of the cells, when the table is fitted to them.
     fits: Vec<CellFit> = []
 }
@@ -99,8 +116,8 @@ fn key_of(blocks: Vec<doc_files.Block>) -> u64 {
 
 /// The widths of all columns.
 fn column_widths(
-    mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, t: doc_files.Table, available: f64, before: TableSize, mut fits: Vec<CellFit>,
-) -> Vec<f64> needs { drawing_fonts.FontFiles } {
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, available: f64, before: TableSize, mut fits: Vec<CellFit>,
+) -> Vec<f64> {
     let columns = count_columns(t)
     let widths: Vec<f64> = Vec.with_capacity(columns)
     for i in 0..columns { widths.push(if i < t.grid.len() { t.grid[i] } else { 0.0 }) }
@@ -177,7 +194,7 @@ fn shared_widths(least: Vec<f64>, most: Vec<f64>, target: Option<f64>, available
 }
 
 /// What a cell asks for, without the room around it.
-fn fit_of(mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, cell: doc_files.Cell) -> CellFit needs { drawing_fonts.FontFiles } {
+fn fit_of(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, cell: doc_files.Cell) -> CellFit {
     let out = CellFit { key: key_of(cell.blocks), least: 0.0, most: 0.0 }
     for block in cell.blocks {
         if block.para() is .Some(p) {
@@ -188,8 +205,8 @@ fn fit_of(mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, cell: doc
             let around = std.f64.max(indents.left, 0.0) + std.f64.max(indents.right, 0.0)
             // What comes after so much is wider than any page.
             let runs = shown.runs(0, cut_at(shown.text, LONG))
-            let narrow = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions { width: .Some(1.0) })
-            let wide = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions {})
+            let narrow = fonts.layout(runs, drawing_text.ParagraphOptions { width: .Some(1.0) })
+            let wide = fonts.layout(runs, drawing_text.ParagraphOptions {})
             out.least = std.f64.max(out.least, narrow.width + around)
             out.most = std.f64.max(out.most, wide.width + around)
         } else if block.table() is .Some(inner) {
@@ -203,8 +220,8 @@ fn fit_of(mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, cell: doc
 }
 
 fn fitted_widths(
-    mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, t: doc_files.Table, columns: u64, before: TableSize, mut fits: Vec<CellFit>,
-) -> (Vec<f64>, Vec<f64>) needs { drawing_fonts.FontFiles } {
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, columns: u64, before: TableSize, mut fits: Vec<CellFit>,
+) -> (Vec<f64>, Vec<f64>) {
     let (least, most): (Vec<f64>, Vec<f64>) = (Vec.filled(columns, 4.0), Vec.filled(columns, 4.0))
     let count = count_cells(t)
     for row in t.rows {
@@ -256,9 +273,9 @@ fn grid_of(t: doc_files.Table, widths: Vec<f64>) -> Grid {
 
 /// The sizes of a table without its rows, which [[TableSize.add_row]] adds. `before` is the same table before a change.
 fn begin_table(
-    mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, t: doc_files.Table, available: f64, depth: u64, before: TableSize,
-) -> TableSize needs { drawing_fonts.FontFiles } {
-    let out = TableSize { rows: Vec.with_capacity(t.rows.len()) }
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, available: f64, depth: u64, before: TableSize,
+) -> TableSize {
+    let out = TableSize { rows: Vec.with_capacity(t.rows.len()), count: t.rows.len(), is_rtl: t.is_rtl }
     let widths = column_widths(mut fonts, mut told, env, t, available, before, mut out.fits)
     out.grid = grid_of(t, widths)
     out.origins = Vec.filled(out.grid.columns.len(), NOWHERE)
@@ -326,46 +343,116 @@ fn take_cell(mut before: TableSize, row: u64, cell: u64, key: u64, width: f64, b
     if cell >= before.rows[row].cells.len() { return .None }
     let old = before.rows[row].cells[cell]
     if old.key != key || old.background != background || old.right - old.left - old.padding.left - old.padding.right != width { return .None }
+    before.rows[row].is_taken = true
     before.rows[row].cells[cell].key = 0
     .Some(std.mem.replace(mut before.rows[row].cells[cell].size, BlocksSize {}))
 }
 
+/// Finds out for the rows before one which cells begin where. Only rows with cells that go on ask for that.
+fn TableSize.find_origins(mut s: TableSize, t: doc_files.Table, end: u64) {
+    for r in s.seen..end {
+        let row = t.rows[r]
+        for c in 0..row.cells.len() { if row.cells[c].rows > 0 { s.origins[s.grid.place(row.cells[c].column)] = CellPlace { row: r.to_u32(), cell: c.to_u32() } } }
+    }
+    s.seen = std.num.max(s.seen, end)
+}
+
+/// The place that a row had before a change, if it looks the same now. The borders of the rows next to it count for it too.
+fn TableSize.same_row(s: TableSize, t: doc_files.Table, before: TableSize) -> Option<u64> {
+    let r = s.rows.len()
+    if t.rows[r].stamp == 0 || before.rows.is_empty() || s.background != before.background || s.is_rtl != before.is_rtl { return .None }
+    // The rows before a change are in the same place, and those after it as far from the end.
+    let at = r
+    if !before.has_row(at, t.rows[r].stamp) {
+        if before.count + r < t.rows.len() { return .None }
+        at = before.count + r - t.rows.len()
+        if !before.has_row(at, t.rows[r].stamp) { return .None }
+    }
+    if before.rows[at].is_taken || !before.rows[at].is_plain || (r == 0) != (at == 0) || (r + 1 == t.rows.len()) != (at + 1 == before.count) { return .None }
+    if r > 0 { if !before.has_row(at - 1, t.rows[r - 1].stamp) || !before.rows[at - 1].is_plain { return .None } }
+    if r + 1 < t.rows.len() { if !before.has_row(at + 1, t.rows[r + 1].stamp) { return .None } }
+    .Some(at)
+}
+
+fn TableSize.has_row(s: TableSize, at: u64, stamp: u64) -> bool { stamp != 0 && at < s.rows.len() && s.rows[at].stamp == stamp }
+
+fn Grid.is_like(g: Grid, other: Grid) -> bool { g.columns == other.columns && g.edges == other.edges && g.width == other.width }
+
+/// The room for the text of a cell.
+fn TableSize.text_width(s: TableSize, t: doc_files.Table, cell: doc_files.Cell) -> f64 {
+    let (start, end) = (s.grid.edges[s.grid.place(cell.column)], s.grid.edges[s.grid.place(cell.column + cell.span)])
+    // In this order, as the sums differ a little.
+    let (left, right) = if t.is_rtl { (s.grid.width - end, s.grid.width - start) } else { (start, end) }
+    std.f64.max(right - left - cell.margins.left - cell.margins.right, 4.0)
+}
+
 /// Lays out the next row. `before` is the same table before a change, from which cells are taken that are still the same.
 fn TableSize.add_row(
-    mut s: TableSize, mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, t: doc_files.Table, context: Context, depth: u64, mut before: TableSize,
-) needs { drawing_fonts.FontFiles } {
+    mut s: TableSize, mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, context: Context, depth: u64, mut before: TableSize,
+) {
     let r = s.rows.len()
     let row = t.rows[r]
+    if r == 0 {
+        s.background = context.background
+        // Cells can be the same in another grid, but no row is.
+        if !s.grid.is_like(before.grid) { for old in mut before.rows { old.stamp = 0 } }
+    }
+    if s.same_row(t, before) is .Some(at) {
+        let old = before.rows[at]
+        let kept = RowSize {
+            height: old.height, is_kept_with_next: old.is_kept_with_next, can_split: old.can_split, is_exact: old.is_exact, cells: [],
+            stamp: old.stamp, is_plain: true, has_vertical: old.has_vertical, has_notes: old.has_notes,
+        }
+        if kept.has_vertical { told.say(SIDEWAYS) }
+        // The rest stays, as the rows next to it are compared with it.
+        kept.cells = std.mem.take(mut before.rows[at].cells)
+        before.rows[at].is_taken = true
+        told.work += 2
+        s.ahead.clear()
+        s.rows.push(kept)
+        return
+    }
+    let is_plain = true
+    for cell in row.cells {
+        if cell.rows != 1 { is_plain = false }
+        // It names one above.
+        if cell.rows == 0 { s.find_origins(t, r) }
+    }
     let is_exact = if row.height is .Some(h) { h.is_exact } else { false }
-    let out = RowSize { height: 0.0, is_kept_with_next: false, can_split: !row.cant_split && !is_exact, is_exact, cells: Vec.with_capacity(row.cells.len()) }
+    let out = RowSize { height: 0.0, is_kept_with_next: false, can_split: !row.cant_split && !is_exact, is_exact, cells: Vec.with_capacity(row.cells.len()), stamp: row.stamp, is_plain, has_vertical: false, has_notes: false }
     for c in 0..row.cells.len() {
         let cell = row.cells[c]
         let first = s.grid.place(cell.column)
         let (start, end) = (s.grid.edges[first], s.grid.edges[s.grid.place(cell.column + cell.span)])
         let (left, right) = if t.is_rtl { (s.grid.width - end, s.grid.width - start) } else { (start, end) }
         let origin = NOWHERE
-        if cell.rows > 0 { s.origins[first] = CellPlace { row: r.to_u32(), cell: c.to_u32() } } else { origin = s.origins[first] }
+        if cell.rows == 0 { origin = s.origins[first] } else if !is_plain { s.origins[first] = CellPlace { row: r.to_u32(), cell: c.to_u32() } }
         let made = CellSize {
             size: BlocksSize {}, padding: cell.margins, left, right, origin, key: 0, background: either(cell.fill, context.background),
         }
         if cell.rows > 0 {
-            if cell.is_vertical { told.say("Sideways text in table cells is drawn across.") }
+            if cell.is_vertical {
+                out.has_vertical = true
+                told.say(SIDEWAYS)
+            }
             made.key = key_of(cell.blocks)
             let width = right - left - cell.margins.left - cell.margins.right
             let known: Option<BlocksSize> = .None
-            if made.key != 0 && !before.rows.is_empty() {
+            if c < s.ahead.len() { known = .Some(std.mem.replace(mut s.ahead[c], BlocksSize {})) } else if made.key != 0 && !before.rows.is_empty() {
                 known = take_cell(mut before, r, c, made.key, width, made.background)
                 if known.is_none() && before.rows.len() + r >= t.rows.len() {
                     known = take_cell(mut before, before.rows.len() + r - t.rows.len(), c, made.key, width, made.background)
                 }
             }
-            made.size = known ?? measure_blocks(mut fonts, mut told, env, cell.blocks, std.f64.max(width, 4.0), context.on(cell.fill), depth)
+            made.size = known ?? measure_blocks(mut fonts, mut told, env, cell.blocks, s.text_width(t, cell), context.on(cell.fill), depth)
         }
         if cell.rows != 1 { out.can_split = false }
+        for rare in made.size.rare { if !rare.notes.is_empty() { out.has_notes = true } }
         out.cells.push(made)
     }
     if !row.cells.is_empty() { if para_at(row.cells[0].blocks, 0) is .Some(p) { out.is_kept_with_next = p.props.keep_next == .Some(true) } }
     told.work += 100
+    s.ahead.clear()
     s.rows.push(out)
     // The borders of the next row count for this one too.
     for c in 0..row.cells.len() {
@@ -399,6 +486,7 @@ fn TableSize.line_below(s: TableSize, t: doc_files.Table, r: u64, c: u64) -> f64
 fn TableSize.finish(mut s: TableSize, t: doc_files.Table) {
     // A cell of several rows that needs more room makes its last row higher.
     for r in 0..t.rows.len() {
+        if s.rows[r].is_plain { continue }
         for c in 0..t.rows[r].cells.len() {
             if t.rows[r].cells[c].rows < 2 { continue }
             let own = s.rows[r].cells[c]
@@ -406,7 +494,10 @@ fn TableSize.finish(mut s: TableSize, t: doc_files.Table) {
             let last = end_row(t, CellPlace { row: r.to_u32(), cell: c.to_u32() }) - 1
             let have: f64 = 0.0
             for i in r..last + 1 { have += s.rows[i].height }
-            if need > have && !s.rows[last].is_exact { s.rows[last].height += need - have }
+            if need > have && !s.rows[last].is_exact {
+                s.rows[last].height += need - have
+                s.rows[last].stamp = 0
+            }
         }
     }
     let end: f64 = 0.0
@@ -420,8 +511,8 @@ fn TableSize.finish(mut s: TableSize, t: doc_files.Table) {
 
 /// Lays out all of a table.
 fn measure_table(
-    mut fonts: drawing_text.TextFonts, mut told: Told, env: Env, t: doc_files.Table, available: f64, context: Context, depth: u64,
-) -> TableSize needs { drawing_fonts.FontFiles } {
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, available: f64, context: Context, depth: u64,
+) -> TableSize {
     let none = TableSize {}
     let out = begin_table(mut fonts, mut told, env, t, available, depth, none)
     for _ in 0..t.rows.len() { out.add_row(mut fonts, mut told, env, t, context, depth, mut none) }

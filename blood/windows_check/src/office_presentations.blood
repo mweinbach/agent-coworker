@@ -6,7 +6,7 @@ fn check_presentations() { use_a_presentation() catch { presentations.Error { ..
 priv fn use_a_presentation() fails { presentations.Error } {
     let progress = office_files.Progress.new()
     let (today, now) = ("1/31/2026", "2026-01-31T12:00:00Z")
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
         let files = slide_edit.Files.new()
         presentations.check_edit_names("a.pptx", .None)?

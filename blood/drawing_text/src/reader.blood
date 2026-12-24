@@ -1,0 +1,174 @@
+// Lays out text with fonts that aren't changed by it, so that several threads can do that with the same ones.
+
+namespace drawing_text
+
+/// Lays out text with fonts that were read before. Several threads can have one each for the same [[TextFonts]].
+///
+/// It can't read a font. When a text needs that, it goes on with some other font and notes what was missing. So get one from
+/// [[TextFonts.with_reader]] or [[TextFonts.each]], which read what was missing and then do the work again.
+pub struct FontReader {
+    priv fonts: view TextFonts
+    priv recent: Vec<KnownFace>
+    priv work: Work
+    priv missing: Missing
+}
+
+/// What has to be read before a text can be laid out. What is found first decides what else is needed. So faces come before
+/// the characters that they lack, and both before the ways to shape them.
+struct Missing {
+    faces: Vec<(str, drawing_fonts.Emphasis)> = []
+    places: Vec<drawing.FaceId> = []
+    chars: Vec<(u32, drawing_fonts.Emphasis)> = []
+    plans: Vec<MissingPlan> = []
+    /// Glyphs that are pictures.
+    pictures: Vec<(drawing.FaceId, u32)> = []
+}
+
+@derive(Copy, Eq)
+struct MissingPlan { face: drawing.FaceId, kind: drawing_shaping.TextKind, features: u64 }
+
+fn Missing.count(m: Missing) -> u64 { m.faces.len() + m.places.len() + m.chars.len() + m.plans.len() + m.pictures.len() }
+
+/// Does some work with the fonts. `run` may be called several times, and only what it did the last time is right.
+pub fn TextFonts.with_reader<T>(mut f: TextFonts, run: (mut FontReader) -> T) -> T needs { drawing_fonts.FontFiles } {
+    let is_first = true
+    loop {
+        let work = std.mem.replace(mut f.work, Work {})
+        let r = FontReader { fonts: f, recent: [], work, missing: Missing {} }
+        let out = run(mut r)
+        let FontReader { work, recent, missing, .. } = move r
+        if !work.is_large() { f.work = move work }
+        for k in move recent { remember(mut f.recent, k) }
+        if missing.count() == 0 { return out }
+        f.read_missing(missing, is_first)
+        is_first = false
+    }
+}
+
+/// What several threads do with fonts, see [[TextFonts.each]]. It has everything that they need, as a function that is given to
+/// another one can't go to threads.
+pub trait FontWork<T, U> {
+    fn run(w: Self, mut r: FontReader, item: T) -> U
+}
+
+/// Does some work with the fonts for each item, on several threads. The results are in the order of the items, and the same
+/// for any number of threads. A thread takes `together` items at a time.
+pub fn TextFonts.each<T: std.Shareable, U: std.Portable, W: FontWork<T, U> + std.Shareable>(
+    mut f: TextFonts, items: [T], together: u64, work: W,
+) -> Vec<U> needs { std.tasks.Tasks, drawing_fonts.FontFiles } {
+    let out: Vec<Option<U>> = Vec.with_capacity(items.len)
+    let left: Vec<u64> = Vec.with_capacity(items.len)
+    for i in 0..items.len {
+        out.push(.None)
+        left.push(i)
+    }
+    let is_first = true
+    while !left.is_empty() {
+        let missing: Vec<Missing> = []
+        for tile in move f.read_some(items, left, std.num.max(together, 1), work) {
+            for one in move tile.made { out[one.0] = .Some(one.1) }
+            for one in move tile.missing { missing.push(one) }
+        }
+        left.clear()
+        for i in 0..out.len() { if out[i].is_none() { left.push(i) } }
+        for m in missing {
+            f.read_missing(m, is_first)
+            is_first = false
+        }
+    }
+    let all: Vec<U> = Vec.with_capacity(items.len)
+    for one in move out { if move one is .Some(made) { all.push(made) } }
+    all
+}
+
+/// What a thread did for some items, without those that lacked something.
+struct Tile<U> { made: Vec<(u64, U)>, missing: Vec<Missing> }
+
+fn TextFonts.read_some<T: std.Shareable, U: std.Portable, W: FontWork<T, U> + std.Shareable>(
+    f: TextFonts, items: [T], places: [u64], together: u64, work: W,
+) -> Vec<Tile<U>> needs { std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let start: u64 = 0
+    while start < places.len {
+        starts.push(start)
+        start += together
+    }
+    std.tasks.par_map_dynamic(starts, 1) { from =>
+        let r = FontReader { fonts: f, recent: [], work: Work {}, missing: Missing {} }
+        let made: Vec<(u64, U)> = []
+        let missing: Vec<Missing> = []
+        for at in places[from..std.num.min(from + together, places.len)] {
+            let one = work.run(mut r, items[at])
+            if r.missing.count() == 0 { made.push((at, one)) } else {
+                // Each item starts without any, as what is missing already isn't noted again.
+                missing.push(std.mem.replace(mut r.missing, Missing {}))
+            }
+        }
+        Tile { made, missing }
+    }
+}
+
+/// Reads what a text lacked. What is needed for one text is never forgotten for another, except at the first time.
+fn TextFonts.read_missing(mut f: TextFonts, missing: Missing, is_first: bool) needs { drawing_fonts.FontFiles } {
+    for (family, emphasis) in missing.faces {
+        let face = f.book.face(family, emphasis)
+        let _ = f.place(face)
+    }
+    for id in missing.places { let _ = f.place(id) }
+    for (c, emphasis) in missing.chars { if f.book.fallback(c, emphasis) is .Some(face) { let _ = f.place(face) } }
+    for (face, glyph) in missing.pictures { let _ = f.book.picture_advance(face, glyph) }
+    if is_first { for p in missing.plans { f.shapers[f.place(p.face)].forget_most() } }
+    for p in missing.plans {
+        let place = f.place(p.face)
+        let glyphs = FaceGlyphs { font: f.book.font(p.face), look: f.book.get(p.face).look, map: f.maps[place] }
+        f.shapers[place].prepare(glyphs, p.kind, f.features[p.features])
+    }
+}
+
+/// See [[drawing_fonts.FontBook.picture_advance]].
+fn FontReader.picture_advance(mut r: FontReader, face: drawing.FaceId, glyph: u32) -> Option<f64> {
+    if r.fonts.book.known_picture_advance(face, glyph) is .Some(known) { return known }
+    r.missing.pictures.push((face, glyph))
+    .None
+}
+
+/// The face for a family, which is asked for with every style of every text.
+fn FontReader.face(mut r: FontReader, family: str, emphasis: drawing_fonts.Emphasis) -> drawing.FaceId {
+    for k in r.fonts.recent { if k.emphasis == emphasis && k.family == family { return k.face } }
+    for k in r.recent { if k.emphasis == emphasis && k.family == family { return k.face } }
+    let .Some(face) = r.fonts.book.known_face(family, emphasis) else {
+        r.missing.faces.push((family.clone(), emphasis))
+        return drawing.FaceId { at: 0 }
+    }
+    remember(mut r.recent, KnownFace { family: family.clone(), emphasis, face })
+    face
+}
+
+/// The place of a face in what was read, or [[NOT_READ]].
+fn FontReader.place(mut r: FontReader, id: drawing.FaceId) -> u64 {
+    if id.at < r.fonts.places.len() && r.fonts.places[id.at] != NOT_READ { return r.fonts.places[id.at] }
+    r.missing.places.push(id)
+    NOT_READ
+}
+
+/// A face for a character that the face of the text lacks.
+fn FontReader.fallback(mut r: FontReader, c: u32, emphasis: drawing_fonts.Emphasis) -> Option<drawing.FaceId> {
+    // The right face may have it.
+    if !r.missing.faces.is_empty() || !r.missing.places.is_empty() { return .None }
+    if r.fonts.book.known_fallback(c, emphasis) is .Some(known) { return known }
+    r.missing.chars.push((c, emphasis))
+    .None
+}
+
+fn FontReader.shape(mut r: FontReader, chars: [drawing_shaping.TextChar], item: OpenItem, is_rtl: bool, features: u64) -> drawing_shaping.Shaped {
+    let nothing = drawing_shaping.Shaped { glyphs: [], ok: true }
+    let f: view TextFonts = r.fonts
+    if item.place == NOT_READ { return nothing }
+    let glyphs = FaceGlyphs { font: f.book.font(item.face), look: f.book.get(item.face).look, map: f.maps[item.place] }
+    if drawing_shaping.shape_prepared(f.shapers[item.place], glyphs, chars, is_rtl, f.features[features]) is .Some(shaped) { return shaped }
+    if r.missing.faces.is_empty() && r.missing.places.is_empty() && r.missing.chars.is_empty() {
+        let plan = MissingPlan { face: item.face, kind: drawing_shaping.kind_of(chars, is_rtl, f.features[features]), features }
+        if !r.missing.plans.contains(plan) { r.missing.plans.push(plan) }
+    }
+    nothing
+}

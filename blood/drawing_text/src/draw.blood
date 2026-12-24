@@ -11,26 +11,42 @@ pub fn ParagraphLayout.draw_lines(p: ParagraphLayout, first: u64, end: u64, at: 
     if first >= last { return }
     let y = at.y - p.lines[first].top
     for i in first..last {
-        let line = p.lines[i]
-        let top = y + line.top
-        for placed in line.runs {
-            if p.styles[placed.style].highlight is .Some(color) {
-                if drawing.Op.fill_rect(drawing.Rect.new(at.x + placed.glyphs.x, top, placed.glyphs.width, line.height), color) is .Some(op) { out.push(op) }
-            }
+        let runs = p.lines[i].runs.clone()
+        p.draw_runs(i, runs, at.x, y, mut out)
+    }
+}
+
+/// The same for lines that are drawn once: their glyphs go to `out` instead of being copied.
+pub fn ParagraphLayout.move_lines(mut p: ParagraphLayout, first: u64, end: u64, at: drawing.Point, mut out: Vec<drawing.Op>) {
+    let last = std.num.min(end, p.lines.len())
+    if first >= last { return }
+    let y = at.y - p.lines[first].top
+    for i in first..last {
+        let runs = std.mem.take(mut p.lines[i].runs)
+        p.draw_runs(i, runs, at.x, y, mut out)
+    }
+}
+
+/// Draws the runs of a line of a paragraph with its top left corner at a point.
+fn ParagraphLayout.draw_runs(p: ParagraphLayout, at: u64, move runs: Vec<PlacedRun>, x: f64, y: f64, mut out: Vec<drawing.Op>) {
+    let (top, height) = (y + p.lines[at].top, p.lines[at].height)
+    for placed in runs {
+        if p.styles[placed.style].highlight is .Some(color) {
+            if drawing.Op.fill_rect(drawing.Rect.new(x + placed.glyphs.x, top, placed.glyphs.width, height), color) is .Some(op) { out.push(op) }
         }
-        for placed in line.runs {
-            let style = p.styles[placed.style]
-            let run = placed.glyphs.clone()
-            run.x += at.x
-            run.y += y
-            let (left, right, base, color) = (run.x, run.x + run.width, run.y, run.color)
-            out.push(.Glyphs(run))
-            let width = std.f64.max(style.size / 18.0, 0.4)
-            if style.underline { push_rule(mut out, left, right, base + style.size * 0.12, color, width) }
-            if style.strike { push_rule(mut out, left, right, base - style.size * 0.27, color, width) }
-            if style.link is .Some(url) {
-                out.push(.Link(drawing.LinkOp { rect: drawing.Rect.new(left, top, right - left, line.height), url: url.clone() }))
-            }
+    }
+    for placed in move runs {
+        let PlacedRun { glyphs: run, style: which } = move placed
+        run.x += x
+        run.y += y
+        let (left, right, base, color) = (run.x, run.x + run.width, run.y, run.color)
+        out.push(.Glyphs(run))
+        let style = p.styles[which]
+        let width = std.f64.max(style.size / 18.0, 0.4)
+        if style.underline { push_rule(mut out, left, right, base + style.size * 0.12, color, width) }
+        if style.strike { push_rule(mut out, left, right, base - style.size * 0.27, color, width) }
+        if style.link is .Some(url) {
+            out.push(.Link(drawing.LinkOp { rect: drawing.Rect.new(left, top, right - left, height), url: url.clone() }))
         }
     }
 }

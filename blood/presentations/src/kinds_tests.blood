@@ -18,7 +18,7 @@ fn office_file(kind: str) -> Vec<u8> fails { Error } {
 }
 
 /// What every function says about a file that it can't open.
-fn refusal(bytes: [u8]) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+fn refusal(bytes: [u8]) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let fonts = new_fonts()
     let said = message_of(try open(bytes, TODAY))
     let operations = json_of("[{'op': 'duplicate_slide', 'slide': 1}]")?
@@ -31,7 +31,7 @@ fn refusal(bytes: [u8]) -> str needs { drawing_fonts.FontFiles } fails { Error }
 }
 
 test "a file of another kind is named" {
-    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         assert refusal([])? == "The file is empty."
         assert refusal(b"%PDF-1.7\n")? == "The file is a PDF, not a presentation."
         assert refusal(b"{\\rtf1 a}")? == "The file is a text document, not a presentation."
@@ -50,7 +50,7 @@ test "a file of another kind is named" {
 }
 
 test "a file with a password says so" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let file = office_files.CompoundFile.new(.Small)
         file.put("EncryptedPackage", [1, 2, 3])?
         file.put("EncryptionInfo", [1, 2, 3])?
@@ -103,7 +103,7 @@ fn damaged_xml(source: str, mut dice: Dice) -> str {
 }
 
 /// Puts a file through all that this package does. Gives how many of the calls did something. What was saved has to open again.
-fn use_all(mut fonts: drawing_text.TextFonts, bytes: [u8], seed: u64) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+fn use_all(mut fonts: drawing_text.TextFonts, bytes: [u8], seed: u64) -> u64 needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let done: u64 = 0
     if (try to_text(bytes, TODAY, quiet())).is_ok() { done += 1 }
     for request in [ReadRequest {}, ReadRequest { slides: .Some("1,last"), options: ReadOptions { formatting: true } }, ReadRequest { check: true, slides: .Some("1") }] {
@@ -121,7 +121,7 @@ fn use_all(mut fonts: drawing_text.TextFonts, bytes: [u8], seed: u64) -> u64 nee
     done
 }
 
-fn use_damaged(seed: u64, rounds: u64) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+fn use_damaged(seed: u64, rounds: u64) -> u64 needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let whole = made("a.pptx", SLIDES)?
     let fonts = new_fonts()
     let names = ["ppt/slides/slide1.xml", "ppt/slides/slide2.xml", "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels", "[Content_Types].xml", "ppt/slideMasters/slideMaster1.xml", "ppt/slideMasters/_rels/slideMaster1.xml.rels", "ppt/theme/theme1.xml", "_rels/.rels"]
@@ -135,12 +135,12 @@ fn use_damaged(seed: u64, rounds: u64) -> u64 needs { drawing_fonts.FontFiles } 
     done
 }
 
-test "nothing in a damaged .pptx stops the program, part 1" { provide { drawing_fonts.FontFiles.Nothing } { assert use_damaged(1, 60)? > 200 } }
-test "nothing in a damaged .pptx stops the program, part 2" { provide { drawing_fonts.FontFiles.Nothing } { assert use_damaged(1000, 60)? > 200 } }
-test "nothing in a damaged .pptx stops the program, part 3" { provide { drawing_fonts.FontFiles.Nothing } { assert use_damaged(2000, 60)? > 200 } }
+test "nothing in a damaged .pptx stops the program, part 1" { provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert use_damaged(1, 60)? > 200 } }
+test "nothing in a damaged .pptx stops the program, part 2" { provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert use_damaged(1000, 60)? > 200 } }
+test "nothing in a damaged .pptx stops the program, part 3" { provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert use_damaged(2000, 60)? > 200 } }
 
 test "nothing in a damaged .ppt stops the program" {
-    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let done: u64 = 0
         for (k, file) in [(1u64, "deck.ppt"), (2, "macros.ppt"), (3, "interop/slide_older/source/every_look.ppt"), (4, "interop/slide_older/source/test_pictures_from_a_mac_are_drawn_1.ppt"), (5, "interop/slide_older/source/test_a_sound_starts_with_its_effect_1.ppt")] {
@@ -153,7 +153,7 @@ test "nothing in a damaged .ppt stops the program" {
 }
 
 test "hostile slides are read, drawn and changed" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let deep = ""
         for _ in 0..200u64 { deep.push("<p:grpSp><p:nvGrpSpPr/><p:grpSpPr/>") }
         for _ in 0..200u64 { deep.push("</p:grpSp>") }
@@ -189,7 +189,7 @@ fn shared_notes(count: u64, letters: u64) -> Vec<u8> needs { drawing_fonts.FontF
 }
 
 test "a page of notes that all slides share is read once" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let bytes = shared_notes(90, 1_000_000)?
         let text = to_text(bytes, TODAY, quiet())?
         assert text.len() > MAX_TEXT && text.len() < MAX_TEXT + 2_000_000
@@ -199,7 +199,7 @@ test "a page of notes that all slides share is read once" {
 }
 
 test "a file that unpacks to too much is refused in plain words" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let zeros: Vec<u8> = Vec.filled(60 * 1024 * 1024, 0u8)
         let archive = office_files.Archive.open(made("a.pptx", "[{'title': 'T'}]")?, .Office)?
         let out = office_files.ArchiveWriter.new()

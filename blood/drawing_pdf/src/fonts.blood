@@ -35,11 +35,9 @@ fn read_metrics(b: [u8], font: Sfnt, units: f64) -> Metrics {
     m
 }
 
-fn write_fonts<F: Fonts>(mut w: Writer, fonts: F) {
-    for i in 0..w.fonts.len() {
-        write_picture_fonts(mut w, i, fonts)
-        if w.fonts[i].id != 0 { write_font(mut w.file, w.fonts[i], fonts) }
-    }
+fn write_used_font<F: Fonts>(mut w: Writer, at: u64, fonts: F) {
+    write_picture_fonts(mut w, at, fonts)
+    if w.fonts[at].id != 0 { write_font(mut w.file, w.fonts[at], fonts) }
 }
 
 fn write_font<F: Fonts>(mut f: File, used: UsedFont, fonts: F) {

@@ -75,7 +75,7 @@ struct Ready {
     farthest: f64
 }
 
-fn make_ready(mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, width: f64, context: Context) -> Ready needs { drawing_fonts.FontFiles } {
+fn make_ready(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, width: f64, context: Context) -> Ready {
     let options = options_of(env, p, width)
     let shown = Shown {}
     let label: Option<LaidLabel> = .None
@@ -108,8 +108,13 @@ fn Ready.options_in(r: Ready, fit: Fit, w: Window) -> drawing_text.ParagraphOpti
     o
 }
 
-fn Ready.layout(mut fonts: drawing_text.TextFonts, r: Ready, fit: Fit, w: Window) -> drawing_text.ParagraphLayout needs { drawing_fonts.FontFiles } {
-    drawing_text.layout_paragraph(mut fonts, r.shown.runs(w.start, w.end), r.options_in(fit, w))
+fn Ready.layout(mut fonts: drawing_text.FontReader, r: Ready, fit: Fit, w: Window) -> drawing_text.ParagraphLayout {
+    fonts.layout(r.shown.runs(w.start, w.end), r.options_in(fit, w))
+}
+
+/// Only the lines, for their sizes.
+fn Ready.layout_lines(mut fonts: drawing_text.FontReader, r: Ready, fit: Fit, w: Window) -> drawing_text.ParagraphLayout {
+    fonts.layout_lines(r.shown.runs(w.start, w.end), r.options_in(fit, w))
 }
 
 /// All of the text, in the whole column.
@@ -140,7 +145,7 @@ fn cut_at(text: str, at: u64) -> u64 { if at >= text.len() { text.len() } else {
 /// that all of the text would have.
 ///
 /// With `room`, this stops when there are more lines than fit in it.
-fn ParaSize.add_windows(mut s: ParaSize, mut fonts: drawing_text.TextFonts, r: Ready, first: Window, room: Option<f64>) needs { drawing_fonts.FontFiles } {
+fn ParaSize.add_windows(mut s: ParaSize, mut fonts: drawing_text.FontReader, r: Ready, first: Window, room: Option<f64>) {
     let w = first
     let size = WINDOW
     let height: f64 = 0.0
@@ -148,7 +153,7 @@ fn ParaSize.add_windows(mut s: ParaSize, mut fonts: drawing_text.TextFonts, r: R
         w.line = s.lines.len()
         w.end = cut_at(r.shown.text, w.start + size)
         let is_last = w.end == r.shown.text.len()
-        let layout = Ready.layout(mut fonts, r, s.shape.fit, w)
+        let layout = Ready.layout_lines(mut fonts, r, s.shape.fit, w)
         // The last lines of a piece go on in the next one.
         if !is_last && layout.lines.len() < 4 {
             size *= 2
@@ -190,7 +195,7 @@ fn ParaSize.finish(mut s: ParaSize, shown: Shown) {
 }
 
 /// Lays out a paragraph in a column of this width, and keeps the sizes.
-fn measure_para(mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, width: f64, context: Context) -> ParaSize needs { drawing_fonts.FontFiles } {
+fn measure_para(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, width: f64, context: Context) -> ParaSize {
     let r = make_ready(mut fonts, env, p, width, context)
     let out = ParaSize {}
     let whole = r.whole()
@@ -198,14 +203,14 @@ fn measure_para(mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, 
         if r.has_far_tab() { out.shape.fit = .Clipped }
         out.add_windows(mut fonts, r, whole, .None)
     } else {
-        let layout = Ready.layout(mut fonts, r, .Usual, whole)
+        let layout = Ready.layout_lines(mut fonts, r, .Usual, whole)
         if r.has_far_tab() {
             let hard_lines: u64 = 1
             for i in 0..r.shown.text.len() { if r.shown.text.byte(i) == '\n' { hard_lines += 1 } }
-            layout = Ready.layout(mut fonts, r, .Wide, whole)
+            layout = Ready.layout_lines(mut fonts, r, .Wide, whole)
             out.shape.fit = .Wide
             if layout.lines.len() != hard_lines {
-                layout = Ready.layout(mut fonts, r, .Clipped, whole)
+                layout = Ready.layout_lines(mut fonts, r, .Clipped, whole)
                 out.shape.fit = .Clipped
             }
         }

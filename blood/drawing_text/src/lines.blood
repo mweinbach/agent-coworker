@@ -45,6 +45,20 @@ fn frame_of(o: ParagraphOptions) -> Frame {
 
 /// Lays out one paragraph.
 pub fn layout_paragraph(mut fonts: TextFonts, runs: [TextRun], options: ParagraphOptions) -> ParagraphLayout needs { drawing_fonts.FontFiles } {
+    fonts.with_reader() { mut r => r.layout(runs, options) }
+}
+
+/// Lays out one paragraph.
+pub fn FontReader.layout(mut r: FontReader, runs: [TextRun], options: ParagraphOptions) -> ParagraphLayout { lay_out(mut r, runs, options, .All) }
+
+/// The same lines as [[FontReader.layout]] without their clusters and glyphs, which takes less time. Drawing them draws nothing.
+pub fn FontReader.layout_lines(mut r: FontReader, runs: [TextRun], options: ParagraphOptions) -> ParagraphLayout { lay_out(mut r, runs, options, .Lines) }
+
+/// What a layout is for.
+@derive(Copy, Eq)
+enum Want { All, Lines }
+
+fn lay_out(mut fonts: FontReader, runs: [TextRun], options: ParagraphOptions, want: Want) -> ParagraphLayout {
     let source = read_source(runs)
     let styles: Vec<TextStyle> = Vec.with_capacity(runs.len + 1)
     for run in runs { styles.push(cleaned(run.style)) }
@@ -52,23 +66,29 @@ pub fn layout_paragraph(mut fonts: TextFonts, runs: [TextRun], options: Paragrap
     let frame = frame_of(options)
     let layout = ParagraphLayout {}
     let work = std.mem.replace(mut fonts.work, Work {})
+    work.want = want
     work.reach.clear()
     work.leader_room = MAX_PARAGRAPH_LEADERS
     let from: u64 = 0
     loop {
         let (end, next) = next_piece(source.text, from)
-        fonts.shape_piece(mut work, source, styles, runs, from, end, options.right_to_left)
+        shape_piece(mut fonts, mut work, source, styles, runs, from, end, options.right_to_left)
         wrap_piece(mut fonts, mut work, source, styles, runs, options, frame, from, mut layout)
         if end == source.text.len() { break }
         from = next
     }
-    fonts.keep_work(move work)
+    fonts.work = move work
     layout.styles = move styles
     layout
 }
 
 /// The width of a text in one line.
 pub fn measure(mut fonts: TextFonts, text: str, style: TextStyle) -> f64 needs { drawing_fonts.FontFiles } {
+    fonts.with_reader() { mut r => r.measure(text, style) }
+}
+
+/// The width of a text in one line.
+pub fn FontReader.measure(mut fonts: FontReader, text: str, style: TextStyle) -> f64 {
     let run = TextRun { text: text.clone(), style: cleaned(style) }
     let runs: [TextRun; 1] = [run]
     let styles: [TextStyle; 1] = [runs[0].style.clone()]
@@ -80,7 +100,7 @@ pub fn measure(mut fonts: TextFonts, text: str, style: TextStyle) -> f64 needs {
     let from: u64 = 0
     loop {
         let (end, next) = next_piece(source.text, from)
-        fonts.shape_piece(mut work, source, styles, runs, from, end, false)
+        shape_piece(mut fonts, mut work, source, styles, runs, from, end, false)
         let x: f64 = 0.0
         for i in 0..work.clusters.len() {
             if work.clusters[i].kind == .Tab { work.set_tab(i, x, source, options, frame) }
@@ -90,7 +110,7 @@ pub fn measure(mut fonts: TextFonts, text: str, style: TextStyle) -> f64 needs {
         if end == source.text.len() { break }
         from = next
     }
-    fonts.keep_work(move work)
+    fonts.work = move work
     widest
 }
 
@@ -164,9 +184,9 @@ fn Work.find_breaks(mut w: Work, s: Source, from: u64) {
 
 /// Breaks the clusters of a piece into lines.
 fn wrap_piece(
-    mut fonts: TextFonts, mut w: Work, s: Source, styles: [TextStyle], runs: [TextRun], options: ParagraphOptions, frame: Frame, from: u64,
+    mut fonts: FontReader, mut w: Work, s: Source, styles: [TextStyle], runs: [TextRun], options: ParagraphOptions, frame: Frame, from: u64,
     mut layout: ParagraphLayout,
-) needs { drawing_fonts.FontFiles } {
+) {
     let count = w.clusters.len()
     let start: u64 = 0
     let is_known = false
@@ -305,9 +325,9 @@ fn finish_run(mut runs: Vec<PlacedRun>, mut open: OpenRun, w: Work, styles: [Tex
 }
 
 fn place_line(
-    mut fonts: TextFonts, mut w: Work, s: Source, styles: [TextStyle], text_runs: [TextRun], options: ParagraphOptions, frame: Frame, p: Part,
+    mut fonts: FontReader, mut w: Work, s: Source, styles: [TextStyle], text_runs: [TextRun], options: ParagraphOptions, frame: Frame, p: Part,
     mut layout: ParagraphLayout,
-) needs { drawing_fonts.FontFiles } {
+) {
     let visible = p.end
     while visible > p.from && w.clusters[visible - 1].kind == .Space { visible -= 1 }
     let (width, hanging, spaces, has_tab): (f64, f64, u64, bool) = (0.0, 0.0, 0, false)
@@ -326,14 +346,14 @@ fn place_line(
         } else if c.item != last_item {
             last_item = c.item
             let item = w.items[c.item]
-            extent.add(fonts.book.get(item.face).lines, styles[item.style])
+            extent.add(fonts.fonts.book.get(item.face).lines, styles[item.style])
         }
     }
     if p.from == p.end {
         // An empty line is as high as the text that would be there.
         let style = if text_runs.len == 0 { 0 } else { s.run_at(p.text) }
         let face = fonts.face(styles[style].family, styles[style].emphasis)
-        extent.add(fonts.book.get(face).lines, styles[style])
+        extent.add(fonts.fonts.book.get(face).lines, styles[style])
     }
     let room = if frame.limit is .Some(limit) { std.f64.max(limit - p.left - width, 0.0) } else { 0.0 }
     let stretch = if options.align == .Justify && !p.is_last && spaces > 0 && !has_tab { room / spaces.to_f64() } else { 0.0 }
@@ -347,6 +367,15 @@ fn place_line(
     let (height, above) = line_height(extent, objects, options.line_height)
     let top = layout.height
     let baseline = top + above
+    if w.want == .Lines && objects == 0.0 {
+        let (start, end) = if p.from < p.end { (w.clusters[p.from].start, w.clusters[p.end - 1].end) } else { (p.text, p.text) }
+        layout.width = std.f64.max(layout.width, p.left + width)
+        layout.height = top + height
+        layout.lines.push(Line {
+            start, end, top, height, baseline, x: p.left + offset, width: width + stretch * spaces.to_f64(), objects: [], clusters: [], runs: [],
+        })
+        return
+    }
     let is_turned = w.find_order(p)
     let x = p.left + offset
     // Spaces at the end of a line from right to left are on its left, and would push the text away.
@@ -372,7 +401,7 @@ fn place_line(
                     placed_objects.push(PlacedObject { object, rect: drawing.Rect.new(x, baseline - high, wide, high) })
                 }
             } else if c.leader != 0 {
-                fonts.push_leaders(mut runs, mut w, c, item, styles[item.style], drawing.Point.at(x, baseline))
+                push_leaders(mut fonts, mut runs, mut w, c, item, styles[item.style], drawing.Point.at(x, baseline))
             } else if styles[item.style].underline || styles[item.style].highlight.is_some() {
                 runs.push(PlacedRun { glyphs: empty_run(item.face, styles[item.style], x, baseline, c.advance), style: item.style })
             }
@@ -414,12 +443,12 @@ fn empty_run(face: drawing.FaceId, style: TextStyle, x: f64, y: f64, width: f64)
 }
 
 /// Fills the gap of a tab with a character. Each is where it would be in the line above, too.
-fn TextFonts.push_leaders(
-    mut f: TextFonts, mut runs: Vec<PlacedRun>, mut w: Work, c: Cluster, item: Item, style: TextStyle, at: drawing.Point,
-) needs { drawing_fonts.FontFiles } {
+fn push_leaders(
+    mut f: FontReader, mut runs: Vec<PlacedRun>, mut w: Work, c: Cluster, item: Item, style: TextStyle, at: drawing.Point,
+) {
     let face = f.face(style.family, drawing_fonts.PLAIN)
     let place = f.place(face)
-    let glyph = f.glyph(place, c.leader)
+    let glyph = f.fonts.glyph(place, c.leader)
     let step = style.size * (if c.leader == '.' { 0.28 } else { 0.5 })
     if glyph == 0 || !(step > 0.0) { return }
     let run = empty_run(face, style, at.x, at.y, c.advance)

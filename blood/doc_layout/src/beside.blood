@@ -111,14 +111,14 @@ fn Pages.fit_beside(
     }
     let usual: f64 = 12.0
     if !p.para_at(b).lines.is_empty() { usual = p.para_at(b).lines[0].height }
-    let own = p.lay_beside(mut fonts, s, at, b, para, y, from, usual)
+    let own = fonts.with_reader() { mut r => p.lay_beside(mut r, s, at, b, para, y, from, usual) }
     left = LinesLeft { own: [own], next: 0, is_start: left.is_start, width }
 }
 
 /// Lays out the text from a place on around pictures, as far as it can get on this page.
 fn Pages.lay_beside(
-    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, para: doc_files.Para, top: f64, from: u64, usual: f64,
-) -> ParaSize needs { drawing_fonts.FontFiles } {
+    mut p: Pages, mut fonts: drawing_text.FontReader, s: Source, at: Cursor, b: BlockAt, para: doc_files.Para, top: f64, from: u64, usual: f64,
+) -> ParaSize {
     let width = p.column_width(at)
     let r = make_ready(mut fonts, p.env(s), para, width, p.context_of(b.note))
     let out = ParaSize {}
@@ -153,11 +153,11 @@ fn Pages.lay_beside(
         // One line is enough, and it needs only the text that is in it, and what decides where it ends.
         let size: u64 = 512
         w.end = cut_at(r.shown.text, w.start + size)
-        let layout = Ready.layout(mut fonts, r, out.shape.fit, w)
+        let layout = Ready.layout_lines(mut fonts, r, out.shape.fit, w)
         while w.end < length && layout.lines.len() < 3 {
             size *= 2
             w.end = cut_at(r.shown.text, w.start + size)
-            layout = Ready.layout(mut fonts, r, out.shape.fit, w)
+            layout = Ready.layout_lines(mut fonts, r, out.shape.fit, w)
         }
         if layout.lines.is_empty() { break }
         p.told.work += w.end - w.start

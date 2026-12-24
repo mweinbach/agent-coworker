@@ -4,7 +4,8 @@
 ///   someone scrolls ([[SheetCanvas.draw]]), single drawings ([[SheetCanvas.draw_drawing]]) and HTML for the clipboard
 ///   ([[SheetCanvas.html]]), and says where rows and columns are ([[SheetCanvas.metrics]]). It is told nothing about edits: it
 ///   compares the workbook with what it saw last, block by block, and works out only what changed.
-/// - [[draw_pages]] draws a workbook as it is printed, and [[draw_range]] some cells with their headings.
+/// - [[draw_pages]] draws a workbook as it is printed, [[Printing]] does that some pages at a time, and [[draw_range]] draws some
+///   cells with their headings.
 /// - [[Looks]] and [[Metrics]] are the same facts without anything drawn. Both have an `update` to call after each change.
 /// - [[resolve_chart]] gives a chart the values that its cells have now, [[draw_chart]] draws it, [[chart_scale]] and
 ///   [[chart_colors]] say what its axes and series look like. [[slicer_places]] and [[first_tile]] say where the parts of a

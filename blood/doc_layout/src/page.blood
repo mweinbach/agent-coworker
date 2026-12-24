@@ -22,11 +22,14 @@ pub struct Placed {
 pub fn Placed.into_laid_out(move p: Placed) -> drawing.LaidOut {
     let Placed { pages, pictures, total, notes } = move p
     let out = drawing.LaidOut { pictures, total, notes }
-    for page in move pages {
-        let PlacedPage { index, page, .. } = move page
-        out.pages.push(drawing.LaidOutPage { index, label: "Page ${index + 1}", page })
-    }
+    for page in move pages { out.pages.push(PlacedPage.into_page(move page)) }
     out
+}
+
+/// The page with a label for people.
+pub fn PlacedPage.into_page(move p: PlacedPage) -> drawing.LaidOutPage {
+    let PlacedPage { index, page, .. } = move p
+    drawing.LaidOutPage { index, label: "Page ${index + 1}", page }
 }
 
 /// Lays out a document and draws the pages that were asked for.
@@ -152,23 +155,33 @@ pub fn Pages.notes(p: Pages) -> Vec<str> {
     out.to_vec_cloned()
 }
 
+/// A page that was drawn, before the pages know about it.
+struct DrawnPage {
+    page: PlacedPage
+    /// See [[Painter.wanted]].
+    wanted: Vec<str>
+    /// What can't be drawn.
+    said: Vec<str>
+}
+
 /// Draws a page, and once more when it has pictures that nobody read before.
 fn Pages.paint_one(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64) -> PlacedPage
     needs { drawing_fonts.FontFiles } {
     p.make_ready_for(mut fonts, s, index)
-    let c = p.paint_sheet(mut fonts, s, index)
-    if !c.wanted.is_empty() {
-        for part in c.wanted { p.shown.read(mut fonts, s.docx, part) }
-        c = p.paint_sheet(mut fonts, s, index)
+    let drawn = fonts.with_reader() { mut r => p.draw_page(mut r, s, index) }
+    if !drawn.wanted.is_empty() {
+        for part in drawn.wanted { p.shown.read(mut fonts, s.docx, part) }
+        drawn = fonts.with_reader() { mut r => p.draw_page(mut r, s, index) }
     }
-    p.sheets[index].said = p.told.take()
+    p.keep_drawn(index, move drawn)
+}
+
+/// Remembers what can't be drawn on a page.
+fn Pages.keep_drawn(mut p: Pages, index: u64, move drawn: DrawnPage) -> PlacedPage {
+    let DrawnPage { page, said, .. } = move drawn
+    p.sheets[index].said = p.told.places_of(said)
     p.sheets[index].is_checked = true
-    let section = p.section_of(index)
-    let page = drawing.Page { width: section.width, height: section.height }
-    c.go_to(.Under)
-    page.ops = std.mem.take(mut c.ops)
-    for i in 1..4 { page.ops.append_move(std.mem.take(mut c.layers[i])) }
-    PlacedPage { index, number: p.number(index) ?? "", page, lines: std.mem.take(mut c.lines), boxes: std.mem.take(mut c.boxes) }
+    page
 }
 
 /// Lays out again what is on a page and isn't known anymore.
@@ -195,18 +208,36 @@ fn Pages.make_ready_for(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Sour
     let _ = p.told.take()
 }
 
-fn Pages.paint_sheet(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64) -> Painter needs { drawing_fonts.FontFiles } {
-    let told = std.mem.take(mut p.told)
-    told.said = []
-    let shown = std.mem.replace(mut p.shown, Shelf.new())
-    let c = Painter { shown, told, frame: Frame.of(p.section_of(index)), has_places: p.options.places }
-    p.draw(mut fonts, s, index, mut c)
-    p.told = std.mem.take(mut c.told)
-    p.shown = std.mem.replace(mut c.shown, Shelf.new())
-    c
+/// Whether [[Pages.make_ready_for]] has nothing to do for a page.
+fn Pages.is_ready_for(p: Pages, s: Source, index: u64) -> bool {
+    let sheet = p.sheets[index]
+    for item in sheet.items {
+        if item.kind == .Object { continue }
+        if p.block_at(s, sheet, item) is .Some(block) {
+            let e = p.entry(BlockAt { note: item.note, block })
+            if !e.is_known || e.width != item.width { return false }
+        }
+    }
+    for n in sheet.notes { if p.notes.get_view(n.id) is .Some(size) { if size.width != n.width { return false } } }
+    true
 }
 
-fn Pages.draw(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64, mut c: Painter) needs { drawing_fonts.FontFiles } {
+/// Draws a page that is ready, without changing anything.
+fn Pages.draw_page(p: Pages, mut fonts: drawing_text.FontReader, s: Source, index: u64) -> DrawnPage {
+    let section = p.section_of(index)
+    let c = Painter { found: p.shown.found, frame: Frame.of(section), has_places: p.options.places }
+    p.draw(mut fonts, s, index, mut c)
+    let page = drawing.Page { width: section.width, height: section.height }
+    c.go_to(.Under)
+    page.ops = std.mem.take(mut c.ops)
+    for i in 1..4 { page.ops.append_move(std.mem.take(mut c.layers[i])) }
+    DrawnPage {
+        page: PlacedPage { index, number: p.number(index) ?? "", page, lines: std.mem.take(mut c.lines), boxes: std.mem.take(mut c.boxes) },
+        wanted: std.mem.take(mut c.wanted), said: std.mem.take(mut c.told.all),
+    }
+}
+
+fn Pages.draw(p: Pages, mut fonts: drawing_text.FontReader, s: Source, index: u64, mut c: Painter) {
     let sheet = p.sheets[index]
     let section = p.section_of(index)
     let env = p.env(s)
@@ -237,8 +268,8 @@ fn Pages.draw(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, index: u64
 
 /// Draws a header or a footer.
 fn Pages.draw_band(
-    p: Pages, mut fonts: drawing_text.TextFonts, env: Env, section: doc_files.Section, which: doc_files.Which, side: Side, context: Context, mut c: Painter,
-) needs { drawing_fonts.FontFiles } {
+    p: Pages, mut fonts: drawing_text.FontReader, env: Env, section: doc_files.Section, which: doc_files.Which, side: Side, context: Context, mut c: Painter,
+) {
     let .Some(part) = part_for(section, which, side) else { return }
     for band in p.bands {
         if band.part != part { continue }
@@ -250,7 +281,7 @@ fn Pages.draw_band(
     }
 }
 
-fn Pages.draw_item(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, sheet: Sheet, item: Item, mut c: Painter) needs { drawing_fonts.FontFiles } {
+fn Pages.draw_item(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, item: Item, mut c: Painter) {
     let .Some(block) = p.block_at(s, sheet, item) else { return }
     let (env, context) = (p.env(s), p.context_of(item.note))
     let e = p.entry(BlockAt { note: item.note, block })
@@ -280,8 +311,8 @@ fn Pages.draw_item(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, sheet
     }
 }
 
-fn Pages.draw_notes(p: Pages, mut fonts: drawing_text.TextFonts, s: Source, sheet: Sheet, section: doc_files.Section, mut c: Painter)
-    needs { drawing_fonts.FontFiles } {
+fn Pages.draw_notes(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, section: doc_files.Section, mut c: Painter)
+    {
     if sheet.notes.is_empty() { return }
     let left = section.margins.left
     let y = section.height - section.margins.bottom - sheet.notes_height

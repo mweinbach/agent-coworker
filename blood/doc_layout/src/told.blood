@@ -25,5 +25,12 @@ fn Told.say(mut t: Told, message: str) {
     if !t.said.contains(place.to_u32()) { t.said.push(place.to_u32()) }
 }
 
+/// The places of messages, as in `said`.
+fn Told.places_of(mut t: Told, messages: Vec<str>) -> Vec<u32> {
+    let kept = t.take()
+    for m in messages { t.say(m) }
+    std.mem.replace(mut t.said, move kept)
+}
+
 /// Gives what was said since the last time.
 fn Told.take(mut t: Told) -> Vec<u32> { std.mem.replace(mut t.said, []) }

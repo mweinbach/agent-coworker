@@ -8,6 +8,7 @@ const COMMON_CHARS: u64 = 0x250
 const RECENT_FAMILIES: u64 = 16
 /// Room for this many clusters, glyphs and so on is kept from one paragraph to the next.
 const KEPT_ROOM: u64 = 16384
+/// The place of a face that nothing was read of.
 const NOT_READ: u64 = 0xffff_ffff
 
 /// The fonts that text is laid out with, and what was read of them. Make one and keep it. It belongs to its book: for
@@ -52,13 +53,9 @@ pub fn TextFonts.new(move book: drawing_fonts.FontBook) -> TextFonts {
     TextFonts { book, places: [], shapers: [], maps: [], recent: [], features, work: Work {}, pictures: std.BTreeMap.new<u64, Option<drawing_fonts.GlyphPicture>>(), picture_bytes: 0 }
 }
 
-/// The face for a family, which is asked for with every style of every text.
-fn TextFonts.face(mut f: TextFonts, family: str, emphasis: drawing_fonts.Emphasis) -> drawing.FaceId needs { drawing_fonts.FontFiles } {
-    for k in f.recent { if k.emphasis == emphasis && k.family == family { return k.face } }
-    let face = f.book.face(family, emphasis)
-    if f.recent.len() >= RECENT_FAMILIES { f.recent.clear() }
-    f.recent.push(KnownFace { family: family.clone(), emphasis, face })
-    face
+fn remember(mut recent: Vec<KnownFace>, move known: KnownFace) {
+    if recent.len() >= RECENT_FAMILIES { recent.clear() }
+    recent.push(known)
 }
 
 /// The place of a face in `shapers` and `maps`. Its tables are read the first time.
@@ -120,6 +117,7 @@ fn find_glyph(font: drawing_fonts.Font, old: OldArabic, c: u32) -> u32 {
 /// The glyph of a character in the face at this place, or 0.
 @inline
 fn TextFonts.glyph(f: TextFonts, place: u64, c: u32) -> u32 {
+    if place == NOT_READ { return 0 }
     let map = f.maps[place]
     if c.to_u64() < map.common.len() { return map.common[c.to_u64()] }
     find_glyph(f.book.font(map.id), map.old_arabic, c)

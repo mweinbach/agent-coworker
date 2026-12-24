@@ -1,0 +1,88 @@
+// The PDF page by page, for those who don't want to have all pages in memory, or to wait until all are written.
+
+namespace drawing_pdf
+
+/// Pages wait until there's this much for several threads to compress.
+const MOST_WAITING: u64 = 8 * 1024 * 1024
+
+/// A PDF that is written page by page. The bytes are the same as those of [[write]].
+///
+/// ```blood
+/// let w = PageWriter.new(count)
+/// for page in pages { w.add(page, pictures, fonts, mut shadows) }
+/// while w.write_rest(pictures, fonts) { /* Look at whether to stop. */ }
+/// let bytes = PageWriter.finish(move w, pictures, fonts, info)?
+/// ```
+///
+/// Now and then, [[PageWriter.compress]] can do a part of the work on several threads.
+pub struct PageWriter {
+    priv writer: Writer
+    /// The number of the object that lists the pages.
+    priv tree: u64
+    /// How many pages, pictures and fonts are written.
+    priv pages: u64
+    priv pictures: u64
+    priv fonts: u64
+}
+
+/// A PDF with this many pages.
+pub fn PageWriter.new(count: u64) -> PageWriter {
+    let w = Writer {}
+    w.file.most_waiting = MOST_WAITING
+    for _ in 0..count { w.page_ids.push(w.file.new_id()) }
+    let tree = w.file.new_id()
+    PageWriter { writer: w, tree, pages: 0, pictures: 0, fonts: 0 }
+}
+
+/// Lets links go to pages by their names. This comes before the first page. When two have the same name, the first one counts.
+pub fn PageWriter.name_pages(mut w: PageWriter, pages: [drawing.LaidOutPage]) {
+    for i in 0..std.num.min(pages.len, w.writer.page_ids.len()) {
+        if pages[i].page.name is .Some(name) && !w.writer.names.contains(name) {
+            w.writer.names.insert(name.clone(), NamedPage { at: i, height: pages[i].page.height })
+        }
+    }
+}
+
+/// Writes the next page. More pages than [[PageWriter.new]] was told are left out.
+pub fn PageWriter.add<F: Fonts, S: Shadows>(mut w: PageWriter, page: drawing.Page, pictures: drawing.Pictures, fonts: F, mut shadows: S) {
+    if w.pages == w.writer.page_ids.len() { return }
+    write_page(mut w.writer, page, w.pages, w.tree, pictures, fonts, mut shadows)
+    w.pages += 1
+}
+
+/// Compresses what was written so far on several threads. The file is the same without this.
+pub fn PageWriter.compress(mut w: PageWriter) needs { std.tasks.Tasks } { w.writer.file.write_waiting_together() }
+
+/// After the last page, writes one of the pictures and fonts that the pages use. False when all are written.
+pub fn PageWriter.write_rest<F: Fonts>(mut w: PageWriter, pictures: drawing.Pictures, fonts: F) -> bool {
+    if w.pictures < w.writer.pictures.len() {
+        w.writer.write_picture(w.pictures, pictures)
+        w.pictures += 1
+        return true
+    }
+    if w.fonts < w.writer.fonts.len() {
+        write_used_font(mut w.writer, w.fonts, fonts)
+        w.fonts += 1
+        return true
+    }
+    false
+}
+
+/// Writes what is left, and gives the bytes of the file.
+pub fn PageWriter.finish<F: Fonts>(move w: PageWriter, pictures: drawing.Pictures, fonts: F, info: Info) -> Vec<u8> fails { Error } {
+    let count = w.writer.page_ids.len()
+    if count == 0 { fail Error { message: "There are no pages to write." } }
+    if w.pages < count { fail Error { message: "Only ${w.pages} of $count pages were written." } }
+    while w.write_rest(pictures, fonts) {}
+    let PageWriter { writer, tree, .. } = move w
+    writer.file.write_waiting()
+    writer.file.most_waiting = 0
+    let body = std.bytes.Bytes.new()
+    body.push_str("<</Type/Pages/Count ")
+    body.push_u64(count)
+    body.push_str("/Kids[")
+    for id in writer.page_ids { push_ref(mut body, id); body.push_byte(' ') }
+    body.push_str("]>>")
+    writer.file.object(tree, body)
+    close_file(move writer, tree, info, count)
+}

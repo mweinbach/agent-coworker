@@ -3,6 +3,8 @@ namespace workbooks
 
 /// The most pages that are drawn at once.
 const MAX_PAGES: u64 = 2000
+/// How many pages of a PDF are drawn and written between two looks at whether somebody cancelled it.
+const PAGES_TOGETHER: u64 = 32
 
 /// Draws some pages of the workbook as it is printed. Only those that are chosen are drawn, and `total` counts all of them.
 pub fn OpenBook.pages(
@@ -29,12 +31,19 @@ pub struct Pdf {
     pub notes: Vec<str> = []
 }
 
+/// Fails when nobody waits for the work anymore.
+fn look(progress: office_files.Progress) fails { Error } { if progress.is_stopped() { fail error(office_files.STOPPED) } }
+
 /// The workbook as a PDF that is called like the file. `choose` gets the number of all pages and says which are wanted, counted
-/// from zero, in the order that they get. Of a range of more than 2,000 pages, only the first ones are there.
+/// from zero, in the order that they get. Of a range of more than 2,000 pages, only the first ones are there. It fails with
+/// [[office_files.STOPPED]] soon after another task stopped it, and compresses on several threads.
 pub fn OpenBook.to_pdf(
-    o: OpenBook, mut fonts: drawing_text.TextFonts, clock: Clock, choose: |u64| -> Result<Vec<u64>, Error>,
-) -> Pdf needs { drawing_fonts.FontFiles } fails { Error } {
-    let total = o.pages(mut fonts, drawing.PageSelection { first: 0, count: 0 }, clock).total
+    o: OpenBook, mut fonts: drawing_text.TextFonts, clock: Clock, progress: office_files.Progress, choose: |u64| -> Result<Vec<u64>, Error>,
+) -> Pdf needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    let printing = sheet_layout.Printing.new(o.book, mut fonts)
+    look(progress)?
+    let total = printing.total()
     let chosen = choose(total)?
     if chosen.is_empty() { fail error("There are no pages to save.") }
     let (first, last) = (chosen[0], chosen[0])
@@ -46,16 +55,39 @@ pub fn OpenBook.to_pdf(
         first = std.num.min(first, at)
         last = std.num.max(last, at)
     }
-    let drawn = o.pages(mut fonts, drawing.PageSelection { first, count: std.num.min(last - first + 1, MAX_PAGES) }, clock)
-    let notes = std.mem.take(mut drawn.notes)
-    if last - first >= MAX_PAGES { notes.push("Only $MAX_PAGES pages are drawn at once.") }
-    let pages: Vec<drawing.LaidOutPage> = []
-    if is_in_order {
-        pages = std.mem.take(mut drawn.pages)
-    } else {
-        for at in chosen { if at - first < drawn.pages.len() { pages.push(drawn.pages[at - first].clone()) } }
+    let end = std.num.min(last + 1, first + MAX_PAGES)
+    let wanted = [at for at in chosen if at < end]
+    let pdf = drawing_text.PdfPages.new(wanted.len())
+    let moment = clock.moment(o.book.date1904)
+    // Pages in another order wait here until all are drawn.
+    let waiting: Vec<drawing.LaidOutPage> = []
+    let at = first
+    while at < end {
+        let part = drawing.PageSelection { first: at, count: std.num.min(PAGES_TOGETHER, end - at) }
+        let drawn = printing.draw(o.book, mut fonts, o, o.name, part, moment)
+        look(progress)?
+        if is_in_order {
+            for page in drawn { pdf.add(mut fonts, page.page, printing.pictures()) }
+            look(progress)?
+            pdf.compress()
+            look(progress)?
+        } else {
+            for page in move drawn { waiting.push(move page) }
+        }
+        at += PAGES_TOGETHER
     }
+    if !is_in_order {
+        for i in 0..wanted.len() {
+            pdf.add(mut fonts, waiting[wanted[i] - first].page, printing.pictures())
+            if i % PAGES_TOGETHER == 0 { pdf.compress() }
+            look(progress)?
+        }
+        pdf.compress()
+    }
+    let notes = printing.notes()
+    if last - first >= MAX_PAGES { notes.push("Only $MAX_PAGES pages are drawn at once.") }
+    while pdf.write_rest(fonts, printing.pictures()) { look(progress)? }
     let info = drawing_pdf.Info { title: .Some(stem_of(o.name)) }
-    let bytes = drawing_text.pages_to_pdf(mut fonts, pages, drawn.pictures, info) catch { drawing_pdf.Error { message } => fail error(message) }
-    Pdf { bytes, pages: pages.len(), notes }
+    let bytes = drawing_text.PdfPages.finish(move pdf, fonts, printing.pictures(), info) catch { drawing_pdf.Error { message } => fail error(message) }
+    Pdf { bytes, pages: wanted.len(), notes }
 }

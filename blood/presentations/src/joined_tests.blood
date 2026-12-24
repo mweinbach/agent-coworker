@@ -25,13 +25,13 @@ fn without_number(problem: str) -> str {
 const SLIDES: str = "[{'title': 'One', 'body': ['a', {'text': 'b', 'level': 2}]}, {'layout': 'table', 'title': 'Two', 'table': [['x', 'y'], [1, 2]]}, {'layout': 'chart', 'title': 'Three', 'chart': {'type': 'column', 'categories': ['a', 'b'], 'series': [{'name': 's', 'values': [1, 2]}]}}, {'layout': 'picture', 'title': 'Four', 'picture': 'photo.png', 'notes': 'Say it'}]"
 
 test "a new deck is one that PowerPoint opens" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         for name in ["new.pptx", "new.ppsx", "new.potx"] { assert std.text.join(powerpoint_problems(made(name, SLIDES)?), "\n") == "" }
     }
 }
 
 test "older decks become ones that PowerPoint opens" {
-    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let all = results("decks.json.gz")?
         let fonts = new_fonts()
         let wrong: Vec<str> = []
@@ -48,7 +48,7 @@ test "older decks become ones that PowerPoint opens" {
 }
 
 /// Uses each function of this package on a file as it is, with all the changes in one batch. Gives what went wrong.
-fn go_through(wanted: std.json.Value) -> str needs { std.sys.Fs, drawing_fonts.FontFiles } fails { Error } {
+fn go_through(wanted: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Fs, drawing_fonts.FontFiles } fails { Error } {
     let bytes = sample(told(wanted, "file"))?
     if wanted.get_view("problem").is_some() { return "" }
     let fonts = new_fonts()
@@ -79,7 +79,7 @@ fn go_through(wanted: std.json.Value) -> str needs { std.sys.Fs, drawing_fonts.F
     ""
 }
 
-fn go_through_from(first: u64) -> str needs { std.sys.Fs, drawing_fonts.FontFiles } fails { Error } {
+fn go_through_from(first: u64) -> str needs { std.tasks.Tasks, std.sys.Fs, drawing_fonts.FontFiles } fails { Error } {
     let all = results("decks.json.gz")?
     let wrong: Vec<str> = []
     let at = first
@@ -91,7 +91,7 @@ fn go_through_from(first: u64) -> str needs { std.sys.Fs, drawing_fonts.FontFile
     std.text.join(wrong, "\n")
 }
 
-test "files go through everything, part 1" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert go_through_from(0)? == "" } }
-test "files go through everything, part 2" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert go_through_from(1)? == "" } }
-test "files go through everything, part 3" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert go_through_from(2)? == "" } }
-test "files go through everything, part 4" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert go_through_from(3)? == "" } }
+test "files go through everything, part 1" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert go_through_from(0)? == "" } }
+test "files go through everything, part 2" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert go_through_from(1)? == "" } }
+test "files go through everything, part 3" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert go_through_from(2)? == "" } }
+test "files go through everything, part 4" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } { assert go_through_from(3)? == "" } }

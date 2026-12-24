@@ -26,8 +26,11 @@
 /// [[Pages.notes]] says what can't be drawn. Only pages that somebody looked at or that [[Pages.check]] drew count for that.
 ///
 /// What is kept: the height of every line and row, and up to 48 drawn pages with at most 256 MB of pictures. The text of a page
-/// is laid out again when it is drawn, which takes a fraction of a millisecond. There are no threads: `TextFonts` changes while
-/// it works, and nothing here takes long enough for it, as only the first layout goes through the whole document.
+/// is laid out again when it is drawn, which takes a fraction of a millisecond.
+///
+/// Whole documents are quicker on several threads. [[Pages.look_ahead]] finds out before [[Pages.go_on]] how large the blocks are,
+/// and [[Painting]] draws many pages. Both give the same as without threads. An editor doesn't need them, as only its first
+/// layout goes through the whole document.
 ///
 /// Different from Rust on purpose:
 /// - Pictures and shapes beside the text are also drawn in headers, footers, cells and notes, where text doesn't go around them.

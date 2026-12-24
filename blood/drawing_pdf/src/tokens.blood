@@ -3,12 +3,12 @@ namespace drawing_pdf
 /// No coordinate goes beyond this. Viewers keep less precise numbers than we do, and nothing this far out is visible.
 const FARTHEST: f64 = 1e9
 
+const UNITS: [u64; 10] = [1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000]
+
 /// Writes `value` with at most `decimals` digits after the point. PDF has no exponents, no infinity and no NaN.
 fn push_number(mut out: std.bytes.Bytes, value: f64, decimals: u64) {
     if !drawing.is_finite(value) { out.push_byte('0'); return }
-    let digits = std.num.min(decimals, 9)
-    let unit: u64 = 1
-    for _ in 0..digits { unit *= 10 }
+    let unit = UNITS[std.num.min(decimals, 9)]
     let size = std.f64.min(std.f64.abs(value), FARTHEST)
     let scaled = std.f64.round(size * unit.to_f64()).to_u64()
     if scaled == 0 { out.push_byte('0'); return }
@@ -53,8 +53,7 @@ fn decimals_for(scale: f64) -> u64 {
 }
 
 fn round_to(value: f64, decimals: u64) -> f64 {
-    let unit: f64 = 1.0
-    for _ in 0..decimals { unit *= 10.0 }
+    let unit = UNITS[std.num.min(decimals, 9)].to_f64()
     std.f64.round(value * unit) / unit
 }
 

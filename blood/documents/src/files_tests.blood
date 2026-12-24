@@ -15,7 +15,7 @@ fn ops_of(text: str) -> Vec<doc_edit.Op> fails { doc_edit.Error, std.json.Bad } 
 const NO_PAGE: str = "pass one page or a range such as '2-4'."
 
 test "a short file is read whole after its outline" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let read = read_file(mut fonts, document("# One\n\ntext\n\n# Two")?, "a.docx", ReadRequest {}, quiet())?
         assert read.starts_with("1 page, 3 blocks, 3 words, 0 tables, 0 pictures, 0 notes\n")
@@ -27,7 +27,7 @@ test "a short file is read whole after its outline" {
 }
 
 test "a file is read by a heading, by pages and by blocks" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let file = document(chapters(4))?
         assert read_file(mut fonts, file, "a.docx", ReadRequest { block: .Some(" chapter 2 "), pages: .Some("9") }, quiet())?.starts_with("Blocks 28-54 of 108.\n")
@@ -41,7 +41,7 @@ test "a file is read by a heading, by pages and by blocks" {
 }
 
 test "older files say what can be done with them" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let stays = "This file stays as it is: doc_edit saves changes as a new .docx.\n"
         assert read_file(mut fonts, bytes_of(RICH), "a.RTF", ReadRequest {}, quiet())?.starts_with("${stays}2 pages, ")
@@ -52,7 +52,7 @@ test "older files say what can be done with them" {
 }
 
 test "older files of all formats become new ones with changes" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let add = "[{'op': 'insert', 'at': 'start', 'markdown': '# Added\\n\\nWith *words*.'}, {'op': 'insert', 'at': 'start', 'blocks': [{'type': 'table_of_contents'}]}]"
         let samples: Vec<(str, Vec<u8>)> = [
@@ -84,7 +84,7 @@ test "older files of all formats become new ones with changes" {
 }
 
 test "nothing is changed when an operation fails" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let ops = ops_of("[{'op': 'insert', 'at': 'end', 'markdown': 'x'}, {'op': 'delete', 'block': 'nothing'}]")?
         assert message_of(try edit_file(mut fonts, document("text")?, "a.docx", "a.docx", ops, doc_edit.EditOptions {}, quiet())) == "operations[1]: There is no block \"nothing\". Read the document again to see the current ids. Nothing was changed."
@@ -104,7 +104,7 @@ test "the names for a change have to fit" {
 }
 
 test "pages are drawn as pictures" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let file = document(chapters(12))?
         let usual = draw_pages(mut fonts, file, DrawRequest { dpi: 36.0 }, quiet())?
@@ -121,7 +121,7 @@ test "pages are drawn as pictures" {
 }
 
 test "every format becomes a PDF" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let fonts = new_fonts()
         let samples: Vec<(str, Vec<u8>)> = [("Plan.docx", document(chapters(3))?), ("a.rtf", bytes_of(RICH)), ("a.odt", open_text()?), ("made-by-textutil.doc", office_fixtures.bytes("made-by-textutil.doc")?)]
         for (name, bytes) in samples {

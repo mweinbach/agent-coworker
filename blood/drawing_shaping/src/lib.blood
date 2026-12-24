@@ -4,6 +4,8 @@
 /// - [[line_breaks]], [[graphemes]] and [[words]] say where text can be taken apart (UAX #14 and #29).
 /// - [[read_face]] reads the tables of a font once, and [[shape]] and [[shape_text]] use it for one run after the other. Whoever
 ///   has the font implements [[Glyphs]] for it.
+/// - [[shape_prepared]] does the same without changing the face, so that several threads can share it. It gives nothing until
+///   [[Face.prepare]] was called for that kind of text.
 ///
 /// Different from Rust on purpose:
 /// - Only text that runs horizontally is shaped, and a feature is on or off for the whole text.

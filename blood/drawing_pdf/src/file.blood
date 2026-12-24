@@ -5,6 +5,9 @@ const OBJECTS_TOGETHER: u64 = 200
 
 const COMPRESSION: u8 = 6
 
+/// Streams that one thread compresses, one after the other.
+const STREAMS_TOGETHER: u64 = 4
+
 @derive(Copy)
 enum Place { Missing, At(u64), Within { stream: u64, index: u64 } }
 
@@ -12,9 +15,13 @@ enum Place { Missing, At(u64), Within { stream: u64, index: u64 } }
 @derive(Copy)
 struct SmallObject { id: u64, from: u64, to: u64 }
 
+/// A stream that isn't in the file yet. `filter` is empty for one that has to be compressed first.
+struct WaitingStream { id: u64, entries: Vec<u8>, filter: str, data: Vec<u8>, is_ready: bool }
+
 /// The PDF as it's written. An object gets its number first, so others can point to it before it's there.
 ///
-/// Streams go out at once. All other objects wait for the end, as they are packed into compressed streams.
+/// Streams go out at once, or as soon as there are enough of them to be compressed together. All other objects wait for the
+/// end, as they are packed into compressed streams.
 struct File {
     out: std.bytes.Bytes
     places: Vec<Place>
@@ -22,6 +29,11 @@ struct File {
     small_objects: Vec<SmallObject> = []
     /// What was written with `shared` or `shared_stream`. The keys come from files, so this is sorted.
     known: std.BTreeMap<Vec<u8>, u64> = std.BTreeMap.new<Vec<u8>, u64>()
+    /// Streams in the order in which they'll be in the file, and the size of their data.
+    waiting: Vec<WaitingStream> = []
+    waiting_bytes: u64 = 0
+    /// Streams wait until they have more bytes than this. With 0 none has to.
+    most_waiting: u64 = 0
     scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
 }
 
@@ -62,16 +74,69 @@ fn File.compress(mut f: File, data: [u8]) -> Vec<u8> {
 
 /// Adds a stream and compresses it. `entries` is the rest of its dictionary.
 fn File.stream(mut f: File, id: u64, entries: [u8], data: [u8]) {
-    let packed = f.compress(data)
-    if packed.len() + 20 < data.len() {
-        f.stored_stream(id, entries, "/Filter/FlateDecode", packed)
-    } else {
-        f.stored_stream(id, entries, "", data)
+    if f.most_waiting > 0 {
+        f.wait(WaitingStream { id, entries: entries.to_vec(), filter: "", data: data.to_vec(), is_ready: false })
+        return
     }
+    let packed = f.compress(data)
+    f.push_packed(id, entries, packed, data)
 }
 
 /// Adds a stream as it is.
 fn File.stored_stream(mut f: File, id: u64, entries: [u8], filter: str, data: [u8]) {
+    if f.waiting.is_empty() { f.push_stream(id, entries, filter, data) } else {
+        f.wait(WaitingStream { id, entries: entries.to_vec(), filter: filter.clone(), data: data.to_vec(), is_ready: true })
+    }
+}
+
+fn File.wait(mut f: File, move one: WaitingStream) {
+    f.waiting_bytes += one.data.len()
+    f.waiting.push(one)
+    if f.waiting_bytes > f.most_waiting { f.write_waiting() }
+}
+
+/// Compresses the streams that wait, and puts them into the file.
+fn File.write_waiting(mut f: File) {
+    for one in std.mem.take(mut f.waiting) {
+        if one.is_ready { f.push_stream(one.id, one.entries, one.filter, one.data) } else {
+            let packed = f.compress(one.data)
+            f.push_packed(one.id, one.entries, packed, one.data)
+        }
+    }
+    f.waiting_bytes = 0
+}
+
+/// The same on several threads. The file is the same for any number of them.
+fn File.write_waiting_together(mut f: File) needs { std.tasks.Tasks } {
+    let waiting = std.mem.take(mut f.waiting)
+    let starts: Vec<u64> = [i * STREAMS_TOGETHER for i in 0..(waiting.len() + STREAMS_TOGETHER - 1) / STREAMS_TOGETHER]
+    let all = std.tasks.par_map_dynamic(starts, 1) { from =>
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let some: Vec<Vec<u8>> = []
+        for one in waiting[from..std.num.min(from + STREAMS_TOGETHER, waiting.len())] {
+            let out: Vec<u8> = []
+            if !one.is_ready { std.compress.deflate.deflate_zlib_level_with_scratch_into(one.data, COMPRESSION, mut scratch, mut out) }
+            some.push(move out)
+        }
+        some
+    }
+    let i: u64 = 0
+    for some in all {
+        for packed in some {
+            let one = waiting[i]
+            if one.is_ready { f.push_stream(one.id, one.entries, one.filter, one.data) } else { f.push_packed(one.id, one.entries, packed, one.data) }
+            i += 1
+        }
+    }
+    f.waiting_bytes = 0
+}
+
+/// Puts a stream into the file: compressed, unless that takes more room.
+fn File.push_packed(mut f: File, id: u64, entries: [u8], packed: [u8], data: [u8]) {
+    if packed.len + 20 < data.len { f.push_stream(id, entries, "/Filter/FlateDecode", packed) } else { f.push_stream(id, entries, "", data) }
+}
+
+fn File.push_stream(mut f: File, id: u64, entries: [u8], filter: str, data: [u8]) {
     f.places[id] = .At(f.out.len())
     f.out.push_u64(id)
     f.out.push_str(" 0 obj\n<<")

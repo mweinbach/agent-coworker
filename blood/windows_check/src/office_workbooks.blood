@@ -2,12 +2,12 @@ namespace windows_check
 
 /// The biggest entry points of `workbooks`, so that they are compiled.
 fn check_workbooks() {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
         check_whole_workbooks() catch { workbooks.Error { .. } => return }
     }
 }
 
-fn check_whole_workbooks() needs { drawing_fonts.FontFiles } fails { workbooks.Error } {
+fn check_whole_workbooks() needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { workbooks.Error } {
     let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
     let progress = office_files.Progress.new()
     let clock = workbooks.Clock {}
@@ -18,7 +18,7 @@ fn check_whole_workbooks() needs { drawing_fonts.FontFiles } fails { workbooks.E
     let _ = workbooks.convert_with_fonts(bytes.clone(), "a.csv", .Keep, progress, mut fonts)?
     let own = workbooks.open_with_fonts(bytes.clone(), "a.csv", clock, progress, mut fonts)?
     let _ = own.range(mut fonts, .None, .None, drawing.PageSelection { first: 0, count: 1 }, clock)?
-    let _ = own.to_pdf(mut fonts, clock) { _ => .Ok([0]) }?
+    let _ = own.to_pdf(mut fonts, clock, progress) { _ => .Ok([0]) }?
     let _ = workbooks.answer(own.book, workbooks.Question {})?
     let _ = own.has_macros() || own.needs_new_name()
     for output in ["a.xlsx", "a.tsv"] { let _ = workbooks.save_as(bytes.clone(), "a.csv", output, .None, clock, progress, mut fonts)? }

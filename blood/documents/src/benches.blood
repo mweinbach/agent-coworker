@@ -19,6 +19,53 @@ priv fn long_document() -> Vec<u8> {
     made.bytes.clone()
 }
 
+/// A file with this body.
+priv fn file_with(body: str) -> Vec<u8> {
+    let parts: Vec<(str, str)> = [("word/document.xml", "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>$body<w:p/></w:body></w:document>")]
+    office_files.build_package(parts) catch { office_files.Error { .. } => [] }
+}
+
+/// About 400 pages of text where every other word has another font, size or color.
+priv fn long_looks() -> Vec<u8> {
+    let looks = [
+        "<w:b/>", "<w:i/>", "<w:u w:val=\"single\"/>", "<w:strike/>", "<w:color w:val=\"C80000\"/>", "<w:color w:val=\"005AA0\"/>",
+        "<w:highlight w:val=\"yellow\"/>", "<w:b/><w:i/>",
+    ]
+    let families = ["Arial", "Times New Roman", "Courier New", "Georgia"]
+    let words = WORDS.trim().split(" ")
+    let out = ""
+    for n in 0..5000 {
+        out.push("<w:p><w:pPr><w:spacing w:after=\"120\"/></w:pPr>")
+        for i in 0..words.len() {
+            let family = families[(n + i / 3) % 4]
+            let look = "<w:rFonts w:ascii=\"$family\" w:hAnsi=\"$family\"/>${looks[(n + i) % 8]}<w:sz w:val=\"${18 + i % 5 * 2}\"/>"
+            out.push("<w:r><w:rPr>$look</w:rPr><w:t xml:space=\"preserve\">${words[i]} ${words[i]} </w:t></w:r>")
+        }
+        out.push("</w:p>")
+    }
+    file_with(out)
+}
+
+/// About 750 pages with a table of 120,000 cells that have borders.
+priv fn long_borders() -> Vec<u8> {
+    let out = "<w:tbl><w:tblPr><w:tblBorders>"
+    for side in ["top", "left", "bottom", "right", "insideH", "insideV"] { out.push("<w:$side w:val=\"single\" w:sz=\"4\" w:color=\"808080\"/>") }
+    out.push("</w:tblBorders></w:tblPr><w:tblGrid>")
+    for _ in 0..6 { out.push("<w:gridCol w:w=\"1500\"/>") }
+    out.push("</w:tblGrid>")
+    for n in 0..20_000 {
+        out.push("<w:tr>")
+        for i in 0..6 {
+            let own = if (n + i) % 7 == 0 { "<w:bottom w:val=\"double\" w:sz=\"8\" w:color=\"C80000\"/>" } else { "" }
+            out.push("<w:tc><w:tcPr><w:tcW w:w=\"1500\" w:type=\"dxa\"/><w:tcBorders>$own</w:tcBorders></w:tcPr>")
+            out.push("<w:p><w:r><w:t>${n * 7 % 1000}.$i light rooms</w:t></w:r></w:p></w:tc>")
+        }
+        out.push("</w:tr>")
+    }
+    out.push("</w:tbl>")
+    file_with(out)
+}
+
 /// A table with 50,000 cells.
 priv fn long_table() -> Vec<u8> {
     let row = "\\trowd"
@@ -52,16 +99,24 @@ pub fn bench_blocks_of_a_long_table(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_three_pages_of_a_long_text(mut b: std.perf.Bencher) -> u64 {
     let request = ReadRequest { pages: .Some("500-502") }
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
         again_and_again(mut b, long_document()) { bytes, fonts => try { read_file(mut fonts, bytes, "a.docx", request, office_files.Progress.new())?.len() } catch { Error { .. } => 0 } }
     }
 }
 
-pub fn bench_pdf_of_a_long_text(mut b: std.perf.Bencher) -> u64 {
-    provide { drawing_fonts.FontFiles.Nothing } {
-        again_and_again(mut b, long_document()) { bytes, fonts => try { to_pdf(mut fonts, bytes, "a.docx", "all", office_files.Progress.new())?.bytes.len() } catch { Error { .. } => 0 } }
+/// Makes a PDF with fonts that are read already, on one thread, as this package can't have more. With all of a computer it's quicker.
+priv fn time_pdf(mut b: std.perf.Bencher, bytes: Vec<u8>) -> u64 {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
+        again_and_again(mut b, bytes) { file, fonts => try { to_pdf(mut fonts, file, "a.docx", "all", office_files.Progress.new())?.bytes.len() } catch { Error { .. } => 0 } }
     }
 }
+
+// These are the documents of the test `speed` in `blood_interop/documents.rs`, which measures Rust.
+pub fn bench_pdf_of_a_long_text(mut b: std.perf.Bencher) -> u64 { time_pdf(mut b, long_document()) }
+
+pub fn bench_pdf_of_many_looks(mut b: std.perf.Bencher) -> u64 { time_pdf(mut b, long_looks()) }
+
+pub fn bench_pdf_of_a_table_with_borders(mut b: std.perf.Bencher) -> u64 { time_pdf(mut b, long_borders()) }
 
 pub fn bench_contents_of_a_long_text(mut b: std.perf.Bencher) -> u64 {
     let spec = doc_edit.NewDocument { table_of_contents: true, markdown: .Some(long_text()) }

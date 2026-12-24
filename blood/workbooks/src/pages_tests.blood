@@ -44,21 +44,37 @@ fn first_pages(count: u64) -> Vec<u64> {
 }
 
 test "a workbook as a PDF" {
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
         let own = open_with_fonts(long_text(400), "/a/The plan.csv", NOON, going(), mut fonts)?
-        let all = own.to_pdf(mut fonts, NOON) { total => .Ok(first_pages(total)) }?
+        let all = own.to_pdf(mut fonts, NOON, going()) { total => .Ok(first_pages(total)) }?
         assert all.pages > 4 && std.bytes.starts_with(all.bytes, b"%PDF-")
-        let two = own.to_pdf(mut fonts, NOON) { _ => .Ok([3, 1]) }?
+        let two = own.to_pdf(mut fonts, NOON, going()) { _ => .Ok([3, 1]) }?
         assert two.pages == 2 && two.bytes.len() < all.bytes.len()
-        let twice = own.to_pdf(mut fonts, NOON) { _ => .Ok([1, 1, 1]) }?
+        let twice = own.to_pdf(mut fonts, NOON, going()) { _ => .Ok([1, 1, 1]) }?
         assert twice.pages == 3
-        let empty = try { own.to_pdf(mut fonts, NOON) { _ => .Ok([]) }? }
+        let empty = try { own.to_pdf(mut fonts, NOON, going()) { _ => .Ok([]) }? }
         assert words(empty) == "There are no pages to save."
-        let behind = try { own.to_pdf(mut fonts, NOON) { total => .Ok([total]) }? }
+        let behind = try { own.to_pdf(mut fonts, NOON, going()) { total => .Ok([total]) }? }
         assert words(behind) == "There are only ${all.pages} pages."
-        let refused = try { own.to_pdf(mut fonts, NOON) { _ => .Err(error("'pages' is not valid.")) }? }
+        let refused = try { own.to_pdf(mut fonts, NOON, going()) { _ => .Err(error("'pages' is not valid.")) }? }
         assert words(refused) == "'pages' is not valid."
+        let stopped = office_files.Progress.new()
+        stopped.stop()
+        assert words(try { own.to_pdf(mut fonts, NOON, stopped) { total => .Ok(first_pages(total)) }? }) == office_files.STOPPED
+        // The pages are in the order that was asked for, also over more than one step.
+        let many = open_with_fonts(long_text(4000), "/a/Many.csv", NOON, going(), mut fonts)?
+        let ways: [Vec<u64>; 2] = [first_pages(70), first_pages(70)]
+        ways[1].reverse()
+        let sizes: Vec<u64> = []
+        for way in ways {
+            let made = many.to_pdf(mut fonts, NOON, going()) { _ => .Ok(way.clone()) }?
+            let drawn = many.pages(mut fonts, drawing.PageSelection { first: 0, count: 70 }, NOON)
+            let sorted = [drawn.pages[i].clone() for i in way]
+            assert made.bytes == drawing_text.pages_to_pdf(mut fonts, sorted, drawn.pictures, drawing_pdf.Info { title: .Some("Many") })?
+            sizes.push(made.pages)
+        }
+        assert sizes == [70, 70]
     }
 }
 

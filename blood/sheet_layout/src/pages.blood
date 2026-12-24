@@ -268,8 +268,96 @@ fn fits(metrics: Metrics, move cutters: AreaCutters, area: sheet_model.Area, fit
         && (fit.down == 0 || cutters.rows.cut(metrics, area.top, area.bottom).len() <= fit.down.to_u64())
 }
 
+/// The printed pages of a workbook, drawn some at a time. The workbook has to stay the same meanwhile.
+pub struct Printing {
+    priv painter: Painter
+    priv plans: Vec<SheetPlan>
+    priv total: u64
+    /// The place in `plans` that the painter is ready for.
+    priv ready: Option<u64>
+}
+
+/// Finds out which pages there are. Nothing is drawn yet.
+pub fn Printing.new(book: sheet_model.Workbook, mut fonts: drawing_text.TextFonts) -> Printing needs { drawing_fonts.FontFiles } {
+    let notes: std.BTreeSet<str> = std.BTreeSet.new()
+    for note in book.notes { notes.insert(note.clone()) }
+    let hidden: u64 = 0
+    for s in book.sheets { if s.visibility != .Visible { hidden += 1 } }
+    if hidden > 0 { notes.insert("$hidden hidden sheet(s) are not drawn.") }
+    let out = Printing { painter: Painter { notes }, plans: [], total: 0, ready: .None }
+    for index in 0..book.sheets.len() {
+        let sheet = book.sheets[index]
+        if sheet.visibility != .Visible { continue }
+        let metrics = Metrics.new()
+        metrics.update(book, sheet, mut fonts, mut out.painter.looks.formats)
+        let plan = plan_sheet(book, index.to_u32(), metrics)
+        if plan.is_cut_off { out.painter.notes.insert("Only a part of ${sheet.name} is drawn, as its print area is too large.") }
+        out.total += plan.pages
+        out.plans.push(plan)
+    }
+    if out.total == 0 {
+        out.total = 1
+        out.plans = []
+        out.painter.notes.insert("The workbook has nothing to draw.")
+    }
+    out
+}
+
+/// How many pages there are. An empty workbook has one.
+pub fn Printing.total(p: Printing) -> u64 { p.total }
+
+/// Draws the selected pages. Going from sheet to sheet costs the most, so ask for the pages in their order. `file_name` is for
+/// headers and footers, and `moment` is the time of the drawing.
+pub fn Printing.draw<S: PictureFiles>(
+    mut p: Printing
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    file_name: str
+    selection: drawing.PageSelection
+    moment: sheet_formulas.Moment
+) -> Vec<drawing.LaidOutPage> needs { drawing_fonts.FontFiles } {
+    let out: Vec<drawing.LaidOutPage> = []
+    if p.plans.is_empty() {
+        if selection.contains(0) { out.push(drawing.LaidOutPage { index: 0, label: "Empty workbook", page: drawing.Page { width: 612.0, height: 792.0 } }) }
+        return out
+    }
+    let first: u64 = 0
+    for at in 0..p.plans.len() {
+        let plan = p.plans[at]
+        let sheet = book.sheets[plan.sheet.to_u64()]
+        let start = if selection.first > first { std.num.min(selection.first - first, plan.pages) } else { 0 }
+        for i in start..plan.pages {
+            if !selection.contains(first + i) { break }
+            let .Some(planned) = plan.page(i, sheet.page.over_then_down) else { break }
+            if p.ready != .Some(at) {
+                p.painter.looks = Looks.new()
+                p.painter.metrics = Metrics.new()
+                p.painter.update(book, plan.sheet, mut fonts, moment)
+                for note in p.painter.looks.notes() { p.painter.notes.insert(note.clone()) }
+                p.ready = .Some(at)
+            }
+            let facts = MarginFacts { page: first + i + 1, pages: p.total, sheet: sheet.name.clone(), file: file_name.clone(), now: moment.now }
+            let area = sheet_model.Area.new(planned.rows.first, planned.cols.first, planned.rows.last, planned.cols.last)
+            out.push(drawing.LaidOutPage {
+                index: first + i
+                label: "${sheet.name}, page ${i + 1} ($area)"
+                page: p.painter.draw_page(book, mut fonts, files, plan, planned, facts)
+            })
+        }
+        first += plan.pages
+    }
+    out
+}
+
+/// The pictures that the pages so far name.
+pub fn Printing.pictures(p: Printing) -> view drawing.Pictures { p.painter.pictures.all }
+
+/// What the pages so far leave out or replace, in plain words.
+pub fn Printing.notes(p: Printing) -> Vec<str> { p.painter.notes.to_vec_cloned() }
+
 /// Lays out the selected pages of a workbook as they would be printed. `file_name` is for headers and footers, and `moment` is
-/// the time of the drawing.
+/// the time of the drawing. See [[Printing]] for some pages at a time.
 pub fn draw_pages<S: PictureFiles>(
     book: sheet_model.Workbook
     mut fonts: drawing_text.TextFonts
@@ -278,65 +366,12 @@ pub fn draw_pages<S: PictureFiles>(
     selection: drawing.PageSelection
     moment: sheet_formulas.Moment
 ) -> drawing.LaidOut needs { drawing_fonts.FontFiles } {
-    let notes: std.BTreeSet<str> = std.BTreeSet.new()
-    for note in book.notes { notes.insert(note.clone()) }
-    let hidden: u64 = 0
-    for s in book.sheets { if s.visibility != .Visible { hidden += 1 } }
-    if hidden > 0 { notes.insert("$hidden hidden sheet(s) are not drawn.") }
-    let out = drawing.LaidOut { pictures: drawing.Pictures.new() }
-    let painter = Painter { notes }
-    let plans: Vec<SheetPlan> = []
-    for index in 0..book.sheets.len() {
-        let sheet = book.sheets[index]
-        if sheet.visibility != .Visible { continue }
-        let metrics = Metrics.new()
-        metrics.update(book, sheet, mut fonts, mut painter.looks.formats)
-        let plan = plan_sheet(book, index.to_u32(), metrics)
-        if plan.is_cut_off { painter.notes.insert("Only a part of ${sheet.name} is drawn, as its print area is too large.") }
-        out.total += plan.pages
-        plans.push(plan)
-    }
-    let is_empty = out.total == 0
-    if is_empty {
-        out.total = 1
-        painter.notes.insert("The workbook has nothing to draw.")
-        if selection.contains(0) { out.pages.push(drawing.LaidOutPage { index: 0, label: "Empty workbook", page: drawing.Page { width: 612.0, height: 792.0 } }) }
-    }
-    let first: u64 = 0
-    let is_full = false
-    for plan in plans {
-        let sheet = book.sheets[plan.sheet.to_u64()]
-        let start = if selection.first > first { std.num.min(selection.first - first, plan.pages) } else { 0 }
-        let is_ready = false
-        for i in start..plan.pages {
-            if !selection.contains(first + i) { break }
-            if out.pages.len() >= MAX_PAGES {
-                is_full = true
-                break
-            }
-            let .Some(planned) = plan.page(i, sheet.page.over_then_down) else { break }
-            if !is_ready {
-                painter.looks = Looks.new()
-                painter.metrics = Metrics.new()
-                painter.update(book, plan.sheet, mut fonts, moment)
-                for note in painter.looks.notes() { painter.notes.insert(note.clone()) }
-                is_ready = true
-            }
-            let facts = MarginFacts { page: first + i + 1, pages: out.total, sheet: sheet.name.clone(), file: file_name.clone(), now: moment.now }
-            let area = sheet_model.Area.new(planned.rows.first, planned.cols.first, planned.rows.last, planned.cols.last)
-            out.pages.push(drawing.LaidOutPage {
-                index: first + i
-                label: "${sheet.name}, page ${i + 1} ($area)"
-                page: painter.draw_page(book, mut fonts, files, plan, planned, facts)
-            })
-        }
-        if is_full { break }
-        first += plan.pages
-    }
-    if is_full { painter.notes.insert("Only $MAX_PAGES pages are drawn at once.") }
-    out.notes = painter.notes.to_vec_cloned()
-    out.pictures = std.mem.replace(mut painter.pictures.all, drawing.Pictures.new())
-    out
+    let printing = Printing.new(book, mut fonts)
+    let first = std.num.min(selection.first, printing.total)
+    let count = std.num.min(selection.count, printing.total - first)
+    if count > MAX_PAGES { printing.painter.notes.insert("Only $MAX_PAGES pages are drawn at once.") }
+    let pages = printing.draw(book, mut fonts, files, file_name, drawing.PageSelection { first, count: std.num.min(count, MAX_PAGES) }, moment)
+    drawing.LaidOut { pages, total: printing.total, notes: printing.notes(), pictures: std.mem.replace(mut printing.painter.pictures.all, drawing.Pictures.new()) }
 }
 
 fn Painter.draw_page<S: PictureFiles>(

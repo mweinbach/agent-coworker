@@ -9,6 +9,8 @@ const MAX_OUTLINE_SLIDES: u64 = 100
 /// Bytes of the slides in one answer.
 const MAX_READ_BYTES: u64 = 60000
 const MAX_ISSUES: u64 = 40
+/// How many pages of a PDF are written before they are compressed together.
+const PAGES_TOGETHER: u64 = 32
 /// Most slides that are drawn in one call.
 pub const MAX_DRAWN_SLIDES: u64 = 8
 
@@ -362,7 +364,7 @@ pub struct PdfFile {
 /// `1-5,9`, `3-`, `last` or `all`.
 pub fn to_pdf(
     mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, pages: str, today: str, progress: office_files.Progress,
-) -> PdfFile needs { drawing_fonts.FontFiles } fails { Error } {
+) -> PdfFile needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     look(progress)?
     let opened = open_with_fonts(mut fonts, bytes, today)?
     let s = Slides.new(opened, take_drawer(mut fonts))
@@ -371,16 +373,24 @@ pub fn to_pdf(
     written?
 }
 
-/// Writes some slides as a PDF. For `pages` see [[to_pdf]].
-pub fn Slides.to_pdf(mut s: Slides, pages: str, info: drawing_pdf.Info, progress: office_files.Progress) -> PdfFile needs { drawing_fonts.FontFiles } fails { Error } {
+/// Writes some slides as a PDF, and compresses it on several threads. For `pages` see [[to_pdf]].
+pub fn Slides.to_pdf(mut s: Slides, pages: str, info: drawing_pdf.Info, progress: office_files.Progress) -> PdfFile needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { Error } {
     let chosen = find_pages(pages, s.len()) catch { PagesError { message, is_outside } => {
         let e = PagesError { message, is_outside }
         fail error("'pages' is not valid: ${e.with_code()}")
     } }
     if chosen.is_empty() { fail error(NO_SLIDES) }
     let drawn = s.lay_out(chosen, progress)?
-    let out = drawing_text.pages_to_pdf(mut s.drawer.fonts, drawn.pages, drawn.pictures, info) catch { drawing_pdf.Error { message } => fail error(message) }
-    look(progress)?
+    let pdf = drawing_text.PdfPages.new(drawn.pages.len())
+    pdf.name_pages(drawn.pages)
+    for i in 0..drawn.pages.len() {
+        pdf.add(mut s.drawer.fonts, drawn.pages[i].page, drawn.pictures)
+        if i % PAGES_TOGETHER == PAGES_TOGETHER - 1 { pdf.compress() }
+        look(progress)?
+    }
+    pdf.compress()
+    while pdf.write_rest(s.drawer.fonts, drawn.pictures) { look(progress)? }
+    let out = drawing_text.PdfPages.finish(move pdf, s.drawer.fonts, drawn.pictures, info) catch { drawing_pdf.Error { message } => fail error(message) }
     let report = "${chosen.len()} page(s), ${(out.len() + 1023) / 1024} KB."
     for note in drawn.notes { report.push("\nNote: $note") }
     PdfFile { bytes: out, page_count: chosen.len(), report }

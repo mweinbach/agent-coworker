@@ -70,6 +70,7 @@ The rules of [blood-port.md](blood-port.md) apply. These matter most here:
 
 - `drawing` holds what a page is made of. Read it first. A layout adds pictures to one `drawing.Pictures`, and steps name them by `PictureId`. Faces are `FaceId`s of one `FontBook`.
 - `drawing_fonts` gives, for a `FaceId`: the family, `x_scale`, whether bold and italic are faked, line metrics, `glyph_of(char)`, the advance, the outline as a `drawing.Path` in font units with y up, the picture of a glyph (emoji), and the raw tables. It loads a font file through a service, `FontFiles`, so that it stays pure. The bundled Noto Sans is always there.
+- Work that several threads can share goes through the service `std.tasks.Tasks`, as in `drawing_text.TextFonts.each` and `drawing_text.PdfPages`. The result is the same for any number of threads. The app provides `std.tasks.PoolTasks`, which needs `.Scheduler`; with `std.tasks.Tasks.Deterministic` it is one thread.
 - `drawing_shaping` works on the raw tables of one face (`GSUB`, `GPOS`, `GDEF`, `kern`, ...) and its glyph lookup and advances, so it doesn't depend on `drawing_fonts`.
 - `drawing_raster` and `drawing_pdf` take glyphs as outlines or as the bytes of a font file with the glyphs used. `drawing_text` joins them with `drawing_fonts` in wave 2.
 - `office_files` has one XML tree for all three formats, with nodes in one list and named by a number, as in the `xml.rs` for Word files. Blood can't hold a borrow into a tree while it changes it.

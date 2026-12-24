@@ -162,7 +162,7 @@ fn is_known(c: u32) -> bool {
 }
 
 /// What depends on the pages.
-fn page_answers(bytes: [u8]) -> Vec<Answer> needs { drawing_fonts.FontFiles } {
+fn page_answers(bytes: [u8]) -> Vec<Answer> needs { std.tasks.Tasks, drawing_fonts.FontFiles } {
     let out: Vec<Answer> = []
     let file = settled(bytes) catch { Error { .. } => return out, office_files.Error { .. } => return out, std.Malformed { .. } => return out }
     let fonts = new_fonts()
@@ -194,7 +194,7 @@ fn without_marks(text: str) -> str {
 }
 
 /// Which answers are others than in Rust.
-fn differences(name: str, files: Vec<Sample>, has_pages: bool) -> str needs { std.sys.Fs, drawing_fonts.FontFiles } fails { std.sys.IoError, std.Malformed } {
+fn differences(name: str, files: Vec<Sample>, has_pages: bool) -> str needs { std.sys.Fs, std.tasks.Tasks, drawing_fonts.FontFiles } fails { std.sys.IoError, std.Malformed } {
     let wanted: std.Map<str, Vec<str>> = std.Map.new()
     for part in office_fixtures.text("interop/documents/$name")?.split("# ") {
         let lines = part.split("\n")
@@ -236,7 +236,7 @@ fn file_in(parts: std.json.Value) -> Vec<u8> fails { office_files.Error } {
 }
 
 test "documents of doc_files read as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let all = office_fixtures.json("${INTEROP}doc_files/documents.json")?
         let (shared, documents) = (all.get("parts")?, all.get("documents")?)
         let files: Vec<Sample> = []
@@ -251,7 +251,7 @@ test "documents of doc_files read as in Rust" {
 }
 
 test "documents of doc_layout read as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let files: Vec<Sample> = []
         for name in std.text.split_whitespace(office_fixtures.text("${INTEROP}doc_layout/names.txt")?) {
             files.push(Sample { name: "$name", bytes: office_fixtures.bytes("${INTEROP}doc_layout/$name.docx")? })
@@ -268,7 +268,7 @@ fn names_of(fixture: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 test "rich text reads as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let files: Vec<Sample> = []
         for name in names_of("doc_rtf.txt")? { files.push(Sample { name: name.clone(), bytes: office_fixtures.bytes("${INTEROP}doc_rtf/source/$name.rtf")? }) }
         assert differences("doc_rtf.txt", files, true)? == ""
@@ -276,7 +276,7 @@ test "rich text reads as in Rust" {
 }
 
 test "older documents read as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let archive = office_files.Archive.open(office_fixtures.bytes("${INTEROP}doc_older/files.zip")?, .Document)?
         let known = archive.names()
         let files: Vec<Sample> = []
@@ -326,7 +326,7 @@ fn odt_files() -> Vec<Sample> needs { std.sys.Fs } fails { std.sys.IoError, std.
 }
 
 test "OpenDocument text reads as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } { assert differences("doc_odt.txt", odt_files()?, true)? == "" }
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } { assert differences("doc_odt.txt", odt_files()?, true)? == "" }
 }
 
 fn edit_options(all: std.json.Value, track: bool) -> doc_edit.EditOptions {
@@ -336,7 +336,7 @@ fn edit_options(all: std.json.Value, track: bool) -> doc_edit.EditOptions {
 }
 
 test "documents of doc_edit read as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let files: Vec<Sample> = []
         for name in ["rich", "foreign"] { files.push(Sample { name: name.clone(), bytes: file_in(office_fixtures.json("${INTEROP}doc_edit/$name.json")?.get("parts")?)? }) }
         let lists = office_fixtures.json("${INTEROP}doc_edit/lists.json")?.get("cases")?
@@ -355,7 +355,7 @@ test "documents of doc_edit read as in Rust" {
 }
 
 test "changed documents read as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let files: Vec<Sample> = []
         let fonts = new_fonts()
         for name in ["rich", "foreign"] {
@@ -374,7 +374,7 @@ test "changed documents read as in Rust" {
 }
 
 test "long documents, tables and links read as in Rust" {
-    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host } {
+    provide { drawing_fonts.FontFiles.Nothing, std.sys.Host, std.tasks.PoolTasks } {
         let all = office_fixtures.json("interop/documents/own.json")?
         let files: Vec<Sample> = []
         let fonts = new_fonts()

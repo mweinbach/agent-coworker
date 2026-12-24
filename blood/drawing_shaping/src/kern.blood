@@ -20,8 +20,8 @@ priv struct KernTable {
     cross: bool = false
     /// Only for fonts with variations.
     varies: bool = false
-    machine: Machine = Machine {}
-    digest: Digest = Digest {}
+    /// The machine of format 1, and where the pairs of each glyph begin.
+    table: AatTable = AatTable { machine: Machine {} }
 }
 
 priv fn read_kern(data: [u8]) -> Kern {
@@ -31,6 +31,7 @@ priv fn read_kern(data: [u8]) -> Kern {
     let apple = u16_at(data, 0) != 0
     let count = if apple { u32_at(data, 4) } else { u16_at(data, 2) }
     let at: u64 = if apple { 8 } else { 4 }
+    let room = MAX_KNOWN_ALL
     for i in 0..count {
         let header: u64 = if apple { 8 } else { 6 }
         if at + header > data.len() { break }
@@ -53,8 +54,14 @@ priv fn read_kern(data: [u8]) -> Kern {
         k.has_cross = k.has_cross || t.cross
         if t.format == 1 {
             k.has_machine = true
-            t.machine = read_kern_machine(data, at + header, end)
-            t.digest = table_digest(data, t.machine)
+            t.table.machine = read_kern_machine(data, at + header, end)
+            t.table.digest = table_digest(data, t.table.machine)
+            t.table.known = class_list(data, t.table.machine, t.table.digest, mut room)
+        }
+        if t.format == 0 {
+            let pairs = at + header + 8
+            let count = u16_at(data, pairs - 8).to_u64()
+            if pairs + count * 6 <= end { t.table.lefts = pair_index(data, pairs, count) }
         }
         k.subtables.push(t)
         at = at + length
@@ -67,12 +74,40 @@ priv fn first_kern_pair(data: [u8], t: KernTable, key: u32) -> u64 {
     let pairs = t.start + t.header + 8
     let count = u16_at(data, pairs - 8).to_u64()
     if pairs + count * 6 > t.end { return pairs + count * 6 }
+    pairs + pair_from(data, pairs, count, t.table.lefts, key) * 6
+}
+
+/// The number of the first pair of each left glyph, for pairs that are sorted. Otherwise the list is empty.
+priv fn pair_index(data: [u8], pairs: u64, count: u64) -> Vec<u32> {
+    if count == 0 || pairs + count * 6 > data.len() { return [] }
+    let last = u16_at(data, pairs + (count - 1) * 6).to_u64()
+    let lefts: Vec<u32> = Vec.with_capacity(last + 2)
+    let before: u32 = 0
+    for i in 0..count {
+        let key = u32_at(data, pairs + i * 6)
+        if key < before { return [] }
+        before = key
+        while lefts.len() <= (key >> 16).to_u64() { lefts.push(i.to_u32()) }
+    }
+    lefts.push(count.to_u32())
+    lefts
+}
+
+/// The number of the first pair that isn't before a key.
+priv fn pair_from(data: [u8], pairs: u64, count: u64, lefts: [u32], key: u32) -> u64 {
     let (low, high) = (0u64, count)
+    if lefts.len() > 0 {
+        let left = (key >> 16).to_u64()
+        if left + 1 >= lefts.len() { return count }
+        low = lefts[left].to_u64()
+        if key & 0xffff == 0 { return low }
+        high = lefts[left + 1].to_u64()
+    }
     while low < high {
         let middle = (low + high) / 2
         if u32_at(data, pairs + middle * 6) < key { low = middle + 1 } else { high = middle }
     }
-    pairs + low * 6
+    low
 }
 
 /// How much closer two glyphs are.
@@ -147,8 +182,7 @@ priv fn apply_kern(f: Face, p: Plan, mut b: Buffer) {
             turned = !turned
         }
         if f.kern.subtables[i].format == 1 {
-            let t = AatTable { machine: f.kern.subtables[i].machine, coverage: 0, flags: 0 }
-            run_machine(f, p, f.kern.data, t, cross, turned, mut b)
+            run_machine(f, p, f.kern.data, f.kern.subtables[i].table, cross, turned, mut b)
         } else if p.kern != 0 {
             kern_pairs(f, p, mut b, cross, i, false)
         }
@@ -162,7 +196,7 @@ priv fn apply_kern(f: Face, p: Plan, mut b: Buffer) {
 /// Whether a subtable has anything for the glyphs of a text.
 priv fn kern_meets(data: [u8], t: KernTable, b: Buffer) -> bool {
     if t.varies || t.vertical { return false }
-    if t.format == 1 { return meets(data, t.machine, t.digest, b) }
+    if t.format == 1 { return meets(data, t.table.machine, t.table.digest, t.table.known, b) }
     for i in 0..b.len {
         if kern_has_left(data, t, b.info[i].glyph) { return true }
     }

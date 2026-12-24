@@ -31,6 +31,8 @@ pub struct Pages {
     budget: u64
     marks: Marks
     uses: Vec<NoteUse>
+    /// The first block that [[Pages.look_ahead]] hasn't seen.
+    ahead: u64
     /// The last blocks of all sections but the last.
     section_ends: Vec<u64>
     sections: Vec<doc_files.Section>
@@ -81,7 +83,7 @@ pub struct Pages {
 
 pub fn Pages.new() -> Pages {
     Pages {
-        options: Options {}, told: Told {}, budget: 0, marks: Marks.new(), uses: [], section_ends: [], sections: [], entries: [], end_ids: [],
+        options: Options {}, told: Told {}, budget: 0, marks: Marks.new(), uses: [], ahead: 0, section_ends: [], sections: [], entries: [], end_ids: [],
         end_entries: [], notes: std.BTreeMap.new(), bands: [], sheets: [], fresh: [], base: 0, stale: 0, met: .None, flowing: 0, reached: 0,
         is_page_done: false, next_id: 0, dirty: [], is_anew: true, is_complete: false, is_full: false, has_new_marks: false, seen: .None, main: .None, last_section: .None, is_end_section: false,
         formats_version: 0, epoch: 0, painted: [], shown: Shelf.new(), tops: [], widest: 1.0,

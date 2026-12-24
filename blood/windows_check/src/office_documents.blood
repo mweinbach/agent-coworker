@@ -7,7 +7,7 @@ priv fn use_a_document() fails { documents.Error } {
     let rich = std.bytes.of_str("{\\rtf1 x}")
     let progress = office_files.Progress.new()
     let _ = (documents.to_text(rich)?, documents.plain_text(rich)?, documents.parse_pages("1", 1)?)
-    provide { drawing_fonts.FontFiles.Nothing } {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.Tasks.Deterministic } {
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
         let made = documents.create_file(mut fonts, doc_edit.NewDocument { title: .Some("x"), table_of_contents: true }, doc_edit.EditOptions {}, progress)?
         let edited = documents.edit_file(mut fonts, made.bytes, "a.docx", "a.docx", [], doc_edit.EditOptions {}, progress)?

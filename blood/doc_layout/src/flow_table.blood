@@ -63,6 +63,12 @@ fn TableSize.contents(s: TableSize, t: doc_files.Table, first: u64, part: RowsPa
     out
 }
 
+/// Whether a cell in some rows is one with others above or below. Only the text of those goes on in later rows.
+fn TableSize.has_joined_cells(s: TableSize, first: u64, end: u64) -> bool {
+    for i in first..end { if !s.rows[i].is_plain { return true } }
+    false
+}
+
 /// All of some rows.
 fn TableSize.whole_rows(s: TableSize, first: u64, end: u64) -> RowsPart {
     let out = RowsPart { heights: Vec.with_capacity(end - first), start: RowRest.all(), rest: RowRest.all(), carried: std.BTreeMap.new() }
@@ -72,6 +78,7 @@ fn TableSize.whole_rows(s: TableSize, first: u64, end: u64) -> RowsPart {
 
 /// Adds the notes that a part of a row refers to.
 fn TableSize.notes_between(s: TableSize, row: u64, from: RowRest, to: RowRest, mut out: Vec<str>) {
+    if !s.rows[row].has_notes { return }
     let (starts, ends) = (RestReader { at: 0 }, RestReader { at: 0 })
     for i in 0..s.rows[row].cells.len() {
         let size = s.rows[row].cells[i].size
@@ -204,7 +211,11 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
         }
         if !part.heights.is_empty() {
             let before = carried.clone()
-            let _ = p.table_at(b).contents(t, row, part, 0.0, 0.0, mut carried)
+            if p.table_at(b).has_joined_cells(row, row + part.heights.len()) {
+                let _ = p.table_at(b).contents(t, row, part, 0.0, 0.0, mut carried)
+            } else {
+                carried = std.BTreeMap.new()
+            }
             part.carried = before
             let left = p.column_x(at) + x
             let end = row + part.heights.len()

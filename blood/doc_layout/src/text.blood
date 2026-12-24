@@ -358,11 +358,11 @@ struct LaidLabel { layout: drawing_text.ParagraphLayout, x: f64 }
 
 /// Lays out the label of a list, and keeps room for it at the start of the text.
 fn Shown.add_label(
-    mut s: Shown, mut fonts: drawing_text.TextFonts, label: doc_files.Label, options: drawing_text.ParagraphOptions, background: Option<drawing.Color>,
-) -> LaidLabel needs { drawing_fonts.FontFiles } {
+    mut s: Shown, mut fonts: drawing_text.FontReader, label: doc_files.Label, options: drawing_text.ParagraphOptions, background: Option<drawing.Color>,
+) -> LaidLabel {
     let style = style_of(label.run(), background)
     let runs: [drawing_text.TextRun; 1] = [drawing_text.TextRun { text: label.text.clone(), style: style.clone() }]
-    let layout = drawing_text.layout_paragraph(mut fonts, runs, drawing_text.ParagraphOptions {})
+    let layout = fonts.layout(runs, drawing_text.ParagraphOptions {})
     let at = options.indent + options.first_line_indent
     let x = match label.justify {
         .Some(j) => match j { .Right => at - layout.width, .Center => at - layout.width / 2.0, _ => at }
@@ -371,7 +371,7 @@ fn Shown.add_label(
     let end = x + layout.width
     let text = match label.suffix {
         .Nothing => end
-        .Space => end + drawing_text.measure(mut fonts, "\u{a0}", style)
+        .Space => end + fonts.measure("\u{a0}", style)
         .Tab => {
             let stop: Option<f64> = .None
             for t in options.tabs { if stop.is_none() && t.position > end { stop = .Some(t.position) } }

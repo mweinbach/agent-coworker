@@ -70,14 +70,28 @@ priv struct Machine {
 
 priv struct AatTable {
     machine: Machine
-    coverage: u32
-    flags: u32
+    coverage: u32 = 0
+    flags: u32 = 0
     tuples: u32 = 0
     a: u64 = 0
     b: u64 = 0
     c: u64 = 0
     digest: Digest = Digest {}
+    /// What the first glyphs of the font are to the machine, see [[class_list]].
+    known: Vec<u16> = []
+    /// Where the pairs of each glyph begin, see [[pair_index]].
+    lefts: Vec<u32> = []
 }
+
+// What a list of classes has for a glyph besides its class.
+/// The machine begins to do something there, or the table replaces the glyph.
+priv const KNOWN_STARTS: u16 = 0x8000
+/// Nothing at all happens there if nothing came before.
+priv const KNOWN_QUIET: u16 = 0x4000
+priv const KNOWN_CLASS: u16 = 0x3fff
+/// The longest list of classes, and how much all of a font may have.
+priv const MAX_KNOWN: u64 = 8192
+priv const MAX_KNOWN_ALL: u64 = 1 << 20
 
 @derive(Copy)
 priv struct Step {
@@ -302,23 +316,67 @@ priv fn table_digest(data: [u8], m: Machine) -> Digest {
     d
 }
 
+/// The classes of the first glyphs of a font, so that a text isn't looked up glyph by glyph in the table. `room` is how many
+/// more a font may have. The list is empty if the classes don't fit.
+priv fn class_list(data: [u8], m: Machine, digest: Digest, mut room: u64) -> Vec<u16> {
+    if m.does == .Nothing || m.class_table + 12 > m.end { return [] }
+    let count = MAX_KNOWN
+    if !m.old && u16_at(data, m.class_table) == 0 { count = (m.end - m.class_table - 2) / 2 }
+    count = std.num.min(std.num.min(count, MAX_KNOWN), room)
+    let known: Vec<u16> = Vec.with_capacity(count)
+    // The same classes come again and again.
+    let (last, last_bits) = (NO_VALUE, class_bits(data, m, CLASS_OUTSIDE))
+    let used: u64 = 0
+    for glyph in 0..count.to_u32() {
+        let class = known_class(data, m, glyph)
+        if m.does == .Replace {
+            known.push(if class != NO_VALUE && digest_has(digest, glyph) { KNOWN_STARTS } else { 0 })
+        } else {
+            let real = if class == NO_VALUE { CLASS_OUTSIDE } else { class }
+            if real >= KNOWN_CLASS.to_u32() { return [] }
+            if class != last {
+                last = class
+                last_bits = class_bits(data, m, real)
+            }
+            // Only glyphs that the table names begin something.
+            let bits = if class == NO_VALUE || !digest_has(digest, glyph) { last_bits & ~KNOWN_STARTS } else { last_bits }
+            known.push(bits | real.to_u16())
+        }
+        if class != NO_VALUE { used = known.len() }
+    }
+    room -= used
+    known.truncate(used)
+    known
+}
+
+priv fn class_bits(data: [u8], m: Machine, class: u32) -> u16 {
+    if m.does == .Replace { return 0 }
+    let bits: u16 = if starts(data, m, class) { KNOWN_STARTS } else { 0 }
+    let s = step_of(data, m, 0, class)
+    let quiet = s.found && s.next == 0 && advances(s) && s.flags & 0xa000 == 0 && !acts(m, s)
+    if quiet && (m.does != .Insert || (s.a == 0xffff && s.b == 0xffff)) { bits | KNOWN_QUIET } else { bits }
+}
+
 priv fn full_digest() -> Digest { Digest { a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX } }
 
 /// Whether any glyph of a text sets a machine in motion.
-priv fn meets(data: [u8], m: Machine, digest: Digest, b: Buffer) -> bool {
+priv fn meets(data: [u8], m: Machine, digest: Digest, known: [u16], b: Buffer) -> bool {
     if !digests_meet(digest, b.digest) { return false }
     for i in 0..b.len {
-        let glyph = b.info[i].glyph
-        if !digest_has(digest, glyph) { continue }
-        let class = known_class(data, m, glyph)
-        if class != NO_VALUE && (m.does == .Replace || starts(data, m, class)) { return true }
+        if sets_off(data, m, digest, known, b.info[i].glyph) { return true }
     }
     for glyph in b.gone {
-        if !digest_has(digest, glyph) { continue }
-        let class = known_class(data, m, glyph)
-        if class != NO_VALUE && (m.does == .Replace || starts(data, m, class)) { return true }
+        if sets_off(data, m, digest, known, glyph) { return true }
     }
     false
+}
+
+@inline
+priv fn sets_off(data: [u8], m: Machine, digest: Digest, known: [u16], glyph: u32) -> bool {
+    if glyph.to_u64() < known.len() { return known[glyph.to_u64()] & KNOWN_STARTS != 0 }
+    if !digest_has(digest, glyph) { return false }
+    let class = known_class(data, m, glyph)
+    class != NO_VALUE && (m.does == .Replace || starts(data, m, class))
 }
 
 /// What a machine remembers on its way.
@@ -345,7 +403,16 @@ priv fn run_machine(f: Face, p: Plan, data: [u8], t: AatTable, cross: bool, turn
     let last = step_of(data, m, 0, CLASS_END)
     let start_ends_safely = !last.found || !acts(m, last)
     loop {
-        let class = if b.at < b.len { machine_class(data, m, b.info[b.at].glyph) } else { CLASS_END }
+        if state == 0 && start_ends_safely && pass_quiet(t.known, kerns, mut b) { break }
+        let class = CLASS_END
+        if b.at < b.len {
+            let glyph = b.info[b.at].glyph
+            class = if glyph.to_u64() < t.known.len() {
+                (t.known[glyph.to_u64()] & KNOWN_CLASS).to_u32()
+            } else {
+                machine_class(data, m, glyph)
+            }
+        }
         let s = step_of(data, m, state, class)
         if !s.found { break }
         let idle = state == 0 && start_ends_safely && !acts(m, s)
@@ -379,6 +446,19 @@ priv fn run_machine(f: Face, p: Plan, data: [u8], t: AatTable, cross: bool, turn
         }
     }
     if writes { sync(mut b) }
+}
+
+/// Goes over the glyphs that a machine does nothing at while nothing has begun. Says whether that ends the machine.
+priv fn pass_quiet(known: [u16], kerns: bool, mut b: Buffer) -> bool {
+    let first = b.at
+    while b.at < b.len {
+        let glyph = b.info[b.at].glyph.to_u64()
+        if glyph >= known.len() || known[glyph] & KNOWN_QUIET == 0 { return false }
+        if !b.ok && !kerns { return true }
+        next_glyph(mut b)
+        if kerns { b.ops -= 1 }
+    }
+    b.at > first
 }
 
 /// Whether the text comes out the same if it's taken apart before this glyph.
@@ -477,6 +557,8 @@ priv fn replace_in_context(f: Face, data: [u8], t: AatTable, mut m: Memory, s: S
 
 priv fn replace_all(f: Face, data: [u8], t: AatTable, mut b: Buffer) {
     for i in 0..b.len {
+        let glyph = b.info[i].glyph.to_u64()
+        if glyph < t.known.len() && t.known[glyph] & KNOWN_STARTS == 0 { continue }
         let made = lookup_value(data, t.machine.class_table, t.machine.end, b.info[i].glyph, 2)
         if made != NO_VALUE { rename(f, mut b, i, made) }
     }
@@ -603,6 +685,7 @@ priv fn rename_next(f: Face, mut b: Buffer, glyph: u32) {
 priv fn read_morx(mut a: Aat, move data: Vec<u8>) {
     if data.len() < 8 { return }
     let at: u64 = 8
+    let room = MAX_KNOWN_ALL
     for _ in 0..u32_at(data, 4) {
         if at + 16 > data.len() { break }
         let length = u32_at(data, at + 4).to_u64()
@@ -614,7 +697,9 @@ priv fn read_morx(mut a: Aat, move data: Vec<u8>) {
             if place + 12 > end { break }
             let size = u32_at(data, place).to_u64()
             if size < 12 { break }
-            a.morphs.push(read_morph(data, place, std.num.min(place + size, end)))
+            let t = read_morph(data, place, std.num.min(place + size, end))
+            t.known = class_list(data, t.machine, t.digest, mut room)
+            a.morphs.push(t)
             place += size
         }
         a.chains.push(Chain { flags: u32_at(data, at), features: at + 16, count, end: a.morphs.len() })
@@ -723,12 +808,12 @@ priv fn apply_morx(f: Face, p: Plan, mut b: Buffer) {
         if turned { turn_buffer(mut b, mut turned) }
         let end = f.aat.chains[i].end
         for j in first..end {
-            let t = f.aat.morphs[j]
+            let t: view AatTable = f.aat.morphs[j]
             if t.flags & p.chain_flags[i] == 0 { continue }
             if !charge(mut b, b.len) { break }
             // Only for lines that run down.
             if t.coverage & 0x20000000 == 0 && t.coverage & 0x80000000 != 0 { continue }
-            if t.machine.does == .Nothing || !meets(f.aat.morx, t.machine, t.digest, b) { continue }
+            if t.machine.does == .Nothing || !meets(f.aat.morx, t.machine, t.digest, t.known, b) { continue }
             let backwards = t.coverage & 0x40000000 != 0
             let reverse = if t.coverage & 0x10000000 != 0 { backwards } else { backwards != b.rtl }
             if reverse != turned { turn_buffer(mut b, mut turned) }
@@ -748,6 +833,7 @@ priv fn apply_morx(f: Face, p: Plan, mut b: Buffer) {
 priv fn read_kerx(mut a: Aat, move data: Vec<u8>) {
     if data.len() < 8 { return }
     let at: u64 = 8
+    let room = MAX_KNOWN_ALL
     for _ in 0..u32_at(data, 4) {
         if at + 12 > data.len() { break }
         let length = u32_at(data, at).to_u64()
@@ -765,7 +851,16 @@ priv fn read_kerx(mut a: Aat, move data: Vec<u8>) {
             _ => {}
         }
         if t.machine.does == .KernList { t.a = start + u32_at(data, start + 16).to_u64() }
-        if t.machine.does is .KernList | .KernAttach { t.digest = table_digest(data, t.machine) } else { t.digest = full_digest() }
+        if t.machine.does is .KernList | .KernAttach {
+            t.digest = table_digest(data, t.machine)
+            t.known = class_list(data, t.machine, t.digest, mut room)
+        } else {
+            t.digest = full_digest()
+        }
+        if t.machine.does == .Pairs {
+            let count = std.num.min(u32_at(data, start).to_u64(), (end - start) / 6)
+            t.lefts = pair_index(data, start + 16, count)
+        }
         a.kerns.push(t)
         at += length
     }
@@ -781,12 +876,8 @@ priv fn kerx_table(data: [u8], t: AatTable, at: u64) -> u64 {
 
 priv fn first_pair(data: [u8], t: AatTable, key: u32) -> u64 {
     let start = t.machine.start
-    let (low, high) = (0u64, std.num.min(u32_at(data, start).to_u64(), (t.machine.end - start) / 6))
-    while low < high {
-        let middle = (low + high) / 2
-        if u32_at(data, start + 16 + middle * 6) < key { low = middle + 1 } else { high = middle }
-    }
-    start + 16 + low * 6
+    let count = std.num.min(u32_at(data, start).to_u64(), (t.machine.end - start) / 6)
+    start + 16 + pair_from(data, start + 16, count, t.lefts, key) * 6
 }
 
 /// Whether a table of pairs has the glyph on the left.
@@ -854,7 +945,7 @@ priv fn kerx_by_index(data: [u8], t: AatTable, left: u32, right: u32) -> i32 {
 /// Whether a subtable for horizontal text has anything for these glyphs.
 priv fn kerx_meets(data: [u8], t: AatTable, b: Buffer) -> bool {
     if t.coverage & 0x80000000 != 0 || t.machine.does == .Nothing { return false }
-    if t.machine.does is .KernList | .KernAttach { return meets(data, t.machine, t.digest, b) }
+    if t.machine.does is .KernList | .KernAttach { return meets(data, t.machine, t.digest, t.known, b) }
     for i in 0..b.len {
         if has_left(data, t, b.info[i].glyph) { return true }
     }

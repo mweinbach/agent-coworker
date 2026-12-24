@@ -569,3 +569,161 @@ fn own_files() {
     super::expect_json(AREA, "own.json", &all);
     write("own.txt", files, true);
 }
+
+const WORDS: &str = "the plan for next year says that costs of the new house grow slower than rent and people like it when rooms have light ";
+
+/// The documents of `blood/documents/src/benches.blood`: plain text, text with many looks and fonts, and a table with borders.
+fn long_documents() -> Vec<(&'static str, Vec<u8>)> {
+    let mut plain = String::new();
+    for n in 0..7000 {
+        if n % 50 == 0 {
+            plain.push_str(&format!("# Chapter {}\n\n", n / 50 + 1));
+        }
+        plain.push_str(&format!("{WORDS}**bold** {WORDS}*red* café {WORDS}\n\n"));
+    }
+    let spec = NewDocument {
+        markdown: Some(plain),
+        ..NewDocument::default()
+    };
+    let mut looks = String::new();
+    for n in 0..5000 {
+        looks.push_str(r#"<w:p><w:pPr><w:spacing w:after="120"/></w:pPr>"#);
+        for (i, word) in WORDS.split_whitespace().enumerate() {
+            let look = [
+                "<w:b/>",
+                "<w:i/>",
+                r#"<w:u w:val="single"/>"#,
+                "<w:strike/>",
+                r#"<w:color w:val="C80000"/>"#,
+                r#"<w:color w:val="005AA0"/>"#,
+                r#"<w:highlight w:val="yellow"/>"#,
+                "<w:b/><w:i/>",
+            ][(n + i) % 8];
+            let font = ["Arial", "Times New Roman", "Courier New", "Georgia"][(n + i / 3) % 4];
+            let size = 18 + (i % 5) * 2;
+            looks.push_str(&format!(
+                r#"<w:r><w:rPr><w:rFonts w:ascii="{font}" w:hAnsi="{font}"/>{look}<w:sz w:val="{size}"/></w:rPr><w:t xml:space="preserve">{word} {word} </w:t></w:r>"#
+            ));
+        }
+        looks.push_str("</w:p>");
+    }
+    let sides = ["top", "left", "bottom", "right", "insideH", "insideV"];
+    let borders = sides.map(|s| format!(r#"<w:{s} w:val="single" w:sz="4" w:color="808080"/>"#));
+    let mut table = format!(
+        "<w:tbl><w:tblPr><w:tblBorders>{}</w:tblBorders></w:tblPr><w:tblGrid>{}</w:tblGrid>",
+        borders.concat(),
+        r#"<w:gridCol w:w="1500"/>"#.repeat(6)
+    );
+    for n in 0..20_000 {
+        table.push_str("<w:tr>");
+        for i in 0..6 {
+            let side = r#"<w:bottom w:val="double" w:sz="8" w:color="C80000"/>"#;
+            let own = if (n + i) % 7 == 0 { side } else { "" };
+            table.push_str(&format!(
+                r#"<w:tc><w:tcPr><w:tcW w:w="1500" w:type="dxa"/><w:tcBorders>{own}</w:tcBorders></w:tcPr><w:p><w:r><w:t>{}.{i} light rooms</w:t></w:r></w:p></w:tc>"#,
+                n * 7 % 1000
+            ));
+        }
+        table.push_str("</w:tr>");
+    }
+    table.push_str("</w:tbl>");
+    vec![
+        (
+            "plain",
+            create(&spec, EditOptions::default()).expect("a file").bytes,
+        ),
+        ("looks", with_body(&looks)),
+        ("table", with_body(&table)),
+    ]
+}
+
+/// A small document with this body.
+fn with_body(body: &str) -> Vec<u8> {
+    let types = "http://schemas.openxmlformats.org/package/2006";
+    let main = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
+    let parts = [
+        (
+            "[Content_Types].xml",
+            format!(
+                r#"<Types xmlns="{types}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#
+            ),
+        ),
+        (
+            "_rels/.rels",
+            format!(
+                r#"<Relationships xmlns="{types}/relationships"><Relationship Id="rId1" Type="{main}" Target="word/document.xml"/></Relationships>"#
+            ),
+        ),
+        (
+            "word/document.xml",
+            format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:p/></w:body></w:document>"#
+            ),
+        ),
+    ];
+    zipped(
+        &parts
+            .map(|(n, text)| (n.to_owned(), text.into_bytes()))
+            .into(),
+    )
+}
+
+/// Prints how long the pages and the PDF of long documents take, as the medians of several times. With `COWORK_SPEED_FOLDER`
+/// the files are written there, or read when they are there already. `cargo test --release -p cowork-office --lib
+/// blood_interop::documents::speed -- --ignored --nocapture`.
+#[test]
+#[ignore = "only measures"]
+fn speed() {
+    use crate::docs::layout;
+    use crate::render::{PageSelection, PdfMetadata, write_pdf};
+    use std::time::Instant;
+
+    let folder = std::env::var_os("COWORK_SPEED_FOLDER").map(PathBuf::from);
+    let files = match &folder {
+        Some(f) if f.join("table.docx").exists() => ["plain", "looks", "table"]
+            .map(|n| {
+                (
+                    n,
+                    std::fs::read(f.join(format!("{n}.docx"))).expect("a file"),
+                )
+            })
+            .to_vec(),
+        _ => long_documents(),
+    };
+    for (name, bytes) in files {
+        if let Some(f) = &folder {
+            std::fs::write(f.join(format!("{name}.docx")), &bytes).expect("a file");
+        }
+        let mut times = [const { Vec::new() }; 4];
+        let mut about = (0, 0);
+        for _ in 0..9 {
+            let start = Instant::now();
+            let (docx, _) = open_any(&bytes).expect("a document");
+            let opened = start.elapsed();
+            let pages = layout::Pages::all(&docx, layout::Options::default());
+            let laid_out = start.elapsed();
+            let drawn = pages.paint(PageSelection::ALL).into_laid_out();
+            let painted = start.elapsed();
+            let list: Vec<_> = drawn.pages.iter().map(|p| &p.page).collect();
+            let pdf = write_pdf(&list, &PdfMetadata::default()).expect("a PDF");
+            let written = start.elapsed();
+            about = (list.len(), pdf.len());
+            for (list, time) in times.iter_mut().zip([
+                opened,
+                laid_out - opened,
+                painted - laid_out,
+                written - painted,
+            ]) {
+                list.push(time.as_secs_f64() * 1000.0);
+            }
+        }
+        let [open, lay_out, paint, write] = times.map(|mut t| {
+            t.sort_by(f64::total_cmp);
+            t[t.len() / 2]
+        });
+        println!(
+            "{name}: {} pages, {} bytes: open {open:.1}, lay out {lay_out:.1}, paint {paint:.1}, write {write:.1} ms",
+            about.0, about.1
+        );
+    }
+}

@@ -76,13 +76,14 @@ fn Pages.ensure(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: 
     // Not the block itself, as that would copy it, which is slow for a large table.
     let blocks = s.blocks(at.note, id)
     let env = Env { settings: s.docx.formats.settings, marks: p.marks, is_marked_up: p.options.show_changes }
-    let said = p.told.take()
+    let told = std.mem.take(mut p.told)
+    let said = told.take()
     let e = Entry { stamp: 0 }
     if at.note == 0 { std.mem.swap(mut e, mut p.entries[at.block]) } else { std.mem.swap(mut e, mut p.end_entries[at.note - 1][at.block]) }
     let is_halted = false
     if blocks[at.block].para() is .Some(para) {
-        e.para = measure_para(mut fonts, env, para, width, context)
-        p.told.work += para.text.len() + 100
+        e.para = fonts.with_reader() { mut r => measure_para(mut r, env, para, width, context) }
+        told.work += para.text.len() + 100
         e.is_known = true
     } else if blocks[at.block].table() is .Some(t) {
         if e.before.is_empty() { e.before.push(TableSize {}) }
@@ -90,16 +91,21 @@ fn Pages.ensure(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: 
             e.is_known = false
             e.table = []
             e.said = []
-            e.table.push(begin_table(mut fonts, mut p.told, env, t, width, 0, e.before[0]))
+            e.table.push(fonts.with_reader() { mut r => begin_table(mut r, mut told, env, t, width, 0, e.before[0]) })
         }
         // Text beside shapes is laid out again in each step. So it can use up all of the work, and a row has to come anyway.
         let first = e.table[0].rows.len()
         while e.table[0].rows.len() < t.rows.len() {
-            if p.told.work >= p.budget && e.table[0].rows.len() > first {
+            if told.work >= p.budget && e.table[0].rows.len() > first {
                 is_halted = true
                 break
             }
-            e.table[0].add_row(mut fonts, mut p.told, env, t, context, 0, mut e.before[0])
+            let r = e.table[0].rows.len()
+            fonts.with_reader() { mut reader =>
+                // It can be the second time for this row.
+                e.table[0].rows.truncate(r)
+                e.table[0].add_row(mut reader, mut told, env, t, context, 0, mut e.before[0])
+            }
         }
         if !is_halted {
             e.table[0].finish(t)
@@ -108,8 +114,9 @@ fn Pages.ensure(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: 
         }
     }
     e.width = width
-    for m in p.told.said { if !e.said.contains(m) { e.said.push(m) } }
-    p.told.said = move said
+    for m in told.said { if !e.said.contains(m) { e.said.push(m) } }
+    told.said = move said
+    p.told = move told
     if at.note == 0 { std.mem.swap(mut e, mut p.entries[at.block]) } else { std.mem.swap(mut e, mut p.end_entries[at.note - 1][at.block]) }
     if is_halted { fail Halt { is_full: false } }
 }
@@ -118,15 +125,17 @@ fn Pages.ensure(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: 
 fn Pages.ensure_note(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, id: str, width: f64) needs { drawing_fonts.FontFiles } {
     if p.notes.get_view(id) is .Some(known) { if known.width == width { return } }
     let env = Env { settings: s.docx.formats.settings, marks: p.marks, is_marked_up: p.options.show_changes }
-    let said = p.told.take()
+    let told = std.mem.take(mut p.told)
+    let said = told.take()
     let out = NoteSize { width, key: 0, size: BlocksSize {}, said: [] }
     if s.content.footnotes.get(id) is .Some(note) {
         let context = Context { note: p.marks.of(true, id) }
         out.key = key_of(note.blocks)
-        out.size = measure_blocks(mut fonts, mut p.told, env, note.blocks, width, context, 0)
+        out.size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, note.blocks, width, context, 0) }
     }
-    out.said = p.told.take()
-    p.told.said = move said
+    out.said = told.take()
+    told.said = move said
+    p.told = move told
     p.notes.insert(id.clone(), out)
 }
 
@@ -183,10 +192,12 @@ fn Pages.band_height(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source,
 
 fn Pages.measure_band(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, place: u64, width: f64) -> f64 needs { drawing_fonts.FontFiles } {
     let env = Env { settings: s.docx.formats.settings, marks: p.marks, is_marked_up: p.options.show_changes }
-    let said = p.told.take()
+    let told = std.mem.take(mut p.told)
+    let said = told.take()
     let context = Context { page: .Some(PageText { number: "1", total: "1" }) }
-    let size = measure_blocks(mut fonts, mut p.told, env, p.bands[place].blocks, width, context, 0)
-    p.told.said = move said
+    let size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, p.bands[place].blocks, width, context, 0) }
+    told.said = move said
+    p.told = move told
     p.bands[place].heights.push((width, size.height))
     size.height
 }

@@ -65,7 +65,8 @@ struct Painter {
     boxes: Vec<PlacedBox> = []
     has_places: bool = false
     told: Told = Told {}
-    shown: Shelf
+    /// See [[Shelf.found]].
+    found: view std.BTreeMap<str, Option<drawing.PictureId>>
     /// Parts with pictures that have to be read before this can be drawn as it should be.
     wanted: Vec<str> = []
     frame: Frame
@@ -142,8 +143,8 @@ struct DrawnLine { layout: u64, line: u64, gap: f64 }
 fn half_width(border: Option<doc_files.Border>) -> f64 { if border is .Some(b) { b.width / 2.0 } else { 0.0 } }
 
 fn Painter.para(
-    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, p: doc_files.Para, shape: ParaShape, at: ParaPlace, context: Context,
-) needs { drawing_fonts.FontFiles } {
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, shape: ParaShape, at: ParaPlace, context: Context,
+) {
     let r = make_ready(mut fonts, env, p, at.width, context)
     let layouts: Vec<drawing_text.ParagraphLayout> = []
     let windows: Vec<Window> = []
@@ -190,7 +191,8 @@ fn Painter.para(
                 }
             }
         }
-        layouts[l.layout].draw_lines(l.line, l.line + 1, drawing.Point.at(x, top), mut c.ops)
+        layouts[l.layout].move_lines(l.line, l.line + 1, drawing.Point.at(x, top), mut c.ops)
+        let line = layouts[l.layout].lines[l.line]
         for o in line.objects {
             if o.object.id >= p.pieces.len() { continue }
             c.object(mut fonts, env, p, o.object.id, drawing.Rect { x: x + o.rect.x, y: top + o.rect.y - line.top, w: o.rect.w, h: o.rect.h }, context)
@@ -258,9 +260,9 @@ fn add_caret(mut carets: Vec<Caret>, at: u64, x: f64) {
 
 /// Draws strips of blocks that are in no column of a page.
 fn Painter.blocks(
-    mut c: Painter, mut fonts: drawing_text.TextFonts, env: Env, blocks: Vec<doc_files.Block>, size: BlocksSize, first: u64, end: u64, x: f64, top: f64,
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, blocks: Vec<doc_files.Block>, size: BlocksSize, first: u64, end: u64, x: f64, top: f64,
     width: f64, context: Context,
-) needs { drawing_fonts.FontFiles } {
+) {
     let y = top
     let i = first
     let last = std.num.min(end, size.strips.len())

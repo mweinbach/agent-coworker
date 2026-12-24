@@ -1,0 +1,196 @@
+// Lays out and draws on several threads. What comes out is the same for any number of them.
+
+namespace doc_layout
+
+/// How much is laid out between two looks at whether to stop, counted like the work of [[Pages.go_on]].
+const AHEAD: u64 = 400_000
+/// Blocks and rows that a thread lays out one after the other.
+const BLOCKS_TOGETHER: u64 = 8
+/// Tables with more rows are laid out row by row.
+const MANY_ROWS: u64 = 32
+
+/// How much work some blocks are, more or less.
+fn work_of(blocks: [doc_files.Block]) -> u64 {
+    let out: u64 = 0
+    for b in blocks {
+        if b.para() is .Some(p) { out += p.text.len() + 100 } else if b.table() is .Some(t) {
+            for row in t.rows { for cell in row.cells { out += work_of(cell.blocks) + 50 } }
+        }
+    }
+    out
+}
+
+/// A block for the column that it's in.
+@derive(Copy)
+struct BlockAhead { block: u64, width: f64 }
+
+/// The sizes of a block, and what can't be drawn in it.
+struct SizesAhead { para: ParaSize, table: Vec<TableSize>, said: Vec<str> }
+
+@derive(Copy)
+struct MeasureBlocks { env: Env, content: view doc_files.Content }
+
+impl drawing_text.FontWork<BlockAhead, SizesAhead> for MeasureBlocks {
+    fn run(w: MeasureBlocks, mut r: drawing_text.FontReader, item: BlockAhead) -> SizesAhead {
+        let told = Told {}
+        let out = SizesAhead { para: ParaSize {}, table: [], said: [] }
+        if w.content.blocks[item.block].para() is .Some(p) { out.para = measure_para(mut r, w.env, p, item.width, Context {}) } else if w.content.blocks[item.block].table() is .Some(t) {
+            out.table.push(measure_table(mut r, mut told, w.env, t, item.width, Context {}, 0))
+        }
+        out.said = std.mem.take(mut told.all)
+        out
+    }
+}
+
+/// The sizes of the cells of a row.
+struct CellsAhead { cells: Vec<BlocksSize>, said: Vec<str> }
+
+@derive(Copy)
+struct MeasureRows { env: Env, table: view doc_files.Table, size: view TableSize }
+
+impl drawing_text.FontWork<u64, CellsAhead> for MeasureRows {
+    fn run(w: MeasureRows, mut r: drawing_text.FontReader, item: u64) -> CellsAhead {
+        let told = Told {}
+        let out = CellsAhead { cells: [], said: [] }
+        let context = Context {}
+        for cell in w.table.rows[item].cells {
+            out.cells.push(if cell.rows > 0 {
+                measure_blocks(mut r, mut told, w.env, cell.blocks, w.size.text_width(w.table, cell), context.on(cell.fill), 0)
+            } else {
+                BlocksSize {}
+            })
+        }
+        out.said = std.mem.take(mut told.all)
+        out
+    }
+}
+
+/// Finds out on several threads how large the next blocks are, so that [[Pages.go_on]] has less to do. The pages are the same
+/// without this. True when nothing is left that this can do.
+///
+/// Whoever calls this can look at whether to stop between the calls. With one thread each takes some 30 ms.
+pub fn Pages.look_ahead(mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content) -> bool
+    needs { std.tasks.Tasks, drawing_fonts.FontFiles } {
+    let s = Source { docx, content }
+    let items: Vec<BlockAhead> = []
+    let work: u64 = 0
+    while p.ahead < p.entries.len() && work < AHEAD {
+        let at = p.ahead
+        let width = p.sections[std.num.min(p.sections_before(at), p.sections.len() - 1)].columns[0].width
+        if !(p.entries[at].is_known && p.entries[at].width == width) && p.entries[at].before.is_empty() {
+            if content.blocks[at].table() is .Some(t) {
+                if t.rows.len() > MANY_ROWS {
+                    // The rows of this one take a few calls.
+                    if items.is_empty() { p.measure_rows(mut fonts, s, t, BlockAhead { block: at, width }) }
+                    break
+                }
+            }
+            work += work_of(content.blocks[at..at + 1])
+            items.push(BlockAhead { block: at, width })
+        }
+        p.ahead += 1
+    }
+    let sizes: Vec<SizesAhead> = fonts.each(items, BLOCKS_TOGETHER, MeasureBlocks { env: p.env(s), content })
+    let i: u64 = 0
+    for one in move sizes {
+        let SizesAhead { para, table, said } = move one
+        let e = Entry { stamp: p.entries[items[i].block].stamp, is_known: true, width: items[i].width, para, table }
+        e.said = p.told.places_of(said)
+        p.entries[items[i].block] = e
+        i += 1
+    }
+    p.ahead >= p.entries.len()
+}
+
+/// Lays out some more rows of a long table.
+fn Pages.measure_rows(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, t: doc_files.Table, at: BlockAhead)
+    needs { std.tasks.Tasks, drawing_fonts.FontFiles } {
+    let e = std.mem.replace(mut p.entries[at.block], Entry { stamp: 0 })
+    let told = std.mem.take(mut p.told)
+    let said = told.take()
+    let env = p.env(s)
+    if e.table.is_empty() || e.width != at.width {
+        let begun = fonts.with_reader() { mut r => begin_table(mut r, mut told, env, t, at.width, 0, TableSize {}) }
+        e = Entry { stamp: e.stamp, width: at.width, table: [begun] }
+    }
+    let first = e.table[0].rows.len()
+    let rows: Vec<u64> = []
+    let work: u64 = 0
+    while first + rows.len() < t.rows.len() && work < AHEAD {
+        for cell in t.rows[first + rows.len()].cells { work += work_of(cell.blocks) + 50 }
+        rows.push(first + rows.len())
+    }
+    let made: Vec<CellsAhead> = fonts.each(rows, BLOCKS_TOGETHER, MeasureRows { env, table: t, size: e.table[0] })
+    let none = TableSize {}
+    for one in move made {
+        let CellsAhead { cells, said: messages } = move one
+        for m in messages { told.say(m) }
+        e.table[0].ahead = cells
+        fonts.with_reader() { mut r => e.table[0].add_row(mut r, mut told, env, t, Context {}, 0, mut none) }
+    }
+    if e.table[0].rows.len() == t.rows.len() {
+        e.table[0].finish(t)
+        e.is_known = true
+    }
+    for m in told.take() { if !e.said.contains(m) { e.said.push(m) } }
+    told.said = said
+    p.told = told
+    p.entries[at.block] = e
+}
+
+@derive(Copy)
+struct DrawPages { pages: view Pages, source: Source }
+
+impl drawing_text.FontWork<u64, DrawnPage> for DrawPages {
+    fn run(w: DrawPages, mut r: drawing_text.FontReader, item: u64) -> DrawnPage { w.pages.draw_page(mut r, w.source, item) }
+}
+
+/// Draws pages in several steps, with all of their pictures together.
+pub struct Painting { priv shown: Shelf }
+
+pub fn Painting.new() -> Painting { Painting { shown: Shelf.new() } }
+
+/// Draws some pages on several threads. After [[Pages.finish]], this can be any of them in any order.
+pub fn Painting.paint(
+    mut g: Painting, mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, pages: [u64],
+) -> Vec<PlacedPage> needs { std.tasks.Tasks, drawing_fonts.FontFiles } {
+    let s = Source { docx, content }
+    std.mem.swap(mut p.shown, mut g.shown)
+    let list: Vec<u64> = []
+    for i in pages {
+        if i >= p.sheets.len() { continue }
+        p.make_ready_for(mut fonts, s, i)
+        list.push(i)
+    }
+    // A block that two pages show in other widths is ready for the last of them only.
+    let ready: Vec<u64> = []
+    for i in list { if p.is_ready_for(s, i) { ready.push(i) } }
+    let drawn: Vec<DrawnPage> = fonts.each(ready, 1, DrawPages { pages: p, source: s })
+    // So that the next one is at the end.
+    drawn.reverse()
+    let out: Vec<PlacedPage> = Vec.with_capacity(list.len())
+    let next: u64 = 0
+    for i in list {
+        if next < ready.len() && ready[next] == i {
+            next += 1
+            if drawn.try_pop() is .Some(one) {
+                if one.wanted.is_empty() {
+                    out.push(p.keep_drawn(i, move one))
+                    continue
+                }
+            }
+        }
+        out.push(p.paint_one(mut fonts, s, i))
+    }
+    std.mem.swap(mut p.shown, mut g.shown)
+    out
+}
+
+/// The pictures that the pages so far name.
+pub fn Painting.pictures(g: Painting) -> view drawing.Pictures { g.shown.pictures }
+
+pub fn Painting.into_pictures(move g: Painting) -> drawing.Pictures {
+    let Painting { shown } = move g
+    let Shelf { pictures, .. } = move shown
+    pictures
+}

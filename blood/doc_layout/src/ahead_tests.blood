@@ -1,0 +1,81 @@
+/// What several threads do is the same as what one does, also when the fonts aren't read yet.
+namespace doc_layout
+
+/// Text in many fonts and scripts, a long table, and everything else that the other tests have.
+fn many_fonts() -> str {
+    let out = ""
+    let families = ["Calibri", "Cambria", "Aptos", "Georgia", "Courier New", "Times New Roman", "No such font"]
+    let texts = ["office affluent", "\u{65e5}\u{672c}\u{8a9e}", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629}", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "\u{3b1}\u{3b2} \u{1f680}", "\u{915}\u{94d}\u{937}"]
+    for i in 0..60 {
+        let looks = "<w:rFonts w:ascii=\"${families[i % 7]}\" w:hAnsi=\"${families[i % 7]}\"/>${if i % 3 == 0 { "<w:b/>" } else { "" }}${if i % 5 == 0 { "<w:i/>" } else { "" }}"
+        out.push("<w:p><w:pPr>${if i % 4 == 0 { "<w:keepNext/>" } else { "" }}</w:pPr><w:r><w:rPr>$looks</w:rPr><w:t>${times(1 + i % 9, "${texts[i % 6]} and more words ")}</w:t></w:r></w:p>")
+    }
+    let rows = "<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of(para("Head"))}${cell_of(para("B"))}</w:tr>"
+    for i in 0..150 {
+        let inner = if i % 40 == 7 { table_of(times(3, row_of(cell_of(para("inside $i"))))) } else { "" }
+        rows.push(row_of("${cell_of("$inner${para("row $i \u{65e5}")}")}${cell_of(para(times(i % 6, "words in a cell ")))}"))
+    }
+    "$out${table_of(rows)}$out"
+}
+
+/// What is different when a document is laid out ahead and drawn some pages at a time. Both start with fonts that nothing was
+/// read of.
+fn ahead_difference(file: Vec<u8>, together: u64) -> str needs { std.tasks.Tasks, drawing_fonts.FontFiles } fails { doc_files.Error } {
+    let docx = doc_files.Docx.open(file.clone())?
+    let content = docx.content()
+    let (made, other) = (fonts(), fonts())
+    let new = Pages.all(mut made, mut docx, content, WITH_PLACES)
+    let wanted = new.paint(mut made, docx, content, drawing.PageSelection {})
+    let pages = Pages.new()
+    pages.update(mut other, mut docx, content, WITH_PLACES)
+    while !pages.look_ahead(mut other, docx, content) {}
+    pages.finish(mut other, docx, content)
+    if pages.len() != new.len() { return "${pages.len()} for ${new.len()} pages" }
+    // From the last to the first, and one of them twice.
+    let order = [i for i in 0..pages.len()]
+    order.reverse()
+    order.push(0)
+    order.push(pages.len())
+    let painting = Painting.new()
+    let at: u64 = 0
+    while at < order.len() {
+        let some = order[at..std.num.min(at + together, order.len())]
+        let drawn = painting.paint(mut pages, mut other, docx, content, some)
+        for i in 0..drawn.len() {
+            if drawn[i].index != some[i] { return "page ${drawn[i].index} for ${some[i]}" }
+            let what = page_difference(PlacedPage { page: with_same_pictures(drawn[i].page), ..drawn[i].clone() }, PlacedPage { page: with_same_pictures(wanted.pages[some[i]].page), ..wanted.pages[some[i]].clone() })
+            if what != "" { return "page ${some[i]}: $what" }
+        }
+        at += together
+    }
+    if pages.notes() != wanted.notes { return "notes ${std.text.join(pages.notes(), ", ")} for ${std.text.join(wanted.notes, ", ")}" }
+    if painting.pictures().len() != wanted.pictures.len() { return "how many pictures" }
+    ""
+}
+
+/// Pictures get their numbers in the order in which they are drawn.
+fn with_same_pictures(page: drawing.Page) -> drawing.Page {
+    let out = page.clone()
+    out.ops = without_pictures(page.ops)
+    out
+}
+
+test "pages are the same on several threads" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks, std.sys.Host } {
+        for file in [document_with(many_fonts(), [])?, mixed_document("")?, mixed_document(long_middle())?] { for together in [1u64, 7, 1000] { assert ahead_difference(file, together)? == "" } }
+    }
+}
+
+test "nothing to lay out ahead" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        assert ahead_difference(document_with("", [])?, 3)? == ""
+        let o = opened(numbered(50))?
+        o.finish()
+        assert o.pages.look_ahead(mut o.fonts, o.d, o.r.content)
+        o.insert(10, "new words")?
+        // Only what is new is laid out.
+        assert o.pages.look_ahead(mut o.fonts, o.d, o.r.content)
+        o.finish()
+        assert o.difference() == ""
+    }
+}

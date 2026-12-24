@@ -187,7 +187,7 @@ fn Painter.para(
             if r.label is .Some(label) {
                 if !label.layout.lines.is_empty() {
                     let own = label.layout.lines[0]
-                    label.layout.draw(drawing.Point.at(x + label.x, top + line.baseline - line.top - (own.baseline - own.top)), mut c.ops)
+                    label.layout.draw(drawing.Point.at(x + label.x_in(line, r.options.right_to_left), top + line.baseline - line.top - (own.baseline - own.top)), mut c.ops)
                 }
             }
         }
@@ -206,8 +206,10 @@ fn Painter.para(
 /// Draws the color and the borders of a paragraph.
 fn Painter.para_box(mut c: Painter, props: doc_files.ParaProps, at: ParaPlace, height: f64) {
     let indents = indents_of(props)
-    let left = at.x + indents.left + std.f64.min(indents.first, 0.0) - border_room(props.left_border())
-    let right = at.x + at.width - indents.right + border_room(props.right_border())
+    let hanging = std.f64.min(indents.first, 0.0)
+    let is_rtl = props.bidi == .Some(true)
+    let left = at.x + indents.left + (if is_rtl { 0.0 } else { hanging }) - border_room(props.left_border())
+    let right = at.x + at.width - indents.right - (if is_rtl { hanging } else { 0.0 }) + border_room(props.right_border())
     if color_in(props.fill) is .Some(color) { c.add(drawing.Op.fill_rect(drawing.Rect { x: left, y: at.y, w: std.f64.max(right - left, 0.0), h: height }, color)) }
     if at.is_start && at.top > 0.0 {
         let edge = if at.is_joined { props.between() } else { props.top() }
@@ -260,12 +262,12 @@ fn add_caret(mut carets: Vec<Caret>, at: u64, x: f64) {
 
 /// Draws strips of blocks that are in no column of a page.
 fn Painter.blocks(
-    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, blocks: Vec<doc_files.Block>, size: BlocksSize, first: u64, end: u64, x: f64, top: f64,
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, blocks: Vec<doc_files.Block>, size: BlocksSize, first: Spot, end: Spot, x: f64, top: f64,
     width: f64, context: Context,
 ) {
     let y = top
-    let i = first
-    let last = std.num.min(end, size.strips.len())
+    let i = first.strip
+    let last = end.last_of(size)
     while i < last {
         let s = size.strips[i]
         let block = s.block.to_u64()
@@ -275,7 +277,7 @@ fn Painter.blocks(
             height += size.strips[i].height
             i += 1
         }
-        y += s.gap
+        if from > first.strip || first.inner.is_empty() { y += s.gap }
         if block >= blocks.len() { return }
         let line = s.line.to_u64()
         if blocks[block].para() is .Some(p) {
@@ -291,11 +293,11 @@ fn Painter.blocks(
                 c.para(mut fonts, env, p, ParaShape {}, place, context)
             }
         } else if blocks[block].table() is .Some(t) {
-            for rare in size.rare {
-                if find_place(rare.tables, block) is .Some(at) {
-                    let table = rare.tables[at].1
-                    c.rows(mut fonts, env, t, table, line, table.whole_rows(line, std.num.min(line + i - from, table.rows.len())), x + table.x, y, context)
-                }
+            if size.table_of(from) is .Some(table) {
+                let part = size.rows_of(table, from, i, first, end)
+                height = 0.0
+                for h in part.heights { height += h }
+                c.rows(mut fonts, env, t, table, line, part, x + table.x, y, context)
             }
         }
         y += height

@@ -9,15 +9,14 @@ fn Painter.rows(
 ) {
     let count = part.heights.len()
     if first + count > t.rows.len() || first + count > size.rows.len() { return }
-    let carried = part.carried.clone()
-    let cells = size.contents(t, first, part, x, y, mut carried)
+    let cells = size.contents(first, part, x, y)
     for s in cells { if cell_at(t, s.at).fill is .Some(color) { c.add(drawing.Op.fill_rect(s.area, color)) } }
     c.table_borders(t, size, first, part, x, y)
     for s in cells {
         let cell = cell_at(t, s.at)
         let own = size.rows[s.at.row.to_u64()].cells[s.at.cell.to_u64()]
         let room = s.area.h - own.padding.top - own.padding.bottom
-        let is_whole = s.first == 0 && s.end == own.size.strips.len()
+        let is_whole = s.first.strip == 0 && s.first.inner.is_empty() && s.end.strip == own.size.strips.len()
         let free = if is_whole { room - own.size.height } else { 0.0 }
         let down: f64 = match cell.align {
             .Top => 0.0
@@ -54,8 +53,8 @@ fn TableSize.borders_above(s: TableSize, t: doc_files.Table, line: u64) -> Vec<O
     let out: Vec<Option<doc_files.Border>> = Vec.filled(s.grid.columns.len(), .None)
     if line > 0 {
         for i in 0..t.rows[line - 1].cells.len() {
-            let .Some(whole) = s.whole_cell(t, line - 1, i) else { continue }
-            if end_row(t, whole) == line { s.grid.mark(mut out, cell_at(t, whole), cell_at(t, whole).borders.bottom) }
+            let .Some(whole) = s.whole_cell(line - 1, i) else { continue }
+            if s.end_row(whole) == line { s.grid.mark(mut out, cell_at(t, whole), cell_at(t, whole).borders.bottom) }
         }
     }
     if line < t.rows.len() { for cell in t.rows[line].cells { if cell.rows > 0 { s.grid.mark(mut out, cell, cell.borders.top) } } }
@@ -70,7 +69,7 @@ fn Grid.mark(g: Grid, mut out: Vec<Option<doc_files.Border>>, cell: doc_files.Ce
 fn TableSize.borders_beside(s: TableSize, t: doc_files.Table, row: u64) -> Vec<Option<doc_files.Border>> {
     let out: Vec<Option<doc_files.Border>> = Vec.filled(s.grid.columns.len(), .None)
     let cells: Vec<CellPlace> = []
-    for i in 0..t.rows[row].cells.len() { if s.whole_cell(t, row, i) is .Some(whole) { cells.push(whole) } }
+    for i in 0..t.rows[row].cells.len() { if s.whole_cell(row, i) is .Some(whole) { cells.push(whole) } }
     // Cells from rows above come first.
     cells.sort_by { a, b => if a.row == b.row { a.cell.cmp(b.cell) } else { a.row.cmp(b.row) } }
     for at in cells {

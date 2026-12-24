@@ -123,6 +123,34 @@ test "text from right to left is reordered" {
     assert(is_near(c[0].x + c[0].width, 300.0, 0.001))
 }
 
+test "indents and tabs of text from right to left count from the right" {
+    let word = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}"
+    let runs = [run_of("$word\t$word\n$word")]
+    let layout = laid(runs, ParagraphOptions { width: .Some(300.0), indent: 7.0, indent_right: 60.0, first_line_indent: 0.0 - 20.0, align: .Right, right_to_left: true, tabs: [TabStop { position: 150.0 }] })
+    let first = layout.lines[0].clusters
+    // The first line begins 20 before the indent, and the text after the tab 150 from the right side.
+    assert(is_near(first[0].x + first[0].width, 260.0, 0.001))
+    assert(is_near(first[5].x + first[5].width, 150.0, 0.001))
+    let second = layout.lines[1].clusters
+    assert(is_near(second[0].x + second[0].width, 240.0, 0.001))
+}
+
+test "the longest word is as wide as a line needs to be" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let bold = TextStyle { emphasis: drawing_fonts.Emphasis { bold: true }, ..plain() }
+        let text = "a bc internationally x\nyy"
+        // The word goes on in the second run.
+        let runs = [run_of("a bc inter"), TextRun { text: "nationally x\nyy", style: bold }]
+        let longest = fonts.with_reader() { f => f.longest_word(runs) }
+        let fits = layout_paragraph(mut fonts, runs, ParagraphOptions { width: .Some(longest + 0.01) })
+        assert(lines_of(fits, text) == "a bc|internationally|x|yy")
+        let narrow = layout_paragraph(mut fonts, runs, ParagraphOptions { width: .Some(longest - 0.5) })
+        assert(lines_of(narrow, text) == "a bc|internationall|y x|yy")
+        assert(fonts.with_reader() { f => f.longest_word([]) } == 0.0)
+    }
+}
+
 test "objects take space in the line" {
     let object = InlineObject { id: 7, width: 40.0, height: 80.0 }
     let runs = [run_of("a"), TextRun { text: "\u{fffc}", style: plain(), object: .Some(object) }, run_of("b")]

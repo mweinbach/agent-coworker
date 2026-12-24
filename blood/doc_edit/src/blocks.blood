@@ -34,6 +34,7 @@ fn Editor.insert(mut e: Editor, place: Place, specs: Vec<BlockSpec>) -> Vec<offi
             _ => {}
         }
     }
+    e.part_tables(tree, built.nodes)?
     e.name_blocks(tree)
     built.nodes
 }
@@ -498,6 +499,7 @@ fn Editor.move_blocks(mut e: Editor, tree: u64, nodes: Vec<office_files.NodeId>,
         e.delete_blocks(tree, nodes)?
         for node in moved { e.mark_new(doc_files.At { tree, node })? }
     }
+    e.part_tables(tree, moved)?
     e.name_blocks(tree)
     for parent in parents.to_vec_cloned() { if e.xml(tree).is_attached(parent) { e.close(tree, parent) } }
     moved

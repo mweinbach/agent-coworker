@@ -50,6 +50,11 @@ test "dates" {
     assert date("2024-03-05T10:30:00.123") == .Some("2024-03-05T10:30:00Z")
     assert date("2024-03-05") == .Some("2024-03-05T00:00:00Z")
     for raw in ["", "2024", "yesterday noon", "2024-03-0é", "05/03/2024"] { assert date(raw) == .None }
+    // Word doesn't open a document with a time that there isn't.
+    for raw in ["9999999999", "2024-99-99T99:99:99", "2023-02-29", "0000-01-01", "2024-03-05T24:00:00", "2024-03-05T10-30-00", "2024-03-05T1:::0:00", "----------"] {
+        assert date(raw) == .None
+    }
+    assert date("2024-02-29T23:59:59").is_some()
 }
 
 test "borders" {

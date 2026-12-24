@@ -362,6 +362,14 @@ pub fn Story.end_para(mut s: Story, depth: u64, para: Para, mark: Look, section:
     s.inline.clear()
 }
 
+/// Puts a paragraph as small as can be after a table, if the last thing at this depth was one. Otherwise the rows of the next
+/// table would become part of it.
+pub fn Story.end_table(mut s: Story, depth: u64) {
+    if depth >= MAX_TABLES || s.levels.len() < depth + 2 { return }
+    if s.levels[depth + 1].rows.is_empty() { return }
+    s.end_para(depth, Para { before: .Some(0), after: .Some(0), line: .Some(LineHeight { value: 20, rule: "exact" }) }, Look {}, .None)
+}
+
 /// Ends the cell that the last paragraph is in.
 pub fn Story.end_cell(mut s: Story, depth: u64) {
     if depth == 0 || depth > MAX_TABLES { return }

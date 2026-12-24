@@ -353,8 +353,16 @@ fn options_of(env: Env, p: doc_files.Para, width: f64) -> drawing_text.Paragraph
     }
 }
 
-/// The label of a list, and where it starts.
-struct LaidLabel { layout: drawing_text.ParagraphLayout, x: f64 }
+/// The label of a list, and how far it is from where its line begins, which is on the right in text from right to left.
+struct LaidLabel { layout: drawing_text.ParagraphLayout, from_start: f64 }
+
+/// Where the label is in its line, which has room for it.
+fn LaidLabel.x_in(l: LaidLabel, line: drawing_text.Line, is_rtl: bool) -> f64 {
+    for o in line.objects {
+        if o.object.id == LABEL_OBJECT { return if is_rtl { o.rect.x + o.rect.w - l.from_start - l.layout.width } else { o.rect.x + l.from_start } }
+    }
+    line.x
+}
 
 /// Lays out the label of a list, and keeps room for it at the start of the text.
 fn Shown.add_label(
@@ -363,7 +371,8 @@ fn Shown.add_label(
     let style = style_of(label.run(), background)
     let runs: [drawing_text.TextRun; 1] = [drawing_text.TextRun { text: label.text.clone(), style: style.clone() }]
     let layout = fonts.layout(runs, drawing_text.ParagraphOptions {})
-    let at = options.indent + options.first_line_indent
+    let indent = if options.right_to_left { options.indent_right } else { options.indent }
+    let at = indent + options.first_line_indent
     let x = match label.justify {
         .Some(j) => match j { .Right => at - layout.width, .Center => at - layout.width / 2.0, _ => at }
         .None => at
@@ -375,16 +384,16 @@ fn Shown.add_label(
         .Tab => {
             let stop: Option<f64> = .None
             for t in options.tabs { if stop.is_none() && t.position > end { stop = .Some(t.position) } }
-            let is_hanging = options.first_line_indent < 0.0 && end <= options.indent + 0.01
+            let is_hanging = options.first_line_indent < 0.0 && end <= indent + 0.01
             let step = std.f64.max(options.default_tab, 1.0)
-            if is_hanging && (stop ?? options.indent) >= options.indent { options.indent } else {
-                stop ?? (if end < options.indent { options.indent } else { (std.f64.floor(end / step) + 1.0) * step })
+            if is_hanging && (stop ?? indent) >= indent { indent } else {
+                stop ?? (if end < indent { indent } else { (std.f64.floor(end / step) + 1.0) * step })
             }
         }
     }
     s.styles.push(style)
     s.add_object(drawing_text.InlineObject { id: LABEL_OBJECT, width: std.f64.max(text - at, 0.0), height: 0.0 }, 0, 0)
-    LaidLabel { layout, x }
+    LaidLabel { layout, from_start: x - at }
 }
 
 fn compare_places(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

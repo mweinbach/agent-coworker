@@ -1,0 +1,251 @@
+/// Nothing is lost, doubled, out of order or past the end of a page, whatever a document mixes.
+namespace doc_layout
+
+/// Writes documents where every word is another one: `k3n17z` is word 17 of text 3. Text 0 is the body, and each cell and note
+/// is one of its own.
+struct Writer { random: Random, texts: u64 = 1, words: Vec<u64> = [0], notes: str = "", note_count: u64 = 0, floats: bool = true }
+
+/// So few pages that it is quick, and so small that much is split.
+const SMALL_PAGE: str = "<w:pgSz w:w=\"9000\" w:h=\"6000\"/><w:pgMar w:top=\"720\" w:bottom=\"720\" w:left=\"720\" w:right=\"720\" w:header=\"300\" w:footer=\"300\"/>"
+
+/// Text so small that no word is split, also in narrow columns.
+fn small(text: str) -> str { "<w:r><w:rPr><w:sz w:val=\"10\"/></w:rPr><w:t xml:space=\"preserve\">$text</w:t></w:r>" }
+
+fn Writer.one_in(mut w: Writer, count: u64) -> bool { w.random.next(count) == 0 }
+
+fn Writer.some_words(mut w: Writer, text: u64, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        w.words[text] += 1
+        out.push("k${text}n${w.words[text]}z ")
+    }
+    out
+}
+
+fn Writer.new_text(mut w: Writer) -> u64 {
+    w.words.push(0)
+    w.texts += 1
+    w.texts - 1
+}
+
+fn Writer.paragraph(mut w: Writer, text: u64) -> str {
+    let props = ""
+    if w.one_in(6) { props.push("<w:keepNext/>") }
+    if w.one_in(8) { props.push("<w:keepLines/>") }
+    if w.one_in(4) { props.push("<w:spacing w:before=\"${w.random.next(400)}\" w:after=\"${w.random.next(400)}\" w:line=\"${200 + w.random.next(400)}\" w:lineRule=\"auto\"/>") }
+    let inside = ""
+    if w.floats && w.one_in(5) {
+        let kind = if w.one_in(2) { "wrapSquare" } else { "wrapTopAndBottom" }
+        inside.push(floating(20 + w.random.next(150).to_i64(), 10 + w.random.next(120).to_i64(), w.random.next(150).to_i64(), w.random.next(60).to_i64(), kind))
+    }
+    let count = w.random.next(if text == 0 && w.one_in(5) { 900 } else if w.one_in(10) { 300 } else { 40 })
+    inside.push(small(w.some_words(text, count)))
+    if w.one_in(8) {
+        w.note_count += 1
+        let own = w.new_text()
+        inside.push(note_mark("${w.note_count}"))
+        let length = 1 + w.random.next(12)
+        w.notes.push("<w:footnote w:id=\"${w.note_count}\"><w:p>${small(w.some_words(own, length))}</w:p></w:footnote>")
+        inside.push(small(w.some_words(text, 3)))
+    }
+    if text == 0 && w.one_in(12) {
+        inside.push("<w:r><w:br w:type=\"${if w.one_in(2) { "page" } else { "column" }}\"/></w:r>")
+        inside.push(small(w.some_words(text, 5)))
+    }
+    "<w:p><w:pPr>$props</w:pPr>$inside</w:p>"
+}
+
+fn Writer.table(mut w: Writer, depth: u64) -> str {
+    let columns = 1 + w.random.next(if depth == 1 { 3 } else { 2 })
+    let rows = ""
+    let is_open: Vec<bool> = times_of(false, columns)
+    for r in 0..1 + w.random.next(7) {
+        let cells = ""
+        for c in 0..columns {
+            let props = ""
+            if is_open[c] && !w.one_in(3) {
+                cells.push("<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>")
+                continue
+            }
+            is_open[c] = w.one_in(4)
+            if is_open[c] { props = "<w:vMerge w:val=\"restart\"/>" }
+            let text = w.new_text()
+            let inner = ""
+            for _ in 0..1 + w.random.next(4) {
+                if depth < 2 && columns < 3 && w.one_in(8) { inner.push(w.table(depth + 1)) }
+                inner.push(w.paragraph(text))
+            }
+            cells.push("<w:tc><w:tcPr>$props</w:tcPr>$inner</w:tc>")
+        }
+        let height = if w.one_in(6) { "<w:trHeight w:val=\"${w.random.next(3000)}\"/>" } else { "" }
+        rows.push("<w:tr><w:trPr>$height${if w.one_in(8) { "<w:cantSplit/>" } else { "" }}</w:trPr>$cells</w:tr>")
+    }
+    let grid = if w.one_in(2) { "" } else { "<w:tblGrid>${times(columns, "<w:gridCol w:w=\"${(if depth == 1 { 6000 } else { 1800 }) / columns}\"/>")}</w:tblGrid>" }
+    "<w:tbl>$grid$rows</w:tbl>"
+}
+
+fn times_of(value: bool, count: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for _ in 0..count { out.push(value) }
+    out
+}
+
+fn Writer.section_end(mut w: Writer) -> str {
+    let columns = ["", "<w:cols w:num=\"2\" w:space=\"300\"/>", "<w:cols w:num=\"2\" w:equalWidth=\"0\"><w:col w:w=\"3000\" w:space=\"200\"/><w:col w:w=\"4000\"/></w:cols>"][w.random.next(3)]
+    let kind = ["continuous", "continuous", "nextPage", "nextColumn"][w.random.next(4)]
+    "<w:sectPr><w:type w:val=\"$kind\"/>$SMALL_PAGE$columns</w:sectPr>"
+}
+
+fn Writer.document(mut w: Writer) -> Vec<u8> fails { office_files.Error } {
+    let body = ""
+    for _ in 0..4 + w.random.next(14) {
+        if w.one_in(4) { body.push(w.table(1)) } else { body.push(w.paragraph(0)) }
+        if w.one_in(7) { body.push("<w:p><w:pPr>${w.section_end()}</w:pPr></w:p>") }
+    }
+    body.push("<w:p/>${w.section_end()}")
+    document_with(body, [("footnotes", w.notes.clone())])?
+}
+
+/// The next number in a text.
+fn number_at(text: str, mut at: u64) -> u64 {
+    let out: u64 = 0
+    while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' {
+        out = out * 10 + (text.byte(at) - '0').to_u64()
+        at += 1
+    }
+    out
+}
+
+/// The numbers of the words that each text of a document has.
+fn words_of(d: doc_files.Docx, texts: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..texts { out.push([]) }
+    let main = d.package.trees[d.main]
+    let trees: Vec<(u64, office_files.NodeId)> = [(d.main, main.root())]
+    if d.related("footnotes") is .Some(notes) {
+        for mark in main.find_all(main.root(), "footnoteReference") {
+            for note in d.package.trees[notes].elements(d.package.trees[notes].root()) {
+                if d.package.trees[notes].attr(note, "id") == main.attr(mark, "id") { trees.push((notes, note)) }
+            }
+        }
+    }
+    for (tree, top) in trees {
+        for node in d.package.trees[tree].find_all(top, "t") {
+            for word in d.package.trees[tree].text(node).split(" ") {
+                if !word.starts_with("k") { continue }
+                let at: u64 = 1
+                let own = number_at(word, mut at)
+                at += 1
+                out[own].push(number_at(word, mut at))
+            }
+        }
+    }
+    out
+}
+
+/// What is wrong with the pages of a document. Empty when nothing is.
+fn wrong_with(mut made: drawing_text.TextFonts, mut d: doc_files.Docx, texts: u64) -> str needs { drawing_fonts.FontFiles } {
+    let p = lay_out(mut made, mut d, drawing.PageSelection {}, WITH_PLACES)
+    let words = words_of(d, texts)
+    let count: u64 = 0
+    for w in words { count += w.len() }
+    if p.total > 20 + count / 20 { return "${p.total} pages for $count words" }
+    let next: Vec<u64> = []
+    for _ in words { next.push(0) }
+    for page in p.pages {
+        let text = text_on(page.page.ops).replace(" ", "")
+        let at: u64 = 0
+        while at < text.len() {
+            at += 1
+            if text.byte(at - 1) != 'k' { continue }
+            let own = number_at(text, mut at)
+            at += 1
+            let number = number_at(text, mut at)
+            // A word that is wider than its column is split, and other text can come between its parts.
+            if !text[at..text.len()].starts_with("z") { return "" }
+            if next[own] >= words[own].len() { return "page ${page.index}: k${own}n$number after the last" }
+            if number != words[own][next[own]] { return "page ${page.index}: k${own}n$number in place of n${words[own][next[own]]}" }
+            next[own] += 1
+        }
+        for l in page.lines { if l.baseline > page.page.height - 37.0 && l.end > l.start { return "page ${page.index}: a line at ${std.text.show(l.rect)}" } }
+    }
+    for i in 0..words.len() { if next[i] != words[i].len() { return "text $i has ${next[i]} of ${words[i].len()} words" } }
+    ""
+}
+
+/// The elements that say more than how large text and pages are.
+fn removable(d: doc_files.Docx) -> Vec<office_files.NodeId> {
+    let x = d.package.trees[d.main]
+    [node for node in elements_in(x, d.body()) if !x.is(node, "sz") && !x.is(node, "rPr") && !x.is(node, "pgSz") && !x.is(node, "pgMar")]
+}
+
+/// Takes away as much as possible from a document while something is wrong with it.
+fn smaller(mut made: drawing_text.TextFonts, mut d: doc_files.Docx, texts: u64) -> str needs { drawing_fonts.FontFiles } {
+    let step: u64 = 0
+    let size: u64 = 32
+    while size > 0 {
+        let is_smaller = false
+        let i: u64 = 0
+        loop {
+            let all = removable(d)
+            if i >= all.len() || step > 600 { break }
+            step += 1
+            let before = d.version()
+            for k in i..std.num.min(i + size, all.len()) { d.package.trees[d.main].detach(all[k]) }
+            if wrong_with(mut made, mut d, texts) == "" {
+                let _ = d.restore(before)
+                i += size
+            } else { is_smaller = true }
+        }
+        if !is_smaller || size > 1 { size /= 2 }
+    }
+    for t in d.package.trees[d.main].find_all(d.body(), "t") {
+        let words = "${d.package.trees[d.main].text(t)}".split(" ")
+        let cut = words.len() / 2
+        while cut > 0 {
+            if words.len() > cut {
+                let before = d.version()
+                d.package.trees[d.main].set_text(t, std.text.join(words.slice(0, words.len() - cut), " "))
+                if wrong_with(mut made, mut d, texts) != "" {
+                    words = words.slice(0, words.len() - cut)
+                    continue
+                }
+                let _ = d.restore(before)
+            }
+            cut /= 2
+        }
+    }
+    "${wrong_with(mut made, mut d, texts)}\n${d.package.trees[d.main].write() catch { office_files.Error { message } => message }}"
+}
+
+/// Looks at many documents, and says what is wrong with the first ones.
+fn wrong_documents(first: u64, end: u64) -> str needs { drawing_fonts.FontFiles } fails { doc_files.Error, office_files.Error } {
+    let made = fonts()
+    let wrong = ""
+    let count: u64 = 0
+    for seed in first..end {
+        let w = Writer { random: Random { state: (seed * 7919).to_u32() }, floats: seed % 2 == 0 }
+        let docx = doc_files.Docx.open(w.document()?)?
+        let other = wrong_with(mut made, mut docx, w.texts)
+        if other == "" { continue }
+        count += 1
+        if count <= 3 { wrong.push("$seed: $other\n${smaller(mut made, mut docx, w.texts)}\n\n") } else { wrong.push("$seed: $other\n") }
+        if count > 12 { break }
+    }
+    wrong
+}
+
+test "every word of random documents is there once, in order and on its page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        assert wrong_documents(1, 150)? == ""
+    }
+}
+
+test "pages after random edits are as new ones: mixed" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        for seed in 1..=12 {
+            let w = Writer { random: Random { state: (seed * 104729).to_u32() } }
+            assert random_edits(w.document()?, seed, 12)? == ""
+        }
+    }
+}

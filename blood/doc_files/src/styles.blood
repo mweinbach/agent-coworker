@@ -191,7 +191,7 @@ pub fn Styles.read(x: office_files.Xml, theme: Theme) -> Styles {
             "numbering" => .List
             _ => .Paragraph
         }
-        if (x.attr(node, "default") ?? "0") != "0" {
+        if has_on(x, node, "default") {
             if kind == .Paragraph { s.normal = .Some("$id") }
             if kind == .Table { s.default_table = .Some("$id") }
         }

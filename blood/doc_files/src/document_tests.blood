@@ -402,6 +402,17 @@ test "one place has a limited number of comments" {
     assert p.comments.len() == 64
 }
 
+test "a merged cell below a row without one has its own text" {
+    let cell = "<w:tc><w:tcPr><w:tcW w:w=\"900\" w:type=\"dxa\"/>"
+    let first = "<w:tr>$cell</w:tcPr><w:p>${run("a")}</w:p></w:tc>$cell<w:vMerge w:val=\"restart\"/></w:tcPr><w:p>${run("b")}</w:p></w:tc></w:tr>"
+    let gap = "<w:tr><w:trPr><w:gridAfter w:val=\"1\"/></w:trPr>$cell</w:tcPr><w:p>${run("c")}</w:p></w:tc></w:tr>"
+    let last = "<w:tr>$cell</w:tcPr><w:p>${run("d")}</w:p></w:tc>$cell<w:vMerge/></w:tcPr><w:p>${run("e")}</w:p></w:tc></w:tr>"
+    let d = open_body("<w:tbl><w:tblGrid><w:gridCol w:w=\"900\"/><w:gridCol w:w=\"900\"/></w:tblGrid>$first$gap$last</w:tbl>")?
+    let blocks = d.body_blocks()
+    let .Some(t) = blocks[0].table() else { fail error("no table") }
+    assert t.rows[0].cells[1].rows == 1 && t.rows[2].cells[1].rows == 1
+}
+
 test "huge numbers in a table make no huge table" {
     let cell = "<w:tc><w:tcPr><w:gridSpan w:val=\"99999999\"/><w:tcW w:w=\"99999999999999\" w:type=\"dxa\"/></w:tcPr><w:p/></w:tc>"
     let row = "<w:tr><w:trPr><w:gridBefore w:val=\"4294967295\"/></w:trPr>"
@@ -453,5 +464,15 @@ test "a table is never less than nothing wide" {
         let .Some(t) = blocks[0].table() else { fail error("no table") }
         let made = match t.width { .Auto => "auto", .Points(_) => "points", .Share(s) => num(s) }
         assert "$raw $made" == "$raw $wanted"
+    }
+}
+
+test "a style that says it isn't the default one isn't" {
+    for no in ["0", "false", "off"] {
+        let styles = "<w:style w:type=\"paragraph\" w:default=\"true\" w:styleId=\"A\"/><w:style w:type=\"paragraph\" w:default=\"$no\" w:styleId=\"B\"><w:rPr><w:b/></w:rPr></w:style>"
+        let d = Docx.open(document_with("<w:p>${run("x")}</w:p>", [("styles", styles)])?)?
+        let blocks = d.body_blocks()
+        let .Some(p) = blocks[0].para() else { fail error("no paragraph") }
+        assert p.look_of(p.pieces[0]).bold != .Some(true)
     }
 }

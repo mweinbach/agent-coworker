@@ -278,7 +278,7 @@ fn Editor.put_nodes(mut e: Editor, at: doc_files.At, offset: u64, nodes: Vec<off
         let takes = whole.first && offset == 0 && (nodes.len() > 1 || before.is_empty())
         e.absorb(at, first, if takes { .OfNext } else { .OfFirst })?
         if nodes.len() == 1 { end = Caret { at, offset: offset + end.offset } }
-    } else if is_bare(e.xml(tree), at.node) {
+    } else if is_bare(e.xml(tree), at.node) && !is_table_beside(e.xml(tree), at.node, .Before) {
         e.remove_bare(at)?
     }
     e.name_blocks(tree)

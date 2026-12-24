@@ -100,6 +100,8 @@ pub enum ListKind { Bullet, Number, None }
 pub struct ListItem {
     pub runs: Vec<Run> = [],
     pub level: u64 = 0,
+    /// Another paragraph of the item before. It has no number of its own.
+    pub goes_on: bool = false,
 }
 
 /// The contents and look of a table cell.
@@ -158,6 +160,17 @@ pub struct ListSpec {
     pub ordered: bool = false,
     pub items: Vec<ListItem>,
     pub start: Option<i64> = .None,
+    /// For a list with other blocks between its items.
+    pub part: Option<ListPart> = .None,
+}
+
+/// A part of a list. The parts of one list count on.
+@derive(Copy, Eq, Show)
+pub struct ListPart {
+    /// The same for all parts of a list.
+    pub list: u64,
+    /// The level of the outermost items. The list starts there.
+    pub level: u64 = 0,
 }
 
 @derive(Eq, Show)

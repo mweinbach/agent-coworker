@@ -1,0 +1,146 @@
+/// What this does right, and Rust doesn't.
+namespace doc_edit
+
+/// Whether two tables of a document touch, which Word shows as one.
+fn has_touching_tables(d: doc_files.Docx) -> bool {
+    let blocks = d.body_blocks()
+    for i in 1..blocks.len() { if blocks[i].table().is_some() && blocks[i - 1].table().is_some() { return true } }
+    false
+}
+
+fn tables_in(d: doc_files.Docx) -> u64 {
+    let out: u64 = 0
+    for block in d.body_blocks() { if block.table().is_some() { out += 1 } }
+    out
+}
+
+test "cells below ones that go down keep their place and their text" {
+    let bytes = sample("One")?
+    let rows = "[[{'text': 'tall', 'row_span': 2}, 'b'], ['c', 'd'], ['e', 'f', 'g']]"
+    let edited = run_sample(bytes, "[{'op': 'insert', 'after': '${ids_of(bytes)?[0]}', 'blocks': [{'type': 'table', 'rows': $rows}]}]", false)?
+    let blocks = edited.docx.body_blocks()
+    let .Some(t) = blocks[1].table() else { fail error("There is no table.") }
+    let words = ""
+    for row in t.rows {
+        for cell in row.cells { for block in cell.blocks { if block.para() is .Some(p) { words.push("${p.text},") } } }
+    }
+    assert words.contains("c,") && words.contains("d,") && words.contains("g,")
+    assert t.rows[1].cells.len() == 3 && t.rows[2].cells.len() == 3
+    // A wide cell ends those above that it covers.
+    let wide = "[['a', {'text': 'tall', 'row_span': 3}], [{'text': 'wide', 'column_span': 2}], ['x', 'y']]"
+    let second = run_sample(bytes, "[{'op': 'insert', 'after': '${ids_of(bytes)?[0]}', 'blocks': [{'type': 'table', 'rows': $wide}]}]", false)?
+    assert shown(second.docx).contains("y")
+}
+
+test "tables stay apart wherever they are put" {
+    let table = "{'type': 'table', 'rows': [['x']]}"
+    let bytes = sample("| a | b |\n| c | d |\n\nMiddle\n\n| e | f |\n| g | h |\n\nLast")?
+    let start = open_file(bytes)?
+    // The samples have a small paragraph after each table.
+    let xml = body_xml(start).replace("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"220\" w:lineRule=\"exact\"/></w:pPr></w:p>", "")
+    let bytes = with_body(bytes, "${xml[8..xml.find("<w:sectPr")?]}")?
+    let ids = ids_of(bytes)?
+    assert ids.len() >= 4
+    for track in [false, true] {
+        for place in ["'after': '${ids[0]}'", "'before': '${ids[1]}'", "'before': '${ids[0]}'", "'after': '${ids[2]}'"] {
+            let edited = run_sample(bytes, "[{'op': 'insert', $place, 'blocks': [$table]}]", track)?
+            assert tables_in(edited.docx) == 3
+            assert !has_touching_tables(edited.docx)
+        }
+    }
+    let moved = run_sample(bytes, "[{'op': 'move', 'block': '${ids[2]}', 'after': '${ids[0]}'}]", false)?
+    assert tables_in(moved.docx) == 2 && !has_touching_tables(moved.docx)
+    let up = run_sample(bytes, "[{'op': 'move', 'block': '${ids[2]}', 'before': '${ids[0]}'}]", false)?
+    assert tables_in(up.docx) == 2 && !has_touching_tables(up.docx)
+}
+
+test "a pasted table stays apart from the one above" {
+    let cell = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"900\"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+    let e = editor_of(with_body(sample("x")?, "$cell<w:p/>")?)?
+    let end = end_of(e)?
+    let _ = e.paste_rich(end.at, end.offset, office_html.read("<table><tr><td>b</td></tr></table>"))?
+    let d = saved(mut e)?
+    assert tables_in(d) == 2 && !has_touching_tables(d)
+    // Also when a table with nothing in it is between two others.
+    let next = editor_of(sample("x")?)?
+    let last = end_of(next)?
+    let _ = next.paste_rich(last.at, last.offset, office_html.Rich { blocks: [html_table("a"), .Table(office_html.Table {}), html_table("b")] })?
+    let both = saved(mut next)?
+    assert tables_in(both) == 2 && !has_touching_tables(both)
+}
+
+fn html_table(text: str) -> office_html.Block {
+    let rich = office_html.read("<table><tr><td>$text</td></tr></table>")
+    rich.blocks[0].clone()
+}
+
+test "only <br> is a line break in Markdown" {
+    let d = open_file(create(NewDocument { markdown: .Some("one<br>two<BR/>three<br class=\"x\">four\n\na<broken>b\n\nc<bride/>d") }, sample_options(false))?.bytes)?
+    let text = ""
+    for block in d.body_blocks() { if block.para() is .Some(p) { text.push("${p.text}|") } }
+    assert text.contains("one\ntwo\nthree\nfour|")
+    assert text.contains("ab|cd|")
+}
+
+test "a picture that is almost a line can be put in" {
+    let options = sample_options(false)
+    // 10,000 by 5 pixels.
+    let line = std.bytes.Bytes.new()
+    line.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0x27, 0x10, 0, 0, 0, 5, 8, 0, 0, 0, 0, 0, 0, 0, 0])
+    options.pictures.insert("line.png", std.bytes.Bytes.into_vec(line))
+    let d = open_file(create(NewDocument { blocks: [.Image(ImageSpec { path: "line.png" }), .Image(ImageSpec { path: "line.png", width: .Some(200.0) })] }, options.clone())?.bytes)?
+    for i in 0..2 {
+        let blocks = d.body_blocks()
+        let .Some(p) = blocks[i].para() else { fail error("There is no paragraph.") }
+        assert p.objects.len() == 1 && p.objects[0].height == 1.0
+    }
+    // Sides that somebody asks for are checked.
+    let small = try create(NewDocument { blocks: [.Image(ImageSpec { path: "line.png", height: .Some(0.5) })] }, options)
+    assert small is .Err(_)
+}
+
+/// The Markdown of a new document made from Markdown, without empty lines.
+fn made_and_shown(text: str) -> str fails { Error } {
+    let d = open_file(create(NewDocument { markdown: .Some("$text") }, sample_options(false))?.bytes)?
+    let out = ""
+    let all = shown(d)
+    for line in all.lines() { if !line.trim().is_empty() { out.push("$line|") } }
+    out
+}
+
+test "a numbered list in Markdown goes on counting after what is between its items" {
+    assert made_and_shown("1. a\n\n   ```\n   x\n   ```\n2. b\n3. c")? == "1. a|x|2. b|3. c|"
+    assert made_and_shown("1. a\n   - b\n   - c\n2. d")? == "1. a|  - b|  - c|2. d|"
+    assert made_and_shown("5. a\n   1. b\n\n   ```\n   x\n   ```\n6. c")? == "5. a|  a. b|x|6. c|"
+    // A list that starts inside another one has its first number there.
+    assert made_and_shown("- a\n\n  3. b\n  4. c\n- d")? == "- a|  c. b|  d. c|- d|"
+    // Another list starts anew.
+    assert made_and_shown("1. a\n2. b\n\ntext\n\n1. c")? == "1. a|2. b|text|1. c|"
+}
+
+test "a numbered list inside each of two bullets in Markdown starts anew" {
+    assert made_and_shown("- a\n  1. x\n  2. y\n- b\n  1. z")? == "- a|  a. x|  b. y|- b|  a. z|"
+    assert made_and_shown("1. a\n   - b\n     1. x\n   - c\n     1. z\n2. d")? == "1. a|  - b|    i. x|  - c|    i. z|2. d|"
+}
+
+test "only the first paragraph of an item in Markdown has a number" {
+    assert made_and_shown("1. a\n\n   more\n\n2. b\n\n   - c\n\n     more\n\n   last\n\n3. d")? == "1. a|more|2. b|  - c|more|last|3. d|"
+    let d = open_file(create(NewDocument { markdown: .Some("1. a\n\n   more") }, sample_options(false))?.bytes)?
+    let blocks = d.body_blocks()
+    let .Some(p) = blocks[1].para() else { fail error("There is no paragraph.") }
+    // It stands below the text of the item.
+    assert body_xml(d).contains("<w:ind w:left=\"540\"/>") && p.text == "more"
+}
+
+test "tables, pictures, headings and lines stay in their place in a list in Markdown" {
+    assert made_and_shown("- one\n- two\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n- three")? == "- one|- two|| a | b ||| 1 | 2 ||- three|"
+    assert made_and_shown("- a\n- b ![x](dot.png)\n- c")? == "- a|- b|[picture: x]|- c|"
+    assert made_and_shown("- a\n  # b\n- c")? == "- a|# b|- c|"
+    let blocks = markdown_blocks("- a\n  ***\n  b")
+    assert blocks.len() == 3 && blocks[1] == .Divider
+}
+
+test "text around a picture in a heading or a cell of Markdown stays there" {
+    assert made_and_shown("text\n\n## Title ![logo](dot.png)\n\nmore")? == "text|## Title|[picture: logo]|more|"
+    assert made_and_shown("| a ![x](dot.png) | c |\n|---|---|\n| d | e |")? == "| a | c ||| d | e ||[picture: x]|"
+}

@@ -51,6 +51,18 @@ fn message_of(bytes: [u8]) -> str {
     ""
 }
 
+test "the last cell that Word takes has the text of all after it" {
+    let row = "\\trowd"
+    for i in 1u64..=505 { row.push("\\cellx${i * 20}") }
+    row.push("\\pard\\intbl ")
+    for i in 0u64..505 { row.push("c$i.\\cell ") }
+    let xml = body("$row\\row\\pard after\\par")?
+    assert count(xml, "<w:tc>") == 63
+    let all = words(xml).replace("\n", "")
+    for i in 0u64..505 { assert all.contains("c$i.") }
+    assert all.ends_with("c504.after")
+}
+
 test "only files of this format are read" {
     assert !is_rtf(b"plain")
     assert !is_rtf(b"PK\x03\x04")

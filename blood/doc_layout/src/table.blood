@@ -4,6 +4,11 @@ namespace doc_layout
 
 /// Tables with more cells aren't fitted to what is in them.
 const MAX_FITTED_CELLS: u64 = 1500
+
+/// How wide a table is that isn't fitted: at least so much for each column, and at most this.
+const LEAST_UNKNOWN: f64 = 18.0
+const WIDER_THAN_PAGES: f64 = 2000.0
+
 const SIDEWAYS: str = "Sideways text in table cells is drawn across."
 /// No cell.
 const NOWHERE: CellPlace = CellPlace { row: 0xffff_ffff, cell: 0xffff_ffff }
@@ -24,10 +29,14 @@ struct CellSize {
     key: u64
     /// The color behind the text.
     background: Option<drawing.Color>
+    /// How many rows it has. 0 for one that is a part of another.
+    rows: u64
 }
 
 struct RowSize {
     height: f64
+    /// How much of that is only there for cells of several rows that end in this one.
+    extra: f64 = 0.0
     is_kept_with_next: bool
     can_split: bool
     is_exact: bool
@@ -142,7 +151,8 @@ fn column_widths(
     let (missing, used): (u64, f64) = (0, 0.0)
     for w in widths { if w > 0.0 { used += w } else { missing += 1 } }
     if !t.is_fixed && count_cells(t) <= MAX_FITTED_CELLS {
-        let (least, most) = fitted_widths(mut fonts, mut told, env, t, columns, before, mut fits)
+        let (least, most) = fitted_widths(mut fonts, mut told, env, t, columns, before, mut fits, 0)
+        fit_words(mut least, target ?? available)
         if !has_named && (target.is_none() || missing > 0) { widths = shared_widths(least, most, target, available) } else { keep_words(mut widths, least) }
     } else if missing > 0 {
         let each = std.f64.max(((target ?? available) - used) / missing.to_f64(), 18.0)
@@ -156,6 +166,23 @@ fn column_widths(
     }
     if std.f64.is_finite(scale) && scale > 0.0 && (scale - 1.0).abs() > 0.005 { for w in mut widths { w *= scale } }
     widths
+}
+
+/// Gives less room to the columns with the longest words when there isn't enough for all. Those have to be split then, and not
+/// the short words in other columns.
+fn fit_words(mut least: Vec<f64>, room: f64) {
+    let sorted = least.clone()
+    sorted.sort_by { a, b => compare_places(a, b) }
+    let left = std.f64.max(room, 0.0)
+    for i in 0..sorted.len() {
+        let share = left / (sorted.len() - i).to_f64()
+        if sorted[i] <= share {
+            left -= sorted[i]
+            continue
+        }
+        for w in mut least { w = std.f64.min(w, share) }
+        return
+    }
 }
 
 /// Makes narrow columns as wide as their longest word, with room from wide ones.
@@ -194,7 +221,7 @@ fn shared_widths(least: Vec<f64>, most: Vec<f64>, target: Option<f64>, available
 }
 
 /// What a cell asks for, without the room around it.
-fn fit_of(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, cell: doc_files.Cell) -> CellFit {
+fn fit_of(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, cell: doc_files.Cell, depth: u64) -> CellFit {
     let out = CellFit { key: key_of(cell.blocks), least: 0.0, most: 0.0 }
     for block in cell.blocks {
         if block.para() is .Some(p) {
@@ -205,22 +232,36 @@ fn fit_of(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, cell: do
             let around = std.f64.max(indents.left, 0.0) + std.f64.max(indents.right, 0.0)
             // What comes after so much is wider than any page.
             let runs = shown.runs(0, cut_at(shown.text, LONG))
-            let narrow = fonts.layout(runs, drawing_text.ParagraphOptions { width: .Some(1.0) })
             let wide = fonts.layout(runs, drawing_text.ParagraphOptions {})
-            out.least = std.f64.max(out.least, narrow.width + around)
+            out.least = std.f64.max(out.least, fonts.longest_word(runs) + around)
             out.most = std.f64.max(out.most, wide.width + around)
         } else if block.table() is .Some(inner) {
-            let sum: f64 = 0.0
-            for w in inner.grid { sum += w }
-            out.least = std.f64.max(out.least, sum)
-            out.most = std.f64.max(out.most, sum)
+            let (least, most) = table_fit(mut fonts, mut told, env, inner, depth + 1)
+            out.least = std.f64.max(out.least, least)
+            out.most = std.f64.max(out.most, most)
         }
     }
     out
 }
 
+/// The least and the most room that a table in a cell asks for.
+fn table_fit(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, depth: u64) -> (f64, f64) {
+    let sum: f64 = 0.0
+    for w in t.grid { sum += w }
+    if sum > 0.0 { return (sum, sum) }
+    if t.width is .Points(w) { return (w, w) }
+    // One too large to look at takes all the room there is.
+    if depth > MAX_TABLES || count_cells(t) > MAX_FITTED_CELLS { return (LEAST_UNKNOWN * count_columns(t).to_f64(), WIDER_THAN_PAGES) }
+    let fits: Vec<CellFit> = []
+    let (least, most) = fitted_widths(mut fonts, mut told, env, t, count_columns(t), TableSize {}, mut fits, depth)
+    let (low, high): (f64, f64) = (0.0, 0.0)
+    for w in least { low += w }
+    for w in most { high += w }
+    (low, high)
+}
+
 fn fitted_widths(
-    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, columns: u64, before: TableSize, mut fits: Vec<CellFit>,
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, columns: u64, before: TableSize, mut fits: Vec<CellFit>, depth: u64,
 ) -> (Vec<f64>, Vec<f64>) {
     let (least, most): (Vec<f64>, Vec<f64>) = (Vec.filled(columns, 4.0), Vec.filled(columns, 4.0))
     let count = count_cells(t)
@@ -236,7 +277,7 @@ fn fitted_widths(
                     if other < before.fits.len() { if before.fits[other].key == key { known = .Some(before.fits[other]) } }
                 }
             }
-            let fit = known ?? fit_of(mut fonts, mut told, env, cell)
+            let fit = known ?? fit_of(mut fonts, mut told, env, cell, depth)
             fits.push(fit)
             let padding = cell.margins.left + cell.margins.right + 0.5
             let share = std.num.max(cell.span, 1).to_f64()
@@ -300,20 +341,10 @@ fn cell_after(row: doc_files.Row, column: u64) -> u64 {
     low
 }
 
-/// The cell itself, or the one that it is a part of.
-fn TableSize.whole_cell(s: TableSize, t: doc_files.Table, row: u64, cell: u64) -> Option<CellPlace> {
-    if t.rows[row].cells[cell].rows > 0 { return .Some(CellPlace { row: row.to_u32(), cell: cell.to_u32() }) }
-    let origin = s.rows[row].cells[cell].origin
-    if origin == NOWHERE { .None } else { .Some(origin) }
-}
-
 fn cell_at(t: doc_files.Table, at: CellPlace) -> view doc_files.Cell from { t } {
     let row = t.rows[at.row.to_u64()]
     row.cells[at.cell.to_u64()]
 }
-
-/// The row after the last one of a cell.
-fn end_row(t: doc_files.Table, at: CellPlace) -> u64 { std.num.min(at.row.to_u64() + cell_at(t, at).rows, t.rows.len()) }
 
 /// The width of the widest border on the line above a row, along a cell.
 fn TableSize.line_width(s: TableSize, t: doc_files.Table, line: u64, along: doc_files.Cell) -> f64 {
@@ -323,8 +354,8 @@ fn TableSize.line_width(s: TableSize, t: doc_files.Table, line: u64, along: doc_
         let row = t.rows[line - 1]
         for i in cell_after(row, from)..row.cells.len() {
             if row.cells[i].column >= end { break }
-            let .Some(whole) = s.whole_cell(t, line - 1, i) else { continue }
-            if end_row(t, whole) <= line { out = std.f64.max(out, border_width(cell_at(t, whole).borders.bottom)) }
+            let .Some(whole) = s.whole_cell(line - 1, i) else { continue }
+            if s.end_row(whole) <= line { out = std.f64.max(out, border_width(cell_at(t, whole).borders.bottom)) }
         }
     }
     if line < t.rows.len() {
@@ -429,6 +460,7 @@ fn TableSize.add_row(
         if cell.rows == 0 { origin = s.origins[first] } else if !is_plain { s.origins[first] = CellPlace { row: r.to_u32(), cell: c.to_u32() } }
         let made = CellSize {
             size: BlocksSize {}, padding: cell.margins, left, right, origin, key: 0, background: either(cell.fill, context.background),
+            rows: cell.rows,
         }
         if cell.rows > 0 {
             if cell.is_vertical {
@@ -472,7 +504,7 @@ fn TableSize.add_row(
 fn TableSize.line_below(s: TableSize, t: doc_files.Table, r: u64, c: u64) -> f64 {
     let cell = t.rows[r].cells[c]
     let out = border_width(cell.borders.bottom)
-    let line = end_row(t, CellPlace { row: r.to_u32(), cell: c.to_u32() })
+    let line = s.end_row(CellPlace { row: r.to_u32(), cell: c.to_u32() })
     if line >= t.rows.len() { return out }
     let row = t.rows[line]
     for i in cell_after(row, cell.column)..row.cells.len() {
@@ -491,11 +523,12 @@ fn TableSize.finish(mut s: TableSize, t: doc_files.Table) {
             if t.rows[r].cells[c].rows < 2 { continue }
             let own = s.rows[r].cells[c]
             let need = own.size.height + own.padding.top + own.padding.bottom
-            let last = end_row(t, CellPlace { row: r.to_u32(), cell: c.to_u32() }) - 1
+            let last = s.end_row(CellPlace { row: r.to_u32(), cell: c.to_u32() }) - 1
             let have: f64 = 0.0
             for i in r..last + 1 { have += s.rows[i].height }
             if need > have && !s.rows[last].is_exact {
                 s.rows[last].height += need - have
+                s.rows[last].extra += need - have
                 s.rows[last].stamp = 0
             }
         }
@@ -535,67 +568,4 @@ fn count_headers(t: doc_files.Table) -> u64 {
 /// Adds the notes that a row refers to, for the strip that it is.
 fn TableSize.add_notes(s: TableSize, row: u64, strip: u64, mut out: Vec<StripNote>) {
     for cell in s.rows[row].cells { for rare in cell.size.rare { for n in rare.notes { out.push(StripNote { strip, id: n.id.clone() }) } } }
-}
-
-/// Where the text of a cell goes on: at one of its strips.
-@derive(Copy, Eq)
-struct CellRest { cell: u32, strip: u64 }
-
-/// How far a row got on the pages before. Cells that aren't in the list are at their end.
-struct RowRest { cells: Vec<CellRest>, is_begun: bool }
-
-fn RowRest.all() -> RowRest { RowRest { cells: [], is_begun: false } }
-
-/// The first strip of each cell that is left, for going through the cells in order.
-@derive(Copy)
-struct RestReader { at: u64 }
-
-fn RestReader.next(mut r: RestReader, rest: RowRest, cell: u64, count: u64) -> u64 {
-    if !rest.is_begun { return 0 }
-    if r.at < rest.cells.len() {
-        let c = rest.cells[r.at]
-        if c.cell.to_u64() == cell {
-            r.at += 1
-            return std.num.min(c.strip, count)
-        }
-    }
-    count
-}
-
-/// The height of what is left of a row.
-fn TableSize.rest_height(s: TableSize, row: u64, rest: RowRest) -> f64 {
-    if !rest.is_begun { return s.rows[row].height }
-    let out: f64 = 0.0
-    let reader = RestReader { at: 0 }
-    for i in 0..s.rows[row].cells.len() {
-        let cell = s.rows[row].cells[i]
-        let count = cell.size.strips.len()
-        let start = reader.next(rest, i, count)
-        out = std.f64.max(out, cell.size.height_of(start, count) + cell.padding.top + cell.padding.bottom)
-    }
-    out
-}
-
-/// The part of a row that goes on a page.
-struct RowSplit { height: f64, rest: RowRest }
-
-/// The part of a row that fits in this room. With `is_forced` at least one line of every cell goes. None when no line of some
-/// cell fits, or all of the row does.
-fn TableSize.split(s: TableSize, row: u64, rest: RowRest, room: f64, is_forced: bool) -> Option<RowSplit> {
-    let out = RowSplit { height: 0.0, rest: RowRest { cells: [], is_begun: true } }
-    let reader = RestReader { at: 0 }
-    let is_moved = false
-    for i in 0..s.rows[row].cells.len() {
-        let cell = s.rows[row].cells[i]
-        let count = cell.size.strips.len()
-        let start = reader.next(rest, i, count)
-        let around = cell.padding.top + cell.padding.bottom
-        let end = start
-        while end < count && (around + cell.size.height_of(start, end + 1) <= room || (is_forced && end == start)) { end += 1 }
-        if end == start && start < count { return .None }
-        if end > start { is_moved = true }
-        out.height = std.f64.max(out.height, around + cell.size.height_of(start, end))
-        if end < count { out.rest.cells.push(CellRest { cell: i.to_u32(), strip: end }) }
-    }
-    if is_moved && !out.rest.cells.is_empty() { .Some(out) } else { .None }
 }

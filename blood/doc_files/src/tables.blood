@@ -454,6 +454,8 @@ fn TableSource.merge(mut t: TableSource, cell: Cell, place: Origins, mut above: 
         let .Some(o) = t.merging[std.num.min(cell.column, t.columns)] else { return 1 }
         // In a damaged table that can be a cell of the same row.
         if o.row >= above.len() { return 0 }
+        // It ended in a row that has no cell here. This one is not a part of it then, and has its own text.
+        if o.row + above[o.row].cells[o.cell].rows != place.row { return 1 }
         above[o.row].cells[o.cell].rows += 1
         // The lower border of such a cell is that of its last row.
         above[o.row].cells[o.cell].borders.bottom = cell.borders.bottom

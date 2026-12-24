@@ -47,7 +47,7 @@ fn Pages.edges_at(p: Pages, s: Source, at: Cursor, b: BlockAt, end: u64) -> Edge
     let before: f64 = 0.0
     if blocks[b.block].para() is .Some(para) { before = space_of(para.props.before, para.props.before_auto) }
     let out = edges_after(p.env(s), blocks[0..end], b.block, last, at.after, before)
-    if at.is_fresh && at.is_overflow { out.gap = 0.0 }
+    if at.is_at_top() { out.gap = 0.0 }
     if blocks[b.block].para() is .Some(para) { out.join(para.props) }
     out
 }
@@ -66,7 +66,7 @@ fn Pages.flow_para(
     let edges = p.edges_at(s, at, b, end)
     if !at.is_fresh {
         let need = edges.gap + p.kept_height(mut fonts, s, b, end, para, edges, left.width)?
-        if need > p.limit(at) - at.y + 0.01 && need <= at.bottom - at.top {
+        if need > p.limit(at) - at.y + 0.01 && need <= p.page_room(at) {
             p.advance(mut fonts, s, mut at)?
             edges = p.edges_at(s, at, b, end)
         }
@@ -78,13 +78,22 @@ fn Pages.flow_para(
             left = LinesLeft { own: [], next: 0, is_start: true, width: p.column_width(at) }
             p.ensure(mut fonts, s, b, left.width)?
         }
-        if !is_placed && (at.is_fresh || at.y + gap + edges.top + p.line(b, left, left.next).height <= p.limit(at) + 0.01) {
+        let is_tried = !is_placed
+        let (items, floats) = (p.fresh[p.on()].items.len(), p.fresh[p.on()].floats.len())
+        if is_tried {
             is_placed = true
             p.place_anchored(at, b, para, at.y + gap)
         }
         if left.is_start || at.is_fresh { p.fit_beside(mut fonts, s, at, b, para, at.y + gap + (if left.is_start { edges.top } else { 0.0 }), mut left)? }
         let count = p.fitting_lines(mut fonts, s, at, b, left, para.props, edges, gap)
         if count == 0 {
+            if is_tried && !at.is_fresh {
+                // The pictures go where the text goes.
+                let on = p.on()
+                p.fresh[on].items.truncate(items)
+                p.fresh[on].floats.truncate(floats)
+                is_placed = false
+            }
             p.advance(mut fonts, s, mut at)?
             if at.is_overflow { gap = 0.0 }
             continue
@@ -198,15 +207,15 @@ fn Pages.fitting_lines(
     }
     if (count == total && !is_cut) || is_broken { return count }
     if !at.is_fresh && props.keep_lines == .Some(true) {
-        let room = at.bottom - at.top
+        let room = p.page_room(at)
         if edges.top + edges.bottom + p.height_left(b, left, room) <= room { return 0 }
     }
     if props.widow_control != .Some(false) {
         if total - count == 1 && count > 0 && !is_cut { count -= 1 }
         if count == 1 && left.is_start { count = 0 }
     }
-    // A line that is higher than the page has to go somewhere.
-    if count == 0 && at.is_fresh { 1 } else { count }
+    // A line that is higher than the page has to go somewhere. One that is only below a picture goes to the next page.
+    if count == 0 && at.is_fresh && p.gap_above(b, left, left.next) == 0.0 { 1 } else { count }
 }
 
 fn Pages.notes_at(p: Pages, b: BlockAt, left: LinesLeft, line: u64, mut out: Vec<str>) {

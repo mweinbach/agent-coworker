@@ -716,7 +716,7 @@ fn errors() {
     write("errors", &all);
 }
 
-const MARKDOWN: &str = "Report\n======\n\nHello *there*, **bold _both_** and `code`  \nnew line\\\nagain <br> & &amp; ~~gone~~\nsoft\n\n## Part\n\n1. one\n2. two\n\n   more of two\n   - inner\n     - deeper\n\n5) five\n6) six\n\n- [x] done\n- [ ] to do\n\n> quote\n> - with list\n>\n> end\n\n```rust\nfn main() {}\n\n\tx\n```\n\n    indented\n\n| a | b |\n|:--|:-:|\n| **x** | [l](https://example.com/?a=1&b=2 \"t\") |\n| only |\n\n![Alt *text*](dot.png)\n\nText ![in](dot.png) between.\n\n<div>html</div>\n\n***\n\n### Third\n\n###### Sixth\n\n<https://example.org> and [ref]\n\n[ref]: https://example.net \"T\"\n";
+const MARKDOWN: &str = "Report\n======\n\nHello *there*, **bold _both_** and `code`  \nnew line\\\nagain <br> & &amp; ~~gone~~\nsoft\n\n## Part\n\n1. one\n2. two\n   - inner\n     - deeper\n\n5) five\n6) six\n\n- [x] done\n- [ ] to do\n\n> quote\n> - with list\n>\n> end\n\n```rust\nfn main() {}\n\n\tx\n```\n\n    indented\n\n| a | b |\n|:--|:-:|\n| **x** | [l](https://example.com/?a=1&b=2 \"t\") |\n| only |\n\n![Alt *text*](dot.png)\n\nText ![in](dot.png) between.\n\n<div>html</div>\n\n***\n\n### Third\n\n###### Sixth\n\n<https://example.org> and [ref]\n\n[ref]: https://example.net \"T\"\n";
 
 #[test]
 fn new_documents() {

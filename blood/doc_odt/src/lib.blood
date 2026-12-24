@@ -20,6 +20,9 @@
 /// - Plain text has what stands in `CDATA`, like the text of the new document.
 /// - How deep things are in each other also counts in the cells of tables. Rust starts again there, and a deleted text with
 ///   a note with a table with a frame that marks the same text as deleted ends its stack.
+/// - Comments and changes with a date that there isn't, like 30 February, have none. Word doesn't open a file with one.
+/// - Tables that follow each other stay apart, with a very small paragraph between them. In Rust they become one table that
+///   looks like the first.
 /// - Reading stops after 60 million steps, and says that the document is too long. Some small files keep Rust busy for much
 ///   longer.
 namespace doc_odt

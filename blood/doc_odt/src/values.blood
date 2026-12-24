@@ -141,7 +141,19 @@ fn date(raw: str) -> Option<str> {
     if raw.len() < 10 || !raw.is_char_boundary(10) || !is_made_of(raw[..10], '-') { return .None }
     let has_time = raw.len() >= 19 && raw.is_char_boundary(11) && raw.is_char_boundary(19)
     let time: view str = if has_time { raw[11..19] } else { "00:00:00" }
-    if is_made_of(time, ':') { .Some("${raw[..10]}T${time}Z") } else { .None }
+    if !is_made_of(time, ':') { return .None }
+    doc_files.wml.moment(digits(raw, 0, 4)?, digits(raw, 5, 7)?, digits(raw, 8, 10)?, digits(time, 0, 2)?, digits(time, 3, 5)?, digits(time, 6, 8)?)
+}
+
+/// The number at this place. None if there is something else than digits.
+fn digits(text: str, from: u64, to: u64) -> Option<u32> {
+    let out: u32 = 0
+    for i in from..to {
+        let b = text.byte(i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        out = out * 10 + (b - '0').to_u32()
+    }
+    .Some(out)
 }
 
 /// A number of 32 bits that can be below zero.

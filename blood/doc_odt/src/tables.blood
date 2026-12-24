@@ -146,8 +146,9 @@ fn Reader.table(mut r: Reader, node: Node, nesting: u64) {
     if own.is("align", "right") { base.table.align = .Some("right") }
     base.table.is_rtl = (own.get("writing-mode") ?? "").starts_with("rl")
     let room = r.room
-    r.depth += 1
     let rows = std.mem.take(mut grid.rows)
+    if !rows.is_empty() { r.story.end_table(r.depth) }
+    r.depth += 1
     for row in rows {
         if r.is_full { break }
         let look = r.row_look(row, base)

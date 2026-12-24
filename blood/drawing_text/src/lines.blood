@@ -22,12 +22,15 @@ fn cleaned(style: TextStyle) -> TextStyle {
     s
 }
 
-/// The numbers of the options, cleaned.
+/// The numbers of the options, cleaned. They count from the side where lines begin, which is the right one for text from right to
+/// left.
 @derive(Copy)
 struct Frame {
-    /// None for text that isn't wrapped.
+    /// None for text that isn't wrapped. That counts from the left in both directions.
     limit: Option<f64>
     indent: f64
+    /// Where lines from right to left end. None for other text.
+    left: Option<f64>
     first_line_indent: f64
     default_tab: f64
 }
@@ -35,12 +38,22 @@ struct Frame {
 fn frame_of(o: ParagraphOptions) -> Frame {
     let indent = clean(o.indent, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0)
     let limit: Option<f64> = .None
+    let left: Option<f64> = .None
     if o.width is .Some(width) {
         // A width without an end is none at all, and so is what isn't a number.
-        if width <= MAX_LENGTH { limit = .Some(clean(width, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0) - clean(o.indent_right, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0)) }
+        if width <= MAX_LENGTH {
+            let right = clean(o.indent_right, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0)
+            if o.right_to_left {
+                left = .Some(indent)
+                let start = right
+                right = indent
+                indent = start
+            }
+            limit = .Some(clean(width, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0) - right)
+        }
     }
     let default_tab = if o.default_tab > 1.0 { std.f64.min(o.default_tab, MAX_LENGTH) } else { 36.0 }
-    Frame { limit, indent, first_line_indent: clean(o.first_line_indent, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0), default_tab }
+    Frame { limit, indent, left, first_line_indent: clean(o.first_line_indent, 0.0 - MAX_LENGTH, MAX_LENGTH, 0.0), default_tab }
 }
 
 /// Lays out one paragraph.
@@ -106,6 +119,39 @@ pub fn FontReader.measure(mut fonts: FontReader, text: str, style: TextStyle) ->
             if work.clusters[i].kind == .Tab { work.set_tab(i, x, source, options, frame) }
             x += work.clusters[i].advance
             if work.clusters[i].kind != .Space { widest = std.f64.max(widest, x) }
+        }
+        if end == source.text.len() { break }
+        from = next
+    }
+    fonts.work = move work
+    widest
+}
+
+/// How wide the widest word is, or the widest object. Lines that have so much room don't need to split any word.
+pub fn FontReader.longest_word(mut fonts: FontReader, runs: [TextRun]) -> f64 {
+    let source = read_source(runs)
+    let styles: Vec<TextStyle> = Vec.with_capacity(runs.len)
+    for run in runs { styles.push(cleaned(run.style)) }
+    let work = std.mem.replace(mut fonts.work, Work {})
+    work.want = .Lines
+    let widest: f64 = 0.0
+    let from: u64 = 0
+    loop {
+        let (end, next) = next_piece(source.text, from)
+        shape_piece(mut fonts, mut work, source, styles, runs, from, end, false)
+        work.find_breaks(source, from)
+        // Spaces hang out at the end of a line, and tabs go on in the next one.
+        let (width, spaces): (f64, f64) = (0.0, 0.0)
+        for c in work.clusters {
+            if c.kind == .Space { spaces += c.advance } else if c.kind != .Tab {
+                width += spaces + c.advance
+                spaces = 0.0
+                widest = std.f64.max(widest, width)
+            }
+            if c.can_break {
+                width = 0.0
+                spaces = 0.0
+            }
         }
         if end == source.text.len() { break }
         from = next
@@ -364,20 +410,21 @@ fn place_line(
         .Justify => if stretch == 0.0 && options.right_to_left { room } else { 0.0 }
         .Left => 0.0
     }
+    let edge = frame.left ?? p.left
     let (height, above) = line_height(extent, objects, options.line_height)
     let top = layout.height
     let baseline = top + above
     if w.want == .Lines && objects == 0.0 {
         let (start, end) = if p.from < p.end { (w.clusters[p.from].start, w.clusters[p.end - 1].end) } else { (p.text, p.text) }
-        layout.width = std.f64.max(layout.width, p.left + width)
+        layout.width = std.f64.max(layout.width, edge + width)
         layout.height = top + height
         layout.lines.push(Line {
-            start, end, top, height, baseline, x: p.left + offset, width: width + stretch * spaces.to_f64(), objects: [], clusters: [], runs: [],
+            start, end, top, height, baseline, x: edge + offset, width: width + stretch * spaces.to_f64(), objects: [], clusters: [], runs: [],
         })
         return
     }
     let is_turned = w.find_order(p)
-    let x = p.left + offset
+    let x = edge + offset
     // Spaces at the end of a line from right to left are on its left, and would push the text away.
     if options.right_to_left { x -= hanging }
     let runs: Vec<PlacedRun> = []
@@ -431,10 +478,10 @@ fn place_line(
     }
     finish_run(mut runs, mut open, w, styles, s, baseline)
     let (start, end) = if p.from < p.end { (w.clusters[p.from].start, w.clusters[p.end - 1].end) } else { (p.text, p.text) }
-    layout.width = std.f64.max(layout.width, p.left + width)
+    layout.width = std.f64.max(layout.width, edge + width)
     layout.height = top + height
     layout.lines.push(Line {
-        start, end, top, height, baseline, x: p.left + offset, width: width + stretch * spaces.to_f64(), objects: placed_objects, clusters: placed, runs,
+        start, end, top, height, baseline, x: edge + offset, width: width + stretch * spaces.to_f64(), objects: placed_objects, clusters: placed, runs,
     })
 }
 

@@ -42,7 +42,19 @@
 /// - Lines between columns are only on the pages of their section. A section that would start in the next column, but starts on a
 ///   new page as there is none, has its own first page number.
 /// - More than 40 paragraphs that are all kept with the next one are treated like more than fits on a page: they aren't kept.
-/// - Columns of tables are fitted to the text that is shown, with tracked changes or without.
+/// - Columns of tables are fitted to the text that is shown, with tracked changes or without. Words stay whole as long as the
+///   table has room for them. A table in a cell that says nothing about its columns is as wide as its text, and a very
+///   large one as wide as the page.
+/// - A cell of several rows goes on over pages like any other cell, and so do rows of tables in cells. In Rust, all text beyond
+///   the end of the page is lost.
+/// - Rows of a table go below a picture that has no room beside it. In Rust they are drawn over it.
+/// - A picture is always on the page of its paragraph, and text below one that is as high as the page is on the next page.
+/// - Columns that begin far down on a page go on after its end. Columns of the same height may have a column break, and the last
+///   page of long ones is balanced too.
+/// - Footnotes end above a footer that is higher than the margin.
+/// - On a page whose text is centered, borders and the places of headers and footers stay where they are.
+/// - Numbers of lists are beside their text, also where that is centered, from right to left, or next to a picture. Hanging
+///   indents of text from right to left are on the right.
 /// - Pictures without a size are left out.
 /// - [[Pages.notes]] is about the document as it is now, not about what was in it before.
 namespace doc_layout

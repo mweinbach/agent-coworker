@@ -101,8 +101,14 @@ fn Ready.options_in(r: Ready, fit: Fit, w: Window) -> drawing_text.ParagraphOpti
         // The indents count from the edges of the column, and not from the picture.
         let whole = o.width ?? w.width
         o.width = .Some(w.width)
+        let after = whole - w.x - w.width
         o.indent = std.f64.max(o.indent - w.x, 0.0)
-        o.indent_right = std.f64.max(o.indent_right - (whole - w.x - w.width), 0.0)
+        o.indent_right = std.f64.max(o.indent_right - after, 0.0)
+        // What hangs out, as the numbers of lists, doesn't do so over the picture.
+        let hanging = if w.start == 0 { std.f64.max(0.0 - o.first_line_indent, 0.0) } else { 0.0 }
+        if o.right_to_left { if after > 0.0 { o.indent_right = std.f64.max(o.indent_right, hanging) } } else if w.x > 0.0 {
+            o.indent = std.f64.max(o.indent, hanging)
+        }
     }
     if w.start > 0 { o.first_line_indent = 0.0 }
     o

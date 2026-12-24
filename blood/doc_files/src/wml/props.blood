@@ -282,13 +282,13 @@ fn Frame.write(f: Frame, mut out: str) {
         attribute(mut out, "w:dropCap", if cap.is_in_margin { "margin" } else { "drop" })
         number(mut out, "w:lines", between(cap.lines, 1, 10))
     }
-    if f.width is .Some(w) { number(mut out, "w:w", length(w)) }
+    if f.width is .Some(w) { number(mut out, "w:w", between(w, 0, MAX_TWIPS)) }
     if f.height is .Some(h) {
-        number(mut out, "w:h", length(h.twips))
+        number(mut out, "w:h", between(h.twips, 0, MAX_TWIPS))
         attribute(mut out, "w:hRule", if h.is_exact { "exact" } else { "atLeast" })
     }
-    if f.space_h is .Some(by) { number(mut out, "w:hSpace", length(by)) }
-    if f.space_v is .Some(by) { number(mut out, "w:vSpace", length(by)) }
+    if f.space_h is .Some(by) { number(mut out, "w:hSpace", between(by, 0, MAX_TWIPS)) }
+    if f.space_v is .Some(by) { number(mut out, "w:vSpace", between(by, 0, MAX_TWIPS)) }
     if f.wrap is .Some(name) { attribute(mut out, "w:wrap", name) }
     if f.horizontal is .Some(name) { attribute(mut out, "w:hAnchor", name) }
     if f.vertical is .Some(name) { attribute(mut out, "w:vAnchor", name) }

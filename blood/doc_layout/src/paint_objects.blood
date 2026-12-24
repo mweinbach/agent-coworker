@@ -206,7 +206,7 @@ fn Painter.box_text(
     let place = drawing.Rect { x: area.x + i.left, y: area.y + i.top + down, w: width, h: std.f64.max(area.h - i.top - i.bottom, 0.0) }
     let outer = c.frame
     c.frame = Frame { page: area, text: place }
-    c.blocks(mut fonts, env, shape.text, size, 0, size.strips.len(), place.x, place.y, width, inner)
+    c.blocks(mut fonts, env, shape.text, size, Spot.at(0), Spot.at(size.strips.len()), place.x, place.y, width, inner)
     c.frame = outer
 }
 

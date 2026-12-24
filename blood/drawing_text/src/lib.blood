@@ -17,6 +17,8 @@
 /// - The bytes of lines and clusters are those of the text that was given. Rust is off by one or two after U+0085, U+2028 and U+2029.
 /// - The text of a run from right to left is in the order of reading, and not of its glyphs.
 /// - A tab has the leader of the stop that it went to, also in lines from right to left.
+/// - The indent of the first line and the tab stops of text from right to left count from the right, as in Word. Rust counts from
+///   the left.
 /// - A font with several scripts shapes each of them by its own rules. Rust takes the rules of the first for all.
 /// - Text that can't be shaped is shown with the plain glyphs of its characters. Rust leaves it out.
 /// - Old Arabic symbol fonts are used for their own letters.
@@ -89,11 +91,11 @@ pub struct ParagraphOptions {
     pub width: Option<f64> = .None,
     pub align: Align = .Left,
     pub indent: f64 = 0.0,
-    /// Added to `indent` for the first line. Negative for one that hangs out.
+    /// Added to the indent of the first line, on the side where it begins. Negative for one that hangs out.
     pub first_line_indent: f64 = 0.0,
     pub indent_right: f64 = 0.0,
     pub line_height: LineHeight = .Multiple(1.0),
-    /// By position.
+    /// By position, from the side where lines begin.
     pub tabs: Vec<TabStop> = [],
     pub default_tab: f64 = 36.0,
     pub right_to_left: bool = false,

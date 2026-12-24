@@ -26,6 +26,15 @@
 /// - A content control goes away with the last block, row or cell in it, and a cell or header around it gets a paragraph. In Rust, such a cell has none.
 /// - Moving a block leaves half a field, bookmark or comment in its old place, where the other half is.
 /// - The copy that a tracked move makes has drawings and content controls with ids of their own.
+/// - Cells of a new table that stand below ones with a `row_span` keep their place and their text. In Rust, the last ones are lost.
+/// - A table that is put in, moved or pasted next to another one gets a small paragraph between them, because Word makes one table of two that touch.
+/// - A numbered list in Markdown goes on counting after code, a table, a picture, a heading or a list of the other kind between
+///   its items. Only the first paragraph of an item has a number. In Rust, the list starts at 1 again, and all paragraphs count.
+/// - Numbered lists inside two bullets of a list each start at their own number. In Rust, the second one goes on from the first.
+/// - Tables, pictures, headings and lines inside a list in Markdown come after the items above them, and text around a picture
+///   stays in its heading or cell. Rust puts them before the list, and the text before the table.
+/// - Only `<br>` is a line break in Markdown. In Rust, `<broken>` and `<bride>` are too.
+/// - A picture that is so flat that it would be less than a point high on the page is one point high. Rust refuses it.
 /// - The quotes of comments, and the addresses of links in Markdown, have a bound on their size.
 namespace doc_edit
 

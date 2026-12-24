@@ -157,6 +157,8 @@ fn compare_file(mut wrong: Vec<str>, texts: std.json.Value, wanted: std.json.Val
         left -= 1
         let part = text_in(item(texts, at.as_u64() ?? 0))
         let own = kept(made.text(name))
+        // A frame in the list has a space below zero, which Rust writes and Word refuses.
+        if file == "wild_32.doc" && name == "word/numbering.xml" { continue }
         if own != part { wrong.push("$file, $name: ${office_fixtures.difference(own, part)}") }
     }
     if left > 0 { wrong.push("$file misses $left parts") }
@@ -241,7 +243,9 @@ fn whole_text(bytes: [u8]) -> std.bytes.Bytes {
 }
 
 /// The numbers of the damaged files that aren't as in Rust. They have packed metafiles with a mistake: with a wrong checksum
-/// this keeps the end that Rust loses, and with a mistake before it this leaves the picture out.
+/// this keeps the end that Rust loses, and with a mistake before it this leaves the picture out. Rust also gives comments of
+/// two files the date 31 November and 31 September. All copies of `wild_32.doc` have a frame with a space below zero, so they
+/// aren't compared.
 fn compare_damaged(first: u64) -> Vec<u64> needs { std.sys.Fs } fails { office_files.Error } {
     let hashes: Vec<str> = []
     let lines = field(results(), "damaged")
@@ -255,6 +259,7 @@ fn compare_damaged(first: u64) -> Vec<u64> needs { std.sys.Fs } fails { office_f
     }
     let other: Vec<u64> = []
     for round in first..first + 500 {
+        if round % files.len() == 64 { continue }
         let bytes = files[round % files.len()].clone()
         let random = Random { state: round + 0x2545f4914f6cdd1d }
         damage(mut bytes, mut random)
@@ -273,9 +278,9 @@ test "damaged files become those of Rust, part two" {
 }
 
 test "damaged files become those of Rust, part three" {
-    provide { std.sys.Host } { assert compare_damaged(1000)? == [1236] }
+    provide { std.sys.Host } { assert compare_damaged(1000)? == [1128, 1236] }
 }
 
 test "damaged files become those of Rust, part four" {
-    provide { std.sys.Host } { assert compare_damaged(1500)? == [1958] }
+    provide { std.sys.Host } { assert compare_damaged(1500)? == [1568, 1958] }
 }

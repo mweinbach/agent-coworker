@@ -169,12 +169,60 @@ fn is_near(a: str, b: str) -> bool {
     (x - y).abs() <= SLACK
 }
 
+/// Lines that are other than in Rust on purpose. The tests of this package say what is right there.
+fn is_other(name: str, line: u64) -> bool {
+    match name {
+        // The first line of text from right to left has its indent on the right.
+        "read-text" => line == 14
+        // A table in a cell without widths of columns is as wide as its text.
+        "read-tables" => line == 298 || line == 299
+        // The number of a list is beside its text, also where that is centered.
+        "tabs-and-lists" => line == 15
+        _ => false
+    }
+}
+
+/// The page of a document whose text is centered between top and bottom, after `page `. Rust moves its borders and the places of
+/// headers and footers together with the text.
+fn centered_page(name: str) -> Option<str> {
+    match name {
+        "sections" => .Some("0")
+        "read-sections" => .Some("1")
+        _ => .None
+    }
+}
+
+/// The lines of a dump. Those of a centered page don't say how far down something is, and leave out groups and borders.
+fn lines_of(text: str, centered: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_centered = false
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words[0] == "page" { is_centered = words[1] == (centered ?? "") }
+        if !is_centered {
+            out.push(line.clone())
+            continue
+        }
+        let down: Vec<u64> = match words[0] {
+            "group" | "end" | "path" => continue
+            "g" => [4]
+            "line" => [5, 8]
+            "box" => [words.len() - 3]
+            _ => []
+        }
+        for at in down { words[at] = "-" }
+        out.push(std.text.join(words, " "))
+    }
+    out
+}
+
 /// The first lines that are different. Empty when none are.
-fn text_difference(made: str, wanted: str) -> str {
-    let (a, b) = (made.lines(), wanted.lines())
+fn text_difference(made: str, wanted: str, name: str) -> str {
+    let centered = centered_page(name)
+    let (a, b) = (lines_of(made, centered), lines_of(wanted, centered))
     for i in 0..std.num.max(a.len(), b.len()) {
         if i >= a.len() || i >= b.len() { return "${a.len()} for ${b.len()} lines" }
-        if a[i] == b[i] { continue }
+        if a[i] == b[i] || is_other(name, i + 1) { continue }
         let (x, y) = (a[i].split(" "), b[i].split(" "))
         let is_same = x.len() == y.len()
         for k in 0..x.len() { if is_same { is_same = is_near(x[k], y[k]) } }
@@ -187,7 +235,7 @@ fn text_difference(made: str, wanted: str) -> str {
 fn compare(name: str, options: Options, suffix: str) -> str
     needs { std.sys.Fs } fails { doc_files.Error, std.sys.IoError, std.Malformed } {
     let made = dump(office_fixtures.bytes("$INTEROP$name.docx")?, options, name == "paragraphs" || name == "tabs-and-lists")?
-    let other = text_difference(made, office_fixtures.text("$INTEROP$name$suffix.txt")?)
+    let other = text_difference(made, office_fixtures.text("$INTEROP$name$suffix.txt")?, name)
     if other == "" { "" } else { "$name$suffix, $other" }
 }
 

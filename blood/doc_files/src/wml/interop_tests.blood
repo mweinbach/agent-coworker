@@ -126,18 +126,23 @@ fn Maker.a_height(mut m: Maker) -> Option<Height> {
     if m.some() { .Some(Height { twips: m.length(), is_exact: m.some() }) } else { .None }
 }
 
+/// A size, which Rust also writes when it is below zero.
+fn Maker.room(mut m: Maker) -> i64 { std.num.max(m.length(), 0) }
+
+fn Maker.a_room(mut m: Maker) -> Option<i64> { if m.some() { .Some(m.room()) } else { .None } }
+
 fn Maker.a_frame(mut m: Maker) -> Option<Frame> {
     if !m.some() { return .None }
     .Some(Frame {
-        width: m.a_length(),
-        height: m.a_height(),
+        width: m.a_room(),
+        height: if m.some() { .Some(Height { twips: m.room(), is_exact: m.some() }) } else { .None },
         x: m.a_position(),
         y: m.a_position(),
         horizontal: m.a_word("page"),
         vertical: m.a_word("text"),
         wrap: m.a_word("around"),
-        space_h: m.a_length(),
-        space_v: m.a_length(),
+        space_h: m.a_room(),
+        space_v: m.a_room(),
         drop_cap: if m.some() { .Some(DropCap { lines: m.next(12).to_i64(), is_in_margin: m.some() }) } else { .None },
     })
 }

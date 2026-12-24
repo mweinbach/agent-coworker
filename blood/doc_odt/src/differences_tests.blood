@@ -89,3 +89,17 @@ test "plain text has CDATA, and what a file that is cut short has" {
     assert plain_of("<a><p>x<![CDATA[ & y]]></p></a>")? == "x & y\n"
     assert plain_of("<a><p>one</p><p>tw")? == "one\ntw\n"
 }
+
+test "tables that follow each other stay apart" {
+    let cell = "<table:table-row><table:table-cell><text:p>a</text:p></table:table-cell></table:table-row>"
+    let two = "<table:table>$cell</table:table><table:table>$cell$cell</table:table>"
+    let xml = body_of("", "$two<text:p>between</text:p><table:table>$cell</table:table>")?
+    assert count_in(xml, "<w:tbl>") == 3
+    assert !xml.contains("</w:tbl><w:tbl>")
+    // Only where nothing is between them.
+    assert count_in(xml, "w:lineRule=\"exact\"") == 1
+    // Also in cells and in text boxes.
+    let nested = body_of("", "<table:table><table:table-row><table:table-cell>$two</table:table-cell><table:table-cell>$two</table:table-cell></table:table-row></table:table>")?
+    assert count_in(nested, "<w:tbl>") == 5
+    assert !nested.contains("</w:tbl><w:tbl>") && count_in(nested, "w:lineRule=\"exact\"") == 2
+}

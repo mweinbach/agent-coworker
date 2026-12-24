@@ -327,13 +327,16 @@ fn put_para_style(mut x: office_files.Xml, para: office_files.NodeId, id: str) f
     put_item(mut x, props, "<w:pStyle w:val=\"${office_files.escape_attribute(id, .Word)}\"/>", PARA_ORDER)?
 }
 
+/// Where the text of a level of a new list starts, in twentieths of a point.
+fn list_indent(level: u64) -> u64 { 540 + 360 * std.num.min(level, 8) }
+
 priv fn definition_text(id: i64, name: str, kind: Numbers) -> str {
     let levels = ""
     for level in 0..9 {
         let format = if kind == .Bullets { "bullet" } else { ["decimal", "lowerLetter", "lowerRoman"][level % 3] }
         let text = if kind == .Bullets { ["\u{2022}", "\u{25e6}", "\u{25aa}"][level % 3] } else { "%${level + 1}." }
         levels.push("<w:lvl w:ilvl=\"$level\"><w:start w:val=\"1\"/><w:numFmt w:val=\"$format\"/><w:lvlText w:val=\"$text\"/><w:lvlJc w:val=\"left\"/>")
-        levels.push("<w:pPr><w:ind w:left=\"${540 + 360 * level}\" w:hanging=\"360\"/></w:pPr></w:lvl>")
+        levels.push("<w:pPr><w:ind w:left=\"${list_indent(level)}\" w:hanging=\"360\"/></w:pPr></w:lvl>")
     }
     "<w:abstractNum w:abstractNumId=\"$id\"><w:multiLevelType w:val=\"hybridMultilevel\"/><w:name w:val=\"$name\"/>$levels</w:abstractNum>"
 }

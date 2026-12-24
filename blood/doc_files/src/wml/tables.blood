@@ -5,6 +5,8 @@ namespace doc_files.wml
 priv const SAME_COLUMN: i64 = 8
 priv const MIN_CELL: i64 = 15
 priv const MAX_COLUMNS: u64 = 500
+/// Word doesn't open a file with more cells in a row.
+priv const MAX_CELLS: u64 = 63
 
 @derive(Copy, Eq, Show)
 pub enum Merge {
@@ -139,7 +141,8 @@ fn columns_of(rows: Vec<FilledRow>) -> Option<Vec<i64>> {
     if edges.len() > MAX_COLUMNS { .None } else { .Some(edges) }
 }
 
-/// Makes cells that are one with the cell to their left part of it, and gives every cell some width.
+/// Makes cells that are one with the cell to their left part of it, and gives every cell some width. The last cell that Word
+/// takes has the text of all after it.
 fn FilledRow.settle(mut f: FilledRow) {
     let cells: Vec<Cell> = []
     let contents: Vec<str> = []
@@ -152,6 +155,16 @@ fn FilledRow.settle(mut f: FilledRow) {
             let last = cells.len() - 1
             cells[last].width += cell.width
             cells[last].borders.right = cell.borders.right.clone()
+            continue
+        }
+        if cells.len() == MAX_CELLS {
+            let last = MAX_CELLS - 1
+            cells[last].width += cell.width
+            cells[last].borders.right = cell.borders.right.clone()
+            cells[last].merge = .None
+            // A table must not touch the text after it.
+            if !contents[last].ends_with("</w:p>") { contents[last].push("<w:p/>") }
+            contents[last].push(texts[i])
             continue
         }
         cells.push(move cell)

@@ -11,14 +11,29 @@ pub fn is_plain_field(name: str) -> bool {
 
 fn two(n: u32) -> str { if n < 10 { "0$n" } else { "$n" } }
 
-/// A date and time in the form `2020-01-31T12:00:00Z`. The files don't say the time zone.
+fn days_of(year: u32, month: u32) -> u32 {
+    match month {
+        4 | 6 | 9 | 11 => 30
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 }
+        _ => 31
+    }
+}
+
+/// A date and time in the form `2020-01-31T12:00:00Z`. None if there is no such time: Word doesn't open a file with one.
+pub fn moment(year: u32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Option<str> {
+    if year == 0 || year > 9999 || month == 0 || month > 12 || day == 0 || day > days_of(year, month) { return .None }
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    let years = "${10000 + year}"
+    .Some("${years[1..]}-${two(month)}-${two(day)}T${two(hour)}:${two(minute)}:${two(second)}Z")
+}
+
+/// The date and time of a number in the file. The files don't say the time zone.
 pub fn date(value: u32) -> Option<str> {
     let minute = value & 63
     let hour = (value >> 6) & 31
     let day = (value >> 11) & 31
     let month = (value >> 16) & 15
-    if minute > 59 || hour > 23 || day == 0 || month == 0 || month > 12 { return .None }
-    .Some("${1900 + ((value >> 20) & 511)}-${two(month)}-${two(day)}T${two(hour)}:${two(minute)}:00Z")
+    moment(1900 + ((value >> 20) & 511), month, day, hour, minute, 0)
 }
 
 /// Ids for styles.
@@ -28,7 +43,12 @@ pub struct StyleIds {
     priv numbers: std.BTreeMap<str, u64>,
 }
 
-pub fn StyleIds.new() -> StyleIds { StyleIds { used: std.BTreeSet.new(), numbers: std.BTreeMap.new() } }
+pub fn StyleIds.new() -> StyleIds {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    // [[Parts.build]] writes a style for tables with this id.
+    let _ = used.insert("TableNormal")
+    StyleIds { used, numbers: std.BTreeMap.new() }
+}
 
 /// Another id each time, from the name of the style, as Word makes them.
 pub fn StyleIds.next(mut s: StyleIds, name: str) -> str {

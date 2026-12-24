@@ -775,6 +775,8 @@ fn tables_body() -> String {
         para("", ""),
     ]
     .concat()
+    // Blood keeps words whole in columns that are fitted to their text, and Rust breaks them.
+    .replace("</w:tblPr>", r#"<w:tblLayout w:type="fixed"/></w:tblPr>"#)
 }
 
 /// Paragraphs that go over the ends of pages.

@@ -247,23 +247,15 @@ fn Pages.draw(p: Pages, mut fonts: drawing_text.FontReader, s: Source, index: u6
         for side in [Side.Header, Side.Footer] { p.draw_band(mut fonts, env, section, which, side, context, mut c) }
     }
     c.go_to(.Main)
-    for item in sheet.items { p.draw_item(mut fonts, s, sheet, item, mut c) }
-    p.draw_notes(mut fonts, s, sheet, section, mut c)
+    let room = sheet.bottom - sheet.notes_height - sheet.used
+    let shift = if section.is_centered && sheet.floats.is_empty() && room > 1.0 { room / 2.0 } else { 0.0 }
+    for item in sheet.items { p.draw_item(mut fonts, s, sheet, item, shift, mut c) }
     for r in sheet.rules {
         c.ops.push(drawing.Op.line(drawing.Point.at(r.x, r.top), drawing.Point.at(r.x, r.bottom), drawing.Stroke { color: drawing.BLACK, width: 0.5 }))
     }
+    if shift > 0.0 { c.end_group([], drawing.Transform.translate(0.0, shift), .None) }
+    p.draw_notes(mut fonts, s, sheet, section, mut c)
     c.page_borders(section)
-    let room = section.height - section.margins.bottom - sheet.used
-    if section.is_centered && sheet.floats.is_empty() && room > 1.0 {
-        let shift = room / 2.0
-        let ops = std.mem.take(mut c.ops)
-        c.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0, shift), ops }))
-        for line in mut c.lines {
-            line.rect.y += shift
-            line.baseline += shift
-        }
-        for b in mut c.boxes { b.rect.y += shift }
-    }
 }
 
 /// Draws a header or a footer.
@@ -276,25 +268,52 @@ fn Pages.draw_band(
         let width = text_width(section)
         let size = measure_blocks(mut fonts, mut c.told, env, band.blocks, width, context, 0)
         let top = if side == .Header { section.header_distance } else { section.height - section.footer_distance - size.height }
-        c.blocks(mut fonts, env, band.blocks, size, 0, size.strips.len(), section.margins.left, top, width, context)
+        c.blocks(mut fonts, env, band.blocks, size, Spot.at(0), Spot.at(size.strips.len()), section.margins.left, top, width, context)
         return
     }
 }
 
-fn Pages.draw_item(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, item: Item, mut c: Painter) {
+/// Draws an item. What goes in the main layer is moved down by `shift` later, but its lines and boxes already are.
+fn Pages.draw_item(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, item: Item, shift: f64, mut c: Painter) {
+    let (lines, boxes) = (c.lines.len(), c.boxes.len())
+    let down = if item.kind == .Object { p.shift_of(s, sheet, item, shift) } else { shift }
+    p.draw_item_at(mut fonts, s, sheet, item, if item.kind == .Object { item.y + down } else { item.y }, mut c)
+    if down == 0.0 || item.kind == .Object { return }
+    for i in lines..c.lines.len() {
+        c.lines[i].rect.y += down
+        c.lines[i].baseline += down
+    }
+    for i in boxes..c.boxes.len() { c.boxes[i].rect.y += down }
+}
+
+/// How far a picture goes down with the text. One that belongs to a place on the page stays there.
+fn Pages.shift_of(p: Pages, s: Source, sheet: Sheet, item: Item, shift: f64) -> f64 {
+    let .Some(block) = p.block_at(s, sheet, item) else { return 0.0 }
+    let blocks = p.blocks(s, item.note)
+    let .Some(para) = blocks[block].para() else { return 0.0 }
+    if item.piece >= para.pieces.len() { return 0.0 }
+    let .Some(object) = para.object_of(para.pieces[item.piece]) else { return 0.0 }
+    let .Some(anchor) = object.anchor else { return 0.0 }
+    match anchor.vertical.from {
+        .Page | .Margin | .Column | .TopMargin | .BottomMargin => 0.0
+        _ => shift
+    }
+}
+
+fn Pages.draw_item_at(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, item: Item, y: f64, mut c: Painter) {
     let .Some(block) = p.block_at(s, sheet, item) else { return }
     let (env, context) = (p.env(s), p.context_of(item.note))
     let e = p.entry(BlockAt { note: item.note, block })
     let blocks = p.blocks(s, item.note)
     if blocks[block].table() is .Some(t) {
-        if item.kind == .Rows && !e.table.is_empty() && e.is_known { c.rows(mut fonts, env, t, e.table[0], item.first, item.rows[0], item.x, item.y, context) }
+        if item.kind == .Rows && !e.table.is_empty() && e.is_known { c.rows(mut fonts, env, t, e.table[0], item.first, item.rows[0], item.x, y, context) }
         return
     }
     let .Some(para) = blocks[block].para() else { return }
     match item.kind {
         .Para => {
             let place = ParaPlace {
-                x: item.x, y: item.y, width: item.width, first: item.first, end: item.end, is_start: item.is_start, is_end: item.is_end, top: item.top,
+                x: item.x, y, width: item.width, first: item.first, end: item.end, is_start: item.is_start, is_end: item.is_end, top: item.top,
                 bottom: item.bottom, is_joined: item.is_joined, has_anchored: false,
             }
             if item.shape == NONE { c.para(mut fonts, env, para, e.para.shape, place, context) } else {
@@ -304,7 +323,7 @@ fn Pages.draw_item(p: Pages, mut fonts: drawing_text.FontReader, s: Source, shee
         .Object => {
             if item.piece >= para.pieces.len() { return }
             c.go_to(if item.is_behind { .Behind } else { .Front })
-            c.object(mut fonts, env, para, item.piece, drawing.Rect { x: item.x, y: item.y, w: item.width, h: item.height }, context)
+            c.object(mut fonts, env, para, item.piece, drawing.Rect { x: item.x, y, w: item.width, h: item.height }, context)
             c.go_to(.Main)
         }
         .Rows => {}
@@ -315,7 +334,7 @@ fn Pages.draw_notes(p: Pages, mut fonts: drawing_text.FontReader, s: Source, she
     {
     if sheet.notes.is_empty() { return }
     let left = section.margins.left
-    let y = section.height - section.margins.bottom - sheet.notes_height
+    let y = sheet.bottom - sheet.notes_height
     let end = left + std.f64.min(text_width(section), 144.0)
     let line = drawing.Op.line(
         drawing.Point.at(left, y + NOTE_RULE / 2.0), drawing.Point.at(end, y + NOTE_RULE / 2.0), drawing.Stroke { color: drawing.BLACK, width: 0.5 },
@@ -327,7 +346,7 @@ fn Pages.draw_notes(p: Pages, mut fonts: drawing_text.FontReader, s: Source, she
         let count = std.num.min(n.count, size.size.strips.len())
         if s.content.footnotes.get(n.id) is .Some(note) {
             let context = Context { note: p.marks.of(true, n.id) }
-            c.blocks(mut fonts, p.env(s), note.blocks, size.size, 0, count, left, y, n.width, context)
+            c.blocks(mut fonts, p.env(s), note.blocks, size.size, Spot.at(0), Spot.at(count), left, y, n.width, context)
         }
         y += size.size.end_of(count)
     }
@@ -368,7 +387,7 @@ pub fn Pages.starts(p: Pages, content: doc_files.Content) -> std.BTreeMap<str, u
         for n in sheet.notes {
             let .Some(size) = p.notes.get_view(n.id) else { continue }
             let .Some(note) = content.footnotes.get(n.id) else { continue }
-            each_in(note.blocks, size.size, 0, n.count) { para, is_start => if is_start && !out.contains(para.id) { out.insert(para.id.clone(), i) } }
+            each_in(note.blocks, size.size, Spot.at(0), Spot.at(n.count)) { para, is_start => if is_start && !out.contains(para.id) { out.insert(para.id.clone(), i) } }
         }
     }
     out
@@ -396,16 +415,15 @@ fn Pages.each_of(p: Pages, blocks: Vec<doc_files.Block>, item: Item, block: u64,
 
 fn each_in_rows(t: doc_files.Table, size: TableSize, first: u64, part: RowsPart, visit: (doc_files.Para, bool) -> ()) {
     if first + part.heights.len() > size.rows.len() || first + part.heights.len() > t.rows.len() { return }
-    let carried = part.carried.clone()
-    for s in size.contents(t, first, part, 0.0, 0.0, mut carried) {
+    for s in size.contents(first, part, 0.0, 0.0) {
         each_in(cell_at(t, s.at).blocks, size.rows[s.at.row.to_u64()].cells[s.at.cell.to_u64()].size, s.first, s.end, visit)
     }
 }
 
 /// The paragraphs of some strips, and whether they start there.
-fn each_in(blocks: Vec<doc_files.Block>, size: BlocksSize, first: u64, end: u64, visit: (doc_files.Para, bool) -> ()) {
-    let i = first
-    let last = std.num.min(end, size.strips.len())
+fn each_in(blocks: Vec<doc_files.Block>, size: BlocksSize, first: Spot, end: Spot, visit: (doc_files.Para, bool) -> ()) {
+    let i = first.strip
+    let last = end.last_of(size)
     while i < last {
         let s = size.strips[i]
         let from = i
@@ -413,12 +431,7 @@ fn each_in(blocks: Vec<doc_files.Block>, size: BlocksSize, first: u64, end: u64,
         let (block, line) = (s.block.to_u64(), s.line.to_u64())
         if block >= blocks.len() { return }
         if blocks[block].para() is .Some(para) { visit(para, line == 0) } else if blocks[block].table() is .Some(t) {
-            for rare in size.rare {
-                if find_place(rare.tables, block) is .Some(at) {
-                    let table = rare.tables[at].1
-                    each_in_rows(t, table, line, table.whole_rows(line, std.num.min(line + i - from, table.rows.len())), visit)
-                }
-            }
+            if size.table_of(from) is .Some(table) { each_in_rows(t, table, line, size.rows_of(table, from, i, first, end), visit) }
         }
     }
 }

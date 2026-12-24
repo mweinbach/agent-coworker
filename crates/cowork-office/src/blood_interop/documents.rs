@@ -505,7 +505,7 @@ fn own_documents() -> Value {
         long.push_str("\n\n");
         for part in 1..=3 {
             long.push_str(&format!(
-                "## Part {n}.{part}\n\nText of the part.\n\n- first\n- second\n  1. inner\n\n"
+                "## Part {n}.{part}\n\nText of the part.\n\n1. first\n2. second\n   - inner\n\n"
             ));
         }
     }

@@ -20,7 +20,14 @@ priv struct Marks {
 }
 
 @derive(Copy, Eq)
-priv struct OpenList { is_ordered: bool, start: Option<i64> }
+priv struct OpenList {
+    is_ordered: bool
+    start: Option<i64>
+    /// The list that this one counts with: its own, or that of the same kind around it.
+    part: ListPart
+    /// Whether the item being read has its number.
+    has_number: bool = false
+}
 
 /// Where text goes.
 @derive(Copy, Eq)
@@ -41,6 +48,11 @@ priv struct BlockReader {
     aside: str = ""
     picture: str = ""
     in_table: bool = false
+    in_heading: bool = false
+    /// Pictures from inside a table or a heading. They come after it.
+    held: Vec<BlockSpec> = []
+    /// How many lists there were.
+    list_count: u64 = 0
     rows: Vec<Vec<CellSpec>> = []
     columns: markdown.Columns = markdown.Columns {}
     level: u64 = 1
@@ -52,8 +64,7 @@ pub fn markdown_blocks(text: str) -> Vec<BlockSpec> {
     let d = markdown.read(text)
     let r = BlockReader {}
     for event in d.events { r.event(d, event) }
-    r.end_text()
-    r.flush_list()
+    r.end_blocks()
     move r.out
 }
 
@@ -94,6 +105,25 @@ priv fn same_look(d: markdown.Document, a: Marks, b: Marks) -> bool {
 
 /// Ends the text so far as a paragraph of its kind.
 priv fn BlockReader.end_text(mut r: BlockReader) {
+    let kept = r.take_trimmed()
+    if kept.is_empty() { return }
+    if !r.lists.is_empty() {
+        let last = r.lists.len() - 1
+        // Only the first paragraph of an item has the number.
+        r.items.push(ListItem { runs: kept, level: std.num.min(last, MAX_LEVEL), goes_on: r.lists[last].has_number })
+        r.lists[last].has_number = true
+    } else if r.quotes > 0 { r.out.push(.Quote(kept)) }
+    else { r.out.push(.Paragraph(ParagraphSpec { runs: kept })) }
+}
+
+/// Ends the text and the list so far, for a block that goes between them and what follows.
+priv fn BlockReader.end_blocks(mut r: BlockReader) {
+    r.end_text()
+    r.flush_list()
+}
+
+/// The text so far without the space at its end.
+priv fn BlockReader.take_trimmed(mut r: BlockReader) -> Vec<Run> {
     let runs = r.take_runs()
     if !runs.is_empty() {
         let last = runs.len() - 1
@@ -101,26 +131,24 @@ priv fn BlockReader.end_text(mut r: BlockReader) {
     }
     let kept: Vec<Run> = []
     for run in runs { if !run.text.is_empty() { kept.push(run.clone()) } }
-    if kept.is_empty() { return }
-    if !r.lists.is_empty() { r.items.push(ListItem { runs: kept, level: std.num.min(r.lists.len() - 1, MAX_LEVEL) }) }
-    else if r.quotes > 0 { r.out.push(.Quote(kept)) }
-    else { r.out.push(.Paragraph(ParagraphSpec { runs: kept })) }
+    kept
+}
+
+/// Puts the pictures from inside a table or a heading after it.
+priv fn BlockReader.put_held(mut r: BlockReader) {
+    let held = std.mem.take(mut r.held)
+    r.out.append_move(held)
 }
 
 priv fn BlockReader.take_runs(mut r: BlockReader) -> Vec<Run> { std.mem.take(mut r.runs) }
 
-/// Ends a list. A list of the other kind inside it becomes a list of its own.
+/// Ends a list, or a part of one. A list of the other kind inside it becomes a list of its own. What follows goes on counting.
 priv fn BlockReader.flush_list(mut r: BlockReader) {
     if r.items.is_empty() { return }
     let items = std.mem.take(mut r.items)
-    let list = OpenList { is_ordered: false, start: .None }
-    if !r.lists.is_empty() {
-        let last = r.lists.len() - 1
-        list = r.lists[last]
-        // What follows goes on counting.
-        r.lists[last].start = .None
-    }
-    r.out.push(.List(ListSpec { ordered: list.is_ordered, items, start: list.start }))
+    if r.lists.is_empty() { return }
+    let list = r.lists[r.lists.len() - 1]
+    r.out.push(.List(ListSpec { ordered: list.is_ordered, items, start: list.start, part: .Some(list.part) }))
 }
 
 priv fn BlockReader.event(mut r: BlockReader, d: markdown.Document, event: markdown.Event) {
@@ -137,7 +165,10 @@ priv fn BlockReader.event(mut r: BlockReader, d: markdown.Document, event: markd
         }
         .SoftBreak => r.text(d, " ")
         .HardBreak => r.text(d, "\n")
-        .Rule => r.out.push(.Divider)
+        .Rule => {
+            r.end_blocks()
+            r.out.push(.Divider)
+        }
         .TaskListMarker(is_done) => r.text(d, if is_done { "\u{2612} " } else { "\u{2610} " })
         .InlineHtml(span) => r.html(d, span)
         .Html(span) => r.html(d, span)
@@ -151,7 +182,10 @@ priv fn BlockReader.html(mut r: BlockReader, d: markdown.Document, span: markdow
     let at = span.from
     while at < span.to && is_space_byte(d.text.byte(at)) { at += 1 }
     if at + 3 > span.to { return }
-    if d.text.byte(at) == '<' && (d.text.byte(at + 1) | 0x20) == 'b' && (d.text.byte(at + 2) | 0x20) == 'r' { r.text(d, "\n") }
+    if d.text.byte(at) != '<' || (d.text.byte(at + 1) | 0x20) != 'b' || (d.text.byte(at + 2) | 0x20) != 'r' { return }
+    // Other names begin like this too.
+    let is_whole = at + 3 == span.to || is_space_byte(d.text.byte(at + 3)) || d.text.byte(at + 3) is '/' | '>'
+    if is_whole { r.text(d, "\n") }
 }
 
 priv fn is_space_byte(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
@@ -159,7 +193,11 @@ priv fn is_space_byte(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdown.Tag) {
     let look = r.look()
     match tag {
-        .Heading(level) => { r.level = level.to_u64() }
+        .Heading(level) => {
+            r.end_blocks()
+            r.level = level.to_u64()
+            r.in_heading = true
+        }
         .BlockQuote => {
             r.end_text()
             r.quotes += 1
@@ -168,10 +206,21 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
         .FencedCode(_) => r.start_code()
         .List(start) => {
             r.end_text()
-            if !r.lists.is_empty() { if r.lists[r.lists.len() - 1].is_ordered != start.is_some() { r.flush_list() } }
+            if !r.lists.is_empty() {
+                let around = r.lists[r.lists.len() - 1]
+                if around.is_ordered == start.is_some() {
+                    around.has_number = false
+                    r.lists.push(around)
+                    return
+                }
+                r.flush_list()
+            }
             let first: Option<i64> = if start is .Some(n) { .Some(std.num.min(n, 32_767).to_i64()) } else { .None }
-            r.lists.push(OpenList { is_ordered: start.is_some(), start: first })
+            r.list_count += 1
+            let part = ListPart { list: r.list_count, level: std.num.min(r.lists.len(), MAX_LEVEL) }
+            r.lists.push(OpenList { is_ordered: start.is_some(), start: first, part })
         }
+        .Item => { if !r.lists.is_empty() { r.lists[r.lists.len() - 1].has_number = false } }
         .Emphasis => {
             look.is_italic = true
             r.looks.push(look)
@@ -199,7 +248,7 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
             r.aside = ""
         }
         .Table(columns) => {
-            r.end_text()
+            r.end_blocks()
             r.in_table = true
             r.columns = columns
             r.rows = []
@@ -211,8 +260,7 @@ priv fn BlockReader.start(mut r: BlockReader, d: markdown.Document, tag: markdow
 }
 
 priv fn BlockReader.start_code(mut r: BlockReader) {
-    r.end_text()
-    r.flush_list()
+    r.end_blocks()
     r.aim = .Code
     r.aside = ""
 }
@@ -231,8 +279,10 @@ priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.
         .Paragraph => r.end_text()
         .Item => r.end_text()
         .Heading(_) => {
-            let runs = r.take_runs()
+            let runs = if r.held.is_empty() { r.take_runs() } else { r.take_trimmed() }
+            r.in_heading = false
             if !runs.is_empty() { r.out.push(.Heading(HeadingSpec { runs, level: r.level })) }
+            r.put_held()
         }
         .BlockQuote => {
             r.end_text()
@@ -255,9 +305,12 @@ priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.
         .Image => {
             if r.aim != .PictureText { return }
             r.aim = .Runs
-            r.end_text()
             let alt: Option<str> = if r.aside.is_empty() { .None } else { .Some(r.aside.clone()) }
-            r.out.push(.Image(ImageSpec { path: r.picture.clone(), alt }))
+            let picture = BlockSpec.Image(ImageSpec { path: r.picture.clone(), alt })
+            if r.in_table || (r.in_heading && !r.runs.is_empty()) { r.held.push(picture) } else {
+                r.end_blocks()
+                r.out.push(picture)
+            }
         }
         .TableCell => {
             let runs = r.take_runs()
@@ -270,6 +323,7 @@ priv fn BlockReader.end(mut r: BlockReader, d: markdown.Document, tag: markdown.
             if !r.in_table { return }
             r.in_table = false
             r.out.push(.Table(TableSpec { rows: std.mem.take(mut r.rows), column_align: sides(d.alignments_of(r.columns)) }))
+            r.put_held()
         }
         _ => {}
     }

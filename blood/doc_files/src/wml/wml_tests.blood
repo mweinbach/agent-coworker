@@ -94,3 +94,48 @@ test "plain text is tidy" {
     assert tidy("\n\n \n") == "\n"
     assert tidy("\n\none  \r\n\n\n\t\ntwo\u{a0}\nthree\n\n") == "one\n\ntwo\nthree\n"
 }
+
+test "no value of a new document is one that Word refuses" {
+    // Lengths that can't be below zero.
+    let frame = Frame { width: .Some(-5), height: .Some(Height { twips: -9, is_exact: true }), space_h: .Some(-1), space_v: .Some(-2), x: .Some(.Offset(-30)) }
+    let xml = Para { frame: .Some(frame) }.xml()
+    assert xml.contains(" w:w=\"0\" w:h=\"0\"") && xml.contains(" w:hSpace=\"0\" w:vSpace=\"0\"")
+    assert xml.contains(" w:x=\"-30\"")
+    // Days that no month has.
+    assert date(number_of(120, 2, 29)) == .Some("2020-02-29T10:30:00Z")
+    assert date(number_of(119, 2, 29)) == .None
+    assert date(number_of(0, 2, 29)) == .None
+    assert date(number_of(100, 2, 29)).is_some()
+    assert date(number_of(120, 4, 31)) == .None
+    assert date(number_of(120, 12, 31)).is_some()
+    assert moment(812, 1, 2, 3, 4, 5) == .Some("0812-01-02T03:04:05Z")
+    assert moment(0, 1, 1, 0, 0, 0) == .None
+    // The id of the usual style of tables.
+    let ids = StyleIds.new()
+    assert ids.next("Table Normal") == "TableNormal2"
+}
+
+/// 10:30 on a day, as `.doc` files have it. The year is from 1900.
+fn number_of(year: u32, month: u32, day: u32) -> u32 { (year << 20) + (month << 16) + (day << 11) + (10 << 6) + 30 }
+
+test "a row has no more cells than Word takes" {
+    let story = Story.new(1)
+    let cells: Vec<Cell> = []
+    for i in 0..70 {
+        story.text("c$i.", Look.plain())
+        story.end_para(1, Para {}, Look.plain(), .None)
+        story.end_cell(1)
+        cells.push(Cell { width: 100 })
+    }
+    story.end_row(1, Row { cells })
+    story.end_para(0, Para {}, Look.plain(), .None)
+    let d = doc_files.Docx.open(Parts { body: story.finish() }.build()?)?
+    let blocks = d.body_blocks()
+    let .Some(t) = blocks[0].table() else { fail doc_files.Error { message: "no table" } }
+    let row = t.rows[0]
+    assert row.cells.len() == 63
+    assert row.cells[62].width == .Some(40.0)
+    let words = ""
+    for block in row.cells[62].blocks { if block.para() is .Some(p) { words.push(p.text) } }
+    assert words == "c62.c63.c64.c65.c66.c67.c68.c69."
+}

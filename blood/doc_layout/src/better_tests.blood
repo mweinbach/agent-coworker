@@ -52,3 +52,182 @@ test "lines have the width of the column that they are in" {
     assert narrow > 50.0 && narrow <= 100.0
     assert wide > 200.0 && wide <= 300.0
 }
+
+const RED: str = "<a:prstGeom prst=\"rect\"/><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill>"
+
+/// A floating shape that is drawn as one path.
+fn red_shape(w: i64, h: i64, x: i64, y: i64, wrap: str) -> str { floating(w, h, x, y, wrap).replace("<a:prstGeom prst=\"rect\"/>", RED) }
+
+/// How often a word is on each page.
+fn counts(placed: Placed, word: str) -> Vec<u64> { [text_on(page.page.ops).split(word).len() - 1 for page in placed.pages] }
+
+/// The lowest place that a line gets to on any page.
+fn lowest_line(placed: Placed) -> f64 {
+    let out: f64 = 0.0
+    for page in placed.pages { for l in page.lines { out = std.f64.max(out, l.rect.y + l.rect.h) } }
+    out
+}
+
+test "a picture is on the page of its paragraph" {
+    // With more or fewer lines above it, the paragraph is at the end of the first page or on the second one.
+    for above in 44..50 {
+        let one = lay_body("${times(above, para("x"))}<w:p><w:pPr><w:spacing w:line=\"480\" w:lineRule=\"auto\"/></w:pPr>${red_shape(20, 20, 0, 0, "wrapSquare")}${run("one")}</w:p>")?
+        let long = lay_body("${times(above, para("x"))}<w:p>${red_shape(50, 100, 0, 0, "wrapSquare")}${run(times(60, "one "))}</w:p>")?
+        for placed in [one, long] {
+            let (shapes, first): (Vec<u64>, u64) = ([], 99)
+            for page in placed.pages {
+                for _ in 0..count_paths(page.page.ops) { shapes.push(page.index) }
+                if first == 99 && text_on(page.page.ops).contains("one") { first = page.index }
+            }
+            assert shapes == [first]
+        }
+    }
+}
+
+test "text below a picture that is as high as the page goes on the next one" {
+    for wrap in ["wrapTopAndBottom", "wrapSquare"] {
+        let placed = lay_body("<w:p>${red_shape(468, 640, 0, 0, wrap)}${run(times(60, "words "))}</w:p>")?
+        assert counts(placed, "words") == [0, 60]
+        assert count_paths(placed.pages[0].page.ops) == 1
+    }
+}
+
+test "tables go below pictures and not over them" {
+    for wrap in ["wrapTopAndBottom", "wrapSquare"] {
+        let placed = lay_body("<w:p>${red_shape(468, 100, 0, 30, wrap)}${run("a")}</w:p>${table_of(times(3, row_of(cell_of(para("cell")))))}")?
+        let cells = [b.rect for b in placed.pages[0].boxes if is_cell(b.kind)]
+        assert cells.len() == 3
+        // The picture is from 102 to 202.
+        for r in cells { assert r.y + r.h <= 102.1 || r.y >= 201.9 }
+    }
+}
+
+fn is_cell(k: BoxKind) -> bool { if k is .Cell(_, _) { true } else { false } }
+
+test "a cell of several rows goes on over pages" {
+    let start = "<w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${times(150, para("tall"))}</w:tc>"
+    let more = "<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>"
+    let table = table_of("${row_of("$start${cell_of(para("b"))}")}${row_of("$more${cell_of(para("c"))}")}")
+    for body in [table.clone(), table_of(row_of(cell_of("$table<w:p/>")))] {
+        let placed = lay_body(body)?
+        let sum: u64 = 0
+        for n in counts(placed, "tall") { sum += n }
+        assert sum == 150 && lowest_line(placed) <= 720.1
+    }
+}
+
+test "a table in a cell goes on over pages" {
+    let placed = lay_body(table_of(row_of(cell_of("${table_of(row_of(cell_of(times(150, para("deep")))))}<w:p/>"))))?
+    let sum: u64 = 0
+    for n in counts(placed, "deep") { sum += n }
+    assert sum == 150 && lowest_line(placed) <= 720.1
+}
+
+test "a cell that goes on below one that has ended" {
+    // The rows between have no cell there. What is below them isn't a part of the one above.
+    let row = row_of("${cell_of(para("a"))}<w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${para("b")}</w:tc>")
+    let gone = row_of("<w:tc><w:tcPr><w:tcW w:w=\"900\" w:type=\"dxa\"/></w:tcPr>${para("c")}</w:tc><w:tc><w:tcPr><w:vMerge/></w:tcPr>${para("d")}</w:tc>")
+    let placed = lay_body(table_of("$row${times(60, row_of(cell_of(para("one"))))}${times(60, gone)}"))?
+    assert placed.total > 1
+    let sum: u64 = 0
+    for n in counts(placed, "d") { sum += n }
+    assert sum == 60
+}
+
+test "words stay whole in tables that are fitted to their text" {
+    let long = times(60, "words ")
+    let placed = lay_body(table_of(row_of("${cell_of(para("internationally"))}${cell_of(para(long))}${cell_of(para(long))}")))?
+    // It is in one line.
+    assert placed.pages[0].lines[0].end == 15
+    // When there is no room for all of a word, the words in other columns still are whole.
+    let endless = lay_body(table_of(row_of("${cell_of(para("internationally"))}${cell_of(para(times(300, "x")))}")))?
+    assert endless.pages[0].lines[0].end == 15
+}
+
+test "a table in a cell is as wide as its text" {
+    let placed = lay_body(table_of(row_of(cell_of("${table_of(row_of(cell_of(para("some words of text"))))}<w:p/>"))))?
+    assert placed.pages[0].lines[0].end == 18
+}
+
+test "a column break in columns of the same height" {
+    let two = "<w:sectPr><w:type w:val=\"continuous\"/><w:cols w:num=\"2\" w:space=\"720\"/></w:sectPr>"
+    let one = "<w:sectPr><w:type w:val=\"continuous\"/></w:sectPr>"
+    let placed = lay_body("${para_with(one, "Title")}${times(10, para("left"))}<w:p><w:r><w:br w:type=\"column\"/></w:r>${run("right")}</w:p>${para_with(two, "right")}${para("After")}$one")?
+    assert placed.total == 1
+}
+
+test "the last page of long columns is balanced too" {
+    let two = "<w:sectPr><w:type w:val=\"continuous\"/><w:cols w:num=\"2\" w:space=\"720\"/></w:sectPr>"
+    let placed = lay_body("${times(120, para("x"))}${para_with(two, "x")}${para("After")}<w:sectPr><w:type w:val=\"continuous\"/></w:sectPr>")?
+    assert placed.total == 2
+    let right: u64 = 0
+    for l in placed.pages[1].lines { if l.rect.x > 200.0 { right += 1 } }
+    assert right >= 12
+}
+
+test "columns that begin at the end of a page go on after it" {
+    let two = "<w:type w:val=\"continuous\"/><w:cols w:num=\"2\" w:space=\"720\"/>"
+    for above in 40..50 {
+        let placed = lay_body("${times(above, para("x"))}${para_with("<w:sectPr><w:type w:val=\"continuous\"/></w:sectPr>", "x")}${para_with("<w:spacing w:before=\"200\"/>", "last")}${times(5, para("last"))}<w:sectPr>$two</w:sectPr>")?
+        assert lowest_line(placed) <= 720.1
+    }
+}
+
+test "notes are above a high footer" {
+    let notes = "<w:footnote w:id=\"1\">${para("note")}</w:footnote>"
+    let footer = section("<w:footerReference w:type=\"default\" r:id=\"rfooter\"/>")
+    let placed = lay(document_with("<w:p>${run("a")}${note_mark("1")}</w:p>$footer", [("footnotes", notes), ("footer", times(12, para("foot")))])?)?
+    let (note, foot): (f64, f64) = (0.0, 1000.0)
+    for op in placed.pages[0].page.ops {
+        if op is .Glyphs(g) {
+            if g.text.contains("note") { note = g.y }
+            if g.text.contains("foot") { foot = std.f64.min(foot, g.y) }
+        }
+    }
+    assert note > 100.0 && note < foot
+}
+
+test "headers and borders stay in their place on centered pages" {
+    let props = "<w:headerReference w:type=\"default\" r:id=\"rheader\"/><w:pgBorders><w:top w:val=\"single\" w:sz=\"8\"/></w:pgBorders>"
+    let other: Vec<PlacedPage> = []
+    for align in ["top", "center"] {
+        let placed = lay(document_with("${para("a")}${section("$props<w:vAlign w:val=\"$align\"/>")}", [("header", para("head"))])?)?
+        other.push(placed.pages[0].clone())
+    }
+    assert other[0].lines[0] == other[1].lines[0]
+    // The text is in the middle.
+    assert (other[1].lines[1].rect.y - 389.2).abs() < 0.1
+    let borders = [[op.clone() for op in page.page.ops if is_path(op)] for page in other]
+    assert borders[0].len() == 1 && borders[0] == borders[1]
+}
+
+fn is_path(op: drawing.Op) -> bool { if op is .Path(_) { true } else { false } }
+
+/// Where the runs of glyphs of a text are, from left to right.
+fn label_and_text(props: str) -> (f64, f64) fails { doc_files.Error, office_files.Error } {
+    let numbering = "<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:start w:val=\"1\"/><w:numFmt w:val=\"decimal\"/><w:lvlText w:val=\"%1.\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"720\" w:hanging=\"360\"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num>"
+    let placed = lay(document_with(para_with("<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr>$props", "שלום"), [("numbering", numbering)])?)?
+    let (label, text): (f64, f64) = (0.0, 0.0)
+    for op in placed.pages[0].page.ops { if op is .Glyphs(g) { if g.text == "1." { label = g.x + g.width / 2.0 } else { text = g.x + g.width / 2.0 } } }
+    (label, text)
+}
+
+test "the numbers of lists are beside their text" {
+    let (label, text) = label_and_text("")?
+    assert label < text && text - label < 40.0
+    // From right to left, the number is on the right.
+    let (label, text) = label_and_text("<w:bidi/>")?
+    assert label > text && label - text < 40.0 && label > 500.0
+    let (label, text) = label_and_text("<w:jc w:val=\"center\"/>")?
+    assert label < text && text - label < 40.0
+}
+
+test "a large table in a cell is as wide as the page" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let rows = times(800, row_of("${cell_of(para("one"))}${cell_of(para("Some words that fill much of a line of the page"))}"))
+        let placed = lay_body("${table_of(row_of(cell_of("${table_of(rows)}<w:p/>")))}")?
+        // In a narrow strip, every line has a letter of it.
+        assert placed.pages.len() < 40
+        assert counts(placed, "Some words that")[0] > 20
+    }
+}

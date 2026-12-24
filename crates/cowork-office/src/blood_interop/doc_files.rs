@@ -999,17 +999,22 @@ impl Maker {
         (self.length(), self.some())
     }
 
+    /// A size, which Rust also writes when it is below zero. Word doesn't open such a file, and Blood writes 0.
+    fn room(&mut self) -> i32 {
+        self.length().max(0)
+    }
+
     fn frame(&mut self) -> Frame {
         Frame {
-            width: self.maybe(Self::length),
-            height: self.maybe(Self::height),
+            width: self.maybe(Self::room),
+            height: self.maybe(|m| (m.room(), m.some())),
             x: self.maybe(Self::position),
             y: self.maybe(Self::position),
             horizontal: self.maybe(|_| "page"),
             vertical: self.maybe(|_| "text"),
             wrap: self.maybe(|_| "around"),
-            space_h: self.maybe(Self::length),
-            space_v: self.maybe(Self::length),
+            space_h: self.maybe(Self::room),
+            space_v: self.maybe(Self::room),
             drop_cap: self.maybe(|m| (m.next(12) as u8, m.some())),
         }
     }

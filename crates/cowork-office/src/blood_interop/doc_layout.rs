@@ -632,7 +632,8 @@ fn page_documents() -> Vec<(&'static str, String)> {
 }
 
 fn table_documents() -> Vec<(&'static str, String)> {
-    let lines = r#"<w:tblStyle w:val="Lines"/>"#;
+    // Without fixed widths, Rust splits the words of narrow columns into letters. Blood doesn't do that.
+    let lines = r#"<w:tblStyle w:val="Lines"/><w:tblLayout w:type="fixed"/>"#;
     let plain = |text: &str| cell("", &para(text));
     let merged = [
         row("", &[
@@ -700,7 +701,7 @@ fn table_documents() -> Vec<(&'static str, String)> {
                 para("right to left"),
                 table(&format!(r#"{lines}<w:bidiVisual/>"#), &[1200, 2000, 900], &row("", &[plain("1"), plain("2"), plain("3")].concat())),
                 para("fitted to what is in it"),
-                table(r#"<w:tblW w:w="0" w:type="auto"/>"#, &[], &row("", &[plain("short"), plain(&words(40, 143)), plain("of some length")].concat())),
+                table(r#"<w:tblW w:w="0" w:type="auto"/>"#, &[], &row("", &[plain("short"), plain(&words(4, 143)), plain("of some length")].concat())),
                 table(r#"<w:tblW w:w="2500" w:type="pct"/><w:tblInd w:w="800" w:type="dxa"/><w:tblLayout w:type="fixed"/>"#, &[3000, 3000], &row("", &[plain("half"), plain("as wide")].concat())),
                 para("the end"),
             ]

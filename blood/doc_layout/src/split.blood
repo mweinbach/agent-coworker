@@ -1,0 +1,312 @@
+// Where rows can be split, and how high the parts are.
+
+namespace doc_layout
+
+/// A place in a list of strips. A strip that is a row of a table can be begun already, and rows before it can have cells that go
+/// on in it. Then this says how far those are.
+struct Spot {
+    strip: u64
+    /// At most one.
+    inner: Vec<TablePlace>
+}
+
+fn Spot.at(strip: u64) -> Spot { Spot { strip, inner: [] } }
+
+/// The place after the last strip that is there, also when only a part of that is.
+fn Spot.last_of(s: Spot, size: BlocksSize) -> u64 { std.num.min(s.strip + (if s.is_inside() { 1 } else { 0 }), size.strips.len()) }
+
+/// Whether a part of the strip is before this place.
+fn Spot.is_inside(s: Spot) -> bool { if s.inner.is_empty() { false } else { s.inner[0].rest.is_begun } }
+
+/// Where a table goes on: how far the row there got, and how far the texts of cells of several rows did.
+/// That is by [[carried_key]].
+struct TablePlace { rest: RowRest, carried: std.BTreeMap<u64, Spot> }
+
+fn TablePlace.start() -> TablePlace { TablePlace { rest: RowRest.all(), carried: std.BTreeMap.new() } }
+
+/// Where the text of a cell goes on.
+struct CellRest { cell: u32, spot: Spot }
+
+/// How far a row got on the pages before. Cells that aren't in the list are at their end. This doesn't say anything about
+/// cells of several rows.
+struct RowRest {
+    cells: Vec<CellRest>
+    is_begun: bool
+    /// The height of the last part of the row that is before this place.
+    height: f64 = 0.0
+}
+
+fn RowRest.all() -> RowRest { RowRest { cells: [], is_begun: false } }
+
+/// A row that is on the page to its end.
+fn RowRest.done() -> RowRest { RowRest { cells: [], is_begun: true } }
+
+/// The first strip of each cell that is left, for going through the cells in order.
+@derive(Copy)
+struct RestReader { at: u64 }
+
+fn RestReader.next(mut r: RestReader, rest: RowRest, cell: u64, count: u64) -> Spot {
+    if !rest.is_begun { return Spot.at(0) }
+    if r.at < rest.cells.len() {
+        if rest.cells[r.at].cell.to_u64() == cell {
+            r.at += 1
+            let spot = rest.cells[r.at - 1].spot.clone()
+            return if spot.strip < count { spot } else { Spot.at(count) }
+        }
+    }
+    Spot.at(count)
+}
+
+/// The table that a strip is a row of.
+fn BlocksSize.table_of(s: BlocksSize, strip: u64) -> Option<view TableSize> from { s } {
+    if strip >= s.strips.len() || s.rare.is_empty() { return .None }
+    let tables = s.rare[0].tables
+    let .Some(at) = find_place(tables, s.strips[strip].block.to_u64()) else { return .None }
+    .Some(tables[at].1)
+}
+
+/// The place after the last strip of the block that a strip is in.
+fn BlocksSize.block_end(s: BlocksSize, strip: u64) -> u64 {
+    let end = strip
+    while end < s.strips.len() && s.strips[end].block == s.strips[strip].block { end += 1 }
+    end
+}
+
+/// The strips from `at` to `end` as rows of a table, when those between two places are shown.
+fn BlocksSize.rows_of(s: BlocksSize, table: TableSize, at: u64, end: u64, from: Spot, to: Spot) -> RowsPart {
+    let line = s.strips[at].line.to_u64()
+    let count = std.num.min(line + end - at, table.rows.len()) - line
+    let start = if at == from.strip && !from.inner.is_empty() { from.inner[0].clone() } else { TablePlace.start() }
+    // The end can be between two rows, where only cells of several rows go on.
+    let is_last = !to.inner.is_empty() && end == to.last_of(s)
+    let rest = if is_last { to.inner[0].clone() } else { TablePlace.start() }
+    let above = RowsAbove { first: line, heights: Vec.with_capacity(count), carried: start.carried.clone() }
+    for i in 0..count {
+        let height = if i + 1 == count && rest.rest.is_begun { rest.rest.height } else {
+            above.row_height(table, line + i, start.rest.of_row(i))
+        }
+        above.heights.push(height)
+    }
+    RowsPart { heights: std.mem.take(mut above.heights), start, end: rest }
+}
+
+/// What is left of the row that is `i` below this one.
+fn RowRest.of_row(r: RowRest, i: u64) -> RowRest { if i == 0 { r.clone() } else { RowRest.all() } }
+
+/// Where a table that begins at this strip goes on.
+fn Spot.table_in(s: Spot, strip: u64) -> TablePlace { if strip == s.strip && !s.inner.is_empty() { s.inner[0].clone() } else { TablePlace.start() } }
+
+fn sum_of(heights: Vec<f64>) -> f64 {
+    let out: f64 = 0.0
+    for h in heights { out += h }
+    out
+}
+
+/// The height of the strips between two places.
+fn BlocksSize.height_between(s: BlocksSize, from: Spot, to: Spot) -> f64 {
+    if from.inner.is_empty() && to.inner.is_empty() { return s.height_of(from.strip, to.strip) }
+    let out: f64 = 0.0
+    let i = from.strip
+    let last = to.last_of(s)
+    while i < last {
+        let end = std.num.min(s.block_end(i), last)
+        let is_continued = i == from.strip && !from.inner.is_empty()
+        if is_continued || (end == last && !to.inner.is_empty()) {
+            if !is_continued { out += s.strips[i].gap }
+            if s.table_of(i) is .Some(t) { out += sum_of(s.rows_of(t, i, end, from, to).heights) }
+        } else { out += s.height_of(i, end) }
+        i = end
+    }
+    out
+}
+
+/// The height of what is left of a row. Only cells of one row count.
+fn TableSize.height_from(s: TableSize, row: u64, rest: RowRest) -> f64 {
+    if !rest.is_begun { return s.rows[row].height - s.rows[row].extra }
+    let out: f64 = 0.0
+    let reader = RestReader { at: 0 }
+    for i in 0..s.rows[row].cells.len() {
+        let cell = s.rows[row].cells[i]
+        let count = cell.size.strips.len()
+        let start = reader.next(rest, i, count)
+        if !cell.is_joined() { out = std.f64.max(out, cell.size.height_between(start, Spot.at(count)) + cell.padding.top + cell.padding.bottom) }
+    }
+    out
+}
+
+/// Whether it is one with others above or below.
+fn CellSize.is_joined(c: CellSize) -> bool { c.rows != 1 }
+
+/// The cell itself, or the one that it is a part of.
+fn TableSize.whole_cell(s: TableSize, row: u64, cell: u64) -> Option<CellPlace> {
+    let own = s.rows[row].cells[cell]
+    if own.rows > 0 { return .Some(CellPlace { row: row.to_u32(), cell: cell.to_u32() }) }
+    // A damaged file can have a cell that says it goes on, below one that ended before.
+    if own.origin == NOWHERE || s.end_row(own.origin) <= row { .None } else { .Some(own.origin) }
+}
+
+/// The row after the last one of a cell.
+fn TableSize.end_row(s: TableSize, at: CellPlace) -> u64 {
+    let row = at.row.to_u64()
+    std.num.min(row + s.rows[row].cells[at.cell.to_u64()].rows, s.count)
+}
+
+/// The rows that are on a page so far, and how far the texts of cells of several rows got before.
+struct RowsAbove { first: u64, heights: Vec<f64>, carried: std.BTreeMap<u64, Spot> }
+
+/// The height of the rows on this page that a cell is in, with one more of this height.
+fn RowsAbove.room_for(a: RowsAbove, at: CellPlace, row: u64, height: f64) -> f64 {
+    let out = height
+    for i in std.num.max(at.row.to_u64(), a.first)..row { out += a.heights[i - a.first] }
+    out
+}
+
+/// The room that a row needs for cells of several rows that end in it, below the rows that are on the page already.
+fn RowsAbove.joined_need(a: RowsAbove, s: TableSize, row: u64) -> f64 {
+    let out: f64 = 0.0
+    if s.rows[row].is_plain || s.rows[row].is_exact { return out }
+    for c in 0..s.rows[row].cells.len() {
+        if !s.rows[row].cells[c].is_joined() { continue }
+        let .Some(at) = s.whole_cell(row, c) else { continue }
+        if s.end_row(at) != row + 1 { continue }
+        let whole = s.rows[at.row.to_u64()].cells[at.cell.to_u64()]
+        let start = a.carried.get_cloned(carried_key(at)) ?? Spot.at(0)
+        let total = whole.size.strips.len()
+        if start.strip >= total && start.strip > 0 { continue }
+        let need = whole.size.height_between(start, Spot.at(total)) + whole.padding.top + whole.padding.bottom
+        out = std.f64.max(out, need - a.room_for(at, row, 0.0))
+    }
+    out
+}
+
+/// Whether cells of several rows get further when the next row is this high.
+fn RowsAbove.is_joined_moved(a: RowsAbove, s: TableSize, row: u64, height: f64, is_forced: bool) -> bool {
+    for c in 0..s.rows[row].cells.len() {
+        if !s.rows[row].cells[c].is_joined() { continue }
+        let .Some(at) = s.whole_cell(row, c) else { continue }
+        let whole = s.rows[at.row.to_u64()].cells[at.cell.to_u64()]
+        let start = a.carried.get_cloned(carried_key(at)) ?? Spot.at(0)
+        if start.strip >= whole.size.strips.len() { continue }
+        let room = a.room_for(at, row, height) - whole.padding.top - whole.padding.bottom
+        if whole.size.split(start, room + 0.05, is_forced).is_some() { return true }
+    }
+    false
+}
+
+/// The height of what is left of a row, below those that are on the page already.
+fn RowsAbove.row_height(a: RowsAbove, s: TableSize, row: u64, rest: RowRest) -> f64 { std.f64.max(s.height_from(row, rest), a.joined_need(s, row)) }
+
+/// The part of a row that fits below the others. With `is_forced` at least one line of every cell goes. None when no line of
+/// some cell fits, or all of the row does. What is in cells of several rows can be all that is left for the next page.
+fn RowsAbove.split(a: RowsAbove, s: TableSize, row: u64, rest: RowRest, room: f64, is_forced: bool) -> Option<RowRest> {
+    let need = a.joined_need(s, row)
+    let out = RowRest { cells: [], is_begun: true }
+    let reader = RestReader { at: 0 }
+    for i in 0..s.rows[row].cells.len() {
+        let cell = s.rows[row].cells[i]
+        let count = cell.size.strips.len()
+        let start = reader.next(rest, i, count)
+        if cell.is_joined() { continue }
+        let around = cell.padding.top + cell.padding.bottom
+        let end = start.clone()
+        if start.strip < count { end = cell.size.split(start, room - around, is_forced)? }
+        out.height = std.f64.max(out.height, around + cell.size.height_between(start, end))
+        if end.strip < count { out.cells.push(CellRest { cell: i.to_u32(), spot: end }) }
+    }
+    if need <= std.f64.max(room, out.height) {
+        if out.cells.is_empty() { return .None }
+        out.height = std.f64.max(out.height, need)
+        return .Some(out)
+    }
+    out.height = std.f64.max(out.height, room)
+    if out.cells.is_empty() && !a.is_joined_moved(s, row, out.height, is_forced) { return .None }
+    .Some(out)
+}
+
+/// How far the texts of cells of several rows are after some rows, of which the last can be split. With `is_forced` those that
+/// are there from the first row on get at least one line further.
+fn RowsAbove.carry(a: RowsAbove, s: TableSize, rest: RowRest, is_forced: bool) -> std.BTreeMap<u64, Spot> {
+    let out: std.BTreeMap<u64, Spot> = std.BTreeMap.new()
+    let end = a.first + a.heights.len()
+    for r in a.first..end {
+        if s.rows[r].is_plain { continue }
+        for c in 0..s.rows[r].cells.len() {
+            let own = s.rows[r].cells[c]
+            // Below the first row of a page, the cell that it is a part of is there already.
+            if !own.is_joined() || (own.rows == 0 && r > a.first) { continue }
+            let .Some(at) = s.whole_cell(r, c) else { continue }
+            let below = s.end_row(at)
+            if below < end || (below == end && !rest.is_begun) { continue }
+            let whole = s.rows[at.row.to_u64()].cells[at.cell.to_u64()]
+            let start = a.carried.get_cloned(carried_key(at)) ?? Spot.at(0)
+            let room = a.room_for(at, end, 0.0) - whole.padding.top - whole.padding.bottom
+            out.insert(carried_key(at), whole.size.split(start, room + 0.05, is_forced && at.row.to_u64() <= a.first) ?? start)
+        }
+    }
+    out
+}
+
+/// How far the rows of a table inside a cell fit in this room.
+struct Filled { rows: u64, height: f64, place: TablePlace }
+
+/// Finds that for the rows from one on. With `is_forced` there is always some progress.
+fn TableSize.fill(s: TableSize, row: u64, from: TablePlace, room: f64, is_forced: bool) -> Filled {
+    let above = RowsAbove { first: row, heights: [], carried: from.carried.clone() }
+    let rest = from.rest.clone()
+    let used: f64 = 0.0
+    let next = row
+    while next < s.rows.len() {
+        let height = above.row_height(s, next, rest)
+        if used + height > room { break }
+        above.heights.push(height)
+        used += height
+        rest = RowRest.all()
+        next += 1
+    }
+    if next == s.rows.len() { return Filled { rows: next - row, height: used, place: TablePlace.start() } }
+    let must = is_forced && next == row
+    if s.rows[next].can_split || must {
+        if above.split(s, next, rest, room - used, must) is .Some(made) {
+            above.heights.push(made.height)
+            used += made.height
+            rest = made
+        } else if must {
+            let height = above.row_height(s, next, rest)
+            above.heights.push(height)
+            used += height
+            rest = RowRest.all()
+            next += 1
+        }
+    }
+    let carried = if above.heights.is_empty() { from.carried.clone() } else { above.carry(s, rest, must) }
+    Filled { rows: next - row, height: used, place: TablePlace { rest, carried } }
+}
+
+/// How far the strips from a place on fit in this room. Rows of tables can be split. None when nothing fits.
+fn BlocksSize.split(s: BlocksSize, from: Spot, room: f64, is_forced: bool) -> Option<Spot> {
+    let count = s.strips.len()
+    let used: f64 = 0.0
+    let i = from.strip
+    while i < count {
+        let is_first = i == from.strip
+        let is_continued = is_first && !from.inner.is_empty()
+        let must = is_forced && is_first
+        if s.table_of(i) is .Some(t) {
+            let end = s.block_end(i)
+            if !is_continued { used += s.strips[i].gap }
+            let filled = t.fill(s.strips[i].line.to_u64(), from.table_in(i), room - used, must)
+            if i + filled.rows < end {
+                if filled.rows == 0 && !filled.place.rest.is_begun { return if is_first { .None } else { .Some(Spot.at(i)) } }
+                if filled.rows == 0 && filled.height == 0.0 && is_first && !is_forced { return .None }
+                return .Some(Spot { strip: i + filled.rows, inner: [filled.place.clone()] })
+            }
+            used += filled.height
+            i = end
+            continue
+        }
+        used += s.height_of(i, i + 1)
+        if used > room && !must { return if is_first { .None } else { .Some(Spot.at(i)) } }
+        i += 1
+    }
+    .Some(Spot.at(count))
+}

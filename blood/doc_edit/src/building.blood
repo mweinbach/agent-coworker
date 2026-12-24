@@ -64,6 +64,31 @@ fn Editor.section_at(e: Editor, at: doc_files.At, sections: Vec<doc_files.Sectio
 
 priv fn Editor.new_block(mut e: Editor, tree: u64, text: str) -> office_files.NodeId fails { Error } { fragment(mut e.docx.package.trees[tree], text)? }
 
+/// Whether the next block on one side is a table. Marks that stand between blocks don't part them.
+fn is_table_beside(x: office_files.Xml, node: office_files.NodeId, side: Side) -> bool {
+    let at = if side == .Before { x.previous(node) } else { x.next(node) }
+    while at is .Some(other) {
+        let tag = x.tag(other)
+        if tag == "tbl" { return true }
+        if !tag.is_empty() && !is_pair_tag(tag) { return false }
+        at = if side == .Before { x.previous(other) } else { x.next(other) }
+    }
+    false
+}
+
+/// Puts a small paragraph between tables that came to stand next to each other. Word makes one table of them.
+fn Editor.part_tables(mut e: Editor, tree: u64, nodes: Vec<office_files.NodeId>) fails { Error } {
+    for node in nodes {
+        if !e.xml(tree).is(node, "tbl") { continue }
+        for side in [Side.Before, Side.After] {
+            if !is_table_beside(e.xml(tree), node, side) { continue }
+            let gap = e.new_block(tree, GAP)?
+            if side == .Before { e.docx.package.trees[tree].insert_before(node, gap) } else { e.docx.package.trees[tree].insert_after(node, gap) }
+            if e.track { e.mark_new(doc_files.At { tree, node: gap })? }
+        }
+    }
+}
+
 fn Editor.new_paragraph(mut e: Editor, tree: u64, style: str, runs: Vec<Run>) -> office_files.NodeId fails { Error } {
     let node = e.docx.package.trees[tree].element("p")
     if !style.is_empty() { e.set_style(doc_files.At { tree, node }, style)? }
@@ -106,18 +131,28 @@ priv fn needs_room(specs: Vec<BlockSpec>) -> bool {
     false
 }
 
+/// The lists that new blocks made.
+priv struct NewLists {
+    /// The numbers of those that go on, see [[ListPart]].
+    parts: Map<u64, i64>
+    is_any: bool = false
+}
+
 /// Makes blocks for a place. They aren't in the document yet.
 fn Editor.build_all(mut e: Editor, at: doc_files.At, specs: Vec<BlockSpec>) -> Built fails { Error } {
     let out = Built { nodes: [], later: [] }
     let room = if needs_room(specs) { e.room(at) } else { 0.0 }
+    let lists = NewLists { parts: Map.new() }
     for i in 0..specs.len() {
         if specs[i] is .SectionBreak(_) || specs[i] is .TableOfContents(_) { out.later.push(Later { block: out.nodes.len(), spec: i }) }
-        e.build(mut out.nodes, at.tree, room, specs[i])?
+        e.build(mut out.nodes, mut lists, at.tree, room, specs[i])?
     }
+    // Once for all of them, as there can be thousands.
+    if lists.is_any { e.docx.refresh_formats() }
     out
 }
 
-priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, tree: u64, room: f64, spec: BlockSpec) fails { Error } {
+priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, mut lists: NewLists, tree: u64, room: f64, spec: BlockSpec) fails { Error } {
     match spec {
         .Paragraph(s) => {
             let style = if s.style is .Some(name) { name.clone() } else { s.format.style.clone() ?? "" }
@@ -130,10 +165,14 @@ priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, tree: u64
             out.push(e.new_paragraph(tree, "Heading ${s.level}", s.runs)?)
         }
         .List(s) => {
-            let id = e.add_list(if s.ordered { .From(s.start ?? 1) } else { .Bullets })?
+            let id = e.list_for(mut lists, s)?
             for item in s.items {
                 let node = e.new_paragraph(tree, "", item.runs)?
                 e.set_number(doc_files.At { tree, node }, .Some(id), item.level)?
+                if item.goes_on {
+                    e.put_in_props(tree, node, "<w:numPr><w:numId w:val=\"0\"/></w:numPr>")?
+                    e.put_in_props(tree, node, "<w:ind w:left=\"${list_indent(item.level)}\"/>")?
+                }
                 out.push(node)
             }
         }
@@ -174,6 +213,22 @@ priv fn Editor.build(mut e: Editor, mut out: Vec<office_files.NodeId>, tree: u64
         .SectionBreak(_) => out.push(e.docx.package.trees[tree].element("p"))
         .TableOfContents(_) => out.push(e.docx.package.trees[tree].element("p"))
     }
+}
+
+/// The number of a list for new items. The parts of one list share it. The formats aren't read again.
+priv fn Editor.list_for(mut e: Editor, mut lists: NewLists, s: ListSpec) -> i64 fails { Error } {
+    if s.part is .Some(part) { if lists.parts.lookup(part.list) is .Some(id) { return id } }
+    lists.is_any = true
+    let first = s.start ?? 1
+    let level = if s.part is .Some(part) { std.num.min(part.level, 8) } else { 0 }
+    let id = if !s.ordered { e.add_list_unread(.Bullets)? } else if level == 0 { e.add_list_unread(.From(first))? } else {
+        // All numbered lists share a definition, and Word goes on counting in a level that doesn't say where it starts.
+        let starts: Vec<i64> = Vec.filled(level, 1)
+        starts.push(first)
+        e.add_list_from(starts)?
+    }
+    if s.part is .Some(part) { lists.parts.insert(part.list, id) }
+    id
 }
 
 /// A text without the space at its end.
@@ -227,10 +282,12 @@ priv fn runs_text(runs: Vec<Run>) -> str {
 priv fn number_columns(s: TableSpec, columns: u64) -> Vec<bool> {
     let any: Vec<bool> = Vec.filled(columns, false)
     let all: Vec<bool> = Vec.filled(columns, true)
+    let places = places_of(s.rows)
     for r in 0..s.rows.len() {
         if s.header && r == 0 { continue }
-        for c in 0..s.rows[r].len() {
-            let text = runs_text(s.rows[r][c].runs)
+        for i in 0..s.rows[r].len() {
+            let text = runs_text(s.rows[r][i].runs)
+            let c = places[r][i]
             if text.trim().is_empty() { continue }
             any[c] = true
             if !is_number_text(text) { all[c] = false }
@@ -240,30 +297,56 @@ priv fn number_columns(s: TableSpec, columns: u64) -> Vec<bool> {
     any
 }
 
+/// The column of each cell. Cells that go down into a row take the place of others there.
+priv fn places_of(rows: Vec<Vec<CellSpec>>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    // For each column, how many of the next rows a cell above covers.
+    let open: Vec<u64> = []
+    for row in rows {
+        let places: Vec<u64> = []
+        let column: u64 = 0
+        for cell in row {
+            while column < open.len() && open[column] > 0 {
+                open[column] -= 1
+                column += 1
+            }
+            places.push(column)
+            let end = column + std.num.max(cell.columns, 1)
+            // More columns than this are refused.
+            for i in column..std.num.min(end, MAX_COLUMNS) {
+                if i == open.len() { open.push(0) }
+                open[i] = std.num.max(cell.rows, 1) - 1
+            }
+            column = end
+        }
+        for i in column..open.len() { if open[i] > 0 { open[i] -= 1 } }
+        out.push(places)
+    }
+    out
+}
+
 /// How many columns rows of cells take.
 fn columns_of(rows: Vec<Vec<CellSpec>>) -> u64 {
     let most: u64 = 0
-    for row in rows {
-        let count: u64 = 0
-        for cell in row { count += std.num.max(cell.columns, 1) }
-        most = std.num.max(most, count)
-    }
+    let places = places_of(rows)
+    for r in 0..rows.len() { for i in 0..rows[r].len() { most = std.num.max(most, places[r][i] + std.num.max(rows[r][i].columns, 1)) } }
     most
 }
 
 /// How wide columns are for the texts in them, measured against each other.
 fn natural_widths(rows: Vec<Vec<CellSpec>>, columns: u64) -> Vec<f64> {
     let widths: Vec<f64> = Vec.filled(columns, 4.0)
-    for row in rows {
-        let column: u64 = 0
-        for cell in row {
+    let places = places_of(rows)
+    for r in 0..rows.len() {
+        for i in 0..rows[r].len() {
+            let cell: view CellSpec = rows[r][i]
+            let column = places[r][i]
             if cell.columns <= 1 && column < columns {
                 let (line, word) = longest_parts(runs_text(cell.runs))
                 // Long text wraps, so its column grows slowly past a comfortable width.
                 let wanted = if line > 28.0 { 28.0 + (line - 28.0).sqrt() * 3.0 } else { line }
                 widths[column] = std.num.max(std.num.max(widths[column], std.num.min(wanted, 60.0)), std.num.min(word, 30.0))
             }
-            column += std.num.max(cell.columns, 1)
         }
     }
     for i in 0..columns { widths[i] += 3.0 }
@@ -321,6 +404,8 @@ priv fn Editor.build_table(mut e: Editor, tree: u64, room: f64, s: TableSpec) ->
             let side = s.column_align.get_cloned(column)
             if side is .None && s.column_align.is_empty() && numeric[column] && span == 1 { side = .Some(Align.Right) }
             let cell = e.new_cell(tree, grid.slice(column, column + span), spec, side)?
+            // It ends the cells above that it is wide enough to cover.
+            for i in column + 1..column + span { open[i].rows = 0 }
             if spec.rows > 1 {
                 open[column] = Covered { rows: spec.rows - 1, columns: span }
                 put_merge(mut e.docx.package.trees[tree], cell, "<w:vMerge w:val=\"restart\"/>")?
@@ -400,8 +485,9 @@ struct PictureSpec { name: str, alt: str, width: Option<f64>, height: Option<f64
 fn Editor.picture_run(mut e: Editor, tree: u64, room: f64, stored: Stored, s: PictureSpec) -> office_files.NodeId fails { Error } {
     let ratio = stored.height / stored.width
     let scale = std.num.min(std.num.min(room / stored.width, 560.0 / stored.height), 1.0)
-    let width = s.width ?? if s.height is .Some(h) { h / ratio } else { stored.width * scale }
-    let height = s.height ?? if s.width is .Some(w) { w * ratio } else { stored.height * scale }
+    // A line can be too thin to see once it fits the page.
+    let width = s.width ?? std.num.max(if s.height is .Some(h) { h / ratio } else { stored.width * scale }, 1.0)
+    let height = s.height ?? std.num.max(if s.width is .Some(w) { w * ratio } else { stored.height * scale }, 1.0)
     if !(width >= 1.0 && width <= 1584.0 && height >= 1.0 && height <= 1584.0) { fail error("A picture's width and height must be 1 to 1584 points.") }
     let number = e.new_drawing_id()
     let cx = emu_of(width)

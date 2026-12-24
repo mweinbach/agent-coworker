@@ -142,10 +142,14 @@ priv fn Editor.rich_blocks(mut e: Editor, tree: u64, room: f64, blocks: Vec<offi
             }
             .Table(table) => {
                 // Word makes one table of two that touch.
-                if after_table { out.push(fragment(mut e.docx.package.trees[tree], "<w:p/>")?) }
-                let made = e.rich_table(tree, room, table, mut lists)?
-                after_table = made.is_some()
-                if made is .Some(node) { out.push(node) }
+                if after_table {
+                    out.push(fragment(mut e.docx.package.trees[tree], "<w:p/>")?)
+                    after_table = false
+                }
+                if e.rich_table(tree, room, table, mut lists)? is .Some(node) {
+                    out.push(node)
+                    after_table = true
+                }
             }
         }
     }

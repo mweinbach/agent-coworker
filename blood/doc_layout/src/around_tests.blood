@@ -1,0 +1,164 @@
+/// Text that goes around pictures.
+namespace doc_layout
+
+/// A shape beside the text of this size and at this place, with what `wrap` says between its size and its picture.
+fn shape_with(w: i64, h: i64, x: i64, y: i64, wrap: str) -> str {
+    floating(w, h, x, y, "wrapSquare").replace("<wp:wrapSquare wrapText=\"bothSides\"/>", wrap)
+}
+
+/// A paragraph with a shape and text of numbered words.
+fn beside_shape(shape: str, count: u64) -> str { "<w:p>$shape${run(count_words("w", 0, count))}</w:p>" }
+
+/// The parts of the column that lines are in from `top` to `bottom`.
+fn spans_in(page: PlacedPage, top: f64, bottom: f64) -> Vec<(f64, f64)> {
+    [(l.rect.x - 72.0, l.rect.x + l.rect.w - 72.0) for l in page.lines if l.rect.y + l.rect.h > top + 1.0 && l.rect.y < bottom - 1.0 && l.rect.w > 1.0]
+}
+
+test "text is on both sides of a picture" {
+    let placed = lay_body("${beside_shape(floating(100, 60, 180, 0, "wrapSquare"), 200)}<w:sectPr>$PAGE</w:sectPr>")?
+    let page = placed.pages[0].clone()
+    let spans = spans_in(page, 72.0, 132.0)
+    let (left, right): (u64, u64) = (0, 0)
+    for s in spans {
+        assert s.1 <= 180.5 || s.0 >= 279.5
+        if s.1 <= 180.5 { left += 1 } else { right += 1 }
+    }
+    assert left == right && left >= 4
+    // First the left side of a line, then the right one, and then the next line.
+    assert is_close(page.lines[0].baseline, page.lines[1].baseline) && page.lines[2].baseline > page.lines[1].baseline + 5.0
+    let _ = pages_of(placed, "w", 200)
+    for i in 1..page.lines.len() { assert page.lines[i].start == page.lines[i - 1].end }
+}
+
+test "the file says on which side of a picture text can be" {
+    let cases: [(str, f64, f64)] = [("left", 0.0, 150.0), ("right", 250.0, 468.0), ("largest", 250.0, 468.0)]
+    for (side, from, to) in cases {
+        let shape = shape_with(100, 60, 150, 0, "<wp:wrapSquare wrapText=\"$side\"/>")
+        let page = lay_body("${beside_shape(shape, 200)}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+        let spans = spans_in(page, 72.0, 132.0)
+        assert spans.len() >= 4
+        for s in spans { assert s.0 >= from - 0.5 && s.1 <= to + 0.5 }
+    }
+}
+
+const TRIANGLE: str = "<wp:wrapPolygon edited=\"0\"><wp:start x=\"0\" y=\"0\"/><wp:lineTo x=\"21600\" y=\"0\"/><wp:lineTo x=\"0\" y=\"21600\"/><wp:lineTo x=\"0\" y=\"0\"/></wp:wrapPolygon>"
+
+test "text follows the outline of a picture" {
+    for kind in ["wrapTight", "wrapThrough"] {
+        let shape = shape_with(200, 200, 0, 0, "<wp:$kind wrapText=\"bothSides\">$TRIANGLE</wp:$kind>")
+        let page = lay_body("${beside_shape(shape, 400)}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+        let last: f64 = 300.0
+        let count: u64 = 0
+        for l in page.lines {
+            if l.rect.y > 262.0 || l.rect.w < 1.0 { continue }
+            // The slanted side is as far from the left as from the lower corner, at the top of the line.
+            let edge = 72.0 + 272.0 - l.rect.y
+            assert l.rect.x >= edge - 0.5 && l.rect.x <= edge + 5.0 && l.rect.x < last
+            last = l.rect.x
+            count += 1
+        }
+        assert count > 10
+    }
+}
+
+test "older drawings say in their shape how text goes around them" {
+    let style = "position:absolute;margin-left:0;margin-top:0;width:200pt;height:50pt"
+    for (wrap, is_beside) in [("<w10:wrap type=\"square\"/>", true), ("<w10:wrap type=\"topAndBottom\"/>", false), ("", false)] {
+        let shape = "<w:r><w:pict><v:rect id=\"a\" style=\"$style\">$wrap</v:rect></w:pict></w:r>"
+        let page = lay_body("${beside_shape(shape, 200)}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+        let first = page.lines[0].rect
+        if is_beside { assert is_close(first.x, 72.0 + 209.0) && is_close(first.y, 72.0) } else {
+            assert is_close(first.x, 72.0) && is_close(first.y, if wrap == "" { 72.0 } else { 122.0 })
+        }
+    }
+}
+
+test "a word isn't split beside a picture, and a new line begins below" {
+    let long = "Donaudampfschifffahrtsgesellschaft"
+    let page = lay_body("<w:p>${floating(100, 60, 100, 0, "wrapSquare")}${run("$long a")}<w:r><w:br/></w:r>${run("below")}</w:p><w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+    assert text_on(page.page.ops).contains(long)
+    // It has no room on the left side, so it begins on the right one.
+    assert page.lines[0].rect.x >= 272.0 && is_close(page.lines[0].rect.y, 72.0)
+    assert page.lines[1].rect.y > page.lines[0].rect.y + 5.0
+}
+
+test "text in a cell goes around the pictures there, and the row has room for them" {
+    let cell = "<w:tc><w:tcPr><w:tcW w:w=\"8000\" w:type=\"dxa\"/></w:tcPr>${beside_shape(floating(100, 90, 0, 0, "wrapSquare"), 40)}</w:tc>"
+    let page = lay_body("${table_of(row_of(cell))}${para("after")}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+    let count: u64 = 0
+    for l in page.lines {
+        if l.rect.w < 1.0 { continue }
+        if texts_at(page.page.ops, l.baseline, l.rect).contains("after") {
+            assert l.rect.y >= 72.0 + 90.0
+            continue
+        }
+        assert l.rect.x >= 172.0
+        count += 1
+    }
+    assert count >= 2 && lines_with(page, "after").len() == 1
+    // Places on the page are those in the cell.
+    let shape = floating(100, 90, 0, 0, "wrapSquare").replace("\"column\"", "\"margin\"").replace("\"paragraph\"", "\"page\"")
+    let placed = lay_body("${table_of(row_of("${cell_of(para("one"))}<w:tc><w:tcPr><w:tcW w:w=\"6000\" w:type=\"dxa\"/></w:tcPr>${beside_shape(shape, 40)}</w:tc>"))}<w:sectPr>$PAGE</w:sectPr>")?
+    let box = drawing.Rect {}
+    for b in placed.pages[0].boxes { if b.kind is .Object(_) { box = b.rect } }
+    assert box.x > 80.0 && lines_with(placed.pages[0], "w0")[0].x >= box.x + 100.0
+    // A table in the cell begins below the picture.
+    let inner = "<w:p>${floating(100, 90, 0, 0, "wrapSquare")}${run("w")}</w:p>${table_of(row_of(cell_of(para("inner"))))}<w:p/>"
+    let other = lay_body("${table_of(row_of(cell_of(inner)))}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+    assert lines_with(other, "inner")[0].y >= 162.0
+}
+
+test "a picture in a cell is on the page of its line when the row is split" {
+    for above in 30..50 {
+        let cell = "<w:tc>${times(above, para("x"))}<w:p>${red_shape(100, 90, 0, 0, "wrapSquare")}${run(count_words("w", 0, 150))}</w:p></w:tc>"
+        let placed = lay_body("${table_of(row_of(cell))}<w:sectPr>$PAGE</w:sectPr>")?
+        let first = pages_of(placed, "w", 150)[0]
+        for page in placed.pages {
+            for b in page.boxes {
+                if !(b.kind is .Object(_)) { continue }
+                assert page.index == first && b.rect.y + b.rect.h <= 720.5
+            }
+        }
+    }
+}
+
+test "text of a header goes around its picture, which doesn't move the text of the page" {
+    let header = beside_shape(floating(100, 90, 0, 0, "wrapSquare"), 5)
+    let placed = lay(document_with("${para("text")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>", [("header", header)])?)?
+    let page = placed.pages[0].clone()
+    assert lines_with(page, "w0")[0].x >= 172.0 && is_close(lines_with(page, "text")[0].y, 72.0)
+}
+
+test "strange outlines and sides don't stop the layout" {
+    let points = "<wp:start x=\"0\" y=\"0\"/>${times(500, "<wp:lineTo x=\"9\" y=\"9\"/>")}"
+    for wrap in [
+        "<wp:wrapTight wrapText=\"x\"><wp:wrapPolygon/></wp:wrapTight>", "<wp:wrapTight/>", "<wp:wrapTight wrapText=\"left\"><wp:wrapPolygon>$points</wp:wrapPolygon></wp:wrapTight>",
+        "<wp:wrapThrough><wp:wrapPolygon><wp:start x=\"NaN\" y=\"1e300\"/><wp:lineTo x=\"-9e99\" y=\"5\"/><wp:lineTo x=\"4\" y=\"-1e200\"/></wp:wrapPolygon></wp:wrapThrough>",
+        "<wp:wrapThrough><wp:wrapPolygon><wp:start x=\"0\" y=\"5\"/><wp:lineTo x=\"21600\" y=\"5\"/><wp:lineTo x=\"0\" y=\"5\"/></wp:wrapPolygon></wp:wrapThrough>",
+    ] {
+        for inside in [false, true] {
+            let body = beside_shape(shape_with(150, 300, 100, 20, wrap), 400)
+            let placed = lay_body("${if inside { table_of(row_of(cell_of(body))) } else { body }}<w:sectPr>$PAGE</w:sectPr>")?
+            let _ = pages_of(placed, "w", 400)
+        }
+    }
+}
+
+test "a table below a picture in a cell goes on the next page without the room beside the picture" {
+    let rows = "<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val=\"8000\"/></w:trPr>${cell_of(para("inner"))}</w:tr>"
+    let cell = cell_of("<w:p>${floating(300, 350, 0, 0, "wrapSquare")}${run("w")}</w:p>${table_of(rows)}<w:p/>")
+    let placed = lay_body("${table_of(row_of(cell))}<w:sectPr>$PAGE</w:sectPr>")?
+    assert placed.pages.len() == 2 && lines_with(placed.pages[1], "inner")[0].y < 80.0
+}
+
+test "a frame of a section that begins at the end of a page is on the next page" {
+    let text = "<w:p>${times(62, "${run("x")}<w:r><w:br/></w:r>")}${run("last")}</w:p>"
+    for spacing in [600u64, 900, 1200] {
+        let first = "$text<w:p><w:pPr><w:spacing w:after=\"$spacing\"/><w:sectPr>$PAGE</w:sectPr></w:pPr></w:p>"
+        let second = "${framed("w:hAnchor=\"text\" w:w=\"2000\" w:vAnchor=\"text\"", "", run("frame"))}${para("text")}<w:sectPr><w:type w:val=\"continuous\"/>$PAGE</w:sectPr>"
+        let placed = lay_body("$first$second")?
+        let page = placed.pages[placed.pages.len() - 1].clone()
+        assert lines_with(page, "frame").len() == 1 && lines_with(page, "text").len() == 1
+        assert lines_with(page, "frame")[0].y >= 72.0 && lines_with(page, "frame")[0].y <= 700.0
+    }
+}

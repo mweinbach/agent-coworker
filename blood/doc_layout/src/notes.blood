@@ -1,0 +1,281 @@
+// Puts footnotes at the bottom of columns, and what is left of them in the next ones.
+
+namespace doc_layout
+
+/// The room that long notes leave for text on every page, as long as there is some.
+const TEXT_ROOM: f64 = 60.0
+/// How many sizes of a note are kept, for columns of different widths.
+const MAX_NOTE_SIZES: u64 = 64
+
+/// How often notes are numbered by page after each other.
+const MAX_PASSES: u64 = 5
+
+/// Where a note goes on when the rest of it has another width than its start: a block, and a place in the laid out text of that.
+@derive(Copy, Eq)
+struct NoteCut { block: u64, at: u64 }
+
+const WHOLE_NOTE: NoteCut = NoteCut { block: 0, at: 0 }
+
+/// How large a note is, from its cut on.
+struct NoteSize { width: f64, cut: NoteCut, size: BlocksSize, said: Vec<u32> }
+
+/// The sizes of a note for the widths that were asked for, and what the note was then.
+struct NoteSizes { key: u64, list: Vec<NoteSize> }
+
+/// Lays out a footnote if its size for this width isn't known.
+fn Pages.ensure_note(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, id: str, width: f64, cut: NoteCut) needs { drawing_fonts.FontFiles } {
+    if p.note_size(id, width, cut).is_some() { return }
+    let env = Env { settings: s.docx.formats.settings, marks: p.marks, x: s.docx.package.trees[p.foot_tree], tree: p.foot_tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
+    let told = std.mem.take(mut p.told)
+    let said = told.take()
+    let out = NoteSize { width, cut, size: BlocksSize {}, said: [] }
+    let key: u64 = 0
+    if s.content.footnotes.get(id) is .Some(note) {
+        let context = Context { note: p.marks.of(true, id) }
+        key = key_of(note.blocks)
+        out.size = fonts.with_reader() { mut r => measure_blocks_from(mut r, mut told, env, note.blocks, width, context, 0, cut) }
+    }
+    out.said = told.take()
+    told.said = move said
+    p.told = move told
+    let sizes = p.notes.remove(id) ?? NoteSizes { key, list: [] }
+    if sizes.list.len() >= MAX_NOTE_SIZES { sizes.list = [] }
+    sizes.list.push(out)
+    p.notes.insert(id.clone(), sizes)
+}
+
+fn Pages.note_size(p: Pages, id: str, width: f64, cut: NoteCut) -> Option<view NoteSize> from { p } {
+    let .Some(sizes) = p.notes.get_view(id) else { return .None }
+    for i in 0..sizes.list.len() { if sizes.list[i].width == width && sizes.list[i].cut == cut { return .Some(sizes.list[i]) } }
+    .None
+}
+
+fn Pages.note_width(p: Pages, at: Cursor) -> f64 { p.column_width(at) }
+
+/// The room for text and notes on a page of its own, without the room that notes leave for text.
+fn Pages.most_for_notes(p: Pages, s: Sheet) -> f64 { rest_for_notes(s.bottom - s.top) }
+
+fn rest_for_notes(room: f64) -> f64 { room - std.f64.min(TEXT_ROOM, room / 4.0) }
+
+/// How much room notes take below the text that refers to them, while it isn't clear yet how much of the text is on the page.
+@derive(Copy)
+struct NotesTaken {
+    height: f64 = 0.0
+    /// Whether the last one goes on on the next page.
+    is_open: bool = false
+}
+
+/// Adds the notes that some text refers to, which would end at `y`. False when the text has to go on another page with them.
+///
+/// The last note can go on on the next page, but begins on this one.
+fn Pages.take_notes(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, ids: Vec<str>, y: f64, mut taken: NotesTaken,
+) -> bool needs { drawing_fonts.FontFiles } {
+    let room = at.bottom - at.notes - y + 0.05
+    if ids.is_empty() || p.looks[at.section].foot.is_after_text() { return taken.height <= room }
+    let width = p.note_width(at)
+    let height = taken.height
+    for i in 0..ids.len() {
+        p.ensure_note(mut fonts, s, ids[i], width, WHOLE_NOTE)
+        let is_empty = if p.note_size(ids[i], width, WHOLE_NOTE) is .Some(n) { n.size.strips.is_empty() } else { true }
+        if is_empty { continue }
+        // Notes that wait for room come first.
+        if taken.is_open || !p.fresh[p.on()].left.is_empty() { return false }
+        if height == 0.0 && at.notes == 0.0 { height += p.edge_height(mut fonts, s, edge_place(true, .Start), width) }
+        let notice = p.edge_height(mut fonts, s, edge_place(true, .Notice), width)
+        let most = p.most_for_notes(p.fresh[p.on()])
+        let .Some(n) = p.note_size(ids[i], width, WHOLE_NOTE) else { continue }
+        let all = n.size.end_of(n.size.strips.len())
+        if height + all <= room {
+            height += all
+            continue
+        }
+        if i + 1 < ids.len() { return false }
+        let .Some(note) = s.content.footnotes.get(ids[i]) else { continue }
+        height += n.size.height_between(Spot.at(0), n.size.least_end(note.blocks, Spot.at(0), most)) + notice
+        if height > room { return false }
+        taken.is_open = true
+    }
+    taken.height = height
+    height <= room
+}
+
+/// Puts notes at the bottom of the column, below text that ends at `y`. What has no room goes on in the next column.
+fn Pages.place_notes(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, ids: Vec<str>, y: f64) needs { drawing_fonts.FontFiles } {
+    let on = p.on()
+    for id in ids { p.fresh[on].marked.push(id.clone()) }
+    if p.looks[at.section].foot.is_after_text() { return }
+    let width = p.note_width(at)
+    let has_left = !p.fresh[on].left.is_empty()
+    for id in ids {
+        p.ensure_note(mut fonts, s, id, width, WHOLE_NOTE)
+        let .Some(n) = p.note_size(id, width, WHOLE_NOTE) else { continue }
+        if n.size.strips.is_empty() { continue }
+        let key = if p.notes.get_view(id) is .Some(sizes) { sizes.key } else { 0 }
+        let part = NotePart { id: id.clone(), width, cut: WHOLE_NOTE, from: Spot.at(0), key, mark: p.marks.of(true, id) }
+        p.fresh[on].left.push(part)
+    }
+    if has_left || p.fresh[on].left.is_empty() { return }
+    p.fill_notes(mut fonts, s, mut at, at.bottom - at.notes - y, .Start)
+}
+
+/// Puts what is left of the notes from the page or column before at the bottom of this column, and leaves some room for text.
+fn Pages.carry_notes(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor) needs { drawing_fonts.FontFiles } {
+    if p.fresh[p.on()].left.is_empty() { return }
+    let room = at.bottom - at.top
+    p.fill_notes(mut fonts, s, mut at, if p.is_text_done { room } else { rest_for_notes(room) }, .Rest)
+}
+
+/// Lays out what is left of a note for another width.
+fn Pages.fit_part(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut part: NotePart, width: f64) needs { drawing_fonts.FontFiles } {
+    p.ensure_note(mut fonts, s, part.id, part.width, part.cut)
+    if part.width == width { return }
+    let .Some(note) = s.content.footnotes.get(part.id) else { return }
+    let .Some(n) = p.note_size(part.id, part.width, part.cut) else { return }
+    let env = p.env(s, 0).in_tree(s, p.foot_tree)
+    let context = Context { note: p.marks.of(true, part.id) }
+    // A table that was begun stays as wide as it is.
+    let cut = fonts.with_reader() { mut r => cut_at_spot(mut r, env, note.blocks, context, n, part.from) }
+    if cut is .Some(c) {
+        part.cut = c
+        part.width = width
+        part.from = Spot.at(0)
+        p.ensure_note(mut fonts, s, part.id, width, c)
+    }
+}
+
+/// Where in the text of a note a place is. None inside of a table.
+fn cut_at_spot(mut fonts: drawing_text.FontReader, env: Env, blocks: Vec<doc_files.Block>, context: Context, n: NoteSize, from: Spot) -> Option<NoteCut> {
+    if !from.inner.is_empty() || from.strip >= n.size.strips.len() { return .None }
+    if from.strip == 0 { return .Some(n.cut) }
+    let strip = n.size.strips[from.strip]
+    let block = strip.block.to_u64()
+    if strip.block != n.size.strips[from.strip - 1].block { return .Some(NoteCut { block, at: 0 }) }
+    let .Some(para) = para_at(blocks, block) else { return .None }
+    let is_cut = block == n.cut.block && n.cut.at > 0
+    let line = strip.line.to_u64() - if is_cut { 1 } else { 0 }
+    let size = measure_para_from(mut fonts, env, para, n.width, context, if is_cut { n.cut.at } else { 0 })
+    if line < size.lines.len() { .Some(NoteCut { block, at: size.lines[line].start }) } else { .None }
+}
+
+/// Puts as much as possible of the notes that are left in this much room at the bottom of the column.
+fn Pages.fill_notes(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, room: f64, kind: EdgeKind,
+) needs { drawing_fonts.FontFiles } {
+    let on = p.on()
+    let width = p.note_width(at)
+    let most = p.most_for_notes(p.fresh[on])
+    let parts = std.mem.take(mut p.fresh[on].left)
+    let is_first = at.notes == 0.0
+    let used = if is_first { p.edge_height(mut fonts, s, edge_place(true, kind), width) } else { 0.0 }
+    let sum = used
+    for part in mut parts {
+        p.fit_part(mut fonts, s, mut part, width)
+        if p.note_size(part.id, part.width, part.cut) is .Some(n) { sum += n.size.height_between(part.from, Spot.at(n.size.strips.len())) }
+    }
+    let end = room + 0.05
+    let is_all = sum <= end
+    let notice = if is_all { 0.0 } else { p.edge_height(mut fonts, s, edge_place(true, .Notice), width) }
+    end -= notice
+    let area = p.fresh[on].areas.len() - if is_first { 0 } else { 1 }
+    let made: Vec<PlacedNote> = []
+    let left: Vec<NotePart> = []
+    for part in move parts {
+        if !left.is_empty() {
+            left.push(part)
+            continue
+        }
+        let .Some(n) = p.note_size(part.id, part.width, part.cut) else { continue }
+        let .Some(note) = s.content.footnotes.get(part.id) else { continue }
+        let last = Spot.at(n.size.strips.len())
+        let rest = n.size.height_between(part.from, last)
+        if is_all || used + rest <= end {
+            used += rest
+            made.push(PlacedNote { area, part, end: last })
+            continue
+        }
+        let to = n.size.good_end(note.blocks, part.from, end - used, most)
+        // Every page has at least some of it, so that this ends.
+        if to.is_none() && kind == .Rest && at.is_fresh && made.is_empty() { to = .Some(n.size.split(part.from, end - used, true) ?? last) }
+        if to is .Some(spot) {
+            used += std.f64.min(n.size.height_between(part.from, spot), std.f64.max(end - used, n.size.lines_between(part.from, spot)))
+            let next = NotePart { id: part.id.clone(), width: part.width, cut: part.cut, from: spot.clone(), key: part.key, mark: part.mark.clone() }
+            made.push(PlacedNote { area, part, end: spot.clone() })
+            if spot != last { left.push(next) }
+        } else { left.push(part) }
+    }
+    let is_open = !left.is_empty()
+    p.fresh[on].left = move left
+    if made.is_empty() { return }
+    if is_open { used += notice }
+    if is_first {
+        p.fresh[on].areas.push(NoteArea { x: p.column_x(at), width, bottom: at.bottom, height: used, text: 0.0, is_rest: kind == .Rest, is_open, is_below: p.looks[at.section].foot.place == .BelowText })
+    } else {
+        p.fresh[on].areas[area].height += used
+        p.fresh[on].areas[area].is_open = is_open
+    }
+    at.notes = p.fresh[on].areas[area].height
+    for n in move made { p.fresh[on].notes.push(n) }
+}
+
+/// Whether a note may go on on the next page from this strip on, by the rules for its paragraph.
+fn BlocksSize.is_good_end(s: BlocksSize, blocks: Vec<doc_files.Block>, strip: u64) -> bool {
+    let count = s.strips.len()
+    if strip == 0 || strip >= count || s.strips[strip].block != s.strips[strip - 1].block { return true }
+    let .Some(p) = para_at(blocks, s.strips[strip].block.to_u64()) else { return true }
+    if p.props.keep_lines == .Some(true) { return false }
+    if p.props.widow_control == .Some(false) { return true }
+    s.strips[strip].line >= 2 && strip + 1 < count && s.strips[strip + 1].block == s.strips[strip].block
+}
+
+/// The least that can be on a page from a place on. Rules that need more than `most` don't count.
+fn BlocksSize.least_end(s: BlocksSize, blocks: Vec<doc_files.Block>, from: Spot, most: f64) -> Spot {
+    let count = s.strips.len()
+    if from.strip >= count { return Spot.at(count) }
+    if s.table_of(from.strip) is .Some(t) {
+        let row = s.strips[from.strip].line.to_u64()
+        if from.inner.is_empty() && !t.rows[row].can_split && t.rows[row].height <= most { return Spot.at(from.strip + 1) }
+        return s.split(from, 0.0, true) ?? Spot.at(count)
+    }
+    for i in from.strip + 1..=count {
+        if s.height_of(from.strip, i) > most { break }
+        if s.is_good_end(blocks, i) { return Spot.at(i) }
+    }
+    Spot.at(from.strip + 1)
+}
+
+/// How far a note gets in this room. None when nothing of it fits, or when it should rather begin on the next page.
+fn BlocksSize.good_end(s: BlocksSize, blocks: Vec<doc_files.Block>, from: Spot, room: f64, most: f64) -> Option<Spot> {
+    let end = s.split(from, room, false)?
+    if !end.inner.is_empty() || end.strip >= s.strips.len() { return .Some(end) }
+    let at = end.strip
+    while at > from.strip {
+        if s.is_good_end(blocks, at) { return .Some(Spot.at(at)) }
+        at -= 1
+    }
+    let least = s.least_end(blocks, from, most)
+    if s.is_good_end(blocks, least.strip) && s.height_between(from, least) <= most { .None } else { .Some(end) }
+}
+
+/// Numbers the footnotes that begin again on every page, as soon as it is known which page they are on. Blocks with other marks
+/// than before are laid out again after that. A mark can move a line and with it the next mark, so this has an end.
+fn Pages.number_by_page(mut p: Pages, s: Source) {
+    let is_used = false
+    for look in p.looks { if look.foot.restart == .Page { is_used = true } }
+    if !is_used || p.passes >= MAX_PASSES { return }
+    p.passes += 1
+    let marks: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for sheet in p.sheets {
+        let look = p.look_of_section(sheet.section)
+        let next = look.foot.start
+        for id in sheet.marked {
+            if p.marks.of(true, id) == .Some("") { continue }
+            marks.insert(id.clone(), doc_files.format_number(next, look.foot.format))
+            next += 1
+        }
+    }
+    let wanted = marks_of(p.uses, p.section_ends, p.looks, Marks { foot: marks, end: std.BTreeMap.new() })
+    if !p.change_marks(s, wanted) { return }
+    p.update_endnotes(s)
+    p.is_complete = p.dirty.is_empty()
+}

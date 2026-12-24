@@ -1,0 +1,119 @@
+// Text in a form, as watermarks have it, and what else the older kind of drawing says that `doc_files` doesn't read.
+
+namespace doc_layout
+
+/// More lines aren't drawn.
+const MAX_ART_LINES: u64 = 100
+/// The size that the text is laid out in before it is stretched.
+const ART_SIZE: f64 = 100.0
+
+/// Text that fills the area of a shape.
+struct WordArt {
+    text: str
+    family: str
+    emphasis: drawing_fonts.Emphasis
+    /// The part of the color that can be seen.
+    opacity: f64
+}
+
+/// The value of a property in a `style` attribute. The first one counts.
+fn css_value(style: str, name: str) -> Option<str> {
+    for part in style.split(";") {
+        let at = part.find(":") catch { std.NotFound { .. } => continue }
+        if part[0..at].trim() == name { return .Some("${part[at + 1..part.len()].trim()}") }
+    }
+    .None
+}
+
+/// A share that is written as `.5` or, in parts of 65536, as `32768f`.
+fn share_of(raw: str) -> Option<f64> {
+    if raw.ends_with("f") { return .Some(office_files.number_of(raw[0..raw.len() - 1])? / 65536.0) }
+    office_files.number_of(raw)
+}
+
+/// The shape in a `w:pict` or a `w:object`, as `doc_files` finds it.
+fn old_shape(x: office_files.Xml, node: office_files.NodeId) -> Option<office_files.NodeId> {
+    if !x.is(node, "pict") && !x.is(node, "object") { return .None }
+    let next: Option<office_files.NodeId> = .Some(node)
+    while next is .Some(at) {
+        match x.tag(at) {
+            "v:shape" | "v:rect" | "v:roundrect" | "v:oval" | "v:line" => return .Some(at)
+            _ => next = x.next_inside(node, at)
+        }
+    }
+    .None
+}
+
+/// How far the older kind of drawing is turned, in degrees. 0 for the other kind.
+fn vml_turn(x: office_files.Xml, node: office_files.NodeId) -> f64 {
+    let .Some(shape) = old_shape(x, node) else { return 0.0 }
+    let raw = css_value(x.attr(shape, "style") ?? "", "rotation") ?? return 0.0
+    let turn = if raw.ends_with("fd") { (office_files.number_of(raw[0..raw.len() - 2]) ?? 0.0) / 65536.0 } else { office_files.number_of(raw) ?? 0.0 }
+    if turn > -1.0e6 && turn < 1.0e6 { std.f64.rem_euclid(turn, 360.0) } else { 0.0 }
+}
+
+/// How much of a picture can be seen. Watermarks are washed out.
+fn opacity_of(x: office_files.Xml, node: office_files.NodeId) -> f64 {
+    if old_shape(x, node) is .Some(shape) {
+        let .Some(data) = x.child(shape, "v:imagedata") else { return 1.0 }
+        let gain = share_of(x.attr(data, "gain") ?? "") ?? 1.0
+        let level = share_of(x.attr(data, "blacklevel") ?? "") ?? 0.0
+        return if gain < 1.0 && level > 0.0 { std.f64.clamp(gain, 0.05, 1.0) } else { 1.0 }
+    }
+    // Which of several pictures it belongs to isn't known here.
+    let blips = x.find_all(node, "a:blip")
+    if blips.len() != 1 { return 1.0 }
+    if x.child(blips[0], "a:alphaModFix") is .Some(fix) { return std.f64.clamp((x.number(fix, "amt") ?? 100000.0) / 100000.0, 0.0, 1.0) }
+    let .Some(light) = x.child(blips[0], "a:lum") else { return 1.0 }
+    let bright = (x.number(light, "bright") ?? 0.0) / 100000.0
+    let contrast = (x.number(light, "contrast") ?? 0.0) / 100000.0
+    if bright > 0.0 && contrast < 0.0 { std.f64.clamp(1.0 - bright, 0.05, 1.0) } else { 1.0 }
+}
+
+/// Reads the text of a shape. None for a shape without such text.
+fn WordArt.read(x: office_files.Xml, node: office_files.NodeId) -> Option<WordArt> {
+    let shape = old_shape(x, node)?
+    let path = x.child(shape, "v:textpath")?
+    let text = x.attr(path, "string")?
+    if text.trim().is_empty() { return .None }
+    let style = x.attr(path, "style") ?? ""
+    let family = "Arial"
+    if css_value(style, "font-family") is .Some(raw) {
+        // It has quotes around it, and others can come after it.
+        let first = raw.replace("\"", "").replace("&quot;", "").replace("'", "")
+        let end = first.find(",") catch { std.NotFound { .. } => first.len() }
+        let name = first[0..end].trim()
+        if name != "" { family = "$name" }
+    }
+    let bold = match css_value(style, "font-weight") ?? "" { "bold" | "bolder" | "600" | "700" | "800" | "900" => true, _ => false }
+    let italic = match css_value(style, "font-style") ?? "" { "italic" | "oblique" => true, _ => false }
+    let opacity: f64 = if x.child(shape, "v:fill") is .Some(fill) { share_of(x.attr(fill, "opacity") ?? "") ?? 1.0 } else { 1.0 }
+    .Some(WordArt { text, family, emphasis: drawing_fonts.Emphasis { bold, italic }, opacity: std.f64.clamp(opacity, 0.0, 1.0) })
+}
+
+/// Draws the text as large as the area is.
+fn Painter.word_art(mut c: Painter, mut fonts: drawing_text.FontReader, art: WordArt, shape: doc_files.Shape, area: drawing.Rect) {
+    if !(area.w > 0.0 && area.h > 0.0) { return }
+    let color = shape.fill ?? (if shape.line is .Some(line) { line.color } else { drawing.Color.rgb(192, 192, 192) })
+    let style = drawing_text.TextStyle { family: art.family.clone(), size: ART_SIZE, emphasis: art.emphasis, color: color.with_alpha(art.opacity) }
+    let lines = art.text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines.len() > MAX_ART_LINES { lines.truncate(MAX_ART_LINES) }
+    let height = area.h / lines.len().to_f64()
+    let widest: f64 = 0.0
+    let layouts: Vec<drawing_text.ParagraphLayout> = []
+    for line in lines {
+        let layout = fonts.layout([drawing_text.TextRun { text: line.clone(), style: style.clone() }], drawing_text.ParagraphOptions {})
+        widest = std.f64.max(widest, layout.width)
+        layouts.push(layout)
+    }
+    if !(widest > 0.0) { return }
+    for i in 0..layouts.len() {
+        if !(layouts[i].height > 0.0) { continue }
+        let across = area.w / widest
+        let scale = drawing.Transform.scale(across, height / layouts[i].height)
+        let left = area.x + (area.w - layouts[i].width * across) / 2.0
+        let outer = std.mem.take(mut c.ops)
+        layouts[i].draw(drawing.Point.at(0.0, 0.0), mut c.ops)
+        c.end_group(move outer, scale.then(drawing.Transform.translate(left, area.y + height * i.to_f64())), .None)
+    }
+}

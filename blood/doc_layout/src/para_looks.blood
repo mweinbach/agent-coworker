@@ -1,0 +1,107 @@
+// What a paragraph says about its place and its lines that `doc_files` doesn't read.
+
+namespace doc_layout
+
+/// As for styles that are based on each other in `doc_files`.
+const MAX_BASED: u64 = 24
+/// More lines of tabs than anybody needs.
+const MAX_BARS: u64 = 64
+
+/// Properties that can be missing, so that those of a style go under them.
+@derive(Eq)
+struct ParaLook {
+    frame: Option<FrameLook> = .None
+    /// Whether its lines have no numbers in the margin.
+    is_unnumbered: Option<bool> = .None
+    /// Whether its lines are on the grid of the section.
+    is_on_grid: Option<bool> = .None
+    /// Where lines go down beside the text.
+    bars: Vec<f64> = []
+}
+
+fn fill<T: std.Copy>(mut own: Option<T>, move under: Option<T>) { if own.is_none() { own = under } }
+
+fn ParaLook.fill_from(mut p: ParaLook, under: ParaLook) {
+    if p.frame.is_none() { p.frame = under.frame.clone() }
+    fill(mut p.is_unnumbered, under.is_unnumbered)
+    fill(mut p.is_on_grid, under.is_on_grid)
+    for b in under.bars { if p.bars.len() < MAX_BARS && !p.bars.contains(b) { p.bars.push(b) } }
+}
+
+/// Reads a `w:pPr`.
+fn ParaLook.read(x: office_files.Xml, node: office_files.NodeId) -> ParaLook {
+    let out = ParaLook {}
+    let next = x.first_element(node)
+    while next is .Some(at) {
+        next = x.next_element(at)
+        match x.tag(at) {
+            "framePr" => out.frame = .Some(FrameLook.read(x, at))
+            "suppressLineNumbers" => out.is_unnumbered = .Some(doc_files.is_on(x.attr(at, "val")))
+            "snapToGrid" => out.is_on_grid = .Some(doc_files.is_on(x.attr(at, "val")))
+            "tabs" => for tab in x.all(at, "tab") {
+                if !x.attr_is(tab, "val", "bar") || out.bars.len() == MAX_BARS { continue }
+                if doc_files.twips(x.attr(tab, "pos") ?? "") is .Some(place) { out.bars.push(place) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What the styles say about this, for those that say something.
+struct StyleLooks {
+    styles: std.BTreeMap<str, ParaLook>
+    usual: ParaLook
+    normal: Option<str>
+    /// Whether text in tables is on the grid of the section too.
+    has_grid_in_tables: bool
+    /// Whether a style puts its paragraphs in frames.
+    has_frames: bool
+    /// The height of the lowest page without its margins, which text that is turned has to fit on.
+    least_room: f64
+}
+
+fn StyleLooks.new() -> StyleLooks { StyleLooks { styles: std.BTreeMap.new(), usual: ParaLook {}, normal: .None, has_grid_in_tables: false, has_frames: false, least_room: 0.0 } }
+
+fn StyleLooks.read(d: doc_files.Docx) -> StyleLooks {
+    let out = StyleLooks.new()
+    if d.related("settings") is .Some(tree) {
+        let x: view office_files.Xml = d.package.trees[tree]
+        if x.child(x.root(), "compat") is .Some(compat) { out.has_grid_in_tables = is_on(x, compat, "adjustLineHeightInTable") }
+    }
+    let .Some(tree) = d.related("styles") else { return out }
+    let x: view office_files.Xml = d.package.trees[tree]
+    if x.path(x.root(), ["docDefaults", "pPrDefault", "pPr"]) is .Some(node) { out.usual = ParaLook.read(x, node) }
+    let own: std.BTreeMap<str, ParaLook> = std.BTreeMap.new()
+    let under: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let ids: Vec<str> = []
+    for style in x.all(x.root(), "style") {
+        if !x.attr_is(style, "type", "paragraph") { continue }
+        let .Some(id) = x.attr(style, "styleId") else { continue }
+        if own.contains(id) { continue }
+        if out.normal.is_none() && has_on(x, style, "default") { out.normal = .Some(id.clone()) }
+        if x.val(style, "basedOn") is .Some(base) { under.insert(id.clone(), base) }
+        own.insert(id.clone(), if x.child(style, "pPr") is .Some(node) { ParaLook.read(x, node) } else { ParaLook {} })
+        ids.push(id)
+    }
+    for id in ids {
+        let look = ParaLook {}
+        let at = id.clone()
+        for _ in 0..MAX_BASED {
+            if own.get_view(at) is .Some(found) { look.fill_from(found) }
+            at = under.get_cloned(at) ?? break
+        }
+        if look.frame.is_some() { out.has_frames = true }
+        if look != (ParaLook {}) { out.styles.insert(id.clone(), look) }
+    }
+    out
+}
+
+/// All that a paragraph and its style say.
+fn Env.look_of(env: Env, p: doc_files.Para) -> ParaLook {
+    let out = if env.x.child(p.node, "pPr") is .Some(node) { ParaLook.read(env.x, node) } else { ParaLook {} }
+    let style = if p.props.style.is_some() { p.props.style.clone() } else { env.styles.normal.clone() }
+    if style is .Some(id) { if env.styles.styles.get_view(id) is .Some(under) { out.fill_from(under) } }
+    out.fill_from(env.styles.usual)
+    out
+}

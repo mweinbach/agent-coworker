@@ -23,27 +23,40 @@ fn mixed_document(middle: str) -> Vec<u8> needs { std.sys.Fs } fails { std.NotFo
         let from = text.find("<w:body>")? + 8
         if start == "" { start = "${text[0..from]}" }
         body.push(text[from..text.find("</w:body>")?])
-        body.push(middle)
+        if i % 3 == 0 { body.push(middle) }
     }
     let list = all.get("parts")?
     let parts: Vec<(str, str)> = []
-    for i in 0..list.len() { parts.push(("${list.at(i)?.at(0)?.as_str() ?? ""}", "${list.at(i)?.at(1)?.as_str() ?? ""}")) }
+    for i in 0..list.len() {
+        let text = "${list.at(i)?.at(1)?.as_str() ?? ""}"
+        parts.push(("${list.at(i)?.at(0)?.as_str() ?? ""}", text.replace("</w:footnotes>", "${long_notes()}</w:footnotes>")))
+    }
     parts.push(("word/document.xml", "$start$body</w:body></w:document>"))
     office_files.build_package(parts)?
+}
+
+/// Notes for more than a page, with a table in one of them.
+fn long_notes() -> str {
+    let text = para(times(300, "a note that goes on "))
+    let table = table_of(times(4, row_of("${cell_of(text)}${cell_of(para("beside it"))}")))
+    let separator = "<w:footnote w:type=\"continuationSeparator\" w:id=\"89\">${"<w:p><w:r><w:continuationSeparator/></w:r></w:p>"}</w:footnote>"
+    "$separator<w:footnote w:id=\"90\">${times(4, text)}</w:footnote><w:footnote w:id=\"91\">$text$table$text</w:footnote>"
 }
 
 /// Text with columns, notes, long tables, rows higher than a page, and pictures at the side.
 fn long_middle() -> str {
     let long = times(150, "words of a paragraph that goes on ")
     let note = "<w:r><w:footnoteReference w:id=\"2\"/></w:r>"
+    let (first, second) = (note_mark("90"), note_mark("91"))
     let end = "<w:r><w:endnoteReference w:id=\"2\"/></w:r>"
     let rows = "<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of(para("Head"))}${cell_of(para("B"))}</w:tr>"
-    for i in 0..30 { rows.push(row_of("${cell_of(para("row $i"))}${cell_of("<w:p>${run("$i words in a cell")}${if i == 12 { note } else { "" }}</w:p>")}")) }
+    for i in 0..30 { rows.push(row_of("${cell_of(para("row $i"))}${cell_of("<w:p>${run("$i words in a cell")}${if i == 12 { note } else if i == 20 { second } else { "" }}</w:p>")}")) }
     rows.push(row_of("${cell_of(para(long))}${cell_of("${para(long)}${para(long)}")}"))
     let columns = "<w:p><w:pPr><w:sectPr><w:type w:val=\"continuous\"/><w:cols w:num=\"2\" w:space=\"400\" w:sep=\"1\"/></w:sectPr></w:pPr></w:p>"
     let one = "<w:p><w:pPr><w:sectPr><w:type w:val=\"nextPage\"/><w:pgNumType w:start=\"3\"/></w:sectPr></w:pPr></w:p>"
     let kept = times(5, para_with("<w:keepNext/>", "kept with what follows"))
-    "<w:p>${run(long)}$note${run(long)}$end</w:p>$kept${para(long)}$one${times(20, para("in columns, some words that take two lines"))}$columns${table_of(rows)}${para(long)}$columns"
+    let in_columns = times(20, para("in columns, some words that take two lines"))
+    "<w:p>${run(long)}$note${run(long)}$end</w:p>$kept<w:p>${run(long)}$first</w:p>$one$in_columns<w:p>${run("one")}$second$first</w:p>$in_columns$columns${table_of(rows)}${para(long)}$columns"
 }
 
 /// All elements in a tree.
@@ -76,7 +89,7 @@ fn change(mut x: office_files.Xml, top: office_files.NodeId, mut random: Random)
         return "another block $place"
     }
     if kind <= 4 {
-        let props = ["<w:keepNext/>", "<w:pageBreakBefore/>", "<w:keepLines/>", "<w:widowControl w:val=\"0\"/>", "", "<w:sectPr><w:cols w:num=\"2\"/></w:sectPr>", "<w:sectPr><w:type w:val=\"oddPage\"/></w:sectPr>"][random.next(7)]
+        let props = ["<w:keepNext/>", "<w:pageBreakBefore/>", "<w:keepLines/>", "<w:widowControl w:val=\"0\"/>", "", "<w:sectPr><w:cols w:num=\"2\"/></w:sectPr>", "<w:sectPr><w:type w:val=\"oddPage\"/></w:sectPr>", "<w:framePr $AT_SIDE/>"][random.next(8)]
         let new = x.fragment(para_with(props, times(1 + random.next(200), "new words ")))?
         x.insert_after(block, new)
         return "new paragraph $props after $place"
@@ -223,7 +236,16 @@ test "pages after random edits are as new ones: long" {
     provide { std.sys.Host } {
         provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
             let file = mixed_document(long_middle())?
-            for seed in 5..=6 { assert random_edits(file, seed, 8)? == "" }
+            assert random_edits(file, 5, 12)? == ""
+        }
+    }
+}
+
+test "pages after random edits are as new ones: long, more" {
+    provide { std.sys.Host } {
+        provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+            let file = mixed_document(long_middle())?
+            assert random_edits(file, 6, 12)? == ""
         }
     }
 }
@@ -256,7 +278,8 @@ fn change_rows(mut x: office_files.Xml, table: office_files.NodeId, mut random: 
         let inner = ["<w:vMerge w:val=\"restart\"/>", "<w:vMerge/>", "", "<w:gridSpan w:val=\"2\"/>"][random.next(4)]
         let size = random.next(5) * 12
         let side = ["top", "bottom", "left"][random.next(3)]
-        let looks = "<w:tcPr>$inner<w:tcBorders><w:$side w:val=\"single\" w:sz=\"$size\"/></w:tcBorders>${if random.next(3) == 0 { "<w:shd w:val=\"clear\" w:fill=\"AABBCC\"/>" } else { "" }}</w:tcPr>"
+        let turn = ["", "", way("btLr"), way("tbRl")][random.next(4)]
+        let looks = "<w:tcPr>$inner$turn<w:tcBorders><w:$side w:val=\"single\" w:sz=\"$size\"/></w:tcBorders>${if random.next(3) == 0 { "<w:shd w:val=\"clear\" w:fill=\"AABBCC\"/>" } else { "" }}</w:tcPr>"
         if x.child(cell, "tcPr") is .Some(old) { x.detach(old) }
         let new = x.fragment(looks)?
         let first = x.elements(cell)
@@ -306,5 +329,25 @@ test "rows that didn't change are kept, whatever happens next to them" {
                 }
             }
         }
+    }
+}
+
+test "no line of notes stays when an edit comes while the endnotes are laid out" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let notes = times(30, para(times(60, "note ")))
+        let body = "${para("start")}<w:p>${run("text")}<w:r><w:endnoteReference w:id=\"1\"/></w:r></w:p><w:sectPr/>"
+        let d = doc_files.Docx.open(document_with(body, [("endnotes", "<w:endnote w:id=\"1\">$notes</w:endnote>")])?)?
+        let r = doc_files.Reading.new()
+        r.update(mut d)
+        let made = fonts()
+        let options = Options { places: true }
+        let pages = Pages.new()
+        pages.update(mut made, mut d, r.content, options)
+        while pages.is_in_ends.is_none() { if pages.go_on(mut made, d, r.content, 1) { break } }
+        assert !pages.is_complete() && pages.is_in_ends.is_some()
+        options.show_changes = true
+        pages.update(mut made, mut d, r.content, options)
+        pages.finish(mut made, d, r.content)
+        assert other_than_new(mut pages, mut made, mut d, r.content, options) == ""
     }
 }

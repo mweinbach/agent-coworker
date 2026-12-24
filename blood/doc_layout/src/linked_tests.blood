@@ -1,0 +1,88 @@
+/// Text boxes that go on in others.
+namespace doc_layout
+
+/// A text box of this height, with `inner` between its look and its other settings.
+fn linked_box(height: i64, inner: str) -> str {
+    floating(200, height, 0, 0, "wrapTopAndBottom").replace("</wps:spPr></wps:wsp>", "</wps:spPr>$inner<wps:bodyPr lIns=\"0\" tIns=\"0\" rIns=\"0\" bIns=\"0\"/></wps:wsp>")
+}
+
+fn first_box(height: i64, text: str) -> str { linked_box(height, "<wps:txbx id=\"7\"><w:txbxContent>$text</w:txbxContent></wps:txbx>") }
+
+fn next_box(height: i64, seq: u64) -> str { linked_box(height, "<wps:linkedTxbx id=\"7\" seq=\"$seq\"/>") }
+
+/// The numbers of the words with this name on a page.
+fn words_on(page: PlacedPage, name: str) -> Vec<u64> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u64> = []
+    for word in text_on(page.page.ops).split(" ") {
+        if word.starts_with(name) && word.ends_with(".") { out.push(std.num.parse_u64(word[name.len()..word.len() - 1])?) }
+    }
+    out
+}
+
+test "text goes on in the next text box" {
+    let body = "<w:p>${first_box(100, para(count_words("a", 0, 200)))}</w:p>$NEW_PAGE<w:p>${next_box(60, 1)}</w:p>$NEW_PAGE<w:p>${next_box(400, 2)}</w:p>"
+    let placed = lay_body("$body<w:sectPr>$PAGE</w:sectPr>")?
+    assert placed.total == 3
+    let next: u64 = 0
+    for (page, height) in [(0u64, 100.0f64), (1, 60.0), (2, 400.0)] {
+        let numbers = words_on(placed.pages[page], "a")?
+        assert !numbers.is_empty()
+        for n in numbers {
+            assert n == next
+            next += 1
+        }
+        for l in placed.pages[page].lines { if l.rect.w > 20.0 { assert l.rect.y + l.rect.h <= 72.0 + height + 0.5 } }
+    }
+    assert next == 200
+}
+
+test "the last linked box has all of the text that is left" {
+    let body = "<w:p>${first_box(40, para(count_words("a", 0, 100)))}</w:p>$NEW_PAGE<w:p>${next_box(40, 1)}</w:p>"
+    let placed = lay_body("$body<w:sectPr>$PAGE</w:sectPr>")?
+    assert words_on(placed.pages[0], "a")?.len() + words_on(placed.pages[1], "a")?.len() == 100
+}
+
+test "a table goes as a whole in the next linked box" {
+    let table = table_of(times(4, row_of(cell_of(para("cell")))))
+    let body = "<w:p>${first_box(40, "${para("before")}$table${para("after")}")}</w:p>$NEW_PAGE<w:p>${next_box(300, 1)}</w:p>"
+    let placed = lay_body("$body<w:sectPr>$PAGE</w:sectPr>")?
+    let (first, second) = (text_on(placed.pages[0].page.ops), text_on(placed.pages[1].page.ops))
+    assert first.contains("before") && !first.contains("cell") && !first.contains("after")
+    assert second.split("cell").len() == 5 && second.contains("after")
+}
+
+test "linked boxes without a first one or with the same number end" {
+    let words = para(count_words("a", 0, 60))
+    let alone = lay_body("<w:p>${next_box(40, 1)}</w:p>${para("end")}")?
+    assert text_on(alone.pages[0].page.ops).contains("end")
+    // Each word is there once, whatever the others say.
+    let twice = lay_body("<w:p>${first_box(40, words)}</w:p>$NEW_PAGE<w:p>${next_box(30, 3)}</w:p>$NEW_PAGE<w:p>${next_box(30, 3)}</w:p>")?
+    let count: u64 = 0
+    for page in twice.pages { count += words_on(page, "a")?.len() }
+    assert count == 60
+    // A box in the text of itself.
+    let inside = lay_body("<w:p>${first_box(40, "$words<w:p>${next_box(20, 1)}</w:p>")}</w:p>$NEW_PAGE<w:p>${next_box(30, 2)}</w:p>")?
+    assert inside.total >= 2
+}
+
+test "an edit in a text box changes the page of the next one" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = "<w:p>${first_box(40, para(count_words("a", 0, 60)))}</w:p>${times(4, "$NEW_PAGE${para("between")}")}<w:p>${next_box(300, 1)}</w:p>"
+        let d = doc_files.Docx.open(document_with("$body<w:sectPr>$PAGE</w:sectPr>", [])?)?
+        let r = doc_files.Reading.new()
+        r.update(mut d)
+        let made = fonts()
+        let options = Options { places: true }
+        let pages = Pages.new()
+        pages.update(mut made, mut d, r.content, options)
+        pages.finish(mut made, d, r.content)
+        assert other_than_new(mut pages, mut made, mut d, r.content, options) == ""
+        let main = d.main
+        let texts = d.package.trees[main].find_all(d.package.trees[main].root(), "t")
+        d.package.trees[main].set_text(texts[0], count_words("b", 0, 80))
+        r.update(mut d)
+        pages.update(mut made, mut d, r.content, options)
+        pages.finish(mut made, d, r.content)
+        assert other_than_new(mut pages, mut made, mut d, r.content, options) == ""
+    }
+}

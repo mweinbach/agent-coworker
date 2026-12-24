@@ -3,9 +3,16 @@
 namespace doc_layout
 
 /// A place in the body that refers to a note.
-struct NoteUse { block: u64, id: str, is_foot: bool }
+struct NoteUse {
+    block: u64
+    id: str
+    is_foot: bool
+    /// Whether the text after it is its mark.
+    has_own_mark: bool
+}
 
 /// The marks of notes by their ids.
+@derive(Eq)
 struct Marks { foot: std.BTreeMap<str, str>, end: std.BTreeMap<str, str> }
 
 fn Marks.new() -> Marks { Marks { foot: std.BTreeMap.new(), end: std.BTreeMap.new() } }
@@ -21,33 +28,59 @@ pub fn each_para(blocks: [doc_files.Block], visit: doc_files.Para -> ()) {
     }
 }
 
+/// Whether an attribute is there and isn't off.
+fn has_on(x: office_files.Xml, node: office_files.NodeId, name: str) -> bool {
+    match x.attr(node, name) ?? "0" { "0" | "false" | "off" => false, _ => true }
+}
+
 /// Adds what a block refers to.
-fn find_uses(block: doc_files.Block, at: u64, mut out: Vec<NoteUse>) {
-    if block.para() is .Some(p) { uses_in(p, at, mut out) } else if block.table() is .Some(t) {
-        for row in t.rows { for cell in row.cells { for inner in cell.blocks { find_uses(inner, at, mut out) } } }
+fn find_uses(x: office_files.Xml, block: doc_files.Block, at: u64, mut out: Vec<NoteUse>) {
+    if block.para() is .Some(p) { uses_in(x, p, at, mut out) } else if block.table() is .Some(t) {
+        for row in t.rows { for cell in row.cells { for inner in cell.blocks { find_uses(x, inner, at, mut out) } } }
     }
 }
 
-fn uses_in(p: doc_files.Para, at: u64, mut out: Vec<NoteUse>) {
+fn uses_in(x: office_files.Xml, p: doc_files.Para, at: u64, mut out: Vec<NoteUse>) {
     if p.details.is_empty() { return }
     for piece in p.pieces {
         let is_foot = piece.kind is .Footnote(_)
         if !is_foot && !(piece.kind is .Endnote(_)) { continue }
-        out.push(NoteUse { block: at, id: "${p.detail_of(piece) ?? ""}", is_foot })
+        out.push(NoteUse { block: at, id: "${p.detail_of(piece) ?? ""}", is_foot, has_own_mark: has_on(x, piece.node, "customMarkFollows") })
     }
 }
 
 /// Numbers the notes in reading order. The last of several places decides.
-fn marks_of(uses: Vec<NoteUse>) -> Marks {
+///
+/// `old` has the marks of notes that are numbered by page, which are known only after the layout.
+fn marks_of(uses: Vec<NoteUse>, ends: Vec<u64>, looks: Vec<SectionLook>, old: Marks) -> Marks {
     let out = Marks.new()
     let (foot, end): (i64, i64) = (0, 0)
-    for u in uses {
+    let section: u64 = 0
+    for i in 0..uses.len() {
+        let u = uses[i]
+        let is_new = i == 0
+        while section < ends.len() && u.block > ends[section] {
+            section += 1
+            is_new = true
+        }
+        let look = looks[std.num.min(section, looks.len() - 1)]
+        if is_new {
+            if i == 0 || look.foot.restart == .Section { foot = look.foot.start - 1 }
+            if i == 0 || look.end.restart == .Section { end = look.end.start - 1 }
+        }
+        if u.has_own_mark {
+            if u.is_foot { out.foot.insert(u.id.clone(), "") } else { out.end.insert(u.id.clone(), "") }
+            continue
+        }
         if u.is_foot {
             foot += 1
-            out.foot.insert(u.id.clone(), "$foot")
+            let mark = if look.foot.restart == .Page { old.of(true, u.id) ?? doc_files.format_number(look.foot.start, look.foot.format) } else {
+                doc_files.format_number(foot, look.foot.format)
+            }
+            out.foot.insert(u.id.clone(), mark)
         } else {
             end += 1
-            out.end.insert(u.id.clone(), doc_files.format_number(end, "lowerRoman"))
+            out.end.insert(u.id.clone(), doc_files.format_number(end, look.end.format))
         }
     }
     out

@@ -1,0 +1,169 @@
+// What is between the text and the notes: a line, or what the file has in its place.
+
+namespace doc_layout
+
+/// The room for the line above notes when the file says nothing about it.
+const NOTE_RULE: f64 = 8.0
+/// How wide Word draws the line above notes that begin on the page.
+const RULE_WIDTH: f64 = 144.0
+
+@derive(Copy, Eq)
+enum EdgeKind {
+    /// Above notes that begin on the page.
+    Start,
+    /// Above those that go on from the page before.
+    Rest,
+    /// Below those that go on on the next page.
+    Notice,
+}
+
+/// The element that stands for the line, and the type of the note that has it.
+fn EdgeKind.name(k: EdgeKind) -> str {
+    match k {
+        .Start => "separator"
+        .Rest => "continuationSeparator"
+        .Notice => "continuationNotice"
+    }
+}
+
+fn EdgeKind.place(k: EdgeKind) -> u64 {
+    match k {
+        .Start => 0
+        .Rest => 1
+        .Notice => 2
+    }
+}
+
+/// What a file has between text and notes.
+struct NoteEdge {
+    /// The part of the file that it is in.
+    tree: u64 = 0
+    blocks: Vec<doc_files.Block> = []
+    /// The names of the paragraphs with a line in them.
+    lines: Vec<str> = []
+    /// Whether the file has it.
+    is_there: bool = false
+    /// Its heights for widths.
+    heights: Vec<(f64, f64)> = []
+}
+
+fn NoteEdge.read(d: doc_files.Docx, part: str, kind: EdgeKind) -> NoteEdge {
+    let out = NoteEdge {}
+    let .Some(tree) = d.related(part) else { return out }
+    out.tree = tree
+    let x: view office_files.Xml = d.package.trees[tree]
+    for node in x.elements(x.root()) {
+        if !x.attr_is(node, "type", kind.name()) { continue }
+        out.blocks = d.blocks_in(tree, node)
+        out.is_there = true
+        for name in ["separator", "continuationSeparator"] {
+            for line in x.find_all(node, name) {
+                let at: Option<office_files.NodeId> = .Some(line)
+                while at is .Some(n) {
+                    if n == node { break }
+                    if x.is(n, "p") {
+                        out.lines.push(d.id_of(tree, n))
+                        break
+                    }
+                    at = x.parent(n)
+                }
+            }
+        }
+        break
+    }
+    // Word leaves an empty paragraph in place of a notice that nobody wrote.
+    if kind == .Notice && out.lines.is_empty() && !have_text(out.blocks) { out = NoteEdge { tree, is_there: out.is_there } }
+    out
+}
+
+fn have_text(blocks: [doc_files.Block]) -> bool {
+    for b in blocks {
+        if b.para() is .Some(p) { if !p.pieces.is_empty() { return true } } else { return true }
+    }
+    false
+}
+
+/// The parts of a document with notes.
+const NOTE_PARTS: [str; 2] = ["footnotes", "endnotes"]
+
+/// The lines above and below all kinds of notes.
+fn read_edges(d: doc_files.Docx) -> Vec<NoteEdge> {
+    let out: Vec<NoteEdge> = []
+    for part in NOTE_PARTS { for kind in [EdgeKind.Start, EdgeKind.Rest, EdgeKind.Notice] { out.push(NoteEdge.read(d, part, kind)) } }
+    out
+}
+
+/// Where one of them is in that list.
+fn edge_place(is_foot: bool, kind: EdgeKind) -> u64 { kind.place() + if is_foot { 0 } else { 3 } }
+
+/// The room that a line or a notice needs.
+fn Pages.edge_height(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, place: u64, width: f64) -> f64 needs { drawing_fonts.FontFiles } {
+    if !p.edges[place].is_there { return if place % 3 == EdgeKind.Notice.place() { 0.0 } else { NOTE_RULE } }
+    if p.edges[place].blocks.is_empty() { return 0.0 }
+    for h in p.edges[place].heights { if h.0 == width { return h.1 } }
+    let env = Env { settings: s.docx.formats.settings, marks: p.marks, x: s.docx.package.trees[p.edges[place].tree], tree: p.edges[place].tree, styles: p.styles, pitch: p.usual_pitch, is_marked_up: p.options.show_changes }
+    let told = Told {}
+    let size = fonts.with_reader() { mut r => measure_blocks(mut r, mut told, env, p.edges[place].blocks, width, Context {}, 0) }
+    p.edges[place].heights.push((width, size.height))
+    size.height
+}
+
+/// Reads them again. True when one of them has another height now.
+fn Pages.update_edges(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, changed: Option<Vec<str>>) -> bool needs { drawing_fonts.FontFiles } {
+    if changed is .Some(names) {
+        let is_other = p.edges.is_empty()
+        for part in NOTE_PARTS { if s.docx.related(part) is .Some(tree) { if names.contains(s.docx.part_of(tree)) { is_other = true } } }
+        if !is_other { return false }
+    }
+    let old = std.mem.replace(mut p.edges, read_edges(s.docx))
+    let out = false
+    for i in 0..old.len() {
+        if old[i].is_there != p.edges[i].is_there { out = true }
+        for h in old[i].heights { if p.edge_height(mut fonts, s, i, h.0) != h.1 { out = true } }
+    }
+    out
+}
+
+/// Draws one of them, and gives its height.
+fn Painter.note_edge(mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, edge: NoteEdge, kind: EdgeKind, x: f64, y: f64, width: f64) -> f64 {
+    let long = if kind == .Start { std.f64.min(width, RULE_WIDTH) } else { width }
+    if !edge.is_there {
+        if kind == .Notice { return 0.0 }
+        c.note_rule(x, y + NOTE_RULE / 2.0, long, drawing.BLACK)
+        return NOTE_RULE
+    }
+    let size = measure_blocks(mut fonts, mut c.told, env, edge.blocks, width, Context {}, 0)
+    // Nobody can write there, so it has no places for a caret.
+    let (lines, boxes) = (c.lines.len(), c.boxes.len())
+    c.blocks(mut fonts, env, edge.blocks, size, Spot.at(0), Spot.at(size.strips.len()), x, y, width, Context {})
+    c.lines.truncate(lines)
+    c.boxes.truncate(boxes)
+    for i in 0..size.strips.len() {
+        let strip = size.strips[i]
+        if strip.line != 0 { continue }
+        let .Some(p) = edge.blocks[strip.block.to_u64()].para() else { continue }
+        if !edge.lines.contains(p.id) { continue }
+        let r = make_ready(mut fonts, env, p, width, Context {})
+        let layout = Ready.layout(mut fonts, r, .Usual, r.whole())
+        if layout.lines.is_empty() { continue }
+        // The line goes on after the text, if there is any.
+        let line = layout.lines[0]
+        let indents = indents_of(p.props)
+        let room = std.f64.max(width - indents.left - indents.right, 0.0)
+        let own = std.f64.min(long, std.f64.max(room - line.width, 0.0))
+        let from = if line.width > 0.0 { line.x + line.width } else {
+            match r.options.align {
+                .Center => indents.left + (room - own) / 2.0
+                .Right => indents.left + room - own
+                _ => indents.left
+            }
+        }
+        let style = style_of(p.mark(), .None)
+        c.note_rule(x + from, y + strip.end - strip.height + line.baseline - line.top - style.size * 0.3, own, style.color)
+    }
+    size.height
+}
+
+fn Painter.note_rule(mut c: Painter, x: f64, y: f64, width: f64, color: drawing.Color) {
+    c.ops.push(drawing.Op.line(drawing.Point.at(x, y), drawing.Point.at(x + width, y), drawing.Stroke { color, width: 0.5 }))
+}

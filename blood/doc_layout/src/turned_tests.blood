@@ -1,0 +1,108 @@
+/// Text that goes down or up.
+namespace doc_layout
+
+const GRID: str = "<w:tblPr><w:tblW w:w=\"0\" w:type=\"auto\"/><w:tblBorders><w:top w:val=\"single\" w:sz=\"4\"/><w:left w:val=\"single\" w:sz=\"4\"/><w:bottom w:val=\"single\" w:sz=\"4\"/><w:right w:val=\"single\" w:sz=\"4\"/><w:insideH w:val=\"single\" w:sz=\"4\"/><w:insideV w:val=\"single\" w:sz=\"4\"/></w:tblBorders></w:tblPr>"
+
+/// A cell with a width in twips and other properties.
+fn cell_with(width: u64, props: str, inner: str) -> str { "<w:tc><w:tcPr><w:tcW w:w=\"$width\" w:type=\"dxa\"/>$props</w:tcPr>$inner</w:tc>" }
+
+fn way(direction: str) -> str { "<w:textDirection w:val=\"$direction\"/>" }
+
+/// The lines and cells of the first page of a document with this body.
+fn page_of(body: str) -> PlacedPage fails { doc_files.Error, office_files.Error } { lay_body("$body${para("end")}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone() }
+
+fn turned_lines(page: PlacedPage) -> Vec<TextLine> { [line.clone() for line in page.lines if line.turn != .Across] }
+
+fn is_within(inner: drawing.Rect, outer: drawing.Rect) -> bool {
+    inner.x >= outer.x - 0.5 && inner.y >= outer.y - 0.5 && inner.x + inner.w <= outer.x + outer.w + 0.5 && inner.y + inner.h <= outer.y + outer.h + 0.5
+}
+
+test "text in a cell goes up, and the row is as high as it is long" {
+    let page = page_of("<w:tbl>$GRID${row_of("${cell_with(600, way("btLr"), para("A long heading at the side"))}${cell_with(4000, "", para("across"))}")}</w:tbl>")?
+    let lines = turned_lines(page)
+    assert lines.len() == 1 && lines[0].turn == .Up
+    let cell = page.boxes[0].rect
+    assert is_within(lines[0].rect, cell)
+    assert lines[0].rect.h > 100.0 && cell.h > lines[0].rect.h && cell.h < lines[0].rect.h + 5.0
+    assert is_close(cell.w, 30.0) || (cell.w - 30.0).abs() < 1.0
+    // It begins at the bottom.
+    let carets = lines[0].carets
+    assert is_close(carets[0].down, lines[0].rect.h) && is_close(carets[carets.len() - 1].down, 0.0) && carets[0].x == lines[0].rect.x
+}
+
+test "lines that go down are from right to left" {
+    let text = "${para("first line")}${para("second")}"
+    let page = page_of("<w:tbl>$GRID${row_of("${cell_with(700, way("tbRl"), text)}${cell_with(4000, "", para("across"))}")}</w:tbl>")?
+    let lines = turned_lines(page)
+    assert lines.len() == 2 && lines[0].turn == .Down && lines[0].rect.x > lines[1].rect.x + 5.0
+    assert is_close(lines[0].rect.y, lines[1].rect.y) && is_close(lines[0].carets[0].down, 0.0)
+    assert lines[0].baseline > lines[0].rect.x && lines[0].baseline < lines[0].rect.x + lines[0].rect.w
+    for line in lines { assert is_within(line.rect, page.boxes[0].rect) }
+}
+
+test "a turned cell is as long as the row is high already" {
+    let page = page_of("<w:tbl>$GRID${row_of("${cell_with(600, way("btLr"), para("word and word and word"))}${cell_with(4000, "", times(12, para("line")))}")}</w:tbl>")?
+    assert turned_lines(page).len() == 1
+    let plain = page_of("<w:tbl>$GRID${row_of("${cell_with(600, "", para(""))}${cell_with(4000, "", times(12, para("line")))}")}</w:tbl>")?
+    assert is_close(page.boxes[0].rect.h, plain.boxes[0].rect.h)
+}
+
+test "a heading beside several rows goes up along them" {
+    let start = cell_with(600, "<w:vMerge w:val=\"restart\"/>${way("btLr")}<w:vAlign w:val=\"center\"/>", para("Group of rows"))
+    let next = cell_with(600, "<w:vMerge/>${way("btLr")}", para(""))
+    let line = cell_with(4000, "", para("line"))
+    let page = page_of("<w:tbl>$GRID${row_of("$start$line")}${times(9, row_of("$next$line"))}</w:tbl>")?
+    let lines = turned_lines(page)
+    assert lines.len() == 1 && is_within(lines[0].rect, page.boxes[0].rect) && page.boxes[0].rect.h > 100.0
+    let (own, cell) = (lines[0].rect, page.boxes[0].rect)
+    assert ((own.x + own.w / 2.0) - (cell.x + cell.w / 2.0)).abs() < 1.0
+}
+
+test "turned text of an exact row stays in it" {
+    let row = "<w:tr><w:trPr><w:trHeight w:val=\"800\" w:hRule=\"exact\"/></w:trPr>${cell_with(900, way("tbRl"), para("some text that is longer than the row"))}${cell_with(4000, "", para("x"))}</w:tr>"
+    let page = page_of("<w:tbl>$GRID$row</w:tbl>")?
+    assert is_close(page.boxes[0].rect.h, 40.0) && turned_lines(page).len() > 1
+    for line in turned_lines(page) { assert line.rect.h <= 40.0 }
+}
+
+test "turned text that is too long for a page is across, and none is lost" {
+    let long = times(900, "word ")
+    let placed = lay_body("<w:tbl>$GRID${row_of("${cell_with(2000, way("btLr"), para(long))}${cell_with(4000, "", para("x"))}")}</w:tbl>${para("end")}<w:sectPr>$PAGE</w:sectPr>")?
+    let count: u64 = 0
+    for page in placed.pages { for word in text_on(page.page.ops).split(" ") { if word == "word" { count += 1 } } }
+    assert count == 900 && placed.notes.contains(SIDEWAYS) && placed.pages.len() > 1
+}
+
+test "a row with turned text goes to the next page as a whole, with its note" {
+    let side = para_noted("A heading that is long", ["1"])
+    for filler in 44..52 {
+        let body = "${times(filler, para("x"))}<w:tbl>$GRID${row_of("${cell_with(600, way("btLr"), side)}${cell_with(4000, "", para("across"))}")}</w:tbl><w:sectPr>$PAGE</w:sectPr>"
+        let placed = lay(document_with(body, [("footnotes", note_of("1", para("the note")))])?)?
+        let found: u64 = 0
+        for page in placed.pages {
+            let has = !turned_lines(page).is_empty()
+            assert text_on(page.page.ops).contains("the note") == has
+            if has {
+                found += 1
+                for line in turned_lines(page) { assert line.rect.y >= 72.0 && line.rect.y + line.rect.h <= 720.0 }
+            }
+        }
+        assert found == 1
+    }
+}
+
+test "text in a box goes up" {
+    let shape = "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"914400\" cy=\"1828800\"/><a:graphic><a:graphicData><wps:wsp><wps:spPr><a:prstGeom prst=\"rect\"/></wps:spPr><wps:txbx><w:txbxContent>${para("Text in the box")}</w:txbxContent></wps:txbx><wps:bodyPr vert=\"vert270\"/></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    let page = page_of(shape)?
+    let lines = turned_lines(page)
+    assert lines.len() == 1 && lines[0].turn == .Up && lines[0].rect.h > lines[0].rect.w * 3.0
+    assert is_within(lines[0].rect, page.boxes[0].rect)
+}
+
+test "beside text that is longer than a page, turned text is on the first one" {
+    let placed = lay_body("<w:tbl>$GRID${row_of("${cell_with(600, way("btLr"), para(times(20, "side ")))}${cell_with(4000, "", times(80, para("line")))}")}</w:tbl>${para("end")}<w:sectPr>$PAGE</w:sectPr>")?
+    assert placed.pages.len() == 2 && turned_lines(placed.pages[1]).is_empty()
+    let lines = turned_lines(placed.pages[0])
+    assert !lines.is_empty()
+    for line in lines { assert line.rect.y >= 72.0 && line.rect.y + line.rect.h <= 720.0 }
+}

@@ -7,6 +7,7 @@ fn Painter.rows(
     mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, t: doc_files.Table, size: TableSize, first: u64, part: RowsPart, x: f64, y: f64,
     context: Context,
 ) {
+    let inside = env.in_cell()
     let count = part.heights.len()
     if first + count > t.rows.len() || first + count > size.rows.len() { return }
     let cells = size.contents(first, part, x, y)
@@ -25,15 +26,23 @@ fn Painter.rows(
         }
         let width = s.area.w - cell.margins.left - cell.margins.right
         let place = drawing.Rect { x: s.area.x + own.padding.left, y: s.area.y + own.padding.top + down, w: std.f64.max(width, 4.0), h: std.f64.max(room, 0.0) }
-        let inner = context.on(cell.fill)
+        let inner = context.in_cell(cell.fill)
         let outer = c.frame
         c.frame = Frame { page: place, text: place }
-        if size.rows[s.at.row.to_u64()].is_exact && own.size.height > room {
+        if own.turn != .Across {
+            // It is whole, so it is on the page where it begins.
+            if s.first.strip == 0 && s.end.strip > 0 {
+                let whole = drawing.Rect { x: place.x, y: s.area.y + own.padding.top, w: place.w, h: place.h }
+                let around = std.mem.take(mut c.ops)
+                c.turned(mut fonts, inside, cell.blocks, whole, own.turn, cell.align, inner)
+                c.end_group(move around, drawing.Transform {}, if size.rows[s.at.row.to_u64()].is_exact { s.area.to_path() } else { .None })
+            }
+        } else if size.rows[s.at.row.to_u64()].is_exact && own.size.height > room {
             let around = std.mem.take(mut c.ops)
-            c.blocks(mut fonts, env, cell.blocks, own.size, s.first, s.end, place.x, place.y, place.w, inner)
+            c.blocks(mut fonts, inside, cell.blocks, own.size, s.first, s.end, place.x, place.y, place.w, inner)
             c.end_group(move around, drawing.Transform {}, s.area.to_path())
         } else {
-            c.blocks(mut fonts, env, cell.blocks, own.size, s.first, s.end, place.x, place.y, place.w, inner)
+            c.blocks(mut fonts, inside, cell.blocks, own.size, s.first, s.end, place.x, place.y, place.w, inner)
         }
         c.frame = outer
         if c.has_places { c.boxes.push(PlacedBox { block: t.id.clone(), kind: .Cell(s.at.row.to_u64(), s.at.cell.to_u64()), rect: s.area }) }

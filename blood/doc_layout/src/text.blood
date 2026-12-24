@@ -15,13 +15,19 @@ struct Context {
     note: Option<str> = .None
     /// The color behind the text, which decides what the automatic color is.
     background: Option<drawing.Color> = .None
+    /// Whether places on the page mean those in the cell that the text is in.
+    is_in_cell: bool = false
 }
 
-/// The number of a page as printed, and how many pages there are.
-struct PageText { number: str, total: str }
-
 fn Context.on(c: Context, background: Option<drawing.Color>) -> Context {
-    Context { page: c.page.clone(), note: c.note.clone(), background: either(background, c.background) }
+    Context { page: c.page.clone(), note: c.note.clone(), background: either(background, c.background), is_in_cell: c.is_in_cell }
+}
+
+/// The same for a cell.
+fn Context.in_cell(c: Context, background: Option<drawing.Color>) -> Context {
+    let out = c.on(background)
+    out.is_in_cell = true
+    out
 }
 
 /// What a layout needs to know besides the text.
@@ -29,9 +35,19 @@ fn Context.on(c: Context, background: Option<drawing.Color>) -> Context {
 struct Env {
     settings: view doc_files.Settings
     marks: view Marks
+    /// The part of the file that the text is in.
+    x: view office_files.Xml
+    /// Its place in the package.
+    tree: u64
+    styles: view StyleLooks
+    /// How far apart the lines of the grid are that the text is on.
+    pitch: Option<f64>
     /// Whether tracked changes are drawn, and not only the text that results.
     is_marked_up: bool
 }
+
+/// The same for text in a cell.
+fn Env.in_cell(e: Env) -> Env { if e.styles.has_grid_in_tables { e } else { Env { pitch: .None, ..e } } }
 
 /// A part of the text that is laid out, and the bytes of the paragraph that it shows.
 struct ShownPart {
@@ -58,6 +74,10 @@ struct Shown {
     breaks: Vec<BreakAt> = []
     /// The places of footnotes, with their ids.
     notes: Vec<(u64, str)> = []
+    /// What is drawn by steps in its lines, see [[FIRST_BOX]].
+    boxes: Vec<LineBox> = []
+    /// Where tracked changes begin and end in the laid out text, when they are shown.
+    changes: Vec<(u64, u64)> = []
     is_ended_by_break: bool = false
 }
 
@@ -181,55 +201,33 @@ fn automatic(behind: Option<drawing.Color>) -> drawing.Color {
     drawing.BLACK
 }
 
-fn first_word(text: str) -> view str from { text } {
-    let start: u64 = 0
-    while start < text.len() && is_blank(text.byte(start)) { start += 1 }
-    let end = start
-    while end < text.len() && !is_blank(text.byte(end)) { end += 1 }
-    text[start..end]
-}
-
 fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
 
-/// The number that a field shows on this page.
-fn page_field(code: str, context: Context) -> Option<str> {
-    let .Some(page) = context.page else { return .None }
-    let name = "${first_word(code)}"
-    name = std.text.ascii_upper_str(name)
-    let value: str = match name {
-        "PAGE" => page.number.clone()
-        "NUMPAGES" | "SECTIONPAGES" => page.total.clone()
-        _ => return .None
-    }
-    let place = code.find("\\*") catch { std.NotFound { .. } => return .Some(value) }
-    let end = code.find_from("\\*", place + 2) catch { std.NotFound { .. } => code.len() }
-    let format: str = match code[place + 2..end].trim() {
-        "ROMAN" => "upperRoman"
-        "roman" => "lowerRoman"
-        _ => return .Some(value)
-    }
-    let number = std.num.parse_i64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .Some(value) }
-    .Some(doc_files.format_number(number, format))
-}
-
-/// Adds the text of a paragraph.
-fn Shown.add_para(mut s: Shown, env: Env, p: doc_files.Para, context: Context) {
+/// Adds the text of a paragraph, for a column of this width.
+fn Shown.add_para(mut s: Shown, mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, width: f64, context: Context) {
     let background = either(color_in(p.props.fill), context.background)
     let field_shown: Option<u32> = .None
+    // The pieces before this one are in a box.
+    let next: u64 = 0
+    let change_from: Option<u64> = .None
     for i in 0..p.pieces.len() {
+        if i < next { continue }
         let piece = p.pieces[i]
+        if change_from is .Some(from) { s.changes.push((from, s.text.len())) }
+        change_from = .None
         let style = style_of(p.look_of(piece), background)
         if p.link_of(piece) is .Some(link) { style.link = .Some("$link") }
         if env.is_marked_up {
             if p.change_of(piece) is .Some(change) {
+                change_from = .Some(s.text.len())
                 style.color = drawing.Color.rgb(192, 32, 32)
                 if change.is_insertion { style.underline = true } else { style.strike = true }
             }
         }
         // The result of a field for the number of a page is from another page.
-        if context.page.is_some() {
+        if context.page is .Some(page) {
             if p.field_of(piece) is .Some(code) {
-                if page_field(code, context) is .Some(value) {
+                if page.field(code) is .Some(value) {
                     let is_again = field_shown == piece.field
                     field_shown = piece.field
                     s.styles.push(style)
@@ -239,6 +237,13 @@ fn Shown.add_para(mut s: Shown, env: Env, p: doc_files.Para, context: Context) {
             }
         }
         field_shown = .None
+        if line_boxes(mut fonts, env, p, i, width, background) is .Some(made) {
+            let (boxes, end) = made
+            next = end
+            s.add_boxes(boxes.clone(), style, piece.start, p.pieces[end - 1].end)
+            s.is_ended_by_break = false
+            continue
+        }
         match piece.kind {
             .Text => {
                 let look = p.look_of(piece)
@@ -295,6 +300,14 @@ fn Shown.add_para(mut s: Shown, env: Env, p: doc_files.Para, context: Context) {
         }
         s.is_ended_by_break = false
     }
+    if change_from is .Some(from) { s.changes.push((from, s.text.len())) }
+    if env.is_marked_up && p.mark_change().is_some() { s.changes.push((s.text.len(), s.text.len())) }
+}
+
+/// Whether something changed between two places in the laid out text.
+fn Shown.is_changed(s: Shown, start: u64, end: u64) -> bool {
+    for (from, to) in s.changes { if from < end && to > start || from == to && from >= start && from <= end { return true } }
+    false
 }
 
 fn without_controls(text: str) -> str {
@@ -345,12 +358,43 @@ fn options_of(env: Env, p: doc_files.Para, width: f64) -> drawing_text.Paragraph
     let indents = indents_of(p.props)
     let tabs: Vec<drawing_text.TabStop> = []
     for t in p.props.tabs { if t.align is .Some(a) { tabs.push(drawing_text.TabStop { position: t.position, align: tab_align(a), leader: t.leader }) } }
+    env.place_tabs(p, indents, width, mut tabs)
     tabs.sort_by { a, b => compare_places(a.position, b.position) }
     drawing_text.ParagraphOptions {
         width: .Some(std.f64.max(width, 1.0)), align: align_of(p.props.justify ?? .Start, is_rtl), indent: indents.left,
         first_line_indent: indents.first, indent_right: indents.right, line_height: line_height_of(p.props.line), tabs,
         default_tab: env.settings.default_tab, right_to_left: is_rtl, empty_style: style_of(p.mark(), .None),
     }
+}
+
+/// Adds the stops of tabs that go to a place between the margins, whatever the paragraph says. Word uses them in headers.
+fn Env.place_tabs(env: Env, p: doc_files.Para, indents: Indents, width: f64, mut tabs: Vec<drawing_text.TabStop>) {
+    let (own, placed): (u64, Vec<drawing_text.TabStop>) = (0, [])
+    for piece in p.pieces {
+        if !(piece.kind is .Tab) { continue }
+        if !env.x.is(piece.node, "ptab") {
+            own += 1
+            continue
+        }
+        let (left, right): (f64, f64) = if env.x.attr_is(piece.node, "relativeTo", "indent") { (indents.left, width - indents.right) } else { (0.0, width) }
+        let leader: Option<u32> = match env.x.attr(piece.node, "leader") ?? "" {
+            "dot" => .Some('.')
+            "hyphen" => .Some('-')
+            "underscore" => .Some('_')
+            "middleDot" => .Some(0xb7)
+            _ => .None
+        }
+        let stop = match env.x.attr(piece.node, "alignment") ?? "" {
+            "center" => drawing_text.TabStop { position: (left + right) / 2.0, align: .Center, leader }
+            "right" => drawing_text.TabStop { position: right, align: .Right, leader }
+            _ => drawing_text.TabStop { position: left, align: .Left, leader }
+        }
+        if placed.len() < 64 { placed.push(stop) }
+    }
+    if placed.is_empty() { return }
+    // The stops of the style are in the way of such tabs.
+    if own == 0 { tabs.clear() }
+    for stop in placed { tabs.push(stop) }
 }
 
 /// The label of a list, and how far it is from where its line begins, which is on the right in text from right to left.

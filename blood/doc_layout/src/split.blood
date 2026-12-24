@@ -4,6 +4,7 @@ namespace doc_layout
 
 /// A place in a list of strips. A strip that is a row of a table can be begun already, and rows before it can have cells that go
 /// on in it. Then this says how far those are.
+@derive(Eq)
 struct Spot {
     strip: u64
     /// At most one.
@@ -20,15 +21,18 @@ fn Spot.is_inside(s: Spot) -> bool { if s.inner.is_empty() { false } else { s.in
 
 /// Where a table goes on: how far the row there got, and how far the texts of cells of several rows did.
 /// That is by [[carried_key]].
+@derive(Eq)
 struct TablePlace { rest: RowRest, carried: std.BTreeMap<u64, Spot> }
 
 fn TablePlace.start() -> TablePlace { TablePlace { rest: RowRest.all(), carried: std.BTreeMap.new() } }
 
 /// Where the text of a cell goes on.
+@derive(Eq)
 struct CellRest { cell: u32, spot: Spot }
 
 /// How far a row got on the pages before. Cells that aren't in the list are at their end. This doesn't say anything about
 /// cells of several rows.
+@derive(Eq)
 struct RowRest {
     cells: Vec<CellRest>
     is_begun: bool
@@ -120,6 +124,33 @@ fn BlocksSize.height_between(s: BlocksSize, from: Spot, to: Spot) -> f64 {
     out
 }
 
+/// The height of the strips between two places, without the space below the last line of a table that ends there, or the one
+/// beside pictures.
+fn BlocksSize.lines_between(s: BlocksSize, from: Spot, to: Spot) -> f64 {
+    let height = s.height_between(from, to)
+    if !to.is_inside() && to.strip > from.strip && s.is_below_pictures(to.strip) { return height - s.strips[to.strip - 1].height }
+    if to.is_inside() || to.strip <= from.strip { return height }
+    let last = std.num.min(to.strip, s.strips.len()) - 1
+    let .Some(t) = s.table_of(last) else { return height }
+    let row = s.strips[last].line.to_u64()
+    if row >= t.rows.len() || !t.rows[row].is_plain { return height }
+    let start = if last == from.strip { from.table_in(last).rest } else { RowRest.all() }
+    height - std.f64.max(t.height_from(row, start) - t.lines_from(row, start), 0.0)
+}
+
+/// The height of what is left of a row, down to the last line in it.
+fn TableSize.lines_from(s: TableSize, row: u64, rest: RowRest) -> f64 {
+    let out: f64 = 0.0
+    let reader = RestReader { at: 0 }
+    for i in 0..s.rows[row].cells.len() {
+        let cell = s.rows[row].cells[i]
+        let end = Spot.at(cell.size.strips.len())
+        let start = reader.next(rest, i, end.strip)
+        if !cell.is_joined() { out = std.f64.max(out, cell.size.lines_between(start, end) + cell.padding.top + cell.padding.bottom) }
+    }
+    out
+}
+
 /// The height of what is left of a row. Only cells of one row count.
 fn TableSize.height_from(s: TableSize, row: u64, rest: RowRest) -> f64 {
     if !rest.is_begun { return s.rows[row].height - s.rows[row].extra }
@@ -132,6 +163,11 @@ fn TableSize.height_from(s: TableSize, row: u64, rest: RowRest) -> f64 {
         if !cell.is_joined() { out = std.f64.max(out, cell.size.height_between(start, Spot.at(count)) + cell.padding.top + cell.padding.bottom) }
     }
     out
+}
+
+/// The height of a row that doesn't fit on any page, though its lines do. The space below them ends with the page.
+fn TableSize.cut_height(s: TableSize, row: u64, rest: RowRest, height: f64, room: f64) -> f64 {
+    std.f64.min(height, std.f64.max(room, s.lines_from(row, rest)))
 }
 
 /// Whether it is one with others above or below.
@@ -210,7 +246,10 @@ fn RowsAbove.split(a: RowsAbove, s: TableSize, row: u64, rest: RowRest, room: f6
         let around = cell.padding.top + cell.padding.bottom
         let end = start.clone()
         if start.strip < count { end = cell.size.split(start, room - around, is_forced)? }
-        out.height = std.f64.max(out.height, around + cell.size.height_between(start, end))
+        // The space below the last line ends with the page.
+        let height = around + cell.size.height_between(start, end)
+        if height > room { height = std.f64.max(room, around + cell.size.lines_between(start, end)) }
+        out.height = std.f64.max(out.height, height)
         if end.strip < count { out.cells.push(CellRest { cell: i.to_u32(), spot: end }) }
     }
     if need <= std.f64.max(room, out.height) {
@@ -271,7 +310,7 @@ fn TableSize.fill(s: TableSize, row: u64, from: TablePlace, room: f64, is_forced
             used += made.height
             rest = made
         } else if must {
-            let height = above.row_height(s, next, rest)
+            let height = s.cut_height(next, rest, above.row_height(s, next, rest), room - used)
             above.heights.push(height)
             used += height
             rest = RowRest.all()
@@ -304,8 +343,15 @@ fn BlocksSize.split(s: BlocksSize, from: Spot, room: f64, is_forced: bool) -> Op
             i = end
             continue
         }
+        if s.strips[i].line == BELOW_PICTURES && !is_first {
+            used += s.strips[i].height
+            i += 1
+            if used > room && i < count { return .Some(Spot.at(i)) }
+            continue
+        }
+        let need = std.f64.max(used + s.height_of(i, i + 1), used + s.pictures_end(i))
         used += s.height_of(i, i + 1)
-        if used > room && !must { return if is_first { .None } else { .Some(Spot.at(i)) } }
+        if need > room && !must { return if is_first { .None } else { .Some(Spot.at(i)) } }
         i += 1
     }
     .Some(Spot.at(count))

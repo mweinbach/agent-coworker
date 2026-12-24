@@ -1,0 +1,169 @@
+// Text that goes down or up: in cells of tables and in text boxes. It is laid out across and drawn turned.
+
+namespace doc_layout
+
+const SIDEWAYS: str = "Text in a table cell that goes down or up is drawn across when it is too long for a page or has a table in it."
+/// How much of the height of a page a cell with such text can take. The rest is for headers and notes.
+const TURNED_SHARE: f64 = 0.8
+/// How much longer the lines get in each step while they don't fit yet.
+const TURNED_STEP: f64 = 1.25
+
+/// Which way the text of a cell is meant to go. Only paragraphs are drawn turned.
+fn turn_of(env: Env, cell: doc_files.Cell) -> Turn {
+    if !cell.is_vertical { return .Across }
+    for block in cell.blocks { if block.para().is_none() { return .Across } }
+    let .Some(props) = env.x.child(cell.node, "tcPr") else { return .Across }
+    match env.x.val(props, "textDirection") ?? "" {
+        "tbRl" | "tbRlV" => .Down
+        "btLr" | "btLrV" => .Up
+        _ => .Across
+    }
+}
+
+/// The `wps:wsp` of a text box.
+fn box_node(x: office_files.Xml, shape: doc_files.Shape) -> Option<office_files.NodeId> {
+    if shape.text.is_empty() { return .None }
+    let at = shape.text[0].node()
+    for _ in 0..4 {
+        at = x.parent(at)?
+        if x.is(at, "wps:wsp") { return .Some(at) }
+    }
+    .None
+}
+
+/// Which way the text of a box goes.
+fn box_turn(x: office_files.Xml, shape: doc_files.Shape) -> Turn {
+    let .Some(node) = box_node(x, shape) else { return .Across }
+    let .Some(body) = x.child(node, "wps:bodyPr") else { return .Across }
+    match x.attr(body, "vert") ?? "" {
+        "vert" | "eaVert" => .Down
+        "vert270" => .Up
+        _ => .Across
+    }
+}
+
+/// The least and the most room that a paragraph asks for.
+fn para_fit(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, p: doc_files.Para) -> (f64, f64) {
+    told.work += p.text.len() + 50
+    let shown = Shown {}
+    shown.add_para(mut fonts, env, p, env.styles.least_room, Context {})
+    let indents = indents_of(p.props)
+    let around = std.f64.max(indents.left, 0.0) + std.f64.max(indents.right, 0.0)
+    // What comes after so much is wider than any page.
+    let runs = shown.runs(0, cut_at(shown.text, LONG))
+    let wide = fonts.layout(runs, drawing_text.ParagraphOptions {})
+    (fonts.longest_word(runs) + around, wide.width + around)
+}
+
+/// The longest word, and the longest paragraph on one line.
+fn paras_fit(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, blocks: Vec<doc_files.Block>) -> (f64, f64) {
+    let (least, most): (f64, f64) = (0.0, 0.0)
+    for block in blocks {
+        if block.para() is .Some(p) {
+            let (word, line) = para_fit(mut fonts, mut told, env, p)
+            least = std.f64.max(least, word)
+            most = std.f64.max(most, line)
+        }
+    }
+    // A bit more, so that nothing goes to a second line because of a rounded number.
+    (least + 0.5, most + 0.5)
+}
+
+/// The width that turned text asks for with each paragraph on one line. None when a page isn't high enough for that.
+fn turned_fit(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, blocks: Vec<doc_files.Block>) -> Option<f64> {
+    let (_, most) = paras_fit(mut fonts, mut told, env, blocks)
+    if most > env.styles.least_room * TURNED_SHARE { return .None }
+    .Some(measure_blocks(mut fonts, mut told, env, blocks, most, Context {}, 0).height)
+}
+
+/// Turned text that has `width` beside each other for its lines, and at least the length `least` for them. They get longer until
+/// all fit. It stays whole, so the first strip has all of its length, and also its notes. None when the lines would have to be
+/// longer than a page is high.
+fn turned_size(
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, blocks: Vec<doc_files.Block>, width: f64, least: f64, context: Context,
+) -> Option<BlocksSize> {
+    let (word, most) = paras_fit(mut fonts, mut told, env, blocks)
+    let page = env.styles.least_room * TURNED_SHARE
+    let cap = std.f64.min(page, most)
+    // A row that is higher than a page is split, and this text goes on the first page of it.
+    let length = std.f64.max(std.f64.max(std.f64.min(least, page), std.f64.min(word, cap)), 10.0)
+    let size = measure_blocks(mut fonts, mut told, env, blocks, length, context, 0)
+    // When each paragraph is on one line, that is the best there is, also in a cell that is too narrow for them.
+    if size.height > width && length < most {
+        if length >= cap { return .None }
+        if cap < most { if measure_blocks(mut fonts, mut told, env, blocks, cap, context, 0).height > width { return .None } }
+        let short = length
+        while size.height > width && length < cap {
+            short = length
+            length = std.f64.min(length * TURNED_STEP, cap)
+            size = measure_blocks(mut fonts, mut told, env, blocks, length, context, 0)
+        }
+        for _ in 0..4 {
+            let middle = (short + length) / 2.0
+            let other = measure_blocks(mut fonts, mut told, env, blocks, middle, context, 0)
+            if other.height > width { short = middle } else {
+                length = middle
+                size = other
+            }
+        }
+    }
+    let out = BlocksSize {}
+    for i in 0..blocks.len() { out.push(0.0, if i == 0 { length } else { 0.0 }, i, 0) }
+    out.height = length
+    for rare in size.rare {
+        for n in rare.notes {
+            out.make_rare()
+            out.rare[0].notes.push(StripNote { strip: 0, id: n.id.clone() })
+        }
+    }
+    .Some(out)
+}
+
+/// Draws blocks turned in an area, which is the one for the text.
+fn Painter.turned(
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, blocks: Vec<doc_files.Block>, area: drawing.Rect, turn: Turn, align: doc_files.CellAlign,
+    context: Context,
+) {
+    let size = measure_blocks(mut fonts, mut c.told, env, blocks, std.f64.max(area.h, 4.0), context, 0)
+    let free = std.f64.max(area.w - size.height, 0.0)
+    let down: f64 = match align {
+        .Top => 0.0
+        .Center => free / 2.0
+        .Bottom => free
+    }
+    // Along the lines is the first direction of the text, and from line to line the second one.
+    let place = if turn == .Down { drawing.Transform { sx: 0.0, ky: 1.0, kx: -1.0, sy: 0.0, tx: area.x + area.w - down, ty: area.y } } else {
+        drawing.Transform { sx: 0.0, ky: -1.0, kx: 1.0, sy: 0.0, tx: area.x + down, ty: area.y + area.h }
+    }
+    let own = drawing.Rect { x: 0.0, y: 0.0, w: std.f64.max(area.h, 4.0), h: size.height }
+    let (lines, boxes, outer) = (c.lines.len(), c.boxes.len(), c.frame)
+    let changed = std.mem.take(mut c.changed)
+    c.frame = Frame { page: own, text: own }
+    let around = std.mem.take(mut c.ops)
+    c.blocks(mut fonts, env, blocks, size, Spot.at(0), Spot.at(size.strips.len()), 0.0, 0.0, own.w, context)
+    c.end_group(move around, place, .None)
+    c.frame = outer
+    // Beside such text there is one line for all of it.
+    if !c.changed.is_empty() { changed.push((area.y, area.y + area.h)) }
+    c.changed = move changed
+    for i in lines..c.lines.len() { c.lines[i].turn_by(place, turn) }
+    for i in boxes..c.boxes.len() { c.boxes[i].rect = turned_rect(c.boxes[i].rect, place) }
+}
+
+fn turned_rect(r: drawing.Rect, by: drawing.Transform) -> drawing.Rect {
+    let (a, b) = (by.apply(drawing.Point.at(r.x, r.y)), by.apply(drawing.Point.at(r.x + r.w, r.y + r.h)))
+    drawing.Rect { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y), w: (a.x - b.x).abs(), h: (a.y - b.y).abs() }
+}
+
+/// Says where a line is on the page that was laid out across.
+fn TextLine.turn_by(mut l: TextLine, by: drawing.Transform, turn: Turn) {
+    let rect = turned_rect(l.rect, by)
+    for caret in mut l.carets {
+        let at = by.apply(drawing.Point.at(caret.x, l.baseline))
+        caret.x = rect.x
+        caret.down = at.y - rect.y
+    }
+    l.baseline = by.apply(drawing.Point.at(0.0, l.baseline)).x
+    l.rect = rect
+    l.turn = turn
+}

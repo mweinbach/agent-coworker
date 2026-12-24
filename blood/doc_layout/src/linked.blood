@@ -1,0 +1,153 @@
+// Text boxes that go on in others. The first one has the text, and the others say which one that is and which of them they are.
+
+namespace doc_layout
+
+/// Word doesn't link more boxes than this.
+const MAX_LINKED: u64 = 32
+
+/// Which text the box at `node` shows a part of, and which part. The first box is 0.
+struct BoxLink { node: office_files.NodeId, id: str, part: u64 }
+
+/// The room for text in a box.
+@derive(Copy)
+struct BoxRoom { node: office_files.NodeId, part: u64, width: f64, height: f64 }
+
+/// The part of a text that a box shows.
+struct BoxPart { size: BlocksSize, end: Spot }
+
+/// Boxes that show one text.
+struct BoxChain {
+    /// The boxes in their order.
+    rooms: Vec<BoxRoom> = []
+    text: Vec<doc_files.Block> = []
+    /// Another number whenever the text may be another.
+    stamp: u64 = 0
+    has_text: bool = false
+    /// What each box shows, as soon as one of them is drawn.
+    parts: Vec<BoxPart> = []
+}
+
+/// The link of an object that is one text box.
+fn link_of(x: office_files.Xml, object: doc_files.Object) -> Option<BoxLink> {
+    if object.shapes.len() != 1 { return .None }
+    let shape = object.shapes[0]
+    if !(shape.kind is .Preset(_)) { return .None }
+    if box_node(x, shape) is .Some(node) {
+        // Text that goes down or up stays in its own box.
+        if box_turn(x, shape) != .Across { return .None }
+        return .Some(BoxLink { node: object.node, id: "${x.attr(x.child(node, "wps:txbx")?, "id")?}", part: 0 })
+    }
+    if !shape.text.is_empty() { return .None }
+    let nodes = x.find_all(object.node, "wps:linkedTxbx")
+    if nodes.len() != 1 { return .None }
+    let part = x.number(nodes[0], "seq") ?? 0.0
+    if part >= 1.0 && part < 1.0e6 { .Some(BoxLink { node: object.node, id: "${x.attr(nodes[0], "id")?}", part: part.to_u64() }) } else { .None }
+}
+
+fn room_in(s: doc_files.Shape, link: BoxLink) -> BoxRoom {
+    let i = s.insets
+    BoxRoom { node: link.node, part: link.part, width: std.f64.max(s.area.w - i.left - i.right, 4.0), height: std.f64.max(s.area.h - i.top - i.bottom, 0.0) }
+}
+
+/// The linked boxes that a page has a part of, by their ids.
+fn Pages.chains_on(p: Pages, s: Source, index: u64) -> std.BTreeMap<str, BoxChain> {
+    let sheet = p.sheets[index]
+    let x = s.docx.package.trees[s.docx.main]
+    let out: std.BTreeMap<str, BoxChain> = std.BTreeMap.new()
+    p.each_on(s.content, sheet) { para, _ =>
+        for object in para.objects { if link_of(x, object) is .Some(link) { out.insert(link.id, BoxChain {}) } }
+    }
+    for item in sheet.items {
+        if item.kind != .Object || item.note != 0 { continue }
+        let .Some(block) = p.block_at(s, sheet, item) else { continue }
+        let .Some(para) = s.content.blocks[block].para() else { continue }
+        for object in para.objects { if link_of(x, object) is .Some(link) { out.insert(link.id, BoxChain {}) } }
+    }
+    if out.is_empty() { return out }
+    each_para(s.content.blocks) { para =>
+        for object in para.objects {
+            let .Some(link) = link_of(x, object) else { continue }
+            let .Some(chain) = out.remove(link.id) else { continue }
+            if chain.rooms.len() < MAX_LINKED && (link.part > 0 || !chain.has_text) {
+                if link.part == 0 {
+                    chain.has_text = true
+                    chain.text = object.shapes[0].text.clone()
+                    chain.stamp = para.stamp
+                }
+                chain.rooms.push(room_in(object.shapes[0], link))
+            }
+            out.insert(link.id, move chain)
+        }
+    }
+    let made: std.BTreeMap<str, BoxChain> = std.BTreeMap.new()
+    for id in out.keys_cloned() {
+        let .Some(chain) = out.remove(id) else { continue }
+        if !chain.has_text || chain.rooms.len() < 2 { continue }
+        chain.rooms.sort_by { a, b => a.part.cmp(b.part) }
+        made.insert(id.clone(), move chain)
+    }
+    made
+}
+
+/// Another text whenever the linked boxes on a page may show something else.
+fn chains_key(chains: std.BTreeMap<str, BoxChain>) -> str {
+    let out = ""
+    chains.for_each() { id, chain =>
+        out.push("$id ${chain.stamp}")
+        for r in chain.rooms { out.push(" ${r.part} ${r.width} ${r.height}") }
+        out.push(";")
+    }
+    out
+}
+
+/// Finds out what each box shows. The last one has all that is left, also when it is too small for that.
+fn BoxChain.fill(mut chain: BoxChain, mut fonts: drawing_text.FontReader, mut told: Told, env: Env, context: Context) {
+    let cut = WHOLE_NOTE
+    for i in 0..chain.rooms.len() {
+        let room = chain.rooms[i]
+        let size = measure_blocks_from(mut fonts, mut told, env, chain.text, room.width, context, 0, cut)
+        let n = NoteSize { width: room.width, cut, size, said: [] }
+        let end = Spot.at(n.size.strips.len())
+        let next: Option<NoteCut> = .None
+        if i + 1 < chain.rooms.len() {
+            if n.size.split(Spot.at(0), room.height + 0.05, true) is .Some(spot) {
+                next = cut_at_spot(mut fonts, env, chain.text, context, n, spot)
+                if next is .Some(_) { end = spot } else if spot.strip < n.size.strips.len() {
+                    // A table isn't split between boxes. It goes in the next one, or stays when it is the first thing in this one.
+                    let at = spot.strip
+                    while at > 0 && n.size.strips[at - 1].block == n.size.strips[spot.strip].block { at -= 1 }
+                    if at > 0 {
+                        end = Spot.at(at)
+                        next = .Some(NoteCut { block: n.size.strips[at].block.to_u64(), at: 0 })
+                    }
+                }
+            }
+        }
+        let NoteSize { size: own, .. } = move n
+        chain.parts.push(BoxPart { size: move own, end })
+        let .Some(c) = next else { return }
+        cut = c
+    }
+}
+
+/// Draws the part of a text that belongs in this box.
+fn Painter.linked_text(
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, link: BoxLink, shape: doc_files.Shape, area: drawing.Rect, context: Context,
+) {
+    // It is away while it is drawn, so a box in the text of itself is empty.
+    let .Some(chain) = c.chains.remove(link.id) else { return }
+    if chain.parts.is_empty() { chain.fill(mut fonts, mut c.told, env, context) }
+    let i = shape.insets
+    let room = room_in(shape, link)
+    let place = drawing.Rect { x: area.x + i.left, y: area.y + i.top, w: room.width, h: room.height }
+    let outer = c.frame
+    c.frame = Frame { page: area, text: place }
+    for k in 0..chain.parts.len() {
+        if chain.rooms[k].node != link.node { continue }
+        let part = chain.parts[k]
+        c.blocks(mut fonts, env, chain.text, part.size, Spot.at(0), part.end, place.x, place.y, room.width, context)
+        break
+    }
+    c.frame = outer
+    c.chains.insert(link.id.clone(), move chain)
+}

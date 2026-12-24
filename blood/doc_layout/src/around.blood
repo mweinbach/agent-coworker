@@ -1,0 +1,195 @@
+// What text goes around: which side of a picture it is on, and the outline of the picture.
+
+namespace doc_layout
+
+/// The places of an outline are in parts of this of the width and the height.
+const OUTLINE_PARTS: f64 = 21600.0
+/// An outline with more points than this is treated like a box.
+const MAX_OUTLINE: u64 = 400
+/// How far down the next try is beside something that has no straight edges.
+const OUTLINE_STEP: f64 = 4.0
+
+/// Where text can be beside something.
+@derive(Copy, Eq)
+enum TextSide {
+    Both,
+    Left,
+    Right,
+    /// Only where there is the most room.
+    Widest,
+}
+
+/// How text goes around a picture.
+struct Around {
+    wrap: doc_files.Wrap
+    side: TextSide = .Both
+    /// The room to keep clear.
+    distance: doc_files.Sides = doc_files.Sides {}
+    /// In parts of the width and the height. Empty for a box.
+    outline: Vec<drawing.Point> = []
+}
+
+/// Text stays out of it.
+@derive(Eq)
+struct Float {
+    /// With the room to keep clear.
+    area: drawing.Rect
+    /// Whether there is no text beside it either.
+    is_full: bool
+    side: TextSide
+    /// On the page, without the room at its sides. Empty for a box.
+    outline: Vec<drawing.Point>
+    left: f64
+    right: f64
+}
+
+fn side_named(name: str) -> TextSide {
+    match name {
+        "left" => .Left
+        "right" => .Right
+        "largest" => .Widest
+        _ => .Both
+    }
+}
+
+/// How text goes around an object, by what the file says.
+fn around_of(x: office_files.Xml, object: doc_files.Object, anchor: doc_files.Anchor) -> Around {
+    if old_shape(x, object.node) is .Some(shape) { return around_old(x, shape) }
+    let out = Around { wrap: anchor.wrap, distance: anchor.distance }
+    let .Some(frame) = x.child(object.node, "wp:anchor") else { return out }
+    for (tag, has_outline) in [("wp:wrapSquare", false), ("wp:wrapTight", true), ("wp:wrapThrough", true)] {
+        let .Some(node) = x.child(frame, tag) else { continue }
+        out.side = side_named(x.attr(node, "wrapText") ?? "")
+        if !has_outline { return out }
+        let .Some(outline) = x.child(node, "wp:wrapPolygon") else { return out }
+        let numbers: Vec<f64> = []
+        for point in x.elements(outline) {
+            if numbers.len() > MAX_OUTLINE * 2 { break }
+            numbers.push(x.number(point, "x") ?? 0.0)
+            numbers.push(x.number(point, "y") ?? 0.0)
+        }
+        out.outline = outline_of(numbers)
+        return out
+    }
+    out
+}
+
+/// The same for the drawings of older versions, which say it inside of their shape.
+fn around_old(x: office_files.Xml, shape: office_files.NodeId) -> Around {
+    let out = Around { wrap: .None }
+    // The names of its namespace aren't among those that the reader knows.
+    let found: Option<office_files.NodeId> = .None
+    for e in x.elements(shape) { if x.tag(e).ends_with(":wrap") { found = .Some(e) } }
+    let .Some(node) = found else { return out }
+    let kind = x.attr(node, "type") ?? ""
+    match kind {
+        "square" | "tight" | "through" => out.wrap = .Square
+        "topAndBottom" => out.wrap = .TopAndBottom
+        _ => return out
+    }
+    out.side = side_named(x.attr(node, "side") ?? "")
+    let style = x.attr(shape, "style") ?? ""
+    out.distance = doc_files.Sides {
+        top: css_room(style, "top", 0.0), left: css_room(style, "left", 9.0), bottom: css_room(style, "bottom", 0.0), right: css_room(style, "right", 9.0),
+    }
+    if kind == "tight" || kind == "through" {
+        let numbers: Vec<f64> = []
+        for word in (x.attr(shape, "wrapcoords") ?? "").replace(",", " ").split(" ") {
+            if numbers.len() > MAX_OUTLINE * 2 { break }
+            if word != "" { numbers.push(office_files.number_of(word) ?? 0.0) }
+        }
+        out.outline = outline_of(numbers)
+    }
+    out
+}
+
+/// The room at a side of a shape, in points.
+fn css_room(style: str, side: str, usual: f64) -> f64 {
+    let raw = css_value(style, "mso-wrap-distance-$side") ?? return usual
+    let times: f64 = 1.0
+    let units: [(str, f64)] = [("pt", 1.0), ("in", 72.0), ("cm", 28.3465), ("mm", 2.83465), ("px", 0.75), ("pc", 12.0)]
+    for (unit, points) in units {
+        if raw.ends_with(unit) {
+            raw = "${raw[0..raw.len() - 2]}"
+            times = points
+            break
+        }
+    }
+    std.f64.clamp((office_files.number_of(raw) ?? return usual) * times, 0.0, 500.0)
+}
+
+/// The points of an outline from their numbers. Empty when they aren't one.
+fn outline_of(numbers: Vec<f64>) -> Vec<drawing.Point> {
+    let out: Vec<drawing.Point> = []
+    if numbers.len() < 6 || numbers.len() > MAX_OUTLINE * 2 { return out }
+    for i in 0..numbers.len() / 2 {
+        // An outline can go past its picture, but not to the other end of the world.
+        out.push(drawing.Point.at(std.f64.clamp(numbers[i * 2] / OUTLINE_PARTS, -4.0, 5.0), std.f64.clamp(numbers[i * 2 + 1] / OUTLINE_PARTS, -4.0, 5.0)))
+    }
+    out
+}
+
+/// What keeps text away from something in this place.
+fn Around.float(a: Around, rect: drawing.Rect) -> Float {
+    let d = a.distance
+    let area = drawing.Rect { x: rect.x - d.left, y: rect.y - d.top, w: rect.w + d.left + d.right, h: rect.h + d.top + d.bottom }
+    let out = Float { area, is_full: a.wrap == .TopAndBottom, side: a.side, outline: [], left: d.left, right: d.right }
+    if a.outline.is_empty() || out.is_full { return out }
+    let (left, right, top, bottom) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY, std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+    for q in a.outline {
+        let at = drawing.Point.at(rect.x + q.x * rect.w, rect.y + q.y * rect.h)
+        left = std.f64.min(left, at.x)
+        right = std.f64.max(right, at.x)
+        top = std.f64.min(top, at.y)
+        bottom = std.f64.max(bottom, at.y)
+        out.outline.push(at)
+    }
+    out.area = drawing.Rect { x: left - d.left, y: top, w: right - left + d.left + d.right, h: bottom - top }
+    out
+}
+
+/// From where to where an outline goes between two heights. None when it isn't there.
+fn span_between(outline: Vec<drawing.Point>, top: f64, bottom: f64) -> Option<(f64, f64)> {
+    let (left, right) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+    let from = outline[outline.len() - 1]
+    for to in outline {
+        let (high, low) = if from.y <= to.y { (from, to) } else { (to, from) }
+        if low.y >= top && high.y <= bottom {
+            let size = low.y - high.y
+            // The part of this side that is between the heights.
+            for y in [std.f64.max(high.y, top), std.f64.min(low.y, bottom)] {
+                let x = if size > 0.0 { high.x + (low.x - high.x) * ((y - high.y) / size) } else { high.x }
+                left = std.f64.min(left, x)
+                right = std.f64.max(right, x)
+            }
+            if size <= 0.0 {
+                left = std.f64.min(left, low.x)
+                right = std.f64.max(right, low.x)
+            }
+        }
+        from = to
+    }
+    if left <= right { .Some((left, right)) } else { .None }
+}
+
+/// The part of a column that has no room for text between two heights. None when all of it has.
+fn Float.taken(f: Float, column: TextColumn, y: f64, height: f64) -> Option<(f64, f64)> {
+    let a = f.area
+    if a.y >= y + height || a.y + a.h <= y + 0.01 { return .None }
+    if f.is_full { return .Some((0.0, column.width)) }
+    let (left, right) = (a.x - column.x, a.x + a.w - column.x)
+    if !f.outline.is_empty() {
+        let (from, to) = span_between(f.outline, y, y + height)?
+        left = from - f.left - column.x
+        right = to + f.right - column.x
+    }
+    if right <= 0.0 || left >= column.width { return .None }
+    let is_left_wider = left > column.width - right
+    match f.side {
+        .Both => {}
+        .Left => right = column.width
+        .Right => left = 0.0
+        .Widest => if is_left_wider { right = column.width } else { left = 0.0 }
+    }
+    .Some((left, right))
+}

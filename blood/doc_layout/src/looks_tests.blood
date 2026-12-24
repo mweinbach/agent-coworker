@@ -1,0 +1,235 @@
+/// What sections, headers and paragraphs say about the look of pages, beyond what Rust reads.
+namespace doc_layout
+
+const PAGE: str = "<w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\" w:header=\"720\" w:footer=\"720\"/>"
+const NEW_PAGE: str = "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>"
+
+fn field_of(code: str, shown: str) -> str { "<w:fldSimple w:instr=\"$code\">${run(shown)}</w:fldSimple>" }
+
+/// The text of a page as it can be read, without what is between words.
+fn squeezed(page: PlacedPage) -> str { std.text.join(std.text.split_whitespace(text_on(page.page.ops)), " ") }
+
+/// Where a text begins, and its base line, through all groups.
+fn spot_of(ops: Vec<drawing.Op>, text: str) -> Option<drawing.Point> {
+    for op in ops {
+        if op is .Glyphs(g) { if g.text.contains(text) { return .Some(drawing.Point.at(g.x, g.y)) } }
+        if op is .Group(g) { if spot_of(g.ops, text) is .Some(at) { return .Some(g.transform.apply(at)) } }
+    }
+    .None
+}
+
+/// Where a text ends.
+fn end_of_text(ops: Vec<drawing.Op>, text: str) -> f64 {
+    for op in ops { if op is .Glyphs(g) { if g.text.contains(text) { return g.x + g.width } } }
+    -1.0
+}
+
+fn is_close(a: f64, b: f64) -> bool { (a - b).abs() < 0.6 }
+
+test "fields in headers show the numbers of the section, and formats" {
+    let fields = "${field_of(" SECTIONPAGES ", "9")}${run(" of section ")}${field_of("SECTION", "9")}${run(" number ")}${field_of("PAGE \\* ROMAN \\* MERGEFORMAT", "9")}${run(" and ")}${field_of("NUMPAGES \\# &quot;000&quot;", "9")}"
+    let first = "<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+    let body = "${para("a")}$NEW_PAGE<w:p><w:pPr>$first</w:pPr></w:p>${para("b")}<w:sectPr>$PAGE</w:sectPr>"
+    let placed = lay(document_with(body, [("header", "<w:p>$fields</w:p>")])?)?
+    assert placed.pages.len() == 3
+    assert squeezed(placed.pages[0]).starts_with("2 of section 1 number I and 003")
+    assert squeezed(placed.pages[1]).starts_with("2 of section 1 number II and 003")
+    assert squeezed(placed.pages[2]).starts_with("1 of section 2 number III and 003")
+}
+
+test "a header shows the heading that is on the page, or the last one before it" {
+    let styles = "<w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"H1\"><w:name w:val=\"heading 1\"/></w:style>"
+    let heading = "<w:pStyle w:val=\"H1\"/>"
+    let body = "${para("intro")}${para_with(heading, "One")}${para_with(heading, "Two")}$NEW_PAGE${para("more")}$NEW_PAGE${para_with(heading, "Three")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+    let header = "<w:p>${field_of("STYLEREF &quot;Heading 1&quot; \\* MERGEFORMAT", "old")}${run(" to ")}${field_of("STYLEREF 1 \\l", "old")}</w:p>"
+    let file = document_with(body, [("header", header), ("styles", styles)])?
+    let placed = lay(file)?
+    assert squeezed(placed.pages[0]).starts_with("One to Two")
+    assert squeezed(placed.pages[1]).starts_with("Two to Two")
+    assert squeezed(placed.pages[2]).starts_with("Three to Three")
+}
+
+test "a page that was kept shows the new heading in its header" {
+    let styles = "<w:style w:type=\"paragraph\" w:styleId=\"H1\"><w:name w:val=\"heading 1\"/></w:style>"
+    let body = "${para_with("<w:pStyle w:val=\"H1\"/>", "One")}$NEW_PAGE${para("more")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+    let docx = doc_files.Docx.open(document_with(body, [("header", "<w:p>${field_of("STYLEREF 1", "old")}</w:p>"), ("styles", styles)])?)?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = fonts()
+        let reading = doc_files.Reading.new()
+        let pages = Pages.new()
+        reading.update(mut docx)
+        pages.update(mut made, mut docx, reading.content, Options {})
+        pages.finish(mut made, docx, reading.content)
+        if pages.page(mut made, docx, reading.content, 1) is .Some(page) { assert squeezed(page).starts_with("One") }
+        let node = docx.package.trees[docx.main].find(docx.body(), "t") ?? docx.body()
+        docx.package.trees[docx.main].set_text(node, "Uno")
+        reading.update(mut docx)
+        pages.update(mut made, mut docx, reading.content, Options {})
+        pages.finish(mut made, docx, reading.content)
+        if pages.page(mut made, docx, reading.content, 1) is .Some(page) { assert squeezed(page).starts_with("Uno") }
+    }
+}
+
+test "the number of the page in the text is the one it is on" {
+    let body = "${para("a")}$NEW_PAGE<w:p>${run("here ")}${field_of("PAGE", "7")}${run(" of ")}${field_of("NUMPAGES", "8")}</w:p>"
+    let placed = lay_body(body)?
+    assert squeezed(placed.pages[1]).contains("here 2 of 2")
+}
+
+test "tabs in headers that go to the middle and the right margin, whatever the style says" {
+    let tab = "<w:r><w:ptab w:relativeTo=\"margin\" w:alignment=\"center\" w:leader=\"none\"/></w:r>"
+    let right = "<w:r><w:ptab w:relativeTo=\"margin\" w:alignment=\"right\" w:leader=\"none\"/></w:r>"
+    let header = "<w:p><w:pPr><w:tabs><w:tab w:val=\"center\" w:pos=\"2000\"/><w:tab w:val=\"right\" w:pos=\"4000\"/></w:tabs></w:pPr>${run("left")}$tab${run("middle")}$right${run("right")}</w:p>"
+    let body = "${para("text")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/><w:pgSz w:w=\"16840\" w:h=\"11900\"/><w:pgMar w:top=\"1440\" w:right=\"1000\" w:bottom=\"1440\" w:left=\"1000\" w:header=\"720\" w:footer=\"720\"/></w:sectPr>"
+    let ops = lay(document_with(body, [("header", header)])?)?.pages[0].page.ops.clone()
+    assert is_close(end_of_text(ops, "right"), 792.0)
+    let .Some(middle) = spot_of(ops, "middle") else { assert false; return }
+    assert is_close((middle.x + end_of_text(ops, "middle")) / 2.0, 421.0)
+}
+
+const WATERMARK: str = "<w:p><w:r><w:pict><v:shape id=\"PowerPlusWaterMarkObject1\" type=\"#_x0000_t136\" style=\"position:absolute;margin-left:0;margin-top:0;width:400pt;height:100pt;rotation:315;z-index:-251658752;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin\" fillcolor=\"silver\" stroked=\"f\"><v:fill opacity=\".5\"/><v:textpath style=\"font-family:&quot;Calibri&quot;;font-size:1pt\" string=\"DRAFT\"/></v:shape></w:pict></w:r></w:p>"
+
+test "a watermark is behind the text, turned, and as large as it says" {
+    let body = "${para("text")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$PAGE</w:sectPr>"
+    let placed = lay(document_with(body, [("header", WATERMARK)])?)?
+    assert placed.notes == []
+    assert squeezed(placed.pages[0]) == "DRAFT text"
+    let .Some(start) = spot_of(placed.pages[0].page.ops, "DRAFT") else { assert false; return }
+    // It goes up from the lower left, around the middle of the page.
+    assert start.x > 140.0 && start.x < 215.0 && start.y > 500.0 && start.y < 580.0
+}
+
+test "borders of pages are only on the pages that have them" {
+    let borders = "<w:top w:val=\"single\" w:sz=\"8\" w:space=\"24\"/><w:bottom w:val=\"single\" w:sz=\"8\" w:space=\"24\"/>"
+    for (display, first, second) in [("firstPage", 2u64, 0u64), ("notFirstPage", 0u64, 2u64), ("allPages", 2u64, 2u64)] {
+        let body = "${para("a")}$NEW_PAGE${para("b")}<w:sectPr>$PAGE<w:pgBorders w:offsetFrom=\"page\" w:display=\"$display\">$borders</w:pgBorders></w:sectPr>"
+        let placed = lay_body(body)?
+        assert rules_on(placed.pages[0].page.ops).len() == first
+        assert rules_on(placed.pages[1].page.ops).len() == second
+    }
+}
+
+test "pages on the left have their margins the other way around" {
+    let margins = "<w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"720\" w:bottom=\"1440\" w:left=\"2160\" w:header=\"720\" w:footer=\"720\"/>"
+    let body = "${para("first")}$NEW_PAGE${para("second")}<w:sectPr><w:headerReference w:type=\"default\" r:id=\"rheader\"/>$margins</w:sectPr>"
+    let placed = lay(document_with(body, [("header", para("top")), ("settings", "<w:mirrorMargins/>")])?)?
+    for (page, word, x) in [(0u64, "first", 108.0f64), (1u64, "second", 36.0), (0u64, "top", 108.0), (1u64, "top", 36.0)] {
+        let .Some(at) = spot_of(placed.pages[page].page.ops, word) else { assert false; return }
+        assert is_close(at.x, x)
+    }
+}
+
+fn stands_at(stand: str) -> Vec<f64> fails { doc_files.Error, office_files.Error } {
+    let body = "${para("one")}${para("two")}${para("three")}$NEW_PAGE${para("four")}<w:sectPr>$PAGE<w:vAlign w:val=\"$stand\"/></w:sectPr>"
+    let placed = lay_body(body)?
+    let out: Vec<f64> = []
+    for word in ["one", "two", "three"] { if spot_of(placed.pages[0].page.ops, word) is .Some(at) { out.push(at.y) } }
+    if spot_of(placed.pages[1].page.ops, "four") is .Some(at) { out.push(at.y) }
+    out
+}
+
+test "text stands at the bottom of the page, or over all of it" {
+    let top = stands_at("top")?
+    let bottom = stands_at("bottom")?
+    let both = stands_at("both")?
+    assert bottom[0] - top[0] > 500.0 && is_close(bottom[1] - bottom[0], top[1] - top[0]) && bottom[3] > 690.0
+    assert is_close(both[0], top[0]) && both[1] - both[0] > 150.0 && is_close(both[3], top[3])
+}
+
+/// The numbers beside the text of a page, from top to bottom.
+fn numbers_on(page: PlacedPage, left: f64) -> str {
+    let out = ""
+    for op in page.page.ops {
+        if op is .Glyphs(g) { if g.x + g.width < left { out.push("${g.text} ") } }
+        if op is .Group(g) { for inner in g.ops { if inner is .Glyphs(o) { if o.x + o.width < left { out.push("${o.text} ") } } } }
+    }
+    out
+}
+
+fn numbers_by(rule: str, lines: str) -> Vec<str> fails { doc_files.Error, office_files.Error } {
+    let placed = lay_body("$lines<w:sectPr>$PAGE<w:lnNumType $rule/></w:sectPr>")?
+    [numbers_on(placed.pages[0], 70.0), numbers_on(placed.pages[1], 70.0)]
+}
+
+test "lines have numbers in the margin" {
+    let quiet = para_with("<w:suppressLineNumbers/>", "none")
+    let lines = "${para("a")}$quiet${table_of(row_of(cell_of(para("cell"))))}${para("b")}${para("c")}$NEW_PAGE${para("d")}${para("e")}"
+    assert numbers_by("w:countBy=\"1\"", lines)? == ["1 2 3 4 ", "1 2 "]
+    assert numbers_by("w:countBy=\"1\" w:restart=\"continuous\"", lines)? == ["1 2 3 4 ", "5 6 "]
+    assert numbers_by("w:countBy=\"2\" w:restart=\"continuous\" w:start=\"9\"", lines)? == ["10 12 ", "14 "]
+    let ends = "<w:p><w:pPr><w:sectPr><w:type w:val=\"continuous\"/>$PAGE<w:lnNumType w:countBy=\"1\" w:restart=\"continuous\"/></w:sectPr></w:pPr>${run("x")}</w:p>"
+    let placed = lay_body("${para("a")}$ends${para("b")}$NEW_PAGE${para("c")}<w:sectPr><w:type w:val=\"continuous\"/>$PAGE<w:lnNumType w:countBy=\"1\" w:restart=\"newSection\"/></w:sectPr>")?
+    assert numbers_on(placed.pages[0], 70.0) == "1 2 1 2 "
+    assert numbers_on(placed.pages[1], 70.0) == "3 "
+}
+
+fn heights_of(body: str, grid: str, settings: str) -> Vec<f64> fails { doc_files.Error, office_files.Error } {
+    let placed = lay(document_with("$body<w:sectPr>$PAGE$grid</w:sectPr>", [("settings", settings.clone())])?)?
+    [line.rect.h for line in placed.pages[0].lines]
+}
+
+test "lines are on the grid of the section" {
+    let grid = "<w:docGrid w:type=\"lines\" w:linePitch=\"400\"/>"
+    let off = para_with("<w:snapToGrid w:val=\"0\"/>", "off")
+    let body = "${para("a")}${para("b")}${para_with("<w:spacing w:line=\"360\" w:lineRule=\"auto\"/>", "c")}$off${para("d")}${table_of(row_of(cell_of(para("cell"))))}"
+    let plain = heights_of(body, "", "")?
+    let own = heights_of(body, grid, "")?
+    assert own[0] == 20.0 && own[1] == 20.0 && own[2] == 30.0 && own[3] == plain[3] && own[4] == 20.0 && own[5] == plain[5]
+    assert heights_of(body, grid, "<w:compat><w:adjustLineHeightInTable/></w:compat>")?[5] == 20.0
+    assert heights_of(body, "<w:docGrid w:linePitch=\"400\"/>", "")? == plain
+}
+
+test "columns from right to left begin on the right" {
+    let break_column = "<w:p><w:r><w:br w:type=\"column\"/></w:r>${run("second")}</w:p>"
+    let placed = lay_body("${para("first")}$break_column<w:sectPr>$PAGE<w:cols w:num=\"2\" w:space=\"720\"/><w:bidi/></w:sectPr>")?
+    let .Some(first) = spot_of(placed.pages[0].page.ops, "first") else { assert false; return }
+    let .Some(second) = spot_of(placed.pages[0].page.ops, "second") else { assert false; return }
+    assert is_close(second.x, 72.0) && is_close(first.x, 324.0)
+}
+
+test "tabs that are only a line go down beside the text" {
+    let placed = lay_body(para_with("<w:tabs><w:tab w:val=\"bar\" w:pos=\"1440\"/></w:tabs>", "text"))?
+    let count: u64 = 0
+    for op in placed.pages[0].page.ops {
+        if op is .Path(p) { if p.path.segments[0] is .Move(a) { if p.path.segments[1] is .Line(b) { if a.x == b.x && is_close(a.x, 144.0) && b.y > a.y + 5.0 { count += 1 } } } }
+    }
+    assert count == 1
+}
+
+fn wordy(text: u64, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to + 1 { out.push("k${text}n${i}z ") }
+    "<w:p>${small(out)}</w:p>"
+}
+
+test "text of a merged cell doesn't go past the page beside a table that ends with space" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let empty = para_with("<w:spacing w:before=\"229\" w:after=\"399\" w:line=\"591\" w:lineRule=\"auto\"/>", "")
+        let one = "<w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${table_of(row_of(cell_of(wordy(1, 1, 160))))}</w:tc>"
+        let two = "<w:tc><w:tcPr><w:vMerge/></w:tcPr></w:tc><w:tc>${table_of(row_of(cell_of("${wordy(2, 1, 72)}$empty")))}${wordy(3, 1, 78)}</w:tc>"
+        let body = "<w:tbl>${row_of(one)}${row_of(two)}</w:tbl><w:sectPr>$SMALL_PAGE<w:cols w:num=\"2\" w:equalWidth=\"0\"><w:col w:w=\"4000\"/></w:cols></w:sectPr>"
+        let docx = doc_files.Docx.open(document_with(body, [])?)?
+        let made = fonts()
+        assert wrong_with(mut made, mut docx, 4) == ""
+    }
+}
+
+test "a line beside the text says where something changed, when changes are shown" {
+    let change = "w:id=\"5\" w:author=\"A\" w:date=\"2024-01-01T00:00:00Z\""
+    let cell = cell_of("<w:p>${run("in a cell ")}<w:ins $change>${run("new")}</w:ins></w:p>")
+    let body = "${para("same")}<w:p>${run("old ")}<w:del $change><w:r><w:delText>gone</w:delText></w:r></w:del></w:p>${para("same")}${table_of(row_of(cell))}<w:sectPr>$PAGE</w:sectPr>"
+    let made = fonts()
+    for (is_shown, count) in [(true, 2u64), (false, 0)] {
+        let docx = doc_files.Docx.open(document_with(body, [])?)?
+        let page = provide { drawing_fonts.FontFiles.Nothing } { lay_out(mut made, mut docx, drawing.PageSelection {}, Options { places: true, show_changes: is_shown }) }.pages[0].clone()
+        let bars = [1u64 for p in page.page.ops if is_change_bar(p)]
+        assert bars.len() == count
+    }
+}
+
+fn is_change_bar(op: drawing.Op) -> bool {
+    let .Path(p) = op else { return false }
+    if p.path.segments.len() != 2 { return false }
+    if p.path.segments[0] is .Move(a) { if p.path.segments[1] is .Line(b) { return is_close(a.x, 58.0) && is_close(b.x, 58.0) && b.y > a.y + 5.0 } }
+    false
+}

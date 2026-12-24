@@ -6,7 +6,7 @@ namespace doc_layout
 const MAX_PAINTED: u64 = 48
 
 /// A page that was drawn, and what it was drawn from.
-struct Painted { id: u64, number: i64, total: u64, epoch: u64, has_places: bool, page: PlacedPage }
+struct Painted { id: u64, text: PageText, epoch: u64, has_places: bool, page: PlacedPage }
 
 /// What is on the pages that were asked for.
 pub struct Placed {
@@ -46,10 +46,13 @@ pub fn Pages.page(
     mut p: Pages, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, content: doc_files.Content, index: u64,
 ) -> Option<view PlacedPage> from { p } needs { drawing_fonts.FontFiles } {
     if index >= p.sheets.len() { return .None }
-    let (id, number, total) = (p.sheets[index].id, p.sheets[index].number, p.sheets.len())
+    let id = p.sheets[index].id
+    let s = Source { docx, content }
+    p.read_bands(s, index)
+    p.count_pages(s, index)
+    let text = p.page_text(s, index)
     let at: u64 = 0
-    while at < p.painted.len() && !(p.painted[at].id == id && p.painted[at].number == number && p.painted[at].total == total
-        && p.painted[at].epoch == p.epoch && p.painted[at].has_places == p.options.places) { at += 1 }
+    while at < p.painted.len() && !(p.painted[at].id == id && p.painted[at].text == text && p.painted[at].epoch == p.epoch && p.painted[at].has_places == p.options.places) { at += 1 }
     if at < p.painted.len() {
         if p.painted.try_remove(at) is .Some(known) {
             let kept = known.clone()
@@ -63,10 +66,10 @@ pub fn Pages.page(
         p.shown = Shelf.new()
         p.painted = []
     }
-    let page = p.paint_one(mut fonts, Source { docx, content }, index)
+    let page = p.paint_one(mut fonts, s, index)
     p.painted.retain { q => q.epoch == p.epoch && q.id != id }
     if p.painted.len() >= MAX_PAINTED { let _ = p.painted.try_remove(0) }
-    p.painted.push(Painted { id, number, total, epoch: p.epoch, has_places: p.options.places, page })
+    p.painted.push(Painted { id, text, epoch: p.epoch, has_places: p.options.places, page })
     .Some(p.painted[p.painted.len() - 1].page)
 }
 
@@ -118,7 +121,7 @@ fn Pages.has_objects(mut p: Pages, s: Source, index: u64) -> bool {
         if item.kind == .Object { return true }
         if p.block_at(s, sheet, item) is .Some(b) { if have_objects(p.blocks(s, item.note)[b..b + 1]) { return true } }
     }
-    for n in sheet.notes { if s.content.footnotes.get(n.id) is .Some(note) { if have_objects(note.blocks) { return true } } }
+    for n in sheet.notes { if s.content.footnotes.get(n.part.id) is .Some(note) { if have_objects(note.blocks) { return true } } }
     let .Some(which) = sheet.which else { return false }
     let section = p.section_of(index)
     let parts: Vec<str> = []
@@ -146,8 +149,7 @@ pub fn Pages.notes(p: Pages) -> Vec<str> {
     for sheet in p.sheets {
         for m in sheet.said { is_said[m.to_u64()] = true }
         for n in sheet.notes {
-            if n.is_cut { let _ = out.insert("Part of a very long footnote is not drawn.") }
-            if p.notes.get_view(n.id) is .Some(size) { for m in size.said { is_said[m.to_u64()] = true } }
+            if p.note_size(n.part.id, n.part.width, n.part.cut) is .Some(size) { for m in size.said { is_said[m.to_u64()] = true } }
         }
     }
     for i in 0..is_said.len() { if is_said[i] { let _ = out.insert(p.told.all[i].clone()) } }
@@ -160,6 +162,7 @@ struct DrawnPage {
     page: PlacedPage
     /// See [[Painter.wanted]].
     wanted: Vec<str>
+    missing: Vec<DrawingAt>
     /// What can't be drawn.
     said: Vec<str>
 }
@@ -169,8 +172,9 @@ fn Pages.paint_one(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, i
     needs { drawing_fonts.FontFiles } {
     p.make_ready_for(mut fonts, s, index)
     let drawn = fonts.with_reader() { mut r => p.draw_page(mut r, s, index) }
-    if !drawn.wanted.is_empty() {
+    if !drawn.wanted.is_empty() || !drawn.missing.is_empty() {
         for part in drawn.wanted { p.shown.read(mut fonts, s.docx, part) }
+        for at in drawn.missing { p.shown.read_drawing(mut fonts, s.docx, at) }
         drawn = fonts.with_reader() { mut r => p.draw_page(mut r, s, index) }
     }
     p.keep_drawn(index, move drawn)
@@ -196,16 +200,21 @@ fn Pages.make_ready_for(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Sour
         p.ensure(mut fonts, s, BlockAt { note, block }, width) catch { Halt { .. } => continue }
     }
     for i in 0..p.sheets[index].notes.len() {
-        let (id, width) = (p.sheets[index].notes[i].id.clone(), p.sheets[index].notes[i].width)
-        p.ensure_note(mut fonts, s, id, width)
+        let part = p.sheets[index].notes[i].part.clone()
+        p.ensure_note(mut fonts, s, part.id, part.width, part.cut)
     }
-    if p.sheets[index].which is .Some(which) {
-        let header = part_for(p.section_of(index), which, .Header)
-        let footer = part_for(p.section_of(index), which, .Footer)
-        if header is .Some(part) { let _ = p.band_of(s, part) }
-        if footer is .Some(part) { let _ = p.band_of(s, part) }
-    }
+    p.read_bands(s, index)
+    p.count_pages(s, index)
     let _ = p.told.take()
+}
+
+/// Reads the header and the footer of a page, if nobody did before.
+fn Pages.read_bands(mut p: Pages, s: Source, index: u64) {
+    let .Some(which) = p.sheets[index].which else { return }
+    let header = part_for(p.section_of(index), which, .Header)
+    let footer = part_for(p.section_of(index), which, .Footer)
+    if header is .Some(part) { let _ = p.band_of(s, part) }
+    if footer is .Some(part) { let _ = p.band_of(s, part) }
 }
 
 /// Whether [[Pages.make_ready_for]] has nothing to do for a page.
@@ -215,17 +224,17 @@ fn Pages.is_ready_for(p: Pages, s: Source, index: u64) -> bool {
         if item.kind == .Object { continue }
         if p.block_at(s, sheet, item) is .Some(block) {
             let e = p.entry(BlockAt { note: item.note, block })
-            if !e.is_known || e.width != item.width { return false }
+            if !e.is_known || e.width != item.width || e.pitch != p.pitch_at(BlockAt { note: item.note, block }) { return false }
         }
     }
-    for n in sheet.notes { if p.notes.get_view(n.id) is .Some(size) { if size.width != n.width { return false } } }
+    for n in sheet.notes { if p.note_size(n.part.id, n.part.width, n.part.cut).is_none() { return false } }
     true
 }
 
 /// Draws a page that is ready, without changing anything.
 fn Pages.draw_page(p: Pages, mut fonts: drawing_text.FontReader, s: Source, index: u64) -> DrawnPage {
     let section = p.section_of(index)
-    let c = Painter { found: p.shown.found, frame: Frame.of(section), has_places: p.options.places }
+    let c = Painter { chains: p.chains_on(s, index), main: s.docx.main, found: p.shown.found, drawings: p.shown.drawings, frame: p.frame_of(p.sheets[index].section, p.sheets[index].number), has_places: p.options.places }
     p.draw(mut fonts, s, index, mut c)
     let page = drawing.Page { width: section.width, height: section.height }
     c.go_to(.Under)
@@ -233,42 +242,104 @@ fn Pages.draw_page(p: Pages, mut fonts: drawing_text.FontReader, s: Source, inde
     for i in 1..4 { page.ops.append_move(std.mem.take(mut c.layers[i])) }
     DrawnPage {
         page: PlacedPage { index, number: p.number(index) ?? "", page, lines: std.mem.take(mut c.lines), boxes: std.mem.take(mut c.boxes) },
-        wanted: std.mem.take(mut c.wanted), said: std.mem.take(mut c.told.all),
+        wanted: std.mem.take(mut c.wanted), missing: std.mem.take(mut c.missing), said: std.mem.take(mut c.told.all),
     }
 }
 
 fn Pages.draw(p: Pages, mut fonts: drawing_text.FontReader, s: Source, index: u64, mut c: Painter) {
     let sheet = p.sheets[index]
     let section = p.section_of(index)
-    let env = p.env(s)
+    c.page = .Some(p.page_text(s, index))
     if sheet.which is .Some(which) {
-        let page = PageText { number: p.number(index) ?? "", total: "${p.sheets.len()}" }
-        let context = Context { page: .Some(page) }
-        for side in [Side.Header, Side.Footer] { p.draw_band(mut fonts, env, section, which, side, context, mut c) }
+        let context = Context { page: c.page.clone() }
+        for side in [Side.Header, Side.Footer] { p.draw_band(mut fonts, s, sheet, which, side, context, mut c) }
     }
+    c.change_bars()
     c.go_to(.Main)
-    let room = sheet.bottom - sheet.notes_height - sheet.used
-    let shift = if section.is_centered && sheet.floats.is_empty() && room > 1.0 { room / 2.0 } else { 0.0 }
-    for item in sheet.items { p.draw_item(mut fonts, s, sheet, item, shift, mut c) }
+    let shifts = p.shifts_of(index)
+    let end: f64 = 0.0
+    let is_even = true
+    for shift in shifts {
+        if shift != shifts[0] { is_even = false }
+        end = std.f64.max(end, shift)
+    }
+    let has_numbers = p.has_line_numbers()
+    let baselines: Vec<Vec<f64>> = []
+    for i in 0..sheet.items.len() {
+        let outer: Vec<drawing.Op> = if is_even { [] } else { std.mem.take(mut c.ops) }
+        c.is_counting = has_numbers && sheet.items[i].note == 0
+        c.baselines = []
+        p.draw_item(mut fonts, s, sheet, sheet.items[i], shifts[i], mut c)
+        c.change_bars()
+        c.is_counting = false
+        if has_numbers { baselines.push(std.mem.take(mut c.baselines)) }
+        if !is_even && has_numbers { for y in mut baselines[i] { y += shifts[i] } }
+        if !is_even { c.end_group(move outer, drawing.Transform.translate(0.0, shifts[i]), .None) }
+    }
+    if has_numbers { c.line_numbers(mut fonts, p, s, index, baselines) }
     for r in sheet.rules {
         c.ops.push(drawing.Op.line(drawing.Point.at(r.x, r.top), drawing.Point.at(r.x, r.bottom), drawing.Stroke { color: drawing.BLACK, width: 0.5 }))
     }
-    if shift > 0.0 { c.end_group([], drawing.Transform.translate(0.0, shift), .None) }
-    p.draw_notes(mut fonts, s, sheet, section, mut c)
-    c.page_borders(section)
+    if is_even && end > 0.0 { c.end_group([], drawing.Transform.translate(0.0, end), .None) }
+    p.draw_notes(mut fonts, s, sheet, end, mut c)
+    c.change_bars()
+    c.page_borders(section, p.look_of_section(sheet.section), sheet.which, p.margin_left(sheet.section, sheet.number), c.page_place())
 }
+
+/// How far each item of a page goes down, as the section says where the text is on a page that isn't full.
+fn Pages.shifts_of(p: Pages, index: u64) -> Vec<f64> {
+    let sheet = p.sheets[index]
+    let out: Vec<f64> = Vec.filled(sheet.items.len(), 0.0)
+    let notes: f64 = 0.0
+    for a in sheet.areas { notes = std.f64.max(notes, sheet.bottom - a.bottom + a.height) }
+    let room = sheet.bottom - notes - sheet.used
+    if !sheet.floats.is_empty() || !(room > 1.0) { return out }
+    match p.look_of_section(sheet.section).stand {
+        .Top => return out
+        .Center => for shift in mut out { shift = room / 2.0 }
+        .Bottom => for shift in mut out { shift = room }
+        .Spread => {
+            // The last page of a section and columns stay as they are.
+            if index + 1 >= p.sheets.len() || p.section_of(index).columns.len() > 1 { return out }
+            if p.sheets[index + 1].section != sheet.section { return out }
+            let (block, count): (u64, u64) = (NONE, 0)
+            for i in 0..out.len() {
+                if i > 0 && (sheet.items[i].block != block || sheet.items[i].note != sheet.items[i - 1].note) { count += 1 }
+                block = sheet.items[i].block
+                out[i] = count.to_f64()
+            }
+            if count > 0 { for shift in mut out { shift *= room / count.to_f64() } }
+        }
+    }
+    out
+}
+
+/// The place of the page in its section.
+fn Painter.page_place(c: Painter) -> u64 { if c.page is .Some(page) { page.place } else { 0 } }
 
 /// Draws a header or a footer.
 fn Pages.draw_band(
-    p: Pages, mut fonts: drawing_text.FontReader, env: Env, section: doc_files.Section, which: doc_files.Which, side: Side, context: Context, mut c: Painter,
+    p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, which: doc_files.Which, side: Side, context: Context, mut c: Painter,
 ) {
+    let section = p.sections[std.num.min(sheet.section, p.sections.len() - 1)]
+    let left = p.margin_left(sheet.section, sheet.number)
     let .Some(part) = part_for(section, which, side) else { return }
     for band in p.bands {
         if band.part != part { continue }
+        let env = p.env(s, 0).in_tree(s, band.tree)
         let width = text_width(section)
         let size = measure_blocks(mut fonts, mut c.told, env, band.blocks, width, context, 0)
-        let top = if side == .Header { section.header_distance } else { section.height - section.footer_distance - size.height }
-        c.blocks(mut fonts, env, band.blocks, size, Spot.at(0), Spot.at(size.strips.len()), section.margins.left, top, width, context)
+        let top = if side == .Header { section.header_distance } else { section.height - section.footer_distance - size.text_height() }
+        c.blocks(mut fonts, env, band.blocks, size, Spot.at(0), Spot.at(size.strips.len()), left, top, width, context)
+        for f in band.frames {
+            let y = top
+            for i in 0..size.strips.len() {
+                if size.strips[i].block.to_u64() < f.before { continue }
+                y = top + size.end_of(i) + size.strips[i].gap
+                break
+            }
+            c.band_frame(mut fonts, env, f, left, width, y, context)
+        }
         return
     }
 }
@@ -301,8 +372,13 @@ fn Pages.shift_of(p: Pages, s: Source, sheet: Sheet, item: Item, shift: f64) -> 
 }
 
 fn Pages.draw_item_at(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, item: Item, y: f64, mut c: Painter) {
+    if item.kind == .Edge {
+        let kind: EdgeKind = if item.piece % 3 == EdgeKind.Start.place() { .Start } else { .Rest }
+        let _ = c.note_edge(mut fonts, p.env(s, 0).in_tree(s, p.edges[item.piece].tree), p.edges[item.piece], kind, item.x, y, item.width)
+        return
+    }
     let .Some(block) = p.block_at(s, sheet, item) else { return }
-    let (env, context) = (p.env(s), p.context_of(item.note))
+    let (env, context) = (p.env(s, item.note).on_grid(p.pitch_at(BlockAt { note: item.note, block })), p.context_of(item.note))
     let e = p.entry(BlockAt { note: item.note, block })
     let blocks = p.blocks(s, item.note)
     if blocks[block].table() is .Some(t) {
@@ -316,6 +392,15 @@ fn Pages.draw_item_at(p: Pages, mut fonts: drawing_text.FontReader, s: Source, s
                 x: item.x, y, width: item.width, first: item.first, end: item.end, is_start: item.is_start, is_end: item.is_end, top: item.top,
                 bottom: item.bottom, is_joined: item.is_joined, has_anchored: false,
             }
+            if item.shape == NONE && item.is_start && item.is_end && has_page_fields(para) {
+                // The numbers in the file are from another time. New ones count when the lines stay where they are.
+                let own = Context { page: c.page.clone(), note: context.note.clone(), background: context.background }
+                let size = measure_para(mut fonts, env, para, item.width, own)
+                if size.lines.len() == e.para.lines.len() {
+                    c.para(mut fonts, env, para, size.shape, place, own)
+                    return
+                }
+            }
             if item.shape == NONE { c.para(mut fonts, env, para, e.para.shape, place, context) } else {
                 c.para(mut fonts, env, para, sheet.shapes[item.shape], place, context)
             }
@@ -326,45 +411,64 @@ fn Pages.draw_item_at(p: Pages, mut fonts: drawing_text.FontReader, s: Source, s
             c.object(mut fonts, env, para, item.piece, drawing.Rect { x: item.x, y, w: item.width, h: item.height }, context)
             c.go_to(.Main)
         }
-        .Rows => {}
+        .Rows | .Edge => {}
     }
 }
 
-fn Pages.draw_notes(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, section: doc_files.Section, mut c: Painter)
-    {
-    if sheet.notes.is_empty() { return }
-    let left = section.margins.left
-    let y = sheet.bottom - sheet.notes_height
-    let end = left + std.f64.min(text_width(section), 144.0)
-    let line = drawing.Op.line(
-        drawing.Point.at(left, y + NOTE_RULE / 2.0), drawing.Point.at(end, y + NOTE_RULE / 2.0), drawing.Stroke { color: drawing.BLACK, width: 0.5 },
-    )
-    c.ops.push(line)
-    y += NOTE_RULE
-    for n in sheet.notes {
-        let .Some(size) = p.notes.get_view(n.id) else { continue }
-        let count = std.num.min(n.count, size.size.strips.len())
-        if s.content.footnotes.get(n.id) is .Some(note) {
-            let context = Context { note: p.marks.of(true, n.id) }
-            c.blocks(mut fonts, p.env(s), note.blocks, size.size, Spot.at(0), Spot.at(count), left, y, n.width, context)
+/// The sizes of a note on a page. None when the note is another one now, and the page is from before.
+fn Pages.placed_size(p: Pages, note: doc_files.Note, n: PlacedNote) -> Option<view NoteSize> from { p } {
+    if n.part.key != key_of(note.blocks) || n.part.mark != p.marks.of(true, n.part.id) { return .None }
+    p.note_size(n.part.id, n.part.width, n.part.cut)
+}
+
+fn Pages.draw_notes(p: Pages, mut fonts: drawing_text.FontReader, s: Source, sheet: Sheet, shift: f64, mut c: Painter) {
+    let env = p.env(s, 0).in_tree(s, p.foot_tree)
+    let next: u64 = 0
+    for i in 0..sheet.areas.len() {
+        let a = sheet.areas[i]
+        let y = a.begin(shift, sheet.top)
+        let kind: EdgeKind = if a.is_rest { .Rest } else { .Start }
+        y += c.note_edge(mut fonts, env, p.edges[edge_place(true, kind)], kind, a.x, y, a.width)
+        while next < sheet.notes.len() && sheet.notes[next].area == i {
+            let n = sheet.notes[next]
+            next += 1
+            let .Some(note) = s.content.footnotes.get(n.part.id) else { continue }
+            let .Some(size) = p.placed_size(note, n) else { continue }
+            let context = Context { note: p.marks.of(true, n.part.id) }
+            c.blocks(mut fonts, env, note.blocks, size.size, n.part.from, n.end, a.x, y, n.part.width, context)
+            y += size.size.height_between(n.part.from, n.end)
         }
-        y += size.size.end_of(count)
+        if a.is_open { let _ = c.note_edge(mut fonts, env, p.edges[edge_place(true, .Notice)], .Notice, a.x, y, a.width) }
     }
 }
 
-/// Draws the borders around the page.
-fn Painter.page_borders(mut c: Painter, section: doc_files.Section) {
+/// Draws the borders around the page. `left` is where the text begins, and `place` which page of its section it is.
+fn Painter.page_borders(
+    mut c: Painter, section: doc_files.Section, look: SectionLook, which: Option<doc_files.Which>, left: f64, place: u64,
+) {
+    if (look.bordered == .First && place > 0) || (look.bordered == .Later && place == 0) { return }
     let b = section.borders
     let m = section.margins
-    let (left, top, right, bottom) = if section.is_border_from_text {
-        (m.left - room_of(b.left), m.top - room_of(b.top), section.width - m.right + room_of(b.right), section.height - m.bottom + room_of(b.bottom))
+    let area = if section.is_border_from_text {
+        let (top, bottom) = (m.top, section.height - m.bottom)
+        if which is .Some(w) {
+            if look.has_header_in && part_for(section, w, .Header).is_some() { top = std.f64.min(top, section.header_distance) }
+            if look.has_footer_in && part_for(section, w, .Footer).is_some() { bottom = std.f64.max(bottom, section.height - section.footer_distance) }
+        }
+        let right = left + text_width(section)
+        drawing.Rect {
+            x: left - room_of(b.left), y: top - room_of(b.top), w: right + room_of(b.right) - left + room_of(b.left), h: bottom + room_of(b.bottom) - top + room_of(b.top),
+        }
     } else {
-        (room_of(b.left), room_of(b.top), section.width - room_of(b.right), section.height - room_of(b.bottom))
+        drawing.Rect {
+            x: room_of(b.left), y: room_of(b.top), w: section.width - room_of(b.right) - room_of(b.left), h: section.height - room_of(b.bottom) - room_of(b.top),
+        }
     }
-    c.border(b.top, drawing.Point.at(left, top), drawing.Point.at(right, top))
-    c.border(b.bottom, drawing.Point.at(left, bottom), drawing.Point.at(right, bottom))
-    c.border(b.left, drawing.Point.at(left, top), drawing.Point.at(left, bottom))
-    c.border(b.right, drawing.Point.at(right, top), drawing.Point.at(right, bottom))
+    let (from, end) = (drawing.Point.at(area.x, area.y), drawing.Point.at(area.x + area.w, area.y + area.h))
+    c.border(b.top, from, drawing.Point.at(end.x, from.y))
+    c.border(b.bottom, drawing.Point.at(from.x, end.y), end)
+    c.border(b.left, from, drawing.Point.at(from.x, end.y))
+    c.border(b.right, drawing.Point.at(end.x, from.y), end)
 }
 
 fn room_of(border: Option<doc_files.Border>) -> f64 { if border is .Some(b) { b.space + b.width / 2.0 } else { 0.0 } }
@@ -385,9 +489,9 @@ pub fn Pages.starts(p: Pages, content: doc_files.Content) -> std.BTreeMap<str, u
         let sheet = p.sheets[i]
         p.each_on(content, sheet) { para, is_start => if is_start && !out.contains(para.id) { out.insert(para.id.clone(), i) } }
         for n in sheet.notes {
-            let .Some(size) = p.notes.get_view(n.id) else { continue }
-            let .Some(note) = content.footnotes.get(n.id) else { continue }
-            each_in(note.blocks, size.size, Spot.at(0), Spot.at(n.count)) { para, is_start => if is_start && !out.contains(para.id) { out.insert(para.id.clone(), i) } }
+            let .Some(note) = content.footnotes.get(n.part.id) else { continue }
+            let .Some(size) = p.placed_size(note, n) else { continue }
+            each_in(note.blocks, size.size, n.part.from, n.end) { para, is_start => if is_start && !out.contains(para.id) { out.insert(para.id.clone(), i) } }
         }
     }
     out
@@ -398,7 +502,7 @@ fn Pages.each_on(p: Pages, content: doc_files.Content, sheet: Sheet, visit: (doc
     for item in sheet.items {
         if item.block == NONE || item.kind == .Object || item.note > p.end_ids.len() { continue }
         let block = if item.note == 0 { sheet.first + item.block } else { item.block }
-        if item.note == 0 { p.each_of(content.blocks, item, block, visit) } else if content.endnotes.get(p.end_ids[item.note - 1]) is .Some(n) {
+        if item.note == 0 { p.each_of(content.blocks, item, block, visit) } else if note_in(content, p.end_ids[item.note - 1]) is .Some(n) {
             p.each_of(n.blocks, item, block, visit)
         }
     }

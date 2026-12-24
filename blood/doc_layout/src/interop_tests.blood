@@ -145,6 +145,16 @@ fn Dump.page(mut d: Dump, p: PlacedPage, book: drawing_fonts.FontBook, pictures:
 fn dump(file: Vec<u8>, options: Options, is_every: bool) -> str fails { doc_files.Error } {
     provide { drawing_fonts.FontFiles.Nothing } {
         let docx = doc_files.Docx.open(file.clone())?
+        // Rust draws text in cells across and says so, leaves out small text above words, and has text on one side of a picture, which
+        // it takes for a box. Everything else is compared as if that was meant.
+        for node in elements_in(docx.package.trees[docx.main], docx.body()) {
+            let name = "${docx.package.trees[docx.main].tag(node)}"
+            match name {
+                "textDirection" | "rt" | "wp:wrapPolygon" => docx.package.trees[docx.main].detach(node)
+                "wp:wrapSquare" | "wp:wrapTight" | "wp:wrapThrough" => docx.package.trees[docx.main].set_attr(node, "wrapText", "largest")
+                _ => {}
+            }
+        }
         let made = fonts()
         let content = docx.content()
         let pages = Pages.all(mut made, mut docx, content, options)
@@ -173,12 +183,28 @@ fn is_near(a: str, b: str) -> bool {
 fn is_other(name: str, line: u64) -> bool {
     match name {
         // The first line of text from right to left has its indent on the right.
-        "read-text" => line == 14
+        // And the line above notes is where the file has it. A tab can go to the right margin, whatever the paragraph says.
+        "read-text" => line == 14 || line == 63 || line == 65 || line == 71 || line == 81 || line == 86
+        "read-text.shown" => line == 14 || line == 63 || line == 65 || line == 71 || line == 91 || line == 96
+        // The number of the page in the text is the one that the text is on.
+        "read-fields" => line == 15 || line == 21 || line == 22 || line == 34
+        // The messages say something else about shapes of older versions.
+        "read-drawings" => line >= 5 && line <= 7
         // A table in a cell without widths of columns is as wide as its text.
-        "read-tables" => line == 298 || line == 299
+        "read-tables" => line == 297 || line == 298
         // The number of a list is beside its text, also where that is centered.
         "tabs-and-lists" => line == 15
         _ => false
+    }
+}
+
+/// The place of the line above endnotes, which Rust doesn't draw.
+fn line_above_endnotes(name: str) -> Option<u64> {
+    match name {
+        "read-text" => .Some(79)
+        "read-text.shown" => .Some(89)
+        "notes" => .Some(118)
+        _ => .None
     }
 }
 
@@ -216,13 +242,28 @@ fn lines_of(text: str, centered: Option<str>) -> Vec<str> {
     out
 }
 
+/// The texts of all pages without their places, in no order.
+fn texts_of(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words[0] != "g" { continue }
+        words[4] = "-"
+        out.push(std.text.join(words, " "))
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
 /// The first lines that are different. Empty when none are.
-fn text_difference(made: str, wanted: str, name: str) -> str {
+fn text_difference(made: str, wanted: str, name: str, id: str) -> str {
     let centered = centered_page(name)
     let (a, b) = (lines_of(made, centered), lines_of(wanted, centered))
+    // Rust moves a line to the next page when its note doesn't fit below it. Here the note begins on the same page.
+    if name == "a-long-note" { return if texts_of(made) == texts_of(wanted) { "" } else { "other texts" } }
     for i in 0..std.num.max(a.len(), b.len()) {
         if i >= a.len() || i >= b.len() { return "${a.len()} for ${b.len()} lines" }
-        if a[i] == b[i] || is_other(name, i + 1) { continue }
+        if a[i] == b[i] || is_other(id, i + 1) { continue }
         let (x, y) = (a[i].split(" "), b[i].split(" "))
         let is_same = x.len() == y.len()
         for k in 0..x.len() { if is_same { is_same = is_near(x[k], y[k]) } }
@@ -235,7 +276,16 @@ fn text_difference(made: str, wanted: str, name: str) -> str {
 fn compare(name: str, options: Options, suffix: str) -> str
     needs { std.sys.Fs } fails { doc_files.Error, std.sys.IoError, std.Malformed } {
     let made = dump(office_fixtures.bytes("$INTEROP$name.docx")?, options, name == "paragraphs" || name == "tabs-and-lists")?
-    let other = text_difference(made, office_fixtures.text("$INTEROP$name$suffix.txt")?, name)
+    // Rust draws no line beside changed text.
+    if options.show_changes { made = std.text.join([line.clone() for line in made.lines() if !line.starts_with("path 58.00 ")], "\n") }
+    if line_above_endnotes("$name$suffix") is .Some(at) {
+        let lines = made.lines()
+        assert lines.try_remove(at) is .Some(line) && line.starts_with("path 72.00 ")
+        made = std.text.join(lines, "\n")
+    }
+    let wanted = office_fixtures.text("$INTEROP$name$suffix.txt")?
+    if name == "read-tables" { wanted = wanted.replace("note Sideways text in table cells is drawn across.\n", "") }
+    let other = text_difference(made, wanted, name, "$name$suffix")
     if other == "" { "" } else { "$name$suffix, $other" }
 }
 

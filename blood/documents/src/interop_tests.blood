@@ -256,7 +256,7 @@ test "documents of doc_layout read as in Rust" {
         for name in std.text.split_whitespace(office_fixtures.text("${INTEROP}doc_layout/names.txt")?) {
             files.push(Sample { name: "$name", bytes: office_fixtures.bytes("${INTEROP}doc_layout/$name.docx")? })
         }
-        assert differences("doc_layout.txt", files, true)? == ""
+        assert without_pages_of(differences("doc_layout.txt", files, true)?, []) == ""
     }
 }
 
@@ -275,13 +275,25 @@ test "rich text reads as in Rust" {
     }
 }
 
-/// Differences without those in the pages of some files. The text of their merged cells goes on over more pages than in Rust,
+/// Whether a difference is one in the pages of this file.
+fn is_about_pages(line: str, name: str) -> bool {
+    for what in [", outline: ", ", pages ", ": asked for pages "] { if line.starts_with("$name$what") { return true } }
+    // With more pages there are more questions about them.
+    line.starts_with("$name: ") && line.contains(" answers, and not ")
+}
+
+/// Files with other pages than in Rust, as in Word: a footnote goes on over pages, a note with its own mark has no number before
+/// its text, and a row is high enough for a picture that text goes around.
+const OTHER_PAGES: [str; 3] = ["a-long-note", "early_0.doc", "wild_4.doc"]
+
+/// Differences without those in the pages of [[OTHER_PAGES]] and of some more files. The text of their merged cells goes on over more pages than in Rust,
 /// where it is lost.
 fn without_pages_of(all: str, names: [str]) -> str {
     let out = ""
     for line in all.lines() {
         let is_left_out = false
-        for name in names { for what in [", outline: ", ", pages ", ": asked for pages "] { is_left_out = is_left_out || line.starts_with("$name$what") } }
+        for name in names { is_left_out = is_left_out || is_about_pages(line, name) }
+        for name in OTHER_PAGES { is_left_out = is_left_out || is_about_pages(line, name) }
         if !is_left_out { out.push("$line\n") }
     }
     out

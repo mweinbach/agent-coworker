@@ -1,0 +1,100 @@
+/// Boxes in lines, and drawings by steps.
+namespace doc_layout
+
+fn ruby_with(base: str, above: str, props: str) -> str {
+    "<w:r><w:ruby><w:rubyPr>$props</w:rubyPr><w:rt><w:r><w:t>$above</w:t></w:r></w:rt><w:rubyBase><w:r><w:rPr><w:sz w:val=\"24\"/></w:rPr><w:t>$base</w:t></w:r></w:rubyBase></w:ruby></w:r>"
+}
+
+const RAISED: str = "<w:hps w:val=\"12\"/><w:hpsRaise w:val=\"22\"/>"
+
+/// The glyphs with this text and where they are on the page.
+fn glyphs_of(ops: Vec<drawing.Op>, text: str, x: f64, y: f64) -> Option<(f64, f64, f64)> {
+    for op in ops {
+        match op {
+            .Glyphs(g) => if g.text == text { return .Some((x + g.x, y + g.y, g.size)) }
+            .Group(g) => if glyphs_of(g.ops, text, x + g.transform.tx, y + g.transform.ty) is .Some(found) { return .Some(found) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn slant() -> drawing.Op {
+    drawing.Op.line(drawing.Point.at(0.0, 0.0), drawing.Point.at(30.0, 70.0), drawing.Stroke { color: drawing.BLACK, width: 1.0 })
+}
+
+test "small text is above the text that it belongs to, and the line has room for it" {
+    let page = lay_body("<w:p>${run("before ")}${ruby_with("Tokyo", "abc", RAISED)}${run(" after")}</w:p>${para("next")}<w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+    let .Some(own) = glyphs_of(page.page.ops, "Tokyo", 0.0, 0.0) else { assert false; return }
+    let .Some(over) = glyphs_of(page.page.ops, "abc", 0.0, 0.0) else { assert false; return }
+    assert own.2 == 12.0 && over.2 == 6.0 && is_close(own.1 - over.1, 11.0) && over.0 > own.0
+    assert is_close(own.1, page.lines[0].baseline)
+    assert page.lines[0].rect.h > page.lines[1].rect.h + 3.0
+    // Text that is copied from the page is in its order.
+    assert text_on(page.page.ops).replace(MAY_END, "").starts_with("before  abc Tokyo   after ")
+    // There is a place for a caret between all letters.
+    let carets = page.lines[0].carets
+    assert carets.len() == "before Tokyo after".len() + 1
+    for i in 1..carets.len() { assert carets[i].x > carets[i - 1].x && carets[i].at == i }
+}
+
+test "lines end between boxes, and none is split or lost" {
+    let many = times(80, ruby_with("Tokyo", "abc", RAISED))
+    let placed = lay_body("<w:p>$many</w:p><w:sectPr>$PAGE</w:sectPr>")?
+    let page = placed.pages[0].clone()
+    assert page.lines.len() > 2
+    for line in page.lines { assert line.rect.x + line.rect.w <= 540.5 && (line.end - line.start) % 5 == 0 }
+    assert text_on(page.page.ops).split("Tokyo").len() == 81 && text_on(page.page.ops).split("abc").len() == 81
+}
+
+test "text with small text above it that is wider than a line goes on over lines as other text does" {
+    let page = lay_body("<w:p>${ruby_with(times(60, "Tokyo "), "abc", RAISED)}</w:p><w:sectPr>$PAGE</w:sectPr>")?.pages[0].clone()
+    assert page.lines.len() > 2 && text_on(page.page.ops).split("Tokyo").len() == 61
+    for line in page.lines { assert line.rect.x + line.rect.w <= 540.5 }
+}
+
+test "a box is as deep as it says, and lines end after it when it says so" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let made = fonts()
+        let shown = Shown {}
+        let style = drawing_text.TextStyle { size: 10.0 }
+        let one = LineBox { width: 30.0, height: 70.0, baseline: 40.0, ops: [slant()], may_end: false, ends_line: true }
+        let other = LineBox { width: 30.0, height: 20.0, baseline: 15.0, ops: [], may_end: true }
+        shown.styles.push(style.clone())
+        shown.add("ab", 0, 2)
+        shown.add_boxes([one, other], style, 2, 5)
+        shown.styles.push(style.clone())
+        shown.add("cd", 5, 7)
+        let layout = made.with_reader() { mut r => r.layout(shown.runs(0, shown.text.len()), drawing_text.ParagraphOptions { width: .Some(400.0) }) }
+        assert layout.lines.len() == 2
+        let line = layout.lines[0]
+        assert line.baseline - line.top >= 40.0 && line.height >= 70.0 && line.height < 75.0
+        let out: Vec<drawing.Op> = []
+        shown.draw_boxes(line.objects, drawing.Point.at(5.0, 6.0), 0, mut out)
+        assert out.len() == 1
+        // All that comes from the boxes is between the same places of the document.
+        assert shown.source(shown.text.len() - 2) == 5 && shown.source(1) == 1
+    }
+}
+
+test "a drawing by steps is in the place of its gray box, until its part changes" {
+    let chart = "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"1270000\" cy=\"635000\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId5\"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let docx = doc_files.Docx.open(document_with("$chart<w:sectPr>$PAGE</w:sectPr>", [])?)?
+        let content = docx.content()
+        let made = fonts()
+        let pages = Pages.all(mut made, mut docx, content, WITH_PLACES)
+        assert pages.page(mut made, docx, content, 0).is_some()
+        assert pages.notes() == ["A chart is drawn as a gray box."] && pages.shown.drawings.len() == 1
+        let key = pages.shown.drawings.keys_cloned()[0].clone()
+        pages.shown.drawings.insert(key, .Some([slant()]))
+        pages.painted = []
+        let .Some(after) = pages.page(mut made, docx, content, 0) else { assert false; return }
+        let ops = after.page.ops.clone()
+        let is_found = false
+        for op in ops { if op is .Group(g) { if g.transform.tx == 72.0 && g.transform.ty >= 72.0 { is_found = true } } }
+        assert is_found && pages.notes().is_empty()
+        assert !pages.shown.forget(["word/document.xml"], "word/document.xml") && pages.shown.forget(["word/charts/chart1.xml"], "word/document.xml")
+        assert pages.shown.drawings.len() == 0
+    }
+}

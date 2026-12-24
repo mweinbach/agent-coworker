@@ -9,7 +9,6 @@ const MAX_FITTED_CELLS: u64 = 1500
 const LEAST_UNKNOWN: f64 = 18.0
 const WIDER_THAN_PAGES: f64 = 2000.0
 
-const SIDEWAYS: str = "Sideways text in table cells is drawn across."
 /// No cell.
 const NOWHERE: CellPlace = CellPlace { row: 0xffff_ffff, cell: 0xffff_ffff }
 
@@ -31,6 +30,8 @@ struct CellSize {
     background: Option<drawing.Color>
     /// How many rows it has. 0 for one that is a part of another.
     rows: u64
+    /// Which way its text goes. All of that is in the first strip then.
+    turn: Turn = .Across
 }
 
 struct RowSize {
@@ -45,7 +46,8 @@ struct RowSize {
     stamp: u64
     /// Whether no cell in it is one with others above or below.
     is_plain: bool
-    has_vertical: bool
+    /// Whether text that should go down or up is drawn across.
+    is_sideways: bool
     has_notes: bool
     /// Whether cells of it are in the table after a change now. When that change isn't laid out to its end, they are missing here.
     is_taken: bool = false
@@ -77,6 +79,8 @@ struct TableSize {
     ahead: Vec<BlocksSize> = []
     /// By the order of the cells, when the table is fitted to them.
     fits: Vec<CellFit> = []
+    /// Whether a cell refers to a footnote. Known as soon as all rows are there.
+    has_notes: bool = false
 }
 
 fn Grid.place(g: Grid, column: u64) -> u64 {
@@ -220,21 +224,31 @@ fn shared_widths(least: Vec<f64>, most: Vec<f64>, target: Option<f64>, available
     out
 }
 
+/// Says what is in a cell, and which way it goes.
+fn fit_key(env: Env, cell: doc_files.Cell) -> u64 {
+    let key = key_of(cell.blocks)
+    match turn_of(env, cell) {
+        .Across => key
+        .Down => if key == 0 { 0 } else { mixed(key, 1) }
+        .Up => if key == 0 { 0 } else { mixed(key, 2) }
+    }
+}
+
 /// What a cell asks for, without the room around it.
 fn fit_of(mut fonts: drawing_text.FontReader, mut told: Told, env: Env, cell: doc_files.Cell, depth: u64) -> CellFit {
-    let out = CellFit { key: key_of(cell.blocks), least: 0.0, most: 0.0 }
+    let out = CellFit { key: fit_key(env, cell), least: 0.0, most: 0.0 }
+    if turn_of(env, cell) != .Across {
+        if turned_fit(mut fonts, mut told, env.in_cell(), cell.blocks) is .Some(width) {
+            out.least = width
+            out.most = width
+            return out
+        }
+    }
     for block in cell.blocks {
         if block.para() is .Some(p) {
-            told.work += p.text.len() + 50
-            let shown = Shown {}
-            shown.add_para(env, p, Context {})
-            let indents = indents_of(p.props)
-            let around = std.f64.max(indents.left, 0.0) + std.f64.max(indents.right, 0.0)
-            // What comes after so much is wider than any page.
-            let runs = shown.runs(0, cut_at(shown.text, LONG))
-            let wide = fonts.layout(runs, drawing_text.ParagraphOptions {})
-            out.least = std.f64.max(out.least, fonts.longest_word(runs) + around)
-            out.most = std.f64.max(out.most, wide.width + around)
+            let (least, most) = para_fit(mut fonts, mut told, env, p)
+            out.least = std.f64.max(out.least, least)
+            out.most = std.f64.max(out.most, most)
         } else if block.table() is .Some(inner) {
             let (least, most) = table_fit(mut fonts, mut told, env, inner, depth + 1)
             out.least = std.f64.max(out.least, least)
@@ -267,7 +281,7 @@ fn fitted_widths(
     let count = count_cells(t)
     for row in t.rows {
         for cell in row.cells {
-            let (at, key) = (fits.len(), key_of(cell.blocks))
+            let (at, key) = (fits.len(), fit_key(env, cell))
             let known: Option<CellFit> = .None
             // The cells before a change are in the same place, and those after it as far from the end.
             if key != 0 {
@@ -432,9 +446,9 @@ fn TableSize.add_row(
         let old = before.rows[at]
         let kept = RowSize {
             height: old.height, is_kept_with_next: old.is_kept_with_next, can_split: old.can_split, is_exact: old.is_exact, cells: [],
-            stamp: old.stamp, is_plain: true, has_vertical: old.has_vertical, has_notes: old.has_notes,
+            stamp: old.stamp, is_plain: true, is_sideways: old.is_sideways, has_notes: old.has_notes,
         }
-        if kept.has_vertical { told.say(SIDEWAYS) }
+        if kept.is_sideways { told.say(SIDEWAYS) }
         // The rest stays, as the rows next to it are compared with it.
         kept.cells = std.mem.take(mut before.rows[at].cells)
         before.rows[at].is_taken = true
@@ -450,7 +464,8 @@ fn TableSize.add_row(
         if cell.rows == 0 { s.find_origins(t, r) }
     }
     let is_exact = if row.height is .Some(h) { h.is_exact } else { false }
-    let out = RowSize { height: 0.0, is_kept_with_next: false, can_split: !row.cant_split && !is_exact, is_exact, cells: Vec.with_capacity(row.cells.len()), stamp: row.stamp, is_plain, has_vertical: false, has_notes: false }
+    let out = RowSize { height: 0.0, is_kept_with_next: false, can_split: !row.cant_split && !is_exact, is_exact, cells: Vec.with_capacity(row.cells.len()), stamp: row.stamp, is_plain, is_sideways: false, has_notes: false }
+    let has_turned = false
     for c in 0..row.cells.len() {
         let cell = row.cells[c]
         let first = s.grid.place(cell.column)
@@ -460,13 +475,13 @@ fn TableSize.add_row(
         if cell.rows == 0 { origin = s.origins[first] } else if !is_plain { s.origins[first] = CellPlace { row: r.to_u32(), cell: c.to_u32() } }
         let made = CellSize {
             size: BlocksSize {}, padding: cell.margins, left, right, origin, key: 0, background: either(cell.fill, context.background),
-            rows: cell.rows,
+            rows: cell.rows, turn: if cell.rows > 0 { turn_of(env, cell) } else { .Across },
         }
-        if cell.rows > 0 {
-            if cell.is_vertical {
-                out.has_vertical = true
-                told.say(SIDEWAYS)
-            }
+        if made.turn != .Across {
+            // It comes after the others, as it can be as long as they are high.
+            has_turned = true
+        } else if cell.rows > 0 {
+            if cell.is_vertical && !cell.blocks.is_empty() { out.is_sideways = true }
             made.key = key_of(cell.blocks)
             let width = right - left - cell.margins.left - cell.margins.right
             let known: Option<BlocksSize> = .None
@@ -476,7 +491,7 @@ fn TableSize.add_row(
                     known = take_cell(mut before, before.rows.len() + r - t.rows.len(), c, made.key, width, made.background)
                 }
             }
-            made.size = known ?? measure_blocks(mut fonts, mut told, env, cell.blocks, s.text_width(t, cell), context.on(cell.fill), depth)
+            made.size = known ?? measure_blocks(mut fonts, mut told, env.in_cell(), cell.blocks, s.text_width(t, cell), context.in_cell(cell.fill), depth)
         }
         if cell.rows != 1 { out.can_split = false }
         for rare in made.size.rare { if !rare.notes.is_empty() { out.has_notes = true } }
@@ -484,6 +499,7 @@ fn TableSize.add_row(
     }
     if !row.cells.is_empty() { if para_at(row.cells[0].blocks, 0) is .Some(p) { out.is_kept_with_next = p.props.keep_next == .Some(true) } }
     told.work += 100
+    if out.is_sideways { told.say(SIDEWAYS) }
     s.ahead.clear()
     s.rows.push(out)
     // The borders of the next row count for this one too.
@@ -492,12 +508,41 @@ fn TableSize.add_row(
         s.rows[r].cells[c].padding.top += s.line_width(t, r, cell) / 2.0
         let below = if cell.rows > 1 { s.line_below(t, r, c) } else { s.line_width(t, r + 1, cell) }
         s.rows[r].cells[c].padding.bottom += below / 2.0
-        if cell.rows == 1 {
+        if cell.rows == 1 && s.rows[r].cells[c].turn == .Across {
             let own = s.rows[r].cells[c]
             s.rows[r].height = std.f64.max(own.size.height + own.padding.top + own.padding.bottom, s.rows[r].height)
         }
     }
     if row.height is .Some(h) { s.rows[r].height = if h.is_exact { std.f64.max(h.points, 1.0) } else { std.f64.max(s.rows[r].height, h.points) } }
+    if has_turned { s.turn_cells(mut fonts, mut told, env.in_cell(), t, context, depth) }
+}
+
+/// Lays out the cells of the last row in which the text goes down or up. The row gets higher when they need that.
+fn TableSize.turn_cells(
+    mut s: TableSize, mut fonts: drawing_text.FontReader, mut told: Told, env: Env, t: doc_files.Table, context: Context, depth: u64,
+) {
+    let r = s.rows.len() - 1
+    let height = s.rows[r].height
+    for c in 0..t.rows[r].cells.len() {
+        if s.rows[r].cells[c].turn == .Across { continue }
+        let cell = t.rows[r].cells[c]
+        let inner = context.in_cell(cell.fill)
+        let width = s.text_width(t, cell)
+        let around = s.rows[r].cells[c].padding.top + s.rows[r].cells[c].padding.bottom
+        // How high the rows below are isn't known yet.
+        let least = if cell.rows == 1 { height - around } else { 0.0 }
+        let made = turned_size(mut fonts, mut told, env, cell.blocks, width, least, inner)
+        if made.is_none() {
+            told.say(SIDEWAYS)
+            s.rows[r].is_sideways = true
+            s.rows[r].cells[c].turn = .Across
+            s.rows[r].cells[c].key = key_of(cell.blocks)
+        }
+        let size = made ?? measure_blocks(mut fonts, mut told, env, cell.blocks, width, inner, depth)
+        for rare in size.rare { if !rare.notes.is_empty() { s.rows[r].has_notes = true } }
+        if cell.rows == 1 && !s.rows[r].is_exact { s.rows[r].height = std.f64.max(s.rows[r].height, size.height + around) }
+        s.rows[r].cells[c].size = size
+    }
 }
 
 /// The width of the border below a cell of more than one row, which is between rows that aren't laid out yet.
@@ -535,7 +580,9 @@ fn TableSize.finish(mut s: TableSize, t: doc_files.Table) {
     }
     let end: f64 = 0.0
     s.ends = Vec.with_capacity(s.rows.len())
+    s.has_notes = false
     for row in s.rows {
+        if row.has_notes { s.has_notes = true }
         end += row.height
         s.ends.push(end)
     }

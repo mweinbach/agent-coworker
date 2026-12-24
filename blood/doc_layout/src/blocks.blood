@@ -18,6 +18,10 @@ struct Strip {
     line: u32
 }
 
+/// The [[Strip.line]] of a strip after the lines of a paragraph that is only there for the pictures beside those. It doesn't go on
+/// on another page.
+const BELOW_PICTURES: u32 = 0xffff_ffff
+
 /// A footnote that a strip refers to.
 struct StripNote { strip: u64, id: str }
 
@@ -27,6 +31,8 @@ struct RareSize {
     shapes: Vec<(u64, ParaShape)> = []
     tables: Vec<(u64, TableSize)> = []
     notes: Vec<StripNote> = []
+    /// How far below the start of a strip the pictures end that belong to it.
+    pictures: Vec<(u64, f64)> = []
 }
 
 struct BlocksSize {
@@ -60,23 +66,89 @@ fn find_place<T>(list: Vec<(u64, T)>, block: u64) -> Option<u64> {
     .None
 }
 
+/// Where the pictures of a strip end, if that is below its start. They stay on the page of their text.
+fn BlocksSize.pictures_end(s: BlocksSize, strip: u64) -> f64 {
+    for rare in s.rare { if find_place(rare.pictures, strip) is .Some(at) { return rare.pictures[at].1 } }
+    0.0
+}
+
+/// The height without the room that is only there for pictures below all text.
+fn BlocksSize.text_height(s: BlocksSize) -> f64 {
+    let n = s.strips.len()
+    if s.is_below_pictures(n) { s.height - s.strips[n - 1].height } else { s.height }
+}
+
+/// Whether the last of so many strips is only there for pictures.
+fn BlocksSize.is_below_pictures(s: BlocksSize, count: u64) -> bool { if count == 0 { false } else { s.strips[count - 1].line == BELOW_PICTURES } }
+
+/// Adds room so that all pictures, which end at `low`, are above what comes next.
+fn BlocksSize.end_pictures(mut s: BlocksSize, low: f64) {
+    let n = s.strips.len()
+    if n > 0 { if low > s.end_of(n) + 0.01 { s.push(0.0, low - s.end_of(n), s.strips[n - 1].block.to_u64(), BELOW_PICTURES.to_u64()) } }
+}
+
+/// The pictures of a paragraph at `y` that text goes around, when they are placed by the text. The ones that are placed by the
+/// page are drawn over it or under it.
+fn floats_of(env: Env, p: doc_files.Para, context: Context, width: f64, y: f64, mut floats: Vec<Float>) -> f64 {
+    let own = drawing.Rect { x: 0.0, y: 0.0, w: width, h: 0.0 }
+    let end: f64 = 0.0
+    for object in p.objects {
+        let .Some(anchor) = object.anchor else { continue }
+        if anchor.vertical.from != .Paragraph {
+            // How high the cell is isn't known yet.
+            if !context.is_in_cell || anchor.vertical.at == .Center || anchor.vertical.at == .End || anchor.vertical.from == .BottomMargin { continue }
+        }
+        if anchor.horizontal.from != .Column && !context.is_in_cell { continue }
+        let around = around_of(env.x, object, anchor)
+        if around.wrap == .None { continue }
+        let rect = Frame { page: own, text: own }.place(anchor, 0.0, width, y, object.width, object.height)
+        end = std.f64.max(end, rect.y + rect.h)
+        floats.push(around.float(rect))
+    }
+    end
+}
+
 /// Lays out blocks below each other.
 fn measure_blocks(
     mut fonts: drawing_text.FontReader, mut told: Told, env: Env, blocks: Vec<doc_files.Block>, width: f64, context: Context, depth: u64,
+) -> BlocksSize { measure_blocks_from(mut fonts, mut told, env, blocks, width, context, depth, WHOLE_NOTE) }
+
+/// Lays out what comes from a place on. The lines of a paragraph that began before it count from 1, as it isn't the first one.
+fn measure_blocks_from(
+    mut fonts: drawing_text.FontReader, mut told: Told, env: Env, blocks: Vec<doc_files.Block>, width: f64, context: Context, depth: u64, cut: NoteCut,
 ) -> BlocksSize {
     let out = BlocksSize { strips: Vec.with_capacity(blocks.len()) }
-    for i in 0..blocks.len() {
+    let floats: Vec<Float> = []
+    // Where the last picture ends.
+    let low: f64 = 0.0
+    for i in cut.block..blocks.len() {
         let edges = edges_inside(env, blocks, i)
         if blocks[i].para() is .Some(p) {
-            let size = measure_para(mut fonts, env, p, width, context)
+            let start = if i == cut.block { cut.at } else { 0 }
+            let y = out.end_of(out.strips.len()) + edges.gap
+            if start == 0 && has_anchored(p) {
+                let end = floats_of(env, p, context, width, y, mut floats)
+                if end > y {
+                    low = std.f64.max(low, end)
+                    out.make_rare()
+                    out.rare[0].pictures.push((out.strips.len(), end - y + edges.gap))
+                }
+            }
+            let column = TextColumn { x: 0.0, width, bottom: std.f64.INFINITY }
+            let size = if start == 0 && has_float_near(floats, column, y + edges.top, 1.0e9) {
+                measure_beside(mut fonts, mut told, env, p, column, floats, y + edges.top, context)
+            } else { measure_para_from(mut fonts, env, p, width, context, start) }
             told.work += p.text.len() + 50
             let count = size.lines.len()
-            for line in 0..count {
-                let height = size.lines[line].height
+            let before = if start > 0 { 1 } else { 0 }
+            for k in 0..count {
+                let height = size.lines[k].height + size.shape.gap_at(k)
+                let line = k + before
                 if line == 0 { height += edges.top }
-                if line + 1 == count { height += edges.bottom }
+                if k + 1 == count { height += edges.bottom }
                 out.push(if line == 0 { edges.gap } else { 0.0 }, height, i, line)
             }
+            for w in mut size.shape.windows { w.line += before }
             let ParaSize { shape, notes, .. } = move size
             if shape.fit != .Usual || !shape.windows.is_empty() {
                 out.make_rare()
@@ -94,6 +166,8 @@ fn measure_blocks(
                 continue
             }
             let size = measure_table(mut fonts, mut told, env, t, width, context, depth + 1)
+            // A table begins below the pictures.
+            out.end_pictures(low - edges.gap)
             out.make_rare()
             for row in 0..size.rows.len() {
                 let first = out.strips.len()
@@ -104,5 +178,9 @@ fn measure_blocks(
         }
     }
     out.height += out.end_of(out.strips.len())
+    if low > out.height + 0.01 {
+        out.end_pictures(low)
+        out.height = low
+    }
     out
 }

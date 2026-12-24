@@ -42,6 +42,8 @@ struct Window {
     x: f64
     width: f64
     is_beside: bool
+    /// The least height of its line, which is that of the text on the other side of a picture.
+    least: f64
 }
 
 /// What it takes to lay out the same lines again.
@@ -67,6 +69,9 @@ struct ParaSize {
 
 /// A paragraph that can be laid out.
 struct Ready {
+    look: ParaLook
+    /// How far apart the lines of its grid are, if it is on one.
+    pitch: Option<f64>
     shown: Shown
     options: drawing_text.ParagraphOptions
     label: Option<LaidLabel>
@@ -80,11 +85,13 @@ fn make_ready(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, w
     let shown = Shown {}
     let label: Option<LaidLabel> = .None
     if p.label is .Some(l) { label = .Some(shown.add_label(mut fonts, l, options, either(color_in(p.props.fill), context.background))) }
-    shown.add_para(env, p, context)
+    shown.add_para(mut fonts, env, p, width, context)
     let farthest: f64 = 0.0
     for t in options.tabs { farthest = std.f64.max(farthest, t.position) }
     let edge = (options.width ?? 0.0) - options.indent_right
-    Ready { shown, options, label, edge, farthest }
+    let look = env.look_of(p)
+    let pitch: Option<f64> = if look.is_on_grid == .Some(false) { .None } else { env.pitch }
+    Ready { look, pitch, shown, options, label, edge, farthest }
 }
 
 fn Ready.has_far_tab(r: Ready) -> bool { r.farthest > r.edge && r.shown.text.contains("\t") }
@@ -125,7 +132,7 @@ fn Ready.layout_lines(mut fonts: drawing_text.FontReader, r: Ready, fit: Fit, w:
 
 /// All of the text, in the whole column.
 fn Ready.whole(r: Ready) -> Window {
-    Window { line: 0, gap: 0.0, start: 0, end: r.shown.text.len(), x: 0.0, width: r.options.width ?? 0.0, is_beside: false }
+    Window { line: 0, gap: 0.0, start: 0, end: r.shown.text.len(), x: 0.0, width: r.options.width ?? 0.0, is_beside: false, least: 0.0 }
 }
 
 fn lead_of(line: drawing_text.Line, spacing: drawing_text.LineHeight) -> f64 {
@@ -137,10 +144,33 @@ fn lead_of(line: drawing_text.Line, spacing: drawing_text.LineHeight) -> f64 {
     if tallest > natural * 0.75 { std.f64.max(line.baseline - line.top - tallest, 0.0) } else { line.height - natural }
 }
 
-fn ParaSize.add_lines(mut s: ParaSize, layout: drawing_text.ParagraphLayout, count: u64, start: u64, spacing: drawing_text.LineHeight) {
+/// The room that a line has on the page.
+@derive(Copy)
+struct LineRoom {
+    height: f64
+    /// See [[LineSize.lead]].
+    lead: f64
+    /// How far its text is below the top on a grid.
+    down: f64
+}
+
+/// The room for a line. On a grid it is as high as some lines of that, and the text is in the middle.
+fn Ready.room_of(r: Ready, line: drawing_text.Line) -> LineRoom {
+    let spacing = r.options.line_height
+    let usual = LineRoom { height: line.height, lead: lead_of(line, spacing), down: 0.0 }
+    let .Some(pitch) = r.pitch else { return usual }
+    let times: f64 = match spacing { .Exact(_) => return usual, .Multiple(m) => m, .AtLeast(_) => 1.0 }
+    let own = line.height / times
+    let room = std.f64.ceil(own / pitch - 0.01) * pitch
+    if !(room > own) { return usual }
+    LineRoom { height: room * times, lead: usual.lead + std.f64.max(room * times - room - (line.height - own), 0.0), down: (room - own) / 2.0 }
+}
+
+fn ParaSize.add_lines(mut s: ParaSize, r: Ready, layout: drawing_text.ParagraphLayout, count: u64, start: u64) {
     for i in 0..count {
         let line = layout.lines[i]
-        s.lines.push(LineSize { height: line.height, lead: lead_of(line, spacing), start: start + line.start, end: start + line.end, breaks: .None })
+        let room = r.room_of(line)
+        s.lines.push(LineSize { height: room.height, lead: room.lead, start: start + line.start, end: start + line.end, breaks: .None })
     }
 }
 
@@ -166,14 +196,14 @@ fn ParaSize.add_windows(mut s: ParaSize, mut fonts: drawing_text.FontReader, r: 
             continue
         }
         let count = if is_last { layout.lines.len() } else { layout.lines.len() - 2 }
-        s.add_lines(layout, count, w.start, r.options.line_height)
+        s.add_lines(r, layout, count, w.start)
         s.shape.windows.push(w)
         if is_last { return }
         w.start += layout.lines[count].start
         if room is .Some(most) {
-            for i in 0..count { height += layout.lines[i].height }
+            for i in s.lines.len() - count..s.lines.len() { height += s.lines[i].height }
             // Some lines more, so that nobody has to ask whether the last ones are the last of the paragraph.
-            if height > most + 3.0 * layout.lines[0].height {
+            if height > most + 3.0 * s.lines[s.lines.len() - count].height {
                 s.rest = .Some(w.start)
                 return
             }
@@ -202,10 +232,16 @@ fn ParaSize.finish(mut s: ParaSize, shown: Shown) {
 
 /// Lays out a paragraph in a column of this width, and keeps the sizes.
 fn measure_para(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, width: f64, context: Context) -> ParaSize {
+    measure_para_from(mut fonts, env, p, width, context, 0)
+}
+
+/// Lays out the lines from a place in the laid out text on.
+fn measure_para_from(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, width: f64, context: Context, from: u64) -> ParaSize {
     let r = make_ready(mut fonts, env, p, width, context)
     let out = ParaSize {}
     let whole = r.whole()
-    if r.shown.text.len() > LONG {
+    if r.shown.text.len() > LONG || from > 0 {
+        whole.start = cut_at(r.shown.text, from)
         if r.has_far_tab() { out.shape.fit = .Clipped }
         out.add_windows(mut fonts, r, whole, .None)
     } else {
@@ -220,7 +256,7 @@ fn measure_para(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para,
                 out.shape.fit = .Clipped
             }
         }
-        out.add_lines(layout, layout.lines.len(), 0, r.options.line_height)
+        out.add_lines(r, layout, layout.lines.len(), 0)
     }
     out.finish(r.shown)
     out

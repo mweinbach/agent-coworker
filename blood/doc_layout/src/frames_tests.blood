@@ -1,0 +1,104 @@
+/// Drop caps, and other paragraphs in frames.
+namespace doc_layout
+
+fn framed(attrs: str, props: str, runs: str) -> str { "<w:p><w:pPr><w:framePr $attrs/>$props</w:pPr>$runs</w:p>" }
+
+const DROP: str = "w:dropCap=\"drop\" w:lines=\"3\" w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"text\""
+const BIG: str = "<w:keepNext/><w:spacing w:line=\"827\" w:lineRule=\"exact\"/>"
+const AT_SIDE: str = "w:w=\"2400\" w:hSpace=\"180\" w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"margin\" w:xAlign=\"right\" w:y=\"1\""
+const LETTER: str = "<w:r><w:rPr><w:position w:val=\"-10\"/><w:sz w:val=\"113\"/></w:rPr><w:t>T</w:t></w:r>"
+
+/// The lines of the paragraph that has a text, on one page.
+fn lines_of_para(page: PlacedPage, file: Vec<u8>, at: u64) -> Vec<TextLine> fails { doc_files.Error } {
+    let docx = doc_files.Docx.open(file.clone())?
+    let content = docx.content()
+    let id = content.blocks[at].id().clone()
+    [line.clone() for line in page.lines if line.block == id]
+}
+
+test "a large letter is beside the first lines of its paragraph, on the last of them" {
+    let file = document_with("${framed(DROP, BIG, LETTER)}${para(times(60, "some words "))}<w:sectPr>$PAGE</w:sectPr>", [])?
+    let page = lay(file)?.pages[0].clone()
+    let (letter, text) = (lines_of_para(page, file, 0)?, lines_of_para(page, file, 1)?)
+    let (first, second, third, fourth) = (text[0].rect, text[1].rect, text[2].rect, text[3].rect)
+    assert first.x > 85.0 && second.x == first.x && third.x == first.x && fourth.x == 72.0 && first.y == 72.0
+    assert letter[0].rect.x == 72.0 && is_close(letter[0].baseline + 5.0, text[2].baseline)
+    // In the margin, no line goes around it.
+    let other = document_with("${framed(DROP.replace("drop\"", "margin\""), BIG, LETTER)}${para(times(60, "some words "))}<w:sectPr>$PAGE</w:sectPr>", [])?
+    let beside = lay(other)?.pages[0].clone()
+    assert lines_of_para(beside, other, 1)?[0].rect.x == 72.0
+    let at = lines_of_para(beside, other, 0)?[0].rect
+    assert at.x + at.w < 72.0 && at.x > 20.0
+}
+
+test "paragraphs in the same frame are below each other, and text goes around them" {
+    let body = "${framed(AT_SIDE, "", run("first"))}${framed(AT_SIDE, "", run("second"))}${framed(AT_SIDE.replace("right", "left"), "", run("other"))}${para(times(100, "some words "))}<w:sectPr>$PAGE</w:sectPr>"
+    let ops = lay_body(body)?.pages[0].page.ops.clone()
+    let (first, second, other) = (spot_of(ops, "first"), spot_of(ops, "second"), spot_of(ops, "other"))
+    let .Some(a) = first else { assert false; return }
+    let .Some(b) = second else { assert false; return }
+    let .Some(c) = other else { assert false; return }
+    assert is_close(a.x, 420.0) && is_close(b.x, 420.0) && b.y > a.y + 10.0 && is_close(c.x, 72.0) && is_close(c.y, a.y)
+    let .Some(text) = spot_of(ops, "some words") else { assert false; return }
+    assert is_close(text.x, 72.0 + 120.0 + 9.0) && is_close(text.y, a.y)
+}
+
+test "a large letter goes to the next page with its paragraph" {
+    let body = "${para(times(500, "filling words "))}${times(9, para("line"))}"
+    let file = document_with("$body${framed(DROP, BIG, LETTER)}${para_with("<w:keepLines/>", times(300, "some words "))}<w:sectPr>$PAGE</w:sectPr>", [])?
+    let pages = lay(file)?.pages
+    let count = doc_files.Docx.open(file.clone())?.content().blocks.len()
+    for page in pages {
+        assert lines_of_para(page, file, count - 2)?.is_empty() == lines_of_para(page, file, count - 1)?.is_empty()
+    }
+}
+
+test "a frame that has no room below the text goes to the next page with its paragraph" {
+    for filler in 30..46 {
+        let inner = run(times(40, "side text "))
+        let file = document_with("${times(filler, para("x"))}${framed(AT_SIDE, "", inner)}${para("after")}<w:sectPr>$PAGE</w:sectPr>", [])?
+        let placed = lay(file)?
+        for page in placed.pages {
+            let own = lines_of_para(page, file, filler)?
+            for line in own { assert line.rect.y + line.rect.h <= 720.5 }
+            assert own.is_empty() == lines_of_para(page, file, filler + 1)?.is_empty()
+        }
+    }
+}
+
+test "a frame higher than a page is text as usual" {
+    let long = times(1500, "long text ")
+    let placed = lay_body("${framed(AT_SIDE, "", run(long))}${para("end")}<w:sectPr>$PAGE</w:sectPr>")?
+    let all = ""
+    for page in placed.pages { all.push(text_on(page.page.ops)) }
+    assert all.split("long").len() == 1501 && all.contains("end")
+}
+
+test "frames before tables, at the end, and very many of them" {
+    let table = table_of(row_of(cell_of(para("cell"))))
+    let one = framed(AT_SIDE, "", run("framed"))
+    for body in ["$one$table", "${para("a")}$one", one.clone(), "${times(100, one)}${para("a")}", "$one<w:p><w:pPr><w:sectPr/></w:pPr></w:p>$one$table$one"] {
+        let placed = lay_body("$body<w:sectPr>$PAGE</w:sectPr>")?
+        let all = ""
+        for page in placed.pages { all.push(text_on(page.page.ops)) }
+        assert all.split("framed").len() == body.split("framed").len()
+    }
+}
+
+test "the number of the page in a frame of a footer is beside the text" {
+    let frame = framed("w:wrap=\"around\" w:vAnchor=\"text\" w:hAnchor=\"margin\" w:xAlign=\"right\" w:y=\"1\"", "", field_of("PAGE", "9"))
+    let sect = "<w:sectPr><w:footerReference w:type=\"default\" r:id=\"rfooter\"/>$PAGE</w:sectPr>"
+    let ops = lay(document_with("${para("a")}$sect", [("footer", "$frame<w:p>${run("left")}</w:p>")])?)?.pages[0].page.ops.clone()
+    let .Some(left) = spot_of(ops, "left") else { assert false; return }
+    let .Some(number) = spot_of(ops, "1") else { assert false; return }
+    assert is_close(left.x, 72.0) && is_close(left.y, number.y) && number.x > 530.0 && number.x < 540.0
+}
+
+test "a style can put its paragraphs in frames" {
+    let styles = "<w:style w:type=\"paragraph\" w:styleId=\"Side\"><w:name w:val=\"Side\"/><w:pPr><w:framePr $AT_SIDE/></w:pPr></w:style>"
+    let body = "${para_with("<w:pStyle w:val=\"Side\"/>", "aside")}${para("text")}<w:sectPr>$PAGE</w:sectPr>"
+    let ops = lay(document_with(body, [("styles", styles)])?)?.pages[0].page.ops.clone()
+    let .Some(aside) = spot_of(ops, "aside") else { assert false; return }
+    let .Some(text) = spot_of(ops, "text") else { assert false; return }
+    assert is_close(aside.x, 420.0) && is_close(aside.y, text.y)
+}

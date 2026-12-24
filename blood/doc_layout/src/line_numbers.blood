@@ -1,0 +1,129 @@
+// The numbers of lines in the margin.
+
+namespace doc_layout
+
+/// The room between the numbers and the text, on pages with one column and with more.
+const NUMBERS_APART: f64 = 18.0
+const NUMBERS_APART_IN_COLUMNS: f64 = 9.0
+
+/// How the lines on a page count.
+@derive(Copy, Eq)
+struct LineCount {
+    /// The section of the first line, and of the last. [[NONE]] for a page without lines that count.
+    first: u64
+    last: u64
+    /// How many lines there are after the last place where they begin again.
+    lines: u64
+    /// Whether there is such a place.
+    is_new: bool
+}
+
+fn Pages.has_line_numbers(p: Pages) -> bool {
+    for look in p.looks { if look.lines.is_some() { return true } }
+    false
+}
+
+/// The rule for the numbers of the lines of an item, and its section. None for lines that don't count.
+fn Pages.numbers_for(p: Pages, s: Source, sheet: Sheet, item: Item) -> Option<(LineNumbers, u64)> {
+    if item.kind != .Para || item.note != 0 || item.block == NONE || item.is_framed { return .None }
+    let block = p.block_at(s, sheet, item)?
+    let section = p.sections_before(block)
+    let rule = p.look_of_section(section).lines?
+    let para = s.content.blocks[block].para()?
+    if p.env(s, 0).look_of(para).is_unnumbered == .Some(true) { return .None }
+    .Some((rule, section))
+}
+
+fn Pages.count_page(p: Pages, s: Source, sheet: Sheet) -> LineCount {
+    let out = LineCount { first: NONE, last: NONE, lines: 0, is_new: false }
+    for item in sheet.items {
+        let .Some(found) = p.numbers_for(s, sheet, item) else { continue }
+        let (rule, section) = found
+        if out.first == NONE {
+            out.first = section
+            out.is_new = rule.restart == .Page
+        } else if section != out.last && rule.restart == .Section {
+            out.is_new = true
+            out.lines = 0
+        }
+        out.last = section
+        out.lines += item.end - item.first
+    }
+    out
+}
+
+/// Counts the lines of all pages up to one, for [[Pages.lines_before]].
+fn Pages.count_pages(mut p: Pages, s: Source, index: u64) {
+    if !p.has_line_numbers() { return }
+    // Pages that are gone.
+    if p.line_counts.len() > p.sheets.len() * 2 + 100 { p.line_counts = std.BTreeMap.new() }
+    let at = index + 1
+    while at > 0 {
+        at -= 1
+        let id = p.sheets[at].id
+        let count = p.line_counts.get_cloned(id) ?? p.count_page(s, p.sheets[at])
+        p.line_counts.insert(id, count)
+        if count.is_new && at < index { return }
+    }
+}
+
+/// How many lines come before those of a page since the numbers began, and the section of the last of them.
+fn Pages.lines_before(p: Pages, index: u64) -> (u64, u64) {
+    let (lines, section): (u64, u64) = (0, NONE)
+    let next = NONE
+    let at = index
+    while at > 0 {
+        at -= 1
+        let .Some(count) = p.line_counts.get_cloned(p.sheets[at].id) else { break }
+        if count.last == NONE { continue }
+        if section == NONE { section = count.last } else if next != count.last && p.restarts_at(next) { break }
+        lines += count.lines
+        if count.is_new { break }
+        next = count.first
+    }
+    (lines, section)
+}
+
+/// Whether the numbers begin again with a section.
+fn Pages.restarts_at(p: Pages, section: u64) -> bool { if p.look_of_section(section).lines is .Some(rule) { rule.restart == .Section } else { false } }
+
+/// How the numbers of lines look.
+fn number_style(d: doc_files.Docx) -> drawing_text.TextStyle {
+    let styles: view doc_files.Styles = d.formats.styles
+    let look = doc_files.RunProps {}
+    if styles.find("line number", .Character) is .Some(style) { for at in styles.chain(style.id) { look.fill_from(styles.list[at].run) } }
+    if styles.normal is .Some(id) { for at in styles.chain(id) { look.fill_from(styles.list[at].run) } }
+    look.fill_from(styles.default_run)
+    style_of(look, .None)
+}
+
+/// Draws the numbers of the lines on a page whose text goes down by `shifts`, for each item.
+fn Painter.line_numbers(
+    mut c: Painter, mut fonts: drawing_text.FontReader, p: Pages, s: Source, index: u64, baselines: Vec<Vec<f64>>,
+) {
+    let sheet = p.sheets[index]
+    let style = number_style(s.docx)
+    let (count, last) = p.lines_before(index)
+    let is_first = true
+    for i in 0..sheet.items.len() {
+        let item = sheet.items[i]
+        let .Some(found) = p.numbers_for(s, sheet, item) else { continue }
+        let (rule, section) = found
+        if (is_first && rule.restart == .Page) || (section != last && rule.restart == .Section) { count = 0 }
+        is_first = false
+        last = section
+        let columns = p.sections[std.num.min(section, p.sections.len() - 1)].columns.len()
+        let apart = rule.distance ?? (if columns > 1 { NUMBERS_APART_IN_COLUMNS } else { NUMBERS_APART })
+        for y in baselines[i] {
+            count += 1
+            let number = next_by(rule.start, count - 1)
+            if number % rule.every.to_i64() != 0 { continue }
+            let layout = fonts.layout([drawing_text.TextRun { text: "$number", style: style.clone() }], drawing_text.ParagraphOptions {})
+            if layout.lines.is_empty() { continue }
+            layout.draw(drawing.Point.at(item.x - apart - layout.width, y - layout.lines[0].baseline), mut c.ops)
+        }
+    }
+}
+
+/// Numbers come from files.
+fn next_by(number: i64, count: u64) -> i64 { number + std.num.min(count, 1_000_000_000_000).to_i64() }

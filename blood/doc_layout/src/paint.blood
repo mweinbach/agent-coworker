@@ -16,10 +16,28 @@ pub struct TextLine {
     pub carets: Vec<Caret>
     /// Whether it is the last line of the paragraph.
     pub is_last: bool
+    /// Which way the text goes. For text that goes down or up, `rect` is where the line is on the page, `baseline` is a place from
+    /// left to right, and the places for a caret are at the left edge, see [[Caret.down]].
+    pub turn: Turn = .Across
+}
+
+/// The direction of text in a cell.
+@derive(Copy, Eq, Show)
+pub enum Turn {
+    Across,
+    /// From top to bottom, with the first line on the right.
+    Down,
+    /// From bottom to top, with the first line on the left.
+    Up,
 }
 
 @derive(Copy, Eq, Show)
-pub struct Caret { pub at: u64, pub x: f64 }
+pub struct Caret {
+    pub at: u64
+    pub x: f64
+    /// In text that goes down or up, how far this is below the top of the line.
+    pub down: f64 = 0.0
+}
 
 @derive(Copy, Eq, Show)
 pub enum BoxKind {
@@ -65,11 +83,26 @@ struct Painter {
     boxes: Vec<PlacedBox> = []
     has_places: bool = false
     told: Told = Told {}
+    /// The text boxes on the page that go on in others or come from one, and the place of the document that they are in.
+    chains: std.BTreeMap<str, BoxChain>
+    main: u64
+    /// Which of them is drawn next.
+    link: Option<BoxLink> = .None
     /// See [[Shelf.found]].
     found: view std.BTreeMap<str, Option<drawing.PictureId>>
     /// Parts with pictures that have to be read before this can be drawn as it should be.
     wanted: Vec<str> = []
+    /// See [[Shelf.drawings]], and those that nobody read yet.
+    drawings: view std.BTreeMap<str, Option<Vec<drawing.Op>>>
+    missing: Vec<DrawingAt> = []
     frame: Frame
+    /// What the fields on the page show.
+    page: Option<PageText> = .None
+    /// Whether the lines get numbers in the margin, and then where they stand.
+    is_counting: bool = false
+    baselines: Vec<f64> = []
+    /// From where to where lines go in which something changed.
+    changed: Vec<(f64, f64)> = []
     /// How many pictures and text boxes this is in.
     depth: u64 = 0
 }
@@ -88,6 +121,14 @@ fn Painter.go_to(mut c: Painter, layer: Layer) {
     std.mem.swap(mut c.ops, mut c.layers[layer_place(c.layer)])
     std.mem.swap(mut c.ops, mut c.layers[layer_place(layer)])
     c.layer = layer
+}
+
+/// Draws a line in the margin beside what changed.
+fn Painter.change_bars(mut c: Painter) {
+    let x = c.frame.text.x - CHANGE_BAR
+    for (from, to) in std.mem.take(mut c.changed) {
+        c.ops.push(drawing.Op.line(drawing.Point.at(x, from), drawing.Point.at(x, to), drawing.Stroke { color: CHANGE_COLOR, width: 0.75 }))
+    }
 }
 
 fn Painter.add(mut c: Painter, op: Option<drawing.Op>) { if op is .Some(o) { c.ops.push(o.clone()) } }
@@ -136,9 +177,13 @@ struct ParaPlace {
     has_anchored: bool
 }
 
-/// A line that is drawn: which one it is in which layout, and the room above it.
+/// How far the lines beside changed text are from the text of the page.
+const CHANGE_BAR: f64 = 14.0
+const CHANGE_COLOR: drawing.Color = drawing.Color { r: 128, g: 128, b: 128, a: 255 }
+
+/// A line that is drawn: which one it is in which layout, the room above it, and its least height.
 @derive(Copy)
-struct DrawnLine { layout: u64, line: u64, gap: f64 }
+struct DrawnLine { layout: u64, line: u64, gap: f64, least: f64 = 0.0 }
 
 fn half_width(border: Option<doc_files.Border>) -> f64 { if border is .Some(b) { b.width / 2.0 } else { 0.0 } }
 
@@ -164,14 +209,14 @@ fn Painter.para(
             let last = w.line + layout.lines.len()
             if k + 1 < shape.windows.len() { last = std.num.min(last, shape.windows[k + 1].line) }
             for i in std.num.max(first, w.line)..std.num.min(end, last) {
-                lines.push(DrawnLine { layout: layouts.len(), line: i - w.line, gap: if i == w.line { w.gap } else { 0.0 } })
+                lines.push(DrawnLine { layout: layouts.len(), line: i - w.line, gap: if i == w.line { w.gap } else { 0.0 }, least: if i == w.line { w.least } else { 0.0 } })
             }
             windows.push(w)
             layouts.push(move layout)
         }
     }
     let height = at.top + at.bottom
-    for l in lines { height += l.gap + layouts[l.layout].lines[l.line].height }
+    for l in lines { height += l.gap + std.f64.max(r.room_of(layouts[l.layout].lines[l.line]).height, l.least) }
     if at.has_anchored { c.anchored(mut fonts, env, p, at, true, context) }
     c.para_box(p.props, at, height)
     let y = at.y + at.top
@@ -180,8 +225,9 @@ fn Painter.para(
         let line = layouts[l.layout].lines[l.line]
         let w = windows[l.layout]
         y += l.gap
+        let room = r.room_of(line)
         // The text is at the top of its line, with the additional room below.
-        let top = y - lead_of(line, r.options.line_height)
+        let top = y - room.lead + room.down
         let x = at.x + w.x
         if i == 0 && at.is_start && w.start == 0 {
             if r.label is .Some(label) {
@@ -191,14 +237,23 @@ fn Painter.para(
                 }
             }
         }
+        let first = c.ops.len()
         layouts[l.layout].move_lines(l.line, l.line + 1, drawing.Point.at(x, top), mut c.ops)
         let line = layouts[l.layout].lines[l.line]
+        if line.objects.len() > 0 && !r.shown.boxes.is_empty() { r.shown.draw_boxes(line.objects, drawing.Point.at(x, top - line.top), first, mut c.ops) }
         for o in line.objects {
             if o.object.id >= p.pieces.len() { continue }
             c.object(mut fonts, env, p, o.object.id, drawing.Rect { x: x + o.rect.x, y: top + o.rect.y - line.top, w: o.rect.w, h: o.rect.h }, context)
         }
-        if c.has_places { c.place_line(p, r.shown, line, w.start, x, y, top, at.is_end && i + 1 == lines.len()) }
-        y += line.height
+        if c.has_places { c.place_line(p, r.shown, line, w.start, drawing.Point.at(x, y), top, room.height, at.is_end && i + 1 == lines.len()) }
+        if !r.shown.changes.is_empty() && c.depth == 0 && r.shown.is_changed(w.start + line.start, w.start + line.end) { c.changed.push((y, y + room.height)) }
+        if c.is_counting && c.depth == 0 && l.gap >= 0.0 { c.baselines.push(top + line.baseline - line.top) }
+        y += std.f64.max(room.height, l.least)
+    }
+    for place in r.look.bars {
+        let stroke = drawing.Stroke { color: drawing.BLACK, width: 0.5 }
+        let x = if r.options.right_to_left { at.x + at.width - place } else { at.x + place }
+        c.ops.push(drawing.Op.line(drawing.Point.at(x, at.y + at.top), drawing.Point.at(x, at.y + height - at.bottom), stroke))
     }
     if at.has_anchored { c.anchored(mut fonts, env, p, at, false, context) }
 }
@@ -226,22 +281,23 @@ fn Painter.para_box(mut c: Painter, props: doc_files.ParaProps, at: ParaPlace, h
     c.border(props.right_border(), drawing.Point.at(x, at.y), drawing.Point.at(x, at.y + height))
 }
 
-/// Notes where the characters of a line are. `offset` is where the text of its layout begins, `y` is the top of the line,
-/// and `top` that of its text.
+/// Notes where the characters of a line are. `offset` is where the text of its layout begins, `at` the top left corner of the
+/// line, and `top` the top of its text.
 fn Painter.place_line(
-    mut c: Painter, p: doc_files.Para, shown: Shown, line: drawing_text.Line, offset: u64, x: f64, y: f64, top: f64, is_last: bool,
+    mut c: Painter, p: doc_files.Para, shown: Shown, line: drawing_text.Line, offset: u64, at: drawing.Point, top: f64, height: f64, is_last: bool,
 ) {
+    let x = at.x
     let carets: Vec<Caret> = Vec.with_capacity(line.clusters.len() + 1)
     for cluster in line.clusters {
         let (start, end) = if cluster.right_to_left { (cluster.x + cluster.width, cluster.x) } else { (cluster.x, cluster.x + cluster.width) }
         // A ligature is one cluster with several characters.
         let (from, to) = (shown.source(offset + cluster.start), shown.source(offset + cluster.end))
         let count: u64 = 0
-        for at in from..to { if p.text.is_char_boundary(at) { count += 1 } }
+        for k in from..to { if p.text.is_char_boundary(k) { count += 1 } }
         let i: u64 = 0
-        for at in from..to {
-            if !p.text.is_char_boundary(at) { continue }
-            add_caret(mut carets, at, x + start + (end - start) * i.to_f64() / count.to_f64())
+        for k in from..to {
+            if !p.text.is_char_boundary(k) { continue }
+            add_caret(mut carets, k, x + start + (end - start) * i.to_f64() / count.to_f64())
             i += 1
         }
         add_caret(mut carets, to, x + end)
@@ -249,7 +305,7 @@ fn Painter.place_line(
     let (start, end) = (shown.source(offset + line.start), shown.source(offset + line.end))
     if carets.is_empty() { carets.push(Caret { at: start, x: x + line.x }) }
     c.lines.push(TextLine {
-        block: p.id.clone(), start, end, rect: drawing.Rect { x: x + line.x, y, w: line.width, h: line.height }, baseline: top + line.baseline - line.top,
+        block: p.id.clone(), start, end, rect: drawing.Rect { x: x + line.x, y: at.y, w: line.width, h: height }, baseline: top + line.baseline - line.top,
         carets, is_last,
     })
 }

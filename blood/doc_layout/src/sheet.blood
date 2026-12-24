@@ -25,7 +25,19 @@ struct Cursor {
     /// The space after the paragraph before, and that paragraph if it is right above.
     after: f64
     above: Option<BlockAt>
+    /// The height of the notes at the bottom of the column, which are in the last [[NoteArea]]. 0 when there are none.
+    notes: f64
 }
+
+/// The top of the first column of a page.
+fn Cursor.top_of(section: u64, top: f64, bottom: f64) -> Cursor {
+    Cursor {
+        section, column: 0, y: top, top, bottom, limit: .None, deepest: top, is_fresh: true, is_overflow: false, after: 0.0, above: .None, notes: 0.0,
+    }
+}
+
+/// Whether what has no room here would have none in any column.
+fn Cursor.is_empty(c: Cursor) -> bool { c.is_fresh && c.notes == 0.0 }
 
 /// Whether this is the top of a column where the text goes on. Paragraphs have no space above them there.
 fn Cursor.is_at_top(c: Cursor) -> bool { c.is_overflow && (c.is_fresh || (c.column > 0 && c.y == c.top)) }
@@ -38,16 +50,14 @@ struct BlockAt {
     block: u64
 }
 
-/// Text stays out of it.
 @derive(Copy, Eq)
-struct Float {
-    area: drawing.Rect
-    /// Whether there is no text beside it either.
-    is_full: bool
+enum ItemKind {
+    Para,
+    Rows,
+    Object,
+    /// The line above notes that come after text. [[Item.piece]] is its [[edge_place]].
+    Edge,
 }
-
-@derive(Copy, Eq)
-enum ItemKind { Para, Rows, Object }
 
 /// Some lines, some rows, or a picture.
 struct Item {
@@ -68,6 +78,8 @@ struct Item {
     top: f64 = 0.0
     bottom: f64 = 0.0
     is_joined: bool = false
+    /// Whether it is in a frame, and not in the column.
+    is_framed: bool = false
     /// A place in [[Sheet.shapes]], or [[NONE]] for the usual one of the paragraph.
     shape: u64 = 0xffff_ffff_ffff_ffff
     rows: Vec<RowsPart> = []
@@ -84,15 +96,65 @@ struct RowsPart {
     end: TablePlace
 }
 
-/// A note at the bottom of a page, and how many of its lines are there.
-struct PlacedNote { id: str, width: f64, count: u64, is_cut: bool }
+/// A note, or what is left of it from a place on.
+@derive(Eq)
+struct NotePart {
+    id: str
+    /// What its lines are laid out for.
+    width: f64
+    cut: NoteCut
+    from: Spot
+    /// Another one when the note is another one, see [[key_of]], and the mark of it.
+    key: u64
+    mark: Option<str>
+}
+
+/// A note at the bottom of a column, up to a place in it.
+struct PlacedNote { area: u64, part: NotePart, end: Spot }
+
+/// The notes at the bottom of a column.
+@derive(Copy, Eq)
+struct NoteArea {
+    x: f64
+    width: f64
+    bottom: f64
+    /// With what is above and below the notes.
+    height: f64
+    /// Where the text above it ends. Known as soon as the column is full.
+    text: f64
+    /// Whether it begins with notes from the page before.
+    is_rest: bool
+    /// Whether they go on after it.
+    is_open: bool
+    /// Whether the notes are right below the text, and not at the end of the page.
+    is_below: bool
+}
+
+/// Where the notes begin, when the text goes down by `shift` and the page begins at `top`.
+fn NoteArea.begin(a: NoteArea, shift: f64, top: f64) -> f64 {
+    // What is higher than the page goes down over its end, and not up. The space of a last line can go over it too.
+    let last = std.f64.max(a.bottom - a.height, top)
+    if a.is_below { std.f64.min(a.text + shift, last) } else { last }
+}
 
 /// A line between columns.
 @derive(Copy)
 struct ColumnRule { x: f64, top: f64, bottom: f64 }
 
 /// How a page was when the first of the blocks that begin on it began.
-struct Check { block: u64, cursor: Cursor, items: u64, floats: u64, notes: u64, rules: u64, shapes: u64, notes_height: f64, used: f64 }
+struct Check {
+    block: u64
+    cursor: Cursor
+    items: u64
+    floats: u64
+    notes: u64
+    rules: u64
+    shapes: u64
+    used: f64
+    marked: u64
+    areas: Vec<NoteArea>
+    left: Vec<NotePart>
+}
 
 struct Sheet {
     /// Another one for every page that is laid out.
@@ -108,7 +170,11 @@ struct Sheet {
     items: Vec<Item> = []
     floats: Vec<Float> = []
     notes: Vec<PlacedNote> = []
-    notes_height: f64 = 0.0
+    areas: Vec<NoteArea> = []
+    /// The footnotes that the text on the page refers to.
+    marked: Vec<str> = []
+    /// The notes that go on in the next column or on the next page.
+    left: Vec<NotePart> = []
     /// The bottom of the lowest text.
     used: f64 = 0.0
     /// Where the room for text and notes begins and ends, between the header and the footer.
@@ -133,9 +199,11 @@ fn Sheet.restore(mut s: Sheet, c: Check) {
     s.items.truncate(c.items)
     s.floats.truncate(c.floats)
     s.notes.truncate(c.notes)
+    s.marked.truncate(c.marked)
     s.rules.truncate(c.rules)
     s.shapes.truncate(c.shapes)
-    s.notes_height = c.notes_height
+    s.areas = c.areas.clone()
+    s.left = c.left.clone()
     s.used = c.used
     s.said = []
     s.is_checked = false
@@ -145,7 +213,7 @@ fn Sheet.restore(mut s: Sheet, c: Check) {
 fn Sheet.make_check(s: Sheet, block: u64, cursor: Cursor) -> Check {
     Check {
         block, cursor: cursor.clone(), items: s.items.len(), floats: s.floats.len(), notes: s.notes.len(), rules: s.rules.len(), shapes: s.shapes.len(),
-        notes_height: s.notes_height, used: s.used,
+        used: s.used, marked: s.marked.len(), areas: s.areas.clone(), left: s.left.clone(),
     }
 }
 

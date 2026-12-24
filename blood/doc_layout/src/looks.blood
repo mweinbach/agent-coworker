@@ -1,0 +1,153 @@
+// What a section says about its pages that `doc_files` doesn't read.
+
+namespace doc_layout
+
+/// Where notes are.
+@derive(Copy, Eq)
+enum NotePlace { PageEnd, BelowText, SectionEnd, DocumentEnd }
+
+/// When the numbers of notes or lines begin again.
+@derive(Copy, Eq)
+enum Restart { Never, Section, Page }
+
+/// Where notes are, and how they are numbered.
+@derive(Eq)
+struct NoteRule { place: NotePlace, format: str, start: i64, restart: Restart }
+
+fn NoteRule.usual(is_foot: bool) -> NoteRule {
+    NoteRule { place: if is_foot { .PageEnd } else { .DocumentEnd }, format: if is_foot { "decimal" } else { "lowerRoman" }, start: 1, restart: .Never }
+}
+
+/// Whether the notes come after blocks of text, and not at the end of a page.
+fn NoteRule.is_after_text(r: NoteRule) -> bool { r.place == .SectionEnd || r.place == .DocumentEnd }
+
+/// Changes what the `w:footnotePr` or `w:endnotePr` of an element says.
+fn NoteRule.read(mut r: NoteRule, x: office_files.Xml, parent: office_files.NodeId, is_foot: bool) {
+    let .Some(node) = x.child(parent, if is_foot { "footnotePr" } else { "endnotePr" }) else { return }
+    r.place = match x.val(node, "pos") ?? "" {
+        "sectEnd" => .SectionEnd
+        "docEnd" => .DocumentEnd
+        "pageBottom" => if is_foot { .PageEnd } else { r.place }
+        "beneathText" => if is_foot { .BelowText } else { r.place }
+        _ => r.place
+    }
+    if x.val(node, "numFmt") is .Some(format) { r.format = "$format" }
+    if whole_number(x.val(node, "numStart") ?? "") is .Some(start) { r.start = start }
+    r.restart = match x.val(node, "numRestart") ?? "" {
+        "continuous" => .Never
+        "eachSect" => .Section
+        "eachPage" => if is_foot { .Page } else { .Never }
+        _ => r.restart
+    }
+}
+
+fn whole_number(text: str) -> Option<i64> {
+    let value = std.num.parse_i64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if value.abs() > 1_000_000_000 { .None } else { .Some(value) }
+}
+
+/// Where text is on a page that isn't full.
+@derive(Copy, Eq)
+enum Stand { Top, Center, Bottom, Spread }
+
+/// Which pages of a section have the borders.
+@derive(Copy, Eq)
+enum BorderedPages { All, First, Later }
+
+/// The numbers of lines in the margin.
+@derive(Copy, Eq)
+struct LineNumbers {
+    /// Every so many lines there is one.
+    every: u64
+    start: i64
+    /// How far they are from the text. None for as far as is usual.
+    distance: Option<f64>
+    restart: Restart
+}
+
+fn LineNumbers.read(x: office_files.Xml, section: office_files.NodeId) -> Option<LineNumbers> {
+    let node = x.child(section, "lnNumType")?
+    let every = whole_number(x.attr(node, "countBy") ?? "")?
+    if every < 1 { return .None }
+    // The number in the file is that of the line before the first.
+    let start = (whole_number(x.attr(node, "start") ?? "") ?? 0) + 1
+    let distance: Option<f64> = if doc_files.twips(x.attr(node, "distance") ?? "") is .Some(d) { if d > 0.0 { .Some(d) } else { .None } } else { .None }
+    let restart: Restart = match x.attr(node, "restart") ?? "" { "continuous" => .Never, "newSection" => .Section, _ => .Page }
+    .Some(LineNumbers { every: every.to_u64(), start, distance, restart })
+}
+
+/// More about a section than [[doc_files.Section]] has.
+@derive(Eq)
+struct SectionLook {
+    foot: NoteRule
+    end: NoteRule
+    /// Whether the endnotes of the section are at the end of a later one.
+    leaves_endnotes: bool
+    stand: Stand
+    bordered: BorderedPages
+    /// Whether the borders go around the header and the footer too, when they count from the text.
+    has_header_in: bool
+    has_footer_in: bool
+    /// Whether pages on the left have their margins the other way around.
+    is_mirrored: bool
+    /// Whether the first column is on the right.
+    is_rtl: bool
+    lines: Option<LineNumbers>
+    /// How far apart the lines of its grid are.
+    pitch: Option<f64>
+}
+
+/// The looks of all sections.
+fn looks_of(d: doc_files.Docx, sections: Vec<doc_files.Section>) -> Vec<SectionLook> {
+    let (foot, end) = (NoteRule.usual(true), NoteRule.usual(false))
+    let (has_header_in, has_footer_in, is_mirrored) = (true, true, false)
+    if d.related("settings") is .Some(tree) {
+        let x: view office_files.Xml = d.package.trees[tree]
+        foot.read(x, x.root(), true)
+        end.read(x, x.root(), false)
+        has_header_in = !is_on(x, x.root(), "bordersDoNotSurroundHeader")
+        has_footer_in = !is_on(x, x.root(), "bordersDoNotSurroundFooter")
+        is_mirrored = is_on(x, x.root(), "mirrorMargins") || is_on(x, x.root(), "bookFoldPrinting") || is_on(x, x.root(), "bookFoldRevPrinting")
+    }
+    let out: Vec<SectionLook> = []
+    let x: view office_files.Xml = d.package.trees[d.main]
+    for s in sections {
+        let look = SectionLook {
+            foot: foot.clone(), end: end.clone(), leaves_endnotes: false, stand: .Top, bordered: .All, has_header_in, has_footer_in, is_mirrored, is_rtl: false,
+            lines: .None, pitch: .None,
+        }
+        if s.node is .Some(node) {
+            look.foot.read(x, node, true)
+            // Endnotes are in one place for the whole document.
+            look.end.read(x, node, false)
+            look.end.place = end.place
+            look.leaves_endnotes = is_on(x, node, "noEndnote")
+            look.stand = match x.val(node, "vAlign") ?? "" { "center" => .Center, "bottom" => .Bottom, "both" => .Spread, _ => .Top }
+            if x.child(node, "pgBorders") is .Some(b) {
+                look.bordered = match x.attr(b, "display") ?? "" { "firstPage" => .First, "notFirstPage" => .Later, _ => .All }
+            }
+            look.is_rtl = is_on(x, node, "bidi")
+            look.lines = LineNumbers.read(x, node)
+            look.pitch = pitch_of(x, node)
+        }
+        out.push(look)
+    }
+    out
+}
+
+/// The room for a line on the grid of a section. A grid that says no type isn't used.
+fn pitch_of(x: office_files.Xml, section: office_files.NodeId) -> Option<f64> {
+    let grid = x.child(section, "docGrid")?
+    match x.attr(grid, "type") ?? "" {
+        "lines" | "linesAndChars" | "snapToChars" => {}
+        _ => return .None
+    }
+    let pitch = doc_files.twips(x.attr(grid, "linePitch") ?? "")?
+    if pitch >= 1.0 && pitch <= 1584.0 { .Some(pitch) } else { .None }
+}
+
+/// Whether an element has a switch in it that isn't off.
+fn is_on(x: office_files.Xml, parent: office_files.NodeId, tag: str) -> bool {
+    let .Some(node) = x.child(parent, tag) else { return false }
+    match x.attr(node, "val") ?? "" { "0" | "false" | "off" => false, _ => true }
+}

@@ -46,7 +46,7 @@ fn Pages.edges_at(p: Pages, s: Source, at: Cursor, b: BlockAt, end: u64) -> Edge
     let last = p.para_above(s, at)
     let before: f64 = 0.0
     if blocks[b.block].para() is .Some(para) { before = space_of(para.props.before, para.props.before_auto) }
-    let out = edges_after(p.env(s), blocks[0..end], b.block, last, at.after, before)
+    let out = edges_after(p.env(s, b.note), blocks[0..end], b.block, last, at.after, before)
     if at.is_at_top() { out.gap = 0.0 }
     if blocks[b.block].para() is .Some(para) { out.join(para.props) }
     out
@@ -58,7 +58,7 @@ fn has_anchored(para: doc_files.Para) -> bool {
 }
 
 fn Pages.flow_para(
-    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, end: u64, para: doc_files.Para,
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, end: u64, para: doc_files.Para, frames: Vec<FrameBox>,
 ) needs { drawing_fonts.FontFiles } fails { Halt } {
     if para.props.page_break_before == .Some(true) && !(at.is_fresh && at.column == 0) { p.break_page(mut fonts, s, mut at)? }
     let left = LinesLeft { own: [], next: 0, is_start: true, width: p.column_width(at) }
@@ -71,23 +71,32 @@ fn Pages.flow_para(
             edges = p.edges_at(s, at, b, end)
         }
     }
-    let is_placed = !has_anchored(para)
+    let is_placed = !has_anchored(para) && frames.is_empty()
+    // The notes that text in the frames refers to.
+    let more: Vec<str> = []
     let gap = edges.gap
     loop {
         if left.is_start && left.width != p.column_width(at) {
             left = LinesLeft { own: [], next: 0, is_start: true, width: p.column_width(at) }
             p.ensure(mut fonts, s, b, left.width)?
         }
+        if !is_placed && !at.is_empty() && !p.has_room_for(at, frames, at.y + gap) {
+            p.advance(mut fonts, s, mut at)?
+            if at.is_overflow { gap = 0.0 }
+            continue
+        }
         let is_tried = !is_placed
         let (items, floats) = (p.fresh[p.on()].items.len(), p.fresh[p.on()].floats.len())
         if is_tried {
             is_placed = true
-            p.place_anchored(at, b, para, at.y + gap)
+            more.clear()
+            p.place_frames(at, frames, at.y + gap, mut more)
+            p.place_anchored(s, at, b, para, at.y + gap)
         }
         if left.is_start || at.is_fresh { p.fit_beside(mut fonts, s, at, b, para, at.y + gap + (if left.is_start { edges.top } else { 0.0 }), mut left)? }
         let count = p.fitting_lines(mut fonts, s, at, b, left, para.props, edges, gap)
         if count == 0 {
-            if is_tried && !at.is_fresh {
+            if is_tried && !at.is_empty() {
                 // The pictures go where the text goes.
                 let on = p.on()
                 p.fresh[on].items.truncate(items)
@@ -100,8 +109,9 @@ fn Pages.flow_para(
         }
         at.y += gap
         gap = 0.0
-        let ids = p.place_lines(mut at, b, left, edges, count)
-        p.place_notes(mut fonts, s, at, ids)
+        let ids = p.place_lines(mut at, b, left, edges, count, std.mem.take(mut more))
+        let y = at.y
+        p.place_notes(mut fonts, s, mut at, ids, y)
         left.next += count
         left.is_start = false
         let ended = p.line(b, left, left.next - 1).breaks
@@ -126,10 +136,9 @@ fn Pages.flow_para(
 }
 
 /// Puts the next lines on the page, and gives the notes that they refer to.
-fn Pages.place_lines(mut p: Pages, mut at: Cursor, b: BlockAt, left: LinesLeft, edges: Edges, count: u64) -> Vec<str> {
+fn Pages.place_lines(mut p: Pages, mut at: Cursor, b: BlockAt, left: LinesLeft, edges: Edges, count: u64, move ids: Vec<str>) -> Vec<str> {
     let (first, end) = (left.next, left.next + count)
     let is_end = end == p.count_lines(b, left) && !left.is_cut()
-    let ids: Vec<str> = []
     let item = Item {
         kind: .Para, note: b.note, block: b.block, x: p.column_x(at), y: at.y, width: left.width, first, end, is_start: left.is_start, is_end,
         top: if left.is_start { edges.top } else { 0.0 }, bottom: if is_end { edges.bottom } else { 0.0 }, is_joined: edges.is_joined,
@@ -176,28 +185,25 @@ fn Pages.fitting_lines(
     mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, left: LinesLeft, props: doc_files.ParaProps, edges: Edges,
     gap: f64,
 ) -> u64 needs { drawing_fonts.FontFiles } {
-    let limit = p.limit(at)
+    let limit = (at.limit ?? at.bottom) + 0.05
     let y = at.y + gap + if left.is_start { edges.top } else { 0.0 }
     let lines = p.count_lines(b, left)
     let is_cut = left.is_cut()
     let total = lines - left.next
     let count: u64 = 0
     let is_broken = false
-    let notes: f64 = 0.0
+    let has_widow_control = props.widow_control != .Some(false)
+    let taken = NotesTaken {}
     while count < total {
+        // A note takes the rest of the page. But some lines don't stay alone.
+        if taken.is_open && !(has_widow_control && ((count == 1 && left.is_start) || count + 1 == total)) { break }
         let line = p.line(b, left, left.next + count)
         let own = p.gap_above(b, left, left.next + count) + line.height
         let need = y + own - line.lead
         if count + 1 == total && !is_cut { need += edges.bottom }
         let ids: Vec<str> = []
         p.notes_at(b, left, left.next + count, mut ids)
-        let more: f64 = 0.0
-        for id in ids {
-            if notes + more == 0.0 { more += p.rule_room() }
-            more += p.note_room(mut fonts, s, id)
-        }
-        if need + notes + more > limit + 0.05 { break }
-        notes += more
+        if need > limit || !p.take_notes(mut fonts, s, at, ids, need, mut taken) { break }
         y += own
         count += 1
         if line.breaks != .None {
@@ -210,12 +216,12 @@ fn Pages.fitting_lines(
         let room = p.page_room(at)
         if edges.top + edges.bottom + p.height_left(b, left, room) <= room { return 0 }
     }
-    if props.widow_control != .Some(false) {
+    if has_widow_control {
         if total - count == 1 && count > 0 && !is_cut { count -= 1 }
         if count == 1 && left.is_start { count = 0 }
     }
     // A line that is higher than the page has to go somewhere. One that is only below a picture goes to the next page.
-    if count == 0 && at.is_fresh && p.gap_above(b, left, left.next) == 0.0 { 1 } else { count }
+    if count == 0 && at.is_empty() && p.gap_above(b, left, left.next) == 0.0 { 1 } else { count }
 }
 
 fn Pages.notes_at(p: Pages, b: BlockAt, left: LinesLeft, line: u64, mut out: Vec<str>) {
@@ -244,13 +250,14 @@ fn Pages.kept_height(
         // This many can't stay together, so they are treated like more than fits on a page.
         if i > b.block + MAX_KEPT { return std.f64.MAX / 2.0 }
         let here = BlockAt { note: b.note, block: i }
+        if b.note == 0 && p.is_framed(s, i) { continue }
         if blocks[i].para() is .Some(next) {
             if next.props.page_break_before == .Some(true) { return height }
             p.ensure(mut fonts, s, here, width)?
             let before = space_of(next.props.before, next.props.before_auto)
             let last = blocks[above].para()
             let after = if last is .Some(l) { space_after(l.props) } else { 0.0 }
-            height += edges_after(p.env(s), blocks[0..end], i, last, after, before).gap
+            height += edges_after(p.env(s, b.note), blocks[0..end], i, last, after, before).gap
             let size = p.para_at(here)
             let count = size.lines.len()
             height += border_room(next.props.top())

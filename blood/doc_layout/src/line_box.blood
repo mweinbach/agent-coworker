@@ -1,0 +1,137 @@
+// Boxes in a line of text that are drawn by steps, such as text with small text above it.
+
+namespace doc_layout
+
+/// The numbers of the objects that stand for boxes begin here. Smaller ones are places among the pieces of the paragraph.
+const FIRST_BOX: u64 = 0x1_0000_0000
+/// Takes no room, and a line can end there or not.
+const MAY_END: str = "\u{200b}"
+const STAYS: str = "\u{2060}"
+
+/// Something that stands in a line of text like a word. The line gets as high and as deep as it.
+struct LineBox {
+    width: f64
+    height: f64
+    /// How far the line that letters stand on is below its top.
+    baseline: f64
+    /// What it takes to draw it, from its top left corner.
+    ops: Vec<drawing.Op>
+    /// Whether the line can end after it.
+    may_end: bool
+    /// Whether it is the last one in its line, as in an equation with several lines.
+    ends_line: bool = false
+}
+
+/// What a piece of a paragraph is drawn as when it isn't text, and the piece after the last one that this shows. None for text.
+///
+/// This is the place for equations: for a piece of the kind `.Math`, whose node in `env.x` is the `m:oMath` or `m:oMathPara`,
+/// give the boxes of `drawing_math.set_inline`, or those of `drawing_math.set_lines` with `ends_line`. Then the lines break
+/// between them, notes, cells and pages know their heights, and a caret can be before and after them. `width` is that of the
+/// column. Without boxes the equation is its plain text.
+fn line_boxes(
+    mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, piece: u64, width: f64, background: Option<drawing.Color>,
+) -> Option<(Vec<LineBox>, u64)> {
+    match p.pieces[piece].kind {
+        .Text => ruby_box(mut fonts, env, p, piece, width, background)
+        _ => .None
+    }
+}
+
+/// Puts boxes in the text, in the place of some bytes of the paragraph.
+fn Shown.add_boxes(mut s: Shown, move boxes: Vec<LineBox>, style: drawing_text.TextStyle, from: u64, to: u64) {
+    let own = style.clone()
+    own.underline = false
+    own.strike = false
+    own.highlight = .None
+    own.letter_spacing = 0.0
+    own.baseline_shift = 0.0
+    let count = boxes.len()
+    let i: u64 = 0
+    for b in move boxes {
+        i += 1
+        s.styles.push(own.clone())
+        // All of the bytes belong to the first one.
+        let start = if i == 1 { from } else { to }
+        s.add_object(drawing_text.InlineObject { id: FIRST_BOX + s.boxes.len(), width: b.width, height: b.baseline }, start, to)
+        // An object ends at the line of the letters. A sign without a width makes the line as deep as the box.
+        let depth = std.f64.max(b.height - b.baseline, 0.0)
+        let deep = own.clone()
+        deep.size = 0.01
+        deep.baseline_shift = 0.0 - depth
+        s.styles.push(deep)
+        s.add(if b.may_end { MAY_END } else { STAYS }, to, to)
+        if b.ends_line && i < count {
+            s.styles.push(own.clone())
+            s.add("\n", to, to)
+        }
+        s.boxes.push(move b)
+    }
+}
+
+/// Draws the boxes of a line whose top left corner is at `at`. The letters of the line are already in `out`, from `first` on. The
+/// boxes go between them, so that text that somebody copies from the pages is in its order.
+fn Shown.draw_boxes(s: Shown, objects: [drawing_text.PlacedObject], at: drawing.Point, first: u64, mut out: Vec<drawing.Op>) {
+    let letters: Vec<drawing.Op> = []
+    while out.len() > first { if out.try_pop() is .Some(op) { letters.push(op) } }
+    for o in objects {
+        if o.object.id < FIRST_BOX || o.object.id - FIRST_BOX >= s.boxes.len() { continue }
+        let ops = s.boxes[o.object.id - FIRST_BOX].ops.clone()
+        if ops.is_empty() { continue }
+        let x = at.x + o.rect.x
+        // The next one is at the end.
+        while letters.len() > 0 {
+            if letters[letters.len() - 1] is .Glyphs(g) { if g.x >= x { break } }
+            if letters.try_pop() is .Some(op) { out.push(op) }
+        }
+        out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(x, at.y + o.rect.y), ops }))
+    }
+    letters.reverse()
+    out.append_move(letters)
+}
+
+/// The `w:ruby` that a piece is the text of.
+fn ruby_of(x: office_files.Xml, piece: doc_files.Piece) -> Option<office_files.NodeId> {
+    let base = x.parent(x.parent(piece.node)?)?
+    if !x.is(base, "rubyBase") { return .None }
+    x.parent(base)
+}
+
+/// Text with small text above it, both in the middle. None when a line has no room for them: then the text itself is like other text.
+fn ruby_box(
+    mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, piece: u64, room: f64, background: Option<drawing.Color>,
+) -> Option<(Vec<LineBox>, u64)> {
+    let node = ruby_of(env.x, p.pieces[piece])?
+    let end = piece
+    let runs: Vec<drawing_text.TextRun> = []
+    while end < p.pieces.len() {
+        if !(p.pieces[end].kind is .Text) || ruby_of(env.x, p.pieces[end]) != .Some(node) { break }
+        runs.push(drawing_text.TextRun { text: "${p.text_of(p.pieces[end])}", style: style_of(p.look_of(p.pieces[end]), background) })
+        end += 1
+    }
+    let above = env.x.child(node, "rt")?
+    let small = runs[0].style.clone()
+    small.size *= 0.5
+    let raise: Option<f64> = .None
+    if env.x.child(node, "rubyPr") is .Some(props) {
+        // Both are in half points.
+        if office_files.number_of(env.x.val(props, "hps") ?? "") is .Some(size) { if size > 0.0 && size < 3277.0 { small.size = size / 2.0 } }
+        if office_files.number_of(env.x.val(props, "hpsRaise") ?? "") is .Some(size) { if size > 0.0 && size < 3277.0 { raise = .Some(size / 2.0) } }
+    }
+    small.underline = false
+    small.strike = false
+    small.highlight = .None
+    let text = ""
+    for run in env.x.all(above, "r") { for t in env.x.all(run, "t") { text.push(env.x.text(t)) } }
+    let own = fonts.layout(runs, drawing_text.ParagraphOptions {})
+    let over = fonts.layout([drawing_text.TextRun { text, style: small }], drawing_text.ParagraphOptions {})
+    if own.lines.is_empty() || over.lines.is_empty() { return .None }
+    let (low, high) = (own.lines[0].baseline, over.lines[0].baseline)
+    let up = raise ?? low
+    let baseline = std.f64.max(low, high + up)
+    let width = std.f64.max(own.width, over.width)
+    if width > room { return .None }
+    let ops: Vec<drawing.Op> = []
+    over.draw(drawing.Point.at((width - over.width) / 2.0, baseline - up - high), mut ops)
+    own.draw(drawing.Point.at((width - own.width) / 2.0, baseline - low), mut ops)
+    .Some(([LineBox { width, height: baseline + own.height - low, baseline, ops, may_end: true }], end))
+}

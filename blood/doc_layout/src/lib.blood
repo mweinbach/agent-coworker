@@ -32,11 +32,36 @@
 /// and [[Painting]] draws many pages. Both give the same as without threads. An editor doesn't need them, as only its first
 /// layout goes through the whole document.
 ///
+/// Other packages can draw in two places: `line_boxes` gives the boxes in a line for a piece of text such as an equation, each with
+/// a width, a height, a base line and steps ([[LineBox]]). `Shelf.steps_of` gives the steps of a drawing that isn't a picture,
+/// such as a chart. As long as it gives none, the drawing is a gray box and [[Pages.notes]] says so.
+///
+/// Not done, and different from Word: words aren't split at the end of a line, and text isn't spread evenly between its letters.
+/// Borders of pages with pictures are plain lines. A frame in a cell, a note or a text box is ordinary text. Letters of East Asian
+/// text that goes down are turned with it. Comments aren't in the margin. Text that is too long for its box is drawn beyond its end.
+/// A picture whose paragraph is further down pushes no text above it aside, and one in a header none on the page.
+/// `PAGE` in a table of the document shows what the file says. Linked boxes in groups, headers and older drawings aren't filled.
+///
 /// Different from Rust on purpose:
-/// - Pictures and shapes beside the text are also drawn in headers, footers, cells and notes, where text doesn't go around them.
+/// - A footnote that is longer than the rest of its page goes on at the bottom of the next columns and pages, below the line for
+///   notes that go on, and with the notice of the file. In Rust the rest of it is lost. All notes of a line begin on the page of
+///   the line where that is possible.
+/// - Notes are where the document says: at the bottom of the page, beneath the text, or at the end of a section or the document.
+///   They are numbered as it says, with its own marks, and the lines above them are those of the file.
+/// - A footnote in a cell of several rows, or in a row that goes on, is on the page with its mark.
+/// - Pictures and shapes beside the text are also drawn in headers, footers, cells and notes, and the text there goes around them.
+///   Text goes around a picture on both sides, along its outline, or on the side that the file names. Older drawings have this too.
+///   Rows and headers are high enough for their pictures, and words aren't split beside a picture.
+/// - Drawn, but not in Rust: borders of pages, watermarks, numbers beside lines, bars at tabs, text above other text, and a line in
+///   the margin beside tracked changes.
+/// - The fields `PAGE`, `NUMPAGES`, `SECTIONPAGES` and `STYLEREF` show what is right for their page, in the format of the section.
+/// - Paragraphs in frames, such as large first letters, are beside the text or in the margin.
+/// - Text in cells and text boxes goes down or up when the file says so. A cell with a table in it stays as it is.
+/// - The text of a box goes on in the boxes that are linked to it.
+/// - Margins for facing pages, columns from right to left, text at the bottom of a page or spread over it, and lines on a grid.
+/// - The space below the last line of a row ends with the page. The row doesn't go on to the next one for it.
 /// - Endnotes can have tables, borders that paragraphs share, and "keep with next".
-/// - A footnote in a row that is split is on the page with its mark. Footnotes in tables beside text are there.
-/// - Notes are laid out for the width of the page that they are on.
+/// - Footnotes in tables beside text are there. Notes are laid out for the width of each column and page that they are on.
 /// - Lines beside a picture, and lines in a column of another width, are laid out again for the page and the column where they end
 ///   up. No text beside a picture is left out, however long it is.
 /// - Lines between columns are only on the pages of their section. A section that would start in the next column, but starts on a

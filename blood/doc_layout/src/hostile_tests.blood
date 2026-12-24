@@ -45,7 +45,11 @@ test "notes that are longer than a page, or name themselves" {
     let body = "<w:p>${run("a")}${note_mark("1")}${note_mark("2")}${note_mark("2")}${note_mark("7")}</w:p>${times(30, "<w:p>${run("b")}${note_mark("2")}</w:p>")}"
     let placed = lay(document_with(body, [("footnotes", notes)])?)?
     assert placed.total >= 1 && placed.total < 40
-    assert placed.notes == ["Part of a very long footnote is not drawn."]
+    assert placed.notes == []
+    // Each note is on the pages as often as something refers to it.
+    let count: u64 = 0
+    for page in placed.pages { count += text_on(page.page.ops).split("long").len() - 1 }
+    assert count % 3000 == 0 && count > 0
 }
 
 test "keep with next for a whole document" {

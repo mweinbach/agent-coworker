@@ -1,0 +1,314 @@
+// Paragraphs in a frame: drop caps, and text beside the other text.
+
+namespace doc_layout
+
+/// Where a frame is, and how large.
+@derive(Eq)
+struct FrameLook {
+    /// None for one that is as wide as its text.
+    width: Option<f64>
+    height: Option<f64>
+    is_exact: bool
+    /// The room between the frame and the text beside it.
+    side: f64
+    above: f64
+    horizontal: doc_files.Place
+    vertical: doc_files.Place
+    /// Whether text goes beside it.
+    has_text_beside: bool
+    /// Whether it is the large first letter of a paragraph, in the text or beside it.
+    is_drop_cap: bool
+    is_in_margin: bool
+    /// How many lines such a letter is high.
+    lines: u64
+}
+
+/// Reads a `w:framePr`.
+fn FrameLook.read(x: office_files.Xml, node: office_files.NodeId) -> FrameLook {
+    let across: doc_files.Relative = match x.attr(node, "hAnchor") ?? "" { "margin" => .Margin, "page" => .Page, _ => .Column }
+    let down: doc_files.Relative = match x.attr(node, "vAnchor") ?? "" { "text" => .Paragraph, "page" => .Page, _ => .Margin }
+    let horizontal = match x.attr(node, "xAlign") ?? "" {
+        "center" => doc_files.Place { from: across, at: .Center }
+        "right" | "outside" => doc_files.Place { from: across, at: .End }
+        "left" | "inside" => doc_files.Place { from: across, at: .Start }
+        _ => doc_files.Place { from: across, at: .Offset(frame_length(x, node, "x") ?? 0.0) }
+    }
+    let vertical = match x.attr(node, "yAlign") ?? "" {
+        "center" => doc_files.Place { from: down, at: .Center }
+        "bottom" | "outside" => doc_files.Place { from: down, at: .End }
+        "top" | "inside" => doc_files.Place { from: down, at: .Start }
+        _ => doc_files.Place { from: down, at: .Offset(frame_length(x, node, "y") ?? 0.0) }
+    }
+    // A frame that goes with the text has a place in it, and isn't at the top of something.
+    if down == .Paragraph { vertical = doc_files.Place { from: down, at: .Offset(frame_length(x, node, "y") ?? 0.0) } }
+    let drop = x.attr(node, "dropCap") ?? ""
+    let lines = whole_number(x.attr(node, "lines") ?? "") ?? 1
+    let width = frame_length(x, node, "w")
+    let height = frame_length(x, node, "h")
+    FrameLook {
+        width: if width is .Some(w) { if w > 0.0 { width } else { .None } } else { .None },
+        height, is_exact: x.attr_is(node, "hRule", "exact") && height.is_some(),
+        side: std.f64.clamp(frame_length(x, node, "hSpace") ?? 0.0, 0.0, 500.0), above: std.f64.clamp(frame_length(x, node, "vSpace") ?? 0.0, 0.0, 500.0),
+        horizontal, vertical, has_text_beside: match x.attr(node, "wrap") ?? "" { "notBeside" | "none" => false, _ => true },
+        is_drop_cap: drop == "drop" || drop == "margin", is_in_margin: drop == "margin",
+        lines: std.num.clamp(lines, 1, 10).to_u64(),
+    }
+}
+
+fn frame_length(x: office_files.Xml, node: office_files.NodeId, name: str) -> Option<f64> { doc_files.twips(x.attr(node, name)?) }
+
+/// How many paragraphs in frames there can be before the one that they belong to. Others are in the column as usual.
+const MAX_FRAMED: u64 = 40
+
+/// The frame that a paragraph says it is in, or that its style says.
+fn frame_in(x: office_files.Xml, styles: StyleLooks, p: doc_files.Para) -> Option<FrameLook> {
+    if x.child(p.node, "pPr") is .Some(props) { if x.child(props, "framePr") is .Some(node) { return .Some(FrameLook.read(x, node)) } }
+    if !styles.has_frames { return .None }
+    if (p.props.style ?? (styles.normal ?? "")) == "" { return .None }
+    let look = styles.styles.get_cloned(p.props.style ?? (styles.normal ?? "")) ?? return .None
+    look.frame
+}
+
+/// What the frame of a paragraph asks of other blocks: the same place and size as something from Word.
+fn FrameLook.anchor(f: FrameLook) -> doc_files.Anchor {
+    doc_files.Anchor {
+        horizontal: f.horizontal, vertical: f.vertical, wrap: if f.has_text_beside { .Square } else { .TopAndBottom }, is_behind: false,
+        distance: doc_files.Sides { top: f.above, left: f.side, bottom: f.above, right: f.side },
+    }
+}
+
+/// How wide the text of a paragraph is when all of it is on one line, up to a width.
+fn natural_width(mut fonts: drawing_text.FontReader, env: Env, p: doc_files.Para, context: Context, most: f64) -> f64 {
+    let shown = Shown {}
+    shown.add_para(mut fonts, env, p, most, context)
+    if shown.text.len() > 2000 { return most }
+    let indents = indents_of(p.props)
+    let label: f64 = if p.label.is_some() { std.f64.max(0.0 - indents.first, 18.0) } else { 0.0 }
+    let around = std.f64.max(indents.left, 0.0) + std.f64.max(indents.right, 0.0) + std.f64.max(indents.first, 0.0) + label
+    let wide = fonts.layout_lines(shown.runs(0, shown.text.len()), drawing_text.ParagraphOptions {})
+    std.f64.clamp(wide.width + around + 0.5, 1.0, most)
+}
+
+/// A paragraph in a frame, from the top of that.
+@derive(Copy)
+struct FramedPara { block: u64, y: f64, top: f64, bottom: f64, height: f64, is_joined: bool }
+
+/// Paragraphs that are in one frame, and how large that is.
+struct FrameBox {
+    look: FrameLook
+    width: f64
+    height: f64
+    parts: Vec<FramedPara>
+    /// How far a large letter goes into the line below it.
+    slack: f64 = 0.0
+}
+
+/// Where paragraphs that are in one frame begin and end.
+struct FrameRun { look: FrameLook, first: u64, end: u64 }
+
+/// Joins paragraphs next to each other that are in the same frame.
+fn frame_runs(x: office_files.Xml, styles: StyleLooks, blocks: Vec<doc_files.Block>, first: u64, end: u64) -> Vec<FrameRun> {
+    let out: Vec<FrameRun> = []
+    for i in first..end {
+        let .Some(p) = blocks[i].para() else { continue }
+        let .Some(look) = frame_in(x, styles, p) else { continue }
+        let last = out.len()
+        if last > 0 {
+            if out[last - 1].end == i && out[last - 1].look == look {
+                out[last - 1].end = i + 1
+                continue
+            }
+        }
+        out.push(FrameRun { look, first: i, end: i + 1 })
+    }
+    out
+}
+
+/// Whether a block is in a frame. Tables never are.
+fn is_in_frame(x: office_files.Xml, styles: StyleLooks, block: doc_files.Block) -> bool {
+    if block.para() is .Some(p) { frame_in(x, styles, p).is_some() } else { false }
+}
+
+fn Pages.is_framed(p: Pages, s: Source, block: u64) -> bool { is_in_frame(s.docx.package.trees[p.main_tree], p.styles, s.content.blocks[block]) }
+
+/// The first of the paragraphs in frames that go on a page together with a block, or that block when there are none.
+fn Pages.first_framed(p: Pages, s: Source, block: u64) -> u64 {
+    if block >= s.content.blocks.len() { return block }
+    if p.is_framed(s, block) { return block }
+    let start = p.stretch_start(block)
+    let out = block
+    while out > start && block - out < MAX_FRAMED && p.is_framed(s, out - 1) { out -= 1 }
+    out
+}
+
+/// The block that a paragraph in a frame goes on a page with. None for one that is in the column as usual.
+fn Pages.frame_owner(p: Pages, s: Source, block: u64) -> Option<u64> {
+    let end = std.num.min(p.stretch_end(block), block + MAX_FRAMED + 1)
+    for i in block..end { if !p.is_framed(s, i) { return if i == block { .None } else { .Some(i) } } }
+    .None
+}
+
+/// The end of changed blocks, with the block that has frames from them.
+fn Pages.past_frames(p: Pages, s: Source, block: u64) -> u64 {
+    if block >= s.content.blocks.len() { return block }
+    p.frame_owner(s, block) ?? block
+}
+
+/// Lays out the paragraphs that are in one frame.
+fn Pages.measure_frame(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, run: FrameRun) -> FrameBox needs { drawing_fonts.FontFiles } fails { Halt } {
+    let most = p.column_width(at)
+    let width = run.look.width ?? 0.0
+    if run.look.width.is_none() {
+        width = 1.0
+        for i in run.first..run.end {
+            if s.content.blocks[i].para() is .Some(para) {
+                width = std.f64.max(width, fonts.with_reader() { mut r => natural_width(mut r, p.env(s, 0), para, Context {}, most) })
+            }
+        }
+    }
+    let out = FrameBox { look: run.look.clone(), width, height: 0.0, parts: [] }
+    for i in run.first..run.end {
+        p.ensure(mut fonts, s, BlockAt { note: 0, block: i }, width)?
+        let edges = edges_inside(p.env(s, 0), s.content.blocks[run.first..run.end], i - run.first)
+        let size = p.entries[i].para
+        let height = edges.top + size.height_of(0, size.lines.len()) + edges.bottom
+        out.parts.push(FramedPara { block: i, y: out.height + edges.gap, top: edges.top, bottom: edges.bottom, height, is_joined: edges.is_joined })
+        out.height += edges.gap + height
+    }
+    if run.look.height is .Some(h) { out.height = std.f64.max(out.height, h) }
+    // Only a letter, and not text that says it is one.
+    if run.look.is_drop_cap && run.first + 1 == run.end && p.entries[run.first].para.lines.len() == 1 && run.end < s.content.blocks.len() {
+        let blocks = s.content.blocks
+        if blocks[run.first].para() is .Some(letter) {
+            if blocks[run.end].para() is .Some(text) {
+                let env = p.env(s, 0).on_grid(p.pitch_at(BlockAt { note: 0, block: run.end }))
+                let down = fonts.with_reader() { mut r => letter_place(mut r, env, letter, text, run.look.lines, width, most) }
+                for part in mut out.parts { part.y += down }
+                out.slack = std.f64.min(out.height * 0.08, 5.0)
+            }
+        }
+    }
+    out
+}
+
+/// How far down a large letter goes, so that it stands on the last line beside it. Fonts don't agree on that, but Word does.
+fn letter_place(mut fonts: drawing_text.FontReader, env: Env, letter: doc_files.Para, text: doc_files.Para, lines: u64, width: f64, most: f64) -> f64 {
+    let own = make_ready(mut fonts, env, letter, width, Context {})
+    let ready = make_ready(mut fonts, env, text, most, Context {})
+    if own.shown.text.is_empty() || ready.shown.text.len() == 0 || letter.pieces.is_empty() { return 0.0 }
+    let first = Ready.layout_lines(mut fonts, own, .Usual, own.whole())
+    let whole = ready.whole()
+    whole.end = cut_at(ready.shown.text, 4000)
+    let beside = Ready.layout_lines(mut fonts, ready, .Usual, whole)
+    if first.lines.is_empty() || beside.lines.is_empty() { return 0.0 }
+    let wanted: f64 = 0.0
+    // A short text has fewer lines than the letter.
+    for i in 0..lines {
+        let line = beside.lines[std.num.min(i, beside.lines.len() - 1)]
+        let room = ready.room_of(line)
+        wanted += if i + 1 == lines { room.down - room.lead + line.baseline - line.top } else { room.height }
+    }
+    let line = first.lines[0]
+    let size = own.room_of(line).height
+    let raised = letter.look_of(letter.pieces[0]).position ?? 0.0
+    std.f64.clamp(wanted - (line.baseline - line.top - raised), size * -0.5, size * 0.5)
+}
+
+/// The frames between two blocks. One that is too high for the page isn't a frame, so that its text can go on over pages.
+fn Pages.frames_from(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, first: u64, end: u64) -> Vec<FrameBox>
+    needs { drawing_fonts.FontFiles } fails { Halt } {
+    let out: Vec<FrameBox> = []
+    for run in frame_runs(s.docx.package.trees[p.main_tree], p.styles, s.content.blocks, first, end) {
+        let made = p.measure_frame(mut fonts, s, at, run)?
+        if made.height <= p.page_room(at) {
+            out.push(made)
+            continue
+        }
+        for i in run.first..run.end {
+            if s.content.blocks[i].para() is .Some(para) { p.flow_para(mut fonts, s, mut at, BlockAt { note: 0, block: i }, run.end, para, [])? }
+        }
+    }
+    out
+}
+
+/// Where a frame goes that belongs to text at `y`.
+fn Pages.frame_rect(p: Pages, at: Cursor, f: FrameBox, y: f64) -> drawing.Rect {
+    let section = p.sections[at.section]
+    f.look.inside_page(p.anchor_rect(at, f.look.anchor(), f.width, f.height, y), p.column_x(at), section.width, section.height)
+}
+
+/// Moves a frame that would be over the edge of the page, and a letter that is beside its text.
+fn FrameLook.inside_page(look: FrameLook, r: drawing.Rect, column: f64, width: f64, height: f64) -> drawing.Rect {
+    let x = if look.is_in_margin { column - r.w - look.side } else { r.x }
+    drawing.Rect { x: std.f64.max(std.f64.min(x, width - r.w), 0.0), y: std.f64.max(std.f64.min(r.y, height - r.h), 0.0), w: r.w, h: r.h }
+}
+
+/// Whether frames that belong to text at `y` end above the bottom margin. Also when they would do so on no page.
+fn Pages.has_room_for(p: Pages, at: Cursor, frames: Vec<FrameBox>, y: f64) -> bool {
+    for f in frames {
+        if f.look.vertical.from != .Paragraph { continue }
+        let rect = p.frame_rect(at, f, y)
+        // A section can begin where the page ends. A frame there would be moved over the text above.
+        let is_low = rect.y + rect.h > at.bottom + f.slack + 0.05 || rect.h > at.bottom - at.top + f.slack + 0.05
+        if is_low && rect.y - y + rect.h <= p.page_room(at) { return false }
+    }
+    true
+}
+
+/// Puts frames on the page, beside text that begins at `y`, and adds the notes that they refer to.
+fn Pages.place_frames(mut p: Pages, at: Cursor, frames: Vec<FrameBox>, y: f64, mut ids: Vec<str>) {
+    for f in frames {
+        let rect = p.frame_rect(at, f, y)
+        for part in f.parts {
+            let count = p.entries[part.block].para.lines.len()
+            p.entries[part.block].para.notes_in(0, count, mut ids)
+            p.place(Item {
+                kind: .Para, note: 0, block: part.block, x: rect.x, y: rect.y + part.y, width: f.width, first: 0, end: count, top: part.top, bottom: part.bottom,
+                is_joined: part.is_joined, is_framed: true,
+            })
+        }
+        // The lines beside a large letter end with it, but not to the last bit.
+        rect.h -= f.slack
+        p.add_float(f.look.anchor(), rect)
+    }
+}
+
+/// The frames of a header or a footer, taken out of its text.
+struct BandFrame {
+    look: FrameLook
+    blocks: Vec<doc_files.Block>
+    /// The block of the text that they are above.
+    before: u64
+}
+
+/// Takes the frames out of some blocks. Those without text after them stay.
+fn take_frames(x: office_files.Xml, styles: StyleLooks, mut blocks: Vec<doc_files.Block>) -> Vec<BandFrame> {
+    let end = blocks.len()
+    while end > 0 { if is_in_frame(x, styles, blocks[end - 1]) { end -= 1 } else { break } }
+    let out: Vec<BandFrame> = []
+    let runs = frame_runs(x, styles, blocks, 0, end)
+    if runs.is_empty() { return out }
+    let left: Vec<doc_files.Block> = []
+    let next: u64 = 0
+    for run in runs {
+        for i in next..run.first { left.push(blocks[i].clone()) }
+        out.push(BandFrame { look: run.look.clone(), blocks: blocks.slice(run.first, run.end), before: left.len() })
+        next = run.end
+    }
+    for i in next..blocks.len() { left.push(blocks[i].clone()) }
+    blocks = left
+    out
+}
+
+/// Draws a frame of a header or a footer, whose text begins at `x` and is `width` wide. `y` is where the text below it begins.
+fn Painter.band_frame(mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, f: BandFrame, x: f64, width: f64, y: f64, context: Context) {
+    let own = f.look.width ?? 0.0
+    if f.look.width.is_none() {
+        own = 1.0
+        for b in f.blocks { if b.para() is .Some(p) { own = std.f64.max(own, natural_width(mut fonts, env, p, context, width)) } }
+    }
+    let size = measure_blocks(mut fonts, mut c.told, env, f.blocks, own, context, 0)
+    let height = std.f64.max(size.height, f.look.height ?? 0.0)
+    let rect = f.look.inside_page(c.frame.place(f.look.anchor(), x, width, y, own, height), x, c.frame.page.w, c.frame.page.h)
+    c.blocks(mut fonts, env, f.blocks, size, Spot.at(0), Spot.at(size.strips.len()), rect.x, rect.y, own, context)
+}

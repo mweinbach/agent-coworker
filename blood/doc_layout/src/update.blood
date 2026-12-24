@@ -96,15 +96,43 @@ pub fn Pages.update(
         p.end_ids = []
         p.end_entries = []
         p.notes = std.BTreeMap.new()
+        p.edges = []
         p.bands = []
+        p.styles = StyleLooks.read(docx)
     }
+    p.main_tree = docx.main
+    p.foot_tree = docx.related("footnotes") ?? docx.main
+    p.end_tree = docx.related("endnotes") ?? docx.main
     let regions = find_regions(p.entries, content.blocks)
     let has_new_sections = is_restyled || p.has_new_sections(docx, content, changed, regions)
     let is_anew = is_restyled
     p.move_all(content, regions)
     if has_new_sections {
         let sections = docx.sections()
-        if !have_same_look(p.sections, sections) { is_anew = true }
+        let looks = looks_of(docx, sections)
+        if !have_same_look(p.sections, sections) || p.looks != looks { is_anew = true }
+        p.looks = move looks
+        let pitch = p.looks[p.looks.len() - 1].pitch
+        let room = std.f64.INFINITY
+        for section in sections { room = std.f64.min(room, section.height - section.margins.top - section.margins.bottom) }
+        if room != p.styles.least_room {
+            // Some cells are laid out for it.
+            for e in mut p.entries {
+                if e.table.is_empty() && e.before.is_empty() { continue }
+                e.is_known = false
+                e.table = []
+                e.before = []
+            }
+        }
+        if pitch != p.usual_pitch || room != p.styles.least_room {
+            p.usual_pitch = pitch
+            p.styles.least_room = room
+            p.end_ids = []
+            p.end_entries = []
+            p.notes = std.BTreeMap.new()
+            p.edges = []
+            p.bands = []
+        }
         p.sections = sections
         p.section_ends = []
         for i in 0..content.blocks.len() { if content.blocks[i].para() is .Some(para) { if para.section.is_some() && i + 1 < content.blocks.len() { p.section_ends.push(i) } } }
@@ -112,9 +140,10 @@ pub fn Pages.update(
         for end in mut p.section_ends { end = moved(regions, end) ?? end }
     }
     let s = Source { docx, content }
-    p.update_notes(s, regions)
+    p.update_notes(s, regions, has_new_sections)
     if p.update_bands(mut fonts, s, changed) { is_anew = true }
-    let has_new_pictures = match changed { .Some(names) => p.shown.forget(names), .None => true }
+    if p.update_edges(mut fonts, s, changed) { is_anew = true }
+    let has_new_pictures = match changed { .Some(names) => p.shown.forget(names, docx.part_of(docx.main)), .None => true }
     if has_new_pictures {
         p.shown = Shelf.new()
         p.painted = []
@@ -134,6 +163,8 @@ pub fn Pages.update(
     if !p.dirty.is_empty() || p.sheets.is_empty() { p.is_complete = false }
     if p.sheets.is_empty() { p.is_anew = true }
     p.reached = 0
+    p.turns = 0
+    p.passes = 0
     p.ahead = 0
     p.seen = .Some(now)
     p.last_section = docx.package.trees[docx.main].child(docx.body(), "sectPr")
@@ -262,7 +293,8 @@ fn Sheet.move_blocks(mut s: Sheet, regions: Vec<Region>) {
         if before == 0 { return }
         let r = regions[before - 1]
         s.first = old - r.old_end + r.end
-        if s.check is .Some(c) {
+        if std.mem.take(mut s.check) is .Some(old) {
+            let c = old.clone()
             c.block = c.block - r.old_end + r.end
             if c.cursor.above is .Some(a) { c.cursor.above = .Some(BlockAt { note: a.note, block: a.block - r.old_end + r.end }) }
             s.check = .Some(c)
@@ -277,8 +309,8 @@ fn Sheet.move_blocks(mut s: Sheet, regions: Vec<Region>) {
             .None => NONE
         }
     }
-    if s.check is .Some(c) {
-        s.check = .None
+    if std.mem.take(mut s.check) is .Some(old) {
+        let c = old.clone()
         if moved(regions, c.block) is .Some(block) {
             c.block = block
             if c.cursor.above is .Some(a) {
@@ -314,13 +346,13 @@ fn Pages.forget_block(mut p: Pages, block: u64) {
 }
 
 fn has_uses(blocks: Vec<doc_files.Block>) -> bool {
-    let uses: Vec<NoteUse> = []
-    for b in blocks { find_uses(b, 0, mut uses) }
-    !uses.is_empty()
+    let out = false
+    each_para(blocks) { p => for piece in p.pieces { if piece.kind is .Footnote(_) || piece.kind is .Endnote(_) { out = true } } }
+    out
 }
 
 /// Brings the numbers of the notes up to date, and what depends on them and on the notes.
-fn Pages.update_notes(mut p: Pages, s: Source, regions: Vec<Region>) {
+fn Pages.update_notes(mut p: Pages, s: Source, regions: Vec<Region>, has_new_sections: bool) {
     let is_other = false
     if !regions.is_empty() {
         let uses: Vec<NoteUse> = []
@@ -328,14 +360,15 @@ fn Pages.update_notes(mut p: Pages, s: Source, regions: Vec<Region>) {
         let old = std.mem.take(mut p.uses)
         for r in regions {
             while next < old.len() && old[next].block < r.old_from {
-                uses.push(NoteUse { block: moved(regions, old[next].block) ?? 0, id: old[next].id.clone(), is_foot: old[next].is_foot })
+                uses.push(NoteUse { block: moved(regions, old[next].block) ?? 0, id: old[next].id.clone(), is_foot: old[next].is_foot, has_own_mark: old[next].has_own_mark })
                 next += 1
             }
             let first = uses.len()
-            for i in r.from..r.end { find_uses(s.content.blocks[i], i, mut uses) }
+            for i in r.from..r.end { find_uses(s.docx.package.trees[s.docx.main], s.content.blocks[i], i, mut uses) }
             let count = uses.len() - first
             for k in 0..count {
-                if next + k >= old.len() || old[next + k].block >= r.old_end || old[next + k].id != uses[first + k].id || old[next + k].is_foot != uses[first + k].is_foot {
+                if next + k >= old.len() || old[next + k].block >= r.old_end || old[next + k].id != uses[first + k].id || old[next + k].is_foot != uses[first + k].is_foot
+                    || old[next + k].has_own_mark != uses[first + k].has_own_mark {
                     is_other = true
                     break
                 }
@@ -346,12 +379,12 @@ fn Pages.update_notes(mut p: Pages, s: Source, regions: Vec<Region>) {
             }
         }
         while next < old.len() {
-            uses.push(NoteUse { block: moved(regions, old[next].block) ?? 0, id: old[next].id.clone(), is_foot: old[next].is_foot })
+            uses.push(NoteUse { block: moved(regions, old[next].block) ?? 0, id: old[next].id.clone(), is_foot: old[next].is_foot, has_own_mark: old[next].has_own_mark })
             next += 1
         }
         p.uses = uses
     }
-    if is_other { p.number_again(s) }
+    if is_other || has_new_sections { p.number_again(s) }
     let gone: Vec<str> = []
     p.notes.for_each() { id, size => {
         let key = if s.content.footnotes.get(id) is .Some(n) { key_of(n.blocks) } else { 1 }
@@ -373,8 +406,14 @@ fn Pages.forget_notes(mut p: Pages, ids: Vec<str>) {
 }
 
 fn Pages.number_again(mut p: Pages, s: Source) {
-    let marks = marks_of(p.uses)
-    let old = std.mem.replace(mut p.marks, marks)
+    let marks = marks_of(p.uses, p.section_ends, p.looks, p.marks)
+    let _ = p.change_marks(s, marks)
+}
+
+/// Gives notes other marks. False when they have these already.
+fn Pages.change_marks(mut p: Pages, s: Source, marks: Marks) -> bool {
+    if marks == p.marks { return false }
+    let old = std.mem.replace(mut p.marks, marks.clone())
     let blocks: Vec<u64> = []
     for u in p.uses { if old.of(u.is_foot, u.id) != p.marks.of(u.is_foot, u.id) { blocks.push(u.block) } }
     for i in 0..blocks.len() { if i == 0 || blocks[i] != blocks[i - 1] { p.forget_block(blocks[i]) } }
@@ -386,19 +425,64 @@ fn Pages.number_again(mut p: Pages, s: Source) {
     } }
     p.forget_notes(gone)
     for i in 0..p.end_ids.len() {
-        let is_same = old.of(false, p.end_ids[i]) == p.marks.of(false, p.end_ids[i])
-        if is_same { if s.content.endnotes.get(p.end_ids[i]) is .Some(n) { is_same = !has_uses(n.blocks) } }
+        let e = p.end_ids[i]
+        let is_same = old.of(e.is_foot, e.id) == p.marks.of(e.is_foot, e.id)
+        if is_same { if s.note(e) is .Some(n) { is_same = !has_uses(n.blocks) } }
         if !is_same { p.end_entries[i] = [] }
     }
     // Text boxes and headers aren't laid out before they are drawn.
     p.epoch += 1
     p.has_new_marks = true
+    true
+}
+
+fn Pages.look_of_section(p: Pages, section: u64) -> view SectionLook from { p } { p.looks[std.num.min(section, p.looks.len() - 1)] }
+
+fn take_group(mut group: Vec<EndNote>, after: u64, mut out: Vec<EndNote>) {
+    for e in group { out.push(EndNote { id: e.id.clone(), is_foot: e.is_foot, after }) }
+    group.clear()
+}
+
+/// All notes that come after blocks of the text, in the order in which they are there.
+fn Pages.find_end_notes(p: Pages, s: Source) -> Vec<EndNote> {
+    let out: Vec<EndNote> = []
+    let section: u64 = 0
+    // Footnotes come before endnotes.
+    let (feet, ends, last_feet, last_ends): (Vec<EndNote>, Vec<EndNote>, Vec<EndNote>, Vec<EndNote>) = ([], [], [], [])
+    for i in 0..=p.uses.len() {
+        let block = if i < p.uses.len() { p.uses[i].block } else { NONE }
+        while section < p.section_ends.len() && block > p.section_ends[section] {
+            take_group(mut feet, section, mut out)
+            // A section can leave its endnotes to the next one.
+            if !p.look_of_section(section).leaves_endnotes { take_group(mut ends, section, mut out) }
+            section += 1
+        }
+        if i == p.uses.len() { break }
+        let u = p.uses[i]
+        let look = p.look_of_section(section)
+        let place = if u.is_foot { look.foot.place } else { look.end.place }
+        if place != .SectionEnd && place != .DocumentEnd { continue }
+        let e = EndNote { id: u.id.clone(), is_foot: u.is_foot, after: NONE }
+        let is_empty = if s.note(e) is .Some(n) { n.blocks.is_empty() } else { true }
+        if is_empty { continue }
+        if place == .SectionEnd { if u.is_foot { feet.push(e) } else { ends.push(e) } } else if u.is_foot { last_feet.push(e) } else { last_ends.push(e) }
+    }
+    take_group(mut feet, NONE, mut out)
+    take_group(mut last_feet, NONE, mut out)
+    take_group(mut ends, NONE, mut out)
+    take_group(mut last_ends, NONE, mut out)
+    out
 }
 
 fn Pages.update_endnotes(mut p: Pages, s: Source) {
     let is_same = true
-    let ids: Vec<str> = []
-    for u in p.uses { if !u.is_foot { if s.content.endnotes.get(u.id) is .Some(n) { if !n.blocks.is_empty() { ids.push(u.id.clone()) } } } }
+    let ids = p.find_end_notes(s)
+    // The sections that notes are at the end of, before and now.
+    let places: Vec<u64> = []
+    for i in 0..ids.len() + p.end_ids.len() {
+        let after = if i < ids.len() { ids[i].after } else { p.end_ids[i - ids.len()].after }
+        if places.is_empty() || places[places.len() - 1] != after { places.push(after) }
+    }
     if ids != p.end_ids {
         is_same = false
         let old_ids = std.mem.replace(mut p.end_ids, move ids)
@@ -424,7 +508,11 @@ fn Pages.update_endnotes(mut p: Pages, s: Source) {
         }
         p.end_entries[i] = list
     }
-    if !is_same { p.dirty.push(Dirty { from: here, end: here + 1, is_seen: false }) }
+    if is_same { return }
+    for after in places {
+        let from = if after < p.section_ends.len() { p.section_ends[after] + 1 } else { here }
+        p.dirty.push(Dirty { from, end: from + 1, is_seen: false })
+    }
 }
 
 /// Reads headers and footers again that changed. True when one of them has another height now.
@@ -433,10 +521,10 @@ fn Pages.update_bands(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source
     let has_new_marks = std.mem.replace(mut p.has_new_marks, false)
     for i in 0..p.bands.len() {
         let is_same = match changed { .Some(names) => !names.contains(p.bands[i].part), .None => false }
-        if is_same && !(has_new_marks && has_uses(p.bands[i].blocks)) { continue }
+        if is_same && !(has_new_marks && p.bands[i].has_uses) { continue }
         p.epoch += 1
         let part = p.bands[i].part.clone()
-        let old = std.mem.replace(mut p.bands[i], Band.read(s, part))
+        let old = std.mem.replace(mut p.bands[i], Band.read(s, p.styles, part))
         for h in old.heights { if p.measure_band(mut fonts, s, i, h.0) != h.1 { out = true } }
     }
     out

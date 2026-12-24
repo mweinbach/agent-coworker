@@ -22,20 +22,21 @@ fn work_of(blocks: [doc_files.Block]) -> u64 {
 
 /// A block for the column that it's in.
 @derive(Copy)
-struct BlockAhead { block: u64, width: f64 }
+struct BlockAhead { block: u64, width: f64, pitch: Option<f64> }
 
 /// The sizes of a block, and what can't be drawn in it.
 struct SizesAhead { para: ParaSize, table: Vec<TableSize>, said: Vec<str> }
 
 @derive(Copy)
-struct MeasureBlocks { env: Env, content: view doc_files.Content }
+struct MeasureBlocks { env: view Env, content: view doc_files.Content }
 
 impl drawing_text.FontWork<BlockAhead, SizesAhead> for MeasureBlocks {
     fn run(w: MeasureBlocks, mut r: drawing_text.FontReader, item: BlockAhead) -> SizesAhead {
         let told = Told {}
+        let env = w.env.on_grid(item.pitch)
         let out = SizesAhead { para: ParaSize {}, table: [], said: [] }
-        if w.content.blocks[item.block].para() is .Some(p) { out.para = measure_para(mut r, w.env, p, item.width, Context {}) } else if w.content.blocks[item.block].table() is .Some(t) {
-            out.table.push(measure_table(mut r, mut told, w.env, t, item.width, Context {}, 0))
+        if w.content.blocks[item.block].para() is .Some(p) { out.para = measure_para(mut r, env, p, item.width, Context {}) } else if w.content.blocks[item.block].table() is .Some(t) {
+            out.table.push(measure_table(mut r, mut told, env, t, item.width, Context {}, 0))
         }
         out.said = std.mem.take(mut told.all)
         out
@@ -46,7 +47,7 @@ impl drawing_text.FontWork<BlockAhead, SizesAhead> for MeasureBlocks {
 struct CellsAhead { cells: Vec<BlocksSize>, said: Vec<str> }
 
 @derive(Copy)
-struct MeasureRows { env: Env, table: view doc_files.Table, size: view TableSize }
+struct MeasureRows { env: view Env, table: view doc_files.Table, size: view TableSize }
 
 impl drawing_text.FontWork<u64, CellsAhead> for MeasureRows {
     fn run(w: MeasureRows, mut r: drawing_text.FontReader, item: u64) -> CellsAhead {
@@ -54,8 +55,8 @@ impl drawing_text.FontWork<u64, CellsAhead> for MeasureRows {
         let out = CellsAhead { cells: [], said: [] }
         let context = Context {}
         for cell in w.table.rows[item].cells {
-            out.cells.push(if cell.rows > 0 {
-                measure_blocks(mut r, mut told, w.env, cell.blocks, w.size.text_width(w.table, cell), context.on(cell.fill), 0)
+            out.cells.push(if cell.rows > 0 && turn_of(w.env, cell) == .Across {
+                measure_blocks(mut r, mut told, w.env.in_cell(), cell.blocks, w.size.text_width(w.table, cell), context.in_cell(cell.fill), 0)
             } else {
                 BlocksSize {}
             })
@@ -77,24 +78,26 @@ pub fn Pages.look_ahead(mut p: Pages, mut fonts: drawing_text.TextFonts, docx: d
     while p.ahead < p.entries.len() && work < AHEAD {
         let at = p.ahead
         let width = p.sections[std.num.min(p.sections_before(at), p.sections.len() - 1)].columns[0].width
-        if !(p.entries[at].is_known && p.entries[at].width == width) && p.entries[at].before.is_empty() {
+        let pitch = p.pitch_at(BlockAt { note: 0, block: at })
+        if !(p.entries[at].is_known && p.entries[at].width == width && p.entries[at].pitch == pitch) && p.entries[at].before.is_empty() {
             if content.blocks[at].table() is .Some(t) {
                 if t.rows.len() > MANY_ROWS {
                     // The rows of this one take a few calls.
-                    if items.is_empty() { p.measure_rows(mut fonts, s, t, BlockAhead { block: at, width }) }
+                    if items.is_empty() { p.measure_rows(mut fonts, s, t, BlockAhead { block: at, width, pitch }) }
                     break
                 }
             }
             work += work_of(content.blocks[at..at + 1])
-            items.push(BlockAhead { block: at, width })
+            items.push(BlockAhead { block: at, width, pitch })
         }
         p.ahead += 1
     }
-    let sizes: Vec<SizesAhead> = fonts.each(items, BLOCKS_TOGETHER, MeasureBlocks { env: p.env(s), content })
+    let env = p.env(s, 0)
+    let sizes: Vec<SizesAhead> = fonts.each(items, BLOCKS_TOGETHER, MeasureBlocks { env, content })
     let i: u64 = 0
     for one in move sizes {
         let SizesAhead { para, table, said } = move one
-        let e = Entry { stamp: p.entries[items[i].block].stamp, is_known: true, width: items[i].width, para, table }
+        let e = Entry { stamp: p.entries[items[i].block].stamp, is_known: true, width: items[i].width, pitch: items[i].pitch, para, table }
         e.said = p.told.places_of(said)
         p.entries[items[i].block] = e
         i += 1
@@ -108,10 +111,10 @@ fn Pages.measure_rows(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source
     let e = std.mem.replace(mut p.entries[at.block], Entry { stamp: 0 })
     let told = std.mem.take(mut p.told)
     let said = told.take()
-    let env = p.env(s)
-    if e.table.is_empty() || e.width != at.width {
+    let env = p.env(s, 0).on_grid(at.pitch)
+    if e.table.is_empty() || e.width != at.width || e.pitch != at.pitch {
         let begun = fonts.with_reader() { mut r => begin_table(mut r, mut told, env, t, at.width, 0, TableSize {}) }
-        e = Entry { stamp: e.stamp, width: at.width, table: [begun] }
+        e = Entry { stamp: e.stamp, width: at.width, pitch: at.pitch, table: [begun] }
     }
     let first = e.table[0].rows.len()
     let rows: Vec<u64> = []
@@ -174,7 +177,7 @@ pub fn Painting.paint(
         if next < ready.len() && ready[next] == i {
             next += 1
             if drawn.try_pop() is .Some(one) {
-                if one.wanted.is_empty() {
+                if one.wanted.is_empty() && one.missing.is_empty() {
                     out.push(p.keep_drawn(i, move one))
                     continue
                 }

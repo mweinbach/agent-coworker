@@ -1,0 +1,244 @@
+// Fields that depend on the page: numbers of pages and sections, and text of a style that is on the page.
+
+namespace doc_layout
+
+/// What fields show on a page.
+@derive(Eq)
+struct PageText {
+    /// The number of the page, and how it is written.
+    number: i64
+    format: str
+    total: u64
+    /// The section counted from 1, and how many pages it has.
+    section: u64
+    section_total: u64
+    /// The place of the page in it, from 0.
+    place: u64
+    /// The lines with numbers before it, and the section of the last of them.
+    lines: (u64, u64)
+    /// The text for `STYLEREF` fields, by their codes.
+    texts: Vec<(str, str)>
+    /// See [[chains_key]].
+    linked: str = ""
+}
+
+/// The words of a field. What is between quotes is one word.
+fn code_words(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (at, end): (u64, u64) = (0, code.len())
+    while at < end {
+        if is_blank(code.byte(at)) {
+            at += 1
+            continue
+        }
+        let start = at
+        if code.byte(at) == '"' {
+            at += 1
+            while at < end && code.byte(at) != '"' { at += 1 }
+            out.push("${code[start + 1..at]}")
+            at += 1
+            continue
+        }
+        while at < end && !is_blank(code.byte(at)) && code.byte(at) != '"' { at += 1 }
+        out.push("${code[start..at]}")
+    }
+    out
+}
+
+/// The name of a field in capitals.
+fn field_name(code: str) -> str {
+    let start: u64 = 0
+    while start < code.len() && is_blank(code.byte(start)) { start += 1 }
+    let end = start
+    while end < code.len() && !is_blank(code.byte(end)) { end += 1 }
+    let name = "${code[start..end]}"
+    std.text.ascii_upper_str(name)
+}
+
+/// The format of a number that a `\*` in a field asks for.
+fn format_in(words: Vec<str>) -> Option<str> {
+    for i in 1..words.len() {
+        if words[i - 1] != "\\*" { continue }
+        let word = words[i]
+        let is_upper = !word.is_empty() && word.byte(0) >= 'A' && word.byte(0) <= 'Z'
+        match std.text.ascii_lower_str(word) {
+            "roman" => return .Some(if is_upper { "upperRoman" } else { "lowerRoman" })
+            "alphabetic" => return .Some(if is_upper { "upperLetter" } else { "lowerLetter" })
+            "arabic" => return .Some("decimal")
+            "arabicdash" => return .Some("numberInDash")
+            "ordinal" => return .Some("ordinal")
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// A number with as many digits as a `\#` in a field asks for.
+fn with_digits(number: str, words: Vec<str>) -> str {
+    for i in 1..words.len() {
+        if words[i - 1] != "\\#" { continue }
+        let count: u64 = 0
+        for c in words[i].chars() { if c == '0' { count += 1 } else if c != '#' && c != ',' { return number.clone() } }
+        if count > 20 || number.starts_with("-") { return number.clone() }
+        return "${std.text.repeat("0", if count > number.len() { count - number.len() } else { 0 })}$number"
+    }
+    number.clone()
+}
+
+/// Whether the result of a field depends on the page that it is on.
+fn is_page_field(code: str) -> bool { match field_name(code) { "PAGE" | "NUMPAGES" | "SECTIONPAGES" | "SECTION" | "STYLEREF" => true, _ => false } }
+
+/// What a field shows on this page. None for one that shows what is in the file.
+fn PageText.field(p: PageText, code: str) -> Option<str> {
+    let name = field_name(code)
+    if name == "STYLEREF" {
+        for t in p.texts { if t.0 == code { return .Some(t.1.clone()) } }
+        return .None
+    }
+    let value: i64 = match name {
+        "PAGE" => p.number
+        "NUMPAGES" => p.total.to_i64()
+        "SECTIONPAGES" => p.section_total.to_i64()
+        "SECTION" => p.section.to_i64()
+        _ => return .None
+    }
+    let words = code_words(code)
+    let format = format_in(words) ?? (if name == "PAGE" { p.format.clone() } else { "decimal" })
+    let number = doc_files.format_number(value, format)
+    .Some(if format == "decimal" { with_digits(number, words) } else { number })
+}
+
+/// Whether a paragraph has a field that depends on the page.
+fn has_page_fields(p: doc_files.Para) -> bool {
+    for code in p.fields { if is_page_field(code) { return true } }
+    false
+}
+
+/// Adds the `STYLEREF` fields of some blocks, also of text boxes in them.
+fn style_fields(blocks: Vec<doc_files.Block>, mut out: Vec<str>) {
+    let inner: Vec<Vec<doc_files.Block>> = []
+    each_para(blocks) { p =>
+        for code in p.fields { if field_name(code) == "STYLEREF" && !out.contains(code) { out.push(code.clone()) } }
+        for o in p.objects { for shape in o.shapes { if !shape.text.is_empty() { inner.push(shape.text.clone()) } } }
+    }
+    for _ in 0..MAX_OBJECTS {
+        let next: Vec<Vec<doc_files.Block>> = []
+        for text in inner {
+            each_para(text) { p =>
+                for code in p.fields { if field_name(code) == "STYLEREF" && !out.contains(code) { out.push(code.clone()) } }
+                for o in p.objects { for shape in o.shapes { if !shape.text.is_empty() { next.push(shape.text.clone()) } } }
+            }
+        }
+        if next.is_empty() { return }
+        inner = next
+    }
+}
+
+/// What a `STYLEREF` field asks for.
+struct StyleField {
+    style: str
+    is_character: bool
+    /// Whether the last text on the page counts, and not the first.
+    is_last: bool
+    /// Whether it shows the number of the paragraph.
+    is_number: bool
+}
+
+fn StyleField.read(d: doc_files.Docx, code: str) -> Option<StyleField> {
+    let words = code_words(code)
+    if words.len() < 2 { return .None }
+    let out = StyleField { style: "", is_character: false, is_last: false, is_number: false }
+    for w in words {
+        match w {
+            "\\l" => out.is_last = true
+            "\\n" | "\\r" | "\\w" | "\\s" => out.is_number = true
+            // These say where the text is, and not what it is.
+            "\\p" => return .None
+            _ => {}
+        }
+    }
+    let name = words[1].clone()
+    if name.len() == 1 && name.byte(0) >= '1' && name.byte(0) <= '9' { name = "heading $name" }
+    let styles: view doc_files.Styles = d.formats.styles
+    if styles.find(name, .Paragraph) is .Some(style) { out.style = style.id.clone() } else if styles.find(name, .Character) is .Some(style) {
+        out.style = style.id.clone()
+        out.is_character = true
+    } else {
+        return .None
+    }
+    .Some(out)
+}
+
+/// The text in a paragraph that a field shows. None when the paragraph has nothing of the style.
+fn StyleField.text_in(f: StyleField, p: doc_files.Para) -> Option<str> {
+    if !f.is_character {
+        if (p.props.style ?? "") != f.style { return .None }
+        if f.is_number { return if p.label is .Some(label) { .Some("${label.text}") } else { .Some("0") } }
+        let out = ""
+        for piece in p.pieces { if piece.kind is .Text { out.push(p.text_of(piece)) } else if piece.kind is .Tab { out.push(" ") } }
+        return if out.trim().is_empty() { .None } else { .Some(out) }
+    }
+    let (out, is_in) = ("", false)
+    for piece in p.pieces {
+        if (p.look_of(piece).style ?? "") == f.style {
+            if !is_in && f.is_last { out = "" }
+            is_in = true
+            if piece.kind is .Text { out.push(p.text_of(piece)) }
+        } else if is_in {
+            if !f.is_last { break }
+            is_in = false
+        }
+    }
+    if out.trim().is_empty() { .None } else { .Some(out) }
+}
+
+/// The text that a field shows on a page: from the page, or else from the last one before it, or the first one after it.
+fn Pages.styled_text(p: Pages, s: Source, index: u64, f: StyleField) -> Option<str> {
+    let sheet = p.sheets[index]
+    let (first, last): (Option<str>, Option<str>) = (.None, .None)
+    p.each_on(s.content, sheet) { para, _ =>
+        if f.text_in(para) is .Some(text) {
+            if first.is_none() { first = .Some(text.clone()) }
+            last = .Some(text)
+        }
+    }
+    if first.is_some() { return if f.is_last { last } else { first } }
+    let blocks = s.content.blocks
+    let from = std.num.min(sheet.first, blocks.len())
+    let at = from
+    let found: Option<str> = .None
+    while at > 0 {
+        at -= 1
+        each_para(blocks[at..at + 1]) { para => if f.text_in(para) is .Some(text) { found = .Some(text) } }
+        if found.is_some() { return found }
+    }
+    for i in from..blocks.len() {
+        each_para(blocks[i..i + 1]) { para => if found.is_none() { found = f.text_in(para) } }
+        if found.is_some() { break }
+    }
+    found
+}
+
+/// What the fields on a page show.
+fn Pages.page_text(p: Pages, s: Source, index: u64) -> PageText {
+    let sheet = p.sheets[index]
+    let (first, end) = (index, index + 1)
+    while first > 0 && p.sheets[first - 1].section == sheet.section { first -= 1 }
+    while end < p.sheets.len() && p.sheets[end].section == sheet.section { end += 1 }
+    let out = PageText {
+        number: sheet.number, format: p.section_of(index).number_format.clone(), total: p.sheets.len(), section: sheet.section + 1, section_total: end - first, place: index - first, lines: p.lines_before(index),
+        texts: [], linked: chains_key(p.chains_on(s, index)),
+    }
+    let .Some(which) = sheet.which else { return out }
+    let section = p.section_of(index)
+    for side in [Side.Header, Side.Footer] {
+        let .Some(part) = part_for(section, which, side) else { continue }
+        for band in p.bands {
+            if band.part != part { continue }
+            for code in band.refs {
+                if StyleField.read(s.docx, code) is .Some(f) { if p.styled_text(s, index, f) is .Some(text) { out.texts.push((code.clone(), text)) } }
+            }
+        }
+    }
+    out
+}

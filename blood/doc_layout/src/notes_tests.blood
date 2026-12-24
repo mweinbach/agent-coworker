@@ -1,0 +1,339 @@
+/// Notes that go on over pages, and where they begin.
+namespace doc_layout
+
+/// Different words, from one on.
+fn count_words(name: str, first: u64, count: u64) -> str {
+    let out = ""
+    for i in first..first + count { out.push("$name$i. ") }
+    out
+}
+
+fn note_of(id: str, inner: str) -> str { "<w:footnote w:id=\"$id\">$inner</w:footnote>" }
+
+/// A paragraph that ends with the marks of notes.
+fn para_noted(text: str, ids: [str]) -> str {
+    let marks = ""
+    for id in ids { marks.push(note_mark(id)) }
+    "<w:p>${run(text)}$marks</w:p>"
+}
+
+fn lay_noted(body: str, notes: str) -> Placed fails { doc_files.Error, office_files.Error } { lay(document_with(body, [("footnotes", notes.clone())])?)? }
+
+/// The pages that each of the words with this name is on, from the first one on. Traps when one is missing, twice or out of order.
+fn pages_of(placed: Placed, name: str, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for page in placed.pages {
+        for word in text_on(page.page.ops).split(" ") {
+            if !word.starts_with(name) || !word.ends_with(".") { continue }
+            let at = name.len()
+            let number = number_at(word, mut at)
+            if at + 1 != word.len() { continue }
+            assert number == out.len()
+            out.push(page.index)
+        }
+    }
+    assert out.len() == count
+    out
+}
+
+/// The widths of all lines that go across, on a page.
+fn rules_on(ops: Vec<drawing.Op>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for op in ops {
+        if op is .Path(p) {
+            if p.path.segments.len() != 2 { continue }
+            if p.path.segments[0] is .Move(a) { if p.path.segments[1] is .Line(b) { if a.y == b.y { out.push(b.x - a.x) } } }
+        }
+        if op is .Group(g) { out.append_move(rules_on(g.ops)) }
+    }
+    out
+}
+
+/// Where the lines of the words with this name are on a page.
+fn lines_with(page: PlacedPage, name: str) -> Vec<drawing.Rect> {
+    let out: Vec<drawing.Rect> = []
+    for line in page.lines { if texts_at(page.page.ops, line.baseline, line.rect).contains(name) { out.push(line.rect) } }
+    out
+}
+
+fn texts_at(ops: Vec<drawing.Op>, y: f64, area: drawing.Rect) -> str {
+    let out = ""
+    for op in ops {
+        if op is .Glyphs(g) { if (g.y - y).abs() < 0.5 && g.x >= area.x - 1.0 && g.x <= area.x + area.w + 1.0 { out.push(g.text) } }
+        if op is .Group(g) { out.push(texts_at(g.ops, y, area)) }
+    }
+    out
+}
+
+test "a note goes on over several pages" {
+    let placed = lay_noted("${para_noted("mark", ["1"])}${para(count_words("t", 0, 900))}", note_of("1", para(count_words("n", 0, 3000))))?
+    let notes = pages_of(placed, "n", 3000)
+    let texts = pages_of(placed, "t", 900)
+    assert notes[0] == 0 && notes[2999] >= 3
+    // Below the line with the mark, the note takes the rest of the page. Later there is some text on every one.
+    for page in 1..=std.num.min(notes[2999], texts[899]) { assert texts.contains(page) && notes.contains(page) }
+    assert placed.notes == []
+    // The first line above the note is short, and those above the rest of it are as wide as the text.
+    assert rules_on(placed.pages[0].page.ops) == [RULE_WIDTH]
+    let whole = rules_on(placed.pages[1].page.ops)
+    assert whole.len() == 1 && whole[0] > 300.0
+}
+
+test "the file says what is above and below notes that go on" {
+    let edge = "<w:footnote w:type=\"separator\" w:id=\"-1\">${para("Begins")}</w:footnote>"
+    let rest = "<w:footnote w:type=\"continuationSeparator\" w:id=\"0\">${para("Goeson")}</w:footnote>"
+    let notice = "<w:footnote w:type=\"continuationNotice\" w:id=\"8\">${para("Turnover")}</w:footnote>"
+    let placed = lay_noted(para_noted("mark", ["1"]), "$edge$rest$notice${note_of("1", para(count_words("n", 0, 2000)))}")?
+    let last = pages_of(placed, "n", 2000)[1999]
+    assert last >= 2 && placed.total == last + 1
+    for page in placed.pages {
+        let text = text_on(page.page.ops)
+        assert text.contains("Begins") == (page.index == 0)
+        assert text.contains("Goeson") == (page.index > 0)
+        assert text.contains("Turnover") == (page.index < last)
+        assert rules_on(page.page.ops) == []
+        // Nothing goes over the margin at the bottom.
+        for line in page.lines { assert line.rect.y + line.rect.h < page.page.height - 72.0 + 0.1 }
+    }
+}
+
+test "tables and pictures in long notes" {
+    let picture = "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"2540000\" cy=\"2540000\"/><a:graphic><a:graphicData uri=\"x\"><wps:wsp><wps:spPr><a:prstGeom prst=\"rect\"/>$RED</wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    let rows = ""
+    for i in 0..60 { rows.push(row_of("${cell_of(para("a$i."))}${cell_of(para(count_words("b", i * 20, 20)))}")) }
+    let long = row_of("${cell_of(para(count_words("c", 0, 800)))}${cell_of(para("d0."))}")
+    let note = note_of("1", "${para("first")}$picture$picture$picture$picture${table_of("$rows$long")}${para("z0.")}")
+    let placed = lay_noted("${para_noted("mark", ["1"])}${para("after")}", note)?
+    let _ = pages_of(placed, "a", 60)
+    let _ = pages_of(placed, "c", 800)
+    let _ = pages_of(placed, "d", 1)
+    let last = pages_of(placed, "z", 1)[0]
+    assert last == placed.total - 1 && last >= 3
+    let words = 0u64
+    let pictures = 0u64
+    for page in placed.pages {
+        words += text_on(page.page.ops).split("b").len() - 1
+        for op in page.page.ops { if op is .Path(p) { if p.fill.is_some() { pictures += 1 } } }
+        for line in page.lines { assert line.rect.y + line.rect.h < page.page.height - 72.0 + 0.1 }
+    }
+    assert words == 1200 && pictures == 4
+}
+
+test "many notes on one line" {
+    let (notes, ids): (str, [str]) = ("", ["1", "2", "3", "4", "5", "6"])
+    for i in 0..6u64 { notes.push(note_of("${i + 1}", para(count_words("n", i * 300, 300)))) }
+    let placed = lay_noted("${times(20, para("x"))}${para_noted("m0.", ids)}${para(count_words("t", 0, 300))}", notes)?
+    let found = pages_of(placed, "n", 1800)
+    assert found[0] == pages_of(placed, "m", 1)[0] && found[1799] > found[0]
+    let _ = pages_of(placed, "t", 300)
+}
+
+test "a line and the start of its note are on the same page" {
+    // The line gets nearer to the end of the page, until it is on the next one.
+    let was_split = false
+    for filler in 25..60 {
+        let body = "${times(filler, para("x"))}${para_noted("m0.", ["1"])}${para("end")}"
+        let placed = lay_noted(body, note_of("1", para(count_words("note", 0, 260))))?
+        let notes = pages_of(placed, "note", 260)
+        assert notes[0] == pages_of(placed, "m", 1)[0]
+        if notes[259] != notes[0] { was_split = true }
+        // Widow control is for notes too.
+        for page in placed.pages { assert lines_with(page, "note").len() != 1 }
+    }
+    assert was_split
+}
+
+test "a note that is kept together moves to the next page with its line" {
+    let body = "${times(30, para("x"))}${para_noted("m0.", ["1"])}"
+    for (props, is_split) in [("<w:keepLines/>", false), ("", true)] {
+        let placed = lay_noted(body, note_of("1", para_with(props, count_words("n", 0, 500))))?
+        let notes = pages_of(placed, "n", 500)
+        assert (notes[0] != notes[499]) == is_split && notes[0] == pages_of(placed, "m", 1)[0]
+    }
+}
+
+test "notes are in the column of their mark" {
+    let body = "${para(count_words("t", 0, 300))}${para_noted("m0.", ["1"])}${para(count_words("u", 0, 700))}"
+    let notes = note_of("1", para(count_words("note", 0, 700)))
+    let columns = "<w:cols w:num=\"2\" w:equalWidth=\"0\"><w:col w:w=\"2500\" w:space=\"500\"/><w:col w:w=\"6000\"/></w:cols>"
+    let placed = lay_noted("$body${section(columns)}", notes)?
+    let _ = pages_of(placed, "note", 700)
+    let _ = pages_of(placed, "u", 700)
+    let (left, right) = (0u64, 0u64)
+    for page in placed.pages {
+        for line in lines_with(page, "note") {
+            // Its lines are as wide as the column that they are in.
+            if line.x < 100.0 {
+                assert line.w <= 125.1
+                left += 1
+            } else {
+                assert (line.x - 222.0).abs() < 0.1 && line.w <= 300.1
+                right += 1
+            }
+        }
+    }
+    assert left > 3 && right > 3
+}
+
+test "a note goes on in a section with other pages" {
+    let small = "<w:pPr><w:sectPr><w:pgSz w:w=\"6000\" w:h=\"6000\"/><w:pgMar w:top=\"720\" w:bottom=\"720\" w:left=\"720\" w:right=\"720\"/></w:sectPr></w:pPr>"
+    for kind in ["nextPage", "continuous", "oddPage"] {
+        let body = "${para_noted("mark", ["1"])}<w:p>$small${run("end")}</w:p>${para(count_words("t", 0, 400))}<w:sectPr><w:type w:val=\"$kind\"/></w:sectPr>"
+        let placed = lay_noted(body, note_of("1", para(count_words("n", 0, 1500))))?
+        let notes = pages_of(placed, "n", 1500)
+        let _ = pages_of(placed, "t", 400)
+        assert notes[1499] > notes[0]
+        assert placed.pages[0].page.width == 300.0 && placed.pages[placed.pages.len() - 1].page.width == 612.0
+        for page in placed.pages { for line in page.lines { assert line.rect.x + line.rect.w <= page.page.width } }
+    }
+}
+
+test "notes in cells of several rows are on the page of their mark" {
+    let merged = "<w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${para(count_words("m", 0, 900))}${para_noted("late", ["1"])}</w:tc>"
+    let rows = row_of("$merged${cell_of(para("r"))}")
+    for _ in 0..60 { rows.push(row_of("<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>${cell_of(para("r"))}")) }
+    let grid = "<w:tblGrid><w:gridCol w:w=\"1500\"/><w:gridCol w:w=\"3000\"/></w:tblGrid>"
+    let placed = lay_noted("<w:tbl>$grid$rows</w:tbl>", note_of("1", para("n0.")))?
+    let _ = pages_of(placed, "m", 900)
+    let mark: u64 = 0
+    for page in placed.pages { if text_on(page.page.ops).contains("late") { mark = page.index } }
+    assert mark > 0 && pages_of(placed, "n", 1) == [mark]
+}
+
+test "notes in tables in a cell, and in rows that split" {
+    let inner = table_of(row_of("${cell_of("${para(count_words("m", 0, 600))}${para_noted("late", ["1"])}")}${cell_of(para_noted("early", ["2"]))}"))
+    let notes = "${note_of("1", para(count_words("n", 0, 60)))}${note_of("2", para("p0."))}"
+    let placed = lay_noted(table_of(row_of("${cell_of("$inner<w:p/>")}${cell_of(para("beside"))}")), notes)?
+    let mark: u64 = 0
+    for page in placed.pages { if text_on(page.page.ops).contains("late") { mark = page.index } }
+    assert mark > 0 && pages_of(placed, "n", 60)[0] == mark && pages_of(placed, "p", 1) == [0u64]
+    let _ = pages_of(placed, "m", 600)
+}
+
+test "a row whose last space has no room ends with the page" {
+    // The text of the other cell goes on beside it, and not over the end of the page.
+    let tall = "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"2000\"/></w:pPr>${run(times(48, "line of text that is as wide as the cell "))}</w:p>"
+    let size = "<w:pgSz w:w=\"9000\" w:h=\"9000\"/><w:pgMar w:top=\"720\" w:bottom=\"720\" w:left=\"720\" w:right=\"720\"/>"
+    let merged = "<w:tc><w:tcPr><w:vMerge w:val=\"restart\"/></w:tcPr>${para(count_words("m", 0, 300))}</w:tc>"
+    let rows = "${row_of("${cell_of(tall)}$merged")}${row_of("${cell_of(para("b"))}<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>")}"
+    let placed = lay_body("<w:tbl><w:tblGrid><w:gridCol w:w=\"3600\"/><w:gridCol w:w=\"1500\"/></w:tblGrid>$rows</w:tbl>${section(size)}")?
+    let _ = pages_of(placed, "m", 300)
+    for page in placed.pages { for line in page.lines { assert line.rect.y + line.rect.h <= 450.0 - 36.0 + 0.1 } }
+}
+
+test "columns of other widths don't take a table from each other for ever" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let rows = ""
+        for i in 0..12 { rows.push(row_of(cell_of(para("row $i with some words")))) }
+        let columns = "<w:cols w:num=\"2\" w:equalWidth=\"0\"><w:col w:w=\"3000\" w:space=\"200\"/><w:col w:w=\"4000\"/></w:cols>"
+        let o = opened("${times(44, para("x"))}${para_with("<w:keepNext/>", "kept")}${table_of("<w:tr><w:trPr><w:tblHeader/></w:trPr>${cell_of(para("head"))}</w:tr>$rows")}${section(columns)}")?
+        let steps: u64 = 0
+        while !o.go_on(1) {
+            steps += 1
+            assert steps < 200
+        }
+        assert o.difference() == ""
+    }
+}
+
+/// What the settings of a document say about notes.
+fn with_settings(body: str, notes: str, ends: str, settings: str) -> Vec<u8> fails { office_files.Error } {
+    document_with(body, [("footnotes", notes.clone()), ("endnotes", ends.clone()), ("settings", settings.clone())])?
+}
+
+fn end_mark(id: str) -> str { "<w:r><w:endnoteReference w:id=\"$id\"/></w:r>" }
+
+fn end_of(id: str, text: str) -> str { "<w:endnote w:id=\"$id\">${para(text)}</w:endnote>" }
+
+/// How far down a word is on a page.
+fn height_of_word(page: PlacedPage, word: str) -> f64 {
+    let out: f64 = -1.0
+    for line in page.lines { if out < 0.0 && texts_at(page.page.ops, line.baseline, line.rect).contains(word) { out = line.rect.y } }
+    out
+}
+
+test "notes right below the text" {
+    let body = "${para_noted("one", ["1"])}${para("two")}"
+    let below = "<w:footnotePr><w:pos w:val=\"beneathText\"/></w:footnotePr>"
+    let notes = note_of("1", para("small"))
+    let file = with_settings(body, notes, "", below)?
+    let page = lay(file)?.pages[0]
+    let (text, note) = (height_of_word(page, "two"), height_of_word(page, "small"))
+    assert note > text && note < text + 40.0
+    // The section itself can say it too, and otherwise notes are at the end of the page.
+    assert height_of_word(lay_noted("$body${section(below)}", notes)?.pages[0], "small") == note
+    assert height_of_word(lay_noted(body, notes)?.pages[0], "small") > 600.0
+    // The next section is below the notes.
+    let mixed = "${para("one")}<w:p><w:pPr>${section(below)}</w:pPr>${run("two")}${note_mark("1")}</w:p>${para("three")}<w:sectPr><w:type w:val=\"continuous\"/></w:sectPr>"
+    let both = lay_noted(mixed, notes)?.pages[0]
+    assert height_of_word(both, "two") < height_of_word(both, "small") && height_of_word(both, "small") < height_of_word(both, "three")
+}
+
+test "footnotes and endnotes at the end of a section and of the document" {
+    let one = "<w:p><w:pPr><w:sectPr/></w:pPr>${run("first")}${note_mark("1")}${end_mark("1")}</w:p>"
+    let two = "<w:p>${run("second")}${note_mark("2")}${end_mark("2")}</w:p>"
+    let notes = "${note_of("1", para("fa"))}${note_of("2", para("fb"))}"
+    let ends = "${end_of("1", "ea")}${end_of("2", "eb")}"
+    for (foot, end, wanted) in [
+        ("sectEnd", "sectEnd", ["first fa ea", "second fb eb"]), ("docEnd", "docEnd", ["first", "second fa fb ea eb"]),
+        ("docEnd", "sectEnd", ["first ea", "second fa fb eb"]), ("pageBottom", "sectEnd", ["first ea fa", "second eb fb"]),
+    ] {
+        let settings = "<w:footnotePr><w:pos w:val=\"$foot\"/></w:footnotePr><w:endnotePr><w:pos w:val=\"$end\"/></w:endnotePr>"
+        let placed = lay(with_settings("$one$two", notes, ends, settings)?)?
+        assert placed.total == 2
+        for i in 0..2 {
+            let words = [word.clone() for word in text_on(placed.pages[i].page.ops).split(" ") if word.len() > 1 && word != "ii"]
+            assert std.text.join(words, " ") == wanted[i]
+        }
+    }
+    // A section can leave its endnotes to the next one.
+    let left = "<w:p><w:pPr><w:sectPr><w:noEndnote/></w:sectPr></w:pPr>${run("first")}${end_mark("1")}</w:p>$two"
+    let placed = lay(with_settings(left, notes, ends, "<w:endnotePr><w:pos w:val=\"sectEnd\"/></w:endnotePr>")?)?
+    assert !text_on(placed.pages[0].page.ops).contains("ea") && text_on(placed.pages[1].page.ops).contains("ea")
+}
+
+test "endnotes have a line above them, and another one where they go on" {
+    let placed = lay(document_with("<w:p>${run("a")}${end_mark("1")}</w:p>", [("endnotes", end_of("1", count_words("n", 0, 2000)))])?)?
+    let _ = pages_of(placed, "n", 2000)
+    assert placed.total > 2
+    for page in placed.pages {
+        let rules = rules_on(page.page.ops)
+        assert rules.len() == 1 && (rules[0] == RULE_WIDTH) == (page.index == 0)
+    }
+}
+
+/// The marks of the footnotes with these texts, where the notes are.
+fn marks_in(placed: Placed, count: u64) -> str {
+    let out: Vec<str> = []
+    for page in placed.pages {
+        for i in 0..count {
+            for line in page.lines {
+                let text = texts_at(page.page.ops, line.baseline, line.rect)
+                if text.ends_with("note$i.") { out.push(text.replace("note$i.", "")) }
+            }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "the numbers of notes" {
+    let own = "<w:r><w:footnoteRef/></w:r>"
+    let (notes, body) = ("", "")
+    for i in 0..6 {
+        notes.push(note_of("$i", "<w:p>$own${run("note$i.")}</w:p>"))
+        let props = if i == 2 { "<w:pPr>${section("SECTION")}</w:pPr>" } else if i == 4 { "<w:pPr><w:pageBreakBefore/></w:pPr>" } else { "" }
+        body.push("<w:p>$props${run("t")}${note_mark("$i")}</w:p>")
+    }
+    for (rule, wanted) in [
+        ("", "1 2 3 4 5 6"), ("<w:numFmt w:val=\"upperRoman\"/>", "I II III IV V VI"), ("<w:numStart w:val=\"4\"/>", "4 5 6 7 8 9"),
+        ("<w:numRestart w:val=\"eachSect\"/>", "1 2 3 1 2 3"), ("<w:numRestart w:val=\"eachPage\"/>", "1 2 3 1 1 2"),
+        ("<w:numFmt w:val=\"chicago\"/><w:numRestart w:val=\"eachPage\"/>", "* \u{2020} \u{2021} * * \u{2020}"),
+    ] {
+        let rules = "<w:footnotePr>$rule</w:footnotePr>"
+        assert marks_in(lay(with_settings(body.replace("SECTION", ""), notes, "", rules)?)?, 6) == wanted
+        assert marks_in(lay_noted("${body.replace("SECTION", rules)}${section(rules)}", notes)?, 6) == wanted
+    }
+    // A mark that the text has itself doesn't count.
+    let placed = lay_noted("<w:p><w:r><w:footnoteReference w:customMarkFollows=\"1\" w:id=\"0\"/><w:t>X</w:t></w:r>${note_mark("1")}</w:p>", notes)?
+    assert text_on(placed.pages[0].page.ops).starts_with("X 1 ") && marks_in(placed, 2) == " 1"
+}

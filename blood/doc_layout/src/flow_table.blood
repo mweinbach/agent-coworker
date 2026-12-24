@@ -48,76 +48,203 @@ fn TableSize.whole_rows(s: TableSize, first: u64, end: u64) -> RowsPart {
     out
 }
 
-/// Adds the notes that a part of a row refers to.
+/// Adds the notes that a part of a row refers to. Those of cells of several rows aren't among them.
 fn TableSize.notes_between(s: TableSize, row: u64, from: RowRest, to: RowRest, mut out: Vec<str>) {
     if !s.rows[row].has_notes { return }
     let (starts, ends) = (RestReader { at: 0 }, RestReader { at: 0 })
     for i in 0..s.rows[row].cells.len() {
-        let size = s.rows[row].cells[i].size
-        let count = size.strips.len()
+        let cell = s.rows[row].cells[i]
+        let count = cell.size.strips.len()
         let start = starts.next(from, i, count)
-        size.notes_between(start, ends.next(to, i, count), mut out)
+        let end = ends.next(to, i, count)
+        if !cell.is_joined() { cell.size.notes_between(start, end, mut out) }
     }
 }
 
+/// Adds the notes that rows which are together on a page refer to, in the order of the cells.
+fn TableSize.notes_in(s: TableSize, first: u64, part: RowsPart, mut out: Vec<str>) {
+    if !s.has_notes { return }
+    for c in s.contents(first, part, 0.0, 0.0) {
+        s.rows[c.at.row.to_u64()].cells[c.at.cell.to_u64()].size.notes_between(c.first, c.end, mut out)
+    }
+}
+
+/// Adds the notes that the strips between two places refer to.
 fn BlocksSize.notes_between(s: BlocksSize, from: Spot, to: Spot, mut out: Vec<str>) {
     if s.rare.is_empty() { return }
-    // The first and the last strip can be rows that are only partly there.
-    let (first, last) = (from.strip, to.strip)
-    if !from.inner.is_empty() {
-        first += 1
-        if s.table_of(from.strip) is .Some(t) {
-            let end = if from.strip == last && to.is_inside() { to.inner[0].rest.clone() } else { RowRest.done() }
-            if from.strip < last || to.is_inside() { t.notes_between(s.strips[from.strip].line.to_u64(), from.inner[0].rest, end, mut out) }
+    if s.rare[0].notes.is_empty() { return }
+    let i = from.strip
+    let last = to.last_of(s)
+    while i < last {
+        let end = std.num.min(s.block_end(i), last)
+        let is_partial = (i == from.strip && !from.inner.is_empty()) || (end == last && !to.inner.is_empty())
+        let table = if is_partial { s.table_of(i) } else { Option.None<view TableSize> }
+        if table is .Some(t) { t.notes_in(s.strips[i].line.to_u64(), s.rows_of(t, i, end, from, to), mut out) } else {
+            for n in s.rare[0].notes[s.first_note(i)..s.rare[0].notes.len()] {
+                if n.strip >= end { break }
+                out.push(n.id.clone())
+            }
         }
-    }
-    for n in s.rare[0].notes { if n.strip >= first && n.strip < last { out.push(n.id.clone()) } }
-    if to.is_inside() && last >= first {
-        if s.table_of(last) is .Some(t) { t.notes_between(s.strips[last].line.to_u64(), RowRest.all(), to.inner[0].rest, mut out) }
+        i = end
     }
 }
 
-/// The room that more notes need, when others go on the page before them.
-fn Pages.notes_room(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, ids: Vec<str>, before: f64) -> f64 needs { drawing_fonts.FontFiles } {
-    let sum: f64 = 0.0
-    for id in ids {
-        if before + sum == 0.0 { sum += p.rule_room() }
-        sum += p.note_room(mut fonts, s, id)
+/// The first note of a strip or one after it.
+fn BlocksSize.first_note(s: BlocksSize, strip: u64) -> u64 {
+    let notes = s.rare[0].notes
+    let (low, high) = (0u64, notes.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if notes[middle].strip >= strip { high = middle } else { low = middle + 1 }
     }
-    sum
+    low
 }
 
 fn TableSize.is_kept_with_next(s: TableSize, row: u64) -> bool { s.rows[row].is_kept_with_next }
 
 fn TableSize.can_split(s: TableSize, row: u64) -> bool { s.rows[row].can_split }
 
-/// How many whole rows fit on this page.
+/// The next rows of a table while it is put on pages, and where the texts in the first one go on when it was split.
+struct RowsLeft { row: u64, rest: RowRest, carried: std.BTreeMap<u64, Spot>, headers: u64, header_height: f64 }
+
+/// How many whole rows fit on this page, with the notes of their cells.
 fn Pages.fitting_rows(
-    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, row: u64, rest: RowRest, headers: u64, stop: f64, carried: std.BTreeMap<u64, Spot>,
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, left: RowsLeft, limit: f64, mut taken: NotesTaken,
 ) -> u64 needs { drawing_fonts.FontFiles } {
-    let limit = p.limit(at)
+    let row = left.row
     let count = p.table_at(b).rows.len()
-    let (y, notes): (f64, f64) = (at.y, 0.0)
+    let y = at.y
     let fit: u64 = 0
-    let above = RowsAbove { first: row, heights: [], carried: carried.clone() }
-    while row + fit < count {
+    // The notes of the rows up to the one that stays before headers and kept rows.
+    let before = taken
+    let keep: u64 = 0
+    let above = RowsAbove { first: row, heights: [], carried: left.carried.clone() }
+    while row + fit < count && !taken.is_open {
         let here = row + fit
-        let start = rest.of_row(fit)
+        let start = left.rest.of_row(fit)
         let ids: Vec<str> = []
         p.table_at(b).notes_between(here, start, RowRest.done(), mut ids)
         let height = above.row_height(p.table_at(b), here, start)
-        let more = p.notes_room(mut fonts, s, ids, notes)
-        if y + height + notes + more > limit + 0.05 || y + height > stop + 0.05 { break }
+        if y + height > limit + 0.05 { break }
+        if !p.take_notes(mut fonts, s, at, ids, y + height, mut taken) { break }
         above.heights.push(height)
         y += height
-        notes += more
         fit += 1
+        if !(p.table_at(b).is_kept_with_next(here) || here + 1 == left.headers) {
+            keep = fit
+            before = taken
+        }
     }
-    if row + fit >= count || at.is_fresh { return fit }
+    if row + fit >= count || at.is_empty() { return fit }
     // Rows of headers, and rows that are kept with the next one, don't stay behind at the end of a page.
-    let keep = fit
-    while keep > 0 && (p.table_at(b).is_kept_with_next(row + keep - 1) || row + keep == headers) { keep -= 1 }
-    if keep == 0 && row > 0 { fit } else { keep }
+    if keep == 0 && row > 0 { return fit }
+    taken = before
+    keep
+}
+
+/// Some rows that could go on this page.
+struct RowsTried {
+    /// The place after them, and how high they are.
+    next: u64
+    rest: RowRest
+    carried: std.BTreeMap<u64, Spot>
+    heights: Vec<f64>
+    used: f64
+    /// Whether a picture is in the way of the next one, and not the end of the page.
+    is_stopped: bool
+}
+
+/// Finds the rows that fit when `kept` stays free at the end of the page, for the notes of cells of several rows.
+fn Pages.try_rows(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, left: RowsLeft, stop: f64, kept: f64,
+) -> RowsTried needs { drawing_fonts.FontFiles } {
+    let count = p.table_at(b).rows.len()
+    let taken = NotesTaken {}
+    let limit = std.f64.min(at.limit ?? at.bottom, at.bottom - at.notes - kept)
+    let fit = p.fitting_rows(mut fonts, s, at, b, left, std.f64.min(limit, stop), mut taken)
+    let above = RowsAbove { first: left.row, heights: Vec.with_capacity(fit + 1), carried: left.carried.clone() }
+    let rest = left.rest.clone()
+    let used: f64 = 0.0
+    for i in left.row..left.row + fit {
+        let height = above.row_height(p.table_at(b), i, rest)
+        rest = RowRest.all()
+        above.heights.push(height)
+        used += height
+    }
+    let next = left.row + fit
+    let is_stopped = false
+    if next < count {
+        let height = above.row_height(p.table_at(b), next, rest)
+        let is_too_tall = height > p.page_room(at) - left.header_height
+        let is_nothing = fit == 0 && at.is_empty()
+        is_stopped = stop < p.limit(at) && at.y + used + height > stop + 0.05
+        if !is_stopped && !taken.is_open && (p.table_at(b).can_split(next) || is_too_tall || is_nothing) {
+            let split = p.split_row(mut fonts, s, at, b, above, next, rest, limit - at.y - used, is_nothing && is_too_tall, taken)
+            if split is .Some(made) {
+                above.heights.push(made.height)
+                used += made.height
+                rest = made
+            }
+        }
+        if above.heights.is_empty() && at.is_empty() && !is_stopped {
+            // There is always some progress, also with a row that can't be split.
+            if is_too_tall { height = p.table_at(b).cut_height(next, rest, height, limit - at.y) }
+            above.heights.push(height)
+            used += height
+            rest = RowRest.all()
+            next += 1
+        }
+    }
+    let carried = if above.heights.is_empty() { left.carried.clone() } else { above.carry(p.table_at(b), rest, at.is_empty()) }
+    RowsTried { next, rest, carried, heights: std.mem.take(mut above.heights), used, is_stopped }
+}
+
+/// The rows as a part of the table.
+fn RowsTried.part(t: RowsTried, left: RowsLeft) -> RowsPart {
+    RowsPart {
+        heights: t.heights.clone(), start: TablePlace { rest: left.rest.clone(), carried: left.carried.clone() },
+        end: TablePlace { rest: t.rest.clone(), carried: t.carried.clone() },
+    }
+}
+
+/// Finds the rows that go on this page, and all of the notes that they refer to.
+fn Pages.next_rows(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, left: RowsLeft, stop: f64, mut ids: Vec<str>,
+) -> RowsTried needs { drawing_fonts.FontFiles } {
+    let all = p.try_rows(mut fonts, s, at, b, left, stop, 0.0)
+    if !p.table_at(b).has_notes || all.heights.is_empty() { return all }
+    if p.have_room_for_notes(mut fonts, s, at, b, left, all, mut ids) { return all }
+    // How far the text of cells of several rows gets, and so which notes they have here, depends on the height of all rows.
+    let best: Vec<RowsTried> = []
+    let (low, high): (f64, f64) = (0.0, std.f64.max(all.used, 1.0))
+    for _ in 0..12 {
+        let middle = (low + high) / 2.0
+        let tried = p.try_rows(mut fonts, s, at, b, left, stop, at.bottom - at.notes - at.y - all.used + middle)
+        let own: Vec<str> = []
+        if !tried.heights.is_empty() && !p.have_room_for_notes(mut fonts, s, at, b, left, tried, mut own) {
+            low = middle
+            continue
+        }
+        high = middle
+        if tried.heights.is_empty() { continue }
+        ids = own
+        best = [tried]
+    }
+    if best.try_pop() is .Some(found) { return found }
+    // Notes that have no room are on the next pages.
+    if at.is_empty() { return all }
+    ids.clear()
+    RowsTried { next: left.row, rest: left.rest.clone(), carried: left.carried.clone(), heights: [], used: 0.0, is_stopped: false }
+}
+
+/// Whether some rows and at least the beginning of their notes have room on this page.
+fn Pages.have_room_for_notes(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, left: RowsLeft, rows: RowsTried, mut ids: Vec<str>,
+) -> bool needs { drawing_fonts.FontFiles } {
+    ids.clear()
+    p.table_at(b).notes_in(left.row, rows.part(left), mut ids)
+    let taken = NotesTaken {}
+    ids.is_empty() || p.take_notes(mut fonts, s, at, ids, at.y + rows.used, mut taken)
 }
 
 fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, t: doc_files.Table)
@@ -129,18 +256,7 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
     let (x, own_width, height) = (p.table_at(b).x, p.table_at(b).grid.width, p.table_at(b).height())
     if t.float is .Some(anchor) {
         if own_width < width * 0.9 && height < p.page_room(at) * 0.9 {
-            let y = at.y + at.after
-            if anchor.vertical.from == .Paragraph && y + height > p.limit(at) && !at.is_fresh {
-                p.advance(mut fonts, s, mut at)?
-                y = at.y
-            }
-            let rect = p.anchor_rect(at, anchor, own_width, height, y)
-            let part = p.table_at(b).whole_rows(0, count)
-            let ids: Vec<str> = []
-            for r in 0..count { p.table_at(b).notes_between(r, RowRest.all(), RowRest.done(), mut ids) }
-            p.place(Item { kind: .Rows, note: b.note, block: b.block, x: rect.x, y: rect.y, width, first: 0, end: count, rows: [part] })
-            p.add_float(anchor, rect)
-            p.place_notes(mut fonts, s, at, ids)
+            p.place_float(mut fonts, s, mut at, b, anchor)?
             return
         }
     }
@@ -150,86 +266,50 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
     let headers = count_headers(t)
     let header_height = p.table_at(b).top_of(headers)
     let is_repeated = headers > 0 && header_height < p.page_room(at) * 0.5
-    // The next row, and where the texts in its cells go on when it was split.
-    let row: u64 = 0
-    let rest = RowRest.all()
-    let carried: std.BTreeMap<u64, Spot> = std.BTreeMap.new()
+    if !is_repeated { header_height = 0.0 }
+    let left = RowsLeft { row: 0, rest: RowRest.all(), carried: std.BTreeMap.new(), headers, header_height }
     let is_continued = false
-    while row < count {
+    while left.row < count {
         // Rows go below pictures, and not over them.
-        let next_height = RowsAbove { first: row, heights: [], carried: carried.clone() }.row_height(p.table_at(b), row, rest)
+        let next_height = RowsAbove { first: left.row, heights: [], carried: left.carried.clone() }.row_height(p.table_at(b), left.row, left.rest)
         let free = p.free_rows(at, p.column_x(at) + x, own_width, next_height)
         if free.y > at.y {
             if free.y + 1.0 > p.limit(at) {
                 p.advance(mut fonts, s, mut at)?
-                is_continued = is_continued || row > 0 || rest.is_begun
+                is_continued = is_continued || left.row > 0 || left.rest.is_begun
                 continue
             }
             at.y = free.y
             at.is_fresh = false
         }
-        if is_continued && is_repeated && row >= headers {
-            let part = p.table_at(b).whole_rows(0, headers)
-            let left = p.column_x(at) + x
-            p.place(Item { kind: .Rows, note: b.note, block: b.block, x: left, y: at.y, width, first: 0, end: headers, is_start: false, rows: [part] })
-            at.y += header_height
-        }
-        let fit = p.fitting_rows(mut fonts, s, at, b, row, rest, headers, free.stop, carried)
-        let above = RowsAbove { first: row, heights: Vec.with_capacity(fit + 1), carried: carried.clone() }
-        let start = TablePlace { rest: rest.clone(), carried: carried.clone() }
+        // Where the header goes, if anything goes below it.
+        let top = at.y
+        let has_header = is_continued && is_repeated && left.row >= headers
+        if has_header { at.y += header_height }
         let ids: Vec<str> = []
-        let used: f64 = 0.0
-        for i in row..row + fit {
-            let height = above.row_height(p.table_at(b), i, rest)
-            p.table_at(b).notes_between(i, rest, RowRest.done(), mut ids)
-            rest = RowRest.all()
-            above.heights.push(height)
-            used += height
-        }
-        let next = row + fit
-        // Whether a picture is in the way, and not the end of the page.
-        let is_stopped = false
-        if next < count {
-            let taken = p.notes_room(mut fonts, s, ids, 0.0)
-            let room = p.limit(at) - at.y - used - taken
-            let page = p.page_room(at) - if is_repeated { header_height } else { 0.0 }
-            let height = above.row_height(p.table_at(b), next, rest)
-            let is_too_tall = height > page
-            let is_nothing = fit == 0 && at.is_fresh
-            is_stopped = free.stop < p.limit(at) && at.y + used + height > free.stop + 0.05
-            if !is_stopped && (p.table_at(b).can_split(next) || is_too_tall || is_nothing) {
-                let split = p.split_row(mut fonts, s, b, above, next, rest, room, is_nothing && is_too_tall, taken, mut ids)
-                if split is .Some(made) {
-                    above.heights.push(made.height)
-                    used += made.height
-                    rest = made
-                }
+        let rows = p.next_rows(mut fonts, s, at, b, left, free.stop, mut ids)
+        if rows.heights.is_empty() { at.y = top } else {
+            let place = p.column_x(at) + x
+            if has_header {
+                let part = p.table_at(b).whole_rows(0, headers)
+                p.place(Item { kind: .Rows, note: b.note, block: b.block, x: place, y: top, width, first: 0, end: headers, is_start: false, rows: [part] })
+                is_continued = false
             }
-        }
-        if above.heights.is_empty() && at.is_fresh && !is_stopped {
-            // There is always some progress, also with a row that can't be split.
-            let height = above.row_height(p.table_at(b), next, rest)
-            p.table_at(b).notes_between(next, rest, RowRest.done(), mut ids)
-            above.heights.push(height)
-            used += height
-            rest = RowRest.all()
-            next += 1
-        }
-        if !above.heights.is_empty() {
-            carried = above.carry(p.table_at(b), rest, at.is_fresh)
-            let part = RowsPart { heights: std.mem.take(mut above.heights), start: move start, end: TablePlace { rest: rest.clone(), carried: carried.clone() } }
-            let left = p.column_x(at) + x
-            let end = row + part.heights.len()
+            let end = left.row + rows.heights.len()
             p.place(Item {
-                kind: .Rows, note: b.note, block: b.block, x: left, y: at.y, width, first: row, end, is_start: row == 0 && !part.start.rest.is_begun, rows: [part],
+                kind: .Rows, note: b.note, block: b.block, x: place, y: at.y, width, first: left.row, end, is_start: left.row == 0 && !left.rest.is_begun,
+                rows: [rows.part(left)],
             })
-            at.y += used
+            at.y += rows.used
             at.is_fresh = false
-            p.place_notes(mut fonts, s, at, ids)
+            let y = at.y
+            p.place_notes(mut fonts, s, mut at, ids, y)
+            left.row = rows.next
+            left.rest = rows.rest.clone()
+            left.carried = rows.carried.clone()
         }
-        row = next
-        if row < count {
-            if is_stopped {
+        if left.row < count {
+            if rows.is_stopped {
                 at.y = std.f64.max(at.y, free.below)
                 at.is_fresh = false
                 continue
@@ -238,6 +318,28 @@ fn Pages.flow_table(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, 
             is_continued = true
         }
     }
+}
+
+/// Puts a table on the page that text goes around.
+fn Pages.place_float(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, mut at: Cursor, b: BlockAt, anchor: doc_files.Anchor)
+    needs { drawing_fonts.FontFiles } fails { Halt } {
+    let (width, height, count) = (p.table_at(b).grid.width, p.table_at(b).height(), p.table_at(b).rows.len())
+    let part = p.table_at(b).whole_rows(0, count)
+    let ids: Vec<str> = []
+    p.table_at(b).notes_in(0, part, mut ids)
+    let y = at.y + at.after
+    if anchor.vertical.from == .Paragraph && !at.is_fresh {
+        let taken = NotesTaken {}
+        if y + height > p.limit(at) || !p.take_notes(mut fonts, s, at, ids, y + height, mut taken) {
+            p.advance(mut fonts, s, mut at)?
+            y = at.y
+        }
+    }
+    let rect = p.anchor_rect(at, anchor, width, height, y)
+    p.place(Item { kind: .Rows, note: b.note, block: b.block, x: rect.x, y: rect.y, width: p.column_width(at), first: 0, end: count, rows: [part] })
+    p.add_float(anchor, rect)
+    let is_inside = rect.y < at.bottom - at.notes && rect.x < p.column_x(at) + p.column_width(at) && rect.x + rect.w > p.column_x(at)
+    p.place_notes(mut fonts, s, mut at, ids, if is_inside { std.f64.max(at.y, rect.y + rect.h) } else { at.y })
 }
 
 /// Where rows can go: from `y` to `stop`, where a picture begins that ends at `below`.
@@ -272,20 +374,38 @@ fn Pages.free_rows(p: Pages, at: Cursor, x: f64, width: f64, height: f64) -> Fre
 /// Whether it is in the way of something this wide.
 fn Float.is_beside(f: Float, x: f64, width: f64) -> bool { f.is_full || (f.area.x < x + width && f.area.x + f.area.w > x) }
 
-/// Splits a row, with room for the notes that the part of it on this page refers to.
+/// Splits a row, with room for the notes that the cells of it on this page refer to.
 fn Pages.split_row(
-    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, b: BlockAt, above: RowsAbove, row: u64, rest: RowRest, room: f64, is_forced: bool,
-    taken: f64, mut ids: Vec<str>,
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, above: RowsAbove, row: u64, rest: RowRest, room: f64, is_forced: bool,
+    taken: NotesTaken,
 ) -> Option<RowRest> needs { drawing_fonts.FontFiles } {
     let made = above.split(p.table_at(b), row, rest, room, is_forced)?
-    let own: Vec<str> = []
-    p.table_at(b).notes_between(row, rest, made, mut own)
-    let more = p.notes_room(mut fonts, s, own, taken)
-    if more > 0.0 && made.height + more > room {
-        made = above.split(p.table_at(b), row, rest, room - more, is_forced)?
-        own.clear()
-        p.table_at(b).notes_between(row, rest, made, mut own)
+    if !p.table_at(b).rows[row].has_notes { return .Some(made) }
+    let y = at.y + sum_of(above.heights)
+    if p.has_room_for_part(mut fonts, s, at, b, row, rest, made, y, taken) { return .Some(made) }
+    // The less of the row is here, the fewer notes are.
+    let best: Option<RowRest> = .None
+    let (low, high): (f64, f64) = (0.0, room)
+    for _ in 0..12 {
+        let middle = (low + high) / 2.0
+        let tried = above.split(p.table_at(b), row, rest, middle, false)
+        if tried is .Some(t) {
+            if !p.has_room_for_part(mut fonts, s, at, b, row, rest, t, y, taken) {
+                high = middle
+                continue
+            }
+            best = .Some(t.clone())
+        }
+        low = middle
     }
-    for id in own { ids.push(id.clone()) }
-    .Some(made)
+    if best.is_none() && is_forced { .Some(made) } else { best }
+}
+
+fn Pages.has_room_for_part(
+    mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source, at: Cursor, b: BlockAt, row: u64, from: RowRest, to: RowRest, y: f64, taken: NotesTaken,
+) -> bool needs { drawing_fonts.FontFiles } {
+    let ids: Vec<str> = []
+    p.table_at(b).notes_between(row, from, to, mut ids)
+    let more = taken
+    p.take_notes(mut fonts, s, at, ids, y + to.height, mut more)
 }

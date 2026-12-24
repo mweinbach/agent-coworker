@@ -30,18 +30,36 @@ pub struct Pages {
     /// How far [[Told.work]] may go in this step.
     budget: u64
     marks: Marks
+    styles: StyleLooks
+    /// The parts of the file with the text, the footnotes and the endnotes.
+    main_tree: u64
+    foot_tree: u64
+    end_tree: u64
     uses: Vec<NoteUse>
     /// The first block that [[Pages.look_ahead]] hasn't seen.
     ahead: u64
     /// The last blocks of all sections but the last.
     section_ends: Vec<u64>
     sections: Vec<doc_files.Section>
+    looks: Vec<SectionLook>
+    /// The grid of the last section, which notes, headers and footers are on.
+    usual_pitch: Option<f64>
+    /// How many lines with numbers are on a page, by its [[Sheet.id]].
+    line_counts: std.BTreeMap<u64, LineCount>
     entries: Vec<Entry>
-    /// The endnotes in the order in which they are referred to, and their blocks.
-    end_ids: Vec<str>
+    /// The notes that come after blocks of the text, in the order in which they are there, and their blocks.
+    end_ids: Vec<EndNote>
     end_entries: Vec<Vec<Entry>>
     /// Footnotes.
-    notes: std.BTreeMap<str, NoteSize>
+    notes: std.BTreeMap<str, NoteSizes>
+    /// See [[edge_place]].
+    edges: Vec<NoteEdge>
+    /// Whether such notes are laid out now, and then whether these are footnotes.
+    is_in_ends: Option<bool>
+    /// How often footnotes that are numbered by page got other numbers since the last update.
+    passes: u64
+    /// Whether only notes are left, which then can have whole pages.
+    is_text_done: bool
     /// Headers and footers.
     bands: Vec<Band>
     sheets: Vec<Sheet>
@@ -55,6 +73,8 @@ pub struct Pages {
     flowing: u64
     /// How many pages there were when the last step ended for lack of time.
     reached: u64
+    /// How often a table was laid out for another width since then.
+    turns: u64
     is_page_done: bool
     next_id: u64
     dirty: Vec<Dirty>
@@ -83,8 +103,8 @@ pub struct Pages {
 
 pub fn Pages.new() -> Pages {
     Pages {
-        options: Options {}, told: Told {}, budget: 0, marks: Marks.new(), uses: [], ahead: 0, section_ends: [], sections: [], entries: [], end_ids: [],
-        end_entries: [], notes: std.BTreeMap.new(), bands: [], sheets: [], fresh: [], base: 0, stale: 0, met: .None, flowing: 0, reached: 0,
+        options: Options {}, told: Told {}, budget: 0, marks: Marks.new(), styles: StyleLooks.new(), main_tree: 0, foot_tree: 0, end_tree: 0, uses: [], ahead: 0, section_ends: [], sections: [], looks: [], usual_pitch: .None, line_counts: std.BTreeMap.new(), entries: [], end_ids: [],
+        end_entries: [], notes: std.BTreeMap.new(), edges: [], is_in_ends: .None, passes: 0, is_text_done: false, bands: [], sheets: [], fresh: [], base: 0, stale: 0, met: .None, flowing: 0, reached: 0, turns: 0,
         is_page_done: false, next_id: 0, dirty: [], is_anew: true, is_complete: false, is_full: false, has_new_marks: false, seen: .None, main: .None, last_section: .None, is_end_section: false,
         formats_version: 0, epoch: 0, painted: [], shown: Shelf.new(), tops: [], widest: 1.0,
     }
@@ -131,9 +151,21 @@ fn Pages.restart(p: Pages, s: Source, block: u64) -> u64 {
     let blocks = s.content.blocks
     let out = if block == 0 { 0 } else { block - 1 }
     let count: u64 = 0
+    // Paragraphs in frames go with the block after them.
+    while out > 0 && count < MAX_FRAMED && out - 1 < blocks.len() {
+        if !p.is_framed(s, out - 1) { break }
+        out -= 1
+        count += 1
+    }
+    count = 0
     // What is kept with the next paragraph looks at that.
     while out > 0 && count < MAX_KEPT {
         let .Some(before) = blocks[out - 1].para() else { break }
+        if p.is_framed(s, out - 1) {
+            out -= 1
+            count += 1
+            continue
+        }
         if before.props.keep_next != .Some(true) { break }
         out -= 1
         count += 1
@@ -201,7 +233,8 @@ fn Pages.begin(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source) needs
     p.met = .None
     if start is .Some(at) {
         let sheet = std.mem.replace(mut p.sheets[at], Sheet.empty())
-        if sheet.check is .Some(check) {
+        let known = sheet.check.clone()
+        if known is .Some(check) {
             sheet.restore(check)
             p.next_id += 1
             sheet.id = p.next_id
@@ -217,16 +250,16 @@ fn Pages.begin(mut p: Pages, mut fonts: drawing_text.TextFonts, s: Source) needs
     p.stale = 0
     p.fresh = []
     p.flowing = 0
-    let cursor = Cursor {
-        section: 0, column: 0, y: 0.0, top: 0.0, bottom: 0.0, limit: .None, deepest: 0.0, is_fresh: true, is_overflow: false, after: 0.0, above: .None,
-    }
+    // An edit can come while notes at the end are laid out.
+    p.is_in_ends = .None
+    let cursor = Cursor.top_of(0, 0.0, 0.0)
     p.new_page(mut fonts, s, mut cursor, true)?
     p.flow(mut fonts, s, 0, cursor)?
 }
 
 /// Whether a change that isn't laid out yet decides about what comes from this block on.
 fn Pages.is_open(p: Pages, s: Source, block: u64) -> bool {
-    for d in p.dirty { if d.end >= block && (p.restart(s, d.from) < block || (d.from == 0 && block == 0)) { return true } }
+    for d in p.dirty { if (d.end >= block || p.past_frames(s, d.end) >= block) && (p.restart(s, d.from) < block || (d.from == 0 && block == 0)) { return true } }
     false
 }
 
@@ -241,7 +274,9 @@ fn Pages.meet(mut p: Pages, s: Source, block: u64, at: Cursor) -> bool {
     let new = p.fresh[p.on()]
     let .Some(c) = old.check else { return false }
     if c.block != block || c.cursor != at || old.section != new.section || old.which != new.which { return false }
-    if c.notes_height != new.notes_height || c.used != new.used || (c.notes == 0) != new.notes.is_empty() || c.floats != new.floats.len() { return false }
+    if c.used != new.used || (c.notes == 0) != new.notes.is_empty() || c.floats != new.floats.len() || c.areas != new.areas || c.left != new.left { return false }
+    // Nobody knows whether such a note is still the same.
+    for part in c.left { if part.key == 0 { return false } }
     for i in 0..c.floats { if old.floats[i] != new.floats[i] { return false } }
     if old.number != new.number {
         let limit: i64 = 1_000_000_000_000
@@ -257,19 +292,23 @@ fn Pages.meet(mut p: Pages, s: Source, block: u64, at: Cursor) -> bool {
 /// Whether pages on the left are different from those on the right.
 fn Pages.has_sides(p: Pages, s: Source) -> bool {
     if s.docx.formats.settings.even_and_odd { return true }
+    for look in p.looks { if look.is_mirrored { return true } }
     for section in p.sections { if section.start == .OddPage || section.start == .EvenPage { return true } }
     false
 }
 
 /// Joins the start of a page that is new with the end of one from before.
+///
+/// `c` is the check of the older one, which is taken out of that.
 fn join_sheets(move new: Sheet, move old: Sheet, c: Check) -> Sheet {
     if new.items.is_empty() && new.rules.is_empty() && new.notes.is_empty() && c.items == 0 && c.rules == 0 && new.first == old.first {
         // It is the same page.
+        old.check = .Some(c.clone())
         old.number = new.number
         old.is_numbered_anew = new.is_numbered_anew
         return old
     }
-    let Sheet { items, notes, rules, shapes, first, used, notes_height, is_broken, is_ended, floats, check, .. } = move old
+    let Sheet { items, notes, marked, rules, shapes, first, used, areas, left, is_broken, is_ended, floats, .. } = move old
     let moved = new.shapes.len()
     let at: u64 = 0
     for item in move items {
@@ -284,16 +323,18 @@ fn join_sheets(move new: Sheet, move old: Sheet, c: Check) -> Sheet {
         at += 1
         if at > c.notes { new.notes.push(move n) }
     }
+    for i in c.marked..marked.len() { new.marked.push(marked[i].clone()) }
     at = 0
     for shape in move shapes {
         at += 1
         if at > c.shapes { new.shapes.push(move shape) }
     }
     for i in c.rules..rules.len() { new.rules.push(rules[i]) }
-    for i in c.floats..floats.len() { new.floats.push(floats[i]) }
-    if new.check.is_none() { new.check = check }
+    for i in c.floats..floats.len() { new.floats.push(floats[i].clone()) }
+    if new.check.is_none() { new.check = .Some(c.clone()) }
     new.used = used
-    new.notes_height = notes_height
+    new.areas = areas
+    new.left = left
     new.is_broken = is_broken
     new.is_ended = is_ended
     new.is_checked = false
@@ -327,7 +368,7 @@ fn Pages.commit(mut p: Pages, s: Source, end: Option<Halt>) {
     if p.met is .Some(at) {
         let old = std.mem.replace(mut p.sheets[at], Sheet.empty())
         let block: u64 = 0
-        if old.check is .Some(c) {
+        if std.mem.take(mut old.check) is .Some(c) {
             block = c.block
             if fresh.try_pop() is .Some(new) {
                 let shift = new.number - old.number
@@ -348,6 +389,7 @@ fn Pages.commit(mut p: Pages, s: Source, end: Option<Halt>) {
         p.is_full = end.is_some()
     }
     p.is_complete = p.dirty.is_empty() && p.first_broken().is_none()
+    if p.is_complete { p.number_by_page(s) }
 }
 
 /// Adds up the heights of the pages.

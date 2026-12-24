@@ -7,25 +7,60 @@ const MAX_OBJECTS: u64 = 9
 /// When the pictures take more memory than this, they are read again.
 const MAX_PICTURE_BYTES: u64 = 268_435_456
 
-/// The pictures that were read so far.
+/// A chart or a diagram on a page.
+struct DrawingAt {
+    /// The same for the same drawing of the same size.
+    key: str
+    /// The `w:drawing`, and the tree that it is in.
+    tree: u64
+    node: office_files.NodeId
+    /// `chart` or `diagram`.
+    kind: str
+    width: f64
+    height: f64
+}
+
+/// The steps that draw a chart or a diagram, from its top left corner. None for one that is only a gray box.
+///
+/// This is the place for `drawing_charts`: the part of the chart is what the `r:id` of its `c:chart` leads to from the part
+/// `docx.part_of(at.tree)`, and pictures go on the shelf with [[drawing.Pictures.add]]. It's asked for once, until a part of the
+/// file other than the text changes. All callers have `drawing_fonts.FontFiles` for it.
+fn Shelf.steps_of(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) -> Option<Vec<drawing.Op>> {
+    .None
+}
+
+/// About how much room a step of a drawing takes.
+const BYTES_OF_STEP: u64 = 500
+
+/// The pictures and drawings that were read so far.
 struct Shelf {
     pictures: drawing.Pictures
     /// By the names of their parts. None for those that can't be drawn.
     found: std.BTreeMap<str, Option<drawing.PictureId>>
+    /// By their [[DrawingAt.key]].
+    drawings: std.BTreeMap<str, Option<Vec<drawing.Op>>>
     bytes: u64
 }
 
-fn Shelf.new() -> Shelf { Shelf { pictures: drawing.Pictures.new(), found: std.BTreeMap.new(), bytes: 0 } }
+fn Shelf.new() -> Shelf { Shelf { pictures: drawing.Pictures.new(), found: std.BTreeMap.new(), drawings: std.BTreeMap.new(), bytes: 0 } }
 
-/// Drops all pictures when one of these parts has another one now.
-fn Shelf.forget(mut s: Shelf, names: Vec<str>) -> bool {
+/// Drops everything when one of these parts has another picture now, or could belong to a drawing. `main` is the part of the text.
+fn Shelf.forget(mut s: Shelf, names: Vec<str>, main: str) -> bool {
     for name in names {
-        if s.found.contains(name) {
+        if s.found.contains(name) || (s.drawings.len() > 0 && name != main) {
             s = Shelf.new()
             return true
         }
     }
     false
+}
+
+fn Shelf.read_drawing(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, at: DrawingAt) {
+    if s.drawings.contains(at.key) { return }
+    let made = s.steps_of(mut fonts, docx, at)
+    s.bytes += at.key.len()
+    if made is .Some(ops) { s.bytes += ops.len() * BYTES_OF_STEP }
+    s.drawings.insert(at.key.clone(), made)
 }
 
 fn Shelf.read(mut s: Shelf, mut fonts: drawing_text.TextFonts, docx: doc_files.Docx, part: str) needs { drawing_fonts.FontFiles } {
@@ -65,11 +100,13 @@ fn Frame.place(f: Frame, anchor: doc_files.Anchor, x: f64, width: f64, y: f64, w
     drawing.Rect { x: place_in(left, right, w, anchor.horizontal.at), y: place_in(top, bottom, h, anchor.vertical.at), w, h }
 }
 
-fn Frame.of(section: doc_files.Section) -> Frame {
-    let m = section.margins
+/// The frame of a page with this number.
+fn Pages.frame_of(p: Pages, section: u64, number: i64) -> Frame {
+    let own = p.sections[std.num.min(section, p.sections.len() - 1)]
+    let m = own.margins
     Frame {
-        page: drawing.Rect { x: 0.0, y: 0.0, w: section.width, h: section.height },
-        text: drawing.Rect { x: m.left, y: m.top, w: section.width - m.left - m.right, h: section.height - m.top - m.bottom },
+        page: drawing.Rect { x: 0.0, y: 0.0, w: own.width, h: own.height },
+        text: drawing.Rect { x: p.margin_left(section, number), y: m.top, w: text_width(own), h: own.height - m.top - m.bottom },
     }
 }
 
@@ -99,28 +136,34 @@ fn Painter.object(
     }
     if c.depth >= MAX_OBJECTS { return }
     c.depth += 1
+    c.link = .None
+    if env.tree == c.main && !c.chains.is_empty() {
+        if link_of(env.x, object) is .Some(link) { if c.chains.contains(link.id) { c.link = .Some(link) } }
+    }
     for shape in object.shapes {
         let area = drawing.Rect { x: rect.x + shape.area.x, y: rect.y + shape.area.y, w: shape.area.w, h: shape.area.h }
-        if shape.rotation % 360.0 == 0.0 && !shape.is_flipped_h && !shape.is_flipped_v {
-            c.shape(mut fonts, env, shape, area, context)
+        // The older kind of drawing says it in another place.
+        let rotation = if shape.rotation == 0.0 { vml_turn(env.x, object.node) } else { shape.rotation }
+        if rotation % 360.0 == 0.0 && !shape.is_flipped_h && !shape.is_flipped_v {
+            c.shape(mut fonts, env, object.node, shape, area, context)
             continue
         }
         let (x, y) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
         let flip = drawing.Transform.scale(if shape.is_flipped_h { -1.0 } else { 1.0 }, if shape.is_flipped_v { -1.0 } else { 1.0 })
-        let turned = drawing.Transform.translate(0.0 - x, 0.0 - y).then(flip).then(drawing.Transform.rotate(shape.rotation)).then(drawing.Transform.translate(x, y))
+        let turned = drawing.Transform.translate(0.0 - x, 0.0 - y).then(flip).then(drawing.Transform.rotate(rotation)).then(drawing.Transform.translate(x, y))
         let outer = std.mem.take(mut c.ops)
-        c.shape(mut fonts, env, shape, area, context)
+        c.shape(mut fonts, env, object.node, shape, area, context)
         c.end_group(move outer, turned, .None)
     }
     c.depth -= 1
 }
 
 fn Painter.shape(
-    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, shape: doc_files.Shape, area: drawing.Rect, context: Context,
+    mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, node: office_files.NodeId, shape: doc_files.Shape, area: drawing.Rect, context: Context,
 ) {
     match shape.kind {
         .Picture(picture) => {
-            c.picture(mut fonts, picture, area)
+            c.picture(mut fonts, picture, area, opacity_of(env.x, node))
             if shape.line.is_some() { c.outline(area.to_path(), .None, shape.line) }
         }
         .Preset(name) => {
@@ -134,9 +177,20 @@ fn Painter.shape(
         }
         .Other(kind) => {
             if kind == "WordArt" {
-                c.told.say("WordArt, such as a watermark, is not drawn.")
+                if WordArt.read(env.x, node) is .Some(art) { c.word_art(mut fonts, art, shape, area) } else {
+                    c.told.say("A free form that an older version of Word drew is not drawn.")
+                }
                 return
             }
+            let at = DrawingAt {
+                key: "${env.tree} ${area.w} ${area.h} ${env.x.outer(node)}", tree: env.tree, node, kind: kind.clone(), width: area.w, height: area.h,
+            }
+            if c.drawings.get_view(at.key) is .Some(known) {
+                if known is .Some(ops) {
+                    c.ops.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(area.x, area.y), ops: ops.clone() }))
+                    return
+                }
+            } else { c.missing.push(at) }
             c.told.say("A $kind is drawn as a gray box.")
             let label = "${kind[0..kind.floor_char_boundary(std.num.min(1, kind.len()))]}"
             let rest = label.len()
@@ -147,7 +201,7 @@ fn Painter.shape(
     }
 }
 
-fn Painter.picture(mut c: Painter, mut fonts: drawing_text.FontReader, picture: doc_files.Picture, area: drawing.Rect) {
+fn Painter.picture(mut c: Painter, mut fonts: drawing_text.FontReader, picture: doc_files.Picture, area: drawing.Rect, opacity: f64) {
     if picture.part is .Some(part) {
         let known = c.found.get_cloned(part)
         if known is .Some(found) {
@@ -160,7 +214,7 @@ fn Painter.picture(mut c: Painter, mut fonts: drawing_text.FontReader, picture: 
                         x: cut.left, y: cut.top, w: std.f64.max(1.0 - cut.left - cut.right, 0.01), h: std.f64.max(1.0 - cut.top - cut.bottom, 0.01),
                     })
                 }
-                c.ops.push(.Picture(drawing.PictureOp { picture: id, rect: area, crop }))
+                c.ops.push(.Picture(drawing.PictureOp { picture: id, rect: area, crop, opacity }))
                 return
             }
             c.told.say("A picture in ${kind_of(part)} format could not be drawn; a gray box stands in for it.")
@@ -192,11 +246,24 @@ fn Painter.outline(mut c: Painter, path: Option<drawing.Path>, fill: Option<draw
 fn Painter.box_text(
     mut c: Painter, mut fonts: drawing_text.FontReader, env: Env, shape: doc_files.Shape, area: drawing.Rect, context: Context,
 ) {
-    if shape.text.is_empty() { return }
+    let link = c.link.take()
+    if shape.text.is_empty() && link.is_none() { return }
     let i = shape.insets
     let width = std.f64.max(area.w - i.left - i.right, 4.0)
+    let own = env.on_grid(.None)
     let inner = context.on(shape.fill)
-    let size = measure_blocks(mut fonts, mut c.told, env, shape.text, width, inner, 0)
+    inner.page = c.page.clone()
+    if link is .Some(at) {
+        c.linked_text(mut fonts, own, at, shape, area, inner)
+        return
+    }
+    let turn = box_turn(env.x, shape)
+    if turn != .Across {
+        let room = drawing.Rect { x: area.x + i.left, y: area.y + i.top, w: width, h: std.f64.max(area.h - i.top - i.bottom, 0.0) }
+        c.turned(mut fonts, own, shape.text, room, turn, shape.text_align, inner)
+        return
+    }
+    let size = measure_blocks(mut fonts, mut c.told, own, shape.text, width, inner, 0)
     let free = std.f64.max(area.h - i.top - i.bottom - size.height, 0.0)
     let down: f64 = match shape.text_align {
         .Top => 0.0
@@ -206,7 +273,7 @@ fn Painter.box_text(
     let place = drawing.Rect { x: area.x + i.left, y: area.y + i.top + down, w: width, h: std.f64.max(area.h - i.top - i.bottom, 0.0) }
     let outer = c.frame
     c.frame = Frame { page: area, text: place }
-    c.blocks(mut fonts, env, shape.text, size, Spot.at(0), Spot.at(size.strips.len()), place.x, place.y, width, inner)
+    c.blocks(mut fonts, own, shape.text, size, Spot.at(0), Spot.at(size.strips.len()), place.x, place.y, width, inner)
     c.frame = outer
 }
 

@@ -107,6 +107,11 @@ Each package lists its limits in its `lib.blood`. These matter most to a user:
 
 Nothing here was opened in Office itself yet, and nothing ran on Windows or Linux: there it is only built.
 
+Two things are so on purpose:
+
+- PDFs include the fonts that they use, also those marked as not to be embedded, as in Rust.
+- If a formula names its own sheet, as `=Budget!A1` on `Budget` does, it still points to `Budget` in a copy of that sheet. Nobody has compared this with Excel.
+
 What an app has to do:
 
 - Call `Session.close` when the window of a document closes, and ask for `Session.page` right before drawing.

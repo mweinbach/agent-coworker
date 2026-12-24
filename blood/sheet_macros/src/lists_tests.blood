@@ -1,0 +1,377 @@
+/// Lists in macros beyond what Rust does, macros of random pieces, and macros that want too much.
+namespace sheet_macros
+
+/// Statements about the lists of the fixtures. `#` is a number from 1 to 9.
+const ABOUT_LISTS: [str; 44] = [
+    "Set t = Worksheets(\"Other\").ListObjects(1)"
+    "t.ListRows.Add"
+    "t.ListRows.Add(#).Range.Cells(1, 2).Value = #"
+    "t.ListRows.Add #, True"
+    "t.ListRows(#).Delete"
+    "t.ListColumns.Add"
+    "t.ListColumns.Add(#).Name = \"New#\""
+    "t.ListColumns(#).Delete"
+    "t.ListColumns(#).Name = \"Column#\""
+    "t.ListColumns(#).DataBodyRange.Formula = \"=[@Count]*#\""
+    "t.ShowTotals = True"
+    "t.ShowTotals = False"
+    "t.ListColumns(#).TotalsCalculation = xlTotalsCalculationSum"
+    "t.TotalsRowRange.Cells(1, 2).Value = \"a#\""
+    "t.Name = \"Stock#\""
+    "t.Resize Worksheets(\"Other\").Range(\"B2:E1#\")"
+    "t.Resize Worksheets(\"Other\").Range(\"B2:F#\")"
+    "t.Unlist"
+    "t.Range.AutoFilter #, \">#\""
+    "t.AutoFilter.ShowAllData"
+    "t.Sort.SortFields.Clear: t.Sort.SortFields.Add t.ListColumns(#).Range, , xlDescending: t.Sort.Apply"
+    "t.DataBodyRange.Rows(#).Delete"
+    "t.DataBodyRange.Cells(#, #).Value = \"b#\""
+    "t.Range.RemoveDuplicates Array(2), xlYes"
+    "Worksheets(\"Other\").Rows(#).Insert"
+    "Worksheets(\"Other\").Rows(#).Delete"
+    "Worksheets(\"Data\").ListObjects.Add(xlSrcRange, Worksheets(\"Data\").Range(\"A1:F10\"), , xlYes).Name = \"Big\""
+    "Worksheets(\"Data\").ListObjects.Add xlSrcRange, Worksheets(\"Data\").Range(\"H#:I9\"), , xlNo"
+    "Set t = Worksheets(\"Data\").ListObjects(1)"
+    "Worksheets(\"Data\").Range(\"A1:F10\").Sort Worksheets(\"Data\").Range(\"C1\"), xlDescending, Header:=xlYes"
+    "Worksheets(\"Data\").Range(\"A1\").CurrentRegion.Sort Key1:=\"City\", Key2:=\"Units\", Order2:=xlDescending, Header:=xlYes"
+    "Worksheets(\"Data\").Range(\"A#:F9\").Sort Worksheets(\"Data\").Range(\"B1\"), Header:=xlNo"
+    "Worksheets(\"Data\").Range(\"A1:F10\").AutoFilter 3, \">#\""
+    "Worksheets(\"Data\").Range(\"A1:F10\").AutoFilter 1, \"P*\", xlOr, \"K*\""
+    "Worksheets(\"Data\").ShowAllData"
+    "Worksheets(\"Data\").AutoFilterMode = False"
+    "Worksheets(\"Data\").Range(\"A1:F10\").RemoveDuplicates Array(1, 2), xlYes"
+    "Worksheets(\"Data\").Range(\"A1:F10\").Subtotal 2, xlSum, Array(3, 6)"
+    "Worksheets(\"Data\").Range(\"A1\").CurrentRegion.RemoveSubtotal"
+    "Worksheets(\"Data\").Range(\"H1\").Value = \"City\": Worksheets(\"Data\").Range(\"H2\").Value = \"Rome\""
+    "Worksheets(\"Data\").Range(\"A1:F10\").AdvancedFilter xlFilterInPlace, Worksheets(\"Data\").Range(\"H1:H2\")"
+    "Worksheets(\"Data\").Range(\"A1:F10\").AdvancedFilter xlFilterCopy, Worksheets(\"Data\").Range(\"H1:H2\"), Worksheets(\"Data\").Range(\"J1#\"), True"
+    "Worksheets(\"Data\").Range(\"H#\").Value = \"a,#,b\": Worksheets(\"Data\").Range(\"H1:H9\").TextToColumns Comma:=True"
+    "Worksheets(\"Data\").Range(\"C#:C9\").DataSeries Step:=#"
+]
+
+fn Dice.about_lists(mut d: Dice) -> str {
+    let out = ""
+    for c in ABOUT_LISTS[d.next(ABOUT_LISTS.len)].chars() { if c == '#' { out.push("${d.next(9) + 1}") } else { std.text.push_char(mut out, c) } }
+    out
+}
+
+/// Random macros about lists whose operations make another workbook than the one that they saw.
+fn wrong_lists(seed: u64, rounds: u64) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let bytes = list_book()?
+    let dice = Dice { seed }
+    let wrong = ""
+    for _ in 0..rounds {
+        let list: Vec<str> = [ABOUT_LISTS[0].clone()]
+        for _ in 0..3 + dice.next(6) { list.push(if dice.next(5) == 0 { dice.statement() } else { dice.about_lists() }) }
+        let code = std.text.join(list, "\n")
+        let found = difference_of(bytes, code) catch {
+            vba.Fault { kind, text, .. } => if kind == .Limit { "" } else { text.clone() }
+            sheet_edit.Error { message } => message.clone()
+        }
+        if !found.is_empty() { wrong.push("$found\n$code\n\n") }
+    }
+    wrong
+}
+
+test "random macros about lists see what their operations make" { provide { std.sys.Host } { assert wrong_lists(11, 150)? == "" } }
+
+test "more random macros about lists see what their operations make" { provide { std.sys.Host } { assert wrong_lists(77, 150)? == "" } }
+
+/// The note of macros that need a sheet with a protection. It lets macros sort, filter, and insert rows, and locks all but A1:F9.
+const LOCK: str = "' on a protected sheet"
+
+/// Runs a macro on the workbook with lists. Gives what it printed and its error, and what the operations make of it otherwise.
+fn on_lists(code: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let bytes = list_book()?
+    if code.contains(LOCK) {
+        let ops = r#"[{"op":"format","range":"Data!A1:F9","locked":false},{"op":"protect_sheet","sheet":"Data","allow":["sort","filter","insert_rows"]}]"#
+        bytes = with_ops(move bytes, std.json.Value.parse(ops)?)?
+    }
+    let heard = Heard {}
+    let whole = "Dim t As ListObject, d As Worksheet, i As Long, r As Range, s As String\nSet d = Worksheets(\"Data\"): Set t = Worksheets(\"Other\").ListObjects(1)\n$code"
+    let program = code_of(modules_with("Sub Main()\n$whole\nEnd Sub"))
+    let done = try program.run(bytes.clone(), "Test.xlsm", "Main", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, FIXTURE_LIMITS, 7)
+    let out = std.text.join(heard.lines, "\n")
+    match done {
+        .Err(fault) => out.push("! ${fault.text}")
+        .Ok(_) => {
+            let found = difference_of(bytes, whole.replace("Dim t As ListObject, ", "Dim ")) catch { vba.Fault { text, .. } => text.clone(), sheet_edit.Error { message } => message.clone() }
+            if !found.is_empty() { out.push("? $found") }
+        }
+    }
+    out
+}
+
+/// The macros that print something else than they should.
+fn wrong_prints(list: [(str, str)]) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let out = ""
+    for (code, wanted) in list {
+        let own = on_lists(code)?
+        if own != wanted { out.push("$code\n  made: $own\n  not:  $wanted\n\n") }
+    }
+    out
+}
+
+test "rows come and go above the totals of a table" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            (
+                "t.ShowTotals = True: t.TotalsRowRange(1, 2).Formula = \"=MAX(Stock[Count])\": t.TotalsRowRange(1, 2).Interior.Color = vbRed: t.TotalsRowRange(1, 1).Value = \"All\"\nt.ListRows.Add.Range.Resize(1, 3).Value = Array(\"Caps\", 11, 2)\nDebug.Print t.Range.Address & \" \" & t.TotalsRowRange(1, 1).Value & \" \" & t.TotalsRowRange(1, 2).Formula & \" \" & t.TotalsRowRange(1, 2).Value & \" \" & t.TotalsRowRange(1, 4).Value & \" \" & (t.TotalsRowRange(1, 2).Interior.Color = vbRed) & \" \" & t.ListRows(5).Range(1, 4).Formula",
+                "$$B$$2:$$E$$8 All =MAX(Stock[Count]) 11 51 True =C7*D7"
+            )
+            (
+                "t.ShowTotals = True: t.ListRows(2).Delete: t.ListRows.Add 1\nDebug.Print t.Range.Address & \" \" & t.TotalsRowRange(1, 4).Value & \" \" & t.ListRows(2).Range(1, 1).Value & \" \" & t.ListRows(3).Range(1, 1).Value & \" \" & t.ListRows(1).Range(1, 1).Value & \".\"",
+                "$$B$$2:$$E$$7 24.5 Nuts Nails ."
+            )
+            (
+                "t.ShowTotals = True: t.DataBodyRange.Delete\nDebug.Print t.Range.Address & \" \" & t.ListRows.Count & \" \" & t.TotalsRowRange.Address",
+                "$$B$$2:$$E$$4 1 $$B$$4:$$E$$4"
+            )
+            ("t.ListRows.Add AlwaysInsert:=True\nDebug.Print t.Range.Address & \" \" & Worksheets(\"Other\").Range(\"B11\").Value", "$$B$$2:$$E$$7 below")
+            ("For i = 1 To 4: t.ListRows.Add: Next\nDebug.Print t.Range.Address & \" \" & Worksheets(\"Other\").Range(\"B11\").Value", "$$B$$2:$$E$$10 below")
+        ])? == ""
+    }
+}
+
+test "a loop that adds rows to a long table makes one operation for its size" {
+    let bytes = long_list(1000, ADDS_ROWS)?
+    let done = run_macro(bytes.clone(), "Test.xlsm", "Main", { r => quiet_answer(r) }, FIXTURE_LIMITS, 7)?
+    let count: u64 = 0
+    for op in done.ops { if field_is(op, "op", "resize_table") { count += 1 } }
+    assert count == 1
+    let book = sheet_edit.Editor.open(with_ops(bytes, json_list(done.ops))?, 46_000.5, office_files.Progress.new())?.book
+    assert "${book.sheets[0].tables[0].area}" == "A1:J2001"
+    assert book.sheets[0].value(2000, 0) == .Number(1000.0)
+    assert book.sheets[0].formula(2000, 9).is_some()
+}
+
+test "a table is known by its name, and its columns by their names" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("Debug.Print Range(\"Stock\").Address & \" \" & Range(\"stock\").Worksheet.Name & \" \" & Range(\"Stock[#All]\").Address", "$$B$$3:$$E$$6 Other $$B$$2:$$E$$6")
+            ("Debug.Print WorksheetFunction.Sum(Range(\"Stock[Count]\")) & \" \" & WorksheetFunction.CountA(Range(\"Stock\"))", "25 16")
+            ("t.ListColumns(2).Name = \"Pieces\": t.ListColumns(\"Pieces\").Delete: Debug.Print t.Range.Address & \" \" & t.ListColumns(2).Name", "$$B$$2:$$D$$6 Cost")
+            ("t.ListColumns.Add.Name = \"New\": t.ShowTotals = True: t.ListColumns(\"New\").TotalsCalculation = xlTotalsCalculationCount: Debug.Print t.TotalsRowRange(1, 5).Formula", "=SUBTOTAL(103,Stock[New])")
+            ("t.ListColumns(2).Name = \"Cost\"", "! Other!C2 repeats the header \"Cost\". The columns of table \"Stock\" need different names.")
+            ("t.ListColumns(2).Name = \" \"", "! Other!C2 is a header of table \"Stock\" and needs plain text.")
+            ("Dim c: Set c = t.ListColumns(4): c.Delete: c.Name = \"x\"", "! The column was deleted.")
+            ("t.Name = \"First\": t.Name = \"Second\": Debug.Print d.Parent.Worksheets(2).ListObjects(\"SECOND\").Name: d.Parent.Worksheets(2).ListObjects(\"First\").Name = \"x\"", "Second! There is no table \"First\" on the sheet.")
+        ])? == ""
+    }
+}
+
+test "what a macro writes into the header of a table becomes a name" {
+    provide { std.sys.Host } {
+        let show = "Debug.Print t.ListColumns(1).Name & \"|\" & t.ListColumns(2).Name & \"|\" & t.ListColumns(3).Name & \"|\" & t.ListColumns(4).Name & \" \" & Range(\"H2\").Formula"
+        let list: Vec<(str, str)> = [
+            // The names of two columns change places.
+            ("t.HeaderRowRange.Value = Array(\"Count\", \"Item\", \"Cost\", \"Sum\")", "Count|Item|Cost|Sum =SUM(Stock[Item])")
+            ("Range(\"C2\").Value = 2024: Range(\"D2\").Value = True", "Item|2024|TRUE|Sum =SUM(Stock[2024])")
+            ("Range(\"C2\").Formula = \"=\"\"Q\"\"&C4\"", "Item|Q9|Cost|Sum =SUM(Stock[Q9])")
+            ("Range(\"C2\").ClearContents", "Item|Column2|Cost|Sum =SUM(Stock[Column2])")
+            ("Range(\"D2\").Value = \"count\"", "Item|Count|count2|Sum =SUM(Stock[Count])")
+            ("t.HeaderRowRange.Value = \"x\"", "x|x2|x3|x4 =SUM(Stock[x2])")
+            ("Range(\"C2\").Value = #1/2/2024#", "Item|1/2/2024|Cost|Sum =SUM(Stock[1/2/2024])")
+        ]
+        for own in mut list { own.0 = "t.Parent.Activate: ${own.0}: t.ShowAutoFilter = True\n$show" }
+        assert wrong_prints(list)? == ""
+    }
+}
+
+test "the total of new formulas is the same in the file" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("t.ListColumns.Add.DataBodyRange.Formula = \"=[@Count]*2\": t.ShowTotals = True: Debug.Print t.TotalsRowRange(1, 5).Formula & \" \" & t.TotalsRowRange(1, 5).Value", "=SUBTOTAL(109,Stock[Column1]) 50")
+        ])? == ""
+    }
+}
+
+test "duplicates go with whole rows of a list" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("t.Range.RemoveDuplicates 2, xlYes: Debug.Print t.Range.Address & \" \" & t.ListRows(3).Range(1, 1).Value & \" \" & Range(\"Other!B10\").Value", "$$B$$2:$$E$$5 Nails below")
+            ("d.Range(\"A1:F10\").RemoveDuplicates Array(1, 2), xlYes: Debug.Print d.Range(\"A9\").Value & \" \" & d.Range(\"F9\").Formula & \" \" & d.Range(\"A10\").Value & \".\" & d.Range(\"F10\").Formula", "Kiwis =LEN(A9) .")
+            ("d.Range(\"A2:A3\").Merge: d.Range(\"A1:F10\").RemoveDuplicates 1, xlYes", "! The range has merged cells. Unmerge them first.")
+            ("d.Range(\"A1:F10\").RemoveDuplicates 0, xlYes", "! The range has no column 0.")
+            ("d.Range(\"A1:F10\").RemoveDuplicates Array(1, 7), xlYes", "! The range has fewer columns than that.")
+        ])? == ""
+    }
+}
+
+test "each list has its own keys to sort by" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("d.Sort.SortFields.Add d.Range(\"C1\"): t.Sort.SortFields.Add Range(\"Stock[Cost]\"): Debug.Print d.Sort.SortFields.Count & \" \" & t.Sort.SortFields.Count & \" \" & t.Sort.SortFields(1).Key.Address: t.Sort.Apply: Debug.Print t.DataBodyRange(1, 1).Value & d.Range(\"A2\").Value", "1 1 $$D$$3:$$D$$6\nBoltsPears")
+            ("d.Range(\"A1:F10\").Sort Range(\"Other!B2\"), Header:=xlYes", "! The key of the sort is outside of the sorted cells.")
+            ("d.ListObjects.Add xlSrcRange, Range(\"Other!H1:I3\")", "! The cells of a table have to be on its sheet.")
+        ])? == ""
+    }
+}
+
+test "filters read dates like the language" {
+    provide { std.sys.Host } {
+        let count = "Debug.Print \"\" & WorksheetFunction.Subtotal(103, d.Range(\"C2:C10\"))"
+        assert wrong_prints([
+            ("d.Range(\"A1:F10\").AutoFilter 5, \">=\" & #2/20/2024#: $count", "5")
+            ("d.Range(\"A1:F10\").AutoFilter 5, xlFilterLastYear, xlFilterDynamic: $count", "6")
+            ("d.Range(\"A1:F10\").AutoFilter 5, Operator:=xlFilterValues, Criteria2:=Array(1, \"2/1/2024\"): $count", "3")
+            ("d.Range(\"A1:F10\").AutoFilter 5, Operator:=xlFilterValues, Criteria2:=Array(1, -999999999)", "! Overflow.")
+        ])? == ""
+    }
+}
+
+test "results are put together by the places of their sources" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            ("d.Range(\"H1\").Consolidate Array(\"Other!R2C2:R6C5\"), xlSum, True, True: Debug.Print d.Range(\"I1\").Value & \" \" & d.Range(\"H2\").Value & \" \" & d.Range(\"I3\").Value & \" \" & d.Range(\"K5\").Value", "Count Nuts 9 9")
+            ("d.Range(\"H1\").Consolidate Array(\"Other!R1C1:R4C4\"), xlSum: Debug.Print d.Range(\"H1\").Value & \".\" & d.Range(\"J3\").Value & \" \" & d.Range(\"K4\").Value", ".5 0.5")
+        ])? == ""
+    }
+}
+
+test "text is split like in Excel" {
+    provide { std.sys.Host } {
+        let show = "Debug.Print d.Range(\"H1\").Value & \"|\" & d.Range(\"I1\").Value & \"|\" & d.Range(\"J1\").Value & \" \" & TypeName(d.Range(\"I1\").Value)"
+        assert wrong_prints([
+            ("d.Range(\"H1\").Value = \"a,\"\"b \"\"\"\"x\"\"\"\", c\"\",d\": d.Range(\"H1\").TextToColumns Comma:=True: $show", "a|b \"x\", c|d String")
+            ("d.Range(\"H1\").Value = \"a;1.234,5;x\": d.Range(\"H1\").TextToColumns Semicolon:=True, DecimalSeparator:=\",\", ThousandsSeparator:=\".\": $show", "a|1234.5|x Double")
+            ("d.Range(\"H1\").Value = \"a;1.23,5;x\": d.Range(\"H1\").TextToColumns Semicolon:=True, DecimalSeparator:=\",\", ThousandsSeparator:=\".\": $show", "a|1.23,5|x String")
+            ("d.Range(\"H1\").Value = \"a b\": d.Range(\"H2\").Value = \"c d\": d.Range(\"H1:H2\").TextToColumns d.Range(\"H2\"), Space:=True: Debug.Print d.Range(\"H1\").Value & \"|\" & d.Range(\"H2\").Value & \"|\" & d.Range(\"I3\").Value", "a b|a|d")
+        ])? == ""
+    }
+}
+
+test "series skip weekends, and a search that fails puts the cell back" {
+    provide { std.sys.Host } {
+        assert wrong_prints([
+            // It starts on a Saturday.
+            ("d.Range(\"H1\").Value = #6/1/2024#: d.Range(\"H1:H4\").DataSeries Type:=xlChronological, Date:=xlWeekday, Step:=1: Debug.Print d.Range(\"H2\").Value & \" \" & d.Range(\"H4\").Value", "6/3/2024 6/5/2024")
+            ("d.Range(\"H1\").NumberFormat = \"@\": d.Range(\"H1\").Value = \"12\": d.Range(\"H2\").Formula = \"=7\": Debug.Print d.Range(\"H2\").GoalSeek(3, d.Range(\"H1\")) & \" \" & TypeName(d.Range(\"H1\").Value)", "False String")
+            ("d.Range(\"H1\").Value = 1: d.Range(\"H2\").Formula = \"=H1*2\": Debug.Print d.Range(\"H2\").GoalSeek(8, d.Range(\"H1\")) & \" \" & Round(d.Range(\"H1\").Value, 3)", "True 4")
+        ])? == ""
+    }
+}
+
+test "a protected sheet keeps its lists, and nothing is left half done" {
+    provide { std.sys.Host } {
+        let start = "$LOCK\nOn Error Resume Next\n"
+        let show = "\nDebug.Print Err.Number & \" \" & d.Range(\"A2\").Value & d.Range(\"A3\").Value & d.Range(\"A6\").Value & d.Range(\"H1\").Value & d.Range(\"C10\").Value & \" \" & d.UsedRange.Rows.Count"
+        let list: Vec<(str, str)> = [
+            // The last row is locked.
+            ("d.Range(\"A1:F10\").RemoveDuplicates Array(2), xlYes", "1004 PearsapplesPears4 10")
+            ("d.Range(\"C2:C10\").DataSeries Step:=1", "1004 PearsapplesPears4 10")
+            ("d.Range(\"A1:F10\").Subtotal 2, xlSum, Array(3)", "1004 PearsapplesPears4 10")
+            ("d.Range(\"A1:F10\").Sort d.Range(\"A1\"), Header:=xlYes", "1004 PearsapplesPears4 10")
+            ("d.Range(\"A2:A10\").TextToColumns d.Range(\"A2\"), Other:=True, OtherChar:=\"p\"", "1004 PearsapplesPears4 10")
+            ("d.Range(\"H1\").Consolidate Array(\"Other!R2C2:R6C5\"), xlSum, True, True", "1004 PearsapplesPears4 10")
+            ("d.ListObjects.Add xlSrcRange, d.Range(\"A1:F9\"), , xlYes", "1004 PearsapplesPears4 10")
+            // This is allowed.
+            ("d.Range(\"A1:F9\").Sort d.Range(\"A1\"), Header:=xlYes", "0 applesApplesPears4 10")
+            ("d.Range(\"A1:F9\").RemoveDuplicates Array(2), xlYes", "0 Pearsapples4 10")
+        ]
+        for own in mut list { own.0 = "$start${own.0}$show" }
+        assert wrong_prints(list)? == ""
+    }
+}
+
+/// Runs macros on the workbook with lists, and gives those that end in another way than expected.
+fn wrong_list_endings(limits: vba.Limits, list: [(str, str)]) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let bytes = list_book()?
+    let out = ""
+    for (code, wanted) in list {
+        let program = code_of(modules_with("Sub Main()\nDim t As ListObject, d As Worksheet, i As Long, s As String, v\nSet d = Worksheets(\"Data\"): Set t = Worksheets(\"Other\").ListObjects(1)\n$code\nEnd Sub"))
+        let done = try program.run(bytes.clone(), "Test.xlsm", "Main", { r => quiet_answer(r) }, limits, 7)
+        let own = match done { .Ok(_) => "fine", .Err(fault) => if fault.kind == .Limit { "limit: ${fault.text}" } else { fault.text } }
+        if clipped(own) != wanted { out.push("$code\n    ${clipped(own)}\n") }
+    }
+    out
+}
+
+test "macros about lists that never end are stopped" {
+    provide { std.sys.Host } {
+        let list: Vec<(str, str)> = []
+        for code in [
+            "t.ListRows.Add"
+            "t.ListColumns.Add"
+            "t.ListRows.Add 1: t.ListRows(1).Delete"
+            "Set v = t.ListColumns(1).Range"
+            "Set v = t.Sort.SortFields"
+            "t.Sort.SortFields.Add t.ListColumns(1).Range: t.Sort.SortFields(1).Delete"
+            "t.Sort.SortFields.Clear"
+            "t.Name = \"Tab_\" & i: i = i + 1"
+            "t.ShowTotals = Not t.ShowTotals"
+            "t.HeaderRowRange.Value = \"x\""
+            "d.Range(\"A1:F10\").AutoFilter 1, \"a\""
+            "d.Range(\"A1:F10\").Sort d.Range(\"A1\")"
+            "d.Range(\"A1:F10\").RemoveDuplicates 1"
+            "d.Range(\"A1:F10\").Subtotal 1, xlSum, 3"
+            "d.Range(\"A1:F10\").AdvancedFilter xlFilterCopy, d.Range(\"B1:B3\"), d.Range(\"J1\")"
+            "d.Range(\"H1\").Consolidate \"Data!R1C1:R9C3\""
+            "d.Range(\"A1:A9\").TextToColumns d.Range(\"H1\"), Space:=True"
+            "v = d.Range(\"F2\").GoalSeek(i, d.Range(\"C2\"))"
+            "Application.AddCustomList Array(\"a\", \"b\"): Application.DeleteCustomList Application.CustomListCount"
+            "v = Application.GetCustomListNum(Array(\"a\", \"b\"))"
+        ] { list.push(("Do: $code: Loop", TOO_MANY_STEPS)) }
+        assert wrong_list_endings(FEW, list)? == ""
+    }
+}
+
+test "macros that want lists of all cells get an answer" {
+    provide { std.sys.Host } {
+        assert wrong_list_endings(SOME, [
+            ("t.Resize Worksheets(\"Other\").Range(\"B2:E1048576\"): t.ListRows.Add", "The sheet has no room for another row.")
+            ("t.Resize Worksheets(\"Other\").Range(\"B2:XFD6\")", "Other!H2 is a header of table \"Stock\" and needs plain text.")
+            ("d.ListObjects.Add xlSrcRange, d.Cells, , xlYes", "A:XFD has too many cells for one operation. Give the exact range.")
+            ("d.Cells.Sort d.Range(\"A1\"), Header:=xlYes", "fine")
+            ("d.Cells.RemoveDuplicates 1, xlYes", "fine")
+            ("d.Cells.RemoveDuplicates", "fine")
+            ("d.Cells.AutoFilter 1, \"a\"", "fine")
+            ("d.Cells.AutoFilter 16385, \"a\"", "The filter has no column 16385.")
+            ("d.Cells.AutoFilter -2147483648#, \"a\"", "The filter has no column -2147483648.")
+            ("d.Cells.Subtotal 1, xlSum, Array(3)", "fine")
+            ("d.Cells.RemoveSubtotal", "fine")
+            ("d.Cells.AdvancedFilter xlFilterCopy, d.Cells, Worksheets(\"More\").Cells", "fine")
+            ("d.Cells.AdvancedFilter xlFilterInPlace, d.Columns(1), Unique:=True", "fine")
+            ("d.Range(\"H1\").Consolidate Array(\"Data!C1:C16384\", \"Other!A:XFD\"), xlSum, True, True", "fine")
+            ("d.Range(\"XFD1048576\").Consolidate \"Data!R1C1:R9C3\", xlSum, True, True", "The result does not fit there.")
+            ("d.Columns(1).TextToColumns d.Range(\"XFD1\"), Space:=True", "fine")
+            ("d.Columns(1).TextToColumns d.Range(\"A1048570\"), Space:=True", "The rows do not fit there.")
+            ("d.Cells.TextToColumns", "Only one column can be split at a time.")
+            ("d.Cells.DataSeries", "Select only the cells that should be filled.")
+            ("d.Columns(8).DataSeries", "Select only the cells that should be filled.")
+            ("d.Range(\"H1\").Value = 1: d.Range(\"H1\").DataSeries xlColumns, Stop:=1E+300", "fine")
+            ("d.Range(\"H1\").Value = 1: d.Range(\"H1\").DataSeries xlColumns, xlChronological, xlMonth, 1E+300, 1E+308", "fine")
+            ("d.Range(\"H1\").Value = 1: d.Range(\"H1:H99\").DataSeries xlColumns, xlChronological, xlWeekday, -1E+18", "fine")
+            ("d.Range(\"H1\").Value = 1: d.Range(\"H1:H99\").DataSeries xlColumns, xlChronological, xlYear, 0.1", "fine")
+            ("d.Range(\"H1\").Value = 1: d.Range(\"H1\").DataSeries xlColumns, Step:=0, Stop:=5", "fine")
+            ("v = d.Range(\"F2\").GoalSeek(1E+308, d.Range(\"C2\"))", "fine")
+            ("t.ListRows.Add 2147483647", "Subscript out of range.")
+            ("t.ListRows.Add -1", "Subscript out of range.")
+            ("t.ListRows(0).Delete", "Subscript out of range.")
+            ("t.ListColumns.Add 99999", "Subscript out of range.")
+            ("t.ListColumns(-1).Delete", "The table has no column \"-1\".")
+            ("t.Name = String(300, \"x\")", "A table cannot be named \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+            ("t.ListColumns(1).Name = String(40000, \"x\")", "Other!B2: A cell holds at most 32767 characters.")
+            ("t.ListColumns(1).TotalsCalculation = -1", "Write a formula into the cell of the total instead.")
+            ("t.ListColumns(1).TotalsCalculation = 99", "Write a formula into the cell of the total instead.")
+            ("t.TableStyle = String(100000, \"x\")", "fine")
+            ("t.Parent.Range(\"A1:XFD1\").Value = 1: t.Parent.ListObjects.Add xlSrcRange, t.Parent.Range(\"H8:XFD9\"), , xlNo", "fine")
+        ])? == ""
+    }
+}
+
+test "macros that want all memory for lists get an answer" {
+    provide { std.sys.Host } {
+        assert wrong_list_endings(SOME, [
+            ("ReDim v(1 To 100000): For i = 1 To 100000: v(i) = String(200, \"x\") & i: Next: Application.AddCustomList v", "An own order has at most 254 items of 255 characters.")
+            ("s = Replace(String(16000, \"a\"), \"a\", \"a,\"): d.Range(\"H1:H400\").Value = s: d.Range(\"H1:H400\").TextToColumns Comma:=True", "limit: The macro takes too many steps. It may never end.")
+            ("d.Range(\"H1:H9999\").Value = String(32000, \"x\"): d.Range(\"H1:H9999\").AdvancedFilter xlFilterCopy, , d.Range(\"J1\"), True", "limit: The macro uses too much memory.")
+            ("d.Range(\"H1:H9999\").Value = String(32000, \"x\"): d.Range(\"H1:H9999\").RemoveDuplicates 1", "limit: The macro uses too much memory.")
+            ("For i = 1 To 99999: t.Sort.SortFields.Add t.ListColumns(1).Range: Next", "A sort can have at most 64 keys.")
+            ("ReDim v(1 To 200000): For i = 1 To 200000: v(i) = \"a\" & i: Next: d.Range(\"A1:F10\").AutoFilter 1, v, xlFilterValues", "A filter can list at most 10000 values.")
+            ("ReDim v(1 To 300): For i = 1 To 300: v(i) = \"Data!R1C1:R9C\" & i: Next: d.Range(\"H20\").Consolidate v", "At most 255 ranges can be consolidated.")
+            ("d.Range(\"H1:J60000\").Formula = \"=ROW()\": d.Range(\"H1:J60000\").Subtotal 1, xlSum, Array(2, 3)", "The list has too many groups. Sort it first.")
+            ("d.Range(\"A1:F10\").Sort d.Range(\"A1\"), OrderCustom:=1, Key2:=String(100000, \",\")", "\",,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,")
+        ])? == ""
+    }
+}

@@ -1,0 +1,214 @@
+/// What a table looks like, its row of totals, and changes to its columns.
+namespace sheet_macros
+
+struct TotalKind { op: str, file: str }
+
+/// How a column can be added up: the name in operations and in the file, by its number in Excel.
+const COLUMN_TOTALS: [TotalKind; 9] = [
+    TotalKind { op: "none", file: "" }
+    TotalKind { op: "sum", file: "sum" }
+    TotalKind { op: "average", file: "average" }
+    TotalKind { op: "count", file: "count" }
+    TotalKind { op: "count_numbers", file: "countNums" }
+    TotalKind { op: "min", file: "min" }
+    TotalKind { op: "max", file: "max" }
+    TotalKind { op: "std_dev", file: "stdDev" }
+    TotalKind { op: "var", file: "var" }
+]
+/// A formula of its own.
+const OWN_TOTAL: i32 = 9
+
+/// Whether a table can have a name.
+fn is_table_name(name: str) -> bool {
+    if is_longer(name, 255) || sheet_model.Area.parse(name).is_some() { return false }
+    let is_first = true
+    for c in name.chars() {
+        let is_fine = c == '_' || (if is_first { std.text.is_alphabetic(c) } else { c == '.' || std.text.is_alphanumeric(c) })
+        if !is_fine { return false }
+        is_first = false
+    }
+    !is_first
+}
+
+fn change_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, key: str, value: std.json.Value) fails { vba.Fault } {
+    let op = new_op("change_table")
+    op.text("name", name)
+    op.put(key, value)
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// Shows the row with totals. What the last column has decides about its total, so the choice is written down: once all
+/// operations are applied together, the value of a formula is not known at that point.
+fn show_totals(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str) fails { vba.Fault } {
+    // The values of new formulas are known first.
+    m.app.book.refresh(ask)?
+    change_table(mut m, ask, name, "totals", .Bool { value: true })?
+    vba.charge_steps(mut m, ask, m.app.book.log.len() / 16)?
+    // These change no value of a formula.
+    if m.app.book.log.all({ op => op.is_null() || is_in(field_text(op, "op") ?? "", ["change_table", "sort", "auto_filter", "format"]) }) { return }
+    for i in 0..m.app.book.editor.book.sheets.len() {
+        for table in m.app.book.editor.book.sheets[i].tables {
+            if !sheet_formulas.same_name(table.name, name) { continue }
+            let last = table.columns.len()
+            if last < 2 || table.totals.len() < last || table.totals_rows == 0 || table.area.rows() < 3 { return }
+            let .Some(cell) = m.app.book.editor.book.sheets[i].rows.cell(table.area.bottom - 1, table.area.right) else { return }
+            if !cell.has_formula() || (table.totals[last - 1] != "sum" && table.totals[last - 1] != "count") { return }
+            let totals = std.json.object()
+            totals.push(table.columns[last - 1], json_text(table.totals[last - 1]))
+            change_table(mut m, ask, name, "column_totals", totals.finish())?
+            return
+        }
+    }
+}
+
+/// Members of a table that are about its design, or that take it apart.
+fn table_design_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, name: str) -> vba.Value fails { vba.Fault } {
+    let own: view sheet_model.Table = m.app.book.editor.book.sheets[t.index].tables[t.at]
+    match name {
+        "showautofilter" | "showautofilterdropdown" => .Bool(own.shows_filter)
+        "showtablestylerowstripes" => .Bool(own.row_stripes)
+        "showtablestylecolumnstripes" => .Bool(own.col_stripes)
+        "showtablestylefirstcolumn" => .Bool(own.first_column)
+        "showtablestylelastcolumn" => .Bool(own.last_column)
+        "sourcetype" => .Long(1)
+        "comment" | "summary" | "alternativetext" => new_text(mut m, "")
+        "active" => {
+            let cell = m.app.book.ranges.first(m.app.selection()?)?
+            .Bool(m.app.active == t.id && t.area.contains(cell.top, cell.left))
+        }
+        "delete" | "unlist" => {
+            let has_style = own.style.is_some()
+            let op = new_op("delete_table")
+            op.text("name", own.name)
+            m.app.book.apply(ask, move op.done())?
+            m.app.sheet_state.lists.tables[t.key].is_gone = true
+            if name == "delete" { clear_area(mut m, ask, CopyEnd { id: t.id, area: t.area }, "all")? } else if has_style {
+                vba.note(mut m, "Cells of a table that was turned into a range lose the colors of its style.")
+            }
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn table_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64, name: str, value: vba.Value) fails { vba.Fault } {
+    let t = table_at(mut m, ask, key)?
+    let old = name_in_book(m, t)
+    let flag = match name {
+        "showautofilter" | "showautofilterdropdown" => "filter_button"
+        "showtablestylerowstripes" => "row_stripes"
+        "showtablestylecolumnstripes" => "column_stripes"
+        "showtablestylefirstcolumn" => "first_column"
+        "showtablestylelastcolumn" => "last_column"
+        "showtotals" => "totals"
+        _ => ""
+    }
+    if !flag.is_empty() {
+        let is_on = truth_of(mut m, ask, value, true)?
+        if name == "showtotals" && is_on { show_totals(mut m, ask, old)? } else { change_table(mut m, ask, old, flag, .Bool { value: is_on })? }
+        if name == "showtotals" && t.area.bottom + 1 < sheet_model.MAX_ROWS {
+            let totals = row_of(t.area, if t.totals_rows > 0 { t.area.bottom } else { t.area.bottom + 1 })
+            if is_on != (t.totals_rows > 0) { m.app.book.remember_touched(t.id, totals) }
+        }
+        return
+    }
+    match name {
+        "tablestyle" => {
+            let given = vba.plain(mut m, ask, value)?
+            let style = match given { .Empty | .Nothing => "", _ => vba.to_str(m.heap, given)? }
+            change_table(mut m, ask, old, "style", json_text(if style.is_empty() { "none" } else { style }))?
+        }
+        "name" | "displayname" => rename_table(mut m, ask, t, text_of(mut m, ask, value)?)?
+        "showheaders" => if !truth_of(mut m, ask, value, true)? { fail vba.Fault.with(438, "Tables always show their headers here.") }
+        "comment" | "summary" | "alternativetext" => vba.note(mut m, "Notes about tables were left out.")
+        _ => { fail no_member() }
+    }
+}
+
+fn rename_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, new: str) fails { vba.Fault } {
+    if !is_table_name(new) { fail vba.Fault.application("A table cannot be named \"$new\".") }
+    let old = name_in_book(m, t)
+    if new == old { return }
+    change_table(mut m, ask, old, "new_name", json_text(new))?
+    let count = m.app.sheet_state.lists.tables.len()
+    vba.charge_steps(mut m, ask, count / TABLES_OF_STEP)?
+    // What a macro still has of a table that is gone does not mean this one.
+    for i in 0..count { if i != t.key && sheet_formulas.same_name(m.app.sheet_state.lists.tables[i].name, new) { m.app.sheet_state.lists.tables[i].is_gone = true } }
+    if !sheet_formulas.same_name(new, old) {
+        if m.app.sheet_state.lists.tables[t.key].former.len() >= MAX_FORMER { let _ = m.app.sheet_state.lists.tables[t.key].former.try_remove(0) }
+        m.app.sheet_state.lists.tables[t.key].former.push(old)
+    }
+    m.app.sheet_state.lists.tables[t.key].name = new.clone()
+}
+
+/// Adds a column before the one at a place, counted from 1, or after the last one.
+fn add_table_column(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: i32) -> vba.Value fails { vba.Fault } {
+    let place = place_of(at, t.area.cols().to_u64() + 1)?
+    let op = new_op("add_table_column")
+    op.text("name", name_in_book(m, t))
+    op.count("at", place + 1)
+    m.app.book.apply(ask, move op.done())?
+    let col = t.area.left + place.to_u32()
+    m.app.book.remember_touched(t.id, sheet_model.Area.new(t.area.top, col, t.area.bottom, col))
+    new_object(mut m, vba.Thing { kind: TABLE_COLUMN, a: t.key, b: place })
+}
+
+/// The name of a column. Names that were typed into the header are known once the file was read again.
+fn column_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u64) -> str fails { vba.Fault } {
+    m.app.book.refresh(ask)?
+    let now = table_at(mut m, ask, t.key)?
+    m.app.book.editor.book.sheets[now.index].tables[now.at].columns.get_cloned(at) ?? fail no_column()
+}
+
+fn delete_table_column(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u64) fails { vba.Fault } {
+    let column = column_name(mut m, ask, t, at)?
+    let op = new_op("delete_table_column")
+    op.text("name", name_in_book(m, table_at(mut m, ask, t.key)?))
+    op.text("column", column)
+    m.app.book.apply(ask, move op.done())?
+    m.app.book.remember_touched(t.id, sheet_model.Area.new(t.area.top, t.area.left + at.to_u32(), t.area.bottom, t.area.right))
+}
+
+/// ListColumn.TotalsCalculation
+fn column_total(m: vba.Machine<Excel>, t: TableAt, at: u64) -> i32 {
+    let own = m.app.book.editor.book.sheets[t.index].tables[t.at].totals.get_cloned(at) ?? ""
+    for i in 0..COLUMN_TOTALS.len { if COLUMN_TOTALS[i].file == own { return i.to_i32() } }
+    OWN_TOTAL
+}
+
+fn put_column_total(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u64, value: vba.Value) fails { vba.Fault } {
+    let given = vba.plain(mut m, ask, value)?
+    let number = vba.to_long(m.heap, given)?
+    if number < 0 || number >= OWN_TOTAL { fail vba.Fault.application("Write a formula into the cell of the total instead.") }
+    let column = column_name(mut m, ask, t, at)?
+    // The choice is kept in the row itself, so it has to be there.
+    if table_at(mut m, ask, t.key)?.totals_rows == 0 { table_put(mut m, ask, t.key, "showtotals", .Bool(true))? }
+    let totals = std.json.object()
+    totals.push(column, json_text(COLUMN_TOTALS[number.to_u64()].op))
+    let now = table_at(mut m, ask, t.key)?
+    change_table(mut m, ask, name_in_book(m, now), "column_totals", totals.finish())?
+    if at < now.area.cols().to_u64() { m.app.book.remember_touched(now.id, sheet_model.Area.cell(now.area.bottom, now.area.left + at.to_u32())) }
+}
+
+/// A style of tables, which is only a name here.
+fn table_style(mut m: vba.Machine<Excel>, style: str) -> vba.Value fails { vba.Fault } {
+    let at = m.app.word(style)?
+    new_object(mut m, table_thing(TABLE_STYLE, at))
+}
+
+/// Workbook.TableStyles, which gives any style that is asked for by its name.
+fn table_styles_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["index"])?
+    let style = text_of(mut m, ask, given[0])?
+    table_style(mut m, style)?
+}
+
+fn table_style_get(mut m: vba.Machine<Excel>, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let _ = args.all()
+    let style = m.app.word_at(t.a)
+    match name {
+        "" | "name" | "namelocal" => new_text(mut m, style)
+        "builtin" => .Bool(style.starts_with("TableStyle"))
+        _ => { fail no_member() }
+    }
+}

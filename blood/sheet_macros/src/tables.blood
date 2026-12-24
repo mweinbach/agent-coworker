@@ -1,0 +1,552 @@
+/// Tables, with their columns and rows.
+namespace sheet_macros
+
+/// Where a table is. Everything that changes the workbook makes it out of date.
+@derive(Copy)
+struct TableAt {
+    /// Its place in [[Lists.tables]].
+    key: u64
+    /// The number of its sheet, and the place of the sheet and of the table in the workbook.
+    id: u32
+    index: u64
+    at: u64
+    area: sheet_model.Area
+    header_rows: u32
+    totals_rows: u32
+}
+
+/// The cells between the names and the totals.
+fn TableAt.data(t: TableAt) -> Option<sheet_model.Area> {
+    let top = t.area.top + t.header_rows
+    if top + t.totals_rows > t.area.bottom { return .None }
+    .Some(sheet_model.Area.new(top, t.area.left, t.area.bottom - t.totals_rows, t.area.right))
+}
+
+/// Tables that are looked at for one step.
+const TABLES_OF_STEP: u64 = 16
+
+fn table_thing(kind: u32, key: u64) -> vba.Thing { vba.Thing { kind, a: key } }
+
+fn count_tables(b: Book) -> u64 {
+    let out = 0
+    for sheet in b.editor.book.sheets { out += 1 + sheet.tables.len() }
+    out
+}
+
+/// The place in [[Lists.tables]] of the table that has a name now.
+fn list_table_key(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str) -> u64 fails { vba.Fault } {
+    let count = m.app.sheet_state.lists.tables.len()
+    vba.charge_steps(mut m, ask, count / TABLES_OF_STEP)?
+    for i in 0..count {
+        let own: view OwnTable = m.app.sheet_state.lists.tables[i]
+        if !own.is_gone && sheet_formulas.same_name(own.name, name) { return i }
+    }
+    m.heap.check(64 + name.len())?
+    m.app.sheet_state.lists.tables.push(OwnTable { name: name.clone() })
+    count
+}
+
+fn list_table_value(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str) -> vba.Value fails { vba.Fault } {
+    let key = list_table_key(mut m, ask, name)?
+    new_object(mut m, table_thing(TABLE, key))
+}
+
+fn table_name(m: vba.Machine<Excel>, key: u64) -> str { m.app.sheet_state.lists.tables[key].name.clone() }
+
+/// Finds a table that a macro has.
+fn table_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64) -> TableAt fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    vba.charge_steps(mut m, ask, count_tables(m.app.book) / TABLES_OF_STEP)?
+    let own: view OwnTable = m.app.sheet_state.lists.tables[key]
+    if !own.is_gone {
+        for i in 0..m.app.book.editor.book.sheets.len() {
+            let sheet: view sheet_model.Sheet = m.app.book.editor.book.sheets[i]
+            for at in 0..sheet.tables.len() {
+                let table: view sheet_model.Table = sheet.tables[at]
+                if !sheet_formulas.same_name(table.name, own.name) { continue }
+                let rows = table.area.rows()
+                return TableAt {
+                    key, id: m.app.book.ids[i], index: i, at, area: table.area, header_rows: std.num.min(table.header_rows, rows)
+                    totals_rows: std.num.min(table.totals_rows, rows - 1)
+                }
+            }
+        }
+    }
+    fail vba.Fault.with(424, "The table \"${own.name}\" is gone.")
+}
+
+/// The name of a table as the workbook has it.
+fn name_in_book(m: vba.Machine<Excel>, t: TableAt) -> str { m.app.book.editor.book.sheets[t.index].tables[t.at].name.clone() }
+
+/// Range.ListObject
+fn table_of_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range) -> vba.Value fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    let first = m.app.book.ranges.first(range)?
+    let index = index_of(m, range)?
+    vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].tables.len() / TABLES_OF_STEP)?
+    let found: Option<str> = .None
+    for table in m.app.book.editor.book.sheets[index].tables {
+        if !table.area.contains(first.top, first.left) { continue }
+        found = .Some(table.name.clone())
+        break
+    }
+    if found is .Some(name) { list_table_value(mut m, ask, name)? } else { .Nothing }
+}
+
+fn tables_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    let index = m.app.book.index(sheet)?
+    let count = m.app.book.editor.book.sheets[index].tables.len()
+    match name {
+        "count" => .Long(count.to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let wanted = vba.plain(mut m, ask, given[0])?
+            vba.charge_steps(mut m, ask, count / TABLES_OF_STEP)?
+            let found: Option<str> = .None
+            if wanted is .Text(id) {
+                for table in m.app.book.editor.book.sheets[index].tables {
+                    if !sheet_formulas.same_name(table.name, m.heap.str_of(id)) { continue }
+                    found = .Some(table.name.clone())
+                    break
+                }
+            } else {
+                let at = vba.to_long(m.heap, wanted)?
+                if at >= 1 && at.to_u64() <= count { found = .Some(m.app.book.editor.book.sheets[index].tables[at.to_u64() - 1].name.clone()) }
+            }
+            let .Some(own) = found else { fail vba.Fault.with(9, "There is no table \"${vba.to_str(m.heap, wanted)?}\" on the sheet.") }
+            list_table_value(mut m, ask, own)?
+        }
+        "add" => add_table(mut m, ask, sheet, mut args)?
+        _ => { fail no_member() }
+    }
+}
+
+fn wrong_sheet() -> vba.Fault { vba.Fault.application("The cells of a table have to be on its sheet.") }
+
+/// ListObjects.Add
+fn add_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["sourcetype", "source", "linksource", "xllistobjecthasheaders", "destination", "tablestylename"])?
+    if long_of(mut m, ask, given[0], 1)? != 1 { fail vba.refuse(mut m, "load data from outside (ListObjects.Add)") }
+    let source = if given[1].is_missing() { m.app.selection()? } else { range_argument(m, given[1])? }
+    if m.app.book.ranges.sheet(source)? != sheet { fail wrong_sheet() }
+    let area = m.app.book.ranges.first(source)?
+    if area.cells() == 1 { area = region_of(mut m, ask, m.app.book.index(sheet)?, area)? }
+    if long_of(mut m, ask, given[3], 0)? == 2 { area = add_header(mut m, ask, sheet, area)? }
+    let name = free_table_name(mut m, ask)?
+    let op = new_op("add_table")
+    op.text("range", m.app.book.name(sheet, area)?)
+    op.text("name", name)
+    if !given[5].is_missing() { op.text("style", text_of(mut m, ask, given[5])?) }
+    m.app.book.apply(ask, move op.done())?
+    list_table_value(mut m, ask, name)?
+}
+
+/// Puts names above cells that have none, which moves the cells down.
+fn add_header(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) -> sheet_model.Area fails { vba.Fault } {
+    let out = area
+    out.bottom = moved(area, 1, 0)?.bottom
+    vba.charge_steps(mut m, ask, area.cols().to_u64())?
+    push_away(mut m, ask, sheet, sheet_model.Area.new(area.top, area.left, area.top, area.right), true)?
+    for col in area.left..=area.right { m.app.book.write(ask, sheet, area.top, col, .Text("Column${col - area.left + 1}"))? }
+    out
+}
+
+fn free_table_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply) -> str fails { vba.Fault } {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    let number: u64 = 1
+    for sheet in m.app.book.editor.book.sheets {
+        number += sheet.tables.len()
+        for table in sheet.tables { let _ = taken.insert(std.text.lower(table.name)) }
+    }
+    // A name that a table had before still finds that one in the code of some macros.
+    for own in m.app.sheet_state.lists.tables { for old in own.former { let _ = taken.insert(std.text.lower(old)) } }
+    vba.charge_steps(mut m, ask, taken.len() / TABLES_OF_STEP)?
+    while taken.contains("table$number") { number += 1 }
+    "Table$number"
+}
+
+/// The cells of a part of a table, or Nothing when it has no such part.
+fn table_cells(mut m: vba.Machine<Excel>, sheet: u32, area: Option<sheet_model.Area>) -> vba.Value fails { vba.Fault } {
+    let .Some(own) = area else { return .Nothing }
+    cells_value(mut m, sheet, own)?
+}
+
+fn table_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let t = table_at(mut m, ask, key)?
+    match name {
+        "" | "name" | "displayname" => new_text(mut m, name_in_book(m, t))
+        "range" => cells_value(mut m, t.id, t.area)?
+        "databodyrange" => table_cells(mut m, t.id, t.data())?
+        "headerrowrange" => {
+            let header = sheet_model.Area.new(t.area.top, t.area.left, t.area.top, t.area.right)
+            table_cells(mut m, t.id, if t.header_rows > 0 { .Some(header) } else { .None })?
+        }
+        "totalsrowrange" => {
+            let totals = sheet_model.Area.new(t.area.bottom, t.area.left, t.area.bottom, t.area.right)
+            table_cells(mut m, t.id, if t.totals_rows > 0 { .Some(totals) } else { .None })?
+        }
+        "listcolumns" => if args.is_empty() { new_object(mut m, table_thing(TABLE_COLUMNS, key)) } else { table_columns_get(mut m, ask, key, "item", mut args)? }
+        "listrows" => if args.is_empty() { new_object(mut m, table_thing(TABLE_ROWS, key)) } else { table_rows_get(mut m, ask, key, "item", mut args)? }
+        "tablestyle" => {
+            let style = m.app.book.editor.book.sheets[t.index].tables[t.at].style.clone() ?? ""
+            table_style(mut m, style)?
+        }
+        "showheaders" => .Bool(t.header_rows > 0)
+        "showtotals" => .Bool(t.totals_rows > 0)
+        "autofilter" => new_object(mut m, vba.Thing { kind: FILTER, id: t.id, a: key + 1 })
+        "sort" => new_object(mut m, vba.Thing { kind: SORT, id: t.id, a: key + 1 })
+        "parent" => sheet_value(mut m, t.id)
+        "resize" => {
+            let given = args.bind(["range"])?
+            let range = range_argument(m, given[0])?
+            let area = m.app.book.ranges.first(range)?
+            if m.app.book.ranges.sheet(range)? != t.id { fail wrong_sheet() }
+            m.app.book.resize_table(ask, t, area)?
+            .Empty
+        }
+        "refresh" | "querytable" => { fail vba.refuse(mut m, "load data from outside (ListObject.Refresh)") }
+        _ => table_design_get(mut m, ask, t, name)?
+    }
+}
+
+/// The most cells of a table whose size changes without a look at the file.
+const MAX_RESIZED: u64 = 5_000_000
+
+/// Gives a table other cells. More or fewer rows are worked out here, so that a macro that adds many doesn't need the file for each.
+fn Book.resize_table(mut b: Book, ask: vba.Request -> vba.Reply, t: TableAt, area: sheet_model.Area) fails { vba.Fault } {
+    let new = new_op("resize_table")
+    new.text("name", b.editor.book.sheets[t.index].tables[t.at].name)
+    new.text("range", b.name(t.id, area)?)
+    let op = new.done()
+    if !b.can_resize_here(t, area) {
+        b.apply(ask, move op)?
+        return
+    }
+    b.guard(op)?
+    b.flush()
+    if area.bottom < t.area.bottom || area.cells() < MIN_GROWN || !b.grow_waiting(b.editor.book.sheets[t.index].tables[t.at].name.clone(), op) {
+        let at = b.note(move op)?
+        b.grown = .Some(GrownTable { at, seen: at + 1 })
+    }
+    b.draft_sheet(t.index)
+    b.editor.book.sheets[t.index].tables[t.at].area = area
+    b.work += OP_STEPS
+    // Formulas can name the table instead of its cells.
+    b.touch(t.index, t.area.union(area))
+}
+
+/// Tables that are smaller than this get an operation for each new row.
+const MIN_GROWN: u64 = 5000
+
+/// An operation in the log that gives a table other cells, and how much of the log after it was looked at.
+@derive(Copy)
+struct GrownTable { at: u64, seen: u64 }
+
+/// Lets the last operation that made a table longer do it for this one too, when what came after it only wrote and copied cells.
+/// Each such operation counts all cells of the table, so a loop that adds rows would soon have too many.
+fn Book.grow_waiting(mut b: Book, name: str, op: std.json.Value) -> bool {
+    let .Some(last) = b.grown else { return false }
+    if !b.is_waiting(last.at) || last.seen > b.log.len() || !field_is(b.log[last.at], "op", "resize_table") || !field_is(b.log[last.at], "name", name) { return false }
+    for i in last.seen..b.log.len() {
+        if !b.log[i].is_null() && !is_in(field_text(b.log[i], "op") ?? "", ["set", "copy", "format"]) { return false }
+    }
+    b.log[last.at] = op.clone()
+    b.grown = .Some(GrownTable { at: last.at, seen: b.log.len() })
+    true
+}
+
+/// Whether only the rows of a table change, and nothing is in its way. The editor says best what is wrong with anything else.
+fn Book.can_resize_here(b: Book, t: TableAt, area: sheet_model.Area) -> bool {
+    let is_plain = area.top == t.area.top && area.left == t.area.left && area.right == t.area.right && t.totals_rows == 0 && t.header_rows == 1
+    if !is_plain || area.rows() < 2 || area.cells() > MAX_RESIZED { return false }
+    let sheet: view sheet_model.Sheet = b.editor.book.sheets[t.index]
+    if !sheet.pivots.is_empty() { return false }
+    for i in 0..sheet.tables.len() { if i != t.at && sheet.tables[i].area.touches(area) { return false } }
+    !sheet.merges.any({ own => own.touches(area) })
+}
+
+// Columns
+
+fn no_column() -> vba.Fault { vba.Fault.with(424, "The column was deleted.") }
+
+fn table_columns_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let t = table_at(mut m, ask, key)?
+    let count = t.area.cols()
+    match name {
+        "count" => .Long(count.to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let wanted = vba.plain(mut m, ask, given[0])?
+            let found: Option<u64> = .None
+            if wanted is .Text(id) { found = column_named(mut m, ask, t, m.heap.str_of(id).to_owned())? } else {
+                let at = vba.to_long(m.heap, wanted)?
+                if at >= 1 && at.to_u64() <= count.to_u64() { found = .Some(at.to_u64() - 1) }
+            }
+            let .Some(at) = found else { fail vba.Fault.with(9, "The table has no column \"${vba.to_str(m.heap, wanted)?}\".") }
+            new_object(mut m, vba.Thing { kind: TABLE_COLUMN, a: key, b: at })
+        }
+        "add" => {
+            let given = args.bind(["position"])?
+            let at = long_of(mut m, ask, given[0], count.to_i32() + 1)?
+            add_table_column(mut m, ask, t, at)?
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn column_named(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, name: str) -> Option<u64> fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, t.area.cols().to_u64() / 4)?
+    // The cells of the header are up to date when the list is not.
+    for col in t.area.left..=t.area.right {
+        if m.app.book.editor.book.sheets[t.index].rows.cell(t.area.top, col).is_none() { continue }
+        if sheet_formulas.same_name(shown_text(mut m.app.book, t.id, t.area.top, col)?, name) { return .Some((col - t.area.left).to_u64()) }
+    }
+    let columns: view Vec<str> = m.app.book.editor.book.sheets[t.index].tables[t.at].columns
+    for at in 0..std.num.min(columns.len(), t.area.cols().to_u64()) { if sheet_formulas.same_name(columns[at], name) { return .Some(at) } }
+    .None
+}
+
+/// The column of a table that a thing means, as a column of the sheet.
+fn column_of(t: TableAt, at: u64) -> u32 fails { vba.Fault } {
+    if at >= t.area.cols().to_u64() { fail no_column() }
+    t.area.left + at.to_u32()
+}
+
+fn table_column_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let t = table_at(mut m, ask, thing.a)?
+    let col = column_of(t, thing.b)?
+    match name {
+        "" | "name" => cell_value(mut m, t.id, t.area.top, col, false)?
+        "index" => .Long(thing.b.to_i32() + 1)
+        "range" => cells_value(mut m, t.id, sheet_model.Area.new(t.area.top, col, t.area.bottom, col))?
+        "databodyrange" => {
+            let .Some(data) = t.data() else { return .Nothing }
+            cells_value(mut m, t.id, sheet_model.Area.new(data.top, col, data.bottom, col))?
+        }
+        "total" => table_cells(mut m, t.id, if t.totals_rows > 0 { .Some(sheet_model.Area.cell(t.area.bottom, col)) } else { .None })?
+        "parent" => new_object(mut m, table_thing(TABLE, t.key))
+        "totalscalculation" => .Long(column_total(m, t, thing.b))
+        "delete" => {
+            delete_table_column(mut m, ask, t, thing.b)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn table_column_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    let t = table_at(mut m, ask, thing.a)?
+    let _ = column_of(t, thing.b)?
+    match name {
+        "" | "name" => {
+            let new = text_of(mut m, ask, value)?
+            put_column_name(mut m, ask, t, thing.b, new)?
+        }
+        "totalscalculation" => put_column_total(mut m, ask, t, thing.b, value)?
+        _ => { fail no_member() }
+    }
+}
+
+// Rows
+
+fn table_rows_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let t = table_at(mut m, ask, key)?
+    let count: u32 = 0
+    if t.data() is .Some(data) { count = data.rows() }
+    match name {
+        "count" => .Long(count.to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let at = place_of(long_of(mut m, ask, given[0], 0)?, count.to_u64())?
+            new_object(mut m, vba.Thing { kind: TABLE_ROW, a: key, b: at })
+        }
+        "add" => {
+            let given = args.bind(["position", "alwaysinsert"])?
+            let at = place_of(long_of(mut m, ask, given[0], count.to_i32() + 1)?, count.to_u64() + 1)?
+            // Cells below the table only move when they are in the way, or when this is asked for.
+            add_table_row(mut m, ask, t, NewRow { at: at.to_u32(), pushes: truth_of(mut m, ask, given[1], false)? })?
+            new_object(mut m, vba.Thing { kind: TABLE_ROW, a: key, b: at })
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Whether no cell of an area holds anything.
+fn is_free(b: Book, index: u64, area: sheet_model.Area) -> bool {
+    let rows: view sheet_model.Rows = b.editor.book.sheets[index].rows
+    for place in rows.range(area.top, area.bottom) {
+        for cell in rows.row(place).cells_in(area.left, area.right) { if cell.has_content() { return false } }
+    }
+    true
+}
+
+/// One row of an area.
+fn row_of(area: sheet_model.Area, row: u32) -> sheet_model.Area { sheet_model.Area.new(row, area.left, row, area.right) }
+
+/// What the row with totals had, while it is away.
+struct KeptTotals {
+    /// A row far below that has its looks in the meantime.
+    looks: Option<sheet_model.Area> = .None
+    contents: Vec<(u32, Written)> = []
+}
+
+/// Takes the row with totals away, since rows of a table cannot move together with it.
+fn take_totals_off(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt) -> KeptTotals fails { vba.Fault } {
+    let kept = KeptTotals {}
+    let old = row_of(t.area, t.area.bottom)
+    for col in old.left..=old.right {
+        if m.app.book.editor.book.sheets[t.index].rows.cell(old.top, col) is .Some(cell) { kept.contents.push((col, content_of(m.app.book, t.index, cell, 0))) }
+    }
+    let last = old.bottom
+    if m.app.book.editor.book.sheets[t.index].stored_area() is .Some(used) { last = std.num.max(last, used.bottom) }
+    if last + 3 < sheet_model.MAX_ROWS {
+        let away = row_of(old, last + 3)
+        m.app.book.copy_cells(ask, CopyEnd { id: t.id, area: old }, CopyEnd { id: t.id, area: away }, "formats")?
+        kept.looks = .Some(away)
+    }
+    change_table(mut m, ask, name_in_book(m, t), "totals", .Bool { value: false })?
+    kept
+}
+
+/// Puts the row with totals back below the rows of a table.
+fn put_totals_back(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, key: u64, kept: KeptTotals) fails { vba.Fault } {
+    show_totals(mut m, ask, name_in_book(m, table_at(mut m, ask, key)?))?
+    m.app.book.refresh(ask)?
+    let t = table_at(mut m, ask, key)?
+    if kept.looks is .Some(away) {
+        m.app.book.copy_cells(ask, CopyEnd { id: t.id, area: away }, CopyEnd { id: t.id, area: row_of(t.area, t.area.bottom) }, "formats")?
+        clear_area(mut m, ask, CopyEnd { id: t.id, area: away }, "all")?
+    }
+    for (col, content) in kept.contents {
+        // The totals that the table knows are there again.
+        let now: Written = if m.app.book.editor.book.sheets[t.index].rows.cell(t.area.bottom, col) is .Some(cell) { content_of(m.app.book, t.index, cell, 0) } else { .Empty }
+        if now != content { m.app.book.write(ask, t.id, t.area.bottom, col, content)? }
+    }
+}
+
+/// Where a new row of a table goes, and whether the cells below the table always make room.
+@derive(Copy)
+struct NewRow { at: u32, pushes: bool }
+
+/// Adds an empty row that has the looks and the formulas of the row above.
+fn add_table_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, new: NewRow) fails { vba.Fault } {
+    // Nothing that a protected sheet can allow lets this through.
+    m.app.book.guard_part(t.id, "")?
+    if t.area.bottom + 1 >= sheet_model.MAX_ROWS { fail vba.Fault.application("The sheet has no room for another row.") }
+    vba.charge_steps(mut m, ask, t.area.cols().to_u64() / 4)?
+    // The table ends one row further down.
+    let below = row_of(t.area, t.area.bottom + 1)
+    if new.pushes || !is_free(m.app.book, t.index, below) { push_away(mut m, ask, t.id, below, true)? }
+    if t.totals_rows == 0 {
+        insert_table_row(mut m, ask, t, new.at)?
+        return
+    }
+    let kept = take_totals_off(mut m, ask, t)?
+    // The totals come back in any case.
+    let work = try { insert_table_row(mut m, ask, table_at(mut m, ask, t.key)?, new.at)? }
+    put_totals_back(mut m, ask, t.key, kept)?
+    work?
+}
+
+/// Adds a row to a table without totals, below which there is an empty row.
+fn insert_table_row(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u32) fails { vba.Fault } {
+    let row = t.area.top + t.header_rows + at
+    let end = t.area.bottom + 1
+    let new = row_of(t.area, row)
+    let grown = t.area
+    grown.bottom += 1
+    if row < end {
+        let rest = sheet_model.Area.new(row, t.area.left, t.area.bottom, t.area.right)
+        move_area(mut m, ask, CopyEnd { id: t.id, area: rest }, CopyEnd { id: t.id, area: sheet_model.Area.cell(row + 1, t.area.left) })?
+    }
+    let now = table_at(mut m, ask, t.key)?
+    if now.area != grown { m.app.book.resize_table(ask, now, grown)? }
+    if at == 0 && end <= row { return }
+    let model = row_of(t.area, if at > 0 { row - 1 } else { row + 1 })
+    m.app.book.copy_cells(ask, CopyEnd { id: t.id, area: model }, CopyEnd { id: t.id, area: new }, "formats")?
+    let with_formulas: Vec<u32> = []
+    if m.app.book.editor.book.sheets[t.index].rows.get(model.top) is .Some(cells) {
+        for cell in cells.cells_in(model.left, model.right) { if cell.has_formula() { with_formulas.push(cell.column()) } }
+    }
+    for col in with_formulas {
+        let from = CopyEnd { id: t.id, area: sheet_model.Area.cell(model.top, col) }
+        m.app.book.copy_cells(ask, from, CopyEnd { id: t.id, area: sheet_model.Area.cell(row, col) }, "all")?
+    }
+}
+
+fn table_row_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let t = table_at(mut m, ask, thing.a)?
+    let area: Option<sheet_model.Area> = .None
+    if t.data() is .Some(data) { if thing.b < data.rows().to_u64() { area = .Some(row_of(data, data.top + thing.b.to_u32())) } }
+    let .Some(own) = area else { fail vba.Fault.with(424, "The row was deleted.") }
+    match name {
+        "range" => cells_value(mut m, t.id, own)?
+        "index" => .Long(thing.b.to_i32() + 1)
+        "parent" => new_object(mut m, table_thing(TABLE, t.key))
+        "delete" => {
+            let _ = delete_rows_of_table(mut m, ask, t.id, own)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Deletes rows of a table, which then gets shorter. False when the area is not in one.
+fn delete_rows_of_table(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, area: sheet_model.Area) -> bool fails { vba.Fault } {
+    m.app.book.refresh_for_names(ask)?
+    let index = m.app.book.index(sheet)?
+    let found: Option<str> = .None
+    for table in m.app.book.editor.book.sheets[index].tables {
+        let .Some(data) = table.data_area() else { continue }
+        if !data.covers(area) || data.left != area.left || data.right != area.right { continue }
+        found = .Some(table.name.clone())
+        break
+    }
+    let .Some(name) = found else { return false }
+    m.app.book.guard_part(sheet, "")?
+    let key = list_table_key(mut m, ask, name)?
+    let t = table_at(mut m, ask, key)?
+    let gone = area
+    if t.data() is .Some(data) && data == area {
+        // A table keeps at least one row, which is then empty.
+        clear_contents(mut m, ask, sheet, row_of(data, data.top))?
+        if data.rows() == 1 { return true }
+        gone.top += 1
+    }
+    if t.totals_rows == 0 {
+        close_table_rows(mut m, ask, t, gone)?
+        return true
+    }
+    let kept = take_totals_off(mut m, ask, t)?
+    let work = try { close_table_rows(mut m, ask, table_at(mut m, ask, key)?, gone)? }
+    put_totals_back(mut m, ask, key, kept)?
+    work?
+    true
+}
+
+/// Moves the rows of a table without totals that are below others over them, and makes it shorter.
+fn close_table_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, gone: sheet_model.Area) fails { vba.Fault } {
+    let sheet = t.id
+    if gone.bottom < t.area.bottom {
+        let rest = sheet_model.Area.new(gone.bottom + 1, gone.left, t.area.bottom, gone.right)
+        move_area(mut m, ask, CopyEnd { id: sheet, area: rest }, CopyEnd { id: sheet, area: sheet_model.Area.cell(gone.top, gone.left) })?
+    } else {
+        clear_area(mut m, ask, CopyEnd { id: sheet, area: gone }, "all")?
+    }
+    let shorter = t.area
+    shorter.bottom -= gone.rows()
+    let now = table_at(mut m, ask, t.key)?
+    if now.area != shorter { m.app.book.resize_table(ask, now, shorter)? }
+}
+
+/// The cells with data of a table with this name, which a range of its name stands for.
+fn table_named(m: vba.Machine<Excel>, name: str) -> Option<sheet_formulas.Place> {
+    for index in 0..m.app.book.editor.book.sheets.len() {
+        for table in m.app.book.editor.book.sheets[index].tables {
+            if !sheet_formulas.same_name(table.name, name) { continue }
+            return .Some(sheet_formulas.Place { sheet: index.to_u32(), area: table.data_area() ?? table.area })
+        }
+    }
+    .None
+}

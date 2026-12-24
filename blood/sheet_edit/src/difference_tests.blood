@@ -260,6 +260,22 @@ test "a short list of operations cannot take hours" {
     for op in ops { assert e.failure(op) == "" }
 }
 
+test "totals follow a table that got its name in the same call" {
+    let costs = r#"{"op":"set","range":"A1","values":[["Item","Sales"],["a",1],["b",2],["c",4]]},{"op":"add_table","range":"S!A1:B4","name":"T"}"#
+    let sum = r#"{"op":"set","range":"D1","values":[["=SUM(New[Sales])"]]}"#
+    let named = r#"{"op":"change_table","name":"T","new_name":"New"}"#
+    let less = r#"{"op":"delete_rows","sheet":"S","at":4}"#
+    let e = new_book(["S"])?
+    let _ = e.does("$costs,$named,$sum")?
+    let _ = e.does(r#"{"op":"change_table","name":"New","new_name":"T"}"#)?
+    assert e.row("S", "D1:D1") == "7"
+    let _ = e.does("$named,$less")?
+    assert e.row("S", "D1:D1") == "3"
+    let other = new_book(["S"])?
+    let _ = other.does("$costs,$named,$sum,$less")?
+    assert other.row("S", "D1:D1") == "3"
+}
+
 test "a table whose row of totals is deleted has none" {
     let e = new_book(["S"])?
     let _ = e.does(r#"{"op":"set","range":"A1","values":[["Item","Sales"],["a",1],["b",2],["c",4]]},{"op":"add_table","range":"S!A1:B4","name":"T"},{"op":"change_table","name":"T","totals":true},{"op":"set","range":"D1","values":[["=SUM(T[Sales])","=T[[#Totals],[Sales]]"]]}"#)?

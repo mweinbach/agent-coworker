@@ -82,6 +82,7 @@ const STEPS_OF_COPY: u64 = 4
 
 /// Applies what the editor has not seen, with one more operation.
 fn Book.run_ops(mut b: Book, ask: vba.Request -> vba.Reply, more: Option<std.json.Value>) fails { vba.Fault } {
+    b.settle_headers(ask)?
     b.flush()
     let waiting: Vec<std.json.Value> = []
     for i in b.applied..b.log.len() { if !b.log[i].is_null() { waiting.push(b.log[i].clone()) } }
@@ -156,6 +157,7 @@ fn Book.revise(mut b: Book, ask: vba.Request -> vba.Reply, at: u64, move op: std
     b.guard_revision(at)?
     b.log[at] = op
     if at >= b.applied { return }
+    b.settle_headers(ask)?
     b.drop_draft()
     // The last state that had not seen the operation.
     while !b.points.is_empty() {
@@ -203,7 +205,7 @@ fn Book.refresh(mut b: Book, ask: vba.Request -> vba.Reply) fails { vba.Fault } 
 fn Book.refresh_for_names(mut b: Book, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
     for i in b.applied..b.log.len() {
         let name = field_text(b.log[i], "op") ?? ""
-        if is_in(name, ["add_table", "define_name", "resize_table"]) {
+        if is_in(name, ["add_table", "define_name"]) {
             b.refresh(ask)?
             return
         }
@@ -469,6 +471,8 @@ fn Book.copy_target(b: Book, from: u64, source: sheet_model.Area, to: u64, targe
     if bottom >= sheet_model.MAX_ROWS.to_u64() || right >= sheet_model.MAX_COLS.to_u64() { return .None }
     let filled = sheet_model.Area.new(target.top, target.left, bottom.to_u32(), right.to_u32())
     if filled.cells() > MAX_LOOK || (from == to && source.intersect(filled).is_some()) { return .None }
+    // What the names of the columns become is up to the file.
+    if what != "formats" { for own in b.editor.book.sheets[to].tables { if own.header_rows > 0 && row_of(own.area, own.area.top).touches(filled) { return .None } } }
     for place in b.arrays {
         if place.sheet.to_u64() == from && place.area.intersect(source).is_some() { return .None }
         if place.sheet.to_u64() == to && place.area.intersect(filled).is_some() { return .None }

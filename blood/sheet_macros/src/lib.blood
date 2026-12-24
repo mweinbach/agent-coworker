@@ -25,7 +25,6 @@
 /// `drawing_things` and `pivot_things` belong to those who add the rest: each has its block of a hundred kinds, its own state in
 /// [[Excel]], and functions that the core calls already, for members of a range, a sheet, the workbook and the application, for the
 /// type of a thing, for two that are the same, and for what happens around it. They answer `None` or `false` for what they don't know.
-/// Members that are missing fail with [[later]]. To add one, take its name off the list there, and write it in a file of its own.
 /// Names of members come in lower case. Take arguments with `args.bind`, and end with `fail no_member()`, which becomes an error with
 /// the names of the object and the member.
 ///
@@ -92,6 +91,26 @@
 /// - `BarColor` is only for data bars. In Rust it ends in a panic for other rules.
 /// - `AllowEditRanges.Add` gives the range of the sheet that its cells are on.
 /// - A header or footer has at most 255 characters, as Excel calls a file with a longer one damaged.
+///
+/// The same for lists, which are in `tables`, `table_headers`, `table_design`, `list_filters`, `order`, `duplicates`, `advanced`,
+/// `totals`, `solve` and `split`:
+/// - What a macro writes into the header of a table becomes text at once: a formula its value, nothing `Column1`, and a name that
+///   the table has already gets a number. In Rust the whole macro fails at its end. `ListColumn.Name` refuses such names.
+/// - Rows can be added and deleted above a row with totals, `AlwaysInsert` pushes the cells below a table down, and `Range("Table1")`
+///   is the data of a table. Loops that add rows make one operation for the size of the table.
+/// - The total that a table shows at first is written down, since the file could count where the macro saw a sum.
+/// - A sheet and each of its tables have their own keys to sort by. A key or a table on another sheet is refused, and a name that
+///   means cells elsewhere is taken for the name of a column.
+/// - A name that a table had before leads to nothing once another table has it. A deleted column gives error 424 when it is changed.
+/// - RemoveDuplicates refuses merged cells and columns before the first one, and makes a table shorter.
+/// - Dates for filters are read by the rules of VBA. Whether the first row has names is guessed from calculated values.
+/// - Consolidate places cells by the start of their source, also when its first rows are empty, and takes at most 5,000,000 cells.
+/// - Criteria with a formula that can't be calculated are an error. In Rust they hide rows.
+/// - TextToColumns reads all cells before it writes one, takes doubled quotes for one, and reads a number with its own signs only when
+///   its groups are right. Texts that it and AdvancedFilter copy have at most 64 MB.
+/// - A series of weekdays is right when it starts on a weekend and in workbooks that count from 1904. GoalSeek puts back what the cell
+///   had when it finds nothing.
+/// - What a protected sheet refuses is refused before a part of the list is written.
 ///
 /// And with shapes and charts:
 /// - A look that a shape can't have fails at its own statement, and is taken back. In Rust it fails later, and then everything after it

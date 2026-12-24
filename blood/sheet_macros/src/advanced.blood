@@ -1,0 +1,274 @@
+/// Range.AdvancedFilter: filters a list by criteria that are written in cells.
+namespace sheet_macros
+
+/// The texts that one call may copy.
+const MAX_COPIED_TEXT: u64 = 64_000_000
+/// Rules of one call, each of which looks at all rows.
+const MAX_CRITERIA: u64 = 100_000
+
+/// What a cell of the criteria asks of a row.
+enum CriteriaRule {
+    /// A column of the list and its condition.
+    Column(u32, sheet_formulas.Criteria)
+    /// A formula that is true for the rows to show, with its cell. It is written for the first of them.
+    Formula(sheet_formulas.Key, str)
+}
+
+/// The text of a cell to compare it with others.
+fn plain_text(mut b: Book, id: u32, row: u32, col: u32) -> str fails { vba.Fault } { std.text.lower(shown_text(mut b, id, row, col)?.trim()) }
+
+/// The condition of a cell. Text without a sign fits everything that begins with it.
+fn cell_criteria(value: sheet_model.Value) -> sheet_formulas.Criteria {
+    let plain = sheet_formulas.Criteria.new(value)
+    if value is .Text(text) && !text.starts_with("=") && !text.starts_with("<") && !text.starts_with(">") && plain.is_text() {
+        return sheet_formulas.Criteria.new(.Text("$text*"))
+    }
+    plain
+}
+
+/// The names of the columns of a list, each with the first column that has it.
+fn list_columns(mut b: Book, id: u32, area: sheet_model.Area) -> std.BTreeMap<str, u32> fails { vba.Fault } {
+    let out: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    for col in area.left..=area.right {
+        let name = plain_text(mut b, id, area.top, col)?
+        if !out.contains(name) { out.insert(name, col) }
+    }
+    out
+}
+
+/// The rules of the criteria, one list for each row of them. All rules of a list have to fit.
+fn criteria_rules(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, list: sheet_model.Area, from: Range) -> Vec<Vec<CriteriaRule>> fails { vba.Fault } {
+    let other = m.app.book.ranges.sheet(from)?
+    let index = m.app.book.index(other)?
+    let area = stored_part(m.app.book, index, m.app.book.ranges.first(from)?)
+    if area.rows() < 2 { fail vba.Fault.application("The criteria need a row with column names and a row below it.") }
+    vba.charge_steps(mut m, ask, area.cells())?
+    vba.charge_steps(mut m, ask, list.cols().to_u64())?
+    let known = list_columns(mut m.app.book, id, list)?
+    let columns: Vec<Option<u32>> = []
+    for col in area.left..=area.right {
+        let name = plain_text(mut m.app.book, other, area.top, col)?
+        columns.push(if name.is_empty() { .None } else { known.get_cloned(name) })
+    }
+    let count: u64 = 0
+    let all: Vec<Vec<CriteriaRule>> = []
+    for row in area.top + 1..=area.bottom {
+        let rules: Vec<CriteriaRule> = []
+        for col in area.left..=area.right {
+            if !has_content(m.app.book.editor.book.sheets[index], row, col) { continue }
+            let .Some(cell) = m.app.book.editor.book.sheets[index].rows.cell(row, col) else { continue }
+            count += 1
+            if count > MAX_CRITERIA { fail vba.Fault.application("There are too many criteria.") }
+            if columns[(col - area.left).to_u64()] is .Some(own) {
+                rules.push(.Column(own, cell_criteria(m.app.book.editor.book.sheets[index].rows.value(cell))))
+                continue
+            }
+            let .Some(formula) = m.app.book.editor.book.sheets[index].rows.formula(cell) else {
+                let name = vba.short(plain_text(mut m.app.book, other, area.top, col)?)
+                fail vba.Fault.application("The list has no column \"$name\" for the criteria.")
+            }
+            rules.push(.Formula(sheet_formulas.Key.new(index.to_u32(), row, col), formula.to_owned()))
+        }
+        all.push(rules)
+    }
+    all
+}
+
+/// The rows of a list that fit one of the lists of rules.
+fn fitting_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, index: u64, area: sheet_model.Area, all: [Vec<CriteriaRule>]) -> Vec<u32> fails { vba.Fault } {
+    let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
+    let out: Vec<u32> = []
+    let looked: u64 = 0
+    for row in area.top + 1..area.bottom + 1 {
+        for rules in all {
+            looked += rules.len() + 1
+            if looked >= 1_000 { vba.charge_steps(mut m, ask, std.mem.replace(mut looked, 0))? }
+            let is_wanted = true
+            for rule in rules {
+                is_wanted = match rule {
+                    .Column(col, criteria) => criteria.matches(m.app.book.editor.book.sheets[index].value(row, col))
+                    .Formula(at, text) => is_true_for(m.app.book, mut calculator, at, text, row - area.top - 1)?
+                }
+                if !is_wanted { break }
+            }
+            if is_wanted {
+                out.push(row)
+                break
+            }
+        }
+    }
+    vba.charge_steps(mut m, ask, looked)?
+    out
+}
+
+/// Whether a formula of the criteria is true some rows below the first one.
+fn is_true_for(b: Book, mut calculator: sheet_formulas.Calculator, at: sheet_formulas.Key, formula: str, rows: u32) -> bool fails { vba.Fault } {
+    let value = calculator.value(b.editor.book, at, if rows == 0 { formula.clone() } else { sheet_formulas.copy_shift(formula, rows.to_i64(), 0) })
+    match value {
+        .Some(.Bool(v)) => v
+        .Some(.Number(v)) => v != 0.0
+        // Rows would be missing without a word.
+        .None => { fail vba.Fault.application("The formula of the criteria cannot be calculated here.") }
+        _ => false
+    }
+}
+
+/// Leaves out rows that show the same as one before them.
+fn keep_unique(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, columns: [u32], mut rows: Vec<u32>) fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, rows.len() * columns.len)?
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let kept: Vec<u32> = []
+    let bytes: u64 = 0
+    for row in rows {
+        let line = ""
+        for col in columns {
+            let text = plain_text(mut m.app.book, id, row, col)?
+            // With its length, so that two cells are never read as other two.
+            line.push("${text.len()} $text")
+        }
+        bytes += line.len()
+        if bytes > MAX_COPIED_TEXT { fail vba.Fault.limit("The macro uses too much memory.") }
+        if seen.insert(line) { kept.push(row) }
+    }
+    rows = kept
+}
+
+fn advanced_filter(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["action", "criteriarange", "copytorange", "unique"])?
+    let is_copy = long_of(mut m, ask, given[0], 1)? == 2
+    let is_unique = truth_of(mut m, ask, given[3], false)?
+    let id = m.app.book.ranges.sheet(range)?
+    let index = m.app.book.index(id)?
+    let area = m.app.book.ranges.first(range)?
+    area = if area.cells() == 1 { region_of(mut m, ask, index, area)? } else { stored_part(m.app.book, index, area) }
+    m.app.book.calculate()
+    let all: Vec<Vec<CriteriaRule>> = if given[1].is_missing() { [[]] } else {
+        let from = range_argument(m, given[1])?
+        criteria_rules(mut m, ask, id, area, from)?
+    }
+    let rows = fitting_rows(mut m, ask, index, area, all)?
+    if is_copy {
+        if given[2].is_missing() { fail vba.Fault.application("Say where the rows should be copied to (CopyToRange).") }
+        let target = range_argument(m, given[2])?
+        copy_fitting(mut m, ask, FilteredList { id, area, is_unique }, move rows, target)?
+        return .Bool(true)
+    }
+    if is_unique {
+        let columns: Vec<u32> = []
+        for col in area.left..=area.right { columns.push(col) }
+        keep_unique(mut m, ask, id, columns, mut rows)?
+    }
+    hide_others(mut m, ask, id, area, rows)?
+    .Bool(true)
+}
+
+/// Shows these rows of a list, which are in order, and hides the others.
+fn hide_others(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, rows: [u32]) fails { vba.Fault } {
+    clear_list_filters(mut m, ask, id)?
+    let next: u64 = 0
+    let start = area.top + 1
+    while start <= area.bottom {
+        let is_shown = next < rows.len && rows[next] == start
+        let end = start
+        if is_shown {
+            next += 1
+            while next < rows.len && rows[next] == end + 1 {
+                end += 1
+                next += 1
+            }
+        } else { end = if next < rows.len { rows[next] - 1 } else { area.bottom } }
+        if !are_hidden(m.app.book, id, RowSpan { first: start, last: end }, !is_shown)? {
+            vba.check(mut m, ask)?
+            m.app.book.size_rows(ask, id, start, end, NewSize { hidden: .Some(!is_shown) })?
+        }
+        start = end + 1
+    }
+    if rows.len + 1 < area.rows().to_u64() { remember_filter(mut m, id, area)? }
+}
+
+/// Whether all of these rows are hidden, or all are shown.
+fn are_hidden(b: Book, id: u32, rows: RowSpan, hidden: bool) -> bool fails { vba.Fault } {
+    let index = b.index(id)?
+    let count: u32 = 0
+    for place in b.editor.book.sheets[index].rows.range(rows.first, rows.last) { if b.editor.book.sheets[index].rows.row(place).hidden { count += 1 } }
+    count == (if hidden { rows.last - rows.first + 1 } else { 0 })
+}
+
+/// A list of which rows are copied.
+@derive(Copy)
+struct FilteredList { id: u32, area: sheet_model.Area, is_unique: bool }
+
+/// Copies values and number formats of rows below the names of the columns. The first row of the target can say which columns are
+/// wanted, and in which order.
+fn copy_fitting(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, list: FilteredList, move rows: Vec<u32>, target: Range) fails { vba.Fault } {
+    let place = m.app.book.ranges.first(target)?
+    let to = m.app.book.ranges.sheet(target)?
+    let index = m.app.book.index(list.id)?
+    vba.charge_steps(mut m, ask, list.area.cols().to_u64())?
+    let known = list_columns(mut m.app.book, list.id, list.area)?
+    let names: Vec<str> = []
+    let has_name = false
+    for col in place.left..=std.num.min(place.right, place.left + list.area.cols() - 1) {
+        let name = plain_text(mut m.app.book, to, place.top, col)?
+        if !name.is_empty() { has_name = true }
+        names.push(name)
+    }
+    let columns: Vec<u32> = []
+    if has_name {
+        for name in names {
+            columns.push(known.get_cloned(name) ?? fail vba.Fault.application("The list has no column \"${vba.short(name)}\" to copy."))
+        }
+    } else { for col in list.area.left..=list.area.right { columns.push(col) } }
+    if list.is_unique { keep_unique(mut m, ask, list.id, columns, mut rows)? }
+    let width = columns.len().to_u32()
+    let last = place.top + rows.len().to_u32()
+    if place.left + width > sheet_model.MAX_COLS || last >= sheet_model.MAX_ROWS { fail vba.Fault.application("The rows do not fit there.") }
+    vba.charge_steps(mut m, ask, (rows.len() + 1) * columns.len())?
+    // They are read before anything is written, since the target can touch the list.
+    let copied: Vec<Written> = []
+    let bytes: u64 = 0
+    for i in 0..=rows.len() {
+        let row = if i == 0 { list.area.top } else { rows[i - 1] }
+        for col in columns {
+            let new = plain_written(m.app.book.editor.book.sheets[index].value(row, col))
+            if new is .Text(text) { bytes += text.len() }
+            copied.push(new)
+        }
+        if bytes > MAX_COPIED_TEXT { fail vba.Fault.limit("The macro uses too much memory.") }
+    }
+    let formats: Vec<str> = []
+    for col in columns {
+        let style = m.app.book.editor.book.sheets[index].style_at(std.num.min(list.area.top + 1, sheet_model.MAX_ROWS - 1), col)
+        formats.push(m.app.book.editor.book.style(style).number_format.clone())
+    }
+    let target_index = m.app.book.index(to)?
+    m.app.book.guard_list(to, sheet_model.Area.new(place.top, place.left, last, place.left + width - 1))?
+    if m.app.book.editor.book.sheets[target_index].stored_area() is .Some(used) && used.bottom > place.top {
+        // What an earlier filter left there goes away.
+        clear_contents(mut m, ask, to, sheet_model.Area.new(place.top + 1, place.left, used.bottom, place.left + width - 1))?
+    }
+    for i in 0..copied.len() {
+        let row = place.top + (i / columns.len()).to_u32()
+        m.app.book.write(ask, to, row, place.left + (i % columns.len()).to_u32(), std.mem.replace(mut copied[i], .Empty))?
+    }
+    if rows.is_empty() { return }
+    // Number formats follow from the first row of data, so that dates stay dates.
+    for i in 0..columns.len() {
+        if formats[i] == "General" { continue }
+        let look = std.json.object()
+        look.push("number_format", json_text(formats[i]))
+        let col = place.left + i.to_u32()
+        m.app.book.look(ask, to, sheet_model.Area.new(place.top + 1, col, last, col), move look.finish())?
+    }
+}
+
+/// A value that is written as it is, without a format.
+fn plain_written(value: sheet_model.Value) -> Written {
+    match value {
+        .Empty => .Empty
+        .Number(v) => .Number(v, .None)
+        .Bool(v) => .Bool(v)
+        .Text(text) => .Text(text.clone())
+        .Error(error) => .Typed(error.name())
+    }
+}

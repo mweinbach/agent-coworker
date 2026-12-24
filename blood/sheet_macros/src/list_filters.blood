@@ -1,0 +1,378 @@
+/// Filters of sheets and tables.
+namespace sheet_macros
+
+const FILTER_OR: i32 = 2
+const FILTER_VALUES: i32 = 7
+const FILTER_FILL: i32 = 8
+const FILTER_FONT: i32 = 9
+const FILTER_ICON: i32 = 10
+const FILTER_DYNAMIC: i32 = 11
+const FILTER_NO_FILL: i32 = 12
+const FILTER_NO_FONT: i32 = 13
+const ABOVE_AVERAGE: i32 = 33
+const BELOW_AVERAGE: i32 = 34
+
+/// Spans of time in the order of their numbers, which start with 1. Quarters and months come after them.
+const PERIODS: [sheet_model.Period; 16] = [
+    .Today, .Yesterday, .Tomorrow, .ThisWeek, .LastWeek, .NextWeek, .ThisMonth, .LastMonth, .NextMonth, .ThisQuarter, .LastQuarter, .NextQuarter
+    .ThisYear, .LastYear, .NextYear, .YearToDate
+]
+
+/// The number of a span of time in Excel.
+fn period_number(period: sheet_model.Period) -> i32 {
+    match period {
+        .Quarter(n) => 16 + n.to_i32()
+        .Month(n) => 20 + n.to_i32()
+        _ => {
+            for i in 0..PERIODS.len { if PERIODS[i] == period { return i.to_i32() + 1 } }
+            0
+        }
+    }
+}
+
+fn period_of(number: i32) -> Option<sheet_model.Period> {
+    for i in 0..sheet_model.PERIOD_COUNT {
+        let own = sheet_model.Period.at(i)
+        if period_number(own) == number { return .Some(own) }
+    }
+    .None
+}
+
+/// Where the filter of a sheet, or of one of its tables, is. Everything that changes the workbook makes it out of date.
+@derive(Copy)
+struct FilterAt {
+    id: u32
+    /// The place of the sheet in the workbook, and that of the table on it.
+    index: u64
+    table: Option<u64>
+    /// With the names of the columns.
+    area: sheet_model.Area
+}
+
+fn sheet_filter(b: Book, id: u32) -> Option<FilterAt> fails { vba.Fault } {
+    let index = b.index(id)?
+    let .Some(area) = b.editor.book.sheets[index].auto_filter else { return .None }
+    .Some(FilterAt { id, index, table: .None, area })
+}
+
+/// The filter of the table at a place on a sheet.
+fn table_filter(b: Book, id: u32, at: u64) -> FilterAt fails { vba.Fault } {
+    let index = b.index(id)?
+    let own: view sheet_model.Table = b.editor.book.sheets[index].tables[at]
+    let area = own.area
+    area.bottom -= std.num.min(own.totals_rows, area.rows() - 1)
+    FilterAt { id, index, table: .Some(at), area }
+}
+
+/// The filter that a thing means, or error 91 when there is none any more.
+fn filter_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> FilterAt fails { vba.Fault } {
+    if t.a == 0 { return sheet_filter(m.app.book, t.id)? ?? fail vba.Fault.new(91) }
+    let table = table_at(mut m, ask, t.a - 1) catch { fault => { fail if fault.number == 424 { vba.Fault.new(91) } else { fault } } }
+    table_filter(m.app.book, table.id, table.at)?
+}
+
+fn filter_rules(b: Book, f: FilterAt) -> [sheet_model.FilterColumn] from { b } {
+    if f.table is .Some(at) { return b.editor.book.sheets[f.index].tables[at].filter_rules.view_of() }
+    b.editor.book.sheets[f.index].filter_rules.view_of()
+}
+
+/// Members of AutoFilter.
+fn filter_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let f = filter_at(mut m, ask, t)?
+    match name {
+        "range" => cells_value(mut m, f.id, f.area)?
+        "filtermode" => .Bool(filter_rules(m.app.book, f).len > 0)
+        "filters" => new_object(mut m, vba.Thing { kind: FILTER_COLUMNS, id: t.id, a: t.a })
+        "showalldata" => {
+            show_all_rows(mut m, ask, f)?
+            .Empty
+        }
+        "applyfilter" => {
+            set_filter(mut m, ask, f.id, f.area, [])?
+            .Empty
+        }
+        "sort" => new_object(mut m, vba.Thing { kind: SORT, id: t.id, a: t.a })
+        _ => { fail no_member() }
+    }
+}
+
+fn filter_columns_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let f = filter_at(mut m, ask, t)?
+    match name {
+        "count" => .Long(f.area.cols().to_i32())
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let at = place_of(long_of(mut m, ask, given[0], 0)?, f.area.cols().to_u64())?
+            new_object(mut m, vba.Thing { kind: FILTER_COLUMN, id: t.id, a: t.a, b: at })
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// What the rule of a column says in terms of Excel.
+@derive(Copy)
+struct Criterion { first: Option<vba.Value> = .None, operator: i32 = 0, second: Option<vba.Value> = .None }
+
+/// Members of Filter.
+fn filter_column_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    if !is_in(name, ["on", "operator", "count", "criteria1", "criteria2", ""]) { fail no_member() }
+    let f = filter_at(mut m, ask, t)?
+    let found: Option<sheet_model.Rule> = .None
+    for own in filter_rules(m.app.book, f) { if own.col.to_u64() == t.b { found = .Some(own.rule.clone()) } }
+    let .Some(rule) = found else {
+        return match name {
+            "on" => .Bool(false)
+            "operator" | "count" => .Long(0)
+            "" => { fail no_member() }
+            _ => { fail vba.Fault.application("The filter shows all rows of this column.") }
+        }
+    }
+    let own = criterion_of(mut m, rule)?
+    match name {
+        "on" => .Bool(true)
+        "operator" => .Long(own.operator)
+        "count" => .Long(if own.second.is_some() { 2 } else { 1 })
+        "criteria2" => own.second ?? fail no_criterion()
+        _ => own.first ?? fail no_criterion()
+    }
+}
+
+fn no_criterion() -> vba.Fault { vba.Fault.application("The filter has no such criterion.") }
+
+fn criterion_of(mut m: vba.Machine<Excel>, rule: sheet_model.Rule) -> Criterion fails { vba.Fault } {
+    match rule {
+        .Conditions { conditions, is_any } => {
+            let out = Criterion {}
+            if conditions.get_view(0) is .Some(text) { out.first = .Some(new_text(mut m, text)) }
+            if conditions.get_view(1) is .Some(text) {
+                out.second = .Some(new_text(mut m, text))
+                out.operator = if is_any { FILTER_OR } else { 1 }
+            }
+            out
+        }
+        .Values { values, has_blanks, .. } => {
+            let all: Vec<vba.Value> = []
+            for value in values { all.push(new_text(mut m, "=$value")) }
+            if has_blanks { all.push(new_text(mut m, "=")) }
+            Criterion { first: .Some(m.heap.new_list(1, move all)?), operator: FILTER_VALUES }
+        }
+        .Top { count, is_top, is_percent } => {
+            Criterion { first: .Some(new_text(mut m, "$count")), operator: (if is_top { 3 } else { 4 }) + (if is_percent { 2 } else { 0 }) }
+        }
+        .Fill(color) => if color is .Some(own) { Criterion { first: .Some(color_number(own)), operator: FILTER_FILL } } else { Criterion { operator: FILTER_NO_FILL } }
+        .FontColor(color) => if color is .Some(own) { Criterion { first: .Some(color_number(own)), operator: FILTER_FONT } } else { Criterion { operator: FILTER_NO_FONT } }
+        .Average { is_above } => Criterion { first: .Some(.Long(if is_above { ABOVE_AVERAGE } else { BELOW_AVERAGE })), operator: FILTER_DYNAMIC }
+        .Period(period) => Criterion { first: .Some(.Long(period_number(period))), operator: FILTER_DYNAMIC }
+        .Other => Criterion { operator: FILTER_ICON }
+    }
+}
+
+/// Gives a filter these columns. Those that are not named keep their rules, which are applied again.
+fn set_filter(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, columns: [std.json.Value]) fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, area.rows().to_u64())?
+    m.app.book.calculate()
+    let op = new_op("auto_filter")
+    op.text("range", m.app.book.name(id, area)?)
+    op.put("columns", json_list(columns.to_vec()))
+    m.app.book.apply(ask, move op.done())?
+}
+
+/// Takes the rules of a filter away, so all its rows are shown.
+fn show_all_rows(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, f: FilterAt) fails { vba.Fault } {
+    let columns = columns_without_rules(f.area, filter_rules(m.app.book, f))
+    if !columns.is_empty() { set_filter(mut m, ask, f.id, f.area, columns)? }
+}
+
+/// Whether some rows may be hidden by a filter, also by an AdvancedFilter.
+fn is_list_filtered(m: vba.Machine<Excel>, id: u32) -> bool fails { vba.Fault } {
+    for own in m.app.sheet_state.lists.filtered { if own.sheet == id { return true } }
+    let sheet: view sheet_model.Sheet = m.app.book.editor.book.sheets[m.app.book.index(id)?]
+    !sheet.filter_rules.is_empty() || sheet.tables.any({ t => !t.filter_rules.is_empty() })
+}
+
+/// Shows all rows of a sheet that a filter hides, also one made by AdvancedFilter.
+fn clear_list_filters(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32) fails { vba.Fault } {
+    for i in 0..m.app.sheet_state.lists.filtered.len() {
+        let own = m.app.sheet_state.lists.filtered[i]
+        if own.sheet != id { continue }
+        let _ = m.app.sheet_state.lists.filtered.try_remove(i)
+        let area: Option<sheet_model.Area> = .None
+        for part in m.app.book.ranges.areas(own.range) { if area.is_none() { area = .Some(part) } }
+        m.app.book.ranges.let_go(own.range)
+        if area is .Some(rows) {
+            let first = std.num.min(rows.top + 1, rows.bottom)
+            vba.charge_steps(mut m, ask, rows.rows().to_u64())?
+            m.app.book.size_rows(ask, id, first, rows.bottom, NewSize { hidden: .Some(false) })?
+        }
+        break
+    }
+    if sheet_filter(m.app.book, id)? is .Some(own) { show_all_rows(mut m, ask, own)? }
+    let count = m.app.book.editor.book.sheets[m.app.book.index(id)?].tables.len()
+    vba.charge_steps(mut m, ask, count)?
+    for at in 0..count { show_all_rows(mut m, ask, table_filter(m.app.book, id, at)?)? }
+}
+
+/// Remembers that an AdvancedFilter hides rows of a sheet.
+fn remember_filter(mut m: vba.Machine<Excel>, id: u32, area: sheet_model.Area) fails { vba.Fault } {
+    let range = m.app.book.ranges.add_one(id, area, .Cells)?
+    m.app.book.ranges.hold(range)
+    m.app.sheet_state.lists.filtered.push(FilteredRows { sheet: id, range })
+}
+
+/// The part of an area that holds something. All of it when nothing does.
+fn stored_part(b: Book, index: u64, area: sheet_model.Area) -> sheet_model.Area {
+    let .Some(used) = b.editor.book.sheets[index].stored_area() else { return area }
+    used.intersect(area) ?? area
+}
+
+/// Range.AutoFilter
+fn range_filter(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["field", "criteria1", "operator", "criteria2", "visibledropdown", "subfield"])?
+    let id = m.app.book.ranges.sheet(range)?
+    let own = m.app.book.ranges.first(range)?
+    m.app.book.refresh_for_names(ask)?
+    let index = m.app.book.index(id)?
+    let existing: Option<FilterAt> = .None
+    vba.charge_steps(mut m, ask, m.app.book.editor.book.sheets[index].tables.len() / TABLES_OF_STEP)?
+    for at in 0..m.app.book.editor.book.sheets[index].tables.len() {
+        if !m.app.book.editor.book.sheets[index].tables[at].area.touches(own) { continue }
+        existing = .Some(table_filter(m.app.book, id, at)?)
+        break
+    }
+    if existing.is_none() { if sheet_filter(m.app.book, id)? is .Some(f) && f.area.touches(own) { existing = .Some(f) } }
+    if given[0].is_missing() {
+        if existing is .Some(f) {
+            show_all_rows(mut m, ask, f)?
+            if f.table.is_none() {
+                let op = new_op("auto_filter")
+                op.text("sheet", m.app.book.sheet_name(id)?)
+                op.truth("remove", true)
+                m.app.book.apply(ask, move op.done())?
+            }
+            return .Bool(true)
+        }
+    }
+    let area = own
+    if existing is .Some(f) { area = f.area } else if own.cells() == 1 { area = region_of(mut m, ask, index, own)? } else {
+        area = stored_part(m.app.book, index, own)
+        // From its names alone, the list goes on as far as there are cells.
+        if area.rows() == 1 { area.bottom = std.num.max(area.bottom, region_of(mut m, ask, index, area)?.bottom) }
+    }
+    if given[0].is_missing() {
+        set_filter(mut m, ask, id, area, [])?
+        return .Bool(true)
+    }
+    let field = long_of(mut m, ask, given[0], 1)?
+    if field < 1 || field.to_u64() > area.cols().to_u64() { fail vba.Fault.application("The filter has no column $field.") }
+    let first = vba.plain(mut m, ask, given[1])?
+    let second = vba.plain(mut m, ask, given[3])?
+    let operator = long_of(mut m, ask, given[2], 1)?
+    let column = std.json.object()
+    column_rule(mut m, ask, mut column, first, operator, second)?
+    column.push("column", json_text(sheet_model.col_name(area.left + field.to_u32() - 1)))
+    if !given[4].is_missing() { column.push("hide_button", .Bool { value: !truth_of(mut m, ask, given[4], true)? }) }
+    set_filter(mut m, ask, id, area, [column.finish()])?
+    .Bool(true)
+}
+
+/// A criterion as the operation writes it. Dates and numbers are compared by their value.
+fn filter_condition(h: vba.Heap, value: vba.Value) -> std.json.Value fails { vba.Fault } {
+    let text = vba.to_str(h, value)?
+    let has_sign = text.starts_with("=") || text.starts_with("<") || text.starts_with(">")
+    json_text(if has_sign { text } else { "=$text" })
+}
+
+/// The values of a list, or the one that is there.
+fn listed(h: vba.Heap, value: vba.Value) -> Vec<vba.Value> {
+    match value {
+        .Missing => []
+        .Array(id) => h.arrays[id.to_u64()].value.items.clone()
+        _ => [value]
+    }
+}
+
+/// What the arguments of AutoFilter say about a column.
+fn column_rule(
+    mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut rule: std.json.ObjectBuilder, first: vba.Value, operator: i32, second: vba.Value,
+) fails { vba.Fault } {
+    match operator {
+        0 | 1 | 2 => {
+            if first.is_missing() && second.is_missing() { return }
+            let conditions: Vec<std.json.Value> = []
+            if first is .Array(_) {
+                // Without xlFilterValues, Excel takes the last item of a list.
+                let all = listed(m.heap, first)
+                conditions.push(filter_condition(m.heap, if all.is_empty() { .Empty } else { all[all.len() - 1] })?)
+                rule.push("where", json_list(move conditions))
+                return
+            }
+            if !first.is_missing() { conditions.push(filter_condition(m.heap, first)?) }
+            if !second.is_missing() { conditions.push(filter_condition(m.heap, second)?) }
+            rule.push("where", json_list(move conditions))
+            rule.push("any", .Bool { value: operator == FILTER_OR })
+        }
+        3 | 4 | 5 | 6 => {
+            let count = if first.is_missing() { 10 } else { vba.to_long(m.heap, first)? }
+            rule.push(if operator == 3 || operator == 5 { "top" } else { "bottom" }, std.json.Value.from_u64(std.num.max(count, 1).to_u64()))
+            rule.push("percent", .Bool { value: operator >= 5 })
+        }
+        FILTER_VALUES => values_rule(mut m, ask, mut rule, first, second)?
+        FILTER_FILL => rule.push("fill", json_text(color_text(m.heap, first)?))
+        FILTER_FONT => rule.push("font_color", json_text(color_text(m.heap, first)?))
+        FILTER_NO_FILL => rule.push("fill", json_text("none"))
+        FILTER_NO_FONT => rule.push("font_color", json_text("none"))
+        FILTER_DYNAMIC => {
+            let number = vba.to_long(m.heap, first)?
+            if number == ABOVE_AVERAGE || number == BELOW_AVERAGE {
+                rule.push("average", json_text(if number == ABOVE_AVERAGE { "above" } else { "below" }))
+                return
+            }
+            let period = period_of(number) ?? fail vba.Fault.application("There is no such filter by date.")
+            rule.push("period", json_text(period.op_name()))
+        }
+        _ => { fail vba.Fault.application("Cells cannot be filtered by icons here.") }
+    }
+}
+
+/// The values that a column shows, and the dates in pairs of how much of each counts, from the year (0) to the second (5), and the date.
+fn values_rule(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, mut rule: std.json.ObjectBuilder, first: vba.Value, second: vba.Value) fails { vba.Fault } {
+    let values: Vec<std.json.Value> = []
+    let has_blanks = false
+    for value in listed(m.heap, first) {
+        let text = vba.to_str(m.heap, value)?
+        if text.starts_with("=") { text = text[1..text.len()].clone() }
+        if text.is_empty() { has_blanks = true } else { values.push(json_text(text)) }
+    }
+    let pairs = listed(m.heap, second)
+    vba.charge_steps(mut m, ask, values.len() + pairs.len())?
+    if pairs.len() % 2 != 0 {
+        fail vba.Fault.application("Every date of a filter needs its size before it, from 0 for a year to 5 for a second.")
+    }
+    let dates: Vec<std.json.Value> = []
+    for i in 0..pairs.len() / 2 {
+        let size = std.num.clamp(vba.to_long(m.heap, pairs[i * 2])?, 0, 5).to_u64()
+        let date = vba.to_date(m.heap, pairs[i * 2 + 1], m.heap.this_year)?
+        if date < 0.0 { fail vba.Fault.new(13) }
+        dates.push(json_text(date_start(date, size)))
+    }
+    if values.is_empty() && dates.is_empty() && !has_blanks { fail vba.Fault.application("Give the values to show in Criteria1.") }
+    rule.push("values", json_list(move values))
+    rule.push("dates", json_list(move dates))
+    rule.push("blanks", .Bool { value: has_blanks })
+}
+
+/// A number with zeros in front.
+fn with_zeros(number: i64, count: u64) -> str {
+    let out = "$number"
+    while out.len() < count { out = "0$out" }
+    out
+}
+
+/// A date up to its year for 0, its month for 1, and so on to its second for 5.
+fn date_start(date: f64, size: u64) -> str {
+    let p = vba.date_parts(date)
+    let out = with_zeros(p.year, 4)
+    let rest = [("-", p.month), ("-", p.day), (" ", p.hour), (":", p.minute), (":", p.second)]
+    for i in 0..std.num.min(size, rest.len()) { out.push("${rest[i].0}${with_zeros(rest[i].1, 2)}") }
+    out
+}

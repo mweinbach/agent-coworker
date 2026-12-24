@@ -1,0 +1,54 @@
+/// How long macros about long lists take. `crates/cowork-office/src/blood_interop/sheet_macros_lists.rs` measures the same in Rust.
+namespace sheet_macros
+
+const LONG_LIST: u64 = 100_000
+
+const ADDS_ROWS: str = "Set t = ws.ListObjects.Add(xlSrcRange, ws.Range(\"A1\").CurrentRegion, , xlYes)\nFor i = 1 To 1000\nt.ListRows.Add.Range.Cells(1, 1).Value = i\nNext"
+
+/// A workbook with a list of 10 columns below their names, and a macro.
+fn long_list(length: u64, code: str) -> Vec<u8> fails { sheet_files.Error, sheet_edit.Error, office_files.Error, vba_projects.Error } {
+    let e = sheet_edit.Editor.open(sheet_files.blank_xlsx(["Data"])?, 46000.0, office_files.Progress.new())?
+    let rows: Vec<str> = ["[\"Id\",\"Name\",\"Group\",\"City\",\"Day\",\"Price\",\"Units\",\"Code\",\"Note\",\"Total\"]"]
+    for i in 0..length {
+        let place = i + 2
+        rows.push("[${i * 7919 % 100_003},\"Name ${i * i % 30_011}\",${i % 97},\"City ${i % 13}\",${45_000 + i % 700},${i % 1000}.25,${i % 7},\"C${i % 5000}\",\"n\",\"=F$place*G$place\"]")
+    }
+    let ops = ops_from("[{\"op\":\"set\",\"range\":\"Data!A1\",\"values\":[${std.text.join(rows, ",")}]}]")
+    let _ = e.edit(ops, sheet_formulas.Moment {}) { _t, _f => 1.0 }?
+    let head = "Sub Main()\nDim i As Long, ws As Worksheet, t As ListObject\nSet ws = Worksheets(\"Data\")\n"
+    with_modules(e.save()?, [("Module1", .Standard, "$head$code\nEnd Sub")])?
+}
+
+/// A host at a time that stands still, which nothing stops.
+fn bench_answer(r: vba.Request) -> vba.Reply {
+    match r {
+        .Now => .Date(46_000.5)
+        .IsStopped => .Bool(false)
+        .Elapsed => .Count(0)
+        .Exchange(_, _) => .Text(.None)
+        _ => .Done
+    }
+}
+
+/// Runs a macro on the long list from the file to the operations.
+fn bench_list(mut b: std.perf.Bencher, code: str) -> u64 {
+    let bytes = long_list(LONG_LIST, code) catch { sheet_files.Error { .. } | sheet_edit.Error { .. } | office_files.Error { .. } | vba_projects.Error { .. } => { return 0 } }
+    let acc: u64 = 0
+    while b.step() {
+        let done = run_macro(bytes.clone(), "Test.xlsm", "Main", { r => bench_answer(r) }, vba.PERSON, 7) catch { vba.Fault { .. } => { return 0 } }
+        acc = acc.wrapping_add(done.ops.len())
+    }
+    acc
+}
+
+pub fn bench_list_open(mut b: std.perf.Bencher) -> u64 { bench_list(mut b, "i = ws.Range(\"A2\").Value") }
+
+pub fn bench_list_sort(mut b: std.perf.Bencher) -> u64 {
+    bench_list(mut b, "ws.Range(\"A1:J100001\").Sort Key1:=ws.Range(\"C1\"), Key2:=ws.Range(\"A1\"), Order2:=xlDescending, Header:=xlYes")
+}
+
+pub fn bench_list_filter(mut b: std.perf.Bencher) -> u64 { bench_list(mut b, "ws.Range(\"A1:J100001\").AutoFilter 3, \">50\"") }
+
+pub fn bench_list_duplicates(mut b: std.perf.Bencher) -> u64 { bench_list(mut b, "ws.Range(\"A1:J100001\").RemoveDuplicates Array(2, 3), xlYes") }
+
+pub fn bench_list_rows(mut b: std.perf.Bencher) -> u64 { bench_list(mut b, ADDS_ROWS) }

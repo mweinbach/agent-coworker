@@ -109,6 +109,8 @@ fn sheet_range(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: 
     if !sheet_formulas.is_reference(formula) { fail not_a_range(text) }
     // Charts and tables that were just made can give the formula its meaning.
     m.app.book.refresh_for_names(ask)?
+    vba.charge_steps(mut m, ask, count_tables(m.app.book) / TABLES_OF_STEP)?
+    if table_named(m, text) is .Some(place) { return range_of_places(mut m, [place])? }
     let key = sheet_formulas.Key.new(m.app.book.index(sheet)?.to_u32(), 0, 0)
     let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, m.app.book.moment)
     let answer = calculator.answer(m.app.book.editor.book, key, formula)

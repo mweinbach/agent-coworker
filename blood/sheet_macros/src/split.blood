@@ -1,0 +1,285 @@
+/// Range.TextToColumns: splits texts at signs or at fixed places.
+namespace sheet_macros
+
+/// How a part is read: as text, or not at all. Other kinds are dates, see [[date_order]], and 1 is what a person would type.
+const PART_TEXT: i32 = 2
+const PART_SKIP: i32 = 9
+
+/// The signs in numbers. A minus can be behind them.
+@derive(Copy)
+struct NumberSigns { decimal: std.text.Char, thousands: std.text.Char, has_minus_behind: bool }
+
+/// How texts are split.
+struct Splitting {
+    signs: Vec<std.text.Char> = []
+    quote: Option<std.text.Char> = .None
+    /// Several signs in a row are one.
+    joins: bool = false
+    /// Where the columns start, when they have a fixed width.
+    starts: Vec<u64> = []
+    is_fixed: bool = false
+    /// How each part is read. Those that are not named have the kind 1.
+    kinds: std.BTreeMap<u64, i32>
+    numbers: NumberSigns
+}
+
+/// Where the year, the month, and the day are in dates of a kind.
+fn date_order(kind: i32) -> Option<[u64; 3]> {
+    match kind {
+        3 => .Some([2, 0, 1])
+        4 => .Some([2, 1, 0])
+        5 | 10 => .Some([0, 1, 2])
+        6 => .Some([1, 0, 2])
+        7 => .Some([1, 2, 0])
+        8 => .Some([0, 2, 1])
+        _ => .None
+    }
+}
+
+/// Reads a date whose parts are in a known order, such as 31.12.2024 or 311224.
+fn read_date(text: str, order: [u64; 3], date1904: bool) -> Option<f64> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { continue }
+        if i > start {
+            if parts.len() == 3 { return .None }
+            parts.push(text[start..i].clone())
+        }
+        start = i + 1
+    }
+    if parts.len() == 1 && (parts[0].len() == 6 || parts[0].len() == 8) {
+        let digits = parts[0].clone()
+        parts.clear()
+        let at: u64 = 0
+        for place in 0..3 {
+            let size: u64 = if order[0] == place { digits.len() - 4 } else { 2 }
+            parts.push(digits[at..at + size].clone())
+            at += size
+        }
+    }
+    if parts.len() != 3 { return .None }
+    let numbers: Vec<i64> = []
+    for place in order {
+        if parts[place].len() > 9 { return .None }
+        numbers.push(std.num.parse_i64(parts[place]) catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } })
+    }
+    let year = numbers[0]
+    if year < 100 { year += if year < 30 { 2000 } else { 1900 } }
+    if year < 1900 || year > 9999 || numbers[1] < 1 || numbers[1] > 12 { return .None }
+    let month = numbers[1].to_u32()
+    if numbers[2] < 1 || numbers[2] > sheet_model.days_in_month(year, month).to_i64() { return .None }
+    .Some(sheet_model.serial_from_date(year, month, numbers[2].to_u32(), date1904))
+}
+
+fn is_digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+
+/// A part that is no date or text by its kind. Numbers with other signs are written in the usual way.
+fn number_written(text: str, signs: NumberSigns) -> Written {
+    let own = text.trim()
+    if signs.has_minus_behind && own.ends_with("-") && own.byte(0) >= '0' && own.byte(0) <= '9' { own = "-${own[0..own.len() - 1]}" }
+    if signs.decimal != '.' || signs.thousands != ',' {
+        if with_usual_signs(own, signs) is .Some(usual) { own = usual } else {
+            // Read with the usual signs, it would be another number.
+            let is_misread = true
+            for c in own.chars() { if !is_digit(c) && c != '.' && c != ',' && c != '+' && c != '-' { is_misread = false } }
+            if is_misread { return .Text(text.clone()) }
+        }
+    }
+    let is_number = (try std.num.parse_f64(own)) is .Ok(_)
+    .Typed(if is_number { own } else { text.clone() })
+}
+
+/// A number with a point and without the signs for thousands, which have to be in their places.
+fn with_usual_signs(text: str, signs: NumberSigns) -> Option<str> {
+    let out = ""
+    // Digits since the last sign for thousands, which is none at first.
+    let digits: u64 = 0
+    let has_group = false
+    let has_decimal = false
+    for c in text.chars() {
+        if is_digit(c) {
+            digits += 1
+            std.text.push_char(mut out, c)
+        } else if c == signs.decimal || c == signs.thousands {
+            if has_decimal || (if has_group { digits != 3 } else { digits > 3 && c == signs.thousands }) { return .None }
+            if c == signs.decimal {
+                has_decimal = true
+                out.push(".")
+                continue
+            }
+            if digits == 0 { return .None }
+            has_group = true
+            digits = 0
+        } else if (c == '+' || c == '-') && out.is_empty() { std.text.push_char(mut out, c) } else { return .None }
+    }
+    if has_group && !has_decimal && digits != 3 { return .None }
+    .Some(out)
+}
+
+/// The parts of a text between signs. Signs between quotes don't count, and two quotes between them are one.
+fn parts_at_signs(text: str, s: Splitting) -> Vec<str> {
+    let parts: Vec<str> = []
+    let part = ""
+    let is_quoted = false
+    let after_sign = false
+    let letters: Vec<std.text.Char> = []
+    for c in text.chars() { letters.push(c) }
+    let i: u64 = 0
+    while i < letters.len() {
+        let c = letters[i]
+        i += 1
+        let is_quote = if s.quote is .Some(own) { c == own } else { false }
+        if is_quote && is_quoted && i < letters.len() && letters[i] == c {
+            std.text.push_char(mut part, c)
+            i += 1
+        } else if is_quote && (is_quoted || part.is_empty()) { is_quoted = !is_quoted } else if !is_quoted && s.signs.any({ own => own == c }) {
+            if !(s.joins && after_sign) { parts.push(std.mem.take(mut part)) }
+            after_sign = true
+            continue
+        } else { std.text.push_char(mut part, c) }
+        after_sign = false
+    }
+    parts.push(part)
+    parts
+}
+
+/// The parts of a text that start at fixed places, counted in letters.
+fn parts_at_places(text: str, starts: [u64]) -> Vec<str> {
+    let places: Vec<u64> = []
+    let at: u64 = 0
+    let next: u64 = 0
+    // The bytes where the parts start. Those after the end are empty.
+    for i in 0..=text.len() {
+        if !text.is_char_boundary(i) { continue }
+        while next < starts.len && starts[next] == at {
+            places.push(i)
+            next += 1
+        }
+        at += 1
+    }
+    while places.len() < starts.len { places.push(text.len()) }
+    let out: Vec<str> = []
+    for i in 0..places.len() { out.push(text[places[i]..if i + 1 < places.len() { places[i + 1] } else { text.len() }].trim()) }
+    out
+}
+
+/// The first letter of an argument, or the usual one.
+fn sign_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, value: vba.Value, usual: std.text.Char) -> std.text.Char fails { vba.Fault } {
+    if value.is_missing() { return usual }
+    for c in text_of(mut m, ask, value)?.chars() { return c }
+    usual
+}
+
+const SPLIT_ARGUMENTS: [str; 14] = [
+    "destination", "datatype", "textqualifier", "consecutivedelimiter", "tab", "semicolon", "comma", "space", "other", "otherchar"
+    "fieldinfo", "decimalseparator", "thousandsseparator", "trailingminusnumbers"
+]
+
+/// What the arguments of TextToColumns say.
+fn splitting_of(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, given: [vba.Value]) -> Splitting fails { vba.Fault } {
+    let numbers = NumberSigns {
+        decimal: sign_of(mut m, ask, given[11], '.')?
+        thousands: sign_of(mut m, ask, given[12], ',')?
+        has_minus_behind: truth_of(mut m, ask, given[13], true)?
+    }
+    let s = Splitting { numbers, is_fixed: long_of(mut m, ask, given[1], 1)? == 2, kinds: std.BTreeMap.new() }
+    let usual: [std.text.Char; 4] = ['\t', ';', ',', ' ']
+    for i in 0..usual.len { if truth_of(mut m, ask, given[4 + i], false)? { s.signs.push(usual[i]) } }
+    if truth_of(mut m, ask, given[8], false)? { for c in text_of(mut m, ask, given[9])?.chars() {
+        s.signs.push(c)
+        break
+    } }
+    s.quote = match long_of(mut m, ask, given[2], 1)? { 1 => .Some('"'), 2 => .Some('\''), _ => .None }
+    s.joins = truth_of(mut m, ask, given[3], false)?
+    let fields = vba.plain(mut m, ask, given[10])?
+    if fields is .Array(_) {
+        let all = listed(m.heap, fields)
+        vba.charge_steps(mut m, ask, all.len())?
+        for i in 0..all.len() {
+            let place = i.to_i64() + 1
+            let kind = all[i]
+            if all[i] is .Array(_) {
+                let pair = listed(m.heap, all[i])
+                if pair.len() != 2 { fail vba.Fault.new(5) }
+                place = long_of(mut m, ask, pair[0], 0)?.to_i64()
+                kind = pair[1]
+            }
+            if place < 0 { fail vba.Fault.new(5) }
+            let own = long_of(mut m, ask, kind, 1)?
+            if s.is_fixed { s.kinds.insert(i, own) } else if place > 0 { s.kinds.insert(place.to_u64() - 1, own) }
+            s.starts.push(place.to_u64())
+        }
+    }
+    if s.is_fixed {
+        let is_in_order = !s.starts.is_empty()
+        for i in 1..s.starts.len() { if s.starts[i] < s.starts[i - 1] { is_in_order = false } }
+        if !is_in_order {
+            fail vba.Fault.application("Say where the columns start, as in FieldInfo:=Array(Array(0, 1), Array(5, 1)).")
+        }
+    }
+    s
+}
+
+/// A part as it is written into a cell.
+fn part_written(part: str, kind: i32, signs: NumberSigns, date1904: bool) -> Written {
+    if date_order(kind) is .Some(order) { if read_date(part, order, date1904) is .Some(date) { return .Number(date, .Some("m/d/yyyy")) } }
+    if part.is_empty() { return .Empty }
+    if kind == PART_TEXT { return .Text(part.clone()) }
+    number_written(part, signs)
+}
+
+fn text_to_columns(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(SPLIT_ARGUMENTS)?
+    let s = splitting_of(mut m, ask, given)?
+    let id = m.app.book.ranges.sheet(range)?
+    let area = used_part(m, id, m.app.book.ranges.first(range)?)?
+    if area.cols() != 1 { fail vba.Fault.application("Only one column can be split at a time.") }
+    let target = if given[0].is_missing() { range } else { range_argument(m, given[0])? }
+    let first = m.app.book.ranges.first(target)?
+    let to = m.app.book.ranges.sheet(target)?
+    if first.top + area.rows() > sheet_model.MAX_ROWS { fail vba.Fault.application("The rows do not fit there.") }
+    vba.charge_steps(mut m, ask, area.rows().to_u64())?
+    m.app.book.calculate()
+    // All are read first, since the target can be on rows that come later.
+    let index = m.app.book.index(id)?
+    let texts: Vec<(u32, str)> = []
+    let bytes: u64 = 0
+    for row in area.top..=area.bottom {
+        let value = m.app.book.editor.book.sheets[index].value(row, area.left)
+        let text = match value {
+            .Empty => continue
+            .Text(own) => own
+            .Error(error) => error.name()
+            _ => text_of(mut m, ask, cell_value(mut m, id, row, area.left, false)?)?
+        }
+        bytes += text.len()
+        if bytes > MAX_COPIED_TEXT { fail vba.Fault.limit("The macro uses too much memory.") }
+        texts.push((row - area.top, text))
+    }
+    let date1904 = m.app.book.editor.book.date1904
+    let width: u64 = 1
+    let split: Vec<(u32, Vec<str>)> = []
+    for own in texts {
+        vba.check(mut m, ask)?
+        let parts = if s.is_fixed { parts_at_places(own.1, s.starts) } else { parts_at_signs(own.1, s) }
+        vba.charge_steps(mut m, ask, parts.len() + own.1.len() / 64)?
+        width = std.num.max(width, parts.len())
+        split.push((own.0, parts))
+    }
+    let right = std.num.min(first.left.to_u64() + width, sheet_model.MAX_COLS.to_u64()).to_u32() - 1
+    m.app.book.guard_list(to, sheet_model.Area.new(first.top, first.left, first.top + area.rows() - 1, right))?
+    for own in split {
+        vba.check(mut m, ask)?
+        let parts: view Vec<str> = own.1
+        let col = first.left
+        for i in 0..parts.len() {
+            let kind = s.kinds.get_cloned(i) ?? 1
+            if kind == PART_SKIP { continue }
+            if col >= sheet_model.MAX_COLS { break }
+            m.app.book.write(ask, to, first.top + own.0, col, part_written(parts[i], kind, s.numbers, date1904))?
+            col += 1
+        }
+    }
+    .Bool(true)
+}

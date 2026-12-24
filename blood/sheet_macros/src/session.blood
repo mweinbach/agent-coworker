@@ -118,6 +118,7 @@ fn Session.perform_or_fail(mut s: Session, ask: vba.Request -> vba.Reply, move t
 fn open_again(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, move bytes: Vec<u8>, file_name: str, project: vba_projects.Project) fails { vba.Fault } {
     let moment = sheet_formulas.Moment { now: time_now(ask), seed: m.app.book.moment.seed }
     m.app.book.open_again(move bytes, moment) catch { sheet_edit.Error { message } => fail problem(message) }
+    forget_lists(mut m)
     m.app.file_name = file_name.clone()
     m.title = file_name.clone()
     m.app.copy_later(.None)

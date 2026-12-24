@@ -1,0 +1,192 @@
+/// Lists as macros see them: tables with their columns and rows, filters, and the sorting of a sheet.
+///
+/// This file says which kinds of things there are, keeps what they need between two members, and leads to the functions for them.
+///
+/// | kinds | `id` | `a` | `b` |
+/// |---|---|---|---|
+/// | [[TABLES]] | the number of the sheet | | |
+/// | [[TABLE]], [[TABLE_COLUMNS]], [[TABLE_ROWS]] | | the place of the table in [[Lists.tables]] | |
+/// | [[TABLE_COLUMN]], [[TABLE_ROW]] | | the same | the column or row, from 0 |
+/// | [[TABLE_STYLE]] | | the name, in [[Excel.words]] | |
+/// | [[SORT]], [[SORT_FIELDS]], [[FILTER]], [[FILTER_COLUMNS]] | the number of the sheet | one more than the place of a table, or 0 for the sheet | |
+/// | [[FILTER_COLUMN]] | the same | the same | the column, from 0 |
+/// | [[SORT_FIELD]], [[SORT_COLOR]] | the same | the same | the key, from 0 |
+namespace sheet_macros
+
+const TABLES: u32 = 100
+const TABLE: u32 = 101
+const TABLE_COLUMNS: u32 = 102
+const TABLE_COLUMN: u32 = 103
+const TABLE_ROWS: u32 = 104
+const TABLE_ROW: u32 = 105
+const TABLE_STYLE: u32 = 106
+const SORT: u32 = 107
+const SORT_FIELDS: u32 = 108
+const SORT_FIELD: u32 = 109
+/// The color that a key of a sort looks for.
+const SORT_COLOR: u32 = 110
+const FILTER: u32 = 111
+const FILTER_COLUMNS: u32 = 112
+const FILTER_COLUMN: u32 = 113
+/// The kinds after this one belong to other things of sheets.
+const LAST_OF_LISTS: u32 = 149
+
+/// A table that a macro has as an object. It stays the same one when it gets another name.
+struct OwnTable {
+    name: str
+    /// The names it had before, with the newest at the end. A file that is opened again can still have one of them.
+    former: Vec<str> = []
+    is_gone: bool = false
+}
+
+/// How many old names of a table are kept.
+const MAX_FORMER: u64 = 50
+
+/// Rows that an AdvancedFilter hides, with the names of their columns above.
+@derive(Copy)
+struct FilteredRows { sheet: u32, range: Range }
+
+/// What lists have to remember while macros run.
+struct Lists {
+    tables: Vec<OwnTable> = []
+    sorting: Vec<Sorting> = []
+    /// At most one of each sheet. The cells are held.
+    filtered: Vec<FilteredRows> = []
+    /// The own lists of the application, after the ones it always has.
+    custom: Vec<Vec<str>> = []
+    /// The bytes in all lists and orders that macros made. What is thrown away stays in it, so a macro cannot make them without an end.
+    order_bytes: u64 = 0
+}
+
+fn Lists.hold_again(l: Lists, mut ranges: Ranges) {
+    for own in l.filtered { ranges.hold(own.range) }
+    for own in l.sorting {
+        if own.range is .Some(range) { ranges.hold(range) }
+        for key in own.keys { ranges.hold(key.range) }
+    }
+}
+
+/// Forgets what was only true for the file as it was. Tables that macros have in variables stay.
+fn forget_lists(mut m: vba.Machine<Excel>) {
+    for own in std.mem.take(mut m.app.sheet_state.lists.filtered) { m.app.book.ranges.let_go(own.range) }
+    for own in std.mem.take(mut m.app.sheet_state.lists.sorting) { own.let_go(mut m.app.book.ranges) }
+    m.app.sheet_state.lists.custom.clear()
+    m.app.sheet_state.lists.order_bytes = 0
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for sheet in m.app.book.editor.book.sheets { for table in sheet.tables { let _ = known.insert(std.text.lower(table.name)) } }
+    for own in mut m.app.sheet_state.lists.tables {
+        own.is_gone = false
+        if known.contains(std.text.lower(own.name)) { continue }
+        // The changes with the new name may not have been kept.
+        let at = own.former.len()
+        while at > 0 {
+            at -= 1
+            if !known.contains(std.text.lower(own.former[at])) { continue }
+            own.name = own.former[at].clone()
+            own.former.truncate(at)
+            break
+        }
+    }
+}
+
+fn is_a_list(t: vba.Thing) -> bool { t.kind >= SHEET_THINGS && t.kind <= LAST_OF_LISTS }
+
+fn list_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    match t.kind {
+        TABLES => tables_get(mut m, ask, t.id, name, mut args)?
+        TABLE => table_get(mut m, ask, t.a, name, mut args)?
+        TABLE_COLUMNS => table_columns_get(mut m, ask, t.a, name, mut args)?
+        TABLE_COLUMN => table_column_get(mut m, ask, t, name)?
+        TABLE_ROWS => table_rows_get(mut m, ask, t.a, name, mut args)?
+        TABLE_ROW => table_row_get(mut m, ask, t, name)?
+        TABLE_STYLE => table_style_get(mut m, t, name, mut args)?
+        SORT => sort_get(mut m, ask, t, name, mut args)?
+        SORT_FIELDS => sort_fields_get(mut m, ask, t, name, mut args)?
+        SORT_FIELD => sort_field_get(mut m, ask, t, name, mut args)?
+        SORT_COLOR => sort_color_get(mut m, ask, t, name)?
+        FILTER => filter_get(mut m, ask, t, name)?
+        FILTER_COLUMNS => filter_columns_get(mut m, ask, t, name, mut args)?
+        FILTER_COLUMN => filter_column_get(mut m, ask, t, name)?
+        _ => { fail no_member() }
+    }
+}
+
+fn list_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    match t.kind {
+        TABLE => table_put(mut m, ask, t.a, name, value)?
+        TABLE_COLUMN => table_column_put(mut m, ask, t, name, value)?
+        SORT => sort_put(mut m, ask, t, name, value)?
+        SORT_FIELD => sort_field_put(mut m, ask, t, name, value)?
+        SORT_COLOR => sort_color_put(mut m, ask, t, name, value)?
+        _ => { fail no_member() }
+    }
+}
+
+fn list_type(kind: u32) -> str {
+    match kind {
+        TABLES => "ListObjects"
+        TABLE => "ListObject"
+        TABLE_COLUMNS => "ListColumns"
+        TABLE_COLUMN => "ListColumn"
+        TABLE_ROWS => "ListRows"
+        TABLE_ROW => "ListRow"
+        TABLE_STYLE => "TableStyle"
+        SORT => "Sort"
+        SORT_FIELDS => "SortFields"
+        SORT_FIELD => "SortField"
+        SORT_COLOR => "SortOnValue"
+        FILTER => "AutoFilter"
+        FILTER_COLUMNS => "Filters"
+        FILTER_COLUMN => "Filter"
+        _ => "Object"
+    }
+}
+
+fn is_same_list(a: vba.Thing, b: vba.Thing) -> bool { a.kind == TABLE && b.kind == TABLE && a.a == b.a }
+
+/// Members of a range that are about lists.
+fn list_range_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "listobject" => .Some(table_of_range(mut m, ask, range)?)
+        "sort" => .Some(range_sort(mut m, ask, range, mut args)?)
+        "autofilter" => .Some(range_filter(mut m, ask, range, mut args)?)
+        "advancedfilter" => .Some(advanced_filter(mut m, ask, range, mut args)?)
+        "removeduplicates" => .Some(remove_duplicates(mut m, ask, range, mut args)?)
+        "subtotal" => .Some(add_subtotals(mut m, ask, range, mut args)?)
+        "removesubtotal" => .Some(remove_subtotals(mut m, ask, range)?)
+        "consolidate" => .Some(consolidate(mut m, ask, range, mut args)?)
+        "goalseek" => .Some(goal_seek(mut m, ask, range, mut args)?)
+        "dataseries" => .Some(data_series(mut m, ask, range, mut args)?)
+        "texttocolumns" => .Some(text_to_columns(mut m, ask, range, mut args)?)
+        _ => .None
+    }
+}
+
+/// Members of a sheet that are about lists.
+fn list_sheet_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, sheet: u32, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    match name {
+        "listobjects" => {
+            if !args.is_empty() { return .Some(tables_get(mut m, ask, sheet, "item", mut args)?) }
+            .Some(new_object(mut m, vba.Thing { kind: TABLES, id: sheet }))
+        }
+        "sort" => .Some(new_object(mut m, vba.Thing { kind: SORT, id: sheet }))
+        "autofilter" => {
+            if m.app.book.editor.book.sheets[m.app.book.index(sheet)?].auto_filter.is_none() { return .Some(.Nothing) }
+            .Some(new_object(mut m, vba.Thing { kind: FILTER, id: sheet }))
+        }
+        "showalldata" => {
+            clear_filter(mut m, ask, sheet)?
+            .Some(.Empty)
+        }
+        _ => .None
+    }
+}
+
+/// Fails when a list cannot be written, before a part of it is: a macro can ignore the error and go on.
+fn Book.guard_list(b: Book, id: u32, area: sheet_model.Area) fails { vba.Fault } {
+    let index = b.index(id)?
+    b.guard_cells(index, area)?
+    if b.arrays.any({ own => own.sheet.to_u64() == index && own.area.touches(area) }) {
+        fail vba.Fault.application("A part of an array formula cannot be changed.")
+    }
+}

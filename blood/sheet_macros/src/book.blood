@@ -69,6 +69,9 @@ pub struct Book {
     styles: std.BTreeMap<(u32, u32, u8), u32>
     look_ids: std.BTreeMap<str, u32>
     ranges: Ranges = Ranges {}
+    grown: Option<GrownTable> = .None
+    /// Tables with names in their header that were written and that the file has not seen.
+    open_headers: Vec<str> = []
     new_cells: u64 = 0
     text_bytes: u64 = 0
     /// The protected sheets that this macro, or one before it, may change all the same.
@@ -107,6 +110,7 @@ const NOT_TYPED: u32 = 0xffff_ffff
 struct WaitingLook { id: u32, area: sheet_model.Area, look: std.json.Value }
 
 /// What a macro puts in a cell.
+@derive(Eq)
 enum Written {
     Empty
     /// A number, and the format it gets when the cell has none.
@@ -345,6 +349,9 @@ fn Book.write(mut b: Book, ask: vba.Request -> vba.Reply, id: u32, row: u32, col
     }
     let own = sheet_model.Area.cell(row, col)
     b.guard_cells(index, own)?
+    if !b.editor.book.sheets[index].tables.is_empty() {
+        if b.header_input(index, row, col, input) is .Some(text) { return b.write(ask, id, row, col, .Text(text))? }
+    }
     if b.editor.book.sheets[index].rows.cell(row, col).is_none() {
         b.new_cells += 1
         if b.new_cells > MAX_NEW_CELLS { fail limit_of_cells() }

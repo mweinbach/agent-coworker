@@ -1,0 +1,241 @@
+/// Range.GoalSeek and Range.DataSeries.
+namespace sheet_macros
+
+/// Values that a search tries, and how close to the goal is close enough, as in Excel.
+const MAX_TRIES: u64 = 100
+const CLOSE: f64 = 0.001
+/// How close it has to be to stop before the last try.
+const CLOSEST: f64 = 0.000001
+
+/// Changes one cell until the formula in the range gives the goal.
+fn goal_seek(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["goal", "changingcell"])?
+    let goal = number_of(mut m, ask, given[0])?
+    let changing = range_argument(m, given[1])?
+    let id = m.app.book.ranges.sheet(range)?
+    let other = m.app.book.ranges.sheet(changing)?
+    let from = m.app.book.ranges.first(range)?
+    let to = m.app.book.ranges.first(changing)?
+    if !from.is_cell() || !to.is_cell() { fail vba.Fault.application("GoalSeek needs one cell with a formula and one to change.") }
+    if !has_formula_at(m.app.book, id, from)? { fail vba.Fault.application("The cell with the goal has no formula.") }
+    if has_formula_at(m.app.book, other, to)? { fail vba.Fault.application("The cell to change has a formula. It needs a value.") }
+    let index = m.app.book.index(other)?
+    let old = m.app.book.editor.book.sheets[index].value(to.top, to.left)
+    let start = if old is .Empty { 0.0 } else { vba.to_double(m.heap, cell_value(mut m, other, to.top, to.left, false)?)? }
+    let s = Seeker.new(start)
+    while s.next() is .Some(x) {
+        vba.check(mut m, ask)?
+        m.app.book.write(ask, other, to.top, to.left, .Number(x, .None))?
+        s.hear(distance_to(mut m.app.book, id, from, goal)?)
+    }
+    if s.found() is .Some(best) {
+        m.app.book.write(ask, other, to.top, to.left, .Number(best, .None))?
+        return .Bool(true)
+    }
+    m.app.book.write(ask, other, to.top, to.left, plain_written(old))?
+    .Bool(false)
+}
+
+fn has_formula_at(b: Book, id: u32, area: sheet_model.Area) -> bool fails { vba.Fault } {
+    b.editor.book.sheets[b.index(id)?].formula(area.top, area.left).is_some()
+}
+
+/// How far the number in a cell is above the goal. There is none when the cell shows no number.
+fn distance_to(mut b: Book, id: u32, area: sheet_model.Area, goal: f64) -> Option<f64> fails { vba.Fault } {
+    let .Some(cell) = b.cell(id, area.top, area.left)? else { return .None }
+    let .Some(value) = cell.number() else { return .None }
+    if std.f64.is_finite(value - goal) { .Some(value - goal) } else { .None }
+}
+
+/// A value that was tried, and what came out.
+@derive(Copy)
+struct Tried { x: f64, distance: f64 }
+
+@derive(Copy, Eq)
+enum SeekState { First, Going, Neat, Done }
+
+/// Looks for the value where a function is zero: first along its slope, and then by halving between two values where it has
+/// different signs. [[Seeker.next]] gives a value to try, and [[Seeker.hear]] gets what came out for it.
+struct Seeker {
+    state: SeekState = .First
+    tries: u64 = 0
+    /// What is tried next.
+    x: f64
+    last: Tried
+    best: Tried
+    /// The last two values with different signs, of which only the first needs its result.
+    side: Option<Tried> = .None
+    other: f64 = 0.0
+}
+
+fn Seeker.new(start: f64) -> Seeker {
+    let first = Tried { x: start, distance: std.f64.INFINITY }
+    Seeker { x: start, last: first, best: first }
+}
+
+fn Seeker.next(s: Seeker) -> Option<f64> { if s.state == .Done { .None } else { .Some(s.x) } }
+
+fn Seeker.found(s: Seeker) -> Option<f64> { if s.best.distance.abs() < CLOSE { .Some(s.best.x) } else { .None } }
+
+fn Seeker.hear(mut s: Seeker, distance: Option<f64>) {
+    match s.state {
+        .First => {
+            let .Some(own) = distance else {
+                s.state = .Done
+                return
+            }
+            s.last = Tried { x: s.x, distance: own }
+            s.best = s.last
+            if own.abs() < CLOSEST {
+                s.state = .Done
+                return
+            }
+            s.x = if s.x == 0.0 { 0.01 } else { s.x * 1.01 }
+            s.state = .Going
+        }
+        .Going => {
+            s.tries += 1
+            if distance is .Some(own) { s.go_on(Tried { x: s.x, distance: own }) } else {
+                // The function has no value there, so it goes back halfway.
+                s.x = middle(s.last.x, s.x)
+            }
+            if s.tries < MAX_TRIES && s.best.distance.abs() >= CLOSEST { return }
+            s.state = .Done
+            if s.best.distance.abs() >= CLOSE { return }
+            // The last digits are noise, as in 200.000000000001.
+            s.x = std.num.parse_f64(std.text.fmt_f64_sci(s.best.x, 10)) catch { std.Malformed { .. } => s.best.x }
+            s.state = .Neat
+        }
+        .Neat => {
+            if distance is .Some(own) && own.abs() < CLOSEST { s.best = Tried { x: s.x, distance: own } }
+            s.state = .Done
+        }
+        .Done => {}
+    }
+}
+
+fn middle(a: f64, b: f64) -> f64 { a / 2.0 + b / 2.0 }
+
+/// Finds the value after one that gave a result.
+fn Seeker.go_on(mut s: Seeker, new: Tried) {
+    let before = s.last
+    if new.distance.abs() < s.best.distance.abs() { s.best = new }
+    if s.side is .Some(side) {
+        if (side.distance < 0.0) == (new.distance < 0.0) { s.side = .Some(new) } else { s.other = new.x }
+    } else if (before.distance < 0.0) != (new.distance < 0.0) {
+        s.side = .Some(before)
+        s.other = new.x
+    }
+    let next = new.x - new.distance * (new.x - before.x) / (new.distance - before.distance)
+    s.last = new
+    let .Some(side) = s.side else {
+        s.x = if std.f64.is_finite(next) { next } else { new.x * 2.0 + 1.0 }
+        return
+    }
+    let low = std.f64.min(side.x, s.other)
+    let high = std.f64.max(side.x, s.other)
+    s.x = if next > low && next < high { next } else { middle(low, high) }
+}
+
+// Series
+
+/// Cells that a series without a selected end may fill.
+const MAX_SERIES: u32 = 100_000
+/// More steps than there are days and months, so that they can be counted in whole numbers.
+const MAX_DATE_STEPS: f64 = 4_000_000.0
+
+/// How a series goes on: along columns or rows, the kind (2 grows, 3 is for dates, 4 is AutoFill), the unit of dates, the step, and the end.
+@derive(Copy)
+struct Progression { is_down: bool, kind: i32, unit: i32, step: f64, stop: Option<f64> = .None }
+
+/// Fills rows or columns from their first cell on.
+fn data_series(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["rowcol", "type", "date", "step", "stop", "trend"])?
+    let area = m.app.book.ranges.first(range)?
+    let direction = long_of(mut m, ask, given[0], 0)?
+    if truth_of(mut m, ask, given[5], false)? {
+        fail vba.Fault.application("Series with a trend cannot be made here. Use Range.AutoFill with xlLinearTrend.")
+    }
+    let p = Progression {
+        is_down: if direction == 0 { area.rows() >= area.cols() } else { direction == 2 }
+        kind: long_of(mut m, ask, given[1], -4132)?
+        unit: long_of(mut m, ask, given[2], 1)?
+        step: if given[3].is_missing() { 1.0 } else { number_of(mut m, ask, given[3])? }
+    }
+    if !given[4].is_missing() { p.stop = .Some(series_end(mut m, ask, given[4])?) }
+    // From one cell, the series goes on until it reaches its end.
+    if p.stop.is_some() && p.is_down && area.rows() == 1 { area.bottom = std.num.min(area.top + MAX_SERIES, sheet_model.MAX_ROWS - 1) }
+    if p.stop.is_some() && !p.is_down && area.cols() == 1 { area.right = sheet_model.MAX_COLS - 1 }
+    if area.cells() > MAX_WRITE { fail vba.Fault.application("Select only the cells that should be filled.") }
+    vba.charge_steps(mut m, ask, area.cells())?
+    let id = m.app.book.ranges.sheet(range)?
+    let first = if p.is_down { area.left } else { area.top }
+    let last = if p.is_down { area.right } else { area.bottom }
+    for line in first..=last {
+        let cells = if p.is_down { sheet_model.Area.new(area.top, line, area.bottom, line) } else { sheet_model.Area.new(line, area.left, line, area.right) }
+        if p.kind != 4 {
+            fill_progression(mut m, ask, id, cells, p)?
+            continue
+        }
+        m.app.book.guard_list(id, cells)?
+        let start = m.app.book.ranges.add_one(id, sheet_model.Area.cell(cells.top, cells.left), .Cells)?
+        let all = cells_value(mut m, id, cells)?
+        auto_fill(mut m, ask, start, mut vba.Args.new([all]))?
+    }
+    .Bool(true)
+}
+
+/// Fills one row or column after its first cell, which has to be a number.
+fn fill_progression(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, cells: sheet_model.Area, p: Progression) fails { vba.Fault } {
+    let .Some(cell) = m.app.book.cell(id, cells.top, cells.left)? else { return }
+    let .Some(start) = cell.number() else { return }
+    let index = m.app.book.index(id)?
+    let format = m.app.book.editor.book.style(m.app.book.editor.book.sheets[index].style_at(cells.top, cells.left)).number_format.clone()
+    let date1904 = m.app.book.editor.book.date1904
+    let value = start
+    let values: Vec<f64> = []
+    for count in 1..cells.cells() {
+        value = match p.kind {
+            2 => value * p.step
+            3 => dated(start, p.unit, p.step * count.to_f64(), date1904) ?? break
+            _ => start + p.step * count.to_f64()
+        }
+        if !std.f64.is_finite(value) { break }
+        if p.stop is .Some(end) { if (if p.step < 0.0 { value < end } else { value > end }) { break } }
+        values.push(value)
+    }
+    if values.is_empty() { return }
+    let count = values.len().to_u32()
+    m.app.book.guard_list(id, sheet_model.Area.new(cells.top, cells.left, if p.is_down { cells.top + count } else { cells.top }, if p.is_down { cells.left } else { cells.left + count }))?
+    for i in 0..values.len() {
+        let at = i.to_u32() + 1
+        let own: Option<str> = if format == "General" { .None } else { .Some(format.clone()) }
+        m.app.book.write(ask, id, if p.is_down { cells.top + at } else { cells.top }, if p.is_down { cells.left } else { cells.left + at }, .Number(values[i], own))?
+    }
+}
+
+fn series_end(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, stop: vba.Value) -> f64 fails { vba.Fault } {
+    let value = vba.plain(mut m, ask, stop)?
+    if value is .Date(v) && m.app.book.editor.book.date1904 { return v - DAYS_1904 }
+    if value is .Text(id) && (try std.num.parse_f64(m.heap.str_of(id).trim())) is .Err(_) { return vba.to_date(m.heap, value, m.heap.this_year)? }
+    vba.to_double(m.heap, value)?
+}
+
+/// The day so many units after another (1 are days, 2 working days, 3 months, 4 years), or none past the last one there is.
+fn dated(start: f64, unit: i32, count: f64, date1904: bool) -> Option<f64> {
+    if unit != 2 && unit != 3 && unit != 4 { return .Some(start + count) }
+    let .Some(from) = sheet_model.date_parts(start, date1904, 0) else { return .None }
+    if !(count.abs() < MAX_DATE_STEPS) { return .None }
+    let whole = std.f64.trunc(count).to_i64()
+    if unit == 2 {
+        let shift = if date1904 { DAYS_1904 } else { 0.0 }
+        let day = weekday_after(start + shift, whole) - shift
+        return if sheet_model.date_parts(day, date1904, 0).is_some() { .Some(day) } else { .None }
+    }
+    let month = from.year * 12 + from.month.to_i64() - 1 + (if unit == 4 { whole * 12 } else { whole })
+    let year = std.i64.div_floor(month, 12)
+    if year < 1900 || year > 9999 { return .None }
+    let own = (mod_floor(month, 12) + 1).to_u32()
+    let day = std.num.min(std.num.max(from.day, 1), sheet_model.days_in_month(year, own))
+    .Some(sheet_model.serial_from_date(year, own, day, date1904) + std.f64.fract(start))
+}

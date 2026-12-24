@@ -78,6 +78,21 @@ fn quiet_answer(r: vba.Request) -> vba.Reply {
 
 fn task(bytes: Vec<u8>, name: str) -> Task { Task { bytes: bytes.clone(), file_name: "Test.xlsm", sheet: "Data", what: .Run(name.clone()) } }
 
+test "a table that a module holds is gone when another file is opened" {
+    let code = "Dim t As ListObject\nSub First()\nSet t = ActiveSheet.ListObjects.Add(xlSrcRange, Range(\"A1:B3\"), , xlYes)\nt.Name = \"Mine\"\nEnd Sub\nSub Again()\nRange(\"D1\").Value = t.Name & t.ListRows.Count\nEnd Sub"
+    let bytes = with_ops(book_with(code)?, std.json.Value.parse(r#"[{"op":"set","range":"Data!A1","values":[["a","b"],[1,2],[3,4]]}]"#)?)?
+    let s = new_session(false, RUN_LIMITS, 7)
+    let first = s.perform({ r => quiet_answer(r) }, task(bytes, "First")).result?
+    let after = with_ops(bytes.clone(), json_list(first.ops))?
+    // The same workbook goes on, so the table is still there.
+    let again = s.perform({ r => quiet_answer(r) }, task(after, "Again")).result?
+    assert saved_value(with_ops(after.clone(), json_list(again.ops))?, "Data!D1")? == "Mine2"
+    // A file without the table.
+    let done = s.perform({ r => quiet_answer(r) }, task(bytes, "Again")).result
+    let .Err(fault) = done else { assert false; return }
+    assert fault.text == "The table \"Mine\" is gone."
+}
+
 fn saved_value(move bytes: Vec<u8>, at: str) -> str fails { sheet_edit.Error } { cells_in(move bytes)?.get_cloned(at) ?? "" }
 
 test "a session goes on after a macro that failed" {

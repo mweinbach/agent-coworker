@@ -1,0 +1,479 @@
+/// Sorting, and the lists that say in which order words come.
+namespace sheet_macros
+
+const DESCENDING: i32 = 2
+const LEFT_TO_RIGHT: i32 = 2
+const MAX_SORT_KEYS: u64 = 64
+/// The items of a list, and the lists that macros add.
+const MAX_ITEMS: u64 = 254
+const MAX_ITEM_CHARS: u64 = 255
+const MAX_ORDER_BYTES: u64 = 64_000_000
+
+/// The lists that Excel always knows, by their number.
+const USUAL_LISTS: [str; 4] = [
+    "Sun,Mon,Tue,Wed,Thu,Fri,Sat"
+    "Sunday,Monday,Tuesday,Wednesday,Thursday,Friday,Saturday"
+    "Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec"
+    "January,February,March,April,May,June,July,August,September,October,November,December"
+]
+
+/// What a sort looks at: values, or the color of cells or their text.
+@derive(Copy, Eq, Show)
+enum SortOn { Values, Fill, FontColor }
+
+struct SortKey {
+    /// A cell in the column, or in the row, to sort by.
+    range: Range
+    is_descending: bool = false
+    on: SortOn = .Values
+    /// The number of a color. Without one it looks for cells that have none.
+    color: Option<i32> = .None
+    order: Vec<str> = []
+    as_numbers: bool = false
+}
+
+/// How a sheet, or one of its tables, is sorted by its Sort object. All cells in it are held.
+struct Sorting {
+    sheet: u32 = NO_SHEET
+    /// One more than the place of the table in [[Lists.tables]], or 0 for the sheet.
+    table: u64 = 0
+    keys: Vec<SortKey> = []
+    range: Option<Range> = .None
+    /// 1 when the first row stays, 2 when not, and 0 to look at the cells.
+    header: i32 = 0
+    match_case: bool = false
+    is_across: bool = false
+}
+
+fn Sorting.let_go(s: Sorting, mut ranges: Ranges) {
+    if s.range is .Some(range) { ranges.let_go(range) }
+    for key in s.keys { ranges.let_go(key.range) }
+}
+
+/// The place in [[Lists.sorting]] of what a thing means.
+fn sorting_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> u64 fails { vba.Fault } {
+    let count = m.app.sheet_state.lists.sorting.len()
+    vba.charge_steps(mut m, ask, count / TABLES_OF_STEP)?
+    for i in 0..count {
+        let own: view Sorting = m.app.sheet_state.lists.sorting[i]
+        if own.sheet == t.id && own.table == t.a { return i }
+    }
+    m.app.sheet_state.lists.sorting.push(Sorting { sheet: t.id, table: t.a })
+    count
+}
+
+/// Range.Sort
+fn range_sort(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind([
+        "key1", "order1", "key2", "type", "order2", "key3", "order3", "header", "ordercustom", "matchcase", "orientation", "sortmethod", "dataoption1"
+        "dataoption2", "dataoption3"
+    ])?
+    let id = m.app.book.ranges.sheet(range)?
+    let area = m.app.book.ranges.first(range)?
+    if area.cells() == 1 { area = region_of(mut m, ask, m.app.book.index(id)?, area)? }
+    let s = Sorting { sheet: id }
+    s.header = long_of(mut m, ask, given[7], 2)?
+    s.match_case = truth_of(mut m, ask, given[9], false)?
+    s.is_across = long_of(mut m, ask, given[10], 1)? == LEFT_TO_RIGHT
+    // Where the key, its order, and how it reads text are in the arguments.
+    for (key, order, option) in [(0u64, 1u64, 12u64), (2, 4, 13), (5, 6, 14)] {
+        if given[key].is_missing() { continue }
+        let place = if given[key] is .Object(_) { range_argument(m, given[key])? } else {
+            let text = text_of(mut m, ask, given[key])?
+            key_named(mut m, ask, id, area, text)?
+        }
+        let is_descending = long_of(mut m, ask, given[order], 1)? == DESCENDING
+        s.keys.push(SortKey { range: place, is_descending, as_numbers: long_of(mut m, ask, given[option], 0)? == 1 })
+    }
+    // The normal order is 1, so the lists start at 2. They are for the first key.
+    let list = long_of(mut m, ask, given[8], 1)?
+    if list > 1 && !s.keys.is_empty() { s.keys[0].order = custom_list(m, list - 1)? }
+    sort_area(mut m, ask, id, area, s)?
+    .Bool(true)
+}
+
+/// A key given as text: an address, a name, or what the first row has for a column.
+fn key_named(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, area: sheet_model.Area, text: str) -> Range fails { vba.Fault } {
+    let found = try sheet_range(mut m, ask, id, text)
+    if found is .Ok(range) {
+        // The same name can stand for cells elsewhere.
+        if m.app.book.ranges.sheet(range)? == id && m.app.book.ranges.first(range)?.touches(area) { return range }
+    }
+    if found is .Err(fault) && !fault.can_be_handled() { fail fault.clone() }
+    vba.charge_steps(mut m, ask, area.cols().to_u64() / 4)?
+    let index = m.app.book.index(id)?
+    for col in area.left..=area.right {
+        if m.app.book.editor.book.sheets[index].rows.cell(area.top, col).is_none() { continue }
+        if !sheet_formulas.same_name(shown_text(mut m.app.book, id, area.top, col)?, text) { continue }
+        return m.app.book.ranges.add_one(id, sheet_model.Area.cell(area.top, col), .Cells)?
+    }
+    match move found {
+        .Ok(range) => range
+        .Err(fault) => { fail fault }
+    }
+}
+
+/// Whether the first row names the columns: it holds only text, and the next row does not.
+fn looks_like_header(mut m: vba.Machine<Excel>, index: u64, area: sheet_model.Area) -> bool {
+    if area.rows() < 2 { return false }
+    m.app.book.calculate()
+    let rows: view sheet_model.Rows = m.app.book.editor.book.sheets[index].rows
+    has_only_text(rows, row_of(area, area.top)) && !has_only_text(rows, row_of(area, area.top + 1))
+}
+
+fn has_only_text(rows: sheet_model.Rows, line: sheet_model.Area) -> bool {
+    let count: u64 = 0
+    if rows.get(line.top) is .Some(row) {
+        for cell in row.cells_in(line.left, line.right) { if cell.kind == .Text { count += 1 } }
+    }
+    count == line.cols().to_u64()
+}
+
+fn sort_area(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, given: sheet_model.Area, s: Sorting) fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    let area = given
+    if given.is_all_rows() || given.is_all_cols() {
+        if m.app.book.editor.book.sheets[index].stored_area() is .Some(used) {
+            let .Some(own) = given.intersect(used) else { return }
+            area = own
+        }
+    }
+    let has_header = s.header == 1 || s.header == 0 && !s.is_across && looks_like_header(mut m, index, area)
+    let by: Vec<std.json.Value> = []
+    for key in s.keys { by.push(sort_item(m, key, id, area, s.is_across)?) }
+    if by.is_empty() {
+        let first = std.json.object()
+        push_line(mut first, if s.is_across { area.top } else { area.left }, s.is_across)
+        by.push(first.finish())
+    }
+    let lines = if s.is_across { area.cols() } else { area.rows() }
+    if lines <= (if has_header { 2 } else { 1 }) { return }
+    vba.charge_steps(mut m, ask, area.cells())?
+    let op = new_op("sort")
+    op.text("range", m.app.book.name(id, area)?)
+    op.put("by", json_list(move by))
+    op.truth("header", has_header)
+    if s.match_case { op.truth("match_case", true) }
+    if s.is_across { op.truth("across", true) }
+    m.app.book.apply(ask, move op.done())?
+}
+
+fn push_line(mut item: std.json.ObjectBuilder, line: u32, is_across: bool) {
+    if is_across { item.push("row", std.json.Value.from_u64(line.to_u64() + 1)) } else { item.push("column", json_text(sheet_model.col_name(line))) }
+}
+
+/// A key as the operation writes it.
+fn sort_item(m: vba.Machine<Excel>, key: SortKey, id: u32, area: sheet_model.Area, is_across: bool) -> std.json.Value fails { vba.Fault } {
+    let own = m.app.book.ranges.first(key.range)?
+    let line = if is_across { own.top } else { own.left }
+    let is_inside = if is_across { line >= area.top && line <= area.bottom } else { line >= area.left && line <= area.right }
+    if !is_inside || m.app.book.ranges.sheet(key.range)? != id { fail vba.Fault.application("The key of the sort is outside of the sorted cells.") }
+    let item = std.json.object()
+    push_line(mut item, line, is_across)
+    if key.is_descending { item.push("descending", .Bool { value: true }) }
+    if key.as_numbers { item.push("text_as_numbers", .Bool { value: true }) }
+    if !key.order.is_empty() {
+        let order: Vec<std.json.Value> = []
+        for word in key.order { order.push(json_text(word)) }
+        item.push("order", json_list(move order))
+    }
+    if key.on != .Values {
+        let color = if key.color is .Some(number) { color_text(m.heap, .Long(number))? } else { "none" }
+        item.push(if key.on == .Fill { "fill" } else { "font_color" }, json_text(color))
+    }
+    item.finish()
+}
+
+/// Members of Sort.
+fn sort_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let at = sorting_at(mut m, ask, t)?
+    if t.a > 0 {
+        // A table is always sorted as a whole, below its header.
+        let table = table_at(mut m, ask, t.a - 1)?
+        let range = m.app.book.ranges.add_one(table.id, table_filter(m.app.book, table.id, table.at)?.area, .Cells)?
+        set_sorted(mut m, at, range)
+        m.app.sheet_state.lists.sorting[at].header = 1
+    }
+    match name {
+        "sortfields" => new_object(mut m, vba.Thing { kind: SORT_FIELDS, id: t.id, a: t.a })
+        "setrange" => {
+            let given = args.bind(["rng"])?
+            let range = range_argument(m, given[0])?
+            let _ = m.app.book.ranges.first(range)?
+            set_sorted(mut m, at, range)
+            .Empty
+        }
+        "rng" => {
+            let range = m.app.sheet_state.lists.sorting[at].range ?? fail vba.Fault.new(91)
+            range_value(mut m, range)
+        }
+        "header" => .Long(m.app.sheet_state.lists.sorting[at].header)
+        "matchcase" => .Bool(m.app.sheet_state.lists.sorting[at].match_case)
+        "orientation" => .Long(if m.app.sheet_state.lists.sorting[at].is_across { LEFT_TO_RIGHT } else { 1 })
+        "sortmethod" => .Long(1)
+        "apply" => {
+            let own = m.app.sheet_state.lists.sorting[at].clone()
+            let range = own.range ?? fail vba.Fault.application("Set the cells to sort first (Sort.SetRange).")
+            sort_area(mut m, ask, m.app.book.ranges.sheet(range)?, m.app.book.ranges.first(range)?, own)?
+            .Empty
+        }
+        _ => { fail no_member() }
+    }
+}
+
+/// Holds the cells that a Sort object is for.
+fn set_sorted(mut m: vba.Machine<Excel>, at: u64, range: Range) {
+    m.app.book.ranges.hold(range)
+    let old = std.mem.replace(mut m.app.sheet_state.lists.sorting[at].range, .Some(range))
+    if old is .Some(own) { m.app.book.ranges.let_go(own) }
+}
+
+fn sort_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    if !is_in(name, ["header", "matchcase", "orientation", "sortmethod"]) { fail no_member() }
+    let number = long_of(mut m, ask, value, 0)?
+    let at = sorting_at(mut m, ask, t)?
+    match name {
+        "header" => m.app.sheet_state.lists.sorting[at].header = number
+        "matchcase" => m.app.sheet_state.lists.sorting[at].match_case = number != 0
+        "orientation" => m.app.sheet_state.lists.sorting[at].is_across = number == LEFT_TO_RIGHT
+        // Only for Chinese, by sound or by strokes.
+        _ => {}
+    }
+}
+
+fn new_sort_field(t: vba.Thing, at: u64) -> vba.Thing { vba.Thing { kind: SORT_FIELD, id: t.id, a: t.a, b: at } }
+
+fn sort_fields_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let at = sorting_at(mut m, ask, t)?
+    let count = m.app.sheet_state.lists.sorting[at].keys.len()
+    match name {
+        "count" => vba.Value.count(count)
+        "clear" => {
+            for key in std.mem.take(mut m.app.sheet_state.lists.sorting[at].keys) { m.app.book.ranges.let_go(key.range) }
+            .Empty
+        }
+        "" | "item" => {
+            let given = args.bind(["index"])?
+            let place = place_of(long_of(mut m, ask, given[0], 0)?, count)?
+            new_object(mut m, new_sort_field(t, place))
+        }
+        "add" | "add2" => {
+            let given = args.bind(["key", "sorton", "order", "customorder", "dataoption", "subfield"])?
+            if count >= MAX_SORT_KEYS { fail vba.Fault.application("A sort can have at most 64 keys.") }
+            let key = SortKey { range: range_argument(m, given[0])?, is_descending: long_of(mut m, ask, given[2], 1)? == DESCENDING }
+            let _ = m.app.book.ranges.first(key.range)?
+            key.on = sort_on(long_of(mut m, ask, given[1], 0)?)?
+            key.order = own_order(mut m, ask, given[3])?
+            key.as_numbers = long_of(mut m, ask, given[4], 0)? == 1
+            m.app.book.ranges.hold(key.range)
+            m.app.sheet_state.lists.sorting[at].keys.push(key)
+            new_object(mut m, new_sort_field(t, count))
+        }
+        _ => { fail no_member() }
+    }
+}
+
+fn no_icons() -> vba.Fault { vba.Fault.application("Cells cannot be sorted by icons here.") }
+
+fn sort_on(number: i32) -> SortOn fails { vba.Fault } { match number { 0 => .Values, 1 => .Fill, 2 => .FontColor, _ => { fail no_icons() } } }
+
+/// The key that a thing means. Gives the place of its Sort object.
+fn key_at(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing) -> u64 fails { vba.Fault } {
+    let at = sorting_at(mut m, ask, t)?
+    if t.b >= m.app.sheet_state.lists.sorting[at].keys.len() { fail vba.Fault.with(424, "The sort key was deleted.") }
+    at
+}
+
+fn sort_field_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let at = key_at(mut m, ask, t)?
+    let key: view SortKey = m.app.sheet_state.lists.sorting[at].keys[t.b]
+    match name {
+        "key" => {
+            let range = key.range
+            range_value(mut m, range)
+        }
+        "order" => .Long(if key.is_descending { DESCENDING } else { 1 })
+        "sorton" => .Long(match key.on { .Values => 0, .Fill => 1, .FontColor => 2 })
+        "customorder" => new_text(mut m, std.text.join(key.order, ","))
+        "dataoption" => .Long(if key.as_numbers { 1 } else { 0 })
+        "priority" => .Long(t.b.to_i32() + 1)
+        "sortonvalue" => new_object(mut m, vba.Thing { kind: SORT_COLOR, id: t.id, a: t.a, b: t.b })
+        "delete" => {
+            if m.app.sheet_state.lists.sorting[at].keys.try_remove(t.b) is .Some(old) { m.app.book.ranges.let_go(old.range) }
+            .Empty
+        }
+        "modifykey" => {
+            let given = args.bind(["key"])?
+            let range = range_argument(m, given[0])?
+            let _ = m.app.book.ranges.first(range)?
+            m.app.book.ranges.hold(range)
+            let old = std.mem.replace(mut m.app.sheet_state.lists.sorting[at].keys[t.b].range, range)
+            m.app.book.ranges.let_go(old)
+            .Empty
+        }
+        "seticon" => { fail no_icons() }
+        _ => { fail no_member() }
+    }
+}
+
+fn sort_field_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    if !is_in(name, ["order", "sorton", "customorder", "dataoption", "priority"]) { fail no_member() }
+    let at = key_at(mut m, ask, t)?
+    if name == "customorder" {
+        let order = own_order(mut m, ask, value)?
+        m.app.sheet_state.lists.sorting[at].keys[t.b].order = order
+        return
+    }
+    let number = long_of(mut m, ask, value, 0)?
+    match name {
+        "order" => m.app.sheet_state.lists.sorting[at].keys[t.b].is_descending = number == DESCENDING
+        "sorton" => m.app.sheet_state.lists.sorting[at].keys[t.b].on = sort_on(number)?
+        "dataoption" => m.app.sheet_state.lists.sorting[at].keys[t.b].as_numbers = number == 1
+        _ => {
+            let place = place_of(number, m.app.sheet_state.lists.sorting[at].keys.len())?
+            if m.app.sheet_state.lists.sorting[at].keys.try_remove(t.b) is .Some(own) {
+                put_between(mut m.app.sheet_state.lists.sorting[at].keys, place, own)
+            }
+        }
+    }
+}
+
+/// SortField.SortOnValue, which has the color to look for.
+fn sort_color_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let at = key_at(mut m, ask, t)?
+    if name != "color" && !name.is_empty() { fail no_member() }
+    .Long(m.app.sheet_state.lists.sorting[at].keys[t.b].color ?? 0)
+}
+
+fn sort_color_put(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: vba.Thing, name: str, value: vba.Value) fails { vba.Fault } {
+    if name != "color" { fail no_member() }
+    let at = key_at(mut m, ask, t)?
+    let color = long_of(mut m, ask, value, 0)?
+    m.app.sheet_state.lists.sorting[at].keys[t.b].color = .Some(color)
+}
+
+// Orders of words
+
+/// An order such as "Low,Medium,High", or the number of a list.
+fn own_order(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, custom: vba.Value) -> Vec<str> fails { vba.Fault } {
+    let given = vba.plain(mut m, ask, custom)?
+    if given is .Missing | .Empty { return [] }
+    let out: Vec<str> = []
+    if given is .Text(id) {
+        let text = m.heap.str_of(id).to_owned()
+        if text.trim().is_empty() { return [] }
+        if !is_plain_number(text) {
+            out = items_in(text)?
+            count_order(mut m, out)?
+            return out
+        }
+    }
+    out = custom_list(m, vba.to_long(m.heap, given)?)?
+    count_order(mut m, out)?
+    out
+}
+
+fn is_plain_number(text: str) -> bool {
+    let at: u64 = if text.starts_with("-") || text.starts_with("+") { 1 } else { 0 }
+    if at == text.len() || text.len() > 11 { return false }
+    for i in at..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
+/// Counts what lists and orders need.
+fn count_order(mut m: vba.Machine<Excel>, items: [str]) fails { vba.Fault } {
+    let bytes: u64 = 0
+    for item in items { bytes += 24 + item.len() }
+    m.app.sheet_state.lists.order_bytes += bytes
+    if m.app.sheet_state.lists.order_bytes > MAX_ORDER_BYTES { fail vba.Fault.limit("The macro uses too much memory.") }
+}
+
+fn check_items(items: [str]) fails { vba.Fault } {
+    let is_fine = items.len <= MAX_ITEMS
+    for item in items { if is_longer(item, MAX_ITEM_CHARS) { is_fine = false } }
+    if !is_fine { fail vba.Fault.application("An own order has at most 254 items of 255 characters.") }
+}
+
+/// The words between commas.
+fn items_in(text: str) -> Vec<str> fails { vba.Fault } {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start <= text.len() && out.len() <= MAX_ITEMS {
+        let end = text.find_from(",", start) catch { NotFound { .. } => text.len() }
+        let item = text[start..end].trim()
+        if !item.is_empty() { out.push(item) }
+        start = end + 1
+    }
+    check_items(out)?
+    out
+}
+
+/// The items of a list by its number from 1 on.
+fn custom_list(m: vba.Machine<Excel>, number: i32) -> Vec<str> fails { vba.Fault } {
+    if number >= 1 {
+        let at = number.to_u64() - 1
+        if at < USUAL_LISTS.len { return USUAL_LISTS[at].split(",") }
+        if m.app.sheet_state.lists.custom.get_cloned(at - USUAL_LISTS.len) is .Some(own) { return own }
+    }
+    fail vba.Fault.application("There is no list $number to sort by.")
+}
+
+/// The members of Application about own lists.
+fn list_application_get(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> Option<vba.Value> fails { vba.Fault } {
+    let known = USUAL_LISTS.len + m.app.sheet_state.lists.custom.len()
+    match name {
+        "customlistcount" => .Some(vba.Value.count(known))
+        "addcustomlist" => {
+            let given = args.bind(["listarray", "byrow"])?
+            let list = vba.plain(mut m, ask, given[0])?
+            let items: Vec<str> = []
+            if list is .Array(_) {
+                for value in listed(m.heap, list) {
+                    items.push(vba.to_str(m.heap, value)?)
+                    if items.len() > MAX_ITEMS { break }
+                }
+                check_items(items)?
+            } else {
+                items = items_in(vba.to_str(m.heap, list)?)?
+            }
+            if m.app.sheet_state.lists.custom.len() >= MAX_ITEMS { fail vba.Fault.application("There are too many lists.") }
+            count_order(mut m, items)?
+            m.app.sheet_state.lists.custom.push(items)
+            .Some(.Empty)
+        }
+        "deletecustomlist" => {
+            let given = args.bind(["listnum"])?
+            let number = long_of(mut m, ask, given[0], 0)?
+            if number <= USUAL_LISTS.len.to_i32() || number.to_u64() > known { fail vba.Fault.application("This list cannot be deleted.") }
+            let _ = m.app.sheet_state.lists.custom.try_remove(number.to_u64() - 1 - USUAL_LISTS.len)
+            .Some(.Empty)
+        }
+        "getcustomlistcontents" => {
+            let given = args.bind(["listnum"])?
+            let items: Vec<vba.Value> = []
+            for item in custom_list(m, long_of(mut m, ask, given[0], 0)?)? { items.push(new_text(mut m, item)) }
+            .Some(m.heap.new_list(1, move items)?)
+        }
+        "getcustomlistnum" => {
+            let given = args.bind(["listarray"])?
+            let list = vba.plain(mut m, ask, given[0])?
+            let .Array(_) = list else { fail vba.Fault.new(13) }
+            let words: Vec<str> = []
+            for value in listed(m.heap, list) {
+                words.push(std.text.lower(vba.to_str(m.heap, value)?))
+                if words.len() > MAX_ITEMS { return .Some(.Long(0)) }
+            }
+            vba.charge_steps(mut m, ask, known * 8)?
+            for number in 1..known.to_i32() + 1 { if is_same_list_of(custom_list(m, number)?, words) { return .Some(.Long(number)) } }
+            .Some(.Long(0))
+        }
+        _ => .None
+    }
+}
+
+/// Whether a list has these words, which are in lower case.
+fn is_same_list_of(list: [str], words: [str]) -> bool {
+    if list.len != words.len { return false }
+    for i in 0..list.len { if std.text.lower(list[i]) != words[i] { return false } }
+    true
+}

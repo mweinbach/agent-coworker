@@ -189,7 +189,7 @@ fn Editor.shift_sheet(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fa
     let name = e.file.sheets[sheet].name.clone()
     e.expand_users(sheet)?
     let rules = e.shifted_rules(sheet, shift)?
-    if shift.delete { e.touch_losers(sheet, name, shift) }
+    if shift.delete { e.touch_losers(sheet, name, shift)? }
     e.rewrite_formulas(.NewValues) { own, formula =>
         let out = ""
         if sheet_formulas.structure_shift_into(mut out, formula, name, own == .Some(sheet), shift) { .Some(out) } else { .None }
@@ -216,9 +216,10 @@ const MOST_LOSERS: u64 = 16
 
 /// Calculates formulas again that use a name or a table that loses cells: their own text stays the same, and what is left
 /// can end before the place where rows or columns go.
-fn Editor.touch_losers(mut e: Editor, sheet: u64, name: str, shift: sheet_formulas.Shift) {
+fn Editor.touch_losers(mut e: Editor, sheet: u64, name: str, shift: sheet_formulas.Shift) fails { Error } {
     let losers: Vec<str> = []
-    for table in e.book.sheets[sheet].tables {
+    // The file has the names that operations before this one gave.
+    for table in e.tables(sheet)? {
         let first = if shift.columns { table.area.left } else { table.area.top }
         let last = if shift.columns { table.area.right } else { table.area.bottom }
         if last >= shift.at && first.to_u64() < shift.at.to_u64() + shift.count.to_u64() { losers.push(table.name.clone()) }

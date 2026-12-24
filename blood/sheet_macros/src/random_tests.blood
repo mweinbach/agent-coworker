@@ -74,6 +74,17 @@ fn look_text(style: sheet_model.Style) -> str {
     std.text.join(out, " ")
 }
 
+/// A formula where the row of a table has no name before it, which means the same inside of the table.
+fn without_own_table(formula: str) -> str {
+    let parts = formula.split("[@")
+    for i in 0..parts.len() - 1 {
+        let end = parts[i].len()
+        while end > 0 && (std.text.is_ascii_alnum(parts[i].byte(end - 1)) || parts[i].byte(end - 1) == 95) { end -= 1 }
+        parts[i] = parts[i][..end].clone()
+    }
+    std.text.join(parts, "[@")
+}
+
 /// What there is in a workbook, by its places. Where no cell is, the look of the row or the column counts.
 fn state_of(book: sheet_model.Workbook) -> std.BTreeMap<str, str> {
     let out: std.BTreeMap<str, str> = std.BTreeMap.new()
@@ -84,7 +95,7 @@ fn state_of(book: sheet_model.Workbook) -> std.BTreeMap<str, str> {
             for col in 0u32..16 {
                 let text = ""
                 if sheet.rows.cell(row, col) is .Some(cell) {
-                    if sheet.rows.formula(cell) is .Some(f) { text.push("=$f ") }
+                    if sheet.rows.formula(cell) is .Some(f) { text.push("=${without_own_table(f.to_owned())} ") }
                     if !cell.is_empty() { text.push(std.text.show(sheet.rows.value(cell))) }
                 }
                 text.push(looks[sheet.style_at(row, col).to_u64()])
@@ -92,6 +103,10 @@ fn state_of(book: sheet_model.Workbook) -> std.BTreeMap<str, str> {
             }
         }
         for place in sheet.rows.iter() { if sheet.rows.row(place).hidden { out.insert("${sheet.name}!${place.number + 1}", "hidden") } }
+        for table in sheet.tables {
+            let named = "${table.header_rows} ${table.totals_rows} ${std.text.join(table.totals, ",")}"
+            out.insert("${sheet.name}!${table.name}", "${table.area} $named ${table.filter_rules.len()}")
+        }
         for area in sheet.merges { out.insert("${sheet.name}!$area merged", "") }
         for col in 0u32..16 { out.insert("${sheet.name}!${sheet_model.col_name(col)} wide", "${sheet.column_points(col)}") }
     }
@@ -121,13 +136,14 @@ fn first_difference(a: std.BTreeMap<str, str>, b: std.BTreeMap<str, str>, unsure
 
 /// Runs a macro, and tells what differs between what it saw at the end and what its operations make.
 fn difference_of(bytes: Vec<u8>, code: str) -> str fails { sheet_edit.Error, vba.Fault } {
-    let program = code_of(modules_with("Sub Main()\nOn Error Resume Next\n$code\nEnd Sub"))
+    let program = code_of(modules_with("Sub Main()\nDim t As ListObject\nOn Error Resume Next\n$code\nEnd Sub"))
     let heard = Heard {}
     let ask_limits = vba.Limits { steps: 300_000, milliseconds: 60_000 }
     let m = program.start(bytes.clone(), "Test.xlsm", { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, ask_limits, 7)?
     vba.begin(mut m) { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }?
     let work = try { let _ = run_task(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, program.macros, .Run("Main"))? }
     vba.finish(mut m, { (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) }, move work)?
+    m.app.book.settle_headers({ (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) })?
     m.app.book.calculate()
     let seen = state_of(m.app.book.editor.book)
     let ops = m.app.book.finish({ (r: vba.Request) -> vba.Reply => usual_answer(r, mut heard) })?

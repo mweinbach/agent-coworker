@@ -1,0 +1,41 @@
+/// Rust ran the same macros on lists, see `crates/cowork-office/src/blood_interop/sheet_macros_lists.rs`.
+namespace sheet_macros
+
+const LIST_RESULTS: str = "interop/sheet_macros_lists"
+
+/// The workbook with lists that `setup.json` describes.
+fn list_book() -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let setup = office_fixtures.json("$LIST_RESULTS/setup.json")?
+    let names: Vec<str> = []
+    let list = setup.get("sheets")?
+    for i in 0..list.len() { names.push(list.at(i)?.as_str() ?? "") }
+    with_ops(sheet_files.blank_xlsx(names)?, setup.get("ops")?)?
+}
+
+/// Runs all macros of a file about lists, and gives the differences.
+fn list_differences(file: str) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError, std.Malformed, std.json.Bad, sheet_files.Error, sheet_edit.Error } {
+    let book = list_book()?
+    let before = cells_in(book.clone())?
+    let program = code_of(modules_with(office_fixtures.text("$LIST_RESULTS/$file.bas")?))
+    let all = office_fixtures.json("$LIST_RESULTS/$file.json")?
+    let wrong = ""
+    for i in 0..all.len() {
+        let wanted = all.at(i)?
+        run_and_compare(program, "T_${wanted.get("name")?.as_str() ?? ""}", book, before, wanted, mut wrong)
+    }
+    wrong
+}
+
+test "tables: as in Rust" { provide { std.sys.Host } { assert list_differences("tables")? == "" } }
+
+test "filters: as in Rust" { provide { std.sys.Host } { assert list_differences("filters")? == "" } }
+
+test "sorting: as in Rust" { provide { std.sys.Host } { assert list_differences("sorting")? == "" } }
+
+test "totals: as in Rust" { provide { std.sys.Host } { assert list_differences("totals")? == "" } }
+
+test "criteria: as in Rust" { provide { std.sys.Host } { assert list_differences("criteria")? == "" } }
+
+test "series and splitting: as in Rust" { provide { std.sys.Host } { assert list_differences("series")? == "" } }
+
+test "macros of the tests in Rust about lists: as in Rust" { provide { std.sys.Host } { assert list_differences("tests")? == "" } }

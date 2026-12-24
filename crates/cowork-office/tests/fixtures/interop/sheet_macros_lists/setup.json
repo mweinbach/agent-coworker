@@ -1,0 +1,23 @@
+{"sheets": ["Data", "Other", "More"], "ops": [
+{"op": "set", "range": "Data!A1:F10", "values": [
+["Name", "City", "Units", "Price", "Day", "Total"],
+["Pears", "Rome", 4, 2.5, "2024-01-15", "=C2*D2"],
+["apples", "Oslo", 10, 1.25, "2024-02-20", "=C3*D3"],
+["Plums", "Rome", 7, 3, "2024-02-28", "=C4*D4"],
+["Figs", "Bonn", 1, 8, "2023-02-01", "=C5*D5"],
+["Pears", "Oslo", 4, 2.5, "2024-03-05", "=C6*D6"],
+["Apples", "Bonn", 12, 1.5, "2025-07-09", "=C7*D7"],
+["", "Rome", 3, 9, "2024-02-20", "=C8*D8"],
+["Kiwis", "", "many", 0.5, "", "=LEN(A9)"],
+["PEARS", "rome", 4, 2.5, "2024-01-15", "=C10*D10"]]},
+{"op": "format", "range": "Data!A1:F1", "bold": true},
+{"op": "format", "range": "Data!D2:D10", "number_format": "0.00"},
+{"op": "format", "range": "Data!A4", "fill": "#FFFF00"},
+{"op": "format", "range": "Data!A7", "fill": "#00FF00"},
+{"op": "format", "range": "Data!B3", "color": "#FF0000"},
+{"op": "set", "range": "Other!B2:E6", "values": [["Item", "Count", "Cost", "Sum"], ["Nuts", 5, 1.5, "=C3*D3"], ["Bolts", 9, 0.5, "=C4*D4"], ["Nails", 2, 4, "=C5*D5"], ["Tacks", 9, 1, "=C6*D6"]]},
+{"op": "add_table", "range": "Other!B2:E6", "name": "Stock"},
+{"op": "set", "range": "Other!H2", "value": "=SUM(Stock[Count])"},
+{"op": "set", "range": "Other!B10", "value": "below"},
+{"op": "define_name", "name": "Units", "refers_to": "Data!$C$2:$C$10"}
+]}

@@ -31,6 +31,8 @@ fn part_of(op: str) -> Option<str> {
         // These are about the workbook, or possible on every sheet. A password is asked for where protection is taken off.
         "add_sheet" | "delete_sheet" | "rename_sheet" | "move_sheet" | "copy_sheet" | "sheet_view" | "freeze" | "page_setup" | "define_name" | "delete_name"
             | "document_properties" | "protect_sheet" | "unprotect_sheet" | "protect_workbook" | "unprotect_workbook" => .None
+        // Tables stay as they are on every protected sheet, and so does whatever is not known here.
+        "add_table" | "resize_table" | "change_table" | "add_table_column" | "delete_table_column" | "delete_table" => .Some("")
         // Excel has no option that lets people change these while a sheet is protected.
         "validation" | "clear_validation" | "outline" | "allow_edits" => .Some("")
         _ => .Some("")

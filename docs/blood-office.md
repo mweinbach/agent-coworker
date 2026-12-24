@@ -47,7 +47,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `slide_edit` | `slides/edit` and `create` | Done |
 | `slide_shows` | `slides/stage`, `letters`, `morph`, and what `motion/describe` draws: a show as finished pictures that move | Done |
 | `macro_forms` | `sheets/vba/forms`: the forms that macros show. It knows nothing about Excel | Done |
-| `sheet_macros` | `sheets/vba/`: `excel`, `book`, `run`, `session`, `guard`, `changes`, `r1c1`. First the workbook, sheets and ranges, then charts and shapes, pivot tables, and the other things of a sheet | 4 |
+| `sheet_macros` | `sheets/vba/`: `excel`, `book`, `run`, `session`, `guard`, `changes`, `r1c1`. First the workbook, sheets and ranges, then charts and shapes, pivot tables, and the other things of a sheet | Done |
 | `documents` | What joins the packages of Word files, for all formats: `mod`, `read`, `plain` and `convert` in `docs/` | Done |
 | `workbooks` | The same for workbooks: `mod`, `convert` and `session` in `sheets/`, with `edit_file` and `OpenFile` for changes | Done |
 | `presentations` | The same for presentations: `mod` and `read` in `slides/` | Done |

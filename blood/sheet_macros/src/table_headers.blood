@@ -1,0 +1,114 @@
+/// The names in the header of a table. They are always text, and no two of a table are the same, whatever a macro writes there.
+namespace sheet_macros
+
+/// The table with this cell in its header.
+fn header_at(sheet: sheet_model.Sheet, row: u32, col: u32) -> Option<u64> {
+    for at in 0..sheet.tables.len() {
+        let table: view sheet_model.Table = sheet.tables[at]
+        if table.header_rows > 0 && table.area.top == row && table.area.contains(row, col) { return .Some(at) }
+    }
+    .None
+}
+
+/// What goes into a cell instead when it is in the header of a table: text. None when the text is fine, or not in a header.
+fn Book.header_input(mut b: Book, index: u64, row: u32, col: u32, input: Written) -> Option<str> {
+    b.work += b.editor.book.sheets[index].tables.len() / TABLES_OF_STEP
+    let at = header_at(b.editor.book.sheets[index], row, col) ?? return .None
+    let name = b.editor.book.sheets[index].tables[at].name.clone()
+    b.work += b.open_headers.len() / TABLES_OF_STEP
+    if !b.open_headers.contains(name) { b.open_headers.push(name) }
+    let text = match input {
+        .Empty => ""
+        .Number(v, .None) => sheet_parts.format_number(v)
+        // A date that comes with its format stays readable.
+        .Number(v, .Some(format)) => {
+            let place = b.formats.place(format)
+            b.formats.at(place).format(.Number(v), b.editor.book.date1904).text
+        }
+        .Bool(v) => truth_name(v)
+        .Text(own) => own.clone()
+        .Typed(own) => b.typed_header(index, row, col, own)
+    }
+    if sheet_model.trim(text).is_empty() { text = "Column${col - b.editor.book.sheets[index].tables[at].area.left + 1}" }
+    if input is .Text(own) && own == text { .None } else { .Some(text) }
+}
+
+fn truth_name(v: bool) -> str { if v { "TRUE" } else { "FALSE" } }
+
+/// The text for something typed. Of a formula, only its value stays.
+fn Book.typed_header(mut b: Book, index: u64, row: u32, col: u32, text: str) -> str {
+    let place = b.formats.place("General")
+    let typed = sheet_model.parse_typed(text, b.formats.at(place), b.editor.book.date1904)
+    match typed {
+        .Empty => ""
+        .Text(own) => own.clone()
+        .Value { .. } => text.clone()
+        .Formula(formula) => {
+            b.calculate()
+            let calculator = sheet_formulas.Calculator.new(FUNCTION_WORK, b.moment)
+            let value = calculator.value(b.editor.book, sheet_formulas.Key.new(index.to_u32(), row, col), formula) ?? return ""
+            header_text(value)
+        }
+    }
+}
+
+fn header_text(value: sheet_model.Value) -> str {
+    match value {
+        .Empty => ""
+        .Number(v) => sheet_parts.format_number(v)
+        .Bool(v) => truth_name(v)
+        .Text(text) => text.clone()
+        .Error(kind) => kind.name()
+    }
+}
+
+/// Gives names in headers that a macro wrote a number at the end when their table has them already. This waits until the file has
+/// to know the names, so that a macro can write them in any order.
+fn Book.settle_headers(mut b: Book, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    if b.open_headers.is_empty() { return }
+    for name in std.mem.take(mut b.open_headers) {
+        for index in 0..b.editor.book.sheets.len() {
+            for at in 0..b.editor.book.sheets[index].tables.len() {
+                if b.editor.book.sheets[index].tables[at].name == name { b.settle_header(ask, index, at)? }
+            }
+        }
+    }
+    // The names that were written here are fine.
+    b.open_headers.clear()
+}
+
+fn Book.settle_header(mut b: Book, ask: vba.Request -> vba.Reply, index: u64, at: u64) fails { vba.Fault } {
+    let area = b.editor.book.sheets[index].tables[at].area
+    b.work += area.cols().to_u64()
+    let known = b.editor.book.sheets[index].tables[at].columns.clone()
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    let new: Vec<(u32, str)> = []
+    for i in 0..area.cols().to_u64() {
+        let text = header_text(b.editor.book.sheets[index].value(area.top, area.left + i.to_u32()))
+        // A name that was there before keeps its text.
+        if known.get_cloned(i) != .Some(text.clone()) || !taken.insert(std.text.lower(text)) { new.push((area.left + i.to_u32(), text)) }
+    }
+    for (col, text) in new {
+        if taken.insert(std.text.lower(text)) { continue }
+        let number: u64 = 2
+        while !taken.insert(std.text.lower("$text$number")) { number += 1 }
+        b.work += number / 4
+        b.write(ask, b.ids[index], area.top, col, .Text("$text$number"))?
+    }
+}
+
+/// Changes a header cell that a macro names as a column. Here a name that the table has already is refused.
+fn put_column_name(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, t: TableAt, at: u64, name: str) fails { vba.Fault } {
+    let col = column_of(t, at)?
+    let table = name_in_book(m, t)
+    let place = "${m.app.book.sheet_name(t.id)?}!${sheet_model.cell_name(t.area.top, col)}"
+    if sheet_model.trim(name).is_empty() { fail vba.Fault.application("$place is a header of table \"$table\" and needs plain text.") }
+    vba.charge_steps(mut m, ask, t.area.cols().to_u64() / 4)?
+    for other in t.area.left..=t.area.right {
+        if other == col || !sheet_formulas.same_name(header_text(m.app.book.editor.book.sheets[t.index].value(t.area.top, other)), name) { continue }
+        fail vba.Fault.application("$place repeats the header \"$name\". The columns of table \"$table\" need different names.")
+    }
+    m.app.book.write(ask, t.id, t.area.top, col, .Text(name.clone()))?
+    // The table takes its new name from the cell.
+    m.app.book.refresh(ask)?
+}

@@ -1,0 +1,100 @@
+/// Range.RemoveDuplicates: rows of a list that show the same as one before them.
+namespace sheet_macros
+
+fn remove_duplicates(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, range: Range, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["columns", "header"])?
+    let id = m.app.book.ranges.sheet(range)?
+    let index = m.app.book.index(id)?
+    let area = m.app.book.ranges.first(range)?
+    if area.cells() == 1 { area = region_of(mut m, ask, index, area)? }
+    let .Some(used) = m.app.book.editor.book.sheets[index].stored_area() else { return .Empty }
+    let .Some(own) = area.intersect(used) else { return .Empty }
+    area = own
+    let header = long_of(mut m, ask, given[1], 2)?
+    let has_header = header == 1 || header == 0 && looks_like_header(mut m, index, area)
+    let columns = duplicate_columns(m, area, vba.plain(mut m, ask, given[0])?)?
+    if m.app.book.editor.book.sheets[index].merges.any({ merged => merged.touches(area) }) {
+        fail vba.Fault.application("The range has merged cells. Unmerge them first.")
+    }
+    m.app.book.calculate()
+    vba.charge_steps(mut m, ask, area.cells())?
+    let top = area.top + if has_header { 1 } else { 0 }
+    if top > area.bottom { return .Empty }
+    let kept = first_rows(mut m.app.book, index, columns, top, area.bottom)
+    let count = kept.len().to_u32()
+    if count == area.bottom + 1 - top { return .Empty }
+    m.app.book.guard_list(id, sheet_model.Area.new(top, area.left, area.bottom, area.right))?
+    for i in 0..kept.len() {
+        let row = top + i.to_u32()
+        if kept[i] != row { copy_line(mut m, ask, id, sheet_model.Area.new(kept[i], area.left, kept[i], area.right), row)? }
+    }
+    let rest = sheet_model.Area.new(top + count, area.left, area.bottom, area.right)
+    // A table gets shorter. Below other lists, the cells stay empty.
+    if delete_rows_of_table(mut m, ask, id, rest)? { return .Empty }
+    for row in rest.top..=rest.bottom { for col in rest.left..=rest.right { m.app.book.write(ask, id, row, col, .Empty)? } }
+    .Empty
+}
+
+/// The columns of the sheet that have to be the same.
+fn duplicate_columns(m: vba.Machine<Excel>, area: sheet_model.Area, columns: vba.Value) -> Vec<u32> fails { vba.Fault } {
+    let out: Vec<u32> = []
+    if columns.is_missing() {
+        for col in area.left..=area.right { out.push(col) }
+        return out
+    }
+    let is_known: Vec<bool> = Vec.filled(area.cols().to_u64(), false)
+    for value in listed(m.heap, columns) {
+        let number = vba.to_long(m.heap, value)?
+        if number < 1 { fail vba.Fault.application("The range has no column $number.") }
+        if number.to_u64() > area.cols().to_u64() { fail vba.Fault.application("The range has fewer columns than that.") }
+        if std.mem.replace(mut is_known[number.to_u64() - 1], true) { continue }
+        out.push(area.left + number.to_u32() - 1)
+    }
+    out
+}
+
+/// The rows that show something in these columns that no row before them shows, whatever the case of its letters.
+fn first_rows(mut b: Book, index: u64, columns: [u32], top: u32, bottom: u32) -> Vec<u32> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<u32> = []
+    for row in top..=bottom { if seen.insert(line_key(mut b, index, columns, row)) { out.push(row) } }
+    out
+}
+
+/// What cells of a row show, in lower case. No two rows that show something else have the same one.
+fn line_key(mut b: Book, index: u64, columns: [u32], row: u32) -> str {
+    let out = ""
+    for col in columns {
+        let text = ""
+        if b.editor.book.sheets[index].rows.cell(row, col) is .Some(cell) {
+            text = std.text.lower(b.editor.book.shown(b.editor.book.sheets[index], cell, mut b.formats).text)
+        }
+        out.push("${text.len()} $text")
+    }
+    out
+}
+
+/// Writes what the cells of a row hold into another row. Formulas move along, and looks stay where they are.
+fn copy_line(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, id: u32, from: sheet_model.Area, row: u32) fails { vba.Fault } {
+    let index = m.app.book.index(id)?
+    for col in from.left..=from.right {
+        let new: Written = .Empty
+        if m.app.book.editor.book.sheets[index].rows.cell(from.top, col) is .Some(cell) { new = content_of(m.app.book, index, cell, row.to_i64() - from.top.to_i64()) }
+        m.app.book.write(ask, id, row, col, new)?
+    }
+}
+
+/// What a cell holds, for a place some rows below.
+fn content_of(b: Book, index: u64, cell: sheet_model.Cell, rows: i64) -> Written {
+    if b.editor.book.sheets[index].rows.formula(cell) is .Some(formula) {
+        let moved_text = sheet_formulas.copy_shift(formula.to_owned(), rows, 0)
+        return .Typed("=$moved_text")
+    }
+    match b.editor.book.sheets[index].rows.value(cell) {
+        .Empty => .Empty
+        .Number(v) => .Number(v, .None)
+        .Bool(v) => .Bool(v)
+        .Text(text) => .Text(text)
+        .Error(kind) => .Typed(kind.name())
+    }
+}

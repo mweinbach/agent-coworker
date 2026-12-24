@@ -1,0 +1,49 @@
+/// `drawing_charts`: draws charts of Office files, the same in workbooks, presentations and documents.
+///
+/// ```blood
+/// let tree = office_files.Xml.parse(chart_part, .Slide)?
+/// let theme = office_files.Xml.parse(theme_part, .Slide)?
+/// let chart = Chart.read(root_of(tree), Scheme.read(root_of(theme)))
+/// let pen = Pen.new(drawing_text.TextFonts.new(book))
+/// pen.begin(std.u64.MAX)
+/// pen.draw(chart, drawing.Rect.new(20.0, 20.0, 400.0, 300.0), mut page.ops)
+/// ```
+///
+/// - [[Chart.read]] takes the root of a chart part, `c:chartSpace` as well as `cx:chartSpace` (waterfall, treemap, sunburst,
+///   histogram, Pareto, box and whisker, funnel). Without a theme, use [[Scheme.plain]], and for the names of colors that a
+///   slide or document changes, [[Scheme.map_colors]].
+/// - A [[Chart]] is plain data. Someone who has the cells puts their newer values into it before it's drawn, and then calls
+///   [[Chart.settle]]. It can also be made without a file, from [[Chart.plain]], and needs [[Chart.settle]] too.
+/// - [[Chart.on_paper]] gives a chart the white background of Excel when its file says nothing about that. [[Chart.scales]] says
+///   where the axes of a chart begin and end.
+/// - Pictures in fills are in `chart.pictures`, each with the id of its relation. The caller decodes them and sets
+///   [[PictureFill.shown]].
+/// - [[Pen.draw]] draws, and [[Pen.notes]] says in plain words what is missing. Patterns make pictures in [[Pen.pictures]],
+///   which the page needs. Keep the pen: it remembers the layouts of texts. [[Pen.begin]] starts a page, and says how much may
+///   be drawn on it.
+/// - [[Chart.rows]] are the numbers as a table, and [[format_number]] writes a number as the code of a cell or axis says.
+/// - [[Paint]], [[Line]], [[Shadow]] and [[Scheme]] are the fills, lines, shadows and colors of DrawingML, which shapes have
+///   too: [[fill_path]], [[draw_line]] and [[push_effects]] draw them.
+///
+/// Not drawn, with a note: maps and surfaces, and shapes that lie on a chart. Charts in 3-D are drawn flat.
+///
+/// Different from Rust on purpose. There, workbooks and presentations have a drawer each, and here is the better part of both:
+/// - Axes of dates have their days in their distances, and count in months and years. Those in a file from a Mac start in 1904.
+/// - Axes end where Excel ends them, may be reversed or logarithmic, cross where the file says, and say their unit, such as
+///   "Millions". Their labels are on the side of the smaller numbers.
+/// - Second axes have a scale of their own, also from left to right.
+/// - Bubbles have the size of their numbers. Bars overlap and leave gaps as the file says. Pies start at their angle, and
+///   doughnuts have their hole. The small slices of a pie can be in a second one.
+/// - Error bars, trend lines with their equation, drop lines, high-low lines, series lines and bars between open and close are
+///   drawn, and so is the table of the values below a chart.
+/// - Labels show shares, texts of cells and rich texts, have lines to their slices, and avoid each other around a pie.
+/// - Missing values are a gap, a zero, or joined, as the file says.
+/// - Legends name single points when colors vary, name trend lines, leave out what was taken out, and can be in a corner.
+/// - Categories have the names of all their levels.
+/// - Colors of series are those of the chart's own style.
+/// - Long names are turned, shortened or left out, and stay within the chart.
+/// - Formats of numbers show at most 18 decimals, and round halves up as Excel does: 12.5 % is 13 % with `0%`. In Rust it is
+///   12 %. A code that is longer than Excel allows counts as `General`.
+/// - There are limits: 100,000 points of a series that is read from the file, 2,000,000 that a caller puts in, and what a page may cost. A line with more points than its place can show
+///   has fewer corners, and still its highest and lowest ones.
+namespace drawing_charts

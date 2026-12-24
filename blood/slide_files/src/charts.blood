@@ -168,7 +168,7 @@ fn labels_of(e: Element, room: u64) -> Vec<str> {
                 if pt.child("v") is .Some(v) {
                     let text = v.text()
                     let number: Option<f64> = if is_numbers(cache) { number_in(text) } else { .None }
-                    out[index] = if number is .Some(n) { if pt.attr("formatCode") is .Some(own) { format_number(n, own) } else { format_number(n, format) } } else { text }
+                    out[index] = if number is .Some(n) { if pt.attr("formatCode") is .Some(own) { drawing_charts.format_number(n, own) } else { drawing_charts.format_number(n, format) } } else { text }
                 }
             }
         }
@@ -181,28 +181,6 @@ fn labels_of(e: Element, room: u64) -> Vec<str> {
 fn linked_text(parent: Element) -> str {
     let .Some(tx) = parent.child("tx") else { return "" }
     std.text.join(labels_of(tx, MAX_POINTS), " ")
-}
-
-/// Reads a chart that shows on the slide, and says what of it can't be drawn. `r` is the reading of the slide.
-pub fn Chart.open(r: Reading, mut notes: Remarks, part: str) -> Option<Chart> {
-    let .Some(root) = r.tree_of(part) else {
-        notes.add("A chart could not be read.")
-        return .None
-    }
-    let made = Chart.read(root)
-    if made is .Some(chart) { note_kinds(chart, mut notes) } else { notes.add("A chart of an unusual type is not drawn.") }
-    made
-}
-
-fn note_kinds(c: Chart, mut notes: Remarks) {
-    let next = c.plot_area().first()
-    while next is .Some(e) {
-        let kind = e.local()
-        if kind == "bar3DChart" || kind == "line3DChart" || kind == "area3DChart" || kind == "pie3DChart" { notes.add("3-D charts are drawn flat.") }
-        else if kind == "surfaceChart" || kind == "surface3DChart" { notes.add("Surface charts are not drawn.") }
-        else if kind == "ofPieChart" { notes.add("A pie-of-pie chart is drawn as one pie.") }
-        next = e.next()
-    }
 }
 
 /// Reads the data of a chart from its top element. None when it has nothing that can be drawn.
@@ -347,10 +325,10 @@ pub fn data_table(c: Chart) -> Vec<Vec<str>> {
     for i in 0..std.num.min(c.categories.len(), most) {
         let first = c.categories[i].clone()
         if is_by_number && !c.groups[0].series.is_empty() {
-            if c.groups[0].series[0].xs is .Some(xs) { if value_at(xs, i) is .Some(x) { first = general(x) } }
+            if c.groups[0].series[0].xs is .Some(xs) { if value_at(xs, i) is .Some(x) { first = drawing_charts.general(x) } }
         }
         let row: Vec<str> = [first]
-        for g in c.groups { for s in g.series { row.push(if value_at(s.values, i) is .Some(v) { general(v) } else { "" }) } }
+        for g in c.groups { for s in g.series { row.push(if value_at(s.values, i) is .Some(v) { drawing_charts.general(v) } else { "" }) } }
         rows.push(row)
     }
     rows

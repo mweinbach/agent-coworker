@@ -1,0 +1,211 @@
+// Treemaps and sunbursts: parts of a whole that have parts themselves.
+
+namespace drawing_charts
+
+/// How a part of a tree is painted: in the color of its branch, unless it has a look of its own.
+fn Chart.node_look(c: Chart, group: Group, node: TreeNode) -> Look {
+    let series: view Series = group.series[0]
+    let look = Look { fill: Paint.Solid(c.automatic_color(node.branch)), line: Line.solid(drawing.WHITE, 0.75) }
+    if series.has_fill { look.fill = series.look.fill.clone() }
+    if !series.look.line.paint.is_none() { look.line = series.look.line.clone() }
+    if node.point is .Some(point) { if series.points.get_view(point) is .Some(own) { if own.look is .Some(given) { look = given.clone() } } }
+    look
+}
+
+/// The parts in each part, with the largest first. The last list has the outermost ones.
+fn children_of(tree: Vec<TreeNode>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.filled(tree.len() + 1, [])
+    for i in 0..tree.len() { out[tree[i].parent ?? tree.len()].push(i) }
+    for list in mut out { list.sort_by { a, b => if tree[a].size == tree[b].size { a.cmp(b) } else { order_of(tree[b].size, tree[a].size) } } }
+    out
+}
+
+/// Divides an area so that its parts are as close to squares as they can be. The sizes go down.
+fn squares(sizes: Vec<f64>, area: drawing.Rect) -> Vec<drawing.Rect> {
+    let out: Vec<drawing.Rect> = []
+    let total: f64 = 0.0
+    for s in sizes { total += s }
+    let left = area
+    let i: u64 = 0
+    while i < sizes.len() {
+        if !(left.w > 0.0 && left.h > 0.0 && total > 0.0) {
+            out.push(drawing.Rect.new(left.x, left.y, 0.0, 0.0))
+            i += 1
+            continue
+        }
+        let per_size = left.w * left.h / total
+        let side = std.f64.min(left.w, left.h)
+        // As many as make the worst of the row better.
+        let (sum, count, worst) = (sizes[i], 1u64, std.f64.INFINITY)
+        worst = worst_shape(sizes[i], sizes[i], sum, per_size, side)
+        while i + count < sizes.len() {
+            let next = worst_shape(sizes[i], sizes[i + count], sum + sizes[i + count], per_size, side)
+            if next > worst { break }
+            worst = next
+            sum += sizes[i + count]
+            count += 1
+        }
+        let depth = std.f64.min(sum * per_size / side, if left.w < left.h { left.h } else { left.w })
+        let at: f64 = 0.0
+        for k in i..i + count {
+            let length = side * sizes[k] / sum
+            out.push(if left.w < left.h { drawing.Rect.new(left.x + at, left.y, length, depth) } else { drawing.Rect.new(left.x, left.y + at, depth, length) })
+            at += length
+        }
+        if left.w < left.h {
+            left.y += depth
+            left.h -= depth
+        } else {
+            left.x += depth
+            left.w -= depth
+        }
+        total -= sum
+        i += count
+    }
+    out
+}
+
+/// How far the longest part of a row is from a square.
+fn worst_shape(largest: f64, smallest: f64, sum: f64, per_size: f64, side: f64) -> f64 {
+    let area = sum * per_size
+    std.f64.max(side * side * largest * per_size / (area * area), area * area / (side * side * std.f64.max(smallest * per_size, 1e-300)))
+}
+
+/// Parts of a tree beyond this can't be told from each other.
+const MAX_NODES: u64 = 20_000
+
+fn Pen.draw_treemap(mut d: Pen, chart: Chart, g: u64, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let group: view Group = chart.groups[g]
+    let children = children_of(group.tree)
+    let labels = if group.series[0].labels is .Some(own) { own.clone() } else { Labels { style: chart.style.clone() } }
+    let names = group.series[0].labels.is_some()
+    let banner = d.line_height(labels.style) * 1.3
+    let has_depth = group.tree.any({ n => n.depth > 0 })
+    let heads: Vec<(str, drawing.Rect, drawing.Color)> = []
+    let work: Vec<(u64, drawing.Rect)> = [(group.tree.len(), area)]
+    let done: u64 = 0
+    while work.len() > 0 && done < MAX_NODES {
+        let (at, room) = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let list = children[at].clone()
+        let places = squares([group.tree[i].size for i in list], room)
+        for k in 0..list.len() {
+            done += 1
+            let (i, box) = (list[k], places[k])
+            if !(box.w > 0.2 && box.h > 0.2) { continue }
+            let node: view TreeNode = group.tree[i]
+            if !children[i].is_empty() {
+                let inner = box
+                if node.depth == 0 && names && group.branch_names != .None {
+                    if group.branch_names == .Banner && box.h > banner * 2.0 {
+                        d.paint_box(chart.node_look(group, node), drawing.Rect.new(box.x, box.y, box.w, banner), mut out)
+                        heads.push((node.name.clone(), drawing.Rect.new(box.x, box.y, box.w, banner), d.color_behind(chart.node_look(group, node))))
+                        inner.y += banner
+                        inner.h -= banner
+                    } else if group.branch_names == .Overlapping { heads.push((node.name.clone(), box, d.color_behind(chart.node_look(group, node)))) }
+                }
+                work.push((i, inner))
+                continue
+            }
+            let look = chart.node_look(group, node)
+            if !d.afford(point_cost(look) + LABEL_COST) { return }
+            d.paint_box(look, box, mut out)
+            if names && node.point is .Some(point) { d.write_leaf(chart, group, node, labels, point, box, d.color_behind(look), group.branch_names == .Overlapping && has_depth, mut out) }
+        }
+    }
+    for (name, box, behind) in heads {
+        let style = labels.style.clone()
+        style.size *= if group.branch_names == .Banner { 1.0 } else { 1.3 }
+        if !labels.has_color { style.color = readable_on(behind) }
+        let (_, h) = d.size_of(style, "Ag")
+        if box.w < style.size * 2.0 || box.h < h { continue }
+        d.write(style, d.shortened(style, name, box.w - 6.0), drawing.Point.at(box.x + 3.0, box.y + if group.branch_names == .Banner { box.h / 2.0 } else { h / 2.0 + 2.0 }), .Left, mut out)
+    }
+}
+
+/// The name and the value in the corner of a rectangle, as far as there's room. `is_low` puts them to the bottom.
+fn Pen.write_leaf(
+    mut d: Pen, chart: Chart, group: Group, node: TreeNode, labels: Labels, point: u64, box: drawing.Rect, behind: drawing.Color, is_low: bool, mut out: Vec<drawing.Op>,
+) needs { drawing_fonts.FontFiles } {
+    let series: view Series = group.series[0]
+    if series.point_labels.contains(point) { return }
+    let parts: Vec<str> = []
+    if labels.shown.series { parts.push(series.name.clone()) }
+    if labels.shown.category { parts.push(node.name.clone()) }
+    if labels.shown.value { parts.push(format_number(node.size, if labels.format == "" { series.values.format } else { labels.format })) }
+    if parts.is_empty() { return }
+    let style = labels.style.clone()
+    if !labels.has_color { style.color = readable_on(behind) }
+    let line = d.line_height(style)
+    let lines = std.f64.floor((box.h - 4.0) / line)
+    if lines < 1.0 || box.w < style.size * 1.5 { return }
+    // A word that is wider than its rectangle can't be read in pieces.
+    for word in words_of(parts[0]) { if d.width_of(style, word) > box.w - 6.0 { return } }
+    let set = d.set_lines(style, std.text.join(parts, labels.separator), box.w - 6.0, std.f64.min(lines, 4.0).to_u64(), .Left)
+    let height = d.texts.all[set].layout.height
+    d.texts.all[set].layout.draw(drawing.Point.at(box.x + 3.0, if is_low { box.y + box.h - height - 2.0 } else { box.y + 2.0 }), mut out)
+}
+
+fn Pen.draw_sunburst(mut d: Pen, chart: Chart, g: u64, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let group: view Group = chart.groups[g]
+    let children = children_of(group.tree)
+    let deepest: u64 = 0
+    let total: f64 = 0.0
+    for n in group.tree {
+        deepest = std.num.max(deepest, n.depth)
+        if n.depth == 0 { total += n.size }
+    }
+    let radius = std.f64.min(area.w, area.h) / 2.0 * 0.96
+    if !(total > 0.0) || !(radius > 1.0) { return }
+    let hole = radius * 0.2
+    let ring = (radius - hole) / (deepest + 1).to_f64()
+    let center = drawing.Point.at(area.x + area.w / 2.0, area.y + area.h / 2.0)
+    let labels = group.series[0].labels.clone()
+    let work: Vec<(u64, f64)> = [(group.tree.len(), 0.0)]
+    let texts: Vec<(u64, Slice)> = []
+    let done: u64 = 0
+    while work.len() > 0 && done < MAX_NODES {
+        let (at, from) = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        for i in children[at] {
+            done += 1
+            let node: view TreeNode = group.tree[i]
+            let inner = hole + ring * node.depth.to_f64()
+            let slice = Slice { center, inner, outer: inner + ring, from, to: from + node.size / total * std.f64.PI * 2.0 }
+            work.push((i, from))
+            from = slice.to
+            let look = chart.node_look(group, node)
+            if !d.afford(point_cost(look) + slice.steps() * 2 + LABEL_COST) { return }
+            d.paint(look, slice.to_path(), slice.box(), mut out)
+            texts.push((i, slice))
+        }
+    }
+    let .Some(own) = labels else { return }
+    let line = d.line_height(own.style)
+    for (i, slice) in texts {
+        let node: view TreeNode = group.tree[i]
+        let parts: Vec<str> = []
+        if own.shown.category || !own.shown.value { parts.push(node.name.clone()) }
+        if own.shown.value { parts.push(format_number(node.size, if own.format == "" { group.series[0].values.format } else { own.format })) }
+        let middle = (slice.from + slice.to) / 2.0
+        let along = (slice.to - slice.from) * (slice.inner + slice.outer) / 2.0
+        // Text goes outward, and is readable from the side that it's on.
+        if along < line && ring < line { continue }
+        let style = own.style.clone()
+        if !own.has_color { style.color = readable_on(d.color_behind(chart.node_look(group, node))) }
+        let text = std.text.join(parts, own.separator)
+        let wide = d.width_of(style, text)
+        let degrees = middle * 180.0 / std.f64.PI - 90.0
+        if wide > ring - 4.0 && along > wide * 1.3 && ring > line {
+            // Along the ring, when it's too narrow and the text isn't too long for a curve.
+            let turned = middle * 180.0 / std.f64.PI
+            d.write_turned(style, text, slice.at((slice.inner + slice.outer) / 2.0, 0.5), if turned > 90.0 && turned < 270.0 { turned - 180.0 } else { turned }, .Center, mut out)
+            continue
+        }
+        if along < line { continue }
+        text = d.shortened(style, text, ring - 4.0)
+        // The start of a name says nothing when it's only a letter or two.
+        if text.ends_with("…") && text.len() < 7 { continue }
+        d.write_turned(style, text, slice.at((slice.inner + slice.outer) / 2.0, 0.5), if degrees > 90.0 { degrees - 180.0 } else { degrees }, .Center, mut out)
+    }
+}

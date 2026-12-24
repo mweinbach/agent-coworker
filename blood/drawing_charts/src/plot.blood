@@ -1,0 +1,582 @@
+// Charts between axes: columns, bars, lines, areas, points, bubbles, boxes and stocks.
+
+namespace drawing_charts
+
+/// A chart between axes that is being drawn.
+struct Plotter {
+    plot: Plot
+    area: drawing.Rect
+    /// The labels of points, which go over everything else.
+    labels: Vec<PlacedLabel>
+}
+
+/// Where a point is, as shares of the axes, and from where its bar or area starts.
+@derive(Copy)
+struct Spot { along: f64, up: f64, from: f64 }
+
+/// What belongs to a group: its axes, and the line that its values start from.
+struct GroupAxes { group: u64, value: u64, category: Option<u64>, is_on_edge: bool, base: f64, frame: PlotFrame, factor: f64 }
+
+/// A plot with its room settled: the chart's axes, titles and data table around it.
+fn Pen.draw_plot(mut d: Pen, chart: Chart, c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let room = c.room
+    let plot = chart.plot(drawing.Point.at(room.w, room.h), chart.style.size)
+    let left = room
+    let titles = d.axis_titles(chart, plot, room, mut left)
+    let outer = left
+    let table_h = if chart.table is .Some(t) { d.table_height(chart, t) } else { 0.0 }
+    let m = d.label_margins(chart, plot, c.whole, left)
+    if chart.table is .Some(t) {
+        m.bottom = std.f64.max(m.bottom, 0.0) + table_h
+        m.left = std.f64.max(m.left, d.table_names_width(chart, t, room.w))
+    }
+    let area = drawing.Rect.new(left.x + m.left, left.y + m.top, left.w - m.left - m.right, left.h - m.top - m.bottom)
+    if chart.plot_place is .Some(place) {
+        if place.area(c.whole) is .Some(given) {
+            area = if place.is_inner { given } else {
+                drawing.Rect.new(given.x + (area.x - outer.x), given.y + (area.y - outer.y), given.w - (outer.w - area.w), given.h - (outer.h - area.h))
+            }
+        }
+    }
+    area.w = std.f64.max(area.w, 4.0)
+    area.h = std.f64.max(area.h, 4.0)
+    d.push_titles(titles, chart, plot, c.whole, room, area, mut out)
+    d.paint_box(chart.plot_look, area, mut out)
+    d.push_grid(chart, plot, area, mut out)
+    let p = Plotter { plot, area, labels: [] }
+    let data: Vec<drawing.Op> = []
+    // Areas go behind bars, and lines and points before them.
+    for layer in 0..3 { for g in 0..chart.groups.len() { if layer_of(chart.groups[g].kind) == layer { d.draw_data(chart, mut p, g, mut data) } } }
+    out.push(.Group(drawing.GroupOp { clip: drawing.Rect.new(area.x - 6.0, area.y - 6.0, area.w + 12.0, area.h + 12.0).to_path(), ops: data }))
+    for i in 0..chart.axes.len() { d.draw_axis(chart, p.plot, i, area, c.whole, mut out) }
+    if chart.table is .Some(t) { d.draw_table(chart, t, p.plot, area, mut out) }
+    for l in p.labels { d.write_label(l, c.whole, mut out) }
+}
+
+fn layer_of(kind: ChartKind) -> u64 { match kind { .Area => 0, .Column | .Bar | .Box => 1, _ => 2 } }
+
+/// Where a point is, or None when it has no value.
+fn Plotter.spot(p: Plotter, chart: Chart, axes: GroupAxes, series: u64, index: u64) -> Option<Spot> {
+    let group: view Group = chart.groups[axes.group]
+    let up: view Scale = p.plot.scales[axes.value]
+    if group.kind.has_number_x() {
+        let own: view Series = group.series[series]
+        let y = own.values.at(index)?
+        return .Some(Spot { along: p.along(chart, axes, own.x_at(index)?), up: up.fraction(y), from: 0.0 })
+    }
+    let reaches: view Vec<Option<Reach>> = p.plot.stacks[axes.group][series]
+    if index >= reaches.len() { return .None }
+    let reach = reaches[index]?
+    let has_start = group.is_stacked() || !group.series[series].starts.is_empty()
+    .Some(Spot { along: p.category_place(chart, axes, index)?, up: up.fraction(reach.to), from: if has_start { up.fraction(reach.from) } else { axes.base } })
+}
+
+fn Plotter.category_place(p: Plotter, chart: Chart, axes: GroupAxes, index: u64) -> Option<f64> {
+    .Some(p.plot.category_place(axes.category, axes.is_on_edge, chart.slot(p.plot, axes.category, index)?))
+}
+
+/// Where a number is from left to right. Categories count from 1, and dates in days.
+fn Plotter.along(p: Plotter, chart: Chart, axes: GroupAxes, x: f64) -> f64 {
+    let .Some(i) = axes.category else { return 0.0 }
+    let scale: view Scale = p.plot.scales[i]
+    if scale.is_value { return scale.fraction(x) }
+    let slot = x - 1.0
+    if scale.dates is .Some(own) { if own.base == .Days { slot = x - own.first.to_f64() } }
+    p.plot.category_place(axes.category, axes.is_on_edge, slot + p.plot.before.to_f64())
+}
+
+/// The numbers of a point as trend lines count with them.
+fn Plotter.numbers(p: Plotter, chart: Chart, axes: GroupAxes, s: Series, index: u64) -> Option<(f64, f64)> {
+    let y = s.values.at(index)?
+    if chart.groups[axes.group].kind.has_number_x() { return .Some((s.x_at(index)?, y)) }
+    let slot = chart.slot(p.plot, axes.category, index)? - p.plot.before.to_f64()
+    if axes.category is .Some(i) { if p.plot.scales[i].dates is .Some(own) { if own.base == .Days { return .Some((slot + own.first.to_f64(), y)) } } }
+    .Some((slot + 1.0, y))
+}
+
+fn Chart.group_axes(chart: Chart, p: Plotter, g: u64) -> Option<GroupAxes> {
+    let group: view Group = chart.groups[g]
+    let value = chart.value_axis(group)?
+    let category = chart.category_axis(group)
+    let up: view Scale = p.plot.scales[value]
+    let is_on_edge = if category is .Some(i) { chart.axes[i].kind != .Value && chart.starts_on_edge(p.plot, i) } else { false }
+    // Bars and areas start where someone let the axis cross.
+    let base = up.fraction(up.base())
+    if category is .Some(i) { if chart.axes[i].crossing != .Auto && chart.axes[i].kind != .Value { base = chart.crossing(p.plot, i) } }
+    .Some(GroupAxes { group: g, value, category, is_on_edge, base, frame: PlotFrame { area: p.area, is_transposed: !chart.axes[value].is_vertical }, factor: up.factor })
+}
+
+/// Draws the series of a group.
+fn Pen.draw_data(mut d: Pen, chart: Chart, mut p: Plotter, g: u64, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[g]
+    let .Some(axes) = chart.group_axes(p, g) else { return }
+    if group.kind.is_bars() { d.push_series_lines(chart, p, axes, mut out) }
+    d.push_verticals(chart, p, axes, mut out)
+    for s in 0..group.series.len() {
+        if !d.afford(group.series[s].values.values.len()) { return }
+        match group.kind {
+            .Column | .Bar => d.draw_bars(chart, mut p, axes, s, mut out)
+            .Line | .Scatter | .Stock => d.draw_line_of(chart, mut p, axes, s, mut out)
+            .Area => d.draw_area(chart, mut p, axes, s, mut out)
+            .Bubble => d.draw_bubbles(chart, mut p, axes, s, mut out)
+            .Box => d.draw_boxes(chart, p, axes, s, mut out)
+            _ => {}
+        }
+        d.push_errors(chart, p, axes, s, mut out)
+        d.push_trends(chart, mut p, axes, s, mut out)
+    }
+    if group.kind == .Box && group.joins_means { d.join_means(chart, p, axes, mut out) }
+}
+
+/// How the bars of a group stand in the slot of a category.
+@derive(Copy)
+struct BarSlots { width: f64, first: f64, step: f64 }
+
+fn Plotter.bar_slots(p: Plotter, group: Group, axes: GroupAxes) -> BarSlots {
+    let count = std.num.max(group.series.len(), 1)
+    let slots = 1.0 + (count - 1).to_f64() * (1.0 - group.overlap)
+    let width = 1.0 / p.plot.count.to_f64() / (slots + group.gap)
+    let (first, step) = (0.0 - width * slots / 2.0, width * (1.0 - group.overlap))
+    if axes.category is .Some(i) { if p.plot.scales[i].is_reversed { return BarSlots { width, first: 0.0 - first - width, step: 0.0 - step } } }
+    BarSlots { width, first, step }
+}
+
+fn Pen.draw_bars(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s: u64, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[axes.group]
+    let slots = p.bar_slots(group, axes)
+    let offset = slots.first + slots.step * s.to_f64()
+    let is_downward = p.plot.scales[axes.value].is_reversed
+    let at = SeriesPlace { group: axes.group, series: s }
+    for i in 0..p.plot.stacks[axes.group][s].len() {
+        let .Some(spot) = p.spot(chart, axes, s, i) else { continue }
+        if spot.along + offset > 1.0 || spot.along + offset + slots.width < 0.0 { continue }
+        let look = chart.point_look(at, i)
+        if !d.afford(point_cost(look)) { return }
+        // Bars end where the plot does.
+        let (from, to) = (std.f64.clamp(spot.from, 0.0, 1.0), std.f64.clamp(spot.up, 0.0, 1.0))
+        let area = box_between(axes.frame.at(spot.along + offset, from), axes.frame.at(spot.along + offset + slots.width, to))
+        if (spot.from < 0.0 && spot.up < 0.0) || (spot.from > 1.0 && spot.up > 1.0) { continue }
+        if area.to_path() is .Some(path) { d.paint(look, path, area, mut out) }
+        if d.label(chart, at, i, .None, axes.factor) is .Some(label) {
+            let is_negative = (group.series[s].values.at(i) ?? 0.0) < 0.0
+            let bar = LabeledBar { area, is_flat: axes.frame.is_transposed, is_backward: is_negative != is_downward, is_stacked: group.is_stacked(), color: d.color_behind(look) }
+            bar.place(mut label)
+            p.labels.push(label)
+        }
+    }
+}
+
+/// Lines from bar to bar: between the ends of the same series, or in the order of the categories.
+fn Pen.push_series_lines(mut d: Pen, chart: Chart, p: Plotter, axes: GroupAxes, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[axes.group]
+    let .Some(line) = group.series_lines else { return }
+    let slots = p.bar_slots(group, axes)
+    let ways = if group.joins_ends { 1 } else { group.series.len() }
+    for w in 0..ways {
+        let last: Option<(f64, f64)> = .None
+        for i in 0..chart.categories.len() {
+            let found: Option<Spot> = .None
+            let at = w
+            if group.joins_ends { for s in 0..group.series.len() { if p.spot(chart, axes, s, i) is .Some(spot) {
+                found = .Some(spot)
+                at = s
+            } } } else { found = p.spot(chart, axes, w, i) }
+            let .Some(spot) = found else {
+                if !group.joins_ends { last = .None }
+                continue
+            }
+            if !d.afford(POINT_COST) { return }
+            let start = spot.along + slots.first + slots.step * at.to_f64()
+            if last is .Some((x, y)) { d.straight(line, axes.frame.at(x, y), axes.frame.at(start, if group.joins_ends { y } else { spot.up }), mut out) }
+            last = .Some((start + slots.width, spot.up))
+        }
+    }
+}
+
+/// Lines down to the axis, lines from low to high, and the boxes between the first and the last series.
+fn Pen.push_verticals(mut d: Pen, chart: Chart, p: Plotter, axes: GroupAxes, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[axes.group]
+    if group.series.is_empty() || (group.drop_lines.is_none() && group.high_low_lines.is_none() && group.up_down.is_none()) { return }
+    let last = group.series.len() - 1
+    let floor = if axes.category is .Some(i) { chart.crossing(p.plot, i) } else { axes.base }
+    for i in 0..chart.categories.len() {
+        if !d.afford(group.series.len() + 2 * POINT_COST) { return }
+        let along: Option<f64> = .None
+        let (low, high) = (std.f64.INFINITY, 0.0 - std.f64.INFINITY)
+        for s in 0..group.series.len() {
+            let .Some(spot) = p.spot(chart, axes, s, i) else { continue }
+            if along.is_none() { along = .Some(spot.along) }
+            low = std.f64.min(low, spot.up)
+            high = std.f64.max(high, spot.up)
+        }
+        let .Some(a) = along else { continue }
+        if group.drop_lines is .Some(line) {
+            let end = if std.f64.abs(high - floor) > std.f64.abs(low - floor) { high } else { low }
+            d.straight(line, axes.frame.at(a, end), axes.frame.at(a, floor), mut out)
+        }
+        if group.high_low_lines is .Some(line) { d.straight(line, axes.frame.at(a, low), axes.frame.at(a, high), mut out) }
+        let (.Some(open), .Some(close)) = (p.spot(chart, axes, 0, i), p.spot(chart, axes, last, i)) else { continue }
+        if group.up_down is .Some(boxes) {
+            let half = 0.5 / p.plot.count.to_f64() / (1.0 + boxes.gap)
+            let area = box_between(axes.frame.at(a - half, open.up), axes.frame.at(a + half, close.up))
+            area.h = std.f64.max(area.h, 0.5)
+            d.paint_box(if close.up >= open.up { boxes.up } else { boxes.down }, area, mut out)
+        } else if group.kind == .Stock && group.series[last].marker.is_none() {
+            // Without a mark, nobody could see where the day ended.
+            if group.high_low_lines is .Some(line) { d.straight(line, axes.frame.at(a, close.up), axes.frame.at(a + 0.3 / p.plot.count.to_f64(), close.up), mut out) }
+        }
+    }
+}
+
+/// Adds the way from the point before `i` to it, straight or as a curve that goes through all of them.
+fn push_way(mut path: drawing.Path, points: Vec<drawing.Point>, i: u64, is_smooth: bool) {
+    let p = points[i]
+    if !is_smooth {
+        path.line_to(p.x, p.y)
+        return
+    }
+    let (a, b, c) = (points[if i > 1 { i - 2 } else { 0 }], points[i - 1], points[std.num.min(i + 1, points.len() - 1)])
+    let way = length_of(p.x - b.x, p.y - b.y)
+    let (first, second) = (bend(p.x - a.x, p.y - a.y, way), bend(c.x - b.x, c.y - b.y, way))
+    path.cubic_to(drawing.Point.at(b.x + first.x, b.y + first.y), drawing.Point.at(p.x - second.x, p.y - second.y), p)
+}
+
+/// How far a curve goes on from a point in the direction of its neighbors. After a long way, a short one doesn't get a loop.
+fn bend(x: f64, y: f64, way: f64) -> drawing.Point {
+    let length = length_of(x, y)
+    let part = if length / 6.0 > way / 2.0 { way / 2.0 / length } else { 1.0 / 6.0 }
+    drawing.Point.at(x * part, y * part)
+}
+
+/// A line through points. Empty for less than two.
+fn line_path(points: Vec<drawing.Point>, is_smooth: bool) -> drawing.Path {
+    let path = drawing.Path {}
+    if points.len() < 2 { return path }
+    path.move_to(points[0].x, points[0].y)
+    for i in 1..points.len() { push_way(mut path, points, i, is_smooth) }
+    path
+}
+
+/// The same line with fewer points, when many of them share a place from left to right: of these the first, the last, the
+/// highest and the lowest are enough.
+fn thinned(points: Vec<drawing.Point>, width: f64) -> Vec<drawing.Point> {
+    if points.len().to_f64() < width * 4.0 { return points.clone() }
+    for i in 1..points.len() { if points[i].x < points[i - 1].x { return points.clone() } }
+    let out: Vec<drawing.Point> = []
+    let i: u64 = 0
+    while i < points.len() {
+        let (first, low, high, last) = (i, i, i, i)
+        while last + 1 < points.len() && points[last + 1].x - points[first].x < 0.5 {
+            last += 1
+            if points[last].y < points[low].y { low = last }
+            if points[last].y > points[high].y { high = last }
+        }
+        let next = first
+        out.push(points[first])
+        for k in [std.num.min(low, high), std.num.max(low, high), last] { if k > next {
+            out.push(points[k])
+            next = k
+        } }
+        i = last + 1
+    }
+    out
+}
+
+/// Which point of a series is where.
+@derive(Copy)
+struct PlacedPoint { index: u64, at: drawing.Point }
+
+/// The points of a line in the order in which it goes through them, in pieces where it's interrupted.
+fn Plotter.pieces(p: Plotter, chart: Chart, axes: GroupAxes, s: u64) -> Vec<Vec<PlacedPoint>> {
+    let count = std.num.min(chart.groups[axes.group].series[s].values.values.len(), MAX_REACHES)
+    let order: Vec<u64> = [i for i in 0..count]
+    // Dates are joined in their order, however the cells are sorted.
+    if axes.category is .Some(axis) { if p.plot.scales[axis].dates.is_some() {
+        let slots: Vec<f64> = [chart.slot(p.plot, axes.category, i) ?? -1.0 for i in 0..count]
+        order.sort_by { a, b => if slots[a] == slots[b] { a.cmp(b) } else { order_of(slots[a], slots[b]) } }
+    } }
+    let pieces: Vec<Vec<PlacedPoint>> = [[]]
+    for i in order {
+        let last = pieces.len() - 1
+        let .Some(spot) = p.spot(chart, axes, s, i) else {
+            if chart.blanks != .Joined && !pieces[last].is_empty() { pieces.push([]) }
+            continue
+        }
+        pieces[last].push(PlacedPoint { index: i, at: axes.frame.at(spot.along, spot.up) })
+    }
+    pieces
+}
+
+fn is_in(area: drawing.Rect, p: drawing.Point) -> bool { p.x >= area.x - 0.5 && p.x <= area.x + area.w + 0.5 && p.y >= area.y - 0.5 && p.y <= area.y + area.h + 0.5 }
+
+/// Puts steps that leave the plot into a group that is cut at its edges.
+fn push_cut(move ops: Vec<drawing.Op>, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    if !ops.is_empty() { out.push(.Group(drawing.GroupOp { clip: drawing.Rect.new(area.x - 1.0, area.y - 1.0, area.w + 2.0, area.h + 2.0).to_path(), ops })) }
+}
+
+fn Pen.draw_line_of(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s: u64, mut out: Vec<drawing.Op>) {
+    let at = SeriesPlace { group: axes.group, series: s }
+    let series: view Series = chart.groups[axes.group].series[s]
+    let pieces = p.pieces(chart, axes, s)
+    let has_looks = false
+    series.points.for_each { _, own => if own.look.is_some() { has_looks = true } }
+    for piece in pieces {
+        if !series.is_joined || piece.len() < 2 { continue }
+        let points: Vec<drawing.Point> = [q.at for q in piece]
+        let ops: Vec<drawing.Op> = []
+        if has_looks { d.push_varied_line(series, piece, points, mut ops) }
+        else { d.trace(series.look.line, line_path(if series.is_smooth { points } else { thinned(points, p.area.w) }, series.is_smooth), mut ops) }
+        if points.any({ q => !is_in(p.area, q) }) { push_cut(ops, p.area, mut out) } else { for op in ops { out.push(op.clone()) } }
+    }
+    if series.marker.is_none() && series.labels.is_none() && series.point_labels.is_empty() && !has_looks { return }
+    for piece in pieces {
+        for q in piece {
+            if !is_in(p.area, q.at) { continue }
+            let own = series.points.get_view(q.index)
+            let marker = series.marker.clone()
+            if own is .Some(point) { if point.marker.is_some() { marker = point.marker.clone() } }
+            if marker is .Some(m) {
+                if !d.afford(point_cost(m.look)) { return }
+                d.push_marker(m, q.at, mut out)
+            }
+            if d.label(chart, at, q.index, .None, axes.factor) is .Some(label) {
+                label.go_to(q.at, 5.0, p.area)
+                p.labels.push(label)
+            }
+        }
+    }
+}
+
+/// A line with pieces that look different. The look of a point is that of the way to it.
+fn Pen.push_varied_line(mut d: Pen, series: Series, piece: Vec<PlacedPoint>, points: Vec<drawing.Point>, mut out: Vec<drawing.Op>) {
+    let i: u64 = 1
+    while i < piece.len() {
+        let line = series.line_to(piece[i].index)
+        let path = drawing.Path {}
+        path.move_to(points[i - 1].x, points[i - 1].y)
+        push_way(mut path, points, i, series.is_smooth)
+        while i + 1 < piece.len() && series.line_to(piece[i + 1].index) == line {
+            i += 1
+            push_way(mut path, points, i, series.is_smooth)
+        }
+        d.trace(line, path, mut out)
+        i += 1
+    }
+}
+
+fn Series.line_to(s: Series, point: u64) -> Line {
+    if s.points.get_view(point) is .Some(own) { if own.look is .Some(look) { return look.line.clone() } }
+    s.look.line.clone()
+}
+
+fn Pen.draw_area(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s: u64, mut out: Vec<drawing.Op>) {
+    let series: view Series = chart.groups[axes.group].series[s]
+    let count = std.num.max(chart.categories.len(), 1)
+    if !d.afford(count * 2) { return }
+    let spots: Vec<Spot> = []
+    let places: Vec<u64> = []
+    for i in 0..count {
+        let own = p.spot(chart, axes, s, i)
+        if own.is_none() && chart.blanks == .Joined { continue }
+        let .Some(along) = p.category_place(chart, axes, i) else { continue }
+        spots.push(own ?? Spot { along, up: axes.base, from: axes.base })
+        places.push(i)
+    }
+    if spots.is_empty() { return }
+    let order: Vec<u64> = [i for i in 0..spots.len()]
+    let is_turned = if axes.category is .Some(i) { p.plot.scales[i].is_reversed } else { false }
+    let is_sorted = for i in 1..spots.len() { if spots[i].along != spots[i - 1].along && (spots[i].along < spots[i - 1].along) != is_turned { break false } } else { true }
+    if !is_sorted { order.sort_by { a, b => if spots[a].along == spots[b].along { a.cmp(b) } else if is_turned { order_of(spots[b].along, spots[a].along) } else { order_of(spots[a].along, spots[b].along) } } }
+    let (top, bottom): (Vec<drawing.Point>, Vec<drawing.Point>) = ([], [])
+    for i in order {
+        top.push(axes.frame.at(spots[i].along, spots[i].up))
+        bottom.push(axes.frame.at(spots[i].along, spots[i].from))
+    }
+    let path = drawing.Path {}
+    let last = top.len() - 1
+    if last == 0 {
+        // One value has no way to go: it's a line up to it.
+        d.straight(Line.solid(d.color_behind(series.look), 1.0), bottom[0], top[0], mut out)
+    }
+    let (over, under) = (thinned(top, p.area.w), thinned(bottom, p.area.w))
+    for i in 0..over.len() { if i == 0 { path.move_to(over[i].x, over[i].y) } else { path.line_to(over[i].x, over[i].y) } }
+    for i in 0..under.len() { path.line_to(under[under.len() - 1 - i].x, under[under.len() - 1 - i].y) }
+    path.close()
+    let ops: Vec<drawing.Op> = []
+    if last > 0 { d.paint(series.look, path, p.area, mut ops) }
+    if top.any({ q => !is_in(p.area, q) }) { push_cut(ops, p.area, mut out) } else { for op in ops { out.push(op.clone()) } }
+    if series.labels.is_none() && series.point_labels.is_empty() { return }
+    let color = d.color_behind(series.look)
+    for i in 0..order.len() {
+        if series.values.at(places[order[i]]).is_none() { continue }
+        if d.label(chart, SeriesPlace { group: axes.group, series: s }, places[order[i]], .None, axes.factor) is .Some(label) {
+            label.at = drawing.Point.at((top[i].x + bottom[i].x) / 2.0, (top[i].y + bottom[i].y) / 2.0)
+            label.point = label.at
+            label.on = .Some(color)
+            p.labels.push(label)
+        }
+    }
+}
+
+/// The radius of the largest bubble, in points.
+const MAX_BUBBLE: f64 = 100_000.0
+
+fn Pen.draw_bubbles(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s: u64, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[axes.group]
+    let series: view Series = group.series[s]
+    let largest: f64 = 0.0
+    for own in group.series { for size in own.sizes.values { if size is .Some(v) { if v > 0.0 || group.shows_negative { largest = std.f64.max(largest, std.f64.abs(v)) } } } }
+    let biggest = std.f64.min(p.area.w, p.area.h) * 0.125 * group.bubble_scale
+    for i in 0..series.values.values.len() {
+        let .Some(spot) = p.spot(chart, axes, s, i) else { continue }
+        // Without any sizes all are as large as can be.
+        let size = if series.sizes.values.is_empty() { std.f64.max(largest, 1.0) } else { series.sizes.at(i) ?? 0.0 }
+        if size == 0.0 || (size < 0.0 && !group.shows_negative) { continue }
+        let share = std.f64.abs(size) / std.f64.max(largest, 1e-300)
+        let reach = biggest * if group.sizes_are_widths { share } else { std.f64.sqrt(share) }
+        if !(reach > 0.0 && reach < MAX_BUBBLE) { reach = if reach > 0.0 { MAX_BUBBLE } else { 0.0 } }
+        let at = axes.frame.at(spot.along, spot.up)
+        let look = chart.point_look(SeriesPlace { group: axes.group, series: s }, i)
+        if size < 0.0 { look.fill = Paint.Solid(drawing.WHITE) }
+        if !d.afford(point_cost(look)) { return }
+        let path = drawing.Path {}
+        push_circle(mut path, Dot { at, r: std.f64.max(reach, 0.5) })
+        d.paint(look, path, drawing.Rect.new(at.x - reach, at.y - reach, reach * 2.0, reach * 2.0), mut out)
+        if d.label(chart, SeriesPlace { group: axes.group, series: s }, i, .None, axes.factor) is .Some(label) {
+            label.go_to(at, reach + 1.0, p.area)
+            p.labels.push(label)
+        }
+    }
+}
+
+/// Boxes with whiskers.
+fn Pen.draw_boxes(mut d: Pen, chart: Chart, p: Plotter, axes: GroupAxes, s: u64, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[axes.group]
+    let series: view Series = group.series[s]
+    let slots = p.bar_slots(group, axes)
+    let up: view Scale = p.plot.scales[axes.value]
+    let line = series.look.line.clone()
+    for i in 0..series.boxes.len() {
+        let .Some(box) = series.boxes[i] else { continue }
+        let .Some(along) = p.category_place(chart, axes, i) else { continue }
+        if !d.afford(8 * POINT_COST + (box.outside.len() + box.inside.len()) * POINT_COST) { return }
+        let left = along + slots.first + slots.step * s.to_f64()
+        let (middle, right) = (left + slots.width / 2.0, left + slots.width)
+        let (cap_left, cap_right) = (left + slots.width * 0.25, left + slots.width * 0.75)
+        for (from, to) in [(box.first, box.low), (box.third, box.high)] {
+            if from == to { continue }
+            d.straight(line, axes.frame.at(middle, up.fraction(from)), axes.frame.at(middle, up.fraction(to)), mut out)
+            d.straight(line, axes.frame.at(cap_left, up.fraction(to)), axes.frame.at(cap_right, up.fraction(to)), mut out)
+        }
+        let area = box_between(axes.frame.at(left, up.fraction(box.first)), axes.frame.at(right, up.fraction(box.third)))
+        d.paint_box(chart.point_look(SeriesPlace { group: axes.group, series: s }, i), area, mut out)
+        d.straight(line, axes.frame.at(left, up.fraction(box.median)), axes.frame.at(right, up.fraction(box.median)), mut out)
+        let fill = series.look.fill.clone()
+        let dot = Marker { symbol: "circle", size: 5.0, look: Look { fill, line: line.clone() } }
+        for v in box.outside { d.push_marker(dot, axes.frame.at(middle, up.fraction(v)), mut out) }
+        for v in box.inside { d.push_marker(dot, axes.frame.at(middle, up.fraction(v)), mut out) }
+        if box.mean is .Some(mean) { d.push_marker(Marker { symbol: "x", size: 6.0, look: Look { line: line.clone() } }, axes.frame.at(middle, up.fraction(mean)), mut out) }
+    }
+}
+
+fn Pen.join_means(mut d: Pen, chart: Chart, p: Plotter, axes: GroupAxes, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[axes.group]
+    let slots = p.bar_slots(group, axes)
+    for s in 0..group.series.len() {
+        let points: Vec<drawing.Point> = []
+        for i in 0..group.series[s].boxes.len() {
+            let .Some(box) = group.series[s].boxes[i] else { continue }
+            let .Some(along) = p.category_place(chart, axes, i) else { continue }
+            if box.mean is .Some(mean) { points.push(axes.frame.at(along + slots.first + slots.step * s.to_f64() + slots.width / 2.0, p.plot.scales[axes.value].fraction(mean))) }
+        }
+        d.trace(group.series[s].look.line, line_path(points, false), mut out)
+    }
+}
+
+/// Half the length of the line at the end of an error bar.
+const CAP: f64 = 3.0
+
+fn Pen.push_errors(mut d: Pen, chart: Chart, p: Plotter, axes: GroupAxes, s: u64, mut out: Vec<drawing.Op>) {
+    let group: view Group = chart.groups[axes.group]
+    let series: view Series = group.series[s]
+    for e in series.error_bars {
+        // Only points with two numbers have bars to the sides.
+        if e.is_across && !group.kind.has_number_x() { continue }
+        let scale = series.error_scale(e)
+        let slots = p.bar_slots(group, axes)
+        let shift = if group.kind.is_bars() { slots.first + slots.step * s.to_f64() + slots.width / 2.0 } else { 0.0 }
+        for i in 0..series.values.values.len() {
+            let .Some(spot) = p.spot(chart, axes, s, i) else { continue }
+            if !d.afford(3 * POINT_COST) { return }
+            let ops: Vec<drawing.Op> = []
+            let ends: Vec<drawing.Point> = []
+            if e.is_across {
+                let .Some(x) = series.x_at(i) else { continue }
+                let .Some(r) = e.reach(scale, i, x) else { continue }
+                for v in [r.from, r.to] { ends.push(axes.frame.at(p.along(chart, axes, v), spot.up)) }
+            } else {
+                let value = if group.kind.has_number_x() { series.values.at(i) } else if p.plot.stacks[axes.group][s][i] is .Some(own) { Option<f64>.Some(own.to) } else { Option<f64>.None }
+                let .Some(y) = value else { continue }
+                let .Some(r) = e.reach(scale, i, y) else { continue }
+                for v in [r.from, r.to] { ends.push(axes.frame.at(spot.along + shift, p.plot.scales[axes.value].fraction(v))) }
+            }
+            d.straight(e.line, ends[0], ends[1], mut ops)
+            if e.has_caps {
+                let is_flat = std.f64.abs(ends[0].y - ends[1].y) < std.f64.abs(ends[0].x - ends[1].x)
+                let dx = if is_flat { 0.0 } else { CAP }
+                let dy = if is_flat { CAP } else { 0.0 }
+                for k in 0..2 {
+                    if (k == 0 && !e.has_minus) || (k == 1 && !e.has_plus) { continue }
+                    d.straight(e.line, drawing.Point.at(ends[k].x - dx, ends[k].y - dy), drawing.Point.at(ends[k].x + dx, ends[k].y + dy), mut ops)
+                }
+            }
+            if ends.any({ q => !is_in(p.area, q) }) { push_cut(ops, p.area, mut out) } else { for op in ops { out.push(op.clone()) } }
+        }
+    }
+}
+
+/// Points of a curve.
+const CURVE_STEPS: u64 = 120
+
+fn Pen.push_trends(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s: u64, mut out: Vec<drawing.Op>) {
+    let series: view Series = chart.groups[axes.group].series[s]
+    if series.trends.is_empty() { return }
+    let points: Vec<(f64, f64)> = []
+    for i in 0..series.values.values.len() { if p.numbers(chart, axes, series, i) is .Some(own) { points.push(own) } }
+    points.sort_by { a, b =>
+        let ((x, _), (y, _)) = (a, b)
+        order_of(x, y)
+    }
+    let up: view Scale = p.plot.scales[axes.value]
+    for t in series.trends {
+        if points.len() < 2 || !d.afford(points.len() + CURVE_STEPS) { continue }
+        let path: Vec<drawing.Point> = []
+        let curve: Option<Curve> = .None
+        if t.kind is .Average(period) {
+            for (x, y) in moving_average(points, period) { path.push(axes.frame.at(p.along(chart, axes, x), up.fraction(y))) }
+        } else {
+            curve = t.curve(points)
+            if curve is .Some(own) {
+                let ((low, _), (high, _)) = (points[0], points[points.len() - 1])
+                let (from, to) = (low - t.before, high + t.after)
+                if own.kind == .Logarithmic || own.kind == .Power { from = std.f64.max(from, std.f64.min(low, 1e-6)) }
+                let steps = if own.kind == .Linear && up.log.is_none() { 1 } else { CURVE_STEPS }
+                for i in 0..=steps {
+                    let x = from + (to - from) * i.to_f64() / steps.to_f64()
+                    if own.at(x) is .Some(y) { path.push(axes.frame.at(p.along(chart, axes, x), up.fraction(y))) }
+                }
+            } else { add_note(mut d.notes, "A trend line can't be drawn for its values.") }
+        }
+        if path.len() < 2 { continue }
+        let ops: Vec<drawing.Op> = []
+        d.trace(t.line, line_path(path, false), mut ops)
+        if path.any({ q => !is_in(p.area, q) }) { push_cut(ops, p.area, mut out) } else { for op in ops { out.push(op.clone()) } }
+        if curve is .Some(own) { if t.shows_equation || t.shows_fit {
+            let lines: Vec<str> = []
+            if t.shows_equation { lines.push(own.equation(t.label.format)) }
+            if t.shows_fit { lines.push("R² = ${equation_number(own.fit, t.label.format)}") }
+            let end = path[path.len() - 1]
+            p.labels.push(PlacedLabel { text: RichText.plain(std.text.join(lines, "\n"), t.label.style), labels: t.label.clone(), at: end, side: .Right, lift: 0.7, moved: t.label_place, point: end, within: .Some(p.area) })
+        } }
+    }
+}

@@ -114,6 +114,8 @@ fn Deck.open_inner(mut d: Deck, layer: OpenPart, mut out: Vec<OpenPart>) {
         // A diagram names the part with its drawing, which the slide leads to.
         let drawn = root_of(d.package.trees[opened.tree]).find("dataModelExt")
         let drawing_id: Option<str> = if drawn is .Some(e) { e.attr("relId") } else { .None }
+        // Charts from another presentation can keep the colors of that.
+        if open_linked(mut d.package, opened.part, "themeOverride") is .Some(theme) { out.push(theme) }
         out.push(opened)
         let .Some(own) = drawing_id else { continue }
         let picture: Option<str> = if links.part(own) is .Some(name) { .Some(name.to_owned()) } else { .None }

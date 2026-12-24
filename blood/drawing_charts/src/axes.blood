@@ -1,0 +1,504 @@
+// The axes of a chart: the room that they take, their lines and their labels.
+
+namespace drawing_charts
+
+/// How the labels of categories fit next to an axis.
+@derive(Copy)
+struct LabelRow {
+    /// They are turned by this.
+    degrees: f64 = 0.0
+    /// Only every so manieth one is shown.
+    step: u64 = 1
+    /// The room that they take from the plot.
+    depth: f64 = 0.0
+    /// How wide one may be, and how many lines it may have.
+    width: f64 = 0.0
+    lines: u64 = 1
+}
+
+/// The distance of labels from their axis.
+const LABEL_GAP: f64 = 4.0
+/// How far a tick mark goes away from its axis.
+const MARK: f64 = 4.0
+/// Names of categories never take more of the chart than this.
+const MOST_DEPTH: f64 = 0.4
+
+/// A whole number of at least 1 that isn't smaller than `x`.
+fn steps_of(x: f64) -> u64 { std.f64.clamp(std.f64.ceil(x), 1.0, 1e9).to_u64() }
+
+/// Finds out how category labels fit below an axis of this length. `most` is the room for them that there is.
+fn Pen.fit_labels(mut d: Pen, chart: Chart, plot: Plot, axis: u64, length: f64, most: f64) -> LabelRow needs { drawing_fonts.FontFiles } {
+    let own: view Axis = chart.axes[axis]
+    let style: view drawing_text.TextStyle = own.style
+    let line = d.line_height(style)
+    let slot = length / plot.count.to_f64()
+    let marks = plot.scales[axis].date_marks()
+    if !marks.is_empty() {
+        let depth = line
+        let wide = d.widest_of(style, [m.text.clone() for m in marks])
+        let between = if marks.len() > 1 { (marks[1].slot - marks[0].slot) * slot } else { length }
+        if own.angle is .Some(degrees) { if degrees != 0.0 { return turned_row(degrees, own.label_step ?? steps_of(line * 1.1 / between), wide, line, most) } }
+        return LabelRow { step: steps_of((wide + line * 0.4) / between), depth, width: std.f64.max(between, wide) }
+    }
+    let widest = d.widest_of(style, chart.categories)
+    let stated = own.label_step
+    if own.angle is .Some(degrees) { if degrees != 0.0 { return turned_row(degrees, stated ?? steps_of(line * 1.05 / slot), widest, line, most) } }
+    let measured = std.num.min(chart.categories.len(), MAX_MEASURED)
+    let word: f64 = 0.0
+    for i in 0..measured {
+        if !chart.categories[i].contains(" ") {
+            word = std.f64.max(word, d.width_of(style, chart.categories[i]))
+            continue
+        }
+        word = std.f64.max(word, d.widest_of(style, words_of(chart.categories[i])))
+    }
+    let lines = std.f64.clamp(std.f64.floor(most / line), 1.0, 4.0).to_u64()
+    if word <= slot * 0.98 || stated.is_some() || own.angle.is_some() {
+        let step = stated ?? steps_of(std.f64.min(word, line * 3.0) / slot)
+        let width = std.f64.max(slot * step.to_f64() * 0.98, 1.0)
+        let tallest = line
+        for i in 0..measured {
+            if i % step != 0 { continue }
+            let set = d.set_lines(style, chart.categories[i], width, lines, .Center)
+            tallest = std.f64.max(tallest, d.texts.all[set].layout.height)
+        }
+        return LabelRow { step, depth: tallest, width, lines }
+    }
+    // Long rows such as dates read better when some are left out than when they are turned.
+    let shown = length / (widest + line * 0.6)
+    // The first one is in the middle of its category, so half of a long name would leave the chart.
+    if chart.categories.len() > 12 && (widest < slot * 6.0 || shown >= 5.0) && (widest - slot) / 2.0 <= line * 3.0 {
+        let step = steps_of((widest + line * 0.6) / slot)
+        return LabelRow { step, depth: line, width: std.f64.max(slot * step.to_f64(), widest) }
+    }
+    turned_row(-45.0, steps_of(line * 1.1 / slot), widest, line, most)
+}
+
+/// Labels that are turned. Those that are too long for their room are cut.
+fn turned_row(degrees: f64, step: u64, widest: f64, line: f64, most: f64) -> LabelRow {
+    let angle = degrees * std.f64.PI / 180.0
+    let (sin, cos) = (std.f64.abs(std.f64.sin(angle)), std.f64.abs(std.f64.cos(angle)))
+    let width = if widest * sin + line * cos > most && sin > 0.01 { std.f64.max((most - line * cos) / sin, line) } else { widest }
+    LabelRow { degrees, step, depth: width * sin + line * cos, width: width + 0.5 }
+}
+
+/// The first words of a name.
+fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if out.len() >= MAX_MEASURED { return out }
+        if !std.text.is_whitespace(c) { word.push_char(c) } else if !word.is_empty() { out.push(std.mem.replace(mut word, "")) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// The names of the categories next to an axis that goes up: how wide they get, and in how many lines.
+fn Pen.fit_names(mut d: Pen, chart: Chart, plot: Plot, axis: u64, length: f64, most: f64) -> LabelRow needs { drawing_fonts.FontFiles } {
+    let own: view Axis = chart.axes[axis]
+    let line = d.line_height(own.style)
+    let slot = length / plot.count.to_f64()
+    let marks = plot.scales[axis].date_marks()
+    let widest = if marks.is_empty() { d.widest_of(own.style, chart.categories) } else { d.widest_of(own.style, [m.text.clone() for m in marks]) }
+    let step = own.label_step ?? steps_of(line * 0.95 / slot)
+    let width = std.f64.min(widest, std.f64.max(most, line)) + 0.5
+    LabelRow { step, depth: width - 0.5, width, lines: std.f64.clamp(std.f64.floor(slot * step.to_f64() / line), 1.0, 5.0).to_u64() }
+}
+
+/// The plot of a chart: where shares of its axes are.
+@derive(Copy)
+struct PlotFrame { area: drawing.Rect, is_transposed: bool }
+
+/// How far outside of its plot area a value may be, in areas. An axis from 0 to 1 can have a value of 1e300.
+const MAX_FAR: f64 = 1_000_000.0
+
+/// A place on an axis that can be counted with.
+fn within_reach(share: f64) -> f64 { if share.is_nan() { 0.0 } else { std.f64.clamp(share, -MAX_FAR, MAX_FAR) } }
+
+/// `along` goes with the categories and `up` with the values, both from 0 to 1.
+fn PlotFrame.at(f: PlotFrame, along: f64, up: f64) -> drawing.Point {
+    let a = f.area
+    let (x, y) = if f.is_transposed { (within_reach(up), within_reach(along)) } else { (within_reach(along), within_reach(up)) }
+    drawing.Point.at(a.x + x * a.w, a.y + a.h - y * a.h)
+}
+
+/// The two ends of a line across an area. `share` is from the left, or from the bottom.
+fn across(area: drawing.Rect, is_vertical: bool, share: f64) -> (drawing.Point, drawing.Point) {
+    let at = within_reach(share)
+    if is_vertical { (drawing.Point.at(area.x, area.y + area.h * (1.0 - at)), drawing.Point.at(area.x + area.w, area.y + area.h * (1.0 - at))) }
+    else { (drawing.Point.at(area.x + area.w * at, area.y + area.h), drawing.Point.at(area.x + area.w * at, area.y)) }
+}
+
+/// A title next to an axis.
+struct AxisTitle { set: SetText, axis: u64, place: Option<Place> }
+
+/// Whether an axis draws anything.
+fn Axis.is_shown(a: Axis) -> bool { !a.is_deleted && a.kind != .Depth }
+
+/// Which side of the plot an axis has its labels at, and whether that is the far one: to the right or at the top.
+fn Chart.labels_are_far(c: Chart, p: Plot, axis: u64) -> bool {
+    let own: view Axis = c.axes[axis]
+    let is_turned = if c.crossed_axis(axis) is .Some(other) { p.scales[other].is_reversed } else { false }
+    match own.labels {
+        .Low => is_turned
+        .High => !is_turned
+        _ => {
+            // In the middle they are on the side of the smaller numbers.
+            let at = c.crossing(p, axis)
+            if at > 0.99 { own.is_far || is_turned } else { at > 0.01 && is_turned }
+        }
+    }
+}
+
+/// Whether labels are inside of the plot, where they take no room from it.
+fn Chart.labels_are_inside(c: Chart, p: Plot, axis: u64) -> bool {
+    let at = c.crossing(p, axis)
+    c.axes[axis].labels == .NextTo && at > 0.01 && (at < 0.99 || !c.labels_are_far(p, axis))
+}
+
+/// Labels that start inside of the plot, at a share of its length from the side that they go to.
+@derive(Copy)
+struct InnerLabels { is_vertical: bool, is_far: bool, share: f64, depth: f64 }
+
+/// The room that such labels need outside of the plot, which gets smaller by it. `length` is that of both together.
+fn InnerLabels.room(n: InnerLabels, length: f64) -> f64 {
+    let missing = n.depth - n.share * length
+    if missing <= 0.0 { return 0.0 }
+    std.f64.min(missing / std.f64.max(1.0 - n.share, 0.05), length * 0.5)
+}
+
+/// Takes the room for titles of axes, and gives these.
+fn Pen.axis_titles(mut d: Pen, chart: Chart, plot: Plot, room: drawing.Rect, mut left: drawing.Rect) -> Vec<AxisTitle> needs { drawing_fonts.FontFiles } {
+    let out: Vec<AxisTitle> = []
+    for i in 0..chart.axes.len() {
+        let axis: view Axis = chart.axes[i]
+        if !axis.is_shown() { continue }
+        for title in [axis.title.clone(), if axis.units is .Some(units) { units.label.clone() } else { Option<Title>.None }] {
+            let .Some(own) = title else { continue }
+            if !d.afford(own.text.text().len()) { return out }
+            let set = d.set_title(own, if axis.is_vertical { -90.0 } else { 0.0 }, drawing.Point.at(room.w * 0.8, room.h * 0.9))
+            let is_far = chart.labels_are_far(plot, i)
+            if !own.is_over_plot && own.place.is_none() {
+                if axis.is_vertical {
+                    let depth = set.w + LABEL_GAP
+                    if !is_far { left.x += depth }
+                    left.w -= depth
+                } else {
+                    let depth = set.h + LABEL_GAP
+                    if is_far { left.y += depth }
+                    left.h -= depth
+                }
+            }
+            out.push(AxisTitle { set, axis: i, place: own.place })
+        }
+    }
+    out
+}
+
+/// The room around the plot that labels of axes take.
+@derive(Copy)
+struct Margins { left: f64 = 0.0, right: f64 = 0.0, top: f64 = 0.0, bottom: f64 = 0.0 }
+
+fn mark_out(m: TickMark) -> f64 { if m == .Out || m == .Cross { MARK } else { 0.0 } }
+
+/// How far the marks of an axis go away from the plot.
+fn Axis.mark_room(a: Axis) -> f64 { if a.line.paint.is_none() { 0.0 } else { std.f64.max(mark_out(a.major_mark), if a.minor_mark == .Out || a.minor_mark == .Cross { MARK * 0.6 } else { 0.0 }) } }
+
+/// Finds the room for the labels of axes.
+fn Pen.label_margins(mut d: Pen, chart: Chart, plot: Plot, whole: drawing.Rect, room: drawing.Rect) -> Margins needs { drawing_fonts.FontFiles } {
+    let m = Margins {}
+    let (start_room, end_room): (f64, f64) = (0.0, 0.0)
+    let turned_room: f64 = 0.0
+    let (has_top, has_bottom) = (false, false)
+    let inner: Vec<InnerLabels> = []
+    let base_line = d.line_height(chart.style) / 2.0
+    // The labels to the sides first, as those below depend on what is left.
+    for is_vertical in [true, false] {
+        for i in 0..chart.axes.len() {
+            let axis: view Axis = chart.axes[i]
+            if axis.is_vertical != is_vertical || !axis.is_shown() { continue }
+            let depth = axis.mark_room()
+            let is_far = chart.labels_are_far(plot, i)
+            let is_table = chart.table.is_some() && axis.kind != .Value && !is_vertical
+            if axis.labels != .None && !is_table {
+                let row = d.label_row(chart, plot, i, drawing.Point.at(room.w - m.left - m.right, room.h), whole)
+                if row.degrees < 0.0 && !is_far {
+                    // The first turned label starts to the left of the plot.
+                    turned_room = std.f64.max(turned_room, row.width * std.f64.cos(row.degrees * std.f64.PI / 180.0) - (room.w - m.left - m.right) / plot.count.to_f64() / 2.0)
+                }
+                let own = LABEL_GAP + row.depth + if axis.kind != .Value { d.levels_depth(chart, axis) } else { 0.0 }
+                if chart.labels_are_inside(plot, i) {
+                    let at = chart.crossing(plot, i)
+                    inner.push(InnerLabels { is_vertical, is_far, share: if is_far { 1.0 - at } else { at }, depth: depth + own })
+                    depth = 0.0
+                } else { depth += own }
+            }
+            if axis.labels != .None && axis.kind == .Value && !is_vertical {
+                // The first and the last number are in the middle of the ends.
+                let texts = plot.scales[i].tick_labels()
+                if !texts.is_empty() {
+                    let (first, last) = (d.width_of(axis.style, texts[0]) / 2.0, d.width_of(axis.style, texts[texts.len() - 1]) / 2.0)
+                    let is_reversed = plot.scales[i].is_reversed
+                    start_room = std.f64.max(start_room, if is_reversed { last } else { first })
+                    end_room = std.f64.max(end_room, if is_reversed { first } else { last })
+                }
+            }
+            if is_vertical { if is_far { m.right += depth } else { m.left += depth } }
+            else if is_far {
+                m.top += depth
+                has_top = has_top || depth > 0.0
+            } else {
+                m.bottom += depth
+                has_bottom = has_bottom || depth > 0.0
+            }
+        }
+    }
+    // Half of the first and the last number to the side.
+    if !has_top { m.top += base_line }
+    if !has_bottom { m.bottom += base_line }
+    for own in inner {
+        if own.is_vertical {
+            let more = own.room(room.w - m.left - m.right)
+            if own.is_far { m.right += more } else { m.left += more }
+        } else {
+            let more = own.room(room.h - m.top - m.bottom)
+            if own.is_far { m.top += more } else { m.bottom += more }
+        }
+    }
+    if turned_room > m.left { m.left = std.f64.max(m.left, std.f64.min(turned_room, room.w * 0.2)) }
+    if start_room > m.left { m.left = std.f64.max(m.left, std.f64.min(start_room, room.w * 0.2)) }
+    if end_room > m.right { m.right = std.f64.max(m.right, std.f64.min(end_room, room.w * 0.2)) }
+    m
+}
+
+/// How the labels of an axis are laid out for a plot of this size.
+fn Pen.label_row(mut d: Pen, chart: Chart, plot: Plot, axis: u64, size: drawing.Point, whole: drawing.Rect) -> LabelRow needs { drawing_fonts.FontFiles } {
+    let own: view Axis = chart.axes[axis]
+    if own.kind != .Value { return if own.is_vertical { d.fit_names(chart, plot, axis, size.y, whole.w * MOST_DEPTH) } else { d.fit_labels(chart, plot, axis, size.x, whole.h * MOST_DEPTH) } }
+    let texts = plot.scales[axis].tick_labels()
+    let (widest, line) = (d.widest_of(own.style, texts), d.line_height(own.style))
+    if own.is_vertical { return LabelRow { depth: std.f64.min(widest, whole.w * MOST_DEPTH), width: std.f64.max(widest, 1.0) } }
+    let between = size.x / std.num.max(texts.len(), 2).to_f64()
+    if own.angle is .Some(degrees) { if degrees != 0.0 { return turned_row(degrees, 1, widest, line, whole.h * MOST_DEPTH) } }
+    // Numbers that would lie on each other are left out.
+    LabelRow { depth: line, width: std.f64.max(widest + 1.0, between), step: steps_of((widest + line * 0.2) / std.f64.max(between, 1.0)) }
+}
+
+/// The room for the names above the categories.
+fn Pen.levels_depth(mut d: Pen, chart: Chart, axis: Axis) -> f64 needs { drawing_fonts.FontFiles } {
+    if chart.category_levels.is_empty() || axis.kind == .Date { return 0.0 }
+    (d.line_height(axis.style) + LABEL_GAP) * chart.category_levels.len().to_f64()
+}
+
+fn Pen.push_titles(mut d: Pen, titles: Vec<AxisTitle>, chart: Chart, plot: Plot, whole: drawing.Rect, room: drawing.Rect, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    // Titles on the same side stand next to each other.
+    let used = Margins {}
+    for t in titles {
+        let axis: view Axis = chart.axes[t.axis]
+        let is_far = chart.labels_are_far(plot, t.axis)
+        let (w, h) = (t.set.w, t.set.h)
+        let at = if axis.is_vertical {
+            let x = if is_far { room.x + room.w - w - used.right } else { room.x + used.left }
+            if is_far { used.right += w + LABEL_GAP } else { used.left += w + LABEL_GAP }
+            drawing.Point.at(x, area.y + area.h / 2.0 - h / 2.0)
+        } else {
+            let y = if is_far { room.y + used.top } else { room.y + room.h - h - used.bottom }
+            if is_far { used.top += h + LABEL_GAP } else { used.bottom += h + LABEL_GAP }
+            drawing.Point.at(area.x + area.w / 2.0 - w / 2.0, y)
+        }
+        if t.place is .Some(place) { at = place.corner(whole, at) }
+        out.push(in_place(drawing.Transform.translate(at.x, at.y), t.set.ops.clone()))
+    }
+}
+
+/// Where the marks of an axis are, from 0 to 1. For categories they are between them.
+/// When there are too many for the length of the axis, some are left out.
+fn Chart.mark_places(c: Chart, p: Plot, axis: u64, area: drawing.Rect) -> Vec<f64> {
+    let s: view Scale = p.scales[axis]
+    let out: Vec<f64> = []
+    if s.is_value {
+        for tick in s.ticks() { out.push(s.fraction(tick)) }
+        return out
+    }
+    let on_edge = c.starts_on_edge(p, axis)
+    let marks = s.date_marks()
+    if !marks.is_empty() {
+        for m in marks { out.push(p.category_place(.Some(axis), on_edge, m.slot + p.before.to_f64() - if on_edge { 0.0 } else { 0.5 })) }
+        return out
+    }
+    let step = std.num.max(c.axes[axis].mark_step ?? 1, steps_of(p.count.to_f64() * 2.0 / std.f64.max(if c.axes[axis].is_vertical { area.h } else { area.w }, 1.0)))
+    let last = if on_edge { p.count - 1 } else { p.count }
+    let i: u64 = 0
+    while i <= last {
+        out.push(p.category_place(.Some(axis), on_edge, i.to_f64() - if on_edge { 0.0 } else { 0.5 }))
+        i += step
+    }
+    out
+}
+
+fn Pen.push_grid(mut d: Pen, chart: Chart, plot: Plot, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    // The finer lines lie below the others.
+    for is_minor in [true, false] {
+        for i in 0..chart.axes.len() {
+            let axis: view Axis = chart.axes[i]
+            let .Some(line) = (if is_minor { axis.minor_grid.clone() } else { axis.grid.clone() }) else { continue }
+            if axis.kind == .Depth { continue }
+            let places: Vec<f64> = []
+            if !is_minor { places = chart.mark_places(plot, i, area) } else { for tick in plot.scales[i].minor_ticks() { places.push(plot.scales[i].fraction(tick)) } }
+            if !d.afford(places.len() * POINT_COST) { return }
+            for at in places {
+                if at < -0.001 || at > 1.001 { continue }
+                let (from, to) = across(area, axis.is_vertical, at)
+                d.straight(line, from, to, mut out)
+            }
+        }
+    }
+}
+
+/// Where the labels of an axis go: on which side of a line, and how they stand.
+struct LabelPlace {
+    style: drawing_text.TextStyle
+    is_vertical: bool
+    /// Whether they are to the right of the line, or above it.
+    is_high: bool
+    edge: f64
+    row: LabelRow
+    /// How far away from the edge they start.
+    gap: f64
+    whole: drawing.Rect
+}
+
+/// Draws an axis with its marks and labels.
+fn Pen.draw_axis(mut d: Pen, chart: Chart, plot: Plot, at: u64, area: drawing.Rect, whole: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let axis: view Axis = chart.axes[at]
+    if !axis.is_shown() { return }
+    let crossing = chart.crossing(plot, at)
+    // An axis that goes up is at a place from left to right.
+    let (from, to) = across(area, !axis.is_vertical, crossing)
+    d.straight(axis.line, from, to, mut out)
+    let is_high = chart.labels_are_far(plot, at)
+    d.push_marks(chart, plot, at, area, is_high, mut out)
+    if axis.labels == .None || (chart.table.is_some() && axis.kind != .Value && !axis.is_vertical) { return }
+
+    let is_away = axis.labels == .Low || axis.labels == .High
+    let edge = if is_away { if axis.is_vertical { if is_high { area.x + area.w } else { area.x } } else if is_high { area.y } else { area.y + area.h } }
+        else if axis.is_vertical { from.x } else { from.y }
+    let place = LabelPlace {
+        style: axis.style.clone(), is_vertical: axis.is_vertical, is_high, edge, row: d.label_row(chart, plot, at, drawing.Point.at(area.w, area.h), whole)
+        gap: LABEL_GAP + if is_away { 0.0 } else { axis.mark_room() }, whole
+    }
+    let scale: view Scale = plot.scales[at]
+    if axis.kind == .Value {
+        let ticks = scale.ticks()
+        for i in 0..ticks.len() {
+            if i % place.row.step != 0 { continue }
+            if !d.push_axis_label(place, scale.label(ticks[i]), area, scale.fraction(ticks[i]), mut out) { return }
+        }
+        return
+    }
+    let is_on_edge = chart.starts_on_edge(plot, at)
+    let marks = scale.date_marks()
+    if !marks.is_empty() {
+        for i in 0..marks.len() {
+            if i % place.row.step != 0 { continue }
+            if !d.push_axis_label(place, marks[i].text, area, plot.category_place(.Some(at), is_on_edge, marks[i].slot + plot.before.to_f64()), mut out) { return }
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < chart.categories.len() {
+        if !d.push_axis_label(place, chart.categories[i], area, plot.category_place(.Some(at), is_on_edge, (i + plot.before).to_f64()), mut out) { return }
+        i += place.row.step
+    }
+    if !chart.category_levels.is_empty() { d.push_levels(chart, plot, at, place, area, mut out) }
+}
+
+fn Pen.push_marks(mut d: Pen, chart: Chart, plot: Plot, at: u64, area: drawing.Rect, is_high: bool, mut out: Vec<drawing.Op>) {
+    let axis: view Axis = chart.axes[at]
+    if axis.line.paint.is_none() || (axis.major_mark == .None && axis.minor_mark == .None) { return }
+    let line = Line { head: .None, tail: .None, ..axis.line.clone() }
+    let (base, _) = across(area, !axis.is_vertical, chart.crossing(plot, at))
+    let out_way = if axis.is_vertical == is_high { 1.0 } else { -1.0 }
+    for is_minor in [true, false] {
+        let mark = if is_minor { axis.minor_mark } else { axis.major_mark }
+        if mark == .None { continue }
+        let places: Vec<f64> = []
+        if !is_minor { places = chart.mark_places(plot, at, area) } else { for tick in plot.scales[at].minor_ticks() { places.push(plot.scales[at].fraction(tick)) } }
+        if !d.afford(places.len() * POINT_COST) { return }
+        let length = if is_minor { MARK * 0.6 } else { MARK }
+        let (outward, inward) = (if mark == .In { 0.0 } else { length * out_way }, if mark == .Out { 0.0 } else { 0.0 - length * out_way })
+        for share in places {
+            if share < -0.001 || share > 1.001 { continue }
+            let (p, _) = across(area, axis.is_vertical, share)
+            if axis.is_vertical { d.straight(line, drawing.Point.at(base.x + inward, p.y), drawing.Point.at(base.x + outward, p.y), mut out) }
+            else { d.straight(line, drawing.Point.at(p.x, base.y + inward), drawing.Point.at(p.x, base.y + outward), mut out) }
+        }
+    }
+}
+
+/// Draws the label of a mark or category at a share of the axis. Gives false when there have been too many.
+fn Pen.push_axis_label(mut d: Pen, place: LabelPlace, text: str, area: drawing.Rect, share: f64, mut out: Vec<drawing.Op>) -> bool needs { drawing_fonts.FontFiles } {
+    if share < -0.001 || share > 1.001 { return true }
+    if !d.afford(LABEL_COST + text.len()) { return false }
+    let (at, _) = across(area, place.is_vertical, share)
+    let row = place.row
+    let width = std.f64.max(row.width, 1.0)
+    if place.is_vertical {
+        // An axis in the middle has less room next to it than one at the side.
+        width = std.f64.clamp(if place.is_high { place.whole.x + place.whole.w - place.edge - place.gap } else { place.edge - place.gap - place.whole.x }, 1.0, width)
+        let set = d.set_lines(place.style, text, width, row.lines, if place.is_high { .Left } else { .Right })
+        let height = d.texts.all[set].layout.height
+        d.texts.all[set].layout.draw(drawing.Point.at((if place.is_high { place.edge + place.gap } else { place.edge - place.gap - width }) + 0.5, at.y - height / 2.0), mut out)
+        return true
+    }
+    let below = place.edge + if place.is_high { 0.0 - place.gap } else { place.gap }
+    if row.degrees != 0.0 {
+        let side = if (row.degrees < 0.0) != place.is_high { Side.Right } else { Side.Left }
+        let down = if place.is_high { 0.0 - place.style.size * 0.4 } else { place.style.size * 0.4 }
+        // Labels don't leave the chart to the side.
+        let cos = std.f64.abs(std.f64.cos(row.degrees * std.f64.PI / 180.0))
+        let reach = if side == .Right { at.x - place.whole.x } else { place.whole.x + place.whole.w - at.x }
+        if cos > 0.05 { width = std.f64.min(width, std.f64.max(reach / cos, 1.0)) }
+        d.write_turned(place.style, d.shortened(place.style, text, width), drawing.Point.at(at.x, below + down), row.degrees, side, mut out)
+        return true
+    }
+    let set = d.set_lines(place.style, text, width, row.lines, .Center)
+    let height = d.texts.all[set].layout.height
+    // The first and the last label stay within the chart.
+    let half = std.f64.min(d.width_of(place.style, text), width) / 2.0
+    let middle = if half * 2.0 < place.whole.w { std.f64.clamp(at.x, place.whole.x + half, place.whole.x + place.whole.w - half) } else { at.x }
+    d.texts.all[set].layout.draw(drawing.Point.at(middle - width / 2.0, if place.is_high { below - height } else { below }), mut out)
+    true
+}
+
+/// Draws the names above the categories, with lines between them.
+fn Pen.push_levels(mut d: Pen, chart: Chart, plot: Plot, at: u64, place: LabelPlace, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let line = d.line_height(place.style)
+    let far = place.gap + place.row.depth + LABEL_GAP
+    let rule = Line.solid(drawing.Color.rgb(0xbf, 0xbf, 0xbf), 0.75)
+    let way = if place.is_high != place.is_vertical { -1.0 } else { 1.0 }
+    let last = std.num.min(chart.categories.len(), plot.count)
+    for level in 0..chart.category_levels.len() {
+        let spans: view Vec<CategorySpan> = chart.category_levels[level]
+        let depth = far + level.to_f64() * (line + LABEL_GAP)
+        for i in 0..spans.len() {
+            let to = if i + 1 < spans.len() { spans[i + 1].from } else { last }
+            if spans[i].from >= last || to <= spans[i].from { continue }
+            if !d.afford(LABEL_COST + spans[i].name.len()) { return }
+            let (a, b) = (plot.category_place(.Some(at), false, (spans[i].from + plot.before).to_f64() - 0.5), plot.category_place(.Some(at), false, (to + plot.before).to_f64() - 0.5))
+            let ((from, _), (end, _)) = (across(area, place.is_vertical, a), across(area, place.is_vertical, b))
+            let room = if place.is_vertical { std.f64.abs(from.y - end.y) } else { std.f64.abs(from.x - end.x) }
+            let name = d.shortened(place.style, spans[i].name, room)
+            let off = way * (depth + line / 2.0)
+            let reach = way * (depth + line)
+            if place.is_vertical {
+                d.write_turned(place.style, name, drawing.Point.at(place.edge + off, (from.y + end.y) / 2.0), -90.0, .Center, mut out)
+                for y in [from.y, end.y] { d.straight(rule, drawing.Point.at(place.edge, y), drawing.Point.at(place.edge + reach, y), mut out) }
+            } else {
+                d.write(place.style, name, drawing.Point.at((from.x + end.x) / 2.0, place.edge + off), .Center, mut out)
+                for x in [from.x, end.x] { d.straight(rule, drawing.Point.at(x, place.edge), drawing.Point.at(x, place.edge + reach), mut out) }
+            }
+        }
+    }
+}

@@ -1,0 +1,134 @@
+// What the tests here share: XML of charts, and what a drawing shows.
+
+namespace drawing_charts
+
+const SPACES: str = "xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+/// Points between bars, as in `4|7||9`. An empty one is missing.
+fn points(list: str) -> str {
+    let all = list.split("|")
+    let out = "<c:ptCount val=\"${all.len()}\"/>"
+    for i in 0..all.len() { if all[i] != "" { out.push("<c:pt idx=\"$i\"><c:v>${all[i]}</c:v></c:pt>") } }
+    out
+}
+
+fn numbers_xml(tag: str, list: str, format: str) -> str { "<c:$tag><c:numRef><c:f>S!A1</c:f><c:numCache><c:formatCode>$format</c:formatCode>${points(list)}</c:numCache></c:numRef></c:$tag>" }
+
+fn names_xml(list: str) -> str { "<c:cat><c:strRef><c:f>S!A1</c:f><c:strCache>${points(list)}</c:strCache></c:strRef></c:cat>" }
+
+/// A series called S0, S1 and so on. `more` comes before its values.
+fn series_xml(index: u64, more: str, data: str) -> str {
+    "<c:ser><c:idx val=\"$index\"/><c:order val=\"$index\"/><c:tx><c:strRef><c:f>S!A1</c:f><c:strCache>${points("S$index")}</c:strCache></c:strRef></c:tx>$more$data</c:ser>"
+}
+
+fn named(list: str, values: str) -> str { "${names_xml(list)}${numbers_xml("val", values, "General")}" }
+
+const AXES: str = "<c:axId val=\"1\"/><c:axId val=\"2\"/>"
+
+fn category_axis_xml(more: str) -> str { "<c:catAx><c:axId val=\"1\"/><c:scaling/><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:crossAx val=\"2\"/>$more</c:catAx>" }
+
+fn value_axis_xml(scaling: str, more: str) -> str { "<c:valAx><c:axId val=\"2\"/><c:scaling>$scaling</c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/><c:majorGridlines/><c:crossAx val=\"1\"/>$more</c:valAx>" }
+
+fn usual_axes() -> str { "${category_axis_xml("")}${value_axis_xml("", "")}" }
+
+/// A chart without a title. `more` comes after the plot area.
+fn chart_xml(plot: str, more: str) -> str { "<c:chartSpace $SPACES><c:chart><c:autoTitleDeleted val=\"1\"/><c:plotArea>$plot</c:plotArea>$more</c:chart></c:chartSpace>" }
+
+fn column_chart(series: str, more: str) -> str { "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/>$series$more$AXES</c:barChart>" }
+
+fn line_chart(series: str, more: str) -> str { "<c:lineChart><c:grouping val=\"standard\"/>$series$more$AXES</c:lineChart>" }
+
+fn chart_from(source: str) -> Chart fails { office_files.Error } {
+    let tree = office_files.Xml.parse(source.clone(), .Slide)?
+    Chart.read(root_of(tree), Scheme.plain())
+}
+
+/// Something on a drawing: a filled shape, a line or a text, and the box around it on the page.
+struct SeenThing { color: drawing.Color, text: str = "", box: drawing.Rect, is_line: bool = false, path: drawing.Path = drawing.Path {} }
+
+fn SeenThing.middle(s: SeenThing) -> drawing.Point { drawing.Point.at(s.box.x + s.box.w / 2.0, s.box.y + s.box.h / 2.0) }
+
+fn seen_box(corners: Vec<drawing.Point>) -> drawing.Rect {
+    let (left, top, right, bottom) = (corners[0].x, corners[0].y, corners[0].x, corners[0].y)
+    for p in corners {
+        left = std.f64.min(left, p.x)
+        top = std.f64.min(top, p.y)
+        right = std.f64.max(right, p.x)
+        bottom = std.f64.max(bottom, p.y)
+    }
+    drawing.Rect.new(left, top, right - left, bottom - top)
+}
+
+fn corners_of(path: drawing.Path, by: drawing.Transform) -> Vec<drawing.Point> {
+    let out: Vec<drawing.Point> = []
+    for s in path.segments {
+        match s {
+            .Move(a) => out.push(by.apply(a))
+            .Line(a) => out.push(by.apply(a))
+            .Quad(_, b) => out.push(by.apply(b))
+            .Cubic(_, _, c) => out.push(by.apply(c))
+            .Close => {}
+        }
+    }
+    out
+}
+
+fn push_seen(ops: [drawing.Op], by: drawing.Transform, mut out: Vec<SeenThing>) {
+    for op in ops {
+        match op {
+            .Path(p) => {
+                let corners = corners_of(p.path, by)
+                if corners.is_empty() { continue }
+                if p.fill is .Some(fill) { out.push(SeenThing { color: if fill is .Solid(c) { c } else { drawing.BLACK }, box: seen_box(corners), path: p.path.clone() }) }
+                if p.stroke is .Some(stroke) { out.push(SeenThing { color: stroke.color, box: seen_box(corners), is_line: true, path: p.path.clone() }) }
+            }
+            .Glyphs(run) => {
+                let corners: Vec<drawing.Point> = [by.apply(drawing.Point.at(run.x, run.y - run.size * 0.75)), by.apply(drawing.Point.at(run.x + run.width, run.y))]
+                out.push(SeenThing { color: run.color, text: run.text.clone(), box: seen_box(corners) })
+            }
+            .Group(g) => push_seen(g.ops, g.transform.then(by), mut out)
+            _ => {}
+        }
+    }
+}
+
+/// What a chart of 400 by 300 points shows. It has to stay within its area, except for what is cut there.
+struct SeenChart { all: Vec<SeenThing>, notes: Vec<str> }
+
+fn see(chart: Chart) -> SeenChart {
+    let pen = Pen.empty()
+    let ops: Vec<drawing.Op> = []
+    provide { drawing_fonts.FontFiles.Nothing } {
+        pen.begin(std.u64.MAX)
+        pen.draw(chart, drawing.Rect.new(0.0, 0.0, 400.0, 300.0), mut ops)
+    }
+    let all: Vec<SeenThing> = []
+    push_seen(ops, drawing.Transform.identity(), mut all)
+    SeenChart { all, notes: pen.notes.clone() }
+}
+
+fn see_xml(source: str) -> SeenChart fails { office_files.Error } { see(chart_from(source)?) }
+
+/// The filled shapes with an automatic color. Squares of a legend are left out.
+fn SeenChart.shapes(s: SeenChart, accent: u64) -> Vec<drawing.Rect> {
+    let color = Scheme.plain().accent(accent)
+    [t.box for t in s.all if !t.is_line && t.text == "" && t.color == color && !(t.box.w == 6.0 && t.box.h == 6.0)]
+}
+
+/// The lines with an automatic color.
+fn SeenChart.lines(s: SeenChart, accent: u64) -> Vec<drawing.Rect> {
+    let color = Scheme.plain().accent(accent)
+    [t.box for t in s.all if t.is_line && t.color == color]
+}
+
+fn SeenChart.texts(s: SeenChart) -> Vec<str> { [t.text.clone() for t in s.all if t.text != ""] }
+
+fn SeenChart.has(s: SeenChart, text: str) -> bool { s.all.any { t => t.text == text } }
+
+/// The middle of a text, or a place far away when it isn't there.
+fn SeenChart.place_of(s: SeenChart, text: str) -> drawing.Point {
+    for t in s.all { if t.text == text { return t.middle() } }
+    drawing.Point.at(-9999.0, -9999.0)
+}
+
+fn is_near(a: f64, b: f64, off: f64) -> bool { std.f64.abs(a - b) <= off }

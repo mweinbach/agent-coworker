@@ -16,9 +16,10 @@ fn Drawer.draw_nodes(mut d: Drawer, r: slide_files.Reading, nodes: Vec<slide_fil
         let y = size * 0.5
         for i in 0..count {
             let left = size * (0.6 + 1.4 * std.num.min(nodes[i].level - 1, 8).to_f64())
-            let mark = d.set_words(style, "•", .None, .Left)
+            let mark = d.set_runs([drawing_text.TextRun { text: "•", style: style.clone() }], drawing_text.ParagraphOptions {})
             d.texts.all[mark].layout.draw(drawing.Point.at(left, y), mut ops)
-            let words = d.set_words(style, nodes[i].text, .Some(std.f64.max(area.w - left - size * 1.4, size)), .Left)
+            let options = drawing_text.ParagraphOptions { width: .Some(std.f64.max(area.w - left - size * 1.4, size)) }
+            let words = d.set_runs([drawing_text.TextRun { text: nodes[i].text.clone(), style: style.clone() }], options)
             d.texts.all[words].layout.draw(drawing.Point.at(left + size * 0.9, y), mut ops)
             y += d.texts.all[words].layout.height + size * 0.2
         }

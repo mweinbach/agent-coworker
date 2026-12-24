@@ -325,18 +325,34 @@ fn pieces_json(s: Stage) -> str {
 
 test "the decks of other areas are taken apart as in Rust" {
     provide { std.sys.Host } {
-        let made: Vec<str> = []
+        let wanted = office_fixtures.json("${AREA}others.json")?
+        let wrong: Vec<str> = []
+        let count: u64 = 0
         for path in ["slide_layout/drawings", "slide_layout/tools_first", "slide_layout/tools_last", "slide_motion/captions", "slide_motion/layouts", "slide_motion/media"] {
             let (moving, split) = (opened("interop/$path.pptx", .Moving)?, opened("interop/$path.pptx", .Everything)?)
+            let slides = moving.deck.slides()?
             for i in 0..moving.stages.len() {
                 let media: Vec<str> = []
                 for m in moving.stages[i].media_spots() {
                     media.push("[${quoted(m.shape)},${quoted(m.name)},${m.is_video},${numbers_json([m.area.x * 100.0, m.area.y * 100.0, m.area.w * 100.0, m.area.h * 100.0])}]")
                 }
-                made.push("{\"media\":${array(media)},\"moving\":${pieces_json(moving.stages[i])},\"split\":${pieces_json(split.stages[i])}}")
+                let made = std.json.Value.parse("{\"media\":${array(media)},\"moving\":${pieces_json(moving.stages[i])},\"split\":${pieces_json(split.stages[i])}}")?
+                let .Some(other) = wanted.at_view(count) else { break }
+                count += 1
+                if !slides[i].part.starts_with("ppt/slides/chart_") {
+                    compare(mut wrong, "others ${count - 1}", made, other)
+                    continue
+                }
+                // Charts are drawn better than in Rust, and slide_layout compares them. Here they have to be in as many pieces.
+                for key in ["media", "moving", "split"] {
+                    let (.Some(own), .Some(rust)) = (made.get_view(key), other.get_view(key)) else { continue }
+                    if key == "media" { compare(mut wrong, "others ${count - 1}, media", own, rust) }
+                    if own.len() != rust.len() { wrong.push("others ${count - 1} has other pieces") }
+                }
             }
         }
-        assert differences("others", made)? == ""
+        assert count == wanted.len()
+        assert std.text.join(wrong, "\n") == ""
     }
 }
 

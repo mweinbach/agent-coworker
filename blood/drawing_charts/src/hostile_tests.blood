@@ -1,0 +1,121 @@
+// Charts that no one would make, and very large ones.
+
+namespace drawing_charts
+
+fn is_sound(ops: [drawing.Op]) -> bool {
+    for op in ops {
+        match op {
+            .Path(p) => for at in corners_of(p.path, drawing.Transform.identity()) { if !drawing.is_finite(at.x) || !drawing.is_finite(at.y) { return false } }
+            .Glyphs(run) => if !drawing.is_finite(run.x) || !drawing.is_finite(run.y) { return false }
+            .Group(g) => if !drawing.is_finite(g.transform.tx) || !drawing.is_finite(g.transform.ty) || !is_sound(g.ops) { return false }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The kinds of charts that draw something wrong when their numbers, counts and places are impossible.
+fn harmed(kinds: Vec<str>) -> Vec<str> fails { office_files.Error } {
+    let values = ["NaN", "-1", "4294967295", "99999999999999999999999", "1e308", "-1e308", "inf", "0", "", "x"]
+    let pen = Pen.empty()
+    let wrong: Vec<str> = []
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for a in values {
+            for b in values {
+                let list = "<c:ptCount val=\"$a\"/><c:pt idx=\"$b\"><c:v>$a</c:v></c:pt><c:pt idx=\"1\"><c:v>$b</c:v></c:pt><c:pt><c:v>1e308</c:v></c:pt>"
+                let data = "<c:numRef><c:numCache><c:formatCode>$a</c:formatCode>$list</c:numCache></c:numRef>"
+                let point = "<c:dPt><c:idx val=\"$b\"/></c:dPt><c:dLbls><c:dLbl><c:idx val=\"$a\"/><c:layout><c:manualLayout><c:x val=\"$a\"/><c:y val=\"$b\"/></c:manualLayout></c:layout></c:dLbl><c:showVal val=\"1\"/></c:dLbls>"
+                let more = "<c:trendline><c:trendlineType val=\"poly\"/><c:order val=\"$a\"/><c:forward val=\"$b\"/><c:period val=\"$a\"/><c:dispEq val=\"1\"/></c:trendline><c:errBars><c:errValType val=\"fixedVal\"/><c:val val=\"$a\"/></c:errBars>"
+                let series = "<c:ser><c:idx val=\"$a\"/>$point$more<c:cat>$data</c:cat><c:val>$data</c:val><c:bubbleSize>$data</c:bubbleSize></c:ser>".repeat(2)
+                let scaling = "<c:scaling><c:logBase val=\"$a\"/><c:max val=\"$a\"/><c:min val=\"$b\"/></c:scaling><c:majorUnit val=\"$b\"/><c:crossesAt val=\"$a\"/><c:dispUnits><c:custUnit val=\"$a\"/></c:dispUnits>"
+                let plain = "<c:scaling><c:max val=\"$b\"/><c:min val=\"$a\"/></c:scaling><c:majorUnit val=\"0.0000000000001\"/>"
+                for own in [scaling, plain] {
+                    for kind in kinds {
+                        let settings = "<c:gapWidth val=\"$a\"/><c:overlap val=\"$b\"/><c:holeSize val=\"$a\"/><c:firstSliceAng val=\"$b\"/><c:splitPos val=\"$a\"/><c:bubbleScale val=\"$b\"/>"
+                        let axes = "<c:dateAx><c:axId val=\"1\"/><c:crossAx val=\"2\"/><c:majorUnit val=\"$a\"/></c:dateAx><c:valAx><c:axId val=\"2\"/>$own<c:crossAx val=\"1\"/></c:valAx>"
+                        let chart = chart_from(chart_xml("<c:$kind><c:grouping val=\"percentStacked\"/>$series$settings$AXES</c:$kind>$axes<c:dTable/>", "<c:legend/>"))?
+                        let ops: Vec<drawing.Op> = []
+                        pen.begin(std.u64.MAX)
+                        pen.draw(chart, drawing.Rect.new(0.0, 0.0, 200.0, 150.0), mut ops)
+                        if !is_sound(ops) { wrong.push("$kind with $a and $b") }
+                    }
+                }
+            }
+        }
+    }
+    wrong
+}
+
+test "impossible numbers and places do no harm to columns, bubbles and stocks" { assert std.text.join(harmed(["barChart", "bubbleChart", "stockChart"])?, "\n") == "" }
+
+test "impossible numbers and places do no harm to lines and areas" { assert std.text.join(harmed(["lineChart", "areaChart"])?, "\n") == "" }
+
+test "impossible numbers and places do no harm to round charts" { assert std.text.join(harmed(["doughnutChart", "ofPieChart", "radarChart"])?, "\n") == "" }
+
+test "charts without room, or in a circle, are left alone" {
+    let chart = chart_from(chart_xml("${column_chart(series_xml(0, "", named("a|b", "1|2")), "")}${usual_axes()}", "<c:legend/>"))?
+    let pen = Pen.empty()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let zero: f64 = 0.0
+        for (w, h) in [(0.0f64, 10.0f64), (-5.0, 5.0), (0.001, 0.001), (1.0, 5000.0), (3.0, 3.0), (1e9, 1.0), (zero / zero, 5.0)] {
+            let ops: Vec<drawing.Op> = []
+            pen.begin(std.u64.MAX)
+            pen.draw(chart, drawing.Rect.new(0.0, 0.0, w, h), mut ops)
+            assert is_sound(ops)
+        }
+    }
+    // Axes that cross each other in a ring, or don't exist.
+    let ring = "<c:catAx><c:axId val=\"1\"/><c:crossAx val=\"1\"/></c:catAx><c:valAx><c:axId val=\"2\"/><c:crossAx val=\"9\"/></c:valAx>"
+    assert see_xml(chart_xml("${column_chart(series_xml(0, "", named("a|b", "1|2")), "")}$ring", ""))?.shapes(0).len() == 2
+    assert see_xml(chart_xml(column_chart(series_xml(0, "", named("a|b", "1|2")), ""), ""))?.shapes(0).len() == 2
+    assert see_xml("<c:chartSpace $SPACES/>")?.all.len() == 0
+}
+
+test "a page with too many charts stops, and says so" {
+    let chart = chart_from(chart_xml("${column_chart(series_xml(0, "", named("a|b", "1|2")), "")}${usual_axes()}", ""))?
+    let pen = Pen.empty()
+    provide { drawing_fonts.FontFiles.Nothing } {
+        pen.begin(3000)
+        let sizes: Vec<u64> = []
+        for _ in 0..20 {
+            let ops: Vec<drawing.Op> = []
+            pen.draw(chart, drawing.Rect.new(0.0, 0.0, 200.0, 150.0), mut ops)
+            sizes.push(ops.len())
+        }
+        assert sizes[0] > 5 && sizes[19] == 0 && pen.notes == ["The charts here have too much in them to draw it all."]
+    }
+}
+
+test "a line of twenty thousand points has few steps, and still its highest one" {
+    let list = ""
+    for i in 0..20000 {
+        if i > 0 { list.push("|") }
+        list.push(if i == 12345 { "50" } else { "${(i % 7) + 1}" })
+    }
+    let seen = see_xml(chart_xml("${line_chart(series_xml(0, "", numbers_xml("val", list, "General")), "")}${category_axis_xml("")}${value_axis_xml("<c:max val=\"50\"/><c:min val=\"0\"/>", "")}", ""))?
+    let segments: u64 = 0
+    for t in seen.all { if t.is_line && t.color == Scheme.plain().accent(0) { segments += t.path.segments.len() } }
+    assert segments > 300 && segments < 4000
+    assert is_near(seen.lines(0)[0].y, seen.place_of("50").y, 4.0)
+    // Not more names than fit.
+    assert seen.texts().len() < 40
+}
+
+test "long names stay in the chart and don't lie on each other" {
+    let long = "A name that goes on and on without ever coming to its end, whatever one does about it"
+    let source = "${column_chart(series_xml(0, "", named("$long|$long|$long|b", "1|2|3|4")).replace(">S0<", ">$long<"), "")}${usual_axes()}"
+    for more in ["", "<c:legend><c:legendPos val=\"r\"/></c:legend>", "<c:legend><c:legendPos val=\"b\"/></c:legend>"] {
+        let seen = see_xml(chart_xml(source, more))?
+        for t in seen.all {
+            assert t.box.x > -1.0 && t.box.x + t.box.w < 401.0 && t.box.y > -4.0 && t.box.y + t.box.h < 304.0
+        }
+        // The plot keeps a good part of the chart.
+        assert seen.shapes(0)[3].h > 60.0
+    }
+}
+
+test "names that go from right to left keep their order" {
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, "", named("ינואר|פברואר", "1|2")), "")}${usual_axes()}", ""))?
+    assert seen.place_of("ינואר").x < seen.place_of("פברואר").x
+    assert is_right_to_left("ינואר 2024") && is_right_to_left("(مبيعات)") && !is_right_to_left("Sales مبيعات") && !is_right_to_left("12")
+}

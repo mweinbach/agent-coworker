@@ -7,15 +7,27 @@
 /// - [[draw_pages]] draws a workbook as it is printed, [[Printing]] does that some pages at a time, and [[draw_range]] draws some
 ///   cells with their headings.
 /// - [[Looks]] and [[Metrics]] are the same facts without anything drawn. Both have an `update` to call after each change.
-/// - [[resolve_chart]] gives a chart the values that its cells have now, [[draw_chart]] draws it, [[chart_scale]] and
+/// - Charts, shapes, groups, diagrams and decorated pictures are drawn from their parts of the file, by the code that draws
+///   slides too: `drawing_charts` and `slide_layout`. Give the parts through [[PictureFiles]]. Without them, as in a file of
+///   another format, the description in the workbook is drawn, which knows less.
+/// - [[resolve_chart]] gives a described chart the values that its cells have now, [[draw_chart]] draws it, [[chart_scale]] and
 ///   [[chart_colors]] say what its axes and series look like. [[slicer_places]] and [[first_tile]] say where the parts of a
 ///   slicer are, for clicks.
-/// - Pictures are read through [[PictureFiles]], and again only when their version is another one.
+/// - Pictures and other parts are read through [[PictureFiles]], and again only when their version is another one.
+///
+/// Charts inside of groups show the values of the file, not those of their cells.
 ///
 /// What is kept is bounded: 150 million pixels of pictures, the numbers of at most 3 million cells for rules, and one number for
 /// each stored row.
 ///
 /// Different from Rust on purpose:
+/// - Charts look as `drawing_charts` draws them, which lists what is better. Their axes end elsewhere than in Rust for that.
+///   Charts of the kinds since Office 2016, such as a waterfall, are drawn too.
+/// - Shapes keep their own outline, gradients, patterns, shadows and the shape of a picture. Groups are drawn, also in groups,
+///   turned and mirrored. Rust draws rectangles in one color, and no groups. A shape that names a cell has its text.
+/// - The tip of a bent line points along its last piece.
+/// - Text that a shape cuts, as Excel's own say, ends at its edge.
+/// - A text among the values of a chart from the file is a zero, as in Excel.
 /// - The caller gives the time, for `TODAY()` in rules and for the date in headers and footers, and gives each picture part a version.
 /// - Links that run code (`javascript:`, `vbscript:`, `data:`) are left out.
 /// - Text knows of merged cells left of the drawn area. When merged cells overlap, the last ones count.
@@ -27,7 +39,9 @@
 ///   an edit. All references of a chart have at most two million cells, and 2,000 names and labels are drawn.
 /// - Hidden rows and columns leave out the names of a chart too, not only the values, so that they stay together. A series in hidden
 ///   cells isn't there. A chart can show them all the same. Rust knows only hidden rows, and leaves out their values always.
-/// - Charts follow references to several areas and names that stand for cells, and so do their titles. Rust keeps what the file says.
+///   A series whose cell with the name is empty is called `Series1` by its number, and doesn't keep the name in the file.
+/// - A chart of a pivot table shows the values in the file, which `sheet_drawings` keeps up to date without the totals.
+/// - Charts follow references to several areas and names that stand for cells or calculate them, and so do their titles. Rust keeps what the file says.
 /// - Names in two lines beside a row of values are those of the inner line. Cells without a value can be zero or be passed over by a line.
 /// - Labels have their own number format, slices below zero are as large as others, colors come from the number of a series, and every
 ///   axis of values can run backwards.

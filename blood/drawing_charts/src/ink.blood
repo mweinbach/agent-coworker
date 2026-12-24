@@ -1,0 +1,294 @@
+// Draws fills, lines and shadows. Charts and shapes share this.
+
+namespace drawing_charts
+
+/// More copies of a picture than this are drawn as one.
+const MAX_TILES: f64 = 4000.0
+/// Round gradients are drawn in a square of this size, which is stretched, so that curves keep their precision.
+const GRADIENT_UNIT: f64 = 100.0
+
+/// Fills a path. `area` is the box of the shape, which gradients and pictures stretch to. `all` are the pictures that the paint
+/// can show, and `pictures` are those of the page. `spare` is how many more steps may be drawn for tiles.
+pub fn fill_path(
+    paint: Paint, all: [PictureFill], path: drawing.Path, area: drawing.Rect, shade: Shade, mut pictures: drawing.Pictures, mut spare: u64, mut out: Vec<drawing.Op>,
+) {
+    if shade == .None || path.is_empty() { return }
+    match paint {
+        .None => {}
+        .Solid(_) | .Gradient(_) if shade != .Normal => fill_path(paint.shaded(shade), all, path, area, .Normal, mut pictures, mut spare, mut out)
+        .Solid(color) => out.push(filled(path, .Solid(color)))
+        .Gradient(g) => match g.focus {
+            .Linear(f) => {
+                let (from, to) = gradient_line(area, f)
+                out.push(filled(path, .Linear { from, to, stops: g.stops.clone() }))
+            }
+            .Circle(to) => out.push(clipped(path, 1.0, [round_gradient(area, bounded(to), g.stops)]))
+            .Box(to) => out.push(clipped(path, 1.0, square_gradient(area, bounded(to), g.stops)))
+        }
+        .Pattern(p) => {
+            let made = drawing_raster.pattern_fill(p.name, p.front, p.back, mut pictures)
+            // Unknown names look like an even mix.
+            if made.is_none() { made = drawing_raster.pattern_fill("pct50", p.front, p.back, mut pictures) }
+            if made is .Some(own) { out.push(filled(path, own.clone())) }
+        }
+        .Picture(at) => {
+            if at >= all.len { return }
+            if all[at].shown is .Some(look) { out.push(clipped(path, all[at].opacity, picture_steps(look, all[at], area, mut spare))) }
+        }
+    }
+}
+
+fn filled(path: drawing.Path, move fill: drawing.Fill) -> drawing.Op { .Path(drawing.PathOp { path: path.clone(), fill: .Some(fill) }) }
+
+fn clipped(path: drawing.Path, opacity: f64, move ops: Vec<drawing.Op>) -> drawing.Op { .Group(drawing.GroupOp { clip: .Some(path.clone()), opacity, ops }) }
+
+fn picture_steps(look: ShownPicture, fill: PictureFill, area: drawing.Rect, mut spare: u64) -> Vec<drawing.Op> {
+    let source = bounded(fill.source)
+    if fill.tile is .Some(tile) { return tiles(look, source, tile, area, mut spare) }
+    let t = bounded(fill.target)
+    let out: Vec<drawing.Op> = []
+    push_picture(mut out, look.id, source, drawing.Rect.new(area.x + t.x * area.w, area.y + t.y * area.h, t.w * area.w, t.h * area.h))
+    out
+}
+
+/// How large a share of a shape can be. Files may say 1e300 percent, which can't be counted with.
+const MAX_SHARE: f64 = 100_000.0
+
+fn bounded_share(x: f64) -> f64 { if x.is_nan() { 0.0 } else { std.f64.clamp(x, -MAX_SHARE, MAX_SHARE) } }
+
+/// A part of an area, as shares of it.
+fn bounded(r: drawing.Rect) -> drawing.Rect { drawing.Rect.new(bounded_share(r.x), bounded_share(r.y), bounded_share(r.w), bounded_share(r.h)) }
+
+/// Draws the part `source` of a picture, as fractions which may reach outside of it, into `rect`.
+fn push_picture(mut out: Vec<drawing.Op>, picture: drawing.PictureId, source: drawing.Rect, rect: drawing.Rect) {
+    if !(source.w > 0.0 && source.h > 0.0 && rect.w > 0.0 && rect.h > 0.0) { return }
+    let (left, top) = (std.f64.max(source.x, 0.0), std.f64.max(source.y, 0.0))
+    let (right, bottom) = (std.f64.min(source.x + source.w, 1.0), std.f64.min(source.y + source.h, 1.0))
+    if !(right > left && bottom > top) { return }
+    let (sx, sy) = (rect.w / source.w, rect.h / source.h)
+    out.push(.Picture(drawing.PictureOp {
+        picture,
+        rect: drawing.Rect.new(rect.x + (left - source.x) * sx, rect.y + (top - source.y) * sy, (right - left) * sx, (bottom - top) * sy),
+        crop: .Some(drawing.Rect.new(left, top, right - left, bottom - top)),
+    }))
+}
+
+fn tiles(look: ShownPicture, source: drawing.Rect, tile: Tile, area: drawing.Rect, mut spare: u64) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = []
+    // Pictures are placed at 96 pixels per inch.
+    let w = look.width.to_f64() * source.w * 0.75 * bounded_share(tile.scale.x)
+    let h = look.height.to_f64() * source.h * 0.75 * bounded_share(tile.scale.y)
+    let count = (area.w / w + 2.0) * (area.h / h + 2.0)
+    if !(w >= 0.5 && h >= 0.5 && count <= MAX_TILES && count + 1.0 <= spare.to_f64()) {
+        push_picture(mut out, look.id, source, area)
+        return out
+    }
+    spare -= count.to_u64() + 1
+    let align: view str = tile.align
+    let x0 = if align == "t" || align == "ctr" || align == "b" { (area.w - w) / 2.0 } else if align == "tr" || align == "r" || align == "br" { area.w - w } else { 0.0 }
+    let y0 = if align == "l" || align == "ctr" || align == "r" { (area.h - h) / 2.0 } else if align == "bl" || align == "b" || align == "br" { area.h - h } else { 0.0 }
+    let y = std.f64.rem_euclid(y0 + tile.offset.y, h) - h
+    while y < area.h {
+        let x = std.f64.rem_euclid(x0 + tile.offset.x, w) - w
+        while x < area.w {
+            push_picture(mut out, look.id, source, drawing.Rect.new(area.x + x, area.y + y, w, h))
+            x += w
+        }
+        y += h
+    }
+    out
+}
+
+/// The ends of a gradient that covers the corners of an area.
+fn gradient_line(area: drawing.Rect, focus: LinearFocus) -> (drawing.Point, drawing.Point) {
+    let angle = focus.angle * std.f64.PI / 180.0
+    let (dx, dy) = (std.f64.cos(angle), std.f64.sin(angle))
+    if focus.is_scaled {
+        // The bands are parallel to the other diagonal of the shape.
+        let (x, y) = (dx * area.h, dy * area.w)
+        let length = std.f64.max(length_of(x, y), 1e-6)
+        dx = x / length
+        dy = y / length
+    }
+    let half = (area.w * dx.abs() + area.h * dy.abs()) / 2.0
+    let (cx, cy) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
+    (drawing.Point.at(cx - dx * half, cy - dy * half), drawing.Point.at(cx + dx * half, cy + dy * half))
+}
+
+fn length_of(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
+
+/// A radial gradient, stretched to the proportions of the shape.
+fn round_gradient(area: drawing.Rect, to: drawing.Rect, stops: Vec<drawing.GradientStop>) -> drawing.Op {
+    let (x, y) = (to.x + to.w / 2.0, to.y + to.h / 2.0)
+    let radius = length_of(std.f64.max(x.abs(), (1.0 - x).abs()), std.f64.max(y.abs(), (1.0 - y).abs()))
+    let ops: Vec<drawing.Op> = []
+    if drawing.Rect.new(0.0, 0.0, GRADIENT_UNIT, GRADIENT_UNIT).to_path() is .Some(path) {
+        ops.push(filled(path, .Radial { center: drawing.Point.at(x * GRADIENT_UNIT, y * GRADIENT_UNIT), radius: radius * GRADIENT_UNIT, stops: stops.clone() }))
+    }
+    .Group(drawing.GroupOp { transform: drawing.Transform { sx: area.w / GRADIENT_UNIT, sy: area.h / GRADIENT_UNIT, tx: area.x, ty: area.y }, ops })
+}
+
+/// A gradient from an inner rectangle to the edges, drawn as four straight ones.
+fn square_gradient(area: drawing.Rect, to: drawing.Rect, stops: Vec<drawing.GradientStop>) -> Vec<drawing.Op> {
+    let (left, top, right, bottom) = (area.x + to.x * area.w, area.y + to.y * area.h, area.x + (to.x + to.w) * area.w, area.y + (to.y + to.h) * area.h)
+    let (far_left, far_top, far_right, far_bottom) = (area.x, area.y, area.x + area.w, area.y + area.h)
+    let out: Vec<drawing.Op> = []
+    if stops.get_cloned(0) is .Some(first) { if drawing.Op.fill_rect(area, first.color) is .Some(op) { out.push(op) } }
+    let sides: [([(f64, f64); 4], drawing.Point, drawing.Point); 4] = [
+        ([(far_left, far_top), (far_right, far_top), (right, top), (left, top)], drawing.Point.at(0.0, top), drawing.Point.at(0.0, far_top)),
+        ([(far_left, far_bottom), (far_right, far_bottom), (right, bottom), (left, bottom)], drawing.Point.at(0.0, bottom), drawing.Point.at(0.0, far_bottom)),
+        ([(far_left, far_top), (far_left, far_bottom), (left, bottom), (left, top)], drawing.Point.at(left, 0.0), drawing.Point.at(far_left, 0.0)),
+        ([(far_right, far_top), (far_right, far_bottom), (right, bottom), (right, top)], drawing.Point.at(right, 0.0), drawing.Point.at(far_right, 0.0)),
+    ]
+    for (corners, from, end) in sides {
+        let path = drawing.Path {}
+        push_polygon(mut path, corners, .Closed)
+        out.push(.Path(drawing.PathOp { path, fill: .Some(.Linear { from, to: end, stops: stops.clone() }) }))
+    }
+    out
+}
+
+@derive(Copy, Eq)
+enum Ending { Open, Closed }
+
+fn push_polygon(mut path: drawing.Path, corners: [(f64, f64)], ending: Ending) {
+    for i in 0..corners.len() {
+        let (x, y) = corners[i]
+        if i == 0 { path.move_to(x, y) } else { path.line_to(x, y) }
+    }
+    if ending == .Closed { path.close() }
+}
+
+/// Draws along a path, with arrowheads at its ends. `all` are the pictures that its paint can show, which are drawn in one color.
+pub fn draw_line(line: Line, all: [PictureFill], path: drawing.Path, mut out: Vec<drawing.Op>) {
+    let .Some(color) = line.paint.color(all) else { return }
+    if color.a == 0 || path.is_empty() { return }
+    let own = path.clone()
+    let heads: Vec<drawing.Op> = []
+    if line.head.is_some() || line.tail.is_some() { cut_for_heads(line, color, mut own, mut heads) }
+    out.push(.Path(drawing.PathOp { path: own, stroke: .Some(line.stroke(color)) }))
+    for h in heads { out.push(h.clone()) }
+}
+
+@derive(Copy, Eq)
+enum End { Start, Finish }
+
+/// Adds the arrowheads, and cuts the line back so that it doesn't show past them.
+fn cut_for_heads(line: Line, color: drawing.Color, mut path: drawing.Path, mut heads: Vec<drawing.Op>) {
+    if path.segments.len() < 2 || path.segments.any({ s => s == .Close }) { return }
+    if line.head is .Some(head) { push_head(line.width, head, color, .Start, mut path, mut heads) }
+    if line.tail is .Some(tail) { push_head(line.width, tail, color, .Finish, mut path, mut heads) }
+}
+
+fn end_of(s: drawing.Segment) -> drawing.Point {
+    match s {
+        .Move(p) | .Line(p) | .Quad(_, p) | .Cubic(_, _, p) => p
+        .Close => drawing.Point {}
+    }
+}
+
+/// The tip of a line, and the point that it comes from.
+fn tip_of(segments: Vec<drawing.Segment>, end: End) -> (drawing.Point, drawing.Point) {
+    if end == .Start {
+        let tip = end_of(segments[0])
+        return match segments[1] {
+            .Quad(c, _) | .Cubic(c, _, _) if c != tip => (tip, c)
+            _ => (tip, end_of(segments[1]))
+        }
+    }
+    let last = segments.len() - 1
+    let tip = end_of(segments[last])
+    match segments[last] {
+        .Quad(c, _) | .Cubic(_, c, _) if c != tip => (tip, c)
+        _ => (tip, end_of(segments[last - 1]))
+    }
+}
+
+/// A point measured from the tip of a line: how far back, and how far to the side.
+@derive(Copy)
+struct Aim { tip: drawing.Point, dx: f64, dy: f64 }
+
+fn Aim.at(a: Aim, back: f64, side: f64) -> (f64, f64) { (a.tip.x - a.dx * back - a.dy * side, a.tip.y - a.dy * back + a.dx * side) }
+
+fn push_head(width: f64, head: Head, color: drawing.Color, end: End, mut path: drawing.Path, mut heads: Vec<drawing.Op>) {
+    let (tip, from) = tip_of(path.segments, end)
+    let room = length_of(tip.x - from.x, tip.y - from.y)
+    if !(room > 1e-4) { return }
+    let aim = Aim { tip, dx: (tip.x - from.x) / room, dy: (tip.y - from.y) / room }
+    let base = std.f64.max(width, 2.0)
+    let (length, half) = (head.length * base, head.width * base / 2.0)
+    let shape = drawing.Path {}
+    let kind: view str = head.kind
+    let trim = if kind == "stealth" {
+        push_polygon(mut shape, [aim.at(0.0, 0.0), aim.at(length, half), aim.at(length * 0.6, 0.0), aim.at(length, -half)], .Closed)
+        length * 0.6
+    } else if kind == "diamond" {
+        push_polygon(mut shape, [aim.at(-length / 2.0, 0.0), aim.at(0.0, half), aim.at(length / 2.0, 0.0), aim.at(0.0, -half)], .Closed)
+        0.0
+    } else if kind == "oval" {
+        let points: Vec<(f64, f64)> = []
+        for i in 0..24 {
+            let a = std.f64.PI * i.to_f64() / 12.0
+            points.push(aim.at(std.f64.cos(a) * length / 2.0, std.f64.sin(a) * half))
+        }
+        push_polygon(mut shape, points, .Closed)
+        0.0
+    } else if kind == "arrow" {
+        push_polygon(mut shape, [aim.at(length, half), aim.at(0.0, 0.0), aim.at(length, -half)], .Open)
+        width * 0.5
+    } else {
+        push_polygon(mut shape, [aim.at(0.0, 0.0), aim.at(length, half), aim.at(length, -half)], .Closed)
+        length * 0.8
+    }
+    heads.push(if kind == "arrow" {
+        .Path(drawing.PathOp { path: shape, stroke: .Some(drawing.Stroke { color, width: std.f64.max(width, 0.25), cap: .Round }) })
+    } else { filled(shape, .Solid(color)) })
+    let back = std.f64.min(trim, room * 0.95)
+    move_end(mut path.segments, end, drawing.Point.at(tip.x - aim.dx * back, tip.y - aim.dy * back))
+}
+
+fn move_end(mut segments: Vec<drawing.Segment>, end: End, to: drawing.Point) {
+    let at = if end == .Start { 0 } else { segments.len() - 1 }
+    if end == .Start {
+        segments[0] = .Move(to)
+        return
+    }
+    segments[at] = match segments[at] {
+        .Line(_) => .Line(to)
+        .Quad(c, _) => .Quad(c, to)
+        .Cubic(a, b, _) => .Cubic(a, b, to)
+        .Move(p) => .Move(p)
+        .Close => .Close
+    }
+}
+
+/// How much memory steps take, in a rough unit.
+pub fn weight_of(ops: [drawing.Op]) -> u64 {
+    let sum: u64 = 0
+    for op in ops {
+        sum += match op {
+            .Path(p) => 1 + p.path.segments.len()
+            .Glyphs(g) => 1 + g.glyphs.len()
+            .Group(g) => 1 + weight_of(g.ops)
+            .Shadow(s) => 1 + weight_of(s.ops)
+            _ => 1
+        }
+    }
+    sum
+}
+
+/// Shadows and glows below finished steps. `area` is where these draw. `spare` is how many more steps may be copied. Gives false
+/// when that isn't enough, as groups in groups that all have shadows would copy the innermost shapes without end.
+pub fn push_effects(effects: [Shadow], ops: [drawing.Op], area: drawing.Rect, mut spare: u64, mut out: Vec<drawing.Op>) -> bool {
+    let weight = weight_of(ops)
+    for s in effects {
+        if weight > spare { return false }
+        spare -= weight
+        let below = drawing.Op.Shadow(drawing.ShadowOp { ops: [op.clone() for op in ops], color: s.color, offset: s.offset, blur: s.blur })
+        if s.stretch(area) is .Some(transform) { out.push(in_place(transform, [below])) } else { out.push(below) }
+    }
+    true
+}
+
+/// Steps in coordinates of their own.
+pub fn in_place(transform: drawing.Transform, move ops: Vec<drawing.Op>) -> drawing.Op { .Group(drawing.GroupOp { transform, ops }) }

@@ -18,7 +18,7 @@ fn draw_sheets(book: sheet_model.Workbook) -> u64 needs { drawing_fonts.FontFile
     let _ = sheet_layout.draw_range(book, mut fonts, files, .None, .Some(area), drawing.PageSelection.all(), moment)?
     let chart = sheet_layout.resolve_chart(sheet_model.Chart {}, book, mut formats)
     let ops: Vec<drawing.Op> = []
-    sheet_layout.draw_chart(chart, book.theme, mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 10.0, 10.0), mut ops)
+    sheet_layout.draw_chart(chart, book.theme, mut fonts, drawing.Rect.new(0.0, 0.0, 10.0, 10.0), mut ops)
     made.width + ops.len()
 }
 

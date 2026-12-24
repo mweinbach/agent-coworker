@@ -213,6 +213,19 @@ test "drawings are read from a package" {
     assert sheet.drawings[2].kind == .Other("a group of shapes")
 }
 
+test "a chart of a kind since Office 2016 isn't its text for older programs" {
+    let frame = "<graphicFrame><nvGraphicFramePr><cNvPr name=\"Steps\"/></nvGraphicFramePr><graphic><graphicData uri=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><chart r:id=\"rId7\"/></graphicData></graphic></graphicFrame>"
+    let part = "<wsDr><twoCellAnchor><AlternateContent><Choice>$frame</Choice><Fallback><sp><nvSpPr><cNvPr name=\"\"/></nvSpPr><txBody><p><r><t>This chart isn't available</t></r></p></txBody></sp></Fallback></AlternateContent></twoCellAnchor></wsDr>"
+    let p = office_files.Package.empty(.Sheet)
+    p.set("xl/drawings/drawing1.xml", part)
+    let sheet = sheet_model.Sheet.named("A")
+    read_drawings(p, "xl/drawings/drawing1.xml", Palette.new(sheet_model.Theme.usual()), mut sheet)?
+    assert sheet.drawings.len() == 1 && sheet.drawings[0].kind == .Other("a chart of a newer kind")
+    let x = sheet_xml(part)?
+    let anchor = x.elements(x.root())[0]
+    assert newer_chart_id(x, anchor) == .Some("rId7")
+}
+
 test "notes with their boxes and conversations" {
     let sheet = sheet_model.Sheet.named("A")
     let notes = sheet_xml("<comments><authors><author>Ann</author><author>tc={1}</author></authors><commentList><comment ref=\"B2\" authorId=\"0\"><text><r><rPr/><t>Hello </t></r><t>you_x000A_</t></text></comment><comment ref=\"C3\" authorId=\"1\"><text/></comment><comment ref=\"?\"/><comment ref=\"D4\" authorId=\"9\"/></commentList></comments>")?

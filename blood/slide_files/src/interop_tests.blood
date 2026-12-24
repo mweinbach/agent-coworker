@@ -235,27 +235,6 @@ test "custom shapes are the same as in Rust" {
     }
 }
 
-test "number formats are the same as in Rust" {
-    provide { std.sys.Host } {
-        let wanted = fixture("number_formats")?
-        let (values, formats) = (field(wanted, "values"), field(wanted, "formats"))
-        let wrong: Vec<str> = []
-        let halves: Vec<str> = []
-        for i in 0..formats.len() {
-            let code = text_in(field(item(formats, i), "code"))
-            for k in 0..values.len() {
-                let value = number_of(item(values, k))
-                let (made, own) = (format_number(value, code), text_in(item(field(item(formats, i), "made"), k)))
-                if made == own { continue }
-                // Rust rounds halves to even numbers, and writes 10.00E+01 for 99.995.
-                if value == 0.5 || value == 2.5 || value == 99.995 { halves.push("$own -> $made") } else { wrong.push("$value as $code: $made, not $own") }
-            }
-        }
-        assert std.text.join(halves, ", ") == "0 -> 1, 2 -> 3, 0 -> 1, 2 -> 3, 10.00E+01 -> 1.00E+02, $$0 -> $$1, $$2 -> $$3, 0 -> 1, 2 -> 3, 0 -> 1, 2 -> 3, 00000 -> 00001, 00002 -> 00003, 0 -> 1, 2 -> 3, a0 -> a1, a2 -> a3"
-        assert wrong == [] && formats.len() == 26 && values.len() == 15
-    }
-}
-
 test "new decks are the same as in Rust" {
     provide { std.sys.Host } {
         let wanted = fixture("designs")?

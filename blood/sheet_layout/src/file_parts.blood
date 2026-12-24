@@ -1,0 +1,50 @@
+/// Parts of the workbook's file that charts and shapes are drawn from.
+namespace sheet_layout
+
+/// A part, and the version of it that was read.
+@derive(Eq)
+struct SeenPart { part: str, version: u64 }
+
+/// Whether all parts are as they were.
+fn are_same<S: PictureFiles>(files: S, seen: [SeenPart]) -> bool {
+    for own in seen { if files.version(own.part) != own.version { return false } }
+    true
+}
+
+/// Copies a part and the list of what it leads to into a package, unless it's there. Gives whether it is there now.
+fn copy_part<S: PictureFiles>(mut package: office_files.Package, files: S, part: str, mut seen: Vec<SeenPart>) -> bool {
+    for name in [part.clone(), office_files.relations_path(part)] {
+        if seen.any({ own => own.part == name }) { continue }
+        seen.push(SeenPart { part: name.clone(), version: files.version(name) })
+        if package.has(name) { continue }
+        if files.read(name) is .Some(bytes) { package.set(name, bytes) }
+    }
+    package.has(part)
+}
+
+/// The first part of a kind such as `drawing` that a part leads to. It doesn't have to be in the package yet.
+fn part_after(package: office_files.Package, owner: str, kind: str) -> Option<str> {
+    let all = package.relations(owner) catch { office_files.Error { .. } => return .None }
+    for r in all { if !r.is_external && r.path != "" && r.is(kind) { return .Some(r.path.clone()) } }
+    .None
+}
+
+/// Parts that lead to others are copied with these, this many times.
+const MAX_LINK_DEPTH: u64 = 4
+/// Parts that one drawing needs.
+const MAX_LINKED_PARTS: u64 = 1_000
+
+/// Copies the parts that an owner leads to, and those that they need. Of the owner's own only those with the given ids.
+fn copy_linked<S: PictureFiles>(mut package: office_files.Package, files: S, owner: str, ids: Option<std.BTreeSet<str>>, depth: u64, mut seen: Vec<SeenPart>) {
+    if depth >= MAX_LINK_DEPTH { return }
+    let all = package.relations(owner) catch { office_files.Error { .. } => return }
+    for r in all {
+        if r.is_external || r.path == "" || seen.len() >= MAX_LINKED_PARTS * 2 { continue }
+        // The workbook in a chart, for programs that edit it, isn't drawn.
+        if r.is("package") || r.is("oleObject") { continue }
+        // Only the data of a diagram names its drawing, and that by an id of the sheet's drawing.
+        if ids is .Some(own) { if !own.contains(r.id) && !r.is("diagramDrawing") { continue } }
+        if seen.any({ own => own.part == r.path }) { continue }
+        if copy_part(mut package, files, r.path, mut seen) && r.path.ends_with(".xml") { copy_linked(mut package, files, r.path, .None, depth + 1, mut seen) }
+    }
+}

@@ -1,244 +1,69 @@
-// Charts, and those that are round: pies, doughnuts and radars.
+// Charts, which [[drawing_charts]] draws.
 
 namespace slide_layout
 
+/// The colors and fonts of a slide, as charts need them.
+fn chart_scheme(s: slide_files.Scheme) -> drawing_charts.Scheme {
+    let out = drawing_charts.Scheme.plain()
+    for i in 0..drawing_charts.COLOR_SLOTS.len() { if s.named(drawing_charts.COLOR_SLOTS[i]) is .Some(color) { out.colors[i] = color } }
+    // A color map can make these any of the others.
+    for name in ["bg1", "tx1", "bg2", "tx2"] { out.colors.push(s.named(name) ?? drawing.BLACK) }
+    let first = drawing_charts.COLOR_SLOTS.len()
+    out.background = first
+    out.text = first + 1
+    out.second_background = first + 2
+    out.second_text = first + 3
+    for is_major in [true, false] {
+        let own: view slide_files.Fonts = if is_major { s.theme.major } else { s.theme.minor }
+        let fonts = drawing_charts.Fonts { latin: own.latin.clone(), east_asian: own.east_asian.clone(), complex: own.complex.clone() }
+        if is_major { out.major = fonts } else { out.minor = fonts }
+    }
+    out
+}
+
 /// Draws the chart in a part into a box that starts at the origin.
 fn Drawer.draw_chart(mut d: Drawer, r: slide_files.Reading, part: str, w: f64, h: f64, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
-    // Thousands of frames can show one large chart.
-    if !d.afford(CHART_COST) { return }
-    let .Some(chart) = slide_files.Chart.open(r, mut d.notes, part) else { return }
-    if !d.afford(reading_cost(chart)) { return }
+    // Thousands of frames can show one large chart, and reading it takes as long as drawing.
+    if !d.spend(CHART_COST) {
+        d.notes.add("The charts of this slide have too much in them to draw it all.")
+        return
+    }
+    let .Some(root) = r.tree_of(part) else {
+        d.notes.add("A chart could not be read.")
+        return
+    }
     let own = r.at(part)
-    let whole = drawing.Rect.new(0.0, 0.0, w, h)
-    let look = slide_files.read_box(own, mut d.notes, chart.root)
-    d.paint_box(own, look, whole, mut out)
-    let base = chart.base_text(own, mut d.notes)
-    let pad = std.f64.clamp(std.f64.min(w, h) * 0.02, 2.0, 8.0)
-    let c = ChartRoom { whole, room: drawing.Rect.new(pad, pad, std.f64.max(w - pad * 2.0, 1.0), std.f64.max(h - pad * 2.0, 1.0)), pad }
-    if chart.title_settings(own, mut d.notes, base) is .Some(title) { d.draw_title(own, chart, title, mut c, mut out) }
-    d.draw_legend(own, chart, base, mut c, mut out)
-
-    if !chart.groups.any({ g => !g.kind.is_round() }) {
-        for g in 0..chart.groups.len() { d.draw_pie(own, chart, g, base, c, mut out) }
-    } else if chart.groups.any({ g => g.kind == .Radar }) {
-        for g in 0..chart.groups.len() { if chart.groups[g].kind == .Radar { d.draw_radar(own, chart, g, base, c.room, mut out) } }
-    } else { d.draw_plot(own, chart, base, c, mut out) }
+    let scheme = chart_scheme(r.chain.scheme)
+    if own.theme_override() is .Some(theme) { scheme.take_theme(drawing_charts.Element { tree: theme.tree, id: theme.id }) }
+    let chart = drawing_charts.Chart.read(drawing_charts.Element { tree: root.tree, id: root.id }, scheme)
+    if chart.is_empty() && chart.notes.is_empty() { chart.notes.push("A chart of an unusual type is not drawn.") }
+    for fill in mut chart.pictures { fill.shown = d.shown_picture(own, fill) }
+    std.mem.swap(mut d.pen.fonts, mut d.fonts)
+    std.mem.swap(mut d.pen.pictures, mut d.pictures)
+    d.pen.spare = d.spare
+    d.pen.notes.clear()
+    d.pen.draw(chart, drawing.Rect.new(0.0, 0.0, w, h), mut out)
+    d.spare = d.pen.spare
+    std.mem.swap(mut d.pen.fonts, mut d.fonts)
+    std.mem.swap(mut d.pen.pictures, mut d.pictures)
+    for note in d.pen.notes { d.notes.add(note) }
 }
 
-/// What a chart costs of [[Drawer.spare]], a point of it, and a label, next to the characters of that.
 const CHART_COST: u64 = 200
-const POINT_COST: u64 = 4
-const LABEL_COST: u64 = 60
 
-/// Takes from what the drawing may still cost, or says that something is missing.
-fn Drawer.afford(mut d: Drawer, cost: u64) -> bool {
-    if d.spend(cost) { return true }
-    d.notes.add("The charts of this slide have too much in them to draw it all.")
-    d.spare = 0
-    false
-}
-
-fn reading_cost(c: slide_files.Chart) -> u64 {
-    let sum = c.categories.len()
-    for g in c.groups { for s in g.series { sum += s.values.len() + s.name.len() } }
-    sum
-}
-
-fn point_cost(look: slide_files.ChartLook) -> u64 { if look.fill is .Gradient(g) { POINT_COST + g.stops.len() } else { POINT_COST } }
-
-fn Drawer.draw_title(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, title: slide_files.ChartTitle, mut c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
-    if !d.afford(title.text.len()) { return }
-    let set = d.set_title(r, chart, title, c.room.w)
-    let at = drawing.Point.at(c.room.x + (c.room.w - set.w) / 2.0, c.room.y)
-    if title.place is .Some(place) { at = place.corner(c.whole.w, c.whole.h) ?? at }
-    let used = set.h + c.pad
-    out.push(in_place(drawing.Transform.translate(at.x, at.y), set.ops.clone()))
-    if title.is_over_plot { return }
-    c.room.y += used
-    c.room.h = std.f64.max(c.room.h - used, 1.0)
-}
-
-/// A piece of a ring. The angles are in radians, clockwise from the top.
-@derive(Copy)
-struct Slice { center: drawing.Point, outer: f64, inner: f64, from: f64, to: f64 }
-
-fn Slice.at(s: Slice, radius: f64, part: f64) -> drawing.Point {
-    let angle = s.from + (s.to - s.from) * part
-    drawing.Point.at(s.center.x + radius * std.f64.sin(angle), s.center.y - radius * std.f64.cos(angle))
-}
-
-/// How many straight lines its curve is made of.
-fn Slice.steps(s: Slice) -> u64 { std.f64.clamp(std.f64.ceil(std.f64.abs(s.to - s.from) / 0.03), 1.0, 400.0).to_u64() }
-
-fn Slice.to_path(s: Slice) -> drawing.Path {
-    let steps = s.steps()
-    let is_whole = std.f64.abs(s.to - s.from) > std.f64.PI * 2.0 - 1e-4
-    let path = drawing.Path {}
-    for i in 0..=steps {
-        let p = s.at(s.outer, i.to_f64() / steps.to_f64())
-        if i == 0 { path.move_to(p.x, p.y) } else { path.line_to(p.x, p.y) }
+/// Finds the picture of a fill in a chart.
+fn Drawer.shown_picture(mut d: Drawer, r: slide_files.Reading, fill: drawing_charts.PictureFill) -> Option<drawing_charts.ShownPicture> needs { drawing_fonts.FontFiles } {
+    let .Some(link) = r.links.part(fill.relation) else { return .None }
+    let part = link.to_owned()
+    let changes: Vec<slide_files.Recolor> = []
+    if fill.without is .Some(color) { changes.push(.Without(color)) }
+    for change in fill.changes {
+        changes.push(match change {
+            .Grayscale => .Grayscale
+            .BlackAndWhite(from) => .BlackAndWhite(from)
+            .Duotone(dark, bright) => .Duotone(dark, bright)
+            .Luminance { brightness, contrast } => .Luminance(slide_files.Luminance { brightness, contrast })
+        })
     }
-    if s.inner > 0.0 {
-        for i in 0..=steps {
-            let p = s.at(s.inner, (steps - i).to_f64() / steps.to_f64())
-            if i == 0 && is_whole {
-                path.close()
-                path.move_to(p.x, p.y)
-            } else { path.line_to(p.x, p.y) }
-        }
-    } else if !is_whole { path.line_to(s.center.x, s.center.y) }
-    path.close()
-    path
-}
-
-/// A label of a slice that is drawn when all slices are.
-struct SliceLabel { text: str, settings: slide_files.LabelSettings, slice: Slice, color: drawing.Color }
-
-fn Drawer.draw_pie(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, g: u64, base: slide_files.RunProps, c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
-    let group: view slide_files.ChartGroup = chart.groups[g]
-    let area = c.room
-    if slide_files.manual_layout(chart.plot_area()) is .Some(place) { area = place.area(c.whole.w, c.whole.h) ?? area }
-    let look = slide_files.read_box(r, mut d.notes, chart.plot_area())
-    d.paint_box(r, look, area, mut out)
-    let is_ring = group.kind == .Doughnut
-    let rings = if is_ring { group.series.len() } else { std.num.min(group.series.len(), 1) }
-    let settings: Vec<Option<slide_files.LabelSettings>> = []
-    let is_outside = false
-    for s in 0..rings {
-        let own = chart.label_settings(r, mut d.notes, slide_files.SeriesPlace { group: g, series: s }, base)
-        if own is .Some(l) { if l.position == .Some("outEnd") || (!is_ring && l.position.is_none() && l.shows_category) { is_outside = true } }
-        settings.push(own)
-    }
-    let radius = std.f64.min(area.w, area.h) / 2.0 * if is_outside { 0.74 } else { 0.96 }
-    let center = drawing.Point.at(area.x + area.w / 2.0, area.y + area.h / 2.0)
-    let cut = chart.slices(group)
-    let thickness = radius * (1.0 - cut.hole) / std.num.max(rings, 1).to_f64()
-    let labels: Vec<SliceLabel> = []
-    for s in 0..rings {
-        let series: view slide_files.ChartSeries = group.series[s]
-        let total: f64 = 0.0
-        for v in series.values { if v is .Some(own) { total += std.f64.abs(own) } }
-        if !(total > 0.0 && total < std.f64.INFINITY) { continue }
-        let inner = if is_ring { radius * cut.hole + thickness * s.to_f64() } else { 0.0 }
-        let ring = Slice { center, inner, outer: if is_ring { inner + thickness } else { radius }, from: cut.first_angle * std.f64.PI / 180.0, to: 0.0 }
-        for i in 0..series.values.len() {
-            let .Some(value) = series.values[i] else { continue }
-            let share = std.f64.abs(value) / total
-            ring.to = ring.from + share * std.f64.PI * 2.0
-            let at = slide_files.SeriesPlace { group: g, series: s }
-            let look = chart.look(r, mut d.notes, at, .Some(i))
-            if !d.afford(point_cost(look) + ring.steps() * 2) { break }
-            let push = radius * chart.explosion(series, i) * 0.5
-            let middle = (ring.from + ring.to) / 2.0
-            let slice = Slice { center: drawing.Point.at(center.x + push * std.f64.sin(middle), center.y - push * std.f64.cos(middle)), ..ring }
-            let outer = slice.outer
-            d.paint(r, look, slice.to_path(), drawing.Rect.new(slice.center.x - outer, slice.center.y - outer, outer * 2.0, outer * 2.0), mut out)
-            if settings[s] is .Some(common) {
-                if chart.point_label(r, mut d.notes, common, at, i, .Some(share)) is .Some(label) {
-                    if d.afford(LABEL_COST + label.text.len()) { labels.push(SliceLabel { text: label.text.clone(), settings: label.settings.clone(), slice, color: d.color_behind(r, look) }) }
-                }
-            }
-            ring.from = ring.to
-        }
-    }
-    for l in labels { d.write_slice_label(r, l, mut out) }
-}
-
-fn Drawer.write_slice_label(mut d: Drawer, r: slide_files.Reading, l: SliceLabel, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
-    let style = chart_style(r, l.settings.run)
-    let (w, h) = d.size_of(style, l.text)
-    let s = l.slice
-    // Whether the text has room in the slice at 0.68 of its radius.
-    let fits = (s.to - s.from) * s.outer * 0.68 > std.f64.min(w, h * 2.0) * 1.1 && s.outer - s.inner > h * 1.2
-    let (radius, is_inside) = if s.inner > 0.0 { ((s.inner + s.outer) / 2.0, true) } else {
-        match l.settings.position ?? "bestFit" {
-            "ctr" => (s.outer * 0.55, true)
-            "inEnd" => (s.outer - std.f64.max(w, h) * 0.6, true)
-            "outEnd" => (s.outer, false)
-            _ if !l.settings.shows_category && fits => (s.outer * 0.68, true)
-            _ => (s.outer, false)
-        }
-    }
-    let at = s.at(radius, 0.5)
-    if !is_inside {
-        let middle = (s.from + s.to) / 2.0
-        at.x += std.f64.sin(middle) * (w / 2.0 + 4.0)
-        at.y -= std.f64.cos(middle) * (h / 2.0 + 4.0)
-    } else if !l.settings.has_color { style.color = slide_files.readable_on(l.color) }
-    d.write(style, l.text, at, .Center, mut out)
-}
-
-/// The rays of a radar chart.
-@derive(Copy)
-struct Radar { center: drawing.Point, radius: f64, count: u64 }
-
-fn Radar.angle(a: Radar, index: u64) -> f64 { std.f64.PI * 2.0 * index.to_f64() / a.count.to_f64() }
-
-fn Radar.at(a: Radar, index: u64, far: f64) -> drawing.Point {
-    let angle = a.angle(index)
-    let radius = a.radius * within_reach(far)
-    drawing.Point.at(a.center.x + radius * std.f64.sin(angle), a.center.y - radius * std.f64.cos(angle))
-}
-
-/// A closed line through one point on each ray that has one.
-fn Radar.ring(a: Radar, places: [Option<f64>]) -> drawing.Path {
-    let path = drawing.Path {}
-    for i in 0..places.len() {
-        let .Some(far) = places[i] else { continue }
-        let p = a.at(i, far)
-        if path.is_empty() { path.move_to(p.x, p.y) } else { path.line_to(p.x, p.y) }
-    }
-    if !path.is_empty() { path.close() }
-    path
-}
-
-fn Drawer.draw_radar(mut d: Drawer, r: slide_files.Reading, chart: slide_files.Chart, g: u64, base: slide_files.RunProps, room: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
-    let group: view slide_files.ChartGroup = chart.groups[g]
-    let axis = chart.radar_axis(group)
-    let style = chart_style(r, base)
-    let line = d.line_height(style)
-    let radar = Radar {
-        center: drawing.Point.at(room.x + room.w / 2.0, room.y + room.h / 2.0), count: std.num.max(chart.categories.len(), 3),
-        radius: std.f64.max(std.f64.min(room.w, room.h) / 2.0 - line * 1.6, 4.0),
-    }
-    let grid = d.settled_line(r, chart.grid_line(r, mut d.notes, axis) ?? slide_files.plain_grid_line())
-    let ticks = axis.ticks()
-    for tick in ticks {
-        if !d.afford(radar.count) { break }
-        draw_line(grid, radar.ring(Vec.filled(radar.count, Option<f64>.Some(axis.fraction(tick)))), mut out)
-    }
-    let ray = drawing.Stroke { color: grid.paint.color() ?? drawing.Color.rgb(217, 217, 217), width: 0.5 }
-    for i in 0..chart.categories.len() {
-        if !d.afford(LABEL_COST + chart.categories[i].len()) { break }
-        let p = radar.at(i, 1.0)
-        out.push(drawing.Op.line(radar.center, p, ray))
-        let (across, up) = (std.f64.sin(radar.angle(i)), std.f64.cos(radar.angle(i)))
-        let side = if std.f64.abs(across) < 0.1 { Side.Center } else if across > 0.0 { Side.Left } else { Side.Right }
-        d.write(style, chart.categories[i], drawing.Point.at(p.x + across * 5.0, p.y - up * line * 0.9), side, mut out)
-    }
-    let is_filled = chart.is_filled_radar(group)
-    for s in 0..group.series.len() {
-        let at = slide_files.SeriesPlace { group: g, series: s }
-        let look = chart.look(r, mut d.notes, at, .None)
-        if !d.afford(point_cost(look) + radar.count) { break }
-        let series: view slide_files.ChartSeries = group.series[s]
-        let places: Vec<Option<f64>> = []
-        for v in series.values { places.push(if v is .Some(own) { .Some(axis.fraction(own)) } else { .None }) }
-        let path = radar.ring(places)
-        if is_filled { d.fill(r, look.fill, path, room, .Normal, mut out) }
-        draw_line(d.settled_line(r, look.line.clone()), path, mut out)
-        let .Some(marker) = chart.marker(r, mut d.notes, at) else { continue }
-        for i in 0..places.len() {
-            let .Some(far) = places[i] else { continue }
-            if !d.afford(point_cost(marker.look)) { break }
-            d.push_marker(r, marker, radar.at(i, far), mut out)
-        }
-    }
-    if axis.is_deleted { return }
-    let small = chart_style(r, slide_files.chart_text(r, mut d.notes, base, chart.at(axis.id)))
-    let names = axis.tick_labels()
-    for i in 0..ticks.len() {
-        let p = radar.at(0, axis.fraction(ticks[i]))
-        if d.afford(LABEL_COST + names[i].len()) { d.write(small, names[i], drawing.Point.at(p.x - 4.0, p.y), .Right, mut out) }
-    }
+    .Some(d.look_of(r, slide_files.PictureFill { part, changes, source: fill.source, target: fill.target, tile: .None, opacity: 1.0 })?)
 }

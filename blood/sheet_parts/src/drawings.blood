@@ -67,8 +67,17 @@ pub fn slicer_name(x: office_files.Xml, anchor: office_files.NodeId) -> Option<s
     .Some(short_name(unescape_text(x.attr(own?, "name")?)))
 }
 
-/// Newer kinds of content come with a picture of themselves for older programs.
-fn content_of(x: office_files.Xml, anchor: office_files.NodeId) -> Option<office_files.NodeId> {
+/// The id of the relation to a chart of the kinds that came with Office 2016, such as a waterfall. Older programs see a text
+/// box instead, which says that they can't show it.
+pub fn newer_chart_id(x: office_files.Xml, anchor: office_files.NodeId) -> Option<str> {
+    let data = x.path(anchor, ["AlternateContent", "Choice", "graphicFrame", "graphic", "graphicData"])?
+    if !(x.attr(data, "uri") ?? "").contains("chartex") { return .None }
+    x.rel_id(x.child(data, "chart")?, "id")
+}
+
+/// The picture, shape, group or frame in an entry of a drawing. Newer kinds of content come with a picture of themselves for
+/// older programs, which counts here.
+pub fn content_of(x: office_files.Xml, anchor: office_files.NodeId) -> Option<office_files.NodeId> {
     let at = x.first_element(anchor)
     while at is .Some(e) {
         match x.tag(e) {
@@ -143,6 +152,8 @@ pub fn read_drawings_with(
         let .Some(content) = content_of(x, anchor) else { continue }
         let kind: sheet_model.DrawingKind = if slicer_name(x, anchor) is .Some(name) {
             .Slicer(std.Box.new(sheet_model.Slicer.named(name)))
+        } else if newer_chart_id(x, anchor).is_some() {
+            .Other("a chart of a newer kind")
         } else {
             match x.tag(content) {
                 "pic" => read_picture(x, content, links)

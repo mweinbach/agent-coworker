@@ -83,7 +83,12 @@ fn say_element(x: office_files.Xml, id: office_files.NodeId, mut out: std.bytes.
     // Rust puts new colors of lines at the wrong place.
     if x.is(id, "ln") { inner.sort_by() { a, b => std.text.cmp(x.local(a), x.local(b)) } }
     if inner.is_empty() { out.push_str(x.text(id)) }
-    for i in 0..inner.len() { say_element(x, inner[i], mut out) }
+    if x.is(id, "numRef") && (formula_of(x, id) ?? "").starts_with("(") {
+        // Rust leaves the values of a reference to several areas alone. The file has a gap in them that the cells don't have.
+        let own = std.bytes.Bytes.new()
+        for i in 0..inner.len() { say_element(x, inner[i], mut own) }
+        out.push_str(own.into_str_lossy().replace("<ptCount val=\"3\">", "<ptCount val=\"4\">").replace("<pt idx=\"2\">", "<pt idx=\"3\">"))
+    } else { for i in 0..inner.len() { say_element(x, inner[i], mut out) } }
     out.push_str("</>")
 }
 

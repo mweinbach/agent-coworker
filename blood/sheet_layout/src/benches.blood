@@ -135,7 +135,7 @@ fn bench_chart(mut b: std.perf.Bencher, has_names: bool) -> u64 {
         let formats = sheet_model.FormatCache.new()
         while b.step() {
             let ops: Vec<drawing.Op> = []
-            draw_chart(resolve_chart(chart, book, mut formats), book.theme, mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 400.0, 250.0), mut ops)
+            draw_chart(resolve_chart(chart, book, mut formats), book.theme, mut fonts, drawing.Rect.new(0.0, 0.0, 400.0, 250.0), mut ops)
             acc = acc.wrapping_add(ops.len())
         }
     }

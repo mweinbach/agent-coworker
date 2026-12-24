@@ -1,0 +1,264 @@
+// What draws charts: its fonts, its texts, and what a drawing may still cost.
+
+namespace drawing_charts
+
+/// Draws charts, and keeps the layouts of their texts for the next drawing. Make one and keep it.
+///
+/// Whoever has fonts and pictures of their own already can lend them with [[std.mem.swap]] for the time of a drawing.
+pub struct Pen {
+    pub fonts: drawing_text.TextFonts
+    /// Those that patterns make. A page with charts needs them.
+    pub pictures: drawing.Pictures
+    /// What the drawings since the last [[Pen.begin]] left out, in plain words.
+    pub notes: Vec<str> = []
+    /// How much more may be drawn, in a rough unit: about 4 for a point and 60 for a label.
+    pub spare: u64 = std.u64.MAX
+    priv texts: TextMemory
+    /// The pictures of the chart in hand.
+    priv shown: Vec<PictureFill> = []
+}
+
+pub fn Pen.new(move fonts: drawing_text.TextFonts) -> Pen { Pen { fonts, pictures: drawing.Pictures.new(), texts: TextMemory.new() } }
+
+/// A pen without fonts of its own, for someone who lends it some.
+pub fn Pen.empty() -> Pen { Pen.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())) }
+
+/// Starts a page. `spare` is how much may be drawn on it.
+pub fn Pen.begin(mut d: Pen, spare: u64) {
+    d.texts.begin()
+    d.notes.clear()
+    d.spare = spare
+}
+
+/// What a chart costs of [[Pen.spare]], a point of it, and a label, next to the characters of that.
+const CHART_COST: u64 = 200
+const POINT_COST: u64 = 4
+const LABEL_COST: u64 = 60
+
+/// Takes from what the drawing may still cost, or says that something is missing.
+fn Pen.afford(mut d: Pen, cost: u64) -> bool {
+    if cost <= d.spare {
+        d.spare -= cost
+        return true
+    }
+    add_note(mut d.notes, "The charts here have too much in them to draw it all.")
+    d.spare = 0
+    false
+}
+
+/// Which side of a text is at the point that it's drawn at.
+@derive(Copy, Eq)
+enum Side { Left, Center, Right }
+
+/// Gives the place of the layout in the memory. Without a width it's not wrapped.
+fn Pen.set_words(mut d: Pen, style: drawing_text.TextStyle, text: str, width: Option<f64>, align: drawing_text.Align) -> u64 needs { drawing_fonts.FontFiles } {
+    let options = drawing_text.ParagraphOptions { width, align, right_to_left: is_right_to_left(text) }
+    d.texts.set(mut d.fonts, [drawing_text.TextRun { text: text.clone(), style: style.clone() }], options)
+}
+
+/// Whether the first letter with a direction goes from right to left.
+fn is_right_to_left(text: str) -> bool {
+    for c in text.chars() {
+        // Hebrew, Arabic and what is next to them.
+        if (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc) { return c < 0x660 || c > 0x669 }
+        if is_letter(c) || (c >= 0xc0 && c < 0x590) || c >= 0x900 && c < 0x2000 || c >= 0x3040 { return false }
+    }
+    false
+}
+
+/// The width and height of text that isn't wrapped.
+fn Pen.size_of(mut d: Pen, style: drawing_text.TextStyle, text: str) -> (f64, f64) needs { drawing_fonts.FontFiles } {
+    let at = d.set_words(style, text, .None, .Left)
+    (d.texts.all[at].layout.width, d.texts.all[at].layout.height)
+}
+
+fn Pen.width_of(mut d: Pen, style: drawing_text.TextStyle, text: str) -> f64 needs { drawing_fonts.FontFiles } {
+    let (w, _) = d.size_of(style, text)
+    w
+}
+
+fn Pen.line_height(mut d: Pen, style: drawing_text.TextStyle) -> f64 needs { drawing_fonts.FontFiles } {
+    let (_, h) = d.size_of(style, "Ag")
+    h
+}
+
+/// The width of the widest one. Of more than a few hundred only the longest are looked at.
+fn Pen.widest_of(mut d: Pen, style: drawing_text.TextStyle, texts: Vec<str>) -> f64 needs { drawing_fonts.FontFiles } {
+    let widest: f64 = 0.0
+    let longest: u64 = 0
+    if texts.len() > MAX_MEASURED { for text in texts { longest = std.num.max(longest, text.len()) } }
+    let measured: u64 = 0
+    for text in texts {
+        if text.len() * 5 < longest * 4 { continue }
+        widest = std.f64.max(widest, d.width_of(style, text))
+        measured += 1
+        if measured >= MAX_MEASURED { break }
+    }
+    widest
+}
+
+const MAX_MEASURED: u64 = 400
+/// Longer names are cut before they're measured. No label has room for so much.
+const LONG_NAME: u64 = 2000
+
+/// Text in one line that is cut with an ellipsis where its room ends.
+fn Pen.shortened(mut d: Pen, style: drawing_text.TextStyle, given: str, room: f64) -> str needs { drawing_fonts.FontFiles } {
+    let text = cut_text(given, LONG_NAME)
+    if text.len() == given.len() && d.width_of(style, text) <= room + 0.5 { return text }
+    let ends: Vec<u64> = [0]
+    for i in 1..text.len() { if text.is_char_boundary(i) { ends.push(i) } }
+    // The longest start that fits.
+    let (low, high): (u64, u64) = (0, ends.len() - 1)
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if d.width_of(style, "${text[..ends[middle]].trim_view()}…") <= room { low = middle } else { high = middle - 1 }
+    }
+    "${text[..ends[low]].trim_view()}…"
+}
+
+/// Text in at most so many lines of a width. What is too much is cut. Gives the place of the layout.
+fn Pen.set_lines(mut d: Pen, style: drawing_text.TextStyle, given: str, width: f64, lines: u64, align: drawing_text.Align) -> u64 needs { drawing_fonts.FontFiles } {
+    let text = cut_text(given, LONG_NAME)
+    let at = d.set_words(style, text, .Some(width), align)
+    let most = std.num.max(lines, 1)
+    if d.texts.all[at].layout.lines.len() <= most { return at }
+    let start = d.texts.all[at].layout.lines[most - 1].start
+    let last = d.shortened(style, text[text.floor_char_boundary(std.num.min(start, text.len()))..].trim(), width * 0.98)
+    // The last line is cut, even when all of it would fit without the lines that come after.
+    if !last.ends_with("…") { last = "$last…" }
+    d.set_words(style, "${text[..text.floor_char_boundary(std.num.min(start, text.len()))]}$last", .Some(width), align)
+}
+
+/// Draws text so that one side of its box is at a point, and the middle of its height too.
+fn Pen.write(mut d: Pen, style: drawing_text.TextStyle, text: str, at: drawing.Point, side: Side, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let (w, h) = d.size_of(style, text)
+    let set = d.set_words(style, text, .Some(w + 1.0), .Center)
+    d.texts.all[set].layout.draw(drawing.Point.at(at.x - side.share() * w, at.y - h / 2.0), mut out)
+}
+
+/// How much of the text is to the left of its point.
+fn Side.share(s: Side) -> f64 { match s { .Left => 0.0, .Center => 0.5, .Right => 1.0 } }
+
+/// Draws text that is turned around a point.
+fn Pen.write_turned(mut d: Pen, style: drawing_text.TextStyle, text: str, at: drawing.Point, degrees: f64, side: Side, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let ops: Vec<drawing.Op> = []
+    d.write(style, text, drawing.Point {}, side, mut ops)
+    out.push(in_place(drawing.Transform.rotate(degrees).then(drawing.Transform.translate(at.x, at.y)), ops))
+}
+
+/// Finished text at the origin, and its size.
+struct SetText { ops: Vec<drawing.Op> = [], w: f64 = 0.0, h: f64 = 0.0 }
+
+/// Lays out paragraphs with looks of their own in at most this width.
+fn Pen.set_rich(mut d: Pen, text: RichText, width: f64) -> SetText needs { drawing_fonts.FontFiles } {
+    let all: Vec<Vec<drawing_text.TextRun>> = []
+    let natural: f64 = 0.0
+    let has_directions: Vec<bool> = []
+    for line in text.lines {
+        let runs: Vec<drawing_text.TextRun> = [drawing_text.TextRun { text: r.text.clone(), style: r.style.clone() } for r in line.runs]
+        let plain = ""
+        for run in runs { plain.push(run.text) }
+        let is_rtl = is_right_to_left(plain)
+        let at = d.texts.set(mut d.fonts, runs, drawing_text.ParagraphOptions { right_to_left: is_rtl })
+        natural = std.f64.max(natural, d.texts.all[at].layout.width)
+        all.push(runs)
+        has_directions.push(is_rtl)
+    }
+    let out = SetText { w: std.f64.min(natural, std.f64.max(width, 1.0)) + 1.0 }
+    for i in 0..all.len() {
+        let options = drawing_text.ParagraphOptions { width: .Some(out.w), align: text.lines[i].align, right_to_left: has_directions[i] }
+        if all[i].is_empty() && i > 0 && !text.lines[i - 1].runs.is_empty() { options.empty_style = text.lines[i - 1].runs[0].style.clone() }
+        let at = d.texts.set(mut d.fonts, all[i], options)
+        d.texts.all[at].layout.draw(drawing.Point.at(0.0, out.h), mut out.ops)
+        out.h += d.texts.all[at].layout.height
+    }
+    out
+}
+
+/// Letters below each other.
+fn stacked(text: RichText) -> RichText {
+    let out = RichText {}
+    for line in text.lines {
+        let own = RichLine { align: .Center }
+        for run in line.runs {
+            let letters = ""
+            for c in run.text.chars() {
+                if !letters.is_empty() || !own.runs.is_empty() { letters.push("\n") }
+                letters.push_scalar(c)
+            }
+            own.runs.push(RichRun { text: letters, style: run.style.clone() })
+        }
+        out.lines.push(own)
+    }
+    out
+}
+
+/// Finished text with its angle and its background. `turn` is the angle that it has without one of its own.
+fn Pen.set_title(mut d: Pen, title: Title, turn: f64, room: drawing.Point) -> SetText needs { drawing_fonts.FontFiles } {
+    let degrees = title.angle ?? turn
+    let radians = degrees * std.f64.PI / 180.0
+    let (sin, cos) = (std.f64.abs(std.f64.sin(radians)), std.f64.abs(std.f64.cos(radians)))
+    let is_upright = sin > cos
+    let set = d.set_rich(if title.is_stacked { stacked(title.text) } else { title.text }, if is_upright { room.y } else { room.x })
+    if title.look.fill.is_none() && title.look.line.paint.is_none() && degrees == 0.0 { return set }
+    let ops: Vec<drawing.Op> = []
+    d.paint_box(title.look, drawing.Rect.new(0.0, 0.0, set.w, set.h), mut ops)
+    for op in set.ops { ops.push(op.clone()) }
+    if degrees == 0.0 { return SetText { ops, w: set.w, h: set.h } }
+    let (w, h) = (set.w * cos + set.h * sin, set.w * sin + set.h * cos)
+    let turned = drawing.Transform.translate(-set.w / 2.0, -set.h / 2.0).then(drawing.Transform.rotate(degrees)).then(drawing.Transform.translate(w / 2.0, h / 2.0))
+    SetText { ops: [in_place(turned, ops)], w, h }
+}
+
+/// The fill and the line of the chart, the plot area or the legend.
+fn Pen.paint_box(mut d: Pen, look: Look, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    if look.fill.is_none() && look.line.paint.is_none() { return }
+    if area.to_path() is .Some(path) { d.paint(look, path, area, mut out) }
+}
+
+/// Fills a path and draws its line.
+fn Pen.paint(mut d: Pen, look: Look, path: drawing.Path, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    d.fill(look.fill, path, area, mut out)
+    d.trace(look.line, path, mut out)
+}
+
+fn Pen.fill(mut d: Pen, paint: Paint, path: drawing.Path, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    fill_path(paint, d.shown, path, area, .Normal, mut d.pictures, mut d.spare, mut out)
+}
+
+fn Pen.trace(d: Pen, line: Line, path: drawing.Path, mut out: Vec<drawing.Op>) { draw_line(line, d.shown, path, mut out) }
+
+fn Pen.straight(d: Pen, line: Line, from: drawing.Point, to: drawing.Point, mut out: Vec<drawing.Op>) {
+    let path = drawing.Path {}
+    push_polygon(mut path, [(from.x, from.y), (to.x, to.y)], .Open)
+    d.trace(line, path, mut out)
+}
+
+/// The color that is behind a label on something with this look.
+fn Pen.color_behind(d: Pen, look: Look) -> drawing.Color {
+    if look.fill.color(d.shown) is .Some(color) { return color }
+    look.line.paint.color(d.shown) ?? drawing.BLACK
+}
+
+fn point_cost(look: Look) -> u64 { if look.fill is .Gradient(g) { POINT_COST + g.stops.len() } else { POINT_COST } }
+
+/// Where the corner of a title or legend goes in a chart of this size, when someone put it there. `usual` is where it would be.
+fn Place.corner(p: Place, whole: drawing.Rect, usual: drawing.Point) -> drawing.Point {
+    if p.is_from_edge {
+        let (.Some(x), .Some(y)) = (p.x, p.y) else { return usual }
+        return drawing.Point.at(whole.x + x * whole.w, whole.y + y * whole.h)
+    }
+    // Without a mode the numbers are how far it's moved.
+    drawing.Point.at(usual.x + (p.x ?? 0.0) * whole.w, usual.y + (p.y ?? 0.0) * whole.h)
+}
+
+/// The rectangle in a chart, when all of it is stated.
+fn Place.area(p: Place, whole: drawing.Rect) -> Option<drawing.Rect> { .Some(drawing.Rect.new(whole.x + p.x? * whole.w, whole.y + p.y? * whole.h, p.w? * whole.w, p.h? * whole.h)) }
+
+/// What is left of the chart for the plot, and the chart itself.
+struct ChartRoom { whole: drawing.Rect, room: drawing.Rect, pad: f64 }
+
+/// The box between two corners.
+fn box_between(p: drawing.Point, q: drawing.Point) -> drawing.Rect {
+    drawing.Rect.new(std.f64.min(p.x, q.x), std.f64.min(p.y, q.y), std.f64.abs(p.x - q.x), std.f64.abs(p.y - q.y))
+}

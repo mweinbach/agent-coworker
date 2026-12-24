@@ -34,6 +34,8 @@ fn check_workbook_text() fails { sheet_parts.Error } {
     let _ = sheet_parts.write_csv(book, sheet, "a.csv", .Shown)?
     let _ = sheet_parts.passing(book, sheet, sheet_model.Table {}, 45000.0) { _ => true }
     let area = sheet_model.Area.cell(0, 0)
+    let left: u64 = 1000
+    let _ = sheet_parts.chart_cells(book, "a!A1:A2", mut left)
     let _ = sheet_parts.workbook_text(book).len() + sheet_parts.overview(book) { _ => "" }.len()
     let _ = sheet_parts.formats(book, sheet, area).len() + sheet_parts.grid(book, sheet, area, .Values, 1000).text.len()
     let _ = sheet_parts.find_text(book, "a", .None, 10).len() + sheet_parts.find(book, 0, "a", progress).cells.len()

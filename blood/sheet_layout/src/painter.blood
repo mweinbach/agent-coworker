@@ -24,6 +24,30 @@ struct Painter {
     notes: std.BTreeSet<str> = std.BTreeSet.new()
     /// How much text the drawing has so far.
     text_bytes: u64 = 0
+    /// The charts of the file, by their parts.
+    charts: std.BTreeMap<str, ReadChart> = std.BTreeMap.new()
+    /// What was drawn from the file, by the number of the sheet and that of the drawing.
+    kept: std.BTreeMap<str, KeptDrawing> = std.BTreeMap.new()
+    /// The drawing part of the sheet, and how many were opened so far.
+    open: Option<OpenDrawing> = .None
+    open_count: u64 = 0
+    /// Draws charts, and shapes as on slides. Both borrow the fonts.
+    pen: Option<drawing_charts.Pen> = .None
+    slides: Option<slide_layout.Drawer> = .None
+    /// The pictures that were copied from `slides`, for one of its ages.
+    taken: std.BTreeMap<u64, drawing.PictureId> = std.BTreeMap.new()
+    taken_age: u64 = 0
+    /// The sheet and cell of the drawing in hand, for notes.
+    place: str = ""
+}
+
+/// Forgets pictures once too much of them is old, with all that names them. Do this only between drawings. Gives whether it did.
+fn Painter.make_room(mut p: Painter) -> bool {
+    if !p.pictures.make_room() { return false }
+    p.charts.clear()
+    p.kept.clear()
+    p.taken.clear()
+    true
 }
 
 /// The last cell with content before a column that is close enough for its text to come into view.
@@ -238,7 +262,9 @@ fn Painter.drawings<S: PictureFiles>(
     mut out: Vec<drawing.Op>
 ) needs { drawing_fonts.FontFiles } {
     let sheet = book.sheets[p.looks.sheet.to_u64()]
-    for d in sheet.drawings {
+    p.open_drawing(book, files)
+    for i in 0..sheet.drawings.len() {
+        let d = sheet.drawings[i]
         let r = drawing_rect(p.metrics, d.anchor)
         r.x -= room.x
         r.y -= room.y
@@ -247,7 +273,7 @@ fn Painter.drawings<S: PictureFiles>(
         let seen = turned_bounds(r, d.setup)
         if !(seen.x < room.w && seen.y < room.h && seen.x + seen.w > 0.0 && seen.y + seen.h > 0.0) || (!is_line && !(r.w > 0.0 && r.h > 0.0)) { continue }
         let ops: Vec<drawing.Op> = []
-        p.drawing(book, mut fonts, files, d, r, mut ops)
+        p.drawing(book, mut fonts, files, i, r, mut ops)
         if seen.x >= -1.0 && seen.y >= -1.0 && seen.x + seen.w <= room.w + 1.0 && seen.y + seen.h <= room.h + 1.0 {
             out.append_move(ops)
         } else if !ops.is_empty() {
@@ -258,17 +284,29 @@ fn Painter.drawings<S: PictureFiles>(
     }
 }
 
-/// Draws one thing with its frame at `rect`.
+/// Draws one thing with its frame at `rect`, after [[Painter.open_drawing]].
 fn Painter.drawing<S: PictureFiles>(
     mut p: Painter
     book: sheet_model.Workbook
     mut fonts: drawing_text.TextFonts
     files: S
-    d: sheet_model.Drawing
+    index: u64
     rect: drawing.Rect
     mut out: Vec<drawing.Op>
 ) needs { drawing_fonts.FontFiles } {
-    let place = "${book.sheets[p.looks.sheet.to_u64()].name}!${sheet_model.cell_name(d.anchor.start.row, d.anchor.start.col)}"
+    let sheet = book.sheets[p.looks.sheet.to_u64()]
+    let d = sheet.drawings[index]
+    let place = "${sheet.name}!${sheet_model.cell_name(d.anchor.start.row, d.anchor.start.col)}"
+    p.place = place.clone()
+    match d.kind {
+        .Chart(boxed) => if p.chart_in(book, mut fonts, files, index, boxed.view().part, rect, mut out) { return }
+        .Slicer(_) => {}
+        _ => {
+            // The picture for older programs only says that they can't show the chart.
+            if p.newer_chart_at(d.name, index) is .Some(part) { if p.chart_in(book, mut fonts, files, index, part, rect, mut out) { return } }
+            else if p.entry(book, mut fonts, files, index, rect, mut out) { return }
+        }
+    }
     match d.kind {
         .Picture { part, crop } => {
             let .Some(picture) = p.pictures.find(mut fonts, files, part) else {
@@ -290,10 +328,16 @@ fn Painter.drawing<S: PictureFiles>(
             let chart = boxed.view()
             for missing in chart.missing { p.notes.insert("Not drawn at $place: $missing.") }
             let live = resolve_chart(chart, book, mut p.looks.formats)
-            draw_chart(live, book.theme, mut fonts, mut p.looks.formats, rect, mut out)
+            draw_chart(live, book.theme, mut fonts, rect, mut out)
         }
         .Shape(shape) => draw_shape(shape.view(), d.setup, unturned(rect, d.setup), book.theme.minor_font, mut fonts, mut out)
         .Slicer(slicer) => draw_slicer(slicer.view(), book.theme, mut fonts, rect, mut out)
         .Other(what) => { let _ = p.notes.insert("Not drawn at $place: $what.") }
     }
+}
+
+/// The part of a chart of the newer kinds, which older programs show another picture for.
+fn Painter.newer_chart_at(p: Painter, name: str, index: u64) -> Option<str> {
+    let .Some(open) = p.open else { return .None }
+    open.newer_chart(open.entry(index, name)?)
 }

@@ -25,9 +25,8 @@
 ///   frames. What is over it is left out, with a note. Rust has no limit there.
 /// - A diagram that shows itself ends where groups in groups end.
 /// - Decoded pictures get smaller when those of one drawing take much of 1 GiB.
-/// - A value far outside of the range of its axis, or a share of 1e300 percent, is brought to a place that can be counted with.
-///   A pie whose values have no sum isn't drawn.
+/// - Charts are drawn by `drawing_charts`, which shows more of them, see there. The newer kinds, such as waterfalls, are drawn
+///   when the file has no picture of them.
 /// - Pictures are kept in the drawer and not in the steps, see [[Drawer.has_pictures_of]].
-/// - The text of charts in a file without fonts is in Arial.
 /// - [[DrawnSlide.check]] stops to compare after four million pairs of shapes.
 namespace slide_layout

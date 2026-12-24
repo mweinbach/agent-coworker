@@ -1,0 +1,19 @@
+/// `drawing_charts`: draws charts of Office files from their XML or from a description, and the fills, lines and shadows that charts and shapes share.
+///
+/// See docs/blood-office.md.
+Package {
+    name: "drawing_charts"
+    src: "src"
+    caps: []
+    deps: [
+        Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
+        Dep { name: "drawing_text" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "office_files" }
+    ]
+    test_caps: [.Fs]
+    test_deps: [
+        Dep { name: "office_fixtures", caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,301 @@
+/// Charts of pivot tables. Their series are the columns of the table and their categories its rows, without the totals, so they
+/// change with each refresh of the table.
+namespace sheet_drawings
+
+/// Where a pivot table is: its sheet, and its place on it.
+@derive(Copy)
+struct PivotSpot { sheet: u64, at: u64 }
+
+/// The name in the source of a chart, such as `[Costs.xlsx]Report!PivotTable1`.
+struct PivotName { book: str, sheet: str, name: str }
+
+fn PivotName.parse(text: str) -> PivotName {
+    let own = text.trim()
+    let at = own.len()
+    while at > 0 && own.byte(at - 1) != '!' { at -= 1 }
+    let name = "${own[at..own.len()]}"
+    let front = "${own[0..at.saturating_sub(1)]}"
+    let end = front.len()
+    while end > 0 && front.byte(end - 1) != ']' { end -= 1 }
+    let sheet = "${front[end..front.len()]}"
+    let book = "${front[0..end]}"
+    // The quotes are around the names of both.
+    if sheet.ends_with("'") && (sheet.starts_with("'") || book.starts_with("'")) {
+        let from: u64 = if sheet.starts_with("'") { 1 } else { 0 }
+        sheet = "${sheet[from..std.num.max(sheet.len() - 1, from)]}".replace("''", "'")
+        if book.starts_with("'") { book = "${book[1..book.len()]}" }
+    }
+    PivotName { book, sheet, name }
+}
+
+fn PivotName.find(n: PivotName, book: sheet_model.Workbook) -> Option<PivotSpot> {
+    let own: Option<u32> = book.sheet_index(n.sheet)
+    let other: Option<PivotSpot> = .None
+    for i in 0..book.sheets.len() {
+        for k in 0..book.sheets[i].pivots.len() {
+            if !sheet_formulas.same_name(book.sheets[i].pivots[k].name, n.name) { continue }
+            let spot = PivotSpot { sheet: i, at: k }
+            if own == .Some(i.to_u32()) { return .Some(spot) }
+            if other.is_none() { other = .Some(spot) }
+        }
+    }
+    other
+}
+
+fn pivot_with_part(book: sheet_model.Workbook, part: str) -> Option<PivotSpot> {
+    for i in 0..book.sheets.len() {
+        for k in 0..book.sheets[i].pivots.len() { if book.sheets[i].pivots[k].part == part { return .Some(PivotSpot { sheet: i, at: k }) } }
+    }
+    .None
+}
+
+/// The element with the name of the pivot table that a chart shows.
+fn pivot_source(x: office_files.Xml) -> Option<office_files.NodeId> { x.path(x.root(), ["pivotSource", "name"]) }
+
+/// One column of a pivot table as a series.
+struct PivotSeries { column: u32, name: str }
+
+/// What the chart of a pivot table shows.
+struct PivotPlot {
+    sheet: u32
+    series: Vec<PivotSeries> = []
+    /// The rows with a point each.
+    rows: Vec<u32> = []
+    /// Their names, from the inside out. Outer ones are empty where they go on.
+    names: Vec<Vec<str>> = []
+    /// The cells with the names of the rows, and the rows with those of the columns.
+    labels: sheet_model.Area = sheet_model.Area {}
+    headers: (u32, u32)
+}
+
+const MAX_PIVOT_SERIES: u64 = 255
+
+/// Whether a line only opens a group whose lines follow.
+fn is_opening(lines: [sheet_model.PivotLine], at: u64) -> bool {
+    if at + 1 >= lines.len { return false }
+    let own = lines[at].path.len()
+    if lines[at + 1].kind != .Item || lines[at + 1].path.len() <= own { return false }
+    for i in 0..own { if lines[at + 1].path[i] != lines[at].path[i] { return false } }
+    true
+}
+
+/// How many levels a line has in common with the one before it. Their names aren't written again.
+fn common_levels(before: sheet_model.PivotLine, line: sheet_model.PivotLine) -> u64 {
+    let most = std.num.min(before.path.len(), line.path.len().saturating_sub(1))
+    let count: u64 = 0
+    while count < most && before.path[count] == line.path[count] { count += 1 }
+    count
+}
+
+/// A line with values of its own: its place among all, its names from the outside in, and how many of them are those of the point
+/// before it.
+struct PivotPoint { at: u64, names: Vec<str>, same: u64 }
+
+/// The lines that are neither totals nor openings. `label` gives the text of a level on a line.
+fn points_in(lines: [sheet_model.PivotLine], label: |u64, u64| -> str) -> Vec<PivotPoint> {
+    let out: Vec<PivotPoint> = []
+    let names: Vec<str> = []
+    let same: u64 = 0
+    for i in 0..lines.len {
+        if lines[i].kind != .Item { continue }
+        let common: u64 = if i > 0 { std.num.min(common_levels(lines[i - 1], lines[i]), names.len()) } else { 0 }
+        while names.len() > common { let _ = names.try_pop() }
+        for level in common..lines[i].path.len() { names.push(label(i, level)) }
+        same = std.num.min(same, common)
+        if is_opening(lines, i) { continue }
+        out.push(PivotPoint { at: i, names: names.clone(), same })
+        same = names.len()
+    }
+    out
+}
+
+/// For each level of the rows the column of its names, counted from the first one.
+fn label_columns(pivot: sheet_model.Pivot) -> Vec<u32> {
+    let at: u32 = 0
+    let out: Vec<u32> = []
+    for level in pivot.rows {
+        out.push(at)
+        let is_compact = match level {
+            .Field(field) => if field.to_u64() < pivot.fields.len() { pivot.fields[field.to_u64()].is_compact() } else { false }
+            .Values => pivot.compact && pivot.outline
+        }
+        if !is_compact { at += 1 }
+    }
+    out
+}
+
+/// The series and categories of a pivot table. None when its lines aren't known, or aren't those of its cells.
+fn PivotSpot.plot(spot: PivotSpot, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache) -> Option<PivotPlot> {
+    let sheet = book.sheets[spot.sheet]
+    let pivot: view sheet_model.Pivot = sheet.pivots[spot.at]
+    let area = pivot.area
+    if pivot.data.is_empty() || pivot.row_lines.is_empty() || pivot.column_lines.is_empty() { return .None }
+    if pivot.first_data_row.to_u64() + pivot.row_lines.len() != area.rows().to_u64() { return .None }
+    if pivot.first_data_col.to_u64() + pivot.column_lines.len() != area.cols().to_u64() { return .None }
+    let header = pivot.first_data_row.to_u64()
+    if header < std.num.max(pivot.columns.len(), 1) { return .None }
+    let (top, left) = (area.top + pivot.first_data_row, area.left + pivot.first_data_col)
+    let first_header = area.top + (header - std.num.max(pivot.columns.len(), 1)).to_u32()
+    let out = PivotPlot { sheet: spot.sheet.to_u32(), headers: (first_header, top - 1) }
+
+    let total = pivot.captions.grand.clone() ?? "Total"
+    if pivot.columns.is_empty() { out.series.push(PivotSeries { column: left, name: total.clone() }) } else {
+        let points = points_in(pivot.column_lines) { at, level => cell_text(book, sheet, first_header + level.to_u32(), left + at.to_u32(), mut formats) }
+        for p in points {
+            if out.series.len() == MAX_PIVOT_SERIES { break }
+            out.series.push(PivotSeries { column: left + p.at.to_u32(), name: std.text.join(p.names, " - ") })
+        }
+    }
+    let columns = label_columns(pivot)
+    let last_label = if columns.is_empty() || pivot.first_data_col == 0 { area.left } else { left - 1 }
+    if pivot.rows.is_empty() {
+        out.rows.push(top)
+        out.names.push([total])
+    } else {
+        let points = points_in(pivot.row_lines) { at, level =>
+            if level >= columns.len() { return "" }
+            cell_text(book, sheet, top + at.to_u32(), area.left + columns[level], mut formats)
+        }
+        let depth: u64 = 1
+        for p in points { depth = std.num.max(depth, p.names.len()) }
+        for _ in 0..depth { out.names.push([]) }
+        for p in points {
+            if out.rows.len() == MAX_POINTS { break }
+            out.rows.push(top + p.at.to_u32())
+            for level in 0..depth {
+                let is_inner = level + 1 == depth
+                let is_new = level < p.names.len() && (is_inner || level >= p.same)
+                out.names[depth - 1 - level].push(if is_new { p.names[level].clone() } else { "" })
+            }
+        }
+    }
+    if out.rows.is_empty() || out.series.is_empty() { return .None }
+    out.labels = sheet_model.Area { top, left: area.left, bottom: out.rows[out.rows.len() - 1], right: last_label }
+    .Some(out)
+}
+
+fn cell_text(book: sheet_model.Workbook, sheet: sheet_model.Sheet, row: u32, col: u32, mut formats: sheet_model.FormatCache) -> str {
+    let cell = sheet.cell(row, col) ?? return ""
+    book.shown(sheet, cell, mut formats).text
+}
+
+fn kept_texts(texts: [str]) -> Kept {
+    let kept = Kept { format: .None, count: texts.len, points: [] }
+    for i in 0..texts.len { if texts[i] != "" { kept.points.push(Point { index: i, text: texts[i].clone() }) } }
+    kept
+}
+
+/// A reference of a series, made where it is missing, with the kind and the cells that it should have.
+struct WantedReference { holder: str, kind: str, formula: str }
+
+@derive(Copy)
+struct MadeReference { id: office_files.NodeId, is_changed: bool }
+
+fn WantedReference.make(w: WantedReference, mut x: office_files.Xml, series: office_files.NodeId) -> MadeReference fails { Error } {
+    let holder = x.ensure(series, w.holder, SERIES_ORDER)
+    let is_changed = false
+    for part in x.elements(holder) {
+        if x.is(part, w.kind) { continue }
+        x.detach(part)
+        is_changed = true
+    }
+    let id = x.child(holder, w.kind) ?? {
+        is_changed = true
+        let made = added(mut x, "<c:${w.kind}><c:f/></c:${w.kind}>")?
+        x.append(holder, made)
+        made
+    }
+    let formula = x.ensure(id, "f", REFERENCE_ORDER)
+    if x.all_text(formula) != w.formula {
+        x.set_text(formula, w.formula)
+        is_changed = true
+    }
+    MadeReference { id, is_changed }
+}
+
+/// Gives a chart the series and categories that its pivot table has now. Says whether anything was different.
+fn PivotPlot.show(plot: PivotPlot, mut x: office_files.Xml, book: sheet_model.Workbook) -> bool fails { Error } {
+    let area = x.path(x.root(), ["chart", "plotArea"]) ?? return false
+    let places = series_places(x, area)
+    for own in places { if x.child(own.series, "xVal").is_some() { return false } }
+    let is_changed = false
+    for i in plot.series.len()..places.len() {
+        x.detach(places[i].series)
+        is_changed = true
+    }
+    let all: Vec<office_files.NodeId> = []
+    for i in 0..std.num.min(places.len(), plot.series.len()) { all.push(places[i].series) }
+    for _ in all.len()..plot.series.len() {
+        let (index, order) = free_numbers(x, area)
+        let made: office_files.NodeId = if all.is_empty() {
+            let own = first_plot(x, area) ?? return false
+            let first = first_series(mut x, own, index)?
+            x.insert_ordered(own, first, PLOT_ORDER)
+            first
+        } else {
+            let last = all[all.len() - 1]
+            let next = next_series(mut x, last, index)?
+            x.insert_after(last, next)
+            next
+        }
+        set_val(mut x, made, "order", SERIES_ORDER, .Some("$order"))
+        set_val(mut x, made, "idx", SERIES_ORDER, .Some("$index"))
+        all.push(made)
+        is_changed = true
+    }
+    if is_changed { tidy(mut x, area) }
+    let sheet = book.sheets[plot.sheet.to_u64()]
+    let first = plot.rows[0]
+    let labels = stored_name(book, SheetArea { sheet: plot.sheet, area: plot.labels })
+    for i in 0..all.len() {
+        let own = plot.series[i]
+        let header = sheet_model.Area { top: plot.headers.0, left: own.column, bottom: plot.headers.1, right: own.column }
+        let name = WantedReference { holder: "tx", kind: "strRef", formula: stored_name(book, SheetArea { sheet: plot.sheet, area: header }) }.make(mut x, all[i])?
+        if name.is_changed { is_changed = true }
+        if refresh_cache(mut x, name.id, kept_texts([own.name.clone()]), "strCache", "numCache")? { is_changed = true }
+
+        let has_levels = plot.names.len() > 1
+        let names = WantedReference { holder: "cat", kind: if has_levels { "multiLvlStrRef" } else { "strRef" }, formula: labels.clone() }.make(mut x, all[i])?
+        if names.is_changed { is_changed = true }
+        if has_levels {
+            if refresh_lines(mut x, names.id, plot.names.map { line => kept_texts(line) })? { is_changed = true }
+        } else if refresh_cache(mut x, names.id, kept_texts(plot.names[0]), "strCache", "numCache")? { is_changed = true }
+
+        let cells = sheet_model.Area { top: plot.labels.top, left: own.column, bottom: plot.labels.bottom, right: own.column }
+        let values = WantedReference { holder: "val", kind: "numRef", formula: stored_name(book, SheetArea { sheet: plot.sheet, area: cells }) }.make(mut x, all[i])?
+        if values.is_changed { is_changed = true }
+        let kept = Kept { format: .Some(book.style(sheet.style_at(first, own.column)).number_format.clone()), count: plot.rows.len(), points: [] }
+        for at in 0..plot.rows.len() {
+            let cell = sheet.cell(plot.rows[at], own.column) ?? continue
+            if cell.number() is .Some(number) { kept.points.push(Point { index: at, text: sheet_parts.format_number(number) }) }
+        }
+        if refresh_cache(mut x, values.id, kept, "numCache", "strCache")? { is_changed = true }
+    }
+    is_changed
+}
+
+/// Whether an element is a part of a series.
+fn is_in_series(x: office_files.Xml, id: office_files.NodeId) -> bool {
+    let at = x.parent(id)
+    while at is .Some(own) {
+        if x.is(own, "ser") { return true }
+        at = x.parent(own)
+    }
+    false
+}
+
+/// Brings the chart of a pivot table in line with it, also with a new name of the table or of its sheet.
+fn PivotSpot.renew(spot: PivotSpot, mut x: office_files.Xml, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache) -> bool fails { Error } {
+    let is_changed = false
+    if pivot_source(x) is .Some(id) {
+        let old = PivotName.parse(x.all_text(id))
+        let (sheet, name) = (book.sheets[spot.sheet].name.clone(), book.sheets[spot.sheet].pivots[spot.at].name.clone())
+        if old.sheet != sheet || old.name != name {
+            x.set_text(id, "${old.book}$sheet!$name")
+            is_changed = true
+        }
+    }
+    let plot = spot.plot(book, mut formats) ?? return is_changed
+    if plot.show(mut x, book)? { is_changed = true }
+    is_changed
+}

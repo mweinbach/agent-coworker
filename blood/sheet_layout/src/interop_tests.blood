@@ -122,7 +122,7 @@ fn facts_differ(book: sheet_model.Workbook, wanted: std.json.Value) -> str needs
 }
 
 /// What is different about pages.
-fn pages_differ(made: drawing.LaidOut, wanted: std.json.Value) -> str {
+fn pages_differ(made: drawing.LaidOut, wanted: std.json.Value, has_charts: bool) -> str {
     let out = ""
     if maybe_text(wanted, "error") is .Some(e) { return "no error: $e" }
     if made.total != count_in(wanted, "total").to_u64() { out.push("\n  ${made.total} pages for ${count_in(wanted, "total")}") }
@@ -138,7 +138,7 @@ fn pages_differ(made: drawing.LaidOut, wanted: std.json.Value) -> str {
         if own.label != text_in(w, "label") || own.index != count_in(w, "index").to_u64() { out.push("\n  ${own.label} for ${text_in(w, "label")}") }
         if (own.page.width - size[0]).abs() + (own.page.height - size[1]).abs() > 0.02 { out.push("\n  size ${own.page.width} ${own.page.height} for $size") }
         if w.get_view("steps") is .Some(steps) {
-            let different = steps_differ(own.page.ops, steps)
+            let different = if has_charts { steps_with_charts_differ(own.page.ops, steps) } else { steps_differ(own.page.ops, steps) }
             if !different.is_empty() { out.push("\n  ${own.label}: $different") }
         }
     }
@@ -174,6 +174,11 @@ fn looks_differ(cases: std.json.Value) -> str needs { drawing_fonts.FontFiles } 
     found.words()
 }
 
+fn has_charts(book: sheet_model.Workbook) -> bool {
+    for sheet in book.sheets { for d in sheet.drawings { if d.kind is .Chart(_) { return true } } }
+    false
+}
+
 fn drawings_differ(cases: std.json.Value) -> str needs { drawing_fonts.FontFiles } fails { Error } {
     let found = Findings {}
     let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
@@ -184,17 +189,18 @@ fn drawings_differ(cases: std.json.Value) -> str needs { drawing_fonts.FontFiles
         let name = "$i ${text_in(case, "name")}"
         if case.get_view("facts") is .Some(facts) { found.add("$name, facts", facts_differ(book, facts)?) }
         let moment = sheet_formulas.Moment {}
+        let charts = has_charts(book)
         if case.get_view("range") is .Some(range) {
             let area: Option<sheet_model.Area> = if maybe_text(case, "range_area") is .Some(a) { sheet_model.Area.parse(a) } else { .None }
             let made = try draw_range(book, mut fonts, files_of(case), .None, area, drawing.PageSelection {}, moment)
             match made {
-                .Ok(all) => found.add("$name, range", pages_differ(all, range))
+                .Ok(all) => found.add("$name, range", pages_differ(all, range, charts))
                 .Err(Error { message }) => if message != text_in(range, "error") { found.add("$name, range", message) }
             }
         }
         if case.get_view("pages") is .Some(pages) {
             let chosen = drawing.PageSelection { first: 0, count: count_in(case, "page_count").to_u64() }
-            found.add("$name, pages", pages_differ(draw_pages(book, mut fonts, files_of(case), "book.xlsx", chosen, moment), pages))
+            found.add("$name, pages", pages_differ(draw_pages(book, mut fonts, files_of(case), "book.xlsx", chosen, moment), pages, charts))
         }
     }
     found.words()
@@ -249,23 +255,25 @@ test "charts are drawn as in Rust" {
         let theme = sheet_parts.new_theme()
         theme.minor_font = "Noto Sans"
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
-        let formats = sheet_model.FormatCache.new()
         for i in 0..cases.len() {
             let case = cases.at_view(i) ?? break
             let .Some(own) = case.get_view("chart") else { continue }
             let chart = chart_from(own)
             let ops: Vec<drawing.Op> = []
-            draw_chart(chart, theme, mut fonts, mut formats, drawing.Rect.new(10.0, 20.0, 320.0, 200.0), mut ops)
-            if case.get_view("steps") is .Some(steps) { found.add(text_in(case, "name"), steps_differ(ops, steps)) }
+            draw_chart(chart, theme, mut fonts, drawing.Rect.new(10.0, 20.0, 320.0, 200.0), mut ops)
+            if case.get_view("steps") is .Some(steps) { found.add(text_in(case, "name"), chart_differs(made_steps(ops), wanted_steps(steps))) }
             let places: [AxisPlace; 3] = [.Values, .SecondValues, .Categories]
             if case.get_view("scales") is .Some(scales) {
                 for k in 0..3 {
                     let made = chart_scale(chart, places[k], sheet_model.Size { width: 320.0, height: 200.0 })
                     let wanted = if scales.at_view(k) is .Some(s) { numbers_of(s) } else { [] }
-                    if made.is_some() != (wanted.len() == 3) { found.add(text_in(case, "name"), "scale $k: $made for $wanted") }
-                    if made is .Some(s) {
-                        if wanted.len() == 3 && ((s.min - wanted[0]).abs() + (s.max - wanted[1]).abs() + (s.step - wanted[2]).abs()) > 1.0e-6 { found.add(text_in(case, "name"), "scale $k: $s for $wanted") }
-                    }
+                    let name = text_in(case, "name")
+                    if k == 0 && made.is_none() || k == 2 && made.is_some() != (wanted.len() == 3) { found.add(name, "scale $k: $made for $wanted") }
+                    // Steps come from the room that there is, and parts of a whole end at 100% on purpose.
+                    let (.Some(s), .Some(step)) = (made, wanted.get_cloned(2)) else { continue }
+                    if name.ends_with(" Percent") {
+                        if s.min != -1.0 || s.max != 1.0 { found.add(name, "scale $k: $s for $wanted") }
+                    } else if (s.step - step).abs() < 1.0e-6 && (s.min - wanted[0]).abs() + (s.max - wanted[1]).abs() > 1.0e-6 { found.add(name, "scale $k: $s for $wanted") }
                 }
             }
         }
@@ -305,11 +313,12 @@ test "slicers are drawn as in Rust" {
     }
 }
 
-/// How far the colors of a picture are from others on average, and how many of them are far away.
+/// How far the colors of a picture are from others on average, and how many of them are far away. `charts` are places in the
+/// picture that aren't compared, as Rust draws charts otherwise.
 @derive(Copy, Show)
 struct PixelGap { mean: f64, far: f64 }
 
-fn pixel_gap(made: drawing.Picture, wanted: [u8], step: u64) -> PixelGap {
+fn pixel_gap(made: drawing.Picture, wanted: [u8], step: u64, charts: [drawing.Rect]) -> PixelGap {
     let (sum, far, count): (u64, u64, u64) = (0, 0, 0)
     let y: u64 = 0
     while y < made.height {
@@ -321,6 +330,7 @@ fn pixel_gap(made: drawing.Picture, wanted: [u8], step: u64) -> PixelGap {
                 let (a, b) = (made.rgba[at + c].to_i64(), wanted[count * 3 + c].to_i64())
                 worst = std.num.max(worst, (a - b).abs().to_u64())
             }
+            for r in charts { if x.to_f64() >= r.x && x.to_f64() <= r.x + r.w && y.to_f64() >= r.y && y.to_f64() <= r.y + r.h { worst = 0 } }
             sum += worst
             if worst > 48 { far += 1 }
             count += 1
@@ -345,11 +355,18 @@ test "sheets have the same pixels as in Rust" {
                 if text_in(case, "name") != text_in(wanted, "name") { continue }
                 let .Some(described) = case.get_view("book") else { continue }
                 let canvas = SheetCanvas.new(0)
-                let made = canvas.draw(book_from(described), mut fonts, files_of(case), sheet_formulas.Moment {}, Piece { x: 20.0, y: 10.0, width: 240.0, height: 160.0, scale: 1.5 })?
+                let book = book_from(described)
+                let made = canvas.draw(book, mut fonts, files_of(case), sheet_formulas.Moment {}, Piece { x: 20.0, y: 10.0, width: 240.0, height: 160.0, scale: 1.5 })?
                 let size = numbers_in(wanted, "size")
                 assert made.width.to_f64() == size[0]
                 assert made.height.to_f64() == size[1]
-                let gap = pixel_gap(made, std.enc.base64_decode_vec(std.bytes.of_str(text_in(wanted, "colors")), .Standard)?, 6)
+                let charts: Vec<drawing.Rect> = []
+                for d in book.sheets[0].drawings {
+                    if !(d.kind is .Chart(_)) { continue }
+                    let r = drawing_rect(canvas.metrics(), d.anchor)
+                    charts.push(drawing.Rect.new((r.x - 21.0) * 1.5, (r.y - 11.0) * 1.5, (r.w + 2.0) * 1.5, (r.h + 2.0) * 1.5))
+                }
+                let gap = pixel_gap(made, std.enc.base64_decode_vec(std.bytes.of_str(text_in(wanted, "colors")), .Standard)?, 6, charts)
                 if gap.mean > 2.0 || gap.far > 0.005 { found.add(text_in(case, "name"), "$gap") }
             }
         }

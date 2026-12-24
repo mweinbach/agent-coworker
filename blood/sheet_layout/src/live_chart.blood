@@ -1,0 +1,288 @@
+/// Charts from their part of the file, with the values that their cells have now.
+namespace sheet_layout
+
+/// What a chart may cost to draw. This is enough for the most points that all of its references can have.
+const MAX_CHART_STEPS: u64 = 20_000_000
+
+/// A chart as it is in the file.
+struct ReadChart {
+    /// The parts that it was read from.
+    seen: Vec<SeenPart>
+    theme: sheet_model.Theme
+    chart: drawing_charts.Chart
+}
+
+/// Reads the chart in a part, with the pictures that fill it. None when there is no chart in it.
+fn Painter.read_chart<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    part: str
+) -> Option<drawing_charts.Chart> needs { drawing_fonts.FontFiles } {
+    if p.charts.get_view(part) is .Some(own) { if are_same(files, own.seen) && own.theme == book.theme { return .Some(own.chart.clone()) } }
+    let package = office_files.Package.empty(.Slide)
+    let seen: Vec<SeenPart> = []
+    if !copy_part(mut package, files, part, mut seen) { return .None }
+    let tree = package.read_xml(part) catch { office_files.Error { .. } => return .None }
+    let scheme = scheme_of(book.theme)
+    if part_after(package, part, "themeOverride") is .Some(name) {
+        if copy_part(mut package, files, name, mut seen) {
+            let own = try package.read_xml(name)
+            if own is .Ok(theme) { scheme.take_theme(drawing_charts.Element { tree: theme, id: theme.root() }) }
+        }
+    }
+    let chart = drawing_charts.Chart.read(drawing_charts.Element { tree, id: tree.root() }, scheme)
+    if chart.is_empty() && chart.notes.is_empty() { return .None }
+    chart.on_paper()
+    for fill in mut chart.pictures {
+        let own = package.relation(part, fill.relation) catch { office_files.Error { .. } => .None }
+        let .Some(link) = own else { continue }
+        if link.is_external || link.path == "" { continue }
+        if !seen.any({ s => s.part == link.path }) { seen.push(SeenPart { part: link.path.clone(), version: files.version(link.path) }) }
+        fill.shown = p.pictures.shown(mut fonts, files, link.path, fill)
+    }
+    p.charts.insert(part.clone(), ReadChart { seen, theme: book.theme.clone(), chart: chart.clone() })
+    .Some(chart)
+}
+
+/// The picture of a fill, in its colors.
+fn KeptPictures.shown<S: PictureFiles>(
+    mut k: KeptPictures
+    mut fonts: drawing_text.TextFonts
+    files: S
+    part: str
+    fill: drawing_charts.PictureFill
+) -> Option<drawing_charts.ShownPicture> needs { drawing_fonts.FontFiles } {
+    let id = k.find(mut fonts, files, part)?
+    let stored = k.all.get_view(id)?
+    let (width, height, average) = (stored.picture.width, stored.picture.height, average_color(stored.picture))
+    if fill.changes.is_empty() && fill.without.is_none() { return .Some(drawing_charts.ShownPicture { id, width, height, average }) }
+    let picture = stored.picture.clone()
+    fill.recolor(mut picture)
+    average = average_color(picture)
+    k.pixels += width * height
+    .Some(drawing_charts.ShownPicture { id: k.all.add(drawing.StoredPicture { picture }), width, height, average })
+}
+
+/// One color that stands for a picture.
+fn average_color(p: drawing.Picture) -> drawing.Color {
+    let pixels = p.rgba.len() / 4
+    let step = std.num.max(pixels / 400, 1)
+    let (r, g, b, n): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let i: u64 = 0
+    while i < pixels {
+        r += p.rgba[i * 4].to_u64()
+        g += p.rgba[i * 4 + 1].to_u64()
+        b += p.rgba[i * 4 + 2].to_u64()
+        n += 1
+        i += step
+    }
+    let count = std.num.max(n, 1)
+    drawing.Color.rgb((r / count).to_u8(), (g / count).to_u8(), (b / count).to_u8())
+}
+
+/// Puts the values that cells have now into charts.
+@derive(Copy)
+struct ChartCellReader { shows_hidden: bool, left: u64 = MAX_CHART_CELLS }
+
+fn first_format(book: sheet_model.Workbook, cells: sheet_parts.ChartCells) -> str {
+    book.style(book.sheets[cells.sheet].style_at(cells.area.top, cells.area.left)).number_format.clone()
+}
+
+/// The numbers of a reference now, with `text` for a cell with a text. Nothing changes when it can't be followed. Gives the
+/// cells.
+fn ChartCellReader.renew(mut r: ChartCellReader, book: sheet_model.Workbook, mut n: drawing_charts.Numbers, text: Option<f64>) -> Option<Vec<sheet_parts.ChartCells>> {
+    if n.source == "" { return .None }
+    let cells = sheet_parts.chart_cells(book, n.source, mut r.left)?
+    n.values.clear()
+    for v in values_of(book, cells, r.shows_hidden, .None, text) { n.values.push(plotted(v)) }
+    n.format = first_format(book, cells[0])
+    if book.date1904 { n.count_from_1900() }
+    .Some(cells)
+}
+
+fn ChartCellReader.renew_title(mut r: ChartCellReader, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache, mut title: Option<drawing_charts.Title>) {
+    let .Some(old) = title else { return }
+    if old.source == "" { return }
+    let .Some(text) = title_of(book, old.source, mut formats, mut r.left) else { return }
+    let own = old.clone()
+    own.set_text(text)
+    title = .Some(own)
+}
+
+/// The names of categories, from all lines of their cells.
+struct CellNames { names: Vec<str>, levels: Vec<Vec<str>> = [], numbers: Option<drawing_charts.Numbers> = .None }
+
+/// More lines of names than Excel shows are left out.
+const MAX_NAME_LINES: u64 = 8
+
+/// Reads names that belong to `count` values, which stand next to each other in one row when `is_across` says so.
+fn ChartCellReader.names(
+    mut r: ChartCellReader
+    book: sheet_model.Workbook
+    mut formats: sheet_model.FormatCache
+    source: str
+    is_across: Option<bool>
+    count: u64
+) -> Option<CellNames> {
+    if source == "" { return .None }
+    let cells = sheet_parts.chart_cells(book, source, mut r.left)?
+    let (rows, columns) = (cells[0].area.rows(), cells[0].area.cols())
+    let has_rows = rows > 1 && is_across == .Some(true)
+    let xs = values_of(book, cells, r.shows_hidden, .None, .None)
+    if !has_rows && !(columns > 1 && is_across != .Some(true) && xs.len() > count) {
+        let own = CellNames { names: texts_of(book, cells, r.shows_hidden, .All, mut formats) }
+        // Numbers and dates can have an axis with even distances.
+        let is_number = false
+        for i in 0..xs.len() {
+            if xs[i].is_some() { is_number = true } else if own.names[i] != "" {
+                is_number = false
+                break
+            }
+        }
+        if is_number {
+            let numbers = drawing_charts.Numbers { values: xs, format: first_format(book, cells[0]), source: source.clone() }
+            if book.date1904 { numbers.count_from_1900() }
+            own.numbers = .Some(numbers)
+        }
+        return .Some(own)
+    }
+    let lines: Vec<Vec<str>> = []
+    let sheet = book.sheets[cells[0].sheet]
+    let shown = lines_shown(cells[0], book, r.shows_hidden)
+    let (inner, points) = if has_rows { (shown.rows, shown.cols) } else { (shown.cols, shown.rows) }
+    // The last line is next to the values.
+    for i in 0..std.num.min(inner.len(), MAX_NAME_LINES) {
+        let line = inner[inner.len() - 1 - i]
+        let own: Vec<str> = []
+        for at in points { own.push(if has_rows { shown_cell(book, sheet, line, at, mut formats) } else { shown_cell(book, sheet, at, line, mut formats) }) }
+        lines.push(own)
+    }
+    let own = CellNames { names: [] }
+    for i in 0..lines.len() { if i == 0 { own.names = lines[i].clone() } else { own.levels.push(lines[i].clone()) } }
+    .Some(own)
+}
+
+/// Where the names above others start. Empty cells belong to the name before them.
+fn spans_in(line: [str]) -> Vec<drawing_charts.CategorySpan> {
+    let out: Vec<drawing_charts.CategorySpan> = []
+    for i in 0..line.len { if line[i] != "" { out.push(drawing_charts.CategorySpan { from: i, name: line[i].clone() }) } }
+    out
+}
+
+/// Whether the cells of values stand next to each other in one row. Nobody knows of a single one.
+fn runs_across(cells: Option<Vec<sheet_parts.ChartCells>>) -> Option<bool> {
+    let all = cells?
+    if all[0].area.cells() > 1 { .Some(all[0].area.rows() == 1) } else { .None }
+}
+
+/// Whether a chart shows a pivot table of this workbook. Its series leave out the totals among their cells, which only the file
+/// knows. Whoever changes the workbook keeps the file up to date, see `sheet_drawings`.
+fn shows_pivot(book: sheet_model.Workbook, source: str) -> bool {
+    if source == "" { return false }
+    let at = source.len()
+    while at > 0 && source.byte(at - 1) != '!' { at -= 1 }
+    let name = "${source[at..source.len()]}"
+    for sheet in book.sheets { for own in sheet.pivots { if sheet_formulas.same_name(own.name, name) { return true } } }
+    false
+}
+
+/// Puts the values that its cells have now into a chart. Those of the file stay where a reference can't be followed.
+fn renew(mut c: drawing_charts.Chart, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache) {
+    let r = ChartCellReader { shows_hidden: c.shows_hidden }
+    r.renew_title(book, mut formats, mut c.title)
+    for axis in mut c.axes {
+        r.renew_title(book, mut formats, mut axis.title)
+        if axis.units is .Some(units) {
+            let own = units.clone()
+            r.renew_title(book, mut formats, mut own.label)
+            axis.units = .Some(own)
+        }
+    }
+    if c.newer is .Some(newer) {
+        let own = newer.clone()
+        for s in mut own.series { r.renew_newer(book, mut formats, mut s) }
+        c.newer = .Some(own)
+    } else if !shows_pivot(book, c.pivot_table) { r.renew_groups(book, mut formats, mut c) }
+    c.settle()
+}
+
+fn ChartCellReader.renew_newer(mut r: ChartCellReader, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache, mut s: drawing_charts.NewerSeries) {
+    if s.name_source != "" { if title_of(book, s.name_source, mut formats, mut r.left) is .Some(name) { s.name = name } }
+    let cells = r.renew(book, mut s.values, .Some(0.0))
+    if r.names(book, mut formats, s.levels_source, runs_across(cells), s.values.values.len()) is .Some(names) {
+        s.levels = [names.names]
+        for line in move names.levels { s.levels.push(line) }
+    }
+}
+
+fn ChartCellReader.renew_groups(mut r: ChartCellReader, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache, mut c: drawing_charts.Chart) {
+    let found: Option<CellNames> = .None
+    let sources: std.BTreeSet<str> = std.BTreeSet.new()
+    // The place of the series among all, as entries of the legend count.
+    let place: u64 = 0
+    let is_round = !c.groups.is_empty() && c.groups[0].kind.is_round()
+    for g in mut c.groups {
+        let kept: Vec<drawing_charts.Series> = []
+        for own in std.mem.take(mut g.series) {
+            let s = own.clone()
+            let cells = r.renew_series(book, mut formats, mut s)
+            if cells.is_some() && s.values.values.is_empty() {
+                // All of its cells are hidden.
+                if !is_round { if c.legend is .Some(legend) { c.legend = .Some(without_entry(legend, place)) } }
+                continue
+            }
+            place += 1
+            if s.categories_source != "" && sources.insert(s.categories_source.clone()) {
+                if r.names(book, mut formats, s.categories_source, runs_across(cells), s.values.values.len()) is .Some(names) {
+                    let most = if found is .Some(old) { old.names.len() } else { 0 }
+                    if found.is_none() || names.names.len() > most { found = .Some(names) }
+                }
+            }
+            kept.push(s)
+        }
+        g.series = kept
+    }
+    let .Some(names) = found else { return }
+    c.categories = names.names
+    c.category_numbers = names.numbers
+    c.category_levels.clear()
+    for line in names.levels { c.category_levels.push(spans_in(line)) }
+}
+
+/// The legend once the series at a place is gone.
+fn without_entry(legend: drawing_charts.Legend, place: u64) -> drawing_charts.Legend {
+    let own = legend.clone()
+    own.hidden.clear()
+    for at in legend.hidden { if at != place { own.hidden.push(if at > place { at - 1 } else { at }) } }
+    own
+}
+
+/// Gives the cells of the values, if they can be followed.
+fn ChartCellReader.renew_series(
+    mut r: ChartCellReader
+    book: sheet_model.Workbook
+    mut formats: sheet_model.FormatCache
+    mut s: drawing_charts.Series
+) -> Option<Vec<sheet_parts.ChartCells>> {
+    if s.name_source != "" { if title_of(book, s.name_source, mut formats, mut r.left) is .Some(name) {
+        // An empty cell gives no name, as in Excel, and not the one that it had.
+        s.name = if name == "" { s.usual_name() } else { name }
+    } }
+    let cells = r.renew(book, mut s.values, .Some(0.0))
+    if s.xs is .Some(xs) {
+        let own = xs.clone()
+        if r.renew(book, mut own, .None).is_some() {
+            // Texts in the place of numbers count up from one.
+            s.xs = if own.values.any({ v => v.is_some() }) { .Some(own) } else { .None }
+        }
+    }
+    let _ = r.renew(book, mut s.sizes, .None)
+    if s.cell_source != "" { if sheet_parts.chart_cells(book, s.cell_source, mut r.left) is .Some(own) { s.cell_texts = texts_of(book, own, r.shows_hidden, .All, mut formats) } }
+    for bars in mut s.error_bars {
+        let _ = r.renew(book, mut bars.plus, .None)
+        let _ = r.renew(book, mut bars.minus, .None)
+    }
+    cells
+}

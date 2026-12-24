@@ -25,7 +25,7 @@ pub fn Drawer.lay_out_slides_while(
         if index >= slides.len() { continue }
         let part = slides[index].part.clone()
         let chain = deck.chain(part)?
-        d.texts.begin()
+        d.begin_texts()
         let slide = d.draw_slide(deck, chain, first + index, DrawOptions {})
         let page = slide.page
         page.name = .Some(part)

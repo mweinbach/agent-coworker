@@ -1,0 +1,32 @@
+namespace drawing_charts
+
+fn remembered(mut d: Pen, text: str, size: f64) -> u64 {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        d.texts.set(mut d.fonts, [drawing_text.TextRun { text: text.clone(), style: drawing_text.TextStyle { size } }], drawing_text.ParagraphOptions {})
+    }
+}
+
+test "equal texts have one layout, and others have their own" {
+    let d = Pen.empty()
+    d.begin(0)
+    let first = remembered(mut d, "one", 11.0)
+    assert remembered(mut d, "one", 11.0) == first
+    assert remembered(mut d, "one", 11.5) != first && remembered(mut d, "onf", 11.0) != first
+    d.begin(0)
+    assert remembered(mut d, "one", 11.0) == first && d.texts.all.len() == 3
+}
+
+test "texts that nobody uses are forgotten" {
+    let d = Pen.empty()
+    for turn in 0..30 {
+        d.begin(0)
+        let _ = remembered(mut d, "in every drawing", 11.0)
+        let _ = remembered(mut d, "$turn ${"word ".repeat(20_000)}", 11.0)
+        assert d.texts.chars < MAX_KEPT_CHARS + 200_000
+        assert d.texts.places.len() == d.texts.all.len()
+    }
+    d.begin(0)
+    let count = d.texts.all.len()
+    let at = remembered(mut d, "in every drawing", 11.0)
+    assert d.texts.all.len() == count && at < count
+}

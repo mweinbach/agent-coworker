@@ -1,0 +1,593 @@
+// The kinds of charts that came with Office 2016 and have a format of their own: waterfall, treemap, sunburst, histogram,
+// Pareto, box and whisker, and funnel. They are made into groups that are drawn as others are.
+
+namespace drawing_charts
+
+@derive(Copy, Eq, Show)
+pub enum NewerKind {
+    Waterfall
+    Treemap
+    Sunburst
+    /// Columns that say how many numbers are in a range, or how much each category has in total.
+    Histogram
+    /// A line that says how much all columns up to one have together.
+    Pareto
+    Box
+    Funnel
+    /// Countries or regions in colors. This can't be drawn.
+    Map
+}
+
+/// How a histogram divides its numbers.
+@derive(Eq, Show)
+pub struct Bins {
+    /// The width of each, or how many there are. Neither for automatic ones.
+    pub width: Option<f64> = .None
+    pub count: Option<u64> = .None
+    /// All numbers up to the first, and all above the second, are in one bin each.
+    pub below: Option<f64> = .None
+    pub above: Option<f64> = .None
+    /// Whether a number that is at the end of a bin is in it, and not in the next one.
+    pub is_right_closed: bool = true
+}
+
+/// One series with its data as it's in the file.
+@derive(Eq, Show)
+pub struct NewerSeries {
+    pub kind: NewerKind
+    pub name: str = ""
+    pub name_source: str = ""
+    pub values: Numbers = Numbers {}
+    /// The names of the points, from the innermost level to the outermost one.
+    pub levels: Vec<Vec<str>> = []
+    pub levels_source: str = ""
+    pub look: Look = Look {}
+    pub has_fill: bool = false
+    pub points: std.BTreeMap<u64, Look> = std.BTreeMap.new()
+    pub labels: Option<Labels> = .None
+    /// Points whose labels don't show.
+    pub unlabeled: Vec<u64> = []
+    /// The points of a waterfall that start at zero again.
+    pub totals: Vec<u64> = []
+    /// None for sums by category.
+    pub bins: Option<Bins> = .None
+    pub branch_names: BranchNames = .Overlapping
+    pub is_exclusive: bool = true
+    pub shows_connectors: bool = true
+    pub shows_mean: bool = true
+    pub shows_mean_line: bool = false
+    pub shows_outside: bool = true
+    pub shows_inside: bool = false
+    /// The keys of its axes.
+    pub axes: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct NewerChart { pub series: Vec<NewerSeries> = [], pub gap: f64 = 0.5 }
+
+fn newer_kind(layout: str) -> Option<NewerKind> {
+    .Some(match layout {
+        "waterfall" => .Waterfall
+        "treemap" => .Treemap
+        "sunburst" => .Sunburst
+        "clusteredColumn" => .Histogram
+        "paretoLine" => .Pareto
+        "boxWhisker" => .Box
+        "funnel" => .Funnel
+        "regionMap" => .Map
+        _ => return .None
+    })
+}
+
+/// The part of the data with this number.
+fn data_with(root: Element, id: str) -> Option<Element> {
+    let all = root.child("chartData")?
+    let next = all.first()
+    while next is .Some(e) {
+        if e.is("data") && e.attr_is("id", id) { return .Some(e) }
+        next = e.next()
+    }
+    .None
+}
+
+fn Reader.read_newer(mut r: Reader, root: Element, body: Element, mut c: Chart) {
+    let n = NewerChart {}
+    if body.child("plotArea") is .Some(plot) {
+        for e in plot.all("axis") {
+            if c.axes.len() >= MAX_AXES { break }
+            if e.path(["catScaling"]) is .Some(own) { if own.number("gapWidth") is .Some(gap) { n.gap = std.f64.clamp(gap, 0.0, 5.0) } }
+            c.axes.push(r.newer_axis(e, c.axes.len(), c.style))
+        }
+        if plot.child("plotAreaRegion") is .Some(inner) {
+            if inner.child("plotSurface") is .Some(own) { c.plot_look = r.look_of(own) }
+            for e in inner.all("series") {
+                if n.series.len() >= MAX_SERIES { break }
+                let .Some(kind) = newer_kind(e.attr("layoutId") ?? "") else { continue }
+                if e.flag("hidden") == .Some(true) && kind != .Histogram { continue }
+                n.series.push(r.newer_series(root, e, kind, c))
+            }
+        }
+    }
+    if body.child("title") is .Some(e) {
+        let style = c.style.clone()
+        style.size *= 1.4
+        let title = r.title(e, style, "Chart Title")
+        title.is_over_plot = e.flag("overlay") == .Some(true)
+        c.title = .Some(title)
+    }
+    if body.child("legend") is .Some(e) {
+        let legend = r.legend(e, c.style)
+        legend.side = match e.attr("pos") ?? "t" { "l" => .Left, "r" => .Right, "b" => .Bottom, _ => .Top }
+        legend.is_over_plot = e.flag("overlay") == .Some(true)
+        c.legend = .Some(legend)
+    }
+    c.newer = .Some(n)
+    c.arrange()
+    for note in c.notes { r.found.note(note) }
+}
+
+fn Reader.newer_axis(mut r: Reader, e: Element, index: u64, base: drawing_text.TextStyle) -> Axis {
+    let is_value = e.child("valScaling").is_some()
+    let a = Axis {
+        key: e.attr("id") ?? "", kind: if is_value { .Value } else { .Category }, is_vertical: is_value, is_far: index > 1, is_deleted: e.flag("hidden") == .Some(true)
+        line: r.line_of(e, if is_value { Line {} } else { Line.solid(drawing.Color.rgb(0xbf, 0xbf, 0xbf), 0.75) }), style: base.clone()
+        labels: if e.child("tickLabels").is_some() { .NextTo } else { .None }, angle: text_angle(e.child("txPr"))
+    }
+    let _ = r.text_of(mut a.style, e)
+    if e.child("valScaling") is .Some(own) {
+        a.min = own.number("min")
+        a.max = own.number("max")
+        a.major = above_zero(own.number("majorUnit"))
+        a.minor = above_zero(own.number("minorUnit"))
+    }
+    if e.child("numFmt") is .Some(own) {
+        a.format = cut_text(own.attr("formatCode") ?? "", MAX_CODE)
+        a.is_linked = own.flag("sourceLinked") == .Some(true)
+    }
+    if e.child("majorGridlines") is .Some(grid) { a.grid = .Some(r.line_of(grid, plain_grid_line())) }
+    if e.child("minorGridlines") is .Some(grid) { a.minor_grid = .Some(r.line_of(grid, Line.solid(drawing.Color.rgb(0xf2, 0xf2, 0xf2), 0.75))) }
+    a.major_mark = newer_mark(e.child("majorTickMarks"))
+    a.minor_mark = newer_mark(e.child("minorTickMarks"))
+    if e.child("title") is .Some(title) { a.title = .Some(r.title(title, base, "Axis Title")) }
+    if e.child("units") is .Some(units) { if named_unit(units.attr("unit") ?? "") is .Some((factor, name)) {
+        let label: Option<Title> = .None
+        if units.child("unitsLabel") is .Some(own) { label = .Some(r.title(own, base, name)) }
+        a.units = .Some(DisplayUnits { factor, label })
+    } }
+    a
+}
+
+fn newer_mark(e: Option<Element>) -> TickMark {
+    let .Some(own) = e else { return .None }
+    match own.attr("type") ?? "" { "in" => .In, "out" => .Out, "cross" => .Cross, _ => .None }
+}
+
+/// The texts of a `lvl`, with the one before for those that are left out.
+fn level_texts(level: Element, room: u64, fills_up: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.filled(std.num.min(level.whole("ptCount") ?? 0, std.num.min(room, MAX_POINTS)), "")
+    let next = level.first()
+    while next is .Some(pt) {
+        if pt.is("pt") { if pt.whole("idx") is .Some(index) { if index < out.len() { out[index] = cut_text(pt.text(), MAX_TEXT) } } }
+        next = pt.next()
+    }
+    if fills_up { for i in 1..out.len() { if out[i] == "" { out[i] = out[i - 1].clone() } } }
+    out
+}
+
+fn Reader.newer_series(mut r: Reader, root: Element, e: Element, kind: NewerKind, c: Chart) -> NewerSeries {
+    let s = NewerSeries { kind }
+    if e.child("tx") is .Some(tx) {
+        if tx.child("txData") is .Some(data) {
+            if data.child("v") is .Some(v) { s.name = cut_text(v.text(), MAX_TEXT) }
+            if data.child("f") is .Some(f) { s.name_source = f.text().trim() }
+        }
+    }
+    if e.val("dataId") is .Some(id) { if data_with(root, id) is .Some(data) {
+        for dim in data.all("strDim") {
+            if !dim.attr_is("type", "cat") { continue }
+            if dim.child("f") is .Some(f) { s.levels_source = f.text().trim() }
+            for level in dim.all("lvl") {
+                if s.levels.len() > MAX_LEVELS { break }
+                let texts = level_texts(level, r.room(), !s.levels.is_empty())
+                r.count += texts.len()
+                s.levels.push(texts)
+            }
+        }
+        for dim in data.all("numDim") {
+            if !(dim.attr_is("type", "val") || dim.attr_is("type", "size")) { continue }
+            if dim.child("f") is .Some(f) { s.values.source = f.text().trim() }
+            let .Some(level) = dim.child("lvl") else { continue }
+            s.values.format = cut_text(level.attr("formatCode") ?? "", MAX_CODE)
+            s.values.values = [number_in(text) for text in level_texts(level, r.room(), false)]
+            r.count += s.values.values.len()
+        }
+    } }
+    for own in e.all("axisId") { if s.axes.len() < MAX_AXES { s.axes.push(own.attr("val") ?? "") } }
+    s.look = Look { fill: Paint.Solid(c.automatic_color(e.whole("formatIdx") ?? 0)) }
+    if e.child("spPr") is .Some(own) {
+        s.has_fill = Paint.child(r.scheme, mut r.found, own, .None).is_some()
+        r.apply_look(mut s.look, own)
+    }
+    for point in e.all("dataPt") {
+        let .Some(index) = point.whole("idx") else { continue }
+        let look = s.look.clone()
+        if point.child("spPr") is .Some(own) { r.apply_look(mut look, own) }
+        s.points.insert(index, look)
+    }
+    if e.child("dataLabels") is .Some(own) {
+        let common = Labels { style: c.style.clone() }
+        let labels = r.labels(own, common)
+        labels.shown = Shown { value: true }
+        if own.child("visibility") is .Some(v) { labels.shown = Shown { value: v.flag("value") ?? false, category: v.flag("categoryName") ?? false, series: v.flag("seriesName") ?? false } }
+        labels.position = own.attr("pos") ?? ""
+        s.labels = .Some(labels)
+        for hidden in own.all("dataLabelHidden") { if hidden.whole("idx") is .Some(index) { if s.unlabeled.len() < MAX_POINTS { s.unlabeled.push(index) } } }
+    }
+    if e.child("layoutPr") is .Some(own) { s.read_layout(own) }
+    s
+}
+
+fn NewerSeries.read_layout(mut s: NewerSeries, e: Element) {
+    s.branch_names = match e.val("parentLabelLayout") ?? "" { "none" => .None, "banner" => .Banner, _ => .Overlapping }
+    if e.child("visibility") is .Some(v) {
+        s.shows_connectors = v.flag("connectorLines") ?? true
+        s.shows_mean = v.flag("meanMarker") ?? true
+        s.shows_mean_line = v.flag("meanLine") ?? false
+        s.shows_outside = v.flag("outliers") ?? true
+        s.shows_inside = v.flag("nonoutliers") ?? false
+    }
+    if e.child("statistics") is .Some(own) { s.is_exclusive = !own.attr_is("quartileMethod", "inclusive") }
+    if e.child("subtotals") is .Some(own) { for idx in own.all("idx") { if idx.whole("val") is .Some(index) { if s.totals.len() < MAX_POINTS { s.totals.push(index) } } } }
+    if e.child("binning") is .Some(own) {
+        s.bins = .Some(Bins {
+            width: above_zero(number_val(own, "binSize")), count: index_in(own, "binCount"), below: own.number("underflow"), above: own.number("overflow")
+            is_right_closed: !own.attr_is("intervalClosed", "l")
+        })
+    }
+}
+
+/// Works out the groups of a chart of the newer kinds from its data. Call this again when that has changed.
+pub fn Chart.arrange(mut c: Chart) {
+    let .Some(n) = c.newer.clone() else { return }
+    c.groups.clear()
+    c.categories.clear()
+    if n.series.is_empty() { return }
+    let first = n.series[0].kind
+    if n.series.any({ s => s.kind == .Map }) {
+        add_note(mut c.notes, "Map charts are not drawn.")
+        return
+    }
+    match first {
+        .Waterfall => c.arrange_waterfall(n, n.series[0])
+        .Funnel => c.arrange_funnel(n, n.series[0])
+        .Treemap | .Sunburst => c.arrange_tree(n.series[0])
+        .Box => c.arrange_boxes(n)
+        _ => c.arrange_histogram(n)
+    }
+    c.settle_axes()
+}
+
+/// The names of the innermost level, one for each value.
+fn NewerSeries.names(s: NewerSeries) -> Vec<str> {
+    let out: Vec<str> = if s.levels.is_empty() { [] } else { s.levels[0].clone() }
+    for i in out.len()..s.values.values.len() { out.push("${i + 1}") }
+    out
+}
+
+/// A plain series with the data and labels of a newer one.
+fn NewerSeries.plain(s: NewerSeries, index: u64) -> Series {
+    let own = Series { index, name: if s.name == "" { "Series ${index + 1}" } else { s.name.clone() }, values: s.values.clone(), look: s.look.clone(), has_fill: s.has_fill, labels: s.labels.clone() }
+    s.points.for_each { at, look => own.points.insert(at, PointLook { look: .Some(look.clone()) }) }
+    for at in s.unlabeled { own.point_labels.insert(at, PointLabel { is_hidden: true }) }
+    own
+}
+
+fn Chart.axis_keys(c: Chart) -> Vec<str> { [a.key.clone() for a in c.axes] }
+
+fn Chart.arrange_waterfall(mut c: Chart, n: NewerChart, s: NewerSeries) {
+    c.categories = s.names()
+    let g = Group { kind: .Column, axes: c.axis_keys(), gap: n.gap, overlap: 1.0 }
+    if s.shows_connectors { g.series_lines = .Some(Line.solid(drawing.Color.rgb(0x59, 0x59, 0x59), 0.75)) }
+    g.joins_ends = true
+    let count = s.values.values.len()
+    let totals = std.BTreeSet.new<u64>()
+    for t in s.totals { let _ = totals.insert(t) }
+    let names: [str; 3] = ["Increase", "Decrease", "Total"]
+    for k in 0..3 {
+        let own = s.plain(k)
+        own.name = names[k].clone()
+        own.values.values = Vec.filled(count, Option<f64>.None)
+        own.starts = Vec.filled(count, 0.0)
+        if !s.has_fill { own.look.fill = Paint.Solid(c.automatic_color(k)) }
+        g.series.push(own)
+    }
+    let now: f64 = 0.0
+    for i in 0..count {
+        let .Some(value) = s.values.values[i] else { continue }
+        if totals.contains(i) {
+            g.series[2].values.values[i] = .Some(value)
+            now = value
+            continue
+        }
+        let k: u64 = if value < 0.0 { 1 } else { 0 }
+        g.series[k].values.values[i] = .Some(value)
+        g.series[k].starts[i] = now
+        now = finite_or_zero(now + value)
+    }
+    c.groups.push(g)
+}
+
+fn Chart.arrange_funnel(mut c: Chart, n: NewerChart, s: NewerSeries) {
+    c.categories = s.names()
+    let own = s.plain(0)
+    for v in s.values.values { own.starts.push(0.0 - (v ?? 0.0) / 2.0) }
+    let labels = own.labels.clone() ?? Labels {}
+    if labels.position == "" { labels.position = "ctr" }
+    if own.labels.is_some() { own.labels = .Some(labels) }
+    let g = Group { kind: .Bar, series: [own], gap: n.gap }
+    // Its values never have an axis.
+    c.axes = [a.clone() for a in c.axes if a.kind != .Value]
+    for a in mut c.axes { a.is_reversed = true }
+    c.axes.push(Axis { key: "funnel", crossed_key: if c.axes.is_empty() { "" } else { c.axes[0].key.clone() }, is_deleted: true })
+    g.axes = c.axis_keys()
+    c.groups.push(g)
+}
+
+fn Chart.arrange_histogram(mut c: Chart, n: NewerChart) {
+    let s = n.series[0]
+    for own in n.series { if own.kind == .Histogram {
+        s = own
+        break
+    } }
+    let has_line = n.series.any({ own => own.kind == .Pareto })
+    let sums = Series {}
+    if s.bins is .Some(bins) {
+        let (names, counts) = bins.count_in(s.values.values)
+        c.categories = names
+        sums = s.plain(0)
+        sums.values = Numbers { values: counts }
+    } else {
+        // Categories with the same name count together.
+        let names = s.names()
+        let places = std.BTreeMap.new<str, u64>()
+        let totals: Vec<f64> = []
+        for i in 0..s.values.values.len() {
+            let at = places.get_cloned(names[i]) ?? totals.len()
+            if at == totals.len() {
+                places.insert(names[i].clone(), at)
+                totals.push(0.0)
+                c.categories.push(names[i].clone())
+            }
+            totals[at] = finite_or_zero(totals[at] + (s.values.values[i] ?? 0.0))
+        }
+        sums = s.plain(0)
+        sums.values = Numbers { values: [.Some(t) for t in totals], format: s.values.format.clone() }
+    }
+    if has_line { sort_down(mut sums, mut c.categories) }
+    let (columns, lines): (Vec<str>, Vec<str>) = ([], [])
+    let values: u64 = 0
+    for a in c.axes {
+        if a.kind != .Value {
+            columns.push(a.key.clone())
+            lines.push(a.key.clone())
+            continue
+        }
+        if values == 0 { columns.push(a.key.clone()) } else if values == 1 { lines.push(a.key.clone()) }
+        values += 1
+    }
+    let shown = sums.values.values.clone()
+    c.groups.push(Group { kind: .Column, series: [sums], axes: columns, gap: n.gap })
+    if !has_line { return }
+    let all: f64 = 0.0
+    for v in shown { all += std.f64.max(v ?? 0.0, 0.0) }
+    let now: f64 = 0.0
+    let shares: Vec<Option<f64>> = []
+    for v in shown {
+        now += std.f64.max(v ?? 0.0, 0.0)
+        shares.push(.Some(if all > 0.0 { finite_or_zero(now / all) } else { 0.0 }))
+    }
+    let line = Series { index: 1, name: "Cumulative %", values: Numbers { values: shares, format: "0%" }, look: Look { line: Line.solid(c.automatic_color(1), 2.25) } }
+    for own in n.series { if own.kind == .Pareto { if !own.look.line.paint.is_none() { line.look.line = own.look.line.clone() } } }
+    if values < 2 {
+        c.axes.push(Axis { key: "share", kind: .Value, is_vertical: true, is_far: true, is_deleted: true, min: .Some(0.0), max: .Some(1.0) })
+        lines.push("share")
+    } else { for a in mut c.axes { if a.kind == .Value && lines.contains(a.key) {
+        a.min = .Some(0.0)
+        a.max = .Some(1.0)
+        a.is_far = true
+    } } }
+    c.groups.push(Group { kind: .Line, series: [line], axes: lines })
+}
+
+/// Puts the largest value first.
+fn sort_down(mut s: Series, mut names: Vec<str>) {
+    let order: Vec<u64> = [i for i in 0..s.values.values.len()]
+    order.sort_by { a, b =>
+        let by_size = order_of(s.values.values[b] ?? 0.0, s.values.values[a] ?? 0.0)
+        if by_size == .Equal { a.cmp(b) } else { by_size }
+    }
+    s.values.values = [s.values.values[i] for i in order]
+    names = [names[i].clone() for i in order]
+}
+
+/// Bins beyond this are not made.
+const MAX_BINS: u64 = 500
+
+/// The names of the bins, and how many numbers are in each.
+fn Bins.count_in(b: Bins, values: Vec<Option<f64>>) -> (Vec<str>, Vec<Option<f64>>) {
+    let all: Vec<f64> = []
+    for v in values { if v is .Some(own) { all.push(own) } }
+    if all.is_empty() { return ([], []) }
+    all.sort_by { x, y => order_of(x, y) }
+    let low = b.below ?? all[0]
+    let high = b.above ?? all[all.len() - 1]
+    if !(high > low) { high = low + 1.0 }
+    let width = b.width ?? if b.count is .Some(count) { (high - low) / std.num.clamp(count, 1, MAX_BINS).to_f64() } else { usual_width(all, high - low) }
+    let bins = std.f64.clamp(std.f64.ceil((high - low) / width - 1e-9), 1.0, MAX_BINS.to_f64()).to_u64()
+    let counts: Vec<f64> = Vec.filled(bins, 0.0)
+    let (under, over): (f64, f64) = (0.0, 0.0)
+    for v in all {
+        if b.below.is_some() && v <= low {
+            under += 1.0
+            continue
+        }
+        if b.above.is_some() && v > high {
+            over += 1.0
+            continue
+        }
+        let at = std.f64.max((v - low) / width, 0.0)
+        // A number at an end is in one of the two bins.
+        let near = std.f64.round(at)
+        let index = if std.f64.abs(at - near) < 1e-9 { if b.is_right_closed { std.f64.max(near - 1.0, 0.0) } else { near } } else { std.f64.floor(at) }
+        counts[std.num.min(index.to_u64(), bins - 1)] += 1.0
+    }
+    let (names, sums): (Vec<str>, Vec<Option<f64>>) = ([], [])
+    if b.below.is_some() {
+        names.push("≤ ${short_number(low)}")
+        sums.push(.Some(under))
+    }
+    for i in 0..bins {
+        let (from, to) = (short_number(low + i.to_f64() * width), short_number(low + (i + 1).to_f64() * width))
+        let open = if b.is_right_closed && (i > 0 || b.below.is_some()) { "(" } else { "[" }
+        let close = if b.is_right_closed || i + 1 == bins { "]" } else { ")" }
+        names.push("$open$from, $to$close")
+        sums.push(.Some(counts[i]))
+    }
+    if b.above.is_some() {
+        names.push("> ${short_number(high)}")
+        sums.push(.Some(over))
+    }
+    (names, sums)
+}
+
+/// A number with at most five digits that count.
+fn short_number(value: f64) -> str {
+    if value == 0.0 { return "0" }
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(std.f64.abs(value))) - 4.0)
+    general(if power > 0.0 && power < 1.0 { std.f64.round(value / power) * power } else { value })
+}
+
+/// The width of automatic bins, by the rule of Scott. The numbers are in order.
+fn usual_width(all: Vec<f64>, reach: f64) -> f64 {
+    let count = all.len().to_f64()
+    let (mean, spread) = spread_of(all)
+    let width = 3.5 * spread / std.f64.cbrt(count)
+    let _ = mean
+    if !(width > 0.0) || !drawing.is_finite(width) { return reach }
+    // Two digits are enough.
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(width)) - 1.0)
+    let short = std.f64.round(width / power) * power
+    if short > 0.0 && drawing.is_finite(short) { short } else { width }
+}
+
+/// The average, and the standard deviation of a sample.
+fn spread_of(all: Vec<f64>) -> (f64, f64) {
+    if all.is_empty() { return (0.0, 0.0) }
+    let count = all.len().to_f64()
+    let mean: f64 = 0.0
+    for v in all { mean += v / count }
+    if all.len() < 2 { return (mean, 0.0) }
+    let sum: f64 = 0.0
+    for v in all { sum += (v - mean) * (v - mean) / (count - 1.0) }
+    (mean, std.f64.sqrt(sum))
+}
+
+fn Chart.arrange_boxes(mut c: Chart, n: NewerChart) {
+    let places = std.BTreeMap.new<str, u64>()
+    let g = Group { kind: .Box, axes: c.axis_keys(), gap: n.gap, overlap: -0.1 }
+    for s in n.series {
+        if s.kind != .Box { continue }
+        let names: Vec<str> = if s.levels.is_empty() { [] } else { s.levels[0].clone() }
+        let parts: Vec<Vec<f64>> = []
+        for i in 0..s.values.values.len() {
+            let .Some(v) = s.values.values[i] else { continue }
+            // Numbers without a name belong to the one before, and all to one box when there are no names.
+            let name = names.get_cloned(i) ?? ""
+            let at = places.get_cloned(name) ?? c.categories.len()
+            if at == c.categories.len() {
+                places.insert(name.clone(), at)
+                c.categories.push(name)
+            }
+            if at >= parts.len() { for _ in parts.len()..=at { parts.push([]) } }
+            parts[at].push(v)
+        }
+        let own = s.plain(g.series.len())
+        own.values = Numbers { format: s.values.format.clone() }
+        if !s.has_fill { own.look.fill = Paint.Solid(c.automatic_color(own.index)) }
+        if own.look.line.paint.is_none() { own.look.line = Line.solid(mix(own.look.fill.color(c.pictures) ?? drawing.BLACK, drawing.BLACK, 0.5), 0.75) }
+        for part in parts {
+            let box = s.box_of(part)
+            own.values.values.push(if box is .Some(b) { .Some(b.median) } else { .None })
+            own.boxes.push(box)
+        }
+        g.joins_means = g.joins_means || s.shows_mean_line
+        g.series.push(own)
+    }
+    c.groups.push(g)
+}
+
+fn NewerSeries.box_of(s: NewerSeries, values: Vec<f64>) -> Option<BoxStats> {
+    if values.is_empty() { return .None }
+    let all = values.clone()
+    all.sort_by { a, b => order_of(a, b) }
+    let (first, third) = (quarter(all, 0.25, s.is_exclusive), quarter(all, 0.75, s.is_exclusive))
+    let far = (third - first) * 1.5
+    let box = BoxStats { low: third, high: first, first, third, median: quarter(all, 0.5, false) }
+    let has_inner = false
+    for v in all {
+        if v < first - far || v > third + far {
+            if s.shows_outside { box.outside.push(v) }
+            continue
+        }
+        box.low = if has_inner { std.f64.min(box.low, v) } else { v }
+        box.high = if has_inner { std.f64.max(box.high, v) } else { v }
+        has_inner = true
+        if s.shows_inside { box.inside.push(v) }
+    }
+    let (mean, _) = spread_of(all)
+    if s.shows_mean { box.mean = .Some(mean) }
+    .Some(box)
+}
+
+/// The number below which a part of sorted ones are.
+fn quarter(all: Vec<f64>, part: f64, is_exclusive: bool) -> f64 {
+    let last = (all.len() - 1).to_f64()
+    let at = std.f64.clamp(if is_exclusive { part * (last + 2.0) - 1.0 } else { part * last }, 0.0, last)
+    let low = std.f64.floor(at).to_u64()
+    let high = std.num.min(low + 1, all.len() - 1)
+    all[low] + (all[high] - all[low]) * (at - low.to_f64())
+}
+
+fn Chart.arrange_tree(mut c: Chart, s: NewerSeries) {
+    let kind: ChartKind = if s.kind == .Treemap { .Treemap } else { .Sunburst }
+    let own = s.plain(0)
+    c.categories = s.names()
+    let g = Group { kind, series: [own], branch_names: s.branch_names }
+    let places = std.BTreeMap.new<str, u64>()
+    let branches: u64 = 0
+    let depth = std.num.max(s.levels.len(), 1)
+    for i in 0..s.values.values.len() {
+        let size = s.values.values[i] ?? 0.0
+        if !(size > 0.0) { continue }
+        let path = ""
+        let parent: Option<u64> = .None
+        for d in 0..depth {
+            let level = depth - 1 - d
+            let name = if level < s.levels.len() { s.levels[level].get_cloned(i) ?? "" } else { c.categories[i].clone() }
+            // A branch that ends early has no names further in.
+            if name == "" && d > 0 { break }
+            path.push("${name.len()}:$name")
+            let at = places.get_cloned(path) ?? g.tree.len()
+            if at == g.tree.len() {
+                places.insert(path.clone(), at)
+                let branch = if parent is .Some(p) { g.tree[p].branch } else { branches }
+                if parent.is_none() { branches += 1 }
+                g.tree.push(TreeNode { name, size: 0.0, depth: d, parent, branch, point: .Some(i) })
+            }
+            g.tree[at].size += size
+            if parent is .Some(p) { g.tree[p].point = .None }
+            parent = .Some(at)
+        }
+    }
+    c.groups.push(g)
+}

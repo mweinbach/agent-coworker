@@ -47,6 +47,12 @@ pub fn Reading.tree_of(r: Reading, part: str) -> Option<Element> {
     .None
 }
 
+/// The theme that the part in hand has instead of that of the slide, such as a chart from another presentation.
+pub fn Reading.theme_override(r: Reading) -> Option<Element> {
+    for link in r.links.all { if link.is("themeOverride") && link.path != "" { return r.tree_of(link.path) } }
+    .None
+}
+
 /// Entry `index`, from 1, of a list of styles in the theme.
 fn Reading.theme_style(r: Reading, list: str, index: u64) -> Option<Element> {
     let .Some(place) = r.chain.theme else { return .None }

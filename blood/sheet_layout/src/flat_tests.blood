@@ -300,7 +300,9 @@ fn is_close(made: FlatStep, wanted: FlatStep) -> bool {
     // Texts in fonts of the computer that Rust ran on.
     if wanted.numbers.is_empty() && wanted.label.ends_with("|") { return made.label.starts_with(wanted.label) }
     if made.label != wanted.label || made.numbers.len() != wanted.numbers.len() || made.clip.is_some() != wanted.clip.is_some() { return false }
-    for i in 0..made.numbers.len() { if !((made.numbers[i] - wanted.numbers[i]).abs() <= FLAT_SLACK) { return false } }
+    // The tip of an arrow points along the last piece of a bent line. In Rust it points along the line between its ends.
+    let slack = if made.label.starts_with("MLLZ fill") && (made.numbers[0] - wanted.numbers[0]).abs() + (made.numbers[1] - wanted.numbers[1]).abs() < FLAT_SLACK { 3.0 } else { FLAT_SLACK }
+    for i in 0..made.numbers.len() { if !((made.numbers[i] - wanted.numbers[i]).abs() <= slack) { return false } }
     if made.clip is .Some(a) {
         if wanted.clip is .Some(b) {
             return (a.left - b.left).abs() <= FLAT_SLACK && (a.top - b.top).abs() <= FLAT_SLACK && (a.right - b.right).abs() <= FLAT_SLACK && (a.bottom - b.bottom).abs() <= FLAT_SLACK
@@ -317,12 +319,95 @@ fn FlatStep.words(s: FlatStep) -> str {
 }
 
 /// What is different, in words. Nothing if the steps are the same, one after the other.
-fn steps_differ(ops: [drawing.Op], wanted: std.json.Value) -> str {
+fn steps_differ(ops: [drawing.Op], wanted: std.json.Value) -> str { flat_differ(made_steps(ops), wanted_steps(wanted)) }
+
+fn made_steps(ops: [drawing.Op]) -> Vec<FlatStep> {
     let flat: Vec<FlatStep> = []
     flatten(ops, drawing.Transform.identity(), .None, 1.0, mut flat)
-    let made = settled(move flat)
+    flat
+}
+
+fn wanted_steps(wanted: std.json.Value) -> Vec<FlatStep> {
     let read: Vec<FlatStep> = []
     for i in 0..wanted.len() { if wanted.at_view(i) is .Some(v) { read.push(wanted_step(v)) } }
+    read
+}
+
+/// The same for a sheet with charts. These are drawn better than in Rust, so only their words and colors are compared,
+/// and everything around them as always.
+fn steps_with_charts_differ(ops: [drawing.Op], wanted: std.json.Value) -> str {
+    let (made, other) = (made_steps(ops), wanted_steps(wanted))
+    // A chart starts with its paper, which is as large as the place that it is clipped to.
+    let places: Vec<FlatClip> = []
+    for s in other {
+        let .Some(c) = s.clip else { continue }
+        if s.label != "MLLLZ fill ffffff" || s.numbers.len() != 8 { continue }
+        let b = bounds_of(s.numbers)
+        if (b.left - c.left).abs() + (b.top - c.top).abs() + (b.right - c.right).abs() + (b.bottom - c.bottom).abs() < 0.02 { places.push(c) }
+    }
+    let out = flat_differ(steps_in(made, places, false), steps_in(other, places, false))
+    for place in places {
+        let different = chart_differs(steps_in(made, [place], true), steps_in(other, [place], true))
+        if !different.is_empty() { out.push(" chart: $different") }
+    }
+    out
+}
+
+/// The steps that are in one of the places, or else all others.
+fn steps_in(steps: [FlatStep], places: [FlatClip], inside: bool) -> Vec<FlatStep> {
+    let out: Vec<FlatStep> = []
+    for s in steps {
+        let found = false
+        let count = s.place_count()
+        let own = if count > 0 { bounds_of(s.numbers.view_of()[0..count]) } else if s.numbers.len() >= 2 { FlatClip { left: s.numbers[0], top: s.numbers[1], right: s.numbers[0], bottom: s.numbers[1] } }
+            else { s.clip ?? FlatClip { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }
+        for p in places { if own.left >= p.left - 0.5 && own.right <= p.right + 0.5 && own.top >= p.top - 0.5 && own.bottom <= p.bottom + 0.5 { found = true } }
+        if found == inside { out.push(s.clone()) }
+    }
+    out
+}
+
+/// The words and colors of a chart that aren't there. The numbers on axes come from other steps, lines break elsewhere, and
+/// which of many categories have a name depends on the room.
+fn chart_differs(made: [FlatStep], wanted: [FlatStep]) -> str {
+    let out = ""
+    for w in wanted {
+        if w.label.starts_with("text ") {
+            let (words, look) = text_and_color(w.label)
+            if is_number_text(words) || words.starts_with("Category ") { continue }
+            for word in words.split(" ") {
+                for own in made {
+                    if !own.label.starts_with("text ") { continue }
+                    let (all, color) = text_and_color(own.label)
+                    if color == look && all.contains(word) { break }
+                } else { out.push("\n    no $word in $look") }
+            }
+            continue
+        }
+        let words = w.label.split(" ")
+        for i in 1..words.len() {
+            if words[i].len() != 6 || (words[i - 1] != "fill" && words[i - 1] != "stroke") { continue }
+            for own in made { if own.label.contains(words[i]) { break } } else { out.push("\n    nothing in ${words[i]}") }
+        }
+    }
+    out
+}
+
+fn text_and_color(label: str) -> (str, str) {
+    let color: u64 = 0
+    for i in 5..label.len() { if label.byte(i) == '|' && color == 0 { color = i } }
+    if color == 0 { return ("${label[5..label.len()]}", "") }
+    let end = color + 1
+    while end < label.len() && label.byte(end) != '|' { end += 1 }
+    ("${label[5..color]}", "${label[color + 1..end]}")
+}
+
+fn is_number_text(text: str) -> bool {
+    for i in 0..text.len() { if !"0123456789.,-+%E".contains(text[i..i + 1]) { return false } } else { true }
+}
+
+fn flat_differ(move flat: Vec<FlatStep>, move read: Vec<FlatStep>) -> str {
+    let made = settled(move flat)
     let other = settled(move read)
     let is_used = Vec.filled(made.len(), false)
     let out = ""

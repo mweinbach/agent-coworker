@@ -1,0 +1,87 @@
+// The kinds of charts that came with Office 2016.
+
+namespace drawing_charts
+
+fn names_level(list: str) -> str {
+    let all = list.split("|")
+    let out = "<cx:lvl ptCount=\"${all.len()}\">"
+    for i in 0..all.len() { if all[i] != "" { out.push("<cx:pt idx=\"$i\">${all[i]}</cx:pt>") } }
+    "$out</cx:lvl>"
+}
+
+fn newer_numbers(kind: str, list: str) -> str { "<cx:numDim type=\"$kind\"><cx:f>S!B1</cx:f>${names_level(list).replace("<cx:lvl", "<cx:lvl formatCode=\"General\"")}</cx:numDim>" }
+
+fn newer_names(levels: str) -> str { "<cx:strDim type=\"cat\"><cx:f>S!A1</cx:f>$levels</cx:strDim>" }
+
+fn newer_series(layout: str, settings: str) -> str { "<cx:series layoutId=\"$layout\" uniqueId=\"{1}\"><cx:dataLabels><cx:visibility seriesName=\"0\" categoryName=\"0\" value=\"1\"/></cx:dataLabels><cx:dataId val=\"0\"/><cx:layoutPr>$settings</cx:layoutPr></cx:series>" }
+
+const NEWER_AXES: str = "<cx:axis id=\"0\"><cx:catScaling gapWidth=\"0.5\"/><cx:tickLabels/></cx:axis><cx:axis id=\"1\"><cx:valScaling/><cx:majorGridlines/><cx:tickLabels/></cx:axis>"
+
+fn newer_xml(data: str, series: str, axes: str) -> str {
+    let spaces = "xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""
+    "<cx:chartSpace $spaces><cx:chartData><cx:data id=\"0\">$data</cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion>$series</cx:plotAreaRegion>$axes</cx:plotArea></cx:chart></cx:chartSpace>"
+}
+
+test "a waterfall adds up, and its totals stand on the axis" {
+    let data = "${newer_names(names_level("Start|Sales|Costs|End"))}${newer_numbers("val", "100|50|-30|120")}"
+    let seen = see_xml(newer_xml(data, newer_series("waterfall", "<cx:subtotals><cx:idx val=\"0\"/><cx:idx val=\"3\"/></cx:subtotals>"), NEWER_AXES))?
+    let (up, down, totals) = (seen.shapes(0), seen.shapes(1), seen.shapes(2))
+    assert up.len() == 1 && down.len() == 1 && totals.len() == 2
+    let per = totals[0].h / 100.0
+    let floor = totals[0].y + totals[0].h
+    assert is_near(up[0].h, per * 50.0, 0.01) && is_near(up[0].y + up[0].h, totals[0].y, 0.01)
+    assert is_near(down[0].h, per * 30.0, 0.01) && is_near(down[0].y, up[0].y, 0.01)
+    assert is_near(totals[1].h, per * 120.0, 0.01) && is_near(totals[1].y + totals[1].h, floor, 0.01)
+    assert seen.has("-30") && seen.has("Costs") && seen.notes == []
+}
+
+test "a treemap gives each part the room of its number" {
+    let data = "${newer_names("${names_level("a|b|c")}${names_level("one||two")}")}${newer_numbers("size", "30|10|60")}"
+    let seen = see_xml(newer_xml(data, newer_series("treemap", "<cx:parentLabelLayout val=\"none\"/>"), ""))?
+    let (first, second) = (seen.shapes(0), seen.shapes(1))
+    let sum: f64 = 0.0
+    for r in first { sum += r.w * r.h }
+    // The two parts of the first branch, and the one of the second. Lines between them are drawn on top.
+    let other = second[second.len() - 1]
+    assert is_near(sum / (other.w * other.h), 40.0 / 60.0, 0.1)
+    assert see_xml(newer_xml(data, newer_series("sunburst", ""), ""))?.shapes(1).len() >= 1
+}
+
+test "a histogram counts what is in its bins" {
+    let data = newer_numbers("val", "1|2|2|3|7|8|9|12")
+    let seen = see_xml(newer_xml(data, newer_series("clusteredColumn", "<cx:binning intervalClosed=\"r\"><cx:binSize val=\"5\"/></cx:binning>"), NEWER_AXES))?
+    let bars = seen.shapes(0)
+    // From 1 to 6, to 11 and to 16.
+    assert bars.len() == 3 && is_near(bars[0].h / bars[2].h, 4.0, 0.01) && is_near(bars[1].h / bars[2].h, 3.0, 0.01)
+    assert seen.has("[1, 6]") && seen.has("(6, 11]")
+    // Bars of a histogram touch each other or have little room between them.
+    assert bars[1].x - bars[0].x < bars[0].w * 1.6
+}
+
+test "a pareto chart is sorted, with a line of the shares" {
+    let data = "${newer_names(names_level("small|large|middle"))}${newer_numbers("val", "10|60|30")}"
+    let line = "<cx:series layoutId=\"paretoLine\" ownerIdx=\"0\" uniqueId=\"{2}\"><cx:axisId val=\"2\"/></cx:series>"
+    let axes = "$NEWER_AXES<cx:axis id=\"2\"><cx:valScaling max=\"1\" min=\"0\"/><cx:units unit=\"percentage\"/><cx:tickLabels/></cx:axis>"
+    let seen = see_xml(newer_xml(data, "${newer_series("clusteredColumn", "<cx:aggregation/>")}$line", axes))?
+    let bars = seen.shapes(0)
+    assert bars.len() == 3 && bars[0].h > bars[1].h && bars[1].h > bars[2].h
+    assert seen.place_of("large").x < seen.place_of("middle").x && seen.place_of("middle").x < seen.place_of("small").x
+    assert seen.has("100%") && seen.lines(1).len() == 1
+}
+
+test "a funnel is centered, and its bars are as wide as their numbers" {
+    let data = "${newer_names(names_level("Leads|Calls|Deals"))}${newer_numbers("val", "500|250|50")}"
+    let bars = see_xml(newer_xml(data, newer_series("funnel", ""), NEWER_AXES))?.shapes(0)
+    assert bars.len() == 3 && is_near(bars[0].w / bars[1].w, 2.0, 0.01) && is_near(bars[0].w / bars[2].w, 10.0, 0.01)
+    let middle = bars[0].x + bars[0].w / 2.0
+    assert is_near(bars[1].x + bars[1].w / 2.0, middle, 0.01) && is_near(bars[2].x + bars[2].w / 2.0, middle, 0.01) && bars[0].y < bars[1].y
+}
+
+test "boxes go from the first to the third quarter, and what is far away is a point" {
+    let data = "${newer_names(names_level("A|A|A|A|A|A|A|A"))}${newer_numbers("val", "1|2|3|4|5|6|7|100")}"
+    let series = newer_series("boxWhisker", "<cx:visibility meanLine=\"0\" meanMarker=\"0\" nonoutliers=\"0\" outliers=\"1\"/><cx:statistics quartileMethod=\"inclusive\"/>")
+    let chart = chart_from(newer_xml(data, series, NEWER_AXES))?
+    let .Some(own) = chart.groups[0].series[0].boxes[0].clone() else { assert false }
+    assert (own.first, own.median, own.third) == (2.75, 4.5, 6.25)
+    assert (own.low, own.high) == (1.0, 7.0) && own.outside == [100.0]
+}

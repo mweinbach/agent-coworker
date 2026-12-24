@@ -123,7 +123,7 @@ fn Drawer.place_text(d: Drawer, text: SetText, props: slide_files.BodyProps, are
         else if turn == 270.0 { drawing.Transform { sx: 0.0, ky: -1.0, kx: 1.0, sy: 0.0, tx: area.x, ty: area.y + area.h } }
         else { drawing.Transform.translate(area.x, area.y) }
     TextLayout {
-        ops: if ops.is_empty() { [] } else { [in_place(transform, ops)] },
+        ops: if ops.is_empty() { [] } else { [drawing_charts.in_place(transform, ops)] },
         height, room, width: if props.wrap { std.f64.min(text.widest, text.column) } else { text.widest }, width_room: text.room, lines, is_empty, paragraphs,
     }
 }
@@ -166,7 +166,7 @@ fn Drawer.push_piece(d: Drawer, block: Block, piece: Piece, at: drawing.Point, m
     } }
     let bullet = ops.len() - first_op
     layout.draw_lines(piece.from, piece.to, at, mut ops)
-    d.texts.all[block.layout].draw_equations(piece.from, piece.to, at, mut ops)
+    d.draw_equations(block.layout, piece.from, piece.to, at, mut ops)
     paragraphs.push(Lines { paragraph: piece.block, from: first_op, to: ops.len(), bullet })
 }
 

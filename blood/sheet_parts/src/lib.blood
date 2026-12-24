@@ -22,7 +22,7 @@
 ///   the search of the app.
 ///
 /// Small things for everybody who reads or writes a workbook: [[format_number]], [[escape_text]], [[split_range]], [[tint]]
-/// and [[theme_xml]].
+/// and [[theme_xml]]. [[chart_cells]] finds the cells of a reference in a chart: areas, names, and names that calculate them.
 ///
 /// Nothing here looks at the clock or makes random numbers: the time and the salt of a password come from the caller.
 ///
@@ -44,6 +44,10 @@
 /// - The size of a note can be in pixels or inches, as openpyxl writes it. Rust reads points only.
 /// - A line or fill with the number 0 in the style of a shape is none. Gradients and patterns have the mean of their colors.
 /// - Labels of a plot are for the series without labels of their own.
+/// - A chart of the kinds since Office 2016, such as a waterfall, is [[sheet_model.DrawingKind.Other]], and [[newer_chart_id]]
+///   finds its part. Rust reads the text box instead, in which older programs say that they can't show it.
+/// - A name in a chart can calculate its cells, as `OFFSET(Data!$A$1,0,0,COUNTA(Data!$A:$A),1)`, unless the time is needed for
+///   it. Each of them has a limited amount of work, and all of a chart count as cells.
 /// - The charts of a sheet have at most 4,000,000 points without a value and 256 MiB of parts. The text of a shape ends at
 ///   32,767 bytes. Rust has a limit for each chart only, and checks a text after each paragraph.
 /// - A filter for a column past the last one is left out. In [[passing]], a rule outside of the sheet hides nothing.

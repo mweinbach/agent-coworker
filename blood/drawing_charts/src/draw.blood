@@ -1,0 +1,61 @@
+// Draws a chart into an area.
+
+namespace drawing_charts
+
+fn Chart.weight(c: Chart) -> u64 {
+    let sum = c.categories.len()
+    for g in c.groups { for s in g.series { sum += s.values.values.len() + s.name.len() } }
+    sum
+}
+
+/// Draws a chart into an area. What can't be drawn is in [[Pen.notes]] afterwards.
+pub fn Pen.draw(mut d: Pen, chart: Chart, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    if !(area.w > 0.0 && area.h > 0.0) || !drawing.is_finite(area.x) || !drawing.is_finite(area.y) || !drawing.is_finite(area.w) || !drawing.is_finite(area.h) { return }
+    if !d.afford(CHART_COST + chart.weight()) { return }
+    for note in chart.notes { add_note(mut d.notes, note) }
+    d.shown = chart.pictures.clone()
+    let ops: Vec<drawing.Op> = []
+    d.draw_all(chart, drawing.Rect.new(0.0, 0.0, area.w, area.h), mut ops)
+    d.shown = []
+    if area.x == 0.0 && area.y == 0.0 { for op in move ops { out.push(op) } } else { out.push(in_place(drawing.Transform.translate(area.x, area.y), ops)) }
+}
+
+/// The titles, the legend and the plot of a chart that starts at the origin.
+fn Pen.draw_all(mut d: Pen, chart: Chart, whole: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    d.paint_box(chart.look, whole, mut out)
+    let pad = std.f64.clamp(std.f64.min(whole.w, whole.h) * 0.02, 2.0, 8.0)
+    let c = ChartRoom { whole, room: drawing.Rect.new(pad, pad, std.f64.max(whole.w - pad * 2.0, 1.0), std.f64.max(whole.h - pad * 2.0, 1.0)), pad }
+    if chart.title is .Some(title) { d.draw_title(title, mut c, mut out) }
+    if chart.legend is .Some(legend) { d.draw_legend(chart, legend, mut c, mut out) }
+    if chart.groups.is_empty() { return }
+
+    if !chart.groups.any({ g => !g.kind.has_no_axes() }) {
+        for g in 0..chart.groups.len() {
+            match chart.groups[g].kind {
+                .Radar => d.draw_radar(chart, g, chart.free_area(c), mut out)
+                .Treemap => d.draw_treemap(chart, g, chart.free_area(c), mut out)
+                .Sunburst => d.draw_sunburst(chart, g, chart.free_area(c), mut out)
+                _ => d.draw_pie(chart, g, c, mut out)
+            }
+        }
+    } else {
+        d.draw_plot(chart, c, mut out)
+        // A pie together with columns lies over the plot.
+        for g in 0..chart.groups.len() { if chart.groups[g].kind.is_round() { d.draw_pie(chart, g, c, mut out) } }
+    }
+}
+
+fn Pen.draw_title(mut d: Pen, title: Title, mut c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    if title.text.text() == "" || !d.afford(title.text.text().len()) { return }
+    // A title of many pages leaves half of the chart to the rest.
+    let set = d.set_title(title, 0.0, drawing.Point.at(c.room.w, c.room.h))
+    let at = drawing.Point.at(c.room.x + (c.room.w - set.w) / 2.0, c.room.y)
+    if title.place is .Some(place) { at = place.corner(c.whole, at) }
+    let limit = c.whole.h / 2.0
+    let op = in_place(drawing.Transform.translate(at.x, at.y), set.ops)
+    if set.h <= limit { out.push(op) } else { out.push(.Group(drawing.GroupOp { clip: drawing.Rect.new(0.0, 0.0, c.whole.w, at.y + limit).to_path(), ops: [op] })) }
+    if title.is_over_plot { return }
+    let used = std.f64.min(set.h, limit) + c.pad
+    c.room.y += used
+    c.room.h = std.f64.max(c.room.h - used, 1.0)
+}

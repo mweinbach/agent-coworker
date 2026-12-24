@@ -67,14 +67,39 @@ fn put_equations(mut fonts: drawing_text.TextFonts, runs: [drawing_text.TextRun]
     (out, boxes)
 }
 
-/// Draws the equations of some lines. The first of these lines starts at `at`.
-fn KeptText.draw_equations(t: KeptText, from: u64, to: u64, at: drawing.Point, mut out: Vec<drawing.Op>) {
+/// Lays out a paragraph with equations that stand for some of the runs, or finds the layout of an equal one.
+fn Drawer.set_mixed(mut d: Drawer, runs: [drawing_text.TextRun], equations: [SlideEquation], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } {
+    if equations.len == 0 { return d.set_runs(runs, options) }
+    let others = [drawing_charts.StandIn { run: e.run, source: e.source.clone(), styles: e.styles.clone(), is_alone: e.is_alone } for e in equations]
+    let key = d.texts.key_for(runs, others, options)
+    if d.texts.find(key) is .Some(at) { return at }
+    let chars: u64 = 1
+    for run in runs { chars += run.text.len() }
+    for e in equations { chars += e.source.len() / 4 }
+    let (all, boxes) = put_equations(mut d.fonts, runs, equations, options)
+    d.boxes.insert(key, boxes)
+    let layout = drawing_text.layout_paragraph(mut d.fonts, all, options)
+    d.texts.keep(key, layout, chars)
+}
+
+/// Starts a drawing, and forgets the equations of paragraphs that aren't remembered any more.
+fn Drawer.begin_texts(mut d: Drawer) {
+    d.texts.begin()
+    let gone: Vec<drawing_charts.TextKey> = []
+    d.boxes.for_each { key, _boxes => if !d.texts.has(key) { gone.push(key) } }
+    for key in gone { let _ = d.boxes.remove(key) }
+}
+
+/// Draws the equations of some lines of a paragraph. The first of these lines starts at `at`.
+fn Drawer.draw_equations(d: Drawer, paragraph: u64, from: u64, to: u64, at: drawing.Point, mut out: Vec<drawing.Op>) {
+    let t: view drawing_charts.KeptText = d.texts.all[paragraph]
+    let .Some(boxes) = d.boxes.get_view(t.key) else { return }
     let last = std.num.min(to, t.layout.lines.len())
-    if t.boxes.is_empty() || from >= last { return }
+    if from >= last { return }
     let y = at.y - t.layout.lines[from].top
     for i in from..last {
         for o in t.layout.lines[i].objects {
-            if o.object.id < t.boxes.len() { t.boxes[o.object.id].draw(drawing.Point.at(at.x + o.rect.x, y + o.rect.y), mut out) }
+            if o.object.id < boxes.len() { boxes[o.object.id].draw(drawing.Point.at(at.x + o.rect.x, y + o.rect.y), mut out) }
         }
     }
 }

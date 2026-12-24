@@ -1,0 +1,245 @@
+// Reads what the parts of a chart look like: text, fills, titles and labels.
+
+namespace drawing_charts
+
+/// What reading a chart needs and finds.
+struct Reader {
+    scheme: Scheme
+    found: Findings
+    /// How many values there are so far.
+    count: u64 = 0
+}
+
+fn family_of(scheme: Scheme, name: str) -> str {
+    let family: view str = scheme.font(name)
+    if family.is_empty() { "Arial" } else { family.to_owned() }
+}
+
+/// Changes a style by what an `rPr` or `defRPr` says. Gives whether it has a color.
+fn Reader.apply_text(mut r: Reader, mut style: drawing_text.TextStyle, e: Element) -> bool {
+    if e.number("sz") is .Some(size) { style.size = std.f64.clamp(size / 100.0, 1.0, 4000.0) }
+    if e.flag("b") is .Some(bold) { style.emphasis.bold = bold }
+    if e.flag("i") is .Some(italic) { style.emphasis.italic = italic }
+    if e.attr("u") is .Some(underline) { style.underline = underline != "none" }
+    if e.attr("strike") is .Some(strike) { style.strike = strike != "noStrike" }
+    if e.number("spc") is .Some(spacing) { style.letter_spacing = std.f64.clamp(spacing / 100.0, -400.0, 400.0) }
+    let has_color = false
+    let next = e.first()
+    while next is .Some(child) {
+        match child.local() {
+            "latin" => {
+                let name = typeface(next)
+                if name != "" { style.family = family_of(r.scheme, name) }
+            }
+            "ea" => {
+                let name = typeface(next)
+                let own: view str = r.scheme.font(name)
+                if !own.is_empty() { style.east_asian_family = .Some(own.to_owned()) }
+            }
+            "highlight" => style.highlight = r.scheme.child_color(child, .None)
+            _ => {
+                if Paint.read(r.scheme, mut r.found, child, .None) is .Some(paint) {
+                    if paint.color(r.found.pictures) is .Some(color) {
+                        style.color = color
+                        has_color = true
+                    }
+                }
+            }
+        }
+        next = child.next()
+    }
+    has_color
+}
+
+/// The settings of text in a part of a chart: `base` with what its `txPr` says. Gives whether that has a color.
+fn Reader.text_of(mut r: Reader, mut style: drawing_text.TextStyle, e: Element) -> bool {
+    let .Some(own) = e.path(["txPr", "p", "pPr", "defRPr"]) else { return false }
+    r.apply_text(mut style, own)
+}
+
+/// The angle of text in degrees, when it's stated. `body` is the `txPr` or the `rich`.
+fn text_angle(body: Option<Element>) -> Option<f64> {
+    let own = body?.child("bodyPr")?
+    let way = own.attr("vert") ?? "horz"
+    let turn: f64 = if way == "vert" || way == "eaVert" { 90.0 } else if way == "vert270" { -90.0 } else { 0.0 }
+    if own.attr("rot").is_none() { return if turn == 0.0 { .None } else { .Some(turn) } }
+    let angle = own.number("rot")? / 60000.0
+    // -1000 degrees is how Office writes "automatic".
+    if std.f64.abs(angle) > 90.0 { return .None }
+    if turn != 0.0 && angle == 0.0 { .Some(turn) } else { .Some(angle) }
+}
+
+fn has_stacked_letters(body: Option<Element>) -> bool {
+    let .Some(e) = body else { return false }
+    let .Some(own) = e.child("bodyPr") else { return false }
+    own.attr_is("vert", "wordArtVert") || own.attr_is("vert", "wordArtVertRtl")
+}
+
+fn field_of(e: Element) -> Field {
+    match e.attr("type") ?? "" {
+        "VALUE" | "YVALUE" => .Value
+        "CATEGORYNAME" | "XVALUE" => .Category
+        "SERIESNAME" => .SeriesName
+        "PERCENTAGE" => .Percent
+        "BUBBLESIZE" => .Size
+        "CELLRANGE" => .Cells
+        _ => .None
+    }
+}
+
+const MAX_LINES: u64 = 200
+const MAX_RUNS: u64 = 1000
+/// Bytes of one piece of text.
+const MAX_TEXT: u64 = 32768
+
+/// The start of a text that isn't longer than this.
+fn cut_text(text: str, limit: u64) -> str { if text.len() <= limit { text.clone() } else { text[..text.floor_char_boundary(limit)].clone() } }
+
+/// The paragraphs of a `rich`.
+fn Reader.rich_text(mut r: Reader, rich: Element, base: drawing_text.TextStyle) -> RichText {
+    let first = base.clone()
+    // Text in charts has its defaults on the first paragraph instead of in a list style.
+    if rich.path(["p", "pPr", "defRPr"]) is .Some(own) { let _ = r.apply_text(mut first, own) }
+    let out = RichText {}
+    for p in rich.all("p") {
+        if out.lines.len() >= MAX_LINES { break }
+        let style = first.clone()
+        let line = RichLine {}
+        if p.child("pPr") is .Some(settings) {
+            if settings.child("defRPr") is .Some(own) { let _ = r.apply_text(mut style, own) }
+            line.align = match settings.attr("algn") ?? "ctr" { "l" => .Left, "r" => .Right, "just" => .Justify, _ => .Center }
+        }
+        let next = p.first()
+        while next is .Some(e) {
+            if line.runs.len() >= MAX_RUNS { break }
+            if e.is("br") { line.runs.push(RichRun { text: "\n", style: style.clone() }) }
+            else if e.is("r") || e.is("fld") {
+                let own = style.clone()
+                if e.child("rPr") is .Some(changes) {
+                    let _ = r.apply_text(mut own, changes)
+                    if percent_of(changes.attr("baseline") ?? "") is .Some(up) {
+                        if up != 0.0 {
+                            own.baseline_shift = own.size * std.f64.clamp(up, -2.0, 2.0)
+                            own.size *= 2.0 / 3.0
+                        }
+                    }
+                }
+                let text = if e.child("t") is .Some(t) { cut_text(t.text(), MAX_TEXT) } else { "" }
+                line.runs.push(RichRun { text, style: own, field: if e.is("fld") { field_of(e) } else { .None } })
+            }
+            next = e.next()
+        }
+        out.lines.push(line)
+    }
+    out
+}
+
+fn place_of(e: Element) -> Option<Place> {
+    let own = e.path(["layout", "manualLayout"])?
+    .Some(Place {
+        x: place_share(own, "x"), y: place_share(own, "y"), w: place_share(own, "w"), h: place_share(own, "h"),
+        is_from_edge: own.val("xMode") == .Some("edge") && own.val("yMode") == .Some("edge"), is_inner: own.val("layoutTarget") == .Some("inner"),
+    })
+}
+
+fn place_share(e: Element, name: str) -> Option<f64> {
+    let value = e.child(name)?.number("val")?
+    if value >= -1.0 && value <= 2.0 { .Some(value) } else { .None }
+}
+
+/// Takes the fill and the line of an `spPr`.
+fn Reader.apply_look(mut r: Reader, mut look: Look, properties: Element) {
+    if Paint.child(r.scheme, mut r.found, properties, .None) is .Some(own) { look.fill = own.clone() }
+    if properties.child("ln") is .Some(ln) { look.line.apply(r.scheme, mut r.found, ln, .None) }
+}
+
+/// The fill and line in the `spPr` of an element, such as the plot area or the legend.
+fn Reader.look_of(mut r: Reader, e: Element) -> Look {
+    let look = Look {}
+    if e.child("spPr") is .Some(properties) { r.apply_look(mut look, properties) }
+    look
+}
+
+/// A line with what the `spPr` of an element says about it.
+fn Reader.line_of(mut r: Reader, e: Element, move start: Line) -> Line {
+    if e.path(["spPr", "ln"]) is .Some(ln) { start.apply(r.scheme, mut r.found, ln, .None) }
+    start
+}
+
+/// A title of the chart or of an axis. `otherwise` is its text when it has none of its own.
+fn Reader.title(mut r: Reader, e: Element, base: drawing_text.TextStyle, otherwise: str) -> Title {
+    let style = base.clone()
+    let _ = r.text_of(mut style, e)
+    let title = Title { text: RichText {}, style: style.clone(), is_over_plot: e.is_on("overlay"), place: place_of(e), look: r.look_of(e) }
+    let rich = e.path(["tx", "rich"])
+    let body = if rich.is_some() { rich } else { e.child("txPr") }
+    title.angle = text_angle(body)
+    title.is_stacked = has_stacked_letters(body)
+    if rich is .Some(own) {
+        title.text = r.rich_text(own, style)
+        if own.path(["p", "pPr", "defRPr"]) is .Some(first) { let _ = r.apply_text(mut title.style, first) }
+        return title
+    }
+    let linked = if e.child("tx") is .Some(tx) { linked_text(tx) } else { "" }
+    if e.path(["tx", "txData", "v"]) is .Some(v) { linked = cut_text(v.text(), MAX_TEXT) }
+    if e.child("tx") is .Some(tx) { title.source = source_of(tx) }
+    title.text = RichText.plain(if linked == "" { otherwise } else { linked }, style)
+    title
+}
+
+/// The child of an extension, which is in no fixed place.
+fn extension(e: Element, tag: str) -> Option<Element> {
+    let next = e.child("extLst")?.first()
+    while next is .Some(one) {
+        if one.child(tag) is .Some(own) { return .Some(own) }
+        next = one.next()
+    }
+    .None
+}
+
+/// Reads a `dLbls` or `dLbl`. `common` is what counts where it says nothing.
+fn Reader.labels(mut r: Reader, e: Element, common: Labels) -> Labels {
+    let own = Labels { style: common.style.clone(), has_color: common.has_color }
+    if r.text_of(mut own.style, e) { own.has_color = true }
+    own.shown = Shown {
+        value: e.is_on("showVal"), category: e.is_on("showCatName"), series: e.is_on("showSerName"), percent: e.is_on("showPercent"),
+        size: e.is_on("showBubbleSize"), key: e.is_on("showLegendKey"),
+    }
+    if extension(e, "showDataLabelsRange") is .Some(on) { own.shown.cells = on.flag("val") ?? true }
+    own.position = e.val("dLblPos") ?? common.position.clone()
+    own.format = common.format.clone()
+    if e.child("numFmt") is .Some(format) {
+        if format.flag("sourceLinked") != .Some(true) { own.format = cut_text(format.attr("formatCode") ?? "", MAX_CODE) }
+    }
+    own.separator = if e.child("separator") is .Some(text) { cut_text(text.text(), 64) } else { common.separator.clone() }
+    own.look = r.look_of(e)
+    own.angle = text_angle(e.child("txPr")) ?? common.angle
+    own.leader = common.leader.clone()
+    own.has_leaders = common.has_leaders
+    let leaders = e.child("showLeaderLines")
+    if leaders.is_none() { leaders = extension(e, "showLeaderLines") }
+    if leaders is .Some(on) { own.has_leaders = on.flag("val") ?? true }
+    let lines = e.child("leaderLines")
+    if lines.is_none() { lines = extension(e, "leaderLines") }
+    if lines is .Some(line) { own.leader = r.line_of(line, own.leader.clone()) }
+    own
+}
+
+/// The labels of single points.
+fn Reader.point_labels(mut r: Reader, all: Element, common: Labels) -> std.BTreeMap<u64, PointLabel> {
+    let out = std.BTreeMap.new<u64, PointLabel>()
+    let next = all.first()
+    while next is .Some(e) {
+        next = e.next()
+        if !e.is("dLbl") { continue }
+        let .Some(index) = index_in(e, "idx") else { continue }
+        if index >= MAX_POINTS || out.contains(index) { continue }
+        let own = PointLabel { is_hidden: e.is_on("delete"), labels: r.labels(e, common), place: place_of(e) }
+        if e.path(["tx", "rich"]) is .Some(rich) {
+            let text = r.rich_text(rich, own.labels.style)
+            if text.text() != "" { own.text = .Some(text) }
+        }
+        out.insert(index, own)
+    }
+    out
+}

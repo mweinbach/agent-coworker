@@ -1,0 +1,70 @@
+// The table with the values below a plot.
+
+namespace drawing_charts
+
+fn table_series(c: Chart) -> Vec<SeriesPlace> {
+    let out: Vec<SeriesPlace> = []
+    for g in 0..c.groups.len() { for s in 0..c.groups[g].series.len() { if out.len() < 100 { out.push(SeriesPlace { group: g, series: s }) } } }
+    out
+}
+
+fn Pen.table_height(mut d: Pen, c: Chart, t: DataTable) -> f64 needs { drawing_fonts.FontFiles } { d.line_height(t.style) * 1.2 * (table_series(c).len() + 1).to_f64() }
+
+/// The room for the names of the series to the left of the plot.
+fn Pen.table_names_width(mut d: Pen, c: Chart, t: DataTable, room: f64) -> f64 needs { drawing_fonts.FontFiles } {
+    let names: Vec<str> = []
+    for at in table_series(c) { names.push(cut_text(c.groups[at.group].series[at.series].name, LONG_NAME)) }
+    std.f64.min(d.widest_of(t.style, names) + 6.0 + if t.has_keys { t.style.size * 2.4 } else { 0.0 }, room * 0.35)
+}
+
+fn Pen.draw_table(mut d: Pen, c: Chart, t: DataTable, plot: Plot, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let all = table_series(c)
+    let row = d.line_height(t.style) * 1.2
+    let names_w = d.table_names_width(c, t, area.x + area.w)
+    let top = area.y + area.h
+    let bottom = top + row * (all.len() + 1).to_f64()
+    let left = area.x - names_w
+    let right = area.x + area.w
+    let count = std.num.min(c.categories.len(), plot.count)
+    let axis: Option<u64> = .None
+    for i in 0..c.axes.len() { if c.axes[i].kind != .Value && c.axes[i].kind != .Depth && axis.is_none() { axis = .Some(i) } }
+    // A column for every category would be too narrow to read when there are very many.
+    let slot = area.w / std.num.max(plot.count, 1).to_f64()
+    for i in 0..count {
+        if !d.afford(LABEL_COST * (all.len() + 1)) { return }
+        let x = area.x + plot.category_place(axis, false, i.to_f64()) * area.w
+        d.write_cell(t.style, c.categories[i], drawing.Point.at(x, top + row / 2.0), slot, mut out)
+        for k in 0..all.len() {
+            let s: view Series = c.groups[all[k].group].series[all[k].series]
+            if s.values.at(i) is .Some(v) { d.write_cell(t.style, format_number(v, s.values.format), drawing.Point.at(x, top + row * (k.to_f64() + 1.5)), slot, mut out) }
+        }
+    }
+    for k in 0..all.len() {
+        let group: view Group = c.groups[all[k].group]
+        let s: view Series = group.series[all[k].series]
+        let y = top + row * (k.to_f64() + 1.5)
+        let x = left + 3.0
+        if t.has_keys {
+            d.push_symbol(LegendEntry { text: "", kind: group.symbol_kind(), look: s.look.clone(), marker: s.marker.clone() }, drawing.Point.at(x, y), t.style.size * 0.8, mut out)
+            x += symbol_width(group.symbol_kind(), t.style.size * 0.8) + t.style.size * 0.4
+        }
+        d.write(t.style, d.shortened(t.style, s.name, std.f64.max(area.x - x - 2.0, 1.0)), drawing.Point.at(x, y), .Left, mut out)
+    }
+    let lines: Vec<(f64, f64, f64, f64)> = []
+    if t.has_outline {
+        lines.push((left, top + row, left, bottom))
+        lines.push((right, top, right, bottom))
+        lines.push((left, bottom, right, bottom))
+        lines.push((left, top + row, area.x, top + row))
+        lines.push((area.x, top, area.x, bottom))
+    }
+    if t.has_rows { for k in 1..=all.len() { lines.push((if k == 1 { area.x } else { left }, top + row * k.to_f64(), right, top + row * k.to_f64())) } }
+    if t.has_columns && slot > 1.0 { for i in 1..plot.count { lines.push((area.x + slot * i.to_f64(), top, area.x + slot * i.to_f64(), bottom)) } }
+    if !d.afford(lines.len() * POINT_COST) { return }
+    for (x, y, to_x, to_y) in lines { d.straight(t.line, drawing.Point.at(x, y), drawing.Point.at(to_x, to_y), mut out) }
+}
+
+fn Pen.write_cell(mut d: Pen, style: drawing_text.TextStyle, text: str, at: drawing.Point, room: f64, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    if room < style.size * 0.6 || text == "" { return }
+    d.write(style, d.shortened(style, text, room - 1.0), at, .Center, mut out)
+}

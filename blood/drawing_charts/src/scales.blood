@@ -1,0 +1,565 @@
+// Where values and categories are along the axes of a plot.
+
+namespace drawing_charts
+
+/// How a value goes along an axis of dates: in whole days, months or years.
+@derive(Copy, Eq, Show)
+struct DateScale {
+    base: TimeUnit
+    /// The unit that is first.
+    first: i64
+    /// How many units there are.
+    count: u64
+    /// The distance of marks, in its unit.
+    step: u64
+    step_unit: TimeUnit
+}
+
+/// An axis with the range that it shows.
+@derive(Eq, Show)
+pub struct Scale {
+    pub is_reversed: bool = false
+    /// Whether it's for numbers, and not for categories.
+    pub is_value: bool = false
+    /// The base of a scale with even factors.
+    pub log: Option<f64> = .None
+    pub min: f64 = 0.0
+    pub max: f64 = 1.0
+    /// The distance of its marks, or 0 for marks at its ends alone. For an axis with factors, how many steps of the base.
+    pub unit: f64 = 0.0
+    /// The distance of the smaller marks, or 0.
+    pub minor: f64 = 0.0
+    pub format: str = "General"
+    /// What numbers are divided by before they show.
+    pub factor: f64 = 1.0
+    priv dates: Option<DateScale> = .None
+}
+
+/// How far a value is along the axis, from 0 to 1. Values outside of its range are outside of that too.
+pub fn Scale.fraction(s: Scale, value: f64) -> f64 {
+    let (low, high) = (s.along(s.min), s.along(s.max))
+    if !(high > low) { return 0.0 }
+    let f = finite_or_zero((s.along(value) - low) / (high - low))
+    if s.is_reversed { 1.0 - f } else { f }
+}
+
+fn finite_or_zero(x: f64) -> f64 { if drawing.is_finite(x) { x } else { 0.0 } }
+
+/// Numbers below this can't be on an axis with factors.
+const LEAST: f64 = 1e-300
+
+fn Scale.along(s: Scale, value: f64) -> f64 { if s.log is .Some(factor) { std.f64.ln(at_least(value, LEAST)) / std.f64.ln(factor) } else { value } }
+
+const MAX_TICKS: f64 = 400.0
+
+/// The values that have a mark and a label.
+pub fn Scale.ticks(s: Scale) -> Vec<f64> {
+    if s.log is .Some(factor) { return s.powers(std.f64.pow(factor, at_least(std.f64.floor(s.unit), 1.0))) }
+    if !(s.unit > 0.0) { return [s.min, s.max] }
+    s.steps(s.unit)
+}
+
+fn Scale.steps(s: Scale, unit: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let count = std.f64.floor((s.max - s.min) / unit + 1e-6)
+    if !(count >= 0.0) || !drawing.is_finite(count) { return out }
+    // A distance that is far too small for the range is taken many times.
+    let step = unit * std.f64.max(std.f64.ceil(count / MAX_TICKS), 1.0)
+    for i in 0..=std.f64.floor((s.max - s.min) / step + 1e-6).to_u64() {
+        let v = s.min + i.to_f64() * step
+        out.push(if std.f64.abs(v) < step * 1e-9 { 0.0 } else { v })
+    }
+    out
+}
+
+fn Scale.powers(s: Scale, factor: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let v = at_least(s.min, LEAST)
+    while v <= s.max * 1.0001 && out.len() < 40 && factor > 1.0 {
+        out.push(v)
+        v *= factor
+    }
+    out
+}
+
+/// The values that have a smaller mark.
+fn Scale.minor_ticks(s: Scale) -> Vec<f64> {
+    if s.log is .Some(factor) {
+        let out: Vec<f64> = []
+        let steps = std.f64.clamp(std.f64.ceil(factor), 2.0, 10.0).to_u64()
+        for low in s.powers(factor) {
+            for i in 2..steps {
+                let v = low * i.to_f64() * factor / steps.to_f64()
+                if v < s.max { out.push(v) }
+            }
+        }
+        return out
+    }
+    if !(s.minor > 0.0) || (s.max - s.min) / s.minor > MAX_TICKS { return [] }
+    s.steps(s.minor)
+}
+
+/// The text at a value.
+pub fn Scale.label(s: Scale, value: f64) -> str { format_number(value / s.factor, s.format) }
+
+/// The texts of [[Scale.ticks]].
+pub fn Scale.tick_labels(s: Scale) -> Vec<str> {
+    let out: Vec<str> = []
+    for tick in s.ticks() { out.push(s.label(tick)) }
+    out
+}
+
+/// The value that bars start from.
+pub fn Scale.base(s: Scale) -> f64 { if s.log.is_some() { s.min } else { at_most(at_least(0.0, s.min), s.max) } }
+
+/// The smallest of 1, 2, 5 and 10 times a power of ten that is at least `raw`.
+fn nice(raw: f64) -> f64 {
+    if !(raw > 0.0) || !drawing.is_finite(raw) { return 1.0 }
+    let power = std.f64.pow(10.0, std.f64.floor(std.f64.log10(raw)))
+    // Numbers that are almost zero have no power of ten.
+    if !(power > 0.0) { return raw }
+    let part = raw / power
+    for step in [1.0f64, 2.0, 5.0] { if part <= step * 1.0001 { return step * power } }
+    10.0 * power
+}
+
+/// The lowest and the highest value on an axis.
+@derive(Copy)
+struct ValueRange { low: f64 = 0.0, high: f64 = 0.0, has_values: bool = false }
+
+fn ValueRange.add(mut r: ValueRange, value: f64) {
+    if value.is_nan() { return }
+    // Beyond this the distances of two values can't be told any more.
+    let v = std.f64.clamp(value, -1e300, 1e300)
+    r.low = if r.has_values { at_most(r.low, v) } else { v }
+    r.high = if r.has_values { at_least(r.high, v) } else { v }
+    r.has_values = true
+}
+
+/// Whether the values of an axis have to start at zero.
+@derive(Copy, Eq)
+enum Start { Free, Zero }
+
+/// Finds a range with round numbers in which all values are. `ticks` is how many marks there's room for.
+fn Axis.fit(a: Axis, range: ValueRange, start: Start, ticks: f64) -> Scale {
+    let s = Scale { is_reversed: a.is_reversed, is_value: true, log: a.log, format: if a.format == "" { "General" } else { a.format.clone() } }
+    if a.units is .Some(units) { s.factor = units.factor }
+    let (low, high) = if range.has_values { (range.low, range.high) } else { (0.0f64, 1.0f64) }
+    if a.log is .Some(factor) {
+        let (first, last) = (at_least(low, 1e-9), at_least(high, 1e-9))
+        s.min = at_least(a.min ?? power_below(first, factor), LEAST)
+        s.max = a.max ?? power_above(last, factor)
+        if !(s.max > s.min) { s.max = s.min * factor }
+        s.unit = 1.0
+        let powers = s.along(s.max) - s.along(s.min)
+        if powers > at_least(ticks, 2.0) { s.unit = std.f64.ceil(powers / at_least(ticks, 2.0)) }
+        return s
+    }
+    let size = high - low
+    let is_zero_based = start == .Zero || size == 0.0
+    // As Excel does it: values that are close to each other don't start at zero.
+    let (is_close_above, is_close_below) = (low > 0.0 && size <= high / 6.0, high < 0.0 && size <= (0.0 - low) / 6.0)
+    if low >= 0.0 { low = if is_zero_based || !is_close_above { 0.0 } else { low - size / 2.0 } }
+    else if high <= 0.0 { high = if is_zero_based || !is_close_below { 0.0 } else { high + size / 2.0 } }
+    if low == high { high = low + 1.0 }
+    let pad = (if size > 0.0 && (is_close_above || is_close_below) { size } else { high - low }) * 0.05
+    let top = a.max ?? if high > 0.0 { high + pad } else { high }
+    let bottom = a.min ?? if low < 0.0 { low - pad } else { low }
+    s.unit = a.major ?? nice(at_least(top - bottom, 1e-300) / std.f64.clamp(ticks, 2.0, 10.0))
+    s.min = a.min ?? whole_units(std.f64.floor(bottom / s.unit + 1e-9), s.unit, bottom)
+    s.max = a.max ?? whole_units(std.f64.ceil(top / s.unit - 1e-9), s.unit, top)
+    if !(s.max > s.min) { s.max = s.min + s.unit }
+    s.minor = a.minor ?? s.unit / 5.0
+    s
+}
+
+fn power_below(value: f64, factor: f64) -> f64 { std.f64.pow(factor, std.f64.floor(std.f64.ln(value) / std.f64.ln(factor) + 1e-9)) }
+
+fn power_above(value: f64, factor: f64) -> f64 { std.f64.pow(factor, std.f64.ceil(std.f64.ln(value) / std.f64.ln(factor) - 1e-9)) }
+
+/// A number of units, or `otherwise` when the unit is far too small for that.
+fn whole_units(count: f64, unit: f64, otherwise: f64) -> f64 {
+    let value = count * unit
+    if drawing.is_finite(value) { value } else { otherwise }
+}
+
+/// From where to where a value goes along its axis.
+@derive(Copy, Eq, Show)
+pub struct Reach { pub from: f64, pub to: f64 }
+
+/// Values that are placed on each other in one group. More than this are left out.
+const MAX_REACHES: u64 = 2000000
+
+/// Where the values of each series of a group start and end, on those that they are stacked on. `count` is the number of
+/// categories. A list ends after its last value.
+fn stacks(group: Group, count: u64, blanks: Blanks) -> Vec<Vec<Option<Reach>>> {
+    let is_stacked = group.is_stacked()
+    let is_percent = group.stacking == .Percent
+    let totals: Vec<f64> = Vec.filled(count, 0.0)
+    if is_percent { for s in group.series { for i in 0..std.num.min(s.values.values.len(), count) { if s.values.values[i] is .Some(v) { totals[i] += std.f64.abs(v) } } } }
+    let positive: Vec<f64> = Vec.filled(count, 0.0)
+    let negative: Vec<f64> = Vec.filled(count, 0.0)
+    let out: Vec<Vec<Option<Reach>>> = []
+    let room = MAX_REACHES
+    // Gaps count as zero in stacked areas, so that they stay connected.
+    let fills_gaps = (is_stacked && group.kind == .Area) || (blanks == .Zero && !group.kind.is_bars() && group.kind != .Stock)
+    for s in group.series {
+        let length = std.num.min(if is_stacked && group.kind == .Area { count } else { std.num.min(s.values.values.len(), count) }, room)
+        room -= length
+        let all: Vec<Option<Reach>> = Vec.with_capacity(length)
+        let has_starts = !s.starts.is_empty()
+        for i in 0..length {
+            let own = s.values.at(i)
+            if own.is_none() && !fills_gaps {
+                all.push(.None)
+                continue
+            }
+            let value = own ?? 0.0
+            if !is_stacked {
+                let from = if has_starts { s.starts.get_cloned(i) ?? 0.0 } else { 0.0 }
+                all.push(.Some(Reach { from, to: from + value }))
+                continue
+            }
+            if is_percent { value = if totals[i] > 0.0 { value / totals[i] } else { 0.0 } }
+            let from = if value >= 0.0 { positive[i] } else { negative[i] }
+            if value >= 0.0 { positive[i] = from + value } else { negative[i] = from + value }
+            all.push(.Some(Reach { from, to: from + value }))
+        }
+        out.push(all)
+    }
+    out
+}
+
+/// A chart with a plot between axes, and where everything is on them.
+struct Plot {
+    /// One for each of the chart's axes.
+    scales: Vec<Scale>
+    /// The number of categories, or of days, months or years, at least 1.
+    count: u64
+    /// Empty categories before the first one, for trend lines that go back. `count` has them too.
+    before: u64
+    /// What [[stacks]] gives for each group.
+    stacks: Vec<Vec<Vec<Option<Reach>>>>
+}
+
+/// The scale of each axis, for a chart with room for `size`. Axes with names have a scale without numbers.
+pub fn Chart.scales(c: Chart, size: drawing.Point) -> Vec<Scale> { c.plot(size, c.style.size).scales }
+
+/// Works out the ranges of the axes, for a plot with room for `size` and labels of `text_size` points.
+fn Chart.plot(c: Chart, size: drawing.Point, text_size: f64) -> Plot {
+    let names = std.num.max(c.categories.len(), 1)
+    let (before, after): (f64, f64) = (0.0, 0.0)
+    for g in c.groups {
+        if g.kind.has_number_x() { continue }
+        for s in g.series { for t in s.trends { if !(t.kind is .Average(_)) {
+            before = std.f64.max(before, t.before)
+            after = std.f64.max(after, t.after)
+        } } }
+    }
+    // Half a category is there anyway.
+    let extra = std.f64.clamp(std.f64.ceil(before - 0.5), 0.0, 1000.0).to_u64()
+    let p = Plot { scales: [], count: names + extra + std.f64.clamp(std.f64.ceil(after - 0.5), 0.0, 1000.0).to_u64(), before: extra, stacks: [] }
+    for g in c.groups { p.stacks.push(stacks(g, names, c.blanks)) }
+    for i in 0..c.axes.len() { p.scales.push(c.scale(p, i, size, text_size)) }
+    for s in p.scales { if s.dates is .Some(d) { p.count = std.num.max(p.count, d.count) } }
+    p
+}
+
+fn Chart.scale(c: Chart, p: Plot, index: u64, size: drawing.Point, text_size: f64) -> Scale {
+    let axis: view Axis = c.axes[index]
+    let length = if axis.is_vertical { size.y } else { size.x }
+    let ticks = length / at_least(text_size * 2.6 * if axis.is_vertical { 1.0 } else { 1.8 }, 0.01)
+    if axis.kind != .Value {
+        let s = Scale { is_reversed: axis.is_reversed, format: axis.format.clone() }
+        if axis.kind == .Date { s.dates = c.date_scale(axis, length / at_least(text_size * if axis.is_vertical { 1.6 } else { 5.5 }, 0.01)) }
+        if c.category_numbers is .Some(own) { if axis.is_linked || is_general(s.format) { s.format = own.format.clone() } }
+        if s.format == "" { s.format = "General" }
+        return s
+    }
+    let range = ValueRange {}
+    let start = Start.Free
+    let is_percent = false
+    let source = ""
+    let is_across = false
+    for g in 0..c.groups.len() {
+        let group: view Group = c.groups[g]
+        if !group.axes.contains(axis.key) { continue }
+        if group.kind == .Area || (group.kind.is_bars() && group.is_stacked()) { start = .Zero }
+        if group.kind.has_number_x() && c.is_x_axis(group, index) {
+            is_across = true
+            for s in group.series { s.add_xs(mut range) }
+            continue
+        }
+        if group.stacking == .Percent { is_percent = true }
+        for s in group.series { if source == "" { source = s.values.format.clone() } }
+        add_reaches(p.stacks[g], group, mut range)
+        for i in 0..group.series.len() { add_errors(group.series[i], p.stacks[g][i], mut range) }
+    }
+    let s = axis.fit(range, start, ticks)
+    if is_percent {
+        if axis.max.is_none() && axis.log.is_none() {
+            s.max = if range.has_values && range.high > 0.0 { 1.0 } else { 0.0 }
+            s.min = axis.min ?? if range.has_values && range.low < 0.0 { -1.0 } else { 0.0 }
+            if !(s.max > s.min) { s.max = s.min + 1.0 }
+            s.unit = axis.major ?? nice((s.max - s.min) / std.f64.clamp(ticks, 2.0, 10.0))
+            s.minor = axis.minor ?? s.unit / 5.0
+        }
+        if is_general(s.format) { s.format = "0%" }
+        return s
+    }
+    if axis.is_linked && !is_across && source != "" { s.format = source }
+    if axis.is_linked && is_across { for g in c.groups { for own in g.series { if own.xs is .Some(xs) { if xs.format != "" { s.format = xs.format.clone() } } } } }
+    s
+}
+
+fn Series.add_xs(s: Series, mut range: ValueRange) {
+    let own = ValueRange {}
+    if s.xs is .Some(xs) { for x in xs.values { if x is .Some(v) { own.add(v) } } } else {
+        for i in 0..s.values.values.len() { own.add(i.to_f64() + 1.0) }
+    }
+    if !own.has_values { return }
+    range.add(own.low)
+    range.add(own.high)
+    for t in s.trends { if !(t.kind is .Average(_)) {
+        range.add(own.low - t.before)
+        range.add(own.high + t.after)
+    } }
+    for e in s.error_bars { if e.is_across {
+        let scale = s.error_scale(e)
+        for i in 0..s.values.values.len() { if s.x_at(i) is .Some(x) { if e.reach(scale, i, x) is .Some(r) {
+            range.add(r.from)
+            range.add(r.to)
+        } } }
+    } }
+}
+
+/// Where a point is from left to right.
+fn Series.x_at(s: Series, index: u64) -> Option<f64> { if s.xs is .Some(xs) { xs.at(index) } else { .Some(index.to_f64() + 1.0) } }
+
+fn add_reaches(all: Vec<Vec<Option<Reach>>>, group: Group, mut range: ValueRange) {
+    for i in 0..all.len() {
+        let has_start = group.is_stacked() || !group.series[i].starts.is_empty()
+        for reach in all[i] {
+            if reach is .Some(own) {
+                if has_start { range.add(own.from) }
+                range.add(own.to)
+            }
+        }
+        for box in group.series[i].boxes {
+            if box is .Some(own) {
+                range.add(own.low)
+                range.add(own.high)
+                for v in own.outside { range.add(v) }
+            }
+        }
+    }
+}
+
+fn add_errors(s: Series, reaches: Vec<Option<Reach>>, mut range: ValueRange) {
+    for e in s.error_bars {
+        if e.is_across { continue }
+        let scale = s.error_scale(e)
+        for i in 0..reaches.len() { if reaches[i] is .Some(own) { if e.reach(scale, i, own.to) is .Some(r) {
+            range.add(r.from)
+            range.add(r.to)
+        } } }
+    }
+}
+
+/// Whether this axis is the one that says where the points of a group with numbers for both are from left to right.
+fn Chart.is_x_axis(c: Chart, group: Group, axis: u64) -> bool { c.category_axis(group) == .Some(axis) }
+
+/// The axis of a group for its values.
+fn Chart.value_axis(c: Chart, group: Group) -> Option<u64> {
+    if !group.kind.has_number_x() { return c.axes.find_index { a => a.kind == .Value && group.axes.contains(a.key) } }
+    let all: Vec<u64> = []
+    for key in group.axes { if c.axes.find_index({ a => a.kind == .Value && a.key == key }) is .Some(i) { if !all.contains(i) { all.push(i) } } }
+    if all.is_empty() { return .None }
+    let upright = all.find_index { i => c.axes[i].is_vertical }
+    // Two that go the same way: the second one is for the values.
+    let last = all.len() - 1
+    if all.len() > 1 && c.axes[all[0]].is_vertical == c.axes[all[last]].is_vertical { return .Some(all[last]) }
+    .Some(all[upright ?? last])
+}
+
+/// The axis of a group for its categories, or for the numbers from left to right.
+fn Chart.category_axis(c: Chart, group: Group) -> Option<u64> {
+    let value = c.value_axis(group)
+    let found: Option<u64> = .None
+    for i in 0..c.axes.len() {
+        if c.axes[i].kind == .Depth || value == .Some(i) || !group.axes.contains(c.axes[i].key) { continue }
+        if c.axes[i].kind != .Value { return .Some(i) }
+        if found.is_none() && group.kind.has_number_x() { found = .Some(i) }
+    }
+    found
+}
+
+/// The other axis that one crosses.
+fn Chart.crossed_axis(c: Chart, axis: u64) -> Option<u64> {
+    let key = c.axes[axis].crossed_key.clone()
+    if key == "" { return .None }
+    c.axes.find_index { a => a.key == key }
+}
+
+/// Whether the first and last category are at the ends of the axis, and not in the middle of a slot.
+fn Chart.starts_on_edge(c: Chart, p: Plot, axis: u64) -> bool {
+    if p.count < 2 { return false }
+    for g in c.groups { if g.kind.is_bars() { return false } }
+    // The value axis says so.
+    let .Some(other) = c.crossed_axis(axis) else { return false }
+    c.axes[other].kind == .Value && !c.axes[other].is_between
+}
+
+/// Where category `index` is along its axis, from 0 to 1. It can be between two. `on_edge` is [[Chart.starts_on_edge]].
+fn Plot.category_place(p: Plot, axis: Option<u64>, on_edge: bool, index: f64) -> f64 {
+    let f = if on_edge && p.count > 1 { index / (p.count - 1).to_f64() } else { (index + 0.5) / p.count.to_f64() }
+    if axis is .Some(i) { if p.scales[i].is_reversed { return 1.0 - f } }
+    f
+}
+
+/// Which slot of the axis a point of a series has, counted from 0. None for a date that isn't there.
+fn Chart.slot(c: Chart, p: Plot, axis: Option<u64>, index: u64) -> Option<f64> {
+    if axis is .Some(i) {
+        if p.scales[i].dates is .Some(d) {
+            let numbers: view Numbers = c.category_numbers?
+            let at = unit_index(numbers.at(index)?, d.base) - d.first
+            return .Some(at.to_f64() + p.before.to_f64())
+        }
+    }
+    .Some((index + p.before).to_f64())
+}
+
+/// Where an axis crosses the other one, from 0 to 1 along that.
+fn Chart.crossing(c: Chart, p: Plot, axis: u64) -> f64 {
+    let .Some(i) = c.crossed_axis(axis) else { return if c.axes[axis].is_far { 1.0 } else { 0.0 } }
+    let other: view Scale = p.scales[i]
+    let is_reversed = other.is_reversed
+    let way = c.axes[axis].crossing
+    if other.is_value {
+        match way {
+            .At(at) => return std.f64.clamp(other.fraction(at), 0.0, 1.0)
+            .Min => return other.fraction(other.min)
+            .Auto => return other.fraction(other.base())
+            .Max => {}
+        }
+    } else if way is .At(at) {
+        // Before this category, counted from 1.
+        let on_edge = c.starts_on_edge(p, i)
+        let slot = if other.dates is .Some(d) { (unit_index(at, d.base) - d.first).to_f64() } else { at - 1.0 }
+        if slot <= 0.0 { return if is_reversed { 1.0 } else { 0.0 } }
+        return std.f64.clamp(p.category_place(.Some(i), on_edge, slot + p.before.to_f64() - if on_edge { 0.0 } else { 0.5 }), 0.0, 1.0)
+    }
+    if way == .Max { if is_reversed { 0.0 } else { 1.0 } } else if is_reversed { 1.0 } else { 0.0 }
+}
+
+/// Where a category begins, when the first of its axis is at 0.
+struct CategoryMark { slot: f64, text: str }
+
+/// The day of a number of days since 1900, as the program counts them.
+fn date_of(serial: f64) -> (i64, u64, u64) {
+    let date = std.time.civil_from_days(std.f64.floor(std.f64.clamp(serial, 0.0, MAX_SERIAL)).to_i64() - 25569)
+    (date.year.to_i64(), date.month.to_u64(), date.day.to_u64())
+}
+
+/// The day on which a month starts, which may be one after the last of the year.
+fn month_start(year: i64, month: u64) -> i64 {
+    let (own, rest) = if month > 12 { (year + 1, month - 12) } else { (year, month) }
+    std.time.days_from_civil(std.time.Date { year: own.to_i32(), month: std.time.Month(std.num.clamp(rest, 1, 12).to_u8()), day: 1 }) + 25569
+}
+
+/// The last day of the year 9999.
+const MAX_SERIAL: f64 = 2958465.0
+
+/// Which day, month or year a date is in, as a count.
+fn unit_index(serial: f64, unit: TimeUnit) -> i64 {
+    if unit == .Days { return std.f64.floor(std.f64.clamp(serial, 0.0, MAX_SERIAL)).to_i64() }
+    let (year, month, _) = date_of(serial)
+    if unit == .Years { year } else { year * 12 + month.to_i64() - 1 }
+}
+
+/// The date on which a day, month or year starts.
+fn unit_start(index: i64, unit: TimeUnit) -> f64 {
+    match unit {
+        .Days => index.to_f64()
+        .Months => month_start(index / 12, (index % 12).to_u64() + 1).to_f64()
+        .Years => month_start(index, 1).to_f64()
+    }
+}
+
+/// Slots of an axis with dates. More of them are counted in the next larger unit.
+const MAX_SLOTS: u64 = 60_000
+
+/// `labels` is how many labels have room.
+fn Chart.date_scale(c: Chart, axis: Axis, labels: f64) -> Option<DateScale> {
+    let .Some(numbers) = c.category_numbers else { return .None }
+    let all: Vec<f64> = []
+    for v in numbers.values { if v is .Some(own) { if own >= 0.0 && own <= MAX_SERIAL { all.push(own) } } }
+    if all.is_empty() { return .None }
+    all.sort_by { a, b => order_of(a, b) }
+    let base = axis.base_unit ?? smallest_unit(all)
+    let (low, high) = (axis.min ?? all[0], axis.max ?? all[all.len() - 1])
+    loop {
+        let (first, last) = (unit_index(low, base), unit_index(high, base))
+        let count = if last < first { 1 } else { (last - first).to_u64() + 1 }
+        if count > MAX_SLOTS && base != .Years {
+            base = if base == .Days { .Months } else { .Years }
+            continue
+        }
+        let (step, step_unit) = if axis.major is .Some(major) { (at_least(std.f64.floor(at_most(major, 1e6)), 1.0).to_u64(), axis.major_unit) } else { date_step(count, base, labels) }
+        return .Some(DateScale { base, first, count: std.num.min(count, MAX_SLOTS), step, step_unit })
+    }
+}
+
+/// The unit in which dates that are in order differ.
+fn smallest_unit(all: Vec<f64>) -> TimeUnit {
+    let unit = TimeUnit.Years
+    for i in 1..all.len() {
+        if std.f64.floor(all[i]) == std.f64.floor(all[i - 1]) { continue }
+        if unit_index(all[i], .Months) == unit_index(all[i - 1], .Months) { return .Days }
+        if unit_index(all[i], .Years) == unit_index(all[i - 1], .Years) { unit = .Months }
+        // Dates such as the 3rd and the 17th of two months are days too.
+        let ((_, _, a), (_, _, b)) = (date_of(all[i - 1]), date_of(all[i]))
+        if a != b && !(a >= 28 && b >= 28) { return .Days }
+    }
+    if all.len() < 2 { .Days } else { unit }
+}
+
+/// A distance of marks for so many units with which the labels fit.
+fn date_step(count: u64, base: TimeUnit, labels: f64) -> (u64, TimeUnit) {
+    let most = std.f64.clamp(labels, 1.0, 1000.0)
+    let in_days: f64 = match base { .Days => 1.0, .Months => 30.4, .Years => 365.25 }
+    let days = count.to_f64() * in_days
+    if base == .Days { for step in [1u64, 2, 7, 14] { if days / step.to_f64() <= most { return (step, .Days) } } }
+    if base != .Years { for step in [1u64, 2, 3, 6] { if days / (step.to_f64() * 30.4) <= most { return (step, .Months) } } }
+    let years = nice(days / 365.25 / most)
+    (at_least(std.f64.ceil(years), 1.0).to_u64(), .Years)
+}
+
+/// Where the labels of an axis with dates are.
+fn Scale.date_marks(s: Scale) -> Vec<CategoryMark> {
+    let out: Vec<CategoryMark> = []
+    let .Some(d) = s.dates else { return out }
+    let end = d.first + d.count.to_i64()
+    let start = unit_start(d.first, d.base)
+    let first = unit_index(start, d.step_unit)
+    let step = std.num.max(d.step, 1)
+    let i: u64 = 0
+    while out.len() < 1000 {
+        // Marks in months stay on the day of the first one.
+        let at = first + (i * step).to_i64()
+        let serial = if d.step_unit == .Days { start + (i * step).to_f64() } else { same_day(at, d.step_unit, start) }
+        let slot = unit_index(serial, d.base)
+        if slot >= end || serial >= MAX_SERIAL { break }
+        out.push(CategoryMark { slot: (slot - d.first).to_f64(), text: format_number(serial, s.format) })
+        i += 1
+    }
+    out
+}
+
+/// The day in another month or year that `from` is on.
+fn same_day(index: i64, unit: TimeUnit, from: f64) -> f64 {
+    let (_, month, day) = date_of(from)
+    let (year, own) = if unit == .Years { (index, month) } else { (index / 12, (index % 12).to_u64() + 1) }
+    let last = (month_start(year, own + 1) - month_start(year, own)).to_u64()
+    month_start(year, own).to_f64() + (std.num.min(day, last) - 1).to_f64()
+}

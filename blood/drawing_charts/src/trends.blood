@@ -1,0 +1,226 @@
+// The numbers behind trend lines and error bars.
+
+namespace drawing_charts
+
+/// A line that fits points: how `y` follows from `x`.
+struct Curve {
+    kind: TrendKind
+    /// The numbers in front of the powers of x, from the constant up. For the other kinds, the constant and the factor.
+    parts: Vec<f64>
+    /// How much of the way that the points go the line explains, up to 1.
+    fit: f64
+}
+
+fn Curve.at(c: Curve, x: f64) -> Option<f64> {
+    let (a, b) = (c.parts[0], if c.parts.len() > 1 { c.parts[1] } else { 0.0 })
+    let y: f64 = match c.kind {
+        .Exponential => a * std.f64.exp(b * x)
+        .Logarithmic => {
+            if !(x > 0.0) { return .None }
+            a + b * std.f64.ln(x)
+        }
+        .Power => {
+            if !(x > 0.0) { return .None }
+            a * std.f64.pow(x, b)
+        }
+        _ => {
+            let sum: f64 = 0.0
+            for i in 0..c.parts.len() { sum = sum * x + c.parts[c.parts.len() - 1 - i] }
+            sum
+        }
+    }
+    if drawing.is_finite(y) { .Some(y) } else { .None }
+}
+
+/// Finds the line for points. None when these don't allow one, as for logarithms of numbers below zero.
+fn Trend.curve(t: Trend, points: Vec<(f64, f64)>) -> Option<Curve> {
+    let (is_log_x, is_log_y) = (t.kind == .Logarithmic || t.kind == .Power, t.kind == .Exponential || t.kind == .Power)
+    let (xs, ys): (Vec<f64>, Vec<f64>) = ([], [])
+    for (x, y) in points {
+        if (is_log_x && !(x > 0.0)) || (is_log_y && !(y > 0.0)) { return .None }
+        xs.push(if is_log_x { std.f64.ln(x) } else { x })
+        ys.push(if is_log_y { std.f64.ln(y) } else { y })
+    }
+    let order: u64 = if t.kind is .Polynomial(n) { std.num.clamp(n, 1, 6) } else { 1 }
+    let fixed = t.intercept
+    if is_log_y { if fixed is .Some(own) { fixed = if own > 0.0 { .Some(std.f64.ln(own)) } else { .None } } }
+    // A line through logarithms has no place where it crosses the axis.
+    if is_log_x { fixed = .None }
+    let parts = fitted(xs, ys, order, fixed)?
+    let mean: f64 = 0.0
+    for y in ys { mean += y / ys.len().to_f64() }
+    let (off, all): (f64, f64) = (0.0, 0.0)
+    for i in 0..xs.len() {
+        let sum: f64 = 0.0
+        for k in 0..parts.len() { sum = sum * xs[i] + parts[parts.len() - 1 - k] }
+        off += (ys[i] - sum) * (ys[i] - sum)
+        all += (ys[i] - mean) * (ys[i] - mean)
+    }
+    let fit = if all > 0.0 { std.f64.clamp(finite_or_zero(1.0 - off / all), -1e6, 1.0) } else { 1.0 }
+    if is_log_y { parts[0] = std.f64.exp(parts[0]) }
+    for p in parts { if !drawing.is_finite(p) { return .None } }
+    .Some(Curve { kind: t.kind, parts, fit })
+}
+
+/// The powers of x that are closest to points by the least squares.
+fn fitted(xs: Vec<f64>, ys: Vec<f64>, order: u64, fixed: Option<f64>) -> Option<Vec<f64>> {
+    let count = order + if fixed.is_some() { 0 } else { 1 }
+    if xs.len() < count || xs.len() < 2 { return .None }
+    // Numbers around zero of about 1 keep their digits in high powers. With a fixed constant they can't be moved.
+    let (low, high) = (xs[0], xs[0])
+    for x in xs {
+        low = std.f64.min(low, x)
+        high = std.f64.max(high, x)
+    }
+    let middle = if fixed.is_some() { 0.0 } else { low / 2.0 + high / 2.0 }
+    let scale = std.f64.max(std.f64.abs(high - middle), std.f64.abs(low - middle))
+    if !(scale > 0.0) || !drawing.is_finite(scale) || !(high > low) { return .None }
+    let first: u64 = if fixed.is_some() { 1 } else { 0 }
+    let rows: Vec<Vec<f64>> = Vec.filled(count, Vec.filled(count + 1, 0.0))
+    for i in 0..xs.len() {
+        let x = (xs[i] - middle) / scale
+        let y = ys[i] - (fixed ?? 0.0)
+        let powers: Vec<f64> = []
+        for k in 0..count { powers.push(std.f64.pow(x, (k + first).to_f64())) }
+        for a in 0..count {
+            for b in 0..count { rows[a][b] += powers[a] * powers[b] }
+            rows[a][count] += powers[a] * y
+        }
+    }
+    let own = solved(rows)?
+    let out: Vec<f64> = Vec.filled(order + 1, 0.0)
+    if fixed is .Some(constant) { out[0] = constant }
+    // Back from (x - middle) / scale to x.
+    for k in 0..count {
+        let power = k + first
+        let part = own[k] / std.f64.pow(scale, power.to_f64())
+        let choose: f64 = 1.0
+        for j in 0..=power {
+            out[power - j] += part * choose * std.f64.pow(0.0 - middle, j.to_f64())
+            choose = choose * (power - j).to_f64() / (j + 1).to_f64()
+        }
+    }
+    // What is left of rounding isn't a part of the equation.
+    let largest: f64 = 0.0
+    for y in ys { largest = std.f64.max(largest, std.f64.abs(y)) }
+    let far = std.f64.max(std.f64.abs(low), std.f64.abs(high))
+    for k in 0..out.len() { if std.f64.abs(out[k]) * std.f64.pow(far, k.to_f64()) < largest * 1e-11 { out[k] = 0.0 } }
+    .Some(out)
+}
+
+/// Solves equations. The last number of each row is what the others come to.
+fn solved(move rows: Vec<Vec<f64>>) -> Option<Vec<f64>> {
+    let count = rows.len()
+    for i in 0..count {
+        let best = i
+        for k in i + 1..count { if std.f64.abs(rows[k][i]) > std.f64.abs(rows[best][i]) { best = k } }
+        if !(std.f64.abs(rows[best][i]) > 1e-12) { return .None }
+        let top = rows[best].clone()
+        rows[best] = rows[i].clone()
+        rows[i] = top.clone()
+        for k in 0..count {
+            if k == i { continue }
+            let factor = rows[k][i] / top[i]
+            for j in i..=count { rows[k][j] -= factor * top[j] }
+        }
+    }
+    .Some([rows[i][count] / rows[i][i] for i in 0..count])
+}
+
+const SMALL_DIGITS: [str; 7] = ["", "", "²", "³", "⁴", "⁵", "⁶"]
+
+/// A number of an equation: with four digits after the point, or with a power of ten when that shows nothing.
+fn equation_number(value: f64, format: str) -> str {
+    if format != "" && !is_general(format) { return format_number(value, format) }
+    let size = std.f64.abs(value)
+    if size != 0.0 && (size < 0.001 || size >= 1e9) { return format_number(value, "0E+00") }
+    let text = format_number(value, "0.####")
+    if text.ends_with(".") { text[..text.len() - 1].clone() } else { text }
+}
+
+/// Such as `y = 2x + 1`.
+fn Curve.equation(c: Curve, format: str) -> str {
+    let factor = if c.parts.len() > 1 { c.parts[1] } else { 0.0 }
+    match c.kind {
+        .Exponential => return "y = ${equation_number(c.parts[0], format)}e^${equation_number(factor, format)}x"
+        .Power => {
+            let power = equation_number(factor, format)
+            let small = if factor >= 2.0 && factor <= 6.0 { SMALL_DIGITS[std.f64.round(factor).to_u64()] } else { "" }
+            return "y = ${factor_text(c.parts[0], "x", format)}x${if small != "" && power.len() == 1 { small.clone() } else { "^$power" }}"
+        }
+        .Logarithmic => return "y = ${equation_number(factor, format)}ln(x)${more(c.parts[0], "", format)}"
+        _ => {}
+    }
+    let out = ""
+    for i in 0..c.parts.len() {
+        let power = c.parts.len() - 1 - i
+        let sign = if power == 0 { "" } else { "x${SMALL_DIGITS[std.num.min(power, 6)]}" }
+        if i == 0 { out.push("y = ${factor_text(c.parts[power], sign, format)}$sign") } else { out.push(more(c.parts[power], sign, format)) }
+    }
+    out
+}
+
+/// A number in front of `sign`, which is nothing for 1.
+fn factor_text(value: f64, sign: str, format: str) -> str {
+    let text = equation_number(value, format)
+    if sign == "" { return text }
+    match text { "1" => "", "-1" => "-", _ => text }
+}
+
+/// Another part of an equation, or nothing for zero.
+fn more(value: f64, sign: str, format: str) -> str {
+    let text = factor_text(std.f64.abs(value), sign, format)
+    if value == 0.0 { "" } else if value < 0.0 { " - $text$sign" } else { " + $text$sign" }
+}
+
+/// The average of so many points up to each.
+fn moving_average(points: Vec<(f64, f64)>, period: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if period == 0 { return out }
+    for i in period - 1..std.num.max(points.len(), period - 1) {
+        let sum: f64 = 0.0
+        for k in 0..period {
+            let (_, y) = points[i - k]
+            sum += y / period.to_f64()
+        }
+        let (x, _) = points[i]
+        out.push((x, sum))
+    }
+    out
+}
+
+/// The amounts of error bars that are the same for all points: how far they go, and the middle that they go from.
+@derive(Copy)
+struct ErrorScale { amount: f64, middle: Option<f64> }
+
+fn Series.error_scale(s: Series, e: ErrorBars) -> ErrorScale {
+    let amount = match e.amount {
+        .Fixed(own) => return ErrorScale { amount: own, middle: .None }
+        .Percent(own) => return ErrorScale { amount: own / 100.0, middle: .None }
+        .Custom => return ErrorScale { amount: 0.0, middle: .None }
+        .Deviation(own) => own
+        .Error => 1.0
+    }
+    let all: Vec<f64> = []
+    let source: view Numbers = if e.is_across { if s.xs is .Some(xs) { xs } else { s.values } } else { s.values }
+    for v in source.values { if v is .Some(own) { all.push(own) } }
+    let (mean, spread) = spread_of(all)
+    if e.amount == .Error { return ErrorScale { amount: spread / std.f64.sqrt(std.num.max(all.len(), 1).to_f64()), middle: .None } }
+    // Deviations are those from the average, and not from each point.
+    ErrorScale { amount: amount * spread, middle: .Some(mean) }
+}
+
+/// From where to where the error bar of a point goes. None when it has none.
+fn ErrorBars.reach(e: ErrorBars, scale: ErrorScale, index: u64, value: f64) -> Option<Reach> {
+    let middle = scale.middle ?? value
+    let (up, down): (f64, f64) = match e.amount {
+        .Percent(_) => (std.f64.abs(value) * scale.amount, std.f64.abs(value) * scale.amount)
+        .Custom => (custom_error(e.plus, index), custom_error(e.minus, index))
+        _ => (scale.amount, scale.amount)
+    }
+    let r = Reach { from: middle - if e.has_minus { down } else { 0.0 }, to: middle + if e.has_plus { up } else { 0.0 } }
+    if r.from == r.to || !drawing.is_finite(r.from) || !drawing.is_finite(r.to) { .None } else { .Some(r) }
+}
+
+/// One number for all points counts for each.
+fn custom_error(n: Numbers, index: u64) -> f64 { (if n.values.len() == 1 { n.values[0] } else { n.at(index) }) ?? 0.0 }

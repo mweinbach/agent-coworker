@@ -1,0 +1,422 @@
+/// Shapes, groups, diagrams and decorated pictures from the drawing part of a sheet. They are drawn as those of a slide are: each
+/// one is put on a slide of its own, which has the theme of the workbook.
+namespace sheet_layout
+
+/// The drawing part of a sheet, open for drawing.
+struct OpenDrawing {
+    /// The sheet that it belongs to, by its part.
+    sheet: str
+    seen: Vec<SeenPart>
+    theme: sheet_model.Theme
+    deck: slide_files.Deck
+    part: str
+    tree: u64
+    /// The entries that show, in the order of [[sheet_model.Sheet.drawings]].
+    anchors: Vec<office_files.NodeId>
+    /// The slides that were made.
+    count: u64 = 0
+}
+
+/// After so many slides the package starts anew, as it keeps something of each.
+const MAX_MADE_SLIDES: u64 = 5_000
+
+const THEME_PART: str = "xl/theme/theme1.xml"
+const MAIN_PART: str = "ppt/presentation.xml"
+const SLIDE_TYPES: str = "xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\""
+const SLIDE_SIDE: f64 = 4032.0
+
+/// What text on a sheet looks like when nothing says it.
+fn presentation_xml() -> str {
+    let levels = ""
+    for i in 1..=9 {
+        levels.push("<a:lvl${i}pPr marL=\"${(i - 1) * 457200}\" algn=\"l\" defTabSz=\"914400\" rtl=\"0\"><a:defRPr sz=\"1100\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/><a:ea typeface=\"+mn-ea\"/><a:cs typeface=\"+mn-cs\"/></a:defRPr></a:lvl${i}pPr>")
+    }
+    "<p:presentation $SLIDE_TYPES><p:sldSz cx=\"51206400\" cy=\"51206400\"/><p:defaultTextStyle>$levels</p:defaultTextStyle></p:presentation>"
+}
+
+/// Opens the drawing part of a sheet. None when there is no file behind it.
+fn OpenDrawing.open<S: PictureFiles>(files: S, sheet: sheet_model.Sheet, theme: sheet_model.Theme) -> Option<OpenDrawing> {
+    if sheet.part == "" { return .None }
+    let seen: Vec<SeenPart> = []
+    let package = office_files.Package.empty(.Slide)
+    let _ = copy_part(mut package, files, sheet.part, mut seen)
+    let part = part_after(package, sheet.part, "drawing")?
+    if !copy_part(mut package, files, part, mut seen) { return .None }
+    let _ = copy_part(mut package, files, "xl/workbook.xml", mut seen)
+    let named = part_after(package, "xl/workbook.xml", "theme") ?? THEME_PART.clone()
+    let _ = copy_part(mut package, files, named, mut seen)
+    package.set(MAIN_PART, presentation_xml())
+    let own = try package.read_xml(named)
+    if own is .Err(_) || named != THEME_PART {
+        let bytes = package.read(named) catch { office_files.Error { .. } => std.bytes.of_str(sheet_parts.theme_xml(theme)) }
+        package.set(THEME_PART, bytes)
+    }
+    let tree = package.open_xml(part) catch { office_files.Error { .. } => return .None }
+    let anchors: Vec<office_files.NodeId> = []
+    let x: view office_files.Xml = package.trees[tree]
+    for e in x.elements(x.root()) { if sheet_parts.is_shown(x, e) { anchors.push(e) } }
+    let deck = slide_files.Deck.of(package) catch { office_files.Error { .. } => return .None }
+    .Some(OpenDrawing { sheet: sheet.part.clone(), seen, theme: theme.clone(), deck, part, tree, anchors })
+}
+
+/// The entry of a drawing. None when the file and the workbook don't agree on it.
+fn OpenDrawing.entry(o: OpenDrawing, index: u64, name: str) -> Option<office_files.NodeId> {
+    let at = o.anchors.get_cloned(index)?
+    if sheet_parts.name_of(o.deck.package.trees[o.tree], at) == name { .Some(at) } else { .None }
+}
+
+/// The part with the chart of an entry that is of the kinds since Office 2016.
+fn OpenDrawing.newer_chart(o: OpenDrawing, anchor: office_files.NodeId) -> Option<str> {
+    let id = sheet_parts.newer_chart_id(o.deck.package.trees[o.tree], anchor)?
+    let link = o.deck.package.relation(o.part, id) catch { office_files.Error { .. } => return .None }
+    let own = link?
+    if own.is_external || own.path == "" { .None } else { .Some(own.path) }
+}
+
+/// Texts of cells that a drawing shows, by the element that names the cell.
+fn text_links(x: office_files.Xml, content: office_files.NodeId) -> Vec<office_files.NodeId> {
+    let out: Vec<office_files.NodeId> = []
+    let at: Option<office_files.NodeId> = .Some(content)
+    while at is .Some(e) {
+        if x.is_element(e) && x.is(e, "sp") { if (x.attr(e, "textlink") ?? "").trim() != "" { out.push(e) } }
+        at = x.next_inside(content, e)
+    }
+    out
+}
+
+/// The text of a cell that a shape shows. `=B2` is on the shape's own sheet.
+fn linked_cell_text(book: sheet_model.Workbook, sheet: sheet_model.Sheet, link: str, mut formats: sheet_model.FormatCache) -> Option<str> {
+    let own = if link.trim().starts_with("=") { "${link.trim()[1..]}" } else { "${link.trim()}" }
+    let whole = if sheet_model.Area.parse(own).is_some() { "'${sheet.name.replace("'", "''")}'!$own" } else { "$own" }
+    let left: u64 = 1_000
+    title_of(book, whole, mut formats, mut left)
+}
+
+/// Puts a text into a shape in the look of its first letters.
+fn put_shape_text(mut x: office_files.Xml, shape: office_files.NodeId, text: str) {
+    let .Some(body) = x.child(shape, "txBody") else { return }
+    let is_first = true
+    for p in x.all(body, "p") {
+        if !is_first {
+            x.detach(p)
+            continue
+        }
+        for run in x.elements(p) {
+            if !x.is(run, "r") && !x.is(run, "fld") && !x.is(run, "br") { continue }
+            let t = x.child(run, "t")
+            if is_first && t is .Some(own) {
+                x.set_text(own, text)
+                is_first = false
+            } else { x.detach(run) }
+        }
+        is_first = false
+    }
+}
+
+const FRAME_ORDER: [str; 4] = ["off", "ext", "chOff", "chExt"]
+
+fn emu_text(points: f64) -> str { "${std.f64.round(within(points, 0.0, 1_000_000.0, 0.0) * 12700.0).to_i64()}" }
+
+/// Puts a drawing at the corner of its slide, in the size that its cells give it. What is in a group stretches with it.
+fn place_content(mut x: office_files.Xml, content: office_files.NodeId, width: f64, height: f64) {
+    let holder: office_files.NodeId = if x.is(content, "graphicFrame") {
+        content
+    } else if x.is(content, "grpSp") {
+        x.ensure_first(content, "a:grpSpPr")
+    } else if x.child(content, "spPr") is .Some(own) { own } else { return }
+    let frame = if x.child(holder, "xfrm") is .Some(own) { own } else { x.ensure_first(holder, "a:xfrm") }
+    if x.is(content, "grpSp") && x.child(frame, "chExt").is_none() {
+        let (cx, cy) = match x.child(frame, "ext") { .Some(e) => (x.attr(e, "cx") ?? "0", x.attr(e, "cy") ?? "0"), .None => (emu_text(width), emu_text(height)) }
+        let (dx, dy) = match x.child(frame, "off") { .Some(e) => (x.attr(e, "x") ?? "0", x.attr(e, "y") ?? "0"), .None => ("0", "0") }
+        let from = x.ensure(frame, "a:chOff", FRAME_ORDER)
+        x.set_attr(from, "x", dx)
+        x.set_attr(from, "y", dy)
+        let size = x.ensure(frame, "a:chExt", FRAME_ORDER)
+        x.set_attr(size, "cx", cx)
+        x.set_attr(size, "cy", cy)
+    }
+    let at = x.ensure(frame, "a:off", FRAME_ORDER)
+    x.set_attr(at, "x", "0")
+    x.set_attr(at, "y", "0")
+    let size = x.ensure(frame, "a:ext", FRAME_ORDER)
+    x.set_attr(size, "cx", emu_text(width))
+    x.set_attr(size, "cy", emu_text(height))
+}
+
+/// Whether a picture is nothing but its pixels, so that it needs none of this.
+fn is_plain_picture(x: office_files.Xml, content: office_files.NodeId) -> bool {
+    if !x.is(content, "pic") { return false }
+    if x.path(content, ["blipFill", "blip"]) is .Some(blip) {
+        // Changes of its colors. Extensions only say how large the original was.
+        for e in x.elements(blip) { if !x.is(e, "extLst") { return false } }
+    }
+    if x.path(content, ["blipFill", "tile"]).is_some() || x.child(content, "style").is_some() { return false }
+    let .Some(look) = x.child(content, "spPr") else { return true }
+    for e in x.elements(look) {
+        match x.tag(e) {
+            "prstGeom" => if (x.attr(e, "prst") ?? "rect") != "rect" { return false }
+            "custGeom" => return false
+            "ln" => if x.child(e, "noFill").is_none() && x.has_children(e) { return false }
+            "effectLst" => if x.has_children(e) { return false }
+            "effectDag" | "solidFill" | "gradFill" | "pattFill" | "blipFill" => return false
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Makes a slide with one drawing on it, and gives its part.
+fn OpenDrawing.slide_of<S: PictureFiles>(
+    mut o: OpenDrawing, files: S, content: office_files.NodeId, size: sheet_model.Size, texts: [Option<str>], mut seen: Vec<SeenPart>,
+) -> str fails { office_files.Error } {
+    let slide = office_files.Xml.parse("<p:sld $SLIDE_TYPES><p:cSld><p:spTree/></p:cSld></p:sld>", .Slide)?
+    let copy = slide.import(o.deck.package.trees[o.tree], content)?
+    if slide.path(slide.root(), ["cSld", "spTree"]) is .Some(tree) { slide.append(tree, copy) }
+    let linked = text_links(slide, copy)
+    for i in 0..std.num.min(linked.len(), texts.len) { if texts[i] is .Some(text) { put_shape_text(mut slide, linked[i], text) } }
+    place_content(mut slide, copy, size.width, size.height)
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in slide.relation_uses(copy) { let _ = ids.insert(own.id.clone()) }
+    let has_diagram = slide.find(copy, "relIds").is_some()
+    let links: Vec<office_files.NewRelation> = []
+    for r in o.deck.package.relations(o.part)? {
+        if r.is_external || r.path == "" { continue }
+        if ids.contains(r.id) || (has_diagram && r.is("diagramDrawing")) { links.push(office_files.NewRelation { id: r.id.clone(), kind: r.kind.clone(), to: .Part(r.path.clone()) }) }
+    }
+    links.push(office_files.NewRelation { id: "theme of the workbook", kind: "theme", to: .Part(THEME_PART.clone()) })
+    let folder = if std.bytes.rfind_byte(o.part, '/') is .Some(at) { o.part[..at + 1] } else { "" }
+    o.count += 1
+    let part = "${folder}slide of ${o.count}.xml"
+    let _ = o.deck.package.set_xml(part, slide)?
+    o.deck.package.set_relations(part, links)?
+    seen.push(SeenPart { part: THEME_PART.clone(), version: files.version(THEME_PART) })
+    copy_linked(mut o.deck.package, files, part, .None, 0, mut seen)
+    part
+}
+
+/// Something that was drawn, with its corner at the origin.
+struct KeptDrawing {
+    /// The parts that it was drawn from, besides those of the open drawing.
+    seen: Vec<SeenPart>
+    /// The number of the open drawing, or 0 for a chart.
+    source: u64 = 0
+    size: sheet_model.Size
+    /// The chart with the values that it was drawn with.
+    chart: Option<drawing_charts.Chart> = .None
+    /// The cells that shapes show, and their texts.
+    links: Vec<str> = []
+    texts: Vec<Option<str>> = []
+    ops: Vec<drawing.Op> = []
+    notes: Vec<str> = []
+    /// Those of the pictures that were made for it.
+    pixels: u64 = 0
+}
+
+/// The same steps with other ids for pictures.
+fn with_pictures(move ops: Vec<drawing.Op>, new: std.BTreeMap<u64, drawing.PictureId>) -> Vec<drawing.Op> {
+    let out: Vec<drawing.Op> = Vec.with_capacity(ops.len())
+    for op in move ops {
+        let changed: drawing.Op = match move op {
+            .Picture(own) => .Picture(drawing.PictureOp { picture: new.get_cloned(own.picture.at) ?? own.picture, ..own })
+            .Path(own) => if own.fill is .Some(.Tile { picture, tile, smooth }) {
+                .Path(drawing.PathOp { fill: .Some(.Tile { picture: new.get_cloned(picture.at) ?? picture, tile, smooth }), path: own.path, even_odd: own.even_odd, stroke: own.stroke })
+            } else { .Path(own) }
+            .Group(own) => .Group(drawing.GroupOp { ops: with_pictures(own.ops, new), transform: own.transform, clip: own.clip, opacity: own.opacity })
+            .Shadow(own) => .Shadow(drawing.ShadowOp { ops: with_pictures(own.ops, new), color: own.color, offset: own.offset, blur: own.blur })
+            other => other
+        }
+        out.push(move changed)
+    }
+    out
+}
+
+fn pictures_in(ops: [drawing.Op], mut out: std.BTreeSet<u64>) {
+    for op in ops {
+        match op {
+            .Picture(own) => { let _ = out.insert(own.picture.at) }
+            .Path(own) => if own.fill is .Some(.Tile { picture, .. }) { let _ = out.insert(picture.at) }
+            .Group(own) => pictures_in(own.ops, mut out)
+            .Shadow(own) => pictures_in(own.ops, mut out)
+            _ => {}
+        }
+    }
+}
+
+/// Copies the pictures of a drawing from the drawer of slides, each one once. Gives the pixels that this added.
+fn Painter.take_pictures(mut p: Painter, drawer: slide_layout.Drawer, mut ops: Vec<drawing.Op>) -> u64 {
+    if p.taken_age != drawer.age {
+        p.taken = std.BTreeMap.new()
+        p.taken_age = drawer.age
+    }
+    let all: std.BTreeSet<u64> = std.BTreeSet.new()
+    pictures_in(ops, mut all)
+    if all.is_empty() { return 0 }
+    let pixels: u64 = 0
+    for at in all.to_vec_cloned() {
+        if p.taken.contains(at) { continue }
+        let .Some(stored) = drawer.pictures.get_view(drawing.PictureId { at }) else { continue }
+        pixels += stored.picture.width * stored.picture.height
+        p.taken.insert(at, p.pictures.all.add(stored.to_owned()))
+    }
+    p.pictures.pixels += pixels
+    ops = with_pictures(std.mem.take(mut ops), p.taken)
+    pixels
+}
+
+/// Keeps text inside of a shape whose file says that it is cut there, as Excel's own say.
+fn clip_text(x: office_files.Xml, content: office_files.NodeId, slide: slide_layout.DrawnSlide, mut ops: Vec<drawing.Op>) {
+    if !x.is(content, "sp") || slide.shapes.len() != 1 || ops.is_empty() { return }
+    let .Some(body) = x.path(content, ["txBody", "bodyPr"]) else { return }
+    let (down, across) = (x.attr(body, "vertOverflow") == .Some("clip"), x.attr(body, "horzOverflow") == .Some("clip"))
+    let shape: view slide_layout.ShapeBox = slide.shapes[0]
+    let .Some(fit) = shape.text else { return }
+    // A shape that grows with its text has room for it.
+    if fit.is_empty || !(down || across) || x.child(body, "spAutoFit").is_some() { return }
+    if fit.height <= fit.room && fit.width <= fit.width_room { return }
+    let r = shape.placed.rect
+    let far: f64 = 100_000.0
+    let area = drawing.Rect.new(if across { 0.0 } else { 0.0 - far }, if down { 0.0 } else { 0.0 - far }, if across { r.w } else { r.w + 2.0 * far }, if down { r.h } else { r.h + 2.0 * far })
+    let .Some(path) = area.to_path() else { return }
+    let text = ops.pop() ?? return
+    ops.push(.Group(drawing.GroupOp { clip: .Some(path.transformed(shape.placed.transform())), ops: [text] }))
+}
+
+/// Draws an entry of the sheet's drawing part in a size.
+fn Painter.draw_entry<S: PictureFiles>(
+    mut p: Painter
+    mut fonts: drawing_text.TextFonts
+    files: S
+    mut open: OpenDrawing
+    content: office_files.NodeId
+    mut kept: KeptDrawing
+) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let part = open.slide_of(files, content, kept.size, kept.texts, mut kept.seen)?
+    if p.slides.is_none() { p.slides = .Some(slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))) }
+    let .Some(drawer) = std.mem.replace(mut p.slides, .None) else { return }
+    std.mem.swap(mut drawer.fonts, mut fonts)
+    let made = try drawer.draw(mut open.deck, part, 1, slide_layout.DrawOptions {})
+    std.mem.swap(mut drawer.fonts, mut fonts)
+    if made is .Ok(slide) {
+        // The first step is the paper of the slide.
+        for i in 1..slide.page.ops.len() { kept.ops.push(slide.page.ops[i].clone()) }
+        clip_text(open.deck.package.trees[open.tree], content, slide, mut kept.ops)
+        for note in slide.notes { kept.notes.push(note.replace("his slide", "his drawing")) }
+        kept.pixels = p.take_pictures(drawer, mut kept.ops)
+    }
+    p.slides = .Some(drawer)
+    let _ = open.deck.package.remove(part)?
+}
+
+/// Draws a shape, group, diagram or picture as the file describes it. Gives whether it could.
+fn Painter.entry<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    index: u64
+    rect: drawing.Rect
+    mut out: Vec<drawing.Op>
+) -> bool needs { drawing_fonts.FontFiles } {
+    let number = p.looks.sheet.to_u64()
+    let sheet = book.sheets[number]
+    let d = sheet.drawings[index]
+    let .Some(open) = std.mem.replace(mut p.open, .None) else { return false }
+    let is_drawn = p.entry_of(book, mut fonts, files, mut open, index, d, sheet, rect, mut out)
+    p.open = .Some(open)
+    is_drawn
+}
+
+fn Painter.entry_of<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    mut open: OpenDrawing
+    index: u64
+    d: sheet_model.Drawing
+    sheet: sheet_model.Sheet
+    rect: drawing.Rect
+    mut out: Vec<drawing.Op>
+) -> bool needs { drawing_fonts.FontFiles } {
+    let .Some(anchor) = open.entry(index, d.name) else { return false }
+    let x: view office_files.Xml = open.deck.package.trees[open.tree]
+    let .Some(content) = sheet_parts.content_of(x, anchor) else { return false }
+    if is_plain_picture(x, content) { return false }
+    let key = "${p.looks.sheet} $index"
+    let own = unturned(rect, d.setup)
+    let size = sheet_model.Size { width: own.w, height: own.h }
+    if p.kept.get_view(key) is .Some(old) {
+        if old.source == p.open_count && old.size == size && are_same(files, old.seen) {
+            let texts: Vec<Option<str>> = []
+            for link in old.links { texts.push(linked_cell_text(book, sheet, link, mut p.looks.formats)) }
+            if texts == old.texts { return p.show_kept(key, own, mut out) }
+        }
+    }
+    let kept = KeptDrawing { seen: [], source: p.open_count, size }
+    for e in text_links(x, content) { kept.links.push(x.attr(e, "textlink") ?? "") }
+    for link in kept.links { kept.texts.push(linked_cell_text(book, sheet, link, mut p.looks.formats)) }
+    p.draw_entry(mut fonts, files, mut open, content, mut kept) catch { office_files.Error { .. } => return false }
+    p.keep(key, kept)
+    p.show_kept(key, own, mut out)
+}
+
+/// Remembers a drawing in the place of an older one.
+fn Painter.keep(mut p: Painter, key: str, move kept: KeptDrawing) {
+    if p.kept.get_view(key) is .Some(old) { p.pictures.old_pixels += old.pixels }
+    p.kept.insert(key.clone(), kept)
+}
+
+/// Adds the steps of a remembered drawing at its place. Gives whether there were any.
+fn Painter.show_kept(mut p: Painter, key: str, at: drawing.Rect, mut out: Vec<drawing.Op>) -> bool {
+    let .Some(own) = p.kept.get_view(key) else { return false }
+    let place = p.place.clone()
+    for note in own.notes { p.notes.insert("At $place: $note") }
+    if own.ops.is_empty() { return false }
+    out.push(moved(at.x, at.y, own.ops.clone()))
+    true
+}
+
+/// Finds the drawing part of the sheet again after a change.
+fn Painter.open_drawing<S: PictureFiles>(mut p: Painter, book: sheet_model.Workbook, files: S) {
+    let sheet = book.sheets[p.looks.sheet.to_u64()]
+    if sheet.drawings.is_empty() { return }
+    if p.open is .Some(own) { if own.sheet == sheet.part && own.count < MAX_MADE_SLIDES && own.theme == book.theme && are_same(files, own.seen) { return } }
+    p.open_count += 1
+    p.open = OpenDrawing.open(files, sheet, book.theme)
+}
+
+/// Draws a chart from its part of the file, with the values of its cells. Gives whether it could.
+fn Painter.chart_in<S: PictureFiles>(
+    mut p: Painter
+    book: sheet_model.Workbook
+    mut fonts: drawing_text.TextFonts
+    files: S
+    index: u64
+    part: str
+    rect: drawing.Rect
+    mut out: Vec<drawing.Op>
+) -> bool needs { drawing_fonts.FontFiles } {
+    if part == "" { return false }
+    let .Some(chart) = p.read_chart(book, mut fonts, files, part) else { return false }
+    renew(mut chart, book, mut p.looks.formats)
+    let key = "${p.looks.sheet} $index"
+    let size = sheet_model.Size { width: rect.w, height: rect.h }
+    if p.kept.get_view(key) is .Some(old) { if old.size == size { if old.chart is .Some(same) { if same == chart { return p.show_kept(key, rect, mut out) } } } }
+    if p.pen.is_none() { p.pen = .Some(drawing_charts.Pen.empty()) }
+    let .Some(pen) = std.mem.replace(mut p.pen, .None) else { return false }
+    std.mem.swap(mut pen.fonts, mut fonts)
+    std.mem.swap(mut pen.pictures, mut p.pictures.all)
+    let before = pen.pictures.len()
+    let kept = KeptDrawing { seen: [], size }
+    pen.begin(MAX_CHART_STEPS)
+    pen.draw(chart, drawing.Rect.new(0.0, 0.0, rect.w, rect.h), mut kept.ops)
+    kept.notes = pen.notes.clone()
+    kept.chart = .Some(chart)
+    std.mem.swap(mut pen.fonts, mut fonts)
+    std.mem.swap(mut pen.pictures, mut p.pictures.all)
+    p.pen = .Some(pen)
+    for at in before..p.pictures.all.len() { kept.pixels += pixels_of(p.pictures.all, .Some(drawing.PictureId { at })) }
+    p.pictures.pixels += kept.pixels
+    p.keep(key, kept)
+    p.show_kept(key, rect, mut out)
+}

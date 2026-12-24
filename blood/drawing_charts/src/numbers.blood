@@ -1,4 +1,4 @@
-namespace slide_files
+namespace drawing_charts
 
 /// Excel allows 255 characters. A longer code would make every label of a chart that long.
 const MAX_CODE: u64 = 1024
@@ -9,6 +9,7 @@ pub fn format_number(value: f64, code: str) -> str {
     let own: view str = code.trim_view()
     if own.is_empty() || own.len() > MAX_CODE || is_general(own) { return general(value) }
     let sections = split_sections(own)
+    if sections.any({ s => condition_of(s).is_some() }) { return in_matching(value, sections) }
     if sections.len() > 1 && value < 0.0 { return in_section(0.0 - value, sections[1]) }
     if sections.len() > 2 && value == 0.0 { return in_section(value, sections[2]) }
     in_section(value, sections[0])
@@ -19,7 +20,48 @@ fn is_general(code: str) -> bool { std.text.ascii_lower_str(code) == "general" }
 fn in_section(value: f64, section: str) -> str {
     if is_general(section) { return general(value) }
     if is_date(section) { return date_text(value, section) ?? general(value) }
+    if fraction_text(value, section) is .Some(text) { return text }
     numeric(value, section)
+}
+
+/// Which numbers a section is for, such as `[>=1000]`.
+struct Condition { sign: str, limit: f64 }
+
+fn condition_of(section: str) -> Option<Condition> {
+    let from: u64 = 0
+    while from < section.len() && section[from..].starts_with("[") {
+        let end = section.find_from("]", from) catch { NotFound { .. } => return .None }
+        let inner: view str = section[from + 1..end]
+        for sign in ["<=", ">=", "<>", "<", ">", "="] {
+            if inner.starts_with(sign) { return .Some(Condition { sign: sign.clone(), limit: std.num.parse_f64(inner[sign.len()..].trim_view()) catch { std.Malformed { .. } => return .None } }) }
+        }
+        from = end + 1
+    }
+    .None
+}
+
+fn Condition.has(c: Condition, value: f64) -> bool {
+    match c.sign {
+        "<=" => value <= c.limit
+        ">=" => value >= c.limit
+        "<>" => value != c.limit
+        "<" => value < c.limit
+        ">" => value > c.limit
+        _ => value == c.limit
+    }
+}
+
+/// Formats with the first section whose condition fits. The last one is for all other numbers.
+fn in_matching(value: f64, sections: Vec<str>) -> str {
+    for i in 0..std.num.min(sections.len() - 1, 2u64) {
+        let is_own = condition_of(sections[i])
+        let condition = is_own ?? Condition { sign: if i == 0 { ">" } else { "<" }, limit: 0.0 }
+        // A section that is only for numbers below zero says itself how these look.
+        if condition.has(value) { return in_section(if value < 0.0 && condition.sign.starts_with("<") && condition.sign != "<>" && condition.limit <= 0.0 { 0.0 - value } else { value }, sections[i]) }
+    }
+    let last = sections.len() - 1
+    if last == 0 { if condition_of(sections[0]) is .Some(only) { if !only.has(value) { return general(value) } } }
+    in_section(value, sections[std.num.min(last, 2u64)])
 }
 
 /// Splits on `;` outside of quotes.
@@ -81,9 +123,17 @@ fn is_date(section: str) -> bool {
     let is_quoted = false
     let is_in_bracket = false
     let has_letters = false
+    let is_after_seconds = false
+    let before: u32 = ' '
     for c in section.chars() {
-        if c == '"' { is_quoted = !is_quoted } else if c == '[' { is_in_bracket = true } else if c == ']' { is_in_bracket = false }
-        else if is_quoted || is_in_bracket { continue }
+        let last = before
+        before = small_letter(c)
+        if c == '"' { is_quoted = !is_quoted } else if c == '[' && !is_quoted { is_in_bracket = true } else if c == ']' && !is_quoted { is_in_bracket = false }
+        else if is_quoted { continue }
+        // `[h]` counts hours beyond a day.
+        else if is_in_bracket { if last == '[' && (before == 'h' || before == 'm' || before == 's') { has_letters = true } }
+        else if c == '.' && last == 's' { is_after_seconds = true }
+        else if c == '0' && is_after_seconds && (last == '.' || last == '0') { continue }
         else if c == '0' || c == '#' || c == '?' { return false }
         else if is_date_letter(small_letter(c)) { has_letters = true }
     }
@@ -105,7 +155,14 @@ struct Moment { date: std.time.Date, hour: u64, minute: u64, second: u64, is_twe
 
 fn date_text(value: f64, section: str) -> Option<str> {
     if !(value >= 0.0 && value < 3000000.0) { return .None }
-    let seconds = std.f64.round(value * 86400.0).to_u64()
+    let chars = all_chars(section)
+    // Parts of a second, when they show.
+    let decimals: u64 = 0
+    for i in 2..chars.len() { if chars[i] == '0' && (chars[i - 1] == '.' || chars[i - 1] == '0') { decimals += 1 } }
+    decimals = std.num.min(decimals, 3u64)
+    let scale = power_of(10.0, decimals.to_i64()).to_u64()
+    let ticks = std.f64.round(value * 86400.0 * scale.to_f64()).to_u64()
+    let seconds = ticks / scale
     // 1899-12-30 is this many days before 1970.
     let date = std.time.civil_from_days((seconds / 86400).to_i64() - 25569)
     let lower = std.text.ascii_lower_str(section)
@@ -113,7 +170,6 @@ fn date_text(value: f64, section: str) -> Option<str> {
     let at = Moment {
         date, hour: of_day / 3600, minute: of_day / 60 % 60, second: of_day % 60, is_twelve_hours: lower.contains("am/pm") || lower.contains("a/p"),
     }
-    let chars = all_chars(section)
     let out = ""
     let is_after_hour = false
     let i: u64 = 0
@@ -125,7 +181,20 @@ fn date_text(value: f64, section: str) -> Option<str> {
             if i < chars.len() { out.push_scalar(chars[i]) }
             i += 1
         }
-        else if c == '[' { i = end_after(chars, i, ']') }
+        else if c == '[' {
+            let from = i
+            i = end_after(chars, i, ']')
+            let unit = if from < chars.len() { small_letter(chars[from]) } else { ' ' }
+            let count = std.num.max(i, from + 1) - 1 - from
+            let sum = if unit == 'h' { seconds / 3600 } else if unit == 'm' { seconds / 60 } else if unit == 's' { seconds } else { continue }
+            out.push(digits_of(sum, count))
+            is_after_hour = unit == 'h'
+        }
+        else if c == '.' && decimals > 0 && i < chars.len() && chars[i] == '0' {
+            out.push(".")
+            std.text.push_u64_pad_start(mut out, ticks % scale, decimals, ZERO)
+            while i < chars.len() && chars[i] == '0' { i += 1 }
+        }
         else if c == '_' || c == '*' { i += 1 }
         else if c == 'a' && at.is_twelve_hours {
             while i < chars.len() && (small_letter(chars[i]) == 'm' || small_letter(chars[i]) == 'p' || chars[i] == '/') { i += 1 }
@@ -312,3 +381,65 @@ fn scientific(value: f64, p: NumberPattern) -> str {
     std.text.push_u64_pad_start(mut exponent, std.num.max(power, 0 - power).to_u64(), width, ZERO)
     "${p.before}$minus${digits}E$sign$exponent${p.after}"
 }
+
+/// A number as a fraction, for formats such as `# ?/?` and `0/8`. None for other formats.
+fn fraction_text(value: f64, section: str) -> Option<str> {
+    let chars = all_chars(section)
+    let is_quoted = false
+    let bar: Option<u64> = .None
+    for i in 1..chars.len() {
+        if chars[i] == '"' { is_quoted = !is_quoted }
+        if !is_quoted && chars[i] == '/' && is_place(chars[i - 1]) && bar.is_none() { bar = .Some(i) }
+    }
+    let at = bar?
+    let end = at + 1
+    while end < chars.len() && (is_place(chars[end]) || (chars[end] >= '1' && chars[end] <= '9')) { end += 1 }
+    let below = ""
+    for i in at + 1..end { below.push_scalar(chars[i]) }
+    if below == "" { return .None }
+    let start = at
+    while start > 0 && is_place(chars[start - 1]) { start -= 1 }
+    let (before, after) = ("", "")
+    for i in 0..start { before.push_scalar(chars[i]) }
+    for i in end..chars.len() { after.push_scalar(chars[i]) }
+    let front = read_pattern(before)
+    let has_whole = front.digits != ""
+    let size = std.f64.abs(value)
+    if size >= 1e15 { return .None }
+    let whole = if has_whole { std.f64.floor(size) } else { 0.0 }
+    let rest = size - whole
+    let fixed = std.num.parse_u64(below) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    let (top, bottom): (f64, f64) = (0.0, 1.0)
+    if fixed > 0 && fixed < 100_000 {
+        bottom = fixed.to_f64()
+        top = std.f64.round(rest * bottom)
+    } else {
+        // The closest one with as many digits as there is room for.
+        let least = std.f64.INFINITY
+        for b in 1..power_of(10.0, std.num.min(below.len(), 4).to_i64()).to_u64() {
+            let own = std.f64.round(rest * b.to_f64())
+            let off = std.f64.abs(rest - own / b.to_f64())
+            if off < least - 1e-12 {
+                least = off
+                top = own
+                bottom = b.to_f64()
+            }
+        }
+    }
+    if has_whole && top == bottom {
+        whole += 1.0
+        top = 0.0
+    }
+    let out = if value < 0.0 && (whole > 0.0 || top > 0.0) { "-" } else { "" }
+    out.push(front.before)
+    let shows_part = top > 0.0 || !has_whole
+    if has_whole && (whole > 0.0 || !shows_part || front.digits.contains("0")) {
+        out.push(whole_digits(rounded(whole, 0), front.digits, false))
+        if shows_part { out.push(if front.after == "" { " " } else { front.after }) }
+    }
+    if shows_part { out.push("${rounded(top, 0)}/${rounded(bottom, 0)}") }
+    out.push(read_pattern(after).before)
+    .Some(out)
+}
+
+fn is_place(c: u32) -> bool { c == '0' || c == '#' || c == '?' }

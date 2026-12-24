@@ -1,0 +1,183 @@
+// The labels of points: their texts, and where they go.
+
+namespace drawing_charts
+
+/// A label of a point that is drawn when everything else is.
+struct PlacedLabel {
+    text: RichText
+    labels: Labels
+    at: drawing.Point
+    side: Side = .Center
+    /// The color behind the label, when it's on a shape.
+    on: Option<drawing.Color> = .None
+    /// How far its middle is above the point, in heights of the label.
+    lift: f64 = 0.0
+    /// Where it was moved to, and the point that a line leads to from there.
+    moved: Option<Place> = .None
+    point: drawing.Point
+    key: Option<LegendEntry> = .None
+    /// Where it has to stay, for a text that isn't wrapped before that is full.
+    within: Option<drawing.Rect> = .None
+}
+
+/// What the parts of a label are made from.
+struct LabelSource { series: view Series, value: Option<f64>, category: view str, share: Option<f64>, index: u64, factor: f64 }
+
+/// What a label shows for a field.
+fn Labels.field_text(l: Labels, s: LabelSource, field: Field) -> str {
+    let code: view str = if l.format == "" { s.series.values.format } else { l.format }
+    match field {
+        .Value => if s.value is .Some(value) { format_number(value / s.factor, code) } else { "" }
+        .Category => s.category.to_owned()
+        .SeriesName => s.series.name.clone()
+        .Percent => if s.share is .Some(share) { format_number(share, if l.format.contains("%") { l.format } else { "0%" }) } else { "" }
+        .Size => if s.series.sizes.at(s.index) is .Some(size) { format_number(size, if l.format == "" { s.series.sizes.format } else { l.format }) } else { "" }
+        .Cells => s.series.cell_texts.get_cloned(s.index) ?? ""
+        .None => ""
+    }
+}
+
+/// The label for one point, or None when it shows nothing. `share` is the part of the whole that the point is, for slices.
+fn Chart.label_of(c: Chart, at: SeriesPlace, point: u64, share: Option<f64>, factor: f64) -> Option<PlacedLabel> {
+    let series: view Series = c.groups[at.group].series[at.series]
+    let own = series.point_labels.get_view(point)
+    if own is .Some(single) { if single.is_hidden { return .None } }
+    let labels = (if own is .Some(single) { single.labels.clone() } else if series.labels is .Some(common) { common.clone() } else { return .None })
+    let nothing = ""
+    let source = LabelSource { series, value: series.values.at(point), category: if point < c.categories.len() { c.categories[point] } else { nothing }, share, index: point, factor }
+    let moved: Option<Place> = .None
+    if own is .Some(single) {
+        moved = single.place
+        if single.text is .Some(text) {
+            let shown = text.clone()
+            // What stands for a value shows what that is now.
+            for line in mut shown.lines { for run in mut line.runs { if run.field != .None { run.text = labels.field_text(source, run.field) } } }
+            return .Some(PlacedLabel { text: shown, labels, at: drawing.Point {}, moved, point: drawing.Point {} })
+        }
+    }
+    if source.value.is_none() { return .None }
+    let show = labels.shown
+    let parts: Vec<str> = []
+    if show.cells { parts.push(labels.field_text(source, .Cells)) }
+    if show.series { parts.push(labels.field_text(source, .SeriesName)) }
+    if show.category { parts.push(labels.field_text(source, .Category)) }
+    if show.value { parts.push(labels.field_text(source, .Value)) }
+    if show.size { parts.push(labels.field_text(source, .Size)) }
+    if show.percent && share.is_some() { parts.push(labels.field_text(source, .Percent)) }
+    let shown: Vec<str> = []
+    for part in parts { if part != "" { shown.push(part.clone()) } }
+    if shown.is_empty() { return .None }
+    let text = RichText.plain(std.text.join(shown, labels.separator), labels.style)
+    let key: Option<LegendEntry> = if show.key { .Some(LegendEntry { text: "", kind: c.groups[at.group].symbol_kind(), look: c.point_look(at, point), marker: series.marker.clone() }) } else { .None }
+    .Some(PlacedLabel { text, labels, at: drawing.Point {}, moved, point: drawing.Point {}, key })
+}
+
+/// The label of a point when there haven't been too many.
+fn Pen.label(mut d: Pen, c: Chart, at: SeriesPlace, point: u64, share: Option<f64>, factor: f64) -> Option<PlacedLabel> {
+    let series: view Series = c.groups[at.group].series[at.series]
+    if series.labels.is_none() && !series.point_labels.contains(point) { return .None }
+    if d.spare < LABEL_COST {
+        let _ = d.afford(LABEL_COST)
+        return .None
+    }
+    let own = c.label_of(at, point, share, factor)?
+    let length: u64 = 0
+    for line in own.text.lines { for run in line.runs { length += run.text.len() } }
+    if d.afford(LABEL_COST + length) { .Some(own) } else { .None }
+}
+
+/// The widest that a label gets before it's wrapped, as a part of the chart.
+const LABEL_WIDTH: f64 = 0.2
+
+/// Draws a label with its background, and a line to its point when it was moved away.
+fn Pen.write_label(mut d: Pen, l: PlacedLabel, whole: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let text = l.text.clone()
+    if l.on is .Some(color) { if !l.labels.has_color && l.labels.look.fill.is_none() {
+        let readable = readable_on(color)
+        for line in mut text.lines { for run in mut line.runs { if run.style.color == l.labels.style.color { run.style.color = readable } } }
+    } }
+    let set = d.set_rich(text, if l.within is .Some(area) { area.w } else { std.f64.max(whole.w * LABEL_WIDTH, l.labels.style.size * 6.0) })
+    let key_w = if l.key is .Some(key) { symbol_width(key.kind, l.labels.style.size) + l.labels.style.size * 0.3 } else { 0.0 }
+    let (w, h) = (set.w + key_w, set.h)
+    // Set text is a point wider than its letters.
+    let at = drawing.Point.at(l.at.x - l.side.share() * (w - 1.0), l.at.y - l.lift * h - h / 2.0)
+    if l.moved is .Some(place) {
+        let to = place.corner(whole, at)
+        at = to
+        if l.labels.has_leaders { d.push_leader(l, drawing.Rect.new(at.x, at.y, w, h), mut out) }
+    } else {
+        let area = l.within ?? whole
+        at.x = std.f64.max(std.f64.min(at.x, area.x + area.w - w), area.x)
+        at.y = std.f64.max(std.f64.min(at.y, area.y + area.h - h), area.y)
+    }
+    let ops: Vec<drawing.Op> = []
+    let area = drawing.Rect.new(-2.0, 0.0, w + 4.0, h)
+    d.paint_box(l.labels.look, area, mut ops)
+    if l.key is .Some(key) { d.push_symbol(key, drawing.Point.at(0.0, h / 2.0), l.labels.style.size, mut ops) }
+    if key_w > 0.0 { ops.push(in_place(drawing.Transform.translate(key_w, 0.0), set.ops)) } else { for op in set.ops { ops.push(op.clone()) } }
+    let turn = if l.labels.angle != 0.0 { drawing.Transform.rotate_at(l.labels.angle, drawing.Point.at(w / 2.0, h / 2.0)) } else { drawing.Transform.identity() }
+    out.push(in_place(turn.then(drawing.Transform.translate(at.x, at.y)), ops))
+}
+
+/// A line from a label that was moved to its point.
+fn Pen.push_leader(d: Pen, l: PlacedLabel, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    let p = l.point
+    // From the side of the label that is closest.
+    let x = std.f64.clamp(p.x, area.x, area.x + area.w)
+    let y = std.f64.clamp(p.y, area.y, area.y + area.h)
+    if length_of(p.x - x, p.y - y) < l.labels.style.size { return }
+    let from = if x == p.x { drawing.Point.at(area.x + area.w / 2.0, y) } else { drawing.Point.at(x, area.y + area.h / 2.0) }
+    d.straight(l.labels.leader, from, p, mut out)
+}
+
+/// A bar that a label goes to.
+@derive(Copy)
+struct LabeledBar {
+    area: drawing.Rect
+    /// Whether it goes from left to right.
+    is_flat: bool
+    /// Whether it grows to the left, or down.
+    is_backward: bool
+    is_stacked: bool
+    color: drawing.Color
+}
+
+fn LabeledBar.place(b: LabeledBar, mut l: PlacedLabel) {
+    let position = if l.labels.position != "" { l.labels.position.clone() } else if b.is_stacked { "ctr" } else { "outEnd" }
+    let a = b.area
+    let center = drawing.Point.at(a.x + a.w / 2.0, a.y + a.h / 2.0)
+    let toward = if b.is_backward { -1.0 } else { 1.0 }
+    let (at, side, lift): (drawing.Point, Side, f64) = if position == "ctr" { (center, Side.Center, 0.0) } else if b.is_flat {
+        let (start, end) = if b.is_backward { (a.x + a.w, a.x) } else { (a.x, a.x + a.w) }
+        let (outward, inward) = if b.is_backward { (Side.Right, Side.Left) } else { (Side.Left, Side.Right) }
+        let gap = 3.0 * toward
+        if position == "inEnd" { (drawing.Point.at(end - gap, center.y), inward, 0.0) }
+            else if position == "inBase" { (drawing.Point.at(start + gap, center.y), outward, 0.0) }
+            else { (drawing.Point.at(end + gap, center.y), outward, 0.0) }
+    } else {
+        let (start, end) = if b.is_backward { (a.y, a.y + a.h) } else { (a.y + a.h, a.y) }
+        if position == "inBase" { (drawing.Point.at(center.x, start), Side.Center, 0.6 * toward) }
+            else { (drawing.Point.at(center.x, end), Side.Center, if position == "inEnd" { -0.6 * toward } else { 0.6 * toward }) }
+    }
+    l.at = at
+    l.side = side
+    l.lift = lift
+    l.point = center
+    l.on = if position == "outEnd" { .None } else { .Some(b.color) }
+}
+
+/// Puts the label of a point that takes up `reach` around it to its place.
+fn PlacedLabel.go_to(mut l: PlacedLabel, at: drawing.Point, reach: f64, area: drawing.Rect) {
+    let (to, side, lift): (drawing.Point, Side, f64) = match if l.labels.position == "" { "r" } else { l.labels.position } {
+        "t" => (drawing.Point.at(at.x, at.y - reach + 2.0), Side.Center, 0.6)
+        "b" => (drawing.Point.at(at.x, at.y + reach - 2.0), Side.Center, -0.6)
+        "l" => (drawing.Point.at(at.x - reach, at.y), Side.Right, 0.0)
+        "ctr" => (at, Side.Center, 0.0)
+        _ if at.x > area.x + area.w - 12.0 => (drawing.Point.at(at.x, at.y - reach), Side.Center, 0.6)
+        _ => (drawing.Point.at(at.x + reach, at.y), Side.Left, 0.0)
+    }
+    l.at = to
+    l.side = side
+    l.lift = lift
+    l.point = at
+}

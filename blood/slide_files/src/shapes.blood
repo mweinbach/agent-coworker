@@ -18,10 +18,23 @@ pub fn can_draw(branch: Element) -> bool {
     false
 }
 
-/// The part of `mc:AlternateContent` that can be drawn.
+/// The part of `mc:AlternateContent` that can be drawn. PowerPoint keeps a picture of charts of the newer kinds, which is
+/// better than drawing one.
 fn alternative(e: Element) -> Option<Element> {
-    if e.child("Choice") is .Some(choice) { if can_draw(choice) { return .Some(choice) } }
-    e.child("Fallback")
+    let fallback = e.child("Fallback")
+    let .Some(choice) = e.child("Choice") else { return fallback }
+    if can_draw(choice) { return .Some(choice) }
+    let has_picture = if fallback is .Some(own) { has_drawable_picture(own) } else { false }
+    if !has_picture && choice.child("graphicFrame").is_some() { .Some(choice) } else { fallback }
+}
+
+fn has_drawable_picture(branch: Element) -> bool {
+    let next = branch.first()
+    while next is .Some(e) {
+        if e.path(["blipFill", "blip"]) is .Some(blip) { if blip.rel_id("embed").is_some() { return true } }
+        next = e.next()
+    }
+    false
 }
 
 /// The elements in a tree of shapes or in a group, from the lowest up, with the right branch of those that have several.
@@ -204,7 +217,7 @@ pub fn picture_of(r: Reading, mut notes: Remarks, shape: Element) -> Option<Pain
 pub enum FrameContent {
     /// The `tbl`. See [[Table.read]].
     Table(Element),
-    /// The part of the chart. None for the newer kinds of charts, which are not drawn.
+    /// The part of the chart. None when the file doesn't have it.
     Chart(Option<str>),
     /// The part with the shapes of a diagram, in their own coordinates. None when the file has no drawing of it.
     Diagram(Option<str>),
@@ -233,7 +246,7 @@ fn read_content(r: Reading, mut notes: Remarks, data: Element) -> FrameContent {
     if data.child("chart") is .Some(chart) {
         let part = linked_from(r, chart.rel_id("id"))
         if part is .Some(name) { if r.deck.package.has(name) { return .Chart(.Some(name.clone())) } }
-        notes.add("A chart in a newer format is not drawn.")
+        notes.add("A chart could not be read.")
         return .Chart(.None)
     }
     if data.child("relIds") is .Some(ids) {

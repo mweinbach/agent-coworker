@@ -1,0 +1,356 @@
+// One test for each thing that charts in Office files can say.
+
+namespace drawing_charts
+
+test "bars on an axis of dates stand where their days are" {
+    // The first, fourth, fifth and nineteenth of January 2024.
+    let data = "<c:cat>${numbers_xml("x", "45292|45295|45296|45310", "d/m/yyyy").replace("<c:x>", "").replace("</c:x>", "")}</c:cat>${numbers_xml("val", "3|5|2|6", "General")}"
+    let axis = "<c:dateAx><c:axId val=\"1\"/><c:scaling/><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:numFmt formatCode=\"d mmm\" sourceLinked=\"0\"/><c:crossAx val=\"2\"/><c:baseTimeUnit val=\"days\"/></c:dateAx>"
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, "", data), "")}$axis${value_axis_xml("", "")}", ""))?
+    let bars = seen.shapes(0)
+    assert bars.len() == 4
+    let day = (bars[3].x - bars[0].x) / 18.0
+    assert is_near(bars[1].x - bars[0].x, day * 3.0, 0.01) && is_near(bars[2].x - bars[0].x, day * 4.0, 0.01)
+    assert bars[0].w < day
+    assert seen.has("1 Jan")
+}
+
+test "dates that count from 1904 are the days that they are on a Mac" {
+    let data = "<c:cat>${numbers_xml("x", "43830|43831", "yyyy-mm-dd").replace("<c:x>", "").replace("</c:x>", "")}</c:cat>${numbers_xml("val", "3|5", "General")}"
+    let source = chart_xml("${column_chart(series_xml(0, "", data), "")}${usual_axes()}", "").replace("<c:chart>", "<c:date1904 val=\"1\"/><c:chart>")
+    assert chart_from(source)?.categories == ["2024-01-01", "2024-01-02"]
+}
+
+test "an axis can show millions, and says so" {
+    let units = "<c:dispUnits><c:builtInUnit val=\"millions\"/><c:dispUnitsLbl/></c:dispUnits>"
+    let labels = "<c:dLbls><c:showVal val=\"1\"/></c:dLbls>"
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, labels, named("a|b", "4000000|9000000")), "")}${category_axis_xml("")}${value_axis_xml("", units)}", ""))?
+    assert seen.has("Millions") && seen.has("10") && seen.has("9") && !seen.has("9000000")
+    // The name of the unit is turned and left of the numbers.
+    assert seen.place_of("Millions").x < seen.place_of("10").x
+}
+
+fn bubbles(more: str) -> str {
+    let data = "${numbers_xml("xVal", "1|2|3", "General")}${numbers_xml("yVal", "1|2|3", "General")}${numbers_xml("bubbleSize", "100|25|-9", "General")}"
+    let axis = value_axis_xml("", "").replace("<c:axId val=\"2\"/>", "<c:axId val=\"1\"/>").replace("<c:crossAx val=\"1\"/>", "<c:crossAx val=\"2\"/>").replace("\"l\"", "\"b\"")
+    chart_xml("<c:bubbleChart>${series_xml(0, "", data)}$more$AXES</c:bubbleChart>$axis${value_axis_xml("", "")}", "")
+}
+
+test "bubbles are as large as their numbers say" {
+    let usual = see_xml(bubbles(""))?.shapes(0)
+    // The negative one doesn't show.
+    assert usual.len() == 2 && is_near(usual[0].w, usual[1].w * 2.0, 0.01)
+    let by_width = see_xml(bubbles("<c:sizeRepresents val=\"w\"/>"))?.shapes(0)
+    assert is_near(by_width[0].w, by_width[1].w * 4.0, 0.01)
+    let large = see_xml(bubbles("<c:bubbleScale val=\"200\"/>"))?.shapes(0)
+    assert is_near(large[0].w, usual[0].w * 2.0, usual[0].w * 0.5) && large[0].w > usual[0].w * 1.3
+    assert see_xml(bubbles("<c:showNegBubbles val=\"1\"/>"))?.all.len() > see_xml(bubbles(""))?.all.len()
+}
+
+test "bars lie on each other and leave the room that the file says" {
+    let both = "${series_xml(0, "", named("a|b", "3|4"))}${series_xml(1, "", named("a|b", "2|5"))}"
+    let seen = see_xml(chart_xml("${column_chart(both, "<c:gapWidth val=\"50\"/><c:overlap val=\"25\"/>")}${usual_axes()}", ""))?
+    let (first, second) = (seen.shapes(0), seen.shapes(1))
+    let w = first[0].w
+    assert is_near(second[0].x - first[0].x, w * 0.75, 0.01)
+    // Two bars with a quarter in common, and half a bar of room.
+    assert is_near(first[1].x - first[0].x, w * 2.25, 0.01)
+}
+
+test "pies start at their angle, and doughnuts have their hole" {
+    let half = named("a|b", "1|1")
+    let pie = see_xml(chart_xml("<c:pieChart><c:varyColors val=\"1\"/>${series_xml(0, "", half)}<c:firstSliceAng val=\"90\"/></c:pieChart>", ""))?
+    let (first, second) = (pie.shapes(0)[0], pie.shapes(1)[0])
+    // From three o'clock on, the first half is the lower one.
+    assert is_near(first.y, second.y + second.h, 0.5) && is_near(first.x, second.x, 0.5)
+    let ring = see_xml(chart_xml("<c:doughnutChart><c:varyColors val=\"1\"/>${series_xml(0, "", half)}<c:holeSize val=\"75\"/></c:doughnutChart>", ""))?
+    for t in ring.all {
+        if t.is_line || t.color != Scheme.plain().accent(0) { continue }
+        // The right half: its left side is the middle of the ring.
+        let center = drawing.Point.at(t.box.x, t.box.y + t.box.h / 2.0)
+        let nearest = t.box.w
+        for p in corners_of(t.path, drawing.Transform.identity()) { nearest = std.f64.min(nearest, std.f64.hypot(p.x - center.x, p.y - center.y)) }
+        assert is_near(nearest, t.box.w * 0.75, 0.5)
+    }
+}
+
+test "axes go the way that the file says" {
+    let data = series_xml(0, "", named("a|b", "3|10"))
+    let plain = see_xml(chart_xml("${column_chart(data, "")}${usual_axes()}", ""))?
+    assert plain.place_of("0").y > plain.place_of("10").y && plain.place_of("a").x < plain.place_of("b").x
+    let turned = "<c:orientation val=\"maxMin\"/>"
+    let back = see_xml(chart_xml("${column_chart(data, "")}${category_axis_xml("").replace("<c:scaling/>", "<c:scaling>$turned</c:scaling>")}${value_axis_xml(turned, "")}", ""))?
+    assert back.place_of("0").y < back.place_of("10").y && back.place_of("a").x > back.place_of("b").x
+    // The names go to the top with the zero, and the numbers to the right with the first name.
+    assert back.place_of("a").y < back.place_of("0").y + 1.0 && back.place_of("0").x > back.place_of("a").x
+    // Even factors have the same distance on an axis with powers.
+    let powers = see_xml(chart_xml("${line_chart(series_xml(0, "", named("a|b|c", "1|10|1000")), "")}${category_axis_xml("")}${value_axis_xml("<c:logBase val=\"10\"/>", "")}", ""))?
+    let step = powers.place_of("1").y - powers.place_of("10").y
+    assert step > 10.0 && is_near(powers.place_of("10").y - powers.place_of("100").y, step, 0.1) && is_near(powers.place_of("100").y - powers.place_of("1000").y, step, 0.1)
+}
+
+test "an axis crosses the other one where the file says" {
+    let source = "${column_chart(series_xml(0, "", named("a|b", "3|10")), "")}${category_axis_xml("<c:crossesAt val=\"5\"/>")}${value_axis_xml("", "")}"
+    let bars = see_xml(chart_xml(source, ""))?.shapes(0)
+    // One hangs from the five and the other stands on it.
+    assert is_near(bars[0].y, bars[1].y + bars[1].h, 0.01) && is_near(bars[1].h / bars[0].h, 2.5, 0.01)
+}
+
+test "labels in the middle of a reversed chart are on the side of the smaller numbers" {
+    let turned = value_axis_xml("<c:orientation val=\"maxMin\"/>", "")
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, "", named("a|b", "-5|10")), "")}${category_axis_xml("")}$turned", ""))?
+    assert seen.place_of("a").y < seen.place_of("0").y && seen.place_of("a").y > seen.place_of("-5").y
+}
+
+test "a second axis is on the other side and has its own numbers" {
+    let bars = column_chart(series_xml(0, "", named("a|b", "300|700")), "")
+    let line = line_chart(series_xml(1, "", "${names_xml("a|b")}${numbers_xml("val", "0.1|0.3", "0%")}"), "").replace(AXES, "<c:axId val=\"3\"/><c:axId val=\"4\"/>")
+    let others = "<c:catAx><c:axId val=\"3\"/><c:scaling/><c:delete val=\"1\"/><c:axPos val=\"b\"/><c:crossAx val=\"4\"/></c:catAx><c:valAx><c:axId val=\"4\"/><c:scaling/><c:delete val=\"0\"/><c:axPos val=\"r\"/><c:crossAx val=\"3\"/><c:crosses val=\"max\"/></c:valAx>"
+    let seen = see_xml(chart_xml("$bars$line${usual_axes()}$others", ""))?
+    assert seen.shapes(0).len() == 2 && seen.lines(1).len() == 1
+    assert seen.place_of("800").x < seen.place_of("a").x && seen.place_of("30%").x > seen.place_of("b").x
+    // The line goes to 30 % of its own axis, which is high up.
+    let line = seen.lines(1)[0]
+    assert is_near(line.y, seen.place_of("30%").y, 3.0)
+}
+
+fn errors_seen(more: str) -> Vec<drawing.Rect> fails { office_files.Error } {
+    let bars = "<c:errBars><c:errDir val=\"y\"/>$more<c:spPr><a:ln w=\"12700\"><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill></a:ln></c:spPr></c:errBars>"
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, bars, named("a|b", "10|20")), "")}${category_axis_xml("")}${value_axis_xml("<c:max val=\"30\"/><c:min val=\"0\"/>", "")}", ""))?
+    [t.box for t in seen.all if t.is_line && t.color == drawing.Color.rgb(255, 0, 0) && t.box.h > 0.5]
+}
+
+test "error bars reach as far as they say" {
+    let fixed = errors_seen("<c:errBarType val=\"both\"/><c:errValType val=\"fixedVal\"/><c:noEndCap val=\"1\"/><c:val val=\"5\"/>")?
+    let percent = errors_seen("<c:errBarType val=\"both\"/><c:errValType val=\"percentage\"/><c:noEndCap val=\"1\"/><c:val val=\"25\"/>")?
+    let up = errors_seen("<c:errBarType val=\"plus\"/><c:errValType val=\"cust\"/><c:noEndCap val=\"1\"/>${numbers_xml("plus", "5|2.5", "General")}")?
+    assert fixed.len() == 2 && is_near(fixed[0].h, fixed[1].h, 0.01)
+    assert is_near(percent[0].h, fixed[0].h / 2.0, 0.01) && is_near(percent[1].h, fixed[0].h, 0.01)
+    assert is_near(up[0].h, fixed[0].h / 2.0, 0.01) && is_near(up[1].h, fixed[0].h / 4.0, 0.01)
+    assert errors_seen("<c:errBarType val=\"both\"/><c:errValType val=\"stdDev\"/><c:noEndCap val=\"1\"/><c:val val=\"1\"/>")?.len() == 2
+}
+
+test "trend lines say how they go on" {
+    let cases: [(str, str, str); 6] = [
+        ("<c:trendlineType val=\"linear\"/>", "1|3|5|7", "y = 2x - 1"),
+        ("<c:trendlineType val=\"poly\"/><c:order val=\"2\"/>", "1|4|9|16", "y = x²"),
+        ("<c:trendlineType val=\"exp\"/>", "2|4|8|16", "y = 1e^0.6931x"),
+        ("<c:trendlineType val=\"power\"/>", "3|12|27|48", "y = 3x²"),
+        ("<c:trendlineType val=\"log\"/>", "5|5|5|5", "y = 0ln(x) + 5"),
+        ("<c:trendlineType val=\"linear\"/><c:intercept val=\"0\"/>", "2|4|6|8", "y = 2x"),
+    ]
+    let wrong: Vec<str> = []
+    for (kind, values, wanted) in cases {
+        let trend = "<c:trendline>$kind<c:dispRSqr val=\"0\"/><c:dispEq val=\"1\"/></c:trendline>"
+        let data = "${numbers_xml("xVal", "1|2|3|4", "General")}${numbers_xml("yVal", values, "General")}"
+        let axis = value_axis_xml("", "").replace("<c:axId val=\"2\"/>", "<c:axId val=\"1\"/>").replace("<c:crossAx val=\"1\"/>", "<c:crossAx val=\"2\"/>").replace("\"l\"", "\"b\"")
+        let seen = see_xml(chart_xml("<c:scatterChart><c:scatterStyle val=\"lineMarker\"/>${series_xml(0, trend, data)}$AXES</c:scatterChart>$axis${value_axis_xml("", "")}", ""))?
+        if !seen.texts().any({ t => t.starts_with("y =") && t == wanted }) { wrong.push("$wanted is ${std.text.join([t.clone() for t in seen.texts() if t.starts_with("y")], "|")}") }
+    }
+    assert std.text.join(wrong, "\n") == ""
+}
+
+test "a trend line has its name in the legend, and says how well it fits" {
+    let trend = "<c:trendline><c:trendlineType val=\"linear\"/><c:dispRSqr val=\"1\"/><c:dispEq val=\"0\"/></c:trendline>"
+    let source = chart_xml("${line_chart(series_xml(0, trend, named("a|b|c", "1|2|3")), "")}${usual_axes()}", "<c:legend><c:legendPos val=\"r\"/></c:legend>")
+    let seen = see_xml(source)?
+    assert seen.has("Linear (S0)") && seen.has("R² = 1") && !seen.has("y = x")
+}
+
+test "drop lines and bars between open and close are drawn" {
+    let data = "${series_xml(0, "", named("a|b", "3|8"))}${series_xml(1, "", named("a|b", "6|5"))}"
+    let red = "<c:spPr><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill></c:spPr>"
+    let green = "<c:spPr><a:solidFill><a:srgbClr val=\"00FF00\"/></a:solidFill></c:spPr>"
+    let seen = see_xml(chart_xml("${line_chart(data, "<c:upDownBars><c:gapWidth val=\"100\"/><c:upBars>$green</c:upBars><c:downBars>$red</c:downBars></c:upDownBars>")}${usual_axes()}", ""))?
+    let up = [t.box for t in seen.all if !t.is_line && t.color == drawing.Color.rgb(0, 255, 0)]
+    let down = [t.box for t in seen.all if !t.is_line && t.color == drawing.Color.rgb(255, 0, 0)]
+    assert up.len() == 1 && down.len() == 1 && up[0].x < down[0].x && is_near(up[0].h, down[0].h, 0.01)
+    let blue = "<c:dropLines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"0000FF\"/></a:solidFill></a:ln></c:spPr></c:dropLines>"
+    let dropped = see_xml(chart_xml("${line_chart(data, blue)}${usual_axes()}", ""))?
+    let lines = [t.box for t in dropped.all if t.is_line && t.color == drawing.Color.rgb(0, 0, 255)]
+    // Down from the higher one of the two lines.
+    assert lines.len() == 2 && is_near(lines[1].h / lines[0].h, 8.0 / 6.0, 0.01)
+}
+
+test "labels show percentages, the texts of cells, and lines to their slices" {
+    let cells = "<c:extLst><c:ext xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\" uri=\"{02D57815-91ED-43cb-92C2-25804820EDAC}\"><c15:datalabelsRange><c15:f>S!C1:C2</c15:f><c15:dlblRangeCache>${points("first cell|second cell")}</c15:dlblRangeCache></c15:datalabelsRange></c:ext></c:extLst>"
+    let shown = "<c:showLegendKey val=\"0\"/><c:showVal val=\"0\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/>"
+    let from_cells = "<c:dLbls>$shown<c:extLst><c:ext xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\" uri=\"{CE6537A1-D6FC-4f65-9D91-7224C49458BB}\"><c15:showDataLabelsRange val=\"1\"/></c:ext></c:extLst></c:dLbls>"
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, from_cells, "${named("a|b", "3|4")}$cells"), "")}${usual_axes()}", ""))?
+    assert seen.has("first cell") && seen.has("second cell")
+
+    let place = "<c:dLbl><c:idx val=\"1\"/><c:layout><c:manualLayout><c:x val=\"-0.3\"/><c:y val=\"0.1\"/></c:manualLayout></c:layout><c:showPercent val=\"1\"/></c:dLbl>"
+    let labels = "<c:dLbls>$place<c:showPercent val=\"1\"/><c:showLeaderLines val=\"1\"/><c:leaderLines><c:spPr><a:ln w=\"9525\"><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill></a:ln></c:spPr></c:leaderLines></c:dLbls>"
+    let pie = see_xml(chart_xml("<c:pieChart><c:varyColors val=\"1\"/>${series_xml(0, labels, named("a|b|c", "2|1|1"))}</c:pieChart>", ""))?
+    assert pie.has("50%") && pie.has("25%")
+    assert [t.box for t in pie.all if t.is_line && t.color == drawing.Color.rgb(255, 0, 0)].len() == 1
+}
+
+test "a table of the values is below the plot" {
+    let both = "${series_xml(0, "", named("a|b", "3|4.3"))}${series_xml(1, "", named("a|b", "2|"))}"
+    let table = "<c:dTable><c:showHorzBorder val=\"1\"/><c:showVertBorder val=\"1\"/><c:showOutline val=\"1\"/><c:showKeys val=\"1\"/></c:dTable>"
+    let seen = see_xml(chart_xml("${column_chart(both, "")}${usual_axes()}$table", ""))?
+    assert seen.has("4.3") && seen.has("S0") && seen.has("S1")
+    let bar = seen.shapes(0)[1]
+    let cell = seen.place_of("4.3")
+    // The number is below its bars.
+    assert cell.y > bar.y + bar.h && cell.x > bar.x - bar.w && cell.x < bar.x + bar.w * 3.0
+    assert seen.place_of("a").y < cell.y && seen.place_of("S0").x < bar.x
+}
+
+fn pieces_seen(blanks: str) -> (u64, f64) fails { office_files.Error } {
+    let seen = see_xml(chart_xml("${line_chart(series_xml(0, "", named("a|b|c|d|e", "4|7||9|5")), "")}${usual_axes()}", "<c:dispBlanksAs val=\"$blanks\"/>"))?
+    let lines = seen.lines(0)
+    let lowest: f64 = 0.0
+    for l in lines { lowest = std.f64.max(lowest, l.y + l.h) }
+    (lines.len(), seen.place_of("0").y - lowest)
+}
+
+test "missing values are a gap, a zero, or nothing that a line stops at" {
+    let ((gaps, above), (zeros, at_zero), (joined, over)) = (pieces_seen("gap")?, pieces_seen("zero")?, pieces_seen("span")?)
+    assert gaps == 2 && above > 50.0
+    assert zeros == 1 && is_near(at_zero, 0.0, 6.0)
+    assert joined == 1 && over > 50.0
+}
+
+test "legends are on each side, without the entries that were taken out" {
+    let both = "${series_xml(0, "", named("a|b", "3|4"))}${series_xml(1, "", named("a|b", "2|1"))}${series_xml(2, "", named("a|b", "2|1"))}"
+    let wrong: Vec<str> = []
+    for side in ["r", "l", "t", "b", "tr"] {
+        let legend = "<c:legend><c:legendPos val=\"$side\"/><c:legendEntry><c:idx val=\"1\"/><c:delete val=\"1\"/></c:legendEntry></c:legend>"
+        let seen = see_xml(chart_xml("${column_chart(both, "")}${usual_axes()}", legend))?
+        let (at, bars) = (seen.place_of("S0"), seen.shapes(0))
+        let is_right = match side { "l" => at.x < bars[0].x, "t" => at.y < bars[1].y, "b" => at.y > bars[0].y + bars[0].h, "tr" => at.x > bars[1].x && at.y < 60.0, _ => at.x > bars[1].x && at.y > 60.0 }
+        if !is_right || seen.has("S1") || !seen.has("S2") { wrong.push(side.clone()) }
+    }
+    assert wrong == []
+}
+
+test "categories have names above their names" {
+    let levels = "<c:cat><c:multiLvlStrRef><c:f>a</c:f><c:multiLvlStrCache><c:ptCount val=\"4\"/><c:lvl><c:pt idx=\"0\"><c:v>M1</c:v></c:pt><c:pt idx=\"1\"><c:v>M2</c:v></c:pt><c:pt idx=\"2\"><c:v>M3</c:v></c:pt><c:pt idx=\"3\"><c:v>M4</c:v></c:pt></c:lvl><c:lvl><c:pt idx=\"0\"><c:v>2023</c:v></c:pt><c:pt idx=\"2\"><c:v>2024</c:v></c:pt></c:lvl></c:multiLvlStrCache></c:multiLvlStrRef></c:cat>"
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, "", "$levels${numbers_xml("val", "1|2|3|4", "General")}"), "")}${usual_axes()}", ""))?
+    let (inner, outer) = (seen.place_of("M1"), seen.place_of("2023"))
+    assert outer.y > inner.y && is_near(outer.x, (inner.x + seen.place_of("M2").x) / 2.0, 1.0) && seen.place_of("2024").x > seen.place_of("M3").x - 1.0
+}
+
+test "a pie of the small slices is next to the large one" {
+    let data = series_xml(0, "", named("a|b|c|d", "50|30|3|2"))
+    let seen = see_xml(chart_xml("<c:ofPieChart><c:ofPieType val=\"pie\"/><c:varyColors val=\"1\"/>$data<c:splitType val=\"pos\"/><c:splitPos val=\"2\"/><c:secondPieSize val=\"50\"/></c:ofPieChart>", "<c:legend><c:legendPos val=\"r\"/></c:legend>"))?
+    let (large, small) = (seen.shapes(0)[0], seen.shapes(2)[0])
+    assert small.x > large.x + large.w - 1.0 && seen.notes == []
+}
+
+test "kinds without a drawing say so" {
+    let data = series_xml(0, "", named("a|b", "3|4"))
+    let surface = see_xml(chart_xml("<c:surfaceChart>$data$AXES</c:surfaceChart>${usual_axes()}", ""))?
+    assert surface.notes == ["Surface charts are not drawn."]
+    let deep = see_xml(chart_xml("${column_chart(data, "").replace("barChart", "bar3DChart")}${usual_axes()}", ""))?
+    assert deep.notes == ["3-D charts are drawn flat."] && deep.shapes(0).len() == 2
+    let drawn_on = chart_xml("${column_chart(data, "")}${usual_axes()}", "").replace("</c:chartSpace>", "<c:userShapes r:id=\"rId1\"/></c:chartSpace>")
+    assert see_xml(drawn_on)?.notes == ["The shapes on top of a chart are not drawn."]
+}
+
+test "one value, no values and no series are charts too" {
+    let one = see_xml(chart_xml("${column_chart(series_xml(0, "", named("only", "5")), "")}${usual_axes()}", ""))?
+    assert one.shapes(0).len() == 1 && one.has("only") && one.has("6")
+    let none = see_xml(chart_xml("${column_chart(series_xml(0, "", named("a|b", "|")), "")}${usual_axes()}", ""))?
+    assert none.shapes(0) == [] && none.has("a") && none.has("1")
+    assert see_xml(chart_xml("${column_chart("", "")}${usual_axes()}", ""))?.has("1")
+    let round = see_xml(chart_xml("<c:pieChart>${series_xml(0, "", named("a|b", "0|0"))}</c:pieChart>", ""))?
+    assert round.shapes(0) == []
+}
+
+/// How many fills that aren't one color, and how many pictures, are among steps.
+fn count_paints(ops: [drawing.Op], mut fills: u64, mut pictures: u64) {
+    for op in ops {
+        match op {
+            .Path(p) => if p.fill is .Some(fill) { if !(fill is .Solid(_)) { fills += 1 } }
+            .Picture(_) => pictures += 1
+            .Group(g) => count_paints(g.ops, mut fills, mut pictures)
+            _ => {}
+        }
+    }
+}
+
+test "bars are filled with colors that change, patterns and pictures" {
+    let red = "<a:srgbClr val=\"FF0000\"/>"
+    let gradient = "<a:gradFill><a:gsLst><a:gs pos=\"0\">$red</a:gs><a:gs pos=\"100000\"><a:srgbClr val=\"0000FF\"/></a:gs></a:gsLst><a:lin ang=\"5400000\"/></a:gradFill>"
+    let pattern = "<a:pattFill prst=\"pct50\"><a:fgClr>$red</a:fgClr><a:bgClr><a:srgbClr val=\"FFFFFF\"/></a:bgClr></a:pattFill>"
+    let picture = "<a:blipFill><a:blip r:embed=\"rId7\"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"
+    let list = ""
+    let index: u64 = 0
+    for fill in [gradient, pattern, picture] {
+        list.push(series_xml(index, "<c:spPr>$fill</c:spPr>", named("a", "3")))
+        index += 1
+    }
+    let chart = chart_from(chart_xml("${column_chart(list, "")}${usual_axes()}", ""))?
+    assert !chart.pictures.is_empty() && !chart.pictures.any({ f => f.relation != "rId7" })
+    let pen = Pen.empty()
+    let pictures = drawing.Pictures.new()
+    let id = pictures.add(drawing.StoredPicture { picture: drawing.Picture { width: 2, height: 2, rgba: Vec.filled(16, 255) } })
+    for i in 0..chart.pictures.len() { chart.pictures[i].shown = .Some(ShownPicture { id, width: 2, height: 2, average: drawing.WHITE }) }
+    let ops: Vec<drawing.Op> = []
+    provide { drawing_fonts.FontFiles.Nothing } {
+        pen.begin(std.u64.MAX)
+        pen.draw(chart, drawing.Rect.new(0.0, 0.0, 400.0, 300.0), mut ops)
+    }
+    let (fills, shown): (u64, u64) = (0, 0)
+    count_paints(ops, mut fills, mut shown)
+    assert (fills, shown) == (2, 1)
+}
+
+test "a chart is whole again after its values changed" {
+    let chart = chart_from(chart_xml("${column_chart(series_xml(0, "", named("a|b", "3|5")), "")}${usual_axes()}", ""))?
+    chart.groups[0].series[0].values.values = [.Some(3.0), .Some(5.0), .Some(480.0)]
+    chart.settle()
+    assert chart.categories == ["a", "b", "3"]
+    let up = chart.axes.find_index({ a => a.kind == .Value }) ?? 9
+    let own = chart.scales(drawing.Point.at(400.0, 300.0))[up].clone()
+    assert own.min == 0.0 && own.max == 600.0
+    assert see(chart).has("600")
+}
+
+test "a chart is on paper only where its file says nothing" {
+    let plain = chart_from(chart_xml("${column_chart(series_xml(0, "", named("a", "3")), "")}${usual_axes()}", ""))?
+    assert plain.look.fill.is_none()
+    plain.on_paper()
+    assert plain.look.fill == Paint.Solid(drawing.WHITE) && !plain.look.line.paint.is_none()
+    let clear = chart_from(chart_xml("${column_chart(series_xml(0, "", named("a", "3")), "")}${usual_axes()}", "").replace("</c:chart></c:chartSpace>", "</c:chart><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr></c:chartSpace>"))?
+    clear.on_paper()
+    assert clear.look.fill.is_none() && clear.look.line.paint.is_none()
+}
+
+test "the first number below lying bars stays within the chart" {
+    let bars = column_chart(series_xml(0, "", named("a|b", "-3000000|5000000")), "").replace("\"col\"", "\"bar\"")
+    for t in see_xml(chart_xml("$bars${usual_axes()}", ""))?.all { assert t.text == "" || t.box.x >= 0.0 && t.box.x + t.box.w <= 400.0 }
+}
+
+test "labels beside a zero line in the middle stay within the chart" {
+    let (names, values) = ("", "")
+    for i in 1..=14 {
+        names.push("${if i > 1 { "|" } else { "" }}Category $i with a long name")
+        values.push("${if i > 1 { "|" } else { "" }}${if i == 2 { "-" } else { "" }}${i * 3}")
+    }
+    let data = named(names, values)
+    let up = "${column_chart(series_xml(0, "", data), "")}${usual_axes()}"
+    // Turned names below the line of a column chart, and names to the left of the line of a bar chart.
+    for plot in [up.clone(), up.replace("\"col\"", "\"bar\"")] {
+        let seen = see_xml(chart_xml(plot, ""))?
+        assert seen.texts().any { t => t.contains("Category") }
+        for t in seen.all {
+            assert t.text == "" || t.box.x >= -0.5 && t.box.x + t.box.w <= 400.5
+            assert t.text == "" || t.box.y >= -0.5 && t.box.y + t.box.h <= 300.5
+        }
+    }
+}
+
+test "the first long label of many stays within the chart" {
+    let (names, values) = ("", "")
+    for i in 1..=14 {
+        names.push("${if i > 1 { "|" } else { "" }}Category $i with a long name")
+        values.push("${if i > 1 { "|" } else { "" }}${i * 3}")
+    }
+    let seen = see_xml(chart_xml("${column_chart(series_xml(0, "", named(names, values)), "")}${usual_axes()}", ""))?
+    assert seen.texts().any { t => t.contains("Category") }
+    for t in seen.all { assert t.text == "" || t.box.x >= -0.5 && t.box.x + t.box.w <= 400.5 }
+}

@@ -54,8 +54,7 @@ fn read_shapes(r: Reading, mut notes: Remarks, tree: Element, space: Space) {
                 for cell in table.cells { let _ = table.fill_of(cell) }
             }
             if frame.content is .Chart(.Some(name)) {
-                let .Some(chart) = Chart.open(r, mut notes, name) else { continue }
-                read_chart(r, mut notes, chart)
+                if r.tree_of(name) is .Some(root) { if Chart.read(root) is .Some(chart) { let _ = (data_table(chart), chart.title()) } }
             }
             continue
         }
@@ -72,34 +71,6 @@ fn read_shapes(r: Reading, mut notes: Remarks, tree: Element, space: Space) {
             let props = paragraph_props(r, mut notes, settings.levels, p)
             let _ = counter.next(props, level_of(p))
             let _ = read_runs(r, mut notes, p, props.run, settings.body.font_scale, Fields { slide_number: .Some(1) })
-        }
-    }
-}
-
-fn read_chart(r: Reading, mut notes: Remarks, chart: Chart) {
-    let base = chart.base_text(r, mut notes)
-    let _ = chart.title_settings(r, mut notes, base)
-    let _ = chart.legend(r, mut notes, base)
-    let _ = data_table(chart)
-    let plot = chart.plot(drawing.Point.at(400.0, 300.0), base.size)
-    for i in 0..plot.axes.len() {
-        let axis = plot.axes[i].clone()
-        let _ = axis.tick_labels()
-        let _ = plot.crossing(chart, i)
-        let _ = chart.axis_title(r, mut notes, axis, base)
-        let _ = chart.axis_line(r, mut notes, axis)
-        assert axis.ticks().len() < 1000
-    }
-    for g in 0..chart.groups.len() {
-        let group = chart.groups[g].clone()
-        let _ = (chart.bars(group), chart.slices(group), chart.bubbles(group), chart.stock(r, mut notes, group), chart.radar_axis(group).ticks())
-        for s in 0..group.series.len() {
-            let at = SeriesPlace { group: g, series: s }
-            let _ = (chart.joints(at), chart.marker(r, mut notes, at))
-            for i in 0..std.num.min(group.series[s].values.len(), 50) {
-                let _ = chart.look(r, mut notes, at, .Some(i))
-                if chart.label_settings(r, mut notes, at, base) is .Some(common) { let _ = chart.point_label(r, mut notes, common, at, i, .None) }
-            }
         }
     }
 }

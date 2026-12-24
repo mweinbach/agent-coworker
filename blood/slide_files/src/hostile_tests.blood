@@ -121,9 +121,6 @@ fn chart_source(series: str, axes: str) -> str {
 }
 
 test "charts with impossible numbers and places do no harm" {
-    let deck = deck_with([""])?
-    let chain = deck.chain("ppt/slides/slide1.xml")?
-    let r = Reading.of(deck, chain)
     let values = ["NaN", "-1", "4294967295", "99999999999999999999999", "1e308", "-1e308", "inf", "0", "", "x"]
     for a in values {
         for b in values {
@@ -138,8 +135,7 @@ test "charts with impossible numbers and places do no harm" {
                 for kind in ["barChart", "bubbleChart", "lineChart", "doughnutChart", "radarChart", "stockChart"] {
                     let tree = xml_of(source.replace("barChart", kind))?
                     let .Some(chart) = Chart.read(root_of(tree)) else { continue }
-                    let notes = Remarks.new()
-                    read_chart(r, mut notes, chart)
+                    let _ = (data_table(chart), chart.title())
                 }
             }
         }

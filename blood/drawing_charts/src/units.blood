@@ -1,0 +1,68 @@
+namespace drawing_charts
+
+/// A finite number, or nothing.
+fn number_in(text: str) -> Option<f64> { office_files.number_of(text.trim_view()) }
+
+/// A whole number from 0 up.
+fn whole_in(text: str) -> Option<u64> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text[0..] }
+    if digits.is_empty() || digits.len() > 20 { return .None }
+    for i in 0..digits.len() { if !std.text.is_ascii_digit(digits.byte(i)) { return .None } }
+    try { .Some(std.num.parse_u64(digits)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// The English Metric Units in a point.
+const EMU_PER_POINT: f64 = 12700.0
+
+/// A length from the file in points. Numbers without a unit are English Metric Units.
+fn points_of(text: str) -> f64 {
+    let raw: view str = text.trim_view()
+    let value: f64 = match (raw.find_byte_from(0) { b => std.text.is_ascii_alpha(b) }) {
+        // Numbers such as 1e5 are not used, so letters are always a unit.
+        .Some(at) => {
+            let unit: view str = raw[at..]
+            let points: f64 = if unit == "in" { 72.0 } else if unit == "cm" { 72.0 / 2.54 } else if unit == "mm" { 72.0 / 25.4 }
+                else if unit == "pc" || unit == "pi" { 12.0 } else { 1.0 }
+            (number_in(raw[..at]) ?? 0.0) * points
+        }
+        .None => (number_in(raw) ?? 0.0) / EMU_PER_POINT
+    }
+    if drawing.is_finite(value) { std.f64.clamp(value, -1000000.0, 1000000.0) } else { 0.0 }
+}
+
+/// `50000` or `50%` as 0.5.
+fn percent_of(text: str) -> Option<f64> {
+    let raw: view str = text.trim_view()
+    if raw.ends_with("%") { return .Some((number_in(raw[..raw.len() - 1])?) / 100.0) }
+    .Some((number_in(raw)?) / 100000.0)
+}
+
+/// The smaller of a number and a limit, and the limit for what is not a number.
+fn at_most(value: f64, limit: f64) -> f64 { if value < limit { value } else { limit } }
+fn at_least(value: f64, limit: f64) -> f64 { if value > limit { value } else { limit } }
+
+/// Which of two finite numbers comes first.
+fn order_of(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// A share in an attribute, such as `50000` for a half.
+fn share_in(e: Element, name: str, otherwise: f64) -> f64 {
+    let .Some(text) = e.attr(name) else { return otherwise }
+    percent_of(text) ?? otherwise
+}
+
+/// A length in an attribute in points, or 0.
+fn length_in(e: Element, name: str) -> f64 { points_of(e.attr(name) ?? "") }
+
+/// The number in the `val` of a child. It may have a `%` behind it.
+fn number_val(e: Element, tag: str) -> Option<f64> {
+    let text = e.val(tag)?
+    let to = text.len()
+    while to > 0 && text.byte(to - 1) == '%' { to -= 1 }
+    number_in(text[..to])
+}
+
+/// The same from one number to another, and `otherwise` when it isn't there.
+fn number_within(e: Element, tag: str, low: f64, high: f64, otherwise: f64) -> f64 { std.f64.clamp(number_val(e, tag) ?? otherwise, low, high) }
+
+/// The number that a point, an entry or a series has.
+fn index_in(e: Element, tag: str) -> Option<u64> { whole_in(e.val(tag)?) }

@@ -1,0 +1,620 @@
+// What a chart is: its data, how it's put together, and what each part looks like. Nothing in it needs the file any more.
+
+namespace drawing_charts
+
+/// The fill and the line of a part of a chart.
+@derive(Eq, Show)
+pub struct Look { pub fill: Paint = Paint.None, pub line: Line = Line {} }
+
+@derive(Copy, Eq, Show)
+pub enum ChartKind {
+    Column
+    Bar
+    Line
+    Area
+    Pie
+    Doughnut
+    Scatter
+    Bubble
+    Radar
+    Stock
+    /// Boxes with whiskers, see [[Series.boxes]].
+    Box
+    /// Rectangles in rectangles, see [[Group.tree]].
+    Treemap
+    /// Rings around rings, see [[Group.tree]].
+    Sunburst
+}
+
+pub fn ChartKind.name(k: ChartKind) -> str {
+    match k {
+        .Column => "column"
+        .Bar => "bar"
+        .Line => "line"
+        .Area => "area"
+        .Pie => "pie"
+        .Doughnut => "doughnut"
+        .Scatter => "scatter"
+        .Bubble => "bubble"
+        .Radar => "radar"
+        .Stock => "stock"
+        .Box => "box and whisker"
+        .Treemap => "treemap"
+        .Sunburst => "sunburst"
+    }
+}
+
+/// Whether it's drawn as a circle of slices.
+pub fn ChartKind.is_round(k: ChartKind) -> bool { k == .Pie || k == .Doughnut }
+
+/// Whether numbers and not names say where a point is from left to right.
+pub fn ChartKind.has_number_x(k: ChartKind) -> bool { k == .Scatter || k == .Bubble }
+
+/// Whether the series are lines, which have markers.
+pub fn ChartKind.is_line(k: ChartKind) -> bool { k == .Line || k == .Scatter || k == .Stock || k == .Radar }
+
+pub fn ChartKind.is_bars(k: ChartKind) -> bool { k == .Column || k == .Bar }
+
+/// Whether it has no axes.
+pub fn ChartKind.has_no_axes(k: ChartKind) -> bool { k.is_round() || k == .Radar || k == .Treemap || k == .Sunburst }
+
+/// Numbers with their format. A gap has None.
+@derive(Eq, Show)
+pub struct Numbers {
+    pub values: Vec<Option<f64>> = []
+    pub format: str = ""
+    /// The cells that they come from, such as `Sheet1!$B$2:$B$5`, or empty.
+    pub source: str = ""
+}
+
+pub fn Numbers.at(n: Numbers, index: u64) -> Option<f64> { if index < n.values.len() { n.values[index] } else { .None } }
+
+/// A place that someone chose, as fractions of the chart. Values that make no sense are None.
+@derive(Eq, Show)
+pub struct Place {
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+    pub w: Option<f64> = .None
+    pub h: Option<f64> = .None
+    /// Whether `x` and `y` are from the edges of the chart, and not from where it would be otherwise.
+    pub is_from_edge: bool = false
+    /// Whether the size is that of the plot itself, without the labels around it.
+    pub is_inner: bool = false
+}
+
+/// What stands for a value in the text of a label.
+@derive(Copy, Eq, Show)
+pub enum Field { None, Value, Category, SeriesName, Percent, Size, Cells }
+
+/// Text in one style. With a field, the text is only what the field was when the file was stored.
+@derive(Eq, Show)
+pub struct RichRun { pub text: str, pub style: drawing_text.TextStyle, pub field: Field = .None }
+
+@derive(Eq, Show)
+pub struct RichLine { pub runs: Vec<RichRun> = [], pub align: drawing_text.Align = .Center }
+
+/// Text with looks of its own, by paragraphs.
+@derive(Eq, Show)
+pub struct RichText { pub lines: Vec<RichLine> = [] }
+
+/// A title of a chart, of an axis or of its units.
+@derive(Eq, Show)
+pub struct Title {
+    pub text: RichText
+    /// The cells that the text comes from, or empty.
+    pub source: str = ""
+    /// What new text would look like.
+    pub style: drawing_text.TextStyle
+    /// Whether the plot can go below it.
+    pub is_over_plot: bool = false
+    pub place: Option<Place> = .None
+    /// In degrees, when it's stated.
+    pub angle: Option<f64> = .None
+    /// Whether the letters are above each other.
+    pub is_stacked: bool = false
+    pub look: Look = Look {}
+}
+
+/// What marks the points of a line.
+@derive(Eq, Show)
+pub struct Marker {
+    /// `circle`, `square`, `diamond`, `triangle`, `x`, `star`, `plus`, `dash` or `dot`.
+    pub symbol: str
+    /// In points.
+    pub size: f64
+    pub look: Look
+}
+
+/// What the labels of points show.
+@derive(Copy, Eq, Show)
+pub struct Shown {
+    pub value: bool = false
+    pub category: bool = false
+    pub series: bool = false
+    pub percent: bool = false
+    pub size: bool = false
+    /// The text of a cell for each point, see [[Series.cell_texts]].
+    pub cells: bool = false
+    /// What stands for the series in the legend.
+    pub key: bool = false
+}
+
+pub fn Shown.is_empty(s: Shown) -> bool { !(s.value || s.category || s.series || s.percent || s.size || s.cells) }
+
+@derive(Eq, Show)
+pub struct Labels {
+    pub shown: Shown = Shown {}
+    /// Such as `outEnd`, `ctr` and `t`, or empty.
+    pub position: str = ""
+    /// Empty for that of the values.
+    pub format: str = ""
+    pub separator: str = ", "
+    pub style: drawing_text.TextStyle = drawing_text.TextStyle {}
+    /// Whether the text has a color of its own. Without one, it takes one that can be read on what is below it.
+    pub has_color: bool = false
+    pub look: Look = Look {}
+    /// In degrees.
+    pub angle: f64 = 0.0
+    /// Whether lines lead from labels that were moved away to their points.
+    pub has_leaders: bool = false
+    pub leader: Line = Line {}
+}
+
+/// What one point has that differs from the rest of its labels.
+@derive(Eq, Show)
+pub struct PointLabel {
+    pub is_hidden: bool = false
+    pub labels: Labels = Labels {}
+    pub text: Option<RichText> = .None
+    /// How far it's moved from where it would be.
+    pub place: Option<Place> = .None
+}
+
+/// What one point has that differs from its series.
+@derive(Eq, Show)
+pub struct PointLook { pub look: Option<Look> = .None, pub marker: Option<Marker> = .None, pub explosion: Option<f64> = .None }
+
+@derive(Copy, Eq, Show)
+pub enum TrendKind {
+    Linear
+    Exponential
+    Logarithmic
+    Power
+    /// Of this order, from 2 to 6.
+    Polynomial(u64)
+    /// Over so many points.
+    Average(u64)
+}
+
+/// A line that shows where the points of a series go.
+@derive(Eq, Show)
+pub struct Trend {
+    pub kind: TrendKind = .Linear
+    /// How it's called in the legend. Empty for an automatic name.
+    pub name: str = ""
+    pub line: Line = Line {}
+    /// How far it goes on before and after the points, in units of the axis.
+    pub before: f64 = 0.0
+    pub after: f64 = 0.0
+    /// Where it crosses the axis of the values, when that is given.
+    pub intercept: Option<f64> = .None
+    pub shows_equation: bool = false
+    pub shows_fit: bool = false
+    pub label: Labels = Labels {}
+    pub label_place: Option<Place> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorAmount {
+    Fixed(f64)
+    /// Percent of the value.
+    Percent(f64)
+    /// So many standard deviations from the average.
+    Deviation(f64)
+    /// The standard error.
+    Error
+    /// Given for each point.
+    Custom
+}
+
+@derive(Eq, Show)
+pub struct ErrorBars {
+    /// Whether they go from left to right in a chart with points.
+    pub is_across: bool = false
+    pub has_plus: bool = true
+    pub has_minus: bool = true
+    pub amount: ErrorAmount = .Fixed(1.0)
+    pub plus: Numbers = Numbers {}
+    pub minus: Numbers = Numbers {}
+    pub has_caps: bool = true
+    pub line: Line = Line {}
+}
+
+@derive(Eq, Show)
+pub struct Series {
+    /// Which automatic color it gets.
+    pub index: u64 = 0
+    /// Its place among all series of the chart, for [[Series.usual_name]].
+    pub order: u64 = 0
+    pub name: str = ""
+    /// The cells with the name, or empty.
+    pub name_source: str = ""
+    pub values: Numbers = Numbers {}
+    /// The cells with the names of the points, or empty. The names are [[Chart.categories]].
+    pub categories_source: str = ""
+    /// Where the points are from left to right, in charts where numbers say so.
+    pub xs: Option<Numbers> = .None
+    /// Of bubbles.
+    pub sizes: Numbers = Numbers {}
+    pub look: Look = Look {}
+    /// Whether `look` has a fill and a line of its own, and not automatic ones.
+    pub has_fill: bool = false
+    pub has_line: bool = false
+    pub points: std.BTreeMap<u64, PointLook> = std.BTreeMap.new()
+    pub marker: Option<Marker> = .None
+    pub labels: Option<Labels> = .None
+    pub point_labels: std.BTreeMap<u64, PointLabel> = std.BTreeMap.new()
+    /// The texts of cells that labels can show, and the cells.
+    pub cell_texts: Vec<str> = []
+    pub cell_source: str = ""
+    pub trends: Vec<Trend> = []
+    pub error_bars: Vec<ErrorBars> = []
+    pub is_smooth: bool = false
+    /// Whether its points are joined.
+    pub is_joined: bool = true
+    /// How far slices are pulled out, from 0 to 1.
+    pub explosion: f64 = 0.0
+    /// The fill of bars below zero, when it differs.
+    pub negative_fill: Option<Paint> = .None
+    /// Where bars that float start. Empty when all start at zero. The values are added to it.
+    pub starts: Vec<f64> = []
+    /// The boxes for each category of a chart with boxes and whiskers.
+    pub boxes: Vec<Option<BoxStats>> = []
+}
+
+/// How numbers are spread, for a box with whiskers.
+@derive(Eq, Show)
+pub struct BoxStats {
+    /// The ends of the whiskers.
+    pub low: f64
+    pub high: f64
+    /// The ends of the box: a quarter of the numbers is below the first, and one is above the second.
+    pub first: f64
+    pub third: f64
+    pub median: f64
+    /// None when it doesn't show.
+    pub mean: Option<f64> = .None
+    /// Numbers that show as points: those far away from all others, and those in between.
+    pub outside: Vec<f64> = []
+    pub inside: Vec<f64> = []
+}
+
+/// A part of a treemap or sunburst.
+@derive(Eq, Show)
+pub struct TreeNode {
+    pub name: str
+    /// With all that is in it.
+    pub size: f64
+    /// How far it is from the outermost ones, which have 0.
+    pub depth: u64
+    /// The place in the list of the one that it's in.
+    pub parent: Option<u64> = .None
+    /// The number of the outermost one that it's in, which gives it its color.
+    pub branch: u64 = 0
+    /// Its place in the data, when nothing else is in it.
+    pub point: Option<u64> = .None
+}
+
+/// How the names of the outer parts of a treemap show.
+@derive(Copy, Eq, Show)
+pub enum BranchNames { None, Overlapping, Banner }
+
+@derive(Copy, Eq, Show)
+pub enum Stacking { None, Stacked, Percent }
+
+/// Boxes between the first and the last series of a group of lines.
+@derive(Eq, Show)
+pub struct UpDown {
+    /// The room between two boxes, in widths of a box.
+    pub gap: f64 = 1.5
+    pub up: Look = Look {}
+    pub down: Look = Look {}
+}
+
+/// Which slices of a pie go into the second one.
+@derive(Eq, Show)
+pub enum SplitBy {
+    /// So many of the last ones.
+    Count(u64)
+    /// Those below a value.
+    Value(f64)
+    /// Those below a share, from 0 to 1.
+    Share(f64)
+    /// These.
+    Picked(Vec<u64>)
+}
+
+/// The second plot of a pie of pie or bar of pie.
+@derive(Eq, Show)
+pub struct Split {
+    pub is_bar: bool = false
+    pub by: SplitBy = SplitBy.Count(2)
+    /// Its size as a part of that of the first.
+    pub size: f64 = 0.75
+    pub gap: f64 = 1.0
+    pub line: Option<Line> = .None
+}
+
+/// Series that are drawn in the same way.
+@derive(Eq, Show)
+pub struct Group {
+    pub kind: ChartKind = .Column
+    pub stacking: Stacking = .None
+    pub series: Vec<Series> = []
+    /// The keys of its axes.
+    pub axes: Vec<str> = []
+    /// Whether each point gets its own automatic color.
+    pub varies: bool = false
+    /// The room between two categories, in widths of a bar.
+    pub gap: f64 = 1.5
+    /// How far the bars of one category lie on each other: 1 for all of it, and less than 0 for room between them.
+    pub overlap: f64 = 0.0
+    /// Where the first slice starts, in degrees clockwise from the top.
+    pub first_angle: f64 = 0.0
+    /// The part of the radius that is empty, 0 for a pie.
+    pub hole: f64 = 0.0
+    pub split: Option<Split> = .None
+    /// 1 for the usual size of the largest bubble.
+    pub bubble_scale: f64 = 1.0
+    /// Whether the sizes of bubbles are their widths, and not their areas.
+    pub sizes_are_widths: bool = false
+    pub shows_negative: bool = false
+    /// Lines from the points down to the axis.
+    pub drop_lines: Option<Line> = .None
+    /// Lines from the lowest to the highest point.
+    pub high_low_lines: Option<Line> = .None
+    pub up_down: Option<UpDown> = .None
+    /// Lines that join the bars of stacked series.
+    pub series_lines: Option<Line> = .None
+    /// Whether the areas of a radar chart are filled.
+    pub is_filled: bool = false
+    /// Whether `series_lines` go from the end of a bar to the next one, whichever series that is in.
+    pub joins_ends: bool = false
+    /// Whether a line goes through the means of boxes.
+    pub joins_means: bool = false
+    /// The parts of a treemap or sunburst, each after the one that it's in.
+    pub tree: Vec<TreeNode> = []
+    pub branch_names: BranchNames = .Overlapping
+}
+
+@derive(Copy, Eq, Show)
+pub enum AxisKind { Category, Date, Value, Depth }
+
+@derive(Copy, Eq, Show)
+pub enum TickMark { None, In, Out, Cross }
+
+@derive(Copy, Eq, Show)
+pub enum LabelSide { NextTo, Low, High, None }
+
+/// Where an axis crosses the other one.
+@derive(Copy, Eq, Show)
+pub enum Crossing { Auto, Min, Max, At(f64) }
+
+@derive(Copy, Eq, Show)
+pub enum TimeUnit { Days, Months, Years }
+
+/// What the numbers of an axis are divided by.
+@derive(Eq, Show)
+pub struct DisplayUnits { pub factor: f64, pub label: Option<Title> = .None }
+
+@derive(Eq, Show)
+pub struct Axis {
+    /// The name that groups and other axes have for it.
+    pub key: str = ""
+    /// The axis that it crosses.
+    pub crossed_key: str = ""
+    pub kind: AxisKind = .Value
+    /// Whether it goes up and down.
+    pub is_vertical: bool = false
+    /// Whether it's to the right or at the top.
+    pub is_far: bool = false
+    /// Whether it doesn't show. It still says where things are.
+    pub is_deleted: bool = false
+    pub is_reversed: bool = false
+    /// The base of a scale with even factors instead of even steps.
+    pub log: Option<f64> = .None
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+    pub major: Option<f64> = .None
+    pub minor: Option<f64> = .None
+    pub format: str = ""
+    /// Whether the format is that of the values.
+    pub is_linked: bool = true
+    pub title: Option<Title> = .None
+    pub line: Line = Line {}
+    pub grid: Option<Line> = .None
+    pub minor_grid: Option<Line> = .None
+    pub major_mark: TickMark = .None
+    pub minor_mark: TickMark = .None
+    pub labels: LabelSide = .NextTo
+    pub style: drawing_text.TextStyle = drawing_text.TextStyle {}
+    /// Of the labels, in degrees, when it's stated.
+    pub angle: Option<f64> = .None
+    /// Every how many categories a label or a mark shows, when it's stated.
+    pub label_step: Option<u64> = .None
+    pub mark_step: Option<u64> = .None
+    pub crossing: Crossing = .Auto
+    /// For an axis with values: whether the other one is crossed between categories, and not in the middle of one.
+    pub is_between: bool = true
+    pub units: Option<DisplayUnits> = .None
+    /// Whether numbers that are dates make it an axis of dates.
+    pub is_automatic: bool = false
+    /// What one step of an axis with dates is, and the units of `major` and `minor`.
+    pub base_unit: Option<TimeUnit> = .None
+    pub major_unit: TimeUnit = .Days
+    pub minor_unit: TimeUnit = .Days
+}
+
+@derive(Copy, Eq, Show)
+pub enum LegendSide { Right, Left, Top, Bottom, Corner }
+
+@derive(Eq, Show)
+pub struct Legend {
+    pub side: LegendSide = .Right
+    /// The entries that don't show, by their places.
+    pub hidden: Vec<u64> = []
+    pub is_over_plot: bool = false
+    pub place: Option<Place> = .None
+    pub style: drawing_text.TextStyle = drawing_text.TextStyle {}
+    /// Its background and the line around it.
+    pub look: Look = Look {}
+}
+
+/// What a chart shows for cells without a value.
+@derive(Copy, Eq, Show)
+pub enum Blanks {
+    Gap
+    Zero
+    /// Lines go on to the next point.
+    Joined
+}
+
+/// The table with the values below a plot.
+@derive(Eq, Show)
+pub struct DataTable {
+    pub has_rows: bool = true
+    pub has_columns: bool = true
+    pub has_outline: bool = true
+    pub has_keys: bool = true
+    pub style: drawing_text.TextStyle = drawing_text.TextStyle {}
+    pub line: Line = Line {}
+}
+
+/// A chart. Read one with [[Chart.read]], or describe one: only `groups`, `categories` and `axes` are needed.
+@derive(Eq, Show)
+pub struct Chart {
+    pub scheme: Scheme
+    /// The style of the chart from 1 to 48, for its automatic colors.
+    pub palette: u64 = 2
+    pub look: Look = Look {}
+    /// Whether the file says how the whole chart is filled, and what line is around it. See [[Chart.on_paper]].
+    pub says_fill: bool = false
+    pub says_line: bool = false
+    /// The name of the pivot table that it shows, as `[Costs.xlsx]Report!PivotTable1`.
+    pub pivot_table: str = ""
+    pub plot_look: Look = Look {}
+    pub plot_place: Option<Place> = .None
+    pub title: Option<Title> = .None
+    pub groups: Vec<Group> = []
+    /// At least as many as the longest series has values.
+    pub categories: Vec<str> = []
+    /// The categories as numbers, when they are numbers or dates.
+    pub category_numbers: Option<Numbers> = .None
+    /// The names above the categories, from the inner to the outer ones. Each says where it starts.
+    pub category_levels: Vec<Vec<CategorySpan>> = []
+    pub axes: Vec<Axis> = []
+    pub legend: Option<Legend> = .None
+    pub blanks: Blanks = .Gap
+    /// Whether cells in hidden rows and columns count too.
+    pub shows_hidden: bool = false
+    pub table: Option<DataTable> = .None
+    /// Whether the title is the name of the only series.
+    pub has_series_title: bool = false
+    /// What all text starts from.
+    pub style: drawing_text.TextStyle = drawing_text.TextStyle {}
+    /// The data of the kinds that are new since Office 2016. [[Chart.arrange]] makes the groups from it.
+    pub newer: Option<NewerChart> = .None
+    /// See [[PictureFill.shown]].
+    pub pictures: Vec<PictureFill> = []
+    /// What isn't drawn, in plain words.
+    pub notes: Vec<str> = []
+}
+
+/// A name for the categories from `from` to the next one.
+@derive(Eq, Show)
+pub struct CategorySpan { pub from: u64, pub name: str }
+
+/// A chart with a look that can be read, for one that doesn't come from a file.
+pub fn Chart.plain(scheme: Scheme) -> Chart {
+    let style = drawing_text.TextStyle { family: family_of(scheme, "+mn-lt"), size: 10.0, color: scheme.text_color() }
+    Chart { scheme: scheme.clone(), style }
+}
+
+/// Puts a chart on paper with a thin line around it where its file says nothing about that, as Excel does. PowerPoint and Word
+/// show what is behind it.
+pub fn Chart.on_paper(mut c: Chart) {
+    if !c.says_fill { c.look.fill = Paint.Solid(c.scheme.background_color()) }
+    if !c.says_line { c.look.line = Line.solid(drawing.Color.rgb(0xd9, 0xd9, 0xd9), 0.75) }
+}
+
+/// Text in one style.
+pub fn RichText.plain(text: str, style: drawing_text.TextStyle) -> RichText {
+    let lines: Vec<RichLine> = []
+    for part in std.text.split_views(text, "\n") { lines.push(RichLine { runs: [RichRun { text: part.to_owned(), style: style.clone() }] }) }
+    RichText { lines }
+}
+
+/// The text without its looks.
+pub fn RichText.text(t: RichText) -> str {
+    let out = ""
+    for i in 0..t.lines.len() {
+        if i > 0 { out.push("\n") }
+        for run in t.lines[i].runs { out.push(run.text) }
+    }
+    out
+}
+
+/// Gives the title another text, in the look that it has.
+pub fn Title.set_text(mut t: Title, text: str) { t.text = RichText.plain(text, t.style) }
+
+/// Which series of which group.
+@derive(Copy, Eq, Show)
+pub struct SeriesPlace { pub group: u64, pub series: u64 }
+
+/// The name of a series that has none.
+pub fn Series.usual_name(s: Series) -> str { "Series${s.order + 1}" }
+
+/// The color for series or point `index` when the file leaves it to Office.
+pub fn Chart.automatic_color(c: Chart, index: u64) -> drawing.Color {
+    // Styles come in rows of eight: gray, all accents, and one accent in six shades.
+    let column = (std.num.max(c.palette, 1) - 1) % 8
+    if column == 1 { return c.scheme.automatic_color(index) }
+    let base = if column == 0 { mix(c.scheme.text_color(), c.scheme.background_color(), 0.5) } else { c.scheme.accent(column - 2) }
+    match index % 6 {
+        0 => mix(base, drawing.BLACK, 0.35)
+        1 => mix(base, drawing.BLACK, 0.12)
+        2 => mix(base, drawing.WHITE, 0.15)
+        3 => mix(base, drawing.WHITE, 0.4)
+        4 => mix(base, drawing.BLACK, 0.5)
+        _ => mix(base, drawing.WHITE, 0.6)
+    }
+}
+
+/// The color for series or point `index` in the usual style.
+pub fn Scheme.automatic_color(scheme: Scheme, index: u64) -> drawing.Color {
+    let base = scheme.accent(index)
+    match index / 6 {
+        0 => base
+        1 => mix(base, drawing.BLACK, 0.4)
+        2 => mix(base, drawing.WHITE, 0.35)
+        _ => mix(base, drawing.BLACK, 0.2)
+    }
+}
+
+pub fn Group.is_stacked(g: Group) -> bool { g.stacking != .None }
+
+/// How a point of a series is painted.
+pub fn Chart.point_look(c: Chart, at: SeriesPlace, point: u64) -> Look {
+    let group: view Group = c.groups[at.group]
+    let series: view Series = group.series[at.series]
+    if series.points.get_view(point) is .Some(own) { if own.look is .Some(look) { return look.clone() } }
+    let look = if group.varies { c.varied_look(group.kind, series, point) } else { series.look.clone() }
+    if series.negative_fill is .Some(fill) { if (series.values.at(point) ?? 0.0) < 0.0 { look.fill = fill.clone() } }
+    look
+}
+
+/// The look of a point whose color is its own. The line around it is that of the series.
+fn Chart.varied_look(c: Chart, kind: ChartKind, series: Series, point: u64) -> Look {
+    let fill = if series.has_fill && !kind.is_round() { series.look.fill.clone() } else { Paint.Solid(c.automatic_color(point)) }
+    Look { fill, line: series.look.line.clone() }
+}

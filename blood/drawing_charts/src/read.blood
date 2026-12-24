@@ -1,0 +1,677 @@
+// Reads charts from the XML of their part.
+
+namespace drawing_charts
+
+/// Points of one series beyond this are left out.
+const MAX_POINTS: u64 = 100_000
+/// Series of one group beyond this are left out.
+const MAX_SERIES: u64 = 500
+/// Values in all series of a chart. Files state how many there are without having them, so this keeps memory small.
+const MAX_VALUES: u64 = 2000000
+const MAX_GROUPS: u64 = 64
+const MAX_AXES: u64 = 16
+/// Names above the categories.
+const MAX_LEVELS: u64 = 8
+
+/// The kind of a `barChart` or another group in the plot area. None for what is no group, or one that can't be drawn.
+fn kind_of(group: Element) -> Option<ChartKind> {
+    .Some(match group.local() {
+        "barChart" | "bar3DChart" => if group.val("barDir") == .Some("bar") { .Bar } else { .Column }
+        "lineChart" | "line3DChart" => .Line
+        "areaChart" | "area3DChart" => .Area
+        "pieChart" | "pie3DChart" | "ofPieChart" => .Pie
+        "doughnutChart" => .Doughnut
+        "scatterChart" => .Scatter
+        "bubbleChart" => .Bubble
+        "radarChart" => .Radar
+        "stockChart" => .Stock
+        _ => return .None
+    })
+}
+
+/// The values that a file keeps for a reference to cells.
+fn cache_of(e: Element) -> Option<Element> {
+    if e.path(["numRef", "numCache"]) is .Some(own) { return .Some(own) }
+    if e.path(["strRef", "strCache"]) is .Some(own) { return .Some(own) }
+    if e.path(["multiLvlStrRef", "multiLvlStrCache"]) is .Some(own) { return .Some(own) }
+    if e.child("numLit") is .Some(own) { return .Some(own) }
+    e.child("strLit")
+}
+
+/// The cells that an element such as `val` or `tx` names, or an empty text.
+fn source_of(e: Element) -> str {
+    let next = e.first()
+    while next is .Some(own) {
+        if own.child("f") is .Some(f) { return f.text().trim() }
+        next = own.next()
+    }
+    ""
+}
+
+/// How many points a cache says it has, as far as `room` for them is left.
+fn point_count(cache: Element, room: u64) -> u64 { std.num.min(index_in(cache, "ptCount") ?? 0, std.num.min(MAX_POINTS, room)) }
+
+fn format_in(cache: Element) -> str { if cache.child("formatCode") is .Some(own) { cut_text(own.text(), MAX_CODE) } else { "" } }
+
+/// The numbers in a child such as `val`.
+fn numbers_of(parent: Element, tag: str, room: u64) -> Numbers {
+    let .Some(e) = parent.child(tag) else { return Numbers {} }
+    let source = source_of(e)
+    let .Some(cache) = cache_of(e) else { return Numbers { source } }
+    let values: Vec<Option<f64>> = Vec.filled(point_count(cache, room), Option<f64>.None)
+    let next = cache.first()
+    while next is .Some(pt) {
+        if pt.is("pt") {
+            let index = pt.whole("idx") ?? values.len()
+            if index < values.len() { values[index] = if pt.child("v") is .Some(v) { number_in(v.text()) } else { .None } }
+        }
+        next = pt.next()
+    }
+    Numbers { values, format: format_in(cache), source }
+}
+
+fn is_numbers(cache: Element) -> bool { cache.local().starts_with("num") }
+
+/// The texts in an element with a reference to cells, such as `cat` or `tx`.
+fn labels_of(e: Element, room: u64) -> Vec<str> {
+    let .Some(cache) = cache_of(e) else { return [] }
+    let format = format_in(cache)
+    let out: Vec<str> = Vec.filled(point_count(cache, room), "")
+    // Nested categories list the innermost level first.
+    let next = (cache.child("lvl") ?? cache).first()
+    while next is .Some(pt) {
+        if pt.is("pt") {
+            let index = pt.whole("idx") ?? out.len()
+            if index < out.len() { if pt.child("v") is .Some(v) { out[index] = point_text(pt, cut_text(v.text(), MAX_TEXT), format, is_numbers(cache)) } }
+        }
+        next = pt.next()
+    }
+    out
+}
+
+fn point_text(pt: Element, move text: str, format: str, can_be_number: bool) -> str {
+    if !can_be_number { return text }
+    let .Some(n) = number_in(text) else { return text }
+    if pt.attr("formatCode") is .Some(own) { format_number(n, own) } else { format_number(n, format) }
+}
+
+/// The levels of nested categories above the innermost one.
+fn levels_of(e: Element) -> Vec<Vec<CategorySpan>> {
+    let out: Vec<Vec<CategorySpan>> = []
+    let .Some(cache) = e.path(["multiLvlStrRef", "multiLvlStrCache"]) else { return out }
+    let all = cache.all("lvl")
+    for i in 1..std.num.min(all.len(), MAX_LEVELS) {
+        let spans: Vec<CategorySpan> = []
+        for pt in all[i].all("pt") {
+            let .Some(from) = pt.whole("idx") else { continue }
+            if from >= MAX_POINTS || spans.len() >= MAX_POINTS { continue }
+            spans.push(CategorySpan { from, name: if pt.child("v") is .Some(v) { cut_text(v.text(), MAX_TEXT) } else { "" } })
+        }
+        spans.sort_by { a, b => a.from.cmp(b.from) }
+        out.push(spans)
+    }
+    out
+}
+
+/// The text that a `tx` with a reference to cells shows.
+fn linked_text(tx: Element) -> str { std.text.join(labels_of(tx, 1000), " ") }
+
+/// Reads a chart from the top element of its part: a `c:chartSpace`, or a `cx:chartSpace` of the kinds that came with Office 2016.
+/// `scheme` has the colors and fonts of the sheet, slide or page around it.
+///
+/// Its [[Chart.pictures]] name relations of the part. Set [[PictureFill.shown]] of each to have them drawn.
+pub fn Chart.read(root: Element, scheme: Scheme) -> Chart {
+    let r = Reader { scheme: scheme.clone(), found: Findings {} }
+    if root.child("clrMapOvr") is .Some(map) { r.scheme.map_colors(map) }
+    let c = Chart.plain(r.scheme)
+    let body = root.child("chart")
+    let is_newer = root.child("chartData").is_some()
+    c.palette = std.num.clamp(style_of(root), 1, 48)
+    c.look = r.look_of(root)
+    if root.child("spPr") is .Some(own) {
+        c.says_line = own.child("ln").is_some()
+        for kind in ["noFill", "solidFill", "gradFill", "pattFill", "blipFill"] { c.says_fill = c.says_fill || own.child(kind).is_some() }
+    }
+    if root.path(["pivotSource", "name"]) is .Some(own) { c.pivot_table = "${own.text().trim()}" }
+    let _ = r.text_of(mut c.style, root)
+    if body is .Some(own) { if is_newer { r.read_newer(root, own, mut c) } else { r.read_body(own, mut c) } }
+    if root.child("userShapes").is_some() { r.found.note("The shapes on top of a chart are not drawn.") }
+    c.pictures = std.mem.replace(mut r.found.pictures, [])
+    c.notes = std.mem.replace(mut r.found.notes, [])
+    c
+}
+
+/// Days from the first of January 1904 to the day that others count from.
+const DAYS_TO_1904: f64 = 1462.0
+
+/// Turns dates that count from 1904, as in workbooks from old Macs, into usual ones.
+pub fn Numbers.count_from_1900(mut n: Numbers) {
+    if !is_date(n.format) { return }
+    for v in mut n.values { if v is .Some(own) { v = .Some(own + DAYS_TO_1904) } }
+}
+
+/// Turns the dates of a workbook that counts from 1904, as on old Macs, into usual ones.
+fn Chart.count_from_1900(mut c: Chart) {
+    for g in mut c.groups { for s in mut g.series {
+        s.values.count_from_1900()
+        if s.xs is .Some(xs) {
+            let own = xs.clone()
+            own.count_from_1900()
+            s.xs = .Some(own)
+        }
+    } }
+    let has_dates = false
+    if c.category_numbers is .Some(numbers) {
+        let own = numbers.clone()
+        has_dates = is_date(own.format)
+        own.count_from_1900()
+        if has_dates { for i in 0..std.num.min(own.values.len(), c.categories.len()) { if own.values[i] is .Some(v) { c.categories[i] = format_number(v, own.format) } } }
+        c.category_numbers = .Some(own)
+    }
+    for a in mut c.axes {
+        let is_of_dates = is_date(a.format) || a.kind == .Date || (has_dates && a.is_automatic)
+        if !is_of_dates { continue }
+        if a.min is .Some(v) { a.min = .Some(v + DAYS_TO_1904) }
+        if a.max is .Some(v) { a.max = .Some(v + DAYS_TO_1904) }
+    }
+}
+
+/// Makes the axes fit the groups: each goes the way that its kind needs, whatever the file says, and none is missing.
+pub fn Chart.settle_axes(mut c: Chart) {
+    let is_settled: Vec<bool> = Vec.filled(c.axes.len(), false)
+    // Bars that lie on their side turn their axes, and nothing else may turn them back.
+    for turns_first in [true, false] {
+        for g in 0..c.groups.len() {
+            let kind = c.groups[g].kind
+            if kind.has_no_axes() || (kind == .Bar) != turns_first { continue }
+            for i in 0..c.axes.len() {
+                if is_settled[i] || !c.groups[g].axes.contains(c.axes[i].key) { continue }
+                let is_value = if kind.has_number_x() { c.value_axis(c.groups[g]) == .Some(i) } else { c.axes[i].kind == .Value }
+                c.axes[i].is_vertical = is_value != (kind == .Bar)
+                is_settled[i] = true
+            }
+            c.add_missing_axes(g)
+            while is_settled.len() < c.axes.len() { is_settled.push(true) }
+        }
+    }
+    let has_dates = if c.category_numbers is .Some(own) { is_date(own.format) && c.category_levels.is_empty() } else { false }
+    for a in mut c.axes { if a.kind == .Category && a.is_automatic && has_dates { a.kind = .Date } }
+}
+
+/// Series without axes could not be placed.
+fn Chart.add_missing_axes(mut c: Chart, g: u64) {
+    let is_flat = c.groups[g].kind == .Bar
+    if c.value_axis(c.groups[g]).is_none() {
+        let key = "value $g"
+        c.axes.push(Axis { key: key.clone(), is_vertical: !is_flat, is_deleted: true })
+        c.groups[g].axes.push(key)
+    }
+    if c.category_axis(c.groups[g]).is_none() {
+        let key = "category $g"
+        c.axes.push(Axis { key: key.clone(), kind: if c.groups[g].kind.has_number_x() { .Value } else { .Category }, is_vertical: is_flat, is_deleted: true })
+        c.groups[g].axes.push(key)
+    }
+}
+
+/// The number of the style. Newer programs write one of their own in the place of an old one.
+fn style_of(root: Element) -> u64 {
+    if root.child("AlternateContent") is .Some(both) {
+        if both.path(["Choice", "style"]) is .Some(own) { if own.whole("val") is .Some(style) { return if style > 100 { style - 100 } else { style } } }
+    }
+    index_in(root, "style") ?? 2
+}
+
+/// Whether there is nothing in it that can be drawn.
+pub fn Chart.is_empty(c: Chart) -> bool { c.groups.is_empty() && c.newer.is_none() }
+
+fn Reader.read_body(mut r: Reader, body: Element, mut c: Chart) {
+    c.blanks = match body.val("dispBlanksAs") ?? "" { "span" => .Joined, "zero" => .Zero, _ => .Gap }
+    c.shows_hidden = if body.child("plotVisOnly") is .Some(own) { !(own.flag("val") ?? true) } else { false }
+    if body.child("plotArea") is .Some(plot) {
+        c.plot_look = r.look_of(plot)
+        c.plot_place = place_of(plot)
+        // The axes say what the groups belong to, so they come first.
+        let next = plot.first()
+        while next is .Some(e) {
+            let tag = e.local()
+            if tag == "valAx" || tag == "catAx" || tag == "dateAx" || tag == "serAx" { if c.axes.len() < MAX_AXES { c.axes.push(r.axis(e, c.style)) } }
+            if tag == "dTable" { c.table = .Some(r.data_table(e, c.style)) }
+            next = e.next()
+        }
+        next = plot.first()
+        while next is .Some(e) {
+            r.note_kind(e.local())
+            if kind_of(e) is .Some(kind) { if c.groups.len() < MAX_GROUPS { r.group(e, kind, mut c) } }
+            next = e.next()
+        }
+    }
+    c.name_all_points()
+    if (body.parent() ?? body).is_on("date1904") { c.count_from_1900() }
+    c.settle_axes()
+    r.chart_title(body, mut c)
+    if body.child("legend") is .Some(own) { c.legend = .Some(r.legend(own, c.style)) }
+}
+
+/// Points without a name have their number.
+fn Chart.name_all_points(mut c: Chart) {
+    let longest: u64 = 0
+    for g in c.groups { for s in g.series { longest = std.num.max(longest, s.values.values.len()) } }
+    for i in c.categories.len()..longest { c.categories.push("${i + 1}") }
+}
+
+/// Makes a chart whole again after someone changed its series, their values or the names of the points.
+pub fn Chart.settle(mut c: Chart) {
+    if c.newer.is_some() {
+        c.arrange()
+        return
+    }
+    c.name_all_points()
+    c.settle_axes()
+    if c.has_series_title { if c.title is .Some(title) { if c.only_name() is .Some(name) {
+        let own = title.clone()
+        own.set_text(name)
+        c.title = .Some(own)
+    } } }
+}
+
+fn Reader.note_kind(mut r: Reader, tag: str) {
+    match tag {
+        "bar3DChart" | "line3DChart" | "area3DChart" | "pie3DChart" => r.found.note("3-D charts are drawn flat.")
+        "surfaceChart" | "surface3DChart" => r.found.note("Surface charts are not drawn.")
+        _ => {}
+    }
+}
+
+/// The name of the only series, when there is one.
+fn Chart.only_name(c: Chart) -> Option<str> { if c.groups.len() == 1 && c.groups[0].series.len() == 1 { .Some(c.groups[0].series[0].name.clone()) } else { .None } }
+
+fn Reader.chart_title(mut r: Reader, body: Element, mut c: Chart) {
+    let style = c.style.clone()
+    style.size *= 1.2
+    style.emphasis.bold = true
+    let .Some(e) = body.child("title") else {
+        // Office gives a chart with one series a title unless it's told not to.
+        let .Some(own) = body.child("autoTitleDeleted") else { return }
+        if own.flag("val") != .Some(false) { return }
+        let .Some(name) = c.only_name() else { return }
+        c.title = .Some(Title { text: RichText.plain(name, style), style })
+        c.has_series_title = true
+        return
+    }
+    if e.child("txPr").is_some() { style.emphasis.bold = false }
+    let has_text = e.path(["tx", "rich"]).is_some() || e.path(["tx", "strRef"]).is_some()
+    c.has_series_title = !has_text && c.only_name().is_some()
+    c.title = .Some(r.title(e, style, c.only_name() ?? "Chart Title"))
+}
+
+fn Reader.legend(mut r: Reader, e: Element, base: drawing_text.TextStyle) -> Legend {
+    let out = Legend {
+        side: match e.val("legendPos") ?? "r" { "l" => .Left, "t" => .Top, "b" => .Bottom, "tr" => .Corner, _ => .Right }
+        is_over_plot: e.is_on("overlay"), place: place_of(e), style: base.clone(), look: r.look_of(e)
+    }
+    let _ = r.text_of(mut out.style, e)
+    for entry in e.all("legendEntry") {
+        if out.hidden.len() >= MAX_POINTS { break }
+        if entry.is_on("delete") { if index_in(entry, "idx") is .Some(index) { out.hidden.push(index) } }
+    }
+    out.hidden.sort()
+    out
+}
+
+fn Reader.data_table(mut r: Reader, e: Element, base: drawing_text.TextStyle) -> DataTable {
+    let out = DataTable {
+        has_rows: e.is_on("showHorzBorder"), has_columns: e.is_on("showVertBorder"), has_outline: e.is_on("showOutline"), has_keys: e.is_on("showKeys")
+        style: base.clone(), line: r.line_of(e, plain_grid_line())
+    }
+    let _ = r.text_of(mut out.style, e)
+    out
+}
+
+/// The grid of a chart that says nothing about it.
+fn plain_grid_line() -> Line { Line.solid(drawing.Color.rgb(0xd9, 0xd9, 0xd9), 0.75) }
+
+fn mark_of(e: Element, tag: str) -> TickMark { match e.val(tag) ?? "" { "in" => .In, "out" => .Out, "cross" => .Cross, _ => .None } }
+
+fn unit_of(e: Element, tag: str) -> Option<TimeUnit> { match e.val(tag)? { "days" => .Some(.Days), "months" => .Some(.Months), "years" => .Some(.Years), _ => .None } }
+
+fn fixed_value(e: Element, tag: str) -> Option<f64> { .Some(std.f64.clamp(number_in(e.val(tag)?)?, -1e300, 1e300)) }
+
+fn above_zero(value: Option<f64>) -> Option<f64> { if value? > 0.0 { value } else { .None } }
+
+fn Reader.axis(mut r: Reader, e: Element, base: drawing_text.TextStyle) -> Axis {
+    let side = e.val("axPos") ?? "b"
+    let a = Axis {
+        key: e.val("axId") ?? "", crossed_key: e.val("crossAx") ?? "", is_vertical: side == "l" || side == "r", is_far: side == "r" || side == "t"
+        kind: match e.local() { "valAx" => .Value, "dateAx" => .Date, "serAx" => .Depth, _ => .Category }
+        is_deleted: e.is_on("delete"), format: "General", style: base.clone(), line: r.line_of(e, Line.solid(drawing.Color.rgb(0xbf, 0xbf, 0xbf), 0.75))
+        major_mark: mark_of(e, "majorTickMark"), minor_mark: mark_of(e, "minorTickMark")
+        labels: match e.val("tickLblPos") ?? "" { "low" => .Low, "high" => .High, "none" => .None, _ => .NextTo }
+        angle: text_angle(e.child("txPr")), is_between: e.val("crossBetween") != .Some("midCat")
+        major: above_zero(fixed_value(e, "majorUnit")), minor: above_zero(fixed_value(e, "minorUnit"))
+        is_automatic: e.is_on("auto"), base_unit: unit_of(e, "baseTimeUnit"), major_unit: unit_of(e, "majorTimeUnit") ?? .Days, minor_unit: unit_of(e, "minorTimeUnit") ?? .Days
+    }
+    if index_in(e, "tickLblSkip") is .Some(step) { if step > 0 { a.label_step = .Some(step) } }
+    if index_in(e, "tickMarkSkip") is .Some(step) { if step > 0 { a.mark_step = .Some(step) } }
+    let _ = r.text_of(mut a.style, e)
+    if e.child("numFmt") is .Some(own) {
+        a.format = cut_text(own.attr("formatCode") ?? "General", MAX_CODE)
+        a.is_linked = own.flag("sourceLinked") == .Some(true)
+    }
+    if e.child("scaling") is .Some(own) {
+        a.is_reversed = own.val("orientation") == .Some("maxMin")
+        a.min = fixed_value(own, "min")
+        a.max = fixed_value(own, "max")
+        if own.child("logBase").is_some() {
+            let factor = fixed_value(own, "logBase") ?? 10.0
+            a.log = .Some(if factor >= 2.0 && factor <= 1000.0 { factor } else { 10.0 })
+        }
+    }
+    a.crossing = if fixed_value(e, "crossesAt") is .Some(at) { .At(at) } else { match e.val("crosses") ?? "" { "min" => .Min, "max" => .Max, _ => .Auto } }
+    if e.child("majorGridlines") is .Some(grid) { a.grid = .Some(r.line_of(grid, plain_grid_line())) }
+    if e.child("minorGridlines") is .Some(grid) { a.minor_grid = .Some(r.line_of(grid, Line.solid(drawing.Color.rgb(0xf2, 0xf2, 0xf2), 0.75))) }
+    if e.child("title") is .Some(title) {
+        let style = base.clone()
+        style.emphasis.bold = true
+        a.title = .Some(r.title(title, style, "Axis Title"))
+    }
+    if e.child("dispUnits") is .Some(units) { a.units = r.units(units, base) }
+    a
+}
+
+fn Reader.units(mut r: Reader, e: Element, base: drawing_text.TextStyle) -> Option<DisplayUnits> {
+    let (factor, name) = if e.val("builtInUnit") is .Some(unit) { named_unit(unit)? } else { (fixed_value(e, "custUnit")?, "") }
+    if !(factor > 0.0) { return .None }
+    let label: Option<Title> = .None
+    if e.child("dispUnitsLbl") is .Some(own) {
+        let style = base.clone()
+        style.emphasis.bold = true
+        label = .Some(r.title(own, style, if name == "" { "x ${general(factor)}" } else { name }))
+    }
+    .Some(DisplayUnits { factor, label })
+}
+
+/// The number and the usual label of a unit such as `millions`.
+fn named_unit(unit: str) -> Option<(f64, str)> {
+    .Some(match unit {
+        "hundreds" => (100.0, "Hundreds")
+        "thousands" => (1000.0, "Thousands")
+        "tenThousands" => (10_000.0, "x 10000")
+        "hundredThousands" => (100_000.0, "x 100000")
+        "millions" => (1_000_000.0, "Millions")
+        "tenMillions" => (10_000_000.0, "x 10000000")
+        "hundredMillions" => (100_000_000.0, "x 100000000")
+        "billions" => (1_000_000_000.0, "Billions")
+        "trillions" => (1_000_000_000_000.0, "Trillions")
+        _ => return .None
+    })
+}
+
+fn Reader.room(r: Reader) -> u64 { MAX_VALUES - std.num.min(r.count, MAX_VALUES) }
+
+/// Reads a group with its series into the chart.
+fn Reader.group(mut r: Reader, e: Element, kind: ChartKind, mut c: Chart) {
+    let grouping = e.val("grouping") ?? "standard"
+    let g = Group { kind, stacking: if grouping == "percentStacked" { .Percent } else if grouping == "stacked" { .Stacked } else { .None } }
+    let is_varied = if e.child("varyColors") is .Some(own) { own.flag("val") ?? true } else { kind.is_round() }
+    let list: Vec<(u64, Element)> = []
+    let next = e.first()
+    while next is .Some(child) {
+        if child.is("ser") && list.len() < MAX_SERIES { list.push((index_in(child, "order") ?? list.len(), child)) }
+        else if child.is("axId") && g.axes.len() < MAX_AXES { if child.attr("val") is .Some(key) { g.axes.push(key) } }
+        next = child.next()
+    }
+    g.varies = is_varied && (kind.is_round() || (list.len() == 1 && (kind.is_bars() || kind == .Bubble)))
+    list.sort_by { a, b => a.0.cmp(b.0) }
+    g.gap = number_within(e, "gapWidth", 0.0, 500.0, 150.0) / 100.0
+    g.overlap = number_within(e, "overlap", -100.0, 100.0, if g.is_stacked() { 100.0 } else { 0.0 }) / 100.0
+    if kind.is_round() { g.first_angle = std.f64.rem_euclid(number_val(e, "firstSliceAng") ?? 0.0, 360.0) }
+    if kind == .Doughnut { g.hole = number_within(e, "holeSize", 1.0, 90.0, 50.0) / 100.0 }
+    if kind == .Bubble {
+        g.bubble_scale = number_within(e, "bubbleScale", 0.0, 300.0, 100.0) / 100.0
+        g.sizes_are_widths = e.val("sizeRepresents") == .Some("w")
+        g.shows_negative = e.is_on("showNegBubbles")
+    }
+    let plain = Line.solid(c.scheme.text_color(), 0.75)
+    if e.child("dropLines") is .Some(own) { g.drop_lines = .Some(r.line_of(own, plain.clone())) }
+    if e.child("hiLowLines") is .Some(own) { g.high_low_lines = .Some(r.line_of(own, plain.clone())) }
+    else if kind == .Stock { g.high_low_lines = .Some(plain.clone()) }
+    if e.child("upDownBars") is .Some(own) { g.up_down = .Some(r.up_down(own, plain)) }
+    if e.is("ofPieChart") { g.split = .Some(r.split(e, plain)) }
+    else if e.child("serLines") is .Some(own) { g.series_lines = .Some(r.line_of(own, plain.clone())) }
+    g.is_filled = kind == .Radar && e.val("radarStyle") == .Some("filled")
+    let common = Labels { style: c.style.clone(), leader: Line.solid(drawing.Color.rgb(0xa6, 0xa6, 0xa6), 0.75) }
+    let shared: Option<Labels> = .None
+    if e.child("dLbls") is .Some(own) { if !own.is_on("delete") { shared = .Some(r.labels(own, common)) } }
+    for i in 0..list.len() {
+        let (_, ser) = list[i]
+        g.series.push(r.series(e, ser, i, g, shared, common, mut c))
+    }
+    c.groups.push(g)
+}
+
+fn Reader.up_down(mut r: Reader, e: Element, line: Line) -> UpDown {
+    let up = Look { fill: Paint.Solid(r.scheme.background_color()), line: line.clone() }
+    let down = Look { fill: Paint.Solid(r.scheme.text_color()), line: line.clone() }
+    if e.path(["upBars", "spPr"]) is .Some(own) { r.apply_look(mut up, own) }
+    if e.path(["downBars", "spPr"]) is .Some(own) { r.apply_look(mut down, own) }
+    UpDown { gap: number_within(e, "gapWidth", 0.0, 500.0, 150.0) / 100.0, up, down }
+}
+
+fn Reader.split(mut r: Reader, e: Element, line: Line) -> Split {
+    let at = number_val(e, "splitPos")
+    let by: SplitBy = match e.val("splitType") ?? "auto" {
+        "pos" => .Count(std.f64.clamp(at ?? 2.0, 0.0, 1e6).to_u64())
+        "val" => .Value(at ?? 0.0)
+        "percent" => .Share((at ?? 10.0) / 100.0)
+        "cust" => {
+            let picked: Vec<u64> = []
+            if e.child("custSplit") is .Some(own) { for pt in own.all("secondPiePt") { if pt.whole("val") is .Some(index) { if picked.len() < MAX_POINTS { picked.push(index) } } } }
+            .Picked(picked)
+        }
+        // Office takes a third of the slices then.
+        _ => if at is .Some(count) { .Count(std.f64.clamp(count, 0.0, 1e6).to_u64()) } else { .Count(0) }
+    }
+    Split {
+        is_bar: e.val("ofPieType") == .Some("bar"), by, size: number_within(e, "secondPieSize", 5.0, 200.0, 75.0) / 100.0
+        gap: number_within(e, "gapWidth", 0.0, 500.0, 100.0) / 100.0, line: if e.child("serLines") is .Some(own) { .Some(r.line_of(own, line.clone())) } else { .None }
+    }
+}
+
+fn Reader.series(mut r: Reader, group: Element, ser: Element, order: u64, g: Group, shared: Option<Labels>, common: Labels, mut c: Chart) -> Series {
+    let kind = g.kind
+    let s = Series { index: index_in(ser, "idx") ?? order, order }
+    s.values = numbers_of(ser, if ser.child("val").is_some() { "val" } else { "yVal" }, r.room())
+    r.count += s.values.values.len()
+    if ser.child("cat") is .Some(cat) { r.take_categories(ser, cat, mut s, mut c) }
+    if ser.child("xVal") is .Some(x) {
+        let own = numbers_of(ser, "xVal", r.room())
+        // Text in the place of numbers counts up from one.
+        if !(own.values.any { v => v.is_some() }) { own.values = counting(std.num.max(labels_of(x, r.room()).len(), s.values.values.len())) }
+        r.count += own.values.len()
+        s.xs = .Some(own)
+    }
+    s.sizes = numbers_of(ser, "bubbleSize", r.room())
+    r.count += s.sizes.values.len()
+    if ser.child("tx") is .Some(tx) {
+        s.name = if tx.child("v") is .Some(v) { cut_text(v.text(), MAX_TEXT) } else { linked_text(tx) }
+        s.name_source = source_of(tx)
+    }
+    if s.name == "" { s.name = s.usual_name() }
+
+    let auto = c.automatic_color(s.index)
+    s.look = Look { fill: Paint.Solid(auto) }
+    if kind.is_line() {
+        s.look.line = Line.solid(auto, 2.25)
+        if kind == .Stock { s.look.line.paint = Paint.None }
+    }
+    if ser.child("spPr") is .Some(own) {
+        s.has_fill = Paint.child(r.scheme, mut r.found, own, .None).is_some()
+        s.has_line = own.child("ln").is_some()
+        r.apply_look(mut s.look, own)
+    }
+    if kind.is_bars() && ser.is_on("invertIfNegative") && s.look.fill is .Solid(_) {
+        s.negative_fill = .Some(Paint.Solid(drawing.WHITE))
+        if extension(ser, "invertSolidFillFmt") is .Some(own) {
+            if own.child("spPr") is .Some(properties) { if Paint.child(r.scheme, mut r.found, properties, .None) is .Some(fill) { s.negative_fill = .Some(fill.clone()) } }
+        }
+    }
+    s.explosion = number_within(ser, "explosion", 0.0, 400.0, 0.0) / 100.0
+    s.is_smooth = ser.is_on("smooth")
+    if kind == .Scatter {
+        let has_no_line = if ser.path(["spPr", "ln"]) is .Some(ln) { ln.child("noFill").is_some() } else { false }
+        s.is_joined = group.val("scatterStyle") != .Some("lineMarker") || !has_no_line
+        if group.val("scatterStyle") == .Some("marker") && !s.has_line { s.is_joined = false }
+    }
+    if kind.is_line() { s.marker = r.marker(group, ser, kind, order, auto) }
+    r.points(ser, kind, g.varies, mut s, c)
+
+    let own_labels = ser.child("dLbls")
+    if own_labels is .Some(own) {
+        s.labels = if own.is_on("delete") { .None } else { .Some(r.labels(own, common)) }
+        if s.labels is .Some(labels) { s.point_labels = r.point_labels(own, labels) }
+    } else if shared is .Some(labels) { if !labels.shown.is_empty() { s.labels = .Some(labels.clone()) } }
+    if extension(ser, "datalabelsRange") is .Some(range) {
+        if range.child("f") is .Some(f) { s.cell_source = f.text().trim() }
+        if range.child("dlblRangeCache") is .Some(cache) {
+            s.cell_texts = Vec.filled(point_count(cache, r.room()), "")
+            r.count += s.cell_texts.len()
+            for pt in cache.all("pt") {
+                let index = pt.whole("idx") ?? s.cell_texts.len()
+                if index < s.cell_texts.len() { if pt.child("v") is .Some(v) { s.cell_texts[index] = cut_text(v.text(), MAX_TEXT) } }
+            }
+        }
+    }
+    for e in ser.all("trendline") { if s.trends.len() < 32 { s.trends.push(r.trend(e, s, common)) } }
+    for e in ser.all("errBars") { if s.error_bars.len() < 8 { s.error_bars.push(r.error_bars(e)) } }
+    s
+}
+
+fn counting(count: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for i in 0..count { out.push(.Some(i.to_f64() + 1.0)) }
+    out
+}
+
+/// The longest list of categories counts.
+fn Reader.take_categories(mut r: Reader, ser: Element, cat: Element, mut s: Series, mut c: Chart) {
+    s.categories_source = source_of(cat)
+    let own = labels_of(cat, r.room())
+    if own.len() <= c.categories.len() { return }
+    r.count += own.len()
+    c.categories = own.clone()
+    c.category_numbers = .None
+    c.category_levels = levels_of(cat)
+    if cache_of(cat) is .Some(cache) { if is_numbers(cache) { c.category_numbers = .Some(numbers_of(ser, "cat", MAX_POINTS)) } }
+}
+
+const MARKER_SYMBOLS: [str; 6] = ["diamond", "square", "triangle", "x", "star", "circle"]
+
+/// Whether the series of a group have markers when they don't say.
+fn has_markers(group: Element, kind: ChartKind) -> bool {
+    match kind {
+        .Line => group.is_on("marker")
+        .Radar => group.val("radarStyle") == .Some("marker")
+        .Stock => false
+        _ => true
+    }
+}
+
+fn Reader.marker(mut r: Reader, group: Element, ser: Element, kind: ChartKind, order: u64, auto: drawing.Color) -> Option<Marker> {
+    let own = ser.child("marker")
+    if own.is_none() && !has_markers(group, kind) { return .None }
+    let start = Marker { symbol: MARKER_SYMBOLS[order % 6].clone(), size: 5.0, look: Look { fill: Paint.Solid(auto), line: Line.solid(auto, 0.75) } }
+    if own is .Some(e) { r.marker_from(e, start) } else { .Some(start) }
+}
+
+/// A marker with what an element says of it. None when it has none.
+fn Reader.marker_from(mut r: Reader, e: Element, move start: Marker) -> Option<Marker> {
+    let symbol = e.val("symbol") ?? "auto"
+    if symbol == "none" { return .None }
+    if symbol != "auto" { start.symbol = symbol }
+    start.size = number_within(e, "size", 2.0, 72.0, start.size)
+    if e.child("spPr") is .Some(own) { r.apply_look(mut start.look, own) }
+    .Some(start)
+}
+
+/// Reads the `dPt` of a series.
+fn Reader.points(mut r: Reader, ser: Element, kind: ChartKind, varies: bool, mut s: Series, c: Chart) {
+    let next = ser.first()
+    while next is .Some(e) {
+        next = e.next()
+        if !e.is("dPt") { continue }
+        let .Some(index) = index_in(e, "idx") else { continue }
+        if index >= MAX_POINTS || s.points.contains(index) { continue }
+        let point = PointLook {}
+        if e.child("spPr") is .Some(own) {
+            let look = if varies { c.varied_look(kind, s, index) } else { s.look.clone() }
+            r.apply_look(mut look, own)
+            point.look = .Some(look)
+        }
+        if e.child("marker") is .Some(own) {
+            if s.marker is .Some(start) {
+                // A point without a marker has one that can't be seen.
+                point.marker = .Some(r.marker_from(own, start.clone()) ?? Marker { symbol: "none", size: 0.0, look: Look {} })
+            }
+        }
+        if e.child("explosion").is_some() { point.explosion = .Some(number_within(e, "explosion", 0.0, 400.0, 0.0) / 100.0) }
+        s.points.insert(index, point)
+    }
+}
+
+fn Reader.trend(mut r: Reader, e: Element, s: Series, common: Labels) -> Trend {
+    let color = if s.has_line { s.look.line.paint.color(r.found.pictures) } else { Option<drawing.Color>.None }
+    let line = Line.solid(color ?? s.look.fill.color(r.found.pictures) ?? r.scheme.text_color(), 1.5)
+    let t = Trend {
+        kind: match e.val("trendlineType") ?? "linear" {
+            "exp" => .Exponential
+            "log" => .Logarithmic
+            "power" => .Power
+            "poly" => .Polynomial(std.num.clamp(index_in(e, "order") ?? 2, 2, 6))
+            "movingAvg" => .Average(std.num.clamp(index_in(e, "period") ?? 2, 2, 255))
+            _ => .Linear
+        }
+        name: if e.child("name") is .Some(own) { cut_text(own.text(), 255) } else { "" }
+        line: r.line_of(e, line), before: number_within(e, "backward", 0.0, 1e9, 0.0), after: number_within(e, "forward", 0.0, 1e9, 0.0)
+        intercept: fixed_value(e, "intercept"), shows_equation: e.is_on("dispEq"), shows_fit: e.is_on("dispRSqr"), label: common.clone()
+    }
+    if e.child("trendlineLbl") is .Some(own) {
+        t.label = r.labels(own, common)
+        t.label_place = place_of(own)
+    }
+    t
+}
+
+fn Reader.error_bars(mut r: Reader, e: Element) -> ErrorBars {
+    let which = e.val("errBarType") ?? "both"
+    let amount = number_val(e, "val") ?? 1.0
+    ErrorBars {
+        is_across: e.val("errDir") == .Some("x"), has_plus: which != "minus", has_minus: which != "plus", has_caps: !e.is_on("noEndCap")
+        amount: match e.val("errValType") ?? "fixedVal" { "percentage" => .Percent(amount), "stdDev" => .Deviation(amount), "stdErr" => .Error, "cust" => .Custom, _ => .Fixed(amount) }
+        plus: numbers_of(e, "plus", MAX_POINTS), minus: numbers_of(e, "minus", MAX_POINTS), line: r.line_of(e, Line.solid(r.scheme.text_color(), 0.75))
+    }
+}
+
+/// A table of numbers with more cells than this is cut.
+const MAX_TABLE_CELLS: u64 = 1000000
+
+/// The numbers of a chart as a table, for reading. The first row has the names of the series.
+pub fn Chart.rows(c: Chart) -> Vec<Vec<str>> {
+    let head: Vec<str> = [""]
+    let is_by_number = true
+    for g in c.groups {
+        if !g.kind.has_number_x() { is_by_number = false }
+        for s in g.series { head.push(s.name.clone()) }
+    }
+    let most = MAX_TABLE_CELLS / head.len()
+    let rows: Vec<Vec<str>> = [head]
+    for i in 0..std.num.min(c.categories.len(), most) {
+        let first = c.categories[i].clone()
+        if is_by_number && !c.groups.is_empty() {
+            if !c.groups[0].series.is_empty() { if c.groups[0].series[0].xs is .Some(xs) { if xs.at(i) is .Some(x) { first = general(x) } } }
+        }
+        let row: Vec<str> = [first]
+        for g in c.groups { for s in g.series { row.push(if s.values.at(i) is .Some(v) { general(v) } else { "" }) } }
+        rows.push(row)
+    }
+    rows
+}

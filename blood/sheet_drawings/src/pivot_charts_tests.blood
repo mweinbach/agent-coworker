@@ -1,0 +1,108 @@
+/// Charts of pivot tables follow their tables.
+namespace sheet_drawings
+
+fn item_line(move path: Vec<u32>) -> sheet_model.PivotLine { sheet_model.PivotLine { path } }
+
+const GRAND_LINE: sheet_model.PivotLine = sheet_model.PivotLine { kind: .Grand }
+
+/// Sales by region and name in the rows, and by product in the columns. Regions have their own totals.
+fn sales_pivot() -> sheet_model.Pivot {
+    sheet_model.Pivot {
+        name: "PivotTable1", part: "xl/pivotTables/pivotTable1.xml", area: sheet_model.Area { top: 0, left: 0, bottom: 7, right: 3 }
+        first_header_row: 1, first_data_row: 2, first_data_col: 1, rows: [.Field(0), .Field(1)], columns: [.Field(2)]
+        fields: [sheet_model.PivotField {}, sheet_model.PivotField {}, sheet_model.PivotField {}]
+        data: [sheet_model.DataField { field: 3, name: "Sum of Sales" }]
+        row_lines: [item_line([0]), item_line([0, 0]), item_line([0, 1]), item_line([1]), item_line([1, 0]), GRAND_LINE.clone()]
+        column_lines: [item_line([0]), item_line([1]), GRAND_LINE.clone()]
+    }
+}
+
+/// The chart shows cells of an earlier, smaller table.
+fn pivot_book() -> TestBook needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
+    let rows = ""
+    rows.push(row_text(1, ["Sum of Sales", "Column Labels"]))
+    rows.push(row_text(2, ["Row Labels", "Desk", "Lamp", "Grand Total"]))
+    rows.push(row_text(3, ["East", "6", "4", "10"]))
+    rows.push(row_text(4, ["Ann", "2", "1", "3"]))
+    rows.push(row_text(5, ["Bob", "4", "3", "7"]))
+    rows.push(row_text(6, ["West", "5", "", "5"]))
+    rows.push(row_text(7, ["Ann", "5", "", "5"]))
+    rows.push(row_text(8, ["Grand Total", "11", "4", "15"]))
+    let b = small_book(["Report", "Notes"], rows)?
+    b.book.sheets[0].pivots.push(sales_pivot())
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Report', 'type': 'column', 'series': [{'name': '=Report!B2', 'values': 'B3:B4'}], 'categories': 'A3:A4', 'title': 'Sales', 'at': 'F2'}]")?
+    b.swap(CHART, "<c:chart>", "<c:pivotSource><c:name>[Costs.xlsx]Report!PivotTable1</c:name><c:fmtId val=\"0\"/></c:pivotSource><c:chart>")?
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    b
+}
+
+fn points_text(values: [str]) -> str {
+    let out = ""
+    for i in 0..values.len { if values[i] != "" { out.push("<c:pt idx=\"$i\"><c:v>${values[i]}</c:v></c:pt>") } }
+    out
+}
+
+test "the chart of a pivot table has its columns and rows without the totals" {
+    let b = pivot_book()?
+    let made = b.text(CHART)?
+    let plot = b.chart()?.plots[0].clone()
+    assert series_names(plot) == "Desk,Lamp"
+    holds("the first line of names", made, "<c:f>Report!$$A$$3:$$A$$7</c:f><c:multiLvlStrCache><c:ptCount val=\"3\"/><c:lvl>${points_text(["Ann", "Bob", "Ann"])}</c:lvl><c:lvl>${points_text(["East", "", "West"])}</c:lvl></c:multiLvlStrCache>")
+    holds("the first series", made, "<c:f>Report!$$B$$3:$$B$$7</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"3\"/>${points_text(["2", "4", "5"])}")
+    holds("the second series", made, "<c:f>Report!$$C$$3:$$C$$7</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"3\"/>${points_text(["1", "3"])}")
+    // Nothing is left to do.
+    assert b.values.refresh(mut b.file.package, b.book, [cell_change(3, 1)])?.is_empty()
+}
+
+test "the chart of a pivot table changes with its size and its name" {
+    let b = pivot_book()?
+    // Only the regions are left, and one product.
+    let pivot = sales_pivot()
+    pivot.name = "Regions"
+    pivot.area = sheet_model.Area { top: 0, left: 0, bottom: 4, right: 2 }
+    pivot.rows = [.Field(0)]
+    pivot.row_lines = [item_line([0]), item_line([1]), GRAND_LINE.clone()]
+    pivot.column_lines = [item_line([0]), GRAND_LINE.clone()]
+    b.book.sheets[0].pivots = [pivot.clone()]
+    for (row, text) in [(2u32, "East"), (3u32, "West")] { b.book.sheets[0].rows.set_value(row, 0, .Text("$text")) }
+    b.book.sheets[0].rows.set_value(3, 1, .Number(5.0))
+    assert b.values.refresh(mut b.file.package, b.book, [])?.len() == 1
+    let made = b.text(CHART)?
+    assert series_names(b.chart()?.plots[0]) == "Desk" && !made.contains("multiLvl")
+    holds("the name", made, "<c:name>[Costs.xlsx]Report!Regions</c:name>")
+    holds("the names", made, "<c:f>Report!$$A$$3:$$A$$4</c:f><c:strCache><c:ptCount val=\"2\"/>${points_text(["East", "West"])}")
+    holds("the values", made, "<c:f>Report!$$B$$3:$$B$$4</c:f>")
+    // A table whose lines don't fit its cells, and one that is gone, change nothing.
+    pivot.row_lines = []
+    b.book.sheets[0].pivots = [pivot]
+    let _ = b.values.refresh(mut b.file.package, b.book, [cell_change(3, 1)])?
+    assert b.text(CHART)? == made
+    b.book.sheets[0].pivots = []
+    let _ = b.values.refresh(mut b.file.package, b.book, [cell_change(30, 1)])?
+    assert b.text(CHART)? == made
+}
+
+test "a pivot table with one value has the series Total" {
+    let b = pivot_book()?
+    let pivot = sales_pivot()
+    pivot.area = sheet_model.Area { top: 1, left: 0, bottom: 4, right: 1 }
+    pivot.first_header_row = 0
+    pivot.first_data_row = 1
+    pivot.rows = [.Field(1)]
+    pivot.columns = []
+    pivot.row_lines = [item_line([0]), item_line([1]), GRAND_LINE.clone()]
+    pivot.column_lines = [GRAND_LINE.clone()]
+    b.book.sheets[0].pivots = [pivot]
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    let made = b.text(CHART)?
+    assert series_names(b.chart()?.plots[0]) == "Total"
+    holds("the header", made, "<c:f>Report!$$B$$2</c:f><c:strCache><c:ptCount val=\"1\"/>${points_text(["Total"])}")
+    holds("the values", made, "<c:f>Report!$$B$$3:$$B$$4</c:f>")
+}
+
+test "names of pivot tables in charts" {
+    for (text, book, sheet, name) in [("[a.xlsx]S!P", "[a.xlsx]", "S", "P"), ("'[a b.xlsx]It''s'!P 1", "[a b.xlsx]", "It's", "P 1"), ("P", "", "", "P"), ("'S 1'!P", "", "S 1", "P"), ("'!P", "", "", "P"), ("", "", "", "")] {
+        let own = PivotName.parse(text)
+        assert own.name == name && own.sheet == sheet && own.book == book
+    }
+}

@@ -1,0 +1,129 @@
+/// The cells that the references in charts stand for: areas, several of them, names, and names that calculate their cells.
+namespace sheet_parts
+
+/// Cells of one reference in a chart: a whole column. References to more count as far as they are used.
+const MAX_CHART_POINTS: u64 = 1_048_576
+
+/// Cells that a chart names, in order. `sheet` counts from zero.
+@derive(Copy, Eq, Show)
+pub struct ChartCells { pub sheet: u64, pub area: sheet_model.Area }
+
+/// Names inside of names, and areas in one reference.
+const MAX_NAME_STEPS: u64 = 8
+const MAX_REFERENCE_AREAS: u64 = 1_000
+
+/// What one name may cost to calculate, and as how many cells it counts.
+const NAME_WORK: u64 = 200_000
+const NAME_COST: u64 = 10_000
+
+/// What a reference is, without following names.
+enum ReferenceStep {
+    Cells(Vec<ChartCells>)
+    /// The formula of a name, and the sheet that it was asked for.
+    Name { formula: str, sheet: Option<u32> }
+    Unknown
+}
+
+fn one_area(book: sheet_model.Workbook, sheet: u64, area: sheet_model.Area, mut left: u64) -> Option<ChartCells> {
+    let own = area
+    if own.cells() > MAX_CHART_POINTS { own = own.intersect(book.sheets[sheet].used_area()?)? }
+    if own.cells() > std.num.min(MAX_CHART_POINTS, left) { return .None }
+    left -= own.cells()
+    .Some(ChartCells { sheet, area: own })
+}
+
+/// The parts of a reference to several areas, such as `(Data!A1:A3,'x,y'!B1)`.
+fn reference_parts(reference: str) -> Vec<str> {
+    let text = reference.trim()
+    if !text.starts_with("(") || !text.ends_with(")") || text.len() < 2 { return ["$text"] }
+    let inner = text[1..text.len() - 1]
+    let out: Vec<str> = []
+    let (from, is_quoted) = (0u64, false)
+    for i in 0..inner.len() {
+        if inner.byte(i) == '\'' { is_quoted = !is_quoted }
+        if inner.byte(i) != ',' || is_quoted { continue }
+        out.push("${inner[from..i]}")
+        from = i + 1
+    }
+    out.push("${inner[from..inner.len()]}")
+    out
+}
+
+/// What a name stands for: that of the sheet, or else that of the workbook.
+fn name_formula(book: sheet_model.Workbook, sheet: Option<u32>, name: str) -> Option<str> {
+    let own = std.text.lower(name)
+    let found: Option<str> = .None
+    for n in book.names {
+        if std.text.lower(n.name) != own { continue }
+        if n.sheet.is_some() && n.sheet == sheet { return .Some(n.formula.clone()) }
+        if n.sheet.is_none() { found = .Some(n.formula.clone()) }
+    }
+    found
+}
+
+fn reference_step(book: sheet_model.Workbook, reference: str, mut left: u64) -> ReferenceStep {
+    let parts = reference_parts(reference)
+    if parts.len() > MAX_REFERENCE_AREAS { return .Unknown }
+    let out: Vec<ChartCells> = []
+    for part in parts {
+        let split = try split_range(part)
+        let .Ok(range) = split else { return .Unknown }
+        let sheet: Option<u32> = .None
+        if range.sheet is .Some(name) {
+            sheet = book.sheet_index(name)
+            // Names of the whole workbook stand behind this.
+            if sheet.is_none() && name != "[0]" { return .Unknown }
+        }
+        if sheet_model.Area.parse(range.cells) is .Some(area) {
+            let .Some(at) = sheet else { return .Unknown }
+            let .Some(cells) = one_area(book, at.to_u64(), area, mut left) else { return .Unknown }
+            out.push(cells)
+            continue
+        }
+        if parts.len() > 1 { return .Unknown }
+        let .Some(formula) = name_formula(book, sheet, range.cells) else { return .Unknown }
+        return .Name { formula, sheet }
+    }
+    if out.is_empty() { .Unknown } else { .Cells(out) }
+}
+
+/// Whether a formula gives something else at another time. Nobody here knows the time.
+fn needs_time(formula: str) -> bool {
+    let own = std.text.upper(formula)
+    own.contains("TODAY(") || own.contains("NOW(") || own.contains("RAND")
+}
+
+/// The cells of a formula such as `OFFSET(Data!$A$1,0,0,COUNTA(Data!$A:$A),1)`.
+fn calculated_cells(book: sheet_model.Workbook, sheet: Option<u32>, formula: str, mut left: u64) -> Option<Vec<ChartCells>> {
+    if left < NAME_COST || needs_time(formula) { return .None }
+    left -= NAME_COST
+    let calculator = sheet_formulas.Calculator.new(NAME_WORK, sheet_formulas.Moment {})
+    let answer = calculator.answer(book, sheet_formulas.Key.new(sheet ?? 0, 0, 0), formula)?
+    let .Cells(places) = answer else { return .None }
+    if places.is_empty() || places.len() > MAX_REFERENCE_AREAS { return .None }
+    let out: Vec<ChartCells> = []
+    for own in places {
+        if own.sheet.to_u64() >= book.sheets.len() { return .None }
+        out.push(one_area(book, own.sheet.to_u64(), own.area, mut left)?)
+    }
+    .Some(out)
+}
+
+/// The cells of a reference as charts write it, which may have several areas or be a name. None when it can't be followed.
+/// `left` is how many cells the caller still wants to look at.
+pub fn chart_cells(book: sheet_model.Workbook, reference: str, mut left: u64) -> Option<Vec<ChartCells>> {
+    let own = reference.clone()
+    let sheet: Option<u32> = .None
+    for i in 0..MAX_NAME_STEPS {
+        match move reference_step(book, own, mut left) {
+            .Cells(cells) => return .Some(cells)
+            .Unknown => return if i == 0 { .None } else { calculated_cells(book, sheet, own, mut left) }
+            .Name { formula, sheet: at } => {
+                let text = formula.trim()
+                own = if text.starts_with("=") { "${text[1..text.len()]}" } else { "$text" }
+                if at.is_some() { sheet = at }
+            }
+        }
+    }
+    .None
+}

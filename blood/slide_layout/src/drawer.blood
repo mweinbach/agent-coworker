@@ -29,7 +29,11 @@ pub struct Drawer {
     priv plain: Option<PlainPicture> = .None
     /// Counts the drawings.
     priv turn: u64 = 0
-    priv texts: TextMemory
+    priv texts: drawing_charts.TextMemory
+    /// The equations of the paragraphs in `texts` that have any.
+    priv boxes: std.BTreeMap<drawing_charts.TextKey, Vec<drawing_math.MathBox>>
+    /// Draws charts, with the fonts and pictures above.
+    priv pen: drawing_charts.Pen
     /// How many more steps the drawing in hand may copy for effects and tiles.
     priv spare: u64 = 0
 }
@@ -45,16 +49,14 @@ struct PicturePart {
 }
 
 /// A decoded picture with changes to its colors.
-struct ShownPicture { changes: Vec<slide_files.Recolor>, look: PictureLook }
-
-@derive(Copy, Eq, Show)
-struct PictureLook { id: drawing.PictureId, width: u64, height: u64, average: drawing.Color }
+struct ShownPicture { changes: Vec<slide_files.Recolor>, look: drawing_charts.ShownPicture }
 
 struct PlainPicture { part: str, stamp: [u8; 32], picture: drawing.Picture }
 
 pub fn Drawer.new(move fonts: drawing_text.TextFonts) -> Drawer {
     Drawer {
-        fonts, pictures: drawing.Pictures.new(), notes: slide_files.Remarks.new(), sources: std.BTreeMap.new<str, PicturePart>(), texts: TextMemory.new(),
+        fonts, pictures: drawing.Pictures.new(), notes: slide_files.Remarks.new(), sources: std.BTreeMap.new<str, PicturePart>(), texts: drawing_charts.TextMemory.new(), boxes: std.BTreeMap.new<drawing_charts.TextKey, Vec<drawing_math.MathBox>>(),
+        pen: drawing_charts.Pen.empty(),
     }
 }
 
@@ -83,7 +85,8 @@ fn Drawer.begin(mut d: Drawer) {
     if d.picture_bytes > KEPT_PICTURE_BYTES { d.forget_pictures() }
     d.turn += 1
     d.notes = slide_files.Remarks.new()
-    d.texts.begin()
+    d.begin_texts()
+    d.pen.begin(0)
 }
 
 /// Takes from what the drawing may still copy, if there is enough.
@@ -145,7 +148,7 @@ fn average_color(p: drawing.Picture) -> drawing.Color {
 }
 
 /// The picture of a fill, decoded and in its colors. None when it can't be drawn, with a remark.
-fn Drawer.look_of(mut d: Drawer, r: slide_files.Reading, fill: slide_files.PictureFill) -> Option<PictureLook> needs { drawing_fonts.FontFiles } {
+fn Drawer.look_of(mut d: Drawer, r: slide_files.Reading, fill: slide_files.PictureFill) -> Option<drawing_charts.ShownPicture> needs { drawing_fonts.FontFiles } {
     if d.sources.get_view(fill.part) is .Some(known) {
         if known.checked_in == d.turn {
             if known.is_bad { return .None }
@@ -161,7 +164,7 @@ fn Drawer.look_of(mut d: Drawer, r: slide_files.Reading, fill: slide_files.Pictu
             shown = known.shown
         }
     }
-    let found: Option<PictureLook> = .None
+    let found: Option<drawing_charts.ShownPicture> = .None
     for s in shown { if s.changes == fill.changes { found = .Some(s.look) } }
     if found.is_none() {
         let .Some(made) = d.colored(shown, bytes, stamp, fill) else { return d.note_bad(fill.part, stamp) }
@@ -172,14 +175,14 @@ fn Drawer.look_of(mut d: Drawer, r: slide_files.Reading, fill: slide_files.Pictu
     found
 }
 
-fn Drawer.note_bad(mut d: Drawer, part: str, stamp: [u8; 32]) -> Option<PictureLook> {
+fn Drawer.note_bad(mut d: Drawer, part: str, stamp: [u8; 32]) -> Option<drawing_charts.ShownPicture> {
     d.notes.add(slide_files.undrawable_picture(part))
     d.sources.insert(part.clone(), PicturePart { stamp, checked_in: d.turn, is_bad: true, shown: [] })
     .None
 }
 
 /// Adds a picture with changes to its colors. `shown` are those of the same part that there are.
-fn Drawer.colored(mut d: Drawer, shown: Vec<ShownPicture>, bytes: [u8], stamp: [u8; 32], fill: slide_files.PictureFill) -> Option<PictureLook> needs { drawing_fonts.FontFiles } {
+fn Drawer.colored(mut d: Drawer, shown: Vec<ShownPicture>, bytes: [u8], stamp: [u8; 32], fill: slide_files.PictureFill) -> Option<drawing_charts.ShownPicture> needs { drawing_fonts.FontFiles } {
     if fill.changes.is_empty() { return .Some(d.add_picture(d.decode(bytes)?)) }
     let picture = d.plain_picture(shown, bytes, stamp, fill.part)?
     for change in fill.changes { change_colors(mut picture, change) }
@@ -205,8 +208,8 @@ fn change_colors(mut p: drawing.Picture, change: slide_files.Recolor) {
     }
 }
 
-fn Drawer.add_picture(mut d: Drawer, move stored: drawing.StoredPicture) -> PictureLook {
+fn Drawer.add_picture(mut d: Drawer, move stored: drawing.StoredPicture) -> drawing_charts.ShownPicture {
     let (width, height, average) = (stored.picture.width, stored.picture.height, average_color(stored.picture))
     d.picture_bytes += stored.picture.rgba.len() + stored.original.len()
-    PictureLook { id: d.pictures.add(move stored), width, height, average }
+    drawing_charts.ShownPicture { id: d.pictures.add(move stored), width, height, average }
 }

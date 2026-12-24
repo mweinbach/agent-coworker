@@ -1,0 +1,394 @@
+// Charts that are round: pies, doughnuts, radars and sunbursts. And treemaps, which have no axes either.
+
+namespace drawing_charts
+
+/// A piece of a ring. The angles are in radians, clockwise from the top.
+@derive(Copy)
+struct Slice { center: drawing.Point, outer: f64, inner: f64, from: f64, to: f64 }
+
+fn Slice.at(s: Slice, radius: f64, part: f64) -> drawing.Point {
+    let angle = s.from + (s.to - s.from) * part
+    drawing.Point.at(s.center.x + radius * std.f64.sin(angle), s.center.y - radius * std.f64.cos(angle))
+}
+
+fn Slice.box(s: Slice) -> drawing.Rect { drawing.Rect.new(s.center.x - s.outer, s.center.y - s.outer, s.outer * 2.0, s.outer * 2.0) }
+
+/// How many straight lines its curve is made of.
+fn Slice.steps(s: Slice) -> u64 { std.f64.clamp(std.f64.ceil(std.f64.abs(s.to - s.from) / 0.03), 1.0, 400.0).to_u64() }
+
+fn Slice.to_path(s: Slice) -> drawing.Path {
+    let steps = s.steps()
+    let is_whole = std.f64.abs(s.to - s.from) > std.f64.PI * 2.0 - 1e-4
+    let path = drawing.Path {}
+    for i in 0..=steps {
+        let p = s.at(s.outer, i.to_f64() / steps.to_f64())
+        if i == 0 { path.move_to(p.x, p.y) } else { path.line_to(p.x, p.y) }
+    }
+    if s.inner > 0.0 {
+        for i in 0..=steps {
+            let p = s.at(s.inner, (steps - i).to_f64() / steps.to_f64())
+            if i == 0 && is_whole {
+                path.close()
+                path.move_to(p.x, p.y)
+            } else { path.line_to(p.x, p.y) }
+        }
+    } else if !is_whole { path.line_to(s.center.x, s.center.y) }
+    path.close()
+    path
+}
+
+/// A label of a slice that is drawn when all slices are.
+struct SliceLabel { label: PlacedLabel, slice: Slice, color: drawing.Color, shows_category: bool }
+
+/// Labels around a pie that keep away from each other.
+struct Around { taken: Vec<drawing.Rect> = [] }
+
+/// More labels than this are drawn where they are.
+const MAX_AROUND: u64 = 200
+
+fn touches(a: drawing.Rect, b: drawing.Rect) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+
+/// The middle of a label of this size outside of a slice, as close to its own place as the others let it.
+fn Around.find(mut a: Around, s: Slice, size: drawing.Point, whole: drawing.Rect) -> drawing.Point {
+    let middle = (s.from + s.to) / 2.0
+    let first: Option<drawing.Point> = .None
+    for far in 0..3 {
+        for i in 0..21 {
+            let turn = ((i + 1) / 2).to_f64() * 0.07 * if i % 2 == 1 { 1.0 } else { -1.0 }
+            let (x, y) = (std.f64.sin(middle + turn), std.f64.cos(middle + turn))
+            // So far that the closest corner is outside of the circle.
+            let reach = s.outer + 3.0 + far.to_f64() * size.y + std.f64.abs(x) * size.x / 2.0 + std.f64.abs(y) * size.y / 2.0
+            let at = drawing.Point.at(s.center.x + x * reach, s.center.y - y * reach)
+            at.x = std.f64.max(std.f64.min(at.x, whole.x + whole.w - size.x / 2.0), whole.x + size.x / 2.0)
+            at.y = std.f64.max(std.f64.min(at.y, whole.y + whole.h - size.y / 2.0), whole.y + size.y / 2.0)
+            if first.is_none() { first = .Some(at) }
+            let area = drawing.Rect.new(at.x - size.x / 2.0, at.y - size.y / 2.0, size.x, size.y)
+            if a.taken.len() < MAX_AROUND && !a.taken.any({ t => touches(t, area) }) {
+                a.taken.push(area)
+                return at
+            }
+        }
+    }
+    first ?? s.center
+}
+
+/// The room for the plot, or the place that someone chose for it.
+fn Chart.free_area(c: Chart, room: ChartRoom) -> drawing.Rect {
+    if c.plot_place is .Some(place) { if place.area(room.whole) is .Some(area) { return area } }
+    room.room
+}
+
+fn Pen.draw_pie(mut d: Pen, chart: Chart, g: u64, c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let group: view Group = chart.groups[g]
+    let area = chart.free_area(c)
+    d.paint_box(chart.plot_look, area, mut out)
+    let is_ring = group.kind == .Doughnut
+    let rings = if is_ring { group.series.len() } else { std.num.min(group.series.len(), 1) }
+    if rings == 0 { return }
+    if group.split is .Some(split) { return d.draw_split_pie(chart, g, split, area, c, mut out) }
+    // Labels outside of the slices need room around these.
+    let is_outside = false
+    let explosion: f64 = 0.0
+    for s in 0..rings {
+        let series: view Series = group.series[s]
+        if series.labels is .Some(l) { if !is_ring && (l.position == "outEnd" || (l.position == "" && l.shown.category)) { is_outside = true } }
+        for i in 0..std.num.min(series.values.values.len(), MAX_MEASURED) { explosion = std.f64.max(explosion, series.explosion_of(i)) }
+    }
+    let radius = std.f64.min(area.w, area.h) / 2.0 * if is_outside { 0.74 } else { 0.96 }
+    let center = drawing.Point.at(area.x + area.w / 2.0, area.y + area.h / 2.0)
+    // Slices that are pulled out stay in the plot.
+    let share = 1.0 / (1.0 + if is_ring { explosion / rings.to_f64() } else { explosion })
+    radius *= share
+    let thickness = radius * (1.0 - group.hole) / rings.to_f64()
+    let labels: Vec<SliceLabel> = []
+    for s in 0..rings {
+        let inner = if is_ring { radius * group.hole + thickness * s.to_f64() } else { 0.0 }
+        let ring = Slice { center, inner, outer: if is_ring { inner + thickness } else { radius }, from: group.first_angle * std.f64.PI / 180.0, to: 0.0 }
+        let all: Vec<Option<f64>> = [chart.slice_size(group.series[s], i) for i in 0..group.series[s].values.values.len()]
+        d.draw_ring(chart, SeriesPlace { group: g, series: s }, ring, all, radius, mut labels, mut out)
+    }
+    let around = Around {}
+    for l in labels { d.write_slice_label(l, c.whole, mut around, mut out) }
+}
+
+/// The size of a slice. Those below zero count without their sign.
+fn Chart.slice_size(c: Chart, s: Series, index: u64) -> Option<f64> { .Some(std.f64.abs(s.values.at(index)?)) }
+
+/// How far a slice is pulled out.
+fn Series.explosion_of(s: Series, point: u64) -> f64 {
+    if s.points.get_view(point) is .Some(own) { if own.explosion is .Some(far) { return far } }
+    s.explosion
+}
+
+/// Numbers that are together 1, or None when there is nothing to divide.
+fn shares_of(all: Vec<Option<f64>>) -> Option<Vec<Option<f64>>> {
+    let largest: f64 = 0.0
+    for v in all { largest = std.f64.max(largest, v ?? 0.0) }
+    if !(largest > 0.0) || !drawing.is_finite(largest) { return .None }
+    let total: f64 = 0.0
+    for v in all { total += (v ?? 0.0) / largest }
+    .Some([if v is .Some(own) { .Some(own / largest / total) } else { Option<f64>.None } for v in all])
+}
+
+/// Draws the slices of a series. `all` are their sizes, and None for those that aren't here.
+fn Pen.draw_ring(mut d: Pen, chart: Chart, at: SeriesPlace, move ring: Slice, all: Vec<Option<f64>>, radius: f64, mut labels: Vec<SliceLabel>, mut out: Vec<drawing.Op>) {
+    let series: view Series = chart.groups[at.group].series[at.series]
+    let .Some(shares) = shares_of(all) else { return }
+    for i in 0..shares.len() {
+        let .Some(share) = shares[i] else { continue }
+        ring.to = ring.from + share * std.f64.PI * 2.0
+        let look = chart.point_look(at, i)
+        if !d.afford(point_cost(look) + ring.steps() * 2) { return }
+        let push = (if ring.inner > 0.0 { ring.outer - ring.inner } else { radius }) * series.explosion_of(i)
+        let middle = (ring.from + ring.to) / 2.0
+        let slice = Slice { center: drawing.Point.at(ring.center.x + push * std.f64.sin(middle), ring.center.y - push * std.f64.cos(middle)), ..ring }
+        if share > 0.0 { d.paint(look, slice.to_path(), slice.box(), mut out) }
+        if d.label(chart, at, i, .Some(share), 1.0) is .Some(label) {
+            let shows_category = label.labels.shown.category
+            labels.push(SliceLabel { label, slice, color: d.color_behind(look), shows_category })
+        }
+        ring.from = ring.to
+    }
+}
+
+fn Pen.write_slice_label(mut d: Pen, l: SliceLabel, whole: drawing.Rect, mut around: Around, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let set = d.set_rich(l.label.text, std.f64.max(whole.w * LABEL_WIDTH, l.label.labels.style.size * 6.0))
+    let (w, h) = (set.w, set.h)
+    let s = l.slice
+    // Whether the text has room in the slice at 0.68 of its radius.
+    let fits = (s.to - s.from) * s.outer * 0.68 > std.f64.min(w, h * 2.0) * 1.1 && s.outer - s.inner > h * 1.2
+    let (radius, is_inside) = if s.inner > 0.0 { ((s.inner + s.outer) / 2.0, true) } else {
+        match if l.label.labels.position == "" { "bestFit" } else { l.label.labels.position } {
+            "ctr" => (s.outer * 0.55, true)
+            "inEnd" => (s.outer - std.f64.max(w, h) * 0.6, true)
+            "outEnd" => (s.outer, false)
+            _ if !l.shows_category && fits => (s.outer * 0.68, true)
+            _ => (s.outer, false)
+        }
+    }
+    let own = l.label.clone()
+    own.at = s.at(radius, 0.5)
+    own.point = s.at(if s.inner > 0.0 { radius } else { s.outer }, 0.5)
+    if !is_inside {
+        own.at = around.find(s, drawing.Point.at(w, h), whole)
+        // A line leads to the slice from a label that had to go away from it.
+        let near = drawing.Rect.new(own.at.x - w / 2.0, own.at.y - h / 2.0, w, h)
+        if own.moved.is_none() && own.labels.has_leaders { d.push_leader(own, near, mut out) }
+    } else { own.on = .Some(l.color) }
+    d.write_label(own, whole, mut out)
+}
+
+/// A pie with a second plot for its small slices.
+fn Pen.draw_split_pie(mut d: Pen, chart: Chart, g: u64, split: Split, area: drawing.Rect, c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let at = SeriesPlace { group: g, series: 0 }
+    let series: view Series = chart.groups[g].series[0]
+    let count = series.values.values.len()
+    let sizes: Vec<Option<f64>> = [chart.slice_size(series, i) for i in 0..count]
+    let .Some(shares) = shares_of(sizes) else { return }
+    let is_second: Vec<bool> = Vec.filled(count, false)
+    match split.by {
+        .Count(n) => {
+            // Without a number Office takes a third of them.
+            let own = if n == 0 { std.num.max(count / 3, 1) } else { n }
+            for i in 0..count { is_second[i] = i + own >= count }
+        }
+        .Value(limit) => for i in 0..count { is_second[i] = (sizes[i] ?? 0.0) < limit }
+        .Share(limit) => for i in 0..count { is_second[i] = (shares[i] ?? 0.0) < limit }
+        .Picked(all) => for i in all { if i < count { is_second[i] = true } }
+    }
+    let other: f64 = 0.0
+    for i in 0..count { if is_second[i] { other += shares[i] ?? 0.0 } }
+    // The pies and the room between them share the width.
+    let size = std.f64.clamp(split.size, 0.05, 2.0)
+    let largest = std.f64.max(size, 1.0)
+    let radius = std.f64.min(area.h / 2.0 * 0.92 / largest, area.w / (2.0 + 2.0 * size + split.gap * 0.5) * 0.96)
+    let (second_r, gap) = (radius * size, radius * split.gap * 0.5)
+    let left = area.x + (area.w - radius * 2.0 - gap - second_r * 2.0) / 2.0
+    let middle = area.y + area.h / 2.0
+    let center = drawing.Point.at(left + radius, middle)
+    let labels: Vec<SliceLabel> = []
+    let first: Vec<Option<f64>> = [if is_second[i] { Option<f64>.None } else { shares[i] } for i in 0..count]
+    // The slice for all that is in the second plot points to it.
+    let half = other * std.f64.PI
+    let turn = std.f64.PI / 2.0
+    if other > 0.0 {
+        let look = Look { fill: Paint.Solid(chart.automatic_color(count)), line: series.look.line.clone() }
+        let slice = Slice { center, inner: 0.0, outer: radius, from: turn - half, to: turn + half }
+        d.paint(look, slice.to_path(), slice.box(), mut out)
+        let common = if series.labels is .Some(own) { own.clone() } else { Labels {} }
+        let source = LabelSource { series, value: .Some(0.0), category: "Other", share: .Some(other), index: count, factor: 1.0 }
+        if !common.shown.is_empty() {
+            let sum: f64 = 0.0
+            for i in 0..count { if is_second[i] { sum += sizes[i] ?? 0.0 } }
+            source.value = .Some(sum)
+            let parts: Vec<str> = []
+            if common.shown.category { parts.push("Other") }
+            if common.shown.value { parts.push(common.field_text(source, .Value)) }
+            if common.shown.percent { parts.push(common.field_text(source, .Percent)) }
+            let label = PlacedLabel { text: RichText.plain(std.text.join(parts, common.separator), common.style), labels: common.clone(), at: drawing.Point {}, point: drawing.Point {} }
+            label.labels.position = "ctr"
+            labels.push(SliceLabel { label, slice, color: d.color_behind(look), shows_category: common.shown.category })
+        }
+        if split.line is .Some(line) {
+            let x = left + radius * 2.0 + gap
+            for side in [-1.0f64, 1.0] {
+                let from = drawing.Point.at(center.x + radius * std.f64.sin(turn + half * side), center.y - radius * std.f64.cos(turn + half * side))
+                d.straight(line, from, drawing.Point.at(if split.is_bar { x } else { x + second_r }, middle + second_r * side), mut out)
+            }
+        }
+    }
+    let from = turn + half
+    for i in 0..count {
+        let .Some(share) = first[i] else { continue }
+        let slice = Slice { center, inner: 0.0, outer: radius, from, to: from + share * std.f64.PI * 2.0 }
+        from = slice.to
+        let look = chart.point_look(at, i)
+        if !d.afford(point_cost(look) + slice.steps()) { return }
+        if share > 0.0 { d.paint(look, slice.to_path(), slice.box(), mut out) }
+        if d.label(chart, at, i, .Some(share), 1.0) is .Some(label) {
+            let shows_category = label.labels.shown.category
+            labels.push(SliceLabel { label, slice, color: d.color_behind(look), shows_category })
+        }
+    }
+    if other > 0.0 {
+        let x = left + radius * 2.0 + gap
+        let y = middle - second_r
+        let turned: f64 = 0.0
+        for i in 0..count {
+            let .Some(share) = shares[i] else { continue }
+            if !is_second[i] || !(share > 0.0) { continue }
+            let look = chart.point_look(at, i)
+            if !d.afford(point_cost(look) + 60) { return }
+            let own = d.label(chart, at, i, .Some(share), 1.0)
+            if split.is_bar {
+                let box = drawing.Rect.new(x, y, second_r, second_r * 2.0 * share / other)
+                y += box.h
+                d.paint_box(look, box, mut out)
+                if own is .Some(label) {
+                    let placed = label.clone()
+                    placed.at = drawing.Point.at(box.x + box.w / 2.0, box.y + box.h / 2.0)
+                    placed.point = placed.at
+                    placed.on = .Some(d.color_behind(look))
+                    d.write_label(placed, c.whole, mut out)
+                }
+                continue
+            }
+            let slice = Slice { center: drawing.Point.at(x + second_r, middle), inner: 0.0, outer: second_r, from: turned, to: turned + share / other * std.f64.PI * 2.0 }
+            turned = slice.to
+            d.paint(look, slice.to_path(), slice.box(), mut out)
+            if own is .Some(label) { labels.push(SliceLabel { label: label.clone(), slice, color: d.color_behind(look), shows_category: label.labels.shown.category }) }
+        }
+    }
+    let around = Around {}
+    for l in labels { d.write_slice_label(l, c.whole, mut around, mut out) }
+}
+
+/// The rays of a radar chart.
+@derive(Copy)
+struct Radar { center: drawing.Point, radius: f64, count: u64 }
+
+fn Radar.angle(a: Radar, index: u64) -> f64 { std.f64.PI * 2.0 * index.to_f64() / a.count.to_f64() }
+
+fn Radar.at(a: Radar, index: u64, far: f64) -> drawing.Point {
+    let angle = a.angle(index)
+    let radius = a.radius * within_reach(far)
+    drawing.Point.at(a.center.x + radius * std.f64.sin(angle), a.center.y - radius * std.f64.cos(angle))
+}
+
+/// A line through one point on each ray that has one. It's closed unless one is missing.
+fn Radar.ring(a: Radar, places: [Option<f64>], blanks: Blanks) -> drawing.Path {
+    let path = drawing.Path {}
+    let is_broken = false
+    let has_gap = true
+    for i in 0..places.len() {
+        let own = places[i]
+        if own.is_none() && blanks == .Zero {
+            // Between two others in the middle, one more in the middle changes nothing.
+            if i > 0 && i + 1 < places.len() && places[i - 1].is_none() && places[i + 1].is_none() { continue }
+            own = .Some(0.0)
+        }
+        let .Some(far) = own else {
+            if blanks == .Gap { has_gap = true }
+            is_broken = is_broken || blanks == .Gap
+            continue
+        }
+        let p = a.at(i, far)
+        if has_gap || path.is_empty() { path.move_to(p.x, p.y) } else { path.line_to(p.x, p.y) }
+        has_gap = false
+    }
+    if !path.is_empty() && !is_broken { path.close() }
+    path
+}
+
+fn Pen.draw_radar(mut d: Pen, chart: Chart, g: u64, room: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let group: view Group = chart.groups[g]
+    let axis = Axis {}
+    let names: view Vec<str> = chart.categories
+    let style = chart.style.clone()
+    for a in chart.axes {
+        if !group.axes.contains(a.key) { continue }
+        if a.kind == .Value { axis = a.clone() } else { style = a.style.clone() }
+    }
+    let range = ValueRange {}
+    for s in group.series { for v in s.values.values { if v is .Some(own) { range.add(own) } } }
+    let scale = axis.fit(range, .Zero, 5.0)
+    if axis.is_linked { for s in group.series { if s.values.format != "" {
+        scale.format = s.values.format.clone()
+        break
+    } } }
+    let line = d.line_height(style)
+    let radar = Radar {
+        center: drawing.Point.at(room.x + room.w / 2.0, room.y + room.h / 2.0), count: std.num.max(names.len(), 3)
+        radius: std.f64.max(std.f64.min(room.w, room.h) / 2.0 - line * 1.6, 4.0)
+    }
+    let ticks = scale.ticks()
+    let grid = axis.grid.clone() ?? Line {}
+    // Of rays that are nearer to each other than half a point, some are enough, and a circle has no more corners either.
+    let step = std.num.max((radar.count.to_f64() / (radar.radius * 4.0 * std.f64.PI)).to_u64(), 1)
+    let circle = Radar { count: radar.count / step, ..radar }
+    for tick in ticks {
+        if !d.afford(circle.count) { break }
+        d.trace(grid, circle.ring(Vec.filled(circle.count, Option<f64>.Some(scale.fraction(tick))), .Gap), mut out)
+    }
+    let ray = Line { width: 0.5, ..if axis.is_deleted || axis.line.paint.is_none() { grid.clone() } else { axis.line.clone() } }
+    for i in 0..names.len() {
+        if !d.afford(LABEL_COST + names[i].len()) { break }
+        let p = radar.at(i, 1.0)
+        if i % step == 0 && (!axis.is_deleted || axis.grid.is_some()) { d.straight(ray, radar.center, p, mut out) }
+        if names[i] == "" { continue }
+        let (across, up) = (std.f64.sin(radar.angle(i)), std.f64.cos(radar.angle(i)))
+        let side = if std.f64.abs(across) < 0.1 { Side.Center } else if across > 0.0 { Side.Left } else { Side.Right }
+        let space = match side { .Center => room.w, .Left => room.x + room.w - p.x - 5.0, .Right => p.x - room.x - 5.0 }
+        d.write(style, d.shortened(style, names[i], std.f64.max(space, line * 2.0)), drawing.Point.at(p.x + across * 5.0, p.y - up * line * 0.9), side, mut out)
+    }
+    let labels: Vec<PlacedLabel> = []
+    for s in 0..group.series.len() {
+        let series: view Series = group.series[s]
+        if !d.afford(point_cost(series.look) + radar.count) { break }
+        let places: Vec<Option<f64>> = []
+        for v in series.values.values { places.push(if v is .Some(own) { .Some(scale.fraction(own)) } else { .None }) }
+        let path = radar.ring(places, chart.blanks)
+        if group.is_filled { d.fill(series.look.fill, path, room, mut out) }
+        if series.is_joined { d.trace(series.look.line, path, mut out) }
+        for i in 0..places.len() {
+            let .Some(far) = places[i] else { continue }
+            let at = radar.at(i, far)
+            if series.marker is .Some(marker) { if !group.is_filled {
+                if !d.afford(point_cost(marker.look)) { break }
+                d.push_marker(marker, at, mut out)
+            } }
+            if d.label(chart, SeriesPlace { group: g, series: s }, i, .None, scale.factor) is .Some(label) {
+                label.go_to(at, 5.0, room)
+                labels.push(label)
+            }
+        }
+    }
+    if !axis.is_deleted && axis.labels != .None {
+        for tick in ticks {
+            let text = scale.label(tick)
+            let p = radar.at(0, scale.fraction(tick))
+            if d.afford(LABEL_COST + text.len()) { d.write(axis.style, text, drawing.Point.at(p.x - 4.0, p.y), .Right, mut out) }
+        }
+    }
+    for l in labels { d.write_label(l, room, mut out) }
+}

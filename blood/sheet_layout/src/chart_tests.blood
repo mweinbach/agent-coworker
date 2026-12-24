@@ -2,31 +2,29 @@ namespace sheet_layout
 
 fn lined_axis() -> sheet_model.ChartAxis { sheet_model.ChartAxis { gridlines: true } }
 
-fn round_ticks(low: f64, high: f64, starts_at_zero: bool) -> Vec<f64> { Scale.new(lined_axis(), Extent { low, high, starts_at_zero }, 200.0, "General").ticks() }
+fn scale_of(chart: sheet_model.Chart, place: AxisPlace) -> AxisScale { chart_scale(chart, place, sheet_model.Size { width: 320.0, height: 240.0 }) ?? AxisScale { min: 0.0, max: 0.0, step: 0.0 } }
 
 test "axes have round steps and include every value" {
-    assert round_ticks(12.0, 87.0, true) == [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
-    assert round_ticks(-30.0, 50.0, true)[0] == -40.0
-    assert round_ticks(1000.0, 1010.0, false)[0] == 998.0
-    assert round_ticks(std.f64.INFINITY, -std.f64.INFINITY, true)[0] == 0.0
-    let ends: [(f64, f64); 4] = [(0.0, 0.0), (5.0, 5.0), (-1e300, 1e300), (1e-300, 2e-300)]
+    assert scale_of(columns_of([plain_series([12.0, 87.0])]), .Values) == (AxisScale { min: 0.0, max: 100.0, step: 10.0 })
+    let below = scale_of(columns_of([plain_series([-30.0, 50.0])]), .Values)
+    assert below.min <= -30.0 && below.max >= 50.0 && below.step > 0.0
+    let ends: [(f64, f64); 4] = [(0.0, 0.0), (-1e300, 1e300), (1e-300, 2e-300), (std.f64.INFINITY, -std.f64.INFINITY)]
     for (low, high) in ends {
-        let ticks = round_ticks(low, high, true)
-        assert ticks.len() >= 1 && ticks.len() <= MAX_TICKS
+        let s = scale_of(columns_of([plain_series([low, high])]), .Values)
+        assert s.max > s.min && s.step >= 0.0
     }
+    assert chart_scale(columns_of([plain_series([1.0])]), .Categories, sheet_model.Size { width: 320.0, height: 240.0 }).is_none()
+    assert chart_scale(columns_of([plain_series([1.0])]), .SecondValues, sheet_model.Size { width: 320.0, height: 240.0 }).is_none()
 }
 
-test "a scale with factors has a mark for each power" {
-    let own = lined_axis()
-    own.log = .Some(10.0)
-    let extent = Extent { low: 3.0, high: 4000.0, starts_at_zero: true }
-    let scale = Scale.new(own, extent, 200.0, "General")
-    assert scale.ticks() == [1.0, 10.0, 100.0, 1000.0, 10000.0]
-    assert scale.part(100.0) == 0.5
-    assert scale.part(0.0) == 0.0
-    own.log = .None
-    own.step = .Some(1000.0)
-    assert Scale.new(own, Extent { low: 0.0, high: 4000.0, starts_at_zero: true }, 200.0, "General").ticks()[1] == 1000.0
+test "a scale with factors says the factor, and own limits count" {
+    let chart = columns_of([plain_series([3.0, 4000.0])])
+    chart.value_axis.log = .Some(10.0)
+    assert scale_of(chart, .Values) == (AxisScale { min: 1.0, max: 10000.0, step: 10.0 })
+    chart.value_axis.log = .None
+    chart.value_axis.step = .Some(1000.0)
+    chart.value_axis.max = .Some(6000.0)
+    assert scale_of(chart, .Values) == (AxisScale { min: 0.0, max: 6000.0, step: 1000.0 })
 }
 
 fn plain_series(values: [f64]) -> sheet_model.Series {
@@ -35,22 +33,21 @@ fn plain_series(values: [f64]) -> sheet_model.Series {
     s
 }
 
-test "stacked values start where the last ones end" {
-    let plot = sheet_model.Plot { kind: .Column(.Stacked), series: [plain_series([1.0, -2.0]), plain_series([3.0, 4.0])], gap: 100.0 }
-    let spans = spans_of(plot)
-    if spans[1][0] is .Some(s) { assert s.start == 1.0 && s.end == 4.0 } else { assert false }
-    if spans[1][1] is .Some(s) { assert s.start == 0.0 && s.end == 4.0 } else { assert false }
-    let extent = Extent {}
-    extent.add_plot(plot)
-    assert extent.low == -2.0 && extent.high == 4.0 && extent.starts_at_zero
-    plot.kind = .Column(.Percent)
-    if spans_of(plot)[0][0] is .Some(s) { assert s.start == 0.0 && s.end == 0.25 } else { assert false }
+test "stacked values are added up on their axis" {
+    let chart = columns_of([plain_series([1.0, -2.0]), plain_series([30.0, 40.0])])
+    chart.plots[0].kind = .Column(.Stacked)
+    let own = scale_of(chart, .Values)
+    assert own.min < 0.0 && own.max >= 40.0
+    chart.plots[0].series[1].values = [.Some(30.0), .Some(4000.0)]
+    chart.plots[0].secondary = false
+    chart.plots.push(sheet_model.Plot { kind: .Line(.None), series: [plain_series([5.0, 9.0])], secondary: true })
+    assert scale_of(chart, .Values).max >= 4000.0
+    assert scale_of(chart, .SecondValues).max == 10.0
 }
 
 test "every kind draws its names and values" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
-        let formats = sheet_model.FormatCache.new()
         let kinds: [sheet_model.PlotKind; 6] = [.Column(.None), .Bar(.Percent), .Line(.None), .Area(.Stacked), .Pie(0.5), .Scatter(true)]
         for kind in kinds {
             let first = plain_series([10.0, 30.0])
@@ -58,7 +55,7 @@ test "every kind draws its names and values" {
             first.name = "Sales"
             let chart = sheet_model.Chart { title: "Title", plots: [sheet_model.Plot { kind, series: [first] }], legend: .Some(.Bottom), value_axis: lined_axis() }
             let ops: Vec<drawing.Op> = []
-            draw_chart(chart, sheet_model.Theme.usual(), mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+            draw_chart(chart, sheet_model.Theme.usual(), mut fonts, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
             let text = text_of(ops)
             assert text.contains("Title")
             assert text.contains("30")
@@ -161,7 +158,7 @@ fn line_steps(book: sheet_model.Workbook, chart: sheet_model.Chart) -> u64 needs
     let (fonts, formats) = (bundled(), sheet_model.FormatCache.new())
     let live = resolve_chart(chart, book, mut formats)
     let ops: Vec<drawing.Op> = []
-    draw_chart(live, book.theme, mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+    draw_chart(live, book.theme, mut fonts, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
     stroked(ops, series_color(book.theme, 0))
 }
 
@@ -186,12 +183,12 @@ test "labels have their own format, and slices below zero count" {
         s.label_format = "0.0%"
         let chart = sheet_model.Chart { plots: [sheet_model.Plot { kind: .Pie(0.0), series: [s] }] }
         let ops: Vec<drawing.Op> = []
-        draw_chart(chart, sheet_model.Theme.usual(), mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+        draw_chart(chart, sheet_model.Theme.usual(), mut fonts, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
         assert text_of(ops) == "12.5% 87.5%"
         chart.plots[0].kind = .Column(.None)
         chart.plots[0].series[0].label_format = "0.00"
         ops = []
-        draw_chart(chart, sheet_model.Theme.usual(), mut fonts, mut formats, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+        draw_chart(chart, sheet_model.Theme.usual(), mut fonts, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
         assert text_of(ops).contains("7.00")
     }
 }
@@ -206,9 +203,19 @@ test "automatic colors come from the number of a series" {
 }
 
 test "an axis can run backwards" {
-    let own = lined_axis()
-    own.reversed = true
-    let scale = Scale.new(own, Extent { low: 0.0, high: 10.0, starts_at_zero: true }, 200.0, "General")
-    let r = PlotRoom { area: drawing.Rect.new(0.0, 0.0, 100.0, 100.0), sideways: false, reversed: false, slots: 1.0 }
-    assert r.y(scale, 0.0) == 0.0 && r.y(scale, scale.max) == 100.0
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let chart = columns_of([plain_series([10.0, 30.0])])
+        let up = height_of("30", chart)
+        assert up < height_of("10", chart)
+        chart.value_axis.reversed = true
+        assert height_of("30", chart) > height_of("10", chart)
+    }
+}
+
+/// How far below the top of a chart a text is.
+fn height_of(text: str, chart: sheet_model.Chart) -> f64 needs { drawing_fonts.FontFiles } {
+    let (fonts, ops): (drawing_text.TextFonts, Vec<drawing.Op>) = (bundled(), [])
+    draw_chart(chart, sheet_model.Theme.usual(), mut fonts, drawing.Rect.new(0.0, 0.0, 300.0, 200.0), mut ops)
+    for s in made_steps(ops) { if s.label.starts_with("text $text|") { return s.numbers[1] } }
+    -1.0
 }

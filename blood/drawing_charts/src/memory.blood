@@ -1,6 +1,6 @@
-// The layouts of texts from earlier drawings.
+// The layouts of texts from earlier drawings. Whoever draws text over and over can use this.
 
-namespace slide_layout
+namespace drawing_charts
 
 /// Paragraphs that are remembered from one drawing to the next.
 const MAX_KEPT_TEXTS: u64 = 20_000
@@ -10,23 +10,32 @@ const MAX_KEPT_CHARS: u64 = 2_000_000
 /// Finished layouts by all that they were made from, so that none can be out of date.
 ///
 /// The key is a hash that nobody can make two texts for. Places in `all` are good until the next drawing starts.
-struct TextMemory {
-    all: Vec<KeptText>
-    places: std.BTreeMap<TextKey, u64>
-    chars: u64 = 0
-    key: std.bytes.Bytes
-    turn: u64 = 0
+pub struct TextMemory {
+    pub all: Vec<KeptText>
+    priv places: std.BTreeMap<TextKey, u64>
+    priv chars: u64 = 0
+    priv key: std.bytes.Bytes
+    priv turn: u64 = 0
 }
 
-struct KeptText { key: TextKey, used_in: u64, chars: u64, layout: drawing_text.ParagraphLayout, boxes: Vec<drawing_math.MathBox> }
+pub struct KeptText { pub key: TextKey, priv used_in: u64, priv chars: u64, pub layout: drawing_text.ParagraphLayout }
+
+/// Something other than text that is laid out in place of a run, such as an equation, with all that it is made from.
+pub struct StandIn {
+    pub run: u64
+    pub source: str
+    pub styles: Vec<drawing_text.TextStyle>
+    /// Whether it has lines of its own.
+    pub is_alone: bool = false
+}
 
 @derive(Copy, Eq, Ord)
-struct TextKey { a: u64, b: u64 }
+pub struct TextKey { priv a: u64, priv b: u64 }
 
-fn TextMemory.new() -> TextMemory { TextMemory { all: [], places: std.BTreeMap.new<TextKey, u64>(), key: std.bytes.Bytes.new() } }
+pub fn TextMemory.new() -> TextMemory { TextMemory { all: [], places: std.BTreeMap.new<TextKey, u64>(), key: std.bytes.Bytes.new() } }
 
 /// Starts a drawing. When there is too much, what the last one didn't use is forgotten, or else everything.
-fn TextMemory.begin(mut m: TextMemory) {
+pub fn TextMemory.begin(mut m: TextMemory) {
     if m.all.len() > MAX_KEPT_TEXTS || m.chars > MAX_KEPT_CHARS {
         let old = std.mem.replace(mut m.all, [])
         m.places.clear()
@@ -49,35 +58,43 @@ fn TextMemory.add(mut m: TextMemory, move text: KeptText) -> u64 {
     at
 }
 
-/// Lays out a paragraph, or finds the layout of an equal one. Gives its place in the memory.
-fn Drawer.set_runs(mut d: Drawer, runs: [drawing_text.TextRun], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } { d.set_mixed(runs, [], options) }
-
-/// The same with equations that stand for some of the runs.
-fn Drawer.set_mixed(mut d: Drawer, runs: [drawing_text.TextRun], equations: [SlideEquation], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } {
-    let key = key_of(mut d.texts.key, runs, equations, options)
-    if d.texts.places.get_cloned(key) is .Some(at) {
-        d.texts.all[at].used_in = d.texts.turn
-        return at
-    }
+/// Lays out a paragraph, or finds the layout of an equal one. Gives its place in `all`.
+pub fn TextMemory.set(mut m: TextMemory, mut fonts: drawing_text.TextFonts, runs: [drawing_text.TextRun], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } {
+    let key = m.key_for(runs, [], options)
+    if m.find(key) is .Some(at) { return at }
+    let layout = drawing_text.layout_paragraph(mut fonts, runs, options)
     let chars: u64 = 1
     for run in runs { chars += run.text.len() }
-    let boxes: Vec<drawing_math.MathBox> = []
-    let layout = if equations.len == 0 { drawing_text.layout_paragraph(mut d.fonts, runs, options) } else {
-        for e in equations { chars += e.source.len() / 4 }
-        let (all, own) = put_equations(mut d.fonts, runs, equations, options)
-        boxes = move own
-        drawing_text.layout_paragraph(mut d.fonts, all, options)
-    }
-    d.texts.add(KeptText { key, used_in: d.texts.turn, chars, layout, boxes })
+    m.keep(key, layout, chars)
 }
 
-fn key_of(mut out: std.bytes.Bytes, runs: [drawing_text.TextRun], equations: [SlideEquation], o: drawing_text.ParagraphOptions) -> TextKey {
+/// The key of a paragraph where something stands for some of the runs. With it, a caller can lay out such a paragraph itself.
+pub fn TextMemory.key_for(mut m: TextMemory, runs: [drawing_text.TextRun], others: [StandIn], options: drawing_text.ParagraphOptions) -> TextKey {
+    key_of(mut m.key, runs, others, options)
+}
+
+/// The place of the paragraph with a key in `all`.
+pub fn TextMemory.find(mut m: TextMemory, key: TextKey) -> Option<u64> {
+    let at = m.places.get_cloned(key) ?? return .None
+    m.all[at].used_in = m.turn
+    .Some(at)
+}
+
+/// Whether a paragraph is still remembered.
+pub fn TextMemory.has(m: TextMemory, key: TextKey) -> bool { m.places.contains(key) }
+
+/// Remembers the layout of a paragraph with about so many characters. Gives its place in `all`.
+pub fn TextMemory.keep(mut m: TextMemory, key: TextKey, move layout: drawing_text.ParagraphLayout, chars: u64) -> u64 {
+    m.add(KeptText { key, used_in: m.turn, chars, layout })
+}
+
+fn key_of(mut out: std.bytes.Bytes, runs: [drawing_text.TextRun], others: [StandIn], o: drawing_text.ParagraphOptions) -> TextKey {
     out.clear()
     for run in runs {
         push_text(mut out, run.text)
         push_style(mut out, run.style)
     }
-    for e in equations {
+    for e in others {
         out.push_u32_le(std.u32.MAX)
         out.push_u64_le(e.run)
         out.push_byte(if e.is_alone { 1 } else { 0 })

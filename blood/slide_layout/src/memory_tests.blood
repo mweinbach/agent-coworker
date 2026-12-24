@@ -1,36 +1,5 @@
 namespace slide_layout
 
-fn remembered(mut d: Drawer, text: str, size: f64) -> u64 {
-    provide { drawing_fonts.FontFiles.Nothing } {
-        d.set_runs([drawing_text.TextRun { text: text.clone(), style: drawing_text.TextStyle { size } }], drawing_text.ParagraphOptions {})
-    }
-}
-
-test "equal texts have one layout, and others have their own" {
-    let d = bundled()
-    d.begin()
-    let first = remembered(mut d, "one", 11.0)
-    assert remembered(mut d, "one", 11.0) == first
-    assert remembered(mut d, "one", 11.5) != first && remembered(mut d, "onf", 11.0) != first
-    d.begin()
-    assert remembered(mut d, "one", 11.0) == first && d.texts.all.len() == 3
-}
-
-test "texts that nobody uses are forgotten" {
-    let d = bundled()
-    for turn in 0..30 {
-        d.begin()
-        let _ = remembered(mut d, "in every drawing", 11.0)
-        let _ = remembered(mut d, "$turn ${"word ".repeat(20_000)}", 11.0)
-        assert d.texts.chars < MAX_KEPT_CHARS + 200_000
-        assert d.texts.places.len() == d.texts.all.len()
-    }
-    d.begin()
-    let count = d.texts.all.len()
-    let at = remembered(mut d, "in every drawing", 11.0)
-    assert d.texts.all.len() == count && at < count
-}
-
 test "pictures are forgotten when there are too many, and pages say so" {
     let d = bundled()
     d.begin()
@@ -56,5 +25,29 @@ test "large pictures are halved until they fit" {
         d.picture_bytes = DRAWING_PICTURE_BYTES - 1000
         let small = if d.decode(wide) is .Some(own) { own.picture.rgba.len() } else { 99_999 }
         assert small <= 5000
+    }
+}
+
+test "equations are remembered as long as their paragraph" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let d = bundled()
+        let runs = [drawing_text.TextRun { text: "x", style: drawing_text.TextStyle {} }]
+        for (nth, latex) in [(0u64, "x^2"), (1, "x^3"), (0, "x^2")] {
+            let math = drawing_math.parse_latex(latex) catch { drawing_math.Error { .. } => drawing_math.Math { lines: [], looks: [.None] } }
+            let own = [SlideEquation { run: 0, styles: [drawing_text.TextStyle {} for _ in math.looks], math, source: latex.clone() }]
+            assert d.set_mixed(runs, own, drawing_text.ParagraphOptions {}) == nth
+        }
+        // The same letters as text are another paragraph.
+        assert d.set_mixed(runs, [], drawing_text.ParagraphOptions {}) == 2 && d.boxes.len() == 2
+        let ops: Vec<drawing.Op> = []
+        d.draw_equations(2, 0, 1, drawing.Point {}, mut ops)
+        assert ops.is_empty()
+        d.draw_equations(1, 0, 1, drawing.Point {}, mut ops)
+        assert !ops.is_empty()
+        d.begin_texts()
+        assert d.boxes.len() == 2
+        d.texts = drawing_charts.TextMemory.new()
+        d.begin_texts()
+        assert d.boxes.len() == 0
     }
 }

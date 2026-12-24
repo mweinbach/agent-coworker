@@ -19,6 +19,12 @@
 /// - The kept values of a chart change only where they are different, and only for charts that show changed cells or changed
 ///   themselves. Points keep their `formatCode` and what isn't known. A chart that cannot be read stays as it is, while in
 ///   Rust no change of any cell works then.
+/// - Charts also keep new values of references to several areas, of names in several lines, of labels from cells, of names that
+///   stand for cells or calculate them, and in the kinds since Office 2016. Rust leaves the old ones. References to more than
+///   20,000 cells keep theirs in both.
+/// - The chart of a pivot table gets the series and categories that the table has after a change, without its totals, and its new
+///   name. Rust leaves the cells that it had, with a total as one more point.
+/// - A chart with depth that gets a flat type loses its `view3D`, floor and walls. Rust leaves them in the file.
 /// - The address of a link goes only when no other shape uses it. Rust takes it away from the others.
 /// - A shape with a link to a place in its workbook can be copied. It loses the link in another workbook.
 /// - Drawings and charts in strict files get the names of strict files, and a clip always has those of the others.

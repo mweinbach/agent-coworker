@@ -1,0 +1,16 @@
+namespace windows_check
+
+/// The biggest entry points of `drawing_charts`, so that they are compiled.
+fn check_drawing_charts() {
+    let source = "<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"/>"
+    let tree = office_files.Xml.parse(source, .Slide) catch { office_files.Error { .. } => return }
+    let chart = drawing_charts.Chart.read(drawing_charts.root_of(tree), drawing_charts.Scheme.read(drawing_charts.root_of(tree)))
+    chart.arrange()
+    let pen = drawing_charts.Pen.empty()
+    let page = drawing.Page { width: 200.0, height: 100.0 }
+    provide { drawing_fonts.FontFiles.Nothing } {
+        pen.begin(std.u64.MAX)
+        pen.draw(chart, drawing.Rect.new(0.0, 0.0, 200.0, 100.0), mut page.ops)
+    }
+    let _ = chart.rows()
+}

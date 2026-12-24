@@ -152,7 +152,7 @@ fn Drawer.draw_plain(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
     shape.placed = placed
     let ops: Vec<drawing.Op> = []
     let local = d.outlines_of(r, e, look)
-    if !local.is_empty() { ops.push(in_place(placed.transform(), local)) }
+    if !local.is_empty() { ops.push(drawing_charts.in_place(placed.transform(), local)) }
 
     let wanted = p.wanted(shape.id)
     let hides = if wanted is .Some(own) { own.hide } else { false }
@@ -215,7 +215,7 @@ fn Drawer.outlines_of(mut d: Drawer, r: slide_files.Reading, e: slide_files.Elem
 fn Drawer.draw_text(mut d: Drawer, p: Painter, r: slide_files.Reading, look: slide_files.ShapeLook, body: slide_files.Element, settings: slide_files.TextSettings) -> (TextLayout, Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
     let place = slide_files.text_place(look.layers[0], look.geometry.text, look.placed, settings.body)
     let layout = d.layout_body(r, body, settings.levels, settings.body, place.area, slide_files.Fields { slide_number: .Some(p.number) })
-    let ops: Vec<drawing.Op> = if layout.ops.is_empty() { [] } else { [in_place(place.placed.text_transform(settings.body), layout.ops.clone())] }
+    let ops: Vec<drawing.Op> = if layout.ops.is_empty() { [] } else { [drawing_charts.in_place(place.placed.text_transform(settings.body), layout.ops.clone())] }
     (layout, ops)
 }
 
@@ -223,7 +223,7 @@ fn Drawer.draw_text(mut d: Drawer, p: Painter, r: slide_files.Reading, look: sli
 fn Drawer.push_prompt(mut d: Drawer, p: Painter, r: slide_files.Reading, look: slide_files.ShapeLook, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
     if drawing.Rect.new(0.0, 0.0, look.placed.rect.w, look.placed.rect.h).to_path() is .Some(path) {
         let stroke = drawing.Stroke { color: FRAME_GRAY, width: 0.75, dash: [3.0, 3.0] }
-        out.push(in_place(look.placed.transform(), [.Path(drawing.PathOp { path, stroke: .Some(stroke) })]))
+        out.push(drawing_charts.in_place(look.placed.transform(), [.Path(drawing.PathOp { path, stroke: .Some(stroke) })]))
     }
     for i in 1..look.layers.len() {
         let .Some(body) = look.layers[i].child("txBody") else { continue }
@@ -278,7 +278,7 @@ fn Drawer.draw_frame(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
             } else if area.to_path() is .Some(path) { d.fill(r, picture, path, area, .Normal, mut local) }
         }
     }
-    if !local.is_empty() { out.push(in_place(placed.transform(), local)) }
+    if !local.is_empty() { out.push(drawing_charts.in_place(placed.transform(), local)) }
     d.push_link(r, e, placed, mut out)
     p.keep(shape)
 }
@@ -299,7 +299,7 @@ fn Drawer.draw_diagram(mut d: Drawer, mut p: Painter, r: slide_files.Reading, pa
     d.draw_tree(mut p, r.at(part), tree, Nest { space }, mut ops)
     p.is_inside = was_inside
     // Thousands of frames can show one large diagram.
-    if !d.spend(weight_of(ops)) {
+    if !d.spend(drawing_charts.weight_of(ops)) {
         d.spare = 0
         d.notes.add("This slide has too many diagrams to draw them all.")
         return
@@ -310,7 +310,7 @@ fn Drawer.draw_diagram(mut d: Drawer, mut p: Painter, r: slide_files.Reading, pa
 /// The area to click of a shape, picture or group that has a link itself.
 fn Drawer.push_link(mut d: Drawer, r: slide_files.Reading, e: slide_files.Element, placed: slide_files.Placed, mut out: Vec<drawing.Op>) {
     let .Some(url) = slide_files.shape_link(r, mut d.notes, e) else { return }
-    out.push(in_place(placed.transform(), [.Link(drawing.LinkOp { rect: drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h), url })]))
+    out.push(drawing_charts.in_place(placed.transform(), [.Link(drawing.LinkOp { rect: drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h), url })]))
 }
 
 /// A light frame with a cross, where something can't be drawn.

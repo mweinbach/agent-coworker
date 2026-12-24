@@ -61,6 +61,21 @@ fn add_arrow(at: drawing.Point, from: drawing.Point, width: f64, color: drawing.
     add_filled(path, color, mut out)
 }
 
+/// The points that a path goes through or bends to, each one once.
+fn corners_of(path: drawing.Path) -> Vec<drawing.Point> {
+    let out: Vec<drawing.Point> = []
+    for s in path.segments {
+        let own: Vec<drawing.Point> = match s {
+            .Move(p) | .Line(p) => [p]
+            .Quad(a, p) => [a, p]
+            .Cubic(a, b, p) => [a, b, p]
+            .Close => []
+        }
+        for p in own { if out.is_empty() || std.f64.hypot(p.x - out[out.len() - 1].x, p.y - out[out.len() - 1].y) > 0.01 { out.push(p) } }
+    }
+    out
+}
+
 /// Draws a shape with its frame at `rect`. `family` is the font of its text when it has none of its own.
 pub fn draw_shape(
     shape: sheet_model.Shape
@@ -89,9 +104,15 @@ pub fn draw_shape(
     }
     if shape.is_line {
         if shape.line is .Some(color) {
-            let (start, end) = (drawing.Point.at(0.0, 0.0), drawing.Point.at(rect.w, rect.h))
-            if shape.arrow_at_start { add_arrow(start, end, weight, color, mut ops) }
-            if shape.arrow_at_end { add_arrow(end, start, weight, color, mut ops) }
+            // The ends point along the first and the last piece of the line.
+            let points: Vec<drawing.Point> = [drawing.Point.at(0.0, 0.0), drawing.Point.at(rect.w, rect.h)]
+            if !geometry.outlines.is_empty() {
+                let own = corners_of(geometry.outlines[0].path)
+                if own.len() > 1 { points = own }
+            }
+            let last = points.len() - 1
+            if shape.arrow_at_start { add_arrow(points[0], points[1], weight, color, mut ops) }
+            if shape.arrow_at_end { add_arrow(points[last], points[last - 1], weight, color, mut ops) }
         }
     }
     // Text is not mirrored together with its shape.

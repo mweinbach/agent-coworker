@@ -48,7 +48,7 @@ pub fn SheetCanvas.update(
         c.drawings = sheet.drawings.clone()
         c.painter.notes = std.BTreeSet.new()
     }
-    if c.painter.pictures.make_room() { c.raster = drawing_raster.Raster.new() }
+    if c.painter.make_room() { c.raster = drawing_raster.Raster.new() }
 }
 
 fn Painter.update(
@@ -158,7 +158,8 @@ pub fn SheetCanvas.draw_drawing<S: PictureFiles>(
     if index >= sheet.drawings.len() { fail Error { message: "The drawing is missing." } }
     let place = drawing_rect(c.painter.metrics, sheet.drawings[index].anchor)
     let ops: Vec<drawing.Op> = []
-    c.painter.drawing(book, mut fonts, files, sheet.drawings[index], drawing.Rect.new(0.0, 0.0, place.w, place.h), mut ops)
+    c.painter.open_drawing(book, files)
+    c.painter.drawing(book, mut fonts, files, index, drawing.Rect.new(0.0, 0.0, place.w, place.h), mut ops)
     if ops.is_empty() { fail Error { message: "This drawing cannot be shown as a picture." } }
     let page = drawing.Page { width: place.w, height: place.h, background: drawing.WHITE.with_alpha(0.0), ops }
     c.pixels(mut fonts, page, size)?

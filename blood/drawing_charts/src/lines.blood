@@ -1,0 +1,157 @@
+namespace drawing_charts
+
+/// An arrowhead. Its size is in widths of the line.
+@derive(Eq, Show)
+pub struct Head {
+    /// `triangle`, `stealth`, `diamond`, `oval` or `arrow`.
+    pub kind: str,
+    pub width: f64,
+    pub length: f64,
+}
+
+/// How a line looks, with everything it inherits.
+@derive(Eq, Show)
+pub struct Line {
+    pub paint: Paint = Paint.None,
+    /// In points. 0 is the thinnest line that a screen can show.
+    pub width: f64 = 0.75,
+    /// Dashes and gaps in widths of the line.
+    pub dash: Vec<f64> = [],
+    pub cap: drawing.LineCap = .Butt,
+    pub join: drawing.LineJoin = .Round,
+    /// At the start of the line.
+    pub head: Option<Head> = .None,
+    /// At its end.
+    pub tail: Option<Head> = .None,
+}
+
+pub fn Line.solid(color: drawing.Color, width: f64) -> Line { Line { paint: Paint.Solid(color), width } }
+
+/// A line can be this wide, in points.
+const MAX_LINE_WIDTH: f64 = 1584.0
+/// More dashes in a pattern are left out.
+const MAX_DASHES: u64 = 16
+
+/// Adds what an `ln` says to what is known already.
+pub fn Line.apply(mut l: Line, scheme: Scheme, mut found: Findings, ln: Element, placeholder: Option<drawing.Color>) {
+    if ln.attr("w") is .Some(w) { l.width = std.f64.clamp(points_of(w), 0.0, MAX_LINE_WIDTH) }
+    if Paint.child(scheme, mut found, ln, placeholder) is .Some(paint) { l.paint = paint.clone() }
+    if ln.attr("cap") is .Some(cap) { l.cap = if cap == "rnd" { .Round } else if cap == "sq" { .Square } else { .Butt } }
+    let next = ln.first()
+    while next is .Some(e) {
+        l.apply_part(e)
+        next = e.next()
+    }
+}
+
+fn Line.apply_part(mut l: Line, e: Element) {
+    let kind = e.local()
+    if kind == "round" { l.join = .Round }
+    else if kind == "bevel" { l.join = .Bevel }
+    else if kind == "miter" { l.join = .Miter }
+    else if kind == "prstDash" { l.dash = preset_dash(e.attr("val") ?? "solid") }
+    else if kind == "custDash" {
+        l.dash = []
+        for dash in e.all("ds") {
+            if l.dash.len() >= 2 * MAX_DASHES { break }
+            l.dash.push(share_in(dash, "d", 1.0))
+            l.dash.push(share_in(dash, "sp", 1.0))
+        }
+    }
+    else if kind == "headEnd" { l.head = read_head(e) }
+    else if kind == "tailEnd" { l.tail = read_head(e) }
+}
+
+fn preset_dash(name: str) -> Vec<f64> {
+    match name {
+        "dot" => [1.0, 3.0]
+        "sysDot" => [1.0, 1.0]
+        "dash" => [4.0, 3.0]
+        "sysDash" => [3.0, 1.0]
+        "lgDash" => [8.0, 3.0]
+        "dashDot" => [4.0, 3.0, 1.0, 3.0]
+        "sysDashDot" => [3.0, 1.0, 1.0, 1.0]
+        "lgDashDot" => [8.0, 3.0, 1.0, 3.0]
+        "lgDashDotDot" => [8.0, 3.0, 1.0, 3.0, 1.0, 3.0]
+        "sysDashDotDot" => [3.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        _ => []
+    }
+}
+
+fn read_head(e: Element) -> Option<Head> {
+    let kind = e.attr("type") ?? "none"
+    if kind == "none" { return .None }
+    .Some(Head { kind, width: head_size(e.attr("w") ?? ""), length: head_size(e.attr("len") ?? "") })
+}
+
+fn head_size(name: str) -> f64 { if name == "sm" { 2.0 } else if name == "lg" { 5.0 } else { 3.0 } }
+
+/// How to draw the line in a color, which is [[Paint.color]] of its paint for one. The dashes are in points.
+pub fn Line.stroke(l: Line, color: drawing.Color) -> drawing.Stroke {
+    // PowerPoint draws a line without width as thin as the screen allows.
+    let width = std.f64.max(l.width, 0.25)
+    // Round ends grow each dash by the width of the line.
+    let is_grown = l.cap == .Round
+    let dash: Vec<f64> = []
+    for i in 0..l.dash.len() {
+        let d = l.dash[i]
+        if is_grown { d = if i % 2 == 0 { std.f64.max(d - 1.0, 0.01) } else { d + 1.0 } }
+        dash.push(std.f64.max(d * width, 0.01))
+    }
+    drawing.Stroke { color, width, dash, cap: l.cap, join: l.join }
+}
+
+/// A shadow or a glow behind a shape.
+@derive(Eq, Show)
+pub struct Shadow {
+    pub color: drawing.Color,
+    /// How far it is moved, in points.
+    pub offset: drawing.Point,
+    pub blur: f64,
+    /// How much larger it is than what it is behind of.
+    pub scale: drawing.Point,
+    /// The side it grows from: `tl`, `b`, `ctr` and the like.
+    pub align: str,
+}
+
+const MAX_BLUR: f64 = 200.0
+const MAX_SHADOWS: u64 = 32
+
+/// The shadows and glows in an `effectLst`, in the order they are drawn, all of them below the shape.
+pub fn read_effects(scheme: Scheme, mut found: Findings, effects: Element, placeholder: Option<drawing.Color>) -> Vec<Shadow> {
+    let out: Vec<Shadow> = []
+    let next = effects.first()
+    while next is .Some(e) {
+        if out.len() >= MAX_SHADOWS { break }
+        let kind = e.local()
+        if kind == "outerShdw" {
+            let angle = (e.number("dir") ?? 0.0) / 60000.0 * std.f64.PI / 180.0
+            let distance = length_in(e, "dist")
+            out.push(Shadow {
+                color: scheme.child_color(e, placeholder) ?? drawing.BLACK.with_alpha(0.4),
+                offset: drawing.Point.at(distance * std.f64.cos(angle), distance * std.f64.sin(angle)),
+                blur: std.f64.clamp(length_in(e, "blurRad"), 0.0, MAX_BLUR),
+                scale: drawing.Point.at(share_in(e, "sx", 1.0), share_in(e, "sy", 1.0)),
+                align: e.attr("algn") ?? "b",
+            })
+        } else if kind == "glow" {
+            out.push(Shadow {
+                color: scheme.child_color(e, placeholder) ?? drawing.BLACK, offset: drawing.Point {}, blur: std.f64.clamp(length_in(e, "rad"), 0.0, MAX_BLUR),
+                scale: drawing.Point.at(1.0, 1.0), align: "ctr",
+            })
+        } else if kind == "innerShdw" { found.note("Inner shadows are not drawn.") }
+        else if kind == "reflection" { found.note("Reflections are not drawn.") }
+        else if kind == "softEdge" { found.note("Soft edges are drawn sharp.") }
+        next = e.next()
+    }
+    out
+}
+
+/// How a shadow that is larger or smaller than its shape is stretched. It grows from the side of `area` that it is aligned
+/// to. None when it has the size of the shape.
+pub fn Shadow.stretch(s: Shadow, area: drawing.Rect) -> Option<drawing.Transform> {
+    if s.scale.x == 1.0 && s.scale.y == 1.0 { return .None }
+    let x = area.x + area.w * if s.align == "ctr" { 0.5 } else if s.align.contains("l") { 0.0 } else if s.align.contains("r") { 1.0 } else { 0.5 }
+    let y = area.y + area.h * if s.align == "ctr" { 0.5 } else if s.align.contains("t") { 0.0 } else if s.align.contains("b") { 1.0 } else { 0.5 }
+    .Some(drawing.Transform { sx: s.scale.x, sy: s.scale.y, tx: x - x * s.scale.x, ty: y - y * s.scale.y })
+}

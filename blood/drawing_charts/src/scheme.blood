@@ -1,0 +1,125 @@
+namespace drawing_charts
+
+/// The fonts of a theme for headings or for text. An empty name means that the theme has none.
+@derive(Eq, Show)
+pub struct Fonts { pub latin: str = "", pub east_asian: str = "", pub complex: str = "" }
+
+/// The colors and fonts that names in a chart or shape stand for: a theme, as the sheet, slide or page around it sees it.
+@derive(Eq, Show)
+pub struct Scheme {
+    /// In the order of [[COLOR_SLOTS]].
+    pub colors: Vec<drawing.Color>,
+    /// What `bg1`, `tx1`, `bg2` and `tx2` stand for, by their places in `colors`.
+    pub background: u64 = 1,
+    pub text: u64 = 0,
+    pub second_background: u64 = 3,
+    pub second_text: u64 = 2,
+    pub major: Fonts,
+    pub minor: Fonts,
+}
+
+/// The colors and fonts of Office before 2023, for a file without a theme.
+pub fn Scheme.plain() -> Scheme {
+    let colors: Vec<drawing.Color> = []
+    for color in DEFAULT_COLORS { colors.push(color) }
+    Scheme { colors, major: Fonts { latin: "Calibri Light" }, minor: Fonts { latin: "Calibri" } }
+}
+
+/// The twelve colors of a theme in the order of [[COLOR_SLOTS]]. Those that are missing stay the usual ones.
+pub fn Scheme.of_colors(colors: [drawing.Color]) -> Scheme {
+    let scheme = Scheme.plain()
+    for i in 0..std.num.min(colors.len, COLOR_SLOTS.len()) { scheme.colors[i] = colors[i] }
+    scheme
+}
+
+/// Reads a theme part.
+pub fn Scheme.read(root: Element) -> Scheme {
+    let scheme = Scheme.plain()
+    scheme.take_theme(root)
+    scheme
+}
+
+/// Takes the colors and fonts of a theme part, or of a `themeOverride` that has only some of them.
+pub fn Scheme.take_theme(mut s: Scheme, root: Element) {
+    let base = root.child("themeElements") ?? root
+    if base.child("clrScheme") is .Some(all) {
+        for i in 0..COLOR_SLOTS.len() {
+            let .Some(slot) = all.child(COLOR_SLOTS[i]) else { continue }
+            let .Some(value) = slot.first() else { continue }
+            if fixed_color(value) is .Some(color) { s.colors[i] = color }
+        }
+    }
+    if base.path(["fontScheme", "majorFont"]) is .Some(set) { read_fonts(set, mut s.major) }
+    if base.path(["fontScheme", "minorFont"]) is .Some(set) { read_fonts(set, mut s.minor) }
+}
+
+fn typeface(e: Option<Element>) -> str {
+    let .Some(font) = e else { return "" }
+    font.attr("typeface") ?? ""
+}
+
+fn read_fonts(set: Element, mut fonts: Fonts) {
+    let latin = typeface(set.child("latin"))
+    if latin != "" { fonts.latin = latin }
+    fonts.east_asian = typeface(set.child("ea"))
+    fonts.complex = typeface(set.child("cs"))
+}
+
+fn slot_named(name: str) -> Option<u64> {
+    for i in 0..COLOR_SLOTS.len() { if COLOR_SLOTS[i] == name { return .Some(i) } }
+    .None
+}
+
+/// Takes what a map of colors says, such as a `clrMap` or `clrMapOvr`: which color of the theme `bg1` and the like are.
+pub fn Scheme.map_colors(mut s: Scheme, map: Element) {
+    if slot_named(map.attr("bg1") ?? "") is .Some(slot) { s.background = slot }
+    if slot_named(map.attr("tx1") ?? "") is .Some(slot) { s.text = slot }
+    if slot_named(map.attr("bg2") ?? "") is .Some(slot) { s.second_background = slot }
+    if slot_named(map.attr("tx2") ?? "") is .Some(slot) { s.second_text = slot }
+}
+
+/// The font that a name stands for. `+mn-lt` and its like name one of the theme's, and other names come back as they are.
+pub fn Scheme.font(s: Scheme, name: str) -> view str from { s, name } {
+    if !name.starts_with("+") { return name[..] }
+    let is_major = name.starts_with("+mj")
+    if name.ends_with("-ea") { return if is_major { s.major.east_asian[..] } else { s.minor.east_asian[..] } }
+    if name.ends_with("-cs") { return if is_major { s.major.complex[..] } else { s.minor.complex[..] } }
+    if is_major { s.major.latin[..] } else { s.minor.latin[..] }
+}
+
+/// A color by its name in a scheme, such as `accent1` or `tx1`.
+pub fn Scheme.named(s: Scheme, name: str) -> Option<drawing.Color> {
+    let slot: u64 = match name {
+        "bg1" => s.background
+        "tx1" => s.text
+        "bg2" => s.second_background
+        "tx2" => s.second_text
+        _ => slot_named(name)?
+    }
+    s.colors.get_cloned(slot)
+}
+
+pub fn Scheme.text_color(s: Scheme) -> drawing.Color { s.colors.get_cloned(s.text) ?? drawing.BLACK }
+
+pub fn Scheme.background_color(s: Scheme) -> drawing.Color { s.colors.get_cloned(s.background) ?? drawing.WHITE }
+
+/// The accent color for the series or point with this number. After six they start again.
+pub fn Scheme.accent(s: Scheme, index: u64) -> drawing.Color { s.colors.get_cloned(4 + index % 6) ?? drawing.BLACK }
+
+/// The color in an element such as `solidFill`. `placeholder` stands in for `phClr`, the color that a shape gives to a style.
+pub fn Scheme.child_color(s: Scheme, parent: Element, placeholder: Option<drawing.Color>) -> Option<drawing.Color> {
+    let next = parent.first()
+    while next is .Some(e) {
+        if s.color(e, placeholder) is .Some(color) { return .Some(color) }
+        next = e.next()
+    }
+    .None
+}
+
+/// The color that an element such as `srgbClr` or `schemeClr` says, with all its changes.
+pub fn Scheme.color(s: Scheme, e: Element, placeholder: Option<drawing.Color>) -> Option<drawing.Color> {
+    if !e.is("schemeClr") { return .Some(adjust(fixed_color(e)?, e)) }
+    let name = e.attr("val")?
+    let base = if name == "phClr" { placeholder ?? drawing.BLACK } else { s.named(name)? }
+    .Some(adjust(base, e))
+}

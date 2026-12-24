@@ -1,0 +1,121 @@
+/// Compares charts and number formats with what Rust made of them, see `crates/cowork-office/src/blood_interop/slide_files.rs`.
+namespace drawing_charts
+
+const AREA: str = "interop/slide_files/"
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { v.get(name) catch { NotFound { .. } => .Null } }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) catch { NotFound { .. } => std.json.Value.Null } }
+
+fn text_in(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+fn numeric_in(v: std.json.Value) -> f64 { v.as_f64() ?? -1.0 }
+
+test "number formats are the same as in Rust" {
+    provide { std.sys.Host } {
+        let wanted = office_fixtures.json("${AREA}number_formats.json")?
+        let (values, formats) = (field(wanted, "values"), field(wanted, "formats"))
+        let wrong: Vec<str> = []
+        let halves: Vec<str> = []
+        for i in 0..formats.len() {
+            let code = text_in(field(item(formats, i), "code"))
+            for k in 0..values.len() {
+                let value = numeric_in(item(values, k))
+                let (made, own) = (format_number(value, code), text_in(item(field(item(formats, i), "made"), k)))
+                if made == own { continue }
+                // Rust rounds halves to even numbers, and writes 10.00E+01 for 99.995.
+                if value == 0.5 || value == 2.5 || value == 99.995 { halves.push("$own -> $made") } else { wrong.push("$value as $code: $made, not $own") }
+            }
+        }
+        assert std.text.join(halves, ", ") == "0 -> 1, 2 -> 3, 0 -> 1, 2 -> 3, 10.00E+01 -> 1.00E+02, $$0 -> $$1, $$2 -> $$3, 0 -> 1, 2 -> 3, 0 -> 1, 2 -> 3, 00000 -> 00001, 00002 -> 00003, 0 -> 1, 2 -> 3, a0 -> a1, a2 -> a3"
+        assert wrong == [] && formats.len() == 26 && values.len() == 15
+    }
+}
+
+
+/// The chart in a part of the deck that Rust made, with the colors of its theme.
+fn sample_chart(parts: std.json.Value, name: str) -> Chart fails { office_files.Error } {
+    let theme = office_files.Xml.parse(text_in(field(parts, "ppt/theme/theme1.xml")), .Slide)?
+    let tree = office_files.Xml.parse(text_in(field(parts, name)), .Slide)?
+    Chart.read(root_of(tree), Scheme.read(root_of(theme)))
+}
+
+/// All texts that a chart shows, in the order of the alphabet.
+fn shown_texts(mut pen: Pen, chart: Chart, w: f64, h: f64) -> Vec<str> needs { drawing_fonts.FontFiles } {
+    let ops: Vec<drawing.Op> = []
+    pen.begin(std.u64.MAX)
+    pen.draw(chart, drawing.Rect.new(0.0, 0.0, w, h), mut ops)
+    let out: Vec<str> = []
+    push_texts(ops, mut out)
+    out.sort()
+    out
+}
+
+fn push_texts(ops: [drawing.Op], mut out: Vec<str>) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => out.push(run.text.clone())
+            .Group(g) => push_texts(g.ops, mut out)
+            _ => {}
+        }
+    }
+}
+
+/// What charts say that aren't drawn as in Rust.
+fn better_texts(name: str) -> Option<Vec<str>> {
+    let text = match name {
+        // More of the points are read, and labels have more room between them.
+        "hostile" => "1|9479|18957|28435|37913|47391|56869|66347|75825|85303|94781"
+        // Axes end where they end in Excel.
+        "line" => "99|100|101|102|103|104|105|101|101|102|102|102|102|102|103|103|104|104|Course|Down|Own|Points|Q1|Q2|Q3|Q4|Up"
+        "near_each_other" => "999.5|1000|1000.5|1001|1001.5|1002|1002.5|Q1|Q2|Q3|Q4"
+        // When each point has a color of its own, the legend has the points.
+        "one_series_varied" => "0.0|1.0|2.0|3.0|4.0|5.0|6.0|7.0|8.0|9.0|a|a|b|b|c|c|d|d|e|e|f|f|g|g|h|h"
+        _ => return .None
+    }
+    .Some(text.split("|"))
+}
+
+test "charts say the same as in Rust" {
+    provide { std.sys.Host } {
+        let (wanted, parts) = (office_fixtures.json("${AREA}charts.json")?, office_fixtures.json("${AREA}sample.json")?)
+        let wrong: Vec<str> = []
+        let .Object { keys: names, .. } = wanted else { return }
+        let pen = Pen.empty()
+        provide { drawing_fonts.FontFiles.Nothing } {
+            for i in 0..names.len() {
+                let own = field(wanted, names[i])
+                let chart = sample_chart(parts, "ppt/charts/chart${i + 1}.xml")?
+                let title = text_in(field(own, "title"))
+                let shown = if chart.title is .Some(t) { t.text.text() } else { "" }
+                if shown != title { wrong.push("${names[i]} is called $shown, not $title") }
+                let groups = field(own, "groups")
+                if chart.groups.len() != groups.len() { wrong.push("${names[i]} has ${chart.groups.len()} groups") }
+                for g in 0..chart.groups.len() {
+                    let (made, theirs) = (chart.groups[g].clone(), item(groups, g))
+                    if made.kind.name() != text_in(item(theirs, 0)) { wrong.push("${names[i]} is a ${made.kind.name()}") }
+                    let all = item(theirs, 2)
+                    for s in 0..made.series.len() {
+                        let one = item(all, s)
+                        if made.series[s].name != text_in(item(one, 1)) { wrong.push("${names[i]} has a series ${made.series[s].name}") }
+                        let first = item(item(one, 2), 1)
+                        for k in 0..first.len() {
+                            let value = made.series[s].values.at(k)
+                            let same = if value is .Some(v) { std.f64.abs(v - numeric_in(item(first, k))) <= 1e-9 * std.f64.abs(v) } else { item(first, k).is_null() }
+                            if !same { wrong.push("${names[i]}: value $k of ${made.series[s].name}") }
+                        }
+                    }
+                }
+                let texts: Vec<str> = []
+                let list = field(own, "texts")
+                for k in 0..list.len() { texts.push(text_in(item(list, k))) }
+                if better_texts(names[i]) is .Some(better) { texts = better }
+                texts.sort()
+                let made = shown_texts(mut pen, chart, 404.0, 303.0)
+                if made != texts { wrong.push("${names[i]} says ${std.text.join(made, "|")}, not ${std.text.join(texts, "|")}") }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+        assert names.len() == 20
+    }
+}

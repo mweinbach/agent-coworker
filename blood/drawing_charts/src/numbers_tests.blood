@@ -1,4 +1,4 @@
-namespace slide_files
+namespace drawing_charts
 
 test "formats follow their codes" {
     let cases: [(f64, str, str); 24] = [

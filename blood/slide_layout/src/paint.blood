@@ -1,11 +1,6 @@
-// Fills: colors, gradients, patterns and pictures in a path.
+// Fills and lines. [[drawing_charts]] draws them, here they get their pictures.
 
 namespace slide_layout
-
-/// More copies of a picture than this are drawn as one.
-const MAX_TILES: f64 = 4000.0
-/// Round gradients are drawn in a square of this size, which is stretched, so that curves keep their precision.
-const GRADIENT_UNIT: f64 = 100.0
 
 /// A paint that can be drawn: a picture that can't be decoded becomes nothing.
 fn Drawer.settled(mut d: Drawer, r: slide_files.Reading, move paint: slide_files.Paint) -> slide_files.Paint needs { drawing_fonts.FontFiles } {
@@ -28,149 +23,60 @@ fn Drawer.settled_line(mut d: Drawer, r: slide_files.Reading, move line: slide_f
     line
 }
 
+/// A paint with the picture that it shows.
+struct ReadyPaint { paint: drawing_charts.Paint, pictures: Vec<drawing_charts.PictureFill> = [] }
+
+fn ready_paint(paint: slide_files.Paint) -> ReadyPaint {
+    ReadyPaint { paint: match paint {
+        .None => .None
+        .Solid(color) => .Solid(color)
+        .Gradient(g) => .Gradient(drawing_charts.Gradient { stops: g.stops.clone(), focus: match g.focus {
+            .Linear(f) => .Linear(drawing_charts.LinearFocus { angle: f.angle, is_scaled: f.is_scaled })
+            .Circle(to) => .Circle(to)
+            .Box(to) => .Box(to)
+        } })
+        .Pattern(p) => .Pattern(drawing_charts.Pattern { name: p.name.clone(), front: p.front, back: p.back })
+        .Picture(_) => .Picture(0)
+    } }
+}
+
 /// Fills a path. `area` is the box of the shape, which gradients and pictures stretch to.
 fn Drawer.fill(mut d: Drawer, r: slide_files.Reading, paint: slide_files.Paint, path: drawing.Path, area: drawing.Rect, shade: slide_files.Shade, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
-    if shade == .None || path.is_empty() { return }
-    match paint {
-        .None => {}
-        .Solid(_) | .Gradient(_) if shade != .Normal => d.fill(r, paint.shaded(shade), path, area, .Normal, mut out)
-        .Solid(color) => out.push(filled(path, .Solid(color)))
-        .Gradient(g) => match g.focus {
-            .Linear(f) => {
-                let (from, to) = gradient_line(area, f)
-                out.push(filled(path, .Linear { from, to, stops: g.stops.clone() }))
-            }
-            .Circle(to) => out.push(clipped(path, 1.0, [round_gradient(area, bounded(to), g.stops)]))
-            .Box(to) => out.push(clipped(path, 1.0, square_gradient(area, bounded(to), g.stops)))
-        }
-        .Pattern(p) => {
-            // Unknown names look like an even mix.
-            let .Some(made) = drawing_raster.pattern_fill(p.name, p.front, p.back, mut d.pictures) else { return d.fill(r, .Pattern(slide_files.Pattern { name: "pct50", front: p.front, back: p.back }), path, area, .Normal, mut out) }
-            out.push(filled(path, made))
-        }
-        .Picture(own) => {
-            let .Some(look) = d.look_of(r, own) else { return }
-            out.push(clipped(path, own.opacity, d.picture_steps(look, own, area)))
-        }
+    let ready = ready_paint(paint)
+    if paint is .Picture(own) {
+        let tile: Option<drawing_charts.Tile> = if own.tile is .Some(t) { .Some(drawing_charts.Tile { offset: t.offset, scale: t.scale, align: t.align.clone() }) } else { .None }
+        ready.pictures.push(drawing_charts.PictureFill { source: own.source, target: own.target, tile, opacity: own.opacity, shown: d.look_of(r, own) })
     }
-}
-
-fn filled(path: drawing.Path, move fill: drawing.Fill) -> drawing.Op { .Path(drawing.PathOp { path: path.clone(), fill: .Some(fill) }) }
-
-fn clipped(path: drawing.Path, opacity: f64, move ops: Vec<drawing.Op>) -> drawing.Op { .Group(drawing.GroupOp { clip: .Some(path.clone()), opacity, ops }) }
-
-fn Drawer.picture_steps(mut d: Drawer, look: PictureLook, fill: slide_files.PictureFill, area: drawing.Rect) -> Vec<drawing.Op> {
-    let source = bounded(fill.source)
-    if fill.tile is .Some(tile) { return d.tiles(look, source, tile, area) }
-    let t = bounded(fill.target)
-    let out: Vec<drawing.Op> = []
-    push_picture(mut out, look.id, source, drawing.Rect.new(area.x + t.x * area.w, area.y + t.y * area.h, t.w * area.w, t.h * area.h))
-    out
-}
-
-/// How large a share of a shape can be. Files may say 1e300 percent, which can't be counted with.
-const MAX_SHARE: f64 = 100_000.0
-
-fn bounded_share(x: f64) -> f64 { if x.is_nan() { 0.0 } else { std.f64.clamp(x, -MAX_SHARE, MAX_SHARE) } }
-
-/// A part of an area, as shares of it.
-fn bounded(r: drawing.Rect) -> drawing.Rect { drawing.Rect.new(bounded_share(r.x), bounded_share(r.y), bounded_share(r.w), bounded_share(r.h)) }
-
-/// Draws the part `source` of a picture, as fractions which may reach outside of it, into `rect`.
-fn push_picture(mut out: Vec<drawing.Op>, picture: drawing.PictureId, source: drawing.Rect, rect: drawing.Rect) {
-    if !(source.w > 0.0 && source.h > 0.0 && rect.w > 0.0 && rect.h > 0.0) { return }
-    let (left, top) = (std.f64.max(source.x, 0.0), std.f64.max(source.y, 0.0))
-    let (right, bottom) = (std.f64.min(source.x + source.w, 1.0), std.f64.min(source.y + source.h, 1.0))
-    if !(right > left && bottom > top) { return }
-    let (sx, sy) = (rect.w / source.w, rect.h / source.h)
-    out.push(.Picture(drawing.PictureOp {
-        picture,
-        rect: drawing.Rect.new(rect.x + (left - source.x) * sx, rect.y + (top - source.y) * sy, (right - left) * sx, (bottom - top) * sy),
-        crop: .Some(drawing.Rect.new(left, top, right - left, bottom - top)),
-    }))
-}
-
-fn Drawer.tiles(mut d: Drawer, look: PictureLook, source: drawing.Rect, tile: slide_files.Tile, area: drawing.Rect) -> Vec<drawing.Op> {
-    let out: Vec<drawing.Op> = []
-    // Pictures are placed at 96 pixels per inch.
-    let w = look.width.to_f64() * source.w * 0.75 * bounded_share(tile.scale.x)
-    let h = look.height.to_f64() * source.h * 0.75 * bounded_share(tile.scale.y)
-    let count = (area.w / w + 2.0) * (area.h / h + 2.0)
-    if !(w >= 0.5 && h >= 0.5 && count <= MAX_TILES && d.spend(count.to_u64() + 1)) {
-        push_picture(mut out, look.id, source, area)
-        return out
+    let own_shade: drawing_charts.Shade = match shade {
+        .Normal => .Normal
+        .None => .None
+        .Lighten => .Lighten
+        .LightenLess => .LightenLess
+        .Darken => .Darken
+        .DarkenLess => .DarkenLess
     }
-    let align: view str = tile.align
-    let x0 = if align == "t" || align == "ctr" || align == "b" { (area.w - w) / 2.0 } else if align == "tr" || align == "r" || align == "br" { area.w - w } else { 0.0 }
-    let y0 = if align == "l" || align == "ctr" || align == "r" { (area.h - h) / 2.0 } else if align == "bl" || align == "b" || align == "br" { area.h - h } else { 0.0 }
-    let y = std.f64.rem_euclid(y0 + tile.offset.y, h) - h
-    while y < area.h {
-        let x = std.f64.rem_euclid(x0 + tile.offset.x, w) - w
-        while x < area.w {
-            push_picture(mut out, look.id, source, drawing.Rect.new(area.x + x, area.y + y, w, h))
-            x += w
-        }
-        y += h
-    }
-    out
+    drawing_charts.fill_path(ready.paint, ready.pictures, path, area, own_shade, mut d.pictures, mut d.spare, mut out)
 }
 
-/// The ends of a gradient that covers the corners of an area.
-fn gradient_line(area: drawing.Rect, focus: slide_files.LinearFocus) -> (drawing.Point, drawing.Point) {
-    let angle = focus.angle * std.f64.PI / 180.0
-    let (dx, dy) = (std.f64.cos(angle), std.f64.sin(angle))
-    if focus.is_scaled {
-        // The bands are parallel to the other diagonal of the shape.
-        let (x, y) = (dx * area.h, dy * area.w)
-        let length = std.f64.max(length_of(x, y), 1e-6)
-        dx = x / length
-        dy = y / length
-    }
-    let half = (area.w * dx.abs() + area.h * dy.abs()) / 2.0
-    let (cx, cy) = (area.x + area.w / 2.0, area.y + area.h / 2.0)
-    (drawing.Point.at(cx - dx * half, cy - dy * half), drawing.Point.at(cx + dx * half, cy + dy * half))
+fn ready_head(head: Option<slide_files.Head>) -> Option<drawing_charts.Head> {
+    let .Some(own) = head else { return .None }
+    .Some(drawing_charts.Head { kind: own.kind.clone(), width: own.width, length: own.length })
 }
 
-fn length_of(x: f64, y: f64) -> f64 { std.f64.sqrt(x * x + y * y) }
-
-/// A radial gradient, stretched to the proportions of the shape.
-fn round_gradient(area: drawing.Rect, to: drawing.Rect, stops: Vec<drawing.GradientStop>) -> drawing.Op {
-    let (x, y) = (to.x + to.w / 2.0, to.y + to.h / 2.0)
-    let radius = length_of(std.f64.max(x.abs(), (1.0 - x).abs()), std.f64.max(y.abs(), (1.0 - y).abs()))
-    let ops: Vec<drawing.Op> = []
-    if drawing.Rect.new(0.0, 0.0, GRADIENT_UNIT, GRADIENT_UNIT).to_path() is .Some(path) {
-        ops.push(filled(path, .Radial { center: drawing.Point.at(x * GRADIENT_UNIT, y * GRADIENT_UNIT), radius: radius * GRADIENT_UNIT, stops: stops.clone() }))
+/// Draws along a path. The paint is settled.
+fn draw_line(line: slide_files.Line, path: drawing.Path, mut out: Vec<drawing.Op>) {
+    let own = drawing_charts.Line {
+        paint: ready_paint(line.paint).paint, width: line.width, dash: line.dash.clone(), cap: line.cap, join: line.join, head: ready_head(line.head), tail: ready_head(line.tail),
     }
-    .Group(drawing.GroupOp { transform: drawing.Transform { sx: area.w / GRADIENT_UNIT, sy: area.h / GRADIENT_UNIT, tx: area.x, ty: area.y }, ops })
+    drawing_charts.draw_line(own, [], path, mut out)
 }
 
-/// A gradient from an inner rectangle to the edges, drawn as four straight ones.
-fn square_gradient(area: drawing.Rect, to: drawing.Rect, stops: Vec<drawing.GradientStop>) -> Vec<drawing.Op> {
-    let (left, top, right, bottom) = (area.x + to.x * area.w, area.y + to.y * area.h, area.x + (to.x + to.w) * area.w, area.y + (to.y + to.h) * area.h)
-    let (far_left, far_top, far_right, far_bottom) = (area.x, area.y, area.x + area.w, area.y + area.h)
-    let out: Vec<drawing.Op> = []
-    if stops.get_cloned(0) is .Some(first) { if drawing.Op.fill_rect(area, first.color) is .Some(op) { out.push(op) } }
-    let sides: [([(f64, f64); 4], drawing.Point, drawing.Point); 4] = [
-        ([(far_left, far_top), (far_right, far_top), (right, top), (left, top)], drawing.Point.at(0.0, top), drawing.Point.at(0.0, far_top)),
-        ([(far_left, far_bottom), (far_right, far_bottom), (right, bottom), (left, bottom)], drawing.Point.at(0.0, bottom), drawing.Point.at(0.0, far_bottom)),
-        ([(far_left, far_top), (far_left, far_bottom), (left, bottom), (left, top)], drawing.Point.at(left, 0.0), drawing.Point.at(far_left, 0.0)),
-        ([(far_right, far_top), (far_right, far_bottom), (right, bottom), (right, top)], drawing.Point.at(right, 0.0), drawing.Point.at(far_right, 0.0)),
-    ]
-    for (corners, from, end) in sides {
-        let path = drawing.Path {}
-        push_polygon(mut path, corners, .Closed)
-        out.push(.Path(drawing.PathOp { path, fill: .Some(.Linear { from, to: end, stops: stops.clone() }) }))
-    }
-    out
+/// Shadows and glows below finished steps. `area` is where these draw.
+fn Drawer.push_effects(mut d: Drawer, r: slide_files.Reading, effects: slide_files.Element, ops: Vec<drawing.Op>, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+    let all: Vec<drawing_charts.Shadow> = []
+    for s in slide_files.read_effects(r, mut d.notes, effects) { all.push(drawing_charts.Shadow { color: s.color, offset: s.offset, blur: s.blur, scale: s.scale, align: s.align.clone() }) }
+    if !drawing_charts.push_effects(all, ops, area, mut d.spare, mut out) { d.notes.add("This slide has too many shadows to draw them all.") }
 }
 
-@derive(Copy, Eq)
-enum Ending { Open, Closed }
-
-fn push_polygon(mut path: drawing.Path, corners: [(f64, f64)], ending: Ending) {
-    for i in 0..corners.len() {
-        let (x, y) = corners[i]
-        if i == 0 { path.move_to(x, y) } else { path.line_to(x, y) }
-    }
-    if ending == .Closed { path.close() }
-}
+/// Lays out a paragraph, or finds the layout of an equal one. Gives its place in the memory.
+fn Drawer.set_runs(mut d: Drawer, runs: [drawing_text.TextRun], options: drawing_text.ParagraphOptions) -> u64 needs { drawing_fonts.FontFiles } { d.texts.set(mut d.fonts, runs, options) }

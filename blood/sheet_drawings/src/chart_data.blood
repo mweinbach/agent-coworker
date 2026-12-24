@@ -333,6 +333,8 @@ fn ChangeChart.apply(c: ChangeChart, mut x: office_files.Xml, book: sheet_model.
         } else {
             let old = all_series(x, area).map { place => place.series }
             change_kind(mut x, area, chart, points)?
+            // The room and the walls belong to charts with depth, and all types here are flat.
+            x.remove_all(body, ["view3D", "floor", "sideWall", "backWall"])
             if !is_given { keep_lists(mut x, area, old)? }
             // Without a legend, nothing says what the slices are.
             if kind.is_round() && x.child(body, "legend").is_none() { let _ = insert_new(mut x, body, legend("b"), CHART_ORDER)? }

@@ -22,6 +22,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `vba` | `sheets/vba/`: the language itself (lexer, parser, values, statements, functions, limits), without anything of Excel or forms | Done |
 | `drawing_text` | `render/text.rs`, and glyphs in `drawing_raster` and `drawing_pdf` | Done |
 | `drawing_math` | Nothing: equations are new, see the docs of the package | Done |
+| `drawing_charts` | One drawer for charts, from the XML of a chart part: what `chart.rs` in `slides/` and in `sheets/layout/` do, and the fills, lines and shadows of DrawingML | Done |
 | `drawing_pictures` | `render/metafile.rs`, `pict.rs`, `svg.rs`, and what `resvg` does | Done |
 | `vba_projects` | `vba/` (the folder beside `sheets/`), and `code`, `project`, `designer` in `sheets/vba/` | Done |
 | `sheet_parts` | `sheets/`: `styles`, `charts`, `shapes`, `notes`, `protection`, `filter`, what `drawings` reads, `csv`, `text`, `describe`, `find`, and small helpers for all others (`format_number`, `split_range`, `escape_text`, `theme_xml`) | Done |

@@ -1,0 +1,101 @@
+/// The values that charts keep of cells that names, several lines and newer parts point to.
+namespace sheet_drawings
+
+const NEWER: str = "xl/charts/chartEx1.xml"
+
+fn holds(what: str, text: str, part: str) needs { std.test.Asserts } {
+    if !text.contains(part) { std.test.fail_msg("$what: $part is not in $text") }
+}
+
+fn cell_change(row: u32, col: u32) -> SheetArea { SheetArea { sheet: 0, area: sheet_model.Area.cell(row, col) } }
+
+fn TestBook.set_number(mut b: TestBook, row: u32, col: u32, value: f64) -> str fails { Error } {
+    b.book.sheets[0].rows.set_value(row, col, .Number(value))
+    std.text.join(b.values.refresh(mut b.file.package, b.book, [cell_change(row, col)])?, ",")
+}
+
+/// The numbers that the first series keeps.
+fn TestBook.kept(mut b: TestBook, name: str) -> str fails { office_files.Error, NotFound } {
+    let text = b.text(CHART)?
+    let from = text.find(name)?
+    let out: Vec<str> = []
+    let part = "${text[from..text.find_from("</c:numRef>", from)?]}"
+    let pieces = part.split("<c:v>")
+    for i in 1..pieces.len() { out.push("${pieces[i][0..pieces[i].find("<")?]}") }
+    std.text.join(out, ",")
+}
+
+test "a series that a name stands for follows its cells, and the name" {
+    let b = with_chart()?
+    b.book.names.push(sheet_model.DefinedName { name: "Amounts", formula: "Budget!$$B$$2:$$B$$3" })
+    b.swap(CHART, "<c:f>Budget!$$B$$2:$$B$$4</c:f>", "<c:f>[0]!Amounts</c:f>")?
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    assert b.kept("[0]!Amounts")? == "2,4"
+    assert b.set_number(2, 1, 9.0)? == CHART
+    assert b.kept("[0]!Amounts")? == "2,9"
+    // The name gets other cells, and none of the cells changes.
+    b.book.names[b.book.names.len() - 1].formula = "=Budget!$$C$$2:$$C$$4"
+    assert b.values.refresh(mut b.file.package, b.book, [])?.len() == 1
+    assert b.kept("[0]!Amounts")? == "100.5,50,20"
+    assert b.values.refresh(mut b.file.package, b.book, [cell_change(30, 1)])?.is_empty()
+}
+
+test "a series of a name that calculates its cells grows with them" {
+    let b = with_chart()?
+    b.book.names.push(sheet_model.DefinedName { name: "Growing", sheet: .Some(0), formula: "OFFSET(Budget!$$B$$2,0,0,COUNT(Budget!$$B:$$B),1)" })
+    b.swap(CHART, "<c:f>Budget!$$B$$2:$$B$$4</c:f>", "<c:f>Budget!Growing</c:f>")?
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    assert b.kept("Budget!Growing")? == "2,4,1"
+    assert b.set_number(4, 1, 8.0)? == CHART
+    assert b.kept("Budget!Growing")? == "2,4,1,8"
+    // What depends on the time stays as it is.
+    b.book.names[b.book.names.len() - 1].formula = "OFFSET(Budget!$$B$$2,0,0,DAY(TODAY()),1)"
+    let _ = b.values.refresh(mut b.file.package, b.book, [cell_change(4, 1)])?
+    assert b.kept("Budget!Growing")? == "2,4,1,8"
+}
+
+test "names in two lines and labels from cells are brought up to date" {
+    let b = with_chart()?
+    let old = "<c:cat><c:strRef><c:f>Budget!$$A$$2:$$A$$4</c:f>"
+    let text = b.text(CHART)?
+    let from = text.find(old)?
+    let to = text.find_from("</c:cat>", from)?
+    let labels = "<c:extLst><c:ext xmlns:c15=\"http://schemas.microsoft.com/office/drawing/2012/chart\" uri=\"{02D57815-91ED-43cb-92C2-25804820EDAC}\"><c15:datalabelsRange><c15:f>Budget!$$C$$2:$$C$$4</c15:f><c15:dlblRangeCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>old</c:v></c:pt></c15:dlblRangeCache></c15:datalabelsRange></c:ext></c:extLst>"
+    let lines = "<c:cat><c:multiLvlStrRef><c:f>Budget!$$A$$2:$$B$$4</c:f></c:multiLvlStrRef></c:cat>"
+    let rest = "${text[to + 8..text.len()]}"
+    let at = rest.find("</c:ser>")?
+    b.set_part(CHART, "${text[0..from]}$lines${rest[0..at]}$labels${rest[at..rest.len()]}")
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    let made = b.text(CHART)?
+    let first = "<c:lvl><c:pt idx=\"0\"><c:v>2</c:v></c:pt><c:pt idx=\"1\"><c:v>4</c:v></c:pt><c:pt idx=\"2\"><c:v>1</c:v></c:pt></c:lvl>"
+    let second = "<c:lvl><c:pt idx=\"0\"><c:v>Desk</c:v></c:pt><c:pt idx=\"1\"><c:v>Chair</c:v></c:pt><c:pt idx=\"2\"><c:v>Lamp</c:v></c:pt></c:lvl>"
+    holds("the lines", made, "<c:multiLvlStrCache><c:ptCount val=\"3\"/>$first$second</c:multiLvlStrCache>")
+    holds("the labels", made, "<c15:dlblRangeCache><c:ptCount val=\"3\"/><c:pt idx=\"0\"><c:v>100.5</c:v></c:pt>")
+    assert b.set_number(1, 0, 7.0)? == CHART
+    holds("the second line", b.text(CHART)?, "<c:pt idx=\"0\"><c:v>7</c:v></c:pt><c:pt idx=\"1\"><c:v>Chair</c:v></c:pt>")
+}
+
+test "a waterfall keeps the values that its cells have now" {
+    let b = budget()?
+    b.book.names.push(sheet_model.DefinedName { name: "_xlchart.v1.0", hidden: true, formula: "Budget!$$B$$2:$$B$$4" })
+    let data = "<cx:strDim type=\"cat\"><cx:f>Budget!$$A$$2:$$A$$4</cx:f><cx:lvl ptCount=\"1\"><cx:pt idx=\"0\">Old</cx:pt></cx:lvl></cx:strDim><cx:numDim type=\"val\"><cx:f>_xlchart.v1.0</cx:f></cx:numDim>"
+    let title = "<cx:tx><cx:txData><cx:f>Budget!$$B$$1</cx:f><cx:v>Old</cx:v></cx:txData></cx:tx>"
+    b.set_part(NEWER, "<cx:chartSpace xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chartData><cx:data id=\"0\">$data</cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId=\"waterfall\">$title<cx:dataId val=\"0\"/></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>")
+    assert b.values.refresh(mut b.file.package, b.book, [])?.len() == 1
+    let made = b.text(NEWER)?
+    holds("the names", made, "<cx:lvl ptCount=\"3\"><cx:pt idx=\"0\">Desk</cx:pt><cx:pt idx=\"1\">Chair</cx:pt><cx:pt idx=\"2\">Lamp</cx:pt></cx:lvl>")
+    holds("the numbers", made, "<cx:lvl ptCount=\"3\" formatCode=\"General\"><cx:pt idx=\"0\">2</cx:pt><cx:pt idx=\"1\">4</cx:pt><cx:pt idx=\"2\">1</cx:pt></cx:lvl>")
+    holds("the title", made, "<cx:f>Budget!$$B$$1</cx:f><cx:v>Qty</cx:v>")
+    assert b.set_number(2, 1, 5.0)? == NEWER
+    holds("a new number", b.text(NEWER)?, "<cx:pt idx=\"1\">5</cx:pt>")
+}
+
+test "a chart with depth that becomes flat loses its room" {
+    let b = with_chart()?
+    let xml = b.text(CHART)?.replace("<c:plotArea>", "<c:view3D><c:rotX val=\"15\"/></c:view3D><c:floor/><c:sideWall/><c:backWall/><c:plotArea>")
+    b.set_part(CHART, xml.replace("c:barChart>", "c:bar3DChart>").replace("<c:overlap val=\"100\"/>", ""))
+    b.change("'type': 'line'")?
+    let made = b.text(CHART)?
+    for name in ["view3D", "floor", "sideWall", "backWall", "bar3DChart"] { assert !made.contains("<c:$name") }
+    assert made.contains("<c:lineChart>")
+}

@@ -264,21 +264,65 @@ pub struct Listener { routine: u32, object: u32 }
 /// object in the variable whether the event is about it.
 pub fn listeners<A: Application>(mut m: Machine<A>, ask: Request -> Reply, event: str, is_source: u32 -> bool) -> Vec<Listener> fails { Fault } {
     let out: Vec<Listener> = []
+    for found in heard_objects(m, event)? { if is_source(found.object) { out.push(found.listener) } }
+    out
+}
+
+/// The same for an event of one thing of the application. A form is one too.
+pub fn listeners_of<A: Application>(m: Machine<A>, event: str, thing: Thing) -> Vec<Listener> fails { Fault } {
+    let out: Vec<Listener> = []
+    for found in heard_objects(m, event)? { if m.heap.thing_of(.Object(found.object)) == .Some(thing) { out.push(found.listener) } }
+    out
+}
+
+/// A procedure that listens to an event, and the object that its variable has now.
+@derive(Copy)
+priv struct HeardObject { listener: Listener, object: u32 }
+
+priv fn heard_objects<A: Application>(m: Machine<A>, event: str) -> Vec<HeardObject> fails { Fault } {
+    let out: Vec<HeardObject> = []
     for i in 0..m.modules.len() {
         for at in 0..m.modules[i].variables.len() {
-            if !m.modules[i].variables[at].has_events { continue }
-            let procedure = own_sub(m, i, "${m.names.lower(m.modules[i].variables[at].name)}_$event")
+            let procedure = event_procedure(m, i, at, event)
             if procedure == 0 { continue }
             let owners: Vec<u32> = if m.modules[i].is_class() { instances_of(m.heap, i.to_u32()) } else { [m.storages[i]] }
             for owner in owners {
                 let v = load_ref(m, Ref { kind: VARIANT, at: at.to_u32(), object: owner })?
-                if v is .Object(id) {
-                    if is_source(id) { out.push(Listener { routine: routine_of(m, i, procedure - 1), object: if m.modules[i].is_class() { owner } else { NONE } }) }
+                if v is .Object(object) {
+                    let me = if m.modules[i].is_class() { owner } else { NONE }
+                    out.push(HeardObject { listener: Listener { routine: routine_of(m, i, procedure - 1), object: me }, object })
                 }
             }
         }
     }
     out
+}
+
+/// The procedure for an event of a variable of a module, counted from 1. 0 when there is none, or no WithEvents.
+priv fn event_procedure<A: Application>(m: Machine<A>, module: u64, variable: u64, event: str) -> u32 {
+    let v = m.modules[module].variables[variable]
+    if v.has_events { own_sub(m, module, "${m.names.lower(v.name)}_$event") } else { 0 }
+}
+
+/// Whether any variable declared WithEvents has a procedure for an event, whatever object it has.
+pub fn has_event_procedure<A: Application>(m: Machine<A>, event: str) -> bool {
+    for i in 0..m.modules.len() { for at in 0..m.modules[i].variables.len() { if event_procedure(m, i, at, event) != 0 { return true } } }
+    false
+}
+
+/// The procedure of an object of a class or form that listens to an event of its own, such as `userform_queryclose`.
+pub fn own_listener<A: Application>(m: Machine<A>, id: u32, name: str) -> Option<Listener> {
+    let object = m.heap.objects[id.to_u64()].value
+    if object.kind != .Instance { return .None }
+    let module = object.module.to_u64()
+    let place = own_sub(m, module, name)
+    if place == 0 { .None } else { .Some(Listener { routine: routine_of(m, module, place - 1), object: id }) }
+}
+
+/// The module of a form by its name in lower case.
+pub fn form_module<A: Application>(m: Machine<A>, name: str) -> Option<u32> {
+    let .Some(at) = module_named(m, name) else { return .None }
+    if m.modules[at.to_u64()].kind == .Form { .Some(at) } else { .None }
 }
 
 /// The procedure of a document that listens to an event, such as `workbook_beforeclose` in the module `thisworkbook`. Both names are
@@ -338,6 +382,31 @@ priv fn clean_up<A: Application>(mut m: Machine<A>, ask: Request -> Reply) fails
         if result is .Err(fault) { fail fault }
     }
     tell_dropped(mut m)
+}
+
+/// A statement that waits while something else runs, see [[begin_apart]].
+pub struct Apart { marks: Vec<u64> }
+
+/// Comes before what a person does while a statement of a macro waits for them, such as a click in a form. [[end_apart]] has to follow.
+pub fn begin_apart<A: Application>(mut m: Machine<A>) -> Apart {
+    let marks: Vec<u64> = []
+    for level in m.heap.levels { marks.push(level.later.len()) }
+    enter_level(mut m.heap)
+    Apart { marks }
+}
+
+/// Comes afterwards, with what became of it. A failure goes on from here.
+///
+/// What was made meanwhile is freed, and the `Class_Terminate` of objects runs that nothing uses any more, as at the end of a statement.
+/// What the waiting statement works with stays.
+pub fn end_apart<A: Application>(mut m: Machine<A>, ask: Request -> Reply, move apart: Apart, move result: Result<(), Fault>) fails { Fault } {
+    let end = result
+    if end is .Ok(_) {
+        end_since(mut m.heap, apart.marks)
+        end = try clean_up(mut m, ask)
+    }
+    leave_level(mut m.heap)
+    if end is .Err(fault) { fail fault }
 }
 
 /// Tells the application which of its things no variable holds any more.

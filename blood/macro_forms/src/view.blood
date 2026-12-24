@@ -1,0 +1,357 @@
+/// The open forms as the app draws them, and how they get there.
+namespace macro_forms
+
+// What a machine asks the app for, as the topic of [[vba.Host.exchange]].
+
+/// Whether the app can show forms at all. Any answer but nothing means yes.
+pub const CAN_SHOW: str = "forms.can_show"
+/// The open forms changed. The content is for [[Screen.take]]. The answer does not matter.
+pub const SHOW: str = "forms.show"
+/// The next action of the person, as [[Action.encode]] gives it, or nothing when there is none. The app does not wait.
+pub const NEXT: str = "forms.next"
+/// The same, but the app waits until there is one. Nothing means that nobody is there.
+pub const WAIT: str = "forms.wait"
+
+/// An open form as the app draws it.
+pub struct FormView {
+    pub id: u32
+    /// Its own looks, without controls and without its picture.
+    pub form: vba_projects.Form
+    /// The number of its picture for [[Screen.picture]], or 0.
+    pub picture: u32
+    /// From back to front. Controls that others hold come after them or before them.
+    pub parts: Vec<PartView>
+    pub focus: Option<u32>
+    /// Whether nothing else of the workbook can be used meanwhile.
+    pub is_modal: bool
+}
+
+pub struct PartView {
+    pub id: u32
+    pub parent: Option<u32>
+    /// Without the controls that are on it, which are parts of their own, and without its picture.
+    pub control: vba_projects.Control
+    /// The number of its picture for [[Screen.picture]], or 0.
+    pub picture: u32
+    /// The texts of a list, row by row.
+    pub rows: Vec<Vec<str>>
+    /// The texts above the columns of a list.
+    pub heads: Vec<str>
+    pub row: Option<u64>
+    /// The rows of a list with several choices that are on.
+    pub chosen: Vec<bool>
+    pub top_row: u64
+    pub selection: Selection
+    pub wants: Wants
+}
+
+/// The controls that are directly on the form or on one of its controls, from back to front.
+pub fn FormView.children(v: FormView, parent: Option<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in v.parts { if p.parent == parent { out.push(p.id) } }
+    out
+}
+
+pub fn FormView.part(v: FormView, id: u32) -> Option<view PartView> {
+    for i in 0..v.parts.len() { if v.parts[i].id == id { return v.parts.get_view(i) } }
+    .None
+}
+
+pub fn FormView.named(v: FormView, name: str) -> Option<view PartView> {
+    for i in 0..v.parts.len() { if v.parts[i].control.name.eq_ignore_ascii_case(name) { return v.parts.get_view(i) } }
+    .None
+}
+
+/// All that the app knows of the open forms. It gives each content of [[SHOW]] to [[Screen.take]], and draws `forms` then.
+pub struct Screen {
+    /// From back to front.
+    pub forms: Vec<FormView>
+    /// The number of the last action that the forms include.
+    pub seen: u64
+    pictures: Map<u32, vba_projects.Picture>
+}
+
+pub fn Screen.new() -> Screen { Screen { forms: [], seen: 0, pictures: Map.new() } }
+
+/// The picture with a number that is in a [[FormView]] or [[PartView]].
+pub fn Screen.picture(s: Screen, number: u32) -> Option<view vba_projects.Picture> { s.pictures.get_view(number) }
+
+pub fn Screen.form(s: Screen, id: u32) -> Option<view FormView> {
+    for i in 0..s.forms.len() { if s.forms[i].id == id { return s.forms.get_view(i) } }
+    .None
+}
+
+/// Takes what changed. False when the text makes no sense, which it does not when it comes from this package. Nothing changes then.
+pub fn Screen.take(mut s: Screen, content: str) -> bool {
+    let at: u64 = 0
+    let news = read_news(content, mut at) catch { Garbled { .. } => { return false } }
+    if at != content.len() { return false }
+    let old: Map<u32, FormView> = Map.new()
+    let before = std.mem.take(mut s.forms)
+    for form in move before { old.insert(form.id, form) }
+    for own in move news.forms {
+        let known = old.remove(own.id)
+        if with_news(move known, move own) is .Some(form) { s.forms.push(form) }
+    }
+    for own in move news.pictures { s.pictures.insert(own.number, own.picture) }
+    s.seen = news.seen
+    true
+}
+
+// What the machine sends: only what the app does not have yet.
+
+priv struct News { seen: u64, forms: Vec<FormNews>, pictures: Vec<PictureNews> }
+
+priv struct PictureNews { number: u32, picture: vba_projects.Picture }
+
+priv struct FormNews {
+    id: u32
+    is_modal: bool
+    focus: Option<u32>
+    /// Its looks and its picture, when they changed.
+    head: Option<HeadNews>
+    /// All controls from back to front, when that changed.
+    order: Option<Vec<u32>>
+    parts: Vec<PartNews>
+}
+
+priv struct HeadNews { form: vba_projects.Form, picture: u32 }
+
+/// `has_rows` says that the rows are new too.
+priv struct PartNews { part: PartView, has_rows: bool }
+
+/// The form with the changes. Nothing when the app doesn't know it, and doesn't get it as a whole either.
+priv fn with_news(move known: Option<FormView>, move news: FormNews) -> Option<FormView> {
+    let own = news
+    let old = known
+    let head = std.mem.take(mut own.head)
+    let form = FormView { id: own.id, form: vba_projects.Form { name: "" }, picture: 0, parts: [], focus: own.focus, is_modal: own.is_modal }
+    let places: Map<u32, PartView> = Map.new()
+    let order: Vec<u32> = []
+    if old is .Some(before) {
+        form.form = before.form.clone()
+        form.picture = before.picture
+        for p in before.parts { order.push(p.id) }
+        for p in move before.parts { places.insert(p.id, p) }
+    } else if head.is_none() || own.order.is_none() { return .None }
+    if head is .Some(new) {
+        form.form = new.form.clone()
+        form.picture = new.picture
+    }
+    if own.order is .Some(new) { order = new.clone() }
+    for p in move own.parts {
+        let part = p.part
+        if !p.has_rows { if places.remove(part.id) is .Some(before) { part.rows = before.rows; part.heads = before.heads } }
+        places.insert(part.id, part)
+    }
+    for id in order { if places.remove(id) is .Some(part) { form.parts.push(part) } }
+    .Some(form)
+}
+
+/// The text for [[SHOW]] with all that changed since the last one, or nothing when nothing did.
+priv fn update_of(mut f: Forms, mut h: vba.Heap) -> Option<str> fails { vba.Fault } {
+    let out = ""
+    let is_new = f.seen != f.sent_seen
+    let shown: Vec<u64> = []
+    for slot in f.loaded { if f.slots[slot].stage.is_shown() { shown.push(slot) } }
+    let ids: Vec<u32> = []
+    for slot in shown { ids.push(f.slots[slot].id) }
+    if ids != f.sent_forms { is_new = true }
+    write_whole(mut out, f.seen)
+    write_whole(mut out, shown.len())
+    for slot in shown { if write_form(mut out, mut f.slots[slot], mut h)? { is_new = true } }
+    let pictures = new_pictures(f, shown)
+    write_whole(mut out, pictures.len())
+    for number in pictures {
+        write_whole(mut out, number.to_u64())
+        write_text(mut out, std.enc.base64_str(f.pictures[number.to_u64() - 1].picture.bytes, .Standard))
+        f.pictures[number.to_u64() - 1].is_sent = true
+        is_new = true
+    }
+    f.sent_changes = f.changes
+    f.sent_seen = f.seen
+    f.sent_forms = ids
+    f.has_sent = shown.len() > 0
+    if is_new { .Some(out) } else { .None }
+}
+
+/// The pictures of the open forms that the app does not have.
+priv fn new_pictures(f: Forms, shown: Vec<u64>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for slot in shown {
+        let s = f.slots[slot]
+        if s.picture != 0 { out.push(s.picture) }
+        for i in 0..s.used { if s.parts[i].picture != 0 && !s.parts[i].is_removed { out.push(s.parts[i].picture) } }
+    }
+    out.sort()
+    let last: u32 = 0
+    let needed: Vec<u32> = []
+    for n in out {
+        if n != last && !f.pictures[n.to_u64() - 1].is_sent { needed.push(n) }
+        last = n
+    }
+    needed
+}
+
+/// A number made of a text. It is never 0, which stands for nothing.
+priv fn mark_of(text: str) -> u64 { std.hash.xxh64(text, 0) | 1 }
+
+/// True when something of the form is new.
+priv fn write_form(mut out: str, mut s: FormState, mut h: vba.Heap) -> bool fails { vba.Fault } {
+    let is_new = !s.is_known
+    write_whole(mut out, s.id.to_u64())
+    write_truth(mut out, s.stage == .Modal)
+    write_some(mut out, if s.focus is .Some(at) { .Some(at.to_u64()) } else { .None })
+    let head = ""
+    write_look_of_form(mut head, s.form)
+    write_whole(mut head, s.picture.to_u64())
+    let mark = mark_of(head)
+    // Where the focus is belongs to it, but is so small that the app always gets it.
+    let focus = if s.focus is .Some(at) { at.to_u64() + 1 } else { 0 }
+    if s.is_known && s.sent_focus != focus { is_new = true }
+    s.sent_focus = focus
+    if !s.is_known || s.sent_head != mark {
+        is_new = true
+        out.push("1 ")
+        out.push(head)
+        s.sent_head = mark
+    } else { out.push("0 ") }
+    let sorted: Vec<(i64, u32)> = []
+    for i in 0..s.used { if !s.parts[i].is_removed { sorted.push((s.parts[i].order, i.to_u32())) } }
+    sorted.sort()
+    let order = ""
+    write_whole(mut order, sorted.len())
+    for own in sorted { write_whole(mut order, own.1.to_u64()) }
+    let order_mark = mark_of(order)
+    if !s.is_known || s.sent_order != order_mark {
+        is_new = true
+        out.push("1 ")
+        out.push(order)
+        s.sent_order = order_mark
+    } else { out.push("0 ") }
+    let count: u64 = 0
+    let parts = ""
+    for own in sorted {
+        let i = own.1.to_u64()
+        if s.is_known && !s.parts[i].is_touched { continue }
+        let part = ""
+        write_part(mut part, s.parts[i])
+        h.charge(part.len() / 256)?
+        let part_mark = mark_of(part)
+        let has_rows = !s.is_known || s.parts[i].sent_rows != s.parts[i].rows.version
+        s.parts[i].is_touched = false
+        if s.is_known && !has_rows && s.parts[i].sent == part_mark { continue }
+        s.parts[i].sent = part_mark
+        s.parts[i].sent_rows = s.parts[i].rows.version
+        count += 1
+        write_whole(mut parts, i)
+        parts.push(part)
+        write_truth(mut parts, has_rows)
+        if has_rows { write_rows(mut parts, s.parts[i].rows, mut h)? }
+    }
+    if count > 0 { is_new = true }
+    write_whole(mut out, count)
+    out.push(parts)
+    s.is_known = true
+    is_new
+}
+
+priv fn write_rows(mut out: str, rows: Rows, mut h: vba.Heap) fails { vba.Fault } {
+    // Many cells can have the same large text, which is in memory only once.
+    let bytes: u64 = 0
+    for row in rows.cells {
+        bytes += 24
+        for v in row { bytes += if v is .Text(t) { t.len.to_u64() + 24 } else { 40 } }
+    }
+    h.check(bytes * 2)?
+    h.charge(bytes / 256)?
+    write_whole(mut out, rows.heads.len())
+    for head in rows.heads { write_text(mut out, head) }
+    write_whole(mut out, rows.cells.len())
+    for row in rows.cells {
+        write_whole(mut out, row.len())
+        for v in row { if v is .Text(t) { write_text(mut out, h.str_of(t)) } else { write_text(mut out, shown_text(h, v)) } }
+    }
+}
+
+priv fn write_part(mut out: str, p: Part) {
+    write_some(mut out, if p.parent is .Some(on) { .Some(on.to_u64()) } else { .None })
+    write_whole(mut out, p.picture.to_u64())
+    write_control(mut out, p.control)
+    write_kind(mut out, kind_of(p))
+    write_some(mut out, p.row)
+    write_whole(mut out, p.chosen.len())
+    for is_on in p.chosen { write_truth(mut out, is_on) }
+    write_whole(mut out, p.top_row)
+    write_whole(mut out, p.selection.start)
+    write_whole(mut out, p.selection.length)
+    write_truth(mut out, p.wants.keys)
+    write_truth(mut out, p.wants.mouse)
+    write_truth(mut out, p.wants.moves)
+}
+
+priv fn read_news(text: str, mut at: u64) -> News fails { Garbled } {
+    let news = News { seen: read_whole(text, mut at)?, forms: [], pictures: [] }
+    for _i in 0..read_whole(text, mut at)? { news.forms.push(read_form_news(text, mut at)?) }
+    for _i in 0..read_whole(text, mut at)? {
+        let number = read_u32(text, mut at)?
+        let written = read_text(text, mut at)?
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(written), .Standard) catch { std.Malformed { .. } => { fail Garbled {} } }
+        news.pictures.push(PictureNews { number, picture: vba_projects.Picture.new(move bytes) })
+    }
+    news
+}
+
+priv fn read_id(text: str, mut at: u64) -> Option<u32> fails { Garbled } {
+    let .Some(n) = read_some(text, mut at)? else { return .None }
+    if n > 0xffff_ffff { fail Garbled {} }
+    .Some(n.to_u32())
+}
+
+priv fn read_form_news(text: str, mut at: u64) -> FormNews fails { Garbled } {
+    let id = read_u32(text, mut at)?
+    let is_modal = read_truth(text, mut at)?
+    let focus = read_id(text, mut at)?
+    let own = FormNews { id, is_modal, focus, head: .None, order: .None, parts: [] }
+    if read_truth(text, mut at)? {
+        let form = read_look_of_form(text, mut at)?
+        own.head = .Some(HeadNews { form, picture: read_u32(text, mut at)? })
+    }
+    if read_truth(text, mut at)? {
+        let order: Vec<u32> = []
+        for _i in 0..read_whole(text, mut at)? { order.push(read_u32(text, mut at)?) }
+        own.order = .Some(order)
+    }
+    for _i in 0..read_whole(text, mut at)? { own.parts.push(read_part_news(text, mut at)?) }
+    own
+}
+
+priv fn read_part_news(text: str, mut at: u64) -> PartNews fails { Garbled } {
+    let id = read_u32(text, mut at)?
+    let parent = read_id(text, mut at)?
+    let picture = read_u32(text, mut at)?
+    let control = read_control(text, mut at)?
+    control.kind = read_kind(text, mut at)?
+    let row = read_some(text, mut at)?
+    let chosen: Vec<bool> = []
+    for _i in 0..read_whole(text, mut at)? { chosen.push(read_truth(text, mut at)?) }
+    let top_row = read_whole(text, mut at)?
+    let start = read_whole(text, mut at)?
+    let length = read_whole(text, mut at)?
+    let keys = read_truth(text, mut at)?
+    let mouse = read_truth(text, mut at)?
+    let moves = read_truth(text, mut at)?
+    let has_rows = read_truth(text, mut at)?
+    let part = PartView {
+        id, parent, control, picture, rows: [], heads: [], row, chosen, top_row, selection: Selection { start, length }, wants: Wants { keys, mouse, moves }
+    }
+    if has_rows {
+        for _i in 0..read_whole(text, mut at)? { part.heads.push(read_text(text, mut at)?) }
+        for _i in 0..read_whole(text, mut at)? {
+            let cells: Vec<str> = []
+            for _j in 0..read_whole(text, mut at)? { cells.push(read_text(text, mut at)?) }
+            part.rows.push(cells)
+        }
+    }
+    PartNews { part, has_rows }
+}

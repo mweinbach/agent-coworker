@@ -1,0 +1,526 @@
+/// What follows from what a person does in a form: its events, and what controls do themselves.
+namespace macro_forms
+
+const BACKSPACE: i32 = 8
+const TAB_KEY: i32 = 9
+const ENTER: i32 = 13
+const ESCAPE: i32 = 27
+const SPACE: i32 = 32
+const END: i32 = 35
+const HOME: i32 = 36
+const LEFT: i32 = 37
+const UP: i32 = 38
+const RIGHT: i32 = 39
+const DOWN: i32 = 40
+const DELETE: i32 = 46
+
+// Events.
+
+/// Runs the procedures for an event of a form or of one of its controls.
+priv fn form_event<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: Option<u32>, event: str, mut args: vba.Args
+) fails { vba.Fault } {
+    let s = form_at(m, slot)
+    let id = s.id
+    let owner = s.owner
+    let thing = vba.Thing { kind: FORM, id }
+    let name = "userform"
+    if at is .Some(own) {
+        thing = vba.Thing { kind: CONTROL, id, a: own.to_u64() }
+        name = std.text.lower(s.parts[own.to_u64()].control.name)
+    }
+    if owner != vba.NONE {
+        if vba.own_listener(m, owner, "${name}_$event") is .Some(l) { vba.call_listener(mut m, ask, l, mut args)? }
+    }
+    for l in vba.listeners_of(m, event, thing)? { vba.call_listener(mut m, ask, l, mut args)? }
+}
+
+/// Runs an event whose first or last argument gives an answer back, as a number. `kind` is the kind of that argument.
+priv fn asked_event<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: Option<u32>, event: str, answer: Answer, mut args: vba.Args
+) -> i32 fails { vba.Fault } {
+    let own = edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> =>
+        let v = new_returned(mut f, mut h, answer.kind, answer.value)
+        // Code can put something else into the argument.
+        h.hold(v)
+        .Ok(v)
+    }?
+    let done = if answer.is_first {
+        let all = vba.Args.new([own])
+        for v in args.values { all.values.push(v) }
+        try form_event(mut m, ask, slot, at, event, mut all)
+    } else {
+        args.values.push(own)
+        try form_event(mut m, ask, slot, at, event, mut args)
+    }
+    let value = returned_value(HasForms.forms(m), m.heap, own)
+    m.heap.let_go(own)
+    if done is .Err(fault) { fail fault }
+    value
+}
+
+/// An argument that gives an answer back, with what it is before code changes it.
+@derive(Copy)
+priv struct Answer { kind: u32, value: i32, is_first: bool }
+
+/// Asks the procedures of an event. True when one of them says no.
+priv fn is_refused<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: Option<u32>, event: str
+) -> bool fails { vba.Fault } {
+    let args = vba.Args.new(tab_argument(form_at(m, slot), at))
+    asked_event(mut m, ask, slot, at, event, Answer { kind: RETURN_BOOLEAN, value: 0, is_first: false }, mut args)? != 0
+}
+
+/// Events of tabs tell first which tab it is.
+priv fn tab_argument(s: FormState, at: Option<u32>) -> Vec<vba.Value> {
+    let .Some(own) = at else { return [] }
+    let p = s.parts[own.to_u64()]
+    if p.class.has_tabs() { [index_value(p.look.selected)] } else { [] }
+}
+
+// Actions.
+
+/// Runs what a person did. Actions for forms or controls that are gone or turned off by now are left out.
+priv fn act<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, action: Action) fails { vba.Fault } {
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () => { f.seen = std.num.max(f.seen, action.number) } }
+    vba.rest(mut m, ask)
+    let .Some(slot) = open_form(HasForms.forms(m), action.form) else { return }
+    begin_work(mut m, slot)
+    let done = try act_in(mut m, ask, slot, action)
+    end_work(mut m, slot)
+    if done is .Err(fault) { fail fault }
+}
+
+priv fn act_in<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, action: Action) fails { vba.Fault } {
+    let nothing = vba.Args.new([])
+    match action.act {
+        .Close => { return unload_form(mut m, ask, slot, BY_PERSON)? }
+        .Move { left, top } => {
+            return change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () =>
+                f.changes += 1
+                f.slots[slot].form.left = left
+                f.slots[slot].form.top = top
+            }
+        }
+        .Letter(letter) => { return press_letter(mut m, ask, slot, letter)? }
+        _ => {}
+    }
+    if action.control is .Some(own) {
+        let s = form_at(m, slot)
+        if own.to_u64() >= s.used { return }
+        if !can_use(s, own) { return }
+    }
+    if action.act is .Mouse(mouse) {
+        let event = match mouse.what { .Down => "mousedown", .Up => "mouseup", .Move => "mousemove" }
+        let args = vba.Args.new(tab_argument(form_at(m, slot), action.control))
+        for v in [vba.Value.Integer(mouse.button), vba.Value.Integer(mouse.shift), vba.Value.Single(mouse.x), vba.Value.Single(mouse.y)] { args.values.push(v) }
+        return form_event(mut m, ask, slot, action.control, event, mut args)?
+    }
+    let .Some(at) = action.control else {
+        match action.act {
+            .Click => { form_event(mut m, ask, slot, .None, "click", mut nothing)? }
+            .DoubleClick => { let _no = is_refused(mut m, ask, slot, .None, "dblclick")? }
+            .Key(key) => { press(mut m, ask, slot, .None, key)? }
+            _ => {}
+        }
+        return
+    }
+    if !focus_for(mut m, ask, slot, at)? || !form_at(m, slot).stage.is_shown() { return }
+    if !can_use(form_at(m, slot), at) { return }
+    match action.act {
+        .Click => { click(mut m, ask, slot, at)? }
+        .DoubleClick => { let _no = is_refused(mut m, ask, slot, .Some(at), "dblclick")? }
+        .Text { text, start, length } => { type_text(mut m, ask, slot, at, text, Selection { start, length })? }
+        .Select { start, length } => {
+            edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> =>
+                p.selection = fitting(Selection { start, length }, std.text.char_count(p.control.value))
+                .Ok(())
+            }?
+        }
+        .Choose(row) => { choose_row(mut m, ask, slot, at, row)? }
+        .ChooseMany { rows, row } => {
+            let did = edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<bool, vba.Fault> => .Ok(choose_many(mut p, rows, row)) }?
+            if did { form_event(mut m, ask, slot, .Some(at), "change", mut nothing)? }
+        }
+        .Open => { form_event(mut m, ask, slot, .Some(at), "dropbuttonclick", mut nothing)? }
+        .Slide { value, is_moving } => {
+            if !part_at(m, slot, at).class.has_range() { return }
+            edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> =>
+                p.range.value = std.num.clamp(value, least(p.range), most(p.range))
+                p.is_edited = true
+                .Ok(())
+            }?
+            form_event(mut m, ask, slot, .Some(at), if is_moving { "scroll" } else { "change" }, mut nothing)?
+        }
+        .Step { is_up } => { step_value(mut m, ask, slot, at, if is_up { .Forward } else { .Back })? }
+        .Tab(tab) => { open_tab(mut m, ask, slot, at, tab)? }
+        .Key(key) => { press(mut m, ask, slot, .Some(at), key)? }
+        _ => {}
+    }
+}
+
+/// Turns on these rows and no others. False when the list does not take it.
+priv fn choose_many(mut p: Part, rows: Vec<u64>, row: u64) -> bool {
+    if p.control.is_locked || !has_many(p) { return false }
+    rows_changed(mut p)
+    for own in mut p.chosen { own = false }
+    for own in rows { if own < p.chosen.len() { p.chosen[own] = true } }
+    p.row = if row < row_count(p) { .Some(row) } else { .None }
+    p.is_edited = true
+    true
+}
+
+/// Gives a control the focus when it takes it. False when the one before keeps it.
+priv fn focus_for<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32) -> bool fails { vba.Fault } {
+    let p = part_at(m, slot, at)
+    let takes = if p.class == .CommandButton { p.button.take_focus_on_click } else { p.class.takes_focus() }
+    if takes { move_focus(mut m, ask, slot, at)? } else { true }
+}
+
+priv fn set_focus<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64, at: u32) {
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () =>
+        f.changes += 1
+        f.slots[slot].focus = .Some(at)
+    }
+}
+
+/// Leaves the control with the focus, and goes to another one. False when code said no.
+priv fn move_focus<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, to: u32) -> bool fails { vba.Fault } {
+    let from = form_at(m, slot).focus
+    if from == .Some(to) { return true }
+    if !form_at(m, slot).stage.is_shown() {
+        set_focus(mut m, slot, to)
+        return true
+    }
+    let old = chain(form_at(m, slot), from)
+    let new = chain(form_at(m, slot), .Some(to))
+    if from is .Some(own) { if !update(mut m, ask, slot, own)? { return false } }
+    for at in old {
+        if new.contains(at) { continue }
+        if is_refused(mut m, ask, slot, .Some(at), "exit")? { return false }
+    }
+    set_focus(mut m, slot, to)
+    for i in 0..new.len() {
+        let at = new[new.len() - 1 - i]
+        if !old.contains(at) { form_event(mut m, ask, slot, .Some(at), "enter", mut vba.Args.new([]))? }
+    }
+    true
+}
+
+/// Ends the changes of a person to a control, with its events and its cell. False when they are not accepted.
+priv fn update<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32) -> bool fails { vba.Fault } {
+    let p = part_at(m, slot, at)
+    if !p.is_edited { return true }
+    if p.class.shows_rows() && p.list.match_required && p.row.is_none() && !p.control.value.is_empty() {
+        let title = form_at(m, slot).form.caption.clone()
+        let _button = vba.wait_for(mut m, ask, .Message(vba.Message { title, text: "Choose something from the list.", icon: .Warning, buttons: [.Ok] }))?
+        return false
+    }
+    if is_refused(mut m, ask, slot, .Some(at), "beforeupdate")? { return false }
+    edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> => { p.is_edited = false; .Ok(()) } }?
+    write_linked(mut m, ask, slot, at)?
+    form_event(mut m, ask, slot, .Some(at), "afterupdate", mut vba.Args.new([]))?
+    true
+}
+
+/// Writes the value of a control to its cell.
+priv fn write_linked<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32) fails { vba.Fault } {
+    if part_at(m, slot, at).control.control_source.is_empty() { return }
+    let source = plain_source(part_at(m, slot, at).control.control_source)
+    let value = read_part(mut m, slot, at) { (p: Part, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> => try value_of(p, mut h) }?
+    HasForms.put_source(mut m, ask, source, value)?
+}
+
+priv fn click<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32) fails { vba.Fault } {
+    let p = part_at(m, slot, at)
+    if p.control.is_locked { return }
+    if !p.class.is_choice() { return form_event(mut m, ask, slot, .Some(at), "click", mut vba.Args.new([]))? }
+    // Off, on, and then neither.
+    let is_on = p.control.value == "1"
+    let next: vba.Value = if p.class == .OptionButton { .Bool(true) } else if is_on && p.choice.is_triple_state { .Null } else { .Bool(!is_on) }
+    edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> => { p.is_edited = true; .Ok(()) } }?
+    if !change_value(mut m, ask, slot, at, next)? { return }
+    let _is_done = update(mut m, ask, slot, at)?
+    form_event(mut m, ask, slot, .Some(at), "click", mut vba.Args.new([]))?
+}
+
+/// Gives a control a value and tells about the change. True when there was one.
+priv fn change_value<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, value: vba.Value
+) -> bool fails { vba.Fault } {
+    let is_new = edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<bool, vba.Fault> => try put_value(mut p, h, value) }?
+    if !is_new { return false }
+    form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))?
+    // Only one option button of a group can be on.
+    vba.charge_steps(mut m, ask, form_at(m, slot).used / 32)?
+    for other in others_on(form_at(m, slot), at) {
+        edit_part(mut m, slot, other) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> => { p.control.value = "0"; .Ok(()) } }?
+        form_event(mut m, ask, slot, .Some(other), "change", mut vba.Args.new([]))?
+        write_linked(mut m, ask, slot, other)?
+    }
+    true
+}
+
+/// The other option buttons of the same group that are on.
+priv fn others_on(s: FormState, at: u32) -> Vec<u32> {
+    let p = s.parts[at.to_u64()]
+    let out: Vec<u32> = []
+    if p.class != .OptionButton || p.control.value != "1" { return out }
+    for i in 0..s.used {
+        let other = s.parts[i]
+        if i == at.to_u64() || other.class != .OptionButton || other.parent != p.parent || other.control.value != "1" { continue }
+        if other.choice.group_name.eq_ignore_ascii_case(p.choice.group_name) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// What came of a text that a person typed.
+@derive(Copy)
+priv enum Typing { Nothing, Changed, Full }
+
+priv fn type_text<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, text: str, selection: Selection
+) fails { vba.Fault } {
+    let what = edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<Typing, vba.Fault> => try take_typed(mut p, mut h, text, selection) }?
+    if what is .Nothing { return }
+    form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))?
+    if what is .Full { let _is_there = go_to_next(mut m, ask, slot, .Forward)? }
+}
+
+priv fn take_typed(mut p: Part, mut h: vba.Heap, new: str, selection: Selection) -> Typing fails { vba.Fault } {
+    let most = p.text.max_length
+    let goes_on = p.class == .TextBox && p.text.auto_tab
+    if p.class == .ComboBox {
+        if p.list.is_drop_down_list { return .Nothing }
+        most = p.list.max_length
+    } else if p.class != .TextBox { return .Nothing }
+    if p.control.is_locked { return .Nothing }
+    h.check(new.len() * 3)?
+    h.charge(row_count(p) / 8)?
+    let limit: u64 = if most == 0 { std.u64.MAX } else { most.to_u64() }
+    let text = first_letters(new, limit)
+    let count = std.text.char_count(text)
+    let old_start = p.selection.start
+    p.selection = Selection { start: std.num.min(selection.start, count), length: std.num.min(selection.length, count) }
+    // Deleting does not bring back what was deleted.
+    if count > old_start && p.selection == (Selection { start: count, length: 0 }) {
+        if completed(p, h, text) is .Some(whole) {
+            p.selection = Selection { start: count, length: std.text.char_count(whole) - count }
+            text = whole.clone()
+            count += p.selection.length
+        }
+    }
+    p.selection = fitting(p.selection, count)
+    if text == p.control.value { return .Nothing }
+    p.row = if p.class.shows_rows() { row_of(p, h, text, .ByText) } else { .None }
+    p.control.value = text
+    p.is_edited = true
+    if goes_on && count == limit { .Full } else { .Changed }
+}
+
+priv fn choose_row<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, row: Option<u64>
+) fails { vba.Fault } {
+    let p = part_at(m, slot, at)
+    if !p.class.shows_rows() || p.control.is_locked { return }
+    let is_new = p.row != row
+    edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> =>
+        choose(mut p, h, row)
+        p.is_edited = p.is_edited || is_new
+        .Ok(())
+    }?
+    if is_new { form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))? }
+    form_event(mut m, ask, slot, .Some(at), "click", mut vba.Args.new([]))?
+}
+
+@derive(Copy)
+priv enum Way { Forward, Back }
+
+/// Moves a value by a step, inside its limits. The limits can be the other way around.
+priv fn stepped(r: vba_projects.Range, way: Way) -> i32 {
+    let step = r.small_change.to_i64()
+    let is_up = (way is .Forward) == (r.min <= r.max)
+    let value = if is_up { r.value.to_i64() + step } else { r.value.to_i64() - step }
+    std.num.clamp(value, least(r).to_i64(), most(r).to_i64()).to_i32()
+}
+
+priv fn step_value<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, way: Way) fails { vba.Fault } {
+    let p = part_at(m, slot, at)
+    if !p.class.has_range() { return }
+    let next = stepped(p.range, way)
+    let is_new = next != p.range.value
+    let is_spin = p.class == .SpinButton
+    edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> =>
+        p.range.value = next
+        p.is_edited = p.is_edited || is_new
+        .Ok(())
+    }?
+    if is_new { form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))? }
+    if is_spin { form_event(mut m, ask, slot, .Some(at), if way is .Forward { "spinup" } else { "spindown" }, mut vba.Args.new([]))? }
+}
+
+priv fn open_tab<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, tab: u64) fails { vba.Fault } {
+    let _is_new = change_value(mut m, ask, slot, at, vba.Value.count(tab))?
+    let args = vba.Args.new(tab_argument(form_at(m, slot), .Some(at)))
+    form_event(mut m, ask, slot, .Some(at), "click", mut args)?
+}
+
+/// Goes to the next or previous control in the order of the Tab key.
+priv fn go_to_next<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, way: Way) -> bool fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, form_at(m, slot).used / 4)?
+    let s = form_at(m, slot)
+    let order = tab_order(s)
+    let count = order.len()
+    if count == 0 { return true }
+    let next = if way is .Forward { 0 } else { count - 1 }
+    if s.focus is .Some(focus) {
+        let place = order.find_index { (at: u32) -> bool => at == focus }
+        if place is .Some(now) { next = if way is .Forward { (now + 1) % count } else { (now + count - 1) % count } }
+    }
+    enter_field(mut m, ask, slot, order[next])?
+}
+
+/// Goes to a control with the keyboard, which selects the text of a box.
+priv fn enter_field<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, to: u32) -> bool fails { vba.Fault } {
+    // Code for the event of this can choose another selection.
+    let old = edit_part(mut m, slot, to) { (mut p: Part, mut _h: vba.Heap) -> Result<Selection, vba.Fault> => .Ok(select_all(mut p)) }?
+    let is_there = move_focus(mut m, ask, slot, to)?
+    if !is_there { edit_part(mut m, slot, to) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> => { p.selection = old; .Ok(()) } }? }
+    is_there
+}
+
+/// A letter with Alt presses the control that shows it, or goes to the one after a label.
+priv fn press_letter<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, letter: u32) fails { vba.Fault } {
+    let s = form_at(m, slot)
+    let can = usable(s)
+    let found: Option<u64> = .None
+    for i in 0..s.used {
+        if !can[i] { continue }
+        if s.parts[i].control.accelerator is .Some(own) { if small(own) == small(letter) { found = .Some(i); break } }
+    }
+    let .Some(at) = found else { return }
+    if s.parts[at].class == .Label {
+        let next: Option<u64> = .None
+        for i in 0..s.used {
+            let p = s.parts[i]
+            if !can[i] || p.parent != s.parts[at].parent || p.control.tab_index <= s.parts[at].control.tab_index || !p.class.takes_focus() { continue }
+            if next is .Some(own) { if s.parts[own].control.tab_index <= p.control.tab_index { continue } }
+            next = .Some(i)
+        }
+        if next is .Some(own) { let _is_there = enter_field(mut m, ask, slot, own.to_u32())? }
+        return
+    }
+    if !focus_for(mut m, ask, slot, at.to_u32())? { return }
+    if form_at(m, slot).stage.is_shown() { click(mut m, ask, slot, at.to_u32())? }
+}
+
+// Keys.
+
+priv fn press<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: Option<u32>, given: Press) fails { vba.Fault } {
+    let key = given
+    let shift = vba.Args.new([.Integer(key.shift)])
+    key.code = asked_event(mut m, ask, slot, at, "keydown", Answer { kind: RETURN_INTEGER, value: key.code, is_first: true }, mut shift)?
+    if key.code != 0 {
+        let letter: Option<i32> = if key.letter is .Some(c) { .Some(c.to_i32()) } else if key.code == BACKSPACE || key.code == ENTER || key.code == ESCAPE { .Some(key.code) } else { .None }
+        if letter is .Some(old) {
+            let new = asked_event(mut m, ask, slot, at, "keypress", Answer { kind: RETURN_INTEGER, value: old, is_first: true }, mut vba.Args.new([]))?
+            if new == 0 { key.code = 0 }
+            else if new != old { key.letter = if new > 0 && is_letter(new.to_u64()) { .Some(new.to_u32()) } else { .None } }
+        }
+    }
+    if key.code != 0 && form_at(m, slot).stage.is_shown() { use_key(mut m, ask, slot, at, key)? }
+    if at is .Some(own) { if !can_use(form_at(m, slot), own) { return } }
+    if !form_at(m, slot).stage.is_shown() { return }
+    let last = vba.Args.new([.Integer(key.shift)])
+    let _code = asked_event(mut m, ask, slot, at, "keyup", Answer { kind: RETURN_INTEGER, value: key.code, is_first: true }, mut last)?
+}
+
+/// What a key does when code leaves it as it is.
+priv fn use_key<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: Option<u32>, key: Press) fails { vba.Fault } {
+    let has_shift = key.shift.to_i32() & 1 != 0
+    let has_control = key.shift.to_i32() & 2 != 0
+    if at is .Some(own) {
+        let p = part_at(m, slot, own)
+        let is_multi_line = p.class == .TextBox && p.text.is_multi_line
+        let is_box = p.class == .TextBox || (p.class == .ComboBox && !p.list.is_drop_down_list)
+        let new: Option<Typed> = .None
+        if key.code == TAB_KEY {
+            if is_multi_line && p.text.tab_types_tab && !has_control { new = .Some(typed(p, m.heap, "\t")?) }
+        } else if key.code == ENTER {
+            if is_multi_line && (p.text.enter_makes_line || has_control) { new = .Some(typed(p, m.heap, "\r\n")?) }
+            if p.class == .CommandButton { return click(mut m, ask, slot, own)? }
+        } else if key.code != ESCAPE && is_box {
+            if key.code == BACKSPACE || key.code == DELETE { new = .Some(erased(p, m.heap, if key.code == BACKSPACE { .Before } else { .After })?) }
+            else if key.letter is .Some(letter) {
+                if !has_control {
+                    let own_text = ""
+                    std.text.push_scalar(mut own_text, letter)
+                    new = .Some(typed(p, m.heap, own_text)?)
+                }
+            }
+        }
+        if new is .Some(own_text) { return type_text(mut m, ask, slot, own, own_text.text, Selection { start: own_text.cursor, length: 0 })? }
+    }
+    if key.code == TAB_KEY {
+        let _is_there = go_to_next(mut m, ask, slot, if has_shift { .Back } else { .Forward })?
+        return
+    }
+    if key.code == ENTER || key.code == ESCAPE { return press_usual(mut m, ask, slot, key.code)? }
+    if at is .Some(own) { move_inside(mut m, ask, slot, own, key)? }
+}
+
+/// Presses the button that Enter or Escape stands for.
+priv fn press_usual<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, code: i32) fails { vba.Fault } {
+    let s = form_at(m, slot)
+    let can = usable(s)
+    for i in 0..s.used {
+        let p = s.parts[i]
+        if !can[i] || p.class != .CommandButton || !(if code == ENTER { p.button.is_default } else { p.button.is_cancel }) { continue }
+        // The control with the focus is done first, as with a click.
+        if s.focus is .Some(focus) && code == ENTER { if !update(mut m, ask, slot, focus)? { return } }
+        return click(mut m, ask, slot, i.to_u32())?
+    }
+    if code == ENTER { let _is_there = go_to_next(mut m, ask, slot, .Forward)? }
+}
+
+/// Keys that choose, step, and open inside of a control.
+priv fn move_inside<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, key: Press) fails { vba.Fault } {
+    let code = key.code
+    let is_side = code == LEFT || code == RIGHT
+    let is_arrow = is_side || code == UP || code == DOWN
+    let p = part_at(m, slot, at)
+    match p.class {
+        .CommandButton | .CheckBox | .OptionButton | .ToggleButton => { if code == SPACE { click(mut m, ask, slot, at)? } }
+        .ListBox | .ComboBox => {
+            if has_many(p) { return }
+            if code == UP || code == DOWN || code == HOME || code == END {
+                let count = row_count(p)
+                if count == 0 { return }
+                let next = if code == END { count - 1 } else { 0 }
+                if p.row is .Some(now) {
+                    if code == UP { next = if now > 0 { now - 1 } else { 0 } }
+                    if code == DOWN { next = std.num.min(now + 1, count - 1) }
+                }
+                if p.row != .Some(next) { choose_row(mut m, ask, slot, at, .Some(next))? }
+                return
+            }
+            if p.list.match_entry == .None || (key.shift.to_i32() & 2) != 0 { return }
+            let .Some(letter) = key.letter else { return }
+            vba.charge_steps(mut m, ask, row_count(p) / 8)?
+            let found = next_with(part_at(m, slot, at), m.heap, letter)
+            if found.is_some() { choose_row(mut m, ask, slot, at, found)? }
+        }
+        // Down goes forward in a scroll bar, and back in a spin button.
+        .ScrollBar => { if is_arrow { step_value(mut m, ask, slot, at, if code == RIGHT || code == DOWN { .Forward } else { .Back })? } }
+        .SpinButton => { if is_arrow { step_value(mut m, ask, slot, at, if code == RIGHT || code == UP { .Forward } else { .Back })? } }
+        .MultiPage | .TabStrip => {
+            if !is_side { return }
+            let count = tab_count(form_at(m, slot), at)
+            // Counted from 1 on, where 0 is no tab.
+            let now = if p.look.selected is .Some(own) { own + 1 } else { 0 }
+            let next = if code == RIGHT { now + 1 } else if now > 0 { now - 1 } else { 0 }
+            if next > 0 && next <= count { open_tab(mut m, ask, slot, at, next - 1)? }
+        }
+        _ => {}
+    }
+}

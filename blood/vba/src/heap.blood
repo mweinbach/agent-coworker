@@ -121,6 +121,15 @@ pub fn Heap.check(h: Heap, more: u64) fails { Fault } {
     if more > MAX_MEMORY || h.used + more > MAX_MEMORY { fail out_of_memory() }
 }
 
+/// Counts bytes that the application keeps for the macro outside of the heap, such as the texts of a form.
+pub fn Heap.keep(mut h: Heap, bytes: u64) fails { Fault } {
+    h.check(bytes)?
+    h.used += bytes
+}
+
+/// Says that bytes of [[Heap.keep]] are free again. [[Heap.clear]] has freed them already.
+pub fn Heap.release(mut h: Heap, bytes: u64) { h.used -= std.num.min(bytes, h.used) }
+
 /// Counts steps of a function that can take long.
 pub fn Heap.charge(mut h: Heap, steps: u64) fails { Fault } {
     h.work += steps
@@ -481,6 +490,16 @@ priv fn wait(mut h: Heap, u: Unheld, born: u64) {
         if h.levels[middle].born <= born { low = middle } else { high = middle }
     }
     h.levels[low].later.push(u)
+}
+
+/// Lists the objects that end now among those that were left to callers since their lists were as long as `marks` says.
+priv fn end_since(mut h: Heap, marks: Vec<u64>) {
+    for level in 0..marks.len() {
+        for i in marks[level]..std.num.max(marks[level], h.levels[level].later.len()) {
+            let u = h.levels[level].later[i]
+            if u.table == .Object && h.objects[u.at.to_u64()].holders == 0 && wants_to_end(h, u.at.to_u64()) { h.late.push(u.at) }
+        }
+    }
 }
 
 /// Whether an object still has to run its `Class_Terminate`.

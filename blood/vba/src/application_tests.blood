@@ -372,3 +372,67 @@ test "work of the application counts for the limits" {
     assert shop_lines("Shop.EnableEvents = False: Do: Range(\"A1:J100000\") = 1: Loop") == "Module1, line 2: The macro takes too many steps. It may never end."
     assert shop_lines("For Each c In Range(\"A1:J100000\"): n = n + 1: If n = 5 Then Exit For\nNext: Debug.Print n; c Is Range(\"A5\")") == " 5 True"
 }
+
+test "an application finds the procedures of a form and what listens to it" {
+    let sources = shop_sources("Public Log\nPublic Held As Bye\nPublic e As New Ear\nSub Test()\nEnd Sub")
+    sources[3].text = "Public WithEvents Source As Dialog\nPrivate Sub Source_Click(ByVal a)\nLog = Log & \"heard \" & a\nEnd Sub"
+    sources[4].text = "Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)\nCancel = CloseMode + 5\nEnd Sub\nPrivate Function OK_Click(): End Function"
+    sources.push(Source { name: "Bye", kind: .Class, text: "Private Sub Class_Terminate()\nLog = Log & \"bye \"\nEnd Sub" })
+    let m = new_shop_machine(sources)
+    let heard = Heard.new([])
+    begin(mut m, { (r: Request) -> Reply => heard.answer(r) })?
+    assert form_module(m, "dialog") == .Some(4)
+    assert form_module(m, "ear") == .None
+    assert form_module(m, "nobody") == .None
+    assert has_event_procedure(m, "click")
+    assert !has_event_procedure(m, "change")
+    let .Object(id) = module_object(mut m, { (r: Request) -> Reply => heard.answer(r) }, 4)? else { assert false; return }
+    // The arguments that the procedure changed come back.
+    let .Some(l) = own_listener(m, id, "userform_queryclose") else { assert false; return }
+    let args = Args.new([.Integer(0), .Integer(1)])
+    call_listener(mut m, { (r: Request) -> Reply => heard.answer(r) }, l, mut args)?
+    assert to_long(m.heap, args.values[0])? == 6
+    assert own_listener(m, id, "ok_click").is_none()
+    assert own_listener(m, id, "userform_click").is_none()
+    // Only variables that have this form now.
+    let .Some(thing) = m.heap.thing_of(.Object(id)) else { assert false; return }
+    assert listeners_of(m, "click", thing)?.is_empty()
+    finish(mut m, { (r: Request) -> Reply => heard.answer(r) }, .Ok(()))?
+}
+
+test "what a person does while a macro waits leaves nothing in memory" {
+    let sources = shop_sources("Public Log, Held\nSub Test()\nEnd Sub\nPublic Function Take()\nSet Held = New Bye\nTake = Held Is Nothing\nEnd Function\nPublic Function Leave()\nSet Held = Nothing\nLeave = Log\nEnd Function")
+    sources.push(Source { name: "Bye", kind: .Class, text: "Private Sub Class_Terminate()\nLog = Log & \"bye \"\nEnd Sub" })
+    let m = new_shop_machine(sources)
+    begin(mut m, { (_r: Request) -> Reply => .Done })?
+    let waiting = m.heap.text("what the waiting statement works with")
+    let _taken = call_module(mut m, { (_r: Request) -> Reply => .Done }, "module1", "take", Args.new([]))?
+    let before = m.heap.memory()
+    for i in 0..100 {
+        let apart = begin_apart(mut m)
+        let _text = m.heap.text("a text that nobody keeps, number $i")
+        if i == 50 { let _left = call_module(mut m, { (_r: Request) -> Reply => .Done }, "module1", "leave", Args.new([]))? }
+        end_apart(mut m, { (_r: Request) -> Reply => .Done }, move apart, .Ok(()))?
+    }
+    assert m.heap.memory() <= before + 200
+    assert to_str(m.heap, waiting)? == "what the waiting statement works with"
+    let .Some(log) = call_module(mut m, { (_r: Request) -> Reply => .Done }, "module1", "leave", Args.new([]))? else { assert false; return }
+    assert to_str(m.heap, log)? == "bye "
+    // An error comes out, and the machine is in order afterwards.
+    let apart = begin_apart(mut m)
+    let result = try end_apart(mut m, { (_r: Request) -> Reply => .Done }, move apart, .Err(Fault.new(5)))
+    assert result.is_err()
+    finish(mut m, { (_r: Request) -> Reply => .Done }, .Ok(()))?
+}
+
+test "an application counts what it keeps" {
+    let h = Heap.new()
+    h.keep(1000)?
+    assert h.memory() == 1000
+    assert (try h.keep(MAX_MEMORY)).is_err()
+    h.release(400)
+    assert h.memory() == 600
+    h.clear()
+    h.release(600)
+    assert h.memory() == 0
+}

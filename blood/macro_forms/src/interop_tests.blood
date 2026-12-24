@@ -1,0 +1,186 @@
+/// Rust wrote the cases, see `crates/cowork-office/src/blood_interop/macro_forms.rs`.
+namespace macro_forms
+
+const INTEROP: str = "interop/macro_forms/"
+
+fn whole_of(v: std.json.Value) -> u64 { v.as_u64() ?? 0 }
+
+fn number_of(v: std.json.Value) -> i64 { v.as_i64() ?? 0 }
+
+fn size_of(v: std.json.Value) -> f32 { (v.as_f64() ?? 0.0).to_f32() }
+
+fn act_of(v: std.json.Value) -> Act fails { std.NotFound } {
+    let what = v.at(0)?.as_str() ?? ""
+    match what {
+        "close" => .Close
+        "move" => .Move { left: size_of(v.at(1)?), top: size_of(v.at(2)?) }
+        "focus" => .Focus
+        "click" => .Click
+        "double" => .DoubleClick
+        "text" => .Text { text: v.at(1)?.as_str() ?? "", start: whole_of(v.at(2)?), length: whole_of(v.at(3)?) }
+        "select" => .Select { start: whole_of(v.at(1)?), length: whole_of(v.at(2)?) }
+        "choose" => .Choose(v.at(1)?.as_u64())
+        "many" => {
+            let rows: Vec<u64> = []
+            let given = v.at(1)?
+            for i in 0..given.len() { rows.push(whole_of(given.at(i)?)) }
+            .ChooseMany { rows, row: whole_of(v.at(2)?) }
+        }
+        "open" => .Open
+        "slide" => .Slide { value: number_of(v.at(1)?).to_i32(), is_moving: v.at(2)?.as_bool() ?? false }
+        "step" => .Step { is_up: v.at(1)?.as_bool() ?? false }
+        "tab" => .Tab(whole_of(v.at(1)?))
+        "key" => {
+            let letter = whole_of(v.at(3)?).to_u32()
+            .Key(Press { code: number_of(v.at(1)?).to_i32(), shift: number_of(v.at(2)?).to_i16(), letter: if letter == 0 { .None } else { .Some(letter) } })
+        }
+        "letter" => .Letter(whole_of(v.at(1)?).to_u32())
+        "mouse" => {
+            let what = match whole_of(v.at(1)?) { 0 => Mouse.Down, 1 => Mouse.Up, _ => Mouse.Move }
+            .Mouse(MouseAct { what, button: number_of(v.at(2)?).to_i16(), shift: number_of(v.at(3)?).to_i16(), x: size_of(v.at(4)?), y: size_of(v.at(5)?) })
+        }
+        _ => {
+            assert what == "an act that the test knows"
+            .Close
+        }
+    }
+}
+
+fn deeds_of(v: std.json.Value) -> Vec<Deed> fails { std.NotFound } {
+    let out: Vec<Deed> = []
+    for i in 0..v.len() {
+        let one = v.at(i)?
+        if one.len() == 0 { out.push(Deed { name: "", act: .Close, is_pause: true }) } else { out.push(deed(one.at(0)?.as_str() ?? "", act_of(one.at(1)?)?)) }
+    }
+    out
+}
+
+/// The part of a text between `<<` and `>>` is there once for each word, which takes the place of `~`.
+fn whole_text(code: str, words: std.json.Value) -> str fails { std.NotFound } {
+    let out = ""
+    let parts = code.split("<<")
+    for i in 0..parts.len() {
+        let ends = parts[i].split(">>")
+        if i == 0 || ends.len() < 2 { out.push(parts[i]); continue }
+        for w in 0..words.len() { out.push(ends[0].replace("~", words.at(w)?.as_str() ?? "")) }
+        out.push(ends[1])
+    }
+    out
+}
+
+fn sources_of(code: std.json.Value, words: std.json.Value) -> Vec<vba.Source> fails { std.NotFound } {
+    let out: Vec<vba.Source> = [
+        vba.Source { name: "ThisWorkbook", kind: .Document, text: "" }, vba.Source { name: "Sheet1", kind: .Document, text: "" }
+    ]
+    for i in 0..code.len() {
+        let one = code.at(i)?
+        let word = one.at(1)?.as_str() ?? ""
+        let kind = if word == "form" { vba.ModuleKind.Form } else if word == "class" { vba.ModuleKind.Class } else { vba.ModuleKind.Standard }
+        out.push(vba.Source { name: one.at(0)?.as_str() ?? "", kind, text: whole_text(one.at(2)?.as_str() ?? "", words)?, is_predeclared: word == "form" })
+    }
+    out
+}
+
+/// Compares two logs, and tells the first lines that differ.
+fn log_difference(made: Vec<str>, wanted: Vec<str>) -> str {
+    let out = ""
+    let count: u64 = 0
+    for i in 0..std.num.max(made.len(), wanted.len()) {
+        let own = if i < made.len() { made[i].clone() } else { "(nothing)" }
+        let rust = if i < wanted.len() { wanted[i].clone() } else { "(nothing)" }
+        if own == rust { continue }
+        out.push("  line $i\n    made   $own\n    wanted $rust\n")
+        count += 1
+        if count == 8 { break }
+    }
+    out
+}
+
+/// Runs one case, and tells how its log differs.
+fn run_differs(designs: Vec<vba_projects.Form>, sources: Vec<vba.Source>, move deeds: Vec<Deed>, is_short: bool, log: Vec<str>) -> str {
+    let m = vba.new_machine(new_desk(Forms.new(designs.clone())), sources, "", vba.ASSISTANT, 7)
+    let person = new_person(move deeds)
+    person.is_short = is_short
+    let _outcome = run_all(mut m, mut person, sources, "Main")
+    log_difference(person.log, log)
+}
+
+/// Many runs of one case, see `expect_table` in Rust.
+fn check_table(name: str, forms: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound, vba_projects.Error } {
+    let all = office_fixtures.json("$INTEROP$name.json")?
+    let designs = vba_projects.read_forms(office_fixtures.bytes("$INTEROP$forms.bin")?)?
+    let sources = sources_of(all.get("code")?, all.get("words")?)?
+    let is_short = all.get("is_short")?.as_bool() ?? false
+    let rows = all.get("rows")?
+    let report = ""
+    let wrong: u64 = 0
+    for i in 0..rows.len() {
+        let row = rows.at(i)?
+        let words = texts_of(row.at(0)?)?
+        let own: Vec<vba.Source> = []
+        for s in sources {
+            let text = s.text.clone()
+            for w in 0..words.len() { text = text.replace("@${w + 1}", words[w]) }
+            own.push(vba.Source { name: s.name.clone(), kind: s.kind, text, is_predeclared: s.is_predeclared })
+        }
+        let deeds = deeds_of(all.get("deeds")?)?
+        for d in deeds_of(row.at(1)?)? { deeds.push(d.clone()) }
+        let difference = run_differs(designs, own, move deeds, is_short, (row.at(2)?.as_str() ?? "").split("\n"))
+        if difference.is_empty() { continue }
+        wrong += 1
+        if wrong <= 6 { report.push("${std.text.join(words, " ")}\n$difference") }
+    }
+    if wrong > 0 { report.push("$wrong of ${rows.len()} runs differ.") }
+    let _shown = if wrong > 0 { dbg(report) } else { "" }
+    assert wrong == 0
+}
+
+fn texts_of(v: std.json.Value) -> Vec<str> fails { std.NotFound } {
+    let out: Vec<str> = []
+    for i in 0..v.len() { out.push(v.at(i)?.as_str() ?? "") }
+    out
+}
+
+/// The cases of a file with the forms of another one.
+fn check_cases(name: str, forms: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, std.NotFound, vba_projects.Error } {
+    let all = office_fixtures.json("$INTEROP$name.json")?
+    let designs = vba_projects.read_forms(office_fixtures.bytes("$INTEROP$forms.bin")?)?
+    let report = ""
+    let wrong: u64 = 0
+    for i in 0..all.len() {
+        let one = all.at(i)?
+        let sources = sources_of(one.get("code")?, one.get("words")?)?
+        let is_short = one.get("is_short")?.as_bool() ?? false
+        let difference = run_differs(designs, sources, deeds_of(one.get("deeds")?)?, is_short, texts_of(one.get("log")?)?)
+        if difference.is_empty() { continue }
+        wrong += 1
+        if wrong <= 6 { report.push("${one.get("name")?.as_str() ?? ""}\n$difference") }
+    }
+    if wrong > 0 { report.push("$wrong of ${all.len()} cases differ.") }
+    let _shown = if wrong > 0 { dbg(report) } else { "" }
+    assert wrong == 0
+}
+
+test "every member of every kind does what it does in Rust" {
+    provide { std.sys.Host } { check_cases("members", "kinds")? }
+}
+
+test "every act on every control does what it does in Rust" {
+    provide { std.sys.Host } { check_table("acts", "kinds")? }
+}
+
+test "code that makes trouble in events does what it does in Rust" {
+    provide { std.sys.Host } { check_table("trouble", "small")? }
+}
+
+test "random work with lists does what it does in Rust" {
+    provide { std.sys.Host } { check_table("lists", "lists")? }
+}
+
+test "random work with controls does what it does in Rust" {
+    provide { std.sys.Host } { check_table("controls", "kinds")? }
+}
+
+test "several forms at once do what they do in Rust" {
+    provide { std.sys.Host } { check_table("flows", "small")? }
+}

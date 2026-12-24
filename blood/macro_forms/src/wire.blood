@@ -1,0 +1,102 @@
+/// The texts that go between the machine and the app: one value after the other, with a space after each. A text comes after the number
+/// of its bytes. Readers take the same values in the same order, and trust nothing.
+namespace macro_forms
+
+/// A text of the other side makes no sense.
+@derive(Copy)
+priv struct Garbled {}
+
+priv fn write_whole(mut out: str, n: u64) { std.text.push_u64(mut out, n); out.push(" ") }
+
+priv fn write_number(mut out: str, n: i64) { std.text.push_i64(mut out, n); out.push(" ") }
+
+priv fn write_truth(mut out: str, b: bool) { out.push(if b { "1 " } else { "0 " }) }
+
+priv fn write_size(mut out: str, v: f32) { write_whole(mut out, v.to_bits().to_u64()) }
+
+priv fn write_some(mut out: str, n: Option<u64>) { if n is .Some(own) { write_whole(mut out, own) } else { out.push("- ") } }
+
+priv fn write_text(mut out: str, text: str) {
+    write_whole(mut out, text.len())
+    out.push(text)
+    out.push(" ")
+}
+
+/// Everything until the next space.
+priv fn read_word(text: str, mut at: u64) -> str fails { Garbled } {
+    let end = at
+    while end < text.len() && text.byte(end) != ' ' && end - at < 32 { end += 1 }
+    if end >= text.len() || end == at { fail Garbled {} }
+    if text.byte(end) != ' ' || !text.is_char_boundary(at) { fail Garbled {} }
+    let word = text[at..end].clone()
+    at = end + 1
+    word
+}
+
+priv fn read_number(text: str, mut at: u64) -> i64 fails { Garbled } {
+    let word = read_word(text, mut at)?
+    std.num.parse_i64(word) catch { std.Malformed { .. } => { fail Garbled {} }, std.Overflow { .. } => { fail Garbled {} } }
+}
+
+priv fn read_whole(text: str, mut at: u64) -> u64 fails { Garbled } {
+    let word = read_word(text, mut at)?
+    std.num.parse_u64(word) catch { std.Malformed { .. } => { fail Garbled {} }, std.Overflow { .. } => { fail Garbled {} } }
+}
+
+/// A whole number that is not larger than another one.
+priv fn read_up_to(text: str, mut at: u64, most: u64) -> u64 fails { Garbled } {
+    let n = read_whole(text, mut at)?
+    if n > most { fail Garbled {} }
+    n
+}
+
+priv fn read_u32(text: str, mut at: u64) -> u32 fails { Garbled } { read_up_to(text, mut at, 0xffff_ffff)?.to_u32() }
+
+priv fn read_u16(text: str, mut at: u64) -> u16 fails { Garbled } { read_up_to(text, mut at, 0xffff)?.to_u16() }
+
+priv fn read_u8(text: str, mut at: u64) -> u8 fails { Garbled } { read_up_to(text, mut at, 0xff)?.to_u8() }
+
+priv fn read_i32(text: str, mut at: u64) -> i32 fails { Garbled } {
+    let n = read_number(text, mut at)?
+    if n < -2_147_483_648 || n > 2_147_483_647 { fail Garbled {} }
+    n.to_i32()
+}
+
+priv fn read_i16(text: str, mut at: u64) -> i16 fails { Garbled } {
+    let n = read_number(text, mut at)?
+    if n < -32_768 || n > 32_767 { fail Garbled {} }
+    n.to_i16()
+}
+
+priv fn read_truth(text: str, mut at: u64) -> bool fails { Garbled } { read_up_to(text, mut at, 1)? == 1 }
+
+/// A number that is not infinite.
+priv fn read_size(text: str, mut at: u64) -> f32 fails { Garbled } {
+    let v = std.f32.from_bits(read_u32(text, mut at)?)
+    if !(std.f32.abs(v) <= 3.4e38) { fail Garbled {} }
+    v
+}
+
+priv fn read_some(text: str, mut at: u64) -> Option<u64> fails { Garbled } {
+    if at + 1 < text.len() { if text.byte(at) == '-' && text.byte(at + 1) == ' ' { at += 2; return .None } }
+    .Some(read_whole(text, mut at)?)
+}
+
+/// Whether a number is one of a letter.
+priv fn is_letter(n: u64) -> bool { n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) }
+
+priv fn read_letter(text: str, mut at: u64) -> Option<u32> fails { Garbled } {
+    let .Some(n) = read_some(text, mut at)? else { return .None }
+    if !is_letter(n) { fail Garbled {} }
+    .Some(n.to_u32())
+}
+
+priv fn read_text(text: str, mut at: u64) -> str fails { Garbled } {
+    let length = read_whole(text, mut at)?
+    if length >= text.len() - at { fail Garbled {} }
+    let end = at + length
+    if !text.is_char_boundary(at) || !text.is_char_boundary(end) || text.byte(end) != ' ' { fail Garbled {} }
+    let own = text[at..end].clone()
+    at = end + 1
+    own
+}

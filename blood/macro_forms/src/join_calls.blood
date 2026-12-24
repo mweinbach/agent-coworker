@@ -1,0 +1,145 @@
+/// What an application passes on to its forms. See [[HasForms]] for how the two are joined.
+namespace macro_forms
+
+/// For [[vba.Application.is_own]]: whether a name in the module of a form means a control or a member of the form. `name` is in lower case.
+pub fn is_own(f: Forms, module: str, name: str) -> bool {
+    let .Some(design) = f.design_names.get_cloned(std.text.lower(module)) else { return false }
+    is_form_member(name) || f.designs[design].names.contains(name)
+}
+
+/// For [[vba.Application.is_class]]: the types that a macro can give variables for controls.
+pub fn is_class(name: str) -> bool {
+    match name {
+        "userform" | "control" | "controls" | "label" | "textbox" | "combobox" | "listbox" | "checkbox" | "optionbutton" => true
+        "togglebutton" | "commandbutton" | "frame" | "multipage" | "pages" | "page" | "tabstrip" | "tabs" | "tab" | "scrollbar" => true
+        "spinbutton" | "image" | "returnboolean" | "returninteger" | "stdfont" | "newfont" => true
+        _ => false
+    }
+}
+
+/// For [[vba.Application.is_a]], with a thing of [[is_ours]].
+pub fn is_a<A: vba.Application + HasForms>(m: vba.Machine<A>, thing: vba.Thing, class: str) -> bool {
+    if class == "object" || (class == "control" && thing.kind == CONTROL) { return true }
+    if thing.kind == FONT && (class == "stdfont" || class == "newfont") { return true }
+    thing.kind != USER_FORMS && thing_type(m, thing).eq_ignore_ascii_case(class)
+}
+
+/// For [[vba.Application.type_name]], with a thing of [[is_ours]].
+pub fn type_name<A: vba.Application + HasForms>(m: vba.Machine<A>, thing: vba.Thing) -> str { thing_type(m, thing) }
+
+/// For [[vba.Application.get]], with a thing of [[is_ours]].
+pub fn get<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    if thing.kind == USER_FORMS { return user_forms_get(mut m, ask, name, mut args)? }
+    if thing.kind == RETURN_BOOLEAN || thing.kind == RETURN_INTEGER { return returned_get(m, thing, name)? }
+    let .Some(slot) = slot_of(HasForms.forms(m), thing.id) else { fail vba.Fault.new(424) }
+    begin_work(mut m, slot)
+    let result = try thing_get(mut m, ask, slot, thing, name, mut args)
+    end_work(mut m, slot)
+    result?
+}
+
+/// For [[vba.Application.put]], with a thing of [[is_ours]].
+pub fn put<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, mut args: vba.Args, value: vba.Value
+) fails { vba.Fault } {
+    if thing.kind == RETURN_BOOLEAN || thing.kind == RETURN_INTEGER { return returned_put(mut m, ask, thing, name, value)? }
+    let .Some(slot) = slot_of(HasForms.forms(m), thing.id) else { fail vba.Fault.new(if thing.kind == USER_FORMS { 438 } else { 424 }) }
+    begin_work(mut m, slot)
+    let result = try thing_put(mut m, ask, slot, thing, name, mut args, value)
+    end_work(mut m, slot)
+    result?
+}
+
+/// For [[vba.Application.items]], with a thing of [[is_ours]].
+pub fn items<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, thing: vba.Thing
+) -> Vec<vba.Value> fails { vba.Fault } {
+    if thing.kind == USER_FORMS { return owners(HasForms.forms(m)) }
+    let .Some(slot) = slot_of(HasForms.forms(m), thing.id) else { fail vba.Fault.new(438) }
+    thing_items(mut m, ask, slot, thing)?
+}
+
+/// For [[vba.Application.is_function]]: `Load`, `Unload`, and `UserForms`.
+pub fn is_function(name: str) -> bool { name == "load" || name == "unload" || name == "userforms" }
+
+/// For [[vba.Application.call]], with a name of [[is_function]].
+pub fn call<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    if name == "userforms" {
+        if args.is_empty() { return m.heap.new_thing(vba.Thing { kind: USER_FORMS }) }
+        return user_forms_get(mut m, ask, "", mut args)?
+    }
+    let given = args.bind(["object"])?
+    load_or_unload(mut m, ask, given[0], name == "load")?
+    .Empty
+}
+
+/// For [[vba.Application.new_form]].
+pub fn new_form<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, module: str, object: u32, is_default: bool
+) -> vba.Thing fails { vba.Fault } {
+    load_new(mut m, ask, module, object, is_default)?
+}
+
+/// For [[vba.Application.do_events]]. An application also calls it when a macro is done and before [[vba.finish]], so that forms that stay
+/// open get the answers that are left.
+pub fn do_events<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { let_forms_work(mut m, ask)? }
+
+/// For [[vba.Application.publish]]. It gives the app the open forms, when something changed. An application also calls it when a macro or an
+/// event is done, and before [[vba.finish]], since what a form shows is part of what was done.
+pub fn publish<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { publish_forms(mut m, ask, .Now)? }
+
+/// For [[vba.Application.dropped]], with a thing of [[is_ours]].
+pub fn dropped<A: vba.Application + HasForms>(mut m: vba.Machine<A>, thing: vba.Thing) {
+    change(mut m) { (mut f: Forms, mut h: vba.Heap) -> () => { drop_thing(mut f, mut h, thing) } }
+}
+
+priv fn drop_thing(mut f: Forms, mut h: vba.Heap, thing: vba.Thing) {
+    if thing.kind == USER_FORMS { return }
+    if thing.kind == RETURN_BOOLEAN || thing.kind == RETURN_INTEGER {
+        let at = thing.id.to_u64()
+        if at < f.returned.len() && f.returned[at].is_used {
+            f.returned[at].is_used = false
+            f.free_returned.push(thing.id)
+        }
+        return
+    }
+    let .Some(slot) = slot_of(f, thing.id) else { return }
+    if thing.kind == FORM {
+        f.slots[slot].owner = vba.NONE
+        leave_loaded(mut f, slot)
+        if f.slots[slot].stage.is_shown() { f.changes += 1 }
+    }
+    end_use(mut f, mut h, slot)
+}
+
+/// For [[vba.Application.forget]]: the End statement closes all forms without a word.
+pub fn forget<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    // The values of the macro are gone already.
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () =>
+        f.slots.clear()
+        f.free_slots.clear()
+        f.places = Map.new()
+        f.loaded.clear()
+        f.returned.clear()
+        f.free_returned.clear()
+        f.changes += 1
+    }
+    publish_forms(mut m, ask, .Now)?
+}
+
+/// Closes all forms without asking or telling their code, and tells the app. An application calls it after a macro or an action in a form that
+/// failed, but not after an event, since a form that was open besides stays.
+pub fn close_all<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply) {
+    change(mut m) { (mut f: Forms, mut h: vba.Heap) -> () => { close_forms(mut f, mut h) } }
+    let _told = try publish_forms(mut m, ask, .Now)
+}
+
+/// Runs what a person did in a form that is open while no macro runs. [[vba.begin]] comes before it, and [[publish]] and [[vba.finish]] after it.
+/// An action for something that is gone does nothing.
+pub fn act_on<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, action: Action) fails { vba.Fault } {
+    act(mut m, ask, action)?
+}

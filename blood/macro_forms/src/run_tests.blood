@@ -1,0 +1,382 @@
+/// Forms, with a person who does one thing after the other in them.
+namespace macro_forms
+
+struct Shown { outcome: Result<(), vba.Fault>, person: Person, machine: vba.Machine<Desk> }
+
+fn Shown.lines(s: Shown) -> str { std.text.join(s.person.lines, " ") }
+
+/// What was printed, with one space between the words.
+fn Shown.words(s: Shown) -> str { std.text.join([w.clone() for w in s.lines().split(" ") if !w.is_empty()], " ") }
+
+/// The failure as text, or nothing.
+fn Shown.failure(s: Shown) -> str { if s.outcome is .Err(fault) { fault.shown() } else { "" } }
+
+fn Shown.cell(s: Shown, name: str) -> str {
+    let .Some(at) = place_of(name) else { return "?" }
+    let .Some(cell) = s.machine.app.cells.get_cloned(at) else { return "" }
+    match cell { .Number(n) => "${n.to_i64()}", .Truth(b) => if b { "TRUE" } else { "FALSE" }, .Text(t) => t }
+}
+
+fn Shown.value(s: Shown, name: str) -> str {
+    if s.person.screen.forms.is_empty() { return "no form" }
+    let .Some(p) = s.person.screen.forms[0].named(name) else { return "no control" }
+    p.control.value.clone()
+}
+
+fn control(name: str, move kind: vba_projects.ControlKind, tab_index: i16) -> vba_projects.Control {
+    let c = vba_projects.Control.new(name, move kind)
+    c.width = 72.0
+    c.height = 18.0
+    c.tab_index = tab_index
+    c
+}
+
+fn text_box(name: str, tab_index: i16) -> vba_projects.Control { control(name, .TextBox(vba_projects.TextBox {}), tab_index) }
+
+fn button(name: str, tab_index: i16) -> vba_projects.Control {
+    let c = control(name, .CommandButton(vba_projects.CommandButton {}), tab_index)
+    c.caption = name.clone()
+    c
+}
+
+fn combo(name: str, tab_index: i16) -> vba_projects.Control { control(name, .ComboBox(vba_projects.List {}), tab_index) }
+
+fn list_box(name: str, tab_index: i16) -> vba_projects.Control { control(name, .ListBox(vba_projects.List {}), tab_index) }
+
+fn check_box(name: str, tab_index: i16) -> vba_projects.Control {
+    let c = control(name, .CheckBox(vba_projects.Choice {}), tab_index)
+    c.value = "0"
+    c
+}
+
+fn option(name: str, tab_index: i16) -> vba_projects.Control {
+    let c = control(name, .OptionButton(vba_projects.Choice {}), tab_index)
+    c.value = "0"
+    c
+}
+
+fn form(move controls: Vec<vba_projects.Control>) -> vba_projects.Form {
+    vba_projects.Form { name: "Entry", caption: "New order", width: 200.0, height: 150.0, controls }
+}
+
+fn typed_text(text: str) -> Act { .Text { text: text.clone(), start: text.len(), length: 0 } }
+
+fn key(code: i32, letter: Option<u32>) -> Act { .Key(Press { code, letter }) }
+
+const WATCHER: str = "Public WithEvents Button As MSForms.CommandButton\nPrivate Sub Button_Click()\nDebug.Print \"class \" & Button.Caption\nEnd Sub"
+
+fn new_table(form: vba_projects.Form, sources: Vec<vba.Source>) -> vba.Machine<Desk> { vba.new_machine(new_desk(Forms.new([form.clone()])), sources, "", vba.ASSISTANT, 7) }
+
+fn run_with(form: vba_projects.Form, form_code: str, code: str, move deeds: Vec<Deed>) -> Shown {
+    let sources: Vec<vba.Source> = [
+        vba.Source { name: "Entry", kind: .Form, text: form_code.clone(), is_predeclared: true }, vba.Source { name: "Watcher", kind: .Class, text: WATCHER.clone() }
+        vba.Source { name: "Module1", text: code.clone() }
+    ]
+    let m = new_table(form, sources)
+    let person = new_person(move deeds)
+    let outcome = run_all(mut m, mut person, sources, "Main")
+    Shown { outcome, person, machine: m }
+}
+
+/// Shows the form with `Entry.Show`.
+fn show(form: vba_projects.Form, form_code: str, move deeds: Vec<Deed>) -> Shown { run_with(form, form_code, "Sub Main()\nEntry.Show\nEnd Sub", move deeds) }
+
+const ORDER: str = "Private Sub UserForm_Initialize()
+    City.AddItem \"Rome\"
+    City.AddItem \"Oslo\"
+    Me.Caption = \"Order \" & Format(7, \"000\")
+    Amount = 1
+End Sub
+Private Sub OK_Click()
+    If Trim(Customer.Value) = \"\" Then
+        MsgBox \"Type a name.\"
+        Customer.SetFocus
+        Exit Sub
+    End If
+    Cells(2, 1) = Customer.Text
+    Cells(2, 2) = City
+    Cells(2, 3) = CLng(Amount.Text) * 2
+    Cells(2, 4) = Rush.Value
+    Unload Me
+End Sub"
+
+fn order() -> vba_projects.Form { form([text_box("Customer", 0), combo("City", 1), text_box("Amount", 2), check_box("Rush", 3), button("OK", 4)]) }
+
+test "a form takes an order" {
+    let shown = show(order(), ORDER, [
+        deed("OK", .Click), deed("Customer", typed_text("Ada")), deed("City", .Choose(.Some(1))), deed("Amount", typed_text("21")), deed("Rush", .Click)
+        deed("OK", .Click)
+    ])
+    assert shown.failure() == ""
+    assert shown.person.messages == ["Type a name."]
+    assert [shown.cell("A2"), shown.cell("B2"), shown.cell("C2"), shown.cell("D2")] == ["Ada", "Oslo", "42", "TRUE"]
+    assert shown.person.screen.forms.is_empty()
+}
+
+test "the app gets what a form shows" {
+    // Nobody goes on, so the macro can't either. The forms close then, so this looks at what was drawn before.
+    let shown = show(order(), ORDER, [deed("Customer", typed_text("Ada"))])
+    assert shown.failure().contains("The form \"Entry\" waits for a person.")
+    if shown.outcome is .Err(fault) { assert fault.kind == .Limit }
+    let log = std.text.join(shown.person.log, "\n")
+    assert log.contains("0: [Entry] [Order 007] [] 800/4 600/4 0/4 0/4 1 true true false")
+    assert log.contains("0 Customer value: [Ada] - [] 0 3+0 false false false")
+    assert log.contains("0 Amount value: [1]")
+    assert log.contains("0 City rows: [] Rome;Oslo\n")
+    assert log.contains("0 focus: Customer")
+    assert shown.person.screen.forms.is_empty()
+}
+
+test "events follow the focus" {
+    let code = "Private Sub UserForm_Initialize()\nDebug.Print \"init\"\nEnd Sub
+Private Sub UserForm_Activate()\nDebug.Print \"active\"\nEnd Sub
+Private Sub A_Enter()\nDebug.Print \"enterA\"\nEnd Sub
+Private Sub A_Change()\nDebug.Print \"changeA\"\nEnd Sub
+Private Sub A_BeforeUpdate(ByVal Cancel As MSForms.ReturnBoolean)
+    Debug.Print \"beforeA\"
+    If A.Text = \"bad\" Then Cancel = True
+End Sub
+Private Sub A_AfterUpdate()\nDebug.Print \"afterA\"\nEnd Sub
+Private Sub A_Exit(ByVal Cancel As MSForms.ReturnBoolean)\nDebug.Print \"exitA\"\nEnd Sub
+Private Sub B_Enter()\nDebug.Print \"enterB\"\nEnd Sub
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    Debug.Print \"close\" & CloseMode
+    If B.Text = \"\" Then Cancel = True
+End Sub
+Private Sub UserForm_Terminate()\nDebug.Print \"end\"\nEnd Sub"
+    let shown = show(form([text_box("A", 0), text_box("B", 1)]), code, [
+        deed("A", typed_text("bad")), deed("B", .Focus), deed("A", typed_text("good")), deed("B", .Focus), deed("", .Close), deed("B", typed_text("x")), deed("", .Close)
+    ])
+    assert shown.failure() == ""
+    assert shown.lines() == "init active enterA changeA beforeA changeA beforeA afterA exitA enterB close0 close0 end"
+}
+
+test "a hidden form keeps its answers" {
+    let code = "Sub Main()
+        Dim f As Entry
+        Set f = New Entry
+        f.Tag = \"mine\"
+        f.Show
+        Debug.Print f.Customer.Value, f.Tag, UserForms.Count, f.Visible
+        Unload f
+        Set f = Nothing
+        Debug.Print UserForms.Count, Entry.Customer.Value = \"\"
+    End Sub"
+    let own = "Private Sub OK_Click()\nMe.Hide\nEnd Sub\nPrivate Sub UserForm_Terminate()\nDebug.Print \"gone\"\nEnd Sub"
+    let shown = run_with(order(), own, code, [deed("Customer", typed_text("Ada")), deed("OK", .Click)])
+    assert shown.failure() == ""
+    assert shown.words() == "Ada mine 1 False gone 0 True"
+}
+
+test "only one option of a group is on" {
+    let frame = control("Box", .Frame(vba_projects.Surface {}), 2)
+    frame.children = [option("C", 0), option("D", 1)]
+    let code = "Private Sub UserForm_Initialize()\nA = True\nC = True\nBoth.TripleState = True\nEnd Sub
+Private Sub A_Change()\nDebug.Print \"A\" & A.Value\nEnd Sub
+Private Sub B_Click()\nDebug.Print \"B\" & B\nEnd Sub
+Private Sub Both_Click()\nDebug.Print \"Both\" & IsNull(Both)\nEnd Sub
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)\nDebug.Print A; B; C; D\nEnd Sub"
+    let shown = show(form([option("A", 0), option("B", 1), frame, check_box("Both", 3)]), code, [
+        deed("B", .Click), deed("B", .Click), deed("Both", .Click), deed("Both", .Click), deed("", .Close)
+    ])
+    assert shown.lines() == "ATrue AFalse BTrue BothFalse BothTrue FalseTrueTrueFalse"
+}
+
+test "lists are filled and read" {
+    let many = control("Many", .ListBox(vba_projects.List { multi_select: .Multi }), 1)
+    let linked = control("Linked", .ComboBox(vba_projects.List { column_count: 2, bound_column: 2, column_heads: true }), 2)
+    linked.row_source = "Data!H2:I4"
+    linked.control_source = "Data!F1"
+    let code = "Private Sub UserForm_Initialize()
+    One.List = Array(\"a\", \"b\", \"c\")
+    One.AddItem \"first\", 0
+    One.RemoveItem 2
+    One.List(1, 1) = \"second column\"
+    Many.List = Range(\"H2:I4\").Value
+    Many.Selected(2) = True
+    Debug.Print One.ListCount, One.List(1), One.Column(1, 1), One.ListIndex, IsNull(One)
+End Sub
+Private Sub One_Click()\nDebug.Print \"click \" & One.Value & One.ListIndex\nEnd Sub
+Private Sub OK_Click()
+    Dim i As Long, found As String
+    For i = 0 To Many.ListCount - 1
+        If Many.Selected(i) Then found = found & Many.List(i, 0) & Many.List(i, 1)
+    Next
+    Debug.Print found, Linked.Value, Linked.Text, Linked.ListIndex
+    One.ListIndex = 0
+    On Error Resume Next
+    Linked.AddItem \"x\"
+    Debug.Print Err.Number
+    One.ListIndex = 9
+    Debug.Print Err.Number
+End Sub"
+    let shown = show(form([list_box("One", 0), many, linked, button("OK", 3)]), code, [
+        deed("One", .Choose(.Some(1))), deed("Many", .ChooseMany { rows: [0, 2], row: 0 }), deed("Linked", .Choose(.Some(1))), deed("OK", .Click), deed("", .Close)
+    ])
+    assert shown.words() == "3 a second column -1 True click a1 Pears2Figs5 3 Apples 1 click first0 70 380"
+    // The chosen price went to its cell when the focus left the box.
+    assert shown.cell("F1") == "3"
+}
+
+test "typing finds rows, and going to a box selects its text" {
+    let city = control("City", .ComboBox(vba_projects.List { match_entry: .Complete }), 0)
+    let names = control("Names", .ListBox(vba_projects.List { match_entry: .FirstLetter }), 1)
+    let note = text_box("Note", 2)
+    note.value = "old"
+    let area = control("Area", .Unknown(vba_projects.REF_EDIT.clone()), 3)
+    let code = "Private Sub UserForm_Initialize()
+    City.List = Array(\"Oslo\", \"Paris\", \"Porto\")
+    Names.List = Array(\"Ada\", \"Bob\", \"Bea\")
+End Sub
+Private Sub City_Change()\nDebug.Print City.Text & City.SelStart & City.SelLength\nEnd Sub
+Private Sub Names_Change()\nDebug.Print Names.Text\nEnd Sub
+Private Sub OK_Click()\nDebug.Print Note.Text, Area.Text\nEnd Sub"
+    let shown = show(form([city, names, note, area, button("OK", 4)]), code, [
+        deed("City", key(80, .Some('p'))), deed("City", key(79, .Some('o')))
+        // This takes the letters away that were not typed, and they do not come back.
+        deed("City", key(8, .None)), deed("City", key(9, .None)), deed("Names", key(66, .Some('b'))), deed("Names", key(66, .Some('b')))
+        deed("Names", key(66, .Some('b'))), deed("Names", key(9, .None)), deed("Note", key(78, .Some('n'))), deed("Area", typed_text("$$A$$1:$$B$$2"))
+        deed("OK", .Click), deed("", .Close)
+    ])
+    assert shown.words() == "Paris14 Porto23 Po20 Bob Bea Bob n $$A$$1:$$B$$2"
+}
+
+test "keys go through code first" {
+    let ok = control("OK", .CommandButton(vba_projects.CommandButton { is_default: true }), 2)
+    let cancel = control("No", .CommandButton(vba_projects.CommandButton { is_cancel: true }), 3)
+    let code = "Private Sub Digits_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    If KeyAscii < 48 Or KeyAscii > 57 Then KeyAscii = 0
+End Sub
+Private Sub Upper_KeyPress(ByVal KeyAscii As MSForms.ReturnInteger)
+    KeyAscii = Asc(UCase(Chr(KeyAscii)))
+End Sub
+Private Sub Upper_KeyDown(ByVal KeyCode As MSForms.ReturnInteger, ByVal Shift As Integer)
+    If KeyCode = vbKeyF2 Then Upper = \"help\"
+End Sub
+Private Sub OK_Click()\nDebug.Print \"ok \" & Digits & Upper\nEnd Sub
+Private Sub No_Click()\nUnload Me\nEnd Sub"
+    let shown = show(form([text_box("Digits", 0), text_box("Upper", 1), ok, cancel]), code, [
+        deed("Digits", key(65, .Some('a'))), deed("Digits", key(55, .Some('7'))), deed("Digits", key(56, .Some('8'))), deed("Digits", key(9, .None))
+        deed("Upper", key(66, .Some('b'))), deed("Upper", key(67, .Some('c'))), deed("Upper", key(8, .None)), deed("Upper", key(13, .None))
+        deed("Upper", key(113, .None)), deed("Upper", key(13, .None)), deed("Upper", key(27, .None))
+    ])
+    assert shown.failure() == ""
+    assert shown.lines() == "ok 78B ok 78help"
+}
+
+test "controls are added while a macro runs" {
+    let code = "Dim watchers As New Collection
+Private Sub UserForm_Initialize()
+    Dim i As Long, w As Watcher, c As MSForms.Control, b As MSForms.CommandButton
+    For i = 1 To 3
+        Set b = Me.Controls.Add(\"Forms.CommandButton.1\", \"Dyn\" & i, True)
+        b.Caption = \"Button \" & i
+        b.Top = 20 * i
+        Set w = New Watcher
+        Set w.Button = b
+        watchers.Add w
+    Next
+    For Each c In Me.Controls
+        If TypeName(c) = \"CommandButton\" Then c.Width = 50
+        If TypeOf c Is MSForms.TextBox Then c.Text = c.Name
+    Next
+    Me.Controls.Remove \"Dyn3\"
+    Debug.Print Controls.Count, Me(\"Dyn2\").Top, Controls(0).Name
+End Sub"
+    let shown = show(form([text_box("A", 0)]), code, [deed("Dyn2", .Click), deed("Dyn1", .Click)])
+    assert shown.words() == "3 40 A class Button 2 class Button 1"
+    let log = std.text.join(shown.person.log, "\n")
+    assert log.contains("0 order: A Dyn1 Dyn2\n")
+    assert log.contains("0 Dyn1: CommandButton on - 0/4 80/4 200/4 ")
+    assert log.contains("0 A value: [A]")
+}
+
+fn page_box() -> vba_projects.Control {
+    let pages = control("Pages", .MultiPage(vba_projects.MultiPage { tabs: vba_projects.TabLook { selected: .Some(0) } }), 0)
+    for name in ["First", "Second"] {
+        let page = vba_projects.Control.new(name, .Page(vba_projects.Page {}))
+        page.caption = name.clone()
+        page.children = [text_box("On$name", 0)]
+        pages.children.push(page)
+    }
+    pages
+}
+
+test "pages, tabs, bars, and spins have values" {
+    let strip = vba_projects.TabStrip { tabs: [vba_projects.Tab { name: "Tab1", caption: "Tab1" }, vba_projects.Tab { name: "Tab2", caption: "Tab2" }] }
+    let spin = vba_projects.Range.spin_button()
+    spin.max = 5
+    spin.value = 4
+    let own = form([
+        page_box(), control("Strip", .TabStrip(strip), 1), control("Bar", .ScrollBar(vba_projects.Range {}), 2), control("Spin", .SpinButton(spin), 3)
+        control("Shown", .Label, 4)
+    ])
+    let code = "Private Sub Pages_Change()\nDebug.Print \"page\" & Pages.Value & Pages.SelectedItem.Caption\nEnd Sub
+Private Sub Strip_Click(ByVal Index As Long)\nDebug.Print \"tab\" & Index & Strip.SelectedItem.Caption\nEnd Sub
+Private Sub Bar_Scroll()\nShown.Caption = \"at \" & Bar.Value\nEnd Sub
+Private Sub Bar_Change()\nDebug.Print \"bar\" & Bar\nEnd Sub
+Private Sub Spin_Change()\nDebug.Print \"spin\" & Spin\nEnd Sub
+Private Sub Spin_SpinUp()\nDebug.Print \"up\"\nEnd Sub
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)\nDebug.Print Shown.Caption; OnSecond.Text\nEnd Sub"
+    let shown = show(own, code, [
+        deed("OnSecond", typed_text("not open yet")), deed("Pages", .Tab(1)), deed("OnSecond", typed_text("yes")), deed("Strip", .Tab(1))
+        deed("Bar", .Slide { value: 40, is_moving: true }), deed("Bar", .Slide { value: 50, is_moving: true }), deed("Bar", .Slide { value: 50, is_moving: false })
+        deed("Spin", .Step { is_up: true }), deed("Spin", .Step { is_up: true }), deed("", .Close)
+    ])
+    assert shown.lines() == "page1Second tab1Tab2 bar50 spin5 up up at 50yes"
+}
+
+test "an error in a form is not lost" {
+    let code = "Private Sub OK_Click()\nDebug.Print 1 / 0\nEnd Sub"
+    let main = "Sub Main()\nOn Error Resume Next\nEntry.Show\nRange(\"A1\") = 1\nEnd Sub"
+    let shown = run_with(order(), code, main, [deed("OK", .Click)])
+    let .Err(fault) = shown.outcome else { panic_with("no error"); return }
+    assert fault.number == 11 && fault.kind == .Error
+    let .Some(place) = fault.place else { panic_with("no place"); return }
+    assert place.module == "Entry"
+    assert shown.cell("A1") == ""
+}
+
+fn panic_with(why: str) { assert why == "" }
+
+test "unknown controls and missing designs say so" {
+    let own = form([control("Calendar1", .Unknown("{8E27C92E-1264-101C-8A2F-040224009C02}"), 0)])
+    let shown = show(own, "Private Sub UserForm_Initialize()\nCalendar1.Left = 5\nCalendar1.Month = 3\nEnd Sub", [])
+    assert shown.failure().contains("controls of other makers")
+    own.name = "Another"
+    assert show(own, "", []).failure().contains("no design")
+}
+
+/// A form that leaves the workbook usable shows its progress, and works on after the macro.
+test "a modeless form stays open" {
+    let own = form([control("Bar", .Label, 0), button("Add", 1)])
+    let code = "Private Sub Add_Click()\nRange(\"A1\") = Range(\"A1\") + 1\nBar.Caption = Range(\"A1\").Text\nEnd Sub"
+    let main = "Sub Main()
+        Dim i As Long
+        Entry.Show vbModeless
+        For i = 1 To 3
+            Entry.Bar.Width = i * 10
+            Entry.Repaint
+        Next
+        Entry.Bar.Caption = \"done\"
+    End Sub"
+    let first = run_with(own, code, main, [])
+    assert first.failure() == ""
+    assert first.person.count == 5
+    let .Some(bar) = first.person.screen.forms[0].named("Bar") else { panic_with("no bar"); return }
+    assert bar.control.caption == "done"
+    let shown = run_with(own, code, main, [deed("Add", .Click), deed("Add", .Click)])
+    assert shown.failure() == ""
+    assert shown.cell("A1") == "2"
+    let .Some(again) = shown.person.screen.forms[0].named("Bar") else { panic_with("no bar"); return }
+    assert again.control.caption == "2"
+    assert run_with(own, code, main, [deed("", .Close)]).person.screen.forms.is_empty()
+}
+
+test "widths of columns are read" {
+    assert widths_of("ColumnWidths", "50;0;1 in")? == [.Some(50.0), .Some(0.0), .Some(72.0)]
+    assert widths_of("ColumnWidths", "20 pt;;-1")? == [.Some(20.0), .None, .None]
+    assert widths_of("ColumnWidths", "")?.is_empty()
+    assert (try widths_of("ColumnWidths", "5 miles")).is_err()
+    assert widths_text([.Some(20.0), .None]) == "20 pt;"
+}

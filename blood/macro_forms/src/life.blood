@@ -1,0 +1,371 @@
+/// Loads, shows, hides, and unloads forms, and waits while one is open.
+namespace macro_forms
+
+/// While a macro works, the app gets the forms at most this often, in milliseconds.
+const BETWEEN_VIEWS: u64 = 30
+/// More forms than this are not kept in memory at once.
+const MAX_FORMS: u64 = 200
+/// So many answers of the person are taken at once while a macro works. The others wait for the next time.
+const MAX_ACTIONS: u64 = 1_000
+
+/// How a form was closed, as QueryClose gets it.
+const BY_PERSON: i16 = 0
+const BY_CODE: i16 = 1
+
+/// Loads a form for an object of its module. The machine runs its UserForm_Initialize afterwards.
+priv fn load_new<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, module: str, object: u32, is_default: bool
+) -> vba.Thing fails { vba.Fault } {
+    let f = HasForms.forms(m)
+    if f.loaded.len() >= MAX_FORMS { fail vba.Fault.limit("The macro loads too many forms.") }
+    let lower = std.text.lower(module)
+    let .Some(design) = f.design_names.get_cloned(lower) else { fail vba.Fault.with(424, "The file has no design for the form \"$module\".") }
+    if f.designs[design].form.error is .Some(error) { fail vba.Fault.with(424, "The form \"$module\" cannot be used: $error") }
+    let place = vba.form_module(m, lower) ?? 0
+    let slot = edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<u64, vba.Fault> =>
+        f.changes += 1
+        let made = try add_state(mut f, mut h, design, place, object)
+        if made is .Ok(slot) {
+            f.slots[slot].is_default = is_default
+            f.loaded.push(slot)
+        }
+        made
+    }?
+    let filled = try fill_form(mut m, ask, slot)
+    if filled is .Err(fault) {
+        change(mut m) { (mut f: Forms, mut h: vba.Heap) -> () =>
+            f.slots[slot].owner = vba.NONE
+            end_use(mut f, mut h, slot)
+        }
+        fail fault
+    }
+    vba.Thing { kind: FORM, id: form_at(m, slot).id }
+}
+
+/// Gives the controls what cells and their designer have for them.
+priv fn fill_form<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64) fails { vba.Fault } {
+    find_all_wants(mut m, ask, slot)?
+    take_rows(mut m, ask, slot)?
+    for i in 0..form_at(m, slot).used {
+        let at = i.to_u32()
+        if part_at(m, slot, at).class.shows_rows() {
+            edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> => try choose_designed(mut p, mut h) }?
+        }
+        if !part_at(m, slot, at).control.control_source.is_empty() { take_cell(mut m, ask, slot, at)? }
+    }
+}
+
+/// Gives a control the value of its cell.
+priv fn take_cell<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32) fails { vba.Fault } {
+    let source = plain_source(part_at(m, slot, at).control.control_source)
+    let cell = HasForms.source_value(mut m, ask, source)?
+    let value = vba.plain(mut m, ask, cell)?
+    // A cell with something that the control cannot show leaves the control as it is.
+    let _kept = try edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<bool, vba.Fault> => try put_value(mut p, h, value) }
+}
+
+/// Chooses the row with the value that a list has from its designer.
+priv fn choose_designed(mut p: Part, mut h: vba.Heap) fails { vba.Fault } {
+    h.charge(row_count(p) / 16)?
+    p.row = if p.control.value.is_empty() { .None } else { row_of(p, h, p.control.value, .ByValue) }
+    rows_changed(mut p)
+}
+
+/// Fills the lists that show cells.
+priv fn take_rows<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64) fails { vba.Fault } {
+    let stamp = HasForms.cells_stamp(m)
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () => { f.slots[slot].stamp = .Some(stamp) } }
+    for i in 0..form_at(m, slot).used { take_rows_of(mut m, ask, slot, i.to_u32())? }
+}
+
+priv fn take_rows_of<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32) fails { vba.Fault } {
+    let p = part_at(m, slot, at)
+    if p.control.row_source.is_empty() || p.is_removed || !p.class.shows_rows() { return }
+    let source = plain_source(p.control.row_source)
+    let has_heads = p.list.column_heads
+    // Cells that are gone leave the list as it is.
+    let .Some(rows) = HasForms.source_rows(mut m, ask, source, has_heads)? else { return }
+    edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> => try show_rows(mut p, mut h, rows.value, rows.heads) }?
+}
+
+priv fn show_rows(mut p: Part, mut h: vba.Heap, value: vba.Value, heads: Vec<str>) fails { vba.Fault } {
+    link_rows(mut p.rows, mut h, value, heads)?
+    rows_changed(mut p)
+}
+
+// What code wants to know about.
+
+/// Which events any variable declared WithEvents listens to, whatever control it has.
+priv fn heard_anywhere<A: vba.Application + HasForms>(m: vba.Machine<A>) -> Wants {
+    Wants {
+        keys: vba.has_event_procedure(m, "keydown") || vba.has_event_procedure(m, "keypress") || vba.has_event_procedure(m, "keyup")
+        mouse: vba.has_event_procedure(m, "mousedown") || vba.has_event_procedure(m, "mouseup")
+        moves: vba.has_event_procedure(m, "mousemove")
+    }
+}
+
+priv fn wants_of<A: vba.Application + HasForms>(m: vba.Machine<A>, slot: u64, at: u32, others: Wants) -> Wants {
+    let p = part_at(m, slot, at)
+    let owner = form_at(m, slot).owner
+    let name = std.text.lower(p.control.name)
+    Wants {
+        keys: p.class.takes_focus() && (others.keys || hears(m, owner, name, ["keydown", "keypress", "keyup"]))
+        mouse: others.mouse || hears(m, owner, name, ["mousedown", "mouseup"])
+        moves: p.class != .Unknown && (others.moves || hears(m, owner, name, ["mousemove"]))
+    }
+}
+
+priv fn hears<A: vba.Application + HasForms>(m: vba.Machine<A>, owner: u32, name: str, events: [str]) -> bool {
+    if owner == vba.NONE { return false }
+    for event in events { if vba.own_listener(m, owner, "${name}_$event").is_some() { return true } }
+    false
+}
+
+priv fn find_all_wants<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64) fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, form_at(m, slot).used * 4 + 32)?
+    let others = heard_anywhere(m)
+    let all: Vec<Wants> = []
+    for i in 0..form_at(m, slot).used { all.push(wants_of(m, slot, i.to_u32(), others)) }
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () => { for i in 0..all.len() { f.slots[slot].parts[i].wants = all[i] } } }
+}
+
+/// The same for one control that is new or has a new name.
+priv fn find_wants<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32) fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, 32)?
+    let wants = wants_of(m, slot, at, heard_anywhere(m))
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () => { f.slots[slot].parts[at.to_u64()].wants = wants } }
+}
+
+// Showing and closing.
+
+/// Puts a form on the screen, or takes it away. One that is there stays in memory, also when no variable has it.
+priv fn set_stage<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64, stage: Stage) {
+    change(mut m) { (mut f: Forms, mut h: vba.Heap) -> () => { put_stage(mut f, mut h, slot, stage) } }
+}
+
+priv fn put_stage(mut f: Forms, mut h: vba.Heap, slot: u64, stage: Stage) {
+    f.changes += 1
+    let was_shown = f.slots[slot].stage.is_shown()
+    let owner = f.slots[slot].owner
+    f.slots[slot].stage = stage
+    if stage.is_shown() && !was_shown && owner != vba.NONE { h.hold(.Object(owner)) }
+    if !stage.is_shown() { f.slots[slot].is_known = false }
+    if was_shown && !stage.is_shown() && owner != vba.NONE { h.let_go(.Object(owner)) }
+}
+
+/// Shows a form. A modal one keeps the macro here until it is hidden or closed.
+priv fn show_form<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, how: Option<bool>
+) fails { vba.Fault } {
+    let is_modal = how ?? form_at(m, slot).form.is_modal
+    if form_at(m, slot).owner == vba.NONE { fail vba.Fault.new(424) }
+    if !(ask(.Exchange(CAN_SHOW, "")) is .Text(.Some(_))) {
+        let name = form_at(m, slot).form.name.clone()
+        fail vba.refuse(mut m, "show the form $name")
+    }
+    if form_at(m, slot).stage.is_shown() {
+        if is_modal { fail vba.Fault.with(400, "This form is shown already.") }
+        return
+    }
+    if has_modal(HasForms.forms(m)) && !is_modal { fail vba.Fault.with(401, "A form that leaves the workbook usable cannot open over one that does not.") }
+    if form_at(m, slot).stage == .Unloaded { load_again(mut m, ask, slot)? }
+    let before = top_form(HasForms.forms(m))
+    vba.charge_steps(mut m, ask, form_at(m, slot).used / 4)?
+    change(mut m) { (mut f: Forms, mut h: vba.Heap) -> () =>
+        leave_loaded(mut f, slot)
+        f.loaded.push(slot)
+        put_stage(mut f, mut h, slot, if is_modal { .Modal } else { .Shown })
+        if f.slots[slot].focus.is_none() {
+            let order = tab_order(f.slots[slot])
+            if order.len() > 0 {
+                f.slots[slot].focus = .Some(order[0])
+                let _old = select_all(mut f.slots[slot].parts[order[0].to_u64()])
+                f.slots[slot].parts[order[0].to_u64()].is_touched = true
+            }
+        }
+    }
+    if before is .Some(other) {
+        begin_work(mut m, other)
+        let told = try form_event(mut m, ask, other, .None, "deactivate", mut vba.Args.new([]))
+        end_work(mut m, other)
+        if told is .Err(fault) { fail fault }
+    }
+    form_event(mut m, ask, slot, .None, "activate", mut vba.Args.new([]))?
+    let focus = form_at(m, slot).focus
+    if focus.is_some() { form_event(mut m, ask, slot, focus, "enter", mut vba.Args.new([]))? }
+    if is_modal { wait_for_form(mut m, ask, slot)? } else { publish_forms(mut m, ask, .Now)? }
+}
+
+/// Brings an unloaded form back, with everything as its designer left it.
+priv fn load_again<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64) fails { vba.Fault } {
+    let f = HasForms.forms(m)
+    if f.loaded.len() >= MAX_FORMS { fail vba.Fault.limit("The macro loads too many forms.") }
+    edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<(), vba.Fault> =>
+        f.changes += 1
+        let result = try reset_state(mut f, mut h, slot)
+        if result.is_ok() {
+            f.slots[slot].stage = .Loaded
+            leave_loaded(mut f, slot)
+            f.loaded.push(slot)
+        }
+        result
+    }?
+    fill_form(mut m, ask, slot)?
+    form_event(mut m, ask, slot, .None, "initialize", mut vba.Args.new([]))?
+}
+
+/// Runs what a person does in a modal form until it is gone.
+priv fn wait_for_form<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64) fails { vba.Fault } {
+    while form_at(m, slot).stage.is_shown() {
+        publish_forms(mut m, ask, .Now)?
+        let reply = vba.wait_for(mut m, ask, .Exchange(WAIT, ""))?
+        let .Text(.Some(text)) = reply else {
+            let name = form_at(m, slot).form.name.clone()
+            fail vba.Fault.limit("The form \"$name\" waits for a person.")
+        }
+        let .Some(action) = Action.decode(text) else { continue }
+        let apart = vba.begin_apart(mut m)
+        let result = try act(mut m, ask, action)
+        let done = try vba.end_apart(mut m, ask, move apart, move result)
+        if done is .Err(fault) {
+            // Code that shows a form does not handle the errors inside of it.
+            if fault.kind == .Error { fault.kind = .Unhandled }
+            fail fault
+        }
+    }
+    publish_forms(mut m, ask, .Now)?
+}
+
+/// Lets the forms show their changes and answer, in the middle of a macro.
+priv fn let_forms_work<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    if !HasForms.forms(m).has_shown() { return }
+    publish_forms(mut m, ask, .WhenDue)?
+    for _i in 0..MAX_ACTIONS {
+        let .Text(.Some(text)) = ask(.Exchange(NEXT, "")) else { return }
+        let .Some(action) = Action.decode(text) else { continue }
+        let apart = vba.begin_apart(mut m)
+        let result = try act(mut m, ask, action)
+        vba.end_apart(mut m, ask, move apart, move result)?
+    }
+}
+
+priv fn hide_form<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64) fails { vba.Fault } {
+    if !form_at(m, slot).stage.is_shown() { return }
+    set_stage(mut m, slot, .Loaded)
+    form_left(mut m, ask)?
+}
+
+/// Tells the form that is in front now.
+priv fn form_left<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply) fails { vba.Fault } {
+    let .Some(top) = top_form(HasForms.forms(m)) else { return }
+    begin_work(mut m, top)
+    let told = try form_event(mut m, ask, top, .None, "activate", mut vba.Args.new([]))
+    end_work(mut m, top)
+    if told is .Err(fault) { fail fault }
+}
+
+/// Closes a form, unless its UserForm_QueryClose says no. Its UserForm_Terminate follows when nothing uses the form any more.
+priv fn unload_form<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, how: i16) fails { vba.Fault } {
+    if form_at(m, slot).stage == .Unloaded { return }
+    let args = vba.Args.new([.Integer(0), .Integer(how)])
+    form_event(mut m, ask, slot, .None, "queryclose", mut args)?
+    if vba.to_long(m.heap, args.values[0])? != 0 { return }
+    let s = form_at(m, slot)
+    let was_shown = s.stage.is_shown()
+    let is_default = s.is_default
+    let module = s.module
+    set_stage(mut m, slot, .Unloaded)
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () =>
+        leave_loaded(mut f, slot)
+        f.slots[slot].is_default = false
+    }
+    if is_default { vba.forget_default(mut m, module) }
+    if was_shown { form_left(mut m, ask)? }
+}
+
+/// Loads or unloads the form that a statement names.
+priv fn load_or_unload<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, value: vba.Value, is_load: bool
+) fails { vba.Fault } {
+    if !(value is .Object(_)) { fail vba.Fault.new(424) }
+    let thing = m.heap.thing_of(value) ?? vba.Thing { kind: 0 }
+    if thing.kind != FORM { fail vba.Fault.with(361, "Only forms can be loaded and unloaded.") }
+    let .Some(slot) = slot_of(HasForms.forms(m), thing.id) else { fail vba.Fault.new(424) }
+    begin_work(mut m, slot)
+    let done: Result<(), vba.Fault> = .Ok(())
+    if !is_load { done = try unload_form(mut m, ask, slot, BY_CODE) } else if form_at(m, slot).stage == .Unloaded { done = try load_again(mut m, ask, slot) }
+    end_work(mut m, slot)
+    if done is .Err(fault) { fail fault }
+}
+
+/// Closes everything without asking or telling the code.
+priv fn close_forms(mut f: Forms, mut h: vba.Heap) {
+    f.changes += 1
+    for slot in std.mem.take(mut f.loaded) { put_stage(mut f, mut h, slot, .Unloaded) }
+}
+
+/// Members of the collection UserForms.
+priv fn user_forms_get<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => vba.Value.count(owners(HasForms.forms(m)).len())
+        "" | "item" => {
+            let index = vba.plain(mut m, ask, args.bind(["index"])?[0])?
+            let at = vba.to_long(m.heap, index)?
+            let all = owners(HasForms.forms(m))
+            if at < 0 || at.to_u64() >= all.len() { fail vba.Fault.new(9) }
+            all[at.to_u64()]
+        }
+        "add" => {
+            let given = vba.plain(mut m, ask, args.bind(["name"])?[0])?
+            let wanted = std.text.lower(vba.to_str(m.heap, given)?)
+            let .Some(module) = vba.form_module(m, wanted) else { fail vba.Fault.new(424) }
+            .Object(vba.new_instance(mut m, ask, module)?)
+        }
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+/// The loaded forms, for the collection UserForms.
+priv fn owners(f: Forms) -> Vec<vba.Value> {
+    let out: Vec<vba.Value> = []
+    for slot in f.loaded { if f.slots[slot].owner != vba.NONE { out.push(.Object(f.slots[slot].owner)) } }
+    out
+}
+
+priv fn has_modal(f: Forms) -> bool {
+    for slot in f.loaded { if f.slots[slot].stage == .Modal { return true } }
+    false
+}
+
+/// Whether the app gets the forms at once, or only when it did not get them just before.
+@derive(Copy)
+priv enum When { Now, WhenDue }
+
+/// Gives the app the forms as they are now.
+priv fn publish_forms<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, when: When) fails { vba.Fault } {
+    let f = HasForms.forms(m)
+    if !f.has_shown() && !f.has_sent { return }
+    let now: u64 = if ask(.Elapsed) is .Count(n) { n } else { 0 }
+    if when is .WhenDue && f.sent_at is .Some(at) { if now >= at && now - at < BETWEEN_VIEWS { return } }
+    let shown: Vec<u64> = []
+    for slot in f.loaded { if f.slots[slot].stage.is_shown() { shown.push(slot) } }
+    let work: u64 = 1
+    for slot in shown {
+        work += form_at(m, slot).used / 4
+        if form_at(m, slot).stamp == .Some(HasForms.cells_stamp(m)) { continue }
+        begin_work(mut m, slot)
+        let taken = try take_rows(mut m, ask, slot)
+        end_work(mut m, slot)
+        if taken is .Err(fault) { fail fault }
+    }
+    let g = HasForms.forms(m)
+    let is_same = g.has_sent && g.changes == g.sent_changes && g.seen == g.sent_seen
+    if !is_same {
+        vba.charge_steps(mut m, ask, work)?
+        let update = edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<Option<str>, vba.Fault> => try update_of(mut f, mut h) }?
+        if update is .Some(text) { let _done = ask(.Exchange(SHOW, text.clone())) }
+    }
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () => { f.sent_at = .Some(now) } }
+}

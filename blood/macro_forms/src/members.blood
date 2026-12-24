@@ -1,0 +1,593 @@
+/// The members of forms and controls that macros read, change, and call.
+namespace macro_forms
+
+/// The title bar and the border around a form, in points, as macros count them in its size.
+const FRAME_WIDTH: f32 = 12.0
+const FRAME_HEIGHT: f32 = 29.25
+
+const OTHER_MAKERS: str = "use controls of other makers in forms"
+
+/// What a form has besides its controls and the names in its module.
+priv fn is_form_member(name: str) -> bool {
+    match name {
+        "activecontrol" | "backcolor" | "bordercolor" | "borderstyle" | "caption" | "controls" | "cycle" | "drawbuffer" | "enabled" | "font" => true
+        "forecolor" | "height" | "hide" | "insideheight" | "insidewidth" | "keepscrollbarsvisible" | "left" | "mousepointer" | "move" | "name" => true
+        "picture" | "picturealignment" | "picturesizemode" | "picturetiling" | "printform" | "repaint" | "righttoleft" | "scroll" => true
+        "scrollbars" | "scrollheight" | "scrollleft" | "scrolltop" | "scrollwidth" | "show" | "showmodal" | "specialeffect" => true
+        "startupposition" | "tag" | "top" | "visible" | "width" | "zoom" => true
+        _ => false
+    }
+}
+
+priv fn is_clipboard(name: str) -> bool { name == "copy" || name == "cut" || name == "paste" }
+
+// Forms.
+
+/// Asks a form for something that its module does not have.
+priv fn form_get<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    if named(form_at(m, slot), name) is .Some(at) { return control_piece(mut m, slot, at)? }
+    match name {
+        "font" => { return piece(mut m, slot, FONT, 0, 0)? }
+        "picture" => { return if form_at(m, slot).picture == 0 { .Nothing } else { piece(mut m, slot, PICTURE, 0, 0)? } }
+        "controls" => { return piece(mut m, slot, CONTROLS, 0, 0)? }
+        // The default member is the list of controls.
+        "" => { return controls_get(mut m, ask, slot, .None, "item", mut args)? }
+        "activecontrol" => { return if form_at(m, slot).focus is .Some(at) { control_piece(mut m, slot, at)? } else { .Nothing } }
+        _ => {}
+    }
+    let found = edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<Option<vba.Value>, vba.Fault> => try own_get(f.slots[slot], mut h, name) }?
+    if found is .Some(v) { return v }
+    form_call(mut m, ask, slot, name, mut args)?
+    .Empty
+}
+
+/// The settings of a form.
+priv fn own_get(s: FormState, mut h: vba.Heap, name: str) -> Option<vba.Value> fails { vba.Fault } {
+    let form = s.form
+    let v: vba.Value = match name {
+        "name" => new_text(mut h, form.name)?
+        "caption" => new_text(mut h, form.caption)?
+        "tag" => new_text(mut h, form.tag)?
+        "left" => .Single(form.left)
+        "top" => .Single(form.top)
+        "width" => .Single(form.width + FRAME_WIDTH)
+        "height" => .Single(form.height + FRAME_HEIGHT)
+        "insidewidth" => .Single(form.width)
+        "insideheight" => .Single(form.height)
+        "enabled" => .Bool(form.is_enabled)
+        "righttoleft" => .Bool(form.is_right_to_left)
+        "showmodal" => .Bool(form.is_modal)
+        "startupposition" => .Long(form.start_up_position.number())
+        "visible" => .Bool(s.stage.is_shown())
+        "drawbuffer" => .Long(32_000)
+        _ => {
+            let look = look_get(form.look, mut h, name)?
+            return if look.is_some() { look } else { surface_get(form.surface, name) }
+        }
+    }
+    .Some(v)
+}
+
+/// The arguments of `Move`, by the names of the members that they change.
+const MOVES: [(str, u64); 4] = [("left", 0), ("top", 1), ("width", 2), ("height", 3)]
+
+priv fn form_call<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, name: str, mut args: vba.Args
+) fails { vba.Fault } {
+    match name {
+        "show" => {
+            let modal = vba.plain(mut m, ask, args.bind(["modal"])?[0])?
+            let how: Option<bool> = if modal is .Missing { .None } else { .Some(vba.to_long(m.heap, modal)? != 0) }
+            show_form(mut m, ask, slot, how)?
+        }
+        "hide" => { hide_form(mut m, ask, slot)? }
+        "repaint" => { publish_forms(mut m, ask, .Now)? }
+        "move" => {
+            let given = args.bind(["left", "top", "width", "height", "layout"])?
+            for own in MOVES { if !given[own.1].is_missing() { form_put(mut m, ask, slot, own.0, given[own.1])? } }
+        }
+        "scroll" => { let _all = args.all() }
+        "printform" => { fail vba.refuse(mut m, "print forms (PrintForm)") }
+        "undoaction" | "redoaction" => { fail vba.refuse(mut m, "use the clipboard in forms ($name)") }
+        _ => { fail if is_clipboard(name) { vba.refuse(mut m, "use the clipboard in forms ($name)") } else { vba.Fault.new(438) } }
+    }
+}
+
+priv fn form_put<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, name: str, value: vba.Value
+) fails { vba.Fault } {
+    if named(form_at(m, slot), name) is .Some(at) { return control_put(mut m, ask, slot, at, "", mut vba.Args.new([]), value)? }
+    if name == "font" || name == "picture" { return put_piece(mut m, slot, .None, name, value)? }
+    let own = vba.plain(mut m, ask, value)?
+    edit_form(mut m, slot) { (mut s: FormState, mut h: vba.Heap) -> Result<(), vba.Fault> => try own_put(mut s, h, name, own) }?
+    if name == "width" || name == "height" { form_event(mut m, ask, slot, .None, "resize", mut vba.Args.new([]))? }
+}
+
+priv fn own_put(mut s: FormState, h: vba.Heap, name: str, v: vba.Value) fails { vba.Fault } {
+    match name {
+        "caption" => { s.form.caption = text_for(h, v)? }
+        "tag" => { s.form.tag = text_for(h, v)? }
+        "left" => { s.form.left = size_for(h, name, v)? }
+        "top" => { s.form.top = size_for(h, name, v)? }
+        "width" => { s.form.width = std.f32.max(size_for(h, name, v)? - FRAME_WIDTH, 0.0) }
+        "height" => { s.form.height = std.f32.max(size_for(h, name, v)? - FRAME_HEIGHT, 0.0) }
+        "enabled" => { s.form.is_enabled = vba.to_bool(h, v)? }
+        "righttoleft" => { s.form.is_right_to_left = vba.to_bool(h, v)? }
+        "startupposition" => {
+            s.form.start_up_position = chosen_for(name, vba_projects.StartUpPosition.of_number(vba.to_long(h, v)?.to_i64()))?
+        }
+        "drawbuffer" => {}
+        _ => { if !look_put(mut s.form.look, h, name, v)? { if !surface_put(mut s.form.surface, h, name, v)? { fail vba.Fault.new(438) } } }
+    }
+}
+
+// Controls.
+
+/// What a member of a control is, when the control itself doesn't know it.
+@derive(Copy)
+priv enum Asked {
+    Value(vba.Value)
+    /// A thing that belongs to the form: its kind, and `a`.
+    Piece { kind: u32, a: u64 }
+    /// A member of the controls that are on it.
+    OfControls
+    /// Nothing that can be read without a call.
+    Call
+}
+
+priv fn control_get<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, if name == "index" || name == "activecontrol" { form_at(m, slot).used / 8 } else { 0 })?
+    let found = edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<Asked, vba.Fault> => try part_get(f.slots[slot], mut h, at, name) }?
+    match found {
+        .Value(v) => v
+        .Piece { kind, a } => piece(mut m, slot, kind, a, 0)?
+        .OfControls => controls_get(mut m, ask, slot, .Some(at), "item", mut args)?
+        .Call => control_call(mut m, ask, slot, at, name, mut args)?
+    }
+}
+
+priv fn part_get(s: FormState, mut h: vba.Heap, at: u32, name: str) -> Asked fails { vba.Fault } {
+    let place = at.to_u64()
+    let p = s.parts[place]
+    let c = p.class
+    match name {
+        "" | "value" if !(c is .Frame | .Page) => { return .Value(value_of(p, mut h)?) }
+        "text" if c.is_box() => { return .Value(new_text(mut h, p.control.value)?) }
+        "text" if c.shows_rows() => { return .Value(if p.row is .Some(row) { new_text(mut h, row_text(p, h, row))? } else { .Null }) }
+        "selstart" if c.is_box() => { return .Value(vba.Value.count(p.selection.start)) }
+        "sellength" if c.is_box() => { return .Value(vba.Value.count(p.selection.length)) }
+        "seltext" if c.is_box() => { return .Value(new_text(mut h, selected_text(p))?) }
+        "textlength" if c.is_box() => { return .Value(vba.Value.count(std.text.char_count(p.control.value))) }
+        "object" => { return .Piece { kind: CONTROL, a: place } }
+        "parent" => {
+            if p.parent is .Some(on) { return .Piece { kind: CONTROL, a: on.to_u64() } }
+            return .Value(if s.owner == vba.NONE { .Nothing } else { .Object(s.owner) })
+        }
+        "font" => { return .Piece { kind: FONT, a: place + 1 } }
+        "picture" => { return if p.picture == 0 { .Value(.Nothing) } else { .Piece { kind: PICTURE, a: place + 1 } } }
+        "insidewidth" => { return .Value(.Single(p.control.width)) }
+        "insideheight" => { return .Value(.Single(p.control.height)) }
+        "controls" if c.has_surface() => { return .Piece { kind: CONTROLS, a: place + 1 } }
+        "" if c.has_surface() => { return .OfControls }
+        "activecontrol" if c.has_surface() => {
+            let .Some(focus) = s.focus else { return .Value(.Nothing) }
+            return if focus != at && chain(s, s.focus).contains(at) { .Piece { kind: CONTROL, a: focus.to_u64() } } else { .Value(.Nothing) }
+        }
+        "pages" if c == .MultiPage => { return .Piece { kind: PAGES, a: place } }
+        "tabs" if c == .TabStrip => { return .Piece { kind: TABS, a: place } }
+        "index" if c == .Page => { return .Value(vba.Value.count(children(s, p.parent).find_index { (own: u32) -> bool => own == at } ?? 0)) }
+        _ => {}
+    }
+    if kind_get(p, mut h, name)? is .Some(v) { return .Value(v) }
+    if control_look_get(p, mut h, name)? is .Some(v) { .Value(v) } else { .Call }
+}
+
+priv fn control_call<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    let class = part_at(m, slot, at).class
+    match name {
+        "setfocus" => {
+            vba.charge_steps(mut m, ask, form_at(m, slot).used / 8)?
+            let s = form_at(m, slot)
+            if !class.takes_focus() || (s.stage.is_shown() && !can_use(s, at)) {
+                fail vba.Fault.with(2110, "The focus cannot go to a control that is hidden, turned off, or takes no focus.")
+            }
+            let _is_there = move_focus(mut m, ask, slot, at)?
+        }
+        "move" => {
+            let given = args.bind(["left", "top", "width", "height", "layout"])?
+            for own in MOVES { if !given[own.1].is_missing() { control_put(mut m, ask, slot, at, own.0, mut vba.Args.new([]), given[own.1])? } }
+        }
+        "zorder" => {
+            let place = vba.plain(mut m, ask, args.bind(["zposition"])?[0])?
+            let is_back = !place.is_missing() && vba.to_long(m.heap, place)? == 1
+            vba.charge_steps(mut m, ask, form_at(m, slot).used / 64)?
+            change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () =>
+                f.changes += 1
+                put_order(mut f.slots[slot], at, if is_back { .Back } else { .Front })
+            }
+        }
+        "selecteditem" => {
+            if !class.has_tabs() { fail vba.Fault.new(438) }
+            let .Some(selected) = part_at(m, slot, at).look.selected else { return .Nothing }
+            let kind = if class == .MultiPage { PAGES } else { TABS }
+            return tabs_get(mut m, ask, slot, kind, at, "item", mut vba.Args.new([vba.Value.count(selected)]))?
+        }
+        "additem" if class.shows_rows() => {
+            let given = args.bind(["pvargitem", "pvargindex"])?
+            let item = vba.plain(mut m, ask, given[0])?
+            let place = row_at(mut m, ask, given[1])?
+            edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> => try add_item(mut p, mut h, item, place) }?
+        }
+        "removeitem" if class.shows_rows() => {
+            let .Some(row) = row_at(mut m, ask, args.bind(["pvargindex"])?[0])? else { fail vba.Fault.new(449) }
+            let was_chosen = edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<bool, vba.Fault> => try remove_item(mut p, mut h, row) }?
+            if was_chosen { form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))? }
+        }
+        "clear" if class.shows_rows() => {
+            let had_value = edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<bool, vba.Fault> => try clear_items(mut p, mut h) }?
+            if had_value { form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))? }
+        }
+        "list" | "column" if class.shows_rows() => { return list_member(mut m, ask, slot, at, name == "column", mut args)? }
+        "selected" if class.shows_rows() => {
+            let .Some(row) = row_at(mut m, ask, args.bind(["pvargindex"])?[0])? else { fail vba.Fault.new(449) }
+            let p = part_at(m, slot, at)
+            if row >= row_count(p) { fail no_row() }
+            return .Bool(if has_many(p) { row < p.chosen.len() && p.chosen[row] } else { p.row == .Some(row) })
+        }
+        "dropdown" if class.shows_rows() => {}
+        "scroll" | "repaint" => { let _all = args.all() }
+        _ => {
+            if is_clipboard(name) { fail vba.refuse(mut m, "use the clipboard in forms ($name)") }
+            if class == .Unknown { fail vba.refuse(mut m, OTHER_MAKERS) }
+            // `Frame1.Label1` is not a member, but `MultiPage1.Page1` is one.
+            let s = form_at(m, slot)
+            let .Some(inside) = named(s, name) else { fail vba.Fault.new(438) }
+            if !chain(s, .Some(inside)).contains(at) { fail vba.Fault.new(438) }
+            return control_piece(mut m, slot, inside)?
+        }
+    }
+    .Empty
+}
+
+@derive(Copy)
+priv enum Side { Back, Front }
+
+/// Puts a control in front of all others, or behind them.
+priv fn put_order(mut s: FormState, at: u32, side: Side) {
+    let low: i64 = 0
+    let high: i64 = 0
+    for i in 0..s.used {
+        low = std.num.min(low, s.parts[i].order)
+        high = std.num.max(high, s.parts[i].order)
+    }
+    s.parts[at.to_u64()].order = if side is .Back { low - 1 } else { high + 1 }
+}
+
+priv fn add_item(mut p: Part, mut h: vba.Heap, item: vba.Value, place: Option<u64>) fails { vba.Fault } {
+    let text: vba.Value = if item is .Missing { h.text("") } else { .Text(vba.to_text(mut h, item)?) }
+    insert_row(mut p.rows, mut h, place, text)?
+    let row = place ?? row_count(p) - 1
+    if has_many(p) && row <= p.chosen.len() { p.chosen.insert(row, false) catch { NotFound { .. } => { fail vba.Fault.new(5) } } }
+    if p.row is .Some(own) { if own >= row { p.row = .Some(own + 1) } }
+    rows_changed(mut p)
+}
+
+/// True when it was the chosen one.
+priv fn remove_item(mut p: Part, mut h: vba.Heap, row: u64) -> bool fails { vba.Fault } {
+    remove_row(mut p.rows, mut h, row)?
+    if row < p.chosen.len() { let _was_on = p.chosen.remove(row) catch { NotFound { .. } => false } }
+    let was_chosen = p.row == .Some(row)
+    if was_chosen { p.row = .None } else if p.row is .Some(own) { if own > row { p.row = .Some(own - 1) } }
+    rows_changed(mut p)
+    was_chosen
+}
+
+/// True when something was chosen or typed.
+priv fn clear_items(mut p: Part, mut h: vba.Heap) -> bool fails { vba.Fault } {
+    check_rows(p.rows)?
+    clear_rows(mut p.rows, mut h)
+    let had_value = p.row.is_some() || !p.control.value.is_empty()
+    choose(mut p, h, .None)
+    p.chosen.clear()
+    rows_changed(mut p)
+    had_value
+}
+
+/// Reads `List` or `Column`: a cell, or all rows.
+priv fn list_member<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, is_turned: bool, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["first", "second"])?
+    let first = vba.plain(mut m, ask, given[0])?
+    let second = vba.plain(mut m, ask, given[1])?
+    if first is .Missing {
+        return read_part(mut m, slot, at) { (p: Part, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> => try all_rows(p.rows, mut h, is_turned) }?
+    }
+    let a = vba.to_long(m.heap, first)?
+    if !is_turned { return get_cell(part_at(m, slot, at).rows, a, if second is .Missing { 0 } else { vba.to_long(m.heap, second)? })? }
+    if !(second is .Missing) { return get_cell(part_at(m, slot, at).rows, vba.to_long(m.heap, second)?, a)? }
+    // Without a row it is the chosen one.
+    let .Some(row) = part_at(m, slot, at).row else { return .Null }
+    get_cell(part_at(m, slot, at).rows, row.to_i32(), a)?
+}
+
+/// The number of a row that a macro gives, from 0 on.
+priv fn row_at<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, value: vba.Value) -> Option<u64> fails { vba.Fault } {
+    let own = vba.plain(mut m, ask, value)?
+    if own is .Missing { return .None }
+    let row = vba.to_long(m.heap, own)?
+    if row < 0 { fail no_row() }
+    .Some(row.to_u64())
+}
+
+/// What is left to do after a control took a value.
+@derive(Copy)
+priv enum Put {
+    Done
+    /// Another row was chosen.
+    ListChanged(bool)
+    /// The value has to be given like code does it, and then the cursor goes here.
+    ByCode { value: vba.Value, cursor: Option<u64> }
+    Unknown
+}
+
+priv fn control_put<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, name: str, mut args: vba.Args, value: vba.Value
+) fails { vba.Fault } {
+    if name == "font" || name == "picture" { return put_piece(mut m, slot, .Some(at), name, value)? }
+    let own = vba.plain(mut m, ask, value)?
+    let class = part_at(m, slot, at).class
+    match name {
+        "" | "value" => { return put_by_code(mut m, ask, slot, at, own)? }
+        "selected" if class.shows_rows() => {
+            let .Some(row) = row_at(mut m, ask, args.bind(["pvargindex"])?[0])? else { fail vba.Fault.new(449) }
+            let is_on = vba.to_bool(m.heap, own)?
+            let did = edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<Switched, vba.Fault> => try switch_row(mut p, row, is_on) }?
+            match did {
+                .Same => {}
+                .Many => { form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))? }
+                .One => { return control_put(mut m, ask, slot, at, "listindex", mut args, if is_on { .Long(row.to_i32()) } else { .Long(-1) })? }
+            }
+            return
+        }
+        "list" | "column" if class.shows_rows() => {
+            let given = args.bind(["first", "second"])?
+            let first = vba.plain(mut m, ask, given[0])?
+            let second = vba.plain(mut m, ask, given[1])?
+            let is_turned = name == "column"
+            return edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> =>
+                try put_list(mut p, mut h, ListPlace { first, second, is_turned }, own)
+            }?
+        }
+        "rowsource" if class.shows_rows() => {
+            edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> => try put_row_source(mut p, mut h, own) }?
+            take_rows(mut m, ask, slot)?
+            return edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> => { rows_changed(mut p); .Ok(()) } }?
+        }
+        "controlsource" => {
+            edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> => try put_control_source(mut p, h, own) }?
+            let source = plain_source(part_at(m, slot, at).control.control_source)
+            if part_at(m, slot, at).control.control_source.is_empty() { return }
+            let cell = HasForms.source_value(mut m, ask, source)?
+            let new = vba.plain(mut m, ask, cell)?
+            return put_by_code(mut m, ask, slot, at, new)?
+        }
+        "name" => { return rename(mut m, ask, slot, at, own)? }
+        "index" => {
+            let to = vba.to_long(m.heap, own)?
+            if to < 0 { fail wrong("Index") }
+            if class != .Page { fail vba.Fault.new(438) }
+            vba.charge_steps(mut m, ask, form_at(m, slot).used / 8)?
+            return change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () =>
+                f.changes += 1
+                move_page(mut f.slots[slot], at, to.to_u64())
+            }
+        }
+        _ => {}
+    }
+    let left = edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<Put, vba.Fault> => try part_put(mut p, mut h, name, own) }?
+    match left {
+        .Done => {}
+        .ListChanged(is_new) => { list_changed(mut m, ask, slot, at, if is_new { .New } else { .Same })? }
+        .ByCode { value: new, cursor } => {
+            put_by_code(mut m, ask, slot, at, new)?
+            let .Some(place) = cursor else { return }
+            edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> =>
+                p.selection = Selection { start: std.num.min(place, std.text.char_count(p.control.value)), length: 0 }
+                .Ok(())
+            }?
+        }
+        .Unknown => { fail if class == .Unknown { vba.refuse(mut m, OTHER_MAKERS) } else { vba.Fault.new(438) } }
+    }
+}
+
+/// What only changes the control itself.
+priv fn part_put(mut p: Part, mut h: vba.Heap, name: str, v: vba.Value) -> Put fails { vba.Fault } {
+    let c = p.class
+    match name {
+        "text" if c.shows_rows() => { return .ListChanged(put_list_text(mut p, h, text_for(h, v)?, .ByText)?) }
+        "text" if c.is_box() => { return .ByCode { value: v, cursor: .None } }
+        "selstart" if c.is_box() => {
+            p.selection = Selection { start: std.num.min(count_for(h, name, v)?.to_u64(), std.text.char_count(p.control.value)), length: 0 }
+            return .Done
+        }
+        "sellength" if c.is_box() => {
+            let new = count_for(h, name, v)?.to_u64()
+            p.selection = Selection { start: p.selection.start, length: fitting(Selection { start: p.selection.start, length: new }, std.text.char_count(p.control.value)).length }
+            return .Done
+        }
+        "seltext" if c.is_box() => {
+            let new = typed(p, h, text_for(h, v)?)?
+            return .ByCode { value: h.text(new.text.clone()), cursor: .Some(new.cursor) }
+        }
+        "listindex" if c.shows_rows() => {
+            let row = vba.to_long(h, v)?
+            if row < -1 || (row >= 0 && row.to_u64() >= row_count(p)) { fail wrong("ListIndex") }
+            let new: Option<u64> = if row < 0 { .None } else { .Some(row.to_u64()) }
+            let is_new = p.row != new
+            choose(mut p, h, new)
+            return .ListChanged(is_new)
+        }
+        "topindex" if c.shows_rows() => {
+            let row = vba.to_long(h, v)?
+            p.top_row = if row < 0 { 0 } else { row.to_u64() }
+            rows_changed(mut p)
+            return .Done
+        }
+        _ => {}
+    }
+    if kind_put(mut p, h, name, v)? {
+        rows_changed(mut p)
+        return .Done
+    }
+    if control_look_put(mut p, h, name, v)? { .Done } else { .Unknown }
+}
+
+/// What became of a row that code turns on or off.
+@derive(Copy)
+priv enum Switched { Same, Many, One }
+
+priv fn switch_row(mut p: Part, row: u64, is_on: bool) -> Switched fails { vba.Fault } {
+    rows_changed(mut p)
+    if row >= row_count(p) { fail no_row() }
+    if !has_many(p) { return .One }
+    if p.chosen[row] == is_on { return .Same }
+    p.chosen[row] = is_on
+    .Many
+}
+
+/// Where `List` or `Column` put something. Turned around, the column comes first.
+@derive(Copy)
+priv struct ListPlace { first: vba.Value, second: vba.Value, is_turned: bool }
+
+priv fn put_list(mut p: Part, mut h: vba.Heap, place: ListPlace, value: vba.Value) fails { vba.Fault } {
+    if place.first is .Missing {
+        let .Array(array) = value else { fail wrong("List") }
+        fill_rows(mut p.rows, mut h, array, place.is_turned)?
+        p.row = .None
+        p.chosen.clear()
+    } else {
+        let first = vba.to_long(h, place.first)?
+        let second = if place.second is .Missing { 0 } else { vba.to_long(h, place.second)? }
+        put_cell(mut p.rows, mut h, if place.is_turned { second } else { first }, if place.is_turned { first } else { second }, value)?
+    }
+    rows_changed(mut p)
+}
+
+priv fn put_row_source(mut p: Part, mut h: vba.Heap, v: vba.Value) fails { vba.Fault } {
+    p.control.row_source = text_for(h, v)?
+    clear_rows(mut p.rows, mut h)
+    choose(mut p, h, .None)
+}
+
+priv fn put_control_source(mut p: Part, h: vba.Heap, v: vba.Value) fails { vba.Fault } { p.control.control_source = text_for(h, v)? }
+
+/// Gives a control that a macro added another name.
+priv fn rename<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, value: vba.Value
+) fails { vba.Fault } {
+    let new = text_for(m.heap, value)?
+    let lower = std.text.lower(new)
+    let s = form_at(m, slot)
+    if !s.parts[at.to_u64()].is_added || new.is_empty() || named(s, lower).is_some() { fail wrong("Name") }
+    edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<(), vba.Fault> =>
+        f.changes += 1
+        let old = std.text.lower(f.slots[slot].parts[at.to_u64()].control.name)
+        if named(f.slots[slot], old) == .Some(at) { let _gone = f.slots[slot].names.remove(old) }
+        f.slots[slot].names.insert(lower.clone(), at)
+        f.slots[slot].parts[at.to_u64()].control.name = new.clone()
+        f.slots[slot].parts[at.to_u64()].is_touched = true
+        try count_part(mut f.slots[slot].parts[at.to_u64()], mut h)
+    }?
+    find_wants(mut m, ask, slot, at)?
+}
+
+/// Moves a page to another place among those of its MultiPage.
+priv fn move_page(mut s: FormState, at: u32, to: u64) {
+    let pages = children(s, s.parts[at.to_u64()].parent)
+    let orders: Vec<i64> = []
+    let list: Vec<u32> = []
+    for page in pages {
+        orders.push(s.parts[page.to_u64()].order)
+        if page != at { list.push(page) }
+    }
+    list.insert(std.num.min(to, list.len()), at) catch { NotFound { .. } => { return } }
+    // A page that was removed is in no list.
+    for i in 0..std.num.min(orders.len(), list.len()) { s.parts[list[i].to_u64()].order = orders[i] }
+}
+
+/// Gives a control a value like a macro does, with the events that belong to it.
+priv fn put_by_code<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, value: vba.Value
+) fails { vba.Fault } {
+    let class = part_at(m, slot, at).class
+    if class == .CommandButton {
+        // A button that gets True is pressed.
+        if vba.to_bool(m.heap, value)? { form_event(mut m, ask, slot, .Some(at), "click", mut vba.Args.new([]))? }
+        return
+    }
+    if !change_value(mut m, ask, slot, at, value)? { return }
+    write_linked(mut m, ask, slot, at)?
+    let p = part_at(m, slot, at)
+    let has_click = match class {
+        .CheckBox | .ToggleButton => true
+        .OptionButton => p.control.value == "1"
+        .ListBox | .ComboBox => p.row.is_some()
+        _ => false
+    }
+    if has_click { form_event(mut m, ask, slot, .Some(at), "click", mut vba.Args.new([]))? }
+}
+
+@derive(Copy)
+priv enum Change { Same, New }
+
+priv fn list_changed<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, what: Change
+) fails { vba.Fault } {
+    if what is .Same { return }
+    form_event(mut m, ask, slot, .Some(at), "change", mut vba.Args.new([]))?
+    write_linked(mut m, ask, slot, at)?
+    if part_at(m, slot, at).row.is_some() { form_event(mut m, ask, slot, .Some(at), "click", mut vba.Args.new([]))? }
+}
+
+/// Gives a form or control the font or the picture of another one.
+priv fn put_piece<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64, at: Option<u32>, name: str, value: vba.Value) fails { vba.Fault } {
+    let is_font = name == "font"
+    let source: Option<vba.Thing> = .None
+    if value is .Object(_) {
+        source = m.heap.thing_of(value)
+        let wanted = if is_font { FONT } else { PICTURE }
+        if source is .Some(thing) { if thing.kind != wanted { fail vba.Fault.new(13) } } else { fail vba.Fault.new(13) }
+    } else if is_font || !(value is .Nothing) {
+        fail vba.Fault.new(424)
+    }
+    edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<(), vba.Fault> => try take_look(mut f, mut h, slot, at, source) }?
+}
+
+/// Copies the font or the picture that a thing stands for, or takes the picture away without one.
+priv fn take_look(mut f: Forms, mut h: vba.Heap, slot: u64, at: Option<u32>, source: Option<vba.Thing>) fails { vba.Fault } {
+    f.changes += 1
+    let picture: u32 = 0
+    if source is .Some(thing) {
+        let .Some(from) = slot_of(f, thing.id) else { fail vba.Fault.new(424) }
+        let part = of_number(thing.a)
+        if thing.kind == FONT {
+            let font = if part is .Some(own) { f.slots[from].parts[own.to_u64()].control.look.font.clone() } else { f.slots[from].form.look.font.clone() }
+            if at is .Some(own) { f.slots[slot].parts[own.to_u64()].control.look.font = font } else { f.slots[slot].form.look.font = font }
+        } else {
+            picture = if part is .Some(own) { f.slots[from].parts[own.to_u64()].picture } else { f.slots[from].picture }
+        }
+    }
+    if source is .None || (source is .Some(thing) && thing.kind == PICTURE) {
+        if at is .Some(own) { f.slots[slot].parts[own.to_u64()].picture = picture } else { f.slots[slot].picture = picture }
+    }
+    let .Some(own) = at else { return count_form(mut f.slots[slot], mut h)? }
+    f.slots[slot].parts[own.to_u64()].is_touched = true
+    count_part(mut f.slots[slot].parts[own.to_u64()], mut h)?
+}

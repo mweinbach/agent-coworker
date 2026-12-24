@@ -1,0 +1,63 @@
+/// What Rust does in another way, see `lib.blood`.
+namespace macro_forms
+
+fn multi_page() -> vba_projects.Form {
+    let pages = control("Pages", .MultiPage(vba_projects.MultiPage {}), 0)
+    for i in 1..=3 {
+        let page = control("Page$i", .Page(vba_projects.Page {}), i.to_i16())
+        page.children.push(text_box("Box$i", 0))
+        pages.children.push(page)
+    }
+    form([pages, button("OK", 1)])
+}
+
+test "the pages that a macro moved can be used" {
+    let code = "Private Sub UserForm_Initialize()\nPages.Pages(2).Index = 0\nPages.Value = 0\nEnd Sub\nPrivate Sub Box3_Change()\nDebug.Print \"three \" & Box3\nEnd Sub"
+    let shown = show(multi_page(), code, [deed("Box3", typed_text("a")), deed("Box1", typed_text("b")), deed("", .Close)])
+    assert shown.failure() == ""
+    assert shown.lines() == "three a"
+}
+
+test "a removed MultiPage takes its pages with it" {
+    let code = "Sub Main()\nDim n\nn = Entry.Controls.Count\nEntry.Controls.Add \"Forms.MultiPage.1\", \"M\"\nDebug.Print Entry.Controls.Count - n;\nEntry.Controls.Remove \"M\"\nDebug.Print Entry.Controls.Count - n;\nDebug.Print Entry.Controls.Add(\"Forms.Label.1\", \"Page1\").Name\nEnd Sub"
+    assert run_with(order(), "", code, []).words() == "1 0 Page1"
+}
+
+test "each of two tabs with one name is itself" {
+    let code = "Sub Main()\nDim s, t\nSet s = Entry.Controls.Add(\"Forms.TabStrip.1\")\ns.Tabs.Clear\ns.Tabs.Add \"T\"\nSet t = s.Tabs.Add(\"T\")\nt.Caption = \"second\"\nDebug.Print s.Tabs(0).Caption; \" \"; s.Tabs(1).Caption; t.Index\nEnd Sub"
+    assert run_with(order(), "", code, []).words() == "T second 1"
+}
+
+test "the selection stays in the text" {
+    let code = "Private Sub OK_Click()\nDebug.Print Customer.SelStart; Customer.SelLength; Customer.SelText\nCustomer.SelText = \"x\"\nDebug.Print Customer\nEnd Sub"
+    let most = std.u64.MAX
+    let shown = show(order(), code, [
+        deed("Customer", .Text { text: "abc", start: 1, length: most }), deed("OK", .Click), deed("Customer", .Select { start: most, length: most }), deed("OK", .Click), deed("", .Close)
+    ])
+    assert shown.failure() == ""
+    assert shown.words() == "1 2 bc ax 2 0 axx"
+}
+
+test "a form that unloads itself while it loads is seen when it is shown" {
+    let code = "Private Sub UserForm_Initialize()\nUnload Me\nEnd Sub"
+    let shown = show(order(), code, [deed("Customer", typed_text("a")), deed("", .Close)])
+    assert shown.failure() == ""
+    assert shown.person.next == 2
+}
+
+test "UserForms has its forms by number" {
+    assert run_with(order(), "", "Sub Main()\nLoad Entry\nDebug.Print UserForms(0).Name; UserForms.Count\nEnd Sub", []).words() == "Entry 1"
+}
+
+test "code that a form ends with runs at once" {
+    let code = "Private Sub UserForm_Terminate()\nDebug.Print \"terminate\"\nEnd Sub"
+    let shown = run_with(order(), code, "Sub Main()\nEntry.Show 0\nEnd Sub", [deed("", .Close)])
+    assert shown.failure() == ""
+    assert shown.lines() == "terminate"
+}
+
+test "many cells with one long text do not fill the memory" {
+    let code = "Sub Main()\nDim v(0 To 99999), i, s\ns = String(100000, \"x\")\nFor i = 0 To 99999: v(i) = s: Next\nEntry.City.List = v\nEntry.Show 0\nEnd Sub"
+    let end = run_with(order(), "", code, []).failure()
+    assert end.contains("memory")
+}

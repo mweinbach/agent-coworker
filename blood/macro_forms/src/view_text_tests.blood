@@ -1,0 +1,139 @@
+/// Open forms as lines of text. `crates/cowork-office/src/blood_interop/macro_forms.rs` writes the same.
+namespace macro_forms
+
+fn bits_text(number: f32) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, (number + 0.0).to_bits().to_u64(), 8)
+    out
+}
+
+fn hex8(n: u32) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, n.to_u64(), 8)
+    out
+}
+
+/// Sizes that are whole or nearly so are easier to read than their bits.
+fn point(number: f32) -> str {
+    let parts = number * 4.0
+    if parts > -1.0e6 && parts < 1.0e6 && std.f32.floor(parts) == parts { "${parts.to_i64()}/4" } else { bits_text(number) }
+}
+
+fn letter_number(letter: Option<u32>) -> u32 { letter ?? 0 }
+
+fn some_text(n: Option<u64>) -> str { if n is .Some(own) { "$own" } else { "-" } }
+
+fn look_text(look: vba_projects.Look, picture: Option<view vba_projects.Picture>) -> str {
+    let shown = if picture is .Some(p) { "${p.bytes.len()}" } else { "-" }
+    let colors = "${hex8(look.back_color.to_ole())} ${hex8(look.fore_color.to_ole())} ${hex8(look.border_color.to_ole())}"
+    let rest = "${look.has_border} ${look.special_effect.number()} ${look.is_opaque} ${look.mouse_pointer}"
+    let font = "[${look.font.name}] ${point(look.font.size)} ${look.font.weight} ${look.font.is_italic} ${look.font.is_underlined}"
+    "$colors $rest $shown $font ${look.font.is_struck} ${look.font.char_set}"
+}
+
+fn fit_text(fit: vba_projects.PictureFit) -> str { "${fit.align.number()} ${fit.size_mode.number()} ${fit.is_tiled}" }
+
+fn surface_text(s: vba_projects.Surface) -> str {
+    let bars = "${s.scroll_bars.number()} ${s.keep_scroll_bars.number()} ${s.is_scroll_bar_left}"
+    let size = "${point(s.scroll_width)} ${point(s.scroll_height)} ${point(s.scroll_left)} ${point(s.scroll_top)}"
+    "$bars $size ${s.zoom} ${s.is_tab_kept_inside} ${fit_text(s.picture_fit)}"
+}
+
+fn tabs_text(t: vba_projects.TabLook) -> str {
+    let selected = some_text(t.selected)
+    "$selected ${t.side.number()} ${t.style.number()} ${t.is_multi_row} ${point(t.tab_width)} ${point(t.tab_height)} ${t.shows_tips}"
+}
+
+fn list_text(l: vba_projects.List) -> str {
+    let widths = [match w { .Some(points) => point(points), .None => "-" } for w in l.column_widths]
+    let first = "${l.is_drop_down_list} ${l.match_required} ${l.recalls_selection} ${l.max_length} ${l.list_style.number()} ${l.match_entry.number()}"
+    let columns = "${l.column_count} [${std.text.join(widths, " ")}] ${l.bound_column} ${l.text_column}"
+    let last = "${l.list_rows} ${point(l.list_width)} ${l.column_heads} ${l.multi_select.number()} ${l.show_drop_button.number()}"
+    "$first $columns $last ${l.integral_height}"
+}
+
+fn kind_text(kind: vba_projects.ControlKind) -> str {
+    match kind {
+        .Label | .Unknown(_) => ""
+        .TextBox(t) => {
+            let first = "${t.is_multi_line} ${letter_number(t.password_char)} ${t.max_length} ${t.scroll_bars.number()} ${t.enter_makes_line}"
+            "$first ${t.recalls_selection} ${t.tab_types_tab} ${t.auto_tab} ${t.hide_selection} ${t.integral_height}"
+        }
+        .ComboBox(list) | .ListBox(list) => list_text(list)
+        .CheckBox(c) | .OptionButton(c) | .ToggleButton(c) => "[${c.group_name}] ${c.is_triple_state} ${c.is_caption_left}"
+        .CommandButton(b) => "${b.is_default} ${b.is_cancel} ${b.take_focus_on_click}"
+        .Frame(surface) => surface_text(surface)
+        .MultiPage(m) => "${tabs_text(m.tabs)} | ${surface_text(m.surface)}"
+        .Page(p) => "${p.transition_effect} ${p.transition_period} | ${surface_text(p.surface)}"
+        .TabStrip(strip) => {
+            let out = tabs_text(strip.look)
+            for t in strip.tabs { out.push(" | [${t.name}] [${t.caption}] [${t.control_tip}] [${t.tag}] ${letter_number(t.accelerator)} ${t.is_visible} ${t.is_enabled}") }
+            out
+        }
+        .ScrollBar(r) | .SpinButton(r) => {
+            let first = "${r.min} ${r.max} ${r.value} ${r.small_change} ${r.large_change}"
+            "$first ${r.orientation.number()} ${r.delay} ${r.is_thumb_proportional}"
+        }
+        .Image(fit) => fit_text(fit)
+    }
+}
+
+fn name_of(form: FormView, id: Option<u32>) -> str {
+    let .Some(own) = id else { return "-" }
+    if form.part(own) is .Some(p) { p.control.name.clone() } else { "?" }
+}
+
+/// All lines of the open forms, each with a name that stays the same.
+fn view_lines(screen: Screen) -> std.OrderedMap<str, str> {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for n in 0..screen.forms.len() {
+        let v = screen.forms[n]
+        let f = v.form
+        let place = "${point(f.width)} ${point(f.height)} ${point(f.left)} ${point(f.top)} ${f.start_up_position.number()}"
+        out.insert("$n", "[${f.name}] [${f.caption}] [${f.tag}] $place ${v.is_modal} ${f.is_enabled} ${f.is_right_to_left}")
+        out.insert("$n look", "${look_text(f.look, screen.picture(v.picture))} / ${surface_text(f.surface)}")
+        out.insert("$n order", std.text.join([p.control.name.clone() for p in v.parts], " "))
+        out.insert("$n focus", name_of(v, v.focus))
+        for p in v.parts { part_lines(mut out, screen, v, p, "$n ${p.control.name}") }
+    }
+    out
+}
+
+fn part_lines(mut out: std.OrderedMap<str, str>, screen: Screen, v: FormView, p: PartView, name: str) {
+    let c = p.control
+    let place = "${point(c.left)} ${point(c.top)} ${point(c.width)} ${point(c.height)}"
+    let marks = "${c.tab_index} ${c.is_tab_stop} ${c.is_visible} ${c.is_enabled} ${c.is_locked}"
+    out.insert(name.clone(), "${c.kind.type_name()} on ${name_of(v, p.parent)} $place $marks [${c.tag}] [${c.control_tip}] [${c.control_source}] [${c.row_source}]")
+    out.insert("$name text", "[${c.caption}] ${letter_number(c.accelerator)} ${c.text_align.number()} ${c.word_wrap} ${c.auto_size} ${c.picture_position.number()}")
+    out.insert("$name look", look_text(c.look, screen.picture(p.picture)))
+    out.insert("$name kind", kind_text(c.kind))
+    let chosen = std.text.join([if is_on { "1" } else { "0" } for is_on in p.chosen], "")
+    let wants = "${p.wants.keys} ${p.wants.mouse} ${p.wants.moves}"
+    out.insert("$name value", "[${c.value}] ${some_text(p.row)} [$chosen] ${p.top_row} ${p.selection.start}+${p.selection.length} $wants")
+    let rows = std.text.join([std.text.join(row, ",") for row in p.rows], ";")
+    out.insert("$name rows", "[${std.text.join(p.heads, ",")}] $rows")
+}
+
+/// Writes down what is new on the screen.
+fn Person.draw(mut p: Person) {
+    let now = view_lines(p.screen)
+    let old = p.drawn.clone()
+    let news: Vec<str> = []
+    now.for_each { (name: str, line: str) -> () => { if old.get_cloned(name) != .Some(line.clone()) { news.push("$name: $line") } } }
+    old.for_each { (name: str, _line: str) -> () => { if !now.contains(name) { news.push("$name is gone") } } }
+    p.drawn = now
+    if p.is_short && !news.is_empty() {
+        let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.text.join(news, "\n"))))
+        news = ["~${hash[0..8]}"]
+    }
+    for line in move news { p.log.push(line) }
+}
+
+/// Writes down how a task ended, and what the forms show then.
+fn Person.note(mut p: Person, result: Result<(), vba.Fault>) {
+    p.draw()
+    let .Err(fault) = result else { p.log.push("done"); return }
+    let place = if fault.place is .Some(at) { "${at.module} ${at.line}" } else { "-" }
+    let kind = match fault.kind { .Error => "Error", .Stopped => "Stopped", .Limit => "Limit", .Invalid => "Invalid", .End => "End", .Unhandled => "Unhandled", _ => "?" }
+    p.log.push("failed ${fault.number} $kind $place ${fault.text}")
+}

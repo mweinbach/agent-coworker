@@ -1,0 +1,243 @@
+/// Macros from strangers that want too much, and texts and actions that make no sense. Nothing may crash.
+namespace macro_forms
+
+/// One of each thing that a person can do, also with strange values.
+fn some_actions() -> Vec<Action> {
+    let acts: Vec<Act> = [
+        .Close, .Move { left: -1.5, top: 3.0e38 }, .Focus, .Click, .DoubleClick, .Text { text: "a b\n\u{1f600} 7 ", start: 3, length: std.u64.MAX }
+        .Text { text: "", start: 0, length: 0 }, .Select { start: std.u64.MAX, length: std.u64.MAX }, .Choose(.None), .Choose(.Some(0)), .Choose(.Some(std.u64.MAX))
+        .ChooseMany { rows: [0, 7, std.u64.MAX], row: std.u64.MAX }, .ChooseMany { rows: [], row: 0 }, .Open, .Slide { value: -2_147_483_648, is_moving: true }
+        .Slide { value: 2_147_483_647, is_moving: false }, .Step { is_up: true }, .Step { is_up: false }, .Tab(0), .Tab(std.u64.MAX)
+        .Key(Press { code: -2_147_483_648, shift: -32_768, letter: .Some(0x10ffff) }), .Key(Press { code: 65 }), .Key(Press { code: 2_147_483_647, shift: 32_767, letter: .Some(0) })
+        .Letter(0), .Letter(0x1f600), .Mouse(MouseAct { what: .Down, button: 1 }), .Mouse(MouseAct { what: .Up, button: -32_768, shift: 32_767, x: -3.0e38, y: 3.0e38 })
+        .Mouse(MouseAct { what: .Move, x: 0.1 })
+    ]
+    let out: Vec<Action> = []
+    for i in 0..acts.len() { out.push(Action { number: i + 1, form: 1, control: if i % 3 == 0 { .None } else { .Some(i.to_u32()) }, act: acts[i].clone() }) }
+    out.push(Action { number: std.u64.MAX, form: std.u32.MAX, control: .Some(std.u32.MAX), act: .Click })
+    out
+}
+
+test "each action comes through as it was" {
+    for a in some_actions() { assert Action.decode(a.encode()) == .Some(a.clone()) }
+}
+
+test "actions that make no sense are nothing" {
+    for text in [
+        "", " ", "1", "1 1 - close", "1 1 - close  ", "1 1 - close x", "-1 1 - close ", "1 4294967296 - close ", "1 1 4294967296 close ", "18446744073709551616 1 - close "
+        "1 1 - fly ", "1 1 - text 5 ab 0 0 ", "1 1 - text 18446744073709551615 ab 0 0 ", "1 1 - text 1 \u{e9} 0 0 ", "1 1 - letter 55296 ", "1 1 - letter 1114112 "
+        "1 1 - key 2147483648 0 - ", "1 1 - key 1 32768 - ", "1 1 - mouse 3 0 0 0 0 ", "1 1 - mouse 0 0 0 2143289344 0 ", "1 1 - move 2139095040 0 ", "1 1 - step 2 "
+        "1 1 - choosemany 0 18446744073709551615 1 2 ", "\u{1f600} 1 - close "
+    ] { assert Action.decode(text).is_none() }
+}
+
+/// The text with one byte left out, and with one that is another one, as far as these are texts.
+fn spoiled(text: str, at: u64) -> Vec<str> {
+    let out: Vec<str> = [text[0..text.floor_char_boundary(at)].clone()]
+    let others: Vec<u8> = ['9', ' ', '-', 0]
+    for byte in others {
+        let bytes = std.bytes.of_str(text)
+        bytes[at] = byte
+        let made = try std.text.from_utf8(bytes)
+        if made is .Ok(own) { out.push(own) }
+    }
+    out
+}
+
+test "damaged actions never trap" {
+    let read: u64 = 0
+    let wrong: u64 = 0
+    for a in some_actions() {
+        let text = a.encode()
+        for at in 0..text.len() {
+            for own in spoiled(text, at) {
+                let .Some(made) = Action.decode(own) else { continue }
+                read += 1
+                let again = made.encode()
+                if Action.decode(again) != .Some(made) { wrong += 1 }
+            }
+        }
+    }
+    assert read > 100 && wrong == 0
+}
+
+/// What the app got while a macro ran that nobody answers.
+fn sent_by(form: vba_projects.Form, code: str) -> Vec<str> {
+    let sources: Vec<vba.Source> = [vba.Source { name: "Entry", kind: .Form, text: "", is_predeclared: true }, vba.Source { name: "Module1", text: code.clone() }]
+    let m = new_table(form, sources)
+    let sent: Vec<str> = []
+    let _done = try perform(mut m, { (r: vba.Request) -> vba.Reply =>
+        match r {
+            .Exchange(topic, content) => {
+                if topic == SHOW { sent.push(content.clone()) }
+                .Text(if topic == CAN_SHOW { .Some("yes") } else { .None })
+            }
+            .Now => .Date(46_000.5)
+            .Elapsed => .Count(0)
+            .IsStopped => .Bool(false)
+            _ => .Done
+        }
+    }, vba.macros(sources), .Run("Main"))
+    sent
+}
+
+const DRAWN: str = "Sub Main()\nEntry.Show 0\nEntry.City.List = Array(\"a b\", \"\u{1f600}\")\nEntry.Caption = \"x\"\nOther = 1\nEntry.Repaint\nDoEvents\nEnd Sub"
+
+test "damaged texts for the app never trap" {
+    let sent = sent_by(order(), DRAWN)
+    assert sent.len() >= 2
+    let whole = Screen.new()
+    for text in sent { assert whole.take(text) }
+    assert whole.forms.len() == 1 && whole.forms[0].form.caption == "x"
+    assert !whole.take("")
+    assert !whole.take("${sent[0]} ")
+    // Changes for a form that the app does not know give no form.
+    let late = Screen.new()
+    assert late.take(sent[1])
+    assert late.forms.is_empty()
+    for text in sent {
+        for at in 0..text.len() {
+            for own in spoiled(text, at) {
+                let s = Screen.new()
+                let _first = s.take(sent[0])
+                let count = s.forms.len()
+                if !s.take(own) { assert s.forms.len() == count }
+            }
+        }
+    }
+}
+
+// Limits.
+
+fn failure_of(form_code: str, code: str) -> str { run_with(order(), form_code, code, []).failure() }
+
+test "a form has at most 5,000 controls" {
+    let end = failure_of("", "Sub Main()\nDim i\nFor i = 1 To 6000\nEntry.Controls.Add \"Forms.Label.1\", \"L\" & i\nNext\nEnd Sub")
+    assert end == "Module1, line 4: The form has too many controls."
+    let shown = run_with(order(), "", "Sub Main()\nDim i\nOn Error Resume Next\nFor i = 1 To 4995\nEntry.Controls.Add \"Forms.Label.1\", \"L\" & i\nNext\nDebug.Print Entry.Controls.Count; Err.Number\nEnd Sub", [])
+    assert shown.words() == "5000 0"
+}
+
+test "tabs of a control have a limit too" {
+    let end = failure_of("", "Sub Main()\nDim i, c\nSet c = Entry.Controls.Add(\"Forms.TabStrip.1\")\nFor i = 1 To 6000\nc.Tabs.Add \"T\" & i\nNext\nEnd Sub")
+    assert end == "Module1, line 5: The form has too many tabs."
+}
+
+test "a macro has at most 200 forms" {
+    let end = failure_of("", "Sub Main()\nDim i, all\nSet all = New Collection\nFor i = 1 To 300\nall.Add New Entry\nLoad all(i)\nNext\nEnd Sub")
+    assert end == "Module1, line 5: The macro loads too many forms."
+    // Forms that nothing has any more leave their place to others.
+    let shown = run_with(order(), "", "Sub Main()\nDim i, f\nFor i = 1 To 1000\nSet f = New Entry\nf.Caption = i\nNext\nDebug.Print UserForms.Count; f.Caption\nEnd Sub", [])
+    assert shown.words() == "1 1000"
+}
+
+test "what controls keep is memory of the macro" {
+    for work in [
+        "Entry.City.AddItem String(1000000, \"x\") & i", "Entry.Controls.Add(\"Forms.Label.1\", \"L\" & i).Caption = String(1000000, \"x\")"
+        "Entry.Customer.Tag = Entry.Customer.Tag & String(1000000, \"x\")", "Entry.City.AddItem i: Entry.City.List = Entry.City.List: s = s & String(1000000, \"y\")"
+    ] {
+        let end = failure_of("", "Sub Main()\nDim i, s\nFor i = 1 To 1000000\n$work\nNext\nEnd Sub")
+        assert end == "Module1, line 4: The macro uses too much memory."
+    }
+}
+
+test "handlers that start themselves end" {
+    for code in [
+        "Private Sub Customer_Change()\nCustomer = Customer & \"x\"\nEnd Sub", "Private Sub Customer_Change()\nCustomer = \"\"\nCustomer = \"x\"\nEnd Sub"
+        "Private Sub UserForm_AddControl(ByVal c As Control)\nControls.Add \"Forms.Label.1\"\nEnd Sub"
+    ] {
+        let shown = show(order(), code, [deed("Customer", typed_text("a")), deed("", .Close)])
+        let _more = shown.failure()
+        let end = failure_of(code, "Sub Main()\nEntry.Customer = \"q\"\nEntry.Controls.Add \"Forms.Label.1\"\nEnd Sub")
+        assert end != ""
+    }
+}
+
+test "actions for what is not there do nothing" {
+    let sources: Vec<vba.Source> = [
+        vba.Source { name: "Entry", kind: .Form, text: "", is_predeclared: true }, vba.Source { name: "Module1", text: "Sub Main()\nEntry.Show 0\nEnd Sub" }
+    ]
+    // Before any form is open, while one is open, and for places that it does not have.
+    let m = new_table(order(), sources)
+    let person = new_person([])
+    let macros = vba.macros(sources)
+    for round in 0..3 {
+        for a in some_actions() {
+            let controls: Vec<Option<u32>> = [.None, .Some(0), .Some(1), .Some(4), .Some(5), .Some(std.u32.MAX)]
+            for control in controls {
+                // Closing is for the person, and an app has tabs only for controls that have some.
+                if a.act == .Close || (a.act is .Tab(_) && control.is_some()) { continue }
+                let own = Action { number: a.number % 1_000, form: if round == 2 { 7 } else { 1 }, control, act: a.act.clone() }
+                person.number = 1_000
+                let done = try perform(mut m, { (r: vba.Request) -> vba.Reply => person.answer(r) }, macros, .Act(own))
+                assert done.is_ok()
+            }
+        }
+        if round == 0 { assert (try perform(mut m, { (r: vba.Request) -> vba.Reply => person.answer(r) }, macros, .Run("Main"))).is_ok() }
+    }
+    assert person.screen.forms.len() == 1
+}
+
+test "a macro takes only so many actions at once" {
+    let sources: Vec<vba.Source> = [
+        vba.Source { name: "Entry", kind: .Form, text: "", is_predeclared: true }, vba.Source { name: "Module1", text: "Sub Main()\nEntry.Show 0\nDoEvents\nEnd Sub" }
+    ]
+    let m = new_table(order(), sources)
+    let count: u64 = 0
+    let done = try perform(mut m, { (r: vba.Request) -> vba.Reply =>
+        match r {
+            .Exchange(topic, _) => {
+                if topic == CAN_SHOW { return .Text(.Some("")) }
+                if topic != NEXT { return .Text(.None) }
+                count += 1
+                .Text(.Some(if count % 2 == 0 { "nonsense" } else { (Action { number: count, form: 1, control: .None, act: .Click }).encode() }))
+            }
+            .Now => .Date(46_000.5)
+            .Elapsed => .Count(0)
+            .IsStopped => .Bool(false)
+            _ => .Done
+        }
+    }, vba.macros(sources), .Run("Main"))
+    assert done.is_ok()
+    assert count == 1_000
+}
+
+test "a person can stop a macro that waits for a form" {
+    let sources: Vec<vba.Source> = [
+        vba.Source { name: "Entry", kind: .Form, text: "", is_predeclared: true }
+        vba.Source { name: "Module1", text: "Sub Main()\nOn Error Resume Next\nEntry.Show\nDebug.Print \"after\"\nEnd Sub" }
+    ]
+    let m = new_table(order(), sources)
+    let screen = Screen.new()
+    let is_stopped = false
+    let printed: u64 = 0
+    let done = try perform(mut m, { (r: vba.Request) -> vba.Reply =>
+        match r {
+            .Exchange(topic, content) => {
+                if topic == CAN_SHOW { return .Text(.Some("yes")) }
+                if topic == SHOW { assert screen.take(content) }
+                if topic == WAIT { assert screen.forms.len() == 1; is_stopped = true }
+                .Text(.None)
+            }
+            .Print(_) => { printed += 1; .Done }
+            .Now => .Date(46_000.5)
+            .Elapsed => .Count(0)
+            .IsStopped => .Bool(is_stopped)
+            _ => .Done
+        }
+    }, vba.macros(sources), .Run("Main"))
+    assert (if done is .Err(fault) { fault.kind == .Stopped } else { false })
+    // The form is gone from the screen, too.
+    assert printed == 0 && screen.forms.is_empty()
+}
+
+test "a person can work in a form for long" {
+    let deeds: Vec<Deed> = []
+    for i in 0..3_000 { deeds.push(deed("Customer", typed_text("text $i"))) }
+    deeds.push(deed("", .Close))
+    let code = "Private Sub Customer_Change()\nDim i\nFor i = 1 To 200: Next\nEnd Sub"
+    let shown = run_with(order(), code, "Sub Main()\nEntry.Show\nDebug.Print \"after\"\nEnd Sub", move deeds)
+    assert shown.failure() == ""
+    assert shown.lines() == "after"
+    assert shown.person.number == 3_001
+}

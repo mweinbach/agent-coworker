@@ -1,0 +1,112 @@
+/// How an application gives its forms to this package, and how the package works with them.
+namespace macro_forms
+
+/// What an application that shows forms has besides [[vba.Application]].
+///
+/// The first two functions are one line each. The others are about cells, which `ControlSource` and `RowSource` of controls name. An
+/// application without cells leaves them out. The names come without the `=` that can be before them.
+pub trait HasForms {
+    /// The forms in the state of the application.
+    fn forms(m: vba.Machine<Self>) -> view Forms from { m }
+
+    /// Calls `work` once with the forms and with the heap of the machine: `work(mut m.app.forms, mut m.heap)`.
+    fn change_forms(mut m: vba.Machine<Self>, work: (mut Forms, mut vba.Heap) -> ())
+
+    /// A number that is another one whenever something in the cells may have changed.
+    fn cells_stamp(m: vba.Machine<Self>) -> u64 { 0 }
+
+    /// The rows that a list shows. Nothing when there are no such cells, which leaves the list as it is.
+    fn source_rows(mut m: vba.Machine<Self>, ask: vba.Request -> vba.Reply, source: str, has_heads: bool) -> Option<SourceRows> fails { vba.Fault } { .None }
+
+    /// What the cell of a control has. More cells give an array.
+    fn source_value(mut m: vba.Machine<Self>, ask: vba.Request -> vba.Reply, source: str) -> vba.Value fails { vba.Fault } { fail vba.Fault.new(424) }
+
+    /// Writes the value of a control to its cell.
+    fn put_source(mut m: vba.Machine<Self>, ask: vba.Request -> vba.Reply, source: str, value: vba.Value) fails { vba.Fault } {}
+}
+
+/// Rows for a list. `value` is an array with rows and columns, or the value of the only cell. `heads` are the texts in the row above, for
+/// 100 columns at most, when they were asked for.
+pub struct SourceRows { pub value: vba.Value, pub heads: Vec<str> = [] }
+
+/// The name of cells without the sign before it.
+priv fn plain_source(source: str) -> str {
+    let at = std.text.skip_bytes(source, 0) { (b: u8) -> bool => b == '=' }
+    source[at..source.len()].clone()
+}
+
+// Working with the forms. Everything that changes one goes through these.
+
+/// Works with the forms and the heap.
+priv fn edit<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, work: (mut Forms, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+    let out: Option<Result<R, vba.Fault>> = .None
+    HasForms.change_forms(mut m) { (mut f: Forms, mut h: vba.Heap) -> () => { out = .Some(work(mut f, mut h)) } }
+    (out ?? .Err(vba.Fault.new(51)))?
+}
+
+/// The same for work that cannot fail.
+priv fn change<A: vba.Application + HasForms>(mut m: vba.Machine<A>, work: (mut Forms, mut vba.Heap) -> ()) {
+    HasForms.change_forms(mut m) { (mut f: Forms, mut h: vba.Heap) -> () => { work(mut f, mut h) } }
+}
+
+/// Changes a form, but not its controls.
+priv fn edit_form<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot: u64, work: (mut FormState, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+    edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<R, vba.Fault> =>
+        f.changes += 1
+        let result = work(mut f.slots[slot], mut h)
+        if result.is_ok() { if (try count_form(mut f.slots[slot], mut h)) is .Err(fault) { return .Err(fault) } }
+        result
+    }?
+}
+
+/// Changes a control.
+priv fn edit_part<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot: u64, at: u32, work: (mut Part, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+    edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<R, vba.Fault> =>
+        f.changes += 1
+        let i = at.to_u64()
+        f.slots[slot].parts[i].is_touched = true
+        let result = work(mut f.slots[slot].parts[i], mut h)
+        let counted = try count_part(mut f.slots[slot].parts[i], mut h)
+        if result.is_ok() { if counted is .Err(fault) { return .Err(fault) } }
+        result
+    }?
+}
+
+/// Looks at a control while the heap can take new values.
+priv fn read_part<A: vba.Application + HasForms, R>(mut m: vba.Machine<A>, slot: u64, at: u32, work: (Part, mut vba.Heap) -> Result<R, vba.Fault> from {}) -> R fails { vba.Fault } {
+    edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<R, vba.Fault> => work(f.slots[slot].parts[at.to_u64()], mut h) }?
+}
+
+priv fn form_at<A: vba.Application + HasForms>(m: vba.Machine<A>, slot: u64) -> view FormState from { m } {
+    let f = HasForms.forms(m)
+    f.slots[slot]
+}
+
+priv fn part_at<A: vba.Application + HasForms>(m: vba.Machine<A>, slot: u64, at: u32) -> view Part from { m } {
+    let s = form_at(m, slot)
+    s.parts[at.to_u64()]
+}
+
+/// An object for something of a form.
+priv fn piece<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64, kind: u32, a: u64, b: u64) -> vba.Value fails { vba.Fault } {
+    edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> => try new_piece(mut f, mut h, slot, kind, a, b) }?
+}
+
+priv fn new_piece(mut f: Forms, mut h: vba.Heap, slot: u64, kind: u32, a: u64, b: u64) -> vba.Value fails { vba.Fault } {
+    h.check(1_000)?
+    f.slots[slot].uses += 1
+    h.new_thing(vba.Thing { kind, id: f.slots[slot].id, a, b })
+}
+
+priv fn control_piece<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64, at: u32) -> vba.Value fails { vba.Fault } { piece(mut m, slot, CONTROL, at.to_u64(), 0)? }
+
+/// The number that a piece has for a control or for the form.
+priv fn on_number(at: Option<u32>) -> u64 { if at is .Some(own) { own.to_u64() + 1 } else { 0 } }
+
+/// What such a number stands for.
+priv fn of_number(a: u64) -> Option<u32> { if a == 0 { .None } else { .Some((a - 1).to_u32()) } }
+
+/// Keeps a form in memory while a function works with it, whatever code of the macro does meanwhile. [[end_work]] has to follow.
+priv fn begin_work<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64) { change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () => { f.slots[slot].uses += 1 } } }
+
+priv fn end_work<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64) { change(mut m) { (mut f: Forms, mut h: vba.Heap) -> () => { end_use(mut f, mut h, slot) } } }

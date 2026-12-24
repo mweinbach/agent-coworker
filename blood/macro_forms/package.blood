@@ -6,8 +6,6 @@ Package {
     src: "src"
     caps: []
     deps: [
-        Dep { name: "sheet_model" }
-        Dep { name: "sheet_parts" }
         Dep { name: "vba" }
         Dep { name: "vba_projects" }
     ]

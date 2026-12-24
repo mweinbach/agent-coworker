@@ -1,0 +1,640 @@
+/// The forms that a macro has in memory, and their controls.
+namespace macro_forms
+
+/// More controls than this are not put on one form.
+const MAX_CONTROLS: u64 = 5_000
+/// What a form and one of its controls count for in the memory of the macro, besides their texts.
+const FORM_BYTES: u64 = 1_000
+const PART_BYTES: u64 = 1_200
+
+// The things of forms. An application passes on all with a kind of this range.
+
+/// The first number of the kinds of [[vba.Thing]] that belong to forms.
+pub const FIRST_KIND: u32 = 1_000
+/// The last one. Those that are not used yet are kept free.
+pub const LAST_KIND: u32 = 1_015
+
+/// A form. In all others that belong to a form, `id` is the number of the form.
+const FORM: u32 = 1_000
+/// `a` is the place of the control.
+const CONTROL: u32 = 1_001
+/// The controls on something, with those inside of others. `a` is the place of that plus one, or 0 for the form.
+const CONTROLS: u32 = 1_002
+/// `a` is the place of the MultiPage.
+const PAGES: u32 = 1_003
+/// `a` is the place of the TabStrip.
+const TABS: u32 = 1_004
+/// `a` is the place of the TabStrip, and `b` the number that the tab got.
+const TAB: u32 = 1_005
+/// `a` is the place of the control plus one, or 0 for the form.
+const FONT: u32 = 1_006
+const PICTURE: u32 = 1_007
+/// The argument of an event that code can change to say no. `id` is its place among all of these.
+const RETURN_BOOLEAN: u32 = 1_008
+/// The same for the code of a key.
+const RETURN_INTEGER: u32 = 1_009
+/// The collection of all loaded forms.
+const USER_FORMS: u32 = 1_010
+
+/// Whether a thing belongs to forms.
+pub fn is_ours(thing: vba.Thing) -> bool { thing.kind >= FIRST_KIND && thing.kind <= LAST_KIND }
+
+@derive(Copy, Eq, Show)
+enum Class {
+    Label
+    TextBox
+    ComboBox
+    ListBox
+    CheckBox
+    OptionButton
+    ToggleButton
+    CommandButton
+    Frame
+    MultiPage
+    Page
+    TabStrip
+    ScrollBar
+    SpinButton
+    Image
+    Unknown
+}
+
+/// Whether a control can have the focus itself.
+fn Class.takes_focus(c: Class) -> bool { !(c is .Label | .Image | .Frame | .Page | .Unknown) }
+
+/// Whether other controls can be on it.
+fn Class.has_surface(c: Class) -> bool { c is .Frame | .MultiPage | .Page }
+
+fn Class.is_choice(c: Class) -> bool { c is .CheckBox | .OptionButton | .ToggleButton }
+
+fn Class.shows_rows(c: Class) -> bool { c is .ComboBox | .ListBox }
+
+/// Whether it has a text to type into.
+fn Class.is_box(c: Class) -> bool { c is .TextBox | .ComboBox }
+
+fn Class.has_range(c: Class) -> bool { c is .ScrollBar | .SpinButton }
+
+fn Class.has_tabs(c: Class) -> bool { c is .MultiPage | .TabStrip }
+
+/// A control of a form, with what a person or a macro did to it.
+priv struct Part {
+    /// Without the controls inside, which are parts of their own, without its kind, and without its picture. These are below.
+    control: vba_projects.Control
+    class: Class
+    /// The class id of a control of another maker.
+    maker: str = ""
+    /// The number of its picture, or 0.
+    picture: u32 = 0
+    // What only some classes have. All are here, so that each can be changed where it is.
+    text: vba_projects.TextBox = vba_projects.TextBox {}
+    list: vba_projects.List = vba_projects.List {}
+    choice: vba_projects.Choice = vba_projects.Choice {}
+    button: vba_projects.CommandButton = vba_projects.CommandButton {}
+    range: vba_projects.Range = vba_projects.Range {}
+    /// The tabs of a MultiPage or TabStrip.
+    look: vba_projects.TabLook = vba_projects.TabLook {}
+    tabs: Vec<vba_projects.Tab> = []
+    /// By tab: a number that no other one gets.
+    tab_ids: Vec<u64> = []
+    surface: vba_projects.Surface = vba_projects.Surface {}
+    fit: vba_projects.PictureFit = vba_projects.PictureFit {}
+    transition_effect: u32 = 0
+    transition_period: u32 = 0
+
+    parent: Option<u32> = .None
+    /// Only controls that a macro added can be removed.
+    is_added: bool = false
+    is_removed: bool = false
+    /// Higher ones are in front.
+    order: i64 = 0
+    rows: Rows = Rows {}
+    /// The chosen row of a list.
+    row: Option<u64> = .None
+    /// The rows of a list with several choices that are on.
+    chosen: Vec<bool> = []
+    top_row: u64 = 0
+    /// The selection in the text, in characters.
+    selection: Selection = Selection {}
+    /// Whether a person changed it since it got the focus.
+    is_edited: bool = false
+    /// What code wants to know about.
+    wants: Wants = Wants {}
+
+    /// Bytes that it counts for in the memory of the macro.
+    counted: u64 = 0
+    /// Whether something changed since the app got it.
+    is_touched: bool = true
+    /// What the app got, as a number made of it.
+    sent: u64 = 0
+    /// The version of the rows that the app got.
+    sent_rows: u64 = std.u64.MAX
+}
+
+/// Where a selection starts, and how long it is, in characters.
+@derive(Copy, Eq, Show)
+pub struct Selection { pub start: u64 = 0, pub length: u64 = 0 }
+
+/// Which events of a control code wants to know about before the control works itself.
+@derive(Copy, Eq, Show)
+pub struct Wants {
+    /// Each key before the control gets it.
+    pub keys: bool = false
+    pub mouse: bool = false
+    pub moves: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum Stage {
+    /// In memory, but not on the screen.
+    Loaded
+    Shown
+    /// On the screen, and nothing else of the workbook can be used.
+    Modal
+    Unloaded
+    /// Nothing any more. Its place is free.
+    Gone
+}
+
+fn Stage.is_shown(s: Stage) -> bool { s is .Shown | .Modal }
+
+/// A form that a macro has in memory.
+priv struct FormState {
+    id: u32
+    /// The place of its design.
+    design: u64
+    module: u32
+    /// The object of its module, whose procedures its events run. [[vba.NONE]] when that is gone.
+    owner: u32
+    /// Whether the name of its module stands for it.
+    is_default: bool
+    /// Without controls and picture.
+    form: vba_projects.Form
+    picture: u32
+    /// A place never goes away while the form is in memory, so that code of the macro cannot take it from under a function that works
+    /// with it. Those after `used` are empty.
+    parts: Vec<Part>
+    used: u64
+    /// The places of the controls by their names in lower case.
+    names: std.BTreeMap<str, u32>
+    focus: Option<u32>
+    stage: Stage
+    /// How many objects belong to it, and how many functions work with it right now.
+    uses: u64
+    next_tab: u64
+    counted: u64
+    /// What the cells were like when its lists last took their rows from them.
+    stamp: Option<u64>
+    /// Whether the app has it, and what it got of the form itself and of the order of the controls.
+    is_known: bool
+    sent_head: u64
+    sent_order: u64
+    /// The focus plus one, or 0.
+    sent_focus: u64
+}
+
+/// A form as its designer made it.
+priv struct Design {
+    form: vba_projects.Form
+    picture: u32
+    parts: Vec<Part>
+    names: std.BTreeMap<str, u32>
+    next_tab: u64
+}
+
+/// The forms of a file with macros. An application keeps them in its state, and gives them to this package as [[HasForms]].
+pub struct Forms {
+    designs: Vec<Design>
+    /// By the names in lower case.
+    design_names: std.BTreeMap<str, u64>
+    pictures: Vec<KeptPicture>
+    slots: Vec<FormState>
+    free_slots: Vec<u64>
+    /// By the number of a form: its slot.
+    places: Map<u32, u64>
+    /// The slots of the forms in the order in which they were loaded or last shown.
+    loaded: Vec<u64>
+    returned: Vec<Returned>
+    free_returned: Vec<u32>
+    next_id: u32
+    /// The number of the last action of the person that code knows about.
+    seen: u64
+    /// Goes up with everything that happens to a form.
+    changes: u64
+    /// What it was when the app last got the forms, and when that was.
+    sent_changes: u64
+    sent_seen: u64
+    /// The numbers of the forms that it got.
+    sent_forms: Vec<u32>
+    sent_at: Option<u64>
+    /// Whether the app has forms on the screen.
+    has_sent: bool
+}
+
+/// A picture of the file. Controls have its number, so that nobody copies it.
+priv struct KeptPicture { picture: vba_projects.Picture, is_sent: bool }
+
+/// An argument of an event that gives an answer back.
+@derive(Copy)
+priv struct Returned { value: i32, is_used: bool }
+
+/// Takes the forms of a project, as [[vba_projects.read_forms]] gives them.
+pub fn Forms.new(move forms: Vec<vba_projects.Form>) -> Forms {
+    let f = Forms {
+        designs: [], design_names: std.BTreeMap.new(), pictures: [], slots: [], free_slots: [], places: Map.new(), loaded: [], returned: [], free_returned: []
+        next_id: 0, seen: 0, changes: 0, sent_changes: 0, sent_seen: 0, sent_forms: [], sent_at: .None, has_sent: false
+    }
+    for form in forms {
+        let key = std.text.lower(form.name)
+        if !f.design_names.contains(key) { f.design_names.insert(key, f.designs.len()) }
+        let design = design_of(mut f, form.clone())
+        f.designs.push(design)
+    }
+    f
+}
+
+/// Says that lists have to take their rows from the cells again, whatever [[HasForms.cells_stamp]] says. For a file that was opened
+/// anew while the forms stayed.
+pub fn Forms.forget_cells(mut f: Forms) {
+    for s in mut f.slots { s.stamp = .None }
+    f.changes += 1
+}
+
+/// Whether a form is on the screen.
+pub fn Forms.has_shown(f: Forms) -> bool { top_form(f) is .Some(_) }
+
+/// Whether the forms of the file have this name.
+pub fn Forms.has_design(f: Forms, name: str) -> bool { f.design_names.contains(std.text.lower(name)) }
+
+priv fn keep_picture(mut f: Forms, mut look: vba_projects.Look) -> u32 {
+    let picture = std.mem.replace(mut look.picture, .None)
+    let .Some(own) = picture else { return 0 }
+    f.pictures.push(KeptPicture { picture: own, is_sent: false })
+    f.pictures.len().to_u32()
+}
+
+priv fn design_of(mut f: Forms, move form: vba_projects.Form) -> Design {
+    let made = form
+    let controls = std.mem.take(mut made.controls)
+    let picture = keep_picture(mut f, mut made.look)
+    let d = Design { form: made, picture, parts: [], names: std.BTreeMap.new(), next_tab: 0 }
+    // Controls inside others come after them. The list is worked off instead of calling itself, since a file decides how deep it is.
+    let left: Vec<(vba_projects.Control, Option<u32>)> = []
+    for c in controls { left.push((c.clone(), .None)) }
+    let i: u64 = 0
+    while i < left.len() && d.parts.len() < MAX_CONTROLS {
+        let own = left[i].0.clone()
+        let parent = left[i].1
+        i += 1
+        let children = std.mem.take(mut own.children)
+        let picture = keep_picture(mut f, mut own.look)
+        let at = d.parts.len().to_u32()
+        d.names.insert(std.text.lower(own.name), at)
+        let part = part_of(own, mut d.next_tab)
+        part.picture = picture
+        part.parent = parent
+        part.order = at.to_i64()
+        d.parts.push(part)
+        // Those that find no place are not even listed.
+        for c in children { if left.len() < MAX_CONTROLS { left.push((c.clone(), .Some(at))) } }
+    }
+    d
+}
+
+/// Takes a control apart.
+priv fn part_of(move control: vba_projects.Control, mut next_tab: u64) -> Part {
+    let own = control
+    let kind = std.mem.replace(mut own.kind, .Label)
+    let p = Part { control: own, class: .Label }
+    match kind {
+        .Label => {}
+        .TextBox(text) => { p.class = .TextBox; p.text = text }
+        .ComboBox(list) => { p.class = .ComboBox; p.list = list.clone() }
+        .ListBox(list) => { p.class = .ListBox; p.list = list.clone() }
+        .CheckBox(choice) => { p.class = .CheckBox; p.choice = choice.clone() }
+        .OptionButton(choice) => { p.class = .OptionButton; p.choice = choice.clone() }
+        .ToggleButton(choice) => { p.class = .ToggleButton; p.choice = choice.clone() }
+        .CommandButton(button) => { p.class = .CommandButton; p.button = button }
+        .Frame(surface) => { p.class = .Frame; p.surface = surface }
+        .MultiPage(pages) => { p.class = .MultiPage; p.look = pages.tabs; p.surface = pages.surface }
+        .Page(page) => {
+            p.class = .Page
+            p.surface = page.surface
+            p.transition_effect = page.transition_effect
+            p.transition_period = page.transition_period
+        }
+        .TabStrip(strip) => {
+            p.class = .TabStrip
+            p.look = strip.look
+            for tab in strip.tabs {
+                if p.tabs.len() == MAX_CONTROLS { break }
+                next_tab += 1
+                p.tabs.push(tab.clone())
+                p.tab_ids.push(next_tab)
+            }
+        }
+        .ScrollBar(range) => { p.class = .ScrollBar; p.range = range }
+        .SpinButton(range) => { p.class = .SpinButton; p.range = range }
+        .Image(fit) => { p.class = .Image; p.fit = fit }
+        // The box for a range works like a text box: its address is typed in.
+        .Unknown(maker) => { if maker == vba_projects.REF_EDIT { p.class = .TextBox } else { p.class = .Unknown; p.maker = maker.clone() } }
+    }
+    p
+}
+
+/// The kind of a control as the app gets it.
+priv fn kind_of(p: Part) -> vba_projects.ControlKind {
+    match p.class {
+        .Label => .Label
+        .TextBox => .TextBox(p.text)
+        .ComboBox => .ComboBox(p.list.clone())
+        .ListBox => .ListBox(p.list.clone())
+        .CheckBox => .CheckBox(p.choice.clone())
+        .OptionButton => .OptionButton(p.choice.clone())
+        .ToggleButton => .ToggleButton(p.choice.clone())
+        .CommandButton => .CommandButton(p.button)
+        .Frame => .Frame(p.surface)
+        .MultiPage => .MultiPage(vba_projects.MultiPage { tabs: p.look, surface: p.surface })
+        .Page => .Page(vba_projects.Page { surface: p.surface, transition_effect: p.transition_effect, transition_period: p.transition_period })
+        .TabStrip => .TabStrip(vba_projects.TabStrip { tabs: p.tabs.clone(), look: p.look })
+        .ScrollBar => .ScrollBar(p.range)
+        .SpinButton => .SpinButton(p.range)
+        .Image => .Image(p.fit)
+        .Unknown => .Unknown(p.maker.clone())
+    }
+}
+
+// Making and freeing.
+
+/// Makes the state of a form, as its designer left it. Gives its slot.
+priv fn add_state(mut f: Forms, mut h: vba.Heap, design: u64, module: u32, owner: u32) -> u64 fails { vba.Fault } {
+    f.next_id += 1
+    let state = FormState {
+        id: f.next_id, design, module, owner, is_default: false, form: vba_projects.Form { name: "" }, picture: 0, parts: [], used: 0, names: std.BTreeMap.new()
+        focus: .None, stage: .Loaded, uses: 1, next_tab: 0, counted: 0, stamp: .None, is_known: false, sent_head: 0, sent_order: 0, sent_focus: 0
+    }
+    let slot = f.free_slots.pop() catch { NotFound { .. } => f.slots.len() }
+    if slot == f.slots.len() { f.slots.push(state) } else { f.slots[slot] = state }
+    f.places.insert(f.next_id, slot)
+    reset_state(mut f, mut h, slot) catch { e => { free_state(mut f, mut h, slot); fail e } }
+    slot
+}
+
+/// Gives a form back what its designer made.
+priv fn reset_state(mut f: Forms, mut h: vba.Heap, slot: u64) fails { vba.Fault } {
+    let places = f.slots[slot].parts.len()
+    empty_state(mut f.slots[slot], mut h)
+    let design = f.slots[slot].design
+    let bytes = FORM_BYTES + form_bytes(f.designs[design].form)
+    for p in f.designs[design].parts { bytes += part_bytes(p) }
+    h.check(bytes)?
+    f.slots[slot].form = f.designs[design].form.clone()
+    f.slots[slot].picture = f.designs[design].picture
+    f.slots[slot].names = f.designs[design].names.clone()
+    f.slots[slot].next_tab = f.designs[design].next_tab
+    f.slots[slot].parts = f.designs[design].parts.clone()
+    f.slots[slot].used = f.slots[slot].parts.len()
+    while f.slots[slot].parts.len() < places {
+        f.slots[slot].parts.push(Part { control: vba_projects.Control { name: "", kind: .Label }, class: .Label, is_removed: true })
+    }
+    f.slots[slot].is_known = false
+    for i in 0..f.slots[slot].parts.len() { count_part(mut f.slots[slot].parts[i], mut h)? }
+    count_form(mut f.slots[slot], mut h)?
+}
+
+/// Frees what a form holds.
+priv fn empty_state(mut s: FormState, mut h: vba.Heap) {
+    for p in mut s.parts {
+        clear_rows(mut p.rows, mut h)
+        h.release(p.counted)
+    }
+    h.release(s.counted)
+    s.counted = 0
+    s.parts.clear()
+    s.used = 0
+    s.names = std.BTreeMap.new()
+    s.focus = .None
+}
+
+priv fn free_state(mut f: Forms, mut h: vba.Heap, slot: u64) {
+    empty_state(mut f.slots[slot], mut h)
+    f.slots[slot].stage = .Gone
+    f.slots[slot].owner = vba.NONE
+    f.slots[slot].form = vba_projects.Form { name: "" }
+    let _gone = f.places.remove(f.slots[slot].id)
+    leave_loaded(mut f, slot)
+    f.free_slots.push(slot)
+}
+
+priv fn leave_loaded(mut f: Forms, slot: u64) {
+    for i in 0..f.loaded.len() {
+        if f.loaded[i] == slot {
+            let _slot = f.loaded.remove(i) catch { NotFound { .. } => 0 }
+            return
+        }
+    }
+}
+
+/// Counts one use of a form less. The last one frees it.
+priv fn end_use(mut f: Forms, mut h: vba.Heap, slot: u64) {
+    if f.slots[slot].uses > 0 { f.slots[slot].uses -= 1 }
+    if f.slots[slot].uses == 0 && f.slots[slot].stage != .Gone { free_state(mut f, mut h, slot) }
+}
+
+/// The slot of a form by its number.
+priv fn slot_of(f: Forms, id: u32) -> Option<u64> { f.places.lookup(id) }
+
+// What they count for.
+
+priv fn look_bytes(look: vba_projects.Look) -> u64 { look.font.name.len() }
+
+priv fn form_bytes(form: vba_projects.Form) -> u64 { 2 * (form.name.len() + form.caption.len() + form.tag.len() + look_bytes(form.look)) }
+
+/// The app gets a copy of each text, so they count twice.
+priv fn part_bytes(p: Part) -> u64 {
+    let c = p.control
+    let texts = c.name.len() + c.tag.len() + c.control_tip.len() + c.control_source.len() + c.row_source.len() + c.caption.len() + c.value.len()
+        + look_bytes(c.look) + p.maker.len() + p.choice.group_name.len()
+    let bytes = PART_BYTES + p.list.column_widths.len() * 8 + p.chosen.len()
+    for tab in p.tabs { bytes += 200 + 2 * (tab.name.len() + tab.caption.len() + tab.control_tip.len() + tab.tag.len()) }
+    bytes + 2 * texts
+}
+
+priv fn count_form(mut s: FormState, mut h: vba.Heap) fails { vba.Fault } {
+    let bytes = FORM_BYTES + form_bytes(s.form)
+    h.release(s.counted)
+    s.counted = 0
+    h.keep(bytes)?
+    s.counted = bytes
+}
+
+priv fn count_part(mut p: Part, mut h: vba.Heap) fails { vba.Fault } {
+    if p.tabs.len() > 16 { h.charge(p.tabs.len() / 16)? }
+    let bytes = part_bytes(p)
+    if bytes == p.counted { return }
+    h.release(p.counted)
+    p.counted = 0
+    h.keep(bytes)?
+    p.counted = bytes
+}
+
+// Which controls are where.
+
+priv fn named(s: FormState, lower: str) -> Option<u32> { s.names.get_cloned(lower) }
+
+/// By control plus one, and at 0 for the form: the controls that are directly on it, from back to front.
+priv fn all_children(s: FormState) -> Vec<Vec<u32>> {
+    let order: Vec<(i64, u32)> = []
+    for i in 0..s.parts.len() { if !s.parts[i].is_removed { order.push((s.parts[i].order, i.to_u32())) } }
+    order.sort()
+    let out: Vec<Vec<u32>> = []
+    for i in 0..s.parts.len() + 1 { out.push([]) }
+    for o in order {
+        let on: u64 = if s.parts[o.1.to_u64()].parent is .Some(p) { p.to_u64() + 1 } else { 0 }
+        out[on].push(o.1)
+    }
+    out
+}
+
+/// The controls that are directly on the form or on one of its controls, from back to front.
+priv fn children(s: FormState, parent: Option<u32>) -> Vec<u32> {
+    let order: Vec<(i64, u32)> = []
+    for i in 0..s.parts.len() { if s.parts[i].parent == parent && !s.parts[i].is_removed { order.push((s.parts[i].order, i.to_u32())) } }
+    order.sort()
+    let out: Vec<u32> = []
+    for o in order { out.push(o.1) }
+    out
+}
+
+/// The control and all that it is on, from the inside out.
+priv fn chain(s: FormState, at: Option<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let next = at
+    while next is .Some(own) {
+        out.push(own)
+        next = s.parts[own.to_u64()].parent
+    }
+    out
+}
+
+/// By control: whether it is on another one, or on something that is.
+priv fn is_inside(s: FormState, of: u32) -> Vec<bool> {
+    let out: Vec<bool> = []
+    // What holds a control is always before it.
+    for p in s.parts { out.push(if p.parent is .Some(on) { on == of || out[on.to_u64()] } else { false }) }
+    out
+}
+
+/// By control: whether a person can use it. Nothing that it is on may be hidden or turned off.
+priv fn usable(s: FormState) -> Vec<bool> {
+    let lists = all_children(s)
+    let out: Vec<bool> = []
+    for i in 0..s.parts.len() {
+        let c = s.parts[i].control
+        let is_ok = s.form.is_enabled && c.is_visible && c.is_enabled && !s.parts[i].is_removed
+        if is_ok && s.parts[i].parent is .Some(on) {
+            let at = on.to_u64()
+            is_ok = out[at]
+            if s.parts[at].class == .MultiPage {
+                let open = s.parts[at].look.selected ?? std.u64.MAX
+                is_ok = is_ok && open < lists[at + 1].len() && lists[at + 1][open] == i.to_u32()
+            }
+        }
+        out.push(is_ok)
+    }
+    out
+}
+
+priv fn can_use(s: FormState, at: u32) -> bool { usable(s)[at.to_u64()] }
+
+/// The controls that the Tab key goes to, in order.
+priv fn tab_order(s: FormState) -> Vec<u32> {
+    let lists = all_children(s)
+    let can = usable(s)
+    let out: Vec<u32> = []
+    // Those that are still to come, the next one at the end.
+    let left = tab_sorted(s, lists[0])
+    while left.len() > 0 {
+        let at = left.pop() catch { NotFound { .. } => { break } }
+        if !can[at.to_u64()] { continue }
+        let p = s.parts[at.to_u64()]
+        if p.class.takes_focus() && p.control.is_tab_stop { out.push(at) }
+        if p.class.has_surface() { left.append_copy(tab_sorted(s, lists[at.to_u64() + 1])) }
+    }
+    out
+}
+
+/// Controls by their place in the order of the Tab key, the first one at the end. Among those with the same place, the one in front
+/// comes first.
+priv fn tab_sorted(s: FormState, list: Vec<u32>) -> Vec<u32> {
+    let order: Vec<(i32, u64)> = []
+    for i in 0..list.len() { order.push((0 - s.parts[list[i].to_u64()].control.tab_index.to_i32(), i)) }
+    order.sort()
+    let out: Vec<u32> = []
+    for o in order { out.push(list[o.1]) }
+    out
+}
+
+/// The controls inside of something, without pages, which are no controls for macros.
+priv fn listed(s: FormState, inside: Option<u32>) -> Vec<u32> {
+    let is_in: Vec<bool> = if inside is .Some(of) { is_inside(s, of) } else { [] }
+    let out: Vec<u32> = []
+    for i in 0..s.parts.len() {
+        if !s.parts[i].is_removed && s.parts[i].class != .Page && (inside.is_none() || is_in[i]) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// A name that nothing on the form has, such as TextBox3.
+priv fn free_name(s: FormState, start: str) -> str {
+    for n in 1..MAX_CONTROLS + 2 {
+        let name = "$start$n"
+        if !s.names.contains(std.text.lower(name)) { return name }
+    }
+    ""
+}
+
+/// Puts a control on the form, in front of the others.
+priv fn add_part(mut s: FormState, mut h: vba.Heap, move part: Part, parent: Option<u32>) -> u32 fails { vba.Fault } {
+    if s.used >= MAX_CONTROLS { fail vba.Fault.limit("The form has too many controls.") }
+    let at = s.used.to_u32()
+    let own = part
+    own.parent = parent
+    own.order = at.to_i64()
+    own.is_added = true
+    count_part(mut own, mut h)?
+    s.names.insert(std.text.lower(own.control.name), at)
+    if s.used == s.parts.len() { s.parts.push(own) } else { h.release(s.parts[s.used].counted); s.parts[s.used] = own }
+    s.used += 1
+    at
+}
+
+/// Takes a control and all that is on it off the form.
+priv fn remove_part(mut s: FormState, at: u32) {
+    let is_in = is_inside(s, at)
+    for i in 0..s.parts.len() {
+        if !is_in[i] && i != at.to_u64() { continue }
+        s.parts[i].is_removed = true
+        let name = std.text.lower(s.parts[i].control.name)
+        if named(s, name) == .Some(i.to_u32()) { let _gone = s.names.remove(name) }
+        if s.focus == .Some(i.to_u32()) { s.focus = .None }
+    }
+}
+
+// Which forms are open.
+
+/// The form in front.
+priv fn top_form(f: Forms) -> Option<u64> {
+    let found: Option<u64> = .None
+    for slot in f.loaded { if f.slots[slot].stage.is_shown() { found = .Some(slot) } }
+    found
+}
+
+/// The form on the screen with this number, when nothing modal is in front of it.
+priv fn open_form(f: Forms, id: u32) -> Option<u64> {
+    let modal: Option<u64> = .None
+    for slot in f.loaded { if f.slots[slot].stage == .Modal { modal = .Some(slot) } }
+    let .Some(found) = slot_of(f, id) else { return .None }
+    if !f.slots[found].stage.is_shown() { return .None }
+    if modal is .Some(own) { if own != found { return .None } }
+    .Some(found)
+}

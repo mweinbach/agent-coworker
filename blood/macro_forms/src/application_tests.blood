@@ -1,0 +1,310 @@
+/// A made-up application that shows how an application joins the forms: a table of cells and nothing else.
+///
+/// Things below [[FIRST_KIND]] are its own. All others go on to this package.
+namespace macro_forms
+
+const TABLE: u32 = 1
+/// `a` is the first cell, as its row times 1,000 and its column, both counted from 0. `b` is how many rows and columns, in the same way.
+const CELLS: u32 = 2
+
+struct Desk { forms: Forms, cells: Map<u64, Cell>, stamp: u64 }
+
+/// What a cell keeps, without anything from the memory of the machine.
+enum Cell { Number(f64), Truth(bool), Text(str) }
+
+@derive(Copy)
+struct Area { first: u64, rows: u64, columns: u64 }
+
+fn new_desk(move forms: Forms) -> Desk {
+    let d = Desk { forms, cells: Map.new(), stamp: 1 }
+    // The table that is in the workbook of the Rust tests.
+    let names = ["Name", "Pears", "Apples", "Figs"]
+    let prices: [f64; 4] = [0.0, 2.0, 3.0, 5.0]
+    for i in 0..4 {
+        d.cells.insert(i * 1_000 + 7, .Text(names[i].clone()))
+        d.cells.insert(i * 1_000 + 8, if i == 0 { .Text("Price") } else { .Number(prices[i]) })
+    }
+    d
+}
+
+/// `Data!$H$2:I4`
+fn area_of(name: str) -> Option<Area> {
+    let text = name.replace("Data!", "").replace("$$", "")
+    let ends = text.split(":")
+    if ends.len() > 2 { return .None }
+    let .Some(first) = place_of(ends[0]) else { return .None }
+    let .Some(last) = place_of(ends[ends.len() - 1]) else { return .None }
+    if last / 1_000 < first / 1_000 || last % 1_000 < first % 1_000 { return .None }
+    .Some(Area { first, rows: last / 1_000 - first / 1_000 + 1, columns: last % 1_000 - first % 1_000 + 1 })
+}
+
+fn place_of(name: str) -> Option<u64> {
+    if name.len() < 2 || name.byte(0) < 'A' || name.byte(0) > 'Z' { return .None }
+    let row = std.num.parse_u64(name[1..name.len()]) catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+    if row == 0 || row > 1_000_000 { return .None }
+    .Some((row - 1) * 1_000 + (name.byte(0) - 'A').to_u64())
+}
+
+fn thing_of_area(a: Area) -> vba.Thing { vba.Thing { kind: CELLS, id: 1, a: a.first, b: a.rows * 1_000 + a.columns } }
+
+fn area_of_thing(t: vba.Thing) -> Area { Area { first: t.a, rows: t.b / 1_000, columns: t.b % 1_000 } }
+
+fn cell_value(mut m: vba.Machine<Desk>, at: u64) -> vba.Value {
+    let .Some(cell) = m.app.cells.get_cloned(at) else { return .Empty }
+    match cell { .Number(n) => .Double(n), .Truth(b) => .Bool(b), .Text(t) => m.heap.text(t) }
+}
+
+fn values_in(mut m: vba.Machine<Desk>, area: Area) -> vba.Value fails { vba.Fault } {
+    if area.rows * area.columns == 1 { return cell_value(mut m, area.first) }
+    if area.rows * area.columns > 10_000 { fail vba.Fault.new(7) }
+    let items: Vec<vba.Value> = []
+    // Column after column, as arrays have them.
+    for c in 0..area.columns { for r in 0..area.rows { items.push(cell_value(mut m, area.first + r * 1_000 + c)) } }
+    m.heap.new_table(area.rows, move items)?
+}
+
+/// Like Excel, text that is typed into a cell becomes a number when it looks like one.
+fn cell_of(h: vba.Heap, v: vba.Value) -> Option<Cell> fails { vba.Fault } {
+    match v {
+        .Empty | .Null => .None
+        .Bool(b) => .Some(.Truth(b))
+        .Text(_) => {
+            let text = vba.to_str(h, v)?
+            if text.is_empty() { return .None }
+            let number = std.num.parse_f64(text) catch { std.Malformed { .. } => { return .Some(.Text(text)) } }
+            .Some(.Number(number))
+        }
+        _ => .Some(.Number(vba.to_double(h, v)?))
+    }
+}
+
+fn put_cells(mut m: vba.Machine<Desk>, area: Area, value: vba.Value) fails { vba.Fault } {
+    let cell = cell_of(m.heap, value)?
+    m.app.stamp += 1
+    for r in 0..std.num.min(area.rows, 100) { for c in 0..area.columns {
+        let at = area.first + r * 1_000 + c
+        if cell is .Some(own) { m.app.cells.insert(at, own.clone()) } else { let _old = m.app.cells.remove(at) }
+    } }
+}
+
+fn no_cells(name: str) -> vba.Fault { vba.Fault.application("\"$name\" is not a range.") }
+
+// What joins the forms: two lines, and what cells have for lists and controls.
+
+impl HasForms for Desk {
+    fn forms(m: vba.Machine<Desk>) -> view Forms { m.app.forms }
+
+    fn change_forms(mut m: vba.Machine<Desk>, work: (mut Forms, mut vba.Heap) -> ()) { work(mut m.app.forms, mut m.heap) }
+
+    fn cells_stamp(m: vba.Machine<Desk>) -> u64 { m.app.stamp }
+
+    fn source_rows(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, source: str, has_heads: bool) -> Option<SourceRows> fails { vba.Fault } {
+        let .Some(area) = area_of(source) else { return .None }
+        let heads: Vec<str> = []
+        if has_heads && area.first >= 1_000 {
+            for c in 0..area.columns { let v = cell_value(mut m, area.first - 1_000 + c); heads.push(vba.to_str(m.heap, v)?) }
+        }
+        .Some(SourceRows { value: values_in(mut m, area)?, heads })
+    }
+
+    fn source_value(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, source: str) -> vba.Value fails { vba.Fault } {
+        let .Some(area) = area_of(source) else { fail no_cells(source) }
+        values_in(mut m, area)?
+    }
+
+    fn put_source(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, source: str, value: vba.Value) fails { vba.Fault } {
+        let .Some(area) = area_of(source) else { fail no_cells(source) }
+        put_cells(mut m, area, value)?
+    }
+}
+
+impl vba.Application for Desk {
+    fn is_global(name: str) -> bool { name == "range" || name == "cells" }
+
+    fn application(m: vba.Machine<Desk>) -> vba.Thing { vba.Thing { kind: TABLE } }
+
+    fn is_class(name: str) -> bool { name == "range" || is_class(name) }
+
+    fn is_own(m: vba.Machine<Desk>, module: str, name: str) -> bool { is_own(m.app.forms, module, name) }
+
+    fn is_a(m: vba.Machine<Desk>, thing: vba.Thing, class: str) -> bool {
+        if is_ours(thing) { return is_a(m, thing, class) }
+        class == "object" || (thing.kind == CELLS && class == "range")
+    }
+
+    fn type_name(m: vba.Machine<Desk>, thing: vba.Thing) -> str {
+        if is_ours(thing) { return type_name(m, thing) }
+        if thing.kind == CELLS { "Range" } else { "Table" }
+    }
+
+    fn get(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+        if is_ours(thing) { return get(mut m, ask, thing, name, mut args)? }
+        if thing.kind == TABLE && name == "range" {
+            let v = args.bind(["cell"])?[0]
+            let wanted = vba.to_str(m.heap, v)?
+            let .Some(area) = area_of(wanted) else { fail no_cells(wanted) }
+            return m.heap.new_thing(thing_of_area(area))
+        }
+        if thing.kind == TABLE && name == "cells" {
+            let given = args.bind(["row", "column"])?
+            let row = vba.to_long(m.heap, given[0])?
+            let column = vba.to_long(m.heap, given[1])?
+            if row < 1 || column < 1 || column > 26 { fail no_cells("$row, $column") }
+            return m.heap.new_thing(thing_of_area(Area { first: (row.to_u64() - 1) * 1_000 + column.to_u64() - 1, rows: 1, columns: 1 }))
+        }
+        if thing.kind != CELLS { fail vba.Fault.new(438) }
+        match name {
+            "" | "value" => values_in(mut m, area_of_thing(thing))?
+            "text" => { let v = values_in(mut m, area_of_thing(thing))?; m.heap.text(vba.to_str(m.heap, v)?) }
+            _ => { fail vba.Fault.new(438) }
+        }
+    }
+
+    fn put(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+        if is_ours(thing) { return put(mut m, ask, thing, name, mut args, value)? }
+        if thing.kind != CELLS || (name != "" && name != "value") { fail vba.Fault.new(438) }
+        let plain = vba.plain(mut m, ask, value)?
+        put_cells(mut m, area_of_thing(thing), plain)?
+    }
+
+    fn items(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, thing: vba.Thing) -> Vec<vba.Value> fails { vba.Fault } {
+        if is_ours(thing) { return items(mut m, ask, thing)? }
+        fail vba.Fault.new(438)
+    }
+
+    fn is_function(name: str) -> bool { is_function(name) }
+
+    fn call(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } { call(mut m, ask, name, mut args)? }
+
+    fn do_events(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { do_events(mut m, ask)? }
+
+    fn new_form(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, module: str, object: u32, is_default: bool) -> vba.Thing fails { vba.Fault } {
+        new_form(mut m, ask, module, object, is_default)?
+    }
+
+    fn publish(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { publish(mut m, ask)? }
+
+    fn dropped(mut m: vba.Machine<Desk>, thing: vba.Thing) { if is_ours(thing) { dropped(mut m, thing) } }
+
+    fn forget(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { forget(mut m, ask)? }
+}
+
+/// What the app asks for: a macro by its name, or what a person did in a form that is open.
+enum Task { Run(str), Act(Action) }
+
+/// Runs one task as an application does.
+fn perform(mut m: vba.Machine<Desk>, ask: vba.Request -> vba.Reply, macros: Vec<vba.Macro>, task: Task) fails { vba.Fault } {
+    vba.begin(mut m, ask)?
+    let work = try {
+        match task {
+            .Run(name) => {
+                let .Some(wanted) = vba.find_macro(macros, name) else { fail vba.Fault.new(35) }
+                vba.start(mut m, ask, std.text.lower(wanted.module), std.text.lower(wanted.name))?
+            }
+            .Act(action) => act_on(mut m, ask, action)?
+        }
+        // What a form shows is part of what was done.
+        publish(mut m, ask)?
+    }
+    let result = try vba.finish(mut m, ask, move work)
+    if result is .Err(fault) {
+        // A form whose code failed or was stopped is closed.
+        close_all(mut m, ask)
+        fail fault
+    }
+}
+
+// The person.
+
+/// What a person does: the name of a control, or nothing for the form, and what with it. `#7` and `@7` are numbers of a control and of a form
+/// that may not be there.
+struct Deed { name: str, act: Act, is_pause: bool = false }
+
+fn deed(name: str, move act: Act) -> Deed { Deed { name: name.clone(), act } }
+
+struct Person {
+    lines: Vec<str>
+    messages: Vec<str>
+    deeds: Vec<Deed>
+    next: u64
+    screen: Screen
+    number: u64
+    /// How often the app got forms.
+    count: u64
+    /// Everything that happened, for the comparison with Rust.
+    log: Vec<str>
+    drawn: std.OrderedMap<str, str>
+    clock: u64
+    /// Says only that the forms changed, with a number made of all their lines.
+    is_short: bool
+}
+
+fn new_person(move deeds: Vec<Deed>) -> Person {
+    Person { lines: [], messages: [], deeds, next: 0, screen: Screen.new(), number: 0, count: 0, log: [], drawn: std.OrderedMap.new(), clock: 0, is_short: false }
+}
+
+fn Person.has_deeds(p: Person) -> bool { p.next < p.deeds.len() }
+
+/// The next thing that the person does, in the form that is in front.
+fn Person.next_action(mut p: Person) -> Option<Action> {
+    if !p.has_deeds() || p.screen.forms.is_empty() { return .None }
+    let own = p.deeds[p.next]
+    p.next += 1
+    if own.is_pause { return .None }
+    let form = p.screen.forms[p.screen.forms.len() - 1].id
+    let control: Option<u32> = .None
+    if own.name.starts_with("@") { form = number_after(own.name) } else if own.name.starts_with("#") { control = .Some(number_after(own.name)) } else if !own.name.is_empty() {
+        let .Some(part) = p.screen.forms[p.screen.forms.len() - 1].named(own.name) else { p.log.push("no control ${own.name}"); return .None }
+        control = .Some(part.id)
+    }
+    p.number += 1
+    .Some(Action { number: p.number, form, control, act: own.act.clone() })
+}
+
+fn number_after(name: str) -> u32 { (std.num.parse_u64(name[1..name.len()]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }).to_u32() }
+
+fn Person.answer(mut p: Person, r: vba.Request) -> vba.Reply {
+    match r {
+        .Message(m) => {
+            p.draw()
+            p.log.push("message ${m.text}")
+            p.messages.push(m.text.clone())
+            .Button(.Some(m.default))
+        }
+        .Question(q) => { p.log.push("ask ${q.text}"); .Text(.Some(q.default.clone())) }
+        .Print(line) => { p.log.push("print $line"); p.lines.push(line.clone()); .Done }
+        .IsStopped => .Bool(false)
+        .Now => .Date(46_000.5)
+        .Elapsed => { p.clock += 1; .Count(p.clock) }
+        .Sleep(n) => { p.clock += n; .Done }
+        .Exchange(topic, content) => {
+            if topic == CAN_SHOW { return .Text(.Some("yes")) }
+            if topic == SHOW {
+                assert p.screen.take(content)
+                assert p.screen.seen <= p.number
+                p.count += 1
+                return .Text(.None)
+            }
+            // Someone who has to act does not make a pause.
+            if topic == WAIT {
+                p.draw()
+                while p.has_deeds() && p.deeds[p.next].is_pause { p.next += 1 }
+            }
+            let .Some(action) = p.next_action() else { return .Text(.None) }
+            .Text(.Some(action.encode()))
+        }
+    }
+}
+
+/// Runs a macro, and then what is left for the person to do in the forms that stay open. The last failure is the outcome.
+fn run_all(mut m: vba.Machine<Desk>, mut p: Person, sources: Vec<vba.Source>, name: str) -> Result<(), vba.Fault> {
+    let macros = vba.macros(sources)
+    let last = try perform(mut m, { (r: vba.Request) -> vba.Reply => p.answer(r) }, macros, .Run(name.clone()))
+    p.note(last)
+    while p.has_deeds() && !p.screen.forms.is_empty() {
+        let .Some(action) = p.next_action() else { continue }
+        last = try perform(mut m, { (r: vba.Request) -> vba.Reply => p.answer(r) }, macros, .Act(action))
+        p.note(last)
+    }
+    last
+}

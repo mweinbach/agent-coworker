@@ -1,0 +1,605 @@
+/// The members of forms and controls that only read or change a setting.
+namespace macro_forms
+
+/// Places and sizes above this are not taken.
+const MAX_SIZE: f64 = 32_767.0
+
+priv fn wrong(name: str) -> vba.Fault { vba.Fault.with(380, "\"$name\" cannot have this value.") }
+
+// Values that settings get.
+
+priv fn new_text(mut h: vba.Heap, text: str) -> vba.Value fails { vba.Fault } {
+    h.check(text.len() + 64)?
+    if text.len() > 1_024 { h.charge(text.len() / 1_024)? }
+    h.text(text.clone())
+}
+
+priv fn letter_text(mut h: vba.Heap, letter: Option<u32>) -> vba.Value {
+    let out = ""
+    if letter is .Some(c) { out.push_scalar(c) }
+    h.text(move out)
+}
+
+/// The number of a truth: 1 or 0.
+priv fn one_or_zero(is_on: bool) -> vba.Value { .Long(if is_on { 1 } else { 0 }) }
+
+/// The bits of a number as VBA sees them in an Integer.
+priv fn integer_bits(n: u16) -> vba.Value { .Integer(if n < 0x8000 { n.to_i16() } else { (n.to_i32() - 0x10000).to_i16() }) }
+
+/// The bits of a number as VBA sees them in a Long.
+priv fn long_bits(n: u32) -> vba.Value { .Long(if n < 0x8000_0000 { n.to_i32() } else { (n.to_i64() - 0x1_0000_0000).to_i32() }) }
+
+/// A new text for a setting, or nothing for Null. It's there twice from now on, and the app gets it too.
+priv fn text_for(h: vba.Heap, v: vba.Value) -> str fails { vba.Fault } {
+    if v is .Null { return "" }
+    if v is .Text(t) { h.check(t.len.to_u64() * 3)? }
+    let text = vba.to_str(h, v)?
+    h.check(text.len() * 3)?
+    text
+}
+
+priv fn size_for(h: vba.Heap, name: str, v: vba.Value) -> f32 fails { vba.Fault } {
+    let size = vba.to_double(h, v)?
+    if !(std.f64.abs(size) <= MAX_SIZE) { fail wrong(name) }
+    size.to_f32()
+}
+
+/// A size that is not less than nothing.
+priv fn length_for(h: vba.Heap, name: str, v: vba.Value) -> f32 fails { vba.Fault } {
+    let size = size_for(h, name, v)?
+    if size > 0.0 { size } else { 0.0 }
+}
+
+priv fn count_for(h: vba.Heap, name: str, v: vba.Value) -> u32 fails { vba.Fault } {
+    let n = vba.to_long(h, v)?
+    if n < 0 { fail wrong(name) }
+    n.to_u32()
+}
+
+/// A number between two others.
+priv fn between(h: vba.Heap, name: str, v: vba.Value, least: i32, most: i32) -> i32 fails { vba.Fault } {
+    let n = vba.to_long(h, v)?
+    if n < least || n > most { fail wrong(name) }
+    n
+}
+
+/// One of the settings that a number can stand for.
+priv fn chosen_for<T: std.Copy>(name: str, move choice: Option<T>) -> T fails { vba.Fault } {
+    let .Some(found) = choice else { fail wrong(name) }
+    found
+}
+
+priv fn letter_for(h: vba.Heap, v: vba.Value) -> Option<u32> fails { vba.Fault } {
+    let text = vba.to_str(h, v)?
+    if text.is_empty() { .None } else { .Some(std.text.decode_char(text, 0).c) }
+}
+
+priv fn color_for(h: vba.Heap, name: str, v: vba.Value) -> vba_projects.OleColor fails { vba.Fault } {
+    let n = vba.to_long(h, v)?.to_i64()
+    let bits = if n < 0 { (n + 0x1_0000_0000).to_u32() } else { n.to_u32() }
+    let .Some(color) = vba_projects.OleColor.of_ole(bits) else { fail wrong(name) }
+    color
+}
+
+// The widths of the columns of a list.
+
+/// Joins the widths of columns as macros write them.
+priv fn widths_text(widths: Vec<Option<f32>>) -> str {
+    let out = ""
+    for i in 0..widths.len() {
+        if i > 0 { out.push(";") }
+        let .Some(w) = widths[i] else { continue }
+        let number = "$w"
+        out.push(if number.ends_with(".0") { number[0..number.len() - 2] } else { number })
+        out.push(" pt")
+    }
+    out
+}
+
+priv fn widths_of(name: str, text: str) -> Vec<Option<f32>> fails { vba.Fault } {
+    let out: Vec<Option<f32>> = []
+    if text.trim_view().is_empty() { return out }
+    let start: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() { if text.byte(i) != ';' && text.byte(i) != ',' { continue } }
+        if out.len() == 256 { break }
+        out.push(width_of_column(name, text[start..i])?)
+        start = i + 1
+    }
+    out
+}
+
+priv fn width_of_column(name: str, text: str) -> Option<f32> fails { vba.Fault } {
+    let part = std.text.lower(text.trim_view())
+    let split = std.text.skip_bytes(part, 0) { (b: u8) -> bool => (b >= '0' && b <= '9') || b == '.' || b == '-' }
+    if split == 0 { return .None }
+    let factor: f32 = match part[split..part.len()].trim() {
+        "" | "pt" => 1.0
+        "in" | "\"" => 72.0
+        "cm" => 72.0 / 2.54
+        _ => { fail wrong(name) }
+    }
+    if part.len() > 64 || !is_plain_number(part[0..split]) { fail wrong(name) }
+    let number = std.num.parse_f64(whole_number_text(part[0..split])) catch { std.Malformed { .. } => { fail wrong(name) } }
+    let width = number.to_f32()
+    // Minus one stands for a width that fits.
+    if !(width >= 0.0) { return .None }
+    let points = width * factor
+    .Some(if points > 32_767.0 { 32_767.0 } else { points })
+}
+
+/// Whether digits with a point and a sign at most make a number.
+priv fn is_plain_number(text: str) -> bool {
+    let digits: u64 = 0
+    let points: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '-' { if i > 0 { return false } } else if b == '.' { points += 1 } else { digits += 1 }
+    }
+    digits > 0 && points <= 1
+}
+
+/// A number with a digit on both sides of its point.
+priv fn whole_number_text(text: str) -> str {
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let rest = text[sign.len()..text.len()]
+    let out = sign.clone()
+    if rest.starts_with(".") { out.push("0") }
+    out.push(rest)
+    if rest.ends_with(".") { out.push("0") }
+    out
+}
+
+// Looks.
+
+priv fn look_get(look: vba_projects.Look, mut h: vba.Heap, name: str) -> Option<vba.Value> fails { vba.Fault } {
+    let v: vba.Value = match name {
+        "backcolor" => long_bits(look.back_color.to_ole())
+        "forecolor" => long_bits(look.fore_color.to_ole())
+        "bordercolor" => long_bits(look.border_color.to_ole())
+        "borderstyle" => one_or_zero(look.has_border)
+        "specialeffect" => .Long(look.special_effect.number())
+        "backstyle" => one_or_zero(look.is_opaque)
+        "mousepointer" => .Long(look.mouse_pointer.to_i32())
+        "fontname" => new_text(mut h, look.font.name)?
+        "fontsize" => .Single(look.font.size)
+        "fontbold" => .Bool(look.font.is_bold())
+        "fontitalic" => .Bool(look.font.is_italic)
+        "fontunderline" => .Bool(look.font.is_underlined)
+        "fontstrikethru" => .Bool(look.font.is_struck)
+        _ => { return .None }
+    }
+    .Some(v)
+}
+
+/// False when a look has no such member.
+priv fn look_put(mut look: vba_projects.Look, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "backcolor" => { look.back_color = color_for(h, name, v)? }
+        "forecolor" => { look.fore_color = color_for(h, name, v)? }
+        "bordercolor" => { look.border_color = color_for(h, name, v)? }
+        "borderstyle" => { look.has_border = vba.to_long(h, v)? != 0 }
+        "specialeffect" => { look.special_effect = chosen_for(name, vba_projects.SpecialEffect.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "backstyle" => { look.is_opaque = vba.to_long(h, v)? != 0 }
+        "mousepointer" => { look.mouse_pointer = between(h, name, v, 0, 255)?.to_u8() }
+        "fontname" => { return font_put(mut look.font, h, "name", v)? }
+        "fontsize" => { return font_put(mut look.font, h, "size", v)? }
+        "fontbold" => { return font_put(mut look.font, h, "bold", v)? }
+        "fontitalic" => { return font_put(mut look.font, h, "italic", v)? }
+        "fontunderline" => { return font_put(mut look.font, h, "underline", v)? }
+        "fontstrikethru" => { return font_put(mut look.font, h, "strikethru", v)? }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn font_get(font: vba_projects.Font, mut h: vba.Heap, name: str) -> vba.Value fails { vba.Fault } {
+    match name {
+        "" | "name" => new_text(mut h, font.name)?
+        "size" => .Currency((font.size.to_f64() * 10_000.0).to_i64())
+        "bold" => .Bool(font.is_bold())
+        "italic" => .Bool(font.is_italic)
+        "underline" => .Bool(font.is_underlined)
+        "strikethrough" | "strikethru" => .Bool(font.is_struck)
+        "weight" => integer_bits(font.weight)
+        "charset" => .Integer(font.char_set.to_i16())
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+priv fn font_put(mut font: vba_projects.Font, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "name" => { font.name = first_letters(text_for(h, v)?, 100) }
+        "size" => {
+            let size = size_for(h, name, v)?
+            if !(size >= 1.0 && size <= 1000.0) { fail wrong(name) }
+            font.size = size
+        }
+        "bold" => { font.weight = if vba.to_bool(h, v)? { 700 } else { 400 } }
+        "italic" => { font.is_italic = vba.to_bool(h, v)? }
+        "underline" => { font.is_underlined = vba.to_bool(h, v)? }
+        "strikethrough" | "strikethru" => { font.is_struck = vba.to_bool(h, v)? }
+        "weight" => { font.weight = between(h, name, v, 0, 65_535)?.to_u16() }
+        "charset" => { font.char_set = between(h, name, v, 0, 255)?.to_u8() }
+        _ => { return false }
+    }
+    true
+}
+
+// What others can be on.
+
+priv fn surface_get(s: vba_projects.Surface, name: str) -> Option<vba.Value> {
+    let v: vba.Value = match name {
+        "scrollbars" => .Long(s.scroll_bars.number())
+        "keepscrollbarsvisible" => .Long(s.keep_scroll_bars.number())
+        "scrollwidth" => .Single(s.scroll_width)
+        "scrollheight" => .Single(s.scroll_height)
+        "scrollleft" => .Single(s.scroll_left)
+        "scrolltop" => .Single(s.scroll_top)
+        "zoom" => integer_bits(s.zoom)
+        "cycle" => .Long(if s.is_tab_kept_inside { 2 } else { 0 })
+        _ => { return fit_get(s.picture_fit, name) }
+    }
+    .Some(v)
+}
+
+priv fn surface_put(mut s: vba_projects.Surface, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "scrollbars" => { s.scroll_bars = scroll_bars_for(h, name, v)? }
+        "keepscrollbarsvisible" => { s.keep_scroll_bars = scroll_bars_for(h, name, v)? }
+        "scrollwidth" => { s.scroll_width = length_for(h, name, v)? }
+        "scrollheight" => { s.scroll_height = length_for(h, name, v)? }
+        "scrollleft" => { s.scroll_left = length_for(h, name, v)? }
+        "scrolltop" => { s.scroll_top = length_for(h, name, v)? }
+        "zoom" => { s.zoom = between(h, name, v, 10, 400)?.to_u16() }
+        "cycle" => { s.is_tab_kept_inside = vba.to_long(h, v)? == 2 }
+        _ => { return fit_put(mut s.picture_fit, h, name, v)? }
+    }
+    true
+}
+
+priv fn scroll_bars_for(h: vba.Heap, name: str, v: vba.Value) -> vba_projects.ScrollBars fails { vba.Fault } {
+    chosen_for(name, vba_projects.ScrollBars.of_number(vba.to_long(h, v)?.to_i64()))?
+}
+
+priv fn fit_get(fit: vba_projects.PictureFit, name: str) -> Option<vba.Value> {
+    match name {
+        "picturealignment" => .Some(.Long(fit.align.number()))
+        "picturesizemode" => .Some(.Long(fit.size_mode.number()))
+        "picturetiling" => .Some(.Bool(fit.is_tiled))
+        _ => .None
+    }
+}
+
+priv fn fit_put(mut fit: vba_projects.PictureFit, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "picturealignment" => { fit.align = chosen_for(name, vba_projects.PictureAlign.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "picturesizemode" => { fit.size_mode = chosen_for(name, vba_projects.PictureSizeMode.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "picturetiling" => { fit.is_tiled = vba.to_bool(h, v)? }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn tab_look_get(look: vba_projects.TabLook, name: str) -> Option<vba.Value> {
+    match name {
+        "taborientation" => .Some(.Long(look.side.number()))
+        "style" => .Some(.Long(look.style.number()))
+        "multirow" => .Some(.Bool(look.is_multi_row))
+        "tabfixedwidth" => .Some(.Single(look.tab_width))
+        "tabfixedheight" => .Some(.Single(look.tab_height))
+        _ => .None
+    }
+}
+
+priv fn tab_look_put(mut look: vba_projects.TabLook, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "taborientation" => { look.side = chosen_for(name, vba_projects.TabSide.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "style" => { look.style = chosen_for(name, vba_projects.TabStyle.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "multirow" => { look.is_multi_row = vba.to_bool(h, v)? }
+        "tabfixedwidth" => { look.tab_width = length_for(h, name, v)? }
+        "tabfixedheight" => { look.tab_height = length_for(h, name, v)? }
+        _ => { return false }
+    }
+    true
+}
+
+// What only some kinds of controls have.
+
+priv fn kind_get(p: Part, mut h: vba.Heap, name: str) -> Option<vba.Value> fails { vba.Fault } {
+    match p.class {
+        .TextBox => box_get(p, mut h, name)
+        .ComboBox | .ListBox => list_get(p, mut h, name)?
+        .CheckBox | .OptionButton | .ToggleButton => match name {
+            "groupname" => .Some(new_text(mut h, p.choice.group_name)?)
+            "triplestate" => .Some(.Bool(p.choice.is_triple_state))
+            "alignment" => .Some(one_or_zero(!p.choice.is_caption_left))
+            _ => .None
+        }
+        .CommandButton => match name {
+            "default" => .Some(.Bool(p.button.is_default))
+            "cancel" => .Some(.Bool(p.button.is_cancel))
+            "takefocusonclick" => .Some(.Bool(p.button.take_focus_on_click))
+            _ => .None
+        }
+        .ScrollBar | .SpinButton => match name {
+            "min" => .Some(.Long(p.range.min))
+            "max" => .Some(.Long(p.range.max))
+            "smallchange" => .Some(.Long(p.range.small_change))
+            "largechange" => .Some(.Long(p.range.large_change))
+            "orientation" => .Some(.Long(p.range.orientation.number()))
+            "delay" => .Some(long_bits(p.range.delay))
+            "proportionalthumb" => .Some(.Bool(p.range.is_thumb_proportional))
+            _ => .None
+        }
+        .MultiPage | .TabStrip => tab_look_get(p.look, name)
+        .Image => fit_get(p.fit, name)
+        .Page => match name {
+            "transitioneffect" => .Some(long_bits(p.transition_effect))
+            "transitionperiod" => .Some(long_bits(p.transition_period))
+            _ => surface_get(p.surface, name)
+        }
+        .Frame => surface_get(p.surface, name)
+        .Label | .Unknown => .None
+    }
+}
+
+priv fn box_get(p: Part, mut h: vba.Heap, name: str) -> Option<vba.Value> {
+    let own = p.text
+    let v: vba.Value = match name {
+        "multiline" => .Bool(own.is_multi_line)
+        "passwordchar" => letter_text(mut h, own.password_char)
+        "maxlength" => long_bits(own.max_length)
+        "scrollbars" => .Long(own.scroll_bars.number())
+        "enterkeybehavior" => .Bool(own.enter_makes_line)
+        "enterfieldbehavior" => one_or_zero(own.recalls_selection)
+        "tabkeybehavior" => .Bool(own.tab_types_tab)
+        "autotab" => .Bool(own.auto_tab)
+        "hideselection" => .Bool(own.hide_selection)
+        "integralheight" => .Bool(own.integral_height)
+        "linecount" => vba.Value.count(count_lines(p.control.value, std.u64.MAX) + 1)
+        "curline" => vba.Value.count(count_lines(p.control.value, p.selection.start))
+        _ => { return .None }
+    }
+    .Some(v)
+}
+
+/// How many lines end before a letter.
+priv fn count_lines(text: str, before: u64) -> u64 {
+    let lines: u64 = 0
+    let at: u64 = 0
+    for c in text.chars() {
+        if at >= before { break }
+        if c == '\n' { lines += 1 }
+        at += 1
+    }
+    lines
+}
+
+priv fn list_get(p: Part, mut h: vba.Heap, name: str) -> Option<vba.Value> fails { vba.Fault } {
+    let own = p.list
+    let count = row_count(p)
+    let v: vba.Value = match name {
+        // 0 for a box to type into, 2 for one with only the list.
+        "style" => .Long(if own.is_drop_down_list { 2 } else { 0 })
+        "matchrequired" => .Bool(own.match_required)
+        "enterfieldbehavior" => one_or_zero(own.recalls_selection)
+        "maxlength" => long_bits(own.max_length)
+        "liststyle" => .Long(own.list_style.number())
+        "matchentry" => .Long(own.match_entry.number())
+        "columncount" => .Long(own.column_count.to_i32())
+        "columnwidths" => new_text(mut h, widths_text(own.column_widths))?
+        "boundcolumn" => integer_bits(own.bound_column)
+        "textcolumn" => .Integer(own.text_column)
+        "listrows" => .Long(own.list_rows.to_i32())
+        "listwidth" => .Single(own.list_width)
+        "columnheads" => .Bool(own.column_heads)
+        "multiselect" => .Long(own.multi_select.number())
+        "showdropbuttonwhen" => .Long(own.show_drop_button.number())
+        "integralheight" => .Bool(own.integral_height)
+        "listcount" => vba.Value.count(count)
+        "listindex" => index_value(p.row)
+        "topindex" => if count == 0 { .Long(-1) } else { vba.Value.count(p.top_row) }
+        "matchfound" => .Bool(p.row.is_some())
+        _ => { return .None }
+    }
+    .Some(v)
+}
+
+/// A place in a list as VBA sees it, where -1 is none.
+priv fn index_value(at: Option<u64>) -> vba.Value { if at is .Some(i) { vba.Value.count(i) } else { .Long(-1) } }
+
+priv fn kind_put(mut p: Part, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match p.class {
+        .TextBox => box_put(mut p.text, h, name, v)?
+        .ComboBox | .ListBox => list_put(mut p.list, h, name, v)?
+        .CheckBox | .OptionButton | .ToggleButton => {
+            match name {
+                "groupname" => { p.choice.group_name = text_for(h, v)? }
+                "triplestate" => { p.choice.is_triple_state = vba.to_bool(h, v)? }
+                "alignment" => { p.choice.is_caption_left = vba.to_long(h, v)? == 0 }
+                _ => { return false }
+            }
+            true
+        }
+        .CommandButton => {
+            match name {
+                "default" => { p.button.is_default = vba.to_bool(h, v)? }
+                "cancel" => { p.button.is_cancel = vba.to_bool(h, v)? }
+                "takefocusonclick" => { p.button.take_focus_on_click = vba.to_bool(h, v)? }
+                _ => { return false }
+            }
+            true
+        }
+        .ScrollBar | .SpinButton => range_put(mut p.range, h, name, v)?
+        .MultiPage | .TabStrip => tab_look_put(mut p.look, h, name, v)?
+        .Image => fit_put(mut p.fit, h, name, v)?
+        .Page => {
+            match name {
+                "transitioneffect" => { p.transition_effect = count_for(h, name, v)? }
+                "transitionperiod" => { p.transition_period = count_for(h, name, v)? }
+                _ => { return surface_put(mut p.surface, h, name, v)? }
+            }
+            true
+        }
+        .Frame => surface_put(mut p.surface, h, name, v)?
+        .Label | .Unknown => false
+    }
+}
+
+priv fn box_put(mut own: vba_projects.TextBox, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "multiline" => { own.is_multi_line = vba.to_bool(h, v)? }
+        "passwordchar" => { own.password_char = letter_for(h, v)? }
+        "maxlength" => { own.max_length = count_for(h, name, v)? }
+        "scrollbars" => { own.scroll_bars = scroll_bars_for(h, name, v)? }
+        "enterkeybehavior" => { own.enter_makes_line = vba.to_bool(h, v)? }
+        "enterfieldbehavior" => { own.recalls_selection = vba.to_long(h, v)? == 1 }
+        "tabkeybehavior" => { own.tab_types_tab = vba.to_bool(h, v)? }
+        "autotab" => { own.auto_tab = vba.to_bool(h, v)? }
+        "hideselection" => { own.hide_selection = vba.to_bool(h, v)? }
+        "integralheight" => { own.integral_height = vba.to_bool(h, v)? }
+        _ => { return false }
+    }
+    true
+}
+
+priv fn list_put(mut own: vba_projects.List, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "style" => { own.is_drop_down_list = vba.to_long(h, v)? == 2 }
+        "matchrequired" => { own.match_required = vba.to_bool(h, v)? }
+        "enterfieldbehavior" => { own.recalls_selection = vba.to_long(h, v)? == 1 }
+        "maxlength" => { own.max_length = count_for(h, name, v)? }
+        "liststyle" => { own.list_style = chosen_for(name, vba_projects.ListStyle.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "matchentry" => { own.match_entry = chosen_for(name, vba_projects.MatchEntry.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "columncount" => { own.column_count = between(h, name, v, -1, 256)?.to_i16() }
+        "columnwidths" => { own.column_widths = widths_of(name, text_for(h, v)?)? }
+        "boundcolumn" => { own.bound_column = between(h, name, v, 0, 65_535)?.to_u16() }
+        "textcolumn" => { own.text_column = between(h, name, v, -1, 32_767)?.to_i16() }
+        "listrows" => { own.list_rows = between(h, name, v, 0, 65_535)?.to_u16() }
+        "listwidth" => { own.list_width = length_for(h, name, v)? }
+        "columnheads" => { own.column_heads = vba.to_bool(h, v)? }
+        "multiselect" => { own.multi_select = chosen_for(name, vba_projects.MultiSelect.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "showdropbuttonwhen" => { own.show_drop_button = chosen_for(name, vba_projects.ShowDropButton.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "integralheight" => { own.integral_height = vba.to_bool(h, v)? }
+        _ => { return false }
+    }
+    true
+}
+
+/// The lower limit of a scroll bar or spin button. `min` and `max` can be the other way around.
+priv fn least(r: vba_projects.Range) -> i32 { std.num.min(r.min, r.max) }
+
+priv fn most(r: vba_projects.Range) -> i32 { std.num.max(r.min, r.max) }
+
+priv fn range_put(mut own: vba_projects.Range, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "min" => { own.min = vba.to_long(h, v)? }
+        "max" => { own.max = vba.to_long(h, v)? }
+        "smallchange" => { own.small_change = vba.to_long(h, v)? }
+        "largechange" => { own.large_change = vba.to_long(h, v)? }
+        "orientation" => { own.orientation = chosen_for(name, vba_projects.Orientation.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "delay" => { own.delay = count_for(h, name, v)? }
+        "proportionalthumb" => { own.is_thumb_proportional = vba.to_bool(h, v)? }
+        _ => { return false }
+    }
+    own.value = std.num.clamp(own.value, least(own), most(own))
+    true
+}
+
+// What all controls have.
+
+priv fn control_look_get(p: Part, mut h: vba.Heap, name: str) -> Option<vba.Value> fails { vba.Fault } {
+    let c = p.control
+    let v: vba.Value = match name {
+        "name" => new_text(mut h, c.name)?
+        "tag" => new_text(mut h, c.tag)?
+        "left" => .Single(c.left)
+        "top" => .Single(c.top)
+        "width" => .Single(c.width)
+        "height" => .Single(c.height)
+        "tabindex" => .Integer(c.tab_index)
+        "tabstop" => .Bool(c.is_tab_stop)
+        "visible" => .Bool(c.is_visible)
+        "enabled" => .Bool(c.is_enabled)
+        "locked" => .Bool(c.is_locked)
+        "controltiptext" => new_text(mut h, c.control_tip)?
+        "controlsource" => new_text(mut h, c.control_source)?
+        "rowsource" => new_text(mut h, c.row_source)?
+        "caption" => new_text(mut h, c.caption)?
+        "accelerator" => letter_text(mut h, c.accelerator)
+        "textalign" => .Long(c.text_align.number())
+        "wordwrap" => .Bool(c.word_wrap)
+        "autosize" => .Bool(c.auto_size)
+        "pictureposition" => .Long(c.picture_position.number())
+        "helpcontextid" => .Long(0)
+        _ => { return look_get(c.look, mut h, name)? }
+    }
+    .Some(v)
+}
+
+priv fn control_look_put(mut p: Part, h: vba.Heap, name: str, v: vba.Value) -> bool fails { vba.Fault } {
+    match name {
+        "tag" => { p.control.tag = text_for(h, v)? }
+        "left" => { p.control.left = size_for(h, name, v)? }
+        "top" => { p.control.top = size_for(h, name, v)? }
+        "width" => { p.control.width = length_for(h, name, v)? }
+        "height" => { p.control.height = length_for(h, name, v)? }
+        "tabindex" => { p.control.tab_index = between(h, name, v, -32_768, 32_767)?.to_i16() }
+        "tabstop" => { p.control.is_tab_stop = vba.to_bool(h, v)? }
+        "visible" => { p.control.is_visible = vba.to_bool(h, v)? }
+        "enabled" => { p.control.is_enabled = vba.to_bool(h, v)? }
+        "locked" => { p.control.is_locked = vba.to_bool(h, v)? }
+        "controltiptext" => { p.control.control_tip = text_for(h, v)? }
+        "caption" => { p.control.caption = text_for(h, v)? }
+        "accelerator" => { p.control.accelerator = letter_for(h, v)? }
+        "textalign" => { p.control.text_align = chosen_for(name, vba_projects.TextAlign.of_number(vba.to_long(h, v)?.to_i64()))? }
+        "wordwrap" => { p.control.word_wrap = vba.to_bool(h, v)? }
+        "autosize" => { p.control.auto_size = vba.to_bool(h, v)? }
+        "pictureposition" => { p.control.picture_position = chosen_for(name, vba_projects.PicturePosition.of_number(vba.to_long(h, v)?.to_i64()))? }
+        _ => { return look_put(mut p.control.look, h, name, v)? }
+    }
+    if p.control.auto_size { fit_to_text(mut p) }
+    true
+}
+
+/// Gives a control about the size of its text. The app draws the text with its own fonts, so this is an estimate that leaves some
+/// room.
+priv fn fit_to_text(mut p: Part) {
+    if !(p.class is .Label | .CommandButton | .CheckBox | .OptionButton | .ToggleButton) || p.control.caption.is_empty() { return }
+    let size = p.control.look.font.size
+    let letter: f32 = size * if p.control.look.font.is_bold() { 0.6 } else { 0.54 }
+    let extra: f32 = match p.class { .CheckBox | .OptionButton => 15.0, .CommandButton | .ToggleButton => 10.0, _ => 2.0 }
+    let border: f32 = match p.class { .CheckBox | .OptionButton => 6.0, .CommandButton | .ToggleButton => 10.0, _ => 0.0 }
+    let rows: f32 = 0.0
+    if p.control.word_wrap && p.control.width > extra {
+        // The width stays, and the text goes on in the next line.
+        let room = std.f32.max(p.control.width - extra, letter)
+        for line in p.control.caption.split("\n") { rows += std.f32.max(std.f32.ceil(text_width(line, letter) / room), 1.0) }
+    } else {
+        let width: f32 = 0.0
+        for line in p.control.caption.split("\n") {
+            width = std.f32.max(width, text_width(line, letter))
+            rows += 1.0
+        }
+        p.control.width = width + extra
+    }
+    p.control.height = rows * size * 1.22 + border
+}
+
+priv fn text_width(line: str, letter: f32) -> f32 { std.text.char_count(line.trim_end_view()).to_f32() * letter }
+
+/// The start of a text, with this many letters at most.
+priv fn first_letters(text: str, count: u64) -> str { text[0..letter_place(text, count)].clone() }
+
+/// Where a letter starts in a text, or the end.
+priv fn letter_place(text: str, count: u64) -> u64 {
+    if count >= text.len() { return text.len() }
+    let at: u64 = 0
+    let left = count
+    while left > 0 && at < text.len() {
+        at += std.text.scalar_len(text.byte(at))
+        left -= 1
+    }
+    std.num.min(at, text.len())
+}

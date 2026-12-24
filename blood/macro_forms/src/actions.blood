@@ -1,0 +1,171 @@
+/// What a person does in a form, as the app says it.
+namespace macro_forms
+
+/// Something that a person did in an open form.
+@derive(Eq, Show)
+pub struct Action {
+    /// Counts up, so that the app knows which of its actions the forms it gets include.
+    pub number: u64
+    /// [[FormView.id]]
+    pub form: u32
+    /// [[PartView.id]], or nothing for the form itself.
+    pub control: Option<u32>
+    pub act: Act
+}
+
+@derive(Eq, Show)
+pub enum Act {
+    /// The close button of the window.
+    Close
+    /// The window was put somewhere else.
+    Move { left: f32, top: f32 }
+    Focus
+    Click
+    DoubleClick
+    /// The text was changed, and this is the selection in it now, in characters.
+    Text { text: str, start: u64, length: u64 }
+    /// Only the selection in the text changed.
+    Select { start: u64, length: u64 }
+    /// A row of a list.
+    Choose(Option<u64>)
+    /// The rows that are on in a list with several choices, and the one that was clicked.
+    ChooseMany { rows: Vec<u64>, row: u64 }
+    /// The list of a combo box was opened.
+    Open
+    /// The thumb of a scroll bar.
+    Slide { value: i32, is_moving: bool }
+    /// A button of a spin button: up or right, or the other one.
+    Step { is_up: bool }
+    /// A page or tab, by its place.
+    Tab(u64)
+    Key(Press)
+    /// A letter together with Alt.
+    Letter(u32)
+    Mouse(MouseAct)
+}
+
+/// Something that the mouse did. `x` and `y` are in points, from the corner of the control. `button` is 1 for the left button, 2 for the
+/// right one, and 4 for the middle one. `shift` is like that of a [[Press]].
+@derive(Copy, Eq, Show)
+pub struct MouseAct { pub what: Mouse, pub button: i16 = 0, pub shift: i16 = 0, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Mouse { Down, Up, Move }
+
+/// A key as the events get it.
+@derive(Copy, Eq, Show)
+pub struct Press {
+    /// The number that Windows has for the key.
+    pub code: i32
+    /// 1 for Shift, 2 for Control, and 4 for Alt, added up.
+    pub shift: i16 = 0
+    /// The letter that the key types.
+    pub letter: Option<u32> = .None
+}
+
+/// The text that the app gives as the answer to [[NEXT]] and [[WAIT]].
+pub fn Action.encode(a: Action) -> str {
+    let out = ""
+    write_whole(mut out, a.number)
+    write_whole(mut out, a.form.to_u64())
+    write_some(mut out, if a.control is .Some(c) { .Some(c.to_u64()) } else { .None })
+    match a.act {
+        .Close => { out.push("close ") }
+        .Move { left, top } => { out.push("move "); write_size(mut out, left); write_size(mut out, top) }
+        .Focus => { out.push("focus ") }
+        .Click => { out.push("click ") }
+        .DoubleClick => { out.push("doubleclick ") }
+        .Text { text, start, length } => { out.push("text "); write_text(mut out, text); write_whole(mut out, start); write_whole(mut out, length) }
+        .Select { start, length } => { out.push("select "); write_whole(mut out, start); write_whole(mut out, length) }
+        .Choose(row) => { out.push("choose "); write_some(mut out, row) }
+        .ChooseMany { rows, row } => {
+            out.push("choosemany ")
+            write_whole(mut out, row)
+            write_whole(mut out, rows.len())
+            for own in rows { write_whole(mut out, own) }
+        }
+        .Open => { out.push("open ") }
+        .Slide { value, is_moving } => { out.push("slide "); write_number(mut out, value.to_i64()); write_truth(mut out, is_moving) }
+        .Step { is_up } => { out.push("step "); write_truth(mut out, is_up) }
+        .Tab(tab) => { out.push("tab "); write_whole(mut out, tab) }
+        .Key(press) => {
+            out.push("key ")
+            write_number(mut out, press.code.to_i64())
+            write_number(mut out, press.shift.to_i64())
+            write_some(mut out, if press.letter is .Some(c) { .Some(c.to_u64()) } else { .None })
+        }
+        .Letter(letter) => { out.push("letter "); write_whole(mut out, letter.to_u64()) }
+        .Mouse(own) => {
+            out.push("mouse ")
+            write_whole(mut out, match own.what { .Down => 0, .Up => 1, .Move => 2 })
+            write_number(mut out, own.button.to_i64())
+            write_number(mut out, own.shift.to_i64())
+            write_size(mut out, own.x)
+            write_size(mut out, own.y)
+        }
+    }
+    out
+}
+
+/// Reads such a text. Nothing when it is not one.
+pub fn Action.decode(text: str) -> Option<Action> {
+    let at: u64 = 0
+    let made = read_action(text, mut at) catch { Garbled { .. } => { return .None } }
+    if at == text.len() { .Some(made) } else { .None }
+}
+
+priv fn read_action(text: str, mut at: u64) -> Action fails { Garbled } {
+    let number = read_whole(text, mut at)?
+    let form = read_u32(text, mut at)?
+    let control: Option<u32> = if read_some(text, mut at)? is .Some(n) { if n > 0xffff_ffff { fail Garbled {} } else { .Some(n.to_u32()) } } else { .None }
+    let act: Act = match read_word(text, mut at)? {
+        "close" => .Close
+        "move" => { let left = read_size(text, mut at)?
+            .Move { left, top: read_size(text, mut at)? } }
+        "focus" => .Focus
+        "click" => .Click
+        "doubleclick" => .DoubleClick
+        "text" => {
+            let own = read_text(text, mut at)?
+            let start = read_whole(text, mut at)?
+            .Text { text: own, start, length: read_whole(text, mut at)? }
+        }
+        "select" => {
+            let start = read_whole(text, mut at)?
+            .Select { start, length: read_whole(text, mut at)? }
+        }
+        "choose" => .Choose(read_some(text, mut at)?)
+        "choosemany" => {
+            let row = read_whole(text, mut at)?
+            let rows: Vec<u64> = []
+            for _i in 0..read_whole(text, mut at)? { rows.push(read_whole(text, mut at)?) }
+            .ChooseMany { rows, row }
+        }
+        "open" => .Open
+        "slide" => {
+            let value = read_i32(text, mut at)?
+            .Slide { value, is_moving: read_truth(text, mut at)? }
+        }
+        "step" => .Step { is_up: read_truth(text, mut at)? }
+        "tab" => .Tab(read_whole(text, mut at)?)
+        "key" => {
+            let code = read_i32(text, mut at)?
+            let shift = read_i16(text, mut at)?
+            .Key(Press { code, shift, letter: read_letter(text, mut at)? })
+        }
+        "letter" => {
+            let letter = read_whole(text, mut at)?
+            if !is_letter(letter) { fail Garbled {} }
+            .Letter(letter.to_u32())
+        }
+        "mouse" => {
+            let what: Mouse = match read_whole(text, mut at)? { 0 => .Down, 1 => .Up, 2 => .Move, _ => { fail Garbled {} } }
+            let button = read_i16(text, mut at)?
+            let shift = read_i16(text, mut at)?
+            let x = read_size(text, mut at)?
+            .Mouse(MouseAct { what, button, shift, x, y: read_size(text, mut at)? })
+        }
+        _ => { fail Garbled {} }
+    }
+    Action { number, form, control, act }
+}

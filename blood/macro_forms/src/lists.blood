@@ -1,0 +1,332 @@
+/// The rows of list boxes and combo boxes.
+namespace macro_forms
+
+/// A list that a macro fills row by row has this many columns to put something in, as in Excel.
+const ADDED_COLUMNS: u64 = 10
+const MAX_ROWS: u64 = 1_000_000
+const ROW_BYTES: u64 = 48
+const CELL_BYTES: u64 = 16
+
+/// The rows hold their values in the heap of the macro.
+priv struct Rows {
+    cells: Vec<Vec<vba.Value>> = []
+    /// The texts above the columns.
+    heads: Vec<str> = []
+    /// Whether they come from cells of the workbook. A macro cannot change them then.
+    is_linked: bool = false
+    /// Another number for each content, so that the app gets the rows only when they changed.
+    version: u64 = 0
+    counted: u64 = 0
+}
+
+/// A value as a text, or nothing for one that has none.
+priv fn shown_text(h: vba.Heap, v: vba.Value) -> str { if (try vba.to_str(h, v)) is .Ok(text) { text } else { "" } }
+
+priv fn is_text_of(h: vba.Heap, v: vba.Value, text: str) -> bool {
+    if v is .Text(t) { h.str_of(t) == text } else { shown_text(h, v) == text }
+}
+
+priv fn row_count(p: Part) -> u64 { p.rows.cells.len() }
+
+priv fn no_row() -> vba.Fault { vba.Fault.with(381, "The list has no such row.") }
+
+priv fn no_column() -> vba.Fault { vba.Fault.with(381, "The list has no such column.") }
+
+priv fn check_rows(rows: Rows) fails { vba.Fault } {
+    if rows.is_linked { fail vba.Fault.with(70, "Permission denied. The rows of this list come from cells (RowSource).") }
+}
+
+/// Counts the memory of more rows.
+priv fn keep_rows(mut rows: Rows, mut h: vba.Heap, bytes: u64) fails { vba.Fault } {
+    h.keep(bytes)?
+    rows.counted += bytes
+}
+
+priv fn release_rows(mut rows: Rows, mut h: vba.Heap, bytes: u64) {
+    h.release(bytes)
+    rows.counted -= std.num.min(bytes, rows.counted)
+}
+
+/// Puts a row with one value before another one, or at the end.
+priv fn insert_row(mut rows: Rows, mut h: vba.Heap, at: Option<u64>, value: vba.Value) fails { vba.Fault } {
+    check_rows(rows)?
+    let place = at ?? rows.cells.len()
+    if place > rows.cells.len() || rows.cells.len() >= MAX_ROWS { fail vba.Fault.new(5) }
+    h.charge((rows.cells.len() - place) / 256)?
+    keep_rows(mut rows, mut h, ROW_BYTES + CELL_BYTES)?
+    h.hold(value)
+    rows.cells.insert(place, [value]) catch { NotFound { .. } => { fail vba.Fault.new(5) } }
+    rows.version += 1
+}
+
+priv fn remove_row(mut rows: Rows, mut h: vba.Heap, at: u64) fails { vba.Fault } {
+    check_rows(rows)?
+    if at >= rows.cells.len() { fail vba.Fault.new(5) }
+    h.charge((rows.cells.len() - at) / 256)?
+    let row = rows.cells.remove(at) catch { NotFound { .. } => [] }
+    for v in row { h.let_go(v) }
+    release_rows(mut rows, mut h, ROW_BYTES + row.len() * CELL_BYTES)
+    rows.version += 1
+}
+
+/// Lets all rows go, whether they come from cells or not.
+priv fn clear_rows(mut rows: Rows, mut h: vba.Heap) {
+    for row in rows.cells { for v in row { h.let_go(v) } }
+    h.release(rows.counted)
+    rows.counted = 0
+    rows.cells = []
+    rows.heads = []
+    rows.is_linked = false
+    rows.version += 1
+}
+
+priv fn get_cell(rows: Rows, row: i32, column: i32) -> vba.Value fails { vba.Fault } {
+    if row < 0 || row.to_u64() >= rows.cells.len() { fail no_row() }
+    if column < 0 { fail vba.Fault.new(381) }
+    let cells = rows.cells[row.to_u64()]
+    if column.to_u64() < cells.len() { return cells[column.to_u64()] }
+    if column.to_u64() >= ADDED_COLUMNS { fail no_column() }
+    .Null
+}
+
+priv fn put_cell(mut rows: Rows, mut h: vba.Heap, row: i32, column: i32, value: vba.Value) fails { vba.Fault } {
+    check_rows(rows)?
+    if row < 0 || row.to_u64() >= rows.cells.len() { fail no_row() }
+    let r = row.to_u64()
+    if column < 0 { fail no_column() }
+    let c = column.to_u64()
+    // Only a column that is further right than usual needs a look at all rows.
+    if c >= ADDED_COLUMNS && c >= rows.cells[r].len() {
+        h.charge(rows.cells.len() / 16)?
+        if c >= width_of(rows) { fail no_column() }
+    }
+    let count = rows.cells[r].len()
+    if count <= c {
+        keep_rows(mut rows, mut h, (c + 1 - count) * CELL_BYTES)?
+        for _i in count..c + 1 { rows.cells[r].push(.Null) }
+    }
+    h.hold(value)
+    h.let_go(rows.cells[r][c])
+    rows.cells[r][c] = value
+    rows.version += 1
+}
+
+priv fn width_of(rows: Rows) -> u64 {
+    let width: u64 = 0
+    for row in rows.cells { width = std.num.max(width, row.len()) }
+    width
+}
+
+/// All rows as an array: rows first, or columns first.
+priv fn all_rows(rows: Rows, mut h: vba.Heap, is_turned: bool) -> vba.Value fails { vba.Fault } {
+    let count = rows.cells.len()
+    if count == 0 { return .Null }
+    let width = width_of(rows)
+    let size = count * width
+    h.check(size * CELL_BYTES)?
+    h.charge(size / 16 + 1)?
+    let items: Vec<vba.Value> = Vec.with_capacity(size)
+    if is_turned {
+        for row in rows.cells { for c in 0..width { items.push(if c < row.len() { row[c] } else { .Null }) } }
+    } else {
+        for c in 0..width { for row in rows.cells { items.push(if c < row.len() { row[c] } else { .Null }) } }
+    }
+    let value = h.new_list(0, move items)?
+    if value is .Array(id) {
+        let down = vba.Dimension { lower: 0, count: count.to_u32() }
+        let across = vba.Dimension { lower: 0, count: width.to_u32() }
+        h.arrays[id.to_u64()].value.dimensions = if is_turned { [across, down] } else { [down, across] }
+    }
+    value
+}
+
+/// The rows of an array, or its columns when it is turned.
+priv fn rows_of(mut h: vba.Heap, array: u32, is_turned: bool) -> Vec<Vec<vba.Value>> fails { vba.Fault } {
+    let own = h.arrays[array.to_u64()].value
+    let out: Vec<Vec<vba.Value>> = []
+    match own.dimensions.len() {
+        1 => {
+            h.check(own.items.len() * (ROW_BYTES + CELL_BYTES))?
+            for v in own.items { out.push([v]) }
+        }
+        2 => {
+            let first = own.dimensions[0].count.to_u64()
+            let second = own.dimensions[1].count.to_u64()
+            let count = if is_turned { second } else { first }
+            let width = if is_turned { first } else { second }
+            if count > MAX_ROWS { fail vba.Fault.new(7) }
+            h.check(own.items.len() * CELL_BYTES + count * ROW_BYTES)?
+            for r in 0..count {
+                let row: Vec<vba.Value> = Vec.with_capacity(width)
+                for c in 0..width { row.push(own.items[if is_turned { c + r * first } else { r + c * first }]) }
+                out.push(row)
+            }
+        }
+        _ => { fail vba.Fault.new(13) }
+    }
+    h.charge(out.len() / 16 + 1)?
+    out
+}
+
+/// Takes the rows of an array, or its columns when it is turned.
+priv fn fill_rows(mut rows: Rows, mut h: vba.Heap, array: u32, is_turned: bool) fails { vba.Fault } {
+    check_rows(rows)?
+    let cells = rows_of(mut h, array, is_turned)?
+    take_cells(mut rows, mut h, move cells)?
+}
+
+priv fn take_cells(mut rows: Rows, mut h: vba.Heap, move cells: Vec<Vec<vba.Value>>) fails { vba.Fault } {
+    let bytes: u64 = 0
+    for row in cells {
+        bytes += ROW_BYTES + row.len() * CELL_BYTES
+        for v in row { h.hold(v) }
+    }
+    let is_linked = rows.is_linked
+    clear_rows(mut rows, mut h)
+    rows.is_linked = is_linked
+    rows.cells = cells
+    keep_rows(mut rows, mut h, bytes) catch { e => { clear_rows(mut rows, mut h); fail e } }
+}
+
+/// Takes rows of cells, which stay linked to them. The version stays when nothing is different.
+priv fn link_rows(mut rows: Rows, mut h: vba.Heap, value: vba.Value, heads: Vec<str>) fails { vba.Fault } {
+    let cells: Vec<Vec<vba.Value>> = if value is .Array(id) { rows_of(mut h, id, false)? } else { [[value]] }
+    if rows.is_linked && rows.heads == heads && has_same_cells(h, rows.cells, cells) { return }
+    take_cells(mut rows, mut h, move cells)?
+    rows.is_linked = true
+    let bytes: u64 = 0
+    for head in heads { bytes += 2 * head.len() + CELL_BYTES }
+    keep_rows(mut rows, mut h, bytes)?
+    rows.heads = heads.clone()
+}
+
+priv fn has_same_cells(h: vba.Heap, a: Vec<Vec<vba.Value>>, b: Vec<Vec<vba.Value>>) -> bool {
+    if a.len() != b.len() { return false }
+    for r in 0..a.len() {
+        if a[r].len() != b[r].len() { return false }
+        for c in 0..a[r].len() { if !h.is_same(a[r][c], b[r][c]) { return false } }
+    }
+    true
+}
+
+/// The row whose column has a text.
+priv fn find_row(rows: Rows, h: vba.Heap, column: u64, text: str) -> Option<u64> {
+    for r in 0..rows.cells.len() {
+        if column < rows.cells[r].len() { if is_text_of(h, rows.cells[r][column], text) { return .Some(r) } }
+    }
+    .None
+}
+
+// The choice in a list.
+
+/// Whether several rows can be on.
+priv fn has_many(p: Part) -> bool { p.class == .ListBox && p.list.multi_select != .Single }
+
+/// The column with the text of a row, from 0 on. Nothing for the number of the row.
+priv fn text_column(p: Part) -> Option<u64> {
+    if !p.class.shows_rows() || p.list.text_column == 0 { return .None }
+    if p.list.text_column > 0 { return .Some(p.list.text_column.to_u64() - 1) }
+    // The first column that has a width.
+    for i in 0..p.list.column_widths.len() { if (p.list.column_widths[i] ?? 1.0) > 0.0 { return .Some(i) } }
+    .Some(p.list.column_widths.len())
+}
+
+/// The column with the value of a row, from 0 on. Nothing for the number of the row.
+priv fn bound_column(p: Part) -> Option<u64> {
+    if !p.class.shows_rows() { return .Some(0) }
+    if p.list.bound_column == 0 { .None } else { .Some(p.list.bound_column.to_u64() - 1) }
+}
+
+priv fn of_row(p: Part, row: u64, column: Option<u64>) -> vba.Value {
+    let .Some(c) = column else { return vba.Value.count(row) }
+    if row < p.rows.cells.len() { if c < p.rows.cells[row].len() { return p.rows.cells[row][c] } }
+    .Null
+}
+
+/// The text that a row shows in the box.
+priv fn row_text(p: Part, h: vba.Heap, row: u64) -> str { shown_text(h, of_row(p, row, text_column(p))) }
+
+/// The value of the chosen row.
+priv fn list_value(p: Part, mut h: vba.Heap) -> vba.Value fails { vba.Fault } {
+    if has_many(p) { return .Null }
+    if p.row is .Some(row) { return of_row(p, row, bound_column(p)) }
+    if p.class == .ComboBox { new_text(mut h, p.control.value)? } else { .Null }
+}
+
+/// Whether a list looks for the value of a row, or for its text.
+@derive(Copy)
+enum Search { ByValue, ByText }
+
+/// The row for a value, or for a text.
+priv fn row_of(p: Part, h: vba.Heap, value: str, what: Search) -> Option<u64> {
+    if (if what is .ByText { text_column(p) } else { bound_column(p) }) is .Some(c) { return find_row(p.rows, h, c, value) }
+    let row = std.num.parse_u64(value) catch { std.Malformed { .. } => { return .None }, std.Overflow { .. } => { return .None } }
+    if row < p.rows.cells.len() { .Some(row) } else { .None }
+}
+
+/// The letter in small.
+priv fn small(letter: u32) -> u32 {
+    if letter > 0x10ffff || (letter >= 0xd800 && letter <= 0xdfff) { return letter }
+    std.text.lower_char(std.text.Char(letter))
+}
+
+/// Whether a text starts with a shorter one, in capital letters or not.
+priv fn starts_with(text: str, start: str) -> bool {
+    let at: u64 = 0
+    for wanted in start.chars() {
+        if at >= text.len() { return false }
+        let own = std.text.decode_char(text, at)
+        if small(own.c) != small(wanted) { return false }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    true
+}
+
+/// The text of the first row that starts with what was typed, for a combo box that completes.
+priv fn completed(p: Part, h: vba.Heap, typed: str) -> Option<str> {
+    if p.class != .ComboBox || p.list.match_entry != .Complete || typed.is_empty() { return .None }
+    for row in 0..row_count(p) {
+        let text = row_text(p, h, row)
+        if starts_with(text, typed) { return .Some(text) }
+    }
+    .None
+}
+
+/// The next row that starts with a letter. After the last one it goes on with the first.
+priv fn next_with(p: Part, h: vba.Heap, letter: u32) -> Option<u64> {
+    let count = row_count(p)
+    let start: u64 = if p.row is .Some(row) { row + 1 } else { 0 }
+    let wanted = ""
+    wanted.push_scalar(letter)
+    for i in 0..count {
+        let row = (start + i) % count
+        if starts_with(row_text(p, h, row), wanted) { return .Some(row) }
+    }
+    .None
+}
+
+/// Chooses a row, and shows its text in a combo box.
+priv fn choose(mut p: Part, h: vba.Heap, row: Option<u64>) {
+    p.row = .None
+    if row is .Some(r) { if r < row_count(p) { p.row = row } }
+    if p.class == .ComboBox { p.control.value = if p.row is .Some(r) { row_text(p, h, r) } else { "" } }
+}
+
+/// Makes the choice fit again after rows were added or taken away.
+priv fn rows_changed(mut p: Part) {
+    let count = row_count(p)
+    let wanted = if has_many(p) { count } else { 0 }
+    p.chosen.truncate(std.num.min(wanted, p.chosen.len()))
+    p.chosen.reserve(wanted - p.chosen.len())
+    while p.chosen.len() < wanted { p.chosen.push(false) }
+    p.top_row = std.num.min(p.top_row, if count > 0 { count - 1 } else { 0 })
+    if p.row is .Some(row) { if row >= count { p.row = .None } }
+}
+
+/// Selects the whole text of a box unless it keeps its selection. Gives the old selection.
+priv fn select_all(mut p: Part) -> Selection {
+    let old = p.selection
+    let keeps = match p.class { .TextBox => p.text.recalls_selection, .ComboBox => p.list.recalls_selection, _ => true }
+    if !keeps { p.selection = Selection { start: 0, length: std.text.char_count(p.control.value) } }
+    old
+}

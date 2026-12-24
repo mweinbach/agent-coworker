@@ -1,5 +1,50 @@
 /// `macro_forms`: the forms that macros show: what their controls hold while a macro runs, what the app draws, and what a person does in them.
 ///
+/// The package knows nothing about Excel. It works inside of a [[vba.Machine]] whose application has forms, see [[HasForms]].
+///
+/// How an application joins it (`application_tests.blood` has a small one that does all of this):
+/// - Its state keeps [[Forms]], made by [[Forms.new]] from what [[vba_projects.read_forms]] gives. The source of the module of a form has the
+///   kind `Form` and `is_predeclared`.
+/// - It implements [[HasForms]]: two functions of one line for the place of the forms, and four about cells for `RowSource` and `ControlSource`.
+/// - Things with a kind from [[FIRST_KIND]] to [[LAST_KIND]] belong to forms, see [[is_ours]]. The own kinds of the application are others. It
+///   passes such things on in `get`, `put`, `items`, `is_a`, `type_name` and `dropped`, to the functions with the same names here.
+/// - `new_form`, `do_events`, `publish` and `forget` go to the functions with the same names, always. `is_own` and `is_class` are true when
+///   the ones here say so. `is_function` and `call` pass on `Load`, `Unload` and `UserForms`.
+/// - A task is: [[vba.begin]]; the work, which is [[vba.start]], an event, or [[act_on]]; [[publish]]; and [[vba.finish]]. When a macro or an
+///   action failed, [[close_all]] comes last. After an event that failed, the forms stay.
+/// - When the file is opened anew while its forms stay, [[Forms.forget_cells]] makes lists take their rows again.
+///
+/// What the app does. All of it goes through [[vba.Host.exchange]], with a topic and a text, so that nothing here waits or draws:
+/// - [[CAN_SHOW]]: any answer but nothing means that forms can be shown.
+/// - [[SHOW]]: the forms changed. The app gives the content to its [[Screen]] with [[Screen.take]], and draws [[Screen.forms]]. The content has
+///   only what changed, so each one has to be taken, in order, and one `Screen` belongs to one machine.
+/// - [[WAIT]]: a form that is modal waits for the person. The app answers when there is an [[Action]], with [[Action.encode]], and blocks only
+///   the macro meanwhile. Nothing as the answer means that nobody is there or that the macro shall stop. When it is stopped,
+///   [[vba.Host.is_stopped]] has to be true.
+/// - [[NEXT]]: the same without waiting, from `DoEvents`.
+/// - While no macro runs and a form is open, each action of the person is a task of its own, with [[act_on]].
+/// - Actions have numbers that go up. [[Screen.seen]] is the last one that the forms include, so the app does not take back what a person typed
+///   since. Actions for forms, controls and rows that are gone do nothing. [[PartView.wants]] says which keys and moves of the mouse
+///   code has to hear about first.
+///
+/// Limits: 5,000 controls on a form, 5,000 tabs of a control, 200 forms, 1,000,000 rows of a list, and 1,000 actions in one `DoEvents`. What
+/// forms and controls keep counts as memory of the macro, and long work counts as steps.
+///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - The app gets only what changed, not all forms each time, and pictures only once.
+/// - The memory of forms and lists counts, and `load` after `Unload` counts against the 200 forms. In Rust only new forms do.
+/// - A list that is larger on the screen than the memory of a macro, because many cells have one long text, gives an error.
+/// - A tab is known by a number and not by its name, so that each of two tabs with one name can be used.
+/// - Controls on pages that a macro moved can be used. Rust looks at the page that was at that place before.
+/// - A MultiPage that is removed takes its pages with it. In Rust they stay on the form, and their names stay taken.
+/// - A form that unloads itself in `UserForm_Initialize` is on the screen when it is shown. In Rust the macro waits for a form that nobody sees.
+/// - A form that is not modal and unloads itself in an event still gets the other events of the same action.
+/// - A form whose cells cannot be read when it is loaded is not kept, so that the next use of its name loads it again.
+/// - `UserForm_Terminate` runs in the task in which the form is let go. In Rust it can come with the next task.
+/// - `UserForms(0)` works, like `UserForms.Item(0)`.
+/// - The selection that an action gives, or that `SelText` leaves, stays inside of the text. Arrays with one dimension have the limit of rows too.
+/// - Each form knows by itself when its lists last took their rows, so a form that is shown later does not keep old ones.
+/// - `RowSource` only fills lists.
+/// - The limits of a macro start anew for each action. In Rust only when a person is there.
+/// - A member that can be neither written nor read gives the error of reading, which is up to `vba`.
 namespace macro_forms

@@ -1,0 +1,112 @@
+/// What a control holds: its value, and the text of a box.
+namespace macro_forms
+
+/// What the default member of a control gives.
+priv fn value_of(p: Part, mut h: vba.Heap) -> vba.Value fails { vba.Fault } {
+    match p.class {
+        .CheckBox | .OptionButton | .ToggleButton => match p.control.value { "1" => .Bool(true), "0" => .Bool(false), _ => .Null }
+        .ComboBox | .ListBox => list_value(p, mut h)?
+        .ScrollBar | .SpinButton => .Long(p.range.value)
+        .MultiPage | .TabStrip => index_value(p.look.selected)
+        .CommandButton => .Bool(false)
+        .TextBox => new_text(mut h, p.control.value)?
+        _ => new_text(mut h, p.control.caption)?
+    }
+}
+
+/// Takes a value. True when it is another one than before.
+priv fn put_value(mut p: Part, h: vba.Heap, value: vba.Value) -> bool fails { vba.Fault } {
+    match p.class {
+        .CheckBox | .OptionButton | .ToggleButton => {
+            let new = if value is .Null { "" } else if vba.to_bool(h, value)? { "1" } else { "0" }
+            let is_new = p.control.value != new
+            p.control.value = new.clone()
+            is_new
+        }
+        .ScrollBar | .SpinButton => {
+            let new = vba.to_long(h, value)?
+            if new < least(p.range) || new > most(p.range) { fail wrong("Value") }
+            std.mem.replace(mut p.range.value, new) != new
+        }
+        .MultiPage | .TabStrip => {
+            let new = vba.to_long(h, value)?
+            let selected: Option<u64> = if new < 0 { .None } else { .Some(new.to_u64()) }
+            let is_new = p.look.selected != selected
+            p.look.selected = selected
+            is_new
+        }
+        .TextBox => {
+            let new = text_for(h, value)?
+            if new == p.control.value { return false }
+            p.control.value = new
+            p.selection = Selection { start: std.text.char_count(p.control.value), length: 0 }
+            true
+        }
+        .ListBox | .ComboBox => put_list_text(mut p, h, text_for(h, value)?, .ByValue)?
+        .Label => {
+            let new = text_for(h, value)?
+            let is_new = p.control.caption != new
+            p.control.caption = new
+            is_new
+        }
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+/// Chooses the row with a value or a text. A box to type into also takes other texts.
+priv fn put_list_text(mut p: Part, h: vba.Heap, new: str, what: Search) -> bool fails { vba.Fault } {
+    let row = row_of(p, h, new, what)
+    if new.is_empty() && p.row.is_none() { row = .None }
+    let is_combo = p.class == .ComboBox
+    if row.is_none() && (!is_combo || p.list.is_drop_down_list) && !new.is_empty() { fail wrong("Value") }
+    let old_row = p.row
+    let old = p.control.value.clone()
+    choose(mut p, h, row)
+    if row.is_none() && is_combo { p.control.value = new.clone() }
+    p.selection = Selection { start: std.text.char_count(p.control.value), length: 0 }
+    old_row != p.row || old != p.control.value
+}
+
+// Typing.
+
+/// The letter that a key takes away.
+@derive(Copy)
+enum Neighbor { Before, After }
+
+/// A text, and the place of the cursor in it.
+priv struct Typed { text: str, cursor: u64 }
+
+/// The text of the box, where something new replaces the selection.
+priv fn typed(p: Part, h: vba.Heap, new: str) -> Typed fails { vba.Fault } { replaced(p, h, p.selection, new)? }
+
+/// The text without the selection, or without the letter before or after the cursor.
+priv fn erased(p: Part, h: vba.Heap, which: Neighbor) -> Typed fails { vba.Fault } {
+    let s = p.selection
+    if s.length == 0 {
+        s = if which is .After { Selection { start: s.start, length: 1 } } else if s.start == 0 { s } else { Selection { start: s.start - 1, length: 1 } }
+    }
+    replaced(p, h, s, "")?
+}
+
+priv fn replaced(p: Part, h: vba.Heap, s: Selection, new: str) -> Typed fails { vba.Fault } {
+    let old = p.control.value
+    h.check((old.len() + new.len()) * 3)?
+    let from = letter_place(old, s.start)
+    let rest = old[from..old.len()]
+    let text = old[0..from].clone()
+    text.push(new)
+    let cursor = std.text.char_count(text)
+    text.push(rest[letter_place(rest, s.length)..rest.len()])
+    Typed { text, cursor }
+}
+
+priv fn selected_text(p: Part) -> str {
+    let old = p.control.value
+    first_letters(old[letter_place(old, p.selection.start)..old.len()], p.selection.length)
+}
+
+/// A selection that is inside of a text with this many letters.
+priv fn fitting(s: Selection, count: u64) -> Selection {
+    let start = std.num.min(s.start, count)
+    Selection { start, length: std.num.min(s.length, count - start) }
+}

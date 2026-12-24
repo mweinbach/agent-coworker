@@ -1,0 +1,386 @@
+/// Forms and controls as texts for the app, see [[write_whole]].
+namespace macro_forms
+
+priv fn write_letter(mut out: str, letter: Option<u32>) { write_some(mut out, if letter is .Some(c) { .Some(c.to_u64()) } else { .None }) }
+
+priv fn read_color(text: str, mut at: u64) -> vba_projects.OleColor fails { Garbled } { vba_projects.OleColor.of_ole(read_u32(text, mut at)?) ?? garbled()? }
+
+priv fn garbled<T>() -> T fails { Garbled } { fail Garbled {} }
+
+/// Without the picture.
+priv fn write_look(mut out: str, look: vba_projects.Look) {
+    write_whole(mut out, look.back_color.to_ole().to_u64())
+    write_whole(mut out, look.fore_color.to_ole().to_u64())
+    write_whole(mut out, look.border_color.to_ole().to_u64())
+    write_truth(mut out, look.has_border)
+    write_number(mut out, look.special_effect.number().to_i64())
+    write_truth(mut out, look.is_opaque)
+    write_text(mut out, look.font.name)
+    write_size(mut out, look.font.size)
+    write_whole(mut out, look.font.weight.to_u64())
+    write_truth(mut out, look.font.is_italic)
+    write_truth(mut out, look.font.is_underlined)
+    write_truth(mut out, look.font.is_struck)
+    write_whole(mut out, look.font.char_set.to_u64())
+    write_whole(mut out, look.mouse_pointer.to_u64())
+}
+
+priv fn read_look(text: str, mut at: u64) -> vba_projects.Look fails { Garbled } {
+    let look = vba_projects.Look {}
+    look.back_color = read_color(text, mut at)?
+    look.fore_color = read_color(text, mut at)?
+    look.border_color = read_color(text, mut at)?
+    look.has_border = read_truth(text, mut at)?
+    look.special_effect = vba_projects.SpecialEffect.of_number(read_number(text, mut at)?) ?? garbled()?
+    look.is_opaque = read_truth(text, mut at)?
+    look.font.name = read_text(text, mut at)?
+    look.font.size = read_size(text, mut at)?
+    look.font.weight = read_u16(text, mut at)?
+    look.font.is_italic = read_truth(text, mut at)?
+    look.font.is_underlined = read_truth(text, mut at)?
+    look.font.is_struck = read_truth(text, mut at)?
+    look.font.char_set = read_u8(text, mut at)?
+    look.mouse_pointer = read_u8(text, mut at)?
+    look
+}
+
+priv fn write_fit(mut out: str, fit: vba_projects.PictureFit) {
+    write_number(mut out, fit.align.number().to_i64())
+    write_number(mut out, fit.size_mode.number().to_i64())
+    write_truth(mut out, fit.is_tiled)
+}
+
+priv fn read_fit(text: str, mut at: u64) -> vba_projects.PictureFit fails { Garbled } {
+    let align = vba_projects.PictureAlign.of_number(read_number(text, mut at)?) ?? garbled()?
+    let size_mode = vba_projects.PictureSizeMode.of_number(read_number(text, mut at)?) ?? garbled()?
+    vba_projects.PictureFit { align, size_mode, is_tiled: read_truth(text, mut at)? }
+}
+
+priv fn read_scroll_bars(text: str, mut at: u64) -> vba_projects.ScrollBars fails { Garbled } {
+    vba_projects.ScrollBars.of_number(read_number(text, mut at)?) ?? garbled()?
+}
+
+priv fn write_surface(mut out: str, s: vba_projects.Surface) {
+    write_number(mut out, s.scroll_bars.number().to_i64())
+    write_number(mut out, s.keep_scroll_bars.number().to_i64())
+    write_truth(mut out, s.is_scroll_bar_left)
+    write_size(mut out, s.scroll_width)
+    write_size(mut out, s.scroll_height)
+    write_size(mut out, s.scroll_left)
+    write_size(mut out, s.scroll_top)
+    write_whole(mut out, s.zoom.to_u64())
+    write_truth(mut out, s.is_tab_kept_inside)
+    write_fit(mut out, s.picture_fit)
+}
+
+priv fn read_surface(text: str, mut at: u64) -> vba_projects.Surface fails { Garbled } {
+    let s = vba_projects.Surface {}
+    s.scroll_bars = read_scroll_bars(text, mut at)?
+    s.keep_scroll_bars = read_scroll_bars(text, mut at)?
+    s.is_scroll_bar_left = read_truth(text, mut at)?
+    s.scroll_width = read_size(text, mut at)?
+    s.scroll_height = read_size(text, mut at)?
+    s.scroll_left = read_size(text, mut at)?
+    s.scroll_top = read_size(text, mut at)?
+    s.zoom = read_u16(text, mut at)?
+    s.is_tab_kept_inside = read_truth(text, mut at)?
+    s.picture_fit = read_fit(text, mut at)?
+    s
+}
+
+/// A form without its controls and its picture. An app never gets one with an error.
+priv fn write_look_of_form(mut out: str, form: vba_projects.Form) {
+    write_text(mut out, form.name)
+    write_text(mut out, form.caption)
+    write_text(mut out, form.tag)
+    write_size(mut out, form.width)
+    write_size(mut out, form.height)
+    write_size(mut out, form.left)
+    write_size(mut out, form.top)
+    write_number(mut out, form.start_up_position.number().to_i64())
+    write_truth(mut out, form.is_modal)
+    write_truth(mut out, form.is_enabled)
+    write_truth(mut out, form.is_right_to_left)
+    write_look(mut out, form.look)
+    write_surface(mut out, form.surface)
+}
+
+priv fn read_look_of_form(text: str, mut at: u64) -> vba_projects.Form fails { Garbled } {
+    let form = vba_projects.Form { name: read_text(text, mut at)? }
+    form.caption = read_text(text, mut at)?
+    form.tag = read_text(text, mut at)?
+    form.width = read_size(text, mut at)?
+    form.height = read_size(text, mut at)?
+    form.left = read_size(text, mut at)?
+    form.top = read_size(text, mut at)?
+    form.start_up_position = vba_projects.StartUpPosition.of_number(read_number(text, mut at)?) ?? garbled()?
+    form.is_modal = read_truth(text, mut at)?
+    form.is_enabled = read_truth(text, mut at)?
+    form.is_right_to_left = read_truth(text, mut at)?
+    form.look = read_look(text, mut at)?
+    form.surface = read_surface(text, mut at)?
+    form
+}
+
+/// A control without its kind.
+priv fn write_control(mut out: str, c: vba_projects.Control) {
+    write_text(mut out, c.name)
+    write_text(mut out, c.tag)
+    write_size(mut out, c.left)
+    write_size(mut out, c.top)
+    write_size(mut out, c.width)
+    write_size(mut out, c.height)
+    write_number(mut out, c.tab_index.to_i64())
+    write_truth(mut out, c.is_tab_stop)
+    write_truth(mut out, c.is_visible)
+    write_truth(mut out, c.is_enabled)
+    write_truth(mut out, c.is_locked)
+    write_text(mut out, c.control_tip)
+    write_text(mut out, c.control_source)
+    write_text(mut out, c.row_source)
+    write_text(mut out, c.caption)
+    write_letter(mut out, c.accelerator)
+    write_text(mut out, c.value)
+    write_number(mut out, c.text_align.number().to_i64())
+    write_truth(mut out, c.word_wrap)
+    write_truth(mut out, c.auto_size)
+    write_look(mut out, c.look)
+    write_number(mut out, c.picture_position.number().to_i64())
+}
+
+priv fn read_control(text: str, mut at: u64) -> vba_projects.Control fails { Garbled } {
+    let c = vba_projects.Control { name: read_text(text, mut at)?, kind: .Label }
+    c.tag = read_text(text, mut at)?
+    c.left = read_size(text, mut at)?
+    c.top = read_size(text, mut at)?
+    c.width = read_size(text, mut at)?
+    c.height = read_size(text, mut at)?
+    c.tab_index = read_i16(text, mut at)?
+    c.is_tab_stop = read_truth(text, mut at)?
+    c.is_visible = read_truth(text, mut at)?
+    c.is_enabled = read_truth(text, mut at)?
+    c.is_locked = read_truth(text, mut at)?
+    c.control_tip = read_text(text, mut at)?
+    c.control_source = read_text(text, mut at)?
+    c.row_source = read_text(text, mut at)?
+    c.caption = read_text(text, mut at)?
+    c.accelerator = read_letter(text, mut at)?
+    c.value = read_text(text, mut at)?
+    c.text_align = vba_projects.TextAlign.of_number(read_number(text, mut at)?) ?? garbled()?
+    c.word_wrap = read_truth(text, mut at)?
+    c.auto_size = read_truth(text, mut at)?
+    c.look = read_look(text, mut at)?
+    c.picture_position = vba_projects.PicturePosition.of_number(read_number(text, mut at)?) ?? garbled()?
+    c
+}
+
+priv fn write_tab_look(mut out: str, look: vba_projects.TabLook) {
+    write_some(mut out, look.selected)
+    write_number(mut out, look.side.number().to_i64())
+    write_number(mut out, look.style.number().to_i64())
+    write_truth(mut out, look.is_multi_row)
+    write_size(mut out, look.tab_width)
+    write_size(mut out, look.tab_height)
+    write_truth(mut out, look.shows_tips)
+}
+
+priv fn read_tab_look(text: str, mut at: u64) -> vba_projects.TabLook fails { Garbled } {
+    let look = vba_projects.TabLook {}
+    look.selected = read_some(text, mut at)?
+    look.side = vba_projects.TabSide.of_number(read_number(text, mut at)?) ?? garbled()?
+    look.style = vba_projects.TabStyle.of_number(read_number(text, mut at)?) ?? garbled()?
+    look.is_multi_row = read_truth(text, mut at)?
+    look.tab_width = read_size(text, mut at)?
+    look.tab_height = read_size(text, mut at)?
+    look.shows_tips = read_truth(text, mut at)?
+    look
+}
+
+priv fn write_box(mut out: str, own: vba_projects.TextBox) {
+    write_truth(mut out, own.is_multi_line)
+    write_letter(mut out, own.password_char)
+    write_whole(mut out, own.max_length.to_u64())
+    write_number(mut out, own.scroll_bars.number().to_i64())
+    for is_on in [own.enter_makes_line, own.recalls_selection, own.tab_types_tab, own.auto_tab, own.hide_selection, own.integral_height] { write_truth(mut out, is_on) }
+}
+
+priv fn read_box(text: str, mut at: u64) -> vba_projects.TextBox fails { Garbled } {
+    let own = vba_projects.TextBox {}
+    own.is_multi_line = read_truth(text, mut at)?
+    own.password_char = read_letter(text, mut at)?
+    own.max_length = read_u32(text, mut at)?
+    own.scroll_bars = read_scroll_bars(text, mut at)?
+    own.enter_makes_line = read_truth(text, mut at)?
+    own.recalls_selection = read_truth(text, mut at)?
+    own.tab_types_tab = read_truth(text, mut at)?
+    own.auto_tab = read_truth(text, mut at)?
+    own.hide_selection = read_truth(text, mut at)?
+    own.integral_height = read_truth(text, mut at)?
+    own
+}
+
+priv fn write_list(mut out: str, own: vba_projects.List) {
+    write_truth(mut out, own.is_drop_down_list)
+    write_truth(mut out, own.match_required)
+    write_truth(mut out, own.recalls_selection)
+    write_whole(mut out, own.max_length.to_u64())
+    write_number(mut out, own.list_style.number().to_i64())
+    write_number(mut out, own.match_entry.number().to_i64())
+    write_number(mut out, own.column_count.to_i64())
+    write_whole(mut out, own.column_widths.len())
+    for w in own.column_widths { write_some(mut out, if w is .Some(points) { .Some(points.to_bits().to_u64()) } else { .None }) }
+    write_whole(mut out, own.bound_column.to_u64())
+    write_number(mut out, own.text_column.to_i64())
+    write_whole(mut out, own.list_rows.to_u64())
+    write_size(mut out, own.list_width)
+    write_truth(mut out, own.column_heads)
+    write_number(mut out, own.multi_select.number().to_i64())
+    write_number(mut out, own.show_drop_button.number().to_i64())
+    write_truth(mut out, own.integral_height)
+}
+
+priv fn read_list(text: str, mut at: u64) -> vba_projects.List fails { Garbled } {
+    let own = vba_projects.List {}
+    own.is_drop_down_list = read_truth(text, mut at)?
+    own.match_required = read_truth(text, mut at)?
+    own.recalls_selection = read_truth(text, mut at)?
+    own.max_length = read_u32(text, mut at)?
+    own.list_style = vba_projects.ListStyle.of_number(read_number(text, mut at)?) ?? garbled()?
+    own.match_entry = vba_projects.MatchEntry.of_number(read_number(text, mut at)?) ?? garbled()?
+    own.column_count = read_i16(text, mut at)?
+    for _i in 0..read_whole(text, mut at)? {
+        let before = at
+        if read_some(text, mut at)?.is_none() { own.column_widths.push(.None); continue }
+        at = before
+        own.column_widths.push(.Some(read_size(text, mut at)?))
+    }
+    own.bound_column = read_u16(text, mut at)?
+    own.text_column = read_i16(text, mut at)?
+    own.list_rows = read_u16(text, mut at)?
+    own.list_width = read_size(text, mut at)?
+    own.column_heads = read_truth(text, mut at)?
+    own.multi_select = vba_projects.MultiSelect.of_number(read_number(text, mut at)?) ?? garbled()?
+    own.show_drop_button = vba_projects.ShowDropButton.of_number(read_number(text, mut at)?) ?? garbled()?
+    own.integral_height = read_truth(text, mut at)?
+    own
+}
+
+priv fn write_choice(mut out: str, own: vba_projects.Choice) {
+    write_text(mut out, own.group_name)
+    write_truth(mut out, own.is_triple_state)
+    write_truth(mut out, own.is_caption_left)
+}
+
+priv fn read_choice(text: str, mut at: u64) -> vba_projects.Choice fails { Garbled } {
+    let group_name = read_text(text, mut at)?
+    let is_triple_state = read_truth(text, mut at)?
+    vba_projects.Choice { group_name, is_triple_state, is_caption_left: read_truth(text, mut at)? }
+}
+
+priv fn write_range(mut out: str, own: vba_projects.Range) {
+    for n in [own.min, own.max, own.value, own.small_change, own.large_change, own.orientation.number()] { write_number(mut out, n.to_i64()) }
+    write_whole(mut out, own.delay.to_u64())
+    write_truth(mut out, own.is_thumb_proportional)
+}
+
+priv fn read_range(text: str, mut at: u64) -> vba_projects.Range fails { Garbled } {
+    let own = vba_projects.Range {}
+    own.min = read_i32(text, mut at)?
+    own.max = read_i32(text, mut at)?
+    own.value = read_i32(text, mut at)?
+    own.small_change = read_i32(text, mut at)?
+    own.large_change = read_i32(text, mut at)?
+    own.orientation = vba_projects.Orientation.of_number(read_number(text, mut at)?) ?? garbled()?
+    own.delay = read_u32(text, mut at)?
+    own.is_thumb_proportional = read_truth(text, mut at)?
+    own
+}
+
+priv fn write_kind(mut out: str, kind: vba_projects.ControlKind) {
+    match kind {
+        .Unknown(class) => { out.push("Unknown "); write_text(mut out, class) }
+        _ => { out.push(kind.type_name()); out.push(" ") }
+    }
+    match kind {
+        .Label | .Unknown(_) => {}
+        .TextBox(own) => { write_box(mut out, own) }
+        .ComboBox(own) => { write_list(mut out, own) }
+        .ListBox(own) => { write_list(mut out, own) }
+        .CheckBox(own) => { write_choice(mut out, own) }
+        .OptionButton(own) => { write_choice(mut out, own) }
+        .ToggleButton(own) => { write_choice(mut out, own) }
+        .CommandButton(own) => { for is_on in [own.is_default, own.is_cancel, own.take_focus_on_click] { write_truth(mut out, is_on) } }
+        .Frame(own) => { write_surface(mut out, own) }
+        .MultiPage(own) => { write_tab_look(mut out, own.tabs); write_surface(mut out, own.surface) }
+        .Page(own) => {
+            write_surface(mut out, own.surface)
+            write_whole(mut out, own.transition_effect.to_u64())
+            write_whole(mut out, own.transition_period.to_u64())
+        }
+        .TabStrip(own) => {
+            write_tab_look(mut out, own.look)
+            write_whole(mut out, own.tabs.len())
+            for tab in own.tabs {
+                write_text(mut out, tab.name)
+                write_text(mut out, tab.caption)
+                write_text(mut out, tab.control_tip)
+                write_text(mut out, tab.tag)
+                write_letter(mut out, tab.accelerator)
+                write_truth(mut out, tab.is_visible)
+                write_truth(mut out, tab.is_enabled)
+            }
+        }
+        .ScrollBar(own) => { write_range(mut out, own) }
+        .SpinButton(own) => { write_range(mut out, own) }
+        .Image(own) => { write_fit(mut out, own) }
+    }
+}
+
+priv fn read_kind(text: str, mut at: u64) -> vba_projects.ControlKind fails { Garbled } {
+    match read_word(text, mut at)? {
+        "Label" => .Label
+        "TextBox" => .TextBox(read_box(text, mut at)?)
+        "ComboBox" => .ComboBox(read_list(text, mut at)?)
+        "ListBox" => .ListBox(read_list(text, mut at)?)
+        "CheckBox" => .CheckBox(read_choice(text, mut at)?)
+        "OptionButton" => .OptionButton(read_choice(text, mut at)?)
+        "ToggleButton" => .ToggleButton(read_choice(text, mut at)?)
+        "CommandButton" => {
+            let is_default = read_truth(text, mut at)?
+            let is_cancel = read_truth(text, mut at)?
+            .CommandButton(vba_projects.CommandButton { is_default, is_cancel, take_focus_on_click: read_truth(text, mut at)? })
+        }
+        "Frame" => .Frame(read_surface(text, mut at)?)
+        "MultiPage" => {
+            let tabs = read_tab_look(text, mut at)?
+            .MultiPage(vba_projects.MultiPage { tabs, surface: read_surface(text, mut at)? })
+        }
+        "Page" => {
+            let surface = read_surface(text, mut at)?
+            let transition_effect = read_u32(text, mut at)?
+            .Page(vba_projects.Page { surface, transition_effect, transition_period: read_u32(text, mut at)? })
+        }
+        "TabStrip" => {
+            let look = read_tab_look(text, mut at)?
+            let tabs: Vec<vba_projects.Tab> = []
+            for _i in 0..read_whole(text, mut at)? { tabs.push(read_tab(text, mut at)?) }
+            .TabStrip(vba_projects.TabStrip { tabs, look })
+        }
+        "ScrollBar" => .ScrollBar(read_range(text, mut at)?)
+        "SpinButton" => .SpinButton(read_range(text, mut at)?)
+        "Image" => .Image(read_fit(text, mut at)?)
+        "Unknown" => .Unknown(read_text(text, mut at)?)
+        _ => { fail Garbled {} }
+    }
+}
+
+priv fn read_tab(text: str, mut at: u64) -> vba_projects.Tab fails { Garbled } {
+    let tab = vba_projects.Tab { name: read_text(text, mut at)? }
+    tab.caption = read_text(text, mut at)?
+    tab.control_tip = read_text(text, mut at)?
+    tab.tag = read_text(text, mut at)?
+    tab.accelerator = read_letter(text, mut at)?
+    tab.is_visible = read_truth(text, mut at)?
+    tab.is_enabled = read_truth(text, mut at)?
+    tab
+}

@@ -1,4 +1,48 @@
 namespace windows_check
 
+/// An application with forms and nothing else.
+priv struct FormApp { forms: macro_forms.Forms }
+
+impl macro_forms.HasForms for FormApp {
+    fn forms(m: vba.Machine<FormApp>) -> view macro_forms.Forms { m.app.forms }
+    fn change_forms(mut m: vba.Machine<FormApp>, work: (mut macro_forms.Forms, mut vba.Heap) -> ()) { work(mut m.app.forms, mut m.heap) }
+}
+
+impl vba.Application for FormApp {
+    fn is_class(name: str) -> bool { macro_forms.is_class(name) }
+    fn is_own(m: vba.Machine<FormApp>, module: str, name: str) -> bool { macro_forms.is_own(m.app.forms, module, name) }
+    fn is_a(m: vba.Machine<FormApp>, thing: vba.Thing, class: str) -> bool { macro_forms.is_a(m, thing, class) }
+    fn type_name(m: vba.Machine<FormApp>, thing: vba.Thing) -> str { macro_forms.type_name(m, thing) }
+    fn get(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+        macro_forms.get(mut m, ask, thing, name, mut args)?
+    }
+    fn put(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, mut args: vba.Args, value: vba.Value) fails { vba.Fault } {
+        macro_forms.put(mut m, ask, thing, name, mut args, value)?
+    }
+    fn items(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply, thing: vba.Thing) -> Vec<vba.Value> fails { vba.Fault } { macro_forms.items(mut m, ask, thing)? }
+    fn is_function(name: str) -> bool { macro_forms.is_function(name) }
+    fn call(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply, name: str, mut args: vba.Args) -> vba.Value fails { vba.Fault } {
+        macro_forms.call(mut m, ask, name, mut args)?
+    }
+    fn do_events(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { macro_forms.do_events(mut m, ask)? }
+    fn new_form(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply, module: str, object: u32, is_default: bool) -> vba.Thing fails { vba.Fault } {
+        macro_forms.new_form(mut m, ask, module, object, is_default)?
+    }
+    fn publish(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { macro_forms.publish(mut m, ask)? }
+    fn dropped(mut m: vba.Machine<FormApp>, thing: vba.Thing) { macro_forms.dropped(mut m, thing) }
+    fn forget(mut m: vba.Machine<FormApp>, ask: vba.Request -> vba.Reply) fails { vba.Fault } { macro_forms.forget(mut m, ask)? }
+}
+
 /// The biggest entry points of `macro_forms`, so that they are compiled.
-fn check_shown_forms() {}
+fn check_shown_forms() {
+    let sources: Vec<vba.Source> = [vba.Source { name: "Module1", text: "Sub Test()\nEnd Sub" }]
+    let m = vba.new_machine(FormApp { forms: macro_forms.Forms.new([]) }, sources, "", vba.ASSISTANT, 1)
+    let action = macro_forms.Action { number: 1, form: 1, control: .None, act: .Close }
+    let screen = macro_forms.Screen.new()
+    let _taken = screen.take(action.encode())
+    provide { NoPerson } {
+        reached(try vba.run_macro(mut m, { r => vba.answer(r) }, vba.macros(sources), "Test"))
+        reached(try macro_forms.act_on(mut m, { r => vba.answer(r) }, action))
+        macro_forms.close_all(mut m, { r => vba.answer(r) })
+    }
+}

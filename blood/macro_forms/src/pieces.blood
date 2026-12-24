@@ -1,0 +1,504 @@
+/// Objects that belong to forms: lists of controls, pages, and tabs, fonts and pictures, and the values that events give back.
+namespace macro_forms
+
+@derive(Copy)
+priv struct ControlSize { width: f32, height: f32 }
+
+/// The controls that Controls.Add can make, with their sizes. `class` is a name such as `Forms.TextBox.1`.
+priv fn new_control(class: str, name: str) -> Option<vba_projects.Control> {
+    let lower = std.text.lower(class)
+    if !lower.starts_with("forms.") { return .None }
+    let rest = lower[6..lower.len()]
+    let end = rest.find(".") catch { NotFound { .. } => rest.len() }
+    let line = ControlSize { width: 72.0, height: 18.0 }
+    let wide = ControlSize { width: 108.0, height: 18.0 }
+    let button = ControlSize { width: 72.0, height: 24.0 }
+    let large = ControlSize { width: 216.0, height: 144.0 }
+    let square = ControlSize { width: 72.0, height: 72.0 }
+    let size = line
+    let kind: vba_projects.ControlKind = .Label
+    match rest[0..end] {
+        "label" => {}
+        "textbox" => { kind = .TextBox(vba_projects.TextBox {}) }
+        "combobox" => { kind = .ComboBox(vba_projects.List { show_drop_button: .Always, match_entry: .Complete }) }
+        "listbox" => { size = square; kind = .ListBox(vba_projects.List { show_drop_button: .Always, match_entry: .FirstLetter }) }
+        "checkbox" => { size = wide; kind = .CheckBox(vba_projects.Choice {}) }
+        "optionbutton" => { size = wide; kind = .OptionButton(vba_projects.Choice {}) }
+        "togglebutton" => { size = button; kind = .ToggleButton(vba_projects.Choice {}) }
+        "commandbutton" => { size = button; kind = .CommandButton(vba_projects.CommandButton {}) }
+        "frame" => { size = large; kind = .Frame(vba_projects.Surface {}) }
+        "multipage" => { size = large; kind = .MultiPage(vba_projects.MultiPage {}) }
+        "tabstrip" => { size = large; kind = .TabStrip(vba_projects.TabStrip {}) }
+        "scrollbar" => { size = ControlSize { width: 12.75, height: 63.75 }; kind = .ScrollBar(vba_projects.Range {}) }
+        "spinbutton" => { size = ControlSize { width: 12.75, height: 25.5 }; kind = .SpinButton(vba_projects.Range.spin_button()) }
+        "image" => { size = square; kind = .Image(vba_projects.PictureFit {}) }
+        _ => { return .None }
+    }
+    let is_button = kind is .CommandButton(_) | .ToggleButton(_)
+    // Check boxes and options are off at first, and not in between.
+    let is_choice = kind is .CheckBox(_) | .OptionButton(_) | .ToggleButton(_)
+    let made = vba_projects.Control.new(name, move kind)
+    made.width = size.width
+    made.height = size.height
+    made.look.font = vba_projects.Font { name: "Tahoma", size: 8.25 }
+    if is_button {
+        made.text_align = .Center
+        made.look.back_color = vba_projects.BUTTON_FACE
+    }
+    if is_choice { made.value = "0" }
+    .Some(made)
+}
+
+// The things of this package, by their kinds.
+
+priv fn thing_get<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, thing: vba.Thing, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    match thing.kind {
+        FORM => form_get(mut m, ask, slot, name, mut args)?
+        CONTROL => {
+            let at = thing.a.to_u32()
+            if part_at(m, slot, at).is_removed { fail vba.Fault.new(424) }
+            control_get(mut m, ask, slot, at, name, mut args)?
+        }
+        CONTROLS => controls_get(mut m, ask, slot, of_number(thing.a), name, mut args)?
+        PAGES | TABS => tabs_get(mut m, ask, slot, thing.kind, thing.a.to_u32(), name, mut args)?
+        TAB => {
+            read_part(mut m, slot, thing.a.to_u32()) { (p: Part, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> => try tab_get(p, mut h, thing.b, name) }?
+        }
+        FONT => {
+            let at = of_number(thing.a)
+            edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> =>
+                if at is .Some(own) { try font_get(f.slots[slot].parts[own.to_u64()].control.look.font, mut h, name) }
+                else { try font_get(f.slots[slot].form.look.font, mut h, name) }
+            }?
+        }
+        PICTURE => match name { "" | "handle" => .Long(1), "type" => .Integer(1), _ => { fail vba.Fault.new(438) } }
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+priv fn thing_put<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, thing: vba.Thing, name: str, mut args: vba.Args, value: vba.Value
+) fails { vba.Fault } {
+    match thing.kind {
+        FORM => { form_put(mut m, ask, slot, name, value)? }
+        CONTROL => {
+            let at = thing.a.to_u32()
+            if part_at(m, slot, at).is_removed { fail vba.Fault.new(424) }
+            control_put(mut m, ask, slot, at, name, mut args, value)?
+        }
+        FONT => {
+            let own = vba.plain(mut m, ask, value)?
+            let member = if name.is_empty() { "name" } else { name }
+            let is_known = if of_number(thing.a) is .Some(at) {
+                edit_part(mut m, slot, at) { (mut p: Part, mut h: vba.Heap) -> Result<bool, vba.Fault> => try font_put(mut p.control.look.font, h, member, own) }?
+            } else {
+                edit_form(mut m, slot) { (mut s: FormState, mut h: vba.Heap) -> Result<bool, vba.Fault> => try font_put(mut s.form.look.font, h, member, own) }?
+            }
+            if !is_known { fail vba.Fault.new(438) }
+        }
+        TAB => {
+            let own = vba.plain(mut m, ask, value)?
+            edit_part(mut m, slot, thing.a.to_u32()) { (mut p: Part, mut h: vba.Heap) -> Result<(), vba.Fault> => try tab_put(mut p, h, thing.b, name, own) }?
+        }
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+/// What For Each goes through.
+priv fn thing_items<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, thing: vba.Thing
+) -> Vec<vba.Value> fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, form_at(m, slot).used / 8 + 1)?
+    let s = form_at(m, slot)
+    let out: Vec<vba.Value> = []
+    if thing.kind == TABS {
+        let ids = part_at(m, slot, thing.a.to_u32()).tab_ids.clone()
+        for id in ids { out.push(piece(mut m, slot, TAB, thing.a, id)?) }
+        return out
+    }
+    let list = match thing.kind {
+        CONTROLS => listed(s, of_number(thing.a))
+        PAGES => children(s, .Some(thing.a.to_u32()))
+        _ => { fail vba.Fault.new(438) }
+    }
+    for at in list { out.push(control_piece(mut m, slot, at)?) }
+    out
+}
+
+/// The name of the type, as TypeName gives it.
+priv fn thing_type<A: vba.Application + HasForms>(m: vba.Machine<A>, thing: vba.Thing) -> str {
+    match thing.kind {
+        CONTROL => {
+            let .Some(slot) = slot_of(HasForms.forms(m), thing.id) else { return "Object" }
+            kind_of(part_at(m, slot, thing.a.to_u32())).type_name()
+        }
+        FORM => "UserForm"
+        CONTROLS => "Controls"
+        PAGES => "Pages"
+        TABS => "Tabs"
+        TAB => "Tab"
+        FONT => "Font"
+        PICTURE => "Picture"
+        RETURN_BOOLEAN => "ReturnBoolean"
+        RETURN_INTEGER => "ReturnInteger"
+        USER_FORMS => "UserForms"
+        _ => "Object"
+    }
+}
+
+// The list of controls.
+
+priv fn no_control(name: str) -> vba.Fault { vba.Fault.with(-2_147_024_809, "There is no control \"$name\".") }
+
+priv fn too_many_controls() -> vba.Fault { vba.Fault.limit("The form has too many controls.") }
+
+/// The control on the form or inside of another one that a macro names, or gives the number of.
+priv fn found_control<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, inside: Option<u32>, index: vba.Value
+) -> u32 fails { vba.Fault } {
+    let s = form_at(m, slot)
+    if index is .Text(t) {
+        let name = m.heap.str_of(t)
+        let .Some(at) = named(s, std.text.lower(name)) else { fail no_control(name) }
+        let is_there = s.parts[at.to_u64()].class != .Page && !s.parts[at.to_u64()].is_removed
+        if inside is .Some(on) { is_there = is_there && at != on && chain(s, .Some(at)).contains(on) }
+        if !is_there { fail no_control(name) }
+        return at
+    }
+    let place = vba.to_long(m.heap, index)?
+    vba.charge_steps(mut m, ask, form_at(m, slot).used / 16)?
+    if place < 0 { fail vba.Fault.new(9) }
+    let list = listed(form_at(m, slot), inside)
+    if place.to_u64() >= list.len() { fail vba.Fault.new(9) }
+    list[place.to_u64()]
+}
+
+priv fn controls_get<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, inside: Option<u32>, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    match name {
+        "count" => {
+            vba.charge_steps(mut m, ask, form_at(m, slot).used / 16)?
+            vba.Value.count(listed(form_at(m, slot), inside).len())
+        }
+        "" | "item" => {
+            let index = vba.plain(mut m, ask, args.bind(["varg"])?[0])?
+            if index is .Missing { return piece(mut m, slot, CONTROLS, on_number(inside), 0)? }
+            let at = found_control(mut m, ask, slot, inside, index)?
+            control_piece(mut m, slot, at)?
+        }
+        "add" => add_control(mut m, ask, slot, inside, mut args)?
+        "remove" => {
+            let index = plain_name(mut m, ask, args.bind(["varg"])?[0])?
+            if index is .Missing { fail vba.Fault.new(51) }
+            let at = found_control(mut m, ask, slot, inside, index)?
+            if !part_at(m, slot, at).is_added { fail vba.Fault.with(444, "Only controls that a macro added can be removed.") }
+            vba.charge_steps(mut m, ask, form_at(m, slot).used / 8)?
+            take_off(mut m, slot, at)
+            .Empty
+        }
+        "clear" => {
+            for at in listed(form_at(m, slot), inside) {
+                vba.charge_steps(mut m, ask, form_at(m, slot).used / 8)?
+                let p = part_at(m, slot, at)
+                if p.is_added && !p.is_removed { take_off(mut m, slot, at) }
+            }
+            .Empty
+        }
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+priv fn take_off<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64, at: u32) {
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () =>
+        f.changes += 1
+        remove_part(mut f.slots[slot], at)
+    }
+}
+
+/// `Controls.Add`
+priv fn add_control<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, inside: Option<u32>, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    let given = args.bind(["bstrprogid", "name", "visible"])?
+    let first = vba.plain(mut m, ask, given[0])?
+    let class = vba.to_str(m.heap, first)?
+    let second = vba.plain(mut m, ask, given[1])?
+    vba.charge_steps(mut m, ask, form_at(m, slot).used / 4)?
+    let pieces = class.split(".")
+    let name = if second is .Missing { free_name(form_at(m, slot), if pieces.len() > 1 { pieces[1].clone() } else { "" }) } else { text_for(m.heap, second)? }
+    if name.is_empty() || named(form_at(m, slot), std.text.lower(name)).is_some() {
+        fail vba.Fault.with(-2_147_221_477, "The form already has a control \"$name\".")
+    }
+    let .Some(control) = new_control(class, name) else { fail vba.refuse(mut m, "add controls of the class $class") }
+    if !given[2].is_missing() { control.is_visible = vba.to_bool(m.heap, vba.plain(mut m, ask, given[2])?)? }
+    let siblings = children(form_at(m, slot), inside).len()
+    control.tab_index = std.num.min(siblings, 32_767).to_i16()
+    let has_pages = control.kind is .MultiPage(_)
+    let at = put_control(mut m, ask, slot, inside, move control)?
+    if has_pages {
+        // It comes with two pages.
+        for _i in 0..2 {
+            let page = free_name(form_at(m, slot), "Page")
+            let _page = add_page(mut m, ask, slot, at, page, .None)?
+        }
+    }
+    let made = control_piece(mut m, slot, at)?
+    // Code for the event may let go of it.
+    m.heap.hold(made)
+    let told = try form_event(mut m, ask, slot, inside, "addcontrol", mut vba.Args.new([made]))
+    m.heap.let_go(made)
+    if told is .Err(fault) { fail fault }
+    made
+}
+
+priv fn put_control<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, inside: Option<u32>, move control: vba_projects.Control
+) -> u32 fails { vba.Fault } {
+    let made = control
+    let at = edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<u32, vba.Fault> =>
+        f.changes += 1
+        let part = part_of(made.clone(), mut f.slots[slot].next_tab)
+        try add_part(mut f.slots[slot], mut h, move part, inside)
+    }?
+    find_wants(mut m, ask, slot, at)?
+    at
+}
+
+priv fn add_page<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, at: u32, name: str, caption: Option<str>
+) -> u32 fails { vba.Fault } {
+    edit_part(mut m, slot, at) { (mut p: Part, mut _h: vba.Heap) -> Result<(), vba.Fault> =>
+        if p.look.selected.is_none() { p.look.selected = .Some(0) }
+        .Ok(())
+    }?
+    let page = vba_projects.Control.new(name, .Page(vba_projects.Page {}))
+    page.caption = if caption is .Some(own) { own.clone() } else { name.clone() }
+    page.width = part_at(m, slot, at).control.width
+    page.height = part_at(m, slot, at).control.height
+    put_control(mut m, ask, slot, .Some(at), move page)?
+}
+
+/// The name of a control that is given itself, or what is given instead.
+priv fn plain_name<A: vba.Application + HasForms>(mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, value: vba.Value) -> vba.Value fails { vba.Fault } {
+    if m.heap.thing_of(value) is .Some(thing) {
+        if thing.kind == CONTROL {
+            if slot_of(HasForms.forms(m), thing.id) is .Some(slot) {
+                return read_part(mut m, slot, thing.a.to_u32()) { (p: Part, mut h: vba.Heap) -> Result<vba.Value, vba.Fault> => try new_text(mut h, p.control.name) }?
+            }
+        }
+    }
+    vba.plain(mut m, ask, value)?
+}
+
+// Pages and tabs. `kind` is PAGES or TABS, and `at` the control that has them.
+
+priv fn tab_count(s: FormState, at: u32) -> u64 {
+    let p = s.parts[at.to_u64()]
+    if p.class == .TabStrip { p.tabs.len() } else { children(s, .Some(at)).len() }
+}
+
+/// The place of a page or tab that a macro names, or gives the number of.
+priv fn tab_place(s: FormState, h: vba.Heap, at: u32, index: vba.Value) -> u64 fails { vba.Fault } {
+    let found: Option<u64> = .None
+    if index is .Text(t) {
+        let name = h.str_of(t)
+        let p = s.parts[at.to_u64()]
+        if p.class == .TabStrip {
+            found = p.tabs.find_index { tab => tab.name.eq_ignore_ascii_case(name) }
+        } else {
+            found = children(s, .Some(at)).find_index { (page: u32) -> bool => s.parts[page.to_u64()].control.name.eq_ignore_ascii_case(name) }
+        }
+    } else {
+        let n = vba.to_long(h, index)?
+        if n >= 0 { found = .Some(n.to_u64()) }
+    }
+    let .Some(place) = found else { fail vba.Fault.new(9) }
+    if place >= tab_count(s, at) { fail vba.Fault.new(9) }
+    place
+}
+
+/// The object for a page or tab by its place.
+priv fn tab_piece<A: vba.Application + HasForms>(mut m: vba.Machine<A>, slot: u64, at: u32, place: u64) -> vba.Value fails { vba.Fault } {
+    let s = form_at(m, slot)
+    if s.parts[at.to_u64()].class == .TabStrip {
+        let id = s.parts[at.to_u64()].tab_ids[place]
+        return piece(mut m, slot, TAB, at.to_u64(), id)?
+    }
+    let page = children(s, .Some(at))[place]
+    control_piece(mut m, slot, page)?
+}
+
+priv fn optional_text<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, value: vba.Value
+) -> Option<str> fails { vba.Fault } {
+    let own = vba.plain(mut m, ask, value)?
+    if own is .Missing { return .None }
+    let text = vba.to_str(m.heap, own)?
+    m.heap.check(text.len() * 3)?
+    .Some(text)
+}
+
+priv fn tabs_get<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, slot: u64, kind: u32, at: u32, name: str, mut args: vba.Args
+) -> vba.Value fails { vba.Fault } {
+    vba.charge_steps(mut m, ask, (if kind == PAGES { form_at(m, slot).used } else { part_at(m, slot, at).tabs.len() }) / 16)?
+    match name {
+        "count" => vba.Value.count(tab_count(form_at(m, slot), at))
+        "" | "item" => {
+            let index = plain_name(mut m, ask, args.bind(["varg"])?[0])?
+            let place = tab_place(form_at(m, slot), m.heap, at, index)?
+            tab_piece(mut m, slot, at, place)?
+        }
+        "add" => {
+            let given = args.bind(["bstrname", "bstrcaption", "lindex"])?
+            let own = optional_text(mut m, ask, given[0])?
+            let caption = optional_text(mut m, ask, given[1])?
+            if kind == PAGES {
+                if own is .Some(new) { if named(form_at(m, slot), std.text.lower(new)).is_some() { fail vba.Fault.new(457) } }
+                let page = add_page(mut m, ask, slot, at, own ?? free_name(form_at(m, slot), "Page"), caption)?
+                return control_piece(mut m, slot, page)?
+            }
+            let place = part_at(m, slot, at).tabs.len()
+            edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<(), vba.Fault> => try add_tab(mut f, mut h, slot, at, own, caption) }?
+            tab_piece(mut m, slot, at, place)?
+        }
+        "remove" => {
+            let index = plain_name(mut m, ask, args.bind(["varg"])?[0])?
+            let place = tab_place(form_at(m, slot), m.heap, at, index)?
+            if kind == PAGES {
+                let page = children(form_at(m, slot), .Some(at))[place]
+                take_off(mut m, slot, page)
+            }
+            edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<(), vba.Fault> => try drop_tabs(mut f, mut h, slot, at, .Some(place)) }?
+            .Empty
+        }
+        "clear" => {
+            if kind == PAGES {
+                for page in children(form_at(m, slot), .Some(at)) {
+                    vba.charge_steps(mut m, ask, form_at(m, slot).used / 8)?
+                    take_off(mut m, slot, page)
+                }
+            }
+            edit(mut m) { (mut f: Forms, mut h: vba.Heap) -> Result<(), vba.Fault> => try drop_tabs(mut f, mut h, slot, at, .None) }?
+            .Empty
+        }
+        _ => {
+            // `MultiPage1.Pages.Page2`
+            let index = m.heap.text(name.clone())
+            let place = tab_place(form_at(m, slot), m.heap, at, index) catch { vba.Fault { .. } => { fail vba.Fault.new(438) } }
+            tab_piece(mut m, slot, at, place)?
+        }
+    }
+}
+
+priv fn add_tab(mut f: Forms, mut h: vba.Heap, slot: u64, at: u32, name: Option<str>, caption: Option<str>) fails { vba.Fault } {
+    let i = at.to_u64()
+    let count = f.slots[slot].parts[i].tabs.len()
+    if count >= MAX_CONTROLS { fail vba.Fault.limit("The form has too many tabs.") }
+    let own = if name is .Some(new) { new.clone() } else { "Tab${count + 1}" }
+    let shown = if caption is .Some(new) { new.clone() } else { own.clone() }
+    f.changes += 1
+    f.slots[slot].next_tab += 1
+    f.slots[slot].parts[i].tab_ids.push(f.slots[slot].next_tab)
+    f.slots[slot].parts[i].tabs.push(vba_projects.Tab { name: own, caption: shown })
+    f.slots[slot].parts[i].is_touched = true
+    if f.slots[slot].parts[i].look.selected.is_none() { f.slots[slot].parts[i].look.selected = .Some(0) }
+    count_part(mut f.slots[slot].parts[i], mut h)?
+}
+
+/// Takes one tab away, or all of them, and keeps one that is left open. The pages of a MultiPage are gone already.
+priv fn drop_tabs(mut f: Forms, mut h: vba.Heap, slot: u64, at: u32, place: Option<u64>) fails { vba.Fault } {
+    let i = at.to_u64()
+    f.changes += 1
+    if f.slots[slot].parts[i].class == .TabStrip {
+        if place is .Some(own) {
+            let _tab = f.slots[slot].parts[i].tabs.remove(own) catch { NotFound { .. } => { return } }
+            let _id = f.slots[slot].parts[i].tab_ids.remove(own) catch { NotFound { .. } => { return } }
+        } else {
+            f.slots[slot].parts[i].tabs.clear()
+            f.slots[slot].parts[i].tab_ids.clear()
+        }
+    }
+    let count = tab_count(f.slots[slot], at)
+    if f.slots[slot].parts[i].look.selected is .Some(open) {
+        f.slots[slot].parts[i].look.selected = if count == 0 { .None } else { .Some(std.num.min(open, count - 1)) }
+    }
+    f.slots[slot].parts[i].is_touched = true
+    count_part(mut f.slots[slot].parts[i], mut h)?
+}
+
+/// `id` is the number that the tab got.
+priv fn tab_of(p: Part, id: u64) -> u64 fails { vba.Fault } {
+    if p.is_removed { fail vba.Fault.new(424) }
+    let .Some(place) = p.tab_ids.find_index { (own: u64) -> bool => own == id } else { fail vba.Fault.new(424) }
+    place
+}
+
+priv fn tab_get(p: Part, mut h: vba.Heap, id: u64, name: str) -> vba.Value fails { vba.Fault } {
+    let place = tab_of(p, id)?
+    let tab = p.tabs[place]
+    match name {
+        "" | "caption" => new_text(mut h, tab.caption)?
+        "name" => new_text(mut h, tab.name)?
+        "index" => vba.Value.count(place)
+        "tag" => new_text(mut h, tab.tag)?
+        "controltiptext" => new_text(mut h, tab.control_tip)?
+        "visible" => .Bool(tab.is_visible)
+        "enabled" => .Bool(tab.is_enabled)
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+priv fn tab_put(mut p: Part, h: vba.Heap, id: u64, name: str, v: vba.Value) fails { vba.Fault } {
+    let place = tab_of(p, id)?
+    match name {
+        "" | "caption" => { p.tabs[place].caption = tab_text(h, v)? }
+        "tag" => { p.tabs[place].tag = tab_text(h, v)? }
+        "controltiptext" => { p.tabs[place].control_tip = tab_text(h, v)? }
+        "visible" => { p.tabs[place].is_visible = vba.to_bool(h, v)? }
+        "enabled" => { p.tabs[place].is_enabled = vba.to_bool(h, v)? }
+        _ => { fail vba.Fault.new(438) }
+    }
+}
+
+/// Null is no text for a tab, other than for a control.
+priv fn tab_text(h: vba.Heap, v: vba.Value) -> str fails { vba.Fault } {
+    let text = vba.to_str(h, v)?
+    h.check(text.len() * 3)?
+    text
+}
+
+// Answers of events.
+
+/// Makes the object for an argument that code can change, and gives its slot. It has to be held until the answer is read.
+priv fn new_returned(mut f: Forms, mut h: vba.Heap, kind: u32, value: i32) -> vba.Value {
+    let own = Returned { value, is_used: true }
+    let slot = f.free_returned.pop() catch { NotFound { .. } => f.returned.len().to_u32() }
+    if slot.to_u64() == f.returned.len() { f.returned.push(own) } else { f.returned[slot.to_u64()] = own }
+    h.new_thing(vba.Thing { kind, id: slot })
+}
+
+priv fn returned_value(f: Forms, h: vba.Heap, v: vba.Value) -> i32 {
+    let .Some(thing) = h.thing_of(v) else { return 0 }
+    if thing.id.to_u64() < f.returned.len() { f.returned[thing.id.to_u64()].value } else { 0 }
+}
+
+priv fn returned_get<A: vba.Application + HasForms>(m: vba.Machine<A>, thing: vba.Thing, name: str) -> vba.Value fails { vba.Fault } {
+    let f = HasForms.forms(m)
+    if name != "" && name != "value" { fail vba.Fault.new(438) }
+    if thing.id.to_u64() >= f.returned.len() { fail vba.Fault.new(424) }
+    let value = f.returned[thing.id.to_u64()].value
+    if thing.kind == RETURN_BOOLEAN { .Bool(value != 0) } else { integer_bits((value.to_i64() & 0xffff).to_u16()) }
+}
+
+priv fn returned_put<A: vba.Application + HasForms>(
+    mut m: vba.Machine<A>, ask: vba.Request -> vba.Reply, thing: vba.Thing, name: str, value: vba.Value
+) fails { vba.Fault } {
+    if name != "" && name != "value" { fail vba.Fault.new(438) }
+    let own = vba.plain(mut m, ask, value)?
+    let new = if thing.kind == RETURN_BOOLEAN { if vba.to_bool(m.heap, own)? { 1 } else { 0 } } else { vba.to_long(m.heap, own)? }
+    change(mut m) { (mut f: Forms, mut _h: vba.Heap) -> () => { if thing.id.to_u64() < f.returned.len() { f.returned[thing.id.to_u64()].value = new } } }
+}

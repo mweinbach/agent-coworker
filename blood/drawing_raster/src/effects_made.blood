@@ -1,0 +1,226 @@
+/// Effects that make a picture of their own: noise, and light on a surface.
+namespace drawing_raster
+
+/// Noise as in the standard for SVG, which gives its program, so that all programs draw the same clouds.
+@derive(Eq, Show)
+pub struct Noise {
+    pub across: f64
+    pub down: f64
+    pub octaves: u64
+    pub seed: f64
+    /// Soft clouds instead of ripples.
+    pub is_soft: bool
+    /// Makes the noise fit to itself at the edges of this area.
+    pub fits: Option<drawing.Rect> = .None
+}
+
+const LATTICE: u64 = 256
+const NOISE_START: f64 = 4096.0
+
+struct Lattice { places: Vec<u64>, slopes: Vec<[f64; 2]> }
+
+fn next_random(seed: i64) -> i64 {
+    let next = 16807 * (seed % 127_773) - 2836 * (seed / 127_773)
+    if next <= 0 { next + 2_147_483_647 } else { next }
+}
+
+fn Lattice.new(start: f64) -> Lattice {
+    let seed = std.f64.clamp(if start < 0.0 { std.f64.ceil(start) } else { std.f64.floor(start) }, -2_147_483_646.0, 2_147_483_646.0).to_i64()
+    if seed <= 0 { seed = 0 - (seed % 2_147_483_646) + 1 }
+    if seed > 2_147_483_646 { seed = 2_147_483_646 }
+    let slopes: Vec<[f64; 2]> = Vec.with_capacity(4 * (2 * LATTICE + 2))
+    for _ in 0..4 {
+        let one: Vec<[f64; 2]> = []
+        for _ in 0..LATTICE {
+            let v: [f64; 2] = [0.0, 0.0]
+            for j in 0..2 {
+                seed = next_random(seed)
+                v[j] = ((seed % 512) - 256).to_f64() / 256.0
+            }
+            let size = std.f64.hypot(v[0], v[1])
+            one.push(if size > 0.0 { [v[0] / size, v[1] / size] } else { v })
+        }
+        for i in 0..2 * LATTICE + 2 { slopes.push(one[i % LATTICE]) }
+    }
+    let first: Vec<u64> = []
+    for i in 0..LATTICE { first.push(i) }
+    for k in 1..LATTICE {
+        let i = LATTICE - k
+        seed = next_random(seed)
+        let j = (seed % 256).to_u64()
+        let kept = first[i]
+        first[i] = first[j]
+        first[j] = kept
+    }
+    let places: Vec<u64> = []
+    for i in 0..2 * LATTICE + 2 { places.push(first[i % LATTICE]) }
+    Lattice { places, slopes }
+}
+
+/// Where noise begins again, in steps of the lattice.
+@derive(Copy)
+struct Seam { w: i64, h: i64, wrap_x: i64, wrap_y: i64 }
+
+/// The noise of one part of the color, from -1 to 1.
+fn Lattice.noise(l: Lattice, part: u64, x: f64, y: f64, seam: Option<Seam>) -> f64 {
+    let (tx, ty) = (x + NOISE_START, y + NOISE_START)
+    let (x0, y0) = (std.f64.floor(tx).to_i64(), std.f64.floor(ty).to_i64())
+    let (x1, y1) = (x0 + 1, y0 + 1)
+    let (rx, ry) = (tx - x0.to_f64(), ty - y0.to_f64())
+    if seam is .Some(s) {
+        if x0 >= s.wrap_x { x0 -= s.w }
+        if x1 >= s.wrap_x { x1 -= s.w }
+        if y0 >= s.wrap_y { y0 -= s.h }
+        if y1 >= s.wrap_y { y1 -= s.h }
+    }
+    let (bx0, bx1, by0, by1) = ((x0 & 255).to_u64(), (x1 & 255).to_u64(), (y0 & 255).to_u64(), (y1 & 255).to_u64())
+    let (i, j) = (l.places[bx0], l.places[bx1])
+    let from = part * (2 * LATTICE + 2)
+    let (sx, sy) = (rx * rx * (3.0 - 2.0 * rx), ry * ry * (3.0 - 2.0 * ry))
+    let q = l.slopes[from + l.places[i + by0]]
+    let u = rx * q[0] + ry * q[1]
+    let q = l.slopes[from + l.places[j + by0]]
+    let v = (rx - 1.0) * q[0] + ry * q[1]
+    let a = u + sx * (v - u)
+    let q = l.slopes[from + l.places[i + by1]]
+    let u = rx * q[0] + (ry - 1.0) * q[1]
+    let q = l.slopes[from + l.places[j + by1]]
+    let v = (rx - 1.0) * q[0] + (ry - 1.0) * q[1]
+    let b = u + sx * (v - u)
+    a + sy * (b - a)
+}
+
+/// The frequency next to `f` with which a whole number of steps fits.
+fn fitting(f: f64, size: f64) -> f64 {
+    if !(f > 0.0) || !(size > 0.0) { return f }
+    let (low, high) = (std.f64.floor(size * f) / size, std.f64.ceil(size * f) / size)
+    if low > 0.0 && f / low < high / f { low } else { high }
+}
+
+/// Fills `area` with noise. `to_noise` gives the place in the units of the noise for a pixel.
+pub fn Layer.add_noise(mut l: Layer, given: Noise, to_noise: drawing.Transform, area: Region) {
+    let r = area.within(l.whole())
+    if r.is_empty() { return }
+    let n = given
+    let first: Option<Seam> = .None
+    if given.fits is .Some(b) {
+        n = Noise { across: fitting(given.across, b.w), down: fitting(given.down, b.h), ..given }
+        let (w, h) = (std.f64.clamp(std.f64.round(b.w * n.across), 0.0, 1.0e9).to_i64(), std.f64.clamp(std.f64.round(b.h * n.down), 0.0, 1.0e9).to_i64())
+        let (x, y) = (std.f64.clamp(b.x * n.across, -1.0e9, 1.0e9), std.f64.clamp(b.y * n.down, -1.0e9, 1.0e9))
+        first = .Some(Seam { w, h, wrap_x: std.f64.floor(x + NOISE_START).to_i64() + w, wrap_y: std.f64.floor(y + NOISE_START).to_i64() + h })
+    }
+    let lattice = Lattice.new(n.seed)
+    for y in r.top.to_u64()..r.bottom.to_u64() {
+        for x in r.left.to_u64()..r.right.to_u64() {
+            let p = to_noise.apply(drawing.Point.at(x.to_f64() + 0.5, y.to_f64() + 0.5))
+            let parts: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let (fx, fy) = (p.x * n.across, p.y * n.down)
+            if !(std.f64.abs(fx) < 1.0e9 && std.f64.abs(fy) < 1.0e9) { continue }
+            for c in 0..4 {
+                let (vx, vy, share, seam) = (fx, fy, 1.0f64, first)
+                let sum: f64 = 0.0
+                for _ in 0..n.octaves {
+                    let v = lattice.noise(c, vx, vy, seam)
+                    sum += (if n.is_soft { v } else { std.f64.abs(v) }) * share
+                    vx *= 2.0
+                    vy *= 2.0
+                    share /= 2.0
+                    if seam is .Some(s) {
+                        let start = NOISE_START.to_i64()
+                        seam = .Some(Seam { w: s.w * 2, h: s.h * 2, wrap_x: 2 * s.wrap_x - start, wrap_y: 2 * s.wrap_y - start })
+                    }
+                }
+                parts[c] = std.f64.clamp(if n.is_soft { (sum + 1.0) / 2.0 } else { sum }, 0.0, 1.0)
+            }
+            let a = parts[3]
+            l.put(l.place(x, y), Rgba { r: parts[0] * a, g: parts[1] * a, b: parts[2] * a, a })
+        }
+    }
+}
+
+/// Where light comes from, in pixels.
+@derive(Copy, Eq, Show)
+pub enum Light {
+    /// From far away, in the direction of these three numbers.
+    Far([f64; 3])
+    Point([f64; 3])
+    /// From a point to another one. `cone` is the cosine of the angle from the middle to the edge.
+    Spot { from: [f64; 3], to: [f64; 3], focus: f64, cone: f64 }
+}
+
+/// How a surface looks in the light.
+@derive(Eq, Show)
+pub struct Surface {
+    pub light: Light
+    pub color: drawing.Color
+    /// How high the surface is where a picture is opaque, in pixels.
+    pub height: f64
+    /// How much light it gives back.
+    pub strength: f64
+    /// For the shine of the surface. Without it, the surface is dull.
+    pub shine: Option<f64> = .None
+}
+
+fn unit3(v: [f64; 3]) -> [f64; 3] {
+    let size = std.f64.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if size > 0.0 { [v[0] / size, v[1] / size, v[2] / size] } else { [0.0, 0.0, 0.0] }
+}
+
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+
+/// The direction that is upright on the surface at a pixel. The opacity of the layer is its height.
+fn Layer.upright_on(l: Layer, x: i64, y: i64, r: Region, height: f64) -> [f64; 3] {
+    let (left, right) = (std.num.max(x - 1, r.left), std.num.min(x + 1, r.right - 1))
+    let (top, bottom) = (std.num.max(y - 1, r.top), std.num.min(y + 1, r.bottom - 1))
+    let (nx, ny, rows, columns): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for v in top..bottom + 1 {
+        let w = if v == y { 2.0 } else { 1.0 }
+        rows += w
+        nx += w * (l.alpha(right, v) - l.alpha(left, v))
+    }
+    for u in left..right + 1 {
+        let w = if u == x { 2.0 } else { 1.0 }
+        columns += w
+        ny += w * (l.alpha(u, bottom) - l.alpha(u, top))
+    }
+    let (wide, high) = ((right - left).to_f64(), (bottom - top).to_f64())
+    unit3([
+        if wide > 0.0 { 0.0 - height * 2.0 * nx / (rows * wide) } else { 0.0 }, if high > 0.0 { 0.0 - height * 2.0 * ny / (columns * high) } else { 0.0 }, 1.0,
+    ])
+}
+
+fn Layer.alpha(l: Layer, x: i64, y: i64) -> f64 { l.data[l.place(x.to_u64(), y.to_u64()) + 3].to_f64() / FULL_16 }
+
+/// The light on a surface that is as high as this layer is opaque.
+pub fn Layer.lit(l: Layer, s: Surface, area: Region, linear: bool) -> Layer {
+    let out = Layer.new(l.w, l.h, linear)
+    let r = area.within(l.whole())
+    if r.is_empty() { return out }
+    let tint: [f64; 3] = [color_part(s.color.r, linear), color_part(s.color.g, linear), color_part(s.color.b, linear)]
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            let at = l.place(x.to_u64(), y.to_u64())
+            let here: [f64; 3] = [x.to_f64() + 0.5, y.to_f64() + 0.5, s.height * l.alpha(x, y)]
+            let (toward, amount): ([f64; 3], f64) = match s.light {
+                .Far(d) => (d, 1.0)
+                .Point(p) => (unit3([p[0] - here[0], p[1] - here[1], p[2] - here[2]]), 1.0)
+                .Spot { from, to, focus, cone } => {
+                    let d = unit3([from[0] - here[0], from[1] - here[1], from[2] - here[2]])
+                    let middle = unit3([to[0] - from[0], to[1] - from[1], to[2] - from[2]])
+                    let near = 0.0 - dot3(d, middle)
+                    (d, if near <= 0.0 || near < cone { 0.0 } else { std.f64.pow(near, focus) })
+                }
+            }
+            let up = l.upright_on(x, y, r, s.height)
+            let share = if s.shine is .Some(shine) {
+                let half = unit3([toward[0], toward[1], toward[2] + 1.0])
+                std.f64.pow(std.f64.max(dot3(up, half), 0.0), shine)
+            } else { std.f64.max(dot3(up, toward), 0.0) }
+            let by = s.strength * share * amount
+            let c: [f64; 3] = [std.f64.clamp(tint[0] * by, 0.0, 1.0), std.f64.clamp(tint[1] * by, 0.0, 1.0), std.f64.clamp(tint[2] * by, 0.0, 1.0)]
+            let a = if s.shine.is_some() { std.f64.max(c[0], std.f64.max(c[1], c[2])) } else { 1.0 }
+            out.put(at, Rgba { r: c[0], g: c[1], b: c[2], a })
+        }
+    }
+    out
+}

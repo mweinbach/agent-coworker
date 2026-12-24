@@ -1,0 +1,33 @@
+namespace sheet_drawings
+
+/// A photo of 80 by 40 pixels with a color in each quarter, whose camera says with this number how to turn it.
+fn camera_photo(number: u8) -> Vec<u8> fails { drawing_raster.Error } {
+    let rgba: Vec<u8> = []
+    for y in 0u64..40 { for x in 0u64..80 { for b in if y < 20 { if x < 40 { [250u8, 0, 0, 255] } else { [0u8, 250, 0, 255] } } else if x < 40 { [0u8, 0, 250, 255] } else { [250u8, 250, 0, 255] } { rgba.push(b) } } }
+    let file = drawing_raster.encode_png(drawing.Picture { width: 80, height: 40, rgba })?
+    let notes: Vec<u8> = ['e', 'X', 'I', 'f', 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, number, 0, 0, 0, 0, 0, 0]
+    // After the head of the file, which has 33 bytes.
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file[0..33])
+    out.push_u32_be((notes.len() - 4).to_u32())
+    out.push_bytes(notes)
+    out.push_u32_be(std.hash.crc32(notes))
+    out.push_bytes(file[33..file.len()])
+    out.into_vec()
+}
+
+test "photos stand upright on sheets, whatever side of the camera was up" {
+    let cases: Vec<(u8, str, u64, u64)> = [
+        (1u8, "<a:xfrm>", 60, 30), (3, "<a:xfrm rot=\"10800000\">", 60, 30), (6, "<a:xfrm rot=\"5400000\">", 30, 60), (7, "<a:xfrm rot=\"5400000\" flipH=\"1\">", 30, 60)
+    ]
+    for (number, turn, across, down) in cases {
+        let picture = read_pixels(camera_photo(number)?)?
+        assert picture.width * 3 / 4 == across && picture.height * 3 / 4 == down
+        let b = budget()?
+        let _ = apply(mut b.file, b.book, b.places, .AddPicture(AddPicture { sheet: .Some("Budget"), at: "F2", picture: .Some(picture) }))?
+        // The room that it takes on the sheet, and its sides before it's turned.
+        let xml = b.text(DRAWING)?
+        assert xml.contains("<xdr:ext cx=\"${across * 12700}\" cy=\"${down * 12700}\"/>")
+        assert xml.contains(turn) && xml.contains("<a:ext cx=\"762000\" cy=\"381000\"/>")
+    }
+}

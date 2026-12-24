@@ -20,6 +20,8 @@ pub struct Drawer {
     pub pictures: drawing.Pictures
     /// Goes up when the pictures are forgotten.
     pub age: u64 = 0
+    /// Charts to draw instead of what is in their parts, by the names of those, for a caller that knows newer values.
+    pub charts: std.BTreeMap<str, drawing_charts.Chart>
     /// Remarks of the drawing in hand.
     priv notes: slide_files.Remarks
     priv sources: std.BTreeMap<str, PicturePart>
@@ -31,12 +33,20 @@ pub struct Drawer {
     priv turn: u64 = 0
     priv texts: drawing_charts.TextMemory
     /// The equations of the paragraphs in `texts` that have any.
-    priv boxes: std.BTreeMap<drawing_charts.TextKey, Vec<drawing_math.MathBox>>
+    priv boxes: std.BTreeMap<drawing_charts.TextKey, Vec<EquationBox>>
     /// Draws charts, with the fonts and pictures above.
     priv pen: drawing_charts.Pen
     /// How many more steps the drawing in hand may copy for effects and tiles.
     priv spare: u64 = 0
+    /// Of the slide in hand.
+    priv tags: SlideTags = SlideTags {}
+    /// The fonts of the deck that are in `fonts`.
+    priv deck_fonts: Vec<KnownFont> = []
 }
+
+/// A font of a deck, with the size and the checksum of its part.
+@derive(Eq)
+struct KnownFont { font: slide_files.DeckFont, mark: Option<(u64, u32)>, is_bad: bool = false }
 
 /// What is known of the picture in a part.
 struct PicturePart {
@@ -55,7 +65,7 @@ struct PlainPicture { part: str, stamp: [u8; 32], picture: drawing.Picture }
 
 pub fn Drawer.new(move fonts: drawing_text.TextFonts) -> Drawer {
     Drawer {
-        fonts, pictures: drawing.Pictures.new(), notes: slide_files.Remarks.new(), sources: std.BTreeMap.new<str, PicturePart>(), texts: drawing_charts.TextMemory.new(), boxes: std.BTreeMap.new<drawing_charts.TextKey, Vec<drawing_math.MathBox>>(),
+        fonts, pictures: drawing.Pictures.new(), charts: std.BTreeMap.new<str, drawing_charts.Chart>(), notes: slide_files.Remarks.new(), sources: std.BTreeMap.new<str, PicturePart>(), texts: drawing_charts.TextMemory.new(), boxes: std.BTreeMap.new<drawing_charts.TextKey, Vec<EquationBox>>(),
         pen: drawing_charts.Pen.empty(),
     }
 }
@@ -87,6 +97,37 @@ fn Drawer.begin(mut d: Drawer) {
     d.notes = slide_files.Remarks.new()
     d.begin_texts()
     d.pen.begin(0)
+}
+
+/// Takes the fonts that the deck brings along. When they are others than those of the last drawing, all that was laid out with
+/// those is forgotten, and pages from before need to be drawn again to be shown.
+fn Drawer.take_fonts(mut d: Drawer, deck: slide_files.Deck) {
+    let own: Vec<KnownFont> = []
+    for font in deck.fonts() { own.push(KnownFont { mark: deck.package.mark_of(font.part), font: font.clone() }) }
+    let is_same = own.len() == d.deck_fonts.len()
+    if is_same { for i in 0..own.len() { if own[i].font != d.deck_fonts[i].font || own[i].mark != d.deck_fonts[i].mark { is_same = false } } }
+    if !is_same {
+        d.forget_deck_fonts()
+        for one in mut own {
+            let bytes = deck.package.read(one.font.part) catch { office_files.Error { .. } => [] }
+            let emphasis = drawing_fonts.Emphasis { bold: one.font.bold, italic: one.font.italic }
+            d.fonts.embed(one.font.family, emphasis, bytes, "") catch { drawing_fonts.Error { .. } => one.is_bad = true }
+        }
+        d.deck_fonts = own
+    }
+    for one in d.deck_fonts { if one.is_bad { d.notes.add("The font ${one.font.family} in the file can't be read, so text may look different.") } }
+}
+
+/// Forgets the fonts of the last deck, with everything that was laid out with them. Do this before you take `fonts` for
+/// something else.
+pub fn Drawer.forget_deck_fonts(mut d: Drawer) {
+    if d.deck_fonts.is_empty() { return }
+    d.deck_fonts = []
+    d.fonts.drop_embedded()
+    d.texts = drawing_charts.TextMemory.new()
+    d.boxes.clear()
+    d.pen = drawing_charts.Pen.empty()
+    d.forget_pictures()
 }
 
 /// Takes from what the drawing may still copy, if there is enough.

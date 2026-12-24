@@ -32,6 +32,8 @@ struct Tiff {
     counts: Vec<u64>
     colors: Vec<u64>
     jpeg_tables: (u64, u64)
+    /// Where the color profile is.
+    profile: (u64, u64)
     /// A whole JPEG, as old files have it.
     old_jpeg: (u64, u64)
     /// How many pixels share one pair of colors, for luma and chroma.
@@ -45,50 +47,76 @@ fn unsupported(what: str) -> Error { Error { message: "TIFF pictures with $what 
 
 fn number(data: [u8], at: u64, size: u64, big: bool) -> u64 {
     let value: u64 = 0
-    if at + size > data.len { return 0 }
+    if size > data.len || at > data.len - size { return 0 }
     for i in 0..size { value = (value << 8) | data[at + (if big { i } else { size - 1 - i })].to_u64() }
     value
 }
 
+/// How the directory of a file is written: which end of a number comes first, and whether places in the file have 64 bits,
+/// as in BigTIFF, which is for more than 4 GB.
+@derive(Copy)
+struct TiffWay { data: [u8], big: bool, wide: bool }
+
+/// Places after this aren't in any file. It keeps sums of them small.
+const FAR_PLACE: u64 = 1 << 40
+
+/// Whether this is a TIFF with places of 64 bits. Office doesn't know them.
+fn is_big_tiff(bytes: [u8]) -> bool { starts_with(bytes, b"II+\x00\x08\x00\x00\x00") || starts_with(bytes, b"MM\x00+\x00\x08\x00\x00") }
+
+fn TiffWay.place(w: TiffWay, at: u64) -> u64 { std.num.min(number(w.data, at, if w.wide { 8 } else { 4 }, w.big), FAR_PLACE) }
+
+/// How many numbers a tag has, and where they are.
+fn TiffWay.span(w: TiffWay, entry: u64, size: u64) -> Option<(u64, u64)> {
+    let count = w.place(entry + 4)
+    let (value, room): (u64, u64) = if w.wide { (entry + 12, 8) } else { (entry + 8, 4) }
+    let at = if count * size <= room { value } else { w.place(value) }
+    if at + count * size > w.data.len { .None } else { .Some((at, count)) }
+}
+
 /// The numbers of a tag. Nothing when they aren't whole numbers or not in the file.
-fn tag_numbers(data: [u8], entry: u64, big: bool) -> Vec<u64> {
-    let (kind, count) = (number(data, entry + 2, 2, big), number(data, entry + 4, 4, big))
-    let size: u64 = match kind { 1 | 7 => 1, 3 => 2, 4 => 4, _ => { return [] } }
-    let at = if count * size <= 4 { entry + 8 } else { number(data, entry + 8, 4, big) }
-    if at + count * size > data.len { return [] }
+fn TiffWay.numbers(w: TiffWay, entry: u64) -> Vec<u64> {
+    let size: u64 = match number(w.data, entry + 2, 2, w.big) { 1 | 7 => 1, 3 => 2, 4 => 4, 16 => 8, _ => { return [] } }
+    let .Some((at, count)) = w.span(entry, size) else { return [] }
     let out: Vec<u64> = Vec.with_capacity(count)
-    for i in 0..count { out.push(number(data, at + i * size, size, big)) }
+    for i in 0..count { out.push(std.num.min(number(w.data, at + i * size, size, w.big), FAR_PLACE)) }
     out
 }
 
 /// Where the bytes of a tag are, for a tag that isn't numbers.
-fn tag_place(data: [u8], entry: u64, big: bool) -> (u64, u64) {
-    let (count, at) = (number(data, entry + 4, 4, big), number(data, entry + 8, 4, big))
-    if count > 4 && at + count <= data.len { (at, at + count) } else { (0, 0) }
+fn TiffWay.bytes(w: TiffWay, entry: u64) -> (u64, u64) {
+    let .Some((at, count)) = w.span(entry, 1) else { return (0, 0) }
+    if count > 8 { (at, at + count) } else { (0, 0) }
 }
 
 fn read_tiff(data: [u8]) -> Tiff fails { Error } {
     let big = data.len > 0 && data[0] == 'M'
-    let start = number(data, 4, 4, big)
-    if data.len < 14 || start < 8 || start + 2 > data.len { fail damaged() }
+    let way = TiffWay { data, big, wide: is_big_tiff(data) }
+    let start = way.place(if way.wide { 8 } else { 4 })
+    if data.len < 14 || start < 8 || start + 8 > data.len { fail damaged() }
+    // The count of the tags, and what one of them takes.
+    let (head, step): (u64, u64) = if way.wide { (8, 20) } else { (2, 12) }
     let t = Tiff {
         big_endian: big, w: 0, h: 0, bits: 1, samples: 1, compression: 1, photometric: 99, extra: 0, has_extra: false, format: 1, predictor: 1,
-        planar: false, reversed: false, fax_options: 0, chunk_w: 0, chunk_h: 0, offsets: [], counts: [], colors: [], jpeg_tables: (0, 0), old_jpeg: (0, 0), share_x: 2, share_y: 2,
+        planar: false, reversed: false, fax_options: 0, chunk_w: 0, chunk_h: 0, offsets: [], counts: [], colors: [], jpeg_tables: (0, 0), profile: (0, 0), old_jpeg: (0, 0), share_x: 2, share_y: 2,
     }
     let (rows, tile_w, tile_h): (u64, u64, u64) = (0, 0, 0)
     let tiled = false
     // Each tag counts once. Otherwise a small file could name the same long list thousands of times.
     let seen: [bool; 84] = [false; 84]
-    for i in 0..number(data, start, 2, big) {
-        let entry = start + 2 + i * 12
-        if entry + 12 > data.len { break }
+    for i in 0..number(data, start, head, big) {
+        if start + head + (i + 1) * step > data.len { break }
+        let entry = start + head + i * step
         let tag = number(data, entry, 2, big)
         if tag == 347 {
-            t.jpeg_tables = tag_place(data, entry, big)
+            t.jpeg_tables = way.bytes(entry)
+            continue
+        }
+        if tag == 34675 {
+            t.profile = way.bytes(entry)
             continue
         }
         if tag == 513 || tag == 514 || tag == 530 {
-            let all = tag_numbers(data, entry, big)
+            let all = way.numbers(entry)
             if all.is_empty() { continue }
             if tag == 513 { t.old_jpeg.0 = all[0] } else if tag == 514 { t.old_jpeg.1 = all[0] } else if all.len() == 2 {
                 t.share_x = all[0]
@@ -98,7 +126,7 @@ fn read_tiff(data: [u8]) -> Tiff fails { Error } {
         }
         if tag < 256 || tag > 339 || seen[tag - 256] { continue }
         seen[tag - 256] = true
-        let all = tag_numbers(data, entry, big)
+        let all = way.numbers(entry)
         if all.is_empty() { continue }
         let first = all[0]
         match tag {
@@ -181,6 +209,10 @@ fn decode_tiff(data: [u8]) -> drawing.Picture fails { Error } {
     for i in 0..across * down * planes { total += t.counts[i] + t.jpeg_tables.1 - t.jpeg_tables.0 }
     if total > data.len * 8 + 1024 * 1024 { fail damaged() }
     let alpha: u64 = if t.samples <= needed { 0 } else if t.has_extra { t.extra } else if t.photometric == 2 && t.samples == 4 { 2 } else { 0 }
+    // Inks are turned into colors one by one, and all else at the end.
+    let inks: Vec<ColorMap> = []
+    let profile = data[t.profile.0..t.profile.1]
+    if t.photometric == 5 { if color_map(profile, 4) is .Some(map) { inks.push(map) } }
     let out = Vec.zeroed_u8(t.w * t.h * 4)
     for i in 0..t.w * t.h { out[i * 4 + 3] = 255 }
     let in_chunk = if planes > 1 { 1 } else { t.samples }
@@ -196,7 +228,7 @@ fn decode_tiff(data: [u8]) -> drawing.Picture fails { Error } {
             let rows = std.num.min(t.h - top, t.chunk_h)
             if is_jpeg {
                 let at = y * across + x
-                if put_jpeg(data, t, chunk_of(data, t, at), left, top, mut out) { shown = true }
+                if put_jpeg(data, t, chunk_of(data, t, at), left, top, inks, mut out) { shown = true }
                 continue
             }
             let lines = if shares { (rows + t.share_y - 1) / t.share_y } else { rows }
@@ -218,21 +250,24 @@ fn decode_tiff(data: [u8]) -> drawing.Picture fails { Error } {
                     put_shared(t, raw[row / t.share_y * stride..], row % t.share_y, mut out.slice_mut(to, to + n * 4))
                 } else {
                     let line = raw.len() / rows
-                    put_samples(t, raw[row * line..(row + 1) * line], alpha, mut out.slice_mut(to, to + n * 4))
+                    put_samples(t, raw[row * line..(row + 1) * line], alpha, mut inks, mut out.slice_mut(to, to + n * 4))
                 }
             }
         }
     }
     if !shown { fail damaged() }
     if alpha == 1 { make_straight(mut out) }
-    drawing.Picture { width: t.w, height: t.h, rgba: out }
+    let made = drawing.Picture { width: t.w, height: t.h, rgba: out }
+    let channels: u64 = match t.photometric { 0 | 1 => 1, 2 | 3 | 6 => 3, _ => 0 }
+    if channels > 0 { if color_map(profile, channels) is .Some(map) { map.apply(mut made) } }
+    made
 }
 
 /// The packed bytes of a strip or tile. Empty when they aren't in the file.
 fn chunk_of(data: [u8], t: Tiff, at: u64) -> [u8] {
     let (from, count) = (t.offsets[at], t.counts[at])
     if from >= data.len { return data[0..0] }
-    data[from..std.num.min(from + count, data.len)]
+    data[from..from + std.num.min(count, data.len - from)]
 }
 
 /// A strip or tile of a file that stores each sample on its own, with the samples of a pixel next to each other. Those that
@@ -470,7 +505,7 @@ fn put_lab_sample(t: Tiff, row: [u8], at: u64, middle: bool, mut out: [u8], i: u
 }
 
 /// Writes one row of a strip or tile.
-fn put_samples(t: Tiff, row: [u8], alpha: u64, mut out: [u8]) {
+fn put_samples(t: Tiff, row: [u8], alpha: u64, mut inks: Vec<ColorMap>, mut out: [u8]) {
     let count = out.len / 4
     for i in 0..count {
         let at = i * t.samples
@@ -478,6 +513,13 @@ fn put_samples(t: Tiff, row: [u8], alpha: u64, mut out: [u8]) {
             2 => {
                 for c in 0..3 { out[i * 4 + c] = sample_of(t, row, at + c).to_u8() }
                 at + 3
+            }
+            5 if !inks.is_empty() => {
+                let own: [u8; 4] = [0; 4]
+                for c in 0..4 { own[c] = sample_of(t, row, at + c).to_u8() }
+                let made = inks[0].rgb(own)
+                for c in 0..3 { out[i * 4 + c] = made[c] }
+                at + 4
             }
             5 => {
                 let light = 255 - sample_of(t, row, at + 3)
@@ -510,7 +552,7 @@ fn put_one(t: Tiff, value: u32, mut out: [u8], i: u64) {
 }
 
 /// Decodes a strip or tile that is a JPEG, and puts it at `left`, `top`. False when it can't be read.
-fn put_jpeg(data: [u8], t: Tiff, part: [u8], left: u64, top: u64, mut out: Vec<u8>) -> bool {
+fn put_jpeg(data: [u8], t: Tiff, part: [u8], left: u64, top: u64, inks: [ColorMap], mut out: Vec<u8>) -> bool {
     if part.len < 4 || part[0] != 0xff || part[1] != 0xd8 { return false }
     let file = std.bytes.Bytes.with_capacity(part.len + 1024)
     file.push_byte(0xff)
@@ -522,20 +564,31 @@ fn put_jpeg(data: [u8], t: Tiff, part: [u8], left: u64, top: u64, mut out: Vec<u
     let (from, to) = t.jpeg_tables
     if to > from + 4 && data[from] == 0xff && data[from + 1] == 0xd8 { file.push_bytes(data[from + 2..to - 2]) }
     file.push_bytes(part[2..part.len])
-    let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: MAX_CHUNKS }
-    let made = try {
-        let header = image.inspect(file, caps)?
-        // A small file may say that it's huge.
-        if header.w.to_u64() > t.chunk_w + 64 || header.h.to_u64() > t.chunk_h + 64 { return false }
-        image.decode(file, caps)?
-    } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { return false } }
-    let (w, h) = (made.w.to_u64(), made.h.to_u64())
-    let n = std.num.min(std.num.min(w, t.chunk_w), t.w - left)
-    for y in 0..std.num.min(std.num.min(h, t.chunk_h), t.h - top) {
+    let .Some(made) = jpeg_in_tiff(file, t, inks) else { return false }
+    let n = std.num.min(std.num.min(made.width, t.chunk_w), t.w - left)
+    for y in 0..std.num.min(std.num.min(made.height, t.chunk_h), t.h - top) {
         let to = ((top + y) * t.w + left) * 4
-        copy_bytes(mut out.slice_mut(to, to + n * 4), made.pixels[y * w * 4..(y * w + n) * 4])
+        copy_bytes(mut out.slice_mut(to, to + n * 4), made.rgba[y * made.width * 4..(y * made.width + n) * 4])
     }
     true
+}
+
+fn jpeg_in_tiff(file: [u8], t: Tiff, inks: [ColorMap]) -> Option<drawing.Picture> {
+    let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: MAX_CHUNKS }
+    let head: Option<image.Header> = try { .Some(image.inspect(file, caps)?) } catch {
+        image.Error.Malformed | image.Error.PixelLimit { .. } => return .None
+        image.Error.Unsupported => .None
+    }
+    // A small file may say that it's huge.
+    if head is .Some(h) && (h.w.to_u64() > t.chunk_w + 64 || h.h.to_u64() > t.chunk_h + 64) { return .None }
+    if head is .Some(h) && h.channels != 4 {
+        let made = image.decode(file, caps) catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None }
+        return .Some(drawing.Picture { width: made.w.to_u64(), height: made.h.to_u64(), rgba: std.mem.take(mut made.pixels) })
+    }
+    // Those with inks, whose numbers mean what the TIFF says, and those with 12 bits.
+    let raw = read_jpeg(file) catch { Error { .. } => return .None }
+    if raw.width > t.chunk_w + 64 || raw.height > t.chunk_h + 64 { return .None }
+    .Some(raw.picture(if inks.is_empty() { .None } else { .Some(inks[0].clone()) }))
 }
 
 /// Older programs put a whole JPEG into the file, or its head there and the rest into the strips.

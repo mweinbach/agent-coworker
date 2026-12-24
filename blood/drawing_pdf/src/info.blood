@@ -6,7 +6,8 @@ fn close_file(move w: Writer, tree: u64, info: Info, pages: u64) -> Vec<u8> {
     // Both come from what's in the file, as the same pages have to give the same bytes.
     let instance = short_hash(f.out, f.small)
     let document = if info.title is .Some(title) && info.author is .Some(author) { short_hash(title, author) } else { instance.clone() }
-    let is_for_all = structure.is_complete() && !(info.title ?? "").trim_view().is_empty() && !info.language.is_empty()
+    let is_for_all = structure.is_for_all(info, outline)
+    let language = drawing.language_tag(info.language)
     let meta = f.new_id()
     f.stored_stream(meta, "/Type/Metadata/Subtype/XML", "", xmp(info, pages, document, instance, is_for_all))
     let parts: Option<u64> = if structure.is_on { .Some(write_structure(mut f, structure, page_ids)) } else { .None }
@@ -17,7 +18,7 @@ fn close_file(move w: Writer, tree: u64, info: Info, pages: u64) -> Vec<u8> {
     push_ref(mut body, tree)
     body.push_str("/Metadata ")
     push_ref(mut body, meta)
-    if !info.language.is_empty() { body.push_str("/Lang"); push_text(mut body, info.language) }
+    if !language.is_empty() { body.push_str("/Lang"); push_text(mut body, language) }
     if parts is .Some(id) {
         body.push_str("/MarkInfo<</Marked true>>/StructTreeRoot ")
         push_ref(mut body, id)

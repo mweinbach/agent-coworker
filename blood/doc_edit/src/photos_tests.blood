@@ -1,0 +1,57 @@
+namespace doc_edit
+
+/// A photo of 80 by 40 pixels with a color in each quarter, whose camera says with this number how to turn it.
+fn camera_photo(number: u8) -> Vec<u8> fails { drawing_raster.Error } {
+    let rgba: Vec<u8> = []
+    for y in 0u64..40 { for x in 0u64..80 { for b in if y < 20 { if x < 40 { [250u8, 0, 0, 255] } else { [0u8, 250, 0, 255] } } else if x < 40 { [0u8, 0, 250, 255] } else { [250u8, 250, 0, 255] } { rgba.push(b) } } }
+    let file = drawing_raster.encode_png(drawing.Picture { width: 80, height: 40, rgba })?
+    let notes: Vec<u8> = ['e', 'X', 'I', 'f', 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, number, 0, 0, 0, 0, 0, 0]
+    // After the head of the file, which has 33 bytes.
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file[0..33])
+    out.push_u32_be((notes.len() - 4).to_u32())
+    out.push_bytes(notes)
+    out.push_u32_be(std.hash.crc32(notes))
+    out.push_bytes(file[33..file.len()])
+    out.into_vec()
+}
+
+test "photos stand upright in documents, whatever side of the camera was up" {
+    let options = sample_options(false)
+    options.pictures.insert("camera.png", camera_photo(6)?)
+    options.pictures.insert("mirrored.png", camera_photo(2)?)
+    let bytes = sample("Look")?
+    let id = ids_of(bytes)?[0].clone()
+    let made = apply(bytes, sample_ops("[{'op': 'insert', 'after': '$id', 'blocks': [{'type': 'image', 'path': 'camera.png'}]}]")?, options.clone())?
+    // The room in the text, and the sides of the picture before it's turned.
+    assert body_xml(made.docx).contains("<wp:extent cx=\"381000\" cy=\"762000\"/>")
+    assert body_xml(made.docx).contains("<a:xfrm rot=\"5400000\"><a:off x=\"0\" y=\"0\"/><a:ext cx=\"762000\" cy=\"381000\"/></a:xfrm>")
+    let own = "${made.outcomes[0].blocks[0]}#1"
+    let object = made.docx.body_blocks()
+    let .Some(p) = object[1].para() else { assert false; return }
+    assert p.objects[0].width == 30.0 && p.objects[0].shapes[0].area == drawing.Rect.new(-15.0, 15.0, 60.0, 30.0)
+    let wide = apply(made.bytes, sample_ops("[{'op': 'format_image', 'image': '$own', 'width': 60}]")?, options.clone())?
+    assert body_xml(wide.docx).contains("<wp:extent cx=\"762000\" cy=\"1524000\"/>") && body_xml(wide.docx).contains("<a:ext cx=\"1524000\" cy=\"762000\"/>")
+    // Another picture doesn't keep the turn of the photo.
+    let plain = apply(made.bytes, sample_ops("[{'op': 'format_image', 'image': '$own', 'path': 'mirrored.png', 'width': 60}]")?, options.clone())?
+    assert body_xml(plain.docx).contains("<wp:extent cx=\"762000\" cy=\"381000\"/>")
+    assert body_xml(plain.docx).contains("<a:xfrm flipH=\"1\"><a:off x=\"0\" y=\"0\"/><a:ext cx=\"762000\" cy=\"381000\"/></a:xfrm>")
+}
+
+test "photos on the clipboard show as the document has them" {
+    let photo = camera_photo(6)?
+    // A browser turns a photo by itself, and a document that doesn't turn it says so on the web page.
+    for (style, frame, extent) in [
+        ("", "<a:xfrm rot=\"5400000\">", "<wp:extent cx=\"381000\" cy=\"762000\"/>")
+        (" style=\"image-orientation:none\"", "<a:xfrm>", "<wp:extent cx=\"762000\" cy=\"381000\"/>")
+    ] {
+        let e = editor_of(sample("Top")?)?
+        let end = end_of(e)?
+        let page = "<p><img src=\"data:image/png;base64,${std.enc.base64_str(photo, .Standard)}\"$style></p>"
+        let _ = e.paste_rich(end.at, end.offset, office_html.read(page))?
+        let xml = body_xml(saved(mut e)?)
+        assert xml.contains(frame) && xml.contains(extent)
+        let copy = office_html.write(copy_all(e)?.rich())
+        assert copy.contains("image-orientation:none") == !style.is_empty()
+    }
+}

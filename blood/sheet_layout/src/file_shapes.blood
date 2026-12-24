@@ -194,6 +194,26 @@ fn OpenDrawing.slide_of<S: PictureFiles>(
     part
 }
 
+/// A chart by itself or in a group, with its part.
+@derive(Eq)
+struct GroupedChart { part: str, chart: drawing_charts.Chart }
+
+/// The parts of charts in a drawing, each one once.
+fn OpenDrawing.charts_in(o: OpenDrawing, content: office_files.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let x: view office_files.Xml = o.deck.package.trees[o.tree]
+    let at: Option<office_files.NodeId> = .Some(content)
+    while at is .Some(e) {
+        at = x.next_inside(content, e)
+        if !x.is_element(e) || !x.is(e, "chart") { continue }
+        let .Some(id) = x.rel_id(e, "id") else { continue }
+        let found = o.deck.package.relation(o.part, id) catch { office_files.Error { .. } => .None }
+        let .Some(link) = found else { continue }
+        if !link.is_external && link.path != "" && !out.contains(link.path) { out.push(link.path) }
+    }
+    out
+}
+
 /// Something that was drawn, with its corner at the origin.
 struct KeptDrawing {
     /// The parts that it was drawn from, besides those of the open drawing.
@@ -201,8 +221,8 @@ struct KeptDrawing {
     /// The number of the open drawing, or 0 for a chart.
     source: u64 = 0
     size: sheet_model.Size
-    /// The chart with the values that it was drawn with.
-    chart: Option<drawing_charts.Chart> = .None
+    /// The charts with the values that they were drawn with.
+    charts: Vec<GroupedChart> = []
     /// The cells that shapes show, and their texts.
     links: Vec<str> = []
     texts: Vec<Option<str>> = []
@@ -221,7 +241,7 @@ fn with_pictures(move ops: Vec<drawing.Op>, new: std.BTreeMap<u64, drawing.Pictu
             .Path(own) => if own.fill is .Some(.Tile { picture, tile, smooth }) {
                 .Path(drawing.PathOp { fill: .Some(.Tile { picture: new.get_cloned(picture.at) ?? picture, tile, smooth }), path: own.path, even_odd: own.even_odd, stroke: own.stroke })
             } else { .Path(own) }
-            .Group(own) => .Group(drawing.GroupOp { ops: with_pictures(own.ops, new), transform: own.transform, clip: own.clip, opacity: own.opacity })
+            .Group(own) => .Group(drawing.GroupOp { ops: with_pictures(own.ops, new), transform: own.transform, clip: own.clip, opacity: own.opacity, blend: own.blend, isolated: own.isolated, tags: own.tags })
             .Shadow(own) => .Shadow(drawing.ShadowOp { ops: with_pictures(own.ops, new), color: own.color, offset: own.offset, blur: own.blur })
             other => other
         }
@@ -294,7 +314,9 @@ fn Painter.draw_entry<S: PictureFiles>(
     if p.slides.is_none() { p.slides = .Some(slide_layout.Drawer.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))) }
     let .Some(drawer) = std.mem.replace(mut p.slides, .None) else { return }
     std.mem.swap(mut drawer.fonts, mut fonts)
-    let made = try drawer.draw(mut open.deck, part, 1, slide_layout.DrawOptions {})
+    for own in kept.charts { drawer.charts.insert(own.part.clone(), own.chart.clone()) }
+    let made = try drawer.draw(mut open.deck, part, 1, slide_layout.DrawOptions { tags: p.tags.is_on })
+    drawer.charts.clear()
     std.mem.swap(mut drawer.fonts, mut fonts)
     if made is .Ok(slide) {
         // The first step is the paper of the slide.
@@ -345,14 +367,24 @@ fn Painter.entry_of<S: PictureFiles>(
     let key = "${p.looks.sheet} $index"
     let own = unturned(rect, d.setup)
     let size = sheet_model.Size { width: own.w, height: own.h }
+    // Those in groups and with shapes on them have the values of their cells too.
+    let charts: Vec<GroupedChart> = []
+    if x.is(content, "grpSp") || x.is(content, "graphicFrame") {
+        for part in open.charts_in(content) {
+            if p.read_chart(book, mut fonts, files, part) is .Some(chart) {
+                renew(mut chart, book, mut p.looks.formats)
+                charts.push(GroupedChart { part: part.clone(), chart })
+            }
+        }
+    }
     if p.kept.get_view(key) is .Some(old) {
         if old.source == p.open_count && old.size == size && are_same(files, old.seen) {
             let texts: Vec<Option<str>> = []
             for link in old.links { texts.push(linked_cell_text(book, sheet, link, mut p.looks.formats)) }
-            if texts == old.texts { return p.show_kept(key, own, mut out) }
+            if texts == old.texts && charts == old.charts { return p.show_kept(key, own, mut out) }
         }
     }
-    let kept = KeptDrawing { seen: [], source: p.open_count, size }
+    let kept = KeptDrawing { seen: [], source: p.open_count, size, charts }
     for e in text_links(x, content) { kept.links.push(x.attr(e, "textlink") ?? "") }
     for link in kept.links { kept.texts.push(linked_cell_text(book, sheet, link, mut p.looks.formats)) }
     p.draw_entry(mut fonts, files, mut open, content, mut kept) catch { office_files.Error { .. } => return false }
@@ -398,10 +430,13 @@ fn Painter.chart_in<S: PictureFiles>(
 ) -> bool needs { drawing_fonts.FontFiles } {
     if part == "" { return false }
     let .Some(chart) = p.read_chart(book, mut fonts, files, part) else { return false }
+    // Shapes on a chart are drawn as those of a slide are.
+    let has_shapes = if p.charts.get_view(part) is .Some(own) { own.has_shapes } else { false }
+    if has_shapes && p.entry(book, mut fonts, files, index, rect, mut out) { return true }
     renew(mut chart, book, mut p.looks.formats)
     let key = "${p.looks.sheet} $index"
     let size = sheet_model.Size { width: rect.w, height: rect.h }
-    if p.kept.get_view(key) is .Some(old) { if old.size == size { if old.chart is .Some(same) { if same == chart { return p.show_kept(key, rect, mut out) } } } }
+    if p.kept.get_view(key) is .Some(old) { if old.size == size { if old.charts.len() == 1 { if old.charts[0].chart == chart { return p.show_kept(key, rect, mut out) } } } }
     if p.pen.is_none() { p.pen = .Some(drawing_charts.Pen.empty()) }
     let .Some(pen) = std.mem.replace(mut p.pen, .None) else { return false }
     std.mem.swap(mut pen.fonts, mut fonts)
@@ -411,7 +446,7 @@ fn Painter.chart_in<S: PictureFiles>(
     pen.begin(MAX_CHART_STEPS)
     pen.draw(chart, drawing.Rect.new(0.0, 0.0, rect.w, rect.h), mut kept.ops)
     kept.notes = pen.notes.clone()
-    kept.chart = .Some(chart)
+    kept.charts.push(GroupedChart { part: part.clone(), chart })
     std.mem.swap(mut pen.fonts, mut fonts)
     std.mem.swap(mut pen.pictures, mut p.pictures.all)
     p.pen = .Some(pen)

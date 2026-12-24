@@ -6,6 +6,9 @@ const MAX_PIXELS: u64 = 64 * 1024 * 1024
 /// Parts of a PNG, which some programs write in very small pieces.
 const MAX_CHUNKS: u64 = 1024 * 1024
 const DAMAGED: str = "The picture is damaged."
+const UNKNOWN_KIND: str = "This kind of picture is not supported."
+/// Bytes of a color profile that is kept with a JPEG.
+const MAX_STORED_PROFILE: u64 = 256 * 1024
 const MAX_VECTOR_BYTES: u64 = 64 * 1024 * 1024
 /// Longest side in pixels of a drawn SVG, EMF, WMF, or PICT.
 pub const MAX_VECTOR_SIDE: u64 = 2000
@@ -27,8 +30,30 @@ pub fn draw_vector<F: GlyphSource>(page: drawing.Page, pictures: drawing.Picture
 @derive(Copy, Eq, Show)
 pub enum PictureType { Png, Jpeg, Gif, Bmp, Tiff, Emf, Wmf }
 
-/// The type of a picture by its first bytes.
+/// The type of a picture by its first bytes. Nothing for those that Office can't show: also a JPEG with 12 bits, or one that is
+/// compressed in a rare way, though [[decode]] may read them.
 pub fn picture_type(bytes: [u8]) -> Option<PictureType> {
+    let kind = file_type(bytes)?
+    if kind == .Jpeg && !is_common_jpeg(bytes) { .None } else { .Some(kind) }
+}
+
+/// Whether nothing speaks against a JPEG with 8 bits that is compressed in the common way.
+fn is_common_jpeg(d: [u8]) -> bool {
+    let at: u64 = 2
+    while at + 5 <= d.len && d[at] == 0xff {
+        let marker = d[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc { return marker <= 0xc2 && d[at + 4] == 8 }
+        if marker == 0xda || marker == 0xd9 { return true }
+        at += 2 + big_u16(d, at + 2)
+    }
+    true
+}
+
+fn file_type(bytes: [u8]) -> Option<PictureType> {
     if starts_with(bytes, b"\x89PNG") { return .Some(.Png) }
     if starts_with(bytes, b"\xff\xd8") { return .Some(.Jpeg) }
     if starts_with(bytes, b"GIF8") { return .Some(.Gif) }
@@ -88,9 +113,9 @@ fn decode_or_draw<V: VectorPictures>(bytes: [u8], vectors: V) -> drawing.Picture
 }
 
 fn is_made_of_pixels(bytes: [u8]) -> bool {
-    match picture_type(bytes) {
+    match file_type(bytes) {
         .Some(.Tiff) | .Some(.Png) | .Some(.Jpeg) | .Some(.Gif) | .Some(.Bmp) => true
-        _ => is_icon(bytes) || bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
+        _ => is_icon(bytes) || is_big_tiff(bytes) || bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP")
     }
 }
 
@@ -116,24 +141,66 @@ pub fn unpacked(bytes: [u8]) -> Option<Vec<u8>> fails { Error } {
     .Some(out)
 }
 
+/// The name of a format that people have pictures in, but that isn't read here.
+fn foreign_name(d: [u8]) -> Option<str> {
+    if d.len >= 16 && std.bytes.eq(d[4..8], b"ftyp") {
+        // The main brand, and then others that the file is good for.
+        let end = std.num.min(std.num.min(number(d, 0, 4, true), d.len), 200)
+        let is_heic = false
+        let at: u64 = 8
+        while at + 4 <= end {
+            let brand = d[at..at + 4]
+            for name in [b"avif", b"avis"] { if std.bytes.eq(brand, name) { return .Some("AVIF") } }
+            for name in [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx", b"mif1", b"msf1"] { if std.bytes.eq(brand, name) { is_heic = true } }
+            // The version of the brand is between them.
+            at += if at == 8 { 8 } else { 4 }
+        }
+        return if is_heic { .Some("HEIC") } else { .None }
+    }
+    if starts_with(d, b"II\xbc") { return .Some("JPEG XR") }
+    if starts_with(d, b"\xff\x0a") || starts_with(d, b"\x00\x00\x00\x0cJXL ") { return .Some("JPEG XL") }
+    if starts_with(d, b"\x00\x00\x00\x0cjP  ") || starts_with(d, b"\xff\x4f\xff\x51") { return .Some("JPEG 2000") }
+    if starts_with(d, b"8BPS") { return .Some("Photoshop") }
+    .None
+}
+
 fn decode_plain(bytes: [u8]) -> drawing.Picture fails { Error } {
     if is_icon(bytes) { if decode_icon(bytes) is .Some(picture) { return picture } }
-    if !is_made_of_pixels(bytes) { fail Error { message: "The picture format is not supported." } }
-    if picture_type(bytes) is .Some(.Tiff) { decode_tiff(bytes)? } else { decode_common(bytes)? }
+    if !is_made_of_pixels(bytes) {
+        let .Some(name) = foreign_name(bytes) else { fail Error { message: "The picture format is not supported." } }
+        fail Error { message: "$name pictures are not supported. Save it as JPEG or PNG first." }
+    }
+    if file_type(bytes) is .Some(.Tiff) || is_big_tiff(bytes) { return decode_tiff(bytes)? }
+    let map: Option<ColorMap> = if profile_in(bytes) is .Some((profile, channels)) { color_map(profile, channels) } else { .None }
+    decode_colored(bytes, move map)?
+}
+
+/// Decodes a picture that isn't a TIFF, and turns its colors into sRGB with `map`.
+fn decode_colored(bytes: [u8], move map: Option<ColorMap>) -> drawing.Picture fails { Error } {
+    if map is .Some(inks) && inks.channels == 4 { return read_jpeg(bytes)?.picture(move map) }
+    let made = decode_common(bytes)?
+    if move map is .Some(own) { own.apply(mut made) }
+    made
 }
 
 /// A damaged JPEG, PNG or BMP gives the part of the picture that is left.
 fn decode_common(bytes: [u8]) -> drawing.Picture fails { Error } {
     let read = try { return read_common(bytes)? } catch { e => e.message.clone() }
+    // Such as one with 12 bits.
+    if read == UNKNOWN_KIND && file_type(bytes) == .Some(.Jpeg) { return read_jpeg(bytes)?.picture(.None) }
     if read != DAMAGED { fail Error { message: read } }
-    let mended: Option<Vec<u8>> = match picture_type(bytes) {
+    let mended: Option<Vec<u8>> = match file_type(bytes) {
         .Some(.Jpeg) => mended_jpeg(bytes)
         .Some(.Png) => mended_png(bytes)
         .Some(.Bmp) => mended_bmp(bytes)
         _ => .None
     }
-    let .Some(mended) = mended else { fail Error { message: read } }
-    read_common(mended)?
+    if mended is .Some(whole) {
+        let made = try read_common(whole)
+        if move made is .Ok(picture) { return picture }
+    }
+    if file_type(bytes) == .Some(.Jpeg) { return read_jpeg(bytes)?.picture(.None) }
+    fail Error { message: read }
 }
 
 fn read_common(bytes: [u8]) -> drawing.Picture fails { Error } {
@@ -144,7 +211,7 @@ fn read_common(bytes: [u8]) -> drawing.Picture fails { Error } {
         image.decode(bytes, caps)?
     } catch {
         image.Error.Malformed => { fail Error { message: DAMAGED } }
-        image.Error.Unsupported => { fail Error { message: "This kind of picture is not supported." } }
+        image.Error.Unsupported => { fail Error { message: UNKNOWN_KIND } }
         image.Error.PixelLimit { w, h } => { fail Error { message: "The picture size ${w}x${h} is not supported." } }
         Error { message } => { fail Error { message: message.clone() } }
     }
@@ -153,13 +220,22 @@ fn read_common(bytes: [u8]) -> drawing.Picture fails { Error } {
 
 /// Decodes a picture for a layout. It keeps the file of a JPEG that a PDF can show as it is.
 pub fn stored(bytes: [u8]) -> drawing.StoredPicture fails { Error } {
-    if picture_type(bytes) == .Some(.Jpeg) {
+    if file_type(bytes) == .Some(.Jpeg) {
         let caps = image.Caps { max_pixels: MAX_PIXELS, max_chunks: MAX_CHUNKS }
         let channels = try { image.inspect(bytes, caps)?.channels } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 0 }
         // With four colors, programs don't agree on which way around they are. A damaged file is stored as pixels too.
         if channels == 1 || channels == 3 {
             let whole: Option<drawing.Picture> = try { .Some(read_common(bytes)?) } catch { Error { .. } => .None }
-            if move whole is .Some(picture) { return drawing.StoredPicture { picture, source: .Jpeg, original: bytes.to_vec() } }
+            if move whole is .Some(picture) {
+                let known = profile_in(bytes)
+                let map: Option<ColorMap> = if known is .Some((profile, colors)) { color_map(profile, colors) } else { .None }
+                let .Some(own) = move map else { return drawing.StoredPicture { picture, source: .Jpeg, original: bytes.to_vec() } }
+                own.apply(mut picture)
+                let profile: Vec<u8> = if move known is .Some((data, _)) { data } else { [] }
+                // A PDF has the profile next to the file, unless that would be larger than most photos.
+                if profile.len() > MAX_STORED_PROFILE { return drawing.StoredPicture { picture } }
+                return drawing.StoredPicture { picture, source: .Jpeg, original: bytes.to_vec(), profile }
+            }
         }
     }
     drawing.StoredPicture { picture: decode(bytes)? }

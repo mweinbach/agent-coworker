@@ -19,6 +19,19 @@ fn Chart.legend_entries(c: Chart, legend: Legend) -> Vec<LegendEntry> {
         let group: view Group = c.groups[g]
         if group.series.is_empty() { continue }
         let kind = group.symbol_kind()
+        // The table of a map has the colors next to the names.
+        if kind == .Map { continue }
+        if kind == .Surface {
+            let steps = c.surface_steps(group)
+            for i in 0..steps.len() {
+                let k = if is_beside { steps.len() - 1 - i } else { i }
+                if hidden.contains(index + k) { continue }
+                let look = Look { fill: steps[k].look.fill.clone() }
+                out.push(LegendEntry { text: steps[k].text.clone(), kind, look })
+            }
+            index += steps.len()
+            continue
+        }
         if !group.tree.is_empty() {
             for node in group.tree {
                 if node.depth != 0 || node.branch >= MAX_LEGEND_ENTRIES { continue }

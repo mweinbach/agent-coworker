@@ -21,8 +21,8 @@ const ELEMENTS: [str; 52] = [
 ]
 
 /// What a style sheet may set.
-const PROPERTIES: [str; 64] = [
-    "alignment-baseline", "baseline-shift", "background-color", "clip-path", "clip-rule", "color", "direction", "display", "dominant-baseline", "fill",
+const PROPERTIES: [str; 65] = [
+    "alignment-baseline", "baseline-shift", "background-color", "clip-path", "clip-rule", "color", "color-interpolation-filters", "direction", "display", "dominant-baseline", "fill",
     "fill-opacity", "fill-rule", "filter", "flood-color", "flood-opacity", "font-family", "font-kerning", "font-size", "font-stretch", "font-style",
     "font-variant", "font-weight", "image-rendering", "isolation", "kerning", "letter-spacing", "lighting-color", "marker-end", "marker-mid",
     "marker-start", "mask", "mask-type", "mix-blend-mode", "opacity", "overflow", "paint-order", "pointer-events", "shape-rendering", "stop-color",

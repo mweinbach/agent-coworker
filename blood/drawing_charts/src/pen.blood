@@ -200,6 +200,7 @@ fn Pen.set_title(mut d: Pen, title: Title, turn: f64, room: drawing.Point) -> Se
     let (sin, cos) = (std.f64.abs(std.f64.sin(radians)), std.f64.abs(std.f64.cos(radians)))
     let is_upright = sin > cos
     let set = d.set_rich(if title.is_stacked { stacked(title.text) } else { title.text }, if is_upright { room.y } else { room.x })
+    if title.is_stacked { set.ops = d.fonts.stack_up(set.ops) } else if title.stands_up { set.ops = d.fonts.stand_up(set.ops) }
     if title.look.fill.is_none() && title.look.line.paint.is_none() && degrees == 0.0 { return set }
     let ops: Vec<drawing.Op> = []
     d.paint_box(title.look, drawing.Rect.new(0.0, 0.0, set.w, set.h), mut ops)

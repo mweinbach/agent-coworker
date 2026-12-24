@@ -7,6 +7,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "drawing" }
+        Dep { name: "drawing_charts" }
         Dep { name: "drawing_fonts" }
         Dep { name: "drawing_pdf" }
         Dep { name: "drawing_pictures" }

@@ -34,7 +34,8 @@ pub struct Pdf {
 /// Fails when nobody waits for the work anymore.
 fn look(progress: office_files.Progress) fails { Error } { if progress.is_stopped() { fail error(office_files.STOPPED) } }
 
-/// The workbook as a PDF that is called like the file. `choose` gets the number of all pages and says which are wanted, counted
+/// The workbook as a PDF with its own title, or else the name of the file. It says what its parts are for screen readers, its outline
+/// has the sheets and the names, and links go to cells. See [[sheet_layout.Printing.announce]]. `choose` gets the number of all pages and says which are wanted, counted
 /// from zero, in the order that they get. Of a range of more than 2,000 pages, only the first ones are there. It fails with
 /// [[office_files.STOPPED]] soon after another task stopped it, and compresses on several threads.
 pub fn OpenBook.to_pdf(
@@ -58,6 +59,7 @@ pub fn OpenBook.to_pdf(
     let end = std.num.min(last + 1, first + MAX_PAGES)
     let wanted = [at for at in chosen if at < end]
     let pdf = drawing_text.PdfPages.new(wanted.len())
+    printing.announce(o.book, wanted, mut pdf)
     let moment = clock.moment(o.book.date1904)
     // Pages in another order wait here until all are drawn.
     let waiting: Vec<drawing.LaidOutPage> = []
@@ -67,7 +69,10 @@ pub fn OpenBook.to_pdf(
         let drawn = printing.draw(o.book, mut fonts, o, o.name, part, moment)
         look(progress)?
         if is_in_order {
-            for page in drawn { pdf.add(mut fonts, page.page, printing.pictures()) }
+            for page in drawn {
+                drawing_pictures.read_svg_glyphs(mut fonts, page.page.ops)
+                pdf.add(mut fonts, page.page, printing.pictures())
+            }
             look(progress)?
             pdf.compress()
             look(progress)?
@@ -78,6 +83,7 @@ pub fn OpenBook.to_pdf(
     }
     if !is_in_order {
         for i in 0..wanted.len() {
+            drawing_pictures.read_svg_glyphs(mut fonts, waiting[wanted[i] - first].page.ops)
             pdf.add(mut fonts, waiting[wanted[i] - first].page, printing.pictures())
             if i % PAGES_TOGETHER == 0 { pdf.compress() }
             look(progress)?
@@ -87,7 +93,9 @@ pub fn OpenBook.to_pdf(
     let notes = printing.notes()
     if last - first >= MAX_PAGES { notes.push("Only $MAX_PAGES pages are drawn at once.") }
     while pdf.write_rest(fonts, printing.pictures()) { look(progress)? }
-    let info = drawing_pdf.Info { title: .Some(stem_of(o.name)) }
+    let title = o.book.properties.texts[0].trim()
+    let language = if o.file is .Some(file) { file.package.core_property("language") } else { "" }
+    let info = drawing_pdf.Info { title: .Some(if title.is_empty() { stem_of(o.name) } else { title }), language }
     let bytes = drawing_text.PdfPages.finish(move pdf, fonts, printing.pictures(), info) catch { drawing_pdf.Error { message } => fail error(message) }
     Pdf { bytes, pages: wanted.len(), notes }
 }

@@ -1,0 +1,350 @@
+/// Applies filters to what an element has drawn, which becomes a picture by that.
+namespace drawing_pictures
+
+/// The most pixels of a picture that a filter works on. A larger one is made with fewer pixels.
+const MAX_FILTER_PIXELS: f64 = 4_000_000.0
+/// The most pixels of all steps that are kept at the same time.
+const MAX_KEPT_PIXELS: u64 = 32_000_000
+
+/// The pixels of a filter. They are upright in the units of the element, however that lies on the page.
+struct FilterGrid {
+    /// From units of the element to pixels. Only enlarges and moves.
+    to: drawing.Transform
+    back: drawing.Transform
+    w: u64
+    h: u64
+}
+
+fn whole_number(v: f64) -> i64 { std.f64.clamp(v, -1.0e9, 1.0e9).to_i64() }
+
+/// The pixels that an area touches.
+fn FilterGrid.pixels(g: FilterGrid, area: Extent) -> drawing_raster.Region {
+    if area.is_empty() { return drawing_raster.Region { left: 0, top: 0, right: 0, bottom: 0 } }
+    let a = area.moved(g.to)
+    drawing_raster.Region {
+        left: whole_number(std.f64.floor(a.l + 0.001)), top: whole_number(std.f64.floor(a.t + 0.001)),
+        right: whole_number(std.f64.ceil(a.r - 0.001)), bottom: whole_number(std.f64.ceil(a.b - 0.001)),
+    }
+}
+
+fn FilterGrid.mean(g: FilterGrid) -> f64 { (g.to.sx + g.to.sy) / 2.0 }
+
+/// How far the steps can move something, across and down.
+fn reach_of(steps: [FilterStep]) -> (f64, f64) {
+    let (x, y): (f64, f64) = (0.0, 0.0)
+    for s in steps {
+        let by: [f64; 2] = match s.work {
+            .Blur(b) => [b[0] * 3.0, b[1] * 3.0]
+            .Shadow { offset, blur, .. } => [std.f64.abs(offset[0]) + blur[0] * 3.0, std.f64.abs(offset[1]) + blur[1] * 3.0]
+            .Move(m) => [std.f64.abs(m[0]), std.f64.abs(m[1])]
+            .Grow { by, .. } => by
+            .Displace { scale, .. } => [std.f64.abs(scale[0]) / 2.0, std.f64.abs(scale[1]) / 2.0]
+            .Convolve(k) => [k.across.to_f64(), k.down.to_f64()]
+            _ => [0.0, 0.0]
+        }
+        x += std.f64.max(by[0], 0.0)
+        y += std.f64.max(by[1], 0.0)
+    }
+    (std.f64.min(x, 1.0e6), std.f64.min(y, 1.0e6))
+}
+
+fn common(a: Extent, b: Extent) -> Extent { Extent { l: std.f64.max(a.l, b.l), t: std.f64.max(a.t, b.t), r: std.f64.min(a.r, b.r), b: std.f64.min(a.b, b.b) } }
+
+fn Extent.grown(e: Extent, x: f64, y: f64) -> Extent { Extent { l: e.l - x, t: e.t - y, r: e.r + x, b: e.b + y } }
+
+/// Applies the property `filter` to `ops`. `box` is the box of the element in the units of `place`. False if the element isn't
+/// drawn at all, as its filter has no steps or no size. A name that leads to no filter changes nothing.
+fn SvgPlayer.filter(
+    mut p: SvgPlayer, tree: Tree, node: u64, text: str, place: Place, box: Extent, mut ops: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) -> bool needs { drawing_fonts.FontFiles } {
+    let .Some(parts) = filter_parts(text, tree.style_at(node, place.view)) else { return true }
+    for part in parts {
+        let filter = Filter { steps: [] }
+        match part {
+            .Link(name) => {
+                let .Some(link) = tree.by_id.get_cloned(name) else { return true }
+                if tree.nodes[link].name != "filter" { return true }
+                let .Some(found) = tree.filter(link, box, place.view) else { return false }
+                filter = move found
+            }
+            .Steps(steps) => filter.steps = steps.clone()
+        }
+        p.apply(tree, filter, place, mut ops, mut fonts)
+    }
+    true
+}
+
+/// Puts the picture that a filter makes in the place of `ops`. They stay as they are if that takes too long.
+fn SvgPlayer.apply(mut p: SvgPlayer, tree: Tree, filter: Filter, place: Place, mut ops: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } {
+    if filter.steps.is_empty() { return }
+    let .Some(back) = place.t.inverse() else { return }
+    let (x, y) = reach_of(filter.steps)
+    let seen = p.page.moved(back).grown(x, y)
+    let bounds = seen
+    if filter.bounds is .Some(own) { bounds = own } else {
+        let .Some(b) = drawing_raster.bounds(ops) else { return }
+        bounds = extent_of(b).moved(back).grown(x + 1.0, y + 1.0)
+    }
+    let part = common(bounds, seen)
+    if part.is_empty() || !has_size(part) {
+        ops.clear()
+        return
+    }
+    let .Some(grid) = p.filter_grid(part, place.t) else { return }
+    let needed = needed_steps(filter.steps)
+    let work: f64 = 1.0
+    for i in 0..needed.len() { if needed[i] > 0 { work += cost_of(filter.steps[i]) } }
+    p.pixels += (grid.w * grid.h).to_f64() * work
+    p.steps += 1
+    if p.pixels > MAX_LAYER_PIXELS || p.steps > MAX_STEPS { return }
+    let takes_source = needed_source(filter.steps, needed)
+    let run = FilterRun { grid: grid.clone(), bounds, source: .None, made: [], areas: [], needed, curves: drawing_raster.Curves.new() }
+    if takes_source {
+        let .Some(source) = p.on_grid(ops, back.then(grid.to), grid, mut fonts) else { return }
+        run.source = .Some(move source)
+    }
+    let kept: u64 = 0
+    for i in 0..filter.steps.len() {
+        if run.needed[i] == 0 {
+            run.made.push(.None)
+            run.areas.push(Extent {})
+            continue
+        }
+        let made = p.step(tree, filter.steps[i], mut run, place, mut fonts)
+        run.made.push(.Some(move made))
+        kept = 0
+        for one in run.made { if one.is_some() { kept += grid.w * grid.h } }
+        if kept > MAX_KEPT_PIXELS { return }
+    }
+    let last = run.made.len()
+    if last == 0 { return }
+    let made = std.mem.replace(mut run.made[last - 1], .None)
+    let .Some(layer) = move made else { return }
+    let picture = p.pictures.add(drawing.StoredPicture { picture: layer.picture(mut run.curves) })
+    let whole = Extent { l: 0.0, t: 0.0, r: grid.w.to_f64(), b: grid.h.to_f64() }.moved(grid.back)
+    ops.clear()
+    if is_straight(place.t) {
+        ops.push(.Picture(drawing.PictureOp { picture, rect: whole.moved(place.t).rect() }))
+    } else {
+        ops.push(.Group(drawing.GroupOp { transform: place.t, ops: [.Picture(drawing.PictureOp { picture, rect: whole.rect() })] }))
+    }
+}
+
+fn is_straight(t: drawing.Transform) -> bool { t.kx == 0.0 && t.ky == 0.0 && t.sx > 0.0 && t.sy > 0.0 }
+
+/// Pixels for an area of the element. Those of an upright one are pixels of the page.
+fn SvgPlayer.filter_grid(p: SvgPlayer, area: Extent, t: drawing.Transform) -> Option<FilterGrid> {
+    let size = scales(t)
+    let (sx, sy, tx, ty): (f64, f64, f64, f64) = (size.x * p.scale, size.y * p.scale, 0.0, 0.0)
+    if is_straight(t) {
+        tx = t.tx * p.scale
+        ty = t.ty * p.scale
+    }
+    let many = (area.r - area.l) * sx * (area.b - area.t) * sy
+    if many > MAX_FILTER_PIXELS {
+        let by = std.f64.sqrt(MAX_FILTER_PIXELS / many)
+        sx *= by
+        sy *= by
+        tx *= by
+        ty *= by
+    }
+    if !(sx > 0.0 && sy > 0.0 && sx < 1.0e9 && sy < 1.0e9) { return .None }
+    let (left, top) = (std.f64.floor(area.l * sx + tx + 0.001), std.f64.floor(area.t * sy + ty + 0.001))
+    let (w, h) = (std.f64.ceil(area.r * sx + tx - 0.001) - left, std.f64.ceil(area.b * sy + ty - 0.001) - top)
+    // A strip can be much longer than wide.
+    if !(w >= 1.0 && h >= 1.0 && w <= 30_000.0 && h <= 30_000.0) { return .None }
+    let to = drawing.Transform { sx, sy, tx: tx - left, ty: ty - top }
+    .Some(FilterGrid { to, back: to.inverse()?, w: w.to_u64(), h: h.to_u64() })
+}
+
+/// Draws steps on the pixels of a filter.
+fn SvgPlayer.on_grid(p: SvgPlayer, ops: Vec<drawing.Op>, t: drawing.Transform, grid: FilterGrid, mut fonts: drawing_text.TextFonts) -> Option<drawing_raster.Layer> needs { drawing_fonts.FontFiles } {
+    if ops.is_empty() { return .Some(drawing_raster.Layer.new(grid.w, grid.h, false)) }
+    let glyphs = read_glyph_pictures(ops, mut fonts, drawing_raster.MAX_GROUP_DEPTH)
+    let page = drawing.Page {
+        width: grid.w.to_f64(), height: grid.h.to_f64(), background: drawing.Color { r: 0, g: 0, b: 0, a: 0 },
+        ops: [.Group(drawing.GroupOp { transform: t, ops: ops.clone() })]
+    }
+    let options = drawing_raster.Options { scale: 1.0, max_side: std.num.max(grid.w, grid.h) }
+    let made = drawing_raster.rasterize(page, p.pictures, BookFonts { book: fonts.book, pictures: glyphs }, options) catch { drawing_raster.Error { .. } => { return .None } }
+    if made.width == grid.w && made.height == grid.h { .Some(drawing_raster.Layer.of(made)) } else { .None }
+}
+
+/// How often each step is used by the others and as the result.
+fn needed_steps(steps: [FilterStep]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(steps.len, 0u64)
+    if steps.len == 0 { return out }
+    out[steps.len - 1] = 1
+    for k in 0..steps.len {
+        let i = steps.len - 1 - k
+        if out[i] == 0 { continue }
+        for input in steps[i].inputs { if input is .Step(at) { if at < i { out[at] += 1 } } }
+    }
+    out
+}
+
+fn needed_source(steps: [FilterStep], needed: [u64]) -> bool {
+    for i in 0..steps.len {
+        if needed[i] == 0 { continue }
+        for input in steps[i].inputs { if input == .Source || input == .SourceAlpha { return true } }
+    }
+    false
+}
+
+/// How much longer a step takes than looking at every pixel once.
+fn cost_of(step: FilterStep) -> f64 {
+    match step.work {
+        .Convolve(k) => 1.0 + (k.across * k.down).to_f64() / 8.0
+        .Noise(n) => 2.0 + n.octaves.to_f64() * 3.0
+        .Merge => 1.0 + step.inputs.len().to_f64()
+        .Light(_) | .Blur(_) | .Shadow { .. } => 2.0
+        .Grow { .. } => 8.0
+        _ => 1.0
+    }
+}
+
+/// A filter at work.
+struct FilterRun {
+    grid: FilterGrid
+    bounds: Extent
+    source: Option<drawing_raster.Layer>
+    made: Vec<Option<drawing_raster.Layer>>
+    /// Where each step may have drawn, in units of the element.
+    areas: Vec<Extent>
+    /// How often each step will be used.
+    needed: Vec<u64>
+    curves: drawing_raster.Curves
+}
+
+/// What a step works on, with colors as it wants them.
+fn FilterRun.input(mut r: FilterRun, from: FilterInput, linear: bool) -> drawing_raster.Layer {
+    let out = drawing_raster.Layer.new(0, 0, linear)
+    match from {
+        .Nothing => { out = drawing_raster.Layer.new(r.grid.w, r.grid.h, linear) }
+        .Source | .SourceAlpha => {
+            if r.source is .Some(source) { out = source.clone() }
+            out.keep(r.grid.pixels(r.bounds))
+            if from == .SourceAlpha { out.only_alpha() }
+        }
+        .Step(at) => {
+            r.needed[at] -= 1
+            if r.needed[at] == 0 {
+                let own = std.mem.replace(mut r.made[at], .None)
+                if move own is .Some(own) { out = own }
+            } else if r.made[at] is .Some(own) { out = own.clone() }
+        }
+    }
+    out.into_space(linear, mut r.curves)
+    out
+}
+
+fn FilterRun.area_of(r: FilterRun, from: FilterInput) -> Extent { if from is .Step(at) { r.areas[at] } else { r.bounds } }
+
+/// Where a step may draw: what it says, or else where its inputs are.
+fn FilterRun.area(r: FilterRun, step: FilterStep) -> Extent {
+    let all = Extent {}
+    for input in step.inputs { all.join(r.area_of(input)) }
+    if step.inputs.is_empty() || step.work is .Tile || all.is_empty() { all = r.bounds }
+    let (x, y) = (step.area[0] ?? all.l, step.area[1] ?? all.t)
+    Extent { l: x, t: y, r: x + (step.area[2] ?? all.r - all.l), b: y + (step.area[3] ?? all.b - all.t) }
+}
+
+/// One step of a filter.
+fn SvgPlayer.step(
+    mut p: SvgPlayer, tree: Tree, step: FilterStep, mut run: FilterRun, place: Place, mut fonts: drawing_text.TextFonts,
+) -> drawing_raster.Layer needs { drawing_fonts.FontFiles } {
+    let g = run.grid
+    let own = run.area(step)
+    let area = g.pixels(common(own, run.bounds)).within(drawing_raster.Region { left: 0, top: 0, right: g.w.to_i64(), bottom: g.h.to_i64() })
+    let tile = if step.work is .Tile { if step.inputs.is_empty() { run.bounds } else { run.area_of(step.inputs[0]) } } else { own }
+    let inputs: Vec<drawing_raster.Layer> = []
+    for input in step.inputs {
+        // Displacing leaves the colors as they are, and reads only the map in the colors of the step.
+        let is_moved = inputs.is_empty() && step.work is .Displace { .. }
+        inputs.push(run.input(input, step.linear && !is_moved))
+    }
+    let out = if inputs.is_empty() { drawing_raster.Layer.new(g.w, g.h, step.linear) } else { std.mem.replace(mut inputs[0], drawing_raster.Layer.new(0, 0, false)) }
+    match step.work {
+        .Same => {}
+        .Empty => { out = drawing_raster.Layer.new(g.w, g.h, step.linear) }
+        .Mix(how) => if inputs.len() == 2 {
+            let under = std.mem.replace(mut inputs[1], drawing_raster.Layer.new(0, 0, false))
+            under.mix(out, how)
+            out = move under
+        }
+        .Compose(how) => if inputs.len() == 2 { out.compose(inputs[1], how) }
+        .Recolor(m) => out.recolor(m)
+        .Adjust(all) => out.adjust(all)
+        .Convolve(k) => {
+            // As many pixels for a step as a unit of the drawing has, so that the result doesn't depend on how fine it is drawn.
+            let own = drawing_raster.Kernel { step: std.f64.max(g.mean(), 1.0), ..k.clone() }
+            out = out.convolved(own, area)
+        }
+        .Light(s) => { out = out.lit(on_pixels(s, g), area, step.linear) }
+        .Displace { scale, parts } => if inputs.len() == 2 { out = out.displaced(inputs[1], parts, scale[0] * g.to.sx, scale[1] * g.to.sy) }
+        .Shadow { offset, blur, color } => {
+            let shadow = out.moved(offset[0] * g.to.sx, offset[1] * g.to.sy)
+            shadow.blur(blur[0] * g.to.sx, blur[1] * g.to.sy)
+            let flood = drawing_raster.Layer.new(g.w, g.h, step.linear)
+            flood.flood(color, flood.whole())
+            flood.compose(shadow, .In)
+            flood.mix(out, .Normal)
+            out = move flood
+        }
+        .Flood(color) => out.flood(color, area)
+        .Blur(by) => out.blur(by[0] * g.to.sx, by[1] * g.to.sy)
+        .Image(node) => { out = p.filter_image(tree, node, own, g, place, mut fonts) ?? drawing_raster.Layer.new(g.w, g.h, step.linear) }
+        .Merge => for i in 1..std.num.max(inputs.len(), 1) { out.mix(inputs[i], .Normal) }
+        .Grow { by, thicker } => {
+            if by[0] >= 0.0 && by[1] >= 0.0 { out.grow(std.f64.round(std.f64.min(by[0] * g.to.sx, 1.0e6)).to_u64(), std.f64.round(std.f64.min(by[1] * g.to.sy, 1.0e6)).to_u64(), thicker) }
+        }
+        .Move(by) => { out = out.moved(by[0] * g.to.sx, by[1] * g.to.sy) }
+        .Tile => { out = out.tiled(g.pixels(tile), area) }
+        .Noise(n) => {
+            let own = drawing_raster.Noise { fits: if n.fits.is_some() { .Some(own.rect()) } else { .None }, ..n }
+            out.add_noise(own, g.back, area)
+        }
+    }
+    out.keep(area)
+    run.areas.push(common(own, run.bounds))
+    out
+}
+
+/// The same surface with places in pixels.
+fn on_pixels(s: drawing_raster.Surface, g: FilterGrid) -> drawing_raster.Surface {
+    let light: drawing_raster.Light = match s.light {
+        .Far(d) => .Far(d)
+        .Point(at) => .Point(g.in_space(at))
+        .Spot { from, to, focus, cone } => .Spot { from: g.in_space(from), to: g.in_space(to), focus, cone }
+    }
+    drawing_raster.Surface { light, height: s.height * g.mean(), ..s }
+}
+
+fn FilterGrid.in_space(g: FilterGrid, at: [f64; 3]) -> [f64; 3] {
+    let q = g.to.apply(drawing.Point.at(at[0], at[1]))
+    [q.x, q.y, at[2] * g.mean()]
+}
+
+/// A picture, or another element of the file as it would be drawn by `use`.
+fn SvgPlayer.filter_image(
+    mut p: SvgPlayer, tree: Tree, node: u64, area: Extent, g: FilterGrid, place: Place, mut fonts: drawing_text.TextFonts,
+) -> Option<drawing_raster.Layer> needs { drawing_fonts.FontFiles } {
+    let ops: Vec<drawing.Op> = []
+    let href = tree.value(node, "href")?
+    if link_name(href) is .Some(name) {
+        let target = tree.first_by_id.get_cloned(name)?
+        // One that has the filter itself would never end.
+        if p.links.contains(target) || p.links.contains(node) { return .None }
+        p.links.push(target)
+        p.links.push(node)
+        let _ = p.element(tree, target, Place { depth: place.depth + 1, ..place }, tree.style_at(tree.nodes[target].parent, place.view), mut ops, mut fonts)
+        p.links.truncate(p.links.len() - 2)
+        return p.on_grid(ops, place.t.inverse()?.then(g.to), g, mut fonts)
+    }
+    let (picture, w, h) = p.picture_of(tree, node, mut fonts)?
+    if !has_size(area) { return .None }
+    let aspect = tree.aspect(node)
+    let fit = aspect.fit(drawing.Rect.new(0.0, 0.0, w, h), area.r - area.l, area.b - area.t).then(drawing.Transform.translate(area.l, area.t))
+    ops.push(.Picture(drawing.PictureOp { picture, rect: extent_of(drawing.Rect.new(0.0, 0.0, w, h)).moved(fit).rect() }))
+    p.on_grid(ops, g.to, g, mut fonts)
+}

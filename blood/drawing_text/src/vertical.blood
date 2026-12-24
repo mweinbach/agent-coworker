@@ -44,17 +44,46 @@ fn stance_of(c: u32) -> Stance {
 /// Lay the text out in lines as usual, with the height of the column as the width, put the steps through this, and turn all
 /// of it by 90 degrees to the right. So the first line is the column on the right, and Latin words lie on their side. Text
 /// that is turned as a whole, such as `vert` and `vert270`, doesn't need this.
-pub fn TextFonts.stand_up(f: TextFonts, ops: [drawing.Op]) -> Vec<drawing.Op> {
+pub fn TextFonts.stand_up(f: TextFonts, ops: [drawing.Op]) -> Vec<drawing.Op> { f.in_column(ops, .Turned) }
+
+/// Text whose letters are above each other, each in a line of its own (`wordArtVert`, or 255 degrees in a cell): the same steps
+/// with brackets and long marks of Chinese, Japanese and Korean turned, and with their commas and small letters in the other
+/// corner of the square. Here nothing is turned as a whole.
+pub fn TextFonts.stack_up(f: TextFonts, ops: [drawing.Op]) -> Vec<drawing.Op> { f.in_column(ops, .Stacked) }
+
+/// How the text of a column was laid out.
+@derive(Copy, Eq)
+enum Column { Turned, Stacked }
+
+fn TextFonts.in_column(f: TextFonts, ops: [drawing.Op], way: Column) -> Vec<drawing.Op> {
     let out: Vec<drawing.Op> = []
     for op in ops {
         match op {
-            .Glyphs(run) => f.stand_up_run(run, mut out)
-            .Group(g) => out.push(.Group(drawing.GroupOp { ops: f.stand_up(g.ops), transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, tags: g.tags.clone() }))
-            .Shadow(s) => out.push(.Shadow(drawing.ShadowOp { ops: f.stand_up(s.ops), color: s.color, offset: s.offset, blur: s.blur }))
+            .Glyphs(run) => if way == .Turned { f.stand_up_run(run, mut out) } else { out.push(f.stacked_letter(run)) }
+            .Group(g) => out.push(.Group(drawing.GroupOp { ops: f.in_column(g.ops, way), transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, blend: g.blend, isolated: g.isolated, tags: g.tags.clone() }))
+            .Shadow(s) => out.push(.Shadow(drawing.ShadowOp { ops: f.in_column(s.ops, way), color: s.color, offset: s.offset, blur: s.blur }))
             _ => out.push(op.clone())
         }
     }
     out
+}
+
+/// A letter that has a line for itself.
+fn TextFonts.stacked_letter(f: TextFonts, run: drawing.GlyphRun) -> drawing.Op {
+    if run.text.is_empty() { return .Glyphs(run.clone()) }
+    let c = std.text.decode_char(run.text, 0).c
+    // Latin letters and brackets stand as they are, and so do Japanese letters of half the width.
+    if c < 0x2e80 || (c >= 0xff61 && c <= 0xffef) { return .Glyphs(run.clone()) }
+    let middle = middle_of_square(run)
+    match stance_of(c) {
+        .Stands => .Glyphs(run.clone())
+        .Lies => .Group(drawing.GroupOp { transform: drawing.Transform.rotate_at(90.0, middle), ops: [.Glyphs(run.clone())] })
+        .StandsInCorner | .StandsAside => {
+            let by = f.set_aside(run, stance_of(c))
+            if by == drawing.Point.at(0.0, 0.0) { return .Glyphs(run.clone()) }
+            .Group(drawing.GroupOp { transform: drawing.Transform.translate(by.x, by.y), ops: [.Glyphs(run.clone())] })
+        }
+    }
 }
 
 /// The same for one who only has a reader.
@@ -113,28 +142,30 @@ fn part_of(run: drawing.GlyphRun, from: u64, end: u64) -> drawing.GlyphRun {
 /// How far the middle of a square with a character is above the baseline, as a part of the size.
 const MIDDLE: f64 = 0.38
 
+fn middle_of_square(run: drawing.GlyphRun) -> drawing.Point { drawing.Point.at(run.x + run.width / 2.0, run.y - run.size * MIDDLE) }
+
 /// A character turned to the left around the middle of its square, so that it stands after all is turned to the right.
 fn TextFonts.turned(f: TextFonts, run: drawing.GlyphRun, stance: Stance) -> drawing.Op {
-    let middle = drawing.Point.at(run.x + run.width / 2.0, run.y - run.size * MIDDLE)
-    let (dx, dy) = (0.0f64, 0.0f64)
-    if stance != .Stands && f.middle_of(run) is .Some(ink) {
-        let (right, down) = (ink.x - middle.x, ink.y - middle.y)
-        // A comma in the middle of its square stays there, as in Taiwan. So does what a font put aside already.
-        if stance == .StandsAside {
-            dx = down - right
-            dy = 0.0 - down
-        } else if right < 0.0 && down > 0.0 {
-            dx = -2.0 * right
-            dy = -2.0 * down
-        }
-    }
-    let there = drawing.Transform.translate(dx, dy).then(drawing.Transform.rotate_at(-90.0, middle))
+    let by = f.set_aside(run, stance)
+    let there = drawing.Transform.translate(by.x, by.y).then(drawing.Transform.rotate_at(-90.0, middle_of_square(run)))
     .Group(drawing.GroupOp { transform: there, ops: [.Glyphs(run.clone())] })
+}
+
+/// How far a character that stands in a column is from where it is in a line.
+fn TextFonts.set_aside(f: TextFonts, run: drawing.GlyphRun, stance: Stance) -> drawing.Point {
+    let none = drawing.Point.at(0.0, 0.0)
+    if stance != .StandsInCorner && stance != .StandsAside { return none }
+    let .Some(ink) = f.middle_of(run) else { return none }
+    let middle = middle_of_square(run)
+    let (right, down) = (ink.x - middle.x, ink.y - middle.y)
+    if stance == .StandsAside { return drawing.Point.at(down - right, 0.0 - down) }
+    // A comma in the middle of its square stays there, as in Taiwan. So does what a font put aside already.
+    if right < 0.0 && down > 0.0 { drawing.Point.at(-2.0 * right, -2.0 * down) } else { none }
 }
 
 /// The middle of what the first glyph draws.
 fn TextFonts.middle_of(f: TextFonts, run: drawing.GlyphRun) -> Option<drawing.Point> {
-    let place = if run.face.at < f.places.len() { f.places[run.face.at] } else { NOT_READ }
+    let place = f.place_of(run.face)
     if place == NOT_READ { return .None }
     let glyphs = FaceGlyphs { font: f.book.font(run.face), look: f.book.get(run.face).look, map: f.maps[place] }
     let ink = drawing_shaping.Glyphs.extents(glyphs, run.glyphs[0].id)?

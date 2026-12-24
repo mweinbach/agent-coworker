@@ -41,6 +41,7 @@
 /// - `at`, `dx`, `dy`, `width` and `height` of a turned drawing are about the drawing before it is turned, as in Excel. When it ends
 ///   up on its side, the file gets the place that it has then. Rust leaves the place, and the drawing is distorted in Excel.
 /// - Objects such as `font` cannot be written as lists.
+/// - A photo that was taken with the camera on its side stands upright when it's put on a sheet, as in Excel.
 namespace sheet_drawings
 
 /// Why something about a drawing cannot be done, in words for the person who uses the app.

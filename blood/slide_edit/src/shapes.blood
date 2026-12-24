@@ -46,8 +46,33 @@ fn frame_xml(rect: drawing.Rect) -> str {
 @derive(Copy)
 struct PixelSize { w: f64, h: f64 }
 
-/// A picture in the deck.
-struct StoredImage { part: str, size: PixelSize }
+/// A picture in the deck, with the size that it has when it stands upright.
+struct StoredImage { part: str, size: PixelSize, turn: drawing_raster.Orientation = drawing_raster.Orientation {} }
+
+/// The sides that a turned picture has before it's turned, around the same middle.
+fn laid_down(rect: drawing.Rect, turn: drawing_raster.Orientation) -> drawing.Rect {
+    if !turn.is_sideways() { return rect }
+    drawing.Rect.new(rect.x + (rect.w - rect.h) / 2.0, rect.y + (rect.h - rect.w) / 2.0, rect.h, rect.w)
+}
+
+/// The size of the picture in the file.
+fn StoredImage.raw_size(own: StoredImage) -> PixelSize { if own.turn.is_sideways() { PixelSize { w: own.size.h, h: own.size.w } } else { own.size } }
+
+/// How a shape is turned. To be upside down as in a mirror is to be mirrored and turned around.
+fn turn_in(x: office_files.Xml, shape: office_files.NodeId) -> drawing_raster.Turned {
+    let out = drawing_raster.Turned {}
+    let .Some(frame) = x.path(shape, ["spPr", "xfrm"]) else { return out }
+    out.degrees = (office_files.number_of(x.attr(frame, "rot") ?? "") ?? 0.0) / 60_000.0
+    out.mirrored = is_one_of(x.attr(frame, "flipH") ?? "", ["1", "true"])
+    if is_one_of(x.attr(frame, "flipV") ?? "", ["1", "true"]) {
+        out.degrees += 180.0
+        out.mirrored = !out.mirrored
+    }
+    out
+}
+
+/// The position of a new picture that shows upright in a box.
+fn picture_frame(rect: drawing.Rect, turn: drawing_raster.Orientation) -> str { frame_xml(laid_down(rect, turn)).replace("<a:xfrm>", "<a:xfrm${turn.attributes()}>") }
 
 /// What to cut off a picture so that it fills a box of another shape without stretching. None when it fits.
 fn cover(image: PixelSize, rect: drawing.Rect) -> Option<str> {
@@ -60,20 +85,6 @@ fn cover(image: PixelSize, rect: drawing.Rect) -> Option<str> {
     }
     let cut = whole_text((1.0 - picture / target) / 2.0 * 100000.0)
     .Some("<a:srcRect t=\"$cut\" b=\"$cut\"/>")
-}
-
-/// The types of pictures that PowerPoint shows, by how their files start.
-priv fn picture_type(bytes: Vec<u8>) -> Option<(str, str)> {
-    if bytes.len() < 4 { return .None }
-    let head = (bytes[0].to_u64() << 24) | (bytes[1].to_u64() << 16) | (bytes[2].to_u64() << 8) | bytes[3].to_u64()
-    if head == 0x89504e47 { return .Some(("png", "image/png")) }
-    if head >> 16 == 0xffd8 { return .Some(("jpeg", "image/jpeg")) }
-    if head == 0x47494638 { return .Some(("gif", "image/gif")) }
-    if head >> 16 == 0x424d { return .Some(("bmp", "image/bmp")) }
-    if head == 0x49492a00 || head == 0x4d4d002a { return .Some(("tiff", "image/tiff")) }
-    if head == 0x01000000 { return .Some(("emf", "image/x-emf")) }
-    if head == 0xd7cdc69a { return .Some(("wmf", "image/x-wmf")) }
-    .None
 }
 
 /// The first 24 digits of the hash of some bytes, for the name of a part.
@@ -101,15 +112,35 @@ fn Editor.store_picture(mut ed: Editor, mut a: Args, files: Files) -> StoredImag
 fn Editor.store_picture_bytes(mut ed: Editor, bytes: Vec<u8>) -> StoredImage needs { drawing_fonts.FontFiles } fails { office_files.Error } {
     if bytes.len() > MAX_PICTURE_BYTES { fail error("The picture is larger than 50 MiB.") }
     let own = drawing_pictures.stored(bytes, mut ed.drawer.fonts) catch { drawing_pictures.Error { message } => fail error("The picture cannot be used: $message") }
+    // The notes of a camera say how to turn a photo. PowerPoint only looks at them when it inserts one.
+    let turn = drawing_raster.orientation(bytes)
     let size = PixelSize { w: std.num.max(own.picture.width, 1).to_f64(), h: std.num.max(own.picture.height, 1).to_f64() }
-    let .Some(kind) = picture_type(bytes) else { fail error("PowerPoint cannot show this kind of picture. Use PNG, JPEG, GIF, BMP, TIFF, EMF, or WMF.") }
-    let (extension, mime) = kind
+    if turn.is_sideways() { size = PixelSize { w: size.h, h: size.w } }
+    let .Some(kind) = drawing_raster.picture_type(bytes) else {
+        // PowerPoint doesn't know the format, such as WebP or SVG.
+        let made = drawing_raster.encode_png(drawing_raster.upright(own.picture, turn)) catch { drawing_raster.Error { message } => fail error("The picture cannot be used: $message") }
+        return StoredImage { part: ed.store_file(made, "png", "image/png")?, size, turn: drawing_raster.Orientation {} }
+    }
+    StoredImage { part: ed.store_file(bytes, kind.extension(), kind.content_type())?, size, turn }
+}
+
+/// Puts the file of a picture into the presentation, once, and gives its part.
+fn Editor.store_file(mut ed: Editor, bytes: Vec<u8>, extension: str, mime: str) -> str fails { office_files.Error } {
     let part = "ppt/media/image-${digest_of(bytes)}.$extension"
     if !ed.deck.package.has(part) {
         ed.deck.package.set(part, bytes)
         ed.deck.package.set_default_type(extension, mime)?
     }
-    StoredImage { part, size }
+    part
+}
+
+/// Stores a picture for a place that can't turn it. A photo that lies on its side is stored upright, as another file.
+fn Editor.store_upright(mut ed: Editor, bytes: Vec<u8>) -> StoredImage needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let turn = drawing_raster.orientation(bytes)
+    if turn.is_plain() || bytes.len() > MAX_PICTURE_BYTES { return ed.store_picture_bytes(bytes)? }
+    let own = drawing_pictures.stored(bytes, mut ed.drawer.fonts) catch { drawing_pictures.Error { message } => fail error("The picture cannot be used: $message") }
+    let made = drawing_raster.encode_png(drawing_raster.upright(own.picture, turn)) catch { drawing_raster.Error { message } => fail error("The picture cannot be used: $message") }
+    ed.store_picture_bytes(made)?
 }
 
 /// Puts an element into another one that may be written without content.
@@ -136,7 +167,7 @@ fn Editor.fill(mut ed: Editor, part: str, value: std.json.Value, files: Files) -
     if a.text("picture")? is .Some(path) {
         let bytes = file_of(files, path, "picture")?
         a.finish()?
-        let own = ed.store_picture_bytes(bytes)?
+        let own = ed.store_upright(bytes)?
         let id = ed.deck.package.relate(part, "image", .Part(own.part))?
         return "<a:blipFill dpi=\"0\" rotWithShape=\"1\"><a:blip r:embed=\"${quoted(id)}\"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch></a:blipFill>"
     }
@@ -432,7 +463,7 @@ fn Editor.free_place(ed: Editor, mut a: Args, size: PixelSize) -> drawing.Rect f
 fn Editor.add_picture(mut ed: Editor, map: std.json.Value, mut a: Args, files: Files) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
     let slide = ed.slide(map, mut a)?
     let picture = ed.store_picture(mut a, files)?
-    let link = ed.deck.package.relate(slide.part, "image", .Part(picture.part))?
+    let link = ed.deck.package.relate(slide.part, "image", .Part(picture.part.clone()))?
     let wanted = a.choice("fit", ["contain", "cover", "stretch"])?
     let place: Option<PictureSpot> = .None
     if given(map, a.see("placeholder")) is .Some(value) {
@@ -447,13 +478,13 @@ fn Editor.add_picture(mut ed: Editor, map: std.json.Value, mut a: Args, files: F
     let fit = wanted ?? if own.old.is_some() { "cover" } else { "contain" }
     let crop = "<a:srcRect/>"
     let rect = own.rect
-    if fit == "cover" { crop = cover(picture.size, rect) ?? crop } else if fit == "contain" {
+    if fit == "cover" { crop = cover(picture.raw_size(), laid_down(rect, picture.turn)) ?? crop } else if fit == "contain" {
         let scale = std.f64.min(rect.w / picture.size.w, rect.h / picture.size.h)
         let (w, h) = (picture.size.w * scale, picture.size.h * scale)
         rect = drawing.Rect.new(rect.x + (rect.w - w) / 2.0, rect.y + (rect.h - h) / 2.0, w, h)
     }
     if own.old is .Some(old) { ed.remove_shape(old)? }
-    let spot = ed.add_named(slide.part, "<p:pic><p:nvPicPr><p:cNvPr id=\"$id\" name=\"Picture $id\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr>${own.role}</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed=\"${quoted(link)}\"/>$crop<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${frame_xml(rect)}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>", mut a)?
+    let spot = ed.add_named(slide.part, "<p:pic><p:nvPicPr><p:cNvPr id=\"$id\" name=\"Picture $id\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr>${own.role}</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed=\"${quoted(link)}\"/>$crop<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>${picture_frame(rect, picture.turn)}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>", mut a)?
     ed.placed(spot)?
 }
 
@@ -462,9 +493,26 @@ fn Editor.replace_picture(mut ed: Editor, map: std.json.Value, mut a: Args, file
     if !ed.deck.package.trees[spot.tree].is(spot.node, "pic") { fail error("This shape is not a picture. Use add_picture.") }
     let links = links_in(ed.deck.package.trees[spot.tree], spot.node)
     let picture = ed.store_picture(mut a, files)?
-    let link = ed.deck.package.relate(spot.part, "image", .Part(picture.part))?
+    let link = ed.deck.package.relate(spot.part, "image", .Part(picture.part.clone()))?
     let rect = (ed.placed_of(spot)? ?? fail hidden_shape(spot.id)).rect
-    let crop = cover(picture.size, rect)
+    let old = turn_in(ed.deck.package.trees[spot.tree], spot.node)
+    let turn = drawing_raster.turned_for(picture.turn, ed.turn_of_photo(spot), old.degrees, old.mirrored)
+    if turn.swaps_sides {
+        rect = laid_down(rect, drawing_raster.Orientation { degrees: 90 })
+        ed.resize(spot, Move { x: .Some(rect.x), y: .Some(rect.y), width: .Some(rect.w), height: .Some(rect.h) })?
+    }
+    if turn.mirrored != old.mirrored || std.f64.abs(turn.degrees - std.f64.rem_euclid(old.degrees, 360.0)) > 0.001 {
+        ed.change(spot) { mut x, shape =>
+            try {
+                let look = look_of(mut x, shape)?
+                let frame = x.ensure_first(look, "a:xfrm")
+                x.remove_attr(frame, "flipV")
+                if turn.mirrored { x.set_attr(frame, "flipH", "1") } else { x.remove_attr(frame, "flipH") }
+                if turn.degrees == 0.0 { x.remove_attr(frame, "rot") } else { x.set_attr(frame, "rot", "${(turn.degrees * 60_000.0).round().to_i64()}") }
+            }
+        }?
+    }
+    let crop = cover(picture.raw_size(), rect)
     ed.change(spot) { mut x, shape =>
         try {
             let fill = x.child(shape, "blipFill") ?? fail error("The picture has no image.")

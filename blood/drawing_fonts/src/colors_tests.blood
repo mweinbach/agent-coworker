@@ -106,6 +106,22 @@ test "paints of a glyph become steps" {
     }
 }
 
+test "paints that mix their colors are one group" {
+    provide { std.sys.SystemFs } {
+        // The first paint is 8 bytes from the start, the one below it follows.
+        for (mode, wanted) in [(13u8, drawing.Blend.Screen), (23, .Multiply), (27, .Luminosity)] {
+            let mix: Vec<u8> = [32, 0, 0, 8, mode, 0, 0, (8 + RED_PAINT.len + 6).to_u8()]
+            for _ in 0..2 { for c in in_glyph(RED_PAINT) { mix.push(c) } }
+            let steps = steps_of(paint_table(mix, []), 1)?
+            assert steps.len() == 1
+            let .Group(g) = steps[0] else { assert false; return }
+            assert g.isolated && g.ops.len() == 2 && fill_of(g.ops[0]) == .Some(.Solid(RED))
+            let .Group(over) = g.ops[1] else { assert false; return }
+            assert over.blend == wanted && over.ops.len() == 1
+        }
+    }
+}
+
 test "a paint that is in itself ends" {
     provide { std.sys.SystemFs } {
         // A layer list whose layers are the whole list, twice each.

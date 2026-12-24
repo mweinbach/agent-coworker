@@ -3,7 +3,7 @@
 namespace slide_edit
 
 /// Elements with the names of their children in order. Names with a bar between them share a place.
-priv const ORDERS: [(str, str); 44] = [
+priv const ORDERS: [(str, str); 48] = [
     ("sld", "cSld clrMapOvr transition timing extLst"),
     ("sldLayout", "cSld clrMapOvr transition timing hf extLst"),
     ("sldMaster", "cSld clrMap sldLayoutIdLst transition timing hf txStyles extLst"),
@@ -39,8 +39,12 @@ priv const ORDERS: [(str, str); 44] = [
     ("tcPr", "lnL lnR lnT lnB lnTlToBr lnBlToTr cell3D noFill|solidFill|gradFill|blipFill|pattFill|grpFill headers extLst"),
     ("timing", "tnLst bldLst extLst"),
     ("cTn", "stCondLst endCondLst endSync iterate childTnLst subTnLst"),
-    ("chartSpace", "date1904 lang roundedCorners AlternateContent style clrMapOvr pivotSource protection chart spPr txPr externalData printSettings userShapes extLst"),
-    ("plotArea", "layout barChart|bar3DChart|lineChart|line3DChart|areaChart|pieChart|doughnutChart|scatterChart catAx|valAx|dateAx|serAx dTable spPr extLst"),
+    ("chartSpace", "chartData date1904 lang roundedCorners AlternateContent style clrMapOvr pivotSource protection chart spPr txPr externalData printSettings userShapes extLst"),
+    ("plotArea", "plotAreaRegion axis layout barChart|bar3DChart|lineChart|line3DChart|areaChart|pieChart|doughnutChart|scatterChart catAx|valAx|dateAx|serAx dTable spPr extLst"),
+    ("chartData", "externalData data extLst"),
+    ("plotAreaRegion", "plotSurface series extLst"),
+    ("series", "tx spPr valueColors valueColorPositions dataPt dataLabels dataId layoutPr axisId extLst"),
+    ("axis", "catScaling|valScaling title units majorGridlines minorGridlines majorTickMarks minorTickMarks tickLabels numFmt spPr txPr extLst"),
     ("legend", "legendPos legendEntry layout overlay spPr txPr extLst"),
     ("barChart", "barDir grouping varyColors ser dLbls gapWidth overlap serLines axId extLst"),
     ("lineChart", "grouping varyColors ser dLbls dropLines hiLowLines upDownBars marker smooth axId extLst"),
@@ -66,7 +70,7 @@ fn order_fault(x: office_files.Xml, e: office_files.NodeId, order: str) -> str {
         let found: Option<u64> = .None
         for i in 0..places.len() { for one in places[i].split("|") { if one == name { found = .Some(i) } } }
         // Transitions are wrapped as a whole, and what comes from others isn't for this to judge.
-        let .Some(place) = found else { if !is_one_of(x.full_name(own), ["p:$name", "a:$name", "c:$name"]) { continue }
+        let .Some(place) = found else { if !is_one_of(x.full_name(own), ["p:$name", "a:$name", "c:$name", "cx:$name"]) { continue }
             return "<${x.local(e)}> has a <$name>"
         }
         if place < now { return "<$name> comes too late in <${x.local(e)}>" }

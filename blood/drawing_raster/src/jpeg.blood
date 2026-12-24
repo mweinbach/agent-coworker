@@ -1,0 +1,592 @@
+/// JPEG files that the package `image` doesn't read: those with 12 bits, those whose colors share pixels in odd ways, and
+/// those whose four inks are wanted as they are.
+namespace drawing_raster
+
+/// All samples of one JPEG together. More would take too much memory.
+const MAX_SAMPLES: u64 = 192 * 1024 * 1024
+const MAX_SCANS: u64 = 200
+/// How many blocks all scans together may go through.
+const MAX_BLOCK_VISITS: u64 = 100 * 1024 * 1024
+
+/// Where the numbers of a block are, which are written from the coarse to the fine ones.
+const ZIGZAG: [u64; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// One color of a JPEG.
+struct Plane {
+    id: u8
+    /// How many blocks it has in a unit.
+    across: u64
+    down: u64
+    table: u64
+    /// Blocks in a row and a column, also those that only fill the last unit.
+    wide: u64
+    high: u64
+    /// Those that show something.
+    own_wide: u64
+    own_high: u64
+    /// The pixels that show something.
+    width: u64
+    height: u64
+    samples: Vec<u16>
+    /// The numbers of all blocks, when several scans make them.
+    numbers: Vec<i16>
+    steps: Option<[u16; 64]> = .None
+    dc: u64 = 0
+    ac: u64 = 0
+    last: i32 = 0
+}
+
+/// A JPEG with its colors as they are stored.
+struct RawJpeg {
+    width: u64
+    height: u64
+    planes: Vec<Plane>
+    most_across: u64
+    most_down: u64
+    /// The largest sample.
+    top: u32
+    /// What a program of Adobe says about the colors.
+    adobe: Option<u8>
+    is_jfif: bool
+}
+
+/// Codes with a table for the short ones.
+struct QuickCodes { short: Vec<u16>, codes: Codes }
+
+fn QuickCodes.new(codes: Codes) -> QuickCodes {
+    let short: Vec<u16> = Vec.filled(512, 0u16)
+    let (code, index): (u64, u64) = (0, 0)
+    for i in 0..9 {
+        let bits = i + 1
+        for _ in 0..codes.counts[i] {
+            if code >= 1u64 << bits || index >= codes.symbols.len() { break }
+            let from = code << (9 - bits)
+            for k in from..from + (1u64 << (9 - bits)) { short[k] = (bits.to_u16() << 8) | codes.symbols[index].to_u16() }
+            code += 1
+            index += 1
+        }
+        code = code << 1
+    }
+    QuickCodes { short, codes: codes.clone() }
+}
+
+/// The bits of a scan, up to the next marker. After them come zeros.
+@derive(Copy)
+struct JpegBits { data: [u8], at: u64, buffer: u64, have: u64, missing: u64 }
+
+fn JpegBits.need(mut b: JpegBits, count: u64) {
+    while b.have < count {
+        let byte: u64 = 0
+        if b.at < b.data.len && !(b.data[b.at] == 0xff && (b.at + 1 >= b.data.len || b.data[b.at + 1] != 0)) {
+            byte = b.data[b.at].to_u64()
+            b.at += if byte == 0xff { 2 } else { 1 }
+        } else {
+            b.missing += 8
+        }
+        b.buffer = ((b.buffer & 0xffff_ffff_ffff) << 8) | byte
+        b.have += 8
+    }
+}
+
+/// Whether bits were read that aren't there.
+fn JpegBits.is_over(b: JpegBits) -> bool { b.missing > b.have }
+
+fn JpegBits.take(mut b: JpegBits, count: u64) -> u32 {
+    if count == 0 { return 0 }
+    b.need(count)
+    b.have -= count
+    ((b.buffer >> b.have) & ((1u64 << count) - 1)).to_u32()
+}
+
+fn JpegBits.symbol(mut b: JpegBits, codes: QuickCodes) -> u32 {
+    b.need(16)
+    let found = codes.short[(b.buffer >> (b.have - 9)) & 511]
+    if found != 0 {
+        b.have -= found.to_u64() >> 8
+        return found.to_u32() & 255
+    }
+    let (code, first, index): (u32, u32, u32) = (0, 0, 0)
+    for i in 0..16 {
+        code = (code << 1) | b.take(1)
+        let count = codes.codes.counts[i].to_u32()
+        if code >= first && code < first + count {
+            let at = (index + code - first).to_u64()
+            if at < codes.codes.symbols.len() { return codes.codes.symbols[at].to_u32() }
+            break
+        }
+        index += count
+        first = (first + count) << 1
+    }
+    // No such code: nothing after it can be read.
+    b.missing = 1_000_000
+    0
+}
+
+@inline
+fn bit_value(at: u32) -> i32 { (1u32 << at).to_i32() }
+
+/// A number of `count` bits, of which the lower half stands for those below zero.
+fn JpegBits.signed(mut b: JpegBits, count: u64) -> i32 {
+    if count == 0 { return 0 }
+    let value = b.take(count).to_i32()
+    if value < bit_value(count.to_u32() - 1) { value - bit_value(count.to_u32()) + 1 } else { value }
+}
+
+/// Goes to the start of the next part after a marker for a new start. False when there's none.
+fn JpegBits.restart(mut b: JpegBits) -> bool {
+    let at = b.at
+    while at + 1 < b.data.len && !(b.data[at] == 0xff && b.data[at + 1] >= 0xd0 && b.data[at + 1] <= 0xd7) { at += 1 }
+    if at + 1 >= b.data.len { return false }
+    b.at = at + 2
+    b.buffer = 0
+    b.have = 0
+    b.missing = 0
+    true
+}
+
+/// What a scan has: which numbers of the blocks, and which of their bits.
+@derive(Copy)
+struct ScanPart { first: u64, last: u64, high: u32, low: u32 }
+
+fn jpeg_failure(message: str) -> Error { Error { message: message.clone() } }
+
+/// Reads the samples of a JPEG with 8 or 12 bits. A cut one has what is left.
+fn read_jpeg(data: [u8]) -> RawJpeg fails { Error } {
+    // At most one.
+    let made: Vec<RawJpeg> = []
+    let steps: Vec<Option<[u16; 64]>> = [.None, .None, .None, .None]
+    let tables: Vec<Codes> = []
+    for _ in 0..8 { tables.push(Codes { counts: [0; 16], symbols: [] }) }
+    let (interval, scans, visits, at): (u64, u64, u64, u64) = (0, 0, 0, 2)
+    let (progressive, is_jfif) = (false, false)
+    let adobe: Option<u8> = .None
+    while at + 4 <= data.len {
+        if data[at] != 0xff { break }
+        let marker = data[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        if marker == 0xd9 { break }
+        let size = big_u16(data, at + 2)
+        if size < 2 || at + 2 + size > data.len { break }
+        let part = data[at + 4..at + 2 + size]
+        at += 2 + size
+        match marker {
+            0xc4 => if !read_codes(part, mut tables) { break }
+            0xdb => read_steps(part, mut steps)
+            0xdd => if part.len >= 2 { interval = big_u16(part, 0) }
+            0xe0 => if part.len >= 5 && std.bytes.eq(part[0..5], b"JFIF\x00") { is_jfif = true }
+            0xee => if part.len >= 12 && std.bytes.eq(part[0..5], b"Adobe") { adobe = .Some(part[11]) }
+            0xc0 | 0xc1 | 0xc2 => {
+                if !made.is_empty() { break }
+                progressive = marker == 0xc2
+                made.push(read_frame(part, progressive)?)
+            }
+            0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xcb | 0xcd | 0xce | 0xcf => { fail jpeg_failure("JPEG pictures that are stored without a loss or in layers are not supported.") }
+            0xc9 | 0xca => { fail jpeg_failure("JPEG pictures with arithmetic coding are not supported.") }
+            0xda => {
+                let end = scan_end(data, at)
+                if made.is_empty() { fail jpeg_failure(DAMAGED) }
+                for p in made[0].planes { visits += p.wide * p.high }
+                scans += 1
+                if scans > MAX_SCANS || visits > MAX_BLOCK_VISITS { fail jpeg_failure(DAMAGED) }
+                if !read_scan(mut made[0], data[at..end], part, tables, steps, interval, progressive) && scans == 1 { fail jpeg_failure(DAMAGED) }
+                at = end
+            }
+            _ => {}
+        }
+    }
+    let .Some(j) = made.try_pop() else { fail jpeg_failure(DAMAGED) }
+    if scans == 0 { fail jpeg_failure(DAMAGED) }
+    j.adobe = adobe
+    j.is_jfif = is_jfif
+    if progressive { for p in mut j.planes { finish_plane(mut p, j.top) } }
+    j
+}
+
+fn read_steps(part: [u8], mut steps: Vec<Option<[u16; 64]>>) {
+    let at: u64 = 0
+    while at < part.len {
+        let (size, id): (u64, u64) = (if part[at] >> 4 == 0 { 1 } else { 2 }, part[at].to_u64() & 15)
+        at += 1
+        if id > 3 || at + 64 * size > part.len { return }
+        let own: [u16; 64] = [0; 64]
+        for i in 0..64 { own[ZIGZAG[i]] = if size == 1 { part[at + i].to_u16() } else { big_u16(part, at + i * 2).to_u16() } }
+        steps[id] = .Some(own)
+        at += 64 * size
+    }
+}
+
+fn read_frame(part: [u8], progressive: bool) -> RawJpeg fails { Error } {
+    if part.len < 6 || part.len < 6 + part[5].to_u64() * 3 { fail jpeg_failure(DAMAGED) }
+    let (bits, height, width, count) = (part[0], big_u16(part, 1), big_u16(part, 3), part[5].to_u64())
+    if bits != 8 && bits != 12 { fail Error { message: "JPEG pictures with $bits bits are not supported." } }
+    if count != 1 && count != 3 && count != 4 { fail Error { message: "JPEG pictures with $count colors are not supported." } }
+    check_size(width, height)?
+    let (most_across, most_down): (u64, u64) = (1, 1)
+    for i in 0..count {
+        let sides = part[7 + i * 3].to_u64()
+        if sides >> 4 == 0 || sides >> 4 > 4 || sides & 15 == 0 || sides & 15 > 4 { fail jpeg_failure(DAMAGED) }
+        most_across = std.num.max(most_across, sides >> 4)
+        most_down = std.num.max(most_down, sides & 15)
+    }
+    let units = ((width + most_across * 8 - 1) / (most_across * 8), (height + most_down * 8 - 1) / (most_down * 8))
+    let planes: Vec<Plane> = []
+    let all: u64 = 0
+    for i in 0..count {
+        let (across, down) = (part[7 + i * 3].to_u64() >> 4, part[7 + i * 3].to_u64() & 15)
+        all += units.0 * units.1 * across * down * 64
+        if all > MAX_SAMPLES { fail Error { message: "The picture size ${width}x${height} is not supported." } }
+        // A picture of one color has no units of several blocks, whatever it says.
+        let own = ((width * across + most_across - 1) / most_across, (height * down + most_down - 1) / most_down)
+        let (wide, high) = (units.0 * across, units.1 * down)
+        planes.push(Plane {
+            id: part[6 + i * 3], across, down, table: part[8 + i * 3].to_u64() & 3, wide, high, own_wide: (own.0 + 7) / 8, own_high: (own.1 + 7) / 8,
+            width: own.0, height: own.1, samples: Vec.filled(wide * high * 64, 0u16), numbers: if progressive { Vec.filled(wide * high * 64, 0i16) } else { [] },
+        })
+    }
+    RawJpeg { width, height, planes, most_across, most_down, top: if bits == 8 { 255 } else { 4095 }, adobe: .None, is_jfif: false }
+}
+
+/// Reads one scan. False when it makes no sense.
+fn read_scan(
+    mut j: RawJpeg, data: [u8], head: [u8], tables: [Codes], steps: [Option<[u16; 64]>], interval: u64, progressive: bool,
+) -> bool {
+    if head.len < 1 { return false }
+    let count = head[0].to_u64()
+    if count == 0 || count > 4 || head.len < 4 + count * 2 { return false }
+    let which: Vec<u64> = []
+    for i in 0..count {
+        for at in 0..j.planes.len() {
+            if j.planes[at].id != head[1 + i * 2] || which.contains(at) { continue }
+            which.push(at)
+            j.planes[at].dc = head[2 + i * 2].to_u64() >> 4 & 3
+            j.planes[at].ac = 4 + (head[2 + i * 2].to_u64() & 3)
+            if j.planes[at].steps.is_none() { j.planes[at].steps = steps[j.planes[at].table] }
+            break
+        }
+    }
+    if which.len() != count { return false }
+    let tail = 1 + count * 2
+    let part = ScanPart { first: head[tail].to_u64(), last: head[tail + 1].to_u64(), high: head[tail + 2].to_u32() >> 4, low: head[tail + 2].to_u32() & 15 }
+    if progressive && (part.first > part.last || part.last > 63 || part.first > 0 && count > 1 || part.low > 13 || part.first == 0 && part.last > 0) { return false }
+    let quick: Vec<QuickCodes> = [QuickCodes.new(t) for t in tables]
+    let is_alone = count == 1
+    let units = if is_alone {
+        let p = j.planes[which[0]]
+        (p.own_wide, p.own_high)
+    } else {
+        ((j.width + j.most_across * 8 - 1) / (j.most_across * 8), (j.height + j.most_down * 8 - 1) / (j.most_down * 8))
+    }
+    let bits = JpegBits { data, at: 0, buffer: 0, have: 0, missing: 0 }
+    let zeros: u32 = 0
+    for p in mut j.planes { p.last = 0 }
+    let top = j.top
+    for unit in 0..units.0 * units.1 {
+        if interval > 0 && unit > 0 && unit % interval == 0 {
+            if bits.restart() { for p in mut j.planes { p.last = 0 } }
+            zeros = 0
+        }
+        let (x, y) = (unit % units.0, unit / units.0)
+        for at in which {
+            let (across, down): (u64, u64) = if is_alone { (1, 1) } else { (j.planes[at].across, j.planes[at].down) }
+            let (dc, ac) = (j.planes[at].dc, j.planes[at].ac)
+            for row in 0..down {
+                for column in 0..across {
+                    let block = (y * down + row) * j.planes[at].wide + x * across + column
+                    if progressive {
+                        if !bits.is_over() { read_part(mut bits, mut j.planes[at], block * 64, quick[if part.first == 0 { dc } else { ac }], part, mut zeros) }
+                    } else {
+                        read_block(mut bits, mut j.planes[at], block, quick[dc], quick[ac], top)
+                    }
+                }
+            }
+        }
+        // Nothing at all is there.
+        if unit == 0 && bits.is_over() { return false }
+    }
+    true
+}
+
+/// Reads a whole block, and writes its pixels. One that isn't there has the color of the one before.
+fn read_block(mut bits: JpegBits, mut p: Plane, block: u64, dc: QuickCodes, ac: QuickCodes, top: u32) {
+    let numbers: [f32; 64] = [0.0; 64]
+    let steps = p.steps ?? [1; 64]
+    let is_flat = true
+    if !bits.is_over() {
+        let size = bits.symbol(dc).to_u64()
+        let step = bits.signed(std.num.min(size, 16))
+        if !bits.is_over() { p.last = std.num.clamp(p.last + step, -65536, 65535) }
+        let k: u64 = 1
+        while k < 64 && !bits.is_over() {
+            let symbol = bits.symbol(ac)
+            let (run, size) = (symbol.to_u64() >> 4, symbol.to_u64() & 15)
+            if size == 0 {
+                if run != 15 { break }
+                k += 16
+                continue
+            }
+            k += run
+            if k > 63 { break }
+            let at = ZIGZAG[k]
+            let value = bits.signed(size)
+            if bits.is_over() { break }
+            numbers[at] = (value * steps[at].to_i32()).to_f32()
+            is_flat = false
+            k += 1
+        }
+    }
+    numbers[0] = p.last.to_f32() * steps[0].to_f32()
+    put_block(mut p, block, mut numbers, is_flat, top)
+}
+
+/// Reads what one of several scans says about a block.
+fn read_part(mut bits: JpegBits, mut p: Plane, start: u64, codes: QuickCodes, part: ScanPart, mut zeros: u32) {
+    if part.first == 0 {
+        if part.high > 0 {
+            if bits.take(1) == 1 { p.numbers[start] = p.numbers[start] | bit_value(part.low).to_i16() }
+            return
+        }
+        let size = bits.symbol(codes).to_u64()
+        let step = bits.signed(std.num.min(size, 16))
+        if bits.is_over() { return }
+        p.last = std.num.clamp(p.last + step, -65536, 65535)
+        p.numbers[start] = small_number(p.last * bit_value(part.low))
+        return
+    }
+    if part.high == 0 {
+        if zeros > 0 {
+            zeros -= 1
+            return
+        }
+        let k = part.first
+        while k <= part.last {
+            let symbol = bits.symbol(codes)
+            let (run, size) = (symbol.to_u64() >> 4, symbol.to_u64() & 15)
+            if size == 0 && run < 15 {
+                zeros = (1u32 << run.to_u32()) - 1 + bits.take(run)
+                return
+            }
+            k += run
+            let value = bits.signed(size)
+            if bits.is_over() { return }
+            if size > 0 && k <= part.last { p.numbers[start + ZIGZAG[k]] = small_number(value * bit_value(part.low)) }
+            k += 1
+        }
+        return
+    }
+    refine_part(mut bits, mut p, start, codes, part, mut zeros)
+}
+
+fn small_number(value: i32) -> i16 { std.num.clamp(value, -32768, 32767).to_i16() }
+
+/// One more bit for the numbers of a block that aren't zero, and those that are new.
+fn refine_part(mut bits: JpegBits, mut p: Plane, start: u64, codes: QuickCodes, part: ScanPart, mut zeros: u32) {
+    let step = bit_value(part.low)
+    let k = part.first
+    if zeros == 0 {
+        while k <= part.last && !bits.is_over() {
+            let symbol = bits.symbol(codes)
+            let (run, size) = (symbol.to_u64() >> 4, symbol.to_u64() & 15)
+            let fresh: i32 = 0
+            if size == 0 {
+                if run < 15 {
+                    zeros = (1u32 << run.to_u32()) + bits.take(run)
+                    break
+                }
+            } else {
+                fresh = if bits.take(1) == 1 { step } else { -step }
+            }
+            while k <= part.last {
+                let at = start + ZIGZAG[k]
+                k += 1
+                if p.numbers[at] != 0 {
+                    refine_number(mut bits, mut p.numbers[at], step)
+                } else {
+                    if run == 0 {
+                        if fresh != 0 && !bits.is_over() { p.numbers[at] = small_number(fresh) }
+                        break
+                    }
+                    run -= 1
+                }
+            }
+        }
+    }
+    if zeros > 0 {
+        while k <= part.last {
+            let at = start + ZIGZAG[k]
+            if p.numbers[at] != 0 { refine_number(mut bits, mut p.numbers[at], step) }
+            k += 1
+        }
+        zeros -= 1
+    }
+}
+
+fn refine_number(mut bits: JpegBits, mut value: i16, step: i32) {
+    if bits.take(1) == 0 || bits.is_over() { return }
+    let own = value.to_i32()
+    value = small_number(if own > 0 { own + step } else { own - step })
+}
+
+/// Turns the numbers of all scans into pixels.
+fn finish_plane(mut p: Plane, top: u32) {
+    let steps = p.steps ?? [1; 64]
+    for block in 0..p.wide * p.high {
+        let numbers: [f32; 64] = [0.0; 64]
+        let is_flat = true
+        for i in 0..64 {
+            let value = p.numbers[block * 64 + i]
+            if value == 0 { continue }
+            numbers[i] = value.to_f32() * steps[i].to_f32()
+            if i > 0 { is_flat = false }
+        }
+        put_block(mut p, block, mut numbers, is_flat, top)
+    }
+    p.numbers = []
+}
+
+/// The inverse cosine transform of a block, into the samples of its color.
+fn put_block(mut p: Plane, block: u64, mut numbers: [f32; 64], is_flat: bool, top: u32) {
+    let stride = p.wide * 8
+    let start = block / p.wide * 8 * stride + block % p.wide * 8
+    let (middle, most) = (((top + 1) / 2).to_f32(), top.to_f32())
+    if is_flat {
+        let value = sample_from(numbers[0] / 8.0 + middle, most)
+        for y in 0..8 { for x in 0..8 { p.samples[start + y * stride + x] = value } }
+        return
+    }
+    for i in 0..8 { cosine_line(mut numbers, i, 8) }
+    for i in 0..8 { cosine_line(mut numbers, i * 8, 1) }
+    for y in 0..8 { for x in 0..8 { p.samples[start + y * stride + x] = sample_from(numbers[y * 8 + x] + middle, most) } }
+}
+
+@inline
+fn sample_from(value: f32, most: f32) -> u16 { if value > 0.0 { (std.num.min(value, most) + 0.5).to_u16() } else { 0 } }
+
+/// One row or column of a block.
+@inline
+fn cosine_line(mut n: [f32; 64], at: u64, step: u64) {
+    let (s0, s1, s2, s3) = (n[at], n[at + step], n[at + 2 * step], n[at + 3 * step])
+    let (s4, s5, s6, s7) = (n[at + 4 * step], n[at + 5 * step], n[at + 6 * step], n[at + 7 * step])
+    let (p0, p1) = ((s0 + s4) * 0.353_553_39, (s0 - s4) * 0.353_553_39)
+    let (p2, p3) = (s2 * 0.461_939_77 + s6 * 0.191_341_72, s2 * 0.191_341_72 - s6 * 0.461_939_77)
+    let (e0, e1, e2, e3) = (p0 + p2, p1 + p3, p1 - p3, p0 - p2)
+    let o0 = s1 * 0.490_392_64 + s3 * 0.415_734_81 + s5 * 0.277_785_12 + s7 * 0.097_545_16
+    let o1 = s1 * 0.415_734_81 - s3 * 0.097_545_16 - s5 * 0.490_392_64 - s7 * 0.277_785_12
+    let o2 = s1 * 0.277_785_12 - s3 * 0.490_392_64 + s5 * 0.097_545_16 + s7 * 0.415_734_81
+    let o3 = s1 * 0.097_545_16 - s3 * 0.277_785_12 + s5 * 0.415_734_81 - s7 * 0.490_392_64
+    n[at] = e0 + o0
+    n[at + step] = e1 + o1
+    n[at + 2 * step] = e2 + o2
+    n[at + 3 * step] = e3 + o3
+    n[at + 4 * step] = e3 - o3
+    n[at + 5 * step] = e2 - o2
+    n[at + 6 * step] = e1 - o1
+    n[at + 7 * step] = e0 - o0
+}
+
+/// Which samples of a color a row or column of pixels takes, and how much of the second one in 256 parts.
+fn places(count: u64, own: u64, share: u64, most: u64) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = Vec.with_capacity(count)
+    for i in 0..count {
+        if share == most {
+            out.push((std.num.min(i, own - 1), 0))
+            continue
+        }
+        // The middle of the pixel among the middles of the samples, in 256 parts.
+        let at = (i * 2 + 1) * share * 128 / most
+        let place = if at > 128 { at - 128 } else { 0 }
+        let first = std.num.min(place / 256, own - 1)
+        out.push((first, if first + 1 < own { (place % 256).to_u32() } else { 0 }))
+    }
+    out
+}
+
+/// One row of a color, with a sample for each pixel.
+fn spread_row(p: Plane, across: [(u64, u32)], down: (u64, u32), mut out: Vec<u32>) {
+    let stride = p.wide * 8
+    let (first, part) = down
+    let above = p.samples[first * stride..(first + 1) * stride]
+    let below = p.samples[(if part > 0 { first + 1 } else { first }) * stride..][0..stride]
+    out.clear()
+    for (at, side) in across {
+        if part == 0 && side == 0 {
+            out.push(above[at].to_u32())
+            continue
+        }
+        let next = if side > 0 { at + 1 } else { at }
+        let one = above[at].to_u32() * (256 - side) + above[next].to_u32() * side
+        let two = below[at].to_u32() * (256 - side) + below[next].to_u32() * side
+        out.push((one * (256 - part) + two * part + 32768) >> 16)
+    }
+}
+
+/// Whether the three colors are red, green and blue, and not a light and two colors.
+fn RawJpeg.is_rgb(j: RawJpeg) -> bool {
+    if j.adobe is .Some(way) { return way == 0 }
+    !j.is_jfif && j.planes[0].id == 'R' && j.planes[1].id == 'G' && j.planes[2].id == 'B'
+}
+
+/// Gives each row as numbers from 0 to 255: one for gray, or red, green and blue, or how much there is of four inks.
+fn RawJpeg.rows(j: RawJpeg, put: (u64, [u8]) -> ()) {
+    let count = j.planes.len()
+    let across: Vec<Vec<(u64, u32)>> = []
+    let down: Vec<Vec<(u64, u32)>> = []
+    let lines: Vec<Vec<u32>> = []
+    for p in j.planes {
+        across.push(places(j.width, p.width, p.across, j.most_across))
+        down.push(places(j.height, p.height, p.down, j.most_down))
+        lines.push([])
+    }
+    let scale: f32 = 255.0 / j.top.to_f32()
+    let middle = ((j.top + 1) / 2).to_f32()
+    let is_mixed = if count == 4 { j.adobe is .Some(2) } else { count == 3 && !j.is_rgb() }
+    // Programs of Adobe write 0 for full ink.
+    let is_inverted = count == 4 && j.adobe.is_some()
+    let row = Vec.zeroed_u8(j.width * count)
+    for y in 0..j.height {
+        for i in 0..count { spread_row(j.planes[i], across[i], down[i][y], mut lines[i]) }
+        for x in 0..j.width {
+            if is_mixed {
+                let light = lines[0][x].to_f32()
+                let (blue, red) = (lines[1][x].to_f32() - middle, lines[2][x].to_f32() - middle)
+                row[x * count] = byte_near((light + 1.402 * red) * scale)
+                row[x * count + 1] = byte_near((light - 0.344_136 * blue - 0.714_136 * red) * scale)
+                row[x * count + 2] = byte_near((light + 1.772 * blue) * scale)
+                if count == 4 { row[x * count + 3] = byte_near(lines[3][x].to_f32() * scale) }
+            } else {
+                for i in 0..count { row[x * count + i] = if j.top == 255 { std.num.min(lines[i][x], 255).to_u8() } else { byte_near(lines[i][x].to_f32() * scale) } }
+            }
+            if is_inverted { for i in 0..4 { if !is_mixed || i == 3 { row[x * 4 + i] = 255 - row[x * 4 + i] } } }
+        }
+        put(y, row)
+    }
+}
+
+@inline
+fn byte_near(value: f32) -> u8 { if value > 0.0 { std.num.min(value + 0.5, 255.0).to_u8() } else { 0 } }
+
+/// The pixels. Without a profile for its inks, those are thought to let light through one after the other.
+fn RawJpeg.picture(j: RawJpeg, move inks: Option<ColorMap>) -> drawing.Picture {
+    let count = j.planes.len()
+    let out = Vec.zeroed_u8(j.width * j.height * 4)
+    let maps: Vec<ColorMap> = []
+    if move inks is .Some(map) && map.channels == count { maps.push(map) }
+    j.rows() { y, row =>
+        for x in 0..j.width {
+            let to = (y * j.width + x) * 4
+            let own: [u8; 4] = [255; 4]
+            for i in 0..4 { own[i] = row[x * count + (if count == 1 { 0 } else { std.num.min(i, count - 1) })] }
+            let made: [u8; 3] = if !maps.is_empty() { maps[0].rgb(own) } else if count == 4 {
+                [part(255 - own[0].to_u32(), 255 - own[3].to_u32()).to_u8(), part(255 - own[1].to_u32(), 255 - own[3].to_u32()).to_u8(), part(255 - own[2].to_u32(), 255 - own[3].to_u32()).to_u8()]
+            } else { [own[0], own[1], own[2]] }
+            for k in 0..3 { out[to + k] = made[k] }
+            out[to + 3] = 255
+        }
+    }
+    drawing.Picture { width: j.width, height: j.height, rgba: out }
+}

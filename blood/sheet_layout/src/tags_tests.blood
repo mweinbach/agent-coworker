@@ -1,0 +1,239 @@
+/// What the pages of a file say that their steps are.
+namespace sheet_layout
+
+fn role_name(t: drawing.Tag) -> str {
+    let name: str = match t.role {
+        .Section => "Section", .Paragraph => "P", .Heading(n) => "H$n", .List(m) => if m == .Bullet { "Bullets" } else { "Numbers" }
+        .ListItem => "Item", .Label => "Label", .Table => "Table", .Row => "Row", .Cell => "Cell"
+        .HeaderCell(s) => match s { .Column => "ColumnHead", .Row => "RowHead", .Both => "Head" }
+        .Figure => "Figure", .Formula => "Formula", .Span => "Span", .Decoration => "Decoration", .PageHeader => "Header", .PageFooter => "Footer"
+        _ => "Other"
+    }
+    let out = name.clone()
+    if t.is_unsure { out.push("?") }
+    if !t.text.is_empty() { out.push("(${t.text})") }
+    if !t.language.is_empty() { out.push("@${t.language}") }
+    if t.columns > 1 || t.rows > 1 { out.push("${t.columns}x${t.rows}") }
+    out
+}
+
+/// A line for each group of steps with tags: the tags from the outside in, and the words right in it.
+fn read_tags(ops: [drawing.Op]) -> Vec<str> {
+    let out: Vec<str> = []
+    read_tags_in(ops, "", mut out)
+    out
+}
+
+fn read_tags_in(ops: [drawing.Op], around: str, mut out: Vec<str>) {
+    let words = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => words.push(run.text)
+            .Link(link) => words.push("<${link.url} ${link.text}>")
+            .Group(g) => {
+                if g.tags.is_empty() && !around.is_empty() && !drawing.has_tags(g.ops) { words.push(words_and_links(g.ops)) } else {
+                    let path = around.clone()
+                    for t in g.tags {
+                        if !path.is_empty() { path.push("/") }
+                        path.push(role_name(t))
+                    }
+                    if !words.is_empty() { out.push("$around: $words"); words = "" }
+                    read_tags_in(g.ops, path, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+    if !drawing.has_tags(ops) || !words.is_empty() { out.push("$around: $words") }
+}
+
+fn words_and_links(ops: [drawing.Op]) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => out.push(run.text)
+            .Link(link) => out.push("<${link.url} ${link.text}>")
+            .Group(g) => out.push(words_and_links(g.ops))
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The tags of pages as in a file with all of them.
+fn told_pages(book: sheet_model.Workbook, pages: [u64]) -> Vec<drawing.LaidOutPage> needs { drawing_fonts.FontFiles } { told_pages_of(book, NoPictures {}, pages) }
+
+fn told_pages_of<S: PictureFiles>(book: sheet_model.Workbook, files: S, pages: [u64]) -> Vec<drawing.LaidOutPage> needs { drawing_fonts.FontFiles } {
+    let fonts = bundled()
+    let printing = Printing.new(book, mut fonts)
+    let pdf = drawing_text.PdfPages.new(pages.len)
+    printing.announce(book, pages, mut pdf)
+    printing.draw(book, mut fonts, files, "book.xlsx", drawing.PageSelection {}, sheet_formulas.Moment {})
+}
+
+/// Without what is the same everywhere.
+fn told(page: drawing.LaidOutPage) -> Vec<str> {
+    [line.replace("Section/", "").replace("Table(Data)/", "") for line in read_tags(page.page.ops) if line != "Section: " && line != ": "]
+}
+
+test "cells are in the rows of a table, also the empty ones" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(3, 3)
+        let sheet = book.sheets[0].clone()
+        sheet.rows.set_value(1, 1, .Empty)
+        sheet.merges.push(sheet_model.Area.new(2, 0, 2, 1))
+        sheet.tables.push(sheet_model.Table { name: "T", area: sheet_model.Area.new(0, 0, 2, 2), header_rows: 1 })
+        sheet.page.header = "&CTop"
+        sheet.page.footer = "&P"
+        sheet.page.headings = true
+        book.sheets[0] = sheet
+        let page = told_pages(book, [0])
+        let lines = told(page[0])
+        assert lines.contains("Row/ColumnHead: r1c1") && lines.contains("Row/ColumnHead: r1c3")
+        assert lines.contains("Row/Cell: r2c1") && lines.contains("Row/Cell: ")
+        assert lines.contains("Row/Cell2x1: r3c1") && lines.contains("Row/Cell: r3c3")
+        assert lines.contains("Header: Top") && lines.contains("Footer: 1") && lines.contains("Decoration: ABC")
+        // One tag for each cell but the joined one.
+        assert [l.clone() for l in lines if l.starts_with("Row/")].len() == 8
+        assert page[0].page.bookmarks.len() == 1 && page[0].page.bookmarks[0].title == "Data"
+    }
+}
+
+test "what several pages show is read once" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(120, 3)
+        book.names.push(title_name("Data!$$1:$$1"))
+        book.sheets[0].merges.push(sheet_model.Area.new(43, 0, 46, 0))
+        let pages = told_pages(book, [0, 1, 2])
+        let (first, second) = (told(pages[0]), told(pages[1]))
+        assert first.contains("Row/ColumnHead: r1c1") && first.contains("Row/Cell1x4: r44c1")
+        assert second.contains("Decoration: r1c1") && second.contains("Decoration: r44c1") && !second.view_of().any({ l => l.contains("ColumnHead") })
+        // The rows of the second page are the next ones of the same table.
+        let numbers: Vec<u64> = []
+        for page in pages { rows_in(page.page.ops, mut numbers) }
+        numbers.sort()
+        numbers.dedup()
+        assert numbers.len() == 120
+        // Only the second page is wanted, so it has the titles.
+        let one = told_pages(book, [1])
+        assert told(one[1]).contains("Row/ColumnHead: r1c1") && !drawing.has_tags(one[0].page.ops)
+        assert one[0].page.bookmarks.is_empty() && one[1].page.bookmarks.len() == 1
+    }
+}
+
+fn rows_in(ops: [drawing.Op], mut out: Vec<u64>) {
+    for op in ops {
+        if op is .Group(g) {
+            for t in g.tags { if t.role == .Row { out.push(t.id) } }
+            rows_in(g.ops, mut out)
+        }
+    }
+}
+
+test "text that runs into the next page belongs to its own cell" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(1, 1)
+        book.sheets[0].rows.set_value(0, 0, .Text("A long text that goes on and on over many columns until it has left the first page, as nothing is in its way, and then it still goes on for some more words"))
+        book.sheets[0].rows.set_value(1, 11, .Text("far"))
+        let pages = told_pages(book, [0, 1])
+        assert pages.len() == 2
+        assert told(pages[0]).view_of().any({ l => l.starts_with("Row/Cell: A long") })
+        assert told(pages[1]).view_of().any({ l => l.starts_with("Decoration: A long") })
+        assert told(pages[1]).contains("Row/Cell: far")
+    }
+}
+
+test "links go to cells, and names are in the outline" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(120, 2)
+        let other = sheet_model.Sheet.named("It's")
+        other.rows.set_value(0, 0, .Text("back"))
+        book.sheets.push(other)
+        book.names.push(sheet_model.DefinedName { name: "Total", formula: "Data!$$B$$100" })
+        book.names.push(sheet_model.DefinedName { name: "Hidden", formula: "Data!$$B$$100", hidden: true })
+        book.names.push(sheet_model.DefinedName { name: "Rate", formula: "0.19" })
+        book.sheets[0].links = [link_at(0, "#'It''s'!A1"), link_at(1, "#Total"), link_at(2, "#Nowhere"), link_at(3, "https://example.com/")]
+        book.sheets[1].links = [link_at(0, "#Data!A5")]
+        book.sheets[1].link_tips = [link_at(0, "To the start")]
+        let fonts = bundled()
+        let printing = Printing.new(book, mut fonts)
+        let pages: Vec<u64> = [i for i in 0..printing.total()]
+        let pdf = drawing_text.PdfPages.new(pages.len())
+        printing.announce(book, pages, mut pdf)
+        let drawn = printing.draw(book, mut fonts, NoPictures {}, "a.xlsx", drawing.PageSelection {}, sheet_formulas.Moment {})
+        let first = told(drawn[0])
+        assert first.contains("Row/Cell: r1c1<#cell 1 0 0 >") && first.contains("Row/Cell: r2c1<#cell 0 99 1 >")
+        assert first.contains("Row/Cell: r3c1<#Nowhere >") && first.contains("Row/Cell: r4c1<https://example.com/ >")
+        assert read_tags(drawn[3].page.ops).view_of().any({ l => l.ends_with("Cell: back<#cell 0 4 0 To the start>") })
+        assert drawn[2].page.bookmarks.len() == 1 && drawn[2].page.bookmarks[0].title == "Total" && drawn[2].page.bookmarks[0].level == 2
+        assert drawn[2].page.bookmarks[0].at.y > 60.0
+        for page in drawn { pdf.add(mut fonts, page.page, printing.pictures()) }
+        let bytes = drawing_text.PdfPages.finish(move pdf, fonts, printing.pictures(), drawing_pdf.Info { title: .Some("a") }) catch { drawing_pdf.Error { .. } => { assert false; return } }
+        assert !bytes.is_empty()
+    }
+}
+
+fn link_at(row: u32, text: str) -> sheet_model.AreaText { sheet_model.AreaText { area: sheet_model.Area.cell(row, 0), text: text.clone() } }
+
+test "a sheet with too many cells has no tags, and its notes say so" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = sheet_model.Workbook.new(.Xlsx)
+        let sheet = sheet_model.Sheet.named("Data")
+        sheet.rows.set_value(0, 0, .Text("a"))
+        sheet.rows.set_value(39_999, 8, .Text("z"))
+        book.sheets.push(sheet)
+        let fonts = bundled()
+        let printing = Printing.new(book, mut fonts)
+        let pages: Vec<u64> = [i for i in 0..printing.total()]
+        let pdf = drawing_text.PdfPages.new(pages.len())
+        printing.announce(book, pages, mut pdf)
+        let drawn = printing.draw(book, mut fonts, NoPictures {}, "a.xlsx", drawing.PageSelection { count: 1 }, sheet_formulas.Moment {})
+        assert !drawing.has_tags(drawn[0].page.ops) && drawn[0].page.bookmarks.len() == 1
+        assert printing.notes().view_of().any({ n => n.contains("screen readers") })
+    }
+}
+
+test "drawings say what they show, and lead to cells" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let files = PartFiles {}
+        files.put_text("xl/charts/chart1.xml", chart_xml(series_xml(0, "Data!$$B$$1", "Data!$$A$$2:$$A$$4", "Data!$$B$$2:$$B$$4"), "", ""))
+        let box = "<a:prstGeom prst=\"rect\"/>${paint_xml("336699")}"
+        let described = shape_xml("One", emu_frame(0, 0, 40, 20), box, "").replace("name=\"One\"/>", "name=\"One\" descr=\"A blue box\"><a:hlinkClick r:id=\"rId2\"/></xdr:cNvPr>")
+        let decorative = shape_xml("Two", emu_frame(0, 0, 40, 20), box, "").replace("name=\"Two\"/>", "name=\"Two\"><a:extLst><a:ext uri=\"{C183D7F6-B498-43B3-948B-1728B52AA6E4}\"><adec:decorative xmlns:adec=\"http://schemas.microsoft.com/office/drawing/2017/decorative\" val=\"1\"/></a:ext></a:extLst></xdr:cNvPr>")
+        let entries: Vec<str> = [
+            at_place(0, 100, 40, 20, described), at_place(0, 130, 40, 20, decorative), at_place(0, 160, 40, 20, shape_xml("Three", emu_frame(0, 0, 40, 20), box, ""))
+            at_place(0, 190, 80, 30, shape_xml("Four", emu_frame(0, 0, 80, 30), box, text_xml("", "Hello"))), at_place(0, 230, 300, 200, chart_frame("Five", "rId1"))
+        ]
+        let book = drawn_book(std.text.join(entries, ""), [("rId1", "chart", "../charts/chart1.xml"), ("rId2", "hyperlink", "#Data!A2")], mut files)?
+        let page = told_pages_of(book, files, [0])
+        let lines = told(page[0])
+        let drawings = std.text.join([l.clone() for l in lines if !l.starts_with("Row/")], "\n")
+        assert drawings.starts_with("Figure(A blue box): \nSection: <#Data!A2 A blue box>\nDecoration: \nDecoration?: \nDecoration: \nP@en-US: Hello\nFigure(Column chart. Series: r1c2. Categories: r2c1, r3c1, r4c1.): ")
+    }
+}
+
+test "the PDF of a sheet that is one table says that it's for everybody" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = block_book(80, 12)
+        book.names.push(title_name("Data!$$1:$$1,Data!$$A:$$A"))
+        book.sheets[0].merges.push(sheet_model.Area.new(44, 4, 47, 9))
+        assert claims(book, [i for i in 0..4])
+        // Without the page that has the end of the rows, there are holes.
+        assert !claims(book, [0, 1, 2])
+        // Without titles, nobody knows what the numbers are.
+        book.names.clear()
+        assert !claims(book, [i for i in 0..4])
+    }
+}
+
+fn claims(book: sheet_model.Workbook, pages: Vec<u64>) -> bool needs { drawing_fonts.FontFiles } {
+    let fonts = bundled()
+    let printing = Printing.new(book, mut fonts)
+    let pdf = drawing_text.PdfPages.new(pages.len())
+    printing.announce(book, pages, mut pdf)
+    let drawn = printing.draw(book, mut fonts, NoPictures {}, "a.xlsx", drawing.PageSelection {}, sheet_formulas.Moment {})
+    assert drawn.len() == 4
+    for i in pages { pdf.add(mut fonts, drawn[i].page, printing.pictures()) }
+    let bytes = drawing_text.PdfPages.finish(move pdf, fonts, printing.pictures(), drawing_pdf.Info { title: .Some("a"), language: "en-US" }) catch { drawing_pdf.Error { .. } => return false }
+    std.bytes.find(bytes, 0, bytes.len(), "<pdfuaid:part>1<") < bytes.len()
+}

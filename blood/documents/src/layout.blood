@@ -163,6 +163,7 @@ pub fn Layout.page_png(
     let placed = l.pages.paint(mut fonts, l.docx, l.content, drawing.PageSelection.one(index)).into_laid_out()
     look(progress)?
     let options = drawing_raster.Options { scale }
+    drawing_pictures.read_svg_glyphs(mut fonts, placed.pages[0].page.ops)
     let png = drawing_text.page_to_png(mut fonts, placed.pages[0].page, placed.pictures, options) catch { drawing_raster.Error { message } => fail Error { message } }
     .Some(DrawnPage { index, label: placed.pages[0].label.clone(), png })
 }
@@ -181,7 +182,10 @@ pub fn Layout.to_pdf(
     let at: u64 = 0
     while at < chosen.len() {
         let end = std.num.min(at + PAGES_TOGETHER, chosen.len())
-        for placed in painting.paint(mut l.pages, mut fonts, l.docx, l.content, chosen[at..end]) { pdf.add(mut fonts, placed.page, painting.pictures()) }
+        for placed in painting.paint(mut l.pages, mut fonts, l.docx, l.content, chosen[at..end]) {
+            drawing_pictures.read_svg_glyphs(mut fonts, placed.page.ops)
+            pdf.add(mut fonts, placed.page, painting.pictures())
+        }
         look(progress)?
         pdf.compress()
         look(progress)?

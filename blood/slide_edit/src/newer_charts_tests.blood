@@ -1,0 +1,144 @@
+/// Charts of the kinds since Office 2016: made, drawn, changed, copied and removed.
+namespace slide_edit
+
+const NEWER_PLACE: str = "'x': 40, 'y': 40, 'width': 500, 'height': 300"
+
+/// An operation for each kind, without its place.
+const NEWER_FORMS: [(str, str); 7] = [
+    ("waterfall", "'categories': ['Start', 'Up', 'Down', 'End'], 'totals': ['End', 1], 'series': [{ 'name': 'Cash', 'values': [10, 5, -3, 12] }]"),
+    ("treemap", "'categories': [['Fruit', 'Apple'], ['Fruit', 'Pear'], ['Nuts', 'Hazel']], 'series': [{ 'name': 'Sold', 'values': [5, 3, 2] }]"),
+    ("sunburst", "'categories': [['Fruit', 'Apple', 'Red'], ['Fruit', 'Pear'], 'Nuts'], 'series': [{ 'name': 'Sold', 'values': [5, 3, 2] }]"),
+    ("histogram", "'bins': 3, 'series': [{ 'name': 'Age', 'values': [1, 2, 2, 3, 8, 9] }]"),
+    ("pareto", "'categories': ['a', 'b', 'c'], 'series': [{ 'name': 'Faults', 'values': [1, 7, 3] }]"),
+    ("box_whisker", "'categories': ['a', 'a', 'a', 'b', 'b', 'b'], 'series': [{ 'name': 'One', 'values': [1, 2, 3, 4, 5, 6] }, { 'name': 'Two', 'values': [2, 3, 4, 5, 6, null] }]"),
+    ("funnel", "'categories': ['Seen', 'Asked', 'Bought'], 'series': [{ 'name': 'People', 'values': [100, 40, 7] }]"),
+]
+
+fn add_newer(mut ed: Editor, kind: str) -> str fails { office_files.Error } {
+    for (name, form) in NEWER_FORMS { if name == kind { return told(edited(mut ed, "[{ 'op': 'add_chart', 'slide': 1, 'type': '$kind', 'title': 'A & B', $NEWER_PLACE, $form }]")?, "0.shape") } }
+    fail error("There is no form for $kind.")
+}
+
+fn newer_part(mut ed: Editor) -> str {
+    for name in ed.deck.package.names() { if name.starts_with("ppt/charts/chartEx") && !name.ends_with(".rels") { return name.clone() } }
+    ""
+}
+
+test "each of the newer kinds of charts can be made and drawn" {
+    for (kind, _) in NEWER_FORMS {
+        let ed = build("[{ 'layout': 'blank' }]")?
+        let id = add_newer(mut ed, kind)?
+        let own = boxed(mut ed, 1, id)?
+        assert own.kind == "chart"
+        assert place(mut ed, 1, id)? == "40 40 500 300"
+        let slide = drawn(mut ed, 1)?
+        if !slide.notes.is_empty() { fail error("$kind: ${std.text.join(slide.notes, " ")}") }
+        assert words_drawn(mut ed, 1)?.contains("A & B")
+        // The chart, its workbook, and a picture for programs that don't know these charts.
+        assert count_parts(ed, "charts/") == 1 && count_parts(ed, ".xlsx") == 1 && count_parts(ed, "media/") == 1
+        let x = ed.deck.package.read_xml(newer_part(mut ed))?
+        assert newer_kind_of(x) == kind
+        // The picture isn't empty.
+        let shown = ed.deck.package.related(part_at(mut ed, 1)?, "image")? ?? ""
+        let picture = drawing_raster.decode(ed.deck.package.read(shown)?) catch { _ => fail error("The picture can't be read.") }
+        let drawn_points: u64 = 0
+        for i in 0..picture.rgba.len() / 4 { if picture.rgba[i * 4 + 3] != 0 { drawn_points += 1 } }
+        assert drawn_points > 2000
+        let _ = edited(mut ed, "[{ 'op': 'delete_shape', 'slide': 1, 'shape': '$id' }]")?
+        assert count_parts(ed, "charts/") + count_parts(ed, ".xlsx") + count_parts(ed, "media/") == 0
+    }
+}
+
+test "a newer chart has its data in its workbook too" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let _ = add_newer(mut ed, "treemap")?
+    let book = ""
+    for name in ed.deck.package.names() { if name.ends_with(".xlsx") { book = name.clone() } }
+    let sheets = office_files.Package.open(ed.deck.package.read(book)?, .Sheet)?
+    let sheet = sheets.read_xml("xl/worksheets/sheet1.xml")?
+    let cells: Vec<str> = []
+    for e in sheet.find_all(sheet.root(), "c") { cells.push("${sheet.attr(e, "r") ?? ""} ${sheet.all_text(e)}") }
+    assert std.text.join(cells, ", ") == "C1 Sold, A2 Fruit, B2 Apple, C2 5, A3 Fruit, B3 Pear, C3 3, A4 Nuts, B4 Hazel, C4 2"
+    let text = ed.deck.package.text(newer_part(mut ed))?
+    assert text.contains("<cx:f>Sheet1!$$A$$2:$$B$$4</cx:f><cx:lvl ptCount=\"3\"><cx:pt idx=\"0\">Apple</cx:pt>")
+    assert text.contains("<cx:numDim type=\"size\"><cx:f>Sheet1!$$C$$2:$$C$$4</cx:f>")
+}
+
+test "the data of a newer chart can be changed" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let id = add_newer(mut ed, "waterfall")?
+    let part = part_at(mut ed, 1)?
+    let old = ed.deck.package.related(part, "image")? ?? ""
+    let before = ed.deck.package.read(old)?
+    let done = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', 'title': 'New', 'legend': 'none', 'number_format': '0.0', 'series': [{ 'name': 'Cash', 'values': [20, 5, -3, 22], 'color': '#FF0000' }] }]")?
+    assert told(done, "0.series_before") == "1" && told(done, "0.points") == "4"
+    let words = words_drawn(mut ed, 1)?
+    assert words.contains("New") && words.contains("22.0") && words.contains("Start") && !words.contains("A & B")
+    // Totals stay, and the picture for other programs shows the new data.
+    let text = ed.deck.package.text(newer_part(mut ed))?
+    assert text.contains("<cx:subtotals><cx:idx val=\"0\"/><cx:idx val=\"3\"/></cx:subtotals>")
+    assert text.contains("FF0000")
+    assert count_parts(ed, "media/") == 1 && count_parts(ed, ".xlsx") == 1
+    let new = ed.deck.package.related(part, "image")? ?? ""
+    assert ed.deck.package.read(new)?.view_of() != before.view_of()
+    let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', 'categories': ['a', 'b'], 'totals': [], 'series': [{ 'name': 'Cash', 'values': [1, 2] }], 'data_labels': false }]")?
+    let less = ed.deck.package.text(newer_part(mut ed))?
+    assert !less.contains("subtotals") && !less.contains("dataLabels") && !less.contains("Start")
+}
+
+test "series come and go in a box chart" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let id = add_newer(mut ed, "box_whisker")?
+    let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', 'legend': 'right', 'categories': ['a', 'a'], 'series': [{ 'name': 'P', 'values': [1, 2] }, { 'name': 'Q', 'values': [1, 2] }, { 'name': 'R', 'values': [1, 2] }] }]")?
+    assert count_of(ed.deck.package.text(newer_part(mut ed))?, "<cx:series ") == 3
+    assert words_drawn(mut ed, 1)?.contains("R")
+    let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', 'series': [{ 'name': 'Only', 'values': [1, 2] }] }]")?
+    assert count_of(ed.deck.package.text(newer_part(mut ed))?, "<cx:series ") == 1
+}
+
+test "a chart as PowerPoint keeps it can be changed" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    let id = add_newer(mut ed, "funnel")?
+    // PowerPoint's own picture has no mark.
+    let part = part_at(mut ed, 1)?
+    ed.deck.package.set(part, std.bytes.of_str(ed.deck.package.text(part)?.replace(slide_files.OWN_PICTURE, "{11111111-2222-3333-4444-555555555555}")))
+    reopen(mut ed)?
+    assert boxed(mut ed, 1, id)?.kind == "picture"
+    let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 1, 'shape': '$id', 'categories': ['x', 'y'], 'series': [{ 'name': 'P', 'values': [9, 4] }] }]")?
+    // Its picture showed the old data.
+    assert boxed(mut ed, 1, id)?.kind == "chart"
+    assert words_drawn(mut ed, 1)?.contains("x")
+    assert count_parts(ed, "media/") == 1
+}
+
+test "a newer chart takes a placeholder, and is copied with all that it needs" {
+    let ed = build("[{ 'title': 'T', 'body': 'b' }]")?
+    let done = edited(mut ed, "[{ 'op': 'add_chart', 'slide': 1, 'type': 'funnel', 'placeholder': '3', 'categories': ['a', 'b'], 'series': [{ 'values': [3, 1] }] }]")?
+    let id = told(done, "0.shape")
+    assert xml_at(mut ed, 1)?.contains("<p:ph")
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_shape', 'slide': 1, 'shape': '$id' }, { 'op': 'duplicate_slide', 'slide': 1 }]")?
+    assert count_parts(ed, "charts/") == 4 && count_parts(ed, ".xlsx") == 4
+    let _ = edited(mut ed, "[{ 'op': 'set_chart_data', 'slide': 2, 'shape': '$id', 'categories': ['a', 'b'], 'series': [{ 'name': 'Far', 'values': [8, 1] }] }]")?
+    assert !words_drawn(mut ed, 1)?.contains("8") && words_drawn(mut ed, 2)?.contains("8")
+    let _ = edited(mut ed, "[{ 'op': 'delete_slide', 'slide': 2 }]")?
+    assert count_parts(ed, "charts/") == 2 && count_parts(ed, ".xlsx") == 2
+}
+
+test "wrong data for a newer chart is refused in plain words" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    for (form, wanted) in [
+        ("'type': 'funnel', 'series': [{ 'values': [1] }]", "'categories' is required for this kind of chart."),
+        ("'type': 'funnel', 'categories': ['a'], 'series': [{ 'values': [-1] }]", "The values of this kind of chart can't be below zero."),
+        ("'type': 'pareto', 'categories': ['a'], 'series': [{ 'values': [1] }, { 'values': [1] }]", "This kind of chart shows one series."),
+        ("'type': 'histogram', 'categories': ['a'], 'series': [{ 'values': [1] }]", "A histogram counts the values themselves, so it has no 'categories'."),
+        ("'type': 'histogram', 'bins': 2, 'bin_width': 3, 'series': [{ 'values': [1] }]", "Give 'bins' or 'bin_width', not both."),
+        ("'type': 'waterfall', 'categories': ['a'], 'totals': ['b'], 'series': [{ 'values': [1] }]", "'totals' must hold names of categories, or their numbers from 1 to 1."),
+        ("'type': 'waterfall', 'categories': [['a', 'b']], 'series': [{ 'values': [1] }]", "Only treemaps and sunbursts have categories with several names."),
+        ("'type': 'treemap', 'categories': [[]], 'series': [{ 'values': [1] }]", "A category can have 1 to 8 names, from the outermost to the innermost."),
+        ("'type': 'treemap', 'categories': ['a', 'b'], 'series': [{ 'values': [1] }]", "Series 'Series 1' has 1 values, but there are 2 categories."),
+        ("'type': 'funnel', 'stacked': 'stacked', 'categories': ['a'], 'series': [{ 'values': [1] }]", "Unknown field stacked"),
+    ] {
+        let told = refused(mut ed, "[{ 'op': 'add_chart', 'slide': 1, $NEWER_PLACE, $form }]")?
+        if !told.contains(wanted) { fail error("$form: $told") }
+    }
+}

@@ -235,12 +235,14 @@ pub fn XlsxFile.read_together(
     f.read_sheets(progress) { mut own, grid, mut state =>
         let packed: Option<office_files.Packed> = if grid.is_new && has_help { own.packed_part(grid.sheet, grid.text) } else { .None }
         let result: Result<(), Error> = .Ok(())
-        if packed is .Some(part) {
+        if move packed is .Some(part) {
+            let map: Option<office_files.BlockMap> = .None
             scope {
-                let source = fork { office_files.PackedSource.new(part, grid.text, progress) }
+                let blocks = fork { part.blocks(grid.text, progress) }
                 result = own.try_rows(grid, mut state)
-                own.texts[grid.place].source = std.tasks.Task.join_ok(move source)
+                map = std.tasks.Task.join_ok(move blocks)
             }
+            if move map is .Some(found) { own.texts[grid.place].source = .Some(office_files.PackedSource.with(move part, move found)) }
             if own.texts[grid.place].is_untidy { own.texts[grid.place].source = .None }
         } else {
             result = own.try_rows(grid, mut state)
@@ -369,7 +371,7 @@ fn XlsxFile.load_text(mut f: XlsxFile, index: u64, place: u64, progress: office_
     if f.texts[place].source.is_none() {
         text = f.grid_text(index)?
         go_on(progress)?
-        if !f.texts[place].is_untidy && f.packed_part(index, text) is .Some(part) { f.texts[place].source = office_files.PackedSource.new(part, text, progress) }
+        if !f.texts[place].is_untidy && f.packed_part(index, text) is .Some(part) { f.texts[place].source = office_files.PackedSource.new(move part, text, progress) }
         go_on(progress)?
     }
     f.texts[place].load(text)?

@@ -138,8 +138,13 @@ priv fn picture_of(c: Copied, object: doc_files.Object, link: Option<str>) -> Op
     if office_files.image_size(bytes).is_none() { return .None }
     let is_whole = true
     for side in [picture.crop.top, picture.crop.left, picture.crop.bottom, picture.crop.right] { if !(side.abs() < 0.001) { is_whole = false } }
+    // Browsers turn a photo as its camera says, and Word only as the document does.
+    let photo = drawing_raster.orientation(bytes)
+    let own: view doc_files.Shape = object.shapes[0]
+    let turn = std.f64.rem_euclid(own.rotation + (if own.is_flipped_v { 180.0 } else { 0.0 }), 360.0)
+    let is_upright = photo.is_plain() || ((turn - photo.degrees.to_f64()).abs() < 0.01 && photo.mirrored == (own.is_flipped_h != own.is_flipped_v))
     // The whole picture has other proportions than the part of it on show.
-    .Some(office_html.Picture { bytes, width: .Some(object.width), height: if is_whole { .Some(object.height) } else { .None }, alt: "${object.alt}", link: link.clone() })
+    .Some(office_html.Picture { bytes, width: .Some(object.width), height: if is_whole { .Some(object.height) } else { .None }, alt: "${object.alt}", link: link.clone(), is_upright })
 }
 
 priv fn RichReader.table(mut r: RichReader, c: Copied, t: doc_files.Table, mut out: Vec<office_html.Block>) {

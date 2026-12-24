@@ -1,0 +1,155 @@
+/// What the parts of a slide are, for those who hear a file made of it. See [[drawing.Tag]].
+///
+/// Only pages for files have tags, see [[Drawer.lay_out]]. Shapes keep their order, which is the order of reading in Office too,
+/// and the title comes first.
+namespace slide_layout
+
+/// What the text in hand is.
+@derive(Copy, Eq)
+enum TextRole { Body, Title }
+
+struct SlideTags {
+    is_on: bool = false
+    /// Whether the steps in hand belong to something that has a tag as a whole.
+    is_covered: bool = false
+    role: TextRole = .Body
+    /// The last number of a part.
+    last: u64 = 0
+    languages: drawing.Languages = drawing.Languages.new()
+}
+
+/// The tags around the lines of a paragraph.
+struct TextTags {
+    /// Outside of the bullet and the words, and what is only around the words.
+    outer: Vec<drawing.Tag> = []
+    inner: Vec<drawing.Tag> = []
+    /// Its equations have the numbers from here on.
+    equations: u64 = 0
+}
+
+/// A list that may go on with the next paragraph.
+@derive(Copy)
+struct OpenList { level: u64, marker: drawing.Marker, list: u64, item: u64 }
+
+/// How what one can see of a shape is told.
+enum SeenAs { Figure(str), Decoration, Unsure }
+
+fn SeenAs.tag(s: SeenAs) -> drawing.Tag {
+    match s {
+        .Figure(words) => drawing.Tag.of(.Figure).describe(words)
+        .Decoration => drawing.Tag.of(.Decoration)
+        .Unsure => drawing.Tag.unsure(.Decoration)
+    }
+}
+
+/// Whether the steps in hand get tags.
+fn Drawer.tags_steps(d: Drawer) -> bool { d.tags.is_on && !d.tags.is_covered }
+
+fn Drawer.next_number(mut d: Drawer) -> u64 {
+    d.tags.last += 1
+    d.tags.last
+}
+
+/// Adds steps with a tag around them, when they get any.
+fn Drawer.push_as(d: Drawer, tag: drawing.Tag, move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>) {
+    if ops.is_empty() { return }
+    if d.tags_steps() { out.push(drawing.tagged([tag.clone()], ops)) } else { out.append_move(ops) }
+}
+
+/// What the picture, chart or frame of a shape without text is.
+fn seen_as(about: office_files.Description, kind: str) -> SeenAs {
+    if about.is_decorative { return .Decoration }
+    if !about.words.is_empty() { return .Figure(about.words.clone()) }
+    // Lines and boxes that nobody describes may be there for their looks only.
+    if kind == "shape" || kind == "line" || kind == "text" { .Unsure } else { .Figure("") }
+}
+
+/// The tag of a shape that is no part of the content, such as a footer.
+fn margin_tag(p: Option<slide_files.Placeholder>) -> Option<drawing.Tag> {
+    let .Some(own) = p else { return .None }
+    match own.role() {
+        .Date | .Footer | .Number => .Some(drawing.Tag.of(.PageFooter))
+        .Header => .Some(drawing.Tag.of(.PageHeader))
+        _ => .None
+    }
+}
+
+/// Works out the tags of the paragraphs of a text. Lists go on over paragraphs without text.
+fn Drawer.tag_text(mut d: Drawer, blocks: Vec<Block>) -> Vec<TextTags> {
+    let out: Vec<TextTags> = []
+    if !d.tags_steps() { return out }
+    let open: Vec<OpenList> = []
+    let is_title = d.tags.role == .Title
+    let title = if is_title { d.next_number() } else { 0 }
+    let title_language = ""
+    for b in blocks {
+        if d.is_blank(b) {
+            out.push(TextTags {})
+            continue
+        }
+        let length = d.texts.all[b.layout].layout.lines[d.texts.all[b.layout].layout.lines.len() - 1].end
+        let language = d.tags.languages.note(b.language, length)
+        let own = TextTags {}
+        if is_title {
+            if title_language.is_empty() { title_language = language.clone() }
+            own.outer = [drawing.Tag { role: .Heading(1), id: title, language: title_language.clone(), order: -1 }]
+            if language != title_language { own.inner = [drawing.Tag.of(.Span).number(d.next_number()).speak(language)] }
+        } else {
+            while !open.is_empty() && (open[open.len() - 1].level > b.level || (b.marker.is_none() && open[open.len() - 1].level == b.level)) { let _ = open.try_pop() }
+            if b.marker is .Some(marker) {
+                if !open.is_empty() && open[open.len() - 1].level == b.level && open[open.len() - 1].marker != marker { let _ = open.try_pop() }
+                if open.is_empty() || open[open.len() - 1].level < b.level { open.push(OpenList { level: b.level, marker, list: d.next_number(), item: 0 }) }
+                let last = open.len() - 1
+                open[last].item = d.next_number()
+            }
+            for one in open {
+                own.outer.push(drawing.Tag.of(.List(one.marker)).number(one.list))
+                own.outer.push(drawing.Tag.of(.ListItem).number(one.item))
+            }
+            own.inner = [drawing.Tag.of(.Paragraph).number(d.next_number()).speak(language)]
+        }
+        own.equations = d.tags.last + 1
+        d.tags.last += d.equation_count(b.layout)
+        out.push(own)
+    }
+    out
+}
+
+/// Draws the lines of a paragraph as they are read, with a tag for each equation.
+fn Drawer.push_read_lines(d: Drawer, block: Block, piece: Piece, at: drawing.Point, tags: TextTags, mut out: Vec<drawing.Op>) {
+    let layout: view drawing_text.ParagraphLayout = d.texts.all[block.layout].layout
+    let words: Vec<drawing.Op> = []
+    let last = std.num.min(piece.to, layout.lines.len())
+    if piece.from >= last { return }
+    let top = at.y - layout.lines[piece.from].top
+    for i in piece.from..last {
+        for part in move layout.pieces(i, drawing.Point.at(at.x, top + layout.lines[i].top)) {
+            match move part {
+                .Steps(steps) => words.append_move(steps)
+                .Object(place) => {
+                    let .Some(found) = d.equation_at(block.layout, place.object.id) else { continue }
+                    let steps: Vec<drawing.Op> = []
+                    found.look.draw(drawing.Point.at(place.rect.x, place.rect.y), mut steps)
+                    words.push(drawing.tagged([drawing.Tag.of(.Formula).number(tags.equations + found.equation).describe(found.words)], steps))
+                }
+            }
+        }
+    }
+    if words.is_empty() { return }
+    let all = tags.outer.clone()
+    for tag in tags.inner { all.push(tag.clone()) }
+    out.push(drawing.tagged(all, words))
+}
+
+/// What a link of a shape is called for those who can't see it.
+fn link_words(e: slide_files.Element, about: office_files.Description) -> str {
+    let tip = ""
+    if slide_files.non_visual(e) is .Some(own) { if own.path(["cNvPr", "hlinkClick"]) is .Some(click) { tip = click.attr("tooltip") ?? "" } }
+    if !tip.trim().is_empty() { return tip.trim() }
+    if !about.words.is_empty() { return about.words.clone() }
+    if e.child("txBody") is .Some(body) {
+        let text = std.text.join([p.text().trim() for p in body.all("p")], " ").trim()
+        return text[..text.floor_char_boundary(std.num.min(text.len(), 200))].clone()
+    }
+    ""
+}

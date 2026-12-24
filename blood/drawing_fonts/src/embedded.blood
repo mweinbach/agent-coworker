@@ -20,8 +20,8 @@ const EOT_MIXED: u64 = 0x10000000
 /// A font as a document has it, as the file of a font: `.odttf` of Word with its key (`w:fontKey`), `.fntdata` of PowerPoint,
 /// and plain fonts, which need no key. What it is counts, not its name.
 ///
-/// Word mixes the first bytes with the key, so that nobody installs the font by accident. Fonts of PowerPoint that are
-/// compressed (MicroType Express) can't be read.
+/// Word mixes the first bytes with the key, so that nobody installs the font by accident. PowerPoint mixes them
+/// too, and mostly compresses them as well (MicroType Express).
 pub fn unlock_font(data: [u8], key: str) -> Vec<u8> fails { Error } {
     if data.len > MAX_EMBEDDED_FONT { fail Error { message: "The font is too large." } }
     if is_font_file(data) { return data.to_vec() }
@@ -57,12 +57,12 @@ fn le32(d: [u8], at: u64) -> u64 { le16(d, at) | (le16(d, at + 2) << 16) }
 /// The font in an "Embedded OpenType" file, where it comes last.
 fn unlock_eot(d: [u8]) -> Vec<u8> fails { Error } {
     let (size, len, flags) = (le32(d, 0), le32(d, 4), le32(d, 12))
-    if flags & EOT_COMPRESSED != 0 { fail Error { message: "The font is compressed in a way that can't be read." } }
     // Some programs count the bytes before the font wrongly, but it's always at the end.
     let end = if size <= d.len && size >= len + 82 { size } else { d.len }
     if len + 82 > end { fail Error { message: "The font ends too early." } }
     let out = d[end - len..end].to_vec()
     if flags & EOT_MIXED != 0 { for b in mut out { b ^= 0x50 } }
+    if flags & EOT_COMPRESSED != 0 { out = unpack_express(out)? }
     if !is_font_file(out) { fail Error { message: "This isn't a font." } }
     out
 }
@@ -85,7 +85,7 @@ pub fn FontBook.embed(mut b: FontBook, family: str, emphasis: Emphasis, data: [u
     let total = len
     for e in b.embedded {
         total += e.len
-        if e.len == len && b.installed[e.nth].is_for(name, emphasis) && b.loaded[e.nth] is .At(at) && b.fonts[at].bytes() == bytes.view_of() { return }
+        if e.len == len && b.installed[e.nth].is_for(name, emphasis) && b.loaded[e.nth] is .At(at) && b.font_at(at).bytes() == bytes.view_of() { return }
     }
     if total > MAX_EMBEDDED_FONTS || b.embedded.len() >= MAX_EMBEDDED_COUNT { fail Error { message: "The document has too many fonts." } }
     let .Some(font) = Font.open(move bytes, 0) else { fail Error { message: "The font is damaged." } }
@@ -94,8 +94,8 @@ pub fn FontBook.embed(mut b: FontBook, family: str, emphasis: Emphasis, data: [u
         path: "", index: 0, families: [family.trim().clone()], weight: if emphasis.bold { 700 } else { 400 }, style: if emphasis.italic { .Italic } else { .Normal }
         width: 5, characters: Part { at: 0, len: 0 }
     })
-    b.loaded.push(.At(b.fonts.len()))
-    b.fonts.push(font)
+    b.loaded.push(.At(OWN + b.own.fonts.len()))
+    b.own.fonts.push(font)
     b.embedded.push(EmbeddedFont { nth, len })
     add_name(mut b.by_family, name, nth)
     b.forget_choices()
@@ -105,17 +105,15 @@ fn Installed.is_for(f: Installed, name: str, emphasis: Emphasis) -> bool {
     std.text.lower(f.families[0]) == name && (f.weight == 700) == emphasis.bold && (f.style == .Italic) == emphasis.italic
 }
 
-/// Forgets the fonts of the document and frees their memory. Pages that were laid out with them can't be drawn any more.
+/// Forgets the fonts of the document and frees their memory, so any number of documents can come one after the other. Pages
+/// that were laid out with them can't be drawn any more: a face that somebody still has is the plain one of the program.
 pub fn FontBook.drop_embedded(mut b: FontBook) {
     if b.embedded.is_empty() { return }
-    for e in b.embedded {
-        let _ = b.by_family.remove(std.text.lower(b.installed[e.nth].families[0]))
-        // Faces that something still has lead to a font that is always there.
-        if b.loaded[e.nth] is .At(at) && open_bundled(0) is .Some(plain) { b.fonts[at] = plain }
-        b.loaded[e.nth] = .Broken
-        b.installed[e.nth].families = [""]
-    }
+    for e in b.embedded { let _ = b.by_family.remove(std.text.lower(b.installed[e.nth].families[0])) }
+    b.installed.truncate(b.bundled + BUNDLED)
+    b.loaded.truncate(b.bundled + BUNDLED)
     b.embedded.clear()
+    b.own = OwnFonts.of((b.own.round + 1) % OWN_ROUNDS)
     b.forget_choices()
 }
 

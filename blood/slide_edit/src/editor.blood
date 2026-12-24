@@ -5,12 +5,12 @@ namespace slide_edit
 const MAX_OPERATIONS: u64 = 1000
 
 /// Every operation, for messages and tool descriptions.
-pub const OPERATIONS: [str; 66] = [
+pub const OPERATIONS: [str; 68] = [
     "add_slide", "duplicate_slide", "copy_slides", "delete_slide", "move_slide", "set_layout", "hide_slide", "set_notes", "set_background",
     "set_transition", "add_animation", "change_animation", "move_animation", "remove_animation", "set_footer", "set_text", "format_text",
     "replace_text", "add_text_box", "add_equation", "set_equation", "add_shape", "add_line", "connect_line", "add_picture", "replace_picture", "add_media", "set_media", "add_table",
     "set_table_cells", "insert_table_rows", "delete_table_rows", "insert_table_columns", "delete_table_columns", "merge_table_cells", "split_table_cells",
-    "add_chart", "set_chart_data", "set_diagram_text", "set_position", "format_shape", "order_shape", "duplicate_shape", "copy_shapes", "delete_shape",
+    "add_chart", "set_chart_data", "set_diagram_text", "add_diagram_node", "remove_diagram_node", "set_position", "format_shape", "order_shape", "duplicate_shape", "copy_shapes", "delete_shape",
     "align_shapes", "distribute_shapes", "group_shapes", "ungroup_shapes", "set_alt_text", "set_slide_size", "set_theme_colors",
     "set_theme_fonts", "add_layout", "rename_layout", "delete_layout", "add_placeholder", "add_section", "rename_section", "move_section", "delete_section",
     "add_comment", "reply_comment", "edit_comment", "resolve_comment", "delete_comment",

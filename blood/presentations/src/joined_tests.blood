@@ -65,7 +65,7 @@ fn go_through(wanted: std.json.Value) -> str needs { std.tasks.Tasks, std.sys.Fs
     let changes = field(wanted, "changes")
     for i in 0..changes.len() { if item(changes, i).get_view("answer").is_some() { operations.push(field(item(changes, i), "operation")) } }
     let count = operations.len()
-    let saved = edit_file(mut fonts, bytes, name, list_value(operations), rust_files()?, quiet())?
+    let saved = edit_file(mut fonts, bytes, name, name, list_value(operations), rust_files()?, EditOptions {}, quiet())?
     if field(saved.answer, "changes").len() != count { return "Not all was done" }
     let found = new_problems(bytes, saved.bytes)
     if found != "" { return found }

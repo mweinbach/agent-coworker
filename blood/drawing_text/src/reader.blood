@@ -149,7 +149,8 @@ fn FontReader.face(mut r: FontReader, family: str, emphasis: drawing_fonts.Empha
 
 /// The place of a face in what was read, or [[NOT_READ]].
 fn FontReader.place(mut r: FontReader, id: drawing.FaceId) -> u64 {
-    if id.at < r.fonts.places.len() && r.fonts.places[id.at] != NOT_READ { return r.fonts.places[id.at] }
+    let place = r.fonts.place_of(id)
+    if place != NOT_READ { return place }
     r.missing.places.push(id)
     NOT_READ
 }

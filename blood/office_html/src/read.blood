@@ -981,6 +981,7 @@ fn Reader.picture(mut r: Reader, tag: Tag, css: Css) {
         height: length_of(css.height, tag, "height"),
         alt: owned(alt[0..end]),
         link: r.links.get(state.style.link),
+        is_upright: css.is_upright ?? true,
     }
     r.begin_paragraph()
     r.end_text()

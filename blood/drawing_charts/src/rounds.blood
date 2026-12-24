@@ -41,7 +41,11 @@ fn Slice.to_path(s: Slice) -> drawing.Path {
 struct SliceLabel { label: PlacedLabel, slice: Slice, color: drawing.Color, shows_category: bool }
 
 /// Labels around a pie that keep away from each other.
-struct Around { taken: Vec<drawing.Rect> = [] }
+struct Around {
+    taken: Vec<drawing.Rect> = []
+    /// Whether one had no place left.
+    is_crowded: bool = false
+}
 
 /// More labels than this are drawn where they are.
 const MAX_AROUND: u64 = 200
@@ -69,6 +73,7 @@ fn Around.find(mut a: Around, s: Slice, size: drawing.Point, whole: drawing.Rect
             }
         }
     }
+    a.is_crowded = true
     first ?? s.center
 }
 
@@ -99,6 +104,23 @@ fn Pen.draw_pie(mut d: Pen, chart: Chart, g: u64, c: ChartRoom, mut out: Vec<dra
     // Slices that are pulled out stay in the plot.
     let share = 1.0 / (1.0 + if is_ring { explosion / rings.to_f64() } else { explosion })
     radius *= share
+    let columns: Option<LabelColumns> = .None
+    if !is_ring && (group.series[0].labels.is_some() || group.series[0].point_labels.len() > 0) {
+        // Where the labels go says how large the pie can be, so the slices are laid out once without being drawn.
+        let ring = Slice { center, inner: 0.0, outer: radius, from: group.first_angle * std.f64.PI / 180.0, to: 0.0 }
+        let all: Vec<Option<f64>> = [chart.slice_size(group.series[0], i) for i in 0..group.series[0].values.values.len()]
+        let (probe, unseen): (Vec<SliceLabel>, Vec<drawing.Op>) = ([], [])
+        let spare = d.spare
+        if all.len() <= MAX_AROUND * 5 { d.draw_ring(chart, SeriesPlace { group: g, series: 0 }, ring, all, radius, mut probe, mut unseen) }
+        d.spare = spare
+        columns = d.label_columns(probe, c.whole)
+        if columns is .Some(own) { if chart.plot_place.is_none() {
+            let gap = std.f64.max(chart.style.size, 6.0) * 1.5
+            let (at, reach) = own.squeeze(center, radius / share, c.whole, gap)
+            center = at
+            radius = reach * share
+        } }
+    }
     let thickness = radius * (1.0 - group.hole) / rings.to_f64()
     let labels: Vec<SliceLabel> = []
     for s in 0..rings {
@@ -108,7 +130,22 @@ fn Pen.draw_pie(mut d: Pen, chart: Chart, g: u64, c: ChartRoom, mut out: Vec<dra
         d.draw_ring(chart, SeriesPlace { group: g, series: s }, ring, all, radius, mut labels, mut out)
     }
     let around = Around {}
-    for l in labels { d.write_slice_label(l, c.whole, mut around, mut out) }
+    for i in 0..labels.len() {
+        if columns is .Some(own) { if i < own.places.len() { if own.places[i] is .Some(at) {
+            let label = labels[i].label.clone()
+            label.shrink(own.scale)
+            label.width = own.width
+            label.at = at
+            label.point = labels[i].slice.at(labels[i].slice.outer, 0.5)
+            label.side = if at.x < center.x { .Right } else { .Left }
+            let set = d.set_rich(label.text, label.width)
+            let x = if label.side == .Right { at.x - set.w } else { at.x }
+            d.push_leader(label, drawing.Rect.new(x, at.y - set.h / 2.0, set.w, set.h), mut out)
+            d.write_label(label, c.whole, mut out)
+            continue
+        } } }
+        d.write_slice_label(labels[i], c.whole, mut around, mut out)
+    }
 }
 
 /// The size of a slice. Those below zero count without their sign.
@@ -151,13 +188,13 @@ fn Pen.draw_ring(mut d: Pen, chart: Chart, at: SeriesPlace, move ring: Slice, al
     }
 }
 
-fn Pen.write_slice_label(mut d: Pen, l: SliceLabel, whole: drawing.Rect, mut around: Around, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
-    let set = d.set_rich(l.label.text, std.f64.max(whole.w * LABEL_WIDTH, l.label.labels.style.size * 6.0))
-    let (w, h) = (set.w, set.h)
+/// How far from the middle a label of this size is, and whether that is in its slice.
+fn SliceLabel.spot(l: SliceLabel, size: drawing.Point) -> (f64, bool) {
+    let (w, h) = (size.x, size.y)
     let s = l.slice
     // Whether the text has room in the slice at 0.68 of its radius.
     let fits = (s.to - s.from) * s.outer * 0.68 > std.f64.min(w, h * 2.0) * 1.1 && s.outer - s.inner > h * 1.2
-    let (radius, is_inside) = if s.inner > 0.0 { ((s.inner + s.outer) / 2.0, true) } else {
+    if s.inner > 0.0 { ((s.inner + s.outer) / 2.0, true) } else {
         match if l.label.labels.position == "" { "bestFit" } else { l.label.labels.position } {
             "ctr" => (s.outer * 0.55, true)
             "inEnd" => (s.outer - std.f64.max(w, h) * 0.6, true)
@@ -166,6 +203,13 @@ fn Pen.write_slice_label(mut d: Pen, l: SliceLabel, whole: drawing.Rect, mut aro
             _ => (s.outer, false)
         }
     }
+}
+
+fn Pen.write_slice_label(mut d: Pen, l: SliceLabel, whole: drawing.Rect, mut around: Around, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let set = d.set_rich(l.label.text, l.label.usual_width(whole))
+    let (w, h) = (set.w, set.h)
+    let s = l.slice
+    let (radius, is_inside) = l.spot(drawing.Point.at(w, h))
     let own = l.label.clone()
     own.at = s.at(radius, 0.5)
     own.point = s.at(if s.inner > 0.0 { radius } else { s.outer }, 0.5)

@@ -113,6 +113,9 @@ The rules of [blood-port.md](blood-port.md) apply. These matter most here:
 - Work that several threads can share goes through the service `std.tasks.Tasks`, as in `drawing_text.TextFonts.each` and `drawing_text.PdfPages`. The result is the same for any number of threads. The app provides `std.tasks.PoolTasks`, which needs `.Scheduler`; with `std.tasks.Tasks.Deterministic` it is one thread.
 - `drawing_shaping` works on the raw tables of one face (`GSUB`, `GPOS`, `GDEF`, `kern`, ...) and its glyph lookup and advances, so it doesn't depend on `drawing_fonts`.
 - `drawing_raster` and `drawing_pdf` take glyphs as outlines or as the bytes of a font file with the glyphs used. `drawing_text` joins them with `drawing_fonts` in wave 2.
+- Glyphs can be small SVG files. Whoever draws a page, or writes it to a PDF, calls `drawing_pictures.read_svg_glyphs` with its steps first. Without that, such letters have one color.
+- What a page means for a PDF is in the tags of its groups, `drawing.Tag` (`drawing/src/structure.blood`). A layout that adds them gets a PDF with a structure, and `drawing_pdf` claims PDF/UA only when it finds nothing against it.
+- Whoever copies a `drawing.GroupOp` copies `blend`, `isolated` and `tags` too, best with `GroupOp { ops, ..group.clone() }`.
 - `office_files` has one XML tree for all three formats, with nodes in one list and named by a number, as in the `xml.rs` for Word files. Blood can't hold a borrow into a tree while it changes it.
 - `sheet_model` holds every type that describes a workbook. It doesn't read files.
 - `vba` runs a macro on objects that it knows nothing about, through a trait that `sheet_macros` implements.

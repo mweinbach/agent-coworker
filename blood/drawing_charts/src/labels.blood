@@ -18,6 +18,8 @@ struct PlacedLabel {
     key: Option<LegendEntry> = .None
     /// Where it has to stay, for a text that isn't wrapped before that is full.
     within: Option<drawing.Rect> = .None
+    /// How wide it gets when that isn't the usual width.
+    width: f64 = 0.0
 }
 
 /// What the parts of a label are made from.
@@ -89,6 +91,9 @@ fn Pen.label(mut d: Pen, c: Chart, at: SeriesPlace, point: u64, share: Option<f6
 /// The widest that a label gets before it's wrapped, as a part of the chart.
 const LABEL_WIDTH: f64 = 0.2
 
+/// How wide it gets before its text is wrapped.
+fn PlacedLabel.usual_width(l: PlacedLabel, whole: drawing.Rect) -> f64 { if l.width > 0.0 { l.width } else { std.f64.max(whole.w * LABEL_WIDTH, l.labels.style.size * 6.0) } }
+
 /// Draws a label with its background, and a line to its point when it was moved away.
 fn Pen.write_label(mut d: Pen, l: PlacedLabel, whole: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
     let text = l.text.clone()
@@ -96,7 +101,7 @@ fn Pen.write_label(mut d: Pen, l: PlacedLabel, whole: drawing.Rect, mut out: Vec
         let readable = readable_on(color)
         for line in mut text.lines { for run in mut line.runs { if run.style.color == l.labels.style.color { run.style.color = readable } } }
     } }
-    let set = d.set_rich(text, if l.within is .Some(area) { area.w } else { std.f64.max(whole.w * LABEL_WIDTH, l.labels.style.size * 6.0) })
+    let set = d.set_rich(text, if l.within is .Some(area) { area.w } else { l.usual_width(whole) })
     let key_w = if l.key is .Some(key) { symbol_width(key.kind, l.labels.style.size) + l.labels.style.size * 0.3 } else { 0.0 }
     let (w, h) = (set.w + key_w, set.h)
     // Set text is a point wider than its letters.

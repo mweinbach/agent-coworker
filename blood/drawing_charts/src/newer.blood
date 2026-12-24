@@ -14,8 +14,22 @@ pub enum NewerKind {
     Pareto
     Box
     Funnel
-    /// Countries or regions in colors. This can't be drawn.
+    /// Countries or regions in colors. This is drawn as a table.
     Map
+}
+
+/// How `slide_edit` and people call it.
+pub fn NewerKind.name(k: NewerKind) -> str {
+    match k {
+        .Waterfall => "waterfall"
+        .Treemap => "treemap"
+        .Sunburst => "sunburst"
+        .Histogram => "histogram"
+        .Pareto => "pareto"
+        .Box => "box_whisker"
+        .Funnel => "funnel"
+        .Map => "map"
+    }
 }
 
 /// How a histogram divides its numbers.
@@ -58,6 +72,12 @@ pub struct NewerSeries {
     pub shows_mean_line: bool = false
     pub shows_outside: bool = true
     pub shows_inside: bool = false
+    /// What a map says about each region instead of a number.
+    pub words: Vec<str> = []
+    /// The colors of the lowest and the highest value of a map, and of one in the middle.
+    pub low_color: Option<drawing.Color> = .None
+    pub middle_color: Option<drawing.Color> = .None
+    pub high_color: Option<drawing.Color> = .None
     /// The keys of its axes.
     pub axes: Vec<str> = []
 }
@@ -162,16 +182,33 @@ fn newer_mark(e: Option<Element>) -> TickMark {
     match own.attr("type") ?? "" { "in" => .In, "out" => .Out, "cross" => .Cross, _ => .None }
 }
 
-/// The texts of a `lvl`, with the one before for those that are left out.
-fn level_texts(level: Element, room: u64, fills_up: bool) -> Vec<str> {
+/// The texts of a `lvl`.
+fn level_texts(level: Element, room: u64) -> Vec<str> {
     let out: Vec<str> = Vec.filled(std.num.min(level.whole("ptCount") ?? 0, std.num.min(room, MAX_POINTS)), "")
     let next = level.first()
     while next is .Some(pt) {
         if pt.is("pt") { if pt.whole("idx") is .Some(index) { if index < out.len() { out[index] = cut_text(pt.text(), MAX_TEXT) } } }
         next = pt.next()
     }
-    if fills_up { for i in 1..out.len() { if out[i] == "" { out[i] = out[i - 1].clone() } } }
     out
+}
+
+/// Gives points that leave out the name of an outer level the one before, as in a sheet where a name stands only at its first
+/// row. A new name on a level further out starts anew.
+pub fn NewerSeries.fill_names(mut s: NewerSeries) {
+    if s.levels.len() < 2 { return }
+    let levels = std.mem.take(mut s.levels)
+    let count: u64 = 0
+    for level in levels { count = std.num.max(count, level.len()) }
+    for i in 1..count {
+        let is_new = false
+        for k in 0..levels.len() - 1 {
+            let at = levels.len() - 1 - k
+            if i >= levels[at].len() { continue }
+            if levels[at][i] != "" { is_new = true } else if !is_new { levels[at][i] = levels[at][i - 1].clone() }
+        }
+    }
+    s.levels = levels
 }
 
 fn Reader.newer_series(mut r: Reader, root: Element, e: Element, kind: NewerKind, c: Chart) -> NewerSeries {
@@ -184,21 +221,26 @@ fn Reader.newer_series(mut r: Reader, root: Element, e: Element, kind: NewerKind
     }
     if e.val("dataId") is .Some(id) { if data_with(root, id) is .Some(data) {
         for dim in data.all("strDim") {
+            if dim.attr_is("type", "colorStr") { if dim.child("lvl") is .Some(level) {
+                s.words = level_texts(level, r.room())
+                r.count += s.words.len()
+            } }
             if !dim.attr_is("type", "cat") { continue }
             if dim.child("f") is .Some(f) { s.levels_source = f.text().trim() }
             for level in dim.all("lvl") {
                 if s.levels.len() > MAX_LEVELS { break }
-                let texts = level_texts(level, r.room(), !s.levels.is_empty())
+                let texts = level_texts(level, r.room())
                 r.count += texts.len()
                 s.levels.push(texts)
             }
+            s.fill_names()
         }
         for dim in data.all("numDim") {
-            if !(dim.attr_is("type", "val") || dim.attr_is("type", "size")) { continue }
+            if !(dim.attr_is("type", "val") || dim.attr_is("type", "size") || dim.attr_is("type", "colorVal")) { continue }
             if dim.child("f") is .Some(f) { s.values.source = f.text().trim() }
             let .Some(level) = dim.child("lvl") else { continue }
             s.values.format = cut_text(level.attr("formatCode") ?? "", MAX_CODE)
-            s.values.values = [number_in(text) for text in level_texts(level, r.room(), false)]
+            s.values.values = [number_in(text) for text in level_texts(level, r.room())]
             r.count += s.values.values.len()
         }
     } }
@@ -224,6 +266,11 @@ fn Reader.newer_series(mut r: Reader, root: Element, e: Element, kind: NewerKind
         for hidden in own.all("dataLabelHidden") { if hidden.whole("idx") is .Some(index) { if s.unlabeled.len() < MAX_POINTS { s.unlabeled.push(index) } } }
     }
     if e.child("layoutPr") is .Some(own) { s.read_layout(own) }
+    if e.child("valueColors") is .Some(own) {
+        if own.child("minColor") is .Some(color) { s.low_color = r.scheme.child_color(color, .None) }
+        if own.child("midColor") is .Some(color) { s.middle_color = r.scheme.child_color(color, .None) }
+        if own.child("maxColor") is .Some(color) { s.high_color = r.scheme.child_color(color, .None) }
+    }
     s
 }
 
@@ -254,8 +301,8 @@ pub fn Chart.arrange(mut c: Chart) {
     if n.series.is_empty() { return }
     let first = n.series[0].kind
     if n.series.any({ s => s.kind == .Map }) {
-        add_note(mut c.notes, "Map charts are not drawn.")
-        return
+        add_note(mut c.notes, "A map chart is shown as a table of its values.")
+        for s in n.series { if s.kind == .Map { return c.arrange_regions(s) } }
     }
     match first {
         .Waterfall => c.arrange_waterfall(n, n.series[0])
@@ -265,6 +312,37 @@ pub fn Chart.arrange(mut c: Chart) {
         _ => c.arrange_histogram(n)
     }
     c.settle_axes()
+}
+
+/// What kind of chart it is as a whole.
+pub fn NewerChart.kind(n: NewerChart) -> Option<NewerKind> {
+    if n.series.is_empty() { return .None }
+    if n.series.any({ s => s.kind == .Pareto }) { .Some(.Pareto) } else { .Some(n.series[0].kind) }
+}
+
+/// The data as they are in the cells, and not as they are drawn: a column for each level of names, the outermost first, and
+/// one for each series. The first row has the names of the series.
+pub fn NewerChart.rows(n: NewerChart) -> Vec<Vec<str>> {
+    let own: Vec<u64> = []
+    for i in 0..n.series.len() { if n.series[i].kind != .Pareto || n.series.len() == 1 { own.push(i) } }
+    if own.is_empty() { return [] }
+    let first: view NewerSeries = n.series[own[0]]
+    let head: Vec<str> = Vec.filled(std.num.max(first.levels.len(), 1), "")
+    let count: u64 = 0
+    for level in first.levels { count = std.num.max(count, level.len()) }
+    for i in own {
+        head.push(n.series[i].name.clone())
+        count = std.num.max(count, std.num.max(n.series[i].values.values.len(), n.series[i].words.len()))
+    }
+    let rows: Vec<Vec<str>> = [head]
+    for at in 0..std.num.min(count, MAX_TABLE_CELLS / rows[0].len()) {
+        let row: Vec<str> = []
+        for k in 0..first.levels.len() { row.push(first.levels[first.levels.len() - 1 - k].get_cloned(at) ?? "") }
+        if row.is_empty() { row.push("${at + 1}") }
+        for i in own { row.push(if n.series[i].values.at(at) is .Some(v) { general(v) } else { n.series[i].words.get_cloned(at) ?? "" }) }
+        rows.push(row)
+    }
+    rows
 }
 
 /// The names of the innermost level, one for each value.

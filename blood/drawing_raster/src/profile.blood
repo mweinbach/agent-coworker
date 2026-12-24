@@ -1,0 +1,455 @@
+/// Color profiles (ICC) of pictures: what their numbers mean, turned into sRGB, which everything else here has.
+namespace drawing_raster
+
+/// The largest ones, for the inks of a press, have some megabytes.
+const MAX_PROFILE_BYTES: u64 = 16 * 1024 * 1024
+/// Steps for each color in the table that is made of a profile with tables.
+const STEPS_OF_THREE: u64 = 33
+const STEPS_OF_FOUR: u64 = 17
+/// Light from 0 to 1 in this many steps, for a table with the numbers of sRGB.
+const LIGHT_STEPS: u64 = 16384
+
+/// How a number of the picture becomes one from 0 to 1.
+enum ToneCurve { Same, Table(Vec<f64>), Formula(u64, [f64; 7]) }
+
+@derive(Copy, Eq)
+enum MapKind { Gray, Light, Grid }
+
+/// Turns the colors of a picture into sRGB. Made by [[color_map]].
+struct ColorMap {
+    kind: MapKind
+    /// Numbers for each pixel: 1 for gray, 3 for red, green and blue, 4 for inks, where 255 is full ink.
+    channels: u64
+    /// For `Gray` the results. For `Light` the light of each number, first for red, then green and blue.
+    curves: Vec<f32>
+    matrix: [f32; 9]
+    /// For `Grid` red, green and blue for `steps` numbers of each color, of which the last one changes fastest.
+    nodes: Vec<f32>
+    steps: u64
+    /// The numbers of sRGB for light.
+    shown: Vec<u8>
+    last: [u8; 4]
+    last_rgb: [u8; 3]
+}
+
+fn fixed(d: [u8], at: u64) -> f64 {
+    let whole = number(d, at, 4, true).to_i64()
+    (if whole >= 0x8000_0000 { whole - 0x1_0000_0000 } else { whole }).to_f64() / 65536.0
+}
+
+fn unit_part(value: f64) -> f64 { if value > 0.0 { std.num.min(value, 1.0) } else { 0.0 } }
+
+/// Where a tag of the profile is. Nothing when it isn't there or goes past the end.
+fn profile_tag(d: [u8], name: [u8]) -> Option<[u8]> {
+    for i in 0..std.num.min(number(d, 128, 4, true), 200) {
+        let entry = 132 + i * 12
+        if entry + 12 > d.len { return .None }
+        if !std.bytes.eq(d[entry..entry + 4], name) { continue }
+        let (at, size) = (number(d, entry + 4, 4, true), number(d, entry + 8, 4, true))
+        return if at + size <= d.len && size >= 8 { .Some(d[at..at + size]) } else { .None }
+    }
+    .None
+}
+
+/// A curve at the start of these bytes, and how many it takes.
+fn read_curve(d: [u8]) -> Option<(ToneCurve, u64)> {
+    if d.len < 12 { return .None }
+    if std.bytes.eq(d[0..4], b"curv") {
+        let count = number(d, 8, 4, true)
+        if count == 0 { return .Some((.Same, 12)) }
+        if count > 65536 || 12 + count * 2 > d.len { return .None }
+        if count == 1 {
+            let formula: [f64; 7] = [0.0; 7]
+            formula[0] = number(d, 12, 2, true).to_f64() / 256.0
+            return .Some((.Formula(0, formula), 14))
+        }
+        return .Some((.Table([number(d, 12 + i * 2, 2, true).to_f64() / 65535.0 for i in 0..count]), 12 + count * 2))
+    }
+    if !std.bytes.eq(d[0..4], b"para") { return .None }
+    let kind = number(d, 8, 2, true)
+    let count: u64 = match kind { 0 => 1, 1 => 3, 2 => 4, 3 => 5, 4 => 7, _ => { return .None } }
+    if 12 + count * 4 > d.len { return .None }
+    let formula: [f64; 7] = [0.0; 7]
+    for i in 0..count { formula[i] = fixed(d, 12 + i * 4) }
+    .Some((.Formula(kind, formula), 12 + count * 4))
+}
+
+fn ToneCurve.at(c: ToneCurve, x: f64) -> f64 {
+    match c {
+        .Same => unit_part(x)
+        .Table(all) => {
+            let place = unit_part(x) * (all.len() - 1).to_f64()
+            let first = std.num.min(place.to_u64(), all.len() - 2)
+            let part = place - first.to_f64()
+            all[first] * (1.0 - part) + all[first + 1] * part
+        }
+        .Formula(kind, p) => {
+            let raised = std.f64.pow(std.f64.max(p[1] * x + p[2], 0.0), p[0])
+            unit_part(match kind {
+                0 => std.f64.pow(unit_part(x), p[0])
+                1 => if p[1] * x + p[2] >= 0.0 { raised } else { 0.0 }
+                2 => if p[1] * x + p[2] >= 0.0 { raised + p[3] } else { p[3] }
+                3 => if x >= p[4] { raised } else { p[3] * x }
+                _ => if x >= p[4] { raised + p[5] } else { p[3] * x + p[6] }
+            })
+        }
+    }
+}
+
+/// A profile that has a table of colors. The numbers go through `before`, the table, `middle`, the matrix and `after`.
+struct TableProfile {
+    before: Vec<ToneCurve>
+    /// How many numbers the table has for each color. Empty without a table.
+    sizes: Vec<u64>
+    table: Vec<f32>
+    middle: Vec<ToneCurve>
+    matrix: Option<[f64; 12]>
+    after: Vec<ToneCurve>
+    /// What stands for the colors that everybody can see: CIELAB or XYZ, and in which way.
+    out: ProfileOut
+}
+
+@derive(Copy, Eq)
+enum ProfileOut { Lab, OldLab, Xyz }
+
+/// Reads the tables of a tag. Nothing when they aren't whole.
+fn read_tables(d: [u8], channels: u64, is_lab: bool) -> Option<TableProfile> {
+    if d.len < 32 || d[8].to_u64() != channels || d[9] != 3 { return .None }
+    if std.bytes.eq(d[0..4], b"mAB ") { return read_new_tables(d, channels, is_lab) }
+    let wide: u64 = if std.bytes.eq(d[0..4], b"mft2") { 2 } else if std.bytes.eq(d[0..4], b"mft1") { 1 } else { return .None }
+    let size = d[10].to_u64()
+    let (entries, exits, start): (u64, u64, u64) = if wide == 2 { (number(d, 48, 2, true), number(d, 50, 2, true), 52) } else { (256, 256, 48) }
+    if size < 2 || entries < 2 || exits < 2 || entries > 4096 || exits > 4096 { return .None }
+    let count: u64 = 3
+    for _ in 0..channels { count *= size }
+    let whole = start + (channels * entries + count + 3 * exits) * wide
+    if whole > d.len { return .None }
+    let top = if wide == 2 { 65535.0 } else { 255.0 }
+    let at = start
+    let before: Vec<ToneCurve> = []
+    for _ in 0..channels {
+        before.push(.Table([number(d, at + i * wide, wide, true).to_f64() / top for i in 0..entries]))
+        at += entries * wide
+    }
+    let table: Vec<f32> = [(number(d, at + i * wide, wide, true).to_f64() / top).to_f32() for i in 0..count]
+    at += count * wide
+    let after: Vec<ToneCurve> = []
+    for _ in 0..3 {
+        after.push(.Table([number(d, at + i * wide, wide, true).to_f64() / top for i in 0..exits]))
+        at += exits * wide
+    }
+    let out: ProfileOut = if !is_lab { .Xyz } else if wide == 2 { .OldLab } else { .Lab }
+    .Some(TableProfile { before, sizes: Vec.filled(channels, size), table, middle: [], matrix: .None, after, out })
+}
+
+fn read_curves(d: [u8], start: u64, count: u64) -> Option<Vec<ToneCurve>> {
+    let out: Vec<ToneCurve> = []
+    let at = start
+    for _ in 0..count {
+        if at >= d.len { return .None }
+        let (curve, size) = read_curve(d[at..d.len])?
+        out.push(curve)
+        at += (size + 3) / 4 * 4
+    }
+    .Some(out)
+}
+
+fn read_new_tables(d: [u8], channels: u64, is_lab: bool) -> Option<TableProfile> {
+    let places: [u64; 5] = [number(d, 12, 4, true), number(d, 16, 4, true), number(d, 20, 4, true), number(d, 24, 4, true), number(d, 28, 4, true)]
+    let p = TableProfile { before: [], sizes: [], table: [], middle: [], matrix: .None, after: [], out: if is_lab { .Lab } else { .Xyz } }
+    if places[0] == 0 { return .None }
+    p.after = read_curves(d, places[0], 3)?
+    if places[1] > 0 {
+        if places[1] + 48 > d.len { return .None }
+        let matrix: [f64; 12] = [0.0; 12]
+        for i in 0..12 { matrix[i] = fixed(d, places[1] + i * 4) }
+        p.matrix = .Some(matrix)
+    }
+    if places[2] > 0 { p.middle = read_curves(d, places[2], 3)? }
+    if places[3] == 0 { return if channels == 3 { .Some(p) } else { .None } }
+    if places[4] > 0 { p.before = read_curves(d, places[4], channels)? }
+    let at = places[3]
+    if at + 20 > d.len { return .None }
+    let count: u64 = 3
+    for i in 0..channels {
+        let size = d[at + i].to_u64()
+        if size < 2 || count * size > MAX_PROFILE_BYTES { return .None }
+        count *= size
+        p.sizes.push(size)
+    }
+    let wide = d[at + 16].to_u64()
+    if wide != 1 && wide != 2 || at + 20 + count * wide > d.len { return .None }
+    let top = if wide == 2 { 65535.0 } else { 255.0 }
+    p.table = [(number(d, at + 20 + i * wide, wide, true).to_f64() / top).to_f32() for i in 0..count]
+    .Some(p)
+}
+
+/// What a table has between its numbers. `parts` are from 0 to 1.
+fn between_nodes(table: [f32], sizes: [u64], parts: [f64; 4]) -> [f64; 3] {
+    let (base, count) = (0u64, sizes.len)
+    let steps: [u64; 4] = [0; 4]
+    let rests: [f64; 4] = [0.0; 4]
+    let step: u64 = 3
+    for back in 0..count {
+        let i = count - 1 - back
+        let place = parts[i] * (sizes[i] - 1).to_f64()
+        let first = std.num.min(place.to_u64(), sizes[i] - 2)
+        rests[i] = place - first.to_f64()
+        steps[i] = step
+        base += first * step
+        step *= sizes[i]
+    }
+    // From one corner to the opposite one, first along the side that goes furthest.
+    let out: [f64; 3] = [0.0; 3]
+    let (left, used): (f64, [bool; 4]) = (1.0, [false; 4])
+    for _ in 0..count {
+        let next: u64 = 0
+        let most = -1.0
+        for i in 0..count {
+            if !used[i] && rests[i] > most {
+                next = i
+                most = rests[i]
+            }
+        }
+        for k in 0..3 { out[k] += (left - most) * table[base + k].to_f64() }
+        left = most
+        used[next] = true
+        base += steps[next]
+    }
+    for k in 0..3 { out[k] += left * table[base + k].to_f64() }
+    out
+}
+
+/// The color that these numbers stand for, as XYZ in the light of paper where white is 1.
+fn TableProfile.seen(p: TableProfile, parts: [f64; 4]) -> [f64; 3] {
+    let given = parts
+    for i in 0..p.before.len() { given[i] = p.before[i].at(parts[i]) }
+    let v: [f64; 3] = if p.sizes.is_empty() { [given[0], given[1], given[2]] } else { between_nodes(p.table, p.sizes, given) }
+    for i in 0..p.middle.len() { v[i] = p.middle[i].at(v[i]) }
+    if p.matrix is .Some(m) {
+        let old = v
+        for k in 0..3 { v[k] = m[k * 3] * old[0] + m[k * 3 + 1] * old[1] + m[k * 3 + 2] * old[2] + m[9 + k] }
+    }
+    for k in 0..3 { v[k] = p.after[k].at(v[k]) }
+    match p.out {
+        .Xyz => [v[0] * 1.999_969 / 0.9642, v[1] * 1.999_969, v[2] * 1.999_969 / 0.8249]
+        .Lab => seen_lab(v[0] * 100.0, v[1] * 255.0 - 128.0, v[2] * 255.0 - 128.0)
+        .OldLab => seen_lab(v[0] * 65535.0 / 65280.0 * 100.0, v[1] * 65535.0 / 256.0 - 128.0, v[2] * 65535.0 / 256.0 - 128.0)
+    }
+}
+
+/// A color of CIELAB as XYZ where white is 1.
+fn seen_lab(l: f64, a: f64, b: f64) -> [f64; 3] {
+    let y = (l + 16.0) / 116.0
+    let out: [f64; 3] = [y + a / 500.0, y, y - b / 200.0]
+    for k in 0..3 { out[k] = if out[k] > 6.0 / 29.0 { out[k] * out[k] * out[k] } else { (out[k] - 4.0 / 29.0) * 108.0 / 841.0 } }
+    out
+}
+
+/// The light of the three colors of sRGB for XYZ in the light of paper.
+const LIGHT_OF_XYZ: [f64; 9] = [3.133_856_1, -1.616_866_7, -0.490_614_6, -0.978_768_4, 1.916_141_5, 0.033_454, 0.071_945_3, -0.228_991_4, 1.405_242_7]
+
+/// The number of sRGB for light, both from 0 to 1.
+fn shown_light(light: f64) -> f64 {
+    let v = unit_part(light)
+    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+}
+
+/// Reads a profile for pictures with this many colors. Nothing when it's for others, when it isn't understood, or when it
+/// says nothing else than sRGB.
+fn color_map(d: [u8], channels: u64) -> Option<ColorMap> {
+    if d.len < 132 || d.len > MAX_PROFILE_BYTES || !std.bytes.eq(d[36..40], b"acsp") { return .None }
+    let own: u64 = if std.bytes.eq(d[16..20], b"RGB ") { 3 } else if std.bytes.eq(d[16..20], b"GRAY") { 1 } else if std.bytes.eq(d[16..20], b"CMYK") { 4 } else { 0 }
+    let is_lab = std.bytes.eq(d[20..24], b"Lab ")
+    if own != channels || !is_lab && !std.bytes.eq(d[20..24], b"XYZ ") { return .None }
+    let map = ColorMap {
+        kind: .Gray, channels, curves: [], matrix: [0.0; 9], nodes: [], steps: 0, shown: [], last: [0; 4], last_rgb: [0; 3],
+    }
+    if channels == 1 {
+        let (curve, _) = read_curve(profile_tag(d, b"kTRC")?)?
+        for i in 0..256 {
+            let y = curve.at(i.to_f64() / 255.0)
+            if is_lab { y = seen_lab(y * 100.0, 0.0, 0.0)[1] }
+            map.curves.push((shown_light(y) * 255.0).to_f32())
+        }
+    } else if channels != 3 || !map.read_lights(d) {
+        let tag = profile_tag(d, b"A2B1") ?? profile_tag(d, b"A2B0")?
+        map.fill_nodes(read_tables(tag, channels, is_lab)?)
+    }
+    map.last_rgb = map.fresh([0; 4])
+    if channels != 4 && map.is_like_srgb() { .None } else { .Some(map) }
+}
+
+/// Reads a profile that says how bright each of the three colors is, and which ones they are.
+fn ColorMap.read_lights(mut m: ColorMap, d: [u8]) -> bool {
+    let columns: [f64; 9] = [0.0; 9]
+    let names: [([u8], [u8]); 3] = [(b"rXYZ", b"rTRC"), (b"gXYZ", b"gTRC"), (b"bXYZ", b"bTRC")]
+    m.curves.clear()
+    for i in 0..3 {
+        let .Some(place) = profile_tag(d, names[i].0) else { return false }
+        let .Some(tone) = profile_tag(d, names[i].1) else { return false }
+        if place.len < 20 { return false }
+        for k in 0..3 { columns[k * 3 + i] = fixed(place, 8 + k * 4) }
+        let .Some((curve, _)) = read_curve(tone) else { return false }
+        for v in 0..256 { m.curves.push(curve.at(v.to_f64() / 255.0).to_f32()) }
+    }
+    for row in 0..3 {
+        for column in 0..3 {
+            let sum = 0.0
+            for k in 0..3 { sum += LIGHT_OF_XYZ[row * 3 + k] * columns[k * 3 + column] }
+            m.matrix[row * 3 + column] = sum.to_f32()
+        }
+    }
+    m.kind = .Light
+    for i in 0..LIGHT_STEPS { m.shown.push(byte_of(shown_light(i.to_f64() / (LIGHT_STEPS - 1).to_f64()))) }
+    true
+}
+
+/// Makes a table with the numbers of sRGB for all colors.
+fn ColorMap.fill_nodes(mut m: ColorMap, p: TableProfile) {
+    m.kind = .Grid
+    m.steps = if m.channels == 4 { STEPS_OF_FOUR } else { STEPS_OF_THREE }
+    // The darkest color of a printer isn't black. It becomes black here, as all else is shown a bit darker for that.
+    let darkest = p.seen(if m.channels == 4 { [1.0; 4] } else { [0.0; 4] })[1]
+    let black = std.f64.clamp(darkest, 0.0, 0.184)
+    let count: u64 = 1
+    for _ in 0..m.channels { count *= m.steps }
+    m.nodes.reserve(count * 3)
+    for i in 0..count {
+        let (rest, parts): (u64, [f64; 4]) = (i, [0.0; 4])
+        for back in 0..m.channels {
+            parts[m.channels - 1 - back] = (rest % m.steps).to_f64() / (m.steps - 1).to_f64()
+            rest /= m.steps
+        }
+        let seen = p.seen(parts)
+        for k in 0..3 { seen[k] = (seen[k] - black) / (1.0 - black) }
+        for row in 0..3 {
+            let light = LIGHT_OF_XYZ[row * 3] * seen[0] * 0.9642 + LIGHT_OF_XYZ[row * 3 + 1] * seen[1] + LIGHT_OF_XYZ[row * 3 + 2] * seen[2] * 0.8249
+            m.nodes.push((shown_light(light) * 255.0).to_f32())
+        }
+    }
+}
+
+/// The color of sRGB for the numbers of a pixel.
+@inline
+fn ColorMap.rgb(mut m: ColorMap, own: [u8; 4]) -> [u8; 3] {
+    if own != m.last {
+        m.last_rgb = m.fresh(own)
+        m.last = own
+    }
+    m.last_rgb
+}
+
+fn ColorMap.fresh(m: ColorMap, own: [u8; 4]) -> [u8; 3] {
+    match m.kind {
+        .Gray => {
+            let v = byte_near(m.curves[own[0].to_u64()])
+            [v, v, v]
+        }
+        .Light => {
+            let (r, g, b) = (m.curves[own[0].to_u64()], m.curves[256 + own[1].to_u64()], m.curves[512 + own[2].to_u64()])
+            let out: [u8; 3] = [0; 3]
+            for k in 0..3 {
+                let light = m.matrix[k * 3] * r + m.matrix[k * 3 + 1] * g + m.matrix[k * 3 + 2] * b
+                out[k] = m.shown[if light > 0.0 { (std.num.min(light, 1.0) * (LIGHT_STEPS - 1).to_f32() + 0.5).to_u64() } else { 0 }]
+            }
+            out
+        }
+        .Grid => {
+            let parts: [f64; 4] = [0.0; 4]
+            for i in 0..m.channels { parts[i] = own[i].to_f64() / 255.0 }
+            let sizes: [u64; 4] = [m.steps; 4]
+            let v = between_nodes(m.nodes, sizes[0..m.channels], parts)
+            [byte_near(v[0].to_f32()), byte_near(v[1].to_f32()), byte_near(v[2].to_f32())]
+        }
+    }
+}
+
+/// Whether nobody could see a difference.
+fn ColorMap.is_like_srgb(m: ColorMap) -> bool {
+    let count: u64 = if m.channels == 1 { 256 } else { 729 }
+    for i in 0..count {
+        let own: [u8; 4] = if m.channels == 1 { [i.to_u8(), i.to_u8(), i.to_u8(), 0] } else { [step_of(i / 81), step_of(i / 9 % 9), step_of(i % 9), 0] }
+        let made = m.fresh(own)
+        for k in 0..3 { if (if made[k] > own[k] { made[k] - own[k] } else { own[k] - made[k] }) > 2 { return false } }
+    }
+    true
+}
+
+/// One of nine numbers from 0 to 255.
+fn step_of(i: u64) -> u8 { (i * 255 / 8).to_u8() }
+
+/// Turns the colors of a whole picture into sRGB.
+fn ColorMap.apply(mut m: ColorMap, mut p: drawing.Picture) {
+    if m.channels == 4 { return }
+    for i in 0..p.rgba.len() / 4 {
+        let made = m.rgb([p.rgba[i * 4], p.rgba[i * 4 + 1], p.rgba[i * 4 + 2], 0])
+        for k in 0..3 { p.rgba[i * 4 + k] = made[k] }
+    }
+}
+
+/// The profile in the file of a picture, with how many colors its pixels have. TIFF has its own way.
+fn profile_in(bytes: [u8]) -> Option<(Vec<u8>, u64)> {
+    match file_type(bytes) {
+        .Some(.Jpeg) => profile_in_jpeg(bytes)
+        .Some(.Png) => profile_in_png(bytes)
+        .None => if bytes.len >= 12 && starts_with(bytes, b"RIFF") && std.bytes.eq(bytes[8..12], b"WEBP") { profile_in_webp(bytes) } else { .None }
+        _ => .None
+    }
+}
+
+/// It's in parts of 64 KB, which say their place.
+fn profile_in_jpeg(d: [u8]) -> Option<(Vec<u8>, u64)> {
+    let parts: Vec<(u64, u64, u64)> = []
+    let (channels, at): (u64, u64) = (0, 2)
+    while at + 4 <= d.len && d[at] == 0xff {
+        let marker = d[at + 1]
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        let end = at + 2 + big_u16(d, at + 2)
+        if marker == 0xda || marker == 0xd9 || end < at + 4 || end > d.len { break }
+        if marker == 0xe2 && end >= at + 18 && std.bytes.eq(d[at + 4..at + 16], b"ICC_PROFILE\x00") { parts.push((d[at + 16].to_u64(), at + 18, end)) }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc && end >= at + 10 { channels = d[at + 9].to_u64() }
+        at = end
+    }
+    if parts.is_empty() || parts.len() > 255 { return .None }
+    parts.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out: Vec<u8> = []
+    for (_, from, to) in parts { out.push_bytes(d[from..to]) }
+    .Some((out, channels))
+}
+
+fn profile_in_png(d: [u8]) -> Option<(Vec<u8>, u64)> {
+    let at: u64 = 8
+    while at + 12 <= d.len {
+        let size = number(d, at, 4, true)
+        let name = d[at + 4..at + 8]
+        if at + 12 + size > d.len || std.bytes.eq(name, b"IDAT") { return .None }
+        if std.bytes.eq(name, b"iCCP") {
+            let part = d[at + 8..at + 8 + size]
+            let from = std.bytes.find(part, 0, part.len, b"\x00") + 2
+            if from >= part.len { return .None }
+            let out: Vec<u8> = []
+            let options = std.compress.deflate.Options { max_out: MAX_PROFILE_BYTES, ..std.compress.deflate.Options.default() }
+            let read = try std.compress.deflate.inflate_zlib_prefix_into(part[from..part.len], options, mut out)
+            if read.is_err() { return .None }
+            return .Some((out, if d.len > 25 && d[25] & 2 == 0 { 1 } else { 3 }))
+        }
+        at += 12 + size
+    }
+    .None
+}
+
+fn profile_in_webp(d: [u8]) -> Option<(Vec<u8>, u64)> {
+    let at: u64 = 12
+    for _ in 0..8 {
+        if at + 8 > d.len { return .None }
+        let size = number(d, at + 4, 4, false)
+        if at + 8 + size > d.len { return .None }
+        if std.bytes.eq(d[at..at + 4], b"ICCP") { return .Some((d[at + 8..at + 8 + size].to_vec(), 3)) }
+        at += 8 + size + size % 2
+    }
+    .None
+}

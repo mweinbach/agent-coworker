@@ -51,6 +51,15 @@ pub fn PageWriter.name_pages(mut w: PageWriter, pages: [drawing.LaidOutPage]) {
     }
 }
 
+/// Lets links go to `#name`, a place on a page with this height, for those who don't have all pages at once. This comes before the
+/// first page. Of places with the same name, the first one counts.
+pub fn PageWriter.name_place(mut w: PageWriter, name: str, page: u64, at: drawing.Point, height: f64) {
+    if page < w.writer.page_ids.len() && !w.writer.names.contains(name) { w.writer.names.insert(name.clone(), NamedPlace { page, at: up(at, page_side(height)) }) }
+}
+
+/// Says before the first page that some pages have tags, for those who don't have all pages at once.
+pub fn PageWriter.start_tags(mut w: PageWriter) { if !w.writer.structure.is_on { w.writer.structure.start() } }
+
 /// Writes the next page. More pages than [[PageWriter.new]] was told are left out.
 pub fn PageWriter.add<F: Fonts, S: Shadows>(mut w: PageWriter, page: drawing.Page, pictures: drawing.Pictures, fonts: F, mut shadows: S) {
     if w.pages == w.writer.page_ids.len() { return }

@@ -25,9 +25,18 @@
 /// - A page without colors becomes a gray PNG, which is smaller and faster to write.
 /// - The share in the name of a pattern (`pct250`) stops at 100. A huge one overflows in Rust.
 /// - Patterns and pictures live in `drawing.Pictures`.
+/// - [[turned_for]] says how a picture is turned after another photo took its place.
+/// - Groups can mix with what is under them as in SVG and PDF (`drawing.Blend`), and can be isolated from it. [[Layer]] has the
+///   steps of the filters of SVG. More than 6 groups inside of each other that need pixels of their own are drawn plainly.
+/// - Pictures with a color profile show the colors that it means, in sRGB: profiles with three lights, with a curve for gray,
+///   and with tables, as those for the inks of a press have them. They come from JPEG, PNG, WebP and TIFF. Rust ignores them, so
+///   photos of phones look dull there, and those for print far too loud. A JPEG keeps its file and its profile in a PDF.
+/// - JPEG with 12 bits, and BigTIFF. Office can't show them, so [[picture_type]] doesn't name them.
 ///
-/// Not read, as in Office: BigTIFF, TIFF with WebP, LZMA or Zstandard inside, JPEG with arithmetic coding or 12 bits. JPEG XR,
-/// HEIC and AVIF aren't read either. Color profiles are ignored, and the first page or frame is the one that shows.
+/// Not read: TIFF with WebP, LZMA or Zstandard inside, and JPEG with arithmetic coding, without a loss or in layers. HEIC, AVIF,
+/// JPEG XR, JPEG XL, JPEG 2000 and files of Photoshop aren't read either, and the message names the format. Profiles in BMP and
+/// GIF don't count, nor do the numbers for light in a PNG without a profile (`gAMA`, `cHRM`). The first page or frame is the one
+/// that shows.
 ///
 /// Notes of a camera about how to turn a photo aren't followed when it is drawn, as in Office. [[orientation]] is for the
 /// code that inserts photos.

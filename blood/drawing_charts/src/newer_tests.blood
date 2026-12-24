@@ -47,6 +47,15 @@ test "a treemap gives each part the room of its number" {
     assert see_xml(newer_xml(data, newer_series("sunburst", ""), ""))?.shapes(1).len() >= 1
 }
 
+test "a new branch doesn't take the names of the one before" {
+    let data = "${newer_names("${names_level("Red||")}${names_level("Apple|Pear|")}${names_level("Fruit||Nuts")}")}${newer_numbers("size", "5|3|2")}"
+    let seen = see_xml(newer_xml(data, newer_series("sunburst", "").replace("categoryName=\"0\" value=\"1\"", "categoryName=\"1\""), ""))?
+    assert seen.has("Nuts") && seen.has("Pear") && seen.has("Red")
+    let count: u64 = 0
+    for own in seen.all { if own.text == "Pear" { count += 1 } }
+    assert count == 1
+}
+
 test "a histogram counts what is in its bins" {
     let data = newer_numbers("val", "1|2|2|3|7|8|9|12")
     let seen = see_xml(newer_xml(data, newer_series("clusteredColumn", "<cx:binning intervalClosed=\"r\"><cx:binSize val=\"5\"/></cx:binning>"), NEWER_AXES))?

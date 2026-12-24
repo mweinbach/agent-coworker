@@ -17,20 +17,23 @@ fn sum_of(sizes: [f64], from: u64, count: u64) -> f64 {
     sum
 }
 
-/// Draws a `tbl` with its top left corner at the origin. `wanted` are words to tell about.
-fn Drawer.draw_table(mut d: Drawer, r: slide_files.Reading, tbl: slide_files.Element, width: f64, fields: slide_files.Fields, wanted: Option<slide_files.WordsOf>, mut out: Vec<drawing.Op>) -> DrawnTable needs { drawing_fonts.FontFiles } {
+/// Draws a `tbl` with its top left corner at the origin. `wanted` are words to tell about, and `about` is what it shows.
+fn Drawer.draw_table(mut d: Drawer, r: slide_files.Reading, tbl: slide_files.Element, width: f64, fields: slide_files.Fields, wanted: Option<slide_files.WordsOf>, about: str, mut out: Vec<drawing.Op>) -> DrawnTable needs { drawing_fonts.FontFiles } {
     let table = slide_files.Table.read(r, mut d.notes, tbl, width)
     let stated = sum_of(table.rows, 0, table.rows.len())
     let rows = table.rows.clone()
     let (texts, fit) = d.grow_rows(r, table, tbl, fields, mut rows)
     let (xs, ys) = (slide_files.starts_of(table.columns), slide_files.starts_of(rows))
+    let behind: Vec<drawing.Op> = []
     for cell in table.cells {
         let .Some(fill) = table.fill_of(cell) else { continue }
         let area = cell_area(cell, xs, ys)
-        if area.to_path() is .Some(path) { d.fill(r, fill, path, area, .Normal, mut out) }
+        if area.to_path() is .Some(path) { d.fill(r, fill, path, area, .Normal, mut behind) }
     }
     for line in mut table.lines { line = d.settled_line(r, line.clone()) }
-    push_edges(table, xs, ys, mut out)
+    push_edges(table, xs, ys, mut behind)
+    d.push_as(drawing.Tag.of(.Decoration), behind, mut out)
+    let number = if d.tags_steps() { d.next_number() } else { 0 }
     let words: Option<slide_files.Words> = .None
     for i in 0..table.cells.len() {
         let cell = table.cells[i]
@@ -40,10 +43,21 @@ fn Drawer.draw_table(mut d: Drawer, r: slide_files.Reading, tbl: slide_files.Ele
             words = .Some(slide_files.Words.read(r, mut d.notes, table.text_of(tbl, i), settings, area))
             if own.hide { continue }
         } }
-        if texts[i] is .Some(text) {
-            let made = d.place_text(text, cell.body, area)
-            for op in move made.ops { out.push(op) }
-        }
+        d.tags.role = .Body
+        let steps: Vec<drawing.Op> = if texts[i] is .Some(text) { d.place_text(text, cell.body, area).ops } else { [] }
+        if number > 0 {
+            // Empty cells count too, as they keep the others in their columns.
+            let role: drawing.Role = match (table.has_header_row && cell.row == 0, table.has_header_column && cell.column == 0) {
+                (true, true) => .HeaderCell(.Both)
+                (true, false) => .HeaderCell(.Column)
+                (false, true) => .HeaderCell(.Row)
+                _ => .Cell
+            }
+            out.push(drawing.tagged([
+                drawing.Tag.of(.Table).number(number).describe(about), drawing.Tag.of(.Row).number(cell.row + 1),
+                drawing.Tag { role, columns: cell.column_span, rows: cell.row_span },
+            ], steps))
+        } else { out.append_move(steps) }
     }
     let (w, h) = (sum_of(table.columns, 0, table.columns.len()), sum_of(rows, 0, rows.len()))
     let merged = table.merged()

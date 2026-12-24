@@ -175,6 +175,7 @@ fn Reader.title(mut r: Reader, e: Element, base: drawing_text.TextStyle, otherwi
     let body = if rich.is_some() { rich } else { e.child("txPr") }
     title.angle = text_angle(body)
     title.is_stacked = has_stacked_letters(body)
+    if body is .Some(text) { if text.child("bodyPr") is .Some(own) { title.stands_up = own.attr_is("vert", "eaVert") } }
     if rich is .Some(own) {
         title.text = r.rich_text(own, style)
         if own.path(["p", "pPr", "defRPr"]) is .Some(first) { let _ = r.apply_text(mut title.style, first) }

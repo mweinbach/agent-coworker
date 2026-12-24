@@ -1,0 +1,137 @@
+/// Whether a PDF may say that everybody can use it (PDF/UA-1, ISO 14289-1).
+///
+/// These are the rules that a program can check, as the Matterhorn Protocol and veraPDF have them, as far as a file of ours
+/// can break them. Only people can say whether a description is a good one or whether a header cell is the right one.
+namespace drawing_pdf
+
+/// A table with more places than this isn't checked, and one with more columns can't be used by anybody.
+const MOST_PLACES: u64 = 16_000_000
+const MOST_COLUMNS: u64 = 20_000
+
+/// What the structure says is right in the end, with the title and the language of the file.
+fn Structure.is_for_all(s: Structure, info: Info, outline: Vec<OutlineLine>) -> bool {
+    if !s.is_on || s.has_doubts || (info.title ?? "").trim_view().is_empty() || drawing.language_tag(info.language).is_empty() { return false }
+    for line in outline { if line.title.trim_view().is_empty() { return false } }
+    let kept = s.kept()
+    for i in 0..s.parts.len() {
+        if !kept[i] { continue }
+        let part: view Part = s.parts[i]
+        // Of a picture, somebody says what it shows, and of a formula how it's read.
+        if s.is_drawing(i) && part.tag.text.trim_view().is_empty() { return false }
+        if part.kind == .Said && !part.tag.language.is_empty() && drawing.language_tag(part.tag.language).is_empty() { return false }
+        if !s.has_right_kids(i, kept) { return false }
+        if s.name_of(i) == "Table" && !s.is_table_whole(i, kept) { return false }
+    }
+    s.has_right_headings(kept)
+}
+
+/// Which parts can be in a part with this name. Empty for one that can have any part, and text.
+fn kids_of(name: str) -> Vec<str> {
+    match name {
+        "Table" => ["TR", "Caption"]
+        "TR" => ["TH", "TD"]
+        "L" => ["L", "LI", "Caption"]
+        "LI" => ["Lbl", "LBody"]
+        "TOC" => ["TOC", "TOCI", "Caption"]
+        _ => []
+    }
+}
+
+/// Lists, tables and tables of contents have a strict form.
+fn Structure.has_right_kids(s: Structure, at: u64, kept: Vec<bool>) -> bool {
+    let name = s.name_of(at)
+    let own = kids_of(name)
+    let kids: Vec<Kid> = [kid for kid in s.in_order(at) if s.is_there(kid, kept)]
+    for i in 0..kids.len() {
+        let .Part(kid) = kids[i] else { if own.is_empty() { continue } else { return false } }
+        let inner = s.name_of(kid)
+        if inner == "LBody" && name != "LI" { return false }
+        if own.is_empty() { continue }
+        if !own.contains(inner) { return false }
+        // A caption comes first. That of a table can also come last.
+        if inner == "Caption" && i > 0 && (name != "Table" || i + 1 < kids.len() || s.is_caption(kids[0])) { return false }
+    }
+    true
+}
+
+fn Structure.is_there(s: Structure, kid: Kid, kept: Vec<bool>) -> bool { if kid is .Part(at) { kept[at] } else { true } }
+
+fn Structure.is_caption(s: Structure, kid: Kid) -> bool { if kid is .Part(at) { s.name_of(at) == "Caption" } else { false } }
+
+/// Whether the first heading is of the first level, and none is left out on the way down, in the order of reading.
+fn Structure.has_right_headings(s: Structure, kept: Vec<bool>) -> bool {
+    let level: u64 = 0
+    // What is still to be read, from the last to the next one.
+    let waiting: Vec<u64> = [0]
+    while waiting.try_pop() is .Some(at) {
+        if s.parts[at].kind == .Said { if s.parts[at].tag.role is .Heading(n) {
+            let own = std.num.clamp(n, 1, 6)
+            if own > level + 1 { return false }
+            level = own
+        } }
+        let kids = s.in_order(at)
+        for k in 0..kids.len() { if kids[kids.len() - 1 - k] is .Part(one) { if kept[one] { waiting.push(one) } } }
+    }
+    true
+}
+
+/// What a column of a table has in the row in hand.
+@derive(Copy)
+struct ColumnState {
+    /// For how many more rows a cell from above covers it, and whether that one is a header of its rows.
+    covered: u64
+    is_row_header: bool
+    /// Whether a header of the column was above.
+    has_header: bool
+}
+
+/// Whether all rows of a table have the same number of columns, and every cell has a header above or before it.
+fn Structure.is_table_whole(s: Structure, at: u64, kept: Vec<bool>) -> bool {
+    let columns: Vec<ColumnState> = []
+    let (is_first, spent) = (true, 0u64)
+    for kid in s.in_order(at) {
+        let .Part(row) = kid else { continue }
+        if !kept[row] || s.name_of(row) != "TR" { continue }
+        let place: u64 = 0
+        // Of the row in hand.
+        let has_header = false
+        for one in s.in_order(row) {
+            let .Part(cell) = one else { continue }
+            if !kept[cell] { continue }
+            while place < columns.len() && columns[place].covered > 0 {
+                if columns[place].is_row_header { has_header = true }
+                place += 1
+            }
+            let tag: view drawing.Tag = s.parts[cell].tag
+            let (width, height) = (std.num.max(tag.columns, 1), std.num.max(tag.rows, 1))
+            if width > MOST_COLUMNS || place + width > MOST_COLUMNS { return false }
+            let (heads_column, heads_row) = if tag.role is .HeaderCell(scope) { (scope != .Row, scope != .Column) } else { (false, false) }
+            let is_header = heads_column || heads_row
+            let is_named = has_header
+            for k in place..place + width {
+                if k == columns.len() {
+                    if !is_first { return false }
+                    columns.push(ColumnState { covered: 0, is_row_header: false, has_header: false })
+                }
+                // Something from above is in the way.
+                if columns[k].covered > 0 { return false }
+                if columns[k].has_header { is_named = true }
+                if heads_column { columns[k].has_header = true }
+                columns[k].covered = height
+                columns[k].is_row_header = heads_row
+            }
+            if !is_header && !is_named { return false }
+            if heads_row { has_header = true }
+            place += width
+        }
+        for column in mut columns {
+            if column.covered == 0 { return false }
+            column.covered -= 1
+        }
+        is_first = false
+        spent += columns.len() + 1
+        if spent > MOST_PLACES { return false }
+    }
+    // Nothing reaches out of the table.
+    !is_first && !columns.is_empty() && !columns.any({ c => c.covered > 0 })
+}

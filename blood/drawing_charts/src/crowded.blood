@@ -1,0 +1,140 @@
+// Pies with more long names than there is room for around them: the names stand in two columns, and lines lead to the slices.
+
+namespace drawing_charts
+
+/// Where the labels of a crowded pie go, and what is left for the pie.
+struct LabelColumns {
+    /// For each label the middle of its side that is next to the pie. None for those that are elsewhere.
+    places: Vec<Option<drawing.Point>>
+    /// The widest that a label gets.
+    width: f64
+    /// How much smaller the text is.
+    scale: f64
+    /// The room that each column takes.
+    left: f64 = 0.0
+    right: f64 = 0.0
+}
+
+/// Text gets at most this much smaller, and lies on each other after that.
+const LEAST_LABEL_SCALE: f64 = 0.5
+/// The part of the chart that one column can take.
+const COLUMN_WIDTH: f64 = 0.3
+
+/// A label that needs a place in a column.
+@derive(Copy)
+struct ColumnEntry { label: u64, w: f64, h: f64, y: f64, across: f64, top: f64 = 0.0 }
+
+fn RichText.shrink(mut t: RichText, scale: f64) { for line in mut t.lines { for run in mut line.runs { run.style.size *= scale } } }
+
+fn PlacedLabel.shrink(mut l: PlacedLabel, scale: f64) {
+    if scale == 1.0 { return }
+    l.text.shrink(scale)
+    l.labels.style.size *= scale
+}
+
+fn height_of(all: [ColumnEntry]) -> f64 {
+    let sum: f64 = 0.0
+    for e in all { sum += e.h }
+    sum
+}
+
+/// Gives each entry of a column a place as close to its slice as the others allow.
+fn spread(mut all: Vec<ColumnEntry>, top: f64, bottom: f64) {
+    all.sort_by { a, b => if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal } }
+    let sum = height_of(all)
+    let room = bottom - top
+    if sum > room {
+        // There is no good place then, but each of them can still be told from its neighbors by its first letters.
+        let factor = room / sum
+        let next = top
+        for e in mut all {
+            e.top = next
+            next += e.h * factor
+        }
+        return
+    }
+    let next = top
+    for e in mut all {
+        e.top = std.f64.max(e.y - e.h / 2.0, next)
+        next = e.top + e.h
+    }
+    let end = bottom
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].top + all[i].h <= end { return }
+        all[i].top = end - all[i].h
+        end = all[i].top
+    }
+}
+
+/// The columns for the labels around a pie, or None when all of them have room next to their slices.
+fn Pen.label_columns(mut d: Pen, labels: [SliceLabel], whole: drawing.Rect) -> Option<LabelColumns> needs { drawing_fonts.FontFiles } {
+    if labels.len < 2 || labels.len > MAX_AROUND { return .None }
+    let around = Around {}
+    let outside: Vec<u64> = []
+    for i in 0..labels.len {
+        let l: view SliceLabel = labels[i]
+        if l.label.moved.is_some() { continue }
+        let set = d.set_rich(l.label.text, l.label.usual_width(whole))
+        let size = drawing.Point.at(set.w, set.h)
+        if l.spot(size).1 { continue }
+        outside.push(i)
+        let _ = around.find(l.slice, size, whole)
+    }
+    if !around.is_crowded { return .None }
+    let width = whole.w * COLUMN_WIDTH
+    let scale: f64 = 1.0
+    loop {
+        let (left, right): (Vec<ColumnEntry>, Vec<ColumnEntry>) = ([], [])
+        for i in outside {
+            let l: view SliceLabel = labels[i]
+            let own = l.label.clone()
+            own.shrink(scale)
+            let set = d.set_rich(own.text, width)
+            let at = l.slice.at(l.slice.outer, 0.5)
+            let across = at.x - l.slice.center.x
+            let e = ColumnEntry { label: i, w: set.w, h: set.h, y: at.y, across: std.f64.abs(across) }
+            if across >= 0.0 { right.push(e) } else { left.push(e) }
+        }
+        // One large slice can push all others to one side. Those next to the middle can as well be on the other one.
+        balance(mut left, mut right, whole.h)
+        if (height_of(left) <= whole.h && height_of(right) <= whole.h) || scale <= LEAST_LABEL_SCALE {
+            let out = LabelColumns { places: Vec.filled(labels.len, Option<drawing.Point>.None), width, scale }
+            for e in left { out.left = std.f64.max(out.left, e.w) }
+            for e in right { out.right = std.f64.max(out.right, e.w) }
+            spread(mut left, whole.y, whole.y + whole.h)
+            spread(mut right, whole.y, whole.y + whole.h)
+            for e in left { out.places[e.label] = .Some(drawing.Point.at(whole.x + out.left, e.top + e.h / 2.0)) }
+            for e in right { out.places[e.label] = .Some(drawing.Point.at(whole.x + whole.w - out.right, e.top + e.h / 2.0)) }
+            return .Some(out)
+        }
+        scale = std.f64.max(scale - 0.1, LEAST_LABEL_SCALE)
+    }
+}
+
+fn balance(mut a: Vec<ColumnEntry>, mut b: Vec<ColumnEntry>, room: f64) {
+    if height_of(a) > room && height_of(b) < room { hand_over(mut a, mut b, room) } else if height_of(b) > room && height_of(a) < room { hand_over(mut b, mut a, room) }
+}
+
+fn hand_over(mut from: Vec<ColumnEntry>, mut to: Vec<ColumnEntry>, room: f64) {
+    from.sort_by { a, b => if a.across > b.across { .Less } else if a.across < b.across { .Greater } else { .Equal } }
+    let (much, little) = (height_of(from), height_of(to))
+    while much > room {
+        let e = from.pop() ?? return
+        if little + e.h > much {
+            from.push(e)
+            return
+        }
+        much -= e.h
+        little += e.h
+        to.push(e)
+    }
+}
+
+/// The radius and the middle of a pie between the columns.
+fn LabelColumns.squeeze(c: LabelColumns, center: drawing.Point, radius: f64, whole: drawing.Rect, gap: f64) -> (drawing.Point, f64) {
+    let (left, right) = (whole.x + (if c.left > 0.0 { c.left + gap } else { 0.0 }), whole.x + whole.w - (if c.right > 0.0 { c.right + gap } else { 0.0 }))
+    let own = std.f64.max(std.f64.min(radius, (right - left) / 2.0), 2.0)
+    (drawing.Point.at(std.f64.max(std.f64.min(center.x, right - own), left + own), center.y), own)
+}

@@ -63,6 +63,8 @@ struct Css {
     right_to_left: Option<bool> = .None
     page_break: Option<bool> = .None
     border: Option<bool> = .None
+    /// `image-orientation`, false for `none`.
+    is_upright: Option<bool> = .None
     top: Side = .Unset
     right: Side = .Unset
     bottom: Side = .Unset
@@ -98,6 +100,7 @@ fn Css.add(mut css: Css, over: Css) {
     if over.right_to_left.is_some() { css.right_to_left = over.right_to_left }
     if over.page_break.is_some() { css.page_break = over.page_break }
     if over.border.is_some() { css.border = over.border }
+    if over.is_upright.is_some() { css.is_upright = over.is_upright }
     if !(over.top is .Unset) { css.top = over.top }
     if !(over.right is .Unset) { css.right = over.right }
     if !(over.bottom is .Unset) { css.bottom = over.bottom }
@@ -188,6 +191,7 @@ fn Css.set(mut css: Css, found: Declaration) {
         },
         "width" => css.width = size_of(word),
         "height" => css.height = size_of(word),
+        "image-orientation" => css.is_upright = .Some(word != "none"),
         "list-style-type" | "list-style" => css.marker = .Some(word),
         "mso-list" => css.mso_list = .Some(word),
         "direction" => css.right_to_left = .Some(word == "rtl"),

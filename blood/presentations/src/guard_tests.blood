@@ -1,0 +1,59 @@
+/// What the author of a file wants: a password for changing it, and presentations that are marked as final.
+namespace presentations
+
+/// "Grüße", hashed with another program.
+const VERIFIER: str = "<p:modifyVerifier cryptProviderType=\"rsaAES\" cryptAlgorithmClass=\"hash\" cryptAlgorithmType=\"typeAny\" cryptAlgorithmSid=\"14\" spinCount=\"1000\" saltData=\"AQIDBAUGBwgJCgsMDQ4PEA==\" hashData=\"NA6wSKpCCInzKB05olJyaajSJGmw+hK5OeevpKDO6PBhtgqjdzG+nTQGExpSFf86erySbMakEV9Cnf7SDZIykQ==\"/>"
+/// The same as the strict format has it, with SHA-1.
+const STRICT_VERIFIER: str = "<p:modifyVerifier algorithmName=\"SHA-1\" spinValue=\"50\" saltValue=\"AQIDBAUGBwgJCgsMDQ4PEA==\" hashValue=\"yG5WXBi6k1ABv4uQvliaHNoby4c=\"/>"
+const FINAL: str = "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"2\" name=\"_MarkAsFinal\"><vt:bool>true</vt:bool></property></Properties>"
+
+fn guarded(verifier: str) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+    let bytes = made("a.pptx", "[{ 'layout': 'title', 'title': 'Plan' }]")?
+    let deck = open(bytes, TODAY)?.deck
+    try {
+        let text = deck.package.text("ppt/presentation.xml")?
+        deck.package.set("ppt/presentation.xml", std.bytes.of_str(text.replace("</p:presentation>", "$verifier</p:presentation>")))
+        deck.package.set("docProps/custom.xml", std.bytes.of_str(FINAL))
+        deck.package.set_type("docProps/custom.xml", "application/vnd.openxmlformats-officedocument.custom-properties+xml")?
+        let _ = deck.package.relate("", "custom-properties", .Part("docProps/custom.xml"))?
+        return deck.save()?
+    } catch { office_files.Error { message } => fail error(message) }
+}
+
+test "the password for changing a file counts as in PowerPoint" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let operations = json_of("[{ 'op': 'add_text_box', 'slide': 1, 'text': 'New', 'x': 10, 'y': 10, 'width': 100 }]")?
+        for verifier in [VERIFIER, STRICT_VERIFIER] {
+            let bytes = guarded(verifier)?
+            let said = told(read(bytes, ReadRequest {})?, "restrictions")
+            assert said.contains("The author set a password for changing this file.") && said.contains("marked this presentation as final") && said.contains("ask them first")
+            let refused = try edit_file(mut fonts, bytes, "b/A.pptx", "b/./a.pptx", operations, test_files()?, EditOptions {}, quiet())
+            let .Err(e) = refused else { assert false; return }
+            assert e.kind == .Restricted && e.message.contains("The author set a password for changing this file. Pass 'output' with a new name")
+            let wrong = try edit_file(mut fonts, bytes, "a.pptx", "a.pptx", operations, test_files()?, EditOptions { password: .Some("Grusse") }, quiet())
+            let .Err(e) = wrong else { assert false; return }
+            assert e.kind == .WrongPassword
+            // With the password, under another name, and when the user says so. Both wishes stay in the file.
+            for (name, options) in [("a.pptx", EditOptions { password: .Some("Grüße") }), ("copy.pptx", EditOptions {}), ("a.pptx", EditOptions { restrictions: .Override })] {
+                let done = edit_file(mut fonts, bytes, "a.pptx", name, operations, test_files()?, options, quiet())?
+                let main = done.deck.package.text("ppt/presentation.xml") catch { office_files.Error { message } => fail error(message) }
+                assert main.contains(verifier)
+                assert told(done.answer, "restrictions").contains("password") && done.deck.guard().is_final
+            }
+        }
+        assert told(read(made("a.pptx", "[{ 'layout': 'title', 'title': 'Plan' }]")?, ReadRequest {})?, "restrictions") == "-"
+    }
+}
+
+test "a password that nobody can check doesn't open a file" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let operations = json_of("[{ 'op': 'delete_slide', 'slide': 1 }]")?
+        for verifier in ["<p:modifyVerifier/>", VERIFIER.replace("\"1000\"", "\"4000000000\""), VERIFIER.replace("\"1000\"", "\"-1\""), VERIFIER.replace("\"14\"", "\"99\"")] {
+            let tried = try edit_file(mut fonts, guarded(verifier)?, "a.pptx", "a.pptx", operations, test_files()?, EditOptions { password: .Some("Grüße") }, quiet())
+            let .Err(e) = tried else { assert false; return }
+            assert e.kind == .Restricted
+        }
+    }
+}

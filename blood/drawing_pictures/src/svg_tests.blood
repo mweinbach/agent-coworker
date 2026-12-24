@@ -15,10 +15,10 @@ fn svg_is_wrong(name: str, most: u64) -> str needs { std.sys.Fs, drawing_fonts.F
 
 /// The kept SVG files, and how many of 1000 pixels may differ by more than 32. Edges are smoothed in another way than in
 /// Rust, the lines of `chart` have `crispEdges`, and Rust finds places on a path only roughly.
-const SVG_FILES: [(str, u64); 25] = [
+const SVG_FILES: [(str, u64); 28] = [
     ("shapes", 1), ("paths", 2), ("strokes", 2), ("colors", 0), ("css", 0), ("groups", 0), ("bounds", 0), ("ratio", 0), ("gradients", 0), ("patterns", 1),
     ("clips", 2), ("masks", 0), ("markers", 2), ("use", 3), ("nested", 6), ("images", 4), ("icon", 0), ("illustrator", 1), ("figma", 3), ("inkscape", 2),
-    ("chart", 13), ("text", 2), ("text-paint", 9), ("text-vertical", 1), ("labels", 1),
+    ("chart", 13), ("text", 2), ("text-paint", 9), ("text-vertical", 1), ("labels", 1), ("filters", 2), ("surfaces", 0), ("blends", 0),
 ]
 
 test "SVG is drawn as in Rust" {

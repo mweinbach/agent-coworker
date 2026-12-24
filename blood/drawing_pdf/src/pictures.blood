@@ -59,7 +59,7 @@ fn spare_pixels(p: drawing.Picture, width: f64, height: f64) -> u64 {
 fn Writer.write_picture(mut w: Writer, at: u64, pictures: drawing.Pictures) {
     let (id, factor) = (w.pictures[at].id, w.pictures[at].factor)
     let .Some(stored) = pictures.get_view(w.pictures[at].source) else { return }
-    let original: Option<CleanJpeg> = if stored.source == .Jpeg { clean_jpeg(stored.original, stored.picture.width, stored.picture.height) } else { .None }
+    let original: Option<CleanJpeg> = if stored.source == .Jpeg { original_of(stored) } else { .None }
     if factor > 1 {
         write_pixels(mut w.file, id, reduced(stored.picture, factor), original)
     } else if original is .Some(jpeg) {
@@ -67,6 +67,12 @@ fn Writer.write_picture(mut w: Writer, at: u64, pictures: drawing.Pictures) {
     } else {
         write_pixels(mut w.file, id, stored.picture, .None)
     }
+}
+
+fn original_of(stored: drawing.StoredPicture) -> Option<CleanJpeg> {
+    let clean = clean_jpeg(stored.original, stored.picture.width, stored.picture.height)?
+    clean.profile = stored.profile.clone()
+    .Some(clean)
 }
 
 /// Photos become JPEG, which is far smaller. Drawings and screenshots stay exact. `original` is used if it's smaller.
@@ -93,7 +99,10 @@ fn write_pixels(mut f: File, id: u64, p: drawing.Picture, original: Option<Clean
 fn write_jpeg(mut f: File, id: u64, jpeg: CleanJpeg, width: u64, height: u64) {
     let entries = std.bytes.Bytes.new()
     push_picture_entries(mut entries, width, height, 8)
-    entries.push_str(match jpeg.parts { 1 => "/ColorSpace/DeviceGray", 4 => "/ColorSpace/DeviceCMYK", _ => "/ColorSpace/DeviceRGB" })
+    if jpeg.profile.is_empty() { entries.push_str(match jpeg.parts { 1 => "/ColorSpace/DeviceGray", 4 => "/ColorSpace/DeviceCMYK", _ => "/ColorSpace/DeviceRGB" }) } else {
+        let own = f.shared_stream(std.bytes.of_str("/N ${jpeg.parts}"), jpeg.profile)
+        entries.push_str("/ColorSpace[/ICCBased $own 0 R]")
+    }
     if jpeg.inverted { entries.push_str("/Decode[1 0 1 0 1 0 1 0]") }
     entries.push_str("/Interpolate true")
     f.stored_stream(id, entries, "/Filter/DCTDecode", jpeg.bytes)

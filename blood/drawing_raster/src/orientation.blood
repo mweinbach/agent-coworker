@@ -16,6 +16,34 @@ pub struct Orientation {
 /// Whether there is nothing to do.
 pub fn Orientation.is_plain(how: Orientation) -> bool { how.degrees % 360 == 0 && !how.mirrored }
 
+/// Whether the sides change places.
+pub fn Orientation.is_sideways(how: Orientation) -> bool { how.degrees % 180 == 90 }
+
+/// The attributes for the `a:xfrm` of a picture that nothing else turns, each with a space before it.
+pub fn Orientation.attributes(how: Orientation) -> str {
+    let out = if how.degrees % 360 == 0 { "" } else { " rot=\"${how.degrees % 360 * 60_000}\"" }
+    if how.mirrored { "$out flipH=\"1\"" } else { out }
+}
+
+/// How a picture in a document is turned: first mirrored, then turned clockwise by these degrees.
+@derive(Copy, Eq, Show)
+pub struct Turned {
+    pub degrees: f64 = 0.0
+    pub mirrored: bool = false
+    /// Whether its sides have to change places, so that it takes the same room as before.
+    pub swaps_sides: bool = false
+}
+
+/// The turn after another photo took the place of one. What the camera of the old one had to do with goes, that of the new
+/// one comes, and what somebody turned by hand stays.
+pub fn turned_for(new: Orientation, old: Orientation, degrees: f64, mirrored: bool) -> Turned {
+    let was_turned = !old.is_plain() && old.mirrored == mirrored && std.f64.abs(std.f64.rem_euclid(degrees, 360.0) - (old.degrees % 360).to_f64()) < 0.01
+    let (own, is_mirrored): (f64, bool) = if was_turned { (0.0, false) } else { (degrees, mirrored) }
+    let more = new.degrees.to_f64()
+    let all = if is_mirrored { own - more } else { own + more }
+    Turned { degrees: std.f64.rem_euclid(all, 360.0), mirrored: is_mirrored != new.mirrored, swaps_sides: (was_turned && old.is_sideways()) != new.is_sideways() }
+}
+
 /// By the number in Exif and TIFF.
 fn orientation_of(number: u64) -> Orientation {
     match number {
@@ -34,7 +62,7 @@ fn orientation_of(number: u64) -> Orientation {
 pub fn orientation(bytes: [u8]) -> Orientation { orientation_of(orientation_number(bytes) ?? 1) }
 
 fn orientation_number(bytes: [u8]) -> Option<u64> {
-    match picture_type(bytes) {
+    match file_type(bytes) {
         .Some(.Tiff) => note_of_orientation(bytes)
         .Some(.Jpeg) => {
             let at: u64 = 2

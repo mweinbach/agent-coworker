@@ -11,7 +11,9 @@ priv const DRAWING_NAMES: str = "http://schemas.openxmlformats.org/drawingml/200
 priv const SHEET_NAMES: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 priv const LINK_NAMES: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
-priv const CHART_KINDS: [str; 7] = ["column", "bar", "line", "area", "pie", "doughnut", "scatter"]
+priv const CHART_KINDS: [str; 14] = [
+    "column", "bar", "line", "area", "pie", "doughnut", "scatter", "waterfall", "treemap", "sunburst", "histogram", "pareto", "box_whisker", "funnel",
+]
 priv const LEGENDS: [str; 5] = ["none", "bottom", "right", "top", "left"]
 
 /// A series as an operation gives it. The color is XML, or empty.
@@ -177,17 +179,20 @@ fn ChartData.sheet_rows(d: ChartData) -> str {
 }
 
 /// The small workbook that PowerPoint opens for "Edit Data".
-fn ChartData.workbook(d: ChartData) -> Vec<u8> fails { office_files.Error } {
+fn ChartData.workbook(d: ChartData) -> Vec<u8> fails { office_files.Error } { sheet_workbook(d.sheet_rows(), d.is_from_1904, if d.numbers is .Some(numbers) { .Some(numbers.format.clone()) } else { .None })? }
+
+/// A workbook with one sheet. The format is that of cells with the style 1.
+fn sheet_workbook(rows: str, is_from_1904: bool, format: Option<str>) -> Vec<u8> fails { office_files.Error } {
     // Relative targets, as PowerPoint writes them.
     let p = office_files.Package.empty(.Slide)
     let start = office_files.XML_START
-    p.add_part("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml", std.bytes.of_str("$start<workbook xmlns=\"$SHEET_NAMES\" xmlns:r=\"$LINK_NAMES\"><workbookPr date1904=\"${if d.is_from_1904 { "1" } else { "0" }}\"/><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"))?
-    p.add_part("xl/worksheets/sheet1.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml", std.bytes.of_str("$start<worksheet xmlns=\"$SHEET_NAMES\"><sheetData>${d.sheet_rows()}</sheetData></worksheet>"))?
+    p.add_part("xl/workbook.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml", std.bytes.of_str("$start<workbook xmlns=\"$SHEET_NAMES\" xmlns:r=\"$LINK_NAMES\"><workbookPr date1904=\"${if is_from_1904 { "1" } else { "0" }}\"/><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"))?
+    p.add_part("xl/worksheets/sheet1.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml", std.bytes.of_str("$start<worksheet xmlns=\"$SHEET_NAMES\"><sheetData>$rows</sheetData></worksheet>"))?
     p.put_relation("", "rId1", "officeDocument", .Part("xl/workbook.xml"))?
     p.put_relation("xl/workbook.xml", "rId1", "worksheet", .Part("xl/worksheets/sheet1.xml"))?
-    if d.numbers is .Some(numbers) {
-        let format = quoted(if numbers.format == "" { "General" } else { numbers.format })
-        p.add_part("xl/styles.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml", std.bytes.of_str("$start<styleSheet xmlns=\"$SHEET_NAMES\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"$format\"/></numFmts><fonts count=\"1\"><font/></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"2\"><xf/><xf numFmtId=\"164\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>"))?
+    if format is .Some(own) {
+        let code = quoted(if own == "" { "General" } else { own })
+        p.add_part("xl/styles.xml", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml", std.bytes.of_str("$start<styleSheet xmlns=\"$SHEET_NAMES\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"$code\"/></numFmts><fonts count=\"1\"><font/></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border/></borders><cellStyleXfs count=\"1\"><xf/></cellStyleXfs><cellXfs count=\"2\"><xf/><xf numFmtId=\"164\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>"))?
         p.put_relation("xl/workbook.xml", "rId2", "styles", .Part("xl/styles.xml"))?
     }
     p.save()?
@@ -396,10 +401,12 @@ fn ChartData.check(d: ChartData, kinds: Vec<slide_files.ChartKind>) fails { offi
     }
 }
 
-/// The part of the chart in a shape.
+/// The part of the chart in a shape. The shape can be the picture that stands in for a chart.
 fn Editor.chart_of(ed: Editor, spot: Spot) -> Option<str> {
     let x = ed.deck.package.trees[spot.tree]
-    let id = x.rel_id(x.path(spot.node, ["graphic", "graphicData", "chart"])?, "id")?
+    let found: Option<office_files.NodeId> = .None
+    for e in twins(x, spot.node) { if found.is_none() { found = x.path(e, ["graphic", "graphicData", "chart"]) } }
+    let id = x.rel_id(found?, "id")?
     let links = slide_files.Links.of(ed.deck.package, spot.part)
     let own = links.get(id)?
     if own.is_external || own.path == "" { .None } else { .Some(own.path.clone()) }
@@ -435,7 +442,9 @@ fn chart_length(v: Option<f64>, usual: Option<f64>, key: str) -> f64 fails { off
 
 fn Editor.add_chart(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
     let part = ed.slide(map, mut a)?.part
-    let kind: slide_files.ChartKind = match a.choice("type", CHART_KINDS)? ?? "column" {
+    let word = a.choice("type", CHART_KINDS)? ?? "column"
+    let is_newer = is_one_of(word, NEWER_KINDS)
+    let kind: slide_files.ChartKind = match word {
         "bar" => .Bar
         "line" => .Line
         "area" => .Area
@@ -444,16 +453,20 @@ fn Editor.add_chart(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer 
         "scatter" => .Scatter
         _ => .Column
     }
+    let newer = NewerChart { kind: word.clone() }
     let data = ChartData {}
-    if list_in(map, a.see("categories"))? is .Some(list) { data.categories = read_categories(list)? }
-    data.series = read_series(list_in(map, a.see("series"))? ?? fail error("'series' is required."))?
-    data.check([kind])?
-    let look = NewChart {
-        kind, stacked: a.choice("stacked", ["none", "stacked", "percent"])? ?? "none", title: a.text("title")?,
-        legend: a.choice("legend", LEGENDS)? ?? if data.series.len() > 1 || kind.is_round() { "bottom" } else { "none" },
-        labels: "", format: a.text("number_format")?, x_title: a.text("x_title")?, y_title: a.text("y_title")?,
+    let look = NewChart { kind, stacked: "none", title: .None, legend: "none", labels: "", format: .None, x_title: .None, y_title: .None }
+    if is_newer { newer = read_newer(word, map, mut a)? } else {
+        if list_in(map, a.see("categories"))? is .Some(list) { data.categories = read_categories(list)? }
+        data.series = read_series(list_in(map, a.see("series"))? ?? fail error("'series' is required."))?
+        data.check([kind])?
+        look = NewChart {
+            kind, stacked: a.choice("stacked", ["none", "stacked", "percent"])? ?? "none", title: a.text("title")?,
+            legend: a.choice("legend", LEGENDS)? ?? if data.series.len() > 1 || kind.is_round() { "bottom" } else { "none" },
+            labels: "", format: a.text("number_format")?, x_title: a.text("x_title")?, y_title: a.text("y_title")?,
+        }
+        if a.flag("data_labels")? ?? false { look.labels = labels_xml(kind, look.format) }
     }
-    if a.flag("data_labels")? ?? false { look.labels = labels_xml(kind, look.format) }
     let taken = ed.taken(part, mut a)?
     let usual: [Option<f64>; 4] = if taken is .Some(own) { [.Some(own.rect.x), .Some(own.rect.y), .Some(own.rect.w), .Some(own.rect.h)] } else { [.None, .None, .None, .None] }
     let rect = drawing.Rect.new(
@@ -461,14 +474,18 @@ fn Editor.add_chart(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer 
         chart_length(a.size("width")?, usual[2], "width")?, chart_length(a.size("height")?, usual[3], "height")?,
     )
     let role = if taken is .Some(own) { ed.role_xml(own.spot) } else { "" }
-    let chart = ed.new_chart(look, data)?
-    let link = ed.deck.package.relate(part, "chart", .Part(chart))?
+    let chart = if is_newer { ed.new_newer_chart(newer)? } else { ed.new_chart(look, data)? }
     let id = ed.free_number(ed.tree_at(part)?)?
     let name = quoted(a.text("name")? ?? "Chart $id")
-    let about = quoted(a.text("alt_text")? ?? "")
-    let frame = frame_xml(rect).replace("a:xfrm>", "p:xfrm>")
+    let about = "id=\"$id\" name=\"$name\" descr=\"${quoted(a.text("alt_text")? ?? "")}\""
+    let xml = if is_newer { ed.newer_frame(part, chart, word, FrameName { about, role }, rect)? } else {
+        let link = ed.deck.package.relate(part, "chart", .Part(chart))?
+        let frame = frame_xml(rect).replace("a:xfrm>", "p:xfrm>")
+        "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr $about/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr>$role</p:nvPr></p:nvGraphicFramePr>$frame<a:graphic><a:graphicData uri=\"$CHART_NAMES\"><c:chart xmlns:c=\"$CHART_NAMES\" r:id=\"${quoted(link)}\"/></a:graphicData></a:graphic></p:graphicFrame>"
+    }
     if taken is .Some(own) { ed.remove_shape(own.spot)? }
-    let spot = ed.add_shape_xml(part, "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"$id\" name=\"$name\" descr=\"$about\"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr>$role</p:nvPr></p:nvGraphicFramePr>$frame<a:graphic><a:graphicData uri=\"$CHART_NAMES\"><c:chart xmlns:c=\"$CHART_NAMES\" r:id=\"${quoted(link)}\"/></a:graphicData></a:graphic></p:graphicFrame>")?
+    let spot = ed.add_shape_xml(part, xml)?
+    if is_newer { spot = ed.spot(part, "$id")? }
     ed.remember(mut a, Named { part, shape: .Some(spot.id.clone()) })?
     ed.placed(spot)?
 }
@@ -512,10 +529,11 @@ fn OldChart.read(x: office_files.Xml) -> OldChart fails { office_files.Error } {
     OldChart { kinds, categories: chart.categories.clone(), numbers: chart.category_numbers.clone(), is_from_1904, has_bubbles, count }
 }
 
-fn Editor.set_chart_data(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+fn Editor.set_chart_data(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
     let spot = ed.shape(map, mut a)?
     let chart = ed.chart_of(spot) ?? fail error("This shape is not a chart.")
     let tree = ed.tree_at(chart)?
+    if ed.deck.package.trees[tree].child(ed.deck.package.trees[tree].root(), "chartData").is_some() { return ed.set_newer_data(spot, chart, map, mut a)? }
     let old = OldChart.read(ed.deck.package.trees[tree])?
     let categories = list_in(map, a.see("categories"))?
     let series = list_in(map, a.see("series"))?

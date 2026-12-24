@@ -34,11 +34,35 @@ pub struct PackedSource {
     priv windows: Vec<Window>
 }
 
+/// Where the blocks of a packed part are.
+pub struct BlockMap {
+    seams: Vec<Seam>
+    windows: Vec<Window>
+    /// The bit that says whether the last block is the last one.
+    end_mark: u64 = 0
+}
+
 /// Looks for the blocks of a packed part, which unpacks to `text`. None when that would take too long, when there is nothing
-/// to gain, or when `progress` stops it.
-pub fn PackedSource.new(part: Packed, text: [u8], progress: Progress) -> Option<PackedSource> {
+/// to gain, or when `progress` stops it. The source keeps the bytes of the part, so nothing large is copied.
+pub fn PackedSource.new(move part: Packed, text: [u8], progress: Progress) -> Option<PackedSource> {
+    let map = part.blocks(text, progress)?
+    .Some(PackedSource.with(move part, move map))
+}
+
+/// Like [[PackedSource.new]], when another thread looked for the blocks. `map` has to be from the same part.
+pub fn PackedSource.with(move part: Packed, move map: BlockMap) -> PackedSource {
+    let Packed { deflated, .. } = move part
+    let BlockMap { seams, windows, end_mark } = move map
+    // Other blocks can follow the last one, too.
+    let mark = end_mark / 8
+    if mark < deflated.len() { deflated[mark] = deflated[mark] & (255 - (1u64 << (end_mark % 8))).to_u8() }
+    PackedSource { deflated, seams, windows }
+}
+
+/// The first half of [[PackedSource.new]], which leaves the part where it is.
+pub fn Packed.blocks(part: Packed, text: [u8], progress: Progress) -> Option<BlockMap> {
     if !part.is_closed || text.len != part.size { return .None }
-    let source = PackedSource { deflated: [], seams: [Seam { bit: 0, at: 0, crc: 0 }], windows: [] }
+    let source = BlockMap { seams: [Seam { bit: 0, at: 0, crc: 0 }], windows: [] }
     let packer = Packer.new()
     let walk = BlockWalk.new()
     // Blocks of usual streams have about 20 KB.
@@ -57,10 +81,7 @@ pub fn PackedSource.new(part: Packed, text: [u8], progress: Progress) -> Option<
         source.windows.push(Window { seam: source.seams.len() - 1, before: packer.quick(text[from - BACK..from]) })
     }
     if last.at != text.len || last.crc != part.crc { return .None }
-    // Other blocks can follow the last one, too.
-    let mark = walk.from / 8
-    source.deflated = part.deflated.clone()
-    source.deflated[mark] = source.deflated[mark] & (255 - (1u64 << (walk.from % 8))).to_u8()
+    source.end_mark = walk.from
     .Some(source)
 }
 

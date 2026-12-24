@@ -1120,6 +1120,11 @@ fn svg_copies_and_pictures() {
     expect_kept(&["use", "nested", "images"]);
 }
 
+#[test]
+fn svg_effects() {
+    expect_kept(&["filters", "surfaces", "blends"]);
+}
+
 /// Files as Office, drawing programs and chart libraries write them.
 #[test]
 fn svg_of_programs() {

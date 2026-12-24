@@ -13,7 +13,7 @@ fn change_file(bytes: [u8], operations: str) -> SavedFile needs { drawing_fonts.
     let files = test_files()?
     files.now = NOW
     files.author = "Ada"
-    edit_file(mut fonts, bytes, "a.pptx", json_of(operations)?, files, quiet())?
+    edit_file(mut fonts, bytes, "a.pptx", "a.pptx", json_of(operations)?, files, EditOptions {}, quiet())?
 }
 
 /// The shape of a slide whose field has this value.

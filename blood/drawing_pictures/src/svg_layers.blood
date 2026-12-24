@@ -1,4 +1,4 @@
-/// What SVG does to everything inside an element: clips, masks, shadows and opacity. Also patterns, markers and pictures.
+/// What SVG does to everything inside an element: clips, masks and opacity. Also patterns, markers and pictures.
 namespace drawing_pictures
 
 /// The element that a property names, if there is one with this id.
@@ -14,31 +14,59 @@ fn Extent.unit(e: Extent) -> drawing.Transform { drawing.Transform { sx: e.r - e
 fn SvgPlayer.layer(
     mut p: SvgPlayer, tree: Tree, node: u64, place: Place, box: Extent, move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
 ) -> bool needs { drawing_fonts.FontFiles } {
-    if p.measures || ops.is_empty() { return true }
+    if p.measures { return true }
     if !place.is_clip && tree.own(node, "filter") is .Some(text) {
-        if text.to_owned().trim() != "none" && !p.add_shadow(tree, node, place, box, mut ops) { return false }
+        let text = text.to_owned()
+        if text.trim() != "none" && !p.filter(tree, node, text, place, box, mut ops, mut fonts) { return false }
     }
+    if ops.is_empty() { return true }
+    let cuts = false
     if tree.link_of(node, "clip-path") is .Some(link) {
         if !p.links.contains(link) {
             let .Some(shapes) = p.clip(tree, link, place, box, mut fonts) else { return false }
             ops = p.cut(move ops, move shapes, mut fonts)
+            cuts = true
         }
     }
     if !place.is_clip && tree.link_of(node, "mask") is .Some(link) {
         if !p.links.contains(link) {
             let .Some(left) = p.mask(tree, link, place, box, move ops, mut fonts) else { return false }
             ops = move left
+            cuts = true
         }
     }
     let opacity: f64 = 1.0
     if !place.is_clip && tree.own(node, "opacity") is .Some(text) { opacity = opacity_of(text.to_owned()) ?? 1.0 }
     if ops.is_empty() || opacity <= 0.0 { return true }
+    let blend: drawing.Blend = if !place.is_clip && tree.own(node, "mix-blend-mode") is .Some(how) { blend_of(how.to_owned()) } else { .Normal }
+    if blend != .Normal {
+        p.blends += 1
+        out.push(.Group(drawing.GroupOp { opacity, blend, ops }))
+        return true
+    }
+    if !cuts && tree.own(node, "isolation") is .Some(how) { cuts = how == "isolate" }
+    if cuts && opacity >= 1.0 && p.blends > 0 && has_blend(ops) {
+        // What mixes inside doesn't see what is below.
+        out.push(.Group(drawing.GroupOp { isolated: true, ops }))
+        return true
+    }
     if opacity < 1.0 {
         if ops.len() == 1 && faded(mut ops[0], opacity) { out.append_move(move ops) } else { out.push(.Group(drawing.GroupOp { opacity, ops })) }
     } else {
         out.append_move(move ops)
     }
     true
+}
+
+/// Whether something among the steps mixes with what is under them.
+fn has_blend(ops: [drawing.Op]) -> bool {
+    for op in ops {
+        if op is .Group(g) {
+            if g.blend != .Normal { return true }
+            if g.opacity >= 1.0 && !g.isolated && has_blend(g.ops) { return true }
+        }
+    }
+    false
 }
 
 /// Makes the color of a step paler. False if that isn't the same as making the step see-through.
@@ -195,7 +223,7 @@ fn SvgPlayer.masked(
 /// The pixels of a part of the page.
 fn SvgPlayer.drawn_part(mut p: SvgPlayer, move ops: Vec<drawing.Op>, at: PixelBox, mut fonts: drawing_text.TextFonts) -> Option<drawing.Picture> needs { drawing_fonts.FontFiles } {
     let place = p.on_page(at)
-    let glyphs = read_glyph_pictures(ops, mut fonts.book, drawing_raster.MAX_GROUP_DEPTH)
+    let glyphs = read_glyph_pictures(ops, mut fonts, drawing_raster.MAX_GROUP_DEPTH)
     let page = drawing.Page {
         width: place.w, height: place.h, background: drawing.Color { r: 0, g: 0, b: 0, a: 0 },
         ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0 - place.x, 0.0 - place.y), ops })]
@@ -267,83 +295,6 @@ fn is_full(shapes: [drawing.Op], is_alpha: bool) -> bool {
         if !good { return false }
     }
     true
-}
-
-/// Puts the shadows of a filter under `ops`. Other effects are left out. False if the filter doesn't exist.
-fn SvgPlayer.add_shadow(mut p: SvgPlayer, tree: Tree, node: u64, place: Place, box: Extent, mut ops: Vec<drawing.Op>) -> bool {
-    let .Some(text) = tree.own(node, "filter") else { return true }
-    let text = text.to_owned()
-    if !text.trim().starts_with("url(") { return true }
-    let .Some(filter) = tree.link_of(node, "filter") else { return false }
-    if tree.nodes[filter].name != "filter" { return false }
-    let unit = if units_of(tree.value(filter, "primitiveUnits"), .User) == .Box && has_size(box) { box.unit().then(place.t) } else { place.t }
-    let (dx, dy, blur): (f64, f64, f64) = (0.0, 0.0, 0.0)
-    let color = drawing.BLACK
-    let is_open = false
-    let shadows: Vec<drawing.Op> = []
-    for child in tree.nodes[filter].children.view_of() {
-        match tree.nodes[child].name {
-            "feDropShadow" => shadows.push(shadow_of(ops, unit, [tree.length_or(child, "dx", 2.0), tree.length_or(child, "dy", 2.0)], tree.length_or(child, "stdDeviation", 2.0), tree.flood(child)))
-            "feOffset" => {
-                dx += tree.length_or(child, "dx", 0.0)
-                dy += tree.length_or(child, "dy", 0.0)
-                is_open = true
-            }
-            "feGaussianBlur" => {
-                blur = std.f64.hypot(blur, tree.length_or(child, "stdDeviation", 0.0))
-                is_open = true
-            }
-            "feFlood" => if tree.flood(child).a > 0 { color = tree.flood(child) }
-            "feColorMatrix" => if tree.get(child, "values") is .Some(values) {
-                let v = numbers(values.to_owned())
-                // Every color becomes this one.
-                if v.len() == 20 && v[0] == 0.0 && v[6] == 0.0 && v[12] == 0.0 {
-                    color = drawing.Color { r: color_byte(v[4] * 255.0), g: color_byte(v[9] * 255.0), b: color_byte(v[14] * 255.0), a: color_byte(v[18] * 255.0) }
-                }
-            }
-            "feBlend" | "feMerge" => {
-                if is_open { shadows.push(shadow_of(ops, unit, [dx, dy], blur, color)) }
-                dx = 0.0
-                dy = 0.0
-                blur = 0.0
-                color = drawing.BLACK
-                is_open = false
-            }
-            "feComposite" => if tree.get(child, "operator") is .Some(how) {
-                // Shadows on the inside.
-                if how == "arithmetic" { is_open = false }
-            }
-            "feMergeNode" | "" => {}
-            _ => { return true }
-        }
-        if shadows.len() > 8 { return true }
-    }
-    for i in 0..shadows.len() { p.steps += 1 + ops.len() }
-    if p.steps <= MAX_STEPS && !shadows.is_empty() {
-        shadows.append_move(std.mem.take(mut ops))
-        ops = move shadows
-    }
-    true
-}
-
-fn Tree.length_or(t: Tree, node: u64, name: str, usual: f64) -> f64 {
-    let .Some(text) = t.value(node, name) else { return usual }
-    let all = numbers(text)
-    if all.is_empty() { usual } else { all[0] }
-}
-
-fn Tree.flood(t: Tree, node: u64) -> drawing.Color {
-    let color = drawing.BLACK
-    if t.own(node, "flood-color") is .Some(text) { color = color_of(text.to_owned()) ?? color }
-    let opacity: f64 = 1.0
-    if t.own(node, "flood-opacity") is .Some(text) { opacity = opacity_of(text.to_owned()) ?? 1.0 }
-    paler(color, opacity)
-}
-
-fn shadow_of(ops: Vec<drawing.Op>, t: drawing.Transform, offset: [f64; 2], deviation: f64, color: drawing.Color) -> drawing.Op {
-    let by = drawing.Point.at(t.sx * offset[0] + t.kx * offset[1], t.ky * offset[0] + t.sy * offset[1])
-    let size = (std.f64.hypot(t.sx, t.ky) + std.f64.hypot(t.kx, t.sy)) / 2.0
-    .Shadow(drawing.ShadowOp { ops: ops.clone(), color, offset: by, blur: std.f64.max(deviation, 0.0) * 2.0 * size })
 }
 
 /// A picture for the tiles of a pattern. Nothing if there is nothing to draw.
@@ -555,14 +506,12 @@ fn bordered(from: drawing.Picture) -> drawing.Picture {
     drawing.Picture { width: w + 2, height: h + 2, rgba }
 }
 
-fn SvgPlayer.image(
-    mut p: SvgPlayer, tree: Tree, node: u64, place: Place, style: Style, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
-) -> Extent needs { drawing_fonts.FontFiles } {
-    let nothing = Extent {}
+/// The picture in an element, and its size.
+fn SvgPlayer.picture_of(mut p: SvgPlayer, tree: Tree, node: u64, mut fonts: drawing_text.TextFonts) -> Option<(drawing.PictureId, f64, f64)> needs { drawing_fonts.FontFiles } {
     let key = "image $node"
     if !p.known.contains(key) {
         let made: Option<drawing.Picture> = .None
-        if tree.value(node, "href") is .Some(href) { if data_of(href) is .Some(bytes) { made = picture_inside(bytes, mut fonts) } }
+        if tree.value(node, "href") is .Some(href) { if data_of(href) is .Some(bytes) { if !p.is_glyph || is_pixels(bytes) { made = picture_inside(bytes, mut fonts) } } }
         let picture = made ?? drawing.Picture { width: 0, height: 0, rgba: [] }
         let (w, h) = (picture.width, picture.height)
         p.image_pixels += w * h
@@ -572,8 +521,15 @@ fn SvgPlayer.image(
         }
         p.known.insert(key.clone(), (p.pictures.add(drawing.StoredPicture { picture }), w.to_f64(), h.to_f64()))
     }
-    let .Some((picture, own_w, own_h)) = p.known.get_cloned(key) else { return nothing }
-    if !(own_w > 0.0 && own_h > 0.0) { return nothing }
+    let (picture, w, h) = p.known.get_cloned(key)?
+    if w > 0.0 && h > 0.0 { .Some((picture, w, h)) } else { .None }
+}
+
+fn SvgPlayer.image(
+    mut p: SvgPlayer, tree: Tree, node: u64, place: Place, style: Style, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) -> Extent needs { drawing_fonts.FontFiles } {
+    let nothing = Extent {}
+    let .Some((picture, own_w, own_h)) = p.picture_of(tree, node, mut fonts) else { return nothing }
     let of = LengthsOf { tree, node, view: place.view, font_size: style.font_size }
     let (wide, high) = (of.get("width", .X), of.get("height", .Y))
     let (w, h) = (wide ?? own_w, high ?? own_h)
@@ -594,7 +550,7 @@ fn SvgPlayer.image(
     let op: drawing.Op = .Picture(drawing.PictureOp { picture, rect: at })
     if !style.smooth_pictures { if at.to_path() is .Some(path) {
         // With a border, as a tile begins again at its end.
-        let (picture, w, h) = p.with_border(key, picture)
+        let (picture, w, h) = p.with_border("image $node", picture)
         let (x, y) = (at.w / own_w, at.h / own_h)
         op = .Path(drawing.PathOp { path, fill: .Some(.Tile { picture, tile: drawing.Rect.new(at.x - x, at.y - y, x * w, y * h), smooth: false }) })
     } }

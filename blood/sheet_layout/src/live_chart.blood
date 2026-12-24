@@ -10,6 +10,8 @@ struct ReadChart {
     seen: Vec<SeenPart>
     theme: sheet_model.Theme
     chart: drawing_charts.Chart
+    /// Whether shapes lie on it.
+    has_shapes: bool
 }
 
 /// Reads the chart in a part, with the pictures that fill it. None when there is no chart in it.
@@ -42,7 +44,7 @@ fn Painter.read_chart<S: PictureFiles>(
         if !seen.any({ s => s.part == link.path }) { seen.push(SeenPart { part: link.path.clone(), version: files.version(link.path) }) }
         fill.shown = p.pictures.shown(mut fonts, files, link.path, fill)
     }
-    p.charts.insert(part.clone(), ReadChart { seen, theme: book.theme.clone(), chart: chart.clone() })
+    p.charts.insert(part.clone(), ReadChart { seen, theme: book.theme.clone(), chart: chart.clone(), has_shapes: part_after(package, part, "chartUserShapes").is_some() })
     .Some(chart)
 }
 
@@ -214,6 +216,7 @@ fn ChartCellReader.renew_newer(mut r: ChartCellReader, book: sheet_model.Workboo
     if r.names(book, mut formats, s.levels_source, runs_across(cells), s.values.values.len()) is .Some(names) {
         s.levels = [names.names]
         for line in move names.levels { s.levels.push(line) }
+        s.fill_names()
     }
 }
 

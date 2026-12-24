@@ -29,14 +29,23 @@ pub fn ParagraphLayout.move_lines(mut p: ParagraphLayout, first: u64, end: u64, 
 
 /// Draws the runs of a line of a paragraph with its top left corner at a point.
 fn ParagraphLayout.draw_runs(p: ParagraphLayout, at: u64, move runs: Vec<PlacedRun>, x: f64, y: f64, mut out: Vec<drawing.Op>) {
+    p.draw_highlights(at, runs, x, y, mut out)
+    p.draw_letters(at, move runs, x, y, mut out)
+}
+
+fn ParagraphLayout.draw_highlights(p: ParagraphLayout, at: u64, runs: Vec<PlacedRun>, x: f64, y: f64, mut out: Vec<drawing.Op>) {
     let (top, height) = (y + p.lines[at].top, p.lines[at].height)
     for placed in runs {
         if p.styles[placed.style].highlight is .Some(color) {
             if drawing.Op.fill_rect(drawing.Rect.new(x + placed.glyphs.x, top, placed.glyphs.width, height), color) is .Some(op) { out.push(op) }
         }
     }
+}
+
+fn ParagraphLayout.draw_letters(p: ParagraphLayout, at: u64, move runs: Vec<PlacedRun>, x: f64, y: f64, mut out: Vec<drawing.Op>) {
+    let (top, height) = (y + p.lines[at].top, p.lines[at].height)
     for placed in move runs {
-        let PlacedRun { glyphs: run, style: which } = move placed
+        let PlacedRun { glyphs: run, style: which, .. } = move placed
         run.x += x
         run.y += y
         let (left, right, base, color) = (run.x, run.x + run.width, run.y, run.color)
@@ -53,4 +62,47 @@ fn ParagraphLayout.draw_runs(p: ParagraphLayout, at: u64, move runs: Vec<PlacedR
 
 fn push_rule(mut out: Vec<drawing.Op>, left: f64, right: f64, y: f64, color: drawing.Color, width: f64) {
     out.push(drawing.Op.line(drawing.Point.at(left, y), drawing.Point.at(right, y), drawing.Stroke { color, width }))
+}
+
+/// What a line is made of, see [[ParagraphLayout.pieces]].
+pub enum LinePiece {
+    Steps(Vec<drawing.Op>)
+    /// The place of an object, with its corner where the steps have it.
+    Object(PlacedObject)
+}
+
+/// Line `at` of a paragraph in the order in which people read it, with its top left corner at a point. That's another one than
+/// from left to right when there is text from right to left, and it says between which words an object is. For pages with
+/// tags, see [[drawing.Tag]]. The steps look the same in any order.
+pub fn ParagraphLayout.pieces(p: ParagraphLayout, at: u64, corner: drawing.Point) -> Vec<LinePiece> {
+    let line: view Line = p.lines[at]
+    let y = corner.y - line.top
+    // Where each piece starts in the text, and which run or object it is.
+    let order: Vec<(u64, u64)> = []
+    let count = line.runs.len()
+    for i in 0..count { order.push((line.runs[i].start, i)) }
+    for i in 0..line.objects.len() {
+        let start = line.end
+        for c in line.clusters { if c.x == line.objects[i].rect.x && c.start < start { start = c.start } }
+        order.push((start, count + i))
+    }
+    order.sort()
+    let out: Vec<LinePiece> = []
+    // Behind all letters of the line.
+    let marks: Vec<drawing.Op> = []
+    p.draw_highlights(at, line.runs, corner.x, y, mut marks)
+    if !marks.is_empty() { out.push(.Steps(marks)) }
+    for (_, i) in order {
+        if i >= count {
+            let own = line.objects[i - count]
+            own.rect.x += corner.x
+            own.rect.y += y
+            out.push(.Object(own))
+            continue
+        }
+        let steps: Vec<drawing.Op> = []
+        p.draw_letters(at, [line.runs[i].clone()], corner.x, y, mut steps)
+        out.push(.Steps(steps))
+    }
+    out
 }

@@ -129,6 +129,8 @@ fn last_text_column(
     let last = seen.right
     let sweep = MergeSweep {}
     let measured: u64 = 0
+    // Text at this side runs over the columns before it.
+    let back: sheet_model.HAlign = if sheet.right_to_left { .Left } else { .Right }
     for block in sheet.rows.blocks() {
         for i in 0..block.len() {
             let row = block.row(i)
@@ -139,12 +141,13 @@ fn last_text_column(
             let cell = row.cells[count - 1]
             let col = cell.column()
             let style = book.style(cell.style)
-            let side = side_of(cell.kind, style.align.horizontal)
-            if !can_overflow(cell, style.align) || (side != .Left && side != .Center) { continue }
+            if !can_overflow(cell, style.align) || style.align.horizontal == back || style.align.horizontal == .CenterAcross { continue }
             let (left, right) = (metrics.x(col), metrics.x(col + 1))
             if !(right > left) { continue }
             let size = within(style.font.size, 1.0, 409.0, 11.0)
             let text = shown_part(text_start(book.shown(sheet, cell, mut formats).text, LONG_TEXT), false)
+            let side = side_of(cell.kind, style.align.horizontal, goes_left(text))
+            if side == back { continue }
             // Letters are hardly ever wider than twice their height, so most texts need no measuring.
             let start = left + PAD + style.align.indent.to_f64() * INDENT
             if start + text.len().to_f64() * size * 2.0 <= metrics.x(last + 1) || sweep.covers(sheet.merges, block.number(i), col) { continue }
@@ -230,18 +233,19 @@ struct SheetPlan {
 
 /// One printed page.
 @derive(Copy)
-struct PlannedPage { rows: Span, cols: Span, scale: f64 }
+struct PlannedPage { rows: Span, cols: Span, scale: f64, area: u64 }
 
 fn SheetPlan.page(s: SheetPlan, index: u64, over_then_down: bool) -> Option<PlannedPage> {
     let left = index
-    for a in s.areas {
+    for i in 0..s.areas.len() {
+        let a: view AreaPlan = s.areas[i]
         let (rows, cols) = (a.rows.len(), a.cols.len())
         if left >= rows * cols {
             left -= rows * cols
             continue
         }
         let (r, c) = if over_then_down { (left / cols, left % cols) } else { (left % rows, left / rows) }
-        return .Some(PlannedPage { rows: a.rows[r], cols: a.cols[c], scale: a.scale })
+        return .Some(PlannedPage { rows: a.rows[r], cols: a.cols[c], scale: a.scale, area: i })
     }
     .None
 }
@@ -332,6 +336,11 @@ pub struct Printing {
     priv total: u64
     /// The place in `plans` that the painter is ready for.
     priv ready: Option<u64>
+    /// The cells that links and the outline go to, and where they are.
+    priv found: std.BTreeMap<Target, FoundTarget>
+    priv lines: Vec<NamedLine>
+    /// The sheet whose name is in the outline already.
+    priv listed: Option<u32> = .None
 }
 
 /// Finds out which pages there are. Nothing is drawn yet.
@@ -341,7 +350,9 @@ pub fn Printing.new(book: sheet_model.Workbook, mut fonts: drawing_text.TextFont
     let hidden: u64 = 0
     for s in book.sheets { if s.visibility != .Visible { hidden += 1 } }
     if hidden > 0 { notes.insert("$hidden hidden sheet(s) are not drawn.") }
-    let out = Printing { painter: Painter { notes }, plans: [], total: 0, ready: .None }
+    let out = Printing { painter: Painter { notes }, plans: [], total: 0, ready: .None, found: std.BTreeMap.new(), lines: named_lines(book) }
+    let targets = all_targets(book, out.lines)
+    let next: u64 = 0
     for index in 0..book.sheets.len() {
         let sheet = book.sheets[index]
         if sheet.visibility != .Visible { continue }
@@ -349,6 +360,14 @@ pub fn Printing.new(book: sheet_model.Workbook, mut fonts: drawing_text.TextFont
         metrics.update(book, sheet, mut fonts, mut out.painter.looks.formats)
         let plan = plan_sheet(book, index.to_u32(), metrics, mut fonts, mut out.painter.looks.formats)
         if plan.is_cut_off { out.painter.notes.insert("Only a part of ${sheet.name} is drawn, as its print area is too large.") }
+        while next < targets.len() && targets[next].sheet.to_u64() <= index {
+            let target = targets[next]
+            next += 1
+            if target.sheet.to_u64() != index { continue }
+            if plan.find(sheet.page, metrics, target.row, target.col) is .Some((page, at)) {
+                out.found.insert(target, FoundTarget { target, page: out.total + page, at, height: Paper.new(sheet.page).height })
+            }
+        }
         out.total += plan.pages
         out.plans.push(plan)
     }
@@ -396,10 +415,12 @@ pub fn Printing.draw<S: PictureFiles>(
             }
             let facts = MarginFacts { page: first + i + 1, pages: p.total, sheet: sheet.name.clone(), file: file_name.clone(), now: moment.now }
             let area = sheet_model.Area.new(planned.rows.first, planned.cols.first, planned.rows.last, planned.cols.last)
+            p.painter.tags.go_to(plan, planned, sheet.name, first + i)
+            let lines = p.outline_of(plan.sheet, sheet.name, first + i)
             out.push(drawing.LaidOutPage {
                 index: first + i
                 label: "${sheet.name}, page ${i + 1} ($area)"
-                page: p.painter.draw_page(book, mut fonts, files, plan, planned, facts)
+                page: drawing.Page { bookmarks: lines, ..p.painter.draw_page(book, mut fonts, files, plan, planned, facts) }
             })
         }
         first += plan.pages
@@ -454,11 +475,13 @@ fn Painter.draw_page<S: PictureFiles>(
     let page = drawing.Page { width: paper.width, height: paper.height }
     let left = paper.left
     let (width, room) = (size.width * planned.scale, paper.width - paper.left - paper.right)
-    if setup.center_horizontally && width < room { left += (room - width) / 2.0 }
+    if setup.center_horizontally && width < room { left += (room - width) / 2.0 } else if p.is_mirrored { left += room - width }
     let transform = drawing.Transform.scale(planned.scale, planned.scale).then(drawing.Transform.translate(left, paper.top))
-    page.ops.push(.Group(drawing.GroupOp { transform, ops }))
-    if !setup.header.is_empty() { draw_margin_text(setup.header, .Header, paper, book, facts, mut fonts, mut page.ops) }
-    if !setup.footer.is_empty() { draw_margin_text(setup.footer, .Footer, paper, book, facts, mut fonts, mut page.ops) }
+    let has_tags = p.tags.tags_steps()
+    let tags: Vec<drawing.Tag> = if has_tags { [drawing.Tag.of(.Section).number(p.tags.sheet)] } else { [] }
+    page.ops.push(.Group(drawing.GroupOp { transform, ops, tags }))
+    if !setup.header.is_empty() { draw_margin_text(setup.header, .Header, paper, book, facts, has_tags, mut fonts, mut page.ops) }
+    if !setup.footer.is_empty() { draw_margin_text(setup.footer, .Footer, paper, book, facts, has_tags, mut fonts, mut page.ops) }
     page
 }
 
@@ -476,7 +499,9 @@ fn Painter.parts<S: PictureFiles>(
 ) -> sheet_model.Size needs { drawing_fonts.FontFiles } {
     let left = if has_headings { heading_width(rows[rows.len - 1].last) } else { 0.0 }
     let top = if has_headings { HEADING_HEIGHT } else { 0.0 }
-    let (width, y) = (left, top)
+    let y = top
+    let width = left
+    for c in cols { width += p.metrics.x(c.last + 1) - p.metrics.x(c.first) }
     for i in 0..rows.len {
         let r = rows[i]
         let height = p.metrics.y(r.last + 1) - p.metrics.y(r.first)
@@ -487,32 +512,43 @@ fn Painter.parts<S: PictureFiles>(
             p.draw(book, mut fonts, files, sheet_model.Area.new(r.first, c.first, r.last, c.last), options, mut ops)
             // Borders on the outside lie half beyond the cells.
             let clip = clip_of(drawing.Rect.new(-1.5, -1.5, own + 3.0, height + 3.0))
-            out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(x, y), clip, ops }))
-            if has_headings && i == 0 { draw_headings(p.metrics, true, c, x, top, mut fonts, mut out) }
+            out.push(.Group(drawing.GroupOp { transform: drawing.Transform.translate(if p.is_mirrored { width - x - own } else { x }, y), clip, ops }))
+            if has_headings && i == 0 { p.headings(true, c, x, top, width, mut fonts, mut out) }
             x += own
         }
-        width = x
-        if has_headings { draw_headings(p.metrics, false, r, y, left, mut fonts, mut out) }
+        if has_headings { p.headings(false, r, y, left, width, mut fonts, mut out) }
         y += height
     }
-    if has_headings { add_rect(drawing.Rect.new(0.0, 0.0, left, top), HEADING_FILL, mut out) }
+    if has_headings { add_rect(p.seen_at(drawing.Rect.new(0.0, 0.0, left, top), width), HEADING_FILL, mut out) }
     sheet_model.Size { width, height: y }
 }
 
-/// The letters above columns, or the numbers next to rows. `depth` is the size of the strip.
+fn Painter.headings(p: Painter, across: bool, span: Span, start: f64, depth: f64, width: f64, mut fonts: drawing_text.TextFonts, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let ops: Vec<drawing.Op> = []
+    draw_headings(p, across, span, start, depth, width, mut fonts, mut ops)
+    if p.tags.tags_steps() { push_decoration(ops, mut out) } else { out.append_move(ops) }
+}
+
+/// The same for a place across.
+fn Painter.across(p: Painter, x: f64, width: f64) -> f64 { if p.is_mirrored { width - x } else { x } }
+
+/// The letters above columns, or the numbers next to rows. `depth` is the size of the strip, and `width` that of all
+/// that is drawn.
 fn draw_headings(
-    metrics: Metrics
+    p: Painter
     across: bool
     span: Span
     start: f64
     depth: f64
+    width: f64
     mut fonts: drawing_text.TextFonts
     mut out: Vec<drawing.Op>
 ) needs { drawing_fonts.FontFiles } {
+    let metrics: view Metrics = p.metrics
     let origin = metrics.edge(across, span.first)
     let length = metrics.edge(across, span.last + 1) - origin
     let strips = if across { metrics.visible_cols(span.first, span.last, origin) } else { metrics.visible_rows(span.first, span.last, origin) }
-    add_rect(if across { drawing.Rect.new(start, 0.0, length, depth) } else { drawing.Rect.new(0.0, start, depth, length) }, HEADING_FILL, mut out)
+    add_rect(p.seen_at(if across { drawing.Rect.new(start, 0.0, length, depth) } else { drawing.Rect.new(0.0, start, depth, length) }, width), HEADING_FILL, mut out)
     let line = solid(HEADING_LINE, 0.5)
     for s in strips {
         let (middle, end) = (start + s.start + s.size / 2.0, start + s.start + s.size)
@@ -521,15 +557,15 @@ fn draw_headings(
             let text = if across { sheet_model.col_name(s.index) } else { "${s.index + 1}" }
             let layout = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text, style: drawing_text.TextStyle { size: 8.0, color: HEADING_TEXT } }], plain_options())
             if (if across { layout.width } else { layout.height * 0.7 }) <= s.size {
-                let (x, y) = if across { (middle, depth / 2.0) } else { (depth / 2.0, middle) }
+                let (x, y) = if across { (p.across(middle, width), depth / 2.0) } else { (p.across(depth / 2.0, width), middle) }
                 layout.draw(drawing.Point.at(x - layout.width / 2.0, y - layout.height / 2.0), mut out)
             }
         }
-        if across { add_line(drawing.Point.at(end, 0.0), drawing.Point.at(end, depth), line, mut out) }
-        else { add_line(drawing.Point.at(0.0, end), drawing.Point.at(depth, end), line, mut out) }
+        if across { add_line(drawing.Point.at(p.across(end, width), 0.0), drawing.Point.at(p.across(end, width), depth), line, mut out) }
+        else { add_line(drawing.Point.at(p.across(0.0, width), end), drawing.Point.at(p.across(depth, width), end), line, mut out) }
     }
-    if across { add_line(drawing.Point.at(start, depth), drawing.Point.at(start + length, depth), line, mut out) }
-    else { add_line(drawing.Point.at(depth, start), drawing.Point.at(depth, start + length), line, mut out) }
+    if across { add_line(drawing.Point.at(p.across(start, width), depth), drawing.Point.at(p.across(start + length, width), depth), line, mut out) }
+    else { add_line(drawing.Point.at(p.across(depth, width), start), drawing.Point.at(p.across(depth, width), start + length), line, mut out) }
 }
 
 /// Lays out part of a sheet as it looks on a screen, with column letters and row numbers. A large area is split into several

@@ -327,6 +327,8 @@ fn is_placed_better(part: str) -> bool {
         "three_d"
         // Titles are in the middle.
         "axis_titles"
+        // Rust doesn't draw surfaces.
+        "surface"
     ] { if part == "ppt/slides/chart_$name.xml" { return true } }
     false
 }
@@ -339,6 +341,7 @@ fn changed_texts(part: str) -> Vec<str> {
         // Trend lines are in the legend.
         "ppt/slides/chart_lines_smooth_span.xml" => ["Linear (S)", "Expon. (T)"]
         "ppt/slides/chart_scatter_trend.xml" => ["Linear (A)"]
+        "ppt/slides/chart_surface.xml" => ["Q1", "Q2", "Q3", "Q4"]
         _ => []
     }
     ["${quoted(t)} \"1b2430ff\"" for t in texts]
@@ -349,7 +352,6 @@ fn same_note(made: std.json.Value, wanted: std.json.Value) -> bool {
     match wanted.as_str() ?? "" {
         // The part of this chart is missing.
         "A chart in a newer format is not drawn." => (made.as_str() ?? "") == "A chart could not be read."
-        "A chart of an unusual type is not drawn." => (made.as_str() ?? "") == "Surface charts are not drawn."
         _ => false
     }
 }

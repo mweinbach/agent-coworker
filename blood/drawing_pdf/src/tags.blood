@@ -58,7 +58,8 @@ struct Structure {
     now: Meaning = .Unknown
     /// Inside of a drawing that is one stretch as a whole.
     in_drawing: bool = false
-    languages: bool = false
+    /// Whether something is in the file that nobody said enough about, so that it can't say that it's for everybody.
+    has_doubts: bool = false
 }
 
 fn Structure.start(mut s: Structure) {
@@ -85,6 +86,7 @@ fn Structure.last_or_new(mut s: Structure, parent: u64, kind: PartKind, role: dr
 
 /// Goes into a part that the layout names.
 fn Structure.enter(mut s: Structure, tag: drawing.Tag) {
+    if tag.is_unsure { s.has_doubts = true }
     let .Part(parent) = s.now else { return }
     match tag.role {
         .Decoration => { s.now = .Decoration; return }
@@ -119,6 +121,8 @@ fn Structure.is_drawing(s: Structure, at: u64) -> bool {
 fn Structure.for_text(mut s: Structure) -> Meaning {
     let .Part(at) = s.now else { return s.now }
     if s.is_role(at, .ListItem) { return .Part(s.last_or_new(at, .ItemBody, .Section)) }
+    // A paragraph is only a guess.
+    if at == 0 { s.has_doubts = true }
     if s.holds_parts(at) { .Part(s.last_or_new(at, .OwnParagraph, .Paragraph)) } else { .Part(at) }
 }
 
@@ -364,7 +368,10 @@ fn push_part_facts(mut body: std.bytes.Bytes, s: Structure, i: u64) {
     let part: view Part = s.parts[i]
     if part.kind == .OwnFigure { push_area(mut body, part.area) }
     if part.kind != .Said { return }
-    if !part.tag.language.is_empty() { body.push_str("/Lang"); push_text(mut body, part.tag.language) }
+    let language = drawing.language_tag(part.tag.language)
+    if !language.is_empty() { body.push_str("/Lang"); push_text(mut body, language) }
+    // Others would read the description of a table instead of what is in it.
+    if part.tag.role == .Table { push_table_facts(mut body, part.tag); return }
     if !part.tag.text.trim_view().is_empty() { body.push_str("/Alt"); push_text(mut body, part.tag.text) }
     match part.tag.role {
         .Figure | .Formula => push_area(mut body, part.area)
@@ -382,6 +389,23 @@ fn push_area(mut body: std.bytes.Bytes, area: Bounds) {
     body.push_str(">>")
 }
 
+fn push_table_facts(mut body: std.bytes.Bytes, tag: drawing.Tag) {
+    if tag.text.trim_view().is_empty() { return }
+    body.push_str("/A<</O/Table/Summary")
+    push_text(mut body, tag.text)
+    body.push_str(">>")
+}
+
+/// What the figure or formula around a part shows. Empty outside of one.
+fn Structure.words_around(s: Structure, part: u64) -> str {
+    let at = part
+    while at != 0 {
+        if s.is_drawing(at) { return s.parts[at].tag.text.clone() }
+        at = s.parts[at].parent
+    }
+    ""
+}
+
 fn push_cell_facts(mut body: std.bytes.Bytes, tag: drawing.Tag, scope: str) {
     if tag.columns < 2 && tag.rows < 2 && scope.is_empty() { return }
     body.push_str("/A<</O/Table")
@@ -389,22 +413,6 @@ fn push_cell_facts(mut body: std.bytes.Bytes, tag: drawing.Tag, scope: str) {
     if tag.columns > 1 { body.push_str("/ColSpan "); body.push_u64(tag.columns) }
     if tag.rows > 1 { body.push_str("/RowSpan "); body.push_u64(tag.rows) }
     body.push_str(">>")
-}
-
-/// Whether nothing is missing that a listener needs, as far as the pages say: every picture has a description, and headings
-/// go down one level at a time.
-fn Structure.is_complete(s: Structure) -> bool {
-    if !s.is_on { return false }
-    let level: u64 = 0
-    for i in 0..s.parts.len() {
-        if s.parts[i].kind == .Said && !s.parts[i].kids.is_empty() { if s.parts[i].tag.role is .Heading(n) {
-            let own = std.num.clamp(n, 1, 6)
-            if own > level + 1 { return false }
-            level = own
-        } }
-        if s.is_drawing(i) && !s.parts[i].kids.is_empty() && s.parts[i].tag.text.trim_view().is_empty() { return false }
-    }
-    true
 }
 
 /// The lines of the outline: their level, title, page and place.

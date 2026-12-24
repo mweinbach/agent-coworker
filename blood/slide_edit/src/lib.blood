@@ -35,8 +35,9 @@
 ///   to the next, the previous, the first or the last one.
 /// - `connect_line` joins a line to other shapes or lets go of them, and `split_table_cells` undoes a merge.
 /// - `set_diagram_text` changes the texts of a SmartArt diagram, and `replace_text` finds them, which `in_diagrams` counts. The
-///   stored drawing follows when the new text surely fits. Else it is left out, and PowerPoint makes it again. Nodes can't be
-///   added or removed.
+///   stored drawing follows when the new text surely fits. Else it is left out, and PowerPoint makes it again.
+/// - `add_diagram_node` adds a node to a diagram, `below`, `before` or `after` another one, and `remove_diagram_node` takes one
+///   out with all that is below it. PowerPoint draws the diagram again when it opens the file, until then it shows as a list.
 ///
 /// What isn't understood stays in the file as it is. Only the parts that change are written again. The limits are those of Rust:
 /// 1,000 operations in a call, 10,000 slides, 200,000 bytes and 5,000 paragraphs of text, tables with 500 rows and 100 columns,
@@ -59,6 +60,14 @@
 ///   diagram, the old drawing of embedded objects, sounds of animations, and links and pictures in text or cells that are replaced.
 /// - `replace_text` counts a text once that a shape has in several versions, and once in a part that slides share.
 /// - Copies of slides have no comments, as in PowerPoint, also not those that Rust would share with the original.
+/// - A photo that was taken with the camera on its side stands upright when it's put on a slide, as in PowerPoint: the
+///   picture gets a turn. As a fill of a shape or a frame of a video, which can't be turned, an upright copy is stored.
+///   Another picture in its place takes the turn of its own camera, and what somebody turned by hand stays.
+/// - `add_chart` makes waterfalls, treemaps, sunbursts, histograms, Pareto charts, box and whisker charts, and funnels,
+///   with their workbook and a picture for programs that don't know them, and `set_chart_data` changes them. Map charts
+///   can't be made, as PowerPoint asks a service on the internet where the regions are.
+/// - Nodes of SmartArt diagrams can be added and removed.
+/// - A picture that PowerPoint cannot show, such as WebP or SVG, becomes a PNG. Rust refuses it.
 ///
 /// Decisions:
 /// - Numbers are counted in double precision, so places can be a few EMU off, and `200.25` is rounded up in answers. Whole

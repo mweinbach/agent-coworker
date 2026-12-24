@@ -4,12 +4,12 @@ namespace slide_edit
 const LAYOUT_TYPE: str = "application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"
 
 /// The operations that work on `"slide": "layout:Title Only"` or `"slide": "master"` as well.
-priv const ON_DESIGNS: [str; 34] = [
+priv const ON_DESIGNS: [str; 36] = [
     "set_text", "format_text", "replace_text", "add_text_box", "add_equation", "set_equation", "add_shape", "add_line", "connect_line", "add_picture",
     "replace_picture", "add_table", "set_table_cells", "insert_table_rows", "delete_table_rows", "insert_table_columns",
     "delete_table_columns", "merge_table_cells", "split_table_cells", "add_chart", "set_chart_data", "set_position", "format_shape", "order_shape",
     "duplicate_shape", "delete_shape", "align_shapes", "distribute_shapes", "group_shapes", "ungroup_shapes", "set_alt_text",
-    "set_background", "add_placeholder", "set_diagram_text",
+    "set_background", "add_placeholder", "set_diagram_text", "add_diagram_node", "remove_diagram_node",
 ]
 
 /// Those after which the text of slides may no longer fit, as their placeholders follow the ones that changed.
@@ -183,7 +183,7 @@ fn Editor.add_layout(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer
         ed.deck.package.copy_part(from, part)?
         let all: Vec<office_files.NewRelation> = []
         for own in slide_files.relations_of(ed.deck.package, from) {
-            let to = if own.is("chart") && !own.is_external && ed.deck.package.has(own.path) { office_files.To.Part(ed.copy_part(own.path)?) } else { target_of(own) }
+            let to = if (own.is("chart") || own.is("chartEx")) && !own.is_external && ed.deck.package.has(own.path) { office_files.To.Part(ed.copy_part(own.path)?) } else { target_of(own) }
             all.push(office_files.NewRelation { id: own.id.clone(), kind: own.kind.clone(), to })
         }
         ed.deck.package.set_relations(part, all)?

@@ -73,6 +73,9 @@
 /// - Tracked changes and comments without a time say none, and are from an "Unknown author" without a name. Rust writes an empty time,
 ///   which the format doesn't allow.
 /// - The quotes of comments, and the addresses of links in Markdown, have a bound on their size.
+/// - A photo that was taken with the camera on its side stands upright when it's inserted or pasted, as in Word. Copied to
+///   other programs, a photo that the document doesn't turn is marked with `image-orientation: none`, as browsers would
+///   turn it.
 namespace doc_edit
 
 /// What kind of failure an error is, for callers that do something about it.

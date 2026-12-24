@@ -201,6 +201,65 @@ test "a PDF is for everybody only if nothing is missing" {
     assert says_for_all([drawing.tagged([drawing.Tag.of(.Figure).describe("x")], [picture_at(1.0, 1.0)])], info)?
 }
 
+fn table_step(row: u64, cell: drawing.Tag) -> drawing.Op {
+    drawing.tagged([drawing.Tag.of(.Table).number(1), drawing.Tag.of(.Row).number(row), cell.clone()], [text_at("A", 10.0, 20.0)])
+}
+
+/// A table with a word for each cell: `c`, `r` and `b` head a column, a row or both, `d` is any other. With `2` the cell takes
+/// two columns, with `!` two rows. A word that starts with `/` begins the next row.
+fn table_says_for_all(words: str) -> bool fails { Error, BadPdf } {
+    let ops: Vec<drawing.Op> = []
+    let row: u64 = 1
+    for word in words.split(" ") {
+        if word.starts_with("/") { row += 1 }
+        let role: drawing.Role = if word.contains("c") { .HeaderCell(.Column) } else if word.contains("r") { .HeaderCell(.Row) } else if word.contains("b") { .HeaderCell(.Both) } else { .Cell }
+        ops.push(table_step(row, drawing.Tag { role, columns: if word.contains("2") { 2 } else { 1 }, rows: if word.contains("!") { 2 } else { 1 } }))
+    }
+    says_for_all(ops, Info { title: .Some("T"), language: "en" })?
+}
+
+test "a table is for everybody if each cell has a header and no place is empty" {
+    for right in ["c c /d d", "b c /r d", "r d /r d", "c2 /d d", "c! c /d /d d", "r! d /d", "c c /d2 /d d"] { assert "$right ${table_says_for_all(right)?}" == "$right true" }
+    for wrong in ["d d /d d", "c d /d d", "c c /d", "c /d d", "c c /d! d", "c2 c /d d", "r /d", "c c /d2 d", "d"] { assert "$wrong ${table_says_for_all(wrong)?}" == "$wrong false" }
+    let wide = drawing.Tag { role: .HeaderCell(.Column), columns: std.u64.MAX, rows: std.u64.MAX }
+    assert !says_for_all([table_step(1, wide)], Info { title: .Some("T"), language: "en" })?
+}
+
+test "what nobody can be sure of takes the claim away" {
+    let info = Info { title: .Some("T"), language: "en" }
+    assert !says_for_all([tagged_word([drawing.Tag.of(HEADING)]), drawing.tagged([drawing.Tag.unsure(.Decoration)], [line_at(2.0)])], info)?
+    assert says_for_all([tagged_word([drawing.Tag.of(HEADING)]), drawing.tagged([drawing.Tag.of(.Decoration)], [line_at(2.0)])], info)?
+    // Text without a tag is only taken for a paragraph.
+    assert !says_for_all([tagged_word([drawing.Tag.of(HEADING)]), text_at("B", 10.0, 40.0)], info)?
+    // The parts of lists have to be there, and formulas say how they're read.
+    assert says_for_all([tagged_word([drawing.Tag.of(.List(.Bullet)), drawing.Tag.of(.ListItem)])], info)?
+    assert !says_for_all([tagged_word([drawing.Tag.of(.List(.Bullet))])], info)?
+    assert !says_for_all([tagged_word([drawing.Tag.of(.ListItem)])], info)?
+    assert !says_for_all([tagged_word([drawing.Tag.of(.Paragraph), drawing.Tag.of(.Formula)])], info)?
+    assert says_for_all([tagged_word([drawing.Tag.of(.Paragraph), drawing.Tag.of(.Formula).describe("x")])], info)?
+    // A language has to be one.
+    assert !says_for_all([tagged_word([drawing.Tag.of(.Paragraph).speak("x-none")])], info)?
+    assert !says_for_all([tagged_word([drawing.Tag.of(.Paragraph)])], Info { title: .Some("T"), language: "english language" })?
+    // A glyph that the font doesn't have, and one without a letter.
+    let missing = letters("A", [0])
+    assert !says_for_all([drawing.tagged([drawing.Tag.of(.Paragraph)], [.Glyphs(missing)])], info)?
+    assert !says_for_all([drawing.tagged([drawing.Tag.of(.Paragraph)], [text_at("\u{feff}", 1.0, 1.0)])], info)?
+    // The first heading is the one that is read first.
+    let early = drawing.Tag { role: HEADING, order: -1 }
+    assert says_for_all([tagged_word([drawing.Tag.of(.Heading(2))]), tagged_word([early])], info)?
+}
+
+fn tagged_word(move tags: Vec<drawing.Tag>) -> drawing.Op { drawing.tagged(tags, [text_at("A", 10.0, 20.0)]) }
+
+test "a table has a summary, and a link says what the layout calls it" {
+    let table = drawing.tagged([drawing.Tag.of(.Table).describe("Sizes"), drawing.Tag.of(.Row), drawing.Tag.of(.Cell)], [text_at("A", 10.0, 20.0)])
+    let named: drawing.Op = .Link(drawing.LinkOp { rect: drawing.Rect.new(1.0, 1.0, 9.0, 9.0), url: "https://a.example/", text: "Our page" })
+    let figure = drawing.tagged([drawing.Tag.of(.Figure).describe("An arrow")], [line_at(5.0), link_to("https://b.example/", 60.0, 60.0)])
+    let pdf = as_pdf([tagged_page([table, named, figure], [], [])], Info {})?
+    assert pdf.has_text("Summary", "Sizes") && !pdf.has_text("Alt", "Sizes")
+    assert pdf.has_text("Contents", "Our page") && pdf.has_text("Contents", "An arrow") && !pdf.has_text("Contents", "https://b.example/")
+}
+
 test "the outline has levels" {
     let lines: Vec<drawing.Bookmark> = []
     for (title, level) in [("A", 1u64), ("B", 2), ("C", 4), ("D", 2), ("E", 1)] { lines.push(drawing.Bookmark { title: title.clone(), level, at: drawing.Point.at(0.0, 10.0) }) }

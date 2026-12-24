@@ -42,9 +42,13 @@ pub struct AddPicture {
     pub picture: Option<PictureFile> = .None
 }
 
-/// The file of a picture that Excel can show, with its size in pixels.
+/// The file of a picture that Excel can show, with its size in pixels when it stands upright.
 @derive(Eq, Show)
-pub struct PictureFile { pub bytes: Vec<u8>, pub extension: str, pub mime: str, pub width: u64, pub height: u64 }
+pub struct PictureFile {
+    pub bytes: Vec<u8>, pub extension: str, pub mime: str, pub width: u64, pub height: u64
+    /// How the camera says that a photo has to be turned. Excel shows the pixels as they are, and turns the drawing.
+    pub turn: drawing_raster.Orientation = drawing_raster.Orientation {}
+}
 
 /// Looks at the file of a picture. One that Excel doesn't know, such as WebP or SVG, becomes a PNG.
 pub fn read_picture(move bytes: Vec<u8>, mut fonts: drawing_text.TextFonts) -> PictureFile needs { drawing_fonts.FontFiles } fails { Error } {
@@ -61,11 +65,12 @@ pub fn read_pixels(move bytes: Vec<u8>) -> PictureFile fails { Error } {
 }
 
 fn picture_file(move bytes: Vec<u8>, pixels: drawing.Picture) -> PictureFile fails { Error } {
-    let (width, height) = (pixels.width, pixels.height)
+    let turn = drawing_raster.orientation(bytes)
+    let (width, height) = if turn.is_sideways() { (pixels.height, pixels.width) } else { (pixels.width, pixels.height) }
     if drawing_raster.picture_type(bytes) is .Some(kind) {
-        return PictureFile { bytes, extension: kind.extension(), mime: kind.content_type(), width, height }
+        return PictureFile { bytes, extension: kind.extension(), mime: kind.content_type(), width, height, turn }
     }
-    let made = drawing_raster.encode_png(pixels) catch { drawing_raster.Error { message } => fail error(message) }
+    let made = drawing_raster.encode_png(drawing_raster.upright(pixels, turn)) catch { drawing_raster.Error { message } => fail error(message) }
     PictureFile { bytes: made, extension: "png", mime: "image/png", width, height }
 }
 
@@ -123,7 +128,9 @@ fn add_picture_file<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Wo
     let words = if a.alt_text is .Some(text) { " descr=\"${quoted(text)}\"" } else { "" }
     let properties = "<xdr:cNvPr id=\"1\" name=\"${quoted(name)}\"$words/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr>"
     let fill = "<xdr:blipFill><a:blip r:embed=\"rId1\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>"
-    let frame = "<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"${emu(width)}\" cy=\"${emu(height)}\"/></a:xfrm>"
+    // The anchor has the room that the picture takes, and this its sides before it's turned.
+    let (across, down) = if picture.turn.is_sideways() { (height, width) } else { (width, height) }
+    let frame = "<a:xfrm${picture.turn.attributes()}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"${emu(across)}\" cy=\"${emu(down)}\"/></a:xfrm>"
     let look = "<xdr:spPr>$frame<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>"
     let content = "<xdr:pic><xdr:nvPicPr>$properties</xdr:nvPicPr>$fill$look</xdr:pic>"
     let spaces = " xmlns:xdr=\"$DRAWING_SPACE\" xmlns:a=\"$DRAWING_MAIN\" xmlns:r=\"$RELATIONS_SPACE\""

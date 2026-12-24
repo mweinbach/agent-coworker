@@ -341,10 +341,21 @@ priv fn Editor.format_image(mut e: Editor, image: ImagePlace, o: FormatImageOp) 
     if old_width <= 0.0 || old_height <= 0.0 { fail error("This picture has no size.") }
     let ratio = old_height / old_width
     let inner = first_inside(x, image.node, "a:ext", "cx")
+    // A picture on its side has the room that it takes in the one place, and its sides before it's turned in the other.
+    let frame_node: Option<office_files.NodeId> = if inner is .Some(node) { x.parent(node) } else { .None }
+    let turn = if frame_node is .Some(node) { turn_of(x, node) } else { drawing_raster.Turned {} }
+    let is_sideways = lies_down(turn.degrees)
+    if is_sideways && inner is .Some(node) { is_sideways = (side_of(x, node, "cx") - old_height).abs() < 1.0 && (side_of(x, node, "cy") - old_width).abs() < 1.0 }
     if o.path is .Some(path) {
         let .Some(blip) = first_inside(x, image.node, "a:blip", "") else { fail error("This drawing holds no picture to replace.") }
+        let old = photo_turn(e.docx, tree, blip)
         let new = e.store_picture(tree, path)?
         ratio = new.height / new.width
+        if (!old.is_plain() || !new.turn.is_plain()) && frame_node is .Some(node) {
+            let now = drawing_raster.turned_for(new.turn, old, turn.degrees, turn.mirrored)
+            is_sideways = is_sideways != now.swaps_sides
+            put_turn(mut e.docx.package.trees[tree], node, now)
+        }
         put_picture(mut e.docx.package.trees[tree], blip, new.relation)
     }
     if o.path is .Some(_) || o.width is .Some(_) || o.height is .Some(_) {
@@ -352,12 +363,43 @@ priv fn Editor.format_image(mut e: Editor, image: ImagePlace, o: FormatImageOp) 
         let height = o.height ?? if o.width is .Some(w) { w * ratio } else { old_width * ratio }
         if !(width >= 1.0 && width <= 1584.0 && height >= 1.0 && height <= 1584.0) { fail error("A picture's width and height must be 1 to 1584 points.") }
         put_size(mut e.docx.package.trees[tree], extent, emu_of(width), emu_of(height))
-        if inner is .Some(node) { put_size(mut e.docx.package.trees[tree], node, emu_of(width), emu_of(height)) }
+        if inner is .Some(node) {
+            let (across, down) = if is_sideways { (height, width) } else { (width, height) }
+            put_size(mut e.docx.package.trees[tree], node, emu_of(across), emu_of(down))
+        }
     }
     if o.alt is .Some(alt) {
         let .Some(props) = e.xml(tree).child(holder, "wp:docPr") else { fail error("This picture has no description to set.") }
         e.docx.package.trees[tree].set_attr(props, "descr", alt)
     }
+}
+
+priv fn lies_down(degrees: f64) -> bool {
+    let turn = std.f64.rem_euclid(degrees, 180.0)
+    turn >= 45.0 && turn < 135.0
+}
+
+/// How an `a:xfrm` turns a picture. To be upside down as in a mirror is to be mirrored and turned around.
+priv fn turn_of(x: office_files.Xml, frame: office_files.NodeId) -> drawing_raster.Turned {
+    let out = drawing_raster.Turned { degrees: (office_files.number_of(x.attr(frame, "rot") ?? "") ?? 0.0) / 60_000.0 }
+    let is_on = [x.attr_is(frame, name, "1") || x.attr_is(frame, name, "true") for name in ["flipH", "flipV"]]
+    out.mirrored = is_on[0] != is_on[1]
+    if is_on[1] { out.degrees += 180.0 }
+    out
+}
+
+priv fn put_turn(mut x: office_files.Xml, frame: office_files.NodeId, turn: drawing_raster.Turned) {
+    x.remove_attr(frame, "flipV")
+    if turn.mirrored { x.set_attr(frame, "flipH", "1") } else { x.remove_attr(frame, "flipH") }
+    if turn.degrees == 0.0 { x.remove_attr(frame, "rot") } else { x.set_attr(frame, "rot", "${(turn.degrees * 60_000.0).round().to_i64()}") }
+}
+
+/// How the camera says that the photo of a drawing has to be turned.
+priv fn photo_turn(docx: doc_files.Docx, tree: u64, blip: office_files.NodeId) -> drawing_raster.Orientation {
+    let none = drawing_raster.Orientation {}
+    let .Some(id) = docx.package.trees[tree].attr(blip, "r:embed") else { return none }
+    let .Some(link) = (docx.package.relation(docx.part_of(tree), id) catch { office_files.Error { .. } => return none }) else { return none }
+    drawing_raster.orientation(docx.package.read(link.path) catch { office_files.Error { .. } => return none })
 }
 
 /// Points as the unit of drawings.

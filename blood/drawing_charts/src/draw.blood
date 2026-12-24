@@ -35,13 +35,18 @@ fn Pen.draw_all(mut d: Pen, chart: Chart, whole: drawing.Rect, mut out: Vec<draw
                 .Radar => d.draw_radar(chart, g, chart.free_area(c), mut out)
                 .Treemap => d.draw_treemap(chart, g, chart.free_area(c), mut out)
                 .Sunburst => d.draw_sunburst(chart, g, chart.free_area(c), mut out)
+                .Surface => d.draw_surface(chart, g, c, mut out)
+                .Map => d.draw_regions(chart, g, chart.free_area(c), mut out)
                 _ => d.draw_pie(chart, g, c, mut out)
             }
         }
     } else {
         d.draw_plot(chart, c, mut out)
         // A pie together with columns lies over the plot.
-        for g in 0..chart.groups.len() { if chart.groups[g].kind.is_round() { d.draw_pie(chart, g, c, mut out) } }
+        for g in 0..chart.groups.len() {
+            if chart.groups[g].kind.is_round() { d.draw_pie(chart, g, c, mut out) }
+            if chart.groups[g].kind == .Surface { add_note(mut d.notes, "A surface chart is not drawn together with other charts.") }
+        }
     }
 }
 

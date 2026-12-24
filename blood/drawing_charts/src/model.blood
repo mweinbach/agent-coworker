@@ -24,6 +24,10 @@ pub enum ChartKind {
     Treemap
     /// Rings around rings, see [[Group.tree]].
     Sunburst
+    /// Heights as colors, seen from above. Its series are one behind the other.
+    Surface
+    /// Countries and regions. They are drawn as a table with colors.
+    Map
 }
 
 pub fn ChartKind.name(k: ChartKind) -> str {
@@ -41,6 +45,8 @@ pub fn ChartKind.name(k: ChartKind) -> str {
         .Box => "box and whisker"
         .Treemap => "treemap"
         .Sunburst => "sunburst"
+        .Surface => "surface"
+        .Map => "map"
     }
 }
 
@@ -56,7 +62,7 @@ pub fn ChartKind.is_line(k: ChartKind) -> bool { k == .Line || k == .Scatter || 
 pub fn ChartKind.is_bars(k: ChartKind) -> bool { k == .Column || k == .Bar }
 
 /// Whether it has no axes.
-pub fn ChartKind.has_no_axes(k: ChartKind) -> bool { k.is_round() || k == .Radar || k == .Treemap || k == .Sunburst }
+pub fn ChartKind.has_no_axes(k: ChartKind) -> bool { k.is_round() || k == .Radar || k == .Treemap || k == .Sunburst || k == .Surface || k == .Map }
 
 /// Numbers with their format. A gap has None.
 @derive(Eq, Show)
@@ -112,6 +118,8 @@ pub struct Title {
     pub angle: Option<f64> = .None
     /// Whether the letters are above each other.
     pub is_stacked: bool = false
+    /// Whether Chinese, Japanese and Korean characters stand upright although the text is turned.
+    pub stands_up: bool = false
     pub look: Look = Look {}
 }
 
@@ -264,7 +272,7 @@ pub struct Series {
     pub is_joined: bool = true
     /// How far slices are pulled out, from 0 to 1.
     pub explosion: f64 = 0.0
-    /// The fill of bars below zero, when it differs.
+    /// The fill of bars below zero, and of bubbles with a size below zero, when it differs.
     pub negative_fill: Option<Paint> = .None
     /// Where bars that float start. Empty when all start at zero. The values are added to it.
     pub starts: Vec<f64> = []
@@ -385,6 +393,10 @@ pub struct Group {
     /// The parts of a treemap or sunburst, each after the one that it's in.
     pub tree: Vec<TreeNode> = []
     pub branch_names: BranchNames = .Overlapping
+    /// The steps of the values of a surface that look different from automatic ones.
+    pub bands: Vec<Band> = []
+    /// Whether a surface shows the lines between its steps, and no colors.
+    pub is_wireframe: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -609,7 +621,8 @@ pub fn Chart.point_look(c: Chart, at: SeriesPlace, point: u64) -> Look {
     let series: view Series = group.series[at.series]
     if series.points.get_view(point) is .Some(own) { if own.look is .Some(look) { return look.clone() } }
     let look = if group.varies { c.varied_look(group.kind, series, point) } else { series.look.clone() }
-    if series.negative_fill is .Some(fill) { if (series.values.at(point) ?? 0.0) < 0.0 { look.fill = fill.clone() } }
+    let numbers: view Numbers = if group.kind == .Bubble { series.sizes } else { series.values }
+    if series.negative_fill is .Some(fill) { if (numbers.at(point) ?? 0.0) < 0.0 { look.fill = fill.clone() } }
     look
 }
 

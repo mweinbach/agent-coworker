@@ -1,0 +1,113 @@
+namespace slide_edit
+
+/// A photo of 80 by 40 pixels with a color in each quarter, whose camera says with this number how to turn it.
+fn camera_photo(number: u8) -> Vec<u8> fails { drawing_raster.Error } {
+    let rgba: Vec<u8> = []
+    for y in 0u64..40 { for x in 0u64..80 { for b in if y < 20 { if x < 40 { [250u8, 0, 0, 255] } else { [0u8, 250, 0, 255] } } else if x < 40 { [0u8, 0, 250, 255] } else { [250u8, 250, 0, 255] } { rgba.push(b) } } }
+    let file = drawing_raster.encode_png(drawing.Picture { width: 80, height: 40, rgba })?
+    let notes: Vec<u8> = ['e', 'X', 'I', 'f', 77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, number, 0, 0, 0, 0, 0, 0]
+    // After the head of the file, which has 33 bytes.
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file[0..33])
+    out.push_u32_be((notes.len() - 4).to_u32())
+    out.push_bytes(notes)
+    out.push_u32_be(std.hash.crc32(notes))
+    out.push_bytes(file[33..file.len()])
+    out.into_vec()
+}
+
+/// The colors in the four quarters of a box on a slide, from the left to the right and from the top to the bottom.
+fn quarters(mut ed: Editor, box: drawing.Rect) -> Vec<drawing.Color> fails { office_files.Error, drawing_raster.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let part = part_at(mut ed, 1)?
+        let slide = ed.drawer.draw(mut ed.deck, part, 1, slide_layout.DrawOptions {})?
+        let shown = drawing_text.page_to_picture(mut ed.drawer.fonts, slide.page, ed.drawer.pictures, drawing_raster.Options { scale: 1.0, max_side: 4000 })?
+        colors_of(shown, box)
+    }
+}
+
+fn colors_of(p: drawing.Picture, box: drawing.Rect) -> Vec<drawing.Color> {
+    let out: Vec<drawing.Color> = []
+    let spots: Vec<(f64, f64)> = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+    for (across, down) in spots {
+        let at = ((box.y + box.h * down).to_u64() * p.width + (box.x + box.w * across).to_u64()) * 4
+        out.push(drawing.Color.rgb(p.rgba[at], p.rgba[at + 1], p.rgba[at + 2]))
+    }
+    out
+}
+
+test "photos stand upright on slides, whatever side of the camera was up" {
+    for number in 1u8..9 {
+        let files = test_files()?
+        files.add("camera.png", camera_photo(number)?)
+        files.add("plain.png", camera_photo(1)?)
+        let turn = drawing_raster.orientation(camera_photo(number)?)
+        let seen = drawing_raster.upright(drawing_raster.decode(camera_photo(number)?)?, turn)
+        let wanted = colors_of(seen, drawing.Rect.new(0.0, 0.0, seen.width.to_f64(), seen.height.to_f64()))
+        let ed = build("[{ 'layout': 'blank' }]")?
+        provide { drawing_fonts.FontFiles.Nothing } {
+            // With one side given, the other one follows from the photo as it's seen.
+            let _ = say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'camera.png', 'x': 100, 'y': 50, 'width': 120, 'ref': 'own' }]")?, files)?
+            let box = drawing.Rect.new(100.0, 50.0, 120.0, if turn.is_sideways() { 240.0 } else { 60.0 })
+            assert quarters(mut ed, box)? == wanted
+            // In a box of another form, its sides are cut off and nothing is stretched.
+            let _ = say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'camera.png', 'x': 300, 'y': 50, 'width': 100, 'height': 100, 'fit': 'cover' }]")?, files)?
+            assert quarters(mut ed, drawing.Rect.new(300.0, 50.0, 100.0, 100.0))? == wanted
+            // A fill of a shape can't be turned, so the picture is.
+            let _ = say_done(mut ed, json_of("[{ 'op': 'add_shape', 'slide': 1, 'geometry': 'rectangle', 'x': 500, 'y': 50, 'width': 100, 'height': 100, 'fill': { 'picture': 'camera.png' }, 'line': 'none' }]")?, files)?
+            assert quarters(mut ed, drawing.Rect.new(500.0, 50.0, 100.0, 100.0))? == wanted
+            // A plain one in its place takes the turn away, and the photo brings it back.
+            let part = part_at(mut ed, 1)?
+            let tree = ed.deck.package.open_xml(part)?
+            let first = list_shapes(ed.deck.package.trees[tree])[0].id.clone()
+            let _ = say_done(mut ed, json_of("[{ 'op': 'replace_picture', 'slide': 1, 'shape': '$first', 'path': 'plain.png' }]")?, files)?
+            let plain = colors_of(drawing_raster.decode(camera_photo(1)?)?, drawing.Rect.new(0.0, 0.0, 80.0, 40.0))
+            assert quarters(mut ed, box)? == plain
+            let _ = say_done(mut ed, json_of("[{ 'op': 'replace_picture', 'slide': 1, 'shape': '$first', 'path': 'camera.png' }]")?, files)?
+            assert quarters(mut ed, box)? == wanted
+        }
+    }
+}
+
+test "what somebody turned by hand stays when its photo changes" {
+    for (turn, wanted) in [("'rotation': 30", "rot=\"7200000\""), ("'rotation': 90", "rot=\"10800000\"")] {
+        let files = test_files()?
+        files.add("camera.png", camera_photo(6)?)
+        let ed = build("[{ 'layout': 'blank' }]")?
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let done = ed.edit(json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'photo.png', 'x': 100, 'y': 50, 'width': 120 }]")?, files)?
+            let id = done[0].get_view("shape")
+            let own = if id is .Some(text) { text.as_str() ?? "" } else { "" }
+            let _ = say_done(mut ed, json_of("[{ 'op': 'set_position', 'slide': 1, 'shape': '$own', $turn }, { 'op': 'replace_picture', 'slide': 1, 'shape': '$own', 'path': 'camera.png' }]")?, files)?
+        }
+        let part = part_at(mut ed, 1)?
+        assert ed.deck.package.text(part)?.contains(wanted)
+    }
+}
+
+fn say_done(mut ed: Editor, operations: std.json.Value, files: Files) -> Vec<std.json.Value> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    ed.edit(operations, files) catch { office_files.Error { message } => {
+        let _ = dbg(message.clone())
+        fail error(message)
+    } }
+}
+
+test "a picture that PowerPoint doesn't know becomes a PNG" {
+    let files = test_files()?
+    files.add("mark.svg", std.bytes.of_str("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><rect width='20' height='20' fill='#c80000'/><rect x='20' width='20' height='20' fill='#0000c8'/></svg>"))
+    files.add("note.heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic".to_vec())
+    let ed = build("[{ 'layout': 'blank' }]")?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let _ = say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'mark.svg', 'x': 100, 'y': 50, 'width': 200 }]")?, files)?
+        let shown = quarters(mut ed, drawing.Rect.new(100.0, 50.0, 200.0, 100.0))?
+        assert shown[0] == drawing.Color.rgb(200, 0, 0) && shown[3] == drawing.Color.rgb(0, 0, 200)
+        let (png, svg): (u64, u64) = (0, 0)
+        for name in ed.deck.package.names() {
+            if name.starts_with("ppt/media/") && name.ends_with(".png") { png += 1 }
+            if name.ends_with(".svg") { svg += 1 }
+        }
+        assert png == 1 && svg == 0
+        let said = try { say_done(mut ed, json_of("[{ 'op': 'add_picture', 'slide': 1, 'path': 'note.heic', 'x': 100, 'y': 50, 'width': 200 }]")?, files)?; "" } catch { office_files.Error { message } => message.clone() }
+        assert said.contains("HEIC pictures are not supported. Save it as JPEG or PNG first.")
+    }
+}

@@ -17,7 +17,9 @@ pub struct SheetCanvas {
     drawings: Vec<sheet_model.Drawing> = []
 }
 
-/// Part of a sheet, in points from its corner, and how many pixels each point has.
+/// Part of a sheet, in points from its corner, and how many pixels each point has. The corner of a sheet that goes from right to
+/// left is at its right, and `x` counts to the left from there, as [[Metrics.x]] does. The first pixel of a picture is at its left
+/// all the same.
 @derive(Copy, Eq, Show)
 pub struct Piece { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64, pub height: f64, pub scale: f64 = 1.0 }
 
@@ -59,6 +61,7 @@ fn Painter.update(
     moment: sheet_formulas.Moment
 ) needs { drawing_fonts.FontFiles } {
     p.looks.update(book, sheet, moment)
+    p.is_mirrored = book.sheets[sheet.to_u64()].right_to_left
     p.metrics.update(book, book.sheets[sheet.to_u64()], mut fonts, mut p.looks.formats)
 }
 
@@ -105,7 +108,9 @@ fn SheetCanvas.page_of<S: PictureFiles>(
     let ops: Vec<drawing.Op> = []
     c.painter.draw(book, mut fonts, files, area, options, mut ops)
     let page = drawing.Page { width: piece.width, height: piece.height }
-    page.ops.push(moved(c.painter.metrics.x(area.left) - piece.x, c.painter.metrics.y(area.top) - piece.y, ops))
+    let x = c.painter.metrics.x(area.left) - piece.x
+    if c.painter.is_mirrored { x = piece.width - x - (c.painter.metrics.x(area.right + 1) - c.painter.metrics.x(area.left)) }
+    page.ops.push(moved(x, c.painter.metrics.y(area.top) - piece.y, ops))
     page
 }
 
@@ -115,6 +120,7 @@ fn SheetCanvas.pixels(
     page: drawing.Page
     size: PictureSize
 ) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    drawing_pictures.read_svg_glyphs(mut fonts, page.ops)
     fonts.read_pictures(page.ops)
     c.raster.draw(page, c.painter.pictures.all, fonts, drawing_raster.Options { scale: size.scale, max_side: size.max_side }) catch {
         drawing_raster.Error { message } => fail Error { message }

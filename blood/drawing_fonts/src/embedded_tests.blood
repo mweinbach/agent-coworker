@@ -71,3 +71,28 @@ test "a font of a document is used for its family, unless that's installed" {
         }
     }
 }
+
+test "fonts of a thousand documents take no more room than those of one" {
+    provide { std.sys.Host } {
+        let smile = small_font("characters 12")?
+        provide { FontFiles.Nothing } {
+            let book = FontBook.new([])
+            let after_first: [u64; 9] = [0; 9]
+            for round in 0u64..1000 {
+                book.embed("Mine", PLAIN, smile, "")?
+                let mine = book.face("Mine", PLAIN)
+                let bold = book.face("Mine", BOLD)
+                assert book.glyph_of(mine, 0x1f600).is_some() && book.get(bold).fake_bold
+                let _ = book.picture_place(mine, 1)
+                book.drop_embedded()
+                // Who still has the face draws with a plain font.
+                assert book.get(mine).family == "Noto Sans" && book.glyph_of(mine, 0x1f600).is_none() && book.outline(mine, 40).is_some()
+                let now: [u64; 9] = [
+                    book.installed.len(), book.loaded.len(), book.fonts.len(), book.faces.len(), book.made.len(), book.by_family.len()
+                    book.own.fonts.len() + book.own.faces.len(), book.places.len() + book.own.places.len(), book.characters.len()
+                ]
+                if round == 0 { after_first = now } else { assert now == after_first }
+            }
+        }
+    }
+}

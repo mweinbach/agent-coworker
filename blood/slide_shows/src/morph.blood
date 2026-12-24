@@ -92,7 +92,7 @@ fn seen_from(ops: [drawing.Op], place: drawing.Transform) -> Vec<drawing.Op> {
     let out: Vec<drawing.Op> = Vec.with_capacity(ops.len)
     for op in ops {
         match op {
-            .Group(g) => out.push(.Group(drawing.GroupOp { transform: g.transform.then(place), clip: g.clip.clone(), opacity: g.opacity, ops: g.ops.clone() }))
+            .Group(g) => out.push(.Group(drawing.GroupOp { transform: g.transform.then(place), clip: g.clip.clone(), opacity: g.opacity, blend: g.blend, isolated: g.isolated, ops: g.ops.clone() }))
             .Shadow(s) => {
                 let (zero, to) = (place.apply(drawing.Point.at(0.0, 0.0)), place.apply(s.offset))
                 out.push(.Shadow(drawing.ShadowOp { ops: seen_from(s.ops, place), color: s.color, offset: drawing.Point.at(to.x - zero.x, to.y - zero.y), blur: s.blur }))

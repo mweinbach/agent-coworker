@@ -74,3 +74,19 @@ test "glyphs with colors have them on the page and in a PDF, and stay text" {
         assert holds(pdf, "/Subtype/Image") && holds(pdf, "/Type3") && holds(pdf, "<0041>")
     }
 }
+
+test "pictures of glyphs go with the fonts of their document" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        for _ in 0..3 {
+            fonts.embed("Own", drawing_fonts.PLAIN, bright_font(), "")?
+            let ops: Vec<drawing.Op> = []
+            let layout = layout_paragraph(mut fonts, [TextRun { text: "A", style: TextStyle { family: "Own", size: 20.0 } }], ParagraphOptions {})
+            layout.draw(drawing.Point.at(0.0, 0.0), mut ops)
+            fonts.read_pictures(ops)
+            assert fonts.pictures.len() == 1 && fonts.picture_bytes > 0
+            fonts.drop_embedded()
+            assert fonts.pictures.is_empty() && fonts.picture_bytes == 0
+        }
+    }
+}

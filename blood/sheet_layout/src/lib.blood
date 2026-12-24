@@ -15,14 +15,18 @@
 ///   slicer are, for clicks.
 /// - Pictures and other parts are read through [[PictureFiles]], and again only when their version is another one.
 ///
-/// Charts inside of groups show the values of the file, not those of their cells.
-///
 /// What is kept is bounded: 150 million pixels of pictures, the numbers of at most 3 million cells for rules, and one number for
 /// each stored row.
 ///
+/// [[Printing.announce]] is for files: it adds what the parts of the pages are, for screen readers, the outline, and places for links.
+/// Rows and columns are headers where a table of the sheet or titles that repeat say so. Above 300,000 cells the PDF has no tags.
+///
 /// Different from Rust on purpose:
+/// - PDFs have tags, an outline with the sheets and the names of cells, links to cells, and links on drawings. Rust has none of these.
 /// - Charts look as `drawing_charts` draws them, which lists what is better. Their axes end elsewhere than in Rust for that.
 ///   Charts of the kinds since Office 2016, such as a waterfall, are drawn too.
+/// - Shapes that lie on a chart are drawn.
+/// - Charts inside of groups have the values of their cells too.
 /// - Shapes keep their own outline, gradients, patterns, shadows and the shape of a picture. Groups are drawn, also in groups,
 ///   turned and mirrored. Rust draws rectangles in one color, and no groups. A shape that names a cell has its text.
 /// - The tip of a bent line points along its last piece.
@@ -58,6 +62,13 @@
 /// - HTML of more than 64 MB isn't made.
 /// - Circles are four curves instead of eight, and nothing is drawn for empty groups and outlines without color.
 /// - [[Metrics.row_at]] and [[Metrics.col_at]] give another number for places far behind the last one.
+/// - Chinese, Japanese and Korean brackets, long marks and commas have their form for columns when letters are stacked, and
+///   characters of a font such as `@Meiryo` stand upright when the cell is turned to the right.
+/// - Sheets that go from right to left have their first column at the right, with borders, icons, comments, drawings,
+///   headings and pages on the other side too. [[Piece]] counts from there. Text without an alignment is at the right when
+///   its first letter is an Arabic or Hebrew one, on every sheet, as in Excel. Rust draws all sheets from left to right.
+/// - A cell has the line above it also when a cell further to the right in the row before has the same line below it. Rust
+///   loses that line, and draws others twice.
 namespace sheet_layout
 
 /// Why something can't be drawn, in plain words.

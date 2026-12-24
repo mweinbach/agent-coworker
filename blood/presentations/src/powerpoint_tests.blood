@@ -46,11 +46,12 @@ const CHART_ORDERS: [str; 14] = [
 /// Children that may come more than once.
 const MANY: str = " tr p ser axId pivotFmt legendEntry serLines "
 /// Parts that PowerPoint only opens with their own type, by the relation that leads to them.
-const PART_TYPES: [str; 24] = [
+const PART_TYPES: [str; 26] = [
     "slide", "presentationml.slide+xml", "slideLayout", "presentationml.slideLayout+xml", "slideMaster", "presentationml.slideMaster+xml",
     "notesSlide", "presentationml.notesSlide+xml", "notesMaster", "presentationml.notesMaster+xml", "theme", "officedocument.theme+xml",
     "presProps", "presentationml.presProps+xml", "viewProps", "presentationml.viewProps+xml", "tableStyles", "presentationml.tableStyles+xml",
     "chart", "drawingml.chart+xml", "vbaProject", "ms-office.vbaProject", "image", "image/",
+    "chartEx", "application/vnd.ms-office.chartex+xml",
 ]
 /// The first number that a master or a layout can have. Those of slides are below.
 const FIRST_MASTER_ID: u64 = 2147483648

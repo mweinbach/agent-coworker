@@ -17,13 +17,17 @@ pub struct Lines {
     pub bullet: u64
 }
 
-@derive(Copy)
 struct Block {
     /// The places of the layouts in the memory.
     layout: u64
     before: f64
     after: f64
     bullet: Option<BlockMark>
+    /// Whether it's a part of a list, and how deep.
+    marker: Option<drawing.Marker>
+    level: u64
+    /// That most of its letters have, as the file says it.
+    language: str
 }
 
 @derive(Copy)
@@ -97,7 +101,7 @@ fn Drawer.set_text(mut d: Drawer, r: slide_files.Reading, body: slide_files.Elem
 fn Drawer.is_blank(d: Drawer, b: Block) -> bool { !d.texts.all[b.layout].layout.lines.any({ l => l.start != l.end }) }
 
 /// Puts lines into the columns of a box. The box is as wide as the lines were made for.
-fn Drawer.place_text(d: Drawer, text: SetText, props: slide_files.BodyProps, area: drawing.Rect) -> TextLayout {
+fn Drawer.place_text(mut d: Drawer, text: SetText, props: slide_files.BodyProps, area: drawing.Rect) -> TextLayout {
     let turn = props.turn()
     let (left, top, _, bottom) = insets_of(props)
     let room = std.f64.max(if turn == 0.0 { area.h } else { area.w } - top - bottom, 0.0)
@@ -115,9 +119,25 @@ fn Drawer.place_text(d: Drawer, text: SetText, props: slide_files.BodyProps, are
     }
     let ops: Vec<drawing.Op> = []
     let paragraphs: Vec<Lines> = []
+    let tags = d.tag_text(text.blocks)
     for c in 0..columns.len() {
         let x = left + text.shift + c.to_f64() * (text.column + text.gap)
-        for piece in columns[c] { d.push_piece(text.blocks[piece.block], piece, drawing.Point.at(x, offset + piece.y), mut ops, mut paragraphs) }
+        for piece in columns[c] {
+            let (first, known) = (ops.len(), paragraphs.len())
+            d.push_piece(text.blocks[piece.block], piece, drawing.Point.at(x, offset + piece.y), tags.get_view(piece.block), mut ops, mut paragraphs)
+            if !props.stands_up() && !props.is_stacked() { continue }
+            // A line can have more steps then, and the bullet is told apart from the rest.
+            let mark = if paragraphs.len() > known { paragraphs[known].bullet } else { 0 }
+            let made = ops[first..].to_vec()
+            ops.truncate(first)
+            ops.append_move(d.for_columns(made[..mark], props))
+            let bullet = ops.len() - first
+            ops.append_move(d.for_columns(made[mark..], props))
+            if paragraphs.len() > known {
+                paragraphs[known].bullet = bullet
+                paragraphs[known].to = ops.len()
+            }
+        }
     }
     let transform = if turn == 90.0 { drawing.Transform { sx: 0.0, ky: 1.0, kx: -1.0, sy: 0.0, tx: area.x + area.w, ty: area.y } }
         else if turn == 270.0 { drawing.Transform { sx: 0.0, ky: -1.0, kx: 1.0, sy: 0.0, tx: area.x, ty: area.y + area.h } }
@@ -127,6 +147,9 @@ fn Drawer.place_text(d: Drawer, text: SetText, props: slide_files.BodyProps, are
         height, room, width: if props.wrap { std.f64.min(text.widest, text.column) } else { text.widest }, width_room: text.room, lines, is_empty, paragraphs,
     }
 }
+
+/// The steps of text in columns from the top down, whose characters stand as they should there.
+fn Drawer.for_columns(d: Drawer, ops: [drawing.Op], props: slide_files.BodyProps) -> Vec<drawing.Op> { if props.is_stacked() { d.fonts.stack_up(ops) } else { d.fonts.stand_up(ops) } }
 
 /// Which lines go into which column, and the height of the tallest one. A column takes at least one line.
 fn Drawer.split_columns(d: Drawer, blocks: Vec<Block>, count: u64, room: f64) -> (Vec<Vec<Piece>>, f64) {
@@ -157,14 +180,26 @@ fn Drawer.split_columns(d: Drawer, blocks: Vec<Block>, count: u64, room: f64) ->
 }
 
 /// Draws lines of a paragraph, with its bullet if the first is among them.
-fn Drawer.push_piece(d: Drawer, block: Block, piece: Piece, at: drawing.Point, mut ops: Vec<drawing.Op>, mut paragraphs: Vec<Lines>) {
+fn Drawer.push_piece(d: Drawer, block: Block, piece: Piece, at: drawing.Point, tags: Option<view TextTags>, mut ops: Vec<drawing.Op>, mut paragraphs: Vec<Lines>) {
     let first_op = ops.len()
     let layout: view drawing_text.ParagraphLayout = d.texts.all[block.layout].layout
     if piece.from == 0 { if block.bullet is .Some(own) {
         let mark: view drawing_text.ParagraphLayout = d.texts.all[own.layout].layout
-        if !layout.lines.is_empty() && !mark.lines.is_empty() { mark.draw(drawing.Point.at(at.x + own.x, at.y + layout.lines[0].baseline - mark.lines[0].baseline), mut ops) }
+        if !layout.lines.is_empty() && !mark.lines.is_empty() {
+            let steps: Vec<drawing.Op> = []
+            mark.draw(drawing.Point.at(at.x + own.x, at.y + layout.lines[0].baseline - mark.lines[0].baseline), mut steps)
+            if tags is .Some(around) {
+                let all = around.outer.clone()
+                all.push(drawing.Tag.of(.Label))
+                ops.push(drawing.tagged(all, steps))
+            } else { ops.append_move(steps) }
+        }
     } }
     let bullet = ops.len() - first_op
+    if tags is .Some(around) {
+        d.push_read_lines(block, piece, at, around, mut ops)
+        return
+    }
     layout.draw_lines(piece.from, piece.to, at, mut ops)
     d.draw_equations(block.layout, piece.from, piece.to, at, mut ops)
     paragraphs.push(Lines { paragraph: piece.block, from: first_op, to: ops.len(), bullet })
@@ -186,7 +221,7 @@ fn Drawer.lay_out_paragraphs(mut d: Drawer, r: slide_files.Reading, body: slide_
 fn Drawer.lay_out_block(mut d: Drawer, r: slide_files.Reading, p: slide_files.Element, levels: slide_files.Levels, props: slide_files.BodyProps, width: Option<f64>, fields: slide_files.Fields, mut counter: slide_files.ListCounter) -> Block needs { drawing_fonts.FontFiles } {
     let scale = props.font_scale
     let para = slide_files.paragraph_props(r, mut d.notes, levels, p)
-    let (runs, equations) = d.runs_of(r, p, para.run, scale, fields)
+    let (runs, equations, language) = d.runs_of(r, p, para.run, scale, fields)
     if props.is_stacked() { stack_letters(mut runs, equations) }
     let end = para.run.clone()
     if p.child("endParaRPr") is .Some(own) { end.apply(r, mut d.notes, own) }
@@ -194,7 +229,10 @@ fn Drawer.lay_out_block(mut d: Drawer, r: slide_files.Reading, p: slide_files.El
     let has_text = runs.any { t => !t.text.is_empty() }
     let first_indent = para.indent
     let bullet: Option<BlockMark> = .None
-    if has_text { if counter.next(para, slide_files.level_of(p)) is .Some(marker) {
+    let kind: Option<drawing.Marker> = .None
+    let level = slide_files.level_of(p)
+    if has_text { if counter.next(para, level) is .Some(marker) {
+        kind = .Some(if marker is .Number(_) { .Number } else { .Bullet })
         let (mark, indent) = d.lay_out_marker(r, marker, para, runs[0].style, scale, width)
         bullet = .Some(mark)
         first_indent = indent
@@ -216,7 +254,7 @@ fn Drawer.lay_out_block(mut d: Drawer, r: slide_files.Reading, p: slide_files.El
         right_to_left: para.rtl,
         empty_style,
     }
-    Block { layout: d.set_mixed(runs, equations, options), before: distance(para.before, tallest, scale), after: distance(para.after, tallest, scale), bullet }
+    Block { layout: d.set_mixed(runs, equations, options), before: distance(para.before, tallest, scale), after: distance(para.after, tallest, scale), bullet, marker: kind, level, language }
 }
 
 fn distance(s: slide_files.Spacing, tallest: f64, scale: f64) -> f64 {

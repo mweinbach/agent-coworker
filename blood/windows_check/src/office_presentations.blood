@@ -12,7 +12,7 @@ priv fn use_a_presentation() fails { presentations.Error } {
         presentations.check_edit_names("a.pptx", .None)?
         let made = presentations.create_file(mut fonts, .Null, "a.pptx", files, now, progress)?
         presentations.check_in_place(made.bytes, "a.pptx")?
-        let edited = presentations.edit_file(mut fonts, made.bytes, "a.pptx", .Null, files, progress)?
+        let edited = presentations.edit_file(mut fonts, made.bytes, "a.pptx", "a.pptx", .Null, files, presentations.EditOptions {}, progress)?
         let _ = presentations.to_text(edited.bytes, today, progress)?
         let _ = presentations.read_file(mut fonts, edited.bytes, presentations.ReadRequest {}, today, progress)?
         let _ = presentations.draw_slides(mut fonts, edited.bytes, presentations.DrawRequest {}, today, progress)?.total

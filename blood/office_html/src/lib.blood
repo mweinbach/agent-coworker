@@ -17,6 +17,7 @@
 /// - A table without rows is written without a stray `</thead>`.
 /// - A line break of Windows right after `<pre>` isn't a blank first line.
 /// - A part of a color such as `50%` is rounded from its exact value, and classes can have any white space between them.
+/// - `image-orientation: none` is read and written, for photos that shall not be turned as their camera says.
 namespace office_html
 
 /// The content of a clipboard.
@@ -124,6 +125,9 @@ pub struct Picture {
     pub height: Option<f64> = .None
     pub alt: str = ""
     pub link: Option<str> = .None
+    /// Whether a photo stands as its camera says, which browsers see to by themselves. Otherwise its pixels show as they are
+    /// (`image-orientation: none`), as in a document that doesn't turn it.
+    pub is_upright: bool = true
 }
 
 @derive(Eq, Show)

@@ -1,0 +1,74 @@
+namespace slide_layout
+
+const FONT_TYPE: str = "application/x-fontdata"
+
+/// A font with a few letters, as PowerPoint puts it into a file: 0x50 is mixed into each byte.
+fn font_in_file(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let all = office_fixtures.json("interop/fonts/small.json")?
+    let font: Vec<u8> = []
+    for i in 0..all.len() {
+        let own = all.at(i)?
+        if own.get("name")?.as_str() == .Some(name.clone()) { let _ = font.push_hex_decoded(own.get("font")?.as_str() ?? "")? }
+    }
+    let out = std.bytes.Bytes.new()
+    for n in [(font.len() + 100).to_u32(), font.len().to_u32(), 0x20001, 0x10000000] { out.push_u32_le(n) }
+    while out.len() < 34 { out.push_byte(0) }
+    out.push_u16_le(0x504c)
+    while out.len() < 100 { out.push_byte(0) }
+    for b in font { out.push_byte(b ^ 0x50) }
+    out.into_vec()
+}
+
+/// A deck with a word in the family "Mine", which the file brings along.
+fn deck_with_font(font: Vec<u8>) -> slide_files.Deck fails { office_files.Error } {
+    let body = "<a:bodyPr/><a:p><a:r><a:rPr sz=\"1800\"><a:latin typeface=\"Mine\"/><a:ea typeface=\"Mine\"/></a:rPr><a:t>\u{1f600}</a:t></a:r></a:p>"
+    let deck = deck_with([shape_at("2", place_of(50.0, 50.0, 300.0, 80.0), "", body)])?
+    deck.package.set_type("ppt/fonts/font1.fntdata", FONT_TYPE)?
+    deck.package.set("ppt/fonts/font1.fntdata", font.clone())
+    let id = deck.package.relate(deck.main, "font", .Part("ppt/fonts/font1.fntdata"))?
+    let list = "<p:embeddedFontLst><p:embeddedFont><p:font typeface=\"Mine\"/><p:regular r:id=\"$id\"/><p:bold r:id=\"rId999\"/></p:embeddedFont></p:embeddedFontLst>"
+    let source = deck.package.text(deck.main)?
+    let at = source.find("<p:defaultTextStyle") catch { NotFound => source.find("</p:presentation>") catch { NotFound => 0 } }
+    deck.package.set(deck.main, std.bytes.of_str("${source[..at]}$list${source[at..]}"))
+    slide_files.Deck.open(deck.save()?)?
+}
+
+/// The families of the glyphs on a slide.
+fn families_on(d: Drawer, ops: [drawing.Op]) -> Vec<str> {
+    let out: Vec<str> = []
+    for op in ops {
+        match op {
+            .Glyphs(run) => out.push(d.fonts.book.get(run.face).family.clone())
+            .Group(g) => out.append_move(families_on(d, g.ops))
+            _ => {}
+        }
+    }
+    out
+}
+
+test "text has the fonts that a presentation brings along" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let deck = deck_with_font(font_in_file("characters 12")?)?
+        assert deck.fonts() == [slide_files.DeckFont { family: "Mine", part: "ppt/fonts/font1.fntdata" }]
+        let drawer = bundled()
+        let slide = drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?
+        assert families_on(drawer, slide.page.ops) == ["Mine"] && slide.notes.is_empty()
+        // The next slide of the same deck keeps what is there.
+        let age = drawer.age
+        let again = drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?
+        assert again.page == slide.page && drawer.age == age
+        // Another deck has a font with the same name, which doesn't have the letter.
+        let other = deck_with_font(font_in_file("characters 6")?)?
+        let changed = drawer.draw(mut other, slide_part(1), 1, DrawOptions {})?
+        assert changed.page != slide.page && !drawer.has_pictures_of(slide)
+        // One that is broken is named, each time.
+        let broken = deck_with_font([1, 2, 3])?
+        for _ in 0..2 {
+            let drawn = drawer.draw(mut broken, slide_part(1), 1, DrawOptions {})?
+            assert drawn.notes == ["The font Mine in the file can't be read, so text may look different."]
+        }
+        let plain = deck_with([""])?
+        assert drawer.draw(mut plain, slide_part(1), 1, DrawOptions {})?.notes.is_empty()
+        assert !drawer.fonts.book.has_family("Mine")
+    }
+}

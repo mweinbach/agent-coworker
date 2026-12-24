@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "drawing" }
         Dep { name: "drawing_math" }
+        Dep { name: "drawing_raster" }
         Dep { name: "office_files" }
         Dep { name: "doc_files" }
         Dep { name: "office_html" }

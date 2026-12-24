@@ -123,7 +123,8 @@ pub struct PlacedCluster {
 @derive(Copy, Eq, Show)
 pub struct PlacedObject { pub object: InlineObject, pub rect: drawing.Rect }
 
-struct PlacedRun { glyphs: drawing.GlyphRun, style: u64 }
+/// `start` is its first byte in the text of all runs together.
+struct PlacedRun { glyphs: drawing.GlyphRun, style: u64, start: u64 }
 
 /// A finished line. Its places are from the top left corner of the paragraph.
 pub struct Line {

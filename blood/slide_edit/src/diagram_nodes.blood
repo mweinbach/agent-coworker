@@ -1,0 +1,164 @@
+/// Adding and removing nodes of SmartArt diagrams.
+///
+/// A diagram is a list of points and of the connections between them. What it looks like belongs to PowerPoint, which arranges
+/// it when it opens the file. So the points for the look of a node that is gone go with it, and new nodes get none.
+namespace slide_edit
+
+const MAX_NODES_ADDED: u64 = 1000
+
+/// Where a node goes: below another one, or right before or after it.
+@derive(Copy, Eq)
+enum NodeSide { Below, Before, After }
+
+/// The connection that puts a node below another one.
+fn holder_of_node(x: office_files.Xml, id: str) -> Option<office_files.NodeId> {
+    for e in x.all(x.child(x.root(), "cxnLst")?, "cxn") { if (x.attr(e, "type") ?? "parOf") == "parOf" && x.attr(e, "destId") == .Some(id.clone()) { return .Some(e) } }
+    .None
+}
+
+/// The connections to what is right below a point, in order.
+fn links_below(x: office_files.Xml, id: str) -> Vec<office_files.NodeId> {
+    let sorted: Vec<(u64, office_files.NodeId)> = []
+    let .Some(list) = x.child(x.root(), "cxnLst") else { return [] }
+    for e in x.all(list, "cxn") {
+        if (x.attr(e, "type") ?? "parOf") == "parOf" && x.attr(e, "srcId") == .Some(id.clone()) { sorted.push((slide_files_whole(x.attr(e, "srcOrd") ?? "") ?? 0, e)) }
+    }
+    sorted.sort_by { a, b => a.0.cmp(b.0) }
+    [own.1 for own in sorted]
+}
+
+/// Names for points and connections that a diagram doesn't have yet.
+fn free_model_ids(x: office_files.Xml, count: u64) -> Vec<str> {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for tag in ["pt", "cxn"] { for e in tagged(x, x.root(), tag) { used.insert(std.text.upper(x.attr(e, "modelId") ?? "")) } }
+    let out: Vec<str> = []
+    let n: u64 = 0
+    while out.len() < count {
+        let id = series_id(n).replace("5A3C-4F6B-9D2E", "6B1D-4E2A-8C47")
+        n += 1
+        if !used.contains(id) { out.push(id) }
+    }
+    out
+}
+
+fn Editor.add_diagram_node(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let shared = ed.diagram_of(spot) ?? fail error("This shape is not a SmartArt diagram.")
+    let nodes = ed.nodes_of(shared)?
+    let places: Vec<(NodeSide, u64)> = []
+    for (key, side) in [("below", NodeSide.Below), ("before", .Before), ("after", .After)] { if a.count(key)? is .Some(n) { places.push((side, n)) } }
+    if places.len() > 1 { fail error("Give only one of 'below', 'before' and 'after'.") }
+    for (_, n) in places { if n == 0 || n > nodes.len() { fail too_far(nodes) } }
+    let text = read_text(need(map, a.see("text"))?)?
+    let run = RunFormat.read(mut a)?
+    let paragraph = ParagraphFormat.read(mut a)?
+    if run.link.is_some() { fail error("Links in diagrams are not supported. Put one on the whole shape with format_shape.") }
+    for p in text { for piece in p.pieces { if piece.math.is_some() { fail error("A diagram can't have equations.") } } }
+    put_defaults(mut text, run, paragraph)
+    if nodes.len() >= MAX_NODES_ADDED { fail error("The diagram has ${nodes.len()} nodes already.") }
+    let data = ed.own_diagram(spot)?
+    let tree = ed.edited(data)?
+    let id = put_node(mut ed.deck.package.trees[tree], nodes, places, text)?
+    ed.leave_drawing(spot.part, data)?
+    let texts: Vec<str> = []
+    let number: u64 = 0
+    for own in ed.nodes_of(data)? {
+        texts.push(own.text.clone())
+        if own.id == id { number = texts.len() }
+    }
+    ed.about(spot).count("node", number).with("nodes", texts_value(texts)).text("drawing", LEFT_OUT)
+}
+
+/// Adds the point, with those for the lines and the gaps next to it, and gives its name.
+fn put_node(mut x: office_files.Xml, nodes: Vec<slide_files.DiagramNode>, places: Vec<(NodeSide, u64)>, text: Vec<NewParagraph>) -> str fails { office_files.Error } {
+    let points = x.child(x.root(), "ptLst") ?? fail error("The diagram is damaged.")
+    let top: Option<str> = .None
+    for e in x.all(points, "pt") { if top.is_none() && x.attr(e, "type") == .Some("doc") { top = x.attr(e, "modelId") } }
+    let above = top ?? fail error("The diagram is damaged.")
+    let at = links_below(x, above).len()
+    if !places.is_empty() {
+        let (side, n) = places[0]
+        let near = nodes[n - 1].id.clone()
+        if side == .Below {
+            above = near
+            at = links_below(x, above).len()
+        } else if holder_of_node(x, near) is .Some(link) {
+            above = x.attr(link, "srcId") ?? above
+            let all = links_below(x, above)
+            at = all.len()
+            for i in 0..all.len() { if all[i] == link { at = if side == .Before { i } else { i + 1 } } }
+        }
+    }
+    let ids = free_model_ids(x, 4)
+    let prefix = prefix_in(x.full_name(points))
+    let colon = if prefix == "" { "" } else { "$prefix:" }
+    let body = "<${colon}t><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang=\"en-US\"/></a:p></${colon}t>"
+    if !x.has_attr(x.root(), "xmlns:a") { x.set_attr(x.root(), "xmlns:a", DRAWING_NAMES) }
+    for (id, more) in [(ids[0].clone(), ""), (ids[1].clone(), " type=\"parTrans\" cxnId=\"${ids[3]}\""), (ids[2].clone(), " type=\"sibTrans\" cxnId=\"${ids[3]}\"")] {
+        let e = x.fragment("<${colon}pt modelId=\"$id\"$more><${colon}prSet/><${colon}spPr/>$body</${colon}pt>")?
+        x.append(points, e)
+        if id == ids[0] { write_text(mut x, x.child(e, "t") ?? fail error("The diagram is damaged."), text)? }
+    }
+    if x.child(x.root(), "cxnLst").is_none() {
+        let list = x.element_like(points, "cxnLst")
+        x.insert_after_tags(x.root(), list, ["ptLst"])
+    }
+    let list = x.child(x.root(), "cxnLst") ?? fail error("The diagram is damaged.")
+    let all = links_below(x, above)
+    for i in 0..all.len() { x.set_attr(all[i], "srcOrd", "${if i < at { i } else { i + 1 }}") }
+    let link = x.fragment("<${colon}cxn modelId=\"${ids[3]}\" srcId=\"${quoted(above)}\" destId=\"${ids[0]}\" srcOrd=\"$at\" destOrd=\"0\" parTransId=\"${ids[1]}\" sibTransId=\"${ids[2]}\"/>")?
+    x.append(list, link)
+    ids[0].clone()
+}
+
+fn Editor.remove_diagram_node(mut ed: Editor, map: std.json.Value, mut a: Args) -> Answer fails { office_files.Error } {
+    let spot = ed.shape(map, mut a)?
+    let shared = ed.diagram_of(spot) ?? fail error("This shape is not a SmartArt diagram.")
+    let nodes = ed.nodes_of(shared)?
+    let n = a.count("node")? ?? fail error("Give 'node', which counts from 1 in the order of slides_read.")
+    if n == 0 || n > nodes.len() { fail too_far(nodes) }
+    // What is below it goes with it.
+    let last = n
+    while last < nodes.len() { if nodes[last].level > nodes[n - 1].level { last += 1 } else { break } }
+    if last - n + 1 == nodes.len() { fail error("A diagram needs a node. Use delete_shape for the whole diagram.") }
+    let data = ed.own_diagram(spot)?
+    let tree = ed.edited(data)?
+    let gone: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in n - 1..last { gone.insert(nodes[i].id.clone()) }
+    let links = take_nodes(mut ed.deck.package.trees[tree], gone)
+    // Pictures in the shapes of the nodes.
+    ed.drop_links(data, links)?
+    ed.leave_drawing(spot.part, data)?
+    let texts: Vec<str> = []
+    for own in ed.nodes_of(data)? { texts.push(own.text.clone()) }
+    ed.about(spot).count("removed", last - n + 1).with("nodes", texts_value(texts)).text("drawing", LEFT_OUT)
+}
+
+/// Takes out points, what connects them, and the points that are there for them alone. Gives the ids of the links that they had.
+fn take_nodes(mut x: office_files.Xml, gone: std.BTreeSet<str>) -> Vec<str> {
+    let links: Vec<str> = []
+    let connections = if x.child(x.root(), "cxnLst") is .Some(list) { x.all(list, "cxn") } else { [] }
+    let extra: std.BTreeSet<str> = std.BTreeSet.new()
+    let above: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in connections {
+        if (x.attr(e, "type") ?? "parOf") != "parOf" || !(gone.contains(x.attr(e, "destId") ?? "") || gone.contains(x.attr(e, "srcId") ?? "")) { continue }
+        above.insert(x.attr(e, "srcId") ?? "")
+        for key in ["parTransId", "sibTransId"] { if x.attr(e, key) is .Some(id) { extra.insert(id) } }
+    }
+    let points = if x.child(x.root(), "ptLst") is .Some(list) { x.all(list, "pt") } else { [] }
+    let left: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in points {
+        let id = x.attr(e, "modelId") ?? ""
+        let about = if x.child(e, "prSet") is .Some(own) { x.attr(own, "presAssocID") ?? "" } else { "" }
+        if gone.contains(id) || extra.contains(id) || gone.contains(about) || extra.contains(about) {
+            for link in links_in(x, e) { links.push(link.clone()) }
+            x.detach(e)
+        } else { left.insert(id) }
+    }
+    for e in connections { if !left.contains(x.attr(e, "srcId") ?? "") || !left.contains(x.attr(e, "destId") ?? "") { x.detach(e) } }
+    for id in above.to_vec_cloned() {
+        let all = links_below(x, id)
+        for i in 0..all.len() { x.set_attr(all[i], "srcOrd", "$i") }
+    }
+    links
+}

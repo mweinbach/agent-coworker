@@ -1,0 +1,161 @@
+/// Sheets that go from right to left.
+namespace sheet_layout
+
+/// Where each text begins, and where each picture or box lies, on the page.
+fn places_of(ops: [drawing.Op], by: drawing.Transform, mut out: Vec<(str, f64)>) {
+    for op in ops {
+        match op {
+            .Glyphs(run) => if !run.text.trim().is_empty() { out.push((run.text.trim(), std.f64.round(by.apply(drawing.Point.at(run.x, run.y)).x))) }
+            .Group(g) => places_of(g.ops, g.transform.then(by), mut out)
+            _ => {}
+        }
+    }
+}
+
+fn place_of(places: [(str, f64)], text: str) -> f64 {
+    for p in places { if p.0 == text { return p.1 } }
+    -1.0
+}
+
+fn backward_book() -> sheet_model.Workbook {
+    let book = sheet_model.Workbook.new(.Xlsx)
+    let sheet = sheet_model.Sheet.named("Data")
+    sheet.right_to_left = true
+    sheet.rows.set_value(0, 0, .Text("Name"))
+    sheet.rows.set_value(0, 1, .Text("a long text that needs more than one column"))
+    sheet.rows.set_value(0, 5, .Number(7.0))
+    sheet.rows.set_value(1, 0, .Text("שלום"))
+    book.sheets.push(sheet)
+    book
+}
+
+test "a sheet from right to left has its first column at the right" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = backward_book()
+        let line = sheet_model.Edge { style: .Thick, color: drawing.Color.rgb(200, 0, 0) }
+        book.styles.push(sheet_model.Style { borders: sheet_model.Borders { left: .Some(line) } })
+        book.sheets[0].rows.set_style(2, 1, 1)
+        let drawn = range_of(book, .None, "A1:F3") catch { Error { .. } => { assert false; return } }
+        let page = drawn.pages[0].page
+        let places: Vec<(str, f64)> = []
+        places_of(page.ops, drawing.Transform.identity(), mut places)
+        assert place_of(places, "A") > place_of(places, "B")
+        assert place_of(places, "B") > place_of(places, "F")
+        // The numbers of the rows are at the right of all of them.
+        assert place_of(places, "3") > place_of(places, "A")
+        assert place_of(places, "3") > page.width - 30.0
+        // Text begins where its own letters say, and runs over the cells before it, which come after it here.
+        let normal = backward_book()
+        normal.sheets[0].right_to_left = false
+        let other = range_of(normal, .None, "A1:F3") catch { Error { .. } => { assert false; return } }
+        assert other.pages[0].page.width == page.width
+        let lines: Vec<f64> = []
+        thick_lines(page.ops, drawing.Transform.identity(), mut lines)
+        // The first side of B is the one next to A.
+        assert lines.len() == 1
+        assert (lines[0] - (place_of(places, "Name") - PAD)).abs() < 2.0
+    }
+}
+
+fn thick_lines(ops: [drawing.Op], by: drawing.Transform, mut out: Vec<f64>) {
+    for op in ops {
+        match op {
+            .Path(p) => if p.stroke is .Some(stroke) { if stroke.width > 2.0 { if p.path.segments[0] is .Move(at) { out.push(by.apply(at).x) } } }
+            .Group(g) => thick_lines(g.ops, g.transform.then(by), mut out)
+            _ => {}
+        }
+    }
+}
+
+test "pieces of a sheet from right to left count from its right" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let book = backward_book()
+        let fill = drawing.Color.rgb(0, 0, 250)
+        book.styles.push(sheet_model.Style { fill: .Some(.Solid(fill)) })
+        book.sheets[0].rows.set_style(3, 1, 1)
+        let canvas = SheetCanvas.new(0)
+        let fonts = bundled()
+        let moment = sheet_formulas.Moment { now: 45_000.0 }
+        canvas.update(book, mut fonts, moment) catch { Error { .. } => { assert false; return } }
+        let (x, y) = (canvas.metrics().x(1), canvas.metrics().y(3))
+        let width = canvas.metrics().x(2) - x
+        let piece = Piece { x: 0.0, y, width: 200.0, height: 10.0 }
+        let picture = canvas.draw(book, mut fonts, NoPictures {}, moment, piece) catch { Error { .. } => { assert false; return } }
+        assert pixel_of(picture, 200.0 - x - width / 2.0, 5.0) == fill
+        assert pixel_of(picture, 200.0 - x + 3.0, 5.0) == drawing.WHITE
+        assert pixel_of(picture, 200.0 - x - width - 3.0, 5.0) == drawing.WHITE
+        // The next piece goes on where that one ended.
+        let next = canvas.draw(book, mut fonts, NoPictures {}, moment, Piece { x: x + 10.0, y, width: 200.0, height: 10.0 }) catch { Error { .. } => { assert false; return } }
+        assert pixel_of(next, 199.0, 5.0) == fill
+    }
+}
+
+test "Hebrew and Arabic text is at the right of its cell on every sheet" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for is_mirrored in [false, true] {
+            let book = backward_book()
+            book.sheets[0].right_to_left = is_mirrored
+            let looks = Looks.new()
+            let metrics = Metrics.new()
+            let fonts = bundled()
+            looks.update(book, 0, sheet_formulas.Moment { now: 45_000.0 })
+            metrics.update(book, book.sheets[0], mut fonts, mut looks.formats)
+            let html = html_table(mut looks, metrics, book, sheet_model.Area.new(0, 0, 1, 0)) ?? ""
+            assert html.contains("dir=\"rtl\"") == is_mirrored
+            assert html.contains("text-align:left;") == is_mirrored
+            assert html.contains("text-align:right;")
+            assert side_of(.Text, .General, goes_left("שלום")) == .Right
+            assert side_of(.Text, .General, goes_left("Name")) == .Left
+            assert side_of(.Number, .General, false) == .Right
+        }
+    }
+}
+
+/// The ends of the lines of a color, as `from-to at y` in whole points and from left to right.
+fn lines_across(ops: [drawing.Op], color: drawing.Color, by: drawing.Transform, mut out: Vec<(f64, f64, f64)>) {
+    for op in ops {
+        match op {
+            .Path(p) => if p.stroke is .Some(stroke) { if stroke.color == color { if p.path.segments[0] is .Move(a) { if p.path.segments[1] is .Line(b) {
+                let (from, to) = (by.apply(a), by.apply(b))
+                if (from.y - to.y).abs() < 0.01 { out.push((std.f64.min(from.x, to.x), std.f64.max(from.x, to.x), from.y)) }
+            } } } }
+            .Group(g) => lines_across(g.ops, color, g.transform.then(by), mut out)
+            _ => {}
+        }
+    }
+}
+
+test "borders along rows are all drawn, in both directions" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let red = drawing.Color.rgb(200, 0, 0)
+        let edge = sheet_model.Edge { style: .Thin, color: red }
+        let found: Vec<Vec<(f64, f64, f64)>> = []
+        let width: f64 = 0.0
+        for is_mirrored in [false, true] {
+            let book = sheet_model.Workbook.new(.Xlsx)
+            let sheet = sheet_model.Sheet.named("Data")
+            sheet.right_to_left = is_mirrored
+            book.styles.push(sheet_model.Style { borders: sheet_model.Borders { top: .Some(edge), bottom: .Some(edge) } })
+            // Three cells next to each other, a gap, and one more. In the next row a cell below the gap, and in the one after that the first.
+            for col in [0u32, 1, 2, 4] { sheet.rows.set_style(1, col, 1) }
+            sheet.rows.set_style(2, 3, 1)
+            sheet.rows.set_style(4, 5, 1)
+            sheet.rows.set_style(5, 0, 1)
+            book.sheets.push(sheet)
+            let drawn = range_of(book, .None, "A1:F7") catch { Error { .. } => { assert false; return } }
+            let lines: Vec<(f64, f64, f64)> = []
+            lines_across(drawn.pages[0].page.ops, red, drawing.Transform.identity(), mut lines)
+            // The page ends two points after the last column.
+            width = drawn.pages[0].page.width - 2.0
+            found.push(lines)
+        }
+        let (normal, mirrored_lines) = (found[0].clone(), found[1].clone())
+        // Two above and two below row 2, where that of E2 goes on above D3. One below D3, and two each for F5 and A6.
+        let told: Vec<str> = ["${std.f64.round(a.1 - a.0).to_u64()}" for a in normal]
+        assert std.text.join(told, " ") == "145 145 49 97 49 49 49 49 49"
+        assert mirrored_lines.len() == normal.len()
+        for a in normal {
+            assert mirrored_lines.any { b => (a.0 - (width - b.1)).abs() < 0.1 && (a.1 - (width - b.0)).abs() < 0.1 && (a.2 - b.2).abs() < 0.1 }
+        }
+    }
+}

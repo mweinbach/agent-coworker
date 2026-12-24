@@ -1,0 +1,33 @@
+namespace drawing_charts
+
+fn long_pie(count: u64) -> str {
+    let (names, values): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..count {
+        names.push("Department of long names number ${i + 1}")
+        values.push("${10 + i % 7}")
+    }
+    let labels = "<c:dLbls><c:dLblPos val=\"outEnd\"/><c:showCatName val=\"1\"/><c:showPercent val=\"1\"/></c:dLbls>"
+    chart_xml("<c:pieChart><c:varyColors val=\"1\"/>${series_xml(0, labels, named(std.text.join(names, "|"), std.text.join(values, "|")))}</c:pieChart>", "")
+}
+
+test "thirty long names around a pie don't lie on each other" {
+    for count in [12u64, 30, 45] {
+        let seen = see_xml(long_pie(count))?
+        let boxes: Vec<drawing.Rect> = []
+        for t in seen.all { if t.text != "" { boxes.push(drawing.Rect.new(t.box.x + 0.5, t.box.y + t.box.h * 0.2, t.box.w - 1.0, t.box.h * 0.6)) } }
+        assert boxes.len() >= count
+        let pairs: u64 = 0
+        for i in 0..boxes.len() { for j in i + 1..boxes.len() { if touches(boxes[i], boxes[j]) { pairs += 1 } } }
+        assert pairs == 0
+    }
+}
+
+test "bubbles below zero have the color that the file says" {
+    let shown = "<c:showNegBubbles val=\"1\"/>"
+    // Without a word about it they look like the others.
+    assert see_xml(bubbles(shown))?.shapes(0).len() == 3
+    let inverted = "<c:invertIfNegative val=\"1\"/>"
+    let source = bubbles(shown).replace("<c:bubbleSize>", "$inverted<c:bubbleSize>")
+    let seen = see_xml(source)?
+    assert seen.shapes(0).len() == 2
+}

@@ -3,9 +3,13 @@
 /// When a page has tags (see `drawing.Tag`), the PDF has a structure: what is a heading, a list, a table, a picture with its
 /// description or a link, and in which order all of it is read. What has no tag then is a paragraph if it's text, a picture
 /// without a description if it's a picture, and decoration if it's a line or a fill. A group that shines through is one
-/// stretch as a whole, so tags in it count for nothing. The file says that it's for everybody (PDF/UA) if it has a title and a
-/// language, every picture has a description, and no level of the headings is missing. Nobody checks whether tables have
-/// header cells, or whether the descriptions are good.
+/// stretch as a whole, so tags in it count for nothing.
+///
+/// The file says that it's for everybody (PDF/UA-1) only when it passes the rules that a program can check: it has a title and
+/// a language, all text has a tag and letters that its glyphs stand for, every picture and formula has a description, headings
+/// begin with the first level and leave out none, lists and tables have the parts that belong there, and the cells of a table
+/// have headers and fill all of its rows and columns. [[drawing.Tag.unsure]] takes the claim away, too. Whether the
+/// descriptions are good, only people can say.
 ///
 /// Different from Rust on purpose:
 /// - The structure, the outline from `drawing.Page.bookmarks`, links to a `drawing.Place`, and the language. Rust has only
@@ -25,6 +29,7 @@
 /// - The size of a picture on the page is also right in groups that are turned and stretched.
 /// - Letters outside of ASCII in an address are written with `%`, as PDF demands.
 /// - A glyph number that no font can have is left out. Rust panics.
+/// - A JPEG with a color profile has it in the PDF, so that its colors are right. Rust leaves the profile out.
 namespace drawing_pdf
 
 pub struct Info {

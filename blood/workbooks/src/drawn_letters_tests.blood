@@ -1,0 +1,40 @@
+/// Letters that are drawings with several colors.
+namespace workbooks
+
+/// The font "Drawn", whose letters are red squares with a blue circle, as SVG.
+fn drawn_letters() -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("drawn.ttf", office_fixtures.bytes("interop/drawing_text/drawn.ttf")?)
+    files
+}
+
+fn drawn_fonts() -> drawing_text.TextFonts needs { drawing_fonts.FontFiles } { drawing_text.TextFonts.new(drawing_fonts.FontBook.new(drawing_fonts.list_fonts("drawn.ttf"))) }
+
+/// Whether a PDF has a font whose letters are drawn, which its packed objects say.
+fn has_drawn_font(pdf: [u8]) -> bool {
+    let (start, word) = (b"stream\n", b"/Type3")
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(pdf, from, pdf.len, start) + start.len
+        if at + 2 >= pdf.len { return false }
+        from = at
+        // A stream of zlib starts with two bytes of its own.
+        if pdf[at] != 0x78 { continue }
+        let found = try std.compress.deflate.inflate_consumed(pdf[at + 2..pdf.len], std.compress.deflate.Options {}, std.compress.deflate.WINDOW)
+        if found is .Ok(one) { if std.bytes.find(one.bytes, 0, one.bytes.len(), word) < one.bytes.len() { return true } }
+    }
+}
+
+test "letters that are SVG have their colors in a PDF" {
+    let files = provide { std.sys.SystemFs } { drawn_letters()? }
+    provide { std.tasks.PoolTasks, drawing_fonts.FontFiles.Memory(files) } {
+        let fonts = drawn_fonts()
+        let own = open_with_fonts(long_text(200), "a.csv", NOON, going(), mut fonts)?
+        own.book.styles[0].font.name = "Drawn"
+        // In the order of the sheet, and in another one.
+        for pages in [[0u64, 1], [1, 0]] {
+            let pdf = own.to_pdf(mut fonts, NOON, going()) { _ => .Ok(pages.to_vec()) }?
+            assert has_drawn_font(pdf.bytes)
+        }
+    }
+}

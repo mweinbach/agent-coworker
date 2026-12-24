@@ -297,6 +297,20 @@ fn pages_difference(made: drawing.LaidOut, wanted: std.json.Value, has_sideways:
     out
 }
 
+/// Whether sheets from right to left have as much on their pages as the same ones from left to right. Text at the end of a
+/// row runs to the other side there, so the last column of a page may be another.
+fn direction_difference(name: str, made: drawing.LaidOut, straight: drawing.LaidOut) -> str {
+    let out = ""
+    if made.total != straight.total || made.pages.len() != straight.pages.len() { return "$name has ${made.total} pages from right to left, not ${straight.total}\n" }
+    for i in 0..made.pages.len() {
+        let (one, other) = (Summary {}, Summary {})
+        one.add(made.pages[i].page.ops, drawing.Transform.identity())
+        other.add(straight.pages[i].page.ops, drawing.Transform.identity())
+        if made.pages[i].label.split(":")[0] != straight.pages[i].label.split(":")[0] || one.steps != other.steps { out.push("$name: ${made.pages[i].label} with ${one.steps} steps from right to left, not ${straight.pages[i].label} with ${other.steps}\n") }
+    }
+    out
+}
+
 /// Gives sheets without a print area the one that Rust printed. Here a long text at the end of a row is printed whole, and in
 /// Rust it ends with the last filled column.
 fn print_as_rust(mut book: sheet_model.Workbook, wanted: std.json.Value) fails { std.NotFound } {
@@ -344,7 +358,12 @@ test "pages of older files are drawn as in Rust" {
                     continue
                 }
             }
+            // Rust draws every sheet from left to right.
+            let turned: Vec<u64> = [k for k in 0..own.book.sheets.len() if own.book.sheets[k].right_to_left]
+            let as_told: Option<drawing.LaidOut> = if turned.is_empty() { .None } else { .Some(own.pages(mut fonts, drawing.PageSelection { first: 0, count: 3 }, NOON)) }
+            for k in turned { own.book.sheets[k].right_to_left = false }
             let drawn = own.pages(mut fonts, drawing.PageSelection { first: 0, count: 3 }, NOON)
+            if as_told is .Some(other) { report.push(direction_difference(files[i].name, other, drawn)) }
             // Rust stops at some charts. It draws the lines of rows that are nearly closed, and text of these that nobody sees.
             // One file has the colors of Excel 5, for which Rust takes those of Excel 97.
             if all.at(i)?.at(1)?.len() == 0 || files[i].name == "8.xls" || files[i].name == "31.xls" || files[i].name == "21.xls" { continue }

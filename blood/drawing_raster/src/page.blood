@@ -181,10 +181,10 @@ fn Raster.ops<F: GlyphSource>(
                 let inner = clip
                 if g.clip is .Some(path) { inner = r.and(clip, path, own) }
                 if !inner.area.is_empty() {
-                    if g.opacity >= 0.999 || r.layers >= MAX_LAYERS {
+                    if (g.opacity >= 0.999 && g.blend == .Normal && !g.isolated) || r.layers >= MAX_LAYERS {
                         r.ops(mut target, g.ops, pictures, fonts, own, inner, depth + 1)
                     } else if part_of_255(g.opacity) > 0 {
-                        r.see_through(mut target, g.ops, pictures, fonts, own, inner, part_of_255(g.opacity), depth)
+                        r.see_through(mut target, g.ops, pictures, fonts, own, inner, Look { opacity: part_of_255(g.opacity), blend: g.blend }, depth)
                     }
                 }
                 r.masks.truncate(masks)
@@ -440,14 +440,46 @@ fn draw_picture(
 }
 
 /// Draws `ops` apart from the page, and then puts them there with one opacity.
+/// How a finished layer goes over the pixels under it.
+@derive(Copy)
+struct Look { opacity: u32, blend: drawing.Blend = .Normal }
+
+/// Puts a layer whose colors mix with those under it.
+fn Raster.mix_layer(mut r: Raster, mut target: Target, layer: Target, look: Look, area: Area, clip: Clip) {
+    let a = area.intersect(clip.area.outward())
+    if a.is_empty() { return }
+    let (left, top, first) = (a.left.to_u64(), a.top.to_u64(), (a.left - area.left).to_u64())
+    let w = std.num.min(std.num.min(a.right.to_u64(), target.w) - std.num.min(left, target.w), layer.w - std.num.min(first, layer.w))
+    let h = std.num.min(a.bottom.to_u64(), target.h) - std.num.min(top, target.h)
+    let cover = Vec.zeroed_u8(w)
+    for y in 0..h {
+        for c in mut cover { c = 255 }
+        r.masks[clip.mask].apply(left, top + y, 0, mut cover)
+        let from = ((top + y - area.top.to_u64()) * layer.w + first) * 4
+        let to = ((top + y) * target.w + left) * 4
+        if from + w * 4 > layer.pixels.len() || to + w * 4 > target.pixels.len() { return }
+        for x in 0..w {
+            let pixel = scaled(std.bytes.load_u32_le(layer.pixels, from + x * 4), part(look.opacity, cover[x].to_u32()))
+            if pixel == 0 { continue }
+            let at = to + x * 4
+            let mixed = mixed_over(std.bytes.load_u32_le(target.pixels, at), pixel, look.blend)
+            std.bytes.store_u32_le_slice(mut target.pixels, at, mixed)
+        }
+    }
+}
+
 fn Raster.see_through<F: GlyphSource>(
-    mut r: Raster, mut target: Target, ops: [drawing.Op], pictures: drawing.Pictures, fonts: F, t: drawing.Transform, clip: Clip, opacity: u32, depth: u64,
+    mut r: Raster, mut target: Target, ops: [drawing.Op], pictures: drawing.Pictures, fonts: F, t: drawing.Transform, clip: Clip, look: Look, depth: u64,
 ) {
     let area = ops_area(ops, t, depth).intersect(clip.area)
     if area.is_empty() { return }
     let area = area.outward()
     let layer = r.layer(ops, pictures, fonts, t, area, 1.0, depth)
-    let shade = Shade { kind: .Picture, opacity, w: layer.w, h: layer.h, ux: 1.0, u0: 0.0 - area.left, vy: 1.0, v0: 0.0 - area.top }
+    if look.blend != .Normal {
+        r.mix_layer(mut target, layer, look, area, clip)
+        return
+    }
+    let shade = Shade { kind: .Picture, opacity: look.opacity, w: layer.w, h: layer.h, ux: 1.0, u0: 0.0 - area.left, vy: 1.0, v0: 0.0 - area.top }
     r.put_layer(mut target, layer, shade, area, clip)
 }
 
@@ -512,7 +544,7 @@ fn Raster.run<F: GlyphSource>(mut r: Raster, mut target: Target, run: drawing.Gl
     if style.fake_bold && run.color.a != 255 && r.layers < MAX_LAYERS {
         // The letters and the lines around them overlap, which would show.
         let opaque: Vec<drawing.Op> = [.Glyphs(drawing.GlyphRun { color: drawing.Color { a: 255, ..run.color }, ..run.clone() })]
-        if run.color.a != 0 { r.see_through(mut target, opaque, drawing.Pictures.new(), fonts, t, clip, run.color.a.to_u32(), depth) }
+        if run.color.a != 0 { r.see_through(mut target, opaque, drawing.Pictures.new(), fonts, t, clip, Look { opacity: run.color.a.to_u32() }, depth) }
         return
     }
     let skew = if style.fake_italic { FAKE_ITALIC_SKEW } else { 0.0 }

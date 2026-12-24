@@ -48,6 +48,72 @@ fn draw_shapes(shapes: str) -> DrawnSlide fails { office_files.Error } {
     draw_one(mut deck, 1)?
 }
 
+/// A deck with one chart on its slide, and the shapes that lie on that. `entries` are their anchors.
+fn deck_with_marked_chart(entries: str) -> slide_files.Deck fails { office_files.Error } {
+    let deck = deck_with([frame_of("chart", "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId2\"/>")])?
+    let chart = hostile_chart("barChart", "<c:numLit><c:pt idx=\"0\"><c:v>3</c:v></c:pt></c:numLit>", "", "").replace("</c:chartSpace>", "<c:userShapes r:id=\"rId1\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"/></c:chartSpace>")
+    slide_files.part_with(mut deck.package, "ppt/charts/c.xml", CHART_TYPE, chart)?
+    slide_files.part_with(mut deck.package, "ppt/drawings/drawing1.xml", "application/vnd.openxmlformats-officedocument.drawingml.chartshapes+xml", "<c:userShapes xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:cdr=\"http://schemas.openxmlformats.org/drawingml/2006/chartDrawing\" ${slide_files.XMLNS}>$entries</c:userShapes>")?
+    let _ = deck.package.relate(slide_part(1), "chart", .Part("ppt/charts/c.xml"))?
+    let _ = deck.package.relate("ppt/charts/c.xml", "chartUserShapes", .Part("ppt/drawings/drawing1.xml"))?
+    deck
+}
+
+fn on_chart(kind: str, rest: str, shape: str) -> str { "<cdr:$kind><cdr:from><cdr:x>0.25</cdr:x><cdr:y>0.5</cdr:y></cdr:from>$rest${shape.replace("p:", "cdr:")}</cdr:$kind>" }
+
+test "shapes that lie on a chart are drawn at their place" {
+    let fill = "<a:solidFill><a:srgbClr val=\"AA0000\"/></a:solidFill>"
+    let to = "<cdr:to><cdr:x>0.75</cdr:x><cdr:y>0.6</cdr:y></cdr:to>"
+    let cases: Vec<(str, f64, f64)> = [
+        (on_chart("relSizeAnchor", to, shape_at("5", place_of(900.0, 5.0, 30.0, 40.0), fill, "")), 0.5, 0.1),
+        // One on its side has the room that it takes then.
+        (on_chart("relSizeAnchor", to, shape_at("5", place_of(900.0, 5.0, 30.0, 40.0).replace("<a:xfrm>", "<a:xfrm rot=\"5400000\">"), fill, "")), 0.5, 0.1),
+        (on_chart("absSizeAnchor", "<cdr:ext cx=\"${emu(20.0)}\" cy=\"${emu(10.0)}\"/>", shape_at("5", place_of(0.0, 0.0, 30.0, 40.0), fill, "")), 0.0, 0.0),
+    ]
+    for (entry, w, h) in cases {
+        let deck = deck_with_marked_chart(entry)?
+        let slide = draw_one(mut deck, 1)?
+        assert slide.notes.is_empty() && slide.shapes.len() == 1
+        let chart = slide.shapes[0].placed.rect
+        let found: Option<drawing.Rect> = .None
+        find_filled(slide.page.ops, drawing.Transform.identity(), drawing.Color.rgb(0xaa, 0, 0), mut found)
+        let .Some(r) = found else { assert false; return }
+        assert (r.x - chart.x - chart.w * 0.25).abs() < 0.1 && (r.y - chart.y - chart.h * 0.5).abs() < 0.1
+        let (wide, high): (f64, f64) = if w > 0.0 { (chart.w * w, chart.h * h) } else { (20.0, 10.0) }
+        assert (r.w - wide).abs() < 0.1 && (r.h - high).abs() < 0.1
+    }
+}
+
+test "a chart that lies on itself comes to an end" {
+    let to = "<cdr:to><cdr:x>1</cdr:x><cdr:y>1</cdr:y></cdr:to>"
+    let frame = frame_of("chart", "<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" r:id=\"rId1\"/>")
+    let deck = deck_with_marked_chart("${on_chart("relSizeAnchor", to, frame)}${on_chart("relSizeAnchor", to, frame)}")?
+    let _ = deck.package.relate("ppt/drawings/drawing1.xml", "chart", .Part("ppt/charts/c.xml"))?
+    let slide = draw_one(mut deck, 1)?
+    assert slide.shapes.len() == 1 && count_of(slide.page.ops) < 400_000
+}
+
+/// The box of the first path in a color, as it lies on the page.
+fn find_filled(ops: [drawing.Op], by: drawing.Transform, color: drawing.Color, mut out: Option<drawing.Rect>) {
+    for op in ops {
+        match op {
+            .Path(p) => if p.fill == .Some(drawing.Fill.Solid(color)) && out.is_none() {
+                let (left, top, right, bottom): (f64, f64, f64, f64) = (1e9, 1e9, -1e9, -1e9)
+                for s in p.path.segments {
+                    let at = match s { .Move(a) => by.apply(a), .Line(a) => by.apply(a), _ => continue }
+                    left = std.f64.min(left, at.x)
+                    right = std.f64.max(right, at.x)
+                    top = std.f64.min(top, at.y)
+                    bottom = std.f64.max(bottom, at.y)
+                }
+                out = .Some(drawing.Rect.new(left, top, right - left, bottom - top))
+            }
+            .Group(g) => find_filled(g.ops, g.transform.then(by), color, mut out)
+            _ => {}
+        }
+    }
+}
+
 /// All that is written on a slide, in the order of drawing.
 fn words_in(ops: [drawing.Op]) -> str {
     let out = ""

@@ -17,6 +17,7 @@ pub const MAX_DRAWN_SLIDES: u64 = 8
 const OLD_FORMAT: str = "This file has the old PowerPoint 97-2003 format. slides_edit writes the result as a new .pptx file, so pass 'output', and the old file stays as it is."
 const OLD_MACROS: str = "This file has macros. A new file that ends in .pptm, .ppsm, or .potm keeps them, and one that ends in .pptx, .ppsx, or .potx leaves them out."
 const TOO_LARGE: str = "The deck would be larger than 100 MiB, and could not be opened again here. Link to large videos with 'link' in place of 'path'."
+const ASK_FIRST: str = "slides_edit saves changes only under a new name then. The password can be overridden, but only when the user says so: ask them first."
 const NO_SLIDES: str = "The presentation does not contain any slides."
 
 /// What comes after the last point of a name, as it is written.
@@ -40,6 +41,8 @@ fn take_drawer(mut fonts: drawing_text.TextFonts) -> slide_layout.Drawer {
 
 fn give_back(move drawer: slide_layout.Drawer, mut fonts: drawing_text.TextFonts) {
     let own: slide_layout.Drawer = move drawer
+    // Another file may have others with the same names.
+    own.forget_deck_fonts()
     fonts = move own.fonts
 }
 
@@ -91,6 +94,12 @@ fn Slides.answer(mut s: Slides, request: ReadRequest, progress: office_files.Pro
             let end = from + MAX_OUTLINE_SLIDES
             out.text("note", "Slides ${from + 1} to $end of ${s.len()} are listed. Pass from: ${end + 1} for the next ones.")
         }
+    }
+    let guard = s.deck.guard()
+    let wishes = guard.describe()
+    if !wishes.is_empty() {
+        if guard.password.is_some() { wishes.push(ASK_FIRST.clone()) }
+        out.put("restrictions", texts_value(wishes))
     }
     if s.is_old {
         out.text("old_format", OLD_FORMAT)
@@ -198,15 +207,44 @@ pub struct SavedFile {
     pub answer: std.json.Value
 }
 
+/// How the wishes of the author count when a file is changed.
+pub struct EditOptions {
+    pub restrictions: Restraint = .Respect
+    /// The password for changing the file, for which the author allows that.
+    pub password: Option<str> = .None
+}
+
+/// Whether two names are the same file, also where big and small letters don't matter.
+fn is_same_name(a: str, b: str) -> bool { std.text.lower(std.path.normalize(a)) == std.text.lower(std.path.normalize(b)) }
+
+/// Fails when a change to the file itself needs a password that nobody gave. A copy is fine without it, as in PowerPoint.
+fn check_same_file(guard: slide_files.Guard, options: EditOptions) fails { Error } {
+    let .Some(own) = guard.password else { return }
+    if options.restrictions == .Override { return }
+    let .Some(password) = options.password else {
+        fail Error {
+            message: "The author set a password for changing this file. Pass 'output' with a new name to save the changes as a copy. Changing the file itself overrides what the author wants, which only the user can decide: ask them first. Nothing was changed.",
+            kind: .Restricted,
+        }
+    }
+    let fits = own.fits(password) catch { office_files.Error { message } => fail Error { message, kind: .Restricted } }
+    if !fits { fail Error { message: "The password for changing this file is wrong. Nothing was changed.", kind: .WrongPassword } }
+}
+
 /// Changes a file: `operations` is a list of JSON objects, see [[slide_edit.OPERATIONS]]. All of them are done, or none. An older
 /// file becomes a new one whose kind fits `new_name`. `files` has what the operations name, and the date as in [[open]]. For
 /// comments it also needs the time in `now`, such as `2026-01-31T12:00:00Z`, and who writes them in `author`.
+///
+/// A file with a password for changing it is changed only under a new name, unless `options` have the password or override it. So
+/// `name` and `new_name` should both have their folder, or none.
 pub fn edit_file(
-    mut fonts: drawing_text.TextFonts, bytes: [u8], new_name: str, operations: std.json.Value, files: slide_edit.Files, progress: office_files.Progress,
+    mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, new_name: str, operations: std.json.Value, files: slide_edit.Files, options: EditOptions,
+    progress: office_files.Progress,
 ) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
     look(progress)?
     if !operations.is_array() || operations.len() == 0 { fail error("'operations' must list at least one operation.") }
     let Opened { deck, notes, is_old: is_from_old, .. } = open_with_fonts(mut fonts, bytes, files.today)?
+    if !is_from_old && is_same_name(name, new_name) { check_same_file(deck.guard(), options)? }
     look(progress)?
     let ed = slide_edit.Editor.new(deck, take_drawer(mut fonts))
     let edited = try ed.edit(operations, files)
@@ -234,6 +272,8 @@ fn Slides.finish(mut s: Slides, changes: Vec<std.json.Value>, name: str, progres
     out.count("slide_count", s.len())
     let checked = touched(changes, s.all)
     out.put("changes", list_value(changes.clone()))
+    let wishes = s.deck.guard().describe()
+    if !wishes.is_empty() { out.put("restrictions", texts_value(wishes)) }
     if !s.notes.is_empty() { out.put("left_out", texts_value(s.notes)) }
     put_issues(s.issues(checked, progress)?, mut out)
     look(progress)?
@@ -312,7 +352,7 @@ fn Slides.finish_new(mut s: Slides, made: Vec<std.json.Value>, name: str, progre
 
 /// Which slides to draw, and how.
 pub struct DrawRequest {
-    /// See [[choose]]. The first 8 when left out.
+    /// See [[choose]]. The first 8 when left out. Layouts and masters can be among them, such as `layout:Title Only,master`.
     pub slides: Option<str> = .None
     /// From 36 to 200.
     pub dpi: f64 = 96.0
@@ -342,10 +382,10 @@ pub fn draw_slides(
 
 fn Slides.draw_some(mut s: Slides, request: DrawRequest, progress: office_files.Progress) -> DrawnSlides needs { drawing_fonts.FontFiles } fails { Error } {
     let total = s.len()
-    if total == 0 { return DrawnSlides { slides: [], total, notes: [] } }
-    let chosen = choose(s.all, given(request.slides) ?? "all")?
+    let wanted = s.wanted(given(request.slides) ?? "all")?
+    if wanted.is_empty() { return DrawnSlides { slides: [], total, notes: [] } }
     let dpi = if request.dpi >= 36.0 { std.f64.min(request.dpi, 200.0) } else { 36.0 }
-    let count = std.num.min(chosen.len(), MAX_DRAWN_SLIDES)
+    let count = std.num.min(wanted.len(), MAX_DRAWN_SLIDES)
     let slides: Vec<DrawnPage> = []
     let notes = slide_files.Remarks.new()
     for note in s.notes { notes.add(note) }
@@ -353,7 +393,13 @@ fn Slides.draw_some(mut s: Slides, request: DrawRequest, progress: office_files.
     let checks: Vec<(u64, str)> = []
     for i in 0..count {
         look(progress)?
-        let index = chosen[i]
+        if wanted[i].design != "" {
+            let drawn = s.drawer.draw(mut s.deck, wanted[i].design, 1, slide_layout.DrawOptions {}) catch { office_files.Error { message } => fail plain(message) }
+            for note in drawn.notes { notes.add(note) }
+            slides.push(s.picture_of_design(drawn, wanted[i].design, dpi / 72.0)?)
+            continue
+        }
+        let index = wanted[i].index
         let drawn = s.drawn(index)?
         for note in drawn.notes { notes.add(note) }
         for issue in drawn.check() { checks.push((index, issue.message.clone())) }
@@ -362,8 +408,63 @@ fn Slides.draw_some(mut s: Slides, request: DrawRequest, progress: office_files.
     checks.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
     let out = notes.all
     for i in 0..std.num.min(checks.len(), MAX_ISSUES) { out.push("Check slide ${checks[i].0 + 1}: ${checks[i].1}") }
-    if count < chosen.len() { out.push("Slides ${ranges(chosen[count..])} are not shown. Ask for them in another call.") }
+    if count < wanted.len() {
+        let rest: Vec<u64> = []
+        let designs: u64 = 0
+        for i in count..wanted.len() { if wanted[i].design == "" { rest.push(wanted[i].index) } else { designs += 1 } }
+        if !rest.is_empty() { out.push("Slides ${ranges(rest)} are not shown. Ask for them in another call.") }
+        if designs > 0 { out.push("$designs of the layouts and masters are not shown. Ask for them in another call.") }
+    }
     DrawnSlides { slides, total, notes: out }
+}
+
+/// Something to draw: the part of a layout or master, or a slide.
+struct Wanted { index: u64, design: str = "" }
+
+/// What a choice such as `1-3,layout:Title Only,master` means, without repeats.
+fn Slides.wanted(mut s: Slides, choice: str) -> Vec<Wanted> fails { Error } {
+    let out: Vec<Wanted> = []
+    let pieces = choice.split(",")
+    let has_design = false
+    for piece in pieces { if is_design_word(piece) { has_design = true } }
+    if !has_design {
+        if s.all.is_empty() { return [] }
+        for index in choose(s.all, choice)? { out.push(Wanted { index }) }
+        return out
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let i: u64 = 0
+    while i < pieces.len() {
+        let piece = pieces[i].trim()
+        i += 1
+        if piece == "" { continue }
+        if !is_design_word(piece) {
+            for index in choose(s.all, piece)? { if seen.insert("$index") { out.push(Wanted { index }) } }
+            continue
+        }
+        // The name of a layout can have commas in it.
+        let whole = piece.clone()
+        if piece.contains(":") {
+            for own in s.deck.layouts() {
+                let count = own.name.split(",").len()
+                if i - 1 + count > pieces.len() { continue }
+                let name = std.text.join(pieces[i - 1..i - 1 + count].to_vec(), ",").trim()
+                if std.text.lower(name) == std.text.lower("layout:${own.name.trim()}") {
+                    whole = name
+                    i += count - 1
+                    break
+                }
+            }
+        }
+        let part = slide_edit.design_part(mut s.deck, whole) catch { office_files.Error { message } => fail plain(message) }
+        if part is .Some(own) { if seen.insert(own.clone()) { out.push(Wanted { index: 0, design: own }) } }
+    }
+    out
+}
+
+fn is_design_word(piece: str) -> bool {
+    let word = std.text.ascii_lower_str(piece).trim()
+    word.starts_with("layout:") || word == "master" || word.starts_with("master:")
 }
 
 pub struct PdfFile {
@@ -382,9 +483,36 @@ pub fn to_pdf(
     look(progress)?
     let opened = open_with_fonts(mut fonts, bytes, today)?
     let s = Slides.new(opened, take_drawer(mut fonts))
-    let written = try s.to_pdf(pages, drawing_pdf.Info { title: .Some(stem_of(name)) }, progress)
+    let info = drawing_pdf.Info { title: .Some(title_for_pdf(s.deck, name)) }
+    let written = try s.to_pdf(pages, info, progress)
     give_back(s.drawer, mut fonts)
     written?
+}
+
+/// The title that the author gave, or else the name of the file. What PowerPoint writes by itself says nothing.
+fn title_for_pdf(deck: slide_files.Deck, name: str) -> str {
+    let own = deck.package.core_property("title")
+    if own.is_empty() || own == "PowerPoint Presentation" { stem_of(name) } else { own }
+}
+
+/// Puts the lines of slides in the outline below those of their sections.
+fn outline_sections(deck: slide_files.Deck, slides: Vec<slide_files.SlideRef>, mut pages: Vec<drawing.LaidOutPage>) {
+    let sections = slide_edit.sections(deck)
+    let places = std.BTreeMap.new<str, u64>()
+    for i in 0..sections.len() { for id in sections[i].slides { places.insert(id.clone(), i) } }
+    if places.is_empty() { return }
+    let last: Option<u64> = .None
+    for one in mut pages {
+        let own: Option<u64> = if slides.get_view(one.index) is .Some(slide) { places.get_cloned(slide.id) } else { .None }
+        let lines: Vec<drawing.Bookmark> = []
+        if own is .Some(at) { if own != last { lines.push(drawing.Bookmark { title: if sections[at].name.trim().is_empty() { "Section ${at + 1}" } else { sections[at].name.trim() } }) } }
+        last = own
+        for line in move std.mem.take(mut one.page.bookmarks) {
+            if own.is_some() { line.level += 1 }
+            lines.push(line)
+        }
+        one.page.bookmarks = lines
+    }
 }
 
 /// Writes some slides as a PDF, and compresses it on several threads. For `pages` see [[to_pdf]].
@@ -395,16 +523,20 @@ pub fn Slides.to_pdf(mut s: Slides, pages: str, info: drawing_pdf.Info, progress
     } }
     if chosen.is_empty() { fail error(NO_SLIDES) }
     let drawn = s.lay_out(chosen, progress)?
+    outline_sections(s.deck, s.all, mut drawn.pages)
+    let about = info.clone()
+    if about.language.is_empty() { about.language = drawn.language.clone() }
     let pdf = drawing_text.PdfPages.new(drawn.pages.len())
     pdf.name_pages(drawn.pages)
     for i in 0..drawn.pages.len() {
+        drawing_pictures.read_svg_glyphs(mut s.drawer.fonts, drawn.pages[i].page.ops)
         pdf.add(mut s.drawer.fonts, drawn.pages[i].page, drawn.pictures)
         if i % PAGES_TOGETHER == PAGES_TOGETHER - 1 { pdf.compress() }
         look(progress)?
     }
     pdf.compress()
     while pdf.write_rest(s.drawer.fonts, drawn.pictures) { look(progress)? }
-    let out = drawing_text.PdfPages.finish(move pdf, s.drawer.fonts, drawn.pictures, info) catch { drawing_pdf.Error { message } => fail error(message) }
+    let out = drawing_text.PdfPages.finish(move pdf, s.drawer.fonts, drawn.pictures, about) catch { drawing_pdf.Error { message } => fail error(message) }
     let report = "${chosen.len()} page(s), ${(out.len() + 1023) / 1024} KB."
     for note in drawn.notes { report.push("\nNote: $note") }
     PdfFile { bytes: out, page_count: chosen.len(), report }

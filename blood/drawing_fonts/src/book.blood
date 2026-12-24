@@ -56,7 +56,28 @@ pub struct FontBook {
     priv by_name: std.BTreeMap<str, drawing.FaceId>
     priv by_character: std.BTreeMap<u64, Option<drawing.FaceId>>
     priv places: std.BTreeMap<u64, Option<drawing.Rect>>
+    priv own: OwnFonts
 }
+
+/// What there is only for the fonts of one document, so that all of it can go at once. Their numbers start at [[OWN]].
+struct OwnFonts {
+    /// Counts the documents, so that a face of an earlier one isn't taken for one of this.
+    round: u64 = 0
+    fonts: Vec<Font> = []
+    faces: Vec<Face> = []
+    made: std.BTreeMap<u64, drawing.FaceId>
+    places: std.BTreeMap<u64, Option<drawing.Rect>>
+}
+
+fn OwnFonts.of(round: u64) -> OwnFonts {
+    OwnFonts { round, made: std.BTreeMap.new<u64, drawing.FaceId>(), places: std.BTreeMap.new<u64, Option<drawing.Rect>>() }
+}
+
+/// The first number of a font of a document, and of a face of one. A face has the number of its document and its own one
+/// after that, which together stay below 32 bits.
+const OWN: u64 = 0x8000_0000
+const OWN_FACES: u64 = 4096
+const OWN_ROUNDS: u64 = OWN / OWN_FACES
 
 const BUNDLED_FAMILY: str = "Noto Sans"
 const BUNDLED: u64 = 4
@@ -79,7 +100,7 @@ pub fn FontBook.new(move installed: Vec<Installed>) -> FontBook {
     let book = FontBook {
         installed, bundled: count - BUNDLED, embedded: [], by_family, by_other_name, loaded: Vec.filled<Loaded>(count, .NotYet), fonts: [], characters: std.BTreeMap.new<u64, Characters>()
         faces: [], made: std.BTreeMap.new<u64, drawing.FaceId>(), by_name: std.BTreeMap.new<str, drawing.FaceId>()
-        by_character: std.BTreeMap.new<u64, Option<drawing.FaceId>>(), places: std.BTreeMap.new<u64, Option<drawing.Rect>>()
+        by_character: std.BTreeMap.new<u64, Option<drawing.FaceId>>(), places: std.BTreeMap.new<u64, Option<drawing.Rect>>(), own: OwnFonts.of(0)
     }
     // The last resort is always there as the first face.
     provide { FontFiles.Nothing } { book.use_font(count - BUNDLED, PLAIN, 1.0) }
@@ -156,7 +177,7 @@ fn weight_rank(weight: u64, want: u64) -> u64 {
 
 /// The face for a family. There always is one, as the fonts of the program are the last resort.
 pub fn FontBook.face(mut b: FontBook, family: str, emphasis: Emphasis) -> drawing.FaceId needs { FontFiles } {
-    let name = std.text.lower(family.trim())
+    let name = name_of(family)
     let key = "${emphasis.nth()}$name"
     if b.by_name.get_cloned(key) is .Some(id) { return id }
     let id = b.find_face(name, emphasis)
@@ -166,8 +187,14 @@ pub fn FontBook.face(mut b: FontBook, family: str, emphasis: Emphasis) -> drawin
 
 /// What [[FontBook.face]] gives, if it was asked for this family before. This changes nothing, so several threads can ask.
 pub fn FontBook.known_face(b: FontBook, family: str, emphasis: Emphasis) -> Option<drawing.FaceId> {
-    let name = std.text.lower(family.trim())
+    let name = name_of(family)
     b.by_name.get_cloned("${emphasis.nth()}$name")
+}
+
+/// The name to look for. With `@` before it, a font of Windows has its characters turned for columns, which isn't about its glyphs.
+fn name_of(family: str) -> str {
+    let name = family.trim()
+    std.text.lower(if name.starts_with("@") { name[1..].trim() } else { name })
 }
 
 fn FontBook.find_face(mut b: FontBook, name: str, emphasis: Emphasis) -> drawing.FaceId needs { FontFiles } {
@@ -226,21 +253,30 @@ fn FontBook.load(mut b: FontBook, nth: u64) -> Option<u64> needs { FontFiles } {
 
 fn FontBook.use_font(mut b: FontBook, nth: u64, emphasis: Emphasis, x_scale: f64) -> Option<drawing.FaceId> needs { FontFiles } {
     let key = ((nth * 4096 + (x_scale * 100.0).round().to_u64()) << 2) | emphasis.nth()
-    if b.made.get_cloned(key) is .Some(id) { return .Some(id) }
+    // Those of a document come after those of the program.
+    let is_own = nth >= b.bundled + BUNDLED
+    if (if is_own { b.own.made.get_cloned(key) } else { b.made.get_cloned(key) }) is .Some(id) { return .Some(id) }
+    if is_own && b.own.faces.len() >= OWN_FACES { return .None }
     let font = b.load(nth)?
     let info = b.installed[nth]
     let near = info.weight_near(if emphasis.bold { 700 } else { 400 })
     // A variable font can be as bold as we want, which looks better than thicker strokes.
     let axis_values: Vec<(u64, f64)> = []
     if emphasis.bold && near != info.weight { axis_values.push((WGHT, near.to_f64())) }
-    let f = b.fonts[font]
-    let look = f.look(axis_values)
-    let lines = f.line_metrics(look)
-    let id = drawing.FaceId { at: b.faces.len() }
-    b.faces.push(Face {
+    let look = b.font_at(font).look(axis_values)
+    let lines = b.font_at(font).line_metrics(look)
+    let face = Face {
         family: info.families[0].clone(), x_scale, fake_bold: emphasis.bold && near < 600, fake_italic: emphasis.italic && info.style == .Normal
         lines, look, axis_values, font
-    })
+    }
+    if is_own {
+        let id = drawing.FaceId { at: OWN + b.own.round * OWN_FACES + b.own.faces.len() }
+        b.own.faces.push(face)
+        b.own.made.insert(key, id)
+        return .Some(id)
+    }
+    let id = drawing.FaceId { at: b.faces.len() }
+    b.faces.push(face)
     b.made.insert(key, id)
     .Some(id)
 }
@@ -287,7 +323,7 @@ fn FontBook.find_fallback(mut b: FontBook, char: u32, emphasis: Emphasis) -> Opt
 /// otherwise load every file.
 fn FontBook.has_character(mut b: FontBook, nth: u64, char: u32) -> bool needs { FontFiles } {
     match b.loaded[nth] {
-        .At(at) => return b.fonts[at].glyph_of(char).is_some()
+        .At(at) => return b.font_at(at).glyph_of(char).is_some()
         .Broken => return false
         .NotYet => {}
     }
@@ -307,11 +343,31 @@ fn FontBook.has_character(mut b: FontBook, nth: u64, char: u32) -> bool needs { 
     c.map.glyph(c.table, char).is_some()
 }
 
+/// The place of a face among those of the document, if it's one of them.
+pub fn FontBook.own_place(b: FontBook, id: drawing.FaceId) -> Option<u64> {
+    if id.at < OWN { return .None }
+    let place = (id.at - OWN) % OWN_FACES
+    if (id.at - OWN) / OWN_FACES == b.own.round && place < b.own.faces.len() { .Some(place) } else { .None }
+}
+
+/// The same face, or the plain one of the program for a face of a document that was dropped.
+pub fn FontBook.current(b: FontBook, id: drawing.FaceId) -> drawing.FaceId {
+    if id.at < b.faces.len() || b.own_place(id).is_some() { id } else { drawing.FaceId { at: 0 } }
+}
+
+/// Counts how often the fonts of a document were dropped, up to a number after which it starts again.
+pub fn FontBook.round(b: FontBook) -> u64 { b.own.round }
+
 /// A face of this book.
-pub fn FontBook.get(b: FontBook, id: drawing.FaceId) -> view Face { b.faces[if id.at < b.faces.len() { id.at } else { 0 }] }
+pub fn FontBook.get(b: FontBook, id: drawing.FaceId) -> view Face {
+    if b.own_place(id) is .Some(place) { return b.own.faces[place] }
+    b.faces[if id.at < b.faces.len() { id.at } else { 0 }]
+}
+
+fn FontBook.font_at(b: FontBook, at: u64) -> view Font { if at >= OWN { b.own.fonts[at - OWN] } else { b.fonts[at] } }
 
 /// The font of a face, for its tables and its bytes.
-pub fn FontBook.font(b: FontBook, id: drawing.FaceId) -> view Font { b.fonts[b.get(id).font] }
+pub fn FontBook.font(b: FontBook, id: drawing.FaceId) -> view Font { b.font_at(b.get(id).font) }
 
 pub fn FontBook.units_per_em(b: FontBook, id: drawing.FaceId) -> f64 { b.font(id).units_per_em.to_f64() }
 
@@ -328,8 +384,14 @@ pub fn FontBook.outline(b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<d
 /// The place of the picture of a glyph, as in [[GlyphPicture]]. None when the glyph isn't a picture.
 pub fn FontBook.picture_place(mut b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<drawing.Rect> needs { FontFiles } {
     let at = b.get(id).font
-    if !b.fonts[at].has_pictures() { return .None }
+    if !b.font_at(at).has_pictures() { return .None }
     let key = (at << 32) | glyph.to_u64()
+    if at >= OWN {
+        if b.own.places.get_cloned(key) is .Some(known) { return known }
+        let place = b.own.fonts[at - OWN].picture_place(glyph)
+        b.own.places.insert(key, place)
+        return place
+    }
     if b.places.get_cloned(key) is .Some(known) { return known }
     let place = b.fonts[at].picture_place(glyph)
     b.places.insert(key, place)
@@ -345,14 +407,16 @@ pub fn FontBook.picture_advance(mut b: FontBook, id: drawing.FaceId, glyph: u32)
 /// What [[FontBook.picture_advance]] gives, if it was asked for this glyph before.
 pub fn FontBook.known_picture_advance(b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<Option<f64>> {
     let at = b.get(id).font
-    if !b.fonts[at].has_pictures() { return .Some(.None) }
-    let place = b.places.get_cloned((at << 32) | glyph.to_u64())?
+    if !b.font_at(at).has_pictures() { return .Some(.None) }
+    let key = (at << 32) | glyph.to_u64()
+    let place = (if at >= OWN { b.own.places.get_cloned(key) } else { b.places.get_cloned(key) })?
     .Some(if place is .Some(p) { .Some(advance_of_picture(p)) } else { .None })
 }
 
 /// The picture of a glyph. None when the glyph isn't a picture.
 pub fn FontBook.picture(mut b: FontBook, id: drawing.FaceId, glyph: u32) -> Option<GlyphPicture> needs { FontFiles } {
-    b.fonts[b.get(id).font].picture(glyph)
+    let at = b.get(id).font
+    if at >= OWN { b.own.fonts[at - OWN].picture(glyph) } else { b.fonts[at].picture(glyph) }
 }
 
 /// Opens one of the fonts of the program: regular, bold, italic or both. Their bytes aren't copied.

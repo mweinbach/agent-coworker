@@ -75,6 +75,7 @@ fn State.shape(mut r: State, src: Source, node: office_files.NodeId, area: drawi
         made.rotation = degrees_of(office_files.number_of(x.attr(t, "rot") ?? "") ?? 0.0)
         made.is_flipped_h = has_on(x, t, "flipH")
         made.is_flipped_v = has_on(x, t, "flipV")
+        if depth == 0 { made.area = laid_down(area, made.rotation, pair_at(x, transform, "a:ext", "cx", "cy")) }
     }
     let tag = x.tag(node)
     match tag {
@@ -91,6 +92,15 @@ fn State.shape(mut r: State, src: Source, node: office_files.NodeId, area: drawi
         _ => if tag.contains("relIds") { made.kind = .Other("diagram") }
     }
     out.push(made)
+}
+
+/// Where a drawing on its side is before it's turned. The room that the text leaves for it has its sides after that, and `size`
+/// those before.
+fn laid_down(area: drawing.Rect, degrees: f64, size: Option<drawing.Point>) -> drawing.Rect {
+    let turn = std.f64.rem_euclid(degrees, 180.0)
+    let .Some(own) = size else { return area }
+    if turn < 45.0 || turn >= 135.0 || std.f64.abs(own.x - area.h) > 1.0 || std.f64.abs(own.y - area.w) > 1.0 { return area }
+    drawing.Rect.new(area.x + (area.w - own.x) / 2.0, area.y + (area.h - own.y) / 2.0, own.x, own.y)
 }
 
 /// An angle from a file in degrees, and not more than once around.

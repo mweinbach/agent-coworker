@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="480" height="360" viewBox="0 0 480 360">
+  <!-- Every kind of step of a filter that works on what is drawn. -->
+  <defs>
+    <linearGradient id="g"><stop offset="0" stop-color="#e02020"/><stop offset="0.5" stop-color="#20c040"/><stop offset="1" stop-color="#2030e0"/></linearGradient>
+    <g id="thing"><rect x="10" y="10" width="40" height="30" fill="url(#g)"/><circle cx="50" cy="40" r="16" fill="#ffb000" fill-opacity="0.7"/></g>
+    <filter id="blur"><feGaussianBlur stdDeviation="3"/></filter>
+    <filter id="blur-x" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="6 0"/></filter>
+    <filter id="matrix"><feColorMatrix values="0 1 0 0 0  0 0 1 0 0  1 0 0 0 0  0 0 0 0.6 0.1"/></filter>
+    <filter id="gray"><feColorMatrix type="saturate" values="0.1"/></filter>
+    <filter id="hue" color-interpolation-filters="sRGB"><feColorMatrix type="hueRotate" values="120"/></filter>
+    <filter id="light"><feColorMatrix type="luminanceToAlpha"/></filter>
+    <filter id="transfer" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncR type="table" tableValues="1 0.2 0"/><feFuncG type="discrete" tableValues="0 0.5 1"/><feFuncB type="linear" slope="0.5" intercept="0.4"/><feFuncA type="gamma" amplitude="0.9" exponent="0.5" offset="0.05"/></feComponentTransfer></filter>
+    <filter id="in"><feFlood flood-color="#8040c0" flood-opacity="0.8"/><feComposite in2="SourceGraphic" operator="in"/></filter>
+    <filter id="out"><feOffset dx="6" dy="6"/><feComposite in2="SourceGraphic" operator="out"/></filter>
+    <filter id="atop"><feFlood flood-color="#30c0c0" x="0" y="0" width="30" height="80"/><feComposite in2="SourceGraphic" operator="atop"/></filter>
+    <filter id="xor"><feOffset dx="8"/><feComposite in2="SourceGraphic" operator="xor"/></filter>
+    <filter id="arithmetic"><feOffset dx="5" dy="5" result="o"/><feComposite in="SourceGraphic" in2="o" operator="arithmetic" k1="0.4" k2="0.4" k3="0.3" k4="0.05"/></filter>
+    <filter id="thick"><feMorphology operator="dilate" radius="3 1"/></filter>
+    <filter id="thin"><feMorphology radius="3"/></filter>
+    <filter id="tile" x="0" y="0" width="1" height="1"><feOffset x="14" y="14" width="16" height="12" result="t"/><feTile in="t"/></filter>
+    <filter id="merge"><feGaussianBlur in="SourceAlpha" stdDeviation="2"/><feOffset dx="4" dy="4" result="s"/><feMerge><feMergeNode in="s"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <filter id="drop"><feDropShadow dx="5" dy="3" stdDeviation="1.5" flood-color="navy" flood-opacity="0.6"/></filter>
+    <filter id="mix" color-interpolation-filters="sRGB"><feOffset dx="8" dy="4" result="o"/><feBlend in="SourceGraphic" in2="o" mode="multiply"/></filter>
+    <filter id="box" primitiveUnits="objectBoundingBox"><feOffset dx="0.1" dy="0.1"/><feGaussianBlur stdDeviation="0.05"/></filter>
+    <filter id="user" filterUnits="userSpaceOnUse" x="20" y="5" width="30" height="40"><feGaussianBlur stdDeviation="2"/></filter>
+    <filter id="empty-name"><feGaussianBlur in="nobody" stdDeviation="1"/><feOffset in="also-nobody" dx="4"/></filter>
+    <filter id="picture" x="0" y="0" width="1" height="1"><feImage preserveAspectRatio="none" xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR42mN4ZqPx644Ng0bUCZt9UQAsAAX7XVYeyQAAAABJRU5ErkJggg=="/><feComposite in2="SourceGraphic" operator="in"/></filter>
+    <filter id="map" color-interpolation-filters="sRGB"><feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="16" xChannelSelector="R" yChannelSelector="B"/></filter>
+  </defs>
+  <g transform="translate(0 0)"><g filter="url(#blur)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(80 0)"><g filter="url(#blur-x)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(160 0)"><g filter="url(#matrix)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(240 0)"><g filter="url(#gray)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(320 0)"><g filter="url(#hue)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(400 0)"><g filter="url(#light)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(0 70)"><g filter="url(#transfer)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(80 70)"><g filter="url(#in)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(160 70)"><g filter="url(#out)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(240 70)"><g filter="url(#atop)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(320 70)"><g filter="url(#xor)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(400 70)"><g filter="url(#arithmetic)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(0 140)"><g filter="url(#thick)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(80 140)"><g filter="url(#thin)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(160 140)"><g filter="url(#tile)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(240 140)"><g filter="url(#merge)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(320 140)"><g filter="url(#drop)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(400 140)"><g filter="url(#mix)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(0 210)"><g filter="url(#box)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(80 210)"><g filter="url(#user)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(160 210)"><g filter="url(#empty-name)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(240 210)"><g filter="url(#picture)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(320 210)"><g filter="url(#map)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(0 280)"><g style="filter: blur(2px) brightness(1.4)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(80 280)"><g style="filter: drop-shadow(3px 4px 2px black)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(160 280)"><g style="filter: sepia(90%)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(240 280)"><g style="filter: grayscale(1) contrast(150%)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(320 280)"><g style="filter: invert(80%) opacity(0.7)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(400 280)"><g style="filter: hue-rotate(90deg) saturate(2)"><use xlink:href="#thing"/></g></g>
+</svg>

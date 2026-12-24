@@ -1,0 +1,31 @@
+/// What is told about charts of the kinds since Office 2016.
+namespace presentations
+
+test "charts of the newer kinds are told with their data" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let old = made("a.pptx", "[{'layout': 'chart', 'title': 'Steps', 'chart': {'type': 'funnel', 'categories': ['Seen', 'Bought'], 'series': [{'name': 'People', 'values': [100, 7.5]}]}}, {'layout': 'blank'}]")?
+        let new = change(old, "a.pptx", """
+            [
+            {'op': 'add_chart', 'slide': 2, 'type': 'sunburst', 'title': 'Parts', 'x': 40, 'y': 40, 'width': 300, 'height': 300, 'categories': [['Fruit', 'Apple'], ['Fruit', 'Pear'], 'Nuts'], 'series': [{'name': 'Sold', 'values': [5, 3, 2]}]},
+            {'op': 'add_chart', 'slide': 2, 'type': 'pareto', 'x': 400, 'y': 40, 'width': 300, 'height': 300, 'categories': ['a', 'b'], 'series': [{'name': 'Faults', 'values': [1, 7]}]}]
+            """)?
+        assert std.text.join(powerpoint_problems(new.bytes), "\n") == ""
+        // PowerPoint's own picture of a chart is that chart all the same.
+        for bytes in [new.bytes, with_parts(new.bytes) { name, bytes => if name.starts_with("ppt/slides/slide") { std.bytes.of_str((std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "no text" }).replace(slide_files.OWN_PICTURE, "{1}")) } else { bytes.clone() } }?] {
+            let all = read(bytes, ReadRequest { slides: .Some("all") })?
+            assert told(all, "slides.0.shapes.1.type") == "chart" && told(all, "slides.0.shapes.1.chart_type") == "funnel"
+            assert told(all, "slides.0.shapes.1.data") == "[['','People'],['Seen','100'],['Bought','7.5']]"
+            assert told(all, "slides.1.shapes.1.chart_type") == "sunburst" && told(all, "slides.1.shapes.1.chart_title") == "Parts"
+            assert told(all, "slides.1.shapes.1.data") == "[['','','Sold'],['Fruit','Apple','5'],['Fruit','Pear','3'],['Nuts','','2']]"
+            assert told(all, "slides.1.shapes.2.chart_type") == "pareto" && told(all, "slides.1.shapes.2.points") == "2"
+        }
+    }
+}
+
+test "a surface chart is told with its data" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let all = read(sample("interop/slide_layout/drawings.pptx")?, ReadRequest { slides: .Some("53") })?
+        assert told(all, "slides.0.shapes.0.chart_type") == "surface" && told(all, "slides.0.shapes.0.points") == "4"
+        assert told(all, "slides.0.shapes.0.data") == "[['','M'],['Q1','5'],['Q2','7'],['Q3','3'],['Q4','9']]"
+    }
+}

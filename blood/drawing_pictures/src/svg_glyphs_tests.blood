@@ -1,0 +1,154 @@
+/// Fonts with glyphs that are SVG files.
+namespace drawing_pictures
+
+/// The font of the program with this name, and these tables too.
+priv fn with_font_tables(family: str, move tables: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
+    let book = drawing_fonts.FontBook.bundled_only()
+    let data = book.font(drawing.FaceId { at: 0 }).bytes()
+    let names = std.bytes.Bytes.new()
+    let size = (family.len() * 2).to_u16()
+    for n in [0u16, 2, 30, 3, 1, 0x409, 1, size, 0, 3, 1, 0x409, 6, size, 0] { names.push_u16_be(n) }
+    for c in family.chars() { names.push_u16_be(c.to_u16()) }
+    tables.push((drawing_fonts.tag_of("name"), names.into_vec()))
+    let own: Vec<u64> = [t.0 for t in tables]
+    let count = data[4].to_u64() * 256 + data[5].to_u64()
+    for k in 0..count {
+        let r = 12 + k * 16
+        let tag = std.bytes.load_u32_be(data, r).to_u64()
+        let (from, len) = (std.bytes.load_u32_be(data, r + 8).to_u64(), std.bytes.load_u32_be(data, r + 12).to_u64())
+        if !own.contains(tag) { tables.push((tag, data[from..from + len].to_vec())) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data[0..4])
+    out.push_u16_be(tables.len().to_u16())
+    for _ in 0..3 { out.push_u16_be(0) }
+    let at = 12 + tables.len() * 16
+    for (tag, bytes) in tables {
+        for n in [tag, 0, at, bytes.len()] { out.push_u32_be(n.to_u32()) }
+        at += bytes.len()
+    }
+    for (_, bytes) in tables { out.push_bytes(bytes) }
+    out.into_vec()
+}
+
+/// The table with files for ranges of glyphs, which have to be in order.
+priv fn svg_table(files: [(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(0)
+    out.push_u32_be(10)
+    out.push_u32_be(0)
+    out.push_u16_be(files.len.to_u16())
+    let at = 2 + files.len * 12
+    for (first, last, bytes) in files {
+        out.push_u16_be(first.to_u16())
+        out.push_u16_be(last.to_u16())
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(bytes.len().to_u32())
+        at += bytes.len()
+    }
+    for (_, _, bytes) in files { out.push_bytes(bytes) }
+    out.into_vec()
+}
+
+priv fn letter(c: u32) -> u32 { drawing_fonts.FontBook.bundled_only().glyph_of(drawing.FaceId { at: 0 }, c) ?? 0 }
+
+/// A font whose letters from A on have this file, with a palette of blue and half green.
+priv fn drawn_font(inside: str, packed: bool) -> Vec<u8> {
+    let text = std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">$inside</svg>")
+    let colors = std.bytes.Bytes.new()
+    for n in [0u16, 2, 1, 2, 0, 14, 0] { colors.push_u16_be(n) }
+    for c in [255u8, 0, 0, 255, 0, 200, 0, 128] { colors.push_byte(c) }
+    if packed { text = std.compress.gzip.compress(text) }
+    with_font_tables("Drawn", [(drawing_fonts.tag_of("SVG "), svg_table([(letter('A'), letter('E'), text)])), (drawing_fonts.tag_of("CPAL"), colors.into_vec())])
+}
+
+/// A page with text of 100 points in the font, whose baseline is at 100.
+priv fn text_page(mut fonts: drawing_text.TextFonts, text: str, color: drawing.Color) -> drawing.Page needs { drawing_fonts.FontFiles } {
+    let page = drawing.Page { width: 200.0, height: 150.0 }
+    let l = drawing_text.layout_paragraph(mut fonts, [drawing_text.TextRun { text: text.clone(), style: drawing_text.TextStyle { family: "Drawn", size: 100.0, color } }], drawing_text.ParagraphOptions {})
+    l.draw(drawing.Point.at(0.0, 0.0), mut page.ops)
+    let at = if page.ops[0] is .Glyphs(run) { run.y } else { 0.0 }
+    page.ops = [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0, 100.0 - at), ops: std.mem.take(mut page.ops) })]
+    page
+}
+
+priv fn text_pixels(font: Vec<u8>, text: str, color: drawing.Color) -> drawing.Picture fails { drawing_raster.Error, drawing_fonts.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        fonts.embed("Drawn", drawing_fonts.PLAIN, font.clone(), "")?
+        let page = text_page(mut fonts, text, color)
+        read_svg_glyphs(mut fonts, page.ops)
+        drawing_text.page_to_picture(mut fonts, page, drawing.Pictures.new(), drawing_raster.Options { scale: 1.0 })?
+    }
+}
+
+/// A square of a third of the size of the font on the baseline. The font has 2048 units.
+const SQUARE: str = "y=\"-683\" width=\"683\" height=\"683\""
+
+test "letters that are SVG have their colors" {
+    let (a, b, c) = (letter('A'), letter('B'), letter('C'))
+    let inside = "<defs><g id=\"glyph$c\"><rect $SQUARE style=\"fill:var(--color9, #ff8000)\"/></g></defs><g id=\"glyph$a\"><rect $SQUARE fill=\"var(--color0,red)\"/><rect x=\"683\" $SQUARE fill=\"currentColor\"/></g><g transform=\"translate(0 683)\"><rect id=\"glyph$b\" $SQUARE fill=\"var( --color1 )\"/><rect width=\"2000\" height=\"2000\" fill=\"red\"/></g>"
+    for packed in [false, true] {
+        let font = drawn_font(inside, packed)
+        let first = text_pixels(font, "A", drawing.Color.rgb(200, 0, 200))?
+        assert pixel(first, 15, 85) == [0, 0, 255, 255]
+        assert pixel(first, 50, 85) == [200, 0, 200, 255]
+        assert pixel(first, 15, 60) == [255, 255, 255, 255]
+        // Moved below the baseline by the group around it, whose other shape is another one's.
+        let second = text_pixels(font, "B", drawing.BLACK)?
+        assert is_close_color(pixel(second, 15, 115), [127, 227, 127, 255], 2)
+        assert pixel(second, 60, 140) == [255, 255, 255, 255]
+        assert pixel(text_pixels(font, "C", drawing.BLACK)?, 15, 85) == [255, 128, 0, 255]
+    }
+}
+
+test "a letter that isn't in the file has its outline" {
+    let font = drawn_font("<g id=\"glyph${letter('A')}\"><rect $SQUARE fill=\"red\"/></g>", false)
+    let plain = with_font_tables("Drawn", [])
+    for text in ["B", "x"] { assert text_pixels(font, text, drawing.BLACK)?.rgba == text_pixels(plain, text, drawing.BLACK)?.rgba }
+}
+
+test "a file with letters of another size is fitted" {
+    let font = with_font_tables("Drawn", [(drawing_fonts.tag_of("SVG "), svg_table([(letter('A'), letter('A'), std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><rect id=\"glyph${letter('A')}\" y=\"-5\" width=\"5\" height=\"5\" fill=\"blue\"/></svg>"))]))])
+    let p = text_pixels(font, "A", drawing.BLACK)?
+    assert pixel(p, 25, 75) == [0, 0, 255, 255]
+    assert pixel(p, 55, 75) == [255, 255, 255, 255] && pixel(p, 25, 45) == [255, 255, 255, 255]
+}
+
+test "letters that are SVG are pictures in a PDF, and stay text" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        fonts.embed("Drawn", drawing_fonts.PLAIN, drawn_font("<g id=\"glyph${letter('A')}\"><rect $SQUARE fill=\"red\"/></g>", false), "")?
+        let page = text_page(mut fonts, "AB", drawing.BLACK)
+        read_svg_glyphs(mut fonts, page.ops)
+        let glyph = letter('A')
+        let .Group(moved) = page.ops[0] else { assert false; return }
+        let .Glyphs(run) = moved.ops[0] else { assert false; return }
+        assert fonts.knows_picture(run.face, glyph)
+        let kept = fonts.picture_bytes
+        // Reading them again changes nothing.
+        read_svg_glyphs(mut fonts, page.ops)
+        assert kept > 0 && fonts.picture_bytes == kept
+    }
+}
+
+test "fonts with letters of strangers" {
+    let a = letter('A')
+    for inside in [
+        "", "<", "<g id=\"glyph$a\"/>", "<g id=\"glyph$a\"><text font-family=\"Drawn\" font-size=\"900\">A</text></g>", "<g id=\"glyph$a\"><use xlink:href=\"#glyph$a\"/></g>",
+        "<g id=\"glyph$a\"><image width=\"900\" height=\"900\" xlink:href=\"data:image/svg+xml,&lt;svg xmlns='http://www.w3.org/2000/svg' width='900' height='900'>&lt;text font-family='Drawn' font-size='900'>A&lt;/text>&lt;/svg>\"/></g>",
+        "<g id=\"glyph$a\"><rect x=\"-1e30\" width=\"1e31\" height=\"1e30\" fill=\"var(--color0,var(--color1,var(\"/></g>", "<g id=\"glyph$a\"><rect $SQUARE fill=\"var(--color99999999999999999999)\"/></g>",
+        "${repeated("<g>", 5000)}<g id=\"glyph$a\"><rect $SQUARE/></g>${repeated("</g>", 5000)}", "<filter id=\"f\"><feTurbulence numOctaves=\"9\" baseFrequency=\".1\"/></filter>${repeated("<g id=\"glyph$a\" filter=\"url(#f)\"><rect $SQUARE/></g>", 50)}",
+    ] { assert text_pixels(drawn_font(inside, false), "AAB", drawing.BLACK)?.width == 200 }
+}
+
+test "damaged tables with letters" (seed: u64) {
+    let next = seed
+    let table = svg_table([(letter('A'), letter('B'), std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect id=\"glyph${letter('A')}\" $SQUARE/></svg>"))])
+    for _ in 0..3 {
+        next = (next % 1_000_003) * 6151 + 7
+        table[next % 24] = (next / 24 % 256).to_u8()
+    }
+    let font = with_font_tables("Drawn", [(drawing_fonts.tag_of("SVG "), table[0..next % table.len() + 1].to_vec())])
+    assert text_pixels(font, "AB", drawing.BLACK)?.width == 200
+}

@@ -40,11 +40,14 @@
 /// - The last glyph of a list of pictures in the fourth format is found. Rust misses it.
 /// - Noto Sans of the program is the last resort even when a broken font with that name is installed. Rust panics then.
 /// - Glyphs with colors of their own (`COLR`, version 0 and 1) have them: [[Font.colored]]. Rust draws their outlines in one
-///   color. Colors in SVG (the table `SVG `) aren't read, and such glyphs have one color, too.
+///   color, also those of glyphs that are SVG files (the table `SVG `). [[Font.svg_file]] gives these, and
+///   `drawing_pictures.read_svg_glyphs` draws them.
 /// - Far more families have one that stands in for them, also by their names in Chinese, Japanese and Korean, and by the names
 ///   that documents have for one weight, such as `Segoe UI Semibold`. Rust takes Arial for all of them.
 /// - Fonts that draw a box for every character (`LastResort`), and those that a system hides, are never or last asked for a
 ///   character. Rust shows Khmer as boxes on a Mac.
-/// - Fonts of documents are read, except those of PowerPoint that are compressed (MicroType Express). Rust ignores all.
+/// - Fonts of documents are read, also those that PowerPoint compresses (MicroType Express). Rust ignores all.
 /// - Pictures in black and white don't count in [[Font.has_pictures]], as nothing draws them.
+/// - Fonts of documents share places that are used again ([[FontBook.drop_embedded]]), so memory does not grow with the
+///   number of documents. A face of a dropped font is the plain one of the program.
 namespace drawing_fonts

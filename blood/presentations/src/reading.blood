@@ -199,7 +199,7 @@ fn chart_part(package: office_files.Package, part: str, shape: slide_files.Eleme
 fn put_chart(package: office_files.Package, part: str, shape: slide_files.Element, mut out: Fields) {
     let .Some(name) = chart_part(package, part, shape) else { return }
     let tree = package.read_xml(name) catch { office_files.Error { .. } => return }
-    let .Some(chart) = slide_files.Chart.read(slide_files.root_of(tree)) else { return }
+    let .Some(chart) = slide_files.Chart.read(slide_files.root_of(tree)) else { return put_other_chart(tree, mut out) }
     let kinds: Vec<str> = []
     for group in chart.groups {
         let kind = group.kind.name()
@@ -207,7 +207,29 @@ fn put_chart(package: office_files.Package, part: str, shape: slide_files.Elemen
     }
     out.text("chart_type", std.text.join(kinds, " and "))
     if chart.title() is .Some(title) { out.text("chart_title", title) }
-    let table = slide_files.data_table(chart)
+    put_rows(slide_files.data_table(chart), mut out)
+}
+
+/// Tells about the kinds of charts that can be read and not put together in every detail: those since Office 2016, and surfaces.
+fn put_other_chart(tree: office_files.Xml, mut out: Fields) {
+    let chart = drawing_charts.Chart.read(drawing_charts.Element { tree, id: tree.root() }, drawing_charts.Scheme.plain())
+    let is_newer = false
+    if chart.newer is .Some(newer) { if newer.kind() is .Some(kind) {
+        out.text("chart_type", kind.name())
+        is_newer = true
+    } }
+    if !is_newer {
+        let .Some(first) = chart.groups.get_view(0) else { return }
+        out.text("chart_type", first.kind.name())
+    }
+    if chart.title is .Some(title) {
+        let text = title.text.text().trim()
+        if text != "" { out.text("chart_title", text) }
+    }
+    put_rows(if chart.newer is .Some(newer) { newer.rows() } else { chart.rows() }, mut out)
+}
+
+fn put_rows(table: Vec<Vec<str>>, mut out: Fields) {
     let count = std.num.max(table.len(), 1) - 1
     out.count("points", count)
     let rows: Vec<std.json.Value> = []
@@ -237,7 +259,11 @@ fn put_diagram(package: office_files.Package, part: str, frame: slide_files.Elem
 fn shape_json(package: office_files.Package, part: str, links: slide_edit.LinkNames, shape: slide_layout.ShapeBox, element: Option<slide_files.Element>, options: ReadOptions) -> std.json.Value {
     let out = Fields {}
     out.text("id", shape.id)
-    out.text("type", shape.kind)
+    let frame: Option<slide_files.Element> = .None
+    if element is .Some(e) { frame = slide_files.newer_chart(e) }
+    // The picture that PowerPoint keeps of a chart is still a chart.
+    let kind = if frame.is_some() { "chart" } else { shape.kind.clone() }
+    out.text("type", kind)
     if !shape.name.is_empty() { out.text("name", shape.name) }
     if shape.placeholder is .Some(own) { out.text("placeholder", own.kind) }
     let placed = shape.placed
@@ -270,7 +296,7 @@ fn shape_json(package: office_files.Package, part: str, links: slide_edit.LinkNa
         } else if shape.placeholder.is_some() { out.text("text", "") }
     }
     if shape.kind == "table" { if e.path(["graphic", "graphicData", "tbl"]) is .Some(table) { put_table(table, mut out) } }
-    if shape.kind == "chart" { put_chart(package, part, e, mut out) }
+    if kind == "chart" { put_chart(package, part, frame ?? e, mut out) }
     if shape.kind == "diagram" { put_diagram(package, part, e, mut out) }
     out.value()
 }

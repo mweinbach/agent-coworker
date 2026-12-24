@@ -366,7 +366,7 @@ fn finish_run(mut runs: Vec<PlacedRun>, mut open: OpenRun, w: Work, styles: [Tex
         for g in mut glyphs { g.text -= start }
     }
     runs.push(PlacedRun {
-        glyphs: drawing.GlyphRun { face: item.face, size: style.size, color: style.color, x, y: baseline, width, glyphs, text }, style: item.style,
+        glyphs: drawing.GlyphRun { face: item.face, size: style.size, color: style.color, x, y: baseline, width, glyphs, text }, style: item.style, start,
     })
 }
 
@@ -450,7 +450,7 @@ fn place_line(
             } else if c.leader != 0 {
                 push_leaders(mut fonts, mut runs, mut w, c, item, styles[item.style], drawing.Point.at(x, baseline))
             } else if styles[item.style].underline || styles[item.style].highlight.is_some() {
-                runs.push(PlacedRun { glyphs: empty_run(item.face, styles[item.style], x, baseline, c.advance), style: item.style })
+                runs.push(PlacedRun { glyphs: empty_run(item.face, styles[item.style], x, baseline, c.advance), style: item.style, start: c.start })
             }
             x += c.advance
             continue
@@ -509,5 +509,5 @@ fn push_leaders(
         i += 1
     }
     w.leader_room -= i
-    runs.push(PlacedRun { glyphs: run, style: item.style })
+    runs.push(PlacedRun { glyphs: run, style: item.style, start: c.start })
 }

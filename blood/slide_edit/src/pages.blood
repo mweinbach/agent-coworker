@@ -363,7 +363,7 @@ fn Editor.copy_charts(mut ed: Editor, part: str, tree: u64, copy: office_files.N
             let .Some(own) = links.get(a.value) else { continue }
             if own.is_external || !ed.deck.package.has(own.path) { continue }
             let made = ed.copy_part(own.path)?
-            let id = ed.deck.package.add_relation(part, "chart", .Part(made))?
+            let id = ed.deck.package.relate(part, if own.is("chartEx") { NEWER_LINK } else { "chart" }, .Part(made))?
             ed.deck.package.trees[tree].change_attr(e, a.name, id)
         }
     }
@@ -395,7 +395,7 @@ fn Editor.copy_slide_part(mut ed: Editor, from: str) -> str fails { office_files
         if own.is("comments") { continue }
         let to = target_of(own)
         if !own.is_external && ed.deck.package.has(own.path) {
-            if own.is("notesSlide") { to = .Part(ed.copy_notes(own.path, part)?) } else if own.is("chart") { to = .Part(ed.copy_part(own.path)?) }
+            if own.is("notesSlide") { to = .Part(ed.copy_notes(own.path, part)?) } else if own.is("chart") || own.is("chartEx") { to = .Part(ed.copy_part(own.path)?) }
         }
         all.push(office_files.NewRelation { id: own.id.clone(), kind: own.kind.clone(), to })
     }

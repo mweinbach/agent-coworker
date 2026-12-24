@@ -47,6 +47,12 @@ pub fn Reading.tree_of(r: Reading, part: str) -> Option<Element> {
     .None
 }
 
+/// The shapes that lie on a chart, from the reading of its part, and their own part.
+pub fn Reading.shapes_on_chart(r: Reading) -> Option<(str, Element)> {
+    for link in r.links.all { if link.is("chartUserShapes") && link.path != "" { return .Some((link.path.clone(), r.tree_of(link.path)?)) } }
+    .None
+}
+
 /// The theme that the part in hand has instead of that of the slide, such as a chart from another presentation.
 pub fn Reading.theme_override(r: Reading) -> Option<Element> {
     for link in r.links.all { if link.is("themeOverride") && link.path != "" { return r.tree_of(link.path) } }

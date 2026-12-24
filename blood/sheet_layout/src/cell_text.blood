@@ -15,6 +15,10 @@ const MAX_TEXT_BYTES: u64 = 4_000_000
 @derive(Default)
 struct Layers { fills: Vec<drawing.Op> = [], covers: Vec<drawing.Rect> = [], texts: Vec<drawing.Op> = [] }
 
+/// Where text can run to.
+@derive(Copy)
+struct Sides { left: f64 = -1e9, right: f64 = 1e9 }
+
 /// A cell with a text that is drawn.
 struct TextCell {
     row: u32
@@ -23,17 +27,21 @@ struct TextCell {
     rect: drawing.Rect
     is_merged: bool
     /// Where the drawing ends.
-    room_right: f64
+    sides: Sides
 }
 
-fn side_of(kind: sheet_model.CellKind, align: sheet_model.HAlign) -> sheet_model.HAlign {
+/// The side that text is at. Without a choice, that is where its first letter says that it begins, whatever way the sheet goes.
+fn side_of(kind: sheet_model.CellKind, align: sheet_model.HAlign, goes_left: bool) -> sheet_model.HAlign {
     if align != .General { return align }
     match kind {
         .Number => .Right
         .Bool | .Error => .Center
-        _ => .Left
+        _ => if goes_left { .Right } else { .Left }
     }
 }
+
+/// Whether a text begins at the right, as Arabic and Hebrew do.
+fn goes_left(text: str) -> bool { !text.is_ascii() && drawing_shaping.base_level(text) == .Some(drawing_shaping.LEVEL_RTL) }
 
 fn can_overflow(cell: sheet_model.Cell, align: sheet_model.Alignment) -> bool {
     cell.kind == .Text && !align.wrap && !align.shrink && align.rotation == 0 && align.horizontal != .Fill && align.horizontal != .Justify
@@ -84,6 +92,8 @@ fn shown_part(text: str, wrap: bool) -> str {
     if wrap || !(own.contains("\n") || own.contains("\r")) { return own }
     own.replace("\n", "").replace("\r", "")
 }
+
+fn line_options(goes_left: bool) -> drawing_text.ParagraphOptions { drawing_text.ParagraphOptions { right_to_left: goes_left } }
 
 fn plain_options() -> drawing_text.ParagraphOptions { drawing_text.ParagraphOptions {} }
 
@@ -157,7 +167,8 @@ fn Painter.text(
     let sheet = book.sheets[p.looks.sheet.to_u64()]
     let rows = sheet.rows
     let align = look.style.align
-    let side = side_of(t.cell.kind, align.horizontal)
+    let is_back = goes_left(look.text.text)
+    let side = side_of(t.cell.kind, align.horizontal, is_back)
     let indent = align.indent.to_f64() * INDENT
     let rect = t.rect
     p.text_bytes += look.text.text.len()
@@ -178,6 +189,7 @@ fn Painter.text(
                 .Justify => .Justify
                 _ => .Left
             }
+            right_to_left: is_back
         }
         // Lines below the cell can't be seen. Letters are hardly ever narrower than a tenth of their height.
         let lines = rect.h / size + 2.0
@@ -190,10 +202,10 @@ fn Painter.text(
     }
     let limit = most
     if side == .Left && t.cell.kind == .Text && !align.shrink {
-        limit = std.num.min(most, sheet_model.to_u64_sat((t.room_right - rect.x) / size * 10.0) + LONG_TEXT)
+        limit = std.num.min(most, sheet_model.to_u64_sat((t.sides.right - rect.x) / size * 10.0) + LONG_TEXT)
     }
     let runs = cell_runs(rows, t.cell, look, look.text.text, 1.0, limit)
-    let layout = drawing_text.layout_paragraph(mut fonts, runs.runs, plain_options())
+    let layout = drawing_text.layout_paragraph(mut fonts, runs.runs, line_options(is_back))
     if look.text.fill is .Some(filler) {
         draw_filled(mut fonts, rows, t, look, filler, room, mut layers.texts)
         return
@@ -204,7 +216,7 @@ fn Painter.text(
         }
     } else if align.shrink && layout.width > room {
         let scale = std.f64.max(room / layout.width, 0.1)
-        layout = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, look.text.text, scale, limit).runs, plain_options())
+        layout = drawing_text.layout_paragraph(mut fonts, cell_runs(rows, t.cell, look, look.text.text, scale, limit).runs, line_options(is_back))
     }
     if side == .Fill {
         // Texts that are wider than the drawing need no copies.
@@ -215,11 +227,14 @@ fn Painter.text(
     }
     // Text runs over empty cells next to it, and stops at the first one with content.
     let (left, right) = (rect.x, rect.x + rect.w)
+    // Columns go to the other side in a sheet from right to left.
+    let is_mirrored = p.is_mirrored
     if side == .CenterAcross && !t.is_merged {
         let next = t.col + 1
         while next - t.col < MAX_OVERFLOW && next < sheet_model.MAX_COLS && is_free(rows, merges, t.row, next) {
             if book.style(sheet.style_at(t.row, next)).align.horizontal != .CenterAcross { break }
-            right += p.metrics.x(next + 1) - p.metrics.x(next)
+            let size = p.metrics.x(next + 1) - p.metrics.x(next)
+            if is_mirrored { left -= size } else { right += size }
             next += 1
         }
     }
@@ -231,14 +246,20 @@ fn Painter.text(
     }
     if can_overflow(t.cell, align) && !t.is_merged {
         let next = t.col + 1
-        while x + width > right - PAD && right < t.room_right && next - t.col < MAX_OVERFLOW && next < sheet_model.MAX_COLS && is_free(rows, merges, t.row, next) {
-            right += p.metrics.x(next + 1) - p.metrics.x(next)
+        while next - t.col < MAX_OVERFLOW && next < sheet_model.MAX_COLS {
+            let has_room = if is_mirrored { x >= left + PAD || left <= t.sides.left } else { x + width <= right - PAD || right >= t.sides.right }
+            if has_room || !is_free(rows, merges, t.row, next) { break }
+            let size = p.metrics.x(next + 1) - p.metrics.x(next)
+            if is_mirrored { left -= size } else { right += size }
             next += 1
         }
         let before = t.col
-        while x < left + PAD && before > 0 && t.col - before < MAX_OVERFLOW && is_free(rows, merges, t.row, before - 1) {
+        while before > 0 && t.col - before < MAX_OVERFLOW {
+            let has_room = if is_mirrored { x + width <= right - PAD } else { x >= left + PAD }
+            if has_room || !is_free(rows, merges, t.row, before - 1) { break }
             before -= 1
-            left -= p.metrics.x(before + 1) - p.metrics.x(before)
+            let size = p.metrics.x(before + 1) - p.metrics.x(before)
+            if is_mirrored { right += size } else { left -= size }
         }
     }
     let whole = drawing.Rect.new(left, rect.y, right - left, rect.h)
@@ -341,7 +362,9 @@ fn draw_turned(
         } else { false }
         let run = drawing_text.TextRun { text, style: run_style(look.style.font, look.text.color, 1.0) }
         let layout = drawing_text.layout_paragraph(mut fonts, [run], drawing_text.ParagraphOptions { width: .Some(rect.w), align: .Center })
-        put_text(layout, rect.x, rect, if is_cut { .Top } else { align.vertical }, is_cut || layout.height > rect.h, mut out)
+        let steps: Vec<drawing.Op> = []
+        put_text(layout, rect.x, rect, if is_cut { .Top } else { align.vertical }, is_cut || layout.height > rect.h, mut steps)
+        out.append_move(fonts.stack_up(steps))
         return
     }
     let angle = align.rotation.to_f64()
@@ -365,6 +388,8 @@ fn draw_turned(
     let ops: Vec<drawing.Op> = []
     layout.draw(drawing.Point.at(w / -2.0, h / -2.0), mut ops)
     if ops.is_empty() { return }
+    // Such a font of Windows is for text in columns, which Excel turns to the right.
+    if look.style.font.name.starts_with("@") { ops = fonts.stand_up(ops) }
     let turned: drawing.Op = .Group(drawing.GroupOp { transform: drawing.Transform.rotate(0.0 - angle).then(drawing.Transform.translate(x, y)), ops })
     if bh > rect.h + 1.0 || (is_upright && bw > rect.w + 1.0) {
         // Slanted headings may lean over the next column.

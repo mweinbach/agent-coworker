@@ -22,6 +22,8 @@ pub struct StoredPicture {
     pub source: PictureSource = .Pixels
     /// The bytes of the file when `source` isn't `Pixels`, and nothing about the picture was changed since.
     pub original: Vec<u8> = []
+    /// What the colors in `original` mean (a profile of the ICC), when that's something else than sRGB. `picture` has sRGB.
+    pub profile: Vec<u8> = []
 }
 
 /// The pictures of a layout. A picture that is used twice is added once.
@@ -121,12 +123,37 @@ pub struct PictureOp {
     pub opacity: f64 = 1.0
 }
 
+/// How the colors of a group mix with those under it. The names are those of SVG and PDF.
+@derive(Copy, Eq, Show)
+pub enum Blend {
+    Normal
+    Multiply
+    Screen
+    Overlay
+    Darken
+    Lighten
+    ColorDodge
+    ColorBurn
+    HardLight
+    SoftLight
+    Difference
+    Exclusion
+    Hue
+    Saturation
+    Color
+    Luminosity
+}
+
 @derive(Eq, Show)
 pub struct GroupOp {
     pub transform: Transform = Transform {}
     pub clip: Option<Path> = .None
     pub opacity: f64 = 1.0
     pub ops: Vec<Op>
+    /// How the finished group mixes with what is under it.
+    pub blend: Blend = .Normal
+    /// Whether groups inside of it mix only with what is in this group. A group that isn't opaque or mixes itself is always so.
+    pub isolated: bool = false
     /// The parts of the document that the steps belong to, from the outside in. See [[Tag]].
     pub tags: Vec<Tag> = []
 }
@@ -138,7 +165,12 @@ pub struct ShadowOp { pub ops: Vec<Op>, pub color: Color, pub offset: Point = Po
 
 /// An area to click, with a web address, or `#` and the name of a [[Page]] or a [[Place]]. Draws nothing.
 @derive(Eq, Show)
-pub struct LinkOp { pub rect: Rect, pub url: str }
+pub struct LinkOp {
+    pub rect: Rect
+    pub url: str
+    /// What the link is called for those who hear it, if there is no text in its area.
+    pub text: str = ""
+}
 
 /// One step. Later steps paint over earlier ones.
 @derive(Eq, Show)

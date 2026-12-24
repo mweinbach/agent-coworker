@@ -34,4 +34,8 @@
 ///   them out.
 /// - A signed deck can't be saved as another kind of file, as that would break the signature. In Rust it can.
 /// - [[blank]] gets the time from its caller, and [[theme_xml]] escapes the names itself.
+/// - [[Deck.fonts]] names the fonts in the file. Rust ignores them.
+/// - [[Deck.guard]] says what the author of a deck wants: a password for changing it, and whether it's final.
+///   [[WritePassword.fits]] checks a password.
+/// - A picture that [[OWN_PICTURE]] marks stands in for a chart of a newer kind, so the chart itself counts.
 namespace slide_files

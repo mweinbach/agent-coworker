@@ -1,0 +1,29 @@
+/// How groups mix with what is under them.
+namespace drawing_raster
+
+fn blue_square(x: f64, y: f64, side: f64) -> drawing.Op { .Path(drawing.PathOp { path: box_path(x, y, side, side), fill: .Some(.Solid(drawing.Color.rgb(0, 0, 255))) }) }
+
+fn mixing(how: drawing.Blend, ops: Vec<drawing.Op>) -> drawing.Op { .Group(drawing.GroupOp { blend: how, ops: ops.clone() }) }
+
+test "groups mix with what is under them" {
+    let sums: [(drawing.Blend, [u8; 4]); 6] = [
+        (.Normal, [0, 0, 255, 255]), (.Multiply, [0, 0, 0, 255]), (.Screen, [255, 0, 255, 255]), (.Darken, [0, 0, 0, 255]), (.Lighten, [255, 0, 255, 255]), (.Difference, [255, 0, 255, 255]),
+    ]
+    for (how, wanted) in sums {
+        let p = shown([red_square(0.0, 0.0, 60.0), mixing(how, [blue_square(30.0, 30.0, 60.0)])])?
+        assert pixel(p, 45, 45) == wanted
+        assert pixel(p, 10, 10) == RED_PIXEL
+    }
+}
+
+test "an isolated group doesn't see the page" {
+    for (isolated, wanted) in [(true, [0u8, 0, 255, 255]), (false, [0, 0, 0, 255])] {
+        let group: drawing.Op = .Group(drawing.GroupOp { isolated, ops: [mixing(.Multiply, [blue_square(0.0, 0.0, 50.0)])] })
+        assert pixel(shown([red_square(0.0, 0.0, 100.0), group])?, 25, 25) == wanted
+    }
+}
+
+test "a shape in a mixing group covers the one below it before both mix" {
+    let p = shown([red_square(0.0, 0.0, 100.0), mixing(.Screen, [red_square(0.0, 0.0, 50.0), blue_square(0.0, 0.0, 50.0)])])?
+    assert pixel(p, 25, 25) == [255, 0, 255, 255]
+}

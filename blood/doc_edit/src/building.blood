@@ -567,8 +567,8 @@ fn Editor.new_cell(mut e: Editor, tree: u64, grid: Vec<i64>, spec: CellSpec, ali
     cell
 }
 
-/// A picture that is in the document, with its size in points at 96 dots per inch.
-struct Stored { relation: str, width: f64, height: f64 }
+/// A picture that is in the document, with its size in points at 96 dots per inch when it stands upright.
+struct Stored { relation: str, width: f64, height: f64, turn: drawing_raster.Orientation = drawing_raster.Orientation {} }
 
 /// A run with a picture in the line.
 priv fn Editor.picture(mut e: Editor, tree: u64, room: f64, s: ImageSpec) -> office_files.NodeId fails { Error } {
@@ -602,7 +602,9 @@ fn Editor.picture_run(mut e: Editor, tree: u64, room: f64, stored: Stored, s: Pi
     out.push("<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect=\"1\"/></wp:cNvGraphicFramePr>")
     out.push("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"$number\" name=\"$name\"/><pic:cNvPicPr/></pic:nvPicPr>")
     out.push("<pic:blipFill><a:blip r:embed=\"${stored.relation}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>")
-    out.push("<pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$cx\" cy=\"$cy\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>")
+    // Word writes the room of the picture before, and here its sides before it's turned.
+    let (across, down) = if stored.turn.is_sideways() { (cy, cx) } else { (cx, cy) }
+    out.push("<pic:spPr><a:xfrm${stored.turn.attributes()}><a:off x=\"0\" y=\"0\"/><a:ext cx=\"$across\" cy=\"$down\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr>")
     out.push("</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>")
     e.new_block(tree, out)?
 }
@@ -617,7 +619,10 @@ fn Editor.store_bytes(mut e: Editor, tree: u64, bytes: Vec<u8>, source: str) -> 
     let .Some(size) = office_files.image_size(bytes) else { fail error("$source is not a PNG, JPEG, or GIF picture.") }
     if size.width == 0 || size.height == 0 { fail error("$source is not a PNG, JPEG, or GIF picture.") }
     let name = e.docx.package.add_image("word/media/", bytes) catch { office_files.Error { message } => fail Error { message } }
-    Stored { relation: e.relate(tree, "image", .Part(name))?, width: size.width.to_f64() * 0.75, height: size.height.to_f64() * 0.75 }
+    // The notes of a camera say how to turn a photo. Word only looks at them when it inserts one.
+    let turn = drawing_raster.orientation(bytes)
+    let (width, height) = if turn.is_sideways() { (size.height, size.width) } else { (size.width, size.height) }
+    Stored { relation: e.relate(tree, "image", .Part(name))?, width: width.to_f64() * 0.75, height: height.to_f64() * 0.75, turn }
 }
 
 /// A number for a drawing that no other one has.

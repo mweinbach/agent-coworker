@@ -31,7 +31,7 @@
 /// one by one, after which text is drawn as it is; and 200000 bytes of LaTeX.
 ///
 /// Not drawn as in Word: with only the font of the program, script letters are slanted and those of Fraktur are bold. Arabic
-/// equations are drawn from left to right.
+/// equations are drawn from left to right, with their numbers and commas set as such.
 ///
 /// Rust doesn't draw equations. It shows their letters as text.
 namespace drawing_math

@@ -133,3 +133,11 @@ test "a frame takes no new memory" {
     for i in 0..60 { sum += seen_of(pairs, i.to_f64() / 60.0) }
     assert std.perf.heap_allocs() == before && sum > 60 * 100
 }
+
+test "characters that stand upright in a column come one after another, too" {
+    let deck = deck_with([text_shape(paragraph("東京ab")).replace("<a:bodyPr/>", "<a:bodyPr vert=\"eaVert\"/>")])?
+    assert deck.package.text(slide_part(1))?.contains("eaVert")
+    animate(mut deck, slide_part(1), [Moved { name: "fade", spread: .Some(.Letter) }])?
+    let s = staged(mut deck, .Moving)?
+    assert [text_in(b.page.ops) for b in bits_of(s)] == ["東", "京", "a", "b"]
+}

@@ -1,0 +1,265 @@
+// Surface charts, seen from above: each step of the values has a color, as on a map with heights.
+
+namespace drawing_charts
+
+/// How one step of the values of a surface looks, when it's not automatic.
+@derive(Eq, Show)
+pub struct Band { pub index: u64, pub look: Look }
+
+/// More steps can't be told from each other.
+const MAX_BANDS: u64 = 40
+/// The most points in each direction that are drawn. Of more, some are left out.
+const MAX_SURFACE_SIDE: u64 = 100
+
+/// One step of the values.
+struct Step { from: f64, to: f64, text: str, look: Look }
+
+fn Chart.surface_scale(c: Chart, group: Group) -> Scale {
+    let axis = if c.value_axis(group) is .Some(i) { c.axes[i].clone() } else { Axis {} }
+    let range = ValueRange {}
+    let format = ""
+    for s in group.series {
+        if format == "" { format = s.values.format.clone() }
+        for v in s.values.values { range.add(v ?? 0.0) }
+    }
+    let scale = axis.fit(range, .Free, 6.0)
+    if scale.ticks().len() > MAX_BANDS {
+        axis.major = .None
+        scale = axis.fit(range, .Free, 6.0)
+    }
+    if axis.is_linked && format != "" { scale.format = format }
+    scale
+}
+
+/// The steps of the values from the lowest to the highest.
+fn Chart.surface_steps(c: Chart, group: Group) -> Vec<Step> {
+    let scale = c.surface_scale(group)
+    let ends = scale.ticks()
+    if ends.is_empty() { ends.push(scale.min) }
+    if ends[ends.len() - 1] < scale.max - (scale.max - scale.min) * 1e-9 { ends.push(scale.max) }
+    let out: Vec<Step> = []
+    for i in 1..std.num.min(ends.len(), MAX_BANDS + 1) {
+        let look = Look { fill: Paint.Solid(c.automatic_color(i - 1)) }
+        for b in group.bands { if b.index == i - 1 {
+            if !b.look.fill.is_none() { look.fill = b.look.fill.clone() }
+            look.line = b.look.line.clone()
+        } }
+        out.push(Step { from: ends[i - 1], to: ends[i], text: "${scale.label(ends[i - 1])}-${scale.label(ends[i])}", look })
+    }
+    out
+}
+
+/// A place on the paper with its value.
+@derive(Copy)
+struct Height { x: f64, y: f64, v: f64 }
+
+fn Height.between(a: Height, b: Height, level: f64) -> Height {
+    let part = std.f64.clamp(finite_or_zero((level - a.v) / (b.v - a.v)), 0.0, 1.0)
+    Height { x: a.x + (b.x - a.x) * part, y: a.y + (b.y - a.y) * part, v: level }
+}
+
+/// The part of a triangle that is at least so high.
+fn above(corners: [Height], level: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..corners.len() {
+        let (a, b) = (corners[i], corners[(i + 1) % corners.len()])
+        if a.v >= level { out.push((a.x, a.y)) }
+        if (a.v >= level) != (b.v >= level) {
+            let p = a.between(b, level)
+            out.push((p.x, p.y))
+        }
+    }
+    out
+}
+
+/// Cells without a value count as zero, as in Excel.
+fn height_at(n: Numbers, index: u64) -> f64 { finite_or_zero(n.at(index) ?? 0.0) }
+
+/// Which of `count` points are drawn.
+fn some_of(count: u64) -> Vec<u64> {
+    if count <= MAX_SURFACE_SIDE { return [i for i in 0..count] }
+    [i * (count - 1) / (MAX_SURFACE_SIDE - 1) for i in 0..MAX_SURFACE_SIDE]
+}
+
+fn lowest(corners: [Height]) -> f64 {
+    let low = std.f64.INFINITY
+    for c in corners { low = std.f64.min(low, c.v) }
+    low
+}
+
+fn highest(corners: [Height]) -> f64 {
+    let high = std.f64.NEG_INFINITY
+    for c in corners { high = std.f64.max(high, c.v) }
+    high
+}
+
+/// Draws the steps of four points next to each other into the path of each step.
+fn push_cell(corners: [Height; 4], steps: [Step], has_lines: bool, mut paths: Vec<drawing.Path>) {
+    let middle = Height { x: (corners[0].x + corners[2].x) / 2.0, y: (corners[0].y + corners[2].y) / 2.0, v: (corners[0].v + corners[1].v + corners[2].v + corners[3].v) / 4.0 }
+    let (low, high) = (lowest(corners), highest(corners))
+    for k in 0..steps.len() {
+        let level = steps[k].from
+        if k > 0 && high < level { return }
+        if has_lines {
+            if low >= level { continue }
+            for i in 0..4 {
+                let ends = above([corners[i], corners[(i + 1) % 4], middle], level)
+                push_level([corners[i], corners[(i + 1) % 4], middle], level, ends.len(), mut paths[k])
+            }
+            continue
+        }
+        // Each step goes on below the next one, so that nothing shows between them.
+        if k + 1 < steps.len() && low >= steps[k + 1].to { continue }
+        if k == 0 || low >= level {
+            push_polygon(mut paths[k], [(corners[0].x, corners[0].y), (corners[1].x, corners[1].y), (corners[2].x, corners[2].y), (corners[3].x, corners[3].y)], .Closed)
+            continue
+        }
+        for i in 0..4 {
+            let part = above([corners[i], corners[(i + 1) % 4], middle], level)
+            if part.len() > 2 { push_polygon(mut paths[k], part, .Closed) }
+        }
+    }
+}
+
+/// The line through a triangle at a height. `count` is the number of corners of the part above it.
+fn push_level(corners: [Height; 3], level: f64, count: u64, mut path: drawing.Path) {
+    if count < 3 { return }
+    let ends: Vec<(f64, f64)> = []
+    for i in 0..3 {
+        let (a, b) = (corners[i], corners[(i + 1) % 3])
+        if (a.v >= level) == (b.v >= level) { continue }
+        let p = a.between(b, level)
+        ends.push((p.x, p.y))
+    }
+    if ends.len() == 2 { push_polygon(mut path, ends, .Open) }
+}
+
+/// The room around a surface, and what is written there.
+struct SurfaceSide { style: drawing_text.TextStyle, names: Vec<str>, line: Line, is_shown: bool, is_reversed: bool }
+
+fn Chart.surface_side(c: Chart, axis: Option<u64>, move names: Vec<str>) -> SurfaceSide {
+    let .Some(i) = axis else { return SurfaceSide { style: c.style.clone(), names, line: Line {}, is_shown: false, is_reversed: false } }
+    let a: view Axis = c.axes[i]
+    SurfaceSide { style: a.style.clone(), names, line: a.line.clone(), is_shown: !a.is_deleted && a.labels != .None, is_reversed: a.is_reversed }
+}
+
+fn Chart.surface_axis(c: Chart, group: Group, kind: AxisKind) -> Option<u64> {
+    for i in 0..c.axes.len() { if group.axes.contains(c.axes[i].key) && c.axes[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+fn Pen.draw_surface(mut d: Pen, chart: Chart, g: u64, c: ChartRoom, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let group: view Group = chart.groups[g]
+    if group.series.is_empty() { return }
+    let across = chart.surface_side(chart.category_axis(group), chart.categories.clone())
+    let depth = chart.surface_axis(group, .Depth)
+    let up = chart.surface_side(depth, [s.name.clone() for s in group.series])
+    let area = chart.free_area(c)
+    let is_inner = if chart.plot_place is .Some(place) { place.is_inner && place.area(c.whole).is_some() } else { false }
+    // The titles are outside of the names.
+    let titles: Vec<(SetText, AxisKind)> = []
+    for i in 0..chart.axes.len() {
+        let a: view Axis = chart.axes[i]
+        if a.is_deleted || !group.axes.contains(a.key) { continue }
+        let .Some(title) = a.title else { continue }
+        let kind: AxisKind = if a.kind == .Date { .Category } else { a.kind }
+        titles.push((d.set_title(title, if kind == .Category { 0.0 } else { -90.0 }, drawing.Point.at(area.w * 0.8, area.h * 0.8)), kind))
+    }
+    let low = if across.is_shown { d.line_height(across.style) * 1.2 } else { 0.0 }
+    let wide = if up.is_shown { std.f64.min(d.widest_of(up.style, up.names), area.w * 0.3) } else { 0.0 }
+    let box = area
+    if !is_inner {
+        let half = if across.is_shown && !across.names.is_empty() { std.f64.min(d.width_of(across.style, cut_text(across.names[0], 200)) / 2.0, area.w * 0.08) } else { 0.0 }
+        let (left, right, under) = (half, std.f64.max(half, if wide > 0.0 { wide + 6.0 } else { 0.0 }), low)
+        for (set, kind) in titles { match kind { .Value => left += set.w + c.pad, .Depth => right += set.w + c.pad, _ => under += set.h + c.pad } }
+        box = drawing.Rect.new(area.x + left, area.y + up.style.size * 0.5, std.f64.max(area.w - left - right, 1.0), std.f64.max(area.h - under - up.style.size * 0.5, 1.0))
+    }
+    d.paint_box(chart.plot_look, box, mut out)
+    d.push_surface(chart, group, box, across, up, mut out)
+    d.paint_box(Look { line: across.line.clone() }, box, mut out)
+    for (set, kind) in titles {
+        let at = match kind {
+            .Value => drawing.Point.at(area.x, box.y + (box.h - set.h) / 2.0)
+            .Depth => drawing.Point.at(area.x + area.w - set.w, box.y + (box.h - set.h) / 2.0)
+            _ => drawing.Point.at(box.x + (box.w - set.w) / 2.0, area.y + area.h - set.h)
+        }
+        out.push(in_place(drawing.Transform.translate(at.x, at.y), set.ops.clone()))
+    }
+    if up.is_shown {
+        let step = label_steps(d.line_height(up.style), box.h, up.names.len())
+        for i in 0..up.names.len() {
+            if i % step != 0 { continue }
+            if !d.afford(LABEL_COST) { return }
+            let y = box.y + box.h * (1.0 - share_of(i, up.names.len(), up.is_reversed))
+            d.write(up.style, d.shortened(up.style, up.names[i], std.f64.max(wide, 1.0)), drawing.Point.at(box.x + box.w + 4.0, y), .Left, mut out)
+        }
+    }
+    if across.is_shown {
+        let widest = std.f64.min(d.widest_of(across.style, across.names), box.w * 0.25)
+        let step = label_steps(widest + across.style.size * 0.5, box.w, across.names.len())
+        let room = std.f64.max(box.w / std.num.max(across.names.len() - std.num.min(across.names.len(), 1), 1).to_f64() * step.to_f64() - 2.0, widest)
+        for i in 0..across.names.len() {
+            if i % step != 0 { continue }
+            if !d.afford(LABEL_COST) { return }
+            let text = d.shortened(across.style, across.names[i], room)
+            let half = d.width_of(across.style, text) / 2.0
+            let x = box.x + box.w * share_of(i, across.names.len(), across.is_reversed)
+            x = std.f64.max(std.f64.min(x, c.whole.x + c.whole.w - half), c.whole.x + half)
+            d.write(across.style, text, drawing.Point.at(x, box.y + box.h + low * 0.55), .Center, mut out)
+        }
+    }
+}
+
+/// Every how many of so many names one has room.
+fn label_steps(size: f64, room: f64, count: u64) -> u64 {
+    if count < 2 { return 1 }
+    std.num.max(std.f64.clamp(std.f64.ceil(size * (count - 1).to_f64() / std.f64.max(room, 1.0)), 1.0, 1e9).to_u64(), 1)
+}
+
+/// Where a point is from one side to the other.
+fn share_of(i: u64, count: u64, is_reversed: bool) -> f64 {
+    let share = if count < 2 { 0.5 } else { i.to_f64() / (count - 1).to_f64() }
+    if is_reversed { 1.0 - share } else { share }
+}
+
+/// Draws the colors or lines of the steps.
+fn Pen.push_surface(mut d: Pen, chart: Chart, group: Group, box: drawing.Rect, across: SurfaceSide, up: SurfaceSide, mut out: Vec<drawing.Op>) {
+    let steps = chart.surface_steps(group)
+    let (columns, rows) = (some_of(chart.categories.len()), some_of(group.series.len()))
+    if columns.is_empty() || steps.is_empty() { return }
+    if columns.len() < chart.categories.len() || rows.len() < group.series.len() { add_note(mut d.notes, "A surface chart shows only some of its many values.") }
+    // One row or column is as wide as the plot.
+    if columns.len() == 1 { columns.push(columns[0]) }
+    if rows.len() == 1 { rows.push(rows[0]) }
+    if !d.afford(columns.len() * rows.len() * POINT_COST * 4) { return }
+    let paths: Vec<drawing.Path> = Vec.filled(steps.len(), drawing.Path {})
+    let (w, h) = (box.w / (columns.len() - 1).to_f64(), box.h / (rows.len() - 1).to_f64())
+    for r in 1..rows.len() {
+        for k in 1..columns.len() {
+            let (left, right) = (box.x + (k - 1).to_f64() * w, box.x + k.to_f64() * w)
+            let (low, high) = (box.y + box.h - (r - 1).to_f64() * h, box.y + box.h - r.to_f64() * h)
+            if across.is_reversed {
+                left = box.x + box.w - (k - 1).to_f64() * w
+                right = left - w
+            }
+            if up.is_reversed {
+                low = box.y + (r - 1).to_f64() * h
+                high = low + h
+            }
+            let (near, far): (view Numbers, view Numbers) = (group.series[rows[r - 1]].values, group.series[rows[r]].values)
+            push_cell([
+                Height { x: left, y: low, v: height_at(near, columns[k - 1]) }, Height { x: right, y: low, v: height_at(near, columns[k]) }
+                Height { x: right, y: high, v: height_at(far, columns[k]) }, Height { x: left, y: high, v: height_at(far, columns[k - 1]) }
+            ], steps, group.is_wireframe, mut paths)
+        }
+    }
+    for i in 0..steps.len() {
+        if paths[i].segments.is_empty() { continue }
+        if !d.afford(paths[i].segments.len()) { return }
+        if group.is_wireframe {
+            let line = steps[i].look.line.clone()
+            if line.paint.is_none() { line = Line { paint: steps[i].look.fill.clone(), width: 1.0 } }
+            d.trace(line, paths[i], mut out)
+        } else { d.fill(steps[i].look.fill, paths[i], box, mut out) }
+    }
+}

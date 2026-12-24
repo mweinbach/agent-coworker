@@ -36,6 +36,7 @@ pub fn outer_id(layer: u64, own: str) -> str { if layer == 1 { "layout:$own" } e
 pub fn Drawer.draw(mut d: Drawer, mut deck: slide_files.Deck, part: str, number: u64, options: DrawOptions) -> DrawnSlide needs { drawing_fonts.FontFiles } fails { office_files.Error } {
     let chain = deck.chain(part)?
     d.begin()
+    d.take_fonts(deck)
     let slide = d.draw_slide(deck, chain, number, options)
     slide.notes = d.notes.all.clone()
     slide
@@ -44,12 +45,16 @@ pub fn Drawer.draw(mut d: Drawer, mut deck: slide_files.Deck, part: str, number:
 /// Draws the slide of a chain. The notes stay in the drawer.
 fn Drawer.draw_slide(mut d: Drawer, deck: slide_files.Deck, chain: slide_files.Chain, number: u64, options: DrawOptions) -> DrawnSlide needs { drawing_fonts.FontFiles } {
     d.spare = MAX_COPIES
+    // The numbers of parts go on from slide to slide.
+    d.tags.is_on = options.tags
     let r = slide_files.Reading.of(deck, chain)
     let size = deck.size()
     let page = drawing.Page { width: size.w, height: size.h }
     let background = d.background_of(r)
+    // What comes from the layout and the master is the same on many slides, and nobody wants to hear it again.
+    let (behind, own_ops): (Vec<drawing.Op>, Vec<drawing.Op>) = ([], [])
     let area = drawing.Rect.new(0.0, 0.0, size.w, size.h)
-    if area.to_path() is .Some(path) { d.fill(r, background, path, area, .Normal, mut page.ops) }
+    if area.to_path() is .Some(path) { d.fill(r, background, path, area, .Normal, mut behind) }
     let color = d.color_of(r, background) ?? drawing.WHITE
     let p = Painter { options: options.clone(), number, background, ids: slide_files.ShapeIds.new() }
     let layers = chain.layers()
@@ -58,12 +63,22 @@ fn Drawer.draw_slide(mut d: Drawer, deck: slide_files.Deck, chain: slide_files.C
         p.layer = count - 1 - i
         let layer = layers[p.layer]
         let own = r.at(layer.part)
+        d.tags.is_covered = p.layer > 0
         if slide_files.shape_tree(slide_files.root_of(deck.package.trees[layer.tree])) is .Some(tree) {
-            d.draw_tree(mut p, own, tree, Nest { space: slide_files.Space.root() }, mut page.ops)
+            let nest = Nest { space: slide_files.Space.root() }
+            if options.tags && p.layer == 0 { d.draw_tree(mut p, own, tree, nest, mut own_ops) } else { d.draw_tree(mut p, own, tree, nest, mut behind) }
         }
     }
+    d.tags.is_covered = false
+    if options.tags {
+        d.push_as(drawing.Tag.of(.Decoration), behind, mut page.ops)
+        d.push_as(drawing.Tag.of(.Section).number(number_in_deck(number)), own_ops, mut page.ops)
+    } else { page.ops = behind }
     DrawnSlide { page, shapes: p.shapes, background: color, words: p.words, marks: p.marks, outer: p.outer, notes: [], age: d.age }
 }
+
+/// Numbers of slides can start with 0, and parts are counted from 1.
+fn number_in_deck(number: u64) -> u64 { number + 1 }
 
 /// The first background of the slide, its layout and its master that can be drawn.
 fn Drawer.background_of(mut d: Drawer, r: slide_files.Reading) -> slide_files.Paint needs { drawing_fonts.FontFiles } {
@@ -99,6 +114,16 @@ fn Drawer.draw_shape(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
     let own = shape.id.clone()
     let from = out.len()
     p.paragraphs = []
+    let was_covered = d.tags.is_covered
+    if d.tags_steps() { if margin_tag(shape.placeholder) is .Some(tag) {
+        // Footers and numbers are the same on every slide.
+        let steps: Vec<drawing.Op> = []
+        d.tags.is_covered = true
+        d.draw_plain(mut p, r, e, nest, shape, mut steps)
+        d.tags.is_covered = was_covered
+        d.push_as(tag, steps, mut out)
+        return
+    } }
     if e.is("grpSp") { d.draw_group(mut p, r, e, nest, shape, mut out) }
         else if e.is("graphicFrame") { d.draw_frame(mut p, r, e, nest, shape, mut out) }
         else { d.draw_plain(mut p, r, e, nest, shape, mut out) }
@@ -136,10 +161,20 @@ fn Drawer.draw_group(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
     p.keep(shape)
     if own is .Some(properties) { if slide_files.Paint.child(r, mut d.notes, properties, .None) is .Some(paint) { inner.fill = .Some(d.settled(r, paint)) } }
     let ops: Vec<drawing.Op> = []
-    d.push_link(r, e, placed, mut ops)
+    let about = slide_files.description(e)
+    let was_covered = d.tags.is_covered
+    // A group with a description is one picture.
+    let is_one = d.tags_steps() && (about.is_decorative || !about.words.is_empty())
+    d.push_link(r, e, about, placed, mut ops)
+    d.tags.is_covered = was_covered || is_one
     d.draw_tree(mut p, r, e, inner, mut ops)
-    if own is .Some(properties) { if properties.child("effectLst") is .Some(effects) { if !effects.is_empty() { d.push_effects(r, effects, ops, placed.rect, mut out) } } }
-    for op in move ops { out.push(op) }
+    d.tags.is_covered = was_covered
+    if own is .Some(properties) { if properties.child("effectLst") is .Some(effects) { if !effects.is_empty() {
+        let shadows: Vec<drawing.Op> = []
+        d.push_effects(r, effects, ops, placed.rect, mut shadows)
+        d.push_as(drawing.Tag.of(.Decoration), shadows, mut out)
+    } } }
+    if is_one { d.push_as(seen_as(about, "group").tag(), ops, mut out) } else { out.append_move(ops) }
 }
 
 /// Draws a shape, picture or line.
@@ -167,6 +202,7 @@ fn Drawer.draw_plain(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
             p.words = .Some(slide_files.Words.read(r, mut d.notes, body, settings, area))
         }
         if body is .Some(own) {
+            d.tags.role = if shape.placeholder is .Some(place) { if place.role() == .Title { .Title } else { .Body } } else { .Body }
             let (text, steps) = d.draw_text(p, r, look, own, settings)
             shape.text = .Some(fit_of(text, placed.rect))
             if !hides && !steps.is_empty() {
@@ -177,17 +213,27 @@ fn Drawer.draw_plain(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
     }
     let has_words = if shape.text is .Some(fit) { !fit.is_empty } else { false }
     if p.options.prompts && shape.placeholder.is_some() && !has_words && !e.is("pic") && !hides { d.push_prompt(p, r, look, mut out) }
+    let shadows: Vec<drawing.Op> = []
     if look.effects(r) is .Some(effects) {
         // Text casts the shadow when nothing else is there to.
-        if !ops.is_empty() { d.push_effects(r, effects, ops, placed.bounds(), mut out) }
-            else if !text_ops.is_empty() { d.push_effects(r, effects, text_ops, placed.bounds(), mut out) }
+        if !ops.is_empty() { d.push_effects(r, effects, ops, placed.bounds(), mut shadows) }
+            else if !text_ops.is_empty() { d.push_effects(r, effects, text_ops, placed.bounds(), mut shadows) }
     }
+    d.push_as(drawing.Tag.of(.Decoration), shadows, mut out)
     shape.kind = look.kind()
     if d.color_of(r, look.fill) is .Some(color) { if color.a > 0 { shape.fill = .Some(color) } }
     shape.has_line = look.line.is_visible()
-    for op in move ops { out.push(op) }
-    // Links on words come later, so they win over that of the shape.
-    d.push_link(r, e, placed, mut out)
+    let about = slide_files.description(e)
+    if has_words {
+        // Its box is only behind the words, unless somebody says what it shows.
+        d.push_as((if about.words.is_empty() || about.is_decorative { SeenAs.Decoration } else { SeenAs.Figure(about.words.clone()) }).tag(), ops, mut out)
+        // Links on words come later, so they win over that of the shape.
+        d.push_link(r, e, about, placed, mut out)
+    } else {
+        let kind = if look.fill is .Picture(_) { "picture" } else { shape.kind.clone() }
+        if !ops.is_empty() { d.push_link(r, e, about, placed, mut ops) } else { d.push_link(r, e, about, placed, mut out) }
+        d.push_as(seen_as(about, kind).tag(), ops, mut out)
+    }
     for op in move text_ops { out.push(op) }
     p.keep(shape)
 }
@@ -242,10 +288,14 @@ fn Drawer.draw_frame(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
     shape.placed = placed
     let area = drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h)
     let local: Vec<drawing.Op> = []
+    let about = slide_files.description(e)
+    // What it is as a whole. A table and a diagram without a description have parts instead.
+    let whole: Option<drawing.Tag> = if d.tags_steps() { .Some(seen_as(about, "frame").tag()) } else { .None }
     match frame.content {
         .Table(tbl) => {
             shape.kind = "table"
-            let made = d.draw_table(r, tbl, area.w, slide_files.Fields { slide_number: .Some(p.number) }, p.wanted(shape.id), mut local)
+            let made = d.draw_table(r, tbl, area.w, slide_files.Fields { slide_number: .Some(p.number) }, p.wanted(shape.id), about.words, mut local)
+            whole = .None
             if made.words is .Some(own) {
                 let words = own.clone()
                 words.area.x += placed.rect.x
@@ -260,14 +310,29 @@ fn Drawer.draw_frame(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
         }
         .Chart(part) => {
             shape.kind = "chart"
-            if part is .Some(own) { d.draw_chart(r, own, area.w, area.h, mut local) } else { push_missing(area, mut local) }
+            if part is .Some(own) {
+                let words = d.draw_chart(mut p, r, own, nest, area.w, area.h, mut local)
+                if about.words.is_empty() && !about.is_decorative { whole = .Some(drawing.Tag.of(.Figure).describe(words)) }
+            } else { push_missing(area, mut local) }
         }
         .Diagram(part) => {
             shape.kind = "diagram"
-            if part is .Some(own) { d.draw_diagram(mut p, r, own, nest, placed, mut out) } else {
+            let was_covered = d.tags.is_covered
+            let is_one = about.is_decorative || !about.words.is_empty()
+            if is_one { d.tags.is_covered = true }
+            if part is .Some(own) {
+                let steps: Vec<drawing.Op> = []
+                d.draw_diagram(mut p, r, own, nest, placed, mut steps)
+                d.tags.is_covered = was_covered
+                if is_one { d.push_as(seen_as(about, "diagram").tag(), steps, mut out) } else { out.append_move(steps) }
+            } else {
                 let nodes = r.nodes_in(e)
-                if nodes.is_empty() { push_missing(area, mut local) } else { d.draw_nodes(r, nodes, area, mut local) }
+                if nodes.is_empty() { push_missing(area, mut local) } else {
+                    d.draw_nodes(r, nodes, area, mut local)
+                    if !is_one { whole = .None }
+                }
             }
+            d.tags.is_covered = was_covered
         }
         .Object(paint) => {
             shape.kind = "object"
@@ -278,8 +343,9 @@ fn Drawer.draw_frame(mut d: Drawer, mut p: Painter, r: slide_files.Reading, e: s
             } else if area.to_path() is .Some(path) { d.fill(r, picture, path, area, .Normal, mut local) }
         }
     }
-    if !local.is_empty() { out.push(drawing_charts.in_place(placed.transform(), local)) }
-    d.push_link(r, e, placed, mut out)
+    let steps: Vec<drawing.Op> = if local.is_empty() { [] } else { [drawing_charts.in_place(placed.transform(), local)] }
+    d.push_link(r, e, about, placed, mut steps)
+    if whole is .Some(tag) { d.push_as(tag, steps, mut out) } else { out.append_move(steps) }
     p.keep(shape)
 }
 
@@ -308,9 +374,9 @@ fn Drawer.draw_diagram(mut d: Drawer, mut p: Painter, r: slide_files.Reading, pa
 }
 
 /// The area to click of a shape, picture or group that has a link itself.
-fn Drawer.push_link(mut d: Drawer, r: slide_files.Reading, e: slide_files.Element, placed: slide_files.Placed, mut out: Vec<drawing.Op>) {
+fn Drawer.push_link(mut d: Drawer, r: slide_files.Reading, e: slide_files.Element, about: office_files.Description, placed: slide_files.Placed, mut out: Vec<drawing.Op>) {
     let .Some(url) = slide_files.shape_link(r, mut d.notes, e) else { return }
-    out.push(drawing_charts.in_place(placed.transform(), [.Link(drawing.LinkOp { rect: drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h), url })]))
+    out.push(drawing_charts.in_place(placed.transform(), [.Link(drawing.LinkOp { rect: drawing.Rect.new(0.0, 0.0, placed.rect.w, placed.rect.h), url, text: if d.tags.is_on { link_words(e, about) } else { "" } })]))
 }
 
 /// A light frame with a cross, where something can't be drawn.

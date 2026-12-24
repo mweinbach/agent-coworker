@@ -1,0 +1,110 @@
+/// What the author of a presentation wants others not to do. It guards against mistakes and hides nothing, as any program can
+/// read and change the file.
+namespace slide_files
+
+/// Files may ask for more rounds than this, which would take minutes.
+const MAX_SPINS: u64 = 2_000_000
+/// Longer passwords can't be typed in PowerPoint.
+const MAX_PASSWORD: u64 = 255
+
+@derive(Copy, Eq)
+enum HashKind { Md5, Sha1, Sha256, Sha384, Sha512, Unknown }
+
+/// What a file keeps of the password that somebody needs to change it.
+pub struct WritePassword { kind: HashKind, hash: Vec<u8>, salt: Vec<u8>, spins: u64 }
+
+/// How the author of a file wants it to be treated.
+pub struct Guard {
+    /// The file can only be saved under another name without this password (`p:modifyVerifier`).
+    pub password: Option<WritePassword> = .None
+    /// The author marked the presentation as final.
+    pub is_final: bool = false
+    pub is_signed: bool = false
+}
+
+/// What the author of the deck wants. A file that is damaged there says nothing.
+pub fn Deck.guard(deck: Deck) -> Guard {
+    let out = Guard { is_final: is_true(deck.package.custom_property("_MarkAsFinal")), is_signed: deck.package.is_signed() }
+    let x: view office_files.Xml = deck.package.trees[deck.main_tree]
+    let .Some(node) = x.child(x.root(), "modifyVerifier") else { return out }
+    // One set of attributes is that of PowerPoint, and the other one that of the strict format.
+    let (is_new, name) = (x.has_attr(node, "hashValue") || x.has_attr(node, "algorithmName"), x.attr(node, "algorithmName") ?? "")
+    let kind: HashKind = if is_new { match std.text.ascii_upper_str(name.trim()).replace("-", "") {
+        "MD5" => .Md5
+        "SHA1" => .Sha1
+        "SHA256" => .Sha256
+        "SHA384" => .Sha384
+        "SHA512" => .Sha512
+        _ => .Unknown
+    } } else { match (x.attr(node, "cryptAlgorithmSid") ?? "").trim() {
+        "3" => .Md5
+        "4" => .Sha1
+        "12" => .Sha256
+        "13" => .Sha384
+        "14" => .Sha512
+        _ => .Unknown
+    } }
+    let spins = (x.attr(node, if is_new { "spinValue" } else { "spinCount" }) ?? x.attr(node, "spinCount") ?? "0").trim().clone()
+    out.password = .Some(WritePassword {
+        kind, hash: base64_in(x, node, if is_new { "hashValue" } else { "hashData" }), salt: base64_in(x, node, if is_new { "saltValue" } else { "saltData" }),
+        // A count that can't be read is one that is too large.
+        spins: std.num.parse_u64(spins) catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX },
+    })
+    out
+}
+
+fn is_true(text: str) -> bool { text == "1" || std.text.ascii_lower_str(text) == "true" }
+
+fn base64_in(x: office_files.Xml, node: office_files.NodeId, name: str) -> Vec<u8> {
+    std.enc.base64_decode_vec((x.attr(node, name) ?? "").trim(), .Standard) catch { std.Malformed { .. } => [] }
+}
+
+/// The wishes of the author in sentences, for the app to show and for models. Empty when there are none.
+pub fn Guard.describe(g: Guard) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.password.is_some() { out.push("The author set a password for changing this file. Without it, changes go into a copy.") }
+    if g.is_final { out.push("The author marked this presentation as final.") }
+    if g.is_signed { out.push("This presentation is digitally signed. Any change breaks the signature.") }
+    out
+}
+
+fn hash_once(kind: HashKind, first: [u8], second: [u8]) -> Vec<u8> {
+    let all = std.bytes.Bytes.with_capacity(first.len() + second.len())
+    all.push_bytes(first)
+    all.push_bytes(second)
+    match kind {
+        .Md5 => std.crypto.md5(all).to_vec()
+        .Sha1 => {
+            let h = std.crypto.Sha1.new()
+            h.update(all)
+            h.finish().to_vec()
+        }
+        .Sha256 => std.crypto.sha256(all).to_vec()
+        .Sha384 => {
+            let h = std.crypto.Sha384.new()
+            h.update(all)
+            h.finish().to_vec()
+        }
+        .Sha512 => {
+            let h = std.crypto.Sha512.new()
+            h.update(all)
+            h.finish().to_vec()
+        }
+        .Unknown => []
+    }
+}
+
+/// Whether a text is this password. It fails when nobody can tell, or when that would take too long.
+pub fn WritePassword.fits(p: WritePassword, text: str) -> bool fails { office_files.Error } {
+    if p.kind == .Unknown || p.hash.is_empty() { fail office_files.Error { message: "The password is kept in a way that cannot be checked here." } }
+    if p.spins > MAX_SPINS { fail office_files.Error { message: "Checking the password would take too long, because the file asks for ${p.spins} rounds." } }
+    if std.text.char_count(text) > MAX_PASSWORD { return false }
+    let units = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(text) { units.push_u16_le(unit) }
+    let hash = hash_once(p.kind, p.salt, units)
+    for round in 0..p.spins {
+        let count = [(round & 0xff).to_u8(), (round >> 8 & 0xff).to_u8(), (round >> 16 & 0xff).to_u8(), (round >> 24 & 0xff).to_u8()]
+        hash = hash_once(p.kind, hash, count)
+    }
+    std.bytes.eq(hash, p.hash)
+}

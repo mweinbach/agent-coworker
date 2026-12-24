@@ -1,0 +1,483 @@
+/// Reads the filters of SVG: the element `filter` with its steps, and the functions that CSS has for the simple ones.
+namespace drawing_pictures
+
+/// What a step works on.
+@derive(Copy, Eq, Show)
+enum FilterInput {
+    Source
+    SourceAlpha
+    /// Nothing at all, such as what is behind the drawing.
+    Nothing
+    /// What an earlier step has made.
+    Step(u64)
+}
+
+/// Sizes are in the units of the element.
+enum FilterWork {
+    Same
+    /// Something is wrong with the step, so that it makes nothing.
+    Empty
+    Mix(drawing.Blend)
+    Compose(drawing_raster.Compose)
+    Recolor([f64; 20])
+    Adjust(Vec<drawing_raster.Change>)
+    Convolve(drawing_raster.Kernel)
+    Light(drawing_raster.Surface)
+    Displace { scale: [f64; 2], parts: [u64; 2] }
+    Shadow { offset: [f64; 2], blur: [f64; 2], color: drawing.Color }
+    Flood(drawing.Color)
+    Blur([f64; 2])
+    /// The picture or the element that this one names.
+    Image(u64)
+    Merge
+    Grow { by: [f64; 2], thicker: bool }
+    Move([f64; 2])
+    Tile
+    Noise(drawing_raster.Noise)
+}
+
+struct FilterStep {
+    work: FilterWork
+    inputs: Vec<FilterInput> = []
+    /// `x`, `y`, `width` and `height` where the step says them.
+    area: [Option<f64>; 4] = [.None, .None, .None, .None]
+    linear: bool = false
+}
+
+/// The steps of a filter, and the area that it may draw on, if it has one.
+struct Filter { steps: Vec<FilterStep>, bounds: Option<Extent> = .None }
+
+/// More steps than any real filter has.
+const MAX_FILTER_STEPS: u64 = 200
+const MAX_KERNEL: f64 = 1024.0
+
+const PLAIN_COLORS: [f64; 20] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+/// The numbers of a filter, which can be parts of the box of the element.
+struct FilterUnits { tree: view Tree, units: Units, box: Extent, view: drawing.Rect }
+
+fn FilterUnits.scale(u: FilterUnits, axis: Axis) -> f64 {
+    if u.units == .User { return 1.0 }
+    full_length(u.box.rect(), axis)
+}
+
+/// Two sizes, of which the second one is like the first if it's missing.
+fn FilterUnits.pair(u: FilterUnits, node: u64, name: str) -> [f64; 2] {
+    let all = numbers(u.tree.value(node, name) ?? "")
+    if all.is_empty() { return [0.0, 0.0] }
+    [all[0] * u.scale(.X), (if all.len() > 1 { all[1] } else { all[0] }) * u.scale(.Y)]
+}
+
+fn FilterUnits.offset(u: FilterUnits, node: u64, usual: f64) -> [f64; 2] {
+    [u.tree.number_or(node, "dx", usual) * u.scale(.X), u.tree.number_or(node, "dy", usual) * u.scale(.Y)]
+}
+
+/// A place along an axis.
+fn FilterUnits.place(u: FilterUnits, node: u64, name: str, axis: Axis) -> f64 {
+    let n = u.tree.number_or(node, name, 0.0) * u.scale(axis)
+    if u.units == .User { return n }
+    n + match axis { .X => u.box.l, .Y => u.box.t, .Both => 0.0 }
+}
+
+fn FilterUnits.area(u: FilterUnits, node: u64) -> [Option<f64>; 4] {
+    let out: [Option<f64>; 4] = [.None, .None, .None, .None]
+    let names: [(str, Axis); 4] = [("x", .X), ("y", .Y), ("width", .X), ("height", .Y)]
+    for i in 0..4 {
+        let (name, axis) = names[i]
+        if !u.tree.has(node, name) { continue }
+        let n = in_units(u.tree.value(node, name), Length { n: 0.0 }, u.units, u.view, axis)
+        if u.units == .Box {
+            n *= u.scale(axis)
+            if name == "x" { n += u.box.l }
+            if name == "y" { n += u.box.t }
+        }
+        out[i] = .Some(n)
+    }
+    out
+}
+
+fn Tree.number_or(t: Tree, node: u64, name: str, usual: f64) -> f64 {
+    let .Some(text) = t.value(node, name) else { return usual }
+    let all = numbers(text)
+    if all.is_empty() { usual } else { all[0] }
+}
+
+/// `flood-color` or `lighting-color`, with its opacity.
+fn Tree.filter_color(t: Tree, node: u64, name: str, usual: drawing.Color) -> drawing.Color {
+    let color = usual
+    if t.own(node, name) is .Some(text) {
+        let text = text.to_owned()
+        color = if lowercase(text) == "currentcolor" { t.style_at(node, drawing.Rect.new(0.0, 0.0, 100.0, 100.0)).color } else { color_of(text) ?? color }
+    }
+    let opacity: f64 = 1.0
+    if name == "flood-color" && t.own(node, "flood-opacity") is .Some(text) { opacity = opacity_of(text.to_owned()) ?? 1.0 }
+    paler(color, opacity)
+}
+
+/// Whether light adds up as in the real world in this step, which is usual.
+fn Tree.is_linear(t: Tree, node: u64) -> bool {
+    let at = node
+    loop {
+        if t.get(at, "color-interpolation-filters") is .Some(text) { if text != "inherit" { return text != "sRGB" } }
+        if at == 0 { return true }
+        at = t.nodes[at].parent
+    }
+    true
+}
+
+/// The input that a step names. A name that nobody has given means the step before.
+fn input_of(name: str, names: [(str, u64)], before: u64) -> FilterInput {
+    match name {
+        "SourceGraphic" => return .Source
+        "SourceAlpha" => return .SourceAlpha
+        "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint" => return .Nothing
+        _ => {}
+    }
+    if !name.is_empty() { for i in 0..names.len { if names[names.len - 1 - i].0 == name { return .Step(names[names.len - 1 - i].1) } } }
+    if before == 0 { .Source } else { .Step(before - 1) }
+}
+
+/// Nothing if there is no such filter, or none that can be used.
+fn Tree.filter(t: Tree, node: u64, box: Extent, view: drawing.Rect) -> Option<Filter> {
+    if t.nodes[node].name != "filter" { return .None }
+    let kinds: [str; 1] = ["filter"]
+    let owner = node
+    for _ in 0..64 {
+        if t.nodes[owner].name != "filter" { return .None }
+        if !t.nodes[owner].children.is_empty() { break }
+        owner = t.linked(owner)?
+    }
+    let units = units_of(t.lent(node, "filterUnits", kinds), .Box)
+    if units == .Box && !has_size(box) { return .None }
+    let bounds = drawing.Rect.new(
+        in_units(t.lent(node, "x", kinds), percent(-10.0), units, view, .X), in_units(t.lent(node, "y", kinds), percent(-10.0), units, view, .Y),
+        in_units(t.lent(node, "width", kinds), percent(120.0), units, view, .X), in_units(t.lent(node, "height", kinds), percent(120.0), units, view, .Y),
+    )
+    if !(bounds.w > 0.0 && bounds.h > 0.0) { return .None }
+    let area = extent_of(bounds)
+    if units == .Box { area = area.moved(box.unit()) }
+    let u = FilterUnits { tree: t, units: units_of(t.lent(node, "primitiveUnits", kinds), .User), box, view }
+    if u.units == .Box && !has_size(box) { return .None }
+    let steps: Vec<FilterStep> = []
+    let names: Vec<(str, u64)> = []
+    for child in t.nodes[owner].children.view_of() {
+        if !t.nodes[child].name.starts_with("fe") { continue }
+        if steps.len() >= MAX_FILTER_STEPS { return .Some(Filter { steps: [] }) }
+        let n = steps.len()
+        let inputs: Vec<FilterInput> = []
+        match t.nodes[child].name {
+            "feFlood" | "feImage" | "feTurbulence" => {}
+            "feMerge" => for part in t.nodes[child].children.view_of() {
+                if t.nodes[part].name == "feMergeNode" && inputs.len() < MAX_FILTER_STEPS { inputs.push(input_of(t.value(part, "in") ?? "", names, n)) }
+            }
+            "feBlend" | "feComposite" | "feDisplacementMap" => { for name in ["in", "in2"] { inputs.push(input_of(t.value(child, name) ?? "", names, n)) } }
+            _ => inputs.push(input_of(t.value(child, "in") ?? "", names, n))
+        }
+        if t.value(child, "result") is .Some(name) { names.push((name, n)) }
+        steps.push(FilterStep { work: u.work(child), inputs, area: u.area(child), linear: t.is_linear(child) })
+    }
+    if steps.is_empty() { return .None }
+    .Some(Filter { steps, bounds: .Some(area) })
+}
+
+fn FilterUnits.work(u: FilterUnits, node: u64) -> FilterWork {
+    let t = u.tree
+    match t.nodes[node].name {
+        "feBlend" => .Mix(blend_of(t.value(node, "mode") ?? ""))
+        "feColorMatrix" => .Recolor(t.color_matrix(node))
+        "feComponentTransfer" => {
+            let all: Vec<drawing_raster.Change> = [.Same, .Same, .Same, .Same]
+            for part in t.nodes[node].children.view_of() {
+                let at: u64 = match t.nodes[part].name { "feFuncR" => 0, "feFuncG" => 1, "feFuncB" => 2, "feFuncA" => 3, _ => continue }
+                all[at] = t.transfer(part)
+            }
+            .Adjust(all)
+        }
+        "feComposite" => .Compose(match t.value(node, "operator") ?? "" {
+            "in" => .In
+            "out" => .Out
+            "atop" => .Atop
+            "xor" => .Xor
+            "lighter" => .Lighter
+            "arithmetic" => .Arithmetic([t.number_or(node, "k1", 0.0), t.number_or(node, "k2", 0.0), t.number_or(node, "k3", 0.0), t.number_or(node, "k4", 0.0)])
+            _ => .Over
+        })
+        "feConvolveMatrix" => if t.kernel(node) is .Some(k) { .Convolve(k) } else { .Empty }
+        "feDiffuseLighting" | "feSpecularLighting" => if u.surface(node) is .Some(s) { .Light(s) } else { .Empty }
+        "feDisplacementMap" => {
+            let scale = t.number_or(node, "scale", 0.0)
+            .Displace { scale: [scale * u.scale(.X), scale * u.scale(.Y)], parts: [t.color_part(node, "xChannelSelector"), t.color_part(node, "yChannelSelector")] }
+        }
+        "feDropShadow" => {
+            let blur = if t.has(node, "stdDeviation") { u.pair(node, "stdDeviation") } else { [2.0 * u.scale(.X), 2.0 * u.scale(.Y)] }
+            .Shadow { offset: u.offset(node, 2.0), blur, color: t.filter_color(node, "flood-color", drawing.BLACK) }
+        }
+        "feFlood" => .Flood(t.filter_color(node, "flood-color", drawing.BLACK))
+        "feGaussianBlur" => .Blur(u.pair(node, "stdDeviation"))
+        "feImage" => .Image(node)
+        "feMerge" => .Merge
+        "feMorphology" => .Grow { by: u.pair(node, "radius"), thicker: (t.value(node, "operator") ?? "") == "dilate" }
+        "feOffset" => .Move(u.offset(node, 0.0))
+        "feTile" => .Tile
+        "feTurbulence" => {
+            let all = numbers(t.value(node, "baseFrequency") ?? "")
+            let across = if all.is_empty() { 0.0 } else { all[0] }
+            let down = if all.len() > 1 { all[1] } else { across }
+            if across < 0.0 || down < 0.0 { return .Empty }
+            // More octaves are finer than any pixel.
+            let octaves = std.f64.clamp(t.number_or(node, "numOctaves", 1.0), 0.0, 10.0).to_u64()
+            let fits: Option<drawing.Rect> = if (t.value(node, "stitchTiles") ?? "") == "stitch" { .Some(drawing.Rect.new(0.0, 0.0, 0.0, 0.0)) } else { .None }
+            .Noise(drawing_raster.Noise { across, down, octaves, seed: t.number_or(node, "seed", 0.0), is_soft: (t.value(node, "type") ?? "") == "fractalNoise", fits })
+        }
+        _ => .Same
+    }
+}
+
+fn Tree.color_part(t: Tree, node: u64, name: str) -> u64 { match t.value(node, name) ?? "" { "R" => 0, "G" => 1, "B" => 2, _ => 3 } }
+
+/// Red, green and blue mixed so that colors get `1 - s` duller. More than 1 makes them louder.
+fn saturated(s: f64) -> [f64; 20] {
+    [
+        0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+        0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+        0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+/// Every hue moved around the circle.
+fn turned_hue(degrees: f64) -> [f64; 20] {
+    let (c, s) = (std.f64.cos(degrees * std.f64.PI / 180.0), std.f64.sin(degrees * std.f64.PI / 180.0))
+    [
+        0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928, 0.0, 0.0,
+        0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283, 0.0, 0.0,
+        0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]
+}
+
+/// Red, green and blue multiplied and moved.
+fn same_for_all(by: f64, start: f64) -> [f64; 20] {
+    let m = PLAIN_COLORS
+    for i in 0..3 {
+        m[i * 6] = by
+        m[i * 5 + 4] = start
+    }
+    m
+}
+
+fn Tree.color_matrix(t: Tree, node: u64) -> [f64; 20] {
+    let values = numbers(t.value(node, "values") ?? "")
+    match t.value(node, "type") ?? "" {
+        "saturate" => saturated(if values.len() == 1 { values[0] } else { 1.0 })
+        "hueRotate" => turned_hue(if values.len() == 1 { values[0] } else { 0.0 })
+        "luminanceToAlpha" => {
+            let m: [f64; 20] = [0.0; 20]
+            m[15] = 0.2125
+            m[16] = 0.7154
+            m[17] = 0.0721
+            m
+        }
+        _ => {
+            let m = PLAIN_COLORS
+            if values.len() == 20 { for i in 0..20 { m[i] = values[i] } }
+            m
+        }
+    }
+}
+
+fn Tree.transfer(t: Tree, node: u64) -> drawing_raster.Change {
+    let values = numbers(t.value(node, "tableValues") ?? "")
+    match t.value(node, "type") ?? "" {
+        "table" => .Table(values)
+        "discrete" => .Steps(values)
+        "linear" => .Line { slope: t.number_or(node, "slope", 1.0), start: t.number_or(node, "intercept", 0.0) }
+        "gamma" => .Power { factor: t.number_or(node, "amplitude", 1.0), exponent: t.number_or(node, "exponent", 1.0), offset: t.number_or(node, "offset", 0.0) }
+        _ => .Same
+    }
+}
+
+fn Tree.kernel(t: Tree, node: u64) -> Option<drawing_raster.Kernel> {
+    let order = numbers(t.value(node, "order") ?? "3")
+    if order.is_empty() { return .None }
+    let (w, h) = (order[0], if order.len() > 1 { order[1] } else { order[0] })
+    if !(w >= 1.0 && h >= 1.0 && w * h <= MAX_KERNEL) || w != std.f64.floor(w) || h != std.f64.floor(h) { return .None }
+    let (across, down) = (w.to_u64(), h.to_u64())
+    let weights = numbers(t.value(node, "kernelMatrix")?)
+    if weights.len() != across * down { return .None }
+    let sum: f64 = 0.0
+    for v in weights { sum += v }
+    let divisor = t.number_or(node, "divisor", 0.0)
+    if divisor == 0.0 { divisor = if sum == 0.0 { 1.0 } else { sum } }
+    let (x, y) = (t.number_or(node, "targetX", (across / 2).to_f64()), t.number_or(node, "targetY", (down / 2).to_f64()))
+    if !(x >= 0.0 && y >= 0.0 && x < w && y < h) { return .None }
+    .Some(drawing_raster.Kernel {
+        across, down, weights, divisor, bias: t.number_or(node, "bias", 0.0), target_x: x.to_u64(), target_y: y.to_u64(), step: 1.0,
+        edge: match t.value(node, "edgeMode") ?? "" { "wrap" => .Wrap, "none" => .None, _ => .Duplicate },
+        keeps_alpha: (t.value(node, "preserveAlpha") ?? "") == "true",
+    })
+}
+
+/// The light on a surface, with places in the units of the element.
+fn FilterUnits.surface(u: FilterUnits, node: u64) -> Option<drawing_raster.Surface> {
+    let t = u.tree
+    let light: Option<drawing_raster.Light> = .None
+    for part in t.nodes[node].children.view_of() {
+        let at: [f64; 3] = [u.place(part, "x", .X), u.place(part, "y", .Y), u.place(part, "z", .Both)]
+        match t.nodes[part].name {
+            "feDistantLight" => {
+                let (a, e) = (t.number_or(part, "azimuth", 0.0) * std.f64.PI / 180.0, t.number_or(part, "elevation", 0.0) * std.f64.PI / 180.0)
+                light = .Some(.Far([std.f64.cos(a) * std.f64.cos(e), std.f64.sin(a) * std.f64.cos(e), std.f64.sin(e)]))
+            }
+            "fePointLight" => { light = .Some(.Point(at)) }
+            "feSpotLight" => {
+                let to: [f64; 3] = [u.place(part, "pointsAtX", .X), u.place(part, "pointsAtY", .Y), u.place(part, "pointsAtZ", .Both)]
+                let cone = if t.has(part, "limitingConeAngle") { std.f64.cos(std.f64.min(std.f64.abs(t.number_or(part, "limitingConeAngle", 90.0)), 90.0) * std.f64.PI / 180.0) } else { 0.0 }
+                light = .Some(.Spot { from: at, to, focus: std.f64.max(t.number_or(part, "specularExponent", 1.0), 0.0), cone })
+            }
+            _ => continue
+        }
+        break
+    }
+    let is_shiny = t.nodes[node].name == "feSpecularLighting"
+    .Some(drawing_raster.Surface {
+        light: light?, color: t.filter_color(node, "lighting-color", drawing.WHITE), height: t.number_or(node, "surfaceScale", 1.0),
+        strength: std.f64.max(t.number_or(node, if is_shiny { "specularConstant" } else { "diffuseConstant" }, 1.0), 0.0),
+        shine: if is_shiny { .Some(std.f64.clamp(t.number_or(node, "specularExponent", 1.0), 1.0, 128.0)) } else { .None },
+    })
+}
+
+fn blend_of(name: str) -> drawing.Blend {
+    match name.trim() {
+        "multiply" => .Multiply
+        "screen" => .Screen
+        "overlay" => .Overlay
+        "darken" => .Darken
+        "lighten" => .Lighten
+        "color-dodge" => .ColorDodge
+        "color-burn" => .ColorBurn
+        "hard-light" => .HardLight
+        "soft-light" => .SoftLight
+        "difference" => .Difference
+        "exclusion" => .Exclusion
+        "hue" => .Hue
+        "saturation" => .Saturation
+        "color" => .Color
+        "luminosity" => .Luminosity
+        _ => .Normal
+    }
+}
+
+/// The parts of a list, without those of the parentheses in it. Such as `2px`, `rgb(1, 2, 3)`.
+fn filter_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (start, depth): (u64, u64) = (0, 0)
+    for i in 0..text.len() + 1 {
+        let c = if i < text.len() { text.byte(i) } else { ' ' }
+        if c == '(' { depth += 1 }
+        if c == ')' && depth > 0 { depth -= 1 }
+        if i == text.len() || (depth == 0 && is_space(c)) {
+            if i > start { out.push(text[start..i].clone()) }
+            start = i + 1
+        } else if c == ')' && depth == 0 {
+            out.push(text[start..i + 1].clone())
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// A part of the property `filter`: a filter of the file, or steps for functions of CSS.
+enum FilterPart { Link(str), Steps(Vec<FilterStep>) }
+
+/// The parts of `filter`. Nothing if a part of it is wrong, so that all of it doesn't count.
+fn filter_parts(text: str, style: Style) -> Option<Vec<FilterPart>> {
+    let out: Vec<FilterPart> = []
+    for word in filter_words(text) {
+        if word.starts_with("url(") {
+            out.push(.Link(url_name(word) ?? ""))
+            continue
+        }
+        let work = function_work(word, style)?
+        let step = FilterStep { work, inputs: [.Source] }
+        let last = out.len()
+        if last > 0 && out[last - 1] is .Steps(_) {
+            let .Steps(before) = std.mem.replace(mut out[last - 1], FilterPart.Steps([])) else { return .None }
+            let steps = move before
+            if steps.len() >= MAX_FILTER_STEPS { return .None }
+            step.inputs = [.Step(steps.len() - 1)]
+            steps.push(move step)
+            out[last - 1] = .Steps(move steps)
+        } else {
+            if last >= 20 { return .None }
+            let steps: Vec<FilterStep> = []
+            steps.push(move step)
+            out.push(.Steps(move steps))
+        }
+    }
+    .Some(out)
+}
+
+/// The step for a function such as `blur(2px)`.
+fn function_work(word: str, style: Style) -> Option<FilterWork> {
+    let open = find_in(word, "(")?
+    if !word.ends_with(")") { return .None }
+    let inner = word[open + 1..word.len() - 1].trim()
+    let name = lowercase(word[0..open])
+    if name == "blur" {
+        let l = if inner.is_empty() { Length { n: 0.0 } } else { length_of(inner)? }
+        let size = l.pixels(0.0, style.font_size)
+        return if size >= 0.0 && l.unit != .Percent { .Some(.Blur([size, size])) } else { .None }
+    }
+    if name == "drop-shadow" {
+        let sizes: Vec<f64> = []
+        let color = style.color
+        let has_color = false
+        for part in filter_words(inner) {
+            if length_of(part) is .Some(l) { sizes.push(l.pixels(0.0, style.font_size)); continue }
+            if has_color { return .None }
+            has_color = true
+            if lowercase(part) != "currentcolor" { color = color_of(part)? }
+        }
+        if sizes.len() < 2 || sizes.len() > 3 { return .None }
+        let blur = if sizes.len() == 3 { sizes[2] } else { 0.0 }
+        return if blur >= 0.0 { .Some(.Shadow { offset: [sizes[0], sizes[1]], blur: [blur, blur], color }) } else { .None }
+    }
+    if name == "hue-rotate" {
+        let s = Scan { s: inner }
+        return .Some(.Recolor(turned_hue(if inner.is_empty() { 0.0 } else { s.turn()? })))
+    }
+    let amount: f64 = 1.0
+    if !inner.is_empty() {
+        let l = length_of(inner)?
+        amount = match l.unit { .None => l.n, .Percent => l.n / 100.0, _ => { return .None } }
+    }
+    if amount < 0.0 { return .None }
+    let part = std.f64.min(amount, 1.0)
+    match name {
+        "brightness" => .Some(.Recolor(same_for_all(amount, 0.0)))
+        "contrast" => .Some(.Recolor(same_for_all(amount, 0.5 - 0.5 * amount)))
+        "invert" => .Some(.Recolor(same_for_all(1.0 - 2.0 * part, part)))
+        "saturate" => .Some(.Recolor(saturated(amount)))
+        "opacity" => {
+            let m = PLAIN_COLORS
+            m[18] = part
+            .Some(.Recolor(m))
+        }
+        "grayscale" => {
+            let s = 1.0 - part
+            .Some(.Recolor([
+                0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s, 0.0, 0.0, 0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s, 0.0, 0.0,
+                0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ]))
+        }
+        "sepia" => {
+            let s = 1.0 - part
+            .Some(.Recolor([
+                0.393 + 0.607 * s, 0.769 - 0.769 * s, 0.189 - 0.189 * s, 0.0, 0.0, 0.349 - 0.349 * s, 0.686 + 0.314 * s, 0.168 - 0.168 * s, 0.0, 0.0,
+                0.272 - 0.272 * s, 0.534 - 0.534 * s, 0.131 + 0.869 * s, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ]))
+        }
+        _ => .None
+    }
+}

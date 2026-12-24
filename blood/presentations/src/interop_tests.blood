@@ -38,6 +38,9 @@ fn is_new_on_purpose(path: str) -> bool {
     ["before.slides.11", "before.slides.13", "after.slides.12", "after.slides.14"].any { slide => path.ends_with("/every_step.ppt, $slide.slide.animations") }
 }
 
+/// What is told of a chart. Rust says none of it for surfaces.
+const CHART_FIELDS: [str; 5] = ["chart_type", "chart_title", "points", "data", "note"]
+
 /// What two values differ in. Numbers may be a bit off, as Rust counts in single precision.
 fn json_difference(made: std.json.Value, wanted: std.json.Value, path: str) -> str {
     // Charts are drawn better than in Rust, so other notes are about them.
@@ -48,7 +51,11 @@ fn json_difference(made: std.json.Value, wanted: std.json.Value, path: str) -> s
             let found = json_difference(a, b, "$path.$key")
             if found != "" { return found }
         }
-        for key in keys_in(made) { if wanted.get_view(key).is_none() && !is_new_on_purpose("$path.$key") { return "$path.$key is new: ${told(made, key)}" } }
+        let is_surface = told(made, "chart_type") == "surface" && wanted.get_view("chart_type").is_none()
+        for key in keys_in(made) {
+            if wanted.get_view(key).is_some() || is_new_on_purpose("$path.$key") || is_surface && CHART_FIELDS.any({ name => name == key }) { continue }
+            return "$path.$key is new: ${told(made, key)}"
+        }
         return ""
     }
     if made.is_array() && wanted.is_array() {
@@ -194,7 +201,7 @@ fn compare_file(wanted: std.json.Value, files: slide_edit.Files, mut wrong: Vec<
     for i in 0..changes.len() {
         let change = item(changes, i)
         let operation = field(change, "operation")
-        let done = try edit_file(mut fonts, now, name, list_value([operation.clone()]), files, quiet())
+        let done = try edit_file(mut fonts, now, name, name, list_value([operation.clone()]), files, EditOptions {}, quiet())
         let answer: std.json.Value = .Null
         match move done {
             .Ok(saved) => {

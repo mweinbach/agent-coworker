@@ -90,3 +90,51 @@ test "nodes that lead to each other in a circle end" {
     for own in ed.nodes_of(part)? { names.push("${own.level} ${own.text}") }
     assert std.text.join(names, ", ") == "1 , 2 Plan, 1 Build, 2 Fast"
 }
+
+fn diagram_text(mut ed: Editor) -> str fails { office_files.Error } {
+    let names: Vec<str> = []
+    for own in ed.nodes_of("ppt/diagrams/data1.xml")? { names.push("${own.level} ${own.text}") }
+    std.text.join(names, ", ")
+}
+
+test "nodes are added before, after and below others" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    smart_art(mut ed)?
+    let done = edited(mut ed, "[{ 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'text': 'Sell & rest' }, { 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'after': 1, 'text': 'Ask', 'bold': true }, { 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'below': 3, 'text': 'Cheap' }, { 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'before': 1, 'text': 'First' }]")?
+    assert told(done, "0.node") == "4" && told(done, "1.node") == "2" && told(done, "2.node") == "5" && told(done, "3.node") == "1"
+    assert told(done, "0.drawing").starts_with("left out")
+    assert diagram_text(mut ed)? == "1 First, 1 Plan, 1 Ask, 1 Build, 2 Fast, 2 Cheap, 1 Sell & rest"
+    assert words_drawn(mut ed, 1)?.contains("First") && words_drawn(mut ed, 1)?.contains("Sell & rest")
+    // Each new node has points for the line to it and for the gap after it, and names of its own.
+    let x = ed.deck.package.read_xml("ppt/diagrams/data1.xml")?
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for tag in ["pt", "cxn"] { for e in x.find_all(x.root(), tag) { assert ids.insert(x.attr(e, "modelId") ?? "") } }
+    for e in x.find_all(x.root(), "cxn") { for key in ["srcId", "destId", "parTransId", "sibTransId"] { if x.attr(e, key) is .Some(id) { assert ids.contains(id) } } }
+    let trans: u64 = 0
+    for e in x.find_all(x.root(), "pt") { if x.attr(e, "cxnId") is .Some(id) { if ids.contains(id) { trans += 1 } } }
+    assert trans == 8
+}
+
+test "a node goes with all that is below it" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    smart_art(mut ed)?
+    let _ = edited(mut ed, "[{ 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'below': 3, 'text': 'Deep' }, { 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'text': 'End' }]")?
+    assert diagram_text(mut ed)? == "1 Plan, 1 Build, 2 Fast, 3 Deep, 1 End"
+    let done = edited(mut ed, "[{ 'op': 'remove_diagram_node', 'slide': 1, 'shape': '50', 'node': 2 }]")?
+    assert told(done, "0.removed") == "3" && told(done, "0.nodes") == "['Plan','End']"
+    let text = ed.deck.package.text("ppt/diagrams/data1.xml")?
+    for gone in ["\"B\"", "\"C\"", "Deep"] { assert !text.contains(gone) }
+    assert count_of(text, "parTrans\"") == 1 && count_of(text, "sibTrans\"") == 1
+    assert refused(mut ed, "[{ 'op': 'remove_diagram_node', 'slide': 1, 'shape': '50', 'node': 1 }, { 'op': 'remove_diagram_node', 'slide': 1, 'shape': '50', 'node': 1 }]")?.contains("A diagram needs a node. Use delete_shape")
+    assert refused(mut ed, "[{ 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'below': 1, 'after': 1, 'text': 'x' }]")?.contains("Give only one of")
+    assert refused(mut ed, "[{ 'op': 'add_diagram_node', 'slide': 1, 'shape': '50', 'below': 7, 'text': 'x' }]")?.contains("2 node(s)")
+    assert refused(mut ed, "[{ 'op': 'remove_diagram_node', 'slide': 1, 'shape': '50' }]")?.contains("Give 'node'")
+}
+
+test "adding a node to a copy leaves the first diagram alone" {
+    let ed = build("[{ 'layout': 'blank' }]")?
+    smart_art(mut ed)?
+    let _ = edited(mut ed, "[{ 'op': 'duplicate_slide', 'slide': 1 }, { 'op': 'add_diagram_node', 'slide': 2, 'shape': '50', 'text': 'More' }]")?
+    assert words_drawn(mut ed, 1)?.contains("Plan Build Fast") && !words_drawn(mut ed, 1)?.contains("More")
+    assert words_drawn(mut ed, 2)?.contains("More")
+}

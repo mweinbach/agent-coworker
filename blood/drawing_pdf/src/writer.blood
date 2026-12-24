@@ -108,7 +108,8 @@ fn Writer.annotation(mut w: Writer, link: PageLink, page: u64) -> u64 {
     let id = w.file.new_id()
     if link.part is .Some(part) {
         body.push_str("/Contents")
-        push_text(mut body, if link.text.trim_view().is_empty() { url.clone() } else { link.text.trim() })
+        let words = if link.text.trim_view().is_empty() { w.structure.words_around(part) } else { link.text.clone() }
+        push_text(mut body, if words.trim_view().is_empty() { url.clone() } else { words.trim() })
         body.push_str("/StructParent ")
         body.push_u64(w.page_ids.len() + w.structure.links.len())
         w.structure.links.push(part)
@@ -186,7 +187,7 @@ fn write_ops<F: Fonts, S: Shadows>(
                 let area = Bounds.of_rect(link.rect).moved(t)
                 if drawing.is_finite(area.left + area.right + area.low + area.high) {
                     let part: Option<u64> = if w.structure.is_on { .Some(w.link_part(mut links, i, link.url)) } else { .None }
-                    w.links.push(PageLink { area, url: link.url.clone(), part, text: if part.is_some() { text_in(ops, link.rect) } else { "" } })
+                    w.links.push(PageLink { area, url: link.url.clone(), part, text: if part.is_none() { "" } else if link.text.trim_view().is_empty() { text_in(ops, link.rect) } else { link.text.clone() } })
                 }
             }
         }
@@ -215,7 +216,7 @@ fn write_group<F: Fonts, S: Shadows>(
     if opacity == 0 {
         // Nothing to see, but one can still click on it.
         write_ops(mut w, mut c, links_of(group.ops, depth), inner, depth + 1, pictures, fonts, mut shadows)
-    } else if opacity == 1000 {
+    } else if opacity == 1000 && group.blend == .Normal && !group.isolated {
         write_ops(mut w, mut c, group.ops, inner, depth + 1, pictures, fonts, mut shadows)
     } else {
         // As one picture, so that what overlaps in the group doesn't show through.
@@ -236,8 +237,10 @@ fn write_group<F: Fonts, S: Shadows>(
             let id = w.file.shared_stream(entries, own.out)
             c.leave()
             c.fill_opacity(mut w.file, opacity)
+            if group.blend != .Normal { c.mix(mut w.file, blend_name(group.blend)) }
             c.push_use(.Picture, id)
             c.out.push_str("Do\n")
+            if group.blend != .Normal { c.mix(mut w.file, "Normal") }
             c.covered = c.covered.with(covered)
         }
     }
@@ -246,6 +249,27 @@ fn write_group<F: Fonts, S: Shadows>(
         c.unclip()
     }
     w.structure.now = before
+}
+
+fn blend_name(how: drawing.Blend) -> str {
+    match how {
+        .Normal => "Normal"
+        .Multiply => "Multiply"
+        .Screen => "Screen"
+        .Overlay => "Overlay"
+        .Darken => "Darken"
+        .Lighten => "Lighten"
+        .ColorDodge => "ColorDodge"
+        .ColorBurn => "ColorBurn"
+        .HardLight => "HardLight"
+        .SoftLight => "SoftLight"
+        .Difference => "Difference"
+        .Exclusion => "Exclusion"
+        .Hue => "Hue"
+        .Saturation => "Saturation"
+        .Color => "Color"
+        .Luminosity => "Luminosity"
+    }
 }
 
 /// Only the links of steps.

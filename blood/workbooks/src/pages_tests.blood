@@ -69,9 +69,12 @@ test "a workbook as a PDF" {
         let sizes: Vec<u64> = []
         for way in ways {
             let made = many.to_pdf(mut fonts, NOON, going()) { _ => .Ok(way.clone()) }?
-            let drawn = many.pages(mut fonts, drawing.PageSelection { first: 0, count: 70 }, NOON)
-            let sorted = [drawn.pages[i].clone() for i in way]
-            assert made.bytes == drawing_text.pages_to_pdf(mut fonts, sorted, drawn.pictures, drawing_pdf.Info { title: .Some("Many") })?
+            let printing = sheet_layout.Printing.new(many.book, mut fonts)
+            let pdf = drawing_text.PdfPages.new(70)
+            printing.announce(many.book, way, mut pdf)
+            let drawn = printing.draw(many.book, mut fonts, many, many.name, drawing.PageSelection { first: 0, count: 70 }, NOON.moment(false))
+            for i in way { pdf.add(mut fonts, drawn[i].page, printing.pictures()) }
+            assert made.bytes == drawing_text.PdfPages.finish(move pdf, fonts, printing.pictures(), drawing_pdf.Info { title: .Some("Many") })?
             sizes.push(made.pages)
         }
         assert sizes == [70, 70]

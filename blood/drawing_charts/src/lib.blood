@@ -10,7 +10,7 @@
 /// ```
 ///
 /// - [[Chart.read]] takes the root of a chart part, `c:chartSpace` as well as `cx:chartSpace` (waterfall, treemap, sunburst,
-///   histogram, Pareto, box and whisker, funnel). Without a theme, use [[Scheme.plain]], and for the names of colors that a
+///   histogram, Pareto, box and whisker, funnel, map). Without a theme, use [[Scheme.plain]], and for the names of colors that a
 ///   slide or document changes, [[Scheme.map_colors]].
 /// - A [[Chart]] is plain data. Someone who has the cells puts their newer values into it before it's drawn, and then calls
 ///   [[Chart.settle]]. It can also be made without a file, from [[Chart.plain]], and needs [[Chart.settle]] too.
@@ -25,13 +25,15 @@
 /// - [[Paint]], [[Line]], [[Shadow]] and [[Scheme]] are the fills, lines, shadows and colors of DrawingML, which shapes have
 ///   too: [[fill_path]], [[draw_line]] and [[push_effects]] draw them.
 ///
-/// Not drawn, with a note: maps and surfaces, and shapes that lie on a chart. Charts in 3-D are drawn flat.
+/// With a note: charts in 3-D are drawn flat, surfaces as seen from above, and maps as a table with their colors, as the borders of
+/// countries aren't in the file. Shapes that lie on a chart are drawn by `slide_layout`, for slides and sheets.
 ///
 /// Different from Rust on purpose. There, workbooks and presentations have a drawer each, and here is the better part of both:
 /// - Axes of dates have their days in their distances, and count in months and years. Those in a file from a Mac start in 1904.
 /// - Axes end where Excel ends them, may be reversed or logarithmic, cross where the file says, and say their unit, such as
 ///   "Millions". Their labels are on the side of the smaller numbers.
 /// - Second axes have a scale of their own, also from left to right.
+/// - Chinese, Japanese and Korean characters stand upright in titles that go down (`eaVert`).
 /// - Bubbles have the size of their numbers. Bars overlap and leave gaps as the file says. Pies start at their angle, and
 ///   doughnuts have their hole. The small slices of a pie can be in a second one.
 /// - Error bars, trend lines with their equation, drop lines, high-low lines, series lines and bars between open and close are
@@ -46,4 +48,9 @@
 ///   12 %. A code that is longer than Excel allows counts as `General`.
 /// - There are limits: 100,000 points of a series that is read from the file, 2,000,000 that a caller puts in, and what a page may cost. A line with more points than its place can show
 ///   has fewer corners, and still its highest and lowest ones.
+/// - Names around a pie that have no room next to their slices stand in two columns, with lines to the slices, and get
+///   smaller when there are very many.
+/// - Bubbles below zero have the color of the others, or the inverted one when the file says so. They are not always white.
+/// - Surface charts have a color, or a line, for each step of their values, and maps are a table. Rust draws neither.
+/// - In treemaps and sunbursts a branch that ends early doesn't take the names of the branch before.
 namespace drawing_charts

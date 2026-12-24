@@ -164,3 +164,15 @@ test "damaged streams have no source" {
     many.push_bytes([1, 0, 0, 255, 255])
     assert PackedSource.new(Packed { deflated: many, crc: 0, size: 0, is_closed: true }, "", Progress.new()).is_none()
 }
+
+test "a source keeps the bytes of its part" {
+    let seed: u64 = 9
+    let text = row_text(mut seed, 300_000)
+    // Too small for a window, so there is only the list of blocks beside the bytes.
+    let part = foreign(text, 1)
+    let map = part.blocks(text, Progress.new()) ?? { fail Error { message: "no blocks" } }
+    let before = std.perf.heap_bytes()
+    let source = PackedSource.with(move part, move map)
+    assert std.perf.heap_bytes() - before < 1000
+    assert std.bytes.eq(source.text(100_000, 200_000), text[100_000..200_000])
+}

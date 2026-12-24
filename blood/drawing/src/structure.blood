@@ -76,6 +76,9 @@ pub struct Tag {
     /// Parts are read in the order in which they're drawn. Those with a higher number come later than the others around
     /// them, and those below zero earlier.
     pub order: i64 = 0
+    /// Nobody said what this is, such as for a shape without a description. A PDF with it doesn't claim that everybody can
+    /// use it, see [[Tag.unsure]].
+    pub is_unsure: bool = false
 }
 
 pub fn Tag.of(role: Role) -> Tag { Tag { role } }
@@ -95,6 +98,10 @@ pub fn Tag.speak(move t: Tag, language: str) -> Tag {
     t
 }
 
+/// The tag for something that is treated as `role` as nobody said better: lines without a description may be decoration, and
+/// they may be an arrow that means something.
+pub fn Tag.unsure(role: Role) -> Tag { Tag { role, is_unsure: true } }
+
 /// The steps as a part of the document. `tags` go from the outside in.
 pub fn tagged(move tags: Vec<Tag>, move ops: Vec<Op>) -> Op { .Group(GroupOp { tags, ops }) }
 
@@ -113,4 +120,69 @@ pub fn has_tags(ops: [Op]) -> bool { looks_for_tags(ops, 64) }
 fn looks_for_tags(ops: [Op], depth: u64) -> bool {
     for op in ops { if op is .Group(g) { if !g.tags.is_empty() || (depth > 0 && looks_for_tags(g.ops, depth - 1)) { return true } } }
     false
+}
+
+/// Takes the language off all tags where it is that of the whole document, as those needn't say it again.
+pub fn forget_language(move ops: Vec<Op>, language: str) -> Vec<Op> {
+    if language.is_empty() { ops } else { forget_language_in(move ops, language, 64) }
+}
+
+fn forget_language_in(move ops: Vec<Op>, language: str, depth: u64) -> Vec<Op> {
+    let out: Vec<Op> = Vec.with_capacity(ops.len())
+    for op in move ops {
+        match move op {
+            .Group(own) => {
+                let group = own
+                for tag in mut group.tags { if tag.language == language { tag.language = "" } }
+                if depth > 0 { group.ops = forget_language_in(std.mem.take(mut group.ops), language, depth - 1) }
+                out.push(.Group(move group))
+            }
+            other => out.push(move other)
+        }
+    }
+    out
+}
+
+/// How much text there is in which language.
+pub struct Languages { counts: std.BTreeMap<str, u64> }
+
+pub fn Languages.new() -> Languages { Languages { counts: std.BTreeMap.new<str, u64>() } }
+
+/// Languages that are counted. A file with more of them says nothing useful.
+const MOST_LANGUAGES: u64 = 1000
+
+/// Notes a text of `length` in a language. Gives the language in the form for a [[Tag]], or nothing when it isn't one.
+pub fn Languages.note(mut l: Languages, language: str, length: u64) -> str {
+    let own = language_tag(language)
+    if own.is_empty() || (l.counts.len() >= MOST_LANGUAGES && !l.counts.contains(own)) { return own }
+    l.counts.insert(own.clone(), (l.counts.get_cloned(own) ?? 0) + length)
+    own
+}
+
+/// The language that most of the text has. Empty when nobody said one.
+pub fn Languages.most_used(l: Languages) -> str {
+    let (best, most) = ("", 0u64)
+    l.counts.for_each { language, count => if count > most { best = language.clone(); most = count } }
+    best
+}
+
+/// A language as RFC 5646 writes it, such as `de-CH`. Empty for what isn't one, such as `x-none`, which Office writes for
+/// text that isn't checked.
+pub fn language_tag(raw: str) -> str {
+    let out = raw.trim().replace("_", "-")
+    if out.len() < 2 || out.len() > 35 { return "" }
+    let (part, is_first) = (0u64, true)
+    for i in 0..=out.len() {
+        if i == out.len() || out.byte(i) == '-' {
+            if part == 0 || part > 8 || (is_first && (part < 2 || part > 3)) { return "" }
+            part = 0
+            is_first = false
+            continue
+        }
+        let c = out.byte(i)
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && (is_first || c < '0' || c > '9') { return "" }
+        part += 1
+    }
+    out
 }

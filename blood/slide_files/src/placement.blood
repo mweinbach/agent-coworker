@@ -119,6 +119,28 @@ pub fn Space.inside(s: Space, group: Xfrm) -> Space {
     }
 }
 
+/// The space for a shape on a chart, or None when the anchor or the shape doesn't say where it is. `anchor` holds the shape, and says
+/// its place as parts of the chart, which is `w` points wide and `h` high.
+pub fn Space.on_chart(s: Space, anchor: Element, shape: Element, w: f64, h: f64) -> Option<Space> {
+    let from = anchor.child("from")?
+    let at = drawing.Point.at(part_of(from, "x")? * w, part_of(from, "y")? * h)
+    let size = if anchor.is("absSizeAnchor") { pair_in(anchor, "ext", "cx", "cy")? } else {
+        let to = anchor.child("to")?
+        drawing.Point.at(part_of(to, "x")? * w - at.x, part_of(to, "y")? * h - at.y)
+    }
+    let own = if shape.is("graphicFrame") { read_xfrm(shape.child("xfrm")?)? } else if shape.is("grpSp") { read_xfrm(shape.path(["grpSpPr", "xfrm"])?)? } else { own_xfrm(shape)? }
+    let r = own.placed.rect
+    // The anchor has the room that a shape takes which was turned onto its side.
+    let child = if is_sideways(own.placed.rotation) { drawing.Rect.new(r.x + (r.w - r.h) / 2.0, r.y + (r.h - r.w) / 2.0, r.h, r.w) } else { r }
+    .Some(s.inside(Xfrm { placed: Placed { rect: drawing.Rect.new(at.x, at.y, at_least(size.x, 0.0), at_least(size.y, 0.0)) }, child }))
+}
+
+/// A number in an element, such as `<x>0.25</x>`.
+fn part_of(e: Element, tag: str) -> Option<f64> {
+    let own = std.num.parse_f64("${e.child(tag)?.text().trim()}") catch { std.Malformed { .. } => return .None }
+    if own >= -100.0 && own <= 100.0 { .Some(own) } else { .None }
+}
+
 /// From the shape's own coordinates to those of the slide.
 pub fn Placed.transform(p: Placed) -> drawing.Transform {
     let r = p.rect

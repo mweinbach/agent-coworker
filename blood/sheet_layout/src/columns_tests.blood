@@ -1,0 +1,36 @@
+/// Text from the top down in cells.
+namespace sheet_layout
+
+/// What is written, with `^` after text that stands upright and `>` after text that is turned to the right.
+fn ways_of(ops: [drawing.Op], by: drawing.Transform) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                let (a, b) = (by.apply(drawing.Point.at(0.0, 0.0)), by.apply(drawing.Point.at(1.0, 0.0)))
+                let is_right = (b.x - a.x).abs() < 0.001 && b.y > a.y
+                if !run.text.trim().is_empty() { out.push("${run.text.trim()}${if is_right { ">" } else { "^" }}") }
+            }
+            .Group(g) => out.push(ways_of(g.ops, g.transform.then(by)))
+            _ => {}
+        }
+    }
+    out
+}
+
+test "East Asian characters stand upright in columns in cells" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        for (font, rotation, wanted) in [("Meiryo", 255i16, "a^東^「>"), ("@Meiryo", -90, "a>東^「>")] {
+            let book = sheet_model.Workbook.new(.Xlsx)
+            let sheet = sheet_model.Sheet.named("Data")
+            sheet.rows.set_value(0, 0, .Text("a東「"))
+            let style = sheet_model.Style { align: sheet_model.Alignment { rotation } }
+            style.font.name = font.clone()
+            book.styles.push(style)
+            sheet.rows.set_style(0, 0, (book.styles.len() - 1).to_u32())
+            sheet.rows.edit_row(0) { row => row.height = .Some(200.0) }
+            book.sheets.push(sheet)
+            assert ways_of(printed(book).pages[0].page.ops, drawing.Transform.identity()) == wanted
+        }
+    }
+}

@@ -1,0 +1,511 @@
+/// Effects on pixels: what the filters of SVG are made of. The steps of a filter come one after another, so pixels have 16
+/// bits here, which keeps dark colors apart that are the same with 8 bits once light adds up as in the real world.
+namespace drawing_raster
+
+const FULL_16: f64 = 65535.0
+
+/// Pixels between the steps of a filter: red, green, blue and alpha with 16 bits, with the colors multiplied by alpha.
+pub struct Layer {
+    pub w: u64
+    pub h: u64
+    pub data: Vec<u16>
+    /// Whether twice the number is twice the light. If not, the numbers are those of sRGB.
+    pub linear: bool = false
+}
+
+/// Whole pixels of a layer, without those at `right` and `bottom`.
+@derive(Copy, Eq, Show)
+pub struct Region { pub left: i64, pub top: i64, pub right: i64, pub bottom: i64 }
+
+pub fn Region.is_empty(r: Region) -> bool { r.right <= r.left || r.bottom <= r.top }
+
+pub fn Region.within(r: Region, o: Region) -> Region {
+    Region { left: std.num.max(r.left, o.left), top: std.num.max(r.top, o.top), right: std.num.min(r.right, o.right), bottom: std.num.min(r.bottom, o.bottom) }
+}
+
+pub fn Layer.new(w: u64, h: u64, linear: bool) -> Layer { Layer { w, h, data: Vec.filled(w * h * 4, 0u16), linear } }
+
+pub fn Layer.whole(l: Layer) -> Region { Region { left: 0, top: 0, right: l.w.to_i64(), bottom: l.h.to_i64() } }
+
+fn full_part(v: f64) -> u16 { if v > 0.0 { std.f64.round(std.f64.min(v, 1.0) * FULL_16).to_u16() } else { 0 } }
+
+/// The layer of a picture.
+pub fn Layer.of(picture: drawing.Picture) -> Layer {
+    let count = picture.width * picture.height * 4
+    if picture.rgba.len() < count { return Layer.new(picture.width, picture.height, false) }
+    let data: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count / 4 {
+        let a = picture.rgba[i * 4 + 3].to_u32()
+        for c in 0..3 { data.push(((picture.rgba[i * 4 + c].to_u32() * a * 257 + 127) / 255).to_u16()) }
+        data.push((a * 257).to_u16())
+    }
+    Layer { w: picture.width, h: picture.height, data }
+}
+
+/// The picture of a layer, in sRGB and with straight alpha.
+pub fn Layer.picture(l: Layer, mut curves: Curves) -> drawing.Picture {
+    let count = l.w * l.h
+    let rgba: Vec<u8> = Vec.with_capacity(count * 4)
+    if l.linear { curves.prepare() }
+    for i in 0..count {
+        let a = l.data[i * 4 + 3].to_u32()
+        for c in 0..3 {
+            let v = straight(l.data[i * 4 + c].to_u32(), a)
+            if l.linear { v = curves.back[v.to_u64()].to_u32() }
+            rgba.push(((v + 128) / 257).to_u8())
+        }
+        rgba.push(((a + 128) / 257).to_u8())
+    }
+    drawing.Picture { width: l.w, height: l.h, rgba }
+}
+
+/// A part of a color without its alpha.
+fn straight(v: u32, a: u32) -> u32 {
+    if a == 65535 { return v }
+    if a == 0 { return 0 }
+    std.num.min((v.to_u64() * 65535 + a.to_u64() / 2) / a.to_u64(), 65535).to_u32()
+}
+
+fn times_alpha(v: u32, a: u32) -> u16 { ((v.to_u64() * a.to_u64() + 32767) / 65535).to_u16() }
+
+/// The numbers of sRGB as amounts of light, and back.
+pub struct Curves { light: Vec<u16>, back: Vec<u16> }
+
+pub fn Curves.new() -> Curves { Curves { light: [], back: [] } }
+
+fn Curves.prepare(mut c: Curves) {
+    if !c.light.is_empty() { return }
+    c.light.reserve(65536)
+    c.back.reserve(65536)
+    for i in 0..65536 {
+        let v = i.to_f64() / FULL_16
+        c.light.push(full_part(to_light(v)))
+        c.back.push(full_part(if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }))
+    }
+}
+
+fn to_light(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+/// Changes what the numbers mean, but not the colors.
+pub fn Layer.into_space(mut l: Layer, linear: bool, mut curves: Curves) {
+    if l.linear == linear { return }
+    curves.prepare()
+    l.linear = linear
+    for i in 0..l.w * l.h {
+        let a = l.data[i * 4 + 3].to_u32()
+        if a == 0 { continue }
+        for c in 0..3 {
+            let v = straight(l.data[i * 4 + c].to_u32(), a).to_u64()
+            l.data[i * 4 + c] = times_alpha((if linear { curves.light[v] } else { curves.back[v] }).to_u32(), a)
+        }
+    }
+}
+
+/// A color as the four numbers of a pixel.
+fn pixel_of(c: drawing.Color, linear: bool) -> [u16; 4] {
+    let a = c.a.to_f64() / 255.0
+    [full_part(color_part(c.r, linear) * a), full_part(color_part(c.g, linear) * a), full_part(color_part(c.b, linear) * a), full_part(a)]
+}
+
+fn color_part(v: u8, linear: bool) -> f64 {
+    let x = v.to_f64() / 255.0
+    if linear { to_light(x) } else { x }
+}
+
+fn Layer.place(l: Layer, x: u64, y: u64) -> u64 { (y * l.w + x) * 4 }
+
+/// Fills a part with a color.
+pub fn Layer.flood(mut l: Layer, color: drawing.Color, area: Region) {
+    let r = area.within(l.whole())
+    if r.is_empty() { return }
+    let p = pixel_of(color, l.linear)
+    for y in r.top.to_u64()..r.bottom.to_u64() {
+        for x in r.left.to_u64()..r.right.to_u64() {
+            let at = l.place(x, y)
+            for c in 0..4 { l.data[at + c] = p[c] }
+        }
+    }
+}
+
+/// Makes everything outside of `area` transparent.
+pub fn Layer.keep(mut l: Layer, area: Region) {
+    let r = area.within(l.whole())
+    if r == l.whole() { return }
+    for y in 0..l.h {
+        let inside = !r.is_empty() && y.to_i64() >= r.top && y.to_i64() < r.bottom
+        let (from, to) = if inside { (r.left.to_u64(), r.right.to_u64()) } else { (l.w, l.w) }
+        for at in l.place(0, y)..l.place(from, y) { l.data[at] = 0 }
+        for at in l.place(to, y)..l.place(l.w, y) { l.data[at] = 0 }
+    }
+}
+
+/// Makes all colors black.
+pub fn Layer.only_alpha(mut l: Layer) {
+    for i in 0..l.w * l.h { for c in 0..3 { l.data[i * 4 + c] = 0 } }
+}
+
+fn Layer.color(l: Layer, at: u64) -> Rgba {
+    Rgba { r: l.data[at].to_f64() / FULL_16, g: l.data[at + 1].to_f64() / FULL_16, b: l.data[at + 2].to_f64() / FULL_16, a: l.data[at + 3].to_f64() / FULL_16 }
+}
+
+/// Writes a color. No part can be more than alpha.
+fn Layer.put(mut l: Layer, at: u64, c: Rgba) {
+    let a = full_part(c.a)
+    l.data[at] = std.num.min(full_part(c.r), a)
+    l.data[at + 1] = std.num.min(full_part(c.g), a)
+    l.data[at + 2] = std.num.min(full_part(c.b), a)
+    l.data[at + 3] = a
+}
+
+/// Puts `top` over this layer, which has the same size.
+pub fn Layer.mix(mut l: Layer, top: Layer, how: drawing.Blend) {
+    if l.data.len() != top.data.len() { return }
+    for i in 0..l.w * l.h {
+        let at = i * 4
+        if top.data[at + 3] == 0 { continue }
+        l.put(at, l.color(at).under(top.color(at), how))
+    }
+}
+
+/// What to show of two pictures.
+@derive(Copy, Eq, Show)
+pub enum Compose { Over, In, Out, Atop, Xor, Lighter, Arithmetic([f64; 4]) }
+
+/// Joins this layer with `other`, which has the same size and lies under it.
+pub fn Layer.compose(mut l: Layer, other: Layer, how: Compose) {
+    if l.data.len() != other.data.len() { return }
+    for i in 0..l.w * l.h {
+        let at = i * 4
+        let (a, b) = (l.color(at), other.color(at))
+        let (fa, fb): (f64, f64) = match how {
+            .Over => (1.0, 1.0 - a.a)
+            .In => (b.a, 0.0)
+            .Out => (1.0 - b.a, 0.0)
+            .Atop => (b.a, 1.0 - a.a)
+            .Xor => (1.0 - b.a, 1.0 - a.a)
+            .Lighter => (1.0, 1.0)
+            .Arithmetic(k) => {
+                let r = Rgba { r: mixed_by(k, a.r, b.r), g: mixed_by(k, a.g, b.g), b: mixed_by(k, a.b, b.b), a: mixed_by(k, a.a, b.a) }
+                l.put(at, r)
+                continue
+            }
+        }
+        l.put(at, Rgba { r: a.r * fa + b.r * fb, g: a.g * fa + b.g * fb, b: a.b * fa + b.b * fb, a: a.a * fa + b.a * fb })
+    }
+}
+
+fn mixed_by(k: [f64; 4], a: f64, b: f64) -> f64 { k[0] * a * b + k[1] * a + k[2] * b + k[3] }
+
+/// Multiplies every color with a matrix of four rows, each for red, green, blue, alpha and 1.
+pub fn Layer.recolor(mut l: Layer, m: [f64; 20]) {
+    for i in 0..l.w * l.h {
+        let at = i * 4
+        let c = l.color(at)
+        let (r, g, b): (f64, f64, f64) = if c.a > 0.0 { (c.r / c.a, c.g / c.a, c.b / c.a) } else { (0.0, 0.0, 0.0) }
+        let a = std.f64.clamp(m[15] * r + m[16] * g + m[17] * b + m[18] * c.a + m[19], 0.0, 1.0)
+        l.put(at, Rgba {
+            r: std.f64.clamp(m[0] * r + m[1] * g + m[2] * b + m[3] * c.a + m[4], 0.0, 1.0) * a,
+            g: std.f64.clamp(m[5] * r + m[6] * g + m[7] * b + m[8] * c.a + m[9], 0.0, 1.0) * a,
+            b: std.f64.clamp(m[10] * r + m[11] * g + m[12] * b + m[13] * c.a + m[14], 0.0, 1.0) * a, a,
+        })
+    }
+}
+
+/// How one part of a color changes.
+@derive(Eq, Show)
+pub enum Change {
+    Same
+    /// Values with the same distance, with straight lines from one to the next.
+    Table(Vec<f64>)
+    Steps(Vec<f64>)
+    Line { slope: f64, start: f64 }
+    Power { factor: f64, exponent: f64, offset: f64 }
+}
+
+fn Change.at(c: Change, v: f64) -> f64 {
+    match c {
+        .Same => v
+        .Table(t) => {
+            if t.is_empty() { return v }
+            let n = t.len() - 1
+            let k = std.num.min((v * n.to_f64()).to_u64(), n)
+            if k == n { return t[n] }
+            t[k] + (v * n.to_f64() - k.to_f64()) * (t[k + 1] - t[k])
+        }
+        .Steps(t) => if t.is_empty() { v } else { t[std.num.min((v * t.len().to_f64()).to_u64(), t.len() - 1)] }
+        .Line { slope, start } => slope * v + start
+        .Power { factor, exponent, offset } => factor * std.f64.pow(v, exponent) + offset
+    }
+}
+
+/// Changes red, green, blue and alpha, each with its own curve.
+pub fn Layer.adjust(mut l: Layer, curves: [Change]) {
+    if curves.len != 4 { return }
+    let all: Vec<Vec<u16>> = []
+    for c in curves {
+        let one: Vec<u16> = Vec.with_capacity(65536)
+        if c != .Same { for i in 0..65536 { one.push(full_part(c.at(i.to_f64() / FULL_16))) } }
+        all.push(one)
+    }
+    for i in 0..l.w * l.h {
+        let at = i * 4
+        let before = l.data[at + 3].to_u32()
+        let a = if all[3].is_empty() { before } else { all[3][before.to_u64()].to_u32() }
+        for c in 0..3 {
+            let v = straight(l.data[at + c].to_u32(), before)
+            if !all[c].is_empty() { v = all[c][v.to_u64()].to_u32() }
+            l.data[at + c] = times_alpha(v, a)
+        }
+        l.data[at + 3] = a.to_u16()
+    }
+}
+
+/// Averages of the numbers from `left` before each place to `right` after it. Outside there are zeros.
+fn averages(from: [f64], mut to: [f64], left: u64, right: u64) {
+    let n = from.len
+    let size = (left + right + 1).to_f64()
+    let sum: f64 = 0.0
+    for i in 0..std.num.min(right, n) { sum += from[i] }
+    for i in 0..n {
+        if i + right < n { sum += from[i + right] }
+        to[i] = sum / size
+        if i >= left { sum -= from[i - left] }
+    }
+}
+
+/// Smooths a line of numbers as far as a normal distribution with this deviation does. `spare` has the same length.
+fn smooth_line(mut line: Vec<f64>, mut spare: Vec<f64>, deviation: f64) {
+    if deviation < 2.0 {
+        let reach = std.f64.ceil(deviation * 3.0).to_u64()
+        let weights: Vec<f64> = []
+        let all: f64 = 0.0
+        for i in 0..reach + 1 {
+            let w = std.f64.exp(0.0 - i.to_f64() * i.to_f64() / (2.0 * deviation * deviation))
+            weights.push(w)
+            all += if i == 0 { w } else { 2.0 * w }
+        }
+        let n = line.len()
+        for i in 0..n {
+            let sum = line[i] * weights[0]
+            for k in 1..reach + 1 {
+                if i >= k { sum += line[i - k] * weights[k] }
+                if i + k < n { sum += line[i + k] * weights[k] }
+            }
+            spare[i] = sum / all
+        }
+        std.mem.swap(mut line, mut spare)
+        return
+    }
+    // Three averages are nearly the same as the real thing, and take the same time for any distance.
+    let d = std.f64.floor(deviation * 1.8799712059732503 + 0.5).to_u64()
+    let half = d / 2
+    if d % 2 == 1 {
+        averages(line, mut spare, half, half)
+        averages(spare, mut line, half, half)
+        averages(line, mut spare, half, half)
+    } else {
+        averages(line, mut spare, half, half - 1)
+        averages(spare, mut line, half - 1, half)
+        averages(line, mut spare, half, half)
+    }
+    std.mem.swap(mut line, mut spare)
+}
+
+/// Blurs by these deviations across and down, in pixels.
+pub fn Layer.blur(mut l: Layer, across: f64, down: f64) {
+    for (is_down, deviation) in [(false, across), (true, down)] {
+        if !(deviation > 0.0) { continue }
+        let deviation = std.f64.min(deviation, 20_000.0)
+        let (lines, length) = if is_down { (l.w, l.h) } else { (l.h, l.w) }
+        let step = if is_down { l.w * 4 } else { 4 }
+        let line: Vec<f64> = Vec.filled(length, 0.0f64)
+        let spare: Vec<f64> = Vec.filled(length, 0.0f64)
+        for i in 0..lines {
+            let first = if is_down { i * 4 } else { i * l.w * 4 }
+            for c in 0..4 {
+                let c = 3 - c
+                let any = false
+                for k in 0..length {
+                    line[k] = l.data[first + k * step + c].to_f64()
+                    any = any || line[k] > 0.0
+                }
+                if !any {
+                    // Without alpha there are no colors.
+                    if c == 3 { break }
+                    continue
+                }
+                smooth_line(mut line, mut spare, deviation)
+                for k in 0..length { l.data[first + k * step + c] = std.f64.clamp(std.f64.round(line[k]), 0.0, FULL_16).to_u16() }
+            }
+        }
+    }
+}
+
+/// The most or the least of the numbers up to `reach` from each place. Outside there are zeros.
+fn extremes(mut line: Vec<u16>, reach: u64, most: bool) {
+    let n = line.len()
+    let size = 2 * reach + 1
+    let wide = n + 2 * reach
+    let (ahead, behind): (Vec<u16>, Vec<u16>) = (Vec.filled(wide, 0u16), Vec.filled(wide, 0u16))
+    for i in 0..n {
+        ahead[i + reach] = line[i]
+        behind[i + reach] = line[i]
+    }
+    // From the start of every stretch of `size`, and from its end.
+    for i in 1..wide { if i % size != 0 { ahead[i] = if most { std.num.max(ahead[i], ahead[i - 1]) } else { std.num.min(ahead[i], ahead[i - 1]) } } }
+    for k in 1..wide {
+        let i = wide - 1 - k
+        if (i + 1) % size != 0 { behind[i] = if most { std.num.max(behind[i], behind[i + 1]) } else { std.num.min(behind[i], behind[i + 1]) } }
+    }
+    for i in 0..n {
+        let (a, b) = (behind[i], ahead[i + 2 * reach])
+        line[i] = if most { std.num.max(a, b) } else { std.num.min(a, b) }
+    }
+}
+
+/// Makes what is there thicker, or thinner, by these numbers of pixels.
+pub fn Layer.grow(mut l: Layer, across: u64, down: u64, thicker: bool) {
+    for (is_down, reach) in [(false, across), (true, down)] {
+        if reach == 0 { continue }
+        let (lines, length) = if is_down { (l.w, l.h) } else { (l.h, l.w) }
+        let step = if is_down { l.w * 4 } else { 4 }
+        let line: Vec<u16> = Vec.filled(length, 0u16)
+        for i in 0..lines {
+            let first = if is_down { i * 4 } else { i * l.w * 4 }
+            for c in 0..4 {
+                for k in 0..length { line[k] = l.data[first + k * step + c] }
+                extremes(mut line, std.num.min(reach, length), thicker)
+                for k in 0..length { l.data[first + k * step + c] = line[k] }
+            }
+        }
+    }
+}
+
+/// The color between the pixels around a place. Pixels are counted by their corners.
+fn Layer.between(l: Layer, x: f64, y: f64) -> Rgba {
+    let (left, top) = (std.f64.floor(x), std.f64.floor(y))
+    let (u, v) = (x - left, y - top)
+    let out = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    if !(left >= -1.0 && top >= -1.0 && left < l.w.to_f64() && top < l.h.to_f64()) { return out }
+    let corners: [(f64, f64, f64); 4] = [(0.0, 0.0, (1.0 - u) * (1.0 - v)), (1.0, 0.0, u * (1.0 - v)), (0.0, 1.0, (1.0 - u) * v), (1.0, 1.0, u * v)]
+    for (dx, dy, part) in corners {
+        let (px, py) = (left + dx, top + dy)
+        if part <= 0.0 || px < 0.0 || py < 0.0 || px >= l.w.to_f64() || py >= l.h.to_f64() { continue }
+        let c = l.color(l.place(px.to_u64(), py.to_u64()))
+        out = Rgba { r: out.r + c.r * part, g: out.g + c.g * part, b: out.b + c.b * part, a: out.a + c.a * part }
+    }
+    out
+}
+
+/// The same pixels at another place.
+pub fn Layer.moved(l: Layer, dx: f64, dy: f64) -> Layer {
+    let out = Layer.new(l.w, l.h, l.linear)
+    // A thousandth of a pixel isn't worth a blur.
+    let right = if std.f64.abs(dx - std.f64.round(dx)) < 0.001 { std.f64.round(dx) } else { dx }
+    let down = if std.f64.abs(dy - std.f64.round(dy)) < 0.001 { std.f64.round(dy) } else { dy }
+    for y in 0..l.h { for x in 0..l.w { out.put(l.place(x, y), l.between(x.to_f64() - right, y.to_f64() - down)) } }
+    out
+}
+
+/// Moves every pixel by what two parts (0 to 3) of `map` say, at most half of `across` and `down`.
+pub fn Layer.displaced(l: Layer, map: Layer, parts: [u64; 2], across: f64, down: f64) -> Layer {
+    let out = Layer.new(l.w, l.h, l.linear)
+    if map.data.len() != l.data.len() { return out }
+    for y in 0..l.h {
+        for x in 0..l.w {
+            let at = l.place(x, y)
+            let a = map.data[at + 3].to_u32()
+            let by: [f64; 2] = [0.0, 0.0]
+            for i in 0..2 {
+                let v = map.data[at + parts[i]].to_u32()
+                by[i] = (if parts[i] == 3 { v } else { straight(v, a) }).to_f64() / FULL_16 - 0.5
+            }
+            out.put(at, l.between(x.to_f64() + by[0] * across, y.to_f64() + by[1] * down))
+        }
+    }
+    out
+}
+
+/// Repeats the part `tile` over `area`.
+pub fn Layer.tiled(l: Layer, tile: Region, area: Region) -> Layer {
+    let out = Layer.new(l.w, l.h, l.linear)
+    let (r, all) = (area.within(l.whole()), l.whole())
+    if tile.is_empty() || r.is_empty() { return out }
+    let (w, h) = (tile.right - tile.left, tile.bottom - tile.top)
+    for y in r.top..r.bottom {
+        let from_y = tile.top + remainder(y - tile.top, h)
+        for x in r.left..r.right {
+            let from_x = tile.left + remainder(x - tile.left, w)
+            if from_x < 0 || from_y < 0 || from_x >= all.right || from_y >= all.bottom { continue }
+            let (at, from) = (l.place(x.to_u64(), y.to_u64()), l.place(from_x.to_u64(), from_y.to_u64()))
+            for c in 0..4 { out.data[at + c] = l.data[from + c] }
+        }
+    }
+    out
+}
+
+fn remainder(a: i64, b: i64) -> i64 { ((a % b) + b) % b }
+
+/// What is used for pixels outside of the picture.
+@derive(Copy, Eq, Show)
+pub enum Edge { Duplicate, Wrap, None }
+
+/// Weights for the pixels around each one.
+pub struct Kernel {
+    pub across: u64
+    pub down: u64
+    /// `across * down` numbers, from the last pixel to the first.
+    pub weights: Vec<f64>
+    pub divisor: f64
+    pub bias: f64
+    pub target_x: u64
+    pub target_y: u64
+    pub edge: Edge
+    pub keeps_alpha: bool
+    /// How many pixels are one step.
+    pub step: f64
+}
+
+pub fn Layer.convolved(l: Layer, k: Kernel, area: Region) -> Layer {
+    let out = Layer.new(l.w, l.h, l.linear)
+    let r = area.within(l.whole())
+    if k.weights.len() != k.across * k.down || r.is_empty() { return out }
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            let sum = Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+            for i in 0..k.down {
+                let from_y = edge_place(y + steps_of(i, k.target_y, k.step), r.top, r.bottom, k.edge)
+                if from_y < r.top { continue }
+                for j in 0..k.across {
+                    let from_x = edge_place(x + steps_of(j, k.target_x, k.step), r.left, r.right, k.edge)
+                    if from_x < r.left { continue }
+                    let w = k.weights[(k.down - 1 - i) * k.across + k.across - 1 - j]
+                    let c = l.color(l.place(from_x.to_u64(), from_y.to_u64()))
+                    if k.keeps_alpha && c.a > 0.0 { c = Rgba { r: c.r / c.a, g: c.g / c.a, b: c.b / c.a, a: 0.0 } }
+                    sum = Rgba { r: sum.r + c.r * w, g: sum.g + c.g * w, b: sum.b + c.b * w, a: sum.a + c.a * w }
+                }
+            }
+            let at = l.place(x.to_u64(), y.to_u64())
+            let a = if k.keeps_alpha { l.data[at + 3].to_f64() / FULL_16 } else { std.f64.clamp(sum.a / k.divisor + k.bias, 0.0, 1.0) }
+            let by = if k.keeps_alpha { a } else { 1.0 }
+            let bias = if k.keeps_alpha { k.bias } else { k.bias * a }
+            out.put(at, Rgba {
+                r: std.f64.clamp(sum.r / k.divisor + bias, 0.0, 1.0) * by, g: std.f64.clamp(sum.g / k.divisor + bias, 0.0, 1.0) * by,
+                b: std.f64.clamp(sum.b / k.divisor + bias, 0.0, 1.0) * by, a,
+            })
+        }
+    }
+    out
+}
+
+fn steps_of(i: u64, target: u64, step: f64) -> i64 { std.f64.round((i.to_f64() - target.to_f64()) * step).to_i64() }
+
+/// The place that counts for one that may be outside. Less than `first` if there is none.
+fn edge_place(at: i64, first: i64, end: i64, how: Edge) -> i64 {
+    if at >= first && at < end { return at }
+    match how {
+        .Duplicate => if at < first { first } else { end - 1 }
+        .Wrap => first + remainder(at - first, end - first)
+        .None => first - 1
+    }
+}

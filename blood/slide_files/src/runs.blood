@@ -20,6 +20,8 @@ pub struct RunStyle {
     pub letter_spacing: f64,
     /// A web address, or `#` and the part of a slide.
     pub link: Option<str> = .None,
+    /// See [[RunProps.language]].
+    pub language: str = "",
 }
 
 /// `scale` is [[BodyProps.font_scale]].
@@ -34,6 +36,7 @@ pub fn RunProps.style(p: RunProps, scheme: Scheme, scale: f64) -> RunStyle {
         bold: p.bold, italic: p.italic, underline: p.underline, strike: p.strike,
         color: p.color ?? scheme.named("tx1") ?? drawing.BLACK,
         picture: p.picture.clone(), highlight: p.highlight, baseline_shift: p.baseline * size, letter_spacing: p.spacing * scale,
+        language: p.language.clone(),
     }
 }
 

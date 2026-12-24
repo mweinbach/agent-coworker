@@ -62,7 +62,7 @@ fn outline(ops: [drawing.Op]) -> Vec<drawing.Op> {
             .Path(p) => if p.stroke.is_some() { out.push(.Path(drawing.PathOp { path: p.path.clone(), even_odd: p.even_odd, stroke: p.stroke.clone() })) }
             .Group(g) => {
                 let own = outline(g.ops)
-                if !own.is_empty() { out.push(.Group(drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, ops: own })) }
+                if !own.is_empty() { out.push(.Group(drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, blend: g.blend, isolated: g.isolated, ops: own })) }
             }
             _ => {}
         }
@@ -71,7 +71,7 @@ fn outline(ops: [drawing.Op]) -> Vec<drawing.Op> {
 }
 
 fn same_group(g: drawing.GroupOp, move ops: Vec<drawing.Op>) -> drawing.Op {
-    .Group(drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, ops })
+    .Group(drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, blend: g.blend, isolated: g.isolated, ops })
 }
 
 /// The text of a shape, taken apart. One group is for the place of the shape, and the one in it for the direction of the text.
@@ -82,7 +82,7 @@ struct Text {
     steps: Vec<drawing.Op>,
 }
 
-fn bare(g: drawing.GroupOp) -> drawing.GroupOp { drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, ops: [] } }
+fn bare(g: drawing.GroupOp) -> drawing.GroupOp { drawing.GroupOp { transform: g.transform, clip: g.clip.clone(), opacity: g.opacity, blend: g.blend, isolated: g.isolated, ops: [] } }
 
 /// Nothing if the text is drawn in another way.
 fn Text.of(op: drawing.Op) -> Option<Text> {

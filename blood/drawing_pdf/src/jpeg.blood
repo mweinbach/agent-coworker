@@ -9,6 +9,8 @@ struct CleanJpeg {
     inverted: bool
     width: u64
     height: u64
+    /// What its colors mean. Empty when that's what screens show.
+    profile: Vec<u8> = []
 }
 
 /// The bytes of a JPEG without what a PDF doesn't need, such as where a photo was taken, or how to turn it: Office doesn't

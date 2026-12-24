@@ -5,6 +5,8 @@
 /// left out, and PowerPoint makes it again from the data when it opens the file.
 namespace slide_edit
 
+const LEFT_OUT: str = "left out, PowerPoint makes it when it opens the file"
+
 const DRAWING_LINK: str = "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing"
 
 /// The part with the data of the diagram in a frame. None for other shapes.
@@ -54,7 +56,7 @@ fn Editor.set_diagram_text(mut ed: Editor, map: std.json.Value, mut a: Args) -> 
     }
     let texts: Vec<str> = []
     for own in ed.nodes_of(data)? { texts.push(own.text.clone()) }
-    ed.about(spot).with("nodes", texts_value(texts)).text("drawing", if kept { "updated" } else { "left out, PowerPoint makes it when it opens the file" })
+    ed.about(spot).with("nodes", texts_value(texts)).text("drawing", if kept { "updated" } else { LEFT_OUT })
 }
 
 fn too_far(nodes: Vec<slide_files.DiagramNode>) -> office_files.Error {

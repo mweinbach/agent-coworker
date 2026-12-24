@@ -21,21 +21,21 @@ fn chart_scheme(s: slide_files.Scheme) -> drawing_charts.Scheme {
     out
 }
 
-/// Draws the chart in a part into a box that starts at the origin.
-fn Drawer.draw_chart(mut d: Drawer, r: slide_files.Reading, part: str, w: f64, h: f64, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+/// Draws the chart in a part into a box that starts at the origin. Gives what it shows in words.
+fn Drawer.draw_chart(mut d: Drawer, mut p: Painter, r: slide_files.Reading, part: str, nest: Nest, w: f64, h: f64, mut out: Vec<drawing.Op>) -> str needs { drawing_fonts.FontFiles } {
     // Thousands of frames can show one large chart, and reading it takes as long as drawing.
     if !d.spend(CHART_COST) {
         d.notes.add("The charts of this slide have too much in them to draw it all.")
-        return
+        return ""
     }
     let .Some(root) = r.tree_of(part) else {
         d.notes.add("A chart could not be read.")
-        return
+        return ""
     }
     let own = r.at(part)
     let scheme = chart_scheme(r.chain.scheme)
     if own.theme_override() is .Some(theme) { scheme.take_theme(drawing_charts.Element { tree: theme.tree, id: theme.id }) }
-    let chart = drawing_charts.Chart.read(drawing_charts.Element { tree: root.tree, id: root.id }, scheme)
+    let chart = d.charts.get_cloned(part) ?? drawing_charts.Chart.read(drawing_charts.Element { tree: root.tree, id: root.id }, scheme)
     if chart.is_empty() && chart.notes.is_empty() { chart.notes.push("A chart of an unusual type is not drawn.") }
     for fill in mut chart.pictures { fill.shown = d.shown_picture(own, fill) }
     std.mem.swap(mut d.pen.fonts, mut d.fonts)
@@ -46,7 +46,57 @@ fn Drawer.draw_chart(mut d: Drawer, r: slide_files.Reading, part: str, w: f64, h
     d.spare = d.pen.spare
     std.mem.swap(mut d.pen.fonts, mut d.fonts)
     std.mem.swap(mut d.pen.pictures, mut d.pictures)
-    for note in d.pen.notes { d.notes.add(note) }
+    let has_shapes = d.draw_on_chart(mut p, own, nest, w, h, mut out)
+    for note in d.pen.notes { if !has_shapes || note != drawing_charts.SHAPES_NOTE { d.notes.add(note) } }
+    chart.in_words()
+}
+
+/// A chart of a slide as a PNG file with an empty background, for programs that don't know its kind.
+pub fn Drawer.picture_of_chart(mut d: Drawer, mut deck: slide_files.Deck, slide: str, chart: str, w: f64, h: f64) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let chain = deck.chain_for_chart(slide, chart)?
+    d.begin()
+    d.take_fonts(deck)
+    d.spare = MAX_COPIES
+    d.tags.is_on = false
+    let page = drawing.Page { width: w, height: h, background: drawing.WHITE.with_alpha(0.0) }
+    let r = slide_files.Reading.of(deck, chain)
+    let p = Painter { options: DrawOptions {}, number: 1, background: .None, ids: slide_files.ShapeIds.new() }
+    let _ = d.draw_chart(mut p, r, chart, Nest { space: slide_files.Space.root() }, w, h, mut page.ops)
+    if page.ops.is_empty() { fail office_files.Error { message: "The chart can't be drawn." } }
+    drawing_pictures.read_svg_glyphs(mut d.fonts, page.ops)
+    drawing_text.page_to_png(mut d.fonts, page, d.pictures, drawing_raster.Options { scale: 2.0, max_side: 2400 }) catch { drawing_raster.Error { message } => fail office_files.Error { message } }
+}
+
+/// Draws the shapes that lie on a chart. Gives whether there are any.
+fn Drawer.draw_on_chart(mut d: Drawer, mut p: Painter, chart: slide_files.Reading, nest: Nest, w: f64, h: f64, mut out: Vec<drawing.Op>) -> bool needs { drawing_fonts.FontFiles } {
+    let .Some((part, root)) = chart.shapes_on_chart() else { return false }
+    // Such a shape can be a chart again.
+    if nest.space.depth >= slide_files.MAX_GROUP_DEPTH {
+        d.notes.add("Groups nested very deeply are not drawn.")
+        return true
+    }
+    let (was_inside, was_covered) = (p.is_inside, d.tags.is_covered)
+    p.is_inside = true
+    // The chart is one picture for those who can't see it.
+    d.tags.is_covered = true
+    let r = chart.at(part)
+    let around = slide_files.Space { depth: nest.space.depth + 1 }
+    let ops: Vec<drawing.Op> = []
+    let next = root.first()
+    while next is .Some(anchor) {
+        next = anchor.next()
+        for e in slide_files.shapes_in(anchor) {
+            if !slide_files.is_shape(e) { continue }
+            if around.on_chart(anchor, e, w, h) is .Some(space) { d.draw_shape(mut p, r, e, Nest { space }, mut ops) } else { d.notes.add("A shape on a chart is not drawn, as its place is missing.") }
+        }
+    }
+    p.is_inside = was_inside
+    d.tags.is_covered = was_covered
+    if d.spend(drawing_charts.weight_of(ops)) { out.append_move(ops) } else {
+        d.spare = 0
+        d.notes.add("The charts of this slide have too much in them to draw it all.")
+    }
+    true
 }
 
 const CHART_COST: u64 = 200

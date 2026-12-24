@@ -37,7 +37,9 @@ pub fn html_table(mut looks: Looks, metrics: Metrics, book: sheet_model.Workbook
     if rows.is_empty() || cols.is_empty() { return .None }
     let merges = Merges.new(sheet.merges, area)
     let normal = book.styles[0].font.clone()
-    let html = "<meta charset=\"utf-8\"><table style=\"border-collapse:collapse;"
+    let html = "<meta charset=\"utf-8\"><table "
+    if sheet.right_to_left { html.push("dir=\"rtl\" ") }
+    html.push("style=\"border-collapse:collapse;")
     push_font_css(mut html, normal, .None)
     html.push("\"><colgroup>")
     for col in cols {
@@ -92,7 +94,13 @@ fn push_cell(mut html: str, mut looks: Looks, book: sheet_model.Workbook, c: Htm
     }
     let kind: sheet_model.CellKind = if book.sheets[looks.sheet.to_u64()].cell(c.row, c.col) is .Some(cell) { cell.kind } else { .Empty }
     let css = ""
+    let is_mirrored = book.sheets[looks.sheet.to_u64()].right_to_left
     push_cell_css(mut css, look.style, kind, look.text.color, normal)
+    // Text of which the format says nothing begins where its first letter says, and not where the table does.
+    if look.style.align.horizontal == .General && kind != .Number && kind != .Bool && kind != .Error && !look.text.text.is_empty() {
+        let is_back = goes_left(look.text.text)
+        if is_back != is_mirrored || is_back { css.push(if is_back { "text-align:right;" } else { "text-align:left;" }) }
+    } else if look.style.align.horizontal == .Left && is_mirrored { css.push("text-align:left;") }
     let edges = look.style.borders
     if c.last is .Some(m) {
         // The far sides of a merge are those of its last cells.
@@ -102,9 +110,9 @@ fn push_cell(mut html: str, mut looks: Looks, book: sheet_model.Workbook, c: Htm
         }
     }
     push_border_css(mut css, "top", edges.top)
-    push_border_css(mut css, "right", edges.right)
+    push_border_css(mut css, "right", if is_mirrored { edges.left } else { edges.right })
     push_border_css(mut css, "bottom", edges.bottom)
-    push_border_css(mut css, "left", edges.left)
+    push_border_css(mut css, "left", if is_mirrored { edges.right } else { edges.left })
     if !css.is_empty() {
         html.push(" style=\"")
         html.push(css)

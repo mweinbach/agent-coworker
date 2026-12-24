@@ -216,7 +216,7 @@ fn Editor.add_media(mut ed: Editor, map: std.json.Value, mut a: Args, files: Fil
     let h = height ?? (if width is .Some(wide) { wide / ratio } else { usual.h * scale })
     let x = a.number("x")? ?? (page.w - w) / 2.0
     let y = a.number("y")? ?? (page.h - h) / 2.0
-    let picture = if a.text("poster")? is .Some(path) { ed.store_picture_bytes(file_of(files, path, "picture")?)? } else {
+    let picture = if a.text("poster")? is .Some(path) { ed.store_upright(file_of(files, path, "picture")?.to_owned())? } else {
         ed.store_picture_bytes(stand_in(is_video, PixelSize { w: std.f64.max(w, 1.0), h: std.f64.max(h, 1.0) })?)?
     }
     let image = ed.deck.package.relate(part, "image", .Part(picture.part))?
@@ -307,7 +307,7 @@ fn Editor.set_media(mut ed: Editor, map: std.json.Value, mut a: Args, files: Fil
         if found is .Some(own) { if own.seconds is .Some(all) { wish.length = .Some(left_of(all, wish.trim.start ?? media.trim.start, wish.trim.end ?? media.trim.end)?) } }
     }
     if a.text("poster")? is .Some(path) {
-        let picture = ed.store_picture_bytes(file_of(files, path, "picture")?)?
+        let picture = ed.store_upright(file_of(files, path, "picture")?.to_owned())?
         let link = ed.deck.package.relate(spot.part, "image", .Part(picture.part))?
         let old = links_in(ed.deck.package.trees[spot.tree], spot.node)
         ed.change(spot) { mut x, shape => try { x.set_attr(x.path(shape, ["blipFill", "blip"]) ?? fail error("This shape has no picture."), "r:embed", link) } }?

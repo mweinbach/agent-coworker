@@ -12,6 +12,12 @@ pub fn PdfPages.new(count: u64) -> PdfPages { PdfPages { writer: drawing_pdf.Pag
 /// See [[drawing_pdf.PageWriter.name_pages]].
 pub fn PdfPages.name_pages(mut w: PdfPages, pages: [drawing.LaidOutPage]) { w.writer.name_pages(pages) }
 
+/// See [[drawing_pdf.PageWriter.name_place]].
+pub fn PdfPages.name_place(mut w: PdfPages, name: str, page: u64, at: drawing.Point, height: f64) { w.writer.name_place(name, page, at, height) }
+
+/// See [[drawing_pdf.PageWriter.start_tags]].
+pub fn PdfPages.start_tags(mut w: PdfPages) { w.writer.start_tags() }
+
 /// Writes the next page.
 pub fn PdfPages.add(mut w: PdfPages, mut fonts: TextFonts, page: drawing.Page, pictures: drawing.Pictures) needs { drawing_fonts.FontFiles } {
     fonts.read_pictures(page.ops)

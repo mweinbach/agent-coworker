@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="2000" height="200" viewBox="0 0 2000 200">
+  <!-- Noise and light. The picture is as large as its numbers, as other programs count pixels for some of these. -->
+  <defs>
+    <circle id="thing" cx="100" cy="100" r="80" fill="#c08040"/>
+    <filter id="ripples" x="0" y="0" width="1" height="1"><feTurbulence baseFrequency="0.02 0.05" numOctaves="3" seed="4"/></filter>
+    <filter id="clouds" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feTurbulence type="fractalNoise" baseFrequency="0.03" numOctaves="2"/></filter>
+    <filter id="other" x="0" y="0" width="1" height="1"><feTurbulence type="fractalNoise" baseFrequency="0.031" seed="-2.5"/></filter>
+    <filter id="dull" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feGaussianBlur in="SourceAlpha" stdDeviation="8"/><feDiffuseLighting surfaceScale="12" lighting-color="#ffe0a0"><feDistantLight azimuth="235" elevation="40"/></feDiffuseLighting></filter>
+    <filter id="shiny" x="0" y="0" width="1" height="1"><feGaussianBlur in="SourceAlpha" stdDeviation="8"/><feSpecularLighting surfaceScale="8" specularConstant="0.9" specularExponent="12" lighting-color="white" result="l"><fePointLight x="40" y="30" z="60"/></feSpecularLighting><feComposite in="SourceGraphic" in2="l" operator="arithmetic" k2="1" k3="1"/></filter>
+    <filter id="spot" x="0" y="0" width="1" height="1"><feDiffuseLighting diffuseConstant="1.2"><feSpotLight x="100" y="100" z="150" pointsAtX="70" pointsAtY="90" pointsAtZ="0" specularExponent="4" limitingConeAngle="25"/></feDiffuseLighting></filter>
+    <filter id="edges" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feConvolveMatrix order="3" kernelMatrix="0 -1 0 -1 5 -1 0 -1 0" preserveAlpha="true"/></filter>
+    <filter id="relief" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB"><feConvolveMatrix order="5 3" bias="0.2" divisor="10" edgeMode="none" targetX="1" kernelMatrix="1 1 1 1 1 2 1 0 -1 -2 1 0 0 1 0"/></filter>
+  </defs>
+  <g transform="translate(0 0)"><g filter="url(#ripples)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(200 0)"><g filter="url(#clouds)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(400 0)"><g filter="url(#other)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(600 0)"><g filter="url(#dull)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(800 0)"><g filter="url(#shiny)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(1000 0)"><g filter="url(#spot)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(1200 0)"><g filter="url(#edges)"><use xlink:href="#thing"/></g></g>
+  <g transform="translate(1400 0)"><g filter="url(#relief)"><use xlink:href="#thing"/></g></g>
+</svg>

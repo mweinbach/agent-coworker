@@ -1,0 +1,95 @@
+/// How colors mix with those under them, as in the standard of the W3C for blending, which is also that of PDF.
+namespace drawing_raster
+
+/// A pixel over another one. Both have their colors multiplied with alpha, as in the file `blend`.
+fn mixed_over(under: u32, pixel: u32, how: drawing.Blend) -> u32 {
+    let below = under >> 24
+    if how == .Normal || below == 0 { return over(under, pixel) }
+    let (b, s) = (Rgba.of_pixel(under), Rgba.of_pixel(pixel))
+    b.under(s, how).to_pixel()
+}
+
+/// A color with parts from 0 to 1, multiplied with alpha.
+@derive(Copy)
+struct Rgba { r: f64, g: f64, b: f64, a: f64 }
+
+fn Rgba.of_pixel(p: u32) -> Rgba {
+    Rgba { r: (p & 255).to_f64() / 255.0, g: ((p >> 8) & 255).to_f64() / 255.0, b: ((p >> 16) & 255).to_f64() / 255.0, a: (p >> 24).to_f64() / 255.0 }
+}
+
+fn byte_part(v: f64) -> u32 { std.f64.round(std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u32() }
+
+fn Rgba.to_pixel(c: Rgba) -> u32 { byte_part(c.r) | (byte_part(c.g) << 8) | (byte_part(c.b) << 16) | (byte_part(c.a) << 24) }
+
+/// What one sees when `top` lies on this color.
+fn Rgba.under(b: Rgba, top: Rgba, how: drawing.Blend) -> Rgba {
+    let a = top.a + b.a * (1.0 - top.a)
+    if how == .Normal || !(b.a > 0.0) || !(top.a > 0.0) {
+        let rest = 1.0 - top.a
+        return Rgba { r: top.r + b.r * rest, g: top.g + b.g * rest, b: top.b + b.b * rest, a }
+    }
+    let low = Tint { r: b.r / b.a, g: b.g / b.a, b: b.b / b.a }
+    let high = Tint { r: top.r / top.a, g: top.g / top.a, b: top.b / top.a }
+    let m: Tint = match how {
+        .Hue => high.with_saturation(low.saturation()).with_light(low.light())
+        .Saturation => low.with_saturation(high.saturation()).with_light(low.light())
+        .Color => high.with_light(low.light())
+        .Luminosity => low.with_light(high.light())
+        _ => Tint { r: mixed_part(low.r, high.r, how), g: mixed_part(low.g, high.g, how), b: mixed_part(low.b, high.b, how) }
+    }
+    let (both, only_top, only_low) = (b.a * top.a, 1.0 - b.a, 1.0 - top.a)
+    Rgba { r: m.r * both + top.r * only_top + b.r * only_low, g: m.g * both + top.g * only_top + b.g * only_low, b: m.b * both + top.b * only_top + b.b * only_low, a }
+}
+
+/// `s` on `b`, for ways that look at one part of a color at a time.
+fn mixed_part(b: f64, s: f64, how: drawing.Blend) -> f64 {
+    match how {
+        .Multiply => b * s
+        .Screen => b + s - b * s
+        .Overlay => hard_light(s, b)
+        .Darken => std.f64.min(b, s)
+        .Lighten => std.f64.max(b, s)
+        .ColorDodge => if b <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.f64.min(b / (1.0 - s), 1.0) }
+        .ColorBurn => if b >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.f64.min((1.0 - b) / s, 1.0) }
+        .HardLight => hard_light(b, s)
+        .SoftLight => {
+            if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b) }
+            let d = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { std.f64.sqrt(b) }
+            b + (2.0 * s - 1.0) * (d - b)
+        }
+        .Difference => std.f64.abs(b - s)
+        .Exclusion => b + s - 2.0 * b * s
+        _ => s
+    }
+}
+
+fn hard_light(b: f64, s: f64) -> f64 { if s <= 0.5 { b * 2.0 * s } else { b + (2.0 * s - 1.0) - b * (2.0 * s - 1.0) } }
+
+/// A color without alpha.
+@derive(Copy)
+struct Tint { r: f64, g: f64, b: f64 }
+
+fn Tint.light(t: Tint) -> f64 { 0.3 * t.r + 0.59 * t.g + 0.11 * t.b }
+
+fn Tint.most(t: Tint) -> f64 { std.f64.max(t.r, std.f64.max(t.g, t.b)) }
+
+fn Tint.least(t: Tint) -> f64 { std.f64.min(t.r, std.f64.min(t.g, t.b)) }
+
+fn Tint.saturation(t: Tint) -> f64 { t.most() - t.least() }
+
+fn Tint.with_saturation(t: Tint, s: f64) -> Tint {
+    let (low, range) = (t.least(), t.saturation())
+    if !(range > 0.0) { return Tint { r: 0.0, g: 0.0, b: 0.0 } }
+    Tint { r: (t.r - low) * s / range, g: (t.g - low) * s / range, b: (t.b - low) * s / range }
+}
+
+/// The same color as light as `l`, moved to gray as far as it has to be to exist.
+fn Tint.with_light(t: Tint, l: f64) -> Tint {
+    let by = l - t.light()
+    let c = Tint { r: t.r + by, g: t.g + by, b: t.b + by }
+    let (low, high, mean) = (c.least(), c.most(), c.light())
+    let to = 1.0
+    if low < 0.0 && mean > low { to = mean / (mean - low) }
+    if high > 1.0 && high > mean { to = std.f64.min(to, (1.0 - mean) / (high - mean)) }
+    Tint { r: mean + (c.r - mean) * to, g: mean + (c.g - mean) * to, b: mean + (c.b - mean) * to }
+}

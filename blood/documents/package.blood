@@ -11,6 +11,7 @@ Package {
         Dep { name: "drawing_math" }
         Dep { name: "drawing_text" }
         Dep { name: "drawing_pdf" }
+        Dep { name: "drawing_pictures" }
         Dep { name: "drawing_raster" }
         Dep { name: "code_pages" }
         Dep { name: "office_files" }

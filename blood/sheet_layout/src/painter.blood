@@ -39,6 +39,10 @@ struct Painter {
     taken_age: u64 = 0
     /// The sheet and cell of the drawing in hand, for notes.
     place: str = ""
+    /// Whether the first column is at the right. Rows, columns and areas count as always, and only what is drawn changes sides.
+    is_mirrored: bool = false
+    /// What the steps are, for files.
+    tags: SheetTags = SheetTags {}
 }
 
 /// Forgets pictures once too much of them is old, with all that names them. Do this only between drawings. Gives whether it did.
@@ -77,31 +81,45 @@ fn Painter.draw<S: PictureFiles>(
     let (x0, y0) = (p.metrics.x(area.left), p.metrics.y(area.top))
     let cols = p.metrics.visible_cols(area.left, area.right, x0)
     let rows = p.metrics.visible_rows(area.top, area.bottom, y0)
+    let is_mirrored = p.is_mirrored
     let most = MAX_DRAWN_CELLS / std.num.max(cols.len(), 1)
     if rows.len() > most {
         p.notes.insert("There are too many cells to draw all of them at once.")
         rows.truncate(most)
     }
     let (width, height) = (p.metrics.x(area.right + 1) - x0, p.metrics.y(area.bottom + 1) - y0)
+    if is_mirrored { for col in mut cols { col.start = width - col.start - col.size } }
     // Text from the left may reach into the area, and it has to know which cells are merged there.
     let wide = sheet_model.Area { top: area.top, left: area.left.saturating_sub(MAX_OVERFLOW), bottom: area.bottom, right: area.right }
     let merges = Merges.new(sheet.merges, wide)
     let layers = Layers {}
     let lines = CellLines.new(area.left, area.cols())
+    let has_tags = p.tags.tags_steps()
+    if has_tags { p.tags.find_heads(sheet, area) }
+    let links: Vec<u64> = []
+    for i in 0..sheet.links.len() { if sheet.links[i].area.touches(area) && !runs_code(sheet.links[i].text) { links.push(i) } }
     for row in rows {
         merges.go_to(row.index)
         lines.go_to(row.index)
         if area.left > 0 {
             if sheet.rows.get(row.index) is .Some(data) {
                 if cell_before(data, area.left) is .Some(cell) {
-                    if merges.at(cell.column()).is_none() { p.text_before(book, mut fonts, cell, row, x0, width, merges, mut layers) }
+                    if merges.at(cell.column()).is_none() {
+                        let before = std.mem.take(mut layers.texts)
+                        p.text_before(book, mut fonts, cell, row, area.left, width, merges, mut layers)
+                        let own = std.mem.replace(mut layers.texts, before)
+                        if has_tags { p.push_text_before(cell.column(), row.index, area.left, own, mut layers.texts) } else { layers.texts.append_move(own) }
+                    }
                 }
             }
         }
         for col in cols {
-            let .Some(look) = p.looks.at(book, row.index, col.index) else { continue }
             let rect = drawing.Rect.new(col.start, row.start, col.size, row.size)
             let merge = merges.at(col.index)
+            let .Some(look) = p.looks.at(book, row.index, col.index) else {
+                if has_tags && merge.is_none() { p.push_single(book, links, row.index, col.index, rect, [], mut layers.texts) }
+                continue
+            }
             let edges = look.style.borders
             if merge is .Some(m) {
                 if row.index > m.top { edges.top = .None }
@@ -109,38 +127,44 @@ fn Painter.draw<S: PictureFiles>(
                 if col.index > m.left { edges.left = .None }
                 if col.index < m.right { edges.right = .None }
             }
-            lines.add_cell(col.index, rect, edges)
-            if merge.is_none() { p.cell(book, mut fonts, row.index, col.index, look, rect, false, width, merges, mut layers) }
+            lines.add_cell(if is_mirrored { area.left + (area.right - col.index) } else { col.index }, rect, if is_mirrored { mirrored(edges) } else { edges })
+            if merge.is_some() { continue }
+            let before = std.mem.take(mut layers.texts)
+            p.cell(book, mut fonts, row.index, col.index, look, rect, false, p.sides_in(width), merges, mut layers)
+            let own = std.mem.replace(mut layers.texts, before)
+            if has_tags { p.push_single(book, links, row.index, col.index, rect, own, mut layers.texts) } else { layers.texts.append_move(own) }
         }
     }
     for i in 0..merges.all.len() {
         let m = merges.all[i]
         if !merges.is_seen[i] || !m.touches(area) { continue }
-        let rect = p.metrics.rect_of(m, x0, y0)
+        let rect = p.seen_at(p.metrics.rect_of(m, x0, y0), width)
         if !(rect.w > 0.0 && rect.h > 0.0) { continue }
         layers.covers.push(rect)
-        if p.looks.at(book, m.top, m.left) is .Some(look) { p.cell(book, mut fonts, m.top, m.left, look, rect, true, width, merges, mut layers) }
+        let before = std.mem.take(mut layers.texts)
+        if p.looks.at(book, m.top, m.left) is .Some(look) { p.cell(book, mut fonts, m.top, m.left, look, rect, true, p.sides_in(width), merges, mut layers) }
+        let own = std.mem.replace(mut layers.texts, before)
+        if has_tags { p.push_joined(book, links, m, rect, own, mut layers.texts) } else { layers.texts.append_move(own) }
     }
     if options.gridlines {
-        draw_gridlines(rows, cols, options.pixel, drawing.Rect.new(x0, y0, width, height), mut out)
+        draw_gridlines(rows, cols, options.pixel, drawing.Rect.new(x0, y0, width, height), is_mirrored, mut out)
         // Merged cells and text over empty cells have no lines inside.
         for r in layers.covers { add_rect(drawing.Rect.new(r.x + 0.3, r.y + 0.3, r.w - 0.6, r.h - 0.6), drawing.WHITE, mut out) }
     }
     out.append_move(std.mem.take(mut layers.fills))
     out.append_move(std.mem.take(mut layers.texts))
     lines.draw(mut out)
-    for link in sheet.links {
-        if runs_code(link.text) { continue }
-        if link.area.intersect(area) is .Some(part) { out.push(.Link(drawing.LinkOp { rect: p.metrics.rect_of(part, x0, y0), url: link.text.clone() })) }
-    }
+    // With tags, each cell has its own link.
+    if !has_tags { for i in links { if sheet.links[i].area.intersect(area) is .Some(part) { out.push(p.link_to(book, i, p.seen_at(p.metrics.rect_of(part, x0, y0), width))) } } }
     if options.comments {
         for comment in sheet.comments {
             if !area.contains(comment.row, comment.col) { continue }
-            let r = p.metrics.rect_of(sheet_model.Area.cell(comment.row, comment.col), x0, y0)
+            let r = p.seen_at(p.metrics.rect_of(sheet_model.Area.cell(comment.row, comment.col), x0, y0), width)
+            let (x, inside): (f64, f64) = if is_mirrored { (r.x, 5.0) } else { (r.x + r.w, -5.0) }
             let corner = drawing.Path {}
-            corner.move_to(r.x + r.w - 5.0, r.y)
-            corner.line_to(r.x + r.w, r.y)
-            corner.line_to(r.x + r.w, r.y + 5.0)
+            corner.move_to(x + inside, r.y)
+            corner.line_to(x, r.y)
+            corner.line_to(x, r.y + 5.0)
             corner.close()
             add_filled(corner, COMMENT, mut out)
         }
@@ -164,7 +188,7 @@ fn runs_code(url: str) -> bool {
     name == "javascript" || name == "vbscript" || name == "data"
 }
 
-fn draw_gridlines(rows: [Strip], cols: [Strip], pixel: Option<f64>, area: drawing.Rect, mut out: Vec<drawing.Op>) {
+fn draw_gridlines(rows: [Strip], cols: [Strip], pixel: Option<f64>, area: drawing.Rect, is_mirrored: bool, mut out: Vec<drawing.Op>) {
     let stroke = solid(GRIDLINE, 0.5)
     for row in rows {
         let y = row.start + row.size
@@ -172,8 +196,12 @@ fn draw_gridlines(rows: [Strip], cols: [Strip], pixel: Option<f64>, area: drawin
         else { add_line(drawing.Point.at(0.0, y), drawing.Point.at(area.w, y), stroke, mut out) }
     }
     for col in cols {
-        let x = col.start + col.size
-        if pixel is .Some(px) { add_rect(drawing.Rect.new(pixel_before(x, area.x, px), 0.0, px, area.h), GRIDLINE, mut out) }
+        // The line of a column is at its end.
+        let x = if is_mirrored { col.start } else { col.start + col.size }
+        if pixel is .Some(px) {
+            let start = if is_mirrored { area.w - pixel_before(area.w - x, area.x, px) - px } else { pixel_before(x, area.x, px) }
+            add_rect(drawing.Rect.new(start, 0.0, px, area.h), GRIDLINE, mut out)
+        }
         else { add_line(drawing.Point.at(x, 0.0), drawing.Point.at(x, area.h), stroke, mut out) }
     }
 }
@@ -182,6 +210,16 @@ fn draw_gridlines(rows: [Strip], cols: [Strip], pixel: Option<f64>, area: drawin
 /// same ones.
 fn pixel_before(edge: f64, origin: f64, pixel: f64) -> f64 { std.f64.round((origin + edge) / pixel) * pixel - origin - pixel }
 
+/// Where something is drawn that lies at `r` when columns go to the right, in an area of this width.
+fn Painter.seen_at(p: Painter, r: drawing.Rect, width: f64) -> drawing.Rect { if p.is_mirrored { drawing.Rect.new(width - r.x - r.w, r.y, r.w, r.h) } else { r } }
+
+/// How far text may run over an area of this width. Text from the cells before it comes in from the other side.
+fn Painter.sides_in(p: Painter, width: f64) -> Sides { if p.is_mirrored { Sides { left: 0.0 } } else { Sides { right: width } } }
+
+fn mirrored(edges: sheet_model.Borders) -> sheet_model.Borders {
+    sheet_model.Borders { left: edges.right, right: edges.left, diagonal_down: edges.diagonal_up, diagonal_up: edges.diagonal_down, ..edges }
+}
+
 /// Text of a cell to the left of the area.
 fn Painter.text_before(
     mut p: Painter
@@ -189,7 +227,7 @@ fn Painter.text_before(
     mut fonts: drawing_text.TextFonts
     cell: sheet_model.Cell
     row: Strip
-    x0: f64
+    first: u32
     width: f64
     merges: Merges
     mut layers: Layers
@@ -198,8 +236,8 @@ fn Painter.text_before(
     let .Some(look) = p.looks.at(book, row.index, col) else { return }
     if look.text.text.is_empty() || !can_overflow(cell, look.style.align) { return }
     let left = p.metrics.x(col)
-    let rect = drawing.Rect.new(left - x0, row.start, p.metrics.x(col + 1) - left, row.size)
-    p.text(book, mut fonts, TextCell { row: row.index, col, cell, rect, is_merged: false, room_right: width }, look, merges, mut layers)
+    let rect = p.seen_at(drawing.Rect.new(left - p.metrics.x(first), row.start, p.metrics.x(col + 1) - left, row.size), width)
+    p.text(book, mut fonts, TextCell { row: row.index, col, cell, rect, is_merged: false, sides: p.sides_in(width) }, look, merges, mut layers)
 }
 
 /// Draws everything in a cell but the lines around it.
@@ -212,29 +250,29 @@ fn Painter.cell(
     look: CellLook
     rect: drawing.Rect
     is_merged: bool
-    room_right: f64
+    sides: Sides
     merges: Merges
     mut layers: Layers
 ) needs { drawing_fonts.FontFiles } {
     if look.style.fill is .Some(fill) {
         if rect.to_path() is .Some(path) { layers.fills.push(.Path(drawing.PathOp { path, fill: .Some(cell_fill(fill, rect)) })) }
     }
-    if look.bar is .Some(bar) { draw_bar(bar, rect, mut layers.fills) }
+    if look.bar is .Some(bar) { draw_bar(if p.is_mirrored { Bar { start: 1.0 - bar.end, end: 1.0 - bar.start, color: bar.color } } else { bar }, rect, mut layers.fills) }
     let inner = rect
     if look.icon is .Some(icon) {
         let size = std.f64.max(std.f64.min(within(look.style.font.size, 1.0, 409.0, 11.0) * 0.95, rect.h - 1.0), 4.0)
         let top = std.f64.max(rect.y + rect.h - size - 1.5, rect.y)
-        draw_icon(icon, drawing.Rect.new(rect.x + PAD, top, size, size), mut layers.texts)
-        inner.x += size + PAD
+        draw_icon(icon, drawing.Rect.new(if p.is_mirrored { rect.x + rect.w - PAD - size } else { rect.x + PAD }, top, size, size), mut layers.texts)
+        if !p.is_mirrored { inner.x += size + PAD }
         inner.w = std.f64.max(inner.w - size - PAD, 1.0)
     }
     let (right, bottom) = (rect.x + rect.w, rect.y + rect.h)
-    let borders = look.style.borders
+    let borders = if p.is_mirrored { mirrored(look.style.borders) } else { look.style.borders }
     if borders.diagonal_down is .Some(edge) { add_line(drawing.Point.at(rect.x, rect.y), drawing.Point.at(right, bottom), edge_stroke(edge), mut layers.texts) }
     if borders.diagonal_up is .Some(edge) { add_line(drawing.Point.at(rect.x, bottom), drawing.Point.at(right, rect.y), edge_stroke(edge), mut layers.texts) }
     if look.text.text.is_empty() { return }
     let .Some(cell) = book.sheets[p.looks.sheet.to_u64()].cell(row, col) else { return }
-    p.text(book, mut fonts, TextCell { row, col, cell, rect: inner, is_merged, room_right }, look, merges, mut layers)
+    p.text(book, mut fonts, TextCell { row, col, cell, rect: inner, is_merged, sides }, look, merges, mut layers)
 }
 
 fn cell_fill(fill: sheet_model.CellFill, rect: drawing.Rect) -> drawing.Fill {
@@ -262,18 +300,21 @@ fn Painter.drawings<S: PictureFiles>(
     mut out: Vec<drawing.Op>
 ) needs { drawing_fonts.FontFiles } {
     let sheet = book.sheets[p.looks.sheet.to_u64()]
+    let has_tags = p.tags.tags_steps()
     p.open_drawing(book, files)
     for i in 0..sheet.drawings.len() {
         let d = sheet.drawings[i]
         let r = drawing_rect(p.metrics, d.anchor)
         r.x -= room.x
         r.y -= room.y
+        r = p.seen_at(r, room.w)
         // A line across or down has no height or no width.
         let is_line = if d.kind is .Shape(shape) { shape.view().is_line } else { false }
         let seen = turned_bounds(r, d.setup)
         if !(seen.x < room.w && seen.y < room.h && seen.x + seen.w > 0.0 && seen.y + seen.h > 0.0) || (!is_line && !(r.w > 0.0 && r.h > 0.0)) { continue }
         let ops: Vec<drawing.Op> = []
         p.drawing(book, mut fonts, files, i, r, mut ops)
+        if has_tags { ops = p.tag_drawing(book, i, r, ops) }
         if seen.x >= -1.0 && seen.y >= -1.0 && seen.x + seen.w <= room.w + 1.0 && seen.y + seen.h <= room.h + 1.0 {
             out.append_move(ops)
         } else if !ops.is_empty() {

@@ -84,6 +84,8 @@ struct Bit {
     /// What is behind them, they themselves, and what is over them.
     under: Vec<drawing.Op> = [],
     runs: Vec<drawing.GlyphRun> = [],
+    /// How each run is turned to stand upright in a column.
+    turns: Vec<Option<drawing.Transform>> = [],
     over: Vec<drawing.Op> = [],
     /// The room of the letters on each of their lines.
     cells: Vec<drawing.Rect> = [],
@@ -100,7 +102,13 @@ fn Bit.text(b: Bit) -> str {
 fn Bit.into_ops(move b: Bit) -> Vec<drawing.Op> {
     let out: Vec<drawing.Op> = Vec.with_capacity(b.under.len() + b.runs.len() + b.over.len())
     out.append_move(std.mem.replace(mut b.under, []))
-    for run in move b.runs { out.push(.Glyphs(move run)) }
+    let turns = std.mem.replace(mut b.turns, [])
+    let at: u64 = 0
+    for run in move b.runs {
+        let letters: drawing.Op = .Glyphs(move run)
+        out.push(if turns[at] is .Some(transform) { .Group(drawing.GroupOp { transform, ops: only(move letters) }) } else { letters })
+        at += 1
+    }
     for op in move b.over { out.push(move op) }
     out
 }
@@ -166,8 +174,17 @@ fn in_text_order(run: drawing.GlyphRun) -> Vec<drawing.Glyph> {
     out
 }
 
+/// Whether a step draws nothing but letters, also when they are turned to stand upright in a column.
+fn is_letters(op: drawing.Op) -> bool {
+    match op {
+        .Glyphs(_) => true
+        .Group(g) => g.ops.len() == 1 && g.clip.is_none() && g.opacity == 1.0 && g.ops[0] is .Glyphs(_)
+        _ => false
+    }
+}
+
 /// Cuts one glyph run, and adds its letters to the last bit or to new ones. There may be `most` bits.
-fn Slicer.cut_run(mut s: Slicer, run: drawing.GlyphRun, cuts: Cuts, most: u64, mut out: Vec<Bit>) {
+fn Slicer.cut_run(mut s: Slicer, run: drawing.GlyphRun, turn: Option<drawing.Transform>, cuts: Cuts, most: u64, mut out: Vec<Bit>) {
     let glyphs = in_text_order(run)
     // Letters of this run follow each other in one run of the last bit. Its glyphs keep the places of the old run until then.
     let is_open = false
@@ -214,6 +231,7 @@ fn Slicer.cut_run(mut s: Slicer, run: drawing.GlyphRun, cuts: Cuts, most: u64, m
         }
         if !is_open {
             out[at].runs.push(drawing.GlyphRun { face: run.face, size: run.size, color: run.color, x: run.x, y: run.y, width: 0.0, glyphs: Vec.with_capacity(last - from), text: "" })
+            out[at].turns.push(turn)
             is_open = true
             left = own_left
             right = own_left + width
@@ -334,13 +352,19 @@ fn cut_letters(ops: [drawing.Op], lines: slide_layout.Lines, mut slicer: Slicer,
     let out: Vec<Bit> = []
     if most == 0 { return out }
     slicer.before.clear()
-    for i in start..to { if ops[i] is .Glyphs(run) { slicer.cut_run(run, cuts, most, mut out) } }
+    for i in start..to {
+        match ops[i] {
+            .Glyphs(run) => slicer.cut_run(run, .None, cuts, most, mut out)
+            .Group(g) => if is_letters(ops[i]) { if g.ops[0] is .Glyphs(run) { slicer.cut_run(run, .Some(g.transform), cuts, most, mut out) } }
+            _ => {}
+        }
+    }
     if out.is_empty() { return out }
     // Lines and colors behind the text are shared out.
     let shares: Vec<Share> = []
     for i in start..to {
         let op: view drawing.Op = ops[i]
-        if op is .Glyphs(_) | .Link(_) { continue }
+        if op is .Link(_) || is_letters(op) { continue }
         let .Some(area) = drawing_raster.op_area(op) else { continue }
         share_out(out, reach_of(op, area), mut shares, mut room)
         for n in 0..shares.len() {

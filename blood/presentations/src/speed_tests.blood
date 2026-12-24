@@ -91,7 +91,7 @@ fn work_on(mut fonts: drawing_text.TextFonts, bytes: [u8], work: Work, change: s
         .OneSlide => read_file(mut fonts, bytes, ReadRequest { slides: .Some("100") }, TODAY, nobody)?.len()
         .Issues => read_file(mut fonts, bytes, ReadRequest { check: true }, TODAY, nobody)?.len()
         .Draw => draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("100") }, TODAY, nobody)?.slides[0].png.len()
-        .Edit => edit_file(mut fonts, bytes, "a.pptx", change, test_files()?, nobody)?.bytes.len()
+        .Edit => edit_file(mut fonts, bytes, "a.pptx", "a.pptx", change, test_files()?, EditOptions {}, nobody)?.bytes.len()
         .Pdf => to_pdf(mut fonts, bytes, "a.pptx", "all", TODAY, nobody)?.bytes.len()
     }
 }

@@ -29,4 +29,9 @@
 ///   when the file has no picture of them.
 /// - Pictures are kept in the drawer and not in the steps, see [[Drawer.has_pictures_of]].
 /// - [[DrawnSlide.check]] stops to compare after four million pairs of shapes.
+/// - Fonts in the file are used for its text, and forgotten with the file ([[Drawer.forget_deck_fonts]]). Rust shows
+///   another font.
+/// - Chinese, Japanese and Korean characters stand upright in columns (`eaVert`), and brackets and long marks are turned
+///   when letters are stacked. In Rust they lie on their side, and stacked brackets aren't turned.
+/// - Shapes that lie on a chart are drawn.
 namespace slide_layout

@@ -17,6 +17,40 @@ const CIRCLES: u64 = 96
 /// Whether glyphs may have colors of their own, see [[Font.colored]].
 pub fn Font.has_colors(f: Font) -> bool { table_of(f.tables, COLR).is_some() && table_of(f.tables, CPAL).is_some() }
 
+const SVG: u64 = 0x53564720
+
+/// Whether glyphs may be SVG files, see [[Font.svg_file]].
+pub fn Font.has_svg(f: Font) -> bool { table_of(f.tables, SVG).is_some() }
+
+/// The SVG file with a glyph, maybe packed with gzip. It can have other glyphs too: that of this one is the element with the
+/// id `glyph` and its number. A unit is that of the font, with y down, and 0 and 0 is the start of the baseline.
+pub fn Font.svg_file(f: Font, glyph: u32) -> Option<[u8]> from { f } {
+    let (from, end) = f.svg_place(glyph)?
+    .Some(f.data[from..end])
+}
+
+/// The bytes of the font that [[Font.svg_file]] gives. Glyphs with the same place are in one file.
+pub fn Font.svg_place(f: Font, glyph: u32) -> Option<(u64, u64)> {
+    let t = table_of(f.tables, SVG)?
+    let d: [u8] = f.data[t.at..t.end()]
+    let list = be32(d, 2)?
+    let n = glyph.to_u64()
+    let (low, high) = (0u64, be16(d, list)?)
+    let count = high
+    while low < high {
+        let middle = (low + high) / 2
+        if be16(d, list + 2 + middle * 12 + 2)? < n { low = middle + 1 } else { high = middle }
+    }
+    let r = list + 2 + low * 12
+    if low >= count || be16(d, r)? > n { return .None }
+    let (at, len) = (list + be32(d, r + 4)?, be32(d, r + 8)?)
+    if at > d.len || len > d.len - at { return .None }
+    .Some((t.at + at, t.at + at + len))
+}
+
+/// The colors of the first palette, which an SVG file can use as `var(--color0)`. Empty for a font without them.
+pub fn Font.palette(f: Font) -> Vec<drawing.Color> { f.first_palette() ?? [] }
+
 /// The steps that draw a glyph with its own colors, as fractions of the font size from the start of the baseline, with y
 /// down. `text` is the color of the text, which some parts of a glyph have. None for a glyph without colors of its own, which
 /// is drawn by its outline.
@@ -415,6 +449,14 @@ fn circle(x: f64, y: f64, r: f64) -> drawing.Path {
     p
 }
 
+/// The ways of mixing colors, from 13 on. The others choose which of the two paints is seen where.
+fn paint_blend(mode: u64) -> Option<drawing.Blend> {
+    let all: [drawing.Blend; 15] = [
+        .Screen, .Overlay, .Darken, .Lighten, .ColorDodge, .ColorBurn, .HardLight, .SoftLight, .Difference, .Exclusion, .Multiply, .Hue, .Saturation, .Color, .Luminosity,
+    ]
+    if mode < 13 || mode > 27 { .None } else { .Some(all[mode - 13]) }
+}
+
 /// Mixes two paints.
 fn Painter.composite(mut p: Painter, at: u64, t: drawing.Transform, shape: Option<drawing.Path>, depth: u64, mut out: Vec<drawing.Op>) -> Option<()> {
     let d = p.d()
@@ -432,6 +474,15 @@ fn Painter.composite(mut p: Painter, at: u64, t: drawing.Transform, shape: Optio
         _ => ([below, top], .None)
     }
     let ops: Vec<drawing.Op> = []
+    if paint_blend(mode) is .Some(blend) {
+        let over: Vec<drawing.Op> = []
+        let _ = p.paint(below, t, shape, depth + 1, mut ops)
+        let _ = p.paint(top, t, shape, depth + 1, mut over)
+        if !over.is_empty() { ops.push(.Group(drawing.GroupOp { blend, ops: over })) }
+        // The glyph doesn't mix with the page.
+        if !ops.is_empty() { out.push(.Group(drawing.GroupOp { isolated: true, ops })) }
+        return .Some(())
+    }
     for one in order { let _ = p.paint(one, t, shape, depth + 1, mut ops) }
     if ops.is_empty() { return .Some(()) }
     if cut is .Some(by) {

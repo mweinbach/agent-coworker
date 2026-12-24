@@ -1,0 +1,82 @@
+namespace drawing_charts
+
+fn surface(kind: str, more: str, rest: str) -> str {
+    let series = "${series_xml(0, "", named("10|20|30|40", "5|15|25|35"))}${series_xml(1, "", named("10|20|30|40", "10|45|30|20"))}${series_xml(2, "", named("10|20|30|40", "0|12|28|5"))}"
+    let depth = "<c:serAx><c:axId val=\"3\"/><c:scaling/><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:crossAx val=\"1\"/></c:serAx>"
+    chart_xml("<c:$kind>$more$series<c:axId val=\"1\"/><c:axId val=\"2\"/><c:axId val=\"3\"/></c:$kind>${usual_axes()}$depth", rest)
+}
+
+const RIGHT_LEGEND: str = "<c:legend><c:legendPos val=\"r\"/></c:legend>"
+
+/// The box around everything in this color.
+fn box_of(seen: SeenChart, color: drawing.Color) -> Option<drawing.Rect> {
+    let out: Option<drawing.Rect> = .None
+    for t in seen.all { if t.color == color && t.text == "" { out = if out is .Some(b) { .Some(box_between(drawing.Point.at(std.f64.min(b.x, t.box.x), std.f64.min(b.y, t.box.y)), drawing.Point.at(std.f64.max(b.x + b.w, t.box.x + t.box.w), std.f64.max(b.y + b.h, t.box.y + t.box.h)))) } else { .Some(t.box) } } }
+    out
+}
+
+test "a surface has a color for each step, seen from above" {
+    let seen = see_xml(surface("surfaceChart", "", RIGHT_LEGEND))?
+    assert seen.notes == []
+    // The steps are in the legend with the highest at the top, and the names of both directions are there.
+    for text in ["0-10", "10-20", "20-30", "30-40", "40-50", "10", "40"] { assert seen.has(text) }
+    assert seen.place_of("40-50").y < seen.place_of("0-10").y
+    let colors: Vec<drawing.Color> = []
+    for t in seen.all { if t.text == "" && !t.is_line && !colors.contains(t.color) { colors.push(t.color) } }
+    assert colors.len() == 5
+    // The lowest step is below all others, and the highest one is only around the peak in the middle.
+    let deep = see_xml(surface("surface3DChart", "", ""))?
+    assert deep.notes == ["3-D surface charts are drawn as seen from above."] && !deep.has("0-10")
+    let lines = see_xml(surface("surfaceChart", "<c:wireframe val=\"1\"/>", ""))?
+    assert lines.all.any { t => t.is_line } && !lines.all.any { t => !t.is_line && t.text == "" }
+}
+
+test "steps of a surface have the look that the file gives them" {
+    let bands = "<c:bandFmts><c:bandFmt><c:idx val=\"4\"/><c:spPr><a:solidFill><a:srgbClr val=\"123456\"/></a:solidFill></c:spPr></c:bandFmt></c:bandFmts>"
+    let seen = see_xml(surface("surfaceChart", "", "").replace("<c:axId val=\"1\"/><c:axId val=\"2\"/><c:axId", "$bands<c:axId val=\"1\"/><c:axId val=\"2\"/><c:axId"))?
+    let .Some(peak) = box_of(seen, drawing.Color.rgb(0x12, 0x34, 0x56)) else { assert false; return }
+    let .Some(all) = box_of(seen, drawing.Color.rgb(0x44, 0x72, 0xc4)) else { assert false; return }
+    // 45 is the second of four points of the second of three series.
+    assert is_near(peak.x + peak.w / 2.0, all.x + all.w / 3.0, all.w * 0.1) && is_near(peak.y + peak.h / 2.0, all.y + all.h / 2.0, all.h * 0.1)
+    assert peak.w < all.w / 3.0
+}
+
+test "surfaces of any size and with any numbers do no harm" {
+    let many: Vec<str> = []
+    for i in 0..3000 { many.push("${i % 17}") }
+    let list = std.text.join(many, "|")
+    let series = ""
+    for i in 0..130 { series.push(series_xml(i, "", named(list, list))) }
+    let large = see_xml(chart_xml("<c:surfaceChart>$series$AXES</c:surfaceChart>${usual_axes()}", RIGHT_LEGEND))?
+    assert large.notes == ["A surface chart shows only some of its many values."]
+    for values in ["5", "|", "1e300|-1e300|0", "3|3|3", "-5|-1"] { let _ = see_xml(chart_xml("<c:surfaceChart>${series_xml(0, "", named("a|b|c", values))}$AXES</c:surfaceChart>${usual_axes()}", RIGHT_LEGEND))? }
+    let _ = see_xml(chart_xml("<c:surfaceChart/>", RIGHT_LEGEND))?
+}
+
+fn region_map(dimensions: str, more: str) -> str {
+    let names = "<cx:strDim type=\"cat\"><cx:lvl ptCount=\"4\"><cx:pt idx=\"0\">France</cx:pt><cx:pt idx=\"1\">Peru</cx:pt><cx:pt idx=\"2\">Japan</cx:pt><cx:pt idx=\"3\">Kenya</cx:pt></cx:lvl></cx:strDim>"
+    "<cx:chartSpace $SPACES xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chartData><cx:data id=\"0\">$names$dimensions</cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId=\"regionMap\">$more<cx:dataId val=\"0\"/></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>"
+}
+
+test "a map is a table with its colors, and says so" {
+    let numbers = "<cx:numDim type=\"colorVal\"><cx:lvl ptCount=\"4\" formatCode=\"0.0\"><cx:pt idx=\"0\">10</cx:pt><cx:pt idx=\"1\">20</cx:pt><cx:pt idx=\"2\">30</cx:pt></cx:lvl></cx:numDim>"
+    let colors = "<cx:valueColors><cx:minColor><a:srgbClr val=\"FF0000\"/></cx:minColor><cx:maxColor><a:srgbClr val=\"0000FF\"/></cx:maxColor></cx:valueColors>"
+    let seen = see_xml(region_map(numbers, colors))?
+    assert seen.notes == ["A map chart is shown as a table of its values."]
+    for text in ["France", "Peru", "Japan", "Kenya", "10.0", "20.0", "30.0"] { assert seen.has(text) }
+    let squares = [t.color for t in seen.all if t.text == "" && !t.is_line]
+    assert squares == [drawing.Color.rgb(255, 0, 0), drawing.Color.rgb(128, 0, 128), drawing.Color.rgb(0, 0, 255)]
+    let words = "<cx:strDim type=\"colorStr\"><cx:lvl ptCount=\"4\"><cx:pt idx=\"0\">North</cx:pt><cx:pt idx=\"1\">South</cx:pt><cx:pt idx=\"2\">North</cx:pt><cx:pt idx=\"3\">South</cx:pt></cx:lvl></cx:strDim>"
+    let kinds = see_xml(region_map(words, ""))?
+    assert kinds.has("North") && kinds.has("South")
+    let own = [t.color for t in kinds.all if t.text == "" && !t.is_line]
+    assert own.len() == 4 && own[0] == own[2] && own[1] == own[3] && own[0] != own[1]
+}
+
+test "a map with very many regions ends with how many are missing" {
+    let names = ""
+    for i in 0..5000 { names.push("<cx:pt idx=\"$i\">Region $i</cx:pt>") }
+    let source = region_map("", "").replace("<cx:lvl ptCount=\"4\">", "<cx:lvl ptCount=\"5000\">$names")
+    let seen = see_xml(source)?
+    assert seen.notes.len() == 2 && seen.all.any { t => t.text.starts_with("… ") }
+}

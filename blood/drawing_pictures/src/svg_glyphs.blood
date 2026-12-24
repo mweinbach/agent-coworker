@@ -1,0 +1,162 @@
+/// The glyphs of fonts that are SVG files (the table `SVG `), as pictures.
+namespace drawing_pictures
+
+/// Points of the page that a glyph is drawn on for the size of its font.
+const GLYPH_POINTS: f64 = drawing_text.COLOR_GLYPH_PIXELS
+/// Such a page in sizes of the font, and where the baseline starts on it.
+const GLYPH_PAGE: [f64; 4] = [8.0, 8.0, 2.0, 5.0]
+/// All bytes of SVG files that are read for one page, unpacked.
+const MAX_GLYPH_FILES: u64 = 64 * 1024 * 1024
+
+/// Pixels of pictures and layers for the glyphs of one page.
+const MAX_GLYPH_WORK: f64 = 400_000_000.0
+
+/// The SVG file that was read last, as one file often has many glyphs, and what may still be done.
+struct GlyphFiles {
+    /// The face, and the place of the file in its font.
+    of: Option<(u64, u64)> = .None
+    tree: Option<Tree> = .None
+    /// Whether the color of the text is that of the file.
+    takes_color: bool = false
+    room: u64 = MAX_GLYPH_FILES
+    work: f64 = MAX_GLYPH_WORK
+}
+
+/// Reads the glyphs of a page that are SVG files. Do this before `ops` are drawn with these fonts, or written to a PDF:
+/// `drawing_text` knows no SVG, and draws the outlines of such glyphs in the color of the text.
+pub fn read_svg_glyphs(mut fonts: drawing_text.TextFonts, ops: [drawing.Op]) needs { drawing_fonts.FontFiles } {
+    let found: Vec<(drawing.FaceId, u32, drawing.Color)> = []
+    find_svg_glyphs(ops, fonts, 0, mut found)
+    if found.is_empty() { return }
+    fonts.make_room()
+    let files = GlyphFiles {}
+    for (face, glyph, color) in found {
+        if fonts.knows_picture(face, glyph) { continue }
+        let made = files.picture(mut fonts, face, glyph, color)
+        fonts.keep_picture(face, glyph, move made)
+    }
+}
+
+/// The glyphs of fonts with SVG that nothing is known of. Pictures and colors of other kinds come first.
+fn find_svg_glyphs(ops: [drawing.Op], fonts: drawing_text.TextFonts, depth: u64, mut out: Vec<(drawing.FaceId, u32, drawing.Color)>) {
+    if depth > drawing_raster.MAX_GROUP_DEPTH { return }
+    for op in ops {
+        match op {
+            .Glyphs(run) => if has_only_svg(fonts.book.font(run.face)) {
+                for g in run.glyphs { if !fonts.knows_picture(run.face, g.id) { out.push((run.face, g.id, run.color)) } }
+            }
+            .Group(g) => find_svg_glyphs(g.ops, fonts, depth + 1, mut out)
+            .Shadow(s) => find_svg_glyphs(s.ops, fonts, depth + 1, mut out)
+            _ => {}
+        }
+    }
+}
+
+fn has_only_svg(f: drawing_fonts.Font) -> bool { f.has_svg() && !f.has_pictures() && !f.has_colors() }
+
+/// The picture of a glyph. Parts with the color of the text have that of the first text with the glyph.
+fn GlyphFiles.picture(
+    mut files: GlyphFiles, mut fonts: drawing_text.TextFonts, face: drawing.FaceId, glyph: u32, color: drawing.Color,
+) -> Option<drawing_fonts.GlyphPicture> needs { drawing_fonts.FontFiles } {
+    if !has_only_svg(fonts.book.font(face)) || files.work <= 0.0 { return .None }
+    let (from, _) = fonts.book.font(face).svg_place(glyph)?
+    if files.of != .Some((face.at, from)) {
+        files.of = .Some((face.at, from))
+        let read = files.read(fonts.book.font(face), glyph)
+        files.tree = move read
+    }
+    let em = fonts.book.units_per_em(face)
+    if !(em > 0.0) { return .None }
+    let ops: Vec<drawing.Op> = []
+    let p = SvgPlayer {
+        pictures: drawing.Pictures.new(), scale: 1.0, is_glyph: true, letters: 0, known: std.BTreeMap.new<str, (drawing.PictureId, f64, f64)>(),
+        page: Extent { l: 0.0, t: 0.0, r: GLYPH_PAGE[0] * GLYPH_POINTS, b: GLYPH_PAGE[1] * GLYPH_POINTS },
+        context: Context { fill: .Color(color) },
+    }
+    let (left, top) = (GLYPH_PAGE[2] * GLYPH_POINTS, GLYPH_PAGE[3] * GLYPH_POINTS)
+    let to = drawing.Transform { sx: GLYPH_POINTS / em, sy: GLYPH_POINTS / em, tx: left, ty: top }
+    let taken = std.mem.replace(mut files.tree, .None)
+    let .Some(tree) = move taken else { return .None }
+    if tree.first_by_id.get_cloned("glyph$glyph") is .Some(at) {
+        // The color that `currentColor` means, unless the file has one.
+        if files.takes_color { for a in mut tree.nodes[0].attrs { if a.name == "color" { a.value = color_text(color) } } }
+        let before = tree.leave_only(at)
+        let _ = p.root(tree, em, em, to, mut ops, mut fonts)
+        for (node, name, children) in move before {
+            tree.nodes[node].name = name
+            tree.nodes[node].children = children
+        }
+    }
+    files.tree = .Some(move tree)
+    files.work -= p.pixels + p.covered * 1_000_000.0 + (p.visits + p.points).to_f64() * 10.0
+    if ops.is_empty() { return .None }
+    let back = drawing.Transform { sx: 1.0 / GLYPH_POINTS, sy: 1.0 / GLYPH_POINTS, tx: 0.0 - GLYPH_PAGE[2], ty: 0.0 - GLYPH_PAGE[3] }
+    let made = drawing_text.picture_of_steps([.Group(drawing.GroupOp { transform: back, isolated: p.blends > 0, ops })], p.pictures)
+    if made is .Some(one) { files.work -= one.place.w * one.place.h * GLYPH_POINTS * GLYPH_POINTS }
+    made
+}
+
+/// The file with a glyph, with the colors of the font in it.
+fn GlyphFiles.read(mut files: GlyphFiles, font: drawing_fonts.Font, glyph: u32) -> Option<Tree> {
+    let bytes = font.svg_file(glyph)?
+    let inner = try inner_bytes(bytes)
+    if inner.is_err() { return .None }
+    let own = move inner.ok() ?? .None
+    let size = if own is .Some(b) { b.len() } else { bytes.len }
+    if size > files.room { return .None }
+    files.room -= size
+    let read = if own is .Some(b) { try read_tree(b) } else { try read_tree(bytes) }
+    if read.is_err() { return .None }
+    let .Some(tree) = move read.ok() else { return .None }
+    files.takes_color = !tree.has(0, "color")
+    if files.takes_color { tree.nodes[0].attrs.push(Attr { name: "color", value: "" }) }
+    let palette = font.palette()
+    for node in mut tree.nodes { for a in mut node.attrs { if a.value.contains("var(") { a.value = with_palette(a.value, palette) } } }
+    .Some(tree)
+}
+
+fn color_text(c: drawing.Color) -> str { "rgba(${c.r},${c.g},${c.b},${c.a.to_f64() / 255.0})" }
+
+/// Puts the colors of the font in the place of `var(--color0, red)`. What the font doesn't have is the text after the comma,
+/// or else the color of the text.
+fn with_palette(value: str, palette: Vec<drawing.Color>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try value.find_from("var(", at)).ok() is .Some(from) {
+        out.push(value[at..from])
+        let (depth, end) = (1u64, from + 4)
+        while end < value.len() {
+            if value.byte(end) == '(' { depth += 1 }
+            if value.byte(end) == ')' { depth -= 1 }
+            if depth == 0 { break }
+            end += 1
+        }
+        let inside = value[from + 4..end]
+        let comma = inside.find(",") catch { NotFound { .. } => inside.len() }
+        let name = inside[0..comma].trim()
+        let instead = if comma < inside.len() { inside[comma + 1..inside.len()].trim() } else { "currentColor" }
+        let number: Option<u64> = if name.starts_with("--color") { (try std.num.parse_u64(name[7..name.len()])).ok() } else { .None }
+        let color: Option<drawing.Color> = if number is .Some(n) { palette.get_cloned(n) } else { .None }
+        out.push(if color is .Some(c) { color_text(c) } else { instead.clone() })
+        at = std.num.min(end + 1, value.len())
+    }
+    out.push(value[at..value.len()])
+    out
+}
+
+/// Takes away everything that isn't around an element or in it, and gives what the elements around it were.
+fn Tree.leave_only(mut t: Tree, node: u64) -> Vec<(u64, str, Vec<u64>)> {
+    let out: Vec<(u64, str, Vec<u64>)> = []
+    let at = node
+    while at != 0 {
+        let above = t.nodes[at].parent
+        let own: Vec<u64> = [at]
+        let children = std.mem.replace(mut t.nodes[above].children, own)
+        let name = t.nodes[above].name.clone()
+        // It counts wherever it is in the file.
+        if name == "defs" || name == "symbol" { t.nodes[above].name = "g" }
+        out.push((above, name, children))
+        at = above
+    }
+    out
+}

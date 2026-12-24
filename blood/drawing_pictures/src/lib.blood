@@ -8,6 +8,8 @@
 /// regions with several boxes, metafiles inside of EMF+, its picture effects and attributes, round and square ends that are
 /// larger than the line, and lines made of several. A gradient from the edge to the middle of a shape is a circle.
 ///
+/// Fonts can have glyphs that are SVG files: call [[read_svg_glyphs]] before a page is drawn or written.
+///
 /// Different from Rust on purpose:
 /// - Metafiles: Rust skips EMF+, so files with nothing else are empty there. It also skips clips that leave out or move,
 ///   regions that are filled, arcs by angle, lists of points with types, pictures placed by corners or without scaling,
@@ -16,8 +18,13 @@
 ///   stops growing. A metafile inside a bitmap of a metafile is not read.
 /// - SVG stops quietly at limits on steps, points, letters, covered area, and pictures for layers, where Rust goes on or
 ///   fails. Nothing is drawn deeper than 64 groups, and gradients repeat at most 200 times.
-/// - SVG: filters are left out, except for a simple shadow. Blend modes, isolation, filter functions of CSS and
-///   `shape-rendering` have no effect. A color with an `icc-color` after it is that color, not black.
+/// - SVG: `shape-rendering` has no effect. A color with an `icc-color` after it is that color, not black.
+/// - SVG: filters work in the colors that the standard asks for. In Rust the colors of light and of the shadows of CSS are
+///   too pale, and stitched noise has seams. Light and `feConvolveMatrix` look the same in any size, where Rust counts
+///   pixels. A name that leads to no filter changes nothing, as in browsers, where Rust hides the element.
+/// - SVG: a filter that would take too long is left out, the element stays. `BackgroundImage`, `FillPaint` and
+///   `StrokePaint` are empty, `kernelUnitLength` and `filterRes` have no effect, and what a filter made is a picture, also
+///   in `to_page`.
 /// - SVG: a clip or mask that paths can't express becomes a picture, also in `to_page`.
 /// - Text in SVG is normal or bold (from 600), without small capitals, `font-stretch` and settings of variable fonts. A
 ///   family that isn't there gets the stand-in of `drawing_text`, not a serif font. Text on a path is placed exactly,

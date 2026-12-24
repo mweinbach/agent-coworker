@@ -1,0 +1,50 @@
+/// What pictures, shapes, charts and tables show, in words for those who can't see them.
+namespace office_files
+
+/// What a file says about something that is seen.
+@derive(Eq, Show)
+pub struct Description {
+    /// Its title and its text. Empty when nobody wrote any.
+    pub words: str = ""
+    /// Whether somebody marked it as decoration, which nobody needs to hear of.
+    pub is_decorative: bool = false
+}
+
+/// The description in a `cNvPr` or `docPr`.
+pub fn Description.read(x: Xml, properties: NodeId) -> Description {
+    let (title, text) = ((x.attr(properties, "title") ?? "").trim(), (x.attr(properties, "descr") ?? "").trim())
+    let words = if title.is_empty() || text.starts_with(title) { text } else if text.is_empty() { title } else { "$title: $text" }
+    let is_decorative = false
+    if x.child(properties, "extLst") is .Some(list) {
+        // The prefix of the mark is another one in some files.
+        for one in x.children(list) { if x.first_element(one) is .Some(own) { if x.local(own) == "decorative" { is_decorative = x.flag(own, "val") ?? false } } }
+    }
+    Description { words, is_decorative }
+}
+
+/// Longer texts of a file about itself are of no use.
+const MOST_OF_PROPERTY: u64 = 1000
+
+/// What a file says about itself in its core properties, such as its `title` or `language`. Empty when it says nothing.
+pub fn Package.core_property(p: Package, name: str) -> str { p.property("core-properties") { x, e => x.local(e) == name } }
+
+/// A property that a program or a person added, such as `_MarkAsFinal`. Empty when there is none.
+pub fn Package.custom_property(p: Package, name: str) -> str { p.property("custom-properties") { x, e => x.attr_is(e, "name", name) } }
+
+fn Package.property(p: Package, kind: str, is_it: (Xml, NodeId) -> bool) -> str {
+    let links = p.relations("") catch { Error { .. } => return "" }
+    for link in links {
+        if link.path == "" || !link.is(kind) { continue }
+        let x = p.read_xml(link.path) catch { Error { .. } => return "" }
+        let at = x.first_element(x.root())
+        while at is .Some(e) {
+            if is_it(x, e) {
+                let text = x.all_text(e).trim()
+                return text[..text.floor_char_boundary(std.num.min(text.len(), MOST_OF_PROPERTY))].clone()
+            }
+            at = x.next_element(e)
+        }
+        return ""
+    }
+    ""
+}

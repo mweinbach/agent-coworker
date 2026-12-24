@@ -1,0 +1,43 @@
+/// Text from the top down.
+namespace slide_layout
+
+/// What is written, with `^` after text that stands upright and `>` after text that is turned to the right.
+fn ways_of(ops: [drawing.Op], by: drawing.Transform) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                let (a, b) = (by.apply(drawing.Point.at(0.0, 0.0)), by.apply(drawing.Point.at(1.0, 0.0)))
+                let is_right = (b.x - a.x).abs() < 0.001 && b.y > a.y
+                if !run.text.trim().is_empty() { out.push("${run.text.trim()}${if is_right { ">" } else { "^" }}") }
+            }
+            .Group(g) => out.push(ways_of(g.ops, g.transform.then(by)))
+            _ => {}
+        }
+    }
+    out
+}
+
+test "East Asian characters stand upright in columns on slides" {
+    for (way, wanted) in [("eaVert", "•>ab>東^京^「>"), ("vert", "•>ab東京「>"), ("vert270", "•^ab東京「^"), ("wordArtVert", "•^a^b^東^京^「>"), ("horz", "•^ab東京「^")] {
+        let body = "<a:bodyPr vert=\"$way\"/><a:p><a:pPr><a:buChar char=\"•\"/></a:pPr><a:r><a:rPr sz=\"1800\"/><a:t>ab東京「</a:t></a:r></a:p>"
+        let slide = draw_shapes(shape_at("2", place_of(50.0, 50.0, 100.0, 300.0), "", body))?
+        let seen = ways_of(slide.page.ops, drawing.Transform.identity())
+        // Characters that the font lacks can be in a run of their own.
+        assert seen.replace("^", "").replace(">", "") == "•ab東京「"
+        if way == "eaVert" || way == "wordArtVert" { assert seen == wanted }
+        if way == "vert" { assert !seen.contains("^") }
+        if way == "horz" { assert !seen.contains(">") }
+    }
+}
+
+test "paragraphs in columns still know their steps" {
+    let paragraph = "<a:p><a:pPr><a:buChar char=\"•\"/></a:pPr><a:r><a:rPr sz=\"1800\"/><a:t>東京 ab</a:t></a:r></a:p>"
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let deck = deck_with([shape_at("2", place_of(50.0, 50.0, 100.0, 300.0), "", "<a:bodyPr vert=\"eaVert\"/>$paragraph$paragraph")])?
+        let drawer = bundled()
+        let slide = drawer.draw(mut deck, slide_part(1), 1, DrawOptions {})?
+        let lines = slide.marks[0].paragraphs.clone()
+        assert lines.len() == 2 && lines[0].from == 0 && lines[0].bullet == 1 && lines[0].to == lines[1].from && lines[0].to >= 4
+    }
+}

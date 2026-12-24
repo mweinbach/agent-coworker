@@ -20,23 +20,30 @@ pub fn Drawer.lay_out_slides_while(
     let first = deck.first_number()
     d.forget_pictures()
     d.begin()
+    d.take_fonts(deck)
+    d.tags = SlideTags { is_on: true }
     let pages: Vec<drawing.LaidOutPage> = []
     for index in chosen {
         if index >= slides.len() { continue }
         let part = slides[index].part.clone()
         let chain = deck.chain(part)?
         d.begin_texts()
-        let slide = d.draw_slide(deck, chain, first + index, DrawOptions {})
+        let slide = d.draw_slide(deck, chain, first + index, DrawOptions { tags: true })
         let page = slide.page
         page.name = .Some(part)
-        let is_hidden = slide_files.is_hidden(slide_files.root_of(deck.package.trees[chain.slide.tree]))
+        let root = slide_files.root_of(deck.package.trees[chain.slide.tree])
+        page.bookmarks = [drawing.Bookmark { title: outline_title(slide_files.slide_title(root) ?? "", index) }]
+        let is_hidden = slide_files.is_hidden(root)
         pages.push(drawing.LaidOutPage { index, label: "Slide ${index + 1}${if is_hidden { " (hidden)" } else { "" }}", page })
         progress.add(1) catch { office_files.Error { message } => {
             d.forget_pictures()
             fail office_files.Error { message }
         } }
     }
-    drawing.LaidOut { pages, pictures: d.take_pictures(), total: slides.len(), notes: d.notes.all.clone() }
+    let language = d.tags.languages.most_used()
+    if language.is_empty() { language = drawing.language_tag(deck.package.core_property("language")) }
+    for one in mut pages { one.page.ops = drawing.forget_language(std.mem.take(mut one.page.ops), language) }
+    drawing.LaidOut { pages, pictures: d.take_pictures(), total: slides.len(), notes: d.notes.all.clone(), language }
 }
 
 /// Draws the slides that are in a selection. See [[Drawer.lay_out_slides]].
@@ -45,4 +52,11 @@ pub fn Drawer.lay_out(mut d: Drawer, mut deck: slide_files.Deck, selection: draw
     let chosen: Vec<u64> = []
     for i in 0..count { if selection.contains(i) { chosen.push(i) } }
     d.lay_out_slides(mut deck, chosen)?
+}
+
+/// The line for a slide in the outline of a file: its title in one line.
+fn outline_title(title: str, index: u64) -> str {
+    let text = std.text.join([w.clone() for w in title.replace("\n", " ").replace("\t", " ").replace("\u{b}", " ").split(" ") if !w.is_empty()], " ")
+    if text.is_empty() { return "Slide ${index + 1}" }
+    if text.len() > 200 { "${text[..text.floor_char_boundary(200)]}…" } else { text }
 }

@@ -35,6 +35,8 @@ struct SvgPlayer {
     /// Pixels for a point of the page.
     scale: f64
     page: Extent
+    /// A glyph of a font, whose pictures have to be made of pixels. A drawing could have text with the same glyph.
+    is_glyph: bool = false
     /// Only looks for the size of the drawing.
     measures: bool = false
     /// Links that are being followed.
@@ -43,6 +45,8 @@ struct SvgPlayer {
     steps: u64 = 0
     points: u64 = 0
     visits: u64 = 0
+    /// How many groups mix with what is below them.
+    blends: u64 = 0
     pixels: f64 = 0.0
     covered: f64 = 0.0
     dashes: u64 = MAX_SVG_DASHES
@@ -54,6 +58,8 @@ struct SvgPlayer {
 }
 
 const IDENTITY: drawing.Transform = drawing.Transform {}
+/// 96 pixels are an inch.
+const TO_POINTS: drawing.Transform = drawing.Transform { sx: 0.75, sy: 0.75 }
 
 /// Everything that has to be drawn has the sizes of the file, where 96 pixels are an inch.
 fn svg_page(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawing.Pictures) -> drawing.Page needs { drawing_fonts.FontFiles } fails { Error } {
@@ -66,7 +72,7 @@ fn svg_page(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawin
     let (w0, h0) = (w, h)
     if measures {
         let unseen: Vec<drawing.Op> = []
-        let box = p.root(tree, w, h, mut unseen, mut fonts)
+        let box = p.root(tree, w, h, TO_POINTS, mut unseen, mut fonts)
         if !box.is_empty() && box.r > 0.0 && box.b > 0.0 && box.r < 1.0e9 && box.b < 1.0e9 {
             w = box.r
             h = box.b
@@ -82,7 +88,8 @@ fn svg_page(bytes: [u8], mut fonts: drawing_text.TextFonts, mut pictures: drawin
     p.page = Extent { l: 0.0, t: 0.0, r: w * 0.75, b: h * 0.75 }
     p.scale = drawing_raster.vector_scale(w * 0.75, h * 0.75)
     let ops: Vec<drawing.Op> = []
-    let _ = p.root(tree, w0, h0, mut ops, mut fonts)
+    let _ = p.root(tree, w0, h0, TO_POINTS, mut ops, mut fonts)
+    if p.blends > 0 && has_blend(ops) { ops = [.Group(drawing.GroupOp { isolated: true, ops })] }
     pictures = std.mem.replace(mut p.pictures, drawing.Pictures.new())
     drawing.Page { width: w * 0.75, height: h * 0.75, background: drawing.Color { r: 0, g: 0, b: 0, a: 0 }, ops }
 }
@@ -146,15 +153,17 @@ fn origin_of(text: str, view: drawing.Rect, font_size: f64) -> Option<drawing.Po
     .Some(drawing.Point.at(x ?? view.w / 2.0, y ?? view.h / 2.0))
 }
 
-/// Draws the whole file, and gives its box in pixels of the file.
-fn SvgPlayer.root(mut p: SvgPlayer, tree: Tree, w: f64, h: f64, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts) -> Extent needs { drawing_fonts.FontFiles } {
+/// Draws the whole file, and gives its box in pixels of the file, of which `to` makes points of the page.
+fn SvgPlayer.root(
+    mut p: SvgPlayer, tree: Tree, w: f64, h: f64, to: drawing.Transform, mut out: Vec<drawing.Op>, mut fonts: drawing_text.TextFonts,
+) -> Extent needs { drawing_fonts.FontFiles } {
     let size = drawing.Rect.new(0.0, 0.0, w, h)
     let view = tree.view_box(0) ?? size
     let style = tree.style(0, Style {}, view)
     if !tree.is_shown(0) { return Extent {} }
     let .Some(own) = tree.transform(0, size, style.font_size) else { return Extent {} }
     let fit = (if tree.view_box(0) is .Some(v) { tree.aspect(0).fit(v, w, h) } else { IDENTITY }).then(own)
-    let place = Place { t: fit.then(drawing.Transform.scale(0.75, 0.75)), view }
+    let place = Place { t: fit.then(to), view }
     let box = Extent {}
     let ops: Vec<drawing.Op> = []
     if tree.get(0, "background-color") is .Some(text) {

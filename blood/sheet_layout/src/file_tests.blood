@@ -135,6 +135,37 @@ test "a chart from the file has the names and values of its cells" {
     }
 }
 
+test "a chart in a group has the values of its cells" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let files = PartFiles {}
+        files.put_text("xl/charts/chart1.xml", chart_xml(series_xml(0, "Data!$$B$$1", "Data!$$A$$2:$$A$$4", "Data!$$B$$2:$$B$$4"), "", ""))
+        let frame = chart_frame("Chart", "rId1").replace("<xdr:xfrm/>", "<xdr:xfrm>${emu_frame(0, 0, 300, 200)}</xdr:xfrm>")
+        let group = "<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id=\"5\" name=\"Group\"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr><a:xfrm>${emu_frame(0, 0, 400, 250)}<a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"5080000\" cy=\"3175000\"/></a:xfrm></xdr:grpSpPr>$frame</xdr:grpSp>"
+        let book = drawn_book(at_place(0, 80, 400, 250, group), [("rId1", "chart", "../charts/chart1.xml")], mut files)?
+        let p = Painter {}
+        let words = text_of(seen_steps(mut p, book, files)?)
+        assert !words.contains("OldCategory") && !words.contains("OldName") && words != ""
+        assert !words.contains("4321")
+        // An edit of a cell shows without a change of the file.
+        book.sheets[0].rows.set_value(1, 1, .Number(4321.0))
+        assert text_of(seen_steps(mut p, book, files)?).contains("4321")
+    }
+}
+
+test "shapes that lie on a chart of a sheet are drawn" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let files = PartFiles {}
+        let book = chart_book(chart_xml(series_xml(0, "Data!$$B$$1", "Data!$$A$$2:$$A$$4", "Data!$$B$$2:$$B$$4"), "", ""), mut files)?
+        let words = text_of(new_steps(book, files)?)
+        files.put_text("xl/charts/_rels/chart1.xml.rels", rels_of([("rId7", "chartUserShapes", "../drawings/drawing2.xml")]))
+        let shape = shape_xml("On it", emu_frame(10, 10, 80, 30), "<a:prstGeom prst=\"rect\"/>", text_xml("", "Peak")).replace("xdr:", "cdr:")
+        files.put_text("xl/drawings/drawing2.xml", "<c:userShapes xmlns:cdr=\"http://schemas.openxmlformats.org/drawingml/2006/chartDrawing\" $CHART_TYPES><cdr:relSizeAnchor><cdr:from><cdr:x>0.5</cdr:x><cdr:y>0.1</cdr:y></cdr:from><cdr:to><cdr:x>0.7</cdr:x><cdr:y>0.3</cdr:y></cdr:to>$shape</cdr:relSizeAnchor></c:userShapes>")
+        let p = Painter {}
+        assert text_of(seen_steps(mut p, book, files)?) == "$words Peak"
+        assert p.notes.is_empty()
+    }
+}
+
 test "a chart from the file follows names that calculate their cells" {
     provide { drawing_fonts.FontFiles.Nothing } {
         let files = PartFiles {}
@@ -239,6 +270,29 @@ test "a waterfall chart has the values of its cells" {
         let bare = Painter {}
         assert !text_of(seen_steps(mut bare, book, files)?).contains("r2c1")
         assert !bare.notes.is_empty()
+    }
+}
+
+test "names of branches in a sheet stand only at their first row" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let files = PartFiles {}
+        files.put_text("xl/charts/chartEx1.xml", "<cx:chartSpace xmlns:cx=\"http://schemas.microsoft.com/office/drawing/2014/chartex\"><cx:chartData><cx:data id=\"0\"><cx:strDim type=\"cat\"><cx:f>Data!$$A$$2:$$B$$4</cx:f></cx:strDim><cx:numDim type=\"size\"><cx:f>Data!$$D$$2:$$D$$4</cx:f></cx:numDim></cx:data></cx:chartData><cx:chart><cx:plotArea><cx:plotAreaRegion><cx:series layoutId=\"treemap\"><cx:dataLabels><cx:visibility categoryName=\"1\"/></cx:dataLabels><cx:dataId val=\"0\"/><cx:layoutPr><cx:parentLabelLayout val=\"banner\"/></cx:layoutPr></cx:series></cx:plotAreaRegion></cx:plotArea></cx:chart></cx:chartSpace>")
+        let book = drawn_book(at_place(0, 80, 400, 250, newer_frame("Steps", "rId1")), [("rId1", "http://schemas.microsoft.com/office/2014/relationships/chartEx", "../charts/chartEx1.xml")], mut files)?
+        for row in 1..4u32 {
+            book.sheets[0].rows.set_value(row, 0, .Empty)
+            book.sheets[0].rows.set_value(row, 1, .Text("Shop$row"))
+            book.sheets[0].rows.set_value(row, 3, .Number(1.0))
+        }
+        book.sheets[0].rows.set_value(1, 0, .Text("West"))
+        book.sheets[0].rows.set_value(3, 0, .Text("East"))
+        let p = Painter {}
+        let (west, east): (f64, f64) = (0.0, 0.0)
+        for s in made_steps(seen_steps(mut p, book, files)?) {
+            if s.label.starts_with("text West|") { west = s.numbers[0] }
+            if s.label.starts_with("text East|") { east = s.numbers[0] }
+        }
+        // West has two of the three shops, so its part is twice as wide.
+        assert west > 0.0 && east - west > 200.0
     }
 }
 

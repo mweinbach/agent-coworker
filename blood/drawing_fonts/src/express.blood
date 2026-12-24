@@ -1,0 +1,584 @@
+// Fonts that are packed as "MicroType Express", as PowerPoint does it with those in a presentation. The format is described in
+// https://www.w3.org/submissions/MTX/.
+//
+// It's a TrueType font in three streams: the tables with the shapes of the glyphs, the numbers that their instructions begin with,
+// and the rest of the instructions. Each stream is packed with copies of what was there before, and its symbols with trees that
+// change with every symbol.
+
+namespace drawing_fonts
+
+/// What stands before each stream, so that its first bytes can be copies too.
+const PRELOADED: u64 = 7168
+/// Copies from so far away have a byte more.
+const FAR_AWAY: u64 = 512
+/// The first symbol of a copy, and the least number of bytes in one.
+const FIRST_COPY: u64 = 256
+const LEAST_COPY: u64 = 2
+
+const HDMX: u64 = 0x68646d78
+const VDMX: u64 = 0x56444d58
+const DSIG: u64 = 0x44534947
+const CVT: u64 = 0x63767420
+
+const BROKEN_FONT: str = "The font is damaged."
+
+/// Bits from the highest to the lowest one of each byte.
+struct ExpressBits { data: Vec<u8>, at: u64 = 0 }
+
+fn ExpressBits.next(mut b: ExpressBits) -> u64 fails { Error } {
+    if b.at >> 3 >= b.data.len() { fail Error { message: BROKEN_FONT.clone() } }
+    let bit = (b.data[b.at >> 3].to_u64() >> (7 - (b.at & 7))) & 1
+    b.at += 1
+    bit
+}
+
+/// A Huffman tree that gives symbols a shorter code the more often they were there.
+///
+/// Nodes are sorted by their weights, from the root at 1 on. The code of a leaf is its symbol, and that of others is `INNER`.
+struct ExpressTree {
+    up: Vec<u32>
+    left: Vec<u32>
+    right: Vec<u32>
+    code: Vec<u32>
+    weight: Vec<u32>
+    /// The leaf of each symbol.
+    leaves: Vec<u32>
+}
+
+const INNER: u32 = 0xffff_ffff
+
+fn ExpressTree.new(symbols: u64) -> ExpressTree {
+    let n = symbols * 2
+    let t = ExpressTree {
+        up: Vec.filled(n, 0u32), left: Vec.filled(n, 0u32), right: Vec.filled(n, 0u32), code: Vec.filled(n, INNER), weight: Vec.filled(n, 1u32)
+        leaves: Vec.filled(symbols, 0u32)
+    }
+    for i in 0..symbols {
+        t.code[symbols + i] = i.to_u32()
+        t.leaves[i] = (symbols + i).to_u32()
+        if i > 0 {
+            t.left[i] = (i * 2).to_u32()
+            t.right[i] = (i * 2 + 1).to_u32()
+        }
+    }
+    for i in 2..n { t.up[i] = (i / 2).to_u32() }
+    for i in 1..symbols {
+        let at = symbols - i
+        t.weight[at] = t.weight[at * 2] + t.weight[at * 2 + 1]
+    }
+    if symbols > FIRST_COPY {
+        // What is likely in a font.
+        t.count(FIRST_COPY)
+        t.count(FIRST_COPY + 1)
+        for _ in 0..12 { t.count(symbols - 3) }
+        for _ in 0..6 { t.count(symbols - 2) }
+    } else {
+        for _ in 0..2 { for i in 0..symbols { t.count(i) } }
+    }
+    t
+}
+
+fn ExpressTree.next(mut t: ExpressTree, mut bits: ExpressBits) -> u64 fails { Error } {
+    let at: u64 = 1
+    while t.code[at] == INNER { at = (if bits.next()? == 1 { t.right[at] } else { t.left[at] }).to_u64() }
+    let symbol = t.code[at].to_u64()
+    t.count(symbol)
+    symbol
+}
+
+/// Makes a symbol weigh more. A node that would weigh more than those before it changes places with the first of them.
+fn ExpressTree.count(mut t: ExpressTree, symbol: u64) {
+    let at = t.leaves[symbol].to_u64()
+    while at != 1 {
+        let weight = t.weight[at]
+        let first = at
+        while first > 2 && t.weight[first - 1] == weight { first -= 1 }
+        if first != at {
+            t.exchange(first, at)
+            at = first
+        }
+        t.weight[at] = weight + 1
+        at = t.up[at].to_u64()
+    }
+    t.weight[1] += 1
+}
+
+/// Exchanges two nodes with all that is below them.
+fn ExpressTree.exchange(mut t: ExpressTree, a: u64, b: u64) {
+    t.left.swap(a, b)
+    t.right.swap(a, b)
+    t.code.swap(a, b)
+    t.weight.swap(a, b)
+    for at in [a, b] {
+        if t.code[at] == INNER {
+            t.up[t.left[at].to_u64()] = at.to_u32()
+            t.up[t.right[at].to_u64()] = at.to_u32()
+        } else {
+            t.leaves[t.code[at].to_u64()] = at.to_u32()
+        }
+    }
+}
+
+/// What stands before a stream.
+fn preloaded() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(PRELOADED)
+    for k in 0u64..32 {
+        for j in 0u64..96 {
+            out.push(k.to_u8())
+            out.push(j.to_u8())
+        }
+    }
+    for j in 0u64..256 { for _ in 0..4 { out.push(j.to_u8()) } }
+    out
+}
+
+/// How many digits of three bits the distance of a copy can have in a stream of this size.
+fn digits_for(size: u64) -> u64 {
+    let digits: u64 = 1
+    while (1u64 << (3 * digits)) < size { digits += 1 }
+    digits
+}
+
+/// Unpacks one of the streams. A small one that says it's large ends too early, before it takes much memory.
+fn unpack_stream(data: [u8], has_runs: bool) -> Vec<u8> fails { Error } {
+    let bits = ExpressBits { data: data.to_vec() }
+    let runs = has_runs && bits.next()? == 1
+    let near = ExpressTree.new(8)
+    let lengths = ExpressTree.new(8)
+    let size: u64 = 0
+    for _ in 0..24 { size = (size << 1) | bits.next()? }
+    let same = FIRST_COPY + 8 * digits_for(size)
+    let symbols = ExpressTree.new(same + 3)
+    let out = preloaded()
+    let end = PRELOADED + size
+    while out.len() < end {
+        let symbol = symbols.next(mut bits)?
+        if symbol < FIRST_COPY { out.push(symbol.to_u8()); continue }
+        if symbol >= same { out.push(out[out.len() - 2 * (symbol - same + 1)]); continue }
+        // Two bits of the length at a time, with a third one that says that more follow.
+        let part = (symbol - FIRST_COPY) % 8
+        let length = part & 3
+        while part & 4 != 0 {
+            part = lengths.next(mut bits)?
+            length = (length << 2) | (part & 3)
+            if length > size { fail Error { message: BROKEN_FONT.clone() } }
+        }
+        let distance: u64 = 0
+        for _ in 0..(symbol - FIRST_COPY) / 8 + 1 { distance = (distance << 3) | near.next(mut bits)? }
+        distance += 1
+        length += if distance >= FAR_AWAY { LEAST_COPY + 1 } else { LEAST_COPY }
+        // The distance is that to the end of what is copied.
+        if distance + length > out.len() + 1 || out.len() + length > end { fail Error { message: BROKEN_FONT.clone() } }
+        let from = out.len() + 1 - distance - length
+        for i in 0..length { out.push(out[from + i]) }
+    }
+    let own = out[PRELOADED..].to_vec()
+    if runs { unpack_runs(own)? } else { own }
+}
+
+/// Unpacks bytes that are there many times. The first byte says which one marks them.
+fn unpack_runs(data: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(data.len)
+    let at: u64 = 1
+    while at < data.len {
+        let b = data[at]
+        at += 1
+        if b != data[0] { out.push(b); continue }
+        if at >= data.len { break }
+        let count = data[at]
+        at += 1
+        if count == 0 { out.push(b); continue }
+        if at >= data.len { break }
+        if out.len() > MAX_EMBEDDED_FONT { fail Error { message: "The font is too large." } }
+        for _ in 0..count { out.push(data[at]) }
+        at += 1
+    }
+    out
+}
+
+/// Something that is read from its start to its end. After the end come zeros, and `is_past` says so.
+struct ExpressReader { data: Vec<u8>, at: u64 = 0, end: u64, is_past: bool = false }
+
+fn ExpressReader.of(move data: Vec<u8>) -> ExpressReader {
+    let end = data.len()
+    ExpressReader { data, end }
+}
+
+fn ExpressReader.byte(mut r: ExpressReader) -> u64 {
+    if r.at >= r.end { r.is_past = true; return 0 }
+    r.at += 1
+    r.data[r.at - 1].to_u64()
+}
+
+fn ExpressReader.word(mut r: ExpressReader) -> u64 {
+    let high = r.byte()
+    (high << 8) | r.byte()
+}
+
+/// A number that is mostly small ("255USHORT").
+fn ExpressReader.count(mut r: ExpressReader) -> u64 {
+    match r.byte() {
+        253 => r.word()
+        254 => r.byte() + 506
+        255 => r.byte() + 253
+        own => own
+    }
+}
+
+/// A number with a sign that is mostly small ("255SHORT").
+fn ExpressReader.value(mut r: ExpressReader) -> i64 {
+    let code = r.byte()
+    if code == 253 { return signed16(r.word()) }
+    let is_negative = code == 250
+    if is_negative { code = r.byte() }
+    let size: u64 = match code { 254 => r.byte() + 500, 255 => r.byte() + 250, _ => code }
+    if is_negative { 0 - size.to_i64() } else { size.to_i64() }
+}
+
+/// The numbers that a glyph puts on the stack. A code can say that every other one is the same.
+fn ExpressReader.pushed(mut r: ExpressReader, count: u64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    while out.len() < count && !r.is_past {
+        let code = if r.at < r.end { r.data[r.at].to_u64() } else { 0 }
+        if (code != 251 && code != 252) || out.len() < 2 { out.push(r.value()); continue }
+        r.at += 1
+        let same = out[out.len() - 2]
+        out.push(same)
+        for _ in 0..code - 250 {
+            out.push(r.value())
+            out.push(same)
+        }
+    }
+    if out.len() != count { r.is_past = true }
+    out
+}
+
+/// The instructions that put numbers on the stack, in their order.
+fn push_instructions(values: Vec<i64>, mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < values.len() {
+        let is_small = values[at] >= 0 && values[at] < 256
+        let end = at
+        while end < values.len() && end - at < 255 && (values[end] >= 0 && values[end] < 256) == is_small { end += 1 }
+        out.push(if is_small { 0x40 } else { 0x41 })
+        out.push((end - at).to_u8())
+        for i in at..end { if is_small { out.push(values[i].to_u8()) } else { put_word(mut out, values[i]) } }
+        at = end
+    }
+}
+
+/// The lowest 16 bits of a number.
+fn low_word(value: i64) -> u64 { (value + 0x100_0000).to_u64() & 0xffff }
+
+fn put_word(mut out: Vec<u8>, value: i64) {
+    let word = low_word(value)
+    out.push((word >> 8).to_u8())
+    out.push((word & 0xff).to_u8())
+}
+
+fn put_long(mut out: Vec<u8>, value: u64) {
+    put_word(mut out, (value >> 16).to_i64())
+    put_word(mut out, (value & 0xffff).to_i64())
+}
+
+/// The three streams of a font while its glyphs are read.
+struct ExpressGlyphs {
+    shapes: ExpressReader
+    numbers: ExpressReader
+    code: ExpressReader
+    /// Whether nothing more is said about glyphs without an outline.
+    is_blank_short: bool
+    has_code: bool
+    out: Vec<u8> = []
+    most_code: u64 = 0
+}
+
+/// How far a point is from the last one, by its flag and the bytes after it.
+fn ExpressReader.step(mut r: ExpressReader, flag: u64) -> (i64, i64) {
+    let (across, down) = (0u64, 0u64)
+    if flag < 10 {
+        down = ((flag & 14) << 7) + r.byte()
+    } else if flag < 20 {
+        across = (((flag - 10) & 14) << 7) + r.byte()
+    } else if flag < 84 {
+        let own = flag - 20
+        let b = r.byte()
+        across = 1 + (own & 0x30) + (b >> 4)
+        down = 1 + ((own & 0x0c) << 2) + (b & 15)
+    } else if flag < 120 {
+        let own = flag - 84
+        across = 1 + ((own / 12) << 8) + r.byte()
+        down = 1 + (((own % 12) >> 2) << 8) + r.byte()
+    } else if flag < 124 {
+        across = r.byte() << 4
+        let b = r.byte()
+        across += b >> 4
+        down = ((b & 15) << 8) + r.byte()
+    } else {
+        across = r.word()
+        down = r.word()
+    }
+    // The lowest bit is the sign of the step across. The next one is that of the step down, unless there is no other.
+    let is_down_positive = if flag < 10 { flag & 1 == 1 } else { flag & 2 == 2 }
+    (if flag & 1 == 1 { across.to_i64() } else { 0 - across.to_i64() }, if is_down_positive { down.to_i64() } else { 0 - down.to_i64() })
+}
+
+/// The instructions of a glyph, with their length before them.
+fn ExpressGlyphs.instructions(mut g: ExpressGlyphs) {
+    let pushed = g.shapes.count()
+    let length = g.shapes.count()
+    let own: Vec<u8> = []
+    if g.has_code {
+        push_instructions(g.numbers.pushed(pushed), mut own)
+        for _ in 0..length { own.push(g.code.byte().to_u8()) }
+        // Too many for a font. The shape is right without them.
+        if own.len() > 0xffff { own.clear() }
+    }
+    g.most_code = std.num.max(g.most_code, own.len())
+    put_word(mut g.out, own.len().to_i64())
+    g.out.append_move(own)
+}
+
+fn ExpressGlyphs.simple(mut g: ExpressGlyphs, contours: u64, said: Option<[i64; 4]>) {
+    let ends: Vec<u64> = []
+    let points: u64 = 0
+    for i in 0..contours {
+        // The number of the last point, and after that how many more there are.
+        points += g.shapes.count() + (if i == 0 { 1 } else { 0 })
+        ends.push(points)
+        if points > 0xffff { g.shapes.is_past = true }
+        if g.shapes.is_past { return }
+    }
+    let flags: Vec<u64> = Vec.with_capacity(points)
+    for _ in 0..points { flags.push(g.shapes.byte()) }
+    let xs: Vec<i64> = Vec.with_capacity(points)
+    let ys: Vec<i64> = Vec.with_capacity(points)
+    let (x, y) = (0i64, 0i64)
+    let (left, low, right, high) = (32767i64, 32767i64, -32768i64, -32768i64)
+    for flag in flags {
+        let (across, down) = g.shapes.step(flag & 127)
+        // Points that are too far away for a font wrap around, as everywhere.
+        x = signed16(low_word(x + across))
+        y = signed16(low_word(y + down))
+        xs.push(x)
+        ys.push(y)
+        left = std.num.min(left, x)
+        right = std.num.max(right, x)
+        low = std.num.min(low, y)
+        high = std.num.max(high, y)
+    }
+    if g.shapes.is_past { return }
+    put_word(mut g.out, contours.to_i64())
+    let own: [i64; 4] = if said is .Some(box) { box } else if points == 0 { [0, 0, 0, 0] } else { [left, low, right, high] }
+    for v in own { put_word(mut g.out, v) }
+    for end in ends { put_word(mut g.out, end.to_i64() - 1) }
+    g.instructions()
+    let (last_x, last_y) = (0i64, 0i64)
+    let across: Vec<u8> = []
+    let down: Vec<u8> = []
+    for i in 0..points {
+        let on_curve: u8 = if flags[i] & 128 == 0 { 1 } else { 0 }
+        let sideways = put_step(xs[i] - last_x, 0x02, 0x10, mut across)
+        let upwards = put_step(ys[i] - last_y, 0x04, 0x20, mut down)
+        g.out.push(on_curve | sideways | upwards)
+        last_x = xs[i]
+        last_y = ys[i]
+    }
+    g.out.append_move(across)
+    g.out.append_move(down)
+}
+
+/// Adds a step along one axis, and gives its flags: one byte with a sign, or two bytes, or nothing for zero.
+fn put_step(step: i64, short: u8, same: u8, mut out: Vec<u8>) -> u8 {
+    if step == 0 { return same }
+    if step > -256 && step < 256 {
+        out.push((if step < 0 { 0 - step } else { step }).to_u8())
+        return if step > 0 { short | same } else { short }
+    }
+    put_word(mut out, step)
+    0
+}
+
+/// A glyph made of others, which is as in the font but for its instructions.
+fn ExpressGlyphs.composite(mut g: ExpressGlyphs) {
+    put_word(mut g.out, -1)
+    for _ in 0..4 { put_word(mut g.out, g.shapes.word().to_i64()) }
+    while !g.shapes.is_past {
+        let flags = g.shapes.word()
+        put_word(mut g.out, flags.to_i64())
+        // The glyph, its place, and how it's scaled.
+        let scale: u64 = if flags & 8 != 0 { 1 } else if flags & 0x40 != 0 { 2 } else if flags & 0x80 != 0 { 4 } else { 0 }
+        let words = 1 + (if flags & 1 != 0 { 2 } else { 1 }) + scale
+        for _ in 0..words { put_word(mut g.out, g.shapes.word().to_i64()) }
+        if flags & 0x20 != 0 { continue }
+        if flags & 0x100 != 0 { g.instructions() }
+        return
+    }
+}
+
+/// Reads all glyphs, and gives where each one starts and where the last one ends. None when they don't fit into the table.
+fn ExpressGlyphs.read(mut g: ExpressGlyphs, count: u64) -> Option<Vec<u64>> {
+    let places: Vec<u64> = Vec.with_capacity(count + 1)
+    for _ in 0..count {
+        let start = g.out.len()
+        places.push(start)
+        let contours = signed16(g.shapes.word())
+        if contours < 0 {
+            g.composite()
+        } else if contours > 0 || !g.is_blank_short {
+            let own = contours.to_u64()
+            let said: Option<[i64; 4]> = .None
+            if own == 0x7fff {
+                own = g.shapes.word()
+                let box: [i64; 4] = [0, 0, 0, 0]
+                for i in 0u64..4 { box[i] = signed16(g.shapes.word()) }
+                said = .Some(box)
+            }
+            g.simple(own, said)
+            // Nothing to see, such as a space.
+            if own == 0 { g.out.truncate(start) }
+        }
+        if g.shapes.is_past || g.out.len() > MAX_EMBEDDED_FONT { return .None }
+        while g.out.len() % 4 != 0 { g.out.push(0) }
+    }
+    places.push(g.out.len())
+    .Some(places)
+}
+
+/// Whether the glyphs took all numbers and instructions that there are, as they do when they were read rightly.
+fn ExpressGlyphs.fits(g: ExpressGlyphs) -> bool {
+    !g.numbers.is_past && !g.code.is_past && g.numbers.at == g.numbers.end && g.code.at == g.code.end
+}
+
+@derive(Copy)
+struct ExpressTable { name: u64, at: u64, len: u64 }
+
+/// The font in data that is packed as MicroType Express, as the file of a font.
+fn unpack_express(data: [u8]) -> Vec<u8> fails { Error } {
+    let (version, second, third) = (be8(data, 0) ?? 0, be24(data, 4) ?? 0, be24(data, 7) ?? 0)
+    if version == 0 || version > 3 { fail Error { message: "The font is compressed in a way that can't be read." } }
+    if second < 10 || third < second || third > data.len { fail Error { message: BROKEN_FONT.clone() } }
+    let has_runs = version > 1
+    let shapes = unpack_stream(data[10..second], has_runs)?
+    // A font without instructions may have nothing here.
+    let numbers: Vec<u8> = if second < third { unpack_stream(data[second..third], has_runs)? } else { [] }
+    let code: Vec<u8> = if third < data.len { unpack_stream(data[third..], has_runs)? } else { [] }
+    unpack_tables(shapes, numbers, code)?
+}
+
+/// Reads the glyphs, which end where the next table begins. The description doesn't say whether more follows for one without an
+/// outline, but only one of the two takes all that is there. When no reading takes all of the instructions, the glyphs have none,
+/// as those of others would bend them.
+fn read_express(shapes: Vec<u8>, own: ExpressTable, numbers: Vec<u8>, code: Vec<u8>, count: u64) -> (ExpressGlyphs, Vec<u64>) fails { Error } {
+    let first: Option<(ExpressGlyphs, Vec<u64>)> = .None
+    for (is_blank_short, has_code) in [(true, true), (false, true), (true, false), (false, false)] {
+        let g = ExpressGlyphs {
+            shapes: ExpressReader { data: shapes.clone(), at: own.at, end: own.at + own.len }
+            numbers: ExpressReader.of(if has_code { numbers.clone() } else { [] }), code: ExpressReader.of(if has_code { code.clone() } else { [] })
+            is_blank_short, has_code
+        }
+        let .Some(places) = g.read(count) else { continue }
+        if !g.fits() { continue }
+        // Tables may have some zeros after them.
+        if g.shapes.end - g.shapes.at < 4 { return (g, places) }
+        if first.is_none() { first = .Some((g, places)) }
+    }
+    first ?? fail Error { message: BROKEN_FONT.clone() }
+}
+
+/// Makes the file of a font from its tables and glyphs.
+fn unpack_tables(shapes: Vec<u8>, numbers: Vec<u8>, code: Vec<u8>) -> Vec<u8> fails { Error } {
+    let count = be16(shapes, 4) ?? 0
+    if count == 0 || shapes.len() < 12 + count * 16 { fail Error { message: BROKEN_FONT.clone() } }
+    let tables: Vec<ExpressTable> = []
+    for i in 0..count {
+        let at = 12 + i * 16
+        let own = ExpressTable { name: be32(shapes, at) ?? 0, at: be32(shapes, at + 8) ?? 0, len: be32(shapes, at + 12) ?? 0 }
+        // Sizes for screens of old, which are packed in a way of their own, and a signature, which can't be right any more.
+        if own.name == HDMX || own.name == VDMX || own.name == DSIG || find_express(tables, own.name).is_some() { continue }
+        if own.name == LOCA { own = ExpressTable { name: LOCA, at: 0, len: 0 } }
+        if own.at > shapes.len() { fail Error { message: BROKEN_FONT.clone() } }
+        // How long these are is only known when they are read.
+        if own.name == GLYF || own.name == CVT { own.len = shapes.len() - own.at }
+        if own.len > shapes.len() - own.at { fail Error { message: BROKEN_FONT.clone() } }
+        tables.push(own)
+    }
+    for own in mut tables {
+        if own.name != GLYF { continue }
+        for i in 0..count {
+            let next = be32(shapes, 12 + i * 16 + 8) ?? 0
+            if next > own.at && next - own.at < own.len { own.len = next - own.at }
+        }
+    }
+    let made = std.BTreeMap.new<u64, Vec<u8>>()
+    if find_express(tables, GLYF) is .Some(glyf) {
+        let .Some(head) = find_express(tables, HEAD) else { fail Error { message: BROKEN_FONT.clone() } }
+        let .Some(maxp) = find_express(tables, MAXP) else { fail Error { message: BROKEN_FONT.clone() } }
+        if head.len < 54 || maxp.len < 6 { fail Error { message: BROKEN_FONT.clone() } }
+        let (g, places) = read_express(shapes, glyf, numbers, code, be16(shapes, maxp.at + 4) ?? 0)?
+        let loca: Vec<u8> = Vec.with_capacity(places.len() * 4)
+        for place in places { put_long(mut loca, place) }
+        // The places have four bytes each.
+        let new_head = shapes[head.at..head.at + head.len].to_vec()
+        new_head[50] = 0
+        new_head[51] = 1
+        let new_maxp = shapes[maxp.at..maxp.at + maxp.len].to_vec()
+        if maxp.len >= 28 && (be16(new_maxp, 26) ?? 0) < g.most_code {
+            new_maxp[26] = (g.most_code >> 8).to_u8()
+            new_maxp[27] = (g.most_code & 0xff).to_u8()
+        }
+        made.insert(HEAD, new_head)
+        made.insert(MAXP, new_maxp)
+        made.insert(LOCA, loca)
+        made.insert(GLYF, std.mem.take(mut g.out))
+        if find_express(tables, LOCA).is_none() { tables.push(ExpressTable { name: LOCA, at: 0, len: 0 }) }
+    }
+    if find_express(tables, CVT) is .Some(own) { made.insert(CVT, unpack_cvt(shapes[own.at..own.at + own.len])) }
+    tables.sort_by() { a, b => a.name.cmp(b.name) }
+    let out = shapes[0..4].to_vec()
+    let (largest, power) = (1u64, 0u64)
+    while largest * 2 <= tables.len() { largest *= 2; power += 1 }
+    for v in [tables.len(), largest * 16, power, (tables.len() - largest) * 16] { put_word(mut out, v.to_i64()) }
+    let at = 12 + tables.len() * 16
+    let body: Vec<u8> = []
+    for own in tables {
+        let bytes = made.remove(own.name) ?? shapes[own.at..own.at + own.len].to_vec()
+        put_long(mut out, own.name)
+        put_long(mut out, table_sum(bytes))
+        put_long(mut out, at + body.len())
+        put_long(mut out, bytes.len())
+        body.append_move(bytes)
+        while body.len() % 4 != 0 { body.push(0) }
+        // Tables may lie on each other in a broken file.
+        if body.len() > MAX_EMBEDDED_FONT { fail Error { message: "The font is too large." } }
+    }
+    out.append_move(body)
+    out
+}
+
+fn find_express(tables: Vec<ExpressTable>, name: u64) -> Option<ExpressTable> {
+    for own in tables { if own.name == name { return .Some(own) } }
+    .None
+}
+
+fn table_sum(bytes: [u8]) -> u64 {
+    let sum: u64 = 0
+    for i in 0..bytes.len { sum += bytes[i].to_u64() << (24 - 8 * (i % 4)) }
+    sum & 0xffff_ffff
+}
+
+/// The numbers that instructions share, each one as the step from the last.
+fn unpack_cvt(data: [u8]) -> Vec<u8> {
+    let r = ExpressReader.of(data.to_vec())
+    let out: Vec<u8> = []
+    let value: i64 = 0
+    for _ in 0..r.word() {
+        let code = r.byte()
+        let step: i64 = if code < 238 { code.to_i64() } else if code == 238 { signed16(r.word()) }
+        else if code >= 248 { (238 * (code - 247) + r.byte()).to_i64() } else { 0 - (238 * (code - 239) + r.byte()).to_i64() }
+        if r.is_past { break }
+        value = signed16(low_word(value + step))
+        put_word(mut out, value)
+    }
+    out
+}

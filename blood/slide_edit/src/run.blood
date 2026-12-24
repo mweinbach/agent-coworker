@@ -40,6 +40,8 @@ fn Editor.run(mut ed: Editor, name: str, map: std.json.Value, mut a: Args, files
         "split_table_cells" => ed.split_table_cells(map, mut a)?
         "connect_line" => ed.connect_line(map, mut a)?
         "set_diagram_text" => ed.set_diagram_text(map, mut a)?
+        "add_diagram_node" => ed.add_diagram_node(map, mut a)?
+        "remove_diagram_node" => ed.remove_diagram_node(map, mut a)?
         "add_chart" => ed.add_chart(map, mut a)?
         "set_chart_data" => ed.set_chart_data(map, mut a)?
         "set_position" => ed.set_position(map, mut a)?

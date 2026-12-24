@@ -1,0 +1,84 @@
+// Maps of countries and regions. Their borders aren't in the file, so the names and values show as a table with the colors of the map.
+
+namespace drawing_charts
+
+/// Puts the regions with their colors into a group.
+fn Chart.arrange_regions(mut c: Chart, s: NewerSeries) {
+    let own = s.plain(0)
+    let names = s.names()
+    // A region such as a county has the names of what it's in behind it.
+    for i in 0..names.len() { for k in 1..s.levels.len() { if s.levels[k].get_view(i) is .Some(outer) { if outer.len() > 0 { names[i].push(", $outer") } } } }
+    for i in names.len()..s.words.len() { names.push("${i + 1}") }
+    c.categories = names
+    let range = ValueRange {}
+    for v in s.values.values { if v is .Some(value) { range.add(value) } }
+    let high = s.high_color ?? c.automatic_color(0)
+    let low = s.low_color ?? mix(high, drawing.WHITE, 0.8)
+    let kinds: Vec<str> = []
+    for i in 0..c.categories.len() {
+        if own.points.contains(i) { continue }
+        let color: Option<drawing.Color> = .None
+        if own.values.at(i) is .Some(value) { color = .Some(color_between(low, s.middle_color, high, if range.high > range.low { finite_or_zero((value - range.low) / (range.high - range.low)) } else { 1.0 })) }
+        else if i < s.words.len() && s.words[i] != "" {
+            let k: u64 = 0
+            while k < kinds.len() && kinds[k] != s.words[i] { k += 1 }
+            if k == kinds.len() && k < MAX_KINDS { kinds.push(s.words[i].clone()) }
+            color = .Some(c.automatic_color(k))
+        }
+        if color is .Some(known) { own.points.insert(i, PointLook { look: .Some(Look { fill: Paint.Solid(known) }) }) }
+    }
+    own.cell_texts = s.words.clone()
+    c.groups.push(Group { kind: .Map, series: [own] })
+}
+
+/// Kinds of regions beyond this have the same color.
+const MAX_KINDS: u64 = 200
+
+fn color_between(low: drawing.Color, middle: Option<drawing.Color>, high: drawing.Color, share: f64) -> drawing.Color {
+    let .Some(m) = middle else { return mix(low, high, share) }
+    if share < 0.5 { mix(low, m, share * 2.0) } else { mix(m, high, share * 2.0 - 1.0) }
+}
+
+/// The least width of a column in letters.
+const REGION_LETTERS: f64 = 14.0
+
+fn Pen.draw_regions(mut d: Pen, chart: Chart, g: u64, area: drawing.Rect, mut out: Vec<drawing.Op>) needs { drawing_fonts.FontFiles } {
+    let series: view Series = chart.groups[g].series[0]
+    let count = chart.categories.len()
+    if count == 0 { return }
+    let style = chart.style.clone()
+    let (row, rows, columns): (f64, u64, u64) = (1.0, 1, 1)
+    // The text gets smaller until all have room.
+    for scale in [1.0f64, 0.85, 0.7, 0.55] {
+        style.size = chart.style.size * scale
+        row = std.f64.max(d.line_height(style) * 1.15, 1.0)
+        rows = std.num.max(std.f64.floor(area.h / row).to_u64(), 1)
+        columns = std.num.max(std.f64.floor(area.w / std.f64.max(style.size * REGION_LETTERS, 1.0)).to_u64(), 1)
+        if rows * columns >= count { break }
+    }
+    let shown = std.num.min(count, rows * columns)
+    if shown < count {
+        shown -= 1
+        add_note(mut d.notes, "A map chart shows only some of its regions.")
+    }
+    columns = std.num.max((std.num.min(count, shown + 1) + rows - 1) / rows, 1)
+    // Few regions are next to each other rather than at the edges of the chart.
+    let w = std.f64.min(area.w / columns.to_f64(), style.size * REGION_LETTERS * 2.0)
+    let left = area.x + (area.w - w * columns.to_f64()) / 2.0
+    let line = Line.solid(drawing.Color.rgb(0xd9, 0xd9, 0xd9), 0.5)
+    for i in 0..shown {
+        if !d.afford(LABEL_COST * 2) { return }
+        let (x, y) = (left + (i / rows).to_f64() * w, area.y + (i % rows).to_f64() * row)
+        let value = if series.values.at(i) is .Some(v) { format_number(v, series.values.format) } else { series.cell_texts.get_cloned(i) ?? "" }
+        let side = row * 0.7
+        if series.points.get_view(i) is .Some(own) { if own.look is .Some(look) { d.paint_box(look, drawing.Rect.new(x + 2.0, y + (row - side) / 2.0, side, side), mut out) } }
+        let from = x + side + 6.0
+        let right = x + w - 6.0
+        let text = d.shortened(style, value, std.f64.max((right - from) * 0.5, 1.0))
+        let used = if value == "" { 0.0 } else { d.width_of(style, text) + 4.0 }
+        if value != "" { d.write(style, text, drawing.Point.at(right, y + row / 2.0), .Right, mut out) }
+        d.write(style, d.shortened(style, chart.categories[i], std.f64.max(right - from - used, 1.0)), drawing.Point.at(from, y + row / 2.0), .Left, mut out)
+        d.straight(line, drawing.Point.at(x + 2.0, y + row), drawing.Point.at(right, y + row), mut out)
+    }
+    if shown < count { d.write(style, "… ${count - shown} more", drawing.Point.at(left + (shown / rows).to_f64() * w + 2.0, area.y + (shown % rows).to_f64() * row + row / 2.0), .Left, mut out) }
+}

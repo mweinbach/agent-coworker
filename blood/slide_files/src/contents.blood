@@ -38,6 +38,13 @@ pub fn non_visual(shape: Element) -> Option<Element> {
     .None
 }
 
+/// What the file says that a shape, picture or frame shows.
+pub fn description(shape: Element) -> office_files.Description {
+    let .Some(about) = non_visual(shape) else { return office_files.Description {} }
+    let .Some(own) = about.child("cNvPr") else { return office_files.Description {} }
+    office_files.Description.read(own.tree, own.id)
+}
+
 /// The shapes of a slide, layout or master, from its top element.
 pub fn shape_tree(root: Element) -> Option<Element> { root.path(["cSld", "spTree"]) }
 

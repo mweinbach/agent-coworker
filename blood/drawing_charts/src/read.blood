@@ -25,6 +25,7 @@ fn kind_of(group: Element) -> Option<ChartKind> {
         "bubbleChart" => .Bubble
         "radarChart" => .Radar
         "stockChart" => .Stock
+        "surfaceChart" | "surface3DChart" => .Surface
         _ => return .None
     })
 }
@@ -117,6 +118,10 @@ fn levels_of(e: Element) -> Vec<Vec<CategorySpan>> {
 fn linked_text(tx: Element) -> str { std.text.join(labels_of(tx, 1000), " ") }
 
 /// Reads a chart from the top element of its part: a `c:chartSpace`, or a `cx:chartSpace` of the kinds that came with Office 2016.
+/// The note of a chart with shapes on it. Take it away when you draw them: they are in the part of the relation
+/// `chartUserShapes`, and `slide_layout` can.
+pub const SHAPES_NOTE: str = "The shapes on top of a chart are not drawn."
+
 /// `scheme` has the colors and fonts of the sheet, slide or page around it.
 ///
 /// Its [[Chart.pictures]] name relations of the part. Set [[PictureFill.shown]] of each to have them drawn.
@@ -135,7 +140,7 @@ pub fn Chart.read(root: Element, scheme: Scheme) -> Chart {
     if root.path(["pivotSource", "name"]) is .Some(own) { c.pivot_table = "${own.text().trim()}" }
     let _ = r.text_of(mut c.style, root)
     if body is .Some(own) { if is_newer { r.read_newer(root, own, mut c) } else { r.read_body(own, mut c) } }
-    if root.child("userShapes").is_some() { r.found.note("The shapes on top of a chart are not drawn.") }
+    if root.child("userShapes").is_some() { r.found.note(SHAPES_NOTE) }
     c.pictures = std.mem.replace(mut r.found.pictures, [])
     c.notes = std.mem.replace(mut r.found.notes, [])
     c
@@ -277,7 +282,7 @@ pub fn Chart.settle(mut c: Chart) {
 fn Reader.note_kind(mut r: Reader, tag: str) {
     match tag {
         "bar3DChart" | "line3DChart" | "area3DChart" | "pie3DChart" => r.found.note("3-D charts are drawn flat.")
-        "surfaceChart" | "surface3DChart" => r.found.note("Surface charts are not drawn.")
+        "surface3DChart" => r.found.note("3-D surface charts are drawn as seen from above.")
         _ => {}
     }
 }
@@ -438,6 +443,7 @@ fn Reader.group(mut r: Reader, e: Element, kind: ChartKind, mut c: Chart) {
     if e.child("upDownBars") is .Some(own) { g.up_down = .Some(r.up_down(own, plain)) }
     if e.is("ofPieChart") { g.split = .Some(r.split(e, plain)) }
     else if e.child("serLines") is .Some(own) { g.series_lines = .Some(r.line_of(own, plain.clone())) }
+    if kind == .Surface { r.bands(e, mut g) }
     g.is_filled = kind == .Radar && e.val("radarStyle") == .Some("filled")
     let common = Labels { style: c.style.clone(), leader: Line.solid(drawing.Color.rgb(0xa6, 0xa6, 0xa6), 0.75) }
     let shared: Option<Labels> = .None
@@ -447,6 +453,12 @@ fn Reader.group(mut r: Reader, e: Element, kind: ChartKind, mut c: Chart) {
         g.series.push(r.series(e, ser, i, g, shared, common, mut c))
     }
     c.groups.push(g)
+}
+
+fn Reader.bands(mut r: Reader, e: Element, mut g: Group) {
+    g.is_wireframe = e.is_on("wireframe")
+    let .Some(all) = e.child("bandFmts") else { return }
+    for own in all.all("bandFmt") { if g.bands.len() < MAX_BANDS { if index_in(own, "idx") is .Some(index) { g.bands.push(Band { index, look: r.look_of(own) }) } } }
 }
 
 fn Reader.up_down(mut r: Reader, e: Element, line: Line) -> UpDown {
@@ -509,7 +521,7 @@ fn Reader.series(mut r: Reader, group: Element, ser: Element, order: u64, g: Gro
         s.has_line = own.child("ln").is_some()
         r.apply_look(mut s.look, own)
     }
-    if kind.is_bars() && ser.is_on("invertIfNegative") && s.look.fill is .Solid(_) {
+    if (kind.is_bars() || kind == .Bubble) && ser.is_on("invertIfNegative") && s.look.fill is .Solid(_) {
         s.negative_fill = .Some(Paint.Solid(drawing.WHITE))
         if extension(ser, "invertSolidFillFmt") is .Some(own) {
             if own.child("spPr") is .Some(properties) { if Paint.child(r.scheme, mut r.found, properties, .None) is .Some(fill) { s.negative_fill = .Some(fill.clone()) } }
@@ -674,4 +686,39 @@ pub fn Chart.rows(c: Chart) -> Vec<Vec<str>> {
         rows.push(row)
     }
     rows
+}
+
+/// How many names a chart says in [[Chart.in_words]].
+const NAMES_IN_WORDS: u64 = 12
+
+/// What a chart shows, for those who can't see it and when nobody wrote a description: its kinds, its title, its series and
+/// where its categories begin and end.
+pub fn Chart.in_words(c: Chart) -> str {
+    let kinds: Vec<str> = []
+    let series: Vec<str> = []
+    for g in c.groups {
+        let kind = g.kind.name()
+        if !kinds.contains(kind) { kinds.push(kind) }
+        for s in g.series { series.push(if s.name.trim().is_empty() { s.usual_name() } else { s.name.trim() }) }
+    }
+    if kinds.is_empty() { return "" }
+    let out = "${std.text.join(kinds, " and ")} chart"
+    let first = std.text.ascii_upper_str(out[..1].clone())
+    out = "$first${out[1..]}"
+    if c.title is .Some(title) {
+        let text = title.text.text().replace("\n", " ").trim()
+        if !text.is_empty() { out.push(": $text") }
+    }
+    out.push(".")
+    if !series.is_empty() {
+        let shown = series.slice(0, std.num.min(series.len(), NAMES_IN_WORDS))
+        out.push(" Series: ${std.text.join(shown, ", ")}")
+        if series.len() > shown.len() { out.push(" and ${series.len() - shown.len()} more") }
+        out.push(".")
+    }
+    let names: Vec<str> = [n.trim() for n in c.categories if !n.trim().is_empty()]
+    if !names.is_empty() {
+        if names.len() <= NAMES_IN_WORDS { out.push(" Categories: ${std.text.join(names, ", ")}.") } else { out.push(" ${names.len()} categories from ${names[0]} to ${names[names.len() - 1]}.") }
+    }
+    out
 }

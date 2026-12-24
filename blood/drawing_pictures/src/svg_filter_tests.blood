@@ -1,0 +1,126 @@
+/// Filters and blend modes of SVG: what `resvg` does in another way than the standard, and what strangers may write.
+namespace drawing_pictures
+
+/// A drawing of 100 x 100 units whose pixels are 5.12 times as many.
+fn filtered(defs: str, body: str) -> drawing.Picture needs { drawing_fonts.FontFiles } fails { Error } {
+    svg_pixels("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"100\" height=\"100\"><defs>$defs</defs>$body</svg>")?
+}
+
+fn at_unit(p: drawing.Picture, x: u64, y: u64) -> [u8; 4] { pixel(p, x * p.width / 100, y * p.height / 100) }
+
+fn is_close_color(a: [u8; 4], b: [u8; 4], most: u64) -> bool {
+    for i in 0..4 { if std.i64.abs(a[i].to_i64() - b[i].to_i64()) > most.to_i64() { return false } }
+    true
+}
+
+test "the shadow of CSS has exactly its color" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let p = filtered("", "<rect x=\"10\" y=\"10\" width=\"30\" height=\"30\" fill=\"red\" style=\"filter:drop-shadow(40px 40px teal)\"/>")?
+        assert at_unit(p, 20, 20) == [255, 0, 0, 255]
+        assert at_unit(p, 60, 60) == [0, 128, 128, 255]
+        assert at_unit(p, 60, 20)[3] == 0
+    }
+}
+
+test "light has its color in the space of the filter" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // A flat surface gets the sine of the height of the light, 0.643 of its color.
+        let light = "<feDiffuseLighting lighting-color=\"#ffe0a0\"><feDistantLight azimuth=\"235\" elevation=\"40\"/></feDiffuseLighting>"
+        let body = "<rect width=\"100\" height=\"100\" filter=\"url(#f)\"/>"
+        assert is_close_color(at_unit(filtered("<filter id=\"f\" x=\"0\" y=\"0\" width=\"1\" height=\"1\">$light</filter>", body)?, 50, 50), [210, 184, 131, 255], 2)
+        assert is_close_color(at_unit(filtered("<filter id=\"f\" color-interpolation-filters=\"sRGB\" x=\"0\" y=\"0\" width=\"1\" height=\"1\">$light</filter>", body)?, 50, 50), [164, 144, 103, 255], 1)
+    }
+}
+
+test "stitched noise goes on without a seam" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // The last column of a tile is next to the first of the following one, so they are nearly equal.
+        let far = [0u64, 0]
+        for (k, how) in [(0u64, "stitch"), (1, "noStitch")] {
+            let p = filtered("<filter id=\"f\" x=\"0\" y=\"0\" width=\"1\" height=\"1\"><feTurbulence type=\"fractalNoise\" baseFrequency=\"0.037\" stitchTiles=\"$how\" seed=\"3\"/></filter>", "<rect width=\"100\" height=\"100\" filter=\"url(#f)\"/>")?
+            for y in 0..p.height {
+                let (a, b) = (pixel(p, 0, y), pixel(p, p.width - 1, y))
+                for i in 0..4 { far[k] = std.num.max(far[k], std.i64.abs(a[i].to_i64() - b[i].to_i64()).to_u64()) }
+            }
+        }
+        assert far[0] < 12
+        assert far[1] > 40
+    }
+}
+
+test "a filter that isn't there changes nothing, and one without steps hides" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let steps = repeated("<feOffset dx=\"0\"/>", MAX_FILTER_STEPS + 1)
+        let defs = "<filter id=\"empty\"/><g id=\"other\"/><filter id=\"long\">$steps</filter>"
+        for (filter, alpha) in [("url(#missing)", 255u8), ("url(#other)", 255), ("url(#long)", 255), ("nonsense(3)", 255), ("url(#empty)", 0)] {
+            let p = filtered(defs, "<rect width=\"100\" height=\"100\" fill=\"blue\" filter=\"$filter\"/>")?
+            assert at_unit(p, 50, 50)[3] == alpha
+        }
+    }
+}
+
+test "a filter turns with its element" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        // Moved along its own axis, which points down after the quarter turn.
+        let p = filtered("<filter id=\"f\" x=\"-1\" y=\"-1\" width=\"5\" height=\"3\"><feOffset dx=\"50\"/></filter>", "<g transform=\"translate(50 0) rotate(90)\"><rect width=\"20\" height=\"20\" fill=\"lime\" filter=\"url(#f)\"/></g>")?
+        assert is_close_color(at_unit(p, 40, 60), [0, 255, 0, 255], 1)
+        assert at_unit(p, 40, 10)[3] == 0
+    }
+}
+
+test "blending stays inside of an isolated group" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let body = "<rect width=\"100\" height=\"100\" fill=\"#ff0000\"/><g style=\"isolation:isolate\"><rect width=\"50\" height=\"100\" fill=\"#00ff00\" style=\"mix-blend-mode:multiply\"/></g><rect x=\"50\" width=\"50\" height=\"100\" fill=\"#00ff00\" style=\"mix-blend-mode:multiply\"/>"
+        let p = filtered("", body)?
+        assert at_unit(p, 25, 50) == [0, 255, 0, 255]
+        assert at_unit(p, 75, 50) == [0, 0, 0, 255]
+    }
+}
+
+test "filters from strangers" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let big = "1e30"
+        for steps in [
+            "<feImage xlink:href=\"#self\"/>", "<feImage xlink:href=\"#x\"/>", "<feImage/>", "<feMerge/>", "<feMerge>${repeated("<feMergeNode/>", 500)}</feMerge>",
+            "<feGaussianBlur stdDeviation=\"$big\"/>", "<feGaussianBlur stdDeviation=\"-1 NaN\"/>", "<feOffset dx=\"$big\" dy=\"-$big\"/>", "<feMorphology operator=\"dilate\" radius=\"$big\"/>",
+            "<feMorphology radius=\"-1\"/>", "<feTurbulence baseFrequency=\"$big\" numOctaves=\"1000000\" seed=\"$big\" stitchTiles=\"stitch\"/>", "<feTurbulence baseFrequency=\"-1\"/>",
+            "<feConvolveMatrix order=\"1000000\" kernelMatrix=\"1\"/>", "<feConvolveMatrix order=\"0\"/>", "<feConvolveMatrix order=\"2\" divisor=\"0\" targetX=\"9\" kernelMatrix=\"1 1 1 1\"/>",
+            "<feDisplacementMap in=\"SourceGraphic\" in2=\"SourceGraphic\" scale=\"$big\"/>", "<feTile/>", "<feFlood width=\"0\"/><feTile/>", "<feFlood x=\"$big\" width=\"$big\"/>",
+            "<feDiffuseLighting surfaceScale=\"$big\"><fePointLight x=\"$big\" z=\"-$big\"/></feDiffuseLighting>", "<feSpecularLighting specularExponent=\"$big\"/>",
+            "<feColorMatrix values=\"1 2 3\"/>", "<feColorMatrix type=\"hueRotate\" values=\"$big\"/>", "<feComponentTransfer><feFuncR type=\"table\" tableValues=\"\"/><feFuncG type=\"gamma\" exponent=\"-$big\"/></feComponentTransfer>",
+            "<feBlend in=\"nothing\" in2=\"later\"/><feFlood result=\"later\"/>", "<unknown/>", "<feUnknown/>",
+            repeated("<feTurbulence baseFrequency=\".1\" numOctaves=\"9\"/><feMerge><feMergeNode/><feMergeNode in=\"SourceGraphic\"/></feMerge>", 99),
+        ] {
+            for size in ["", " filterUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"1e6\" height=\"1e-6\"", " primitiveUnits=\"objectBoundingBox\""] {
+                assert is_drawn("<filter id=\"f\"$size>$steps</filter><g id=\"self\" transform=\"scale(.2)\" filter=\"url(#f)\"><rect id=\"x\" width=\"50\" height=\"50\" filter=\"url(#f)\"/></g>", mut fonts)
+            }
+        }
+    }
+}
+
+test "filters without an end to their size" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let big = "1e30"
+        for steps in ["<feOffset dx=\"$big\" dy=\"-$big\"/>", "<feMorphology operator=\"dilate\" radius=\"$big\"/>"] {
+            assert is_drawn("<filter id=\"f\" x=\"-$big\" y=\"-$big\" width=\"$big\" height=\"$big\">$steps</filter><rect width=\"50\" height=\"50\" filter=\"url(#f)\"/>", mut fonts)
+        }
+    }
+}
+
+test "filter functions from strangers" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        let big = "1e30"
+        for text in ["blur(", "blur($big)", "blur(1px) blur(1px) url(#none)", "drop-shadow()", "hue-rotate(${big}deg)", repeated("blur(3px) ", 5000), "opacity(-1)", "url()", ")"] { assert is_drawn("<rect width=\"50\" height=\"50\" style=\"filter:$text\"/>", mut fonts) }
+    }
+}
+
+test "many filters in one file" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = test_fonts()
+        assert is_drawn("<filter id=\"f\"><feGaussianBlur stdDeviation=\"3\"/></filter>${repeated("<g filter=\"url(#f)\" style=\"mix-blend-mode:screen\">", 900)}$SEEN${repeated("</g>", 900)}", mut fonts)
+        assert is_drawn("<filter id=\"f\"><feTurbulence baseFrequency=\".1\" numOctaves=\"9\"/></filter>${repeated("<rect width=\"99\" height=\"99\" filter=\"url(#f)\"/>", 3000)}", mut fonts)
+    }
+}

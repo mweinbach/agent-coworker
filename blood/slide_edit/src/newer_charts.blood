@@ -1,0 +1,488 @@
+/// The kinds of charts that came with Office 2016: waterfall, treemap, sunburst, histogram, Pareto, box and whisker, and funnel.
+///
+/// They have a part of another format. A slide has such a chart in a block with a picture of it, for programs that don't know
+/// these charts. The picture gets a mark, so that this package and `slide_layout` draw the chart itself, see
+/// [[slide_files.OWN_PICTURE]].
+namespace slide_edit
+
+priv const NEWER_KINDS: [str; 7] = ["waterfall", "treemap", "sunburst", "histogram", "pareto", "box_whisker", "funnel"]
+priv const NEWER_TYPE: str = "application/vnd.ms-office.chartex+xml"
+priv const NEWER_LINK: str = "http://schemas.microsoft.com/office/2014/relationships/chartEx"
+const NEWER_NAMES: str = "http://schemas.microsoft.com/office/drawing/2014/chartex"
+/// Levels of names in a treemap or sunburst.
+const MAX_NAME_LEVELS: u64 = 8
+
+struct NewerChart {
+    /// One of [[NEWER_KINDS]], or "map".
+    kind: str
+    /// For each level from the outermost one, the name of each point.
+    levels: Vec<Vec<str>> = []
+    series: Vec<NewSeries> = []
+    /// The points of a waterfall that start at zero.
+    totals: Vec<u64> = []
+    bins: Option<u64> = .None
+    bin_width: Option<f64> = .None
+    format: str = "General"
+    title: Option<str> = .None
+    legend: str = "none"
+    has_labels: bool = false
+    x_title: Option<str> = .None
+    y_title: Option<str> = .None
+}
+
+/// Whether the parts of a whole are parts of others.
+fn NewerChart.is_tree(c: NewerChart) -> bool { c.kind == "treemap" || c.kind == "sunburst" }
+
+/// Reads names, which can be lists of names from the outermost to the innermost.
+fn read_levels(list: std.json.Value) -> Vec<Vec<str>> fails { office_files.Error } {
+    if list.len() > MAX_NEW_POINTS { fail error("A chart can have at most $MAX_NEW_POINTS categories.") }
+    let rows: Vec<Vec<str>> = []
+    let deepest: u64 = 1
+    for i in 0..list.len() {
+        let own = item_of(list, i)?
+        if own.is_array() {
+            if own.len() == 0 || own.len() > MAX_NAME_LEVELS { fail error("A category can have 1 to $MAX_NAME_LEVELS names, from the outermost to the innermost.") }
+            rows.push(read_categories(own)?)
+            deepest = std.num.max(deepest, own.len())
+        } else { rows.push([name_of_category(own)?]) }
+    }
+    let out: Vec<Vec<str>> = Vec.filled(deepest, Vec.filled(rows.len(), ""))
+    for i in 0..rows.len() { for k in 0..rows[i].len() { out[k][i] = rows[i][k].clone() } }
+    out
+}
+
+fn name_of_category(value: std.json.Value) -> str fails { office_files.Error } {
+    match value {
+        .Str { value: text } => text.clone()
+        .Number { value: n } => n.text.clone()
+        _ => fail error("'categories' must hold text or numbers.")
+    }
+}
+
+
+fn NewerChart.count(c: NewerChart) -> u64 {
+    let out: u64 = if c.levels.is_empty() { 0 } else { c.levels[0].len() }
+    for s in c.series { out = std.num.max(out, s.values.len()) }
+    out
+}
+
+/// Fails when the data don't fit the kind.
+fn NewerChart.check(c: NewerChart) fails { office_files.Error } {
+    if c.kind != "box_whisker" && c.series.len() > 1 { fail error("This kind of chart shows one series.") }
+    if c.kind == "histogram" && !c.levels.is_empty() { fail error("A histogram counts the values themselves, so it has no 'categories'.") }
+    if c.levels.is_empty() && c.kind != "histogram" && c.kind != "box_whisker" { fail error("'categories' is required for this kind of chart.") }
+    if c.levels.len() > 1 && !c.is_tree() { fail error("Only treemaps and sunbursts have categories with several names.") }
+    for s in c.series {
+        if s.xs.is_some() { fail error("'x' is only for scatter charts. Use 'categories'.") }
+        if !c.levels.is_empty() && s.values.len() != c.levels[0].len() { fail error("Series '${s.name}' has ${s.values.len()} values, but there are ${c.levels[0].len()} categories.") }
+        if c.is_tree() || c.kind == "funnel" { if (s.values.any { v => (v ?? 0.0) < 0.0 }) { fail error("The values of this kind of chart can't be below zero.") } }
+    }
+}
+
+/// Which of the points a list means: numbers from 1, or names of categories.
+fn NewerChart.points_in(c: NewerChart, list: std.json.Value) -> Vec<u64> fails { office_files.Error } {
+    let out: Vec<u64> = []
+    if list.len() > MAX_NEW_POINTS { fail error("'totals' has too many entries.") }
+    for i in 0..list.len() {
+        let own = item_of(list, i)?
+        let found: Option<u64> = .None
+        if own.as_u64() is .Some(n) { if n >= 1 && n <= c.count() { found = .Some(n - 1) } }
+        else if own.as_str() is .Some(name) { if !c.levels.is_empty() { for k in 0..c.levels[0].len() { if found.is_none() && c.levels[0][k] == name { found = .Some(k) } } } }
+        let at = found ?? fail error("'totals' must hold names of categories, or their numbers from 1 to ${c.count()}.")
+        if !out.contains(at) { out.push(at) }
+    }
+    out.sort()
+    out
+}
+
+/// The rows of the sheet behind the chart: a column for each level of names, and one for each series.
+fn NewerChart.sheet_rows(c: NewerChart) -> str {
+    let out = "<row r=\"1\">"
+    for k in 0..c.series.len() { out.push(text_cell("${column_name(c.levels.len() + k)}1", c.series[k].name)) }
+    out.push("</row>")
+    for i in 0..c.count() {
+        let row = i + 2
+        let cells = ""
+        for k in 0..c.levels.len() { if c.levels[k][i] != "" { cells.push(text_cell("${column_name(k)}$row", c.levels[k][i])) } }
+        for k in 0..c.series.len() {
+            if i >= c.series[k].values.len() { continue }
+            if c.series[k].values[i] is .Some(v) { cells.push("<c r=\"${column_name(c.levels.len() + k)}$row\"><v>${plain(v)}</v></c>") }
+        }
+        if cells != "" { out.push("<row r=\"$row\">$cells</row>") }
+    }
+    out
+}
+
+/// The names and numbers of one series.
+fn NewerChart.data_xml(c: NewerChart, index: u64) -> str {
+    let out = "<cx:data id=\"$index\">"
+    let count = c.count()
+    let last = std.num.max(count, 1) + 1
+    if !c.levels.is_empty() {
+        out.push("<cx:strDim type=\"cat\"><cx:f>Sheet1!$$A$$2:$$${column_name(c.levels.len() - 1)}$$$last</cx:f>")
+        // The innermost names come first.
+        for k in 0..c.levels.len() {
+            let level: view Vec<str> = c.levels[c.levels.len() - 1 - k]
+            out.push("<cx:lvl ptCount=\"$count\">")
+            for i in 0..level.len() { if level[i] != "" { out.push("<cx:pt idx=\"$i\">${words(level[i])}</cx:pt>") } }
+            out.push("</cx:lvl>")
+        }
+        out.push("</cx:strDim>")
+    }
+    let s: view NewSeries = c.series[index]
+    let column = column_name(c.levels.len() + index)
+    out.push("<cx:numDim type=\"${if c.is_tree() { "size" } else { "val" }}\"><cx:f>Sheet1!$$$column$$2:$$$column$$$last</cx:f><cx:lvl ptCount=\"${s.values.len()}\" formatCode=\"${quoted(c.format)}\">")
+    for i in 0..s.values.len() { if s.values[i] is .Some(v) { out.push("<cx:pt idx=\"$i\">${plain(v)}</cx:pt>") } }
+    "$out</cx:lvl></cx:numDim></cx:data>"
+}
+
+fn NewerChart.name_xml(c: NewerChart, index: u64) -> str { "<cx:tx><cx:txData><cx:f>Sheet1!$$${column_name(c.levels.len() + index)}$$1</cx:f><cx:v>${words(c.series[index].name)}</cx:v></cx:txData></cx:tx>" }
+
+/// The labels of the points. The names in a treemap or sunburst are labels too.
+fn newer_labels_xml(kind: str, has_values: bool) -> str {
+    let place = match kind { "waterfall" | "histogram" | "pareto" => " pos=\"outEnd\"", "treemap" => " pos=\"inEnd\"", "sunburst" | "funnel" => " pos=\"ctr\"", "box_whisker" => " pos=\"r\"", _ => "" }
+    let has_names = kind == "treemap" || kind == "sunburst" || kind == "map"
+    if !has_values && !has_names { return "" }
+    "<cx:dataLabels$place><cx:visibility seriesName=\"0\" categoryName=\"${if has_names { "1" } else { "0" }}\" value=\"${if has_values { "1" } else { "0" }}\"/></cx:dataLabels>"
+}
+
+fn subtotals_xml(totals: Vec<u64>) -> str {
+    if totals.is_empty() { return "" }
+    let out = "<cx:subtotals>"
+    for t in totals { out.push("<cx:idx val=\"$t\"/>") }
+    "$out</cx:subtotals>"
+}
+
+/// The settings that only this kind has.
+fn NewerChart.layout_xml(c: NewerChart) -> str {
+    let inner = match c.kind {
+        "waterfall" => "<cx:visibility connectorLines=\"1\"/>${subtotals_xml(c.totals)}"
+        "treemap" => "<cx:parentLabelLayout val=\"${if c.levels.len() > 1 { "banner" } else { "none" }}\"/>"
+        "histogram" => if c.bin_width is .Some(width) { "<cx:binning intervalClosed=\"r\"><cx:binSize val=\"${plain(width)}\"/></cx:binning>" }
+            else if c.bins is .Some(count) { "<cx:binning intervalClosed=\"r\"><cx:binCount val=\"$count\"/></cx:binning>" } else { "<cx:binning intervalClosed=\"r\"/>" }
+        "pareto" => "<cx:aggregation/>"
+        "box_whisker" => "<cx:visibility meanLine=\"0\" meanMarker=\"1\" nonoutliers=\"0\" outliers=\"1\"/><cx:statistics quartileMethod=\"exclusive\"/>"
+        _ => return ""
+    }
+    "<cx:layoutPr>$inner</cx:layoutPr>"
+}
+
+/// The name that the file has for a kind.
+fn newer_layout_of(kind: str) -> str { match kind { "histogram" | "pareto" => "clusteredColumn", "box_whisker" => "boxWhisker", _ => kind.clone() } }
+
+fn series_id(index: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = ""
+    let rest = index + 1
+    for _ in 0..8 {
+        let at = rest % 16
+        out = "${digits[at..at + 1]}$out"
+        rest /= 16
+    }
+    "{$out-5A3C-4F6B-9D2E-7C1B0A4E8F10}"
+}
+
+fn NewerChart.series_xml(c: NewerChart, index: u64) -> str {
+    let s: view NewSeries = c.series[index]
+    let look = if s.color == "" { "" } else { "<cx:spPr>${solid_xml(s.color)}</cx:spPr>" }
+    let axis = if c.kind == "pareto" { "<cx:axisId val=\"1\"/>" } else { "" }
+    "<cx:series layoutId=\"${newer_layout_of(c.kind)}\" uniqueId=\"${series_id(index)}\">${c.name_xml(index)}$look${newer_labels_xml(c.kind, c.has_labels)}<cx:dataId val=\"$index\"/>${c.layout_xml()}$axis</cx:series>"
+}
+
+fn newer_title_xml(text: str, size: u64) -> str {
+    let look = "sz=\"${size * 100}\" b=\"${if size > 12 { "1" } else { "0" }}\""
+    "<cx:title pos=\"t\" align=\"ctr\" overlay=\"0\"><cx:tx><cx:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr $look/></a:pPr><a:r><a:rPr lang=\"en-US\" $look/><a:t>${words(text)}</a:t></a:r></a:p></cx:rich></cx:tx></cx:title>"
+}
+
+/// The title next to an axis. It has no place of its own.
+fn newer_axis_title(text: Option<str>) -> str { if text is .Some(own) { newer_title_xml(own, 12).replace(" pos=\"t\" align=\"ctr\" overlay=\"0\"", "") } else { "" } }
+
+fn newer_legend_xml(place: str) -> str {
+    let side = match place { "bottom" => "b", "right" => "r", "top" => "t", "left" => "l", _ => return "" }
+    "<cx:legend pos=\"$side\" align=\"ctr\" overlay=\"0\"/>"
+}
+
+priv const NEWER_AXIS_LINE: str = "<cx:spPr><a:ln w=\"9525\"><a:solidFill><a:schemeClr val=\"tx1\"><a:alpha val=\"18000\"/></a:schemeClr></a:solidFill></a:ln></cx:spPr>"
+
+fn NewerChart.axes_xml(c: NewerChart) -> str {
+    if c.is_tree() { return "" }
+    let gap = match c.kind { "histogram" | "pareto" => "0", "funnel" => "0.06", "box_whisker" => "1", _ => "0.5" }
+    let names = "<cx:axis id=\"0\"><cx:catScaling gapWidth=\"$gap\"/>${newer_axis_title(c.x_title)}<cx:tickLabels/>$NEWER_AXIS_LINE</cx:axis>"
+    if c.kind == "funnel" { return names }
+    let values = "<cx:axis id=\"1\"><cx:valScaling/>${newer_axis_title(c.y_title)}<cx:majorGridlines>$NEWER_AXIS_LINE</cx:majorGridlines><cx:tickLabels/></cx:axis>"
+    let shares = if c.kind == "pareto" { "<cx:axis id=\"2\"><cx:valScaling max=\"1\" min=\"0\"/><cx:units unit=\"percentage\"/><cx:tickLabels/></cx:axis>" } else { "" }
+    "$names$values$shares"
+}
+
+/// The whole part. The link to the workbook is added with it, see [[Editor.put_newer_workbook]].
+fn NewerChart.xml(c: NewerChart) -> str {
+    let (data, series) = ("", "")
+    for i in 0..c.series.len() {
+        data.push(c.data_xml(i))
+        series.push(c.series_xml(i))
+    }
+    if c.kind == "pareto" { series.push("<cx:series layoutId=\"paretoLine\" ownerIdx=\"0\" uniqueId=\"${series_id(c.series.len())}\"><cx:axisId val=\"2\"/></cx:series>") }
+    let title = if c.title is .Some(text) { if text == "" { "" } else { newer_title_xml(text, 16) } } else { "" }
+    "<cx:chartSpace xmlns:a=\"$DRAWING_NAMES\" xmlns:r=\"$LINK_NAMES\" xmlns:cx=\"$NEWER_NAMES\"><cx:chartData>$data</cx:chartData><cx:chart>$title<cx:plotArea><cx:plotAreaRegion>$series</cx:plotAreaRegion>${c.axes_xml()}</cx:plotArea>${newer_legend_xml(c.legend)}</cx:chart><cx:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr><a:defRPr sz=\"1200\"/></a:pPr><a:endParaRPr lang=\"en-US\"/></a:p></cx:txPr></cx:chartSpace>"
+}
+
+/// Which names of the format a program has to know for a kind.
+fn needed_by(kind: str) -> (str, str) {
+    match kind {
+        "funnel" => ("cx2", "http://schemas.microsoft.com/office/drawing/2015/10/21/chartex")
+        "map" => ("cx4", "http://schemas.microsoft.com/office/drawing/2016/5/10/chartex")
+        _ => ("cx1", "http://schemas.microsoft.com/office/drawing/2015/9/8/chartex")
+    }
+}
+
+/// Reads what `add_chart` says about a chart of these kinds.
+fn read_newer(kind: str, map: std.json.Value, mut a: Args) -> NewerChart fails { office_files.Error } {
+    let c = NewerChart { kind: kind.clone() }
+    if list_in(map, a.see("categories"))? is .Some(list) { c.levels = read_levels(list)? }
+    c.series = read_series(list_in(map, a.see("series"))? ?? fail error("'series' is required."))?
+    c.check()?
+    if kind == "waterfall" { if list_in(map, a.see("totals"))? is .Some(list) { c.totals = c.points_in(list)? } }
+    if kind == "histogram" { c.read_bins(mut a)? }
+    c.title = a.text("title")?
+    c.legend = a.choice("legend", LEGENDS)? ?? if kind == "waterfall" || c.series.len() > 1 { "bottom" } else { "none" }
+    // Office shows the numbers in these two from the start.
+    c.has_labels = a.flag("data_labels")? ?? (kind == "waterfall" || kind == "funnel")
+    c.format = a.text("number_format")? ?? "General"
+    if !c.is_tree() {
+        c.x_title = a.text("x_title")?
+        if kind != "funnel" { c.y_title = a.text("y_title")? }
+    }
+    c
+}
+
+fn NewerChart.read_bins(mut c: NewerChart, mut a: Args) fails { office_files.Error } {
+    c.bins = a.count("bins")?
+    c.bin_width = a.number("bin_width")?
+    if c.bins is .Some(count) { if count == 0 || count > 1000 { fail error("'bins' is a number from 1 to 1000.") } }
+    if c.bin_width is .Some(width) { if width <= 0.0 { fail error("'bin_width' must be above zero.") } }
+    if c.bins.is_some() && c.bin_width.is_some() { fail error("Give 'bins' or 'bin_width', not both.") }
+}
+
+/// Adds the part of a chart with its workbook, and gives its name.
+fn Editor.new_newer_chart(mut ed: Editor, c: NewerChart) -> str fails { office_files.Error } {
+    let chart = ed.deck.package.free_name("ppt/charts/chartEx", "xml")
+    slide_files.part_with(mut ed.deck.package, chart, NEWER_TYPE, c.xml())?
+    ed.put_newer_workbook(chart, c)?
+    chart
+}
+
+fn Editor.put_newer_workbook(mut ed: Editor, chart: str, c: NewerChart) fails { office_files.Error } {
+    let bytes = sheet_workbook(c.sheet_rows(), false, .None)?
+    let tree = ed.tree_at(chart)?
+    let data = ed.deck.package.trees[tree].child(ed.deck.package.trees[tree].root(), "chartData") ?? fail error("The chart is empty.")
+    let old: Option<office_files.Relation> = .None
+    if ed.deck.package.trees[tree].child(data, "externalData") is .Some(e) { if ed.deck.package.trees[tree].rel_id(e, "id") is .Some(id) { old = found_link(slide_files.Links.of(ed.deck.package, chart), id) } }
+    if old is .Some(own) { if !own.is_external && own.path.ends_with(".xlsx") {
+        ed.deck.package.set(own.path, bytes)
+        return
+    } }
+    let target = ed.deck.package.free_name("ppt/embeddings/Microsoft_Excel_Worksheet", "xlsx")
+    ed.deck.package.set(target, bytes)
+    ed.deck.package.set_default_type("xlsx", WORKBOOK_TYPE)?
+    let id = ed.deck.package.relate(chart, "package", .Part(target))?
+    ed.deck.package.trees[tree].remove_all(data, ["externalData"])
+    let link = ed.deck.package.trees[tree].fragment("<cx:externalData xmlns:r=\"$LINK_NAMES\" r:id=\"${quoted(id)}\" cx:autoUpdate=\"0\"/>")?
+    ed.deck.package.trees[tree].insert_after_tags(data, link, [])
+    if old is .Some(own) {
+        ed.deck.package.remove_relation(chart, own.id)?
+        if !own.is_external && own.path != "" { ed.drop_unused([(own.path.clone(), own.word().to_owned())])? }
+    }
+}
+
+/// Draws a chart, and stores that for programs that don't know it. Gives the id of the picture.
+fn Editor.picture_of_chart(mut ed: Editor, part: str, chart: str, rect: drawing.Rect) -> str needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let bytes = ed.drawer.picture_of_chart(mut ed.deck, part, chart, std.f64.max(rect.w, 1.0), std.f64.max(rect.h, 1.0))?
+    let stored = ed.store_picture_bytes(bytes)?
+    ed.deck.package.relate(part, "image", .Part(stored.part))?
+}
+
+/// What a shape is called, and the placeholder that it fills, as XML.
+struct FrameName { about: str, role: str }
+
+/// The picture that stands in for a chart, with the mark that says that this package drew it.
+fn stand_in_xml(who: FrameName, image: str, frame: str) -> str {
+    let mark = "<a:extLst><a:ext uri=\"${slide_files.OWN_PICTURE}\"><cw:chart xmlns:cw=\"urn:cowork:chart\"/></a:ext></a:extLst>"
+    "<p:pic><p:nvPicPr><p:cNvPr ${who.about}>$mark</p:cNvPr><p:cNvPicPr><a:picLocks noGrp=\"1\" noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr>${who.role}</p:nvPr></p:nvPicPr><p:blipFill><a:blip r:embed=\"${quoted(image)}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>$frame<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+}
+
+/// The block for a slide: the chart, and the picture of it.
+fn Editor.newer_frame(mut ed: Editor, part: str, chart: str, kind: str, who: FrameName, rect: drawing.Rect) -> str needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let link = ed.deck.package.relate(part, NEWER_LINK, .Part(chart.clone()))?
+    let image = ed.picture_of_chart(part, chart, rect)?
+    let (prefix, names) = needed_by(kind)
+    let frame = frame_xml(rect)
+    let own = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr ${who.about}/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr>${who.role}</p:nvPr></p:nvGraphicFramePr>${frame.replace("a:xfrm>", "p:xfrm>")}<a:graphic><a:graphicData uri=\"$NEWER_NAMES\"><cx:chart xmlns:cx=\"$NEWER_NAMES\" r:id=\"${quoted(link)}\"/></a:graphicData></a:graphic></p:graphicFrame>"
+    "<mc:AlternateContent xmlns:mc=\"$VERSIONS\"><mc:Choice xmlns:$prefix=\"$names\" Requires=\"$prefix\">$own</mc:Choice><mc:Fallback>${stand_in_xml(who, image, frame)}</mc:Fallback></mc:AlternateContent>"
+}
+
+/// The kind of a chart part of the newer format, in the words of `add_chart`. Empty for none that is known.
+fn newer_kind_of(x: office_files.Xml) -> str {
+    let kinds: Vec<str> = [x.attr(s, "layoutId") ?? "" for s in newer_series_in(x)]
+    if kinds.contains("paretoLine") { return "pareto" }
+    if kinds.is_empty() { return "" }
+    match kinds[0] { "clusteredColumn" => "histogram", "boxWhisker" => "box_whisker", "regionMap" => "map", "waterfall" | "treemap" | "sunburst" | "funnel" => kinds[0].clone(), _ => "" }
+}
+
+fn newer_series_in(x: office_files.Xml) -> Vec<office_files.NodeId> {
+    let .Some(plot) = x.path(x.root(), ["chart", "plotArea", "plotAreaRegion"]) else { return [] }
+    x.all(plot, "series")
+}
+
+/// The names that a chart has now, from the outermost level.
+fn newer_levels_in(x: office_files.Xml) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let .Some(data) = x.path(x.root(), ["chartData", "data"]) else { return out }
+    for dim in x.all(data, "strDim") {
+        if x.attr(dim, "type") != .Some("cat") { continue }
+        for level in x.all(dim, "lvl") {
+            let texts: Vec<str> = Vec.filled(std.num.min(slide_files_whole(x.attr(level, "ptCount") ?? "") ?? 0, MAX_NEW_POINTS), "")
+            for pt in x.all(level, "pt") { if slide_files_whole(x.attr(pt, "idx") ?? "") is .Some(i) { if i < texts.len() { texts[i] = x.all_text(pt) } } }
+            if out.len() < MAX_NAME_LEVELS { out.push(texts) }
+        }
+    }
+    [out[out.len() - 1 - i].clone() for i in 0..out.len()]
+}
+
+/// What comes before the parts of a series.
+priv const NEWER_SERIES_ORDER: [str; 7] = ["tx", "spPr", "valueColors", "valueColorPositions", "dataPt", "dataLabels", "dataId"]
+
+/// Changes the data and the look of a chart of the newer kinds, as `set_chart_data` does.
+fn Editor.set_newer_data(mut ed: Editor, spot: Spot, chart: str, map: std.json.Value, mut a: Args) -> Answer needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let tree = ed.tree_at(chart)?
+    let kind = newer_kind_of(ed.deck.package.trees[tree])
+    let categories = list_in(map, a.see("categories"))?
+    let series = list_in(map, a.see("series"))?
+    let format = a.text("number_format")?
+    let title = a.text("title")?
+    let legend = a.choice("legend", LEGENDS)?
+    let labels = a.flag("data_labels")?
+    let out = ed.about(spot)
+    if !ed.deck.package.trees[tree].full_name(ed.deck.package.trees[tree].root()).starts_with("cx:") { fail error("This chart uses unusual XML names and cannot be edited.") }
+    if series.is_none() && categories.is_some() { fail error("Give 'series' too when you change 'categories'.") }
+    if series.is_none() && title.is_none() && legend.is_none() && labels.is_none() { fail error("Give 'series', 'title', 'legend', or 'data_labels'.") }
+    if series is .Some(list) {
+        if kind == "" { fail error("This chart type cannot be edited.") }
+        if kind == "map" { fail error("The data of map charts cannot be edited, as PowerPoint asks a service on the internet where the regions are.") }
+        let c = NewerChart { kind: kind.clone(), series: read_series(list)? }
+        c.levels = if categories is .Some(names) { read_levels(names)? } else { newer_levels_in(ed.deck.package.trees[tree]) }
+        c.check()?
+        c.format = format ?? newer_format_in(ed.deck.package.trees[tree])
+        if kind == "waterfall" { if list_in(map, a.see("totals"))? is .Some(points) { c.totals = c.points_in(points)? } else { c.totals = totals_in(ed.deck.package.trees[tree], c.count()) } }
+        let before = c.write_all(mut ed.deck.package.trees[tree])?
+        ed.put_newer_workbook(chart, c)?
+        out = out.count("series", c.series.len()).count("series_before", before).count("points", c.count())
+        out.put("note", text_value("The chart's embedded workbook now holds only this data. Formulas or other sheets it had are gone."))
+    } else if format is .Some(code) { for own in tagged(ed.deck.package.trees[tree], ed.deck.package.trees[tree].root(), "numDim") { for level in ed.deck.package.trees[tree].all(own, "lvl") { ed.deck.package.trees[tree].set_attr(level, "formatCode", code) } } }
+    look_newer(mut ed.deck.package.trees[tree], kind, title, legend, labels)?
+    ed.renew_picture(spot, chart)?
+    out
+}
+
+fn newer_format_in(x: office_files.Xml) -> str {
+    for own in tagged(x, x.root(), "numDim") { for level in x.all(own, "lvl") { if x.attr(level, "formatCode") is .Some(code) { return code } } }
+    "General"
+}
+
+fn totals_in(x: office_files.Xml, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for all in tagged(x, x.root(), "subtotals") { for own in x.all(all, "idx") { if slide_files_whole(x.attr(own, "val") ?? "") is .Some(i) { if i < count && !out.contains(i) { out.push(i) } } } }
+    out
+}
+
+/// Writes the data into a chart and keeps its look. Gives how many series it had.
+fn NewerChart.write_all(c: NewerChart, mut x: office_files.Xml) -> u64 fails { office_files.Error } {
+    let data = x.ensure_first(x.root(), "cx:chartData")
+    x.remove_all(data, ["data"])
+    for i in 0..c.series.len() {
+        let e = x.fragment(c.data_xml(i))?
+        x.append(data, e)
+    }
+    let old: Vec<office_files.NodeId> = []
+    for s in newer_series_in(x) { if x.attr(s, "layoutId") != .Some("paretoLine") { old.push(s) } }
+    if old.is_empty() { fail error("The chart has no series to copy the look of.") }
+    let plot = x.path(x.root(), ["chart", "plotArea", "plotAreaRegion"]) ?? fail error("The chart is empty.")
+    for i in c.series.len()..old.len() { x.detach(old[i]) }
+    for i in old.len()..c.series.len() {
+        let e = x.fragment(c.series_xml(i))?
+        x.append(plot, e)
+    }
+    for i in 0..std.num.min(old.len(), c.series.len()) {
+        let s = old[i]
+        x.remove_all(s, ["tx", "dataId"])
+        let name = x.fragment(c.name_xml(i))?
+        x.insert_after_tags(s, name, [])
+        let link = x.fragment("<cx:dataId val=\"$i\"/>")?
+        x.insert_after_tags(s, link, NEWER_SERIES_ORDER[..6])
+        for p in x.all(s, "dataPt") { if (slide_files_whole(x.attr(p, "idx") ?? "") ?? 0) >= c.count() { x.detach(p) } }
+        if c.series[i].color != "" {
+            let own = x.ensure_after(s, "cx:spPr", ["tx"])
+            x.remove_all(own, FILLS)
+            let fill = x.fragment(solid_xml(c.series[i].color))?
+            x.insert_after_tags(own, fill, BEFORE_FILL)
+        }
+        if c.kind == "waterfall" {
+            let own = x.ensure_after(s, "cx:layoutPr", NEWER_SERIES_ORDER)
+            x.remove_all(own, ["subtotals"])
+            if !c.totals.is_empty() {
+                let e = x.fragment(subtotals_xml(c.totals))?
+                x.insert_after_tags(own, e, ["parentLabelLayout", "regionLabelLayout", "visibility", "aggregation", "binning", "geography", "statistics"])
+            }
+        }
+    }
+    old.len()
+}
+
+fn look_newer(mut x: office_files.Xml, kind: str, title: Option<str>, legend: Option<str>, labels: Option<bool>) fails { office_files.Error } {
+    let space = x.child(x.root(), "chart") ?? fail error("The chart is empty.")
+    if !x.has_attr(x.root(), "xmlns:a") { x.set_attr(x.root(), "xmlns:a", DRAWING_NAMES) }
+    if title is .Some(text) {
+        x.remove_all(space, ["title"])
+        if text != "" {
+            let e = x.fragment(newer_title_xml(text, 16))?
+            x.insert_after_tags(space, e, [])
+        }
+    }
+    if legend is .Some(place) {
+        x.remove_all(space, ["legend"])
+        if place != "none" {
+            let e = x.fragment(newer_legend_xml(place))?
+            x.insert_after_tags(space, e, ["title", "plotArea"])
+        }
+    }
+    let .Some(is_on) = labels else { return }
+    for s in newer_series_in(x) {
+        if x.attr(s, "layoutId") == .Some("paretoLine") { continue }
+        x.remove_all(s, ["dataLabels"])
+        let xml = newer_labels_xml(kind, is_on)
+        if xml == "" { continue }
+        let e = x.fragment(xml)?
+        x.insert_after_tags(s, e, NEWER_SERIES_ORDER[..5])
+    }
+}
+
+/// Draws the picture that stands in for a chart again after the chart changed.
+fn Editor.renew_picture(mut ed: Editor, spot: Spot, chart: str) needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let tree = ed.edited(spot.part)?
+    let picture: Option<office_files.NodeId> = .None
+    for e in twins(ed.deck.package.trees[tree], spot.node) { if ed.deck.package.trees[tree].is(e, "pic") { picture = .Some(e) } }
+    let .Some(old) = picture else { return }
+    let .Some(placed) = ed.placed_of(spot)? else { return }
+    let links = links_in(ed.deck.package.trees[tree], old)
+    let image = ed.picture_of_chart(spot.part, chart, placed.rect)?
+    let x: view office_files.Xml = ed.deck.package.trees[tree]
+    let about = properties_of(x, old) ?? fail error("The shape has no name.")
+    let texts = ""
+    for a in x.attrs(about) { if !a.name.contains(":") { texts.push(" ${a.name}=\"${quoted(a.value)}\"") } }
+    let role = ""
+    if x.path(old, ["nvPicPr", "nvPr", "ph"]) is .Some(ph) { role = x.outer(ph) }
+    let xml = stand_in_xml(FrameName { about: texts.trim(), role }, image, frame_xml(placed.rect))
+    let new = ed.deck.package.trees[tree].fragment(xml)?
+    ed.deck.package.trees[tree].insert_before(old, new)
+    ed.deck.package.trees[tree].detach(old)
+    ed.drop_links(spot.part, links)?
+}

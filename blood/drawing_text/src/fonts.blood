@@ -17,6 +17,12 @@ pub struct TextFonts {
     pub book: drawing_fonts.FontBook
     /// The place in `shapers` and `maps` for each face of the book.
     priv places: Vec<u64>
+    /// The same for those of the document, by their place among them.
+    priv own_places: Vec<u64>
+    /// The document that they are of, see [[drawing_fonts.FontBook.round]].
+    priv own_round: u64
+    /// Places in `shapers` and `maps` that a document left.
+    priv free: Vec<u64>
     priv shapers: Vec<drawing_shaping.Face>
     priv maps: Vec<FaceMap>
     priv recent: Vec<KnownFace>
@@ -37,7 +43,12 @@ struct FaceMap {
     has_pictures: bool
     /// The place in the maps of the first face with the same file, which can be this one.
     file: u64
+    use: MapUse
 }
+
+/// Whether a map stays, goes with its document, or belongs to none any more.
+@derive(Copy, Eq)
+enum MapUse { Stays, IsOwn, IsFree }
 
 struct KnownFace { family: str, emphasis: drawing_fonts.Emphasis, face: drawing.FaceId }
 
@@ -50,7 +61,7 @@ pub fn TextFonts.new(move book: drawing_fonts.FontBook) -> TextFonts {
         if !has_kerning { options.features.push(drawing_shaping.feature("kern", 0)) }
         features.push(options)
     }
-    TextFonts { book, places: [], shapers: [], maps: [], recent: [], features, work: Work {}, pictures: std.BTreeMap.new<u64, Option<drawing_fonts.GlyphPicture>>(), picture_bytes: 0 }
+    TextFonts { own_round: book.round(), book, places: [], own_places: [], free: [], shapers: [], maps: [], recent: [], features, work: Work {}, pictures: std.BTreeMap.new<u64, Option<drawing_fonts.GlyphPicture>>(), picture_bytes: 0 }
 }
 
 fn remember(mut recent: Vec<KnownFace>, move known: KnownFace) {
@@ -68,16 +79,41 @@ pub fn TextFonts.embed(mut f: TextFonts, family: str, emphasis: drawing_fonts.Em
 /// Forgets the fonts of the last document, whose pages can't be drawn after that.
 pub fn TextFonts.drop_embedded(mut f: TextFonts) {
     f.book.drop_embedded()
+    f.forget_own()
     f.recent.clear()
 }
 
-/// The place of a face in `shapers` and `maps`. Its tables are read the first time.
-fn TextFonts.place(mut f: TextFonts, id: drawing.FaceId) -> u64 {
-    if id.at < f.places.len() && f.places[id.at] != NOT_READ { return f.places[id.at] }
-    if id.at >= f.places.len() {
-        f.places.reserve(id.at + 1 - f.places.len())
-        while f.places.len() <= id.at { f.places.push(NOT_READ) }
+/// Forgets what was read of the fonts of a document. The places are used again.
+fn TextFonts.forget_own(mut f: TextFonts) {
+    f.own_round = f.book.round()
+    for at in f.own_places {
+        if at == NOT_READ { continue }
+        f.shapers[at] = drawing_shaping.read_face(drawing_shaping.Tables { units_per_em: 1000 })
+        f.maps[at] = FaceMap { id: drawing.FaceId { at: 0 }, common: [], old_arabic: .No, has_pictures: false, file: at, use: .IsFree }
+        f.free.push(at)
     }
+    f.own_places.clear()
+    // Only the faces of a document have such high numbers.
+    let own: Vec<u64> = []
+    f.pictures.for_each() { key, _ => if key >= FIRST_OWN_KEY { own.push(key) } }
+    for key in own { if f.pictures.remove(key) is .Some(.Some(p)) { f.picture_bytes -= std.num.min(size_of(p), f.picture_bytes) } }
+}
+
+/// The place of a face in `shapers` and `maps`, or [[NOT_READ]].
+fn TextFonts.place_of(f: TextFonts, face: drawing.FaceId) -> u64 {
+    let id = f.book.current(face)
+    if f.book.own_place(id) is .Some(own) { return if f.own_round == f.book.round() && own < f.own_places.len() { f.own_places[own] } else { NOT_READ } }
+    if id.at < f.places.len() { f.places[id.at] } else { NOT_READ }
+}
+
+/// The place of a face in `shapers` and `maps`. Its tables are read the first time.
+fn TextFonts.place(mut f: TextFonts, asked: drawing.FaceId) -> u64 {
+    if f.own_round != f.book.round() { f.forget_own() }
+    let id = f.book.current(asked)
+    let known = f.place_of(id)
+    if known != NOT_READ { return known }
+    let own = f.book.own_place(id)
+    let use: MapUse = if own.is_some() { .IsOwn } else { .Stays }
     let font = f.book.font(id)
     let face = f.book.get(id)
     let tables = drawing_shaping.Tables {
@@ -88,23 +124,38 @@ fn TextFonts.place(mut f: TextFonts, id: drawing.FaceId) -> u64 {
     }
     let old = OldArabic.No
     if font.table("OS/2") is .Some(os2) && font.table("cmap") is .Some(cmap) && has_symbol_map(cmap) { old = old_arabic(os2) }
-    let map = FaceMap { id, common: Vec.with_capacity(COMMON_CHARS), old_arabic: old, has_pictures: font.has_pictures(), file: f.first_with(font) }
+    let at = if own.is_some() { f.free.try_pop() ?? f.maps.len() } else { f.maps.len() }
+    let map = FaceMap { id, common: Vec.with_capacity(COMMON_CHARS), old_arabic: old, has_pictures: font.has_pictures(), file: f.first_with(font, use) ?? at, use }
     for c in 0..COMMON_CHARS { map.common.push(find_glyph(font, old, c.to_u32())) }
-    let at = f.maps.len()
-    f.shapers.push(drawing_shaping.read_face(move tables))
-    f.maps.push(map)
-    f.places[id.at] = at
+    if at == f.maps.len() {
+        f.shapers.push(drawing_shaping.read_face(move tables))
+        f.maps.push(map)
+    } else {
+        f.shapers[at] = drawing_shaping.read_face(move tables)
+        f.maps[at] = map
+    }
+    if own is .Some(place) { note_place(mut f.own_places, place, at) } else { note_place(mut f.places, id.at, at) }
     at
 }
 
-/// The place that a face will have, or that of an earlier one with the same file. Faces of a font differ in how they're drawn.
-fn TextFonts.first_with(f: TextFonts, font: drawing_fonts.Font) -> u64 {
+fn note_place(mut places: Vec<u64>, nth: u64, at: u64) {
+    if nth >= places.len() {
+        places.reserve(nth + 1 - places.len())
+        while places.len() <= nth { places.push(NOT_READ) }
+    }
+    places[nth] = at
+}
+
+/// The place of an earlier face with the same file. Faces of a font differ in how they're drawn.
+fn TextFonts.first_with(f: TextFonts, font: drawing_fonts.Font, use: MapUse) -> Option<u64> {
     let bytes = font.bytes()
     for i in 0..f.maps.len() {
+        // A face that stays doesn't count on one that goes.
+        if f.maps[i].use == .IsFree || f.maps[i].use == .IsOwn && use == .Stays { continue }
         let other = f.book.font(f.maps[i].id)
-        if other.bytes().len == bytes.len && other.index() == font.index() && other.bytes() == bytes { return i }
+        if other.bytes().len == bytes.len && other.index() == font.index() && other.bytes() == bytes { return .Some(i) }
     }
-    f.maps.len()
+    .None
 }
 
 fn table_bytes(font: drawing_fonts.Font, tag: str) -> Vec<u8> { if font.table(tag) is .Some(t) { t.to_vec() } else { [] } }

@@ -1,0 +1,89 @@
+/// JPEG files that the package `image` doesn't read. All three show red and blue next to each other, with more and more green
+/// from the top to the bottom, on 20 by 12 pixels.
+namespace drawing_raster
+
+/// 12 bits.
+const TWELVE: str = "/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wQARDAAMABQDAREAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAABggJC//EACgQAAACBwcFAAAAAAAAAAAAAABVAgQGBwgYGQklJmaho9EoQUNhZf/EABYBAQEBAAAAAAAAAAAAAAAAAAkKC//EACwRAAACBggGAwAAAAAAAAAAAAAGBQkYI1NVBAgWFyhBY6FhZZGx0fAHUbX/2gAMAwEAAhEDEQA/AAelPl7ZArtF6u4tnav19xICO2yn6wG6w8X+H56sNAxSJWKwKEZ7Ms+bpAQMrqq1+OI7v5bnyigBf6U+XtkKy0Vq7gs2r9fcah0uzsyTVHgYf9t0zE96iyy8YwRu/kSAjth1dnOA3NyF/dEvVvQ0DVIh4TLChGeTL9dIcRAyuq+RjA3Ed30t+5RQOIX+XV2ZJqjwFZtwmYnvUFleMYI3fyP/2Q=="
+
+/// 12 bits in several scans, with one color for four pixels, and a marker after each row.
+const TWELVE_IN_PARTS: str = "/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wgARDAAMABQDASIAAhEBAxEB/8QAGAAAAwEBAAAAAAAAAAAAAAAAAAgJBQr/xAAVAQEBAAAAAAAAAAAAAAAAAAAGCf/dAAQAAv/aAAwDAQACEAMQAAABw0/6R1AFvYbliC2EX//EABoQAAIDAQEAAAAAAAAAAAAAAAAFBhYXByb/3QAEAAP/2gAIAQEAAQUCyknfKfYZSf/QrqwncdWXCurD/8QAHxEAAAMJAAAAAAAAAAAAAAAAAAQFAwgJFxgxNGG0/90ABAAC/9oACAEDAQE/AYizxKtK8hfOZc5oVEq2x//EAB4RAAAEBwAAAAAAAAAAAAAAAAAEBRcDBwkxNGG0/9oACAECAQE/Aab07FF0z98CL0FQ9ijsf//EAB8QAAECBgMAAAAAAAAAAAAAAAACBCMkMzRToUFjs//dAAQAA//aAAgBAQAGPwK30PpfHx1pLfR//9CiPoOPzSUT/8QAGBAAAwEBAAAAAAAAAAAAAAAAABHwENH/2gAIAQEAAT8h0iQ//9CKOIgqj//dAAQAAv/aAAwDAQACAAMAAAAQZx//xAAbEQACAQUAAAAAAAAAAAAAAAAAATFhcZGx0f/aAAgBAwEBPxCKXy2FHNdP/8QAGxEAAgEFAAAAAAAAAAAAAAAAAAExYXGRsdH/2gAIAQIBAT8Qht8txTzXT//EABoQAAICAwAAAAAAAAAAAAAAAAAB0fAQscH/3QAEAAP/2gAIAQEAAT8Qyoiv/9C1wOxtEpcD/9k="
+
+/// 8 bits, with one color for three pixels.
+const ODD: str = "/9j/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxOUlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT0//wAARCAAMABQDATEAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAwQFB//EACAQAAEBCQEBAAAAAAAAAAAAAAADAQQUFSJRUmKxBST/xAAWAQEBAQAAAAAAAAAAAAAAAAAFAwb/xAAcEQABBAMBAAAAAAAAAAAAAAACAAZxwQQTIwP/2gAMAwEAAhEDEQA/AByrUjv/AJX2KU24wXlWow2sngc0rOTL7hFrUYZLEjv7slGKU24wXhksQVtGWg5pZ9yehbwi1//Z"
+
+fn sample_file(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)? }
+
+fn is_about(p: drawing.Picture, x: u64, y: u64, wanted: [i64; 3], slack: i64) -> bool {
+    for k in 0..3 {
+        let step = p.rgba[(y * p.width + x) * 4 + k].to_i64() - wanted[k]
+        if step > slack || -step > slack { return false }
+    }
+    p.rgba[(y * p.width + x) * 4 + 3] == 255
+}
+
+test "JPEG with 12 bits, in several scans, and with odd shares of colors" {
+    for text in [TWELVE, TWELVE_IN_PARTS, ODD] {
+        let made = read_jpeg(sample_file(text)?)?.picture(.None)
+        assert made.width == 20 && made.height == 12
+        assert decode(sample_file(text)?)?.height == 12
+        for y in [1u64, 5, 9] {
+            let green = y.to_i64() * 20
+            assert is_about(made, 3, y, [255, green, 40], 12)
+            assert is_about(made, 17, y, [0, green, 255], 18)
+        }
+        // A PDF can't hold such a file, or only in a way that few programs know.
+        assert picture_type(sample_file(text)?).is_some() == (text == ODD)
+        if text != ODD { assert stored(sample_file(text)?)?.source == .Pixels }
+    }
+}
+
+test "a cut or damaged JPEG with 12 bits shows what is left, or says so" {
+    let d = Dice { state: 5 }
+    for text in [TWELVE, TWELVE_IN_PARTS, ODD] {
+        let whole = sample_file(text)?
+        let cut = decode(whole[0..whole.len() - 12])?
+        assert is_about(cut, 3, 1, [255, 20, 40], 40)
+        for end in 0..whole.len() { try_picture(whole[0..end]) }
+        for _ in 0..300 {
+            let bad = whole.clone()
+            for _ in 0..1 + d.next(3) { bad[d.next(bad.len())] = d.next(256).to_u8() }
+            try_picture(bad)
+        }
+    }
+}
+
+test "a JPEG with arithmetic coding or without a loss says what it is" {
+    for (marker, wanted) in [(0xc9u8, "JPEG pictures with arithmetic coding are not supported."), (0xc3, "JPEG pictures that are stored without a loss or in layers are not supported.")] {
+        let file = sample_file(TWELVE)?
+        let at = std.bytes.find(file, 0, file.len(), b"\xff\xc1")
+        file[at + 1] = marker
+        let said = try { decode(file)?; "" } catch { Error { message } => message.clone() }
+        assert said == wanted
+    }
+}
+
+test "a small JPEG that says it's huge and has many scans doesn't take long" {
+    let file = sample_file(TWELVE_IN_PARTS)?
+    let frame = std.bytes.find(file, 0, file.len(), b"\xff\xc2")
+    file[frame + 5] = 0x1f
+    file[frame + 7] = 0x1f
+    let scan = std.bytes.find(file, 0, file.len(), b"\xff\xda")
+    let again = file[scan..file.len() - 2].to_vec()
+    for _ in 0..150 { file.push_bytes(again) }
+    try_picture(file)
+}
+
+test "a format that isn't read is named" {
+    let cases: [([u8], str)] = [
+        (b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic", "HEIC"), (b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1avif", "AVIF")
+        (b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00miafheix", "HEIC"), (b"II\xbc\x01\x08\x00\x00\x00", "JPEG XR"), (b"8BPS\x00\x01", "Photoshop")
+        (b"\x00\x00\x00\x0cjP  \x0d\x0a\x87\x0a", "JPEG 2000"), (b"\xff\x0a\x00", "JPEG XL")
+    ]
+    for (start, name) in cases {
+        let said = try { decode(start)?; "" } catch { Error { message } => message.clone() }
+        assert said == "$name pictures are not supported. Save it as JPEG or PNG first."
+    }
+    // A film isn't a picture.
+    let said = try { decode(b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42")?; "" } catch { Error { message } => message.clone() }
+    assert said == "The picture format is not supported."
+}

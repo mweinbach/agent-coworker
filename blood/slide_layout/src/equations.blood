@@ -13,12 +13,22 @@ struct SlideEquation {
     is_alone: bool = false
 }
 
-/// The runs of a paragraph, and the equations that stand for some of them.
-fn Drawer.runs_of(mut d: Drawer, r: slide_files.Reading, p: slide_files.Element, base: slide_files.RunProps, scale: f64, fields: slide_files.Fields) -> (Vec<drawing_text.TextRun>, Vec<SlideEquation>) needs { drawing_fonts.FontFiles } {
+/// A line of an equation, or a part of one that may be broken.
+struct EquationBox {
+    look: drawing_math.MathBox
+    /// Which equation of the paragraph it belongs to, from 0, and how that one reads.
+    equation: u64
+    words: str
+}
+
+/// The runs of a paragraph, the equations that stand for some of them, and the language of most of it.
+fn Drawer.runs_of(mut d: Drawer, r: slide_files.Reading, p: slide_files.Element, base: slide_files.RunProps, scale: f64, fields: slide_files.Fields) -> (Vec<drawing_text.TextRun>, Vec<SlideEquation>, str) needs { drawing_fonts.FontFiles } {
     let runs: Vec<drawing_text.TextRun> = []
     let equations: Vec<SlideEquation> = []
+    let languages = drawing.Languages.new()
     for run in move slide_files.read_runs(r, mut d.notes, p, base, scale, fields) {
         let slide_files.Run { text, style, equation } = move run
+        if d.tags.is_on && !text.trim_view().is_empty() { let _ = languages.note(style.language, text.len()) }
         let own = d.text_style(r, style)
         if move equation is .Some(found) {
             let slide_files.Equation { math, styles, source } = move found
@@ -33,13 +43,13 @@ fn Drawer.runs_of(mut d: Drawer, r: slide_files.Reading, p: slide_files.Element,
         let ends = e.run + 1 == runs.len() || runs[e.run + 1].text.starts_with("\n")
         e.is_alone = e.math.is_display && starts && ends
     }
-    (runs, equations)
+    (runs, equations, languages.most_used())
 }
 
 /// Lays out equations and puts them into the runs: a place for each box, by its number.
-fn put_equations(mut fonts: drawing_text.TextFonts, runs: [drawing_text.TextRun], equations: [SlideEquation], o: drawing_text.ParagraphOptions) -> (Vec<drawing_text.TextRun>, Vec<drawing_math.MathBox>) needs { drawing_fonts.FontFiles } {
+fn put_equations(mut fonts: drawing_text.TextFonts, runs: [drawing_text.TextRun], equations: [SlideEquation], o: drawing_text.ParagraphOptions) -> (Vec<drawing_text.TextRun>, Vec<EquationBox>) needs { drawing_fonts.FontFiles } {
     let out: Vec<drawing_text.TextRun> = []
-    let boxes: Vec<drawing_math.MathBox> = []
+    let boxes: Vec<EquationBox> = []
     let next: u64 = 0
     for i in 0..runs.len {
         if next >= equations.len || equations[next].run != i {
@@ -61,7 +71,8 @@ fn put_equations(mut fonts: drawing_text.TextFonts, runs: [drawing_text.TextRun]
             for run in move parts[k].text_runs(boxes.len() + k, runs[i].style, after) { out.push(run) }
             if e.is_alone && k + 1 < count { out.push(drawing_text.TextRun { text: "\n", style: runs[i].style.clone() }) }
         }
-        boxes.append_move(parts)
+        let words = e.math.to_text()
+        for look in move parts { boxes.push(EquationBox { look, equation: next - 1, words: words.clone() }) }
         if runs[i].text.ends_with("\n") { out.push(drawing_text.TextRun { text: "\n", style: runs[i].style.clone() }) }
     }
     (out, boxes)
@@ -99,7 +110,19 @@ fn Drawer.draw_equations(d: Drawer, paragraph: u64, from: u64, to: u64, at: draw
     let y = at.y - t.layout.lines[from].top
     for i in from..last {
         for o in t.layout.lines[i].objects {
-            if o.object.id < boxes.len() { boxes[o.object.id].draw(drawing.Point.at(at.x + o.rect.x, y + o.rect.y), mut out) }
+            if o.object.id < boxes.len() { boxes[o.object.id].look.draw(drawing.Point.at(at.x + o.rect.x, y + o.rect.y), mut out) }
         }
     }
+}
+
+/// How many equations a paragraph has.
+fn Drawer.equation_count(d: Drawer, paragraph: u64) -> u64 {
+    let .Some(boxes) = d.boxes.get_view(d.texts.all[paragraph].key) else { return 0 }
+    if boxes.is_empty() { 0 } else { boxes[boxes.len() - 1].equation + 1 }
+}
+
+/// The box of an equation that stands for an object in a line.
+fn Drawer.equation_at(d: Drawer, paragraph: u64, object: u64) -> Option<view EquationBox> {
+    let .Some(boxes) = d.boxes.get_view(d.texts.all[paragraph].key) else { return .None }
+    boxes.get_view(object)
 }

@@ -239,6 +239,7 @@ fn write_picture(mut out: std.bytes.Bytes, picture: Picture) {
     out.push_byte('"')
     push_pixels(mut out, "width", picture.width)
     push_pixels(mut out, "height", picture.height)
+    if !picture.is_upright { out.push_str(" style=\"image-orientation:none\"") }
     if picture.alt.len() > 0 {
         out.push_str(" alt=\"")
         push_escaped(mut out, picture.alt)

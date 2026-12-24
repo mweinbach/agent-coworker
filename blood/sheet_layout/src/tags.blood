@@ -1,0 +1,436 @@
+/// What the parts of sheets are, for those who hear a file made of them, and the places that its links and its outline go to.
+/// See [[drawing.Tag]].
+///
+/// Only files have these, see [[Printing.announce]]. A sheet is a table that goes on over its pages. Every cell is in it, also the
+/// empty ones, as the others would be in the wrong columns without them. Cells that a page shows again are decoration there: titles
+/// that repeat, and joined cells that go on.
+namespace sheet_layout
+
+/// More cells get no tags, as the file would be many times as large, and nobody listens to so many.
+const MOST_TAGGED_CELLS: u64 = 300_000
+/// Names in the outline, and places that links go to.
+const MOST_NAMES: u64 = 1_000
+const MOST_PLACES: u64 = 50_000
+
+/// Names that Excel makes for itself, such as the print area.
+const OWN_NAMES: str = "_xl"
+
+/// A cell that links go to.
+@derive(Copy, Eq, Ord)
+struct Target { sheet: u32, row: u32, col: u32 }
+
+/// Its name in the file.
+fn Target.name(t: Target) -> str { "cell ${t.sheet} ${t.row} ${t.col}" }
+
+/// Where a target is, by the number of its page.
+@derive(Copy)
+struct FoundTarget { target: Target, page: u64, at: drawing.Point, height: f64 }
+
+/// A line of the outline for a name.
+struct NamedLine { title: str, target: Target }
+
+struct SheetTags {
+    is_on: bool = false
+    /// Whether links go to places in the file.
+    has_places: bool = false
+    /// Whether the page in hand gets into the file.
+    is_wanted: bool = false
+    /// The pages that do.
+    wanted: std.BTreeSet<u64> = std.BTreeSet.new()
+    places: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The table in hand, by the number of its sheet and that of its area, and its name.
+    sheet: u64 = 0
+    area: u64 = 0
+    name: str = ""
+    /// The rows and columns that it has.
+    rows: Vec<Span> = []
+    cols: Vec<Span> = []
+    title_rows: Option<Span> = .None
+    title_cols: Option<Span> = .None
+    /// Cells of tables with headers for their columns or their rows.
+    heads: Vec<HeadArea> = []
+    /// Those of the cells that several pages show, and of the drawings, that were read.
+    read: std.BTreeSet<u64> = std.BTreeSet.new()
+}
+
+@derive(Copy)
+struct HeadArea { area: sheet_model.Area, is_top: bool }
+
+fn Span.has(s: Span, index: u32) -> bool { index >= s.first && index <= s.last }
+
+fn in_spans(spans: [Span], index: u32) -> bool { spans.any({ s => s.has(index) }) }
+
+/// Whether the steps in hand get tags.
+fn SheetTags.tags_steps(t: SheetTags) -> bool { t.is_on && t.is_wanted }
+
+/// Goes to a page. `plan` is that of its sheet.
+fn SheetTags.go_to(mut t: SheetTags, plan: SheetPlan, planned: PlannedPage, name: str, page: u64) {
+    t.is_wanted = t.wanted.contains(page)
+    let sheet = plan.sheet.to_u64() + 1
+    if !t.is_on || (t.sheet == sheet && t.area == planned.area + 1) { return }
+    t.sheet = sheet
+    t.area = planned.area + 1
+    t.name = name.clone()
+    let own: view AreaPlan = plan.areas[planned.area]
+    t.rows = joined_spans(own.rows, plan.title_rows)
+    t.cols = joined_spans(own.cols, plan.title_cols)
+    t.title_rows = plan.title_rows
+    t.title_cols = plan.title_cols
+    t.read = std.BTreeSet.new()
+}
+
+/// The stretch from the first to the last page, and the titles where they are outside of it.
+fn joined_spans(pages: [Span], title: Option<Span>) -> Vec<Span> {
+    if pages.len == 0 { return [] }
+    let own = Span { first: pages[0].first, last: pages[pages.len - 1].last }
+    let .Some(t) = title else { return [own] }
+    // The titles are left out before the page that has them, and that page may start in the middle of them.
+    if t.last < own.first { return [t, own] }
+    if t.first < own.first { return [Span { first: t.first, last: own.first - 1 }, own] }
+    [own]
+}
+
+/// Finds the headers in an area.
+fn SheetTags.find_heads(mut t: SheetTags, sheet: sheet_model.Sheet, area: sheet_model.Area) {
+    t.heads.clear()
+    for own in sheet.tables {
+        if !own.area.touches(area) { continue }
+        if own.header_rows > 0 { t.heads.push(HeadArea { area: sheet_model.Area { bottom: std.num.min(own.area.bottom, own.area.top + own.header_rows - 1), ..own.area }, is_top: true }) }
+        if own.first_column { t.heads.push(HeadArea { area: sheet_model.Area { right: own.area.left, ..own.area }, is_top: false }) }
+    }
+}
+
+fn SheetTags.role(t: SheetTags, row: u32, col: u32) -> drawing.Role {
+    let (is_top, is_side) = (t.is_title_row(row), t.is_title_col(col))
+    for head in t.heads {
+        if !head.area.contains(row, col) { continue }
+        if head.is_top { is_top = true } else { is_side = true }
+    }
+    if is_top && is_side { .HeaderCell(.Both) } else if is_top { .HeaderCell(.Column) } else if is_side { .HeaderCell(.Row) } else { .Cell }
+}
+
+fn SheetTags.is_title_row(t: SheetTags, row: u32) -> bool { if t.title_rows is .Some(own) { own.has(row) } else { false } }
+
+fn SheetTags.is_title_col(t: SheetTags, col: u32) -> bool { if t.title_cols is .Some(own) { own.has(col) } else { false } }
+
+/// Whether something is read for the first time.
+fn SheetTags.reads(mut t: SheetTags, key: u64) -> bool { t.read.insert(key) }
+
+fn cell_key(row: u32, col: u32) -> u64 { row.to_u64() * 0x10000 + col.to_u64() }
+
+/// Drawings come after the cells.
+fn drawing_key(index: u64) -> u64 { (1 << 62) + index }
+
+/// Adds the steps of a cell that takes this many rows and columns.
+fn SheetTags.push_cell(t: SheetTags, row: u32, col: u32, rows: u64, columns: u64, move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>) {
+    let (down, across) = (row.to_u64() + 1, col.to_u64() + 1)
+    out.push(drawing.tagged([
+        drawing.Tag.of(.Table).number(t.area).describe(t.name)
+        // Pages show the titles before other rows and columns, and joined cells last.
+        drawing.Tag { role: .Row, id: down, order: down.to_i64() }
+        drawing.Tag { role: t.role(row, col), id: across, order: across.to_i64(), rows, columns }
+    ], ops))
+}
+
+/// Adds the steps of a cell that isn't joined with others. `links` are those near it.
+fn Painter.push_single(mut p: Painter, book: sheet_model.Workbook, links: Vec<u64>, row: u32, col: u32, rect: drawing.Rect, move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>) {
+    p.add_link(book, links, row, col, rect, mut ops)
+    if (p.tags.is_title_row(row) || p.tags.is_title_col(col)) && !p.tags.reads(cell_key(row, col)) {
+        push_decoration(ops, mut out)
+        return
+    }
+    p.tags.push_cell(row, col, 1, 1, ops, mut out)
+}
+
+/// Adds the text of a cell left of the page that runs into it. One that is on another page was read there.
+fn Painter.push_text_before(p: Painter, from: u32, row: u32, col: u32, move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>) {
+    if ops.is_empty() { return }
+    if in_spans(p.tags.cols, from) || p.tags.is_title_row(row) { push_decoration(ops, mut out) } else { p.tags.push_cell(row, col, 1, 1, ops, mut out) }
+}
+
+/// Adds the link of a cell to its steps. An empty cell has one only when it's the first cell of the link.
+fn Painter.add_link(p: Painter, book: sheet_model.Workbook, links: Vec<u64>, row: u32, col: u32, rect: drawing.Rect, mut ops: Vec<drawing.Op>) {
+    let sheet = book.sheets[p.looks.sheet.to_u64()]
+    for i in links {
+        let area = sheet.links[i].area
+        if !area.contains(row, col) || (ops.is_empty() && (area.top != row || area.left != col)) { continue }
+        ops.push(p.link_to(book, i, rect))
+        return
+    }
+}
+
+/// A link of the sheet.
+fn Painter.link_to(p: Painter, book: sheet_model.Workbook, index: u64, rect: drawing.Rect) -> drawing.Op {
+    let sheet = book.sheets[p.looks.sheet.to_u64()]
+    let link: view sheet_model.AreaText = sheet.links[index]
+    if !p.tags.has_places { return .Link(drawing.LinkOp { rect, url: link.text.clone() }) }
+    let text = ""
+    for tip in sheet.link_tips { if tip.area == link.area { text = tip.text.clone(); break } }
+    .Link(drawing.LinkOp { rect, url: p.address(book, link.text), text })
+}
+
+/// Where a link goes: to its address, or to a place in the file.
+fn Painter.address(p: Painter, book: sheet_model.Workbook, url: str) -> str {
+    if p.tags.has_places { if target_of(book, p.looks.sheet, url) is .Some(target) { if p.tags.places.contains(target.name()) { return "#${target.name()}" } } }
+    url.clone()
+}
+
+fn push_decoration(move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>) {
+    if !ops.is_empty() { out.push(drawing.tagged([drawing.Tag.of(.Decoration)], ops)) }
+}
+
+/// Adds the steps of joined cells. The first of them that isn't hidden stands for all.
+fn Painter.push_joined(mut p: Painter, book: sheet_model.Workbook, links: Vec<u64>, area: sheet_model.Area, rect: drawing.Rect, move ops: Vec<drawing.Op>, mut out: Vec<drawing.Op>) {
+    p.add_link(book, links, area.top, area.left, rect, mut ops)
+    if !p.tags.reads(cell_key(area.top, area.left)) {
+        push_decoration(ops, mut out)
+        return
+    }
+    let (row, col): (Option<u32>, Option<u32>) = (.None, .None)
+    let (rows, columns) = (0u64, 0u64)
+    for span in p.tags.rows {
+        let (first, last) = (std.num.max(span.first, area.top), std.num.min(span.last, area.bottom))
+        if first > last { continue }
+        let strips = p.metrics.visible_rows(first, last, 0.0)
+        if row.is_none() && !strips.is_empty() { row = .Some(strips[0].index) }
+        rows += strips.len()
+    }
+    for span in p.tags.cols {
+        let (first, last) = (std.num.max(span.first, area.left), std.num.min(span.last, area.right))
+        if first > last { continue }
+        let strips = p.metrics.visible_cols(first, last, 0.0)
+        if col.is_none() && !strips.is_empty() { col = .Some(strips[0].index) }
+        columns += strips.len()
+    }
+    let (.Some(top), .Some(left)) = (row, col) else {
+        push_decoration(ops, mut out)
+        return
+    }
+    p.tags.push_cell(top, left, rows, columns, ops, mut out)
+}
+
+/// The cell that a link such as `#'My data'!B2` or `#Total` goes to. `sheet` is the one with the link.
+fn target_of(book: sheet_model.Workbook, sheet: u32, url: str) -> Option<Target> {
+    if !url.starts_with("#") { return .None }
+    target_of_range(book, sheet, url[1..], 0)
+}
+
+fn target_of_range(book: sheet_model.Workbook, sheet: u32, text: str, depth: u64) -> Option<Target> {
+    let own = sheet_parts.split_range(text) catch { sheet_parts.Error { .. } => return .None }
+    let at = if own.sheet is .Some(name) { book.sheet_index(name)? } else { sheet }
+    if at.to_u64() >= book.sheets.len() { return .None }
+    if sheet_model.Area.parse(own.cells) is .Some(area) { return .Some(Target { sheet: at, row: area.top, col: area.left }) }
+    // A name can stand for another one.
+    if depth >= 4 { return .None }
+    let wanted = std.text.ascii_lower_str(own.cells)
+    let found: Option<u64> = .None
+    for i in 0..book.names.len() {
+        let name: view sheet_model.DefinedName = book.names[i]
+        if std.text.ascii_lower_str(name.name) != wanted { continue }
+        // That of the sheet comes before that of the workbook.
+        if name.sheet == .Some(at) { found = .Some(i); break }
+        if name.sheet.is_none() && found.is_none() { found = .Some(i) }
+    }
+    if found is .Some(i) { return target_of_name(book, at, book.names[i], depth) }
+    for i in 0..book.sheets.len() {
+        for table in book.sheets[i].tables { if std.text.ascii_lower_str(table.name) == wanted { return .Some(Target { sheet: i.to_u32(), row: table.area.top, col: table.area.left }) } }
+    }
+    .None
+}
+
+fn target_of_name(book: sheet_model.Workbook, sheet: u32, name: sheet_model.DefinedName, depth: u64) -> Option<Target> {
+    let formula = name.formula.trim()
+    let text: str = if formula.starts_with("=") { "${formula[1..]}" } else { formula }
+    target_of_range(book, name.sheet ?? sheet, text, depth + 1)
+}
+
+/// The cells that links of the workbook go to, once each.
+fn all_targets(book: sheet_model.Workbook, names: Vec<NamedLine>) -> Vec<Target> {
+    let out: std.BTreeSet<Target> = std.BTreeSet.new()
+    for line in names { out.insert(line.target) }
+    // Many links go to the same place.
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..book.sheets.len() {
+        if book.sheets[i].visibility != .Visible { continue }
+        seen.clear()
+        for link in book.sheets[i].links {
+            if out.len() >= MOST_PLACES || seen.len() >= MOST_PLACES { return out.to_vec_cloned() }
+            if !link.text.starts_with("#") || !seen.insert(link.text.clone()) { continue }
+            if target_of(book, i.to_u32(), link.text) is .Some(target) { let _ = out.insert(target) }
+        }
+    }
+    out.to_vec_cloned()
+}
+
+/// The names of cells for the outline.
+fn named_lines(book: sheet_model.Workbook) -> Vec<NamedLine> {
+    let out: Vec<NamedLine> = []
+    for name in book.names {
+        if out.len() >= MOST_NAMES { break }
+        if name.hidden || name.name.trim().is_empty() || name.name.starts_with(OWN_NAMES) { continue }
+        // Only names that say which sheet they are on.
+        if !name.formula.contains("!") { continue }
+        let .Some(target) = target_of_name(book, name.sheet ?? 0, name, 0) else { continue }
+        out.push(NamedLine { title: name.name.clone(), target })
+    }
+    out.sort_by() { a, b => a.target.cmp(b.target) }
+    out
+}
+
+/// Where a cell is on the pages of its sheet: the number of the page and the place on it. A cell that isn't printed has the place of
+/// the closest one that is, so that its link still goes to the sheet.
+fn SheetPlan.find(s: SheetPlan, setup: sheet_model.PageSetup, metrics: Metrics, row: u32, col: u32) -> Option<(u64, drawing.Point)> {
+    let before: u64 = 0
+    let best: Option<(u64, drawing.Point)> = .None
+    for area in s.areas {
+        let (rows, cols) = (area.rows.len(), area.cols.len())
+        if rows == 0 || cols == 0 { continue }
+        let (r, c) = (span_near(area.rows, row), span_near(area.cols, col))
+        let page = before + (if setup.over_then_down { r * cols + c } else { c * rows + r })
+        let own = area.rows[r]
+        let is_inside = own.has(row) && area.cols[c].has(col)
+        if is_inside || best.is_none() {
+            let paper = Paper.new(setup)
+            let cutters = cutters_of(setup, s, sheet_model.Area.new(own.first, area.cols[c].first, own.last, area.cols[c].last), area.scale)
+            let y = metrics.y(std.num.clamp(row, own.first, own.last)) - metrics.y(own.first)
+            if cutters.rows.title_at(metrics, own.first) is .Some(t) { y += metrics.y(t.last + 1) - metrics.y(t.first) }
+            if setup.headings { y += HEADING_HEIGHT }
+            best = .Some((page, drawing.Point.at(0.0, std.f64.min(paper.top + y * area.scale, paper.height))))
+            if is_inside { return best }
+        }
+        before += rows * cols
+    }
+    best
+}
+
+/// The stretch that has a row or column, or the closest one before it.
+fn span_near(spans: [Span], index: u32) -> u64 {
+    let (low, high) = (0u64, spans.len - 1)
+    while low < high {
+        let middle = low + (high - low + 1) / 2
+        if spans[middle].first <= index { low = middle } else { high = middle - 1 }
+    }
+    low
+}
+
+/// Lets a file with these pages, in this order, say what its parts are, for people who can't see them. Links in it go to other cells,
+/// and its outline has the sheets and the names of the workbook. This comes before the first page is drawn and added to `pdf`.
+pub fn Printing.announce(mut p: Printing, book: sheet_model.Workbook, pages: [u64], mut pdf: drawing_text.PdfPages) {
+    let tags = SheetTags { has_places: true }
+    let cells: u64 = 0
+    for page in pages {
+        if !tags.wanted.insert(page) { continue }
+        if cells <= MOST_TAGGED_CELLS { cells += p.cells_on(book, page) }
+    }
+    tags.is_on = cells <= MOST_TAGGED_CELLS
+    if tags.is_on { pdf.start_tags() } else { p.painter.notes.insert("The PDF doesn't say what its parts are for screen readers, as it has more than $MOST_TAGGED_CELLS cells.") }
+    // The first place of each page in the file.
+    let order: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+    for i in 0..pages.len { if !order.contains(pages[i]) { order.insert(pages[i], i) } }
+    for (_, found) in p.found.entries_cloned() {
+        let .Some(at) = order.get_cloned(found.page) else { continue }
+        let name = found.target.name()
+        pdf.name_place(name, at, found.at, found.height)
+        tags.places.insert(name)
+    }
+    p.painter.tags = tags
+}
+
+/// How many cells a page has, with its titles and the hidden ones.
+fn Printing.cells_on(p: Printing, book: sheet_model.Workbook, page: u64) -> u64 {
+    let first: u64 = 0
+    for plan in p.plans {
+        if page - first < plan.pages {
+            let own = plan.page(page - first, book.sheets[plan.sheet.to_u64()].page.over_then_down) ?? return 0
+            return span_size(own.rows) * span_size(own.cols)
+        }
+        first += plan.pages
+    }
+    0
+}
+
+fn span_size(s: Span) -> u64 { s.last.to_u64() - s.first.to_u64() + 1 }
+
+/// The lines of the outline that go to a page: the name of its sheet when it's the first one of it, and names of the workbook.
+fn Printing.outline_of(mut p: Printing, sheet: u32, name: str, page: u64) -> Vec<drawing.Bookmark> {
+    let out: Vec<drawing.Bookmark> = []
+    if !p.painter.tags.has_places || !p.painter.tags.is_wanted { return out }
+    if p.listed != .Some(sheet) {
+        p.listed = .Some(sheet)
+        out.push(drawing.Bookmark { title: name.clone() })
+    }
+    for line in p.lines {
+        if line.target.sheet != sheet { continue }
+        let .Some(own) = p.found.get_cloned(line.target) else { continue }
+        if own.page == page { out.push(drawing.Bookmark { title: line.title.clone(), level: 2, at: own.at }) }
+    }
+    out
+}
+
+/// Says what a drawing is. On further pages, it's decoration.
+fn Painter.tag_drawing(mut p: Painter, book: sheet_model.Workbook, index: u64, rect: drawing.Rect, move ops: Vec<drawing.Op>) -> Vec<drawing.Op> {
+    if ops.is_empty() { return ops }
+    let d: view sheet_model.Drawing = book.sheets[p.looks.sheet.to_u64()].drawings[index]
+    let about = office_files.Description {}
+    if p.open is .Some(open) { about = open.description(index, d.name) }
+    if p.link_of(index, d.name) is .Some(url) { ops.push(.Link(drawing.LinkOp { rect, url: p.address(book, url), text: about.words.clone() })) }
+    if !p.tags.reads(drawing_key(index)) { return [drawing.tagged([drawing.Tag.of(.Decoration)], ops)] }
+    let part = drawing.Tag.of(.Section).number(1000 + index)
+    let kept = p.kept.get_view("${p.looks.sheet} $index")
+    // `slide_layout` says what is in shapes and groups.
+    if kept is .Some(own) { if own.source != 0 { return [drawing.tagged([part], ops)] } }
+    if about.is_decorative { return [drawing.tagged([drawing.Tag.of(.Decoration)], ops)] }
+    let words = about.words
+    if words.is_empty() {
+        if kept is .Some(own) { if own.charts.len() == 1 { words = own.charts[0].chart.in_words() } }
+        else {
+            match d.kind {
+                .Chart(chart) => words = words_of_chart(chart.view())
+                .Slicer(slicer) => words = words_of_slicer(slicer.view())
+                .Shape(shape) => return if shape.view().text.trim().is_empty() { [drawing.tagged([drawing.Tag.unsure(.Decoration)], ops)] } else { [drawing.tagged([part], ops)] }
+                _ => {}
+            }
+        }
+    }
+    [drawing.tagged([drawing.Tag.of(.Figure).number(1000 + index).describe(words)], ops)]
+}
+
+/// What a chart shows that is only known from its description.
+fn words_of_chart(chart: sheet_model.Chart) -> str {
+    let names: Vec<str> = []
+    for plot in chart.plots { for own in plot.series { if !own.name.is_empty() && names.len() < 20 { names.push(own.name.clone()) } } }
+    let out = if chart.title.is_empty() { "Chart" } else { "Chart: ${chart.title}" }
+    if names.is_empty() { out } else { "$out. Series: ${std.text.join(names, ", ")}." }
+}
+
+fn words_of_slicer(slicer: sheet_model.Slicer) -> str {
+    let out = "Filter ${if slicer.caption.is_empty() { slicer.name } else { slicer.caption }}"
+    if slicer.face is .Buttons(buttons) {
+        let chosen: Vec<str> = []
+        for item in buttons.items { if item.chosen && chosen.len() < 20 { chosen.push(item.text.clone()) } }
+        if !chosen.is_empty() && chosen.len() < buttons.items.len() { out.push(". Chosen: ${std.text.join(chosen, ", ")}") }
+    }
+    out
+}
+
+/// The element of an entry with its name, description and link.
+fn OpenDrawing.about(o: OpenDrawing, index: u64, name: str) -> Option<office_files.NodeId> {
+    let x: view office_files.Xml = o.deck.package.trees[o.tree]
+    x.find(sheet_parts.content_of(x, o.entry(index, name)?)?, "cNvPr")
+}
+
+fn OpenDrawing.description(o: OpenDrawing, index: u64, name: str) -> office_files.Description {
+    let .Some(at) = o.about(index, name) else { return office_files.Description {} }
+    office_files.Description.read(o.deck.package.trees[o.tree], at)
+}
+
+/// The address that a drawing leads to.
+fn Painter.link_of(p: Painter, index: u64, name: str) -> Option<str> {
+    let .Some(open) = p.open else { return .None }
+    let x: view office_files.Xml = open.deck.package.trees[open.tree]
+    let id = x.rel_id(x.child(open.about(index, name)?, "hlinkClick")?, "id")?
+    let link = open.deck.package.relation(open.part, id) catch { office_files.Error { .. } => return .None }
+    let own = link?
+    let url = own.target.clone()
+    if runs_code(url) { .None } else { .Some(url) }
+}

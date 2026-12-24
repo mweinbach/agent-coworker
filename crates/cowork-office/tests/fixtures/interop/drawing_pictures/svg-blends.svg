@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="320" viewBox="0 0 400 320">
+  <!-- All ways to mix with what is below, and groups that keep what is below them out. -->
+  <defs>
+    <linearGradient id="a"><stop offset="0" stop-color="#101010"/><stop offset="0.5" stop-color="#d04030"/><stop offset="1" stop-color="#f0f0a0"/></linearGradient>
+    <linearGradient id="b" x2="0" y2="1"><stop offset="0" stop-color="#2060d0"/><stop offset="0.6" stop-color="#70e080"/><stop offset="1" stop-color="#ffffff" stop-opacity="0.5"/></linearGradient>
+  </defs>
+  <g transform="translate(0 0)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: multiply"/></g>
+  <g transform="translate(80 0)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: screen"/></g>
+  <g transform="translate(160 0)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: overlay"/></g>
+  <g transform="translate(240 0)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: darken"/></g>
+  <g transform="translate(320 0)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: lighten"/></g>
+  <g transform="translate(0 80)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: color-dodge"/></g>
+  <g transform="translate(80 80)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: color-burn"/></g>
+  <g transform="translate(160 80)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: hard-light"/></g>
+  <g transform="translate(240 80)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: soft-light"/></g>
+  <g transform="translate(320 80)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: difference"/></g>
+  <g transform="translate(0 160)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: exclusion"/></g>
+  <g transform="translate(80 160)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: hue"/></g>
+  <g transform="translate(160 160)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: saturation"/></g>
+  <g transform="translate(240 160)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: color"/></g>
+  <g transform="translate(320 160)"><rect x="5" y="5" width="55" height="70" fill="url(#a)"/><rect x="20" y="15" width="55" height="50" fill="url(#b)" style="mix-blend-mode: luminosity"/></g>
+  <g transform="translate(0 240)"><rect x="5" y="5" width="55" height="70" fill="orange"/><g style="isolation: isolate"><rect x="20" y="15" width="55" height="50" fill="#4080ff" style="mix-blend-mode: multiply"/></g></g>
+  <g transform="translate(80 240)"><rect x="5" y="5" width="55" height="70" fill="orange"/><g><rect x="20" y="15" width="55" height="50" fill="#4080ff" style="mix-blend-mode: multiply"/></g></g>
+  <g transform="translate(160 240)"><rect x="5" y="5" width="55" height="70" fill="orange"/><g opacity="0.8"><rect x="20" y="15" width="55" height="50" fill="#4080ff" style="mix-blend-mode: multiply"/></g></g>
+  <g transform="translate(240 240)"><rect x="5" y="5" width="55" height="70" fill="orange"/><rect x="20" y="15" width="55" height="50" fill="#4080ff" opacity="0.5" style="mix-blend-mode: difference"/></g>
+</svg>

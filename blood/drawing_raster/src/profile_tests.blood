@@ -1,0 +1,250 @@
+/// Pictures with color profiles, which are made here byte by byte.
+namespace drawing_raster
+
+/// A profile with these tags.
+fn profile_with(space: str, seen: str, tags: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..16 { out.push_byte(0) }
+    out.push_str(space)
+    out.push_str(seen)
+    for _ in 24..36 { out.push_byte(0) }
+    out.push_str("acsp")
+    for _ in 40..128 { out.push_byte(0) }
+    out.push_u32_be(tags.len().to_u32())
+    let at = 132 + tags.len() * 12
+    for (name, data) in tags {
+        out.push_str(name)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(data.len().to_u32())
+        at += data.len()
+    }
+    for (_, data) in tags { out.push_bytes(data) }
+    out.into_vec()
+}
+
+fn fixed_bytes(mut out: std.bytes.Bytes, value: f64) { out.push_u32_be((std.f64.round(value * 65536.0).to_i64() & 0xffff_ffff).to_u32()) }
+
+fn place_of_color(x: f64, y: f64, z: f64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("XYZ ")
+    out.push_u32_be(0)
+    for v in [x, y, z] { fixed_bytes(mut out, v) }
+    out.into_vec()
+}
+
+/// The curve of sRGB as a formula, or a plain power of 1.8 as one number.
+fn tone(is_formula: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(if is_formula { "para" } else { "curv" })
+    out.push_u32_be(0)
+    if is_formula {
+        out.push_u32_be(3 << 16)
+        for v in [2.4f64, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045] { fixed_bytes(mut out, v) }
+    } else {
+        out.push_u32_be(1)
+        out.push_u16_be(0x1cd)
+    }
+    out.into_vec()
+}
+
+/// The colors of the screens of phones and Macs (Display P3).
+fn wide_profile() -> Vec<u8> {
+    profile_with("RGB ", "XYZ ", [
+        ("rXYZ", place_of_color(0.51512, 0.2412, -0.00105)), ("gXYZ", place_of_color(0.29198, 0.69225, 0.04189)), ("bXYZ", place_of_color(0.1571, 0.06657, 0.78407))
+        ("rTRC", tone(true)), ("gTRC", tone(true)), ("bTRC", tone(true))
+    ])
+}
+
+fn plain_profile() -> Vec<u8> {
+    profile_with("RGB ", "XYZ ", [
+        ("rXYZ", place_of_color(0.43607, 0.22249, 0.01392)), ("gXYZ", place_of_color(0.38515, 0.71687, 0.09708)), ("bXYZ", place_of_color(0.14307, 0.06061, 0.7141))
+        ("rTRC", tone(true)), ("gTRC", tone(true)), ("bTRC", tone(true))
+    ])
+}
+
+/// Four inks with the numbers of their tables in 16 bits. Full black alone has a light of 20, and all inks together 10.
+/// Yellow makes `b` 90.
+fn ink_profile() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("mft2")
+    out.push_u32_be(0)
+    for n in [4u8, 3, 2, 0] { out.push_byte(n) }
+    for _ in 0..9 { out.push_u32_be(0) }
+    out.push_u16_be(2)
+    out.push_u16_be(2)
+    for _ in 0..4 { for n in [0u16, 65535] { out.push_u16_be(n) } }
+    for i in 0..16 {
+        let (yellow, black) = (i & 2 != 0, i & 1 != 0)
+        let light: f64 = if i == 15 { 10.0 } else if black { 20.0 } else if i == 0 { 100.0 } else { 60.0 }
+        out.push_u16_be((light * 652.8).to_u16())
+        out.push_u16_be(128 * 256)
+        out.push_u16_be(if yellow && !black { 218 * 256 } else { 128 * 256 })
+    }
+    for _ in 0..3 { for n in [0u16, 65535] { out.push_u16_be(n) } }
+    profile_with("CMYK", "Lab ", [("A2B0", out.into_vec())])
+}
+
+/// A PNG of one row with 8 bits and with this profile. `kind` 0 is gray and 2 has three colors.
+fn png_with(profile: [u8], kind: u8, row: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be((row.len / (if kind == 0 { 1 } else { 3 })).to_u32())
+    head.push_u32_be(1)
+    for n in [8u8, kind, 0, 0, 0] { head.push_byte(n) }
+    put_chunk(mut out, b"IHDR", head)
+    let packed = std.bytes.Bytes.new()
+    packed.push_bytes(b"own\x00\x00")
+    packed.push_bytes(std.compress.deflate.deflate_zlib_level(profile, 3))
+    put_chunk(mut out, b"iCCP", packed)
+    let line = b"\x00".to_vec()
+    line.push_bytes(row)
+    put_chunk(mut out, b"IDAT", std.compress.deflate.deflate_zlib_level(line, 3))
+    put_chunk(mut out, b"IEND", b"")
+    out.into_vec()
+}
+
+/// The same JPEG with a profile in two parts, of which the second one comes first.
+fn jpeg_with(file: [u8], profile: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file[0..2])
+    for (nth, part) in [(2u8, profile[100..profile.len]), (1, profile[0..100])] {
+        out.push_bytes(b"\xff\xe2")
+        out.push_u16_be((part.len + 16).to_u16())
+        out.push_bytes(b"ICC_PROFILE\x00")
+        out.push_byte(nth)
+        out.push_byte(2)
+        out.push_bytes(part)
+    }
+    out.push_bytes(file[2..file.len])
+    out.into_vec()
+}
+
+test "the profile of a picture with bright colors is followed" {
+    // Red, half green, and gray.
+    let row: [u8; 9] = [200, 60, 40, 0, 128, 0, 90, 90, 90]
+    let made = decode(png_with(wide_profile(), 2, row))?
+    // What `lcms` says as well.
+    assert is_about(made, 0, 0, [217, 42, 23], 1)
+    assert is_about(made, 1, 0, [0, 130, 0], 2)
+    assert is_about(made, 2, 0, [90, 90, 90], 1)
+    // One that says the same as sRGB changes nothing, nor does one for other pictures, or a broken one.
+    for profile in [plain_profile(), ink_profile(), wide_profile()[0..200].to_vec(), []] { assert decode(png_with(profile, 2, row))?.rgba == [200, 60, 40, 255, 0, 128, 0, 255, 90, 90, 90, 255] }
+}
+
+test "the profile of a gray picture is followed" {
+    let profile = profile_with("GRAY", "XYZ ", [("kTRC", tone(false))])
+    let made = decode(png_with(profile, 0, [0, 128, 255]))?
+    // Half of the numbers is 0.289 of the light.
+    assert is_about(made, 0, 0, [0, 0, 0], 0) && is_about(made, 1, 0, [146, 146, 146], 1) && is_about(made, 2, 0, [255, 255, 255], 0)
+    // It isn't for pictures with colors.
+    assert decode(png_with(profile, 2, [1, 2, 3]))?.rgba == [1, 2, 3, 255]
+}
+
+test "a JPEG keeps its file, and its profile for a PDF" {
+    let plain = sample_file(ODD)?
+    let file = jpeg_with(plain, wide_profile())
+    let (before, after) = (decode(plain)?, decode(file)?)
+    // The red is as strong as it can be already, so only what isn't red goes down.
+    assert !is_about(after, 17, 5, [before.rgba[(5 * 20 + 17) * 4].to_i64(), before.rgba[(5 * 20 + 17) * 4 + 1].to_i64(), before.rgba[(5 * 20 + 17) * 4 + 2].to_i64()], 3)
+    assert profile_in(file) == .Some((wide_profile(), 3))
+    let kept = stored(file)?
+    assert kept.source == .Jpeg && kept.original == file && kept.profile == wide_profile() && kept.picture == after
+    assert stored(plain)?.profile.is_empty() && stored(jpeg_with(plain, plain_profile()))?.profile.is_empty()
+}
+
+test "four inks get the colors of their profile, and all of them together are black" {
+    let own = [0u8, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255]
+    let tags = [tag_of(256, 4), tag_of(257, 1), tag_of(258, 8), tag_of(259, 1), tag_of(262, 5), tag_of(277, 4), tag_of(278, 1)]
+    let plain = decode(tiff_with(tags, [own.to_vec()]))?
+    assert is_about(plain, 1, 0, [255, 255, 0], 0) && is_about(plain, 2, 0, [0, 0, 0], 0)
+    let map = color_map(ink_profile(), 4) ?? fail error_of("no map")
+    assert map.rgb([0, 0, 0, 0]) == [255, 255, 255]
+    assert map.rgb([255, 255, 255, 255]) == [0, 0, 0]
+    // Black alone is a dark gray, as on paper, and yellow isn't as loud as on a screen.
+    let gray = map.rgb([0, 0, 0, 255])
+    assert gray[0] == gray[1] && gray[0] > 25 && gray[0] < 48
+    let yellow = map.rgb([0, 0, 255, 0])
+    assert yellow[2] < 20 && yellow[0] > 130 && yellow[0] < 190
+    // In a file.
+    let file = tiff_with(tags, [own.to_vec()])
+    let made = decode(with_profile(file, ink_profile()))?
+    assert is_about(made, 0, 0, [255, 255, 255], 0) && is_about(made, 2, 0, [gray[0].to_i64(), gray[1].to_i64(), gray[2].to_i64()], 0) && is_about(made, 3, 0, [0, 0, 0], 0)
+}
+
+fn error_of(message: str) -> Error { Error { message: message.clone() } }
+
+/// Puts a profile at the end of a TIFF that [[tiff_with]] made, with a new directory.
+fn with_profile(file: [u8], profile: [u8]) -> Vec<u8> {
+    let start = std.bytes.load_u32_le(file, 4).to_u64()
+    let count = file[start].to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(file)
+    let at = out.len()
+    out.push_bytes(profile)
+    out.put_u32_le(4, out.len().to_u32())
+    out.push_u16_le((count + 1).to_u16())
+    out.push_bytes(file[start + 2..start + 2 + count * 12])
+    out.push_u16_le(34675)
+    out.push_u16_le(7)
+    out.push_u32_le(profile.len.to_u32())
+    out.push_u32_le(at.to_u32())
+    out.push_u32_le(0)
+    out.into_vec()
+}
+
+test "damaged profiles do no harm" {
+    let d = Dice { state: 3 }
+    let row: [u8; 6] = [200, 60, 40, 0, 128, 0]
+    for profile in [wide_profile(), ink_profile()] {
+        for _ in 0..200 {
+            let bad = profile.clone()
+            for _ in 0..1 + d.next(4) { bad[128 + d.next(bad.len() - 128)] = d.next(256).to_u8() }
+            if color_map(bad, 3) is .Some(map) { let _ = map.rgb([1, 2, 3, 4]) }
+            if color_map(bad, 4) is .Some(map) { let _ = map.rgb([1, 2, 3, 4]) }
+        }
+        for end in 0..profile.len() { let _ = decode(png_with(profile[0..end], 2, row))? }
+    }
+}
+
+test "BigTIFF is read from both ends" {
+    for is_big in [false, true] {
+        let out = std.bytes.Bytes.new()
+        let put = std.bytes.Bytes.new()
+        out.push_bytes(if is_big { b"MM\x00+\x00\x08\x00\x00" } else { b"II+\x00\x08\x00\x00\x00" })
+        push_wide(mut out, 22, is_big)
+        out.push_bytes([255, 0, 0, 0, 0, 255])
+        push_wide(mut put, 9, is_big)
+        // The width as 64 bits, and three numbers that fit into their tag, as eight bytes do here.
+        for (tag, kind, count, values) in [
+            (256u64, 16u64, 1u64, [2u64, 0, 0]), (257, 4, 1, [1, 0, 0]), (258, 3, 3, [8, 8, 8]), (259, 3, 1, [1, 0, 0]), (262, 3, 1, [2, 0, 0])
+            (273, 16, 1, [16, 0, 0]), (277, 3, 1, [3, 0, 0]), (278, 4, 1, [1, 0, 0]), (279, 16, 1, [6, 0, 0])
+        ] {
+            push_number(mut put, tag, 2, is_big)
+            push_number(mut put, kind, 2, is_big)
+            push_wide(mut put, count, is_big)
+            let size: u64 = match kind { 3 => 2, 4 => 4, _ => 8 }
+            for i in 0..count { push_number(mut put, values[i], size, is_big) }
+            for _ in count * size..8 { put.push_byte(0) }
+        }
+        out.push_bytes(put)
+        push_wide(mut out, 0, is_big)
+        let file = out.into_vec()
+        assert decode(file)?.rgba == [255, 0, 0, 255, 0, 0, 255, 255]
+        // Office doesn't know them, so nobody may take it for a kind that it does.
+        assert picture_type(file).is_none()
+        for end in 0..file.len() { try_picture(file[0..end]) }
+        let d = Dice { state: 8 }
+        for _ in 0..400 {
+            let bad = file.clone()
+            for _ in 0..1 + d.next(4) { bad[8 + d.next(bad.len() - 8)] = if d.next(3) == 0 { 255 } else { d.next(256).to_u8() } }
+            try_picture(bad)
+        }
+    }
+}
+
+fn push_number(mut out: std.bytes.Bytes, value: u64, size: u64, is_big: bool) {
+    for i in 0..size { out.push_byte(((value >> ((if is_big { size - 1 - i } else { i }) * 8)) & 255).to_u8()) }
+}
+
+fn push_wide(mut out: std.bytes.Bytes, value: u64, is_big: bool) { push_number(mut out, value, 8, is_big) }

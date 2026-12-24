@@ -313,6 +313,13 @@ fn Canvas.stroke_opacity(mut c: Canvas, mut f: File, opacity: u64) {
     c.state.stroke_opacity = opacity
 }
 
+/// Sets how colors mix with those under them from now on.
+fn Canvas.mix(mut c: Canvas, mut f: File, name: str) {
+    let body = std.bytes.of_str("<</Type/ExtGState/BM/$name>>")
+    c.push_use(.Settings, f.shared(body))
+    c.out.push_str("gs\n")
+}
+
 fn opacity_settings(mut f: File, key: str, opacity: u64) -> u64 {
     let body = std.bytes.Bytes.new()
     body.push_str("<</Type/ExtGState/")

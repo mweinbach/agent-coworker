@@ -175,6 +175,15 @@ pub fn Package.cell_bytes(p: Package) -> u64 { p.archive.cell_bytes() }
 /// The content of a part, with all changes.
 pub fn Package.read(p: Package, name: str) -> Vec<u8> fails { Error } { p.bytes_at(p.must_find(name)?)? }
 
+/// The size and the checksum of a part, to notice that another one is in its place. This unpacks nothing. None when it isn't there.
+pub fn Package.mark_of(p: Package, name: str) -> Option<(u64, u32)> {
+    let at = p.find(name)?
+    let place = p.parts[at].content.at.to_u64()
+    if !p.is_edited(at) && p.parts[at].content.held == .Entry { return .Some((p.archive.entries[place].size, p.archive.entries[place].crc)) }
+    let bytes = p.bytes_at(at) catch { Error { .. } => return .None }
+    .Some((bytes.len(), std.hash.crc32(bytes)))
+}
+
 fn Package.is_edited(p: Package, at: u64) -> bool {
     let tree = p.parts[at].tree
     tree != NONE && !p.trees[tree.to_u64()].is_unchanged()

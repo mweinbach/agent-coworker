@@ -79,14 +79,25 @@ fn Editor.crop_picture(mut ed: Editor, spot: Spot, value: std.json.Value) needs 
     ed.change(spot) { mut x, shape => try { new.write(mut x, shape)? } }?
 }
 
-/// The size of the image in a picture.
-fn Editor.pixels_of(mut ed: Editor, spot: Spot) -> PixelSize needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+/// The file of the image in a picture.
+fn Editor.image_of(ed: Editor, spot: Spot) -> Vec<u8> fails { office_files.Error } {
     let missing = "The picture has no image in the file."
     let blip = ed.deck.package.trees[spot.tree].path(spot.node, ["blipFill", "blip"]) ?? fail error(missing)
     let id = ed.deck.package.trees[spot.tree].rel_id(blip, "embed") ?? fail error(missing)
     let link = found_link(slide_files.Links.of(ed.deck.package, spot.part), id) ?? fail error(missing)
     if link.is_external || !ed.deck.package.has(link.path) { fail error(missing) }
-    let bytes = ed.deck.package.read(link.path)?
+    ed.deck.package.read(link.path)?
+}
+
+/// How the camera says that the photo in a picture has to be turned.
+fn Editor.turn_of_photo(ed: Editor, spot: Spot) -> drawing_raster.Orientation {
+    let bytes = ed.image_of(spot) catch { office_files.Error { .. } => return drawing_raster.Orientation {} }
+    drawing_raster.orientation(bytes)
+}
+
+/// The size of the image in a picture.
+fn Editor.pixels_of(mut ed: Editor, spot: Spot) -> PixelSize needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let bytes = ed.image_of(spot)?
     let own = drawing_pictures.stored(bytes, mut ed.drawer.fonts) catch { drawing_pictures.Error { message } => fail error("The picture cannot be read: $message") }
     PixelSize { w: std.num.max(own.picture.width, 1).to_f64(), h: std.num.max(own.picture.height, 1).to_f64() }
 }

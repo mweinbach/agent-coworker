@@ -209,8 +209,24 @@ fn is_silent(c: u32) -> bool { is_between(c, 0x2061, 0x2064) || is_between(c, 0x
 
 fn is_combining(c: u32) -> bool { is_between(c, 0x300, 0x36F) || is_between(c, 0x20D0, 0x20F0) || is_between(c, 0xFE00, 0xFE0F) || is_between(c, 0xE0100, 0xE01EF) }
 
+/// The zeros of the scripts that write numbers with ten digits of their own.
+const ZEROS: Vec<u32> = [0x660, 0x6F0, 0x7C0, 0x966, 0x9E6, 0xA66, 0xAE6, 0xB66, 0xBE6, 0xC66, 0xCE6, 0xD66, 0xDE6, 0xE50, 0xED0, 0xF20, 0x1040, 0x17E0, 0x1810, 0xFF10]
+
+/// Digits of other scripts than ours, such as those of Arabic. They make numbers, not words.
+fn is_other_digit(c: u32) -> bool {
+    if c < 0x660 || c > 0xFF19 { return false }
+    for zero in ZEROS { if is_between(c, zero, zero + 9) { return true } }
+    false
+}
+
+fn is_digit(c: u32) -> bool { is_between(c, '0', '9') || is_other_digit(c) }
+
+/// What stands between the digits of one number: also the decimal and the thousands separator of Arabic.
+fn joins_digits(c: u32) -> bool { c == '.' || c == ',' || c == 0x66B || c == 0x66C }
+
 /// Letters of scripts that need the ones next to them, or whose words are set as in a text.
 fn is_word_letter(c: u32) -> bool {
+    if is_other_digit(c) || c == 0x60C || c == 0x61B || c == 0x66B || c == 0x66C { return false }
     is_between(c, 0x400, 0x1FFF) || is_between(c, 0x2E80, 0xD7FF) || is_between(c, 0xF900, 0xFAFF) || is_between(c, 0xFB1D, 0xFDFF) || is_between(c, 0xFE70, 0xFFEF) ||
         is_between(c, 0x1F000, 0x3FFFF) || is_between(c, 0xC0, 0x24F) && c != 0xD7 && c != 0xF7
 }
@@ -280,19 +296,19 @@ fn Setter.add_run(mut s: Setter, mut r: drawing_text.FontReader, run: MathRun, l
             continue
         }
         let next = i + 1
-        let is_number = is_between(c, '0', '9')
+        let is_number = is_digit(c)
         let is_word = is_word_letter(c)
         let is_name = !is_italic(letters.shape) && letters.alphabet != .Script && letters.alphabet != .DoubleStruck && letters.alphabet != .Fraktur && is_ascii_letter(c)
         while next < end {
             let (d, _) = chars[next]
             let after = chars[next + 1].0
-            if is_combining(d) || is_number && (is_between(d, '0', '9') || (d == '.' || d == ',') && is_between(after, '0', '9')) || is_word && is_word_letter(d) || is_name && is_ascii_letter(d) {
+            if is_combining(d) || is_number && (is_digit(d) || joins_digits(d) && is_digit(after)) || is_word && is_word_letter(d) || is_name && is_ascii_letter(d) {
                 next += 1
             } else { break }
         }
         let text = "${run.text[from..chars[next].1]}"
         i = next
-        if is_word || is_number && next > from + 1 || is_name {
+        if is_word || is_number && (next > from + 1 || is_other_digit(c)) || is_name {
             let p = if is_word { s.plain_text(mut r, text, run.look, level) } else { s.word(mut r, text, letters, run.look, level) }
             add(mut out, move p, depth)
             continue
@@ -322,7 +338,8 @@ fn Setter.word(mut s: Setter, mut r: drawing_text.FontReader, text: str, letters
         style.emphasis = drawing_fonts.Emphasis { bold: is_bold(letters.shape), italic: false }
         match letters.alphabet { .Monospace => style.family = "Courier New", .SansSerif => style.family = "Arial", .Roman | .Script | .Fraktur | .DoubleStruck => {} }
     }
-    if s.style(look).emphasis.bold { style.emphasis.bold = true }
+    // Digits of other scripts have no bold ones of their own among the letters for equations.
+    if s.style(look).emphasis.bold || is_bold(letters.shape) { style.emphasis.bold = true }
     let p = s.inked(mut r, text, style)
     p.lean = 0.0
     if letters.alphabet == .DoubleStruck { p = hollow(r.book(), move p) }

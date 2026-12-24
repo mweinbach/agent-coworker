@@ -230,6 +230,8 @@ priv fn color_text(mut x: office_files.Xml, new: office_files.NodeId, color: dra
 priv fn Editor.rich_picture(mut e: Editor, tree: u64, room: f64, picture: office_html.Picture, mut lists: Lists) -> Option<office_files.NodeId> fails { Error } {
     let .Some(size) = office_files.image_size(picture.bytes) else { return .None }
     if size.width == 0 || size.height == 0 { return .None }
+    let turn = if picture.is_upright { drawing_raster.orientation(picture.bytes) } else { drawing_raster.Orientation {} }
+    if turn.is_sideways() { size = office_files.PixelSize { width: size.height, height: size.width } }
     let natural = size.width.to_f64() * 0.75
     let ratio = size.height.to_f64() / size.width.to_f64()
     let width = picture.width ?? if picture.height is .Some(h) { h / ratio } else { natural }
@@ -237,6 +239,7 @@ priv fn Editor.rich_picture(mut e: Editor, tree: u64, room: f64, picture: office
     if !(width > 0.0 && height > 0.0 && width < 1.0e9 && height < 1.0e9) { return .None }
     let scale = std.num.min(std.num.min(room / width, 620.0 / height), 1.0)
     let stored = e.store_bytes(tree, picture.bytes, "Picture")?
+    stored.turn = turn
     let run = e.picture_run(tree, room, stored, PictureSpec {
         name: "Picture", title: "", alt: "${picture.alt}", width: .Some(std.num.max(width * scale, 1.0)), height: .Some(std.num.max(height * scale, 1.0)),
     })?

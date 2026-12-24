@@ -90,4 +90,6 @@ pub struct DrawOptions {
     pub prompts: bool = false
     /// Tells about these words in [[DrawnSlide.words]].
     pub words: Option<slide_files.WordsOf> = .None
+    /// Says what the steps are, see [[drawing.Tag]]. Then [[DrawnSlide.marks]] have no paragraphs.
+    pub tags: bool = false
 }

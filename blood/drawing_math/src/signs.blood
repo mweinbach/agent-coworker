@@ -123,6 +123,8 @@ fn sign_kind(c: u32) -> Kind {
             _ => .Ordinary
         }
     }
+    // The comma and the semicolon of Arabic.
+    if c == 0x60C || c == 0x61B { return .Punctuation }
     for (sign, _, kind) in SIGNS { if sign == c { return kind } }
     if is_between(c, 0x2190, 0x21FF) || is_between(c, 0x27F0, 0x27FF) || is_between(c, 0x2900, 0x297F) || is_between(c, 0x2B00, 0x2B4F) { return .Relation }
     if is_between(c, 0x2A00, 0x2A1C) { return .Operator }

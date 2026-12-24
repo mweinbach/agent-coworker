@@ -1,0 +1,295 @@
+namespace drawing_fonts
+
+// No font that PowerPoint packed can be part of the tests, so they pack their own. One stream is from the program in the
+// description of the format, which tells whether the trees are the same.
+
+/// What is packed in [[PACKED_BY_OTHERS]].
+priv fn packed_by_others() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..260 { out.push(((i * i / 7 + i) % 251).to_u8()) }
+    for i in 0u64..70 { for b in [i & 3, 200, i & 7, 200] { out.push(b.to_u8()) } }
+    for i in 0u64..60 { out.push(((i * i * i / 5 + i) % 253).to_u8()) }
+    for _ in 0..600 { out.push(9) }
+    for (from, to) in [(20u64, 80u64), (1000, 1200), (560, 600)] { for i in from..to { out.push(out[i]) } }
+    for _ in 0..9 { out.push('x'); out.push('y') }
+    out
+}
+
+const PACKED_BY_OTHERS: [str; 6] = [
+        "80016d960462421960484a2e12c988e5b2794ca05552575d636970777e858d959da6afb8c1cbd5dfeaf50002c2e2338950b96ca0ed092543617f9dbdddfc0f3205e5dfbd956428edb2777c"
+        "40a1a81be0f2e45505bb172fe050ddd834c52a56e3f0fd8599c2fbec4a4c070fa56fe400d386cb47c199d7dbc24b76bfc39ac211389799de136614d1dcc57f4ba8e6a5e47f001f5ee5d822"
+        "77fb731af1ce4500e1a6893752034ee200f06a6af5658df2c7ecabb9d8883259b12cecaa78b92fe0a33a4b593f4c1a5ce657d30d24098e192661c7659b05605221c35eaebeb9e0644dc784"
+        "84f2e9825c70d8f8798b679836a020827684341b4c551d62206a87e6e49199be9318aadef07a21a48c8f7131029424bbaf502a7680208f00021fc01884215844c110616a095f020ad00420"
+        "ea4f0304c036829dfc7a0362961bc9cdbdbec9caf74596867266a7862aab4c9d3819e5d47f7c5e0f0a156e491969731998a3afdabe290107e6f448450d39be8b91faf1768f6f702913c35c"
+        "c2d21310edd98045001d7cc8aca7c918881344"
+]
+
+test "a stream is unpacked as the program of the description packs it" {
+    let packed = from_hex(std.text.join(PACKED_BY_OTHERS.to_vec(), ""))
+    assert unpack_stream(packed, true)? == packed_by_others()
+    // Wherever it ends, and whatever is wrong, it comes to an end.
+    for len in 0..packed.len() - 1 {
+        let said = try { let _ = unpack_stream(packed[0..len], true)?; "" } catch { Error { message } => message }
+        assert said == BROKEN_FONT
+    }
+    for at in 0..packed.len() * 8 {
+        let other = packed.clone()
+        other[at / 8] ^= 1u8 << (at % 8).to_u8()
+        let len = try { unpack_stream(other, true)?.len() } catch { Error { .. } => 0 }
+        assert len <= 0x1000000 * 90
+    }
+}
+
+/// Bits that are written, from the highest to the lowest one of each byte.
+struct PackedBits { out: Vec<u8> = [], count: u64 = 0 }
+
+priv fn PackedBits.put(mut b: PackedBits, bit: u64) {
+    if b.count % 8 == 0 { b.out.push(0) }
+    b.out[b.count / 8] |= (bit << (7 - b.count % 8)).to_u8()
+    b.count += 1
+}
+
+priv fn PackedBits.symbol(mut b: PackedBits, mut t: ExpressTree, symbol: u64) {
+    let bits: Vec<u64> = []
+    let at = t.leaves[symbol].to_u64()
+    while at != 1 {
+        let up = t.up[at].to_u64()
+        bits.push(if t.right[up].to_u64() == at { 1 } else { 0 })
+        at = up
+    }
+    for i in 0..bits.len() { b.put(bits[bits.len() - 1 - i]) }
+    t.count(symbol)
+}
+
+/// Packs a stream in the plainest way: a byte is a symbol, or that of two, four or six bytes before.
+priv fn pack_stream(data: Vec<u8>) -> Vec<u8> {
+    let b = PackedBits {}
+    b.put(0)
+    for i in 0u64..24 { b.put((data.len() >> (23 - i)) & 1) }
+    let same = FIRST_COPY + 8 * digits_for(data.len())
+    let symbols = ExpressTree.new(same + 3)
+    for i in 0..data.len() {
+        let symbol = data[i].to_u64()
+        for k in 1u64..4 { if i >= 2 * k { if data[i - 2 * k] == data[i] { symbol = same + k - 1; break } } }
+        b.symbol(mut symbols, symbol)
+    }
+    b.out
+}
+
+priv fn put_count(mut out: Vec<u8>, count: u64) {
+    if count < 253 { out.push(count.to_u8()); return }
+    if count < 506 { out.push(255); out.push((count - 253).to_u8()); return }
+    if count < 762 { out.push(254); out.push((count - 506).to_u8()); return }
+    out.push(253)
+    put_word(mut out, count.to_i64())
+}
+
+/// The flag of a step and its bytes, in the shortest way.
+priv fn pack_step(dx: i64, dy: i64, off_curve: u64, mut flags: Vec<u8>, mut out: Vec<u8>) {
+    let (x, y) = ((if dx < 0 { 0 - dx } else { dx }).to_u64(), (if dy < 0 { 0 - dy } else { dy }).to_u64())
+    let signs: u64 = (if dx > 0 { 1 } else { 0 }) + (if dy > 0 { 2 } else { 0 })
+    let more: Vec<u64> = []
+    let flag: u64 = 0
+    if x == 0 && y < 1280 {
+        flag = ((y >> 8) << 1) + (if dy > 0 { 1 } else { 0 })
+        more = [y & 255]
+    } else if y == 0 && x < 1280 {
+        flag = 10 + ((x >> 8) << 1) + (if dx > 0 { 1 } else { 0 })
+        more = [x & 255]
+    } else if x > 0 && y > 0 && x < 65 && y < 65 {
+        flag = 20 + ((x - 1) & 0x30) + (((y - 1) & 0x30) >> 2) + signs
+        more = [(((x - 1) & 15) << 4) | ((y - 1) & 15)]
+    } else if x > 0 && y > 0 && x < 769 && y < 769 {
+        flag = 84 + ((x - 1) >> 8) * 12 + (((y - 1) >> 8) << 2) + signs
+        more = [(x - 1) & 255, (y - 1) & 255]
+    } else if x < 4096 && y < 4096 {
+        flag = 120 + signs
+        more = [x >> 4, ((x & 15) << 4) | (y >> 8), y & 255]
+    } else {
+        flag = 124 + signs
+        more = [x >> 8, x & 255, y >> 8, y & 255]
+    }
+    flags.push((flag | (off_curve << 7)).to_u8())
+    for b in more { out.push(b.to_u8()) }
+}
+
+/// The streams of a font: its tables with packed glyphs, and the instructions of these. The numbers stay in the instructions.
+priv fn streams_of(font: Vec<u8>, blank_is_short: bool) -> (Vec<u8>, Vec<u8>) {
+    let tables = read_tables(font, 0, font.len()) ?? []
+    let (glyf, loca, long, glyphs) = (0u64, 0u64, false, 0u64)
+    for t in tables {
+        if t.tag == GLYF { glyf = t.span.at }
+        if t.tag == LOCA { loca = t.span.at }
+        if t.tag == HEAD { long = (be16(font, t.span.at + 50) ?? 0) == 1 }
+        if t.tag == MAXP { glyphs = be16(font, t.span.at + 4) ?? 0 }
+    }
+    let shapes: Vec<u8> = []
+    let code: Vec<u8> = []
+    for g in 0..glyphs {
+        let start = if long { be32(font, loca + g * 4) ?? 0 } else { (be16(font, loca + g * 2) ?? 0) * 2 }
+        let end = if long { be32(font, loca + g * 4 + 4) ?? 0 } else { (be16(font, loca + g * 2 + 2) ?? 0) * 2 }
+        if start == end {
+            put_word(mut shapes, 0)
+            if !blank_is_short { shapes.push(0); shapes.push(0) }
+            continue
+        }
+        let at = glyf + start
+        let contours = signed16(be16(font, at) ?? 0)
+        if contours < 0 {
+            let next = at + 10
+            let flags: u64 = 0x20
+            while flags & 0x20 != 0 {
+                flags = be16(font, next) ?? 0
+                next += 4 + (if flags & 1 != 0 { 4 } else { 2 }) + (if flags & 8 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 })
+            }
+            shapes.append_move(font[at..next].to_vec())
+            if flags & 0x100 != 0 {
+                let len = be16(font, next) ?? 0
+                put_count(mut shapes, 0)
+                put_count(mut shapes, len)
+                code.append_move(font[next + 2..next + 2 + len].to_vec())
+            }
+            continue
+        }
+        // Every other glyph says how large it is.
+        if g % 2 == 0 { put_word(mut shapes, 0x7fff) }
+        put_word(mut shapes, contours)
+        if g % 2 == 0 { shapes.append_move(font[at + 2..at + 10].to_vec()) }
+        let next = at + 10
+        let last: u64 = 0
+        for i in 0..contours.to_u64() {
+            let own = be16(font, next) ?? 0
+            put_count(mut shapes, own - last)
+            last = own
+            next += 2
+        }
+        let len = be16(font, next) ?? 0
+        code.append_move(font[next + 2..next + 2 + len].to_vec())
+        next += 2 + len
+        let flags: Vec<u8> = []
+        while flags.len() <= last {
+            let flag = font[next]
+            flags.push(flag)
+            next += 1
+            if flag & 8 != 0 {
+                for _ in 0..font[next] { flags.push(flag) }
+                next += 1
+            }
+        }
+        let steps: Vec<Vec<i64>> = []
+        for (short, same) in [(0x02u8, 0x10u8), (0x04, 0x20)] {
+            let axis: Vec<i64> = []
+            for flag in flags {
+                if flag & short != 0 {
+                    axis.push(if flag & same != 0 { font[next].to_i64() } else { 0 - font[next].to_i64() })
+                    next += 1
+                } else if flag & same != 0 {
+                    axis.push(0)
+                } else {
+                    axis.push(signed16(be16(font, next) ?? 0))
+                    next += 2
+                }
+            }
+            steps.push(axis)
+        }
+        let packed: Vec<u8> = []
+        let more: Vec<u8> = []
+        for i in 0..flags.len() { pack_step(steps[0][i], steps[1][i], if flags[i] & 1 == 0 { 1 } else { 0 }, mut packed, mut more) }
+        shapes.append_copy(packed)
+        shapes.append_copy(more)
+        put_count(mut shapes, 0)
+        put_count(mut shapes, len)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(font[0..4])
+    out.push_u16_be(tables.len().to_u16())
+    for _ in 0..3 { out.push_u16_be(0) }
+    let body: Vec<u8> = []
+    for t in tables {
+        let own: Vec<u8> = if t.tag == GLYF { shapes.clone() } else { font[t.span.at..t.span.end()].to_vec() }
+        out.push_u32_be(t.tag.to_u32())
+        out.push_u32_be(0)
+        out.push_u32_be(if t.tag == LOCA { 0 } else { (12 + tables.len() * 16 + body.len()).to_u32() })
+        out.push_u32_be(if t.tag == LOCA { 0 } else { own.len().to_u32() })
+        if t.tag != LOCA { body.append_copy(own) }
+    }
+    out.push_bytes(body)
+    (out.into_vec(), code)
+}
+
+/// A font as PowerPoint packs it, without the "EOT" around it.
+priv fn express(font: Vec<u8>, blank_is_short: bool) -> Vec<u8> {
+    let (shapes, code) = streams_of(font, blank_is_short)
+    let (first, second, third) = (pack_stream(shapes), pack_stream([]), pack_stream(code))
+    let out: Vec<u8> = [3, 0, 0, 0]
+    for at in [10 + first.len(), 10 + first.len() + second.len()] { for k in 0u64..3 { out.push(((at >> (16 - 8 * k)) & 255).to_u8()) } }
+    out.append_copy(first)
+    out.append_copy(second)
+    out.append_copy(third)
+    out
+}
+
+/// Whether all glyphs of two fonts are the same.
+priv fn have_same_glyphs(a: Font, b: Font, count: u32) -> bool {
+    for g in 0u32..count {
+        if a.outline(Look {}, g) != b.outline(Look {}, g) || a.advance(Look {}, g) != b.advance(Look {}, g) { return false }
+    }
+    true
+}
+
+test "packed fonts of presentations have the glyphs that they had" {
+    provide { std.sys.Host } {
+        for blank_is_short in [true, false] {
+            let plain = small_font("composites")?
+            let .Some(before) = Font.open(plain.clone(), 0) else { assert false; return }
+            for flags in [4u32, 0x10000004] {
+                let .Some(after) = Font.open(unlock_font(eot(express(plain, blank_is_short), flags), "")?, 0) else { assert false; return }
+                assert have_same_glyphs(before, after, 12)
+            }
+        }
+        let .Some(noto) = open_bundled(0) else { assert false; return }
+        let .Some(after) = Font.open(unpack_express(express(noto.bytes().to_vec(), true))?, 0) else { assert false; return }
+        let glyphs = be16(noto.table("maxp") ?? [], 4) ?? 0
+        assert glyphs > 100
+        assert have_same_glyphs(noto, after, glyphs.to_u32())
+        assert after.glyph_of('A') == noto.glyph_of('A')
+    }
+}
+
+test "damaged packed fonts say so" {
+    provide { std.sys.Host, FontFiles.Nothing } {
+        let packed = express(small_font("composites")?, true)
+        // A font without the last stream has no instructions, which is fine.
+        for len in 0..be24(packed, 7) ?? 0 {
+            let said = try { let _ = unpack_express(packed[0..len])?; "" } catch { Error { message } => message }
+            assert !said.is_empty()
+        }
+        for at in 0..packed.len() * 2 {
+            let other = packed.clone()
+            other[at / 2] ^= if at % 2 == 0 { 0x10 } else { 0xff }
+            let font = try { unpack_express(other)? } catch { Error { .. } => [] }
+            if !font.is_empty() { assert read_all(font, 0) < 1_000_000 }
+        }
+        let said = try { let _ = unpack_express([7, 0, 0, 0, 0, 0, 10, 0, 0, 10])?; "" } catch { Error { message } => message }
+        assert said == "The font is compressed in a way that can't be read."
+    }
+}
+
+test "the numbers before the instructions of a glyph" {
+    // Small ones, those with a sign, and every other one the same.
+    let r = ExpressReader.of([5, 250, 7, 255, 3, 254, 1, 253, 0x80, 0, 250, 254, 0, 9, 251, 20, 252, 30, 31])
+    assert r.pushed(7) == [5, -7, 253, 501, -32768, -500, 9]
+    assert r.pushed(0) == []
+    let same = ExpressReader.of([9, 8, 251, 20, 252, 30, 31])
+    let all: Vec<i64> = [9, 8, 9, 20, 9, 20, 30, 20, 31, 20]
+    assert same.pushed(10) == all && !same.is_past
+    assert same.pushed(1) == [0i64] && same.is_past
+    let out: Vec<u8> = []
+    push_instructions([1, 2, 300, -1, 4], mut out)
+    assert out == [0x40, 2, 1, 2, 0x41, 2, 1, 44, 255, 255, 0x40, 1, 4]
+}
+
+test "the numbers that instructions share" {
+    // 3, then 3 more, 238 + 1 more, 238 * 8 + 2 more, 5 less, and 1000 less.
+    assert unpack_cvt([0, 6, 3, 3, 248, 1, 255, 0, 239, 5, 238, 0xfc, 0x18]) == [0, 3, 0, 6, 0, 245, 8, 101, 8, 96, 4, 120]
+}

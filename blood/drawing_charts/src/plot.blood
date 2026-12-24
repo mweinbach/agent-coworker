@@ -437,7 +437,6 @@ fn Pen.draw_bubbles(mut d: Pen, chart: Chart, mut p: Plotter, axes: GroupAxes, s
         if !(reach > 0.0 && reach < MAX_BUBBLE) { reach = if reach > 0.0 { MAX_BUBBLE } else { 0.0 } }
         let at = axes.frame.at(spot.along, spot.up)
         let look = chart.point_look(SeriesPlace { group: axes.group, series: s }, i)
-        if size < 0.0 { look.fill = Paint.Solid(drawing.WHITE) }
         if !d.afford(point_cost(look)) { return }
         let path = drawing.Path {}
         push_circle(mut path, Dot { at, r: std.f64.max(reach, 0.5) })

@@ -8,5 +8,6 @@ fn check_drawing_pictures() {
         reached(try drawing_pictures.decode(b"p", mut fonts))
         reached(try drawing_pictures.stored(b"p", mut fonts))
         reached(try drawing_pictures.to_page(b"p", mut fonts, mut pictures))
+        drawing_pictures.read_svg_glyphs(mut fonts, [])
     }
 }

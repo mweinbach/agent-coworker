@@ -1,0 +1,213 @@
+/// What a page says that its steps are.
+namespace slide_layout
+
+fn role_name(t: drawing.Tag) -> str {
+    let name: str = match t.role {
+        .Section => "Section", .Paragraph => "P", .Heading(n) => "H$n", .List(m) => if m == .Bullet { "Bullets" } else { "Numbers" }
+        .ListItem => "Item", .Label => "Label", .Table => "Table", .Row => "Row", .Cell => "Cell"
+        .HeaderCell(s) => match s { .Column => "ColumnHead", .Row => "RowHead", .Both => "Head" }
+        .Figure => "Figure", .Formula => "Formula", .Span => "Span", .Decoration => "Decoration", .PageHeader => "Header", .PageFooter => "Footer"
+        _ => "Other"
+    }
+    let out = name.clone()
+    if t.is_unsure { out.push("?") }
+    if !t.text.is_empty() { out.push("(${t.text})") }
+    if !t.language.is_empty() { out.push("@${t.language}") }
+    if t.columns > 1 || t.rows > 1 { out.push("${t.columns}x${t.rows}") }
+    out
+}
+
+/// A line for each group of steps with tags: the tags from the outside in, and the words right in it.
+fn read_tags(ops: [drawing.Op]) -> Vec<str> {
+    let out: Vec<str> = []
+    read_tags_in(ops, "", mut out)
+    out
+}
+
+fn read_tags_in(ops: [drawing.Op], around: str, mut out: Vec<str>) {
+    let words = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => words.push(run.text)
+            .Link(link) => words.push("<${link.url} ${link.text}>")
+            .Group(g) => {
+                if g.tags.is_empty() && !around.is_empty() && !drawing.has_tags(g.ops) { words.push(words_and_links(g.ops)) } else {
+                    let path = around.clone()
+                    for t in g.tags {
+                        if !path.is_empty() { path.push("/") }
+                        path.push(role_name(t))
+                    }
+                    if !words.is_empty() { out.push("$around: $words"); words = "" }
+                    read_tags_in(g.ops, path, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+    if !drawing.has_tags(ops) || !words.is_empty() { out.push("$around: $words") }
+}
+
+fn words_and_links(ops: [drawing.Op]) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => out.push(run.text)
+            .Link(link) => out.push("<${link.url} ${link.text}>")
+            .Group(g) => out.push(words_and_links(g.ops))
+            _ => {}
+        }
+    }
+    out
+}
+
+fn lay_out_shapes(slides: [str]) -> drawing.LaidOut fails { office_files.Error } {
+    let deck = deck_with(slides)?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let drawer = bundled()
+        drawer.lay_out(mut deck, drawing.PageSelection.all())?
+    }
+}
+
+/// Without what is the same everywhere: the decoration behind, and the section of the slide.
+fn read_slide(shapes: str) -> str fails { office_files.Error } {
+    let all = lay_out_shapes([shapes.clone()])?
+    std.text.join([line.replace("Section/", "") for line in read_tags(all.pages[0].page.ops) if !line.ends_with("Decoration: ")], "\n")
+}
+
+fn with_role(shape: str, kind: str) -> str { shape.replace("<p:nvPr/>", "<p:nvPr><p:ph type=\"$kind\"/></p:nvPr>") }
+fn described(shape: str, about: str) -> str { shape.replace("<p:cNvPr ", "<p:cNvPr descr=\"$about\" ") }
+fn decorative(shape: str) -> str { shape.replace("/><p:cNvSpPr/>", "><a:extLst><a:ext uri=\"{C183D7F6-B498-43B3-948B-1728B52AA6E4}\"><adec:decorative xmlns:adec=\"http://schemas.microsoft.com/office/drawing/2017/decorative\" val=\"1\"/></a:ext></a:extLst></p:cNvPr><p:cNvSpPr/>") }
+
+fn item(level: u64, bullet: str, text: str) -> str { "<a:p><a:pPr lvl=\"$level\">$bullet</a:pPr><a:r><a:rPr sz=\"1000\"/><a:t>$text</a:t></a:r></a:p>" }
+const DOT: str = "<a:buChar char=\"•\"/>"
+const COUNTED: str = "<a:buAutoNum type=\"arabicPeriod\"/>"
+const GREEN: str = "<a:solidFill><a:srgbClr val=\"00FF00\"/></a:solidFill>"
+
+test "a title is a heading, and lists have their levels" {
+    let title = with_role(shape_at("3", place_of(10.0, 10.0, 300.0, 40.0), "", "<a:bodyPr/>${paragraph("Plan")}"), "title")
+    let body = "<a:bodyPr/>${item(0, "<a:buNone/>", "First")}${item(0, DOT, "a")}${item(1, COUNTED, "b")}${item(1, COUNTED, "c")}<a:p/>${item(0, DOT, "d")}${item(0, COUNTED, "e")}${item(0, "<a:buNone/>", "Last")}"
+    let lines = read_slide("${shape_at("2", place_of(10.0, 60.0, 300.0, 200.0), GREEN, body)}$title")?
+    assert lines == std.text.join([
+        "P: First",
+        "Bullets/Item/Label: •", "Bullets/Item/P: a",
+        "Bullets/Item/Numbers/Item/Label: 1.", "Bullets/Item/Numbers/Item/P: b", "Bullets/Item/Numbers/Item/Label: 2.", "Bullets/Item/Numbers/Item/P: c",
+        "Bullets/Item/Label: •", "Bullets/Item/P: d",
+        "Numbers/Item/Label: 1.", "Numbers/Item/P: e",
+        "P: Last",
+        "H1: Plan",
+    ], "\n")
+}
+
+test "the title is read first, and parts of a list go on" {
+    let title = with_role(shape_at("3", place_of(10.0, 10.0, 300.0, 40.0), "", "<a:bodyPr/>${paragraph("Plan")}${paragraph("B")}"), "ctrTitle")
+    let body = "<a:bodyPr/>${item(0, DOT, "a")}${item(0, DOT, "b")}"
+    let all = lay_out_shapes(["${shape_at("2", place_of(10.0, 60.0, 300.0, 200.0), "", body)}$title"])?
+    // The section, the text of the shapes in it, and the group that places each text.
+    let .Group(section) = all.pages[0].page.ops[1] else { assert false; return }
+    let tags: Vec<Vec<drawing.Tag>> = []
+    for op in section.ops { if op is .Group(shape) { for one in shape.ops { if one is .Group(text) { for step in text.ops { if step is .Group(own) { tags.push(own.tags.clone()) } } } } } }
+    let numbers: Vec<Vec<u64>> = [[t.id for t in one] for one in tags]
+    assert numbers.len() == 6
+    assert numbers[0][0] == numbers[2][0] && numbers[0][1] != numbers[2][1] && numbers[0][1] == numbers[1][1]
+    assert tags[4][0].order == -1 && numbers[4][0] == numbers[5][0]
+}
+
+test "pictures, lines and boxes say what they show" {
+    let box = shape_at("2", place_of(10.0, 10.0, 30.0, 40.0), GREEN, "")
+    let words = shape_at("4", place_of(10.0, 10.0, 90.0, 40.0), GREEN, "<a:bodyPr/>${paragraph("In a box")}")
+    assert read_slide(box)? == std.text.join(["Decoration?: "], "\n")
+    assert read_slide(described(box, "A green box"))? == std.text.join(["Figure(A green box): "], "\n")
+    assert read_slide(decorative(box))? == ""
+    assert read_slide(decorative(described(box, "A green box")))? == ""
+    assert read_slide(words)? == std.text.join(["P: In a box"], "\n")
+    assert read_slide(described(words, "A note"))? == std.text.join(["Figure(A note): ", "P: In a box"], "\n")
+    let picture = "<p:pic><p:nvPicPr><p:cNvPr id=\"5\" name=\"Dog.jpg\" title=\"Dog\" descr=\"It sleeps\"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"rId7\"/></p:blipFill><p:spPr>${place_of(1.0, 1.0, 9.0, 9.0)}<a:prstGeom prst=\"rect\"/></p:spPr></p:pic>"
+    assert read_slide(picture)? == std.text.join(["Figure(Dog: It sleeps): "], "\n")
+    assert read_slide(picture.replace("title=\"Dog\" descr=\"It sleeps\"", ""))? == std.text.join(["Figure: "], "\n")
+}
+
+test "a group with a description is one picture" {
+    let inner = "${shape_at("5", place_of(10.0, 10.0, 90.0, 40.0), GREEN, "<a:bodyPr/>${paragraph("Boss")}")}"
+    let group = "<p:grpSp><p:nvGrpSpPr><p:cNvPr id=\"40\" name=\"Group\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr>${place_of(10.0, 10.0, 90.0, 40.0)}</p:grpSpPr>$inner</p:grpSp>"
+    assert read_slide(group)? == std.text.join(["P: Boss"], "\n")
+    let lines = read_slide(group.replace("name=\"Group\"", "name=\"Group\" descr=\"Who leads whom\""))?
+    assert lines == std.text.join(["Figure(Who leads whom): Boss"], "\n")
+}
+
+fn table_cell(text: str, more: str) -> str { "<a:tc$more><a:txBody><a:bodyPr/>${if text == "" { "<a:p/>" } else { paragraph(text) }}</a:txBody></a:tc>" }
+
+fn table_frame(about: str, properties: str) -> str {
+    let hidden = table_cell("", " hMerge=\"1\"")
+    let rows = "<a:tr h=\"254000\">${table_cell("City", "")}${table_cell("Size", " gridSpan=\"2\"")}$hidden</a:tr><a:tr h=\"254000\">${table_cell("Bonn", "")}${table_cell("", "")}${table_cell("7", "")}</a:tr>"
+    "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"6\" name=\"Table\"$about/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>${place_of(10.0, 10.0, 300.0, 40.0).replace("a:xfrm", "p:xfrm")}<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/table\"><a:tbl><a:tblPr$properties/><a:tblGrid><a:gridCol w=\"1270000\"/><a:gridCol w=\"1270000\"/><a:gridCol w=\"1270000\"/></a:tblGrid>$rows</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+}
+
+test "tables have rows, header cells and joined cells" {
+    assert read_slide(table_frame("", " firstRow=\"1\""))? == std.text.join([
+        "Table/Row/ColumnHead/P: City", "Table/Row/ColumnHead2x1/P: Size", "Table/Row/Cell/P: Bonn", "Table/Row/Cell: ", "Table/Row/Cell/P: 7",
+    ], "\n")
+    assert read_slide(table_frame(" descr=\"Cities\"", " firstRow=\"1\" firstCol=\"1\""))?.split("\n").slice(0, 3) == [
+        "Table(Cities)/Row/Head/P: City", "Table(Cities)/Row/ColumnHead2x1/P: Size", "Table(Cities)/Row/RowHead/P: Bonn",
+    ]
+    assert read_slide(table_frame("", ""))?.split("\n")[0] == "Table/Row/Cell/P: City"
+}
+
+test "every slide has its number, date and footer as such" {
+    let number = with_role(shape_at("3", place_of(10.0, 10.0, 300.0, 40.0), GREEN, "<a:bodyPr/><a:p><a:fld id=\"{1}\" type=\"slidenum\"><a:t>9</a:t></a:fld></a:p>"), "sldNum")
+    assert read_slide(number)? == std.text.join(["Footer: 1"], "\n")
+}
+
+fn with_link(shape: str, tip: str) -> str {
+    let click = "<a:hlinkClick xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"\"$tip action=\"ppaction://hlinkshowjump?jump=nextslide\"/>"
+    shape.replace("/><p:cNvSpPr/>", ">$click</p:cNvPr><p:cNvSpPr/>")
+}
+
+test "links say what they are called" {
+    let box = described(shape_at("2", place_of(10.0, 10.0, 30.0, 40.0), GREEN, ""), "An arrow")
+    let words = shape_at("2", place_of(10.0, 10.0, 90.0, 40.0), "", "<a:bodyPr/>${paragraph("Go")}${paragraph("on")}")
+    let to = "#${slide_part(2)}"
+    assert read_tags(lay_out_shapes([with_link(box, ""), ""])?.pages[0].page.ops)[1] == "Section/Figure(An arrow): <$to An arrow>"
+    assert read_tags(lay_out_shapes([with_link(box, " tooltip=\"Next\""), ""])?.pages[0].page.ops)[1] == "Section/Figure(An arrow): <$to Next>"
+    assert read_tags(lay_out_shapes([with_link(words, ""), ""])?.pages[0].page.ops)[1] == "Section: <$to Go on>"
+}
+
+fn spoken(language: str, text: str) -> str { "<a:p><a:r><a:rPr lang=\"$language\" sz=\"1000\"/><a:t>$text</a:t></a:r></a:p>" }
+
+test "the language of a file is that of most words, and others are named" {
+    let one = shape_at("2", place_of(10.0, 10.0, 300.0, 40.0), "", "<a:bodyPr/>${spoken("en-US", "Hello")}${spoken("de-CH", "Ein langer Satz auf Deutsch")}")
+    let two = shape_at("2", place_of(10.0, 10.0, 300.0, 40.0), "", "<a:bodyPr/>${spoken("de-CH", "Noch einer")}${spoken("x-none", "123")}")
+    let all = lay_out_shapes([one, two])?
+    assert all.language == "de-CH"
+    assert read_tags(all.pages[0].page.ops).slice(1, 3) == ["Section/P@en-US: Hello", "Section/P: Ein langer Satz auf Deutsch"]
+    assert read_tags(all.pages[1].page.ops).slice(1, 3) == ["Section/P: Noch einer", "Section/P: 123"]
+    assert lay_out_shapes([shape_at("2", place_of(10.0, 10.0, 300.0, 40.0), "", "<a:bodyPr/>${paragraph("Hello")}")])?.language == ""
+}
+
+test "each slide has a line in the outline" {
+    let title = with_role(shape_at("3", place_of(10.0, 10.0, 300.0, 40.0), "", "<a:bodyPr/>${paragraph("The  plan")}${paragraph("for us")}"), "title")
+    let all = lay_out_shapes([title, ""])?
+    let lines = [p.page.bookmarks[0].title.clone() for p in all.pages]
+    assert lines == ["The plan for us", "Slide 2"]
+}
+
+test "an equation is read among the words" {
+    let math = drawing_math.parse_latex("\\frac{a}{2}")?
+    let own = "<a14:m xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\">${math.to_xml(drawing_math.XmlLook { flavor: .Slide })}</a14:m>"
+    let body = "<a:bodyPr/><a:p><a:r><a:rPr sz=\"1000\"/><a:t>So </a:t></a:r>$own<a:r><a:rPr sz=\"1000\"/><a:t> is half.</a:t></a:r></a:p>"
+    let lines = read_slide(shape_at("2", place_of(10.0, 10.0, 300.0, 40.0), "", body))?
+    assert lines == std.text.join(["P: So ", "P/Formula(${math.to_text()}): a2", "P: \u{2060} is half."], "\n")
+}
+
+test "pages with tags look the same" {
+    let shapes = "${described(shape_at("2", place_of(10.0, 10.0, 90.0, 40.0), GREEN, "<a:bodyPr/>${item(0, DOT, "In a box")}"), "A box")}${table_frame("", " firstRow=\"1\"")}"
+    let plain = draw_shapes(shapes)?
+    let tagged = lay_out_shapes([shapes])?
+    assert drawing.has_tags(tagged.pages[0].page.ops) && !drawing.has_tags(plain.page.ops)
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = bundled().fonts
+        let none = drawing.Pictures.new()
+        let a = drawing_text.page_to_picture(mut fonts, plain.page, none, drawing_raster.Options {})?
+        let b = drawing_text.page_to_picture(mut fonts, tagged.pages[0].page, none, drawing_raster.Options {})?
+        assert a.rgba == b.rgba
+    }
+}

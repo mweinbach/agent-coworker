@@ -391,6 +391,24 @@ test "a JPEG is stored as it is, without its notes" {
     }
 }
 
+test "a JPEG has its color profile next to it, once for all of them" {
+    let pictures = drawing.Pictures.new()
+    let ops: Vec<drawing.Op> = []
+    for level in [10u8, 20] {
+        let bytes = test_jpeg(camera_notes(1))?
+        let picture = plain_picture(32, 16, [level, 0, 0, 255])
+        let id = pictures.add(drawing.StoredPicture { picture, source: .Jpeg, original: bytes, profile: b"what the colors mean".to_vec() })
+        ops.push(.Picture(drawing.PictureOp { picture: id, rect: drawing.Rect.new(0.0, 0.0, 50.0, 25.0) }))
+    }
+    let pdf = read_pdf(write(one_page(ops), pictures, TestFonts {}, mut NoShadows {}, Info {})?)?
+    let (found, profiles): (u64, u64) = (0, 0)
+    pdf.objects.for_each() { _, o =>
+        if after_name(o.dict, "ICCBased").is_some() { found += 1 }
+        if number_after(o.dict, "N") == .Some(3) && after_name(o.dict, "Length").is_some() && after_name(o.dict, "First").is_none() { profiles += 1 }
+    }
+    assert found == 2 && profiles == 1
+}
+
 test "pictures without a loss are the same when they are read" {
     let looks: Vec<drawing.Picture> = [plain_picture(5, 3, [1, 2, 3, 255]), plain_picture(1, 1, [9, 9, 9, 0])]
     // Gray, a few colors, and many colors with and without alpha.
@@ -510,4 +528,15 @@ test "a thousand pages with tags, bookmarks and the same picture" {
     assert pdf.text(pdf.pages()[999]).starts_with("page 999 lin")
     // About 60 bytes for a line with its tag.
     assert made.len() < 600_000
+}
+
+/// The way of mixing is named before the group, and taken back after it.
+test "a group that mixes with the page says so" {
+    let square: drawing.Op = .Path(drawing.PathOp { path: triangle(0.0, 0.0, 50.0), fill: .Some(.Solid(drawing.Color.rgb(0, 0, 255))) })
+    let mixed = write_ops_of([.Group(drawing.GroupOp { blend: .ColorBurn, ops: [square.clone()] }), square.clone()], TestFonts {})?
+    let pdf = read_pdf(mixed)?
+    assert (pdf.count("BM", "ColorBurn"), pdf.count("BM", "Normal")) == (1, 1)
+    assert find_bytes(mixed, "/S/Transparency", 0).is_some()
+    let plain = write_ops_of([.Group(drawing.GroupOp { ops: [square.clone()] }), square], TestFonts {})?
+    assert find_bytes(plain, "/S/Transparency", 0).is_none() && find_bytes(plain, "/BM/", 0).is_none()
 }

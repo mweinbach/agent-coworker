@@ -6,12 +6,29 @@ pub const MAX_SHAPES: u64 = 20000
 /// Whether an element of a tree of shapes is one: a shape, picture, line, group or frame.
 pub fn is_shape(e: Element) -> bool { e.is("sp") || e.is("pic") || e.is("cxnSp") || e.is("grpSp") || e.is("graphicFrame") }
 
-/// Whether a branch of `mc:AlternateContent` has shapes that can be drawn.
+/// Marks the picture of a chart in `mc:Fallback` as one that `slide_edit` drew. The chart itself is better then, as it follows
+/// changes of the colors and fonts of the deck.
+pub const OWN_PICTURE: str = "{7E2B6C5D-3F0A-4C1E-9A57-6D0C2B8F4E31}"
+
+/// Whether a chart of the newer kinds has a picture from PowerPoint next to it.
+fn has_foreign_picture(branch: Element) -> bool {
+    let .Some(block) = branch.parent() else { return false }
+    let .Some(fallback) = block.child("Fallback") else { return false }
+    let next = fallback.first()
+    while next is .Some(e) {
+        if e.path(["nvPicPr", "cNvPr", "extLst", "ext"]) is .Some(mark) { if mark.attr_is("uri", OWN_PICTURE) { return false } }
+        next = e.next()
+    }
+    has_drawable_picture(fallback)
+}
+
+/// Whether a branch of `mc:AlternateContent` has shapes that can be drawn. A chart of the newer kinds is only drawn when there
+/// is no picture of it from PowerPoint.
 pub fn can_draw(branch: Element) -> bool {
     let next = branch.first()
     while next is .Some(e) {
         if e.is("graphicFrame") {
-            if e.path(["graphic", "graphicData"]) is .Some(data) { if data.attr("uri") is .Some(uri) { if !uri.contains("chartex") { return true } } }
+            if e.path(["graphic", "graphicData"]) is .Some(data) { if data.attr("uri") is .Some(uri) { if !uri.contains("chartex") || !has_foreign_picture(branch) { return true } } }
         } else if is_shape(e) { return true }
         next = e.next()
     }
@@ -23,9 +40,26 @@ pub fn can_draw(branch: Element) -> bool {
 fn alternative(e: Element) -> Option<Element> {
     let fallback = e.child("Fallback")
     let .Some(choice) = e.child("Choice") else { return fallback }
-    if can_draw(choice) { return .Some(choice) }
-    let has_picture = if fallback is .Some(own) { has_drawable_picture(own) } else { false }
-    if !has_picture && choice.child("graphicFrame").is_some() { .Some(choice) } else { fallback }
+    if can_draw(choice) { .Some(choice) } else { fallback }
+}
+
+fn is_newer_frame(e: Element) -> bool {
+    if !e.is("graphicFrame") { return false }
+    let .Some(data) = e.path(["graphic", "graphicData"]) else { return false }
+    (data.attr("uri") ?? "").contains("chartex")
+}
+
+/// The frame with a chart of the kinds since Office 2016 that a shape is, or that a picture stands in for.
+pub fn newer_chart(e: Element) -> Option<Element> {
+    if is_newer_frame(e) { return .Some(e) }
+    let branch = e.parent()?
+    if !branch.is("Fallback") { return .None }
+    let next = branch.parent()?.child("Choice")?.first()
+    while next is .Some(own) {
+        if is_newer_frame(own) { return .Some(own) }
+        next = own.next()
+    }
+    .None
 }
 
 fn has_drawable_picture(branch: Element) -> bool {

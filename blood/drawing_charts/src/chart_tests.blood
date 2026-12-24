@@ -242,8 +242,8 @@ test "a pie of the small slices is next to the large one" {
 
 test "kinds without a drawing say so" {
     let data = series_xml(0, "", named("a|b", "3|4"))
-    let surface = see_xml(chart_xml("<c:surfaceChart>$data$AXES</c:surfaceChart>${usual_axes()}", ""))?
-    assert surface.notes == ["Surface charts are not drawn."]
+    let both = see_xml(chart_xml("<c:surfaceChart>$data$AXES</c:surfaceChart>${column_chart(data, "")}${usual_axes()}", ""))?
+    assert both.notes == ["A surface chart is not drawn together with other charts."]
     let deep = see_xml(chart_xml("${column_chart(data, "").replace("barChart", "bar3DChart")}${usual_axes()}", ""))?
     assert deep.notes == ["3-D charts are drawn flat."] && deep.shapes(0).len() == 2
     let drawn_on = chart_xml("${column_chart(data, "")}${usual_axes()}", "").replace("</c:chartSpace>", "<c:userShapes r:id=\"rId1\"/></c:chartSpace>")
@@ -353,4 +353,35 @@ test "the first long label of many stays within the chart" {
     let seen = see_xml(chart_xml("${column_chart(series_xml(0, "", named(names, values)), "")}${usual_axes()}", ""))?
     assert seen.texts().any { t => t.contains("Category") }
     for t in seen.all { assert t.text == "" || t.box.x >= -0.5 && t.box.x + t.box.w <= 400.5 }
+}
+
+/// What is written, with `^` after text that stands upright and `>` after text that is turned to the right.
+fn ways_of(ops: [drawing.Op], by: drawing.Transform) -> str {
+    let out = ""
+    for op in ops {
+        match op {
+            .Glyphs(run) => {
+                let (a, b) = (by.apply(drawing.Point.at(0.0, 0.0)), by.apply(drawing.Point.at(1.0, 0.0)))
+                let is_right = (b.x - a.x).abs() < 0.001 && b.y > a.y
+                if !run.text.trim().is_empty() { out.push("${run.text.trim()}${if is_right { ">" } else { "^" }}") }
+            }
+            .Group(g) => out.push(ways_of(g.ops, g.transform.then(by)))
+            _ => {}
+        }
+    }
+    out
+}
+
+test "East Asian characters stand upright in the title of an axis that goes down" {
+    for (way, wanted) in [("rot=\"0\" vert=\"eaVert\"", "ab>東^「>"), ("rot=\"0\" vert=\"wordArtVert\"", "a^b^東^「>")] {
+        let title = "<c:title><c:tx><c:rich><a:bodyPr $way/><a:p><a:r><a:t>ab東「</a:t></a:r></a:p></c:rich></c:tx></c:title>"
+        let chart = chart_from(chart_xml("${column_chart(series_xml(0, "", named("x|y", "4|9")), "")}${category_axis_xml("")}${value_axis_xml("", title)}", ""))?
+        provide { drawing_fonts.FontFiles.Nothing } {
+            let pen = Pen.new(drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()))
+            let ops: Vec<drawing.Op> = []
+            pen.begin(std.u64.MAX)
+            pen.draw(chart, drawing.Rect.new(0.0, 0.0, 400.0, 300.0), mut ops)
+            assert ways_of(ops, drawing.Transform.identity()).contains(wanted)
+        }
+    }
 }

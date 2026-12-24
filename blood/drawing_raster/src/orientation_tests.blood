@@ -51,3 +51,14 @@ test "a picture is turned the way a viewer of photos does it" {
         for i in 0..6 { assert made.rgba[i * 4] == rows[i] && made.rgba[i * 4 + 3] == 255 }
     }
 }
+
+test "another photo takes the turn of its own camera, and what somebody turned by hand stays" {
+    let (plain, side, mirror) = (Orientation {}, Orientation { degrees: 90 }, Orientation { mirrored: true })
+    assert turned_for(side, plain, 0.0, false) == Turned { degrees: 90.0, swaps_sides: true }
+    assert turned_for(plain, side, 90.0, false) == Turned { swaps_sides: true }
+    assert turned_for(plain, mirror, 0.0, true) == Turned {}
+    assert turned_for(side, side, 90.0, false) == Turned { degrees: 90.0 }
+    assert turned_for(side, plain, 30.0, false) == Turned { degrees: 120.0, swaps_sides: true }
+    // Clockwise turns the other way in a mirror.
+    assert turned_for(side, plain, 30.0, true) == Turned { degrees: 300.0, mirrored: true, swaps_sides: true }
+}

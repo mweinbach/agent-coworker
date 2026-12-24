@@ -81,6 +81,7 @@ fn draw_margin_text(
     paper: Paper
     book: sheet_model.Workbook
     facts: MarginFacts
+    has_tags: bool
     mut fonts: drawing_text.TextFonts
     mut out: Vec<drawing.Op>
 ) needs { drawing_fonts.FontFiles } {
@@ -138,6 +139,8 @@ fn draw_margin_text(
         let options = drawing_text.ParagraphOptions { width: .Some(paper.width - paper.left - paper.right), align: aligns[i] }
         let layout = drawing_text.layout_paragraph(mut fonts, parts[i], options)
         let y = if place == .Header { HEADER_MARGIN } else { paper.height - HEADER_MARGIN - layout.height }
-        layout.draw(drawing.Point.at(paper.left, y), mut out)
+        let ops: Vec<drawing.Op> = []
+        layout.draw(drawing.Point.at(paper.left, y), mut ops)
+        if has_tags { out.push(drawing.tagged([drawing.Tag.of(if place == .Header { .PageHeader } else { .PageFooter })], ops)) } else { out.append_move(ops) }
     }
 }

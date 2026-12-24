@@ -1,0 +1,51 @@
+/// Letters that are drawings with several colors.
+namespace documents
+
+/// The font "Drawn", whose letters are red squares with a blue circle, as SVG.
+fn drawn_letters() -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("drawn.ttf", office_fixtures.bytes("interop/drawing_text/drawn.ttf")?)
+    files
+}
+
+fn drawn_fonts() -> drawing_text.TextFonts needs { drawing_fonts.FontFiles } { drawing_text.TextFonts.new(drawing_fonts.FontBook.new(drawing_fonts.list_fonts("drawn.ttf"))) }
+
+/// How many pixels are red and how many are blue.
+fn red_and_blue(p: drawing.Picture) -> (u64, u64) {
+    let (red, blue) = (0u64, 0u64)
+    for i in 0..p.width * p.height {
+        let (r, g, b) = (p.rgba[i * 4], p.rgba[i * 4 + 1], p.rgba[i * 4 + 2])
+        if r > 230 && g < 30 && b < 30 { red += 1 }
+        if b > 230 && g < 30 && r < 30 { blue += 1 }
+    }
+    (red, blue)
+}
+
+/// Whether a PDF has a font whose letters are drawn, which its packed objects say.
+fn has_drawn_font(pdf: [u8]) -> bool {
+    let (start, word) = (b"stream\n", b"/Type3")
+    let from: u64 = 0
+    loop {
+        let at = std.bytes.find(pdf, from, pdf.len, start) + start.len
+        if at + 2 >= pdf.len { return false }
+        from = at
+        // A stream of zlib starts with two bytes of its own.
+        if pdf[at] != 0x78 { continue }
+        let found = try std.compress.deflate.inflate_consumed(pdf[at + 2..pdf.len], std.compress.deflate.Options {}, std.compress.deflate.WINDOW)
+        if found is .Ok(one) { if std.bytes.find(one.bytes, 0, one.bytes.len(), word) < one.bytes.len() { return true } }
+    }
+}
+
+test "letters that are SVG have their colors on pages and in a PDF" {
+    let files = provide { std.sys.SystemFs } { drawn_letters()? }
+    provide { std.tasks.PoolTasks, drawing_fonts.FontFiles.Memory(files) } {
+        let file = with_body("<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Drawn\" w:hAnsi=\"Drawn\"/><w:sz w:val=\"96\"/></w:rPr><w:t>AAA</w:t></w:r></w:p>")?
+        let fonts = drawn_fonts()
+        let l = Layout.new(mut fonts, open(file)?, doc_layout.Options {})
+        let .Some(page) = l.page_png(mut fonts, 0, 1.0, quiet())? else { assert false; return }
+        let (red, blue) = red_and_blue(drawing_raster.decode(page.png)?)
+        assert red > 100 && blue > 100
+        let pdf = to_pdf(mut fonts, file, "a.docx", "all", quiet())?.bytes
+        assert has_drawn_font(pdf)
+    }
+}

@@ -134,3 +134,17 @@ test "huge equations take a short time" {
     for _ in 0..20 { wide.push(r"}\right)") }
     assert is_drawable(set_latex(wide)?)
 }
+
+test "digits of Arabic make numbers, and its comma has a space after it" {
+    let b = set_latex("٢س+٣٫١٤")?
+    let all = shown(b.ops)
+    // The number in front of a letter stays in front of it, and one with a decimal separator is one.
+    assert all.len() == 4
+    assert all[0].0 == "٢" && all[1].0 == "س" && all[3].0 == "٣٫١٤"
+    let with_comma = set_latex("٣،٤")?
+    let with_point = set_latex("٣٫٤")?
+    assert shown(with_comma.ops).len() == 3
+    assert shown(with_point.ops).len() == 1
+    // Persian digits, those of Hindi, and wide ones.
+    for text in ["۱۲۳", "१२३", "１２３"] { assert shown(set_latex(text)?.ops).len() == 1 }
+}

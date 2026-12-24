@@ -41,6 +41,7 @@
 /// - Text in a cell that is joined with the one to its left is put at the end of that one. Rust loses it.
 /// - Restrictions of the author are read, and [[wml.Parts.protection]] writes them. Rust doesn't know them.
 /// - A style with `w:default="false"` or `"off"` isn't the default one.
+/// - A drawing on its side has the room that the text leaves for it, and its own sides before it's turned.
 namespace doc_files
 
 /// Why something can't be done, in words for the user.

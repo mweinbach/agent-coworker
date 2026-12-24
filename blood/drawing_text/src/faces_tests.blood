@@ -107,3 +107,64 @@ test "characters stand upright in a column, and Latin words and brackets lie" {
         assert fonts.stand_up(steps) == steps
     }
 }
+
+test "stacked letters stand, and Japanese brackets and long marks are turned" {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("a.ttf", font_of("Text", ['(', 'a', 0x3001, 0x300c, 0x3063, 0x30fc, 0x4e2d, 0xff70]))
+    provide { drawing_fonts.FontFiles.Memory(files) } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.new(drawing_fonts.list_fonts("a.ttf")))
+        // A font for columns is the same font.
+        let layout = layout_paragraph(mut fonts, [TextRun { text: "a\n(\n\u{4e2d}\n\u{300c}\n\u{30fc}\n\u{ff70}", style: TextStyle { family: "@Text", size: 20.0 } }], ParagraphOptions {})
+        let ops: Vec<drawing.Op> = []
+        layout.draw(drawing.Point.at(5.0, 50.0), mut ops)
+        let said = ""
+        for op in fonts.stack_up(ops) {
+            match op {
+                .Glyphs(run) => {
+                    assert fonts.book.get(run.face).family == "Text"
+                    said.push(run.text)
+                }
+                .Group(g) => {
+                    let .Glyphs(run) = g.ops[0] else { continue }
+                    let (a, b) = (g.transform.apply(drawing.Point.at(0.0, 0.0)), g.transform.apply(drawing.Point.at(1.0, 0.0)))
+                    assert (b.x - a.x).abs() < 0.001 && (b.y - a.y - 1.0).abs() < 0.001
+                    said.push("<${run.text}>")
+                }
+                _ => {}
+            }
+        }
+        assert said == "a(\u{4e2d}<\u{300c}><\u{30fc}>\u{ff70}"
+    }
+}
+
+/// What fonts keep that could grow with each document.
+fn kept(f: TextFonts) -> [u64; 6] { [f.places.len(), f.own_places.len(), f.shapers.len(), f.maps.len(), f.recent.len(), f.pictures.len()] }
+
+test "a thousand documents with fonts of their own leave nothing behind" {
+    let files = std.BTreeMap.new<str, Vec<u8>>()
+    files.insert("later.ttf", font_of("Later", ['A']))
+    provide { drawing_fonts.FontFiles.Memory(files) } {
+        let fonts = TextFonts.new(drawing_fonts.FontBook.new(drawing_fonts.list_fonts("later.ttf")))
+        let (one, two) = (font_of("One", ['A', 'B']), font_of("Two", ['B']))
+        let after_first: [u64; 6] = [0; 6]
+        let old = drawing.FaceId { at: 0 }
+        for round in 0u64..1000 {
+            fonts.embed("Mine", drawing_fonts.PLAIN, if round % 2 == 0 { one } else { two }, "")?
+            fonts.embed("Yours", drawing_fonts.BOLD, two, "")?
+            assert drawn_with(mut fonts, "Mine", "AB") == (if round % 2 == 0 { "Mine(AB)" } else { "Noto Sans(A)Mine(B)" })
+            assert drawn_with(mut fonts, "Yours", "B") == "Yours(B)"
+            let mine = fonts.book.face("Mine", drawing_fonts.PLAIN)
+            assert mine != old && fonts.book.current(mine) == mine
+            // A face of the document before is a plain one now, also when text is still asked of it.
+            assert fonts.book.current(old).at == 0 && fonts.book.get(old).family == "Noto Sans"
+            assert fonts.place_of(old) == fonts.place_of(drawing.FaceId { at: 0 })
+            old = mine
+            // A font that is installed can be read in the middle of all that.
+            if round == 1 { assert drawn_with(mut fonts, "Later", "A") == "Later(A)" }
+            fonts.drop_embedded()
+            if round == 2 { after_first = kept(fonts) }
+            if round > 2 { assert kept(fonts) == after_first }
+        }
+        assert drawn_with(mut fonts, "Later", "A") == "Later(A)"
+    }
+}

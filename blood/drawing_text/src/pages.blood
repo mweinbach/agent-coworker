@@ -41,14 +41,41 @@ pub fn pages_to_pdf(
 
 fn picture_key(face: drawing.FaceId, glyph: u32) -> u64 { ((face.at & 0xffff_ffff) << 32) | glyph.to_u64() }
 
+/// The first key of a face of a document.
+const FIRST_OWN_KEY: u64 = 0x8000_0000_0000_0000
+
+fn size_of(p: drawing_fonts.GlyphPicture) -> u64 { match p.data { .Png(bytes) => bytes.len(), .Pixels(picture) => picture.rgba.len() } }
+
 /// Reads the glyphs that are pictures, such as emoji, from the files of their fonts. Drawing can't read files, so do this before
 /// `ops` are drawn with these fonts. The functions for pages do it themselves.
+///
+/// Glyphs that are SVG files need more than that: call `drawing_pictures.read_svg_glyphs` before, which gives them to
+/// [[TextFonts.keep_picture]].
 pub fn TextFonts.read_pictures(mut f: TextFonts, ops: [drawing.Op]) needs { drawing_fonts.FontFiles } {
-    if f.picture_bytes > MAX_PICTURE_BYTES {
-        f.pictures = std.BTreeMap.new<u64, Option<drawing_fonts.GlyphPicture>>()
-        f.picture_bytes = 0
-    }
+    f.make_room()
     f.read_pictures_of(ops, 0)
+}
+
+/// Forgets the pictures of glyphs if there are too many. Pictures for the same page have to be read after this.
+pub fn TextFonts.make_room(mut f: TextFonts) {
+    if f.picture_bytes <= MAX_PICTURE_BYTES { return }
+    f.pictures = std.BTreeMap.new<u64, Option<drawing_fonts.GlyphPicture>>()
+    f.picture_bytes = 0
+}
+
+/// Whether it's known what the picture of a glyph is, or that it has none.
+pub fn TextFonts.knows_picture(f: TextFonts, face: drawing.FaceId, glyph: u32) -> bool { f.pictures.contains(picture_key(face, glyph)) }
+
+/// Keeps the picture of a glyph that somebody else has made. None means that its outline is right. Without room for it, it's
+/// not kept, and the glyph has its outline.
+pub fn TextFonts.keep_picture(mut f: TextFonts, face: drawing.FaceId, glyph: u32, move picture: Option<drawing_fonts.GlyphPicture>) {
+    let key = picture_key(face, glyph)
+    if f.pictures.contains(key) { return }
+    if picture is .Some(p) {
+        if f.picture_bytes + size_of(p) > MAX_PICTURE_BYTES { return }
+        f.picture_bytes += size_of(p)
+    }
+    f.pictures.insert(key, move picture)
 }
 
 fn TextFonts.read_pictures_of(mut f: TextFonts, ops: [drawing.Op], depth: u64) needs { drawing_fonts.FontFiles } {
@@ -63,7 +90,7 @@ fn TextFonts.read_pictures_of(mut f: TextFonts, ops: [drawing.Op], depth: u64) n
                     if f.pictures.contains(key) { continue }
                     let found = f.book.picture(run.face, g.id)
                     if found.is_none() && has_colors { found = picture_in_colors(f.book, run.face, g.id, run.color) }
-                    if found is .Some(p) { f.picture_bytes += match p.data { .Png(bytes) => bytes.len(), .Pixels(picture) => picture.rgba.len() } }
+                    if found is .Some(p) { f.picture_bytes += size_of(p) }
                     f.pictures.insert(key, move found)
                 }
             }
@@ -75,14 +102,17 @@ fn TextFonts.read_pictures_of(mut f: TextFonts, ops: [drawing.Op], depth: u64) n
 }
 
 /// Pixels for the size of the font, when glyphs with colors become pictures. That's sharp for letters of an inch in print.
-const COLOR_GLYPH_PIXELS: f64 = 256.0
+pub const COLOR_GLYPH_PIXELS: f64 = 256.0
 
 /// The picture of a glyph with its own colors. Parts with the color of the text have that of the first text with the glyph.
 pub fn picture_in_colors(book: drawing_fonts.FontBook, face: drawing.FaceId, glyph: u32, color: drawing.Color) -> Option<drawing_fonts.GlyphPicture> {
     let one = book.get(face)
-    let ops = book.font(face).colored(one.look, glyph, color)?
-    let area = drawing.Rect.new(0.0, 0.0, 0.0, 0.0)
-    for op in ops { area = drawing_raster.op_area(op) ?? return .None }
+    picture_of_steps(book.font(face).colored(one.look, glyph, color)?, drawing.Pictures.new())
+}
+
+/// The picture of a glyph from the steps that draw it, in fractions of the size of the font from the start of the baseline.
+pub fn picture_of_steps(ops: [drawing.Op], pictures: drawing.Pictures) -> Option<drawing_fonts.GlyphPicture> {
+    let area = drawing_raster.bounds(ops)?
     // No glyph is larger than this many letters, whatever its font says.
     let (left, top) = (std.f64.clamp(area.x, -4.0, 4.0), std.f64.clamp(area.y, -4.0, 4.0))
     let (right, low) = (std.f64.clamp(area.x + area.w, -4.0, 4.0), std.f64.clamp(area.y + area.h, -4.0, 4.0))
@@ -93,10 +123,10 @@ pub fn picture_in_colors(book: drawing_fonts.FontBook, face: drawing.FaceId, gly
     let (w, h) = (((right - x) / step).ceil() * step, ((low - y) / step).ceil() * step)
     let page = drawing.Page {
         width: w, height: h, background: drawing.Color { a: 0, ..drawing.WHITE },
-        ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0 - x, 0.0 - y), ops })],
+        ops: [.Group(drawing.GroupOp { transform: drawing.Transform.translate(0.0 - x, 0.0 - y), ops: ops.to_vec() })],
     }
     let options = drawing_raster.Options { scale: COLOR_GLYPH_PIXELS, max_side: 2048 }
-    let picture = drawing_raster.rasterize(page, drawing.Pictures.new(), drawing_raster.NoFonts {}, options) catch { drawing_raster.Error { .. } => return .None }
+    let picture = drawing_raster.rasterize(page, pictures, drawing_raster.NoFonts {}, options) catch { drawing_raster.Error { .. } => return .None }
     // A page can have hundreds of them, so they're kept packed.
     let packed = drawing_raster.encode_png(picture) catch { drawing_raster.Error { .. } => return .None }
     .Some(drawing_fonts.GlyphPicture { data: .Png(packed), place: drawing.Rect.new(x, y, w, h) })
@@ -117,7 +147,7 @@ pub impl drawing_raster.GlyphSource for TextFonts {
         let one = f.book.get(face)
         .Some(drawing_raster.FaceStyle {
             units_per_em: f.book.units_per_em(face), x_scale: one.x_scale, fake_bold: one.fake_bold, fake_italic: one.fake_italic,
-            has_pictures: f.book.font(face).has_pictures() || f.book.font(face).has_colors(),
+            has_pictures: f.book.font(face).has_pictures() || f.book.font(face).has_colors() || f.book.font(face).has_svg(),
         })
     }
 
@@ -133,7 +163,8 @@ pub impl drawing_pdf.Fonts for TextFonts {
     fn face(f: TextFonts, id: drawing.FaceId) -> Option<drawing_pdf.Face> {
         let one = f.book.get(id)
         // A face that laid out no text has a number of its own.
-        let file = if id.at < f.places.len() && f.places[id.at] != NOT_READ { f.maps[f.places[id.at]].file } else { NOT_READ + 1 + id.at }
+        let place = f.place_of(id)
+        let file = if place != NOT_READ { f.maps[place].file } else { NOT_READ + 1 + f.book.current(id).at }
         .Some(drawing_pdf.Face {
             file, index: f.book.font(id).index(), x_scale: one.x_scale, fake_bold: one.fake_bold, fake_italic: one.fake_italic,
             units_per_em: f.book.units_per_em(id), varied: one.look.is_varied(),

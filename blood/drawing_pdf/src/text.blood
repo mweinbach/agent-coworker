@@ -140,6 +140,8 @@ fn write_run<F: Fonts>(mut w: Writer, mut c: Canvas, run: drawing.GlyphRun, t: d
         let text: view str = if first { work.clusters[cluster].shown(run.text) } else { "" }
         let is_short = text.len() <= LONGEST_MEANING
         let meaning: view str = if is_short { text } else { "" }
+        // Every glyph needs a letter that it stands for, and has to be there.
+        if glyph.id == 0 || meaning.is_empty() { w.structure.has_doubts = true }
         let short = packed(meaning)
         if w.fonts[at].recent_code(glyph.id, short) is .Some(code) {
             // Not a picture, and the font has an object already.
@@ -170,6 +172,7 @@ fn write_run<F: Fonts>(mut w: Writer, mut c: Canvas, run: drawing.GlyphRun, t: d
     }
     if !work.placed.is_empty() { c.write_text(mut w.file, run, info, t, work.placed, work.clusters) }
     if work.placed.cap() <= KEPT_GLYPHS && work.clusters.cap() <= KEPT_GLYPHS && work.ends.cap() <= KEPT_GLYPHS { w.work = move work }
+    if !shapes.is_empty() { w.structure.has_doubts = true }
     if !shapes.is_empty() { draw_shapes(mut w, mut c, run, shapes, info, t, fonts) }
 }
 

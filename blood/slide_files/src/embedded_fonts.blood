@@ -1,0 +1,34 @@
+// Fonts that a presentation brings along.
+
+namespace slide_files
+
+/// More than any deck has. PowerPoint writes four for a family.
+const MAX_DECK_FONTS: u64 = 256
+
+/// A font in the file, for one look of a family. `drawing_text.TextFonts.embed` reads what is in its part.
+@derive(Eq, Show)
+pub struct DeckFont {
+    pub family: str
+    pub bold: bool = false
+    pub italic: bool = false
+    pub part: str
+}
+
+/// The fonts that the deck brings along (`p:embeddedFontLst`).
+pub fn Deck.fonts(d: Deck) -> Vec<DeckFont> {
+    let out: Vec<DeckFont> = []
+    let .Some(list) = d.root().child("embeddedFontLst") else { return out }
+    let links = Links.of(d.package, d.main)
+    for own in list.all("embeddedFont") {
+        let .Some(named) = own.child("font") else { continue }
+        let family = named.attr("typeface") ?? ""
+        if family.trim().is_empty() { continue }
+        for (look, bold, italic) in [("regular", false, false), ("bold", true, false), ("italic", false, true), ("boldItalic", true, true)] {
+            let .Some(entry) = own.child(look) else { continue }
+            let .Some(part) = links.part(entry.rel_id("id") ?? "") else { continue }
+            if !d.package.has(part) || out.len() >= MAX_DECK_FONTS { continue }
+            out.push(DeckFont { family: family.trim().clone(), bold, italic, part: part.to_owned() })
+        }
+    }
+    out
+}

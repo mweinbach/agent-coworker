@@ -228,11 +228,13 @@ pub fn Slides.lay_out(mut s: Slides, chosen: [u64], progress: office_files.Progr
 
 /// A slide as a picture.
 pub struct DrawnPage {
-    /// Counted from 0.
+    /// Counted from 0. It says nothing when `design` is there.
     pub index: u64
-    /// For people and models, such as `Slide 3` or `Slide 4 (hidden)`.
+    /// For people and models, such as `Slide 3`, `Slide 4 (hidden)` or `Layout Title Only`.
     pub label: str
     pub png: Vec<u8>
+    /// The name of a layout or master for operations, such as `layout:Title Only`.
+    pub design: Option<str> = .None
 }
 
 /// Draws one slide as a PNG file, with `scale` pixels for a point.
@@ -241,10 +243,33 @@ pub fn Slides.page_png(mut s: Slides, index: u64, scale: f64) -> DrawnPage needs
     s.picture_of(drawn, index, scale)?
 }
 
+/// Draws a layout or a master alone as a PNG file, by the name that operations take, such as `layout:Title Only` or `master`.
+/// None for a text that names neither.
+pub fn Slides.design_png(mut s: Slides, name: str, scale: f64) -> Option<DrawnPage> needs { drawing_fonts.FontFiles } fails { Error } {
+    try {
+        let .Some(part) = slide_edit.design_part(mut s.deck, name)? else { return .None }
+        let drawn = s.drawer.draw(mut s.deck, part, 1, slide_layout.DrawOptions {})?
+        .Some(s.picture_of_design(drawn, part, scale)?)
+    } catch { office_files.Error { message } => fail plain(message), Error { message } => fail error(message) }
+}
+
+fn Slides.picture_of_design(mut s: Slides, drawn: slide_layout.DrawnSlide, part: str, scale: f64) -> DrawnPage needs { drawing_fonts.FontFiles } fails { Error } {
+    let name = slide_edit.design_name(mut s.deck, part)
+    let label = if name.starts_with("layout:") { "Layout ${name[7..]}" } else if name.starts_with("master:") { "Master ${name[7..]}" } else { "Master" }
+    // Layouts with one name have a number each.
+    for own in s.deck.layouts() { if own.part == part && name != "layout:${own.name}" { label = "$label, ${own.name}" } }
+    DrawnPage { index: 0, label, png: s.page_picture(drawn, scale)?, design: .Some(name) }
+}
+
+fn Slides.page_picture(mut s: Slides, drawn: slide_layout.DrawnSlide, scale: f64) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+    let options = drawing_raster.Options { scale }
+    drawing_pictures.read_svg_glyphs(mut s.drawer.fonts, drawn.page.ops)
+    drawing_text.page_to_png(mut s.drawer.fonts, drawn.page, s.drawer.pictures, options) catch { drawing_raster.Error { message } => fail error(message) }
+}
+
 /// A slide that was drawn just now as a PNG file.
 fn Slides.picture_of(mut s: Slides, drawn: slide_layout.DrawnSlide, index: u64, scale: f64) -> DrawnPage needs { drawing_fonts.FontFiles } fails { Error } {
-    let options = drawing_raster.Options { scale }
-    let png = drawing_text.page_to_png(mut s.drawer.fonts, drawn.page, s.drawer.pictures, options) catch { drawing_raster.Error { message } => fail error(message) }
+    let png = s.page_picture(drawn, scale)?
     let mark = if is_hidden(mut s.deck, s.all[index].part) { " (hidden)" } else { "" }
     DrawnPage { index, label: "Slide ${index + 1}$mark", png }
 }

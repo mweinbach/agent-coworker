@@ -36,6 +36,9 @@ pub struct Table {
     pub looks: Vec<CellLook>,
     /// The lines that [[Table.line_above]] and [[Table.line_left_of]] show.
     pub lines: Vec<Line>,
+    /// Whether the first row and the first column are headers.
+    pub has_header_row: bool,
+    pub has_header_column: bool,
     /// For each row and one more, the lines above its cells.
     priv across: Vec<LineChoice>,
     /// For each row, the lines to the left of its cells and one more.
@@ -96,11 +99,11 @@ fn read_table(r: Reading, mut notes: Remarks, tbl: Element, width: f64, style: O
     let heights: Vec<f64> = []
     for row in rows { heights.push(at_least(length_in(row, "h"), 0.0)) }
     let row_count = rows.len()
+    let flags = TableFlags.read(tbl.child("tblPr"))
     let table = Table {
-        columns, rows: heights, cells: [], looks: [], lines: [],
+        columns, rows: heights, cells: [], looks: [], lines: [], has_header_row: flags.first_row, has_header_column: flags.first_column,
         across: Vec.filled((row_count + 1) * column_count, LineChoice {}), down: Vec.filled(row_count * (column_count + 1), LineChoice {}),
     }
-    let flags = TableFlags.read(tbl.child("tblPr"))
     let looks = std.BTreeMap.new<u64, u64>()
     for i in 0..row_count {
         let column: u64 = 0

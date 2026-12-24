@@ -10,7 +10,7 @@ fn read(bytes: [u8], request: ReadRequest) -> std.json.Value needs { drawing_fon
 
 fn change(bytes: [u8], name: str, operations: str) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
     let fonts = new_fonts()
-    let out = edit_file(mut fonts, bytes, name, json_of(operations)?, test_files()?, quiet())?
+    let out = edit_file(mut fonts, bytes, name, name, json_of(operations)?, test_files()?, EditOptions {}, quiet())?
     assert new_problems(bytes, out.bytes) == ""
     out
 }
@@ -195,6 +195,20 @@ test "hidden slides say so" {
     }
 }
 
+test "a layout or master can be drawn alone" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let bytes = change(made("a.pptx", "[{'title': 'a'}, {'title': 'b'}]")?, "a.pptx", "[{'op': 'add_layout', 'name': 'Two, or three', 'copy_of': 'Title Only'}, {'op': 'add_text_box', 'slide': 'layout:Two, or three', 'x': 100, 'y': 200, 'width': 100, 'text': 'only here'}]")?.bytes
+        let fonts = new_fonts()
+        let drawn = draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("2, layout:two, or three ,master,Master:1,layout:Title Only,2,1"), dpi: 36.0 }, TODAY, quiet())?
+        assert [p.label.clone() for p in drawn.slides] == ["Slide 2", "Layout Two, or three", "Master", "Layout Title Only", "Slide 1"]
+        assert drawn.slides[1].design == .Some("layout:Two, or three") && drawn.slides[0].design.is_none()
+        assert drawn.slides[1].png != drawn.slides[3].png && drawn.total == 2
+        assert message_of(try draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("layout:Nope") }, TODAY, quiet())).contains("Title Only")
+        let s = Slides.new(open(bytes, TODAY)?, take_drawer(mut fonts))
+        assert s.design_png("layout:Title Only", 0.5)?.is_some() && s.design_png("1", 0.5)?.is_none()
+    }
+}
+
 test "colors and layouts are found for an editor" {
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let opened = open(made("a.pptx", "[{'title': 'a'}]")?, TODAY)?
@@ -227,6 +241,40 @@ test "macros stay only under a name that may have some" {
     }
 }
 
+test "a PDF says that it's for everybody when a presentation has all that is needed" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let slides = "[{'layout': 'title', 'title': 'Plan', 'subtitle': 'For all'}, {'title': 'Points', 'body': ['One', {'text': 'Two', 'level': 2}]}, {'layout': 'table', 'title': 'Costs', 'table': [['Item', 'Cost'], ['Rent', 10]]}, {'layout': 'chart', 'title': 'Trend', 'chart': {'type': 'line', 'categories': ['a', 'b'], 'series': [{'name': 'S', 'values': [1, 2.5]}]}}]"
+        let bytes = made("a.pptx", slides)?
+        let fonts = new_fonts()
+        let pdf = to_pdf(mut fonts, bytes, "a.pptx", "all", TODAY, quiet())?.bytes
+        assert std.bytes.find(pdf, 0, pdf.len(), "<pdfuaid:part>1<") < pdf.len()
+    }
+}
+
+test "the title of a PDF is that of the presentation, and slides are below their sections" {
+    provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
+        let deck = open(made("a.pptx", "[{'title': 'a'}, {'title': 'b'}, {'title': 'c'}]")?, TODAY)?
+        assert title_for_pdf(deck.deck, "x/b.pptx") == "Test"
+        let core = "docProps/core.xml"
+        let source = deck.deck.package.text(core) catch { office_files.Error { message } => fail error(message) }
+        for (title, shown) in [("PowerPoint Presentation", "b"), ("A &amp; B", "A & B")] {
+            let from = source.find("<dc:title>") catch { std.NotFound { .. } => 0 }
+            let to = source.find("</dc:title>") catch { std.NotFound { .. } => 0 }
+            deck.deck.package.set(core, std.bytes.of_str("${source[..from]}<dc:title>$title${source[to..]}"))
+            assert title_for_pdf(deck.deck, "x/b.pptx") == shown
+        }
+        let pages = [drawing.LaidOutPage { index: i, label: "", page: drawing.Page { width: 1.0, height: 1.0, bookmarks: [drawing.Bookmark { title: "$i" }] } } for i in 0..3u64]
+        let list = "<p:extLst><p:ext uri=\"{521415D9-36F7-43E2-AB2F-B90AF26B5E84}\"><p14:sectionLst xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\"><p14:section name=\"Start\" id=\"{1}\"><p14:sldIdLst><p14:sldId id=\"${deck.slides[0].id[1..]}\"/><p14:sldId id=\"${deck.slides[1].id[1..]}\"/></p14:sldIdLst></p14:section><p14:section name=\"\" id=\"{2}\"><p14:sldIdLst><p14:sldId id=\"${deck.slides[2].id[1..]}\"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst>"
+        let main = deck.deck.main.clone()
+        let whole = deck.deck.package.text(main) catch { office_files.Error { message } => fail error(message) }
+        deck.deck.package.set(main, std.bytes.of_str(whole.replace("</p:presentation>", "$list</p:presentation>")))
+        let again = open(deck.deck.save() catch { office_files.Error { message } => fail error(message) }, TODAY)?
+        outline_sections(again.deck, again.slides, mut pages)
+        let lines = std.text.join([std.text.join(["${b.level}${b.title}" for b in p.page.bookmarks], ",") for p in pages], " ")
+        assert lines == "1Start,20 21 1Section 2,22"
+    }
+}
+
 test "a PDF has the pages that were asked for, in their order" {
     provide { drawing_fonts.FontFiles.Nothing, std.tasks.PoolTasks } {
         let bytes = made("a.pptx", SLIDES)?
@@ -239,7 +287,7 @@ test "a PDF has the pages that were asked for, in their order" {
         // Writing it page by page, on any number of threads, changes nothing.
         let s = Slides.new(open(bytes, TODAY)?, take_drawer(mut fonts))
         let drawn = s.lay_out([0, 1, 2, 3], quiet())?
-        let info = drawing_pdf.Info { title: .Some("My plan") }
+        let info = drawing_pdf.Info { title: .Some(title_for_pdf(s.deck, "My plan.pptx")), language: drawn.language.clone() }
         let at_once = drawing_text.pages_to_pdf(mut s.drawer.fonts, drawn.pages, drawn.pictures, info) catch { drawing_pdf.Error { message } => fail error(message) }
         give_back(s.drawer, mut fonts)
         assert at_once == whole.bytes
@@ -271,9 +319,9 @@ test "the fonts come back, also when something fails" {
         let outline = json_of("{'slides': [{'title': 'a', 'odd': 1}]}")?
         assert read_file(mut fonts, bytes, ReadRequest {}, TODAY, quiet())?.is_object() && fonts.book.has_family("mine")
         assert (try read_file(mut fonts, bytes, ReadRequest { slides: .Some("9") }, TODAY, quiet())).is_err() && fonts.book.has_family("mine")
-        assert (try edit_file(mut fonts, bytes, "a.pptx", bad, files, quiet())).is_err() && fonts.book.has_family("mine")
-        assert (try edit_file(mut fonts, bytes, "a.pptm", good, files, quiet())).is_err() && fonts.book.has_family("mine")
-        assert (try edit_file(mut fonts, bytes, "a.pptx", good, files, quiet())).is_ok() && fonts.book.has_family("mine")
+        assert (try edit_file(mut fonts, bytes, "a.pptx", "a.pptx", bad, files, EditOptions {}, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try edit_file(mut fonts, bytes, "a.pptm", "a.pptm", good, files, EditOptions {}, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try edit_file(mut fonts, bytes, "a.pptx", "a.pptx", good, files, EditOptions {}, quiet())).is_ok() && fonts.book.has_family("mine")
         assert (try create_file(mut fonts, outline, "a.pptx", files, NOW, quiet())).is_err() && fonts.book.has_family("mine")
         assert (try draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("x") }, TODAY, quiet())).is_err() && fonts.book.has_family("mine")
         assert (try to_pdf(mut fonts, bytes, "a", "x", TODAY, quiet())).is_err() && fonts.book.has_family("mine")
@@ -281,7 +329,7 @@ test "the fonts come back, also when something fails" {
         assert (try open_with_fonts(mut fonts, sample("interop/slide_older/source/test_pictures_from_a_mac_are_drawn_1.ppt")?, TODAY)).is_ok() && fonts.book.has_family("mine")
         // Nobody waits.
         for result in [
-            message_of(try read_file(mut fonts, bytes, ReadRequest {}, TODAY, stopped)), message_of(try edit_file(mut fonts, bytes, "a.pptx", good, files, stopped)),
+            message_of(try read_file(mut fonts, bytes, ReadRequest {}, TODAY, stopped)), message_of(try edit_file(mut fonts, bytes, "a.pptx", "a.pptx", good, files, EditOptions {}, stopped)),
             message_of(try create_file(mut fonts, outline, "a.pptx", files, NOW, stopped)), message_of(try draw_slides(mut fonts, bytes, DrawRequest {}, TODAY, stopped)),
             message_of(try to_pdf(mut fonts, bytes, "a", "1", TODAY, stopped)), message_of(try to_text(bytes, TODAY, stopped)),
         ] { assert result == office_files.STOPPED }

@@ -1,0 +1,39 @@
+/// Shapes that are added, changed and read back.
+namespace sheet_drawings
+
+test "shapes are added, changed, and read back" {
+    let b = budget()?
+    let _ = b.edit("[{'op': 'add_shape', 'sheet': 'Budget', 'type': 'rounded_rectangle', 'at': 'F2', 'width': 120, 'height': 40, 'name': 'Start', 'text': 'Run me', 'fill': '#1F3864', 'color': '#FFFFFF', 'bold': true, 'align': 'center', 'macro': 'Refresh'}, {'op': 'add_shape', 'sheet': 'Budget', 'type': 'arrow', 'at': 'F8', 'width': 90, 'height': 30, 'line': '#FF0000', 'line_width': 2}]")?
+    let first = b.reread()?.sheets[0].drawings.clone()
+    assert first.len() == 2 && first[0].name == "Start"
+    let .Shape(start) = first[0].kind else { fail error("no shape") }
+    assert start.view().text == "Run me" && start.view().bold && shown_color(start.view().fill) == "1f3864" && start.view().outline == "roundRect"
+    let .Shape(arrow) = first[1].kind else { fail error("no shape") }
+    assert arrow.view().is_line && arrow.view().arrow_at_end && arrow.view().weight == 2.0
+
+    let _ = b.edit("[{'op': 'change_shape', 'sheet': 'Budget', 'name': 'Start', 'new_name': 'Go', 'text': 'Two\\nlines', 'fill': 'none', 'rotation': 30, 'hidden': true}]")?
+    let xml = b.text(DRAWING)?
+    assert xml.contains("Two") && xml.contains("lines") && xml.contains("rot=\"1800000\"") && xml.contains("macro=\"") && xml.contains("Refresh")
+    // A hidden shape is kept apart from those that are drawn.
+    let sheet = b.reread()?.sheets[0].clone()
+    assert sheet.drawings.len() == 1 && sheet.hidden_drawings.len() == 1 && sheet.hidden_drawings[0].name == "Go"
+    let _ = b.edit("[{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Go'}]")?
+    assert b.reread()?.sheets[0].hidden_drawings.is_empty()
+    assert b.refused("{'op': 'change_shape', 'sheet': 'Budget', 'name': 'Gone', 'text': 'x'}")?.contains("Gone")
+}
+
+test "what is not known in a shape stays" {
+    let b = budget()?
+    let _ = b.edit("[{'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'F2', 'name': 'A', 'text': 'x'}]")?
+    b.swap(DRAWING, "</xdr:spPr>", "<a:effectLst><a:glow rad=\"9\"/></a:effectLst></xdr:spPr>")?
+    let _ = b.edit("[{'op': 'change_shape', 'sheet': 'Budget', 'name': 'A', 'fill': '#00FF00', 'line': '#0000FF'}]")?
+    let xml = b.text(DRAWING)?
+    assert xml.contains("<a:glow rad=\"9\"/>")
+    assert xml.find("00FF00")? < xml.find("<a:ln")? && xml.find("<a:ln")? < xml.find("<a:effectLst")?
+}
+
+test "the names of kinds and other small texts" {
+    assert usage_of("add_shape").is_some() && usage_of("set").is_none()
+    assert read_request(std.json.Value.parse("{\"op\":\"set\"}")?)?.is_none()
+    assert file_name("file:///a/My%20costs.xlsx") == "My costs.xlsx"
+}

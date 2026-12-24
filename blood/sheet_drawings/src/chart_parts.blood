@@ -1,0 +1,621 @@
+/// One part of a chart that is there already, such as an axis, a series, its labels, or a trendline.
+namespace sheet_drawings
+
+/// A value that stands in a chart itself. A number is as it was written.
+@derive(Eq, Show)
+pub enum ListValue { Empty, Number { text: str }, Text { text: str }, Other }
+
+/// The values or the labels that a series gets.
+@derive(Eq, Show)
+pub enum SeriesCells {
+    Range { text: str }
+    List { values: Vec<ListValue> }
+    /// Something that is neither. It is refused.
+    Other
+}
+
+/// Where an axis meets the other one.
+@derive(Eq, Show)
+pub enum Crossing { Number { at: f64 }, Name { text: str }, Other }
+
+/// Changes one part of a chart. What is missing stays as it is, and `.Some(.None)` takes a setting back to what the program
+/// chooses.
+@derive(Eq, Show)
+pub struct ChartChange {
+    pub sheet: Option<str> = .None
+    pub name: str = ""
+    pub nth: Option<u64> = .None
+    pub part: str = ""
+    /// The series and its point or trendline, counted from one.
+    pub series: Option<u64> = .None
+    pub point: Option<u64> = .None
+    pub trendline: Option<u64> = .None
+    pub add: bool = false
+    pub delete: bool = false
+    pub text: Option<Option<str>> = .None
+    pub fill: Option<str> = .None
+    pub line: Option<str> = .None
+    pub line_width: Option<f64> = .None
+    pub dash: Option<str> = .None
+    pub font: Option<FontChange> = .None
+    /// Degrees counterclockwise.
+    pub rotation: Option<i64> = .None
+    pub overlay: Option<bool> = .None
+    pub place: Option<str> = .None
+    pub hidden: Option<bool> = .None
+    pub min: Option<Option<f64>> = .None
+    pub max: Option<Option<f64>> = .None
+    pub major: Option<Option<f64>> = .None
+    pub minor: Option<Option<f64>> = .None
+    pub log: Option<Option<f64>> = .None
+    pub reversed: Option<bool> = .None
+    pub number_format: Option<Option<str>> = .None
+    pub gridlines: Option<bool> = .None
+    pub minor_gridlines: Option<bool> = .None
+    pub tick_labels: Option<str> = .None
+    pub ticks: Option<str> = .None
+    pub minor_ticks: Option<str> = .None
+    pub crosses: Option<Crossing> = .None
+    pub values: Option<SeriesCells> = .None
+    pub categories: Option<SeriesCells> = .None
+    pub kind: Option<str> = .None
+    pub axis: Option<str> = .None
+    pub smooth: Option<bool> = .None
+    pub marker: Option<str> = .None
+    pub marker_size: Option<u64> = .None
+    pub marker_fill: Option<str> = .None
+    pub show: Option<Vec<str>> = .None
+    pub position: Option<str> = .None
+    pub separator: Option<str> = .None
+    pub order: Option<u64> = .None
+    pub period: Option<u64> = .None
+    pub forward: Option<f64> = .None
+    pub backward: Option<f64> = .None
+    pub intercept: Option<Option<f64>> = .None
+    pub equation: Option<bool> = .None
+    pub r_squared: Option<bool> = .None
+    pub stacking: Option<str> = .None
+    pub gap: Option<u64> = .None
+    pub overlap: Option<i64> = .None
+    pub hole: Option<u64> = .None
+    pub angle: Option<u64> = .None
+    pub vary_colors: Option<bool> = .None
+    pub markers: Option<bool> = .None
+    pub lines: Option<bool> = .None
+    pub style: Option<u64> = .None
+    pub blanks: Option<str> = .None
+    pub hidden_cells: Option<bool> = .None
+}
+
+const MARKERS: [str; 11] = ["none", "auto", "circle", "square", "diamond", "triangle", "x", "star", "dash", "dot", "plus"]
+
+/// A name of a request, and what the file has for it.
+struct Choice { name: str, own: str }
+
+const CHART_DASHES: [Choice; 8] = [
+    .{ name: "solid", own: "solid" }, .{ name: "dot", own: "sysDot" }, .{ name: "dash", own: "dash" }, .{ name: "dash_dot", own: "dashDot" },
+    .{ name: "dash_dot_dot", own: "lgDashDotDot" }, .{ name: "long_dash", own: "lgDash" }, .{ name: "long_dash_dot", own: "lgDashDot" },
+    .{ name: "short_dash", own: "sysDash" },
+]
+const TRENDS: [Choice; 6] = [
+    .{ name: "linear", own: "linear" }, .{ name: "exponential", own: "exp" }, .{ name: "logarithmic", own: "log" },
+    .{ name: "polynomial", own: "poly" }, .{ name: "power", own: "power" }, .{ name: "moving_average", own: "movingAvg" },
+]
+const POSITIONS: [Choice; 9] = [
+    .{ name: "center", own: "ctr" }, .{ name: "inside_end", own: "inEnd" }, .{ name: "inside_base", own: "inBase" },
+    .{ name: "outside_end", own: "outEnd" }, .{ name: "best_fit", own: "bestFit" }, .{ name: "above", own: "t" },
+    .{ name: "below", own: "b" }, .{ name: "left", own: "l" }, .{ name: "right", own: "r" },
+]
+const SHOWN: [Choice; 6] = [
+    .{ name: "legend_key", own: "showLegendKey" }, .{ name: "value", own: "showVal" }, .{ name: "category", own: "showCatName" },
+    .{ name: "series", own: "showSerName" }, .{ name: "percent", own: "showPercent" }, .{ name: "size", own: "showBubbleSize" },
+]
+const LABEL_PLACES: [Choice; 4] = [
+    .{ name: "next_to", own: "nextTo" }, .{ name: "low", own: "low" }, .{ name: "high", own: "high" }, .{ name: "none", own: "none" },
+]
+const TICKS: [Choice; 4] = [
+    .{ name: "none", own: "none" }, .{ name: "in", own: "in" }, .{ name: "out", own: "out" }, .{ name: "cross", own: "cross" },
+]
+const CROSSINGS: [Choice; 3] = [.{ name: "auto", own: "autoZero" }, .{ name: "min", own: "min" }, .{ name: "max", own: "max" }]
+
+/// Values that are written into a chart instead of coming from cells.
+const MAX_VALUES: u64 = 1_000
+const MAX_SERIES: u64 = 255
+const PARTS: str = "chart, chart_area, plot_area, title, legend, x_axis, y_axis, second_x_axis, second_y_axis, x_title, y_title, second_x_title, second_y_title, x_gridlines, y_gridlines, x_minor_gridlines, y_minor_gridlines, series, labels, trendline, or group"
+
+fn pick(list: [Choice], what: str, value: str) -> str fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..list.len {
+        if list[i].name == value { return list[i].own.clone() }
+        names.push(list[i].name.clone())
+    }
+    fail error("\"$value\" is not a value for \"$what\". Use one of: ${std.text.join(names, ", ")}.")
+}
+
+/// A fill with one color, or none.
+fn paint(color: str) -> str fails { Error } { if color == "none" { "<a:noFill/>" } else { solid(needed_color(color)?) } }
+
+fn number_or_none(value: Option<f64>) -> Option<str> { .Some(sheet_parts.format_number(value?)) }
+
+/// Changes the fill and the line of a part.
+fn ChartChange.look(mut c: ChartChange, mut x: office_files.Xml, holder: office_files.NodeId, order: [str]) fails { Error } {
+    let is_line = c.line.is_some() || c.line_width.is_some() || c.dash.is_some()
+    if c.fill.is_none() && !is_line { return }
+    let shape = x.ensure(holder, "spPr", order)
+    if std.mem.take(mut c.fill) is .Some(color) {
+        remove_fills(mut x, shape)
+        let _ = insert_new(mut x, shape, paint(color)?, SHAPE_ORDER)?
+    }
+    if !is_line { return }
+    let line = line_of(mut x, shape)?
+    if std.mem.take(mut c.line) is .Some(color) {
+        remove_fills(mut x, line)
+        let _ = insert_new(mut x, line, paint(color)?, LINE_ORDER)?
+    }
+    if std.mem.take(mut c.line_width) is .Some(width) {
+        if !(width >= 0.0 && width <= 1584.0) { fail error("\"line_width\" is between 0 and 1584 points.") }
+        x.set_attr(line, "w", whole_text(width * EMU_PER_POINT))
+    }
+    if std.mem.take(mut c.dash) is .Some(name) {
+        let dash = pick(CHART_DASHES, "dash", name)?
+        x.remove_all(line, ["custDash", "prstDash"])
+        let _ = insert_new(mut x, line, "<a:prstDash val=\"$dash\"/>", LINE_ORDER)?
+    }
+}
+
+fn ChartChange.letters(mut c: ChartChange, mut x: office_files.Xml, holder: office_files.NodeId, order: [str]) fails { Error } {
+    change_text_look(mut x, holder, order, std.mem.take(mut c.font), std.mem.take(mut c.rotation))?
+}
+
+/// Refuses settings that the part doesn't have. All others were taken by now.
+fn ChartChange.check_rest(c: ChartChange) fails { Error } {
+    let rest = ChartChange {
+        sheet: c.sheet.clone()
+        name: c.name.clone()
+        nth: c.nth
+        part: c.part.clone()
+        series: c.series
+        point: c.point
+        trendline: c.trendline
+        add: c.add
+        delete: c.delete
+    }
+    if rest != c { fail error("The part \"${c.part}\" of a chart does not have all of these settings.") }
+}
+
+fn ChartChange.change_scale(mut c: ChartChange, mut x: office_files.Xml, axis: office_files.NodeId) fails { Error } {
+    if std.mem.take(mut c.min) is .Some(limit) { set_val(mut x, x.ensure(axis, "scaling", AXIS_ORDER), "min", SCALING_ORDER, number_or_none(limit)) }
+    if std.mem.take(mut c.max) is .Some(limit) { set_val(mut x, x.ensure(axis, "scaling", AXIS_ORDER), "max", SCALING_ORDER, number_or_none(limit)) }
+    if std.mem.take(mut c.log) is .Some(base) {
+        if base is .Some(own) { if !(own >= 2.0 && own <= 1000.0) { fail error("\"log\" is between 2 and 1000, or null for even steps.") } }
+        set_val(mut x, x.ensure(axis, "scaling", AXIS_ORDER), "logBase", SCALING_ORDER, number_or_none(base))
+    }
+    if std.mem.take(mut c.reversed) is .Some(on) {
+        set_val(mut x, x.ensure(axis, "scaling", AXIS_ORDER), "orientation", SCALING_ORDER, .Some(if on { "maxMin" } else { "minMax" }))
+    }
+}
+
+/// How far the marks of an axis are apart.
+fn change_unit(mut x: office_files.Xml, axis: office_files.NodeId, name: str, change: Option<Option<f64>>) fails { Error } {
+    let unit = change ?? return
+    if unit is .Some(own) { if !(std.f64.is_finite(own) && own > 0.0) { fail error("The distance between marks of an axis is above zero.") } }
+    if x.is(axis, "valAx") || x.is(axis, "dateAx") {
+        set_val(mut x, axis, name, AXIS_ORDER, number_or_none(unit))
+    } else if name == "majorUnit" {
+        // Categories have no numbers, so every so many of them get a mark.
+        let step: Option<str> = if unit is .Some(own) { .Some(whole_text(std.f64.clamp(own, 1.0, 31_999.0))) } else { .None }
+        set_val(mut x, axis, "tickLblSkip", AXIS_ORDER, step)
+        set_val(mut x, axis, "tickMarkSkip", AXIS_ORDER, step)
+    }
+}
+
+fn change_gridlines(mut x: office_files.Xml, axis: office_files.NodeId, name: str, shown: Option<bool>) fails { Error } {
+    let on = shown ?? return
+    if !on { x.remove_all(axis, [name.clone()]) } else if x.child(axis, name).is_none() {
+        let _ = insert_new(mut x, axis, gridlines(name), AXIS_ORDER)?
+    }
+}
+
+fn ChartChange.change_axis(mut c: ChartChange, mut x: office_files.Xml, axis: office_files.NodeId) fails { Error } {
+    if std.mem.take(mut c.hidden) is .Some(on) { set_val(mut x, axis, "delete", AXIS_ORDER, flag(on)) }
+    c.change_scale(mut x, axis)?
+    change_unit(mut x, axis, "majorUnit", std.mem.take(mut c.major))?
+    change_unit(mut x, axis, "minorUnit", std.mem.take(mut c.minor))?
+    if std.mem.take(mut c.number_format) is .Some(format) { set_axis_format(mut x, axis, format) }
+    change_gridlines(mut x, axis, "majorGridlines", std.mem.take(mut c.gridlines))?
+    change_gridlines(mut x, axis, "minorGridlines", std.mem.take(mut c.minor_gridlines))?
+    if std.mem.take(mut c.tick_labels) is .Some(place) {
+        set_val(mut x, axis, "tickLblPos", AXIS_ORDER, .Some(pick(LABEL_PLACES, "tick_labels", place)?))
+    }
+    if std.mem.take(mut c.ticks) is .Some(ticks) { set_val(mut x, axis, "majorTickMark", AXIS_ORDER, .Some(pick(TICKS, "ticks", ticks)?)) }
+    if std.mem.take(mut c.minor_ticks) is .Some(ticks) { set_val(mut x, axis, "minorTickMark", AXIS_ORDER, .Some(pick(TICKS, "ticks", ticks)?)) }
+    c.look(mut x, axis, AXIS_ORDER)?
+    c.letters(mut x, axis, AXIS_ORDER)?
+}
+
+fn ChartChange.change_labels(mut c: ChartChange, mut x: office_files.Xml, labels: office_files.NodeId) fails { Error } {
+    x.remove_all(labels, ["delete"])
+    if std.mem.take(mut c.number_format) is .Some(format) { change_label_format(mut x, labels, format) }
+    if std.mem.take(mut c.position) is .Some(place) { set_val(mut x, labels, "dLblPos", LABELS_ORDER, .Some(pick(POSITIONS, "position", place)?)) }
+    if std.mem.take(mut c.show) is .Some(show) {
+        for name in show { let _ = pick(SHOWN, "show", name)? }
+        for i in 0..SHOWN.len { set_val(mut x, labels, SHOWN[i].own, LABELS_ORDER, flag(show.contains(SHOWN[i].name))) }
+    }
+    if std.mem.take(mut c.separator) is .Some(text) { x.set_text(x.ensure(labels, "separator", LABELS_ORDER), text) }
+    c.look(mut x, labels, LABELS_ORDER)?
+    c.letters(mut x, labels, LABELS_ORDER)?
+}
+
+/// Writes a setting that belongs to one type of trendline, or takes it away.
+fn keep_with(mut x: office_files.Xml, line: office_files.NodeId, name: str, fits: bool) {
+    if !fits { x.remove_all(line, [name.clone()]) } else if x.child(line, name).is_none() { set_val(mut x, line, name, TREND_ORDER, .Some("2")) }
+}
+
+fn go_on(mut x: office_files.Xml, line: office_files.NodeId, name: str, change: Option<f64>) fails { Error } {
+    let distance = change ?? return
+    if !(std.f64.is_finite(distance) && distance >= 0.0) { fail error("A trendline goes on by zero or more.") }
+    set_val(mut x, line, name, TREND_ORDER, if distance > 0.0 { number_or_none(.Some(distance)) } else { .None })
+}
+
+fn ChartChange.change_trendline(mut c: ChartChange, mut x: office_files.Xml, line: office_files.NodeId) fails { Error } {
+    if std.mem.take(mut c.kind) is .Some(name) {
+        let kind = pick(TRENDS, "type", name)?
+        set_val(mut x, line, "trendlineType", TREND_ORDER, .Some(kind.clone()))
+        keep_with(mut x, line, "order", kind == "poly")
+        keep_with(mut x, line, "period", kind == "movingAvg")
+    }
+    if std.mem.take(mut c.order) is .Some(order) {
+        if order < 2 || order > 6 { fail error("\"order\" is between 2 and 6.") }
+        set_val(mut x, line, "order", TREND_ORDER, .Some("$order"))
+    }
+    if std.mem.take(mut c.period) is .Some(period) {
+        if period < 2 || period > 255 { fail error("\"period\" is between 2 and 255.") }
+        set_val(mut x, line, "period", TREND_ORDER, .Some("$period"))
+    }
+    go_on(mut x, line, "forward", std.mem.take(mut c.forward))?
+    go_on(mut x, line, "backward", std.mem.take(mut c.backward))?
+    if std.mem.take(mut c.intercept) is .Some(at) { set_val(mut x, line, "intercept", TREND_ORDER, number_or_none(at)) }
+    if std.mem.take(mut c.r_squared) is .Some(on) { set_val(mut x, line, "dispRSqr", TREND_ORDER, flag(on)) }
+    if std.mem.take(mut c.equation) is .Some(on) { set_val(mut x, line, "dispEq", TREND_ORDER, flag(on)) }
+    if std.mem.take(mut c.text) is .Some(text) {
+        x.remove_all(line, ["name"])
+        if text is .Some(own) { x.set_text(x.ensure(line, "name", TREND_ORDER), own) }
+    }
+    c.look(mut x, line, TREND_ORDER)?
+}
+
+/// What a series shows, as text of the file. `.Some(.None)` takes it away.
+struct Sources { name: Option<Option<str>> = .None, values: Option<Option<str>> = .None, categories: Option<Option<str>> = .None }
+
+/// The name, labels, and values that a series gets. Every element has the name `x`, as the plot decides what they are called.
+fn ChartChange.sources(mut c: ChartChange, book: sheet_model.Workbook, sheet: u32) -> Sources fails { Error } {
+    let out = Sources {}
+    if c.part != "series" { return out }
+    if std.mem.take(mut c.text) is .Some(given) {
+        let text = given ?? ""
+        // Only a text that starts like a formula or names a sheet means a cell.
+        let is_cell = (text.starts_with("=") || text.contains("!")) && names_cells(text)
+        out.name = .Some(if text.is_empty() { .None } else if is_cell {
+            .Some(data("tx", stored_name(book, chart_range(book, text, sheet)?), false))
+        } else { .Some("<c:tx><c:v>${plain(text)}</c:v></c:tx>") })
+    }
+    if std.mem.take(mut c.values) is .Some(own) { out.values = .Some(.Some(source_text(book, sheet, own, true)?)) }
+    if std.mem.take(mut c.categories) is .Some(own) { out.categories = .Some(.Some(source_text(book, sheet, own, false)?)) }
+    out
+}
+
+/// Whether a text is a range that can be read.
+fn names_cells(text: str) -> bool {
+    let range = "${without_equals(text)}"
+    let own = sheet_parts.split_range(range) catch { sheet_parts.Error { .. } => return false }
+    sheet_model.Area.parse(own.cells.replace("$$", "")).is_some()
+}
+
+fn source_text(book: sheet_model.Workbook, sheet: u32, cells: SeriesCells, is_values: bool) -> str fails { Error } {
+    match cells {
+        .Range { text } => {
+            let place = chart_range(book, text, sheet)?
+            if is_values && !is_line_of_cells(place.area) { fail error("\"values\" ${place.area} has to be one row or one column.") }
+            data("val", stored_name(book, place), is_values || !has_text(book, place))
+        }
+        .List { values } => literal(values, is_values)?
+        .Other => fail error("Values are a range or a list.")
+    }
+}
+
+/// Whether an area is one row or one column.
+fn is_line_of_cells(area: sheet_model.Area) -> bool { area.rows() <= 1 || area.cols() <= 1 }
+
+/// Values that stand in the chart itself.
+fn literal(list: Vec<ListValue>, is_values: bool) -> str fails { Error } {
+    if list.len() > MAX_VALUES { fail error("A list in a chart has at most $MAX_VALUES values.") }
+    let is_number = true
+    if !is_values {
+        for value in list {
+            match value {
+                .Number { .. } => {}
+                _ => {
+                    is_number = false
+                    break
+                }
+            }
+        }
+    }
+    let kind = if is_number { "numLit" } else { "strLit" }
+    let out = "<c:val><c:$kind>"
+    if is_number { out.push("<c:formatCode>General</c:formatCode>") }
+    out.push(val("ptCount", "${list.len()}"))
+    for i in 0..list.len() {
+        let text = match list[i] {
+            .Number { text } => text.clone()
+            .Text { text } => if is_number { fail error("The values of a series are numbers.") } else { text.clone() }
+            .Empty => continue
+            .Other => fail error("The values of a series are numbers.")
+        }
+        out.push(Point { index: i, text }.to_xml())
+    }
+    out.push("</c:$kind></c:val>")
+    out
+}
+
+/// The part of a chart that an axis has in the file, by the way it lies and its group.
+fn axis_choice(part: str) -> Option<AxisChoice> {
+    let is_second = part.starts_with("second_")
+    let own = if is_second { part[7..part.len()] } else { part[0..part.len()] }
+    if !own.starts_with("x_") && !own.starts_with("y_") { return .None }
+    .Some(.{ is_values: own.starts_with("y_"), is_second })
+}
+
+/// Changes one part of a chart. `x` is the tree of its part.
+fn ChartChange.apply(mut c: ChartChange, mut x: office_files.Xml, sources: Sources) fails { Error } {
+    let root = x.root()
+    match c.part {
+        "chart_area" => {
+            c.look(mut x, root, SPACE_ORDER)?
+            c.letters(mut x, root, SPACE_ORDER)?
+        }
+        "chart" => {
+            if std.mem.take(mut c.style) is .Some(style) {
+                if style < 1 || style > 48 { fail error("\"style\" is between 1 and 48.") }
+                set_val(mut x, root, "style", SPACE_ORDER, .Some("$style"))
+            }
+            let body = x.child(root, "chart") ?? fail error("The chart is empty.")
+            if std.mem.take(mut c.blanks) is .Some(blanks) {
+                if !is_one_of(blanks, ["gap", "zero", "span"]) { fail error("\"blanks\" is gap, zero, or span.") }
+                set_val(mut x, body, "dispBlanksAs", CHART_ORDER, .Some(blanks))
+            }
+            if std.mem.take(mut c.hidden_cells) is .Some(shown) { set_val(mut x, body, "plotVisOnly", CHART_ORDER, flag(!shown)) }
+        }
+        _ => c.change_body(mut x, body_of(x)?, sources)?
+    }
+    c.check_rest()?
+}
+
+/// The element `chart` of a chart that can be changed.
+fn body_of(x: office_files.Xml) -> office_files.NodeId fails { Error } {
+    if x.child(x.root(), "chart") is .Some(body) { if x.child(body, "plotArea").is_some() { return body } }
+    fail error("This kind of chart cannot be changed here.")
+}
+
+fn ChartChange.change_body(mut c: ChartChange, mut x: office_files.Xml, body: office_files.NodeId, sources: Sources) fails { Error } {
+    if c.part == "title" {
+        if std.mem.take(mut c.text) is .Some(text) {
+            let words = wanted_title(text)
+            set_title(mut x, body, words, CHART_ORDER, CHART_TITLE)?
+            set_val(mut x, body, "autoTitleDeleted", CHART_ORDER, flag(words.is_none()))
+        }
+        return c.change_title(mut x, x.child(body, "title"))?
+    }
+    if c.part == "legend" {
+        if std.mem.take(mut c.place) is .Some(place) { change_legend(mut x, body, place)? }
+        let legend = x.child(body, "legend") ?? return
+        if std.mem.take(mut c.overlay) is .Some(on) { set_val(mut x, legend, "overlay", LEGEND_ORDER, flag(on)) }
+        c.look(mut x, legend, LEGEND_ORDER)?
+        return c.letters(mut x, legend, LEGEND_ORDER)?
+    }
+    let area = x.child(body, "plotArea") ?? fail error("The chart is empty.")
+    match c.part {
+        "plot_area" => {
+            // The look of the area comes after its plots and axes.
+            let _ = x.ensure(area, "spPr", PLOT_AREA_ORDER)
+            c.look(mut x, area, PLOT_AREA_ORDER)?
+        }
+        "series" => c.change_series(mut x, area, sources)?
+        "labels" => c.change_point_labels(mut x, area)?
+        "trendline" => c.change_trendlines(mut x, area)?
+        "group" => c.change_group(mut x, area)?
+        _ => c.change_axis_part(mut x, area)?
+    }
+}
+
+fn ChartChange.change_point_labels(mut c: ChartChange, mut x: office_files.Xml, area: office_files.NodeId) fails { Error } {
+    if c.position is .Some(name) {
+        let place = pick(POSITIONS, "position", name)?
+        let fits = if plot_with(x, area, c.series ?? 1) is .Some(plot) { has_label_place(x, plot, place) } else { false }
+        if !fits { fail error("The labels of this type of chart cannot be there.") }
+    }
+    let series = needed_series(x, area, c.series)?
+    if c.delete { return delete_labels(mut x, series, c.point)? }
+    let labels = labels_of(mut x, series)?
+    if c.point is .Some(point) { labels = label_of(mut x, labels, std.num.max(point, 1) - 1)? }
+    c.change_labels(mut x, labels)?
+}
+
+fn ChartChange.change_axis_part(mut c: ChartChange, mut x: office_files.Xml, area: office_files.NodeId) fails { Error } {
+    let name = c.part.clone()
+    let choice = axis_choice(name) ?? fail error("A chart has no part \"$name\". Use $PARTS.")
+    let axis = axis_of(x, area, choice) ?? fail error("The chart does not have this axis.")
+    if name.ends_with("title") {
+        if std.mem.take(mut c.text) is .Some(text) { change_axis_title(mut x, axis, text)? }
+        return c.change_title(mut x, x.child(axis, "title"))?
+    }
+    if name.ends_with("gridlines") {
+        let own = if name.contains("minor") { "minorGridlines" } else { "majorGridlines" }
+        let lines = x.child(axis, own) ?? fail error("The axis has no such lines.")
+        return c.look(mut x, lines, GRIDLINES_ORDER)?
+    }
+    if !name.ends_with("axis") { fail error("A chart has no part \"$name\". Use $PARTS.") }
+    if std.mem.take(mut c.crosses) is .Some(crossing) {
+        // Where this axis meets the other one is written at the other one.
+        let other = axis_of(x, area, .{ is_values: !choice.is_values, is_second: choice.is_second }) ?? fail error("The chart has no other axis.")
+        cross(mut x, other, crossing)?
+    }
+    c.change_axis(mut x, axis)?
+}
+
+fn ChartChange.change_title(mut c: ChartChange, mut x: office_files.Xml, own: Option<office_files.NodeId>) fails { Error } {
+    let has_look = c.fill.is_some() || c.line.is_some() || c.line_width.is_some() || c.dash.is_some()
+    if !has_look && c.overlay.is_none() && c.font.is_none() && c.rotation.is_none() { return }
+    let title = own ?? fail error("There is no title yet. Give its \"text\" first.")
+    if std.mem.take(mut c.overlay) is .Some(on) { set_val(mut x, title, "overlay", TITLE_ORDER, flag(on)) }
+    c.look(mut x, title, TITLE_ORDER)?
+    c.letters(mut x, title, TITLE_ORDER)?
+}
+
+fn cross(mut x: office_files.Xml, axis: office_files.NodeId, crossing: Crossing) fails { Error } {
+    let place = match crossing {
+        .Number { at } => {
+            x.remove_all(axis, ["crosses"])
+            set_val(mut x, axis, "crossesAt", AXIS_ORDER, number_or_none(.Some(at)))
+            return
+        }
+        .Name { text } => pick(CROSSINGS, "crosses", text)?
+        .Other => fail error("\"crosses\" is a number, auto, min, or max.")
+    }
+    x.remove_all(axis, ["crossesAt"])
+    set_val(mut x, axis, "crosses", AXIS_ORDER, .Some(place))
+}
+
+fn needed_series(x: office_files.Xml, area: office_files.NodeId, nth: Option<u64>) -> office_files.NodeId fails { Error } {
+    let own = nth ?? fail error("Say which \"series\", counted from 1.")
+    series_of(x, area, own) ?? fail error("The chart has ${series_count(x, area)} series, and not a number $own.")
+}
+
+/// The type of the plot with a series.
+fn plot_name(x: office_files.Xml, area: office_files.NodeId, nth: u64) -> str {
+    if plot_with(x, area, nth) is .Some(plot) { "${x.tag(plot)}" } else { "" }
+}
+
+fn put_source(mut x: office_files.Xml, series: office_files.NodeId, name: str, source: Option<Option<str>>) fails { Error } {
+    let own = source ?? return
+    x.remove_all(series, [name.clone()])
+    let text = own ?? return
+    let made = added(mut x, text)?
+    x.rename(made, name)
+    x.insert_ordered(series, made, SERIES_ORDER)
+}
+
+fn ChartChange.change_series(mut c: ChartChange, mut x: office_files.Xml, area: office_files.NodeId, sources: Sources) fails { Error } {
+    if c.add {
+        if series_count(x, area) >= MAX_SERIES { fail error("A chart can show $MAX_SERIES series.") }
+        c.series = .Some(add_series(mut x, area)?)
+    }
+    let nth = c.series ?? fail error("Say which \"series\", counted from 1.")
+    let _ = needed_series(x, area, c.series)?
+    if c.delete { return remove_series(mut x, area, nth) }
+    if std.mem.take(mut c.axis) is .Some(axis) {
+        let side = match axis { "first" => Side.First, "second" => Side.Second, _ => fail error("\"axis\" is first or second.") }
+        move_to_axis(mut x, area, nth, side)?
+    }
+    if std.mem.take(mut c.kind) is .Some(kind) { move_to_kind(mut x, area, nth, kind)? }
+    let plot = plot_name(x, area, nth)
+    let is_scatter = plot == "scatterChart" || plot == "bubbleChart"
+    let series = needed_series(x, area, .Some(nth))?
+    put_source(mut x, series, "tx", sources.name)?
+    put_source(mut x, series, if is_scatter { "xVal" } else { "cat" }, sources.categories)?
+    put_source(mut x, series, if is_scatter { "yVal" } else { "val" }, sources.values)?
+    if std.mem.take(mut c.smooth) is .Some(on) {
+        if plot != "lineChart" && plot != "scatterChart" { fail error("Only lines can be \"smooth\".") }
+        set_val(mut x, series, "smooth", SERIES_ORDER, flag(on))
+    }
+    if c.point is .Some(point) {
+        let own = point_of(mut x, series, std.num.max(point, 1) - 1)?
+        c.change_marker(mut x, own, POINT_ORDER, plot)?
+        c.look(mut x, own, POINT_ORDER)?
+    } else {
+        c.change_marker(mut x, series, SERIES_ORDER, plot)?
+        c.look(mut x, series, SERIES_ORDER)?
+    }
+}
+
+fn ChartChange.change_marker(mut c: ChartChange, mut x: office_files.Xml, holder: office_files.NodeId, order: [str], plot: str) fails { Error } {
+    if c.marker.is_none() && c.marker_size.is_none() && c.marker_fill.is_none() { return }
+    if !is_line_plot(plot) { fail error("Only lines and scatter charts have markers.") }
+    let marker = x.ensure(holder, "marker", order)
+    if std.mem.take(mut c.marker) is .Some(symbol) {
+        if !is_one_of(symbol, MARKERS) { fail error("\"marker\" is one of: ${std.text.join(names_in(MARKERS), ", ")}.") }
+        set_val(mut x, marker, "symbol", MARKER_ORDER, .Some(symbol))
+    }
+    if std.mem.take(mut c.marker_size) is .Some(size) { set_val(mut x, marker, "size", MARKER_ORDER, .Some("${std.num.clamp(size, 2, 72)}")) }
+    if std.mem.take(mut c.marker_fill) is .Some(color) {
+        let shape = x.ensure(marker, "spPr", MARKER_ORDER)
+        remove_fills(mut x, shape)
+        let _ = insert_new(mut x, shape, paint(color)?, SHAPE_ORDER)?
+    }
+}
+
+/// The labels of a series, which are made when it shows none.
+fn labels_of(mut x: office_files.Xml, series: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    if x.child(series, "dLbls") is .Some(labels) { if !is_switched_off(x, labels) { return labels } }
+    x.remove_all(series, ["dLbls"])
+    insert_new(mut x, series, label_settings(false, .None), SERIES_ORDER)?
+}
+
+/// The label of one point, which starts with the settings of all labels.
+fn label_of(mut x: office_files.Xml, labels: office_files.NodeId, index: u64) -> office_files.NodeId fails { Error } {
+    if with_number(x, labels, "dLbl", index) is .Some(own) { return own }
+    let label = added(mut x, "<c:dLbl>${val("idx", "$index")}</c:dLbl>")?
+    for part in x.elements(labels) {
+        let name = x.tag(part)
+        if !is_one_of(name, ["numFmt", "spPr", "txPr", "dLblPos", "separator"]) && !name.starts_with("show") { continue }
+        if name != "showLeaderLines" { x.append(label, copied(mut x, part)?) }
+    }
+    for later in x.elements(labels) {
+        if x.is(later, "dLbl") && (number_in(x, later, "idx") ?? 0) <= index { continue }
+        x.insert_before(later, label)
+        return label
+    }
+    x.append(labels, label)
+    label
+}
+
+fn delete_labels(mut x: office_files.Xml, series: office_files.NodeId, point: Option<u64>) fails { Error } {
+    let .Some(own) = point else {
+        x.remove_all(series, ["dLbls"])
+        return
+    }
+    let labels = x.child(series, "dLbls") ?? return
+    let label = label_of(mut x, labels, std.num.max(own, 1) - 1)?
+    for part in x.elements(label) { if !x.is(part, "idx") { x.detach(part) } }
+    set_val(mut x, label, "delete", ["idx", "delete"], .Some("1"))
+}
+
+fn ChartChange.change_trendlines(mut c: ChartChange, mut x: office_files.Xml, area: office_files.NodeId) fails { Error } {
+    let nth = c.series ?? fail error("Say which \"series\", counted from 1.")
+    let plot = plot_name(x, area, nth)
+    let series = needed_series(x, area, c.series)?
+    if c.add {
+        if !is_one_of(plot, ["barChart", "lineChart", "areaChart", "scatterChart", "bubbleChart"]) {
+            fail error("This type of chart cannot have trendlines.")
+        }
+        let line = "<c:trendline>${val("trendlineType", "linear")}${val("dispRSqr", "0")}${val("dispEq", "0")}</c:trendline>"
+        let _ = insert_new(mut x, series, line, SERIES_ORDER)?
+        c.trendline = .Some(x.all(series, "trendline").len())
+    }
+    let line = nth_of(x.all(series, "trendline"), std.num.max(c.trendline ?? 1, 1) - 1) ?? fail error("The series has no such trendline.")
+    if c.delete { return x.detach(line) }
+    c.change_trendline(mut x, line)?
+}
+
+/// Settings that the series of a plot have together, such as the gap between bars.
+fn ChartChange.change_group(mut c: ChartChange, mut x: office_files.Xml, area: office_files.NodeId) fails { Error } {
+    let plot = plot_with(x, area, c.series ?? 1) ?? fail error("The chart is empty.")
+    if std.mem.take(mut c.stacking) is .Some(stacking) { stack(mut x, plot, stacking)? }
+    let look = PointLook { marks: std.mem.take(mut c.markers), lines: std.mem.take(mut c.lines), smooth: std.mem.take(mut c.smooth) }
+    if look.marks.is_some() || look.lines.is_some() || look.smooth.is_some() { draw_points(mut x, plot, look)? }
+    if std.mem.take(mut c.gap) is .Some(gap) { set_plot(mut x, plot, "gapWidth", "${std.num.min(gap, 500)}")? }
+    if std.mem.take(mut c.overlap) is .Some(share) { set_plot(mut x, plot, "overlap", "${std.num.clamp(share, -100, 100)}")? }
+    if std.mem.take(mut c.hole) is .Some(size) { set_plot(mut x, plot, "holeSize", "${std.num.clamp(size, 10, 90)}")? }
+    if std.mem.take(mut c.angle) is .Some(angle) { set_plot(mut x, plot, "firstSliceAng", "${angle % 360}")? }
+    if std.mem.take(mut c.vary_colors) is .Some(on) { set_plot(mut x, plot, "varyColors", bit(on))? }
+}

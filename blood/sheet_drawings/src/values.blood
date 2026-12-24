@@ -1,0 +1,310 @@
+/// The copies of cells that charts keep, for programs that can't calculate.
+namespace sheet_drawings
+
+/// Points that are kept for one series.
+const MAX_POINTS: u64 = 20_000
+
+/// Cells that a chart shows, with the name of their sheet as the chart has it.
+@derive(Eq, Show)
+struct ShownCells { sheet: str, area: sheet_model.Area }
+
+fn read_shown(formula: str) -> Option<ShownCells> {
+    let own = sheet_parts.split_range(formula) catch { sheet_parts.Error { .. } => return .None }
+    .Some(ShownCells { area: sheet_model.Area.parse(own.cells)?, sheet: own.sheet? })
+}
+
+/// Reads the formula of a reference such as `numRef`.
+fn cells_of(x: office_files.Xml, reference: office_files.NodeId) -> Option<ShownCells> { read_shown(x.all_text(x.child(reference, "f")?)) }
+
+fn is_reference(x: office_files.Xml, id: office_files.NodeId) -> bool { x.is_element(id) && (x.is(id, "numRef") || x.is(id, "strRef")) }
+
+/// The cells that a chart shows, on sheets that are there. `chart` is any element with all of the chart in it.
+pub fn shown_cells(x: office_files.Xml, chart: office_files.NodeId, book: sheet_model.Workbook) -> Vec<SheetArea> {
+    let all: Vec<SheetArea> = []
+    let at: Option<office_files.NodeId> = .Some(chart)
+    while at is .Some(id) {
+        if is_reference(x, id) {
+            if cells_of(x, id) is .Some(cells) {
+                if book.sheet_index(cells.sheet) is .Some(sheet) { all.push(.{ sheet, area: cells.area }) }
+            }
+        }
+        at = x.next_inside(chart, id)
+    }
+    all
+}
+
+/// One value of a chart: its place among the cells, and its text.
+struct Point { index: u64, text: str }
+
+/// What a chart keeps of some cells.
+struct Kept { format: Option<str>, count: u64, points: Vec<Point> }
+
+fn kept_of(book: sheet_model.Workbook, place: SheetArea, numbers: bool, mut formats: sheet_model.FormatCache) -> Kept {
+    let area = place.area
+    let sheet = book.sheets[place.sheet.to_u64()]
+    let format: Option<str> = if numbers { .Some(book.style(sheet.style_at(area.top, area.left)).number_format.clone()) } else { .None }
+    let kept = Kept { format, count: area.cells(), points: [] }
+    for own in sheet.rows.range(area.top, area.bottom) {
+        let data = sheet.rows.row(own)
+        let start = (own.number - area.top).to_u64() * area.cols().to_u64()
+        for cell in data.cells_in(area.left, area.right) {
+            if cell.is_empty() { continue }
+            let index = start + (cell.column() - area.left).to_u64()
+            if !numbers {
+                kept.points.push(Point { index, text: book.shown(sheet, cell, mut formats).text })
+            } else if cell.number() is .Some(number) {
+                kept.points.push(Point { index, text: sheet_parts.format_number(number) })
+            }
+        }
+    }
+    kept
+}
+
+fn Point.to_xml(p: Point) -> str { "<c:pt idx=\"${p.index}\"><c:v>${plain(p.text)}</c:v></c:pt>" }
+
+fn Kept.to_xml(k: Kept, name: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(64 + k.points.len() * 48)
+    out.push_str("<c:$name>")
+    if k.format is .Some(format) { out.push_str("<c:formatCode>${plain(format)}</c:formatCode>") }
+    out.push_str("<c:ptCount val=\"${k.count}\"/>")
+    for p in k.points { out.push_str(p.to_xml()) }
+    out.push_str("</c:$name>")
+    out.to_str() catch { std.Malformed { .. } => fail error("The values of a chart are not text.") }
+}
+
+const CACHE_ORDER: [str; 4] = ["formatCode", "ptCount", "pt", "extLst"]
+const REFERENCE_ORDER: [str; 4] = ["f", "numCache", "strCache", "extLst"]
+
+/// Brings the kept values of a reference up to date. Only what is different changes in the tree. Says whether anything was.
+fn refresh_reference(mut x: office_files.Xml, reference: office_files.NodeId, book: sheet_model.Workbook, mut formats: sheet_model.FormatCache) -> bool fails { Error } {
+    let cells = cells_of(x, reference) ?? return false
+    let sheet = book.sheet_index(cells.sheet) ?? return false
+    if cells.area.cells() > MAX_POINTS { return false }
+    let numbers = x.is(reference, "numRef")
+    let (name, other) = if numbers { ("numCache", "strCache") } else { ("strCache", "numCache") }
+    let kept = kept_of(book, SheetArea { sheet, area: cells.area }, numbers, mut formats)
+    let is_changed = x.child(reference, other).is_some()
+    if is_changed { x.remove_all(reference, [other.clone()]) }
+    let cache = x.child(reference, name)
+    if cache is .Some(own) { if x.child(own, "pt").is_none() && !kept.points.is_empty() { cache = .None } }
+    let .Some(own) = cache else {
+        x.remove_all(reference, [name.clone()])
+        let _ = insert_new(mut x, reference, kept.to_xml(name)?, REFERENCE_ORDER)?
+        return true
+    }
+    if kept.format is .Some(format) {
+        let code = x.ensure(own, "formatCode", CACHE_ORDER)
+        if x.all_text(code) != format {
+            x.set_text(code, format)
+            is_changed = true
+        }
+    }
+    let count = x.ensure(own, "ptCount", CACHE_ORDER)
+    if !x.attr_is(count, "val", "${kept.count}") {
+        x.set_attr(count, "val", "${kept.count}")
+        is_changed = true
+    }
+    if refresh_points(mut x, own, kept.points)? { is_changed = true }
+    is_changed
+}
+
+/// Makes the points of a list those that are wanted. Both are in the order of their places.
+fn refresh_points(mut x: office_files.Xml, cache: office_files.NodeId, points: Vec<Point>) -> bool fails { Error } {
+    let is_changed = false
+    let next: u64 = 0
+    for old in x.all(cache, "pt") {
+        let index = x.whole(old, "idx") ?? std.u64.MAX
+        while next < points.len() && points[next].index < index {
+            let made = added(mut x, points[next].to_xml())?
+            x.insert_before(old, made)
+            next += 1
+            is_changed = true
+        }
+        if next == points.len() || points[next].index != index {
+            x.detach(old)
+            is_changed = true
+            continue
+        }
+        let value = x.ensure(old, "v", ["v"])
+        if x.all_text(value) != points[next].text {
+            x.set_text(value, points[next].text)
+            is_changed = true
+        }
+        next += 1
+    }
+    for i in next..points.len() {
+        let made = added(mut x, points[i].to_xml())?
+        x.insert_ordered(cache, made, CACHE_ORDER)
+        is_changed = true
+    }
+    is_changed
+}
+
+/// Brings all values that a chart keeps up to date. Says whether any was different.
+pub fn refresh_chart(mut p: office_files.Package, part: str, book: sheet_model.Workbook) -> bool fails { Error } {
+    let tree = opened(mut p, part)?
+    let formats = sheet_model.FormatCache.new()
+    refresh_where(mut p.trees[tree], book, .None, mut formats)?
+}
+
+fn refresh_where(mut x: office_files.Xml, book: sheet_model.Workbook, changed: Option<ChangedCells>, mut formats: sheet_model.FormatCache) -> bool fails { Error } {
+    let is_changed = false
+    for id in x.descendants(x.root()) {
+        if !is_reference(x, id) { continue }
+        if changed is .Some(own) {
+            let cells = cells_of(x, id) ?? continue
+            if !own.touches(cells) { continue }
+        }
+        if refresh_reference(mut x, id, book, mut formats)? { is_changed = true }
+    }
+    is_changed
+}
+
+/// Cells that changed, for quick questions.
+struct ChangedCells { sheets: Vec<ChangedSheet> }
+
+/// The changed cells of a sheet. When there are many, only their rows are known.
+struct ChangedSheet { name: str, areas: Vec<sheet_model.Area>, rows: Vec<(u32, u32)> }
+
+const MAX_CHANGED_AREAS: u64 = 64
+
+fn ChangedCells.new(book: sheet_model.Workbook, changed: [SheetArea]) -> ChangedCells {
+    let of_sheet: Vec<Vec<sheet_model.Area>> = []
+    for _ in 0..book.sheets.len() { of_sheet.push([]) }
+    for i in 0..changed.len {
+        let sheet = changed[i].sheet.to_u64()
+        if sheet < of_sheet.len() { of_sheet[sheet].push(changed[i].area) }
+    }
+    let all = ChangedCells { sheets: [] }
+    for i in 0..of_sheet.len() {
+        if of_sheet[i].is_empty() { continue }
+        let own = ChangedSheet { name: book.sheets[i].name.clone(), areas: [], rows: [] }
+        if of_sheet[i].len() <= MAX_CHANGED_AREAS { own.areas = of_sheet[i].clone() } else {
+            let areas = of_sheet[i].clone()
+            areas.sort_by { a, b => a.top.cmp(b.top) }
+            for area in areas {
+                let last = own.rows.len()
+                if last > 0 && area.top <= own.rows[last - 1].1.saturating_add(1) {
+                    own.rows[last - 1] = (own.rows[last - 1].0, std.num.max(own.rows[last - 1].1, area.bottom))
+                } else { own.rows.push((area.top, area.bottom)) }
+            }
+        }
+        all.sheets.push(own)
+    }
+    all
+}
+
+/// Whether a chart that shows these cells may have to change.
+fn ChangedCells.touches(c: ChangedCells, cells: ShownCells) -> bool {
+    for sheet in c.sheets {
+        if !sheet_formulas.same_name(sheet.name, cells.sheet) { continue }
+        for area in sheet.areas { if area.touches(cells.area) { return true } }
+        // The first rows that end at or below the top of the cells.
+        let (low, high): (u64, u64) = (0, sheet.rows.len())
+        while low < high {
+            let middle = low + (high - low) / 2
+            if sheet.rows[middle].1 < cells.area.top { low = middle + 1 } else { high = middle }
+        }
+        if low < sheet.rows.len() && sheet.rows[low].0 <= cells.area.bottom { return true }
+    }
+    false
+}
+
+/// Which cells the charts of a workbook show, so that a change of cells costs nothing for the charts without them. Keep one next
+/// to an open file, and call [[ChartValues.refresh]] after each change.
+pub struct ChartValues {
+    priv version: Option<office_files.PackageVersion> = .None
+    priv charts: std.BTreeMap<str, Vec<ShownCells>> = std.BTreeMap.new()
+}
+
+/// For a file whose charts nobody has looked at. The first call of [[ChartValues.refresh]] does so.
+pub fn ChartValues.new() -> ChartValues { ChartValues {} }
+
+fn is_chart_part(name: str) -> bool { name.contains("/charts/chart") && name.ends_with(".xml") }
+
+fn tree_shown(x: office_files.Xml) -> Vec<ShownCells> {
+    let all: Vec<ShownCells> = []
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(id) {
+        if is_reference(x, id) { if cells_of(x, id) is .Some(cells) { all.push(move cells) } }
+        at = x.next_inside(x.root(), id)
+    }
+    all
+}
+
+/// Reads the references of a chart without making a tree of it.
+fn scan_chart(p: office_files.Package, part: str) -> Vec<ShownCells> {
+    let all: Vec<ShownCells> = []
+    let text = p.text(part) catch { office_files.Error { .. } => return all }
+    let r = office_files.XmlReader.new(text)
+    let holders: Vec<bool> = []
+    loop {
+        let event = r.next() catch { office_files.Error { .. } => return all }
+        match event {
+            .Done => return all
+            .Start => {
+                let name = r.local()
+                if name == "f" && !holders.is_empty() && holders[holders.len() - 1] {
+                    let formula = r.inner_text() catch { office_files.Error { .. } => return all }
+                    if read_shown(formula) is .Some(cells) { all.push(move cells) }
+                } else { holders.push(name == "numRef" || name == "strRef") }
+            }
+            .End => { let _ = holders.pop() ?? false }
+            _ => {}
+        }
+    }
+}
+
+/// Brings the values up to date that charts keep of changed cells, and all values of charts that changed themselves since the
+/// last call. Gives the parts of the charts that this changed. A chart that cannot be read stays as it is, as the change of a
+/// cell has nothing to do with that. When this fails, the caller has to go back to the version before.
+pub fn ChartValues.refresh(mut v: ChartValues, mut p: office_files.Package, book: sheet_model.Workbook, changed: [SheetArea]) -> Vec<str> fails { Error } {
+    let known: Option<Vec<str>> = if v.version is .Some(version) { p.changed_parts(version) } else { .None }
+    let fresh: std.BTreeSet<str> = std.BTreeSet.new()
+    if known is .Some(parts) {
+        for part in parts {
+            if !is_chart_part(part) { continue }
+            v.charts.remove(part)
+            if p.has(part) { fresh.insert(part.clone()) }
+        }
+    } else {
+        v.charts = std.BTreeMap.new()
+        for part in p.names() { if is_chart_part(part) { v.charts.insert(part.clone(), scan_chart(p, part)) } }
+    }
+    let cells = ChangedCells.new(book, changed)
+    let formats = sheet_model.FormatCache.new()
+    let done: Vec<str> = []
+    for part in fresh.to_vec_cloned() {
+        let tree = opened(mut p, part) catch {
+            Error { .. } => {
+                v.charts.insert(part.clone(), [])
+                continue
+            }
+        }
+        if refresh_where(mut p.trees[tree], book, .None, mut formats)? { done.push(part.clone()) }
+        v.charts.insert(part.clone(), tree_shown(p.trees[tree]))
+    }
+    let touched: Vec<str> = []
+    for part in v.charts.keys_cloned() {
+        let shown = v.charts.get_view(part) ?? continue
+        if fresh.contains(part) { continue }
+        for i in 0..shown.len() {
+            if cells.touches(shown[i]) {
+                touched.push(part.clone())
+                break
+            }
+        }
+    }
+    let wanted: Option<ChangedCells> = .Some(cells)
+    for part in touched {
+        let tree = opened(mut p, part) catch {
+            Error { .. } => {
+                v.charts.insert(part.clone(), [])
+                continue
+            }
+        }
+        if refresh_where(mut p.trees[tree], book, wanted, mut formats)? { done.push(part.clone()) }
+    }
+    v.version = .Some(p.version())
+    done
+}

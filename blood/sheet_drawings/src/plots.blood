@@ -1,0 +1,476 @@
+/// The plots of a chart: which one a series is in, on which axes, and what its series share.
+///
+/// Series are counted from one, in the order in which the chart shows them. It stays the same when a series gets another type
+/// or axis, although the series moves to another plot in the file.
+namespace sheet_drawings
+
+pub fn is_plot(x: office_files.Xml, id: office_files.NodeId) -> bool { x.tag(id).ends_with("Chart") }
+
+pub fn is_axis(x: office_files.Xml, id: office_files.NodeId) -> bool { x.tag(id).ends_with("Ax") }
+
+/// The plots in the area of a chart, its element `plotArea`.
+pub fn plots_of(x: office_files.Xml, area: office_files.NodeId) -> Vec<office_files.NodeId> {
+    x.elements(area).filter { id => is_plot(x, id) }
+}
+
+pub fn axes_of(x: office_files.Xml, area: office_files.NodeId) -> Vec<office_files.NodeId> {
+    x.elements(area).filter { id => is_axis(x, id) }
+}
+
+fn first_plot(x: office_files.Xml, area: office_files.NodeId) -> Option<office_files.NodeId> {
+    let at = x.first_element(area)
+    while at is .Some(id) {
+        if is_plot(x, id) { return at }
+        at = x.next_element(id)
+    }
+    .None
+}
+
+/// The type of a plot, when it is one that can be made here.
+pub fn kind_of(x: office_files.Xml, plot: office_files.NodeId) -> Option<ChartKind> {
+    .Some(match x.tag(plot) {
+        "barChart" => if (x.val(plot, "barDir") ?? "") == "bar" { ChartKind.Bar } else { ChartKind.Column }
+        "lineChart" => .Line
+        "areaChart" => .Area
+        "pieChart" => .Pie
+        "doughnutChart" => .Doughnut
+        "scatterChart" => .Scatter
+        _ => return .None
+    })
+}
+
+fn is_round_plot(name: str) -> bool { is_one_of(name, ["pieChart", "pie3DChart", "ofPieChart", "doughnutChart"]) }
+
+/// A series and the plot that it is in.
+@derive(Copy, Eq, Show)
+pub struct SeriesPlace { pub plot: office_files.NodeId, pub series: office_files.NodeId }
+
+@derive(Copy)
+struct Numbered { order: u64, at: u64, place: SeriesPlace }
+
+/// The series of a chart in the order in which it shows them.
+pub fn series_places(x: office_files.Xml, area: office_files.NodeId) -> Vec<SeriesPlace> {
+    let found: Vec<Numbered> = []
+    let is_sorted = true
+    for plot in plots_of(x, area) {
+        for series in x.all(plot, "ser") {
+            let order = number_in(x, series, "order") ?? 0
+            if !found.is_empty() && found[found.len() - 1].order > order { is_sorted = false }
+            found.push(Numbered { order, at: found.len(), place: .{ plot, series } })
+        }
+    }
+    if !is_sorted { found.sort_by { a, b => if a.order != b.order { a.order.cmp(b.order) } else { a.at.cmp(b.at) } } }
+    found.map { f => f.place }
+}
+
+pub fn series_count(x: office_files.Xml, area: office_files.NodeId) -> u64 {
+    let count: u64 = 0
+    for plot in plots_of(x, area) { count += x.all(plot, "ser").len() }
+    count
+}
+
+fn place_of(x: office_files.Xml, area: office_files.NodeId, nth: u64) -> Option<SeriesPlace> {
+    if nth == 0 { return .None }
+    series_places(x, area).get_cloned(nth - 1)
+}
+
+/// A series, counted from one.
+pub fn series_of(x: office_files.Xml, area: office_files.NodeId, nth: u64) -> Option<office_files.NodeId> {
+    .Some(place_of(x, area, nth)?.series)
+}
+
+/// The plot that a series is in. A chart without data has only one.
+pub fn plot_with(x: office_files.Xml, area: office_files.NodeId, nth: u64) -> Option<office_files.NodeId> {
+    if nth == 0 { return .None }
+    let all = series_places(x, area)
+    if all.is_empty() { return first_plot(x, area) }
+    .Some(all.get_cloned(nth - 1)?.plot)
+}
+
+fn axis_ids(x: office_files.Xml, plot: office_files.NodeId) -> Vec<str> {
+    let ids: Vec<str> = []
+    for axis in x.all(plot, "axId") { if x.attr(axis, "val") is .Some(id) { ids.push(move id) } }
+    ids
+}
+
+/// The axes that the first plot uses.
+fn first_axes(x: office_files.Xml, area: office_files.NodeId) -> Vec<str> {
+    match first_plot(x, area) { .Some(plot) => axis_ids(x, plot), .None => [] }
+}
+
+/// Which axis of a chart is meant. `is_second` is for those on the other side.
+@derive(Copy, Eq, Show)
+pub struct AxisChoice { pub is_values: bool, pub is_second: bool = false }
+
+/// The axis with the values, or the one with the labels. In a scatter chart both have values, and the first one runs along the
+/// bottom.
+pub fn axis_of(x: office_files.Xml, area: office_files.NodeId, choice: AxisChoice) -> Option<office_files.NodeId> {
+    let first = first_axes(x, area)
+    let own = axes_of(x, area).filter { id => first.contains(x.val(id, "axId") ?? "") != choice.is_second }
+    chosen_axis(x, own, choice.is_values)
+}
+
+fn chosen_axis(x: office_files.Xml, own: [office_files.NodeId], is_values: bool) -> Option<office_files.NodeId> {
+    let labels: u64 = 0
+    for i in 0..own.len {
+        if x.tag(own[i]) != "valAx" {
+            labels = i
+            break
+        }
+    }
+    if !is_values { return if own.len == 0 { .None } else { .Some(own[labels]) } }
+    for i in 0..own.len { if i != labels && x.tag(own[i]) == "valAx" { return .Some(own[i]) } }
+    .None
+}
+
+/// Whether a series is read from the axis on the other side.
+pub fn is_on_second(x: office_files.Xml, area: office_files.NodeId, nth: u64) -> bool {
+    match plot_with(x, area, nth) { .Some(plot) => axis_ids(x, plot) != first_axes(x, area), .None => false }
+}
+
+/// A series of a type without any data.
+fn plain_series(mut x: office_files.Xml, kind: ChartKind, index: u64) -> office_files.NodeId fails { Error } {
+    let made = added(mut x, NewChart { kind }.series_text(index, NewSeries {}, 0))?
+    x.remove_all(made, ["val", "yVal"])
+    made
+}
+
+/// The color that the theme has for a series.
+fn theme_color(index: u64) -> str { "<a:schemeClr val=\"accent${index % 6 + 1}\"/>" }
+
+/// Adds a series without data to the first plot and gives its number.
+fn add_series(mut x: office_files.Xml, area: office_files.NodeId) -> u64 fails { Error } {
+    let (index, order, count): (u64, u64, u64) = (0, 0, 0)
+    for plot in plots_of(x, area) {
+        for series in x.all(plot, "ser") {
+            count += 1
+            index = std.num.max(index, std.num.min(number_in(x, series, "idx") ?? 0, MAX_NUMBER) + 1)
+            order = std.num.max(order, std.num.min(number_in(x, series, "order") ?? 0, MAX_NUMBER) + 1)
+        }
+    }
+    let plot = first_plot(x, area) ?? fail error("The chart is empty.")
+    let all = x.all(plot, "ser")
+    let made = if all.is_empty() { first_series(mut x, plot, index)? } else { next_series(mut x, all[all.len() - 1], index)? }
+    set_val(mut x, made, "order", SERIES_ORDER, .Some("$order"))
+    set_val(mut x, made, "idx", SERIES_ORDER, .Some("$index"))
+    x.insert_ordered(plot, made, PLOT_ORDER)
+    count + 1
+}
+
+/// The largest number of a series that the format has.
+const MAX_NUMBER: u64 = 4_294_967_294
+
+/// A series that looks like the one before it, in the next color.
+fn next_series(mut x: office_files.Xml, last: office_files.NodeId, index: u64) -> office_files.NodeId fails { Error } {
+    let made = x.clone_shallow(last)
+    for part in x.elements(last) {
+        if !is_one_of(x.tag(part), ["spPr", "marker", "invertIfNegative", "cat", "xVal", "smooth", "shape"]) { continue }
+        let own = copied(mut x, part)?
+        x.append(made, own)
+    }
+    for name in ["spPr", "marker"] {
+        let .Some(look) = x.child(made, name) else { continue }
+        for fill in x.find_all(look, "solidFill") {
+            // One inside of another one is gone by now.
+            if !x.is_inside(look, fill) { continue }
+            x.clear(fill)
+            let color = added(mut x, theme_color(index))?
+            x.append(fill, color)
+        }
+    }
+    made
+}
+
+/// The first series of a chart without data, which looks as the plot says.
+fn first_series(mut x: office_files.Xml, plot: office_files.NodeId, index: u64) -> office_files.NodeId fails { Error } {
+    let made = plain_series(mut x, kind_of(x, plot) ?? .Column, index)?
+    let style = x.val(plot, "scatterStyle") ?? "marker"
+    if has_on(x, plot, "marker") { show_marks(mut x, made, true) }
+    if style != "marker" {
+        join_points(mut x, made, true)?
+        show_marks(mut x, made, style.ends_with("Marker"))
+        set_val(mut x, made, "smooth", SERIES_ORDER, flag(style.starts_with("smooth")))
+    }
+    made
+}
+
+fn remove_series(mut x: office_files.Xml, area: office_files.NodeId, nth: u64) {
+    if place_of(x, area, nth) is .Some(place) { x.detach(place.series) }
+    tidy(mut x, area)
+}
+
+/// Takes away plots that have lost all their series, and axes that nothing uses any more. One plot always stays.
+fn tidy(mut x: office_files.Xml, area: office_files.NodeId) {
+    let plots = plots_of(x, area)
+    let kept: u64 = 0
+    for i in 0..plots.len() {
+        if x.child(plots[i], "ser").is_some() {
+            kept = i
+            break
+        }
+    }
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..plots.len() {
+        if i != kept && x.child(plots[i], "ser").is_none() {
+            x.detach(plots[i])
+            continue
+        }
+        for id in axis_ids(x, plots[i]) { used.insert(id.clone()) }
+    }
+    for axis in axes_of(x, area) {
+        let is_used = if x.val(axis, "axId") is .Some(id) { used.contains(id) } else { false }
+        if !is_used { x.detach(axis) }
+    }
+}
+
+/// Puts a plot with these axes in front, since the first plot says which axes are the first ones.
+fn lead_with(mut x: office_files.Xml, area: office_files.NodeId, axes: Vec<str>) {
+    let plots = plots_of(x, area)
+    for i in 0..plots.len() {
+        if axis_ids(x, plots[i]) != axes { continue }
+        if i > 0 { x.insert_before(plots[0], plots[i]) }
+        return
+    }
+}
+
+/// Puts a new plot behind the others.
+fn insert_plot(mut x: office_files.Xml, area: office_files.NodeId, plot: office_files.NodeId) {
+    let plots = plots_of(x, area)
+    if plots.is_empty() { x.append(area, plot) } else { x.insert_after(plots[plots.len() - 1], plot) }
+}
+
+/// The side that a series is read from.
+@derive(Copy, Eq, Show)
+enum Side { First, Second }
+
+/// Reads a series from the axis on one side or the other.
+fn move_to_axis(mut x: office_files.Xml, area: office_files.NodeId, nth: u64, side: Side) fails { Error } {
+    let to_second = side == .Second
+    if is_on_second(x, area, nth) == to_second { return }
+    let place = place_of(x, area, nth) ?? fail error("The chart is empty.")
+    let plot = place.plot
+    let kind = "${x.tag(plot)}"
+    if !is_one_of(kind, ["barChart", "lineChart", "areaChart", "scatterChart"]) { fail error("This type of chart has no second axis.") }
+    let first = first_axes(x, area)
+    let on_first: u64 = 0
+    let known: Option<Vec<str>> = .None
+    for p in plots_of(x, area) {
+        let own = axis_ids(x, p)
+        let is_first = own == first
+        if is_first { on_first += x.all(p, "ser").len() }
+        if is_first != to_second && known.is_none() { known = .Some(move own) }
+    }
+    if to_second && on_first < 2 { fail error("One series has to stay on the first axis.") }
+    let ids = known ?? add_second_axes(mut x, area)?
+    x.detach(place.series)
+    for p in plots_of(x, area) {
+        if x.tag(p) != kind || axis_ids(x, p) != ids { continue }
+        x.insert_ordered(p, place.series, PLOT_ORDER)
+        tidy(mut x, area)
+        lead_with(mut x, area, first)
+        return
+    }
+    let fresh = x.clone_shallow(plot)
+    for part in x.elements(plot) {
+        if x.is(part, "ser") { continue }
+        let own = copied(mut x, part)?
+        x.append(fresh, own)
+    }
+    set_axes(mut x, fresh, ids)
+    x.insert_ordered(fresh, place.series, PLOT_ORDER)
+    insert_plot(mut x, area, fresh)
+    tidy(mut x, area)
+    lead_with(mut x, area, first)
+}
+
+fn set_axes(mut x: office_files.Xml, plot: office_files.NodeId, ids: Vec<str>) {
+    x.remove_all(plot, ["axId"])
+    for id in ids {
+        let own = x.element_like(plot, "axId")
+        x.set_attr(own, "val", id)
+        x.insert_ordered(plot, own, PLOT_ORDER)
+    }
+}
+
+/// Makes axes like the first ones, with the values on the other side, and gives their numbers.
+fn add_second_axes(mut x: office_files.Xml, area: office_files.NodeId) -> Vec<str> fails { Error } {
+    let last: u64 = 0
+    for axis in axes_of(x, area) { last = std.num.max(last, number_in(x, axis, "axId") ?? 0) }
+    // Numbers beyond what the format allows are not continued.
+    last = std.num.min(last, 1_073_741_824)
+    let (labels, values) = ("${last + 1}", "${last + 2}")
+    let old_labels = axis_of(x, area, .{ is_values: false }) ?? fail error("The chart has no axes.")
+    let old_values = axis_of(x, area, .{ is_values: true }) ?? fail error("The chart has no axes.")
+    let all = axes_of(x, area)
+    let behind = all[all.len() - 1]
+    for is_values in [true, false] {
+        let old = if is_values { old_values } else { old_labels }
+        let axis = x.clone_shallow(old)
+        for part in x.elements(old) {
+            if is_one_of(x.tag(part), ["majorGridlines", "minorGridlines", "title", "crossesAt", "majorUnit", "minorUnit"]) { continue }
+            let own = copied(mut x, part)?
+            x.append(axis, own)
+        }
+        set_val(mut x, axis, "axId", AXIS_ORDER, .Some(if is_values { values.clone() } else { labels.clone() }))
+        set_val(mut x, axis, "crossAx", AXIS_ORDER, .Some(if is_values { labels.clone() } else { values.clone() }))
+        if is_values {
+            if x.child(axis, "scaling") is .Some(scaling) {
+                for part in x.elements(scaling) { if !x.is(part, "orientation") { x.detach(part) } }
+            }
+            let side = match (x.val(axis, "axPos") ?? "") { "b" => "t", "t" => "b", "r" => "l", _ => "r" }
+            set_val(mut x, axis, "axPos", AXIS_ORDER, .Some(side))
+        }
+        // The labels are there already, below the first axes.
+        set_val(mut x, axis, "delete", AXIS_ORDER, flag(!is_values))
+        set_val(mut x, axis, "crosses", AXIS_ORDER, .Some(if is_values { "max" } else { "autoZero" }))
+        x.insert_after(behind, axis)
+        behind = axis
+    }
+    [move labels, move values]
+}
+
+/// The types that can lie on top of each other.
+const LAYERS: [str; 3] = ["column", "line", "area"]
+
+/// Draws one series of a chart in another way than the others, such as a line above columns.
+fn move_to_kind(mut x: office_files.Xml, area: office_files.NodeId, nth: u64, name: str) fails { Error } {
+    let plot = plot_with(x, area, nth) ?? fail error("The chart is empty.")
+    let old = if kind_of(x, plot) is .Some(own) { own.name() } else { "" }
+    if old == name { return }
+    let kind = ChartKind.of(name) ?? ChartKind.Pie
+    if !is_one_of(name, LAYERS) || !is_one_of(old, LAYERS) {
+        fail error("One series cannot have this type here. In one chart, column, line, area go together. Change the type of the whole chart instead.")
+    }
+    let ids = axis_ids(x, plot)
+    let first = first_axes(x, area)
+    let place = place_of(x, area, nth) ?? fail error("The series is missing.")
+    let series = place.series
+    x.detach(series)
+    let fresh = plain_series(mut x, kind, number_in(x, series, "idx") ?? 0)?
+    let color = if old == "line" { x.path(series, ["spPr", "ln", "solidFill"]) } else { x.path(series, ["spPr", "solidFill"]) }
+    let own_color = if kind == .Line { x.path(fresh, ["spPr", "ln", "solidFill"]) } else { x.path(fresh, ["spPr", "solidFill"]) }
+    if color is .Some(given) { if own_color is .Some(own) { x.replace(own, given) } }
+    let kept = x.elements(series).filter { part => is_one_of(x.tag(part), ["order", "tx", "dLbls", "trendline", "errBars", "cat", "val"]) }
+    for part in kept { x.remove_all(fresh, ["${x.tag(part)}"]) }
+    for part in kept {
+        // The places for labels are not the same for all types.
+        if x.is(part, "dLbls") { for own in x.find_all(part, "dLblPos") { x.detach(own) } }
+        x.insert_ordered(fresh, part, SERIES_ORDER)
+    }
+    let target: Option<office_files.NodeId> = .None
+    for p in plots_of(x, area) {
+        if kind_of(x, p) is .Some(own) { if own == kind && target.is_none() && axis_ids(x, p) == ids { target = .Some(p) } }
+    }
+    let holder = if target is .Some(p) { p } else {
+        let new = added(mut x, NewChart { kind }.plot_text(0))?
+        set_axes(mut x, new, ids)
+        insert_plot(mut x, area, new)
+        new
+    }
+    x.insert_ordered(holder, fresh, PLOT_ORDER)
+    tidy(mut x, area)
+    lead_with(mut x, area, first)
+}
+
+fn is_stacked(x: office_files.Xml, plot: office_files.NodeId) -> bool { (x.val(plot, "grouping") ?? "").ends_with("tacked") }
+
+/// Puts the series of a plot on top of each other, or side by side again.
+fn stack(mut x: office_files.Xml, plot: office_files.NodeId, stacking: str) fails { Error } {
+    let is_bar = x.is(plot, "barChart")
+    if !is_bar && !is_one_of(x.tag(plot), ["lineChart", "areaChart"]) { fail error("This type of chart cannot be stacked.") }
+    let grouping = match stacking {
+        "none" => if is_bar { "clustered" } else { "standard" }
+        "stacked" => "stacked"
+        "percent" => "percentStacked"
+        _ => fail error("\"stacking\" is none, stacked, or percent.")
+    }
+    let was_stacked = is_stacked(x, plot)
+    let is_wanted = stacking != "none"
+    set_val(mut x, plot, "grouping", PLOT_ORDER, .Some(grouping))
+    if is_bar && was_stacked != is_wanted {
+        let overlap: Option<str> = if is_wanted { .Some("100") } else { .None }
+        set_val(mut x, plot, "overlap", PLOT_ORDER, overlap)
+    }
+}
+
+/// Changes a setting that only some types of chart have.
+fn set_plot(mut x: office_files.Xml, plot: office_files.NodeId, name: str, value: str) fails { Error } {
+    let fits = match name {
+        "gapWidth" | "overlap" => x.is(plot, "barChart")
+        "holeSize" => x.is(plot, "doughnutChart")
+        "firstSliceAng" => x.is(plot, "pieChart") || x.is(plot, "doughnutChart")
+        _ => true
+    }
+    if !fits { fail error("This type of chart does not have this setting.") }
+    set_val(mut x, plot, name, PLOT_ORDER, .Some(value.clone()))
+}
+
+fn show_marks(mut x: office_files.Xml, series: office_files.NodeId, on: bool) {
+    if on {
+        let marker = x.child(series, "marker") ?? return
+        if (x.val(marker, "symbol") ?? "") == "none" { x.remove_all(series, ["marker"]) }
+        return
+    }
+    let marker = x.ensure(series, "marker", SERIES_ORDER)
+    set_val(mut x, marker, "symbol", MARKER_ORDER, .Some("none"))
+}
+
+/// Draws a line from point to point, or only the points.
+fn join_points(mut x: office_files.Xml, series: office_files.NodeId, on: bool) fails { Error } {
+    let line = line_of(mut x, x.ensure(series, "spPr", SERIES_ORDER))?
+    if on == x.child(line, "noFill").is_none() { return }
+    x.clear(line)
+    if !on {
+        let none = added(mut x, "<a:noFill/>")?
+        x.append(line, none)
+        return
+    }
+    x.set_attr(line, "w", "19050")
+    let fill = if x.path(series, ["marker", "spPr", "solidFill"]) is .Some(mark) { copied(mut x, mark)? } else {
+        added(mut x, theme_fill(number_in(x, series, "idx") ?? 0))?
+    }
+    x.append(line, fill)
+    let round = added(mut x, "<a:round/>")?
+    x.append(line, round)
+}
+
+/// What is drawn at and between the points of lines and scatter charts. What is missing stays.
+@derive(Copy)
+struct PointLook { marks: Option<bool> = .None, lines: Option<bool> = .None, smooth: Option<bool> = .None }
+
+/// Shows or hides the marks at the points, the lines between them, and their curves, for all series of a plot and for those that
+/// come later.
+fn draw_points(mut x: office_files.Xml, plot: office_files.NodeId, look: PointLook) fails { Error } {
+    let is_scatter = x.is(plot, "scatterChart")
+    if !is_scatter && (!x.is(plot, "lineChart") || look.lines.is_some()) {
+        fail error("Only lines and scatter charts have marks and curves.")
+    }
+    for series in x.all(plot, "ser") {
+        if look.lines is .Some(on) { join_points(mut x, series, on)? }
+        if look.marks is .Some(on) { show_marks(mut x, series, on) }
+        if look.smooth is .Some(on) { set_val(mut x, series, "smooth", SERIES_ORDER, flag(on)) }
+    }
+    if !is_scatter {
+        if look.marks is .Some(on) { set_val(mut x, plot, "marker", PLOT_ORDER, flag(on)) }
+        return
+    }
+    let old = x.val(plot, "scatterStyle") ?? ""
+    let has_marks = look.marks ?? (old.ends_with("arker"))
+    let is_smooth = look.smooth ?? old.starts_with("smooth")
+    let style = if !(look.lines ?? (old != "marker")) { "marker" } else if is_smooth {
+        if has_marks { "smoothMarker" } else { "smooth" }
+    } else {
+        if has_marks { "lineMarker" } else { "line" }
+    }
+    set_val(mut x, plot, "scatterStyle", PLOT_ORDER, .Some(style))
+}
+
+/// Whether labels can be at a place in a plot. Another place makes Excel call the file damaged.
+fn has_label_place(x: office_files.Xml, plot: office_files.NodeId, place: str) -> bool {
+    match x.tag(plot) {
+        "barChart" => is_one_of(place, ["ctr", "inEnd", "inBase"]) || (place == "outEnd" && !is_stacked(x, plot))
+        "lineChart" | "scatterChart" | "bubbleChart" => is_one_of(place, ["ctr", "t", "b", "l", "r"])
+        "pieChart" | "ofPieChart" => is_one_of(place, ["bestFit", "ctr", "inEnd", "outEnd"])
+        _ => false
+    }
+}

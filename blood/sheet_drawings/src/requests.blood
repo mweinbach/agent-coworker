@@ -1,0 +1,144 @@
+/// The operations as one type: reading them from JSON, and doing them.
+namespace sheet_drawings
+
+/// What a person, a model or a macro wants to have changed.
+@derive(Eq, Show)
+pub enum DrawingRequest {
+    AddChart(AddChart)
+    ChangeChart(ChangeChart)
+    FormatChart(ChartChange)
+    PlaceDrawing(PlaceDrawing)
+    CopyDrawing(CopyDrawing)
+    PasteDrawing(PasteDrawing)
+    AddPicture(AddPicture)
+    AddShape(AddShape)
+    ChangeShape(ChangeShape)
+    DeleteDrawing(DeleteDrawing)
+}
+
+/// How an operation is written, or nothing when it isn't one of this package.
+pub fn usage_of(op: str) -> Option<Usage> {
+    for i in 0..USAGE.len { if USAGE[i].op == op { return .Some(USAGE[i].clone()) } }
+    .None
+}
+
+/// Reads the JSON of an operation, with its name in `op`. Nothing when the operation isn't one of this package. An error shows
+/// how it is written.
+pub fn read_request(json: std.json.Value) -> Option<DrawingRequest> fails { Error } {
+    let op = json.get_view("op")?.as_str()?
+    let usage = usage_of(op)?
+    .Some(request_from(op, json) catch { Error { message } => fail error("$message. It is written like this: ${usage.example} ${usage.more}") })
+}
+
+/// The fields of an operation without its name, and for shapes without those of their look.
+fn check_outer(json: std.json.Value, fields: [Field], is_shape: bool) fails { Error } {
+    let .Object { keys, .. } = json else { return }
+    let own: Vec<str> = []
+    let look: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i] == "op" { continue }
+        if is_shape && index_of(keys[i], fields).is_none() { look.push(keys[i].clone()) } else { own.push(keys[i].clone()) }
+    }
+    if !is_shape { return check_given(json, move own, fields)? }
+    // The look is one field for Rust, which comes in its place among the others.
+    let before: Vec<str> = []
+    let after: Vec<str> = []
+    for name in own { if std.text.cmp(name, "look") == .Less { before.push(name.clone()) } else { after.push(name.clone()) } }
+    check_names(json, move before, fields)?
+    check_names(json, move look, LOOK)?
+    check_given(json, move after, fields)?
+}
+
+fn request_from(op: str, v: std.json.Value) -> DrawingRequest fails { Error } {
+    let sheet = some_text(v, "sheet")
+    let nth = some_whole(v, "nth")
+    let at = some_text(v, "at")
+    let (dx, dy) = (some_float(v, "dx"), some_float(v, "dy"))
+    let (width, height) = (some_float(v, "width"), some_float(v, "height"))
+    match op {
+        "add_chart" => {
+            check_outer(v, ADD_CHART, false)?
+            .AddChart(AddChart {
+                sheet, name: some_text(v, "name"), kind: text_in(v, "type"), range: some_text(v, "range"), series: some_series(v, "series")
+                categories: some_text(v, "categories"), title: some_text(v, "title"), x_title: some_text(v, "x_title")
+                y_title: some_text(v, "y_title"), at, dx: dx ?? 0.0, dy: dy ?? 0.0, width, height, legend: some_text(v, "legend")
+                stacked: some_bool(v, "stacked") ?? false, labels: some_bool(v, "labels") ?? false, number_format: some_text(v, "number_format")
+            })
+        }
+        "change_chart" => {
+            check_outer(v, CHANGE_CHART, false)?
+            .ChangeChart(ChangeChart {
+                sheet, name: text_in(v, "name"), nth, kind: some_text(v, "type"), title: text_or_null(v, "title"), range: some_text(v, "range")
+                series: some_series(v, "series"), categories: some_text(v, "categories"), legend: some_text(v, "legend")
+                x_title: text_or_null(v, "x_title"), y_title: text_or_null(v, "y_title"), labels: some_bool(v, "labels")
+                colors: texts_or_null(v, "colors"), number_format: text_or_null(v, "number_format")
+            })
+        }
+        "format_chart" => {
+            check_outer(v, FORMAT_CHART, false)?
+            .FormatChart(change_from(v))
+        }
+        "place_drawing" => {
+            check_outer(v, PLACE_DRAWING, false)?
+            .PlaceDrawing(PlaceDrawing { sheet, name: text_in(v, "name"), nth, at, dx, dy, width, height })
+        }
+        "copy_drawing" => {
+            check_outer(v, COPY_DRAWING, false)?
+            .CopyDrawing(CopyDrawing { sheet, name: text_in(v, "name"), nth, to: some_text(v, "to"), dx, dy, from_file: some_text(v, "from_file") })
+        }
+        "paste_drawing" => {
+            check_outer(v, PASTE_DRAWING, false)?
+            .PasteDrawing(PasteDrawing { sheet, at: text_in(v, "at"), dx, dy, clip: clip_from(v.get_view("clip") ?? fail error("missing field `clip`")) })
+        }
+        "add_picture" => {
+            check_outer(v, ADD_PICTURE, false)?
+            .AddPicture(AddPicture {
+                sheet, at: text_in(v, "at"), dx, dy, width, height, name: some_text(v, "name"), alt_text: some_text(v, "alt_text")
+                data: some_text(v, "data"), path: some_text(v, "path")
+            })
+        }
+        "add_shape" => {
+            check_outer(v, ADD_SHAPE, true)?
+            .AddShape(AddShape { sheet, kind: text_in(v, "type"), at: text_in(v, "at"), dx, dy, width, height, name: some_text(v, "name"), look: look_from(v) })
+        }
+        "change_shape" => {
+            check_outer(v, CHANGE_SHAPE, true)?
+            .ChangeShape(ChangeShape {
+                sheet, name: text_in(v, "name"), nth, new_name: some_text(v, "new_name"), kind: some_text(v, "type"), order: some_text(v, "order")
+                at, dx, dy, width, height, look: look_from(v)
+            })
+        }
+        _ => {
+            check_outer(v, DELETE_DRAWING, false)?
+            .DeleteDrawing(DeleteDrawing { sheet, name: text_in(v, "name"), nth })
+        }
+    }
+}
+
+/// Does an operation, and says in words what it did. `book` has the present values of the workbook in the file, and `places`
+/// says where its rows and columns are. The model `book` doesn't change here: its drawings have to be read again for
+/// [[Done.sheet]]. A request that fails changes nothing.
+pub fn apply<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, request: DrawingRequest) -> Done fails { Error } {
+    let before = f.version()
+    run(mut f, book, places, request) catch {
+        Error { message } => {
+            let _ = f.restore(before)
+            fail error(message)
+        }
+    }
+}
+
+fn run<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, request: DrawingRequest) -> Done fails { Error } {
+    match request {
+        .AddChart(own) => add_chart(mut f, book, own)?
+        .ChangeChart(own) => change_chart(mut f, book, own)?
+        .FormatChart(own) => format_chart(mut f, book, own)?
+        .PlaceDrawing(own) => place_drawing(mut f, book, places, own)?
+        .CopyDrawing(own) => copy_drawing(mut f, book, places, own)?
+        .PasteDrawing(own) => paste_drawing(mut f, book, places, own)?
+        .AddPicture(own) => add_picture(mut f, book, places, own)?
+        .AddShape(own) => add_shape(mut f, book, places, own)?
+        .ChangeShape(own) => change_shape(mut f, book, places, own)?
+        .DeleteDrawing(own) => delete_drawing(mut f, book, own)?
+    }
+}

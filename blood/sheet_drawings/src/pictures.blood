@@ -1,0 +1,171 @@
+/// Adding pictures from files, and copying and pasting drawings.
+namespace sheet_drawings
+
+/// A copy of a drawing. Without `to`, it is a little to the right and below.
+@derive(Eq, Show)
+pub struct CopyDrawing {
+    pub sheet: Option<str> = .None
+    pub name: str = ""
+    /// Among those of the same name, from 1.
+    pub nth: Option<u64> = .None
+    pub to: Option<str> = .None
+    pub dx: Option<f64> = .None
+    pub dy: Option<f64> = .None
+    /// Another workbook that the drawing is in. Whoever reads files takes the clip from there and pastes it.
+    pub from_file: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct PasteDrawing {
+    pub sheet: Option<str> = .None
+    pub at: str = ""
+    pub dx: Option<f64> = .None
+    pub dy: Option<f64> = .None
+    pub clip: DrawingClip
+}
+
+@derive(Eq, Show)
+pub struct AddPicture {
+    pub sheet: Option<str> = .None
+    pub at: str = ""
+    pub dx: Option<f64> = .None
+    pub dy: Option<f64> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub name: Option<str> = .None
+    pub alt_text: Option<str> = .None
+    /// The file in base64.
+    pub data: Option<str> = .None
+    /// Whoever reads files puts its content into `data` or into `picture`.
+    pub path: Option<str> = .None
+    /// The picture once it was looked at, in place of `data`.
+    pub picture: Option<PictureFile> = .None
+}
+
+/// The file of a picture that Excel can show, with its size in pixels.
+@derive(Eq, Show)
+pub struct PictureFile { pub bytes: Vec<u8>, pub extension: str, pub mime: str, pub width: u64, pub height: u64 }
+
+/// Looks at the file of a picture. One that Excel doesn't know, such as WebP or SVG, becomes a PNG.
+pub fn read_picture(move bytes: Vec<u8>, mut fonts: drawing_text.TextFonts) -> PictureFile needs { drawing_fonts.FontFiles } fails { Error } {
+    if bytes.len() > MAX_CLIP_BYTES { fail error("The picture is too large.") }
+    let pixels = drawing_pictures.decode(bytes, mut fonts) catch { drawing_pictures.Error { message } => fail error("The picture cannot be used: $message") }
+    picture_file(move bytes, pixels)?
+}
+
+/// The same for pictures that are made of pixels, without any fonts.
+pub fn read_pixels(move bytes: Vec<u8>) -> PictureFile fails { Error } {
+    if bytes.len() > MAX_CLIP_BYTES { fail error("The picture is too large.") }
+    let pixels = drawing_raster.decode(bytes) catch { drawing_raster.Error { message } => fail error("The picture cannot be used: $message") }
+    picture_file(move bytes, pixels)?
+}
+
+fn picture_file(move bytes: Vec<u8>, pixels: drawing.Picture) -> PictureFile fails { Error } {
+    let (width, height) = (pixels.width, pixels.height)
+    if drawing_raster.picture_type(bytes) is .Some(kind) {
+        return PictureFile { bytes, extension: kind.extension(), mime: kind.content_type(), width, height }
+    }
+    let made = drawing_raster.encode_png(pixels) catch { drawing_raster.Error { message } => fail error(message) }
+    PictureFile { bytes: made, extension: "png", mime: "image/png", width, height }
+}
+
+/// The bytes of a picture that a request brings in base64.
+pub fn picture_bytes(data: str) -> Vec<u8> fails { Error } {
+    let own = sheet_model.trim(data)
+    std.enc.base64_decode_vec(std.bytes.of_str("$own"), .Standard) catch { std.Malformed { .. } => fail error("\"data\" is not valid base64.") }
+}
+
+/// Looks at the picture of a request. Do so before the operation when it may be an SVG, EMF, WMF or PICT, because these are
+/// drawn, and need fonts for that.
+pub fn AddPicture.load(mut a: AddPicture, mut fonts: drawing_text.TextFonts) needs { drawing_fonts.FontFiles } fails { Error } {
+    if a.picture.is_some() { return }
+    let data = std.mem.take(mut a.data) ?? fail error(NO_PICTURE)
+    a.picture = .Some(read_picture(picture_bytes(data)?, mut fonts)?)
+}
+
+const NO_PICTURE: str = "Give the picture's file in \"path\"."
+
+/// The size of a new picture in points. One side follows from the other, and without either the picture has its own size as
+/// long as that is not huge.
+fn picture_size(picture: PictureFile, wide: Option<f64>, high: Option<f64>) -> (f64, f64) fails { Error } {
+    let (width, height) = (picture.width.to_f64(), picture.height.to_f64())
+    let ratio = width / height
+    // Pixels are three quarters of a point.
+    let scale = std.f64.min(480.0 / std.f64.max(width, height), 0.75)
+    let size: (f64, f64) = (width * scale, height * scale)
+    if wide is .Some(w) { size = (w, high ?? (w / ratio)) } else if high is .Some(h) { size = (h * ratio, h) }
+    if wide.is_some() || high.is_some() {
+        if !is_between(.Some(size.0), 5.0, 10_000.0) || !is_between(.Some(size.1), 5.0, 10_000.0) { fail error("\"width\" and \"height\" are points between 5 and 10000.") }
+    }
+    (std.f64.max(size.0, 1.0), std.f64.max(size.1, 1.0))
+}
+
+/// The point that a request names.
+fn spot_of<P: Places>(book: sheet_model.Workbook, places: P, sheet: Option<str>, at: str, dx: Option<f64>, dy: Option<f64>) -> Spot fails { Error } {
+    let place = area_on(book, at, sheet)?
+    let x = places.x(place.sheet, place.area.left) + (dx ?? 0.0)
+    let y = places.y(place.sheet, place.area.top) + (dy ?? 0.0)
+    Spot { sheet: place.sheet, x, y }
+}
+
+fn add_picture<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, a: AddPicture) -> Done fails { Error } {
+    if a.picture is .Some(picture) { return add_picture_file(mut f, book, places, a, picture)? }
+    let data = a.data.clone() ?? fail error(NO_PICTURE)
+    let picture = read_pixels(picture_bytes(data)?)?
+    add_picture_file(mut f, book, places, a, picture)?
+}
+
+fn add_picture_file<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, a: AddPicture, picture: PictureFile) -> Done fails { Error } {
+    let (width, height) = picture_size(picture, a.width, a.height)?
+    let spot = spot_of(book, places, a.sheet, a.at, a.dx, a.dy)?
+    let name = "${sheet_model.trim(a.name ?? "")}"
+    if name == "" { name = "Picture 1" }
+    let words = if a.alt_text is .Some(text) { " descr=\"${quoted(text)}\"" } else { "" }
+    let properties = "<xdr:cNvPr id=\"1\" name=\"${quoted(name)}\"$words/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr>"
+    let fill = "<xdr:blipFill><a:blip r:embed=\"rId1\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>"
+    let frame = "<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"${emu(width)}\" cy=\"${emu(height)}\"/></a:xfrm>"
+    let look = "<xdr:spPr>$frame<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr>"
+    let content = "<xdr:pic><xdr:nvPicPr>$properties</xdr:nvPicPr>$fill$look</xdr:pic>"
+    let spaces = " xmlns:xdr=\"$DRAWING_SPACE\" xmlns:a=\"$DRAWING_MAIN\" xmlns:r=\"$RELATIONS_SPACE\""
+    let part = ClipPart { name: "xl/media/image1.${picture.extension}", mime: picture.mime.clone(), data: picture.bytes.clone(), links: [] }
+    let clip = DrawingClip {
+        name, anchor: with_attributes(new_anchor(content, width, height), spaces), width, height
+        links: [ClipLink { id: "rId1", kind: "$RELATIONS_SPACE/image", target: .Part(0) }], parts: [part]
+    }
+    let new = paste(mut f, places, clip, spot)?
+    Done { sheet: spot.sheet, words: "Added \"$new\" at ${cell_at(book, places, spot.sheet, spot.x, spot.y)}." }
+}
+
+fn paste_drawing<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, p: PasteDrawing) -> Done fails { Error } {
+    p.clip.check()?
+    let spot = spot_of(book, places, p.sheet, p.at, p.dx, p.dy)?
+    let note = ""
+    let clip = p.clip.clone()
+    if p.clip.source is .Some(source) {
+        lead_back(mut f, mut clip, source)?
+        if clip.has_formulas() { note = " Its values stay in ${file_name(source.address)}. It shows the ones from now until Excel updates the link." }
+    }
+    let new = paste(mut f, places, clip, spot)?
+    Done { sheet: spot.sheet, words: "Added \"$new\" at ${cell_at(book, places, spot.sheet, spot.x, spot.y)}.$note" }
+}
+
+/// How far a copy without a place of its own is from the original, in points.
+const STEP: f64 = 12.0
+
+fn copy_drawing<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, c: CopyDrawing) -> Done fails { Error } {
+    if c.from_file.is_some() { fail error("Another workbook cannot be read from here.") }
+    let sheet = sheet_of(book, c.sheet)?
+    let clip = clip_of(mut f, places, .{ sheet, name: c.name.clone(), nth: c.nth }, .Shared)?
+    let spot = Spot { sheet, x: 0.0, y: 0.0 }
+    if c.to is .Some(to) {
+        let place = area_of(book, to, .Some(sheet))?
+        spot = Spot { sheet: place.sheet, x: places.x(place.sheet, place.area.left), y: places.y(place.sheet, place.area.top) }
+    } else {
+        let found = find_drawing(mut f, .{ sheet, name: c.name.clone(), nth: c.nth })?
+        let box = box_of(places, sheet, sheet_parts.read_anchor(f.package.trees[found.tree], found.anchor))
+        spot = Spot { sheet, x: box.x + STEP, y: box.y + STEP }
+    }
+    spot = Spot { sheet: spot.sheet, x: spot.x + (c.dx ?? 0.0), y: spot.y + (c.dy ?? 0.0) }
+    let new = paste(mut f, places, clip, spot)?
+    Done { sheet: spot.sheet, words: "Copied \"${c.name}\" to ${cell_at(book, places, spot.sheet, spot.x, spot.y)} as \"$new\"." }
+}

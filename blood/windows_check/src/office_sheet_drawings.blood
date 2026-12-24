@@ -1,4 +1,33 @@
 namespace windows_check
 
 /// The biggest entry points of `sheet_drawings`, so that they are compiled.
-fn check_sheet_drawings() {}
+fn check_sheet_drawings() {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        check_drawing_changes() catch {
+            sheet_drawings.Error { .. } => return
+            sheet_files.Error { .. } => return
+            std.json.Bad { .. } => return
+        }
+    }
+}
+
+fn check_drawing_changes() needs { drawing_fonts.FontFiles } fails { sheet_drawings.Error, sheet_files.Error, std.json.Bad } {
+    let progress = office_files.Progress.new()
+    let f = sheet_files.XlsxFile.open(sheet_files.blank_xlsx(["Data"])?, progress)?
+    let book = f.read(progress)?
+    let places = sheet_drawings.EvenPlaces {}
+    let values = sheet_drawings.ChartValues.new()
+    // Every kind of request is compiled by this.
+    for text in ["{\"op\":\"add_chart\",\"type\":\"line\",\"range\":\"A1:B3\"}", "{\"op\":\"add_shape\",\"type\":\"oval\",\"at\":\"C3\"}"] {
+        let request = sheet_drawings.read_request(std.json.Value.parse(text)?)? ?? return
+        let done = sheet_drawings.apply(mut f, book, places, request)?
+        let _ = values.refresh(mut f.package, book, [sheet_drawings.SheetArea { sheet: done.sheet, area: sheet_model.Area { top: 0, left: 0, bottom: 1, right: 1 } }])?
+    }
+    let picture = sheet_drawings.AddPicture { at: "A1", data: .Some("") }
+    let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+    picture.load(mut fonts)?
+    let clip = sheet_drawings.take_clip(mut f, places, 0, "Chart 1", .None)?
+    clip.set_source(sheet_drawings.link_address("/a.xlsx", "/b/c.xlsx"), ["Data"])
+    let _ = sheet_drawings.DrawingClip.from_json(std.json.Value.parse(clip.to_json())?)?
+    let _ = sheet_drawings.refresh_chart(mut f.package, "xl/charts/chart1.xml", book)?
+}

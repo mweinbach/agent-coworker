@@ -1,0 +1,234 @@
+/// Whether Excel would open a result: what the tests ask of every file that this package changed.
+namespace sheet_drawings
+
+/// The order of what is in an element. Names with a star may be there more than once.
+struct Rule { parent: str, order: str }
+
+/// Taken from the schema of the format, apart from the lists that the package itself uses.
+const RULES: [Rule; 48] = [
+    Rule { parent: "chartSpace", order: "date1904 lang roundedCorners AlternateContent style clrMapOvr pivotSource protection chart spPr txPr externalData printSettings userShapes extLst" }
+    Rule { parent: "chart", order: "title autoTitleDeleted pivotFmts view3D floor sideWall backWall plotArea legend plotVisOnly dispBlanksAs showDLblsOverMax extLst" }
+    Rule { parent: "title", order: "tx layout overlay spPr txPr extLst" }
+    Rule { parent: "plotArea", order: "layout *Chart *Ax dTable spPr extLst" }
+    Rule { parent: "barChart", order: "barDir grouping varyColors *ser dLbls gapWidth overlap *serLines *axId extLst" }
+    Rule { parent: "lineChart", order: "grouping varyColors *ser dLbls dropLines hiLowLines upDownBars marker smooth *axId extLst" }
+    Rule { parent: "areaChart", order: "grouping varyColors *ser dLbls dropLines *axId extLst" }
+    Rule { parent: "pieChart", order: "varyColors *ser dLbls firstSliceAng extLst" }
+    Rule { parent: "doughnutChart", order: "varyColors *ser dLbls firstSliceAng holeSize extLst" }
+    Rule { parent: "scatterChart", order: "scatterStyle varyColors *ser dLbls *axId extLst" }
+    Rule { parent: "barChart/ser", order: "idx order tx spPr invertIfNegative pictureOptions *dPt dLbls *trendline errBars cat val shape extLst" }
+    Rule { parent: "lineChart/ser", order: "idx order tx spPr marker *dPt dLbls *trendline errBars cat val smooth extLst" }
+    Rule { parent: "areaChart/ser", order: "idx order tx spPr pictureOptions *dPt dLbls *trendline *errBars cat val extLst" }
+    Rule { parent: "pieChart/ser", order: "idx order tx spPr explosion *dPt dLbls cat val extLst" }
+    Rule { parent: "doughnutChart/ser", order: "idx order tx spPr explosion *dPt dLbls cat val extLst" }
+    Rule { parent: "scatterChart/ser", order: "idx order tx spPr marker *dPt dLbls *trendline *errBars xVal yVal smooth extLst" }
+    Rule { parent: "legend", order: "legendPos *legendEntry layout overlay spPr txPr extLst" }
+    Rule { parent: "catAx", order: "axId scaling delete axPos majorGridlines minorGridlines title numFmt majorTickMark minorTickMark tickLblPos spPr txPr crossAx crosses crossesAt auto lblAlgn lblOffset tickLblSkip tickMarkSkip noMultiLvlLbl extLst" }
+    Rule { parent: "valAx", order: "axId scaling delete axPos majorGridlines minorGridlines title numFmt majorTickMark minorTickMark tickLblPos spPr txPr crossAx crosses crossesAt crossBetween majorUnit minorUnit dispUnits extLst" }
+    Rule { parent: "scaling", order: "logBase orientation max min extLst" }
+    Rule { parent: "majorGridlines", order: "spPr" }
+    Rule { parent: "minorGridlines", order: "spPr" }
+    Rule { parent: "dLbls", order: "*dLbl delete numFmt spPr txPr dLblPos showLegendKey showVal showCatName showSerName showPercent showBubbleSize separator showLeaderLines leaderLines extLst" }
+    Rule { parent: "dLbl", order: "idx delete layout tx numFmt spPr txPr dLblPos showLegendKey showVal showCatName showSerName showPercent showBubbleSize separator extLst" }
+    Rule { parent: "dPt", order: "idx invertIfNegative marker bubble3D explosion spPr pictureOptions extLst" }
+    Rule { parent: "marker", order: "symbol size spPr extLst" }
+    Rule { parent: "trendline", order: "name spPr trendlineType order period forward backward intercept dispRSqr dispEq trendlineLbl extLst" }
+    Rule { parent: "tx", order: "rich strRef v" }
+    Rule { parent: "numRef", order: "f numCache extLst" }
+    Rule { parent: "strRef", order: "f strCache extLst" }
+    Rule { parent: "numCache", order: "formatCode ptCount *pt extLst" }
+    Rule { parent: "strCache", order: "ptCount *pt extLst" }
+    Rule { parent: "numLit", order: "formatCode ptCount *pt extLst" }
+    Rule { parent: "strLit", order: "ptCount *pt extLst" }
+    Rule { parent: "rich", order: "bodyPr lstStyle *p" }
+    Rule { parent: "txPr", order: "bodyPr lstStyle *p" }
+    Rule { parent: "txBody", order: "bodyPr lstStyle *p" }
+    Rule { parent: "spPr", order: "xfrm custGeom prstGeom noFill solidFill gradFill blipFill pattFill grpFill ln effectLst effectDag scene3d sp3d extLst" }
+    Rule { parent: "ln", order: "noFill solidFill gradFill pattFill prstDash custDash round bevel miter headEnd tailEnd extLst" }
+    Rule { parent: "rPr", order: "ln noFill solidFill gradFill blipFill pattFill grpFill effectLst effectDag highlight uLnTx uLn uFillTx uFill latin ea cs sym hlinkClick hlinkMouseOver rtl extLst" }
+    Rule { parent: "defRPr", order: "ln noFill solidFill gradFill blipFill pattFill grpFill effectLst effectDag highlight uLnTx uLn uFillTx uFill latin ea cs sym hlinkClick hlinkMouseOver rtl extLst" }
+    Rule { parent: "endParaRPr", order: "ln noFill solidFill gradFill blipFill pattFill grpFill effectLst effectDag highlight uLnTx uLn uFillTx uFill latin ea cs sym hlinkClick hlinkMouseOver rtl extLst" }
+    Rule { parent: "oneCellAnchor", order: "from ext sp grpSp graphicFrame cxnSp pic AlternateContent clientData" }
+    Rule { parent: "twoCellAnchor", order: "from to sp grpSp graphicFrame cxnSp pic AlternateContent clientData" }
+    Rule { parent: "absoluteAnchor", order: "pos ext sp grpSp graphicFrame cxnSp pic AlternateContent clientData" }
+    Rule { parent: "sp", order: "nvSpPr spPr style txBody" }
+    Rule { parent: "cxnSp", order: "nvCxnSpPr spPr style" }
+    Rule { parent: "pic", order: "nvPicPr blipFill spPr style" }
+]
+
+/// Only one of each may be there.
+const CHOICES: [str; 4] = [
+    "noFill solidFill gradFill blipFill pattFill grpFill", "custGeom prstGeom", "crosses crossesAt", "sp grpSp graphicFrame cxnSp pic AlternateContent",
+]
+
+struct Order { names: Vec<str>, repeated: Vec<bool> }
+
+fn order_rules() -> std.Map<str, Order> {
+    let all: std.Map<str, Order> = std.Map.new()
+    for i in 0..RULES.len {
+        let own = Order { names: [], repeated: [] }
+        for word in RULES[i].order.split(" ") {
+            let is_repeated = word.starts_with("*")
+            own.names.push(if is_repeated { "${word[1..word.len()]}" } else { word.clone() })
+            own.repeated.push(is_repeated)
+        }
+        all.insert(RULES[i].parent.clone(), move own)
+    }
+    all
+}
+
+fn place_in(order: Order, name: str) -> Option<u64> {
+    for i in 0..order.names.len() {
+        if order.names[i] == name { return .Some(i) }
+        // `Chart` stands for all plots, and `Ax` for all axes.
+        if order.repeated[i] && (order.names[i] == "Chart" || order.names[i] == "Ax") && name.ends_with(order.names[i]) { return .Some(i) }
+    }
+    .None
+}
+
+fn check_order(x: office_files.Xml, id: office_files.NodeId, rules: std.Map<str, Order>, mut problems: Vec<str>) {
+    let name = "${x.local(id)}"
+    let above = if x.parent(id) is .Some(parent) { "${x.local(parent)}" } else { "" }
+    let own = if rules.contains("$above/$name") { "$above/$name" } else { name.clone() }
+    let order = rules.get_view(own) ?? return
+    let last: Option<u64> = .None
+    let present: Vec<str> = []
+    for child in x.elements(id) {
+        let own_name = "${x.local(child)}"
+        let at = place_in(order, own_name) ?? {
+            problems.push("$own has a $own_name")
+            continue
+        }
+        if last is .Some(before) {
+            if at < before { problems.push("$own_name is too late in $own") }
+            if at == before && !order.repeated[at] { problems.push("$own has $own_name twice") }
+        }
+        last = .Some(at)
+        present.push(own_name)
+    }
+    for i in 0..CHOICES.len {
+        let count: u64 = 0
+        for word in CHOICES[i].split(" ") { if present.contains(word) { count += 1 } }
+        if count > 1 { problems.push("$own has more than one of ${CHOICES[i]}") }
+    }
+}
+
+fn is_declared_at(x: office_files.Xml, id: office_files.NodeId, prefix: str) -> bool {
+    let at: Option<office_files.NodeId> = .Some(id)
+    while at is .Some(own) {
+        if x.has_attr(own, "xmlns:$prefix") { return true }
+        at = x.parent(own)
+    }
+    prefix == "xml"
+}
+
+fn check_prefixes(x: office_files.Xml, id: office_files.NodeId, mut problems: Vec<str>) {
+    let names: Vec<str> = ["${x.full_name(id)}"]
+    for own in x.attrs(id) { if !own.name.starts_with("xmlns") { names.push(own.name.clone()) } }
+    for name in names {
+        let at = name.find(":") catch { std.NotFound => continue }
+        if !is_declared_at(x, id, "${name[0..at]}") { problems.push("nobody declares the prefix of $name") }
+    }
+}
+
+/// Numbers that have to differ, such as those of series.
+fn check_unique(move all: Vec<str>, what: str, mut problems: Vec<str>) {
+    all.sort()
+    for i in 1..std.num.max(all.len(), 1) { if all[i] == all[i - 1] { problems.push("two $what are ${all[i]}") } }
+}
+
+fn check_plot_area(x: office_files.Xml, area: office_files.NodeId, mut problems: Vec<str>) {
+    let known: Vec<str> = []
+    for axis in axes_of(x, area) { known.push(x.val(axis, "axId") ?? "?") }
+    check_unique(known.clone(), "axes", mut problems)
+    for axis in axes_of(x, area) { if !known.contains(x.val(axis, "crossAx") ?? "?") { problems.push("an axis crosses none") } }
+    let used: Vec<str> = []
+    let numbers: Vec<str> = []
+    let orders: Vec<str> = []
+    if plots_of(x, area).is_empty() { problems.push("there is no plot") }
+    for plot in plots_of(x, area) {
+        let own = x.all(plot, "axId")
+        if own.len() != (if is_round_plot(x.tag(plot)) { 0 } else { 2 }) { problems.push("${x.local(plot)} has ${own.len()} axes") }
+        for id in own {
+            let name = x.attr(id, "val") ?? "?"
+            if !known.contains(name) { problems.push("a plot uses an axis that is not there") }
+            used.push(name)
+        }
+        for series in x.all(plot, "ser") {
+            numbers.push(x.val(series, "idx") ?? "?")
+            orders.push(x.val(series, "order") ?? "?")
+        }
+    }
+    for name in known { if !used.contains(name) { problems.push("nobody uses an axis") } }
+    check_unique(move numbers, "numbers of series", mut problems)
+    check_unique(move orders, "places of series", mut problems)
+}
+
+/// The points of a list have to come in their order, and within its count.
+fn check_points(x: office_files.Xml, id: office_files.NodeId, mut problems: Vec<str>) {
+    let count = number_in(x, id, "ptCount") ?? {
+        problems.push("a list has no count")
+        return
+    }
+    let next: u64 = 0
+    for point in x.all(id, "pt") {
+        let at = x.whole(point, "idx") ?? 0
+        if at < next || at >= count { problems.push("point $at of $count is at the wrong place") }
+        next = at + 1
+    }
+}
+
+fn check_tree(x: office_files.Xml, rules: std.Map<str, Order>, mut problems: Vec<str>) {
+    let ids: Vec<str> = []
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(id) {
+        at = x.next_inside(x.root(), id)
+        if !x.is_element(id) { continue }
+        check_order(x, id, rules, mut problems)
+        check_prefixes(x, id, mut problems)
+        match x.local(id) {
+            "cNvPr" => ids.push(x.attr(id, "id") ?? "?")
+            "plotArea" => check_plot_area(x, id, mut problems)
+            "numCache" | "strCache" | "numLit" | "strLit" => check_points(x, id, mut problems)
+            _ => {}
+        }
+    }
+    check_unique(move ids, "ids of shapes", mut problems)
+}
+
+/// What is wrong with the drawings and charts of a file, and with its relations.
+fn problems_of(bytes: Vec<u8>) -> str fails { office_files.Error } {
+    let p = office_files.Package.open(bytes.clone(), .Sheet)?
+    let problems: Vec<str> = []
+    let rules = order_rules()
+    for name in p.names() {
+        if name.ends_with(".rels") {
+            let owner = office_files.owner_of_relations(name) ?? ""
+            if !owner.is_empty() && !p.has(owner) { problems.push("$owner is gone") }
+            for link in p.relations(owner)? { if !link.is_external && !link.path.is_empty() && !p.has(link.path) { problems.push("$owner leads to ${link.target}") } }
+            continue
+        }
+        if !name.ends_with(".xml") { continue }
+        let x = p.read_xml(name)?
+        let is_chart = name.starts_with("xl/charts/chart")
+        if !is_chart && !name.starts_with("xl/drawings/drawing") { continue }
+        let kind = p.type_of(name)? ?? "nothing"
+        if !kind.ends_with(if is_chart { "drawingml.chart+xml" } else { "drawing+xml" }) { problems.push("$name is $kind") }
+        let own: Vec<str> = []
+        check_tree(x, rules, mut own)
+        for problem in own { problems.push("$name: $problem") }
+        for used in x.relation_uses(x.root()) { if p.relation(name, used.id)?.is_none() { problems.push("$name uses ${used.id}, which is not there") } }
+        if !p.is_linked(name) { problems.push("nobody leads to $name") }
+    }
+    std.text.join(problems, "; ")
+}
+
+test "the check of results finds what is wrong" {
+    let x = office_files.Xml.parse("<c:chartSpace xmlns:c=\"c\" xmlns:a=\"a\"><c:chart><c:plotArea><c:barChart><c:barDir val=\"col\"/><c:ser><c:order val=\"0\"/><c:idx val=\"0\"/><c:spPr><a:ln><a:round/><a:solidFill/></a:ln></c:spPr></c:ser><c:axId val=\"1\"/><c:axId val=\"2\"/></c:barChart><c:catAx><c:axId val=\"1\"/><b:x/></c:catAx></c:plotArea></c:chart></c:chartSpace>", .Sheet)?
+    let problems: Vec<str> = []
+    check_tree(x, order_rules(), mut problems)
+    let all = std.text.join(problems, "; ")
+    for wanted in ["idx is too late in barChart/ser", "solidFill is too late in ln", "uses an axis that is not there", "an axis crosses none", "catAx has a x", "prefix of b:x"] {
+        assert all.contains(wanted)
+    }
+}

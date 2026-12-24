@@ -1,0 +1,234 @@
+/// Copies of charts, pictures and shapes, within a workbook and from one to another.
+namespace sheet_drawings
+
+const GROUP: str = "<xdr:twoCellAnchor><xdr:from><xdr:col>1</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>8</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>3</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>12</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:grpSp macro=\"[0]!Run\"><xdr:nvGrpSpPr><xdr:cNvPr id=\"37\" name=\"Flow\"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr/><xdr:sp macro=\"\" textlink=\"Budget!$$A$$1\"><xdr:nvSpPr><xdr:cNvPr id=\"38\" name=\"A\"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr><xdr:cNvPr id=\"39\" name=\"Line\"/><xdr:cNvCxnSpPr><a:stCxn id=\"38\" idx=\"1\"/></xdr:cNvCxnSpPr></xdr:nvCxnSpPr><xdr:spPr/></xdr:cxnSp></xdr:grpSp><xdr:clientData/></xdr:twoCellAnchor>"
+const COSTS: str = "file:///Users/Shared/My%20costs.xlsx"
+
+fn picture_of(red: u8, width: u64, height: u64) -> Vec<u8> fails { drawing_raster.Error } {
+    let rgba: Vec<u8> = []
+    for _ in 0..width * height { for own in [red, 20, 30, 255] { rgba.push(own) } }
+    drawing_raster.encode_png(drawing.Picture { width, height, rgba })?
+}
+
+fn picture_data(red: u8) -> str fails { drawing_raster.Error } { std.enc.base64_str(picture_of(red, 8, 4)?, .Standard) }
+
+/// A chart with parts of its own, a picture, and a group of shapes.
+fn full_book() -> TestBook needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error, drawing_raster.Error } {
+    let b = budget()?
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Budget', 'type': 'column', 'range': 'A1:C4', 'title': 'Costs', 'at': 'F2'}, {'op': 'add_picture', 'sheet': 'Budget', 'at': 'B7', 'name': 'Logo', 'alt_text': 'The \\\"logo\\\"', 'data': '${picture_data(200)?}'}]")?
+    b.file.package.add_part("xl/charts/style1.xml", "application/vnd.ms-office.chartstyle+xml", std.bytes.of_str("<cs:chartStyle xmlns:cs=\"s\"/>"))?
+    let _ = b.file.package.add_relation(CHART, "http://schemas.microsoft.com/office/2011/relationships/chartStyle", .Part("xl/charts/style1.xml"))?
+    let xml = b.text(DRAWING)?
+    let end = std.bytes.rfind(std.bytes.of_str(xml), b"</") ?? 0
+    b.set_part(DRAWING, "${xml[0..end]}$GROUP${xml[end..xml.len()]}")
+    std.test.assert_eq("problems", problems_of(b.file.save()?)?, "")
+    b
+}
+
+fn names_on(book: sheet_model.Workbook, sheet: u64) -> str {
+    let names: Vec<str> = []
+    for i in 0..book.sheets[sheet].drawings.len() { names.push(book.sheets[sheet].drawings[i].name.clone()) }
+    std.text.join(names, ",")
+}
+
+fn TestBook.clip(mut b: TestBook, name: str) -> DrawingClip fails { Error } { take_clip(mut b.file, b.places, 0, name, .None)? }
+
+fn TestBook.sheet_names(b: TestBook) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..b.book.sheets.len() { names.push(b.book.sheets[i].name.clone()) }
+    names
+}
+
+/// Pastes a clip that went through JSON, as one from the clipboard does.
+fn TestBook.paste(mut b: TestBook, at: str, clip: DrawingClip) -> str needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
+    let op = with_field(with_field(std.json.object().finish(), "op", .Str { value: "paste_drawing" }), "at", .Str { value: at.clone() })
+    let given = std.json.Value.parse(clip.to_json()) catch { std.json.Bad { .. } => fail error("not JSON") }
+    let words = b.step(with_field(op, "clip", given), no_data())?
+    std.test.assert_eq("problems", problems_of(b.file.save()?)?, "")
+    words
+}
+
+fn TestBook.count(b: TestBook, folder: str) -> u64 {
+    let count: u64 = 0
+    for name in b.file.package.names() { if name.starts_with(folder) { count += 1 } }
+    count
+}
+
+fn same_plots(a: sheet_model.Chart, b: sheet_model.Chart) -> bool { a.plots == b.plots }
+
+test "a copied chart is a chart of its own" {
+    let b = full_book()?
+    let _ = b.edit("[{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Chart 1'}, {'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'to': 'Notes!C3'}, {'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 2', 'title': 'Other'}]")?
+    let book = b.reread()?
+    assert names_on(book, 0) == "Chart 1,Logo,Flow,Chart 2"
+    assert names_on(book, 1) == "Chart 1"
+    let (first, second) = (chart_in(book.sheets[0], "Chart 1")?, chart_in(book.sheets[0], "Chart 2")?)
+    assert first.title == "Costs" && second.title == "Other" && same_plots(first, second)
+    // The one on another sheet still shows the cells of the first.
+    assert (chart_in(book.sheets[1], "Chart 1")?.plots[0].series[0].values_ref ?? "") == "Budget!$$B$$2:$$B$$4"
+    let place = book.sheets[1].drawings[0].anchor.start
+    assert place.row == 2 && place.col == 2
+    // Each has the parts that only it uses.
+    assert b.count("xl/charts/style") == 3
+    assert (b.file.package.type_of("xl/charts/style2.xml")? ?? "").ends_with("chartstyle+xml")
+    let _ = b.edit("[{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Chart 1'}]")?
+    assert b.count("xl/charts/style") == 2
+    assert chart_in(b.reread()?.sheets[0], "Chart 2")?.title == "Other"
+}
+
+test "copies of a picture share its file" {
+    let b = full_book()?
+    let logo = b.clip("Logo")?
+    assert b.count("xl/media/") == 1
+    let _ = b.edit("[{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Logo', 'to': 'Notes!B2', 'dx': 3}, {'op': 'add_picture', 'sheet': 'Notes', 'at': 'D4', 'width': 40, 'data': '${picture_data(200)?}'}, {'op': 'add_picture', 'sheet': 'Notes', 'at': 'D9', 'data': '${picture_data(10)?}'}]")?
+    assert b.count("xl/media/") == 2
+    let book = b.reread()?
+    assert names_on(book, 1) == "Logo,Picture 1,Picture 2"
+    let sizes: Vec<str> = []
+    for i in 0..3 { if book.sheets[1].drawings[i].anchor.size is .Some(size) { sizes.push("${sheet_parts.format_number(size.width)}x${sheet_parts.format_number(size.height)}") } }
+    assert std.text.join(sizes, " ") == "6x3 40x20 6x3"
+    assert book.sheets[1].drawings[0].anchor.start.dx == 3.0
+    assert b.text("xl/drawings/drawing2.xml")?.contains("descr=\"The &quot;logo&quot;\"")
+    let _ = b.edit("[{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Logo'}]")?
+    assert b.count("xl/media/") == 2
+    // Pasted in the same workbook, it is found there again.
+    let _ = b.paste("Budget!A9", logo)?
+    assert b.count("xl/media/") == 2
+    for (data, expected) in [("?", "base64"), ("R0lG", "cannot be used"), ("", "cannot be used")] {
+        assert b.refused("{'op': 'add_picture', 'at': 'Notes!A1', 'data': '$data'}")?.contains(expected)
+    }
+}
+
+test "shapes in a group stay connected" {
+    let b = full_book()?
+    let _ = b.edit("[{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Flow'}]")?
+    let x = office_files.Xml.parse(b.text(DRAWING)?, .Sheet)?
+    assert x.find_all(x.root(), "cNvPr").len() == 8
+    let all = x.elements(x.root())
+    let group = x.child(all[all.len() - 1], "grpSp") ?? fail error("no group")
+    let shape = x.path(group, ["sp", "nvSpPr", "cNvPr"]) ?? fail error("no shape")
+    let line = x.path(group, ["cxnSp", "nvCxnSpPr", "cNvCxnSpPr", "stCxn"]) ?? fail error("no line")
+    assert x.attr(shape, "id") == x.attr(line, "id") && x.attr(shape, "id") != .Some("38")
+    assert x.attr(group, "macro") == .Some("[0]!Run")
+    let sheet = b.reread()?.sheets[0].clone()
+    let places: Vec<str> = []
+    for i in 0..sheet.drawings.len() { if sheet.drawings[i].name.starts_with("Flow") { places.push(place_text(sheet.drawings[i].anchor)) } }
+    assert std.text.join(places, "; ") == "48 120 96 60; 60 132 96 60"
+}
+
+test "a chart from another workbook keeps its values and leads back" {
+    let source = full_book()?
+    let xml = source.text(CHART)?
+    let title = "<c:tx><c:strRef><c:f>[3]Old!$$A$$1</c:f><c:strCache><c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>From a cell</c:v></c:pt></c:strCache></c:strRef></c:tx>"
+    let new = "${xml[0..xml.find("<c:tx>")?]}$title${xml[xml.find("</c:tx>")? + 7..xml.len()]}"
+    new = new.replace("<c:chart>", "<c:pivotSource><c:name>[a.xlsx]S!P</c:name><c:fmtId val=\"0\"/></c:pivotSource><c:chart>").replace("Budget!", "'My budget'!")
+    source.set_part(CHART, new)
+    source.swap(CHART, "'My budget'!$$C$$2:$$C$$4", "'My budget'!$$C$$2:$$C$$4*2")?
+    let clip = source.clip("Chart 1")?
+    clip.set_source(COSTS, ["My budget", "Notes"])
+    assert clip.has_formulas()
+    let b = small_book(["Report"], row_text(1, ["1"]))?
+    assert b.paste("Report!B3", clip)?.contains("My costs.xlsx")
+    let chart = chart_in(b.reread()?.sheets[0], "Chart 1")?
+    assert chart.title == "From a cell"
+    let (first, second) = (chart.plots[0].series[0].clone(), chart.plots[0].series[1].clone())
+    assert (first.values_ref ?? "") == "'[1]My budget'!$$B$$2:$$B$$4"
+    assert std.text.join(first.categories, ",") == "Desk,Chair,Lamp" && values_text(first.values) == "2,4,1"
+    // What is no plain range keeps its values and loses the formula.
+    assert second.values_ref.is_none() && values_text(second.values) == "100.5,50,20"
+    assert !b.text(CHART)?.contains("pivotSource")
+    assert b.text("xl/externalLinks/externalLink1.xml")?.contains("<sheetName val=\"My budget\"/><sheetName val=\"Notes\"/>")
+    assert b.text("xl/workbook.xml")?.contains("<externalReference ")
+
+    // The second one uses the same link, and changes elsewhere leave the values alone.
+    let shapes = source.clip("Flow")?
+    shapes.set_source(COSTS, ["My budget", "Notes"])
+    let _ = b.paste("Report!B30", clip)?
+    assert b.paste("Report!H3", shapes)? == "Added \"Flow\" at Report!H3."
+    assert !b.text(DRAWING)?.contains("[0]!Run") && b.count("xl/externalLinks/externalLink") == 1
+    let book = b.reread()?
+    assert names_on(book, 0) == "Chart 1,Chart 2,Flow"
+    assert same_plots(chart_in(book.sheets[0], "Chart 2")?, chart)
+    b.book.sheets[0].rows.set_value(1, 1, .Number(99.0))
+    assert b.values.refresh(mut b.file.package, b.book, [SheetArea { sheet: 0, area: sheet_model.Area.cell(1, 1) }])?.is_empty()
+    assert same_plots(chart_in(b.reread()?.sheets[0], "Chart 1")?, chart)
+}
+
+test "a cut chart comes back as it was" {
+    let b = full_book()?
+    let old = b.chart()?
+    let clip = b.clip("Chart 1")?
+    let _ = b.edit("[{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Chart 1'}]")?
+    assert b.count("xl/charts/") == 0
+    let _ = b.paste("Notes!A1", clip)?
+    assert chart_in(b.reread()?.sheets[1], "Chart 1")? == old
+    assert b.text("xl/charts/style1.xml")?.contains("chartStyle")
+}
+
+test "objects that need more than their entry are refused" {
+    let b = full_book()?
+    b.swap(DRAWING, "<xdr:grpSpPr/>", "<xdr:grpSpPr><x:compatExt xmlns:x=\"x\" spid=\"1\"/></xdr:grpSpPr>")?
+    assert b.refused("{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Flow'}")?.contains("Form controls")
+    assert b.refused("{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'from_file': 'b.xlsx'}")?.contains("Another workbook")
+}
+
+@overflow(wrap)
+fn next_seed(seed: u64) -> u64 { seed * 6364136223846793005 + 1442695040888963407 }
+
+@derive(Copy)
+struct TestRandom { seed: u64 }
+
+fn TestRandom.below(mut r: TestRandom, count: u64) -> u64 {
+    r.seed = next_seed(r.seed)
+    (r.seed >> 33) % count
+}
+
+/// Changes some places of a text: another letter, a part less, or a part twice.
+fn TestRandom.broken(mut r: TestRandom, whole: [u8], most: u64) -> Vec<u8> {
+    let own: Vec<u8> = std.slice.to_vec(whole)
+    for _ in 0..=r.below(most) {
+        if own.is_empty() { return own }
+        let at = r.below(own.len())
+        let how = r.below(3)
+        if how == 0 {
+            own[at] = 32 + r.below(90).to_u8()
+            continue
+        }
+        let end = std.num.min(at + r.below(if how == 1 { 30 } else { 60 }), own.len())
+        let out: Vec<u8> = own.slice(0, if how == 1 { at } else { end })
+        let rest: Vec<u8> = own.slice(if how == 1 { end } else { at }, own.len())
+        for c in rest { out.push(c) }
+        own = out
+    }
+    own
+}
+
+test "broken clips are refused or leave a sound file" {
+    let source = full_book()?
+    let b = small_book(["S"], "")?
+    let clip = source.clip("Chart 1")?
+    clip.set_source("b.xlsx", source.sheet_names())
+    let whole = clip.to_json()
+    for (from, to) in [
+        ("xl/charts/style1.xml", "xl/worksheets/sheet1.xml"), ("xl/charts/style1.xml", "xl/charts/../../evil.xml"), ("{\"part\":1}", "{\"part\":99}"),
+        ("{\"part\":1}", "{\"same\":\"xl/workbook.xml\"}"), ("Anchor", "Thing"), ("\"width\":480.0", "\"width\":-1"),
+    ] {
+        assert whole.contains(from)
+        assert b.refused("{\"op\": \"paste_drawing\", \"at\": \"A1\", \"clip\": ${whole.replace(from, to)}}")? != ""
+    }
+    let random = TestRandom { seed: 11 }
+    let made: u64 = 0
+    let before = b.file.version()
+    for _ in 0..600 {
+        let text = std.text.from_utf8(random.broken(std.bytes.of_str(whole), 3)) catch { std.Malformed { .. } => continue }
+        let op = std.json.Value.parse("{\"op\": \"paste_drawing\", \"at\": \"A1\", \"clip\": $text}") catch { std.json.Bad { .. } => continue }
+        let _ = b.step(op, no_data()) catch { Error { .. } => continue }
+        made += 1
+        let bytes = b.file.save()?
+        // Odd things in the clip itself can come along, but the file stays one that can be read.
+        let _ = state_of(bytes)?
+        let _ = b.reread()?
+        assert b.file.restore(before)
+    }
+    assert made > 20
+}

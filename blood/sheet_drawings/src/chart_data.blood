@@ -1,0 +1,362 @@
+/// What charts show: series from ranges and blocks of cells, and other data or another type for a chart that is there.
+namespace sheet_drawings
+
+/// A series that a request gives by itself.
+@derive(Eq, Show)
+pub struct SeriesSpec { pub name: Option<str> = .None, pub values: str = "", pub color: Option<str> = .None }
+
+/// Adds a chart. What is missing gets the usual look.
+@derive(Eq, Show)
+pub struct AddChart {
+    pub sheet: Option<str> = .None
+    pub name: Option<str> = .None
+    /// One of [[CHART_KINDS]].
+    pub kind: str = ""
+    pub range: Option<str> = .None
+    pub series: Option<Vec<SeriesSpec>> = .None
+    pub categories: Option<str> = .None
+    pub title: Option<str> = .None
+    pub x_title: Option<str> = .None
+    pub y_title: Option<str> = .None
+    pub at: Option<str> = .None
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub legend: Option<str> = .None
+    pub stacked: bool = false
+    pub labels: bool = false
+    pub number_format: Option<str> = .None
+}
+
+/// Changes a chart as a whole. What is missing stays as it is, and `.Some(.None)` takes something away.
+@derive(Eq, Show)
+pub struct ChangeChart {
+    pub sheet: Option<str> = .None
+    pub name: str = ""
+    pub nth: Option<u64> = .None
+    pub kind: Option<str> = .None
+    pub title: Option<Option<str>> = .None
+    pub range: Option<str> = .None
+    pub series: Option<Vec<SeriesSpec>> = .None
+    pub categories: Option<str> = .None
+    pub legend: Option<str> = .None
+    pub x_title: Option<Option<str>> = .None
+    pub y_title: Option<Option<str>> = .None
+    pub labels: Option<bool> = .None
+    pub colors: Option<Vec<Option<str>>> = .None
+    pub number_format: Option<Option<str>> = .None
+}
+
+/// The series of one new chart.
+const MAX_NEW_SERIES: u64 = 50
+
+/// Slices of a round chart that get a color of their own.
+const MAX_SLICES: u64 = 200
+
+struct ChartSource { series: Vec<NewSeries> = [], categories: Option<str> = .None, points: u64 = 0 }
+
+/// The cells that a request of a chart names.
+struct DataRequest { range: Option<str>, series: Option<Vec<SeriesSpec>>, categories: Option<str> }
+
+/// A range as requests of charts write it, on this sheet when it names none.
+fn chart_range(book: sheet_model.Workbook, range: str, sheet: u32) -> SheetArea fails { Error } { area_of(book, "${after_equals(range)}", .Some(sheet))? }
+
+/// Whether any of the cells is a text.
+fn has_text(book: sheet_model.Workbook, place: SheetArea) -> bool {
+    let sheet = book.sheets[place.sheet.to_u64()]
+    for row in sheet.rows.range(place.area.top, place.area.bottom) {
+        for cell in sheet.rows.row(row).cells_in(place.area.left, place.area.right) { if cell.kind == .Text { return true } }
+    }
+    false
+}
+
+/// The same for a range as a chart has it.
+fn shows_text(book: sheet_model.Workbook, reference: str) -> bool {
+    let shown = read_shown(reference) ?? return false
+    let sheet = book.sheet_index(shown.sheet) ?? return false
+    has_text(book, SheetArea { sheet, area: shown.area })
+}
+
+fn check_kind(name: str) -> ChartKind fails { Error } {
+    ChartKind.of(name) ?? fail error("There is no chart type \"$name\". Use one of: ${std.text.join(names_in(CHART_KINDS), ", ")}.")
+}
+
+fn names_in(all: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len { out.push(all[i].clone()) }
+    out
+}
+
+/// What a chart shows, from a block of cells or from series that are given one by one.
+fn chart_series(book: sheet_model.Workbook, sheet: u32, kind: ChartKind, wish: DataRequest) -> Option<ChartSource> fails { Error } {
+    if wish.range is .Some(range) {
+        if wish.series.is_some() || wish.categories.is_some() { fail error("Give either \"range\" or \"series\", not both.") }
+        return .Some(block_series(book, sheet, kind, range)?)
+    }
+    let .Some(series) = wish.series else {
+        if wish.categories.is_some() { fail error("\"categories\" needs \"series\" as well.") }
+        return .None
+    }
+    if series.is_empty() || series.len() > MAX_NEW_SERIES { fail error("\"series\" needs between 1 and 50 entries, each with \"values\".") }
+    let out = ChartSource {}
+    for item in series {
+        let place = chart_range(book, item.values, sheet)?
+        if !is_line_of_cells(place.area) { fail error("\"values\" ${place.area} has to be one row or one column. Add one series for each.") }
+        out.points = std.num.max(out.points, place.area.cells())
+        if item.color is .Some(color) { let _ = needed_color(color)? }
+        let name: SeriesName = if item.name is .Some(own) { given_name(book, own, sheet) } else { .Missing }
+        out.series.push(NewSeries { name, values: stored_name(book, place), color: item.color.clone() })
+    }
+    if wish.categories is .Some(own) { out.categories = .Some(stored_name(book, chart_range(book, own, sheet)?)) }
+    .Some(out)
+}
+
+/// The name of a series, which is a text or stands in a cell. A name such as "Q1" is more likely a label than the cell Q1.
+fn given_name(book: sheet_model.Workbook, name: str, sheet: u32) -> SeriesName {
+    let text = SeriesName.Text { text: name.clone() }
+    if !name.starts_with("=") && !name.contains("!") { return text }
+    let own = sheet_parts.split_range("${without_equals(name)}") catch { sheet_parts.Error { .. } => return text }
+    let area = sheet_model.Area.parse(own.cells) ?? return text
+    if area.cells() != 1 { return text }
+    let place = chart_range(book, name, sheet) catch { Error { .. } => return text }
+    .Cell { reference: stored_name(book, place) }
+}
+
+/// Reads the labels, names, and values of a block of cells.
+fn block_series(book: sheet_model.Workbook, sheet: u32, kind: ChartKind, range: str) -> ChartSource fails { Error } {
+    let own = sheet
+    let blocks: Vec<sheet_model.Area> = []
+    for part in sheet_files.range_parts("${after_equals(range)}") {
+        let place = area_of(book, part.replace("$$", ""), .Some(own))?
+        if !blocks.is_empty() && place.sheet != own { fail error("The parts of \"range\" have to be on one sheet.") }
+        own = place.sheet
+        blocks.push(place.area)
+    }
+    let shape = sheet_files.ChartShape { is_scatter: kind == .Scatter }
+    let data = sheet_files.read_block(book, own, blocks, shape) catch { sheet_files.Error { message } => fail error(message) }
+    if data.series.len() > MAX_NEW_SERIES { fail error("\"$range\" has ${data.series.len()} series, and a chart can show $MAX_NEW_SERIES.") }
+    let out = ChartSource {}
+    for item in data.series {
+        let name: SeriesName = if item.name is .Some(cell) { .Cell { reference: stored_name(book, .{ sheet: own, area: cell }) } } else { .Missing }
+        out.points = std.num.max(out.points, item.values.cells())
+        out.series.push(NewSeries { name, values: stored_name(book, .{ sheet: own, area: item.values }) })
+    }
+    if data.categories is .Some(cells) { out.categories = .Some(stored_name(book, .{ sheet: own, area: cells })) }
+    out
+}
+
+/// The first child with one of two names.
+fn either(x: office_files.Xml, id: office_files.NodeId, names: [str]) -> Option<office_files.NodeId> {
+    for i in 0..names.len { if x.child(id, names[i]) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+/// The formula behind the name, labels, or values of a series.
+fn reference_of(x: office_files.Xml, series: office_files.NodeId, names: [str]) -> Option<str> {
+    for source in x.elements(either(x, series, names)?) { if x.child(source, "f") is .Some(formula) { return .Some(x.all_text(formula)) } }
+    .None
+}
+
+/// A color that was chosen for a series, unlike one that the theme gives it.
+fn own_color(x: office_files.Xml, series: office_files.NodeId) -> Option<str> {
+    let shape = x.child(series, "spPr")?
+    let color = x.path(shape, ["solidFill", "srgbClr"])
+    if color.is_none() { color = x.path(shape, ["ln", "solidFill", "srgbClr"]) }
+    if color.is_none() { color = x.path(series, ["marker", "spPr", "solidFill", "srgbClr"]) }
+    .Some("#${x.attr(color?, "val")?}")
+}
+
+fn read_series(x: office_files.Xml, area: office_files.NodeId) -> ChartSource {
+    let out = ChartSource {}
+    for place in all_series(x, area) {
+        let series = place.series
+        // Values that stand in the chart itself are put back by keep_lists.
+        let values = reference_of(x, series, ["val", "yVal"]) ?? ""
+        let points: u64 = if read_cells(values) is .Some(cells) { cells.cells() } else { 1 }
+        out.points = std.num.max(out.points, points)
+        let name: SeriesName = if reference_of(x, series, ["tx"]) is .Some(reference) { .Cell { reference } } else {
+            if x.path(series, ["tx", "v"]) is .Some(text) { .Text { text: x.all_text(text) } } else { .Missing }
+        }
+        if out.categories.is_none() { out.categories = reference_of(x, series, ["cat", "xVal"]) }
+        out.series.push(NewSeries { name, values, color: own_color(x, series) })
+    }
+    out
+}
+
+/// The cells of a range as charts store it, whatever its sheet is.
+fn read_cells(reference: str) -> Option<sheet_model.Area> {
+    let from = reference.len()
+    while from > 0 && reference.byte(from - 1) != '!' { from -= 1 }
+    sheet_model.Area.parse("${reference[from..reference.len()]}".replace("$$", ""))
+}
+
+/// Puts values and categories that stand in the chart itself, and not in cells, into the series of a new type.
+fn keep_lists(mut x: office_files.Xml, area: office_files.NodeId, old: [office_files.NodeId]) fails { Error } {
+    let plot = first_plot(x, area) ?? return
+    let is_scatter = x.is(plot, "scatterChart")
+    let made = x.all(plot, "ser")
+    for i in 0..std.num.min(made.len(), old.len) {
+        keep_list(mut x, made[i], old[i], ["cat", "xVal"], if is_scatter { "xVal" } else { "cat" })?
+        keep_list(mut x, made[i], old[i], ["val", "yVal"], if is_scatter { "yVal" } else { "val" })?
+    }
+}
+
+fn keep_list(mut x: office_files.Xml, made: office_files.NodeId, old: office_files.NodeId, names: [str], own: str) fails { Error } {
+    if reference_of(x, old, names).is_some() { return }
+    let list = either(x, old, names)
+    if list.is_some() || own == "val" || own == "yVal" { x.remove_all(made, [own.clone()]) }
+    if list is .Some(known) {
+        let copy = copied(mut x, known)?
+        x.rename(copy, own)
+        x.insert_ordered(made, copy, SERIES_ORDER)
+    }
+}
+
+const DATA_NAMES: [str; 5] = ["tx", "cat", "val", "xVal", "yVal"]
+
+/// Puts other data into the series of a plot, which keep their look.
+fn change_data(mut x: office_files.Xml, plot: office_files.NodeId, chart: NewChart, points: u64, is_text: bool) fails { Error } {
+    let old = x.all(plot, "ser")
+    for i in 0..chart.series.len() {
+        let fresh = added(mut x, chart.series_text(i, chart.series[i], points))?
+        if i >= old.len() {
+            let all = x.all(plot, "ser")
+            if all.is_empty() { x.insert_ordered(plot, fresh, PLOT_ORDER) } else { x.insert_after(all[all.len() - 1], fresh) }
+            continue
+        }
+        for k in 0..DATA_NAMES.len {
+            let name = DATA_NAMES[k]
+            // Dates on an axis stay dates.
+            let has_numbers = x.path(old[i], [name.clone(), "numRef"]).is_some()
+            x.remove_all(old[i], [name.clone()])
+            let part = x.child(fresh, name) ?? continue
+            if name == "cat" && has_numbers && !is_text { if x.child(part, "strRef") is .Some(reference) { x.rename(reference, "numRef") } }
+            x.insert_ordered(old[i], part, SERIES_ORDER)
+        }
+    }
+    for i in chart.series.len()..old.len() { x.detach(old[i]) }
+}
+
+/// The text of a title, without the names of its cells.
+fn title_text(x: office_files.Xml, holder: Option<office_files.NodeId>) -> Option<str> {
+    let rich = x.path(holder?, ["title", "tx", "rich"])?
+    let text = ""
+    for part in x.find_all(rich, "t") { text.push(x.all_text(part)) }
+    if text == "" { .None } else { .Some(text) }
+}
+
+fn is_upright_kind(kind: Option<ChartKind>) -> bool { kind == .Some(.Column) || kind == .Some(.Line) || kind == .Some(.Area) }
+
+/// Replaces the plots of a chart by one of another type.
+fn change_kind(mut x: office_files.Xml, area: office_files.NodeId, move chart: NewChart, points: u64) fails { Error } {
+    let plots = plots_of(x, area)
+    let axes = axes_of(x, area)
+    let old_plot = first_plot(x, area)
+    let old_kind: Option<ChartKind> = if old_plot is .Some(plot) { kind_of(x, plot) } else { .None }
+    let grouping = if old_plot is .Some(plot) { x.val(plot, "grouping") ?? "" } else { "" }
+    chart.stacked = grouping == "stacked" || grouping == "percentStacked"
+    chart.labels = false
+    for plot in plots {
+        for name in ["showVal", "showPercent"] { for own in x.find_all(plot, name) { if is_on(x, own) { chart.labels = true } } }
+    }
+    let values = chosen_axis(x, axes, true)
+    chart.x_title = title_text(x, chosen_axis(x, axes, false))
+    chart.y_title = title_text(x, values)
+    chart.number_format = .None
+    if values is .Some(axis) {
+        if x.child(axis, "numFmt") is .Some(format) { if !(x.flag(format, "sourceLinked") ?? false) { chart.number_format = x.attr(format, "formatCode") } }
+    }
+    let plot = added(mut x, chart.plot_text(points))?
+    if grouping == "percentStacked" {
+        if x.child(plot, "grouping") is .Some(own) { if x.attr_is(own, "val", "stacked") { x.set_attr(own, "val", grouping) } }
+    }
+    if old_plot is .Some(first) { x.insert_before(first, plot) } else { put_first_plot(mut x, area, plot) }
+    for old in plots { x.detach(old) }
+    if plots.len() == 1 && axes.len() == 2 && is_upright_kind(old_kind) && is_upright_kind(.Some(chart.kind)) {
+        let ids = axis_ids(x, plots[0])
+        let own = x.all(plot, "axId")
+        for i in 0..std.num.min(own.len(), ids.len()) { x.set_attr(own[i], "val", ids[i]) }
+        for axis in axes {
+            if x.child(axis, "crossBetween") is .Some(between) { x.set_attr(between, "val", if chart.kind == .Area { "midCat" } else { "between" }) }
+        }
+        return
+    }
+    for axis in axes { x.detach(axis) }
+    if chart.kind.is_round() { return }
+    let first = added(mut x, chart.axis_text(true))?
+    x.insert_after(plot, first)
+    let second = added(mut x, chart.axis_text(false))?
+    x.insert_after(first, second)
+}
+
+/// Puts the only plot into an area without one: behind its layout, and in front of everything else.
+fn put_first_plot(mut x: office_files.Xml, area: office_files.NodeId, plot: office_files.NodeId) {
+    if x.child(area, "layout") is .Some(layout) { x.insert_after(layout, plot) } else { x.insert(area, 0, plot) }
+}
+
+/// Changes the type, the data, and the look of a chart. `x` is the tree of its part, on this sheet.
+fn ChangeChart.apply(c: ChangeChart, mut x: office_files.Xml, book: sheet_model.Workbook, sheet: u32) fails { Error } {
+    let body = body_of(x)?
+    let area = x.child(body, "plotArea") ?? fail error("The chart has no plot.")
+    let plots = plots_of(x, area)
+    let old_kind: Option<ChartKind> = if plots.len() == 1 { kind_of(x, plots[0]) } else { .None }
+    let has_data = c.range.is_some() || c.series.is_some() || c.categories.is_some()
+    let wanted: Option<ChartKind> = if c.kind is .Some(name) { .Some(check_kind(name)?) } else { old_kind }
+    // A round chart has colors for its slices and not for the series.
+    let is_round = wanted == .Some(.Pie) || wanted == .Some(.Doughnut)
+    let look = ChartLook { legend: c.legend.clone(), x_title: c.x_title.clone(), y_title: c.y_title.clone(), labels: c.labels, number_format: c.number_format.clone() }
+    if c.colors is .Some(colors) { look.colors = colors.clone() } else if !is_round {
+        if c.series is .Some(series) { look.colors = series.map { s => s.color.clone() } }
+    }
+    if c.kind.is_none() && c.title.is_none() && !has_data && look.is_empty() {
+        fail error("Say what to change, such as \"type\", \"title\", or \"range\".")
+    }
+    let is_same = c.kind.is_none() || wanted == old_kind
+    if has_data || !is_same {
+        let kind = wanted ?? fail error("This chart has several types in one, or one that cannot be made here. Give a \"type\" as well.")
+        let wish = DataRequest { range: c.range.clone(), series: c.series.clone(), categories: c.categories.clone() }
+        let given = chart_series(book, sheet, kind, wish)?
+        let is_given = given.is_some()
+        let source = given ?? read_series(x, area)
+        let points = std.num.min(source.points, MAX_SLICES)
+        let is_text = if source.categories is .Some(cells) { shows_text(book, cells) } else { false }
+        let chart = NewChart { kind, series: source.series, categories: source.categories }
+        if is_same {
+            if first_plot(x, area) is .Some(plot) { change_data(mut x, plot, chart, points, is_text)? }
+        } else {
+            let old = all_series(x, area).map { place => place.series }
+            change_kind(mut x, area, chart, points)?
+            if !is_given { keep_lists(mut x, area, old)? }
+            // Without a legend, nothing says what the slices are.
+            if kind.is_round() && x.child(body, "legend").is_none() { let _ = insert_new(mut x, body, legend("b"), CHART_ORDER)? }
+        }
+    }
+    if c.title is .Some(title) { change_chart_title(mut x, body, title)? }
+    look.apply(mut x, body)?
+}
+
+/// The part of a new chart. Everything that can be wrong with its data is found here.
+fn AddChart.to_part(c: AddChart, book: sheet_model.Workbook, sheet: u32) -> str fails { Error } {
+    let kind = check_kind(c.kind)?
+    let is_empty = if c.series is .Some(series) { c.range.is_none() && series.is_empty() } else { false }
+    let wish = DataRequest { range: c.range.clone(), series: c.series.clone(), categories: c.categories.clone() }
+    let source = if is_empty { ChartSource {} } else {
+        chart_series(book, sheet, kind, wish)? ?? fail error("A chart needs a \"range\", or \"series\" with \"values\".")
+    }
+    if c.range.is_none() && kind.is_round() && source.series.len() > 1 { fail error("A round chart shows one series.") }
+    let points = std.num.min(source.points, MAX_SLICES)
+    let chart = NewChart {
+        kind
+        series: source.series
+        categories: source.categories
+        title: c.title.clone()
+        x_title: c.x_title.clone()
+        y_title: c.y_title.clone()
+        legend: c.legend.clone()
+        stacked: c.stacked
+        labels: c.labels
+        number_format: c.number_format.clone()
+    }
+    chart.to_xml(points)
+}

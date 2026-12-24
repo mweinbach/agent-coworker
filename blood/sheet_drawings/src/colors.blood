@@ -1,0 +1,21 @@
+/// Colors in requests.
+namespace sheet_drawings
+
+/// Reads a color such as `#1F4E78`. Nothing, or the word `none`, takes a color away and is `.None`.
+fn read_color(text: str) -> Option<drawing.Color> fails { Error } {
+    let own = sheet_model.trim(text)
+    if own == "" || own == "none" { return .None }
+    .Some(sheet_parts.hex(text) ?? fail error("\"$text\" is not a color. Write it like \"#1F4E78\", or \"none\"."))
+}
+
+/// A color as the format writes it, for where one is needed.
+fn needed_color(text: str) -> str fails { Error } {
+    let color = read_color(text)? ?? fail error("A color is needed here, such as \"#1F4E78\".")
+    color_text(color)
+}
+
+/// `1F4E78`. Charts and shapes write how much of it can be seen elsewhere.
+fn color_text(color: drawing.Color) -> str {
+    let text = sheet_parts.to_hex(color)
+    "${text[1..]}"
+}

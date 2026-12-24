@@ -1,0 +1,18 @@
+[
+["/a/b/My costs.xlsx","/a/b/c.xlsx","My%20costs.xlsx"],
+["/a/b/My costs.xlsx","/a/c.xlsx","file:///a/b/My%20costs.xlsx"],
+["/a/b/100% größer.xlsx","/a/c.xlsx","file:///a/b/100%25%20gr%C3%B6%C3%9Fer.xlsx"],
+["/a/./b.xlsx","/a/c.xlsx","b.xlsx"],
+["/a//b.xlsx","/a/c.xlsx","b.xlsx"],
+["b.xlsx","c.xlsx","b.xlsx"],
+["x/b.xlsx","c.xlsx","file:///x/b.xlsx"],
+["/b.xlsx","/c.xlsx","b.xlsx"],
+["/a/(b)~[1]-_.xlsx","/c.xlsx","file:///a/(b)~%5B1%5D-_.xlsx"],
+["file:///Users/Shared/My%20costs.xlsx","My costs.xlsx"],
+["costs.xlsx","costs.xlsx"],
+["C:\\x\\a%2","a%2"],
+["a/%C3%A4%zz%FF.xlsx","ä%zz�.xlsx"],
+["",""],
+["x/",""],
+["%41%4","A%4"]
+]

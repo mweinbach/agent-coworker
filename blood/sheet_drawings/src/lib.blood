@@ -1,5 +1,46 @@
 /// `sheet_drawings`: changes charts, shapes and pictures of workbooks in the parts of their files.
 ///
-/// Different from Rust on purpose:
-/// - Nothing yet.
+/// See docs/blood-office.md.
+///
+/// - [[read_request]] reads an operation from JSON, with the errors of Rust, and [[apply]] does it. The words of [[Done]] say
+///   what it did. The model of the workbook doesn't change: the drawings of the sheet have to be read again after it.
+/// - [[ChartValues]] knows which cells the charts of an open file show. [[ChartValues.refresh]] brings the values up to date
+///   that charts keep. Call it after each change, of cells and of drawings.
+/// - [[take_clip]] makes a [[DrawingClip]] of a drawing, with all it needs, for another place or another workbook.
+/// - [[AddPicture.load]] looks at a picture before it is added, which may need fonts. [[apply]] does it for pictures of
+///   pixels alone.
+/// - [[Places]] says where rows and columns are. The caller knows, as it has the widths and the filters.
+/// - [[plots_of]], [[series_of]], [[axis_of]] and their neighbours find the parts of a chart for macros.
+///
+/// ## Different from Rust on purpose
+///
+/// - The new color of a line comes before the parts that have to follow it, such as `round`. Rust puts it behind them, and
+///   Excel says that the file is damaged.
+/// - The kept values of a chart change only where they are different, and only for charts that show changed cells or changed
+///   themselves. Points keep their `formatCode` and what isn't known. A chart that cannot be read stays as it is, while in
+///   Rust no change of any cell works then.
+/// - The address of a link goes only when no other shape uses it. Rust takes it away from the others.
+/// - A shape with a link to a place in its workbook can be copied. It loses the link in another workbook.
+/// - Drawings and charts in strict files get the names of strict files, and a clip always has those of the others.
+/// - A new kind of chart for one without a plot goes behind its `layout`, and a title that was switched off at an odd place
+///   doesn't move.
+/// - Numbers of series and points near the largest one don't overflow.
+/// - A damaged list of relations of a part that has nothing to do with a drawing doesn't stop its deletion.
+/// - Clips with charts that aren't XML, or with prefixes that aren't declared, are refused before anything changes.
+/// - Limits: 2,000 drawings on a sheet also for pasting, and 64 MB for the looks of all lines of a text.
+/// - A picture that was cut off is added as far as it goes, and decoders have other words for what they cannot read.
+/// - Objects such as `font` cannot be written as lists.
 namespace sheet_drawings
+
+/// Why something about a drawing cannot be done, in words for the person who uses the app.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+const DRAWING_SPACE: str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+const DRAWING_MAIN: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+const CHART_SPACE: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+const RELATIONS_SPACE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+const EMU_PER_POINT: f64 = 12_700.0

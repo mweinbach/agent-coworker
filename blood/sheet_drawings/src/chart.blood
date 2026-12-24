@@ -1,0 +1,271 @@
+/// Writes the part of a new chart.
+namespace sheet_drawings
+
+/// The types of chart that can be made here.
+@derive(Copy, Eq, Show)
+pub enum ChartKind { Column, Bar, Line, Area, Pie, Doughnut, Scatter }
+
+pub const CHART_KINDS: [str; 7] = ["column", "bar", "line", "area", "pie", "doughnut", "scatter"]
+
+/// The type with a name of [[CHART_KINDS]].
+pub fn ChartKind.of(name: str) -> Option<ChartKind> {
+    .Some(match name {
+        "column" => .Column
+        "bar" => .Bar
+        "line" => .Line
+        "area" => .Area
+        "pie" => .Pie
+        "doughnut" => .Doughnut
+        "scatter" => .Scatter
+        _ => return .None
+    })
+}
+
+/// The name that requests have for it.
+pub fn ChartKind.name(kind: ChartKind) -> str {
+    match kind {
+        .Column => "column"
+        .Bar => "bar"
+        .Line => "line"
+        .Area => "area"
+        .Pie => "pie"
+        .Doughnut => "doughnut"
+        .Scatter => "scatter"
+    }
+}
+
+fn ChartKind.is_round(kind: ChartKind) -> bool { kind == .Pie || kind == .Doughnut }
+
+/// The parts of a chart that a caller chose.
+struct NewChart {
+    kind: ChartKind
+    series: Vec<NewSeries> = []
+    categories: Option<str> = .None
+    title: Option<str> = .None
+    x_title: Option<str> = .None
+    y_title: Option<str> = .None
+    legend: Option<str> = .None
+    stacked: bool = false
+    labels: bool = false
+    number_format: Option<str> = .None
+}
+
+@derive(Eq, Show)
+enum SeriesName {
+    Missing
+    /// The cell with the name.
+    Cell { reference: str }
+    Text { text: str }
+}
+
+struct NewSeries { name: SeriesName = .Missing, values: str = "", color: Option<str> = .None }
+
+const TEXT_COLOR: str = "595959"
+const GRID_COLOR: str = "D9D9D9"
+const FIRST_AXIS: str = "111111111"
+const OTHER_AXIS: str = "222222222"
+
+/// An element with one value.
+fn val(name: str, value: str) -> str { "<c:$name val=\"${quoted(value)}\"/>" }
+
+fn solid(color: str) -> str { "<a:solidFill><a:srgbClr val=\"$color\"/></a:solidFill>" }
+
+fn line_look(color: str) -> str { "<a:ln w=\"9525\" cap=\"rnd\">${solid(color)}<a:round/></a:ln>" }
+
+const NO_LINE: str = "<a:ln><a:noFill/></a:ln>"
+
+fn gridlines(name: str) -> str { "<c:$name><c:spPr>${line_look(GRID_COLOR)}</c:spPr></c:$name>" }
+
+/// How the letters of a new title look. The size is in hundredths of a point.
+@derive(Copy)
+struct TitleLook { size: u32, bold: bool = false, rotated: bool = false }
+
+const CHART_TITLE: TitleLook = TitleLook { size: 1400, bold: true }
+
+fn axis_title(is_upright: bool) -> TitleLook { TitleLook { size: 1000, rotated: is_upright } }
+
+fn rich(text: str, look: TitleLook) -> str {
+    let turn = if look.rotated { " rot=\"-5400000\" vert=\"horz\"" } else { "" }
+    let letters = "<a:rPr lang=\"en-US\" sz=\"${look.size}\" b=\"${bit(look.bold)}\">${solid(TEXT_COLOR)}</a:rPr>"
+    "<c:rich><a:bodyPr$turn/><a:lstStyle/><a:p><a:r>$letters<a:t>${plain(text)}</a:t></a:r></a:p></c:rich>"
+}
+
+fn title(text: str, look: TitleLook) -> str { "<c:title><c:tx>${rich(text, look)}</c:tx>${val("overlay", "0")}</c:title>" }
+
+fn small_text() -> str {
+    let look = "<a:pPr><a:defRPr sz=\"900\">${solid(TEXT_COLOR)}</a:defRPr></a:pPr>"
+    "<c:txPr><a:bodyPr/><a:lstStyle/><a:p>$look<a:endParaRPr lang=\"en-US\"/></a:p></c:txPr>"
+}
+
+fn legend(place: str) -> str { "<c:legend>${val("legendPos", place)}${val("overlay", "0")}${small_text()}</c:legend>" }
+
+/// Values, labels or a name that stand in cells.
+fn data(name: str, reference: str, numbers: bool) -> str {
+    let kind = if numbers { "numRef" } else { "strRef" }
+    "<c:$name><c:$kind><c:f>${plain(reference)}</c:f></c:$kind></c:$name>"
+}
+
+fn theme_fill(index: u64) -> str { "<a:solidFill><a:schemeClr val=\"accent${index % 6 + 1}\"/></a:solidFill>" }
+
+/// Colors of the theme when there is no own one, so a chart follows the workbook's look.
+fn series_fill(index: u64, own: Option<str>) -> str {
+    if own is .Some(color) {
+        if sheet_parts.hex(color) is .Some(c) { return solid(sheet_parts.to_hex(c)[1..]) }
+    }
+    theme_fill(index)
+}
+
+fn number_format(format: str, is_linked: bool) -> str {
+    "<c:numFmt formatCode=\"${quoted(format)}\" sourceLinked=\"${bit(is_linked)}\"/>"
+}
+
+/// Labels with the values, or with the parts of a whole.
+fn label_settings(is_round: bool, format: Option<str>) -> str {
+    let out = "<c:dLbls>"
+    if format is .Some(own) { out.push(number_format(own, false)) }
+    out.push(small_text())
+    out.push(val("showLegendKey", "0"))
+    out.push(val("showVal", bit(!is_round)))
+    out.push(val("showCatName", "0"))
+    out.push(val("showSerName", "0"))
+    out.push(val("showPercent", bit(is_round)))
+    out.push(val("showBubbleSize", "0"))
+    out.push("</c:dLbls>")
+    out
+}
+
+/// One series, as text. `points` is the number of slices of a round chart.
+fn NewChart.series_text(chart: NewChart, index: u64, series: NewSeries, points: u64) -> str {
+    let out = "<c:ser>${val("idx", "$index")}${val("order", "$index")}"
+    match series.name {
+        .Missing => {}
+        .Cell { reference } => out.push(data("tx", reference, false))
+        .Text { text } => out.push("<c:tx><c:v>${plain(text)}</c:v></c:tx>")
+    }
+    let color = series_fill(index, series.color)
+    match chart.kind {
+        .Pie | .Doughnut => {
+            for point in 0..points {
+                let look = "${theme_fill(point)}<a:ln w=\"19050\">${solid("FFFFFF")}</a:ln>"
+                out.push("<c:dPt>${val("idx", "$point")}${val("bubble3D", "0")}<c:spPr>$look</c:spPr></c:dPt>")
+            }
+        }
+        .Line => {
+            out.push("<c:spPr><a:ln w=\"28575\" cap=\"rnd\">$color<a:round/></a:ln></c:spPr>")
+            out.push("<c:marker>${val("symbol", "none")}</c:marker>")
+        }
+        .Scatter => {
+            out.push("<c:spPr>$NO_LINE</c:spPr>")
+            out.push("<c:marker>${val("symbol", "circle")}${val("size", "7")}<c:spPr>$color$NO_LINE</c:spPr></c:marker>")
+        }
+        .Column | .Bar => out.push("<c:spPr>$color</c:spPr>${val("invertIfNegative", "0")}")
+        .Area => out.push("<c:spPr>$color</c:spPr>")
+    }
+    let is_round = chart.kind.is_round()
+    if chart.labels { out.push(label_settings(is_round, if is_round { .None } else { chart.number_format.clone() })) }
+    let is_scatter = chart.kind == .Scatter
+    if chart.categories is .Some(cells) { out.push(data(if is_scatter { "xVal" } else { "cat" }, cells, is_scatter)) }
+    out.push(data(if is_scatter { "yVal" } else { "val" }, series.values, true))
+    if is_scatter || chart.kind == .Line { out.push(val("smooth", "0")) }
+    out.push("</c:ser>")
+    out
+}
+
+/// The name of a plot in the file.
+fn ChartKind.plot_name(kind: ChartKind) -> str {
+    match kind {
+        .Column | .Bar => "barChart"
+        .Line => "lineChart"
+        .Area => "areaChart"
+        .Pie => "pieChart"
+        .Doughnut => "doughnutChart"
+        .Scatter => "scatterChart"
+    }
+}
+
+fn NewChart.plot_text(chart: NewChart, points: u64) -> str {
+    let name = chart.kind.plot_name()
+    let out = "<c:$name>"
+    match chart.kind {
+        .Column | .Bar => {
+            out.push(val("barDir", if chart.kind == .Bar { "bar" } else { "col" }))
+            out.push(val("grouping", if chart.stacked { "stacked" } else { "clustered" }))
+        }
+        .Line | .Area => out.push(val("grouping", if chart.stacked { "stacked" } else { "standard" }))
+        .Scatter => out.push(val("scatterStyle", if chart.series.is_empty() { "marker" } else { "lineMarker" }))
+        .Pie | .Doughnut => {}
+    }
+    out.push(val("varyColors", bit(chart.kind.is_round())))
+    for i in 0..chart.series.len() { out.push(chart.series_text(i, chart.series[i], points)) }
+    match chart.kind {
+        .Column | .Bar => {
+            out.push(val("gapWidth", if chart.stacked { "60" } else { "80" }))
+            if chart.stacked { out.push(val("overlap", "100")) }
+        }
+        // Series that come later take their marks from this.
+        .Line => out.push(val("marker", bit(!chart.series.is_empty())))
+        .Pie => out.push(val("firstSliceAng", "0"))
+        .Doughnut => out.push("${val("firstSliceAng", "0")}${val("holeSize", "60")}")
+        .Area | .Scatter => {}
+    }
+    if !chart.kind.is_round() { out.push("${val("axId", FIRST_AXIS)}${val("axId", OTHER_AXIS)}") }
+    out.push("</c:$name>")
+    out
+}
+
+/// The axis with the labels when it is the first one, and else the one with the values.
+fn NewChart.axis_text(chart: NewChart, first: bool) -> str {
+    let is_bar = chart.kind == .Bar
+    let is_values = !first || chart.kind == .Scatter
+    let place = if first != is_bar { "b" } else { "l" }
+    let name = if is_values { "valAx" } else { "catAx" }
+    let out = "<c:$name>${val("axId", if first { FIRST_AXIS } else { OTHER_AXIS })}"
+    // Bars read from the top, in the order of the rows.
+    out.push("<c:scaling>${val("orientation", if first && is_bar { "maxMin" } else { "minMax" })}</c:scaling>")
+    out.push("${val("delete", "0")}${val("axPos", place)}")
+    if !first { out.push(gridlines("majorGridlines")) }
+    let words = if first { chart.x_title.clone() } else { chart.y_title.clone() }
+    if words is .Some(text) { out.push(title(text, axis_title(place == "l"))) }
+    let format: Option<str> = if first { .None } else { chart.number_format.clone() }
+    out.push(number_format(format ?? "General", format.is_none()))
+    out.push("${val("majorTickMark", "none")}${val("minorTickMark", "none")}${val("tickLblPos", if first { "low" } else { "nextTo" })}")
+    out.push("<c:spPr>${if first { line_look("BFBFBF") } else { NO_LINE.clone() }}</c:spPr>")
+    out.push(small_text())
+    out.push(val("crossAx", if first { OTHER_AXIS } else { FIRST_AXIS }))
+    // With bars from the top, the values would go to the top edge as well.
+    out.push(val("crosses", if !first && is_bar { "max" } else { "autoZero" }))
+    if is_values {
+        out.push(val("crossBetween", if chart.kind == .Scatter || chart.kind == .Area { "midCat" } else { "between" }))
+    } else {
+        out.push("${val("auto", "1")}${val("lblAlgn", "ctr")}${val("lblOffset", "100")}${val("noMultiLvlLbl", "0")}")
+    }
+    out.push("</c:$name>")
+    out
+}
+
+/// The chart part. `points` is the number of slices a round chart has.
+fn NewChart.to_xml(chart: NewChart, points: u64) -> str {
+    let out = "${office_files.XML_START}<c:chartSpace xmlns:c=\"$CHART_SPACE\" xmlns:a=\"$DRAWING_MAIN\" xmlns:r=\"$RELATIONS_SPACE\">"
+    out.push("${val("roundedCorners", "0")}<c:chart>")
+    if chart.title is .Some(text) { out.push(title(text, CHART_TITLE)) }
+    out.push(val("autoTitleDeleted", bit(chart.title.is_none())))
+    out.push("<c:plotArea><c:layout/>")
+    out.push(chart.plot_text(points))
+    if !chart.kind.is_round() {
+        out.push(chart.axis_text(true))
+        out.push(chart.axis_text(false))
+    }
+    out.push("<c:spPr><a:noFill/>$NO_LINE</c:spPr></c:plotArea>")
+    let place = match (chart.legend ?? "") {
+        "none" => ""
+        "top" => "t"
+        "left" => "l"
+        "right" => "r"
+        "" => if chart.legend.is_some() || chart.kind.is_round() || chart.series.len() > 1 { "b" } else { "" }
+        _ => "b"
+    }
+    if place != "" { out.push(legend(place)) }
+    out.push("${val("plotVisOnly", "1")}${val("dispBlanksAs", "gap")}</c:chart>")
+    out.push("<c:spPr>${solid("FFFFFF")}${line_look(GRID_COLOR)}</c:spPr></c:chartSpace>")
+    out
+}

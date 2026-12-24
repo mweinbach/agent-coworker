@@ -1,0 +1,64 @@
+/// The letters of a part of a chart.
+namespace sheet_drawings
+
+/// How letters change. What is missing stays.
+@derive(Eq, Show)
+pub struct FontChange {
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    /// In points.
+    pub size: Option<f64> = .None
+    pub color: Option<str> = .None
+    pub font: Option<str> = .None
+}
+
+fn change_letters(mut x: office_files.Xml, letters: office_files.NodeId, change: FontChange) fails { Error } {
+    if change.size is .Some(size) {
+        if !(size >= 1.0 && size <= 4000.0) { fail error("A font size is between 1 and 4000.") }
+        x.set_attr(letters, "sz", whole_text(size * 100.0))
+    }
+    if change.bold is .Some(on) { x.set_attr(letters, "b", bit(on)) }
+    if change.italic is .Some(on) { x.set_attr(letters, "i", bit(on)) }
+    if change.underline is .Some(on) { x.set_attr(letters, "u", if on { "sng" } else { "none" }) }
+    if change.color is .Some(color) {
+        remove_fills(mut x, letters)
+        if color != "none" { let _ = insert_new(mut x, letters, solid(needed_color(color)?), LETTERS_ORDER)? }
+    }
+    if change.font is .Some(font) {
+        x.remove_all(letters, ["latin", "ea", "cs"])
+        let _ = insert_new(mut x, letters, "<a:latin typeface=\"${quoted(sheet_model.trim(font))}\"/>", LETTERS_ORDER)?
+    }
+}
+
+/// Changes the font and the direction of the text in a part. A typed text has them at its letters, and everything else in
+/// settings next to it.
+fn change_text_look(
+    mut x: office_files.Xml,
+    holder: office_files.NodeId,
+    order: [str],
+    font: Option<FontChange>,
+    rotation: Option<i64>,
+) fails { Error } {
+    if font.is_none() && rotation.is_none() { return }
+    if rotation is .Some(degrees) { if degrees < -90 || degrees > 90 { fail error("\"rotation\" is between -90 and 90 degrees.") } }
+    let typed = x.path(holder, ["tx", "rich"])
+    let text = if typed is .Some(own) { own } else if x.child(holder, "txPr") is .Some(own) { own } else {
+        let empty = "<a:p><a:pPr><a:defRPr/></a:pPr><a:endParaRPr lang=\"en-US\"/></a:p>"
+        insert_new(mut x, holder, "<c:txPr><a:bodyPr/><a:lstStyle/>$empty</c:txPr>", order)?
+    }
+    if rotation is .Some(degrees) {
+        let settings = x.child(text, "bodyPr") ?? insert_new(mut x, text, "<a:bodyPr/>", ["bodyPr", "lstStyle", "p"])?
+        x.set_attr(settings, "rot", "${(0 - degrees) * 60_000}")
+        x.set_attr(settings, "vert", "horz")
+    }
+    let change = font ?? return
+    for e in x.descendants(text) {
+        if !x.is_element(e) { continue }
+        if typed.is_some() && x.is(e, "r") && x.child(e, "rPr").is_none() {
+            let letters = insert_new(mut x, e, "<a:rPr/>", ["rPr", "t"])?
+            change_letters(mut x, letters, change)?
+        }
+        if x.is(e, "defRPr") || (typed.is_some() && x.is(e, "rPr")) { change_letters(mut x, e, change)? }
+    }
+}

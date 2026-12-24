@@ -1,0 +1,271 @@
+/// Charts that show the cells of another workbook.
+namespace sheet_drawings
+
+/// A formula that looks up its cells in another workbook, the one with this number. None when it has something that is not a
+/// cell of a sheet there.
+fn in_book(formula: str, number: u64) -> Option<str> {
+    let out = ""
+    let tokens = sheet_formulas.tokenize(formula) catch { sheet_formulas.Error { .. } => return .None }
+    for token in tokens {
+        let text = "${token.raw(formula)}"
+        let prefix = token.prefix(formula)
+        match token.tok {
+            .Reference(_) | .Name => {
+                let own = prefix ?? return .None
+                if own.external || own.last.is_some() { return .None }
+                let at = std.bytes.rfind_byte(text, '!') ?? return .None
+                let name = sheet_formulas.quote_sheet(own.name)
+                let cells = "${text[at + 1..text.len()]}"
+                if name.starts_with("'") { out.push("'[$number]${name[1..name.len()]}!$cells") } else { out.push("[$number]$name!$cells") }
+            }
+            .Space | .Comma | .Open | .Close => out.push(text)
+            _ => return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Leads the formulas of a chart to another workbook. What cannot be looked up there keeps only its values.
+fn lead_to(mut x: office_files.Xml, number: u64) fails { Error } {
+    let work: Vec<office_files.NodeId> = [x.root()]
+    while work.try_pop() is .Some(id) {
+        let plain: Option<office_files.NodeId> = .None
+        let below: Vec<office_files.NodeId> = []
+        for child in x.elements(id) {
+            if !is_one_of(x.tag(child), ["strRef", "numRef", "multiLvlStrRef"]) {
+                below.push(child)
+                continue
+            }
+            let place = x.child(child, "f")
+            let formula: Option<str> = if place is .Some(own) { in_book(x.text(own), number) } else { .None }
+            if formula is .Some(text) { if place is .Some(own) { x.set_text(own, text) } } else { plain = .Some(child) }
+        }
+        let own = plain ?? {
+            for child in below { work.push(child) }
+            continue
+        }
+        let values = values_of(mut x, own)
+        let is_title = if x.parent(id) is .Some(above) { x.is(above, "title") } else { false }
+        if !x.is(id, "tx") {
+            x.clear(id)
+            x.append(id, values)
+            continue
+        }
+        // A name is one text and not a list.
+        let words: Vec<str> = []
+        for point in x.all(values, "pt") { if x.child(point, "v") is .Some(v) { words.push(x.text(v)) } }
+        let text = std.text.join(words, " ")
+        x.clear(id)
+        let content = if is_title { added(mut x, rich(text, CHART_TITLE))? } else {
+            let v = x.element_like(id, "v")
+            x.set_text(v, text)
+            v
+        }
+        x.append(id, content)
+    }
+}
+
+/// The stored values of a reference as a list that stands on its own.
+fn values_of(mut x: office_files.Xml, id: office_files.NodeId) -> office_files.NodeId {
+    let list = x.element_like(id, if x.is(id, "numRef") { "numLit" } else { "strLit" })
+    let cache = x.child(id, "numCache") ?? x.child(id, "strCache") ?? x.child(id, "multiLvlStrCache") ?? {
+        let count = x.element_like(id, "ptCount")
+        x.set_attr(count, "val", "0")
+        x.append(list, count)
+        return list
+    }
+    let has_points = false
+    for part in x.elements(cache) {
+        if x.is(part, "extLst") { continue }
+        if !x.is(part, "lvl") {
+            if x.is(part, "pt") { has_points = true }
+            x.append(list, part)
+            continue
+        }
+        // The innermost of several levels of labels comes first.
+        if has_points { continue }
+        for point in x.all(part, "pt") {
+            has_points = true
+            x.append(list, point)
+        }
+    }
+    list
+}
+
+/// A drawing of a chart in another workbook does not have the pivot table or the macros of its own.
+fn leave_book(mut x: office_files.Xml) {
+    x.remove_all(x.root(), ["pivotSource"])
+    for id in x.descendants(x.root()) {
+        if !x.is_element(id) { continue }
+        for name in ["macro", "textlink"] { if x.has_attr(id, name) { x.set_attr(id, name, "") } }
+    }
+}
+
+fn parsed(text: str, problem: str) -> office_files.Xml fails { Error } {
+    office_files.Xml.parse(text.clone(), .Sheet) catch { office_files.Error { .. } => fail error(problem) }
+}
+
+/// Makes the charts of a clip show the cells of the workbook they come from.
+fn lead_back(mut f: sheet_files.XlsxFile, mut clip: DrawingClip, source: ClipSource) fails { Error } {
+    for part in clip.parts {
+        if part.mime.contains("chartex") { fail error("This newer kind of chart can only be copied within its workbook.") }
+    }
+    let anchor = parsed(clip.anchor, UNREADABLE)?
+    leave_book(mut anchor)
+    // Links to places of the first workbook lead nowhere here.
+    let kept: Vec<ClipLink> = []
+    for link in clip.links {
+        if link.target is .Place(_) {
+            for tag in ["hlinkClick", "hlinkHover"] {
+                for id in anchor.find_all(anchor.root(), tag) { if (anchor.rel_id(id, "id") ?? "") == link.id { anchor.detach(id) } }
+            }
+        } else { kept.push(link.clone()) }
+    }
+    clip.links = kept
+    clip.anchor = anchor.outer(anchor.root())
+    if !clip.has_formulas() { return }
+    let number = workbook_link(mut f, source)?
+    for i in 0..clip.parts.len() {
+        if !is_chart_type(clip.parts[i].mime) { continue }
+        let problem = "The copied chart cannot be read."
+        let text = std.text.from_utf8_slice(clip.parts[i].data) catch { std.Malformed { .. } => fail error(problem) }
+        let chart = parsed(text, problem)?
+        leave_book(mut chart)
+        lead_to(mut chart, number)?
+        clip.parts[i].data = std.bytes.of_str(chart.write() catch { office_files.Error { message } => fail error(message) })
+    }
+}
+
+const LINK_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"
+const SHEET_SPACE: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const STRICT_SHEET_SPACE: str = "http://purl.oclc.org/ooxml/spreadsheetml/main"
+
+fn is_address(address: str) -> bool {
+    if address.len() > 2_000 { return false }
+    for c in address.chars() { if c < 32 || (c >= 127 && c < 160) { return false } }
+    true
+}
+
+/// The number that formulas have for another workbook, which is added when it is new.
+fn workbook_link(mut f: sheet_files.XlsxFile, source: ClipSource) -> u64 fails { Error } {
+    if !is_address(source.address) || source.sheets.len() > 1_000 { fail error(UNREADABLE) }
+    let owner = f.workbook_part.clone()
+    let links = relations_of(f.package, owner)?
+    let known: Vec<Option<str>> = []
+    let root = f.package.trees[f.workbook].root()
+    if f.package.trees[f.workbook].child(root, "externalReferences") is .Some(list) {
+        for own in f.package.trees[f.workbook].all(list, "externalReference") { known.push(f.package.trees[f.workbook].rel_id(own, "id")) }
+    }
+    for i in 0..known.len() {
+        let id = known[i].clone() ?? continue
+        for link in links {
+            if link.id != id { continue }
+            for book in relations_of(f.package, link.path)? {
+                if !book.is_external || book.target != source.address { continue }
+                name_sheets(mut f.package, link.path, source.sheets)?
+                return i + 1
+            }
+            break
+        }
+    }
+    let part = f.package.free_name("xl/externalLinks/externalLink", "xml")
+    let spaces = "xmlns=\"$SHEET_SPACE\" xmlns:r=\"$RELATIONS_SPACE\""
+    let text = suited(f.package, "${office_files.XML_START}<externalLink $spaces><externalBook r:id=\"rId1\"><sheetNames/></externalBook></externalLink>")
+    if f.package.is_strict() { text = text.replace("\"$SHEET_SPACE\"", "\"$STRICT_SHEET_SPACE\"") }
+    add_part(mut f.package, part, LINK_TYPE, std.bytes.of_str(text))?
+    let _ = joined(mut f.package, part, "externalLinkPath", .Address(source.address.clone()))?
+    let id = joined(mut f.package, owner, "externalLink", .Part(part.clone()))?
+    let list = f.package.trees[f.workbook].ensure(root, "externalReferences", sheet_files.WORKBOOK_ORDER)
+    let entry = f.package.trees[f.workbook].element_like(list, "externalReference")
+    let name = relation_attr(mut f.package.trees[f.workbook], entry)
+    f.package.trees[f.workbook].set_attr(entry, name, id)
+    f.package.trees[f.workbook].append(list, entry)
+    name_sheets(mut f.package, part, source.sheets)?
+    known.len() + 1
+}
+
+/// Lists the sheets of another workbook that formulas can name.
+fn name_sheets(mut p: office_files.Package, part: str, sheets: Vec<str>) fails { Error } {
+    let tree = opened(mut p, part)?
+    let book = p.trees[tree].child(p.trees[tree].root(), "externalBook") ?? return
+    let list = p.trees[tree].ensure(book, "sheetNames", ["sheetNames", "definedNames", "sheetDataSet"])
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in p.trees[tree].all(list, "sheetName") { if p.trees[tree].attr(own, "val") is .Some(name) { known.insert(name) } }
+    for name in sheets {
+        if known.contains(name) { continue }
+        let own = p.trees[tree].element_like(list, "sheetName")
+        p.trees[tree].set_attr(own, "val", name)
+        p.trees[tree].append(list, own)
+    }
+}
+
+fn is_plain_in_address(byte: u8) -> bool {
+    if (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') { return true }
+    match byte { '-' | '.' | '_' | '~' | '/' | ':' | '\\' | '(' | ')' => true, _ => false }
+}
+
+fn encoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if is_plain_in_address(byte) { out.push_byte(byte) } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper((byte >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((byte & 15).to_u64()))
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// How a workbook names another one: by its file name when both are in one folder, and else by the whole path.
+pub fn link_address(source: str, target: str) -> str {
+    let (from, to) = (folder_and_name(source), folder_and_name(target))
+    if from.0 == to.0 { return encoded(from.1) }
+    let at: u64 = 0
+    while at < source.len() && source.byte(at) == '/' { at += 1 }
+    "file:///${encoded("${source[at..source.len()]}")}"
+}
+
+/// The folder of a file and its name, as `/a//b/./c.xlsx` gives `/a/b` and `c.xlsx`.
+fn folder_and_name(path: str) -> (str, str) {
+    let parts: Vec<str> = []
+    let is_windows = path.len() > 2 && (path.byte(1) == ':' || path.starts_with("\\\\"))
+    let text = if is_windows { path.replace("\\", "/") } else { path.clone() }
+    let is_first = true
+    for part in text.split("/") {
+        if part != "" && (part != "." || is_first) { parts.push(part.clone()) }
+        is_first = false
+    }
+    let name = parts.try_pop() ?? ""
+    if name == ".." { name = "" }
+    let folder = std.text.join(parts, "/")
+    (if text.starts_with("/") { "/$folder" } else { folder }, name)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' { return .Some(byte - '0') }
+    if byte >= 'a' && byte <= 'f' { return .Some(byte - 'a' + 10) }
+    if byte >= 'A' && byte <= 'F' { return .Some(byte - 'A' + 10) }
+    .None
+}
+
+/// The name of the file that an address leads to.
+pub fn file_name(address: str) -> str {
+    let at: u64 = address.len()
+    while at > 0 && address.byte(at - 1) != '/' && address.byte(at - 1) != '\\' { at -= 1 }
+    let out = std.bytes.Bytes.new()
+    while at < address.len() {
+        let byte = address.byte(at)
+        at += 1
+        if byte == '%' && at + 2 <= address.len() {
+            if hex_value(address.byte(at)) is .Some(high) {
+                if hex_value(address.byte(at + 1)) is .Some(low) {
+                    byte = high * 16 + low
+                    at += 2
+                }
+            }
+        }
+        out.push_byte(byte)
+    }
+    out.into_str_lossy()
+}

@@ -7,13 +7,15 @@ Package {
     caps: []
     deps: [
         Dep { name: "drawing" }
+        Dep { name: "drawing_fonts" }
         Dep { name: "drawing_pictures" }
+        Dep { name: "drawing_raster" }
+        Dep { name: "drawing_text" }
         Dep { name: "office_files" }
         Dep { name: "sheet_model" }
         Dep { name: "sheet_formulas" }
         Dep { name: "sheet_parts" }
         Dep { name: "sheet_files" }
-        Dep { name: "wire" }
     ]
     test_caps: [.Fs]
     test_deps: [

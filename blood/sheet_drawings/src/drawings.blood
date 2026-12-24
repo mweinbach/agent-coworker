@@ -1,0 +1,407 @@
+/// The entries of a drawing part: finding, placing, numbering and deleting them.
+namespace sheet_drawings
+
+/// Moves or resizes a drawing. Sizes and distances are in points.
+@derive(Eq, Show)
+pub struct PlaceDrawing {
+    pub sheet: Option<str> = .None
+    pub name: str = ""
+    /// Among those of the same name, from 1.
+    pub nth: Option<u64> = .None
+    pub at: Option<str> = .None
+    pub dx: Option<f64> = .None
+    pub dy: Option<f64> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+}
+
+@derive(Eq, Show)
+pub struct DeleteDrawing { pub sheet: Option<str> = .None, pub name: str = "", pub nth: Option<u64> = .None }
+
+/// Which drawing of a sheet is meant. `nth` counts from 1 among those of the same name.
+struct Which { sheet: u32, name: str, nth: Option<u64> }
+
+/// Where a drawing is written: its part, the part's tree, and the entry in it.
+struct Found { part: str, tree: u64, anchor: office_files.NodeId }
+
+/// Finds a drawing by its name. Hidden ones are counted last, because nothing lists them.
+fn find_drawing(mut f: sheet_files.XlsxFile, which: Which) -> Found fails { Error } {
+    let shown: Vec<Found> = []
+    let hidden: Vec<Found> = []
+    let names: Vec<str> = []
+    for link in relations_of(f.package, f.sheets[which.sheet.to_u64()].part)? {
+        if !link.is("drawing") || link.is_external { continue }
+        let tree = opened(mut f.package, link.path)?
+        for anchor in f.package.trees[tree].elements(f.package.trees[tree].root()) {
+            let name = sheet_parts.name_of(f.package.trees[tree], anchor)
+            if name != which.name {
+                names.push(name)
+                continue
+            }
+            let found = Found { part: link.path.clone(), tree, anchor }
+            if sheet_parts.is_shown(f.package.trees[tree], anchor) { shown.push(found) } else { hidden.push(found) }
+        }
+    }
+    let count = shown.len() + hidden.len()
+    let nth = which.nth ?? 1
+    if nth > 0 && nth <= count {
+        let own: view Found = if nth <= shown.len() { shown[nth - 1] } else { hidden[nth - 1 - shown.len()] }
+        return Found { part: own.part.clone(), tree: own.tree, anchor: own.anchor }
+    }
+    if count > 0 { fail error("The sheet has $count of the name \"${which.name}\".") }
+    let list = if names.is_empty() { "It has none." } else { "It has ${std.text.join(names, ", ")}." }
+    fail error("The sheet has no picture or chart \"${which.name}\". $list")
+}
+
+/// The entry for something new, as text, with its corner in the first cell.
+fn new_anchor(content: str, width: f64, height: f64) -> str {
+    let from = "<xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
+    "<xdr:oneCellAnchor>$from<xdr:ext cx=\"${emu(width)}\" cy=\"${emu(height)}\"/>$content<xdr:clientData/></xdr:oneCellAnchor>"
+}
+
+/// The cell under a point on a sheet, and how far into it the point is.
+@derive(Copy)
+struct Corner { col: u32, col_offset: i64, row: u32, row_offset: i64 }
+
+fn corner_at<P: Places>(places: P, sheet: u32, x: f64, y: f64) -> Corner {
+    let (left, top) = (std.f64.max(x, 0.0), std.f64.max(y, 0.0))
+    let col = std.num.min(places.col_at(sheet, left), sheet_model.MAX_COLS - 1)
+    let row = std.num.min(places.row_at(sheet, top), sheet_model.MAX_ROWS - 1)
+    Corner {
+        col
+        col_offset: emu(std.f64.max(left - places.x(sheet, col), 0.0))
+        row
+        row_offset: emu(std.f64.max(top - places.y(sheet, row), 0.0))
+    }
+}
+
+/// Writes a corner into the parts that an entry has for it.
+fn put_corner(mut x: office_files.Xml, anchor: office_files.NodeId, name: str, at: Corner) {
+    let own = x.child(anchor, name) ?? return
+    if x.child(own, "col") is .Some(e) { x.set_text(e, "${at.col}") }
+    if x.child(own, "colOff") is .Some(e) { x.set_text(e, "${at.col_offset}") }
+    if x.child(own, "row") is .Some(e) { x.set_text(e, "${at.row}") }
+    if x.child(own, "rowOff") is .Some(e) { x.set_text(e, "${at.row_offset}") }
+}
+
+/// Whether the corner of a drawing stays in its cell.
+@derive(Copy, Eq)
+enum Move { Stays, Moves }
+
+/// Writes the place of a drawing. Its corner stays in the same cell unless it moved.
+fn put_place<P: Places>(mut x: office_files.Xml, anchor: office_files.NodeId, places: P, sheet: u32, box: Box, how: Move) {
+    if how == .Moves {
+        put_corner(mut x, anchor, "from", corner_at(places, sheet, box.x, box.y))
+        if x.child(anchor, "pos") is .Some(pos) {
+            x.set_attr(pos, "x", "${emu(box.x)}")
+            x.set_attr(pos, "y", "${emu(box.y)}")
+        }
+    }
+    put_corner(mut x, anchor, "to", corner_at(places, sheet, box.x + box.width, box.y + box.height))
+    if x.child(anchor, "ext") is .Some(size) {
+        x.set_attr(size, "cx", "${emu(box.width)}")
+        x.set_attr(size, "cy", "${emu(box.height)}")
+    }
+}
+
+/// Ids beyond what the format allows are not continued.
+const MAX_ID: u64 = 1 << 30
+
+/// Gives a new entry ids that the drawing doesn't have yet, and a name of its own, which is returned. The entry isn't in the
+/// drawing at this time.
+fn number_drawing(mut x: office_files.Xml, anchor: office_files.NodeId, stem: str, name: str) -> str {
+    let last: u64 = 1
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for own in x.find_all(x.root(), "cNvPr") {
+        last = std.num.max(last, x.whole(own, "id") ?? 0)
+        if x.attr(own, "name") is .Some(known) { names.insert(move known) }
+    }
+    let free = name.clone()
+    let n: u64 = 2
+    while names.contains(free) {
+        free = "$stem $n"
+        n += 1
+    }
+    let next = std.num.min(last, MAX_ID) + 1
+    let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let is_first = true
+    for own in x.find_all(anchor, "cNvPr") {
+        if x.attr(own, "id") is .Some(old) { if !ids.contains(old) { ids.insert(move old, "$next") } }
+        x.set_attr(own, "id", "$next")
+        next += 1
+        if is_first { x.set_attr(own, "name", free) }
+        is_first = false
+    }
+    // Lines that connect two shapes name them.
+    for tag in ["stCxn", "endCxn"] {
+        for own in x.find_all(anchor, tag) {
+            let old = x.attr(own, "id") ?? continue
+            if ids.get_cloned(old) is .Some(new) { x.set_attr(own, "id", new) }
+        }
+    }
+    free
+}
+
+/// The name of the attribute with a relation, such as `r:id`, which is declared at the element when the part doesn't do so.
+fn relation_attr(mut x: office_files.Xml, id: office_files.NodeId) -> str {
+    for own in x.attrs(x.root()) {
+        if (own.value == RELATIONS_SPACE || own.value == NEW_SPACES[3].strict_uri) && own.name.starts_with("xmlns:") { return "${own.name[6..own.name.len()]}:id" }
+    }
+    x.set_attr(id, "xmlns:r", if x.is_strict() { NEW_SPACES[3].strict_uri } else { RELATIONS_SPACE })
+    "r:id"
+}
+
+fn joined(mut p: office_files.Package, owner: str, kind: str, to: office_files.To) -> str fails { Error } {
+    p.add_relation(owner, kind, to) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn add_part(mut p: office_files.Package, name: str, mime: str, bytes: [u8]) fails { Error } {
+    p.add_part(name, mime, bytes) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// New text of a part, with the names that the strict format has when the file uses that one.
+fn suited(p: office_files.Package, move text: str) -> str {
+    if !p.is_strict() { return text }
+    for i in 0..NEW_SPACES.len { text = text.replace("\"${NEW_SPACES[i].uri}\"", "\"${NEW_SPACES[i].strict_uri}\"") }
+    text
+}
+
+/// The text of a sheet that has cells.
+fn grid_of(mut f: sheet_files.XlsxFile, sheet: u32) -> u64 fails { Error } {
+    let own: view sheet_files.SheetFile = f.sheets[sheet.to_u64()]
+    if !own.has_grid { fail error("Sheet \"${own.name}\" is a chart, not a grid of cells.") }
+    f.open_text(sheet.to_u64()) catch { sheet_files.Error { message } => fail error(message) }
+}
+
+const DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument.drawing+xml"
+
+/// The part that holds the drawings of a sheet, which is made when it is missing.
+fn drawing_part(mut f: sheet_files.XlsxFile, sheet: u32) -> str fails { Error } {
+    let owner = f.sheets[sheet.to_u64()].part.clone()
+    for link in relations_of(f.package, owner)? { if link.is("drawing") && !link.is_external { return link.path.clone() } }
+    let text = grid_of(mut f, sheet)?
+    let part = f.package.free_name("xl/drawings/drawing", "xml")
+    let root = "<xdr:wsDr xmlns:xdr=\"$DRAWING_SPACE\" xmlns:a=\"$DRAWING_MAIN\"/>"
+    let made = suited(f.package, "${office_files.XML_START}$root")
+    add_part(mut f.package, part, DRAWING_TYPE, std.bytes.of_str(made))?
+    let id = joined(mut f.package, owner, "drawing", .Part(part.clone()))?
+    let top = f.texts[text].frame.root()
+    let link = f.texts[text].frame.element_like(top, "drawing")
+    let name = relation_attr(mut f.texts[text].frame, link)
+    f.texts[text].frame.set_attr(link, name, id)
+    f.texts[text].frame.insert_ordered(top, link, sheet_files.ORDER)
+    part
+}
+
+/// How often the parts of a package lead to each other, for taking out those that nothing needs anymore.
+struct LinkCounts { counts: std.BTreeMap<str, u64> }
+
+/// The part that a list of relations belongs to.
+fn owner_of(list: str) -> Option<str> {
+    if !list.ends_with(".rels") { return .None }
+    let at = list.find("_rels/") catch { std.NotFound { .. } => return .None }
+    .Some("${list[0..at]}${list[at + 6..list.len() - 5]}")
+}
+
+fn count_links(p: office_files.Package) -> LinkCounts {
+    let all = LinkCounts { counts: std.BTreeMap.new() }
+    for name in p.names() {
+        let owner = owner_of(name) ?? continue
+        // Damaged lists lead nowhere.
+        let links = p.relations(owner) catch { office_files.Error { .. } => continue }
+        for link in links { if link.path != "" { all.counts.insert(link.path.clone(), (all.counts.get_cloned(link.path) ?? 0) + 1) } }
+    }
+    all
+}
+
+/// Removes those of the parts that nothing leads to, and the parts that only they use.
+fn remove_unused(mut p: office_files.Package, move parts: Vec<str>) fails { Error } {
+    if parts.is_empty() { return }
+    let links = count_links(p)
+    while !parts.is_empty() {
+        let part = parts.pop() catch { std.NotFound { .. } => return }
+        if (links.counts.get_cloned(part) ?? 0) > 0 || !p.has(part) { continue }
+        let below = relations_of(p, part)?
+        p.remove(part) catch { office_files.Error { message } => fail error(message) }
+        for link in below {
+            if link.path == "" { continue }
+            links.counts.insert(link.path.clone(), (links.counts.get_cloned(link.path) ?? 0).saturating_sub(1))
+            if !link.is_external { parts.push(link.path.clone()) }
+        }
+    }
+}
+
+/// Whether any attribute in a tree has this value.
+fn has_value(x: office_files.Xml, value: str) -> bool {
+    let quoted_value = "\"$value\""
+    let other = "'$value'"
+    let at: Option<office_files.NodeId> = .Some(x.root())
+    while at is .Some(id) {
+        if x.is_element(id) { if x.raw(id).contains(quoted_value) || x.raw(id).contains(other) { return true } }
+        at = x.next_inside(x.root(), id)
+    }
+    false
+}
+
+/// What an operation did.
+@derive(Eq, Show)
+pub struct Done {
+    /// The sheet that changed.
+    pub sheet: u32
+    /// The step in words for the person who uses the app.
+    pub words: str
+    /// A slicer that has to go, with its own operation, before the words are true. Nothing was changed for it here.
+    pub slicer: Option<str> = .None
+}
+
+fn delete_drawing(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, d: DeleteDrawing) -> Done fails { Error } {
+    let sheet = sheet_of(book, d.sheet)?
+    let sheet_name = book.sheets[sheet.to_u64()].name.clone()
+    let found = find_drawing(mut f, .{ sheet, name: d.name.clone(), nth: d.nth })?
+    if sheet_parts.slicer_name(f.package.trees[found.tree], found.anchor) is .Some(own) {
+        return Done { sheet, words: "Deleted the slicer \"$own\" from sheet \"$sheet_name\".", slicer: .Some("$own") }
+    }
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in f.package.trees[found.tree].descendants(found.anchor) {
+        if !f.package.trees[found.tree].is_element(id) { continue }
+        for name in ["id", "embed", "link"] { if f.package.trees[found.tree].rel_id(id, name) is .Some(own) { ids.insert(move own) } }
+    }
+    f.package.trees[found.tree].detach(found.anchor)
+    let unused: Vec<str> = []
+    if !ids.is_empty() {
+        for link in relations_of(f.package, found.part)? {
+            // Two pictures can share one file.
+            if !ids.contains(link.id) || has_value(f.package.trees[found.tree], link.id) { continue }
+            unlink(mut f.package, found.part, link.id)?
+            if !link.is_external && link.path != "" { unused.push(link.path.clone()) }
+        }
+    }
+    remove_unused(mut f.package, unused)?
+    Done { sheet, words: "Deleted \"${d.name}\" from sheet \"$sheet_name\"." }
+}
+
+fn unlink(mut p: office_files.Package, owner: str, id: str) fails { Error } {
+    p.remove_relation(owner, id) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Whether a size is one that a drawing can get. Nothing given is fine, too.
+fn is_between(value: Option<f64>, low: f64, high: f64) -> bool {
+    if value is .Some(own) { own >= low && own <= high } else { true }
+}
+
+fn place_drawing<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, p: PlaceDrawing) -> Done fails { Error } {
+    let sheet = sheet_of(book, p.sheet)?
+    if (p.dx.is_some() || p.dy.is_some()) && p.at.is_none() { fail error("\"dx\" and \"dy\" need the cell \"at\".") }
+    if p.at.is_none() && p.width.is_none() && p.height.is_none() { fail error("Give \"at\", \"width\", or \"height\".") }
+    if !is_between(p.width, 5.0, 10_000.0) || !is_between(p.height, 5.0, 10_000.0) { fail error("\"width\" and \"height\" are points between 5 and 10000.") }
+    let found = find_drawing(mut f, .{ sheet, name: p.name.clone(), nth: p.nth })?
+    let box = box_of(places, sheet, sheet_parts.read_anchor(f.package.trees[found.tree], found.anchor))
+    if p.at is .Some(at) {
+        let corner = corner_on(book, places, sheet, at, "\"at\" has to be on the sheet of the drawing.")?
+        box.x = corner.0 + (p.dx ?? 0.0)
+        box.y = corner.1 + (p.dy ?? 0.0)
+    }
+    box = Box { x: std.f64.max(box.x, 0.0), y: std.f64.max(box.y, 0.0), width: p.width ?? box.width, height: p.height ?? box.height }
+    put_place(mut f.package.trees[found.tree], found.anchor, places, sheet, box, if p.at.is_some() { .Moves } else { .Stays })
+    let at = cell_at(book, places, sheet, box.x, box.y)
+    Done { sheet, words: "\"${p.name}\" is at $at now, ${whole_text(box.width)} by ${whole_text(box.height)} points." }
+}
+
+/// The point where a cell begins, which has to be on this sheet.
+fn corner_on<P: Places>(book: sheet_model.Workbook, places: P, sheet: u32, at: str, elsewhere: str) -> (f64, f64) fails { Error } {
+    let place = area_of(book, at, .Some(sheet))?
+    if place.sheet != sheet { fail error(elsewhere) }
+    (places.x(sheet, place.area.left), places.y(sheet, place.area.top))
+}
+
+/// The cell at a point, as people write it.
+fn cell_at<P: Places>(book: sheet_model.Workbook, places: P, sheet: u32, x: f64, y: f64) -> str {
+    name_of(book, sheet, sheet_model.Area.cell(places.row_at(sheet, y), places.col_at(sheet, x)))
+}
+
+/// The part of the file that a chart is in.
+fn chart_part(mut f: sheet_files.XlsxFile, which: Which) -> str fails { Error } {
+    let name = which.name.clone()
+    let found = find_drawing(mut f, which)?
+    let id: Option<str> = .None
+    for own in f.package.trees[found.tree].find_all(found.anchor, "chart") {
+        id = f.package.trees[found.tree].rel_id(own, "id")
+        if id.is_some() { break }
+    }
+    if id is .Some(own) {
+        for link in relations_of(f.package, found.part)? { if link.id == own && !link.is_external { return link.path.clone() } }
+    }
+    fail error("\"$name\" is not a chart.")
+}
+
+const CHART_TYPE: str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml"
+
+fn chart_side(value: Option<f64>, usual: f64) -> f64 fails { Error } {
+    if !is_between(value, 50.0, 3_000.0) { fail error("\"width\" and \"height\" are points between 50 and 3000.") }
+    value ?? usual
+}
+
+fn add_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, c: AddChart) -> Done fails { Error } {
+    let _ = check_kind(c.kind)?
+    if c.legend is .Some(place) {
+        if !is_one_of(place, ["none", "top", "bottom", "left", "right"]) { fail error("\"legend\" is none, top, bottom, left, or right.") }
+    }
+    let sheet = sheet_of(book, c.sheet)?
+    let text = grid_of(mut f, sheet)?
+    let made = c.to_part(book, sheet)?
+    let (row, col): (u32, u32) = (1, 1)
+    if c.at is .Some(at) {
+        let place = area_of(book, at, .Some(sheet))?
+        if place.sheet != sheet { fail error("\"at\" has to be on the chart's own sheet.") }
+        row = place.area.top
+        col = place.area.left
+    } else {
+        let used = f.texts[text].bounds() catch { sheet_files.Error { message } => fail error(message) }
+        if used is .Some(own) {
+            row = own.top
+            col = std.num.min(own.right + 2, sheet_model.MAX_COLS - 1)
+        }
+    }
+    let (width, height) = (chart_side(c.width, 480.0)?, chart_side(c.height, 288.0)?)
+    if !is_between(.Some(c.dx), 0.0, 10_000.0) || !is_between(.Some(c.dy), 0.0, 10_000.0) { fail error("\"dx\" and \"dy\" are points from the corner of the cell.") }
+    let part = f.package.free_name("xl/charts/chart", "xml")
+    add_part(mut f.package, part, CHART_TYPE, std.bytes.of_str(suited(f.package, made)))?
+    let _ = refresh_chart(mut f.package, part, book)?
+    let drawing = drawing_part(mut f, sheet)?
+    let id = joined(mut f.package, drawing, "chart", .Part(part))?
+    let tree = opened(mut f.package, drawing)?
+    let last: u64 = 1
+    for own in f.package.trees[tree].find_all(f.package.trees[tree].root(), "cNvPr") { last = std.num.max(last, f.package.trees[tree].whole(own, "id") ?? 0) }
+    let name = wanted_title(c.name) ?? "Chart $last"
+    let corner = Corner { col, col_offset: emu(c.dx), row, row_offset: emu(c.dy) }
+    let properties = "<xdr:cNvPr id=\"${std.num.min(last, MAX_ID) + 1}\" name=\"${quoted(name)}\"/><xdr:cNvGraphicFramePr/>"
+    let frame = "<xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>"
+    let link = suited(f.package, "<c:chart xmlns:c=\"$CHART_SPACE\" xmlns:r=\"$RELATIONS_SPACE\" r:id=\"$id\"/>")
+    let data = suited(f.package, "<a:graphic><a:graphicData uri=\"$CHART_SPACE\">$link</a:graphicData></a:graphic>")
+    let content = "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>$properties</xdr:nvGraphicFramePr>$frame$data</xdr:graphicFrame>"
+    let anchor = added(mut f.package.trees[tree], new_anchor(content, width, height))?
+    put_corner(mut f.package.trees[tree], anchor, "from", corner)
+    f.package.trees[tree].append(f.package.trees[tree].root(), anchor)
+    Done { sheet, words: "Added $name at ${name_of(book, sheet, sheet_model.Area.cell(row, col))}." }
+}
+
+fn change_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, c: ChangeChart) -> Done fails { Error } {
+    if c.kind is .Some(name) { let _ = check_kind(name)? }
+    let sheet = sheet_of(book, c.sheet)?
+    let part = chart_part(mut f, .{ sheet, name: c.name.clone(), nth: c.nth })?
+    let tree = opened(mut f.package, part)?
+    c.apply(mut f.package.trees[tree], book, sheet)?
+    let _ = refresh_chart(mut f.package, part, book)?
+    Done { sheet, words: "Changed \"${c.name}\" on sheet \"${book.sheets[sheet.to_u64()].name}\"." }
+}
+
+fn format_chart(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, change: ChartChange) -> Done fails { Error } {
+    let c = change.clone()
+    let sheet = sheet_of(book, c.sheet)?
+    let part = chart_part(mut f, .{ sheet, name: c.name.clone(), nth: c.nth })?
+    let sources = c.sources(book, sheet)?
+    let tree = opened(mut f.package, part)?
+    c.apply(mut f.package.trees[tree], sources)?
+    let _ = refresh_chart(mut f.package, part, book)?
+    Done { sheet, words: "Changed \"${c.name}\" on sheet \"${book.sheets[sheet.to_u64()].name}\"." }
+}

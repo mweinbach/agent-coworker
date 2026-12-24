@@ -1,0 +1,103 @@
+/// Small steps in the trees of the parts.
+namespace sheet_drawings
+
+fn opened(mut p: office_files.Package, part: str) -> u64 fails { Error } {
+    if !p.has(part) { fail error("The file is missing its part $part.") }
+    p.open_xml(part) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn relations_of(p: office_files.Package, part: str) -> Vec<office_files.Relation> fails { Error } {
+    p.relations(part) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn copied(mut x: office_files.Xml, id: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    x.clone_subtree(id) catch { office_files.Error { message } => fail error(message) }
+}
+
+/// A value of an attribute, ready to stand between double quotes.
+fn quoted(text: str) -> str { office_files.escape_attribute(text, .Sheet) }
+
+fn plain(text: str) -> str { office_files.escape(text, .Sheet) }
+
+/// A namespace that new elements use, by the prefix that they have here.
+struct NewSpace { prefix: str, uri: str, strict_uri: str }
+
+const NEW_SPACES: [NewSpace; 4] = [
+    NewSpace { prefix: "xdr", uri: DRAWING_SPACE, strict_uri: "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing" },
+    NewSpace { prefix: "c", uri: CHART_SPACE, strict_uri: "http://purl.oclc.org/ooxml/drawingml/chart" },
+    NewSpace { prefix: "a", uri: DRAWING_MAIN, strict_uri: "http://purl.oclc.org/ooxml/drawingml/main" },
+    NewSpace { prefix: "r", uri: RELATIONS_SPACE, strict_uri: "http://purl.oclc.org/ooxml/officeDocument/relationships" },
+]
+
+/// Whether the root element declares a namespace, so that `Xml.fragment` finds the file's own prefix for it.
+fn is_declared(x: office_files.Xml, space: NewSpace) -> bool {
+    for own in x.attrs(x.root()) {
+        if own.value != space.uri && own.value != space.strict_uri { continue }
+        // It doesn't know this one, so the prefix has to be the same.
+        if own.name == "xmlns:${space.prefix}" || (space.prefix != "xdr" && own.name.starts_with("xmlns:")) { return true }
+    }
+    false
+}
+
+/// Reads new elements that are written with the prefixes `xdr`, `c`, `a` and `r`. They get those of the file, and declare what
+/// its root element doesn't.
+fn added(mut x: office_files.Xml, text: str) -> office_files.NodeId fails { Error } {
+    let missing = ""
+    for i in 0..NEW_SPACES.len {
+        let prefix = NEW_SPACES[i].prefix
+        if !text.contains("<$prefix:") && !text.contains(" $prefix:") { continue }
+        if text.contains("xmlns:$prefix=") || is_declared(x, NEW_SPACES[i]) { continue }
+        missing.push(" xmlns:$prefix=\"${if x.is_strict() { NEW_SPACES[i].strict_uri } else { NEW_SPACES[i].uri }}\"")
+    }
+    if missing.is_empty() { return x.fragment(text) catch { office_files.Error { message } => fail error(message) } }
+    let at: u64 = 1
+    while at < text.len() && text.byte(at) != ' ' && text.byte(at) != '>' && text.byte(at) != '/' { at += 1 }
+    x.fragment("${text[0..at]}$missing${text[at..text.len()]}") catch { office_files.Error { message } => fail error(message) }
+}
+
+/// Reads a new element and puts it where the format wants it.
+fn insert_new(mut x: office_files.Xml, parent: office_files.NodeId, text: str, order: [str]) -> office_files.NodeId fails { Error } {
+    let id = added(mut x, text)?
+    x.insert_ordered(parent, id, order)
+    id
+}
+
+/// Writes a child with one value, or takes it away.
+fn set_val(mut x: office_files.Xml, parent: office_files.NodeId, name: str, order: [str], value: Option<str>) {
+    if value is .Some(own) { x.set_attr(x.ensure(parent, name, order), "val", own) } else { x.remove_all(parent, [name.clone()]) }
+}
+
+/// A switch as files write it.
+fn bit(value: bool) -> str { if value { "1" } else { "0" } }
+
+fn flag(value: bool) -> Option<str> { .Some(bit(value)) }
+
+/// Whether the `val` of an element is on. It is when nothing is written.
+fn is_on(x: office_files.Xml, id: office_files.NodeId) -> bool {
+    match (x.attr(id, "val") ?? "1").trim() { "1" | "true" | "on" => true, _ => false }
+}
+
+/// Whether a child is there and on.
+fn has_on(x: office_files.Xml, id: office_files.NodeId, name: str) -> bool {
+    if x.child(id, name) is .Some(own) { is_on(x, own) } else { false }
+}
+
+/// A number in the `val` of a child.
+fn number_in(x: office_files.Xml, id: office_files.NodeId, name: str) -> Option<u64> { x.whole(x.child(id, name)?, "val") }
+
+fn remove_fills(mut x: office_files.Xml, id: office_files.NodeId) { x.remove_all(id, FILLS) }
+
+/// Moves on in a list of children by hand, for a place such as the third series.
+fn nth_of(all: Vec<office_files.NodeId>, at: u64) -> Option<office_files.NodeId> { all.get_cloned(at) }
+
+/// A number without digits behind the point, where a half goes to the even neighbor.
+fn whole_text(value: f64) -> str {
+    let low = std.f64.floor(value)
+    let rest = value - low
+    let is_odd = std.f64.rem_euclid(low, 2.0) == 1.0
+    let whole = if rest > 0.5 || (rest == 0.5 && is_odd) { low + 1.0 } else { low }
+    "${whole.to_i64()}"
+}
+
+/// Points in the unit of drawings.
+fn emu(points: f64) -> i64 { std.f64.clamp(std.f64.round(points * EMU_PER_POINT), -9.0e18, 9.0e18).to_i64() }

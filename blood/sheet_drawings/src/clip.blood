@@ -1,0 +1,374 @@
+/// Drawings on their way to another place, together with all that belongs to them.
+namespace sheet_drawings
+
+const MAX_PARTS: u64 = 64
+/// A chart, its shapes, and their pictures are three levels.
+const MAX_PART_DEPTH: u64 = 5
+const MAX_CLIP_BYTES: u64 = 64 << 20
+const MAX_LINKS: u64 = 500
+/// The folders with parts that belong to one drawing alone.
+const PART_FOLDERS: [str; 5] = ["xl/charts/", "xl/media/", "xl/drawings/", "xl/embeddings/", "xl/ink/"]
+const UNREADABLE: str = "What was copied cannot be read."
+
+/// One drawing, taken out of its workbook. It can go into another one, and be written as JSON on the way.
+@derive(Eq, Show)
+pub struct DrawingClip {
+    pub name: str
+    /// The entry of the drawing part, with the namespaces it uses.
+    priv anchor: str
+    /// In points.
+    priv width: f64
+    priv height: f64
+    priv links: Vec<ClipLink>
+    priv parts: Vec<ClipPart>
+    /// The workbook that its formulas are about, when that is another one.
+    priv source: Option<ClipSource> = .None
+}
+
+@derive(Eq, Show)
+struct ClipSource {
+    /// How the new workbook finds it: a file name, or an address that starts with file:///.
+    address: str
+    sheets: Vec<str>
+}
+
+@derive(Eq, Show)
+struct ClipLink { id: str, kind: str, target: ClipTarget }
+
+@derive(Eq, Show)
+enum ClipTarget {
+    /// A place in the list of parts.
+    Part(u64)
+    Outside(str)
+    /// A place in the workbook, such as `#Data!A1`.
+    Place(str)
+    /// A part that stays where it is, for a copy within the workbook.
+    Same(str)
+}
+
+@derive(Eq, Show)
+struct ClipPart { name: str, mime: str, data: Vec<u8>, links: Vec<ClipLink> }
+
+/// Whether the pictures of a copy stay the ones of the workbook.
+@derive(Copy, Eq)
+enum Pictures { Shared, Taken }
+
+/// Collects the parts below a drawing.
+struct Collector { pictures: Pictures, parts: Vec<ClipPart>, known: std.BTreeMap<str, u64>, bytes: u64 }
+
+fn is_in_part_folder(name: str) -> bool {
+    for i in 0..PART_FOLDERS.len { if name.starts_with(PART_FOLDERS[i]) { return true } }
+    false
+}
+
+/// The type of a relation as files that aren't strict have it.
+fn loose_kind(kind: str) -> str {
+    let strict = "${NEW_SPACES[3].strict_uri}/"
+    if kind.starts_with(strict) { "$RELATIONS_SPACE/${kind[strict.len()..kind.len()]}" } else { kind.clone() }
+}
+
+/// The links of a part, all of them or only the wanted ones.
+fn Collector.links(mut c: Collector, p: office_files.Package, owner: str, wanted: Option<std.BTreeSet<str>>, depth: u64) -> Vec<ClipLink> fails { Error } {
+    let links: Vec<ClipLink> = []
+    for link in relations_of(p, owner)? {
+        if wanted is .Some(ids) { if !ids.contains(link.id) { continue } }
+        if links.len() >= MAX_LINKS { fail error("It has too many parts to copy.") }
+        let target: ClipTarget = if link.is_external { .Outside(link.target.clone()) } else if link.path == "" {
+            .Place(link.target.clone())
+        } else if c.pictures == .Shared && link.is("image") { .Same(link.path.clone()) } else { .Part(c.part(p, link.path, depth + 1)?) }
+        links.push(ClipLink { id: link.id.clone(), kind: loose_kind(link.kind), target })
+    }
+    links
+}
+
+fn Collector.part(mut c: Collector, p: office_files.Package, name: str, depth: u64) -> u64 fails { Error } {
+    if c.known.get_cloned(name) is .Some(index) { return index }
+    if c.parts.len() >= MAX_PARTS || depth > MAX_PART_DEPTH { fail error("It has too many parts to copy.") }
+    if !is_in_part_folder(name) { fail error("This kind of object cannot be copied here yet.") }
+    if !p.has(name) { fail error("The file is missing its part $name.") }
+    let data = p.read(name) catch { office_files.Error { message } => fail error(message) }
+    c.bytes += data.len()
+    if c.bytes > MAX_CLIP_BYTES { fail error("It is too large to copy.") }
+    let mime = p.type_of(name) catch { office_files.Error { message } => fail error(message) }
+    let index = c.parts.len()
+    c.known.insert(name.clone(), index)
+    c.parts.push(ClipPart { name: name.clone(), mime: mime ?? "", data, links: [] })
+    let links = c.links(p, name, .None, depth)?
+    c.parts[index].links = links
+    index
+}
+
+/// Refuses objects that need more than their entry in the drawing.
+fn check_copied(x: office_files.Xml, anchor: office_files.NodeId) fails { Error } {
+    for id in x.descendants(anchor) {
+        if !x.is_element(id) { continue }
+        match x.tag(id) {
+            "relIds" => { fail error("Diagrams cannot be copied here yet.") }
+            "slicer" | "timeslicer" => { fail error("Slicers cannot be copied here yet.") }
+            "compatExt" => { fail error("Form controls cannot be copied here yet.") }
+            _ => {}
+        }
+    }
+}
+
+/// Whether an attribute can name a relation. Any prefix can stand for them.
+fn is_link(name: str) -> bool { name.contains(":") && !name.starts_with("xmlns:") }
+
+fn prefix_in(name: str) -> str {
+    let at = name.find(":") catch { std.NotFound { .. } => return "" }
+    "${name[0..at]}"
+}
+
+/// The prefixes of namespaces that an element needs with all that is in it.
+fn used_prefixes(x: office_files.Xml, top: office_files.NodeId) -> std.BTreeSet<str> {
+    let used: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in x.descendants(top) {
+        if !x.is_element(id) { continue }
+        used.insert(prefix_in(x.full_name(id)))
+        for own in x.attrs(id) {
+            if own.name.contains(":") { used.insert(prefix_in(own.name)) }
+            if own.name == "Requires" { for word in words_in(own.value) { used.insert(word.clone()) } }
+        }
+    }
+    used
+}
+
+fn words_in(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for word in text.replace("\t", " ").replace("\n", " ").split(" ") { if word != "" { words.push(word.clone()) } }
+    words
+}
+
+/// The entry as text, with the namespaces that it takes from the parts around it.
+fn standalone(x: office_files.Xml, anchor: office_files.NodeId) -> str {
+    let used = used_prefixes(x, anchor)
+    let more = ""
+    let written: std.BTreeSet<str> = std.BTreeSet.new()
+    let all = x.attrs(x.root())
+    for own in all {
+        let prefix = if own.name == "xmlns" { "" } else if own.name.starts_with("xmlns:") { "${own.name[6..own.name.len()]}" } else { continue }
+        if !used.contains(prefix) || x.has_attr(anchor, own.name) { continue }
+        written.insert(own.name.clone())
+        more.push(" ${own.name}=\"${quoted(own.value)}\"")
+    }
+    for own in all {
+        if !own.name.ends_with(":Ignorable") || x.has_attr(anchor, own.name) { continue }
+        let kept: Vec<str> = []
+        for word in words_in(own.value) { if used.contains(word) { kept.push(word.clone()) } }
+        if kept.is_empty() { break }
+        let space = "xmlns:${prefix_in(own.name)}"
+        let uri = x.attr(x.root(), space) ?? break
+        if !written.contains(space) && !x.has_attr(anchor, space) { more.push(" $space=\"${quoted(uri)}\"") }
+        more.push(" ${own.name}=\"${quoted(std.text.join(kept, " "))}\"")
+        break
+    }
+    let text = with_attributes(x.outer(anchor), more)
+    if !x.is_strict() { return text }
+    for i in 0..NEW_SPACES.len { text = text.replace("\"${NEW_SPACES[i].strict_uri}\"", "\"${NEW_SPACES[i].uri}\"") }
+    text
+}
+
+/// Writes more attributes into the first tag of a text.
+fn with_attributes(text: str, more: str) -> str {
+    let at: u64 = 1
+    while at < text.len() && text.byte(at) > ' ' && text.byte(at) != '>' && text.byte(at) != '/' { at += 1 }
+    if at >= text.len() { return text.clone() }
+    "${text[0..at]}$more${text[at..text.len()]}"
+}
+
+/// Takes a copy of a drawing out of an open workbook, for another one or for later. `nth` counts from 1 among those of the
+/// same name.
+pub fn take_clip<P: Places>(mut f: sheet_files.XlsxFile, places: P, sheet: u32, name: str, nth: Option<u64>) -> DrawingClip fails { Error } {
+    clip_of(mut f, places, .{ sheet, name: name.clone(), nth }, .Taken)?
+}
+
+fn clip_of<P: Places>(mut f: sheet_files.XlsxFile, places: P, which: Which, pictures: Pictures) -> DrawingClip fails { Error } {
+    let (sheet, name) = (which.sheet, which.name.clone())
+    let found = find_drawing(mut f, which)?
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    check_copied(f.package.trees[found.tree], found.anchor)?
+    for id in f.package.trees[found.tree].descendants(found.anchor) {
+        if !f.package.trees[found.tree].is_element(id) { continue }
+        for own in f.package.trees[found.tree].attrs(id) { if is_link(own.name) { ids.insert(own.value.clone()) } }
+    }
+    let box = box_of(places, sheet, sheet_parts.read_anchor(f.package.trees[found.tree], found.anchor))
+    let c = Collector { pictures, parts: [], known: std.BTreeMap.new(), bytes: 0 }
+    let links = c.links(f.package, found.part, .Some(ids), 0)?
+    let anchor = standalone(f.package.trees[found.tree], found.anchor)
+    DrawingClip { name, anchor, width: box.width, height: box.height, links, parts: std.mem.take(mut c.parts) }
+}
+
+/// Says where the drawing comes from, for a workbook in another file. Its formulas lead back there. `address` is a file name,
+/// or a full address that starts with file:///, as [[link_address]] gives it, and `sheets` has the names of all its sheets.
+pub fn DrawingClip.set_source(mut c: DrawingClip, address: str, sheets: Vec<str>) {
+    c.source = .Some(ClipSource { address: address.clone(), sheets: sheets.clone() })
+}
+
+fn is_chart_type(mime: str) -> bool { mime.ends_with("drawingml.chart+xml") }
+
+/// Whether it shows values from cells, which another workbook gets through a link.
+pub fn DrawingClip.has_formulas(c: DrawingClip) -> bool {
+    for part in c.parts {
+        if !is_chart_type(part.mime) { continue }
+        if std.bytes.rfind(part.data, b":f>").is_some() || std.bytes.rfind(part.data, b"<f>").is_some() { return true }
+    }
+    false
+}
+
+/// Whether a text is one word of plain letters and signs.
+fn is_word(text: str) -> bool {
+    if text == "" || text.len() > 200 { return false }
+    for i in 0..text.len() { if text.byte(i) <= ' ' || text.byte(i) >= 127 { return false } }
+    true
+}
+
+fn are_links_good(links: Vec<ClipLink>, parts: u64) -> bool {
+    if links.len() > MAX_LINKS { return false }
+    for link in links {
+        if !is_word(link.id) || !is_word(link.kind) { return false }
+        let is_good = match link.target {
+            .Part(index) => index < parts
+            .Outside(address) => address.len() <= 5_000
+            .Place(place) => place.len() <= 5_000 && place.starts_with("#")
+            .Same(_) => false
+        }
+        if !is_good { return false }
+    }
+    true
+}
+
+/// Clips can come from outside, so nothing in them is taken for granted.
+fn DrawingClip.check(c: DrawingClip) fails { Error } {
+    let is_good = c.parts.len() <= MAX_PARTS && are_links_good(c.links, c.parts.len())
+    if !is_between(.Some(c.width), 0.0, 1.0e6) || !is_between(.Some(c.height), 0.0, 1.0e6) { is_good = false }
+    let size: u64 = 0
+    for part in c.parts {
+        size += part.data.len()
+        if !are_links_good(part.links, c.parts.len()) || !is_word(part.mime) || !is_word(part.name) { is_good = false }
+        if !is_in_part_folder(part.name) || part.name.contains("..") { is_good = false }
+    }
+    if !is_good || size > MAX_CLIP_BYTES { fail error(UNREADABLE) }
+}
+
+/// "Chart 1" without its number.
+fn clip_stem(name: str) -> str {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' { end -= 1 }
+    if end > 0 && end < name.len() && name.byte(end - 1) == ' ' { "${name[0..end - 1]}" } else { name.clone() }
+}
+
+/// Reads the entry of a clip. The usual prefixes are known in it, and it can use no others without saying what they mean.
+fn clip_entry(p: office_files.Package, anchor: str) -> office_files.Xml fails { Error } {
+    let read = office_files.Xml.parse(anchor.clone(), .Sheet) catch { office_files.Error { .. } => fail error(UNREADABLE) }
+    if !read.tag(read.root()).ends_with("Anchor") { fail error(UNREADABLE) }
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for id in read.descendants(read.root()) {
+        if !read.is_element(id) { continue }
+        for own in read.attrs(id) { if own.name.starts_with("xmlns:") { known.insert("${own.name[6..own.name.len()]}") } }
+    }
+    let more = ""
+    for prefix in used_prefixes(read, read.root()).to_vec_cloned() {
+        if prefix == "" || prefix == "xml" || prefix == "xmlns" || known.contains(prefix) { continue }
+        let uri: Option<str> = .None
+        for i in 0..NEW_SPACES.len { if NEW_SPACES[i].prefix == prefix { uri = .Some(NEW_SPACES[i].uri) } }
+        let own = uri ?? fail error(UNREADABLE)
+        more.push(" xmlns:$prefix=\"$own\"")
+    }
+    if more == "" && !p.is_strict() { return read }
+    let text = suited(p, with_attributes(read.outer(read.root()), more))
+    office_files.Xml.parse(text, .Sheet) catch { office_files.Error { .. } => fail error(UNREADABLE) }
+}
+
+/// Where a link of a clip leads in this workbook.
+fn ClipLink.to(link: ClipLink, names: Vec<str>) -> office_files.To {
+    match link.target {
+        .Part(index) => .Part(names[index].clone())
+        .Outside(address) => .Address(address.clone())
+        .Place(place) => .Place(place.clone())
+        .Same(part) => .Part(part.clone())
+    }
+}
+
+/// The last word of a type that every file knows, which then becomes the one for this file.
+fn ClipLink.word(link: ClipLink) -> str {
+    let kind = loose_kind(link.kind)
+    let base = "$RELATIONS_SPACE/"
+    if kind.starts_with(base) { "${kind[base.len()..kind.len()]}" } else { kind }
+}
+
+/// A sheet, and a point on it.
+@derive(Copy)
+struct Spot { sheet: u32, x: f64, y: f64 }
+
+/// Puts a copy on a sheet and gives the name it got.
+fn paste<P: Places>(mut f: sheet_files.XlsxFile, places: P, clip: DrawingClip, spot: Spot) -> str fails { Error } {
+    let _ = grid_of(mut f, spot.sheet)?
+    let entry = clip_entry(f.package, clip.anchor)?
+    let names = store_parts(mut f.package, clip.parts)?
+    for i in 0..clip.parts.len() {
+        if clip.parts[i].links.is_empty() { continue }
+        let links: Vec<office_files.NewRelation> = []
+        for link in clip.parts[i].links { links.push(office_files.NewRelation { id: link.id.clone(), kind: link.word(), to: link.to(names) }) }
+        f.package.set_relations(names[i], links) catch { office_files.Error { message } => fail error(message) }
+    }
+    // A damaged chart would stop every later change.
+    for name in names { if is_chart_part(name) { let _ = f.package.open_xml(name) catch { office_files.Error { .. } => fail error(UNREADABLE) } } }
+    let part = drawing_part(mut f, spot.sheet)?
+    let tree = opened(mut f.package, part)?
+    let top = f.package.trees[tree].root()
+    if f.package.trees[tree].elements(top).len() >= MAX_DRAWINGS { fail error("The sheet has too many drawings.") }
+    let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for link in clip.links { ids.insert(link.id.clone(), joined(mut f.package, part, link.word(), link.to(names))?) }
+    let anchor = imported(mut f.package.trees[tree], entry)?
+    let name = number_drawing(mut f.package.trees[tree], anchor, clip_stem(clip.name), clip.name)
+    for id in f.package.trees[tree].descendants(anchor) {
+        if !f.package.trees[tree].is_element(id) { continue }
+        for own in f.package.trees[tree].attrs(id) {
+            if !is_link(own.name) { continue }
+            if ids.get_cloned(own.value) is .Some(new) { f.package.trees[tree].set_attr(id, own.name, new) }
+        }
+    }
+    let box = Box { x: std.f64.max(spot.x, 0.0), y: std.f64.max(spot.y, 0.0), width: clip.width, height: clip.height }
+    put_place(mut f.package.trees[tree], anchor, places, spot.sheet, box, .Moves)
+    f.package.trees[tree].append(top, anchor)
+    name
+}
+
+/// Pictures already in the workbook that a new one is compared with.
+const MAX_COMPARED: u64 = 200
+
+/// Adds the parts under free names. Pictures that are in the workbook already are used again.
+fn store_parts(mut p: office_files.Package, parts: Vec<ClipPart>) -> Vec<str> fails { Error } {
+    let names: Vec<str> = []
+    for part in parts {
+        if part.name.starts_with("xl/media/") && part.links.is_empty() {
+            if same_picture(p, part)? is .Some(name) {
+                names.push(name)
+                continue
+            }
+        }
+        let (stem, extension) = match std.bytes.rfind_byte(part.name, '.') {
+            .Some(at) => ("${part.name[0..at]}", "${part.name[at + 1..part.name.len()]}")
+            .None => (part.name.clone(), "bin")
+        }
+        let end = stem.len()
+        while end > 0 && stem.byte(end - 1) >= '0' && stem.byte(end - 1) <= '9' { end -= 1 }
+        let name = p.free_name("${stem[0..end]}", extension)
+        add_part(mut p, name, part.mime, part.data)?
+        names.push(name)
+    }
+    names
+}
+
+fn same_picture(p: office_files.Package, part: ClipPart) -> Option<str> fails { Error } {
+    let extension = match std.bytes.rfind_byte(part.name, '.') { .Some(at) => "${part.name[at + 1..part.name.len()]}", .None => part.name.clone() }
+    let compared: u64 = 0
+    for name in p.names() {
+        if !name.starts_with("xl/media/") || !name.ends_with(extension) { continue }
+        if compared == MAX_COMPARED { return .None }
+        compared += 1
+        let bytes = p.read(name) catch { office_files.Error { message } => fail error(message) }
+        if bytes.len() == part.data.len() && std.bytes.eq(bytes, part.data) { return .Some(name.clone()) }
+    }
+    .None
+}

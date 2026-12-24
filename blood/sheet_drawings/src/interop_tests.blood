@@ -1,0 +1,469 @@
+/// Does what Rust did to the same workbooks, see `crates/cowork-office/src/blood_interop/sheet_drawings.rs`.
+namespace sheet_drawings
+
+const CASES: str = "interop/sheet_drawings"
+
+const KEPT_FOLDERS: [str; 6] = ["xl/charts/", "xl/media/", "xl/drawings/", "xl/embeddings/", "xl/ink/", "xl/externalLinks/"]
+
+/// FNV-1a, folded to 32 bits.
+@overflow(wrap)
+fn short_hash(b: [u8]) -> str {
+    let own: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..b.len { own = (own ^ b[i].to_u64()) * 0x100_0000_01b3 }
+    let folded = (own ^ (own >> 32)) & 0xffff_ffff
+    let out = ""
+    for i in 0..8 {
+        let digit = (folded >> ((7 - i) * 4)) & 15
+        out.push("0123456789abcdef"[digit..digit + 1])
+    }
+    out
+}
+
+/// Where the first columns and rows of each sheet begin, as Rust measured them.
+struct KnownPlaces { x: Vec<Vec<f64>>, y: Vec<Vec<f64>> }
+
+fn edge(edges: Vec<f64>, index: u32) -> f64 {
+    let (at, last) = (index.to_u64(), edges.len() - 1)
+    if at <= last { edges[at] } else { edges[last] + (at - last).to_f64() * (edges[last] - edges[last - 1]) }
+}
+
+fn covering(edges: Vec<f64>, place: f64) -> u32 {
+    let last = edges.len() - 1
+    if place >= edges[last] { return (last.to_f64() + (place - edges[last]) / (edges[last] - edges[last - 1])).to_u32() }
+    let at: u64 = 0
+    while at < last && edges[at + 1] <= place { at += 1 }
+    at.to_u32()
+}
+
+impl Places for KnownPlaces {
+    fn x(places: KnownPlaces, sheet: u32, col: u32) -> f64 { edge(places.x[sheet.to_u64()], col) }
+    fn y(places: KnownPlaces, sheet: u32, row: u32) -> f64 { edge(places.y[sheet.to_u64()], row) }
+    fn col_at(places: KnownPlaces, sheet: u32, x: f64) -> u32 { covering(places.x[sheet.to_u64()], x) }
+    fn row_at(places: KnownPlaces, sheet: u32, y: f64) -> u32 { covering(places.y[sheet.to_u64()], y) }
+}
+
+fn read_edges(sheet: std.json.Value, axis: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let list = sheet.get_view(axis) ?? return out
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) { out.push(v.as_f64() ?? 0.0) } }
+    out
+}
+
+fn known_places(name: str) -> KnownPlaces needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = office_fixtures.json("$CASES/places.json")?
+    let own = KnownPlaces { x: [], y: [] }
+    let sheets = all.get_view(name) ?? return own
+    for i in 0..sheets.len() {
+        let sheet = sheets.at_view(i) ?? continue
+        own.x.push(read_edges(sheet, "x"))
+        own.y.push(read_edges(sheet, "y"))
+    }
+    own
+}
+
+/// A workbook that is open, with what an editor keeps next to it.
+struct TestBook { file: sheet_files.XlsxFile, book: sheet_model.Workbook, places: KnownPlaces, values: ChartValues }
+
+fn open_book(name: str) -> TestBook needs { std.sys.Fs } fails { Error, sheet_files.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let file = sheet_files.XlsxFile.open(office_fixtures.bytes("$CASES/$name.xlsx")?, office_files.Progress.new())?
+    let book = file.read(office_files.Progress.new())?
+    let values = ChartValues.new()
+    let _ = values.refresh(mut file.package, book, [])?
+    TestBook { file, book, places: known_places(if name == "other" { "other" } else { "base" })?, values }
+}
+
+fn say_element(x: office_files.Xml, id: office_files.NodeId, mut out: std.bytes.Bytes) {
+    out.push_str("<${x.local(id)}")
+    let attrs: Vec<(str, str)> = []
+    for own in x.attrs(id) { if !own.name.starts_with("xmlns") { attrs.push(("${own.local()}", own.value.clone())) } }
+    attrs.sort_by() { a, b => if a.0 == b.0 { std.text.cmp(a.1, b.1) } else { std.text.cmp(a.0, b.0) } }
+    for (name, value) in attrs { out.push_str(" $name=\"$value\"") }
+    out.push_byte('>')
+    let inner = x.elements(id)
+    // Rust puts new colors of lines at the wrong place.
+    if x.is(id, "ln") { inner.sort_by() { a, b => std.text.cmp(x.local(a), x.local(b)) } }
+    if inner.is_empty() { out.push_str(x.text(id)) }
+    for i in 0..inner.len() { say_element(x, inner[i], mut out) }
+    out.push_str("</>")
+}
+
+/// The part that a relation leads to.
+fn resolved(list: str, target: str) -> str {
+    if target.starts_with("/") { return target[1..target.len()].clone() }
+    let path = list.replace("_rels/", "").split("/")
+    let _ = path.try_pop()
+    for step in target.split("/") {
+        if step == ".." { let _ = path.try_pop() } else if step != "." { path.push(step.clone()) }
+    }
+    std.text.join(path, "/")
+}
+
+fn say_relations(list: str, x: office_files.Xml, wanted: str, mut out: std.bytes.Bytes) {
+    let all: Vec<str> = []
+    for id in x.all(x.root(), "Relationship") {
+        let (kind, target) = (x.attr(id, "Type") ?? "", x.attr(id, "Target") ?? "")
+        if !kind.ends_with(wanted) { continue }
+        let mode = x.attr(id, "TargetMode") ?? ""
+        let to = if mode == "External" || target.starts_with("#") { "$mode $target" } else { resolved(list, target) }
+        all.push("${x.attr(id, "Id") ?? ""} $kind $to\n")
+    }
+    all.sort()
+    for line in all { out.push_str(line) }
+}
+
+/// All that belongs to the drawings of a workbook, in one text. Every part of it has to be readable.
+fn state_of(bytes: Vec<u8>) -> str fails { office_files.Error } {
+    let p = office_files.Package.open(bytes.clone(), .Sheet)?
+    let out = std.bytes.Bytes.new()
+    let types = p.read_xml("[Content_Types].xml")?
+    let kinds: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for id in types.all(types.root(), "Override") { kinds.insert(types.attr(id, "PartName") ?? "", types.attr(id, "ContentType") ?? "-") }
+    let names = p.names()
+    names.sort()
+    for name in names {
+        let is_sheet = name.starts_with("xl/worksheets/sheet")
+        if is_sheet || name == "xl/workbook.xml" {
+            let x = p.read_xml(name)?
+            if x.child(x.root(), if is_sheet { "drawing" } else { "externalReferences" }) is .Some(id) {
+                out.push_str("$name ")
+                say_element(x, id, mut out)
+                out.push_byte('\n')
+            }
+            continue
+        }
+        if name.starts_with("xl/worksheets/_rels/") || name == "xl/_rels/workbook.xml.rels" {
+            say_relations(name, p.read_xml(name)?, if name.ends_with("workbook.xml.rels") { "/externalLink" } else { "/drawing" }, mut out)
+            continue
+        }
+        let is_kept = false
+        for i in 0..KEPT_FOLDERS.len { if name.starts_with(KEPT_FOLDERS[i]) { is_kept = true } }
+        if !is_kept { continue }
+        out.push_str("$name ")
+        if name.ends_with(".rels") {
+            out.push_byte('\n')
+            say_relations(name, p.read_xml(name)?, "", mut out)
+            continue
+        }
+        out.push_str("${kinds.get_cloned("/$name") ?? "-"} ")
+        if name.ends_with(".xml") {
+            let x = p.read_xml(name)?
+            say_element(x, x.root(), mut out)
+        } else { out.push_str(short_hash(p.read(name)?)) }
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+fn json_number(list: std.json.Value, at: u64) -> u64 { if list.at_view(at) is .Some(v) { v.as_u64() ?? 0 } else { 0 } }
+
+fn json_text(list: std.json.Value, at: u64) -> str { if list.at_view(at) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+/// An object with a field set anew.
+fn with_field(v: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != name { o.push(keys[i], values[i]) } } }
+    o.push(name, value)
+    o.finish()
+}
+
+/// The error without the words on how an operation is written.
+fn without_usage(message: str) -> str { message.split(" It is written like this: ")[0].clone() }
+
+struct Differences { count: u64 = 0, first: str = "" }
+
+fn Differences.check(mut d: Differences, what: str, made: str, wanted: str) {
+    if made == wanted { return }
+    d.count += 1
+    if d.count <= 8 { d.first.push("\n$what: ${office_fixtures.difference(made, wanted)}") }
+}
+
+/// Compares with the hash of a text. Rust writes the text to a folder when it is asked to.
+fn Differences.check_hash(mut d: Differences, what: str, made: str, wanted: str) { d.check("$what, a hash", short_hash(std.bytes.of_str(made)), wanted) }
+
+fn Differences.report(d: Differences) -> str { if d.count == 0 { "" } else { "${d.count} differ:${d.first}" } }
+
+/// What the numbers in operations stand for.
+struct Data { pictures: Vec<str>, clips: Vec<DrawingClip> }
+
+fn read_pictures() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let list = office_fixtures.json("$CASES/pictures.json")?
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push(json_text(list, i)) }
+    out
+}
+
+fn request_of(op: std.json.Value, data: Data) -> DrawingRequest fails { Error } {
+    let own = op.clone()
+    if op.get_view("data") is .Some(v) { if v.as_u64() is .Some(at) { if data.pictures.get_cloned(at) is .Some(text) { own = with_field(own, "data", .Str { value: text }) } } }
+    if op.get_view("clip") is .Some(v) {
+        if v.as_u64() is .Some(at) {
+            if data.clips.get_view(at) is .Some(made) {
+                let clip = std.json.Value.parse(made.to_json()) catch { std.json.Bad { .. } => fail error("not JSON") }
+                own = with_field(own, "clip", clip)
+            }
+        }
+    }
+    read_request(own)? ?? fail error("unknown")
+}
+
+/// Does an operation and brings the values of charts up to date, as the editor does.
+fn TestBook.step(mut b: TestBook, op: std.json.Value, data: Data) -> str fails { Error } {
+    let done = apply(mut b.file, b.book, b.places, request_of(op, data)?)?
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    done.words
+}
+
+fn TestBook.state(mut b: TestBook) -> str fails { sheet_files.Error, office_files.Error } { state_of(b.file.save()?)? }
+
+/// Does one operation and compares its words and the state after it.
+fn TestBook.check_step(mut b: TestBook, own: std.json.Value, data: Data, label: str, mut d: Differences) needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
+    let op = own.at_view(0) ?? return
+    if json_text(own, 1).starts_with("The file is missing its part xl/drawings/#") {
+        // Rust cannot copy a shape with a link to a place in the workbook.
+        let before = b.file.version()
+        d.check(label, if b.step(op, data)?.starts_with("Copied") { "copied" } else { "" }, "copied")
+        assert b.file.restore(before)
+        return
+    }
+    let error = ""
+    let words = b.step(op, data) catch {
+        Error { message } => {
+            error = without_usage(message)
+            ""
+        }
+    }
+    let what = "$label ${op.encode()}"
+    d.check(what, if error.is_empty() { words } else { "error: $error" }, if own.len() == 3 { json_text(own, 1) } else { "error: ${json_text(own, 1)}" })
+    if own.len() == 3 && error.is_empty() {
+        let bytes = b.file.save()?
+        d.check_hash(what, state_of(bytes)?, json_text(own, 2))
+        d.check(what, problems_of(bytes)?, "")
+    }
+}
+
+/// Every operation starts with the workbook as it was, which also shows that all of them can be taken back.
+fn check_singles(name: str, from: u64, to: u64) -> str needs { std.sys.Fs, std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = office_fixtures.json("$CASES/$name.json")?
+    let data = Data { pictures: read_pictures()?, clips: [] }
+    let b = open_book("base")?
+    let before = b.file.version()
+    let d = Differences {}
+    for i in from..std.num.min(to, all.len()) {
+        if all.at_view(i) is .Some(own) { b.check_step(own, data, "$name-$i", mut d)? }
+        assert b.file.restore(before)
+    }
+    d.report()
+}
+
+fn check_chains(name: str, from: u64, to: u64) -> str needs { std.sys.Fs, std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let all = office_fixtures.json("$CASES/$name.json")?
+    let data = Data { pictures: read_pictures()?, clips: [] }
+    let d = Differences {}
+    for i in from..std.num.min(to, all.len()) {
+        let steps = all.at_view(i) ?? continue
+        let b = open_book("base")?
+        for k in 0..steps.len() {
+            if steps.at_view(k) is .Some(own) { b.check_step(own, data, "$name-$i-$k", mut d)? }
+            // Whatever comes after a difference differs as well.
+            if d.count > 0 { return d.report() }
+        }
+    }
+    d.report()
+}
+
+test "the workbooks are the same at the start" {
+    provide { std.sys.Host } {
+        let hashes = office_fixtures.json("$CASES/start.json")?
+        for name in ["base", "other"] {
+            let b = open_book(name)?
+            assert short_hash(std.bytes.of_str(b.state()?)) == json_text(hashes.get(name)?, 0)
+        }
+    }
+}
+
+test "charts change as in Rust" { provide { std.sys.Host } { assert check_singles("charts", 0, 250)? == "" } }
+
+test "more charts change as in Rust" { provide { std.sys.Host } { assert check_singles("charts", 250, 1000)? == "" } }
+
+test "shapes change as in Rust" { provide { std.sys.Host } { assert check_singles("shapes", 0, 250)? == "" } }
+
+test "more shapes change as in Rust" { provide { std.sys.Host } { assert check_singles("shapes", 250, 1000)? == "" } }
+
+test "refusals are those of Rust" { provide { std.sys.Host } { assert check_singles("refusals", 0, 1000)? == "" } }
+
+test "random changes 1 give what Rust gives" { provide { std.sys.Host } { assert check_chains("chains1", 0, 40)? == "" } }
+
+test "random changes 2 give what Rust gives" { provide { std.sys.Host } { assert check_chains("chains2", 0, 40)? == "" } }
+
+test "random changes 3 give what Rust gives" { provide { std.sys.Host } { assert check_chains("chains3", 0, 40)? == "" } }
+
+test "long random changes give what Rust gives" { provide { std.sys.Host } { assert check_chains("chains4", 0, 6)? == "" } }
+
+/// The clips of a workbook, first as they are and then with the address of the workbook.
+fn taken_clips(mut d: Differences) -> Vec<DrawingClip> needs { std.sys.Fs } fails { Error, sheet_files.Error, office_files.Error, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let list = office_fixtures.json("$CASES/clips.json")?
+    let b = open_book("clip_source")?
+    let sheets: Vec<str> = []
+    for i in 0..b.book.sheets.len() { sheets.push(b.book.sheets[i].name.clone()) }
+    let all: Vec<DrawingClip> = []
+    for i in 0..list.len() {
+        let own = list.at_view(i) ?? continue
+        let clip = take_clip(mut b.file, b.places, json_number(own, 0).to_u32(), json_text(own, 1), .None)?
+        let more = clip.clone()
+        more.set_source(if i % 2 == 0 { "file:///Users/Shared/My%20costs.xlsx" } else { "costs.xlsx" }, sheets)
+        let short = clip.clone()
+        let x = office_files.Xml.parse(clip.anchor.clone(), .Sheet)?
+        let anchor = std.bytes.Bytes.new()
+        say_element(x, x.root(), mut anchor)
+        short.anchor = short_hash(anchor.view_of())
+        let made = std.json.Value.parse(short.to_json())?
+        let parts = std.json.Value.parse("[]")?
+        if made.get_view("parts") is .Some(given) {
+            let hashed: Vec<std.json.Value> = []
+            for k in 0..given.len() {
+                let part = given.at_view(k) ?? continue
+                hashed.push(with_field(part, "data", .Str { value: short_hash(std.bytes.of_str(text_in(part, "data"))) }))
+            }
+            parts = std.json.Value.parse("[${std.text.join(json_of(hashed), ",")}]")?
+        }
+        if own.at_view(2) is .Some(wanted) { d.check("clip $i", sorted_json(with_field(made, "parts", parts)), sorted_json(wanted)) }
+        all.push(move clip)
+        all.push(move more)
+    }
+    all
+}
+
+fn json_of(all: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(all[i].encode()) }
+    out
+}
+
+/// JSON with the fields of its objects in the order of their names.
+fn sorted_json(v: std.json.Value) -> str {
+    if v.is_array() {
+        let out: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(own) { out.push(sorted_json(own)) } }
+        return "[${std.text.join(out, ",")}]"
+    }
+    let .Object { keys, values } = v else { return v.encode() }
+    let out: Vec<str> = []
+    for i in 0..keys.len() { out.push("${keys[i]}:${sorted_json(values[i])}") }
+    out.sort()
+    "{${std.text.join(out, ",")}}"
+}
+
+test "clips are taken and pasted as in Rust" {
+    provide { std.sys.Host } {
+        let d = Differences {}
+        let data = Data { pictures: [], clips: taken_clips(mut d)? }
+        let all = office_fixtures.json("$CASES/pastes.json")?
+        for i in 0..all.len() {
+            let chain = all.at_view(i) ?? continue
+            let name = json_text(chain, 0)
+            let b = open_book(name)?
+            let steps = chain.at_view(1) ?? continue
+            for k in 0..steps.len() { if steps.at_view(k) is .Some(own) { b.check_step(own, data, "clips-$name-$k", mut d)? } }
+        }
+        assert d.report() == ""
+    }
+}
+
+fn value_of(v: std.json.Value) -> sheet_model.Value {
+    if v.as_bool() is .Some(own) { return .Bool(own) }
+    if v.as_f64() is .Some(own) { return .Number(own) }
+    if v.as_str() is .Some(own) { return .Text(own) }
+    if v.get_view("error") is .Some(_) { return .Error(.Value) }
+    .Empty
+}
+
+test "charts follow their cells as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/values.json")?
+        let b = open_book("base")?
+        let d = Differences {}
+        for i in 0..all.len() {
+            let own = all.at_view(i) ?? continue
+            let changes = own.at_view(0) ?? continue
+            let changed: Vec<SheetArea> = []
+            for k in 0..changes.len() {
+                let change = changes.at_view(k) ?? continue
+                let place = area_of(b.book, json_text(change, 0), .None)?
+                b.book.sheets[place.sheet.to_u64()].rows.set_value(place.area.top, place.area.left, value_of(change.at_view(1) ?? continue))
+                changed.push(place)
+            }
+            let totals = own.at_view(1) ?? continue
+            for k in 0..totals.len() {
+                let row = k.to_u32() + 1
+                b.book.sheets[0].rows.set_value(row, 3, value_of(totals.at_view(k) ?? continue))
+                changed.push(SheetArea { sheet: 0, area: sheet_model.Area.cell(row, 3) })
+            }
+            let _ = b.values.refresh(mut b.file.package, b.book, changed)?
+            let state = b.state()?
+            d.check_hash("values $i", state, json_text(own, 2))
+        }
+        assert d.report() == ""
+    }
+}
+
+/// The error for a request, or nothing.
+fn error_of(op: std.json.Value) -> str {
+    let _ = read_request(op) catch { Error { message } => return message }
+    ""
+}
+
+test "wrong fields are refused as in Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/wrong_fields.json")?
+        let values = all.at(0)?.get("values")?
+        let d = Differences {}
+        for i in 1..all.len() {
+            let own = all.at_view(i) ?? continue
+            let least = own.at_view(0) ?? continue
+            let op = text_in(least, "op")
+            if own.len() == 2 {
+                let missing = own.at_view(1) ?? continue
+                for k in 0..missing.len() {
+                    let pair = missing.at_view(k) ?? continue
+                    let o = std.json.object()
+                    if least is .Object { keys, values } { for at in 0..keys.len() { if keys[at] != json_text(pair, 0) { o.push(keys[at], values[at]) } } }
+                    d.check("$op without ${json_text(pair, 0)}", without_usage(error_of(o.finish())), json_text(pair, 1))
+                }
+                continue
+            }
+            let field = json_text(own, 1)
+            let errors = ""
+            for k in 0..values.len() {
+                let value = values.at_view(k) ?? continue
+                let error = if field == "op" { "" } else { without_usage(error_of(with_field(least, field, value))) }
+                if value.is_array() && (field == "font" || field == "clip") && !op.ends_with("shape") {
+                    // Rust takes a list for the fields of these in their order.
+                    assert error.starts_with("invalid type: sequence, expected struct ")
+                    error = "list"
+                }
+                errors.push("$k $error\n")
+            }
+            d.check_hash("$op $field", errors, json_text(own, 2))
+        }
+        assert d.report() == ""
+        let usage = office_fixtures.json("$CASES/usage.json")?
+        for i in 0..usage.len() {
+            let own = usage.at_view(i) ?? continue
+            let error = error_of(std.json.Value.parse("{\"op\":\"${json_text(own, 0)}\",\"zz\":1}")?)
+            d.check_hash("usage of ${json_text(own, 0)}", error, json_text(own, 1))
+        }
+        assert d.report() == ""
+    }
+}
+
+test "addresses and names of files are those of Rust" {
+    provide { std.sys.Host } {
+        let all = office_fixtures.json("$CASES/addresses.json")?
+        for i in 0..all.len() {
+            let own = all.at_view(i) ?? continue
+            if own.len() == 2 {
+                assert file_name(json_text(own, 0)) == json_text(own, 1)
+            } else { assert link_address(json_text(own, 0), json_text(own, 1)) == json_text(own, 2) }
+        }
+    }
+}

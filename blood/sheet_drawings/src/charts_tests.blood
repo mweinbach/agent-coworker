@@ -1,0 +1,421 @@
+/// Charts that are made from a block of cells, changed, and moved.
+namespace sheet_drawings
+
+const CHART: str = "xl/charts/chart1.xml"
+const DRAWING: str = "xl/drawings/drawing1.xml"
+const PLAIN_SPACES: str = " xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+fn row_text(row: u64, cells: [str]) -> str {
+    let out = "<row r=\"$row\">"
+    for i in 0..cells.len {
+        let place = "${"ABCDEFGH"[i..i + 1]}$row"
+        let own = cells[i]
+        if own.is_empty() { continue }
+        if own.starts_with("=") {
+            let at = own.find("|") catch { std.NotFound => own.len() }
+            out.push("<c r=\"$place\"><f>${own[1..at]}</f><v>${own[at + 1..own.len()]}</v></c>")
+        } else if own.byte(0) >= '0' && own.byte(0) <= '9' { out.push("<c r=\"$place\"><v>$own</v></c>") } else { out.push("<c r=\"$place\" t=\"str\"><v>$own</v></c>") }
+    }
+    "$out</row>"
+}
+
+fn small_book(sheets: [str], rows: str) -> TestBook fails { Error, sheet_files.Error, office_files.Error } {
+    let types = "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+    let links = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    let list = ""
+    let parts: Vec<(str, str)> = []
+    let places = KnownPlaces { x: [], y: [] }
+    for i in 0..sheets.len {
+        let n = i + 1
+        types.push("<Override PartName=\"/xl/worksheets/sheet$n.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        links.push("<Relationship Id=\"rId$n\" Type=\"$RELATIONS_SPACE/worksheet\" Target=\"worksheets/sheet$n.xml\"/>")
+        list.push("<sheet name=\"${quoted(sheets[i])}\" sheetId=\"$n\" r:id=\"rId$n\"/>")
+        parts.push(("xl/worksheets/sheet$n.xml", "<worksheet$PLAIN_SPACES><sheetData>${if i == 0 { rows } else { "" }}</sheetData></worksheet>"))
+        places.x.push([0.0, 48.0])
+        places.y.push([0.0, 15.0])
+    }
+    parts.push(("[Content_Types].xml", "$types</Types>"))
+    parts.push(("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$RELATIONS_SPACE/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"))
+    parts.push(("xl/workbook.xml", "<workbook$PLAIN_SPACES><sheets>$list</sheets></workbook>"))
+    parts.push(("xl/_rels/workbook.xml.rels", "$links</Relationships>"))
+    let file = sheet_files.XlsxFile.open(office_files.build_package(parts)?, office_files.Progress.new())?
+    let book = file.read(office_files.Progress.new())?
+    let values = ChartValues.new()
+    let _ = values.refresh(mut file.package, book, [])?
+    TestBook { file, book, places, values }
+}
+
+fn budget() -> TestBook fails { Error, sheet_files.Error, office_files.Error } {
+    let rows = ""
+    rows.push(row_text(1, ["Item", "Qty", "Price", "Total"]))
+    rows.push(row_text(2, ["Desk", "2", "100.5", "=B2*C2|201"]))
+    rows.push(row_text(3, ["Chair", "4", "50", "=B3*C3|200"]))
+    rows.push(row_text(4, ["Lamp", "1", "20", "=B4*C4|20"]))
+    rows.push(row_text(5, ["Sum", "", "", "=SUM(D2:D4)|421"]))
+    small_book(["Budget", "Notes"], rows)?
+}
+
+fn no_data() -> Data { Data { pictures: [], clips: [] } }
+
+/// Does the operations of a JSON text with `'` for its quotes, and gives the words of the last one. The file is sound after each.
+fn TestBook.edit(mut b: TestBook, ops: str) -> str needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
+    let all = std.json.Value.parse(ops.replace("'", "\"")) catch { std.json.Bad { .. } => fail error("not JSON: $ops") }
+    let words = ""
+    for i in 0..all.len() {
+        words = b.step(all.at_view(i) ?? continue, no_data())?
+        std.test.assert_eq("problems", problems_of(b.file.save()?)?, "")
+    }
+    words
+}
+
+/// The error of an operation, after which everything has to be as it was.
+fn TestBook.refused(mut b: TestBook, op: str) -> str needs { std.test.Asserts } fails { sheet_files.Error } {
+    let before = b.file.save()?
+    let own = std.json.Value.parse(op.replace("'", "\"")) catch { std.json.Bad { .. } => return "not JSON: $op" }
+    let _ = b.step(own, no_data()) catch {
+        Error { message } => {
+            assert b.file.save()? == before
+            return message
+        }
+    }
+    ""
+}
+
+fn TestBook.text(b: TestBook, part: str) -> str fails { office_files.Error } { b.file.package.text(part)? }
+
+fn TestBook.set_part(mut b: TestBook, part: str, text: str) { b.file.package.set(part, std.bytes.of_str(text)) }
+
+/// Puts another text in place of the first one in a part, which has to be there.
+fn TestBook.swap(mut b: TestBook, part: str, old: str, new: str) needs { std.test.Asserts } fails { office_files.Error } {
+    let text = b.text(part)?
+    let at = text.find(old) catch {
+        std.NotFound => {
+            std.test.fail_msg("$old is not in $text")
+            return
+        }
+    }
+    b.set_part(part, "${text[0..at]}$new${text[at + old.len()..text.len()]}")
+}
+
+/// The sheets as somebody reads them who opens the saved file.
+fn TestBook.reread(mut b: TestBook) -> sheet_model.Workbook fails { sheet_files.Error } {
+    let file = sheet_files.XlsxFile.open(b.file.save()?, office_files.Progress.new())?
+    file.read(office_files.Progress.new())?
+}
+
+fn chart_in(sheet: sheet_model.Sheet, name: str) -> sheet_model.Chart fails { Error } {
+    for i in 0..sheet.drawings.len() {
+        if sheet.drawings[i].name != name { continue }
+        if sheet.drawings[i].kind is .Chart(own) { return own.view().to_owned() }
+    }
+    fail error("no chart $name")
+}
+
+fn TestBook.chart(mut b: TestBook) -> sheet_model.Chart fails { Error, sheet_files.Error } { chart_in(b.reread()?.sheets[0], "Chart 1")? }
+
+fn TestBook.range(mut b: TestBook) -> str fails { Error, sheet_files.Error } { sheet_files.range_of(b.book, "Budget", b.chart()?) ?? "" }
+
+fn with_chart() -> TestBook needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
+    let b = budget()?
+    let words = b.edit("[{'op': 'add_chart', 'sheet': 'Budget', 'type': 'column', 'range': 'A1:C4', 'title': 'Costs', 'at': 'F2', 'y_title': 'Dollars', 'number_format': '0.0'}]")?
+    std.test.assert_eq("words", words, "Added Chart 1 at Budget!F2.")
+    b
+}
+
+/// Changes the first chart, with the fields of the operation.
+fn TestBook.change(mut b: TestBook, fields: str) needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
+    let _ = b.edit("[{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', $fields}]")?
+}
+
+fn TestBook.format(mut b: TestBook, fields: str) needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error } {
+    let _ = b.edit("[{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', $fields}]")?
+}
+
+fn series_names(plot: sheet_model.Plot) -> str {
+    let names: Vec<str> = []
+    for i in 0..plot.series.len() { names.push(plot.series[i].name.clone()) }
+    std.text.join(names, ",")
+}
+
+fn values_text(values: Vec<Option<f64>>) -> str {
+    let out: Vec<str> = []
+    for own in values { out.push(if own is .Some(v) { sheet_parts.format_number(v) } else { "-" }) }
+    std.text.join(out, ",")
+}
+
+fn shown_color(color: Option<drawing.Color>) -> str {
+    let own = color ?? return "-"
+    std.text.fmt_hex_u64(own.r.to_u64() * 65536 + own.g.to_u64() * 256 + own.b.to_u64(), 6)
+}
+
+fn count_of(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "a block of cells becomes a chart" {
+    let b = with_chart()?
+    let own = b.chart()?
+    assert series_names(own.plots[0]) == "Qty,Price"
+    assert std.text.join(own.plots[0].series[0].categories, ",") == "Desk,Chair,Lamp"
+    assert values_text(own.plots[0].series[1].values) == "100.5,50,20"
+    assert b.range()? == "A1:C4"
+
+    // Parts of a block, from another sheet.
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Notes', 'type': 'bar', 'range': 'Budget!A1:A4, D1:D4'}]")?
+    let book = b.reread()?
+    let .Chart(second) = book.sheets[1].drawings[0].kind else { fail error("no chart") }
+    assert second.view().plots[0].series[0].name == "Total"
+    assert (sheet_files.range_of(book, "Notes", second.view()) ?? "") == "Budget!A1:A4, D1:D4"
+    for (range, expected) in [
+        ("Budget!A1:A2, Notes!A1:A2", "on one sheet"), ("Budget!A1:A2, C1:C4", "same rows or the same columns"), ("Budget!J1:K4", "no values"),
+    ] { assert b.refused("{'op': 'add_chart', 'sheet': 'Budget', 'type': 'line', 'range': '$range'}")?.contains(expected) }
+}
+
+test "another type keeps the data and what the types share" {
+    for (kind, name) in [("line", "lineChart"), ("area", "areaChart"), ("bar", "barChart"), ("pie", "pieChart"), ("scatter", "scatterChart")] {
+        let b = with_chart()?
+        b.swap(CHART, "<a:schemeClr val=\"accent2\"/>", "<a:srgbClr val=\"123456\"/>")?
+        b.swap(CHART, "<c:majorTickMark val=\"none\"/>", "<c:majorTickMark val=\"cross\"/>")?
+        b.swap(CHART, "<c:majorTickMark val=\"none\"/>", "<c:majorTickMark val=\"cross\"/>")?
+        b.swap(CHART, "</c:chartSpace>", "<c:extLst><c:ext uri=\"{keep}\"/></c:extLst></c:chartSpace>")?
+        b.change("'type': '$kind'")?
+        let xml = b.text(CHART)?
+        assert xml.contains("<c:$name>")
+        assert xml.contains("<c:ext uri=\"{keep}\"/>")
+        let own = b.chart()?
+        assert own.plots.len() == 1 && own.title == "Costs" && own.plots[0].series.len() == 2
+        let second = own.plots[0].series[1].clone()
+        assert (second.values_ref ?? "") == "Budget!$$C$$2:$$C$$4"
+        assert (second.name_ref ?? "") == "Budget!$$C$$1"
+        if kind != "pie" {
+            assert own.value_axis.title == "Dollars" && own.value_axis.format == "0.0"
+            assert shown_color(second.color) == "123456"
+        }
+        assert xml.contains("<c:majorTickMark val=\"cross\"/>") == (kind == "line" || kind == "area")
+        b.change("'type': 'column'")?
+        let back = b.chart()?
+        assert back.plots[0].kind is .Column(_)
+        assert back.plots[0].series.len() == 2
+    }
+    let b = with_chart()?
+    assert b.refused("{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'type': 'radar'}")?.contains("no chart type")
+}
+
+test "other data goes into the same chart" {
+    let b = with_chart()?
+    b.swap(CHART, "<a:schemeClr val=\"accent1\"/>", "<a:srgbClr val=\"ABCDEF\"/>")?
+    b.change("'range': 'A1:D4'")?
+    let own = b.chart()?
+    assert series_names(own.plots[0]) == "Qty,Price,Total"
+    assert shown_color(own.plots[0].series[0].color) == "abcdef"
+    assert b.range()? == "A1:D4"
+    b.change("'range': '=Budget!$$A$$1:$$A$$3,Budget!$$D$$1:$$D$$3'")?
+    let less = b.chart()?
+    assert less.plots[0].series.len() == 1
+    assert values_text(less.plots[0].series[0].values) == "201,200"
+    assert shown_color(less.plots[0].series[0].color) == "abcdef"
+    assert b.range()? == "A1:A3, D1:D3"
+}
+
+test "a title changes without its look" {
+    let b = with_chart()?
+    b.swap(CHART, "sz=\"1400\"", "sz=\"2200\"")?
+    b.change("'title': 'A <new> title'")?
+    assert b.chart()?.title == "A <new> title"
+    assert b.text(CHART)?.contains("sz=\"2200\"")
+    b.change("'title': null")?
+    assert b.chart()?.title == ""
+    assert b.text(CHART)?.contains("<c:autoTitleDeleted val=\"1\"/>")
+    b.change("'title': 'Again'")?
+    assert b.chart()?.title == "Again"
+}
+
+test "a chart with several types takes a new one only as a whole" {
+    let b = with_chart()?
+    let xml = b.text(CHART)?
+    let from = xml.find("<c:barChart>")?
+    let to = xml.find("</c:barChart>")? + "</c:barChart>".len()
+    let line = "${xml[from..to]}".replace("barChart", "lineChart").replace("<c:barDir val=\"col\"/>", "").replace("<c:invertIfNegative val=\"0\"/>", "")
+    line = line.replace("idx val=\"0\"/><c:order val=\"0\"", "idx val=\"2\"/><c:order val=\"2\"").replace("idx val=\"1\"/><c:order val=\"1\"", "idx val=\"3\"/><c:order val=\"3\"")
+    let gap = line.find("<c:gapWidth")?
+    let axes = line.find("<c:axId")?
+    b.set_part(CHART, "${xml[0..to]}${line[0..gap]}${line[axes..line.len()]}${xml[to..xml.len()]}")
+    assert b.refused("{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'range': 'A1:B4'}")?.contains("several types")
+    let before = b.file.version()
+    b.change("'title': 'Both'")?
+    assert b.chart()?.plots.len() == 2
+    assert b.file.restore(before)
+    b.change("'range': 'A1:B4', 'type': 'line'")?
+    assert b.chart()?.plots.len() == 1
+}
+
+/// Where a drawing is, in rows and columns of one size.
+fn place_text(a: sheet_model.Anchor) -> str {
+    let x = a.start.col.to_f64() * 48.0 + a.start.dx
+    let y = a.start.row.to_f64() * 15.0 + a.start.dy
+    let width: f64 = 0.0
+    let height: f64 = 0.0
+    if a.end is .Some(end) {
+        width = end.col.to_f64() * 48.0 + end.dx - x
+        height = end.row.to_f64() * 15.0 + end.dy - y
+    } else if a.size is .Some(size) {
+        width = size.width
+        height = size.height
+    }
+    let all: Vec<str> = []
+    for own in [x, y, width, height] { all.push(sheet_parts.format_number(std.f64.round(own))) }
+    std.text.join(all, " ")
+}
+
+fn TestBook.place_of(mut b: TestBook, at: u64) -> str fails { sheet_files.Error } { place_text(b.reread()?.sheets[0].drawings[at].anchor) }
+
+test "drawings move and change their size whatever holds them" {
+    for holder in ["oneCellAnchor", "twoCellAnchor", "absoluteAnchor"] {
+        let b = with_chart()?
+        let xml = b.text(DRAWING)?
+        if holder == "twoCellAnchor" {
+            let from = xml.find("<xdr:ext ")?
+            let to = xml.find_from("/>", from)? + 2
+            let end = "<xdr:to><xdr:col>10</xdr:col><xdr:colOff>12700</xdr:colOff><xdr:row>15</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
+            b.set_part(DRAWING, "${xml[0..from]}$end${xml[to..xml.len()]}".replace("oneCellAnchor", holder))
+        } else if holder == "absoluteAnchor" {
+            let from = xml.find("<xdr:from>")?
+            let to = xml.find("</xdr:from>")? + "</xdr:from>".len()
+            b.set_part(DRAWING, "${xml[0..from]}<xdr:pos x=\"127000\" y=\"127000\"/>${xml[to..xml.len()]}".replace("oneCellAnchor", holder))
+        }
+        let old = b.text(DRAWING)?
+        let before = b.place_of(0)?.split(" ")
+        let _ = b.edit("[{'op': 'place_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'at': 'C5', 'dx': 10, 'dy': 4.5}]")?
+        let now = b.place_of(0)?
+        assert now == "106 65 ${before[2]} ${before[3]}"
+        let _ = b.edit("[{'op': 'place_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'width': 300, 'height': 200}]")?
+        assert b.place_of(0)? == "${now.split(" ")[0]} ${now.split(" ")[1]} 300 200"
+        let new = b.text(DRAWING)?
+        assert new[new.find("<xdr:graphicFrame")?..new.len()] == old[old.find("<xdr:graphicFrame")?..old.len()]
+    }
+}
+
+test "drawings of the same name are told apart" {
+    let b = with_chart()?
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Budget', 'type': 'pie', 'range': 'A1:B4', 'at': 'F30'}]")?
+    b.set_part(DRAWING, b.text(DRAWING)?.replace("Chart 2", "Chart 1"))
+    let first = b.place_of(0)?
+    let _ = b.edit("[{'op': 'place_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'nth': 2, 'at': 'A1'}]")?
+    assert b.place_of(0)? == first && b.place_of(1)?.starts_with("0 0 ")
+    assert b.refused("{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'nth': 3}")?.contains("has 2 of the name")
+    let _ = b.edit("[{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'nth': 2}]")?
+    assert b.place_of(0)? == first
+    assert b.reread()?.sheets[0].drawings.len() == 1
+}
+
+test "the look of a chart changes and the rest stays" {
+    let b = with_chart()?
+    b.swap(CHART, "<c:gapWidth", "<c:gapWidth o=\"1\"")?
+    b.swap(CHART, "<c:legendPos val=\"b\"/>", "<c:legendPos val=\"b\"/><c:layout><c:manualLayout/></c:layout>")?
+    let old = shown_color(b.chart()?.plots[0].series[0].color)
+    b.change("'legend': 'right', 'x_title': 'Item', 'y_title': 'Cost', 'labels': true, 'number_format': '#,##0', 'colors': [null, '#FF8000']")?
+    let own = b.chart()?
+    assert own.legend == .Some(.Right)
+    assert own.category_axis.title == "Item" && own.value_axis.title == "Cost" && own.value_axis.format == "#,##0" && own.title == "Costs"
+    let series = own.plots[0].series.clone()
+    assert series.len() == 2 && series[0].labels && series[1].labels
+    assert shown_color(series[0].color) == old && shown_color(series[1].color) == "ff8000"
+    let xml = b.text(CHART)?
+    assert xml.contains("<c:gapWidth o=\"1\"") && !xml.contains("manualLayout")
+    // The upright title of the value axis is still upright.
+    assert count_of(xml, "rot=\"-5400000\"") == 1
+    b.change("'legend': 'none', 'x_title': null, 'y_title': null, 'labels': false, 'number_format': null")?
+    let plain = b.chart()?
+    assert plain.legend.is_none() && plain.category_axis.title == "" && plain.value_axis.title == "" && plain.value_axis.format == ""
+    assert !plain.plots[0].series[0].labels && shown_color(plain.plots[0].series[1].color) == "ff8000"
+    // The settings have to fit the chart.
+    for (change, expected) in [
+        (", 'colors': ['#FF0000', null, '#00FF00']", "more colors"), (", 'colors': ['red-ish']", "not a color"),
+        (", 'legend': 'above'", "none, top"), (", 'type': 'pie', 'x_title': 'Item'", "no axes"), ("", "Say what to change"),
+    ] { assert b.refused("{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1'$change}")?.contains(expected) }
+}
+
+test "every type takes colors and labels" {
+    for kind in ["column", "bar", "line", "area", "scatter"] {
+        let b = with_chart()?
+        b.change("'type': '$kind', 'x_title': 'Across', 'y_title': 'Up'")?
+        let before = b.file.version()
+        b.change("'colors': ['#112233'], 'labels': true")?
+        let own = b.chart()?
+        assert shown_color(own.plots[0].series[0].color) == "112233" && own.plots[0].series[0].labels
+        assert own.category_axis.title == "Across" && own.value_axis.title == "Up"
+        // Both titles come along to another type.
+        assert b.file.restore(before)
+        b.change("'type': 'bar'")?
+        let bar = b.chart()?
+        assert bar.category_axis.title == "Across" && bar.value_axis.title == "Up"
+    }
+    for kind in ["pie", "doughnut"] {
+        let b = with_chart()?
+        b.change("'type': '$kind', 'range': 'A1:B4'")?
+        let xml = b.text(CHART)?
+        let to = std.bytes.rfind(std.bytes.of_str(xml), std.bytes.of_str("</c:dPt>")) ?? 0
+        b.set_part(CHART, "${xml[0..xml.find("<c:dPt>")?]}${xml[to + "</c:dPt>".len()..xml.len()]}")
+        b.change("'colors': [null, null, '#112233'], 'labels': true")?
+        b.change("'colors': ['#445566']")?
+        let first = b.chart()?.plots[0].series[0].clone()
+        assert first.point_colors.len() == 2 && first.percent_labels
+        assert first.point_colors[0].at == 0 && shown_color(.Some(first.point_colors[0].color)) == "445566"
+        assert first.point_colors[1].at == 2 && shown_color(.Some(first.point_colors[1].color)) == "112233"
+    }
+}
+
+test "each part of a chart takes its own look" {
+    let b = with_chart()?
+    for fields in [
+        "'part': 'y_axis', 'min': 1, 'max': 100, 'log': 10, 'tick_labels': 'none', 'crosses': 'min'",
+        "'part': 'x_axis', 'reversed': true, 'rotation': 45, 'font': {'size': 8, 'bold': true}",
+        "'part': 'y_gridlines', 'line': '#00B050', 'line_width': 1.5, 'dash': 'dash'",
+        "'part': 'series', 'series': 2, 'type': 'line', 'axis': 'second', 'smooth': true, 'marker': 'diamond'",
+        "'part': 'series', 'add': true, 'text': 'Goal', 'values': [5, 6, 7]",
+        "'part': 'labels', 'series': 1, 'show': ['value'], 'position': 'outside_end'",
+        "'part': 'trendline', 'series': 1, 'add': true, 'type': 'moving_average', 'period': 2",
+        "'part': 'group', 'series': 1, 'gap': 40, 'overlap': 10", "'part': 'chart', 'style': 12, 'blanks': 'span', 'hidden_cells': true",
+    ] { b.format(fields)? }
+    let own = b.chart()?
+    let axis = own.value_axis.clone()
+    assert axis.min == .Some(1.0) && axis.max == .Some(100.0) && axis.log == .Some(10.0) && axis.bare && axis.gridlines
+    assert own.category_axis.reversed
+    assert own.plots.len() == 2 && own.plots[0].series.len() == 2 && !own.plots[0].secondary && own.plots[1].series.len() == 1 && own.plots[1].secondary
+    assert own.plots[0].gap == 40.0 && own.plots[0].series[0].labels && own.plots[0].series[1].name == "Goal" && own.plots[1].series[0].smooth
+    assert std.text.join(own.missing, ",") == "trendlines"
+    // Taken back, nothing of it is left.
+    for fields in [
+        "'part': 'y_axis', 'min': null, 'max': null, 'log': null, 'gridlines': false", "'part': 'trendline', 'series': 1, 'delete': true",
+        "'part': 'labels', 'series': 1, 'delete': true", "'part': 'series', 'series': 3, 'delete': true",
+    ] { b.format(fields)? }
+    let plain = b.chart()?
+    let left = plain.value_axis.clone()
+    assert left.min.is_none() && left.max.is_none() && left.log.is_none() && !left.gridlines
+    assert plain.missing.is_empty() && !plain.plots[0].series[0].labels
+    let count: u64 = 0
+    for i in 0..plain.plots.len() { count += plain.plots[i].series.len() }
+    assert count == 2
+}
+
+test "settings that a part does not have are refused" {
+    let b = with_chart()?
+    for (fields, expected) in [
+        ("'part': 'title', 'min': 3", "does not have all of these"), ("'part': 'roof'", "has no part \"roof\""),
+        ("'part': 'series', 'series': 9", "not a number 9"), ("'part': 'second_y_axis', 'min': 0", "does not have this axis"),
+        ("'part': 'labels', 'series': 1, 'position': 'left'", "cannot be there"), ("'part': 'chart', 'blanks': 'hole'", "gap, zero, or span"),
+    ] { assert b.refused("{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', $fields}")?.contains(expected) }
+}
+
+test "charts are made from lists of series" {
+    let b = budget()?
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Budget', 'type': 'bar', 'series': [{'name': 'Budget!D1', 'values': 'D2:D4'}], 'categories': 'A2:A4', 'at': 'F3'}, {'op': 'add_chart', 'sheet': 'Budget', 'type': 'pie', 'title': 'Share', 'series': [{'values': 'D2:D4'}], 'categories': 'A2:A4'}, {'op': 'add_chart', 'sheet': 'Budget', 'type': 'line', 'series': [{'name': 'Price', 'values': 'C2:C4', 'color': '#C00000'}, {'values': 'D2:D4'}], 'y_title': 'EUR', 'at': 'F20'}]")?
+    let sheet = b.reread()?.sheets[0].clone()
+    assert sheet.drawings.len() == 3
+    let bar = chart_in(sheet, "Chart 1")?
+    assert bar.plots[0].series[0].name == "Total" && std.text.join(bar.plots[0].series[0].categories, ",") == "Desk,Chair,Lamp"
+    assert values_text(bar.plots[0].series[0].values) == "201,200,20"
+    assert sheet.drawings[0].anchor.start.row == 2 && sheet.drawings[0].anchor.start.col == 5
+    let line = chart_in(sheet, "Chart 3")?
+    assert line.plots[0].series[0].name == "Price" && shown_color(line.plots[0].series[0].color) == "c00000" && line.value_axis.title == "EUR"
+    let _ = b.edit("[{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Chart 1'}]")?
+    assert b.reread()?.sheets[0].drawings.len() == 2
+}

@@ -1,0 +1,98 @@
+/// Series that move between the plots of a chart.
+namespace sheet_drawings
+
+struct TestArea { x: office_files.Xml, area: office_files.NodeId }
+
+fn plain_chart(kind: ChartKind) -> NewChart { NewChart { kind, title: .None, series: [] } }
+
+fn test_area(kinds: [(ChartKind, u64)]) -> TestArea fails { Error, office_files.Error } {
+    let x = office_files.Xml.parse("<c:chartSpace xmlns:c=\"$CHART_SPACE\" xmlns:a=\"$DRAWING_MAIN\"><c:chart><c:plotArea/></c:chart></c:chartSpace>", .Sheet)?
+    let area = x.path(x.root(), ["chart", "plotArea"]) ?? fail error("no area")
+    let order: u64 = 0
+    for (kind, count) in kinds {
+        let plot = added(mut x, plain_chart(kind).plot_text(0))?
+        x.append(area, plot)
+        for _ in 0..count {
+            let series = plain_series(mut x, kind, order)?
+            x.insert_ordered(plot, series, PLOT_ORDER)
+            order += 1
+        }
+    }
+    for first in [true, false] {
+        let axis = added(mut x, plain_chart(.Column).axis_text(first))?
+        x.append(area, axis)
+    }
+    TestArea { x, area }
+}
+
+fn TestArea.shape(t: TestArea) -> str {
+    let out: Vec<str> = []
+    for plot in plots_of(t.x, t.area) { out.push("${if kind_of(t.x, plot) is .Some(kind) { kind.name() } else { "?" }}:${t.x.all(plot, "ser").len()}") }
+    std.text.join(out, " ")
+}
+
+fn TestArea.kind_at(t: TestArea, nth: u64) -> str {
+    let plot = plot_with(t.x, t.area, nth) ?? return "-"
+    let kind = kind_of(t.x, plot) ?? return "?"
+    kind.name()
+}
+
+test "a series changes its axis and goes back" {
+    let t = test_area([(.Column, 3)])?
+    move_to_axis(mut t.x, t.area, 2, .Second)?
+    assert t.shape() == "column:2 column:1"
+    assert is_on_second(t.x, t.area, 2) && !is_on_second(t.x, t.area, 3)
+    assert axes_of(t.x, t.area).len() == 4
+    let second = axis_of(t.x, t.area, .{ is_values: true, is_second: true }) ?? fail error("no axis")
+    assert t.x.val(second, "axPos") == .Some("r") && t.x.val(second, "crosses") == .Some("max")
+    move_to_axis(mut t.x, t.area, 2, .First)?
+    assert t.shape() == "column:3"
+    assert axes_of(t.x, t.area).len() == 2
+}
+
+test "one series stays on the first axis" {
+    let t = test_area([(.Column, 1)])?
+    let is_refused = false
+    move_to_axis(mut t.x, t.area, 1, .Second) catch { Error { .. } => is_refused = true }
+    assert is_refused && t.shape() == "column:1"
+}
+
+test "a series becomes a line and keeps its number" {
+    let t = test_area([(.Column, 3)])?
+    move_to_kind(mut t.x, t.area, 1, "line")?
+    assert t.shape() == "column:2 line:1"
+    assert t.kind_at(1) == "line" && t.kind_at(2) == "column"
+    let is_refused = false
+    move_to_kind(mut t.x, t.area, 2, "pie") catch { Error { .. } => is_refused = true }
+    assert is_refused
+    remove_series(mut t.x, t.area, 1)
+    assert t.shape() == "column:2"
+}
+
+test "new series take the look of the plot" {
+    let t = test_area([(.Scatter, 0)])?
+    let plot = first_plot(t.x, t.area) ?? fail error("no plot")
+    draw_points(mut t.x, plot, PointLook { marks: .Some(false), lines: .Some(true), smooth: .Some(true) })?
+    assert add_series(mut t.x, t.area)? == 1 && add_series(mut t.x, t.area)? == 2
+    let series = series_of(t.x, t.area, 2) ?? fail error("no series")
+    assert t.x.val(series, "smooth") == .Some("1")
+    assert t.x.val(t.x.child(series, "marker") ?? fail error("no marker"), "symbol") == .Some("none")
+    assert t.x.path(series, ["spPr", "ln", "solidFill"]).is_some()
+    let problems: Vec<str> = []
+    check_tree(t.x, order_rules(), mut problems)
+    // The axes of this test are those of a chart with columns.
+    assert std.text.join(problems, "; ") == ""
+}
+
+test "bars are stacked" {
+    let t = test_area([(.Bar, 2)])?
+    let plot = first_plot(t.x, t.area) ?? fail error("no plot")
+    stack(mut t.x, plot, "percent")?
+    assert t.x.val(plot, "overlap") == .Some("100")
+    for (place, fits) in [("ctr", true), ("inEnd", true), ("inBase", true), ("outEnd", false)] { assert has_label_place(t.x, plot, place) == fits }
+    stack(mut t.x, plot, "none")?
+    assert t.x.val(plot, "grouping") == .Some("clustered") && t.x.child(plot, "overlap").is_none()
+    let is_refused = false
+    set_plot(mut t.x, plot, "holeSize", "50") catch { Error { .. } => is_refused = true }
+    assert is_refused
+}

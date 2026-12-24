@@ -1,0 +1,60 @@
+/// How each operation is written, for the models and people who write them.
+namespace sheet_drawings
+
+/// An operation, an example of it, and what else it can do.
+@derive(Eq, Show)
+pub struct Usage { pub op: str, pub example: str, pub more: str }
+
+/// The operations of this package.
+pub const USAGE: [Usage; 10] = [
+    Usage {
+        op: "add_chart"
+        example: "{\"op\":\"add_chart\",\"sheet\":\"Budget\",\"type\":\"column\",\"title\":\"Costs by month\",\"categories\":\"Budget!A2:A13\",\"series\":[{\"name\":\"Budget!B1\",\"values\":\"Budget!B2:B13\"}],\"at\":\"H2\",\"width\":480,\"height\":280}"
+        more: "Types: column, bar, line, area, pie, doughnut, scatter. Instead of \"series\" and \"categories\", \"range\" can name a block such as \"Budget!A1:C13\" with labels in its first column and names in its first row, or parts of it such as \"Budget!A1:A13,C1:C13\". An empty list for \"series\" makes a chart that gets its data later. Optional: name, x_title, y_title, legend (top, bottom, left, right, none), stacked, labels, number_format, a \"color\" for a series, and \"dx\" and \"dy\" for the distance from the corner of the cell. Sizes are in points."
+    },
+    Usage {
+        op: "change_chart"
+        example: "{\"op\":\"change_chart\",\"sheet\":\"Budget\",\"name\":\"Chart 1\",\"type\":\"line\",\"title\":\"Costs so far\",\"range\":\"Budget!A1:B13\"}"
+        more: "Give only what changes: \"type\", \"title\", \"x_title\", and \"y_title\" (null removes one), \"legend\", \"labels\" (true or false), \"number_format\", and the data as in add_chart. \"colors\" has one color for each series, or for each slice of a round chart, such as [\"#1F4E78\", null]; null keeps one. Everything else stays where the new type has it."
+    },
+    Usage {
+        op: "format_chart"
+        example: "{\"op\":\"format_chart\",\"sheet\":\"Budget\",\"name\":\"Chart 1\",\"part\":\"y_axis\",\"min\":0,\"max\":500,\"major\":100,\"number_format\":\"#,##0\"}"
+        more: "Changes one \"part\" of a chart. chart_area, plot_area, legend (\"place\"), title, x_title, y_title (\"text\"), and all other parts take \"fill\", \"line\", \"line_width\", \"dash\" (solid, dot, dash, dash_dot, long_dash), and \"font\" ({\"bold\",\"italic\",\"underline\",\"size\",\"color\",\"font\"}). x_axis, y_axis, second_x_axis, and second_y_axis also take \"min\", \"max\", \"major\", \"minor\", \"log\" (null means automatic), \"number_format\", \"reversed\", \"hidden\", \"gridlines\", \"minor_gridlines\", \"tick_labels\" (next_to, low, high, none), \"ticks\", \"minor_ticks\" (none, in, out, cross), \"crosses\" (a number, auto, min, max), and \"rotation\". x_gridlines and y_gridlines have a line. series needs \"series\" (1, 2, ...), or \"add\":true, and takes \"text\" (its name), \"values\" and \"categories\" (a range or a list), \"type\" (column, line, or area for this series alone), \"axis\" (first or second), \"smooth\", \"marker\", \"marker_size\", \"marker_fill\", and \"point\" for one point. labels needs \"series\" and takes \"show\" (any of value, category, series, percent, legend_key), \"position\", \"separator\", and \"number_format\". trendline needs \"series\" and \"add\":true or \"trendline\":1, and takes \"type\" (linear, exponential, logarithmic, polynomial, power, moving_average), \"order\", \"period\", \"forward\", \"backward\", \"intercept\", \"equation\", and \"r_squared\". group takes \"stacking\" (none, stacked, percent), \"gap\", \"overlap\", \"hole\", \"angle\", \"markers\", \"lines\", and \"smooth\" for all series of one type. \"delete\":true removes a series, its labels, or a trendline. chart takes \"style\" (1 to 48), \"blanks\" (gap, zero, or span for empty cells), and \"hidden_cells\" (whether they count)."
+    },
+    Usage {
+        op: "place_drawing"
+        example: "{\"op\":\"place_drawing\",\"sheet\":\"Budget\",\"name\":\"Chart 1\",\"at\":\"H4\",\"width\":520,\"height\":300}"
+        more: "Moves or resizes a chart, picture, or shape. \"dx\" and \"dy\" are points from the corner of the cell \"at\". Without \"at\" it stays where it is. When several have the same name, \"nth\" (1, 2, ...) says which one, also in change_chart and delete_drawing."
+    },
+    Usage {
+        op: "copy_drawing"
+        example: "{\"op\":\"copy_drawing\",\"sheet\":\"Budget\",\"name\":\"Chart 1\",\"to\":\"Notes!B2\"}"
+        more: "Puts another copy of a chart, picture, or shape on a sheet. A chart keeps showing the same cells. Without \"to\" it goes next to the original. \"from_file\" names another workbook to copy from; a chart then keeps its values and is linked to that file."
+    },
+    Usage {
+        op: "paste_drawing"
+        example: "{\"op\":\"paste_drawing\",\"at\":\"Budget!B2\",\"clip\":{}}"
+        more: ""
+    },
+    Usage {
+        op: "add_picture"
+        example: "{\"op\":\"add_picture\",\"sheet\":\"Budget\",\"path\":\"logo.png\",\"at\":\"H2\",\"width\":120,\"alt_text\":\"Company logo\"}"
+        more: "PNG, JPEG, GIF, BMP, TIFF, WebP, EMF, or WMF. Sizes are in points; with only one of \"width\" and \"height\" the other follows. Optional: \"name\", \"dx\", \"dy\"."
+    },
+    Usage {
+        op: "add_shape"
+        example: "{\"op\":\"add_shape\",\"sheet\":\"Budget\",\"type\":\"rounded_rectangle\",\"at\":\"H2\",\"width\":140,\"height\":40,\"text\":\"Check this\",\"fill\":\"#1F3864\",\"color\":\"#FFFFFF\"}"
+        more: "Types: rectangle, rounded_rectangle, oval, text_box, button, line, arrow, elbow, curve, right_arrow, left_arrow, up_arrow, down_arrow, star, callout, note, or a name of the file format such as chevron or flowChartDecision. Sizes are in points. Optional: \"name\", \"dx\", \"dy\", and the looks of change_shape."
+    },
+    Usage {
+        op: "change_shape"
+        example: "{\"op\":\"change_shape\",\"sheet\":\"Budget\",\"name\":\"Shape 1\",\"text\":\"Done\",\"fill\":\"#C6EFCE\",\"line\":\"none\"}"
+        more: "For shapes, text boxes, lines, pictures, charts, and groups; give only what changes. Text: text, font, size, bold, italic, underline, color, align (left, center, right, justify), valign. Look: fill, transparency (0 to 1), line, line_width, dash (solid, dash, dot, dashDot, sysDash, ...), start_arrow, end_arrow, rotation in degrees, flip_horizontal, flip_vertical. Place: at, dx, dy, width, height, order (front, back, forward, backward), placement (move_and_size, move, free). Also: new_name, type, hidden, alt_text, keep_ratio, link with link_tip, and macro, the name of the macro that a click runs. null removes a link or a macro. \"nth\" as in place_drawing."
+    },
+    Usage {
+        op: "delete_drawing"
+        example: "{\"op\":\"delete_drawing\",\"sheet\":\"Budget\",\"name\":\"Chart 1\"}"
+        more: "Removes a chart, picture, or shape."
+    },
+]

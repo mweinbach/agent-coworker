@@ -1,0 +1,231 @@
+/// The legend, axis titles, labels and colors of a chart that is there already.
+namespace sheet_drawings
+
+/// Colors in one call. A round chart has one for each slice.
+const MAX_COLORS: u64 = 500
+
+/// What changes about a whole chart. What is missing stays as it is, and `.Some(.None)` takes it away.
+struct ChartLook {
+    legend: Option<str> = .None
+    x_title: Option<Option<str>> = .None
+    y_title: Option<Option<str>> = .None
+    labels: Option<bool> = .None
+    /// For each series, or for each slice of a round chart.
+    colors: Vec<Option<str>> = []
+    number_format: Option<Option<str>> = .None
+}
+
+fn ChartLook.is_empty(look: ChartLook) -> bool {
+    for color in look.colors { if color.is_some() { return false } }
+    look.legend.is_none() && look.x_title.is_none() && look.y_title.is_none() && look.labels.is_none() && look.number_format.is_none()
+}
+
+/// Changes a chart. `body` is its element `chart`.
+fn ChartLook.apply(look: ChartLook, mut x: office_files.Xml, body: office_files.NodeId) fails { Error } {
+    if look.legend is .Some(place) { change_legend(mut x, body, place)? }
+    let area = x.child(body, "plotArea") ?? fail error("The chart is empty.")
+    let is_round = false
+    for plot in plots_of(x, area) { if is_round_plot(x.tag(plot)) { is_round = true } }
+    let axes = axes_of(x, area)
+    let (labels, values) = (chosen_axis(x, axes, false), chosen_axis(x, axes, true))
+    if look.x_title is .Some(text) { change_axis_title(mut x, labels ?? fail error("This chart has no axes to name."), text)? }
+    if look.y_title is .Some(text) { change_axis_title(mut x, values ?? fail error("This chart has no axes to name."), text)? }
+    let series = all_series(x, area)
+    if look.number_format is .Some(format) {
+        if values is .Some(axis) { set_axis_format(mut x, axis, format) }
+        for place in series {
+            let labels = x.child(place.series, "dLbls") ?? continue
+            if !is_switched_off(x, labels) { change_label_format(mut x, labels, format) }
+        }
+    }
+    if look.labels is .Some(on) { change_labels(mut x, area, on, look.number_format.clone() ?? .None)? }
+    if look.colors.len() > MAX_COLORS { fail error("There are too many colors.") }
+    let slices: Vec<u64> = if is_round { series.map { place => slice_count(x, place.series) } } else { [] }
+    for i in 0..look.colors.len() {
+        let .Some(given) = look.colors[i].clone() else { continue }
+        let color = needed_color(given)?
+        let is_known = false
+        if is_round {
+            for k in 0..series.len() {
+                if i >= slices[k] { continue }
+                is_known = true
+                let point = point_of(mut x, series[k].series, i)?
+                fill(mut x, x.ensure(point, "spPr", POINT_ORDER), color, SHAPE_ORDER)?
+            }
+        } else if i < series.len() {
+            is_known = true
+            color_series(mut x, series[i], color)?
+        }
+        if !is_known { fail error("\"colors\" has more colors than the chart has ${if is_round { "slices" } else { "series" }}.") }
+    }
+}
+
+/// The series as they come in the file.
+fn all_series(x: office_files.Xml, area: office_files.NodeId) -> Vec<SeriesPlace> {
+    let all: Vec<SeriesPlace> = []
+    for plot in plots_of(x, area) { for series in x.all(plot, "ser") { all.push(.{ plot, series }) } }
+    all
+}
+
+fn change_legend(mut x: office_files.Xml, body: office_files.NodeId, name: str) fails { Error } {
+    let place = match name {
+        "none" => {
+            x.remove_all(body, ["legend"])
+            return
+        }
+        "top" => "t"
+        "bottom" => "b"
+        "left" => "l"
+        "right" => "r"
+        _ => fail error("\"legend\" is none, top, bottom, left, or right.")
+    }
+    let .Some(own) = x.child(body, "legend") else {
+        let _ = insert_new(mut x, body, legend(place), CHART_ORDER)?
+        return
+    }
+    x.set_attr(x.ensure(own, "legendPos", LEGEND_ORDER), "val", place)
+    // A place that was chosen by hand would win over the side.
+    x.remove_all(own, ["layout"])
+}
+
+/// Whether an axis stands upright, so that its title is turned.
+fn is_upright(x: office_files.Xml, axis: office_files.NodeId) -> bool { is_one_of(x.val(axis, "axPos") ?? "", ["l", "r"]) }
+
+fn change_axis_title(mut x: office_files.Xml, axis: office_files.NodeId, text: Option<str>) fails { Error } {
+    set_title(mut x, axis, wanted_title(text), AXIS_ORDER, axis_title(is_upright(x, axis)))?
+}
+
+fn set_format(mut x: office_files.Xml, id: office_files.NodeId, format: str, is_linked: bool) {
+    x.set_attr(id, "formatCode", format)
+    x.set_attr(id, "sourceLinked", bit(is_linked))
+}
+
+/// Without a format, the numbers look as in their cells.
+fn set_axis_format(mut x: office_files.Xml, axis: office_files.NodeId, format: Option<str>) {
+    set_format(mut x, x.ensure(axis, "numFmt", AXIS_ORDER), format ?? "General", format.is_none())
+}
+
+/// Labels that were switched off have nothing else in them.
+fn is_switched_off(x: office_files.Xml, labels: office_files.NodeId) -> bool { has_on(x, labels, "delete") }
+
+fn change_label_format(mut x: office_files.Xml, labels: office_files.NodeId, format: Option<str>) {
+    x.remove_all(labels, ["numFmt"])
+    if format is .Some(own) { set_format(mut x, x.ensure(labels, "numFmt", LABELS_ORDER), own, false) }
+}
+
+fn change_labels(mut x: office_files.Xml, area: office_files.NodeId, on: bool, format: Option<str>) fails { Error } {
+    for plot in plots_of(x, area) {
+        x.remove_all(plot, ["dLbls"])
+        let is_round = is_round_plot(x.tag(plot))
+        for series in x.all(plot, "ser") {
+            if on {
+                if x.child(series, "dLbls") is .Some(labels) {
+                    if !is_switched_off(x, labels) {
+                        let is_shown = false
+                        for name in ["showVal", "showPercent", "showCatName", "showSerName"] { if has_on(x, labels, name) { is_shown = true } }
+                        if !is_shown { set_val(mut x, labels, if is_round { "showPercent" } else { "showVal" }, LABELS_ORDER, .Some("1")) }
+                        continue
+                    }
+                }
+            }
+            x.remove_all(series, ["dLbls"])
+            if on { let _ = insert_new(mut x, series, if is_round { label_settings(true, .None) } else { label_settings(false, format) }, SERIES_ORDER)? }
+        }
+    }
+}
+
+/// Gives a shape, a line or letters one color. The other settings stay.
+fn fill(mut x: office_files.Xml, holder: office_files.NodeId, color: str, order: [str]) fails { Error } {
+    remove_fills(mut x, holder)
+    let _ = insert_new(mut x, holder, solid(color), order)?
+}
+
+/// A line inside a shape, which is made when it is missing.
+fn line_of(mut x: office_files.Xml, shape: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    if x.child(shape, "ln") is .Some(line) { return line }
+    insert_new(mut x, shape, "<a:ln/>", SHAPE_ORDER)?
+}
+
+/// Whether the points of a plot are joined by lines.
+fn is_line_plot(name: str) -> bool { is_one_of(name, ["lineChart", "line3DChart", "stockChart", "scatterChart", "radarChart"]) }
+
+fn color_series(mut x: office_files.Xml, place: SeriesPlace, color: str) fails { Error } {
+    let shape = x.ensure(place.series, "spPr", SERIES_ORDER)
+    if !is_line_plot(x.tag(place.plot)) { return fill(mut x, shape, color, SHAPE_ORDER)? }
+    let line = line_of(mut x, shape)?
+    // Points without a line between them stay that way.
+    if x.child(line, "noFill").is_none() { fill(mut x, line, color, LINE_ORDER)? }
+    let marker = x.child(place.series, "marker") ?? return
+    if (x.val(marker, "symbol") ?? "") == "none" { return }
+    let own = x.ensure(marker, "spPr", MARKER_ORDER)
+    fill(mut x, own, color, SHAPE_ORDER)?
+    let edge = x.child(own, "ln") ?? return
+    if x.child(edge, "noFill").is_none() { fill(mut x, edge, color, LINE_ORDER)? }
+}
+
+/// The number of values of a series, as the chart keeps it.
+fn slice_count(x: office_files.Xml, series: office_files.NodeId) -> u64 {
+    let values = x.child(series, "val") ?? return 0
+    let count: u64 = 0
+    for own in x.find_all(values, "ptCount") { count = std.num.max(count, x.whole(own, "val") ?? 0) }
+    count
+}
+
+/// The child for one point, by its number from zero.
+fn with_number(x: office_files.Xml, holder: office_files.NodeId, tag: str, index: u64) -> Option<office_files.NodeId> {
+    let at = x.first_element(holder)
+    while at is .Some(id) {
+        if x.is(id, tag) { if number_in(x, id, "idx") is .Some(own) { if own == index { return at } } }
+        at = x.next_element(id)
+    }
+    .None
+}
+
+/// The settings of one point, which are made when they are missing. They are listed in the order of the points.
+fn point_of(mut x: office_files.Xml, series: office_files.NodeId, index: u64) -> office_files.NodeId fails { Error } {
+    if with_number(x, series, "dPt", index) is .Some(own) { return own }
+    let point = added(mut x, "<c:dPt>${val("idx", "$index")}${val("bubble3D", "0")}</c:dPt>")?
+    for later in x.all(series, "dPt") {
+        if (number_in(x, later, "idx") ?? 0) > index {
+            x.insert_before(later, point)
+            return point
+        }
+    }
+    x.insert_ordered(series, point, SERIES_ORDER)
+    point
+}
+
+/// The text of a title that has something to show.
+fn wanted_title(text: Option<str>) -> Option<str> {
+    let own = sheet_model.trim(text?)
+    if own == "" { .None } else { .Some("$own") }
+}
+
+/// Writes or removes the title of a chart or an axis. The look of the one that it had stays, and a new one gets `look`.
+fn set_title(mut x: office_files.Xml, holder: office_files.NodeId, text: Option<str>, order: [str], look: TitleLook) fails { Error } {
+    let .Some(words) = text else {
+        x.remove_all(holder, ["title"])
+        return
+    }
+    let old = x.path(holder, ["title", "tx", "rich"])
+    if old is .Some(rich) { if x.path(rich, ["p", "r", "t"]).is_none() { old = .None } }
+    let .Some(rich) = old else {
+        x.remove_all(holder, ["title"])
+        let _ = insert_new(mut x, holder, title(words, look), order)?
+        return
+    }
+    let paragraphs = x.all(rich, "p")
+    for i in 1..paragraphs.len() { x.detach(paragraphs[i]) }
+    let first = x.child(paragraphs[0], "r")
+    for part in x.elements(paragraphs[0]) {
+        if x.is(part, "fld") || x.is(part, "br") || (x.is(part, "r") && first != .Some(part)) { x.detach(part) }
+    }
+    if x.path(paragraphs[0], ["r", "t"]) is .Some(own) { x.set_text(own, words) }
+}
+
+/// Changes the title of a chart, whose element is `body`.
+fn change_chart_title(mut x: office_files.Xml, body: office_files.NodeId, text: Option<str>) fails { Error } {
+    let words = wanted_title(text)
+    set_title(mut x, body, words, CHART_ORDER, CHART_TITLE)?
+    set_val(mut x, body, "autoTitleDeleted", CHART_ORDER, flag(words.is_none()))
+}

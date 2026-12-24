@@ -1,0 +1,167 @@
+/// Files and requests that somebody made to do harm, or that were damaged.
+namespace sheet_drawings
+
+const EVERY_OP: [str; 22] = [
+    "{'op': 'add_chart', 'sheet': 'Budget', 'type': 'line', 'range': 'A1:C4'}",
+    "{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'type': 'bar', 'labels': true, 'colors': ['#112233']}",
+    "{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'range': 'A1:D4', 'title': 'x', 'x_title': 'y', 'legend': 'top', 'number_format': '0.0'}",
+    "{'op': 'change_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'type': 'pie', 'range': 'A1:B4'}",
+    "{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'series', 'series': 2, 'type': 'line', 'axis': 'second', 'smooth': true}",
+    "{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'series', 'add': true, 'values': [1, 2]}",
+    "{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'series', 'series': 1, 'point': 2, 'fill': '#112233'}",
+    "{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'labels', 'series': 1, 'show': ['value'], 'font': {'size': 8}}",
+    "{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'trendline', 'series': 1, 'add': true, 'forward': 2}",
+    "{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'y_axis', 'min': 1, 'gridlines': true, 'line': '#112233', 'crosses': 5}",
+    "{'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'group', 'stacking': 'percent', 'gap': 5}",
+    "{'op': 'place_drawing', 'sheet': 'Budget', 'name': 'Chart 1', 'at': 'C3', 'width': 100}",
+    "{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Chart 1'}", "{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Flow', 'to': 'Notes!A1'}",
+    "{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Logo'}", "{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Chart 1'}",
+    "{'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Logo'}", "{'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'A1', 'text': 'x', 'link': 'https://a.b'}",
+    "{'op': 'change_shape', 'sheet': 'Budget', 'name': 'Box', 'text': 'a', 'fill': '#112233', 'line_width': 2, 'rotation': 5, 'link': 'https://a.b', 'font': 'Arial'}",
+    "{'op': 'change_shape', 'sheet': 'Budget', 'name': 'Box', 'type': 'sun', 'transparency': 0.5, 'placement': 'free', 'keep_ratio': true}",
+    "{'op': 'change_shape', 'sheet': 'Budget', 'name': 'Logo', 'order': 'back', 'alt_text': 'x', 'new_name': 'y'}",
+    "{'op': 'change_shape', 'sheet': 'Budget', 'name': 'Flow', 'order': 'front', 'at': 'D4'}",
+]
+
+/// Damages one part, does every operation with it, and asks that each of them leaves a file that can be read, or nothing changed.
+fn check_damaged(part: str, seed: u64, rounds: u64) needs { std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error, drawing_raster.Error } {
+    let b = full_book()?
+    let _ = b.edit("[{'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'F20', 'name': 'Box', 'text': 'Hi'}]")?
+    let whole = b.text(part)?
+    let random = TestRandom { seed }
+    let good: u64 = 0
+    let start = b.file.version()
+    for _ in 0..rounds {
+        b.file.package.set(part, random.broken(std.bytes.of_str(whole), 3))
+        let before = b.file.version()
+        let bytes = b.file.save()?
+        let is_whole = true
+        let _ = state_of(bytes) catch {
+            office_files.Error { .. } => {
+                is_whole = false
+                ""
+            }
+        }
+        for i in 0..EVERY_OP.len {
+            let op = std.json.Value.parse(EVERY_OP[i].replace("'", "\"")) catch { std.json.Bad { .. } => fail error("not JSON") }
+            let is_done = true
+            let _ = b.step(op, no_data()) catch {
+                Error { .. } => {
+                    is_done = false
+                    ""
+                }
+            }
+            if is_done {
+                good += 1
+                let now = b.file.save()?
+                if is_whole { let _ = state_of(now)? }
+            } else { assert b.file.save()? == bytes }
+            assert b.file.restore(before)
+        }
+        assert b.file.restore(start)
+    }
+    assert good > rounds
+}
+
+test "damaged charts" { check_damaged(CHART, 5, 60)? }
+
+test "more damaged charts" { check_damaged(CHART, 77, 60)? }
+
+test "damaged drawings" { check_damaged(DRAWING, 5, 60)? }
+
+test "more damaged drawings" { check_damaged(DRAWING, 78, 60)? }
+
+test "damaged relations and types" {
+    check_damaged("xl/drawings/_rels/drawing1.xml.rels", 6, 30)?
+    check_damaged("[Content_Types].xml", 7, 20)?
+}
+
+/// Each field of each operation with values of all sorts and sizes.
+fn check_fields_with_all(from: u64, step: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, sheet_files.Error, office_files.Error, std.sys.IoError, std.Malformed, std.json.Bad, NotFound } {
+    let all = office_fixtures.json("$CASES/wrong_fields.json")?
+    let values = all.at(0)?.get("values")?
+    let b = open_book("base")?
+    let before = b.file.version()
+    let done: u64 = 0
+    for i in 1..all.len() {
+        let own = all.at_view(i) ?? continue
+        if own.len() != 3 || i % step != from { continue }
+        let least = own.at_view(0) ?? continue
+        let op = with_field(with_field(least, "sheet", .Str { value: "Budget" }), "name", .Str { value: if text_in(least, "op").ends_with("chart") { "Chart 1" } else { "Box" } })
+        if text_in(least, "op") == "add_chart" { op = with_field(op, "range", .Str { value: "A1:C4" }) }
+        let parts = if text_in(least, "op") == "format_chart" { "series labels trendline group title legend y_axis chart y_gridlines" } else { "x" }
+        for part in parts.split(" ") {
+            let whole = op.clone()
+            if part != "x" {
+                whole = with_field(whole, "part", .Str { value: part.clone() })
+                if part == "series" || part == "labels" || part == "trendline" { whole = with_field(whole, "series", std.json.Value.from_u64(1)) }
+                if part == "trendline" { whole = with_field(whole, "add", .Bool { value: true }) }
+            }
+            for k in 0..values.len() {
+                let _ = b.step(with_field(whole, json_text(own, 1), values.at_view(k) ?? continue), no_data()) catch { Error { .. } => continue }
+                done += 1
+                if (done + k) % 7 == 0 { assert problems_of(b.file.save()?)? == "" }
+                assert b.file.restore(before)
+            }
+        }
+    }
+    assert done > 100
+}
+
+test "wild values in every field" { provide { std.sys.Host } { check_fields_with_all(0, 2)? } }
+
+test "more wild values in every field" { provide { std.sys.Host } { check_fields_with_all(1, 2)? } }
+
+test "a chart with very many series and points" {
+    let b = with_chart()?
+    let xml = b.text(CHART)?
+    let from = xml.find("<c:ser>")?
+    let to = std.bytes.rfind(std.bytes.of_str(xml), b"</c:ser>") ?? 0
+    let out = std.bytes.Bytes.new()
+    out.push_str("${xml[0..from]}")
+    for i in 0..20_000 { out.push_str("<c:ser><c:idx val=\"$i\"/><c:order val=\"$i\"/><c:val><c:numRef><c:f>Budget!$$B$$2:$$B$$4</c:f></c:numRef></c:val></c:ser>") }
+    out.push_str("<c:ser><c:idx val=\"20000\"/><c:order val=\"20000\"/><c:val><c:numRef><c:f>Budget!$$A:$$XFD</c:f><c:numCache><c:ptCount val=\"4294967295\"/>")
+    for i in 0..100_000 { out.push_str("<c:pt idx=\"$i\"><c:v>$i</c:v></c:pt>") }
+    out.push_str("</c:numCache></c:numRef></c:val></c:ser>${xml[to + 8..xml.len()]}")
+    b.set_part(CHART, out.to_str()?)
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    let before = b.file.version()
+    for i in 0..12 {
+        let op = std.json.Value.parse(EVERY_OP[i].replace("'", "\""))?
+        let words = b.step(op, no_data()) catch { Error { message } => message }
+        assert words != ""
+        assert b.file.restore(before)
+    }
+}
+
+test "groups in groups in groups" {
+    let b = full_book()?
+    let xml = b.text(DRAWING)?
+    let deep = ""
+    for i in 0..200 { deep.push("<xdr:grpSp><xdr:nvGrpSpPr><xdr:cNvPr id=\"${100 + i}\" name=\"G\"/><xdr:cNvGrpSpPr/></xdr:nvGrpSpPr><xdr:grpSpPr/>") }
+    for _ in 0..200 { deep.push("</xdr:grpSp>") }
+    b.set_part(DRAWING, xml.replace("<xdr:grpSpPr/><xdr:sp macro", "<xdr:grpSpPr/>$deep<xdr:sp macro"))
+    let _ = b.edit("[{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Flow'}, {'op': 'change_shape', 'sheet': 'Budget', 'name': 'Flow', 'at': 'A1', 'alt_text': 'x'}, {'op': 'delete_drawing', 'sheet': 'Budget', 'name': 'Flow'}]")?
+    // The trees of parts end at a depth, so no text can go deeper.
+    let endless = ""
+    for _ in 0..100_000 { endless.push("<xdr:grpSp>") }
+    b.set_part(DRAWING, xml.replace("<xdr:grpSpPr/>", "<xdr:grpSpPr/>$endless"))
+    assert b.refused("{'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Flow'}")? != ""
+}
+
+test "pictures that are damaged" {
+    let b = budget()?
+    let whole = picture_of(90, 40, 30)?
+    let random = TestRandom { seed: 3 }
+    let before = b.file.version()
+    let made: u64 = 0
+    for _ in 0..200 {
+        let data = std.enc.base64_str(random.broken(whole, 4), .Standard)
+        let op = std.json.Value.parse("{\"op\":\"add_picture\",\"at\":\"Budget!A1\",\"data\":\"$data\"}")?
+        let _ = b.step(op, no_data()) catch { Error { .. } => continue }
+        made += 1
+        assert problems_of(b.file.save()?)? == ""
+        assert b.file.restore(before)
+    }
+    assert made > 0
+}

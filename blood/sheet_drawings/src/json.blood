@@ -1,0 +1,524 @@
+/// Reads requests from JSON. Wrong fields give the same errors as in Rust, where serde makes them.
+namespace sheet_drawings
+
+/// What a field holds.
+@derive(Copy, Eq)
+enum Wants { Text, TextOrNull, Texts, TextsOrNull, Float, Bool, Place, Small, Signed, Any, Series, OneSeries, Font, Look, Clip, Links, Link, Parts, Part, Source, Target, Base64 }
+
+/// Whether a field has to be there.
+@derive(Copy, Eq)
+enum Need {
+    /// It can be missing or `null`.
+    Optional
+    Needed
+    /// It has a usual value when it is missing, but `null` isn't one.
+    Usual
+}
+
+struct Field { name: str, wants: Wants, need: Need = .Optional }
+
+const ADD_CHART: [Field; 18] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text }, .{ name: "type", wants: .Text, need: .Needed },
+    .{ name: "range", wants: .Text }, .{ name: "series", wants: .Series }, .{ name: "categories", wants: .Text },
+    .{ name: "title", wants: .Text }, .{ name: "x_title", wants: .Text }, .{ name: "y_title", wants: .Text }, .{ name: "at", wants: .Text },
+    .{ name: "dx", wants: .Float, need: .Usual }, .{ name: "dy", wants: .Float, need: .Usual }, .{ name: "width", wants: .Float },
+    .{ name: "height", wants: .Float }, .{ name: "legend", wants: .Text }, .{ name: "stacked", wants: .Bool, need: .Usual },
+    .{ name: "labels", wants: .Bool, need: .Usual }, .{ name: "number_format", wants: .Text },
+]
+const CHANGE_CHART: [Field; 14] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Needed }, .{ name: "nth", wants: .Place },
+    .{ name: "type", wants: .Text }, .{ name: "title", wants: .Text }, .{ name: "range", wants: .Text }, .{ name: "series", wants: .Series },
+    .{ name: "categories", wants: .Text }, .{ name: "legend", wants: .Text }, .{ name: "x_title", wants: .Text },
+    .{ name: "y_title", wants: .Text }, .{ name: "labels", wants: .Bool }, .{ name: "colors", wants: .TextsOrNull },
+    .{ name: "number_format", wants: .Text },
+]
+const FORMAT_CHART: [Field; 61] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Usual }, .{ name: "nth", wants: .Place },
+    .{ name: "part", wants: .Text, need: .Usual }, .{ name: "series", wants: .Place }, .{ name: "point", wants: .Place },
+    .{ name: "trendline", wants: .Place }, .{ name: "add", wants: .Bool, need: .Usual }, .{ name: "delete", wants: .Bool, need: .Usual },
+    .{ name: "text", wants: .Text }, .{ name: "fill", wants: .Text }, .{ name: "line", wants: .Text }, .{ name: "line_width", wants: .Float },
+    .{ name: "dash", wants: .Text }, .{ name: "font", wants: .Font }, .{ name: "rotation", wants: .Signed }, .{ name: "overlay", wants: .Bool },
+    .{ name: "place", wants: .Text }, .{ name: "hidden", wants: .Bool }, .{ name: "min", wants: .Float }, .{ name: "max", wants: .Float },
+    .{ name: "major", wants: .Float }, .{ name: "minor", wants: .Float }, .{ name: "log", wants: .Float }, .{ name: "reversed", wants: .Bool },
+    .{ name: "number_format", wants: .Text }, .{ name: "gridlines", wants: .Bool }, .{ name: "minor_gridlines", wants: .Bool },
+    .{ name: "tick_labels", wants: .Text }, .{ name: "ticks", wants: .Text }, .{ name: "minor_ticks", wants: .Text },
+    .{ name: "crosses", wants: .Any }, .{ name: "values", wants: .Any }, .{ name: "categories", wants: .Any }, .{ name: "type", wants: .Text },
+    .{ name: "axis", wants: .Text }, .{ name: "smooth", wants: .Bool }, .{ name: "marker", wants: .Text },
+    .{ name: "marker_size", wants: .Small }, .{ name: "marker_fill", wants: .Text }, .{ name: "show", wants: .Texts },
+    .{ name: "position", wants: .Text }, .{ name: "separator", wants: .Text }, .{ name: "order", wants: .Small },
+    .{ name: "period", wants: .Small }, .{ name: "forward", wants: .Float }, .{ name: "backward", wants: .Float },
+    .{ name: "intercept", wants: .Float }, .{ name: "equation", wants: .Bool }, .{ name: "r_squared", wants: .Bool },
+    .{ name: "stacking", wants: .Text }, .{ name: "gap", wants: .Small }, .{ name: "overlap", wants: .Signed },
+    .{ name: "hole", wants: .Small }, .{ name: "angle", wants: .Small }, .{ name: "vary_colors", wants: .Bool },
+    .{ name: "markers", wants: .Bool }, .{ name: "lines", wants: .Bool },
+    .{ name: "style", wants: .Small }, .{ name: "blanks", wants: .Text }, .{ name: "hidden_cells", wants: .Bool },
+]
+const PLACE_DRAWING: [Field; 8] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Needed }, .{ name: "nth", wants: .Place }, .{ name: "at", wants: .Text },
+    .{ name: "dx", wants: .Float }, .{ name: "dy", wants: .Float }, .{ name: "width", wants: .Float }, .{ name: "height", wants: .Float },
+]
+const COPY_DRAWING: [Field; 7] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Needed }, .{ name: "nth", wants: .Place }, .{ name: "to", wants: .Text },
+    .{ name: "dx", wants: .Float }, .{ name: "dy", wants: .Float }, .{ name: "from_file", wants: .Text },
+]
+const PASTE_DRAWING: [Field; 5] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "at", wants: .Text, need: .Needed }, .{ name: "dx", wants: .Float }, .{ name: "dy", wants: .Float },
+    .{ name: "clip", wants: .Clip, need: .Needed },
+]
+const ADD_PICTURE: [Field; 10] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "at", wants: .Text, need: .Needed }, .{ name: "dx", wants: .Float }, .{ name: "dy", wants: .Float },
+    .{ name: "width", wants: .Float }, .{ name: "height", wants: .Float }, .{ name: "name", wants: .Text }, .{ name: "alt_text", wants: .Text },
+    .{ name: "data", wants: .Text }, .{ name: "path", wants: .Text },
+]
+/// All other fields of an operation with a shape are about its look.
+const ADD_SHAPE: [Field; 8] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "type", wants: .Text, need: .Needed }, .{ name: "at", wants: .Text, need: .Needed },
+    .{ name: "dx", wants: .Float }, .{ name: "dy", wants: .Float }, .{ name: "width", wants: .Float }, .{ name: "height", wants: .Float },
+    .{ name: "name", wants: .Text },
+]
+const CHANGE_SHAPE: [Field; 11] = [
+    .{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Needed }, .{ name: "nth", wants: .Place },
+    .{ name: "new_name", wants: .Text }, .{ name: "type", wants: .Text }, .{ name: "order", wants: .Text }, .{ name: "at", wants: .Text },
+    .{ name: "dx", wants: .Float }, .{ name: "dy", wants: .Float }, .{ name: "width", wants: .Float }, .{ name: "height", wants: .Float },
+]
+const LOOK: [Field; 26] = [
+    .{ name: "text", wants: .Text }, .{ name: "font", wants: .Text }, .{ name: "size", wants: .Float }, .{ name: "bold", wants: .Bool },
+    .{ name: "italic", wants: .Bool }, .{ name: "underline", wants: .Bool }, .{ name: "color", wants: .Text }, .{ name: "align", wants: .Text },
+    .{ name: "valign", wants: .Text }, .{ name: "fill", wants: .Text }, .{ name: "transparency", wants: .Float }, .{ name: "line", wants: .Text },
+    .{ name: "line_width", wants: .Float }, .{ name: "dash", wants: .Text }, .{ name: "start_arrow", wants: .Bool },
+    .{ name: "end_arrow", wants: .Bool }, .{ name: "rotation", wants: .Float }, .{ name: "flip_horizontal", wants: .Bool },
+    .{ name: "flip_vertical", wants: .Bool }, .{ name: "hidden", wants: .Bool }, .{ name: "alt_text", wants: .Text },
+    .{ name: "macro", wants: .Text }, .{ name: "link", wants: .Text }, .{ name: "link_tip", wants: .Text }, .{ name: "placement", wants: .Text },
+    .{ name: "keep_ratio", wants: .Bool },
+]
+const DELETE_DRAWING: [Field; 3] = [.{ name: "sheet", wants: .Text }, .{ name: "name", wants: .Text, need: .Needed }, .{ name: "nth", wants: .Place }]
+const SERIES: [Field; 3] = [.{ name: "name", wants: .Text }, .{ name: "values", wants: .Text, need: .Needed }, .{ name: "color", wants: .Text }]
+const FONT: [Field; 6] = [
+    .{ name: "bold", wants: .Bool }, .{ name: "italic", wants: .Bool }, .{ name: "underline", wants: .Bool }, .{ name: "size", wants: .Float },
+    .{ name: "color", wants: .Text }, .{ name: "font", wants: .Text },
+]
+const CLIP: [Field; 7] = [
+    .{ name: "name", wants: .Text, need: .Needed }, .{ name: "anchor", wants: .Text, need: .Needed },
+    .{ name: "width", wants: .Float, need: .Needed }, .{ name: "height", wants: .Float, need: .Needed },
+    .{ name: "links", wants: .Links, need: .Needed }, .{ name: "parts", wants: .Parts, need: .Needed }, .{ name: "source", wants: .Source },
+]
+const LINK: [Field; 3] = [
+    .{ name: "id", wants: .Text, need: .Needed }, .{ name: "kind", wants: .Text, need: .Needed }, .{ name: "target", wants: .Target, need: .Needed },
+]
+const PART: [Field; 4] = [
+    .{ name: "name", wants: .Text, need: .Needed }, .{ name: "content_type", wants: .Text, need: .Needed },
+    .{ name: "data", wants: .Base64, need: .Needed }, .{ name: "links", wants: .Links, need: .Needed },
+]
+const SOURCE: [Field; 2] = [.{ name: "address", wants: .Text, need: .Needed }, .{ name: "sheets", wants: .Texts, need: .Needed }]
+
+/// A number as Rust writes it: whole ones without a point only when they were written so.
+fn number_words(v: std.json.Value) -> str {
+    let text = v.encode()
+    if !(text.contains(".") || text.contains("e") || text.contains("E")) { return if text == "-0" { "-0.0" } else { text } }
+    let own = v.as_f64() ?? 0.0
+    float_words(own)
+}
+
+/// The shortest digits of a number, with a point or an exponent.
+fn float_words(value: f64) -> str {
+    let text = "$value"
+    let size = std.f64.abs(value)
+    if size != 0.0 && (size >= 1.0e16 || size < 1.0e-5) { return with_exponent(text) }
+    let plain = without_exponent(text)
+    if plain.contains(".") { plain } else { "$plain.0" }
+}
+
+/// The digits of a number without its sign and point, and where the point is among them.
+struct Digits { minus: bool, digits: str, point: i64 }
+
+fn digits_of(text: str) -> Digits {
+    let d = Digits { minus: false, digits: "", point: 0 }
+    let has_point = false
+    let power: i64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '-' && i == 0 { d.minus = true } else if c == '.' { has_point = true } else if c == 'e' || c == 'E' {
+            power = std.num.parse_i64("${text[i + 1..text.len()]}".replace("+", "")) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            break
+        } else {
+            if !has_point { d.point += 1 }
+            d.digits.push("${text[i..i + 1]}")
+        }
+    }
+    d.point += power
+    let zeros: u64 = 0
+    while zeros + 1 < d.digits.len() && d.digits.byte(zeros) == '0' { zeros += 1 }
+    d.digits = "${d.digits[zeros..d.digits.len()]}"
+    d.point -= zeros.to_i64()
+    let end = d.digits.len()
+    while end > 1 && d.digits.byte(end - 1) == '0' { end -= 1 }
+    d.digits = "${d.digits[0..end]}"
+    d
+}
+
+fn with_exponent(text: str) -> str {
+    let d = digits_of(text)
+    let more = if d.digits.len() > 1 { ".${d.digits[1..d.digits.len()]}" } else { "" }
+    "${if d.minus { "-" } else { "" }}${d.digits[0..1]}${more}e${if d.point > 0 { "+" } else { "" }}${d.point - 1}"
+}
+
+fn without_exponent(text: str) -> str {
+    let d = digits_of(text)
+    let sign = if d.minus { "-" } else { "" }
+    let count = d.digits.len().to_i64()
+    if d.digits == "0" { return "${sign}0.0" }
+    if d.point <= 0 { return "${sign}0.${"0".repeat((-d.point).to_u64())}${d.digits}" }
+    if d.point >= count { return "$sign${d.digits}${"0".repeat((d.point - count).to_u64())}" }
+    let at = d.point.to_u64()
+    "$sign${d.digits[0..at]}.${d.digits[at..d.digits.len()]}"
+}
+
+/// What JSON is, in a message.
+fn json_words(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { value } => "boolean `$value`"
+        .Number { .. } => {
+            let text = v.encode()
+            if v.as_u64().is_some() || v.as_i64().is_some() { "integer `$text`" } else { "floating point `${float_words(v.as_f64() ?? 0.0)}`" }
+        }
+        .Str { value } => "string ${in_quotes(value)}"
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+/// A text as Rust shows it for people who look for errors.
+fn in_quotes(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            0 => out.push("\\0")
+            _ => {
+                if c < 32 || c == 127 { out.push("\\u{${short_hex(c)}}") } else { std.text.push_char(mut out, c) }
+            }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+fn short_hex(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let low = (c & 15).to_u64()
+    "${if c >= 32 { "7" } else if c >= 16 { "1" } else { "" }}${digits[low..low + 1]}"
+}
+
+fn wrong_type(v: std.json.Value, wanted: str) -> Error { error("invalid type: ${json_words(v)}, expected $wanted") }
+
+/// Checks a whole number, as each of Rust's types for them does.
+fn check_whole(v: std.json.Value, wanted: str, low: i64, high: u64) fails { Error } {
+    if v.as_u64() is .Some(own) { if own <= high { return } } else if v.as_i64() is .Some(own) { if own >= low { return } } else { fail wrong_type(v, wanted) }
+    fail error("invalid value: integer `${v.encode()}`, expected $wanted")
+}
+
+fn check_list(v: std.json.Value, wants: Wants) fails { Error } {
+    if !v.is_array() { fail wrong_type(v, "a sequence") }
+    for i in 0..v.len() { if v.at_view(i) is .Some(own) { wants.check(own)? } }
+}
+
+fn check_text(v: std.json.Value) fails { Error } { if !v.is_str() { fail wrong_type(v, "a string") } }
+
+fn Wants.check(wants: Wants, v: std.json.Value) fails { Error } {
+    match wants {
+        .Any => {}
+        .Text => check_text(v)?
+        .Float => { if v.as_f64().is_none() { fail wrong_type(v, "f64") } }
+        .Bool => { if !v.is_bool() { fail wrong_type(v, "a boolean") } }
+        .Place => check_whole(v, "usize", 0, std.u64.MAX)?
+        .Small => check_whole(v, "u32", 0, 4_294_967_295)?
+        .Signed => check_whole(v, "i32", -2_147_483_648, 2_147_483_647)?
+        .Texts => check_list(v, .Text)?
+        .TextsOrNull => check_list(v, .TextOrNull)?
+        .TextOrNull => { if !v.is_null() { check_text(v)? } }
+        .Series => check_list(v, .OneSeries)?
+        .OneSeries => check_fields(v, "SeriesSpec", SERIES)?
+        .Font => check_fields(v, "FontChange", FONT)?
+        .Look => check_fields(v, "ShapeLook", LOOK)?
+        .Clip => check_fields(v, "DrawingClip", CLIP)?
+        .Links => check_list(v, .Link)?
+        .Link => check_fields(v, "Link", LINK)?
+        .Parts => check_list(v, .Part)?
+        .Part => check_fields(v, "Part", PART)?
+        .Source => check_fields(v, "Source", SOURCE)?
+        .Target => check_target(v)?
+        .Base64 => {
+            check_text(v)?
+            let _ = std.enc.base64_decode_vec(std.bytes.of_str(v.as_str() ?? ""), .Standard) catch { std.Malformed { .. } => fail error("not valid base64") }
+        }
+    }
+}
+
+fn check_target(v: std.json.Value) fails { Error } {
+    let own: Option<str> = .None
+    if v is .Object { keys, .. } {
+        if keys.len() != 1 { fail error("invalid value: map, expected map with a single key") }
+        own = .Some(keys[0].clone())
+    } else if v.as_str() is .Some(name) { own = .Some(name) }
+    let name = own ?? fail wrong_type(v, "string or map")
+    if !is_one_of(name, ["part", "outside", "place"]) { fail error("unknown variant ${ticked(name)}, expected `part` or `outside`") }
+    let value = v.get_view(name) ?? fail error("invalid type: unit variant, expected newtype variant")
+    if name == "part" { check_whole(value, "usize", 0, std.u64.MAX)? } else { check_text(value)? }
+}
+
+fn ticked(name: str) -> str { "`$name`" }
+
+fn index_of(name: str, fields: [Field]) -> Option<u64> {
+    for i in 0..fields.len { if fields[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn unknown_field(name: str, fields: [Field]) -> Error {
+    let names: Vec<str> = []
+    for i in 0..fields.len { names.push(ticked(fields[i].name)) }
+    error("unknown field ${ticked(name)}, expected one of ${std.text.join(names, ", ")}")
+}
+
+fn check_fields(v: std.json.Value, name: str, fields: [Field]) fails { Error } {
+    let .Object { keys, .. } = v else { fail wrong_type(v, "struct $name") }
+    let all: Vec<str> = []
+    for i in 0..keys.len() { all.push(keys[i].clone()) }
+    check_given(v, move all, fields)?
+}
+
+/// Checks the fields, and then for what is missing.
+fn check_given(v: std.json.Value, move names: Vec<str>, fields: [Field]) fails { Error } {
+    check_names(v, move names, fields)?
+    for i in 0..fields.len {
+        if fields[i].need == .Needed && v.get_view(fields[i].name).is_none() { fail error("missing field ${ticked(fields[i].name)}") }
+    }
+}
+
+/// Checks fields in the order of their names.
+fn check_names(v: std.json.Value, move names: Vec<str>, fields: [Field]) fails { Error } {
+    names.sort()
+    names.dedup()
+    for name in names {
+        let at = index_of(name, fields) ?? fail unknown_field(name, fields)
+        let value = v.get_view(name) ?? continue
+        if value.is_null() && fields[at].need == .Optional { continue }
+        fields[at].wants.check(value)?
+    }
+}
+
+// Values of fields that were checked
+
+fn given(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    let own = v.get_view(key)?
+    if own.is_null() { .None } else { .Some(own) }
+}
+
+fn some_text(v: std.json.Value, key: str) -> Option<str> { given(v, key)?.as_str() }
+
+fn text_in(v: std.json.Value, key: str) -> str { some_text(v, key) ?? "" }
+
+fn some_float(v: std.json.Value, key: str) -> Option<f64> { given(v, key)?.as_f64() }
+
+fn some_bool(v: std.json.Value, key: str) -> Option<bool> { given(v, key)?.as_bool() }
+
+fn some_whole(v: std.json.Value, key: str) -> Option<u64> { given(v, key)?.as_u64() }
+
+fn some_signed(v: std.json.Value, key: str) -> Option<i64> { given(v, key)?.as_i64() }
+
+/// A text for which `null` means something.
+fn text_or_null(v: std.json.Value, key: str) -> Option<Option<str>> { if v.get_view(key).is_some() { .Some(some_text(v, key)) } else { .None } }
+
+fn float_or_null(v: std.json.Value, key: str) -> Option<Option<f64>> { if v.get_view(key).is_some() { .Some(some_float(v, key)) } else { .None } }
+
+fn texts_or_null(v: std.json.Value, key: str) -> Option<Vec<Option<str>>> {
+    let own = given(v, key)?
+    let all: Vec<Option<str>> = []
+    for i in 0..own.len() { all.push(own.at_view(i)?.as_str()) }
+    .Some(all)
+}
+
+fn some_texts(v: std.json.Value, key: str) -> Option<Vec<str>> {
+    let own = given(v, key)?
+    let all: Vec<str> = []
+    for i in 0..own.len() { all.push(own.at_view(i)?.as_str()?) }
+    .Some(all)
+}
+
+fn some_series(v: std.json.Value, key: str) -> Option<Vec<SeriesSpec>> {
+    let own = given(v, key)?
+    let all: Vec<SeriesSpec> = []
+    for i in 0..own.len() {
+        let one = own.at_view(i)?
+        all.push(SeriesSpec { name: some_text(one, "name"), values: text_in(one, "values"), color: some_text(one, "color") })
+    }
+    .Some(all)
+}
+
+fn some_font(v: std.json.Value, key: str) -> Option<FontChange> {
+    let own = given(v, key)?
+    .Some(FontChange {
+        bold: some_bool(own, "bold"), italic: some_bool(own, "italic"), underline: some_bool(own, "underline")
+        size: some_float(own, "size"), color: some_text(own, "color"), font: some_text(own, "font")
+    })
+}
+
+fn some_cells(v: std.json.Value, key: str) -> Option<SeriesCells> {
+    let own = given(v, key)?
+    if own.as_str() is .Some(text) { return .Some(.Range { text }) }
+    if !own.is_array() { return .Some(.Other) }
+    // More of them are refused, so there is no need to read all.
+    let values: Vec<ListValue> = []
+    for i in 0..std.num.min(own.len(), MAX_VALUES + 1) {
+        let one = own.at_view(i)?
+        values.push(match one {
+            .Null => .Empty
+            .Number { .. } => .Number { text: number_words(one) }
+            .Str { value } => .Text { text: value.clone() }
+            _ => .Other
+        })
+    }
+    .Some(.List { values })
+}
+
+fn some_crossing(v: std.json.Value, key: str) -> Option<Crossing> {
+    let own = given(v, key)?
+    if own.as_f64() is .Some(at) { return .Some(.Number { at }) }
+    if own.as_str() is .Some(text) { return .Some(.Name { text }) }
+    .Some(.Other)
+}
+
+fn look_from(v: std.json.Value) -> ShapeLook {
+    ShapeLook {
+        text: some_text(v, "text"), font: some_text(v, "font"), size: some_float(v, "size"), bold: some_bool(v, "bold")
+        italic: some_bool(v, "italic"), underline: some_bool(v, "underline"), color: some_text(v, "color"), align: some_text(v, "align")
+        valign: some_text(v, "valign"), fill: some_text(v, "fill"), transparency: some_float(v, "transparency"), line: some_text(v, "line")
+        line_width: some_float(v, "line_width"), dash: some_text(v, "dash"), start_arrow: some_bool(v, "start_arrow")
+        end_arrow: some_bool(v, "end_arrow"), rotation: some_float(v, "rotation"), flip_horizontal: some_bool(v, "flip_horizontal")
+        flip_vertical: some_bool(v, "flip_vertical"), hidden: some_bool(v, "hidden"), alt_text: some_text(v, "alt_text")
+        macro_name: text_or_null(v, "macro"), link: text_or_null(v, "link"), link_tip: some_text(v, "link_tip")
+        placement: some_text(v, "placement"), keep_ratio: some_bool(v, "keep_ratio")
+    }
+}
+
+fn change_from(v: std.json.Value) -> ChartChange {
+    ChartChange {
+        sheet: some_text(v, "sheet"), name: text_in(v, "name"), nth: some_whole(v, "nth"), part: text_in(v, "part")
+        series: some_whole(v, "series"), point: some_whole(v, "point"), trendline: some_whole(v, "trendline")
+        add: some_bool(v, "add") ?? false, delete: some_bool(v, "delete") ?? false, text: text_or_null(v, "text"), fill: some_text(v, "fill")
+        line: some_text(v, "line"), line_width: some_float(v, "line_width"), dash: some_text(v, "dash"), font: some_font(v, "font")
+        rotation: some_signed(v, "rotation"), overlay: some_bool(v, "overlay"), place: some_text(v, "place"), hidden: some_bool(v, "hidden")
+        min: float_or_null(v, "min"), max: float_or_null(v, "max"), major: float_or_null(v, "major"), minor: float_or_null(v, "minor")
+        log: float_or_null(v, "log"), reversed: some_bool(v, "reversed"), number_format: text_or_null(v, "number_format")
+        gridlines: some_bool(v, "gridlines"), minor_gridlines: some_bool(v, "minor_gridlines"), tick_labels: some_text(v, "tick_labels")
+        ticks: some_text(v, "ticks"), minor_ticks: some_text(v, "minor_ticks"), crosses: some_crossing(v, "crosses")
+        values: some_cells(v, "values"), categories: some_cells(v, "categories"), kind: some_text(v, "type"), axis: some_text(v, "axis")
+        smooth: some_bool(v, "smooth"), marker: some_text(v, "marker"), marker_size: some_whole(v, "marker_size")
+        marker_fill: some_text(v, "marker_fill"), show: some_texts(v, "show"), position: some_text(v, "position")
+        separator: some_text(v, "separator"), order: some_whole(v, "order"), period: some_whole(v, "period"), forward: some_float(v, "forward")
+        backward: some_float(v, "backward"), intercept: float_or_null(v, "intercept"), equation: some_bool(v, "equation")
+        r_squared: some_bool(v, "r_squared"), stacking: some_text(v, "stacking"), gap: some_whole(v, "gap"), overlap: some_signed(v, "overlap")
+        hole: some_whole(v, "hole"), angle: some_whole(v, "angle"), vary_colors: some_bool(v, "vary_colors"), markers: some_bool(v, "markers")
+        lines: some_bool(v, "lines"), style: some_whole(v, "style"), blanks: some_text(v, "blanks"), hidden_cells: some_bool(v, "hidden_cells")
+    }
+}
+
+// Clips
+
+fn links_from(v: Option<view std.json.Value>) -> Vec<ClipLink> {
+    let all: Vec<ClipLink> = []
+    let list = v ?? return all
+    for i in 0..list.len() {
+        let own = list.at_view(i) ?? continue
+        let target = own.get_view("target") ?? continue
+        let to: ClipTarget = if some_whole(target, "part") is .Some(at) { .Part(at) } else if some_text(target, "outside") is .Some(address) {
+            .Outside(address)
+        } else { .Place(text_in(target, "place")) }
+        all.push(ClipLink { id: text_in(own, "id"), kind: text_in(own, "kind"), target: to })
+    }
+    all
+}
+
+fn clip_from(v: std.json.Value) -> DrawingClip {
+    let parts: Vec<ClipPart> = []
+    if v.get_view("parts") is .Some(list) {
+        for i in 0..list.len() {
+            let own = list.at_view(i) ?? continue
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(text_in(own, "data")), .Standard) catch { std.Malformed { .. } => [] }
+            parts.push(ClipPart { name: text_in(own, "name"), mime: text_in(own, "content_type"), data, links: links_from(own.get_view("links")) })
+        }
+    }
+    let source: Option<ClipSource> = .None
+    if given(v, "source") is .Some(own) { source = .Some(ClipSource { address: text_in(own, "address"), sheets: some_texts(own, "sheets") ?? [] }) }
+    DrawingClip {
+        name: text_in(v, "name"), anchor: text_in(v, "anchor"), width: some_float(v, "width") ?? 0.0, height: some_float(v, "height") ?? 0.0
+        links: links_from(v.get_view("links")), parts, source
+    }
+}
+
+/// Reads a clip as [[DrawingClip.to_json]] writes it, and as Rust does.
+pub fn DrawingClip.from_json(v: std.json.Value) -> DrawingClip fails { Error } {
+    check_fields(v, "DrawingClip", CLIP)?
+    clip_from(v)
+}
+
+fn put_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str("\"$name\":")
+    std.json.push_str(mut out, value)
+}
+
+fn put_links(mut out: std.bytes.Bytes, links: Vec<ClipLink>) {
+    out.push_str("\"links\":[")
+    for i in 0..links.len() {
+        out.push_str(if i > 0 { ",{" } else { "{" })
+        put_field(mut out, "id", links[i].id)
+        out.push_byte(',')
+        put_field(mut out, "kind", links[i].kind)
+        out.push_str(",\"target\":{")
+        match links[i].target {
+            .Part(at) => out.push_str("\"part\":$at")
+            .Outside(address) => put_field(mut out, "outside", address)
+            .Place(place) | .Same(place) => put_field(mut out, "place", place)
+        }
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+}
+
+/// The clip as JSON, for the clipboard and for `paste_drawing`.
+pub fn DrawingClip.to_json(c: DrawingClip) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    put_field(mut out, "name", c.name)
+    out.push_byte(',')
+    put_field(mut out, "anchor", c.anchor)
+    out.push_str(",\"width\":${float_words(c.width)},\"height\":${float_words(c.height)},")
+    put_links(mut out, c.links)
+    out.push_str(",\"parts\":[")
+    for i in 0..c.parts.len() {
+        out.push_str(if i > 0 { ",{" } else { "{" })
+        put_field(mut out, "name", c.parts[i].name)
+        out.push_byte(',')
+        put_field(mut out, "content_type", c.parts[i].mime)
+        out.push_str(",\"data\":\"${std.enc.base64_str(c.parts[i].data, .Standard)}\",")
+        put_links(mut out, c.parts[i].links)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if c.source is .Some(source) {
+        out.push_str(",\"source\":{")
+        put_field(mut out, "address", source.address)
+        out.push_str(",\"sheets\":[")
+        for i in 0..source.sheets.len() {
+            if i > 0 { out.push_byte(',') }
+            std.json.push_str(mut out, source.sheets[i])
+        }
+        out.push_str("]}")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}

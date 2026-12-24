@@ -1,0 +1,197 @@
+/// How quick changes of drawings are in big workbooks. `blood bench -k sheet_drawings`. The test `speed` in
+/// crates/cowork-office/src/blood_interop/sheet_drawings.rs does the same in Rust.
+namespace sheet_drawings
+
+/// An open file, with what an editor keeps next to it.
+struct BenchFile { file: sheet_files.XlsxFile, book: sheet_model.Workbook, values: ChartValues }
+
+const BENCH_SPACE: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+/// A workbook with two columns of numbers.
+fn bench_file(rows: u64) -> BenchFile fails { Error, sheet_files.Error, office_files.Error } {
+    let sheet = std.bytes.Bytes.new()
+    sheet.push_str("<worksheet xmlns=\"$BENCH_SPACE\"><sheetData>")
+    for i in 1..rows + 1 { sheet.push_str("<row r=\"$i\"><c r=\"A$i\"><v>${i * 7919 % 10_007}</v></c><c r=\"B$i\"><v>${i * 31 % 997}.5</v></c></row>") }
+    sheet.push_str("</sheetData></worksheet>")
+    let kinds = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    let relations = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    let parts: Vec<(str, str)> = []
+    parts.push(("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"$kinds.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"$kinds.worksheet+xml\"/></Types>"))
+    parts.push(("_rels/.rels", "$relations<Relationship Id=\"rId1\" Type=\"$RELATIONS_SPACE/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"))
+    parts.push(("xl/workbook.xml", "<workbook xmlns=\"$BENCH_SPACE\" xmlns:r=\"$RELATIONS_SPACE\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"))
+    parts.push(("xl/_rels/workbook.xml.rels", "$relations<Relationship Id=\"rId1\" Type=\"$RELATIONS_SPACE/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"))
+    parts.push(("xl/worksheets/sheet1.xml", sheet.to_str() catch { std.Malformed { .. } => fail error("not text") }))
+    let file = sheet_files.XlsxFile.open(office_files.build_package(parts)?, office_files.Progress.new())?
+    let book = file.read(office_files.Progress.new())?
+    BenchFile { file, book, values: ChartValues.new() }
+}
+
+/// Does an operation as an editor does.
+fn BenchFile.edit(mut b: BenchFile, op: str) -> u64 fails { Error } {
+    let request = read_request(std.json.Value.parse(op) catch { std.json.Bad { .. } => fail error("not JSON") })? ?? fail error("unknown")
+    let done = apply(mut b.file, b.book, EvenPlaces {}, request)?
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    done.words.len()
+}
+
+/// Reads the model again, so that it has the drawings that were added. The file is packed for that.
+fn BenchFile.read_again(mut b: BenchFile) fails { Error, sheet_files.Error } {
+    b.file = sheet_files.XlsxFile.open(b.file.save()?, office_files.Progress.new())?
+    b.book = b.file.read(office_files.Progress.new())?
+    b.values = ChartValues.new()
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+}
+
+fn many_charts() -> BenchFile fails { Error, sheet_files.Error, office_files.Error } {
+    let b = bench_file(20)?
+    for i in 0..1_000 { let _ = b.edit("{\"op\":\"add_chart\",\"sheet\":\"Data\",\"type\":\"column\",\"range\":\"A1:B20\",\"name\":\"C$i\",\"at\":\"D${i * 16 + 1}\"}")? }
+    b.read_again()?
+    b
+}
+
+const BENCH_CHANGE: str = "{\"op\":\"format_chart\",\"sheet\":\"Data\",\"name\":\"C500\",\"part\":\"series\",\"series\":1,\"fill\":\"#112233\"}"
+
+/// Does the same change again and again, each time from the file as it was, and packs the file when asked to.
+fn repeat_change(mut b: std.perf.Bencher, mut own: BenchFile, op: str, is_packed: bool) -> u64 {
+    let start = own.file.version()
+    let sum: u64 = 0
+    while b.step() {
+        sum = sum.wrapping_add(own.edit(op) catch { Error { .. } => 0 })
+        if is_packed { sum = sum.wrapping_add(try { own.file.save()?.len() } catch { sheet_files.Error { .. } => 0 }) }
+        if own.file.restore(start) { sum = sum.wrapping_add(1) }
+    }
+    sum
+}
+
+/// Adds 1,000 charts, one after the other.
+pub fn bench_add_1000_charts(mut b: std.perf.Bencher) -> u64 {
+    measure_add_1000_charts(mut b) catch {
+        Error { .. } => 0
+        sheet_files.Error { .. } => 0
+        office_files.Error { .. } => 0
+    }
+}
+
+fn measure_add_1000_charts(mut b: std.perf.Bencher) -> u64 fails { Error, sheet_files.Error, office_files.Error } {
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(many_charts()?.book.sheets[0].drawings.len()) }
+    sum
+}
+
+/// Changes one of 1,000 charts.
+pub fn bench_change_1_of_1000(mut b: std.perf.Bencher) -> u64 {
+    measure_change_1_of_1000(mut b) catch {
+        Error { .. } => 0
+        sheet_files.Error { .. } => 0
+        office_files.Error { .. } => 0
+    }
+}
+
+fn measure_change_1_of_1000(mut b: std.perf.Bencher) -> u64 fails { Error, sheet_files.Error, office_files.Error } {
+    let own = many_charts()?
+    repeat_change(mut b, mut own, BENCH_CHANGE, false)
+}
+
+/// Changes one of 1,000 charts, and packs the file.
+pub fn bench_change_1_of_1000_saved(mut b: std.perf.Bencher) -> u64 {
+    measure_change_1_of_1000_saved(mut b) catch {
+        Error { .. } => 0
+        sheet_files.Error { .. } => 0
+        office_files.Error { .. } => 0
+    }
+}
+
+fn measure_change_1_of_1000_saved(mut b: std.perf.Bencher) -> u64 fails { Error, sheet_files.Error, office_files.Error } {
+    let own = many_charts()?
+    repeat_change(mut b, mut own, BENCH_CHANGE, true)
+}
+
+fn long_chart() -> BenchFile fails { Error, sheet_files.Error, office_files.Error } {
+    let b = bench_file(20_000)?
+    let own = "{\"values\":\"A1:A20000\"}"
+    let _ = b.edit("{\"op\":\"add_chart\",\"sheet\":\"Data\",\"type\":\"line\",\"series\":[$own,$own,$own,$own,$own],\"name\":\"Long\"}")?
+    b
+}
+
+/// Brings a chart with 100,000 points up to date, five series of the 20,000 that are kept at most, after one cell changed.
+pub fn bench_refresh_100000_points(mut b: std.perf.Bencher) -> u64 {
+    measure_refresh_100000_points(mut b) catch {
+        Error { .. } => 0
+        sheet_files.Error { .. } => 0
+        office_files.Error { .. } => 0
+    }
+}
+
+fn measure_refresh_100000_points(mut b: std.perf.Bencher) -> u64 fails { Error, sheet_files.Error, office_files.Error } {
+    let own = long_chart()?
+    let start = own.file.version()
+    let area = sheet_model.Area { top: 50, left: 0, bottom: 50, right: 0 }
+    let sum: u64 = 0
+    while b.step() {
+        own.book.sheets[0].rows.set_value(50, 0, .Number(sum.to_f64()))
+        sum = sum.wrapping_add(own.values.refresh(mut own.file.package, own.book, [SheetArea { sheet: 0, area }])?.len())
+    }
+    if own.file.restore(start) { sum } else { 0 }
+}
+
+/// What a change of a cell costs that no chart shows, with 1,000 charts.
+pub fn bench_refresh_nothing(mut b: std.perf.Bencher) -> u64 {
+    measure_refresh_nothing(mut b) catch {
+        Error { .. } => 0
+        sheet_files.Error { .. } => 0
+        office_files.Error { .. } => 0
+    }
+}
+
+fn measure_refresh_nothing(mut b: std.perf.Bencher) -> u64 fails { Error, sheet_files.Error, office_files.Error } {
+    let own = many_charts()?
+    let area = sheet_model.Area { top: 50, left: 5, bottom: 50, right: 5 }
+    let sum: u64 = 0
+    while b.step() { sum = sum.wrapping_add(own.values.refresh(mut own.file.package, own.book, [SheetArea { sheet: 0, area }])?.len()) }
+    sum
+}
+
+/// A PNG of about 20 MB.
+fn large_picture() -> str fails { drawing_raster.Error } {
+    let rgba: Vec<u8> = []
+    let state: u64 = 88_172_645_463_325_252
+    for _ in 0..2_640u64 * 2_640 {
+        state = state ^ state.wrapping_mul(8_192)
+        state = state ^ (state >> 7)
+        state = state ^ state.wrapping_mul(131_072)
+        for own in [(state & 255).to_u8(), ((state >> 8) & 255).to_u8(), ((state >> 16) & 255).to_u8(), 255] { rgba.push(own) }
+    }
+    std.enc.base64_str(drawing_raster.encode_png(drawing.Picture { width: 2_640, height: 2_640, rgba })?, .Standard)
+}
+
+/// Adds a picture of 20 MB.
+pub fn bench_add_20_mb(mut b: std.perf.Bencher) -> u64 {
+    measure_add_20_mb(mut b) catch {
+        Error { .. } => 0
+        sheet_files.Error { .. } => 0
+        office_files.Error { .. } => 0
+        drawing_raster.Error { .. } => 0
+    }
+}
+
+fn measure_add_20_mb(mut b: std.perf.Bencher) -> u64 fails { Error, sheet_files.Error, office_files.Error, drawing_raster.Error } {
+    let own = bench_file(20)?
+    repeat_change(mut b, mut own, "{\"op\":\"add_picture\",\"at\":\"Data!D2\",\"name\":\"P\",\"data\":\"${large_picture()?}\"}", false)
+}
+
+/// Copies a picture of 20 MB.
+pub fn bench_copy_20_mb(mut b: std.perf.Bencher) -> u64 {
+    measure_copy_20_mb(mut b) catch {
+        Error { .. } => 0
+        sheet_files.Error { .. } => 0
+        office_files.Error { .. } => 0
+        drawing_raster.Error { .. } => 0
+    }
+}
+
+fn measure_copy_20_mb(mut b: std.perf.Bencher) -> u64 fails { Error, sheet_files.Error, office_files.Error, drawing_raster.Error } {
+    let own = bench_file(20)?
+    let _ = own.edit("{\"op\":\"add_picture\",\"at\":\"Data!D2\",\"name\":\"P\",\"data\":\"${large_picture()?}\"}")?
+    own.read_again()?
+    repeat_change(mut b, mut own, "{\"op\":\"copy_drawing\",\"sheet\":\"Data\",\"name\":\"P\",\"to\":\"H20\"}", false)
+}

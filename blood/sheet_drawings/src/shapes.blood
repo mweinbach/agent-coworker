@@ -1,0 +1,599 @@
+/// Shapes, text boxes, lines, and buttons: making new ones, and changing the looks and settings of every drawing on a sheet.
+///
+/// Only what a request names is changed in the XML of a drawing. The rest stays as it was.
+namespace sheet_drawings
+
+/// How a shape looks and what it does. Every part is optional, and what is left out stays.
+@derive(Eq, Show)
+pub struct ShapeLook {
+    pub text: Option<str> = .None
+    pub font: Option<str> = .None
+    pub size: Option<f64> = .None
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    pub color: Option<str> = .None
+    pub align: Option<str> = .None
+    pub valign: Option<str> = .None
+    pub fill: Option<str> = .None
+    pub transparency: Option<f64> = .None
+    pub line: Option<str> = .None
+    pub line_width: Option<f64> = .None
+    pub dash: Option<str> = .None
+    pub start_arrow: Option<bool> = .None
+    pub end_arrow: Option<bool> = .None
+    pub rotation: Option<f64> = .None
+    pub flip_horizontal: Option<bool> = .None
+    pub flip_vertical: Option<bool> = .None
+    pub hidden: Option<bool> = .None
+    pub alt_text: Option<str> = .None
+    /// The macro that a click runs. `.Some(.None)` takes it away, and so it is for the link.
+    pub macro_name: Option<Option<str>> = .None
+    pub link: Option<Option<str>> = .None
+    pub link_tip: Option<str> = .None
+    pub placement: Option<str> = .None
+    pub keep_ratio: Option<bool> = .None
+}
+
+/// Adds a shape, with its corner in the cell `at`.
+@derive(Eq, Show)
+pub struct AddShape {
+    pub sheet: Option<str> = .None
+    pub kind: str = ""
+    pub at: str = ""
+    pub dx: Option<f64> = .None
+    pub dy: Option<f64> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub name: Option<str> = .None
+    pub look: ShapeLook = ShapeLook {}
+}
+
+/// Changes a shape, a picture, or a chart from the outside.
+@derive(Eq, Show)
+pub struct ChangeShape {
+    pub sheet: Option<str> = .None
+    pub name: str = ""
+    pub nth: Option<u64> = .None
+    pub new_name: Option<str> = .None
+    pub kind: Option<str> = .None
+    /// Where it is among the drawings that cover each other: `front`, `back`, `forward` or `backward`.
+    pub order: Option<str> = .None
+    pub at: Option<str> = .None
+    pub dx: Option<f64> = .None
+    pub dy: Option<f64> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub look: ShapeLook = ShapeLook {}
+}
+
+/// Names that are easier to write than those in the file.
+const SHAPE_KINDS: [Choice; 16] = [
+    .{ name: "rectangle", own: "rect" }, .{ name: "rounded_rectangle", own: "roundRect" }, .{ name: "oval", own: "ellipse" },
+    .{ name: "text_box", own: "rect" }, .{ name: "button", own: "rect" }, .{ name: "line", own: "line" },
+    .{ name: "arrow", own: "straightConnector1" }, .{ name: "elbow", own: "bentConnector3" }, .{ name: "curve", own: "curvedConnector3" },
+    .{ name: "right_arrow", own: "rightArrow" }, .{ name: "left_arrow", own: "leftArrow" }, .{ name: "up_arrow", own: "upArrow" },
+    .{ name: "down_arrow", own: "downArrow" }, .{ name: "star", own: "star5" }, .{ name: "callout", own: "wedgeRoundRectCallout" },
+    .{ name: "note", own: "foldedCorner" },
+]
+const SHAPE_DASHES: [str; 11] = [
+    "solid", "dot", "dash", "lgDash", "dashDot", "lgDashDot", "lgDashDotDot", "sysDash", "sysDot", "sysDashDot", "sysDashDotDot",
+]
+const MAX_TEXT: u64 = 32_767
+const MAX_ALT_TEXT: u64 = 2_000
+const MAX_DRAWINGS: u64 = 2_000
+
+/// Bytes that the looks of all lines of a text may take together.
+const MAX_LOOK_BYTES: u64 = 64 << 20
+
+fn outline_of(kind: str) -> str fails { Error } {
+    let names: Vec<str> = []
+    for i in 0..SHAPE_KINDS.len {
+        if SHAPE_KINDS[i].name == kind { return SHAPE_KINDS[i].own.clone() }
+        names.push(SHAPE_KINDS[i].name.clone())
+    }
+    if is_preset(kind) { return kind.clone() }
+    let list = std.text.join(names, ", ")
+    fail error("There is no shape \"$kind\". Use one of: $list, or a name of the file format such as chevron, cloud, or flowChartDecision.")
+}
+
+/// Whether a shape is a line, which has two ends and no inside.
+fn is_line_shape(kind: str) -> bool { is_one_of(kind, ["arrow", "elbow", "curve", "line"]) || kind.contains("Connector") }
+
+/// The colors of the theme that a new shape has.
+struct ThemeLook { line: u32, fill: u32, letters: str }
+
+fn ThemeLook.to_xml(t: ThemeLook, is_line: bool) -> str {
+    let edge = if is_line { "<a:schemeClr val=\"accent1\"/>" } else { "<a:schemeClr val=\"accent1\"><a:shade val=\"50000\"/></a:schemeClr>" }
+    let fill = "<a:fillRef idx=\"${t.fill}\"><a:schemeClr val=\"accent1\"/></a:fillRef>"
+    let letters = "<a:fontRef idx=\"minor\"><a:schemeClr val=\"${t.letters}\"/></a:fontRef>"
+    let effect = "<a:effectRef idx=\"0\"><a:schemeClr val=\"accent1\"/></a:effectRef>"
+    "<xdr:style><a:lnRef idx=\"${t.line}\">$edge</a:lnRef>$fill$effect$letters</xdr:style>"
+}
+
+/// A new shape as Excel makes it.
+fn new_shape(kind: str, name: str) -> str fails { Error } {
+    let outline = outline_of(kind)?
+    let look = "<xdr:cNvPr id=\"1\" name=\"${quoted(name)}\"/>"
+    let frame = "<a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></a:xfrm><a:prstGeom prst=\"$outline\"><a:avLst/></a:prstGeom>"
+    if is_line_shape(kind) {
+        let end = if kind == "arrow" { "<a:ln><a:tailEnd type=\"triangle\"/></a:ln>" } else { "" }
+        let style = ThemeLook { line: 1, fill: 0, letters: "tx1" }.to_xml(true)
+        return "<xdr:cxnSp macro=\"\"><xdr:nvCxnSpPr>$look<xdr:cNvCxnSpPr/></xdr:nvCxnSpPr><xdr:spPr>$frame$end</xdr:spPr>$style</xdr:cxnSp>"
+    }
+    let is_box = kind == "text_box"
+    let fill = match kind {
+        "text_box" => {
+            let edge = "<a:solidFill><a:schemeClr val=\"lt1\"><a:shade val=\"50000\"/></a:schemeClr></a:solidFill>"
+            "<a:solidFill><a:schemeClr val=\"lt1\"/></a:solidFill><a:ln w=\"9525\">$edge</a:ln>"
+        }
+        "button" => "${solid("F0F0F0")}<a:ln w=\"9525\">${solid("A0A0A0")}</a:ln>"
+        _ => ""
+    }
+    let theme = if is_box || kind == "button" { ThemeLook { line: 0, fill: 0, letters: "dk1" } } else { ThemeLook { line: 2, fill: 1, letters: "lt1" } }
+    let settings = "<a:bodyPr vertOverflow=\"clip\" horzOverflow=\"clip\" rtlCol=\"0\" anchor=\"${if is_box { "t" } else { "ctr" }}\"/>"
+    let middle = if is_box { "" } else { "<a:pPr algn=\"ctr\"/>" }
+    let body = "<xdr:txBody>$settings<a:lstStyle/><a:p>$middle<a:endParaRPr lang=\"en-US\" sz=\"1100\"/></a:p></xdr:txBody>"
+    let kept = if is_box { "<xdr:cNvSpPr txBox=\"1\"/>" } else { "<xdr:cNvSpPr/>" }
+    let top = "<xdr:nvSpPr>$look$kept</xdr:nvSpPr><xdr:spPr>$frame$fill</xdr:spPr>"
+    "<xdr:sp macro=\"\" textlink=\"\">$top${theme.to_xml(false)}$body</xdr:sp>"
+}
+
+/// Gives an entry two corners in cells, whatever it had, and says how they follow the cells.
+fn set_placement(mut x: office_files.Xml, anchor: office_files.NodeId, placement: str) fails { Error } {
+    let mode = match placement {
+        "move_and_size" => ""
+        "move" => "oneCell"
+        "free" => "absolute"
+        _ => fail error("\"$placement\" is not a placement. Use move_and_size, move, or free.")
+    }
+    if x.child(anchor, "from").is_none() || x.child(anchor, "to").is_none() {
+        x.remove_all(anchor, ["pos", "ext", "from", "to"])
+        for name in ["to", "from"] {
+            let corner = x.element_like(anchor, name)
+            for part in ["col", "colOff", "row", "rowOff"] {
+                let own = x.element_like(anchor, part)
+                x.set_text(own, "0")
+                x.append(corner, own)
+            }
+            x.insert(anchor, 0, corner)
+        }
+        x.rename(anchor, "twoCellAnchor")
+    }
+    if mode == "" { x.remove_attr(anchor, "editAs") } else { x.set_attr(anchor, "editAs", mode) }
+}
+
+/// The content of an entry that can be changed. Content for newer programs has a second version of itself for older ones, so
+/// it is left alone.
+fn own_content(x: office_files.Xml, anchor: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    for own in x.elements(anchor) { if is_one_of(x.tag(own), ["pic", "graphicFrame", "sp", "grpSp", "cxnSp"]) { return own } }
+    fail error("This kind of drawing cannot be changed here.")
+}
+
+/// A child of the first part of a drawing that has it, such as its `cNvPr`.
+fn setting_of(x: office_files.Xml, content: office_files.NodeId, name: str) -> Option<office_files.NodeId> {
+    for part in x.elements(content) { if x.child(part, name) is .Some(own) { return .Some(own) } }
+    .None
+}
+
+/// The part that holds the fill and the line. Charts and groups have none here.
+fn frame_of(x: office_files.Xml, content: office_files.NodeId) -> office_files.NodeId fails { Error } {
+    x.child(content, "spPr") ?? fail error("Charts and groups have no fill, line, or outline of their own here.")
+}
+
+/// Gives a frame, a line or letters another color, or none.
+fn set_fill(mut x: office_files.Xml, holder: office_files.NodeId, color: str, order: [str]) fails { Error } {
+    let fill = if read_color(color)? is .Some(own) { solid(color_text(own)) } else { "<a:noFill/>" }
+    remove_fills(mut x, holder)
+    let _ = insert_new(mut x, holder, fill, order)?
+}
+
+fn set_transparency(mut x: office_files.Xml, frame: office_files.NodeId, share: f64) fails { Error } {
+    if !(share >= 0.0 && share <= 1.0) { fail error("\"transparency\" is between 0 and 1.") }
+    let color: Option<office_files.NodeId> = if x.child(frame, "solidFill") is .Some(fill) { x.first_element(fill) } else { .None }
+    let own = color ?? fail error("Only a shape with a \"fill\" of its own can be transparent. Give the fill too.")
+    x.remove_all(own, ["alpha"])
+    if share > 0.0 { x.append(own, added(mut x, "<a:alpha val=\"${std.f64.round((1.0 - share) * 100_000.0).to_i64()}\"/>")?) }
+}
+
+fn ShapeLook.changes_line(look: ShapeLook) -> bool {
+    look.line.is_some() || look.line_width.is_some() || look.dash.is_some() || look.start_arrow.is_some() || look.end_arrow.is_some()
+}
+
+fn ShapeLook.changes_letters(look: ShapeLook) -> bool {
+    look.font.is_some() || look.size.is_some() || look.bold.is_some() || look.italic.is_some() || look.underline.is_some() || look.color.is_some()
+}
+
+/// Changes the content of an entry.
+fn ShapeLook.apply(look: ShapeLook, mut x: office_files.Xml, content: office_files.NodeId) fails { Error } {
+    look.apply_settings(mut x, content)?
+    look.apply_turn(mut x, content)?
+    if look.fill.is_some() || look.transparency.is_some() {
+        let frame = frame_of(x, content)?
+        if look.fill is .Some(fill) { set_fill(mut x, frame, fill, SHAPE_ORDER)? }
+        if look.transparency is .Some(share) { set_transparency(mut x, frame, share)? }
+    }
+    if look.changes_line() { look.apply_line(mut x, frame_of(x, content)?)? }
+    if look.text.is_some() || look.align.is_some() || look.valign.is_some() || look.changes_letters() { look.apply_text(mut x, content)? }
+}
+
+/// The number of letters in a text.
+fn letters_in(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() { if text.byte(i) & 0xC0 != 0x80 { count += 1 } }
+    count
+}
+
+/// The beginning of a text.
+fn first_letters(text: str, most: u64) -> str {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) & 0xC0 == 0x80 { continue }
+        if count == most { return "${text[0..i]}" }
+        count += 1
+    }
+    text.clone()
+}
+
+/// What the format calls a macro of the same workbook.
+fn macro_text(given: str) -> str fails { Error } {
+    let name = "${sheet_model.trim(given)}"
+    let is_name = letters_in(name) <= 255
+    for c in name.chars() { if c != '_' && c != '.' && !std.text.is_alphanumeric(std.text.Char(c)) { is_name = false } }
+    if !is_name { fail error("\"$name\" is not the name of a macro. Write it like \"Update\" or \"Module1.Update\".") }
+    if name == "" { "" } else { "[0]!$name" }
+}
+
+fn ShapeLook.apply_settings(look: ShapeLook, mut x: office_files.Xml, content: office_files.NodeId) fails { Error } {
+    if look.macro_name is .Some(name) { x.set_attr(content, "macro", macro_text(name ?? "")?) }
+    if setting_of(x, content, "cNvPr") is .Some(properties) {
+        if look.hidden is .Some(on) { if on { x.set_attr(properties, "hidden", "1") } else { x.remove_attr(properties, "hidden") } }
+        if look.alt_text is .Some(text) { x.set_attr(properties, "descr", first_letters(text, MAX_ALT_TEXT)) }
+    }
+    if look.keep_ratio is .Some(keeps) { set_ratio(mut x, content, keeps)? }
+}
+
+fn set_mirror(mut x: office_files.Xml, frame: office_files.NodeId, name: str, value: Option<bool>) {
+    let on = value ?? return
+    if on { x.set_attr(frame, name, "1") } else { x.remove_attr(frame, name) }
+}
+
+fn ShapeLook.apply_turn(look: ShapeLook, mut x: office_files.Xml, content: office_files.NodeId) fails { Error } {
+    if look.rotation.is_none() && look.flip_horizontal.is_none() && look.flip_vertical.is_none() { return }
+    let holder = x.child(content, if x.is(content, "grpSp") { "grpSpPr" } else { "spPr" }) ?? fail error("A chart cannot be turned or mirrored.")
+    let frame = x.child(holder, "xfrm") ?? insert_new(mut x, holder, "<a:xfrm/>", SHAPE_ORDER)?
+    if look.rotation is .Some(degrees) {
+        if !std.f64.is_finite(degrees) { fail error("\"rotation\" is a number of degrees.") }
+        let turn = std.f64.round(std.f64.rem_euclid(degrees, 360.0) * 60_000.0).to_i64()
+        if turn == 0 { x.remove_attr(frame, "rot") } else { x.set_attr(frame, "rot", "$turn") }
+    }
+    set_mirror(mut x, frame, "flipH", look.flip_horizontal)
+    set_mirror(mut x, frame, "flipV", look.flip_vertical)
+}
+
+fn set_arrow(mut x: office_files.Xml, line: office_files.NodeId, name: str, value: Option<bool>) fails { Error } {
+    let on = value ?? return
+    x.remove_all(line, [name.clone()])
+    if on { let _ = insert_new(mut x, line, "<a:$name type=\"triangle\"/>", LINE_ORDER)? }
+}
+
+fn ShapeLook.apply_line(look: ShapeLook, mut x: office_files.Xml, frame: office_files.NodeId) fails { Error } {
+    let line = line_of(mut x, frame)?
+    if look.line is .Some(color) { set_fill(mut x, line, color, LINE_ORDER)? }
+    if look.line_width is .Some(width) {
+        if !(width >= 0.0 && width <= 1584.0) { fail error("\"line_width\" is between 0 and 1584 points.") }
+        x.set_attr(line, "w", "${emu(width)}")
+    }
+    if look.dash is .Some(dash) {
+        if !is_one_of(dash, SHAPE_DASHES) { fail error("\"$dash\" is not a kind of line. Use one of: ${std.text.join(names_in(SHAPE_DASHES), ", ")}.") }
+        x.remove_all(line, ["prstDash", "custDash"])
+        let _ = insert_new(mut x, line, "<a:prstDash val=\"$dash\"/>", LINE_ORDER)?
+    }
+    set_arrow(mut x, line, "headEnd", look.start_arrow)?
+    set_arrow(mut x, line, "tailEnd", look.end_arrow)?
+}
+
+fn ShapeLook.apply_text(look: ShapeLook, mut x: office_files.Xml, content: office_files.NodeId) fails { Error } {
+    if !x.is(content, "sp") { fail error("Only shapes and text boxes hold text.") }
+    if x.child(content, "txBody").is_none() {
+        let empty = x.element_like(content, "txBody")
+        for part in ["<a:bodyPr anchor=\"t\"/>", "<a:lstStyle/>", "<a:p/>"] { x.append(empty, added(mut x, part)?) }
+        x.append(content, empty)
+    }
+    let body = x.child(content, "txBody") ?? return
+    if look.valign is .Some(valign) {
+        let place = match valign {
+            "top" => "t"
+            "center" | "middle" => "ctr"
+            "bottom" => "b"
+            _ => fail error("\"$valign\" is not a value for \"valign\". Use top, center, or bottom.")
+        }
+        if x.child(body, "bodyPr") is .Some(settings) { x.set_attr(settings, "anchor", place) }
+    }
+    if look.text is .Some(text) {
+        if letters_in(text) > MAX_TEXT { fail error("A shape holds at most $MAX_TEXT characters.") }
+        set_body_text(mut x, body, text)?
+    }
+    if look.align is .Some(align) {
+        let side = match align {
+            "left" => "l"
+            "center" => "ctr"
+            "right" => "r"
+            "justify" => "just"
+            _ => fail error("\"$align\" is not a value for \"align\". Use left, center, right, or justify.")
+        }
+        for paragraph in x.all(body, "p") { x.set_attr(x.ensure(paragraph, "pPr", ["pPr", "br", "r", "fld", "endParaRPr"]), "algn", side) }
+    }
+    if !is_between(look.size, 1.0, 4000.0) { fail error("A font size is between 1 and 4000.") }
+    for paragraph in x.all(body, "p") {
+        for part in x.elements(paragraph) {
+            if x.is(part, "endParaRPr") { look.apply_letters(mut x, part)? } else if is_one_of(x.tag(part), ["r", "fld", "br"]) {
+                let letters = x.ensure(part, "rPr", ["rPr", "pPr", "t"])
+                look.apply_letters(mut x, letters)?
+            }
+        }
+    }
+}
+
+fn ShapeLook.apply_letters(look: ShapeLook, mut x: office_files.Xml, letters: office_files.NodeId) fails { Error } {
+    if look.size is .Some(size) { x.set_attr(letters, "sz", "${std.f64.round(size * 100.0).to_i64()}") }
+    if look.bold is .Some(on) { x.set_attr(letters, "b", bit(on)) }
+    if look.italic is .Some(on) { x.set_attr(letters, "i", bit(on)) }
+    if look.underline is .Some(on) { x.set_attr(letters, "u", if on { "sng" } else { "none" }) }
+    if look.color is .Some(color) { set_fill(mut x, letters, color, LETTERS_ORDER)? }
+    if look.font is .Some(font) {
+        for name in ["latin", "cs"] {
+            x.remove_all(letters, [name.clone()])
+            let _ = insert_new(mut x, letters, "<a:$name typeface=\"${quoted(font)}\"/>", LETTERS_ORDER)?
+        }
+    }
+}
+
+/// Forbids that a program stretches a drawing, or allows it.
+fn set_ratio(mut x: office_files.Xml, content: office_files.NodeId, keeps: bool) fails { Error } {
+    let (holder, locks) = match x.tag(content) {
+        "sp" => ("cNvSpPr", "spLocks")
+        "pic" => ("cNvPicPr", "picLocks")
+        "cxnSp" => ("cNvCxnSpPr", "cxnSpLocks")
+        "grpSp" => ("cNvGrpSpPr", "grpSpLocks")
+        _ => ("cNvGraphicFramePr", "graphicFrameLocks")
+    }
+    let own = setting_of(x, content, holder) ?? return
+    if keeps && x.child(own, locks).is_none() { let _ = insert_new(mut x, own, "<a:$locks/>", [locks.clone(), "stCxn", "endCxn", "extLst"])? }
+    let lock = x.child(own, locks) ?? return
+    if keeps { x.set_attr(lock, "noChangeAspect", "1") } else { x.remove_attr(lock, "noChangeAspect") }
+}
+
+/// Splits a text at its line ends, however they are written.
+fn lines_of(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\n' || b == '\r' {
+            lines.push("${text[from..at]}")
+            if b == '\r' && at + 1 < text.len() && text.byte(at + 1) == '\n' { at += 1 }
+            from = at + 1
+        }
+        at += 1
+    }
+    lines.push("${text[from..text.len()]}")
+    lines
+}
+
+/// Replaces the text. The first letters and the first paragraph give their looks to all of it.
+fn set_body_text(mut x: office_files.Xml, body: office_files.NodeId, text: str) fails { Error } {
+    let first = x.child(body, "p") ?? added(mut x, "<a:p/>")?
+    let letters: Option<office_files.NodeId> = .None
+    for part in x.elements(first) {
+        if x.is(part, "r") || x.is(part, "fld") {
+            letters = x.child(part, "rPr")
+            break
+        }
+    }
+    if letters.is_none() { letters = x.child(first, "endParaRPr") }
+    let shapes = x.all(first, "pPr")
+    let size: u64 = 0
+    for own in shapes { size += x.outer(own).len() }
+    if letters is .Some(own) { size += x.outer(own).len() }
+    let lines = lines_of(text)
+    if size > MAX_LOOK_BYTES / lines.len() { fail error("The text has too many lines for the look of this shape.") }
+    x.remove_all(body, ["p"])
+    for line in lines {
+        let paragraph = x.clone_shallow(first)
+        for own in shapes { x.append(paragraph, copied(mut x, own)?) }
+        let name = if line == "" { "endParaRPr" } else { "rPr" }
+        let look = x.element_like(first, name)
+        if letters is .Some(own) {
+            look = copied(mut x, own)?
+            x.rename(look, name)
+        }
+        if line == "" { x.append(paragraph, look) } else {
+            let run = x.element_like(first, "r")
+            let words = x.element_like(first, "t")
+            x.set_text(words, line)
+            x.append(run, look)
+            x.append(run, words)
+            x.append(paragraph, run)
+        }
+        x.append(body, paragraph)
+    }
+}
+
+fn check_shape_size(width: Option<f64>, height: Option<f64>) fails { Error } {
+    if !is_between(width, 0.0, 10_000.0) || !is_between(height, 0.0, 10_000.0) { fail error("\"width\" and \"height\" are points between 0 and 10000.") }
+}
+
+/// A name without the number at its end.
+fn stem_of(name: str) -> str {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' { end -= 1 }
+    let own = "${sheet_model.trim_end(name[0..end])}"
+    if own == "" { name.clone() } else { own }
+}
+
+/// Reads an entry that stands on its own, in a tree for itself.
+fn alone(p: office_files.Package, anchor: str) -> office_files.Xml fails { Error } {
+    let at = anchor.find(">") catch { std.NotFound { .. } => anchor.len() }
+    let text = "${anchor[0..at]} xmlns:xdr=\"$DRAWING_SPACE\" xmlns:a=\"$DRAWING_MAIN\"${anchor[at..anchor.len()]}"
+    office_files.Xml.parse(suited(p, text), .Sheet) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn imported(mut x: office_files.Xml, other: office_files.Xml) -> office_files.NodeId fails { Error } {
+    x.import(other, other.root()) catch { office_files.Error { message } => fail error(message) }
+}
+
+fn add_shape<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, s: AddShape) -> Done fails { Error } {
+    let sheet: u32 = 0
+    if s.sheet is .Some(name) { sheet = sheet_of(book, .Some(name.clone()))? } else {
+        let own = sheet_parts.split_range(s.at) catch { sheet_parts.Error { message } => fail error(message) }
+        sheet = sheet_of(book, own.sheet)?
+    }
+    let place = area_of(book, s.at, .Some(sheet))?
+    if place.sheet != sheet { fail error("\"at\" is on another sheet than \"sheet\".") }
+    check_shape_size(s.width, s.height)?
+    let is_line = is_line_shape(s.kind)
+    let usual = match s.kind {
+        "button" => "Button 1"
+        "text_box" => "TextBox 1"
+        _ => if is_line { "Straight Connector 1" } else { "Shape 1" }
+    }
+    let name = s.name.clone() ?? usual.clone()
+    if sheet_model.trim(name).is_empty() { name = usual }
+    let entry = alone(f.package, "<xdr:twoCellAnchor>${new_shape(s.kind, name)?}<xdr:clientData/></xdr:twoCellAnchor>")?
+    let root = entry.root()
+    s.look.apply(mut entry, own_content(entry, root)?)?
+    set_placement(mut entry, root, s.look.placement.clone() ?? "move_and_size")?
+    let box = Box {
+        x: std.f64.max(places.x(sheet, place.area.left) + (s.dx ?? 0.0), 0.0)
+        y: std.f64.max(places.y(sheet, place.area.top) + (s.dy ?? 0.0), 0.0)
+        width: s.width ?? 120.0
+        height: s.height ?? if is_line { 0.0 } else { 40.0 }
+    }
+    put_place(mut entry, root, places, sheet, box, .Moves)
+    let part = drawing_part(mut f, sheet)?
+    let tree = opened(mut f.package, part)?
+    let top = f.package.trees[tree].root()
+    if f.package.trees[tree].elements(top).len() >= MAX_DRAWINGS { fail error("The sheet has too many drawings.") }
+    let anchor = imported(mut f.package.trees[tree], entry)?
+    let own = number_drawing(mut f.package.trees[tree], anchor, stem_of(name), name)
+    f.package.trees[tree].append(top, anchor)
+    if s.look.link is .Some(link) { link_shape(mut f, book, .{ part, tree, anchor }, link, s.look.link_tip)? }
+    Done { sheet, words: "Added \"$own\" at ${name_of(book, sheet, sheet_model.Area.cell(place.area.top, place.area.left))}." }
+}
+
+fn change_shape<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, places: P, s: ChangeShape) -> Done fails { Error } {
+    let sheet = sheet_of(book, s.sheet)?
+    check_shape_size(s.width, s.height)?
+    let found = find_drawing(mut f, .{ sheet, name: s.name.clone(), nth: s.nth })?
+    let content = own_content(f.package.trees[found.tree], found.anchor)?
+    s.look.apply(mut f.package.trees[found.tree], content)?
+    if s.kind is .Some(kind) { change_outline(mut f.package.trees[found.tree], content, kind)? }
+    if s.new_name is .Some(name) {
+        if sheet_model.trim(name).is_empty() || letters_in(name) > 255 { fail error("A name has between 1 and 255 characters.") }
+        if setting_of(f.package.trees[found.tree], content, "cNvPr") is .Some(properties) { f.package.trees[found.tree].set_attr(properties, "name", name) }
+    }
+    if s.look.link is .Some(link) { link_shape(mut f, book, found, link, s.look.link_tip)? }
+    s.settle(mut f.package.trees[found.tree], found.anchor, book, places, sheet)?
+    if s.order is .Some(order) { reorder(mut f.package.trees[found.tree], found.anchor, order)? }
+    Done { sheet, words: "Changed \"${s.name}\" on sheet \"${book.sheets[sheet.to_u64()].name}\"." }
+}
+
+fn change_outline(mut x: office_files.Xml, content: office_files.NodeId, kind: str) fails { Error } {
+    let outline = outline_of(kind)?
+    if x.is(content, "cxnSp") != is_line_shape(kind) {
+        fail error("A line cannot become a shape with an inside, or the other way around. Add a new one.")
+    }
+    let frame = frame_of(x, content)?
+    x.remove_all(frame, ["custGeom", "prstGeom"])
+    let _ = insert_new(mut x, frame, "<a:prstGeom prst=\"$outline\"><a:avLst/></a:prstGeom>", SHAPE_ORDER)?
+}
+
+/// Moves, resizes, and ties a drawing to cells in another way.
+fn ChangeShape.settle<P: Places>(s: ChangeShape, mut x: office_files.Xml, anchor: office_files.NodeId, book: sheet_model.Workbook, places: P, sheet: u32) fails { Error } {
+    if s.at.is_none() && (s.dx.is_some() || s.dy.is_some()) { fail error("\"dx\" and \"dy\" need the cell \"at\".") }
+    if s.at.is_none() && s.width.is_none() && s.height.is_none() && s.look.placement.is_none() { return }
+    let box = box_of(places, sheet, sheet_parts.read_anchor(x, anchor))
+    if s.at is .Some(at) {
+        let corner = corner_on(book, places, sheet, at, "\"at\" has to be on the sheet of the drawing.")?
+        box.x = corner.0 + (s.dx ?? 0.0)
+        box.y = corner.1 + (s.dy ?? 0.0)
+    }
+    if s.look.placement is .Some(placement) { set_placement(mut x, anchor, placement)? }
+    box = Box { x: std.f64.max(box.x, 0.0), y: std.f64.max(box.y, 0.0), width: s.width ?? box.width, height: s.height ?? box.height }
+    put_place(mut x, anchor, places, sheet, box, if s.at.is_some() || s.look.placement.is_some() { .Moves } else { .Stays })
+}
+
+/// Whether a formula or a link can use the name for cells.
+fn is_defined_name(name: str) -> bool {
+    if name == "" || letters_in(name) > 255 || is_one_of(name, ["R", "C", "r", "c"]) { return false }
+    let is_first = true
+    for c in name.chars() {
+        let letter = std.text.Char(c)
+        if is_first && c != '_' && !std.text.is_alphabetic(letter) { return false }
+        if c != '_' && c != '.' && !std.text.is_alphanumeric(letter) { return false }
+        is_first = false
+    }
+    if sheet_model.Area.parse(name).is_some() { return false }
+    let tokens = sheet_formulas.tokenize(name) catch { sheet_formulas.Error { .. } => return false }
+    tokens.len() == 1 && tokens[0].tok is .Name && tokens[0].prefix(name).is_none()
+}
+
+/// Checks where a link leads. Gives the place in the workbook that it names, or nothing for an address outside.
+fn check_link(book: sheet_model.Workbook, address: str) -> Option<str> fails { Error } {
+    if address.starts_with("#") {
+        let target = "${address[1..address.len()]}"
+        let own = sheet_parts.split_range(target) catch { sheet_parts.Error { message } => fail error(message) }
+        if own.sheet is .Some(name) { let _ = find_sheet(book, name)? }
+        if sheet_model.Area.parse(own.cells.replace("$$", "")).is_none() && !is_defined_name(own.cells) {
+            fail error("\"$address\" is not a place in the workbook. Write it like \"#Data!A1\".")
+        }
+        return .Some(target)
+    }
+    let lower = std.text.lower(address)
+    let is_known = lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    for c in address.chars() { if std.text.is_whitespace(std.text.Char(c)) { is_known = false } }
+    if !is_known { fail error("A link starts with https://, http://, mailto:, or # for a place in the workbook.") }
+    .None
+}
+
+/// Lets a click on a drawing open a link, or no longer.
+fn link_shape(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook, found: Found, link: Option<str>, tip: Option<str>) fails { Error } {
+    let id: Option<str> = .None
+    if link is .Some(address) {
+        id = .Some(if check_link(book, address)? is .Some(place) {
+            joined(mut f.package, found.part, "hyperlink", .Place("#$place"))?
+        } else { joined(mut f.package, found.part, "hyperlink", .Address(address.clone()))? })
+    }
+    let content = own_content(f.package.trees[found.tree], found.anchor)?
+    let properties = setting_of(f.package.trees[found.tree], content, "cNvPr") ?? return
+    let old: Option<str> = .None
+    if f.package.trees[found.tree].child(properties, "hlinkClick") is .Some(own) { old = f.package.trees[found.tree].rel_id(own, "id") }
+    f.package.trees[found.tree].remove_all(properties, ["hlinkClick"])
+    if id is .Some(new) {
+        let item = insert_new(mut f.package.trees[found.tree], properties, "<a:hlinkClick/>", ["hlinkClick", "hlinkHover", "extLst"])?
+        let name = relation_attr(mut f.package.trees[found.tree], item)
+        f.package.trees[found.tree].set_attr(item, name, new)
+        let words = first_letters(tip ?? "", 255)
+        if words != "" { f.package.trees[found.tree].set_attr(item, "tooltip", words) }
+    }
+    // A copy of the shape can lead to the same place.
+    if old is .Some(own) { if !has_value(f.package.trees[found.tree], own) { unlink(mut f.package, found.part, own)? } }
+}
+
+/// Moves a drawing in front of others or behind them. The last one in the file is in front.
+fn reorder(mut x: office_files.Xml, anchor: office_files.NodeId, order: str) fails { Error } {
+    let all = x.elements(x.root())
+    let own: u64 = 0
+    while own < all.len() && all[own] != anchor { own += 1 }
+    if own == all.len() { return }
+    let to = match order {
+        "front" => all.len() - 1
+        "back" => 0
+        "forward" => std.num.min(own + 1, all.len() - 1)
+        "backward" => own.saturating_sub(1)
+        _ => fail error("\"$order\" is not an order. Use front, back, forward, or backward.")
+    }
+    if to > own { x.insert_after(all[to], anchor) } else if to < own { x.insert_before(all[to], anchor) }
+}

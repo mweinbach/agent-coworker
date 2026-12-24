@@ -1,0 +1,128 @@
+/// Where something is: sheets by their names, cells by their addresses, and points on a sheet.
+namespace sheet_drawings
+
+/// Cells of a sheet, and the sheet's place in the workbook.
+@derive(Copy, Eq, Show)
+pub struct SheetArea { pub sheet: u32, pub area: sheet_model.Area }
+
+/// Where the rows and columns of the sheets are, in points. The layout of the sheets knows it.
+pub trait Places {
+    /// The left edge of a column.
+    fn x(places: Self, sheet: u32, col: u32) -> f64
+    /// The upper edge of a row.
+    fn y(places: Self, sheet: u32, row: u32) -> f64
+    /// The column that covers a point.
+    fn col_at(places: Self, sheet: u32, x: f64) -> u32
+    /// The row that covers a point.
+    fn row_at(places: Self, sheet: u32, y: f64) -> u32
+}
+
+/// Rows and columns that are all of one size, for tests.
+@derive(Copy)
+pub struct EvenPlaces { pub width: f64 = 48.0, pub height: f64 = 15.0 }
+
+impl Places for EvenPlaces {
+    fn x(places: EvenPlaces, _sheet: u32, col: u32) -> f64 { col.to_f64() * places.width }
+    fn y(places: EvenPlaces, _sheet: u32, row: u32) -> f64 { row.to_f64() * places.height }
+    fn col_at(places: EvenPlaces, _sheet: u32, x: f64) -> u32 { std.f64.clamp(x / places.width, 0.0, 1.0e9).to_u32() }
+    fn row_at(places: EvenPlaces, _sheet: u32, y: f64) -> u32 { std.f64.clamp(y / places.height, 0.0, 1.0e9).to_u32() }
+}
+
+/// Finds a sheet by its name, in any case when no other one fits.
+fn find_sheet(book: sheet_model.Workbook, name: str) -> u32 fails { Error } {
+    if book.sheet_index(name) is .Some(index) { return index }
+    let names: Vec<str> = []
+    for i in 0..std.num.min(book.sheets.len(), 30) { names.push("\"${book.sheets[i].name}\"") }
+    fail error("There is no sheet \"$name\". The sheets are ${std.text.join(names, ", ")}.")
+}
+
+/// The sheet that a request means when it doesn't have to name a range.
+pub fn sheet_of(book: sheet_model.Workbook, name: Option<str>) -> u32 fails { Error } {
+    if name is .Some(own) { return find_sheet(book, own)? }
+    if book.sheets.len() != 1 { fail error("Say which sheet with \"sheet\".") }
+    0
+}
+
+/// Reads `Budget!A1:C9`, or `A1:C9` on the sheet that is given apart.
+pub fn area_of(book: sheet_model.Workbook, range: str, sheet: Option<u32>) -> SheetArea fails { Error } {
+    let own = sheet_parts.split_range(range) catch { sheet_parts.Error { message } => fail error(message) }
+    let place: u32 = 0
+    if own.sheet is .Some(name) {
+        place = find_sheet(book, name)?
+    } else if sheet is .Some(index) {
+        place = index
+    } else {
+        if book.sheets.len() > 1 {
+            let first = sheet_parts.full_name(book.sheets[0].name, sheet_model.Area.cell(0, 0))
+            fail error("Say which sheet \"$range\" is on, as in \"$first\".")
+        }
+        place = sheet_of(book, .None)?
+    }
+    let area = sheet_model.Area.parse(own.cells) ?? fail error("\"${own.cells}\" is not a range. Write it like \"A1:C9\".")
+    SheetArea { sheet: place, area }
+}
+
+/// The same when the sheet is given by its name, if at all. An unknown one only matters when the range names none itself.
+fn area_on(book: sheet_model.Workbook, range: str, sheet: Option<str>) -> SheetArea fails { Error } {
+    let own = sheet_parts.split_range(range) catch { sheet_parts.Error { message } => fail error(message) }
+    if own.sheet.is_some() || sheet.is_none() { return area_of(book, range, .None)? }
+    area_of(book, range, .Some(sheet_of(book, sheet)?))?
+}
+
+/// A sheet and cells as people write them.
+fn name_of(book: sheet_model.Workbook, sheet: u32, area: sheet_model.Area) -> str {
+    sheet_parts.full_name(book.sheets[sheet.to_u64()].name, area)
+}
+
+/// An area with dollar signs, as names and charts store it.
+pub fn absolute(area: sheet_model.Area) -> str {
+    let (left, right) = (sheet_model.col_name(area.left), sheet_model.col_name(area.right))
+    let (top, bottom) = (area.top + 1, area.bottom + 1)
+    if area.is_all_rows() { return "$$$left:$$$right" }
+    if area.is_all_cols() { return "$$$top:$$$bottom" }
+    if area.is_cell() { return "$$$left$$$top" }
+    "$$$left$$$top:$$$right$$$bottom"
+}
+
+/// Cells as charts store them, with their sheet and dollar signs.
+fn stored_name(book: sheet_model.Workbook, place: SheetArea) -> str {
+    "${sheet_formulas.quote_sheet(book.sheets[place.sheet.to_u64()].name)}!${absolute(place.area)}"
+}
+
+/// A range as people write it, without the equals sign that it may start with.
+fn after_equals(range: str) -> view str { without_equals(sheet_model.trim(range)) }
+
+fn without_equals(text: view str) -> view str {
+    let from: u64 = 0
+    while from < text.len() && text.byte(from) == '=' { from += 1 }
+    text[from..text.len()]
+}
+
+/// A place on a sheet, in points.
+@derive(Copy)
+struct Box { x: f64, y: f64, width: f64, height: f64 }
+
+/// A point that is kept inside its own cell.
+fn inside<P: Places>(places: P, sheet: u32, at: sheet_model.AnchorPoint) -> (f64, f64) {
+    let (col, row) = (std.num.min(at.col, sheet_model.MAX_COLS), std.num.min(at.row, sheet_model.MAX_ROWS))
+    let x = std.f64.min(places.x(sheet, col) + at.dx, places.x(sheet, col + 1))
+    let y = std.f64.min(places.y(sheet, row) + at.dy, places.y(sheet, row + 1))
+    (x, y)
+}
+
+/// Where a drawing is on its sheet.
+fn box_of<P: Places>(places: P, sheet: u32, anchor: sheet_model.Anchor) -> Box {
+    let start = anchor.start
+    if anchor.end is .Some(end) {
+        let (left, top) = inside(places, sheet, start)
+        let (right, bottom) = inside(places, sheet, end)
+        return Box { x: left, y: top, width: std.f64.max(right - left, 0.0), height: std.f64.max(bottom - top, 0.0) }
+    }
+    let size = anchor.size ?? sheet_model.Size {}
+    Box {
+        x: places.x(sheet, std.num.min(start.col, sheet_model.MAX_COLS)) + start.dx
+        y: places.y(sheet, std.num.min(start.row, sheet_model.MAX_ROWS)) + start.dy
+        width: std.f64.max(size.width, 0.0)
+        height: std.f64.max(size.height, 0.0)
+    }
+}

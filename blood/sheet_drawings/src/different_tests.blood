@@ -1,0 +1,178 @@
+/// What this package does on purpose in another way than Rust. The list is in `lib.blood`.
+namespace sheet_drawings
+
+const SPACES_OF_FILES: [(str, str); 5] = [
+    ("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "http://purl.oclc.org/ooxml/spreadsheetml/main")
+    (DRAWING_SPACE, "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing"), (DRAWING_MAIN, "http://purl.oclc.org/ooxml/drawingml/main")
+    (CHART_SPACE, "http://purl.oclc.org/ooxml/drawingml/chart"), (RELATIONS_SPACE, "http://purl.oclc.org/ooxml/officeDocument/relationships")
+]
+
+/// The same workbook in the strict variant of the format.
+fn TestBook.to_strict(mut b: TestBook) -> TestBook fails { sheet_files.Error, office_files.Error } {
+    let parts: Vec<(str, str)> = []
+    for name in b.file.package.names() {
+        let text = b.text(name)?
+        for i in 0..SPACES_OF_FILES.len { text = text.replace(SPACES_OF_FILES[i].0, SPACES_OF_FILES[i].1) }
+        parts.push((name.clone(), text))
+    }
+    let file = sheet_files.XlsxFile.open(office_files.build_package(parts)?, office_files.Progress.new())?
+    let book = file.read(office_files.Progress.new())?
+    TestBook { file, book, places: KnownPlaces { x: [[0.0, 48.0], [0.0, 48.0]], y: [[0.0, 15.0], [0.0, 15.0]] }, values: ChartValues.new() }
+}
+
+test "strict files get strict parts, and what is copied from them fits everywhere" {
+    let first = budget()?
+    let b = first.to_strict()?
+    assert b.file.package.is_strict()
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Budget', 'type': 'line', 'range': 'A1:C4'}, {'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'F2', 'text': 'x', 'link': 'https://example.com'}, {'op': 'format_chart', 'sheet': 'Budget', 'name': 'Chart 1', 'part': 'title', 'text': 'T'}, {'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'Shape 1', 'to': 'Notes!B2'}]")?
+    for name in b.file.package.names() { if name.starts_with("xl/drawings") || name.starts_with("xl/charts") { assert !b.text(name)?.contains("http://schemas.openxmlformats.org/drawingml") && !b.text(name)?.contains("http://schemas.openxmlformats.org/officeDocument") } }
+    assert chart_in(b.reread()?.sheets[0], "Chart 1")?.title == "T"
+    let clip = b.clip("Shape 1")?
+    let loose = budget()?
+    let _ = loose.paste("Budget!B2", clip)?
+    assert !loose.text(DRAWING)?.contains("purl.oclc.org") && !loose.text("xl/drawings/_rels/drawing1.xml.rels")?.contains("purl.oclc.org")
+}
+
+test "a new color of a line stands in front of how its corners are" {
+    let b = with_chart()?
+    b.swap(CHART, "<a:ln w=\"9525\" cap=\"rnd\"><a:solidFill>", "<a:ln w=\"9525\" cap=\"rnd\"><a:pattFill prst=\"pct5\"/><a:solidFill>")?
+    b.set_part(CHART, b.text(CHART)?.replace("<a:pattFill prst=\"pct5\"/><a:solidFill>", "<a:solidFill>"))
+    b.format("'part': 'y_gridlines', 'line': '#00B050'")?
+    let xml = b.text(CHART)?
+    let line = "${xml[xml.find("00B050")?..xml.len()]}"
+    assert line.find("<a:round/>")? < line.find("</a:ln>")?
+}
+
+test "points keep their own format, and charts without changed cells stay as they are" {
+    let b = with_chart()?
+    let _ = b.edit("[{'op': 'add_chart', 'sheet': 'Budget', 'type': 'pie', 'range': 'A1:A3,D1:D3'}]")?
+    let xml = b.text(CHART)?
+    let at = xml.find("<c:pt idx=\"1\"><c:v>4</c:v></c:pt>")?
+    let more = "<c:pt idx=\"1\" formatCode=\"0.00\"><c:v>4</c:v></c:pt>"
+    b.set_part(CHART, "${xml[0..at]}$more${xml[at + 33..xml.len()]}")
+    let _ = b.values.refresh(mut b.file.package, b.book, [])?
+    let second = b.file.package.version()
+    b.book.sheets[0].rows.set_value(2, 1, .Number(7.0))
+    let done = b.values.refresh(mut b.file.package, b.book, [SheetArea { sheet: 0, area: sheet_model.Area.cell(2, 1) }])?
+    assert std.text.join(done, ",") == CHART
+    assert b.text(CHART)?.contains("<c:pt idx=\"1\" formatCode=\"0.00\"><c:v>7</c:v></c:pt>")
+    let changed = b.file.package.changed_parts(second) ?? []
+    assert std.text.join(changed, ",") == CHART
+    // Cells that no chart shows.
+    assert b.values.refresh(mut b.file.package, b.book, [SheetArea { sheet: 0, area: sheet_model.Area.cell(40, 1) }, SheetArea { sheet: 1, area: sheet_model.Area.cell(2, 1) }])?.is_empty()
+    let tree = b.file.package.open_xml(CHART)?
+    let shown: Vec<str> = []
+    let root = b.file.package.trees[tree].root()
+    for own in shown_cells(b.file.package.trees[tree], root, b.book) { shown.push("${own.sheet}:${own.area}") }
+    assert std.text.join(shown, " ") == "0:B1 0:A2:A4 0:B2:B4 0:C1 0:A2:A4 0:C2:C4"
+}
+
+test "two shapes with one link do not lose it when one of them changes" {
+    let b = budget()?
+    let _ = b.edit("[{'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'F2', 'name': 'A', 'link': 'https://example.com'}, {'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'F9', 'name': 'B'}]")?
+    let xml = b.text(DRAWING)?
+    let from = xml.find("<a:hlinkClick")?
+    let link = "${xml[from..xml.find_from("/>", from)? + 2]}"
+    b.set_part(DRAWING, xml.replace("name=\"B\"/>", "name=\"B\">$link</xdr:cNvPr>"))
+    assert count_of(b.text(DRAWING)?, "<a:hlinkClick") == 2
+    let _ = b.edit("[{'op': 'change_shape', 'sheet': 'Budget', 'name': 'A', 'link': null}]")?
+    assert b.text("xl/drawings/_rels/drawing1.xml.rels")?.contains("https://example.com")
+    let _ = b.edit("[{'op': 'change_shape', 'sheet': 'Budget', 'name': 'B', 'link': null}]")?
+    assert !b.file.package.has("xl/drawings/_rels/drawing1.xml.rels") || !b.text("xl/drawings/_rels/drawing1.xml.rels")?.contains("https://example.com")
+}
+
+test "shapes with a link to a place can be copied" {
+    let b = budget()?
+    let _ = b.edit("[{'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'F2', 'name': 'A', 'link': '#Notes!B2'}, {'op': 'copy_drawing', 'sheet': 'Budget', 'name': 'A', 'to': 'Notes!A1'}]")?
+    let links = b.file.package.relations("xl/drawings/drawing2.xml")?
+    assert links.len() == 1 && links[0].target == "#Notes!B2"
+    let clip = b.clip("A")?
+    assert clip.to_json().contains("\"target\":{\"place\":\"#Notes!B2\"}")
+    let _ = b.paste("Budget!A9", clip)?
+    // In another workbook the place means nothing.
+    clip.set_source("b.xlsx", ["Budget", "Notes"])
+    let other = small_book(["S"], "")?
+    let _ = other.paste("S!A1", clip)?
+    assert !other.text(DRAWING)?.contains("hlinkClick") && other.file.package.relations(DRAWING)?.is_empty()
+}
+
+test "numbers of series near the largest one" {
+    let b = with_chart()?
+    b.set_part(CHART, b.text(CHART)?.replace("<c:idx val=\"1\"/><c:order val=\"1\"/>", "<c:idx val=\"18446744073709551615\"/><c:order val=\"18446744073709551615\"/>"))
+    b.format("'part': 'series', 'add': true, 'text': 'New', 'values': [1, 2]")?
+    assert b.chart()?.plots[0].series.len() == 3
+}
+
+test "a title that was switched off at an odd place, and a chart without a plot" {
+    let b = with_chart()?
+    let xml = b.text(CHART)?
+    let gone = xml.replace("<c:autoTitleDeleted val=\"0\"/>", "")
+    b.set_part(CHART, gone.replace("</c:plotArea>", "</c:plotArea><c:autoTitleDeleted val=\"1\"/>"))
+    let own = std.json.Value.parse("{\"op\":\"change_chart\",\"sheet\":\"Budget\",\"name\":\"Chart 1\",\"title\":null}")?
+    let _ = b.step(own, no_data())?
+    assert count_of(b.text(CHART)?, "autoTitleDeleted") == 1
+    b.set_part(CHART, "${xml[0..xml.find("<c:plotArea>")?]}<c:plotArea><c:layout/><c:spPr/></c:plotArea>${xml[xml.find("</c:plotArea>")? + "</c:plotArea>".len()..xml.len()]}")
+    b.change("'type': 'line', 'range': 'A1:C4'")?
+    assert b.chart()?.plots[0].series.len() == 2
+}
+
+test "a damaged list of relations elsewhere does not stop a deletion" {
+    let b = full_book()?
+    b.file.package.set("xl/worksheets/_rels/sheet2.xml.rels", std.bytes.of_str("<Relationships><oops"))
+    let op = std.json.Value.parse("{\"op\":\"delete_drawing\",\"sheet\":\"Budget\",\"name\":\"Chart 1\"}")?
+    assert b.step(op, no_data())? == "Deleted \"Chart 1\" from sheet \"Budget\"."
+    assert !b.file.package.has(CHART)
+}
+
+test "clips with charts that cannot be read, and with prefixes that nobody knows" {
+    let source = full_book()?
+    let clip = source.clip("Chart 1")?
+    clip.parts[0].data = std.bytes.of_str("<c:chartSpace><oops")
+    let b = small_book(["S"], "")?
+    assert b.refused("{\"op\": \"paste_drawing\", \"at\": \"A1\", \"clip\": ${clip.to_json()}}")? == UNREADABLE
+    let odd = source.clip("Logo")?
+    odd.anchor = odd.anchor.replace("<xdr:clientData/>", "<odd:x/><xdr:clientData/>")
+    assert b.refused("{\"op\": \"paste_drawing\", \"at\": \"A1\", \"clip\": ${odd.to_json()}}")? == UNREADABLE
+}
+
+test "a sheet takes 2,000 drawings and no more" {
+    let b = full_book()?
+    let clip = b.clip("Logo")?
+    let xml = b.text(DRAWING)?
+    let from = xml.find("<xdr:oneCellAnchor")?
+    let out = std.bytes.Bytes.new()
+    out.push_str("${xml[0..from]}")
+    for _ in 0..2000 { out.push_str(GROUP) }
+    out.push_str("</xdr:wsDr>")
+    b.set_part(DRAWING, out.to_str()?)
+    for op in ["{\"op\": \"paste_drawing\", \"at\": \"Budget!A1\", \"clip\": ${clip.to_json()}}", "{'op': 'add_shape', 'type': 'oval', 'at': 'Budget!A1'}"] {
+        assert b.refused(op)? == "The sheet has too many drawings."
+    }
+}
+
+test "a picture that was cut off is added as far as it goes" {
+    let b = budget()?
+    let whole = picture_of(90, 200, 100)?
+    let data = std.enc.base64_str(whole.slice(0, whole.len() - 14), .Standard)
+    let _ = b.edit("[{'op': 'add_picture', 'at': 'Budget!A1', 'data': '$data'}]")?
+    assert b.place_of(0)? == "0 0 150 75"
+}
+
+test "a text with many lines in a large look is refused" {
+    let b = budget()?
+    let _ = b.edit("[{'op': 'add_shape', 'sheet': 'Budget', 'type': 'oval', 'at': 'F2', 'name': 'A', 'text': 'x'}]")?
+    let face = ""
+    for _ in 0..500 { face.push("long name ") }
+    b.set_part(DRAWING, b.text(DRAWING)?.replace("<a:rPr ", "<a:rPr dummy=\"$face\" "))
+    let text = ""
+    for _ in 0..16_000 { text.push("a\\n") }
+    assert b.refused("{'op': 'change_shape', 'sheet': 'Budget', 'name': 'A', 'text': '$text'}")? != ""
+}
+
+test "a chart that cannot be read does not stop other changes" {
+    let b = with_chart()?
+    b.set_part(CHART, "<c:chartSpace><c:broken")
+    let op = std.json.Value.parse("{'op':'add_chart','sheet':'Budget','type':'line','range':'A1:C4'}".replace("'", "\""))?
+    assert b.step(op, no_data())?.starts_with("Added")
+    assert b.text(CHART)? == "<c:chartSpace><c:broken"
+}

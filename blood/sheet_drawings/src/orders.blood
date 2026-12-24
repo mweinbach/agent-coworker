@@ -1,0 +1,79 @@
+/// The order in which the format wants what is in each element. Excel refuses some files with another one.
+namespace sheet_drawings
+
+/// What is around a chart.
+const SPACE_ORDER: [str; 15] = [
+    "date1904", "lang", "roundedCorners", "AlternateContent", "style", "clrMapOvr", "pivotSource", "protection", "chart", "spPr",
+    "txPr", "externalData", "printSettings", "userShapes", "extLst",
+]
+
+const CHART_ORDER: [str; 13] = [
+    "title", "autoTitleDeleted", "pivotFmts", "view3D", "floor", "sideWall", "backWall", "plotArea", "legend", "plotVisOnly",
+    "dispBlanksAs", "showDLblsOverMax", "extLst",
+]
+
+const TITLE_ORDER: [str; 6] = ["tx", "layout", "overlay", "spPr", "txPr", "extLst"]
+
+/// Plots, axes and the table of the data are in front of these.
+const PLOT_AREA_ORDER: [str; 2] = ["spPr", "extLst"]
+
+/// A plot, for all types of chart.
+const PLOT_ORDER: [str; 18] = [
+    "barDir", "grouping", "scatterStyle", "varyColors", "ser", "dLbls", "gapWidth", "overlap", "serLines", "dropLines", "hiLowLines",
+    "upDownBars", "marker", "smooth", "firstSliceAng", "holeSize", "axId", "extLst",
+]
+
+/// A series, for all types of chart.
+const SERIES_ORDER: [str; 21] = [
+    "idx", "order", "tx", "spPr", "explosion", "invertIfNegative", "marker", "pictureOptions", "dPt", "dLbls", "trendline", "errBars",
+    "cat", "val", "xVal", "yVal", "bubbleSize", "bubble3D", "smooth", "shape", "extLst",
+]
+
+const LEGEND_ORDER: [str; 7] = ["legendPos", "legendEntry", "layout", "overlay", "spPr", "txPr", "extLst"]
+
+const AXIS_ORDER: [str; 30] = [
+    "axId", "scaling", "delete", "axPos", "majorGridlines", "minorGridlines", "title", "numFmt", "majorTickMark", "minorTickMark",
+    "tickLblPos", "spPr", "txPr", "crossAx", "crosses", "crossesAt", "crossBetween", "auto", "lblAlgn", "lblOffset", "baseTimeUnit",
+    "majorUnit", "majorTimeUnit", "minorUnit", "minorTimeUnit", "dispUnits", "tickLblSkip", "tickMarkSkip", "noMultiLvlLbl", "extLst",
+]
+
+const SCALING_ORDER: [str; 5] = ["logBase", "orientation", "max", "min", "extLst"]
+
+const GRIDLINES_ORDER: [str; 2] = ["spPr", "extLst"]
+
+const LABELS_ORDER: [str; 16] = [
+    "dLbl", "delete", "numFmt", "spPr", "txPr", "dLblPos", "showLegendKey", "showVal", "showCatName", "showSerName", "showPercent",
+    "showBubbleSize", "separator", "showLeaderLines", "leaderLines", "extLst",
+]
+
+const POINT_ORDER: [str; 8] = ["idx", "invertIfNegative", "marker", "bubble3D", "explosion", "spPr", "pictureOptions", "extLst"]
+
+const MARKER_ORDER: [str; 4] = ["symbol", "size", "spPr", "extLst"]
+
+const TREND_ORDER: [str; 12] = [
+    "name", "spPr", "trendlineType", "order", "period", "forward", "backward", "intercept", "dispRSqr", "dispEq", "trendlineLbl",
+    "extLst",
+]
+
+const FILLS: [str; 6] = ["noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"]
+
+/// The look of a shape, or of a part of a chart.
+const SHAPE_ORDER: [str; 15] = [
+    "xfrm", "custGeom", "prstGeom", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill", "ln", "effectLst", "effectDag",
+    "scene3d", "sp3d", "extLst",
+]
+
+const LINE_ORDER: [str; 12] = [
+    "noFill", "solidFill", "gradFill", "pattFill", "prstDash", "custDash", "round", "bevel", "miter", "headEnd", "tailEnd", "extLst",
+]
+
+/// The look of letters.
+const LETTERS_ORDER: [str; 22] = [
+    "ln", "noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill", "effectLst", "effectDag", "highlight", "uLnTx", "uLn",
+    "uFillTx", "uFill", "latin", "ea", "cs", "sym", "hlinkClick", "hlinkMouseOver", "rtl", "extLst",
+]
+
+fn is_one_of(name: str, names: [str]) -> bool {
+    for i in 0..names.len { if names[i] == name { return true } }
+    false
+}

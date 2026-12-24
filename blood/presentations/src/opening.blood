@@ -1,0 +1,121 @@
+// Opens files of all formats as presentations.
+
+namespace presentations
+
+/// The most points that the pictures of old Macs in one file may have together. More of them stay as they are.
+const MAX_DRAWN_POINTS: u64 = 150_000_000
+/// The text of a file ends after this many bytes.
+const MAX_TEXT: u64 = 64 * 1024 * 1024
+
+/// A presentation that is open, and what it is from.
+pub struct Opened {
+    pub deck: slide_files.Deck
+    /// Its slides in their order.
+    pub slides: Vec<slide_files.SlideRef>
+    /// What did not come along from an older file, in sentences.
+    pub notes: Vec<str>
+    /// Whether the file has the format of PowerPoint 97 to 2003. It stays as it is, and `deck` is a new one.
+    pub is_old: bool
+}
+
+/// Whether a file has the format of PowerPoint 97 to 2003, whatever its name says.
+pub fn is_old(bytes: [u8]) -> bool { slide_older.is_old(bytes) }
+
+/// The ending that a file with an old one, such as `ppt`, gets when it is saved in the new format.
+pub fn new_extension(old: str) -> Option<str> { slide_files.new_extension(old) }
+
+/// Opens a file of any format. `today` is the date that fields of an older file show, such as `7/25/2026`.
+pub fn open(bytes: [u8], today: str) -> Opened fails { Error } {
+    if is_old(bytes) { return opened_old(converted(bytes, today, drawing_raster.NoVectors {})?)? }
+    if !is_zip(bytes) { fail unknown_file(bytes) }
+    let package = office_files.Package.open(bytes.to_vec(), .Slide) catch { office_files.Error { message } => fail plain(message) }
+    check_package(package)?
+    let deck = slide_files.Deck.of(package) catch { office_files.Error { message } => fail plain(message) }
+    Opened { slides: slides_of(deck)?, deck, notes: [], is_old: false }
+}
+
+/// Like [[open]], and pictures of old Macs (PICT) in an older file become PNG files. Office can't show them anymore.
+pub fn open_with_fonts(mut fonts: drawing_text.TextFonts, bytes: [u8], today: str) -> Opened needs { drawing_fonts.FontFiles } fails { Error } {
+    let made = open(bytes, today)?
+    if !made.is_old { return made }
+    // Drawing needs the files of fonts, which nobody has while a file is converted. So the pictures are drawn after the first
+    // time, and it is converted once more with them. Nearly no file has any.
+    let drawn = drawn_pictures(made.deck.package, mut fonts)
+    if drawn.files.is_empty() { return made }
+    opened_old(converted(bytes, today, drawn)?)?
+}
+
+fn opened_old(move made: slide_older.Converted) -> Opened fails { Error } {
+    let slide_older.Converted { deck, notes } = move made
+    Opened { slides: slides_of(deck)?, deck, notes, is_old: true }
+}
+
+fn slides_of(deck: slide_files.Deck) -> Vec<slide_files.SlideRef> fails { Error } { deck.slides() catch { office_files.Error { message } => fail plain(message) } }
+
+fn converted<V: drawing_raster.VectorPictures>(bytes: [u8], today: str, vectors: V) -> slide_older.Converted fails { Error } {
+    slide_older.convert_with(bytes, today, vectors) catch { office_files.Error { message } => fail unread_file(bytes, message) }
+}
+
+/// Pictures that were drawn before, as PNG files by the hash of what they were made of.
+struct DrawnPictures { files: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new() }
+
+fn hash_of_bytes(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+impl drawing_raster.VectorPictures for DrawnPictures {
+    fn draw(d: DrawnPictures, bytes: [u8]) -> Option<drawing.Picture> fails { drawing_raster.Error } {
+        let .Some(file) = d.files.get_view(hash_of_bytes(bytes)) else { return .None }
+        .Some(drawing_raster.decode(file[..])?)
+    }
+}
+
+/// Draws the pictures of old Macs in a new deck.
+fn drawn_pictures(package: office_files.Package, mut fonts: drawing_text.TextFonts) -> DrawnPictures needs { drawing_fonts.FontFiles } {
+    let out = DrawnPictures {}
+    let left = MAX_DRAWN_POINTS
+    for name in package.names() {
+        if !name.ends_with(".pict") { continue }
+        let bytes = package.read(name) catch { office_files.Error { .. } => continue }
+        let picture = drawing_pictures.decode(bytes, mut fonts) catch { drawing_pictures.Error { .. } => continue }
+        let points = picture.width * picture.height
+        if points > left { break }
+        left -= points
+        let file = drawing_raster.encode_png(picture) catch { drawing_raster.Error { .. } => continue }
+        out.files.insert(hash_of_bytes(bytes), file)
+    }
+    out
+}
+
+/// The text of a file of any format, slide by slide and without looking at how it is laid out.
+pub fn to_text(bytes: [u8], today: str, progress: office_files.Progress) -> str fails { Error } {
+    look(progress)?
+    let own = open(bytes, today)?
+    let out = ""
+    let notes = std.BTreeMap.new<str, str>()
+    for i in 0..own.slides.len() {
+        look(progress)?
+        if out.len() > MAX_TEXT {
+            out.push("The text of the slides from ${i + 1} on is left out.\n")
+            break
+        }
+        out.push("# Slide ${i + 1}\n")
+        for block in text_of(own.deck, own.slides[i].part) {
+            out.push(block)
+            out.push("\n")
+        }
+        // Many slides can lead to the same page of notes.
+        let page = slide_files.linked_part(own.deck.package, own.slides[i].part, "notesSlide") ?? ""
+        if page != "" {
+            if !notes.contains(page) { notes.insert(page.clone(), own.deck.speaker_notes(own.slides[i].part)) }
+            let said = notes.get_cloned(page) ?? ""
+            if !said.is_empty() { out.push("Notes: $said\n") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The text of a slide, one entry for each shape. A slide that is damaged has none.
+fn text_of(deck: slide_files.Deck, part: str) -> Vec<str> {
+    let tree = deck.package.read_xml(part) catch { office_files.Error { .. } => return [] }
+    slide_files.slide_text(slide_files.root_of(tree))
+}

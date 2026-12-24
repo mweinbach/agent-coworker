@@ -23,18 +23,40 @@ pub fn themes() -> Vec<Theme> {
 pub struct Created { pub editor: Editor, pub slides: Vec<std.json.Value> }
 
 /// Builds a deck. `now` is the time that its properties say it was made at, such as `2026-01-31T12:00:00Z`.
+///
+/// The drawer is lost when this fails. To keep it, make an editor for [[deck_for]] and call [[Editor.build]].
 pub fn create(outline: std.json.Value, files: Files, move drawer: slide_layout.Drawer, now: str) -> Created needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let ed = Editor.new(deck_for(outline, now)?, drawer)
+    let slides = ed.build(outline, files)?
+    Created { editor: ed, slides }
+}
+
+/// The names of the themes, the usual one first.
+fn theme_names() -> Vec<str> { [own.name.clone() for own in themes()] }
+
+/// The deck without slides that [[Editor.build]] starts from, in the theme of the outline.
+pub fn deck_for(outline: std.json.Value, now: str) -> slide_files.Deck fails { office_files.Error } {
     let a = Args.of(outline)
-    let names: Vec<str> = []
-    for own in slide_files.DESIGNS { names.push("${own.name}") }
-    let theme = a.choice("theme", names)? ?? names[0].clone()
-    let slides = list_in(outline, a.see("slides"))? ?? fail error("'slides' must be a list with at least one slide.")
-    if slides.len() == 0 { fail error("'slides' must be a list with at least one slide.") }
-    if slides.len() > MAX_OUTLINE { fail error("A new deck can have at most $MAX_OUTLINE slides.") }
+    let theme = a.choice("theme", theme_names())? ?? ""
+    let slides = slides_in(outline)?
     let title = a.text("title")? ?? title_in(slides) ?? ""
     let chosen: u64 = 0
     for i in 0..slide_files.DESIGNS.len() { if slide_files.DESIGNS[i].name == theme { chosen = i } }
-    let ed = Editor.new(slide_files.blank(slide_files.DESIGNS[chosen], title, now)?, drawer)
+    slide_files.blank(slide_files.DESIGNS[chosen], title, now)?
+}
+
+fn slides_in(outline: std.json.Value) -> view std.json.Value fails { office_files.Error } {
+    let slides = list_in(outline, "slides")? ?? fail error("'slides' must be a list with at least one slide.")
+    if slides.len() == 0 { fail error("'slides' must be a list with at least one slide.") }
+    if slides.len() > MAX_OUTLINE { fail error("A new deck can have at most $MAX_OUTLINE slides.") }
+    slides
+}
+
+/// Fills the deck of [[deck_for]] with the slides of the same outline, and gives what the answer says about each.
+pub fn Editor.build(mut ed: Editor, outline: std.json.Value, files: Files) -> Vec<std.json.Value> needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    let a = Args.of(outline)
+    let slides = slides_in(outline)?
+    for name in ["theme", "slides", "title"] { let _ = a.see(name) }
     let _ = ed.begin()
     if given(outline, a.see("size")) is .Some(size) { if (size.as_str() ?? "") != "16:9" { let _ = ed.apply("set_slide_size", Answer {}.with("size", size.to_owned()).value(), files)? } }
     if given(outline, a.see("colors")) is .Some(colors) { let _ = ed.apply("set_theme_colors", Answer {}.with("colors", colors.to_owned()).value(), files)? }
@@ -61,7 +83,7 @@ pub fn create(outline: std.json.Value, files: Files, move drawer: slide_layout.D
     }
     ed.fit_text()
     ed.end()
-    Created { editor: ed, slides: out }
+    out
 }
 
 fn title_in(slides: std.json.Value) -> Option<str> { slides.at_view(0)?.get_view("title")?.as_str() }

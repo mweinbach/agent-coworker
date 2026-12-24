@@ -1,4 +1,25 @@
 namespace windows_check
 
 /// The biggest entry points of `presentations`, so that they are compiled.
-fn check_presentations() {}
+fn check_presentations() { use_a_presentation() catch { presentations.Error { .. } => return } }
+
+priv fn use_a_presentation() fails { presentations.Error } {
+    let progress = office_files.Progress.new()
+    let (today, now) = ("1/31/2026", "2026-01-31T12:00:00Z")
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let files = slide_edit.Files.new()
+        presentations.check_edit_names("a.pptx", .None)?
+        let made = presentations.create_file(mut fonts, .Null, "a.pptx", files, now, progress)?
+        presentations.check_in_place(made.bytes, "a.pptx")?
+        let edited = presentations.edit_file(mut fonts, made.bytes, "a.pptx", .Null, files, progress)?
+        let _ = presentations.to_text(edited.bytes, today, progress)?
+        let _ = presentations.read_file(mut fonts, edited.bytes, presentations.ReadRequest {}, today, progress)?
+        let _ = presentations.draw_slides(mut fonts, edited.bytes, presentations.DrawRequest {}, today, progress)?.total
+        let _ = presentations.to_pdf(mut fonts, edited.bytes, "a.pptx", "all", today, progress)?.page_count
+        let _ = presentations.convert_file(mut fonts, edited.bytes, "a.pptm", today)?.notes
+        let s = presentations.Slides.new(presentations.open_with_fonts(mut fonts, edited.bytes, today)?, slide_layout.Drawer.new(fonts))
+        let _ = (s.title(0), s.text(0), s.speaker_notes(0), s.media(0), s.page_png(0, 1.0)?.png)
+        let _ = (presentations.color_on(mut s.deck, "a", "accent1"), presentations.layout_of(mut s.deck, "a"), presentations.is_hidden(mut s.deck, "a"))
+    }
+}

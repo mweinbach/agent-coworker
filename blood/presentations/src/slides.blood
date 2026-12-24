@@ -1,0 +1,243 @@
+// An open presentation: what is on its slides, and how they look.
+
+namespace presentations
+
+/// A presentation that can be read and drawn.
+///
+/// Its functions count slides from 0. An editor on the screen has a [[slide_edit.Editor]] in its place, which holds the same
+/// deck and drawer, so either can be made of the other.
+pub struct Slides {
+    pub deck: slide_files.Deck
+    pub drawer: slide_layout.Drawer
+    /// All slides in their order.
+    pub all: Vec<slide_files.SlideRef>
+    /// See [[Opened.notes]].
+    pub notes: Vec<str>
+    pub is_old: bool
+}
+
+pub fn Slides.new(move opened: Opened, move drawer: slide_layout.Drawer) -> Slides {
+    let Opened { deck, slides, notes, is_old } = move opened
+    Slides { deck, drawer, all: slides, notes, is_old }
+}
+
+pub fn Slides.len(s: Slides) -> u64 { s.all.len() }
+
+fn Slides.part(s: Slides, index: u64) -> str fails { Error } {
+    if index >= s.all.len() { fail error("There is no such slide.") }
+    s.all[index].part.clone()
+}
+
+/// What the title of a slide says. None for a slide without one, and for a number that no slide has.
+pub fn Slides.title(s: Slides, index: u64) -> Option<str> {
+    let part = s.part(index) catch { Error { .. } => return .None }
+    let tree = s.deck.package.read_xml(part) catch { office_files.Error { .. } => return .None }
+    slide_files.slide_title(slide_files.root_of(tree))
+}
+
+/// The text of a slide, one entry for each shape.
+pub fn Slides.text(s: Slides, index: u64) -> Vec<str> {
+    let part = s.part(index) catch { Error { .. } => return [] }
+    text_of(s.deck, part)
+}
+
+/// What the speaker says on a slide.
+pub fn Slides.speaker_notes(s: Slides, index: u64) -> str {
+    let part = s.part(index) catch { Error { .. } => return "" }
+    s.deck.speaker_notes(part)
+}
+
+/// Where the video and sound of a slide are, in shares of the slide. Only a slide that has some is drawn for this.
+pub fn Slides.media(mut s: Slides, index: u64) -> Vec<slide_shows.MediaSpot> needs { drawing_fonts.FontFiles } {
+    let part = s.part(index) catch { Error { .. } => return [] }
+    slide_shows.media_spots(mut s.drawer, mut s.deck, part) catch { office_files.Error { .. } => [] }
+}
+
+/// The deck at a glance: its size, theme and layouts, and what `count` slides from `from` on are called.
+pub fn Slides.outline(mut s: Slides, from: u64, count: u64) -> std.json.Value fails { Error } {
+    let list: Vec<std.json.Value> = []
+    let known = KnownParts {}
+    let index = from
+    while index < s.all.len() && index - from < count {
+        list.push(s.line_of(index, mut known) catch { office_files.Error { message } => fail plain(message) })
+        index += 1
+    }
+    let out = Fields {}
+    out.count("slide_count", s.all.len())
+    let size = s.deck.size()
+    let area = Fields {}
+    area.tenth("width", size.w)
+    area.tenth("height", size.h)
+    area.text("unit", "points")
+    out.put("size", area.value())
+    out.put("theme", theme_json(s.deck))
+    let layouts = [own.name.clone() for own in s.deck.layouts()]
+    out.put("layouts", texts_value(layouts))
+    out.put("slides", list_value(list))
+    out.value()
+}
+
+/// What was found out about parts that many slides share.
+struct KnownParts {
+    /// The names of layouts.
+    names: std.BTreeMap<str, Option<str>> = std.BTreeMap.new(),
+    /// Whether pages of notes say something.
+    has_notes: std.BTreeMap<str, bool> = std.BTreeMap.new(),
+}
+
+/// What an outline says about a slide.
+fn Slides.line_of(mut s: Slides, index: u64, mut known: KnownParts) -> std.json.Value fails { office_files.Error } {
+    let part = s.all[index].part.clone()
+    let tree = s.deck.package.read_xml(part)?
+    let root = slide_files.root_of(tree)
+    let out = Fields {}
+    out.text("slide", s.all[index].id)
+    out.count("position", index + 1)
+    out.put("title", if slide_files.slide_title(root) is .Some(title) { text_value(title) } else { .Null })
+    if slide_files.linked_part(s.deck.package, part, "slideLayout") is .Some(layout) {
+        if !known.names.contains(layout) { known.names.insert(layout.clone(), name_of(mut s.deck, layout)) }
+        if known.names.get_cloned(layout) is .Some(found) { if found is .Some(name) { out.text("layout", name) } }
+    }
+    out.count("shapes", slide_edit.list_shapes(tree).len())
+    if slide_files.is_hidden(root) { out.flag("hidden", true) }
+    if slide_files.linked_part(s.deck.package, part, "notesSlide") is .Some(page) {
+        if !known.has_notes.contains(page) { known.has_notes.insert(page.clone(), !s.deck.speaker_notes(part).trim().is_empty()) }
+        if known.has_notes.get_cloned(page) == .Some(true) { out.flag("has_notes", true) }
+    }
+    out.value()
+}
+
+fn name_of(mut deck: slide_files.Deck, layout: str) -> Option<str> {
+    let tree = deck.package.open_xml(layout) catch { office_files.Error { .. } => return .None }
+    slide_files.name_of_layout(slide_files.root_of(deck.package.trees[tree]))
+}
+
+/// The theme of the first master.
+fn theme_json(deck: slide_files.Deck) -> std.json.Value {
+    let theme = if slide_files.linked_part(deck.package, deck.main, "slideMaster") is .Some(master) { deck.theme_of(master) } else { slide_files.Theme.plain() }
+    let colors = Fields {}
+    for i in 0..slide_files.COLOR_SLOTS.len() {
+        let name = match slide_files.COLOR_SLOTS[i] {
+            "dk1" => "text1"
+            "lt1" => "background1"
+            "dk2" => "text2"
+            "lt2" => "background2"
+            "hlink" => "hyperlink"
+            "folHlink" => "followed_hyperlink"
+            own => "$own"
+        }
+        colors.text(name, hex_of(theme.colors[i]))
+    }
+    let out = Fields {}
+    out.text("name", theme.name)
+    out.text("heading_font", theme.major.latin)
+    out.text("body_font", theme.minor.latin)
+    out.put("colors", colors.value())
+    out.value()
+}
+
+/// Draws a slide as it is shown, to look at its shapes.
+fn Slides.drawn(mut s: Slides, index: u64) -> slide_layout.DrawnSlide needs { drawing_fonts.FontFiles } fails { Error } {
+    let part = s.part(index)?
+    let number = s.deck.first_number() + index
+    s.drawer.draw(mut s.deck, part, number, slide_layout.DrawOptions {}) catch { office_files.Error { message } => fail plain(message) }
+}
+
+/// One slide with its shapes, what moves and plays on it, its notes, and problems with its layout.
+pub fn Slides.read_slide(mut s: Slides, index: u64, options: ReadOptions) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
+    let part = s.part(index)?
+    let drawn = s.drawn(index)?
+    let chain = s.deck.chain(part) catch { office_files.Error { message } => fail plain(message) }
+    let tree: view office_files.Xml = s.deck.package.trees[chain.slide.tree]
+    let places = std.BTreeMap.new<str, office_files.NodeId>()
+    for own in slide_edit.list_shapes(tree) { places.insert(own.id.clone(), own.node) }
+    let shapes: Vec<std.json.Value> = []
+    for shape in drawn.shapes {
+        let element: Option<slide_files.Element> = .None
+        if places.get_cloned(shape.id) is .Some(node) { element = .Some(slide_files.Element { tree, id: node }) }
+        shapes.push(shape_json(s.deck.package, part, shape, element, options))
+    }
+    let out = Fields {}
+    out.text("slide", s.all[index].id)
+    out.count("position", index + 1)
+    if chain.layout_name(s.deck) is .Some(name) { out.text("layout", name) }
+    if slide_files.is_hidden(slide_files.root_of(tree)) { out.flag("hidden", true) }
+    out.text("background", hex_of(drawn.background))
+    out.put("shapes", list_value(shapes))
+    out.join(slide_motion.Motion.of(s.deck, chain).json())
+    let notes = s.deck.speaker_notes(part)
+    if !notes.trim().is_empty() { out.text("notes", notes) }
+    let issues = [issue_json(issue).value() for issue in drawn.check()]
+    if !issues.is_empty() { out.put("issues", list_value(issues)) }
+    out.value()
+}
+
+/// Problems with the layout of some slides, in the order of the deck.
+pub fn Slides.issues(mut s: Slides, chosen: [u64], progress: office_files.Progress) -> Vec<std.json.Value> needs { drawing_fonts.FontFiles } fails { Error } {
+    let is_chosen = Vec.filled(s.all.len(), false)
+    for index in chosen { if index < s.all.len() { is_chosen[index] = true } }
+    let out: Vec<std.json.Value> = []
+    for index in 0..s.all.len() {
+        if !is_chosen[index] { continue }
+        look(progress)?
+        for issue in s.drawn(index)?.check() {
+            let own = issue_json(issue)
+            own.text("slide", s.all[index].id)
+            own.count("position", index + 1)
+            out.push(own.value())
+        }
+    }
+    out
+}
+
+/// Draws some slides in the given order, with their pictures. Numbers that no slide has are left out.
+pub fn Slides.lay_out(mut s: Slides, chosen: [u64], progress: office_files.Progress) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { Error } {
+    let out = s.drawer.lay_out_slides_while(mut s.deck, chosen, progress) catch { office_files.Error { message } => fail plain(message) }
+    let notes = s.notes.clone()
+    for note in out.notes { notes.push(note.clone()) }
+    out.notes = notes
+    out
+}
+
+/// A slide as a picture.
+pub struct DrawnPage {
+    /// Counted from 0.
+    pub index: u64
+    /// For people and models, such as `Slide 3` or `Slide 4 (hidden)`.
+    pub label: str
+    pub png: Vec<u8>
+}
+
+/// Draws one slide as a PNG file, with `scale` pixels for a point.
+pub fn Slides.page_png(mut s: Slides, index: u64, scale: f64) -> DrawnPage needs { drawing_fonts.FontFiles } fails { Error } {
+    let drawn = s.drawn(index)?
+    s.picture_of(drawn, index, scale)?
+}
+
+/// A slide that was drawn just now as a PNG file.
+fn Slides.picture_of(mut s: Slides, drawn: slide_layout.DrawnSlide, index: u64, scale: f64) -> DrawnPage needs { drawing_fonts.FontFiles } fails { Error } {
+    let options = drawing_raster.Options { scale }
+    let png = drawing_text.page_to_png(mut s.drawer.fonts, drawn.page, s.drawer.pictures, options) catch { drawing_raster.Error { message } => fail error(message) }
+    let mark = if is_hidden(mut s.deck, s.all[index].part) { " (hidden)" } else { "" }
+    DrawnPage { index, label: "Slide ${index + 1}$mark", png }
+}
+
+/// How a color looks on a slide, as operations write it: `accent1 lighter 40%`. None for a text that is no color.
+pub fn color_on(mut deck: slide_files.Deck, part: str, name: str) -> Option<drawing.Color> {
+    let source = slide_edit.color_xml(name) catch { office_files.Error { .. } => return .None }
+    let tree = office_files.Xml.parse(source, .Slide) catch { office_files.Error { .. } => return .None }
+    let chain = deck.chain(part) catch { office_files.Error { .. } => return .None }
+    chain.scheme.color(slide_files.root_of(tree), .None)
+}
+
+/// The part of the layout that a slide uses.
+pub fn layout_of(mut deck: slide_files.Deck, part: str) -> Option<str> {
+    let chain = deck.chain(part) catch { office_files.Error { .. } => return .None }
+    if chain.layout is .Some(own) { .Some(own.part.clone()) } else { .None }
+}
+
+/// Whether a slide is left out of a show.
+pub fn is_hidden(mut deck: slide_files.Deck, part: str) -> bool {
+    let tree = deck.package.open_xml(part) catch { office_files.Error { .. } => return false }
+    slide_files.is_hidden(slide_files.root_of(deck.package.trees[tree]))
+}

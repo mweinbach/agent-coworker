@@ -1,0 +1,210 @@
+/// Files that are something else, and files from strangers.
+namespace presentations
+
+fn zip_of(parts: [(str, str)]) -> Vec<u8> fails { Error } {
+    try {
+        let out = office_files.ArchiveWriter.new()
+        for (name, text) in parts { out.add(name, std.bytes.of_str(text), true) }
+        out.finish([])?
+    } catch { office_files.Error { message } => fail error(message) }
+}
+
+fn office_file(kind: str) -> Vec<u8> fails { Error } {
+    zip_of([
+        ("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"xml\" ContentType=\"$kind\"/></Types>"),
+        ("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"main.xml\"/></Relationships>"),
+        ("main.xml", "<a/>"),
+    ])?
+}
+
+/// What every function says about a file that it can't open.
+fn refusal(bytes: [u8]) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    let said = message_of(try open(bytes, TODAY))
+    let operations = json_of("[{'op': 'duplicate_slide', 'slide': 1}]")?
+    for other in [
+        message_of(try to_text(bytes, TODAY, quiet())), message_of(try read_file(mut fonts, bytes, ReadRequest {}, TODAY, quiet())),
+        message_of(try edit_file(mut fonts, bytes, "a.pptx", operations, test_files()?, quiet())), message_of(try draw_slides(mut fonts, bytes, DrawRequest {}, TODAY, quiet())),
+        message_of(try to_pdf(mut fonts, bytes, "a.pptx", "all", TODAY, quiet())), message_of(try convert_file(mut fonts, bytes, "a.pptx", TODAY)),
+    ] { if other != said { return "$other and $said" } }
+    said
+}
+
+test "a file of another kind is named" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        assert refusal([])? == "The file is empty."
+        assert refusal(b"%PDF-1.7\n")? == "The file is a PDF, not a presentation."
+        assert refusal(b"{\\rtf1 a}")? == "The file is a text document, not a presentation."
+        assert refusal(b"<html></html>")? == NO_PRESENTATION
+        assert refusal(sample("macros.doc")?)? == "The file is a Word document, not a presentation."
+        assert refusal(sample("workbook.xls")?)? == "The file is an Excel workbook, not a presentation."
+        assert refusal(sample("workbook.ods")?)? == "The file is a spreadsheet, not a presentation."
+        assert refusal(sample("macros.xlsb")?)? == "The file is an Excel workbook, not a presentation."
+        assert refusal(office_file("application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")?)? == "The file is a Word document, not a presentation."
+        assert refusal(office_file("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")?)? == "The file is an Excel workbook, not a presentation."
+        assert refusal(zip_of([("mimetype", "application/vnd.oasis.opendocument.presentation"), ("content.xml", "<a/>")])?)? == OPEN_SLIDES
+        assert refusal(zip_of([("mimetype", "application/vnd.oasis.opendocument.text"), ("content.xml", "<a/>")])?)? == "The file is a text document, not a presentation."
+        assert refusal(zip_of([("Index/Document.iwa", "x")])?)? == APPLE
+        for own in [refusal(zip_of([("a.txt", "x")])?)?, refusal(b"PK not a zip")?] { assert own != "no error" && own.len() > 20 && own.ends_with(".") }
+    }
+}
+
+test "a file with a password says so" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let file = office_files.CompoundFile.new(.Small)
+        file.put("EncryptedPackage", [1, 2, 3])?
+        file.put("EncryptionInfo", [1, 2, 3])?
+        assert refusal(file.write()?)? == PASSWORD
+    }
+}
+
+/// Values that don't belong where they are put.
+const VALUES: [str; 22] = [
+    "", "0", "-1", "1", "255", "65536", "99999999999999999999", "-99999999999999999999", "1e308", "NaN", "x", "rId1", "rId2", "rId99", "../slides/slide1.xml", "#", "true",
+    "2147483647", "4294967295", "ppt/presentation.xml", "é", "tx1",
+]
+
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, limit: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state % std.num.max(limit, 1)
+}
+
+/// Text with other values in its XML, and tags that are gone or there twice.
+fn damaged_xml(source: str, mut dice: Dice) -> str {
+    let text = source.clone()
+    for _ in 0..=dice.roll(5) {
+        let quotes: Vec<u64> = []
+        let at: u64 = 0
+        while true {
+            at = text.find_from("=\"", at) catch { NotFound { .. } => break }
+            at += 2
+            quotes.push(at)
+        }
+        if quotes.is_empty() { return text }
+        let from = quotes[dice.roll(quotes.len())]
+        let end = text.find_from("\"", from) catch { NotFound { .. } => continue }
+        if dice.roll(3) < 2 {
+            text = "${text[..from]}${VALUES[dice.roll(VALUES.len)]}${text[end..]}"
+            continue
+        }
+        let start = from
+        while start > 0 && text.byte(start) != '<' { start -= 1 }
+        let after = text.find_from(">", from) catch { NotFound { .. } => continue }
+        let tag = "${text[start..after + 1]}"
+        text = "${text[..start]}${if dice.roll(2) == 0 { "$tag$tag" } else { "" }}${text[after + 1..]}"
+    }
+    text
+}
+
+/// Puts a file through all that this package does. Gives how many of the calls did something. What was saved has to open again.
+fn use_all(mut fonts: drawing_text.TextFonts, bytes: [u8], seed: u64) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+    let done: u64 = 0
+    if (try to_text(bytes, TODAY, quiet())).is_ok() { done += 1 }
+    for request in [ReadRequest {}, ReadRequest { slides: .Some("1,last"), options: ReadOptions { formatting: true } }, ReadRequest { check: true, slides: .Some("1") }] {
+        if (try read_file(mut fonts, bytes, request, TODAY, quiet())).is_ok() { done += 1 }
+    }
+    if (try draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("1"), dpi: 36.0 }, TODAY, quiet())).is_ok() { done += 1 }
+    if seed % 3 == 0 { if (try to_pdf(mut fonts, bytes, "a.pptx", "1", TODAY, quiet())).is_ok() { done += 1 } }
+    let operations = json_of("[{'op': 'add_shape', 'slide': 1, 'x': 10, 'y': 10, 'width': 90, 'height': 50, 'text': 'New'}, {'op': 'duplicate_slide', 'slide': 1}, {'op': 'set_footer', 'footer': 'The end'}, {'op': 'add_animation', 'slide': 1, 'shape': '2', 'effect': 'fade'}]")?
+    for own in [operations, json_of("[{'op': 'set_notes', 'slide': 1, 'text': 'x'}, {'op': 'delete_slide', 'slide': 'last'}]")?] {
+        if (try edit_file(mut fonts, bytes, "a.pptx", own, test_files()?, quiet())) is .Ok(saved) {
+            let _ = open(saved.bytes, TODAY)?
+            done += 1
+        }
+    }
+    done
+}
+
+fn use_damaged(seed: u64, rounds: u64) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+    let whole = made("a.pptx", SLIDES)?
+    let fonts = new_fonts()
+    let names = ["ppt/slides/slide1.xml", "ppt/slides/slide2.xml", "ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "ppt/slides/_rels/slide1.xml.rels", "[Content_Types].xml", "ppt/slideMasters/slideMaster1.xml", "ppt/slideMasters/_rels/slideMaster1.xml.rels", "ppt/theme/theme1.xml", "_rels/.rels"]
+    let done: u64 = 0
+    for round in 0..rounds {
+        let dice = Dice { state: (seed + round) * 7919 + 0x12345678 }
+        let which = names[if round % 3 == 0 { 0 } else { dice.roll(names.len) }]
+        let bytes = with_parts(whole) { name, part => if name == which { std.bytes.of_str(damaged_xml(std.text.from_utf8_slice(part) catch { std.Malformed { .. } => "no text" }, mut dice)) } else { part.clone() } }?
+        done += use_all(mut fonts, bytes, round)?
+    }
+    done
+}
+
+test "nothing in a damaged .pptx stops the program, part 1" { provide { drawing_fonts.FontFiles.Nothing } { assert use_damaged(1, 60)? > 200 } }
+test "nothing in a damaged .pptx stops the program, part 2" { provide { drawing_fonts.FontFiles.Nothing } { assert use_damaged(1000, 60)? > 200 } }
+test "nothing in a damaged .pptx stops the program, part 3" { provide { drawing_fonts.FontFiles.Nothing } { assert use_damaged(2000, 60)? > 200 } }
+
+test "nothing in a damaged .ppt stops the program" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let done: u64 = 0
+        for (k, file) in [(1u64, "deck.ppt"), (2, "macros.ppt"), (3, "interop/slide_older/source/every_look.ppt"), (4, "interop/slide_older/source/test_pictures_from_a_mac_are_drawn_1.ppt"), (5, "interop/slide_older/source/test_a_sound_starts_with_its_effect_1.ppt")] {
+            let bytes = sample(file)?
+            let noise = Noise { state: 77 * k }
+            for round in 0..12u64 { done += use_all(mut fonts, damaged(bytes, mut noise), round)? }
+        }
+        assert done > 150
+    }
+}
+
+test "hostile slides are read, drawn and changed" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let deep = ""
+        for _ in 0..200u64 { deep.push("<p:grpSp><p:nvGrpSpPr/><p:grpSpPr/>") }
+        for _ in 0..200u64 { deep.push("</p:grpSp>") }
+        let shapes = """
+            <p:sp><p:nvSpPr><p:cNvPr id="x"/></p:nvSpPr><p:spPr><a:xfrm rot="NaN"><a:off x="1e99" y="-9"/><a:ext cx="-5" cy="99999999999999999999"/></a:xfrm><a:prstGeom prst="nope"/></p:spPr><p:txBody><a:p><a:pPr lvl="4294967295" marL="-9999999999"/><a:r><a:rPr sz="-3"/><a:t>x</a:t></a:r></a:p></p:txBody></p:sp><p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></p:xfrm><a:graphic><a:graphicData><a:tbl><a:tr h="1"><a:tc gridSpan="9999" rowSpan="0"/></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame><p:pic><p:blipFill><a:blip r:embed="rId999"/></p:blipFill><p:spPr/></p:pic>
+            """
+        let source = "<p:sld xmlns:p=\"p\" xmlns:a=\"a\" xmlns:r=\"r\"><p:cSld><p:spTree>$shapes$deep</p:spTree></p:cSld></p:sld>"
+        let bytes = with_parts(made("a.pptx", "[{'title': 'T', 'body': 'b'}]")?) { name, part => if name == "ppt/slides/slide1.xml" { std.bytes.of_str(source) } else { part.clone() } }?
+        let fonts = new_fonts()
+        let _ = use_all(mut fonts, bytes, 0)?
+        for end in [bytes.len() / 2, bytes.len() / 3, 4, 1] { assert message_of(try open(bytes[..end], TODAY)) != "no error" }
+        assert to_pdf(mut fonts, bytes, "a", "all", TODAY, quiet())?.page_count == 1
+    }
+}
+
+/// A file with many slides that all lead to one page of notes.
+fn shared_notes(count: u64, letters: u64) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+    let slides: Vec<str> = []
+    for i in 0..count { slides.push("{'title': '$i', 'notes': 'n'}") }
+    let words = std.bytes.Bytes.new()
+    for _ in 0..letters / 8 { words.push_str("letters ") }
+    let long = words.to_str() catch { std.Malformed { .. } => fail error("no text") }
+    with_parts(made("a.pptx", "[${std.text.join(slides, ",")}]")?) { name, part =>
+        let text = std.text.from_utf8_slice(part) catch { std.Malformed { .. } => return part.clone() }
+        if name.starts_with("ppt/slides/_rels/") {
+            let at = text.find("notesSlides/notesSlide") catch { NotFound { .. } => return part.clone() }
+            let end = text.find_from(".xml", at) catch { NotFound { .. } => return part.clone() }
+            return std.bytes.of_str("${text[..at]}notesSlides/notesSlide1${text[end..]}")
+        }
+        if name == "ppt/notesSlides/notesSlide1.xml" { return std.bytes.of_str(text.replace("<a:t>n</a:t>", "<a:t>$long</a:t>")) }
+        part.clone()
+    }?
+}
+
+test "a page of notes that all slides share is read once" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bytes = shared_notes(90, 1_000_000)?
+        let text = to_text(bytes, TODAY, quiet())?
+        assert text.len() > MAX_TEXT && text.len() < MAX_TEXT + 2_000_000
+        assert text.ends_with("on is left out.\n")
+        assert told(read_file(mut new_fonts(), bytes, ReadRequest {}, TODAY, quiet())?, "slides.89.has_notes") == "true"
+    }
+}
+
+test "a file that unpacks to too much is refused in plain words" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let zeros: Vec<u8> = Vec.filled(60 * 1024 * 1024, 0u8)
+        let archive = office_files.Archive.open(made("a.pptx", "[{'title': 'T'}]")?, .Office)?
+        let out = office_files.ArchiveWriter.new()
+        for name in archive.names() { out.add(name, archive.read(name)?, true) }
+        for i in 0..5u64 { out.add("ppt/media/image$i.png", zeros, true) }
+        assert message_of(try open(out.finish([])?, TODAY)) == TOO_MUCH
+    }
+}

@@ -177,5 +177,11 @@ test "a whole deck is drawn slide by slide, with its pictures" {
         assert one.pages.len() == 1 && one.pages[0].index == 2 && one.pictures.all.is_empty()
         let some = drawer.lay_out_slides(mut deck, [1, 9, 0])?
         assert [p.index for p in some.pages] == [1, 0]
+
+        let progress = office_files.Progress.new()
+        assert drawer.lay_out_slides_while(mut deck, [0, 2], progress)?.pages.len() == 2 && progress.share() == .Some(1.0)
+        progress.stop()
+        let ended = try { "${drawer.lay_out_slides_while(mut deck, [0, 2], progress)?.pages.len()}" } catch { office_files.Error { message } => message }
+        assert ended == office_files.STOPPED
     }
 }

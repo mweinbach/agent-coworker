@@ -360,3 +360,18 @@ test "the number of a part is another one after each change, and the same after 
     assert p.restore(start)
     assert p.part_version("a.png") == first && p.part_version("b.xml") == tree
 }
+
+test "the size of a file is known before it is saved" {
+    let p = Package.open(build_package([("a.xml", "<a/>"), ("b.xml", "<b/>")])?, .Slide)?
+    assert p.size_at_most() >= p.save()?.len()
+    let noise: Vec<u8> = []
+    let n: u64 = 1
+    for _ in 0..50000 {
+        n = (n * 1103515245 + 12345) & 0xffff_ffff
+        noise.push(((n >> 16) & 255).to_u8())
+    }
+    p.set("c.bin", noise)
+    assert p.size_at_most() >= 50000 && p.save()?.len() >= 50000
+    p.remove("c.bin")?
+    assert p.size_at_most() < 2000
+}

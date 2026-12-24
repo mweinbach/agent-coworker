@@ -2,7 +2,7 @@
 namespace slide_edit
 
 /// A shape of a slide, with the id that a drawing of it reports: its number, and `#2` and so on after one that is there twice.
-struct Listed { id: str, node: office_files.NodeId }
+pub struct Listed { pub id: str, pub node: office_files.NodeId }
 
 fn at(x: office_files.Xml, node: office_files.NodeId) -> slide_files.Element { slide_files.Element { tree: x, id: node } }
 
@@ -18,7 +18,7 @@ fn branch_of(x: office_files.Xml, block: office_files.NodeId) -> Option<office_f
 fn is_shape(x: office_files.Xml, node: office_files.NodeId) -> bool { slide_files.is_shape(at(x, node)) }
 
 /// Every shape of a slide, also those in groups, in the order in which they are drawn.
-fn list_shapes(x: office_files.Xml) -> Vec<Listed> {
+pub fn list_shapes(x: office_files.Xml) -> Vec<Listed> {
     let out: Vec<Listed> = []
     let ids = slide_files.ShapeIds.new()
     // Where to go on at each level.

@@ -1,0 +1,125 @@
+/// How quick whole files are, each with opening: `COWORK_SPEED=1 blood test --release -k "how quick" --show-output`, and
+/// `COWORK_SPEED=pdf` measures only what has that name. The `speed` test in
+/// `crates/cowork-office/src/blood_interop/presentations.rs` measures the same steps in Rust with the same decks of 200 slides.
+namespace presentations
+
+const LONG_WORDS: [str; 12] = ["north", "river", "stone", "paper", "cloud", "green", "metal", "carries", "between", "following", "considerable", "of"]
+
+/// Words that look random and are the same in every run.
+fn some_words(mut seed: u64, count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        seed = seed * 48271 % 2147483647
+        if i > 0 { out.push(" ") }
+        out.push(LONG_WORDS[seed % 12])
+    }
+    out
+}
+
+fn big_photo(width: u64, height: u64) -> Vec<u8> fails { Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for row in 0..height {
+        for column in 0..width {
+            let (x, y) = (column * 255 / width, row * 255 / height)
+            for v in [x, y, x * y / 255, 255] { rgba.push(v.to_u8()) }
+        }
+    }
+    drawing_raster.encode_png(drawing.Picture { width, height, rgba }) catch { drawing_raster.Error { message } => fail error(message) }
+}
+
+/// Slides with a list and by turns a picture, a table, a chart or nothing beside it.
+fn long_outline() -> str {
+    let seed: u64 = 7
+    let slides: Vec<str> = []
+    for i in 0..200 {
+        let title = some_words(mut seed, 4)
+        let lines: Vec<str> = []
+        for _ in 0..5 { lines.push("'${some_words(mut seed, 8)}'") }
+        let own = match i % 4 {
+            0 => "'op': 'add_picture', 'path': 'photo${i % 5}.png', 'alt_text': 'A photo'"
+            1 => {
+                let rows: Vec<str> = []
+                for _ in 0..10 {
+                    let cells: Vec<str> = []
+                    for _ in 0..5 { cells.push("'${some_words(mut seed, 1)}'") }
+                    rows.push("[${std.text.join(cells, ", ")}]")
+                }
+                "'op': 'add_table', 'rows': [${std.text.join(rows, ", ")}]"
+            }
+            3 => {
+                let series: Vec<str> = []
+                for s in 0..3 {
+                    let values: Vec<str> = ["${(i * 7 + s * 13 + v * 5) % 50 + 1}" for v in 0..12]
+                    series.push("{'name': 'Series $s', 'values': [${std.text.join(values, ", ")}]}")
+                }
+                let names: Vec<str> = ["'M${c + 1}'" for c in 0..12]
+                "'op': 'add_chart', 'type': 'column', 'categories': [${std.text.join(names, ", ")}], 'series': [${std.text.join(series, ", ")}]"
+            }
+            _ => ""
+        }
+        let add = if own == "" { "" } else { ", 'add': [{$own, 'x': 500, 'y': 130, 'width': 420, 'height': 300}]" }
+        slides.push("{'title': '$title', 'body': [${std.text.join(lines, ", ")}]$add}")
+    }
+    "{'title': 'Long', 'theme': 'clean', 'fonts': {'heading': 'Noto Sans', 'body': 'Noto Sans'}, 'slides': [${std.text.join(slides, ", ")}]}"
+}
+
+fn big_files() -> slide_edit.Files fails { Error } {
+    let out = slide_edit.Files.new()
+    for i in 0..5 { out.add("photo$i.png", big_photo(1200 + i, 800)?) }
+    out.today = TODAY
+    out
+}
+
+fn long_deck() -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    create_file(mut fonts, json_of(long_outline())?, "a.pptx", big_files()?, NOW, quiet())?.bytes
+}
+
+fn long_older() -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    std.compress.gzip.decompress(sample("interop/presentations/long.ppt.gz")?, 10_000_000) catch { _ => fail error("This is not packed.") }
+}
+
+@derive(Copy, Eq)
+enum Work { Create, Text, Outline, OneSlide, Issues, Draw, Edit, Pdf }
+
+fn work_on(mut fonts: drawing_text.TextFonts, bytes: [u8], work: Work, change: std.json.Value) -> u64 needs { drawing_fonts.FontFiles } fails { Error } {
+    let nobody = quiet()
+    match work {
+        .Create => long_deck()?.len()
+        .Text => to_text(bytes, TODAY, nobody)?.len()
+        .Outline => read_file(mut fonts, bytes, ReadRequest {}, TODAY, nobody)?.len()
+        .OneSlide => read_file(mut fonts, bytes, ReadRequest { slides: .Some("100") }, TODAY, nobody)?.len()
+        .Issues => read_file(mut fonts, bytes, ReadRequest { check: true }, TODAY, nobody)?.len()
+        .Draw => draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("100") }, TODAY, nobody)?.slides[0].png.len()
+        .Edit => edit_file(mut fonts, bytes, "a.pptx", change, test_files()?, nobody)?.bytes.len()
+        .Pdf => to_pdf(mut fonts, bytes, "a.pptx", "all", TODAY, nobody)?.bytes.len()
+    }
+}
+
+const WORKS: [(str, Work); 8] = [("create", .Create), ("text", .Text), ("outline", .Outline), ("one slide", .OneSlide), ("issues", .Issues), ("draw slide 100", .Draw), ("edit", .Edit), ("pdf", .Pdf)]
+
+test "how quick whole files are" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let older = open(long_older()?, TODAY)?
+        assert older.deck.slides()?.len() == 200 && older.notes.is_empty()
+        let .Some(only) = std.sys.Env.var("COWORK_SPEED") else { return }
+        // Fonts are kept from one call to the next, as in Rust.
+        let fonts = new_fonts()
+        for (kind, bytes) in [("pptx", long_deck()?), ("ppt", long_older()?)] {
+            std.sys.Stdio.eprintln("$kind: ${bytes.len() / 1024} KB")
+            let read = read_file(mut fonts, bytes, ReadRequest { slides: .Some("100") }, TODAY, quiet())?
+            let change = json_of("[{'op': 'set_text', 'slide': 100, 'shape': '${told(read, "slides.0.shapes.0.id")}', 'text': 'Other words'}]")?
+            for (name, work) in WORKS {
+                if only != "1" && only != name || kind == "ppt" && work == .Create { continue }
+                // The best of a few, as others use the computer as well.
+                let best = std.u64.MAX
+                for _ in 0..5 {
+                    let timer = std.time.Timer.start()
+                    assert work_on(mut fonts, bytes, work, change)? > 0
+                    best = std.num.min(best, timer.elapsed_ns())
+                }
+                std.sys.Stdio.eprintln("$kind $name: ${best / 1_000_000}.${best / 100_000 % 10} ms")
+            }
+        }
+    }
+}

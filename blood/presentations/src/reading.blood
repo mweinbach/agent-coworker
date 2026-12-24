@@ -1,0 +1,240 @@
+// Slides as JSON, for models.
+
+namespace presentations
+
+/// Rows of a chart's data that are listed, without its head.
+const MAX_CHART_ROWS: u64 = 60
+const MAX_TABLE_ROWS: u64 = 100
+
+/// How a slide is told about.
+@derive(Copy, Eq, Show)
+pub struct ReadOptions {
+    /// Adds fonts, colors, and other settings of each run.
+    pub formatting: bool = false
+}
+
+/// The fields of an object in the order in which they come.
+struct Fields { names: Vec<str> = [], values: Vec<std.json.Value> = [] }
+
+fn Fields.put(mut f: Fields, name: str, move value: std.json.Value) {
+    f.names.push(name.clone())
+    f.values.push(value)
+}
+
+fn Fields.text(mut f: Fields, name: str, text: str) { f.put(name, text_value(text)) }
+
+fn Fields.flag(mut f: Fields, name: str, is_on: bool) { f.put(name, .Bool { value: is_on }) }
+
+fn Fields.count(mut f: Fields, name: str, n: u64) { f.put(name, std.json.Value.from_u64(n)) }
+
+/// Points or degrees with one decimal.
+fn Fields.tenth(mut f: Fields, name: str, value: f64) {
+    let own = std.f64.round(value * 10.0) / 10.0
+    f.put(name, if own == std.f64.trunc(own) && std.f64.abs(own) < 1e15 { std.json.Value.from_i64(own.to_i64()) } else { std.json.Value.from_f64(own) })
+}
+
+/// Adds the fields of an object.
+fn Fields.join(mut f: Fields, value: std.json.Value) {
+    match value {
+        .Object { keys, values } => for i in 0..keys.len() { f.put(keys.get(i), values.get(i).clone()) }
+        _ => {}
+    }
+}
+
+fn Fields.value(move f: Fields) -> std.json.Value {
+    let own: Fields = move f
+    .Object { keys: own.names.items, values: own.values.items }
+}
+
+fn text_value(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+fn list_value(move all: Vec<std.json.Value>) -> std.json.Value { .List { items: all.items } }
+
+fn texts_value(all: [str]) -> std.json.Value { list_value([text_value(text) for text in all]) }
+
+fn hex_of(c: drawing.Color) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for v in [c.r, c.g, c.b] {
+        let (high, low) = ((v >> 4).to_u64(), (v & 15).to_u64())
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+/// A color as operations accept it.
+fn color_name(parent: slide_files.Element) -> Option<str> {
+    let own = parent.child("solidFill")?.first()?
+    let value = own.attr("val")?
+    match own.local() {
+        "srgbClr" => .Some("#$value")
+        "schemeClr" => .Some(match value {
+            "tx1" | "dk1" => "text1"
+            "tx2" | "dk2" => "text2"
+            "bg1" | "lt1" => "background1"
+            "bg2" | "lt2" => "background2"
+            "hlink" => "hyperlink"
+            "folHlink" => "followed_hyperlink"
+            _ => value
+        })
+        _ => .None
+    }
+}
+
+/// A run's own settings. What it inherits is left out.
+fn run_json(run: slide_files.Element) -> std.json.Value {
+    let out = Fields {}
+    out.text("text", if run.is("br") { "\n" } else if run.child("t") is .Some(t) { t.text() } else { "" })
+    let .Some(own) = run.child("rPr") else { return out.value() }
+    if own.flag("b") is .Some(is_on) { out.flag("bold", is_on) }
+    if own.flag("i") is .Some(is_on) { out.flag("italic", is_on) }
+    if own.attr("u") is .Some(kind) { out.flag("underline", kind != "none") }
+    if own.number("sz") is .Some(size) { out.tenth("size", size / 100.0) }
+    if color_name(own) is .Some(color) { out.text("color", color) }
+    if own.child("latin") is .Some(latin) { if latin.attr("typeface") is .Some(font) { out.text("font", font) } }
+    if own.child("hlinkClick").is_some() { out.flag("has_link", true) }
+    out.value()
+}
+
+fn paragraph_json(p: slide_files.Element) -> std.json.Value {
+    let out = Fields {}
+    out.count("level", slide_files.level_of(p) + 1)
+    if p.child("pPr") is .Some(own) { if own.attr("algn") is .Some(align) {
+        out.text("align", match align { "ctr" => "center", "r" => "right", "just" => "justify", _ => "left" })
+    } }
+    let runs: Vec<std.json.Value> = []
+    for e in p.elements() { if e.is("r") || e.is("fld") || e.is("br") { runs.push(run_json(e)) } }
+    out.put("runs", list_value(runs))
+    out.value()
+}
+
+/// Adds the text of a shape: as one text, or as paragraphs when they have levels or their formatting is wanted.
+fn put_text(body: slide_files.Element, options: ReadOptions, mut out: Fields) {
+    let paragraphs = body.all("p")
+    if options.formatting {
+        out.put("paragraphs", list_value([paragraph_json(p) for p in paragraphs]))
+        return
+    }
+    let is_flat = true
+    for p in paragraphs { if slide_files.level_of(p) > 0 { is_flat = false } }
+    if is_flat {
+        out.text("text", lines_of(body))
+        return
+    }
+    let list: Vec<std.json.Value> = []
+    for p in paragraphs {
+        let own = Fields {}
+        own.text("text", slide_files.paragraph_text(p))
+        own.count("level", slide_files.level_of(p) + 1)
+        list.push(own.value())
+    }
+    out.put("paragraphs", list_value(list))
+}
+
+/// The paragraphs of a text as lines.
+fn lines_of(body: slide_files.Element) -> str {
+    let out = ""
+    let is_first = true
+    for p in body.all("p") {
+        if !is_first { out.push("\n") }
+        is_first = false
+        out.push(slide_files.paragraph_text(p))
+    }
+    out
+}
+
+fn put_table(table: slide_files.Element, mut out: Fields) {
+    let rows = table.all("tr")
+    let list: Vec<std.json.Value> = []
+    for i in 0..std.num.min(rows.len(), MAX_TABLE_ROWS) {
+        let cells: Vec<std.json.Value> = []
+        for cell in rows[i].all("tc") {
+            // Covered by a merged cell.
+            if cell.flag("hMerge") == .Some(true) || cell.flag("vMerge") == .Some(true) {
+                cells.push(.Null)
+                continue
+            }
+            cells.push(text_value(if cell.child("txBody") is .Some(body) { lines_of(body) } else { "" }))
+        }
+        list.push(list_value(cells))
+    }
+    out.count("row_count", rows.len())
+    out.put("rows", list_value(list))
+    if rows.len() > MAX_TABLE_ROWS { out.text("note", "Only the first $MAX_TABLE_ROWS rows are listed.") }
+}
+
+/// The part with the chart of a frame.
+fn chart_part(package: office_files.Package, part: str, shape: slide_files.Element) -> Option<str> {
+    let id = shape.path(["graphic", "graphicData", "chart"])?.rel_id("id")?
+    let link = package.relation(part, id) catch { office_files.Error { .. } => return .None }
+    let own = link?
+    if own.is_external { .None } else { .Some(own.path) }
+}
+
+fn put_chart(package: office_files.Package, part: str, shape: slide_files.Element, mut out: Fields) {
+    let .Some(name) = chart_part(package, part, shape) else { return }
+    let tree = package.read_xml(name) catch { office_files.Error { .. } => return }
+    let .Some(chart) = slide_files.Chart.read(slide_files.root_of(tree)) else { return }
+    let kinds: Vec<str> = []
+    for group in chart.groups {
+        let kind = group.kind.name()
+        if kinds.is_empty() || kinds[kinds.len() - 1] != kind { kinds.push(kind) }
+    }
+    out.text("chart_type", std.text.join(kinds, " and "))
+    if chart.title() is .Some(title) { out.text("chart_title", title) }
+    let table = slide_files.data_table(chart)
+    let count = std.num.max(table.len(), 1) - 1
+    out.count("points", count)
+    let rows: Vec<std.json.Value> = []
+    for i in 0..std.num.min(table.len(), MAX_CHART_ROWS + 1) { rows.push(texts_value(table[i])) }
+    out.put("data", list_value(rows))
+    if count > MAX_CHART_ROWS { out.text("note", "Only the first $MAX_CHART_ROWS points are listed.") }
+}
+
+/// What is told about a shape. `element` is what the file says of it.
+fn shape_json(package: office_files.Package, part: str, shape: slide_layout.ShapeBox, element: Option<slide_files.Element>, options: ReadOptions) -> std.json.Value {
+    let out = Fields {}
+    out.text("id", shape.id)
+    out.text("type", shape.kind)
+    if !shape.name.is_empty() { out.text("name", shape.name) }
+    if shape.placeholder is .Some(own) { out.text("placeholder", own.kind) }
+    let placed = shape.placed
+    out.tenth("x", placed.rect.x)
+    out.tenth("y", placed.rect.y)
+    out.tenth("width", placed.rect.w)
+    out.tenth("height", placed.rect.h)
+    if placed.rotation != 0.0 { out.tenth("rotation", placed.rotation) }
+    if shape.parent is .Some(parent) { out.text("group", parent) }
+    if shape.fill is .Some(fill) { out.text("fill", hex_of(fill)) }
+    let .Some(e) = element else { return out.value() }
+    if e.path(["spPr", "prstGeom"]) is .Some(geometry) { if geometry.attr("prst") is .Some(kind) {
+        if kind != "rect" && kind != "line" { out.text("geometry", kind) }
+    } }
+    if slide_files.non_visual(e) is .Some(about) { if about.child("cNvPr") is .Some(own) {
+        let alt = own.attr("descr") ?? ""
+        if !alt.is_empty() { out.text("alt_text", alt) }
+    } }
+    if e.child("txBody") is .Some(body) {
+        let is_empty = true
+        if shape.text is .Some(text) { is_empty = text.is_empty }
+        if !is_empty {
+            put_text(body, options, mut out)
+            if shape.text is .Some(text) {
+                out.tenth("text_size", text.smallest)
+                if text.color is .Some(color) { out.text("text_color", hex_of(color)) }
+            }
+        } else if shape.placeholder.is_some() { out.text("text", "") }
+    }
+    if shape.kind == "table" { if e.path(["graphic", "graphicData", "tbl"]) is .Some(table) { put_table(table, mut out) } }
+    if shape.kind == "chart" { put_chart(package, part, e, mut out) }
+    out.value()
+}
+
+fn issue_json(issue: slide_layout.Issue) -> Fields {
+    let out = Fields {}
+    out.text("kind", issue.kind.name())
+    out.put("shapes", texts_value(issue.shapes))
+    out.text("message", issue.message)
+    out
+}

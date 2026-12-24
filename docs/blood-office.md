@@ -49,7 +49,7 @@ Everything here is pure code (`caps: []`), except `system_fonts`. A package may 
 | `sheet_macros` | `sheets/vba/excel`, `forms`, `book`, `run`, `session`, `guard` | 4 |
 | `documents` | What joins the packages of Word files, for all formats: `mod`, `read`, `plain` and `convert` in `docs/` | Done |
 | `workbooks` | The same for workbooks: `mod` and `convert` in `sheets/`. What joins it with `sheet_edit` (`edit_file`) is still to do | Done |
-| `presentations` | The same for presentations: `mod` and `read` in `slides/` | 4 |
+| `presentations` | The same for presentations: `mod` and `read` in `slides/` | Done |
 | `spreadsheet_files` | `spreadsheet.rs`, `spreadsheet_staging.rs`: the files of the grid in the app, with versions and checks (`caps: [.Fs]`) | 4 |
 
 ## Rules

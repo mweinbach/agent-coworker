@@ -1,0 +1,67 @@
+/// What a file is that doesn't open as a presentation.
+namespace presentations
+
+const NO_PRESENTATION: str = "The file is not a presentation. It may be a web page or a text export."
+const PASSWORD: str = "This file is protected with a password. Remove the password in PowerPoint first."
+const TOO_MUCH: str = "This presentation holds too much data to open here. Split it into smaller files."
+const APPLE: str = "This is a file of an Apple app such as Keynote. Export it as a PowerPoint file there to open it here."
+const OPEN_SLIDES: str = "This is an OpenDocument presentation (.odp). Save it as a .pptx file first to open it here."
+const OPEN_DOCUMENT: str = "application/vnd.oasis.opendocument."
+/// Bytes of a small part that are looked at.
+const MAX_MIME: u64 = 200
+
+fn wrong_kind(what: str) -> Error { error("The file is $what, not a presentation.") }
+
+/// The sentence for the person about a message of the packages below.
+fn plain(message: str) -> Error {
+    // The limits on unpacked data name parts of the file that nobody knows.
+    if message.contains("Office package") && message.contains("limit") { return error(TOO_MUCH) }
+    if message.starts_with("Failed reading Office part") && message.ends_with("it is encrypted.") { return error(PASSWORD) }
+    error(message)
+}
+
+fn is_zip(bytes: [u8]) -> bool { std.bytes.starts_with(bytes, b"PK") }
+
+/// What to say about a file that is neither a compound file nor a ZIP file.
+fn unknown_file(bytes: [u8]) -> Error {
+    if std.bytes.starts_with(bytes, b"%PDF-") { return wrong_kind("a PDF") }
+    if std.bytes.starts_with(bytes, b"{\\rtf") { return wrong_kind("a text document") }
+    if bytes.len == 0 { return error("The file is empty.") }
+    error(NO_PRESENTATION)
+}
+
+/// What to say about a compound file that can't be converted. `why` is what the conversion says.
+fn unread_file(bytes: [u8], why: str) -> Error {
+    // One that is damaged can't be looked into.
+    let file = office_files.CompoundFile.open(bytes.to_vec()) catch { office_files.Error { .. } => return plain(why) }
+    for name in ["PowerPoint Document", "PP97_DUALSTORAGE", "PP40", "EncryptedPackage"] { if file.has(name) { return plain(why) } }
+    if file.is_stream("WordDocument") { return wrong_kind("a Word document") }
+    if file.is_stream("Workbook") || file.is_stream("Book") { return wrong_kind("an Excel workbook") }
+    plain(why)
+}
+
+/// Refuses a package that says that it is something else.
+fn check_package(package: office_files.Package) fails { Error } {
+    let mime = open_document_kind(package)
+    if mime.starts_with("presentation") { fail error(OPEN_SLIDES) }
+    if mime.starts_with("text") { fail wrong_kind("a text document") }
+    if mime.starts_with("spreadsheet") { fail wrong_kind("a spreadsheet") }
+    if mime.starts_with("graphics") { fail wrong_kind("a drawing") }
+    for link in slide_files.relations_of(package, "") {
+        if !link.is("officeDocument") || link.is_external { continue }
+        let own = package.type_of(link.path) catch { office_files.Error { .. } => .None }
+        let type_name = own ?? ""
+        if type_name.contains("wordprocessingml") || type_name.contains("ms-word") { fail wrong_kind("a Word document") }
+        if type_name.contains("spreadsheetml") || type_name.contains("ms-excel") { fail wrong_kind("an Excel workbook") }
+    }
+    if package.has("Index/Document.iwa") { fail error(APPLE) }
+}
+
+/// What an OpenDocument file is, such as `presentation`. Empty for other files.
+fn open_document_kind(package: office_files.Package) -> str {
+    if !package.has("mimetype") { return "" }
+    let bytes = package.read("mimetype") catch { office_files.Error { .. } => return "" }
+    if bytes.len() > MAX_MIME { return "" }
+    let mime = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return "" }
+    if mime.starts_with(OPEN_DOCUMENT) { mime[OPEN_DOCUMENT.len()..].clone() } else { "" }
+}

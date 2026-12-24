@@ -118,6 +118,20 @@ pub fn Package.dialect(p: Package) -> Dialect { p.dialect }
 /// [[Package.origin]].
 pub fn Package.is_same_file(p: Package, other: Package) -> bool { p.origin != 0 && p.origin == other.origin }
 
+/// About how many bytes the saved file takes, and rather too many than too few. This writes nothing. Changes in trees don't
+/// count, as they are small next to what a file is refused for.
+pub fn Package.size_at_most(p: Package) -> u64 {
+    let sum = p.archive.bytes.len()
+    for part in p.parts {
+        match part.content.held {
+            .Bytes => sum += p.blobs[part.content.at.to_u64()].len()
+            .Packed => sum += p.packed[part.content.at.to_u64()].packed_len()
+            _ => {}
+        }
+    }
+    sum
+}
+
 fn Package.find(p: Package, name: str) -> Option<u64> {
     let at = p.places.get_cloned(std.text.ascii_lower_str(name))?.to_u64()
     if p.parts[at].content.held == .Gone { .None } else { .Some(at) }

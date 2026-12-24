@@ -1,0 +1,273 @@
+/// Checks a file for what makes PowerPoint say that it has to repair it.
+namespace presentations
+
+/// Elements and what may be in them, in this order. Those with a bar between them take the same place.
+const ORDERS: [str; 60] = [
+    "presentation", "sldMasterIdLst notesMasterIdLst handoutMasterIdLst sldIdLst sldSz notesSz smartTags embeddedFontLst custShowLst photoAlbum custDataLst kinsoku defaultTextStyle modifyVerifier extLst",
+    "sld", "cSld clrMapOvr transition timing extLst",
+    "sldLayout", "cSld clrMapOvr transition timing hf extLst",
+    "sldMaster", "cSld clrMap sldLayoutIdLst transition timing hf txStyles extLst",
+    "notes", "cSld clrMapOvr extLst",
+    "notesMaster", "cSld clrMap hf notesStyle extLst",
+    "cSld", "bg spTree custDataLst controls extLst",
+    "sp", "nvSpPr spPr style txBody extLst",
+    "pic", "nvPicPr blipFill spPr style extLst",
+    "cxnSp", "nvCxnSpPr spPr style extLst",
+    "graphicFrame", "nvGraphicFramePr xfrm graphic extLst",
+    "spPr", "xfrm custGeom|prstGeom noFill|solidFill|gradFill|blipFill|pattFill|grpFill ln effectLst|effectDag scene3d sp3d extLst",
+    "grpSpPr", "xfrm noFill|solidFill|gradFill|blipFill|pattFill|grpFill effectLst|effectDag scene3d extLst",
+    "custGeom", "avLst gdLst ahLst cxnLst rect pathLst",
+    "ln", "noFill|solidFill|gradFill|pattFill prstDash|custDash round|bevel|miter headEnd tailEnd extLst",
+    "bodyPr", "prstTxWarp noAutofit|normAutofit|spAutoFit scene3d sp3d|flatTx extLst",
+    "pPr", "lnSpc spcBef spcAft buClrTx|buClr buSzTx|buSzPct|buSzPts buFontTx|buFont buNone|buAutoNum|buChar|buBlip tabLst defRPr extLst",
+    "rPr", "ln noFill|solidFill|gradFill|blipFill|pattFill|grpFill effectLst|effectDag highlight uLnTx|uLn uFillTx|uFill latin ea cs sym hlinkClick hlinkMouseOver rtl extLst",
+    "blipFill", "blip srcRect tile|stretch",
+    "tbl", "tblPr tblGrid tr",
+    "tc", "txBody tcPr extLst",
+    "tcPr", "lnL lnR lnT lnB lnTlToBr lnBlToTr cell3D noFill|solidFill|gradFill|blipFill|pattFill|grpFill headers extLst",
+    "txBody", "bodyPr lstStyle p",
+    "nvPr", "ph audioCd|wavAudioFile|audioFile|videoFile|quickTimeFile custDataLst extLst",
+    "cNvPr", "hlinkClick hlinkHover extLst",
+    "timing", "tnLst bldLst extLst",
+    "cBhvr", "cTn tgtEl attrNameLst",
+    "cTn", "stCondLst endCondLst endSync iterate childTnLst subTnLst",
+    "gradFill", "gsLst lin|path tileRect",
+    "style", "lnRef fillRef effectRef fontRef",
+]
+const CHART_ORDERS: [str; 14] = [
+    "chartSpace", "date1904 lang roundedCorners style clrMapOvr pivotSource protection chart spPr txPr externalData printSettings userShapes extLst",
+    "chart", "title autoTitleDeleted pivotFmts view3D floor sideWall backWall plotArea legend plotVisOnly dispBlanksAs showDLblsOverMax extLst",
+    "barChart", "barDir grouping varyColors ser dLbls gapWidth overlap serLines axId extLst",
+    "lineChart", "grouping varyColors ser dLbls dropLines hiLowLines upDownBars marker smooth axId extLst",
+    "catAx", "axId scaling delete axPos majorGridlines minorGridlines title numFmt majorTickMark minorTickMark tickLblPos spPr txPr crossAx crosses|crossesAt auto lblAlgn lblOffset tickLblSkip tickMarkSkip noMultiLvlLbl extLst",
+    "valAx", "axId scaling delete axPos majorGridlines minorGridlines title numFmt majorTickMark minorTickMark tickLblPos spPr txPr crossAx crosses|crossesAt crossBetween majorUnit minorUnit dispUnits extLst",
+    "legend", "legendPos legendEntry layout overlay spPr txPr extLst",
+]
+/// Children that may come more than once.
+const MANY: str = " tr p ser axId pivotFmt legendEntry serLines "
+/// Parts that PowerPoint only opens with their own type, by the relation that leads to them.
+const PART_TYPES: [str; 24] = [
+    "slide", "presentationml.slide+xml", "slideLayout", "presentationml.slideLayout+xml", "slideMaster", "presentationml.slideMaster+xml",
+    "notesSlide", "presentationml.notesSlide+xml", "notesMaster", "presentationml.notesMaster+xml", "theme", "officedocument.theme+xml",
+    "presProps", "presentationml.presProps+xml", "viewProps", "presentationml.viewProps+xml", "tableStyles", "presentationml.tableStyles+xml",
+    "chart", "drawingml.chart+xml", "vbaProject", "ms-office.vbaProject", "image", "image/",
+]
+/// The first number that a master or a layout can have. Those of slides are below.
+const FIRST_MASTER_ID: u64 = 2147483648
+
+struct FileCheck { package: office_files.Package, problems: Vec<str> = [] }
+
+fn FileCheck.say(mut c: FileCheck, what: str) { if c.problems.len() < 40 { c.problems.push(what.clone()) } }
+
+/// What is wrong with a new presentation. Empty when PowerPoint would open it as it is.
+fn powerpoint_problems(pptx: [u8]) -> Vec<str> {
+    let package = office_files.Package.open(pptx.to_vec(), .Slide) catch { office_files.Error { message } => return [message] }
+    let c = FileCheck { package }
+    c.check_all() catch { office_files.Error { message } => c.say("Damaged: $message") }
+    c.problems
+}
+
+fn FileCheck.check_all(mut c: FileCheck) fails { office_files.Error } {
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    let linked: std.BTreeSet<str> = std.BTreeSet.new()
+    for name in c.package.names() {
+        if !known.insert(std.text.ascii_lower_str(name)) { c.say("$name is there twice") }
+        c.check_part(name)?
+        for link in c.package.relations(if name.ends_with(".rels") { "" } else { name })? { let _ = linked.insert(std.text.ascii_lower_str(link.path)) }
+    }
+    for name in c.package.names() {
+        if !name.ends_with(".rels") && name != office_files.CONTENT_TYPES && !linked.contains(std.text.ascii_lower_str(name)) { c.say("Nothing leads to $name") }
+    }
+    c.check_types()?
+    let main: Option<str> = .None
+    for link in c.package.relations("")? { if link.is("officeDocument") { main = .Some(link.path.clone()) } }
+    let .Some(deck) = main else {
+        c.say("There is no presentation")
+        return
+    }
+    let kind = c.package.type_of(deck)? ?? ""
+    if !kind.ends_with(".main+xml") { c.say("The presentation has the type $kind") }
+    if kind.contains("macroEnabled") != c.package.related(deck, "vbaProject")?.is_some() { c.say("The type $kind doesn't fit to the macros") }
+    c.check_deck(deck)?
+}
+
+/// Its relations lead somewhere, the ids that it uses are there, and its elements are in their order.
+fn FileCheck.check_part(mut c: FileCheck, name: str) fails { office_files.Error } {
+    if name == office_files.CONTENT_TYPES || name.ends_with(".rels") { return }
+    if c.package.type_of(name)?.is_none() { c.say("$name has no type") }
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for link in c.package.relations(name)? {
+        if !ids.insert(link.id.clone()) { c.say("$name has ${link.id} twice") }
+        if link.is_external || link.path == "" { continue }
+        if !c.package.has(link.path) {
+            c.say("$name leads to ${link.path}, which is missing")
+            continue
+        }
+        let kind = c.package.type_of(link.path)? ?? ""
+        for i in 0..PART_TYPES.len() / 2 {
+            if link.is(PART_TYPES[2 * i]) && !kind.contains(PART_TYPES[2 * i + 1]) { c.say("$name leads to ${link.path} as ${link.word()}, which is $kind") }
+        }
+    }
+    if !name.ends_with(".xml") { return }
+    let tree = c.package.read_xml(name)?
+    for use in tree.relation_uses(tree.root()) { if use.id != "" && !ids.contains(use.id) { c.say("$name uses ${use.name}=${use.id}, which is missing") } }
+    let is_chart = name.contains("/charts/")
+    let numbers: std.BTreeSet<str> = std.BTreeSet.new()
+    let shapes: std.BTreeSet<str> = std.BTreeSet.new()
+    let steps: std.BTreeSet<str> = std.BTreeSet.new()
+    let node: Option<office_files.NodeId> = .Some(tree.root())
+    while node is .Some(e) {
+        node = tree.next_inside(tree.root(), e)
+        if !tree.is_element(e) || is_other_version(tree, e) { continue }
+        let tag = "${tree.local(e)}"
+        if is_chart {
+            for i in 0..CHART_ORDERS.len() / 2 { if CHART_ORDERS[2 * i] == tag && tree.full_name(e).starts_with("c:") { c.check_order(name, tree, e, CHART_ORDERS[2 * i + 1]) } }
+            continue
+        }
+        if !name.starts_with("ppt/") { continue }
+        for i in 0..ORDERS.len() / 2 { if ORDERS[2 * i] == tag { c.check_order(name, tree, e, ORDERS[2 * i + 1]) } }
+        if tag == "cNvPr" {
+            let id = tree.attr(e, "id") ?? ""
+            let n = whole_number(id) ?? 0
+            if n > 2147483647 || (n == 0 && id != "0") { c.say("$name has a shape with the number '$id'") }
+            // The picture inside of an object has the number 0, as PowerPoint writes it.
+            if n != 0 && !numbers.insert(id.clone()) { c.say("$name has two shapes with the number $id") }
+            let _ = shapes.insert(id)
+        }
+        if tag == "cTn" { if tree.attr(e, "id") is .Some(id) { if !steps.insert(id.clone()) { c.say("$name has two steps with the number $id") } } }
+        if tag == "txBody" { if tree.all(e, "p").is_empty() { c.say("$name has a text without a paragraph") } }
+        if tag == "ext" { for key in ["cx", "cy"] { if tree.attr(e, key) is .Some(size) { if whole_number(size).is_none() { c.say("$name has the size $key=$size") } } } }
+        if tag == "rPr" { if tree.attr(e, "sz") is .Some(size) { let n = whole_number(size) ?? 0; if n < 100 || n > 400000 { c.say("$name has letters of the size $size") } } }
+        if tag == "tbl" { c.check_table(name, tree, e) }
+    }
+    for tag in ["spTgt", "bldP", "bldGraphic", "bldOleChart", "inkTgt"] {
+        for e in tree.find_all(tree.root(), tag) { if !shapes.contains(tree.attr(e, "spid") ?? "") { c.say("$name moves the shape ${tree.attr(e, "spid") ?? ""}, which is missing") } }
+    }
+}
+
+/// Whether an element is what older programs read in the place of something new, with the same numbers once more.
+fn is_other_version(tree: office_files.Xml, id: office_files.NodeId) -> bool {
+    let at = tree.parent(id)
+    while at is .Some(own) {
+        if tree.local(own) == "Fallback" { return true }
+        at = tree.parent(own)
+    }
+    false
+}
+
+/// As many cells in each row as there are columns.
+fn FileCheck.check_table(mut c: FileCheck, name: str, tree: office_files.Xml, table: office_files.NodeId) {
+    let columns: u64 = 0
+    if tree.child(table, "tblGrid") is .Some(grid) { columns = tree.all(grid, "gridCol").len() }
+    for row in tree.all(table, "tr") {
+        let cells = tree.all(row, "tc").len()
+        if cells != columns { c.say("$name has a row with $cells cells in $columns columns") }
+    }
+}
+
+/// Every type belongs to a part, and once.
+fn FileCheck.check_types(mut c: FileCheck) fails { office_files.Error } {
+    let tree = c.package.read_xml(office_files.CONTENT_TYPES)?
+    let known: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tree.elements(tree.root()) {
+        let name = tree.attr(e, "PartName") ?? ".${tree.attr(e, "Extension") ?? ""}"
+        if !known.insert(std.text.ascii_lower_str(name)) { c.say("The type of $name is there twice") }
+        if name.starts_with("/") && !c.package.has(name[1..]) { c.say("$name has a type and is missing") }
+    }
+}
+
+/// What is in an element, in its order.
+fn FileCheck.check_order(mut c: FileCheck, where: str, tree: office_files.Xml, parent: office_files.NodeId, order: str) {
+    let places = order.split(" ")
+    let (last, last_name) = (0u64, "")
+    for e in tree.elements(parent) {
+        let name = "${tree.local(e)}"
+        let at = places.len()
+        for i in 0..places.len() { for one in places[i].split("|") { if one == name { at = i } } }
+        if at == places.len() {
+            if name != "AlternateContent" { c.say("$where: <${tree.local(parent)}> can't have <$name>") }
+            continue
+        }
+        if last_name != "" && at < last { c.say("$where: <${tree.local(parent)}> has <$name> too late") }
+        if last_name != "" && at == last && !MANY.contains(" $name ") { c.say("$where: <${tree.local(parent)}> has <$name> after <$last_name>") }
+        last = std.num.max(last, at)
+        last_name = name
+    }
+}
+
+/// The numbers of slides, masters and layouts, and what each of them needs.
+fn FileCheck.check_deck(mut c: FileCheck, main: str) fails { office_files.Error } {
+    let tree = c.package.read_xml(main)?
+    let slides: std.BTreeSet<str> = std.BTreeSet.new()
+    let parts: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tree.find_all(tree.root(), "sldId") {
+        // Sections name slides too.
+        if tree.rel_id(e, "id") is .Some(link) {
+            let id = tree.attr(e, "id") ?? ""
+            let n = whole_number(id) ?? 0
+            if n < 256 || n >= FIRST_MASTER_ID || !slides.insert(id.clone()) { c.say("A slide has the number '$id'") }
+            if c.package.relation(main, link)? is .Some(own) {
+                if !own.is("slide") || !parts.insert(own.path.clone()) { c.say("The slide $id is ${own.path}, a ${own.word()} or there twice") }
+                c.check_parent(own.path, "slideLayout")?
+                c.check_notes(own.path)?
+            }
+        }
+    }
+    for link in c.package.relations(main)? { if link.is("slide") && !parts.contains(link.path) { c.say("${link.path} is in no place of the deck") } }
+    for section in tree.find_all(tree.root(), "section") {
+        for e in tree.find_all(section, "sldId") { if !slides.contains(tree.attr(e, "id") ?? "") { c.say("A section has the slide ${tree.attr(e, "id") ?? ""}, which is missing") } }
+    }
+    let numbers: std.BTreeSet<str> = std.BTreeSet.new()
+    let masters: u64 = 0
+    for e in tree.find_all(tree.root(), "sldMasterId") {
+        masters += 1
+        c.check_number(tree.attr(e, "id"), mut numbers)
+        let link = c.package.relation(main, tree.rel_id(e, "id") ?? "")?
+        if link is .Some(own) { c.check_master(own.path, mut numbers)? } else { c.say("A master has no part") }
+    }
+    if masters == 0 { c.say("There is no master") }
+    let sizes = tree.find_all(tree.root(), "sldSz")
+    if sizes.len() != 1 { c.say("There are ${sizes.len()} sizes") } else {
+        for key in ["cx", "cy"] {
+            let n = whole_number(tree.attr(sizes[0], key) ?? "") ?? 0
+            if n < 914400 || n > 51206400 { c.say("The slides have the size $key=$n") }
+        }
+    }
+    if tree.child(tree.root(), "notesSz").is_none() { c.say("The notes have no size") }
+}
+
+fn FileCheck.check_number(mut c: FileCheck, id: Option<str>, mut known: std.BTreeSet<str>) {
+    // PowerPoint gives numbers to masters without one.
+    let .Some(own) = id else { return }
+    let n = whole_number(own) ?? 0
+    if n < FIRST_MASTER_ID || n > 4294967295 || !known.insert(own.clone()) { c.say("A master or layout has the number '$own'") }
+}
+
+fn FileCheck.check_parent(mut c: FileCheck, part: str, kind: str) fails { office_files.Error } {
+    let all = c.package.all_related(part, kind)?
+    if all.len() != 1 { c.say("$part has ${all.len()} relations to a $kind") }
+}
+
+fn FileCheck.check_notes(mut c: FileCheck, slide: str) fails { office_files.Error } {
+    let all = c.package.all_related(slide, "notesSlide")?
+    if all.len() > 1 { c.say("$slide has ${all.len()} pages of notes") }
+    for page in all {
+        c.check_parent(page, "notesMaster")?
+        if c.package.all_related(page, "slide")? != [slide.clone()] { c.say("$page belongs to another slide than $slide") }
+    }
+}
+
+fn FileCheck.check_master(mut c: FileCheck, part: str, mut numbers: std.BTreeSet<str>) fails { office_files.Error } {
+    c.check_parent(part, "theme")?
+    let tree = c.package.read_xml(part)?
+    let layouts: std.BTreeSet<str> = std.BTreeSet.new()
+    for e in tree.find_all(tree.root(), "sldLayoutId") {
+        c.check_number(tree.attr(e, "id"), mut numbers)
+        let link = c.package.relation(part, tree.rel_id(e, "id") ?? "")?
+        if link is .Some(own) {
+            let _ = layouts.insert(own.path.clone())
+            if c.package.all_related(own.path, "slideMaster")? != [part.clone()] { c.say("${own.path} has another master than $part") }
+        }
+    }
+    for path in c.package.all_related(part, "slideLayout")? { if !layouts.contains(path) { c.say("$part has no number for $path") } }
+}

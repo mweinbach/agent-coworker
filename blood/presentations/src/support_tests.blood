@@ -1,0 +1,73 @@
+/// What the tests of this package share.
+namespace presentations
+
+const TODAY: str = "7/25/2026"
+const NOW: str = "2026-01-31T12:00:00Z"
+
+fn new_fonts() -> drawing_text.TextFonts { drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only()) }
+
+fn quiet() -> office_files.Progress { office_files.Progress.new() }
+
+fn sample(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } { office_fixtures.bytes(path) catch { std.sys.IoError { .. } => fail error("There is no file $path.") } }
+
+/// Reads JSON. Tests write it with single quotes.
+fn json_of(text: str) -> std.json.Value fails { Error } { std.json.Value.parse(text.replace("'", "\"")) catch { std.json.Bad { .. } => fail error("This is not JSON: $text") } }
+
+/// A value inside of another, such as `shapes.1.text`: text as it is, everything else as JSON with single quotes, and `-` for what isn't there.
+fn told(v: std.json.Value, path: str) -> str {
+    let mark = path.find(".") catch { NotFound { .. } => path.len() }
+    let name = path[..mark].clone()
+    let rest = if mark < path.len() { path[mark + 1..].clone() } else { "" }
+    let inner = if v.is_array() { v.at_view(whole_number(name) ?? std.u64.MAX) } else { v.get_view(name) }
+    let .Some(own) = inner else { return "-" }
+    if rest != "" { return told(own, rest) }
+    if own.is_null() { "-" } else { own.as_str() ?? own.encode().replace("\"", "'") }
+}
+
+fn field(v: std.json.Value, name: str) -> std.json.Value { if v.get_view(name) is .Some(own) { own.to_owned() } else { .Null } }
+
+fn item(v: std.json.Value, i: u64) -> std.json.Value { if v.at_view(i) is .Some(own) { own.to_owned() } else { .Null } }
+
+fn keys_in(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, values } => ["${keys.get(i)}" for i in 0..values.len()]
+        _ => []
+    }
+}
+
+fn photo(width: f64, height: f64) -> Vec<u8> fails { Error } {
+    let page = drawing.Page { width, height, background: drawing.Color.rgb(10, 120, 200), ops: [] }
+    let picture = drawing_raster.rasterize(page, drawing.Pictures.new(), drawing_raster.NoFonts {}, drawing_raster.Options { scale: 1.0, max_side: 4000 }) catch { drawing_raster.Error { message } => fail error(message) }
+    drawing_raster.encode_png(picture) catch { drawing_raster.Error { message } => fail error(message) }
+}
+
+fn test_files() -> slide_edit.Files fails { Error } {
+    let out = slide_edit.Files.new()
+    out.add("photo.png", photo(40.0, 20.0)?)
+    out.today = TODAY
+    out
+}
+
+/// A new file with these slides.
+fn made(name: str, slides: str) -> Vec<u8> needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    create_file(mut fonts, json_of("{'title': 'Test', 'theme': 'clean', 'slides': $slides}")?, name, test_files()?, NOW, quiet())?.bytes
+}
+
+/// The error of what should fail.
+fn message_of<T>(move result: Result<T, Error>) -> str {
+    match move result {
+        .Ok(_) => "no error"
+        .Err(e) => e.message
+    }
+}
+
+/// The same file with other parts. `change` gives what a part has instead.
+fn with_parts(bytes: [u8], change: |str, Vec<u8>| -> Vec<u8>) -> Vec<u8> fails { Error } {
+    try {
+        let archive = office_files.Archive.open(bytes.to_vec(), .Office)?
+        let out = office_files.ArchiveWriter.new()
+        for name in archive.names() { out.add(name, change(name, archive.read(name)?), true) }
+        out.finish([])?
+    } catch { office_files.Error { message } => fail error(message) }
+}

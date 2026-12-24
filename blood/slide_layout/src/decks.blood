@@ -6,6 +6,16 @@ namespace slide_layout
 ///
 /// The pictures come with the pages, so the drawer keeps none of them, and pages that it drew before lose theirs.
 pub fn Drawer.lay_out_slides(mut d: Drawer, mut deck: slide_files.Deck, chosen: [u64]) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    d.lay_out_slides_while(mut deck, chosen, office_files.Progress.new())?
+}
+
+/// Like [[Drawer.lay_out_slides]], but it ends with [[office_files.STOPPED]] after the slide in hand when it is stopped. Each
+/// slide counts as one piece of work.
+pub fn Drawer.lay_out_slides_while(
+    mut d: Drawer, mut deck: slide_files.Deck, chosen: [u64], progress: office_files.Progress,
+) -> drawing.LaidOut needs { drawing_fonts.FontFiles } fails { office_files.Error } {
+    progress.expect(chosen.len)
+    progress.add(0)?
     let slides = deck.slides()?
     let first = deck.first_number()
     d.forget_pictures()
@@ -21,6 +31,10 @@ pub fn Drawer.lay_out_slides(mut d: Drawer, mut deck: slide_files.Deck, chosen: 
         page.name = .Some(part)
         let is_hidden = slide_files.is_hidden(slide_files.root_of(deck.package.trees[chain.slide.tree]))
         pages.push(drawing.LaidOutPage { index, label: "Slide ${index + 1}${if is_hidden { " (hidden)" } else { "" }}", page })
+        progress.add(1) catch { office_files.Error { message } => {
+            d.forget_pictures()
+            fail office_files.Error { message }
+        } }
     }
     drawing.LaidOut { pages, pictures: d.take_pictures(), total: slides.len(), notes: d.notes.all.clone() }
 }

@@ -1,0 +1,347 @@
+/// Compares with what Rust reads and changes, see `crates/cowork-office/src/blood_interop/presentations.rs`.
+namespace presentations
+
+const DAY: str = "TODAY"
+const FONT: str = "Noto Sans"
+
+/// Puts the font that comes with both sides in the place of all others.
+fn in_one_font(source: str) -> str {
+    let mark = "typeface=\""
+    let out = std.bytes.Bytes.with_capacity(source.len() + 1000)
+    let from: u64 = 0
+    while true {
+        let at = source.find_from(mark, from) catch { NotFound { .. } => break }
+        let start = at + mark.len()
+        let end = source.find_from("\"", start) catch { NotFound { .. } => break }
+        out.push_str(source[from..start])
+        let family: view str = source[start..end]
+        if family.is_empty() || family.starts_with("+") { out.push_str(family) } else { out.push_str(FONT) }
+        from = end
+    }
+    out.push_str(source[from..])
+    out.to_str() catch { std.Malformed { .. } => "no text" }
+}
+
+fn settled(deck: slide_files.Deck) -> Vec<u8> fails { Error } {
+    with_parts(save(deck)?) { name, bytes =>
+        if name.ends_with(".xml") { std.bytes.of_str(in_one_font(std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "no text" })) } else { bytes.clone() }
+    }?
+}
+
+/// What two values differ in. Numbers may be a bit off, as Rust counts in single precision.
+fn json_difference(made: std.json.Value, wanted: std.json.Value, path: str) -> str {
+    if made.is_object() && wanted.is_object() {
+        for key in keys_in(wanted) {
+            let (.Some(a), .Some(b)) = (made.get_view(key), wanted.get_view(key)) else { return "$path.$key is missing" }
+            let found = json_difference(a, b, "$path.$key")
+            if found != "" { return found }
+        }
+        for key in keys_in(made) { if wanted.get_view(key).is_none() { return "$path.$key is new: ${told(made, key)}" } }
+        return ""
+    }
+    if made.is_array() && wanted.is_array() {
+        for i in 0..std.num.min(made.len(), wanted.len()) {
+            let (.Some(a), .Some(b)) = (made.at_view(i), wanted.at_view(i)) else { continue }
+            let found = json_difference(a, b, "$path.$i")
+            if found != "" { return found }
+        }
+        return if made.len() == wanted.len() { "" } else { "$path has ${made.len()} items, not ${wanted.len()}: ${made.encode()} ${wanted.encode()}" }
+    }
+    if made.as_f64() is .Some(a) { if wanted.as_f64() is .Some(b) { if std.f64.abs(a - b) <= 0.1001 + std.f64.abs(b) * 0.00001 { return "" } } }
+    if made.encode() == wanted.encode() { return "" }
+    let (a, b) = (made.as_str() ?? "", wanted.as_str() ?? "")
+    if is_near_color(a, b) || is_near_text(a, b) { "" } else { "$path is ${made.encode()}, not ${wanted.encode()}" }
+}
+
+/// Whether two colors such as `#1A1413` differ by three steps at most. That of a picture is its middle, and pictures made of
+/// shapes have edges that are a bit different in another precision.
+fn is_near_color(a: str, b: str) -> bool {
+    if a.len() != 7 || b.len() != 7 || !a.starts_with("#") || !b.starts_with("#") { return false }
+    for i in 0..3u64 {
+        let (one, other) = (hex_pair(a, 1 + 2 * i), hex_pair(b, 1 + 2 * i))
+        if one > other + 3 || other > one + 3 { return false }
+    }
+    true
+}
+
+/// Whether two texts such as `Shape 3 has 8.5 pt text` differ only in how sizes were rounded.
+fn is_near_text(a: str, b: str) -> bool {
+    let (mine, yours) = (a.split(" "), b.split(" "))
+    if a == "" || mine.len() != yours.len() { return false }
+    for i in 0..mine.len() {
+        if mine[i] == yours[i] { continue }
+        if !mine[i].contains(".") && !yours[i].contains(".") { return false }
+        let one = std.num.parse_f64(mine[i]) catch { std.Malformed { .. } => return false }
+        let other = std.num.parse_f64(yours[i]) catch { std.Malformed { .. } => return false }
+        if std.f64.abs(one - other) > 0.1001 { return false }
+    }
+    true
+}
+
+fn hex_pair(text: str, at: u64) -> u64 {
+    let out: u64 = 0
+    for i in at..at + 2 {
+        let c = text.byte(i).to_u64()
+        out = out * 16 + (if c >= 65 { c - 55 } else { c - 48 })
+    }
+    out
+}
+
+fn problem_value(message: str) -> std.json.Value {
+    let out = Fields {}
+    out.text("problem", message)
+    out.value()
+}
+
+fn or_problem(move result: Result<std.json.Value, Error>) -> std.json.Value {
+    match move result {
+        .Ok(value) => value
+        .Err(e) => problem_value(e.message)
+    }
+}
+
+/// Everything that is told about a deck, in the form that Rust wrote.
+fn told_deck(mut s: Slides) -> std.json.Value needs { drawing_fonts.FontFiles } {
+    let out = Fields {}
+    out.put("outline", or_problem(try s.outline(0, 100)))
+    let every = [i for i in 0..s.len()]
+    let issues = try s.issues(every, quiet())
+    out.put("issues", match move issues {
+        .Ok(all) => list_value(all)
+        .Err(e) => problem_value(e.message)
+    })
+    let slides: Vec<std.json.Value> = []
+    for i in every {
+        let own = Fields {}
+        let plain = s.read_slide(i, ReadOptions {}) catch { Error { message } => {
+            slides.push(problem_value(message))
+            continue
+        } }
+        let full = or_problem(try s.read_slide(i, ReadOptions { formatting: true }))
+        let shapes = field(full, "shapes")
+        own.put("slide", plain)
+        own.put("formatting", list_value([field(item(shapes, k), "paragraphs") for k in 0..shapes.len()]))
+        own.put("title", if s.title(i) is .Some(title) { text_value(title) } else { .Null })
+        own.put("blocks", texts_value(s.text(i)))
+        own.text("notes", s.speaker_notes(i))
+        slides.push(own.value())
+    }
+    out.put("slides", list_value(slides))
+    let laid_out = try s.lay_out(every, quiet())
+    out.put("drawn", match move laid_out {
+        .Ok(drawn) => {
+            let own = Fields {}
+            let labels: Vec<str> = [p.label.clone() for p in drawn.pages]
+            own.put("labels", texts_value(labels))
+            own.put("notes", texts_value(drawn.notes))
+            own.value()
+        }
+        .Err(e) => problem_value(e.message)
+    })
+    out.value()
+}
+
+fn told_file(bytes: [u8]) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    let s = Slides.new(open(bytes, DAY)?, take_drawer(mut fonts))
+    told_deck(mut s)
+}
+
+/// Where a file comes out otherwise than in Rust, as one line each.
+fn compare_file(wanted: std.json.Value, files: slide_edit.Files, mut wrong: Vec<str>) needs { std.sys.Fs, drawing_fonts.FontFiles } fails { Error } {
+    let file = told(wanted, "file")
+    let bytes = sample(file)?
+    let opened = open(bytes, DAY) catch { Error { message } => {
+        if told(wanted, "problem") != message { wrong.push("$file: $message") }
+        return
+    } }
+    if wanted.get_view("problem").is_some() { wrong.push("$file opens") }
+    let found = office_fixtures.difference(to_text(bytes, DAY, quiet())?, told(wanted, "text"))
+    if found != "" { wrong.push("$file, text: $found") }
+    let notes = json_difference(texts_value(opened.notes), field(wanted, "left_out"), "left_out")
+    if notes != "" { wrong.push("$file: $notes") }
+    let now = settled(opened.deck)?
+    let name = if opened.deck.has_macros() { "new.pptm" } else { "new.pptx" }
+    let before = json_difference(told_file(now)?, field(wanted, "before"), "before")
+    if before != "" {
+        wrong.push("$file: $before")
+        return
+    }
+    let fonts = new_fonts()
+    let changes = field(wanted, "changes")
+    for i in 0..changes.len() {
+        let change = item(changes, i)
+        let operation = field(change, "operation")
+        let done = try edit_file(mut fonts, now, name, list_value([operation.clone()]), files, quiet())
+        let answer: std.json.Value = .Null
+        match move done {
+            .Ok(saved) => {
+                let broken = new_problems(now, saved.bytes)
+                if broken != "" { wrong.push("$file, ${operation.encode()} breaks the file: $broken") }
+                now = saved.bytes
+                answer = field(saved.answer, "changes")
+                if change.get_view("error").is_some() { wrong.push("$file, ${operation.encode()} was done. Rust says ${told(change, "error")}") }
+            }
+            .Err(e) => if told(change, "error") != e.message { wrong.push("$file, ${operation.encode()}: ${e.message}") }
+        }
+        if change.get_view("answer") is .Some(own) {
+            let other = json_difference(answer, own, "answer")
+            if other != "" { wrong.push("$file, ${operation.encode()}: $other") }
+        }
+    }
+    let after = json_difference(told_file(now)?, field(wanted, "after"), "after")
+    if after != "" { wrong.push("$file: $after") }
+}
+
+fn results(name: str) -> std.json.Value needs { std.sys.Fs } fails { Error } {
+    let bytes = std.compress.gzip.decompress(sample("interop/presentations/$name")?, 1000000000) catch { _ => fail error("This is not packed.") }
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail error("This is no text.") }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail error("This is no JSON.") }
+}
+
+fn rust_files() -> slide_edit.Files needs { std.sys.Fs } fails { Error } {
+    let files = slide_edit.Files.new()
+    files.today = DAY
+    files.add("photo.png", sample("interop/slide_edit/photo.png")?)
+    files
+}
+
+/// Compares every eighth file, so that the tests stay short.
+fn compare_from(first: u64) -> str needs { std.sys.Fs, drawing_fonts.FontFiles } fails { Error } {
+    let all = results("decks.json.gz")?
+    if all.len() != 70 { return "There are ${all.len()} files." }
+    let files = rust_files()?
+    let wrong: Vec<str> = []
+    let at = first
+    while at < all.len() {
+        compare_file(item(all, at), files, mut wrong)?
+        at += 8
+    }
+    std.text.join(wrong, "\n")
+}
+
+test "decks are read and changed as in Rust, part 1" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(0)? == "" } }
+test "decks are read and changed as in Rust, part 2" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(1)? == "" } }
+test "decks are read and changed as in Rust, part 3" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(2)? == "" } }
+test "decks are read and changed as in Rust, part 4" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(3)? == "" } }
+test "decks are read and changed as in Rust, part 5" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(4)? == "" } }
+test "decks are read and changed as in Rust, part 6" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(5)? == "" } }
+test "decks are read and changed as in Rust, part 7" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(6)? == "" } }
+test "decks are read and changed as in Rust, part 8" { provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } { assert compare_from(7)? == "" } }
+
+/// The dice of Rust.
+@derive(Copy)
+struct Noise { state: u64 }
+
+fn Noise.pick(mut n: Noise, limit: u64) -> u64 {
+    n.state = (n.state * 1103515245 + 12345) & 0xFFFFFFFF
+    (n.state >> 8) % limit
+}
+
+/// Changes some bytes after the head of a file, as Rust does.
+fn damaged(bytes: [u8], mut noise: Noise) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for _ in 0..=noise.pick(8) {
+        let at = 512 + noise.pick(out.len() - 512)
+        out[at] = match noise.pick(3) {
+            0 => 0xff
+            1 => noise.pick(256).to_u8()
+            _ => ((out[at].to_u64() + 1) & 255).to_u8()
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+fn hash_of(text: str) -> str {
+    let sum: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() { sum = (sum ^ text.byte(i).to_u64()) * 0x100000001b3 }
+    let hex = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let digit = (sum >> (60 - i * 4)) & 15
+        out.push(hex[digit..digit + 1])
+    }
+    out
+}
+
+fn damaged_result(bytes: [u8]) -> str fails { Error } {
+    let fonts = new_fonts()
+    let s = Slides.new(open(bytes, DAY)?, take_drawer(mut fonts))
+    let all = to_text(bytes, DAY, quiet())?
+    let slides = field(s.outline(0, 100)?, "slides")
+    for i in 0..slides.len() {
+        let own = item(slides, i)
+        for key in ["slide", "title", "layout", "shapes", "hidden"] { all.push("${told(own, key)}\n") }
+    }
+    // Blood reads more of a damaged project with macros.
+    for note in s.notes { if !note.contains("macros") { all.push("$note\n") } }
+    hash_of(all)
+}
+
+test "damaged older decks are read as in Rust" {
+    provide { std.sys.Host } {
+        let all = results("damaged.json.gz")?
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let file = told(item(all, i), "file")
+            let bytes = sample(file)?
+            let noise = Noise { state: 16 + bytes.len() }
+            let wanted = field(item(all, i), "results")
+            for k in 0..wanted.len() {
+                let mine = damaged_result(damaged(bytes, mut noise)) catch { Error { message } => message }
+                let yours = item(wanted, k).as_str() ?? ""
+                // Blood opens containers with a damaged list of sectors that Rust refuses.
+                if mine != yours && yours != "panic" && !yours.contains(" ") { wrong.push("$file $k: $mine, not $yours") }
+            }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "new decks come out as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let all = results("made.json.gz")?
+        let files = rust_files()?
+        let fonts = new_fonts()
+        let wrong: Vec<str> = []
+        for i in 0..all.len() {
+            let wanted = item(all, i)
+            let outline = field(wanted, "outline")
+            let saved = create_file(mut fonts, outline, "new.pptx", files, NOW, quiet()) catch { Error { message } => {
+                if told(wanted, "error") != message { wrong.push("${outline.encode()}: $message") }
+                continue
+            } }
+            let found = json_difference(field(saved.answer, "slides"), field(wanted, "slides"), "slides")
+            if found == "" { found = json_difference(field(saved.answer, "issues"), field(wanted, "issues"), "issues") }
+            if found == "" { found = office_fixtures.difference(to_text(saved.bytes, DAY, quiet())?, told(wanted, "text")) }
+            if found != "" { wrong.push("${outline.encode()}: $found") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "pictures of old Macs are drawn as in Rust" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let file = "interop/slide_older/source/test_pictures_from_a_mac_are_drawn_1.ppt"
+        let fonts = new_fonts()
+        let bytes = open_with_fonts(mut fonts, sample(file)?, DAY)?.deck.package.read("ppt/media/image1.png")?
+        let picture = drawing_raster.decode(bytes)?
+        let hex = std.bytes.Bytes.new()
+        let digits = "0123456789abcdef"
+        for b in picture.rgba {
+            hex.push_byte(digits.byte((b >> 4).to_u64()))
+            hex.push_byte(digits.byte((b & 15).to_u64()))
+        }
+        let text = "${picture.width} by ${picture.height}: ${hex.to_str()?}"
+        // What Rust made is with the older decks.
+        let all = office_fixtures.json("interop/slide_older/decks.json")?
+        let files = field(all, "files")
+        let wanted = ""
+        for i in 0..files.len() {
+            let own = item(files, i)
+            if told(own, "file") == file { if field(own, "parts").get_view("ppt/media/image1.png") is .Some(at) { wanted = item(field(all, "texts"), at.as_u64() ?? 0).as_str() ?? "" } }
+        }
+        assert "${text.len()} bytes, ${hash_of_bytes(std.bytes.of_str(text))}" == wanted
+    }
+}

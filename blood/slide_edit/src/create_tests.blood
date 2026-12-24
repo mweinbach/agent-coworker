@@ -14,3 +14,25 @@ test "a new deck has every layout and reads back" {
     assert told(shown(mut ed, 5)?, "shapes.1.rows") == "[['Item','Cost'],['Rent','10']]"
     assert told(shown(mut ed, 6)?, "shapes.1.type") == "picture"
 }
+
+test "an editor that fails to build a deck keeps its drawer" {
+    let outline = json_of("{'title': 'Test', 'slides': [{ 'title': 'One' }, { 'layout': 'chart', 'title': 'Two' }]}")?
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let ed = Editor.new(deck_for(outline, NOW)?, test_drawer())
+        let problem = try { "${ed.build(outline, test_files()?)?.len()}" } catch { office_files.Error { message } => message }
+        assert problem.starts_with("Slide 2 (chart)")
+        let better = json_of("{'theme': 'midnight', 'slides': [{ 'title': 'One' }]}")?
+        ed = Editor.new(deck_for(better, NOW)?, move ed.drawer)
+        assert ed.build(better, test_files()?)?.len() == 1
+        assert ed.all_slides()?.len() == 1
+    }
+}
+
+test "colors in words, and the shapes of a slide, are there for other packages" {
+    assert color_xml("accent1 lighter 40%")? == "<a:schemeClr val=\"accent1\"><a:lumMod val=\"60000\"/><a:lumOff val=\"40000\"/></a:schemeClr>"
+    assert color_xml("#0f766e")? == "<a:srgbClr val=\"0F766E\"/>"
+    let ed = build("[{ 'title': 'One', 'body': 'x' }]")?
+    let part = ed.all_slides()?[0].part.clone()
+    let tree = ed.deck.package.open_xml(part)?
+    assert [own.id.clone() for own in list_shapes(ed.deck.package.trees[tree])] == ["2", "3"]
+}

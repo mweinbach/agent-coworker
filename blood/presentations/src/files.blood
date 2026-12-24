@@ -1,0 +1,387 @@
+// What the tools `slides_read`, `slides_edit`, `slides_create`, `slides_render` and `office_to_pdf` do with the bytes of a file.
+
+namespace presentations
+
+/// Slides that one answer describes in full.
+const MAX_READ_SLIDES: u64 = 10
+/// Slides that one outline lists.
+const MAX_OUTLINE_SLIDES: u64 = 100
+/// Bytes of the slides in one answer.
+const MAX_READ_BYTES: u64 = 60000
+const MAX_ISSUES: u64 = 40
+/// Most slides that are drawn in one call.
+pub const MAX_DRAWN_SLIDES: u64 = 8
+
+const OLD_FORMAT: str = "This file has the old PowerPoint 97-2003 format. slides_edit writes the result as a new .pptx file, so pass 'output', and the old file stays as it is."
+const OLD_MACROS: str = "This file has macros. A new file that ends in .pptm, .ppsm, or .potm keeps them, and one that ends in .pptx, .ppsx, or .potx leaves them out."
+const TOO_LARGE: str = "The deck would be larger than 100 MiB, and could not be opened again here. Link to large videos with 'link' in place of 'path'."
+const NO_SLIDES: str = "The presentation does not contain any slides."
+
+/// What comes after the last point of a name, as it is written.
+fn ending_of(name: str) -> str {
+    let file = office_files.file_of(name)
+    let .Some(at) = std.bytes.rfind_byte(file, '.') else { return "" }
+    if at == 0 { "" } else { file[at + 1..].clone() }
+}
+
+/// A name without its folder and its ending.
+fn stem_of(name: str) -> str {
+    let file = office_files.file_of(name)
+    let .Some(at) = std.bytes.rfind_byte(file, '.') else { return file.to_owned() }
+    if at == 0 { file.to_owned() } else { file[..at].clone() }
+}
+
+/// A drawer with the fonts of the caller, who gets them back with [[give_back]].
+fn take_drawer(mut fonts: drawing_text.TextFonts) -> slide_layout.Drawer {
+    slide_layout.Drawer.new(std.mem.replace(mut fonts, drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())))
+}
+
+fn give_back(move drawer: slide_layout.Drawer, mut fonts: drawing_text.TextFonts) {
+    let own: slide_layout.Drawer = move drawer
+    fonts = move own.fonts
+}
+
+/// A choice that says something.
+fn given(text: Option<str>) -> Option<str> {
+    let .Some(raw) = text else { return .None }
+    if raw.trim().is_empty() { .None } else { .Some(raw.clone()) }
+}
+
+/// What to read of a file. Without `slides` and `check` that is its outline.
+pub struct ReadRequest {
+    /// Slides to describe in full, or to check: see [[choose]].
+    pub slides: Option<str> = .None
+    /// The first slide of the outline, counted from 1.
+    pub from: Option<u64> = .None
+    /// Only lists problems with the layout, on the given slides or on all of them.
+    pub check: bool = false
+    pub options: ReadOptions = ReadOptions {}
+}
+
+/// Reads a file of any format as models do before they edit it. For `today` see [[open]].
+pub fn read_file(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], request: ReadRequest, today: str, progress: office_files.Progress,
+) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    let s = Slides.new(open(bytes, today)?, take_drawer(mut fonts))
+    let read = try s.answer(request, progress)
+    give_back(s.drawer, mut fonts)
+    read?
+}
+
+fn Slides.answer(mut s: Slides, request: ReadRequest, progress: office_files.Progress) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
+    let out = Fields {}
+    let choice = given(request.slides)
+    if request.check {
+        let chosen = choose(s.all, choice ?? "all")?
+        out.count("slide_count", s.len())
+        out.text("checked", ranges(chosen))
+        put_issues(s.issues(chosen, progress)?, mut out)
+    } else if choice is .Some(text) {
+        s.put_slides(choose(s.all, text)?, request.options, progress, mut out)?
+    } else {
+        let from = std.num.max(request.from ?? 1, 1) - 1
+        out.join(s.outline(from, MAX_OUTLINE_SLIDES)?)
+        if from < s.len() && s.len() - from > MAX_OUTLINE_SLIDES {
+            let end = from + MAX_OUTLINE_SLIDES
+            out.text("note", "Slides ${from + 1} to $end of ${s.len()} are listed. Pass from: ${end + 1} for the next ones.")
+        }
+    }
+    if s.is_old {
+        out.text("old_format", OLD_FORMAT)
+        out.put("left_out", texts_value(s.notes))
+        if s.deck.has_macros() { out.text("macros", OLD_MACROS) }
+    }
+    out.value()
+}
+
+/// Describes slides until the answer is long enough.
+fn Slides.put_slides(
+    mut s: Slides, chosen: Vec<u64>, options: ReadOptions, progress: office_files.Progress, mut out: Fields,
+) needs { drawing_fonts.FontFiles } fails { Error } {
+    let list: Vec<std.json.Value> = []
+    let length: u64 = 0
+    for i in 0..std.num.min(chosen.len(), MAX_READ_SLIDES) {
+        look(progress)?
+        let slide = s.read_slide(chosen[i], options)?
+        length += slide.encode().len()
+        if length > MAX_READ_BYTES && !list.is_empty() { break }
+        list.push(slide)
+    }
+    let done = list.len()
+    out.count("slide_count", s.len())
+    out.put("slides", list_value(list))
+    if done < chosen.len() { out.text("note", "This answer stops before slides ${ranges(chosen[done..])}. Ask for them in another call.") }
+}
+
+/// Adds the first problems, and how many there are.
+fn put_issues(move issues: Vec<std.json.Value>, mut out: Fields) {
+    let found = issues.len()
+    let own: Vec<std.json.Value> = move issues
+    own.truncate(std.num.min(found, MAX_ISSUES))
+    out.put("issues", list_value(own))
+    if found > MAX_ISSUES { out.text("issues_note", "$found problems were found. The first $MAX_ISSUES are listed.") }
+}
+
+/// Refuses to write over an older file, or one with the name of one. `file` is its name.
+pub fn check_in_place(bytes: [u8], file: str) fails { Error } {
+    check_edit_names(file, .None)?
+    if is_old(bytes) { fail error("This file has the old PowerPoint 97-2003 format and stays as it is. Pass 'output' with a name that ends in .pptx.") }
+}
+
+/// Checks the names for an edit before anything is read. `output` is the name of the new file, or none to change the file itself.
+pub fn check_edit_names(file: str, output: Option<str>) fails { Error } {
+    if output is .Some(name) {
+        check_new_name(name)?
+        return
+    }
+    let ending = ending_of(file)
+    if new_extension(ending) is .Some(new) {
+        fail error("An old .$ending file cannot be changed in place. Pass 'output' with a name that ends in .$new. The old file stays as it is.")
+    }
+    check_new_name(file)?
+}
+
+/// Refuses a name that no presentation is saved under.
+fn check_new_name(name: str) fails { Error } {
+    let ending = std.text.ascii_lower_str(ending_of(name))
+    if new_extension(ending) is .Some(new) { fail error("Presentations are not saved in the old .$ending format. Use a name that ends in .$new.") }
+    match ending {
+        "pptx" | "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => {}
+        _ => fail error("Presentations end in .pptx, .pptm, .ppsx, .ppsm, .potx, or .potm.")
+    }
+}
+
+/// Makes the deck a file of the kind that its name says. One from an older file loses its macros when that kind has none.
+fn fit_kind(mut deck: slide_files.Deck, name: str, is_from_old: bool) fails { Error } {
+    try {
+        if is_from_old { deck.fit_file_kind(name)? } else { deck.set_file_kind(name)? }
+    } catch { office_files.Error { message } => fail plain(message) }
+}
+
+fn save(deck: slide_files.Deck) -> Vec<u8> fails { Error } {
+    let bytes = deck.save() catch { office_files.Error { message } => fail plain(message) }
+    if bytes.len() > office_files.MAX_PACKAGE { fail error(TOO_LARGE) }
+    bytes
+}
+
+/// A new file that was made of an older one.
+pub struct Converted {
+    pub bytes: Vec<u8>
+    /// See [[Opened.notes]].
+    pub notes: Vec<str>
+}
+
+/// Saves a file of any format under a name in the new format. Macros of an older file only stay under a name that may have some.
+pub fn convert_file(mut fonts: drawing_text.TextFonts, bytes: [u8], new_name: str, today: str) -> Converted needs { drawing_fonts.FontFiles } fails { Error } {
+    let own = open_with_fonts(mut fonts, bytes, today)?
+    fit_kind(mut own.deck, new_name, own.is_old)?
+    Converted { bytes: save(own.deck)?, notes: own.notes }
+}
+
+/// A file that is new or changed.
+pub struct SavedFile {
+    pub bytes: Vec<u8>
+    /// The presentation as it is in `bytes`.
+    pub deck: slide_files.Deck
+    /// What was done, for a model.
+    pub answer: std.json.Value
+}
+
+/// Changes a file: `operations` is a list of JSON objects, see [[slide_edit.OPERATIONS]]. All of them are done, or none. An older
+/// file becomes a new one whose kind fits `new_name`. `files` has what the operations name, and the date as in [[open]].
+pub fn edit_file(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], new_name: str, operations: std.json.Value, files: slide_edit.Files, progress: office_files.Progress,
+) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    if !operations.is_array() || operations.len() == 0 { fail error("'operations' must list at least one operation.") }
+    let Opened { deck, notes, is_old: is_from_old, .. } = open_with_fonts(mut fonts, bytes, files.today)?
+    look(progress)?
+    let ed = slide_edit.Editor.new(deck, take_drawer(mut fonts))
+    let edited = try ed.edit(operations, files)
+    let slide_edit.Editor { deck: new, drawer, .. } = move ed
+    let changes = match move edited {
+        .Ok(all) => all
+        .Err(e) => {
+            give_back(drawer, mut fonts)
+            fail plain(e.message)
+        }
+    }
+    let s = Slides { deck: new, drawer, all: [], notes, is_old: is_from_old }
+    let saved = try s.finish(changes, new_name, progress)
+    let Slides { deck: made, drawer: used, .. } = move s
+    give_back(used, mut fonts)
+    let (file, answer) = saved?
+    SavedFile { bytes: file, deck: made, answer }
+}
+
+/// Saves a deck after a change, and says what was done and what is wrong on the slides that changed.
+fn Slides.finish(mut s: Slides, changes: Vec<std.json.Value>, name: str, progress: office_files.Progress) -> (Vec<u8>, std.json.Value) needs { drawing_fonts.FontFiles } fails { Error } {
+    fit_kind(mut s.deck, name, s.is_old)?
+    s.all = slides_of(s.deck)?
+    let out = Fields {}
+    out.count("slide_count", s.len())
+    let checked = touched(changes, s.all)
+    out.put("changes", list_value(changes.clone()))
+    if !s.notes.is_empty() { out.put("left_out", texts_value(s.notes)) }
+    put_issues(s.issues(checked, progress)?, mut out)
+    look(progress)?
+    (save(s.deck)?, out.value())
+}
+
+/// The slides that changes are about, or all when one of them doesn't say.
+fn touched(changes: Vec<std.json.Value>, slides: Vec<slide_files.SlideRef>) -> Vec<u64> {
+    let ids = std.BTreeSet.new<str>()
+    let is_all = false
+    for change in changes {
+        // Copies of several slides have an entry each.
+        if text_in(change, "op") == "copy_slides" { if change.get_view("slides") is .Some(list) { if list.is_array() {
+            for i in 0..list.len() { if list.at_view(i) is .Some(one) { if !note_slide(one, mut ids) { is_all = true } } }
+            continue
+        } } }
+        if !note_slide(change, mut ids) { is_all = true }
+    }
+    let out: Vec<u64> = []
+    for i in 0..slides.len() { if is_all || ids.contains(slides[i].id) { out.push(i) } }
+    out
+}
+
+fn text_in(value: std.json.Value, name: str) -> str { if value.get_view(name) is .Some(own) { own.as_str() ?? "" } else { "" } }
+
+/// Remembers the slide of a change. False when it names none.
+fn note_slide(change: std.json.Value, mut ids: std.BTreeSet<str>) -> bool {
+    let id = text_in(change, "slide")
+    if id.is_empty() { return false }
+    let _ = ids.insert(id)
+    true
+}
+
+/// Makes a new file from an outline, see [[slide_edit.create]]. `name` says its kind, and `now` is the time that its properties
+/// have, such as `2026-01-31T12:00:00Z`. The answer has the id and layout of each slide, and problems with the layout.
+pub fn create_file(
+    mut fonts: drawing_text.TextFonts, outline: std.json.Value, name: str, files: slide_edit.Files, now: str, progress: office_files.Progress,
+) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    check_new_name(name)?
+    let empty = slide_edit.deck_for(outline, now) catch { office_files.Error { message } => fail plain(message) }
+    let ed = slide_edit.Editor.new(empty, take_drawer(mut fonts))
+    let built = try ed.build(outline, files)
+    let slide_edit.Editor { deck, drawer, .. } = move ed
+    let made = match move built {
+        .Ok(all) => all
+        .Err(e) => {
+            give_back(drawer, mut fonts)
+            fail plain(e.message)
+        }
+    }
+    let s = Slides { deck, drawer, all: [], notes: [], is_old: false }
+    let saved = try s.finish_new(made, name, progress)
+    let Slides { deck: own, drawer: used, .. } = move s
+    give_back(used, mut fonts)
+    let (bytes, answer) = saved?
+    SavedFile { bytes, deck: own, answer }
+}
+
+fn Slides.finish_new(mut s: Slides, made: Vec<std.json.Value>, name: str, progress: office_files.Progress) -> (Vec<u8>, std.json.Value) needs { drawing_fonts.FontFiles } fails { Error } {
+    fit_kind(mut s.deck, name, false)?
+    s.all = slides_of(s.deck)?
+    let out = Fields {}
+    out.put("slides", list_value(made.clone()))
+    let every: Vec<u64> = []
+    for i in 0..s.len() { every.push(i) }
+    put_issues(s.issues(every, progress)?, mut out)
+    look(progress)?
+    (save(s.deck)?, out.value())
+}
+
+/// Which slides to draw, and how.
+pub struct DrawRequest {
+    /// See [[choose]]. The first 8 when left out.
+    pub slides: Option<str> = .None
+    /// From 36 to 200.
+    pub dpi: f64 = 96.0
+}
+
+pub struct DrawnSlides {
+    /// Empty for a deck without slides.
+    pub slides: Vec<DrawnPage>
+    /// How many slides the deck has.
+    pub total: u64
+    /// What the pictures leave out, what got lost when the file was opened, problems with the layout, and which slides are
+    /// still to be drawn.
+    pub notes: Vec<str>
+}
+
+/// Draws some slides of a file of any format, at most [[MAX_DRAWN_SLIDES]].
+pub fn draw_slides(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], request: DrawRequest, today: str, progress: office_files.Progress,
+) -> DrawnSlides needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    let opened = open_with_fonts(mut fonts, bytes, today)?
+    let s = Slides.new(opened, take_drawer(mut fonts))
+    let drawn = try s.draw_some(request, progress)
+    give_back(s.drawer, mut fonts)
+    drawn?
+}
+
+fn Slides.draw_some(mut s: Slides, request: DrawRequest, progress: office_files.Progress) -> DrawnSlides needs { drawing_fonts.FontFiles } fails { Error } {
+    let total = s.len()
+    if total == 0 { return DrawnSlides { slides: [], total, notes: [] } }
+    let chosen = choose(s.all, given(request.slides) ?? "all")?
+    let dpi = if request.dpi >= 36.0 { std.f64.min(request.dpi, 200.0) } else { 36.0 }
+    let count = std.num.min(chosen.len(), MAX_DRAWN_SLIDES)
+    let slides: Vec<DrawnPage> = []
+    let notes = slide_files.Remarks.new()
+    for note in s.notes { notes.add(note) }
+    // The problems come in the order of the deck, whatever the order of the pictures.
+    let checks: Vec<(u64, str)> = []
+    for i in 0..count {
+        look(progress)?
+        let index = chosen[i]
+        let drawn = s.drawn(index)?
+        for note in drawn.notes { notes.add(note) }
+        for issue in drawn.check() { checks.push((index, issue.message.clone())) }
+        slides.push(s.picture_of(drawn, index, dpi / 72.0)?)
+    }
+    checks.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out = notes.all
+    for i in 0..std.num.min(checks.len(), MAX_ISSUES) { out.push("Check slide ${checks[i].0 + 1}: ${checks[i].1}") }
+    if count < chosen.len() { out.push("Slides ${ranges(chosen[count..])} are not shown. Ask for them in another call.") }
+    DrawnSlides { slides, total, notes: out }
+}
+
+pub struct PdfFile {
+    pub bytes: Vec<u8>
+    /// How many pages it has.
+    pub page_count: u64
+    /// That and its size, with a line for each thing that is left out, for a model.
+    pub report: str
+}
+
+/// Writes slides of a file of any format as a PDF. `name` is the name of the file, and gives the PDF its title. `pages` are such as
+/// `1-5,9`, `3-`, `last` or `all`.
+pub fn to_pdf(
+    mut fonts: drawing_text.TextFonts, bytes: [u8], name: str, pages: str, today: str, progress: office_files.Progress,
+) -> PdfFile needs { drawing_fonts.FontFiles } fails { Error } {
+    look(progress)?
+    let opened = open_with_fonts(mut fonts, bytes, today)?
+    let s = Slides.new(opened, take_drawer(mut fonts))
+    let written = try s.to_pdf(pages, drawing_pdf.Info { title: .Some(stem_of(name)) }, progress)
+    give_back(s.drawer, mut fonts)
+    written?
+}
+
+/// Writes some slides as a PDF. For `pages` see [[to_pdf]].
+pub fn Slides.to_pdf(mut s: Slides, pages: str, info: drawing_pdf.Info, progress: office_files.Progress) -> PdfFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let chosen = find_pages(pages, s.len()) catch { PagesError { message, is_outside } => {
+        let e = PagesError { message, is_outside }
+        fail error("'pages' is not valid: ${e.with_code()}")
+    } }
+    if chosen.is_empty() { fail error(NO_SLIDES) }
+    let drawn = s.lay_out(chosen, progress)?
+    let out = drawing_text.pages_to_pdf(mut s.drawer.fonts, drawn.pages, drawn.pictures, info) catch { drawing_pdf.Error { message } => fail error(message) }
+    look(progress)?
+    let report = "${chosen.len()} page(s), ${(out.len() + 1023) / 1024} KB."
+    for note in drawn.notes { report.push("\nNote: $note") }
+    PdfFile { bytes: out, page_count: chosen.len(), report }
+}

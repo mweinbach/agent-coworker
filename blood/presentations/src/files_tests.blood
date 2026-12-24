@@ -1,0 +1,304 @@
+/// The tools: reading, changing, making and drawing files.
+namespace presentations
+
+fn old_deck() -> Vec<u8> needs { std.sys.Fs } fails { Error } { sample("deck.ppt")? }
+
+fn read(bytes: [u8], request: ReadRequest) -> std.json.Value needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    read_file(mut fonts, bytes, request, TODAY, quiet())?
+}
+
+fn change(bytes: [u8], name: str, operations: str) -> SavedFile needs { drawing_fonts.FontFiles } fails { Error } {
+    let fonts = new_fonts()
+    let out = edit_file(mut fonts, bytes, name, json_of(operations)?, test_files()?, quiet())?
+    assert new_problems(bytes, out.bytes) == ""
+    out
+}
+
+fn titles_of(bytes: [u8]) -> str needs { drawing_fonts.FontFiles } fails { Error } {
+    let slides = field(read(bytes, ReadRequest {})?, "slides")
+    std.text.join([told(item(slides, i), "title") for i in 0..slides.len()], " | ")
+}
+
+test "an old file is read like a new one and edited into one" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let old = old_deck()?
+        let first = read(old, ReadRequest { slides: .Some("1") })?
+        assert told(first, "slides.0.shapes.0.text") == "Plan"
+        assert told(first, "old_format") == OLD_FORMAT
+        assert field(first, "left_out").is_array()
+        let id = told(first, "slides.0.shapes.0.id")
+        let operations = "[{'op': 'set_text', 'slide': 1, 'shape': '$id', 'text': 'New plan'}]"
+        let new = change(old, "new.ppsx", operations)?
+        assert told(new.answer, "slide_count") == told(first, "slide_count")
+        assert !is_old(new.bytes)
+        let again = read(new.bytes, ReadRequest { slides: .Some("1") })?
+        assert told(again, "slides.0.shapes.0.text") == "New plan"
+        assert told(again, "old_format") == "-"
+        // The bytes of a new file never get the name of an old one.
+        assert message_of(try change(old, "new.ppt", operations)).contains(".pptx")
+    }
+}
+
+test "an old file is never changed in place" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let old = old_deck()?
+        assert message_of(try check_edit_names("a/Show.PPS", .None)).contains("ends in .ppsx")
+        assert message_of(try check_edit_names("a/Show.PPS", .Some("Show.ppsx"))) == "no error"
+        assert message_of(try check_edit_names("a/Show.pptx", .Some("Show.pot"))).contains("ends in .potx")
+        assert message_of(try check_edit_names("a/Show.odp", .None)).contains("Presentations end in")
+        assert message_of(try check_in_place(old, "Show.pptx")).contains("stays as it is")
+        let more = change(old, "Show.ppsx", "[{'op': 'duplicate_slide', 'slide': 1}]")?
+        assert open(more.bytes, TODAY)?.slides.len() == open(old, TODAY)?.slides.len() + 1
+        assert message_of(try check_in_place(more.bytes, "Show.ppsx")) == "no error"
+    }
+}
+
+test "slides are chosen by position or id" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let slides = open(made("a.pptx", "[{'title': 'a'}, {'title': 'b'}, {'title': 'c'}, {'title': 'd'}]")?, TODAY)?.slides
+        assert choose(slides, "all")? == [0, 1, 2, 3]
+        assert choose(slides, "s258, 1-2,last")? == [2, 0, 1, 3]
+        assert choose(slides, "s257-last")? == [1, 2, 3]
+        for wrong in ["0", "5", "3-2", "x", " , ", "1-", "99999999999999999999999"] { assert message_of(try choose(slides, wrong)) != "no error" }
+        assert ranges([0, 1, 2, 5]) == "1-3,6"
+        assert choose([], "all")? == []
+        assert message_of(try choose([], "last")).contains("0 slides")
+    }
+}
+
+fn pages_of(text: str, count: u64) -> str {
+    let all = find_pages(text, count) catch { PagesError { message, is_outside } => {
+        let e = PagesError { message, is_outside }
+        return e.with_code()
+    } }
+    ranges(all)
+}
+
+test "pages are chosen as in Rust" {
+    assert pages_of("", 3) == "1-3"
+    assert pages_of("All", 3) == "1-3"
+    assert pages_of("3-", 5) == "3-5"
+    assert pages_of("-2, last,2", 5) == "1-2,5"
+    assert pages_of("5-3", 5) == "5,4,3"
+    assert pages_of("+2", 5) == "2"
+    assert pages_of("0", 5) == "page_out_of_range: page 0 is out of range 1-5"
+    assert pages_of("2-9", 5) == "page_out_of_range: page 9 is out of range 1-5"
+    assert pages_of("a", 5) == "invalid_argument: `a` is not a page number"
+    assert pages_of(",", 5) == "invalid_argument: `,` selects no pages"
+    assert pages_of("last", 0) == "invalid_argument: the document has no pages"
+    assert pages_of("all", 0) == ""
+}
+
+test "a new deck has every layout and reads back" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = new_fonts()
+        let outline = json_of("""
+            {'title': 'Test', 'slides': [
+            {'layout': 'title', 'title': 'Plan', 'subtitle': 'For the board'},
+            {'title': 'Points', 'body': ['One', {'text': 'Two', 'level': 2}], 'notes': 'Say hello'},
+            {'layout': 'two_columns', 'title': 'Both', 'left': {'heading': 'A', 'body': ['x']}, 'right': {'heading': 'B', 'body': 'y'}},
+            {'layout': 'chart', 'title': 'Trend', 'chart': {'type': 'line', 'categories': ['a', 'b'], 'series': [{'name': 'S', 'values': [1, 2.5]}]}},
+            {'layout': 'table', 'title': 'Costs', 'table': [['Item', 'Cost'], ['Rent', 10]]},
+            {'layout': 'picture', 'title': 'Site', 'picture': 'photo.png'},
+            {'layout': 'big_number', 'title': 'Growth', 'number': '42%', 'body': 'since May'},
+            {'layout': 'quote', 'quote': 'It works.', 'source': 'A user'},
+            {'layout': 'closing', 'title': 'Thanks'}]}
+            """)?
+        let new = create_file(mut fonts, outline, "Plan.pptx", test_files()?, NOW, quiet())?
+        assert std.text.join(powerpoint_problems(new.bytes), "\n") == ""
+        assert told(new.answer, "slides.1.layout") == "content"
+        assert told(new.answer, "issues") == "[]"
+        assert titles_of(new.bytes)?.starts_with("Plan | Points | Both | Trend")
+        let all = read(new.bytes, ReadRequest { slides: .Some("all") })?
+        assert told(all, "slides.1.notes") == "Say hello"
+        assert told(all, "slides.1.shapes.1.paragraphs") == "[{'text':'One','level':1},{'text':'Two','level':2}]"
+        assert told(all, "slides.3.shapes.1.chart_type") == "line"
+        assert told(all, "slides.3.shapes.1.data") == "[['','S'],['a','1'],['b','2.5']]"
+        assert told(all, "slides.4.shapes.1.rows") == "[['Item','Cost'],['Rent','10']]"
+        assert told(all, "slides.5.shapes.1.type") == "picture"
+        // And the text of it all.
+        let text = to_text(new.bytes, TODAY, quiet())?
+        assert text.starts_with("# Slide 1\nPlan\nFor the board\n\n# Slide 2\nPoints\nOne\nTwo\nNotes: Say hello\n")
+    }
+}
+
+test "problems on a slide are found" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bytes = made("a.pptx", "[{'layout': 'title_only', 'title': 'T'}]")?
+        let new = change(bytes, "a.pptx", """
+            [
+            {'op': 'add_text_box', 'slide': 1, 'x': 100, 'y': 200, 'width': 100, 'height': 20, 'text': 'far too much text for such a small box to hold', 'ref': 'a'},
+            {'op': 'add_shape', 'slide': 1, 'x': 900, 'y': 200, 'width': 120, 'height': 40, 'text': 'edge'},
+            {'op': 'add_text_box', 'slide': 1, 'x': 400, 'y': 300, 'width': 200, 'text': 'pale', 'color': '#EEEEEE'},
+            {'op': 'add_shape', 'slide': 1, 'x': 400, 'y': 380, 'width': 100, 'height': 60, 'text': 'under'},
+            {'op': 'add_shape', 'slide': 1, 'x': 450, 'y': 400, 'width': 100, 'height': 60, 'text': 'over'},
+            {'op': 'add_shape', 'slide': 1, 'x': 100, 'y': 380, 'width': 200, 'height': 100},
+            {'op': 'add_text_box', 'slide': 1, 'x': 110, 'y': 390, 'width': 150, 'text': 'on a card', 'color': 'background1'}]
+            """)?
+        let checked = read(new.bytes, ReadRequest { check: true })?
+        assert told(checked, "checked") == "1"
+        for answer in [field(new.answer, "issues"), field(checked, "issues")] {
+            let found = ["${told(item(answer, i), "kind")} ${told(item(answer, i), "shapes")} ${told(item(answer, i), "slide")}" for i in 0..answer.len()]
+            assert found == ["text_overflow ['3'] s256", "off_slide ['4'] s256", "low_contrast ['5'] s256", "overlap ['6','7'] s256"]
+        }
+    }
+}
+
+test "long decks and long answers say how to go on" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let slides: Vec<str> = []
+        for i in 0..120u64 { slides.push("{'title': 'Slide $i'}") }
+        let bytes = made("a.pptx", "[${std.text.join(slides, ",")}]")?
+        let first = read(bytes, ReadRequest {})?
+        assert field(first, "slides").len() == 100
+        assert told(first, "note") == "Slides 1 to 100 of 120 are listed. Pass from: 101 for the next ones."
+        let next = read(bytes, ReadRequest { from: .Some(101) })?
+        assert told(next, "slides.0.title") == "Slide 100"
+        assert field(next, "slides").len() == 20 && told(next, "note") == "-"
+        assert field(read(bytes, ReadRequest { from: .Some(std.u64.MAX) })?, "slides").len() == 0
+        let some = read(bytes, ReadRequest { slides: .Some("5-20") })?
+        assert field(some, "slides").len() == 10
+        assert told(some, "note") == "This answer stops before slides 15-20. Ask for them in another call."
+        let fonts = new_fonts()
+        let drawn = draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("last,1-9"), dpi: 36.0 }, TODAY, quiet())?
+        assert drawn.slides.len() == 8 && drawn.total == 120
+        assert drawn.slides[0].label == "Slide 120" && drawn.slides[1].index == 0
+        assert drawn.notes[drawn.notes.len() - 1] == "Slides 8-9 are not shown. Ask for them in another call."
+    }
+}
+
+test "only the slides that changed are checked" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bad = "'add': [{'op': 'add_shape', 'x': 900, 'y': 200, 'width': 120, 'height': 40, 'text': 'edge'}]"
+        let bytes = made("a.pptx", "[{'title': 'a', $bad}, {'title': 'b', $bad}, {'title': 'c', $bad}]")?
+        assert field(change(bytes, "a.pptx", "[{'op': 'set_text', 'slide': 2, 'shape': '2', 'text': 'x'}]")?.answer, "issues").len() == 1
+        assert told(change(bytes, "a.pptx", "[{'op': 'set_text', 'slide': 2, 'shape': '2', 'text': 'x'}]")?.answer, "issues.0.position") == "2"
+        // One for all slides.
+        assert field(change(bytes, "a.pptx", "[{'op': 'set_theme_colors', 'colors': {'accent1': '#445566'}}]")?.answer, "issues").len() == 3
+        // Copies have an entry each.
+        assert field(change(bytes, "a.pptx", "[{'op': 'duplicate_slide', 'slide': 1}]")?.answer, "issues").len() >= 1
+    }
+}
+
+test "hidden slides say so" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let new = change(made("a.pptx", "[{'title': 'a'}, {'title': 'b'}]")?, "a.pptx", "[{'op': 'hide_slide', 'slide': 2}]")?
+        let fonts = new_fonts()
+        let drawn = draw_slides(mut fonts, new.bytes, DrawRequest { dpi: 5.0 }, TODAY, quiet())?
+        assert [p.label.clone() for p in drawn.slides] == ["Slide 1", "Slide 2 (hidden)"]
+        assert told(read(new.bytes, ReadRequest {})?, "slides.1.hidden") == "true"
+        assert told(read(new.bytes, ReadRequest { slides: .Some("2") })?, "slides.0.hidden") == "true"
+        let deck = new.deck
+        let all = slides_of(deck)?
+        assert is_hidden(mut deck, all[1].part) && !is_hidden(mut deck, all[0].part) && !is_hidden(mut deck, "nothing.xml")
+    }
+}
+
+test "colors and layouts are found for an editor" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let opened = open(made("a.pptx", "[{'title': 'a'}]")?, TODAY)?
+        let Opened { deck, slides, .. } = move opened
+        let part = slides[0].part.clone()
+        assert color_on(mut deck, part, "#102030") == .Some(drawing.Color.rgb(16, 32, 48))
+        assert color_on(mut deck, part, "accent1 lighter 40%").is_some()
+        assert color_on(mut deck, part, "accent1 lighter 40%") != color_on(mut deck, part, "accent1")
+        assert color_on(mut deck, part, "no color").is_none()
+        assert (layout_of(mut deck, part) ?? "").starts_with("ppt/slideLayouts/")
+        assert layout_of(mut deck, "nothing.xml").is_none()
+    }
+}
+
+test "macros stay only under a name that may have some" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let old = sample("macros.ppt")?
+        let fonts = new_fonts()
+        assert told(read(old, ReadRequest {})?, "macros") == OLD_MACROS
+        let kept = convert_file(mut fonts, old, "new.PPTM", TODAY)?.bytes
+        assert open(kept, TODAY)?.deck.has_macros()
+        assert powerpoint_problems(kept) == []
+        let left = convert_file(mut fonts, old, "new.potx", TODAY)?.bytes
+        assert !open(left, TODAY)?.deck.has_macros()
+        assert powerpoint_problems(left) == []
+        // A new file keeps its macros, or can't be saved.
+        assert message_of(try change(kept, "new.pptx", "[{'op': 'duplicate_slide', 'slide': 1}]")).contains("has macros")
+        assert open(change(kept, "new.ppsm", "[{'op': 'duplicate_slide', 'slide': 1}]")?.bytes, TODAY)?.deck.has_macros()
+        assert message_of(try made("new.pptm", "[{'title': 'a'}]")).contains("no macros")
+    }
+}
+
+test "a PDF has the pages that were asked for, in their order" {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let bytes = made("a.pptx", SLIDES)?
+        let fonts = new_fonts()
+        let whole = to_pdf(mut fonts, bytes, "folder/My plan.pptx", "all", TODAY, quiet())?
+        assert whole.page_count == 4 && whole.report.starts_with("4 page(s), ")
+        let some = to_pdf(mut fonts, bytes, "a.pptx", "last,1", TODAY, quiet())?
+        assert some.page_count == 2 && some.bytes.len() < whole.bytes.len()
+        assert message_of(try to_pdf(mut fonts, bytes, "a.pptx", "9", TODAY, quiet())) == "'pages' is not valid: page_out_of_range: page 9 is out of range 1-4"
+        // What is drawn twice is the same.
+        assert to_pdf(mut fonts, bytes, "a.pptx", "last,1", TODAY, quiet())?.bytes == some.bytes
+    }
+}
+
+test "names have their endings and stems" {
+    assert ending_of("a.b/C.PPT") == "PPT" && ending_of("a.b/c") == "" && ending_of(".pptx") == ""
+    assert stem_of("a.b/My.plan.pptx") == "My.plan" && stem_of(".pptx") == ".pptx" && stem_of("") == ""
+    assert new_extension("POT") == .Some("potx") && new_extension("pptx").is_none()
+}
+
+/// Fonts that can be told from those of the program.
+fn marked_fonts() -> drawing_text.TextFonts {
+    drawing_text.TextFonts.new(drawing_fonts.FontBook.new([drawing_fonts.Installed { path: "none.ttf", index: 0, families: ["Mine"], weight: 400, style: .Normal, width: 5, characters: drawing_fonts.Part { at: 0, len: 900 } }]))
+}
+
+test "the fonts come back, also when something fails" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let bytes = made("a.pptx", SLIDES)?
+        let fonts = marked_fonts()
+        let files = test_files()?
+        let stopped = quiet()
+        stopped.stop()
+        let bad = json_of("[{'op': 'set_text', 'slide': 9, 'shape': '2', 'text': 'x'}]")?
+        let good = json_of("[{'op': 'set_text', 'slide': 1, 'shape': '2', 'text': 'x'}]")?
+        let outline = json_of("{'slides': [{'title': 'a', 'odd': 1}]}")?
+        assert read_file(mut fonts, bytes, ReadRequest {}, TODAY, quiet())?.is_object() && fonts.book.has_family("mine")
+        assert (try read_file(mut fonts, bytes, ReadRequest { slides: .Some("9") }, TODAY, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try edit_file(mut fonts, bytes, "a.pptx", bad, files, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try edit_file(mut fonts, bytes, "a.pptm", good, files, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try edit_file(mut fonts, bytes, "a.pptx", good, files, quiet())).is_ok() && fonts.book.has_family("mine")
+        assert (try create_file(mut fonts, outline, "a.pptx", files, NOW, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try draw_slides(mut fonts, bytes, DrawRequest { slides: .Some("x") }, TODAY, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try to_pdf(mut fonts, bytes, "a", "x", TODAY, quiet())).is_err() && fonts.book.has_family("mine")
+        assert (try to_pdf(mut fonts, bytes, "a", "1", TODAY, quiet())).is_ok() && fonts.book.has_family("mine")
+        assert (try open_with_fonts(mut fonts, sample("interop/slide_older/source/test_pictures_from_a_mac_are_drawn_1.ppt")?, TODAY)).is_ok() && fonts.book.has_family("mine")
+        // Nobody waits.
+        for result in [
+            message_of(try read_file(mut fonts, bytes, ReadRequest {}, TODAY, stopped)), message_of(try edit_file(mut fonts, bytes, "a.pptx", good, files, stopped)),
+            message_of(try create_file(mut fonts, outline, "a.pptx", files, NOW, stopped)), message_of(try draw_slides(mut fonts, bytes, DrawRequest {}, TODAY, stopped)),
+            message_of(try to_pdf(mut fonts, bytes, "a", "1", TODAY, stopped)), message_of(try to_text(bytes, TODAY, stopped)),
+        ] { assert result == office_files.STOPPED }
+        let s = Slides.new(open(bytes, TODAY)?, take_drawer(mut fonts))
+        assert message_of(try s.issues([0], stopped)) == office_files.STOPPED
+        assert message_of(try s.lay_out([0], stopped)) == office_files.STOPPED
+    }
+}
+
+fn count_ending(names: Vec<str>, ending: str) -> u64 {
+    let n: u64 = 0
+    for name in names { if name.ends_with(ending) { n += 1 } }
+    n
+}
+
+test "pictures of old Macs are drawn where there are fonts" {
+    provide { std.sys.Host, drawing_fonts.FontFiles.Nothing } {
+        let bytes = sample("interop/slide_older/source/test_pictures_from_a_mac_are_drawn_1.ppt")?
+        let fonts = new_fonts()
+        let without = open(bytes, TODAY)?.deck.package.names()
+        let with = open_with_fonts(mut fonts, bytes, TODAY)?.deck.package.names()
+        // The second one is cut, and stays as it is.
+        assert count_ending(without, ".pict") == 2 && count_ending(without, ".png") == 0
+        assert count_ending(with, ".pict") == 1 && count_ending(with, ".png") == 1
+        assert powerpoint_problems(convert_file(mut fonts, bytes, "a.pptx", TODAY)?.bytes) == []
+    }
+}

@@ -1,5 +1,44 @@
-/// `presentations`: presentations of all formats: opening, reading as text for models, pages, PDF, and changes.
+/// `presentations`: presentations of all formats: `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm`, `.ppt`, `.pps` and `.pot`.
+///
+/// What the tools do with a file has one function each, which takes the bytes and gives the answer for the model:
+/// - `slides_read`: [[read_file]]
+/// - `slides_edit`: [[check_edit_names]] and [[edit_file]]
+/// - `slides_create`: [[create_file]]
+/// - `slides_render`: [[draw_slides]]
+/// - `office_to_pdf`: [[to_pdf]]
+///
+/// For everything else:
+/// - [[open]] and [[open_with_fonts]] open a file of any format. [[to_text]] is the text of one.
+/// - [[Slides]] is an open presentation with what draws it: its titles, text, video and sound, its slides as JSON, as pictures
+///   and as pages. What needs one slide reads and draws only that one.
+/// - [[convert_file]] makes a new file of an older one, [[is_old]] says whether a file is one, and [[new_extension]] and
+///   [[check_in_place]] are for names.
+/// - [[color_on]], [[layout_of]] and [[is_hidden]] are for an editor on the screen, which works with a [[slide_edit.Editor]].
+///
+/// The content of a file says what it is, and its name only what can be written. The date and the time are parameters, and
+/// work on a whole deck ends with [[office_files.STOPPED]] when its [[office_files.Progress]] is stopped. Only what measures or
+/// draws needs [[drawing_fonts.FontFiles]]. Files that operations name are read by the caller, see [[slide_edit.file_paths]].
+///
+/// An editor on the screen marks its undo steps with [[slide_edit.Editor.version]]. `Package.cost_since` says what they keep,
+/// and `Package.size_at_most` how large the file gets, which decides how large a video may be that is added.
 ///
 /// Different from Rust on purpose:
-/// - Nothing yet.
+/// - A Word document, a workbook, a PDF, an `.odp`, a Keynote file and a file with a password get a sentence that says what
+///   they are.
+/// - A choice of slides that is empty counts as left out.
+/// - Whole numbers in JSON have no `.0`.
+/// - A PDF of some slides draws only those, so it has no remarks about the others.
+/// - Slides that are drawn for a model are drawn once, for the picture and for the check.
+/// - Levels of text go from 1 to 9. Rust gives what the file says, and ends the program for the largest number.
+/// - The text of a file ends after 64 MiB, and notes that many slides share are read once.
+/// - Pictures of old Macs are drawn up to 150 million points in one file. The others stay as they are.
 namespace presentations
+
+/// Why something can't be done, in words for the user.
+@derive(Eq, Show)
+pub struct Error { pub message: str }
+
+fn error(message: str) -> Error { Error { message: message.clone() } }
+
+/// Fails when nobody waits for the work anymore.
+fn look(progress: office_files.Progress) fails { Error } { if progress.is_stopped() { fail error(office_files.STOPPED) } }

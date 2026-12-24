@@ -151,7 +151,7 @@ fn hex_of(color: drawing.Color) -> str {
 const HEX_DIGITS: str = "0123456789ABCDEF"
 
 /// A color in words as the file writes it: an `a:schemeClr` or an `a:srgbClr`.
-fn color_xml(text: str) -> str fails { office_files.Error } {
+pub fn color_xml(text: str) -> str fails { office_files.Error } {
     let words = blank_words(text)
     if words.is_empty() { fail wrong_color(text) }
     let own = ""

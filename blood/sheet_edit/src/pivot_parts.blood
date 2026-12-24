@@ -34,13 +34,25 @@ fn Editor.delete_pivots(mut e: Editor, sheet: u64, gone: [PivotPart]) -> Vec<str
     names
 }
 
+/// The parts with the copies of data that the workbook has for its pivot tables.
+fn Editor.pivot_caches(e: Editor) -> Vec<str> fails { Error } {
+    let found: Vec<str> = []
+    for link in e.relations(e.file.workbook_part)? {
+        if link.is("pivotCacheDefinition") && !link.is_external && e.file.package.has(link.path) && !found.contains(link.path) { found.push(link.path.clone()) }
+    }
+    found
+}
+
 /// Removes the copies of data that no pivot table uses any more.
 fn Editor.drop_unused_caches(mut e: Editor) fails { Error } {
     let owner = e.file.workbook_part.clone()
     let used: std.BTreeSet<str> = std.BTreeSet.new()
-    for part in e.file.package.names() {
-        if !part.contains("pivotTables/") || part.contains("_rels/") { continue }
-        for link in e.relations(part)? { let _ = used.insert(link.path.clone()) }
+    // Pivot tables are found as Excel does it, since other programs can give their parts any name.
+    for sheet in 0..e.file.sheets.len() {
+        for link in e.relations(e.file.sheets[sheet].part)? {
+            if !link.is("pivotTable") || link.is_external { continue }
+            for own in e.relations(link.path)? { let _ = used.insert(own.path.clone()) }
+        }
     }
     for link in e.relations(owner)? {
         if !link.is("pivotCacheDefinition") || used.contains(link.path) { continue }

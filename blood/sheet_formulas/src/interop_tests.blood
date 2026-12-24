@@ -192,7 +192,7 @@ test "expressions give the results of Rust" {
     provide { std.sys.Host } {
         let all = office_fixtures.json("interop/formulas/expressions.json")?
         let differences = Differences {}
-        let later: u64 = 0
+        let (later, whole) = (0u64, 0u64)
         for i in 0..all.len() {
             let .Some(case) = all.at_view(i) else { continue }
             let formula = text_in(case, 0)
@@ -205,9 +205,14 @@ test "expressions give the results of Rust" {
                 later += 1
                 continue
             }
+            // Rust knows no table without brackets.
+            if made != wanted && names_whole_table(formula, "Sales") {
+                whole += 1
+                continue
+            }
             differences.check(formula, made, wanted)
         }
-        assert later <= 10
+        assert later <= 10 && whole <= 25
         differences.finish()
     }
 }
@@ -358,6 +363,7 @@ test "the cells that formulas use are those of Rust" {
         let differences = Differences {}
         let calculator = Calculator.new(1_000_000, SOME_TIME)
         let key = Key.new(0, 3, 2)
+        let whole: u64 = 0
         for i in 0..all.len() {
             let .Some(case) = all.at_view(i) else { continue }
             let formula = text_in(case, 0)
@@ -374,8 +380,15 @@ test "the cells that formulas use are those of Rust" {
                 made = ""
                 if table_cells(book, key, formula[0..at], formula[at..formula.len()]) is .Some(place) { made = shown_places([place]) }
             }
+            // Rust knows no table without brackets.
+            if made != wanted && names_whole_table(formula, "Sales") {
+                assert made.contains("0!A2:D6")
+                whole += 1
+                continue
+            }
             differences.check(formula, made, wanted)
         }
+        assert whole <= 11
         differences.finish()
     }
 }

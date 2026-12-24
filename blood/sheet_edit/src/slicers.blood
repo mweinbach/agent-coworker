@@ -303,9 +303,7 @@ fn Editor.add_slicer(mut e: Editor, op: NewSlicer) -> str fails { Error } {
         fail error("Say what it filters with \"pivot\" or \"table\".")
     }
     let _ = e.set_name(own.cache, .None, .Some("#N/A"))
-    let taken: std.BTreeSet<str> = std.BTreeSet.new()
-    for sheet in e.book.sheets { for drawing in sheet.drawings { if drawing.kind is .Slicer(slicer) { let _ = taken.insert(std.text.lower(slicer.view().name)) } } }
-    let name = free_name(own.field, " ", taken)
+    let name = free_name(own.field, " ", e.slicer_names()?)
     let size = if op.timeline { TIMELINE_SIZE } else { SLICER_SIZE }
     if op.width is .Some(width) { size.width = width }
     if op.height is .Some(height) { size.height = height }
@@ -337,7 +335,7 @@ fn Editor.slice_pivot(mut e: Editor, name: str, wanted: Option<u64>, op: NewSlic
     let found = e.find_pivot(name, wanted)?
     if found.pivot.why_fixed(e.cache_of(found.pivot)) is .Some(reason) { fail error("This pivot table cannot have a slicer here. $reason") }
     let kind: sheet_files.SlicerKind = if op.timeline { .Timeline } else { .Pivot }
-    let field = e.sliceable(found.pivot, op.field, op.timeline)?
+    let field = e.sliceable(found.sheet, found.pivot, op.field, op.timeline)?
     let number = e.slicer_number(e.cache_of(found.pivot).part.clone())?
     let cache = e.cache_name(kind, field)?
     let x = sheet_files.new_cache(kind, sheet_files.SlicerSource { name: cache.clone(), field: field.clone() }, number) catch {
@@ -369,7 +367,7 @@ fn Editor.slice_table(mut e: Editor, name: str, op: NewSlicer) -> Sliced fails {
 }
 
 /// The name of a field that a slicer or timeline can filter by.
-fn Editor.sliceable(mut e: Editor, pivot: sheet_model.Pivot, name: str, timeline: bool) -> str fails { Error } {
+fn Editor.sliceable(mut e: Editor, sheet: u64, pivot: sheet_model.Pivot, name: str, timeline: bool) -> str fails { Error } {
     let cache = e.cache_of(pivot).to_owned()
     let names: Vec<str> = []
     for field in cache.fields { if field.formula.is_none() { names.push(field.name.clone()) } }
@@ -388,7 +386,8 @@ fn Editor.sliceable(mut e: Editor, pivot: sheet_model.Pivot, name: str, timeline
     for link in e.slicer_links()? {
         if link.is_timeline != timeline || !sheet_formulas.same_name(link.field, own.name) { continue }
         for other in link.pivots {
-            if !sheet_formulas.same_name(other.name, pivot.name) { continue }
+            // A copy of a sheet has pivot tables with the same names.
+            if other.sheet != sheet || !sheet_formulas.same_name(other.name, pivot.name) { continue }
             fail error("The pivot table already has a ${if timeline { "timeline" } else { "slicer" }} for \"$name\".")
         }
     }

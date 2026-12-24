@@ -69,6 +69,39 @@ pub fn compare_items(a: sheet_model.CacheItem, b: sheet_model.CacheItem, directi
     SortKey.of(a).compare(SortKey.of(b), direction == .Down)
 }
 
+/// Excel's filters take no longer texts. Others are looked for as they are.
+const LONG_PATTERN: u64 = 255
+
+fn has_signs(text: str) -> bool { text.contains("*") || text.contains("?") || text.contains("~") }
+
+/// The text of a filter as a part of a pattern. A `~` that says nothing about the next character stands for itself, so it
+/// can't change what comes after the text.
+fn pattern_part(text: str) -> str {
+    let out = ""
+    let rest: view str = text
+    loop {
+        let at = rest.find("~") catch { NotFound {} => break }
+        out.push(rest[..at])
+        let is_sign = at + 1 < rest.len() && (rest.byte(at + 1) == '*' || rest.byte(at + 1) == '?' || rest.byte(at + 1) == '~')
+        out.push(if is_sign { rest[at..at + 2] } else { "~~" })
+        rest = rest[at + (if is_sign { 2 } else { 1 })..]
+    }
+    out.push(rest)
+    out
+}
+
+/// What names have to look like, where `*` is any text and `?` one character. None for comparisons that know no patterns.
+fn name_pattern(compare: sheet_model.FilterCompare, text: str) -> Option<str> {
+    let own = pattern_part(text)
+    match compare {
+        .Equal | .NotEqual => .Some(own)
+        .BeginsWith | .NotBeginsWith => .Some("$own*")
+        .EndsWith | .NotEndsWith => .Some("*$own")
+        .Contains | .NotContains => .Some("*$own*")
+        _ => .None
+    }
+}
+
 /// A filter by name, with what is the same for all names.
 struct NameTest {
     compare: sheet_model.FilterCompare
@@ -76,6 +109,8 @@ struct NameTest {
     second: str
     first_number: Option<f64>
     second_number: Option<f64>
+    /// What a name has to look like, for a text with * or ?.
+    pattern: Option<sheet_formulas.Pattern>
 }
 
 fn NameTest.new(compare: sheet_model.FilterCompare, first: str, second: str) -> NameTest {
@@ -83,11 +118,19 @@ fn NameTest.new(compare: sheet_model.FilterCompare, first: str, second: str) -> 
     let high = std.text.lower(second)
     let first_number = sheet_model.parse_float(low)
     let second_number = sheet_model.parse_float(high)
-    NameTest { compare, first: low, second: high, first_number, second_number }
+    let pattern: Option<sheet_formulas.Pattern> = .None
+    if low.len() <= LONG_PATTERN && has_signs(low) {
+        if name_pattern(compare, low) is .Some(own) { pattern = .Some(sheet_formulas.Pattern.new(own)) }
+    }
+    NameTest { compare, first: low, second: high, first_number, second_number, pattern }
 }
 
 fn NameTest.fits(t: NameTest, given: str) -> bool {
     let name = std.text.lower(given)
+    if t.pattern is .Some(pattern) {
+        let is_other = t.compare is .NotEqual | .NotBeginsWith | .NotEndsWith | .NotContains
+        return pattern.matches(name) != is_other
+    }
     match t.compare {
         .BeginsWith => return name.starts_with(t.first)
         .NotBeginsWith => return !name.starts_with(t.first)

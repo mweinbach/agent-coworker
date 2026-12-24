@@ -386,9 +386,10 @@ fn cell_at(mut b: Book, sheet: u64, left: f64, top: f64) -> PointAt {
 /// Rows and columns whose sizes are added up in one step.
 const CELLS_OF_STEP: u64 = 16
 
-/// Where a drawing is on its sheet.
-fn spot_of(mut b: Book, sheet: u64, anchor: sheet_model.Anchor) -> Spot {
+/// Where a drawing is on its sheet before it is turned, as Excel tells it.
+fn spot_of(mut b: Book, sheet: u64, d: sheet_model.Drawing) -> Spot {
     let own: view sheet_model.Sheet = b.editor.book.sheets[sheet]
+    let anchor: view sheet_model.Anchor = d.anchor
     let start = anchor.start
     let (last_row, last_col) = (start.row, start.col)
     let out = Spot { left: columns_size(own, 0, start.col) + start.dx, top: rows_size(own, 0, start.row) + start.dy }
@@ -403,6 +404,10 @@ fn spot_of(mut b: Book, sheet: u64, anchor: sheet_model.Anchor) -> Spot {
     }
     let rows = std.num.min(last_row.to_u64(), own.rows.len())
     b.work += (rows + last_col.to_u64()) / CELLS_OF_STEP
+    if sheet_model.is_on_side(d.setup.rotation) {
+        let (width, height) = (out.width, out.height)
+        out = Spot { left: out.left + (width - height) / 2.0, top: out.top + (height - width) / 2.0, width: height, height: width }
+    }
     out
 }
 
@@ -434,8 +439,8 @@ fn open_shape(e: Excel, at: u32) -> Option<OpenShape> {
 fn spot_of_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32) -> Spot fails { vba.Fault } {
     if open_shape(m.app, at) is .Some(open) { if open.place is .Some(place) { return place } }
     let place = drawing_of(mut m, ask, at)?
-    let anchor = drawing_in(m.app.book, place).anchor.clone()
-    spot_of(mut m.app.book, place.sheet, anchor)
+    let own = sheet_model.Drawing { anchor: drawing_in(m.app.book, place).anchor.clone(), kind: .Other(""), setup: drawing_in(m.app.book, place).setup.clone() }
+    spot_of(mut m.app.book, place.sheet, own)
 }
 
 fn move_shape(mut m: vba.Machine<Excel>, ask: vba.Request -> vba.Reply, at: u32, place: Spot) fails { vba.Fault } {

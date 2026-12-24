@@ -32,6 +32,8 @@
 /// - Clips with charts that aren't XML, or with prefixes that aren't declared, are refused before anything changes.
 /// - Limits: 2,000 drawings on a sheet also for pasting and for charts, and 64 MB for the looks of all lines of a text.
 /// - A picture that was cut off is added as far as it goes, and decoders have other words for what they cannot read.
+/// - `at`, `dx`, `dy`, `width` and `height` of a turned drawing are about the drawing before it is turned, as in Excel. When it ends
+///   up on its side, the file gets the place that it has then. Rust leaves the place, and the drawing is distorted in Excel.
 /// - Objects such as `font` cannot be written as lists.
 namespace sheet_drawings
 

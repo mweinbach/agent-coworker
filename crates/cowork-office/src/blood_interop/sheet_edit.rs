@@ -448,7 +448,7 @@ fn costs() -> Vec<u8> {
         json!([
             {"op": "add_table", "range": "Budget!A1:D4", "name": "Costs"},
             {"op": "set", "range": "Budget!F1", "values": [["right"], ["=SUM(Costs[Total])"], ["=Costs[@Price]*2"]]},
-            {"op": "set", "range": "Notes!A1", "values": [["=SUM(Costs[[#All],[Qty]])", "=COUNTA(Costs)"]]},
+            {"op": "set", "range": "Notes!A1", "values": [["=SUM(Costs[[#All],[Qty]])", "=COUNTA(Costs[])"]]},
             {"op": "clear", "range": "Budget!A5:D5"},
             {"op": "set", "range": "Notes!D1", "values": [["Left", "Right"], [1, 2], [3, 4]]},
             {"op": "add_table", "range": "Notes!D1:E5"},

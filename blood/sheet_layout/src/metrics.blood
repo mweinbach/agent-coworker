@@ -440,8 +440,7 @@ pub fn drawing_rect(m: Metrics, anchor: sheet_model.Anchor) -> drawing.Rect {
 /// Where a drawing lies before it is turned. One that ends up on its side has the place in its file that it has then, so its
 /// width and height are exchanged.
 fn unturned(r: drawing.Rect, setup: sheet_model.DrawingSetup) -> drawing.Rect {
-    let turn = std.f64.rem_euclid(within(setup.rotation, -36_000.0, 36_000.0, 0.0), 180.0)
-    if turn < 45.0 || turn >= 135.0 { return r }
+    if !sheet_model.is_on_side(within(setup.rotation, -36_000.0, 36_000.0, 0.0)) { return r }
     drawing.Rect.new(r.x + (r.w - r.h) / 2.0, r.y + (r.h - r.w) / 2.0, r.h, r.w)
 }
 

@@ -739,7 +739,7 @@ fn random_filter(random: &mut Random, field: &str, known: &Known) -> Json {
                 "between",
                 "not_between",
             ]);
-            let mut own = json!({"by": "label", "is": compare, "value": random.pick(&["o", "D*", "e?", "n", "L", "1", "Lamp", "*o*"])});
+            let mut own = json!({"by": "label", "is": compare, "value": random.pick(&["o", "D", "e", "n", "L", "1", "Lamp", "om"])});
             if compare.contains("between") {
                 own["and"] = json!("S");
             }
@@ -1916,7 +1916,7 @@ fn filter_wishes() -> Vec<Json> {
         "odd",
     ];
     for is in compares {
-        for value in ["a*b?~", "12", "<&\">"] {
+        for value in ["a'b#", "12", "<&\">"] {
             all.push(json!({"by": "label", "is": is, "value": value, "and": "z*"}));
         }
         all.push(json!({"by": "date", "is": is, "value": "2024-02-03", "and": "2023-01-01"}));

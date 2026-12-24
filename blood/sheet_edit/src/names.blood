@@ -119,7 +119,7 @@ fn Editor.define_name(mut e: Editor, op: NameChange) -> str fails { Error } {
 }
 
 /// What a name stands for, in the form of the file.
-fn Editor.name_target(e: Editor, refers_to: str) -> str fails { Error } {
+fn Editor.name_target(mut e: Editor, refers_to: str) -> str fails { Error } {
     let text = sheet_model.trim(refers_to)
     while text.starts_with("=") { text = text[1..] }
     let parts = sheet_parts.split_range(text) catch { sheet_parts.Error { message } => fail error(message) }
@@ -129,7 +129,7 @@ fn Editor.name_target(e: Editor, refers_to: str) -> str fails { Error } {
         return "${e.quoted_name(e.find_sheet(sheet)?)}!${absolute(area)}"
     }
     check_formula(text)?
-    sheet_formulas.to_file(text.to_owned(), .None)
+    sheet_formulas.to_file(e.bracket_tables(text.to_owned())?, .None)
 }
 
 fn Editor.delete_name(mut e: Editor, op: NamePlace) -> str fails { Error } {

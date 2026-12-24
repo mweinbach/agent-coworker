@@ -466,12 +466,12 @@ fn add_shape<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbook,
     s.look.apply(mut entry, own_content(entry, root)?)?
     set_placement(mut entry, root, s.look.placement.clone() ?? "move_and_size")?
     let box = Box {
-        x: std.f64.max(places.x(sheet, place.area.left) + (s.dx ?? 0.0), 0.0)
-        y: std.f64.max(places.y(sheet, place.area.top) + (s.dy ?? 0.0), 0.0)
+        x: places.x(sheet, place.area.left) + (s.dx ?? 0.0)
+        y: places.y(sheet, place.area.top) + (s.dy ?? 0.0)
         width: s.width ?? 120.0
         height: s.height ?? if is_line { 0.0 } else { 40.0 }
     }
-    put_place(mut entry, root, places, sheet, box, .Moves)
+    let _ = put_lying(mut entry, root, places, sheet, box, .Moves)
     let part = drawing_part(mut f, sheet)?
     let tree = opened(mut f.package, part)?
     let top = f.package.trees[tree].root()
@@ -488,6 +488,10 @@ fn change_shape<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbo
     check_shape_size(s.width, s.height)?
     let found = find_drawing(mut f, .{ sheet, name: s.name.clone(), nth: s.nth })?
     let content = own_content(f.package.trees[found.tree], found.anchor)?
+    let before = LyingPlace {
+        box: lying_box(f.package.trees[found.tree], found.anchor, places, sheet)
+        is_on_side: sheet_model.is_on_side(sheet_parts.turn_of(f.package.trees[found.tree], found.anchor))
+    }
     s.look.apply(mut f.package.trees[found.tree], content)?
     if s.kind is .Some(kind) { change_outline(mut f.package.trees[found.tree], content, kind)? }
     if s.new_name is .Some(name) {
@@ -495,7 +499,7 @@ fn change_shape<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workbo
         if setting_of(f.package.trees[found.tree], content, "cNvPr") is .Some(properties) { f.package.trees[found.tree].set_attr(properties, "name", name) }
     }
     if s.look.link is .Some(link) { link_shape(mut f, book, found, link, s.look.link_tip)? }
-    s.settle(mut f.package.trees[found.tree], found.anchor, book, places, sheet)?
+    s.settle(mut f.package.trees[found.tree], found.anchor, before, book, places, sheet)?
     if s.order is .Some(order) { reorder(mut f.package.trees[found.tree], found.anchor, order)? }
     Done { sheet, words: "Changed \"${s.name}\" on sheet \"${book.sheets[sheet.to_u64()].name}\"." }
 }
@@ -510,19 +514,26 @@ fn change_outline(mut x: office_files.Xml, content: office_files.NodeId, kind: s
     let _ = insert_new(mut x, frame, "<a:prstGeom prst=\"$outline\"><a:avLst/></a:prstGeom>", SHAPE_ORDER)?
 }
 
-/// Moves, resizes, and ties a drawing to cells in another way.
-fn ChangeShape.settle<P: Places>(s: ChangeShape, mut x: office_files.Xml, anchor: office_files.NodeId, book: sheet_model.Workbook, places: P, sheet: u32) fails { Error } {
+/// Where a drawing was before a change, as it is when it isn't turned.
+@derive(Copy)
+struct LyingPlace { box: Box, is_on_side: bool }
+
+/// Moves, resizes, and ties a drawing to cells in another way. One that a turn brought on its side, or back from there, stays
+/// around the same middle and gets another place in the file for it.
+fn ChangeShape.settle<P: Places>(s: ChangeShape, mut x: office_files.Xml, anchor: office_files.NodeId, before: LyingPlace, book: sheet_model.Workbook, places: P, sheet: u32) fails { Error } {
     if s.at.is_none() && (s.dx.is_some() || s.dy.is_some()) { fail error("\"dx\" and \"dy\" need the cell \"at\".") }
-    if s.at.is_none() && s.width.is_none() && s.height.is_none() && s.look.placement.is_none() { return }
-    let box = box_of(places, sheet, sheet_parts.read_anchor(x, anchor))
+    let is_tipped = sheet_model.is_on_side(sheet_parts.turn_of(x, anchor)) != before.is_on_side
+    if s.at.is_none() && s.width.is_none() && s.height.is_none() && s.look.placement.is_none() && !is_tipped { return }
+    let box = before.box
     if s.at is .Some(at) {
         let corner = corner_on(book, places, sheet, at, "\"at\" has to be on the sheet of the drawing.")?
         box.x = corner.0 + (s.dx ?? 0.0)
         box.y = corner.1 + (s.dy ?? 0.0)
     }
     if s.look.placement is .Some(placement) { set_placement(mut x, anchor, placement)? }
-    box = Box { x: std.f64.max(box.x, 0.0), y: std.f64.max(box.y, 0.0), width: s.width ?? box.width, height: s.height ?? box.height }
-    put_place(mut x, anchor, places, sheet, box, if s.at.is_some() || s.look.placement.is_some() { .Moves } else { .Stays })
+    box.width = s.width ?? box.width
+    box.height = s.height ?? box.height
+    let _ = put_lying(mut x, anchor, places, sheet, box, if s.at.is_some() || s.look.placement.is_some() || is_tipped { .Moves } else { .Stays })
 }
 
 /// Whether a formula or a link can use the name for cells.

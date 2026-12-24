@@ -272,7 +272,7 @@ fn Calc.need_of_leaf(mut c: Calc, book: sheet_model.Workbook, key: Key, n: Node,
     if n.part != .Name { return .No }
     let program = c.named(book, key, n.link, n.a, n.b) ?? return .No
     let p = c.code.programs[program.to_u64()]
-    if p.len == 1 && c.code.nodes[p.start.to_u64()].part is .Number | .Text | .Bool | .Error | .Cell | .Area { return .No }
+    if p.len == 1 && c.code.nodes[p.start.to_u64()].part is .Number | .Text | .Bool | .Error | .Cell | .Area | .Table { return .No }
     .IfLarge
 }
 

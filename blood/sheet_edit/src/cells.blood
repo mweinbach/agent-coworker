@@ -260,7 +260,7 @@ fn Editor.set_cell(mut e: Editor, sheet: u64, row: u32, col: u32, content: Conte
         .Empty => {}
         .Formula(formula) => {
             let table = e.table_around(sheet, row, col, formula)?
-            let own = sheet_formulas.to_file(formula, table)
+            let own = sheet_formulas.to_file(e.bracket_tables(formula)?, table)
             let shown = e.shown_formula(sheet, row, col, own)?
             cell.formula_id = e.book.sheets[sheet].rows.add_text(shown)
             text.formula = .Some(sheet_files.FormulaText { text: own })
@@ -323,6 +323,13 @@ fn Editor.table_around(mut e: Editor, sheet: u64, row: u32, col: u32, formula: s
     }
     let name = e.name_of(sheet, sheet_model.Area.cell(row, col))
     fail error("$name is not in a table, so its formula has to name the table, as in Sales[@Price]. Or add the table first.")
+}
+
+/// The formula with brackets behind tables that are named alone. Excel shows them without, and writes `Stock[]` in files.
+fn Editor.bracket_tables(mut e: Editor, formula: str) -> str fails { Error } {
+    let new = formula.clone()
+    for name in sheet_formulas.bare_names(formula) { if e.has_table_named(name)? { new = sheet_formulas.bracket_table(new, name) } }
+    new
 }
 
 /// How the model shows a formula of the file, as [[sheet_files.XlsxFile.read]] does it.

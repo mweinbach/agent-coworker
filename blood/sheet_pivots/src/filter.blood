@@ -122,17 +122,6 @@ fn read_filter(x: office_files.Xml, e: office_files.NodeId, fields: u64, data: u
     .Some(sheet_model.PivotFilter { field, kind, measure })
 }
 
-/// Text in a pattern where * and ? stand for others.
-fn escape_pattern(text: str) -> str {
-    let out = ""
-    for i in 0..text.len() {
-        // The bytes of other characters are never these.
-        if text.byte(i) == '*' || text.byte(i) == '?' || text.byte(i) == '~' { out.push("~") }
-        if text.is_char_boundary(i) { out.push(text[i..i + std.text.decode_char(text, i).len]) }
-    }
-    out
-}
-
 fn push_condition(mut m: Markup, operator: str, value: str) {
     m.start("customFilter")
     if operator != "equal" { m.attr("operator", operator) }
@@ -159,12 +148,8 @@ fn push_conditions(mut m: Markup, compare: sheet_model.FilterCompare, first: str
             push_condition(mut m, "lessThan", first)
             push_condition(mut m, "greaterThan", second)
         }
-        .BeginsWith => push_condition(mut m, "equal", "${escape_pattern(first)}*")
-        .NotBeginsWith => push_condition(mut m, "notEqual", "${escape_pattern(first)}*")
-        .EndsWith => push_condition(mut m, "equal", "*${escape_pattern(first)}")
-        .NotEndsWith => push_condition(mut m, "notEqual", "*${escape_pattern(first)}")
-        .Contains => push_condition(mut m, "equal", "*${escape_pattern(first)}*")
-        .NotContains => push_condition(mut m, "notEqual", "*${escape_pattern(first)}*")
+        .BeginsWith | .EndsWith | .Contains => push_condition(mut m, "equal", name_pattern(compare, first) ?? first)
+        .NotBeginsWith | .NotEndsWith | .NotContains => push_condition(mut m, "notEqual", name_pattern(compare, first) ?? first)
     }
     m.end()
 }

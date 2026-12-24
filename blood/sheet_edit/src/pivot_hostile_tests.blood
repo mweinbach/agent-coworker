@@ -86,3 +86,36 @@ test "columns with 100,000 items don't fit on a sheet" {
     let failed = e.failure(r#"{"op":"create_pivot","source":"Data!A1:B100001","at":"Pivot!A3","columns":["Order"],"values":["Units"]}"#)
     assert failed.contains("Nothing was changed.")
 }
+
+/// Opens the pivot table of `simple` again with another text in place of the first of `starts`, up to the next quote, and changes it.
+fn after_damage(part: str, start: str, new: str) -> Editor fails { Error } {
+    let e = simple()?
+    let text = e.part(part)?
+    let at = text.find(start) catch { std.NotFound => fail error("$start isn't in $part") }
+    let end = text.find_from("\"", at + start.len()) catch { std.NotFound => fail error("$start has no end") }
+    let own = e.reopened([Swap { part: part.clone(), old: text[at..end].clone(), new: "$start$new" }])?
+    assert own.part(part)?.contains("$start$new\"")
+    let _ = own.run_text(r#"{"op":"refresh_pivot"},{"op":"change_pivot","name":"PivotTable1","rows":["Product"],"columns":["Region"],"overwrite":true}"#)?
+    own.check()?
+    own
+}
+
+test "a pivot table whose data begins far outside of it can be changed" {
+    let good = after_damage(PIVOT_PART, "firstDataRow=\"", "1")?
+    for name in ["firstDataRow=\"", "firstDataCol=\""] {
+        for new in ["0", "4294967295", "18446744073709551615"] {
+            let e = after_damage(PIVOT_PART, name, new)?
+            assert e.whole()? == good.whole()?
+        }
+    }
+}
+
+test "a pivot table on cells with a style that is not there can be changed" {
+    let e = simple()?
+    let sheet = "xl/worksheets/sheet${(e.book.sheet_index("Pivot") ?? 0) + 1}.xml"
+    let good = after_damage(sheet, " s=\"", "0")?
+    let own = after_damage(sheet, " s=\"", "4294967295")?
+    assert own.whole()? == good.whole()?
+    // Only the styles that the file has are in the model.
+    assert own.book.styles.len() < 50
+}

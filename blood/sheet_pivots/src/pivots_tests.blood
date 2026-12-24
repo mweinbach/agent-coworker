@@ -270,7 +270,7 @@ test "labels, values and ranks are filtered" {
     s.refresh()?
     let cases = [
         ("{\"by\": \"label\", \"is\": \"begins_with\", \"value\": \"d\"}", "Desk")
-        ("{\"by\": \"label\", \"is\": \"contains\", \"value\": \"*\"}", "Lamp*")
+        ("{\"by\": \"label\", \"is\": \"contains\", \"value\": \"~*\"}", "Lamp*")
         ("{\"by\": \"label\", \"is\": \">\", \"value\": \"Chair\"}", "Desk Lamp*")
         ("{\"by\": \"value\", \"of\": \"Sum of Sales\", \"is\": \">=\", \"value\": 40}", "Chair Desk")
         ("{\"by\": \"value\", \"of\": \"Units\", \"is\": \"between\", \"value\": 3, \"and\": 4}", "Chair Lamp*")

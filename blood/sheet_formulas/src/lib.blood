@@ -55,6 +55,7 @@
 ///   stands for a star also when the text has no wildcard, and `MATCH` takes wildcards for values in order as well.
 /// - `SUMIF` and `AVERAGEIF` are calculated again when any cell changes that they add up, also one past the area that is
 ///   written down.
+/// - The name of a table without brackets is all of its data, as in `ROWS(Stock)`. Rust gives `#NAME?`.
 /// - The name of a column that ends with a space gets brackets of its own, as `T[[Unit ]]`.
 /// - A formula inside of an area with several rows and columns that wants one value takes the one of its own cell.
 /// - An order with nothing after it, as `">="`, finds no empty text.

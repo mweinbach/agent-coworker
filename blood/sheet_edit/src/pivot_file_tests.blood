@@ -454,3 +454,28 @@ fn damaged_sources(seed: u64, rounds: u64) -> Vec<str> fails { Error } {
 test "damaged sources never stop the program 1" { provide { std.sys.Host } { assert is_same(damaged_sources(23, 225)?) } }
 
 test "damaged sources never stop the program 2" { provide { std.sys.Host } { assert is_same(damaged_sources(24, 225)?) } }
+
+test "a pivot table whose part has another name keeps its data" {
+    let e = simple()?
+    let bytes = e.save()?
+    let a = office_files.Archive.open(move bytes, .Workbook) catch { office_files.Error { message } => fail error(message) }
+    let parts: Vec<TestPart> = []
+    for name in a.names() {
+        let own = a.read(name) catch { office_files.Error { message } => fail error(message) }
+        let text = std.text.from_utf8_slice(own) ?? ""
+        parts.push(TestPart { name: other_names(name), text: other_names(text) })
+    }
+    let other = open_book(packed(parts)?)?
+    // Deleting any sheet takes away the copies of data that nothing uses.
+    let _ = other.does(r#"{"op":"delete_sheet","sheet":"Notes"},{"op":"insert_rows","sheet":"Data","at":1},{"op":"rename_sheet","sheet":"Data","name":"Sold"}"#)?
+    let cache = other.part("xl/crossTabs/data1.xml")?
+    assert cache.contains("ref=\"A2:E7\"") && cache.contains("sheet=\"Sold\"")
+    let _ = other.does(r#"{"op":"change_pivot","name":"PivotTable1","columns":[]}"#)?
+    assert other.whole()? == ["Row Labels|Sum of Sales", "North|180", "South|240", "Grand Total|420"]
+}
+
+fn other_names(text: str) -> str {
+    text.replace("pivotTables/pivotTable1", "crossTabs/tab1").replace("pivotTables/_rels/pivotTable1", "crossTabs/_rels/tab1")
+        .replace("pivotCache/pivotCacheDefinition1", "crossTabs/data1").replace("pivotCache/_rels/pivotCacheDefinition1", "crossTabs/_rels/data1")
+        .replace("Target=\"pivotCacheRecords1", "Target=\"../pivotCache/pivotCacheRecords1")
+}

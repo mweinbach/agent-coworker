@@ -164,6 +164,13 @@ test "a cell far away does not make an endless file" {
     book.sheets[0].rows.set_value(1_048_575, 16_383, .Bool(true))
     let is_refused = try { write_csv(book, book.sheets[0], "a.csv", .Shown)?.is_empty() } catch { Error { .. } => true }
     assert is_refused
+    // This one would be 1 GB of commas, just below the longest file.
+    let near = csv_book("a")?
+    near.sheets[0].rows.set_value(64_999, 16_383, .Bool(true))
+    assert (try { write_csv(near, near.sheets[0], "a.csv", .Shown)? }).is_err()
+    let small = csv_book("a")?
+    small.sheets[0].rows.set_value(2_999, 701, .Bool(true))
+    assert write_csv(small, small.sheets[0], "a.csv", .Shown)?.len() == 3000 * 702 + 5
 }
 
 test "a known row keeps its quotes" {

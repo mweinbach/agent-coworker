@@ -1,0 +1,149 @@
+/// Form controls, such as check boxes and lists on a sheet, and scenarios. Nothing here changes them by itself, but the cells
+/// that they write to and stand on move.
+///
+/// A control is in up to four places: a part of its own, the part of the sheet, the old drawing, and the new one.
+namespace sheet_edit
+
+const CONTROL_FORMULAS: [str; 4] = ["fmlaLink", "fmlaRange", "fmlaGroup", "fmlaTxbx"]
+const CONTROL_CELLS: [str; 2] = ["linkedCell", "listFillRange"]
+const BOX_FORMULAS: [str; 5] = ["FmlaLink", "FmlaRange", "FmlaGroup", "FmlaTxbx", "FmlaPict"]
+
+/// Changes the formulas in attributes with one of these names, and says whether there were any.
+fn change_attrs(mut x: office_files.Xml, from: office_files.NodeId, names: [str], change: |str| -> Option<str>) -> bool {
+    let news: Vec<(office_files.NodeId, str, str)> = []
+    let nodes = x.descendants(from)
+    nodes.push(from)
+    for node in nodes {
+        if !x.is_element(node) { continue }
+        for i in 0..names.len {
+            let .Some(old) = x.attr(node, names[i]) else { continue }
+            if old.is_empty() { continue }
+            if change(old) is .Some(new) { if new != old { news.push((node, names[i].clone(), new)) } }
+        }
+    }
+    for (node, name, text) in news { x.set_attr(node, name, text) }
+    !news.is_empty()
+}
+
+/// The lists with this name in the part of a sheet. Excel says that only newer programs understand them.
+fn newer_lists(x: office_files.Xml, name: str) -> Vec<office_files.NodeId> {
+    let found: Vec<office_files.NodeId> = []
+    for node in x.elements(x.root()) {
+        if x.local(node) == name { found.push(node) }
+        if x.local(node) != "AlternateContent" { continue }
+        for way in x.elements(node) { for own in x.elements(way) { if x.local(own) == name { found.push(own) } } }
+    }
+    found
+}
+
+/// Changes the cells that the controls of a sheet write to and take their lists from.
+fn Editor.rewrite_controls(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
+    let at = e.text(sheet)?
+    for controls in newer_lists(e.file.texts[at].frame, "controls") {
+        if change_attrs(mut e.file.texts[at].frame, controls, CONTROL_CELLS, { text => change(text) }) { let _ = e.change_frame(sheet)? }
+    }
+    for link in e.relations(e.file.sheets[sheet].part)? {
+        if link.is_external || !e.file.package.has(link.path) { continue }
+        if link.is("ctrlProp") {
+            let part = e.tree(link.path)?
+            let root = e.file.package.trees[part].root()
+            if change_attrs(mut e.file.package.trees[part], root, CONTROL_FORMULAS, { text => change(text) }) { e.states[sheet].is_old = true }
+        } else if link.is("vmlDrawing") {
+            e.rewrite_part(sheet, link.path, BOX_FORMULAS) { text => change(text) }?
+        }
+    }
+}
+
+/// How a drawing goes along with the cells it stands on.
+@derive(Copy, Eq, Show)
+enum Follow { Nothing, Place, PlaceAndSize }
+
+/// Moves the controls and embedded objects that the part of a sheet has.
+fn shift_controls(mut x: office_files.Xml, shift: sheet_formulas.Shift) {
+    for name in ["controls", "oleObjects"] {
+        for list in newer_lists(x, name) {
+            for node in x.descendants(list) {
+                if !x.is_element(node) || x.local(node) != "anchor" { continue }
+                let follow: Follow = if !is_yes(x, node, "moveWithCells") { .Nothing } else if is_yes(x, node, "sizeWithCells") { .PlaceAndSize } else { .Place }
+                shift_corners(mut x, node, follow, shift)
+            }
+        }
+    }
+}
+
+fn is_yes(x: office_files.Xml, node: office_files.NodeId, name: str) -> bool { is_one_of(x.attr(node, name) ?? "", ["1", "true"]) }
+
+/// Moves the controls of an old drawing, and says whether any did. Its notes belong to a cell and move with that.
+fn shift_boxes(mut x: office_files.Xml, shift: sheet_formulas.Shift) -> bool {
+    let is_changed = false
+    for shape in x.elements(x.root()) {
+        let .Some(data) = x.child(shape, "ClientData") else { continue }
+        if x.attr(data, "ObjectType") == .Some("Note") { continue }
+        let .Some(anchor) = x.child(data, "Anchor") else { continue }
+        // Despite their names, these say that a box does not move and does not change its size.
+        // The marks say what the box does not do.
+        let follow: Follow = if has_mark(x, data, "MoveWithCells") { .Nothing } else if has_mark(x, data, "SizeWithCells") { .Place } else { .PlaceAndSize }
+        let .Some(old) = box_numbers(x.text(anchor)) else { continue }
+        let i: u64 = if shift.columns { 0 } else { 2 }
+        let (from, to) = shifted_corners((old[i], old[i + 1]), (old[i + 4], old[i + 5]), follow, shift)
+        let new = old.clone()
+        new[i] = from.0
+        new[i + 1] = from.1
+        new[i + 4] = to.0
+        new[i + 5] = to.1
+        if new == old { continue }
+        let texts: Vec<str> = []
+        for n in new { texts.push("$n") }
+        x.set_text(anchor, std.text.join(texts, ", "))
+        is_changed = true
+    }
+    is_changed
+}
+
+/// Whether an old drawing says so, with an element that is empty or has a word for yes.
+fn has_mark(x: office_files.Xml, data: office_files.NodeId, name: str) -> bool {
+    let .Some(node) = x.child(data, name) else { return false }
+    !is_one_of(std.text.lower(sheet_model.trim(x.text(node))), ["f", "false", "0"])
+}
+
+/// Left, top, right, and bottom, each followed by an offset.
+fn box_numbers(text: str) -> Option<Vec<u32>> {
+    let numbers: Vec<u32> = []
+    for word in text.split(",") { numbers.push(small_number(word)?) }
+    if numbers.len() == 8 { .Some(numbers) } else { .None }
+}
+
+/// Where the corners of a drawing are after rows or columns came or went, each with its offset.
+fn shifted_corners(from: (u32, u32), to: (u32, u32), follow: Follow, shift: sheet_formulas.Shift) -> ((u32, u32), (u32, u32)) {
+    if follow == .Nothing { return (from, to) }
+    let new_from = shifted_corner(from, shift)
+    if follow == .PlaceAndSize { return (new_from, shifted_corner(to, shift)) }
+    let end = std.num.min(new_from.0.to_u64() + to.0.saturating_sub(from.0).to_u64(), std.u32.MAX.to_u64())
+    (new_from, (end.to_u32(), to.1))
+}
+
+/// A corner that is gone is at the start of the row or column that took its place.
+fn shifted_corner(at: (u32, u32), shift: sheet_formulas.Shift) -> (u32, u32) {
+    match shift.position(at.0) { .Some(new) => (new, at.1), .None => (shift.at, 0) }
+}
+
+/// Moves the cells of scenarios. A scenario without any of its cells goes away.
+fn shift_scenarios(mut x: office_files.Xml, shift: sheet_formulas.Shift) {
+    let .Some(list) = x.child(x.root(), "scenarios") else { return }
+    // These name the cells that a report shows, and can be left out.
+    if !move_attr(mut x, list, "sqref", shift) { x.remove_attr(list, "sqref") }
+    let is_gone = false
+    for scenario in x.all(list, "scenario") {
+        let count: u64 = 0
+        for cell in x.all(scenario, "inputCells") { if move_attr(mut x, cell, "r", shift) { count += 1 } else { x.detach(cell) } }
+        if count == 0 {
+            x.detach(scenario)
+            is_gone = true
+        } else if x.has_attr(scenario, "count") {
+            x.set_attr(scenario, "count", "$count")
+        }
+    }
+    if x.all(list, "scenario").is_empty() { return x.detach(list) }
+    // They count scenarios, so they would name another one.
+    if is_gone { for name in ["current", "show"] { x.remove_attr(list, name) } }
+}

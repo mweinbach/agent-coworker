@@ -107,6 +107,20 @@ fn Editor.slicer_view(mut e: Editor, name: str) -> (u64, office_files.NodeId) fa
     fail error("The file is missing the settings of \"$name\".")
 }
 
+/// The names of all slicers and timelines in small letters, also of those without a box. Two with one name would damage the file.
+fn Editor.slicer_names(mut e: Editor) -> std.BTreeSet<str> fails { Error } {
+    let taken: std.BTreeSet<str> = std.BTreeSet.new()
+    for sheet in 0..e.file.sheets.len() {
+        for link in e.relations(e.file.sheets[sheet].part)? {
+            if link.is_external || !(link.is("slicer") || link.is("timeline")) { continue }
+            let at = e.tree(link.path)?
+            let x: view office_files.Xml = e.file.package.trees[at]
+            for item in x.elements(x.root()) { if x.has_attr(item, "name") { let _ = taken.insert(std.text.lower(plain_attr(x, item, "name"))) } }
+        }
+    }
+    taken
+}
+
 /// Where a new box is on its sheet, in points.
 @derive(Copy)
 struct SlicerSpot { x: f64, y: f64, size: sheet_model.Size }

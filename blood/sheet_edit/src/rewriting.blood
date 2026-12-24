@@ -37,10 +37,11 @@ fn Editor.rewrite_sheet(mut e: Editor, sheet: u64, effect: Effect, change: |str|
     e.rewrite_sheet_parts(sheet) { text => change(text) }?
 }
 
-/// The same for the tables and text boxes of a sheet.
+/// The same for the tables, text boxes and controls of a sheet.
 fn Editor.rewrite_sheet_parts(mut e: Editor, sheet: u64, change: |str| -> Option<str>) fails { Error } {
     for table in e.tables(sheet)? { e.rewrite_part(sheet, table.part, COLUMN_FORMULAS) { text => change(text) }? }
     e.rewrite_text_links(sheet) { text => change(text) }?
+    e.rewrite_controls(sheet) { text => change(text) }?
 }
 
 /// Changes the formulas in the cells of a sheet, in the file and the model.
@@ -191,8 +192,7 @@ fn Editor.chart_sheets(e: Editor) -> std.BTreeMap<str, Vec<u64>> fails { Error }
 
 /// Changes where pivot tables read their data from a sheet: `change` gets the elements that name it.
 fn Editor.rewrite_pivots(mut e: Editor, sheet: str, change: |mut office_files.Xml, office_files.NodeId| -> ()) fails { Error } {
-    for part in e.file.package.names() {
-        if !part.contains("pivotCacheDefinition") || !part.ends_with(".xml") || part.contains("_rels") { continue }
+    for part in e.pivot_caches()? {
         let at = e.tree(part)?
         let places: Vec<office_files.NodeId> = []
         let x: view office_files.Xml = e.file.package.trees[at]

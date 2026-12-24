@@ -159,6 +159,23 @@ fn keeps_ratio(x: office_files.Xml, content: office_files.NodeId) -> bool {
     false
 }
 
+/// The element that says how a picture, shape or group is turned and mirrored.
+fn frame_in(x: office_files.Xml, content: office_files.NodeId) -> Option<office_files.NodeId> {
+    let own = x.child(content, "spPr")
+    if own.is_none() { own = x.child(content, "grpSpPr") }
+    x.child(own?, "xfrm")
+}
+
+fn turn_in(x: office_files.Xml, frame: office_files.NodeId) -> f64 {
+    match x.number(frame, "rot") { .Some(turn) => std.f64.rem_euclid(turn / TURN, 360.0), .None => 0.0 }
+}
+
+/// How far the drawing of an entry is turned, in degrees clockwise.
+pub fn turn_of(x: office_files.Xml, anchor: office_files.NodeId) -> f64 {
+    let .Some(content) = content_of(x, anchor) else { return 0.0 }
+    match frame_in(x, content) { .Some(frame) => turn_in(x, frame), .None => 0.0 }
+}
+
 /// What a drawing has besides its content. `anchor` is its entry, and `content` the picture, shape or frame in it.
 pub fn read_setup(x: office_files.Xml, anchor: office_files.NodeId, content: office_files.NodeId, links: Links) -> sheet_model.DrawingSetup {
     let edit_as = x.attr(anchor, "editAs") ?? ""
@@ -166,10 +183,8 @@ pub fn read_setup(x: office_files.Xml, anchor: office_files.NodeId, content: off
         placement: if x.is(anchor, "absoluteAnchor") || edit_as == "absolute" { .Free } else if x.is(anchor, "oneCellAnchor") || edit_as == "oneCell" { .Move } else { .MoveAndSize }
         keeps_ratio: keeps_ratio(x, content)
     }
-    let own = x.child(content, "spPr")
-    if own.is_none() { own = x.child(content, "grpSpPr") }
-    if own is .Some(shape) && x.child(shape, "xfrm") is .Some(frame) {
-        if x.number(frame, "rot") is .Some(turn) { setup.rotation = std.f64.rem_euclid(turn / TURN, 360.0) }
+    if frame_in(x, content) is .Some(frame) {
+        setup.rotation = turn_in(x, frame)
         setup.flip_across = is_on(x, frame, "flipH", false)
         setup.flip_down = is_on(x, frame, "flipV", false)
     }

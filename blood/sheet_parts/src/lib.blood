@@ -54,7 +54,8 @@
 /// - `sep=` before a quote or a line break is content. Rust takes that character as the separator.
 /// - The name of a sheet from a file has at most 31 UTF-16 units, as Excel counts, and no apostrophe or space at its ends.
 /// - A reading that was stopped fails. Rust gives the rows it had.
-/// - [[write_csv]] fails above 1 GiB. One cell in the last corner would make a file of 17 GB.
+/// - [[write_csv]] fails above 1 GiB, and for more than 60 million empty fields unless twice as many are filled. One cell in the
+///   last corner would make a file of 17 GB.
 /// - [[workbook_text]] also stops inside a row and in comments. [[grid]] shows no row of more than 8 MiB.
 /// - Names of sheets, tables and drawings can't start a new line in a text for models.
 /// - [[formats]] says from which row on it didn't look.

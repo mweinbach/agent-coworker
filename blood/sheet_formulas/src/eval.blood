@@ -375,13 +375,24 @@ pub fn find_name(book: sheet_model.Workbook, sheet: u32, name: str) -> Option<vi
     if shared is .Some(i) { .Some(book.names[i]) } else { .None }
 }
 
-/// The program of a defined name. References without dollar signs count from the cell that uses the name.
+/// The name of a table as the workbook writes it.
+fn find_table(book: sheet_model.Workbook, name: str) -> Option<str> {
+    for sheet in book.sheets { for table in sheet.tables { if same_name(table.name, name) { return .Some(table.name.clone()) } } }
+    .None
+}
+
+/// The program of a defined name or of a table without brackets. References without dollar signs count from the cell that uses the name.
 fn Calc.name_program(mut c: Calc, book: sheet_model.Workbook, sheet: u32, name: u32, small: u32) -> Option<u32> {
     let key = sheet.to_u64() << 32 | small.to_u64()
     if c.names.get_cloned(key) is .Some(known) { return if known.is_known { .Some(known.program) } else { .None } }
     let found = NameCode { is_known: false, program: UNREADABLE }
     let written = c.code.text(name).to_owned()
-    if find_name(book, sheet, written) is .Some(own) { found = NameCode { is_known: true, program: c.code.compile(own.formula, 0, 0) } }
+    if find_name(book, sheet, written) is .Some(own) {
+        found = NameCode { is_known: true, program: c.code.compile(own.formula, 0, 0) }
+    } else if find_table(book, written) is .Some(table) {
+        // The name of a table alone is all of its data.
+        found = NameCode { is_known: true, program: c.code.compile("$table[]", 0, 0) }
+    }
     c.names.insert(key, found)
     if found.is_known { .Some(found.program) } else { .None }
 }

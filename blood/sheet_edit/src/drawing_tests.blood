@@ -350,3 +350,68 @@ test "a drawing of an open workbook can be taken along" {
         assert names_on(other.book, 0) == "Chart 1"
     }
 }
+
+/// Where the red shape is seen in a picture of the first sheet: its middle and its size in points.
+fn seen_place(book: sheet_model.Workbook) -> (f64, f64, f64, f64) fails { sheet_layout.Error, drawing_raster.Error } {
+    provide { drawing_fonts.FontFiles.Nothing } {
+        let fonts = drawing_text.TextFonts.new(drawing_fonts.FontBook.bundled_only())
+        let made = sheet_layout.draw_range(book, mut fonts, sheet_layout.NoPictures {}, .None, sheet_model.Area.parse("A1:L40"), drawing.PageSelection {}, sheet_formulas.Moment {})?
+        let picture = drawing_raster.rasterize(made.pages[0].page, made.pictures, fonts, .{ scale: 2.0 })?
+        let (left, top, right, bottom) = (picture.width, picture.height, 0u64, 0u64)
+        for y in 0..picture.height {
+            for x in 0..picture.width {
+                let at = (y * picture.width + x) * 4
+                if picture.rgba[at] < 200 || picture.rgba[at + 1] > 50 || picture.rgba[at + 2] > 50 { continue }
+                left = std.num.min(left, x)
+                right = std.num.max(right, x + 1)
+                top = std.num.min(top, y)
+                bottom = std.num.max(bottom, y + 1)
+            }
+        }
+        ((left + right).to_f64() / 4.0, (top + bottom).to_f64() / 4.0, (right - left).to_f64() / 2.0, (bottom - top).to_f64() / 2.0)
+    }
+}
+
+/// Whether the shape is seen around this middle and in this size.
+fn is_seen(book: sheet_model.Workbook, x: f64, y: f64, width: f64, height: f64) -> bool fails { sheet_layout.Error, drawing_raster.Error } {
+    let own = seen_place(book)?
+    let is_near = std.f64.abs(own.0 - x) < 1.1 && std.f64.abs(own.1 - y) < 1.1 && std.f64.abs(own.2 - width) < 1.1 && std.f64.abs(own.3 - height) < 1.1
+    if !is_near { dbg(own) }
+    is_near
+}
+
+test "a shape that is turned, moved and resized is seen as Excel shows it" {
+    let e = budget()?
+    let _ = e.does(r##"{"op":"add_shape","sheet":"Budget","type":"rectangle","at":"C12","width":160,"height":40,"name":"R","fill":"#FF0000","line":"none"}"##)?
+    let (x, y, width, height) = seen_place(e.book)?
+    assert std.f64.abs(width - 160.0) < 1.1 && std.f64.abs(height - 40.0) < 1.1
+    let flat = rect_of(e.book, 0, 0)
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","rotation":90}"#)?
+    assert is_seen(e.book, x, y, 40.0, 160.0)?
+    // The file has the place of the shape on its side.
+    assert rect_of(e.book, 0, 0).ends_with(" 40 160")
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","rotation":180}"#)?
+    assert is_seen(e.book, x, y, 160.0, 40.0)? && rect_of(e.book, 0, 0) == flat
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","rotation":270}"#)?
+    // Width and height are those of the shape itself.
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","width":120}"#)?
+    assert is_seen(e.book, x - 20.0, y, 40.0, 120.0)?
+    let _ = e.back_and_forth(r#"{"op":"place_drawing","sheet":"Budget","name":"R","height":60}"#)?
+    assert is_seen(e.book, x - 20.0, y + 10.0, 60.0, 120.0)?
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","at":"C12","dx":30,"dy":5,"rotation":0}"#)?
+    assert is_seen(e.book, x + 10.0, y + 15.0, 120.0, 60.0)?
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","at":"C12","rotation":90,"placement":"free"}"#)?
+    assert is_seen(e.book, x - 20.0, y + 10.0, 60.0, 120.0)?
+    // A copy looks like the original.
+    let _ = e.back_and_forth(r#"{"op":"copy_drawing","sheet":"Budget","name":"R"},{"op":"delete_drawing","sheet":"Budget","name":"R"}"#)?
+    assert is_seen(e.book, x - 8.0, y + 22.0, 60.0, 120.0)?
+}
+
+test "a new shape can be turned at once, and one at the edge stays on the sheet" {
+    let e = budget()?
+    let _ = e.back_and_forth(r##"{"op":"add_shape","sheet":"Budget","type":"rectangle","at":"A1","width":160,"height":40,"name":"R","fill":"#FF0000","line":"none","rotation":90}"##)?
+    // Its middle would be 20 points below the edge, and half of it is 80 points high.
+    assert rect_of(e.book, 0, 0) == "60 0 40 160"
+    let _ = e.back_and_forth(r#"{"op":"change_shape","sheet":"Budget","name":"R","rotation":0}"#)?
+    assert rect_of(e.book, 0, 0) == "0 60 160 40"
+}

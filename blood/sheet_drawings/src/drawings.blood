@@ -88,6 +88,16 @@ fn put_corner(mut x: office_files.Xml, anchor: office_files.NodeId, name: str, a
 @derive(Copy, Eq)
 enum Move { Stays, Moves }
 
+/// Writes the place that a drawing has before it is turned, and gives the one that it got: a drawing doesn't leave the sheet.
+fn put_lying<P: Places>(mut x: office_files.Xml, anchor: office_files.NodeId, places: P, sheet: u32, box: Box, how: Move) -> Box {
+    let is_on_side = sheet_model.is_on_side(sheet_parts.turn_of(x, anchor))
+    let own = if is_on_side { box.on_side() } else { box }
+    own.x = std.f64.max(own.x, 0.0)
+    own.y = std.f64.max(own.y, 0.0)
+    put_place(mut x, anchor, places, sheet, own, if is_on_side { .Moves } else { how })
+    if is_on_side { own.on_side() } else { own }
+}
+
 /// Writes the place of a drawing. Its corner stays in the same cell unless it moved.
 fn put_place<P: Places>(mut x: office_files.Xml, anchor: office_files.NodeId, places: P, sheet: u32, box: Box, how: Move) {
     if how == .Moves {
@@ -300,14 +310,15 @@ fn place_drawing<P: Places>(mut f: sheet_files.XlsxFile, book: sheet_model.Workb
     if p.at.is_none() && p.width.is_none() && p.height.is_none() { fail error("Give \"at\", \"width\", or \"height\".") }
     if !is_between(p.width, 5.0, 10_000.0) || !is_between(p.height, 5.0, 10_000.0) { fail error("\"width\" and \"height\" are points between 5 and 10000.") }
     let found = find_drawing(mut f, .{ sheet, name: p.name.clone(), nth: p.nth })?
-    let box = box_of(places, sheet, sheet_parts.read_anchor(f.package.trees[found.tree], found.anchor))
+    let box = lying_box(f.package.trees[found.tree], found.anchor, places, sheet)
     if p.at is .Some(at) {
         let corner = corner_on(book, places, sheet, at, "\"at\" has to be on the sheet of the drawing.")?
         box.x = corner.0 + (p.dx ?? 0.0)
         box.y = corner.1 + (p.dy ?? 0.0)
     }
-    box = Box { x: std.f64.max(box.x, 0.0), y: std.f64.max(box.y, 0.0), width: p.width ?? box.width, height: p.height ?? box.height }
-    put_place(mut f.package.trees[found.tree], found.anchor, places, sheet, box, if p.at.is_some() { .Moves } else { .Stays })
+    box.width = p.width ?? box.width
+    box.height = p.height ?? box.height
+    box = put_lying(mut f.package.trees[found.tree], found.anchor, places, sheet, box, if p.at.is_some() { .Moves } else { .Stays })
     let at = cell_at(book, places, sheet, box.x, box.y)
     Done { sheet, words: "\"${p.name}\" is at $at now, ${whole_text(box.width)} by ${whole_text(box.height)} points." }
 }

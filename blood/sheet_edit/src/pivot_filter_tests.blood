@@ -71,7 +71,7 @@ test "labels and values and ranks are filtered" {
     e.pivots_with_ops(r#"{"op":"refresh_pivot"}"#)?
     let cases = [
         (r#"{"by":"label","is":"begins_with","value":"d"}"#, "Desk")
-        (r#"{"by":"label","is":"contains","value":"*"}"#, "Lamp*")
+        (r#"{"by":"label","is":"contains","value":"~*"}"#, "Lamp*")
         (r#"{"by":"label","is":">","value":"Chair"}"#, "Desk Lamp*")
         (r#"{"by":"value","of":"Sum of Sales","is":">=","value":40}"#, "Chair Desk")
         (r#"{"by":"value","of":"Units","is":"between","value":3,"and":4}"#, "Chair Lamp*")

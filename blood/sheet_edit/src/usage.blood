@@ -174,7 +174,7 @@ pub const USAGE: [Usage; 62] = [
     Usage {
         name: "resize_table"
         example: "{\"op\":\"resize_table\",\"name\":\"Costs\",\"range\":\"Budget!A1:F60\"}"
-        more: ""
+        more: "The range has the header and, if there is one, the row of totals, which moves along."
     }
     Usage {
         name: "change_table"

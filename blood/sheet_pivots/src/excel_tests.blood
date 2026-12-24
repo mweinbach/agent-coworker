@@ -127,3 +127,26 @@ test "steps end after they start" {
     s.change("{}")?
     s.shows(shown)
 }
+
+test "filters by label take the signs for other characters" {
+    let rows = """
+    [["Name", "Place", "Day", "Orders"], ["Bun", "A", 45296, 1], ["Ban", "A", 45297, 2], ["Bean", "A", 45298, 4], ["What?", "A", 45298, 8], ["A~", "A", 45298, 16], ["5*", "A", 45298, 32]]
+    """
+    let cases: Vec<(str, str, str, str)> = [
+        ("=", "b?n", "Ban,Bun", "b?n"), ("<>", "b*n", "5*,A~,What?", "b*n"), ("contains", "b?a", "Bean", "*b?a*"),
+        ("contains", "~?", "What?", "*~?*"), ("begins_with", "?a", "Ban", "?a*"), ("ends_with", "e*n", "Bean", "*e*n")
+        ("not_contains", "?", "", "*?*"), ("not_begins_with", "b?n", "5*,A~,Bean,What?", "b?n*")
+        ("not_ends_with", "?an", "5*,A~,Bun,What?", "*?an"), ("contains", "~", "A~", "*~~*"), ("ends_with", "~*", "5*", "*~*")
+        // A number is a text here as soon as signs are in it, and the other comparisons know no signs.
+        ("=", "5~*", "5*", "5~*"), (">=", "w*", "What?", "w*")
+    ]
+    for (is, value, wanted, stored) in cases {
+        let s = Sample.of(rows, "{\"rows\": [\"Name\"], \"values\": [\"Orders\"], \"fields\": {\"Name\": {\"filter\": {\"by\": \"label\", \"is\": \"$is\", \"value\": \"$value\"}}}}")?
+        let names: Vec<str> = []
+        for line in s.rows() { names.push(line.split("|")[0].clone()) }
+        let shown = names.slice(1, names.len() - 1)
+        assert "$is $value: ${std.text.join(shown, ",")}" == "$is $value: $wanted"
+        assert s.table.parts.table.contains("val=\"$stored\"")
+        assert s.table.parts.table.contains("stringValue1=\"$value\"")
+    }
+}

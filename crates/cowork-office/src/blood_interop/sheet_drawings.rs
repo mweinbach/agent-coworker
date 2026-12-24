@@ -840,7 +840,7 @@ fn look_fields(m: &mut Maker<'_>) {
     m.maybe(
         6,
         "rotation",
-        &[json!(30), json!(-90), json!(0), json!(725.5)],
+        &[json!(30), json!(-200), json!(0), json!(725.5)],
     );
     m.switch(7, "flip_horizontal");
     m.switch(7, "flip_vertical");
@@ -1154,7 +1154,7 @@ fn shapes_one_by_one() {
     let mut ops = Vec::new();
     for kind in SHAPE_KINDS {
         ops.push(json!({"op": "add_shape", "sheet": "Notes", "type": kind, "at": "B2"}));
-        ops.push(json!({"op": "add_shape", "sheet": "My Data", "type": kind, "at": "B2", "text": "a\nb", "fill": "#112233", "line": "#445566", "line_width": 2, "start_arrow": true, "end_arrow": true, "transparency": 0.5, "placement": "free", "rotation": 45}));
+        ops.push(json!({"op": "add_shape", "sheet": "My Data", "type": kind, "at": "B2", "text": "a\nb", "fill": "#112233", "line": "#445566", "line_width": 2, "start_arrow": true, "end_arrow": true, "transparency": 0.5, "placement": "free", "rotation": 44}));
     }
     let looks = json!([
         {"text": "One\n\nthree"}, {"text": ""}, {"font": "Arial", "size": 9.5, "bold": true, "italic": false, "underline": true},

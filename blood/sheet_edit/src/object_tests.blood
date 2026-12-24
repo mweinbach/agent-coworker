@@ -39,6 +39,53 @@ test "tables change their name look and totals" {
     assert e.row("Budget", "A5:D5") == "|||" && "${e.book.sheets[0].tables[0].area}" == "A1:D4"
 }
 
+test "the name of a table alone is its data, whatever happens to the table" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"clear","range":"Budget!A5:D5"},{"op":"set","range":"Notes!H1","value":"=ROWS(Costs)&\"/\"&SUM(costs)"},{"op":"define_name","name":"All","refers_to":"=Costs"},{"op":"set","range":"Notes!H2","value":"=ROWS(All)"}"#)?
+    assert e.row("Notes", "H1:H2") == "#NAME?|#NAME?"
+    let _ = e.does(r#"{"op":"add_table","range":"Budget!A1:D3","name":"Costs"}"#)?
+    let before = e.row("Notes", "H1")
+    assert before.starts_with("2/") && e.row("Notes", "H2") == "2"
+    // Files have brackets behind the name.
+    assert e.formula(1, "H1") == "ROWS(Costs[])&\"/\"&SUM(Costs[])"
+    let _ = e.does(r#"{"op":"resize_table","name":"Costs","range":"A1:D4"}"#)?
+    assert e.row("Notes", "H1").starts_with("3/") && e.row("Notes", "H1") != before && e.row("Notes", "H2") == "3"
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":3}"#)?
+    assert e.row("Notes", "H1").starts_with("4/") && e.row("Notes", "H2") == "4"
+    let _ = e.does(r#"{"op":"set","range":"Notes!H3","value":"=ROWS(Spending)"},{"op":"change_table","name":"Costs","new_name":"Spending","totals":true}"#)?
+    assert e.formula(1, "H1") == "ROWS(Spending[])&\"/\"&SUM(Spending[])" && e.row("Notes", "H2:H3") == "4|4"
+    let shown = e.row("Notes", "H1:H3")
+    let again = open_book(e.save()?)?
+    assert again.row("Notes", "H1:H3") == shown && again.formula(1, "H3") == "ROWS(Spending[])"
+    let _ = e.does(r#"{"op":"delete_table","name":"Spending"}"#)?
+    assert e.row("Notes", "H1:H3") == shown && !e.formula(1, "H1").contains("Spending")
+}
+
+test "the totals of a table move with its size" {
+    let e = costs()?
+    let _ = e.does(r#"{"op":"change_table","name":"Costs","totals":true,"column_totals":{"Item":"All","Total":"sum"}},{"op":"format","range":"Budget!A5:D5","bold":true},{"op":"set","range":"Budget!G1","value":"=D5&\"/\"&ROWS(Costs)"}"#)?
+    let start = e.version()
+    assert e.row("Budget", "A5:D5") == "All|||421" && e.row("Budget", "G1") == "421/3"
+    // There is room below.
+    let _ = e.does(r#"{"op":"resize_table","name":"Costs","range":"A1:D7"},{"op":"set","range":"Budget!A5","values":[["Lamp",1,9,9],["Rug",1,70,70]]}"#)?
+    assert e.row("Budget", "A5:D7") == "Lamp|1|9|9|Rug|1|70|70|All|||500" && e.formula(0, "G1").starts_with("D7&") && e.row("Budget", "G1") == "500/5"
+    let table = e.book.sheets[0].tables[0].clone()
+    assert "${table.area}" == "A1:D7" && table.totals_rows == 1 && e.part("xl/tables/table1.xml")?.contains(r#"<autoFilter ref="A1:D6""#)
+    let bold = (e.book.sheets[0].rows.cell(6, 0) ?? sheet_model.Cell.at(0)).style
+    assert e.book.style(bold).font.bold && !e.book.style((e.book.sheets[0].rows.cell(4, 0) ?? sheet_model.Cell.at(0)).style).font.bold
+    // Rows with something in them stay, and empty ones go.
+    assert e.failure(r#"{"op":"resize_table","name":"Costs","range":"A1:D6"}"#).contains("have to be empty")
+    let _ = e.does(r#"{"op":"clear","range":"Budget!A5:D6","what":"contents"},{"op":"resize_table","name":"Costs","range":"A1:D5"}"#)?
+    assert e.row("Budget", "A5:D7") == "All|||421||||||||" && e.row("Budget", "G1") == "421/3"
+    // What is below makes room, and other columns can come at the same time.
+    let _ = e.does(r#"{"op":"set","range":"Budget!B6","value":"below"},{"op":"set","range":"Budget!E6","value":"beside"},{"op":"resize_table","name":"Costs","range":"A1:C6"}"#)?
+    assert e.row("Budget", "A5:E7") == "|||#REF!||All||||beside||below|||" && "${e.book.sheets[0].tables[0].area}" == "A1:C6"
+    let shown = e.row("Budget", "A1:G8")
+    let again = open_book(e.save()?)?
+    assert again.row("Budget", "A1:G8") == shown
+    assert e.restore(start) && e.row("Budget", "A5:D5") == "All|||421" && "${e.book.sheets[0].tables[0].area}" == "A1:D5"
+}
+
 test "table columns come and go" {
     let e = costs()?
     let _ = e.does(r#"{"op":"add_table_column","name":"Costs","at":2,"header":"Room"}"#)?

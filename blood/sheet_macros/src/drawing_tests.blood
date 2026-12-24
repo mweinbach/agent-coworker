@@ -32,6 +32,19 @@ test "a new shape can be put behind others at once" {
     }
 }
 
+test "a turned shape keeps its own width and height, and its place is the one before the turn" {
+    provide { std.sys.Host } {
+        let book = drawn_book()?
+        let make = "Set s = Sheets(\"Other\").Shapes.AddShape(1, 200, 150, 160, 40)\ns.Name = \"R\"\nv = Sheets(\"Other\").Shapes.Count\ns.Rotation = 90\n"
+        let tell = "Set s = Sheets(\"Other\").Shapes(\"R\")\nDebug.Print s.Left; s.Top; s.Width; s.Height\n"
+        // The second time it comes from the file.
+        let code = "$make${tell}v = Sheets(\"Other\").Range(\"A1\").Value\nx = Sheets(\"Other\").Shapes(\"R\").TopLeftCell.Address\n$tell"
+        assert drawn_told(book, code).starts_with(" 200  150  160  40 | 200  150  160  40 |")
+        let more = "s.Left = 210\ns.Width = 100\nx = Sheets(\"Other\").Shapes.Count\ns.Rotation = 0\n$tell"
+        assert drawn_told(book, "$make$more").starts_with(" 210  150  100  40 |")
+    }
+}
+
 test "a wrong look of a shape fails where it is set, and the macro can go on" {
     provide { std.sys.Host } {
         let book = drawn_book()?

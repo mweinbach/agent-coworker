@@ -351,3 +351,38 @@ test "cells that a formula uses beyond those it names count too" {
     let again = recalculate(mut book, [cell_place(0, "B4")], SOME_TIME, mut known)
     assert again.calculated == 0
 }
+
+test "the name of a table alone is its data" {
+    let book = sales()
+    book.names.push(sheet_model.DefinedName { name: "All", formula: "Sales" })
+    let formulas = [
+        "ROWS(Sales)", "COUNTA(sales)", "SUM(Sales)", "COLUMNS(All)", "ROWS(INDIRECT(\"Sales\"))", "LET(Sales,3,Sales*2)", "INDEX(Sales,2,2)"
+        "ROWS(Sale)", "VLOOKUP(\"East\",Sales,3,FALSE)",
+    ]
+    for i in 0..formulas.len() { book.sheets[0].rows.set_formula(20 + i.to_u32(), 0, formulas[i]) }
+    let known = Formulas.new()
+    let _ = recalculate_all(mut book, SOME_TIME, mut known)
+    let shown = "5,19,226874,4,5,6,20,#NAME?,4"
+    let made: Vec<str> = []
+    for i in 0..formulas.len() { made.push(shown_at(book, 20 + i.to_u32(), 0)) }
+    assert std.text.join(made, ",") == shown
+    // One more row, and a cell in the middle.
+    book.sheets[0].tables[0].area.bottom = 6
+    book.sheets[0].rows.set_value(6, 1, .Number(1000.0))
+    let _ = recalculate(mut book, [cell_place(0, "B7")], SOME_TIME, mut known)
+    assert shown_at(book, 20, 0) == "6"
+    assert shown_at(book, 22, 0) == "227874"
+    book.sheets[0].rows.set_value(1, 1, .Number(11.0))
+    let _ = recalculate(mut book, [cell_place(0, "B2")], SOME_TIME, mut known)
+    assert shown_at(book, 22, 0) == "227875"
+    let calculator = Calculator.new(1_000_000, SOME_TIME)
+    assert calculator.array_need(book, Key.new(0, 30, 0), "Sales") == .Yes
+}
+
+test "a table alone follows its new name and becomes cells" {
+    assert rename_table("SUM(Stock)+Stock[Qty]+Data!Stock", "stock", "Goods") == "SUM(Goods)+Goods[Qty]+Data!Stock"
+    assert rename_table("LET(Stock,1,Goods,2,Stock+Goods)", "Stock", "Goods") == "LET(Stock,1,Goods,2,Stock+Goods)"
+    assert bracket_table("SUM(stock)+Stock[Qty]", "Stock") == "SUM(Stock[])+Stock[Qty]"
+    assert plain_table("LET(Stock,1,Stock)", "Stock") { _ => .Some("A1") } == "LET(Stock,1,Stock)"
+    assert bare_names("LET(a,Stock,a)+Data!Name+T[x]+STOCK") == ["a", "Stock"]
+}

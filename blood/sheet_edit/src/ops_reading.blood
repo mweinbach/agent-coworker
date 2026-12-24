@@ -141,6 +141,14 @@ fn Faults.text(mut f: Faults, v: std.json.Value, key: str) -> Option<str> {
     text
 }
 
+/// A password. What was given for it never becomes a part of a message, also when it is no text.
+fn Faults.password(mut f: Faults, v: std.json.Value) -> Option<str> {
+    let .Some(found) = given(v, "password") else { return .None }
+    let text = found.as_str()
+    if text.is_none() { f.note("password", "invalid type, expected a string") }
+    text
+}
+
 /// A text that has to be there.
 fn Faults.need_text(mut f: Faults, v: std.json.Value, key: str) -> str {
     if !f.need(v, key) { return "" }
@@ -747,20 +755,20 @@ fn action_from(name: str, v: std.json.Value) -> Action fails { Error } {
         }
         "protect_sheet" => {
             f.know(v, ["sheet", "password", "allow"], op)
-            .ProtectSheet(SheetLock { sheet: f.text(v, "sheet"), password: f.text(v, "password"), allow: f.texts(v, "allow") })
+            .ProtectSheet(SheetLock { sheet: f.text(v, "sheet"), password: f.password(v), allow: f.texts(v, "allow") })
         }
         "unprotect_sheet" => {
             f.know(v, ["sheet", "password"], op)
-            .UnprotectSheet(SheetUnlock { sheet: f.text(v, "sheet"), password: f.text(v, "password") })
+            .UnprotectSheet(SheetUnlock { sheet: f.text(v, "sheet"), password: f.password(v) })
         }
         "protect_workbook" | "unprotect_workbook" => {
             f.know(v, ["password"], op)
-            let password = f.text(v, "password")
+            let password = f.password(v)
             if name == "protect_workbook" { .ProtectWorkbook(password) } else { .UnprotectWorkbook(password) }
         }
         "allow_edits" => {
             f.know(v, ["sheet", "name", "range", "password"], op)
-            .AllowEdits(OpenCells { sheet: f.text(v, "sheet"), name: f.need_text(v, "name"), range: f.text(v, "range"), password: f.text(v, "password") })
+            .AllowEdits(OpenCells { sheet: f.text(v, "sheet"), name: f.need_text(v, "name"), range: f.text(v, "range"), password: f.password(v) })
         }
         "document_properties" => {
             f.know(v, ["title", "subject", "keywords", "comments", "category", "custom"], op)

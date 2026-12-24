@@ -133,7 +133,9 @@ fn read_short(text: str) -> Option<u16> {
 
 /// Reads a password from its attributes, which have longer names in the workbook.
 fn read_password(x: office_files.Xml, id: office_files.NodeId, names: [str; 5]) -> Option<sheet_model.Password> {
-    if x.attr(id, names[0]) is .Some(algorithm) {
+    // A hash that says nothing about its algorithm is still a password, which nobody can check.
+    if x.has_attr(id, names[0]) || x.has_attr(id, names[1]) {
+        let algorithm = x.attr(id, names[0]) ?? ""
         let spins = std.num.min(x.whole(id, names[3]) ?? 0, std.u32.MAX.to_u64()).to_u32()
         return .Some(.Salted { algorithm: short_name(move algorithm), hash: read_base64(x, id, names[1]), salt: read_base64(x, id, names[2]), spins })
     }

@@ -310,8 +310,10 @@ fn Editor.old_styles(e: Editor, job: PivotJob, cache: sheet_model.PivotCache, la
     let .Some(old) = job.old else { return Vec.filled(layout.cells.len(), 0) }
     let was = e.cache_of(old)
     let keys = LineKeys.new()
+    // A damaged file can say that the data begins far outside of the pivot table.
+    let (first_data_row, first_data_col) = (std.num.min(old.first_data_row, old.area.rows()), std.num.min(old.first_data_col, old.area.cols()))
     let looks = OldLooks {
-        area: old.area, first_data_row: old.first_data_row, first_data_col: old.first_data_col
+        area: old.area, first_data_row, first_data_col
         rows: OldLines.new(keys.lines(old, was, old.row_lines, old.rows))
         columns: OldLines.new(keys.lines(old, was, old.column_lines, old.columns))
         labels: std.BTreeMap.new(), values: std.BTreeMap.new()
@@ -417,7 +419,8 @@ fn Editor.make_pivot_style(mut e: Editor, look: PivotLook, format: Option<str>, 
     let made = e.file.styles.with_pivot_button(mut e.file.package.trees[tree], style.to_u64(), button) catch {
         sheet_parts.Error { message } => fail error(message)
     }
-    e.show_new_styles(tree, made)
+    // A cell of a damaged file can have a style that is not there, with a huge number.
+    if made != style.to_u64() { e.show_new_styles(tree, made) }
     made.to_u32()
 }
 

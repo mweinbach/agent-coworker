@@ -1,0 +1,103 @@
+/// What form controls, scenarios and saved views of a sheet point to.
+namespace sheet_edit
+
+const TYPES: str = "[Content_Types].xml"
+const RELS1: str = "xl/worksheets/_rels/sheet1.xml.rels"
+const RELS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+/// A sheet with a check box whose result goes to B6 and a list that shows the names in A2:A4.
+fn with_controls() -> Editor fails { Error } {
+    let e = budget()?
+    let control = r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x14"><controls><mc:AlternateContent><mc:Choice Requires="x14"><control shapeId="1025" r:id="rId8" name="Check Box 1"><controlPr defaultSize="0" linkedCell="$B$6" listFillRange="$A$2:$A$4"><anchor moveWithCells="1"><from><xdr:col>1</xdr:col><xdr:colOff>5</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>7</xdr:rowOff></from><to><xdr:col>2</xdr:col><xdr:colOff>6</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>8</xdr:rowOff></to></anchor></controlPr></control></mc:Choice></mc:AlternateContent></controls></mc:Choice></mc:AlternateContent>"#
+    let anchor = r#"<xdr:from><xdr:col>1</xdr:col><xdr:colOff>5</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>7</xdr:rowOff></xdr:from><xdr:to><xdr:col>2</xdr:col><xdr:colOff>6</xdr:colOff><xdr:row>7</xdr:row><xdr:rowOff>8</xdr:rowOff></xdr:to>"#
+    e.reopened([
+        Swap { part: TYPES, old: "</Types>", new: r#"<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/><Override PartName="/xl/ctrlProps/ctrlProp1.xml" ContentType="application/vnd.ms-excel.controlproperties+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"# }
+        Swap { part: SHEET1, old: "</worksheet>", new: "<drawing r:id=\"rId6\"/><legacyDrawing r:id=\"rId7\"/>$control</worksheet>" }
+        Swap { part: SHEET1, old: "<worksheet ", new: "<worksheet xmlns:x14=\"http://schemas.microsoft.com/office/spreadsheetml/2009/9/main\" xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" " }
+        Swap { part: RELS1, old: "", new: "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId6\" Type=\"$RELS/drawing\" Target=\"../drawings/drawing1.xml\"/><Relationship Id=\"rId7\" Type=\"$RELS/vmlDrawing\" Target=\"../drawings/vmlDrawing1.vml\"/><Relationship Id=\"rId8\" Type=\"$RELS/ctrlProp\" Target=\"../ctrlProps/ctrlProp1.xml\"/></Relationships>" }
+        Swap { part: "xl/ctrlProps/ctrlProp1.xml", old: "", new: r#"<?xml version="1.0"?><formControlPr xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" objectType="Drop" fmlaLink="$B$6" fmlaRange="$A$2:$A$4" noThreeD="1"/>"# }
+        Swap { part: "xl/drawings/drawing1.xml", old: "", new: "<?xml version=\"1.0\"?><xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Choice xmlns:a14=\"http://schemas.microsoft.com/office/drawing/2010/main\" Requires=\"a14\"><xdr:twoCellAnchor editAs=\"oneCell\">$anchor<xdr:sp macro=\"\" textlink=\"\"><xdr:nvSpPr><xdr:cNvPr id=\"1025\" name=\"Check Box 1\" hidden=\"1\"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr/></xdr:sp><xdr:clientData/></xdr:twoCellAnchor></mc:Choice><mc:Fallback/></mc:AlternateContent></xdr:wsDr>" }
+        Swap { part: "xl/drawings/vmlDrawing1.vml", old: "", new: r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="_x0000_s1025"><x:ClientData ObjectType="Drop"><x:SizeWithCells/><x:Anchor>1, 5, 5, 7, 2, 6, 7, 8</x:Anchor><x:FmlaRange>$A$2:$A$4</x:FmlaRange><x:FmlaLink>$B$6</x:FmlaLink></x:ClientData></v:shape></xml>"# }
+    ])?
+}
+
+/// Where the four descriptions of the control say that it is, with the cells it uses.
+fn Editor.control(mut e: Editor) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let sheet = e.part(SHEET1)?
+    let (own, new, old) = (e.part("xl/ctrlProps/ctrlProp1.xml")?, e.part("xl/drawings/drawing1.xml")?, e.part("xl/drawings/vmlDrawing1.vml")?)
+    let controls = sheet[sheet.find("<controls") ?? 0..sheet.len()].clone()
+    out.push("${between(controls, "linkedCell=\"", "\"")} ${between(controls, "listFillRange=\"", "\"")}")
+    out.push("${between(own, "fmlaLink=\"", "\"")} ${between(own, "fmlaRange=\"", "\"")}")
+    out.push("${between(old, "<x:FmlaLink>", "<")} ${between(old, "<x:FmlaRange>", "<")}")
+    for text in [controls, new] {
+        out.push("${between(text, "<xdr:col>", "<")} ${between(text, "<xdr:row>", "<")} ${between(text, "<xdr:rowOff>", "<")}")
+        let end = text[text.find("to>") ?? 0..text.len()].clone()
+        out.push("${between(end, "<xdr:col>", "<")} ${between(end, "<xdr:row>", "<")} ${between(end, "<xdr:rowOff>", "<")}")
+    }
+    out.push(between(old, "<x:Anchor>", "<"))
+    out
+}
+
+test "form controls keep their cells when rows and columns change" {
+    let e = with_controls()?
+    let first = ["$$B$$6 $$A$$2:$$A$$4", "$$B$$6 $$A$$2:$$A$$4", "$$B$$6 $$A$$2:$$A$$4", "1 5 7", "2 7 8", "1 5 7", "2 7 8", "1, 5, 5, 7, 2, 6, 7, 8"]
+    assert e.control()? == first
+    let start = e.version()
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":3,"count":2},{"op":"insert_columns","sheet":"Budget","at":"A"}"#)?
+    let cells = "$$C$$8 $$B$$2:$$B$$6"
+    assert e.control()? == [cells.clone(), cells.clone(), cells, "2 7 7", "3 9 8", "2 7 7", "3 9 8", "2, 5, 7, 7, 3, 6, 9, 8"]
+    assert e.restore(start)
+    assert e.control()? == first
+    // The size stays when rows below its top go away.
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Budget","at":7}"#)?
+    assert e.control()?.slice(3, 8) == ["1 5 7", "2 7 8", "1 5 7", "2 7 8", "1, 5, 5, 7, 2, 6, 7, 8"]
+    assert e.restore(start)
+    // A cell that moves takes the control's link along, also to another sheet.
+    let _ = e.does(r#"{"op":"move","sheet":"Budget","from":"B6","to":"Notes!D9"}"#)?
+    assert e.control()?[0] == "Notes!$$D$$9 $$A$$2:$$A$$4" && e.control()?[1] == e.control()?[0] && e.control()?[2] == e.control()?[0]
+    let _ = e.does(r#"{"op":"rename_sheet","sheet":"Notes","name":"My notes"}"#)?
+    assert e.control()?[1] == "'My notes'!$$D$$9 $$A$$2:$$A$$4"
+}
+
+test "scenarios keep their cells when rows and columns change" {
+    let plain = budget()?
+    let list = r#"<scenarios current="1" show="1" sqref="B5"><scenario name="Low" locked="1" count="1" user="A"><inputCells r="B2" val="1"/></scenario><scenario name="High" locked="1" count="2" user="A"><inputCells r="B3" val="5"/><inputCells r="C4" val="6"/></scenario></scenarios>"#
+    let e = plain.reopened([Swap { part: SHEET1, old: "</sheetData>", new: "</sheetData>$list" }])?
+    let start = e.version()
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":3},{"op":"insert_columns","sheet":"Budget","at":"A"}"#)?
+    assert e.part(SHEET1)?.contains(list.replace("\"B5\"", "\"C6\"").replace("\"B2\"", "\"C2\"").replace("\"B3\"", "\"C4\"").replace("\"C4\" val=\"6\"", "\"D5\" val=\"6\""))
+    assert e.restore(start)
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Budget","at":2,"count":2}"#)?
+    assert e.part(SHEET1)?.contains(r#"<scenarios sqref="B3"><scenario name="High" locked="1" count="1" user="A"><inputCells r="C2" val="6"/></scenario></scenarios>"#)
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Budget","at":2}"#)?
+    assert !e.part(SHEET1)?.contains("scenario")
+}
+
+test "saved views keep their frozen rows, breaks and filter" {
+    let plain = budget()?
+    let views = r#"<customSheetViews><customSheetView guid="{11111111-1111-1111-1111-111111111111}"><pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="B5" sqref="B5"/><rowBreaks count="1" manualBreakCount="1"><brk id="4" max="16383" man="1"/></rowBreaks><autoFilter ref="A1:C4"/></customSheetView></customSheetViews>"#
+    let e = plain.reopened([Swap { part: SHEET1, old: "</sheetData>", new: "</sheetData>$views" }])?
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":2}"#)?
+    let text = e.part(SHEET1)?
+    for part in ["ySplit=\"3\" topLeftCell=\"A4\"", "sqref=\"B6\"", "brk id=\"5\"", "autoFilter ref=\"A1:C5\""] { assert text.contains(part) }
+}
+
+test "a copied sheet has its own query for its table" {
+    provide { std.sys.Host } {
+        let old = costs()?
+        let parts = old.part_list()?
+        let table = ""
+        for part in parts { if part.contains("/tables/") && !part.contains("_rels") { table = part.clone() } }
+        let name = table[table.find("tables/") ?? 0..table.len()][7..].clone()
+        let e = old.reopened([
+            Swap { part: TYPES, old: "</Types>", new: "<Override PartName=\"/xl/queryTables/queryTable1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.queryTable+xml\"/></Types>" }
+            Swap { part: "xl/tables/_rels/$name.rels", old: "", new: "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$RELS/queryTable\" Target=\"../queryTables/queryTable1.xml\"/></Relationships>" }
+            Swap { part: "xl/queryTables/queryTable1.xml", old: "", new: "<?xml version=\"1.0\"?><queryTable xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" name=\"ExternalData_1\" connectionId=\"1\"/>" }
+        ])?
+        let _ = e.does(r#"{"op":"copy_sheet","sheet":"Budget","name":"Plan"}"#)?
+        let users = e.parts_with("queryTables/queryTable1.xml\"")?
+        assert users.split(",").len() == 2
+        assert e.parts_with("queryTables/queryTable2.xml\"")?.split(",").len() == 2
+    }
+}

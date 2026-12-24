@@ -110,7 +110,18 @@ fn inside<P: Places>(places: P, sheet: u32, at: sheet_model.AnchorPoint) -> (f64
     (x, y)
 }
 
-/// Where a drawing is on its sheet.
+/// The place of a drawing on its side, from the one that the file has for it, or the other way around.
+fn Box.on_side(box: Box) -> Box {
+    Box { x: box.x + (box.width - box.height) / 2.0, y: box.y + (box.height - box.width) / 2.0, width: box.height, height: box.width }
+}
+
+/// Where a drawing is before it is turned, which is what requests talk about. A part of it can be outside of the sheet.
+fn lying_box<P: Places>(x: office_files.Xml, anchor: office_files.NodeId, places: P, sheet: u32) -> Box {
+    let box = box_of(places, sheet, sheet_parts.read_anchor(x, anchor))
+    if sheet_model.is_on_side(sheet_parts.turn_of(x, anchor)) { box.on_side() } else { box }
+}
+
+/// Where a drawing is on its sheet, as the file says it.
 fn box_of<P: Places>(places: P, sheet: u32, anchor: sheet_model.Anchor) -> Box {
     let start = anchor.start
     if anchor.end is .Some(end) {

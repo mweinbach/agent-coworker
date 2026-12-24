@@ -28,7 +28,7 @@ fn macros_from(v: std.json.Value) -> MacroChange fails { Error } {
     } else {
         f.missing = "changes"
     }
-    let password = f.text(v, "password")
+    let password = f.password(v)
     f.settle()?
     MacroChange { changes, password }
 }

@@ -3,6 +3,8 @@ namespace sheet_parts
 
 /// The longest text file that is written. A few cells far away from each other take that many separators.
 const MAX_CSV_BYTES: u64 = 1 << 30
+/// Empty fields that a new file can have, unless twice as many are filled.
+const MAX_EMPTY_FIELDS: u64 = 60_000_000
 
 /// Adds a field, with quotes when it needs them.
 fn push_field(mut out: str, field: str, separator: str) {
@@ -146,7 +148,10 @@ pub fn write_csv(book: sheet_model.Workbook, sheet: sheet_model.Sheet, file_name
     let out = ""
     if sheet.used_area() is .Some(used) {
         // Each cell has at least what separates it from the next one.
-        if used.right.to_u64() * used.bottom.to_u64() > MAX_CSV_BYTES { fail too_large() }
+        let least = used.right.to_u64() * (used.bottom.to_u64() + 1)
+        let filled: u64 = 0
+        for block in sheet.rows.blocks() { for row in 0..block.len() { filled += block.row(row).cells.len() } }
+        if least > MAX_CSV_BYTES || least.saturating_sub(filled) > std.num.max(MAX_EMPTY_FIELDS, filled / 2) { fail too_large() }
         let writer = CsvWriter.new(if is_tabbed(file_name) { '\t' } else { ',' }, used.right.to_u64() + 1, numbers)
         let known = KnownRows {}
         for row in 0..used.bottom + 1 {

@@ -2,9 +2,9 @@
 namespace sheet_edit
 
 /// Parts that every sheet needs for itself. Others, such as pictures, are used by both.
-const OWN_PARTS: [str; 14] = [
+const OWN_PARTS: [str; 15] = [
     "drawing", "chart", "chartEx", "chartStyle", "chartColorStyle", "themeOverride", "chartUserShapes", "comments", "threadedComment", "vmlDrawing",
-    "table", "pivotTable", "ctrlProp", "namedSheetView",
+    "table", "queryTable", "pivotTable", "ctrlProp", "namedSheetView",
 ]
 /// How far parts may lead to other parts.
 const MAX_PART_DEPTH: u64 = 8

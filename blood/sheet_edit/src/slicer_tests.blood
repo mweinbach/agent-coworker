@@ -366,3 +366,22 @@ fn damaged_slicers(seed: u64, rounds: u64) -> Vec<str> fails { Error } {
 test "damaged slicer parts never stop the program 1" { provide { std.sys.Host } { assert is_same(damaged_slicers(5, 180)?) } }
 
 test "damaged slicer parts never stop the program 2" { provide { std.sys.Host } { assert is_same(damaged_slicers(6, 180)?) } }
+
+test "a pivot table on a copied sheet gets slicers of its own" {
+    let e = simple()?
+    e.pivots_with_ops(r#"{"op":"copy_sheet","sheet":"Pivot","name":"Copy"},{"op":"add_slicer","pivot":"PivotTable1","sheet":"Pivot","field":"Region"},{"op":"add_slicer","pivot":"PivotTable1","sheet":"Copy","field":"Region"}"#)?
+    assert e.failure(r#"{"op":"add_slicer","pivot":"PivotTable1","sheet":"Copy","field":"Region"}"#).contains("already has a slicer")
+    e.pivots_with_ops(r#"{"op":"slice","slicer":"Region 1","select":["North"]}"#)?
+    assert e.grid("Copy", "A5:D6") == ["North|150|30|180", "Grand Total|150|30|180"]
+    assert e.grid("Pivot", "A5:D7") == ["North|150|30|180", "South|200|40|240", "Grand Total|350|70|420"]
+}
+
+test "a new slicer has a name that no other has, also without a box" {
+    let old = simple()?
+    old.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Region"}"#)?
+    let part = "xl/slicers/slicer1.xml"
+    let entry = "<slicer ${between(old.part(part)?, "<slicer ", "/>")}/>"
+    let e = old.reopened([Swap { part: part.clone(), old: entry, new: "$entry${entry.replace("name=\"Region\"", "name=\"Product\"")}" }])?
+    e.pivots_with_ops(r#"{"op":"add_slicer","pivot":"PivotTable1","field":"Product"}"#)?
+    assert e.part(part)?.contains("name=\"Product 1\"")
+}

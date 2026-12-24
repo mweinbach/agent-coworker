@@ -15,6 +15,10 @@
 /// on cells, rows and columns.
 ///
 /// Different from Rust on purpose:
+/// - `resize_table` takes the row of totals along. Cells below it make room, and rows that the table loses have to be empty.
+///   Rust refuses it.
+/// - A table that a formula names without brackets gets them, as files need them: `ROWS(Stock[])`. Such a formula has its value
+///   as soon as there is a table with this name.
 /// - The workbook stays open. Nothing is copied or read again for a call, and `restyled` stands for `LiveEdit`: a macro does
 ///   one operation after the other.
 /// - A list in place of an object is refused in operations. Rust takes its items as the fields in their order.
@@ -34,6 +38,7 @@
 /// - A formula that is sorted into a table or out of it is shown with or without the name of the table, as after reading.
 /// - A print area can name sheets with a comma, and has at most 100 parts.
 /// - Names of cells that may change on a protected sheet are the same in any case, also with other letters than A to Z.
+/// - A password that is given as a number or a list is refused without repeating it. Rust says it in the message.
 /// - Passwords are tried with at most 20,000,000 rounds in a call. New salts and the ids of copied comments come from the time
 ///   and the seed, as nothing here is random.
 /// - Links with the same address share one relation, which stays while one of them uses it.
@@ -67,6 +72,8 @@
 /// - A call can add at most 60 million empty fields to a text file. Rust has no limit.
 /// - A table whose row of totals is deleted with its row of the sheet has none anymore. In Rust its last row of data becomes it.
 /// - The operations of a call touch at most 60,000,000 cells together, and a range is sorted by at most 64 levels, as in Excel.
+/// - Form controls, scenarios and saved views of a sheet move with rows and columns, and the cells that controls write to are
+///   followed wherever they go. In Rust they stay, so a check box writes into another cell. A copied sheet has its own query part.
 /// - Removing a calculated field that a group or an item of a damaged file uses is refused. Rust stops there.
 namespace sheet_edit
 

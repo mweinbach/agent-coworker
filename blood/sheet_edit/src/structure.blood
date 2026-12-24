@@ -457,6 +457,15 @@ fn shift_around(mut x: office_files.Xml, shift: sheet_formulas.Shift) {
     move_items(mut x, root, "protectedRanges", "sqref", shift)
     move_items(mut x, root, "cellWatches", "r", shift)
     move_filter_in(mut x, root, shift)
+    shift_scenarios(mut x, shift)
+    shift_controls(mut x, shift)
+    if x.child(root, "customSheetViews") is .Some(views) {
+        for view in x.elements(views) {
+            shift_view(mut x, view, shift)
+            move_filter_in(mut x, view, shift)
+            if x.child(view, if shift.columns { "colBreaks" } else { "rowBreaks" }) is .Some(list) { shift_breaks(mut x, list, shift) }
+        }
+    }
     for rules in x.all(root, "conditionalFormatting") { if !move_attr(mut x, rules, "sqref", shift) { x.detach(rules) } }
     if x.child(root, if shift.columns { "colBreaks" } else { "rowBreaks" }) is .Some(list) { shift_breaks(mut x, list, shift) }
     // Newer rules, checks, and sparklines keep their areas as text.
@@ -544,6 +553,9 @@ fn Editor.shift_parts(mut e: Editor, sheet: u64, shift: sheet_formulas.Shift) fa
             let at = e.change_part(sheet, link.path)?
             let root = e.file.package.trees[at].root()
             for anchor in e.file.package.trees[at].elements(root) { shift_anchor(mut e.file.package.trees[at], anchor, shift) }
+        } else if link.is("vmlDrawing") {
+            let at = e.tree(link.path)?
+            if shift_boxes(mut e.file.package.trees[at], shift) { e.states[sheet].is_old = true }
         } else if link.is("pivotTable") {
             let at = e.tree(link.path)?
             let root = e.file.package.trees[at].root()
@@ -650,14 +662,25 @@ fn small_number(text: str) -> Option<u32> {
 
 /// Moves a picture or chart with the cells it stands on.
 fn shift_anchor(mut x: office_files.Xml, anchor: office_files.NodeId, shift: sheet_formulas.Shift) {
+    if x.local(anchor) == "AlternateContent" {
+        // Form controls are drawings that only newer programs understand.
+        for way in x.elements(anchor) { for own in x.elements(way) { shift_anchor(mut x, own, shift) } }
+        return
+    }
+    if !is_one_of(x.local(anchor), ["oneCellAnchor", "twoCellAnchor"]) { return }
     let fixed = x.attr(anchor, "editAs") ?? ""
-    if fixed == "absolute" || !is_one_of(x.local(anchor), ["oneCellAnchor", "twoCellAnchor"]) { return }
+    shift_corners(mut x, anchor, if fixed == "absolute" { .Nothing } else if fixed == "oneCell" { .Place } else { .PlaceAndSize }, shift)
+}
+
+/// Moves the corners of something that lies on cells.
+fn shift_corners(mut x: office_files.Xml, anchor: office_files.NodeId, follow: Follow, shift: sheet_formulas.Shift) {
+    if follow == .Nothing { return }
     let (index, offset) = if shift.columns { ("col", "colOff") } else { ("row", "rowOff") }
     let .Some(from) = corner_at(x, anchor, "from", index) else { return }
     let new_from = shift.position(from)
     set_corner(mut x, anchor, "from", index, offset, new_from, shift.at)
     let .Some(to) = corner_at(x, anchor, "to", index) else { return }
-    if fixed == "oneCell" {
+    if follow == .Place {
         let end = (new_from ?? shift.at).to_u64() + (to.saturating_sub(from)).to_u64()
         set_corner(mut x, anchor, "to", index, offset, .Some(std.num.min(end, std.u32.MAX.to_u64()).to_u32()), shift.at)
     } else {

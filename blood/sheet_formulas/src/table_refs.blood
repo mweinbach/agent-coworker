@@ -8,14 +8,56 @@ pub fn table_cells(book: sheet_model.Workbook, key: Key, table: str, columns: st
     place.ok()
 }
 
+/// Whether a formula has the name of a table without brackets, which stands for all of its data. A variable of LET or LAMBDA
+/// can be called the same.
+pub fn names_whole_table(formula: str, table: str) -> bool {
+    if !(has_token(formula) { token => token.is_bare(formula, table) }) { return false }
+    let tokens = tokenize(formula) catch { Error { .. } => return false }
+    !has_name_like(variables_of(formula, tokens), table)
+}
+
+/// Whether it is this name without a sheet and without brackets.
+fn Token.is_bare(t: Token, formula: str, name: str) -> bool { t.tok is .Name && t.body == t.start && same_name(t.name(formula), name) }
+
+/// The names in a formula that have no brackets and no sheet: defined names, tables, and variables.
+pub fn bare_names(formula: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let _ = has_token(formula) { token =>
+        if token.tok is .Name && token.body == token.start {
+            let name = copied(token.name(formula))
+            if !has_name_like(found, name) { found.push(name) }
+        }
+        false
+    }
+    found
+}
+
+/// Gives a table without brackets the ones that files need: `Stock[]`.
+pub fn bracket_table(formula: str, table: str) -> str {
+    if !names_whole_table(formula, table) { return formula.clone() }
+    let out = ""
+    let is_changed = each_token_into(mut out, formula) {
+        mut out, token => {
+            let is_it = token.is_bare(formula, table)
+            if is_it { out.push("$table[]") }
+            is_it
+        }
+    }
+    changed_or_same(move out, is_changed, formula)
+}
+
 /// Follows a table to its new name.
 pub fn rename_table_into(mut out: str, formula: str, old: str, new: str) -> bool {
+    let is_whole = names_whole_table(formula, old)
     each_token_into(mut out, formula) {
         mut out, token => {
             let is_it = token.tok is .Table && same_name(token.name(formula), old)
             if is_it {
                 out.push(new)
                 out.push(token.columns(formula))
+            } else if is_whole && token.is_bare(formula, old) {
+                out.push(new)
+                is_it = true
             }
             is_it
         }
@@ -178,13 +220,14 @@ pub fn inside_table(formula: str, table: str) -> str {
 
 /// Replaces the parts of a table by what `place` says they are. What it does not know stays.
 pub fn plain_table(formula: str, table: str, place: |str| -> Option<str>) -> str {
+    let is_whole = names_whole_table(formula, table)
     let out = ""
     let is_changed = each_token_into(mut out, formula) {
         mut out, token => {
             let new: Option<str> = .None
             if token.tok is .Table && same_name(token.name(formula), table) { new = place(copied(token.columns(formula))) }
             // The name alone is all of its data.
-            if token.tok is .Name && token.body == token.start && same_name(token.name(formula), table) { new = place("[]") }
+            if is_whole && token.is_bare(formula, table) { new = place("[]") }
             if new is .Some(text) { out.push(text) }
             new.is_some()
         }

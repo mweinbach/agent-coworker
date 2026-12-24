@@ -107,8 +107,16 @@ fn Editor.add_table(mut e: Editor, op: NewTable) -> str fails { Error } {
     e.drop_filter_at(sheet, area)?
     e.touch(sheet, sheet_model.Area.new(area.top, area.left, area.top, area.right))
     e.sync_tables()?
-    e.touch_table_users(name)
+    e.adopt_table(name)?
     "Added table \"$name\" at ${e.name_of(sheet, area)}."
+}
+
+/// Formulas that named a table before there was one get their value, and the brackets that files need.
+fn Editor.adopt_table(mut e: Editor, name: str) fails { Error } {
+    e.rewrite_formulas(.NewValues) { _, text =>
+        if sheet_formulas.names_whole_table(text, name) { .Some(sheet_formulas.bracket_table(text, name)) } else { .None }
+    }?
+    e.touch_table_users(name)
 }
 
 /// The part of a table whose columns get their names from the cells later.
@@ -139,8 +147,8 @@ fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
     if place != sheet || area.top != old.top || !area.touches(old) {
         fail error("The header row of table \"${op.name}\" has to stay in row ${old.top + 1}.")
     }
-    if table.totals_rows > 0 && area.bottom != old.bottom { fail error("The table has a totals row. Insert rows inside the table instead.") }
-    if area.rows() < 1 + table.header_rows { fail error("A table needs at least one row of data.") }
+    if area.rows() < 1 + table.header_rows + table.totals_rows { fail error("A table needs at least one row of data.") }
+    if table.totals_rows > 0 && area.bottom != old.bottom { e.move_totals(sheet, table, area)? }
     for other in e.tables(sheet)? { if other.part != table.part && other.area.touches(area) { fail error("The range overlaps another table.") } }
     if e.has_merges(sheet, area)? { fail error("The range has merged cells, which a table cannot have.") }
     e.check_no_pivot(sheet, area)?
@@ -161,6 +169,25 @@ fn Editor.resize_table(mut e: Editor, op: TableSize) -> str fails { Error } {
     }
     e.touch_table_users(table.name)
     "Table \"${table.name}\" now covers ${e.name_of(sheet, area)}."
+}
+
+/// Takes the row of totals along to the last row of the table's new area. Cells below the table make room when there are any.
+fn Editor.move_totals(mut e: Editor, sheet: u64, table: TableFile, area: sheet_model.Area) fails { Error } {
+    let old = table.area
+    let (left, right) = (std.num.max(old.left, area.left), std.num.min(old.right, area.right))
+    let totals = sheet_model.Area.new(old.bottom, left, old.bottom, right)
+    let rows = area.bottom.to_i64() - old.bottom.to_i64()
+    if rows < 0 {
+        // The rows that are left out go below the table, where the totals can't cover them.
+        let gone = sheet_model.Area.new(area.bottom, left, old.bottom - 1, right)
+        for at in e.cells_in(sheet, gone) {
+            if e.content_of(sheet, at.0, at.1, .Formula)? is .Empty { continue }
+            fail error("The rows that the table loses have to be empty, as its totals move up. Clear ${e.name_of(sheet, gone)} first.")
+        }
+    } else if !e.cells_in(sheet, sheet_model.Area.new(old.bottom + 1, left, area.bottom, right)).is_empty() {
+        if e.used_area(sheet) is .Some(used) { totals.bottom = std.num.max(totals.bottom, used.bottom) }
+    }
+    e.push_cells(sheet, totals, Step { rows }, .Some(table.part.clone()))?
 }
 
 /// Fits the columns and the filter of a table to its new area. `place` says where a column of the sheet goes. Gives the
@@ -237,9 +264,9 @@ fn Editor.rename_table(mut e: Editor, sheet: u64, table: TableFile, new: str) fa
         let out = ""
         if sheet_formulas.rename_table_into(mut out, text, table.name, new) { .Some(out) } else { .None }
     }?
+    e.adopt_table(new)?
     // Pivot tables can read a table by its name.
-    for part in e.file.package.names() {
-        if !part.contains("pivotCacheDefinition") || !part.ends_with(".xml") || part.contains("_rels") { continue }
+    for part in e.pivot_caches()? {
         let place = e.tree(part)?
         let found: Option<office_files.NodeId> = .None
         let x: view office_files.Xml = e.file.package.trees[place]
@@ -351,7 +378,7 @@ fn Editor.set_totals(mut e: Editor, name: str, columns: [(str, Total)]) fails { 
                 check_formula(formula)?
                 content = .Formula(formula.clone())
                 function = .Some("custom")
-                own = .Some(sheet_formulas.to_file(formula, .Some(table.name.clone())))
+                own = .Some(sheet_formulas.to_file(e.bracket_tables(formula)?, .Some(table.name.clone())))
             }
             .Label(text) => {
                 content = .Value(.Text(text.clone()))

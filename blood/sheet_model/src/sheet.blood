@@ -223,6 +223,14 @@ pub struct DrawingSetup {
     pub link: Option<DrawingLink> = .None
 }
 
+/// Whether a drawing that is turned by so many degrees ends up on its side: by 45 to 135 or 225 to 315 degrees. The file has
+/// the place that such a drawing has then, with its width and height exchanged around its middle.
+pub fn is_on_side(degrees: f64) -> bool {
+    if !std.f64.is_finite(degrees) { return false }
+    let turn = std.f64.rem_euclid(degrees, 180.0)
+    turn >= 45.0 && turn < 135.0
+}
+
 @derive(Eq, Show)
 pub struct Drawing {
     pub name: str = ""

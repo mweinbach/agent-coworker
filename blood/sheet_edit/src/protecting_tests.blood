@@ -1,0 +1,82 @@
+/// Passwords, and what is said about them.
+namespace sheet_edit
+
+test "no message says a password" {
+    let e = budget()?
+    let secrets = ["482913", "482913.5", "[\"482913\"]", "{\"482913\": 1}", "true"]
+    for secret in secrets {
+        for op in ["protect_sheet\",\"sheet\":\"Budget", "unprotect_sheet\",\"sheet\":\"Budget", "protect_workbook", "unprotect_workbook", "allow_edits\",\"name\":\"A\",\"range\":\"Budget!B2", "change_macros\",\"changes\":[],\"x\":\""] {
+            let message = e.failure("{\"op\":\"$op\",\"password\":$secret}")
+            assert !message.is_empty()
+            assert !message.contains("482913") && !message.contains("true")
+        }
+    }
+}
+
+/// The parts of the saved file that have a text in them.
+fn Editor.parts_with(mut e: Editor, text: str) -> str fails { Error } {
+    let found: Vec<str> = []
+    for name in e.part_list()? { if e.part(name)?.contains(text) { found.push(name.clone()) } }
+    std.text.join(found, ",")
+}
+
+test "no part of the file has a password as text" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"protect_sheet","sheet":"Budget","password":"Zebra-91"},{"op":"allow_edits","name":"A","range":"Budget!B2","password":"Zebra-92"},{"op":"protect_workbook","password":"Zebra-93"}"#)?
+    assert e.parts_with("Zebra")? == ""
+    assert e.parts_with("hashValue=")? == "xl/worksheets/sheet1.xml" && e.parts_with("workbookHashValue=")? == "xl/workbook.xml"
+    // The same password does not look the same twice.
+    let _ = e.does(r#"{"op":"protect_sheet","sheet":"Notes","password":"Zebra-91"}"#)?
+    assert e.part("xl/worksheets/sheet1.xml")? != e.part("xl/worksheets/sheet2.xml")?
+    let (one, two) = (e.book.sheets[0].protection.clone(), e.book.sheets[1].protection.clone())
+    if one is .Some(a) { if two is .Some(b) { assert a.password.is_some() && b.password.is_some() && a.password != b.password } else { assert false } } else { assert false }
+}
+
+test "locks come back with undo and still need their password" {
+    let e = budget()?
+    let open = e.version()
+    let _ = e.does(r#"{"op":"protect_sheet","sheet":"Budget","password":"Zebra"},{"op":"protect_workbook","password":"Zebra"}"#)?
+    let locked = e.version()
+    let _ = e.does(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"Zebra"},{"op":"unprotect_workbook","password":"Zebra"}"#)?
+    assert e.restore(locked)
+    e.check()?
+    assert e.book.sheets[0].protection.is_some() && e.book.lock.structure
+    for given in ["", ",\"password\":\"zebra\"", ",\"password\":\"\"", ",\"password\":null"] {
+        assert e.failure("{\"op\":\"unprotect_sheet\",\"sheet\":\"Budget\"$given}").contains("assword")
+        assert e.failure("{\"op\":\"unprotect_workbook\"$given}").contains("assword")
+        // Nor can another lock take its place.
+        assert e.failure("{\"op\":\"protect_sheet\",\"sheet\":\"Budget\"}").contains("already")
+        assert e.failure("{\"op\":\"protect_workbook\"}").contains("already")
+    }
+    assert e.book.sheets[0].protection.is_some() && e.book.lock.structure
+    // The saved file takes the password as well.
+    let again = e.reopened([])?
+    let _ = again.does(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"Zebra"},{"op":"unprotect_workbook","password":"Zebra"}"#)?
+    assert !again.part("xl/workbook.xml")?.contains("workbookProtection") && !again.part("xl/worksheets/sheet1.xml")?.contains("sheetProtection")
+    assert e.restore(open)
+    e.check()?
+    assert e.book.sheets[0].protection.is_none() && !e.book.lock.structure
+}
+
+test "locks of other programs open with their password" {
+    // As Excel up to 2010 writes "test", and as the format describes "password" with SHA-256 and 10 rounds.
+    let plain = budget()?
+    let e = plain.reopened([Swap { part: "xl/worksheets/sheet1.xml", old: "</sheetData>", new: "</sheetData><sheetProtection password=\"CBEB\" sheet=\"1\" objects=\"1\" scenarios=\"1\"/>" }])?
+    assert e.failure(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"Test"}"#).contains("password")
+    let _ = e.does(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"test"}"#)?
+    // One that nobody can check doesn't open, and neither does one without an algorithm that is known.
+    let odd = plain.reopened([Swap { part: "xl/worksheets/sheet1.xml", old: "</sheetData>", new: "</sheetData><sheetProtection algorithmName=\"MD5\" hashValue=\"AAAA\" saltValue=\"AAAA\" spinCount=\"1\" sheet=\"1\"/>" }])?
+    assert odd.failure(r#"{"op":"unprotect_sheet","sheet":"Budget","password":"test"}"#).contains("cannot be checked")
+    let missing = plain.reopened([Swap { part: "xl/worksheets/sheet1.xml", old: "</sheetData>", new: "</sheetData><sheetProtection hashValue=\"AAAA\" saltValue=\"AAAA\" spinCount=\"1\" sheet=\"1\"/>" }])?
+    assert !missing.failure(r#"{"op":"unprotect_sheet","sheet":"Budget"}"#).is_empty()
+}
+
+test "cells that may be edited follow rows and keep their password" {
+    let e = budget()?
+    let _ = e.does(r#"{"op":"allow_edits","name":"Input","range":"Budget!B2:B3","password":"Zebra"},{"op":"allow_edits","name":"Other","range":"Budget!C3"},{"op":"protect_sheet","sheet":"Budget"}"#)?
+    let _ = e.does(r#"{"op":"insert_rows","sheet":"Budget","at":2},{"op":"rename_sheet","sheet":"Budget","name":"Plan"}"#)?
+    let ranges = e.book.sheets[0].edit_ranges.clone()
+    assert ranges.len() == 2 && "${ranges[0].areas[0]} ${ranges[1].areas[0]}" == "B3:B4 C4" && ranges[0].has_password && !ranges[1].has_password
+    let _ = e.does(r#"{"op":"delete_rows","sheet":"Plan","at":3,"count":2}"#)?
+    assert e.book.sheets[0].edit_ranges.is_empty() && !e.part("xl/worksheets/sheet1.xml")?.contains("protectedRange")
+}
